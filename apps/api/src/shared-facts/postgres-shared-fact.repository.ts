@@ -1,10 +1,13 @@
 import {
   assertGreenCompanyFactClean,
+  GREEN_COMPANY_FACT_SCHEMA_VERSION,
   isGreenCompanyFactExpired,
+  isStrictRoleEmail,
   type GreenCompanyFact,
   type GreenFactSourceKind,
   type ObjectiveTradeRole,
 } from './green-company-fact';
+import { ENTITY_GRAPH_SCHEMA_VERSION } from './entity-graph-types';
 import type { SharedFactRepository } from './shared-green-fact.store';
 import type {
   CooldownWindowSnapshot,
@@ -25,6 +28,7 @@ interface CompanyFactRow {
   trade_role: string;
   website_summary: string | null;
   role_emails: unknown;
+  alias_domains?: unknown;
   switchboard_phones: unknown;
   inquiry_form_url: string | null;
   contact_page_url: string | null;
@@ -86,25 +90,43 @@ export class PostgresSharedFactRepository implements SharedFactRepository {
   async getByDomain(normalizedDomain: string, nowMs = Date.now()): Promise<GreenCompanyFact | null> {
     const rows = await this.reader.$queryRaw<CompanyFactRow[]>`
       SELECT domain, schema_version, homepage_url, legal_name, country, trade_role,
-             website_summary, role_emails, switchboard_phones, inquiry_form_url,
+             website_summary, role_emails, alias_domains, switchboard_phones, inquiry_form_url,
              contact_page_url, impressum_url, linkedin_company_url, product_categories,
              source_kind, observed_at, expires_at, ttl_days
       FROM platform_shared.company_fact
       WHERE domain = ${normalizedDomain}
         AND expires_at > ${new Date(nowMs)}
+        AND health_status = 'live'
       LIMIT 1
     `;
     const row = rows[0];
     if (!row) return null;
+    if (
+      row.schema_version !== GREEN_COMPANY_FACT_SCHEMA_VERSION &&
+      row.schema_version !== ENTITY_GRAPH_SCHEMA_VERSION
+    ) {
+      throw new Error('ADR003_INVALID_SCHEMA_VERSION');
+    }
+    const rawRoleEmails = toStringArray(row.role_emails);
+    let projectedRoleEmails = rawRoleEmails;
+    if (row.schema_version === ENTITY_GRAPH_SCHEMA_VERSION) {
+      const allowedDomains = [row.domain, ...toStringArray(row.alias_domains)];
+      for (const email of rawRoleEmails) {
+        if (!allowedDomains.some((d) => isStrictRoleEmail(email, d))) {
+          throw new Error('ADR003_PERSONAL_OR_OFFDOMAIN_EMAIL_FORBIDDEN');
+        }
+      }
+      projectedRoleEmails = rawRoleEmails.filter((email) => isStrictRoleEmail(email, row.domain));
+    }
     const fact: GreenCompanyFact = {
-      schemaVersion: row.schema_version as GreenCompanyFact['schemaVersion'],
+      schemaVersion: GREEN_COMPANY_FACT_SCHEMA_VERSION,
       domain: row.domain,
       homepageUrl: row.homepage_url,
       legalName: row.legal_name,
       country: row.country ? row.country.trim() : null,
       tradeRole: row.trade_role as ObjectiveTradeRole,
       websiteSummary: row.website_summary,
-      roleEmails: toStringArray(row.role_emails),
+      roleEmails: projectedRoleEmails,
       switchboardPhones: toStringArray(row.switchboard_phones),
       inquiryFormUrl: row.inquiry_form_url,
       contactPageUrl: row.contact_page_url,
