@@ -410,7 +410,9 @@ describe.skipIf(!adminUrl || !process.env.APP_DATABASE_URL)('discovery v3 operat
       } else {
         const result = await executor.execute(command, new AbortController().signal, 1);
         let failureContext: string | undefined;
-        if (result.summary?.manufacturerEvidenceCount !== stats.manufacturerEvidenceCount) {
+        if (result.summary.manufacturerEvidenceCount !== stats.manufacturerEvidenceCount) {
+          const lookupCalls = findManufacturer.mock.calls.length;
+          const pageFetchCalls = site.mock.calls.filter(([url]) => url === manufacturerUrl).length;
           const run = { workspaceId: command.workspaceId, runId: command.runId };
           const [receipts, evidenceRows] = await Promise.all([
             owner.discoveryV3Operation.findMany({
@@ -420,13 +422,13 @@ describe.skipIf(!adminUrl || !process.env.APP_DATABASE_URL)('discovery v3 operat
               take: 4,
             }),
             owner.discoveryV3ManufacturerEvidence.count({ where: run }),
-          ]);
+          ]).catch(() => [null, null] as const);
           failureContext = `Manufacturer fixture: ${JSON.stringify({
-            lookupCalls: findManufacturer.mock.calls.length,
-            pageFetchCalls: site.mock.calls.filter(([url]) => url === manufacturerUrl).length,
-            receipts: receipts.map(({ action, method, status, ack }) => ({
+            lookupCalls,
+            pageFetchCalls,
+            receipts: receipts?.map(({ action, method, status, ack }) => ({
               action, method, status, acknowledged: ack !== null,
-            })),
+            })) ?? 'unavailable',
             evidenceRows,
           })}`;
         }
