@@ -87,17 +87,23 @@ describe('Wave 2 Pilot Stabilization Hotfix regressions', () => {
       expect(isWafOrStubWebsiteSummary(stub)).toBe(true);
     });
 
-    it('does NOT falsely flag legitimate solar O&M business summaries mentioning maintenance', () => {
-      const realSummary =
-        'ENERPARC AG develops, builds, and provides operations and maintenance (O&M) for utility-scale solar photovoltaic power plants across Europe.';
-      expect(isWafOrStubWebsiteSummary(realSummary)).toBe(false);
-      expect(
-        isFactCompleteForSkipCrawl({
-          freshnessTier: 'hot',
-          websiteSummary: realSummary,
-          tradeRole: 'installer_epc',
-        }),
-      ).toBe(true);
+    it('does NOT falsely flag legitimate solar O&M, scheduled maintenance, or project-pipeline summaries', () => {
+      const realSummaries = [
+        'ENERPARC AG develops, builds, and provides operations and maintenance (O&M) for utility-scale solar photovoltaic power plants across Europe.',
+        'Turnkey EPC and scheduled maintenance for C&I PV plants across Germany with 500 MW solar parks under construction.',
+        'European solar wholesale distributor with new 765W bifacial photovoltaic modules coming soon for commercial installers across DACH.',
+      ];
+      for (const realSummary of realSummaries) {
+        expect(isWafOrStubWebsiteSummary(realSummary), realSummary).toBe(false);
+        expect(
+          isFactCompleteForSkipCrawl({
+            freshnessTier: 'hot',
+            websiteSummary: realSummary,
+            tradeRole: 'installer_epc',
+          }),
+          realSummary,
+        ).toBe(true);
+      }
     });
 
     it('forces skipCrawl=false for thin (<80 chars), WAF stub, and unknown tradeRole hot rows', async () => {
@@ -742,6 +748,45 @@ describe('Wave 2 Pilot Stabilization Hotfix regressions', () => {
       expect(result.usedCrawl4aiFallback).toBe(true);
       expect(result.title).toContain('Solarclarity');
       expect(result.channels.roleEmails).toContain('sales@solarclarity.com');
+    });
+
+    it('accepts real B2B homepage with <title>Home</title> and "coming soon" hero text via raw_http without false WAF_BLOCKED', async () => {
+      const invoke = vi.fn(async (toolId: string, args: { url: string }): Promise<ToolResult<unknown>> => {
+        if (toolId === 'http.get' && args.url.endsWith('/robots.txt')) {
+          return { data: { ok: true, status: 200, text: 'User-agent: *\nAllow: /' }, costCents: 0 };
+        }
+        if (toolId === 'http.get') {
+          return {
+            data: {
+              ok: true,
+              status: 200,
+              finalUrl: args.url,
+              text:
+                '<html><head><title>Home</title>' +
+                '<meta name="description" content="Commercial solar PV distributor supplying inverters, modules, and BESS across Germany."></head>' +
+                '<body><main>New 765W N-type bifacial module coming soon! ' +
+                'We supply Tier-1 photovoltaic modules, commercial inverters, mounting systems, and scheduled maintenance services to EPC installers. '.repeat(6) +
+                '<a href="mailto:sales@realsolar.de">sales@realsolar.de</a></main></body></html>',
+            },
+            costCents: 0,
+          };
+        }
+        throw new Error(`unexpected tool ${toolId} — should NOT fall back to crawl4ai`);
+      });
+
+      const result = await extractCompanyWebsiteStreaming({
+        broker: { invoke } as unknown as ExecutionBroker,
+        workspaceId: 'ws-1',
+        companyId: 'co-2',
+        runId: 'run-1',
+        domain: 'realsolar.de',
+        inspectPassiveDns: async () => null,
+      });
+
+      expect(result.fetchMethod).toBe('raw_http');
+      expect(result.usedCrawl4aiFallback).toBe(false);
+      expect(result.failureReason).toBeNull();
+      expect(result.channels.roleEmails).toContain('sales@realsolar.de');
     });
   });
 });

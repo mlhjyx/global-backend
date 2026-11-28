@@ -9,7 +9,7 @@ import { isPdfDocumentUrl } from '../../adapters/pdf-url-guard';
 import { parseWildcardDisallow } from '../../adapters/robots';
 import { isCrawl4aiRenderEmptyHtml, type CrawlHtmlResult } from '../../adapters/web-crawler';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
-import { isWafOrStubWebsiteSummary } from '../../shared-facts';
+import { isHardWafOrErrorText, isWafOrStubWebsiteSummary } from '../../shared-facts';
 import { artifactSubjectSkipReason } from '../../tools/artifact-subject-denial';
 import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/budget-store';
 import type { HttpGetInput, HttpGetOutput } from '../../tools/source-tools';
@@ -259,13 +259,19 @@ async function invokeRawHttpWithWwwRetry(
   }
 }
 
+const MAX_WAF_STUB_VISIBLE_CHARS = 1_500;
+
 function isWafStubHtml(html: string): boolean {
   if (!html) return false;
+  const visible = extractVisibleBodyText(html);
+  // Real multi-kilobyte company homepages are never WAF/bot challenge stubs.
+  if (visible.length >= MAX_WAF_STUB_VISIBLE_CHARS) return false;
   const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/iu);
   const titleText = titleMatch?.[1]?.replace(/<[^>]+>/gu, ' ').trim();
-  if (titleText && isWafOrStubWebsiteSummary(titleText)) return true;
-  const visible = extractVisibleBodyText(html);
-  return isWafOrStubWebsiteSummary(visible.slice(0, 800));
+  // Only check `<title>` against hard WAF/bot/HTTP-error markers so `<title>Home</title>`
+  // or `<title>Welcome</title>` on legitimate company pages is never falsely rejected.
+  if (titleText && isHardWafOrErrorText(titleText)) return true;
+  return isWafOrStubWebsiteSummary(visible);
 }
 
 async function tryBoundedCrawl4aiRender(
