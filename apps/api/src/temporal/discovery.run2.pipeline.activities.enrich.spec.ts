@@ -1,4 +1,7 @@
+import { once } from 'node:events';
+import { createServer as createNetServer, type Server as NetServer } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { requestPublicHttp } from '../adapters/guarded-http';
 
 /**
  * P1-10b：run 内富集 activity 的守卫与接线——无凭据 / data_provider 全关 / 无 lawful basis
@@ -157,5 +160,101 @@ describe('enrichContactsForCompany（P1-10b）', () => {
     const activities = makeActivities({ enabledFinderKeys: ['hunter'], decisionMakerConfig: LAW_BASIS_CONFIG });
     expect(await activities.enrichContactsForCompany(ARGS)).toEqual({ skipped: true, reason: 'source_control_pending' });
     expect(mocks.enrichCompanyContacts).not.toHaveBeenCalled();
+  });
+});
+
+describe('signalsCompanyOnce guarded-http TLS ECONNRESET ordering', () => {
+  const servers: NetServer[] = [];
+
+  afterEach(async () => {
+    await Promise.all(
+      servers.splice(0).map(
+        (server) => new Promise<void>((resolve) => server.close(() => resolve())),
+      ),
+    );
+  });
+
+  async function realTlsReset(): Promise<Error> {
+    const server = createNetServer((socket) => socket.destroy());
+    servers.push(server);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('test server did not bind');
+    return requestPublicHttp(
+      `https://gautzsch-muenchen.de:${address.port}/`,
+      { timeoutMs: 5_000 },
+      {
+        resolver: async (raw) => ({
+          url: new URL(raw),
+          ip: '127.0.0.1',
+          family: 4,
+          addresses: [{ address: '127.0.0.1', family: 4 }],
+        }),
+      },
+    ).then(
+      () => {
+        throw new Error('expected TLS reset');
+      },
+      (err: unknown) => err as Error,
+    );
+  }
+
+  function makeSignalActivities(enrichers: Array<{ key: string; enrichCompany: ReturnType<typeof vi.fn> }>) {
+    const tx = {
+      $queryRaw: vi.fn(async () => [{ locked: true }]),
+      canonicalCompany: {
+        findUnique: vi.fn(async () => ({
+          id: COMPANY_ID,
+          name: 'Gautzsch GmbH',
+          domain: 'gautzsch-muenchen.de',
+          country: 'DE',
+          region: null,
+          status: 'NEW',
+          attributes: {},
+        })),
+      },
+      suppressionRecord: { findMany: vi.fn(async () => []) },
+    };
+    const prisma = {
+      sourcePolicy: { findMany: vi.fn(async () => []) },
+      withWorkspace: vi.fn(async (_workspaceId: string, fn: (t: unknown) => Promise<unknown>) => fn(tx)),
+    };
+    const budgetStore = {
+      attestAuthorized: vi.fn(async () => ({
+        accountId: 'account-1',
+        authorityId: ARGS.executionBudget.authorityId,
+        authorizedCapMicrousd: 5_000_000n,
+        generation: 1,
+      })),
+    };
+    return createRun2PipelineActivities({
+      prisma: prisma as never,
+      providers: { routeSignalEnrichment: vi.fn(async () => enrichers) } as never,
+      gateway: {} as never,
+      budgetStore: budgetStore as never,
+    });
+  }
+
+  it('skips only the source that hits real guarded-http TLS ECONNRESET and still fails closed on forged lookalikes', async () => {
+    const tlsReset = await realTlsReset();
+    const secondEnricher = vi.fn(async () => ({ matched: false, confidence: 0, attributes: {}, costCents: 0 }));
+    const activities = makeSignalActivities([
+      { key: 'structured_harvest', enrichCompany: vi.fn(async () => { throw tlsReset; }) },
+      { key: 'digital_footprint', enrichCompany: secondEnricher },
+    ]);
+
+    await expect(activities.signalsCompanyOnce(ARGS)).resolves.toEqual({ matched: 0, provider: null });
+    expect(secondEnricher).toHaveBeenCalledTimes(1);
+
+    const forged = Object.assign(new Error('socket hang up'), {
+      code: 'ECONNRESET',
+      host: 'gautzsch-muenchen.de',
+      port: 443,
+    });
+    const forgedActivities = makeSignalActivities([
+      { key: 'structured_harvest', enrichCompany: vi.fn(async () => { throw forged; }) },
+    ]);
+    await expect(forgedActivities.signalsCompanyOnce(ARGS)).rejects.toThrow();
   });
 });

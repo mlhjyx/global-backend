@@ -1,4 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
+import { once } from 'node:events';
+import { createServer as createNetServer, type Server as NetServer } from 'node:net';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { isPublicHttpTransportFailure, requestPublicHttp } from '../../adapters/guarded-http';
+import { ExecutionControlError, isExecutionControlError } from '../../execution-budget/execution-control-error';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import {
   buildWwwFallbackUrl,
@@ -482,5 +486,159 @@ describe('extractCompanyWebsiteStreaming single-activity flow', () => {
     expect(cachedUrls).toContain('https://solare-italia.it/');
     expect(put.mock.calls[0]?.[0]).toBe(WORKSPACE_ID);
     expect(put.mock.calls[0]?.[3]).toBe('company-navigation/v2');
+  });
+});
+
+describe('extractCompanyWebsiteStreaming real Node TLS ECONNRESET & fail-closed security boundaries', () => {
+  const servers: NetServer[] = [];
+
+  afterEach(async () => {
+    await Promise.all(
+      servers.splice(0).map(
+        (server) => new Promise<void>((resolve) => server.close(() => resolve())),
+      ),
+    );
+  });
+
+  async function realLoopbackTlsResetError(hostname: string): Promise<Error> {
+    const server = createNetServer((socket) => socket.destroy());
+    servers.push(server);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('test server did not bind');
+    return requestPublicHttp(
+      `https://${hostname}:${address.port}/`,
+      { timeoutMs: 5_000 },
+      {
+        resolver: async (raw) => ({
+          url: new URL(raw),
+          ip: '127.0.0.1',
+          family: 4,
+          addresses: [{ address: '127.0.0.1', family: 4 }],
+        }),
+      },
+    ).then(
+      () => {
+        throw new Error('expected TLS reset error');
+      },
+      (err: unknown) => err as Error,
+    );
+  }
+
+  it('absorbs real guarded-http TLS ECONNRESET on apex, retries www., and succeeds without rethrowing', async () => {
+    const tlsResetRobots = await realLoopbackTlsResetError('gautzsch-muenchen.de');
+    const tlsResetHome = await realLoopbackTlsResetError('gautzsch-muenchen.de');
+    expect(isPublicHttpTransportFailure(tlsResetHome)).toBe(true);
+    expect(isExecutionControlError(tlsResetHome)).toBe(true);
+    expect(isWwwRetryableError(tlsResetHome)).toBe(true);
+
+    const calls: string[] = [];
+    const broker = createMockBroker(async (toolId, input) => {
+      const url = String(input.url);
+      calls.push(`${toolId}:${url}`);
+      if (url === 'https://gautzsch-muenchen.de/robots.txt') throw tlsResetRobots;
+      if (url === 'https://gautzsch-muenchen.de/') throw tlsResetHome;
+      if (url === 'https://www.gautzsch-muenchen.de/') {
+        return { data: { status: 200, ok: true, mediaType: 'text/plain', text: RICH_HTML, finalUrl: url } };
+      }
+      if (url === 'https://www.gautzsch-muenchen.de/robots.txt') {
+        return { data: { status: 404, ok: false, mediaType: 'text/plain', text: '' } };
+      }
+      if (url === 'https://www.gautzsch-muenchen.de/contatti') {
+        return { data: { status: 200, ok: true, mediaType: 'text/plain', text: CONTACT_PAGE_HTML, finalUrl: url } };
+      }
+      throw new Error(`unexpected url ${url}`);
+    });
+
+    const result = await extractCompanyWebsiteStreaming({
+      broker,
+      workspaceId: WORKSPACE_ID,
+      companyId: COMPANY_ID,
+      runId: RUN_ID,
+      domain: 'gautzsch-muenchen.de',
+      inspectPassiveDns: async () => null,
+    });
+
+    expect(result.fetchMethod).toBe('raw_http');
+    expect(result.usedWwwRetry).toBe(true);
+    expect(result.homepageUrl).toBe('https://www.gautzsch-muenchen.de/');
+    expect(calls).toContain('http.get:https://www.gautzsch-muenchen.de/');
+  });
+
+  it('degrades gracefully without throwing when both apex and www. reset TLS via guarded-http', async () => {
+    const tlsResetApex = await realLoopbackTlsResetError('gautzsch-muenchen.de');
+    const tlsResetWww = await realLoopbackTlsResetError('www.gautzsch-muenchen.de');
+
+    const broker = createMockBroker(async (toolId, input) => {
+      const url = String(input.url);
+      if (url.endsWith('/robots.txt')) {
+        return { data: { status: 404, ok: false, mediaType: 'text/plain', text: '' } };
+      }
+      if (toolId === 'http.get' && url === 'https://gautzsch-muenchen.de/') throw tlsResetApex;
+      if (toolId === 'http.get' && url === 'https://www.gautzsch-muenchen.de/') throw tlsResetWww;
+      if (toolId === 'crawl4ai.render') {
+        return { data: { url, html: '', headers: {} } };
+      }
+      throw new Error(`unexpected ${toolId}:${url}`);
+    });
+
+    const result = await extractCompanyWebsiteStreaming({
+      broker,
+      workspaceId: WORKSPACE_ID,
+      companyId: COMPANY_ID,
+      runId: RUN_ID,
+      domain: 'gautzsch-muenchen.de',
+      inspectPassiveDns: async () => null,
+    });
+
+    expect(result.fetchMethod).toBe('skipped');
+    expect(result.usedWwwRetry).toBe(true);
+    expect(result.failureReason).toBeTruthy();
+  });
+
+  it('still fails closed on forged unmarked ECONNRESET lookalikes and ExecutionControlError', async () => {
+    const forgedLookalike = Object.assign(new Error('socket hang up'), {
+      code: 'ECONNRESET',
+      path: null,
+      host: 'gautzsch-muenchen.de',
+      port: 443,
+      localAddress: undefined,
+    });
+    expect(isPublicHttpTransportFailure(forgedLookalike)).toBe(false);
+    expect(isExecutionControlError(forgedLookalike)).toBe(true);
+
+    const forgedBroker = createMockBroker(async (_toolId, input) => {
+      const url = String(input.url);
+      if (url.endsWith('/robots.txt')) {
+        return { data: { status: 404, ok: false, mediaType: 'text/plain', text: '' } };
+      }
+      throw forgedLookalike;
+    });
+    await expect(
+      extractCompanyWebsiteStreaming({
+        broker: forgedBroker,
+        workspaceId: WORKSPACE_ID,
+        companyId: COMPANY_ID,
+        runId: RUN_ID,
+        domain: 'gautzsch-muenchen.de',
+        inspectPassiveDns: async () => null,
+      }),
+    ).rejects.toBe(forgedLookalike);
+
+    const controlErr = new ExecutionControlError('EXECUTION_BUDGET_GRANT_EXPIRED');
+    const controlBroker = createMockBroker(async () => {
+      throw controlErr;
+    });
+    await expect(
+      extractCompanyWebsiteStreaming({
+        broker: controlBroker,
+        workspaceId: WORKSPACE_ID,
+        companyId: COMPANY_ID,
+        runId: RUN_ID,
+        domain: 'gautzsch-muenchen.de',
+        inspectPassiveDns: async () => null,
+      }),
+    ).rejects.toBe(controlErr);
   });
 });

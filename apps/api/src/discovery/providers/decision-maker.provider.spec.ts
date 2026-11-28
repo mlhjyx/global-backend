@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { once } from 'node:events';
+import { createServer as createNetServer, type Server as NetServer } from 'node:net';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { requestPublicHttp } from '../../adapters/guarded-http';
 
 vi.mock('../../adapters/robots', () => ({ isAllowedByRobots: vi.fn(async () => true) }));
 
@@ -638,5 +641,91 @@ describe('DecisionMakerProvider Batch 1.4-D multilingual HTTP-first & www TLS re
     expect(calls.some((c) => c.tool === 'http.get' && c.url === 'https://js-nav.it/sitemap.xml')).toBe(true);
     expect(calls.some((c) => c.tool === 'http.get' && c.url === 'https://js-nav.it/azienda/direzione')).toBe(true);
     expect(people.map((p) => p.fullName)).toEqual(['Page Person']);
+  });
+});
+
+describe('DecisionMakerProvider real guarded-http TLS ECONNRESET handling', () => {
+  const servers: NetServer[] = [];
+
+  afterEach(async () => {
+    await Promise.all(
+      servers.splice(0).map(
+        (server) => new Promise<void>((resolve) => server.close(() => resolve())),
+      ),
+    );
+  });
+
+  async function realTlsReset(hostname: string): Promise<Error> {
+    const server = createNetServer((socket) => socket.destroy());
+    servers.push(server);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('test server did not bind');
+    return requestPublicHttp(
+      `https://${hostname}:${address.port}/`,
+      { timeoutMs: 5_000 },
+      {
+        resolver: async (raw) => ({
+          url: new URL(raw),
+          ip: '127.0.0.1',
+          family: 4,
+          addresses: [{ address: '127.0.0.1', family: 4 }],
+        }),
+      },
+    ).then(
+      () => {
+        throw new Error('expected TLS reset');
+      },
+      (err: unknown) => err as Error,
+    );
+  }
+
+  it('absorbs real guarded-http TLS ECONNRESET on home/sitemap/impressum http.get probes without throwing', async () => {
+    const tlsReset = await realTlsReset('gautzsch-muenchen.de');
+    const broker = {
+      invoke: vi.fn(async (tool: string, input: { url?: string }) => {
+        if (tool === 'http.get') throw tlsReset;
+        if (tool === 'crawl4ai.fetch' && input.url === 'https://gautzsch-muenchen.de/') {
+          return {
+            data: {
+              url: input.url,
+              text: `HOMEPAGE-TEAM-BLOCK ${'Geschaeftsfuehrung Photovoltaik Grosshandel Muenchen '.repeat(10)}`,
+            },
+          };
+        }
+        return { data: { url: input.url ?? '', text: '' } };
+      }),
+    } as unknown as ExecutionBroker;
+
+    const provider = new DecisionMakerProvider({ gateway: {} as never, broker });
+    const people = await provider.findDecisionMakers(
+      { domain: 'gautzsch-muenchen.de', name: 'Gautzsch', country: 'DE' },
+      { workspaceId: 'w', runId: 'r', artifactSubject: { subjectType: 'company', subjectId: 'c1' } } as never,
+    );
+
+    expect(people.map((p) => p.fullName)).toEqual(['Home Person']);
+  });
+
+  it('still fails closed on forged unmarked ECONNRESET lookalike during http.get', async () => {
+    const forged = Object.assign(new Error('socket hang up'), {
+      code: 'ECONNRESET',
+      host: 'gautzsch-muenchen.de',
+      port: 443,
+    });
+    const broker = {
+      invoke: vi.fn(async (tool: string) => {
+        if (tool === 'http.get') throw forged;
+        return { data: { url: 'https://gautzsch-muenchen.de/', text: 'short' } };
+      }),
+    } as unknown as ExecutionBroker;
+
+    const provider = new DecisionMakerProvider({ gateway: {} as never, broker });
+    await expect(
+      provider.findDecisionMakers(
+        { domain: 'gautzsch-muenchen.de', name: 'Gautzsch', country: 'DE' },
+        { workspaceId: 'w', runId: 'r', artifactSubject: { subjectType: 'company', subjectId: 'c1' } } as never,
+      ),
+    ).rejects.toBe(forged);
   });
 });

@@ -17,6 +17,7 @@ import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import type { CrawlResult } from '../../adapters/web-crawler';
 import type { HttpGetOutput } from '../../tools/source-tools';
 import { extractSameSiteLinks } from '../../adapters/site-links';
+import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import { isAllowedByRobots } from '../../adapters/robots';
 import {
   ContactDiscoveryAdapter,
@@ -352,7 +353,7 @@ export class DecisionMakerProvider {
       if (final?.kind !== 'impressum') return null;
       return { html: data.text.slice(0, MAX_STATUTORY_HTML_CHARS), url: final.url };
     } catch (error) {
-      if (isExecutionControlError(error)) throw error;
+      if (!isPublicHttpTransportFailure(error) && isExecutionControlError(error)) throw error;
       return null;
     }
   }
@@ -422,7 +423,7 @@ export class DecisionMakerProvider {
         const raw = await this.deps.broker!.invoke<{ url: string }, HttpGetOutput>('http.get', { url: candidate }, toolCtx);
         return { raw: raw.data, usedBase: candidate };
       } catch (err) {
-        if (isExecutionControlError(err)) throw err;
+        if (!isPublicHttpTransportFailure(err) && isExecutionControlError(err)) throw err;
       }
     }
     return null;
