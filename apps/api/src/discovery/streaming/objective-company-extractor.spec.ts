@@ -382,5 +382,18 @@ describe('objective-company-extractor (Wave 2 Track B)', () => {
       isImportedBuyer: true,
     });
     expect(writeBackFromObjectiveProfile).not.toHaveBeenCalled();
+
+    // 0-page / skipped / null extraction must NEVER write back as hot fact
+    await emitObjectiveProfileToSharedFacts(sharedFacts, {
+      profile,
+      extraction: null,
+      isImportedBuyer: false,
+    });
+    await emitObjectiveProfileToSharedFacts(sharedFacts, {
+      profile,
+      extraction: { ...ext, fetchMethod: 'skipped', pagesFetched: [] },
+      isImportedBuyer: false,
+    });
+    expect(writeBackFromObjectiveProfile).not.toHaveBeenCalled();
   });
 });

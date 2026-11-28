@@ -255,8 +255,16 @@ export async function processStreamingL1MicroBatchHelper(
                 })
               ).profile;
 
-        // Unconditional live objective writeback to Track A 7-layer graph (never gated on fitVerdict).
-        if (!resolved.sharedFactHit && effectiveDomain && !isImportedBuyer) {
+        // Unconditional live objective writeback to Track A 7-layer graph (never gated on fitVerdict,
+        // but strictly requiring an actual fetched page so dead/404/skipped domains never poison hot cache).
+        if (
+          !resolved.sharedFactHit &&
+          effectiveDomain &&
+          !isImportedBuyer &&
+          extraction &&
+          extraction.fetchMethod !== 'skipped' &&
+          extraction.pagesFetched.length > 0
+        ) {
           await emitObjectiveProfileToSharedFacts(deps.sharedFacts, {
             profile: objectiveProfile,
             extraction,

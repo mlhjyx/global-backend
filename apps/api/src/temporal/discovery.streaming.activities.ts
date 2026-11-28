@@ -22,7 +22,11 @@ import type { StreamingCompanyExtraction } from '../discovery/streaming/raw-http
 import { createCrawlSingleflightFromEnv, type CrawlSingleflight } from '../discovery/streaming/crawl-singleflight';
 import { createFitIcpCacheFromEnv, type FitIcpCache } from '../discovery/streaming/fit-icp-cache';
 import { resolveL1ExtractionWithSharedFacts } from '../discovery/streaming/domain-resolver';
-import { recallAndMaterializeSharedPoolForL0 } from '../discovery/streaming/streaming-l0-shared-recall';
+import {
+  materializeSharedPoolCandidatesInTx,
+  recallSharedPoolCandidatesForL0,
+  type L0IcpRecallDescriptor,
+} from '../discovery/streaming/streaming-l0-shared-recall';
 import {
   createSharedFactsHookFromEnv,
   normalizeCompanyDomain,
@@ -266,7 +270,9 @@ export function createStreamingDiscoveryActivities(deps: {
       },
     ): Promise<{ companyIds: string[] }> {
       await ensureRunBudget(args);
-      return deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+
+      // Step 1 (short read tx): load search-materialized companies & ICP criteria without holding tx across pool/Redis I/O.
+      const { searchCompanies, icp } = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const rawRecords = await tx.rawSourceRecord.findMany({
           where: { runId: args.runId, ingestStatus: 'ACCEPTED', ingestVersion: 'raw-source/v2' },
           select: { id: true },
@@ -282,37 +288,69 @@ export function createStreamingDiscoveryActivities(deps: {
           0,
           MAX_STREAMING_L1_COMPANIES,
         );
-        const searchCompanies =
+        const foundCompanies =
           uniqueIds.length > 0
             ? await tx.canonicalCompany.findMany({
                 where: { id: { in: uniqueIds }, status: { not: 'SUPPRESSED' } },
                 select: { id: true, name: true, domain: true, country: true },
               })
             : [];
-        const { companies, sharedPoolRecalledCount } = await recallAndMaterializeSharedPoolForL0({
-          tx,
-          workspaceId: args.workspaceId,
-          icpId: args.icpId,
-          existingCompanies: searchCompanies,
-          maxTotalCompanies: MAX_STREAMING_L1_COMPANIES,
-          sharedFacts,
-        });
-        const companyIds = companies.map((c) => c.id);
-        if (companyIds.length > 0) {
-          await tx.discoveryCompanyJob.createMany({
-            data: companyIds.map((companyId) => ({
-              workspaceId: args.workspaceId,
-              runId: args.runId,
-              canonicalCompanyId: companyId,
-              stage: 'queued',
-            })),
-            skipDuplicates: true,
+        const icpModel = (tx as { icpDefinition?: { findUnique?: unknown } }).icpDefinition;
+        const foundIcp: L0IcpRecallDescriptor | null =
+          typeof icpModel?.findUnique === 'function'
+            ? await tx.icpDefinition.findUnique({
+                where: { id: args.icpId },
+                select: { name: true, targetMarkets: true, exclusions: true, companyAttributes: true },
+              })
+            : null;
+        return { searchCompanies: foundCompanies, icp: foundIcp };
+      });
+
+      // Step 2 (OUTSIDE tx): recall Track A shared-pool candidates so pgReader/Redis never nest inside withWorkspace.
+      const recalledCandidates = await recallSharedPoolCandidatesForL0({
+        icp,
+        existingCompanies: searchCompanies,
+        maxTotalCompanies: MAX_STREAMING_L1_COMPANIES,
+        sharedFacts,
+      });
+
+      // Step 3 (bounded tx, 30s timeout, zero nested pool/Redis I/O): suppression-locked materialization + job enqueue.
+      const { companies, sharedPoolRecalledCount } = await deps.prisma.withWorkspace(
+        args.workspaceId,
+        async (tx) => {
+          const materialized = await materializeSharedPoolCandidatesInTx({
+            tx,
+            workspaceId: args.workspaceId,
+            existingCompanies: searchCompanies,
+            recalledCandidates,
+            maxTotalCompanies: MAX_STREAMING_L1_COMPANIES,
           });
-        }
-        const l0Advisories =
-          companies.length > 0
-            ? await sharedFacts.inspectL0Domains(companies.slice(0, 20).map((c) => c.domain))
-            : new Map<string, L0DomainAdvisory>();
+          const mergedIds = materialized.companies.map((c) => c.id);
+          if (mergedIds.length > 0) {
+            await tx.discoveryCompanyJob.createMany({
+              data: mergedIds.map((companyId) => ({
+                workspaceId: args.workspaceId,
+                runId: args.runId,
+                canonicalCompanyId: companyId,
+                stage: 'queued',
+              })),
+              skipDuplicates: true,
+            });
+          }
+          return materialized;
+        },
+        { timeout: 30_000 },
+      );
+      const companyIds = companies.map((c) => c.id);
+
+      // Step 4 (OUTSIDE tx): inspect L0 cooldown/shared-fact advisories via pgReader/Redis without holding a tx.
+      const l0Advisories =
+        companies.length > 0
+          ? await sharedFacts.inspectL0Domains(companies.slice(0, 20).map((c) => c.domain))
+          : new Map<string, L0DomainAdvisory>();
+
+      // Step 5 (short stats tx): update DiscoveryRun progress & emit L0/L1 phase events.
+      await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
         const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
         if (run) {
@@ -367,8 +405,9 @@ export function createStreamingDiscoveryActivities(deps: {
             payload: { phase: 'l1_extract_fit', total: companyIds.length },
           });
         }
-        return { companyIds };
       });
+
+      return { companyIds };
     },
 
     async processStreamingL1Company(

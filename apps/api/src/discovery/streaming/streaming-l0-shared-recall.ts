@@ -1,7 +1,11 @@
 import type { Prisma } from '@prisma/client';
 import { companyIdentity } from '../identity';
-import { canonicalizeSuppressionValue } from '../suppression-value';
-import type { SharedPoolRecallQuery } from '../shared-pool-recall';
+import { lockWorkspaceSuppressionPolicy } from '../suppression-policy-lock';
+import { companyMatchesSuppression } from '../suppression-value';
+import type {
+  SharedPoolRecallCandidate,
+  SharedPoolRecallQuery,
+} from '../shared-pool-recall';
 import type { ObjectiveTradeRole } from '../../shared-facts';
 import {
   normalizeCompanyDomain,
@@ -11,11 +15,13 @@ import {
 /**
  * Live Track A + Track B L0 Shared-Pool Recall & Materialization Bridge (Wave 2).
  *
- * Queries Track A's concrete `SharedFactsStreamingHook.recallCandidates(...)` (backed by
- * `SharedPoolRecallService` / `platform_shared.company_fact`) using tenant ICP criteria,
- * filters out suppressed or already-recalled domains, and materializes zero-PII corporate
- * rows into the tenant's `canonical_company` table so hot/warm shared-pool entities enter
- * Track B's micro-batch L1 qualification immediately without external search latency.
+ * Split strictly into two phases so Prisma interactive transactions NEVER hold a connection
+ * while awaiting Track A's `sharedFacts.recallCandidates(...)` (avoiding P2024 pool deadlock
+ * and P2028 5s interactive tx timeout):
+ *  1. `recallSharedPoolCandidatesForL0`: runs OUTSIDE any DB transaction.
+ *  2. `materializeSharedPoolCandidatesInTx`: runs INSIDE a bounded workspace transaction,
+ *     holding `lockWorkspaceSuppressionPolicy` and gating on BOTH `domain` & `company_name`
+ *     suppressions before upserting zero-PII corporate rows.
  */
 
 export interface L0CompanySummary {
@@ -23,6 +29,13 @@ export interface L0CompanySummary {
   readonly name: string;
   readonly domain: string | null;
   readonly country: string | null;
+}
+
+export interface L0IcpRecallDescriptor {
+  readonly name?: string | null;
+  readonly targetMarkets?: unknown;
+  readonly exclusions?: unknown;
+  readonly companyAttributes?: unknown;
 }
 
 const VALID_TRADE_ROLES: ReadonlySet<string> = new Set<ObjectiveTradeRole>([
@@ -111,15 +124,16 @@ function extractTradeRoles(raw: readonly string[]): ObjectiveTradeRole[] {
 }
 
 export function buildSharedPoolRecallQueryFromIcp(
-  icp: {
-    readonly name?: string | null;
-    readonly targetMarkets?: unknown;
-    readonly exclusions?: unknown;
-    readonly companyAttributes?: unknown;
-  },
+  icp: L0IcpRecallDescriptor,
   limit: number,
 ): SharedPoolRecallQuery {
-  const countries = [...new Set(asStringList(icp.targetMarkets, 30).map(normalizeCountryCode).filter((c): c is string => c !== null))];
+  const countries = [
+    ...new Set(
+      asStringList(icp.targetMarkets, 30)
+        .map(normalizeCountryCode)
+        .filter((c): c is string => c !== null),
+    ),
+  ];
   const attrs = isPlainRecord(icp.companyAttributes) ? icp.companyAttributes : {};
   const buyerSpec = isPlainRecord(attrs.buyer_spec) ? attrs.buyer_spec : {};
 
@@ -164,42 +178,62 @@ export function buildSharedPoolRecallQueryFromIcp(
   };
 }
 
-export async function recallAndMaterializeSharedPoolForL0(params: {
-  readonly tx: Prisma.TransactionClient;
-  readonly workspaceId: string;
-  readonly icpId: string;
+/**
+ * Phase 1 (OUTSIDE any Prisma transaction): queries Track A's `SharedFactsStreamingHook.recallCandidates(...)`
+ * so `pgReader` / Redis calls never nest inside an open tenant interactive transaction.
+ */
+export async function recallSharedPoolCandidatesForL0(params: {
+  readonly icp: L0IcpRecallDescriptor | null;
   readonly existingCompanies: readonly L0CompanySummary[];
   readonly maxTotalCompanies: number;
   readonly sharedFacts: SharedFactsStreamingHook;
+}): Promise<readonly SharedPoolRecallCandidate[]> {
+  const remainingSlots = Math.max(0, params.maxTotalCompanies - params.existingCompanies.length);
+  if (!params.sharedFacts.isEnabled() || !params.icp || remainingSlots === 0) {
+    return [];
+  }
+  const recallQuery = buildSharedPoolRecallQueryFromIcp(params.icp, remainingSlots);
+  const recallResult = await params.sharedFacts.recallCandidates(recallQuery).catch(() => null);
+  return recallResult?.candidates ?? [];
+}
+
+/**
+ * Phase 2 (INSIDE a bounded tenant transaction with ZERO nested pool/Redis I/O):
+ * acquires the tenant suppression-policy advisory lock, checks BOTH `domain` & `company_name`
+ * suppressions via `companyMatchesSuppression`, and materializes non-suppressed recalled rows.
+ */
+export async function materializeSharedPoolCandidatesInTx(params: {
+  readonly tx: Prisma.TransactionClient;
+  readonly workspaceId: string;
+  readonly existingCompanies: readonly L0CompanySummary[];
+  readonly recalledCandidates: readonly SharedPoolRecallCandidate[];
+  readonly maxTotalCompanies: number;
 }): Promise<{
   readonly companies: L0CompanySummary[];
   readonly sharedPoolRecalledCount: number;
 }> {
   const baseCompanies = [...params.existingCompanies];
-  const remainingSlots = Math.max(0, params.maxTotalCompanies - baseCompanies.length);
-  if (!params.sharedFacts.isEnabled() || remainingSlots === 0) {
+  if (params.recalledCandidates.length === 0 || baseCompanies.length >= params.maxTotalCompanies) {
     return { companies: baseCompanies, sharedPoolRecalledCount: 0 };
   }
 
-  const icpModel = (params.tx as { icpDefinition?: { findUnique?: unknown } }).icpDefinition;
-  const companyModel = (params.tx as { canonicalCompany?: { upsert?: unknown } }).canonicalCompany;
-  if (typeof icpModel?.findUnique !== 'function' || typeof companyModel?.upsert !== 'function') {
+  const companyModel = (params.tx as { canonicalCompany?: { upsert?: unknown; findUnique?: unknown } }).canonicalCompany;
+  if (typeof companyModel?.upsert !== 'function') {
     return { companies: baseCompanies, sharedPoolRecalledCount: 0 };
   }
 
-  const icp = await params.tx.icpDefinition.findUnique({
-    where: { id: params.icpId },
-    select: { name: true, targetMarkets: true, exclusions: true, companyAttributes: true },
-  });
-  if (!icp) {
-    return { companies: baseCompanies, sharedPoolRecalledCount: 0 };
+  if (typeof (params.tx as { $queryRaw?: unknown }).$queryRaw === 'function') {
+    await lockWorkspaceSuppressionPolicy(params.tx, params.workspaceId);
   }
 
-  const recallQuery = buildSharedPoolRecallQueryFromIcp(icp, remainingSlots);
-  const recallResult = await params.sharedFacts.recallCandidates(recallQuery).catch(() => null);
-  if (!recallResult || recallResult.candidates.length === 0) {
-    return { companies: baseCompanies, sharedPoolRecalledCount: 0 };
-  }
+  const suppressionModel = (params.tx as { suppressionRecord?: { findMany?: unknown } }).suppressionRecord;
+  const suppressions: ReadonlyArray<{ type: string; value: string }> =
+    typeof suppressionModel?.findMany === 'function'
+      ? await params.tx.suppressionRecord.findMany({
+          where: { type: { in: ['domain', 'company_name'] } },
+          select: { type: true, value: true },
+        })
+      : [];
 
   const existingDomains = new Set(
     baseCompanies
@@ -208,28 +242,39 @@ export async function recallAndMaterializeSharedPoolForL0(params: {
   );
   const existingIds = new Set(baseCompanies.map((c) => c.id));
 
-  const suppressedDomains = new Set<string>();
-  const suppressionModel = (params.tx as { suppressionRecord?: { findMany?: unknown } }).suppressionRecord;
-  if (typeof suppressionModel?.findMany === 'function') {
-    const rows = await params.tx.suppressionRecord.findMany({
-      where: { type: 'domain' },
-      select: { value: true },
-    });
-    for (const row of rows) {
-      const canonical = canonicalizeSuppressionValue('domain', row.value);
-      if (canonical) suppressedDomains.add(canonical);
-    }
-  }
-
   let recalledCount = 0;
-  for (const candidate of recallResult.candidates) {
+  for (const candidate of params.recalledCandidates) {
     if (baseCompanies.length >= params.maxTotalCompanies) break;
     const domain = normalizeCompanyDomain(candidate.profile.domain);
-    if (!domain || existingDomains.has(domain) || suppressedDomains.has(domain)) continue;
+    if (!domain || existingDomains.has(domain)) continue;
 
     const name = candidate.profile.legalName?.trim() || domain;
+    if (companyMatchesSuppression(suppressions, { name, domain })) continue;
+
     const country = candidate.profile.country?.trim().toUpperCase() || null;
     const { dedupeKey } = companyIdentity({ name, domain, country });
+
+    // Check existing canonical row first if findUnique is present so an already-suppressed row is never touched.
+    if (typeof companyModel.findUnique === 'function') {
+      const prior = await params.tx.canonicalCompany.findUnique({
+        where: { workspaceId_dedupeKey: { workspaceId: params.workspaceId, dedupeKey } },
+        select: { id: true, name: true, domain: true, country: true, status: true },
+      });
+      if (prior) {
+        if (
+          prior.status === 'SUPPRESSED' ||
+          existingIds.has(prior.id) ||
+          companyMatchesSuppression(suppressions, { name: prior.name, domain: prior.domain })
+        ) {
+          continue;
+        }
+        existingDomains.add(domain);
+        existingIds.add(prior.id);
+        baseCompanies.push({ id: prior.id, name: prior.name, domain: prior.domain, country: prior.country });
+        recalledCount += 1;
+        continue;
+      }
+    }
 
     const upserted = await params.tx.canonicalCompany.upsert({
       where: {
@@ -256,7 +301,13 @@ export async function recallAndMaterializeSharedPoolForL0(params: {
       select: { id: true, name: true, domain: true, country: true, status: true },
     });
 
-    if (upserted.status === 'SUPPRESSED' || existingIds.has(upserted.id)) continue;
+    if (
+      upserted.status === 'SUPPRESSED' ||
+      existingIds.has(upserted.id) ||
+      companyMatchesSuppression(suppressions, { name: upserted.name, domain: upserted.domain })
+    ) {
+      continue;
+    }
     existingDomains.add(domain);
     existingIds.add(upserted.id);
     baseCompanies.push({

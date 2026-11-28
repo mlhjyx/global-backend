@@ -592,7 +592,15 @@ export async function emitObjectiveProfileToSharedFacts(
     readonly companyAttributes?: Record<string, unknown> | null;
   },
 ): Promise<void> {
-  if (input.isImportedBuyer || !sharedFacts.canWrite()) return;
+  if (
+    input.isImportedBuyer ||
+    !sharedFacts.canWrite() ||
+    !input.extraction ||
+    input.extraction.fetchMethod === 'skipped' ||
+    input.extraction.pagesFetched.length === 0
+  ) {
+    return;
+  }
   if (typeof sharedFacts.writeBackFromObjectiveProfile === 'function') {
     const p = input.profile;
     await sharedFacts

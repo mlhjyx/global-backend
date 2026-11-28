@@ -116,9 +116,30 @@ describe('Live Track A + Track B Streaming DI Integration (L0 Shared-Pool Recall
             dedupeKey: 'd:private-crm-buyer.de',
             attributes: { source: 'imported_buyer' },
           },
+          {
+            id: 'c-dead-1',
+            workspaceId: WS_1,
+            name: 'Dead Site Solar GmbH',
+            domain: 'dead-site.de',
+            country: 'DE',
+            industry: 'Solar Energy',
+            status: 'NEW',
+            dedupeKey: 'd:dead-site.de',
+            attributes: {},
+          },
         ],
       ],
       [WS_2, []],
+      ['10000000-0000-4000-8000-000000000033', []],
+    ]);
+
+    const WS_3 = '10000000-0000-4000-8000-000000000033';
+    const RUN_3 = '20000000-0000-4000-8000-000000000033';
+    const REQ_SHA_3 = '3'.repeat(64);
+    const suppressionsByWs = new Map<string, Array<{ type: string; value: string }>>([
+      [WS_1, []],
+      [WS_2, []],
+      [WS_3, [{ type: 'company_name', value: 'Helios Solar Distribuzione S.r.l.' }]],
     ]);
 
     const icps = new Map<string, Record<string, unknown>>([
@@ -181,100 +202,152 @@ describe('Live Track A + Track B Streaming DI Integration (L0 Shared-Pool Recall
           phases: {},
         },
       ],
+      [
+        RUN_3,
+        {
+          id: RUN_3,
+          status: 'RUNNING',
+          createdAt: new Date('2026-11-28T10:10:00.000Z'),
+          completedAt: null,
+          stats: { streaming: createInitialStreamingProgress(RUN_3, { now: '2026-11-28T10:10:00.000Z' }) },
+          phases: {},
+        },
+      ],
     ]);
 
     const leadsUpserted: Array<{ workspaceId: string; canonicalCompanyId: string; fitVerdict: string }> = [];
     let upsertSeq = 0;
+    let activeTxDepth = 0;
+    const advisoryLocksTaken: string[] = [];
+
+    const origRecall = sharedFactsHook.recallCandidates.bind(sharedFactsHook);
+    const recallTxDepths: number[] = [];
+    vi.spyOn(sharedFactsHook, 'recallCandidates').mockImplementation(async (query) => {
+      recallTxDepths.push(activeTxDepth);
+      return origRecall(query);
+    });
+    const origInspect = sharedFactsHook.inspectL0Domains.bind(sharedFactsHook);
+    const inspectTxDepths: number[] = [];
+    vi.spyOn(sharedFactsHook, 'inspectL0Domains').mockImplementation(async (domains, nowMs, cat) => {
+      inspectTxDepths.push(activeTxDepth);
+      return origInspect(domains, nowMs, cat);
+    });
 
     const prisma = {
       withWorkspace: vi.fn(async (workspaceId: string, fn: (tx: unknown) => Promise<unknown>) => {
-        const wsCompanies = companiesByWs.get(workspaceId) ?? [];
-        const tx = {
-          icpDefinition: {
-            findUnique: vi.fn(async ({ where }: { where: { id: string } }) => icps.get(where.id) ?? null),
-          },
-          canonicalCompany: {
-            findMany: vi.fn(async ({ where }: { where?: { id?: { in?: string[] } } }) => {
-              const ids = where?.id?.in;
-              return ids ? wsCompanies.filter((c) => ids.includes(c.id)) : wsCompanies;
-            }),
-            findUnique: vi.fn(async ({ where }: { where: { id: string } }) => wsCompanies.find((c) => c.id === where.id) ?? null),
-            upsert: vi.fn(
-              async ({
-                where,
-                create,
-              }: {
-                where: { workspaceId_dedupeKey: { workspaceId: string; dedupeKey: string } };
-                create: {
-                  workspaceId: string;
-                  name: string;
-                  domain: string | null;
-                  country: string | null;
-                  dedupeKey: string;
-                  status: string;
-                  attributes: Record<string, unknown>;
-                };
-              }) => {
-                const existing = wsCompanies.find((c) => c.dedupeKey === where.workspaceId_dedupeKey.dedupeKey);
-                if (existing) return existing;
-                upsertSeq += 1;
-                const created = {
-                  id: `ws2-recalled-${upsertSeq}`,
-                  industry: null,
-                  ...create,
-                };
-                wsCompanies.push(created);
-                companiesByWs.set(workspaceId, wsCompanies);
-                return created;
-              },
-            ),
-            update: vi.fn(async () => ({})),
-            updateMany: vi.fn(async () => ({ count: 1 })),
-          },
-          importedBuyer: {
-            findFirst: vi.fn(async ({ where }: { where: { canonicalCompanyId: string } }) =>
-              where.canonicalCompanyId === 'c-imported-1' ? { id: 'imp-1' } : null,
-            ),
-          },
-          rawSourceRecord: { findMany: vi.fn(async () => []) },
-          identityLink: { findMany: vi.fn(async () => []) },
-          suppressionRecord: { findMany: vi.fn(async () => []), findFirst: vi.fn(async () => null) },
-          sourcePolicy: { findUnique: vi.fn(async () => null) },
-          discoveryCompanyJob: {
-            createMany: vi.fn(async () => ({ count: 1 })),
-            updateMany: vi.fn(async () => ({ count: 1 })),
-          },
-          discoveryRun: {
-            findUnique: vi.fn(async ({ where }: { where: { id: string } }) => runs.get(where.id) ?? null),
-            update: vi.fn(async ({ where, data }: { where: { id: string }; data: { stats?: Record<string, unknown>; phases?: Record<string, unknown> } }) => {
-              const run = runs.get(where.id);
-              if (run) {
-                if (data.stats) run.stats = data.stats;
-                if (data.phases) run.phases = data.phases;
+        activeTxDepth += 1;
+        try {
+          const wsCompanies = companiesByWs.get(workspaceId) ?? [];
+          const wsSuppressions = suppressionsByWs.get(workspaceId) ?? [];
+          const tx = {
+            icpDefinition: {
+              findUnique: vi.fn(async ({ where }: { where: { id: string } }) => icps.get(where.id) ?? null),
+            },
+            canonicalCompany: {
+              findMany: vi.fn(async ({ where }: { where?: { id?: { in?: string[] } } }) => {
+                const ids = where?.id?.in;
+                return ids ? wsCompanies.filter((c) => ids.includes(c.id)) : wsCompanies;
+              }),
+              findUnique: vi.fn(
+                async ({
+                  where,
+                }: {
+                  where: { id?: string; workspaceId_dedupeKey?: { workspaceId: string; dedupeKey: string } };
+                }) => {
+                  if (where.id) return wsCompanies.find((c) => c.id === where.id) ?? null;
+                  if (where.workspaceId_dedupeKey) {
+                    return wsCompanies.find((c) => c.dedupeKey === where.workspaceId_dedupeKey!.dedupeKey) ?? null;
+                  }
+                  return null;
+                },
+              ),
+              upsert: vi.fn(
+                async ({
+                  where,
+                  create,
+                }: {
+                  where: { workspaceId_dedupeKey: { workspaceId: string; dedupeKey: string } };
+                  create: {
+                    workspaceId: string;
+                    name: string;
+                    domain: string | null;
+                    country: string | null;
+                    dedupeKey: string;
+                    status: string;
+                    attributes: Record<string, unknown>;
+                  };
+                }) => {
+                  const existing = wsCompanies.find((c) => c.dedupeKey === where.workspaceId_dedupeKey.dedupeKey);
+                  if (existing) return existing;
+                  upsertSeq += 1;
+                  const created = {
+                    id: `ws2-recalled-${upsertSeq}`,
+                    industry: null,
+                    ...create,
+                  };
+                  wsCompanies.push(created);
+                  companiesByWs.set(workspaceId, wsCompanies);
+                  return created;
+                },
+              ),
+              update: vi.fn(async () => ({})),
+              updateMany: vi.fn(async () => ({ count: 1 })),
+            },
+            importedBuyer: {
+              findFirst: vi.fn(async ({ where }: { where: { canonicalCompanyId: string } }) =>
+                where.canonicalCompanyId === 'c-imported-1' ? { id: 'imp-1' } : null,
+              ),
+            },
+            rawSourceRecord: { findMany: vi.fn(async () => []) },
+            identityLink: { findMany: vi.fn(async () => []) },
+            suppressionRecord: {
+              findMany: vi.fn(async () => wsSuppressions),
+              findFirst: vi.fn(async () => null),
+            },
+            sourcePolicy: { findUnique: vi.fn(async () => null) },
+            discoveryCompanyJob: {
+              createMany: vi.fn(async () => ({ count: 1 })),
+              updateMany: vi.fn(async () => ({ count: 1 })),
+            },
+            discoveryRun: {
+              findUnique: vi.fn(async ({ where }: { where: { id: string } }) => runs.get(where.id) ?? null),
+              update: vi.fn(async ({ where, data }: { where: { id: string }; data: { stats?: Record<string, unknown>; phases?: Record<string, unknown> } }) => {
+                const run = runs.get(where.id);
+                if (run) {
+                  if (data.stats) run.stats = data.stats;
+                  if (data.phases) run.phases = data.phases;
+                }
+                return {};
+              }),
+            },
+            runEvent: {
+              aggregate: vi.fn(async () => ({ _max: { seq: 1n } })),
+              create: vi.fn(async () => ({})),
+            },
+            lead: {
+              findUnique: vi.fn(async () => null),
+              upsert: vi.fn(async ({ create }: { create: { workspaceId: string; canonicalCompanyId: string; fitVerdict: string } }) => {
+                leadsUpserted.push({
+                  workspaceId: create.workspaceId,
+                  canonicalCompanyId: create.canonicalCompanyId,
+                  fitVerdict: create.fitVerdict,
+                });
+                return { id: `lead-${leadsUpserted.length}` };
+              }),
+            },
+            contactPoint: { findFirst: vi.fn(async () => null), create: vi.fn(async () => ({ id: 'cp-1' })) },
+            canonicalContact: { findFirst: vi.fn(async () => null), create: vi.fn(async () => ({ id: 'ct-1' })) },
+            $queryRaw: vi.fn(async (sql: TemplateStringsArray, ...params: unknown[]) => {
+              if (sql.join('').includes('pg_advisory_xact_lock')) {
+                advisoryLocksTaken.push(String(params[0] ?? ''));
               }
-              return {};
+              return [{ locked: 'ok' }];
             }),
-          },
-          runEvent: {
-            aggregate: vi.fn(async () => ({ _max: { seq: 1n } })),
-            create: vi.fn(async () => ({})),
-          },
-          lead: {
-            findUnique: vi.fn(async () => null),
-            upsert: vi.fn(async ({ create }: { create: { workspaceId: string; canonicalCompanyId: string; fitVerdict: string } }) => {
-              leadsUpserted.push({
-                workspaceId: create.workspaceId,
-                canonicalCompanyId: create.canonicalCompanyId,
-                fitVerdict: create.fitVerdict,
-              });
-              return { id: `lead-${leadsUpserted.length}` };
-            }),
-          },
-          contactPoint: { findFirst: vi.fn(async () => null), create: vi.fn(async () => ({ id: 'cp-1' })) },
-          canonicalContact: { findFirst: vi.fn(async () => null), create: vi.fn(async () => ({ id: 'ct-1' })) },
-          $queryRaw: vi.fn(async () => [{ locked: 'ok' }]),
-        };
-        return fn(tx);
+          };
+          return await fn(tx);
+        } finally {
+          activeTxDepth -= 1;
+        }
       }),
     } as unknown as PrismaService;
 
@@ -297,6 +370,12 @@ describe('Live Track A + Track B Streaming DI Integration (L0 Shared-Pool Recall
         };
       }
       const host = parsed.hostname.replace(/^www\./u, '');
+      if (host === 'dead-site.de') {
+        return {
+          data: { ok: false, status: 404, finalUrl: target, text: '', contentType: 'text/html' },
+          costCents: 0,
+        };
+      }
       const body = htmlByDomain[host] ?? '<html><body>Not found</body></html>';
       return {
         data: { ok: true, status: 200, finalUrl: target, text: body, contentType: 'text/html' },
@@ -397,15 +476,15 @@ describe('Live Track A + Track B Streaming DI Integration (L0 Shared-Pool Recall
       fitCache: new FitIcpCache(new InMemoryFitIcpCacheBackend(), { ttlMs: 60_000 }),
     });
 
-    // ── Phase A: Tenant 1 runs L1 micro-batch on live + mismatch + imported_buyer companies ──
+    // ── Phase A: Tenant 1 runs L1 micro-batch on live + mismatch + imported_buyer + dead/404 companies ──
     const ws1Batch = await activities.processStreamingL1MicroBatch({
       ...makeAuthority(WS_1, RUN_1, REQ_SHA_1),
       runId: RUN_1,
       icpId: ICP_1,
-      companyIds: ['c-match-1', 'c-mismatch-1', 'c-imported-1'],
+      companyIds: ['c-match-1', 'c-mismatch-1', 'c-imported-1', 'c-dead-1'],
     });
 
-    expect(ws1Batch.results).toHaveLength(3);
+    expect(ws1Batch.results).toHaveLength(4);
     expect(ws1Batch.results.find((r) => r.companyId === 'c-match-1')?.verdict).toBe('match');
     expect(ws1Batch.results.find((r) => r.companyId === 'c-mismatch-1')?.verdict).toBe('mismatch');
 
@@ -427,6 +506,10 @@ describe('Live Track A + Track B Streaming DI Integration (L0 Shared-Pool Recall
     const storedImported = await entityGraphRepo.getByDomain('private-crm-buyer.de');
     expect(storedImported).toBeNull();
 
+    // Verify 0-page / 404 dead-site NEVER poisons platform_shared hot cache!
+    const storedDead = await entityGraphRepo.getByDomain('dead-site.de');
+    expect(storedDead).toBeNull();
+
     // ── Phase B: Tenant 2 runs L0 with 0 search records -> Track A L0 SharedPoolRecall injects helios-solar.it ──
     brokerCall.mockClear();
     llmTasksCalled.length = 0;
@@ -440,6 +523,11 @@ describe('Live Track A + Track B Streaming DI Integration (L0 Shared-Pool Recall
       candidatesRecalled: 0,
       canonicalUpserted: 0,
     });
+
+    // Verify ZERO nested Prisma pool transactions during recallCandidates / inspectL0Domains!
+    expect(recallTxDepths).toEqual([0]);
+    expect(inspectTxDepths).toEqual([0]);
+    expect(advisoryLocksTaken).toContain(`acquisition-suppression-policy:${WS_2}`);
 
     expect(ws2L0.companyIds).toHaveLength(1);
     const ws2RecalledCompany = companiesByWs.get(WS_2)?.[0];
@@ -465,5 +553,19 @@ describe('Live Track A + Track B Streaming DI Integration (L0 Shared-Pool Recall
     // Zero network crawl and zero objective-extraction LLM call for hot shared-pool hit!
     expect(brokerCall).not.toHaveBeenCalled();
     expect(llmTasksCalled).toEqual(['discovery.quick_judge']);
+
+    // ── Phase D: Tenant 3 has company_name suppression -> blocked from shared-pool materialization & enqueue ──
+    const ws3L0 = await activities.recordStreamingL0Complete({
+      ...makeAuthority(WS_3, RUN_3, REQ_SHA_3),
+      runId: RUN_3,
+      icpId: ICP_2,
+      queriesTotal: 1,
+      queriesCompleted: 1,
+      candidatesRecalled: 0,
+      canonicalUpserted: 0,
+    });
+    expect(advisoryLocksTaken).toContain(`acquisition-suppression-policy:${WS_3}`);
+    expect(ws3L0.companyIds).toEqual([]);
+    expect(companiesByWs.get(WS_3)).toEqual([]);
   });
 });
