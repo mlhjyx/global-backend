@@ -15,4 +15,15 @@ describe('durable model token facts', () => {
     expect(boundedModelUsage(original)).toEqual({ inputTokens: undefined, outputTokens: 4, gatewaySettlements: [] });
     expect(original.inputTokens).toBe(3_000_000_000);
   });
+  it('retains valid cachedInputTokens and strips invalid values', () => {
+    expect(boundedModelUsage({ inputTokens: 1000, outputTokens: 50, cachedInputTokens: 700 })).toEqual({
+      inputTokens: 1000,
+      outputTokens: 50,
+      cachedInputTokens: 700,
+    });
+    expect(boundedModelUsage({ inputTokens: 1000, outputTokens: 50, cachedInputTokens: -5 })).toEqual({
+      inputTokens: 1000,
+      outputTokens: 50,
+    });
+  });
 });

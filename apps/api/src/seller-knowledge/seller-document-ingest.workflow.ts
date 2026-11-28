@@ -12,6 +12,7 @@ const activities = proxyActivities<SellerDocumentActivities>({
 
 const QUEUED_RETRY_PATCH_ID = 'seller-document-queued-retry-v1';
 const DURABLE_RETRY_PATCH_ID = 'seller-document-durable-retry-v2';
+const FINALIZE_EXHAUSTED_PATCH_ID = 'seller-document-finalize-exhausted-v1';
 const TAIL_PAGES_PATCH_ID = 'seller-document-tail-pages-v1';
 const MAX_QUEUED_RETRIES = 3; // 冻结旧历史的重试次数
 const MIN_RETRY_SLEEP_SECONDS = 5;
@@ -43,6 +44,12 @@ export async function sellerDocumentIngestWorkflow(
       );
       await sleep((waitSeconds + RETRY_CLOCK_BUFFER_SECONDS) * 1000);
       current = await activities.processSellerDocument(input);
+    }
+    if (current.outcome === 'queued' && patched(FINALIZE_EXHAUSTED_PATCH_ID)) {
+      const res = await activities.finalizeExhaustedSellerDocument(input);
+      if (res.finalized) {
+        current = { documentId: input.documentId, outcome: 'failed_terminal' };
+      }
     }
   }
   if (

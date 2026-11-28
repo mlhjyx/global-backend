@@ -447,4 +447,29 @@ describe('enrichContactEmail：本地复用', () => {
     expect(brokenZb.calls).toBe(0);
     expect(onValidEmail).toHaveBeenCalledWith(PERSONAL_EMAIL);
   });
+
+  it('finder 返回 quota_exhausted 时立即按 6 小时冷却熔断，避免后续联系继续打爆 429', async () => {
+    const db = fakeDb();
+    let savedState: CircuitState = emptyCircuitState();
+    const circuits = {
+      load: vi.fn(async () => savedState),
+      save: vi.fn(async (_key: string, next: CircuitState) => {
+        savedState = next;
+      }),
+    };
+    const hunter = finder('hunter', {
+      status: 'error',
+      errorCode: 'quota_exhausted',
+      retryable: false,
+      costMicrousd: 0,
+      latencyMs: 25,
+      detail: 'hunter_http_429_quota_exhausted',
+    });
+    await enrichContactEmail(
+      depsFor(db, [hunter], [verifier('millionverifier', 'VALID')], { circuits }),
+      INPUT,
+    );
+    expect(savedState.status).toBe('OPEN');
+    expect(savedState.openDurationMs).toBe(6 * 60 * 60_000);
+  });
 });

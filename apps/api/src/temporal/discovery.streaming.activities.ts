@@ -618,56 +618,112 @@ export function createStreamingDiscoveryActivities(deps: {
         }
 
         throwIfActivityCancelled();
-        const resolvedExtraction = await resolveL1ExtractionWithSharedFacts({
-          sharedFacts,
-          broker: deps.broker,
-          prisma: deps.prisma,
-          workspaceId: args.workspaceId,
-          companyId: args.companyId,
-          runAccountKey: binding.accountKey,
-          company: loaded.company,
-          isImportedBuyer: loaded.isImportedBuyer,
-          ...(deps.urlContentCache ? { urlContentCache: deps.urlContentCache } : {}),
-        });
-        const effectiveDomain = resolvedExtraction.domain ?? loaded.company.domain;
-        const extraction = resolvedExtraction.extraction;
-        const { sharedFactHit, cooldownFlagged, cooldownRetryAfterDays } = resolvedExtraction;
+        const rawTimeoutMs = Number.parseInt(process.env.STREAMING_L1_COMPANY_TIMEOUT_MS ?? '', 10);
+        const l1CompanyTimeoutMs =
+          Number.isFinite(rawTimeoutMs) && rawTimeoutMs >= 5_000 ? rawTimeoutMs : 90_000;
+        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+        const l1Work = (async () => {
+          const resolvedExtraction = await resolveL1ExtractionWithSharedFacts({
+            sharedFacts,
+            broker: deps.broker,
+            prisma: deps.prisma,
+            workspaceId: args.workspaceId,
+            companyId: args.companyId,
+            runAccountKey: binding.accountKey,
+            company: loaded.company!,
+            isImportedBuyer: loaded.isImportedBuyer,
+            ...(deps.urlContentCache ? { urlContentCache: deps.urlContentCache } : {}),
+          });
+          const effectiveDomain = resolvedExtraction.domain ?? loaded.company!.domain;
+          const extraction = resolvedExtraction.extraction;
+          const { sharedFactHit, cooldownFlagged, cooldownRetryAfterDays } = resolvedExtraction;
 
-        const candidatePage = extraction?.overviewPage;
-        const overviewPage = candidatePage && await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
-          companyWebsiteDisplayAllowed(tx, candidatePage.url),
-        ) ? candidatePage : undefined;
+          const candidatePage = extraction?.overviewPage;
+          const overviewPage = candidatePage && await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
+            companyWebsiteDisplayAllowed(tx, candidatePage.url),
+          ) ? candidatePage : undefined;
 
-        throwIfActivityCancelled();
-        const fit = await judgeCompanyFitV3({
-          gateway: deps.gateway,
-          runtimeTelemetry: deps.runtimeTelemetry,
-          workspaceId: args.workspaceId,
-          runId: binding.accountKey,
-          authorizeExternalAction: () =>
-            deps.prisma.withWorkspace(args.workspaceId, (tx) =>
-              companyMayUseExternalProcessing(tx, args.workspaceId, args.companyId),
-            ),
-          icp: {
-            name: loaded.icp.name,
-            targetMarkets: loaded.icp.targetMarkets,
-            exclusions: loaded.icp.exclusions,
-            companyAttributes: loaded.icp.companyAttributes,
-          },
-          company: {
-            id: loaded.company.id,
-            name: loaded.company.name,
-            domain: effectiveDomain,
-            country: loaded.company.country,
-            industry: loaded.company.industry,
-            title: extraction?.title ?? null,
-            metaDescription: extraction?.metaDescription ?? null,
-            visibleText: extraction?.visibleText ?? '',
-            channelsSummary: buildChannelsSummary(extraction),
-            jsonLdSummary: extraction?.jsonLd.descriptions.join(' ') || null,
+          throwIfActivityCancelled();
+          const fit = await judgeCompanyFitV3({
+            gateway: deps.gateway,
+            runtimeTelemetry: deps.runtimeTelemetry,
+            workspaceId: args.workspaceId,
+            runId: binding.accountKey,
+            authorizeExternalAction: () =>
+              deps.prisma.withWorkspace(args.workspaceId, (tx) =>
+                companyMayUseExternalProcessing(tx, args.workspaceId, args.companyId),
+              ),
+            icp: {
+              name: loaded.icp!.name,
+              targetMarkets: loaded.icp!.targetMarkets,
+              exclusions: loaded.icp!.exclusions,
+              companyAttributes: loaded.icp!.companyAttributes,
+            },
+            company: {
+              id: loaded.company!.id,
+              name: loaded.company!.name,
+              domain: effectiveDomain,
+              country: loaded.company!.country,
+              industry: loaded.company!.industry,
+              title: extraction?.title ?? null,
+              metaDescription: extraction?.metaDescription ?? null,
+              visibleText: extraction?.visibleText ?? '',
+              channelsSummary: buildChannelsSummary(extraction),
+              jsonLdSummary: extraction?.jsonLd.descriptions.join(' ') || null,
+              overviewPage,
+            },
+          });
+          return {
+            timedOut: false as const,
+            effectiveDomain,
+            extraction,
+            sharedFactHit,
+            cooldownFlagged,
+            cooldownRetryAfterDays,
             overviewPage,
-          },
+            fit,
+          };
+        })();
+        const raced = await Promise.race([
+          l1Work,
+          new Promise<{ timedOut: true }>((resolve) => {
+            timeoutHandle = setTimeout(() => resolve({ timedOut: true }), l1CompanyTimeoutMs);
+            timeoutHandle.unref?.();
+          }),
+        ]).finally(() => {
+          if (timeoutHandle) clearTimeout(timeoutHandle);
         });
+        if (raced.timedOut) {
+          // 防止单家公司长挂 profiling 拖死整轮寻源：硬截止到点即干净收尾为 skipped。
+          void l1Work.catch(() => undefined);
+          await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+            await tx.discoveryCompanyJob.updateMany({
+              where: { runId: args.runId, canonicalCompanyId: args.companyId },
+              data: { stage: 'skipped', finishedAt: new Date() },
+            });
+          });
+          return {
+            companyId: args.companyId,
+            verdict: 'mismatch',
+            score: 0,
+            fetchMethod: 'skipped',
+            usedCrawl4aiFallback: false,
+            usedWwwRetry: false,
+            pdfSkipped: false,
+            channelsCount: 0,
+            sharedFactHit: false,
+            cooldownFlagged: false,
+          };
+        }
+        const {
+          effectiveDomain,
+          extraction,
+          sharedFactHit,
+          cooldownFlagged,
+          cooldownRetryAfterDays,
+          overviewPage,
+          fit,
+        } = raced;
 
         const overview = fit.companyOverview ?? (overviewPage ? {
           description: null, main_business: [],

@@ -167,7 +167,7 @@ export async function purgeExpiredRuntimeLeases(
     };
   } catch (error) {
     if (isPermissionDeniedError(error)) {
-      logger.warn(
+      logger.debug(
         "runtime_process_lease sweep skipped: current DB role lacks maintenance privileges",
       );
       return {

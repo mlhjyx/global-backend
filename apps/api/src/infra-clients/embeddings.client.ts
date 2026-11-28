@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger, type OnModuleInit } from '@nestjs/common';
 import { KbIngestError } from './kb-errors';
 import {
   positiveIntEnv,
@@ -93,11 +93,16 @@ function requestSignal(external?: AbortSignal): AbortSignal {
  * 维度硬校验：错维度绝不落库（混向量空间是静默毒药）。
  */
 @Injectable()
-export class EmbeddingsClient {
+export class EmbeddingsClient implements OnModuleInit {
+  private readonly logger = new Logger(EmbeddingsClient.name);
   readonly backendMode: EmbeddingsBackendMode = resolveEmbeddingsBackendMode(process.env);
   /** 行级 embed_version：换模型/量化档按版本重嵌，不混空间（02 §12）。 */
   readonly version = process.env.EMBEDDINGS_VERSION ?? 'bge-m3:2026-07';
   readonly dim = Number(process.env.EMBEDDINGS_DIM) || DEFAULT_DIM;
+  /** 显式透传 OpenAI/DashScope 兼容 `dimensions` 参数（如 text-embedding-3-small / text-embedding-v3 输出 1024 维）。 */
+  readonly sendDimensions =
+    this.backendMode === 'managed_api' &&
+    /^(1|true|yes|on)$/iu.test(process.env.EMBEDDINGS_SEND_DIMENSIONS?.trim() ?? '');
   private readonly baseUrl = (
     firstNonBlank(process.env.EMBEDDINGS_URL, process.env.MODEL_GATEWAY_URL) ??
     'http://localhost:3001/v1'
@@ -124,6 +129,34 @@ export class EmbeddingsClient {
     globalLimit: positiveIntEnv(process.env, 'EMBEDDINGS_MAX_CONCURRENT_GLOBAL', 10, 64),
     acquireTimeoutMs: EMBED_TIMEOUT_MS,
   });
+
+  onModuleInit(): void {
+    if (this.backendMode === 'local') {
+      if (!this.endpointKind) {
+        this.logger.warn(
+          `[embeddings-self-check] invalid local EMBEDDINGS_URL=${this.baseUrl}; expected local new-api (:3001) or ollama (:11434)`,
+        );
+      } else if (!this.localBreakGlass && !this.apiKey) {
+        this.logger.warn(
+          `[embeddings-self-check] local gateway mode (${this.baseUrl}) missing EMBEDDINGS_API_KEY`,
+        );
+      }
+      return;
+    }
+    if (!this.managedEndpointValid) {
+      this.logger.warn(
+        `[embeddings-self-check] invalid managed_api EMBEDDINGS_URL=${this.baseUrl}`,
+      );
+    } else if (!this.apiKey) {
+      this.logger.warn(
+        '[embeddings-self-check] managed_api mode missing EMBEDDINGS_API_KEY / MODEL_GATEWAY_KEY',
+      );
+    } else {
+      this.logger.log(
+        `[embeddings-self-check] managed_api ready (model=${this.model}, dim=${this.dim}, sendDimensions=${this.sendDimensions})`,
+      );
+    }
+  }
 
   async embed(
     texts: string[],
@@ -182,7 +215,11 @@ export class EmbeddingsClient {
               ...(this.apiKey ? { authorization: `Bearer ${this.apiKey}` } : {}),
               ...(workspaceId?.trim() ? { 'X-Workspace-Id': workspaceId.trim() } : {}),
             },
-            body: JSON.stringify({ model: this.model, input: texts }),
+            body: JSON.stringify({
+              model: this.model,
+              input: texts,
+              ...(this.sendDimensions ? { dimensions: this.dim } : {}),
+            }),
             signal: requestSignal(signal),
           });
         } catch (err) {

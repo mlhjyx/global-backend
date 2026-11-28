@@ -111,6 +111,21 @@ describe('sellerDocumentIngestWorkflow（Phase 2b）', () => {
     });
   });
 
+  it('重试耗尽后文档仍停在 queued 时调用 finalizeExhaustedSellerDocument 收口为 failed_terminal', async () => {
+    acts.processSellerDocument.mockResolvedValue({
+      documentId: INPUT.documentId,
+      outcome: 'queued',
+      retryAfterSeconds: 60,
+    });
+    acts.finalizeExhaustedSellerDocument.mockResolvedValue({ finalized: true });
+
+    const out = await sellerDocumentIngestWorkflow(INPUT);
+
+    expect(acts.finalizeExhaustedSellerDocument).toHaveBeenCalledTimes(1);
+    expect(acts.finalizeExhaustedSellerDocument).toHaveBeenCalledWith(INPUT);
+    expect(out).toEqual({ documentId: INPUT.documentId, outcome: 'failed_terminal' });
+  });
+
   it('activity 失败原样上抛（Temporal retry 拥有重试权，状态机保持 queued/retryAt）', async () => {
     acts.processSellerDocument.mockRejectedValue(new Error('docling down'));
     await expect(sellerDocumentIngestWorkflow(INPUT)).rejects.toThrow('docling down');

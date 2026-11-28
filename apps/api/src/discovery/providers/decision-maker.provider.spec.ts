@@ -442,12 +442,54 @@ describe('statutory disclosure extraction', () => {
         title: 'Vertretungsberechtigte Person',
         sourcePage: finalUrl,
         contentHash: expect.stringMatching(/^[a-f0-9]{64}$/u),
-        isTargetRole: false,
+        isTargetRole: true,
+        buyingRole: 'decision_maker',
+        seniority: 'c_level',
         personalData: true,
       }),
     ]);
-    expect(people[0]?.buyingRole).toBeUndefined();
     expect(executeStructuredTaskWithRuntime).not.toHaveBeenCalled();
+  });
+
+  it('classifies German Geschäftsführer / CFO from Impressum as target-role decision_maker and strips pure org-name titles', async () => {
+    vi.mocked(executeStructuredTaskWithRuntime).mockClear();
+    const provider = providerForLegalPage(
+      '<p>Geschäftsführer: Joachim Goldbeck, Tobias Schüßler</p>',
+      'https://www.sunforge.example/impressum.html',
+      true,
+    );
+    const people = await provider.findDecisionMakers({ domain: 'sunforge.example', country: 'DE' }, ctx);
+    expect(people).toHaveLength(2);
+    expect(people.every((p) => p.isTargetRole && p.buyingRole === 'decision_maker')).toBe(true);
+
+    // Org-name-as-title hygiene on LLM extraction
+    vi.mocked(executeStructuredTaskWithRuntime).mockResolvedValueOnce({
+      data: {
+        people: [
+          { full_name: 'Anna Berg', title: 'GOLDBECK SOLAR Group', is_target_role: false },
+          { full_name: 'Stefan Klein', title: 'CFO der GOLDBECK SOLAR GmbH', is_target_role: false },
+        ],
+      },
+    } as never);
+    const teamBroker = {
+      invoke: vi.fn(async (tool: string, { url }: { url: string }) => {
+        if (tool === 'crawl4ai.fetch' && url === home) {
+          return { data: { url, text: `[Team](${home}team)` } };
+        }
+        if (tool === 'crawl4ai.fetch' && url === `${home}team`) {
+          return { data: { url, text: `Management team ${'details '.repeat(30)}` } };
+        }
+        return { data: { status: 404, ok: false, text: '' } };
+      }),
+    } as unknown as ExecutionBroker;
+    const teamProvider = new DecisionMakerProvider({ gateway: {} as never, broker: teamBroker });
+    const teamPeople = await teamProvider.findDecisionMakers({ domain: 'sunforge.example', country: 'DE' }, ctx);
+    const anna = teamPeople.find((p) => p.fullName === 'Anna Berg');
+    const stefan = teamPeople.find((p) => p.fullName === 'Stefan Klein');
+    expect(anna?.title).toBeUndefined();
+    expect(stefan?.title).toBe('CFO der GOLDBECK SOLAR GmbH');
+    expect(stefan?.isTargetRole).toBe(true);
+    expect(stefan?.buyingRole).toBe('decision_maker');
   });
 
   it('does not send a verified legal page containing only editorial contacts to role inference', async () => {

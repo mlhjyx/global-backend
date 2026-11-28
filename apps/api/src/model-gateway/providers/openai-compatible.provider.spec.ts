@@ -114,6 +114,38 @@ describe("OpenAICompatibleProvider — reasoning_effort 透传", () => {
     await provider.generateStructured({ task: "t", prompt: "p", schema: {} });
     expect("reasoning_effort" in lastRequestBody()).toBe(false);
   });
+
+  it("extracts cachedInputTokens from OpenAI prompt_tokens_details and DeepSeek prompt_cache_hit_tokens", async () => {
+    mockChatResponse({
+      choices: [{ message: { content: '{"a":1}' }, finish_reason: "stop" }],
+      usage: {
+        prompt_tokens: 2000,
+        completion_tokens: 100,
+        prompt_tokens_details: { cached_tokens: 1500 },
+      },
+    });
+    const openaiRes = await provider.generateStructured({ task: "t", prompt: "p", schema: {} });
+    expect(openaiRes.usage).toMatchObject({
+      inputTokens: 2000,
+      outputTokens: 100,
+      cachedInputTokens: 1500,
+    });
+
+    mockChatResponse({
+      choices: [{ message: { content: '{"a":1}' }, finish_reason: "stop" }],
+      usage: {
+        prompt_tokens: 2000,
+        completion_tokens: 100,
+        prompt_cache_hit_tokens: 1200,
+      },
+    });
+    const deepseekRes = await provider.generateStructured({ task: "t", prompt: "p", schema: {} });
+    expect(deepseekRes.usage).toMatchObject({
+      inputTokens: 2000,
+      outputTokens: 100,
+      cachedInputTokens: 1200,
+    });
+  });
 });
 
 describe("OpenAICompatibleProvider — streamed chat completions for unsettled calls", () => {

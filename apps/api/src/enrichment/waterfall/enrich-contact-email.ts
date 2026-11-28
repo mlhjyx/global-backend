@@ -33,6 +33,7 @@ import {
 } from '../verification/verification-waterfall';
 import {
   applyCircuitOutcome,
+  CIRCUIT_QUOTA_OPEN_MS,
   circuitAllowsCall,
   emptyCircuitState,
   type CircuitBreakerStore,
@@ -141,6 +142,18 @@ export type EnrichContactResult =
   | { status: 'skipped_budget'; costMicrousd: number; finderAttempts: number }
   | { status: 'skipped_compliance'; reason: string }
   | { status: 'no_finders' };
+
+const LONG_COOLDOWN_ERROR_CODES = new Set([
+  'quota_exhausted',
+  'insufficient_credits',
+  'unauthorized',
+]);
+
+function circuitOptionsForError(errorCode: string | null): { immediateOpenMs: number } | undefined {
+  return errorCode && LONG_COOLDOWN_ERROR_CODES.has(errorCode)
+    ? { immediateOpenMs: CIRCUIT_QUOTA_OPEN_MS }
+    : undefined;
+}
 
 export const MAX_FINDER_ATTEMPTS = 3;
 const UNVERIFIED_RETRY_MS = 24 * 3_600_000;
@@ -356,16 +369,14 @@ export async function enrichContactEmail(
     budget.settle(finder.costMicrousd, outcome.costMicrousd);
     costMicrousd += outcome.costMicrousd;
 
-    if (deps.circuits) {
-      // provider_unconfigured 是本地配置问题，不进熔断统计；其余 error 计失败。
-      if (errorCode !== 'provider_unconfigured') {
-        const nextCircuit = applyCircuitOutcome(
-          circuit,
-          outcome.status === 'error' ? 'failure' : 'success',
-          now(),
-        );
-        await deps.circuits.save(finder.key, nextCircuit);
-      }
+    if (deps.circuits && errorCode !== 'provider_unconfigured') {
+      const nextCircuit = applyCircuitOutcome(
+        circuit,
+        outcome.status === 'error' ? 'failure' : 'success',
+        now(),
+        circuitOptionsForError(errorCode),
+      );
+      await deps.circuits.save(finder.key, nextCircuit);
     }
 
     const attempted = await deps.prisma.withWorkspace(input.workspaceId, (tx) =>

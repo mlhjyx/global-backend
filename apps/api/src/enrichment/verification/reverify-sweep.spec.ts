@@ -28,6 +28,8 @@ interface FakePointOverrides {
   verificationState?: string;
   fullName?: string;
   companyStatus?: string;
+  sourceType?: string;
+  email?: string;
 }
 
 function fakePoint(overrides: FakePointOverrides = {}) {
@@ -35,7 +37,8 @@ function fakePoint(overrides: FakePointOverrides = {}) {
   return {
     id: '00000000-0000-4000-8000-0000000000aa',
     workspaceId,
-    value: encryptPii('max.mustermann@acme.example', { workspaceId, purpose: PII_PURPOSE.CONTACT_POINT_VALUE }),
+    value: encryptPii(overrides.email ?? 'max.mustermann@acme.example', { workspaceId, purpose: PII_PURPOSE.CONTACT_POINT_VALUE }),
+    sourceType: overrides.sourceType ?? 'provider',
     verificationState: overrides.verificationState ?? 'UNKNOWN',
     validSince: null,
     nextReverifyAt: new Date('2026-11-09T00:00:00.000Z'),
@@ -195,6 +198,43 @@ describe('runReverifySweep：单验证器 positive 不判 VALID（双正规则�
       verificationProvider: 'millionverifier',
       verificationMethod: 'third_party_api',
     });
+  });
+
+  it('官网原文同域邮箱（impressum/contact_page/homepage）+ 单家商用验证器 ok(accept_all=false) → 构成双证升 VALID；pattern_guess 与异域邮箱不享此豁免', async () => {
+    for (const sourceType of ['impressum', 'contact_page', 'homepage'] as const) {
+      const { prisma, updates } = fakePrisma([fakePoint({ sourceType })]);
+      const provider = fakeProvider(validResult);
+      const summary = await runReverifySweep({
+        prisma: prisma as never,
+        providers: [provider],
+        options: baseOptions(),
+        now: () => NOW,
+      });
+      expect(summary.byState.VALID).toBe(1);
+      expect(updates[0]).toMatchObject({ verificationState: 'VALID', status: 'VALID' });
+    }
+
+    // pattern_guess 绝不享官网先验票
+    const guessRun = fakePrisma([fakePoint({ sourceType: 'pattern_guess' })]);
+    const guessSummary = await runReverifySweep({
+      prisma: guessRun.prisma as never,
+      providers: [fakeProvider(validResult)],
+      options: baseOptions(),
+      now: () => NOW,
+    });
+    expect(guessSummary.byState.UNKNOWN).toBe(1);
+
+    // 异域邮箱（gmail 等）绝不享官网先验票
+    const crossDomainRun = fakePrisma([
+      fakePoint({ sourceType: 'impressum', email: 'max.mustermann@gmail.example' }),
+    ]);
+    const crossSummary = await runReverifySweep({
+      prisma: crossDomainRun.prisma as never,
+      providers: [fakeProvider(validResult)],
+      options: baseOptions(),
+      now: () => NOW,
+    });
+    expect(crossSummary.byState.UNKNOWN).toBe(1);
   });
 
   it('供应商 invalid → INVALID（5xx 强否定，单票即可）', async () => {

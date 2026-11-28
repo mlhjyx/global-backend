@@ -513,4 +513,13 @@ describe('createSellerDocumentActivities（Phase 2b ingest）', () => {
     expect(result.outcome).toBe('queued');
     expect(result.retryAfterSeconds).toBe(60);
   });
+
+  it('finalizeExhaustedSellerDocument 将耗尽重试仍停在 queued 的文档收口为 failed_terminal', async () => {
+    const { activities, executeRaw } = fixture();
+    const res = await activities.finalizeExhaustedSellerDocument(INPUT);
+    expect(res).toEqual({ finalized: true });
+    const sql = (executeRaw.mock.calls[0]?.[0] as { sql?: string } | undefined)?.sql ?? '';
+    expect(sql).toContain(`"status" = 'failed_terminal'`);
+    expect(sql).toContain('DOCUMENT_INGEST_RETRIES_EXHAUSTED');
+  });
 });
