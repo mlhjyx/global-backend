@@ -51,6 +51,7 @@ export interface StreamingL0Progress {
   readonly queriesTotal: number;
   readonly queriesCompleted: number;
   readonly candidatesRecalled: number;
+  readonly sharedPoolRecalledCount?: number;
   readonly canonicalUpserted: number;
   readonly startedAt: string | null;
   readonly completedAt: string | null;

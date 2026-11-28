@@ -171,6 +171,7 @@ export interface ObjectiveProfileWritebackInput {
   readonly channelExternalRefs?: readonly string[];
   readonly companyAttributes?: Record<string, unknown> | null;
   readonly now?: Date;
+  readonly [extraKey: string]: unknown;
 }
 
 /** Optional Track A hook extension for unconditional objective-profile writeback. */

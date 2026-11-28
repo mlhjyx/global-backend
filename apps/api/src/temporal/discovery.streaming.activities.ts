@@ -22,6 +22,7 @@ import type { StreamingCompanyExtraction } from '../discovery/streaming/raw-http
 import { createCrawlSingleflightFromEnv, type CrawlSingleflight } from '../discovery/streaming/crawl-singleflight';
 import { createFitIcpCacheFromEnv, type FitIcpCache } from '../discovery/streaming/fit-icp-cache';
 import { resolveL1ExtractionWithSharedFacts } from '../discovery/streaming/domain-resolver';
+import { recallAndMaterializeSharedPoolForL0 } from '../discovery/streaming/streaming-l0-shared-recall';
 import {
   createSharedFactsHookFromEnv,
   normalizeCompanyDomain,
@@ -281,13 +282,21 @@ export function createStreamingDiscoveryActivities(deps: {
           0,
           MAX_STREAMING_L1_COMPANIES,
         );
-        const companies =
+        const searchCompanies =
           uniqueIds.length > 0
             ? await tx.canonicalCompany.findMany({
                 where: { id: { in: uniqueIds }, status: { not: 'SUPPRESSED' } },
                 select: { id: true, name: true, domain: true, country: true },
               })
             : [];
+        const { companies, sharedPoolRecalledCount } = await recallAndMaterializeSharedPoolForL0({
+          tx,
+          workspaceId: args.workspaceId,
+          icpId: args.icpId,
+          existingCompanies: searchCompanies,
+          maxTotalCompanies: MAX_STREAMING_L1_COMPANIES,
+          sharedFacts,
+        });
         const companyIds = companies.map((c) => c.id);
         if (companyIds.length > 0) {
           await tx.discoveryCompanyJob.createMany({
@@ -319,7 +328,8 @@ export function createStreamingDiscoveryActivities(deps: {
                 status: 'done',
                 queriesTotal: args.queriesTotal,
                 queriesCompleted: args.queriesCompleted,
-                candidatesRecalled: args.candidatesRecalled,
+                candidatesRecalled: args.candidatesRecalled + sharedPoolRecalledCount,
+                ...(sharedPoolRecalledCount > 0 ? { sharedPoolRecalledCount } : {}),
                 canonicalUpserted: companyIds.length,
                 completedAt: now,
               },

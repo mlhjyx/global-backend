@@ -8,11 +8,13 @@ import {
   extractCompanyWebsiteStreaming,
   type StreamingCompanyExtraction,
 } from './raw-http-extractor';
+import {
+  projectEntityGraphToObjectiveProfile,
+  type EntityGraphFact,
+  type FreshnessTier,
+} from '../../shared-facts';
 import type { CrawlSingleflight } from './crawl-singleflight';
-import type {
-  ObjectiveCompanyProfile,
-  ObjectiveProfileWritebackHookPort,
-} from './shared-pool-recall.port';
+import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
 import {
   normalizeCompanyDomain,
   type SharedFactsStreamingHook,
@@ -490,6 +492,9 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   domainResolutionSource: MissingDomainResolutionSource;
   extraction: StreamingCompanyExtraction | null;
   sharedFactHit: boolean;
+  sharedObjectiveProfile?: ObjectiveCompanyProfile | null;
+  entityFact?: EntityGraphFact | null;
+  freshnessTier?: FreshnessTier | null;
   cooldownFlagged: boolean;
   cooldownRetryAfterDays: number | null;
 }> {
@@ -515,11 +520,21 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   const cooldownRetryAfterDays = cooldownFlagged ? preFetch.cooldown.retryAfterDays : null;
 
   if (preFetch.hit && preFetch.syntheticExtraction) {
+    const sharedObjectiveProfile = preFetch.entityFact
+      ? projectEntityGraphToObjectiveProfile(preFetch.entityFact, {
+          cooldownFlagged: preFetch.cooldown.cooledDown,
+          distinctWorkspaces30d: preFetch.cooldown.distinctWorkspaces30d,
+          retryAfterDays: preFetch.cooldown.retryAfterDays,
+        })
+      : null;
     return {
       domain: effectiveDomain,
       domainResolutionSource: resolved.source,
       extraction: preFetch.syntheticExtraction,
       sharedFactHit: true,
+      sharedObjectiveProfile,
+      entityFact: preFetch.entityFact ?? null,
+      freshnessTier: preFetch.freshnessTier ?? 'hot',
       cooldownFlagged,
       cooldownRetryAfterDays,
     };
@@ -569,7 +584,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
  * strictly blocking `imported_buyer` rows.
  */
 export async function emitObjectiveProfileToSharedFacts(
-  sharedFacts: SharedFactsStreamingHook & ObjectiveProfileWritebackHookPort,
+  sharedFacts: SharedFactsStreamingHook,
   input: {
     readonly profile: ObjectiveCompanyProfile;
     readonly extraction: StreamingCompanyExtraction | null;

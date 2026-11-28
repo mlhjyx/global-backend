@@ -233,27 +233,32 @@ export async function processStreamingL1MicroBatchHelper(
             ? candidatePage
             : undefined;
 
-        const objective = await extractObjectiveCompanyProfile({
-          gateway: deps.gateway,
-          runtimeTelemetry: deps.runtimeTelemetry,
-          workspaceId: args.workspaceId,
-          runId: args.runAccountKey,
-          companyId: company.id,
-          domain: effectiveDomain ?? `${company.id}.unknown`,
-          knownName: company.name,
-          knownCountry: company.country,
-          knownIndustry: company.industry,
-          extraction,
-          authorizeExternalAction,
-          freshnessTier: 'hot',
-          cooldownFlagged: resolved.cooldownFlagged,
-          retryAfterDays: resolved.cooldownRetryAfterDays,
-        });
+        const objectiveProfile =
+          resolved.sharedFactHit && resolved.sharedObjectiveProfile
+            ? resolved.sharedObjectiveProfile
+            : (
+                await extractObjectiveCompanyProfile({
+                  gateway: deps.gateway,
+                  runtimeTelemetry: deps.runtimeTelemetry,
+                  workspaceId: args.workspaceId,
+                  runId: args.runAccountKey,
+                  companyId: company.id,
+                  domain: effectiveDomain ?? `${company.id}.unknown`,
+                  knownName: company.name,
+                  knownCountry: company.country,
+                  knownIndustry: company.industry,
+                  extraction,
+                  authorizeExternalAction,
+                  freshnessTier: 'hot',
+                  cooldownFlagged: resolved.cooldownFlagged,
+                  retryAfterDays: resolved.cooldownRetryAfterDays,
+                })
+              ).profile;
 
         // Unconditional live objective writeback to Track A 7-layer graph (never gated on fitVerdict).
         if (!resolved.sharedFactHit && effectiveDomain && !isImportedBuyer) {
           await emitObjectiveProfileToSharedFacts(deps.sharedFacts, {
-            profile: objective.profile,
+            profile: objectiveProfile,
             extraction,
             isImportedBuyer,
             companyAttributes: isPlainRecord(company.attributes) ? company.attributes : null,
@@ -262,7 +267,7 @@ export async function processStreamingL1MicroBatchHelper(
 
         const candidate: MicroBatchFitCandidate = {
           companyId: company.id,
-          profile: objective.profile,
+          profile: objectiveProfile,
           authorizeExternalAction,
           rawEvidence: {
             id: company.id,
