@@ -141,6 +141,34 @@ export { checkProviderGates } from '../provider-gates';
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
+const OFFICIAL_WEBSITE_SOURCE_TYPES = new Set(['impressum', 'contact_page', 'homepage']);
+
+/** 官网原文公示同域邮箱（非 pattern_guess）构成独立先验票；单独存在仍停 UNKNOWN，负票或 accept_all 仍优先。 */
+function appendOfficialWebsitePriorVote(
+  priorVotes: Array<{
+    providerKey: string;
+    state: EmailVerificationState;
+    catchAllClass: never;
+    acceptAll: boolean | null;
+  }>,
+  sourceType: string | null | undefined,
+  emailDomain: string | null,
+  companyDomain: string | null | undefined,
+): void {
+  if (!sourceType || !OFFICIAL_WEBSITE_SOURCE_TYPES.has(sourceType) || !emailDomain || !companyDomain) {
+    return;
+  }
+  const normalizedCompanyDomain = canonicalizeSuppressionValue('domain', companyDomain);
+  if (!normalizedCompanyDomain || emailDomain !== normalizedCompanyDomain) return;
+  if (priorVotes.some((vote) => vote.providerKey === 'official_website_published')) return;
+  priorVotes.push({
+    providerKey: 'official_website_published',
+    state: 'VALID',
+    catchAllClass: 'unknown' as never,
+    acceptAll: null,
+  });
+}
+
 /**
  * 再验证主循环（导出供后续 Schedule activity 复用）。
  * 对每个候选：幂等预查 → suppression → 合规门 → 供应商调用（限流）→ 投票裁决 →
@@ -297,29 +325,7 @@ export async function runReverifySweep(input: {
       ? canonicalizeSuppressionValue('domain', emailDomainOfAddress(canonicalEmail) ?? '')
       : null;
     const company = point.contact.company;
-    // 官网原文公示同域邮箱（非 pattern_guess 盲猜）：构成独立第一证源，配合商用验证器
-    // 明确 deliverable + accept_all=false 即可升 VALID；单独存在时仍停在 UNKNOWN，负票或 accept_all 仍优先生效。
-    const normalizedCompanyDomain = company.domain
-      ? canonicalizeSuppressionValue('domain', company.domain)
-      : null;
-    const isOfficialWebsiteSource =
-      point.sourceType === 'impressum' ||
-      point.sourceType === 'contact_page' ||
-      point.sourceType === 'homepage';
-    if (
-      isOfficialWebsiteSource &&
-      domain &&
-      normalizedCompanyDomain &&
-      domain === normalizedCompanyDomain &&
-      !priorVotes.some((vote) => vote.providerKey === 'official_website_published')
-    ) {
-      priorVotes.push({
-        providerKey: 'official_website_published',
-        state: 'VALID' as const,
-        catchAllClass: 'unknown' as never,
-        acceptAll: null,
-      });
-    }
+    appendOfficialWebsitePriorVote(priorVotes, point.sourceType, domain, company.domain);
     // 只在本租户的抑制集合里匹配（owner 连接跨租户读，合并成池会把 A 的抑制误用到 B）。
     const wsSuppressionRows = suppressionByWorkspace.get(point.workspaceId) ?? [];
     const wsSuppression = suppressionSets(wsSuppressionRows);

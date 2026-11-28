@@ -98,24 +98,15 @@ function tokenOrFallbackMicrousd(usage: ModelUsage | undefined, fallbackCents: n
  * 抛裸 Error（记 0¢），都绕过改动 2 的硬预算上界「凡消耗 token 的调用都不该 settle 0¢」。
  */
 function mergeStructuredUsage(a?: ModelUsage, b?: ModelUsage): ModelUsage {
-  const bothReported =
-    Number.isFinite(a?.costUsd) && Number.isFinite(b?.costUsd);
-  const gatewaySettlements = [
-    ...(a?.gatewaySettlements ?? []),
-    ...(b?.gatewaySettlements ?? []),
-  ];
-  const cachedSum =
-    (a?.cachedInputTokens ?? 0) + (b?.cachedInputTokens ?? 0);
+  const bothReported = Number.isFinite(a?.costUsd) && Number.isFinite(b?.costUsd);
+  const gatewaySettlements = [...(a?.gatewaySettlements ?? []), ...(b?.gatewaySettlements ?? [])];
+  const hasCached = a?.cachedInputTokens !== undefined || b?.cachedInputTokens !== undefined;
   return {
     inputTokens: (a?.inputTokens ?? 0) + (b?.inputTokens ?? 0),
     outputTokens: (a?.outputTokens ?? 0) + (b?.outputTokens ?? 0),
-    ...(a?.cachedInputTokens !== undefined || b?.cachedInputTokens !== undefined
-      ? { cachedInputTokens: cachedSum }
-      : {}),
+    ...(hasCached ? { cachedInputTokens: (a?.cachedInputTokens ?? 0) + (b?.cachedInputTokens ?? 0) } : {}),
     ...(bothReported ? { costUsd: a!.costUsd! + b!.costUsd! } : {}),
-    ...(a?.gatewaySettlements || b?.gatewaySettlements
-      ? { gatewaySettlements }
-      : {}),
+    ...(a?.gatewaySettlements || b?.gatewaySettlements ? { gatewaySettlements } : {}),
   };
 }
 import {
@@ -1096,9 +1087,7 @@ export class RouterModelGateway extends ModelGateway {
       latencyMs: Date.now() - started,
       inputTokens: result.usage?.inputTokens,
       outputTokens: result.usage?.outputTokens,
-      ...(result.usage?.cachedInputTokens !== undefined
-        ? { cachedInputTokens: result.usage.cachedInputTokens }
-        : {}),
+      ...(result.usage?.cachedInputTokens !== undefined ? { cachedInputTokens: result.usage.cachedInputTokens } : {}),
       costUsd: result.usage?.costUsd,
       correlationId: ctx.correlationId,
       runId: ctx.runId,

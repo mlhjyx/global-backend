@@ -255,6 +255,9 @@ describe('actual discovery receipt consumers', () => {
         // Broker 静默持有——此处锁定 core 必须把公司主体交给每个联系人适配器。
         artifactSubject: { subjectType: 'company', subjectId: COMPANY_ID },
       }),
+      expect.objectContaining({
+        targetRoles: expect.any(Array),
+      }),
     );
     expect(tx.usageLedger.create).toHaveBeenCalledOnce();
 

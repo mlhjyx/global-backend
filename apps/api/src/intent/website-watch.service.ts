@@ -291,14 +291,7 @@ export class WebsiteWatchService {
       return result.value;
     });
     } catch (error) {
-      if (typeof writer.sourceFetch?.update === 'function') {
-        await writer.sourceFetch
-          .update({
-            where: { id: fetchRow.id },
-            data: { status: 'FAILED', finishedAt: new Date() },
-          })
-          .catch(() => undefined);
-      }
+      await markSourceFetchFailed(writer, fetchRow.id);
       throw error;
     }
   }
@@ -338,6 +331,16 @@ export class WebsiteWatchService {
 }
 
 // ─────────────────────── helpers ───────────────────────
+
+async function markSourceFetchFailed(
+  writer: { sourceFetch?: { update?: (args: { where: { id: string }; data: { status: string; finishedAt: Date } }) => Promise<unknown> } },
+  fetchId: string,
+): Promise<void> {
+  if (typeof writer.sourceFetch?.update !== 'function') return;
+  await writer.sourceFetch
+    .update({ where: { id: fetchId }, data: { status: 'FAILED', finishedAt: new Date() } })
+    .catch(() => undefined);
+}
 
 function parseConfig(raw: unknown): WebWatchConfig | null {
   if (!raw || typeof raw !== 'object') return null;

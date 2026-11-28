@@ -2374,15 +2374,6 @@
       "expiresAt": "2027-01-31",
       "reason": "存量高复杂度函数（棘轮：只许降低）"
     },
-    "apps/api/src/temporal/external-intent.activities.ts#ingestExternalSignals": {
-      "file": "apps/api/src/temporal/external-intent.activities.ts",
-      "name": "ingestExternalSignals",
-      "line": 222,
-      "complexity": 28,
-      "owner": "P6-CI-10",
-      "expiresAt": "2027-01-31",
-      "reason": "存量高复杂度函数（棘轮：只许降低）"
-    },
     "apps/api/src/temporal/external-intent.workflow.ts#externalIntentSweepWorkflow": {
       "file": "apps/api/src/temporal/external-intent.workflow.ts",
       "name": "externalIntentSweepWorkflow",

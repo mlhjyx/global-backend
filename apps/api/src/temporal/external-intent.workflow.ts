@@ -54,6 +54,15 @@ export interface ExternalIntentSweepResult {
 /** 投影循环里每处理 K 个 ICP 就在批次头重读一次 kill-switch 快照（把 sweep 中途翻闸的 stale 窗口封到 ≤K）。 */
 const LIVE_REFRESH_EVERY = 25;
 
+async function expireStaleSignalsSafe(): Promise<number> {
+  try {
+    return (await acts.expireStaleSignals()).expired;
+  } catch (err) {
+    if (!isPlatformWriterUnavailable(err)) throw err;
+    return 0;
+  }
+}
+
 export async function externalIntentSweepWorkflow(
   input?: { limit?: number; liveRefreshEvery?: number },
 ): Promise<ExternalIntentSweepResult> {
@@ -72,12 +81,7 @@ export async function externalIntentSweepWorkflow(
   // 状态机先行：过期信号翻 EXPIRED，本轮投影绝不吃过期需求。
   // customer-worker 不持有 platformWriter（最小权限隔离），遇到平台写入不可用时降级跳过过期翻转，
   // 仍继续执行只读投影与租户复算，避免 6h sweep 整轮崩溃。
-  try {
-    agg.expiredSignals = (await acts.expireStaleSignals()).expired;
-  } catch (err) {
-    if (!isPlatformWriterUnavailable(err)) throw err;
-    agg.expiredSignals = 0;
-  }
+  agg.expiredSignals = await expireStaleSignalsSafe();
 
   // 逐 ICP 确定性解析（零出网）；单 ICP 解析失败记录后继续。
   const resolved: ResolvedIntentTarget[] = [];

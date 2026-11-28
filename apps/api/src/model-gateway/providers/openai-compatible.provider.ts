@@ -36,7 +36,12 @@ import { isReviewedModelSubstitution } from "../model-identity-substitutes";
 import { buildTenantGatewayHeaders, resolveTenantGatewayApiKey } from "../tenant-gateway-routing";
 import type { DiscoveryV3GatewayCredentialFingerprint, DiscoveryV3GatewayRoute } from "../discovery-v3-gateway-contract";
 import { discoveryV3GatewayRequestHeaders } from "../discovery-v3-gateway-readback";
-import { boundedModelTokenCount, boundedModelUsage } from "../model-usage-boundary";
+import {
+  boundedModelTokenCount,
+  boundedModelUsage,
+  extractCachedInputTokens,
+  type OpenAICompatUsage,
+} from "../model-usage-boundary";
 import {
   createProviderTransportObservation,
   modelSettlementErrorCode,
@@ -69,23 +74,6 @@ export type GatewayVisionTransport =
   | "openai-responses"
   | "anthropic-messages"
   | "google-generate-content";
-
-interface OpenAICompatUsage {
-  prompt_tokens?: number;
-  completion_tokens?: number;
-  prompt_tokens_details?: { cached_tokens?: number };
-  prompt_cache_hit_tokens?: number;
-  cache_read_input_tokens?: number;
-}
-
-function extractCachedInputTokens(usage: OpenAICompatUsage | undefined): number | undefined {
-  if (!usage) return undefined;
-  return boundedModelTokenCount(
-    usage.prompt_tokens_details?.cached_tokens ??
-      usage.prompt_cache_hit_tokens ??
-      usage.cache_read_input_tokens,
-  );
-}
 
 interface AnthropicMessageUsage {
   input_tokens?: number;
