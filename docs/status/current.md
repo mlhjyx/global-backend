@@ -125,7 +125,7 @@ PRD 4.0 待拍板项 D1–D19 的全量状态见[冲突与开放决策登记](..
 | Gate | 当前裁决 | 所缺证据 |
 | --- | --- | --- |
 | G0 — Truth & Ownership | PARTIAL | 权威文档已回写到 2026-11 决定；PRD 4.0 仍只在私有目录（PRD4-D10 未拍板），不是仓内权威 |
-| G1 — Product/UX/Contract | PARTIAL | 引擎已有 LeadPackage v1.1、周报 CSV 与反馈端点的机器合同（#681、#650/#729）。SaaS 侧周报功能已于 2026-11-11 取消。可达性口径见[产品范围](../product-scope.md)，Discovery v3 跨仓合同仍待对齐 |
+| G1 — Product/UX/Contract | PARTIAL | 引擎已有 LeadPackage v1.1、周报 CSV 与反馈端点的机器合同（#681、#650/#729）。SaaS 旧周报入口曾于 2026-11-11 取消。[SaaS #261](https://github.com/mlhjyx/gain-saas/pull/261) 在主线源码恢复管理员周报摘要与 CSV 下载接线，部署事实见[其当前状态](https://github.com/mlhjyx/gain-saas/blob/main/docs/status/current.md)。可达性口径见[产品范围](../product-scope.md)，Discovery v3 跨仓合同仍待对齐 |
 | G2 — Source/TDD/Security | PARTIAL / MERGED_FIXES_VERIFIED | 各修复 PR 自带 TDD 与必需检查，但不推广到未改动模块；`a5ef77f6`（#1156）合入后 main push CI 存在 `postgres semantics · permissions`（native Discovery v3 厂家证据断言）失败待查 |
 | G3 — Integration/Data | PARTIAL / PRODUCT_E2E_PARTIAL | 历史 13 次 PARTIAL + 首次 `DONE` run（11-03）；`a5ef77f6` + `ff45fa4` 候选尚未补齐多租户/Temporal/SaaS 投影与隔离恢复集成验收 |
 | G4 — Release Candidate | DEVELOPMENT_CANDIDATE_ONLY | 一页结论记录了该后端制品的采用。对应 main CI 尚有失败，成对候选的完整发布证明与已测试回退输入仍待取得 |
