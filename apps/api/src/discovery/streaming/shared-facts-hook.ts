@@ -1,24 +1,40 @@
 import { PrismaClient } from '@prisma/client';
 import Redis, { type RedisOptions } from 'ioredis';
 import {
+  classifyFreshnessTier,
   DEFAULT_COOLDOWN_THRESHOLD,
   DEFAULT_GREEN_FACT_TTL_DAYS,
   DomainCooldownService,
+  entityGraphFactToGreenCompanyFact,
   InMemoryDomainCooldownBackend,
+  InMemoryEntityGraphRepository,
   InMemorySharedFactRepository,
   normalizeCompanyDomain,
   PostgresDomainCooldownBackend,
+  PostgresEntityGraphRepository,
   PostgresSharedFactRepository,
   RedisDomainCooldownBackend,
   RedisSharedFactRepository,
+  sanitizeEntityGraphFact,
   SharedGreenFactStore,
   type DomainCooldownBackend,
   type DomainCooldownStatus,
+  type EntityGraphFact,
+  type EntityGraphRepository,
+  type EntityGraphSanitizeInput,
+  type FreshnessTier,
   type GreenCompanyFact,
+  type GreenFactSourceKind,
   type PlatformSharedSqlClient,
   type SharedFactRepository,
   type SharedFactWriteOutcome,
 } from '../../shared-facts';
+import {
+  SharedPoolRecallService,
+  type SharedPoolRecallPort,
+  type SharedPoolRecallQuery,
+  type SharedPoolRecallResult,
+} from '../shared-pool-recall';
 import type { StreamingCompanyExtraction } from './raw-http-extractor';
 
 export type SharedGreenFactsMode = 'off' | 'readonly' | 'on';
@@ -61,6 +77,17 @@ export interface L1PreFetchOutcome {
   readonly fact: GreenCompanyFact | null;
   readonly syntheticExtraction: StreamingCompanyExtraction | null;
   readonly cooldown: DomainCooldownStatus;
+  readonly freshnessTier?: FreshnessTier | null;
+  readonly skipCrawl?: boolean;
+  readonly factVersionHash?: string | null;
+  readonly entityFact?: EntityGraphFact | null;
+}
+
+/** Unconditional live-company objective write-back DTO (Wave 2 Pillar 1). */
+export interface WriteObjectiveProfileInput extends EntityGraphSanitizeInput {
+  readonly isImportedBuyer: boolean;
+  readonly sourceKind?: GreenFactSourceKind;
+  readonly now?: Date;
 }
 
 export function resolveSharedGreenFactsMode(
@@ -84,9 +111,7 @@ function resolveOptionalRedisUrl(env: NodeJS.ProcessEnv): string | null {
   if (!raw) return null;
   try {
     const parsed = new URL(raw);
-    if (parsed.protocol === 'redis:' || parsed.protocol === 'rediss:') {
-      return raw;
-    }
+    if (parsed.protocol === 'redis:' || parsed.protocol === 'rediss:') return raw;
   } catch {
     // Ignore malformed optional REDIS_URL; fall back to in-memory store.
   }
@@ -170,6 +195,7 @@ export interface SharedFactsStreamingHookOptions {
   readonly mode: SharedGreenFactsMode;
   readonly factStore: SharedGreenFactStore;
   readonly cooldownService: DomainCooldownService;
+  readonly entityGraphRepo?: EntityGraphRepository;
   readonly defaultTtlDays?: number;
   readonly backendKind?: SharedFactsBackendKind;
   readonly pgReaderConfigured?: boolean;
@@ -178,10 +204,42 @@ export interface SharedFactsStreamingHookOptions {
   readonly closeClient?: () => Promise<void>;
 }
 
-export class SharedFactsStreamingHook {
+function derivePreferredFetchStrategy(extraction: StreamingCompanyExtraction): string {
+  if (extraction.usedCrawl4aiFallback) return 'crawl4ai';
+  if (extraction.usedWwwRetry) return 'raw_http_www';
+  return extraction.fetchMethod;
+}
+
+function extractPassiveDnsMetadata(extraction: StreamingCompanyExtraction): {
+  mxProvider: string | null;
+  mailSecurity: Record<string, unknown> | null;
+} {
+  const dns = extraction.passiveDns as Record<string, unknown> | null | undefined;
+  if (!dns || typeof dns !== 'object') return { mxProvider: null, mailSecurity: null };
+  const mxProvider = typeof dns.mxProvider === 'string' ? dns.mxProvider : null;
+  const mxHosts = Array.isArray(dns.mxRecords)
+    ? dns.mxRecords.filter((x): x is string => typeof x === 'string')
+    : undefined;
+  const hasSec = typeof dns.hasSpf === 'boolean' || typeof dns.hasDmarc === 'boolean' || Boolean(mxHosts?.length);
+  return {
+    mxProvider,
+    mailSecurity: hasSec
+      ? {
+          ...(typeof dns.hasSpf === 'boolean' ? { spf: dns.hasSpf } : {}),
+          ...(typeof dns.hasDmarc === 'boolean' ? { dmarc: dns.hasDmarc } : {}),
+          ...(mxHosts ? { mxHosts } : {}),
+        }
+      : null,
+  };
+}
+
+export class SharedFactsStreamingHook implements SharedPoolRecallPort {
   private readonly mode: SharedGreenFactsMode;
   private readonly factStore: SharedGreenFactStore;
   private readonly cooldownService: DomainCooldownService;
+  private readonly entityGraphRepo: EntityGraphRepository;
+  private readonly dedicatedEntityGraphRepo: boolean;
+  private readonly recallService: SharedPoolRecallService;
   private readonly defaultTtlDays: number;
   private readonly backendKind: SharedFactsBackendKind;
   private readonly pgReaderConfigured: boolean;
@@ -193,6 +251,9 @@ export class SharedFactsStreamingHook {
     this.mode = options.mode;
     this.factStore = options.factStore;
     this.cooldownService = options.cooldownService;
+    this.dedicatedEntityGraphRepo = Boolean(options.entityGraphRepo);
+    this.entityGraphRepo = options.entityGraphRepo ?? new InMemoryEntityGraphRepository();
+    this.recallService = new SharedPoolRecallService(this.entityGraphRepo, this.cooldownService);
     this.defaultTtlDays = options.defaultTtlDays ?? DEFAULT_GREEN_FACT_TTL_DAYS;
     this.backendKind = options.backendKind ?? 'memory';
     this.pgReaderConfigured = options.pgReaderConfigured ?? false;
@@ -224,6 +285,25 @@ export class SharedFactsStreamingHook {
     return this.mode === 'on';
   }
 
+  getEntityGraphRepository(): EntityGraphRepository {
+    return this.entityGraphRepo;
+  }
+
+  async recallCandidates(query: SharedPoolRecallQuery): Promise<SharedPoolRecallResult> {
+    if (!this.isEnabled()) {
+      return {
+        candidates: [],
+        totalScanned: 0,
+        hotCount: 0,
+        warmCount: 0,
+        coldCount: 0,
+        cooledDownCount: 0,
+        degraded: false,
+      };
+    }
+    return this.recallService.recallCandidates(query);
+  }
+
   async inspectL0Domains(
     domains: readonly (string | null | undefined)[],
     nowMs = Date.now(),
@@ -238,7 +318,7 @@ export class SharedFactsStreamingHook {
       const settled = await Promise.all(
         batch.map(async (domain) => {
           const [fact, cooldown] = await Promise.all([
-            this.factStore.get(domain, nowMs),
+            this.readActiveFact(domain, nowMs),
             this.cooldownService.checkCooldown(domain, { nowMs, category }),
           ]);
           return { domain, sharedFactAvailable: fact !== null, cooldown };
@@ -254,47 +334,146 @@ export class SharedFactsStreamingHook {
     return out;
   }
 
+  private async readActiveFact(
+    normalizedDomain: string,
+    nowMs: number,
+  ): Promise<{ green: GreenCompanyFact; entity: EntityGraphFact | null } | null> {
+    if (this.dedicatedEntityGraphRepo) {
+      try {
+        const entity = await this.entityGraphRepo.getByDomain(normalizedDomain, { nowMs, includeExpired: true });
+        if (entity) return { green: entityGraphFactToGreenCompanyFact(entity), entity };
+      } catch {
+        // Degrade smoothly to fallback store.
+      }
+    }
+    const green = await this.factStore.get(normalizedDomain, nowMs);
+    if (!green) return null;
+    const entity = await this.entityGraphRepo.getByDomain(normalizedDomain, { nowMs, includeExpired: true }).catch(() => null);
+    return { green, entity };
+  }
+
   async lookupL1PreFetch(input: {
     domain: string | null | undefined;
     nowMs?: number;
     category?: string | null;
   }): Promise<L1PreFetchOutcome> {
     if (!this.isEnabled()) {
-      return {
-        hit: false,
-        fact: null,
-        syntheticExtraction: null,
-        cooldown: EMPTY_COOLDOWN,
-      };
+      return { hit: false, fact: null, syntheticExtraction: null, cooldown: EMPTY_COOLDOWN };
     }
     const domain = normalizeCompanyDomain(input.domain);
     if (!domain) {
-      return {
-        hit: false,
-        fact: null,
-        syntheticExtraction: null,
-        cooldown: EMPTY_COOLDOWN,
-      };
+      return { hit: false, fact: null, syntheticExtraction: null, cooldown: EMPTY_COOLDOWN };
     }
     const nowMs = input.nowMs ?? Date.now();
-    const [fact, cooldown] = await Promise.all([
-      this.factStore.get(domain, nowMs),
+    const [loaded, cooldown] = await Promise.all([
+      this.readActiveFact(domain, nowMs),
       this.cooldownService.checkCooldown(domain, { nowMs, category: input.category }),
     ]);
-    if (!fact || (fact.sourceKind !== 'public_web' && fact.sourceKind !== 'public_web_streaming')) {
+    if (!loaded) {
+      return { hit: false, fact: null, syntheticExtraction: null, cooldown };
+    }
+    const { green, entity } = loaded;
+    const freshnessTier = entity ? classifyFreshnessTier(entity.lastVerifiedAt, nowMs) : 'hot';
+    const isNotExpired = Date.parse(green.expiresAt) > nowMs;
+    const isWebsiteFact = green.sourceKind === 'public_web' || green.sourceKind === 'public_web_streaming';
+    const skipCrawl = isWebsiteFact && isNotExpired && freshnessTier === 'hot';
+    if (!skipCrawl) {
       return {
         hit: false,
         fact: null,
         syntheticExtraction: null,
         cooldown,
+        freshnessTier,
+        skipCrawl: false,
+        factVersionHash: entity?.factVersionHash ?? null,
+        entityFact: entity,
       };
     }
     return {
       hit: true,
-      fact,
-      syntheticExtraction: greenFactToStreamingExtraction(fact),
+      fact: green,
+      syntheticExtraction: greenFactToStreamingExtraction(green),
       cooldown,
+      freshnessTier,
+      skipCrawl: true,
+      factVersionHash: entity?.factVersionHash ?? null,
+      entityFact: entity,
     };
+  }
+
+  /**
+   * Unconditional full-objective write-back into the 7-layer `platform_shared.company_fact` graph.
+   * NEVER gated on tenant `fitVerdict === 'match'`. Blocks `imported_buyer`, parked/404, and non-company domains.
+   */
+  async writeBackFromObjectiveProfile(
+    input: WriteObjectiveProfileInput,
+  ): Promise<SharedFactWriteOutcome | null> {
+    if (!this.canWrite()) return null;
+    const now = input.now ?? new Date();
+    const sanitized = sanitizeEntityGraphFact(
+      {
+        ...input,
+        sourceKind: input.sourceKind ?? 'public_web_streaming',
+      },
+      { now, ttlDays: this.defaultTtlDays },
+    );
+    if (!sanitized.accepted) {
+      return {
+        stored: false,
+        degraded: false,
+        reason: sanitized.reason,
+        details: sanitized.details,
+      };
+    }
+    return this.persistEntityGraphFact(sanitized.fact, sanitized.strippedPiiCount, sanitized.strippedReasons, now);
+  }
+
+  private async persistEntityGraphFact(
+    fact: EntityGraphFact,
+    strippedPiiCount: number,
+    strippedReasons: readonly string[],
+    now: Date,
+  ): Promise<SharedFactWriteOutcome> {
+    try {
+      const res = await this.entityGraphRepo.upsertEntityGraphFact(fact, { nowMs: now.getTime() });
+      const greenFact = entityGraphFactToGreenCompanyFact(res.fact);
+      if (!res.written) {
+        return {
+          stored: false,
+          degraded: false,
+          reason: 'PREFERRED_FACT_RETAINED',
+          details: 'The repository declined an expired or lower-priority observation.',
+        };
+      }
+      return {
+        stored: true,
+        degraded: false,
+        fact: greenFact,
+        strippedPiiCount,
+        strippedReasons,
+      };
+    } catch {
+      const fallback = await this.factStore.putFromRaw(
+        {
+          domain: fact.domain,
+          homepageUrl: fact.homepageUrl,
+          legalName: fact.legalName,
+          country: fact.country,
+          tradeRole: fact.tradeRole,
+          websiteSummary: fact.websiteSummary,
+          emails: fact.roleEmails,
+          phones: fact.switchboardPhones,
+          inquiryFormUrl: fact.inquiryFormUrl,
+          contactPageUrl: fact.contactPageUrl,
+          impressumUrl: fact.impressumUrl,
+          linkedinCompanyUrl: fact.linkedinCompanyUrl,
+          productCategories: fact.productCategories,
+          sourceKind: fact.sourceKind,
+        },
+        { now, ttlDays: this.defaultTtlDays },
+      );
+      return fallback.stored ? { ...fallback, degraded: true } : { ...fallback, degraded: true };
+    }
   }
 
   async writeBackFromStreamingExtraction(input: {
@@ -312,31 +491,79 @@ export class SharedFactsStreamingHook {
     if (input.extraction.fetchMethod === 'skipped' || input.extraction.pagesFetched.length === 0) {
       return null;
     }
-    return this.factStore.putFromRaw(
+    const now = input.now ?? new Date();
+    const dnsMeta = extractPassiveDnsMetadata(input.extraction);
+    const sharedPayload = {
+      domain: input.domain,
+      homepageUrl: input.extraction.homepageUrl,
+      legalName: input.legalName ?? input.extraction.title,
+      country: input.country ?? null,
+      tradeRole: input.tradeRole ?? 'unknown',
+      title: input.extraction.title,
+      metaDescription: input.extraction.metaDescription,
+      descriptionSnippets: input.extraction.jsonLd.descriptions,
+      emails: input.extraction.channels.roleEmails,
+      phones: input.extraction.channels.phones,
+      inquiryFormUrl: input.extraction.channels.contactFormUrl,
+      contactPageUrl: input.extraction.channels.contactPageUrl,
+      impressumUrl: input.extraction.channels.impressumUrl,
+      socialLinks: input.extraction.channels.socialLinks,
+      productCategories: input.extraction.jsonLd.products,
+      sourceKind: 'public_web_streaming' as const,
+      isImportedBuyer: input.isImportedBuyer,
+      channelExternalRefs: input.channelExternalRefs,
+      companyAttributes: input.companyAttributes ?? null,
+    };
+    const sanitized = sanitizeEntityGraphFact(
       {
-        domain: input.domain,
-        homepageUrl: input.extraction.homepageUrl,
-        legalName: input.legalName ?? input.extraction.title,
-        country: input.country ?? null,
-        tradeRole: input.tradeRole ?? 'unknown',
-        title: input.extraction.title,
-        metaDescription: input.extraction.metaDescription,
-        descriptionSnippets: input.extraction.jsonLd.descriptions,
-        // Explicitly forward ONLY roleEmails (sanitizer still independently enforces strict role-email filtering).
-        emails: input.extraction.channels.roleEmails,
-        phones: input.extraction.channels.phones,
-        inquiryFormUrl: input.extraction.channels.contactFormUrl,
-        contactPageUrl: input.extraction.channels.contactPageUrl,
-        impressumUrl: input.extraction.channels.impressumUrl,
-        socialLinks: input.extraction.channels.socialLinks,
-        productCategories: input.extraction.jsonLd.products,
-        sourceKind: 'public_web_streaming',
-        isImportedBuyer: input.isImportedBuyer,
-        channelExternalRefs: input.channelExternalRefs,
-        companyAttributes: input.companyAttributes ?? null,
+        ...sharedPayload,
+        roleEmails: input.extraction.channels.roleEmails,
+        managementPageUrl: input.extraction.channels.statutoryDisclosureUrl ?? input.extraction.channels.impressumUrl,
+        mxProvider: dnsMeta.mxProvider,
+        mailSecurity: dnsMeta.mailSecurity,
+        preferredFetchStrategy: derivePreferredFetchStrategy(input.extraction),
       },
-      { now: input.now, ttlDays: this.defaultTtlDays },
+      { now, ttlDays: this.defaultTtlDays },
     );
+    if (!sanitized.accepted) {
+      return { stored: false, degraded: false, reason: sanitized.reason, details: sanitized.details };
+    }
+    if (this.dedicatedEntityGraphRepo) {
+      return this.persistEntityGraphFact(sanitized.fact, sanitized.strippedPiiCount, sanitized.strippedReasons, now);
+    }
+    const outcome = await this.factStore.putFromRaw(sharedPayload, { now, ttlDays: this.defaultTtlDays });
+    if (outcome.stored) {
+      await this.entityGraphRepo.upsertEntityGraphFact(sanitized.fact, { nowMs: now.getTime() }).catch(() => undefined);
+    }
+    return outcome;
+  }
+
+  async recordDeadDomainSignal(input: {
+    domain: string | null | undefined;
+    reason: string;
+    immediate?: boolean;
+    now?: Date;
+  }): Promise<EntityGraphFact | null> {
+    if (!this.canWrite()) return null;
+    const domain = normalizeCompanyDomain(input.domain);
+    if (!domain) return null;
+    return this.entityGraphRepo
+      .recordHealthSignal(domain, 'dead_domain', input.reason, { now: input.now, immediate: input.immediate })
+      .catch(() => null);
+  }
+
+  async recordHardBounceSignal(input: {
+    domain: string | null | undefined;
+    reason: string;
+    immediate?: boolean;
+    now?: Date;
+  }): Promise<EntityGraphFact | null> {
+    if (!this.canWrite()) return null;
+    const domain = normalizeCompanyDomain(input.domain);
+    if (!domain) return null;
+    return this.entityGraphRepo
+      .recordHealthSignal(domain, 'hard_bounce', input.reason, { now: input.now, immediate: input.immediate })
+      .catch(() => null);
   }
 
   async recordQualifiedTouch(input: {
@@ -429,7 +656,6 @@ function resolvePgClientsFromEnv(
 
   let pgWriter = options.pgWriter;
   if (!pgWriter && mode === 'on') {
-    // Customer worker admission verifies the scoped ops principal before it can poll.
     const workerOpsUrl = resolveOptionalScopedPostgresUrl(env.CUSTOMER_WORKER_OPS_DATABASE_URL);
     if (workerOpsUrl) {
       const client = makeClient(workerOpsUrl);
@@ -499,6 +725,9 @@ export function createSharedFactsHookFromEnv(
   const primaryCooldownBackend: DomainCooldownBackend = effectiveReader
     ? new PostgresDomainCooldownBackend(effectiveReader, pgWriter)
     : fallbackCooldownBackend;
+  const entityGraphRepo: EntityGraphRepository | undefined = effectiveReader
+    ? new PostgresEntityGraphRepository(effectiveReader, pgWriter)
+    : undefined;
 
   const closeClient =
     ownedClients.length > 0 || redisClient
@@ -533,6 +762,7 @@ export function createSharedFactsHookFromEnv(
       fallbackBackend: effectiveReader ? fallbackCooldownBackend : inMemoryCooldown,
       maxDistinctWorkspaces30d: threshold,
     }),
+    ...(entityGraphRepo ? { entityGraphRepo } : {}),
     defaultTtlDays: ttlDays,
     closeClient,
   });

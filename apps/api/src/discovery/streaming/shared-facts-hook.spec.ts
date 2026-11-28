@@ -303,4 +303,82 @@ describe('SharedFactsStreamingHook (ADR-003 L0/L1 integration)', () => {
     });
     await roHook.close();
   });
+
+  it('persists live objective companies unconditionally, rejects non-company/imported rows, and recalls via SharedPoolRecallPort', async () => {
+    const repo = new InMemorySharedFactRepository();
+    const cooldown = new DomainCooldownService({
+      pepper: TEST_PEPPER,
+      backend: new InMemoryDomainCooldownBackend(),
+      maxDistinctWorkspaces30d: 2,
+    });
+    const hook = new SharedFactsStreamingHook({
+      mode: 'on',
+      factStore: new SharedGreenFactStore(repo),
+      cooldownService: cooldown,
+    });
+    const now = new Date('2026-11-28T12:00:00.000Z');
+
+    // Objective write-back succeeds unconditionally regardless of tenant fit verdict
+    const stored = await hook.writeBackFromObjectiveProfile({
+      domain: 'sonnen-epc.de',
+      legalName: 'Sonnen EPC GmbH',
+      country: 'DE',
+      tradeRole: 'installer_epc',
+      summary: 'Commercial rooftop PV installer and storage integrator.',
+      partnerBrands: ['SMA', 'Sungrow'],
+      certifications: ['VDE', 'ISO 9001'],
+      roleEmails: ['einkauf@sonnen-epc.de', 'ceo.name@sonnen-epc.de'],
+      supplierPortalUrl: 'https://sonnen-epc.de/suppliers',
+      emailPattern: '{first}.{last}',
+      isImportedBuyer: false,
+      now,
+    });
+    expect(stored?.stored).toBe(true);
+    if (stored?.stored) {
+      expect(stored.fact.roleEmails).toEqual(['einkauf@sonnen-epc.de']);
+    }
+
+    // Blocks imported_buyer & non-company / parked domains
+    const blockedImport = await hook.writeBackFromObjectiveProfile({
+      domain: 'secret-client.de',
+      legalName: 'Secret Client',
+      isImportedBuyer: true,
+      now,
+    });
+    expect(blockedImport).toMatchObject({ stored: false, reason: 'IMPORTED_BUYER_FORBIDDEN' });
+
+    const blockedNews = await hook.writeBackFromObjectiveProfile({
+      domain: 'reuters.com',
+      legalName: 'Reuters',
+      isImportedBuyer: false,
+      now,
+    });
+    expect(blockedNews).toMatchObject({ stored: false, reason: 'NON_COMPANY_DOMAIN_REJECTED' });
+
+    // Recall through SharedPoolRecallPort returns the 7-layer ObjectiveCompanyProfile
+    const recalled = await hook.recallCandidates({
+      countries: ['DE'],
+      tradeRoles: ['installer_epc'],
+      partnerBrands: ['SMA'],
+      nowMs: now.getTime(),
+    });
+    expect(recalled.candidates).toHaveLength(1);
+    expect(recalled.candidates[0]!.profile).toMatchObject({
+      domain: 'sonnen-epc.de',
+      legalName: 'Sonnen EPC GmbH',
+      tradeRole: 'installer_epc',
+      partnerBrands: ['SMA', 'Sungrow'],
+      certifications: ['VDE', 'ISO 9001'],
+      supplierPortalUrl: 'https://sonnen-epc.de/suppliers',
+      emailPattern: '{first}.{last}',
+      freshnessTier: 'hot',
+      cooldownFlagged: false,
+    });
+    expect(recalled.candidates[0]!.skipCrawl).toBe(true);
+
+    // Dead domain signal suppresses entity from subsequent recall
+    await hook.recordDeadDomainSignal({ domain: 'sonnen-epc.de', reason: 'HTTP 410 Gone', immediate: true, now });
+    const afterSuppress = await hook.recallCandidates({ countries: ['DE'], nowMs: now.getTime() });
+    expect(afterSuppress.candidates).toHaveLength(0);
+  });
 });

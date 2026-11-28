@@ -21,6 +21,8 @@ export const ALLOWED_GREEN_SOURCE_KINDS = [
   'public_web',
   'public_registry',
   'public_directory',
+  'public_trade_fair',
+  'public_search',
 ] as const;
 export type GreenFactSourceKind = (typeof ALLOWED_GREEN_SOURCE_KINDS)[number];
 

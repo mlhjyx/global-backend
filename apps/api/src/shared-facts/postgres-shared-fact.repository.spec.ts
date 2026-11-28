@@ -142,4 +142,50 @@ describe('PostgresSharedFactRepository & PostgresDomainCooldownBackend unit test
     expect(s2.distinctWorkspaces30d).toBe(2);
     expect(s2.retryAfterDays).toBeGreaterThan(0);
   });
+
+  it('projects v2 rows with alias-domain role emails safely on v1 reader while still failing closed on personal emails', async () => {
+    const now = new Date('2026-11-28T12:00:00.000Z');
+    const expires = new Date('2026-12-19T12:00:00.000Z');
+    const baseRow = {
+      domain: 'krannich-solar.com',
+      schema_version: 'adr003-entity-graph/v2',
+      homepage_url: 'https://krannich-solar.com/',
+      legal_name: 'Krannich Solar GmbH',
+      country: 'DE',
+      trade_role: 'distributor',
+      website_summary: 'PV distributor',
+      alias_domains: ['krannich-solar.de'],
+      role_emails: ['einkauf@krannich-solar.de', 'procurement@krannich-solar.com'],
+      switchboard_phones: [],
+      inquiry_form_url: null,
+      contact_page_url: null,
+      impressum_url: null,
+      linkedin_company_url: null,
+      product_categories: ['Solar Modules'],
+      source_kind: 'public_web_streaming',
+      observed_at: now,
+      expires_at: expires,
+      ttl_days: 21,
+    };
+
+    const validClient: PlatformSharedSqlClient = {
+      $queryRaw: vi.fn(async () => [baseRow]) as PlatformSharedSqlClient['$queryRaw'],
+      $executeRaw: vi.fn(async () => 0) as PlatformSharedSqlClient['$executeRaw'],
+    };
+    const v1Repo = new PostgresSharedFactRepository(validClient);
+    const fact = await v1Repo.getByDomain('krannich-solar.com', now.getTime() + 1_000);
+    expect(fact).not.toBeNull();
+    expect(fact?.roleEmails).toEqual(['procurement@krannich-solar.com']);
+
+    const tamperedClient: PlatformSharedSqlClient = {
+      $queryRaw: vi.fn(async () => [
+        { ...baseRow, role_emails: ['john.doe@krannich-solar.de', 'procurement@krannich-solar.com'] },
+      ]) as PlatformSharedSqlClient['$queryRaw'],
+      $executeRaw: vi.fn(async () => 0) as PlatformSharedSqlClient['$executeRaw'],
+    };
+    const tamperedRepo = new PostgresSharedFactRepository(tamperedClient);
+    await expect(tamperedRepo.getByDomain('krannich-solar.com', now.getTime() + 1_000)).rejects.toThrow(
+      'ADR003_PERSONAL_OR_OFFDOMAIN_EMAIL_FORBIDDEN',
+    );
+  });
 });
