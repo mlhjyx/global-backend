@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -12,24 +11,16 @@ import {
   parseExecutionBudgetBinding,
   type ExecutionBudgetBinding,
 } from '../execution-budget/execution-budget-binding';
-import { companyMayUseExternalProcessing, loadCompanyForSuppressionSafeWrite } from '../discovery/company-suppression-gate';
-import {
-  companyContactObservation,
-  persistCompanyContactPoints,
-} from '../discovery/company-contact-points';
+import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
 import { discoverContactsCore } from '../discovery/contact-discovery-core';
 import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
 import { upsertLeadFit } from '../discovery/fit-judge';
-import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
-import {
-  COMPANY_OVERVIEW_EVIDENCE_FIELD,
-  companyWebsiteDisplayAllowed,
-  nextCompanyWebsiteOverview,
-  type CompanyWebsiteOverview,
-} from '../discovery/website-profile/company-overview';
+import { companyWebsiteDisplayAllowed } from '../discovery/website-profile/company-overview';
 import { appendRunEvent } from '../discovery/run2/run-events';
 import type { HttpFirstCachePort } from '../adapters/http-first-fetch';
 import type { StreamingCompanyExtraction } from '../discovery/streaming/raw-http-extractor';
+import { createCrawlSingleflightFromEnv, type CrawlSingleflight } from '../discovery/streaming/crawl-singleflight';
+import { createFitIcpCacheFromEnv, type FitIcpCache } from '../discovery/streaming/fit-icp-cache';
 import { resolveL1ExtractionWithSharedFacts } from '../discovery/streaming/domain-resolver';
 import {
   createSharedFactsHookFromEnv,
@@ -50,6 +41,15 @@ import { projectDiscoveryCompletedStats } from './discovery-run-final-stats';
 import { startActivityHeartbeat } from './activity-heartbeat';
 import { enrichMatchedStreamingCompany, resolveStreamingContactDiscoveryLawfulBasis } from './streaming-contact-enrichment';
 import { MAX_STREAMING_L1_COMPANIES } from '../discovery/execution-envelope';
+import {
+  detectImportedBuyerInTx,
+  persistStreamingExtractionFacts,
+} from './streaming-extraction-persist';
+import {
+  completeStreamingL2StageHelper,
+  processStreamingL1MicroBatchHelper,
+  type StreamingL1MicroBatchResult,
+} from './streaming-l1-micro-batch.activity';
 
 export interface StreamingAuthorityInput {
   readonly workspaceId: string;
@@ -103,10 +103,6 @@ function throwIfActivityCancelled(): void {
   }
 }
 
-function sha256Hex(value: string): string {
-  return createHash('sha256').update(value, 'utf8').digest('hex');
-}
-
 function buildChannelsSummary(extraction: StreamingCompanyExtraction | null): string {
   if (!extraction) return 'no_website_extracted';
   const c = extraction.channels;
@@ -154,88 +150,6 @@ async function lockDiscoveryRunRow(
   `;
 }
 
-function hostMatchesDomain(rawUrl: string, root: string): URL | null {
-  try {
-    const parsed = new URL(rawUrl);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    const host = parsed.hostname.toLowerCase();
-    return host === root || host.endsWith(`.${root}`) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function isLinkedinCompanyUrl(rawUrl: string): boolean {
-  const parsed = hostMatchesDomain(rawUrl, 'linkedin.com');
-  return Boolean(parsed && parsed.pathname.toLowerCase().startsWith('/company/'));
-}
-
-function isXAccountUrl(rawUrl: string): boolean {
-  return Boolean(hostMatchesDomain(rawUrl, 'x.com') ?? hostMatchesDomain(rawUrl, 'twitter.com'));
-}
-
-const PRIVATE_IMPORT_ORIGINS = new Set([
-  'imported_buyer',
-  'imported-buyer',
-  'tenant_import',
-  'tenant-import',
-  'csv_import',
-  'csv-import',
-  'crm_import',
-  'crm-import',
-  'manual_import',
-  'private_upload',
-  'customer_list',
-]);
-
-function isPrivateImportOriginTag(value: unknown): boolean {
-  if (typeof value !== 'string') return false;
-  const lower = value.trim().toLowerCase();
-  return (
-    PRIVATE_IMPORT_ORIGINS.has(lower) ||
-    lower.startsWith('import:') ||
-    lower.startsWith('imported_') ||
-    lower.startsWith('imported-')
-  );
-}
-
-async function detectImportedBuyerInTx(
-  tx: Prisma.TransactionClient,
-  companyId: string,
-  attributes: unknown,
-): Promise<boolean> {
-  if (isPlainRecord(attributes)) {
-    const origin = attributes.origin ?? attributes.source ?? attributes.sourceKind;
-    if (
-      attributes.imported_buyer === true ||
-      attributes.isImportedBuyer === true ||
-      (typeof attributes.importBatchId === 'string' && attributes.importBatchId.trim().length > 0) ||
-      isPrivateImportOriginTag(origin)
-    ) {
-      return true;
-    }
-  }
-  const txAny = tx as unknown as {
-    importedBuyer?: { findFirst?: (args: unknown) => Promise<unknown> };
-    companyChannelSighting?: { findFirst?: (args: unknown) => Promise<unknown> };
-  };
-  if (typeof txAny.importedBuyer?.findFirst === 'function') {
-    const importedRow = await txAny.importedBuyer.findFirst({
-      where: { canonicalCompanyId: companyId },
-      select: { id: true },
-    });
-    if (importedRow) return true;
-  }
-  if (typeof txAny.companyChannelSighting?.findFirst === 'function') {
-    const importSighting = await txAny.companyChannelSighting.findFirst({
-      where: { companyId, externalRef: { startsWith: 'import:' } },
-      select: { id: true },
-    });
-    if (importSighting) return true;
-  }
-  return false;
-}
-
 function buildL0CandidateSnapshot(
   company: { id: string; name: string; domain: string | null; country: string | null },
   advisory: L0DomainAdvisory | undefined,
@@ -260,140 +174,6 @@ function buildL0CandidateSnapshot(
   };
 }
 
-async function persistExtractionFacts(
-  tx: Prisma.TransactionClient,
-  workspaceId: string,
-  companyId: string,
-  extraction: StreamingCompanyExtraction,
-  companyOverview?: CompanyWebsiteOverview,
-): Promise<void> {
-  await lockWorkspaceSuppressionPolicy(tx, workspaceId);
-  // Lock before reading attributes. This also serializes with maintenance CAS writers.
-  await tx.$queryRaw`
-    SELECT id FROM public.canonical_company
-    WHERE workspace_id = ${workspaceId}::uuid AND id = ${companyId}::uuid
-    FOR UPDATE
-  `;
-  const company = await loadCompanyForSuppressionSafeWrite(tx, workspaceId, companyId);
-  if (!company) return;
-  const currentAttrs = isPlainRecord(company.attributes) ? { ...company.attributes } : {};
-  const nextAttrs: Record<string, unknown> = {
-    ...currentAttrs,
-    streaming_extraction: {
-      extractedAt: new Date().toISOString(),
-      homepageUrl: extraction.homepageUrl,
-      fetchMethod: extraction.fetchMethod,
-      usedCrawl4aiFallback: extraction.usedCrawl4aiFallback,
-      usedWwwRetry: extraction.usedWwwRetry,
-      title: extraction.title,
-      metaDescription: extraction.metaDescription,
-      roleEmailCount: extraction.channels.roleEmails.length,
-      phoneCount: extraction.channels.phones.length,
-      hasInquiryForm: extraction.channels.hasInquiryForm,
-      contactFormUrl: extraction.channels.contactFormUrl,
-      contactPageUrl: extraction.channels.contactPageUrl,
-      statutoryDisclosureUrl: extraction.channels.statutoryDisclosureUrl ?? extraction.channels.impressumUrl ?? null,
-      statutoryDirectorCount: extraction.statutoryDirectors?.length ?? 0,
-      careersPageUrl: extraction.channels.careersPageUrl,
-      socialLinks: extraction.channels.socialLinks.slice(0, 6),
-      ...(extraction.passiveDns ? { passiveDns: extraction.passiveDns } : {}),
-    },
-  };
-  const candidateOverview = nextCompanyWebsiteOverview(currentAttrs.company_website_overview, companyOverview, company.domain);
-  const nextOverview = candidateOverview && await companyWebsiteDisplayAllowed(tx, candidateOverview.source_url)
-    ? candidateOverview
-    : undefined;
-  if (nextOverview) nextAttrs.company_website_overview = nextOverview;
-  const updated = await tx.canonicalCompany.updateMany({
-    where: { id: companyId, status: { not: 'SUPPRESSED' } },
-    data: { attributes: nextAttrs as Prisma.InputJsonValue, version: { increment: 1 } },
-  });
-  if (updated.count !== 1) return;
-  if (nextOverview) {
-    await tx.fieldEvidence.create({
-      data: {
-        workspaceId, entityType: 'company', entityId: companyId,
-        field: COMPANY_OVERVIEW_EVIDENCE_FIELD,
-        value: { description: nextOverview.description, main_business: [...nextOverview.main_business] },
-        sourceUrl: nextOverview.source_url,
-        fetchedAt: new Date(nextOverview.fetched_at),
-        providerKey: 'streaming_website',
-        license: 'public',
-        dataClass: 'green',
-        allowedActions: ['display'],
-      },
-    });
-  }
-
-  const linkedin = extraction.channels.socialLinks.find(isLinkedinCompanyUrl) ?? null;
-  const xAccount = extraction.channels.socialLinks.find(isXAccountUrl) ?? null;
-  const observation = companyContactObservation({
-    contactPage: extraction.channels.contactPageUrl,
-    impressumPage: extraction.channels.impressumUrl,
-    supplierPage: null,
-    linkedinCompanyPage: linkedin,
-    xCompanyAccount: xAccount,
-    linksChecked: extraction.pagesFetched.length > 0,
-    contactForm: extraction.channels.contactFormUrl,
-    contactFormChecked: extraction.pagesFetched.length > 0,
-  });
-  if (observation.points.length > 0) {
-    await persistCompanyContactPoints(tx, {
-      workspaceId,
-      companyId,
-      observation,
-      seenAt: new Date(),
-    });
-  }
-
-  const now = new Date();
-  const signals: Array<{
-    workspaceId: string;
-    companyId: string;
-    providerKey: string;
-    signalKind: string;
-    sourceUrl: string;
-    title: string;
-    excerpt: string | null;
-    observedAt: Date;
-    fingerprint: string;
-    ingestKey: string;
-  }> = [];
-  if (extraction.channels.careersPageUrl) {
-    const fp = sha256Hex(`${companyId}|careers|${extraction.channels.careersPageUrl}`);
-    signals.push({
-      workspaceId,
-      companyId,
-      providerKey: 'streaming_website',
-      signalKind: 'page_change',
-      sourceUrl: extraction.channels.careersPageUrl,
-      title: 'Careers / Hiring Page Detected',
-      excerpt: extraction.title,
-      observedAt: now,
-      fingerprint: fp,
-      ingestKey: `streaming:${companyId}:careers:${fp.slice(0, 16)}`,
-    });
-  }
-  for (const job of extraction.jsonLd.jobPostings.slice(0, 3)) {
-    const fp = sha256Hex(`${companyId}|job|${job.title}|${job.location ?? ''}`);
-    signals.push({
-      workspaceId,
-      companyId,
-      providerKey: 'streaming_website',
-      signalKind: 'page_change',
-      sourceUrl: extraction.homepageUrl,
-      title: job.title.slice(0, 200),
-      excerpt: job.location,
-      observedAt: now,
-      fingerprint: fp,
-      ingestKey: `streaming:${companyId}:job:${fp.slice(0, 16)}`,
-    });
-  }
-  if (signals.length > 0) {
-    await tx.companySignal.createMany({ data: signals, skipDuplicates: true });
-  }
-}
-
 export function createStreamingDiscoveryActivities(deps: {
   prisma: PrismaService;
   providers: DiscoveryProviderRegistry;
@@ -404,11 +184,15 @@ export function createStreamingDiscoveryActivities(deps: {
   sharedFactsHook?: SharedFactsStreamingHook;
   contactEnrichmentSafety?: Pick<ContactEnrichmentSafetyService, 'executeRun'>;
   urlContentCache?: HttpFirstCachePort;
+  singleflight?: CrawlSingleflight;
+  fitCache?: FitIcpCache;
 }) {
   const budgets =
     deps.budgetStore ??
     new UnavailableBudgetStore('streaming discovery activities require an authoritative BudgetStore');
   const sharedFacts = deps.sharedFactsHook ?? createSharedFactsHookFromEnv(process.env);
+  const singleflight = deps.singleflight ?? createCrawlSingleflightFromEnv(process.env);
+  const fitCache = deps.fitCache ?? createFitIcpCacheFromEnv(process.env);
 
   const ensureRunBudget = async (args: StreamingAuthorityInput): Promise<ExecutionBudgetBinding> => {
     let binding: ExecutionBudgetBinding;
@@ -633,6 +417,7 @@ export function createStreamingDiscoveryActivities(deps: {
             company: loaded.company!,
             isImportedBuyer: loaded.isImportedBuyer,
             ...(deps.urlContentCache ? { urlContentCache: deps.urlContentCache } : {}),
+            singleflight,
           });
           const effectiveDomain = resolvedExtraction.domain ?? loaded.company!.domain;
           const extraction = resolvedExtraction.extraction;
@@ -751,7 +536,7 @@ export function createStreamingDiscoveryActivities(deps: {
 
         await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
           if (extraction && extraction.pagesFetched.length > 0) {
-            await persistExtractionFacts(tx, args.workspaceId, args.companyId, extraction, overview);
+            await persistStreamingExtractionFacts(tx, args.workspaceId, args.companyId, extraction, overview);
           }
           await upsertLeadFit(tx, args.workspaceId, args.icpId, args.companyId, fit);
           await tx.discoveryCompanyJob.updateMany({
@@ -839,6 +624,70 @@ export function createStreamingDiscoveryActivities(deps: {
       }
     },
 
+    async processStreamingL1MicroBatch(
+      args: StreamingAuthorityInput & {
+        runId: string;
+        icpId: string;
+        companyIds: readonly string[];
+      },
+    ): Promise<StreamingL1MicroBatchResult> {
+      const heartbeat = startActivityHeartbeat({ stage: 'l1_micro_batch', count: args.companyIds.length }, 15_000);
+      try {
+        throwIfActivityCancelled();
+        const binding = await ensureRunBudget(args);
+        return await processStreamingL1MicroBatchHelper(
+          {
+            prisma: deps.prisma,
+            gateway: deps.gateway,
+            broker: deps.broker,
+            runtimeTelemetry: deps.runtimeTelemetry,
+            sharedFacts,
+            urlContentCache: deps.urlContentCache,
+            singleflight,
+            fitCache,
+            detectImportedBuyer: detectImportedBuyerInTx,
+            persistExtractionFacts: persistStreamingExtractionFacts,
+            throwIfCancelled: throwIfActivityCancelled,
+          },
+          {
+            workspaceId: args.workspaceId,
+            runId: args.runId,
+            icpId: args.icpId,
+            runAccountKey: binding.accountKey,
+            companyIds: args.companyIds,
+          },
+        );
+      } finally {
+        heartbeat.stop();
+      }
+    },
+
+    async completeStreamingL2Stage(
+      args: StreamingAuthorityInput & {
+        runId: string;
+        status: 'done' | 'cancelled' | 'failed';
+        selected: number;
+        enriched: number;
+        contactsFound: number;
+        watchesRegistered: number;
+        failed: number;
+        workflowId?: string | null;
+      },
+    ): Promise<void> {
+      await ensureRunBudget(args);
+      await completeStreamingL2StageHelper(deps.prisma, {
+        workspaceId: args.workspaceId,
+        runId: args.runId,
+        status: args.status,
+        selected: args.selected,
+        enriched: args.enriched,
+        contactsFound: args.contactsFound,
+        watchesRegistered: args.watchesRegistered,
+        failed: args.failed,
+        workflowId: args.workflowId,
+      });
+    },
+
     async startStreamingL2Stage(
       args: StreamingAuthorityInput & {
         runId: string;
@@ -911,7 +760,9 @@ export function createStreamingDiscoveryActivities(deps: {
             where: { workspaceId_runId_canonicalCompanyId: jobScope },
             select: { streamingL2ContactsCreated: true, run: { select: { status: true } } },
           });
-          if (!job || job.run.status !== 'RUNNING') return job?.streamingL2ContactsCreated ?? 0;
+          const l2Runnable =
+            job && (job.run.status === 'RUNNING' || job.run.status === 'DONE' || job.run.status === 'PARTIAL');
+          if (!l2Runnable) return job?.streamingL2ContactsCreated ?? 0;
           if (job.streamingL2ContactsCreated !== null) return job.streamingL2ContactsCreated;
           const allowed = await companyMayUseExternalProcessing(tx, args.workspaceId, args.companyId);
           return allowed ? null : 0;
@@ -969,7 +820,9 @@ export function createStreamingDiscoveryActivities(deps: {
           if (job.contactsCreated !== null) return job.contactsCreated;
           await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
           const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
-          if (!run || run.status !== 'RUNNING') return contactsCreated;
+          if (!run || (run.status !== 'RUNNING' && run.status !== 'DONE' && run.status !== 'PARTIAL')) {
+            return contactsCreated;
+          }
           const { nextStats } = mergeStreamingProgress(run.stats, run, (current, now) => ({
             ...current,
             updatedAt: now,
@@ -1009,6 +862,8 @@ export function createStreamingDiscoveryActivities(deps: {
         icpId: string;
         status: 'DONE' | 'PARTIAL' | 'FAILED' | 'CANCELLED';
         failure?: DiscoveryRunFailure;
+        l2AsyncDispatched?: boolean;
+        l2WorkflowId?: string | null;
         summary: StreamingFinalizeSummary;
       },
     ): Promise<void> {
@@ -1058,14 +913,21 @@ export function createStreamingDiscoveryActivities(deps: {
             },
             l2TopKEnrich: {
               ...current.stages.l2TopKEnrich,
-              status:
-                current.stages.l2TopKEnrich.status === 'running' ? stageOutcome : current.stages.l2TopKEnrich.status,
+              status: args.l2AsyncDispatched
+                ? args.summary.l2Selected > 0
+                  ? 'running'
+                  : 'skipped'
+                : current.stages.l2TopKEnrich.status === 'running'
+                  ? stageOutcome
+                  : current.stages.l2TopKEnrich.status,
+              dispatchMode: args.l2AsyncDispatched ? 'async' : 'inline',
+              ...(args.l2WorkflowId !== undefined ? { workflowId: args.l2WorkflowId } : {}),
               selected: Math.max(current.stages.l2TopKEnrich.selected, args.summary.l2Selected),
-              enriched: completed ? args.summary.l2Enriched : Math.max(current.stages.l2TopKEnrich.enriched, args.summary.l2Enriched),
-              contactsFound: completed ? args.summary.l2ContactsFound : Math.max(current.stages.l2TopKEnrich.contactsFound, args.summary.l2ContactsFound),
+              enriched: completed && !args.l2AsyncDispatched ? args.summary.l2Enriched : Math.max(current.stages.l2TopKEnrich.enriched, args.summary.l2Enriched),
+              contactsFound: completed && !args.l2AsyncDispatched ? args.summary.l2ContactsFound : Math.max(current.stages.l2TopKEnrich.contactsFound, args.summary.l2ContactsFound),
               watchesRegistered: args.summary.watchesRegistered,
               failed: args.summary.l2Failed,
-              completedAt: current.stages.l2TopKEnrich.completedAt ?? nowIso,
+              completedAt: args.l2AsyncDispatched && args.summary.l2Selected > 0 ? null : current.stages.l2TopKEnrich.completedAt ?? nowIso,
             },
           },
         }));

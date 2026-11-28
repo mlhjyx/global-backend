@@ -14,6 +14,7 @@ import {
   type EmailEnrichmentAdapter,
 } from '../finders/email-enrichment-provider';
 import {
+  gateConfiguredCatchAllResolver,
   resolveConfiguredVerificationProviders,
   withSmtpProbeFallback,
 } from '../verification/provider-pool';
@@ -76,6 +77,8 @@ export interface EnrichCompanyContactsDeps {
   tailFinders?: EmailEnrichmentAdapter[];
   /** 验证器（调用方已按凭据 + data_provider/source_policy 门过滤；缺省自动解析并逐家过门）。 */
   verifiers?: EmailVerificationProvider[];
+  /** 可选 catch-all 解析器（Truelist）；缺省时按 TRUELIST_API_KEY + data_provider.truelist=ENABLED 门控解析。 */
+  catchAllResolver?: EmailVerificationProvider | null;
   /** 工具型验证器（SMTP 兜底票）的出网闸门；缺省时兜底票不参与（第三方验证器不受影响）。 */
   verificationBroker?: ExecutionBroker;
   circuits?: CircuitBreakerStore;
@@ -167,6 +170,12 @@ export async function enrichCompanyContacts(
   const verifiers =
     deps.verifiers ??
     (await gateConfiguredVerificationProviders(deps.ownerPrisma, process.env, deps.verificationBroker));
+  const catchAllResolver =
+    deps.catchAllResolver !== undefined
+      ? deps.catchAllResolver
+      : deps.verifiers !== undefined
+        ? null
+        : await gateConfiguredCatchAllResolver(deps.ownerPrisma, process.env);
   const budget =
     deps.budget ?? new CapBudget(maxContacts * DEFAULT_PER_CONTACT_CAP_MICROUSD);
 
@@ -231,6 +240,7 @@ export async function enrichCompanyContacts(
         prisma: deps.prisma,
         finders,
         verifiers,
+        catchAllResolver,
         gate: (finder) => checkProviderGates(deps.ownerPrisma, finder),
         ...(deps.circuits ? { circuits: deps.circuits } : {}),
         budget: perContactBudget,

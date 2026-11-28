@@ -66,6 +66,9 @@ export interface StreamingL1Progress {
   readonly wwwRetries: number;
   readonly sharedFactHits?: number;
   readonly cooldownFlagged?: number;
+  readonly microBatchesCompleted?: number;
+  readonly cacheHits?: number;
+  readonly escalatedCount?: number;
   readonly fitMatch: number;
   readonly fitWeak: number;
   readonly fitMismatch: number;
@@ -82,6 +85,8 @@ export interface StreamingL2Progress {
   readonly contactsFound: number;
   readonly watchesRegistered: number;
   readonly failed: number;
+  readonly dispatchMode?: 'async' | 'inline';
+  readonly workflowId?: string | null;
   readonly startedAt: string | null;
   readonly completedAt: string | null;
 }

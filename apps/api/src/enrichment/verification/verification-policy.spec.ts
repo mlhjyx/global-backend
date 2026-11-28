@@ -124,6 +124,39 @@ describe('resolveVerificationVotes：投票矩阵', () => {
     });
     expect(resolveVerificationVotes([])).toMatchObject({ state: 'UNKNOWN', reason: 'no_votes' });
   });
+
+  it('catch-all 解析分支（Truelist addressLevelResolution=true）明确判 VALID 且无负票 → 升 VALID；有负票仍优先 INVALID', () => {
+    expect(
+      resolveVerificationVotes([
+        vote('millionverifier', 'CATCH_ALL_RISKY', 'true_catch_all', true),
+        {
+          providerKey: 'truelist',
+          state: 'VALID',
+          catchAllClass: 'not_catch_all',
+          acceptAll: false,
+          addressLevelResolution: true,
+        },
+      ]),
+    ).toMatchObject({
+      state: 'VALID',
+      catchAllClass: 'not_catch_all',
+      reason: 'catch_all_resolved_address_valid',
+    });
+
+    // 负票存在时，即使解析器投正票也不得升 VALID（负票优先）
+    expect(
+      resolveVerificationVotes([
+        vote('millionverifier', 'INVALID'),
+        {
+          providerKey: 'truelist',
+          state: 'VALID',
+          catchAllClass: 'not_catch_all',
+          acceptAll: false,
+          addressLevelResolution: true,
+        },
+      ]),
+    ).toMatchObject({ state: 'UNKNOWN', reason: 'verifier_conflict_unresolved' });
+  });
 });
 
 describe('scoreEmailPoint：0–100 评分与分档', () => {

@@ -26,6 +26,7 @@ import { LeadService } from './lead.service';
 import { IcpFeedbackService } from '../icp/icp-feedback.service';
 import { OutreachDraftService } from './outreach-draft.service';
 import { LEAD_QUEUE_BASES } from './lead-queue-basis';
+import { parseIncludeUnjudgedFlag } from './lead-query-hygiene';
 import { OUTCOME_REASON_CODES, REJECT_REASON_CODES } from './reason-codes';
 import {
   ApiExecutionBudgetGrant,
@@ -396,6 +397,12 @@ export class LeadController {
   @ApiQuery({ name: 'limit', required: false, schema: { type: 'integer', default: 20, maximum: 100 },
   })
   @ApiQuery({ name: 'cursor', required: false })
+  @ApiQuery({
+    name: 'includeUnjudged',
+    required: false,
+    description: '诊断/回填用：是否包含 fit_verdict 为空的历史未判定线索（默认 false，仅展示已完成 AI 判定的线索）',
+    schema: { type: 'boolean', default: false },
+  })
   @ApiPageEnvelope(LEAD_SCHEMA)
   async list(
     @Ctx() ctx: RequestContext,
@@ -404,9 +411,16 @@ export class LeadController {
     @Query('status') status?: string,
     @Query('limit') limit?: string,
     @Query('cursor') cursor?: string,
+    @Query('includeUnjudged') includeUnjudged?: string,
   ) {
     const n = Math.min(Math.max(Number(limit) || 20, 1), 100);
-    const r = await this.leads.list(ctx, { icpId, queue, status, limit: n, cursor,
+    const r = await this.leads.list(ctx, {
+      icpId,
+      queue,
+      status,
+      limit: n,
+      cursor,
+      includeUnjudged: parseIncludeUnjudgedFlag(includeUnjudged),
     });
     return pageEnvelope(r.data, r);
   }
@@ -420,6 +434,12 @@ export class LeadController {
   @ApiQuery({ name: 'queue', required: false })
   @ApiQuery({ name: 'limit', required: false, schema: { type: 'integer', default: 50, maximum: 200 } })
   @ApiQuery({ name: 'cursor', required: false })
+  @ApiQuery({
+    name: 'includeUnjudged',
+    required: false,
+    description: '诊断/回填用：是否包含 fit_verdict 为空的历史未判定候选（默认 false）',
+    schema: { type: 'boolean', default: false },
+  })
   @ApiPageEnvelope(LEAD_CANDIDATE_SCHEMA)
   async listCandidates(
     @Ctx() ctx: RequestContext,
@@ -428,6 +448,7 @@ export class LeadController {
     @Query('queue') queue?: string,
     @Query('limit') limit?: string,
     @Query('cursor') cursor?: string,
+    @Query('includeUnjudged') includeUnjudged?: string,
   ) {
     // runId 会拼进 JSON 批次引用前缀——只收安全的 run id 形状（Temporal run id 为 UUID）。
     if (runId !== undefined && !/^[A-Za-z0-9-]{1,64}$/.test(runId)) {
@@ -442,6 +463,7 @@ export class LeadController {
       queue,
       limit: n,
       cursor,
+      includeUnjudged: parseIncludeUnjudgedFlag(includeUnjudged),
     });
     return pageEnvelope(r.data, r);
   }

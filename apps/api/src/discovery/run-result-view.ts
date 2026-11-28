@@ -131,7 +131,7 @@ function scoredItemsFromPayload(payload: unknown): RunResultViewScoredItem[] {
  */
 export async function buildRunResultView(
   tx: Prisma.TransactionClient,
-  args: { runId: string },
+  args: { runId: string; includeUnjudged?: boolean },
 ): Promise<RunResultView | null> {
   const run = await tx.discoveryRun.findUnique({
     where: { id: args.runId },
@@ -185,10 +185,15 @@ export async function buildRunResultView(
   const thisRunItems = [...thisRun.values()];
 
   // 最新评分：lead 是 ICP 级最新投影，单列展示；覆盖对象 = 本 run 候选 ∪ 本轮评分涉及的公司。
+  // F9 卫生过滤：默认排除历史未判定（fit_verdict IS NULL）脏线索，仅在显式 includeUnjudged=true 时返回。
   const latestIds = [...new Set([...candidateIds, ...thisRunItems.map((item) => item.companyId)])];
   const leads = latestIds.length
     ? await tx.lead.findMany({
-        where: { icpId: run.icpId, canonicalCompanyId: { in: latestIds } },
+        where: {
+          icpId: run.icpId,
+          canonicalCompanyId: { in: latestIds },
+          ...(args.includeUnjudged === true ? {} : { fitVerdict: { not: null } }),
+        },
         select: {
           id: true,
           canonicalCompanyId: true,
@@ -201,7 +206,11 @@ export async function buildRunResultView(
         },
       })
     : [];
-  const leadByCompany = new Map(leads.map((lead) => [lead.canonicalCompanyId, lead]));
+  const leadByCompany = new Map(
+    leads
+      .filter((lead) => args.includeUnjudged === true || lead.fitVerdict !== null)
+      .map((lead) => [lead.canonicalCompanyId, lead]),
+  );
 
   return {
     runId: run.id,

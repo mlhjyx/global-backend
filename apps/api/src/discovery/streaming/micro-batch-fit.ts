@@ -1,0 +1,519 @@
+import { getTask } from '../../ai-tasks/task-registry';
+import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isTenantTechnicalCostCapError } from '../../execution-budget/tenant-hard-cost-breaker';
+import type { ModelGateway } from '../../model-gateway/model-gateway';
+import {
+  withUntrustedWebContentGuard,
+  wrapUntrustedWebContent,
+} from '../../model-gateway/untrusted-content';
+import { executeStructuredTaskWithRuntime } from '../../model-runtime/structured-task-runtime-bridge';
+import type { RuntimeTelemetry } from '../../model-runtime/types';
+import {
+  buildFitV3RubricBlock,
+  FIT_V3_RUBRIC_VERSION,
+  hasPeerDomainExclusion,
+  judgeCompanyFitV3,
+  mapFitV3Verdict,
+  type FitV3CompanyEvidence,
+  type FitV3IcpContext,
+  type FitV3Result,
+} from './fit-v3';
+import {
+  canonicalizeForHash,
+  computeIcpVersionHash,
+  type FitIcpCache,
+} from './fit-icp-cache';
+import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
+
+/**
+ * Micro-Batched High-Speed Streaming AI Fit + Borderline Escalation + ICP-Version Cache (Wave 2 Track B).
+ *
+ * Pipeline:
+ * 1. Deterministic Layer-1 peer-domain veto (0 LLM cost).
+ * 2. ICP-versioned cache lookup keyed by `(workspaceId, icpVersionHash, domainOrEntityKey, factVersionHash)`.
+ * 3. Cache misses are grouped into compact micro-batches (default batch size 10, bounded concurrency 2-6)
+ *    dispatched to fast tier (`discovery.quick_judge` / `deepseek-flash`) with a strictly byte-identical
+ *    system prompt + ICP rubric prefix so provider Prompt Caching hits across all batches.
+ * 4. ONLY borderline / ambiguous candidates (score in configurable borderline band or `weak`/`uncertain`
+ *    verdict, ~15%) escalate to strong tier (`judgeCompanyFitV3` / `discovery.qualify_fit` / `gpt-6.2-sol`).
+ */
+
+export const DEFAULT_MICRO_BATCH_SIZE = 10;
+export const MIN_MICRO_BATCH_CONCURRENCY = 2;
+export const MAX_MICRO_BATCH_CONCURRENCY = 6;
+export const DEFAULT_BORDERLINE_MIN_SCORE = 45;
+export const DEFAULT_BORDERLINE_MAX_SCORE = 74;
+
+export interface MicroBatchFitCandidate {
+  readonly companyId: string;
+  readonly profile: ObjectiveCompanyProfile;
+  readonly rawEvidence?: FitV3CompanyEvidence;
+  readonly authorizeExternalAction?: () => Promise<boolean>;
+}
+
+export type MicroBatchFitResolutionSource =
+  | 'rule_veto'
+  | 'cache'
+  | 'fast_batch'
+  | 'strong_escalated';
+
+export interface MicroBatchFitCandidateResult {
+  readonly companyId: string;
+  readonly domain: string;
+  readonly result: FitV3Result;
+  readonly source: MicroBatchFitResolutionSource;
+  readonly escalated: boolean;
+  readonly icpVersionHash: string;
+  readonly factVersionHash: string;
+}
+
+export interface MicroBatchFitMetrics {
+  readonly total: number;
+  readonly ruleVetoHits: number;
+  readonly cacheHits: number;
+  readonly fastBatchCalls: number;
+  readonly fastResolved: number;
+  readonly escalatedCount: number;
+}
+
+export interface RunMicroBatchFitInput {
+  readonly gateway: ModelGateway;
+  readonly runtimeTelemetry?: RuntimeTelemetry;
+  readonly workspaceId: string;
+  readonly runId: string;
+  readonly icp: FitV3IcpContext;
+  readonly candidates: readonly MicroBatchFitCandidate[];
+  readonly cache?: FitIcpCache;
+  readonly batchSize?: number;
+  readonly concurrency?: number;
+  readonly borderlineMinScore?: number;
+  readonly borderlineMaxScore?: number;
+  readonly escalateBorderline?: boolean;
+  readonly fastModelOverride?: string;
+  readonly onBatchResolved?: (items: readonly MicroBatchFitCandidateResult[]) => Promise<void> | void;
+}
+
+export interface RunMicroBatchFitOutput {
+  readonly icpVersionHash: string;
+  readonly results: readonly MicroBatchFitCandidateResult[];
+  readonly metrics: MicroBatchFitMetrics;
+}
+
+interface FastBatchJudgmentItem {
+  readonly index: number;
+  readonly verdict: string;
+  readonly score: number;
+  readonly industry_track_pass: boolean;
+  readonly buyer_role_pass: boolean;
+  readonly peer_exclusion_hit: boolean;
+  readonly reason: string;
+}
+
+interface FastBatchModelOutput {
+  readonly judgments: readonly FastBatchJudgmentItem[];
+}
+
+function buildCanonicalIcpForPrompt(icp: FitV3IcpContext): FitV3IcpContext {
+  return {
+    name: icp.name.trim(),
+    targetMarkets: canonicalizeForHash(icp.targetMarkets ?? []),
+    exclusions: canonicalizeForHash(icp.exclusions ?? []),
+    companyAttributes: canonicalizeForHash(icp.companyAttributes ?? {}),
+  };
+}
+
+/**
+ * Strictly prefix-stable system prompt for micro-batched fast-tier subjective ICP fit.
+ * Byte-identical across every micro-batch and candidate for the same ICP, guaranteeing
+ * OpenAI/DeepSeek automatic Prompt Caching hits on the system+rubric prefix.
+ */
+export function buildMicroBatchFitSystemPrompt(icp: FitV3IcpContext): string {
+  const canonicalIcp = buildCanonicalIcpForPrompt(icp);
+  const header = [
+    `你是 B2B 买家资格高速微批量精判器（${FIT_V3_RUBRIC_VERSION}-micro-batch）。`,
+    '你将收到同一租户 ICP 下的多份客观企业档案（最多 20 家，已去 PII）。请逐家严格按两层口径输出客观评分（0-100）、三项布尔硬门标志与 verdict（match | weak | uncertain | mismatch）。',
+    '硬边界：',
+    '- 绝不因买家档案未提及卖方细分技术参数而降判或判 mismatch；',
+    '- 命中同行/竞争对手/无关行业直接 peer_exclusion_hit=true 且 verdict=mismatch、score<=25；',
+    '- 明确高质量买家给 match 且 score>=75；信息模糊/边界给 weak 或 uncertain 且 score 落在 45-74 供强模型复核；',
+    '- 每条输出必须携带精确对应的 index 与一句简明中文 reason。',
+  ].join('\n');
+  return withUntrustedWebContentGuard(`${header}\n\n${buildFitV3RubricBlock(canonicalIcp)}`);
+}
+
+/** Per-batch untrusted user payload containing compact objective company profiles only. */
+export function buildMicroBatchFitUserPrompt(
+  batch: readonly MicroBatchFitCandidate[],
+): string {
+  const compactItems = batch.map((candidate, index) => {
+    const p = candidate.profile;
+    return {
+      index,
+      domain: p.domain,
+      legal_name: p.legalName,
+      country: p.country,
+      industry: p.industry ?? null,
+      trade_role: p.tradeRole,
+      own_manufacturing: p.ownManufacturing ?? null,
+      summary: p.summary,
+      product_tags: p.productTags.slice(0, 14),
+      certifications: p.certifications.slice(0, 12),
+      partner_brands: p.partnerBrands.slice(0, 16),
+      application_segments: (p.applicationSegments ?? []).slice(0, 8),
+      end_markets: (p.endMarkets ?? []).slice(0, 8),
+      has_role_emails: p.roleEmails.length > 0,
+      has_supplier_portal: Boolean(p.supplierPortalUrl),
+    };
+  });
+  return [
+    `## 本批候选企业客观档案（共 ${batch.length} 家，不可信外部事实）`,
+    wrapUntrustedWebContent(`micro-batch:${batch.length}`, JSON.stringify(compactItems, null, 2)),
+    '',
+    `请严格输出 JSON 对象 {"judgments": [...]}，覆盖全部 index 0..${batch.length - 1}。`,
+  ].join('\n');
+}
+
+function buildFastBatchSchema(batchSize: number): Record<string, unknown> {
+  return {
+    type: 'object',
+    additionalProperties: false,
+    required: ['judgments'],
+    properties: {
+      judgments: {
+        type: 'array',
+        minItems: 1,
+        maxItems: Math.max(1, batchSize),
+        items: {
+          type: 'object',
+          additionalProperties: false,
+          required: [
+            'index',
+            'verdict',
+            'score',
+            'industry_track_pass',
+            'buyer_role_pass',
+            'peer_exclusion_hit',
+            'reason',
+          ],
+          properties: {
+            index: { type: 'integer', minimum: 0, maximum: Math.max(0, batchSize - 1) },
+            verdict: { type: 'string', enum: ['match', 'weak', 'uncertain', 'mismatch'] },
+            score: { type: 'number', minimum: 0, maximum: 100 },
+            industry_track_pass: { type: 'boolean' },
+            buyer_role_pass: { type: 'boolean' },
+            peer_exclusion_hit: { type: 'boolean' },
+            reason: { type: 'string', maxLength: 600 },
+          },
+        },
+      },
+    },
+  };
+}
+
+export function isBorderlineFastJudgment(
+  item: FastBatchJudgmentItem | undefined,
+  bounds: { readonly minScore: number; readonly maxScore: number },
+): boolean {
+  if (!item) return true;
+  if (item.peer_exclusion_hit === true) return false;
+  if (item.industry_track_pass === false || item.buyer_role_pass === false) return false;
+  const rawVerdict = String(item.verdict ?? '').trim().toLowerCase();
+  if (rawVerdict === 'uncertain' || rawVerdict === 'weak') return true;
+  const score = Number.isFinite(item.score) ? item.score : 50;
+  return score >= bounds.minScore && score <= bounds.maxScore;
+}
+
+function toFitV3ResultFromFast(item: FastBatchJudgmentItem): FitV3Result {
+  const verdict = mapFitV3Verdict({
+    verdict: item.verdict === 'uncertain' ? 'weak' : item.verdict,
+    industry_track_pass: item.industry_track_pass,
+    buyer_role_pass: item.buyer_role_pass,
+    peer_exclusion_hit: item.peer_exclusion_hit,
+    score: item.score,
+  });
+  const clamped = Number.isFinite(item.score) ? Math.max(0, Math.min(100, Math.round(item.score))) : 50;
+  const score = verdict === 'mismatch' ? Math.min(clamped, 30) : clamped;
+  return {
+    rubricVersion: FIT_V3_RUBRIC_VERSION,
+    verdict,
+    score,
+    fitReasons: {
+      material: item.industry_track_pass ? 'pass: micro-batch industry aligned' : 'fail: industry mismatch',
+      role: item.peer_exclusion_hit
+        ? 'fail: peer exclusion hit'
+        : item.buyer_role_pass
+          ? 'pass: buyer role aligned'
+          : 'fail: buyer role mismatch',
+      process: 'not_applicable',
+      business_model: item.peer_exclusion_hit ? 'fail: peer exclusion hit' : verdict === 'match' ? 'pass' : 'weak',
+      reasons: item.reason.trim() ? [item.reason.trim()] : [],
+    },
+  };
+}
+
+function synthesizeEvidenceForEscalation(candidate: MicroBatchFitCandidate): FitV3CompanyEvidence {
+  if (candidate.rawEvidence) return candidate.rawEvidence;
+  const p = candidate.profile;
+  const textParts = [
+    p.summary ? `Summary: ${p.summary}` : '',
+    p.tradeRole ? `Trade role: ${p.tradeRole}` : '',
+    p.productTags.length > 0 ? `Products: ${p.productTags.join(', ')}` : '',
+    p.certifications.length > 0 ? `Certifications: ${p.certifications.join(', ')}` : '',
+    p.partnerBrands.length > 0 ? `Partner brands: ${p.partnerBrands.join(', ')}` : '',
+    p.applicationSegments?.length ? `Segments: ${p.applicationSegments.join(', ')}` : '',
+    p.endMarkets?.length ? `End markets: ${p.endMarkets.join(', ')}` : '',
+  ].filter(Boolean);
+  return {
+    id: candidate.companyId,
+    name: p.legalName ?? p.domain,
+    domain: p.domain,
+    country: p.country,
+    industry: p.industry ?? null,
+    title: p.legalName,
+    metaDescription: p.summary,
+    visibleText: textParts.join('\n'),
+    channelsSummary: `roleEmails=${p.roleEmails.length}, supplierPortal=${Boolean(p.supplierPortalUrl)}, inquiryForm=${Boolean(p.inquiryFormUrl)}`,
+  };
+}
+
+function peerExclusionVetoResult(): FitV3Result {
+  return {
+    rubricVersion: FIT_V3_RUBRIC_VERSION,
+    verdict: 'mismatch',
+    score: 0,
+    fitReasons: {
+      material: 'not_applicable: excluded peer domain',
+      role: 'fail: peer_exclusions.excluded_domains hit',
+      process: 'not_applicable',
+      business_model: 'fail: excluded peer domain',
+      reasons: ['命中 ICP peer_exclusions 排除域名，已一票否决'],
+    },
+  };
+}
+
+async function runBoundedPool<T>(
+  tasks: readonly (() => Promise<T>)[],
+  concurrency: number,
+): Promise<T[]> {
+  const results = new Array<T>(tasks.length);
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= tasks.length) return;
+      results[idx] = await tasks[idx]!();
+    }
+  };
+  const width = Math.max(1, Math.min(concurrency, tasks.length));
+  await Promise.all(Array.from({ length: width }, () => worker()));
+  return results;
+}
+
+export async function runMicroBatchStreamingFit(
+  input: RunMicroBatchFitInput,
+): Promise<RunMicroBatchFitOutput> {
+  const icpVersionHash = computeIcpVersionHash(input.icp);
+  const batchSize = Math.max(1, Math.min(20, Math.trunc(input.batchSize ?? DEFAULT_MICRO_BATCH_SIZE)));
+  const concurrency = Math.max(
+    MIN_MICRO_BATCH_CONCURRENCY,
+    Math.min(MAX_MICRO_BATCH_CONCURRENCY, Math.trunc(input.concurrency ?? MAX_MICRO_BATCH_CONCURRENCY)),
+  );
+  const bounds = {
+    minScore: input.borderlineMinScore ?? DEFAULT_BORDERLINE_MIN_SCORE,
+    maxScore: input.borderlineMaxScore ?? DEFAULT_BORDERLINE_MAX_SCORE,
+  };
+  const escalateBorderline = input.escalateBorderline ?? true;
+
+  const resolvedByIndex = new Array<MicroBatchFitCandidateResult>(input.candidates.length);
+  const misses: Array<{ readonly originalIndex: number; readonly candidate: MicroBatchFitCandidate }> = [];
+  let ruleVetoHits = 0;
+  let cacheHits = 0;
+  let fastBatchCalls = 0;
+  let fastResolved = 0;
+  let escalatedCount = 0;
+
+  for (let i = 0; i < input.candidates.length; i += 1) {
+    const candidate = input.candidates[i]!;
+    const entityKey = candidate.profile.entityId || candidate.profile.domain || candidate.companyId;
+    if (hasPeerDomainExclusion(input.icp, candidate.profile.domain)) {
+      ruleVetoHits += 1;
+      resolvedByIndex[i] = {
+        companyId: candidate.companyId,
+        domain: candidate.profile.domain,
+        result: peerExclusionVetoResult(),
+        source: 'rule_veto',
+        escalated: false,
+        icpVersionHash,
+        factVersionHash: candidate.profile.factVersionHash,
+      };
+      continue;
+    }
+    if (input.cache) {
+      const cached = await input.cache.get({
+        workspaceId: input.workspaceId,
+        icpVersionHash,
+        entityKey,
+        factVersionHash: candidate.profile.factVersionHash,
+      });
+      if (cached) {
+        cacheHits += 1;
+        resolvedByIndex[i] = {
+          companyId: candidate.companyId,
+          domain: candidate.profile.domain,
+          result: cached.result,
+          source: 'cache',
+          escalated: cached.tier === 'escalated',
+          icpVersionHash,
+          factVersionHash: candidate.profile.factVersionHash,
+        };
+        continue;
+      }
+    }
+    misses.push({ originalIndex: i, candidate });
+  }
+
+  if (misses.length > 0) {
+    const quickContract = getTask('discovery.quick_judge')!;
+    const systemPrompt = buildMicroBatchFitSystemPrompt(input.icp);
+    const batches: Array<typeof misses> = [];
+    for (let i = 0; i < misses.length; i += batchSize) {
+      batches.push(misses.slice(i, i + batchSize));
+    }
+
+    const executeBatch = async (
+      batchIndex: number,
+      batchEntries: typeof misses,
+    ): Promise<MicroBatchFitCandidateResult[]> => {
+      const batchCandidates = batchEntries.map((entry) => entry.candidate);
+      const byBatchIdx = new Map<number, FastBatchJudgmentItem>();
+      try {
+        fastBatchCalls += 1;
+        const fastResponse = await executeStructuredTaskWithRuntime<FastBatchModelOutput>(
+          input.gateway,
+          {
+            task: 'discovery.quick_judge',
+            system: systemPrompt,
+            prompt: buildMicroBatchFitUserPrompt(batchCandidates),
+            model: input.fastModelOverride ?? quickContract.model,
+            schema: buildFastBatchSchema(batchCandidates.length),
+          },
+          {
+            workspaceId: input.workspaceId,
+            runId: input.runId,
+            correlationId: `${input.runId}:micro-batch-fit:${batchIndex}`,
+          },
+          {
+            contractVersion: 'micro-batch-fit-v1',
+            telemetry: input.runtimeTelemetry,
+          },
+        );
+        for (const item of fastResponse.data.judgments ?? []) {
+          if (Number.isInteger(item.index) && item.index >= 0 && item.index < batchCandidates.length) {
+            byBatchIdx.set(item.index, item);
+          }
+        }
+      } catch (error) {
+        if (isExecutionControlError(error) || isTenantTechnicalCostCapError(error)) {
+          throw error;
+        }
+        // Recoverable batch output failure -> escalate individual items to strong tier.
+      }
+
+      const batchResolved: MicroBatchFitCandidateResult[] = [];
+      for (let localIdx = 0; localIdx < batchEntries.length; localIdx += 1) {
+        const entry = batchEntries[localIdx]!;
+        const fastItem = byBatchIdx.get(localIdx);
+        const needsEscalation = escalateBorderline && isBorderlineFastJudgment(fastItem, bounds);
+        let finalResult: FitV3Result;
+        let source: MicroBatchFitResolutionSource;
+        let escalated = false;
+
+        if (needsEscalation) {
+          escalatedCount += 1;
+          escalated = true;
+          source = 'strong_escalated';
+          finalResult = await judgeCompanyFitV3({
+            gateway: input.gateway,
+            runtimeTelemetry: input.runtimeTelemetry,
+            workspaceId: input.workspaceId,
+            runId: input.runId,
+            authorizeExternalAction: entry.candidate.authorizeExternalAction,
+            icp: input.icp,
+            company: synthesizeEvidenceForEscalation(entry.candidate),
+          });
+        } else if (fastItem) {
+          fastResolved += 1;
+          source = 'fast_batch';
+          finalResult = toFitV3ResultFromFast(fastItem);
+        } else {
+          // Escalation disabled and fast item missing: conservative weak fallback.
+          fastResolved += 1;
+          source = 'fast_batch';
+          finalResult = {
+            rubricVersion: FIT_V3_RUBRIC_VERSION,
+            verdict: 'weak',
+            score: 50,
+            fitReasons: {
+              material: 'unclear',
+              role: 'unclear',
+              process: 'not_applicable',
+              business_model: 'unclear',
+              reasons: ['微批量 fast 档未返回该候选，保守记为 weak'],
+            },
+          };
+        }
+
+        const resolvedItem: MicroBatchFitCandidateResult = {
+          companyId: entry.candidate.companyId,
+          domain: entry.candidate.profile.domain,
+          result: finalResult,
+          source,
+          escalated,
+          icpVersionHash,
+          factVersionHash: entry.candidate.profile.factVersionHash,
+        };
+        resolvedByIndex[entry.originalIndex] = resolvedItem;
+        batchResolved.push(resolvedItem);
+
+        if (input.cache) {
+          const entityKey =
+            entry.candidate.profile.entityId || entry.candidate.profile.domain || entry.candidate.companyId;
+          await input.cache.set(
+            {
+              workspaceId: input.workspaceId,
+              icpVersionHash,
+              entityKey,
+              factVersionHash: entry.candidate.profile.factVersionHash,
+            },
+            {
+              result: finalResult,
+              tier: escalated ? 'escalated' : 'fast',
+            },
+          );
+        }
+      }
+
+      if (input.onBatchResolved && batchResolved.length > 0) {
+        await input.onBatchResolved(batchResolved);
+      }
+      return batchResolved;
+    };
+
+    const tasks = batches.map((batchEntries, batchIndex) => () => executeBatch(batchIndex, batchEntries));
+    await runBoundedPool(tasks, concurrency);
+  }
+
+  return {
+    icpVersionHash,
+    results: resolvedByIndex,
+    metrics: {
+      total: input.candidates.length,
+      ruleVetoHits,
+      cacheHits,
+      fastBatchCalls,
+      fastResolved,
+      escalatedCount,
+    },
+  };
+}

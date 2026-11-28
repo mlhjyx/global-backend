@@ -12,6 +12,9 @@ import {
 } from "../finders/finder-pool";
 import { checkProviderGates } from "../provider-gates";
 import {
+  gateConfiguredCatchAllResolver,
+} from "../verification/provider-pool";
+import {
   enrichCompanyContacts,
   gateConfiguredVerificationProviders,
   loadCompanyContactEnrichmentTier,
@@ -208,6 +211,10 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
       effectiveEnv,
       deps.broker,
     );
+    const catchAllResolver = await gateConfiguredCatchAllResolver(
+      deps.prisma,
+      effectiveEnv,
+    );
     const result = await runWaterfall(
       {
         prisma: deps.prisma,
@@ -215,6 +222,7 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
         finders: primary,
         ...(tail.length > 0 ? { tailFinders: tail } : {}),
         verifiers,
+        catchAllResolver,
         verificationBroker: deps.broker,
         circuits: sharedCircuits,
         actorId: params.actorId,

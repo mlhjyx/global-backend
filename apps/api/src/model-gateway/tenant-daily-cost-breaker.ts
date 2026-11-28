@@ -1,5 +1,9 @@
 import { Logger } from '@nestjs/common';
 import type { PrismaService } from '../prisma/prisma.service';
+import {
+  getProcessTenantHardCostBreaker,
+  type TenantHardCostBreaker,
+} from '../execution-budget/tenant-hard-cost-breaker';
 
 export const TENANT_DAILY_COST_ANOMALY_USD_ENV = 'TENANT_DAILY_COST_ANOMALY_USD' as const;
 export const TENANT_DAILY_COST_BREAKER = Symbol('TENANT_DAILY_COST_BREAKER');
@@ -80,6 +84,8 @@ export interface TenantDailyCostBreakerOptions {
   readonly cacheTtlMs?: number;
   readonly now?: () => Date;
   readonly onAlert?: (event: TenantDailyCostAlertEvent) => void | Promise<void>;
+  /** Optional Redis-backed per-tenant hourly & daily hard technical cost breaker (I5). */
+  readonly hardCostBreaker?: TenantHardCostBreaker | null;
 }
 
 interface CacheEntry {
@@ -109,6 +115,7 @@ export class TenantDailyCostBreaker {
   private readonly thresholdUsd: number | null;
   private readonly cacheTtlMs: number;
   private readonly now: () => Date;
+  private readonly hardCostBreaker: TenantHardCostBreaker | null;
   private readonly cache = new Map<string, CacheEntry>();
   private readonly alertedDays = new Set<string>();
 
@@ -119,6 +126,10 @@ export class TenantDailyCostBreaker {
         : resolveTenantDailyCostThresholdUsd();
     this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS);
     this.now = options.now ?? (() => new Date());
+    this.hardCostBreaker =
+      options.hardCostBreaker !== undefined
+        ? options.hardCostBreaker
+        : getProcessTenantHardCostBreaker();
   }
 
   getThresholdUsd(): number | null {
@@ -127,6 +138,7 @@ export class TenantDailyCostBreaker {
 
   recordObservedSpend(workspaceId: string, deltaUsd: number): void {
     if (!Number.isFinite(deltaUsd) || deltaUsd <= 0) return;
+    this.hardCostBreaker?.recordSpendUsd(workspaceId, deltaUsd, 'model');
     const now = this.now();
     const { utcDay } = utcDayStart(now);
     const existing = this.cache.get(workspaceId);
@@ -140,7 +152,18 @@ export class TenantDailyCostBreaker {
   }
 
   async assertAllowed(workspaceId: string, task: string): Promise<void> {
-    if (this.thresholdUsd === null || !workspaceId || workspaceId === 'platform') {
+    if (!workspaceId || workspaceId === 'platform') {
+      return;
+    }
+    // I5: Redis-backed hourly & daily hard technical cost ceiling stays active even when
+    // WALLET_BILLING_ENABLED=false, DISCOVERY_UNCAPPED=on, or TENANT_DAILY_COST_ANOMALY_USD=off.
+    if (this.hardCostBreaker) {
+      await this.hardCostBreaker.assertAllowed({
+        workspaceId,
+        operation: `model:${task}`,
+      });
+    }
+    if (this.thresholdUsd === null) {
       return;
     }
     const now = this.now();

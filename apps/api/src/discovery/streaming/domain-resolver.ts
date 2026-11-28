@@ -8,6 +8,11 @@ import {
   extractCompanyWebsiteStreaming,
   type StreamingCompanyExtraction,
 } from './raw-http-extractor';
+import type { CrawlSingleflight } from './crawl-singleflight';
+import type {
+  ObjectiveCompanyProfile,
+  ObjectiveProfileWritebackHookPort,
+} from './shared-pool-recall.port';
 import {
   normalizeCompanyDomain,
   type SharedFactsStreamingHook,
@@ -479,6 +484,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   };
   isImportedBuyer: boolean;
   urlContentCache?: HttpFirstCachePort;
+  singleflight?: CrawlSingleflight;
 }): Promise<{
   domain: string | null;
   domainResolutionSource: MissingDomainResolutionSource;
@@ -529,6 +535,9 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       domain: effectiveDomain,
       authorizeExternalAction,
       ...(input.urlContentCache ? { urlContentCache: input.urlContentCache } : {}),
+      ...(input.singleflight
+        ? { singleflight: input.singleflight, skipSingleflight: input.isImportedBuyer }
+        : {}),
     });
     if (extraction.pagesFetched.length > 0) {
       await input.sharedFacts.writeBackFromStreamingExtraction({
@@ -552,4 +561,45 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     cooldownFlagged,
     cooldownRetryAfterDays,
   };
+}
+
+/**
+ * Unconditionally emits an extracted zero-PII `ObjectiveCompanyProfile` to Track A's
+ * 7-layer shared-facts hook when available (never gated on tenant `fitVerdict`), while
+ * strictly blocking `imported_buyer` rows.
+ */
+export async function emitObjectiveProfileToSharedFacts(
+  sharedFacts: SharedFactsStreamingHook & ObjectiveProfileWritebackHookPort,
+  input: {
+    readonly profile: ObjectiveCompanyProfile;
+    readonly extraction: StreamingCompanyExtraction | null;
+    readonly isImportedBuyer: boolean;
+    readonly companyAttributes?: Record<string, unknown> | null;
+  },
+): Promise<void> {
+  if (input.isImportedBuyer || !sharedFacts.canWrite()) return;
+  if (typeof sharedFacts.writeBackFromObjectiveProfile === 'function') {
+    await sharedFacts
+      .writeBackFromObjectiveProfile({
+        profile: input.profile,
+        isImportedBuyer: input.isImportedBuyer,
+        sourceKind: 'public_web_streaming',
+        companyAttributes: input.companyAttributes ?? null,
+      })
+      .catch(() => undefined);
+    return;
+  }
+  if (input.extraction && input.extraction.pagesFetched.length > 0) {
+    await sharedFacts
+      .writeBackFromStreamingExtraction({
+        domain: input.profile.domain,
+        legalName: input.profile.legalName,
+        country: input.profile.country,
+        tradeRole: input.profile.tradeRole,
+        extraction: input.extraction,
+        isImportedBuyer: input.isImportedBuyer,
+        companyAttributes: input.companyAttributes ?? null,
+      })
+      .catch(() => undefined);
+  }
 }

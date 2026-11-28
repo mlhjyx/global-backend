@@ -275,3 +275,107 @@ describe('eventVerdictFromProviderResult', () => {
     expect(eventVerdictFromProviderResult(result({ state: 'UNKNOWN', error: 'timeout' }))).toBe('error');
   });
 });
+
+describe('runVerificationWaterfall：Truelist catch-all 专用解析分支 (Wave 2 Track B)', () => {
+  it('主验返回 catch_all 且配置了 catchAllResolver(truelist) → 触发解析并可升 VALID', async () => {
+    const mvCatchAll = provider(
+      'millionverifier',
+      result({
+        state: 'CATCH_ALL_RISKY',
+        catchAll: 'catch_all',
+        catchAllClass: 'true_catch_all',
+        acceptAll: true,
+        costMicrousd: 1_780,
+      }),
+    );
+    const second = valid('emailable');
+    const truelist = provider(
+      'truelist',
+      result({
+        providerKey: 'truelist',
+        state: 'VALID',
+        catchAll: 'not_catch_all',
+        catchAllClass: 'not_catch_all',
+        acceptAll: false,
+        costMicrousd: 5_000,
+      }),
+    );
+
+    const outcome = await runVerificationWaterfall({
+      email: 'buyer@catchall.example',
+      providers: [mvCatchAll, second],
+      catchAllResolver: truelist,
+    });
+
+    expect(outcome.resolved.state).toBe('VALID');
+    expect(outcome.resolved.reason).toBe('catch_all_resolved_address_valid');
+    expect(outcome.providerCalls).toBe(2);
+    expect(outcome.costMicrousd).toBe(6_780);
+    expect(truelist.verify).toHaveBeenCalledOnce();
+    expect(second.verify).not.toHaveBeenCalled();
+  });
+
+  it('Truelist 返回 email_invalid → 降判 INVALID；返回 accept_all/error → 保守留在 CATCH_ALL_RISKY', async () => {
+    const mvCatchAll = () =>
+      provider(
+        'millionverifier',
+        result({ state: 'CATCH_ALL_RISKY', catchAll: 'catch_all', catchAllClass: 'true_catch_all', acceptAll: true }),
+      );
+    const tlInvalid = provider('truelist', result({ providerKey: 'truelist', state: 'INVALID' }));
+    const rInvalid = await runVerificationWaterfall({
+      email: 'dead@catchall.example',
+      providers: [mvCatchAll()],
+      catchAllResolver: tlInvalid,
+    });
+    expect(rInvalid.resolved.state).toBe('INVALID');
+
+    const tlRisky = provider(
+      'truelist',
+      result({ providerKey: 'truelist', state: 'CATCH_ALL_RISKY', catchAll: 'catch_all', catchAllClass: 'inconclusive', acceptAll: true }),
+    );
+    const rRisky = await runVerificationWaterfall({
+      email: 'ambig@catchall.example',
+      providers: [mvCatchAll()],
+      catchAllResolver: tlRisky,
+    });
+    expect(rRisky.resolved.state).toBe('CATCH_ALL_RISKY');
+
+    const tlErr = provider('truelist', result({ providerKey: 'truelist', state: 'UNKNOWN', error: 'timeout', costMicrousd: 0 }));
+    const rErr = await runVerificationWaterfall({
+      email: 'err@catchall.example',
+      providers: [mvCatchAll()],
+      catchAllResolver: tlErr,
+    });
+    expect(rErr.resolved.state).toBe('CATCH_ALL_RISKY');
+    expect(rErr.stopReason).toBe('provider_error');
+  });
+
+  it('主验非 catch_all（VALID / INVALID / UNKNOWN / error）时绝不调用 catchAllResolver', async () => {
+    const truelist = provider(
+      'truelist',
+      result({ providerKey: 'truelist', state: 'VALID', catchAll: 'not_catch_all', catchAllClass: 'not_catch_all', acceptAll: false }),
+    );
+    await runVerificationWaterfall({ email: 'a@x.example', providers: [valid('millionverifier'), valid('emailable')], catchAllResolver: truelist });
+    await runVerificationWaterfall({ email: 'b@x.example', providers: [invalid('millionverifier')], catchAllResolver: truelist });
+    await runVerificationWaterfall({ email: 'c@x.example', providers: [unknownVote('millionverifier')], catchAllResolver: truelist });
+    await runVerificationWaterfall({ email: 'd@x.example', providers: [errored('millionverifier')], catchAllResolver: truelist });
+    expect(truelist.verify).not.toHaveBeenCalled();
+  });
+
+  it('二次确认触发 accept_all_flag 时亦调用 catchAllResolver 尝试地址级解析', async () => {
+    const a = valid('millionverifier');
+    const b = provider('emailable', result({ state: 'VALID', catchAll: 'not_catch_all', catchAllClass: 'not_catch_all', acceptAll: true }));
+    const truelist = provider(
+      'truelist',
+      result({ providerKey: 'truelist', state: 'VALID', catchAll: 'not_catch_all', catchAllClass: 'not_catch_all', acceptAll: false }),
+    );
+    const outcome = await runVerificationWaterfall({
+      email: 'buyer@mixed.example',
+      providers: [a, b],
+      catchAllResolver: truelist,
+    });
+    expect(truelist.verify).toHaveBeenCalledOnce();
+    expect(outcome.resolved.state).toBe('VALID');
+    expect(outcome.resolved.reason).toBe('catch_all_resolved_address_valid');
+  });
+});

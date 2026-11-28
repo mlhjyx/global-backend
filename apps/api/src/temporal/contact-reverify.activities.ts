@@ -6,6 +6,7 @@ import {
 } from '../enrichment/verification/reverify-sweep';
 import type { EmailVerificationProvider } from '../enrichment/verification/email-verification-provider';
 import {
+  gateConfiguredCatchAllResolver,
   resolveConfiguredVerificationProviders,
   withSmtpProbeFallback,
 } from '../enrichment/verification/provider-pool';
@@ -35,6 +36,8 @@ export function createContactReverifyActivities(deps: {
   broker?: ExecutionBroker;
   /** 测试注入点；生产从 env 构造验证器池（主验在前）。 */
   providers?: EmailVerificationProvider[];
+  /** 可选测试注入点；生产按 TRUELIST_API_KEY + data_provider.truelist=ENABLED + source_policy 门控解析。 */
+  catchAllResolver?: EmailVerificationProvider | null;
   now?: () => Date;
 }) {
   const catalogDb = deps.prisma ?? deps.ownerDb;
@@ -73,9 +76,14 @@ export function createContactReverifyActivities(deps: {
         Math.max(args.limit ?? envPositiveInt('CONTACT_REVERIFY_MAX_PER_ROUND', 500, 1, 1000), 1),
         1000,
       );
+      const catchAllResolver =
+        deps.catchAllResolver !== undefined
+          ? deps.catchAllResolver
+          : await gateConfiguredCatchAllResolver(catalogDb);
       const summary = await runReverifySweep({
         prisma: deps.ownerDb,
         providers: usable,
+        catchAllResolver,
         actorId: 'contact-reverify-sweep',
         options: {
           dryRun: false,

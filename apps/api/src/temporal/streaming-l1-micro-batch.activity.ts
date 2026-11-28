@@ -1,0 +1,562 @@
+import type { Prisma } from '@prisma/client';
+import type { PrismaService } from '../prisma/prisma.service';
+import type { ModelGateway } from '../model-gateway/model-gateway';
+import type { RuntimeTelemetry } from '../model-runtime/types';
+import type { ExecutionBroker } from '../tools/tool-contract';
+import type { HttpFirstCachePort } from '../adapters/http-first-fetch';
+import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
+import { upsertLeadFit } from '../discovery/fit-judge';
+import { appendRunEvent } from '../discovery/run2/run-events';
+import {
+  companyWebsiteDisplayAllowed,
+  type CompanyOverviewPage,
+  type CompanyWebsiteOverview,
+} from '../discovery/website-profile/company-overview';
+import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { isTenantTechnicalCostCapError } from '../execution-budget/tenant-hard-cost-breaker';
+import type { CrawlSingleflight } from '../discovery/streaming/crawl-singleflight';
+import {
+  emitObjectiveProfileToSharedFacts,
+  resolveL1ExtractionWithSharedFacts,
+} from '../discovery/streaming/domain-resolver';
+import type { FitIcpCache } from '../discovery/streaming/fit-icp-cache';
+import {
+  runMicroBatchStreamingFit,
+  type MicroBatchFitCandidate,
+} from '../discovery/streaming/micro-batch-fit';
+import { extractObjectiveCompanyProfile } from '../discovery/streaming/objective-company-extractor';
+import type { StreamingCompanyExtraction } from '../discovery/streaming/raw-http-extractor';
+import type { SharedFactsStreamingHook } from '../discovery/streaming/shared-facts-hook';
+import {
+  readStreamingRunProgress,
+  upsertStreamingCandidate,
+  type StreamingRunProgressSnapshot,
+} from '../discovery/streaming/streaming-progress';
+import type { StreamingL1CompanyResult } from './discovery.streaming.activities';
+
+export const DEFAULT_L1_EXTRACT_TIMEOUT_MS = 60_000;
+
+export interface StreamingL1MicroBatchResult {
+  readonly results: readonly StreamingL1CompanyResult[];
+  readonly failedCount: number;
+  readonly cacheHits: number;
+  readonly escalatedCount: number;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function buildChannelsSummary(extraction: StreamingCompanyExtraction | null): string {
+  if (!extraction) return 'no_website_extracted';
+  const c = extraction.channels;
+  return [
+    `fetch=${extraction.fetchMethod}`,
+    `roleEmails=${c.roleEmails.length}`,
+    `phones=${c.phones.length}`,
+    `inquiryForm=${c.hasInquiryForm}`,
+    `socials=${c.socialLinks.length}`,
+    `careers=${Boolean(c.careersPageUrl)}`,
+  ].join(', ');
+}
+
+function mergeProgressSnapshot(
+  existingStats: unknown,
+  runMeta: { id: string; status: string; createdAt: Date; completedAt: Date | null },
+  mutator: (current: StreamingRunProgressSnapshot, now: string) => StreamingRunProgressSnapshot,
+): Record<string, unknown> {
+  const now = new Date().toISOString();
+  const baseStats = isPlainRecord(existingStats) ? { ...existingStats } : {};
+  const current = readStreamingRunProgress({
+    id: runMeta.id,
+    status: runMeta.status,
+    stats: baseStats,
+    createdAt: runMeta.createdAt,
+    completedAt: runMeta.completedAt,
+  });
+  return { ...baseStats, streaming: mutator(current, now) };
+}
+
+async function lockRunRow(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  runId: string,
+): Promise<void> {
+  await tx.$queryRaw`
+    SELECT "id" FROM "discovery_run"
+    WHERE "id" = ${runId}::uuid AND "workspace_id" = ${workspaceId}::uuid
+    FOR UPDATE
+  `;
+}
+
+function resolveCompanyTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number.parseInt(env.STREAMING_L1_COMPANY_TIMEOUT_MS ?? '', 10);
+  return Number.isFinite(parsed) && parsed >= 5_000 ? parsed : DEFAULT_L1_EXTRACT_TIMEOUT_MS;
+}
+
+async function raceWithTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<{ timedOut: true } | { timedOut: false; value: T }> {
+  let handle: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work.then((value) => ({ timedOut: false as const, value })),
+      new Promise<{ timedOut: true }>((resolve) => {
+        handle = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+        handle.unref?.();
+      }),
+    ]);
+  } finally {
+    if (handle) clearTimeout(handle);
+  }
+}
+
+export interface MicroBatchActivityDeps {
+  readonly prisma: PrismaService;
+  readonly gateway: ModelGateway;
+  readonly broker: ExecutionBroker;
+  readonly runtimeTelemetry?: RuntimeTelemetry;
+  readonly sharedFacts: SharedFactsStreamingHook;
+  readonly urlContentCache?: HttpFirstCachePort;
+  readonly singleflight?: CrawlSingleflight;
+  readonly fitCache?: FitIcpCache;
+  readonly detectImportedBuyer: (
+    tx: Prisma.TransactionClient,
+    companyId: string,
+    attributes: unknown,
+  ) => Promise<boolean>;
+  readonly persistExtractionFacts: (
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    companyId: string,
+    extraction: StreamingCompanyExtraction,
+    companyOverview?: CompanyWebsiteOverview,
+  ) => Promise<void>;
+  readonly throwIfCancelled: () => void;
+}
+
+interface PreparedCompanyForFit {
+  readonly company: {
+    id: string;
+    name: string;
+    domain: string | null;
+    country: string | null;
+    industry: string | null;
+    attributes: unknown;
+  };
+  readonly isImportedBuyer: boolean;
+  readonly effectiveDomain: string | null;
+  readonly extraction: StreamingCompanyExtraction | null;
+  readonly overviewPage?: CompanyOverviewPage;
+  readonly sharedFactHit: boolean;
+  readonly cooldownFlagged: boolean;
+  readonly cooldownRetryAfterDays: number | null;
+  readonly candidate: MicroBatchFitCandidate;
+}
+
+export async function processStreamingL1MicroBatchHelper(
+  deps: MicroBatchActivityDeps,
+  args: {
+    readonly workspaceId: string;
+    readonly runId: string;
+    readonly icpId: string;
+    readonly runAccountKey: string;
+    readonly companyIds: readonly string[];
+  },
+): Promise<StreamingL1MicroBatchResult> {
+  if (args.companyIds.length === 0) {
+    return { results: [], failedCount: 0, cacheHits: 0, escalatedCount: 0 };
+  }
+  deps.throwIfCancelled();
+
+  const loaded = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+    const icp = await tx.icpDefinition.findUnique({ where: { id: args.icpId } });
+    const companies = await tx.canonicalCompany.findMany({
+      where: { id: { in: [...args.companyIds] } },
+    });
+    const byId = new Map(companies.map((c) => [c.id, c]));
+    const allowedEntries: Array<{
+      company: (typeof companies)[number];
+      isImportedBuyer: boolean;
+    }> = [];
+    for (const companyId of args.companyIds) {
+      const company = byId.get(companyId);
+      if (!company) continue;
+      const allowed = await companyMayUseExternalProcessing(tx, args.workspaceId, companyId);
+      if (!allowed) continue;
+      const isImportedBuyer = await deps.detectImportedBuyer(tx, companyId, company.attributes);
+      allowedEntries.push({ company, isImportedBuyer });
+    }
+    await tx.discoveryCompanyJob.updateMany({
+      where: { runId: args.runId, canonicalCompanyId: { in: [...args.companyIds] } },
+      data: { stage: 'profiling', startedAt: new Date() },
+    });
+    return { icp, allowedEntries };
+  });
+
+  if (!loaded.icp || loaded.allowedEntries.length === 0) {
+    return { results: [], failedCount: 0, cacheHits: 0, escalatedCount: 0 };
+  }
+
+  const timeoutMs = resolveCompanyTimeoutMs();
+  const prepared: PreparedCompanyForFit[] = [];
+  const results: StreamingL1CompanyResult[] = [];
+  let failedCount = 0;
+
+  // Phase 1: Bounded parallel website extraction (with Redis Singleflight dedup) + merged 1-call objective extraction.
+  const settledExtract = await Promise.allSettled(
+    loaded.allowedEntries.map(async ({ company, isImportedBuyer }) => {
+      deps.throwIfCancelled();
+      const authorizeExternalAction = () =>
+        deps.prisma.withWorkspace(args.workspaceId, (tx) =>
+          companyMayUseExternalProcessing(tx, args.workspaceId, company.id),
+        );
+      const work = (async () => {
+        const resolved = await resolveL1ExtractionWithSharedFacts({
+          sharedFacts: deps.sharedFacts,
+          broker: deps.broker,
+          prisma: deps.prisma,
+          workspaceId: args.workspaceId,
+          companyId: company.id,
+          runAccountKey: args.runAccountKey,
+          company,
+          isImportedBuyer,
+          ...(deps.urlContentCache ? { urlContentCache: deps.urlContentCache } : {}),
+          ...(deps.singleflight ? { singleflight: deps.singleflight } : {}),
+        });
+        const effectiveDomain = resolved.domain ?? company.domain;
+        const extraction = resolved.extraction;
+        const candidatePage = extraction?.overviewPage;
+        const overviewPage =
+          candidatePage &&
+          (await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
+            companyWebsiteDisplayAllowed(tx, candidatePage.url),
+          ))
+            ? candidatePage
+            : undefined;
+
+        const objective = await extractObjectiveCompanyProfile({
+          gateway: deps.gateway,
+          runtimeTelemetry: deps.runtimeTelemetry,
+          workspaceId: args.workspaceId,
+          runId: args.runAccountKey,
+          companyId: company.id,
+          domain: effectiveDomain ?? `${company.id}.unknown`,
+          knownName: company.name,
+          knownCountry: company.country,
+          knownIndustry: company.industry,
+          extraction,
+          authorizeExternalAction,
+          freshnessTier: 'hot',
+          cooldownFlagged: resolved.cooldownFlagged,
+          retryAfterDays: resolved.cooldownRetryAfterDays,
+        });
+
+        // Unconditional live objective writeback to Track A 7-layer graph (never gated on fitVerdict).
+        if (!resolved.sharedFactHit && effectiveDomain && !isImportedBuyer) {
+          await emitObjectiveProfileToSharedFacts(deps.sharedFacts, {
+            profile: objective.profile,
+            extraction,
+            isImportedBuyer,
+            companyAttributes: isPlainRecord(company.attributes) ? company.attributes : null,
+          });
+        }
+
+        const candidate: MicroBatchFitCandidate = {
+          companyId: company.id,
+          profile: objective.profile,
+          authorizeExternalAction,
+          rawEvidence: {
+            id: company.id,
+            name: company.name,
+            domain: effectiveDomain,
+            country: company.country,
+            industry: company.industry,
+            title: extraction?.title ?? null,
+            metaDescription: extraction?.metaDescription ?? null,
+            visibleText: extraction?.visibleText ?? '',
+            channelsSummary: buildChannelsSummary(extraction),
+            jsonLdSummary: extraction?.jsonLd.descriptions.join(' ') || null,
+            overviewPage,
+          },
+        };
+        return {
+          company,
+          isImportedBuyer,
+          effectiveDomain,
+          extraction,
+          overviewPage,
+          sharedFactHit: resolved.sharedFactHit,
+          cooldownFlagged: resolved.cooldownFlagged,
+          cooldownRetryAfterDays: resolved.cooldownRetryAfterDays,
+          candidate,
+        };
+      })();
+
+      const raced = await raceWithTimeout(work, timeoutMs);
+      if (raced.timedOut) {
+        void work.catch(() => undefined);
+        await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+          await tx.discoveryCompanyJob.updateMany({
+            where: { runId: args.runId, canonicalCompanyId: company.id },
+            data: { stage: 'skipped', lastErrorCode: 'L1_TIMEOUT', finishedAt: new Date() },
+          });
+        });
+        return { timedOut: true as const, companyId: company.id };
+      }
+      return { timedOut: false as const, value: raced.value };
+    }),
+  );
+
+  for (const entry of settledExtract) {
+    if (entry.status === 'rejected') {
+      if (isExecutionControlError(entry.reason) || isTenantTechnicalCostCapError(entry.reason)) {
+        throw entry.reason;
+      }
+      failedCount += 1;
+      continue;
+    }
+    if (entry.value.timedOut) {
+      results.push({
+        companyId: entry.value.companyId,
+        verdict: 'mismatch',
+        score: 0,
+        fetchMethod: 'skipped',
+        usedCrawl4aiFallback: false,
+        usedWwwRetry: false,
+        pdfSkipped: false,
+        channelsCount: 0,
+        sharedFactHit: false,
+        cooldownFlagged: false,
+      });
+      continue;
+    }
+    prepared.push(entry.value.value);
+  }
+
+  if (prepared.length === 0) {
+    return { results, failedCount, cacheHits: 0, escalatedCount: 0 };
+  }
+
+  deps.throwIfCancelled();
+  // Phase 2: Micro-batched fast-tier subjective ICP fit + ICP-version cache + borderline strong escalation.
+  const fitRun = await runMicroBatchStreamingFit({
+    gateway: deps.gateway,
+    runtimeTelemetry: deps.runtimeTelemetry,
+    workspaceId: args.workspaceId,
+    runId: args.runAccountKey,
+    icp: {
+      name: loaded.icp.name,
+      targetMarkets: loaded.icp.targetMarkets,
+      exclusions: loaded.icp.exclusions,
+      companyAttributes: loaded.icp.companyAttributes,
+    },
+    candidates: prepared.map((p) => p.candidate),
+    cache: deps.fitCache,
+    batchSize: prepared.length,
+    concurrency: 2,
+  });
+
+  const preparedById = new Map(prepared.map((p) => [p.company.id, p]));
+  for (const item of fitRun.results) {
+    const prep = preparedById.get(item.companyId);
+    if (!prep) continue;
+    const fit = item.result;
+    const extraction = prep.extraction;
+    const overview =
+      fit.companyOverview ??
+      (prep.overviewPage
+        ? {
+            description: null,
+            main_business: [],
+            source_url: prep.overviewPage.url,
+            fetched_at: prep.overviewPage.fetchedAt,
+          }
+        : undefined);
+
+    if (prep.effectiveDomain && (fit.verdict === 'match' || fit.verdict === 'weak')) {
+      await deps.sharedFacts.recordQualifiedTouch({
+        domain: prep.effectiveDomain,
+        workspaceId: args.workspaceId,
+        isImportedBuyer: prep.isImportedBuyer,
+      });
+    }
+
+    const channelsFound = {
+      emails: extraction
+        ? extraction.channels.roleEmails.length + extraction.channels.otherEmails.length
+        : 0,
+      phones: extraction ? extraction.channels.phones.length : 0,
+      forms: extraction?.channels.hasInquiryForm ? 1 : 0,
+      socials: extraction ? extraction.channels.socialLinks.length : 0,
+    };
+    const channelsCount =
+      channelsFound.emails + channelsFound.phones + channelsFound.forms + channelsFound.socials;
+    const fetchMethod = extraction?.fetchMethod ?? 'skipped';
+
+    await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      if (extraction && extraction.pagesFetched.length > 0) {
+        await deps.persistExtractionFacts(tx, args.workspaceId, prep.company.id, extraction, overview);
+      }
+      await upsertLeadFit(tx, args.workspaceId, args.icpId, prep.company.id, fit);
+      await tx.discoveryCompanyJob.updateMany({
+        where: { runId: args.runId, canonicalCompanyId: prep.company.id },
+        data: { stage: 'done', verdictDeep: fit.verdict, finishedAt: new Date() },
+      });
+      await lockRunRow(tx, args.workspaceId, args.runId);
+      const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
+      if (run) {
+        const nextStats = mergeProgressSnapshot(run.stats, run, (current, now) => {
+          const l1 = current.stages.l1ExtractFit;
+          return {
+            ...current,
+            updatedAt: now,
+            stages: {
+              ...current.stages,
+              l1ExtractFit: {
+                ...l1,
+                processed: l1.processed + 1,
+                rawHttpHits: l1.rawHttpHits + (fetchMethod === 'raw_http' ? 1 : 0),
+                crawl4aiFallbacks: l1.crawl4aiFallbacks + (extraction?.usedCrawl4aiFallback ? 1 : 0),
+                pdfSkipped: l1.pdfSkipped + (extraction?.pdfSkipped ? 1 : 0),
+                wwwRetries: l1.wwwRetries + (extraction?.usedWwwRetry ? 1 : 0),
+                sharedFactHits: (l1.sharedFactHits ?? 0) + (prep.sharedFactHit ? 1 : 0),
+                cooldownFlagged: (l1.cooldownFlagged ?? 0) + (prep.cooldownFlagged ? 1 : 0),
+                cacheHits: (l1.cacheHits ?? 0) + (item.source === 'cache' ? 1 : 0),
+                escalatedCount: (l1.escalatedCount ?? 0) + (item.escalated ? 1 : 0),
+                fitMatch: l1.fitMatch + (fit.verdict === 'match' ? 1 : 0),
+                fitWeak: l1.fitWeak + (fit.verdict === 'weak' ? 1 : 0),
+                fitMismatch: l1.fitMismatch + (fit.verdict === 'mismatch' ? 1 : 0),
+              },
+            },
+            recentCandidates: upsertStreamingCandidate(current.recentCandidates, {
+              companyId: prep.company.id,
+              name: prep.company.name,
+              domain: prep.effectiveDomain,
+              country: prep.company.country,
+              stage: 'l1_scored',
+              fitVerdict: fit.verdict,
+              fitScore: fit.score,
+              fetchMethod,
+              channelsFound,
+              ...(prep.sharedFactHit ? { sharedFactHit: true } : {}),
+              ...(prep.cooldownFlagged
+                ? { cooldownFlagged: true, cooldownRetryAfterDays: prep.cooldownRetryAfterDays }
+                : {}),
+              reasonSummary: fit.fitReasons.reasons[0]?.slice(0, 180) ?? null,
+              updatedAt: now,
+            }),
+          };
+        });
+        await tx.discoveryRun.update({
+          where: { id: args.runId },
+          data: { stats: nextStats as unknown as Prisma.InputJsonValue },
+        });
+      }
+      await appendRunEvent(tx as never, {
+        workspaceId: args.workspaceId,
+        runId: args.runId,
+        type: 'company_done',
+        payload: {
+          companyId: prep.company.id,
+          stage: 'l1_extract_fit',
+          verdict: fit.verdict,
+          score: fit.score,
+          fetchMethod,
+          fitSource: item.source,
+          escalated: item.escalated,
+          sharedFactHit: prep.sharedFactHit,
+          cooldownFlagged: prep.cooldownFlagged,
+        },
+      });
+    });
+
+    results.push({
+      companyId: prep.company.id,
+      verdict: fit.verdict,
+      score: fit.score,
+      fetchMethod,
+      usedCrawl4aiFallback: extraction?.usedCrawl4aiFallback ?? false,
+      usedWwwRetry: extraction?.usedWwwRetry ?? false,
+      pdfSkipped: extraction?.pdfSkipped ?? false,
+      channelsCount,
+      sharedFactHit: prep.sharedFactHit,
+      cooldownFlagged: prep.cooldownFlagged,
+    });
+  }
+
+  return {
+    results,
+    failedCount,
+    cacheHits: fitRun.metrics.cacheHits,
+    escalatedCount: fitRun.metrics.escalatedCount,
+  };
+}
+
+/** Finalizes the decoupled async L2 stage without altering the already-terminal L1 DiscoveryRun status. */
+export async function completeStreamingL2StageHelper(
+  prisma: PrismaService,
+  args: {
+    readonly workspaceId: string;
+    readonly runId: string;
+    readonly status: 'done' | 'cancelled' | 'failed';
+    readonly selected: number;
+    readonly enriched: number;
+    readonly contactsFound: number;
+    readonly watchesRegistered: number;
+    readonly failed: number;
+    readonly workflowId?: string | null;
+  },
+): Promise<void> {
+  await prisma.withWorkspace(args.workspaceId, async (tx) => {
+    await lockRunRow(tx, args.workspaceId, args.runId);
+    const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
+    if (!run || run.status === 'CANCELLED') return;
+    const nowIso = new Date().toISOString();
+    const nextStats = mergeProgressSnapshot(run.stats, run, (current) => ({
+      ...current,
+      updatedAt: nowIso,
+      stages: {
+        ...current.stages,
+        l2TopKEnrich: {
+          ...current.stages.l2TopKEnrich,
+          status: args.status,
+          dispatchMode: 'async',
+          ...(args.workflowId !== undefined ? { workflowId: args.workflowId } : {}),
+          selected: Math.max(current.stages.l2TopKEnrich.selected, args.selected),
+          enriched: Math.max(current.stages.l2TopKEnrich.enriched, args.enriched),
+          contactsFound: Math.max(current.stages.l2TopKEnrich.contactsFound, args.contactsFound),
+          watchesRegistered: Math.max(current.stages.l2TopKEnrich.watchesRegistered, args.watchesRegistered),
+          failed: args.failed,
+          completedAt: nowIso,
+        },
+      },
+    }));
+    const finalStats: Record<string, unknown> = {
+      ...nextStats,
+      contactsEnriched: Math.max(Number((nextStats as Record<string, unknown>).contactsEnriched ?? 0), args.enriched),
+      contactsCreated: Math.max(Number((nextStats as Record<string, unknown>).contactsCreated ?? 0), args.contactsFound),
+      watchesRegistered: Math.max(Number((nextStats as Record<string, unknown>).watchesRegistered ?? 0), args.watchesRegistered),
+    };
+    const phases = isPlainRecord(run.phases) ? { ...run.phases } : {};
+    await tx.discoveryRun.update({
+      where: { id: args.runId },
+      data: {
+        stats: finalStats as unknown as Prisma.InputJsonValue,
+        phases: { ...phases, l2DoneAt: nowIso } as unknown as Prisma.InputJsonValue,
+      },
+    });
+    await appendRunEvent(tx as never, {
+      workspaceId: args.workspaceId,
+      runId: args.runId,
+      type: 'phase_completed',
+      payload: {
+        phase: 'l2_topk_enrich',
+        dispatchMode: 'async',
+        status: args.status,
+        enriched: args.enriched,
+        contactsFound: args.contactsFound,
+        watchesRegistered: args.watchesRegistered,
+        failed: args.failed,
+      },
+    });
+  });
+}

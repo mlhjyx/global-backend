@@ -32,6 +32,10 @@ import {
   runVerificationWaterfall,
 } from '../verification/verification-waterfall';
 import {
+  getProcessTenantHardCostBreaker,
+  type TenantHardCostBreaker,
+} from '../../execution-budget/tenant-hard-cost-breaker';
+import {
   applyCircuitOutcome,
   CIRCUIT_QUOTA_OPEN_MS,
   circuitAllowsCall,
@@ -98,6 +102,10 @@ export interface EnrichContactDeps {
   finders: EmailEnrichmentAdapter[];
   /** 有序验证器（主验在前；调用方已按凭据 + data_provider/source_policy 门过滤）。 */
   verifiers: EmailVerificationProvider[];
+  /** 可选 catch-all 解析器（Truelist）：仅当主验/二次确认判 accept_all/catch_all 且已过门时调用。 */
+  catchAllResolver?: EmailVerificationProvider | null;
+  /** 单租户硬技术成本熔断阀（默认进程级 Redis/shadow 熔断阀）。 */
+  hardCostBreaker?: TenantHardCostBreaker;
   /** 每家 finder 的前置门（data_provider ENABLED + source_policy 已登记；见 checkProviderGates）。 */
   gate: (finder: EmailEnrichmentAdapter) => Promise<{ ok: boolean; reason?: string }>;
   /** 熔断器存储（缺省 = 不熔断，单测/CLI dry 路径用）。 */
@@ -216,6 +224,29 @@ function buildFindEmailInput(input: EnrichContactInput): FindEmailInput {
   };
 }
 
+function resolveEnrichHardCostBreaker(custom?: TenantHardCostBreaker): TenantHardCostBreaker {
+  return custom ?? getProcessTenantHardCostBreaker();
+}
+
+async function recordEnrichHardSpend(
+  breaker: TenantHardCostBreaker,
+  workspaceId: string,
+  observedMicrousd: number,
+  operation: string,
+): Promise<void> {
+  if (observedMicrousd <= 0) return;
+  await breaker.recordSpend({ workspaceId, observedMicrousd, operation });
+}
+
+function transitionVerdictForResolved(
+  resolved: { state: EmailVerificationState } | null,
+): VerificationEventVerdict {
+  if (resolved === null) return 'unknown';
+  if (resolved.state === 'VALID') return 'valid';
+  if (resolved.state === 'CATCH_ALL_RISKY') return 'catch_all';
+  return 'unknown';
+}
+
 export async function enrichContactEmail(
   deps: EnrichContactDeps,
   input: EnrichContactInput,
@@ -230,6 +261,7 @@ export async function enrichContactEmail(
     deps.budget ??
     new CapBudget(deps.perContactCapMicrousd ?? DEFAULT_PER_CONTACT_CAP_MICROUSD);
   const lawfulBasis = storedBasisOf(input.lawfulBasis);
+  const hardCostBreaker = resolveEnrichHardCostBreaker(deps.hardCostBreaker);
   const findInput = buildFindEmailInput(input);
 
   // 0) 合规前置：联系人/公司抑制检查（短事务；之后不再持锁跨网络）。
@@ -254,6 +286,8 @@ export async function enrichContactEmail(
     {
       prisma: deps.prisma,
       verifiers: deps.verifiers,
+      catchAllResolver: deps.catchAllResolver,
+      hardCostBreaker,
       budget,
       clock: now,
       actorId,
@@ -362,12 +396,24 @@ export async function enrichContactEmail(
       return { status: 'skipped_budget', costMicrousd, finderAttempts: attempts };
     }
 
+    await hardCostBreaker.assertAllowed({
+      workspaceId: input.workspaceId,
+      estimatedMicrousd: finder.costMicrousd,
+      operation: `enrichment.finder:${finder.key}`,
+    });
+
     attempts += 1;
     const outcome = await finder.findEmail(findInput);
     const errorCode = outcome.status === 'error' ? outcome.errorCode : null;
     if (errorCode === 'rate_limited') deps.onRateLimited?.();
     budget.settle(finder.costMicrousd, outcome.costMicrousd);
     costMicrousd += outcome.costMicrousd;
+    await recordEnrichHardSpend(
+      hardCostBreaker,
+      input.workspaceId,
+      outcome.costMicrousd,
+      `enrichment.finder:${finder.key}`,
+    );
 
     if (deps.circuits && errorCode !== 'provider_unconfigured') {
       const nextCircuit = applyCircuitOutcome(
@@ -428,16 +474,29 @@ export async function enrichContactEmail(
           email,
           priorVotes: verifiedFinderPriorVotes(finder.key, outcome.hit),
           providers: deps.verifiers,
+          catchAllResolver: deps.catchAllResolver,
           // 工具型验证器（SMTP 兜底票）的 broker 归账/合规上下文。
           workspaceId: input.workspaceId,
           runId: input.runId,
           maxCalls: Math.max(1, Math.min(6, deps.maxVerificationCalls ?? 6)),
+          beforeCall: async (provider) => {
+            await hardCostBreaker.assertAllowed({
+              workspaceId: input.workspaceId,
+              operation: `enrichment.verify:${provider.key}`,
+            });
+          },
         })
       : null;
     if (verification) {
       if (verification.steps.some((step) => step.result.error === 'rate_limited')) deps.onRateLimited?.();
       costMicrousd += verification.costMicrousd;
       budget.settle(0, verification.costMicrousd);
+      await recordEnrichHardSpend(
+        hardCostBreaker,
+        input.workspaceId,
+        verification.costMicrousd,
+        'enrichment.verify',
+      );
     }
 
     const resolved = verification?.resolved ?? null;
@@ -453,14 +512,7 @@ export async function enrichContactEmail(
     }
 
     // 落库（VALID / CATCH_ALL_RISKY / UNKNOWN / 未验证）：同事务写事件账 + 状态 + attempt 回填。
-    const transitionVerdict: VerificationEventVerdict =
-      resolved === null
-        ? 'unknown'
-        : resolved.state === 'VALID'
-          ? 'valid'
-          : resolved.state === 'CATCH_ALL_RISKY'
-            ? 'catch_all'
-            : 'unknown';
+    const transitionVerdict = transitionVerdictForResolved(resolved);
     const steps = verification?.steps ?? [];
 
     const stored = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {

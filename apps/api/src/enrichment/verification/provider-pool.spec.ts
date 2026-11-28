@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { ExecutionBroker } from '../../tools/tool-contract';
 import {
+  gateConfiguredCatchAllResolver,
+  resolveConfiguredCatchAllResolver,
   resolveConfiguredVerificationProviders,
   withSmtpProbeFallback,
 } from './provider-pool';
@@ -149,5 +151,53 @@ describe('withSmtpProbeFallback：第二票兜底', () => {
     });
     expect(outcome.providers.map((p) => p.key)).toEqual(['zerobounce']);
     expect(outcome.note).toBe('smtp_probe_broker_unavailable');
+  });
+});
+
+describe('Truelist catch-all resolver 门控 (Wave 2 Track B)', () => {
+  it('仅当 TRUELIST_API_KEY 已配置时返回 truelist，否则 fail-closed 返回 null', () => {
+    expect(resolveConfiguredCatchAllResolver({})).toBeNull();
+    expect(resolveConfiguredCatchAllResolver({ TRUELIST_API_KEY: '   ' })).toBeNull();
+    const resolver = resolveConfiguredCatchAllResolver({ TRUELIST_API_KEY: 'tl-secret' });
+    expect(resolver?.key).toBe('truelist');
+  });
+
+  it('gateConfiguredCatchAllResolver 要求 data_provider.truelist=ENABLED 且 source_policy 允许；否则 fail-closed 返回 null', async () => {
+    const makeDb = (status: string | null, policyAllowed = true) => ({
+      dataProvider: {
+        findUnique: async () => (status === null ? null : { status }),
+      },
+      sourcePolicy: {
+        findUnique: async () => ({
+          domain: 'api.truelist.io',
+          reviewStatus: policyAllowed ? 'APPROVED' : 'SUSPENDED',
+          allowedPurpose: ['enrichment'],
+        }),
+      },
+    });
+
+    // Missing key -> null without touching DB
+    await expect(gateConfiguredCatchAllResolver(makeDb('ENABLED') as never, {})).resolves.toBeNull();
+
+    // data_provider.truelist=DISABLED -> fail-closed null
+    await expect(
+      gateConfiguredCatchAllResolver(makeDb('DISABLED') as never, { TRUELIST_API_KEY: 'tl-secret' }),
+    ).resolves.toBeNull();
+
+    // data_provider.truelist missing -> fail-closed null
+    await expect(
+      gateConfiguredCatchAllResolver(makeDb(null) as never, { TRUELIST_API_KEY: 'tl-secret' }),
+    ).resolves.toBeNull();
+
+    // source_policy denied -> fail-closed null
+    await expect(
+      gateConfiguredCatchAllResolver(makeDb('ENABLED', false) as never, { TRUELIST_API_KEY: 'tl-secret' }),
+    ).resolves.toBeNull();
+
+    // TRUELIST_API_KEY + data_provider=ENABLED + source_policy allowed -> returns truelist resolver
+    const enabled = await gateConfiguredCatchAllResolver(makeDb('ENABLED', true) as never, {
+      TRUELIST_API_KEY: 'tl-secret',
+    });
+    expect(enabled?.key).toBe('truelist');
   });
 });

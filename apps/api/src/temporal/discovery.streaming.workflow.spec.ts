@@ -8,11 +8,14 @@ const mockActs = vi.hoisted(() => ({
   initStreamingRun: vi.fn(),
   recordStreamingL0Complete: vi.fn(),
   processStreamingL1Company: vi.fn(),
+  processStreamingL1MicroBatch: vi.fn(),
   startStreamingL2Stage: vi.fn(),
   enrichStreamingTopKCompany: vi.fn(),
+  completeStreamingL2Stage: vi.fn(),
   finalizeStreamingRun: vi.fn(),
 }));
-const historyHasF7 = vi.hoisted(() => vi.fn());
+const patchDecider = vi.hoisted(() => vi.fn());
+const mockStartChild = vi.hoisted(() => vi.fn());
 
 vi.mock('@temporalio/workflow', () => {
   class CancelledFailure extends Error {
@@ -29,9 +32,16 @@ vi.mock('@temporalio/workflow', () => {
     CancellationScope: {
       nonCancellable: async <T>(fn: () => Promise<T>) => fn(),
     },
+    ParentClosePolicy: {
+      ABANDON: 2,
+    },
+    WorkflowIdReusePolicy: {
+      REJECT_DUPLICATE: 3,
+    },
     isCancellation: (err: unknown) => err instanceof Error && err.name === 'CancelledFailure',
-    patched: historyHasF7,
+    patched: patchDecider,
     proxyActivities: () => mockActs,
+    startChild: mockStartChild,
     CancelledFailure,
   };
 });
@@ -72,7 +82,9 @@ function makeInput(overrides: Partial<DiscoveryStreamingInput> = {}): DiscoveryS
 describe('discoveryStreamingWorkflow (Plan B three-stage funnel)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    historyHasF7.mockReturnValue(true);
+    // Legacy replay tests default to only the older F7 patch active.
+    patchDecider.mockImplementation((patchId: string) => patchId === 'streaming-contact-enrichment-v1');
+    mockStartChild.mockResolvedValue({ workflowId: `streaming-l2-${RUN_ID}` });
     mockActs.loadPlanQueries.mockResolvedValue({
       queries: [
         { source_class: 'public_intelligence', filters: { country: 'IT' }, keywords: ['moduli fotovoltaici'], rationale: 'q1', priority: 1 },
@@ -158,11 +170,76 @@ describe('discoveryStreamingWorkflow (Plan B three-stage funnel)', () => {
       .toEqual(Array.from({ length: 25 }, (_, index) => index));
     expect(calls.slice(25).every(([request]) => request.enrichmentSlot === undefined)).toBe(true);
 
-    historyHasF7.mockReturnValue(false);
+    patchDecider.mockReturnValue(false);
     mockActs.enrichStreamingTopKCompany.mockClear();
     await discoveryStreamingWorkflow(makeInput({ streamingTopKCap: 2 }));
     expect(mockActs.enrichStreamingTopKCompany.mock.calls).toHaveLength(2);
     expect(mockActs.enrichStreamingTopKCompany.mock.calls.every(([request]) => !('enrichmentSlot' in request))).toBe(true);
+  });
+
+  it('Wave 2 patched path: runs micro-batch L1 and decouples L2 to an abandoned async child workflow so L1 finishes DONE immediately', async () => {
+    patchDecider.mockReturnValue(true);
+    mockActs.recordStreamingL0Complete.mockResolvedValue({
+      companyIds: ['c-1', 'c-2', 'c-3'],
+    });
+    mockActs.processStreamingL1MicroBatch.mockResolvedValue({
+      results: [
+        { companyId: 'c-1', verdict: 'match', score: 91, fetchMethod: 'raw_http', usedCrawl4aiFallback: false, usedWwwRetry: false, pdfSkipped: false, channelsCount: 2 },
+        { companyId: 'c-2', verdict: 'weak', score: 62, fetchMethod: 'raw_http', usedCrawl4aiFallback: false, usedWwwRetry: false, pdfSkipped: false, channelsCount: 1 },
+        { companyId: 'c-3', verdict: 'mismatch', score: 12, fetchMethod: 'raw_http', usedCrawl4aiFallback: false, usedWwwRetry: false, pdfSkipped: false, channelsCount: 0 },
+      ],
+      failedCount: 0,
+      cacheHits: 1,
+      escalatedCount: 1,
+    });
+
+    await discoveryStreamingWorkflow(makeInput({ streamingTopKCap: 2, streamingL1MicroBatchSize: 10 }));
+
+    expect(mockActs.processStreamingL1MicroBatch).toHaveBeenCalledTimes(1);
+    expect(mockActs.processStreamingL1Company).not.toHaveBeenCalled();
+    // L2 runs asynchronously via abandoned child workflow, NOT inline!
+    expect(mockActs.enrichStreamingTopKCompany).not.toHaveBeenCalled();
+    expect(mockStartChild).toHaveBeenCalledTimes(1);
+    expect(mockStartChild.mock.calls[0]![1]).toMatchObject({
+      workflowId: `streaming-l2-${RUN_ID}`,
+      parentClosePolicy: 2,
+      workflowIdReusePolicy: 3,
+      args: [
+        expect.objectContaining({
+          runId: RUN_ID,
+          topK: [
+            { companyId: 'c-1', verdict: 'match' },
+            { companyId: 'c-2', verdict: 'weak' },
+          ],
+        }),
+      ],
+    });
+    expect(mockActs.finalizeStreamingRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: 'DONE',
+        l2AsyncDispatched: true,
+        l2WorkflowId: `streaming-l2-${RUN_ID}`,
+        summary: expect.objectContaining({
+          l1Processed: 3,
+          l2Selected: 2,
+        }),
+      }),
+    );
+
+    // Idempotent duplicate handling when child workflow was already started on retry
+    mockStartChild.mockRejectedValueOnce(
+      Object.assign(new Error('Workflow execution already started'), {
+        name: 'WorkflowExecutionAlreadyStartedError',
+      }),
+    );
+    mockActs.finalizeStreamingRun.mockClear();
+    await discoveryStreamingWorkflow(makeInput({ streamingTopKCap: 2 }));
+    expect(mockActs.finalizeStreamingRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        status: 'DONE',
+        l2AsyncDispatched: true,
+      }),
+    );
   });
 
   it('finalizes as CANCELLED inside CancellationScope.nonCancellable with preserved partial L1 counts', async () => {

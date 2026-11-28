@@ -38,6 +38,7 @@ import {
 } from '../../discovery/email-format-learning';
 import type { LawfulBasis } from '../../discovery/provider-contract';
 import { canonicalizeSuppressionValue } from '../../discovery/suppression-value';
+import type { TenantHardCostBreaker } from '../../execution-budget/tenant-hard-cost-breaker';
 import type { EmailVerificationProvider } from '../verification/email-verification-provider';
 import { scoreEmailPoint } from '../verification/verification-policy';
 import {
@@ -53,6 +54,8 @@ export interface Step0InferenceDeps {
     withWorkspace<T>(workspaceId: string, fn: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T>;
   };
   readonly verifiers: EmailVerificationProvider[];
+  readonly catchAllResolver?: EmailVerificationProvider | null;
+  readonly hardCostBreaker?: TenantHardCostBreaker;
   readonly budget: EnrichmentBudget;
   readonly clock: () => Date;
   readonly actorId: string;
@@ -309,11 +312,27 @@ export async function tryStep0PatternInference(
     const verification = await runVerificationWaterfall({
       email,
       providers: deps.verifiers,
+      catchAllResolver: deps.catchAllResolver,
       workspaceId: input.workspaceId,
       runId: input.runId,
       maxCalls: deps.maxVerificationCalls,
+      beforeCall: deps.hardCostBreaker
+        ? async (provider) => {
+            await deps.hardCostBreaker!.assertAllowed({
+              workspaceId: input.workspaceId,
+              operation: `enrichment.verify.step0:${provider.key}`,
+            });
+          }
+        : undefined,
     });
     if (verification.steps.some((step) => step.result.error === 'rate_limited')) deps.onRateLimited?.();
+    if (deps.hardCostBreaker && verification.costMicrousd > 0) {
+      await deps.hardCostBreaker.recordSpend({
+        workspaceId: input.workspaceId,
+        observedMicrousd: verification.costMicrousd,
+        operation: 'enrichment.verify.step0',
+      });
+    }
     totalCostMicrousd += verification.costMicrousd;
     deps.budget.settle(0, verification.costMicrousd);
 

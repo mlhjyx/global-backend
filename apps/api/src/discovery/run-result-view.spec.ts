@@ -254,4 +254,42 @@ describe('buildRunResultView (PR-06a)', () => {
       items: [],
     });
   });
+
+  it('excludes unjudged fitVerdict=null leads from default run result view unless includeUnjudged=true', async () => {
+    const leads = [
+      {
+        id: 'lead-judged',
+        canonicalCompanyId: 'company-1',
+        status: 'REVIEW',
+        queue: 'recommended',
+        totalScore: 0.85,
+        scores: { fit: 0.85 },
+        fitVerdict: 'match',
+        scoredAt: new Date('2026-11-13T03:00:00.000Z'),
+      },
+      {
+        id: 'lead-null',
+        canonicalCompanyId: 'company-2',
+        status: 'DISCOVERED',
+        queue: 'needs_review',
+        totalScore: null,
+        scores: null,
+        fitVerdict: null,
+        scoredAt: null,
+      },
+    ];
+    const tx = txFixture({ leads });
+    const defaultView = await buildRunResultView(asTx(tx), { runId: RUN.id });
+    expect(tx.lead.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ fitVerdict: { not: null } }),
+      }),
+    );
+    expect(defaultView?.scoring.latest.items.map((i) => i.leadId)).toEqual(['lead-judged']);
+
+    tx.lead.findMany.mockClear();
+    const diagView = await buildRunResultView(asTx(tx), { runId: RUN.id, includeUnjudged: true });
+    expect(tx.lead.findMany.mock.calls[0]![0].where).not.toHaveProperty('fitVerdict');
+    expect(diagView?.scoring.latest.items.map((i) => i.leadId)).toEqual(['lead-judged', 'lead-null']);
+  });
 });
