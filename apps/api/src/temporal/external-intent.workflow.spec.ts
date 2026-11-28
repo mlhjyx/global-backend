@@ -129,6 +129,27 @@ describe('externalIntentSweepWorkflow — 单次 live 重读 + 穿线（PR #70 �
     }
     expect(out.swept).toBe(2); // 单次读故障不放大成整轮不投（活动层自读兜底）
   });
+
+  it('expireStaleSignals 报 DOMAIN_ACK_PLATFORM_TRANSACTION_UNAVAILABLE 时降级继续投影（customer-worker 最小权限）', async () => {
+    primeHappyPath([target('ws-1', 'icp-1')]);
+    acts.expireStaleSignals.mockRejectedValue(
+      new Error('DOMAIN_ACK_PLATFORM_TRANSACTION_UNAVAILABLE'),
+    );
+
+    const out = await externalIntentSweepWorkflow({});
+
+    expect(out.expiredSignals).toBe(0);
+    expect(out.swept).toBe(1);
+    expect(acts.projectExternalIntentForIcp).toHaveBeenCalledTimes(1);
+  });
+
+  it('expireStaleSignals 报其它错误时保持 fail-closed 向上抛出', async () => {
+    primeHappyPath([target('ws-1', 'icp-1')]);
+    acts.expireStaleSignals.mockRejectedValue(new Error('database connection lost'));
+
+    await expect(externalIntentSweepWorkflow({})).rejects.toThrow('database connection lost');
+    expect(acts.projectExternalIntentForIcp).not.toHaveBeenCalled();
+  });
 });
 
 describe('externalIntentSweepWorkflow — fail-safe 分支', () => {

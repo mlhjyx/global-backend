@@ -4,7 +4,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { DiscoveryProviderRegistry } from './provider.registry';
 import { persistDiscoveredContacts } from './contact-persist';
 import { assertContactDiscoveryAdapterFanout, assertContactDiscoveryResultBound } from './email-guess-targets';
-import { LawfulBasis, ProviderContactRecord } from './provider-contract';
+import { ContactDiscoveryContext, LawfulBasis, ProviderContactRecord } from './provider-contract';
 import { canonicalizeSuppressionValue, canonicalizeSuppressionValues, companyMatchesSuppression } from './suppression-value';
 import { upsertCompanyContactChannels, type CompanyChannelInput } from './company-contact-channel';
 import { backfillCompanyCountryFromChannels } from './jurisdiction-resolver';
@@ -206,6 +206,39 @@ export async function readAndAuditContactDiscovery(
  * a caller-provided lawful basis; the discovery run supplies its own run binding and the
  * deployment-level basis from the `decision_maker` provider config.
  */
+const DEFAULT_TARGET_BUYING_ROLES = Object.freeze([
+  'Head of Procurement / Sourcing / Purchasing / Einkaufsleiter',
+  'Technical Director / Head of Engineering / CTO / Project Manager',
+  'Managing Director / CEO / CFO / COO / Geschäftsführer / Vorstand / Owner',
+  'Procurement Specialist / Buyer / Referent der Einkaufsleitung',
+]);
+
+function extractTargetRolesFromIcp(
+  icp:
+    | {
+        companyAttributes?: unknown;
+        roles?: Array<{ title?: string | null; role?: string | null }>;
+      }
+    | null
+    | undefined,
+): string[] {
+  const attrs =
+    icp?.companyAttributes && typeof icp.companyAttributes === 'object' && !Array.isArray(icp.companyAttributes)
+      ? (icp.companyAttributes as Record<string, unknown>)
+      : null;
+  const rawRoles = attrs?.target_roles ?? attrs?.targetRoles ?? attrs?.buyer_roles ?? attrs?.buyerRoles;
+  const attrRoles = Array.isArray(rawRoles)
+    ? rawRoles.filter((r): r is string => typeof r === 'string' && r.trim().length > 0).map((r) => r.trim())
+    : [];
+  const committeeTitles = (icp?.roles ?? [])
+    .map((r) => (typeof r.title === 'string' && r.title.trim() ? r.title.trim() : null))
+    .filter((t): t is string => t !== null);
+  const combined = [...committeeTitles, ...attrRoles];
+  return combined.length > 0
+    ? [...new Set([...combined, ...DEFAULT_TARGET_BUYING_ROLES])].slice(0, 12)
+    : [...DEFAULT_TARGET_BUYING_ROLES];
+}
+
 export async function discoverContactsCore(
   deps: ContactDiscoveryCoreDeps,
   input: ContactDiscoveryCoreInput,
@@ -246,7 +279,31 @@ export async function discoverContactsCore(
         'email',
         (await tx.suppressionRecord.findMany({ where: { type: 'email' } })).map((s) => s.value),
       );
-      return { company, adapters, suppressedEmails };
+      let sellerCtx: ContactDiscoveryContext = { targetRoles: [...DEFAULT_TARGET_BUYING_ROLES] };
+      if (typeof tx.icpDefinition?.findFirst === 'function') {
+        const activeIcp = await tx.icpDefinition
+          .findFirst({
+            where: { status: 'ACTIVE' },
+            orderBy: { updatedAt: 'desc' },
+            select: {
+              name: true,
+              companyAttributes: true,
+              company: { select: { name: true, summary: true } },
+              roles: { select: { title: true, role: true }, take: 12 },
+            },
+          })
+          .catch(() => null);
+        sellerCtx = {
+          ...(activeIcp?.company?.name ? { seller: activeIcp.company.name } : {}),
+          ...(activeIcp?.company?.summary
+            ? { offering: activeIcp.company.summary.slice(0, 240) }
+            : activeIcp?.name
+              ? { offering: activeIcp.name }
+              : {}),
+          targetRoles: extractTargetRolesFromIcp(activeIcp),
+        };
+      }
+      return { company, adapters, suppressedEmails, sellerCtx };
     });
 
     // 事务外 fan-out：遍历全部 enabled 的联系人 adapter（decision_maker/public_web/companies_house…）。
@@ -324,6 +381,7 @@ export async function discoverContactsCore(
               // 会在真实 Broker 下静默失败。联系人发现的主体就是正在被补全的公司。
               artifactSubject: { subjectType: 'company', subjectId: input.companyId },
             },
+            loaded.sellerCtx,
           );
           assertContactDiscoveryResultBound(result.contacts.length);
           perAdapter.push({

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   applyCircuitOutcome,
   CIRCUIT_OPEN_MS,
+  CIRCUIT_QUOTA_OPEN_MS,
   circuitAllowsCall,
   emptyCircuitState,
   parseCircuitState,
@@ -153,5 +154,17 @@ describe('PrismaCircuitBreakerStore：app_user 只读平台表时进程内内存
     const reloaded = await store.load('hunter');
     expect(reloaded.status).toBe('OPEN');
     expect(circuitAllowsCall(reloaded, at(10_000))).toBe(false);
+  });
+
+  it('immediateOpenMs（如 6h 配额冷却）立即熔断并在冷却期内拒绝、到期放行且可 JSON 往返', () => {
+    const opened = applyCircuitOutcome(emptyCircuitState(), 'failure', T0, {
+      immediateOpenMs: CIRCUIT_QUOTA_OPEN_MS,
+    });
+    expect(opened.status).toBe('OPEN');
+    expect(opened.openDurationMs).toBe(CIRCUIT_QUOTA_OPEN_MS);
+    expect(circuitAllowsCall(opened, at(CIRCUIT_OPEN_MS + 1000))).toBe(false);
+    expect(circuitAllowsCall(opened, at(CIRCUIT_QUOTA_OPEN_MS - 1))).toBe(false);
+    expect(circuitAllowsCall(opened, at(CIRCUIT_QUOTA_OPEN_MS))).toBe(true);
+    expect(parseCircuitState({ circuit: opened })).toEqual(opened);
   });
 });

@@ -9,9 +9,12 @@ export function boundedModelTokenCount(value: unknown): number | undefined {
 
 /** Invalid provider counters are absent facts, never a reason to discard output. */
 export function boundedModelUsage(usage: ModelUsage): ModelUsage {
+  const { cachedInputTokens: rawCachedInputTokens, ...rest } = usage;
+  const cachedInputTokens = boundedModelTokenCount(rawCachedInputTokens);
   return {
-    ...usage,
+    ...rest,
     inputTokens: boundedModelTokenCount(usage.inputTokens),
     outputTokens: boundedModelTokenCount(usage.outputTokens),
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
   };
 }

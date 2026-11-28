@@ -104,9 +104,14 @@ function mergeStructuredUsage(a?: ModelUsage, b?: ModelUsage): ModelUsage {
     ...(a?.gatewaySettlements ?? []),
     ...(b?.gatewaySettlements ?? []),
   ];
+  const cachedSum =
+    (a?.cachedInputTokens ?? 0) + (b?.cachedInputTokens ?? 0);
   return {
     inputTokens: (a?.inputTokens ?? 0) + (b?.inputTokens ?? 0),
     outputTokens: (a?.outputTokens ?? 0) + (b?.outputTokens ?? 0),
+    ...(a?.cachedInputTokens !== undefined || b?.cachedInputTokens !== undefined
+      ? { cachedInputTokens: cachedSum }
+      : {}),
     ...(bothReported ? { costUsd: a!.costUsd! + b!.costUsd! } : {}),
     ...(a?.gatewaySettlements || b?.gatewaySettlements
       ? { gatewaySettlements }
@@ -1091,6 +1096,9 @@ export class RouterModelGateway extends ModelGateway {
       latencyMs: Date.now() - started,
       inputTokens: result.usage?.inputTokens,
       outputTokens: result.usage?.outputTokens,
+      ...(result.usage?.cachedInputTokens !== undefined
+        ? { cachedInputTokens: result.usage.cachedInputTokens }
+        : {}),
       costUsd: result.usage?.costUsd,
       correlationId: ctx.correlationId,
       runId: ctx.runId,

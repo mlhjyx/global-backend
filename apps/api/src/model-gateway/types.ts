@@ -50,6 +50,7 @@ export interface AiContext {
 export interface ModelUsage {
   inputTokens?: number;
   outputTokens?: number;
+  cachedInputTokens?: number;
   costUsd?: number;
   /**
    * One new-api request-bound observation per physical wire call. Runtime

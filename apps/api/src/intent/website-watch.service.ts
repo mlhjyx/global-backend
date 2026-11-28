@@ -124,6 +124,7 @@ export class WebsiteWatchService {
     const writer = this.requirePlatformWriter();
     const fetchRow = await writer.sourceFetch.create({ data: { sourceId, status: 'RUNNING', parserVersion: PARSER_VERSION } });
 
+    try {
     const existing = await prisma.sourceEntity.findMany({ where: { sourceId } });
     const existingByUrl = new Map(existing.map((e) => [e.externalId, e]));
     const now = new Date();
@@ -289,23 +290,50 @@ export class WebsiteWatchService {
       });
       return result.value;
     });
+    } catch (error) {
+      if (typeof writer.sourceFetch?.update === 'function') {
+        await writer.sourceFetch
+          .update({
+            where: { id: fetchRow.id },
+            data: { status: 'FAILED', finishedAt: new Date() },
+          })
+          .catch(() => undefined);
+      }
+      throw error;
+    }
   }
 
   /**
-   * 保留期清理：删除超过窗口的 web_watch 变更事件（GDPR Art.5(1)(e) 存储限制）。
-   * 平台层 source_entity_change 无 RLS，不应无限累积——即便本引擎已把人名类原文挡在库外，
-   * 定期清理仍是纵深防御。intentSweep 每轮起始调一次（全局、廉价）。
+   * 保留期清理：删除超过窗口的 web_watch 变更事件（GDPR Art.5(1)(e) 存储限制），
+   * 同时回收卡死超过 30 分钟的 RUNNING source_fetch 僵尸行。
    */
-  async purgeStaleEvents(olderThanMs: number): Promise<{ deleted: number }> {
+  async purgeStaleEvents(olderThanMs: number): Promise<{ deleted: number; reapedFetches?: number }> {
     const { prisma } = this.deps;
     const writer = this.requirePlatformWriter();
-    const cutoff = new Date(Date.now() - olderThanMs);
+    const now = new Date();
+    const cutoff = new Date(now.getTime() - olderThanMs);
+    const staleFetchCutoff = new Date(now.getTime() - 30 * 60_000);
     const sources = await prisma.monitoredSource.findMany({ where: { providerKey: WEB_WATCH_KEY }, select: { id: true } });
     if (!sources.length) return { deleted: 0 };
+    const sourceIds = sources.map((s) => s.id);
     const res = await writer.sourceEntityChange.deleteMany({
-      where: { sourceId: { in: sources.map((s) => s.id) }, createdAt: { lt: cutoff } },
+      where: { sourceId: { in: sourceIds }, createdAt: { lt: cutoff } },
     });
-    return { deleted: res.count };
+    let reapedFetches = 0;
+    if (typeof writer.sourceFetch?.updateMany === 'function') {
+      const reaped = await writer.sourceFetch
+        .updateMany({
+          where: {
+            sourceId: { in: sourceIds },
+            status: 'RUNNING',
+            startedAt: { lt: staleFetchCutoff },
+          },
+          data: { status: 'FAILED', finishedAt: now },
+        })
+        .catch(() => ({ count: 0 }));
+      reapedFetches = reaped.count;
+    }
+    return reapedFetches > 0 ? { deleted: res.count, reapedFetches } : { deleted: res.count };
   }
 }
 

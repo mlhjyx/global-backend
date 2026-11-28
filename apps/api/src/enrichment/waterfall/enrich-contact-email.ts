@@ -33,6 +33,7 @@ import {
 } from '../verification/verification-waterfall';
 import {
   applyCircuitOutcome,
+  CIRCUIT_QUOTA_OPEN_MS,
   circuitAllowsCall,
   emptyCircuitState,
   type CircuitBreakerStore,
@@ -357,12 +358,17 @@ export async function enrichContactEmail(
     costMicrousd += outcome.costMicrousd;
 
     if (deps.circuits) {
-      // provider_unconfigured 是本地配置问题，不进熔断统计；其余 error 计失败。
+      // provider_unconfigured 是本地配置问题，不进熔断统计；配额耗尽/鉴权失败立刻长冷却 6 小时。
       if (errorCode !== 'provider_unconfigured') {
+        const longCooldown =
+          errorCode === 'quota_exhausted' ||
+          errorCode === 'insufficient_credits' ||
+          errorCode === 'unauthorized';
         const nextCircuit = applyCircuitOutcome(
           circuit,
           outcome.status === 'error' ? 'failure' : 'success',
           now(),
+          longCooldown ? { immediateOpenMs: CIRCUIT_QUOTA_OPEN_MS } : undefined,
         );
         await deps.circuits.save(finder.key, nextCircuit);
       }

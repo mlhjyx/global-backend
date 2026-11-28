@@ -15,6 +15,8 @@ export interface TraceEntry {
   latencyMs: number;
   inputTokens?: number;
   outputTokens?: number;
+  /** Prompt Cache 命中的输入 token 数（记入 ai_trace.meta 供缓存命中率观测）。 */
+  cachedInputTokens?: number;
   costUsd?: number;
   correlationId?: string;
   /** Execution run this call belongs to (discovery run cost attribution, 1b). */
@@ -130,6 +132,12 @@ export class AiTraceSink {
             budgetDisposition: entry.budgetDisposition,
           }
         : undefined;
+    const cacheMeta =
+      typeof entry.cachedInputTokens === 'number' &&
+      Number.isFinite(entry.cachedInputTokens) &&
+      entry.cachedInputTokens > 0
+        ? { cachedInputTokens: entry.cachedInputTokens }
+        : undefined;
     void this.prisma
       .withWorkspace(entry.workspaceId, async (tx) => {
         const settled = settledCost(entry);
@@ -148,13 +156,14 @@ export class AiTraceSink {
             costUsd: settled.costUsd,
             correlationId: entry.correlationId ?? null,
             meta:
-              entry.modelPolicy || identity || budget
+              entry.modelPolicy || identity || budget || cacheMeta
                 ? ({
                     ...(entry.modelPolicy
                       ? { modelPolicy: entry.modelPolicy }
                       : {}),
                     ...identity,
                     ...budget,
+                    ...cacheMeta,
                   } as unknown as Prisma.InputJsonObject)
                 : undefined,
           },

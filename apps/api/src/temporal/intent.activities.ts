@@ -4,6 +4,7 @@ import type { ExecutionBroker } from '../tools/tool-contract';
 import { PageFetcher } from '../intent/page-fetcher';
 import { WebsiteWatchService, WatchResult, WEB_WATCH_KEY } from '../intent/website-watch.service';
 import { IntentProjectionService, ProjectIntentResult } from '../intent/intent-projection.service';
+import { SignalIngestService } from '../signals/signal-ingest.service';
 import { normalizeDomain } from '../discovery/identity';
 import { type BudgetStore, UnavailableBudgetStore } from '../tools/budget-store';
 import { PLATFORM_WORKSPACE } from '../discovery/provider-contract';
@@ -161,6 +162,7 @@ export function createIntentActivities(deps: {
           workspaceId: PLATFORM_WORKSPACE,
           runId: binding.accountKey,
           correlationId: binding.accountKey,
+          transientResultScope: 'platform_intent_watch',
           ...(platformEgress ? { platformEgress } : {}),
           onDurableReceipt: capturePageReceipt,
         }) },
@@ -205,9 +207,17 @@ export function createIntentActivities(deps: {
       return { workspaces: workspaces.length, companiesTouched, eventsProjected };
     },
 
-    /** 保留期清理：删除超期的 web_watch 变更事件（GDPR 存储限制）。sweep 每轮起始调一次。 */
+    /** 保留期清理：删除超期的 web_watch 变更事件（GDPR 存储限制），并由平台写入者顺带翻转过期 source_signal。 */
     async purgeStaleIntentEvents(args: ({ olderThanMs?: number } & PlatformScheduleAuthorityActivityInput) = {}): Promise<{ deleted: number }> {
       await attest(args);
+      if (deps.platformWriter && typeof deps.platformWriter.sourceSignal?.updateMany === 'function') {
+        await new SignalIngestService({
+          prisma: deps.prisma,
+          platformWriter: deps.platformWriter,
+        })
+          .expireStale()
+          .catch(() => 0);
+      }
       return new WebsiteWatchService({
         prisma: deps.prisma,
         fetcher: deps.fetcher,

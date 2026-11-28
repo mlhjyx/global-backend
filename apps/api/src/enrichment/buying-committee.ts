@@ -133,21 +133,21 @@ const TRACK_PATTERNS: readonly { track: BuyingCommitteeTrack; priority: number; 
       priority: 1,
       label: '寻源/采购主轨',
       pattern:
-        /\b(?:sourcing|procurement|purchasing|buyer|category\s+manager|supply\s+chain|scm|einkauf(?:sleiter)?|strategischer\s+eink[äa]ufer|beschaffung|acquisti|compras|suprimentos|achats?|acheteur|inkoop|zakup[óo]w|sat[ıi]n\s*alma)\b/iu,
+        /\b(?:sourcing|procurement|purchasing|buyer|category\s+manager|supply\s+chain|scm|einkauf(?:sleiter|sleitung)?|strategischer\s+eink[äa]ufer|beschaffung|acquisti|compras|suprimentos|achats?|acheteur|inkoop|zakup[óo]w|sat[ıi]n\s*alma|n[áa]kup)\b|(?:調達|購買|采购)/iu,
     },
     {
       track: 'technical',
       priority: 2,
       label: '技术定标旁路轨',
       pattern:
-        /\b(?:technical|engineering|engineer|cto|chief\s+technology|product\s+management|project\s+manager|r&d|photovoltaic|solar\s+engineer|technischer\s+leiter|direttore\s+tecnico|responsabile\s+tecnico|ingenier[íi]a|engenharia|ing[ée]nierie|teknik)\b/iu,
+        /\b(?:technical|engineering|engineer|cto|chief\s+technology|product\s+management|project\s+manager|r&d|photovoltaic|solar\s+engineer|technischer\s+leiter|entwicklung|projektleiter|direttore\s+tecnico|responsabile\s+tecnico|ingenier[íi]a|engenharia|ing[ée]nierie|teknik)\b|(?:技術|技术)/iu,
     },
     {
       track: 'executive',
       priority: 3,
       label: '老板/高管直击轨',
       pattern:
-        /\b(?:owner|founder|co-?founder|ceo|chief\s+executive|managing\s+director|president|gesch[äa]ftsf[üu]hrer|inhaber|gr[üu]nder|amministratore|titolare|director\s+general|diretor|directeur\s+g[ée]n[ée]ral|pdg|prezes|genel\s+m[üu]d[üu]r)\b/iu,
+        /\b(?:owner|founder|co-?founder|ceo|cfo|coo|cmo|cro|chief\s+(?:executive|financial|operating|commercial|revenue)|managing\s+director|president|vice\s+president|vp|board\s+member|gesch[äa]ftsf[üu]hr(?:er(?:in)?|ung)|gesch[äa]ftsleitung|vorstand|prokurist(?:in)?|vertretungsberechtigt\w*|inhaber(?:in)?|gr[üu]nder(?:in)?|gesellschafter(?:in)?|amministratore|titolare|director\s+general|administrador|diretor|s[óo]cio|directeur\s+g[ée]n[ée]ral|g[ée]rant|pdg|directeur|bestuurder|eigenaar|prezes|zarz[ąa]d|genel\s+m[üu]d[üu]r|jednatel|[řr]editel|pengarah)\b|(?:代表取締役|取締役|社長|总经理|董事长)/iu,
     },
     {
       track: 'assistant',
@@ -348,6 +348,64 @@ export function classifyBuyingCommitteeTrack(title?: string | null): TrackClassi
     }
   }
   return { track: 'other', priority: 9, label: '其他岗位' };
+}
+
+export interface DeterministicBuyingRoleResult {
+  readonly track: BuyingCommitteeTrack;
+  readonly buyingRole: 'decision_maker' | 'technical_evaluator' | 'influencer' | undefined;
+  readonly seniority: 'c_level' | 'vp' | 'director' | 'manager' | 'staff' | undefined;
+  readonly isTargetRole: boolean;
+}
+
+/** 确定性多语种职位角色映射：将多语种头衔与法定公示职务映射到目标买家角色与职级。 */
+export function classifyContactBuyingRole(
+  title?: string | null,
+  options?: { statutoryExecutive?: boolean },
+): DeterministicBuyingRoleResult {
+  const cls = classifyBuyingCommitteeTrack(title);
+  const text = (title ?? '').trim();
+  if (cls.track === 'sourcing') {
+    const isExec = /\b(?:vp|vice\s+president|cpo|chief|director|leiter|leitung|directeur|direttore|diretor|head)\b/iu.test(text);
+    return {
+      track: 'sourcing',
+      buyingRole: 'decision_maker',
+      seniority: isExec ? 'director' : 'manager',
+      isTargetRole: true,
+    };
+  }
+  if (cls.track === 'technical') {
+    const isCLevel = /\b(?:cto|chief\s+technology)\b/iu.test(text);
+    const isDirector = /\b(?:director|leiter|head|direttore|diretor|directeur|vp)\b/iu.test(text);
+    return {
+      track: 'technical',
+      buyingRole: 'technical_evaluator',
+      seniority: isCLevel ? 'c_level' : isDirector ? 'director' : 'manager',
+      isTargetRole: true,
+    };
+  }
+  if (cls.track === 'executive' || options?.statutoryExecutive) {
+    const isVp = /\b(?:vice\s+president|vp|prokurist(?:in)?)\b/iu.test(text);
+    return {
+      track: 'executive',
+      buyingRole: 'decision_maker',
+      seniority: isVp ? 'vp' : 'c_level',
+      isTargetRole: true,
+    };
+  }
+  if (cls.track === 'assistant') {
+    return {
+      track: 'assistant',
+      buyingRole: 'influencer',
+      seniority: 'staff',
+      isTargetRole: true,
+    };
+  }
+  return {
+    track: 'other',
+    buyingRole: undefined,
+    seniority: undefined,
+    isTargetRole: false,
+  };
 }
 
 /** 按目标语种映射部门称呼（零汉字，供外语转介请求信与同事内推转介包使用）。 */

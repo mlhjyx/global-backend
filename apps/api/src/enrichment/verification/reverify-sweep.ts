@@ -97,6 +97,7 @@ async function selectCandidates(
     id: string;
     workspaceId: string;
     value: string;
+    sourceType?: string | null;
     verificationState: string;
     validSince: Date | null;
     nextReverifyAt: Date | null;
@@ -118,6 +119,7 @@ async function selectCandidates(
       id: true,
       workspaceId: true,
       value: true,
+      sourceType: true,
       verificationState: true,
       validSince: true,
       nextReverifyAt: true,
@@ -295,6 +297,29 @@ export async function runReverifySweep(input: {
       ? canonicalizeSuppressionValue('domain', emailDomainOfAddress(canonicalEmail) ?? '')
       : null;
     const company = point.contact.company;
+    // 官网原文公示同域邮箱（非 pattern_guess 盲猜）：构成独立第一证源，配合商用验证器
+    // 明确 deliverable + accept_all=false 即可升 VALID；单独存在时仍停在 UNKNOWN，负票或 accept_all 仍优先生效。
+    const normalizedCompanyDomain = company.domain
+      ? canonicalizeSuppressionValue('domain', company.domain)
+      : null;
+    const isOfficialWebsiteSource =
+      point.sourceType === 'impressum' ||
+      point.sourceType === 'contact_page' ||
+      point.sourceType === 'homepage';
+    if (
+      isOfficialWebsiteSource &&
+      domain &&
+      normalizedCompanyDomain &&
+      domain === normalizedCompanyDomain &&
+      !priorVotes.some((vote) => vote.providerKey === 'official_website_published')
+    ) {
+      priorVotes.push({
+        providerKey: 'official_website_published',
+        state: 'VALID' as const,
+        catchAllClass: 'unknown' as never,
+        acceptAll: null,
+      });
+    }
     // 只在本租户的抑制集合里匹配（owner 连接跨租户读，合并成池会把 A 的抑制误用到 B）。
     const wsSuppressionRows = suppressionByWorkspace.get(point.workspaceId) ?? [];
     const wsSuppression = suppressionSets(wsSuppressionRows);

@@ -231,6 +231,9 @@ export function createExternalIntentActivities(deps: {
       const summary: IngestSweepSummary = {
         tedSpecs: 0, fdaSpecs: 0, samSpecs: 0, fetches: 0, ledgerHits: 0, signalsUpserted: 0, budgetExceeded: false, errors: [],
       };
+      if (!deps.platformWriter) {
+        return summary;
+      }
 
       // 指纹级全局去重：两个 workspace 的同参 ICP → 同一指纹 → 一次拉取（收口⑤验收）。
       const tedByFp = new Map<string, { cpvCodes: string[]; buyerCountries: string[]; maxRecords?: number }>();

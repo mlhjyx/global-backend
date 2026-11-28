@@ -70,6 +70,23 @@ export type GatewayVisionTransport =
   | "anthropic-messages"
   | "google-generate-content";
 
+interface OpenAICompatUsage {
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  prompt_tokens_details?: { cached_tokens?: number };
+  prompt_cache_hit_tokens?: number;
+  cache_read_input_tokens?: number;
+}
+
+function extractCachedInputTokens(usage: OpenAICompatUsage | undefined): number | undefined {
+  if (!usage) return undefined;
+  return boundedModelTokenCount(
+    usage.prompt_tokens_details?.cached_tokens ??
+      usage.prompt_cache_hit_tokens ??
+      usage.cache_read_input_tokens,
+  );
+}
+
 interface AnthropicMessageUsage {
   input_tokens?: number;
   output_tokens?: number;
@@ -612,9 +629,11 @@ export class OpenAICompatibleProvider implements ModelProvider {
       ctx,
       model,
     );
+    const cachedInputTokens = extractCachedInputTokens(json.usage);
     const bodyUsage = {
       inputTokens: json.usage?.prompt_tokens,
       outputTokens: json.usage?.completion_tokens,
+      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
     };
     const settlementUsage = await this.settledUsage(res, bodyUsage, ctx);
     const usage = this.reconcileBodyUsage(settlementUsage, bodyUsage);
@@ -967,7 +986,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
 
   private reconcileBodyUsage(
     settlementUsage: ModelUsage | undefined,
-    bodyUsage: Pick<ModelUsage, "inputTokens" | "outputTokens">,
+    bodyUsage: Pick<ModelUsage, "inputTokens" | "outputTokens" | "cachedInputTokens">,
   ): ModelUsage {
     const observations = settlementUsage?.gatewaySettlements;
     if (!observations) return boundedModelUsage(bodyUsage);
@@ -1000,6 +1019,9 @@ export class OpenAICompatibleProvider implements ModelProvider {
         settled.length === observations.length
           ? settledOutputTokens
           : bodyUsage.outputTokens,
+      ...(bodyUsage.cachedInputTokens !== undefined
+        ? { cachedInputTokens: bodyUsage.cachedInputTokens }
+        : {}),
       gatewaySettlements: mismatch
         ? observations.map((observation) => ({
             status: "unknown" as const,
@@ -1274,9 +1296,11 @@ export class OpenAICompatibleProvider implements ModelProvider {
           truncated: false,
           outputStarted: true,
         };
+    const cachedInputTokens = extractCachedInputTokens(json.usage);
     const bodyUsage = {
       inputTokens: json.usage?.prompt_tokens,
       outputTokens: json.usage?.completion_tokens,
+      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
     };
     const settlementUsage = await this.settledUsage(res, bodyUsage, ctx);
     const usage = this.reconcileBodyUsage(settlementUsage, bodyUsage);
@@ -1426,12 +1450,14 @@ export class OpenAICompatibleProvider implements ModelProvider {
     }
     const json = await this.parseResponseJson<{
       choices?: { message?: { content?: string }; finish_reason?: string }[];
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
+      usage?: OpenAICompatUsage;
       model?: string;
     }>(res, ctx, input.model);
+    const cachedInputTokens = extractCachedInputTokens(json.usage);
     const bodyUsage = {
       inputTokens: json.usage?.prompt_tokens,
       outputTokens: json.usage?.completion_tokens,
+      ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
     };
     const settlementUsage = await this.settledUsage(res, bodyUsage, ctx);
     const usage = this.reconcileBodyUsage(settlementUsage, bodyUsage);
@@ -2193,7 +2219,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
 
 interface ChatCompletionBody {
   choices?: { message?: { content?: string }; finish_reason?: string }[];
-  usage?: { prompt_tokens?: number; completion_tokens?: number };
+  usage?: OpenAICompatUsage;
   model?: string;
 }
 
@@ -2202,7 +2228,7 @@ interface ChatCompletionToolBody {
     message?: { content?: string | null; tool_calls?: unknown };
     finish_reason?: string;
   }[];
-  usage?: { prompt_tokens?: number; completion_tokens?: number };
+  usage?: OpenAICompatUsage;
   model?: string;
   error?: unknown;
 }
