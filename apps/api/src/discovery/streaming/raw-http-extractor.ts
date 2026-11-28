@@ -9,6 +9,7 @@ import { isPdfDocumentUrl } from '../../adapters/pdf-url-guard';
 import { parseWildcardDisallow } from '../../adapters/robots';
 import { isCrawl4aiRenderEmptyHtml, type CrawlHtmlResult } from '../../adapters/web-crawler';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { isHardWafOrErrorText, isWafOrStubWebsiteSummary } from '../../shared-facts';
 import { artifactSubjectSkipReason } from '../../tools/artifact-subject-denial';
 import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/budget-store';
 import type { HttpGetInput, HttpGetOutput } from '../../tools/source-tools';
@@ -258,6 +259,71 @@ async function invokeRawHttpWithWwwRetry(
   }
 }
 
+const MAX_WAF_STUB_VISIBLE_CHARS = 1_500;
+
+function isWafStubHtml(html: string): boolean {
+  if (!html) return false;
+  const visible = extractVisibleBodyText(html);
+  // Real multi-kilobyte company homepages are never WAF/bot challenge stubs.
+  if (visible.length >= MAX_WAF_STUB_VISIBLE_CHARS) return false;
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/iu);
+  const titleText = titleMatch?.[1]?.replace(/<[^>]+>/gu, ' ').trim();
+  // Only check `<title>` against hard WAF/bot/HTTP-error markers so `<title>Home</title>`
+  // or `<title>Welcome</title>` on legitimate company pages is never falsely rejected.
+  if (titleText && isHardWafOrErrorText(titleText)) return true;
+  return isWafOrStubWebsiteSummary(visible);
+}
+
+async function tryBoundedCrawl4aiRender(
+  input: ExtractCompanyWebsiteStreamingInput,
+  primaryUrl: string,
+  tag: string,
+  usedWwwRetry: boolean,
+): Promise<
+  | { readonly kind: 'ok'; readonly html: string; readonly finalUrl: string; readonly usedWwwRetry: boolean }
+  | { readonly kind: 'robots_blocked'; readonly finalUrl: string }
+  | { readonly kind: 'empty'; readonly usedWwwRetry: boolean }
+> {
+  const candidates: Array<{ url: string; www: boolean }> = [{ url: primaryUrl, www: usedWwwRetry }];
+  if (!usedWwwRetry) {
+    const wwwUrl = buildWwwFallbackUrl(primaryUrl);
+    if (wwwUrl && wwwUrl !== primaryUrl) {
+      candidates.push({ url: wwwUrl, www: true });
+    }
+  }
+  let sawWww = usedWwwRetry;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const candidate = candidates[i]!;
+    if (i > 0) {
+      const allowed = await isPathAllowedByRobotsViaBroker(input, candidate.url);
+      if (!allowed) continue;
+      sawWww = true;
+    }
+    try {
+      const rendered = await input.broker.invoke<{ url: string }, CrawlHtmlResult & { robotsBlocked?: boolean }>(
+        'crawl4ai.render',
+        { url: candidate.url },
+        toolCtx(input, i === 0 ? `${tag}:render` : `${tag}:render_www`),
+      );
+      if (rendered.data.robotsBlocked) {
+        return { kind: 'robots_blocked', finalUrl: candidate.url };
+      }
+      const html = isCrawl4aiRenderEmptyHtml(rendered.data.html) ? '' : rendered.data.html;
+      if (html && !isWafStubHtml(html)) {
+        return {
+          kind: 'ok',
+          html,
+          finalUrl: rendered.data.url || candidate.url,
+          usedWwwRetry: sawWww,
+        };
+      }
+    } catch (error) {
+      if (shouldRethrowBrokerError(error)) throw error;
+    }
+  }
+  return { kind: 'empty', usedWwwRetry: sawWww };
+}
+
 async function fetchSinglePageHtml(
   input: ExtractCompanyWebsiteStreamingInput,
   targetUrl: string,
@@ -332,7 +398,8 @@ async function fetchSinglePageHtml(
     };
   }
 
-  if (rawText && !isThinHtmlPage(extractVisibleBodyText(rawText))) {
+  const rawIsWafStub = Boolean(rawText) && isWafStubHtml(rawText);
+  if (rawText && !rawIsWafStub && !isThinHtmlPage(extractVisibleBodyText(rawText))) {
     return {
       html: rawText,
       finalUrl: raw.finalUrl,
@@ -347,64 +414,57 @@ async function fetchSinglePageHtml(
   }
 
   if (!allowCrawl4aiFallback || isPdfDocumentUrl(raw.finalUrl)) {
+    const usableRaw = rawIsWafStub ? '' : rawText;
     return {
-      html: rawText,
+      html: usableRaw,
       finalUrl: raw.finalUrl,
       fetchedAt: raw.fetchedAt,
-      method: rawText ? 'raw_http' : 'skipped',
+      method: usableRaw ? 'raw_http' : 'skipped',
       usedCrawl4aiFallback: false,
       usedWwwRetry: raw.usedWwwRetry,
       pdfSkipped: false,
       robotsBlocked: false,
-      failureReason: rawText ? null : raw.failureReason ?? 'HTTP_EMPTY',
+      failureReason: usableRaw ? null : rawIsWafStub ? 'WAF_BLOCKED' : (raw.failureReason ?? 'HTTP_EMPTY'),
     };
   }
 
-  try {
-    const rendered = await input.broker.invoke<{ url: string }, CrawlHtmlResult & { robotsBlocked?: boolean }>(
-      'crawl4ai.render',
-      { url: raw.finalUrl },
-      toolCtx(input, `${tag}:render`),
-    );
-    if (rendered.data.robotsBlocked) {
-      return {
-        html: '',
-        finalUrl: raw.finalUrl,
-        method: 'skipped',
-        usedCrawl4aiFallback: true,
-        usedWwwRetry: raw.usedWwwRetry,
-        pdfSkipped: false,
-        robotsBlocked: true,
-        failureReason: 'ROBOTS_BLOCKED',
-      };
-    }
-    const html = isCrawl4aiRenderEmptyHtml(rendered.data.html) ? '' : rendered.data.html;
-    if (html) {
-      return {
-        html,
-        finalUrl: rendered.data.url || raw.finalUrl,
-        method: 'crawl4ai',
-        usedCrawl4aiFallback: true,
-        usedWwwRetry: raw.usedWwwRetry,
-        pdfSkipped: false,
-        robotsBlocked: false,
-        failureReason: null,
-      };
-    }
-  } catch (error) {
-    if (shouldRethrowBrokerError(error)) throw error;
+  const rendered = await tryBoundedCrawl4aiRender(input, raw.finalUrl, tag, raw.usedWwwRetry);
+  if (rendered.kind === 'robots_blocked') {
+    return {
+      html: '',
+      finalUrl: rendered.finalUrl,
+      method: 'skipped',
+      usedCrawl4aiFallback: true,
+      usedWwwRetry: raw.usedWwwRetry,
+      pdfSkipped: false,
+      robotsBlocked: true,
+      failureReason: 'ROBOTS_BLOCKED',
+    };
+  }
+  if (rendered.kind === 'ok') {
+    return {
+      html: rendered.html,
+      finalUrl: rendered.finalUrl,
+      method: 'crawl4ai',
+      usedCrawl4aiFallback: true,
+      usedWwwRetry: rendered.usedWwwRetry,
+      pdfSkipped: false,
+      robotsBlocked: false,
+      failureReason: null,
+    };
   }
 
+  const usableRaw = rawIsWafStub ? '' : rawText;
   return {
-    html: rawText,
+    html: usableRaw,
     finalUrl: raw.finalUrl,
     fetchedAt: raw.fetchedAt,
-    method: rawText ? 'raw_http' : 'skipped',
+    method: usableRaw ? 'raw_http' : 'skipped',
     usedCrawl4aiFallback: true,
-    usedWwwRetry: raw.usedWwwRetry,
+    usedWwwRetry: rendered.usedWwwRetry,
     pdfSkipped: false,
     robotsBlocked: false,
-    failureReason: rawText ? null : raw.failureReason ?? 'RENDER_EMPTY',
+    failureReason: usableRaw ? null : rawIsWafStub ? 'WAF_BLOCKED' : (raw.failureReason ?? 'RENDER_EMPTY'),
   };
 }
 

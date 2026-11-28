@@ -816,6 +816,91 @@ describe('provider-owned company receipt lineage', () => {
     }
   });
 
+  it('directory isolates per-page ProviderOutputUnresolvedError and DOMException timeouts without aborting other pages, while rethrowing control-error causes', async () => {
+    const multiPageBroker = broker(async (toolId) => toolId === 'searxng.search'
+      ? {
+          data: {
+            results: [
+              { url: 'https://slow-dir.test/members', title: 'Members directory' },
+              { url: 'https://healthy-dir.test/members', title: 'Members directory' },
+            ],
+          },
+          costCents: 0,
+        }
+      : { data: { text: 'Directory member companies '.repeat(20) }, costCents: 0 });
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      mocks.executeStructuredTaskWithRuntime.mockImplementation(async (_gateway, input, ctx) => {
+        if (input.prompt.includes('slow-dir.test')) {
+          throw new ProviderOutputUnresolvedError(
+            'STRUCTURED_OUTPUT_REPAIR_CALL_FAILED: timed out',
+            undefined,
+            { cause: new DOMException('The operation was aborted due to timeout', 'TimeoutError') },
+          );
+        }
+        ctx.onDurableReceipt?.(input.task, MODEL_B);
+        return {
+          data: {
+            is_directory: true,
+            companies: [{ name: 'Healthy Solar GmbH', website: 'https://healthy-solar.de' }],
+            has_next_page: false,
+          },
+          provider: 'gateway',
+          model: 'model',
+          runtimeExecution: {},
+        };
+      });
+
+      const partial = await new DirectoryDiscoveryProvider({
+        gateway: {} as never,
+        broker: multiPageBroker,
+      }).discoverCompanies(query, context(), DIRECTORY_POLICY_OPTIONS);
+      expect(partial.records.map((r) => r.name)).toEqual(['Healthy Solar GmbH']);
+      expect(partial.modelExtractions).toEqual({
+        invoked: 2,
+        failedByReason: { STRUCTURED_OUTPUT_REPAIR_CALL_FAILED: 1 },
+      });
+
+      // Bare DOMException timeout on page 1 also skips cleanly while page 2 succeeds
+      mocks.executeStructuredTaskWithRuntime.mockImplementation(async (_gateway, input, ctx) => {
+        if (input.prompt.includes('slow-dir.test')) {
+          throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+        }
+        ctx.onDurableReceipt?.(input.task, MODEL_B);
+        return {
+          data: {
+            is_directory: true,
+            companies: [{ name: 'Healthy Solar GmbH', website: 'https://healthy-solar.de' }],
+            has_next_page: false,
+          },
+          provider: 'gateway',
+          model: 'model',
+          runtimeExecution: {},
+        };
+      });
+      const domTimeout = await new DirectoryDiscoveryProvider({
+        gateway: {} as never,
+        broker: multiPageBroker,
+      }).discoverCompanies(query, context(), DIRECTORY_POLICY_OPTIONS);
+      expect(domTimeout.records.map((r) => r.name)).toEqual(['Healthy Solar GmbH']);
+
+      // Real ExecutionControlError cause inside ProviderOutputUnresolvedError MUST still rethrow
+      const budgetErr = new ProviderOutputUnresolvedError(
+        'STRUCTURED_OUTPUT_REPAIR_CALL_FAILED: budget',
+        undefined,
+        { cause: new ExecutionControlError('EXECUTION_BUDGET_EXHAUSTED') },
+      );
+      mocks.executeStructuredTaskWithRuntime.mockRejectedValueOnce(budgetErr);
+      await expect(new DirectoryDiscoveryProvider({
+        gateway: {} as never,
+        broker: multiPageBroker,
+      }).discoverCompanies(query, context(), DIRECTORY_POLICY_OPTIONS)).rejects.toBe(budgetErr);
+    } finally {
+      log.mockRestore();
+      mocks.executeStructuredTaskWithRuntime.mockReset();
+    }
+  });
+
   it('directory propagates malformed company callback lineage', async () => {
     const listingBroker = broker(async (toolId) => toolId === 'searxng.search'
       ? {

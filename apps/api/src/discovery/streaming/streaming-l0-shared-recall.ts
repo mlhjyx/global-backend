@@ -139,6 +139,7 @@ export function buildSharedPoolRecallQueryFromIcp(
 
   const rawRoles = [
     ...asStringList(buyerSpec.roles, 10),
+    ...asStringList(buyerSpec.target_roles, 10),
     ...asStringList(buyerSpec.buyer_roles, 10),
     ...asStringList(buyerSpec.trade_roles, 10),
     ...asStringList(attrs.target_roles, 10),
@@ -178,6 +179,23 @@ export function buildSharedPoolRecallQueryFromIcp(
   };
 }
 
+/** Builds a concise semantic query text from ICP descriptors for 1024d hybrid shared-pool recall. */
+export function buildSharedPoolRecallEmbeddingText(
+  icp: L0IcpRecallDescriptor,
+  query: SharedPoolRecallQuery,
+): string | null {
+  const parts: string[] = [];
+  if (icp.name?.trim()) parts.push(`ICP: ${icp.name.trim()}`);
+  if (query.tradeRoles?.length) parts.push(`Target roles: ${query.tradeRoles.join(', ')}`);
+  if (query.productTags?.length) parts.push(`Products: ${query.productTags.join(', ')}`);
+  if (query.partnerBrands?.length) parts.push(`Brands: ${query.partnerBrands.join(', ')}`);
+  if (query.certifications?.length) parts.push(`Certifications: ${query.certifications.join(', ')}`);
+  if (query.keywords?.length) parts.push(`Keywords: ${query.keywords.join(', ')}`);
+  if (query.countries?.length) parts.push(`Markets: ${query.countries.join(', ')}`);
+  const text = parts.join('\n').trim();
+  return text.length >= 12 ? text.slice(0, 1_000) : null;
+}
+
 /**
  * Phase 1 (OUTSIDE any Prisma transaction): queries Track A's `SharedFactsStreamingHook.recallCandidates(...)`
  * so `pgReader` / Redis calls never nest inside an open tenant interactive transaction.
@@ -192,7 +210,17 @@ export async function recallSharedPoolCandidatesForL0(params: {
   if (!params.sharedFacts.isEnabled() || !params.icp || remainingSlots === 0) {
     return [];
   }
-  const recallQuery = buildSharedPoolRecallQueryFromIcp(params.icp, remainingSlots);
+  const baseQuery = buildSharedPoolRecallQueryFromIcp(params.icp, remainingSlots);
+  let queryEmbedding = baseQuery.queryEmbedding ?? null;
+  if (!queryEmbedding && typeof params.sharedFacts.embedQueryText === 'function') {
+    const embedText = buildSharedPoolRecallEmbeddingText(params.icp, baseQuery);
+    if (embedText) {
+      queryEmbedding = await params.sharedFacts.embedQueryText(embedText).catch(() => null);
+    }
+  }
+  const recallQuery: SharedPoolRecallQuery = queryEmbedding
+    ? { ...baseQuery, queryEmbedding }
+    : baseQuery;
   const recallResult = await params.sharedFacts.recallCandidates(recallQuery).catch(() => null);
   return recallResult?.candidates ?? [];
 }

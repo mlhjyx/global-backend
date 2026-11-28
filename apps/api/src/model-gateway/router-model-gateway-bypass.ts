@@ -1,4 +1,5 @@
 import type { AiTraceSink } from "./ai-trace.sink";
+import { microusdFromTokens } from "./model-token-cost";
 import type { ModelProvider } from "./model-provider";
 import {
   ProviderHttpError,
@@ -30,14 +31,57 @@ export async function assertTenantDailyCostAllowed(
   await breaker.assertAllowed(ctx.workspaceId, task);
 }
 
+export function traceUsageFields(
+  usage:
+    | {
+        readonly inputTokens?: number;
+        readonly outputTokens?: number;
+        readonly cachedInputTokens?: number;
+        readonly costUsd?: number;
+      }
+    | undefined,
+): {
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedInputTokens?: number;
+  costUsd?: number;
+} {
+  return {
+    inputTokens: usage?.inputTokens,
+    outputTokens: usage?.outputTokens,
+    ...(usage?.cachedInputTokens !== undefined
+      ? { cachedInputTokens: usage.cachedInputTokens }
+      : {}),
+    costUsd: usage?.costUsd,
+  };
+}
+
 export function recordTenantDailyCostObserved(
   breaker: TenantDailyCostBreaker | undefined,
   ctx: AiContext,
-  result: { readonly usage?: { readonly costUsd?: number } } | undefined,
+  result:
+    | {
+        readonly usage?: {
+          readonly costUsd?: number;
+          readonly inputTokens?: number;
+          readonly outputTokens?: number;
+          readonly cachedInputTokens?: number;
+        };
+      }
+    | null
+    | undefined,
+  billed = true,
 ): void {
-  const costUsd = result?.usage?.costUsd;
-  if (breaker && typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd > 0) {
-    breaker.recordObservedSpend(ctx.workspaceId, costUsd);
+  if (!breaker || !billed) return;
+  const usage = result?.usage;
+  const explicitCost = usage?.costUsd;
+  if (typeof explicitCost === "number" && Number.isFinite(explicitCost) && explicitCost > 0) {
+    breaker.recordObservedSpend(ctx.workspaceId, explicitCost);
+    return;
+  }
+  const microusd = microusdFromTokens(usage);
+  if (microusd !== null && microusd > 0) {
+    breaker.recordObservedSpend(ctx.workspaceId, microusd / 1_000_000);
   }
 }
 
@@ -232,6 +276,9 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
       latencyMs: Date.now() - started,
       inputTokens: result.usage?.inputTokens,
       outputTokens: result.usage?.outputTokens,
+      ...(result.usage?.cachedInputTokens !== undefined
+        ? { cachedInputTokens: result.usage.cachedInputTokens }
+        : {}),
       costUsd: result.usage?.costUsd,
       correlationId: ctx.correlationId,
       runId: ctx.runId,
@@ -270,10 +317,19 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
       latencyMs: Date.now() - started,
       inputTokens: failedUsage?.inputTokens,
       outputTokens: failedUsage?.outputTokens,
+      ...(failedUsage?.cachedInputTokens !== undefined
+        ? { cachedInputTokens: failedUsage.cachedInputTokens }
+        : {}),
+      costUsd: failedUsage?.costUsd,
       correlationId: ctx.correlationId,
       runId: ctx.runId,
       modelPolicy: ctx.modelPolicy,
     });
+    if (failedUsage) {
+      recordTenantDailyCostObserved(params.dailyCostBreaker, ctx, {
+        usage: failedUsage,
+      });
+    }
     throw err;
   }
 }

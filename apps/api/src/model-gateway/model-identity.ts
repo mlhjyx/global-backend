@@ -43,6 +43,15 @@ const TRUSTED_MODEL_IDENTITY_ALIASES: Readonly<
       transport: 'openai-chat-completions',
     },
   ]),
+  // new-api / DeepSeek Flash route (observed 2026-11-28 live pilot): requests
+  // for `deepseek-flash` are served by DeepSeek v4.1 Flash on OpenAI-compatible
+  // chat-completions and report `deepseek-v4.1-flash`.
+  'deepseek-flash': Object.freeze([
+    {
+      reportedModel: 'deepseek-v4.1-flash',
+      transport: 'openai-chat-completions',
+    },
+  ]),
 });
 
 const REPORTED_MODEL_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/u;

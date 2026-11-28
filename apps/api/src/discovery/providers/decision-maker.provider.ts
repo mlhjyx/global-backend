@@ -9,7 +9,10 @@ import {
 import { classifyContactBuyingRole } from '../../enrichment/buying-committee';
 import { extractStatutoryDirectorsFromHtml } from '../impressum/statutory-director-extract';
 import { isCompanyWebsitePageUrl, isStatutoryDisclosurePageUrl, rankLegalPageLinks } from '../impressum/find-legal-pages';
-import { isJunkContactCandidate } from './contact-quality-filter';
+import {
+  isJunkContactCandidate,
+  isThirdPartyCompanyAttribution,
+} from './contact-quality-filter';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import type { CrawlResult } from '../../adapters/web-crawler';
 import type { HttpGetOutput } from '../../tools/source-tools';
@@ -240,7 +243,7 @@ export class DecisionMakerProvider {
                   is_target_role: roleCls.isTargetRole,
                 };
               });
-            this.mergePeople(dedup, statutory, disclosure.url, disclosure.html, STATUTORY_PARSER_VERSION);
+            this.mergePeople(dedup, statutory, disclosure.url, disclosure.html, company, STATUTORY_PARSER_VERSION);
           }
         }
         continue;
@@ -248,8 +251,8 @@ export class DecisionMakerProvider {
       const text = await this.fetchPeoplePageText(page, ctx, peopleToolCtx);
       if (!hasPeopleText(text)) continue;
 
-      const people = await this.extract(page.url, text, ctx, sellerContext);
-      this.mergePeople(dedup, people, page.url, text);
+      const people = await this.extract(page.url, text, ctx, sellerContext, company);
+      this.mergePeople(dedup, people, page.url, text, company);
     }
     // 2b) 兜底：小站把团队/决策人直接铺在首页（M5：jaeckel-ohg.de 的 geschäftsführende
     // Gesellschafter 只在首页团队区块出现，Impressum 反倒没有具名人）。选定的人物页
@@ -257,8 +260,8 @@ export class DecisionMakerProvider {
     const homeText = selection.homeText;
     if (dedup.size === 0 && hasPeopleText(homeText)) {
       const pageText = homeText.slice(0, 30_000);
-      const people = await this.extract(selection.homeUrl, pageText, ctx, sellerContext);
-      this.mergePeople(dedup, people, selection.homeUrl, pageText);
+      const people = await this.extract(selection.homeUrl, pageText, ctx, sellerContext, company);
+      this.mergePeople(dedup, people, selection.homeUrl, pageText, company);
     }
     const out = [...dedup.values()];
     this.log(
@@ -273,6 +276,7 @@ export class DecisionMakerProvider {
     people: ExtractedPerson[],
     sourcePage: string,
     text: string,
+    company: { domain: string; name?: string },
     parserVersion = PARSER_VERSION,
   ): void {
     const contentHash = createHash('sha256').update(text).digest('hex');
@@ -286,6 +290,15 @@ export class DecisionMakerProvider {
         phone: p.phone,
         requireSignalOrTitle: true,
       })) continue;
+      if (
+        parserVersion !== STATUTORY_PARSER_VERSION &&
+        isThirdPartyCompanyAttribution(
+          { title: p.title, evidence: p.evidence, email: p.email },
+          company,
+        )
+      ) {
+        continue;
+      }
       const rawTitle = p.title?.trim() || undefined;
       const deterministicRole = classifyContactBuyingRole(rawTitle);
       // 过滤把纯公司名误抽进职位字段的脏数据（如 "GOLDBECK SOLAR Group"），但保留合法职位（如 "CFO der GOLDBECK SOLAR GmbH"）。
@@ -296,12 +309,14 @@ export class DecisionMakerProvider {
       const effectiveTargetRole = Boolean(p.is_target_role) || deterministicRole.isTargetRole;
       const effectiveBuyingRole = p.buying_role || deterministicRole.buyingRole;
       const effectiveSeniority = p.seniority || deterministicRole.seniority;
+      const effectiveDepartment = p.department || deterministicRole.department || undefined;
       const key = name.toLowerCase().replace(/\s+/g, ' ');
       if (dedup.has(key)) {
         const ex = dedup.get(key)!;
         if (!ex.email && p.email) ex.email = p.email;
         if (!ex.phone && p.phone) ex.phone = p.phone;
         if (!ex.title && cleanedTitle) ex.title = cleanedTitle;
+        if (!ex.department && effectiveDepartment) ex.department = effectiveDepartment;
         if (!ex.buyingRole && effectiveBuyingRole) ex.buyingRole = effectiveBuyingRole;
         if (!ex.seniority && effectiveSeniority) ex.seniority = effectiveSeniority;
         if (!ex.isTargetRole && effectiveTargetRole) ex.isTargetRole = true;
@@ -312,7 +327,7 @@ export class DecisionMakerProvider {
         title: cleanedTitle,
         email: p.email?.trim() || undefined,
         phone: p.phone?.trim() || undefined,
-        department: p.department || undefined,
+        department: effectiveDepartment,
         seniority: effectiveSeniority,
         buyingRole: effectiveBuyingRole,
         isTargetRole: effectiveTargetRole,
@@ -520,6 +535,7 @@ export class DecisionMakerProvider {
       target_roles?: string[];
       offering?: string;
     },
+    company?: { domain: string; name?: string },
   ): Promise<NonNullable<ExtractedPeople['people']>> {
     try {
       // 与 social_presence 共用的抽取入口（contact-extraction.ts）：prompt 骨架/durable schema
@@ -527,7 +543,13 @@ export class DecisionMakerProvider {
       return await extractPeopleFromPage(
         this.deps.gateway,
         getTask('contact.find_decision_makers'),
-        { url, text, label: '企业页面文本' },
+        {
+          url,
+          text,
+          label: '企业页面文本',
+          ...(company?.name ? { companyName: company.name } : {}),
+          ...(company?.domain ? { companyDomain: company.domain } : {}),
+        },
         ctx,
         sellerContext,
         this.deps.runtimeTelemetry,

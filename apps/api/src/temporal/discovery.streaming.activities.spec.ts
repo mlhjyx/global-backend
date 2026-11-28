@@ -574,7 +574,8 @@ describe('streaming discovery activities & rollout switch', () => {
       legalName: 'Memodo GmbH',
       country: 'DE',
       tradeRole: 'distributor',
-      websiteSummary: 'German PV and battery storage wholesale distributor.',
+      websiteSummary:
+        'German photovoltaic modules, inverters, and commercial battery storage wholesale distributor supplying regional installers across DACH.',
       emails: ['sales@memodo.de'],
       phones: ['+498990410150'],
       inquiryFormUrl: 'https://memodo.de/kontakt',

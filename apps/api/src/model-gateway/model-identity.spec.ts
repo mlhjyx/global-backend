@@ -146,8 +146,59 @@ describe('DeepSeek v4 flash upstream identity alias (OpenOx, observed 2026-10-10
 
   it('lists the reviewed model identities used to validate deployment settings', () => {
     expect(isReviewedModelIdentity('deepseek-v4-flash')).toBe(true);
+    expect(isReviewedModelIdentity('deepseek-flash')).toBe(true);
     expect(isReviewedModelIdentity('deepseek-v4-pro')).toBe(true);
     expect(isReviewedModelIdentity('deepseek-v4-pr')).toBe(false);
     expect(isReviewedModelIdentity('constructor')).toBe(false);
+  });
+});
+
+describe('DeepSeek flash upstream identity alias (new-api, observed 2026-11-28)', () => {
+  it('resolves deepseek-v4.1-flash for deepseek-flash on openai-chat-completions', () => {
+    expect(
+      resolveReportedModelIdentity(
+        'deepseek-flash',
+        'deepseek-v4.1-flash',
+        'openai-chat-completions',
+      ),
+    ).toBe('deepseek-flash');
+    expect(
+      hasTrustedModelIdentity({
+        requestedModel: 'deepseek-flash',
+        reportedModel: 'deepseek-v4.1-flash',
+        resolvedModel: 'deepseek-flash',
+        transport: 'openai-chat-completions',
+      }),
+    ).toBe(true);
+  });
+
+  it.each([undefined, 'openai-responses', 'anthropic-messages'])(
+    'rejects deepseek-v4.1-flash alias without its reviewed transport (%s)',
+    (transport) => {
+      expect(
+        resolveReportedModelIdentity(
+          'deepseek-flash',
+          'deepseek-v4.1-flash',
+          transport,
+        ),
+      ).toBeUndefined();
+    },
+  );
+
+  it('keeps unreviewed reported models fail-closed rejected for deepseek-flash', () => {
+    expect(
+      resolveReportedModelIdentity(
+        'deepseek-flash',
+        'gpt-6-luna',
+        'openai-chat-completions',
+      ),
+    ).toBeUndefined();
+    expect(
+      resolveReportedModelIdentity(
+        'deepseek-flash',
+        'deepseek-v4.9-unreviewed',
+        'openai-chat-completions',
+      ),
+    ).toBeUndefined();
   });
 });

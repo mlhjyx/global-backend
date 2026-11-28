@@ -207,10 +207,7 @@ describe('discoveryStreamingWorkflow (Plan B three-stage funnel)', () => {
       args: [
         expect.objectContaining({
           runId: RUN_ID,
-          topK: [
-            { companyId: 'c-1', verdict: 'match' },
-            { companyId: 'c-2', verdict: 'weak' },
-          ],
+          topK: [{ companyId: 'c-1', verdict: 'match' }],
         }),
       ],
     });
@@ -221,7 +218,7 @@ describe('discoveryStreamingWorkflow (Plan B three-stage funnel)', () => {
         l2WorkflowId: `streaming-l2-${RUN_ID}`,
         summary: expect.objectContaining({
           l1Processed: 3,
-          l2Selected: 2,
+          l2Selected: 1,
         }),
       }),
     );
@@ -277,16 +274,19 @@ describe('discoveryStreamingWorkflow (Plan B three-stage funnel)', () => {
     );
   });
 
-  it('selectTopKStreamingCompanies ranks match ahead of weak, orders by score desc, and excludes mismatch', () => {
-    const selected = selectTopKStreamingCompanies(
-      [
-        { companyId: 'c-weak-high', verdict: 'weak', score: 95, fetchMethod: 'raw_http', usedCrawl4aiFallback: false, usedWwwRetry: false, pdfSkipped: false, channelsCount: 1 },
-        { companyId: 'c-mismatch', verdict: 'mismatch', score: 99, fetchMethod: 'raw_http', usedCrawl4aiFallback: false, usedWwwRetry: false, pdfSkipped: false, channelsCount: 1 },
-        { companyId: 'c-match-low', verdict: 'match', score: 80, fetchMethod: 'raw_http', usedCrawl4aiFallback: false, usedWwwRetry: false, pdfSkipped: false, channelsCount: 1 },
-        { companyId: 'c-match-high', verdict: 'match', score: 91, fetchMethod: 'raw_http', usedCrawl4aiFallback: false, usedWwwRetry: false, pdfSkipped: false, channelsCount: 1 },
-      ],
-      2,
-    );
-    expect(selected.map((item) => item.companyId)).toEqual(['c-match-high', 'c-match-low']);
+  it('selectTopKStreamingCompanies defaults to match-only and supports includeWeak for legacy replay', () => {
+    const sample = [
+      { companyId: 'c-weak-high', verdict: 'weak' as const, score: 95, fetchMethod: 'raw_http' as const, usedCrawl4aiFallback: false, usedWwwRetry: false, pdfSkipped: false, channelsCount: 1 },
+      { companyId: 'c-mismatch', verdict: 'mismatch' as const, score: 99, fetchMethod: 'raw_http' as const, usedCrawl4aiFallback: false, usedWwwRetry: false, pdfSkipped: false, channelsCount: 1 },
+      { companyId: 'c-match-low', verdict: 'match' as const, score: 80, fetchMethod: 'raw_http' as const, usedCrawl4aiFallback: false, usedWwwRetry: false, pdfSkipped: false, channelsCount: 1 },
+      { companyId: 'c-match-high', verdict: 'match' as const, score: 91, fetchMethod: 'raw_http' as const, usedCrawl4aiFallback: false, usedWwwRetry: false, pdfSkipped: false, channelsCount: 1 },
+    ];
+    expect(selectTopKStreamingCompanies(sample, 3).map((item) => item.companyId)).toEqual([
+      'c-match-high',
+      'c-match-low',
+    ]);
+    expect(
+      selectTopKStreamingCompanies(sample, 3, { includeWeak: true }).map((item) => item.companyId),
+    ).toEqual(['c-match-high', 'c-match-low', 'c-weak-high']);
   });
 });

@@ -6,6 +6,8 @@ import {
   foldRoleText,
   hasDistinctiveCompanyEvidence,
   hasRoleEvidence,
+  hasShortAcronymCorroboration,
+  isShortAcronymOnlyCompany,
   LEGAL_FORM_TOKENS,
   textContainsCompanyPhrase,
   textMentionsDomain,
@@ -43,8 +45,25 @@ export interface SocialAttributionResult {
 
 const HEADLINE_SEGMENT_RE = /\s*[|·]\s*|\s+[–—-]\s+/u;
 const PREVIOUS_EMPLOYMENT_RE = /\b(?:former(?:ly)?|previously|ex[-\s]|ehemalig\p{L}*|ancien(?:ne)?|precedentemente)\b/iu;
+const EXPLICIT_EMPLOYER_MARKER_RE = /(?:@|\b(?:at|bei|chez|presso|en)\b)\s+([A-Za-zÀ-ÖØ-öø-ÿ0-9][\p{L}0-9&.'-]*(?:\s+[A-Za-zÀ-ÖØ-öø-ÿ0-9][\p{L}0-9&.'-]*){0,2})/gu;
 const ACCEPT_THRESHOLD = 0.75;
 const REVIEW_THRESHOLD = 0.45;
+
+function headlineMentionsDifferentEmployer(
+  headlineRemainder: string,
+  company: SocialAttributionCompany,
+): boolean {
+  EXPLICIT_EMPLOYER_MARKER_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = EXPLICIT_EMPLOYER_MARKER_RE.exec(headlineRemainder)) !== null) {
+    const employer = (match[1] ?? '').trim();
+    if (!employer) continue;
+    if (companyMatchLevel(employer, company) === 'none') {
+      return true;
+    }
+  }
+  return false;
+}
 
 function sigmoid(logOdds: number): number {
   return 1 / (1 + Math.exp(-logOdds));
@@ -169,6 +188,78 @@ function scoreWithEmploymentHistory(
   };
 }
 
+function isShortAcronymUncorroborated(
+  company: SocialAttributionCompany,
+  headlineRemainder: string,
+  combinedRemainder: string,
+): boolean {
+  if (!isShortAcronymOnlyCompany(company)) return false;
+  return (
+    !hasShortAcronymCorroboration(combinedRemainder, company) ||
+    headlineMentionsDifferentEmployer(headlineRemainder, company)
+  );
+}
+
+function computeAttributionLogOdds(signals: {
+  slugCompanyMatch: CompanyMatchLevel;
+  domainMatch: boolean;
+  companyPhraseMatch: boolean;
+  headlineCompanyMatch: CompanyMatchLevel;
+  contextCompanyMatch: CompanyMatchLevel;
+  roleInHeadline: boolean;
+  roleInCombined: boolean;
+  slugPersonMatch: boolean;
+  crossCompanyMismatch: boolean;
+}): { score: number; matchedFeatures: string[] } {
+  const matchedFeatures: string[] = [];
+  let logOdds = -1.2;
+  if (signals.slugCompanyMatch === 'distinctive') {
+    logOdds += 2.4;
+    matchedFeatures.push('slug_company_distinctive');
+  } else if (signals.slugCompanyMatch === 'generic') {
+    logOdds += 0.6;
+    matchedFeatures.push('slug_company_generic');
+  }
+  if (signals.domainMatch) {
+    logOdds += 2.3;
+    matchedFeatures.push('domain_match');
+  }
+  if (signals.companyPhraseMatch) {
+    logOdds += 2.0;
+    matchedFeatures.push('company_phrase_match');
+  }
+  if (signals.headlineCompanyMatch === 'distinctive') {
+    logOdds += 1.85;
+    matchedFeatures.push('headline_company_distinctive');
+  } else if (signals.headlineCompanyMatch === 'generic') {
+    logOdds += 0.4;
+    matchedFeatures.push('headline_company_generic');
+  }
+  if (signals.contextCompanyMatch === 'distinctive') {
+    logOdds += 1.65;
+    matchedFeatures.push('context_company_distinctive');
+  } else if (signals.contextCompanyMatch === 'generic') {
+    logOdds += 0.35;
+    matchedFeatures.push('context_company_generic');
+  }
+  if (signals.roleInHeadline) {
+    logOdds += 1.35;
+    matchedFeatures.push('role_headline');
+  } else if (signals.roleInCombined) {
+    logOdds += 1.05;
+    matchedFeatures.push('role_context');
+  }
+  if (signals.slugPersonMatch) {
+    logOdds += 0.35;
+    matchedFeatures.push('slug_person');
+  }
+  if (signals.crossCompanyMismatch) {
+    logOdds -= 3.5;
+    matchedFeatures.push('cross_company_mismatch');
+  }
+  return { score: Number(sigmoid(logOdds).toFixed(4)), matchedFeatures };
+}
+
 /** Heuristic log-odds ranking from company, role and profile evidence. */
 export function scoreSocialAttribution(
   input: SocialAttributionInput,
@@ -210,71 +301,32 @@ export function scoreSocialAttribution(
     contextCompanyMatch === 'distinctive' ||
     slugCompanyMatch === 'distinctive';
   const crossCompanyMismatch = isCrossCompanySocialMismatch(combinedRemainder, company);
+  const shortAcronymUnverified = isShortAcronymUncorroborated(
+    company,
+    headlineRemainder,
+    combinedRemainder,
+  );
   const roleInHeadline = hasRoleEvidence(headline, parsed.fullName, company);
   const roleInCombined = roleInHeadline || hasRoleEvidence(combinedText, parsed.fullName, company);
   const junkCandidate = isJunkContactCandidate({ fullName, title: parsed.title });
 
-  const matchedFeatures: string[] = [];
-  let logOdds = -1.2;
-
-  if (slugCompanyMatch === 'distinctive') {
-    logOdds += 2.4;
-    matchedFeatures.push('slug_company_distinctive');
-  } else if (slugCompanyMatch === 'generic') {
-    logOdds += 0.6;
-    matchedFeatures.push('slug_company_generic');
-  }
-
-  if (domainMatch) {
-    logOdds += 2.3;
-    matchedFeatures.push('domain_match');
-  }
-  if (companyPhraseMatch) {
-    logOdds += 2.0;
-    matchedFeatures.push('company_phrase_match');
-  }
-
-  if (headlineCompanyMatch === 'distinctive') {
-    logOdds += 1.85;
-    matchedFeatures.push('headline_company_distinctive');
-  } else if (headlineCompanyMatch === 'generic') {
-    logOdds += 0.4;
-    matchedFeatures.push('headline_company_generic');
-  }
-
-  if (contextCompanyMatch === 'distinctive') {
-    logOdds += 1.65;
-    matchedFeatures.push('context_company_distinctive');
-  } else if (contextCompanyMatch === 'generic') {
-    logOdds += 0.35;
-    matchedFeatures.push('context_company_generic');
-  }
-
-  if (roleInHeadline) {
-    logOdds += 1.35;
-    matchedFeatures.push('role_headline');
-  } else if (roleInCombined) {
-    logOdds += 1.05;
-    matchedFeatures.push('role_context');
-  }
-
-  if (slugPersonMatch) {
-    logOdds += 0.35;
-    matchedFeatures.push('slug_person');
-  }
-
-  if (crossCompanyMismatch) {
-    logOdds -= 3.5;
-    matchedFeatures.push('cross_company_mismatch');
-  }
-
-  const rawScore = Number(sigmoid(logOdds).toFixed(4));
+  const { score: rawScore, matchedFeatures } = computeAttributionLogOdds({
+    slugCompanyMatch,
+    domainMatch,
+    companyPhraseMatch,
+    headlineCompanyMatch,
+    contextCompanyMatch,
+    roleInHeadline,
+    roleInCombined,
+    slugPersonMatch,
+    crossCompanyMismatch,
+  });
   const anyCompanyEvidence =
     headlineCompanyMatch !== 'none' ||
     contextCompanyMatch !== 'none' ||
     slugCompanyMatch !== 'none';
 
-  // Reject unanchored, generic and role-free matches before assigning a confidence.
+  // Reject unanchored, generic, role-free, and uncorroborated short-acronym matches before assigning confidence.
   if (!anyCompanyEvidence || crossCompanyMismatch) {
     return {
       decision: 'REJECTED',
@@ -300,6 +352,17 @@ export function scoreSocialAttribution(
       decision: 'REJECTED',
       score: Math.min(rawScore, 0.35),
       dropReason: 'uninformative',
+      fullName,
+      ...(parsed.title ? { parsedTitle: parsed.title } : {}),
+      matchedFeatures,
+    };
+  }
+  if (shortAcronymUnverified) {
+    matchedFeatures.push('short_acronym_uncorroborated');
+    return {
+      decision: 'REJECTED',
+      score: Math.min(rawScore, 0.25),
+      dropReason: 'namesake',
       fullName,
       ...(parsed.title ? { parsedTitle: parsed.title } : {}),
       matchedFeatures,

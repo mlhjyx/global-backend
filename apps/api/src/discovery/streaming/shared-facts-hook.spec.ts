@@ -191,7 +191,16 @@ describe('SharedFactsStreamingHook (ADR-003 L0/L1 integration)', () => {
     const repo = new InMemorySharedFactRepository();
     const store = new SharedGreenFactStore(repo);
     const now = new Date('2026-11-26T00:00:00.000Z');
-    await store.putFromRaw({ domain: 'rexel.de', legalName: 'Rexel DE' }, { now });
+    await store.putFromRaw(
+      {
+        domain: 'rexel.de',
+        legalName: 'Rexel DE',
+        tradeRole: 'distributor',
+        websiteSummary:
+          'Rexel Germany is a leading electrical and solar photovoltaic wholesale distributor serving commercial installers across DACH.',
+      },
+      { now },
+    );
 
     const readonlyHook = new SharedFactsStreamingHook({
       mode: 'readonly',
@@ -324,7 +333,8 @@ describe('SharedFactsStreamingHook (ADR-003 L0/L1 integration)', () => {
       legalName: 'Sonnen EPC GmbH',
       country: 'DE',
       tradeRole: 'installer_epc',
-      summary: 'Commercial rooftop PV installer and storage integrator.',
+      summary:
+        'Commercial rooftop PV installer, engineering contractor, and utility battery energy storage integrator serving industrial clients across Germany.',
       partnerBrands: ['SMA', 'Sungrow'],
       certifications: ['VDE', 'ISO 9001'],
       roleEmails: ['einkauf@sonnen-epc.de', 'ceo.name@sonnen-epc.de'],

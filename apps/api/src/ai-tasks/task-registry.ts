@@ -472,7 +472,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 120000,
     description:
-      '从企业的 Impressum/法律声明/团队/管理层/联系页文本里抽取**具名的人**及其职务与联系方式，并按买家委员会角色分类。铁律：只抽取页面文本中**明确出现**的人名/职务/邮箱/电话，禁止编造或推断未写出的邮箱；抽不到就返回空数组。德国 Impressum 依法列 Geschäftsführer（总经理）——优先抽取。给定卖方 ICP 的目标买家角色时，标注每个人是否命中目标角色。所有具名人属个人数据。',
+      '从企业的 Impressum/法律声明/团队/管理层/联系页文本里抽取**具名的人**及其职务与联系方式，并按买家委员会角色分类。铁律：只抽取页面文本中**明确出现**且**明确隶属于目标公司本体**的人名/职务/邮箱/电话（员工、管理层或法定代表人），严禁抽取第三方客户证言/案例访谈/合作伙伴引用人物（如客户公司总经理、合作安装商负责人）；禁止编造或推断未写出的邮箱；抽不到就返回空数组。德国 Impressum 依法列 Geschäftsführer（总经理）——优先抽取。给定卖方 ICP 的目标买家角色时，标注每个人是否命中目标角色。所有具名人属个人数据。',
     outputSchema: closedObject({
       people: {
         ...boundedArray(MAX_CONTACTS_PER_DISCOVERY_ADAPTER, closedObject({

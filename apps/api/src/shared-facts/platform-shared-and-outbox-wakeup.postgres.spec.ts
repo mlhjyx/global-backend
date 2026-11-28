@@ -139,7 +139,9 @@ describe.skipIf(!ENABLED)(
       try {
         await store.putFromRaw({
           domain: 'adr003-rich-website.example', sourceKind: 'public_web_streaming',
-          websiteSummary: 'Verified industrial control equipment.',
+          tradeRole: 'manufacturer',
+          websiteSummary:
+            'Verified industrial control equipment manufacturer supplying programmable automation controllers and switchgear across Europe.',
           contactPageUrl: 'https://adr003-rich-website.example/contact',
         }, { now });
         for (const domain of ['adr003-rich-website.example', 'adr003-directory-only.example']) {
@@ -389,6 +391,7 @@ describe.skipIf(!ENABLED)(
           domain: 'solaris-hook.example',
           legalName: 'Solaris Hook GmbH',
           country: 'DE',
+          tradeRole: 'manufacturer',
           extraction: {
             domain: 'solaris-hook.example',
             homepageUrl: 'https://solaris-hook.example/',
@@ -398,11 +401,15 @@ describe.skipIf(!ENABLED)(
             pdfSkipped: false,
             robotsBlocked: false,
             title: 'Solaris Hook GmbH',
-            metaDescription: 'Solar modules',
-            visibleText: 'Solar modules',
+            metaDescription:
+              'German manufacturer of high-efficiency HJT solar photovoltaic modules and mounting systems for commercial EPC installers across Europe.',
+            visibleText:
+              'German manufacturer of high-efficiency HJT solar photovoltaic modules and mounting systems for commercial EPC installers across Europe.',
             jsonLd: {
               organizationNames: ['Solaris Hook GmbH'],
-              descriptions: ['Solar modules'],
+              descriptions: [
+                'German manufacturer of high-efficiency HJT solar photovoltaic modules and mounting systems for commercial EPC installers across Europe.',
+              ],
               emails: ['sales@solaris-hook.example'],
               phones: [],
               socialLinks: [],

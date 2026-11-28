@@ -26,6 +26,10 @@ import {
   type TradeFairAppearance,
 } from './entity-graph-model';
 import type { GreenFactSourceKind, ObjectiveTradeRole } from './green-company-fact';
+import {
+  buildProductTagLikePatterns,
+  HYBRID_VECTOR_SIMILARITY_THRESHOLD,
+} from './entity-graph-recall-matching';
 import type { PlatformSharedSqlClient } from './postgres-shared-fact.repository';
 import { applyHealthSuppressionSignal, mergeEntityGraphFacts } from './trust-tier-merge';
 
@@ -539,7 +543,7 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
     const excludedTradeRoles = normalizeNullableLowerList(filter.excludedTradeRoles);
     const partnerBrands = normalizeNullableLowerList(filter.partnerBrands);
     const certifications = normalizeNullableLowerList(filter.certifications);
-    const productTags = normalizeNullableLowerList(filter.productTags);
+    const productTagPatterns = buildProductTagLikePatterns(filter.productTags);
     const segments = normalizeNullableLowerList(filter.applicationSegments);
     const kwPatterns = filter.keywords?.map((k) => k.trim().toLowerCase()).filter(Boolean).map((k) => `%${k}%`) ?? [];
     const keywordPatterns = kwPatterns.length > 0 ? kwPatterns : null;
@@ -578,8 +582,13 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
             AND (${certifications}::text[] IS NULL OR EXISTS (
               SELECT 1 FROM jsonb_array_elements_text(certifications) AS ct WHERE lower(ct) = ANY(${certifications}::text[])
             ))
-            AND (${productTags}::text[] IS NULL OR EXISTS (
-              SELECT 1 FROM jsonb_array_elements_text(product_categories || tech_spec_tags) AS pt WHERE lower(pt) = ANY(${productTags}::text[])
+            AND (${productTagPatterns}::text[] IS NULL OR (
+              EXISTS (
+                SELECT 1 FROM jsonb_array_elements_text(product_categories || tech_spec_tags) AS pt
+                WHERE lower(pt) LIKE ANY(${productTagPatterns}::text[])
+              )
+              OR search_text ILIKE ANY(${productTagPatterns}::text[])
+              OR (embedding IS NOT NULL AND (1.0 - ((embedding::halfvec(1024)) <=> ${vecLiteral}::halfvec(1024))) >= ${HYBRID_VECTOR_SIMILARITY_THRESHOLD})
             ))
             AND (${segments}::text[] IS NULL OR EXISTS (
               SELECT 1 FROM jsonb_array_elements_text(application_segments) AS sg WHERE lower(sg) = ANY(${segments}::text[])
@@ -617,8 +626,12 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
             AND (${certifications}::text[] IS NULL OR EXISTS (
               SELECT 1 FROM jsonb_array_elements_text(certifications) AS ct WHERE lower(ct) = ANY(${certifications}::text[])
             ))
-            AND (${productTags}::text[] IS NULL OR EXISTS (
-              SELECT 1 FROM jsonb_array_elements_text(product_categories || tech_spec_tags) AS pt WHERE lower(pt) = ANY(${productTags}::text[])
+            AND (${productTagPatterns}::text[] IS NULL OR (
+              EXISTS (
+                SELECT 1 FROM jsonb_array_elements_text(product_categories || tech_spec_tags) AS pt
+                WHERE lower(pt) LIKE ANY(${productTagPatterns}::text[])
+              )
+              OR search_text ILIKE ANY(${productTagPatterns}::text[])
             ))
             AND (${segments}::text[] IS NULL OR EXISTS (
               SELECT 1 FROM jsonb_array_elements_text(application_segments) AS sg WHERE lower(sg) = ANY(${segments}::text[])

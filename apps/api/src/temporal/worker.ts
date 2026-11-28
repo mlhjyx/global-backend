@@ -615,7 +615,12 @@ async function main(): Promise<void> {
           rendererBuildIdentity,
         })
       : {};
-  const streamingSharedFacts = createSharedFactsHookFromEnv(process.env, { pgReader: prisma, pgWriter: workerOpsDb });
+  const sharedEmbeddings = new EmbeddingsClient();
+  const streamingSharedFacts = createSharedFactsHookFromEnv(process.env, {
+    pgReader: prisma,
+    pgWriter: workerOpsDb,
+    embeddings: sharedEmbeddings,
+  });
   const sharedWorkerOptions = {
     connection,
     dataConverter: workerRuntime.dataConverter,
@@ -711,7 +716,7 @@ async function main(): Promise<void> {
         prisma,
         storage: new SellerDocumentsStorage(),
         docling: new DoclingClient(),
-        embeddings: new EmbeddingsClient(),
+        embeddings: sharedEmbeddings,
         claims: new SellerDocumentClaimsService(prisma),
         gateway,
         runtimeTelemetry: runtimeTelemetry.telemetry,

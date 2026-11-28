@@ -1,14 +1,17 @@
 import { PrismaClient } from '@prisma/client';
 import Redis, { type RedisOptions } from 'ioredis';
 import {
+  buildEntityGraphEmbeddingText,
   classifyFreshnessTier,
   DEFAULT_COOLDOWN_THRESHOLD,
   DEFAULT_GREEN_FACT_TTL_DAYS,
   DomainCooldownService,
+  EMBEDDING_DIMENSIONS,
   entityGraphFactToGreenCompanyFact,
   InMemoryDomainCooldownBackend,
   InMemoryEntityGraphRepository,
   InMemorySharedFactRepository,
+  isFactCompleteForSkipCrawl,
   normalizeCompanyDomain,
   PostgresDomainCooldownBackend,
   PostgresEntityGraphRepository,
@@ -60,9 +63,17 @@ export interface SharedFactsRedisLike {
   pexpire(key: string, milliseconds: number): Promise<number>;
   zcard(key: string): Promise<number>;
   zrange(key: string, start: number, stop: number, withScores: 'WITHSCORES'): Promise<string[]>;
+  connect?(): Promise<void>;
   on(event: 'error', listener: () => void): unknown;
   quit(): Promise<unknown>;
   disconnect(): void;
+}
+
+/** Structural port for optional 1024d entity-graph embeddings (avoids cross-module coupling). */
+export interface SharedFactsEmbeddingsPort {
+  readonly model?: string;
+  readonly version?: string;
+  embed(texts: string[], signal?: AbortSignal, workspaceId?: string): Promise<number[][]>;
 }
 
 export type SharedFactsRedisFactory = (url: string, options: RedisOptions) => SharedFactsRedisLike;
@@ -189,6 +200,7 @@ export interface CreateSharedFactsHookOptions {
   readonly pgReader?: PlatformSharedSqlClient;
   readonly pgWriter?: PlatformSharedSqlClient;
   readonly pgClientFactory?: (datasourceUrl: string) => PlatformSharedSqlClient & { $disconnect(): Promise<void> };
+  readonly embeddings?: SharedFactsEmbeddingsPort;
 }
 
 export interface SharedFactsStreamingHookOptions {
@@ -196,6 +208,7 @@ export interface SharedFactsStreamingHookOptions {
   readonly factStore: SharedGreenFactStore;
   readonly cooldownService: DomainCooldownService;
   readonly entityGraphRepo?: EntityGraphRepository;
+  readonly embeddings?: SharedFactsEmbeddingsPort;
   readonly defaultTtlDays?: number;
   readonly backendKind?: SharedFactsBackendKind;
   readonly pgReaderConfigured?: boolean;
@@ -239,6 +252,8 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
   private readonly cooldownService: DomainCooldownService;
   private readonly entityGraphRepo: EntityGraphRepository;
   private readonly dedicatedEntityGraphRepo: boolean;
+  private readonly embeddings?: SharedFactsEmbeddingsPort;
+  private readonly pendingEmbeddings = new Set<Promise<void>>();
   private readonly recallService: SharedPoolRecallService;
   private readonly defaultTtlDays: number;
   private readonly backendKind: SharedFactsBackendKind;
@@ -253,6 +268,7 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
     this.cooldownService = options.cooldownService;
     this.dedicatedEntityGraphRepo = Boolean(options.entityGraphRepo);
     this.entityGraphRepo = options.entityGraphRepo ?? new InMemoryEntityGraphRepository();
+    this.embeddings = options.embeddings;
     this.recallService = new SharedPoolRecallService(this.entityGraphRepo, this.cooldownService);
     this.defaultTtlDays = options.defaultTtlDays ?? DEFAULT_GREEN_FACT_TTL_DAYS;
     this.backendKind = options.backendKind ?? 'memory';
@@ -287,6 +303,50 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
 
   getEntityGraphRepository(): EntityGraphRepository {
     return this.entityGraphRepo;
+  }
+
+  async embedQueryText(text: string): Promise<readonly number[] | null> {
+    if (!this.isEnabled() || !this.embeddings) return null;
+    const trimmed = text.trim();
+    if (!trimmed) return null;
+    try {
+      const vectors = await this.embeddings.embed([trimmed], AbortSignal.timeout(5_000));
+      const vec = vectors[0];
+      if (!Array.isArray(vec) || vec.length !== EMBEDDING_DIMENSIONS || !vec.every(Number.isFinite)) {
+        return null;
+      }
+      return vec;
+    } catch {
+      return null;
+    }
+  }
+
+  private scheduleAsyncEmbeddingUpdate(fact: EntityGraphFact): void {
+    if (!this.canWrite() || !this.embeddings || fact.embedding) return;
+    const embedText = buildEntityGraphEmbeddingText(fact);
+    if (!embedText) return;
+    const client = this.embeddings;
+    const task = (async () => {
+      const vectors = await client.embed([embedText], AbortSignal.timeout(8_000));
+      const vec = vectors[0];
+      if (!Array.isArray(vec) || vec.length !== EMBEDDING_DIMENSIONS || !vec.every(Number.isFinite)) {
+        return;
+      }
+      await this.entityGraphRepo.upsertEntityGraphFact(
+        {
+          ...fact,
+          embedding: vec,
+          embedModel: client.model?.trim().slice(0, 80) || 'embeddings',
+          embedVersion: client.version?.trim().slice(0, 64) || 'v1',
+        },
+        { nowMs: Date.now(), allowHistoricalWarm: true },
+      );
+    })()
+      .catch(() => undefined)
+      .finally(() => {
+        this.pendingEmbeddings.delete(task);
+      });
+    this.pendingEmbeddings.add(task);
   }
 
   async recallCandidates(query: SharedPoolRecallQuery): Promise<SharedPoolRecallResult> {
@@ -376,7 +436,14 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
     const freshnessTier = entity ? classifyFreshnessTier(entity.lastVerifiedAt, nowMs) : 'hot';
     const isNotExpired = Date.parse(green.expiresAt) > nowMs;
     const isWebsiteFact = green.sourceKind === 'public_web' || green.sourceKind === 'public_web_streaming';
-    const skipCrawl = isWebsiteFact && isNotExpired && freshnessTier === 'hot';
+    const skipCrawl =
+      isWebsiteFact &&
+      isNotExpired &&
+      isFactCompleteForSkipCrawl({
+        freshnessTier,
+        websiteSummary: green.websiteSummary,
+        tradeRole: green.tradeRole,
+      });
     if (!skipCrawl) {
       return {
         hit: false,
@@ -445,6 +512,7 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
           details: 'The repository declined an expired or lower-priority observation.',
         };
       }
+      this.scheduleAsyncEmbeddingUpdate(res.fact);
       return {
         stored: true,
         degraded: false,
@@ -581,6 +649,9 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
   }
 
   async close(): Promise<void> {
+    if (this.pendingEmbeddings.size > 0) {
+      await Promise.allSettled([...this.pendingEmbeddings]);
+    }
     if (this.closeClient) await this.closeClient();
   }
 }
@@ -619,7 +690,7 @@ function createRedisFallbackClient(
   redisFactory: SharedFactsRedisFactory,
 ): SharedFactsRedisLike | null {
   if (!redisUrl) return null;
-  const client = redisFactory(redisUrl, {
+  const raw = redisFactory(redisUrl, {
     lazyConnect: true,
     maxRetriesPerRequest: 1,
     connectTimeout: REDIS_TIMEOUT_MS,
@@ -627,8 +698,29 @@ function createRedisFallbackClient(
     enableOfflineQueue: false,
     ...(redisUrl.startsWith('rediss:') ? { tls: { rejectUnauthorized: true } } : {}),
   });
-  client.on('error', () => {});
-  return client;
+  raw.on('error', () => {});
+  const initialConnect =
+    typeof raw.connect === 'function'
+      ? Promise.resolve(raw.connect()).catch(() => undefined)
+      : null;
+  if (!initialConnect) return raw;
+  const ready = async () => {
+    await initialConnect;
+  };
+  return {
+    get: async (key) => { await ready(); return raw.get(key); },
+    set: async (key, value, pxMode, ttlMs) => { await ready(); return raw.set(key, value, pxMode, ttlMs); },
+    del: async (...keys) => { await ready(); return raw.del(...keys); },
+    zremrangebyscore: async (key, min, max) => { await ready(); return raw.zremrangebyscore(key, min, max); },
+    zadd: async (key, score, member) => { await ready(); return raw.zadd(key, score, member); },
+    pexpire: async (key, milliseconds) => { await ready(); return raw.pexpire(key, milliseconds); },
+    zcard: async (key) => { await ready(); return raw.zcard(key); },
+    zrange: async (key, start, stop, withScores) => { await ready(); return raw.zrange(key, start, stop, withScores); },
+    connect: () => raw.connect!(),
+    on: (event, listener) => raw.on(event, listener),
+    quit: () => raw.quit(),
+    disconnect: () => raw.disconnect(),
+  };
 }
 
 function resolvePgClientsFromEnv(
@@ -763,6 +855,7 @@ export function createSharedFactsHookFromEnv(
       maxDistinctWorkspaces30d: threshold,
     }),
     ...(entityGraphRepo ? { entityGraphRepo } : {}),
+    ...(options.embeddings ? { embeddings: options.embeddings } : {}),
     defaultTtlDays: ttlDays,
     closeClient,
   });

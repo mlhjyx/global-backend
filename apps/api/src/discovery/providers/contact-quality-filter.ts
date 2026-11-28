@@ -1,4 +1,5 @@
 import { GENERIC_CONTACT_TITLE } from '../provider-contract';
+import { GENERIC_NAME_TOKENS } from './social-role-lexicon';
 
 /**
  * 联系人质量守卫（跨公司串名、法律声明误抓、非采购噪音岗位、空职位无渠道噪音）：
@@ -128,4 +129,109 @@ export function isGenericSwitchboardContact(contact: {
   title?: string | null;
 }): boolean {
   return isPlaceholderContact(contact);
+}
+
+const LEGAL_ENTITY_PHRASE_RE =
+  /([A-Za-zÀ-ÖØ-öø-ÿ0-9][A-Za-zÀ-ÖØ-öø-ÿ0-9.&'-]*(?:\s+[A-Za-zÀ-ÖØ-öø-ÿ0-9.&'-]+){0,4})\s+(?:GmbH(?:\s*&\s*Co\.?\s*KG)?|mbH|AG|KG|OHG|UG|Inc\.?|Ltd\.?|Limited|LLC|Corp\.?|Corporation|S\.?r\.?l\.?|S\.?p\.?A\.?|S\.?A\.?S\.?|S\.?A\.?R\.?L\.?|B\.?V\.?|N\.?V\.?|S\.?L\.?)\b/gu;
+
+const LEGAL_ENTITY_STOPWORDS = new Set([
+  'gmbh', 'mbh', 'ag', 'kg', 'ohg', 'ug', 'co', 'inc', 'ltd', 'limited', 'llc',
+  'corp', 'corporation', 'srl', 'spa', 'sas', 'sarl', 'bv', 'nv', 'sl',
+  'der', 'die', 'das', 'und', 'von', 'bei', 'fuer', 'fur', 'the', 'of', 'at', 'for', 'and',
+  'ceo', 'cfo', 'cto', 'coo', 'managing', 'director', 'geschaeftsfuehrer', 'geschaftsfuhrer',
+  'geschaeftsfuehrerin', 'geschaftsfuhrerin', 'head', 'manager', 'leiter', 'leiterin',
+  'vorstand', 'inhaber', 'owner', 'founder', 'partner', 'president', 'vp', 'prokurist',
+]);
+
+const TESTIMONIAL_CONTEXT_RE =
+  /\b(?:testimonial|case\s+study|customer\s+(?:quote|story|review|reference)|success\s+story|kundenstimme\p{L}*|referenz\p{L}*|erfahrungsbericht\p{L}*|fallstudie\p{L}*|partner\s+quote|installer\s+quote|sagt|berichtet)\b|[„“”]/iu;
+
+function targetIdentityTokens(company: { name?: string | null; domain?: string | null }): Set<string> {
+  const all = new Set<string>();
+  const distinctive = new Set<string>();
+  const add = (tok: string) => {
+    if (tok.length < 2 || LEGAL_ENTITY_STOPWORDS.has(tok)) return;
+    all.add(tok);
+    if (!GENERIC_NAME_TOKENS.has(tok)) distinctive.add(tok);
+  };
+  for (const tok of foldTokens(company.name ?? '')) add(tok);
+  const host = (company.domain ?? '').trim().toLowerCase().replace(/^www\./u, '');
+  const root = host.split('.')[0] ?? '';
+  for (const tok of foldTokens(root)) add(tok);
+  const compactRoot = root.replace(/[^a-z0-9]/gu, '');
+  if (compactRoot.length >= 3) add(compactRoot);
+  return distinctive.size > 0 ? distinctive : all;
+}
+
+function mentionsDistinctThirdPartyLegalEntity(
+  text: string,
+  targetTokens: ReadonlySet<string>,
+): boolean {
+  if (!text || targetTokens.size === 0) return false;
+  LEGAL_ENTITY_PHRASE_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = LEGAL_ENTITY_PHRASE_RE.exec(text)) !== null) {
+    const rawEntityTokens = foldTokens(match[1] ?? '').filter(
+      (tok) => tok.length >= 2 && !LEGAL_ENTITY_STOPWORDS.has(tok),
+    );
+    const distinctiveEntity = rawEntityTokens.filter((tok) => !GENERIC_NAME_TOKENS.has(tok));
+    const entityTokens = distinctiveEntity.length > 0 ? distinctiveEntity : rawEntityTokens;
+    if (entityTokens.length === 0) continue;
+    const overlapsTarget = entityTokens.some((tok) => {
+      if (targetTokens.has(tok)) return true;
+      for (const target of targetTokens) {
+        if (tok.length >= 4 && target.length >= 4 && (tok.includes(target) || target.includes(tok))) {
+          return true;
+        }
+      }
+      return false;
+    });
+    if (!overlapsTarget) return true;
+  }
+  return false;
+}
+
+/**
+ * 拦截官网人物抽取中混入的第三方客户证言 / 案例访谈发言人（如 BayWa r.e. 案例页里的
+ * `Geschäftsführer, Chalupa Solartechnik GmbH` 或 `CEO, TECHMASTER GmbH`），
+ * 同时保留隶属目标公司本体的职务（如 `CFO der GOLDBECK SOLAR GmbH`）。
+ */
+export function isThirdPartyCompanyAttribution(
+  candidate: {
+    readonly title?: string | null;
+    readonly evidence?: string | null;
+    readonly email?: string | null;
+  },
+  company: { readonly name?: string | null; readonly domain?: string | null },
+): boolean {
+  const targetDomain = (company.domain ?? '').trim().toLowerCase().replace(/^www\./u, '');
+  const email = (candidate.email ?? '').trim().toLowerCase();
+  if (targetDomain && email.includes('@')) {
+    const emailHost = email.slice(email.lastIndexOf('@') + 1);
+    if (emailHost === targetDomain || emailHost.endsWith(`.${targetDomain}`)) {
+      return false;
+    }
+  }
+  const targetTokens = targetIdentityTokens(company);
+  if (targetTokens.size === 0) return false;
+
+  const hasKnownCompanyName = Boolean(company.name?.trim());
+  const title = (candidate.title ?? '').trim();
+  const evidence = (candidate.evidence ?? '').trim();
+  const isTestimonialEvidence = Boolean(evidence && TESTIMONIAL_CONTEXT_RE.test(evidence));
+
+  if (
+    title &&
+    (hasKnownCompanyName || isTestimonialEvidence) &&
+    mentionsDistinctThirdPartyLegalEntity(title, targetTokens)
+  ) {
+    return true;
+  }
+  if (
+    isTestimonialEvidence &&
+    mentionsDistinctThirdPartyLegalEntity(evidence, targetTokens)
+  ) {
+    return true;
+  }
+  return false;
 }

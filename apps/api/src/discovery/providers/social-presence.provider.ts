@@ -22,6 +22,7 @@ import { normalizePersonName } from '../person-name';
 import { cleanEmail, cleanPhone } from '../../acquisition/clean';
 import {
   buildBuyingCommitteeQueries,
+  classifyContactBuyingRole,
   localizedCommitteeXrayQuery,
   prioritizeBuyingCommitteeContacts,
 } from '../../enrichment/buying-committee';
@@ -189,10 +190,15 @@ export function parseSocialResults(
     }
     const key = `${url.hostname}${url.pathname}`.replace(/\/+$/, '').toLowerCase();
     if (found.has(key)) continue;
+    const roleCls = classifyContactBuyingRole(attribution.parsedTitle);
     found.set(key, {
       externalId: key,
       fullName: attribution.fullName,
       ...(attribution.parsedTitle ? { title: attribution.parsedTitle } : {}),
+      ...(roleCls.department ? { department: roleCls.department } : {}),
+      ...(roleCls.seniority ? { seniority: roleCls.seniority } : {}),
+      ...(roleCls.buyingRole ? { buyingRole: roleCls.buyingRole } : {}),
+      isTargetRole: roleCls.isTargetRole,
       ...(spec.host === 'linkedin.com' ? { linkedin: `https://${url.hostname}${url.pathname}` } : {}),
       personalData: true,
       sourcePage: `https://${url.hostname}${url.pathname}`,
@@ -608,15 +614,19 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
     const clean = (value?: string): string | undefined => value?.trim() || undefined;
     const email = cleanEmail(person.email)?.value ?? candidate.email;
     const phone = cleanPhone(person.phone) ?? candidate.phone;
+    const mergedTitle = choosePersonTitle(candidate.title, person.title);
+    const roleCls = classifyContactBuyingRole(mergedTitle);
     bump(page.kind === 'archive' ? 'social_archive_hits' : 'social_live_hits');
     return {
       ...candidate,
-      title: choosePersonTitle(candidate.title, person.title),
-      department: clean(person.department) ?? candidate.department,
-      seniority: clean(person.seniority) ?? candidate.seniority,
-      buyingRole: clean(person.buying_role) ?? candidate.buyingRole,
+      title: mergedTitle,
+      department: clean(person.department) ?? candidate.department ?? roleCls.department,
+      seniority: clean(person.seniority) ?? candidate.seniority ?? roleCls.seniority,
+      buyingRole: clean(person.buying_role) ?? candidate.buyingRole ?? roleCls.buyingRole,
       isTargetRole:
-        typeof person.is_target_role === 'boolean' ? person.is_target_role : candidate.isTargetRole,
+        typeof person.is_target_role === 'boolean'
+          ? person.is_target_role || roleCls.isTargetRole
+          : (candidate.isTargetRole ?? roleCls.isTargetRole),
       ...(email ? { email } : {}),
       ...(phone ? { phone } : {}),
       personalData: true,

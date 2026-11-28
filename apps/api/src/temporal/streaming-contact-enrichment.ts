@@ -51,7 +51,13 @@ export async function enrichMatchedStreamingCompany(
   const scope = { workspaceId, runId, companyId };
   const bypass = isLegacyExecutionBudgetBypass();
   const job = await prisma.withWorkspace(workspaceId, (tx) => tx.discoveryCompanyJob.findFirst({
-    where: { workspaceId, runId, canonicalCompanyId: companyId, verdictDeep: 'match', run: { status: 'RUNNING' } },
+    where: {
+      workspaceId,
+      runId,
+      canonicalCompanyId: companyId,
+      verdictDeep: 'match',
+      run: { status: { in: ['RUNNING', 'DONE', 'PARTIAL'] } },
+    },
     select: { contactEnrichmentStatus: true },
   }));
   if (!job || (!bypass && job.contactEnrichmentStatus !== null)) return;

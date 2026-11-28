@@ -48,6 +48,8 @@ describe('SharedPoolRecallService (Wave 2 L0 Shared-Pool Recall & Anti-Collision
         legalName: 'Alpha Solar GmbH',
         country: 'DE',
         tradeRole: 'distributor',
+        websiteSummary:
+          'Alpha Solar GmbH is a leading German solar photovoltaic wholesaler and inverter distributor supplying EPC installers across DACH.',
         partnerBrands: ['JinkoSolar', 'SMA'],
         certifications: ['VDE', 'ISO 9001'],
         productCategories: ['Solar Modules', 'Inverters'],
@@ -67,6 +69,8 @@ describe('SharedPoolRecallService (Wave 2 L0 Shared-Pool Recall & Anti-Collision
         legalName: 'Crowded Solar GmbH',
         country: 'DE',
         tradeRole: 'distributor',
+        websiteSummary:
+          'Alpha Solar GmbH is a leading German solar photovoltaic wholesaler and inverter distributor supplying EPC installers across DACH.',
         partnerBrands: ['JinkoSolar', 'SMA'],
         certifications: ['VDE', 'ISO 9001'],
         productCategories: ['Solar Modules', 'Inverters'],

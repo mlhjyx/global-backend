@@ -350,14 +350,66 @@ export function classifyBuyingCommitteeTrack(title?: string | null): TrackClassi
   return { track: 'other', priority: 9, label: '其他岗位' };
 }
 
+export type DeterministicContactDepartment =
+  | 'procurement'
+  | 'engineering'
+  | 'management'
+  | 'sales'
+  | 'operations'
+  | 'finance'
+  | 'other';
+
 export interface DeterministicBuyingRoleResult {
   readonly track: BuyingCommitteeTrack;
+  readonly department: DeterministicContactDepartment | undefined;
   readonly buyingRole: 'decision_maker' | 'technical_evaluator' | 'influencer' | undefined;
   readonly seniority: 'c_level' | 'vp' | 'director' | 'manager' | 'staff' | undefined;
   readonly isTargetRole: boolean;
 }
 
-/** 确定性多语种职位角色映射：将多语种头衔与法定公示职务映射到目标买家角色与职级。 */
+function inferOtherDepartment(text: string): DeterministicContactDepartment | undefined {
+  if (!text) return undefined;
+  if (/\b(?:sales|vertrieb\p{L}*|verkauf\p{L}*|commercial\p{L}*|vendite|ventas|ventes|business\s+development|key\s+account|account\s+manager|revenue|growth)\b/iu.test(text)) {
+    return 'sales';
+  }
+  if (/\b(?:operations|operazioni|operaciones|betrieb\p{L}*|logistics|logistik\p{L}*|supply\s+chain|warehouse|production|produktion\p{L}*|fertigung\p{L}*|manufacturing)\b/iu.test(text)) {
+    return 'operations';
+  }
+  if (/\b(?:finance|finanz\p{L}*|financial|cfo|accounting|controlling|treasury)\b/iu.test(text)) {
+    return 'finance';
+  }
+  if (/\b(?:engineer\p{L}*|ingenieur\p{L}*|ingegner\p{L}*|techni\p{L}*|architect|developer|r&d|research)\b/iu.test(text)) {
+    return 'engineering';
+  }
+  if (/\b(?:procur\p{L}*|purchas\p{L}*|sourcing|buyer|einkauf\p{L}*|beschaffung\p{L}*|acquisti|compras|achats|inkoop)\b/iu.test(text)) {
+    return 'procurement';
+  }
+  return undefined;
+}
+
+function inferGeneralSeniority(
+  text: string,
+): DeterministicBuyingRoleResult['seniority'] {
+  if (!text) return undefined;
+  if (/\b(?:ceo|cfo|cto|coo|cio|cmo|cpo|cro|chief|founder|co-?founder|owner|inhaber\p{L}*|gesellschafter\p{L}*|geschäftsführer\p{L}*|vorstand\p{L}*|managing\s+director|president)\b/iu.test(text)) {
+    return 'c_level';
+  }
+  if (/\b(?:vp|svp|evp|vice\s+president|prokurist\p{L}*)\b/iu.test(text)) {
+    return 'vp';
+  }
+  if (/\b(?:director|direttore|directeur|diretor|head\s+of|leiter\p{L}*|leitung|abteilungsleiter\p{L}*|bereichsleiter\p{L}*|responsabile|responsable)\b/iu.test(text)) {
+    return 'director';
+  }
+  if (/\b(?:manager\p{L}*|lead|team\s*lead|projektleiter\p{L}*|gerente|supervisor|koordinator\p{L}*|coordinator)\b/iu.test(text)) {
+    return 'manager';
+  }
+  if (/\b(?:specialist|spezialist\p{L}*|engineer\p{L}*|ingenieur\p{L}*|analyst|consultant|berater\p{L}*|assistant|assistent\p{L}*|referent\p{L}*|associate|buyer|einkäufer\p{L}*|sachbearbeiter\p{L}*)\b/iu.test(text)) {
+    return 'staff';
+  }
+  return undefined;
+}
+
+/** 确定性多语种职位角色映射：将多语种头衔与法定公示职务映射到目标买家角色、部门与职级。 */
 export function classifyContactBuyingRole(
   title?: string | null,
   options?: { statutoryExecutive?: boolean },
@@ -365,21 +417,26 @@ export function classifyContactBuyingRole(
   const cls = classifyBuyingCommitteeTrack(title);
   const text = (title ?? '').trim();
   if (cls.track === 'sourcing') {
-    const isExec = /\b(?:vp|vice\s+president|cpo|chief|director|leiter|leitung|directeur|direttore|diretor|head)\b/iu.test(text);
+    const isCLevel = /\b(?:cpo|chief\s+procurement)\b/iu.test(text);
+    const isVp = /\b(?:vp|vice\s+president)\b/iu.test(text);
+    const isDirector = /\b(?:director|leiter|leitung|directeur|direttore|diretor|head)\b/iu.test(text);
     return {
       track: 'sourcing',
+      department: 'procurement',
       buyingRole: 'decision_maker',
-      seniority: isExec ? 'director' : 'manager',
+      seniority: isCLevel ? 'c_level' : isVp ? 'vp' : isDirector ? 'director' : 'manager',
       isTargetRole: true,
     };
   }
   if (cls.track === 'technical') {
     const isCLevel = /\b(?:cto|chief\s+technology)\b/iu.test(text);
-    const isDirector = /\b(?:director|leiter|head|direttore|diretor|directeur|vp)\b/iu.test(text);
+    const isVp = /\b(?:vp|vice\s+president)\b/iu.test(text);
+    const isDirector = /\b(?:director|leiter|head|direttore|diretor|directeur)\b/iu.test(text);
     return {
       track: 'technical',
+      department: 'engineering',
       buyingRole: 'technical_evaluator',
-      seniority: isCLevel ? 'c_level' : isDirector ? 'director' : 'manager',
+      seniority: isCLevel ? 'c_level' : isVp ? 'vp' : isDirector ? 'director' : 'manager',
       isTargetRole: true,
     };
   }
@@ -387,23 +444,31 @@ export function classifyContactBuyingRole(
     const isVp = /\b(?:vice\s+president|vp|prokurist(?:in)?)\b/iu.test(text);
     return {
       track: 'executive',
+      department: 'management',
       buyingRole: 'decision_maker',
       seniority: isVp ? 'vp' : 'c_level',
       isTargetRole: true,
     };
   }
   if (cls.track === 'assistant') {
+    const isProcAssistant = /\b(?:einkauf\p{L}*|beschaffung\p{L}*|procur\p{L}*|purchas\p{L}*|sourcing|buyer)\b/iu.test(text);
     return {
       track: 'assistant',
+      department: isProcAssistant ? 'procurement' : 'management',
       buyingRole: 'influencer',
       seniority: 'staff',
       isTargetRole: true,
     };
   }
+  const department = inferOtherDepartment(text);
+  const seniority = inferGeneralSeniority(text);
   return {
     track: 'other',
-    buyingRole: undefined,
-    seniority: undefined,
+    department,
+    buyingRole: seniority === 'c_level' || seniority === 'vp' || seniority === 'director'
+      ? 'influencer'
+      : undefined,
+    seniority,
     isTargetRole: false,
   };
 }

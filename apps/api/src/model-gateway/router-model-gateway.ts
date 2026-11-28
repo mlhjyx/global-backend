@@ -143,6 +143,7 @@ import {
   assertTenantDailyCostAllowed,
   buildCachedStructuredOperationKey,
   executeWorkspaceBypassModelCall,
+  traceUsageFields,
   isWorkspaceModelBudgetBypass,
   recordCachedStructuredTrace,
   recordTenantDailyCostObserved,
@@ -934,8 +935,7 @@ export class RouterModelGateway extends ModelGateway {
                 ? err.name
                 : "model call failed",
         latencyMs: Date.now() - started,
-        inputTokens: failedUsage?.inputTokens,
-        outputTokens: failedUsage?.outputTokens,
+        ...traceUsageFields(failedUsage),
         correlationId: ctx.correlationId,
         runId: ctx.runId,
         modelPolicy: ctx.modelPolicy,
@@ -949,6 +949,7 @@ export class RouterModelGateway extends ModelGateway {
               ? "RESERVED_SETTLE_FAILED"
               : "SETTLED_NO_RESULT",
       });
+      recordTenantDailyCostObserved(this.dailyCostBreaker, ctx, { usage: failedUsage }, !controlDenial && definiteFailure === undefined);
       throw err;
     }
 
@@ -1765,12 +1766,12 @@ export class RouterModelGateway extends ModelGateway {
           status: "ERROR",
           errorMessage: this.safeProviderErrorCode(error),
           latencyMs: Date.now() - started,
-          inputTokens: providerError?.usage?.inputTokens,
-          outputTokens: providerError?.usage?.outputTokens,
+          ...traceUsageFields(providerError?.usage),
           correlationId: ctx.correlationId,
           runId: ctx.runId,
           modelPolicy: ctx.modelPolicy,
         });
+        recordTenantDailyCostObserved(this.dailyCostBreaker, ctx, providerError, !(error instanceof ExternalActionDeniedError));
         throw error;
       }
 
@@ -1835,9 +1836,7 @@ export class RouterModelGateway extends ModelGateway {
         model: result.model,
         status: "OK",
         latencyMs: Date.now() - started,
-        inputTokens: result.usage?.inputTokens,
-        outputTokens: result.usage?.outputTokens,
-        costUsd: result.usage?.costUsd,
+        ...traceUsageFields(result.usage),
         correlationId: ctx.correlationId,
         runId: ctx.runId,
         modelPolicy: ctx.modelPolicy,
