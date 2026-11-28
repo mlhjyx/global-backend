@@ -1,6 +1,7 @@
 import {
   bucketAndPrioritizeRoleEmails,
   computeFactVersionHash,
+  isWafOrStubWebsiteSummary,
   type EntityGraphFact,
   type EntitySignalsSummary,
   type FieldProvenanceEntry,
@@ -319,10 +320,18 @@ export function mergeEntityGraphFacts(
     'partnerBrands', existing, incoming, existing.partnerBrands, incoming.partnerBrands, 40,
     provenance, changedFields, preservedStrongerFields,
   );
-  const websiteSummary = mergeScalarField(
-    'websiteSummary', existing, incoming, existing.websiteSummary, incoming.websiteSummary, isNullish,
-    provenance, changedFields, preservedStrongerFields,
+  const rawMergedSummary = mergeScalarField(
+    'websiteSummary',
+    existing,
+    incoming,
+    existing.websiteSummary,
+    incoming.websiteSummary,
+    (v) => isNullish(v) || isWafOrStubWebsiteSummary(v),
+    provenance,
+    changedFields,
+    preservedStrongerFields,
   );
+  const websiteSummary = isWafOrStubWebsiteSummary(rawMergedSummary) ? null : rawMergedSummary;
   const productCategories = mergeListField(
     'productCategories', existing, incoming, existing.productCategories, incoming.productCategories, 12,
     provenance, changedFields, preservedStrongerFields,

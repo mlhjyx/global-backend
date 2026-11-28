@@ -141,24 +141,87 @@ export function companyNameTokens(company: { name: string }): { raw: string; fol
 
 export type CompanyMatchLevel = 'distinctive' | 'generic' | 'none';
 
+function tokenizeLower(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+}
+
+function textMatchesCompanyToken(
+  haystackLower: string,
+  haystackTokens: ReadonlySet<string>,
+  token: string,
+): boolean {
+  // Short tokens (<=4 chars like "ews", "abb", "sma") must match whole word boundaries so
+  // "ews" never matches "news"/"reviews"/"interviews". Longer tokens keep substring match
+  // for compound words (e.g. German "sonnenkraftwerk").
+  return token.length <= 4 ? haystackTokens.has(token) : haystackLower.includes(token);
+}
+
 /** 公司佐证强度：命中的是有区分度的公司名 token / 域名词根（distinctive），还是只有泛词（generic），还是没有（none）。 */
 export function companyMatchLevel(
   text: string,
   company: { name: string; domain?: string },
 ): CompanyMatchLevel {
   const haystack = text.toLowerCase();
+  const haystackTokens = new Set(tokenizeLower(haystack));
   let generic = false;
   for (const token of companyNameTokens(company)) {
-    if (!haystack.includes(token.raw)) continue;
+    if (!textMatchesCompanyToken(haystack, haystackTokens, token.raw)) continue;
     if (!GENERIC_NAME_TOKENS.has(token.folded)) return 'distinctive';
     generic = true;
   }
   const root = company.domain?.toLowerCase().split('.')[0];
-  if (root && root.length >= 3 && haystack.includes(root)) {
+  if (root && root.length >= 3 && textMatchesCompanyToken(haystack, haystackTokens, root)) {
     if (!GENERIC_NAME_TOKENS.has(foldRoleText(root))) return 'distinctive';
     generic = true;
   }
   return generic ? 'generic' : 'none';
+}
+
+/** Whether a company's non-legal, non-generic name tokens consist solely of short acronyms (<=4 chars, e.g. "EWS"). */
+export function isShortAcronymOnlyCompany(company: { name: string }): boolean {
+  const distinctive = companyNameTokens(company).filter(
+    (token) => !GENERIC_NAME_TOKENS.has(token.folded),
+  );
+  return distinctive.length > 0 && distinctive.every((token) => token.raw.length <= 4);
+}
+
+/**
+ * Corroborating anchor required for short-acronym companies (<=4 chars like "EWS GmbH & Co. KG" / photovoltaik.eu):
+ * - full domain mention (`photovoltaik.eu`), OR
+ * - multi-word company phrase (`bts engineering`), OR
+ * - acronym immediately adjacent to a legal form carried by the company (`EWS GmbH`, `EWS KG`), OR
+ * - longer distinctive domain root (>=5 chars, e.g. `photovoltaik`) present in profile text.
+ */
+export function hasShortAcronymCorroboration(
+  text: string,
+  company: { name: string; domain?: string },
+): boolean {
+  if (textMentionsDomain(text, company.domain) || textContainsCompanyPhrase(text, company)) {
+    return true;
+  }
+  const rawNameTokens = tokenizeLower(company.name);
+  const companyLegalForms = new Set(rawNameTokens.filter((t) => LEGAL_FORM_TOKENS.has(t)));
+  const acronyms = new Set(
+    companyNameTokens(company)
+      .filter((t) => !GENERIC_NAME_TOKENS.has(t.folded) && t.raw.length <= 4)
+      .map((t) => t.raw),
+  );
+  const textTokens = tokenizeLower(text);
+  if (companyLegalForms.size > 0 && acronyms.size > 0) {
+    for (let i = 0; i < textTokens.length - 1; i += 1) {
+      if (acronyms.has(textTokens[i]!) && companyLegalForms.has(textTokens[i + 1]!)) {
+        return true;
+      }
+    }
+  }
+  const root = company.domain?.toLowerCase().split('.')[0]?.replace(/[^a-z0-9]/gu, '');
+  if (root && root.length >= 5 && !GENERIC_NAME_TOKENS.has(foldRoleText(root))) {
+    if (text.toLowerCase().includes(root)) return true;
+  }
+  return false;
 }
 
 /** 任何公司名 token / 域名词根出现即算命中（L2 富化门：只为已过 L3 证据门的候选补数据）。 */

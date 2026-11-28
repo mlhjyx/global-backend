@@ -57,13 +57,15 @@ function requireStreamingAuthority(input: DiscoveryStreamingInput): ExecutionBud
   }
 }
 
-/** Deterministic Top-K selector: match before weak, higher fitScore first, stable by companyId; mismatch excluded. */
+/** Deterministic Top-K selector: match-only by default (optional weak for legacy replay), higher fitScore first, stable by companyId; mismatch excluded. */
 export function selectTopKStreamingCompanies(
   results: readonly StreamingL1CompanyResult[],
   cap: number,
+  options?: { readonly includeWeak?: boolean },
 ): StreamingL1CompanyResult[] {
+  const includeWeak = options?.includeWeak ?? false;
   return [...results]
-    .filter((item) => item.verdict === 'match' || item.verdict === 'weak')
+    .filter((item) => item.verdict === 'match' || (includeWeak && item.verdict === 'weak'))
     .sort((a, b) => {
       const rankA = a.verdict === 'match' ? 0 : 1;
       const rankB = b.verdict === 'match' ? 0 : 1;
@@ -402,7 +404,10 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
     l1Failed = l1Outcome.failed;
 
     // ── Stage L2: decoupled async child workflow (patched) or legacy inline L2 replay path ──
-    const topK = selectTopKStreamingCompanies(l1Results, topKCap);
+    const l2MatchOnly = patched('streaming-l2-match-only-v1');
+    const topK = selectTopKStreamingCompanies(l1Results, topKCap, {
+      includeWeak: !l2MatchOnly,
+    });
     l2Selected = topK.length;
     const l2Outcome = await runStreamingL2Stage({
       authority,

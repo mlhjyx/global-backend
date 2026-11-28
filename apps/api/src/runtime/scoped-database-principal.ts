@@ -46,6 +46,7 @@ interface DatabaseTarget {
   readonly hostname: string;
   readonly port: string;
   readonly database: string;
+  readonly pgbouncer: boolean;
 }
 
 function parseDatabaseTarget(rawUrl: string | undefined): DatabaseTarget | undefined {
@@ -65,6 +66,7 @@ function parseDatabaseTarget(rawUrl: string | undefined): DatabaseTarget | undef
       hostname: url.hostname.toLowerCase(),
       port: url.port || '5432',
       database,
+      pgbouncer: url.searchParams.get('pgbouncer')?.trim().toLowerCase() === 'true',
     };
   } catch {
     return undefined;
@@ -77,13 +79,13 @@ export function scopedDatabaseTargetsAppDatabase(
 ): boolean {
   const scoped = parseDatabaseTarget(scopedUrl);
   const app = parseDatabaseTarget(appUrl);
-  return Boolean(
-    scoped &&
-      app &&
-      scoped.hostname === app.hostname &&
-      scoped.port === app.port &&
-      scoped.database === app.database,
-  );
+  if (!scoped || !app || scoped.hostname !== app.hostname || scoped.database !== app.database) {
+    return false;
+  }
+  if (scoped.port === app.port) return true;
+  // Allow transaction-pooled APP_DATABASE_URL (e.g. PgBouncer :6432?pgbouncer=true)
+  // to coexist with direct PostgreSQL :5432 scoped roles on the same host & database.
+  return app.pgbouncer && !scoped.pgbouncer && app.port !== '5432' && scoped.port === '5432';
 }
 
 export function inspectScopedDatabaseUrl(

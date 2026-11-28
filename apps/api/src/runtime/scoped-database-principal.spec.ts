@@ -6,6 +6,7 @@ import {
   CUSTOMER_WORKER_OPS_DATABASE_ROLE,
   inspectScopedDatabaseUrl,
   OUTBOX_RELAY_DATABASE_ROLE,
+  scopedDatabaseTargetsAppDatabase,
   ScopedDatabasePrincipalError,
 } from './scoped-database-principal';
 
@@ -105,6 +106,58 @@ describe('scoped-database-principal', () => {
         ),
       ).rejects.toBeInstanceOf(ScopedDatabasePrincipalError);
     }
+  });
+
+  it('allows PgBouncer pooled APP_DATABASE_URL (:6432?pgbouncer=true) with direct :5432 scoped roles on same host/db while failing closed on mismatches', () => {
+    // Positive: same port (direct 5432 <-> 5432)
+    expect(
+      scopedDatabaseTargetsAppDatabase(
+        'postgresql://outbox_relay_worker_login:pw@postgres:5432/global_dev',
+        'postgresql://app_user:pw@postgres:5432/global_dev',
+      ),
+    ).toBe(true);
+    // Positive: PgBouncer transaction pooler (:6432?pgbouncer=true) + direct :5432 scoped role
+    expect(
+      scopedDatabaseTargetsAppDatabase(
+        'postgresql://outbox_relay_worker_login:pw@postgres:5432/global_dev',
+        'postgresql://app_user:pw@postgres:6432/global_dev?pgbouncer=true',
+      ),
+    ).toBe(true);
+    expect(
+      scopedDatabaseTargetsAppDatabase(
+        'postgresql://customer_worker_ops_login:pw@postgres/global_dev',
+        'postgresql://app_user:pw@postgres:6432/global_dev?pgbouncer=true&connection_limit=20',
+      ),
+    ).toBe(true);
+
+    // Negative: mismatched host
+    expect(
+      scopedDatabaseTargetsAppDatabase(
+        'postgresql://outbox_relay_worker_login:pw@other-host:5432/global_dev',
+        'postgresql://app_user:pw@postgres:6432/global_dev?pgbouncer=true',
+      ),
+    ).toBe(false);
+    // Negative: mismatched database
+    expect(
+      scopedDatabaseTargetsAppDatabase(
+        'postgresql://outbox_relay_worker_login:pw@postgres:5432/other_db',
+        'postgresql://app_user:pw@postgres:6432/global_dev?pgbouncer=true',
+      ),
+    ).toBe(false);
+    // Negative: unpooled arbitrary port mismatch (missing pgbouncer=true)
+    expect(
+      scopedDatabaseTargetsAppDatabase(
+        'postgresql://outbox_relay_worker_login:pw@postgres:5432/global_dev',
+        'postgresql://app_user:pw@postgres:6432/global_dev',
+      ),
+    ).toBe(false);
+    // Negative: scoped role on arbitrary non-5432 port mismatch
+    expect(
+      scopedDatabaseTargetsAppDatabase(
+        'postgresql://outbox_relay_worker_login:pw@postgres:5433/global_dev',
+        'postgresql://app_user:pw@postgres:6432/global_dev?pgbouncer=true',
+      ),
+    ).toBe(false);
   });
 
   it('forbids process.env.DATABASE_URL across runtime apps/api/src/', () => {

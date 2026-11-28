@@ -128,7 +128,7 @@ describe('AiTraceSink', () => {
     expect(usageLedgerCreate).toHaveBeenCalledWith({
       data: expect.objectContaining({
         quantity: 10,
-        costUsd: 0.01,
+        costUsd: 0.00001,
         meta: expect.objectContaining({ costSource: 'token_estimate', status: 'ERROR' }),
       }),
     });
@@ -177,9 +177,9 @@ describe('AiTraceSink', () => {
     });
     expect(usageLedgerCreate).toHaveBeenCalledWith({
       data: expect.objectContaining({
-        // The gateway reported no cost: the ledger carries the token-based
-        // upper-bound estimate annotated with its source (cost-dimension §4.0).
-        costUsd: 0.01,
+        // The gateway reported no cost: the ledger carries the microUSD token-based
+        // upper-bound estimate (eliminating the legacy $0.01 floor inflation).
+        costUsd: 0.00001,
         meta: {
           task: 'discovery.qualify_fit',
           model: 'deepseek-v4-flash',
@@ -301,7 +301,7 @@ describe('AiTraceSink', () => {
     });
     expect(usageLedgerCreate).toHaveBeenCalledWith({
       data: expect.objectContaining({
-        costUsd: 0.01,
+        costUsd: 0.00001,
         meta: {
           task: 'discovery.qualify_fit',
           model: 'deepseek-v4-pro',
@@ -418,7 +418,7 @@ describe('AiTraceSink', () => {
     });
     await vi.waitFor(() => expect(usageLedgerCreate).toHaveBeenCalledTimes(1));
     expect(aiTraceCreate).toHaveBeenLastCalledWith({
-      data: expect.objectContaining({ costUsd: 0.01 }),
+      data: expect.objectContaining({ costUsd: 0.00001 }),
     });
 
     sink.record({

@@ -1,3 +1,5 @@
+import { isWafOrStubWebsiteSummary } from './website-summary-hygiene';
+
 /**
  * ADR-003 Layer 1: Platform Shared Green Company Facts (zero PII, zero tenant data).
  *
@@ -535,7 +537,7 @@ function buildDerivedSummary(
   for (const raw of candidates) {
     const scrubbed = scrubFactualText(raw, MAX_WEBSITE_SUMMARY_CHARS);
     strippedPii += scrubbed.strippedPii;
-    if (!scrubbed.text) continue;
+    if (!scrubbed.text || isWafOrStubWebsiteSummary(scrubbed.text)) continue;
     const key = scrubbed.text.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
@@ -543,7 +545,8 @@ function buildDerivedSummary(
     if (parts.join(' · ').length >= MAX_WEBSITE_SUMMARY_CHARS) break;
   }
   if (parts.length === 0) return { summary: null, strippedPii };
-  return { summary: parts.join(' · ').slice(0, MAX_WEBSITE_SUMMARY_CHARS).trim(), strippedPii };
+  const combined = parts.join(' · ').slice(0, MAX_WEBSITE_SUMMARY_CHARS).trim();
+  return { summary: isWafOrStubWebsiteSummary(combined) ? null : combined, strippedPii };
 }
 
 function collectStrictRoleEmails(
@@ -657,7 +660,10 @@ export function sanitizeToGreenCompanyFact(
     strippedReasons.push(`stripped_personal_linkedin:${strippedPersonalCount}`);
   }
 
-  const legalScrubbed = scrubFactualText(input.legalName ?? input.title, 160);
+  const legalScrubbed = scrubFactualText(
+    input.legalName ?? (isWafOrStubWebsiteSummary(input.title) ? null : input.title),
+    160,
+  );
   const summaryResult = buildDerivedSummary(input);
   const categoriesResult = sanitizeProductCategories(input.productCategories);
   const textPii = legalScrubbed.strippedPii + summaryResult.strippedPii + categoriesResult.strippedPii;

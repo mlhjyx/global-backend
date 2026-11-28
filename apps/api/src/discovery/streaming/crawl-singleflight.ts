@@ -38,6 +38,7 @@ export interface SingleflightRedisLike {
   exists?(key: string): Promise<number>;
   eval?(script: string, numKeys: number, ...args: string[]): Promise<unknown>;
   del?(...keys: string[]): Promise<number>;
+  connect?(): Promise<void>;
   on?(event: 'error', listener: () => void): unknown;
   quit?(): Promise<unknown>;
   disconnect?(): void;
@@ -259,7 +260,7 @@ export function createCrawlSingleflightFromEnv(
 ): CrawlSingleflight {
   const redisUrl = parseOptionalRedisUrl(env);
   if (!redisUrl) return new CrawlSingleflight({ redis: null });
-  const client = redisFactory(redisUrl, {
+  const raw = redisFactory(redisUrl, {
     lazyConnect: true,
     maxRetriesPerRequest: 1,
     connectTimeout: REDIS_TIMEOUT_MS,
@@ -267,6 +268,26 @@ export function createCrawlSingleflightFromEnv(
     enableOfflineQueue: false,
     ...(redisUrl.startsWith('rediss:') ? { tls: { rejectUnauthorized: true } } : {}),
   });
-  client.on?.('error', () => {});
+  raw.on?.('error', () => {});
+  const initialConnect =
+    typeof raw.connect === 'function'
+      ? Promise.resolve(raw.connect()).catch(() => undefined)
+      : null;
+  const client: SingleflightRedisLike = initialConnect
+    ? {
+        get: async (key) => { await initialConnect; return raw.get(key); },
+        set: async (key, value, pxMode, ttlMs, nxMode) => {
+          await initialConnect;
+          return nxMode ? raw.set(key, value, pxMode, ttlMs, nxMode) : raw.set(key, value, pxMode, ttlMs);
+        },
+        exists: raw.exists ? async (key) => { await initialConnect; return raw.exists!(key); } : undefined,
+        eval: raw.eval ? async (script, numKeys, ...args) => { await initialConnect; return raw.eval!(script, numKeys, ...args); } : undefined,
+        del: raw.del ? async (...keys) => { await initialConnect; return raw.del!(...keys); } : undefined,
+        connect: () => raw.connect!(),
+        on: raw.on ? (event, listener) => raw.on!(event, listener) : undefined,
+        quit: raw.quit ? () => raw.quit!() : undefined,
+        disconnect: raw.disconnect ? () => raw.disconnect!() : undefined,
+      }
+    : raw;
   return new CrawlSingleflight({ redis: client });
 }

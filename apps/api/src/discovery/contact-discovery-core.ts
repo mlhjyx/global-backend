@@ -1,6 +1,7 @@
 import type { CanonicalCompany, Prisma } from '@prisma/client';
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { classifyContactBuyingRole } from '../enrichment/buying-committee';
 import { DiscoveryProviderRegistry } from './provider.registry';
 import { persistDiscoveredContacts } from './contact-persist';
 import { assertContactDiscoveryAdapterFanout, assertContactDiscoveryResultBound } from './email-guess-targets';
@@ -101,6 +102,31 @@ export async function assertContactDiscoveryCompanyProvenance(tx: Prisma.Transac
   }
 }
 
+function enrichDeterministicContactRoles(
+  contacts: readonly ProviderContactRecord[],
+): ProviderContactRecord[] {
+  return contacts.map((contact) => {
+    if (!contact.title?.trim()) return contact;
+    const needsRole =
+      !contact.seniority ||
+      !contact.department ||
+      !contact.buyingRole ||
+      contact.isTargetRole === undefined;
+    if (!needsRole) return contact;
+    const roleCls = classifyContactBuyingRole(contact.title);
+    return {
+      ...contact,
+      ...(contact.department ? {} : roleCls.department ? { department: roleCls.department } : {}),
+      ...(contact.seniority ? {} : roleCls.seniority ? { seniority: roleCls.seniority } : {}),
+      ...(contact.buyingRole ? {} : roleCls.buyingRole ? { buyingRole: roleCls.buyingRole } : {}),
+      isTargetRole:
+        contact.isTargetRole !== undefined
+          ? contact.isTargetRole || roleCls.isTargetRole
+          : roleCls.isTargetRole,
+    };
+  });
+}
+
 export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClient, input: {
   workspaceId: string;
   company: Pick<CanonicalCompany, 'id' | 'dedupeKey' | 'name' | 'domain' | 'country' | 'attributes'>;
@@ -117,7 +143,7 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
       dedupeKey: input.company.dedupeKey,
     },
     adapterKey: input.adapterKey,
-    contacts: input.contacts,
+    contacts: enrichDeterministicContactRoles(input.contacts),
     suppressedEmails: input.suppressedEmails,
     lawfulBasis: input.lawfulBasis,
   });

@@ -68,7 +68,13 @@ describe('流式匹配公司进入 F7', () => {
       workspaceId, runId, companyId, binding, enrichmentSlot: 0, providerConfig: configured,
     });
     expect(f.findFirst).toHaveBeenCalledWith(expect.objectContaining({
-      where: { workspaceId, runId, canonicalCompanyId: companyId, verdictDeep: 'match', run: { status: 'RUNNING' } },
+      where: {
+        workspaceId,
+        runId,
+        canonicalCompanyId: companyId,
+        verdictDeep: 'match',
+        run: { status: { in: ['RUNNING', 'DONE', 'PARTIAL'] } },
+      },
     }));
     expect(claim).toHaveBeenCalledWith(expect.anything(), { workspaceId, runId, companyId }, expect.any(Function));
     expect(f.status).toHaveBeenCalledWith({ workspaceId, accountKey: binding.accountKey });
@@ -110,5 +116,44 @@ describe('流式匹配公司进入 F7', () => {
       workspaceId, runId, companyId, binding, enrichmentSlot: 0, providerConfig: configured,
     });
     expect(f.executeRun).not.toHaveBeenCalled();
+  });
+
+  it('允许异步 L2 在父 run 已置 DONE 或 PARTIAL 后继续执行，同时仍拒绝 FAILED/CANCELLED', async () => {
+    vi.stubEnv('LEGACY_EXECUTION_BUDGET_MODE', 'bypass');
+    const makeStatusAwareFixture = (runStatus: string) => {
+      const findFirst = vi.fn(async (query: { where: { run: { status: { in: string[] } } } }) =>
+        query.where.run.status.in.includes(runStatus) ? { contactEnrichmentStatus: null } : null,
+      );
+      const executeRun = vi.fn(async () => ({
+        admission: 'ADMITTED', tier: 'B', attempted: 1, costMicrousd: 0, rateLimited: false, results: [],
+      }));
+      const status = vi.fn(async () => ({ remainingMicrousd: 50000n }));
+      return {
+        deps: {
+          prisma: {
+            withWorkspace: async (_ws: string, fn: (tx: unknown) => Promise<unknown>) =>
+              fn({ discoveryCompanyJob: { findFirst } }),
+          },
+          safety: { executeRun },
+          budgetStore: { status },
+        } as never,
+        executeRun,
+      };
+    };
+
+    for (const allowedStatus of ['RUNNING', 'DONE', 'PARTIAL']) {
+      const f = makeStatusAwareFixture(allowedStatus);
+      await enrichMatchedStreamingCompany(f.deps, {
+        workspaceId, runId, companyId, binding, enrichmentSlot: 0, providerConfig: configured,
+      });
+      expect(f.executeRun, allowedStatus).toHaveBeenCalledOnce();
+    }
+    for (const rejectedStatus of ['FAILED', 'CANCELLED']) {
+      const f = makeStatusAwareFixture(rejectedStatus);
+      await enrichMatchedStreamingCompany(f.deps, {
+        workspaceId, runId, companyId, binding, enrichmentSlot: 0, providerConfig: configured,
+      });
+      expect(f.executeRun, rejectedStatus).not.toHaveBeenCalled();
+    }
   });
 });

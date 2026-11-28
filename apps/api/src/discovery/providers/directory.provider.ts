@@ -44,6 +44,7 @@ import {
 import type { RuntimeTelemetry } from '../../model-runtime/types';
 import { artifactSubjectSkipReason } from '../../tools/artifact-subject-denial';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { ProviderOutputUnresolvedError } from '../../model-gateway/providers/provider-output-error';
 import { MODEL_CALL_FAILED, tallyModelExtractions } from '../discovery-model-extractions';
 import { settledModelFailureReason } from '../settled-model-failure';
 import {
@@ -521,22 +522,32 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       return Object.freeze({ data: result.data, collector });
     } catch (err) {
       const settledReason = settledModelFailureReason(err);
+      const directoryPageUnresolvedReason =
+        err instanceof ProviderOutputUnresolvedError &&
+        Object.getPrototypeOf(err) === ProviderOutputUnresolvedError.prototype &&
+        (err.cause === undefined || !isExecutionControlError(err.cause))
+          ? err.reasonCode
+          : undefined;
       if (
         collector.isForwardingFailure(err) ||
         isDiscoveryCompanyLineageInvalid(err) ||
-        (settledReason === undefined && isExecutionControlError(err))
+        (settledReason === undefined &&
+          directoryPageUnresolvedReason === undefined &&
+          isExecutionControlError(err))
       ) {
         throw err;
       }
       // The gateway settled the call without a durable result (an unusable answer or a cut
       // stream): the listing is skipped, the query keeps its lineage, and the run counts the
-      // skip. Any other failure leaves the outcome unknown and voids the lineage.
+      // skip. Any other failure (including a per-page unresolved repair timeout) skips that
+      // listing cleanly without aborting other pages, and leaves lineage unattested.
       if (settledReason !== undefined) collector.markInvocationFailed();
       this.log(`extract failed ${url}: ${String(err).slice(0, 80)}`);
       return Object.freeze({
         data: null,
         collector,
-        failureReason: settledReason ?? MODEL_CALL_FAILED,
+        failureReason:
+          settledReason ?? directoryPageUnresolvedReason ?? MODEL_CALL_FAILED,
       });
     }
   }

@@ -52,6 +52,62 @@ function fields(value: unknown): Fields {
   return out;
 }
 
+const NATIVE_DOM_EXCEPTION_PROTOTYPE: object | null = (() => {
+  const ctor = (globalThis as { DOMException?: unknown }).DOMException;
+  return typeof ctor === "function" &&
+    typeof ctor.prototype === "object" &&
+    ctor.prototype !== null
+    ? ctor.prototype
+    : null;
+})();
+const NATIVE_DOM_EXCEPTION_GETTERS = Object.freeze({
+  name: NATIVE_DOM_EXCEPTION_PROTOTYPE
+    ? Object.getOwnPropertyDescriptor(NATIVE_DOM_EXCEPTION_PROTOTYPE, "name")
+        ?.get
+    : undefined,
+  message: NATIVE_DOM_EXCEPTION_PROTOTYPE
+    ? Object.getOwnPropertyDescriptor(NATIVE_DOM_EXCEPTION_PROTOTYPE, "message")
+        ?.get
+    : undefined,
+  code: NATIVE_DOM_EXCEPTION_PROTOTYPE
+    ? Object.getOwnPropertyDescriptor(NATIVE_DOM_EXCEPTION_PROTOTYPE, "code")
+        ?.get
+    : undefined,
+});
+
+function isNativeDomException(value: object): boolean {
+  return (
+    NATIVE_DOM_EXCEPTION_PROTOTYPE !== null &&
+    Object.getPrototypeOf(value) === NATIVE_DOM_EXCEPTION_PROTOTYPE
+  );
+}
+
+function readNativeDomExceptionField(
+  value: object,
+  key: "name" | "message",
+): unknown {
+  const getter = NATIVE_DOM_EXCEPTION_GETTERS[key];
+  const codeGetter = NATIVE_DOM_EXCEPTION_GETTERS.code;
+  if (
+    !NATIVE_DOM_EXCEPTION_PROTOTYPE ||
+    !getter ||
+    !codeGetter ||
+    Object.getPrototypeOf(value) !== NATIVE_DOM_EXCEPTION_PROTOTYPE
+  ) {
+    throw new Error(CONTROL);
+  }
+  const currentDesc = Object.getOwnPropertyDescriptor(
+    NATIVE_DOM_EXCEPTION_PROTOTYPE,
+    key,
+  );
+  if (!currentDesc || currentDesc.get !== getter || currentDesc.set !== undefined) {
+    throw new Error(CONTROL);
+  }
+  // Enforces V8's DOMException internal-slot brand check against forged prototypes.
+  codeGetter.call(value);
+  return getter.call(value);
+}
+
 function inheritedData(value: object, key: PropertyKey): unknown {
   let current: object | null = value;
   const seen = new Set<object>();
@@ -60,7 +116,16 @@ function inheritedData(value: object, key: PropertyKey): unknown {
     seen.add(current);
     const descriptor = Object.getOwnPropertyDescriptor(current, key);
     if (descriptor) {
-      if (!("value" in descriptor)) throw new Error(CONTROL);
+      if (!("value" in descriptor)) {
+        if (
+          i === 1 &&
+          current === NATIVE_DOM_EXCEPTION_PROTOTYPE &&
+          (key === "name" || key === "message")
+        ) {
+          return readNativeDomExceptionField(value, key);
+        }
+        throw new Error(CONTROL);
+      }
       return descriptor.value;
     }
     current = Object.getPrototypeOf(current);
@@ -283,6 +348,13 @@ function enumValue<T extends string>(
   return value as T;
 }
 
+function resolveErrorMessageField(value: object, input: Fields): unknown {
+  if (input.message !== undefined) return input.message;
+  return isNativeDomException(value)
+    ? inheritedData(value, "message")
+    : undefined;
+}
+
 function cleanError(
   value: unknown,
   seen = new Set<object>(),
@@ -306,7 +378,7 @@ function cleanError(
     {
       code: input.code,
       type: input.type,
-      message: input.message,
+      message: resolveErrorMessageField(value, input),
       name: inheritedData(value, "name"),
     },
     isExecutionControlError(value),

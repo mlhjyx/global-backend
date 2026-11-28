@@ -1,5 +1,7 @@
 import {
   classifyFreshnessTier,
+  isFactCompleteForSkipCrawl,
+  productTagOverlapRatio,
   projectEntityGraphToObjectiveProfile,
   type DomainCooldownService,
   type DomainCooldownStatus,
@@ -122,7 +124,7 @@ function computeStructuredRelevance(fact: EntityGraphFact, query: SharedPoolReca
   let bonus = trustTierBonus(fact.sourceTrustTier);
   bonus += overlapRatio(fact.partnerBrands, query.partnerBrands) * 0.14;
   bonus += overlapRatio(fact.certifications, query.certifications) * 0.12;
-  bonus += overlapRatio([...fact.productCategories, ...fact.techSpecTags], query.productTags) * 0.12;
+  bonus += productTagOverlapRatio([...fact.productCategories, ...fact.techSpecTags], query.productTags) * 0.12;
   bonus += overlapRatio(fact.applicationSegments, query.applicationSegments) * 0.08;
   if (query.tradeRoles && query.tradeRoles.length > 0 && query.tradeRoles.includes(fact.tradeRole)) {
     bonus += 0.08;
@@ -183,11 +185,16 @@ export function rankSharedPoolCandidates(input: {
       retryAfterDays: cooldown.retryAfterDays,
     });
 
+    const skipCrawl = isFactCompleteForSkipCrawl({
+      freshnessTier,
+      websiteSummary: fact.websiteSummary,
+      tradeRole: fact.tradeRole,
+    });
     ranked.push({
       profile,
       freshnessTier,
-      skipCrawl: freshnessTier === 'hot',
-      needsAsyncRefresh: freshnessTier !== 'hot',
+      skipCrawl,
+      needsAsyncRefresh: !skipCrawl,
       similarityScore: similarityScore !== null ? round4(similarityScore) : null,
       relevanceScore,
       fairnessRankScore,

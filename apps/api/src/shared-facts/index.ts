@@ -37,7 +37,10 @@ export {
   entityGraphFactToGreenCompanyFact,
   HOT_FRESHNESS_MAX_DAYS,
   isBlockedNonCompanyDomain,
+  isFactCompleteForSkipCrawl,
   isParkedOrErrorPage,
+  isWafOrStubWebsiteSummary,
+  MIN_SKIP_CRAWL_SUMMARY_CHARS,
   NON_COMPANY_DOMAIN_BLOCKLIST,
   OPERATING_STATUSES,
   PREFERRED_FETCH_STRATEGIES,
@@ -70,10 +73,19 @@ export {
   type RevenueBand,
   type RoleEmailBuckets,
   type SanctionsCacheStatus,
+  type SkipCrawlCompletenessInput,
   type SourceTrustTier,
   type SupplyChainSignals,
   type TradeFairAppearance,
 } from './entity-graph-model';
+
+export {
+  buildEntityGraphEmbeddingText,
+  buildProductTagLikePatterns,
+  extractRecallProductTokens,
+  HYBRID_VECTOR_SIMILARITY_THRESHOLD,
+  productTagOverlapRatio,
+} from './entity-graph-recall-matching';
 
 export {
   applyHealthSuppressionSignal,

@@ -42,6 +42,10 @@ export interface ContactPage {
   text: string;
   /** 页面类型标签，进 prompt 首行（例如「企业页面文本」「社媒公开个人页文本」）。 */
   label: string;
+  /** 目标公司名称（用于排除第三方客户证言/案例访谈人物）。 */
+  companyName?: string;
+  /** 目标公司域名（用于排除第三方客户证言/案例访谈人物）。 */
+  companyDomain?: string;
 }
 
 export interface ContactSellerContext {
@@ -105,11 +109,19 @@ export async function extractPeopleFromPage(
   sellerContext?: ContactSellerContext,
   telemetry?: RuntimeTelemetry,
 ): Promise<ExtractedPerson[]> {
+  const targetCompanyLine =
+    page.companyName || page.companyDomain
+      ? `目标公司（仅抽取明确隶属于该公司的成员，严禁抽取第三方客户证言/案例/合作伙伴公司的发言人）：${JSON.stringify({
+          ...(page.companyName ? { name: page.companyName } : {}),
+          ...(page.companyDomain ? { domain: page.companyDomain } : {}),
+        })}\n`
+      : '';
   const result = await executeStructuredTaskWithRuntime<ExtractedPeople>(
     gateway,
     {
       task: contract?.id ?? 'contact.find_decision_makers',
       prompt:
+        `${targetCompanyLine}` +
         `卖方/ICP 上下文（用于判断谁是目标买家角色；禁止照抄进字段）：${JSON.stringify(
           sellerContext ?? {},
         ).slice(0, 600)}\n\n` +

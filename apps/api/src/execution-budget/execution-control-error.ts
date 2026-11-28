@@ -115,6 +115,48 @@ function safeFailureFamily(keys: readonly string[]): SafeFailureFamily | null {
     : null;
 }
 
+const NATIVE_DOM_EXCEPTION_PROTOTYPE: object | null = (() => {
+  const ctor = (globalThis as { DOMException?: unknown }).DOMException;
+  return typeof ctor === 'function' &&
+    typeof ctor.prototype === 'object' &&
+    ctor.prototype !== null
+    ? ctor.prototype
+    : null;
+})();
+const NATIVE_DOM_EXCEPTION_GETTERS = Object.freeze({
+  name: NATIVE_DOM_EXCEPTION_PROTOTYPE
+    ? Object.getOwnPropertyDescriptor(NATIVE_DOM_EXCEPTION_PROTOTYPE, 'name')?.get
+    : undefined,
+  message: NATIVE_DOM_EXCEPTION_PROTOTYPE
+    ? Object.getOwnPropertyDescriptor(NATIVE_DOM_EXCEPTION_PROTOTYPE, 'message')?.get
+    : undefined,
+  code: NATIVE_DOM_EXCEPTION_PROTOTYPE
+    ? Object.getOwnPropertyDescriptor(NATIVE_DOM_EXCEPTION_PROTOTYPE, 'code')?.get
+    : undefined,
+});
+
+function isNativeDomExceptionInstance(value: object): boolean {
+  if (!NATIVE_DOM_EXCEPTION_PROTOTYPE) return false;
+  try {
+    return Object.getPrototypeOf(value) === NATIVE_DOM_EXCEPTION_PROTOTYPE;
+  } catch {
+    return false;
+  }
+}
+
+function isTrustedNativeDomGetter(
+  descriptor: PropertyDescriptor | undefined,
+  expected: (() => unknown) | undefined,
+): boolean {
+  return Boolean(
+    descriptor &&
+      expected &&
+      typeof descriptor.get === 'function' &&
+      descriptor.get === expected &&
+      descriptor.set === undefined,
+  );
+}
+
 function safeFailurePrototypeChain(value: object): boolean {
   const visited = new Set<object>();
   let prototype: object | null;
@@ -128,12 +170,32 @@ function safeFailurePrototypeChain(value: object): boolean {
     visited.add(prototype);
     try {
       const descriptors = Object.getOwnPropertyDescriptors(prototype);
+      const isDirectNativeDomProto =
+        depth === 0 &&
+        NATIVE_DOM_EXCEPTION_PROTOTYPE !== null &&
+        prototype === NATIVE_DOM_EXCEPTION_PROTOTYPE;
       for (const key of ['cause', 'code', 'type'] as const) {
-        if (descriptors[key]) return false;
+        if (!descriptors[key]) continue;
+        if (
+          isDirectNativeDomProto &&
+          key === 'code' &&
+          isTrustedNativeDomGetter(descriptors[key], NATIVE_DOM_EXCEPTION_GETTERS.code)
+        ) {
+          continue;
+        }
+        return false;
       }
       for (const key of ['message', 'name', 'stack'] as const) {
         const descriptor = descriptors[key];
-        if (descriptor && !('value' in descriptor)) return false;
+        if (!descriptor || 'value' in descriptor) continue;
+        if (
+          isDirectNativeDomProto &&
+          (key === 'message' || key === 'name') &&
+          isTrustedNativeDomGetter(descriptor, NATIVE_DOM_EXCEPTION_GETTERS[key])
+        ) {
+          continue;
+        }
+        return false;
       }
       prototype = Object.getPrototypeOf(prototype) as object | null;
     } catch {
@@ -148,6 +210,7 @@ function safeFailureSnapshot(value: object): SafeFailureSnapshot | null {
     if (!safeFailurePrototypeChain(value)) {
       return null;
     }
+    const nativeDomException = isNativeDomExceptionInstance(value);
     const descriptors = Object.getOwnPropertyDescriptors(value);
     const ownKeys = Reflect.ownKeys(descriptors);
     if (ownKeys.some((key) => typeof key !== 'string')) return null;
@@ -159,16 +222,42 @@ function safeFailureSnapshot(value: object): SafeFailureSnapshot | null {
         ([key, descriptor]) =>
           !('value' in descriptor) &&
           !(
-            // V8 exposes a lazy own `stack` accessor on ordinary Error values.
-            // It is ignored, never invoked or copied, and is admitted only
-            // beside an own data `message`; all classified fields remain data.
+            // V8 exposes a lazy own `stack` accessor on ordinary Error values
+            // (and native DOMException instances, whose `message` lives on the
+            // native prototype getter). It is ignored, never invoked or copied.
             key === 'stack' &&
-            descriptors.message &&
-            'value' in descriptors.message
+            ((descriptors.message && 'value' in descriptors.message) ||
+              nativeDomException)
           ),
       )
     ) {
       return null;
+    }
+    let resolvedName: unknown = descriptors.name?.value;
+    let resolvedMessage: unknown = descriptors.message?.value;
+    if (nativeDomException) {
+      if (
+        !NATIVE_DOM_EXCEPTION_GETTERS.name ||
+        !NATIVE_DOM_EXCEPTION_GETTERS.message ||
+        !NATIVE_DOM_EXCEPTION_GETTERS.code
+      ) {
+        return null;
+      }
+      // Always run V8's internal-slot brand check against forged prototypes.
+      NATIVE_DOM_EXCEPTION_GETTERS.code.call(value);
+      if (!descriptors.name) {
+        resolvedName = NATIVE_DOM_EXCEPTION_GETTERS.name.call(value);
+      }
+      if (!descriptors.message) {
+        resolvedMessage = NATIVE_DOM_EXCEPTION_GETTERS.message.call(value);
+      }
+      if (
+        typeof resolvedName !== 'string' ||
+        resolvedName.length > MAX_CONTROL_TOKEN_LENGTH ||
+        typeof resolvedMessage !== 'string'
+      ) {
+        return null;
+      }
     }
     const tokenValues =
       family === 'PLAIN'
@@ -191,8 +280,8 @@ function safeFailureSnapshot(value: object): SafeFailureSnapshot | null {
       family,
       code: descriptors.code?.value,
       type: descriptors.type?.value,
-      name: descriptors.name?.value,
-      message: descriptors.message?.value,
+      name: resolvedName,
+      message: resolvedMessage,
       cause: descriptors.cause?.value,
     });
   } catch {

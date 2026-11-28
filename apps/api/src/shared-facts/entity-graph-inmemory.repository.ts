@@ -3,6 +3,10 @@ import {
   classifyFreshnessTier,
   type EntityGraphFact,
 } from './entity-graph-model';
+import {
+  extractRecallProductTokens,
+  HYBRID_VECTOR_SIMILARITY_THRESHOLD,
+} from './entity-graph-recall-matching';
 import type {
   EntityGraphGetOptions,
   EntityGraphRecallFilter,
@@ -49,7 +53,45 @@ function matchesFreshnessAndGovernance(
   return true;
 }
 
-function matchesTaxonomyFilters(fact: EntityGraphFact, filter: EntityGraphRecallFilter): boolean {
+function searchableFactBlob(fact: EntityGraphFact): string {
+  return [
+    fact.domain,
+    fact.legalName ?? '',
+    ...fact.legalAliases,
+    ...fact.partnerBrands,
+    ...fact.productCategories,
+    ...fact.techSpecTags,
+    ...fact.applicationSegments,
+    ...fact.certifications,
+    fact.websiteSummary ?? '',
+  ]
+    .join(' ')
+    .toLowerCase();
+}
+
+function matchesProductTagsHybrid(
+  fact: EntityGraphFact,
+  productTags: readonly string[] | undefined,
+  similarityScore: number | null,
+): boolean {
+  const tokens = extractRecallProductTokens(productTags);
+  if (tokens.length === 0) return true;
+  if (similarityScore !== null && similarityScore >= HYBRID_VECTOR_SIMILARITY_THRESHOLD) {
+    return true;
+  }
+  const tagText = [...fact.productCategories, ...fact.techSpecTags].map((s) => s.toLowerCase());
+  if (tokens.some((token) => tagText.some((tag) => tag.includes(token)))) {
+    return true;
+  }
+  const blob = searchableFactBlob(fact);
+  return tokens.some((token) => blob.includes(token));
+}
+
+function matchesTaxonomyFilters(
+  fact: EntityGraphFact,
+  filter: EntityGraphRecallFilter,
+  similarityScore: number | null,
+): boolean {
   if (filter.countries && filter.countries.length > 0) {
     const set = new Set(filter.countries.map((c) => c.trim().toUpperCase()));
     if (!fact.country || !set.has(fact.country.toUpperCase())) return false;
@@ -60,32 +102,26 @@ function matchesTaxonomyFilters(fact: EntityGraphFact, filter: EntityGraphRecall
   if (filter.excludedTradeRoles && filter.excludedTradeRoles.includes(fact.tradeRole)) return false;
   if (!listMatchesAny(fact.partnerBrands, filter.partnerBrands)) return false;
   if (!listMatchesAny(fact.certifications, filter.certifications)) return false;
-  if (!listMatchesAny([...fact.productCategories, ...fact.techSpecTags], filter.productTags)) return false;
+  if (!matchesProductTagsHybrid(fact, filter.productTags, similarityScore)) return false;
   if (!listMatchesAny(fact.applicationSegments, filter.applicationSegments)) return false;
   return true;
 }
 
 function matchesKeywords(fact: EntityGraphFact, keywords: readonly string[] | undefined): boolean {
   if (!keywords || keywords.length === 0) return true;
-  const blob = [
-    fact.domain,
-    fact.legalName ?? '',
-    ...fact.legalAliases,
-    ...fact.partnerBrands,
-    ...fact.productCategories,
-    ...fact.techSpecTags,
-    ...fact.certifications,
-    fact.websiteSummary ?? '',
-  ]
-    .join(' ')
-    .toLowerCase();
+  const blob = searchableFactBlob(fact);
   return keywords.some((kw) => kw.trim().length > 0 && blob.includes(kw.trim().toLowerCase()));
 }
 
-function factMatchesRecallFilter(fact: EntityGraphFact, filter: EntityGraphRecallFilter, nowMs: number): boolean {
+function factMatchesRecallFilter(
+  fact: EntityGraphFact,
+  filter: EntityGraphRecallFilter,
+  nowMs: number,
+  similarityScore: number | null,
+): boolean {
   return (
     matchesFreshnessAndGovernance(fact, filter, nowMs) &&
-    matchesTaxonomyFilters(fact, filter) &&
+    matchesTaxonomyFilters(fact, filter, similarityScore) &&
     matchesKeywords(fact, filter.keywords)
   );
 }
@@ -165,8 +201,8 @@ export class InMemoryEntityGraphRepository implements EntityGraphRepository {
     const queryVec = filter.queryEmbedding ?? null;
     const matched: EntityGraphRecallRow[] = [];
     for (const fact of this.entries.values()) {
-      if (!factMatchesRecallFilter(fact, filter, nowMs)) continue;
       const similarityScore = queryVec && fact.embedding ? cosineSimilarity(queryVec, fact.embedding) : null;
+      if (!factMatchesRecallFilter(fact, filter, nowMs, similarityScore)) continue;
       matched.push({ fact, similarityScore });
     }
     return matched

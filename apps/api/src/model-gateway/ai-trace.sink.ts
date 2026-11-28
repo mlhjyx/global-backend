@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import type { ModelExecutionTrace } from '@global/contracts';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { centsFromTokens } from './model-token-cost';
+import { microusdFromTokens } from './model-token-cost';
 
 export interface TraceEntry {
   workspaceId: string;
@@ -79,12 +79,15 @@ function settledCost(
   // and DO carry tokens — their estimate must reach the ledger, or failed-call
   // spend stays invisible to the workspace cap.
   if (entry.budgetDisposition?.startsWith('RELEASED')) return { costUsd: null };
-  const cents = centsFromTokens({
+  const microusd = microusdFromTokens({
     inputTokens: entry.inputTokens ?? 0,
     outputTokens: entry.outputTokens ?? 0,
+    ...(entry.cachedInputTokens !== undefined
+      ? { cachedInputTokens: entry.cachedInputTokens }
+      : {}),
   });
-  if (cents === null) return { costUsd: null };
-  return { costUsd: cents / 100, costSource: 'token_estimate' };
+  if (microusd === null) return { costUsd: null };
+  return { costUsd: microusd / 1_000_000, costSource: 'token_estimate' };
 }
 
 /** D14 model-identity markers for ai_trace.meta and usage_ledger.meta. */

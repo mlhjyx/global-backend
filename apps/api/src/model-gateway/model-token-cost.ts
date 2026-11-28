@@ -22,11 +22,23 @@ function centsPerMtok(): number {
 export function microusdFromTokens(usage?: {
   inputTokens?: number;
   outputTokens?: number;
+  cachedInputTokens?: number;
 }): number | null {
-  const tokens = (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0);
-  if (tokens <= 0) return null;
+  const inputTokens = Math.max(0, usage?.inputTokens ?? 0);
+  const outputTokens = Math.max(0, usage?.outputTokens ?? 0);
+  const rawTokens = inputTokens + outputTokens;
+  if (rawTokens <= 0) return null;
+  const cached = Math.max(
+    0,
+    Math.min(inputTokens, usage?.cachedInputTokens ?? 0),
+  );
+  // Prompt-cached input tokens are billed at <= 25% of uncached input tokens on
+  // Flash/Frontier providers; applying 0.25x keeps this a safe upper bound while
+  // accurately reflecting Prompt Cache savings when cachedInputTokens is reported.
+  const effectiveTokens =
+    cached > 0 ? inputTokens - cached + Math.ceil(cached * 0.25) + outputTokens : rawTokens;
   const microusdPerMtok = centsPerMtok() * MICROUSD_PER_CENT;
-  return Math.max(1, Math.ceil((tokens * microusdPerMtok) / 1_000_000));
+  return Math.max(1, Math.ceil((effectiveTokens * microusdPerMtok) / 1_000_000));
 }
 
 /**

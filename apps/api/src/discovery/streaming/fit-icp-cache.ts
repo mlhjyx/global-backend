@@ -35,6 +35,7 @@ export interface CachedFitEntry {
 export interface FitIcpCacheRedisLike {
   get(key: string): Promise<string | null>;
   set(key: string, value: string, pxMode: 'PX', ttlMs: number): Promise<unknown>;
+  connect?(): Promise<void>;
   on?(event: 'error', listener: () => void): unknown;
   quit?(): Promise<unknown>;
   disconnect?(): void;
@@ -249,7 +250,7 @@ export function createFitIcpCacheFromEnv(
   if (!redisUrl) {
     return new FitIcpCache(local, { ttlMs });
   }
-  const client = redisFactory(redisUrl, {
+  const raw = redisFactory(redisUrl, {
     lazyConnect: true,
     maxRetriesPerRequest: 1,
     connectTimeout: DEFAULT_REDIS_TIMEOUT_MS,
@@ -257,6 +258,20 @@ export function createFitIcpCacheFromEnv(
     enableOfflineQueue: false,
     ...(redisUrl.startsWith('rediss:') ? { tls: { rejectUnauthorized: true } } : {}),
   });
-  client.on?.('error', () => {});
+  raw.on?.('error', () => {});
+  const initialConnect =
+    typeof raw.connect === 'function'
+      ? Promise.resolve(raw.connect()).catch(() => undefined)
+      : null;
+  const client: FitIcpCacheRedisLike = initialConnect
+    ? {
+        get: async (key) => { await initialConnect; return raw.get(key); },
+        set: async (key, value, pxMode, ttlMs) => { await initialConnect; return raw.set(key, value, pxMode, ttlMs); },
+        connect: () => raw.connect!(),
+        on: raw.on ? (event, listener) => raw.on!(event, listener) : undefined,
+        quit: raw.quit ? () => raw.quit!() : undefined,
+        disconnect: raw.disconnect ? () => raw.disconnect!() : undefined,
+      }
+    : raw;
   return new FitIcpCache(new RedisFitIcpCacheBackend(client), { ttlMs, fallback: local });
 }

@@ -50,8 +50,10 @@ import {
   type SupplyChainSignals,
   type TradeFairAppearance,
 } from './entity-graph-types';
+import { isWafOrStubWebsiteSummary } from './website-summary-hygiene';
 
 export * from './entity-graph-types';
+export * from './website-summary-hygiene';
 
 const EMAIL_TOKEN_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu;
 const EMAIL_TOKEN_TEST_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/u;
@@ -295,15 +297,16 @@ function buildDerivedSummary(input: EntityGraphSanitizeInput): { summary: string
   for (const raw of [input.summary, input.websiteSummary, input.metaDescription, ...snippets, input.title]) {
     const scrubbed = scrubText(raw, MAX_WEBSITE_SUMMARY_CHARS);
     strippedPii += scrubbed.strippedPii;
-    if (!scrubbed.text) continue;
+    if (!scrubbed.text || isWafOrStubWebsiteSummary(scrubbed.text)) continue;
     const key = scrubbed.text.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
     parts.push(scrubbed.text);
     if (parts.join(' · ').length >= MAX_WEBSITE_SUMMARY_CHARS) break;
   }
+  const combined = parts.length > 0 ? parts.join(' · ').slice(0, MAX_WEBSITE_SUMMARY_CHARS).trim() : null;
   return {
-    summary: parts.length > 0 ? parts.join(' · ').slice(0, MAX_WEBSITE_SUMMARY_CHARS).trim() : null,
+    summary: combined && !isWafOrStubWebsiteSummary(combined) ? combined : null,
     strippedPii,
   };
 }
@@ -435,7 +438,8 @@ function parseOptionalBoundedInt(val: number | null | undefined, min: number, ma
 }
 
 function sanitizeTextFields(input: EntityGraphSanitizeInput) {
-  const legal = scrubText(input.legalName ?? input.title, 160);
+  const legalSource = input.legalName ?? (isWafOrStubWebsiteSummary(input.title) ? null : input.title);
+  const legal = scrubText(legalSource, 160);
   const summary = buildDerivedSummary(input);
   const aliases = sanitizeStringList(input.legalAliases, 12, 120);
   const locations = sanitizeStringList(input.locations, 20, 100);

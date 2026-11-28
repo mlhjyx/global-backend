@@ -134,6 +134,7 @@ export interface TenantHardCostRedisLike {
   mget(...keys: string[]): Promise<Array<string | null>>;
   incrby(key: string, increment: number): Promise<number>;
   expire(key: string, seconds: number): Promise<number>;
+  connect?(): Promise<void>;
   on?(event: 'error', listener: () => void): unknown;
   quit?(): Promise<unknown>;
   disconnect?(): void;
@@ -465,7 +466,7 @@ export function createTenantHardCostBreakerFromEnv(
     });
   }
   const makeRedis = options.redisFactory ?? ((url, opts) => new Redis(url, opts));
-  const client = makeRedis(redisUrl, {
+  const raw = makeRedis(redisUrl, {
     lazyConnect: true,
     maxRetriesPerRequest: 1,
     connectTimeout: REDIS_TIMEOUT_MS,
@@ -473,7 +474,22 @@ export function createTenantHardCostBreakerFromEnv(
     enableOfflineQueue: false,
     ...(redisUrl.startsWith('rediss:') ? { tls: { rejectUnauthorized: true } } : {}),
   });
-  client.on?.('error', () => {});
+  raw.on?.('error', () => {});
+  const initialConnect =
+    typeof raw.connect === 'function'
+      ? Promise.resolve(raw.connect()).catch(() => undefined)
+      : null;
+  const client: TenantHardCostRedisLike = initialConnect
+    ? {
+        mget: async (...keys) => { await initialConnect; return raw.mget(...keys); },
+        incrby: async (key, increment) => { await initialConnect; return raw.incrby(key, increment); },
+        expire: async (key, seconds) => { await initialConnect; return raw.expire(key, seconds); },
+        connect: () => raw.connect!(),
+        on: raw.on ? (event, listener) => raw.on!(event, listener) : undefined,
+        quit: raw.quit ? () => raw.quit!() : undefined,
+        disconnect: raw.disconnect ? () => raw.disconnect!() : undefined,
+      }
+    : raw;
   return new TenantHardCostBreaker({
     config,
     store: new RedisTenantCostCounterStore(client),
