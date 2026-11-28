@@ -35,6 +35,52 @@ import {
 import type { StreamingL1CompanyResult } from './discovery.streaming.activities';
 
 export const DEFAULT_L1_EXTRACT_TIMEOUT_MS = 60_000;
+export const DEFAULT_L1_FETCH_CONCURRENCY = 8;
+export const MAX_L1_FETCH_CONCURRENCY = 16;
+export const DEFAULT_L1_WRITEBACK_CONCURRENCY = 4;
+export const DEFAULT_L1_WRITEBACK_DRAIN_TIMEOUT_MS = 5_000;
+
+export interface ConcurrencyGate {
+  acquire(): Promise<() => void>;
+}
+
+/** Race-free FIFO concurrency semaphore with idempotent per-permit release. */
+export class AsyncConcurrencyGate implements ConcurrencyGate {
+  private active = 0;
+  private readonly queue: Array<() => void> = [];
+  readonly limit: number;
+
+  constructor(limit: number) {
+    this.limit = Math.max(1, Math.trunc(limit));
+  }
+
+  private makeRelease(): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = this.queue.shift();
+      if (next) {
+        next();
+      } else {
+        this.active -= 1;
+      }
+    };
+  }
+
+  acquire(): Promise<() => void> {
+    if (this.active < this.limit) {
+      this.active += 1;
+      return Promise.resolve(this.makeRelease());
+    }
+    return new Promise<() => void>((resolve) => {
+      this.queue.push(() => resolve(this.makeRelease()));
+    });
+  }
+}
+
+let defaultL1FetchGate: AsyncConcurrencyGate | null = null;
+const defaultL1WritebackGate = new AsyncConcurrencyGate(DEFAULT_L1_WRITEBACK_CONCURRENCY);
 
 export interface StreamingL1MicroBatchResult {
   readonly results: readonly StreamingL1CompanyResult[];
@@ -94,6 +140,87 @@ function resolveCompanyTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
   return Number.isFinite(parsed) && parsed >= 5_000 ? parsed : DEFAULT_L1_EXTRACT_TIMEOUT_MS;
 }
 
+export function resolveL1FetchConcurrency(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number.parseInt(env.STREAMING_L1_FETCH_CONCURRENCY ?? '', 10);
+  if (!Number.isFinite(parsed) || parsed < 1) return DEFAULT_L1_FETCH_CONCURRENCY;
+  return Math.min(MAX_L1_FETCH_CONCURRENCY, parsed);
+}
+
+function resolveWritebackDrainTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
+  const parsed = Number.parseInt(env.STREAMING_L1_WRITEBACK_DRAIN_TIMEOUT_MS ?? '', 10);
+  if (!Number.isFinite(parsed) || parsed < 0) return DEFAULT_L1_WRITEBACK_DRAIN_TIMEOUT_MS;
+  return Math.min(30_000, parsed);
+}
+
+function getDefaultL1FetchGate(env: NodeJS.ProcessEnv = process.env): AsyncConcurrencyGate {
+  const desired = resolveL1FetchConcurrency(env);
+  if (!defaultL1FetchGate || defaultL1FetchGate.limit !== desired) {
+    defaultL1FetchGate = new AsyncConcurrencyGate(desired);
+  }
+  return defaultL1FetchGate;
+}
+
+type ObjectiveWritebackInput = Parameters<typeof emitObjectiveProfileToSharedFacts>[1];
+
+interface SharedFactsObjectiveWritebackTask extends ObjectiveWritebackInput {
+  readonly companyId: string;
+}
+
+function shouldEmitObjectiveWriteback(prepared: PreparedCompanyForFit): boolean {
+  return Boolean(
+    !prepared.sharedFactHit &&
+      prepared.effectiveDomain &&
+      !prepared.isImportedBuyer &&
+      prepared.extraction &&
+      prepared.extraction.fetchMethod !== 'skipped' &&
+      prepared.extraction.pagesFetched.length > 0,
+  );
+}
+
+function scheduleNonBlockingSharedFactsWriteback(
+  sharedFacts: SharedFactsStreamingHook,
+  writebackGate: ConcurrencyGate,
+  task: SharedFactsObjectiveWritebackTask,
+): Promise<void> {
+  return (async () => {
+    const release = await writebackGate.acquire();
+    try {
+      await emitObjectiveProfileToSharedFacts(sharedFacts, {
+        profile: task.profile,
+        extraction: task.extraction,
+        isImportedBuyer: task.isImportedBuyer,
+        companyAttributes: task.companyAttributes,
+      });
+    } finally {
+      release();
+    }
+  })().catch((error: unknown) => {
+    console.warn('[streaming-l1] non-blocking shared-facts writeback failed', {
+      companyId: task.companyId,
+      error: error instanceof Error ? error.name : 'unknown',
+    });
+  });
+}
+
+async function drainPendingSharedFactsWritebacks(
+  pendingWritebacks: readonly Promise<void>[],
+  drainTimeoutMs: number,
+): Promise<void> {
+  if (pendingWritebacks.length === 0) return;
+  const allSettled = Promise.allSettled(pendingWritebacks);
+  if (drainTimeoutMs <= 0) {
+    void allSettled;
+    return;
+  }
+  const drained = await raceWithTimeout(allSettled, drainTimeoutMs);
+  if (drained.timedOut) {
+    console.warn('[streaming-l1] shared-facts writeback drain cap reached; continuing in background', {
+      pendingCount: pendingWritebacks.length,
+      drainTimeoutMs,
+    });
+  }
+}
+
 async function raceWithTimeout<T>(work: Promise<T>, timeoutMs: number): Promise<{ timedOut: true } | { timedOut: false; value: T }> {
   let handle: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -131,6 +258,14 @@ export interface MicroBatchActivityDeps {
     companyOverview?: CompanyWebsiteOverview,
   ) => Promise<void>;
   readonly throwIfCancelled: () => void;
+  /** Optional bounded concurrency gate for L1 website HTTP/Crawl4AI fetches (defaults to shared worker gate of 8). */
+  readonly fetchConcurrencyGate?: ConcurrencyGate;
+  /** Optional bounded concurrency gate for background shared-facts writebacks (defaults to shared worker gate of 4). */
+  readonly writebackConcurrencyGate?: ConcurrencyGate;
+  /** Optional override for per-company L1 extraction timeout (primarily for tests). */
+  readonly companyTimeoutMs?: number;
+  /** Optional override for end-of-batch shared-facts writeback drain timeout (defaults to 5s). */
+  readonly writebackDrainTimeoutMs?: number;
 }
 
 interface PreparedCompanyForFit {
@@ -150,6 +285,164 @@ interface PreparedCompanyForFit {
   readonly cooldownFlagged: boolean;
   readonly cooldownRetryAfterDays: number | null;
   readonly candidate: MicroBatchFitCandidate;
+}
+
+async function extractSingleCompanyForMicroBatch(params: {
+  readonly deps: MicroBatchActivityDeps;
+  readonly workspaceId: string;
+  readonly runId: string;
+  readonly runAccountKey: string;
+  readonly company: PreparedCompanyForFit['company'];
+  readonly isImportedBuyer: boolean;
+  readonly timeoutMs: number;
+  readonly fetchGate: ConcurrencyGate;
+  readonly onWritebackReady: (task: SharedFactsObjectiveWritebackTask) => void;
+}): Promise<
+  | { readonly timedOut: true; readonly companyId: string }
+  | { readonly timedOut: false; readonly value: PreparedCompanyForFit }
+> {
+  const {
+    deps,
+    workspaceId,
+    runId,
+    runAccountKey,
+    company,
+    isImportedBuyer,
+    timeoutMs,
+    fetchGate,
+    onWritebackReady,
+  } = params;
+  deps.throwIfCancelled();
+  const authorizeExternalAction = () =>
+    deps.prisma.withWorkspace(workspaceId, (tx) =>
+      companyMayUseExternalProcessing(tx, workspaceId, company.id),
+    );
+
+  // Acquire the bounded L1 HTTP/Crawl4AI fetch permit BEFORE starting per-company timeout so
+  // queue wait time never consumes a company's extraction timeout budget.
+  const releaseFetch = await fetchGate.acquire();
+  try {
+    deps.throwIfCancelled();
+    const work = (async () => {
+      let resolved: Awaited<ReturnType<typeof resolveL1ExtractionWithSharedFacts>>;
+      try {
+        resolved = await resolveL1ExtractionWithSharedFacts({
+          sharedFacts: deps.sharedFacts,
+          broker: deps.broker,
+          prisma: deps.prisma,
+          workspaceId,
+          companyId: company.id,
+          runAccountKey,
+          company,
+          isImportedBuyer,
+          deferSharedFactsWriteback: true,
+          ...(deps.urlContentCache ? { urlContentCache: deps.urlContentCache } : {}),
+          ...(deps.singleflight ? { singleflight: deps.singleflight } : {}),
+        });
+      } finally {
+        // Release the HTTP fetch slot as soon as website extraction completes so LLM calls
+        // do not hold network concurrency slots.
+        releaseFetch();
+      }
+
+      const effectiveDomain = resolved.domain ?? company.domain;
+      const extraction = resolved.extraction;
+      const candidatePage = extraction?.overviewPage;
+      const overviewPage =
+        candidatePage &&
+        (await deps.prisma.withWorkspace(workspaceId, (tx) =>
+          companyWebsiteDisplayAllowed(tx, candidatePage.url),
+        ))
+          ? candidatePage
+          : undefined;
+
+      const objectiveProfile =
+        resolved.sharedFactHit && resolved.sharedObjectiveProfile
+          ? resolved.sharedObjectiveProfile
+          : (
+              await extractObjectiveCompanyProfile({
+                gateway: deps.gateway,
+                runtimeTelemetry: deps.runtimeTelemetry,
+                workspaceId,
+                runId: runAccountKey,
+                companyId: company.id,
+                domain: effectiveDomain ?? `${company.id}.unknown`,
+                knownName: company.name,
+                knownCountry: company.country,
+                knownIndustry: company.industry,
+                extraction,
+                authorizeExternalAction,
+                freshnessTier: 'hot',
+                cooldownFlagged: resolved.cooldownFlagged,
+                retryAfterDays: resolved.cooldownRetryAfterDays,
+              })
+            ).profile;
+
+      const candidate: MicroBatchFitCandidate = {
+        companyId: company.id,
+        profile: objectiveProfile,
+        authorizeExternalAction,
+        rawEvidence: {
+          id: company.id,
+          name: company.name,
+          domain: effectiveDomain,
+          country: company.country,
+          industry: company.industry,
+          title: extraction?.title ?? null,
+          metaDescription: extraction?.metaDescription ?? null,
+          visibleText: extraction?.visibleText ?? '',
+          channelsSummary: buildChannelsSummary(extraction),
+          jsonLdSummary: extraction?.jsonLd.descriptions.join(' ') || null,
+          overviewPage,
+        },
+      };
+      return {
+        prepared: {
+          company,
+          isImportedBuyer,
+          effectiveDomain,
+          extraction,
+          overviewPage,
+          sharedFactHit: resolved.sharedFactHit,
+          cooldownFlagged: resolved.cooldownFlagged,
+          cooldownRetryAfterDays: resolved.cooldownRetryAfterDays,
+          candidate,
+        },
+        objectiveProfile,
+      };
+    })();
+
+    const raced = await raceWithTimeout(work, timeoutMs);
+    if (raced.timedOut) {
+      void work.catch(() => undefined);
+      await deps.prisma.withWorkspace(workspaceId, async (tx) => {
+        await tx.discoveryCompanyJob.updateMany({
+          where: { runId, canonicalCompanyId: company.id },
+          data: { stage: 'skipped', lastErrorCode: 'L1_TIMEOUT', finishedAt: new Date() },
+        });
+      });
+      return { timedOut: true, companyId: company.id };
+    }
+
+    const { prepared, objectiveProfile } = raced.value;
+    // Unconditional live objective writeback runs OUTSIDE the per-company timeout so slow
+    // shared-fact DB writes or cloud embeddings never discard a valid extracted buyer as L1_TIMEOUT.
+    if (shouldEmitObjectiveWriteback(prepared)) {
+      onWritebackReady({
+        companyId: prepared.company.id,
+        profile: objectiveProfile,
+        extraction: prepared.extraction,
+        isImportedBuyer: prepared.isImportedBuyer,
+        companyAttributes: isPlainRecord(prepared.company.attributes)
+          ? prepared.company.attributes
+          : null,
+      });
+    }
+    return { timedOut: false, value: prepared };
+  } finally {
+    // Idempotent safety net when cancelled, timed out, or failed prior to inner finally.
+    releaseFetch();
+  }
 }
 
 export async function processStreamingL1MicroBatchHelper(
@@ -196,127 +489,34 @@ export async function processStreamingL1MicroBatchHelper(
     return { results: [], failedCount: 0, cacheHits: 0, escalatedCount: 0 };
   }
 
-  const timeoutMs = resolveCompanyTimeoutMs();
+  const timeoutMs = deps.companyTimeoutMs ?? resolveCompanyTimeoutMs();
+  const fetchGate = deps.fetchConcurrencyGate ?? getDefaultL1FetchGate();
+  const writebackGate = deps.writebackConcurrencyGate ?? defaultL1WritebackGate;
+  const writebackDrainTimeoutMs = deps.writebackDrainTimeoutMs ?? resolveWritebackDrainTimeoutMs();
   const prepared: PreparedCompanyForFit[] = [];
   const results: StreamingL1CompanyResult[] = [];
+  const pendingWritebacks: Promise<void>[] = [];
   let failedCount = 0;
 
-  // Phase 1: Bounded parallel website extraction (with Redis Singleflight dedup) + merged 1-call objective extraction.
+  // Phase 1: Bounded-concurrency website extraction (with Redis Singleflight dedup) + merged 1-call objective extraction.
   const settledExtract = await Promise.allSettled(
-    loaded.allowedEntries.map(async ({ company, isImportedBuyer }) => {
-      deps.throwIfCancelled();
-      const authorizeExternalAction = () =>
-        deps.prisma.withWorkspace(args.workspaceId, (tx) =>
-          companyMayUseExternalProcessing(tx, args.workspaceId, company.id),
-        );
-      const work = (async () => {
-        const resolved = await resolveL1ExtractionWithSharedFacts({
-          sharedFacts: deps.sharedFacts,
-          broker: deps.broker,
-          prisma: deps.prisma,
-          workspaceId: args.workspaceId,
-          companyId: company.id,
-          runAccountKey: args.runAccountKey,
-          company,
-          isImportedBuyer,
-          ...(deps.urlContentCache ? { urlContentCache: deps.urlContentCache } : {}),
-          ...(deps.singleflight ? { singleflight: deps.singleflight } : {}),
-        });
-        const effectiveDomain = resolved.domain ?? company.domain;
-        const extraction = resolved.extraction;
-        const candidatePage = extraction?.overviewPage;
-        const overviewPage =
-          candidatePage &&
-          (await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
-            companyWebsiteDisplayAllowed(tx, candidatePage.url),
-          ))
-            ? candidatePage
-            : undefined;
-
-        const objectiveProfile =
-          resolved.sharedFactHit && resolved.sharedObjectiveProfile
-            ? resolved.sharedObjectiveProfile
-            : (
-                await extractObjectiveCompanyProfile({
-                  gateway: deps.gateway,
-                  runtimeTelemetry: deps.runtimeTelemetry,
-                  workspaceId: args.workspaceId,
-                  runId: args.runAccountKey,
-                  companyId: company.id,
-                  domain: effectiveDomain ?? `${company.id}.unknown`,
-                  knownName: company.name,
-                  knownCountry: company.country,
-                  knownIndustry: company.industry,
-                  extraction,
-                  authorizeExternalAction,
-                  freshnessTier: 'hot',
-                  cooldownFlagged: resolved.cooldownFlagged,
-                  retryAfterDays: resolved.cooldownRetryAfterDays,
-                })
-              ).profile;
-
-        // Unconditional live objective writeback to Track A 7-layer graph (never gated on fitVerdict,
-        // but strictly requiring an actual fetched page so dead/404/skipped domains never poison hot cache).
-        if (
-          !resolved.sharedFactHit &&
-          effectiveDomain &&
-          !isImportedBuyer &&
-          extraction &&
-          extraction.fetchMethod !== 'skipped' &&
-          extraction.pagesFetched.length > 0
-        ) {
-          await emitObjectiveProfileToSharedFacts(deps.sharedFacts, {
-            profile: objectiveProfile,
-            extraction,
-            isImportedBuyer,
-            companyAttributes: isPlainRecord(company.attributes) ? company.attributes : null,
-          });
-        }
-
-        const candidate: MicroBatchFitCandidate = {
-          companyId: company.id,
-          profile: objectiveProfile,
-          authorizeExternalAction,
-          rawEvidence: {
-            id: company.id,
-            name: company.name,
-            domain: effectiveDomain,
-            country: company.country,
-            industry: company.industry,
-            title: extraction?.title ?? null,
-            metaDescription: extraction?.metaDescription ?? null,
-            visibleText: extraction?.visibleText ?? '',
-            channelsSummary: buildChannelsSummary(extraction),
-            jsonLdSummary: extraction?.jsonLd.descriptions.join(' ') || null,
-            overviewPage,
-          },
-        };
-        return {
-          company,
-          isImportedBuyer,
-          effectiveDomain,
-          extraction,
-          overviewPage,
-          sharedFactHit: resolved.sharedFactHit,
-          cooldownFlagged: resolved.cooldownFlagged,
-          cooldownRetryAfterDays: resolved.cooldownRetryAfterDays,
-          candidate,
-        };
-      })();
-
-      const raced = await raceWithTimeout(work, timeoutMs);
-      if (raced.timedOut) {
-        void work.catch(() => undefined);
-        await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-          await tx.discoveryCompanyJob.updateMany({
-            where: { runId: args.runId, canonicalCompanyId: company.id },
-            data: { stage: 'skipped', lastErrorCode: 'L1_TIMEOUT', finishedAt: new Date() },
-          });
-        });
-        return { timedOut: true as const, companyId: company.id };
-      }
-      return { timedOut: false as const, value: raced.value };
-    }),
+    loaded.allowedEntries.map(({ company, isImportedBuyer }) =>
+      extractSingleCompanyForMicroBatch({
+        deps,
+        workspaceId: args.workspaceId,
+        runId: args.runId,
+        runAccountKey: args.runAccountKey,
+        company,
+        isImportedBuyer,
+        timeoutMs,
+        fetchGate,
+        onWritebackReady: (task) => {
+          pendingWritebacks.push(
+            scheduleNonBlockingSharedFactsWriteback(deps.sharedFacts, writebackGate, task),
+          );
+        },
+      }),
+    ),
   );
 
   for (const entry of settledExtract) {
@@ -495,6 +695,8 @@ export async function processStreamingL1MicroBatchHelper(
       cooldownFlagged: prep.cooldownFlagged,
     });
   }
+
+  await drainPendingSharedFactsWritebacks(pendingWritebacks, writebackDrainTimeoutMs);
 
   return {
     results,

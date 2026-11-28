@@ -32,7 +32,8 @@ export async function runBypassStreamingContactEnrichment(
       AND j.contact_enrichment_operation_ref IS NULL
       AND EXISTS (
         SELECT 1 FROM public.discovery_run r
-        WHERE r.workspace_id = j.workspace_id AND r.id = j.run_id AND r.status = 'RUNNING'
+        WHERE r.workspace_id = j.workspace_id AND r.id = j.run_id
+          AND r.status IN ('RUNNING', 'DONE', 'PARTIAL')
       )
       AND EXISTS (
         SELECT 1 FROM public.canonical_company c

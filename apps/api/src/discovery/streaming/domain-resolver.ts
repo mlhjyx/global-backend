@@ -485,6 +485,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     attributes: unknown;
   };
   isImportedBuyer: boolean;
+  deferSharedFactsWriteback?: boolean;
   urlContentCache?: HttpFirstCachePort;
   singleflight?: CrawlSingleflight;
 }): Promise<{
@@ -554,7 +555,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
         ? { singleflight: input.singleflight, skipSingleflight: input.isImportedBuyer }
         : {}),
     });
-    if (extraction.pagesFetched.length > 0) {
+    if (extraction.pagesFetched.length > 0 && !input.deferSharedFactsWriteback) {
       await input.sharedFacts.writeBackFromStreamingExtraction({
         domain: effectiveDomain,
         legalName: input.company.name,
