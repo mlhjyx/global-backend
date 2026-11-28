@@ -2,6 +2,10 @@ import { PII_PURPOSE, encryptPii } from '../../compliance/pii-crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parseReverifyArgs } from '../../../scripts/reverify-contact-points.mts';
 import { buildVerificationRequestHash } from '../../discovery/contact-point-verification-event';
+import {
+  TenantHardCostBreaker,
+  TenantTechnicalCostCapExceededError,
+} from '../../execution-budget/tenant-hard-cost-breaker';
 import { runReverifySweep, type ReverifyOptions } from './reverify-sweep';
 import type { EmailVerificationProvider } from './email-verification-provider';
 
@@ -496,5 +500,69 @@ describe('runReverifySweep：合规门与幂等', () => {
     expect(summary.selected).toBe(1);
     expect(provider.verify).not.toHaveBeenCalled();
     expect(updates).toHaveLength(0);
+  });
+
+  it('Truelist catch-all 分支：主验 accept_all 时调用 catchAllResolver，地址级 ok → 升 VALID', async () => {
+    const { prisma, events, updates } = fakePrisma([fakePoint()]);
+    const mvCatchAll = fakeProvider(
+      {
+        ...validResult,
+        providerKey: 'millionverifier',
+        state: 'CATCH_ALL_RISKY',
+        catchAll: 'catch_all',
+        catchAllClass: 'true_catch_all',
+        acceptAll: true,
+      },
+      'millionverifier',
+    );
+    const truelist = fakeProvider(
+      {
+        ...validResult,
+        providerKey: 'truelist',
+        state: 'VALID',
+        catchAll: 'not_catch_all',
+        catchAllClass: 'not_catch_all',
+        acceptAll: false,
+        costMicrousd: 5_000,
+        detail: 'ok:email_ok',
+      },
+      'truelist',
+    );
+    const summary = await runReverifySweep({
+      prisma: prisma as never,
+      providers: [mvCatchAll],
+      catchAllResolver: truelist,
+      options: baseOptions(),
+      now: () => NOW,
+    });
+    expect(mvCatchAll.verify).toHaveBeenCalledOnce();
+    expect(truelist.verify).toHaveBeenCalledOnce();
+    expect(summary.byState.VALID).toBe(1);
+    expect(summary.costMicrousd).toBe(1_780 + 5_000);
+    expect(events.map((e) => e.providerKey)).toEqual(['millionverifier', 'truelist']);
+    expect(updates[0]).toMatchObject({ verificationState: 'VALID', status: 'VALID' });
+  });
+
+  it('单租户硬技术成本熔断：超过小时/日上限时在调用供应商前阻断', async () => {
+    const { prisma } = fakePrisma([fakePoint()]);
+    const mv = fakeProvider(validResult, 'millionverifier');
+    const breaker = new TenantHardCostBreaker({
+      config: { hourlyCapMicrousd: 1_000, dailyCapMicrousd: 1_000, mode: 'hard' },
+      now: () => NOW,
+    });
+    await breaker.recordSpend({
+      workspaceId: '00000000-0000-4000-8000-0000000000bb',
+      observedMicrousd: 1_500,
+    });
+    await expect(
+      runReverifySweep({
+        prisma: prisma as never,
+        providers: [mv],
+        hardCostBreaker: breaker,
+        options: baseOptions(),
+        now: () => NOW,
+      }),
+    ).rejects.toThrow(TenantTechnicalCostCapExceededError);
+    expect(mv.verify).not.toHaveBeenCalled();
   });
 });

@@ -32,6 +32,8 @@ export interface WaterfallStep {
   result: EmailVerificationProviderResult;
   /** 该步之后依据累计投票得到的暂定裁决。 */
   provisional: ResolvedVerificationVotes;
+  /** True only for a dedicated catch-all resolver step that proved address-level deliverability. */
+  addressLevelResolution?: boolean;
 }
 
 export interface VerificationWaterfallInput {
@@ -40,6 +42,8 @@ export interface VerificationWaterfallInput {
   priorVotes?: VerificationVote[];
   /** 有序 provider 列表：主验在前；空列表 = 无可用验证器（调用方应先过滤未配置者）。 */
   providers: EmailVerificationProvider[];
+  /** Dedicated catch-all resolver (e.g. Truelist); invoked ONLY when primary/secondary hits accept_all / catch_all. */
+  catchAllResolver?: EmailVerificationProvider | null;
   /** 执行上下文：工具型验证器（SMTP 探测）用它过 broker 归账/合规/动作门；第三方 API 验证器忽略。 */
   workspaceId?: string;
   runId?: string;
@@ -82,6 +86,7 @@ function votesFrom(steps: WaterfallStep[], priorVotes: VerificationVote[] = []):
       state: step.result.state,
       catchAllClass: step.result.catchAllClass,
       acceptAll: step.result.acceptAll,
+      ...(step.addressLevelResolution ? { addressLevelResolution: true } : {}),
     })),
   ];
 }
@@ -111,8 +116,10 @@ export async function runVerificationWaterfall(
   let costMicrousd = 0;
   let stopReason: WaterfallStopReason = 'exhausted';
 
-  const callNext = async (index: number): Promise<VerificationWaterfallOutcome | null> => {
-    const provider = input.providers[index];
+  const callProvider = async (
+    provider: EmailVerificationProvider | null | undefined,
+    isCatchAllResolver = false,
+  ): Promise<VerificationWaterfallOutcome | null> => {
     if (!provider) return null;
     if (steps.length >= maxCalls) {
       stopReason = 'budget';
@@ -132,6 +139,12 @@ export async function runVerificationWaterfall(
         : {}),
     });
     costMicrousd += result.costMicrousd;
+    const addressLevelResolution =
+      isCatchAllResolver &&
+      result.error === null &&
+      result.state === 'VALID' &&
+      result.catchAllClass === 'not_catch_all' &&
+      result.acceptAll === false;
     const provisional = resolveVerificationVotes([
       ...votesFrom(steps, input.priorVotes),
       {
@@ -139,10 +152,44 @@ export async function runVerificationWaterfall(
         state: result.state,
         catchAllClass: result.catchAllClass,
         acceptAll: result.acceptAll,
+        ...(addressLevelResolution ? { addressLevelResolution: true } : {}),
       },
     ]);
-    steps.push({ providerKey: result.providerKey, result, provisional });
+    steps.push({
+      providerKey: result.providerKey,
+      result,
+      provisional,
+      ...(addressLevelResolution ? { addressLevelResolution: true } : {}),
+    });
     return null;
+  };
+
+  const callNext = async (index: number): Promise<VerificationWaterfallOutcome | null> =>
+    callProvider(input.providers[index], false);
+
+  const tryCatchAllResolver = async (
+    fallbackResolved: ResolvedVerificationVotes,
+  ): Promise<VerificationWaterfallOutcome> => {
+    const resolver = input.catchAllResolver;
+    if (!resolver || !resolver.isConfigured()) {
+      return {
+        resolved: fallbackResolved,
+        steps,
+        providerCalls: steps.length,
+        costMicrousd,
+        stopReason: 'settled',
+      };
+    }
+    const budgetStop = await callProvider(resolver, true);
+    if (budgetStop) return budgetStop;
+    const step = steps[steps.length - 1]!;
+    return {
+      resolved: step.provisional,
+      steps,
+      providerCalls: steps.length,
+      costMicrousd,
+      stopReason: step.result.error !== null ? 'provider_error' : 'settled',
+    };
   };
 
   // ① 主验（列表为空时直接以「无可用验证器」收敛为 UNKNOWN——调用方应已过滤）。
@@ -168,8 +215,12 @@ export async function runVerificationWaterfall(
       stopReason: 'provider_error',
     };
   }
-  // 强否定立即停：invalid 不需要第二票（矩阵亦然）；catch_all/unknown 也没有可做的下一步
-  // （解析器 Truelist 尚未接入——接入后在此插入解析分支）。
+  // 强否定立即停：invalid 不需要第二票；catch_all/accept_all 在配好且启用 Truelist 时走地址级解析分支。
+  const primaryIsCatchAll =
+    primary.result.state === 'CATCH_ALL_RISKY' || primary.result.acceptAll === true;
+  if (primaryIsCatchAll) {
+    return tryCatchAllResolver(primary.provisional);
+  }
   if (primary.result.state !== 'VALID') {
     return {
       resolved: primary.provisional,
@@ -216,12 +267,12 @@ export async function runVerificationWaterfall(
     };
   }
   const afterTwoVotes = resolveVerificationVotes(votesFrom(steps, input.priorVotes));
-  // 两票收敛（VALID 双正 / INVALID / accept_all 降层）→ 停。
-  if (
-    afterTwoVotes.state === 'VALID' ||
-    afterTwoVotes.state === 'INVALID' ||
-    afterTwoVotes.reason === 'accept_all_flag'
-  ) {
+  // 两票命中 accept_all → 若已配置并启用 Truelist 解析器则尝试地址级破译，否则停在 CATCH_ALL_RISKY。
+  if (afterTwoVotes.reason === 'accept_all_flag') {
+    return tryCatchAllResolver(afterTwoVotes);
+  }
+  // 两票收敛（VALID 双正 / INVALID）→ 停。
+  if (afterTwoVotes.state === 'VALID' || afterTwoVotes.state === 'INVALID') {
     return {
       resolved: afterTwoVotes,
       steps,

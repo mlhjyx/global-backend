@@ -4,7 +4,9 @@ import type { EmailVerificationProvider } from './email-verification-provider';
 import { EmailableProvider, resolveEmailableConfig } from './emailable.provider';
 import { MillionVerifierProvider, resolveMillionVerifierConfig } from './millionverifier.provider';
 import { SmtpProbeProvider, resolveSmtpProbeConfig } from './smtp-probe.provider';
+import { TruelistProvider, resolveTruelistConfig } from './truelist.provider';
 import { ZeroBounceProvider, resolveZeroBounceConfig } from './zerobounce.provider';
+import { checkProviderGates } from '../provider-gates';
 
 /**
  * 验证器池：按固定顺序返回**凭据已配置**的验证器（主验在前）。
@@ -83,4 +85,30 @@ export async function withSmtpProbeFallback(
     ],
     note: null,
   };
+}
+
+/**
+ * Resolves the dedicated catch-all resolver (Truelist) when `TRUELIST_API_KEY` is configured.
+ * Kept strictly separate from `resolveConfiguredVerificationProviders` so Truelist is NEVER
+ * invoked as a primary or arbiter verifier — ONLY on the catch-all / accept_all branch.
+ */
+export function resolveConfiguredCatchAllResolver(
+  env: NodeJS.ProcessEnv = process.env,
+): EmailVerificationProvider | null {
+  const provider = new TruelistProvider(resolveTruelistConfig(env));
+  return provider.isConfigured() ? provider : null;
+}
+
+/**
+ * Fail-closed gate for Truelist catch-all resolution: requires BOTH `TRUELIST_API_KEY` AND
+ * `data_provider.truelist = ENABLED` + `source_policy` admission. Returns `null` otherwise.
+ */
+export async function gateConfiguredCatchAllResolver(
+  prisma: Pick<PrismaClient, 'dataProvider' | 'sourcePolicy'>,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<EmailVerificationProvider | null> {
+  const provider = resolveConfiguredCatchAllResolver(env);
+  if (!provider) return null;
+  const gate = await checkProviderGates(prisma as PrismaClient, provider);
+  return gate.ok ? provider : null;
 }

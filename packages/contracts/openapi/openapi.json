@@ -14057,6 +14057,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "includeUnjudged",
+            "required": false,
+            "in": "query",
+            "description": "诊断/回填用：latest 列表是否包含 fit_verdict 为空的历史未判定线索（默认 false）",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
           }
         ],
         "responses": {
@@ -17427,6 +17437,16 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "includeUnjudged",
+            "required": false,
+            "in": "query",
+            "description": "诊断/回填用：是否包含 fit_verdict 为空的历史未判定线索（默认 false，仅展示已完成 AI 判定的线索）",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
           }
         ],
         "responses": {
@@ -17552,6 +17572,16 @@
             "in": "query",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "includeUnjudged",
+            "required": false,
+            "in": "query",
+            "description": "诊断/回填用：是否包含 fit_verdict 为空的历史未判定候选（默认 false）",
+            "schema": {
+              "type": "boolean",
+              "default": false
             }
           }
         ],
@@ -17679,6 +17709,16 @@
             "in": "path",
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "includeUnjudged",
+            "required": false,
+            "in": "query",
+            "description": "诊断/回填用：是否包含 fit_verdict 为空的历史未判定线索（默认 false，仅统计已完成 AI 判定的线索）",
+            "schema": {
+              "type": "boolean",
+              "default": false
             }
           }
         ],

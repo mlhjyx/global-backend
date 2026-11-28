@@ -37,7 +37,7 @@ describe('LeadService synthetic provenance read quarantine', () => {
     });
     expect(tx.lead.findMany).toHaveBeenCalledWith(
       expect.objectContaining({
-        where: { icpId: 'icp-1', queue: 'review', status: 'QUALIFIED' },
+        where: { icpId: 'icp-1', queue: 'review', status: 'QUALIFIED', fitVerdict: { not: null } },
         cursor: { id: 'lead-before' },
         skip: 1,
       }),

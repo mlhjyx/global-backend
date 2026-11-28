@@ -1,5 +1,5 @@
-import { Controller, Get, NotFoundException, Param, ParseUUIDPipe, UseGuards } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Controller, Get, NotFoundException, Param, ParseUUIDPipe, Query, UseGuards } from '@nestjs/common';
+import { ApiBearerAuth, ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { AuthGuard } from '../auth/auth.guard';
 import { Ctx } from '../auth/ctx.decorator';
 import { RequireScopes } from '../auth/require-scopes.decorator';
@@ -74,12 +74,20 @@ export class RunResultViewController {
       },
     },
   })
+  @ApiQuery({
+    name: 'includeUnjudged',
+    required: false,
+    description: '诊断/回填用：latest 列表是否包含 fit_verdict 为空的历史未判定线索（默认 false）',
+    schema: { type: 'boolean', default: false },
+  })
   async getRunResultView(
     @Ctx() ctx: RequestContext,
     @Param('runId', ParseUUIDPipe) runId: string,
+    @Query('includeUnjudged') includeUnjudged?: string,
   ) {
+    const include = includeUnjudged === 'true' || includeUnjudged === '1';
     const view = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-      buildRunResultView(tx, { runId }),
+      buildRunResultView(tx, { runId, includeUnjudged: include }),
     );
     if (!view) {
       throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'run not found' } });

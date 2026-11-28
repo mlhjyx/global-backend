@@ -9,6 +9,13 @@ import {
   type StreamingCompanyExtraction,
 } from './raw-http-extractor';
 import {
+  projectEntityGraphToObjectiveProfile,
+  type EntityGraphFact,
+  type FreshnessTier,
+} from '../../shared-facts';
+import type { CrawlSingleflight } from './crawl-singleflight';
+import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
+import {
   normalizeCompanyDomain,
   type SharedFactsStreamingHook,
 } from './shared-facts-hook';
@@ -479,11 +486,15 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   };
   isImportedBuyer: boolean;
   urlContentCache?: HttpFirstCachePort;
+  singleflight?: CrawlSingleflight;
 }): Promise<{
   domain: string | null;
   domainResolutionSource: MissingDomainResolutionSource;
   extraction: StreamingCompanyExtraction | null;
   sharedFactHit: boolean;
+  sharedObjectiveProfile?: ObjectiveCompanyProfile | null;
+  entityFact?: EntityGraphFact | null;
+  freshnessTier?: FreshnessTier | null;
   cooldownFlagged: boolean;
   cooldownRetryAfterDays: number | null;
 }> {
@@ -509,11 +520,21 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   const cooldownRetryAfterDays = cooldownFlagged ? preFetch.cooldown.retryAfterDays : null;
 
   if (preFetch.hit && preFetch.syntheticExtraction) {
+    const sharedObjectiveProfile = preFetch.entityFact
+      ? projectEntityGraphToObjectiveProfile(preFetch.entityFact, {
+          cooldownFlagged: preFetch.cooldown.cooledDown,
+          distinctWorkspaces30d: preFetch.cooldown.distinctWorkspaces30d,
+          retryAfterDays: preFetch.cooldown.retryAfterDays,
+        })
+      : null;
     return {
       domain: effectiveDomain,
       domainResolutionSource: resolved.source,
       extraction: preFetch.syntheticExtraction,
       sharedFactHit: true,
+      sharedObjectiveProfile,
+      entityFact: preFetch.entityFact ?? null,
+      freshnessTier: preFetch.freshnessTier ?? 'hot',
       cooldownFlagged,
       cooldownRetryAfterDays,
     };
@@ -529,6 +550,9 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       domain: effectiveDomain,
       authorizeExternalAction,
       ...(input.urlContentCache ? { urlContentCache: input.urlContentCache } : {}),
+      ...(input.singleflight
+        ? { singleflight: input.singleflight, skipSingleflight: input.isImportedBuyer }
+        : {}),
     });
     if (extraction.pagesFetched.length > 0) {
       await input.sharedFacts.writeBackFromStreamingExtraction({
@@ -552,4 +576,86 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     cooldownFlagged,
     cooldownRetryAfterDays,
   };
+}
+
+/**
+ * Unconditionally emits an extracted zero-PII `ObjectiveCompanyProfile` to Track A's
+ * 7-layer shared-facts hook when available (never gated on tenant `fitVerdict`), while
+ * strictly blocking `imported_buyer` rows.
+ */
+export async function emitObjectiveProfileToSharedFacts(
+  sharedFacts: SharedFactsStreamingHook,
+  input: {
+    readonly profile: ObjectiveCompanyProfile;
+    readonly extraction: StreamingCompanyExtraction | null;
+    readonly isImportedBuyer: boolean;
+    readonly companyAttributes?: Record<string, unknown> | null;
+  },
+): Promise<void> {
+  if (
+    input.isImportedBuyer ||
+    !sharedFacts.canWrite() ||
+    !input.extraction ||
+    input.extraction.fetchMethod === 'skipped' ||
+    input.extraction.pagesFetched.length === 0
+  ) {
+    return;
+  }
+  if (typeof sharedFacts.writeBackFromObjectiveProfile === 'function') {
+    const p = input.profile;
+    await sharedFacts
+      .writeBackFromObjectiveProfile({
+        entityId: p.entityId ?? null,
+        domain: p.domain,
+        homepageUrl: p.homepageUrl ?? input.extraction?.homepageUrl ?? null,
+        legalName: p.legalName,
+        country: p.country,
+        operatingStatus: p.operatingStatus ?? null,
+        employeeBand: p.employeeBand ?? null,
+        revenueBand: p.revenueBand ?? null,
+        locations: p.locations,
+        tradeRole: p.tradeRole,
+        partnerBrands: p.partnerBrands,
+        title: input.extraction?.title ?? null,
+        metaDescription: input.extraction?.metaDescription ?? null,
+        websiteSummary: p.summary,
+        summary: p.summary,
+        productCategories: p.productTags,
+        productTags: p.productTags,
+        applicationSegments: p.applicationSegments,
+        certifications: p.certifications,
+        endMarkets: p.endMarkets,
+        emails: p.roleEmails,
+        roleEmails: p.roleEmails,
+        phones: p.switchboardPhones,
+        switchboardPhones: p.switchboardPhones,
+        supplierPortalUrl: p.supplierPortalUrl,
+        inquiryFormUrl: p.inquiryFormUrl ?? input.extraction?.channels.contactFormUrl ?? null,
+        contactPageUrl: p.contactPageUrl ?? input.extraction?.channels.contactPageUrl ?? null,
+        impressumUrl: p.impressumUrl ?? input.extraction?.channels.impressumUrl ?? null,
+        managementPageUrl: p.managementPageUrl ?? null,
+        linkedinCompanyUrl: p.linkedinCompanyUrl ?? null,
+        publicWhatsapp: p.publicWhatsapp ?? null,
+        emailPattern: p.emailPattern ?? null,
+        preferredFetchStrategy: p.preferredFetchStrategy ?? input.extraction?.fetchMethod ?? null,
+        isImportedBuyer: input.isImportedBuyer,
+        sourceKind: 'public_web_streaming',
+        companyAttributes: input.companyAttributes ?? null,
+      })
+      .catch(() => undefined);
+    return;
+  }
+  if (input.extraction && input.extraction.pagesFetched.length > 0) {
+    await sharedFacts
+      .writeBackFromStreamingExtraction({
+        domain: input.profile.domain,
+        legalName: input.profile.legalName,
+        country: input.profile.country,
+        tradeRole: input.profile.tradeRole,
+        extraction: input.extraction,
+        isImportedBuyer: input.isImportedBuyer,
+        companyAttributes: input.companyAttributes ?? null,
+      })
+      .catch(() => undefined);
+  }
 }

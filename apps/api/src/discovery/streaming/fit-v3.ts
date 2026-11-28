@@ -98,7 +98,7 @@ function asStrings(value: unknown): string[] {
   return [];
 }
 
-function buildFitV3RubricBlock(icp: FitV3IcpContext): string {
+export function buildFitV3RubricBlock(icp: FitV3IcpContext): string {
   const attrs = asRecord(icp.companyAttributes);
   const buyerSpec = asRecord(attrs.buyer_spec);
   const peerExclusions = asRecord(attrs.peer_exclusions);
@@ -258,7 +258,7 @@ function computeFitV3Score(verdict: 'match' | 'weak' | 'mismatch', output: Legac
   return Math.max(0, Math.min(100, score));
 }
 
-function hasPeerDomainExclusion(icp: FitV3IcpContext, companyDomain: string | null): boolean {
+export function hasPeerDomainExclusion(icp: FitV3IcpContext, companyDomain: string | null): boolean {
   if (!companyDomain) return false;
   const normalized = companyDomain.replace(/^www\./iu, '').toLowerCase();
   const attrs = asRecord(icp.companyAttributes);

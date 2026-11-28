@@ -90,6 +90,8 @@ export interface VerificationVote {
   state: EmailVerificationState;
   catchAllClass: CatchAllClass;
   acceptAll?: boolean | null;
+  /** True only when a dedicated catch-all resolver (e.g. Truelist) proved address-level deliverability. */
+  addressLevelResolution?: boolean;
 }
 
 export interface ResolvedVerificationVotes {
@@ -145,9 +147,23 @@ export function resolveVerificationVotes(votes: VerificationVote[]): ResolvedVer
     }
     return { state: 'UNKNOWN', catchAllClass: 'unknown', reason: 'verifier_conflict_unresolved' };
   }
+  const resolvedAddressValid = votes.some(
+    (vote) =>
+      vote.addressLevelResolution === true &&
+      vote.state === 'VALID' &&
+      vote.catchAllClass === 'not_catch_all' &&
+      vote.acceptAll === false,
+  );
+  if (resolvedAddressValid) {
+    return {
+      state: 'VALID',
+      catchAllClass: 'not_catch_all',
+      reason: 'catch_all_resolved_address_valid',
+    };
+  }
   if (acceptAllVote) {
     // accept_all 优先：ok 也不得判 VALID（除非地址级解析器给出证据——该路径由
-    // 解析器投票显式携带 catchAllClass='not_catch_all' 后再进矩阵，本层不猜）。
+    // 解析器投票显式携带 addressLevelResolution=true + catchAllClass='not_catch_all' 后再进矩阵，本层不猜）。
     return {
       state: 'CATCH_ALL_RISKY',
       catchAllClass: strongestCatchAllClass() === 'unknown' ? 'true_catch_all' : strongestCatchAllClass(),

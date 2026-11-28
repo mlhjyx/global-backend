@@ -92,6 +92,25 @@ describe('LeadService.queueSummary — scored / queueBasis', () => {
     });
     expect(groupBy).toHaveBeenCalledWith({
       by: ['queue', 'status'],
+      where: { icpId: 'icp-1', fitVerdict: { not: null } },
+      _count: { _all: true, totalScore: true },
+    });
+    expect(aggregate).toHaveBeenCalledWith({
+      where: {
+        icpId: 'icp-1',
+        status: 'REJECTED',
+        fitVerdict: { not: null },
+        decisions: { some: { action: 'reject' } },
+      },
+      _count: { _all: true, totalScore: true },
+    });
+
+    // 显式 includeUnjudged=true 时恢复包含 fitVerdict=null 的诊断统计
+    groupBy.mockClear();
+    aggregate.mockClear();
+    await serviceWithTx(tx).queueSummary(ctx, 'icp-1', true);
+    expect(groupBy).toHaveBeenCalledWith({
+      by: ['queue', 'status'],
       where: { icpId: 'icp-1' },
       _count: { _all: true, totalScore: true },
     });

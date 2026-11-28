@@ -9,6 +9,8 @@ export const STREAMING_L1_CONCURRENCY_DEFAULT = 4;
 export const STREAMING_TOP_K_CAP_DEFAULT = 20;
 export const STREAMING_QUERY_BATCH_SIZE_DEFAULT = 2;
 export const STREAMING_L2_CONCURRENCY_DEFAULT = 2;
+export const STREAMING_L1_MICRO_BATCH_SIZE_DEFAULT = 10;
+export const STREAMING_L1_MICRO_BATCH_CONCURRENCY_DEFAULT = 4;
 
 /**
  * Relay 在启动时写入的满血值（非重放契约，只影响新 run）。上面的 *_DEFAULT 是旧历史缺字段时的
@@ -39,6 +41,8 @@ export interface StreamingWorkflowKnobsInput {
   readonly streamingTopKCap?: number;
   readonly streamingQueryBatchSize?: number;
   readonly streamingL2Concurrency?: number;
+  readonly streamingL1MicroBatchSize?: number;
+  readonly streamingL1MicroBatchConcurrency?: number;
 }
 
 export interface StreamingWorkflowKnobs {
@@ -46,6 +50,8 @@ export interface StreamingWorkflowKnobs {
   readonly topKCap: number;
   readonly queryBatchSize: number;
   readonly l2Concurrency: number;
+  readonly l1MicroBatchSize: number;
+  readonly l1MicroBatchConcurrency: number;
 }
 
 function recordedPositiveInt(value: unknown, fallback: number, max: number): number {
@@ -63,5 +69,18 @@ export function resolveStreamingWorkflowKnobs(
     topKCap: recordedPositiveInt(input.streamingTopKCap, STREAMING_TOP_K_CAP_DEFAULT, 50),
     queryBatchSize: recordedPositiveInt(input.streamingQueryBatchSize, STREAMING_QUERY_BATCH_SIZE_DEFAULT, 4),
     l2Concurrency: recordedPositiveInt(input.streamingL2Concurrency, STREAMING_L2_CONCURRENCY_DEFAULT, 4),
+    l1MicroBatchSize: recordedPositiveInt(
+      input.streamingL1MicroBatchSize,
+      STREAMING_L1_MICRO_BATCH_SIZE_DEFAULT,
+      20,
+    ),
+    l1MicroBatchConcurrency: Math.max(
+      2,
+      recordedPositiveInt(
+        input.streamingL1MicroBatchConcurrency,
+        STREAMING_L1_MICRO_BATCH_CONCURRENCY_DEFAULT,
+        6,
+      ),
+    ),
   };
 }

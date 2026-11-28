@@ -60,6 +60,10 @@ import {
   eventVerdictFromProviderResult,
   runVerificationWaterfall,
 } from './verification-waterfall';
+import {
+  getProcessTenantHardCostBreaker,
+  type TenantHardCostBreaker,
+} from '../../execution-budget/tenant-hard-cost-breaker';
 
 export interface ReverifyOptions {
   dryRun: boolean;
@@ -169,6 +173,63 @@ function appendOfficialWebsitePriorVote(
   });
 }
 
+function resolveConfiguredResolverForPoint(
+  resolver: EmailVerificationProvider | null | undefined,
+  pointId: string,
+  value: string,
+  requestHashFor: (pointId: string, providerKey: string, value: string) => string,
+): { provider: EmailVerificationProvider; requestHash: string } | null {
+  if (!resolver || !resolver.isConfigured()) return null;
+  return { provider: resolver, requestHash: requestHashFor(pointId, resolver.key, value) };
+}
+
+function buildReverifyEventOrClauses(
+  candidateHashes: ReadonlyArray<{ provider: EmailVerificationProvider; requestHash: string }>,
+  resolverHash: { provider: EmailVerificationProvider; requestHash: string } | null,
+  complianceHash: string,
+): Array<{ providerKey: string; requestHash: string }> {
+  const clauses = candidateHashes.map(({ provider, requestHash }) => ({
+    providerKey: provider.key,
+    requestHash,
+  }));
+  if (resolverHash) {
+    clauses.push({ providerKey: resolverHash.provider.key, requestHash: resolverHash.requestHash });
+  }
+  clauses.push({ providerKey: 'compliance_gate', requestHash: complianceHash });
+  return clauses;
+}
+
+function selectPendingCatchAllResolver(
+  resolverHash: { provider: EmailVerificationProvider; requestHash: string } | null,
+  doneKeys: ReadonlySet<string>,
+): EmailVerificationProvider | null {
+  return resolverHash && !doneKeys.has(resolverHash.provider.key) ? resolverHash.provider : null;
+}
+
+function verdictFromResolvedState(state: EmailVerificationState): VerificationEventVerdict {
+  if (state === 'VALID') return 'valid';
+  if (state === 'INVALID') return 'invalid';
+  if (state === 'CATCH_ALL_RISKY') return 'catch_all';
+  return 'unknown';
+}
+
+async function recordReverifyHardSpend(
+  breaker: TenantHardCostBreaker,
+  workspaceId: string,
+  costMicrousd: number,
+): Promise<void> {
+  if (costMicrousd <= 0) return;
+  await breaker.recordSpend({
+    workspaceId,
+    observedMicrousd: costMicrousd,
+    operation: 'verify:reverify-sweep',
+  });
+}
+
+function resolveReverifyHardCostBreaker(custom?: TenantHardCostBreaker): TenantHardCostBreaker {
+  return custom ?? getProcessTenantHardCostBreaker();
+}
+
 /**
  * 再验证主循环（导出供后续 Schedule activity 复用）。
  * 对每个候选：幂等预查 → suppression → 合规门 → 供应商调用（限流）→ 投票裁决 →
@@ -178,6 +239,10 @@ export async function runReverifySweep(input: {
   prisma: PrismaClient;
   /** 可用验证器（有序：主验在前）。调用方负责过滤未配置者并逐家过 data_provider/source_policy 门。 */
   providers: EmailVerificationProvider[];
+  /** 可选 catch-all 地址级解析器（Truelist）：仅当主验/二次确认判 accept_all/catch_all 且已过门时调用。 */
+  catchAllResolver?: EmailVerificationProvider | null;
+  /** 单租户硬技术成本熔断阀（默认进程级 Redis/shadow 熔断阀）。 */
+  hardCostBreaker?: TenantHardCostBreaker;
   options: ReverifyOptions;
   states?: EmailVerificationState[];
   now?: () => Date;
@@ -187,6 +252,7 @@ export async function runReverifySweep(input: {
   const { prisma, options } = input;
   const actorId = input.actorId ?? 'reverify-sweep';
   const now = input.now ?? (() => new Date());
+  const hardCostBreaker = resolveReverifyHardCostBreaker(input.hardCostBreaker);
   const states = input.states ?? ['UNKNOWN', 'CATCH_ALL_RISKY'];
   const summary: ReverifySummary = {
     selected: 0,
@@ -255,22 +321,23 @@ export async function runReverifySweep(input: {
       provider,
       requestHash: requestHashFor(point.id, provider.key, point.value),
     }));
+    const resolverHash = resolveConfiguredResolverForPoint(
+      input.catchAllResolver,
+      point.id,
+      point.value,
+      requestHashFor,
+    );
     // 幂等预查（逐 provider）：同桶已处理过的验证器不再调用/不再计费；
     // 崩溃恢复时只补跑缺失的那几家（部分完成后重跑不会重复买主验）。
     const existingRows = await prisma.contactPointVerificationEvent.findMany({
       where: {
         workspaceId: point.workspaceId,
         contactPointId: point.id,
-        OR: [
-          ...candidateHashes.map(({ provider, requestHash }) => ({
-            providerKey: provider.key,
-            requestHash,
-          })),
-          {
-            providerKey: 'compliance_gate',
-            requestHash: requestHashFor(point.id, 'compliance_gate', point.value),
-          },
-        ],
+        OR: buildReverifyEventOrClauses(
+          candidateHashes,
+          resolverHash,
+          requestHashFor(point.id, 'compliance_gate', point.value),
+        ),
       },
       select: { providerKey: true, requestHash: true, verdict: true, catchAllClass: true },
     });
@@ -402,20 +469,27 @@ export async function runReverifySweep(input: {
       options.maxCostMicrousd === undefined
         ? undefined
         : Math.max(0, options.maxCostMicrousd - summary.costMicrousd);
+    const pendingCatchAllResolver = selectPendingCatchAllResolver(resolverHash, doneKeys);
     const outcome = await runVerificationWaterfall({
       email,
       providers: pendingProviders.map(({ provider }) => provider),
+      catchAllResolver: pendingCatchAllResolver,
       // 工具型验证器（SMTP 兜底票）的 broker 归账/合规上下文；轮内可按点切换租户。
       workspaceId: point.workspaceId,
       priorVotes,
       maxCalls: 6,
       maxCostMicrousd: remainingBudget,
-      beforeCall: async () => {
+      beforeCall: async (provider) => {
+        await hardCostBreaker.assertAllowed({
+          workspaceId: point.workspaceId,
+          operation: `verify:${provider.key}`,
+        });
         const wait = lastCallAt + minInterval - Date.now();
         if (wait > 0) await sleep(wait);
         lastCallAt = Date.now();
       },
     });
+    await recordReverifyHardSpend(hardCostBreaker, point.workspaceId, outcome.costMicrousd);
     if (outcome.steps.length === 0) {
       summary.skippedBudget += 1;
       continue;
@@ -424,14 +498,7 @@ export async function runReverifySweep(input: {
     summary.costMicrousd += outcome.costMicrousd;
 
     const resolved = outcome.resolved;
-    const transitionVerdict: VerificationEventVerdict =
-      resolved.state === 'VALID'
-        ? 'valid'
-        : resolved.state === 'INVALID'
-          ? 'invalid'
-          : resolved.state === 'CATCH_ALL_RISKY'
-            ? 'catch_all'
-            : 'unknown';
+    const transitionVerdict = verdictFromResolvedState(resolved.state);
     const transition = transitionVerificationState(
       {
         state: point.verificationState as EmailVerificationState,

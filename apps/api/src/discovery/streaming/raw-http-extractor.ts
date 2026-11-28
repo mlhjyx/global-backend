@@ -28,6 +28,7 @@ import {
   type JsonLdFacts,
 } from './raw-html-parser';
 import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profile/company-overview';
+import type { CrawlSingleflight } from './crawl-singleflight';
 
 export {
   extractHtmlChannelsAndLinks,
@@ -88,6 +89,8 @@ export interface ExtractCompanyWebsiteStreamingInput {
   readonly authorizeExternalAction?: () => Promise<boolean>;
   readonly inspectPassiveDns?: typeof inspectPassiveDns;
   readonly urlContentCache?: HttpFirstCachePort;
+  readonly singleflight?: CrawlSingleflight;
+  readonly skipSingleflight?: boolean;
 }
 
 interface PageFetchOutcome {
@@ -465,11 +468,40 @@ async function warmUrlContentCachePage(
   }
 }
 
+function isValidStreamingExtractionResult(value: unknown): value is StreamingCompanyExtraction {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const rec = value as Partial<StreamingCompanyExtraction>;
+  return (
+    typeof rec.domain === 'string' &&
+    typeof rec.homepageUrl === 'string' &&
+    (rec.fetchMethod === 'raw_http' || rec.fetchMethod === 'crawl4ai' || rec.fetchMethod === 'skipped') &&
+    typeof rec.visibleText === 'string' &&
+    Array.isArray(rec.pagesFetched) &&
+    Boolean(rec.channels && typeof rec.channels === 'object') &&
+    Boolean(rec.jsonLd && typeof rec.jsonLd === 'object')
+  );
+}
+
 /**
  * Plan B single-activity extractor: Raw HTTP first -> in-memory HTML parse ->
  * thin-page (<200 visible chars) Crawl4AI fallback -> bounded 1-hop contact/statutory page merge + passive DNS.
+ * Optionally coalesces concurrent crawls of the same public domain via Redis Singleflight.
  */
 export async function extractCompanyWebsiteStreaming(
+  input: ExtractCompanyWebsiteStreamingInput,
+): Promise<StreamingCompanyExtraction> {
+  if (input.singleflight && !input.skipSingleflight) {
+    const outcome = await input.singleflight.run(
+      input.domain,
+      () => extractCompanyWebsiteStreamingDirect(input),
+      { isValidResult: isValidStreamingExtractionResult },
+    );
+    return outcome.value;
+  }
+  return extractCompanyWebsiteStreamingDirect(input);
+}
+
+async function extractCompanyWebsiteStreamingDirect(
   input: ExtractCompanyWebsiteStreamingInput,
 ): Promise<StreamingCompanyExtraction> {
   const robotsCache = input.robotsCache ?? new Map<string, readonly string[]>();

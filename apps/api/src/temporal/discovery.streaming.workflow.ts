@@ -1,9 +1,12 @@
 import {
   ApplicationFailure,
   CancellationScope,
+  ParentClosePolicy,
+  WorkflowIdReusePolicy,
   isCancellation,
   patched,
   proxyActivities,
+  startChild,
 } from '@temporalio/workflow';
 import {
   parseExecutionBudgetBinding,
@@ -22,6 +25,7 @@ import type {
   StreamingDiscoveryActivities,
   StreamingL1CompanyResult,
 } from './discovery.streaming.activities';
+import { streamingL2EnrichmentWorkflow } from './discovery.streaming-l2.workflow';
 
 export interface DiscoveryStreamingInput extends DiscoveryRunInput, StreamingWorkflowKnobsInput {}
 
@@ -86,8 +90,203 @@ function resolveStreamingOutcome(totals: {
   return 'DONE';
 }
 
+type StreamingAuthority = {
+  readonly workspaceId: string;
+  readonly executionContractVersion: 2;
+  readonly executionBudget: ExecutionBudgetBinding;
+  readonly manufacturerNetworkExecution?: DiscoveryStreamingInput['manufacturerNetworkExecution'];
+};
+
+async function runStreamingL1Stage(params: {
+  readonly authority: StreamingAuthority;
+  readonly runId: string;
+  readonly icpId: string;
+  readonly companyIds: readonly string[];
+  readonly l1Concurrency: number;
+  readonly l1MicroBatchSize: number;
+  readonly l1MicroBatchConcurrency: number;
+  readonly l1Results: StreamingL1CompanyResult[];
+}): Promise<{ failed: number }> {
+  let l1Failed = 0;
+  const usesMicroBatchL1 = patched('streaming-l1-micro-batch-v1');
+  if (usesMicroBatchL1) {
+    const chunks: string[][] = [];
+    for (let i = 0; i < params.companyIds.length; i += params.l1MicroBatchSize) {
+      chunks.push(params.companyIds.slice(i, i + params.l1MicroBatchSize));
+    }
+    for (let i = 0; i < chunks.length; i += params.l1MicroBatchConcurrency) {
+      const wave = chunks.slice(i, i + params.l1MicroBatchConcurrency);
+      const settled = await Promise.allSettled(
+        wave.map((companyIds) =>
+          streamingActivities.processStreamingL1MicroBatch({
+            ...params.authority,
+            runId: params.runId,
+            icpId: params.icpId,
+            companyIds,
+          }),
+        ),
+      );
+      for (let idx = 0; idx < settled.length; idx += 1) {
+        const item = settled[idx]!;
+        if (item.status === 'fulfilled') {
+          params.l1Results.push(...item.value.results);
+          l1Failed += item.value.failedCount;
+        } else {
+          if (isCancellation(item.reason) || isExecutionControlError(item.reason)) {
+            throw item.reason;
+          }
+          l1Failed += wave[idx]?.length ?? 1;
+        }
+      }
+    }
+    return { failed: l1Failed };
+  }
+
+  for (let i = 0; i < params.companyIds.length; i += params.l1Concurrency) {
+    const batch = params.companyIds.slice(i, i + params.l1Concurrency);
+    const settled = await Promise.allSettled(
+      batch.map((companyId) =>
+        streamingActivities.processStreamingL1Company({
+          ...params.authority,
+          runId: params.runId,
+          icpId: params.icpId,
+          companyId,
+        }),
+      ),
+    );
+    for (const item of settled) {
+      if (item.status === 'fulfilled') {
+        params.l1Results.push(item.value);
+      } else {
+        if (isCancellation(item.reason) || isExecutionControlError(item.reason)) {
+          throw item.reason;
+        }
+        l1Failed += 1;
+      }
+    }
+  }
+  return { failed: l1Failed };
+}
+
+async function runStreamingL2Stage(params: {
+  readonly authority: StreamingAuthority;
+  readonly runId: string;
+  readonly icpId: string;
+  readonly topK: readonly StreamingL1CompanyResult[];
+  readonly topKCap: number;
+  readonly l2Concurrency: number;
+  readonly setStage: (stage: DiscoveryRunStage) => void;
+}): Promise<{
+  readonly usesAsyncL2: boolean;
+  readonly l2WorkflowId: string | null;
+  readonly l2Enriched: number;
+  readonly l2ContactsFound: number;
+  readonly l2Failed: number;
+  readonly watchesRegistered: number;
+}> {
+  let l2Enriched = 0;
+  let l2ContactsFound = 0;
+  let l2Failed = 0;
+  let watchesRegistered = 0;
+  const usesAsyncL2 = patched('streaming-l1-l2-async-decouple-v1');
+  let l2WorkflowId: string | null = null;
+
+  if (usesAsyncL2) {
+    if (params.topK.length > 0) {
+      params.setStage('contacts');
+      l2WorkflowId = `streaming-l2-${params.runId}`;
+      try {
+        await startChild(streamingL2EnrichmentWorkflow, {
+          workflowId: l2WorkflowId,
+          parentClosePolicy: ParentClosePolicy.ABANDON,
+          workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
+          args: [
+            {
+              ...params.authority,
+              runId: params.runId,
+              icpId: params.icpId,
+              topK: params.topK.map((item) => ({ companyId: item.companyId, verdict: item.verdict })),
+              topKCap: params.topKCap,
+              l2Concurrency: params.l2Concurrency,
+              workflowId: l2WorkflowId,
+            },
+          ],
+        });
+      } catch (childErr) {
+        const errName = childErr instanceof Error ? childErr.name : '';
+        const alreadyStarted =
+          errName === 'WorkflowExecutionAlreadyStartedError' ||
+          (childErr instanceof Error && /already started/iu.test(childErr.message));
+        if (!alreadyStarted) {
+          if (isCancellation(childErr) || isExecutionControlError(childErr)) {
+            throw childErr;
+          }
+          l2Failed += 1;
+          l2WorkflowId = null;
+        }
+      }
+    }
+    return { usesAsyncL2, l2WorkflowId, l2Enriched, l2ContactsFound, l2Failed, watchesRegistered };
+  }
+
+  params.setStage('contacts');
+  await streamingActivities.startStreamingL2Stage({
+    ...params.authority,
+    runId: params.runId,
+    icpId: params.icpId,
+    topKCap: params.topKCap,
+    selectedCount: params.topK.length,
+  });
+  const managedContactEnrichment = patched('streaming-contact-enrichment-v1');
+
+  for (let i = 0; i < params.topK.length; i += params.l2Concurrency) {
+    const batch = params.topK.slice(i, i + params.l2Concurrency);
+    const settled = await Promise.allSettled(
+      batch.map((candidate, offset) =>
+        streamingActivities.enrichStreamingTopKCompany({
+          ...params.authority,
+          runId: params.runId,
+          icpId: params.icpId,
+          companyId: candidate.companyId,
+          ...(managedContactEnrichment && candidate.verdict === 'match' && i + offset < MAX_RUN_ENRICH_COMPANIES
+            ? { enrichmentSlot: i + offset }
+            : {}),
+        }),
+      ),
+    );
+    for (const item of settled) {
+      if (item.status === 'fulfilled') {
+        l2Enriched += 1;
+        l2ContactsFound += item.value.contactsCreated;
+      } else {
+        if (isCancellation(item.reason) || isExecutionControlError(item.reason)) {
+          throw item.reason;
+        }
+        l2Failed += 1;
+      }
+    }
+  }
+
+  if (params.topK.length > 0) {
+    params.setStage('watches');
+    try {
+      const watched = await streamingActivities.registerWatchesForRun({
+        ...params.authority,
+        runId: params.runId,
+        icpId: params.icpId,
+      });
+      watchesRegistered = watched.registered;
+    } catch (watchError) {
+      if (isCancellation(watchError) || isExecutionControlError(watchError)) {
+        throw watchError;
+      }
+    }
+  }
+  return { usesAsyncL2, l2WorkflowId, l2Enriched, l2ContactsFound, l2Failed, watchesRegistered };
+}
+
 /**
- * Plan B streaming three-stage discovery workflow (zero legacy patched() debt):
+ * Plan B streaming three-stage discovery workflow:
  * - L0 micro-batch: search queries -> canonical_company upsert FIRST (satisfies SUBJECT_BINDING_HOLD).
  * - L1 micro-batch: per-company single activity (Raw HTTP-first -> thin Crawl4AI fallback -> unified fit-v3 -> Lead upsert).
  * - L2 Top-K: bounded contact enrichment + website watch registration for highest-scoring match/weak candidates.
@@ -104,8 +303,14 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
       : {}),
   };
 
-  const { queryBatchSize, l1Concurrency, topKCap, l2Concurrency } =
-    resolveStreamingWorkflowKnobs(input);
+  const {
+    queryBatchSize,
+    l1Concurrency,
+    topKCap,
+    l2Concurrency,
+    l1MicroBatchSize,
+    l1MicroBatchConcurrency,
+  } = resolveStreamingWorkflowKnobs(input);
 
   let currentStage: DiscoveryRunStage = 'plan';
   let queriesTotal = 0;
@@ -182,88 +387,40 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
       canonicalUpserted: canonicalCount,
     });
 
-    // ── Stage L1: per-company single-activity Raw HTTP-first extraction + unified fit-v3 ──
+    // ── Stage L1: micro-batched fast-tier AI fit (patched) or legacy per-company replay path ──
     currentStage = 'fit';
-    for (let i = 0; i < l0Summary.companyIds.length; i += l1Concurrency) {
-      const batch = l0Summary.companyIds.slice(i, i + l1Concurrency);
-      const settled = await Promise.allSettled(
-        batch.map((companyId) =>
-          streamingActivities.processStreamingL1Company({
-            ...authority,
-            runId: input.runId,
-            icpId: input.icpId,
-            companyId,
-          }),
-        ),
-      );
-      for (const item of settled) {
-        if (item.status === 'fulfilled') {
-          l1Results.push(item.value);
-        } else {
-          if (isCancellation(item.reason) || isExecutionControlError(item.reason)) {
-            throw item.reason;
-          }
-          l1Failed += 1;
-        }
-      }
-    }
-
-    // ── Stage L2: Top-K bounded enrichment + website watch registration ──
-    const topK = selectTopKStreamingCompanies(l1Results, topKCap);
-    l2Selected = topK.length;
-    currentStage = 'contacts';
-    await streamingActivities.startStreamingL2Stage({
-      ...authority,
+    const l1Outcome = await runStreamingL1Stage({
+      authority,
       runId: input.runId,
       icpId: input.icpId,
-      topKCap,
-      selectedCount: topK.length,
+      companyIds: l0Summary.companyIds,
+      l1Concurrency,
+      l1MicroBatchSize,
+      l1MicroBatchConcurrency,
+      l1Results,
     });
-    const managedContactEnrichment = patched('streaming-contact-enrichment-v1');
+    l1Failed = l1Outcome.failed;
 
-    for (let i = 0; i < topK.length; i += l2Concurrency) {
-      const batch = topK.slice(i, i + l2Concurrency);
-      const settled = await Promise.allSettled(
-        batch.map((candidate, offset) =>
-          streamingActivities.enrichStreamingTopKCompany({
-            ...authority,
-            runId: input.runId,
-            icpId: input.icpId,
-            companyId: candidate.companyId,
-            ...(managedContactEnrichment && candidate.verdict === 'match' && i + offset < MAX_RUN_ENRICH_COMPANIES
-              ? { enrichmentSlot: i + offset }
-              : {}),
-          }),
-        ),
-      );
-      for (const item of settled) {
-        if (item.status === 'fulfilled') {
-          l2Enriched += 1;
-          l2ContactsFound += item.value.contactsCreated;
-        } else {
-          if (isCancellation(item.reason) || isExecutionControlError(item.reason)) {
-            throw item.reason;
-          }
-          l2Failed += 1;
-        }
-      }
-    }
-
-    if (topK.length > 0) {
-      currentStage = 'watches';
-      try {
-        const watched = await streamingActivities.registerWatchesForRun({
-          ...authority,
-          runId: input.runId,
-          icpId: input.icpId,
-        });
-        watchesRegistered = watched.registered;
-      } catch (watchError) {
-        if (isCancellation(watchError) || isExecutionControlError(watchError)) {
-          throw watchError;
-        }
-      }
-    }
+    // ── Stage L2: decoupled async child workflow (patched) or legacy inline L2 replay path ──
+    const topK = selectTopKStreamingCompanies(l1Results, topKCap);
+    l2Selected = topK.length;
+    const l2Outcome = await runStreamingL2Stage({
+      authority,
+      runId: input.runId,
+      icpId: input.icpId,
+      topK,
+      topKCap,
+      l2Concurrency,
+      setStage: (stage) => {
+        currentStage = stage;
+      },
+    });
+    const usesAsyncL2 = l2Outcome.usesAsyncL2;
+    const l2WorkflowId = l2Outcome.l2WorkflowId;
+    l2Enriched = l2Outcome.l2Enriched;
+    l2ContactsFound = l2Outcome.l2ContactsFound;
+    l2Failed = l2Outcome.l2Failed;
+    watchesRegistered = l2Outcome.watchesRegistered;
 
     const status = resolveStreamingOutcome({
       l0QueriesFailed: queriesFailed,
@@ -280,6 +437,9 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
         planId: input.planId,
         icpId: input.icpId,
         status,
+        ...(usesAsyncL2 && l2WorkflowId
+          ? { l2AsyncDispatched: true, l2WorkflowId }
+          : {}),
         summary: {
           queriesTotal,
           queriesCompleted,

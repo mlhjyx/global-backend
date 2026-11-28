@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { Inject, Module, type OnModuleDestroy } from '@nestjs/common';
 import { DiscoveryService } from './discovery.service';
 import { ContactEnrichmentService, CONTACT_ENRICHMENT_SAFETY_EXECUTOR } from './enrich-contacts.service';
 import { DiscoveryController } from './discovery.controller';
@@ -19,8 +19,10 @@ import { ExecutionBudgetAuthorityService } from '../execution-budget/execution-b
 import { createFailClosedSafetyExecutor, createManagedContactEnrichmentSafety } from '../enrichment/safety/contact-enrichment-safety.composition';
 import { ContactEnrichmentResultsController, CONTACT_ENRICHMENT_RESULTS_PORT } from '../enrichment/safety/contact-enrichment-results.controller';
 import { ContactEnrichmentQualityFactsController } from '../enrichment/safety/contact-enrichment-quality-facts.controller';
+import { createSharedFactsHookFromEnv, SharedFactsStreamingHook } from './streaming/shared-facts-hook';
 
 const CONTACT_ENRICHMENT_SAFETY_COMPOSITION = Symbol('CONTACT_ENRICHMENT_SAFETY_COMPOSITION');
+export const SHARED_POOL_RECALL_PORT = Symbol('SHARED_POOL_RECALL_PORT');
 
 @Module({
   imports: [ExecutionBudgetModule],
@@ -87,7 +89,26 @@ const CONTACT_ENRICHMENT_SAFETY_COMPOSITION = Symbol('CONTACT_ENRICHMENT_SAFETY_
         }),
       inject: [ModelGateway, PrismaService, LangfuseRuntimeTelemetryService, TOOL_BROKER],
     },
+    {
+      provide: SharedFactsStreamingHook,
+      useFactory: (prisma: PrismaService) =>
+        createSharedFactsHookFromEnv(process.env, { pgReader: prisma }),
+      inject: [PrismaService],
+    },
+    {
+      provide: SHARED_POOL_RECALL_PORT,
+      useExisting: SharedFactsStreamingHook,
+    },
   ],
-  exports: [DiscoveryProviderRegistry],
+  exports: [DiscoveryProviderRegistry, SharedFactsStreamingHook, SHARED_POOL_RECALL_PORT],
 })
-export class DiscoveryModule {}
+export class DiscoveryModule implements OnModuleDestroy {
+  constructor(
+    @Inject(SharedFactsStreamingHook)
+    private readonly sharedFacts: SharedFactsStreamingHook,
+  ) {}
+
+  async onModuleDestroy(): Promise<void> {
+    await this.sharedFacts.close().catch(() => undefined);
+  }
+}

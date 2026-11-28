@@ -38,6 +38,7 @@ import { isSyntheticDiscoveryProvenance } from '../discovery/evidence-license';
 import { collectProductReadPage } from '../discovery/product-read-pagination';
 import { isLeadScored, leadQueueBasis, summarizeLeadQueues, withQueueBasis } from './lead-queue-basis';
 import { isLeadAcceptBlockedByFit } from './lead-fit-score';
+import { buildLeadCandidatesWhere, buildLeadListWhere, filterVisibleLeadRows, judgedLeadWhereFilter } from './lead-query-hygiene';
 
 /** 列表/详情行的队列依据探针：只取一条 reject 裁决（有界），不把裁决历史拉进行。 */
 const REJECT_DECISION_PROBE = { where: { action: 'reject' }, select: { id: true }, take: 1 } as const;
@@ -102,6 +103,7 @@ export class LeadService {
       queue?: string;
       limit: number;
       cursor?: string;
+      includeUnjudged?: boolean;
     },
   ) {
     const runPrefix = opts.runId ? `qualify:${opts.runId}:` : undefined;
@@ -111,20 +113,15 @@ export class LeadService {
         cursor: opts.cursor,
         fetchBatch: (cursor, take) =>
           tx.lead.findMany({
-            where: {
-              ...(opts.icpId ? { icpId: opts.icpId } : {}),
-              ...(opts.queue ? { queue: opts.queue } : {}),
-              ...(runPrefix
-                ? { scoreDetail: { path: ['candidateBatchRef'], string_starts_with: runPrefix } }
-                : {}),
-            },
+            where: buildLeadCandidatesWhere({ ...opts, runPrefix }),
             take,
             ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
             orderBy: [{ scoredAt: { sort: 'desc', nulls: 'last' } }, { id: 'asc' }],
           }),
         projectProductRows: async (rows) => {
+          const visible = filterVisibleLeadRows(rows, opts.includeUnjudged);
           const companies = await tx.canonicalCompany.findMany({
-            where: { id: { in: rows.map((row) => row.canonicalCompanyId) } },
+            where: { id: { in: visible.map((row) => row.canonicalCompanyId) } },
             select: {
               id: true,
               name: true,
@@ -135,7 +132,7 @@ export class LeadService {
             },
           });
           const byId = new Map(companies.map((company) => [company.id, company]));
-          return rows.map((lead) => ({
+          return visible.map((lead) => ({
             cursor: lead.id,
             value: {
               lead_id: lead.id,
@@ -163,6 +160,7 @@ export class LeadService {
       status?: string;
       limit: number;
       cursor?: string;
+      includeUnjudged?: boolean;
     },
   ) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
@@ -171,11 +169,7 @@ export class LeadService {
         cursor: opts.cursor,
         fetchBatch: (cursor, take) =>
           tx.lead.findMany({
-            where: {
-              ...(opts.icpId ? { icpId: opts.icpId } : {}),
-              ...(opts.queue ? { queue: opts.queue } : {}),
-              ...(opts.status ? { status: opts.status as never } : {}),
-            },
+            where: buildLeadListWhere(opts),
             take,
             ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
             // nulls last：fit 门先建的 Lead 尚无分（totalScore=null），PG 默认 DESC NULLS FIRST 会把
@@ -184,9 +178,10 @@ export class LeadService {
             include: { decisions: REJECT_DECISION_PROBE },
           }),
         projectProductRows: async (rows) => {
+          const visible = filterVisibleLeadRows(rows, opts.includeUnjudged);
           // 附公司摘要（跨表查询而非 include：lead 与 canonical 无 Prisma relation）
           const companies = await tx.canonicalCompany.findMany({
-            where: { id: { in: rows.map((lead) => lead.canonicalCompanyId) } },
+            where: { id: { in: visible.map((lead) => lead.canonicalCompanyId) } },
             select: { id: true, name: true, domain: true, country: true, industry: true, employeeCount: true, status: true, attributes: true },
           });
           const channelSummaries = await loadLeadListChannelSummaries(tx, companies);
@@ -198,7 +193,7 @@ export class LeadService {
             : [];
           const quarantinedCompanyIds = new Set(evidenceRows.filter(isSyntheticDiscoveryProvenance).map((e) => e.entityId));
           const byId = new Map(companies.map(({ status: _s, attributes: _a, ...summary }) => [summary.id, summary]));
-          return rows
+          return visible
             .filter((lead) => !quarantinedCompanyIds.has(lead.canonicalCompanyId))
             .map(({ decisions, ...lead }) => {
               const channelSummary = channelSummaries.get(lead.canonicalCompanyId);
@@ -889,15 +884,16 @@ export class LeadService {
    * 按 (queue, status) 分组计数（`_count.totalScore` = COUNT(total_score)），再聚合「REJECTED 且有
    * reject 裁决」的条数——评分阶段自己也写 REJECTED，只凭状态分不出人工拒绝。
    */
-  queueSummary(ctx: RequestContext, icpId: string) {
+  queueSummary(ctx: RequestContext, icpId: string, includeUnjudged?: boolean) {
+    const judgedFilter = judgedLeadWhereFilter(includeUnjudged);
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const rows = await tx.lead.groupBy({
         by: ['queue', 'status'],
-        where: { icpId },
+        where: { icpId, ...judgedFilter },
         _count: { _all: true, totalScore: true },
       });
       const humanRejected = await tx.lead.aggregate({
-        where: { icpId, status: 'REJECTED', decisions: { some: { action: 'reject' } } },
+        where: { icpId, status: 'REJECTED', ...judgedFilter, decisions: { some: { action: 'reject' } } },
         _count: { _all: true, totalScore: true },
       });
       return summarizeLeadQueues(rows, humanRejected._count);
