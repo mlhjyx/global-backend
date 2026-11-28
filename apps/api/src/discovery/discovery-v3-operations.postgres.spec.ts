@@ -409,7 +409,30 @@ describe.skipIf(!adminUrl || !process.env.APP_DATABASE_URL)('discovery v3 operat
         expect(events).toMatchObject([{ payload: { executionContractVersion: 3, status: 'PARTIAL', cost: 0.007742 } }]);
       } else {
         const result = await executor.execute(command, new AbortController().signal, 1);
-        expect(result.summary).toMatchObject(stats);
+        let failureContext: string | undefined;
+        if (result.summary.manufacturerEvidenceCount !== stats.manufacturerEvidenceCount) {
+          const lookupCalls = findManufacturer.mock.calls.length;
+          const pageFetchCalls = site.mock.calls.filter(([url]) => url === manufacturerUrl).length;
+          const run = { workspaceId: command.workspaceId, runId: command.runId };
+          const [receipts, evidenceRows] = await Promise.all([
+            owner.discoveryV3Operation.findMany({
+              where: { ...run, step: { startsWith: 'manufacturer/' } },
+              orderBy: [{ ordinal: 'asc' }, { method: 'asc' }],
+              select: { action: true, method: true, status: true, ack: true },
+              take: 4,
+            }),
+            owner.discoveryV3ManufacturerEvidence.count({ where: run }),
+          ]).catch(() => [null, null] as const);
+          failureContext = `Manufacturer fixture: ${JSON.stringify({
+            lookupCalls,
+            pageFetchCalls,
+            receipts: receipts?.map(({ action, method, status, ack }) => ({
+              action, method, status, acknowledged: ack !== null,
+            })) ?? 'unavailable',
+            evidenceRows,
+          })}`;
+        }
+        expect(result.summary, failureContext).toMatchObject(stats);
         await expect(executor.execute(command, new AbortController().signal, 1)).resolves.toEqual(result);
       }
     } finally {
