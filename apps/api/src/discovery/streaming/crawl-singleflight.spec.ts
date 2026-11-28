@@ -170,4 +170,65 @@ describe('CrawlSingleflight (Wave 2 Track B)', () => {
     expect(redis.get).not.toHaveBeenCalled();
     expect(redis.set).not.toHaveBeenCalled();
   });
+
+  it('does not emit unhandledRejection when leader rejects with zero followers', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const sf = new CrawlSingleflight({ redis: null });
+      const boom = new Error('leader_failed');
+      await expect(
+        sf.run('gautzsch-muenchen.de', async () => {
+          throw boom;
+        }),
+      ).rejects.toBe(boom);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('lets in-process follower retry fresh after leader rejection with zero unhandledRejection', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      const sf = new CrawlSingleflight({ redis: null });
+      let rejectLeader!: (err: Error) => void;
+      const leaderGate = new Promise<never>((_resolve, reject) => {
+        rejectLeader = reject;
+      });
+      const leaderBoom = new Error('leader_reset');
+      let attempts = 0;
+
+      const leaderPromise = sf.run('retry-after-fail.de', async () => {
+        attempts += 1;
+        return leaderGate;
+      });
+      const followerPromise = sf.run('retry-after-fail.de', async () => {
+        attempts += 1;
+        return { recovered: true };
+      });
+
+      rejectLeader(leaderBoom);
+
+      await expect(leaderPromise).rejects.toBe(leaderBoom);
+      const followerOutcome = await followerPromise;
+      expect(followerOutcome.value).toEqual({ recovered: true });
+      expect(followerOutcome.coalesced).toBe(false);
+      expect(followerOutcome.leader).toBe(true);
+      expect(attempts).toBe(2);
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

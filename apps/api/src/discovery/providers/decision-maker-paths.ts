@@ -11,6 +11,7 @@
  */
 import { inferCountryFromCcTld } from '../domain-country';
 import { stripHtml } from '../impressum/impressum-extract';
+import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 
@@ -127,7 +128,7 @@ export async function probeSitemapPeopleUrls(
     if (status < 200 || status >= 300 || !res.data?.text) return [];
     return extractPeopleUrlsFromSitemapXml(res.data.text, host, scoreUrl);
   } catch (err) {
-    if (isExecutionControlError(err)) throw err;
+    if (!isPublicHttpTransportFailure(err) && isExecutionControlError(err)) throw err;
     return [];
   }
 }
@@ -160,7 +161,7 @@ export async function probeGuessedPeoplePageHttpFirst(
     }
     return { kind: 'fallback_browser' };
   } catch (err) {
-    if (isExecutionControlError(err)) throw err;
+    if (!isPublicHttpTransportFailure(err) && isExecutionControlError(err)) throw err;
     return { kind: 'fallback_browser' };
   }
 }

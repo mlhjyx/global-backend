@@ -1,4 +1,5 @@
 import { Prisma, PrismaClient } from "@prisma/client";
+import { scopedDatabaseTargetsAppDatabase } from "../runtime/scoped-database-principal";
 
 const PROVIDER_WIRE_STATEMENT_TIMEOUT_MS = 4_000;
 const UUID =
@@ -115,15 +116,7 @@ export function siteBuildProviderWireTargetsAppDatabase(
   writerUrl: string,
   appUrl: string,
 ): boolean {
-  const writer = databaseTarget(writerUrl);
-  const app = databaseTarget(appUrl);
-  return Boolean(
-    writer &&
-      app &&
-      writer.hostname === app.hostname &&
-      writer.port === app.port &&
-      writer.database === app.database,
-  );
+  return scopedDatabaseTargetsAppDatabase(writerUrl, appUrl);
 }
 
 export function withSiteBuildProviderWireStatementTimeout(value: string): string {

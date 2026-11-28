@@ -103,6 +103,78 @@ describe("SiteBuildProviderWireDatabase", () => {
     ).toThrow("SITE_BUILD_PROVIDER_WIRE_DATABASE_EXPECTATION_INVALID");
   });
 
+  it("allows PgBouncer pooled APP_DATABASE_URL (:6432?pgbouncer=true) with direct :5432 writer on same host/db while failing closed on mismatches", () => {
+    const pooledAppUrl =
+      "postgresql://app_user:app-secret@127.0.0.1:6432/global_dev?pgbouncer=true&connection_limit=15";
+    const defaultPortWriterUrl =
+      "postgresql://site_build_provider_wire_writer:secret@127.0.0.1/global_dev";
+
+    // Positive: direct :5432 (or implicit default 5432) writer + PgBouncer :6432?pgbouncer=true app URL
+    expect(siteBuildProviderWireTargetsAppDatabase(LOGIN_URL, pooledAppUrl)).toBe(
+      true,
+    );
+    expect(
+      siteBuildProviderWireTargetsAppDatabase(defaultPortWriterUrl, pooledAppUrl),
+    ).toBe(true);
+    expect(
+      createSiteBuildProviderWireDatabaseFromEnv(
+        {
+          SITE_BUILD_PROVIDER_WIRE_DATABASE_URL: LOGIN_URL,
+          APP_DATABASE_URL: pooledAppUrl,
+        },
+        () => ({}) as never,
+        MIGRATION_REVISION,
+      ),
+    ).toBeInstanceOf(SiteBuildProviderWireDatabase);
+
+    // Negative: host mismatch even with pgbouncer=true
+    expect(
+      siteBuildProviderWireTargetsAppDatabase(
+        "postgresql://site_build_provider_wire_writer:secret@other-host:5432/global_dev",
+        pooledAppUrl,
+      ),
+    ).toBe(false);
+    // Negative: database mismatch even with pgbouncer=true
+    expect(
+      siteBuildProviderWireTargetsAppDatabase(
+        LOGIN_URL,
+        "postgresql://app_user:app-secret@127.0.0.1:6432/other_db?pgbouncer=true",
+      ),
+    ).toBe(false);
+    // Negative: unpooled port mismatch (missing pgbouncer=true)
+    expect(
+      siteBuildProviderWireTargetsAppDatabase(
+        LOGIN_URL,
+        "postgresql://app_user:app-secret@127.0.0.1:6432/global_dev",
+      ),
+    ).toBe(false);
+    // Negative: writer on arbitrary non-5432 port mismatch
+    expect(
+      siteBuildProviderWireTargetsAppDatabase(
+        "postgresql://site_build_provider_wire_writer:secret@127.0.0.1:5433/global_dev",
+        pooledAppUrl,
+      ),
+    ).toBe(false);
+    // Negative: writer itself flagged pgbouncer=true on cross-port
+    expect(
+      siteBuildProviderWireTargetsAppDatabase(
+        `${LOGIN_URL}?pgbouncer=true`,
+        pooledAppUrl,
+      ),
+    ).toBe(false);
+    expect(() =>
+      createSiteBuildProviderWireDatabaseFromEnv(
+        {
+          SITE_BUILD_PROVIDER_WIRE_DATABASE_URL: LOGIN_URL,
+          APP_DATABASE_URL:
+            "postgresql://app_user:app-secret@127.0.0.1:6432/global_dev",
+        },
+        () => ({}) as never,
+        MIGRATION_REVISION,
+      ),
+    ).toThrow("SITE_BUILD_PROVIDER_WIRE_DATABASE_EXPECTATION_INVALID");
+  });
+
   it("accepts only one dedicated login with exactly app_user and runtime_worker memberships", () => {
     expect(isAuthorizedSiteBuildProviderWirePrincipal(principal())).toBe(true);
     expect(isAuthorizedSiteBuildProviderWirePrincipal(undefined)).toBe(false);

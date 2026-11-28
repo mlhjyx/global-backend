@@ -126,6 +126,7 @@ export class CrawlSingleflight {
 
     const promise = execute();
     const valuePromise = promise.then((outcome) => outcome.value);
+    valuePromise.catch(() => undefined);
     this.inFlight.set(key, valuePromise);
     try {
       return await promise;

@@ -714,7 +714,6 @@ export function createRun2PipelineActivities(deps: {
           );
           if (result.matched) hits.push({ key: enricher.key, result });
         } catch (error) {
-          if (shouldRethrowSignalEnricherError(error)) throw error;
           if (artifactSubjectSkipReason(error)) {
             subjectDenied = true;
             break;
@@ -725,6 +724,7 @@ export function createRun2PipelineActivities(deps: {
             );
             continue;
           }
+          if (shouldRethrowSignalEnricherError(error)) throw error;
           /* 单信号源失败不影响其余 */
         }
       }

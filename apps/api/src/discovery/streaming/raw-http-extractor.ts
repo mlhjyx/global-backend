@@ -1,5 +1,6 @@
 import { captureCompanyContactNavigation } from '../../adapters/company-contact-navigation';
 import { COMPANY_NAVIGATION_RECIPE } from '../../adapters/company-navigation';
+import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import {
   DEFAULT_HTTP_FIRST_CACHE_MAX_CHARS,
   extractHttpFirstPageFromHtml,
@@ -107,11 +108,14 @@ interface PageFetchOutcome {
 }
 
 function shouldRethrowBrokerError(error: unknown): boolean {
-  return (
-    isExecutionControlError(error) ||
+  if (
     error instanceof BudgetExceededError ||
     error instanceof BudgetOperationReplayError
-  );
+  ) {
+    return true;
+  }
+  if (isPublicHttpTransportFailure(error)) return false;
+  return isExecutionControlError(error);
 }
 
 /** Law 2 (#30): detect apex TLS/socket failures eligible for single www. prefix retry. */
