@@ -22,19 +22,38 @@ function world(attemptOutcome = 'error', otherOutcome?: string) {
   let ref: string | null = null;
   let depth = 0;
   let present = true;
+  let runStatus: 'RUNNING' | 'DONE' | 'PARTIAL' | 'FAILED' | 'CANCELLED' = 'RUNNING';
   let legacyExecution = false;
   let companySuppressed = false;
   let attempted = true;
+  const claimSqls: string[] = [];
   const queryRaw = vi.fn(async (strings: TemplateStringsArray, ...values: unknown[]) => {
     const sql = strings.join('$');
     expect(sql).not.toMatch(/\b(?:execution_budget_authority|tool_budget_account|tool_budget_operation)\b/);
     if (sql.includes('UPDATE public.discovery_company_job')) {
       if (sql.includes('contact_enrichment_operation_ref IS NULL')) {
+        claimSqls.push(sql);
         expect(sql).toContain('public.canonical_company');
         expect(sql).toContain('public.discovery_run');
         expect(sql).toContain("j.verdict_deep = 'match'");
+        const inMatch = sql.match(/r\.status\s+IN\s*\(([^)]+)\)/);
+        const eqMatch = sql.match(/r\.status\s*=\s*'([^']+)'/);
+        const allowedRunStatuses = inMatch
+          ? [...inMatch[1].matchAll(/'([A-Z_]+)'/g)].map((m) => m[1])
+          : eqMatch
+            ? [eqMatch[1]]
+            : [];
         const [operationRef, workspace, run, company] = values;
-        if (state !== null || !present || workspace !== workspaceId || run !== runId || company !== companyId) return [];
+        if (
+          state !== null ||
+          !present ||
+          !allowedRunStatuses.includes(runStatus) ||
+          workspace !== workspaceId ||
+          run !== runId ||
+          company !== companyId
+        ) {
+          return [];
+        }
         if (legacyExecution && sql.includes('FROM public.contact_enrichment_execution')) {
           expect(sql).toContain('e.workspace_id = j.workspace_id');
           expect(sql).toContain('e.company_id = j.canonical_company_id');
@@ -94,7 +113,9 @@ function world(attemptOutcome = 'error', otherOutcome?: string) {
   } as WorkspaceEnrichmentTransactions;
   return {
     database, queryRaw,
+    claimSqls,
     current: () => ({ depth, state, ref }),
+    setRunStatus: (status: 'RUNNING' | 'DONE' | 'PARTIAL' | 'FAILED' | 'CANCELLED') => { runStatus = status; },
     removeCompany: () => { present = false; },
     seedLegacyExecution: () => { legacyExecution = true; },
     suppressCompany: () => { companySuppressed = true; },
@@ -212,5 +233,37 @@ describe('bypass streaming enrichment execution readback', () => {
     await runBypassStreamingContactEnrichment(x.database, address, execute);
     expect(execute).not.toHaveBeenCalled();
     expect(x.current()).toMatchObject({ state: null, ref: null });
+  });
+
+  it('claims bypass enrichment during async L2 when discovery_run is RUNNING, DONE, or PARTIAL, and rejects FAILED or CANCELLED', async () => {
+    for (const status of ['RUNNING', 'DONE', 'PARTIAL'] as const) {
+      const x = world();
+      x.setRunStatus(status);
+      const execute = vi.fn(async () => ({}));
+      await runBypassStreamingContactEnrichment(x.database, address, execute);
+      expect(x.claimSqls, status).toHaveLength(1);
+      expect(x.claimSqls[0], status).toMatch(
+        /r\.status\s+IN\s*\(\s*'RUNNING'\s*,\s*'DONE'\s*,\s*'PARTIAL'\s*\)/,
+      );
+      expect(x.claimSqls[0], status).not.toMatch(/r\.status\s*=\s*'RUNNING'/);
+      expect(execute, status).toHaveBeenCalledOnce();
+      expect(x.current(), status).toMatchObject({
+        state: 'COMPLETED',
+        ref: expect.stringMatching(/^[a-f0-9]{64}$/),
+      });
+    }
+
+    for (const status of ['FAILED', 'CANCELLED'] as const) {
+      const x = world();
+      x.setRunStatus(status);
+      const execute = vi.fn(async () => ({}));
+      await runBypassStreamingContactEnrichment(x.database, address, execute);
+      expect(x.claimSqls, status).toHaveLength(1);
+      expect(x.claimSqls[0], status).toMatch(
+        /r\.status\s+IN\s*\(\s*'RUNNING'\s*,\s*'DONE'\s*,\s*'PARTIAL'\s*\)/,
+      );
+      expect(execute, status).not.toHaveBeenCalled();
+      expect(x.current(), status).toMatchObject({ state: null, ref: null });
+    }
   });
 });
