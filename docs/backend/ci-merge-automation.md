@@ -3,7 +3,7 @@
 > 生命周期：`GUIDE`
 > 生命周期依据：CI、审查与合并的现行流程；2026-09-21 随 #548–#553 更新
 
-> 2026-09-21 起，当前开发主体是 Claude Code；Codex 只在 Claude Code 指派下执行边界明确的任务。旧 Claude `merge-judge` workflow 已退役；合并遵循 `DEC-AIDEV-004`：开发代理独立审查通过、必需检查全绿并满足其余门后可 squash 合并，不包括 ruleset/仓库设置/权限变更、部署发布与付费调用。权威简版见 [AGENTS.md §8](../../AGENTS.md)。
+> 日常开发与专项授权见 [AGENTS.md §5](../../AGENTS.md)。旧 Claude `merge-judge` workflow 已退役；合并遵循 `DEC-AIDEV-004`：开发代理独立审查通过、必需检查全绿并满足其余门后可 squash 合并，不包括 ruleset/仓库设置/权限变更、部署发布与付费调用。
 
 ## 合并模型
 
@@ -203,7 +203,7 @@ Release Bundle 中的 `CHECK_RUN`、`GITHUB_REVIEW`、`SIGNED_AUTHORIZATION`、m
 2. 按 [CONTRIBUTING.md](../../CONTRIBUTING.md) 跑 lint/build/test；provider/采集/富集另附真源验证。
 3. 开 PR 后等待 required-context 清单中的 CI、Security 与 Governance 门，触发独立 review，逐条处置 inline comment 并 resolve。
 4. 向用户报告改动、风险、验证和未完成项；按用户对当次 PR 的明确授权合并，或在 `DEC-AIDEV-004` 常设授权下于独立审查通过、必需检查在当前 head 全绿、审查线程清零，且 PR 与最新 main 的组合已在本地复核（ruleset 不再强制 strict）后合并。
-5. 合并后在 `/global/backend` 运行 `node scripts/governance-main-worktree-sync.mjs apply`，以 fetch 后解析出的 `origin/main` 精确 commit 做纯 fast-forward；若远端 PR/分支由另一会话处理，它只交接已合入的精确 SHA，本地会话仍独立 fetch 和验证，不从通知推导 merge 授权。同步脚本遇到 HOLD 时保留现场并单独审计，不 stash/reset/clean。**worktree 与本地分支按「PR 合入即删」处理**（`CONTRIBUTING.md` 与工作区 `/global/CLAUDE.md`）：满足 worktree runbook §4 清理门 1–5 后即 `git worktree remove` 并删除本地分支，不需要逐次用户授权；只允许删除本任务自己的 worktree，其他会话的 worktree 由其 owner 处置。需要保留现场用于跨会话审计时，按 [worktree 管理 runbook](worktree-management.md) 登记理由，复查完成后删除。
+5. xin 根仓的同步按[工作树手册 §2.2](worktree-management.md#22-根-main-受控跟随)与 `/global/AGENTS.md` §3 执行。远端合入且本地同步获授权后，先确认快进与路径覆盖风险，再用 `git pull --ff-only origin main`。仓内同步脚本的 `status` 用于只读检查，`apply` 适用于其另行授权的运行场合。另一会话的通知仅交接精确合入 SHA，本地会话仍须分别核对合入授权与同步前提。遇到分歧、HOLD 或未交付内容时保留现场并单独核查，禁止 stash、reset 或 clean。**worktree 与本地分支按「PR 合入即删」处理**（`CONTRIBUTING.md` 与工作区 `/global/CLAUDE.md`）：满足 worktree runbook §4 清理门 1–5 后即 `git worktree remove` 并删除本地分支，不需要逐次用户授权；只允许删除本任务自己的 worktree，其他会话的 worktree 由其 owner 处置。需要保留现场用于跨会话审计时，按 [worktree 管理 runbook](worktree-management.md) 登记理由，复查完成后删除。
 
 ## Changelog 片段的汇编
 
