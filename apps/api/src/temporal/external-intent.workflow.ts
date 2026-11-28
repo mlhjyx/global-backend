@@ -15,6 +15,15 @@ function isDurableBudgetFailure(error: unknown, depth = 0): boolean {
   return isDurableBudgetFailure(record.cause, depth + 1);
 }
 
+function isPlatformWriterUnavailable(error: unknown, depth = 0): boolean {
+  if (!error || typeof error !== 'object' || depth > 4) return false;
+  const record = error as Record<string, unknown>;
+  const tokens = [record.code, record.type, record.name, record.message]
+    .filter((value): value is string => typeof value === 'string');
+  if (tokens.some((value) => value.includes('DOMAIN_ACK_PLATFORM_TRANSACTION_UNAVAILABLE'))) return true;
+  return isPlatformWriterUnavailable(record.cause, depth + 1);
+}
+
 const acts = proxyActivities<ExternalIntentActivities>({
   // 摄取活动对**全部** ACTIVE ICP 的唯一 TED/openFDA 指纹逐个有界分页——查询面多的 workspace 下时长可观，
   // 10min 易在触到尾部指纹前超时并整体重试。放宽到 30min 给全目标工作量足够 headroom（#56 P2）。
@@ -45,6 +54,15 @@ export interface ExternalIntentSweepResult {
 /** 投影循环里每处理 K 个 ICP 就在批次头重读一次 kill-switch 快照（把 sweep 中途翻闸的 stale 窗口封到 ≤K）。 */
 const LIVE_REFRESH_EVERY = 25;
 
+async function expireStaleSignalsSafe(): Promise<number> {
+  try {
+    return (await acts.expireStaleSignals()).expired;
+  } catch (err) {
+    if (!isPlatformWriterUnavailable(err)) throw err;
+    return 0;
+  }
+}
+
 export async function externalIntentSweepWorkflow(
   input?: { limit?: number; liveRefreshEvery?: number },
 ): Promise<ExternalIntentSweepResult> {
@@ -61,7 +79,9 @@ export async function externalIntentSweepWorkflow(
   if (!tedEnabled && !openfdaEnabled && !samgovEnabled) return agg; // 三 provider 全停 → 不跑
 
   // 状态机先行：过期信号翻 EXPIRED，本轮投影绝不吃过期需求。
-  agg.expiredSignals = (await acts.expireStaleSignals()).expired;
+  // customer-worker 不持有 platformWriter（最小权限隔离），遇到平台写入不可用时降级跳过过期翻转，
+  // 仍继续执行只读投影与租户复算，避免 6h sweep 整轮崩溃。
+  agg.expiredSignals = await expireStaleSignalsSafe();
 
   // 逐 ICP 确定性解析（零出网）；单 ICP 解析失败记录后继续。
   const resolved: ResolvedIntentTarget[] = [];

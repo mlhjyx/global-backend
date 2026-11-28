@@ -260,6 +260,20 @@ describe('HunterProvider.findEmail：HTTP 契约（/v2/email-finder）', () => {
         costMicrousd: 0,
       });
     }
+
+    const quota429 = new HunterProvider(
+      resolveHunterConfig({ HUNTER_API_KEY: 'k' }),
+      vi.fn(async () =>
+        jsonResponse(429, { errors: [{ id: 'usage_limit', details: 'You have exceeded your monthly quota' }] }),
+      ),
+    );
+    expect(await quota429.findEmail(INPUT)).toMatchObject({
+      status: 'error',
+      errorCode: 'quota_exhausted',
+      retryable: false,
+      costMicrousd: 0,
+      detail: 'hunter_http_429_quota_exhausted',
+    });
   });
 
   it('支持同集团跨国别 TLD 邮箱（如 enpal.com → @enpal.de、memodo.it → @memodo.de），仍拒绝无关域', async () => {

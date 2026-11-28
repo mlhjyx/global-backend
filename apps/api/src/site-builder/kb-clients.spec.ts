@@ -126,6 +126,31 @@ describe('R2-A2 typed KB dependency errors', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  it('managed_api 模式支持 EMBEDDINGS_SEND_DIMENSIONS=true 透传 1024 维 dimensions 参数', async () => {
+    vi.stubEnv('EMBEDDINGS_BACKEND', 'managed_api');
+    vi.stubEnv('EMBEDDINGS_URL', 'http://127.0.0.1:3001/v1');
+    vi.stubEnv('EMBEDDINGS_MODEL', 'text-embedding-3-small');
+    vi.stubEnv('EMBEDDINGS_SEND_DIMENSIONS', 'true');
+    vi.stubEnv('EMBEDDINGS_API_KEY', 'managed-embed-key');
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({ data: [{ index: 0, embedding: Array(1024).fill(0.25) }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new EmbeddingsClient();
+    client.onModuleInit();
+    await expect(client.embed(['solar pv inverter'])).resolves.toHaveLength(1);
+    expect(JSON.parse(fetchMock.mock.calls[0][1]?.body as string)).toEqual({
+      model: 'text-embedding-3-small',
+      input: ['solar pv inverter'],
+      dimensions: 1024,
+    });
+  });
+
   it.each([401, 403])('embedding 网关 %i 是终止型凭证/授权配置错误', async (status) => {
     vi.stubGlobal(
       'fetch',

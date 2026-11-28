@@ -7,7 +7,10 @@
  * together with the platform workflow that declares it. Tenant calls and any
  * scope/tool combination outside this list keep the G3 subject-binding hold.
  */
-export const TRANSIENT_RESULT_SCOPES = ['platform_channel_crawl'] as const;
+export const TRANSIENT_RESULT_SCOPES = [
+  'platform_channel_crawl',
+  'platform_intent_watch',
+] as const;
 
 export type TransientResultScope = (typeof TRANSIENT_RESULT_SCOPES)[number];
 

@@ -318,4 +318,46 @@ describe('WebsiteWatchService', () => {
       status: 'REPLAYED', executionResult: authoritative,
     }));
   });
+
+  it('marks sourceFetch FAILED when watch throws mid-flight and reaps stale RUNNING rows in purgeStaleEvents', async () => {
+    const boom = new Error('transient watch failure');
+    const failing = new WebsiteWatchService({
+      prisma: prisma as unknown as PrismaService,
+      fetcher: {
+        fetch: async () => {
+          throw boom;
+        },
+      },
+      platformWriter: prisma as never,
+    });
+    // Non-execution-control fetch errors are swallowed as page miss, so trigger error in sourceEntity.findMany
+    prisma.sourceEntity.findMany = async () => {
+      throw boom;
+    };
+    await expect(failing.watch('src1')).rejects.toBe(boom);
+    expect([...prisma.fetches.values()].at(-1)).toEqual(
+      expect.objectContaining({ status: 'FAILED', finishedAt: expect.any(Date) }),
+    );
+
+    const deleteMany = vi.fn(async () => ({ count: 2 }));
+    const updateMany = vi.fn(async () => ({ count: 5 }));
+    const reaperSvc = new WebsiteWatchService({
+      prisma: {
+        monitoredSource: { findMany: vi.fn(async () => [{ id: 'src1' }]) },
+      } as unknown as PrismaService,
+      fetcher,
+      platformWriter: {
+        sourceEntityChange: { deleteMany },
+        sourceFetch: { updateMany },
+      } as never,
+    });
+    const purged = await reaperSvc.purgeStaleEvents(90 * 86_400_000);
+    expect(purged).toEqual({ deleted: 2, reapedFetches: 5 });
+    expect(updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({ status: 'RUNNING', sourceId: { in: ['src1'] } }),
+        data: expect.objectContaining({ status: 'FAILED' }),
+      }),
+    );
+  });
 });

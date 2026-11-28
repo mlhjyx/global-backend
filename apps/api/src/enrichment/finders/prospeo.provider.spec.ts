@@ -232,6 +232,25 @@ describe('ProspeoProvider.findEmail：HTTP 契约', () => {
       errorCode: 'provider_unconfigured',
     });
     expect(fetchImpl).not.toHaveBeenCalled();
+
+    const quotaFetch = vi.fn(async () =>
+      jsonResponse(429, { error: true, error_code: 'INSUFFICIENT_CREDITS', message: 'Quota exhausted' }),
+    );
+    const sleepFn = vi.fn(async () => undefined);
+    const quotaProvider = new ProspeoProvider(
+      resolveProspeoConfig({ PROSPEO_API_KEY: 'k' }),
+      quotaFetch,
+      sleepFn,
+    );
+    expect(await quotaProvider.findEmail(INPUT)).toMatchObject({
+      status: 'error',
+      errorCode: 'quota_exhausted',
+      retryable: false,
+      costMicrousd: 0,
+      detail: 'prospeo_http_429_quota_exhausted',
+    });
+    expect(quotaFetch).toHaveBeenCalledTimes(1);
+    expect(sleepFn).not.toHaveBeenCalled();
   });
 
   it('supports QPS pacing, bounded 429 retry with Retry-After, and corporate-group email domains', async () => {

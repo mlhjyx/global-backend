@@ -16,6 +16,7 @@ import type { Prisma, PrismaClient } from '@prisma/client';
 
 export const CIRCUIT_WINDOW_MS = 15 * 60_000;
 export const CIRCUIT_OPEN_MS = 15 * 60_000;
+export const CIRCUIT_QUOTA_OPEN_MS = 6 * 60 * 60_000;
 export const CIRCUIT_ERROR_RATE = 0.2;
 export const CIRCUIT_MIN_SAMPLES = 5;
 export const CIRCUIT_CONSECUTIVE_FAILURES = 5;
@@ -29,6 +30,8 @@ export interface CircuitState {
   windowFailures: number;
   consecutiveFailures: number;
   openedAt: string | null;
+  /** 可选自定义熔断时长（例如配额耗尽/鉴权失败长冷却 6 小时；缺省用 CIRCUIT_OPEN_MS）。 */
+  openDurationMs?: number;
   /** HALF_OPEN 探针是否在途（在途时其它调用继续被拒，避免一次放一窝）。 */
   probeInFlight: boolean;
 }
@@ -59,6 +62,12 @@ export function parseCircuitState(config: unknown): CircuitState {
     typeof value === 'string' && !Number.isNaN(Date.parse(value)) ? value : null;
   const nonNegativeInt = (value: unknown): number =>
     typeof value === 'number' && Number.isInteger(value) && value >= 0 ? value : 0;
+  const openDurationMs =
+    typeof record.openDurationMs === 'number' &&
+    Number.isFinite(record.openDurationMs) &&
+    record.openDurationMs >= CIRCUIT_OPEN_MS
+      ? Math.trunc(record.openDurationMs)
+      : undefined;
   return {
     status,
     windowStartedAt: isoOrNull(record.windowStartedAt),
@@ -66,8 +75,15 @@ export function parseCircuitState(config: unknown): CircuitState {
     windowFailures: nonNegativeInt(record.windowFailures),
     consecutiveFailures: nonNegativeInt(record.consecutiveFailures),
     openedAt: isoOrNull(record.openedAt),
+    ...(openDurationMs !== undefined ? { openDurationMs } : {}),
     probeInFlight: record.probeInFlight === true,
   };
+}
+
+function effectiveOpenMs(state: CircuitState): number {
+  return state.openDurationMs && state.openDurationMs >= CIRCUIT_OPEN_MS
+    ? state.openDurationMs
+    : CIRCUIT_OPEN_MS;
 }
 
 /**
@@ -83,18 +99,23 @@ export function circuitAllowsCall(state: CircuitState, now: Date): boolean {
       return true;
     case 'OPEN': {
       if (state.openedAt === null) return true;
-      return now.getTime() - Date.parse(state.openedAt) >= CIRCUIT_OPEN_MS;
+      return now.getTime() - Date.parse(state.openedAt) >= effectiveOpenMs(state);
     }
     case 'HALF_OPEN':
       return !state.probeInFlight;
   }
 }
 
-function openState(state: CircuitState, now: Date): CircuitState {
+function openState(state: CircuitState, now: Date, openDurationMs?: number): CircuitState {
+  const duration =
+    openDurationMs && openDurationMs >= CIRCUIT_OPEN_MS
+      ? Math.trunc(openDurationMs)
+      : state.openDurationMs;
   return {
     ...state,
     status: 'OPEN',
     openedAt: now.toISOString(),
+    ...(duration !== undefined ? { openDurationMs: duration } : {}),
     probeInFlight: false,
   };
 }
@@ -107,11 +128,24 @@ export function applyCircuitOutcome(
   state: CircuitState,
   outcome: 'success' | 'failure',
   now: Date,
+  options?: { immediateOpenMs?: number },
 ): CircuitState {
   const nowMs = now.getTime();
+  if (outcome === 'failure' && options?.immediateOpenMs && options.immediateOpenMs >= CIRCUIT_OPEN_MS) {
+    return openState(
+      {
+        ...state,
+        windowStartedAt: state.windowStartedAt ?? now.toISOString(),
+        windowFailures: state.windowFailures + 1,
+        consecutiveFailures: state.consecutiveFailures + 1,
+      },
+      now,
+      options.immediateOpenMs,
+    );
+  }
   // OPEN 到期后的第一次结果按探针处理（无论调用方是否显式标 HALF_OPEN）。
   if (state.status === 'OPEN') {
-    if (state.openedAt !== null && nowMs - Date.parse(state.openedAt) >= CIRCUIT_OPEN_MS) {
+    if (state.openedAt !== null && nowMs - Date.parse(state.openedAt) >= effectiveOpenMs(state)) {
       return outcome === 'success'
         ? { ...emptyCircuitState(), windowStartedAt: now.toISOString() }
         : openState(state, now);

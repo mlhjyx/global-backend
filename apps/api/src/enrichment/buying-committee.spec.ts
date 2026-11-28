@@ -5,6 +5,7 @@ import {
   buildLinkedInCoPilotPlaybook,
   buildReferralFirstInfoDraft,
   classifyBuyingCommitteeTrack,
+  classifyContactBuyingRole,
   classifyContactChannelTier,
   countryOutreachWindow,
   localizedCommitteeXrayQuery,
@@ -36,6 +37,32 @@ describe('Batch 1.3-A Anti-info@ 4-track Buying Committee engine', () => {
     expect(classifyBuyingCommitteeTrack('Head of Engineering & Photovoltaic Division').track).toBe('technical');
     expect(classifyBuyingCommitteeTrack('Geschäftsführer').track).toBe('executive');
     expect(classifyBuyingCommitteeTrack('Referent der Einkaufsleitung').track).toBe('assistant');
+    expect(classifyContactBuyingRole('Geschäftsführer')).toMatchObject({
+      track: 'executive',
+      buyingRole: 'decision_maker',
+      seniority: 'c_level',
+      isTargetRole: true,
+    });
+    expect(classifyContactBuyingRole('Vertretungsberechtigte Person', { statutoryExecutive: true })).toMatchObject({
+      track: 'executive',
+      buyingRole: 'decision_maker',
+      seniority: 'c_level',
+      isTargetRole: true,
+    });
+    expect(classifyContactBuyingRole('代表取締役')).toMatchObject({
+      track: 'executive',
+      buyingRole: 'decision_maker',
+      isTargetRole: true,
+    });
+    expect(classifyContactBuyingRole('Dyrektor Zakupów')).toMatchObject({
+      track: 'sourcing',
+      buyingRole: 'decision_maker',
+      isTargetRole: true,
+    });
+    expect(classifyContactBuyingRole('Office Coordinator')).toMatchObject({
+      track: 'other',
+      isTargetRole: false,
+    });
   });
 
   it('separates S / A / B / C contact channel tiers cleanly without treating info@ as A-tier', () => {

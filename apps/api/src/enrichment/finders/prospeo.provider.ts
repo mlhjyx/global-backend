@@ -131,7 +131,8 @@ export function parseProspeoResponse(raw: unknown): ProspeoParse {
 
 const PROSPEO_DETERMINISTIC_4XX = new Set([400, 404, 422]);
 const PROSPEO_MAX_429_RETRIES = 2;
-const PROSPEO_RETRY_CAP_MS = 5_000;
+const PROSPEO_RETRY_CAP_MS = 15_000;
+const PROSPEO_QUOTA_ERROR_RE = /(?:insufficient_credits|quota|out_of_credits|credit_limit|plan_limit)/iu;
 
 function resolveProspeoDeterministic4xx(
   raw: unknown,
@@ -258,10 +259,24 @@ export class ProspeoProvider implements EmailEnrichmentAdapter {
           detail: timedOut ? 'prospeo_timeout' : 'prospeo_network_error',
         };
       }
-      if (response.status === 429 && attempt < maxRetries) {
-        const delayMs = parseRetryAfterMs(response.headers?.get?.('retry-after') ?? null, attempt, retryBaseMs);
-        await this.sleepImpl(delayMs);
-        continue;
+      if (response.status === 429) {
+        const clonedJson: unknown = await response.clone?.().json().catch(() => null);
+        const serialized429 = clonedJson && typeof clonedJson === 'object' ? JSON.stringify(clonedJson) : '';
+        if (PROSPEO_QUOTA_ERROR_RE.test(serialized429)) {
+          return {
+            status: 'error',
+            errorCode: 'quota_exhausted',
+            retryable: false,
+            costMicrousd: 0,
+            latencyMs: Date.now() - startedAt,
+            detail: 'prospeo_http_429_quota_exhausted',
+          };
+        }
+        if (attempt < maxRetries) {
+          const delayMs = parseRetryAfterMs(response.headers?.get?.('retry-after') ?? null, attempt, retryBaseMs);
+          await this.sleepImpl(delayMs);
+          continue;
+        }
       }
       break;
     }

@@ -4,7 +4,9 @@ import { getTask } from '../../ai-tasks/task-registry';
 import {
   ExtractedPerson,
   extractPeopleFromPage,
+  looksLikeOrganizationName,
 } from './contact-extraction';
+import { classifyContactBuyingRole } from '../../enrichment/buying-committee';
 import { extractStatutoryDirectorsFromHtml } from '../impressum/statutory-director-extract';
 import { isCompanyWebsitePageUrl, isStatutoryDisclosurePageUrl, rankLegalPageLinks } from '../impressum/find-legal-pages';
 import { isJunkContactCandidate } from './contact-quality-filter';
@@ -228,7 +230,16 @@ export class DecisionMakerProvider {
           const disclosure = await this.fetchStatutoryPage(page.url, company.domain, peopleToolCtx);
           if (disclosure) {
             const statutory = extractStatutoryDirectorsFromHtml(disclosure.html, disclosure.url)
-              .map((entry) => ({ full_name: entry.name, title: entry.role }));
+              .map((entry) => {
+                const roleCls = classifyContactBuyingRole(entry.role, { statutoryExecutive: true });
+                return {
+                  full_name: entry.name,
+                  title: entry.role,
+                  seniority: roleCls.seniority,
+                  buying_role: roleCls.buyingRole,
+                  is_target_role: roleCls.isTargetRole,
+                };
+              });
             this.mergePeople(dedup, statutory, disclosure.url, disclosure.html, STATUTORY_PARSER_VERSION);
           }
         }
@@ -275,22 +286,36 @@ export class DecisionMakerProvider {
         phone: p.phone,
         requireSignalOrTitle: true,
       })) continue;
+      const rawTitle = p.title?.trim() || undefined;
+      const deterministicRole = classifyContactBuyingRole(rawTitle);
+      // 过滤把纯公司名误抽进职位字段的脏数据（如 "GOLDBECK SOLAR Group"），但保留合法职位（如 "CFO der GOLDBECK SOLAR GmbH"）。
+      const cleanedTitle =
+        rawTitle && deterministicRole.track === 'other' && looksLikeOrganizationName(rawTitle)
+          ? undefined
+          : rawTitle;
+      const effectiveTargetRole = Boolean(p.is_target_role) || deterministicRole.isTargetRole;
+      const effectiveBuyingRole = p.buying_role || deterministicRole.buyingRole;
+      const effectiveSeniority = p.seniority || deterministicRole.seniority;
       const key = name.toLowerCase().replace(/\s+/g, ' ');
       if (dedup.has(key)) {
         const ex = dedup.get(key)!;
         if (!ex.email && p.email) ex.email = p.email;
         if (!ex.phone && p.phone) ex.phone = p.phone;
+        if (!ex.title && cleanedTitle) ex.title = cleanedTitle;
+        if (!ex.buyingRole && effectiveBuyingRole) ex.buyingRole = effectiveBuyingRole;
+        if (!ex.seniority && effectiveSeniority) ex.seniority = effectiveSeniority;
+        if (!ex.isTargetRole && effectiveTargetRole) ex.isTargetRole = true;
         continue;
       }
       dedup.set(key, {
         fullName: name,
-        title: p.title?.trim() || undefined,
+        title: cleanedTitle,
         email: p.email?.trim() || undefined,
         phone: p.phone?.trim() || undefined,
         department: p.department || undefined,
-        seniority: p.seniority || undefined,
-        buyingRole: p.buying_role || undefined,
-        isTargetRole: !!p.is_target_role,
+        seniority: effectiveSeniority,
+        buyingRole: effectiveBuyingRole,
+        isTargetRole: effectiveTargetRole,
         personalData: true,
         sourcePage,
         contentHash,

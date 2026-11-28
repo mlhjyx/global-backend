@@ -56,6 +56,7 @@ describe('intent activities — platform authority lifecycle', () => {
       order.push('wire');
       expect(context).toEqual(expect.objectContaining({
         workspaceId: 'platform', runId: executionBudget.accountKey, correlationId: executionBudget.accountKey,
+        transientResultScope: 'platform_intent_watch',
         onDurableReceipt: expect.any(Function),
       }));
       throw new BudgetOperationReplayError('crawl-op');

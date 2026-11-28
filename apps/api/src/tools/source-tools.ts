@@ -167,10 +167,10 @@ export const crawl4aiRenderTool: Tool<{ url: string }, CrawlHtmlResult & { robot
   capabilities: { produces: ["company", "domain", "contact"], accepts: ["domain"] },
   idempotencyKey: (i) => `crawl4ai.render:${hash(i.url)}`,
   durableResultStrategy: { kind: "artifact_reference", schema: platformCrawl4aiContract.resultSchema, maxBytes: PLATFORM_CRAWL4AI_ARTIFACT_MAX_BYTES, mediaTypes: ["text/html"], privacyClass: "PERSONAL_DATA", ttlSeconds: 86_400 },
-  // Platform channel crawls parse public organizer directories and persist the
-  // extracted records with per-record provenance; the raw page itself is used
-  // transiently (no subjectless PERSONAL_DATA copy is kept).
-  transientResultScopes: ["platform_channel_crawl"],
+  // Platform channel crawls and platform web_watch intent sweeps parse public
+  // company/organizer pages and persist only non-PII corporate signals/records;
+  // the raw page itself is used transiently (no subjectless PERSONAL_DATA copy).
+  transientResultScopes: ["platform_channel_crawl", "platform_intent_watch"],
   healthCheck: async () => ({ healthy: true, detail: "crawl4ai" }),
   // robots fetch and renderer dispatch both take ctx.beforePhysicalWire (D13).
   physicalWireObservation: "before_each_wire",

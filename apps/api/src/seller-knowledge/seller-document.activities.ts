@@ -1067,5 +1067,32 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         if (heartbeatTimer) clearInterval(heartbeatTimer);
       }
     },
+
+    /**
+     * 工作流重试循环耗尽后仍处于 queued 的文档收口为 failed_terminal，
+     * 避免文档永久停在“排队中”转圈（保留原 processing_error_code 供前端展示与一键重试）。
+     */
+    async finalizeExhaustedSellerDocument(
+      input: SellerDocumentIngestInput,
+    ): Promise<{ finalized: boolean }> {
+      const updated = await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
+        tx.$executeRaw(Prisma.sql`
+          UPDATE "seller_document"
+          SET "status" = 'failed_terminal',
+              "processing_stage" = NULL,
+              "lease_token" = NULL,
+              "lease_until" = NULL,
+              "retry_at" = NULL,
+              "processing_error_code" = COALESCE("processing_error_code", 'DOCUMENT_INGEST_RETRIES_EXHAUSTED'),
+              "updated_at" = now()
+          WHERE "id" = ${input.documentId}::uuid
+            AND "workspace_id" = ${input.workspaceId}::uuid
+            AND "company_id" = ${input.companyId}::uuid
+            AND "status" = 'queued'
+            AND "deleted_at" IS NULL
+        `),
+      );
+      return { finalized: Number(updated) > 0 };
+    },
   };
 }

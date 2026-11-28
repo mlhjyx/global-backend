@@ -291,13 +291,19 @@ export class HunterProvider implements EmailEnrichmentAdapter {
 
     const latencyMs = Date.now() - startedAt;
     if (response.status === 429) {
+      const json429: unknown = await response.json?.().catch(() => null);
+      const serialized429 = json429 && typeof json429 === 'object' ? JSON.stringify(json429) : '';
+      const isQuotaExhausted =
+        /(?:quota|credit|usage_limit|monthly_limit|plan_limit|out_of_credits|exceeded\s+your\s+(?:monthly|plan|free))/iu.test(
+          serialized429,
+        );
       return {
         status: 'error',
-        errorCode: 'rate_limited',
-        retryable: true,
+        errorCode: isQuotaExhausted ? 'quota_exhausted' : 'rate_limited',
+        retryable: !isQuotaExhausted,
         costMicrousd: 0,
         latencyMs,
-        detail: 'hunter_http_429',
+        detail: isQuotaExhausted ? 'hunter_http_429_quota_exhausted' : 'hunter_http_429',
       };
     }
     if (response.status === 401 || response.status === 403) {

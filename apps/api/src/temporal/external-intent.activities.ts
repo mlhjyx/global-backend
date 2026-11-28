@@ -26,6 +26,32 @@ const OPENFDA_PROVIDER = 'openfda';
 const SAMGOV_PROVIDER = 'samgov';
 const SWEEP_BUDGET_KEY = 'sweep:external-intent'; // 平台级 sweep 预算账（收口② reserve-settle）
 
+function collectExternalIntentSpecs(args: {
+  targets: ResolvedIntentTarget[];
+  tedEnabled: boolean;
+  openfdaEnabled: boolean;
+  samgovEnabled: boolean;
+  maxNotices?: number;
+  maxRecords?: number;
+}) {
+  const tedByFp = new Map<string, { cpvCodes: string[]; buyerCountries: string[]; maxRecords?: number }>();
+  const fdaByFp = new Map<string, { productCodes: string[]; maxRecords?: number }>();
+  for (const t of args.targets) {
+    if (args.tedEnabled && t.cpvCodes.length && t.buyerCountries.length) {
+      const params = { cpvCodes: t.cpvCodes, buyerCountries: t.buyerCountries, maxRecords: args.maxNotices ?? DEFAULT_MAX_NOTICES };
+      tedByFp.set(queryFingerprint(canonicalTedSpec(params)), params);
+    }
+    if (args.openfdaEnabled && t.fdaProductCodes.length) {
+      const params = { productCodes: t.fdaProductCodes, maxRecords: args.maxRecords ?? DEFAULT_MAX_RECORDS };
+      fdaByFp.set(queryFingerprint(canonicalFdaSpec(params)), params);
+    }
+  }
+  const samParams = args.samgovEnabled && args.targets.some((t) => t.naicsCodes?.length)
+    ? { maxRecords: SAM_SWEEP_MAX_RECORDS }
+    : null;
+  return { tedByFp, fdaByFp, samParams };
+}
+
 export interface ExternalIntentTarget {
   workspaceId: string;
   icpId: string;
@@ -231,26 +257,12 @@ export function createExternalIntentActivities(deps: {
       const summary: IngestSweepSummary = {
         tedSpecs: 0, fdaSpecs: 0, samSpecs: 0, fetches: 0, ledgerHits: 0, signalsUpserted: 0, budgetExceeded: false, errors: [],
       };
+      if (!deps.platformWriter) {
+        return summary;
+      }
 
       // 指纹级全局去重：两个 workspace 的同参 ICP → 同一指纹 → 一次拉取（收口⑤验收）。
-      const tedByFp = new Map<string, { cpvCodes: string[]; buyerCountries: string[]; maxRecords?: number }>();
-      const fdaByFp = new Map<string, { productCodes: string[]; maxRecords?: number }>();
-      for (const t of args.targets) {
-        if (args.tedEnabled && t.cpvCodes.length && t.buyerCountries.length) {
-          // 需 CPV **且**有覆盖买方国别（空国别会令查询省略国别子句 → 拉全 EU，绝不裸拉）。
-          const params = { cpvCodes: t.cpvCodes, buyerCountries: t.buyerCountries, maxRecords: args.maxNotices ?? DEFAULT_MAX_NOTICES };
-          tedByFp.set(queryFingerprint(canonicalTedSpec(params)), params);
-        }
-        if (args.openfdaEnabled && t.fdaProductCodes.length) {
-          const params = { productCodes: t.fdaProductCodes, maxRecords: args.maxRecords ?? DEFAULT_MAX_RECORDS };
-          fdaByFp.set(queryFingerprint(canonicalFdaSpec(params)), params);
-        }
-      }
-      // SAM = **NAICS 无关**：整包 CSV 无服务端过滤 → 全部有 NAICS 面的 ICP 收敛成**每窗口一次下载**
-      //（指纹只含窗参数，ingest-once 账本天然去重）。任一 ICP 有 NAICS → 建单一 SAM 拉取。
-      const samParams = args.samgovEnabled && args.targets.some((t) => t.naicsCodes?.length)
-        ? { maxRecords: SAM_SWEEP_MAX_RECORDS } // 覆盖整窗口（Codex P2 #4），不用 per-query 小上限截断稀疏品类
-        : null;
+      const { tedByFp, fdaByFp, samParams } = collectExternalIntentSpecs(args);
       summary.tedSpecs = tedByFp.size;
       summary.fdaSpecs = fdaByFp.size;
       summary.samSpecs = samParams ? 1 : 0;
