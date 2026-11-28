@@ -2,7 +2,7 @@
 
 > 生命周期：`GUIDE`
 > 生命周期依据：2026-11-26 Phase 2 Track 2B 新增的客户工作流 PostgreSQL Temporal 迁移与 `execution_domain_ack` 受控瘦身边界指南
-> 最后核验：2026-11-26
+> 最后核验：2026-11-28（核对迁移配置、readiness 响应与回退边界。实际采用见当前状态）
 
 本文档说明如何将客户侧 Temporal 工作流（发现、背调、联系人补全等）从单节点 SQLite `temporal-dev` 平滑切换至 PostgreSQL 持久化 Temporal，并明确 `execution_domain_ack` 瘦身的后续受控变更边界。
 
