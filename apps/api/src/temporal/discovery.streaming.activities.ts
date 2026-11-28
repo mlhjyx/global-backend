@@ -700,17 +700,27 @@ export function createStreamingDiscoveryActivities(deps: {
       await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
         const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
-        if (!run) return;
+        if (!run || run.status === 'CANCELLED') return;
         const now = new Date().toISOString();
+        const isAsyncPostFinalize = run.status !== 'RUNNING';
         const { nextStats } = mergeStreamingProgress(run.stats, run, (current) => ({
           ...current,
-          currentStage: args.selectedCount > 0 ? 'l2_topk_enrich' : 'finalizing',
+          currentStage: isAsyncPostFinalize
+            ? current.currentStage
+            : args.selectedCount > 0
+              ? 'l2_topk_enrich'
+              : 'finalizing',
           updatedAt: now,
           stages: {
             ...current.stages,
-            l1ExtractFit: { ...current.stages.l1ExtractFit, status: 'done', completedAt: now },
+            l1ExtractFit: {
+              ...current.stages.l1ExtractFit,
+              status: 'done',
+              completedAt: current.stages.l1ExtractFit.completedAt ?? now,
+            },
             l2TopKEnrich: {
               ...current.stages.l2TopKEnrich,
+              ...(isAsyncPostFinalize ? { dispatchMode: 'async' as const } : {}),
               status: args.selectedCount > 0 ? 'running' : 'skipped',
               topKCap: args.topKCap,
               selected: args.selectedCount,
@@ -724,7 +734,11 @@ export function createStreamingDiscoveryActivities(deps: {
           where: { id: args.runId },
           data: {
             stats: nextStats as unknown as Prisma.InputJsonValue,
-            phases: { ...phases, l1DoneAt: now, l2StartedAt: now } as unknown as Prisma.InputJsonValue,
+            phases: {
+              ...phases,
+              l1DoneAt: phases.l1DoneAt ?? now,
+              l2StartedAt: now,
+            } as unknown as Prisma.InputJsonValue,
           },
         });
         await appendRunEvent(tx as never, {

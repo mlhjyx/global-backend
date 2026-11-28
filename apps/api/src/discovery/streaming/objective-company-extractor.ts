@@ -67,7 +67,8 @@ const SALES_EMAIL_PREFIX_RE =
 const PERSON_LINE_RE =
   /gesch(?:ä|ae)ftsf(?:ü|ue)hr|inhaber|ansprechpartner|vorstand|vertreten\s+durch|managing\s+director|legale\s+rappresentante|\b(?:herr|frau|mr|mrs|ms)\b\.?/iu;
 
-const PERSONAL_LINKEDIN_RE = /https?:\/\/(?:[a-z0-9-]+\.)?linkedin\.com\/(?:in|pub)\/[^\s,;)]+/giu;
+const PERSONAL_LINKEDIN_RE =
+  /(?:https?:\/\/)?(?:[a-z0-9-]+\.)?linkedin\.com\/(?:in|pub)\/[^\s,;)]+/giu;
 const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu;
 
 const OBJECTIVE_EXTRACTION_OUTPUT_SCHEMA: Record<string, unknown> = {

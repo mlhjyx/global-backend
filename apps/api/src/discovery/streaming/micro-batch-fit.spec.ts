@@ -292,4 +292,27 @@ describe('micro-batch-fit (Wave 2 Track B)', () => {
       }),
     ).rejects.toThrow(TenantTechnicalCostCapExceededError);
   });
+
+  it('does NOT poison FitIcpCache when escalateBorderline=false and fast batch fails or omits an item', async () => {
+    const cache = new FitIcpCache(new InMemoryFitIcpCacheBackend(), { ttlMs: 60_000 });
+    const setSpy = vi.spyOn(cache, 'set');
+    const gateway = {
+      generateStructured: vi.fn(async () => {
+        throw new Error('temporary upstream 502');
+      }),
+    } as unknown as ModelGateway;
+
+    const out = await runMicroBatchStreamingFit({
+      gateway,
+      workspaceId: 'ws-1',
+      runId: 'run-fallback',
+      icp: ICP,
+      candidates: [makeCandidate(1)],
+      cache,
+      escalateBorderline: false,
+    });
+
+    expect(out.results[0]?.result).toMatchObject({ verdict: 'weak', score: 50 });
+    expect(setSpy).not.toHaveBeenCalled();
+  });
 });

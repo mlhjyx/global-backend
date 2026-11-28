@@ -470,6 +470,12 @@ export class LeadController {
 
   @Get('icps/:icpId/lead-queues')
   @ApiOperation({ summary: '五队列计数（推荐/待确认/拒绝/禁联/制裁隔离）+ 队列依据（预置 / 评分 / 人工）' })
+  @ApiQuery({
+    name: 'includeUnjudged',
+    required: false,
+    description: '诊断/回填用：是否包含 fit_verdict 为空的历史未判定线索（默认 false，仅统计已完成 AI 判定的线索）',
+    schema: { type: 'boolean', default: false },
+  })
   @ApiEnvelope({
     type: 'object',
     required: ['recommended', 'needs_review', 'rejected', 'suppressed', 'sanctions_hold', 'scored', 'queueBasis'],
@@ -491,8 +497,12 @@ export class LeadController {
       },
     },
   })
-  async queues(@Ctx() ctx: RequestContext, @Param('icpId', ParseUUIDPipe) icpId: string) {
-    return envelope(await this.leads.queueSummary(ctx, icpId));
+  async queues(
+    @Ctx() ctx: RequestContext,
+    @Param('icpId', ParseUUIDPipe) icpId: string,
+    @Query('includeUnjudged') includeUnjudged?: string,
+  ) {
+    return envelope(await this.leads.queueSummary(ctx, icpId, parseIncludeUnjudgedFlag(includeUnjudged)));
   }
 
   @Get('leads/:leadId')

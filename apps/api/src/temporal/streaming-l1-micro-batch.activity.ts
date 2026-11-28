@@ -513,6 +513,10 @@ export async function completeStreamingL2StageHelper(
     const nowIso = new Date().toISOString();
     const nextStats = mergeProgressSnapshot(run.stats, run, (current) => ({
       ...current,
+      currentStage:
+        run.status !== 'RUNNING' && current.currentStage === 'l2_topk_enrich'
+          ? 'done'
+          : current.currentStage,
       updatedAt: nowIso,
       stages: {
         ...current.stages,

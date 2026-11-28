@@ -76,7 +76,7 @@ export interface ObjectiveCompanyProfile {
   readonly publicWhatsapp?: string | null;
   readonly emailPattern?: string | null;
   readonly preferredFetchStrategy?: 'raw_http' | 'crawl4ai' | 'skipped' | string | null;
-  readonly sourceTrustTier?: 'T1' | 'T2' | 'T3' | 'T4' | string | null;
+  readonly sourceTrustTier?: 1 | 2 | 3 | 4 | 'T1' | 'T2' | 'T3' | 'T4' | string | null;
   readonly distinctWorkspaces30d?: number;
   readonly retryAfterDays?: number | null;
   readonly ownManufacturing?: boolean | null;
@@ -90,11 +90,17 @@ export type ObjectiveCompanySnapshot = ObjectiveCompanyProfile;
 export interface SharedPoolRecallQuery {
   readonly countries?: readonly string[];
   readonly tradeRoles?: readonly string[];
-  readonly productKeywords?: readonly string[];
-  readonly certifications?: readonly string[];
+  readonly excludedTradeRoles?: readonly string[];
   readonly partnerBrands?: readonly string[];
-  readonly queryEmbedding?: readonly number[];
-  readonly excludeDomains?: readonly string[];
+  readonly certifications?: readonly string[];
+  readonly productTags?: readonly string[];
+  readonly applicationSegments?: readonly string[];
+  readonly keywords?: readonly string[];
+  readonly queryEmbedding?: readonly number[] | null;
+  readonly cooldownCategory?: string | null;
+  readonly includeWarm?: boolean;
+  readonly includeCold?: boolean;
+  readonly excludeCooledDown?: boolean;
   readonly limit?: number;
   readonly nowMs?: number;
 }
@@ -113,24 +119,63 @@ export interface SharedPoolRecallCandidate {
 
 export interface SharedPoolRecallResult {
   readonly candidates: readonly SharedPoolRecallCandidate[];
-  readonly totalMatched?: number;
-  readonly latencyMs?: number;
+  readonly totalScanned?: number;
+  readonly hotCount?: number;
+  readonly warmCount?: number;
+  readonly coldCount?: number;
+  readonly cooledDownCount?: number;
+  readonly degraded?: boolean;
 }
 
 export interface SharedPoolRecallPort {
   recallCandidates(query: SharedPoolRecallQuery): Promise<SharedPoolRecallResult>;
 }
 
+/** Flat objective write-back input aligned 1:1 with Track A `WriteObjectiveProfileInput`. */
+export interface ObjectiveProfileWritebackInput {
+  readonly entityId?: string | null;
+  readonly domain: string | null | undefined;
+  readonly homepageUrl?: string | null;
+  readonly legalName?: string | null;
+  readonly country?: string | null;
+  readonly operatingStatus?: string | null;
+  readonly employeeBand?: string | null;
+  readonly revenueBand?: string | null;
+  readonly locations?: readonly string[];
+  readonly tradeRole?: string | null;
+  readonly partnerBrands?: readonly string[];
+  readonly title?: string | null;
+  readonly metaDescription?: string | null;
+  readonly websiteSummary?: string | null;
+  readonly summary?: string | null;
+  readonly productCategories?: readonly string[];
+  readonly productTags?: readonly string[];
+  readonly applicationSegments?: readonly string[];
+  readonly certifications?: readonly string[];
+  readonly endMarkets?: readonly string[];
+  readonly emails?: readonly string[];
+  readonly roleEmails?: readonly string[];
+  readonly phones?: readonly string[];
+  readonly switchboardPhones?: readonly string[];
+  readonly supplierPortalUrl?: string | null;
+  readonly inquiryFormUrl?: string | null;
+  readonly contactPageUrl?: string | null;
+  readonly impressumUrl?: string | null;
+  readonly managementPageUrl?: string | null;
+  readonly linkedinCompanyUrl?: string | null;
+  readonly publicWhatsapp?: string | null;
+  readonly emailPattern?: string | null;
+  readonly preferredFetchStrategy?: string | null;
+  readonly isImportedBuyer: boolean;
+  readonly sourceKind?: 'public_web_streaming' | 'public_web' | 'public_registry';
+  readonly channelExternalRefs?: readonly string[];
+  readonly companyAttributes?: Record<string, unknown> | null;
+  readonly now?: Date;
+}
+
 /** Optional Track A hook extension for unconditional objective-profile writeback. */
 export interface ObjectiveProfileWritebackHookPort {
-  writeBackFromObjectiveProfile?: (input: {
-    readonly profile: ObjectiveCompanyProfile;
-    readonly isImportedBuyer: boolean;
-    readonly sourceKind?: string;
-    readonly channelExternalRefs?: readonly string[];
-    readonly companyAttributes?: Record<string, unknown> | null;
-    readonly now?: Date;
-  }) => Promise<unknown>;
+  writeBackFromObjectiveProfile?: (input: ObjectiveProfileWritebackInput) => Promise<unknown>;
 }
 
 function normalizeStringList(values: readonly string[] | undefined): string[] {

@@ -920,4 +920,108 @@ describe('streaming discovery activities & rollout switch', () => {
       }),
     );
   });
+
+  it('preserves currentStage=done and async dispatch metadata across async L1 finalize -> L2 start -> L2 complete, and ignores CANCELLED runs', async () => {
+    const createdAt = new Date('2026-11-28T10:00:00Z');
+    const l1FinishedAt = '2026-11-28T10:01:00.000Z';
+    const initial = createInitialStreamingProgress(RUN_ID, { now: createdAt.toISOString() });
+    const runState: {
+      id: string;
+      status: string;
+      createdAt: Date;
+      completedAt: Date | null;
+      stats: Record<string, unknown>;
+      phases: Record<string, unknown>;
+    } = {
+      id: RUN_ID,
+      status: 'DONE',
+      createdAt,
+      completedAt: new Date(l1FinishedAt),
+      stats: {
+        streaming: {
+          ...initial,
+          currentStage: 'done',
+          stages: {
+            ...initial.stages,
+            l1ExtractFit: { ...initial.stages.l1ExtractFit, status: 'done', completedAt: l1FinishedAt },
+            l2TopKEnrich: {
+              ...initial.stages.l2TopKEnrich,
+              status: 'running',
+              dispatchMode: 'async',
+              workflowId: `streaming-l2-${RUN_ID}`,
+              selected: 2,
+            },
+          },
+        },
+      },
+      phases: { l1DoneAt: l1FinishedAt },
+    };
+
+    const runUpdate = vi.fn(async ({ data }: { data: { stats?: Record<string, unknown>; phases?: Record<string, unknown> } }) => {
+      if (data.stats) runState.stats = data.stats;
+      if (data.phases) runState.phases = data.phases;
+      return {};
+    });
+    const tx = {
+      discoveryRun: {
+        findUnique: vi.fn(async () => runState),
+        update: runUpdate,
+      },
+      runEvent: {
+        aggregate: vi.fn(async () => ({ _max: { seq: 1n } })),
+        create: vi.fn(async () => ({})),
+      },
+      $queryRaw: vi.fn(async () => [{ locked: 'ok' }]),
+    };
+    const activities = createStreamingDiscoveryActivities({
+      prisma: { withWorkspace: vi.fn(async (_ws: string, fn: (t: typeof tx) => unknown) => fn(tx)) } as unknown as PrismaService,
+      providers: {} as DiscoveryProviderRegistry,
+      gateway: {} as ModelGateway,
+      broker: {} as ExecutionBroker,
+      budgetStore: { attestAuthorized: vi.fn(async () => undefined) } as unknown as BudgetStore,
+    });
+
+    await activities.startStreamingL2Stage({
+      ...AUTHORITY,
+      runId: RUN_ID,
+      icpId: ICP_ID,
+      topKCap: 15,
+      selectedCount: 2,
+    });
+    const afterStart = (runState.stats as { streaming: { currentStage: string; stages: { l1ExtractFit: { completedAt: string }; l2TopKEnrich: { dispatchMode?: string; workflowId?: string; status: string } } } }).streaming;
+    expect(afterStart.currentStage).toBe('done');
+    expect(afterStart.stages.l1ExtractFit.completedAt).toBe(l1FinishedAt);
+    expect(afterStart.stages.l2TopKEnrich.dispatchMode).toBe('async');
+    expect(afterStart.stages.l2TopKEnrich.workflowId).toBe(`streaming-l2-${RUN_ID}`);
+    expect(afterStart.stages.l2TopKEnrich.status).toBe('running');
+
+    await activities.completeStreamingL2Stage({
+      ...AUTHORITY,
+      runId: RUN_ID,
+      status: 'done',
+      selected: 2,
+      enriched: 2,
+      contactsFound: 3,
+      watchesRegistered: 2,
+      failed: 0,
+      workflowId: `streaming-l2-${RUN_ID}`,
+    });
+    const afterComplete = (runState.stats as { streaming: { currentStage: string; stages: { l2TopKEnrich: { status: string; enriched: number; contactsFound: number } } } }).streaming;
+    expect(afterComplete.currentStage).toBe('done');
+    expect(afterComplete.stages.l2TopKEnrich.status).toBe('done');
+    expect(afterComplete.stages.l2TopKEnrich.enriched).toBe(2);
+    expect(afterComplete.stages.l2TopKEnrich.contactsFound).toBe(3);
+
+    // CANCELLED run must not be mutated by startStreamingL2Stage
+    runState.status = 'CANCELLED';
+    runUpdate.mockClear();
+    await activities.startStreamingL2Stage({
+      ...AUTHORITY,
+      runId: RUN_ID,
+      icpId: ICP_ID,
+      topKCap: 15,
+      selectedCount: 2,
+    });
+    expect(runUpdate).not.toHaveBeenCalled();
+  });
 });

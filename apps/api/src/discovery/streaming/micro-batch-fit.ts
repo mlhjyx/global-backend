@@ -476,7 +476,8 @@ export async function runMicroBatchStreamingFit(
         resolvedByIndex[entry.originalIndex] = resolvedItem;
         batchResolved.push(resolvedItem);
 
-        if (input.cache) {
+        // Never poison the 24h ICP-version cache with synthetic fallback results on batch error/omission.
+        if (input.cache && (Boolean(fastItem) || escalated)) {
           const entityKey =
             entry.candidate.profile.entityId || entry.candidate.profile.domain || entry.candidate.companyId;
           await input.cache.set(

@@ -221,7 +221,7 @@ describe('TenantHardCostBreaker (I5 — Wave 2 Track B)', () => {
     dailyBreaker.recordObservedSpend('ws-uncapped', 0.6); // $0.60 -> 600,000 microusd > $0.50 hourly hard cap
     await new Promise((r) => setTimeout(r, 10));
     await expect(
-      dailyBreaker.assertAllowed('ws-uncapped', { task: 'llm:test' }),
+      dailyBreaker.assertAllowed('ws-uncapped', 'llm:test'),
     ).rejects.toMatchObject({
       code: 'TENANT_TECHNICAL_COST_CAP_EXCEEDED',
     });

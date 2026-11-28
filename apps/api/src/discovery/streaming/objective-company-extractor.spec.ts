@@ -10,6 +10,7 @@ import {
   extractObjectiveCompanyProfile,
   objectiveProfileFromSharedCandidate,
 } from './objective-company-extractor';
+import { emitObjectiveProfileToSharedFacts } from './domain-resolver';
 import { computeObjectiveFactVersionHash } from './shared-pool-recall.port';
 
 function makeExtraction(overrides: Partial<StreamingCompanyExtraction> = {}): StreamingCompanyExtraction {
@@ -239,9 +240,13 @@ describe('objective-company-extractor (Wave 2 Track B)', () => {
     });
 
     const profile = objectiveProfileFromSharedCandidate({
-      entityId: 'ent-1',
-      domain: 'shared-buyer.example',
       freshnessTier: 'warm',
+      skipCrawl: false,
+      needsAsyncRefresh: true,
+      similarityScore: 0.84,
+      relevanceScore: 0.9,
+      fairnessRankScore: 0.72,
+      competitionHint: 'hot',
       profile: {
         entityId: 'ent-1',
         domain: 'shared-buyer.example',
@@ -256,7 +261,7 @@ describe('objective-company-extractor (Wave 2 Track B)', () => {
         roleEmails: ['acquisti@shared-buyer.example'],
         supplierPortalUrl: null,
         preferredFetchStrategy: 'raw_http',
-        sourceTrustTier: 'T2',
+        sourceTrustTier: 2,
         freshnessTier: 'hot',
         factVersionHash: '',
         cooldownFlagged: false,
@@ -265,9 +270,11 @@ describe('objective-company-extractor (Wave 2 Track B)', () => {
         cooledDown: true,
         distinctWorkspaces30d: 4,
         retryAfterDays: 12,
+        advisoryOnly: true,
       },
     });
     expect(profile.freshnessTier).toBe('warm');
+    expect(profile.sourceTrustTier).toBe(2);
     expect(profile.cooldownFlagged).toBe(true);
     expect(profile.distinctWorkspaces30d).toBe(4);
     expect(profile.retryAfterDays).toBe(12);
@@ -285,5 +292,95 @@ describe('objective-company-extractor (Wave 2 Track B)', () => {
         supplierPortalUrl: null,
       }),
     );
+  });
+
+  it('scrubs schemeless personal LinkedIn URLs in both prompt input and extracted summary', async () => {
+    const generateStructured = vi.fn(async () => ({
+      data: {
+        legal_name: 'SolarTech GmbH',
+        industry: 'Solar',
+        trade_role: 'distributor',
+        confidence: 0.9,
+        own_manufacturing: false,
+        company_summary:
+          'Distributor in DACH; see linkedin.com/in/hans-mueller and www.linkedin.com/pub/anna-schmidt/1/2/3',
+        product_tags: ['Inverters'],
+        certifications: [],
+        partner_brands: [],
+        application_segments: [],
+        end_markets: [],
+      },
+      provider: 'new-api',
+      model: 'deepseek-flash',
+      costUsd: 0.0001,
+      latencyMs: 50,
+      usage: { inputTokens: 100, outputTokens: 50 },
+    }));
+    const gateway = { generateStructured } as unknown as ModelGateway;
+    const outcome = await extractObjectiveCompanyProfile({
+      gateway,
+      workspaceId: 'ws-1',
+      runId: 'run-1',
+      domain: 'solartech-gmbh.example',
+      extraction: makeExtraction({
+        visibleText:
+          'SolarTech GmbH distributes solar inverters across DACH. Profile: linkedin.com/in/hans-mueller and www.linkedin.com/pub/anna-schmidt.',
+      }),
+    });
+    const [req] = generateStructured.mock.calls[0] as unknown as [{ prompt: string }];
+    expect(req.prompt).not.toContain('linkedin.com/in/');
+    expect(req.prompt).not.toContain('linkedin.com/pub/');
+    expect(outcome.profile.summary).not.toContain('linkedin.com/in/');
+    expect(outcome.profile.summary).not.toContain('linkedin.com/pub/');
+  });
+
+  it('emits flat WriteObjectiveProfileInput to Track A sharedFacts hook and blocks imported buyers', async () => {
+    const writeBackFromObjectiveProfile = vi.fn(async () => ({ stored: true }));
+    const writeBackFromStreamingExtraction = vi.fn(async () => ({ stored: true }));
+    const sharedFacts = {
+      canWrite: () => true,
+      writeBackFromObjectiveProfile,
+      writeBackFromStreamingExtraction,
+    } as never;
+
+    const ext = makeExtraction();
+    const profile = {
+      domain: 'solartech-gmbh.example',
+      homepageUrl: 'https://solartech-gmbh.example/',
+      legalName: 'SolarTech GmbH',
+      country: 'DE',
+      tradeRole: 'distributor' as const,
+      summary: 'German PV wholesaler',
+      productTags: ['PV Modules'],
+      certifications: ['ISO 9001'],
+      partnerBrands: ['SMA'],
+      roleEmails: ['procurement@solartech-gmbh.example'],
+      supplierPortalUrl: 'https://solartech-gmbh.example/suppliers',
+      freshnessTier: 'hot' as const,
+      factVersionHash: 'a'.repeat(64),
+      cooldownFlagged: false,
+    };
+
+    await emitObjectiveProfileToSharedFacts(sharedFacts, {
+      profile,
+      extraction: ext,
+      isImportedBuyer: false,
+    });
+    expect(writeBackFromObjectiveProfile).toHaveBeenCalledTimes(1);
+    const [flatArg] = writeBackFromObjectiveProfile.mock.calls[0] as unknown as [Record<string, unknown>];
+    expect(flatArg.domain).toBe('solartech-gmbh.example');
+    expect(flatArg.legalName).toBe('SolarTech GmbH');
+    expect(flatArg.sourceKind).toBe('public_web_streaming');
+    expect(flatArg.isImportedBuyer).toBe(false);
+    expect(flatArg).not.toHaveProperty('profile');
+
+    // Imported buyer must never write back
+    writeBackFromObjectiveProfile.mockClear();
+    await emitObjectiveProfileToSharedFacts(sharedFacts, {
+      profile,
+      extraction: ext,
+      isImportedBuyer: true,
+    });
+    expect(writeBackFromObjectiveProfile).not.toHaveBeenCalled();
   });
 });

@@ -38,7 +38,7 @@ import { isSyntheticDiscoveryProvenance } from '../discovery/evidence-license';
 import { collectProductReadPage } from '../discovery/product-read-pagination';
 import { isLeadScored, leadQueueBasis, summarizeLeadQueues, withQueueBasis } from './lead-queue-basis';
 import { isLeadAcceptBlockedByFit } from './lead-fit-score';
-import { buildLeadCandidatesWhere, buildLeadListWhere, filterVisibleLeadRows } from './lead-query-hygiene';
+import { buildLeadCandidatesWhere, buildLeadListWhere, filterVisibleLeadRows, judgedLeadWhereFilter } from './lead-query-hygiene';
 
 /** 列表/详情行的队列依据探针：只取一条 reject 裁决（有界），不把裁决历史拉进行。 */
 const REJECT_DECISION_PROBE = { where: { action: 'reject' }, select: { id: true }, take: 1 } as const;
@@ -884,15 +884,16 @@ export class LeadService {
    * 按 (queue, status) 分组计数（`_count.totalScore` = COUNT(total_score)），再聚合「REJECTED 且有
    * reject 裁决」的条数——评分阶段自己也写 REJECTED，只凭状态分不出人工拒绝。
    */
-  queueSummary(ctx: RequestContext, icpId: string) {
+  queueSummary(ctx: RequestContext, icpId: string, includeUnjudged?: boolean) {
+    const judgedFilter = judgedLeadWhereFilter(includeUnjudged);
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const rows = await tx.lead.groupBy({
         by: ['queue', 'status'],
-        where: { icpId },
+        where: { icpId, ...judgedFilter },
         _count: { _all: true, totalScore: true },
       });
       const humanRejected = await tx.lead.aggregate({
-        where: { icpId, status: 'REJECTED', decisions: { some: { action: 'reject' } } },
+        where: { icpId, status: 'REJECTED', ...judgedFilter, decisions: { some: { action: 'reject' } } },
         _count: { _all: true, totalScore: true },
       });
       return summarizeLeadQueues(rows, humanRejected._count);
