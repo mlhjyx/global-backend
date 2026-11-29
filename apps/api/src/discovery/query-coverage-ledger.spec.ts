@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { PlanQueryShape } from './icp-to-cpv';
 import {
   applyQueryCoverageLedger,
+  buildStreamingCoverageEvents,
   formatQueryCoveragePlannerNote,
   InMemoryQueryCoverageCache,
   loadQueryCoverageHistory,
@@ -202,6 +203,217 @@ describe('query-coverage-ledger (Wave 4 Pillar 5.2)', () => {
 
     const loaded = await loadQueryCoverageHistory(
       { $queryRaw: vi.fn(async () => []) } as never,
+      { workspaceId: '10000000-0000-4000-8000-000000000001', icpId: '20000000-0000-4000-8000-000000000001' },
+    );
+    expect(loaded).toEqual([]);
+  });
+
+  it('loads saturated coverage history from streaming-only discovery runs (0 v3 rows) and triggers drill-down', async () => {
+    const planQueries: PlanQueryShape[] = [
+      makeQuery({
+        source_class: 'industry_data',
+        filters: { source_hint: 'google_places', country: 'Germany', industry: 'solar pv' },
+        keywords: ['Photovoltaik Großhandel', 'Solarteur'],
+        priority: 1,
+      }),
+      makeQuery({
+        source_class: 'public_intelligence',
+        filters: { source_hint: 'public_web', country: 'DE', industry: 'solar pv' },
+        keywords: ['Solarmodule Händler', 'Photovoltaik EPC'],
+        priority: 2,
+      }),
+    ];
+
+    const queryRaw = vi
+      .fn()
+      // 1st call: v3 discovery_query_receipt returns 0 rows
+      .mockResolvedValueOnce([])
+      // 2nd call: v2 streaming discovery_run supplement across 4 runs with diminishing net-new companies
+      .mockResolvedValueOnce([
+        {
+          run_id: 'run-1',
+          queries: planQueries,
+          stats: {
+            pipelineMode: 'streaming',
+            perQuery: {
+              k0: { queryOrdinal: 0, providers: ['google_places'], accepted: 44, rejected: 2, quarantined: 0, duplicate: 0, costCents: 12 },
+              k1: { queryOrdinal: 1, providers: ['public_web'], accepted: 10, rejected: 0, quarantined: 0, duplicate: 0, costCents: 0 },
+            },
+          },
+          provider_outcomes: {
+            google_places: { netNew: 44, existingDup: 0, linkedTotal: 44 },
+            public_web: { netNew: 10, existingDup: 0, linkedTotal: 10 },
+          },
+          created_at: new Date('2026-11-27T20:00:00Z'),
+        },
+        {
+          run_id: 'run-2',
+          queries: planQueries,
+          stats: {
+            perQuery: {
+              k0: { queryOrdinal: 0, providers: ['google_places'], accepted: 38, rejected: 2, quarantined: 0, duplicate: 0, costCents: 12 },
+              k1: { queryOrdinal: 1, providers: ['public_web'], accepted: 9, rejected: 0, quarantined: 0, duplicate: 0, costCents: 0 },
+            },
+          },
+          provider_outcomes: {
+            google_places: { netNew: 6, existingDup: 32, linkedTotal: 38 },
+            public_web: { netNew: 2, existingDup: 7, linkedTotal: 9 },
+          },
+          created_at: new Date('2026-11-28T15:00:00Z'),
+        },
+        {
+          run_id: 'run-3',
+          queries: planQueries,
+          stats: {
+            perQuery: {
+              k0: { queryOrdinal: 0, providers: ['google_places'], accepted: 38, rejected: 2, quarantined: 0, duplicate: 0, costCents: 12 },
+              k1: { queryOrdinal: 1, providers: ['public_web'], accepted: 8, rejected: 0, quarantined: 0, duplicate: 0, costCents: 0 },
+            },
+          },
+          provider_outcomes: {
+            google_places: { netNew: 1, existingDup: 37, linkedTotal: 38 },
+            public_web: { netNew: 0, existingDup: 8, linkedTotal: 8 },
+          },
+          created_at: new Date('2026-11-29T04:00:00Z'),
+        },
+        {
+          run_id: 'run-4',
+          queries: planQueries,
+          stats: {
+            // Also verify array-shaped perQuery works seamlessly
+            perQuery: [
+              { queryOrdinal: 0, providers: ['google_places'], accepted: 38, rejected: 2, quarantined: 0, duplicate: 0, costCents: 12 },
+              { queryOrdinal: 1, providers: ['public_web'], accepted: 7, rejected: 0, quarantined: 0, duplicate: 0, costCents: 0 },
+            ],
+          },
+          provider_outcomes: {
+            google_places: { netNew: 0, existingDup: 38, linkedTotal: 38 },
+            public_web: { netNew: 0, existingDup: 7, linkedTotal: 7 },
+          },
+          created_at: new Date('2026-11-29T17:00:00Z'),
+        },
+      ]);
+
+    const cache = new InMemoryQueryCoverageCache(60_000);
+    const observations = await loadQueryCoverageHistory(
+      { $queryRaw: queryRaw } as never,
+      {
+        workspaceId: '06832e39-fc47-4a2b-a2de-9743ede0c2f7',
+        icpId: '59d03eea-bcb1-4fa9-b2da-ab749ed0263a',
+        cache,
+      },
+    );
+
+    expect(observations).toHaveLength(2);
+    const gpObs = observations.find((o) => o.sourceKey === 'google_places')!;
+    const pwObs = observations.find((o) => o.sourceKey === 'public_web')!;
+    expect(gpObs).toMatchObject({
+      runCount: 4,
+      totalRecords: 166,
+      totalNetNewCompanies: 51,
+      recentRunNetNew: [44, 6, 1, 0],
+      costCents: 48,
+      countryCode: 'DE',
+    });
+    expect(pwObs).toMatchObject({
+      runCount: 4,
+      totalNetNewCompanies: 12,
+      recentRunNetNew: [10, 2, 0, 0],
+    });
+    expect(scoreQuerySaturation(gpObs).status).toBe('exhausted');
+    expect(scoreQuerySaturation(pwObs).status).toBe('exhausted');
+
+    // Applying coverage ledger skips exhausted repeated queries, drills down, and emits [coverage_ledger]
+    const planResult = applyQueryCoverageLedger(planQueries, observations, { cap: 8 });
+    expect(planResult.skippedCount).toBe(2);
+    expect(planResult.drillDownCount).toBeGreaterThanOrEqual(2);
+    expect(planResult.queries.some((q) => (q.rationale ?? '').includes('[coverage_ledger]'))).toBe(true);
+
+    // Planner prompt note is non-empty and recommends uncovered DE sub-regions
+    const note = formatQueryCoveragePlannerNote(observations, ['DE']);
+    expect(note).toContain('历史查询覆盖账本');
+    expect(note).toContain('DE');
+
+    // Verify parameterized SQL checks NOT EXISTS discovery_query_receipt
+    const streamingSql = queryRaw.mock.calls[1]?.[0] as { strings?: readonly string[] } | undefined;
+    const sqlText = streamingSql?.strings?.join(' ') ?? '';
+    expect(sqlText).toContain('NOT EXISTS');
+    expect(sqlText).toContain('discovery_query_receipt');
+  });
+
+  it('deduplicates overlapping v3 and streaming runs by run_id and keeps chronological order', async () => {
+    const planQueries: PlanQueryShape[] = [makeQuery()];
+    const queryRaw = vi
+      .fn()
+      // v3 row for run-v3-1
+      .mockResolvedValueOnce([
+        {
+          run_id: 'run-v3-1',
+          query_ordinal: 0,
+          queries: planQueries,
+          record_count: 30n,
+          accepted_count: 30n,
+          duplicate_count: 0n,
+          cost_cents: 10n,
+          net_new_companies: 20n,
+          linked_companies: 10n,
+          created_at: new Date('2026-11-28T10:00:00Z'),
+        },
+      ])
+      // streaming supplement includes BOTH duplicate run-v3-1 (must be ignored!) and new run-stream-2
+      .mockResolvedValueOnce([
+        {
+          run_id: 'run-v3-1',
+          queries: planQueries,
+          stats: { perQuery: { q0: { queryOrdinal: 0, providers: ['public_web'], accepted: 30, duplicate: 0, costCents: 10 } } },
+          provider_outcomes: { public_web: { netNew: 20, existingDup: 10, linkedTotal: 30 } },
+          created_at: new Date('2026-11-28T10:00:00Z'),
+        },
+        {
+          run_id: 'run-stream-2',
+          queries: planQueries,
+          stats: { perQuery: { q0: { queryOrdinal: 0, providers: ['public_web'], accepted: 25, duplicate: 0, costCents: 5 } } },
+          provider_outcomes: { public_web: { netNew: 3, existingDup: 22, linkedTotal: 25 } },
+          created_at: new Date('2026-11-29T10:00:00Z'),
+        },
+      ]);
+
+    const observations = await loadQueryCoverageHistory(
+      { $queryRaw: queryRaw } as never,
+      { workspaceId: '10000000-0000-4000-8000-000000000001', icpId: '20000000-0000-4000-8000-000000000001' },
+    );
+
+    expect(observations).toHaveLength(1);
+    expect(observations[0]).toMatchObject({
+      runCount: 2,
+      totalRecords: 55,
+      totalNetNewCompanies: 23,
+      duplicateCompanies: 32,
+      recentRunNetNew: [20, 3],
+      costCents: 15,
+    });
+  });
+
+  it('fails open safely on null/malformed streaming stats and fallback SQL errors', async () => {
+    const events = buildStreamingCoverageEvents([
+      { run_id: 'r-null', queries: [], stats: null, provider_outcomes: null, created_at: new Date() },
+      { run_id: 'r-str', queries: [], stats: 'not-an-object', provider_outcomes: 'bad', created_at: new Date() },
+      {
+        run_id: 'r-corrupt-entry',
+        queries: 'not-an-array',
+        stats: { perQuery: { a: null, b: 42, c: { queryOrdinal: 99, providers: [] } } },
+        provider_outcomes: {},
+        created_at: new Date(),
+      },
+    ]);
+    expect(events).toEqual([]);
+
+    const failingFallback = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error('temporary pg error'));
+    const loaded = await loadQueryCoverageHistory(
+      { $queryRaw: failingFallback } as never,
       { workspaceId: '10000000-0000-4000-8000-000000000001', icpId: '20000000-0000-4000-8000-000000000001' },
     );
     expect(loaded).toEqual([]);

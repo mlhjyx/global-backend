@@ -834,124 +834,360 @@ interface HistoricalReceiptRow {
   readonly created_at: Date;
 }
 
-/**
- * 从现有 `discovery_query_receipt` + `discovery_run` + `discovery_query_plan` +
- * `discovery_company_materialization_query_receipt` 加载某 `(workspaceId, icpId)` 的历史查询覆盖观测（零新迁移）。
- */
-export async function loadQueryCoverageHistory(
-  db: CoverageQueryExecutor,
-  scope: {
-    readonly workspaceId: string;
-    readonly icpId: string;
-    readonly windowDays?: number;
-    readonly cache?: QueryCoverageCachePort;
-  },
-): Promise<QueryCoverageObservation[]> {
-  const windowDays = Math.max(1, Math.min(365, nonNegInt(scope.windowDays ?? DEFAULT_COVERAGE_LOOKBACK_DAYS)));
-  const rows = await db.$queryRaw<HistoricalReceiptRow[]>(Prisma.sql`
-    SELECT
-      r.run_id,
-      r.query_ordinal,
-      p.queries,
-      r.record_count,
-      r.accepted_count,
-      r.duplicate_count,
-      r.cost_cents,
-      mr.mutation_created_count AS net_new_companies,
-      COALESCE(mr.mutation_linked_count, 0) + COALESCE(mr.mutation_reused_count, 0) AS linked_companies,
-      r.created_at
-    FROM discovery_query_receipt r
-    JOIN discovery_run dr
-      ON dr.workspace_id = r.workspace_id
-     AND dr.id = r.run_id
-    JOIN discovery_query_plan p
-      ON p.workspace_id = r.workspace_id
-     AND p.id = r.plan_id
-    LEFT JOIN discovery_company_materialization_query_receipt mr
-      ON mr.workspace_id = r.workspace_id
-     AND mr.run_id = r.run_id
-     AND mr.query_key = r.query_key
-    WHERE r.workspace_id = ${scope.workspaceId}::uuid
-      AND dr.icp_id = ${scope.icpId}::uuid
-      AND r.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
-    ORDER BY r.created_at ASC, r.query_ordinal ASC
-    LIMIT 1000
-  `);
+export interface StreamingCoverageRunRow {
+  readonly run_id: string;
+  readonly queries: unknown;
+  readonly stats: unknown;
+  readonly provider_outcomes: unknown;
+  readonly created_at: Date | string;
+}
 
-  const grouped = new Map<
-    string,
-    {
-      norm: NormalizedCoverageQuery;
-      runs: Set<string>;
-      locations: Set<string>;
-      totalRecords: number;
-      totalNetNew: number;
-      totalDup: number;
-      costCents: number;
-      recentNetNew: number[];
-      lastExecutedAt: string | null;
+export interface CoverageObservationEvent {
+  readonly runId: string;
+  readonly queryOrdinal: number;
+  readonly executedAtMs: number;
+  readonly executedAtIso: string;
+  readonly norm: NormalizedCoverageQuery;
+  readonly records: number;
+  readonly netNew: number;
+  readonly dups: number;
+  readonly costCents: number;
+}
+
+interface StreamingProviderNovelty {
+  readonly netNew: number;
+  readonly existingDup: number;
+  readonly linkedTotal: number;
+}
+
+interface ParsedStreamingEntry {
+  readonly idx: number;
+  readonly queryOrdinal: number;
+  readonly norm: NormalizedCoverageQuery;
+  readonly primaryProvider: string;
+  readonly accepted: number;
+  readonly duplicate: number;
+  readonly records: number;
+  readonly costCents: number;
+  readonly explicitNovel: number | null;
+  readonly ts: { ms: number; iso: string };
+}
+
+function nonNegFromUnknown(value: unknown): number {
+  if (typeof value === 'bigint') return value > 0n ? Number(value) : 0;
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    const parsed = Number.parseInt(value.trim(), 10);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+  }
+  return 0;
+}
+
+function parseOptionalNonNegInt(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return value;
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    const parsed = Number.parseInt(value.trim(), 10);
+    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  }
+  return null;
+}
+
+function parseTimestamp(primary: unknown, fallback: Date | string): { ms: number; iso: string } {
+  for (const raw of [primary, fallback]) {
+    if (raw instanceof Date && Number.isFinite(raw.getTime())) {
+      return { ms: raw.getTime(), iso: raw.toISOString() };
     }
-  >();
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      const parsed = Date.parse(raw);
+      if (Number.isFinite(parsed)) return { ms: parsed, iso: new Date(parsed).toISOString() };
+    }
+  }
+  return { ms: 0, iso: '' };
+}
 
+function extractPerQueryRecords(stats: unknown): Record<string, unknown>[] {
+  if (!stats || typeof stats !== 'object' || Array.isArray(stats)) return [];
+  const rawPerQuery = (stats as Record<string, unknown>).perQuery;
+  if (!rawPerQuery || typeof rawPerQuery !== 'object') return [];
+  const items = Array.isArray(rawPerQuery)
+    ? rawPerQuery
+    : Object.values(rawPerQuery as Record<string, unknown>);
+  return items.filter(
+    (item): item is Record<string, unknown> => item !== null && typeof item === 'object' && !Array.isArray(item),
+  );
+}
+
+function extractEntryProviders(entry: Record<string, unknown>): string[] {
+  const raw = Array.isArray(entry.providers) ? entry.providers : typeof entry.source === 'string' ? [entry.source] : [];
+  return raw
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .map((item) => item.trim().toLowerCase());
+}
+
+function parseProviderNoveltyMap(raw: unknown): Map<string, StreamingProviderNovelty> {
+  const map = new Map<string, StreamingProviderNovelty>();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return map;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const rec = value as Record<string, unknown>;
+    const cleanKey = key.trim().toLowerCase();
+    if (!cleanKey) continue;
+    map.set(cleanKey, {
+      netNew: nonNegFromUnknown(rec.netNew ?? rec.net_new),
+      existingDup: nonNegFromUnknown(rec.existingDup ?? rec.existing_dup),
+      linkedTotal: nonNegFromUnknown(rec.linkedTotal ?? rec.linked_total),
+    });
+  }
+  return map;
+}
+
+function resolveStreamingEntryQuery(
+  entry: Record<string, unknown>,
+  planQueries: readonly PlanQueryShape[],
+  providers: readonly string[],
+): { queryObj: PlanQueryShape; queryOrdinal: number } | null {
+  const ordinal = parseOptionalNonNegInt(entry.queryOrdinal ?? entry.query_ordinal);
+  const candidate = ordinal !== null ? planQueries[ordinal] : undefined;
+  if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+    const filters = asRecord(candidate.filters);
+    const enriched =
+      filters.source_hint === undefined && providers.length === 1
+        ? { ...candidate, filters: { ...filters, source_hint: providers[0] } }
+        : candidate;
+    return { queryObj: enriched, queryOrdinal: ordinal! };
+  }
+  if (entry.query && typeof entry.query === 'object' && !Array.isArray(entry.query)) {
+    return { queryObj: entry.query as PlanQueryShape, queryOrdinal: ordinal ?? 0 };
+  }
+  const keywords = Array.isArray(entry.keywords)
+    ? entry.keywords.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    : typeof entry.query === 'string' && entry.query.trim().length > 0
+      ? [entry.query.trim()]
+      : [];
+  const sourceHint = providers[0] ?? (typeof entry.sourceClass === 'string' ? entry.sourceClass.trim().toLowerCase() : '');
+  if (!sourceHint && keywords.length === 0) return null;
+  const filters: Record<string, unknown> = {
+    ...(sourceHint ? { source_hint: sourceHint } : {}),
+    ...(typeof entry.country === 'string' && entry.country.trim() ? { country: entry.country.trim() } : {}),
+  };
+  return {
+    queryObj: {
+      source_class: typeof entry.sourceClass === 'string' ? entry.sourceClass : 'public_intelligence',
+      filters,
+      keywords,
+      rationale: '',
+      priority: 50,
+    },
+    queryOrdinal: ordinal ?? 0,
+  };
+}
+
+function parseStreamingEntry(
+  entry: Record<string, unknown>,
+  idx: number,
+  planQueries: readonly PlanQueryShape[],
+  fallbackTs: Date | string,
+): ParsedStreamingEntry | null {
+  const providers = extractEntryProviders(entry);
+  const resolved = resolveStreamingEntryQuery(entry, planQueries, providers);
+  if (!resolved) return null;
+  const norm = normalizeCoverageQuery(resolved.queryObj);
+  const accepted = nonNegFromUnknown(entry.accepted ?? entry.fetched ?? entry.recalled);
+  const duplicate = nonNegFromUnknown(entry.duplicate);
+  const sum = accepted + duplicate + nonNegFromUnknown(entry.rejected) + nonNegFromUnknown(entry.quarantined);
+  const explicitTotal = nonNegFromUnknown(entry.fetched ?? entry.recalled ?? entry.usageQuantity);
+  const explicitNovelRaw = entry.novel ?? entry.upserted;
+  return {
+    idx,
+    queryOrdinal: resolved.queryOrdinal,
+    norm,
+    primaryProvider: providers[0] ?? norm.sourceKey,
+    accepted,
+    duplicate,
+    records: Math.max(sum, explicitTotal),
+    costCents: nonNegFromUnknown(entry.costCents ?? entry.cost_cents),
+    explicitNovel: explicitNovelRaw !== undefined && explicitNovelRaw !== null ? nonNegFromUnknown(explicitNovelRaw) : null,
+    ts: parseTimestamp(entry.executedAt ?? entry.executed_at, fallbackTs),
+  };
+}
+
+function resolveEntryNovelty(
+  item: ParsedStreamingEntry,
+  outcome: StreamingProviderNovelty | undefined,
+  providerAcceptedSum: number,
+): { netNew: number; dups: number } {
+  if (item.accepted === 0) {
+    return { netNew: item.explicitNovel ?? 0, dups: item.duplicate };
+  }
+  if (outcome && outcome.linkedTotal > 0) {
+    if (providerAcceptedSum <= item.accepted) {
+      return { netNew: Math.min(item.accepted, outcome.netNew), dups: outcome.existingDup + item.duplicate };
+    }
+    const netNew = Math.min(item.accepted, Math.round((outcome.netNew * item.accepted) / providerAcceptedSum));
+    return { netNew, dups: Math.max(0, item.accepted - netNew) + item.duplicate };
+  }
+  if (item.explicitNovel !== null) {
+    const netNew = Math.min(item.records, item.explicitNovel);
+    return { netNew, dups: item.duplicate + Math.max(0, item.accepted - netNew - item.duplicate) };
+  }
+  return { netNew: Math.max(0, item.accepted - item.duplicate), dups: item.duplicate };
+}
+
+/** 将流式寻源 `discovery_run.stats->'perQuery'` 与跨 run 净新增归因映射为覆盖观测事件（fail-open、零 PII）。 */
+export function buildStreamingCoverageEvents(
+  rows: readonly StreamingCoverageRunRow[],
+  excludedRunIds: ReadonlySet<string> = new Set<string>(),
+): CoverageObservationEvent[] {
+  const events: CoverageObservationEvent[] = [];
+  const seenRunIds = new Set<string>(excludedRunIds);
   for (const row of rows) {
+    if (!row || typeof row !== 'object' || typeof row.run_id !== 'string' || !row.run_id || seenRunIds.has(row.run_id)) continue;
+    const entries = extractPerQueryRecords(row.stats);
+    if (entries.length === 0) continue;
+    seenRunIds.add(row.run_id);
+    const planQueries = Array.isArray(row.queries) ? (row.queries as PlanQueryShape[]) : [];
+    const outcomes = parseProviderNoveltyMap(row.provider_outcomes);
+    const parsed = entries
+      .map((entry, idx) => parseStreamingEntry(entry, idx, planQueries, row.created_at))
+      .filter((item): item is ParsedStreamingEntry => item !== null)
+      .sort((a, b) => a.queryOrdinal - b.queryOrdinal || a.idx - b.idx);
+    const acceptedSums = new Map<string, number>();
+    for (const item of parsed) {
+      acceptedSums.set(item.primaryProvider, (acceptedSums.get(item.primaryProvider) ?? 0) + item.accepted);
+    }
+    for (const item of parsed) {
+      const { netNew, dups } = resolveEntryNovelty(item, outcomes.get(item.primaryProvider), acceptedSums.get(item.primaryProvider) ?? item.accepted);
+      events.push({
+        runId: row.run_id, queryOrdinal: item.queryOrdinal, executedAtMs: item.ts.ms, executedAtIso: item.ts.iso,
+        norm: item.norm, records: Math.max(0, item.records), netNew: Math.max(0, netNew), dups: Math.max(0, dups), costCents: Math.max(0, item.costCents),
+      });
+    }
+  }
+  return events;
+}
+
+function buildV3CoverageEvents(rows: readonly HistoricalReceiptRow[]): { events: CoverageObservationEvent[]; runIds: Set<string> } {
+  const runIds = new Set<string>();
+  const events: CoverageObservationEvent[] = [];
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || typeof row !== 'object' || typeof row.run_id !== 'string') continue;
+    runIds.add(row.run_id);
     const planQueries = Array.isArray(row.queries) ? (row.queries as PlanQueryShape[]) : [];
     const queryObj = planQueries[row.query_ordinal];
     if (!queryObj || typeof queryObj !== 'object') continue;
     const norm = normalizeCoverageQuery(queryObj);
-    const records = Number(row.record_count);
-    const netNew =
-      row.net_new_companies !== null
-        ? Number(row.net_new_companies)
-        : Math.max(0, Number(row.accepted_count) - Number(row.duplicate_count));
-    const dups =
-      row.linked_companies !== null ? Number(row.linked_companies) : Number(row.duplicate_count);
-
-    let agg = grouped.get(norm.normalizedQueryKey);
-    if (!agg) {
-      agg = {
-        norm,
-        runs: new Set<string>(),
-        locations: new Set<string>(),
-        totalRecords: 0,
-        totalNetNew: 0,
-        totalDup: 0,
-        costCents: 0,
-        recentNetNew: [],
-        lastExecutedAt: null,
-      };
-      grouped.set(norm.normalizedQueryKey, agg);
-    }
-    agg.runs.add(row.run_id);
-    for (const loc of norm.locations) agg.locations.add(loc);
-    agg.totalRecords += Math.max(0, records);
-    agg.totalNetNew += Math.max(0, netNew);
-    agg.totalDup += Math.max(0, dups);
-    agg.costCents += Math.max(0, Number(row.cost_cents));
-    agg.recentNetNew.push(Math.max(0, netNew));
-    if (agg.recentNetNew.length > 10) agg.recentNetNew.shift();
-    agg.lastExecutedAt = row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at);
+    const netNew = row.net_new_companies !== null ? Number(row.net_new_companies) : Math.max(0, Number(row.accepted_count) - Number(row.duplicate_count));
+    const dups = row.linked_companies !== null ? Number(row.linked_companies) : Number(row.duplicate_count);
+    const ts = parseTimestamp(row.created_at, row.created_at);
+    events.push({
+      runId: row.run_id, queryOrdinal: row.query_ordinal, executedAtMs: ts.ms, executedAtIso: ts.iso || String(row.created_at),
+      norm, records: Math.max(0, Number(row.record_count)), netNew: Math.max(0, netNew), dups: Math.max(0, dups), costCents: Math.max(0, Number(row.cost_cents)),
+    });
   }
+  return { events, runIds };
+}
 
-  const result: QueryCoverageObservation[] = [];
-  for (const agg of grouped.values()) {
-    const entry: QueryCoverageObservation = {
-      normalizedQuery: agg.norm.normalizedQuery,
-      normalizedQueryKey: agg.norm.normalizedQueryKey,
-      sourceKey: agg.norm.sourceKey,
-      countryCode: agg.norm.countries[0] ?? null,
-      coveredLocations: [...agg.locations],
-      runCount: agg.runs.size,
-      totalRecords: agg.totalRecords,
-      totalNetNewCompanies: agg.totalNetNew,
-      duplicateCompanies: agg.totalDup,
-      recentRunNetNew: agg.recentNetNew,
-      costCents: agg.costCents,
-      lastExecutedAt: agg.lastExecutedAt,
-    };
-    result.push(entry);
-    if (scope.cache) {
-      await scope.cache.set(scope.workspaceId, scope.icpId, entry);
+function aggregateCoverageEvents(events: readonly CoverageObservationEvent[]): QueryCoverageObservation[] {
+  const ordered = [...events].sort((a, b) => a.executedAtMs - b.executedAtMs || a.queryOrdinal - b.queryOrdinal || a.runId.localeCompare(b.runId));
+  const grouped = new Map<string, { norm: NormalizedCoverageQuery; runs: Set<string>; locations: Set<string>; totalRecords: number; totalNetNew: number; totalDup: number; costCents: number; recentNetNew: number[]; lastExecutedAt: string | null }>();
+  for (const ev of ordered) {
+    let agg = grouped.get(ev.norm.normalizedQueryKey);
+    if (!agg) {
+      agg = { norm: ev.norm, runs: new Set(), locations: new Set(), totalRecords: 0, totalNetNew: 0, totalDup: 0, costCents: 0, recentNetNew: [], lastExecutedAt: null };
+      grouped.set(ev.norm.normalizedQueryKey, agg);
     }
+    agg.runs.add(ev.runId);
+    for (const loc of ev.norm.locations) agg.locations.add(loc);
+    agg.totalRecords += ev.records;
+    agg.totalNetNew += ev.netNew;
+    agg.totalDup += ev.dups;
+    agg.costCents += ev.costCents;
+    agg.recentNetNew.push(ev.netNew);
+    if (agg.recentNetNew.length > 10) agg.recentNetNew.shift();
+    agg.lastExecutedAt = ev.executedAtIso || agg.lastExecutedAt;
+  }
+  return [...grouped.values()].map((agg) => ({
+    normalizedQuery: agg.norm.normalizedQuery, normalizedQueryKey: agg.norm.normalizedQueryKey, sourceKey: agg.norm.sourceKey,
+    countryCode: agg.norm.countries[0] ?? null, coveredLocations: [...agg.locations], runCount: agg.runs.size,
+    totalRecords: agg.totalRecords, totalNetNewCompanies: agg.totalNetNew, duplicateCompanies: agg.totalDup,
+    recentRunNetNew: agg.recentNetNew, costCents: agg.costCents, lastExecutedAt: agg.lastExecutedAt,
+  }));
+}
+
+/**
+ * 从现有 `discovery_query_receipt` + `discovery_run` + `discovery_query_plan` 加载某 `(workspaceId, icpId)` 的历史查询覆盖观测（零新迁移）。
+ * 对未写入 v3 `discovery_query_receipt` 的流式 `discovery_run`，回读 `stats->'perQuery'` 与 `raw_source_record`/`identity_link` 跨 run 净新增企业数，按 `run_id` 零双计。
+ */
+export async function loadQueryCoverageHistory(
+  db: CoverageQueryExecutor,
+  scope: { readonly workspaceId: string; readonly icpId: string; readonly windowDays?: number; readonly cache?: QueryCoverageCachePort },
+): Promise<QueryCoverageObservation[]> {
+  const windowDays = Math.max(1, Math.min(365, nonNegInt(scope.windowDays ?? DEFAULT_COVERAGE_LOOKBACK_DAYS)));
+  const rows = await db.$queryRaw<HistoricalReceiptRow[]>(Prisma.sql`
+    SELECT r.run_id, r.query_ordinal, p.queries, r.record_count, r.accepted_count, r.duplicate_count, r.cost_cents,
+      mr.mutation_created_count AS net_new_companies,
+      COALESCE(mr.mutation_linked_count, 0) + COALESCE(mr.mutation_reused_count, 0) AS linked_companies, r.created_at
+    FROM discovery_query_receipt r
+    JOIN discovery_run dr ON dr.workspace_id = r.workspace_id AND dr.id = r.run_id
+    JOIN discovery_query_plan p ON p.workspace_id = r.workspace_id AND p.id = r.plan_id
+    LEFT JOIN discovery_company_materialization_query_receipt mr
+      ON mr.workspace_id = r.workspace_id AND mr.run_id = r.run_id AND mr.query_key = r.query_key
+    WHERE r.workspace_id = ${scope.workspaceId}::uuid AND dr.icp_id = ${scope.icpId}::uuid
+      AND r.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
+    ORDER BY r.created_at ASC, r.query_ordinal ASC
+    LIMIT 1000
+  `);
+  const { events, runIds: v3RunIds } = buildV3CoverageEvents(rows);
+
+  const streamingRows = await db
+    .$queryRaw<StreamingCoverageRunRow[]>(Prisma.sql`
+      WITH candidate_runs AS MATERIALIZED (
+        SELECT dr.id AS run_id, dr.plan_id, dr.stats, dr.created_at
+        FROM discovery_run dr
+        WHERE dr.workspace_id = ${scope.workspaceId}::uuid AND dr.icp_id = ${scope.icpId}::uuid
+          AND dr.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
+          AND jsonb_typeof(dr.stats) = 'object' AND jsonb_typeof(dr.stats->'perQuery') IN ('object', 'array')
+          AND NOT EXISTS (SELECT 1 FROM discovery_query_receipt v3r WHERE v3r.workspace_id = ${scope.workspaceId}::uuid AND v3r.run_id = dr.id)
+        ORDER BY dr.created_at ASC LIMIT 200
+      ),
+      ws_links AS MATERIALIZED (
+        SELECT id, raw_record_id, canonical_id, created_at FROM identity_link
+        WHERE workspace_id = ${scope.workspaceId}::uuid AND canonical_type = 'company'
+      ),
+      company_first_link AS MATERIALIZED (
+        SELECT DISTINCT ON (canonical_id) canonical_id, id AS first_link_id FROM ws_links ORDER BY canonical_id, created_at ASC, id ASC
+      ),
+      candidate_raw AS MATERIALIZED (
+        SELECT r.id, r.run_id, lower(trim(r.provider_key)) AS provider_key FROM raw_source_record r
+        WHERE r.workspace_id = ${scope.workspaceId}::uuid AND r.run_id IN (SELECT run_id FROM candidate_runs)
+      ),
+      dedup_run_company AS (
+        SELECT r.run_id, r.provider_key, il.canonical_id, bool_or(il.id = cfl.first_link_id) AS is_first_seen
+        FROM candidate_raw r JOIN ws_links il ON il.raw_record_id = r.id JOIN company_first_link cfl ON cfl.canonical_id = il.canonical_id
+        GROUP BY r.run_id, r.provider_key, il.canonical_id
+      ),
+      run_provider_json AS (
+        SELECT run_id, jsonb_object_agg(provider_key, jsonb_build_object('netNew', net_new, 'existingDup', existing_dup, 'linkedTotal', linked_total)) AS provider_outcomes
+        FROM (
+          SELECT run_id, provider_key, COUNT(*) FILTER (WHERE is_first_seen)::bigint AS net_new,
+            COUNT(*) FILTER (WHERE NOT is_first_seen)::bigint AS existing_dup, COUNT(*)::bigint AS linked_total
+          FROM dedup_run_company GROUP BY run_id, provider_key
+        ) n GROUP BY run_id
+      )
+      SELECT cr.run_id, p.queries, cr.stats, COALESCE(rpj.provider_outcomes, '{}'::jsonb) AS provider_outcomes, cr.created_at
+      FROM candidate_runs cr
+      JOIN discovery_query_plan p ON p.workspace_id = ${scope.workspaceId}::uuid AND p.id = cr.plan_id
+      LEFT JOIN run_provider_json rpj ON rpj.run_id = cr.run_id
+      ORDER BY cr.created_at ASC
+    `)
+    .catch(() => [] as StreamingCoverageRunRow[]);
+
+  if (Array.isArray(streamingRows) && streamingRows.length > 0) {
+    events.push(...buildStreamingCoverageEvents(streamingRows, v3RunIds));
+  }
+  const result = aggregateCoverageEvents(events);
+  if (scope.cache) {
+    for (const entry of result) await scope.cache.set(scope.workspaceId, scope.icpId, entry);
   }
   return result;
 }

@@ -905,166 +905,272 @@ export function formatBanditAllocationNote(plan: BanditSourceAllocationPlan): st
   ].join('\n');
 }
 
+export interface StreamingBanditSqlRow {
+  readonly row_kind: string;
+  readonly run_id: string | null;
+  readonly stats: unknown;
+  readonly include_attempts: boolean | null;
+  readonly provider_key: string | null;
+  readonly provider_status: string | null;
+  readonly circuit_status: string | null;
+  readonly matched_companies: bigint | number | null;
+  readonly valid_email_contacts: bigint | number | null;
+}
+
+export interface StreamingBanditPerQueryAggregate {
+  readonly recalledCandidates: number;
+  readonly costMicrousd: number;
+  readonly totalAttempts: number;
+  readonly failedAttempts: number;
+}
+
+type V3BanditSqlRow = Readonly<{
+  provider_key: string; provider_status: string | null; circuit_status: string | null;
+  recalled_candidates: bigint; matched_companies: bigint; valid_email_contacts: bigint;
+  cost_microusd: bigint; total_attempts: bigint; failed_attempts: bigint;
+}>;
+
+function nonNegFromUnknown(value: unknown): number {
+  if (typeof value === 'bigint') return value > 0n ? Number(value) : 0;
+  if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? Math.trunc(value) : 0;
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    const parsed = Number.parseInt(value.trim(), 10);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 0;
+  }
+  return 0;
+}
+
+function extractStreamingPerQueryItems(stats: unknown): Record<string, unknown>[] {
+  if (!stats || typeof stats !== 'object' || Array.isArray(stats)) return [];
+  const raw = (stats as Record<string, unknown>).perQuery;
+  if (!raw || typeof raw !== 'object') return [];
+  const list = Array.isArray(raw) ? raw : Object.values(raw as Record<string, unknown>);
+  return list.filter((item): item is Record<string, unknown> => item !== null && typeof item === 'object' && !Array.isArray(item));
+}
+
+function extractStreamingProviderKeys(entry: Record<string, unknown>): string[] {
+  const raw = Array.isArray(entry.providers) ? entry.providers : typeof entry.source === 'string' ? [entry.source] : [];
+  const keys: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = sanitizeSourceKey(item);
+    if (clean && !keys.includes(clean)) keys.push(clean);
+  }
+  return keys;
+}
+
+function accumulateStreamingPerQueryEntry(
+  totals: Map<string, { recalledCandidates: number; costMicrousd: number; totalAttempts: number; failedAttempts: number }>,
+  entry: Record<string, unknown>,
+  includeAttempts: boolean,
+): void {
+  const providers = extractStreamingProviderKeys(entry);
+  if (providers.length === 0) return;
+  const accepted = nonNegFromUnknown(entry.accepted ?? entry.fetched ?? entry.recalled);
+  const sum = accepted + nonNegFromUnknown(entry.rejected) + nonNegFromUnknown(entry.quarantined) + nonNegFromUnknown(entry.duplicate);
+  const totalRecalled = Math.max(sum, nonNegFromUnknown(entry.usageQuantity ?? entry.usage_quantity));
+  const explicitMicrousd = nonNegFromUnknown(entry.costMicrousd ?? entry.cost_microusd);
+  const totalCostMicrousd = explicitMicrousd > 0 ? explicitMicrousd : nonNegFromUnknown(entry.costCents ?? entry.cost_cents) * 10_000;
+  const n = providers.length;
+  const recalledEach = n === 1 ? totalRecalled : totalRecalled > 0 ? Math.max(1, Math.round(totalRecalled / n)) : 0;
+  const costEach = n === 1 ? totalCostMicrousd : Math.round(totalCostMicrousd / n);
+  for (const providerKey of providers) {
+    const agg = totals.get(providerKey) ?? { recalledCandidates: 0, costMicrousd: 0, totalAttempts: 0, failedAttempts: 0 };
+    totals.set(providerKey, {
+      recalledCandidates: agg.recalledCandidates + recalledEach,
+      costMicrousd: agg.costMicrousd + costEach,
+      totalAttempts: agg.totalAttempts + (includeAttempts ? 1 : 0),
+      failedAttempts: agg.failedAttempts + (includeAttempts && totalRecalled === 0 ? 1 : 0),
+    });
+  }
+}
+
+/** 从流式寻源 `discovery_run.stats->'perQuery'` 提取各数据源的召回、人民币口径成本基础（microUSD）与尝试/空返统计（fail-open、按 `run_id` 去重）。 */
+export function extractStreamingBanditPerQueryTotals(
+  rows: readonly Pick<StreamingBanditSqlRow, 'row_kind' | 'run_id' | 'stats' | 'include_attempts'>[],
+  excludedRunIds: ReadonlySet<string> = new Set<string>(),
+): Map<string, StreamingBanditPerQueryAggregate> {
+  const totals = new Map<string, { recalledCandidates: number; costMicrousd: number; totalAttempts: number; failedAttempts: number }>();
+  const seenRunIds = new Set<string>(excludedRunIds);
+  for (const row of rows) {
+    if (!row || typeof row !== 'object' || row.row_kind !== 'streaming_run') continue;
+    if (typeof row.run_id !== 'string' || !row.run_id || seenRunIds.has(row.run_id)) continue;
+    const entries = extractStreamingPerQueryItems(row.stats);
+    if (entries.length === 0) continue;
+    seenRunIds.add(row.run_id);
+    const includeAttempts = row.include_attempts !== false;
+    for (const entry of entries) accumulateStreamingPerQueryEntry(totals, entry, includeAttempts);
+  }
+  return totals;
+}
+
+function mergeStreamingBanditRows(
+  byKey: Map<string, BanditSourceArmInput>,
+  streamingRows: readonly StreamingBanditSqlRow[],
+  meta: { readonly country: string; readonly industryCode: string },
+): Map<string, { enabled: boolean; circuitOpen: boolean }> {
+  const providerStatusMap = new Map<string, { enabled: boolean; circuitOpen: boolean }>();
+  const outcomeByKey = new Map<string, { matchedCompanies: number; validEmailContacts: number }>();
+  if (!Array.isArray(streamingRows) || streamingRows.length === 0) return providerStatusMap;
+  const perQueryTotals = extractStreamingBanditPerQueryTotals(streamingRows);
+  for (const row of streamingRows) {
+    if (!row || typeof row !== 'object' || row.row_kind !== 'streaming_outcome' || typeof row.provider_key !== 'string') continue;
+    const clean = sanitizeSourceKey(row.provider_key);
+    if (!clean) continue;
+    providerStatusMap.set(clean, { enabled: row.provider_status === null ? true : row.provider_status === 'ENABLED', circuitOpen: row.circuit_status === 'OPEN' });
+    const matched = nonNegFromUnknown(row.matched_companies);
+    const validEmails = nonNegFromUnknown(row.valid_email_contacts);
+    if (matched > 0 || validEmails > 0) {
+      const prev = outcomeByKey.get(clean);
+      outcomeByKey.set(clean, { matchedCompanies: (prev?.matchedCompanies ?? 0) + matched, validEmailContacts: (prev?.validEmailContacts ?? 0) + validEmails });
+    }
+  }
+  for (const key of new Set<string>([...perQueryTotals.keys(), ...outcomeByKey.keys()])) {
+    const pq = perQueryTotals.get(key);
+    const out = outcomeByKey.get(key);
+    const status = providerStatusMap.get(key);
+    const prev = byKey.get(key);
+    byKey.set(key, {
+      sourceKey: key, country: meta.country, industryCode: meta.industryCode,
+      recalledCandidates: (prev?.recalledCandidates ?? 0) + (pq?.recalledCandidates ?? 0),
+      matchedCompanies: (prev?.matchedCompanies ?? 0) + (out?.matchedCompanies ?? 0),
+      validEmailContacts: (prev?.validEmailContacts ?? 0) + (out?.validEmailContacts ?? 0),
+      costMicrousd: (prev?.costMicrousd ?? 0) + (pq?.costMicrousd ?? 0),
+      totalAttempts: (prev?.totalAttempts ?? 0) + (pq?.totalAttempts ?? 0),
+      failedAttempts: (prev?.failedAttempts ?? 0) + (pq?.failedAttempts ?? 0),
+      enabled: prev ? (status ? prev.enabled !== false && status.enabled : prev.enabled) : (status ? status.enabled : true),
+      circuitOpen: prev ? (status ? prev.circuitOpen === true || status.circuitOpen : prev.circuitOpen) : (status ? status.circuitOpen : false),
+    });
+  }
+  return providerStatusMap;
+}
+
+function resolveBanditCountryFilters(scope: { readonly country?: string | null; readonly countries?: readonly string[] }) {
+  const normalizedCountries = [...new Set((scope.countries ?? []).map((c) => sanitizeCountryCode(c)).filter((c) => c !== 'GLOBAL'))];
+  const normalizedCountry = sanitizeCountryCode(scope.country ?? (normalizedCountries.length === 1 ? normalizedCountries[0] : null));
+  const multiCountryFilter = normalizedCountries.length > 1 ? normalizedCountries : null;
+  const countryFilter = multiCountryFilter !== null || normalizedCountry === 'GLOBAL' ? null : normalizedCountry;
+  return { normalizedCountry, countryFilter, multiCountryFilter };
+}
+
 /**
  * 从现有账本表零 PII 聚合各数据源的 Bandit 臂观测值（无新增迁移）：
- * - `source_yield_ledger`（召回记录与成本）
- * - `discovery_company_materialization_outcome` + `lead` + `contact_point`（匹配与 VALID 邮箱计数，不读任何个人明文）
- * - `discovery_query_operation_attempt` + `data_provider`（尝试/空返失败率与熔断/启停状态）
+ * v3 账本 + v2 流式补全（`discovery_run.stats->'perQuery'` + `raw_source_record`/`identity_link`/`lead`/`contact_point`，按 `run_id` 与已归因公司排除 v3 记录零双计）+ `data_provider`。
  */
 export async function loadBanditSourceYieldArms(
   db: RawQueryExecutor,
-  scope: {
-    readonly workspaceId: string;
-    readonly icpId?: string;
-    readonly country?: string | null;
-    readonly industryCode?: string | null;
-    readonly providerKeys?: readonly string[];
-    readonly windowDays?: number;
-  },
+  scope: { readonly workspaceId: string; readonly icpId?: string; readonly country?: string | null; readonly countries?: readonly string[]; readonly industryCode?: string | null; readonly providerKeys?: readonly string[]; readonly windowDays?: number },
 ): Promise<BanditSourceArmInput[]> {
   const windowDays = Math.max(1, Math.min(365, nonNegativeInt(scope.windowDays ?? 30)));
-  const normalizedCountry = sanitizeCountryCode(scope.country);
-  const countryFilter = normalizedCountry === 'GLOBAL' ? null : normalizedCountry;
+  const { normalizedCountry, countryFilter, multiCountryFilter } = resolveBanditCountryFilters(scope);
   const industryCode = sanitizeIndustryCode(scope.industryCode);
-
-  const rows = await db.$queryRaw<
-    Array<{
-      provider_key: string;
-      provider_status: string | null;
-      circuit_status: string | null;
-      recalled_candidates: bigint;
-      matched_companies: bigint;
-      valid_email_contacts: bigint;
-      cost_microusd: bigint;
-      total_attempts: bigint;
-      failed_attempts: bigint;
-    }>
-  >(Prisma.sql`
+  const icpFilter = scope.icpId ?? null;
+  const rows = await db.$queryRaw<V3BanditSqlRow[]>(Prisma.sql`
     WITH ledger_agg AS (
-      SELECT
-        provider_key,
-        COALESCE(SUM(record_count), 0)::bigint AS recalled_candidates,
-        COALESCE(SUM(cost_microusd), 0)::bigint AS cost_microusd
-      FROM source_yield_ledger
-      WHERE workspace_id = ${scope.workspaceId}::uuid
-        AND computed_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
-      GROUP BY provider_key
+      SELECT provider_key, COALESCE(SUM(record_count), 0)::bigint AS recalled_candidates, COALESCE(SUM(cost_microusd), 0)::bigint AS cost_microusd
+      FROM source_yield_ledger WHERE workspace_id = ${scope.workspaceId}::uuid AND computed_at >= NOW() - (${windowDays}::int * INTERVAL '1 day') GROUP BY provider_key
     ),
     first_source AS (
-      SELECT DISTINCT ON (mo.canonical_company_id)
-        mo.canonical_company_id,
-        mo.provider_key
-      FROM discovery_company_materialization_outcome mo
-      JOIN canonical_company c
-        ON c.workspace_id = ${scope.workspaceId}::uuid
-       AND c.id = mo.canonical_company_id
-      WHERE mo.workspace_id = ${scope.workspaceId}::uuid
-        AND mo.outcome = 'CANONICALIZED'
-        AND mo.canonical_company_id IS NOT NULL
+      SELECT DISTINCT ON (mo.canonical_company_id) mo.canonical_company_id, mo.provider_key
+      FROM discovery_company_materialization_outcome mo JOIN canonical_company c ON c.workspace_id = ${scope.workspaceId}::uuid AND c.id = mo.canonical_company_id
+      WHERE mo.workspace_id = ${scope.workspaceId}::uuid AND mo.outcome = 'CANONICALIZED' AND mo.canonical_company_id IS NOT NULL
         AND mo.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
-        AND (${countryFilter}::text IS NULL OR upper(trim(COALESCE(c.country, ''))) = ${countryFilter}::text)
+        AND ((${countryFilter}::text IS NULL AND ${multiCountryFilter}::text[] IS NULL) OR (${countryFilter}::text IS NOT NULL AND upper(trim(COALESCE(c.country, ''))) = ${countryFilter}::text) OR (${multiCountryFilter}::text[] IS NOT NULL AND (upper(trim(COALESCE(c.country, ''))) = '' OR upper(trim(COALESCE(c.country, ''))) = ANY(${multiCountryFilter}::text[]))))
       ORDER BY mo.canonical_company_id, mo.created_at ASC, mo.provider_key ASC
     ),
     matched_agg AS (
-      SELECT
-        fs.provider_key,
-        COUNT(DISTINCT l.canonical_company_id)::bigint AS matched_companies
-      FROM first_source fs
-      JOIN lead l
-        ON l.workspace_id = ${scope.workspaceId}::uuid
-       AND l.canonical_company_id = fs.canonical_company_id
-       AND (${scope.icpId ?? null}::uuid IS NULL OR l.icp_id = ${scope.icpId ?? null}::uuid)
-       AND l.status NOT IN ('REJECTED', 'SUPPRESSED')
-       AND (
-         l.fit_verdict = 'match'
-         OR l.queue = 'recommended'
-         OR l.status IN ('QUALIFIED', 'CONTACTED', 'CONVERTED')
-       )
-      GROUP BY fs.provider_key
+      SELECT fs.provider_key, COUNT(DISTINCT l.canonical_company_id)::bigint AS matched_companies
+      FROM first_source fs JOIN lead l ON l.workspace_id = ${scope.workspaceId}::uuid AND l.canonical_company_id = fs.canonical_company_id
+        AND (${icpFilter}::uuid IS NULL OR l.icp_id = ${icpFilter}::uuid) AND l.status NOT IN ('REJECTED', 'SUPPRESSED')
+        AND (l.fit_verdict = 'match' OR l.queue = 'recommended' OR l.status IN ('QUALIFIED', 'CONTACTED', 'CONVERTED')) GROUP BY fs.provider_key
     ),
     valid_email_agg AS (
-      SELECT
-        fs.provider_key,
-        COUNT(DISTINCT cp.id)::bigint AS valid_email_contacts
-      FROM first_source fs
-      JOIN canonical_contact cc
-        ON cc.workspace_id = ${scope.workspaceId}::uuid
-       AND cc.company_id = fs.canonical_company_id
-      JOIN contact_point cp
-        ON cp.workspace_id = ${scope.workspaceId}::uuid
-       AND cp.contact_id = cc.id
-       AND cp.type = 'email'
-       AND cp.verification_state = 'VALID'
-      GROUP BY fs.provider_key
+      SELECT fs.provider_key, COUNT(DISTINCT cp.id)::bigint AS valid_email_contacts
+      FROM first_source fs JOIN canonical_contact cc ON cc.workspace_id = ${scope.workspaceId}::uuid AND cc.company_id = fs.canonical_company_id
+      JOIN contact_point cp ON cp.workspace_id = ${scope.workspaceId}::uuid AND cp.contact_id = cc.id AND cp.type = 'email' AND cp.verification_state = 'VALID' GROUP BY fs.provider_key
     ),
     attempt_agg AS (
-      SELECT
-        provider_key,
-        COUNT(*)::bigint AS total_attempts,
-        COUNT(*) FILTER (WHERE provider_record_count = 0 AND covered_item_count = 0)::bigint AS failed_attempts
-      FROM discovery_query_operation_attempt
-      WHERE workspace_id = ${scope.workspaceId}::uuid
-        AND created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
-      GROUP BY provider_key
+      SELECT provider_key, COUNT(*)::bigint AS total_attempts, COUNT(*) FILTER (WHERE provider_record_count = 0 AND covered_item_count = 0)::bigint AS failed_attempts
+      FROM discovery_query_operation_attempt WHERE workspace_id = ${scope.workspaceId}::uuid AND created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day') GROUP BY provider_key
     ),
-    all_keys AS (
-      SELECT provider_key FROM ledger_agg
-      UNION SELECT provider_key FROM matched_agg
-      UNION SELECT provider_key FROM attempt_agg
-    )
-    SELECT
-      k.provider_key,
-      dp.status AS provider_status,
-      dp.config->'circuit'->>'status' AS circuit_status,
-      COALESCE(l.recalled_candidates, 0)::bigint AS recalled_candidates,
-      COALESCE(m.matched_companies, 0)::bigint AS matched_companies,
-      COALESCE(v.valid_email_contacts, 0)::bigint AS valid_email_contacts,
-      COALESCE(l.cost_microusd, 0)::bigint AS cost_microusd,
-      COALESCE(a.total_attempts, 0)::bigint AS total_attempts,
-      COALESCE(a.failed_attempts, 0)::bigint AS failed_attempts
-    FROM all_keys k
-    LEFT JOIN ledger_agg l ON l.provider_key = k.provider_key
-    LEFT JOIN matched_agg m ON m.provider_key = k.provider_key
-    LEFT JOIN valid_email_agg v ON v.provider_key = k.provider_key
-    LEFT JOIN attempt_agg a ON a.provider_key = k.provider_key
-    LEFT JOIN data_provider dp ON dp.key = k.provider_key
-    ORDER BY k.provider_key ASC
+    all_keys AS (SELECT provider_key FROM ledger_agg UNION SELECT provider_key FROM matched_agg UNION SELECT provider_key FROM attempt_agg)
+    SELECT k.provider_key, dp.status AS provider_status, dp.config->'circuit'->>'status' AS circuit_status,
+      COALESCE(l.recalled_candidates, 0)::bigint AS recalled_candidates, COALESCE(m.matched_companies, 0)::bigint AS matched_companies,
+      COALESCE(v.valid_email_contacts, 0)::bigint AS valid_email_contacts, COALESCE(l.cost_microusd, 0)::bigint AS cost_microusd,
+      COALESCE(a.total_attempts, 0)::bigint AS total_attempts, COALESCE(a.failed_attempts, 0)::bigint AS failed_attempts
+    FROM all_keys k LEFT JOIN ledger_agg l ON l.provider_key = k.provider_key LEFT JOIN matched_agg m ON m.provider_key = k.provider_key
+    LEFT JOIN valid_email_agg v ON v.provider_key = k.provider_key LEFT JOIN attempt_agg a ON a.provider_key = k.provider_key
+    LEFT JOIN data_provider dp ON dp.key = k.provider_key ORDER BY k.provider_key ASC
   `);
-
   const byKey = new Map<string, BanditSourceArmInput>();
-  for (const row of rows) {
-    byKey.set(row.provider_key, {
-      sourceKey: row.provider_key,
-      country: normalizedCountry,
-      industryCode,
-      recalledCandidates: Number(row.recalled_candidates),
-      matchedCompanies: Number(row.matched_companies),
-      validEmailContacts: Number(row.valid_email_contacts),
-      costMicrousd: Number(row.cost_microusd),
-      totalAttempts: Number(row.total_attempts),
-      failedAttempts: Number(row.failed_attempts),
-      enabled: row.provider_status === null ? true : row.provider_status === 'ENABLED',
-      circuitOpen: row.circuit_status === 'OPEN',
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!row || typeof row !== 'object' || typeof row.provider_key !== 'string') continue;
+    const clean = sanitizeSourceKey(row.provider_key);
+    if (!clean) continue;
+    byKey.set(clean, {
+      sourceKey: clean, country: normalizedCountry, industryCode,
+      recalledCandidates: Number(row.recalled_candidates), matchedCompanies: Number(row.matched_companies),
+      validEmailContacts: Number(row.valid_email_contacts), costMicrousd: Number(row.cost_microusd),
+      totalAttempts: Number(row.total_attempts), failedAttempts: Number(row.failed_attempts),
+      enabled: row.provider_status === null ? true : row.provider_status === 'ENABLED', circuitOpen: row.circuit_status === 'OPEN',
     });
   }
-
+  const streamingRows = await db.$queryRaw<StreamingBanditSqlRow[]>(Prisma.sql`
+    WITH streaming_runs AS MATERIALIZED (
+      SELECT dr.id AS run_id, dr.stats,
+        NOT EXISTS (SELECT 1 FROM discovery_query_operation_attempt a WHERE a.workspace_id = ${scope.workspaceId}::uuid AND a.run_id = dr.id) AS include_attempts
+      FROM discovery_run dr
+      WHERE dr.workspace_id = ${scope.workspaceId}::uuid AND dr.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
+        AND (${icpFilter}::uuid IS NULL OR dr.icp_id = ${icpFilter}::uuid)
+        AND jsonb_typeof(dr.stats) = 'object' AND jsonb_typeof(dr.stats->'perQuery') IN ('object', 'array')
+        AND NOT EXISTS (SELECT 1 FROM source_yield_ledger syl WHERE syl.workspace_id = ${scope.workspaceId}::uuid AND syl.run_id = dr.id)
+      ORDER BY dr.created_at DESC LIMIT 200
+    ),
+    matched_companies AS MATERIALIZED (
+      SELECT l.canonical_company_id FROM lead l WHERE l.workspace_id = ${scope.workspaceId}::uuid AND (${icpFilter}::uuid IS NULL OR l.icp_id = ${icpFilter}::uuid) AND l.fit_verdict = 'match' AND l.status NOT IN ('REJECTED', 'SUPPRESSED')
+      UNION SELECT l.canonical_company_id FROM lead l WHERE l.workspace_id = ${scope.workspaceId}::uuid AND (${icpFilter}::uuid IS NULL OR l.icp_id = ${icpFilter}::uuid) AND l.queue = 'recommended' AND l.status NOT IN ('REJECTED', 'SUPPRESSED')
+      UNION SELECT l.canonical_company_id FROM lead l WHERE l.workspace_id = ${scope.workspaceId}::uuid AND (${icpFilter}::uuid IS NULL OR l.icp_id = ${icpFilter}::uuid) AND l.status IN ('QUALIFIED', 'CONTACTED', 'CONVERTED')
+    ),
+    valid_email_by_company AS MATERIALIZED (
+      SELECT cc.company_id AS canonical_company_id, COUNT(DISTINCT cp.id)::bigint AS valid_email_count
+      FROM contact_point cp JOIN canonical_contact cc ON cc.workspace_id = ${scope.workspaceId}::uuid AND cc.id = cp.contact_id
+      WHERE cp.workspace_id = ${scope.workspaceId}::uuid AND cp.type = 'email' AND cp.verification_state = 'VALID' GROUP BY cc.company_id
+    ),
+    filtered_companies AS MATERIALIZED (
+      SELECT c.id AS canonical_company_id FROM (SELECT canonical_company_id FROM matched_companies UNION SELECT canonical_company_id FROM valid_email_by_company) rc
+      JOIN canonical_company c ON c.workspace_id = ${scope.workspaceId}::uuid AND c.id = rc.canonical_company_id
+      WHERE NOT EXISTS (SELECT 1 FROM discovery_company_materialization_outcome mo WHERE mo.workspace_id = ${scope.workspaceId}::uuid AND mo.outcome = 'CANONICALIZED' AND mo.canonical_company_id = c.id AND mo.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day'))
+        AND ((${countryFilter}::text IS NULL AND ${multiCountryFilter}::text[] IS NULL) OR (${countryFilter}::text IS NOT NULL AND upper(trim(COALESCE(c.country, ''))) = ${countryFilter}::text) OR (${multiCountryFilter}::text[] IS NOT NULL AND (upper(trim(COALESCE(c.country, ''))) = '' OR upper(trim(COALESCE(c.country, ''))) = ANY(${multiCountryFilter}::text[]))))
+    ),
+    streaming_first_source AS (
+      SELECT DISTINCT ON (il.canonical_id) il.canonical_id AS canonical_company_id, lower(trim(r.provider_key)) AS provider_key
+      FROM filtered_companies fc JOIN identity_link il ON il.workspace_id = ${scope.workspaceId}::uuid AND il.canonical_id = fc.canonical_company_id AND il.canonical_type = 'company'
+      JOIN raw_source_record r ON r.workspace_id = ${scope.workspaceId}::uuid AND r.id = il.raw_record_id
+      WHERE r.run_id IN (SELECT run_id FROM streaming_runs) ORDER BY il.canonical_id, r.created_at ASC, lower(trim(r.provider_key)) ASC
+    ),
+    streaming_outcomes AS (
+      SELECT fs.provider_key, COUNT(DISTINCT mc.canonical_company_id)::bigint AS matched_companies, COALESCE(SUM(ve.valid_email_count), 0)::bigint AS valid_email_contacts
+      FROM streaming_first_source fs LEFT JOIN matched_companies mc ON mc.canonical_company_id = fs.canonical_company_id
+      LEFT JOIN valid_email_by_company ve ON ve.canonical_company_id = fs.canonical_company_id GROUP BY fs.provider_key
+    )
+    SELECT 'streaming_run'::text AS row_kind, sr.run_id::text AS run_id, sr.stats AS stats, sr.include_attempts AS include_attempts,
+      NULL::text AS provider_key, NULL::text AS provider_status, NULL::text AS circuit_status, 0::bigint AS matched_companies, 0::bigint AS valid_email_contacts FROM streaming_runs sr
+    UNION ALL
+    SELECT 'streaming_outcome'::text AS row_kind, NULL::text AS run_id, NULL::jsonb AS stats, false AS include_attempts,
+      dp.key AS provider_key, dp.status AS provider_status, dp.config->'circuit'->>'status' AS circuit_status,
+      COALESCE(o.matched_companies, 0)::bigint AS matched_companies, COALESCE(o.valid_email_contacts, 0)::bigint AS valid_email_contacts
+    FROM data_provider dp LEFT JOIN streaming_outcomes o ON o.provider_key = dp.key
+  `).catch(() => [] as StreamingBanditSqlRow[]);
+  const providerStatusMap = mergeStreamingBanditRows(byKey, streamingRows, { country: normalizedCountry, industryCode });
   for (const providerKey of scope.providerKeys ?? []) {
     const clean = sanitizeSourceKey(providerKey);
     if (!clean || byKey.has(clean)) continue;
+    const status = providerStatusMap.get(clean);
     byKey.set(clean, {
-      sourceKey: clean,
-      country: normalizedCountry,
-      industryCode,
-      recalledCandidates: 0,
-      matchedCompanies: 0,
-      validEmailContacts: 0,
-      costMicrousd: 0,
-      totalAttempts: 0,
-      failedAttempts: 0,
-      enabled: true,
-      circuitOpen: false,
+      sourceKey: clean, country: normalizedCountry, industryCode,
+      recalledCandidates: 0, matchedCompanies: 0, validEmailContacts: 0, costMicrousd: 0, totalAttempts: 0, failedAttempts: 0,
+      enabled: status ? status.enabled : true, circuitOpen: status ? status.circuitOpen : false,
     });
   }
-
-  return [...byKey.values()];
+  return [...byKey.values()].sort((a, b) => a.sourceKey.localeCompare(b.sourceKey));
 }
