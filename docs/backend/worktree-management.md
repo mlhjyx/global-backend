@@ -94,9 +94,9 @@ git worktree move \
 
 1. 冻结原路径，不继续写入，不先宣称内容丢失；
 2. 记录 `git worktree list --porcelain`、分支、HEAD、status、tracked diff、untracked manifest、字节数与 SHA-256；
-3. 核对 PR/远端、reflog/stash、Codex 任务 UI/rollout、附件与工具任务；
+3. 核对 PR/远端、reflog/stash、Codex 任务 UI 中的已编辑文件、会话 `rollout-*.jsonl` 中成功的 `patch_apply_end` 事件、附件与工具任务。若 UI 仍能展示 diff，继续追查其持久来源；
 4. 从最后可信 commit 在 `/global/.agy-worktrees/backend/<topic>-recovery` 创建隔离候选；
-5. 机械重放后做路径、hash、diff 三方对账；存在未解释反证时不得宣告恢复完成；
+5. 机械重放后做路径、hash、diff 三方对账。恢复前的人工重写只作为候选稿，原始内容须由可追溯证据确认。存在未解释反证时不得宣告恢复完成；
 6. 先交付隔离候选及 manifest/hash/diff 对账和验证证据；只有对应动作已获明确授权时才 checkpoint commit、push 或开 PR，缺少这些未请求的动作不阻断本地恢复交付。合入仍须独立 PR、检查、review 与用户合并授权。
 
 ## 6. 父工作区危险命令

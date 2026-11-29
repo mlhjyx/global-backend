@@ -1,6 +1,7 @@
 # R1-min 执行交接：当前 Codex 任务仅完成 R1-min
 
-> 状态：**历史执行交接（已 superseded）**。R1-min（#157）与 DI-0（#164）均已进入 `main`；当前施工序以 `status/current`、`release-plan`、00 与 09 为准。下文保留当时任务隔离、冲突停止门与 provenance，不再表示 DI-0 待安排或 R1-min 在途。
+> 状态：**历史执行交接（`SUPERSEDED`，不作现行施工依据）**。R1-min（#157）、DI-0（#164）及 M1 全阶段均已进入 `main`；现行替代载体为 [当前状态](../../status/current.md)、[发布路线](../../status/release-plan.md)、[00 协同事实源](../00-decisions-and-coordination.md) 与 [09 施工图](../09-m1-implementation-design.md)。下文保留当时任务隔离、冲突停止门与 provenance，不再表示 DI-0 待安排或 R1-min 在途。
+> **暂留说明（2026-11-30）**：本文件已无独有现行内容，仅因 `docs/README.md`（属后续入口工作包，不在本次可写范围）仍有指向本路径的相对链接而暂留原位；待 `docs/README.md` 移除旧链接后即可直接删除（由 Git 历史保留），并同步从 `docs/governance/docs-verification-policy.json` 移除 `docs/site-builder/handoffs/` 前缀。
 > 原始创建基线：2026-07-19 已核验的 `origin/main` `874213f206060126f1efd0675418f292f5b111a3`。
 > 2026-07-19 边界修订基线：`origin/main` `06c924f5a1c396cdb34186c80955f81bba144f75`；R4-B-min（#153）与 M1-d（#154）已经合并。当前 Codex 任务只负责 R1-min，不在本任务实现 DI-0 或 template-distillation；这不表示 DI-0 被取消、转交或由测试分支替代。
 > 本文只约束本次执行边界，不替代架构、ADR、当前状态或发布计划等权威真值。开工前必须重新 fetch 并记录实际 `origin/main`。
@@ -52,7 +53,7 @@ R1-min 任务提方案前必须完整阅读：
 19. `docs/site-builder/14-media-foundation-mf0.md`
 20. `docs/backend/worktree-management.md`
 
-`docs/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md` 只是带日期的提案／历史来源。可以用它定位问题，但不得覆盖以上权威文档或当前代码。
+`docs/archive/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md`（原位于 `docs/site-builder/`）只是带日期的提案／历史来源。可以用它定位问题，但不得覆盖以上权威文档或当前代码。
 
 ## 3. 开工协议与 worktree
 

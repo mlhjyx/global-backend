@@ -997,12 +997,12 @@ describe("ICP generation authority and controlled enrichment", () => {
     expect(queries).toHaveLength(7);
     expect(queries.filter((query) => query.filters.source_hint === "directory")).toHaveLength(1);
     expect(queries[0]!.rationale).toContain("SOURCE_QUERY_BUDGET 5 条");
-    // 2 trial-detection queries (shadow + enforce) plus Wave 4 adaptive Bandit & coverage history reads
+    // 2 trial-detection queries (shadow + enforce) plus Wave 4 adaptive Bandit & coverage history reads (v3 + v2 streaming fallback)
     const trialSqlCalls = f.tx.$queryRaw.mock.calls.filter((call) =>
       JSON.stringify(call).includes("raw_source_record") && JSON.stringify(call).includes("count(DISTINCT run_id)"),
     );
     expect(trialSqlCalls).toHaveLength(2);
-    expect(f.tx.$queryRaw).toHaveBeenCalledTimes(6);
+    expect(f.tx.$queryRaw).toHaveBeenCalledTimes(10);
   });
   it("neither resolves nor injects TED or openFDA queries while those sources are DISABLED (BI-30)", async () => {
     const f = generationFixture();

@@ -1,6 +1,6 @@
 # 11 · readdy 研究：API 能力 + demo 逆向 + 组件库扩展方案
 
-> ⛔ **历史研究档案，已被 [ADR-019](../adr/registry.md) 取代（2026-07-16）**。本文保留当时调研证据用于解释决策演进，**不再是操作手册或施工依据**。现行唯一允许路线是：Readdy 等 Tier B 来源仅作少量、临时、开发期的**净室视觉参考**，只沉淀跨至少 5 个独立来源/平台原创实验的抽象 `DesignObservation/DesignRule`；运行时零依赖。
+> ⛔ **历史研究档案，已被 [ADR-019](../../adr/registry.md) 取代（2026-07-16；2026-11-30 迁入 `docs/archive/site-builder/`）**。本文保留当时调研证据用于解释决策演进，**不再是操作手册或施工依据**。现行替代载体为 [ADR-019 / ADR-015](../../adr/registry.md)、[06-security-abuse.md](../../site-builder/06-security-abuse.md) §9 与 [13-design-domain-model.md](../../site-builder/13-design-domain-model.md) §2：Readdy 等 Tier B 来源仅作少量、临时、开发期的**净室视觉参考**，只沉淀跨至少 5 个独立来源/平台原创实验的抽象 `DesignObservation/DesignRule`；运行时零依赖。
 >
 > **明确禁止**：逆向 Readdy、抓取/利用 sourcemap 或 `sourcesContent`、猜测内部 API/鉴权、复制其源码/文案/素材/页面、把原始截图或输出放入生产 RAG/训练集，以及让生产运行时调用/依赖 Readdy。即使是我方账号的导出物，也只有取得覆盖 AI 建站产品、衍生与商业分发的书面授权并登记为 `owned_export_authorized` 后，才可按授权边界另行评审；不能沿用本文旧的“导出后人工改造即可”结论。
 >

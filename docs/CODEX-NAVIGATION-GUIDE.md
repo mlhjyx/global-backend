@@ -1,49 +1,12 @@
-# Codex repository navigation and change workflow
+# Backend repository navigation and impact analysis
 
 > 文档 ID：`DOC-CODEX-NAV-001`
 > 生命周期：`GUIDE`
-> 当前事实来源：仓库内权威文档、当前源码与脚本；分支、PR、服务和部署状态必须在执行时重新核验。
-> 适用范围：`/global/backend` 的开发代理接手、审计、实现、评审与交接。当前开发主体是 Claude Code（2026-09-21 起接替 Codex）；Codex 只在 Claude Code 指派下执行边界明确的任务。
+> 适用范围：Backend 开发、审计和审查中的模块定位、源码影响分析与证据判读。保留原 Codex 文件名与 ID，供各开发代理使用。
 
-This guide defines how to find the current truth, claim an isolated change surface, and report evidence without turning derived indexes or historical notes into authority.
+Start with the worktree and authority rules in [AGENTS.md](../AGENTS.md). Use the [documentation portal](README.md#3-按任务下钻) to locate the relevant specification. For task roles and dispatch, see [operating model §11](ai-development/operating-model.md#11-角色与调度权).
 
-## 0. Continuous execution within the authorized task
-
-For a clear implementation request, establish the affected surface and acceptance criteria, then complete the authorized local work. Inspect discoverable facts before asking for them. Ordinary technical choices, verified local test commands, and changes of skill or execution phase do not need another approval. A review-only request remains read-only.
-
-Reuse explicit authorization only while the action, target, scope, access, cost/data limits, and any expiry remain unchanged. Silence is not approval. Formal architecture/security direction changes and explicitly requested spec-first work retain a written specification, independent review, and user confirmation before implementation planning; do not reopen an already approved specification without a material change.
-
-Pause work that depends on missing information, conflicting ownership, or blocked permission; continue independent authorized work. Diagnose ordinary test/build failures locally. Stop repeating the same unsuccessful approach when it yields no new evidence. Resolve review findings against code, contracts, and tests at each round rather than waiting for a fixed round count; actual required defects cannot be parked into acceptance.
-
-Optional tools may be unavailable: report their check as not run and use an authorized alternative. Project-required gates remain unresolved until their actual evidence is available. Reuse trustworthy checks for the same relevant source/diff, configuration, dependencies, environment, and verification scope. Re-run affected checks after relevant changes or new doubts, not merely because a message, reviewer, or timer changed.
-
-Finish local preparation and validation before requesting a still-missing external authorization. Staging/commit, push/PR, merge, deployment, credentials, retained-state changes, and paid evaluations follow the separate boundaries below and in `AGENTS.md`; a generic skill must not add them as automatic closeout steps. Required acceptance work should continue within scope; subjective scores, learning-log timestamps, and arbitrary iteration counts do not define completion. Report local delivery and any external gate separately.
-
-## 1. Authority order
-
-Use the first applicable source in this order and resolve conflicts upward:
-
-1. Current code, machine contracts, migrations, and tests at the exact commit/worktree: code-first [OpenAPI](../packages/contracts/openapi/openapi.json), contract schemas, and Prisma schema define executable interfaces and storage.
-2. [Product scope](product-scope.md), [current status](status/current.md), [current architecture](architecture/current.md), [ADR registry](adr/registry.md), and [release plan](status/release-plan.md) define product intent, accepted decisions, and the next gates. A code discrepancy is evidence of an implementation gap, not permission to change the approved product or security policy.
-3. Live, read-only external evidence for drift-prone state such as Git branches, PR checks, development services, provider configuration, or deployed health.
-4. Repository history and implementation records, which explain provenance but do not override current documents or code.
-5. Long-term memory and historical task transcripts, which are navigation hints only.
-
-`AGENTS.md` is the session entry point and routing index. Its dated historical detail does not override the current documents above. An accepted ADR is not proof of implementation; source is not proof of deployment; a passing static scan is not runtime evidence; an open or technically complete PR is not a merged PR.
-
-## 2. Ownership before inspection becomes implementation
-
-Before editing:
-
-- identify the exact requested scope, base commit, branch, worktree and acceptance commands;
-- run the read-only inventory and inspect its per-worktree upstream, `origin/main` relationship, dirty/untracked state, last commit and provenance fields;
-- check that no other task owns the same files or responsibility;
-- stop writes on overlapping ownership, an unexplained change to the intended write surface, a base mismatch, or reuse of unique commits whose owner is unknown; preserve unrelated dirty state and isolate the task rather than stopping independent read-only investigation;
-- preserve `main`, other worktrees, historical branches, user deletions and untracked files.
-
-One task has one writer and one isolated worktree. On xin, put new worktrees under `/global/.agy-worktrees/backend/`; the repository helper still targets `.claude/worktrees/`. See the [worktree runbook](backend/worktree-management.md) for ownership, creation and root synchronization.
-
-## 3. Module map
+## 1. Module map
 
 | Surface                      | Primary location                                                                                     | What it owns                                                                            | Evidence to inspect                                                                                     |
 | ---------------------------- | ---------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
@@ -52,7 +15,7 @@ One task has one writer and one isolated worktree. On xin, put new worktrees und
 | HTTP common                  | `apps/api/src/common`                                                                                | response envelope, global exception filter and request throttling                       | envelope decorator, exception filter tests, OpenAPI envelope schemas                                    |
 | Runtime admission            | `apps/api/src/runtime`                                                                               | build attestation, release identity, process leases and heartbeats, customer write admission, worker queue admission, runtime clock | readiness registry, admission guard tests, `/health/ready` components                                   |
 | Execution budget authority   | `apps/api/src/execution-budget`                                                                      | SaaS-signed Budget Grant verification and one-time consumption, admission leases, workspace technical quotes, governed subject relations | grant verifier, authority repository and SQL functions, migration and real-database tests               |
-| Platform authority (R4)      | `apps/api/src/platform-authority`                                                                    | platform machine tokens, capability snapshot and signature, egress fence, platform execution quotes and readiness; frozen by PRD4-D2 except the egress fence | policy matrix/provenance JSON, readiness health, fence and capability tests                             |
+| Platform authority (R4)      | `apps/api/src/platform-authority`                                                                    | platform machine tokens, capability snapshot and signature, egress fence, platform execution quotes and readiness | current architecture, policy matrix/provenance JSON, readiness health, fence and capability tests                             |
 | Durable results              | `apps/api/src/durable-results`                                                                       | durable execution receipts, typed result projections, model/source result replay, Domain ACK contracts and generic operation artifacts | artifact store/service tests, projection registry, ACK consumer bindings                                |
 | Seller understanding         | `apps/api/src/company`, `apps/api/src/temporal/understanding.*`                                      | company profile intake and status (`DRAFT → ENRICHING → REVIEW → ACTIVE`), confirm, and the understanding workflow; approved claims (see `claim`) feed ICP design | company service, understanding workflow and activities, outbox relay start, `company_profile` rows      |
 | Acquisition and discovery    | `apps/api/src/acquisition`, `apps/api/src/discovery`, `apps/api/src/adapters`                        | source acquisition, provider routing, raw observations, canonicalization and enrichment | provider registry, ToolBroker calls, Temporal activities, source-policy tests                           |
@@ -72,9 +35,9 @@ One task has one writer and one isolated worktree. On xin, put new worktrees und
 
 Use `rg` or `rg --files` for initial navigation. Use ContractGraph for cross-module impact, then open every material source location it returns.
 
-## 4. Evidence rules
+## 2. Navigation and impact evidence
 
-Every material status or impact claim must identify:
+For a material navigation or impact finding, record the source and its limits under the [review evidence rules](ai-development/operating-model.md#151-事实与证据). Include:
 
 - repository and exact worktree path;
 - branch, full commit and whether the worktree was dirty;
@@ -96,57 +59,24 @@ Use these labels consistently:
 
 ContractGraph is derived and ignored. Run it in the exact worktree, treat edges as candidates, and confirm them in source and tests. Runtime capture is metadata-only and development-only unless separately authorized. An Outbox row proves an event type was written, not that a consumer ran; a registered Temporal Schedule proves configuration, not a successful recent execution.
 
-Never persist or report secrets, bearer values, credentials, personal data, prompts, response bodies, customer payloads, or unrestricted Outbox content. Paid provider calls, credential changes, deployment, pushes, PR creation and merge are separate authorization gates. Never infer merge authorization from technical completion.
-
-## 5. Exact worktree workflow
-
-### 5.1 Inventory and create
-
-Run `pnpm worktree:inventory` from the repository, check the path and writer, then use the [xin worktree creation steps](backend/worktree-management.md#2-创建新-worktree). Inspect the remote main object before selecting it as a base. For a fixed-base task, keep the approved commit and verify the new tree:
+## 3. Inspect impact in the task worktree
 
 ```bash
-git rev-parse HEAD
-git branch --show-current
-git status --short --branch
-```
-
-The inventory reports local upstream and main relationships plus owned and untracked working state. The cached `origin/main` needs a separate readback when current remote state matters.
-
-### 5.2 Prepare worktree-local evidence
-
-```bash
-pnpm install --frozen-lockfile
 pnpm --filter @global/code-intelligence exec tsx src/cli.ts status --repo ../..
 ```
 
-Prepare missing dependencies only when the task needs them and the installation's side effects are authorized; do not reinstall a usable worktree for each phase. The `status` subcommand is implemented by `packages/code-intelligence/src/cli.ts`; the root package has scan/check aliases but no status alias, so the exact filtered `tsx` command above is intentional. The status must name the current branch, commit and worktree and report no freshness error. If absent, stale, or bound to another worktree, run `pnpm code-intelligence:scan` when local artifact generation is authorized, then verify status before relying on the graph. For a read-only task that cannot rebuild, inspect source directly and state the missing graph evidence; do not claim graph completeness. Query the smallest stable symbol, then inspect returned source:
+The `status` subcommand is implemented by `packages/code-intelligence/src/cli.ts`; the root package has scan/check aliases but no status alias, so the exact filtered `tsx` command above is intentional. The status must name the current branch, commit and worktree and report no freshness error. If absent, stale, or bound to another worktree, run `pnpm code-intelligence:scan` when local artifact generation is authorized, then verify status before relying on the graph. For a read-only task that cannot rebuild, inspect source directly and state the missing graph evidence; do not claim graph completeness. Query the smallest stable symbol, then inspect returned source:
 
 ```bash
 pnpm --filter @global/code-intelligence exec tsx src/cli.ts query <symbol> --repo ../..
 ```
 
-### 5.3 Implement with checkpoints
-
-For behavior changes, establish a failing test first and save the failure output. Implement the smallest change, rerun the focused test, then run proportionate integration, lint, build and documentation checks. Keep RED and GREEN commits separate only when the task explicitly requests checkpoints; otherwise follow the task's commit authorization.
-
-Before handoff:
+For changed files, query the affected interfaces and consumers:
 
 ```bash
-git diff --check
-git status --short --branch
-pnpm --silent worktree:inventory
-pnpm --filter @global/code-intelligence exec tsx src/cli.ts status --repo ../..
 pnpm --filter @global/code-intelligence exec tsx src/cli.ts impact <changed-path...> --repo ../..
 ```
 
-Before relying on `impact`, rebuild and recheck ContractGraph if the final edits made its status stale. Reuse a fresh graph bound to the same working tree; do not rebuild merely to enter handoff. A dirty scan accurately records the working tree but does not replace review of `git diff`. Runtime evidence has its own clean-collector and freshness requirements; never commit or capture live state merely to complete a read-only investigation.
+Recheck freshness after relevant edits. A dirty scan describes the working tree and still requires reading the actual diff. Follow the [code intelligence guide](ai-development/code-intelligence.md) for runtime-collector requirements and data limits. Explain missing or unverified edges in the review evidence.
 
-### 5.4 Handoff and external gates
-
-Report the base, branch, worktree, any authorized commits, changed files, RED/GREEN evidence, verification results, risks and remaining gaps. Staging, committing, pushing, opening a PR, changing rulesets and merging are distinct actions; take only those explicitly authorized. For squash merges, `DEC-AIDEV-004` supplies standing authorization after independent review and all required checks and its remaining gates pass; it excludes ruleset/repository settings/permission changes, deployment/publication and paid calls. Honor valid authorization already supplied for the same scope without repeating the question. Unrequested staging, commit, PR, publication, or cleanup does not block handing off a verified local diff; it must not be reported as completed remotely.
-
-This workflow intentionally has no cleanup command. The inventory script has no network or deletion path and sets `GIT_OPTIONAL_LOCKS=0`. Its runtime guard permits only local read-only forms of `git worktree list`, `for-each-ref`, `rev-parse`, `show`, `merge-base`, `rev-list` and `status`; it rejects fetch, push, prune, remove, clean, reset and every unlisted argument shape. Worktree or branch removal requires a separate read-only audit of unique commits and ownership and confirmation that the work is integrated or intentionally abandoned. For worktrees owned by the current task, the standing "delete the merged worktree" rule ([CONTRIBUTING.md](../CONTRIBUTING.md) and [worktree runbook](backend/worktree-management.md) §4) applies after its cleanup gates pass, with no per-target user authorization; other sessions' worktrees are removed only by their owner or when the user explicitly names them.
-
-## 6. Project-local agent capabilities
-
-At the time of this guide, the only repository-installed skill under `.agents/skills/` is `code-intelligence`. Names such as `tdd-workflow`, `security-review` and `verification-loop` may appear in an injected ECC capability description, but their project-local `SKILL.md` files are absent. Follow the repository's TDD, security and verification requirements directly; do not fabricate files or claim those skills ran. Installing or restructuring agent skills is a separate governed change.
+The repository ships one skill, [`.agents/skills/code-intelligence/SKILL.md`](../.agents/skills/code-intelligence/SKILL.md). Externally supplied names such as `tdd-workflow`, `security-review`, and `verification-loop` have no `SKILL.md` in this repository and do not establish a local file or a completed run.

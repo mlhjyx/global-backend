@@ -6,7 +6,7 @@
 > 评审状态：`APPROVED_AT_GATE_8`
 > 事实 Owner：`OWN-DOC-GOV`
 > 机器政策：[`docs-verification-policy/v1`](docs-verification-policy.json)
-> 最后核验：2026-11-27（本地提示与发布验签口径）
+> 最后核验：2026-11-30（同步 Site Builder 历史稿归档路径与 v3.1 删除）
 > 批准边界：产品负责人条件批准机器门与例外治理；独立人工、真实 Release 和全部 blocker 仍保留
 
 本文定义文档如何进入持续集成、什么必须失败、什么只能告警，以及历史证据为什么不能为了“全绿”被无声重写。机器规则由 JSON 政策和 `scripts/verify-docs.mjs` 承重；本文解释其人类语义。
@@ -83,7 +83,7 @@ node scripts/docs-drift-report.mjs --workspace /global --repo backend --base <ba
 | 路径 | 例外 | 理由 | 处置 |
 |---|---|---|---|
 | `docs/templates/前端技术方案模板.md` | 不强制新元数据 | 历史模板不是当前前端方案或 Release schema | `REFERENCE_ONLY`；需要正式前端方案时基于当前规范另行产出 |
-| `docs/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md` | 历史表格列错误只告警 | `DATED_PROPOSAL` 必须保持原始证据；错误不影响 current truth | 原位保留 banner；不在 Phase 8 修正文义或移动文件 |
+| `docs/archive/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md` | 历史表格列错误只告警 | `DATED_PROPOSAL` 必须保持原始证据；错误不影响 current truth | 2026-11-30 从 `docs/site-builder/` 迁入归档目录，继续受 `historicalProvenance` 与 `historicalBannerChecks` 校验，不改写历史正文；原 v3.1 同日从工作树删除（Git 历史 `a1d1e22b` 保留） |
 | `docs/roadmap/changelog.d/<YYYY-MM-DD>-<slug>.md`（不含 README） | 不要求 `> 生命周期：` 行（政策项 `lifecycleRequired.frontmatterFragmentDirectories`） | 片段用 frontmatter 的 `date` / `pr` / `title` 承担元数据并由 `CHANGELOG_FRAGMENT_*` 校验，下一班发版列车汇编后即删除。风险：片段在目录里停留期间不声明生命周期，读者可能把未汇编的片段当成已归档条目 | Owner：`OWN-DOC-GOV`。关闭条件：恢复「每个 PR 直接改 `changelog.md`」时删除该政策项与本行。successor：汇编后的 `docs/roadmap/changelog.md` 条目 |
 | `scripts/governance-changelog-fragments.mjs` 的 `fragmentRequirement`（`changelogEditAccepted`） | 片段规则合入 main 之前切出的分支（`branchPredatesFragmentRule`：离开 base 的分叉点里有一个没有片段 README），改了代码却只改 `changelog.md`、不加片段，也通过（附 `::warning::`）；merge 进 main 后仍放行，rebase 后与之后切出的分支不放行 | 过渡：规则合入时已有在途分支照旧改了 `changelog.md`，不必返工。风险：这些旧分支合入前，`changelog.md` 仍可能出现文本冲突；叠在旧分支上切出的新分支同样有早于规则的分叉点，也被放行 | Owner：`OWN-DOC-GOV`。关闭条件：对 `gh pr list --state open` 列出的每个 PR（含草稿）运行 `require`，都不再打印「cut before the fragment rule」warning 时（命令见 [CI / 审查与合并流程](../backend/ci-merge-automation.md#changelog-片段的汇编)，每班汇编时顺带跑），删除 `changelogEditAccepted`、`branchPredatesFragmentRule`、本行与对应测试。长期不动的旧草稿由 owner 决定关掉或改写片段，不让它无限期拖住；删除后才开 PR 的旧分支按新规则写片段。successor：只认片段的必需检查 |
 

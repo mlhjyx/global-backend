@@ -72,11 +72,10 @@
   },
   "historicalProvenance": {
     "exact": [
-      "docs/site-builder/DQ-1-shared-sitespec-contract.md",
+      "docs/archive/site-builder/DQ-1-shared-sitespec-contract.md",
       "docs/site-builder/10-model-selection-study.md",
-      "docs/site-builder/11-readdy-component-source-study.md",
-      "docs/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.1.md",
-      "docs/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md"
+      "docs/archive/site-builder/11-readdy-component-source-study.md",
+      "docs/archive/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md"
     ],
     "prefixes": ["docs/site-builder/handoffs/"],
     "requiredAny": [
@@ -177,15 +176,11 @@
       "requiredAny": ["FROZEN", "历史", "证据"]
     },
     {
-      "path": "docs/site-builder/11-readdy-component-source-study.md",
+      "path": "docs/archive/site-builder/11-readdy-component-source-study.md",
       "requiredAny": ["DATED", "历史", "ADR-019"]
     },
     {
-      "path": "docs/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.1.md",
-      "requiredAny": ["SUPERSEDED", "历史"]
-    },
-    {
-      "path": "docs/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md",
+      "path": "docs/archive/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md",
       "requiredAny": ["DATED_PROPOSAL", "历史", "proposal"]
     }
   ],

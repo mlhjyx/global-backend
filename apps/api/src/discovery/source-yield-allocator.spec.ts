@@ -4,6 +4,7 @@ import {
   allocateSourceQueryQuotas,
   computeSourceYieldMetrics,
   createSeededPrng,
+  extractStreamingBanditPerQueryTotals,
   formatBanditAllocationNote,
   formatSourceYieldAllocationNote,
   loadBanditSourceYieldArms,
@@ -278,5 +279,339 @@ describe('Wave 4 Pillar 5.1 — Platform-Level Source-Yield Thompson Sampling Ba
       totalAttempts: 0,
       recalledCandidates: 0,
     });
+  });
+
+  it('activates Bandit on streaming-only workspace (0 v3 rows) with RMB ¥ cost efficiency sorting', async () => {
+    const queryRaw = vi
+      .fn()
+      // 1st call: v3 source_yield_ledger returns 0 rows
+      .mockResolvedValueOnce([])
+      // 2nd call: v2 streaming supplement returns discovery_run.stats->perQuery + streaming outcomes
+      .mockResolvedValueOnce([
+        {
+          row_kind: 'streaming_run',
+          run_id: 'run-5',
+          include_attempts: true,
+          stats: {
+            pipelineMode: 'streaming',
+            perQuery: {
+              q_gp: {
+                queryOrdinal: 5,
+                providers: ['google_places'],
+                accepted: 38,
+                rejected: 2,
+                quarantined: 0,
+                duplicate: 0,
+                costCents: 12,
+                usageQuantity: 38,
+              },
+              q_pw: {
+                queryOrdinal: 7,
+                providers: ['public_web'],
+                accepted: 20,
+                rejected: 0,
+                quarantined: 0,
+                duplicate: 0,
+                costCents: 0,
+                usageQuantity: 20,
+              },
+              q_exp: {
+                queryOrdinal: 8,
+                providers: ['model_web_search'],
+                accepted: 40,
+                rejected: 0,
+                quarantined: 0,
+                duplicate: 0,
+                costCents: 2000, // expensive paid source: ¥146 for 10 matches = ¥14.60/match
+                usageQuantity: 40,
+              },
+              q_cc1: { queryOrdinal: 10, providers: ['channel_catalog'], accepted: 0, rejected: 0, quarantined: 0, duplicate: 0, costCents: 0 },
+              q_cc2: { queryOrdinal: 11, providers: ['channel_catalog'], accepted: 0, rejected: 0, quarantined: 0, duplicate: 0, costCents: 0 },
+              q_cc3: { queryOrdinal: 12, providers: ['channel_catalog'], accepted: 0, rejected: 0, quarantined: 0, duplicate: 0, costCents: 0 },
+              q_cc4: { queryOrdinal: 13, providers: ['channel_catalog'], accepted: 0, rejected: 0, quarantined: 0, duplicate: 0, costCents: 0 },
+              q_cc5: { queryOrdinal: 14, providers: ['channel_catalog'], accepted: 0, rejected: 0, quarantined: 0, duplicate: 0, costCents: 0 },
+            },
+          },
+          provider_key: null,
+          provider_status: null,
+          circuit_status: null,
+          matched_companies: 0n,
+          valid_email_contacts: 0n,
+        },
+        // Array-shaped perQuery fallback on another run
+        {
+          row_kind: 'streaming_run',
+          run_id: 'run-6',
+          include_attempts: true,
+          stats: {
+            perQuery: [
+              {
+                queryOrdinal: 7,
+                providers: ['public_web'],
+                accepted: 20,
+                rejected: 0,
+                quarantined: 0,
+                duplicate: 0,
+                costCents: 0,
+              },
+            ],
+          },
+          provider_key: null,
+          provider_status: null,
+          circuit_status: null,
+          matched_companies: 0n,
+          valid_email_contacts: 0n,
+        },
+        {
+          row_kind: 'streaming_outcome',
+          run_id: null,
+          include_attempts: false,
+          stats: null,
+          provider_key: 'google_places',
+          provider_status: 'ENABLED',
+          circuit_status: 'CLOSED',
+          matched_companies: 20n,
+          valid_email_contacts: 6n,
+        },
+        {
+          row_kind: 'streaming_outcome',
+          run_id: null,
+          include_attempts: false,
+          stats: null,
+          provider_key: 'public_web',
+          provider_status: 'ENABLED',
+          circuit_status: 'CLOSED',
+          matched_companies: 10n,
+          valid_email_contacts: 4n,
+        },
+        {
+          row_kind: 'streaming_outcome',
+          run_id: null,
+          include_attempts: false,
+          stats: null,
+          provider_key: 'model_web_search',
+          provider_status: 'ENABLED',
+          circuit_status: 'CLOSED',
+          matched_companies: 10n,
+          valid_email_contacts: 0n,
+        },
+        {
+          row_kind: 'streaming_outcome',
+          run_id: null,
+          include_attempts: false,
+          stats: null,
+          provider_key: 'channel_catalog',
+          provider_status: 'ENABLED',
+          circuit_status: 'CLOSED',
+          matched_companies: 0n,
+          valid_email_contacts: 0n,
+        },
+        // Disabled provider not used by streaming runs or requested providerKeys must NOT leak into arms
+        {
+          row_kind: 'streaming_outcome',
+          run_id: null,
+          include_attempts: false,
+          stats: null,
+          provider_key: 'apollo',
+          provider_status: 'DISABLED',
+          circuit_status: 'CLOSED',
+          matched_companies: 0n,
+          valid_email_contacts: 0n,
+        },
+      ]);
+
+    const arms = await loadBanditSourceYieldArms(
+      { $queryRaw: queryRaw } as never,
+      {
+        workspaceId: '06832e39-fc47-4a2b-a2de-9743ede0c2f7',
+        icpId: '59d03eea-bcb1-4fa9-b2da-ab749ed0263a',
+        countries: ['DE', 'GB', 'NL'],
+        industryCode: 'solar_pv',
+        providerKeys: ['google_places', 'public_web', 'model_web_search', 'channel_catalog', 'ted'],
+      },
+    );
+
+    expect(arms.find((a) => a.sourceKey === 'apollo')).toBeUndefined();
+    expect(arms.find((a) => a.sourceKey === 'google_places')).toMatchObject({
+      recalledCandidates: 40,
+      matchedCompanies: 20,
+      validEmailContacts: 6,
+      costMicrousd: 120_000,
+      totalAttempts: 1,
+      failedAttempts: 0,
+      enabled: true,
+    });
+    expect(arms.find((a) => a.sourceKey === 'public_web')).toMatchObject({
+      recalledCandidates: 40,
+      matchedCompanies: 10,
+      validEmailContacts: 4,
+      costMicrousd: 0,
+      totalAttempts: 2,
+      failedAttempts: 0,
+    });
+    expect(arms.find((a) => a.sourceKey === 'channel_catalog')).toMatchObject({
+      recalledCandidates: 0,
+      totalAttempts: 5,
+      failedAttempts: 5,
+    });
+    expect(arms.find((a) => a.sourceKey === 'ted')).toMatchObject({
+      recalledCandidates: 0,
+      totalAttempts: 0,
+    });
+
+    const plan = allocateBanditSourceQuotas({
+      arms,
+      totalQuota: 20,
+      country: null,
+      industryCode: 'solar_pv',
+      seed: 'streaming-rmb-sort',
+    });
+    const byKey = new Map(plan.allocations.map((a) => [a.sourceKey, a]));
+    // 100%-failing channel_catalog is deprioritized to 0
+    expect(byKey.get('channel_catalog')!.banditTier).toBe('deprioritized_failing');
+    expect(byKey.get('channel_catalog')!.allocatedQuota).toBe(0);
+    // Low-cost RMB ¥ high-yield sources outrank expensive model_web_search despite equal recall/match
+    expect(byKey.get('public_web')!.costEfficiency).toBeGreaterThan(
+      byKey.get('model_web_search')!.costEfficiency,
+    );
+    expect(byKey.get('google_places')!.allocatedQuota).toBeGreaterThan(
+      byKey.get('model_web_search')!.allocatedQuota,
+    );
+    const note = formatBanditAllocationNote(plan);
+    expect(note).toContain('¥');
+    expect(note).not.toContain('$');
+
+    // Verify parameterized SQL enforces RLS workspace_id and NOT EXISTS deduplication
+    const streamingSql = queryRaw.mock.calls[1]?.[0] as { strings?: readonly string[] } | undefined;
+    const sqlText = streamingSql?.strings?.join(' ') ?? '';
+    expect(sqlText).toContain('NOT EXISTS');
+    expect(sqlText).toContain('source_yield_ledger');
+    expect(sqlText).toContain('discovery_company_materialization_outcome');
+    expect(sqlText).toContain('discovery_query_operation_attempt');
+  });
+
+  it('merges mixed v2 streaming and v3 ledger arms cleanly without double-counting duplicate runs', async () => {
+    const queryRaw = vi
+      .fn()
+      .mockResolvedValueOnce([
+        {
+          provider_key: 'public_web',
+          provider_status: 'ENABLED',
+          circuit_status: 'CLOSED',
+          recalled_candidates: 30n,
+          matched_companies: 8n,
+          valid_email_contacts: 3n,
+          cost_microusd: 200_000n,
+          total_attempts: 3n,
+          failed_attempts: 0n,
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          row_kind: 'streaming_run',
+          run_id: 'run-stream-2',
+          include_attempts: true,
+          stats: {
+            perQuery: {
+              q1: { providers: ['public_web'], accepted: 15, rejected: 0, quarantined: 0, duplicate: 0, costCents: 10 },
+            },
+          },
+          provider_key: null,
+          provider_status: null,
+          circuit_status: null,
+          matched_companies: 0n,
+          valid_email_contacts: 0n,
+        },
+        // Duplicate run_id row must be deduplicated
+        {
+          row_kind: 'streaming_run',
+          run_id: 'run-stream-2',
+          include_attempts: true,
+          stats: {
+            perQuery: {
+              q1: { providers: ['public_web'], accepted: 15, rejected: 0, quarantined: 0, duplicate: 0, costCents: 10 },
+            },
+          },
+          provider_key: null,
+          provider_status: null,
+          circuit_status: null,
+          matched_companies: 0n,
+          valid_email_contacts: 0n,
+        },
+        {
+          row_kind: 'streaming_outcome',
+          run_id: null,
+          include_attempts: false,
+          stats: null,
+          provider_key: 'public_web',
+          provider_status: 'ENABLED',
+          circuit_status: 'CLOSED',
+          matched_companies: 4n,
+          valid_email_contacts: 2n,
+        },
+      ]);
+
+    const arms = await loadBanditSourceYieldArms(
+      { $queryRaw: queryRaw } as never,
+      { workspaceId: '10000000-0000-4000-8000-000000000001', country: 'DE' },
+    );
+
+    expect(arms).toHaveLength(1);
+    expect(arms[0]).toMatchObject({
+      sourceKey: 'public_web',
+      recalledCandidates: 45, // 30 v3 + 15 streaming (no duplicate)
+      matchedCompanies: 12, // 8 v3 + 4 streaming
+      validEmailContacts: 5, // 3 v3 + 2 streaming
+      costMicrousd: 300_000, // 200k + 100k
+      totalAttempts: 4, // 3 v3 + 1 streaming
+      failedAttempts: 0,
+    });
+  });
+
+  it('fails open safely on null/malformed streaming stats and SQL fallback errors', async () => {
+    const totals = extractStreamingBanditPerQueryTotals(
+      [
+        { row_kind: 'streaming_run', run_id: 'r-null', stats: null, include_attempts: true },
+        { row_kind: 'streaming_run', run_id: 'r-str', stats: 'corrupted-json', include_attempts: true },
+        { row_kind: 'streaming_run', run_id: 'r-arr', stats: [], include_attempts: true },
+        {
+          row_kind: 'streaming_run',
+          run_id: 'r-bad-pq',
+          stats: {
+            perQuery: {
+              badNull: null,
+              badShape: { providers: [123, ''], accepted: 'NaN', costCents: -50 },
+              good: { providers: ['wikidata'], accepted: 12, rejected: 'bad', costCents: 0 },
+            },
+          },
+          include_attempts: true,
+        },
+        { row_kind: 'streaming_run', run_id: 'r-excluded', stats: { perQuery: { k: { providers: ['wikidata'], accepted: 99 } } }, include_attempts: true },
+      ],
+      new Set(['r-excluded']),
+    );
+
+    expect(totals.size).toBe(1);
+    expect(totals.get('wikidata')).toEqual({
+      recalledCandidates: 12,
+      costMicrousd: 0,
+      totalAttempts: 1,
+      failedAttempts: 0,
+    });
+
+    // If streaming SQL query fails, loadBanditSourceYieldArms still returns v3 + cold-start arms cleanly
+    const failingFallback = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error('statement timeout'));
+    const arms = await loadBanditSourceYieldArms(
+      { $queryRaw: failingFallback } as never,
+      {
+        workspaceId: '10000000-0000-4000-8000-000000000001',
+        providerKeys: ['public_web'],
+      },
+    );
+    expect(arms).toHaveLength(1);
+    expect(arms[0]).toMatchObject({ sourceKey: 'public_web', recalledCandidates: 0 });
   });
 });
