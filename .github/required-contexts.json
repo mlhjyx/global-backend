@@ -80,6 +80,24 @@
   ],
   "workflow_action_pins": [
     {
+      "workflow": ".github/workflows/p1-pg-diagnosis.yml",
+      "action": "actions/checkout",
+      "revision": "3d3c42e5aac5ba805825da76410c181273ba90b1",
+      "version": "v7"
+    },
+    {
+      "workflow": ".github/workflows/p1-pg-diagnosis.yml",
+      "action": "pnpm/action-setup",
+      "revision": "ea17c68df8912ef543352723c149a84f56e3d413",
+      "version": "v6.1.0"
+    },
+    {
+      "workflow": ".github/workflows/p1-pg-diagnosis.yml",
+      "action": "actions/setup-node",
+      "revision": "949feb2413d6458794dcd2491c4babbbce0c15c1",
+      "version": "v7.1.0"
+    },
+    {
       "workflow": ".github/workflows/ci.yml",
       "action": "actions/checkout",
       "revision": "3d3c42e5aac5ba805825da76410c181273ba90b1",
