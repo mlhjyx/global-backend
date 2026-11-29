@@ -527,11 +527,21 @@ export function detectWorkflowChanges(beforeText, afterText, path = ".github/wor
         findings.push(`aggregate decision dropped needs.${ref}.result check`);
       }
     }
-    const oldRun = oldAgg.steps.map((step) => step.run).join("\n");
-    const newRun = newAgg.steps.map((step) => step.run).join("\n");
-    if (oldRun.includes("CANCELLED") && !newRun.includes("CANCELLED")) {
+    const hadCancelStep = oldAgg.steps.some(
+      (step) =>
+        /\bcancelled\(\)/.test(step.ifCondition ?? "") &&
+        step.run.includes("exit 1"),
+    );
+    const hasCancelStep = newAgg.steps.some(
+      (step) =>
+        /\bcancelled\(\)/.test(step.ifCondition ?? "") &&
+        step.run.includes("exit 1"),
+    );
+    if (hadCancelStep && !hasCancelStep) {
       findings.push("aggregate decision dropped cancellation check");
     }
+    const oldRun = oldAgg.steps.map((step) => step.run).join("\n");
+    const newRun = newAgg.steps.map((step) => step.run).join("\n");
     if (oldRun.includes("exit 1") && !newRun.includes("exit 1")) {
       findings.push("aggregate decision dropped non-zero failure exit");
     }

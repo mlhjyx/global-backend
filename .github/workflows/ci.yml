@@ -1325,23 +1325,27 @@ jobs:
         if: ${{ always() }}
         shell: bash
         env:
-          CANCELLED: ${{ cancelled() }}
           SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
           SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
         run: |
           set -euo pipefail
-          [[ "$CANCELLED" == false ]]
           jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
           if [[ "$SCOPE_RESULT" != "success" ]]; then
             echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
             exit 1
           fi
 
+      - name: Fail closed when workflow run was cancelled
+        if: ${{ cancelled() }}
+        shell: bash
+        run: |
+          echo "::error::CI workflow run was cancelled; refusing to pass required aggregator"
+          exit 1
+
       - name: Fail closed when any parallel build or test lane did not succeed
-        if: ${{ !failure() }}
+        if: ${{ !cancelled() && !failure() }}
         shell: bash
         env:
-          CANCELLED: ${{ cancelled() }}
           DB_SCOPE: ${{ needs.renderer-visual-scope.outputs.run_db_tests }}
           SERVICE: ${{ needs.db-tests-service.result }}
           ISOLATED: ${{ needs.db-tests-isolated.result }}
@@ -1356,7 +1360,6 @@ jobs:
           MANUFACTURER_RESULT: ${{ needs.build-test-manufacturer.result }}
         run: |
           set -euo pipefail
-          [[ "$CANCELLED" == false ]]
           for pair in "db-tests-service:$SERVICE" "db-tests-isolated:$ISOLATED"; do
             lane="${pair%%:*}"
             db="${pair#*:}"
@@ -1381,10 +1384,9 @@ jobs:
           done
 
       - name: Verify same-head run history and matrix receipts
-        if: ${{ !failure() }}
+        if: ${{ !cancelled() && !failure() }}
         shell: bash
         env:
-          CANCELLED: ${{ cancelled() }}
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           GH_TOKEN: ${{ github.token }}
@@ -1393,7 +1395,6 @@ jobs:
           DB_SCOPE: ${{ needs.renderer-visual-scope.outputs.run_db_tests }}
         run: |
           set -euo pipefail
-          [[ "$CANCELLED" == false ]]
           cd "$RUNNER_TEMP"
           path="scripts/governance-ci-history.mjs"
           if [[ "$EVENT_NAME" == "pull_request" || "$EVENT_NAME" == "push" ]]; then

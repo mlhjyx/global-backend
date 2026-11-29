@@ -154,9 +154,11 @@ test("detects workflow continue-on-error and aggregator weakening", () => {
     "      - db-tests-service",
     "    if: ${{ always() }}",
     "    steps:",
+    "      - name: Fail closed when workflow run was cancelled",
+    "        if: ${{ cancelled() }}",
+    "        run: exit 1",
     "      - name: Fail closed when any parallel build or test lane did not succeed",
     "        run: |",
-    '          [[ "$CANCELLED" == false ]]',
     '          if [[ "${{ needs.db-tests-service.result }}" != "success" ]]; then',
     "            exit 1",
     "          fi",
@@ -200,8 +202,8 @@ test("detects workflow continue-on-error and aggregator weakening", () => {
       baseWorkflow.replace("needs.db-tests-service.result", "EMPTY"),
     ],
     [
-      "aggregator CANCELLED check removed",
-      baseWorkflow.replace('          [[ "$CANCELLED" == false ]]\n', ""),
+      "aggregator cancelled() guard weakened",
+      baseWorkflow.replace("        if: ${{ cancelled() }}\n", ""),
     ],
   ]) {
     assert.ok(

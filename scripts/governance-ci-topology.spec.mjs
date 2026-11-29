@@ -186,6 +186,12 @@ test("every live required build job fails when its scope dependency is not succe
       }
       assert.match(laneGuardStep, /if \[\[ "\$status" != "success" \]\]; then/);
       assert.match(laneGuardStep, /exit 1/);
+      const cancelGuardStep = namedStepBlock(
+        buildJob,
+        "Fail closed when workflow run was cancelled",
+      );
+      assert.match(cancelGuardStep, /if: \$\{\{ cancelled\(\) \}\}/);
+      assert.match(cancelGuardStep, /exit 1/);
     } else {
       assert.match(buildJob, /\n {4}needs: renderer-visual-scope/);
     }
@@ -735,6 +741,27 @@ test("main canaries retain each SHA and PR scans have read-only access", async (
   assert.match(writer, /github\.event_name != 'pull_request' && github\.ref == 'refs\/heads\/main'/);
   assert.match(writer, /packages: write/);
   assert.match(writer, /--cache-to/);
+
+  // GitHub Actions status functions (always/cancelled/success/failure) are only valid in `if:` keys.
+  for (const wfName of [
+    "ci.yml",
+    "governance.yml",
+    "security.yml",
+    "codeql-canary.yml",
+    "supply-chain.yml",
+  ]) {
+    const wfText = await readRepositoryFile(`.github/workflows/${wfName}`);
+    for (const [idx, line] of wfText.split(/\r?\n/).entries()) {
+      if (/^\s*#/.test(line) || /^\s*if:/.test(line)) continue;
+      for (const expr of line.matchAll(/\$\{\{([\s\S]*?)\}\}/g)) {
+        assert.doesNotMatch(
+          expr[1],
+          /\b(?:always|cancelled|success|failure)\s*\(/,
+          `${wfName}:${idx + 1} uses status check function outside if:`,
+        );
+      }
+    }
+  }
 
   // Verify build-test bootstrap digest matches scripts/governance-ci-history.mjs.
   const historyBytes = await readFile(

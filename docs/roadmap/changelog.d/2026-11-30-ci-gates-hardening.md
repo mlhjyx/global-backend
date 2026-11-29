@@ -1,6 +1,6 @@
 ---
 date: 2026-11-30
-pr:
+pr: 1184
 title: Harden CI aggregator, scope validation, immutable base contract, rerun history, and gate downgrade checks
 ---
 
