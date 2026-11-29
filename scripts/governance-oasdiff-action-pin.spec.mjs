@@ -21,7 +21,7 @@ function issueCodes(result) {
 
 function oasdiffStep(workflow) {
   const step = workflow.match(
-    /      - name: oasdiff breaking（PR 且未标 breaking-change-approved）\n(?: {8}.*\n?)*/u,
+    /      - name: oasdiff breaking（事件基线）\n(?: {8}.*\n?)*/u,
   );
 
   assert.ok(step, "oasdiff breaking step must remain present");
@@ -52,7 +52,7 @@ function assertOasdiffPolicy(policy, workflow) {
   assert.match(step, /          review: "false"\n/u);
   assert.match(
     step,
-    /github\.event_name == 'pull_request'[\s\S]*env\.HAS_BASE == '1'[\s\S]*breaking-change-approved/u,
+    /github\.event_name == 'pull_request'[\s\S]*github\.event_name == 'push'[\s\S]*breaking-change-approved/u,
   );
   assert.doesNotMatch(step, /continue-on-error\s*:/u);
   assert.doesNotMatch(step, /github-token\s*:/u);

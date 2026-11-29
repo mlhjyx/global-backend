@@ -10,8 +10,8 @@ name: CI
 # build-test（build · typecheck · test）保留文档门、构建、单测、PostgreSQL 语义套件、
 # packages/db 数据库测试（service PostgreSQL 组 + 自起 pgvector 组）与 attestation。
 # 每日 03:17 UTC（11:17 中国标准时间）定时与手动触发始终全跑，避免路径过滤遗漏或运行器漂移长期未被发现。
-# 四个 job 都用 `!cancelled()` 而非 `always()`：两者都在依赖失败时照跑以 fail-closed，但 `always()` 的 job
-# 无视取消 —— 同一 PR 的新推送无法取消旧 run，新 run 要排在完整的旧 run（27–40 分钟）之后。
+# 耗时重型叶子保持 `!cancelled()`，使同一 PR 新推送可立即取消旧 run 的耗时作业；最终秒级无检出汇聚
+# `build-test` 使用 `always()` 并显式拒绝 `cancelled()`、failure、cancelled 或未批准 skipped。
 # 绿了才合。普通API测试仍是纯单测；运行身份权限另使用一次性 PostgreSQL 验证真实数据库授权。
 # 真源/provider调用仍走受控验证（见 AGENTS.md §5），不进入CI。
 # contracts job（收口④）：openapi.json 单一真值三道门——drift（契约=代码）+ spectral lint + oasdiff breaking。
@@ -127,7 +127,7 @@ jobs:
             esac
             # DB 测试只随其真实输入改动运行（db schema/迁移、API 源码、合同、脚本与锁文件）。
             case "$path" in
-              .github/workflows/ci.yml | packages/db/* | apps/api/* | packages/contracts/* | \
+              .github/workflows/ci.yml | infra/postgres/* | packages/db/* | apps/api/* | packages/contracts/* | \
               scripts/* | package.json | pnpm-lock.yaml | pnpm-workspace.yaml)
                 run_db_tests=true
                 ;;
@@ -154,6 +154,12 @@ jobs:
           echo "run_db_tests=${run_db_tests}" >> "$GITHUB_OUTPUT"
           echo "run_code=${run_code}" >> "$GITHUB_OUTPUT"
 
+      - name: Validate scope outputs
+        env:
+          SCOPE_OUTPUTS: ${{ toJSON(steps.scope.outputs) }}
+        run: |
+          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
+
   build-test-oci:
     name: OCI runtime image · smokes
     needs: renderer-visual-scope
@@ -162,15 +168,17 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-      packages: write
+      packages: read
     steps:
 
       - name: Fail closed when renderer scope evaluation did not succeed
         shell: bash
         env:
+          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
           SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
         run: |
           set -euo pipefail
+          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
           if [[ "$SCOPE_RESULT" != "success" ]]; then
             echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
             exit 1
@@ -211,16 +219,9 @@ jobs:
           CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:runtime-image"
           docker buildx create --name ci-oci --driver docker-container --use >/dev/null
           cache_args=()
-          use_cache=false
-          export_cache=false
           if [[ "${GITHUB_EVENT_NAME}" != "pull_request" || "${PR_IS_FORK}" == "false" ]]; then
-            use_cache=true
             echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null
             cache_args+=(--cache-from "type=registry,ref=${CACHE_REF}")
-            if [[ "${GITHUB_EVENT_NAME}" != "pull_request" ]] || ! docker buildx imagetools inspect "${CACHE_REF}" >/dev/null 2>&1; then
-              export_cache=true
-              cache_args+=(--cache-to "type=registry,ref=${CACHE_REF},mode=max,ignore-error=true")
-            fi
           fi
           docker buildx build \
             --build-arg "BUILD_SHA=${BUILD_SHA}" \
@@ -229,9 +230,6 @@ jobs:
             --load \
             "${cache_args[@]}" \
             .
-          if [[ "${export_cache}" == "true" ]] && ! docker buildx imagetools inspect "${CACHE_REF}" >/dev/null 2>&1; then
-            echo "::warning::registry build cache manifest missing after export (${CACHE_REF}); the next run will rebuild cold"
-          fi
           test "$(docker image inspect --format '{{.Config.User}}' "${OCI_IMAGE}")" = global
           test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "${OCI_IMAGE}")" = '["node","/app/runtime-entrypoint.mjs"]'
           test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${OCI_IMAGE}")" = "${BUILD_SHA}"
@@ -333,9 +331,11 @@ jobs:
       - name: Fail closed when renderer scope evaluation did not succeed
         shell: bash
         env:
+          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
           SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
         run: |
           set -euo pipefail
+          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
           if [[ "$SCOPE_RESULT" != "success" ]]; then
             echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
             exit 1
@@ -408,9 +408,11 @@ jobs:
       - name: Fail closed when renderer scope evaluation did not succeed
         shell: bash
         env:
+          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
           SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
         run: |
           set -euo pipefail
+          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
           if [[ "$SCOPE_RESULT" != "success" ]]; then
             echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
             exit 1
@@ -458,9 +460,11 @@ jobs:
       - name: Fail closed when renderer scope evaluation did not succeed
         shell: bash
         env:
+          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
           SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
         run: |
           set -euo pipefail
+          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
           if [[ "$SCOPE_RESULT" != "success" ]]; then
             echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
             exit 1
@@ -596,9 +600,11 @@ jobs:
       - name: Fail closed when renderer scope evaluation did not succeed
         shell: bash
         env:
+          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
           SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
         run: |
           set -euo pipefail
+          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
           if [[ "$SCOPE_RESULT" != "success" ]]; then
             echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
             exit 1
@@ -672,9 +678,11 @@ jobs:
       - name: Fail closed when renderer scope evaluation did not succeed
         shell: bash
         env:
+          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
           SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
         run: |
           set -euo pipefail
+          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
           if [[ "$SCOPE_RESULT" != "success" ]]; then
             echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
             exit 1
@@ -1111,9 +1119,11 @@ jobs:
       - name: Fail closed when renderer scope evaluation did not succeed
         shell: bash
         env:
+          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
           SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
         run: |
           set -euo pipefail
+          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
           if [[ "$SCOPE_RESULT" != "success" ]]; then
             echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
             exit 1
@@ -1224,14 +1234,16 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: write
+      packages: read
     steps:
       - name: Fail closed when renderer scope evaluation did not succeed
         shell: bash
         env:
+          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
           SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
         run: |
           set -euo pipefail
+          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
           if [[ "$SCOPE_RESULT" != "success" ]]; then
             echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
             exit 1
@@ -1275,9 +1287,6 @@ jobs:
             docker buildx create --name ci-minio --driver docker-container --use >/dev/null
             echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null
             export MANUFACTURER_MINIO_BUILDX_CACHE_FROM="type=registry,ref=${CACHE_REF}"
-            if [[ "${GITHUB_EVENT_NAME}" != "pull_request" ]] || ! docker buildx imagetools inspect "${CACHE_REF}" >/dev/null 2>&1; then
-              export MANUFACTURER_MINIO_BUILDX_CACHE_TO="type=registry,ref=${CACHE_REF},mode=max,ignore-error=true"
-            fi
           else
             docker pull docker.io/library/golang@sha256:ab1d1823abb55a9504d2e3e003b75b36dbeb1cbcc4c92593d85a84ee46becc6c
             docker pull docker.io/library/debian@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
@@ -1298,26 +1307,48 @@ jobs:
       - build-test-pg
       - build-test-pg-disposable
       - build-test-manufacturer
-    if: ${{ !cancelled() }}
+      - db-tests-service
+      - db-tests-isolated
+      - build-test-oci
+      - build-test-temporal-go
+      - build-test-renderer
+      - contracts
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
+      actions: read
+      pull-requests: read
     steps:
       - name: Fail closed when renderer scope evaluation did not succeed
+        if: ${{ always() }}
         shell: bash
         env:
+          CANCELLED: ${{ cancelled() }}
+          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
           SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
         run: |
           set -euo pipefail
+          [[ "$CANCELLED" == false ]]
+          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
           if [[ "$SCOPE_RESULT" != "success" ]]; then
             echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
             exit 1
           fi
 
       - name: Fail closed when any parallel build or test lane did not succeed
+        if: ${{ !failure() }}
         shell: bash
         env:
+          CANCELLED: ${{ cancelled() }}
+          DB_SCOPE: ${{ needs.renderer-visual-scope.outputs.run_db_tests }}
+          SERVICE: ${{ needs.db-tests-service.result }}
+          ISOLATED: ${{ needs.db-tests-isolated.result }}
+          OCI: ${{ needs.build-test-oci.result }}
+          RENDERER: ${{ needs.build-test-renderer.result }}
+          GO: ${{ needs.build-test-temporal-go.result }}
+          CONTRACTS: ${{ needs.contracts.result }}
           CORE_RESULT: ${{ needs.build-test-core.result }}
           UNIT_RESULT: ${{ needs.build-test-unit.result }}
           PG_RESULT: ${{ needs.build-test-pg.result }}
@@ -1325,7 +1356,17 @@ jobs:
           MANUFACTURER_RESULT: ${{ needs.build-test-manufacturer.result }}
         run: |
           set -euo pipefail
+          [[ "$CANCELLED" == false ]]
+          for pair in "db-tests-service:$SERVICE" "db-tests-isolated:$ISOLATED"; do
+            lane="${pair%%:*}"
+            db="${pair#*:}"
+            if [[ "$db" != "success" && !( "$db" == "skipped" && "$DB_SCOPE" == "false" ) ]]; then
+              echo "::error::DB lane ${lane} did not succeed: ${db} (run_db_tests=${DB_SCOPE})"
+              exit 1
+            fi
+          done
           for pair in \
+            "oci:$OCI" "renderer:$RENDERER" "go:$GO" "contracts:$CONTRACTS" \
             "build-test-core:${CORE_RESULT}" \
             "build-test-unit:${UNIT_RESULT}" \
             "build-test-pg:${PG_RESULT}" \
@@ -1339,19 +1380,53 @@ jobs:
             fi
           done
 
+      - name: Verify same-head run history and matrix receipts
+        if: ${{ !failure() }}
+        shell: bash
+        env:
+          CANCELLED: ${{ cancelled() }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          DB_SCOPE: ${{ needs.renderer-visual-scope.outputs.run_db_tests }}
+        run: |
+          set -euo pipefail
+          [[ "$CANCELLED" == false ]]
+          cd "$RUNNER_TEMP"
+          path="scripts/governance-ci-history.mjs"
+          if [[ "$EVENT_NAME" == "pull_request" || "$EVENT_NAME" == "push" ]]; then
+            [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" != "0000000000000000000000000000000000000000" ]]
+            if ! gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/$path?ref=$BASE_SHA" > history.mjs 2>/dev/null; then
+              prior=$(gh api "repos/$GITHUB_REPOSITORY/commits?sha=$BASE_SHA&path=$path&per_page=1" | jq 'length')
+              test "$prior" -eq 0
+              gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/$path?ref=$GITHUB_SHA" > history.mjs
+              echo "2be664e3ff6aa272a617e0c54ed3f621419d654cb47966e24ca93e5d9e3ea238  history.mjs" | sha256sum -c -
+            fi
+          else
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/$path?ref=$GITHUB_SHA" > history.mjs
+          fi
+          node history.mjs
+
   contracts:
     name: contracts · drift · lint · breaking
     needs: renderer-visual-scope
     # 与 build-test 相同：scope 失败时也启动并在第一步显式失败，不让必需检查以 skipped 冒充通过。
     if: ${{ !cancelled() }}
+    permissions:
+      contents: read
+      pull-requests: read
     runs-on: ubuntu-latest
     steps:
       - name: Fail closed when renderer scope evaluation did not succeed
         shell: bash
         env:
+          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
           SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
         run: |
           set -euo pipefail
+          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
           if [[ "$SCOPE_RESULT" != "success" ]]; then
             echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
             exit 1
@@ -1366,6 +1441,7 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
@@ -1416,23 +1492,34 @@ jobs:
         if: needs.renderer-visual-scope.outputs.run_code != 'false'
         run: pnpm --filter @global/contracts lint
 
-      # 破坏性变更拦截：对比 PR base 分支契约。确需破坏 → PR 打 `breaking-change-approved`
-      # label 放行（升主版本 + 迁移说明，见 packages/contracts/README.md）。
-      - name: Fetch base contract（仅 PR）
-        if: github.event_name == 'pull_request' && needs.renderer-visual-scope.outputs.run_code != 'false'
+      - name: Read immutable base contract
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          git fetch --depth=1 origin "$GITHUB_BASE_REF"
-          if git show "origin/$GITHUB_BASE_REF:packages/contracts/openapi/openapi.json" > base-openapi.json 2>/dev/null; then
-            echo "HAS_BASE=1" >> "$GITHUB_ENV"
-          else
-            echo "base 分支无契约文件，跳过 breaking 检查"
-          fi
+          set -euo pipefail
+          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" != "0000000000000000000000000000000000000000" ]]
+          git cat-file -e "$BASE_SHA^{commit}"
+          git show "$BASE_SHA:packages/contracts/openapi/openapi.json" > base-openapi.json
+          jq -e '.openapi and .paths' base-openapi.json >/dev/null
 
-      - name: oasdiff breaking（PR 且未标 breaking-change-approved）
+      - name: Record breaking change approval
+        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'breaking-change-approved')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -e --arg head "$HEAD_SHA" '.head.sha == $head and any(.labels[]; .name == "breaking-change-approved")' >/dev/null
+          approver=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR/timeline?per_page=100" | jq -er '[.[][] | select(.label.name == "breaking-change-approved" and (.event == "labeled" or .event == "unlabeled"))] | last | select(.event == "labeled") | .actor.login')
+          echo "breaking-change-approved by @$approver for $HEAD_SHA against $BASE_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: oasdiff breaking（事件基线）
         if: >-
-          github.event_name == 'pull_request' &&
+          (github.event_name == 'pull_request' || github.event_name == 'push') &&
           needs.renderer-visual-scope.outputs.run_code != 'false' &&
-          env.HAS_BASE == '1' &&
           !contains(github.event.pull_request.labels.*.name, 'breaking-change-approved')
         uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
         env:
@@ -1447,7 +1534,7 @@ jobs:
   db-tests-service:
     name: db tests · service Postgres
     needs: renderer-visual-scope
-    if: ${{ !cancelled() && needs.renderer-visual-scope.outputs.run_db_tests == 'true' }}
+    if: ${{ !cancelled() && needs.renderer-visual-scope.outputs.run_db_tests != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -1468,6 +1555,19 @@ jobs:
       DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
       APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
     steps:
+      - name: Fail closed when renderer scope evaluation did not succeed
+        shell: bash
+        env:
+          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
+          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
+        run: |
+          set -euo pipefail
+          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
+          if [[ "$SCOPE_RESULT" != "success" ]]; then
+            echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -1500,7 +1600,7 @@ jobs:
   db-tests-isolated:
     name: db tests · isolated ${{ matrix.shard }}/2
     needs: renderer-visual-scope
-    if: ${{ !cancelled() && needs.renderer-visual-scope.outputs.run_db_tests == 'true' }}
+    if: ${{ !cancelled() && needs.renderer-visual-scope.outputs.run_db_tests != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
@@ -1511,6 +1611,19 @@ jobs:
       PLATFORM_EGRESS_FENCE_REOPEN_DISPOSABLE_TEST: "1"
       PLATFORM_REVOCATION_DISPOSABLE_TEST: "1"
     steps:
+      - name: Fail closed when renderer scope evaluation did not succeed
+        shell: bash
+        env:
+          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
+          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
+        run: |
+          set -euo pipefail
+          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
+          if [[ "$SCOPE_RESULT" != "success" ]]; then
+            echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
@@ -1533,3 +1646,72 @@ jobs:
 
       - name: Isolated DB tests（self-provisioned pgvector）
         run: node scripts/run-db-tests.mjs --group isolated --shard ${{ matrix.shard }}/2
+
+  main-buildcache:
+    name: main buildcache
+    needs: renderer-visual-scope
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Fail closed when renderer scope evaluation did not succeed
+        shell: bash
+        env:
+          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
+          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
+        run: |
+          set -euo pipefail
+          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
+          if [[ "$SCOPE_RESULT" != "success" ]]; then
+            echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Refresh runtime OCI buildcache
+        if: needs.renderer-visual-scope.outputs.run_oci == 'true'
+        shell: bash
+        env:
+          BUILD_SHA: ${{ github.sha }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:runtime-image"
+          docker buildx create --name main-oci-cache --driver docker-container --use >/dev/null
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null
+          docker buildx build \
+            --provenance=false \
+            --sbom=false \
+            --build-arg "BUILD_SHA=${BUILD_SHA}" \
+            --build-arg "BUILT_AT=$(date -u +'%Y-%m-%dT%H:%M:%S.000Z')" \
+            --cache-from "type=registry,ref=${CACHE_REF}" \
+            --cache-to "type=registry,ref=${CACHE_REF},mode=max,ignore-error=true" \
+            .
+
+      - name: Refresh manufacturer MinIO buildcache
+        if: needs.renderer-visual-scope.outputs.run_code != 'false'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:manufacturer-minio"
+          empty_ctx="$(mktemp -d)"
+          trap 'rm -rf "$empty_ctx"; docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          docker buildx create --name main-minio-cache --driver docker-container --use >/dev/null
+          echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null
+          docker buildx build \
+            --platform linux/amd64 \
+            --provenance=false \
+            --sbom=false \
+            --cache-from "type=registry,ref=${CACHE_REF}" \
+            --cache-to "type=registry,ref=${CACHE_REF},mode=max,ignore-error=true" \
+            --file infra/testing/manufacturer-minio.Dockerfile \
+            "$empty_ctx"

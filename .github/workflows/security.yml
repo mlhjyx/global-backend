@@ -15,11 +15,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # 仓库转私有后，GITHUB_TOKEN 默认权限收紧，gitleaks-action 读取 PR commits
-# (GET pulls/{n}/commits) 会 403「Resource not accessible by integration」。
-# 显式授权：读取内容 + 读写 PR(供命中时回评)。缺此块则每个 PR 的密钥扫描都会挂。
+# (GET pulls/{n}/commits) 需读取 PR 权限；关闭 PR 评论回写、只写摘要，不授写权限。
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
 
 jobs:
   secret-scan:
@@ -51,6 +50,8 @@ jobs:
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_SUMMARY: "true"
           # PR 必须使用 trusted base 的规则与 ignore 文件，避免同一个 PR 先
           # 放宽扫描器、再把新增密钥藏进 allowlist/fingerprint。
           GITLEAKS_CONFIG: ${{ runner.temp }}/trusted-gitleaks.toml

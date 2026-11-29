@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import "./governance-ci-topology.spec.mjs";
+import "./governance-ci-history.spec.mjs";
+import "./governance-ci-downgrade.spec.mjs";
 import "./release-authorization.spec.mjs";
 import "./governance-document-drift.spec.mjs";
 import "./docs-drift-report.spec.mjs";
@@ -1410,6 +1412,48 @@ test("required-context policy fails when a repository workflow drops a named con
     issueCodes(
       validateRequiredContexts(policy, duplicateContext, repositoryContext),
     ).includes("REQUIRED_CONTEXT_JOB_AMBIGUOUS"),
+  );
+
+  const crossWorkflowCollision = new Map(workflows);
+  crossWorkflowCollision.set(
+    ".github/workflows/shadow.yml",
+    "on:\n  pull_request:\njobs:\n  hijack:\n    name: build · typecheck · test\n",
+  );
+  assert.ok(
+    issueCodes(
+      validateRequiredContexts(policy, crossWorkflowCollision, repositoryContext),
+    ).includes("REQUIRED_CONTEXT_JOB_AMBIGUOUS"),
+  );
+
+  const stepContinueOnError = new Map(workflows);
+  stepContinueOnError.set(
+    ".github/workflows/ci.yml",
+    "on:\n  pull_request:\njobs:\n  build:\n    name: build · typecheck · test\n    steps:\n      - name: test\n        continue-on-error: true\n        run: exit 1\n",
+  );
+  assert.ok(
+    issueCodes(
+      validateRequiredContexts(policy, stepContinueOnError, repositoryContext),
+    ).includes("REQUIRED_CONTEXT_CONTINUE_ON_ERROR"),
+  );
+
+  const internalStepContinueOnError = new Map(workflows);
+  internalStepContinueOnError.set(
+    ".github/workflows/ci.yml",
+    validFanout
+      .get(".github/workflows/ci.yml")
+      .replace(
+        `    if: ${notCancelledCondition}\n  build:`,
+        `    if: ${notCancelledCondition}\n    steps:\n      - name: soft\n        continue-on-error: true\n        run: exit 1\n  build:`,
+      ),
+  );
+  assert.ok(
+    issueCodes(
+      validateRequiredContexts(
+        fanoutPolicy,
+        internalStepContinueOnError,
+        repositoryContext,
+      ),
+    ).includes("REQUIRED_CONTEXT_INTERNAL_NEED_CONTINUE_ON_ERROR"),
   );
 
   workflows.delete(".github/workflows/governance.yml");
