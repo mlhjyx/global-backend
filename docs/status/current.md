@@ -35,6 +35,14 @@ RL1 试点范围、G0–G7 定义和退出条件见 [发布路线](release-plan.
 
 2026-10-08 至 10-13 的历史验收 run 及失败归因见[归档](../archive/status/current-20261112.md)。
 
+### 仍然有效的运行与身份要点
+
+以下两段原在折叠的历史记录末尾，内容仍是现行约束，原文保留于此（归档页同样保留）。
+
+运行时：xin 的 API / Worker / platform Worker 的运行镜像以 `local-config/global/runtime.compose.env` 的 `GLOBAL_BACKEND_IMAGE` 为准，本页不复写瞬时 digest 或主干 SHA；历史切换归档见 `_archive/backend-runtime-switch-*`。获客模型与任务级路由**一律以代码真值 `apps/api/src/model-gateway/task-registry.ts` 与 `apps/api/src/ai-tasks/judge-model-routing.ts` 为准**（注意：`judge-model-routing.ts` 已在启动阶段硬禁将 `discovery.qualify_fit` 路由至 `gemini-3.8-flash`，切勿按旧记录配置该覆盖，否则进程拒绝启动）。
+
+身份分工（2026-11-02 核实）：产品登录/身份与 **R4 平台权威**都在 **gain-saas**——`AUTH_ISSUER`/`AUTH_JWKS_URI` = `https://127.0.0.1:18446`；机器 token / capability / Temporal 运行时 JWKS 指向 gain-saas mTLS 端点 `https://172.20.0.1:18447/…`；GrowthOS 九容器已于 2026-10-31 退役（卷保留作回退）。`CAPABILITY_MACHINE_ISSUER`/`TEMPORAL_MACHINE_ISSUER`/`PLATFORM_TECHNICAL_QUOTE_AUTH_ISSUER` 的字符串仍写作 `…:18444/…` 是**故意**的：引擎逐字节比对 `iss`，gain-saas 按同一字符串签发。
+
 ## 3. 生效的决定（2026-10-10 起）
 
 PRD 4.0 待拍板项 D1–D19 的全量状态见[冲突与开放决策登记](../governance/conflict-register.md)；已生效的承重决定登记在 [ADR registry](../adr/registry.md) 的 `PRD4-` 一节。为避免与 Site Builder 线的 D9/D13 混淆，本页一律写 `PRD4-D<n>`。
