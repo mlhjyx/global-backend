@@ -38,7 +38,7 @@ async function fixture(includeSerper: boolean, interruptAfterFirstModel = false)
     if (includeSerper) vi.stubEnv('SERPER_API_KEY', 'fixture-only');
     const workspaceId = randomUUID();
     const actor = randomUUID();
-    const domain = `public-web-v3-${workspaceId.slice(0, 8)}.example`;
+    const domain = `public-web-v3-site${workspaceId.slice(0, 8)}.example`;
     const evidenceUrl = `https://${domain}/industrial-pumps`;
     const unresolvedDomain = `unresolved-${domain}`;
     const query: CompanyDiscoveryQuery = {
