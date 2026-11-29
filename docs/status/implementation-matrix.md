@@ -17,7 +17,7 @@
 | 03 买家知识网络 | canonical/证据/联系人 | APPROVED | as-built（M1–M4） | 中 | 运行 | 联系方式分类 v2 与 Impressum 公司级联系人已入 main（A4 #875 / A1 #888，2026-11-08，随下一班镜像生效）；背调（Phase 3 冻结）、customs 源（RL2）仍缺 |
 | 03 | 禁联/信号 | APPROVED | as-built | 中 | 运行 | 站内通知（P5 alerts）与禁联名单设置页（gain-saas #108）已上线（2026-11） |
 | 04 发现与资格 | ICP/计划/run/线索/交付包 | APPROVED | as-built | 强 | 运行 | Run 2.0 / cheap-first enforce 已上线并验收（2026-11-07）；逐源启用（Q33③）按路线图推进 |
-| 04 | 任务/重试（SaaS） | APPROVED | SaaS TaskRun 与引擎 run 关联，终态通过 outbox 投影 | 见源码测试 | 见 SaaS 发布证据 | [流式寻源终态修复](../roadmap/changelog.d/2026-11-27-fix-discovery-bypass-lease-and-completed-event.md) |
+| 04 | 任务/重试（SaaS） | APPROVED | SaaS TaskRun 与引擎 run 关联，终态通过 outbox 投影 | 见源码测试 | 见 SaaS 发布证据 | [流式寻源终态修复](../roadmap/changelog.md#2026-11-27-fixdiscovery-修复旧预算旁路模式寻源租约报错及流式收尾漏发完成事件-1131) |
 | 05 独立站 | M1（intake/素材/KB/预览） | APPROVED | M1 历史收口；主线支持条件加载 | 见建站测试 | 核对运行开关 | [运行模式](../architecture/current.md#运行模式与开关) |
 | 06 内容与 GEO | 目标 | 设计 | 缺 | — | — | 后续模块 |
 | 07 触达与会话 | 受控邮件触达（email first） | APPROVED（M2 步 11 设计，2026-11-08 合入） | as-built（批次/草稿/L2 审批门/逐封发送门/审计包/DNC/退订/回复即停；gain-saas #104/#106/#107 + 引擎 #883/#896） | 强（离线 E2E 16/16 + dkimpy、部署态负向复跑 #900、Playwright 触达用例） | 部分（部署可用；发送开关默认关、仅回环白名单、16 收件人上限） | 生产发送需产品负责人开启；真实域名 SPF/DKIM/DMARC 实检待域名（D1②） |

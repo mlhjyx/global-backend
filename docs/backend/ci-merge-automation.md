@@ -215,9 +215,10 @@ Release Bundle 中的 `CHECK_RUN`、`GITHUB_REVIEW`、`SIGNED_AUTHORIZATION`、m
 - **步骤**：
   1. 从刚 fetch 的 `origin/main` 建分支（如 `claude/changelog-assemble-<YYYY-MM-DD>`）；
   2. `node scripts/changelog-assemble.mjs --dry-run` 核对将写入的条目，没有 PR 号的会在 stderr 列出；
-  3. `node scripts/changelog-assemble.mjs` 写入 changelog 并删除已写入的片段，没有 PR 号的条目按需手工补上 `(#N)`；
-  4. `pnpm docs:verify` 通过后提交，标题 `docs(changelog): assemble fragments through #<最大 PR 号>`，按纯文档 PR 审查合并。汇编 PR 只改 `changelog.md` 并删除片段，不需要自己的片段。
-  5. 顺带检查过渡放行还能不能删：下面的命令列出仍靠「旧分支直接改 `changelog.md`」通过检查的在途 PR（含草稿）。没有输出时，按 [文档校验治理页](../governance/docs-verification.md#4-当前显式例外) §4 删掉这条放行。
+  3. 汇编前用 `git grep -n 'changelog\.d/20' -- docs ':!docs/roadmap/changelog.d' ':!docs/evidence' ':!docs/archive'` 查找现行文档中指向待汇编片段的链接。汇编后将这些链接迁到 `changelog.md` 对应条目锚点。
+  4. `node scripts/changelog-assemble.mjs` 写入 changelog 并删除已写入的片段，没有 PR 号的条目按需手工补上 `(#N)`；
+  5. `pnpm docs:verify` 通过后提交，标题 `docs(changelog): assemble fragments through #<最大 PR 号>`，按纯文档 PR 审查合并。汇编 PR 不需要自己的片段。除更新 `changelog.md` 和删除已汇编片段外，只允许迁移上述链接的目标。
+  6. 顺带检查过渡放行还能不能删：下面的命令列出仍靠「旧分支直接改 `changelog.md`」通过检查的在途 PR（含草稿）。没有输出时，按 [文档校验治理页](../governance/docs-verification.md#4-当前显式例外) §4 删掉这条放行。
 
      ```bash
      git fetch -q origin main
