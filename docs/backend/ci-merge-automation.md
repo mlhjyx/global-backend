@@ -141,7 +141,7 @@ fail-safe 全部执行；变更路径使用 NUL 分隔并禁用 rename folding�
 旧路径仍进入判定），diff 自身失败时同样全跑，不能降级成 `false`。无关 PR 只
 跳过这三项重任务，不能跳过 renderer contract tests。
 
-`CI` 工作流的 `pull_request` 触发覆盖 `opened`、`synchronize`、`reopened`、`edited`（识别 `base` 变更并取并集）、`ready_for_review`、`converted_to_draft`、`labeled` 与 `unlabeled`。同一个 scope job 统一输出五个严格布尔（`run_code`、`run_db_tests`、`run_oci`、`run_visual`、`run_temporal_go`），在自身末尾及每个下游重门、内部叶子与最终汇聚的第一步校验五个值均严格为 `"true"` 或 `"false"`，缺值或非法值立即失败；fallback 规则完全相同（schedule、manual、无可用 diff base、diff 失败、分类规则自身 `.github/workflows/ci.yml` / `.github/required-contexts.json` 变化或命中任何未登记路径时一律全量置 `true`）：
+`CI` 工作流的 `pull_request` 触发覆盖 `opened`、`synchronize`、`reopened`、`labeled` 与 `unlabeled`。不监听 `edited`、`ready_for_review`、`converted_to_draft`：GitHub 无法只在 `base` 变更时触发 `edited`，监听它会让每次改 PR 标题或正文都整套重跑并取消在跑的 CI；改用作业级条件跳过也不可行，被跳过的作业会以同名检查记为通过并覆盖同一提交上的真实结论；草稿状态不影响任何判定。**改 PR 的 base 后，CI 不会自动按新 base 重算**，须推新提交或执行 `gh pr update-branch` 触发 `synchronize`，未按新 base 重算的检查结果不得作为合并依据（PR 一律直接基于 `main`，正常交付不会改 base）。同一个 scope job 统一输出五个严格布尔（`run_code`、`run_db_tests`、`run_oci`、`run_visual`、`run_temporal_go`），在自身末尾及每个下游重门、内部叶子与最终汇聚的第一步校验五个值均严格为 `"true"` 或 `"false"`，缺值或非法值立即失败；fallback 规则完全相同（schedule、manual、无可用 diff base、diff 失败、分类规则自身 `.github/workflows/ci.yml` / `.github/required-contexts.json` 变化或命中任何未登记路径时一律全量置 `true`）：
 
 - `run_temporal_go`：原生 Temporal reader 服务的 Go 校验（`go mod verify`、race 测试、
   vet、build，约 14 分钟）。该步骤只 bind-mount `infra/temporal-platform/server`，在

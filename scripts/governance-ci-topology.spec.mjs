@@ -448,8 +448,13 @@ test("heavy Temporal and OCI gates are path-scoped and fail closed", async () =>
 
   assert.match(
     ciWorkflow,
-    /^on:\n  pull_request:\n    types: \[opened, synchronize, reopened, edited, ready_for_review, converted_to_draft, labeled, unlabeled\]$/m,
-    "PR event types must cover base edits and draft/ready transitions",
+    /^on:\n  pull_request:\n    types: \[opened, synchronize, reopened, labeled, unlabeled\]$/m,
+    "PR event types must not include edited or draft transitions: an edited run cannot be limited to base changes, so it would rerun and cancel CI on every title/body edit, and job-level skips would overwrite real required results with passing skipped ones",
+  );
+  assert.doesNotMatch(
+    jobBlock(ciWorkflow, "renderer-visual-scope"),
+    /github\.event\.changes|PR_ACTION|BASE_SHA_FROM/,
+    "scope classification must not depend on edited-event payloads that no longer trigger CI",
   );
 
   const script = scopeScript(ciWorkflow);
@@ -476,119 +481,6 @@ test("heavy Temporal and OCI gates are path-scoped and fail closed", async () =>
       { run_visual: visual, run_temporal_go: temporal, run_oci: oci, run_db_tests: dbTests, run_code: code },
       paths.join(", "),
     );
-  }
-  assert.deepEqual(
-    await runScope(script, ["docs/a.md"], "pull_request", {
-      PR_ACTION: "edited",
-      BASE_CHANGED: "true",
-      BASE_SHA_FROM: "0000000000000000000000000000000000000000",
-    }),
-    {
-      run_visual: "true",
-      run_temporal_go: "true",
-      run_oci: "true",
-      run_db_tests: "true",
-      run_code: "true",
-    },
-    "invalid prior base on edited event must fall back to full scope",
-  );
-  assert.deepEqual(
-    await runScope(script, ["docs/a.md"], "pull_request", {
-      PR_ACTION: "edited",
-      BASE_CHANGED: "true",
-      BASE_SHA_FROM: "f".repeat(40),
-    }),
-    {
-      run_visual: "true",
-      run_temporal_go: "true",
-      run_oci: "true",
-      run_db_tests: "true",
-      run_code: "true",
-    },
-    "unreachable prior base on edited event must fall back to full scope",
-  );
-
-  // M6 union diff test: when PR base is edited between two valid reachable commits,
-  // scope classification must take the union of diffs against BOTH old base and new base.
-  const unionRoot = await mkdtemp(join(tmpdir(), "ci-scope-union-"));
-  try {
-    const gitEnv = {
-      ...createSafeGitEnvironment(),
-      GIT_CONFIG_GLOBAL: "/dev/null",
-      GIT_CONFIG_NOSYSTEM: "1",
-    };
-    const git = (...args) =>
-      execFileSync("git", args, { cwd: unionRoot, encoding: "utf8", env: gitEnv }).trim();
-    git("init", "-q");
-    git("config", "user.email", "scope@example.test");
-    git("config", "user.name", "scope");
-    await mkdir(join(unionRoot, ".github/workflows"), { recursive: true });
-    await writeFile(join(unionRoot, ".github/workflows/ci.yml"), "name: CI\n");
-    await writeFile(join(unionRoot, ".github/required-contexts.json"), "{}\n");
-    await mkdir(join(unionRoot, "apps/site-renderer/src"), { recursive: true });
-    await writeFile(join(unionRoot, "apps/site-renderer/src/view.ts"), "v1\n");
-    await mkdir(join(unionRoot, "docs"), { recursive: true });
-    await writeFile(join(unionRoot, "docs/guide.md"), "v1\n");
-    git("add", "-A");
-    git("commit", "-qm", "old-base");
-    const oldBase = git("rev-parse", "HEAD");
-
-    // Advance newBase with the renderer change already present.
-    await writeFile(join(unionRoot, "apps/site-renderer/src/view.ts"), "v2\n");
-    git("add", "-A");
-    git("commit", "-qm", "new-base");
-    const newBase = git("rev-parse", "HEAD");
-
-    // Candidate head branched from newBase only touches docs/guide.md relative to newBase,
-    // so diff(newBase, head) is docs-only, while diff(oldBase, head) includes apps/site-renderer/src/view.ts!
-    await writeFile(join(unionRoot, "docs/guide.md"), "v2\n");
-    git("add", "-A");
-    git("commit", "-qm", "candidate-head");
-    const head = git("rev-parse", "HEAD");
-
-    const runEditedUnion = async (baseSha, baseShaFrom) => {
-      const outFile = join(unionRoot, "gh-out");
-      await writeFile(outFile, "");
-      execFileSync("bash", ["-euo", "pipefail", "-c", script], {
-        cwd: unionRoot,
-        env: {
-          ...gitEnv,
-          EVENT_NAME: "pull_request",
-          PR_ACTION: "edited",
-          BASE_CHANGED: "true",
-          BASE_SHA: baseSha,
-          BASE_SHA_FROM: baseShaFrom,
-          HEAD_SHA: head,
-          GITHUB_OUTPUT: outFile,
-          RUNNER_TEMP: unionRoot,
-        },
-      });
-      return Object.fromEntries(
-        (await readFile(outFile, "utf8"))
-          .trim()
-          .split("\n")
-          .map((line) => line.split("=")),
-      );
-    };
-
-    // oldBase -> newBase: union sees apps/site-renderer/src/view.ts from oldBase AND does not blindly enable temporal/db!
-    assert.deepEqual(await runEditedUnion(newBase, oldBase), {
-      run_visual: "true",
-      run_temporal_go: "false",
-      run_oci: "true",
-      run_db_tests: "false",
-      run_code: "true",
-    });
-    // Symmetric reverse (newBase -> oldBase): union still sees apps/site-renderer/src/view.ts!
-    assert.deepEqual(await runEditedUnion(oldBase, newBase), {
-      run_visual: "true",
-      run_temporal_go: "false",
-      run_oci: "true",
-      run_db_tests: "false",
-      run_code: "true",
-    });
-  } finally {
-    await rm(unionRoot, { recursive: true, force: true });
   }
   assert.deepEqual(await runScope(script, ["docs/a.md"], "schedule"), {
     run_visual: "true",

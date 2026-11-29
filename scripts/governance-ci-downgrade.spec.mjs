@@ -575,7 +575,7 @@ test("blocks scanner step insertion, trigger/permission/timeout/matrix.exclude r
     "name: CI",
     "on:",
     "  pull_request:",
-    "    types: [opened, synchronize, reopened, edited, ready_for_review, converted_to_draft, labeled, unlabeled]",
+    "    types: [opened, synchronize, reopened, labeled, unlabeled]",
     "permissions:",
     "  contents: read",
     "jobs:",
@@ -637,7 +637,7 @@ test("blocks scanner step insertion, trigger/permission/timeout/matrix.exclude r
     ],
     [
       "pull_request event type dropped",
-      baseMatrixCi.replace(", edited", ""),
+      baseMatrixCi.replace(", labeled", ""),
     ],
     [
       "job-level packages: write added on PR job",
@@ -848,22 +848,16 @@ test("blocks shell interpreter tampering on aggregator/protected steps and block
     ).length > 0,
   );
 
-  // 3) Cross-repo 4: Deleting `types: [...]` under `on.pull_request:` on real `ci.yml` drops edited/ready_for_review/converted_to_draft/labeled/unlabeled and must block!
+  // 3) Cross-repo 4: Deleting `types: [...]` under `on.pull_request:` on real `ci.yml` drops labeled/unlabeled and must block!
   const prTypesLine =
-    "  pull_request:\n    types: [opened, synchronize, reopened, edited, ready_for_review, converted_to_draft, labeled, unlabeled]\n";
+    "  pull_request:\n    types: [opened, synchronize, reopened, labeled, unlabeled]\n";
   assert.ok(realCi.includes(prTypesLine));
   const droppedExplicitTypes = detectWorkflowChanges(
     realCi,
     realCi.replace(prTypesLine, "  pull_request:\n"),
     ".github/workflows/ci.yml",
   );
-  for (const lostType of [
-    "edited",
-    "ready_for_review",
-    "converted_to_draft",
-    "labeled",
-    "unlabeled",
-  ]) {
+  for (const lostType of ["labeled", "unlabeled"]) {
     assert.ok(
       droppedExplicitTypes.some((f) => f.includes(`removed event type: ${lostType}`)),
       `deleting explicit PR types must report lost type ${lostType}, got: ${JSON.stringify(droppedExplicitTypes)}`,

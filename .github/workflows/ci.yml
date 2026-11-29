@@ -17,9 +17,13 @@ name: CI
 # contracts job（收口④）：openapi.json 单一真值三道门——drift（契约=代码）+ spectral lint + oasdiff breaking。
 # pull_request 加 labeled/unlabeled：打/摘 `breaking-change-approved` label 要重估 breaking 门。
 
+# 不监听 edited / ready_for_review / converted_to_draft：GitHub 无法按「只改了 base」过滤 edited，
+# 监听它会让每次改 PR 标题或正文都整套重跑并取消在跑的 CI；若改用作业级 if 跳过，跳过的同名
+# 必需检查会覆盖真实结论并按通过计。草稿状态不影响任何判定。改 base 后须推新提交或
+# `gh pr update-branch` 让 CI 按新 base 重算（docs/backend/ci-merge-automation.md）。
 on:
   pull_request:
-    types: [opened, synchronize, reopened, edited, ready_for_review, converted_to_draft, labeled, unlabeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
     branches: [main]
   schedule:
@@ -59,27 +63,15 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          PR_ACTION: ${{ github.event.action }}
-          BASE_CHANGED: ${{ github.event.changes.base != null && 'true' || 'false' }}
-          BASE_SHA_FROM: ${{ github.event.changes.base.sha.from }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
 
           # Scheduled/manual runs are the periodic full baseline. If a usable
-          # diff base is unavailable (including malformed prior base on PR base
-          # edits), execute rather than silently skipping.
-          invalid_prior_base=false
-          if [[ "${PR_ACTION:-}" == "edited" && "${BASE_CHANGED:-false}" == "true" ]]; then
-            if [[ -z "${BASE_SHA_FROM:-}" || ! "${BASE_SHA_FROM}" =~ ^[0-9a-f]{40}$ || "${BASE_SHA_FROM}" == "0000000000000000000000000000000000000000" ]] ||
-              ! git cat-file -e "${BASE_SHA_FROM}^{commit}" 2>/dev/null; then
-              invalid_prior_base=true
-            fi
-          fi
+          # diff base is unavailable, execute rather than silently skipping.
           if [[ "$EVENT_NAME" == "schedule" || "$EVENT_NAME" == "workflow_dispatch" ]] ||
             [[ -z "$BASE_SHA" || "$BASE_SHA" == "0000000000000000000000000000000000000000" ]] ||
-            [[ "$invalid_prior_base" == true ]] ||
             ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
             echo "run_visual=true" >> "$GITHUB_OUTPUT"
             echo "run_temporal_go=true" >> "$GITHUB_OUTPUT"
@@ -100,13 +92,6 @@ jobs:
           fi
           if ! git merge-base --is-ancestor "${BASE_SHA}" "${HEAD_SHA}" 2>/dev/null; then
             git diff --no-renames --name-only -z "${BASE_SHA}" "${HEAD_SHA}" >> "$scope_paths"
-          fi
-          if [[ "${PR_ACTION:-}" == "edited" && "${BASE_CHANGED:-false}" == "true" ]]; then
-            git diff --no-renames --name-only -z "${BASE_SHA}" "${HEAD_SHA}" >> "$scope_paths"
-            git diff --no-renames --name-only -z "${BASE_SHA_FROM}" "${HEAD_SHA}" >> "$scope_paths"
-            if git merge-base "${BASE_SHA_FROM}" "${HEAD_SHA}" >/dev/null 2>&1; then
-              git diff --no-renames --name-only -z "${BASE_SHA_FROM}...${HEAD_SHA}" >> "$scope_paths"
-            fi
           fi
 
           run_visual=false
