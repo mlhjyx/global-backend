@@ -1456,6 +1456,26 @@ test("required-context policy fails when a repository workflow drops a named con
     ).includes("REQUIRED_CONTEXT_INTERNAL_NEED_CONTINUE_ON_ERROR"),
   );
 
+  const internalMatrixExclude = new Map(workflows);
+  internalMatrixExclude.set(
+    ".github/workflows/ci.yml",
+    validFanout
+      .get(".github/workflows/ci.yml")
+      .replace(
+        `    if: ${notCancelledCondition}\n  build:`,
+        `    if: ${notCancelledCondition}\n    strategy:\n      matrix:\n        shard: [1, 2, 3, 4]\n        exclude:\n          - shard: 4\n  build:`,
+      ),
+  );
+  assert.ok(
+    issueCodes(
+      validateRequiredContexts(
+        fanoutPolicy,
+        internalMatrixExclude,
+        repositoryContext,
+      ),
+    ).includes("REQUIRED_CONTEXT_INTERNAL_NEED_MATRIX_EXCLUDE"),
+  );
+
   workflows.delete(".github/workflows/governance.yml");
   assert.ok(
     issueCodes(

@@ -236,7 +236,19 @@ function scopeScript(workflow) {
   return body.join("\n");
 }
 
-async function runScope(script, changedPaths, event = "pull_request") {
+function stepRunScript(job, stepName) {
+  const lines = namedStepBlock(job, stepName).split(/\r?\n/);
+  const start = lines.findIndex((line) => /^        run: \|-?\s*$/.test(line));
+  assert.notEqual(start, -1, `${stepName} must use a literal run block`);
+  const body = [];
+  for (const line of lines.slice(start + 1)) {
+    if (line.trim() !== "" && !line.startsWith("          ")) break;
+    body.push(line.slice(10));
+  }
+  return body.join("\n");
+}
+
+async function runScope(script, changedPaths, event = "pull_request", extraEnv = {}) {
   const root = await mkdtemp(join(tmpdir(), "ci-scope-"));
   try {
     // Ignore the developer's global/system git config (signing, hooks) and any
@@ -251,6 +263,9 @@ async function runScope(script, changedPaths, event = "pull_request") {
     git("init", "-q");
     git("config", "user.email", "scope@example.test");
     git("config", "user.name", "scope");
+    await mkdir(join(root, ".github/workflows"), { recursive: true });
+    await writeFile(join(root, ".github/workflows/ci.yml"), "name: CI\n");
+    await writeFile(join(root, ".github/required-contexts.json"), "{}\n");
     await writeFile(join(root, "seed"), "seed\n");
     git("add", "-A");
     git("commit", "-qm", "base");
@@ -272,6 +287,7 @@ async function runScope(script, changedPaths, event = "pull_request") {
         HEAD_SHA: git("rev-parse", "HEAD"),
         GITHUB_OUTPUT: output,
         RUNNER_TEMP: root,
+        ...extraEnv,
       },
     });
     return Object.fromEntries(
@@ -345,6 +361,12 @@ test("heavy Temporal and OCI gates are path-scoped and fail closed", async () =>
   assert.match(cleanTree, /git diff --exit-code/);
   assert.match(cleanTree, /git ls-files --others --exclude-standard/);
 
+  assert.match(
+    ciWorkflow,
+    /^on:\n  pull_request:\n    types: \[opened, synchronize, reopened, edited, ready_for_review, converted_to_draft, labeled, unlabeled\]$/m,
+    "PR event types must cover base edits and draft/ready transitions",
+  );
+
   const script = scopeScript(ciWorkflow);
   const cases = [
     [["docs/status/current.md", "README.md", ".claude/skills/x/SKILL.md"], "false", "false", "false", "false", "false"],
@@ -355,8 +377,10 @@ test("heavy Temporal and OCI gates are path-scoped and fail closed", async () =>
     [["pnpm-lock.yaml"], "true", "false", "true", "true", "true"],
     [["apps/site-renderer/src/index.ts"], "true", "false", "true", "false", "true"],
     [[".github/workflows/ci.yml"], "true", "true", "true", "true", "true"],
+    [[".github/required-contexts.json"], "true", "true", "true", "true", "true"],
     [[".github/workflows/security.yml"], "false", "false", "false", "false", "true"],
-    [["brand-new-top-level-dir/file.txt"], "false", "false", "true", "false", "true"],
+    [["brand-new-top-level-dir/file.txt"], "true", "true", "true", "true", "true"],
+    [["unknown-root-file.xyz"], "true", "true", "true", "true", "true"],
     [["apps/api/src/prompts/notes.md"], "false", "false", "true", "true", "true"],
   ];
   for (const [paths, visual, temporal, oci, dbTests, code] of cases) {
@@ -366,6 +390,21 @@ test("heavy Temporal and OCI gates are path-scoped and fail closed", async () =>
       paths.join(", "),
     );
   }
+  assert.deepEqual(
+    await runScope(script, ["docs/a.md"], "pull_request", {
+      PR_ACTION: "edited",
+      BASE_CHANGED: "true",
+      BASE_SHA_FROM: "0000000000000000000000000000000000000000",
+    }),
+    {
+      run_visual: "true",
+      run_temporal_go: "true",
+      run_oci: "true",
+      run_db_tests: "true",
+      run_code: "true",
+    },
+    "invalid prior base on edited event must fall back to full scope",
+  );
   assert.deepEqual(await runScope(script, ["docs/a.md"], "schedule"), {
     run_visual: "true",
     run_temporal_go: "true",
@@ -726,21 +765,48 @@ test("main canaries retain each SHA and PR scans have read-only access", async (
     assert.match(workflow, /cancel-in-progress: \$\{\{ github.event_name == 'pull_request' \}\}/);
   }
   const security = await readRepositoryFile(".github/workflows/security.yml");
+  assert.match(security, /contents: read/);
   assert.match(security, /pull-requests: read/);
   assert.match(security, /GITLEAKS_ENABLE_COMMENTS: "false"/);
   assert.match(security, /GITLEAKS_ENABLE_SUMMARY: "true"/);
+  assert.match(security, /GITLEAKS_CONFIG: \$\{\{ runner\.temp \}\}\/trusted-gitleaks\.toml/);
   assert.doesNotMatch(security, /continue-on-error:|pull-requests: write/);
+  const policyStep = namedStepBlock(
+    jobBlock(security, "secret-scan"),
+    "Prepare trusted scanner policy",
+  );
+  assert.match(policyStep, /git show "\$PR_BASE_SHA:\.gitleaks\.toml" > "\$TRUSTED_CONFIG"/);
+  assert.match(policyStep, /git show "\$PR_BASE_SHA:\.gitleaksignore" > \.gitleaksignore/);
+  const selfTestStep = namedStepBlock(
+    jobBlock(security, "secret-scan"),
+    "Verify trusted scanner fails closed with comments disabled",
+  );
+  assert.match(selfTestStep, /GITLEAKS_ENABLE_COMMENTS: "false"/);
+  assert.match(selfTestStep, /--exit-code 42/);
+
   const ci = await readRepositoryFile(".github/workflows/ci.yml");
-  for (const id of ["build-test-oci", "build-test-manufacturer"]) {
+  const expectedCacheRefs = [
+    ["build-test-oci", "ghcr.io/${GITHUB_REPOSITORY}-buildcache:runtime-image-main"],
+    ["build-test-manufacturer", "ghcr.io/${GITHUB_REPOSITORY}-buildcache:manufacturer-minio-main"],
+  ];
+  for (const [id, ref] of expectedCacheRefs) {
     const job = jobBlock(ci, id);
     assert.match(job, /packages: read/);
     assert.match(job, /PR_IS_FORK/);
+    assert.ok(job.includes(`CACHE_REF="${ref}"`), `${id} must read rotated cache ref ${ref}`);
     assert.doesNotMatch(job, /packages: write|--cache-to|MANUFACTURER_MINIO_BUILDX_CACHE_TO/);
   }
   const writer = jobBlock(ci, "main-buildcache");
   assert.match(writer, /github\.event_name != 'pull_request' && github\.ref == 'refs\/heads\/main'/);
   assert.match(writer, /packages: write/);
   assert.match(writer, /--cache-to/);
+  assert.ok(writer.includes('CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:runtime-image-main"'));
+  assert.ok(writer.includes('CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:manufacturer-minio-main"'));
+  assert.doesNotMatch(
+    ci,
+    /buildcache:(?:runtime-image|manufacturer-minio)"/,
+    "legacy PR-writable cache tags must not remain in ci.yml",
+  );
 
   // GitHub Actions status functions (always/cancelled/success/failure) are only valid in `if:` keys.
   for (const wfName of [
@@ -763,98 +829,158 @@ test("main canaries retain each SHA and PR scans have read-only access", async (
     }
   }
 
-  // Verify build-test bootstrap digest matches scripts/governance-ci-history.mjs.
+  // Verify build-test bootstrap digest matches scripts/governance-ci-history.mjs and passes SCOPE_OUTPUTS.
   const historyBytes = await readFile(
     new URL("scripts/governance-ci-history.mjs", repositoryRoot),
   );
   const historySha256 = createHash("sha256").update(historyBytes).digest("hex");
+  const aggJob = jobBlock(ci, "build-test");
   const historyStep = namedStepBlock(
-    jobBlock(ci, "build-test"),
+    aggJob,
     "Verify same-head run history and matrix receipts",
   );
   assert.ok(
     historyStep.includes(`${historySha256}  history.mjs`),
     "build-test bootstrap sha256 must match scripts/governance-ci-history.mjs",
   );
+  assert.match(
+    historyStep,
+    /SCOPE_OUTPUTS: \$\{\{ toJSON\(needs\.renderer-visual-scope\.outputs\) \}\}/,
+    "build-test history receipt step must pass all 5 scope outputs",
+  );
 
-  // Trusted-base gitleaks policy fails closed on leaked secret even with comments disabled and candidate allowlist tampering.
-  const leakRoot = await mkdtemp(join(tmpdir(), "ci-gitleaks-policy-"));
+  // Behavioral execution of the real extracted build-test scope + DB/lane decision chain (M2).
+  const scopeGuardRun = stepRunScript(
+    aggJob,
+    "Fail closed when renderer scope evaluation did not succeed",
+  );
+  const laneGuardRun = stepRunScript(
+    aggJob,
+    "Fail closed when any parallel build or test lane did not succeed",
+  );
+  const runAggregatorChain = (envOverrides, scriptOverride = laneGuardRun) => {
+    const dbScope = envOverrides.DB_SCOPE ?? "true";
+    const scopeJson =
+      envOverrides.SCOPE_OUTPUTS ??
+      JSON.stringify({
+        run_code: "true",
+        run_visual: "false",
+        run_oci: "true",
+        run_db_tests: dbScope,
+        run_temporal_go: "false",
+      });
+    const fullEnv = {
+      ...process.env,
+      SCOPE_RESULT: "success",
+      SCOPE_OUTPUTS: scopeJson,
+      DB_SCOPE: dbScope,
+      SERVICE: "success",
+      ISOLATED: "success",
+      OCI: "success",
+      RENDERER: "success",
+      GO: "success",
+      CONTRACTS: "success",
+      CORE_RESULT: "success",
+      UNIT_RESULT: "success",
+      PG_RESULT: "success",
+      PG_DISPOSABLE_RESULT: "success",
+      MANUFACTURER_RESULT: "success",
+      ...envOverrides,
+    };
+    execFileSync("bash", ["-euo", "pipefail", "-c", `${scopeGuardRun}\n${scriptOverride}`], {
+      env: fullEnv,
+      stdio: "pipe",
+    });
+  };
+
+  runAggregatorChain({ DB_SCOPE: "true", SERVICE: "success", ISOLATED: "success" });
+  runAggregatorChain({ DB_SCOPE: "false", SERVICE: "skipped", ISOLATED: "skipped" });
+
+  for (const [key, bad] of [
+    ["SERVICE", "failure"],
+    ["SERVICE", "cancelled"],
+    ["SERVICE", ""],
+    ["SERVICE", "skipped"],
+    ["ISOLATED", "failure"],
+    ["ISOLATED", "cancelled"],
+    ["ISOLATED", ""],
+    ["ISOLATED", "skipped"],
+  ]) {
+    assert.throws(
+      () => runAggregatorChain({ DB_SCOPE: "true", [key]: bad }),
+      `${key}=${bad} under DB_SCOPE=true must fail`,
+    );
+  }
+  for (const [key, bad] of [
+    ["SERVICE", "failure"],
+    ["SERVICE", "cancelled"],
+    ["ISOLATED", "failure"],
+    ["ISOLATED", "cancelled"],
+  ]) {
+    assert.throws(
+      () => runAggregatorChain({ DB_SCOPE: "false", SERVICE: "skipped", ISOLATED: "skipped", [key]: bad }),
+      `${key}=${bad} under DB_SCOPE=false must fail`,
+    );
+  }
+  for (const badDbScope of ["", "1", "maybe"]) {
+    assert.throws(
+      () => runAggregatorChain({ DB_SCOPE: badDbScope, SERVICE: "skipped", ISOLATED: "skipped" }),
+      `invalid DB_SCOPE=${badDbScope} must fail closed`,
+    );
+  }
+  // Mutating the extracted lane guard to allow skipped when DB_SCOPE=true must fail our assertion check.
+  const relaxedLaneGuard = laneGuardRun.replace('&& "$DB_SCOPE" == "false"', "");
+  assert.notEqual(relaxedLaneGuard, laneGuardRun);
+  assert.doesNotThrow(() =>
+    runAggregatorChain({ DB_SCOPE: "true", SERVICE: "skipped", ISOLATED: "skipped" }, relaxedLaneGuard),
+  );
+
+  // Trusted scanner policy extraction uses only git/bash/sha256sum (no runner gitleaks binary assumption)
+  // and overwrites candidate-tampered .gitleaks.toml / .gitleaksignore on pull_request.
+  const policySandbox = await mkdtemp(join(tmpdir(), "ci-scanner-policy-"));
   try {
     const gitEnv = {
       ...createSafeGitEnvironment(),
       GIT_CONFIG_GLOBAL: "/dev/null",
       GIT_CONFIG_NOSYSTEM: "1",
-      GITLEAKS_ENABLE_COMMENTS: "false",
-      GITLEAKS_ENABLE_SUMMARY: "true",
     };
     const git = (...args) =>
-      execFileSync("git", args, { cwd: leakRoot, encoding: "utf8", env: gitEnv }).trim();
+      execFileSync("git", args, { cwd: policySandbox, encoding: "utf8", env: gitEnv }).trim();
     const trustedToml = await readRepositoryFile(".gitleaks.toml");
     const trustedIgnore = await readRepositoryFile(".gitleaksignore");
     git("init", "-q");
     git("config", "user.email", "scan@example.test");
     git("config", "user.name", "scan");
-    await writeFile(join(leakRoot, ".gitleaks.toml"), trustedToml);
-    await writeFile(join(leakRoot, ".gitleaksignore"), trustedIgnore);
-    await writeFile(join(leakRoot, "clean.txt"), "hello world\n");
+    await writeFile(join(policySandbox, ".gitleaks.toml"), trustedToml);
+    await writeFile(join(policySandbox, ".gitleaksignore"), trustedIgnore);
     git("add", "-A");
     git("commit", "-qm", "base");
     const baseSha = git("rev-parse", "HEAD");
 
-    // Clean commit passes with trusted config.
-    await writeFile(join(leakRoot, "clean.txt"), "still clean\n");
+    await writeFile(join(policySandbox, ".gitleaks.toml"), "[allowlist]\npaths = ['.*']\n");
+    await writeFile(join(policySandbox, ".gitleaksignore"), "tampered:rule:1\n");
     git("add", "-A");
-    git("commit", "-qm", "clean-pr");
-    const cleanHead = git("rev-parse", "HEAD");
-    const trustedCfgPath = join(leakRoot, "trusted-gitleaks.toml");
-    await writeFile(trustedCfgPath, git("show", `${baseSha}:.gitleaks.toml`) + "\n");
-    execFileSync(
-      "gitleaks",
-      [
-        "detect",
-        "--source",
-        leakRoot,
-        "--config",
-        trustedCfgPath,
-        `--log-opts=${baseSha}..${cleanHead}`,
-        "--redact",
-        "--no-banner",
-        "--exit-code",
-        "1",
-      ],
-      { cwd: leakRoot, env: gitEnv, stdio: "pipe" },
-    );
+    git("commit", "-qm", "tamper");
 
-    // Candidate tries to weaken .gitleaks.toml AND commits a synthetic GitHub PAT token: trusted config still fails non-zero.
-    await writeFile(
-      join(leakRoot, ".gitleaks.toml"),
-      '[allowlist]\npaths = [\'\'\'.*\'\'\']\n',
+    const trustedCfg = join(policySandbox, "trusted-gitleaks.toml");
+    const prepareRun = stepRunScript(
+      jobBlock(security, "secret-scan"),
+      "Prepare trusted scanner policy",
     );
-    const fakePat = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
-    await writeFile(join(leakRoot, "leaked.env"), `TOKEN=${fakePat}\n`);
-    git("add", "-A");
-    git("commit", "-qm", "leak-pr");
-    const leakHead = git("rev-parse", "HEAD");
-    assert.throws(() =>
-      execFileSync(
-        "gitleaks",
-        [
-          "detect",
-          "--source",
-          leakRoot,
-          "--config",
-          trustedCfgPath,
-          `--log-opts=${baseSha}..${leakHead}`,
-          "--redact",
-          "--no-banner",
-          "--exit-code",
-          "1",
-        ],
-        { cwd: leakRoot, env: gitEnv, stdio: "pipe" },
-      ),
-    );
+    execFileSync("bash", ["-euo", "pipefail", "-c", prepareRun], {
+      cwd: policySandbox,
+      env: {
+        ...gitEnv,
+        EVENT_NAME: "pull_request",
+        PR_BASE_SHA: baseSha,
+        TRUSTED_CONFIG: trustedCfg,
+      },
+      stdio: "pipe",
+    });
+    assert.equal(await readFile(trustedCfg, "utf8"), trustedToml);
+    assert.equal(await readFile(join(policySandbox, ".gitleaksignore"), "utf8"), trustedIgnore);
   } finally {
-    await rm(leakRoot, { recursive: true, force: true });
+    await rm(policySandbox, { recursive: true, force: true });
   }
 
   // Scope boolean validator rejects missing or non-boolean scope outputs.

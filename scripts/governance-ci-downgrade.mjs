@@ -17,6 +17,9 @@ const ZERO_SHA = "0000000000000000000000000000000000000000";
 const TEST_FILE_PATTERN =
   /(?:\.(?:spec|test)\.[cm]?[jt]sx?$|_test\.go$|(?:^|\/)test_[^/]+\.py$|(?:^|\/)(?:tests?|__tests__)\/.*\.(?:[cm]?[jt]sx?|py|go)$)/;
 
+const GATE_GUARD_SCRIPT_PATTERN =
+  /^scripts\/(?:governance-[^/]+|verify-[^/]+|supply-chain-[^/]+|release-authorization|ghcr-runtime-publication|temporal-native-publication|environment-parity-[^/]+|check-file-budgets)\.mjs$/;
+
 const PROTECTED_WORKFLOW_JOBS = new Map([
   [
     ".github/workflows/ci.yml",
@@ -25,6 +28,13 @@ const PROTECTED_WORKFLOW_JOBS = new Map([
       "build-test-oci",
       "build-test-renderer",
       "build-test-temporal-go",
+      "build-test-core",
+      "build-test-unit",
+      "build-test-pg",
+      "build-test-pg-disposable",
+      "build-test-manufacturer",
+      "db-tests-service",
+      "db-tests-isolated",
       "build-test",
       "contracts",
     ]),
@@ -32,6 +42,10 @@ const PROTECTED_WORKFLOW_JOBS = new Map([
   [".github/workflows/security.yml", new Set(["secret-scan"])],
   [".github/workflows/governance.yml", new Set(["governance"])],
 ]);
+
+export function isGateGuardScript(path) {
+  return GATE_GUARD_SCRIPT_PATTERN.test(path) && !isTestFilePath(path);
+}
 
 function createCleanGitEnv(baseEnv = process.env) {
   const env = {};
@@ -71,8 +85,8 @@ function yamlInlineList(value) {
 
 /**
  * Strip comments and string literals from JS/TS/Go/Python test files so
- * modifier detection inspects actual code tokens rather than comments or
- * test fixture strings. Template expressions `${...}` remain visible.
+ * modifier and assertion detection inspects actual code tokens rather than
+ * comments or test fixture strings. Template expressions `${...}` remain visible.
  */
 export function stripCommentsAndStrings(source, path = "") {
   const text = String(source ?? "");
@@ -190,6 +204,26 @@ function countModifiers(source, path) {
   return counts;
 }
 
+export function countAssertions(source, path = "") {
+  const stripped = stripCommentsAndStrings(source, path);
+  if (path.endsWith(".py")) {
+    const matches = stripped.match(
+      /\bself\.assert[A-Za-z0-9_]*\s*\(|\bpytest\.raises\s*\(|\bassert\b/g,
+    );
+    return matches ? matches.length : 0;
+  }
+  if (path.endsWith(".go")) {
+    const matches = stripped.match(
+      /\b(?:t|b)\s*\.\s*(?:Fatal|Fatalf|Error|Errorf|Fail|FailNow)\s*\(|\b(?:assert|require)\s*\.\s*[A-Za-z0-9_]+\s*\(/g,
+    );
+    return matches ? matches.length : 0;
+  }
+  const matches = stripped.match(
+    /\bexpect(?:\s*\.\s*(?:soft|poll))?\s*\(|\bassert\s*(?:\(|\.\s*[A-Za-z_$][A-Za-z0-9_$]*\s*\()/g,
+  );
+  return matches ? matches.length : 0;
+}
+
 export function isTestFilePath(path) {
   return TEST_FILE_PATTERN.test(path);
 }
@@ -211,8 +245,36 @@ export function detectTestChanges(path, oldSource, newSource) {
   return findings;
 }
 
+export function detectTestAdvisories(path, oldSource, newSource) {
+  if (!isTestFilePath(path)) return [];
+  if (
+    oldSource === null ||
+    oldSource === undefined ||
+    newSource === null ||
+    newSource === undefined
+  ) {
+    return [];
+  }
+  const beforeCount = countAssertions(oldSource, path);
+  const afterCount = countAssertions(newSource, path);
+  if (afterCount < beforeCount) {
+    return [`net assertion count decreased (${beforeCount} -> ${afterCount})`];
+  }
+  return [];
+}
+
 function isApprovedAggregatorUpgrade(oldCond, newCond) {
   return oldCond === "${{ !cancelled() }}" && newCond === "${{ always() }}";
+}
+
+function isApprovedDbScopeHardening(jobId, oldCond, newCond) {
+  return (
+    (jobId === "db-tests-service" ||
+      jobId === "db-tests-isolated" ||
+      jobId === "postgres-migration-smoke") &&
+    oldCond === "${{ !cancelled() && needs.renderer-visual-scope.outputs.run_db_tests == 'true' }}" &&
+    newCond === "${{ !cancelled() && needs.renderer-visual-scope.outputs.run_db_tests != 'false' }}"
+  );
 }
 
 export function detectPolicyChanges(before, after) {
@@ -290,16 +352,132 @@ export function detectPolicyChanges(before, after) {
   return findings;
 }
 
+function parseTopLevelSurface(lines, endIndex) {
+  const surface = {
+    triggers: new Map(),
+    hasTopPermissions: false,
+    topPermissionsScalar: null,
+    topPermissions: new Map(),
+    concurrencyGroup: null,
+    concurrencyCancelInProgress: null,
+  };
+
+  let section = null; // "on" | "permissions" | "concurrency"
+  let currentTrigger = null;
+  let triggerListKey = null; // "types" | "branches"
+
+  for (let i = 0; i < endIndex; i += 1) {
+    const line = lines[i];
+    if (/^\s*(?:#.*)?$/.test(line)) continue;
+
+    const topMatch = line.match(/^([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+    if (topMatch) {
+      const [, key, rawVal] = topMatch;
+      currentTrigger = null;
+      triggerListKey = null;
+      if (key === "on") {
+        section = "on";
+        const scalar = yamlScalar(rawVal);
+        if (scalar) {
+          for (const ev of yamlInlineList(scalar)) {
+            surface.triggers.set(ev, {
+              types: null,
+              branches: null,
+              hasPathOrIgnoreFilter: false,
+            });
+          }
+        }
+      } else if (key === "permissions") {
+        section = "permissions";
+        surface.hasTopPermissions = true;
+        const scalar = yamlScalar(rawVal);
+        if (scalar) surface.topPermissionsScalar = scalar;
+      } else if (key === "concurrency") {
+        section = "concurrency";
+      } else {
+        section = null;
+      }
+      continue;
+    }
+
+    if (section === "permissions") {
+      const permMatch = line.match(/^ {2}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      if (permMatch) {
+        surface.topPermissions.set(permMatch[1], yamlScalar(permMatch[2]));
+      }
+      continue;
+    }
+
+    if (section === "concurrency") {
+      const concMatch = line.match(/^ {2}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      if (concMatch) {
+        if (concMatch[1] === "group") {
+          surface.concurrencyGroup = yamlScalar(concMatch[2]);
+        } else if (concMatch[1] === "cancel-in-progress") {
+          surface.concurrencyCancelInProgress = yamlScalar(concMatch[2]);
+        }
+      }
+      continue;
+    }
+
+    if (section === "on") {
+      const evMatch = line.match(/^ {2}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      if (evMatch) {
+        triggerListKey = null;
+        currentTrigger = {
+          types: null,
+          branches: null,
+          hasPathOrIgnoreFilter: false,
+        };
+        surface.triggers.set(evMatch[1], currentTrigger);
+        continue;
+      }
+      if (!currentTrigger) continue;
+      const subProp = line.match(/^ {4}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      if (subProp) {
+        const [, subKey, rawVal] = subProp;
+        triggerListKey = null;
+        if (
+          subKey === "paths" ||
+          subKey === "paths-ignore" ||
+          subKey === "branches-ignore" ||
+          subKey === "tags-ignore"
+        ) {
+          currentTrigger.hasPathOrIgnoreFilter = true;
+        } else if (subKey === "types" || subKey === "branches") {
+          if (rawVal) {
+            currentTrigger[subKey] = yamlInlineList(rawVal);
+          } else {
+            currentTrigger[subKey] = [];
+            triggerListKey = subKey;
+          }
+        }
+        continue;
+      }
+      if (triggerListKey) {
+        const itemMatch = line.match(/^ {6}-\s*(.+?)\s*$/);
+        if (itemMatch) {
+          currentTrigger[triggerListKey].push(yamlScalar(itemMatch[1]));
+        }
+      }
+    }
+  }
+  return surface;
+}
+
 export function parseWorkflowSurface(text) {
   const lines = String(text ?? "").split(/\r?\n/);
   const jobs = new Map();
   const jobsIndex = lines.findIndex((line) => /^jobs:\s*(?:#.*)?$/.test(line));
-  if (jobsIndex < 0) return { hasJobsKey: false, jobs };
+  const top = parseTopLevelSurface(lines, jobsIndex >= 0 ? jobsIndex : lines.length);
+  if (jobsIndex < 0) return { ...top, hasJobsKey: false, jobs };
 
   let currentJob = null;
-  let mode = null; // "needs" | "job_if" | "steps"
+  let mode = null; // "needs" | "job_if" | "job_env" | "job_permissions" | "strategy" | "steps"
+  let inMatrix = false;
+  let matrixShardList = false;
   let currentStep = null;
-  let stepBlockKey = null; // "if" | "run"
+  let stepBlockKey = null; // "if" | "run" | "env" | "with"
 
   const flushStep = () => {
     if (currentJob && currentStep) {
@@ -327,11 +505,20 @@ export function parseWorkflowSurface(text) {
         name: null,
         ifCondition: null,
         continueOnError: null,
+        timeoutMinutes: null,
+        permissionsScalar: null,
+        permissions: new Map(),
+        failFast: null,
+        matrixShards: null,
+        hasMatrixExclude: false,
         needs: [],
+        env: new Map(),
         steps: [],
       };
       jobs.set(currentJob.id, currentJob);
       mode = null;
+      inMatrix = false;
+      matrixShardList = false;
       continue;
     }
     if (!currentJob) continue;
@@ -341,6 +528,8 @@ export function parseWorkflowSurface(text) {
       flushStep();
       const [, key, rawValue] = jobProp;
       mode = null;
+      inMatrix = false;
+      matrixShardList = false;
       if (key === "name") {
         currentJob.name = yamlScalar(rawValue);
       } else if (key === "if") {
@@ -352,12 +541,28 @@ export function parseWorkflowSurface(text) {
         }
       } else if (key === "continue-on-error") {
         currentJob.continueOnError = yamlScalar(rawValue);
+      } else if (key === "timeout-minutes") {
+        const parsedTimeout = Number(yamlScalar(rawValue));
+        currentJob.timeoutMinutes = Number.isFinite(parsedTimeout)
+          ? parsedTimeout
+          : NaN;
+      } else if (key === "permissions") {
+        const scalar = yamlScalar(rawValue);
+        if (scalar) {
+          currentJob.permissionsScalar = scalar;
+        } else {
+          mode = "job_permissions";
+        }
+      } else if (key === "strategy") {
+        mode = "strategy";
       } else if (key === "needs") {
         if (rawValue) {
           currentJob.needs = yamlInlineList(rawValue);
         } else {
           mode = "needs";
         }
+      } else if (key === "env") {
+        mode = "job_env";
       } else if (key === "steps") {
         mode = "steps";
       }
@@ -379,6 +584,64 @@ export function parseWorkflowSurface(text) {
       continue;
     }
 
+    if (mode === "job_env") {
+      const envMatch = line.match(/^ {6}([A-Za-z0-9_]+):\s*(.*?)\s*$/);
+      if (envMatch) {
+        currentJob.env.set(envMatch[1], yamlScalar(envMatch[2]));
+      }
+      continue;
+    }
+
+    if (mode === "job_permissions") {
+      const permMatch = line.match(/^ {6}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      if (permMatch) {
+        currentJob.permissions.set(permMatch[1], yamlScalar(permMatch[2]));
+      }
+      continue;
+    }
+
+    if (mode === "strategy") {
+      const stratProp = line.match(/^ {6}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      if (stratProp) {
+        const [, sKey, sVal] = stratProp;
+        matrixShardList = false;
+        if (sKey === "fail-fast") {
+          currentJob.failFast = yamlScalar(sVal);
+          inMatrix = false;
+        } else if (sKey === "matrix") {
+          inMatrix = true;
+        } else {
+          inMatrix = false;
+        }
+        continue;
+      }
+      if (inMatrix) {
+        const matProp = line.match(/^ {8}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+        if (matProp) {
+          const [, mKey, mVal] = matProp;
+          matrixShardList = false;
+          if (mKey === "exclude") {
+            currentJob.hasMatrixExclude = true;
+          } else if (mKey === "shard") {
+            if (mVal) {
+              currentJob.matrixShards = yamlInlineList(mVal);
+            } else {
+              currentJob.matrixShards = [];
+              matrixShardList = true;
+            }
+          }
+          continue;
+        }
+        if (matrixShardList) {
+          const shardItem = line.match(/^ {10}-\s*(.+?)\s*$/);
+          if (shardItem) {
+            currentJob.matrixShards.push(yamlScalar(shardItem[1]));
+          }
+        }
+      }
+      continue;
+    }
+
     if (mode === "steps") {
       const stepStart = line.match(/^ {6}-\s*([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
       if (stepStart) {
@@ -388,6 +651,8 @@ export function parseWorkflowSurface(text) {
           uses: null,
           ifCondition: null,
           continueOnError: null,
+          env: new Map(),
+          withArgs: new Map(),
           run: "",
         };
         const [, key, rawValue] = stepStart;
@@ -402,6 +667,16 @@ export function parseWorkflowSurface(text) {
           currentStep.ifCondition = `${currentStep.ifCondition} ${line.trim()}`.trim();
         } else if (stepBlockKey === "run") {
           currentStep.run += `${line.slice(10)}\n`;
+        } else if (stepBlockKey === "env") {
+          const envEntry = line.match(/^ {10}([A-Za-z0-9_]+):\s*(.*?)\s*$/);
+          if (envEntry) {
+            currentStep.env.set(envEntry[1], yamlScalar(envEntry[2]));
+          }
+        } else if (stepBlockKey === "with") {
+          const withEntry = line.match(/^ {10}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+          if (withEntry) {
+            currentStep.withArgs.set(withEntry[1], yamlScalar(withEntry[2]));
+          }
         }
         continue;
       }
@@ -416,7 +691,7 @@ export function parseWorkflowSurface(text) {
     }
   }
   flushStep();
-  return { hasJobsKey: true, jobs };
+  return { ...top, hasJobsKey: true, jobs };
 }
 
 function applyStepField(step, key, rawValue, setBlock) {
@@ -440,6 +715,10 @@ function applyStepField(step, key, rawValue, setBlock) {
     } else {
       step.run = yamlScalar(rawValue);
     }
+  } else if (key === "env") {
+    setBlock("env");
+  } else if (key === "with") {
+    setBlock("with");
   }
 }
 
@@ -458,15 +737,157 @@ function countSoftErrors(jobs) {
   return count;
 }
 
-function extractNeedsResultRefs(jobTextOrSteps) {
+function sameEnvMap(a, b) {
+  if (a.size !== b.size) return false;
+  for (const [key, value] of a.entries()) {
+    if (b.get(key) !== value) return false;
+  }
+  return true;
+}
+
+function normalizeRun(run) {
+  return String(run ?? "")
+    .replace(/\r\n/g, "\n")
+    .trim();
+}
+
+function sameStepSurface(a, b) {
+  return (
+    (a.ifCondition ?? null) === (b.ifCondition ?? null) &&
+    (a.uses ?? null) === (b.uses ?? null) &&
+    sameEnvMap(a.env, b.env) &&
+    sameEnvMap(a.withArgs, b.withArgs) &&
+    normalizeRun(a.run) === normalizeRun(b.run)
+  );
+}
+
+function runReferencesVar(runText, varName) {
+  const escaped = varName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`\\$(?:\\{${escaped}(?:[:#%/-][^}]*)?\\}|${escaped}\\b)`).test(
+    String(runText ?? ""),
+  );
+}
+
+function extractNeedsResultRefs(steps) {
   const refs = new Set();
-  for (const step of jobTextOrSteps) {
-    const combined = `${step.ifCondition ?? ""}\n${step.run ?? ""}`;
+  for (const step of steps) {
+    const envValues = [...(step.env?.values() ?? [])].join("\n");
+    const combined = `${step.ifCondition ?? ""}\n${envValues}\n${step.run ?? ""}`;
     for (const match of combined.matchAll(/needs\.([A-Za-z0-9_-]+)\.result/g)) {
       refs.add(match[1]);
     }
   }
   return refs;
+}
+
+function isFailClosedStepName(name) {
+  if (!name) return false;
+  return name.startsWith("Fail closed ") || name === "Validate scope outputs";
+}
+
+function detectTopLevelAndJobMetadataRelaxations(before, after, findings) {
+  for (const [eventName, oldTrig] of before.triggers.entries()) {
+    const newTrig = after.triggers.get(eventName);
+    if (!newTrig) {
+      findings.push(`workflow trigger removed: ${eventName}`);
+      continue;
+    }
+    if (!oldTrig.hasPathOrIgnoreFilter && newTrig.hasPathOrIgnoreFilter) {
+      findings.push(`workflow trigger ${eventName} added path or ignore filter`);
+    }
+    if (oldTrig.types !== null && newTrig.types !== null) {
+      for (const t of oldTrig.types) {
+        if (!newTrig.types.includes(t)) {
+          findings.push(`workflow trigger ${eventName} removed event type: ${t}`);
+        }
+      }
+    } else if (oldTrig.types === null && newTrig.types !== null) {
+      for (const reqType of ["opened", "synchronize", "reopened"]) {
+        if (!newTrig.types.includes(reqType)) {
+          findings.push(`workflow trigger ${eventName} narrowed default event types (missing ${reqType})`);
+        }
+      }
+    }
+    if (oldTrig.branches !== null && newTrig.branches !== null) {
+      for (const b of oldTrig.branches) {
+        if (!newTrig.branches.includes(b)) {
+          findings.push(`workflow trigger ${eventName} removed branch: ${b}`);
+        }
+      }
+    }
+  }
+
+  if (
+    before.concurrencyGroup?.includes("github.sha") &&
+    !after.concurrencyGroup?.includes("github.sha")
+  ) {
+    findings.push("workflow concurrency group dropped per-SHA isolation");
+  }
+  if (
+    before.concurrencyCancelInProgress?.includes("pull_request") &&
+    !after.concurrencyCancelInProgress?.includes("pull_request")
+  ) {
+    findings.push("workflow concurrency cancel-in-progress widened beyond pull_request");
+  }
+
+  if (before.hasTopPermissions && !after.hasTopPermissions) {
+    findings.push("top-level permissions block removed");
+  }
+  if (after.topPermissionsScalar === "write-all") {
+    findings.push("top-level permissions set to write-all");
+  }
+  for (const [scope, val] of after.topPermissions.entries()) {
+    if (val === "write" && before.topPermissions.get(scope) !== "write") {
+      findings.push(`top-level permission widened to write: ${scope}`);
+    }
+  }
+
+  for (const [jobId, newJob] of after.jobs.entries()) {
+    const oldJob = before.jobs.get(jobId);
+    if (newJob.permissionsScalar === "write-all") {
+      findings.push(`job ${jobId} permissions set to write-all`);
+    }
+    const prUnreachable =
+      /github\.event_name\s*!=\s*'pull_request'|github\.event_name\s*==\s*'(?:schedule|workflow_dispatch|push)'/.test(
+        newJob.ifCondition ?? "",
+      );
+    for (const [scope, val] of newJob.permissions.entries()) {
+      if (val === "write") {
+        if (oldJob && oldJob.permissions.get(scope) !== "write") {
+          findings.push(`job ${jobId} permission widened to write: ${scope}`);
+        } else if (!oldJob && !prUnreachable) {
+          findings.push(`PR-reachable job ${jobId} grants write permission: ${scope}`);
+        }
+      }
+    }
+    if (!oldJob) continue;
+    if (oldJob.timeoutMinutes !== null) {
+      if (
+        newJob.timeoutMinutes === null ||
+        !Number.isFinite(newJob.timeoutMinutes) ||
+        newJob.timeoutMinutes <= 0 ||
+        newJob.timeoutMinutes > oldJob.timeoutMinutes
+      ) {
+        findings.push(
+          `job ${jobId} timeout-minutes relaxed or removed (${oldJob.timeoutMinutes} -> ${newJob.timeoutMinutes})`,
+        );
+      }
+    }
+    if (!oldJob.hasMatrixExclude && newJob.hasMatrixExclude) {
+      findings.push(`job ${jobId} introduced strategy.matrix.exclude`);
+    }
+    if (oldJob.matrixShards !== null) {
+      if (
+        newJob.matrixShards === null ||
+        oldJob.matrixShards.some((s) => !newJob.matrixShards.includes(s))
+      ) {
+        findings.push(`job ${jobId} reduced strategy.matrix.shard coverage`);
+      }
+    }
+    if (oldJob.failFast === "false" && newJob.failFast !== "false") {
+      findings.push(`job ${jobId} weakened strategy.fail-fast`);
+    }
+  }
 }
 
 export function detectWorkflowChanges(beforeText, afterText, path = ".github/workflows/ci.yml") {
@@ -483,6 +904,7 @@ export function detectWorkflowChanges(beforeText, afterText, path = ".github/wor
   if (countSoftErrors(after.jobs) > countSoftErrors(before.jobs)) {
     findings.push("new continue-on-error introduced");
   }
+  detectTopLevelAndJobMetadataRelaxations(before, after, findings);
 
   const protectedIds = PROTECTED_WORKFLOW_JOBS.get(path) ?? new Set(["build-test"]);
   for (const jobId of protectedIds) {
@@ -495,7 +917,11 @@ export function detectWorkflowChanges(beforeText, afterText, path = ".github/wor
     }
     if (
       oldJob.ifCondition !== newJob.ifCondition &&
-      !(jobId === "build-test" && isApprovedAggregatorUpgrade(oldJob.ifCondition, newJob.ifCondition))
+      !(
+        (jobId === "build-test" &&
+          isApprovedAggregatorUpgrade(oldJob.ifCondition, newJob.ifCondition)) ||
+        isApprovedDbScopeHardening(jobId, oldJob.ifCondition, newJob.ifCondition)
+      )
     ) {
       findings.push(
         `protected job ${jobId} condition changed (${oldJob.ifCondition} -> ${newJob.ifCondition})`,
@@ -507,19 +933,122 @@ export function detectWorkflowChanges(beforeText, afterText, path = ".github/wor
         findings.push(`protected job ${jobId} removed dependency: ${dep}`);
       }
     }
+
+    if (jobId !== "build-test") {
+      const newByName = new Map(
+        newJob.steps.filter((s) => s.name).map((s) => [s.name, s]),
+      );
+      for (const oldStep of oldJob.steps) {
+        if (!isFailClosedStepName(oldStep.name)) continue;
+        const newStep = newByName.get(oldStep.name);
+        if (!newStep) {
+          findings.push(`protected job ${jobId} removed fail-closed step: ${oldStep.name}`);
+          continue;
+        }
+        if ((oldStep.ifCondition ?? null) !== (newStep.ifCondition ?? null)) {
+          findings.push(
+            `protected job ${jobId} changed condition on fail-closed step: ${oldStep.name}`,
+          );
+        }
+        for (const [envKey, envVal] of oldStep.env.entries()) {
+          if (newStep.env.get(envKey) !== envVal) {
+            findings.push(
+              `protected job ${jobId} altered env ${envKey} on fail-closed step: ${oldStep.name}`,
+            );
+          }
+          if (
+            runReferencesVar(oldStep.run, envKey) &&
+            !runReferencesVar(newStep.run, envKey)
+          ) {
+            findings.push(
+              `protected job ${jobId} dropped $${envKey} check in fail-closed step: ${oldStep.name}`,
+            );
+          }
+        }
+        const newLines = new Set(
+          normalizeRun(newStep.run)
+            .split("\n")
+            .map((line) => line.trim())
+            .filter(Boolean),
+        );
+        for (const oldLine of normalizeRun(oldStep.run).split("\n")) {
+          const trimmed = oldLine.trim();
+          if (trimmed && !trimmed.startsWith("#") && !newLines.has(trimmed)) {
+            findings.push(
+              `protected job ${jobId} modified or weakened fail-closed step: ${oldStep.name}`,
+            );
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  const oldScope = before.jobs.get("renderer-visual-scope");
+  const newScope = after.jobs.get("renderer-visual-scope");
+  if (oldScope && newScope) {
+    const oldScopeRun = oldScope.steps.map((s) => s.run).join("\n");
+    const newScopeRun = newScope.steps.map((s) => s.run).join("\n");
+    if (
+      oldScopeRun.includes("Unregistered paths conservatively trigger") &&
+      !newScopeRun.includes("Unregistered paths conservatively trigger")
+    ) {
+      findings.push("scope classifier dropped conservative full-run fallback for unregistered paths");
+    }
   }
 
   const oldAgg = before.jobs.get("build-test");
   const newAgg = after.jobs.get("build-test");
   if (oldAgg && newAgg) {
-    const newStepNames = new Set(
-      newAgg.steps.map((step) => step.name).filter(Boolean),
+    const upgradingAggregator = isApprovedAggregatorUpgrade(
+      oldAgg.ifCondition,
+      newAgg.ifCondition,
     );
-    for (const step of oldAgg.steps) {
-      if (step.name && !newStepNames.has(step.name)) {
-        findings.push(`aggregate decision step removed: ${step.name}`);
+    const newStepByName = new Map(
+      newAgg.steps.filter((step) => step.name).map((step) => [step.name, step]),
+    );
+    for (const oldStep of oldAgg.steps) {
+      if (!oldStep.name) continue;
+      const newStep = newStepByName.get(oldStep.name);
+      if (!newStep) {
+        findings.push(`aggregate decision step removed: ${oldStep.name}`);
+        continue;
+      }
+      for (const [envKey, envVal] of oldStep.env.entries()) {
+        if (newStep.env.get(envKey) !== envVal) {
+          findings.push(
+            `aggregate step "${oldStep.name}" modified decision env variable ${envKey}`,
+          );
+        }
+        if (
+          runReferencesVar(oldStep.run, envKey) &&
+          !runReferencesVar(newStep.run, envKey)
+        ) {
+          findings.push(
+            `aggregate step "${oldStep.name}" dropped shell check on $${envKey}`,
+          );
+        }
+      }
+      if (!upgradingAggregator && !sameStepSurface(oldStep, newStep)) {
+        findings.push(`aggregate decision or guard step modified: ${oldStep.name}`);
       }
     }
+
+    for (const newStep of newAgg.steps) {
+      for (const [envKey, envVal] of newStep.env.entries()) {
+        if (
+          /needs\.[A-Za-z0-9_-]+\.(?:result|outputs\b)/.test(envVal) &&
+          normalizeRun(newStep.run).length > 0 &&
+          !newStep.run.includes("node history.mjs") &&
+          !runReferencesVar(newStep.run, envKey)
+        ) {
+          findings.push(
+            `aggregate step "${newStep.name ?? "<unnamed>"}" binds ${envKey} without evaluating it in run`,
+          );
+        }
+      }
+    }
+
     const oldRefs = extractNeedsResultRefs(oldAgg.steps);
     const newRefs = extractNeedsResultRefs(newAgg.steps);
     for (const ref of oldRefs) {
@@ -537,7 +1066,7 @@ export function detectWorkflowChanges(beforeText, afterText, path = ".github/wor
         /\bcancelled\(\)/.test(step.ifCondition ?? "") &&
         step.run.includes("exit 1"),
     );
-    if (hadCancelStep && !hasCancelStep) {
+    if ((hadCancelStep || upgradingAggregator) && !hasCancelStep) {
       findings.push("aggregate decision dropped cancellation check");
     }
     const oldRun = oldAgg.steps.map((step) => step.run).join("\n");
@@ -546,8 +1075,8 @@ export function detectWorkflowChanges(beforeText, afterText, path = ".github/wor
       findings.push("aggregate decision dropped non-zero failure exit");
     }
     if (
-      oldRun.includes("!= \"success\"") &&
-      !newRun.includes("!= \"success\"")
+      oldRun.includes('!= "success"') &&
+      !newRun.includes('!= "success"')
     ) {
       findings.push("aggregate decision dropped strict success predicate");
     }
@@ -557,16 +1086,86 @@ export function detectWorkflowChanges(beforeText, afterText, path = ".github/wor
     const oldGov = before.jobs.get("governance");
     const newGov = after.jobs.get("governance");
     if (oldGov && newGov) {
-      const hadDetector = oldGov.steps.some(
-        (step) => step.name === "Compare candidate gates with the event base",
+      const newByName = new Map(
+        newGov.steps.filter((s) => s.name).map((s) => [s.name, s]),
       );
-      const hasDetector = newGov.steps.some(
-        (step) =>
-          step.name === "Compare candidate gates with the event base" &&
-          step.run.includes("governance-ci-downgrade.mjs"),
+      for (const guardStepName of [
+        "Compare candidate gates with the event base",
+        "Verify gate decisions",
+        "Verify governance contracts and mutation tests",
+        "Changelog fragment for code changes",
+      ]) {
+        const oldStep = oldGov.steps.find((s) => s.name === guardStepName);
+        if (!oldStep) continue;
+        const newStep = newByName.get(guardStepName);
+        if (!newStep || !sameStepSurface(oldStep, newStep)) {
+          findings.push(`governance guard launch step modified or removed: ${guardStepName}`);
+        }
+      }
+      const detectorIdx = newGov.steps.findIndex(
+        (s) => s.name === "Compare candidate gates with the event base",
       );
-      if (hadDetector && !hasDetector) {
-        findings.push("governance downgrade detector step removed or bypassed");
+      const installIdx = newGov.steps.findIndex((s) =>
+        normalizeRun(s.run).includes("pnpm install"),
+      );
+      if (detectorIdx !== -1 && installIdx !== -1 && detectorIdx > installIdx) {
+        findings.push("governance downgrade detector moved after pnpm install");
+      }
+    }
+  }
+
+  if (path === ".github/workflows/security.yml") {
+    const oldScan = before.jobs.get("secret-scan");
+    const newScan = after.jobs.get("secret-scan");
+    if (oldScan && newScan) {
+      const oldPrepIdx = oldScan.steps.findIndex(
+        (s) => s.name === "Prepare trusted scanner policy",
+      );
+      const newPrepIdx = newScan.steps.findIndex(
+        (s) => s.name === "Prepare trusted scanner policy",
+      );
+      const oldGitleaksIdx = oldScan.steps.findIndex((s) => s.name === "Gitleaks");
+      const newGitleaksIdx = newScan.steps.findIndex((s) => s.name === "Gitleaks");
+
+      if (oldPrepIdx !== -1) {
+        const oldPrep = oldScan.steps[oldPrepIdx];
+        const newPrep = newPrepIdx !== -1 ? newScan.steps[newPrepIdx] : null;
+        if (!newPrep || !sameStepSurface(oldPrep, newPrep)) {
+          findings.push("security trusted scanner policy launch step modified or removed");
+        }
+        if (newPrepIdx !== oldPrepIdx) {
+          findings.push("security step inserted before Prepare trusted scanner policy");
+        }
+        if (
+          oldPrepIdx === 1 &&
+          oldScan.steps[0]?.uses &&
+          (!newScan.steps[0] || !sameStepSurface(oldScan.steps[0], newScan.steps[0]))
+        ) {
+          findings.push("security checkout step before scanner policy altered");
+        }
+      }
+      if (oldGitleaksIdx !== -1) {
+        const oldGitleaks = oldScan.steps[oldGitleaksIdx];
+        const newGitleaks =
+          newGitleaksIdx !== -1 ? newScan.steps[newGitleaksIdx] : null;
+        if (
+          !newGitleaks ||
+          oldGitleaks.uses !== newGitleaks.uses ||
+          (oldGitleaks.ifCondition ?? null) !== (newGitleaks.ifCondition ?? null)
+        ) {
+          findings.push("security Gitleaks step removed or altered");
+        } else {
+          for (const [k, v] of oldGitleaks.env.entries()) {
+            if (newGitleaks.env.get(k) !== v) {
+              findings.push(`security Gitleaks env ${k} modified`);
+            }
+          }
+        }
+        if (oldPrepIdx !== -1 && newPrepIdx !== -1 && newGitleaksIdx !== newPrepIdx + 1) {
+          findings.push(
+            "step inserted or reordered between Prepare trusted scanner policy and Gitleaks",
+          );
+        }
       }
     }
   }
@@ -574,7 +1173,7 @@ export function detectWorkflowChanges(beforeText, afterText, path = ".github/wor
   return findings;
 }
 
-export function compareGitTrees(base, head, { repoRoot = process.cwd() } = {}) {
+export function compareGitTreesDetailed(base, head, { repoRoot = process.cwd() } = {}) {
   const cwd = resolve(repoRoot);
   const env = createCleanGitEnv();
   const git = (...args) =>
@@ -604,6 +1203,7 @@ export function compareGitTrees(base, head, { repoRoot = process.cwd() } = {}) {
   if (parts.at(-1) === "") parts.pop();
 
   const findings = [];
+  const advisories = [];
   for (let index = 0; index < parts.length; index += 2) {
     const status = parts[index];
     const path = parts[index + 1];
@@ -614,19 +1214,32 @@ export function compareGitTrees(base, head, { repoRoot = process.cwd() } = {}) {
       path.startsWith(".github/workflows/") &&
       (path.endsWith(".yml") || path.endsWith(".yaml"));
     const isPolicy = path === ".github/required-contexts.json";
+    const isGuardScript = isGateGuardScript(path);
     const isTest = isTestFilePath(path);
-    if (!isWorkflow && !isPolicy && !isTest) continue;
+    if (!isWorkflow && !isPolicy && !isGuardScript && !isTest) continue;
 
     if (status === "T") {
       findings.push(`${JSON.stringify(path)} file type changed (status=T)`);
       continue;
     }
+    if (isGuardScript) {
+      if (status === "D") {
+        findings.push(`${JSON.stringify(path)} guard script deleted`);
+      } else if (status === "M") {
+        advisories.push(
+          `${JSON.stringify(path)} [INDEPENDENT_REVIEW_REQUIRED] gate/guard script modified — independent reviewer must explicitly confirm in PR review`,
+        );
+      }
+      continue;
+    }
+
     const oldText =
       status !== "A" ? git("show", `${base}:${path}`).toString("utf8") : null;
     const newText =
       status !== "D" ? git("show", `${head}:${path}`).toString("utf8") : null;
 
     let fileIssues = [];
+    let fileAdvisories = [];
     if (isPolicy) {
       try {
         fileIssues = detectPolicyChanges(
@@ -640,13 +1253,21 @@ export function compareGitTrees(base, head, { repoRoot = process.cwd() } = {}) {
       fileIssues = detectWorkflowChanges(oldText, newText, path);
     } else {
       fileIssues = detectTestChanges(path, oldText, newText);
+      fileAdvisories = detectTestAdvisories(path, oldText, newText);
     }
 
     for (const detail of fileIssues) {
       findings.push(`${JSON.stringify(path)} ${detail}`);
     }
+    for (const detail of fileAdvisories) {
+      advisories.push(`${JSON.stringify(path)} ${detail}`);
+    }
   }
-  return findings;
+  return { findings, advisories };
+}
+
+export function compareGitTrees(base, head, options = {}) {
+  return compareGitTreesDetailed(base, head, options).findings;
 }
 
 export function main(argv = process.argv.slice(2)) {
@@ -679,16 +1300,36 @@ export function main(argv = process.argv.slice(2)) {
     );
   }
 
-  const findings = compareGitTrees(base, head, { repoRoot });
-  const header = `gate integrity ${base}..${head}, findings=${findings.length}${reportOnly ? " (report-only)" : ""}`;
-  console.log([header, ...findings].join("\n"));
+  const { findings, advisories } = compareGitTreesDetailed(base, head, { repoRoot });
+  const header = `gate integrity ${base}..${head}, findings=${findings.length}, advisories=${advisories.length}${reportOnly ? " (report-only)" : ""}`;
+  const outLines = [
+    header,
+    ...findings,
+    ...advisories.map((item) => `[advisory] ${item}`),
+  ];
+  console.log(outLines.join("\n"));
 
-  if (process.env.GITHUB_STEP_SUMMARY && (findings.length > 0 || reportOnly)) {
+  if (
+    process.env.GITHUB_STEP_SUMMARY &&
+    (findings.length > 0 || advisories.length > 0 || reportOnly)
+  ) {
+    const reviewReq = advisories.filter((a) =>
+      a.includes("[INDEPENDENT_REVIEW_REQUIRED]"),
+    );
     const summaryLines = [
       `### Gate Integrity (${reportOnly ? "report-only bootstrap" : "enforced"})`,
       `- range: \`${base}..${head}\``,
-      `- findings: \`${findings.length}\``,
+      `- blocking findings: \`${findings.length}\``,
       ...findings.map((item) => `  - ${item}`),
+      `- advisories (report-only, non-blocking): \`${advisories.length}\``,
+      ...advisories.map((item) => `  - ${item}`),
+      ...(reviewReq.length > 0
+        ? [
+            "",
+            "> [!IMPORTANT]",
+            "> Gate/guard script modifications detected above (`INDEPENDENT_REVIEW_REQUIRED`). Non-author independent reviewer must explicitly verify and confirm these changes in the PR review.",
+          ]
+        : []),
       "",
     ];
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, summaryLines.join("\n"));

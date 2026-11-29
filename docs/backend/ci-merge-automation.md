@@ -128,7 +128,7 @@ npm 官方 endpoint 后返回 36 项漏洞，其中 18 high、0 critical。这�
 
 Action SHA 升级只能通过官方 Git 仓库的 tag 做只读解析；不以 marketplace 显示文字、moving major tag 或非官方 mirror 作为 revision 真值。仓内当前精确 pin 以 required-context 清单为唯一机器真值。
 
-CI workflow 默认把 `GITHUB_TOKEN` 收敛为 `contents: read`，checkout 不持久化凭据。`Security` workflow 仅授予 `contents: read` 与 `pull-requests: read`（供 `gitleaks-action` 读取 PR 提交范围），显式设 `GITLEAKS_ENABLE_COMMENTS: "false"` 与 `GITLEAKS_ENABLE_SUMMARY: "true"`，不授予 `pull-requests: write`。OCI 与 Manufacturer MinIO 两条测试 job 仅持有 `packages: read`、只在非 fork 场景读取 GHCR `--cache-from`；GHCR 构建缓存写入（`--cache-to`）隔离在非 `pull_request` 且 `refs/heads/main` 触发的 `main-buildcache` job 中，防止 PR 篡改受信构建缓存。`CI`、`Governance`、`Security`、`CodeQL Canary` 与 `Supply Chain Canary` 的并发组在 `push` 事件下均包含 `github.sha` 且 `cancel-in-progress` 仅对 `pull_request` 为真：同一 PR 的新推送会立即取消仍在运行 `!cancelled()` 重型叶子的旧 run，而连续合入 `main` 的中间提交互不取消、不丢回执。
+CI workflow 默认把 `GITHUB_TOKEN` 收敛为 `contents: read`，checkout 不持久化凭据。`Security` workflow 仅授予 `contents: read` 与 `pull-requests: read`（供 `gitleaks-action` 读取 PR 提交范围），显式设 `GITLEAKS_ENABLE_COMMENTS: "false"` 与 `GITLEAKS_ENABLE_SUMMARY: "true"`，不授予 `pull-requests: write`，并在同作业内用隔离临时仓库实证关闭评论且候选篡改规则时合成泄露仍非零退出。OCI 与 Manufacturer MinIO 两条测试 job 仅持有 `packages: read`、只在非 fork 场景读取轮换后的受信 GHCR 缓存标签（`:runtime-image-main` 与 `:manufacturer-minio-main`，停用历史 PR 可写的旧标签）；GHCR 构建缓存写入（`--cache-to`）隔离在非 `pull_request` 且 `refs/heads/main` 触发（含主线推送、定时与手动运行）的 `main-buildcache` job 中，防止 PR 篡改受信构建缓存（正式发布工作流切换读取新缓存标签随发布资格 PR 7 交付）。`CI`、`Governance`、`Security`、`CodeQL Canary` 与 `Supply Chain Canary` 的并发组在 `push` 事件下均包含 `github.sha` 且 `cancel-in-progress` 仅对 `pull_request` 为真：同一 PR 的新推送会立即取消仍在运行 `!cancelled()` 重型叶子的旧 run，而连续合入 `main` 的中间提交互不取消、不丢回执。
 
 ### CI 成本与有效保护面的迁移约束
 
@@ -141,35 +141,30 @@ fail-safe 全部执行；变更路径使用 NUL 分隔并禁用 rename folding�
 旧路径仍进入判定），diff 自身失败时同样全跑，不能降级成 `false`。无关 PR 只
 跳过这三项重任务，不能跳过 renderer contract tests。
 
-同一个 scope job 统一输出五个严格布尔（`run_code`、`run_db_tests`、`run_oci`、`run_visual`、`run_temporal_go`），在自身末尾及每个下游重门、内部叶子与最终汇聚的第一步校验五个值均严格为 `"true"` 或 `"false"`，缺值或非法值立即失败；fallback 规则完全相同（schedule、manual、无可用 diff base、diff 失败时一律为 `true`）：
+`CI` 工作流的 `pull_request` 触发覆盖 `opened`、`synchronize`、`reopened`、`edited`（识别 `base` 变更并取并集）、`ready_for_review`、`converted_to_draft`、`labeled` 与 `unlabeled`。同一个 scope job 统一输出五个严格布尔（`run_code`、`run_db_tests`、`run_oci`、`run_visual`、`run_temporal_go`），在自身末尾及每个下游重门、内部叶子与最终汇聚的第一步校验五个值均严格为 `"true"` 或 `"false"`，缺值或非法值立即失败；fallback 规则完全相同（schedule、manual、无可用 diff base、diff 失败、分类规则自身 `.github/workflows/ci.yml` / `.github/required-contexts.json` 变化或命中任何未登记路径时一律全量置 `true`）：
 
 - `run_temporal_go`：原生 Temporal reader 服务的 Go 校验（`go mod verify`、race 测试、
-  vet、build，约 14 分钟）。该步骤只 bind-mount `infra/temporal-platform/server`，所以仅在
-  该目录或 CI workflow 变化时执行。
+  vet、build，约 14 分钟）。该步骤只 bind-mount `infra/temporal-platform/server`，在
+  该目录、分类规则或未登记路径变化时执行。
 - `run_oci`：OCI 运行镜像构建与 inspect、Worker fail-closed 冒烟、renderer 只读冒烟。
-  采用**排除清单**：只有全部改动都落在 `docs/`、`.github/`（CI workflow 除外）、
-  代理元数据目录或根目录四份说明文档时才跳过；任何未列名路径都会重建镜像，新增目录
-  不会被静默漏掉。API build、单测、attestation 生成与 renderer contract tests 不受影响，始终执行。
-- `run_db_tests`：覆盖 `.github/workflows/ci.yml`、`infra/postgres/*`、`packages/db/*`、`apps/api/*`、
-  `packages/contracts/*`、`scripts/*` 与根包管理文件。`db-tests-service` 与 `db-tests-isolated`（1/2、2/2）
-  均接入 `build · typecheck · test` 的 `needs`，仅在 `run_db_tests == 'false'` 时允许 `skipped`，其余任何非 `success` 状态一律使汇聚失败。
+  只有全部改动都落在 `docs/`、已登记非 CI `.github/` 文件、代理元数据目录或根目录四份说明文档时才跳过；任何代码、基础设施或未登记路径都会重建镜像，新增目录不会被静默漏掉。API build、单测、attestation 生成与 renderer contract tests 不受影响，始终执行。
+- `run_db_tests`：覆盖 `.github/workflows/ci.yml`、`.github/required-contexts.json`、`infra/postgres/*`、`packages/db/*`、`apps/api/*`、`packages/contracts/*`、`scripts/*`、其余已登记运行时配置与根包管理文件及未登记路径。`db-tests-service` 与 `db-tests-isolated`（1/2、2/2）均接入 `build · typecheck · test` 的 `needs`，仅在 `run_db_tests == 'false'` 时允许 `skipped`，其余任何非 `success` 状态一律使汇聚失败。
 
-该拓扑由 `scripts/governance-ci-topology.spec.mjs` 进行确定性结构合同校验；其中
-范围判定另有行为测试，在临时 git 仓库里真实执行 scope 脚本并逐项核对五个输出。
+该拓扑由 `scripts/governance-ci-topology.spec.mjs` 进行确定性结构合同校验与提取脚本行为测试（含临时 git 仓库真实执行 scope 脚本及汇聚 DB 裁决矩阵）。
 
 `run_code` 是文档快通道分类器：只有当全部改动都落在 `docs/`、根 Markdown 说明文档与
-代理元数据目录时才为 `false`；`.github/`、`scripts/` 与任何代码路径一律为 `true`，
+代理元数据目录时才为 `false`；`.github/`、`scripts/`、任何代码或未登记路径一律为 `true`，
 diff 失败、定时与手动触发时 fail-closed 为 `true`。`build · typecheck · test` 的代码步骤
 与 `contracts` job 都以 `run_code != 'false'` 短路——默认运行，只有分类器显式判定纯文档
-才跳过。`contracts` 以 `needs` + 固定的 `${{ !cancelled() }}` 启动，并在任何 checkout 或仓库代码执行前验证 scope 成功与五个布尔输出；纯文档时执行「契约面未变化」证明步，同时在每次 `pull_request` / `push` 从不可变的事件 `base.sha`（`push` 为 `before`）读取基线 `packages/contracts/openapi/openapi.json`，基线提交不可达或基线契约文件缺失/损坏即失败，不再从移动分支拉取或静默跳过 `oasdiff breaking`。携带 `breaking-change-approved` 标签豁免时，核对当前 PR head 与 timeline 最近一次 `labeled` 事件，把批准者、base SHA 与 head SHA 写入 job summary。
+才跳过。`contracts` 以 `needs` + 固定的 `${{ !cancelled() }}` 启动，并在任何 checkout 或仓库代码执行前验证 scope 成功与五个布尔输出；纯文档时执行「契约面未变化」证明步，同时在每次 `pull_request` / `push` 从不可变的事件 `base.sha`（`push` 为 `before`）读取基线 `packages/contracts/openapi/openapi.json`，基线提交不可达或基线契约文件缺失/损坏即失败，不再从移动分支拉取或静默跳过 `oasdiff breaking`。携带 `breaking-change-approved` 标签豁免时（`push: main` 通过 `commits/{sha}/pulls` 定位唯一合入 PR 并校验贴标时间不晚于 `merged_at`，API 失败或事后补标一律 fail-closed），只将 `oasdiff` 的 `fail-on` 从 `ERR` 豁免为空并照常运行完整契约比较，把批准者、源 PR、base/head SHA 与完整比较报告一并写入 job summary（跨仓消费端兼容核验与逐 PR 生产者差异报告待 SaaS PR 5a 产出实际调用面清单后由独立 PR 4c 交付）。
 `docs:verify` 与 tree-cleanliness 按 CI 工作流运行。Copy fixed-source 门禁已于 2026-11-26 [退役](../implementation-records/copy-fixed-source-impact-governance.md)。
 
 `build · typecheck · test` 与它依赖的 `renderer visual scope`、`OCI runtime image · smokes`、`renderer visual · qualified`、`temporal reader · Go race`、`contracts · drift · lint · breaking` 均已被 live ruleset 强制。所有耗时叶子保留 `${{ !cancelled() }}`，而最终汇聚 `build · typecheck · test` 不做 checkout/install，使用 `if: ${{ always() }}` 在秒级完成三项裁决：
 1. 显式拒绝 `cancelled()`，并验证 `renderer-visual-scope` 为 `success` 且五个布尔输出合法；
 2. 逐一核对全部并行内部叶子（含 `db-tests-service`、`db-tests-isolated`）与并行重门的 `result`，拒绝任何 `failure`、`cancelled` 或未经 `run_db_tests == 'false'` 批准的 `skipped`；
-3. 运行 `scripts/governance-ci-history.mjs`（只读 `actions: read` + `pull-requests: read`），回读同一 `ci.yml`、同一 `head_sha` 的全部历史 run 与全部 attempt，核实当前 attempt 的四个 unit 分片与适用的三个 DB 分片回执齐全，并按受控常量 `SETUP_STEPS` / `REQUIRED_STEPS` 检查前序失败：凡前序在必需步骤失败，除非当前 PR head 仍带 `ci-test-rerun-approved` 标签且 timeline 中该标签最近一次 `labeled` 时间严格晚于最近一次必需步骤失败时间，否则一律失败。
+3. 运行 `scripts/governance-ci-history.mjs`（只读 `actions: read` + `pull-requests: read`），回读同一 `ci.yml`、同一 `head_sha` 的全部历史 run 与全部 attempt：同一 run 内按各逻辑作业取最新 attempt 结论以支持部分重跑继承同 run 先前成功分片（不跨 run 借绿），排队或并发取消产生的零作业 attempt 不误毒化 `head_sha`，逐一核实全部必需叶子及适用 DB 分片的作业结论与关键测试步骤均为 `success`（拒绝测试步骤 `skipped`、同 attempt 重名或未登记分片），并按覆盖全部实际运行步骤（含 Docker Action 构建与 Post 步骤）的 `SETUP_STEPS` / `REQUIRED_STEPS` 检查前序失败——凡前序在必需步骤失败，除非当前 PR head 仍带晚于失败时间贴上的 `ci-test-rerun-approved` 标签（或前序仅 `oasdiff` 失败且已贴 `breaking-change-approved`），否则一律失败。
 
-`Governance` 工作流在 `pnpm install` 之前从事件 `base.sha` 提取无外部依赖的 `scripts/governance-ci-downgrade.mjs` 到 `$RUNNER_TEMP` 执行，对比 `base..head` 是否删除测试文件、新增 `.skip` / `.only` / `skipIf` / `fixme`、删减 `required-contexts.json` 必需项或放宽条件、在 workflow 新增 `continue-on-error` 或弱化汇聚条件；命中即阻断（首次引入且 `base.sha` 无该脚本及历史记录时仅报告并写入 summary，合入 `main` 后自动转为强制阻断；降级豁免机制待产品负责人裁决 O-C）。
+`Governance` 工作流在 `pnpm install` 之前从事件 `base.sha` 提取无外部依赖的 `scripts/governance-ci-downgrade.mjs` 到 `$RUNNER_TEMP` 执行，对比 `base..head` 是否删除测试文件或守卫脚本、新增 `.skip` / `.only` / `skipIf` / `fixme`、删减 `required-contexts.json` 必需项或放宽条件、放宽顶层 `on:` / `concurrency:` / `permissions:` / `timeout-minutes:` / `matrix.exclude`、在 workflow 新增 `continue-on-error`、在受信扫描策略与 `Gitleaks` 之间插入或篡改步骤、修改或弱化必需汇聚 job 及其 fail-closed 步骤（含经 `env` 接入的判定变量）或修改守卫启动段；命中阻断项即非零退出。守卫/门禁脚本自身的修改与测试文件内断言数量净减少仅醒目报告并要求独立审查在 PR 中明确确认，不直接阻断（首次引入仅在 `base.sha` 及其历史从未有过该脚本时以报告模式运行，合入 `main` 后自动强制阻断且删除守卫不会重新触发自举；降级豁免机制待产品负责人裁决 O-C）。
 
 `docs:verify` 与 `memory:test` 当初留在 `build · typecheck · test`
 内，是因为 `governance · traceability · release` 那时尚未被 live ruleset 强制。

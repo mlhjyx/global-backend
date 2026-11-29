@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import * as ciDowngrade from "./governance-ci-downgrade.mjs";
 import {
   compareGitTrees,
   detectPolicyChanges,
@@ -281,7 +282,487 @@ test("runs standalone from a clean temporary directory outside the repository ag
       [detectorCopy, baseSha, downgradeHead, "--repo", repo, "--report-only"],
       { cwd: isolatedBin, env: gitEnv, encoding: "utf8" },
     );
-    assert.match(reportOutput, /findings=1 \(report-only\)/);
+    assert.match(reportOutput, /findings=1.*\(report-only\)/);
+  } finally {
+    await rm(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("blocks env-wired aggregator tampering and guard launch tampering while reporting assertion count decreases without blocking", async () => {
+  const hardenedCi = [
+    "name: CI",
+    "jobs:",
+    "  renderer-visual-scope:",
+    "    name: renderer visual scope",
+    "    steps:",
+    "      - name: Validate scope outputs",
+    '        run: jq -e \'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")\' <<< "$SCOPE_OUTPUTS"',
+    "  build-test:",
+    "    name: build · typecheck · test",
+    "    needs:",
+    "      - renderer-visual-scope",
+    "      - db-tests-service",
+    "      - db-tests-isolated",
+    "    if: ${{ always() }}",
+    "    steps:",
+    "      - name: Fail closed when renderer scope evaluation did not succeed",
+    "        if: ${{ always() }}",
+    "        env:",
+    "          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}",
+    "        run: |",
+    '          if [[ "$SCOPE_RESULT" != "success" ]]; then exit 1; fi',
+    "      - name: Fail closed when workflow run was cancelled",
+    "        if: ${{ cancelled() }}",
+    "        run: exit 1",
+    "      - name: Fail closed when any parallel build or test lane did not succeed",
+    "        if: ${{ !cancelled() && !failure() }}",
+    "        env:",
+    "          DB_SCOPE: ${{ needs.renderer-visual-scope.outputs.run_db_tests }}",
+    "          SERVICE: ${{ needs.db-tests-service.result }}",
+    "          ISOLATED: ${{ needs.db-tests-isolated.result }}",
+    "        run: |",
+    '          for pair in "db-tests-service:$SERVICE" "db-tests-isolated:$ISOLATED"; do',
+    '            db="${pair#*:}"',
+    '            if [[ "$db" != "success" && !( "$db" == "skipped" && "$DB_SCOPE" == "false" ) ]]; then',
+    "              exit 1",
+    "            fi",
+    "          done",
+    "      - name: Verify same-head run history and matrix receipts",
+    "        if: ${{ !cancelled() && !failure() }}",
+    "        env:",
+    "          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}",
+    "        run: |",
+    "          node history.mjs",
+  ].join("\n");
+
+  assert.deepEqual(detectWorkflowChanges(hardenedCi, hardenedCi, ".github/workflows/ci.yml"), []);
+
+  for (const [label, mutated] of [
+    [
+      "env-wired need result replaced with constant",
+      hardenedCi.replace(
+        "SERVICE: ${{ needs.db-tests-service.result }}",
+        'SERVICE: "success"',
+      ),
+    ],
+    [
+      "env-wired variable dropped from shell predicate",
+      hardenedCi.replace('"db-tests-service:$SERVICE" ', ""),
+    ],
+    [
+      "DB_SCOPE predicate relaxed to allow unconditional skipped",
+      hardenedCi.replace('&& "$DB_SCOPE" == "false"', ""),
+    ],
+    [
+      "history guard launch step altered",
+      hardenedCi.replace("node history.mjs", "echo skipped-history"),
+    ],
+    [
+      "Validate scope outputs weakened",
+      hardenedCi.replace("Validate scope outputs", "Skipped validation"),
+    ],
+  ]) {
+    assert.ok(
+      detectWorkflowChanges(hardenedCi, mutated, ".github/workflows/ci.yml").length > 0,
+      `expected blocking finding for ${label}`,
+    );
+  }
+
+  const baseGov = [
+    "name: Governance",
+    "jobs:",
+    "  governance:",
+    "    steps:",
+    "      - name: Compare candidate gates with the event base",
+    "        if: github.event_name == 'pull_request' || github.event_name == 'push'",
+    "        env:",
+    "          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}",
+    "          HEAD_SHA: ${{ github.sha }}",
+    "        run: |",
+    '          git show "$BASE_SHA:scripts/governance-ci-downgrade.mjs" > "$RUNNER_TEMP/governance-ci-downgrade.mjs"',
+    '          node "$RUNNER_TEMP/governance-ci-downgrade.mjs" "$BASE_SHA" "$HEAD_SHA"',
+    "      - name: Install dependencies",
+    "        run: pnpm install --frozen-lockfile",
+  ].join("\n");
+
+  assert.deepEqual(detectWorkflowChanges(baseGov, baseGov, ".github/workflows/governance.yml"), []);
+  for (const [label, mutated] of [
+    [
+      "bootstrap forced to --report-only",
+      baseGov.replace(
+        'node "$RUNNER_TEMP/governance-ci-downgrade.mjs" "$BASE_SHA" "$HEAD_SHA"',
+        'node "$RUNNER_TEMP/governance-ci-downgrade.mjs" "$BASE_SHA" "$HEAD_SHA" --report-only',
+      ),
+    ],
+    [
+      "BASE_SHA env swapped to HEAD_SHA",
+      baseGov.replace(
+        "BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}",
+        "BASE_SHA: ${{ github.sha }}",
+      ),
+    ],
+    [
+      "guard moved after pnpm install",
+      [
+        "name: Governance",
+        "jobs:",
+        "  governance:",
+        "    steps:",
+        "      - name: Install dependencies",
+        "        run: pnpm install --frozen-lockfile",
+        "      - name: Compare candidate gates with the event base",
+        "        if: github.event_name == 'pull_request' || github.event_name == 'push'",
+        "        env:",
+        "          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}",
+        "          HEAD_SHA: ${{ github.sha }}",
+        "        run: |",
+        '          git show "$BASE_SHA:scripts/governance-ci-downgrade.mjs" > "$RUNNER_TEMP/governance-ci-downgrade.mjs"',
+        '          node "$RUNNER_TEMP/governance-ci-downgrade.mjs" "$BASE_SHA" "$HEAD_SHA"',
+      ].join("\n"),
+    ],
+  ]) {
+    assert.ok(
+      detectWorkflowChanges(baseGov, mutated, ".github/workflows/governance.yml").length > 0,
+      `expected blocking finding for ${label}`,
+    );
+  }
+
+  // Net assertion count decrease in a test file must be reported as an advisory (non-blocking).
+  assert.equal(typeof ciDowngrade.detectTestAdvisories, "function");
+  const beforeSpec = [
+    "test('a', () => {",
+    "  expect(1).toBe(1);",
+    "  assert.equal(2, 2);",
+    "  assert.ok(true);",
+    "});",
+  ].join("\n");
+  const reducedSpec = "test('a', () => {\n  expect(1).toBe(1);\n});\n";
+  assert.deepEqual(detectTestChanges("apps/api/src/a.spec.ts", beforeSpec, reducedSpec), []);
+  const advisories = ciDowngrade.detectTestAdvisories(
+    "apps/api/src/a.spec.ts",
+    beforeSpec,
+    reducedSpec,
+  );
+  assert.equal(advisories.length, 1);
+  assert.match(advisories[0], /assertion count decreased \(3 -> 1\)/);
+
+  // CLI exits 0 on advisory-only test assertion reduction while writing advisory to stdout and summary.
+  const sandbox = await mkdtemp(join(tmpdir(), "ci-downgrade-advisory-"));
+  try {
+    const gitEnv = {
+      ...createSafeGitEnvironment(),
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+    };
+    const git = (...args) =>
+      execFileSync("git", args, { cwd: sandbox, encoding: "utf8", env: gitEnv }).trim();
+    git("init", "-q");
+    git("config", "user.email", "gate@example.test");
+    git("config", "user.name", "gate");
+    await mkdir(join(sandbox, "apps/api/src"), { recursive: true });
+    await writeFile(join(sandbox, "apps/api/src/a.spec.ts"), beforeSpec, "utf8");
+    git("add", "-A");
+    git("commit", "-qm", "base");
+    const bSha = git("rev-parse", "HEAD");
+    await writeFile(join(sandbox, "apps/api/src/a.spec.ts"), reducedSpec, "utf8");
+    git("add", "-A");
+    git("commit", "-qm", "head");
+    const hSha = git("rev-parse", "HEAD");
+    const summaryPath = join(sandbox, "summary.md");
+    const out = execFileSync(
+      process.execPath,
+      [scriptPath, bSha, hSha, "--repo", sandbox],
+      {
+        cwd: sandbox,
+        env: { ...gitEnv, GITHUB_STEP_SUMMARY: summaryPath },
+        encoding: "utf8",
+      },
+    );
+    assert.match(out, /findings=0, advisories=1/);
+    assert.match(out, /assertion count decreased \(3 -> 1\)/);
+  } finally {
+    await rm(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("blocks scanner step insertion, trigger/permission/timeout/matrix.exclude relaxations, deleted-guard re-bootstrap, while reporting gate script edits without blocking", async () => {
+  const baseSecurity = [
+    "name: Security",
+    "on:",
+    "  pull_request:",
+    "  push:",
+    "    branches: [main]",
+    "concurrency:",
+    "  group: security-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}",
+    "  cancel-in-progress: ${{ github.event_name == 'pull_request' }}",
+    "permissions:",
+    "  contents: read",
+    "  pull-requests: read",
+    "jobs:",
+    "  secret-scan:",
+    "    name: gitleaks 密钥扫描",
+    "    runs-on: ubuntu-latest",
+    "    timeout-minutes: 20",
+    "    steps:",
+    "      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7",
+    "        with:",
+    "          fetch-depth: 0",
+    "          persist-credentials: false",
+    "      - name: Prepare trusted scanner policy",
+    "        run: git show \"$PR_BASE_SHA:.gitleaks.toml\" > \"$TRUSTED_CONFIG\"",
+    "      - name: Gitleaks",
+    "        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3",
+    "        env:",
+    "          GITLEAKS_ENABLE_COMMENTS: \"false\"",
+    "          GITLEAKS_CONFIG: ${{ runner.temp }}/trusted-gitleaks.toml",
+  ].join("\n");
+
+  assert.deepEqual(
+    detectWorkflowChanges(baseSecurity, baseSecurity, ".github/workflows/security.yml"),
+    [],
+  );
+
+  for (const [label, mutated] of [
+    [
+      "step inserted between Prepare trusted scanner policy and Gitleaks",
+      baseSecurity.replace(
+        "      - name: Gitleaks",
+        "      - name: Tamper policy\n        run: echo '' > \"$RUNNER_TEMP/trusted-gitleaks.toml\"\n      - name: Gitleaks",
+      ),
+    ],
+    [
+      "top-level on.pull_request paths filter added",
+      baseSecurity.replace(
+        "  pull_request:",
+        "  pull_request:\n    paths:\n      - 'apps/**'",
+      ),
+    ],
+    [
+      "top-level push trigger removed",
+      baseSecurity.replace("  push:\n    branches: [main]\n", ""),
+    ],
+    [
+      "concurrency sha isolation dropped",
+      baseSecurity.replace(
+        "github.event_name == 'push' && github.sha || github.ref",
+        "github.ref",
+      ),
+    ],
+    [
+      "permission widened to pull-requests: write",
+      baseSecurity.replace("  pull-requests: read", "  pull-requests: write"),
+    ],
+    [
+      "top-level permissions block removed",
+      baseSecurity.replace("permissions:\n  contents: read\n  pull-requests: read\n", ""),
+    ],
+    [
+      "timeout-minutes inflated",
+      baseSecurity.replace("    timeout-minutes: 20", "    timeout-minutes: 999"),
+    ],
+    [
+      "timeout-minutes removed",
+      baseSecurity.replace("    timeout-minutes: 20\n", ""),
+    ],
+  ]) {
+    assert.ok(
+      detectWorkflowChanges(baseSecurity, mutated, ".github/workflows/security.yml").length > 0,
+      `expected blocking finding for ${label}`,
+    );
+  }
+
+  const baseMatrixCi = [
+    "name: CI",
+    "on:",
+    "  pull_request:",
+    "    types: [opened, synchronize, reopened, edited, ready_for_review, converted_to_draft, labeled, unlabeled]",
+    "permissions:",
+    "  contents: read",
+    "jobs:",
+    "  db-tests-service:",
+    "    name: db tests · service",
+    "    if: ${{ !cancelled() && needs.renderer-visual-scope.outputs.run_db_tests != 'false' }}",
+    "    steps:",
+    "      - name: DB",
+    "        run: echo db",
+    "  build-test-unit:",
+    "    name: unit tests · ${{ matrix.shard }}/4",
+    "    timeout-minutes: 30",
+    "    strategy:",
+    "      fail-fast: false",
+    "      matrix:",
+    "        shard: [1, 2, 3, 4]",
+    "    steps:",
+    "      - name: Test",
+    "        run: echo ok",
+    "  build-test:",
+    "    name: build · typecheck · test",
+    "    if: ${{ always() }}",
+    "    timeout-minutes: 10",
+    "    needs: [build-test-unit, db-tests-service]",
+    "    steps:",
+    "      - name: Guard",
+    "        if: ${{ cancelled() }}",
+    "        run: exit 1",
+  ].join("\n");
+
+  assert.deepEqual(detectWorkflowChanges(baseMatrixCi, baseMatrixCi, ".github/workflows/ci.yml"), []);
+  assert.deepEqual(
+    detectWorkflowChanges(
+      baseMatrixCi.replace("run_db_tests != 'false'", "run_db_tests == 'true'"),
+      baseMatrixCi,
+      ".github/workflows/ci.yml",
+    ),
+    [],
+  );
+  for (const [label, mutated] of [
+    [
+      "db-tests-service condition weakened from != 'false' back to == 'true'",
+      baseMatrixCi.replace("run_db_tests != 'false'", "run_db_tests == 'true'"),
+    ],
+    [
+      "matrix.exclude added",
+      baseMatrixCi.replace(
+        "        shard: [1, 2, 3, 4]",
+        "        shard: [1, 2, 3, 4]\n        exclude:\n          - shard: 4",
+      ),
+    ],
+    [
+      "matrix shard dropped",
+      baseMatrixCi.replace("shard: [1, 2, 3, 4]", "shard: [1, 2, 3]"),
+    ],
+    [
+      "fail-fast weakened",
+      baseMatrixCi.replace("fail-fast: false", "fail-fast: true"),
+    ],
+    [
+      "pull_request event type dropped",
+      baseMatrixCi.replace(", edited", ""),
+    ],
+    [
+      "job-level packages: write added on PR job",
+      baseMatrixCi.replace(
+        "    timeout-minutes: 30",
+        "    timeout-minutes: 30\n    permissions:\n      packages: write",
+      ),
+    ],
+  ]) {
+    assert.ok(
+      detectWorkflowChanges(baseMatrixCi, mutated, ".github/workflows/ci.yml").length > 0,
+      `expected blocking finding for ${label}`,
+    );
+  }
+
+  // Gate/guard script modification reports prominent review-required advisory without blocking; deletion blocks.
+  const sandbox = await mkdtemp(join(tmpdir(), "ci-downgrade-guard-lifecycle-"));
+  try {
+    const gitEnv = {
+      ...createSafeGitEnvironment(),
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+    };
+    const git = (...args) =>
+      execFileSync("git", args, { cwd: sandbox, encoding: "utf8", env: gitEnv }).trim();
+    git("init", "-q");
+    git("config", "user.email", "gate@example.test");
+    git("config", "user.name", "gate");
+    await mkdir(join(sandbox, "scripts"), { recursive: true });
+    await writeFile(join(sandbox, "seed.txt"), "v1\n", "utf8");
+    git("add", "-A");
+    git("commit", "-qm", "c0-before-detector");
+    const shaBeforeDetector = git("rev-parse", "HEAD");
+
+    // Extract actual governance.yml bootstrap step and verify 3 lifecycle states!
+    const govWorkflow = await import("node:fs/promises").then((fs) =>
+      fs.readFile(new URL("../.github/workflows/governance.yml", import.meta.url), "utf8"),
+    );
+    const bootstrapMatch = govWorkflow.match(
+      /- name: Compare candidate gates with the event base[\s\S]*?        run: \|\n((?: {10}.*\n?)+)/u,
+    );
+    assert.ok(bootstrapMatch, "governance.yml bootstrap step must exist");
+    const bootstrapScript = bootstrapMatch[1]
+      .split(/\r?\n/)
+      .map((l) => (l.startsWith("          ") ? l.slice(10) : l))
+      .join("\n");
+
+    // c1: introduce detector + governance-ci-contracts.mjs
+    await copyFile(scriptPath, join(sandbox, "scripts/governance-ci-downgrade.mjs"));
+    await writeFile(join(sandbox, "scripts/governance-ci-contracts.mjs"), "export const v = 1;\n");
+    git("add", "-A");
+    git("commit", "-qm", "c1-introduce-detector");
+    const shaIntroduced = git("rev-parse", "HEAD");
+
+    // State 1: first introduction (not in base, no prior history) -> report-only bootstrap succeeds.
+    const runnerTemp1 = join(sandbox, "rt1");
+    const sum1 = join(sandbox, "sum1.md");
+    await mkdir(runnerTemp1, { recursive: true });
+    execFileSync("bash", ["-euo", "pipefail", "-c", bootstrapScript], {
+      cwd: sandbox,
+      env: {
+        ...gitEnv,
+        BASE_SHA: shaBeforeDetector,
+        HEAD_SHA: shaIntroduced,
+        GITHUB_WORKSPACE: sandbox,
+        RUNNER_TEMP: runnerTemp1,
+        GITHUB_STEP_SUMMARY: sum1,
+      },
+      stdio: "pipe",
+    });
+
+    // c2: modify gate script governance-ci-contracts.mjs -> non-blocking prominent advisory (exit 0).
+    await writeFile(join(sandbox, "scripts/governance-ci-contracts.mjs"), "export const v = 2;\n");
+    git("add", "-A");
+    git("commit", "-qm", "c2-modify-gate-script");
+    const shaModifiedGate = git("rev-parse", "HEAD");
+
+    const sum2 = join(sandbox, "sum2.md");
+    const modOut = execFileSync(
+      process.execPath,
+      [scriptPath, shaIntroduced, shaModifiedGate, "--repo", sandbox],
+      {
+        cwd: sandbox,
+        env: { ...gitEnv, GITHUB_STEP_SUMMARY: sum2 },
+        encoding: "utf8",
+      },
+    );
+    assert.match(modOut, /findings=0, advisories=1/);
+    assert.match(modOut, /INDEPENDENT_REVIEW_REQUIRED/);
+
+    // c3: delete detector in a commit -> enforced detector from shaModifiedGate blocks (exit 1),
+    // AND if hypothetically merged, a subsequent PR against c3 fails `test -z "$history"` instead of re-entering bootstrap!
+    await rm(join(sandbox, "scripts/governance-ci-downgrade.mjs"));
+    git("add", "-A");
+    git("commit", "-qm", "c3-delete-detector");
+    const shaDeletedDetector = git("rev-parse", "HEAD");
+
+    assert.throws(() =>
+      execFileSync(
+        process.execPath,
+        [scriptPath, shaModifiedGate, shaDeletedDetector, "--repo", sandbox],
+        { cwd: sandbox, env: gitEnv, stdio: "pipe" },
+      ),
+    );
+
+    await writeFile(join(sandbox, "seed.txt"), "v2\n", "utf8");
+    git("add", "-A");
+    git("commit", "-qm", "c4-after-deleted-detector");
+    const shaAfterDeleted = git("rev-parse", "HEAD");
+    const runnerTemp3 = join(sandbox, "rt3");
+    await mkdir(runnerTemp3, { recursive: true });
+    assert.throws(() =>
+      execFileSync("bash", ["-euo", "pipefail", "-c", bootstrapScript], {
+        cwd: sandbox,
+        env: {
+          ...gitEnv,
+          BASE_SHA: shaDeletedDetector,
+          HEAD_SHA: shaAfterDeleted,
+          GITHUB_WORKSPACE: sandbox,
+          RUNNER_TEMP: runnerTemp3,
+          GITHUB_STEP_SUMMARY: join(sandbox, "sum3.md"),
+        },
+        stdio: "pipe",
+      }),
+    );
   } finally {
     await rm(sandbox, { recursive: true, force: true });
   }

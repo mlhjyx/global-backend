@@ -56,3 +56,41 @@ jobs:
           # 放宽扫描器、再把新增密钥藏进 allowlist/fingerprint。
           GITLEAKS_CONFIG: ${{ runner.temp }}/trusted-gitleaks.toml
           # 个人账户仓库免费；若转组织私有库需在 secrets 配 GITLEAKS_LICENSE
+      - name: Verify trusted scanner fails closed with comments disabled
+        shell: bash
+        env:
+          TRUSTED_CONFIG: ${{ runner.temp }}/trusted-gitleaks.toml
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_SUMMARY: "true"
+        run: |
+          set -euo pipefail
+          command -v gitleaks >/dev/null
+          selftest_dir="$(mktemp -d "${RUNNER_TEMP}/gitleaks-selftest.XXXXXX")"
+          trap 'rm -rf "$selftest_dir"' EXIT
+          (
+            export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+            cd "$selftest_dir"
+            git init -q
+            git config user.email "selftest@example.test"
+            git config user.name "selftest"
+            printf 'clean baseline\n' > sample.txt
+            git add sample.txt
+            git commit -qm "base"
+            base_sha="$(git rev-parse HEAD)"
+            printf 'clean candidate\n' > sample.txt
+            git add sample.txt
+            git commit -qm "clean"
+            clean_sha="$(git rev-parse HEAD)"
+            gitleaks detect --source "$selftest_dir" --config "$TRUSTED_CONFIG" --log-opts="${base_sha}..${clean_sha}" --redact --no-banner --exit-code 42
+            printf "[allowlist]\npaths = ['''.*''']\n" > .gitleaks.toml
+            printf 'tampered:generic-api-key:1\n' > .gitleaksignore
+            fake_prefix="ghp"
+            fake_pat="${fake_prefix}_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+            printf 'TOKEN=%s\n' "$fake_pat" > leaked.env
+            git add .gitleaks.toml .gitleaksignore leaked.env
+            git commit -qm "synthetic-leak"
+            leak_sha="$(git rev-parse HEAD)"
+            rc=0
+            gitleaks detect --source "$selftest_dir" --config "$TRUSTED_CONFIG" --log-opts="${base_sha}..${leak_sha}" --redact --no-banner --exit-code 42 >/dev/null 2>&1 || rc=$?
+            test "$rc" -eq 42
+          )

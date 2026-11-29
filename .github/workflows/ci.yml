@@ -19,7 +19,7 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, edited, ready_for_review, converted_to_draft, labeled, unlabeled]
   push:
     branches: [main]
   schedule:
@@ -59,15 +59,20 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
+          PR_ACTION: ${{ github.event.action }}
+          BASE_CHANGED: ${{ github.event.changes.base != null && 'true' || 'false' }}
+          BASE_SHA_FROM: ${{ github.event.changes.base.sha.from }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
 
           # Scheduled/manual runs are the periodic full baseline. If a usable
-          # diff base is unavailable, execute rather than silently skipping.
+          # diff base is unavailable (including malformed prior base on PR base
+          # edits), execute rather than silently skipping.
           if [[ "$EVENT_NAME" == "schedule" || "$EVENT_NAME" == "workflow_dispatch" ]] ||
             [[ -z "$BASE_SHA" || "$BASE_SHA" == "0000000000000000000000000000000000000000" ]] ||
+            [[ "${PR_ACTION:-}" == "edited" && "${BASE_CHANGED:-false}" == "true" && ( -z "${BASE_SHA_FROM:-}" || ! "${BASE_SHA_FROM}" =~ ^[0-9a-f]{40}$ || "${BASE_SHA_FROM}" == "0000000000000000000000000000000000000000" ) ]] ||
             ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
             echo "run_visual=true" >> "$GITHUB_OUTPUT"
             echo "run_temporal_go=true" >> "$GITHUB_OUTPUT"
@@ -86,59 +91,76 @@ jobs:
             echo "run_code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          if [[ "${PR_ACTION:-}" == "edited" && "${BASE_CHANGED:-false}" == "true" ]] ||
+            ! git merge-base --is-ancestor "${BASE_SHA}" "${HEAD_SHA}" 2>/dev/null; then
+            git diff --no-renames --name-only -z "${BASE_SHA}" "${HEAD_SHA}" >> "$scope_paths"
+          fi
 
           run_visual=false
           run_temporal_go=false
           run_oci=false
           run_db_tests=false
           run_code=false
+          if ! git diff --quiet "${BASE_SHA}" "${HEAD_SHA}" -- .github/workflows/ci.yml .github/required-contexts.json; then
+            run_visual=true
+            run_temporal_go=true
+            run_oci=true
+            run_db_tests=true
+            run_code=true
+          fi
           while IFS= read -r -d '' path; do
+            [[ -z "$path" ]] && continue
             case "$path" in
-              apps/site-renderer/* | \
+              .github/workflows/ci.yml | .github/required-contexts.json)
+                run_visual=true
+                run_temporal_go=true
+                run_oci=true
+                run_db_tests=true
+                run_code=true
+                ;;
+              docs/* | README.md | AGENTS.md | CLAUDE.md | CONTRIBUTING.md | \
+              .claude/* | .agents/* | .codex/* | .superpowers/*)
+                ;;
+              .github/* | .gitleaks.toml | .gitleaksignore)
+                run_code=true
+                ;;
+              apps/site-renderer/* | apps/site-renderer-visual-harness/*)
+                run_visual=true
+                run_oci=true
+                run_code=true
+                ;;
               packages/contracts/src/index.ts | \
               packages/contracts/package.json | \
               packages/contracts/tsconfig*.json | \
               packages/contracts/src/site-builder/* | \
               tsconfig.base.json | \
-              package.json | pnpm-lock.yaml | pnpm-workspace.yaml | \
-              .github/workflows/ci.yml)
+              package.json | pnpm-lock.yaml | pnpm-workspace.yaml)
                 run_visual=true
-                ;;
-            esac
-            # The Go step bind-mounts only infra/temporal-platform/server.
-            case "$path" in
-              infra/temporal-platform/server/* | \
-              .github/workflows/ci.yml)
-                run_temporal_go=true
-                ;;
-            esac
-            # Exclusion list, not inclusion: any path not named here rebuilds
-            # the image, so a new directory can never silently skip it.
-            case "$path" in
-              .github/workflows/ci.yml)
                 run_oci=true
-                ;;
-              docs/* | .github/* | .claude/* | .agents/* | .codex/* | .superpowers/* | \
-              README.md | AGENTS.md | CLAUDE.md | CONTRIBUTING.md)
-                ;;
-              *)
-                run_oci=true
-                ;;
-            esac
-            # DB 测试只随其真实输入改动运行（db schema/迁移、API 源码、合同、脚本与锁文件）。
-            case "$path" in
-              .github/workflows/ci.yml | infra/postgres/* | packages/db/* | apps/api/* | packages/contracts/* | \
-              scripts/* | package.json | pnpm-lock.yaml | pnpm-workspace.yaml)
                 run_db_tests=true
+                run_code=true
                 ;;
-            esac
-            # 文档快通道：只有「所有改动都是文档/元数据」才跳过代码门。CI 配置（.github/）
-            # 与脚本永远算代码，避免改 CI 把自己藏起来；逐条 AND 的语义由 run_code 起始 false 实现。
-            case "$path" in
-              docs/* | README.md | AGENTS.md | CLAUDE.md | CONTRIBUTING.md | \
-              .claude/* | .agents/* | .codex/* | .superpowers/*)
+              infra/temporal-platform/server/*)
+                run_temporal_go=true
+                run_oci=true
+                run_code=true
+                ;;
+              infra/postgres/* | packages/db/* | apps/api/* | packages/contracts/* | \
+              scripts/* | apps/site-builder-eval-runner/* | evals/* | \
+              packages/code-intelligence/* | packages/test-support/* | \
+              infra/* | Dockerfile | .dockerignore | docker-compose.yml | \
+              runtime-entrypoint.mjs | eslint.config.mjs | nx.json | \
+              .editorconfig | .env.example | .gitignore)
+                run_oci=true
+                run_db_tests=true
+                run_code=true
                 ;;
               *)
+                # Unregistered paths conservatively trigger the full verification matrix.
+                run_visual=true
+                run_temporal_go=true
+                run_oci=true
+                run_db_tests=true
                 run_code=true
                 ;;
             esac
@@ -216,7 +238,7 @@ jobs:
           # runtime-base (Debian packages, chromium) and build layers without
           # touching the Debian archive. Fork PRs receive read-only tokens, so
           # they skip the cache entirely.
-          CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:runtime-image"
+          CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:runtime-image-main"
           docker buildx create --name ci-oci --driver docker-container --use >/dev/null
           cache_args=()
           if [[ "${GITHUB_EVENT_NAME}" != "pull_request" || "${PR_IS_FORK}" == "false" ]]; then
@@ -1282,7 +1304,7 @@ jobs:
         run: |
           set -euo pipefail
           docker pull pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
-          CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:manufacturer-minio"
+          CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:manufacturer-minio-main"
           if [[ "${GITHUB_EVENT_NAME}" != "pull_request" || "${PR_IS_FORK}" == "false" ]]; then
             docker buildx create --name ci-minio --driver docker-container --use >/dev/null
             echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null
@@ -1393,6 +1415,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           DB_SCOPE: ${{ needs.renderer-visual-scope.outputs.run_db_tests }}
+          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
@@ -1403,7 +1426,7 @@ jobs:
               prior=$(gh api "repos/$GITHUB_REPOSITORY/commits?sha=$BASE_SHA&path=$path&per_page=1" | jq 'length')
               test "$prior" -eq 0
               gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/$path?ref=$GITHUB_SHA" > history.mjs
-              echo "2be664e3ff6aa272a617e0c54ed3f621419d654cb47966e24ca93e5d9e3ea238  history.mjs" | sha256sum -c -
+              echo "51afa314cb4f9352eab7314a3e25f3f683f938c4bbae6936a7418d38b95df830  history.mjs" | sha256sum -c -
             fi
           else
             gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/$path?ref=$GITHUB_SHA" > history.mjs
@@ -1505,32 +1528,128 @@ jobs:
           jq -e '.openapi and .paths' base-openapi.json >/dev/null
 
       - name: Record breaking change approval
-        if: github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'breaking-change-approved')
+        id: breaking_waiver
+        if: (github.event_name == 'pull_request' || github.event_name == 'push') && needs.renderer-visual-scope.outputs.run_code != 'false'
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          HAS_PR_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'breaking-change-approved') && 'true' || 'false' }}
           PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" | jq -e --arg head "$HEAD_SHA" '.head.sha == $head and any(.labels[]; .name == "breaking-change-approved")' >/dev/null
-          approver=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR/timeline?per_page=100" | jq -er '[.[][] | select(.label.name == "breaking-change-approved" and (.event == "labeled" or .event == "unlabeled"))] | last | select(.event == "labeled") | .actor.login')
-          echo "breaking-change-approved by @$approver for $HEAD_SHA against $BASE_SHA" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            if [[ "$HAS_PR_LABEL" != "true" ]]; then
+              echo "waived=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if ! pr_json=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR") ||
+              ! jq -e --arg head "$HEAD_SHA" '.head.sha == $head and any(.labels[]; .name == "breaking-change-approved")' <<< "$pr_json" >/dev/null; then
+              echo "::error::breaking-change-approved verification failed for PR #$PR at $HEAD_SHA"
+              exit 1
+            fi
+            if ! timeline_json=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR/timeline?per_page=100") ||
+              ! approver=$(jq -er '[.[][] | select(.label.name == "breaking-change-approved" and (.event == "labeled" or .event == "unlabeled"))] | last | select(.event == "labeled") | .actor.login' <<< "$timeline_json"); then
+              echo "::error::breaking-change-approved timeline verification failed for PR #$PR"
+              exit 1
+            fi
+            {
+              echo "waived=true"
+              echo "approver=$approver"
+              echo "source_pr=$PR"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! pulls_json=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/pulls"); then
+            echo "::error::Failed to query merged PRs for push commit $HEAD_SHA from GitHub API; refusing to guess breaking-change waiver"
+            exit 1
+          fi
+          matched_count=$(jq -er --arg sha "$HEAD_SHA" '[.[] | select(.merge_commit_sha == $sha and .merged_at != null)] | length' <<< "$pulls_json") || {
+            echo "::error::Malformed commits/$HEAD_SHA/pulls response from GitHub API"
+            exit 1
+          }
+          if [[ "$matched_count" -eq 0 ]]; then
+            echo "waived=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$matched_count" -gt 1 ]]; then
+            echo "::error::Ambiguous merged PR association ($matched_count PRs) for push commit $HEAD_SHA"
+            exit 1
+          fi
+          has_merged_label=$(jq -r --arg sha "$HEAD_SHA" '[.[] | select(.merge_commit_sha == $sha and .merged_at != null)][0] | any(.labels[]; .name == "breaking-change-approved")' <<< "$pulls_json")
+          merged_pr=$(jq -r --arg sha "$HEAD_SHA" '[.[] | select(.merge_commit_sha == $sha and .merged_at != null)][0].number' <<< "$pulls_json")
+          merged_at=$(jq -r --arg sha "$HEAD_SHA" '[.[] | select(.merge_commit_sha == $sha and .merged_at != null)][0].merged_at' <<< "$pulls_json")
+          if [[ "$has_merged_label" != "true" ]]; then
+            {
+              echo "waived=false"
+              echo "source_pr=$merged_pr"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! timeline_json=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$merged_pr/timeline?per_page=100") ||
+            ! approver=$(jq -er --arg merged_at "$merged_at" '[.[][] | select(.label.name == "breaking-change-approved" and (.event == "labeled" or .event == "unlabeled"))] | last | select(.event == "labeled" and (.created_at | fromdateiso8601) <= ($merged_at | fromdateiso8601)) | .actor.login' <<< "$timeline_json"); then
+            echo "::error::Merged PR #$merged_pr breaking-change-approved timeline missing or applied after merged_at ($merged_at)"
+            exit 1
+          fi
+          {
+            echo "waived=true"
+            echo "approver=$approver"
+            echo "source_pr=$merged_pr"
+          } >> "$GITHUB_OUTPUT"
 
       - name: oasdiff breaking（事件基线）
+        id: oasdiff_breaking
         if: >-
           (github.event_name == 'pull_request' || github.event_name == 'push') &&
-          needs.renderer-visual-scope.outputs.run_code != 'false' &&
-          !contains(github.event.pull_request.labels.*.name, 'breaking-change-approved')
+          needs.renderer-visual-scope.outputs.run_code != 'false'
         uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
         env:
           OASDIFF_INTERNAL: "1"
         with:
           base: base-openapi.json
           revision: packages/contracts/openapi/openapi.json
-          fail-on: ERR
+          fail-on: ${{ steps.breaking_waiver.outputs.waived == 'true' && '' || 'ERR' }}
+          output-to-file: oasdiff-breaking-report.txt
           # 私有契约不外发：v0.1.6 默认 review:true 会把 spec 上传 oasdiff.com 并发 PR 评论
           review: "false"
+
+      - name: Publish breaking comparison report
+        if: ${{ !cancelled() && (success() || failure()) && steps.oasdiff_breaking.outcome != 'skipped' }}
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          OASDIFF_OUTCOME: ${{ steps.oasdiff_breaking.outcome }}
+          WAIVED: ${{ steps.breaking_waiver.outputs.waived }}
+          APPROVER: ${{ steps.breaking_waiver.outputs.approver }}
+          SOURCE_PR: ${{ steps.breaking_waiver.outputs.source_pr }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" && "$OASDIFF_OUTCOME" == "failure" && "$WAIVED" != "true" ]]; then
+            echo "::error::Breaking OpenAPI change on push $HEAD_SHA has no pre-merge breaking-change-approved waiver (resolved PR=${SOURCE_PR:-none}); failing closed"
+          fi
+          test -s oasdiff-breaking-report.txt
+          {
+            echo "### OpenAPI Breaking Comparison"
+            echo "- base: \`$BASE_SHA\`"
+            echo "- head: \`$HEAD_SHA\`"
+            if [[ "$WAIVED" == "true" ]]; then
+              echo "- mode: \`breaking-change-approved\` waived ERR exit (PR #${SOURCE_PR} by @$APPROVER)"
+            else
+              echo "- mode: enforced (\`fail-on: ERR\`)"
+            fi
+            echo ""
+            echo '```text'
+            cat oasdiff-breaking-report.txt
+            echo '```'
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat oasdiff-breaking-report.txt
+          rm -f base-openapi.json oasdiff-breaking-report.txt
 
   db-tests-service:
     name: db tests · service Postgres
@@ -1683,7 +1802,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:runtime-image"
+          CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:runtime-image-main"
           docker buildx create --name main-oci-cache --driver docker-container --use >/dev/null
           trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
           echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null
@@ -1703,7 +1822,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:manufacturer-minio"
+          CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:manufacturer-minio-main"
           empty_ctx="$(mktemp -d)"
           trap 'rm -rf "$empty_ctx"; docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
           docker buildx create --name main-minio-cache --driver docker-container --use >/dev/null

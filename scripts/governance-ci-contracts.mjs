@@ -46,6 +46,7 @@ function workflowJobs(text) {
   let current = null;
   let collectingNeeds = false;
   let inSteps = false;
+  let inStrategy = false;
   for (let index = jobsIndex + 1; index < lines.length; index += 1) {
     const line = lines[index];
     if (line && !/^\s/.test(line)) break;
@@ -57,11 +58,13 @@ function workflowJobs(text) {
         condition: null,
         continueOnError: null,
         stepContinueOnError: null,
+        hasMatrixExclude: false,
         needs: [],
       };
       jobs.set(current.id, current);
       collectingNeeds = false;
       inSteps = false;
+      inStrategy = false;
       continue;
     }
     if (!current) continue;
@@ -70,12 +73,19 @@ function workflowJobs(text) {
       const [, key, value] = propertyMatch;
       collectingNeeds = key === "needs" && !value;
       inSteps = key === "steps";
+      inStrategy = key === "strategy";
       if (key === "name") current.name = yamlScalar(value);
       if (key === "if") current.condition = yamlScalar(value) || "<multiline>";
       if (key === "continue-on-error") {
         current.continueOnError = yamlScalar(value) || "<multiline>";
       }
       if (key === "needs" && value) current.needs = yamlJobNeeds(value);
+      continue;
+    }
+    if (inStrategy) {
+      if (/^ {8}exclude:/.test(line)) {
+        current.hasMatrixExclude = true;
+      }
       continue;
     }
     if (inSteps) {
@@ -334,6 +344,14 @@ function validateJobNeeds(
         issue(
           "REQUIRED_CONTEXT_INTERNAL_NEED_CONTINUE_ON_ERROR",
           `${implementation.workflow} internal dependency ${dependencyId} of ${job.id} must not set continue-on-error`,
+        ),
+      );
+    }
+    if (dependency.hasMatrixExclude) {
+      issues.push(
+        issue(
+          "REQUIRED_CONTEXT_INTERNAL_NEED_MATRIX_EXCLUDE",
+          `${implementation.workflow} internal dependency ${dependencyId} of ${job.id} must not set strategy.matrix.exclude`,
         ),
       );
     }
