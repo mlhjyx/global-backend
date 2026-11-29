@@ -1,7 +1,7 @@
 # G5 决策方案：租户侧线索/公司详情与禁联名单口径
 
-> 生命周期：`APPROVED`
-> 生命周期依据：产品负责人 2026-10-31 拍板按推荐组合执行（D1-A：LeadPackage 即租户详情合同；D2-B：租户 admin 可管理本 workspace 禁联名单，PRD 口径例外成立）。
+> 生命周期：`CLOSED`
+> 生命周期依据：产品负责人 2026-10-31 拍板按推荐组合执行（D1-A：LeadPackage 即租户详情合同；D2-B：租户 admin 可管理本 workspace 禁联名单，PRD 口径例外成立）。2026-11-29 回读：本期范围由引擎 #705 与 gain-saas #22 落地，LeadPackage 保留为租户详情合同。之后 gain-saas #26 按联系人功能恢复独立管理员公司详情入口。
 
 事实基线：`origin/main@1ce1b7ba`，xin 运行镜像 `348fa0cb`（2026-10-30 切换），2026-10-30T19:45Z 只读核对代码、运行 env 与 gain-saas BFF。代码位置相对 `apps/api/src/`。
 

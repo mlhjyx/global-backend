@@ -60,7 +60,7 @@
 | 运行和维护开发环境 | [后端运行文档](backend/compose-project-migration.md) | Compose 迁移、Worktree、CI 及现役后端专题 |
 | 用自然语言需求与 AI 代理协作开发 | [AI 辅助开发协作入口](ai-development/README.md) | 运行模式、需求验收、升级规则与记忆/检索边界。日常分工与专项授权见 [AGENTS.md §5](../AGENTS.md) |
 | 核验文档一致性 | [文档自动校验](governance/docs-verification.md) | 运行 `pnpm docs:verify`，涉及跨仓入口时可按需运行只读漂移检查 |
-| 改获客主链（发现 / 评分 / 联系人） | [AGENTS.md](../AGENTS.md) → [当前状态](status/current.md) → [模块技术方案](modules/discovery-qualification/technical.md) | 先读 no-go 与不变量；入口、文件与测试锚点见[代码地图](governance/code-map.md) |
+| 改获客主链（发现 / 评分 / 联系人） | [AGENTS.md](../AGENTS.md) → [当前架构](architecture/current.md) → [当前状态](status/current.md) → [待验证台账](status/pending-verification.md) | 先读 no-go 与不变量；入口、文件与测试锚点见[代码地图](governance/code-map.md)。[模块技术初稿](modules/discovery-qualification/technical.md)供历史参考 |
 | 做验收、交付或回填 | [当前状态](status/current.md) → [待验证台账](status/pending-verification.md) → [证据索引](evidence/README.md) | 四态、RuntimeEvidence 与 Release Bundle 口径，不把「跑通」当「验收」 |
 | 查「为什么这样决定」 | [ADR registry](adr/registry.md) → [冲突与开放决策登记](governance/conflict-register.md) | 决策与冲突分开，不按更新时间判断 |
 | 平台调度或 Temporal 迁移 | [平台授权模式](runbooks/platform-authority-internal-db-and-slimming.md) · [客户 Temporal](backend/postgres-temporal-customer-migration.md) | 切换前核对运行模式、队列与回退材料 |

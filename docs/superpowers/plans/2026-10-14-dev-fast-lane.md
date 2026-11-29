@@ -1,7 +1,7 @@
 # 开发快速通道（dev fast lane）落地设计
 
-> 生命周期：`APPROVED`
-> 生命周期依据：用户 2026-10-14 委托 dev-fast-lane 工作流实施；代码与文档按 DEC-AIDEV-004 自审自合，镜像发布、在 xin 打开开关是另外的逐次授权事项。第 5 节三个取舍待 owner 在 PR 上确认。
+> 生命周期：`CLOSED`
+> 生命周期依据：用户 2026-10-14 委托 dev-fast-lane 工作流实施；代码与文档按 DEC-AIDEV-004 自审自合，镜像发布、在 xin 打开开关是另外的逐次授权事项。第 5 节三个取舍待 owner 在 PR 上确认。2026-11-29 回读：#656 已合入开发专用 Worker、隔离队列路由、trust allowance 和定向测试，操作约束已承接到[快速通道手册](../../backend/dev-fast-lane.md)。
 
 事实基线：`origin/main@ee340795`。运维步骤见 [开发快速通道](../../backend/dev-fast-lane.md)。
 

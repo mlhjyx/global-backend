@@ -6,6 +6,20 @@
 > 最后核验：2026-11-28（核对事件快照版本、评分版本与隐私分级。运行开关和制品读数见当前状态）。
 > 2026-07-10 v2（合流定稿）。上游：[../product-scope.md](../product-scope.md)（边界与决策）、[../adr/registry.md](../adr/registry.md)（决策注册表）。缺口的整改排期见 [../status/release-plan.md](../status/release-plan.md)。
 >
+## 目录
+
+- [1. 顶层运行架构](#1-顶层运行架构) · [运行模式与开关](#运行模式与开关)
+- [1A. Site Builder as-built 与演进门](#1a-site-builder-as-built-与演进门)
+- [1B. 开发认知层（非产品运行时）](#1b-开发认知层非产品运行时)
+- [2. Bounded Contexts（9 个）](#2-bounded-contexts9-个)
+- [3. 数据平面与最小权限](#3-数据平面与最小权限)
+- [4. 数据流（两条）](#4-数据流两条)
+- [5. 状态机（收敛版）](#5-状态机收敛版)
+- [6. 事件目录与 LeadQualifiedPackage](#6-事件目录与-leadqualifiedpackage)
+- [7. API ownership](#7-api-ownership)
+- [8. as-built 缺口登记（已核验，8 项）](#8-as-built-缺口登记已核验8-项)
+- [9. 架构不变量（红线）](#9-架构不变量红线)
+
 > **as-built 与运行身份边界**：本文描述源码结构和目标收敛，不复制当前提交、工作区状态、审查数量、端口或运行证据计数；这些时间绑定事实只见[当前状态](../status/current.md)。历史观察保留在 changelog/evidence。Program C 的 Opportunity 主聚合与服务端消费边界不由既有 browser ACK 或 Conversation shell 替代；任何源码合入都不能自动证明 runtime adoption。
 > **结构**：本文 §1–§8 主体描述**获客后端**（C 核心）as-built 架构；独立站建设子系统（Site Builder）的 as-built 快照见 §1A，细节与承重决策见 [../site-builder/02-architecture.md](../site-builder/02-architecture.md)、[../site-builder/09-m1-implementation-design.md](../site-builder/09-m1-implementation-design.md) 和 [../adr/registry.md](../adr/registry.md) ADR-013~021。当前产品主线是获客 RL1（见[当前状态](../status/current.md)），Site Builder 线未推进（PRD4-D1 未拍板）。旧 Word、v3.1/v3.2 和研究稿不是 as-built 权威。
 > **获客解冻与当前门**：用户已解除获客侧新增开发冻结，Site Builder M1 已完成阶段收口。这只移除旧冻结，不改变本文记录的 as-built 能力、产品边界、provider 默认状态或历史验证新鲜度，也不自动授权某项实现；获客首项仍须按当前代码与服务、owner、合规、成本和验收证据另做当前性审计。
