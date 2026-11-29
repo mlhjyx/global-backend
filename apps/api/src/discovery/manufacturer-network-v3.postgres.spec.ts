@@ -34,7 +34,7 @@ async function fixture(matches: boolean) {
   const prisma = new PrismaService();
   const provider = await owner.dataProvider.findUnique({ where: { key: 'manufacturer_network' } });
   const workspaceId = randomUUID();
-  const domain = `manufacturer-${randomUUID().slice(0, 8)}.example`;
+  const domain = `manufacturer-site${randomUUID().slice(0, 8)}.example`;
   const sourceUrl = `https://${domain}/en/locations/europe/de/acme`;
   try {
     await owner.workspace.create({ data: { id: workspaceId, name: 'Manufacturer v3 fixture' } });
