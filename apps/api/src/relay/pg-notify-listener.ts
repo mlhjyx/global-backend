@@ -178,7 +178,7 @@ export class PgNotifyListener {
           rawSocket.destroy(new Error('PG_NOTIFY_TLS_REFUSED'));
         }
       });
-      rawSocket.once('error', (err) => {
+      rawSocket.on('error', (err) => {
         this.options.onError?.(err);
       });
       rawSocket.once('close', () => {

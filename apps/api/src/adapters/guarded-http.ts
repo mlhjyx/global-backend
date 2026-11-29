@@ -1,5 +1,12 @@
-import { request as httpRequest, type IncomingHttpHeaders, type RequestOptions } from 'node:http';
+import {
+  request as httpRequest,
+  type ClientRequest,
+  type IncomingHttpHeaders,
+  type IncomingMessage,
+  type RequestOptions,
+} from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import type { Socket } from 'node:net';
 import {
   EgressBlockedError,
   resolvePublicHttpUrl,
@@ -164,23 +171,60 @@ function sanitizeRequestHeaders(headers: Record<string, string> | undefined): Re
 const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
   new Promise<PinnedHttpResult>((resolve, reject) => {
     let settled = false;
+    let deadline: ReturnType<typeof setTimeout> | undefined;
+    let deadlineError: Error | undefined;
+    let request: ClientRequest | undefined;
+    let activeResponse: IncomingMessage | undefined;
+    const attachedSockets = new Set<Socket>();
+
+    const teardown = () => {
+      if (activeResponse && !activeResponse.destroyed) {
+        activeResponse.destroy();
+      }
+      if (request && !request.destroyed) {
+        request.destroy();
+      }
+      for (const socket of attachedSockets) {
+        if (!socket.destroyed) {
+          socket.destroy();
+        }
+      }
+    };
+
     const finishReject = (error: Error) => {
       if (settled) return;
       settled = true;
       if (deadline) clearTimeout(deadline);
+      teardown();
       reject(error);
     };
+
     const finishResolve = (value: PinnedHttpResult) => {
       if (settled) return;
       settled = true;
       if (deadline) clearTimeout(deadline);
       resolve(value);
     };
-    let deadlineError: Error | undefined;
-    const finishTransportReject = (error: Error) => {
-      if (error !== deadlineError) PUBLIC_HTTP_TRANSPORT_FAILURES.add(error);
-      finishReject(error);
+
+    const finishTransportReject = (error: unknown) => {
+      if (settled) return;
+      const err = error instanceof Error ? error : new Error(String(error));
+      if (err !== deadlineError) PUBLIC_HTTP_TRANSPORT_FAILURES.add(err);
+      finishReject(err);
     };
+
+    const attachSocket = (socket: Socket) => {
+      if (attachedSockets.has(socket)) return;
+      attachedSockets.add(socket);
+      socket.on('error', (error: unknown) => {
+        if (settled) return;
+        finishTransportReject(error);
+      });
+      if (settled && !socket.destroyed) {
+        socket.destroy();
+      }
+    };
+
     const requestOptions: HappyEyeballsRequestOptions = {
       protocol: target.url.protocol,
       hostname: target.url.hostname,
@@ -197,72 +241,96 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
       lookup: (_hostname, lookupOptions, callback) => {
         // Node 22 的 autoSelectFamily 会以 all=true 请求地址数组；两种 callback 形状都必须
         // 返回同一个已 pin 的地址，不能退回系统解析。
-        if (typeof lookupOptions === 'object' && lookupOptions.all) {
-          const callbackAll = callback as unknown as (
+        // 必须像原生 dns.lookup 一样通过 process.nextTick 异步回调：若同步回调，无 IPv6 路由时
+        // 单族 IPv6 目标会在 tls.connect() 内部同步触发 ENETUNREACH 并先 destroy TLSSocket
+        // （将 _handle 置 null），随后 tls.connect() 调用 setServername() 立即抛 TypeError，
+        // 导致孤儿 TLSSocket 在下一 tick 发出未捕获 'error' 事件击穿进程。
+        const pinnedAddresses = target.addresses.map((entry) => ({ ...entry }));
+        process.nextTick(() => {
+          if (settled || request?.destroyed || options.signal?.aborted) return;
+          if (typeof lookupOptions === 'object' && lookupOptions.all) {
+            const callbackAll = callback as unknown as (
+              error: NodeJS.ErrnoException | null,
+              addresses: { address: string; family: number }[],
+            ) => void;
+            callbackAll(null, pinnedAddresses);
+            return;
+          }
+          const callbackOne = callback as unknown as (
             error: NodeJS.ErrnoException | null,
-            addresses: { address: string; family: number }[],
+            address: string,
+            family: number,
           ) => void;
-          callbackAll(null, target.addresses);
-          return;
-        }
-        const callbackOne = callback as unknown as (
-          error: NodeJS.ErrnoException | null,
-          address: string,
-          family: number,
-        ) => void;
-        callbackOne(null, target.ip, target.family);
+          callbackOne(null, target.ip, target.family);
+        });
       },
     };
-    const request = (target.url.protocol === 'https:' ? httpsRequest : httpRequest)(requestOptions, (response) => {
-      const chunks: Buffer[] = [];
-      let size = 0;
-      const contentLength = Number(response.headers['content-length'] ?? 0);
-      if (Number.isFinite(contentLength) && contentLength > options.maxBytes) {
-        response.destroy();
-        finishReject(new EgressBlockedError('response_too_large'));
-        return;
-      }
-      response.on('data', (chunk: Buffer | string) => {
-        if (settled) return;
-        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        size += buffer.length;
-        if (size > options.maxBytes) {
-          response.destroy();
+
+    try {
+      request = (target.url.protocol === 'https:' ? httpsRequest : httpRequest)(requestOptions, (response) => {
+        activeResponse = response;
+        response.on('error', finishTransportReject);
+        if (settled) {
+          if (!response.destroyed) response.destroy();
+          return;
+        }
+        const chunks: Buffer[] = [];
+        let size = 0;
+        const contentLength = Number(response.headers['content-length'] ?? 0);
+        if (Number.isFinite(contentLength) && contentLength > options.maxBytes) {
           finishReject(new EgressBlockedError('response_too_large'));
           return;
         }
-        if (options.method !== 'HEAD') chunks.push(buffer);
-      });
-      response.once('end', () => {
-        const headers = normalizeHeaders(response.headers);
-        const rawBody = options.method === 'HEAD' ? Buffer.alloc(0) : Buffer.concat(chunks);
-        let body: Buffer;
-        try {
-          body = decompressHttpBody(rawBody, headers['content-encoding'], options.maxBytes);
-        } catch (error) {
-          finishReject(error instanceof Error ? error : new EgressBlockedError('invalid_content_encoding'));
-          return;
-        }
-        finishResolve({
-          status: response.statusCode ?? 0,
-          headers,
-          body,
-          text: decodeHttpTextWithCharset(body, headers['content-type']),
+        response.on('data', (chunk: Buffer | string) => {
+          if (settled) return;
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          size += buffer.length;
+          if (size > options.maxBytes) {
+            finishReject(new EgressBlockedError('response_too_large'));
+            return;
+          }
+          if (options.method !== 'HEAD') chunks.push(buffer);
+        });
+        response.once('end', () => {
+          if (settled) return;
+          const headers = normalizeHeaders(response.headers);
+          const rawBody = options.method === 'HEAD' ? Buffer.alloc(0) : Buffer.concat(chunks);
+          let body: Buffer;
+          try {
+            body = decompressHttpBody(rawBody, headers['content-encoding'], options.maxBytes);
+          } catch (error) {
+            finishReject(error instanceof Error ? error : new EgressBlockedError('invalid_content_encoding'));
+            return;
+          }
+          finishResolve({
+            status: response.statusCode ?? 0,
+            headers,
+            body,
+            text: decodeHttpTextWithCharset(body, headers['content-type']),
+          });
         });
       });
-      response.once('error', finishTransportReject);
-    });
-    // request.setTimeout 只是 socket 空闲超时；慢速端可定期吐 1 字节无限续命。
-    // 用墙钟 deadline 给整次响应（含 body）设硬上限。
-    const deadline = setTimeout(() => {
-      deadlineError = new Error('public_http_timeout');
-      request.destroy(deadlineError);
-    }, options.timeoutMs);
-    request.once('error', finishTransportReject);
-    if (options.body !== undefined) {
-      request.end(options.body);
-    } else {
-      request.end();
+
+      request.on('error', finishTransportReject);
+      request.on('socket', attachSocket);
+      if (request.socket) {
+        attachSocket(request.socket);
+      }
+
+      // request.setTimeout 只是 socket 空闲超时；慢速端可定期吐 1 字节无限续命。
+      // 用墙钟 deadline 给整次响应（含 body）设硬上限。
+      deadline = setTimeout(() => {
+        deadlineError = new Error('public_http_timeout');
+        finishReject(deadlineError);
+      }, options.timeoutMs);
+
+      if (options.body !== undefined) {
+        request.end(options.body);
+      } else {
+        request.end();
+      }
+    } catch (error) {
+      finishTransportReject(error);
     }
   });
 
