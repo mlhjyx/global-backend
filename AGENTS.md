@@ -3,7 +3,7 @@
 本文件只保留跨会话、低漂移的执行规则。当前提交、在途工作、阻塞和下一决策见 [`docs/status/current.md`](docs/status/current.md)；历史事实见 [`docs/roadmap/changelog.md`](docs/roadmap/changelog.md) 与 [`docs/evidence/README.md`](docs/evidence/README.md)。不要把本文件扩写成日期化实施日志。
 
 ## 0. 最小工作循环
-开工读取工作区规则、§1 与 [`docs/status/current.md`](docs/status/current.md)、按任务查 [`docs/README.md`](docs/README.md) 第 3 节、跑 `gctl doctor`；一个任务一个 worktree、先写 RED、不越 §2 no-go；收尾跑 `pnpm docs:verify`、写 changelog 片段、如实披露未验证项。全文见 [`docs/shared/development-process.md`](docs/shared/development-process.md)。
+开工读取工作区规则与 §1，核对 `pwd` 与 HEAD，读 [`docs/status/current.md`](docs/status/current.md) 顶部速查，按任务查 [`docs/README.md`](docs/README.md) 第 3 节；一个任务一个 worktree、先写 RED、不越 §2 no-go；收尾跑 `pnpm docs:verify`、写 changelog 片段、如实披露未验证项。全文见 [`docs/shared/development-process.md`](docs/shared/development-process.md)。
 
 ## 1. 权威顺序
 
@@ -28,7 +28,7 @@
 
 ## 3. 本机开发与运行
 
-- 宿主机、托管服务、端口和环境准备见 `/global/CLAUDE.md` 与工作区 RUNBOOK。代码在独立 worktree 验证，依赖、生成和构建步骤见 [README](README.md#本地起步)。
+- 宿主机、托管服务、端口和环境准备见 `/global/AGENTS.md` 与工作区 RUNBOOK（§0 速查）。代码在独立 worktree 验证，依赖、生成和构建步骤见 [README](README.md#本地起步)。
 - 使用工作区 launcher 管理本机服务。启动、迁移、切换和恢复按对应运维手册及独立授权操作。开发监听使用 loopback。
 - 密钥只进入环境变量或 secret store。记录验证证据时保留环境、提交、时间和结果，隐藏凭据和个人信息。
 
@@ -57,6 +57,7 @@
 - 在系统边界做 schema 校验；外部数据、URL、身份、权限、费用和 provider 响应全部不可信，必须 fail closed。
 - 业务逻辑优先不可变数据与新对象；不得静默吞错。用户面返回稳定错误，服务端记录有界诊断且不泄露秘密或个人数据。
 - SQL 使用参数化/Prisma，租户数据遵守 `app_user` + `set_config('app.current_workspace_id')` + FORCE RLS；owner 连接只用于明确的平台级任务。
+- 数据库迁移一律前向 Additive，设 `lock_timeout`；新约束先 `NOT VALID` 再单独校验。`SECURITY DEFINER` 函数保持 `SET search_path = pg_catalog, public, pg_temp`，末尾的 `pg_temp` 不可删。
 - 出网只能经 ToolBroker 与 source policy；执行 SSRF/global-unicast、redirect 逐跳重验、凭据剥离、超时、字节上限、预算和幂等门。已登记的例外：robots.txt、DNS、模型网关与 outbox webhook 四类（#51，见 [as-built 架构](docs/architecture/current.md) §8 第 2 项），以及制裁名单运营刷新（`apps/api/scripts/refresh-sanctions-lists.mts`，#629，PRD4-D9）：后者不经 ToolBroker 持有调用与预算回执，仍受 source_policy 与 net-guard 约束。
 - API 唯一真值是 code-first [`packages/contracts/openapi/openapi.json`](packages/contracts/openapi/openapi.json)。文档引用 operationId，不手抄 path/operation 总数。
 - 所有 GitHub Actions 外部 `uses:` 必须锁定已从官方 tag 只读解析的 40 位 commit SHA，并保留人类可读的版本注释。`pnpm governance:verify` 扫描全部 workflow；新增未登记或 moving-tag action 必须失败。治理脚本、机器政策、schema、runtime evidence 与 release 目录必须保持在 CODEOWNERS 最终规则块内。

@@ -214,6 +214,47 @@ test("CLAUDE.md remains a small compatibility pointer instead of a truth mirror"
   );
 });
 
+const FULL_PRELOAD_LINK = /docs\/roadmap\/changelog\.md|docs\/evidence\/README\.md/u;
+
+function claudeRequiresFullPreload(text) {
+  return FULL_PRELOAD_LINK.test(text);
+}
+
+function agentsStartupRunsDoctor(text) {
+  const match = text.match(/^## 0\. 最小工作循环\n([^\n]*)/mu);
+  return match ? /gctl doctor/u.test(match[1]) : false;
+}
+
+test("startup entrypoints do not bring back the full preload list or a mandatory doctor run", () => {
+  // Negative examples: the wording removed on 2026-11-29 must still be caught.
+  assert.equal(
+    claudeRequiresFullPreload(
+      "4. [docs/roadmap/changelog.md](docs/roadmap/changelog.md) 与 [docs/evidence/README.md](docs/evidence/README.md)",
+    ),
+    true,
+  );
+  assert.equal(
+    agentsStartupRunsDoctor(
+      "## 0. 最小工作循环\n开工读取工作区规则、按任务查第 3 节、跑 `gctl doctor`；",
+    ),
+    true,
+  );
+  // Positive examples.
+  assert.equal(
+    claudeRequiresFullPreload(
+      "读 [docs/status/current.md](docs/status/current.md) 顶部速查",
+    ),
+    false,
+  );
+  assert.equal(
+    agentsStartupRunsDoctor("## 0. 最小工作循环\n开工核对 `pwd` 与 HEAD；"),
+    false,
+  );
+  // Current entrypoints.
+  assert.equal(claudeRequiresFullPreload(read("CLAUDE.md")), false);
+  assert.equal(agentsStartupRunsDoctor(read("AGENTS.md")), false);
+});
+
 test("README reports completed M1 and the current ten-service Compose topology", () => {
   const readme = read("README.md");
   const serviceNames = composeServiceNames(read("docker-compose.yml"));

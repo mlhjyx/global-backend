@@ -65,7 +65,7 @@ ADR 的 `ACCEPTED` 只表示决定生效，不等于实现或验收；`docs/evid
 
 **T0 不由目录决定**：`docs/governance/`（机器政策与 registry/schema）、`docs/adr/`、`docs/evidence/`、`docs/releases/`、`docs/security/` 以及任何被 CI、脚本或机器合同引用的文件属于 T1 或 T3；`.github/`、`scripts/` 永不属 T0。CI 的 `run_code` 快通道只决定跳过哪些构建步骤，不改变变更类别与审查要求。
 
-**触发条件**：任何会进入 main 的改动都必须开 PR——包括一行修复、文档、依赖补丁。不需要开 PR 的只有：本地临时文件（不入库）、记忆文件、工作区运维文件（`/global/CLAUDE.md`、RUNBOOK、`_archive`；改了要留痕）。**永远不做**：直接 push main、在根 checkout 做功能修改、`--no-verify` 绕过门禁、把多个不相干任务塞进一个 PR。
+**触发条件**：任何会进入 main 的改动都必须开 PR——包括一行修复、文档、依赖补丁。不需要开 PR 的只有：本地临时文件（不入库）、记忆文件、工作区运维文件（`/global/AGENTS.md`、RUNBOOK、`_archive`；改了要留痕）。**永远不做**：直接 push main、在根 checkout 做功能修改、`--no-verify` 绕过门禁、把多个不相干任务塞进一个 PR。
 
 ### 2B-1 粒度与批次（PR 的计数单位）
 
