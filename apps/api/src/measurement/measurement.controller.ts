@@ -294,7 +294,7 @@ export class MeasurementController {
   @Get("billing-reconciliation")
   @ApiOperation({
     summary:
-      "三方对账视图：usage_ledger 用量 ↔ tool_budget_operation 结算（窗口实扣，ch08 §3.1.1 C1a 口径）↔ tool_budget_account 执行包络（余额来源表；累计快照）。客户钱包余额真值在 gain-saas，不在本引擎",
+      "人民币（¥）三方对账与 new-api 网关实耗核对视图：ai_trace ↔ usage_ledger ↔ tool_budget_operation ↔ tool_budget_account ↔ 可选网关实耗偏差（>15% 漂移告警）及预充值积分钱包切换就绪状态",
   })
   @ApiQuery(pageQuery[1])
   @ApiQuery(pageQuery[2])

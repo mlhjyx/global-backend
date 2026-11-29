@@ -29,6 +29,7 @@ import { SiteBuildTechnicalBudgetQuoteController } from '../site-builder/site-bu
 import { DataExportsController } from '../data-exports/data-exports.controller';
 import { WorkspaceController } from '../workspace/workspace.controller';
 import { WhoamiController } from '../whoami/whoami.controller';
+import { ProviderHealthController } from '../ops/provider-health.controller';
 import { AuthGuard } from './auth.guard';
 import { ScopesGuard } from './scopes.guard';
 import { RuntimeClockController } from '../runtime/runtime-clock.controller';
@@ -55,6 +56,7 @@ const PROTECTED_CONTROLLERS = [
   DataExportsController,
   WorkspaceController,
   WhoamiController,
+  ProviderHealthController,
 ] as const;
 
 const PUBLIC_CONTROLLER_FILES = new Set([
