@@ -77,4 +77,6 @@ For changed files, query the affected interfaces and consumers:
 pnpm --filter @global/code-intelligence exec tsx src/cli.ts impact <changed-path...> --repo ../..
 ```
 
-Recheck freshness after relevant edits. A dirty scan describes the working tree and still requires reading the actual diff. Follow the [code intelligence guide](ai-development/code-intelligence.md) for runtime-collector requirements, data limits and the repository skill entry. Explain missing or unverified edges in the review evidence.
+Recheck freshness after relevant edits. A dirty scan describes the working tree and still requires reading the actual diff. Follow the [code intelligence guide](ai-development/code-intelligence.md) for runtime-collector requirements and data limits. Explain missing or unverified edges in the review evidence.
+
+The repository ships one skill, [`.agents/skills/code-intelligence/SKILL.md`](../.agents/skills/code-intelligence/SKILL.md). Externally supplied names such as `tdd-workflow`, `security-review`, and `verification-loop` have no `SKILL.md` in this repository and do not establish a local file or a completed run.

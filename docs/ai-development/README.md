@@ -5,7 +5,7 @@
 > 生命周期：`GUIDE`
 > 维护 Owner：`OWN-DOC-GOV（当前 UNASSIGNED）`
 > 产品批准：[`DEC-AIDEV-001`](../governance/conflict-register.md#11-aidev-gate-1-已批准决策)
-> 最后核验：2026-11-29，`origin/main@3197c57a91d0957794fbdc45799cc14a32d9484c`
+> 最后核验：2026-11-30，`origin/main@a1d1e22b99dfe0c1dc4bb067344bafdd5c6d9b8f`
 
 产品负责人明确业务目标、优先级、风险取舍与验收。接收完整任务并在账本登记的顶层会话担任主控，组织 GPT、Gemini 按任务开展专业工作，角色与默认派工见 [运行模型 §11](operating-model.md#11-角色与调度权)。
 

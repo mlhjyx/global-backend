@@ -9,7 +9,7 @@
 
 ## 异常恢复审计（先取证，后重做）
 
-重启、目录失联或修改似乎丢失时，冻结原工作树，按 [恢复手册](docs/backend/worktree-management.md#5-异常恢复与取证) 取证并在隔离候选上重放。若任务 UI 仍能展示 diff，继续追查持久来源，例如会话 rollout 的成功 `patch_apply_end` 事件。完成三方对账与相关验证后交回恢复结果，checkpoint 提交或推送依任务授权。恢复候选同样适用清理门。
+重启、目录失联或修改似乎丢失时，冻结原工作树，按 [恢复手册](docs/backend/worktree-management.md#5-异常恢复与取证) 取证并在隔离候选上重放。若任务 UI 仍能展示 diff，按手册追查持久来源。完成三方对账与相关验证后交回恢复结果，checkpoint 提交或推送依任务授权。恢复候选同样适用清理门。
 
 ## 提交信息（Conventional Commits）
 
@@ -18,6 +18,8 @@
 ## Changelog 片段
 
 按 [AGENTS.md §9](AGENTS.md#9-文档与交付) 留存变更记录，填写与汇编方法见 [片段 README](docs/roadmap/changelog.d/README.md)。
+
+- 过渡：片段规则合入 main 之前切出的分支，改代码时只更新 `changelog.md` 仍可放行。用 merge 并入 main 保留例外，rebase 后须补片段。细则见 [片段 README](docs/roadmap/changelog.d/README.md#什么时候必须写) 与 [文档校验例外登记](docs/governance/docs-verification.md#4-当前显式例外)。
 
 ## 本地必绿（提 PR 前）
 
