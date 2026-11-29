@@ -48,7 +48,7 @@
 
 ## 5. 谁在做什么（滚动状态只查 Git，不固化临时分支）
 
-R1-min（#157）、DI-0（#164）、M1-e-A/B 与 M1-f 已进入 `main`。55 型均为 `m1_e_a_qualified`；Catalog=`m1-e-b/1.0.0` 含六个 approved Family，DesignBrief、受控 adapter/copy-slot/四层 validator、tenant/catalog asset overlay、SiteSpec 1.1、ReleaseManifest v2/v3 与 Temporal 新历史均已接线。P4 `quality_loop` 已 replay-safe 接通，审美模型仍不可用且未晋级；下一阶段为 M1-g 收口。`template-distillation` 未被采纳，不能反向改写批准合同或作为能力完成证据。历史 R1-min 执行交接已 `SUPERSEDED` 且不再挂为活跃入口（待 `docs/README.md` 移除旧链接后退出工作树）。
+R1-min（#157）、DI-0（#164）、M1-e-A/B 与 M1-f 已进入 `main`。55 型均为 `m1_e_a_qualified`；Catalog=`m1-e-b/1.0.0` 含六个 approved Family，DesignBrief、受控 adapter/copy-slot/四层 validator、tenant/catalog asset overlay、SiteSpec 1.1、ReleaseManifest v2/v3 与 Temporal 新历史均已接线。P4 `quality_loop` 已 replay-safe 接通，审美模型仍不可用且未晋级；下一阶段为 M1-g 收口。`template-distillation` 未被采纳，不能反向改写批准合同或作为能力完成证据。历史 R1-min 执行交接页已退出工作树，原文恢复位置见[归档索引](../archive/README.md)。
 
 分支/worktree 是易变运行态，提交进文档会在合并后立即失真。开工前必须现场执行 `git worktree list`、`git branch -vv` 与各 worktree 的 `git status --short`，再把**本次认领**写进 PR 描述或协同评论；分支存在、旧锁记录或计划草案都不等于能力已开工/已落地。
 
