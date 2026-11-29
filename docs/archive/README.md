@@ -3,7 +3,9 @@
 > 生命周期：`REFERENCE_ONLY`
 > 依据：PR-C 按 2026-09-25 的候选清单归档历史 Word 和头部标记为 CLOSED、未被机器合同精确钉住的计划；2026-10-14 的文档回写另把 status 旧正文与 architecture 头部历史横幅原文移入；2026-11-30 将已被替代的 Site Builder 历史设计/研究/实施记录（11 号、12 v3.2、DQ-1）迁入 `docs/archive/site-builder/` 并同步机器校验路径，同时删除无独有内容的 12 v3.1（Git 历史 `a1d1e22b` 可完整恢复）。当前权威不因归档改变。
 
-此目录保留原 `docs/` 下的相对目录结构。Word 为原文件字节移动；计划与 Site Builder 历史稿保留原历史内容，仅更新头部替代关系和受移动影响的相对路径。当前事实仍以[当前状态](../status/current.md)及其权威入口为准。两份被测试脚本钉住的 CLOSED 计划留在原处，原因见[本次证据](../evidence/governance-slimming-20260925.md)；`docs/site-builder/handoffs/r1-min-execution-brief.md` 暂留原位待 `docs/README.md` 入口清理后移除。
+此目录保留原 `docs/` 下的相对目录结构。Word 为原文件字节移动；计划与 Site Builder 历史稿保留原历史内容，仅更新头部替代关系和受移动影响的相对路径。当前事实仍以[当前状态](../status/current.md)及其权威入口为准。两份被测试脚本钉住的 CLOSED 计划留在原处，原因见[本次证据](../evidence/governance-slimming-20260925.md)。
+
+R1-min 历史交接页已从工作树删除。需要追溯原文时，可从 Git 恢复删除前快照 `dff3f759` 中的 `docs/site-builder/handoffs/r1-min-execution-brief.md`。实现记录见 [M1 实施设计](../site-builder/09-m1-implementation-design.md)。
 
 ## 归档清单
 
