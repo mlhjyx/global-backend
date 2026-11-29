@@ -53,6 +53,7 @@ import { PlatformRevocationHttpModule } from './platform-authority/platform-revo
 import { CampaignPlanModule } from './campaign-plan/campaign-plan.module';
 import { WorkspaceModule } from './workspace/workspace.module';
 import { DataExportsModule } from './data-exports/data-exports.module';
+import { OpsModule } from './ops/ops.module';
 
 /**
  * Root module. Domain modules (company-knowledge, icp, data-hub, lead) are
@@ -103,6 +104,7 @@ import { DataExportsModule } from './data-exports/data-exports.module';
     AgentsModule,
     WorkspaceModule,
     DataExportsModule,
+    OpsModule,
   ],
   controllers: [HealthController, WhoamiController],
   providers: [

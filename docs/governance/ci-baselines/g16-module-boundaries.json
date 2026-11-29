@@ -1,7 +1,7 @@
 {
   "$comment": "G16：apps/api 运行时跨模块依赖对基线（按 from -> to 去重）。新增对必须显式更新本文件；消失的对不阻断。",
   "schemaVersion": "g16-module-boundaries/v1",
-  "generatedFrom": "0b2ef0167836636bb56d44dbfe25a1eda2a1e4f8",
+  "generatedFrom": "3197c57a91d0957794fbdc45799cc14a32d9484c",
   "pairs": [
     {
       "from": "(root)",
@@ -98,6 +98,10 @@
     {
       "from": "(root)",
       "to": "model-runtime"
+    },
+    {
+      "from": "(root)",
+      "to": "ops"
     },
     {
       "from": "(root)",
@@ -866,6 +870,18 @@
     {
       "from": "model-runtime",
       "to": "site-builder"
+    },
+    {
+      "from": "ops",
+      "to": "auth"
+    },
+    {
+      "from": "ops",
+      "to": "common"
+    },
+    {
+      "from": "ops",
+      "to": "prisma"
     },
     {
       "from": "outreach",

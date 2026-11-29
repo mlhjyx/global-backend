@@ -315,4 +315,103 @@ describe('micro-batch-fit (Wave 2 Track B)', () => {
     expect(out.results[0]?.result).toMatchObject({ verdict: 'weak', score: 50 });
     expect(setSpy).not.toHaveBeenCalled();
   });
+
+  it('Run 6 Tail #4 regression: never caches thin-summary mismatch for aboenergy.com / solarclarity.com and immediately re-judges match once summary upgrades to rich', async () => {
+    const cache = new FitIcpCache(new InMemoryFitIcpCacheBackend(), { ttlMs: 24 * 60 * 60_000 });
+    let callCount = 0;
+    const gateway = {
+      generateStructured: vi.fn(async (req: { prompt: string }) => {
+        callCount += 1;
+        const isRich = req.prompt.includes('utility-scale solar photovoltaic');
+        return {
+          data: {
+            judgments: [
+              {
+                index: 0,
+                verdict: isRich ? 'match' : 'mismatch',
+                score: isRich ? 86 : 15,
+                industry_track_pass: isRich,
+                buyer_role_pass: isRich,
+                peer_exclusion_hit: false,
+                reason: isRich ? 'Rich solar EPC/developer profile' : 'Insufficient thin summary',
+              },
+            ],
+          },
+          provider: 'new-api',
+          model: 'gpt-6-luna',
+          usage: { inputTokens: 150, outputTokens: 50 },
+          costUsd: 0.0001,
+          latencyMs: 40,
+        };
+      }),
+    } as unknown as ModelGateway;
+
+    // 1. Thin summary (len=25, tradeRole=unknown, no tags) -> mismatch NOT cached
+    const thinAbo = makeCandidate(100, {
+      domain: 'aboenergy.com',
+      legalName: 'ABO Energy GmbH & Co. KGaA',
+      tradeRole: 'unknown',
+      summary: 'ABO Energy — Wind & Solar',
+      productTags: [],
+      partnerBrands: [],
+      certifications: [],
+    });
+    const first = await runMicroBatchStreamingFit({
+      gateway,
+      workspaceId: 'ws-1',
+      runId: 'run-thin-1',
+      icp: ICP,
+      candidates: [thinAbo],
+      cache,
+    });
+    expect(first.results[0]?.result.verdict).toBe('mismatch');
+    expect(first.metrics.cacheHits).toBe(0);
+
+    // 2. Retrying thin profile STILL does not hit poisoned mismatch cache
+    const second = await runMicroBatchStreamingFit({
+      gateway,
+      workspaceId: 'ws-1',
+      runId: 'run-thin-2',
+      icp: ICP,
+      candidates: [thinAbo],
+      cache,
+    });
+    expect(second.metrics.cacheHits).toBe(0);
+    expect(callCount).toBe(2);
+
+    // 3. Upgraded rich summary (>= 80 chars) -> cache miss, re-judged match, cached under :rich
+    const richAbo = makeCandidate(100, {
+      domain: 'aboenergy.com',
+      legalName: 'ABO Energy GmbH & Co. KGaA',
+      tradeRole: 'installer_epc',
+      summary:
+        'ABO Energy GmbH & Co. KGaA develops, constructs, and operates utility-scale solar photovoltaic parks, wind farms, and battery storage systems across Germany and Europe.',
+      productTags: ['utility-scale solar PV', 'battery storage'],
+      partnerBrands: ['SMA'],
+    });
+    const third = await runMicroBatchStreamingFit({
+      gateway,
+      workspaceId: 'ws-1',
+      runId: 'run-rich-1',
+      icp: ICP,
+      candidates: [richAbo],
+      cache,
+    });
+    expect(third.results[0]?.result.verdict).toBe('match');
+    expect(third.metrics.cacheHits).toBe(0);
+    expect(callCount).toBe(3);
+
+    // 4. Subsequent rich run hits cache (0 LLM calls)
+    const fourth = await runMicroBatchStreamingFit({
+      gateway,
+      workspaceId: 'ws-1',
+      runId: 'run-rich-2',
+      icp: ICP,
+      candidates: [richAbo],
+      cache,
+    });
+    expect(fourth.results[0]?.result.verdict).toBe('match');
+    expect(fourth.metrics.cacheHits).toBe(1);
+    expect(callCount).toBe(3);
+  });
 });

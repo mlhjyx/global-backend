@@ -25,6 +25,10 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
     '回显 token 解析出的身份与服务端派生的权限（userId / workspaceId / roles / scopes）。前端可用它决定页面可见性。需要 ops:read。',
   'GET /api/v1/health/clock':
     '带 nonce 的准入相对时钟观测，供服务间判断时钟漂移；普通前端不需要。',
+  'GET /api/v1/ops/provider-health':
+    '外部供应商余额与健康红灯快照（Wave 4 I5）：优先读取内存或可选 Redis 缓存，未命中时执行单路 5 秒有界只读探针（MillionVerifier / Emailable / Prospeo / New API / Crawl4AI），聚合 data_provider 熔断态、sanctions_source 同步健康与近 24 小时 402/429/5xx/circuit_open 遥测；所有金额统一人民币（¥）口径，严禁泄露任何密钥或 PII。可选传 workspaceId 补充租户近 24 小时数据库遥测。需要 ops:read。',
+  'POST /api/v1/ops/provider-health/refresh':
+    '立即触发一次有界外部供应商健康与余额巡检并刷新缓存（并发请求自动合并），返回最新红黄绿灯、人民币（¥）余额估值、制裁源状态与备源切流建议。严禁泄露任何密钥或 PII。需要 ops:write。',
 
   // ── ExecutionBudget ───────────────────────────────────────────────────────
   'POST /api/v1/execution-budget/workspace-technical-quote':
@@ -50,7 +54,7 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   'GET /api/v1/metrics/source-yield':
     '源边际产出账本（获客 vNext W3）：按日/周（granularity=day|week，默认 week，周桶=ISO 周一）× 发现源聚合 source_yield_ledger——记录数、新增合格公司数、实扣成本 microusd、每新增合格公司的美元成本（新增为 0 时为 null，不以 0 冒充）。账本行由 run 终结时写入、历史 run 可回填；可按 providerKey 过滤，limit 默认 100、最大 500。只含本 workspace 行（RLS）。需要 acquisition:read。',
   'GET /api/v1/metrics/billing-reconciliation':
-    '三方对账视图（获客 vNext W3）：同一窗口内 usage_ledger 用量（cost_usd 记账）↔ tool_budget_operation 结算（SETTLED/RESULT_UNKNOWN 取实扣 microusd，在途 RESERVED 单列；口径与 execution-budget 窗口实扣一致）↔ tool_budget_account 执行包络（授权上限/已扣/预留；余额来源表，累计快照，不与窗口用量直接相减）。deltaUsageMinusSettledMicrousd = 用量 − 结算，是诊断指针不是错误断言；客户钱包余额真值在 gain-saas 计费侧，不在本引擎。可按 from/to（YYYY-MM-DD，UTC）限定窗口。需要 acquisition:read。',
+    '人民币（¥）三方对账与网关实耗核对视图（获客 vNext W3 + Wave 4）：同一窗口内 ai_trace ↔ usage_ledger ↔ tool_budget_operation（剔除自托管免费工具虚扣）↔ tool_budget_account 执行包络，并在保留微美元列向后兼容的同时补充全量人民币（¥）汇总（默认汇率 CNY_PER_USD=7.3）、可选 new-api 只读实耗对账（偏差超 15% 触发 driftAlert）与预充值积分钱包切换就绪状态（walletReadiness，只读观测）。可按 from/to（YYYY-MM-DD，UTC）限定窗口。需要 acquisition:read。',
 
   // ── Evaluation ────────────────────────────────────────────────────────────
   'POST /api/v1/evaluation/sets':
@@ -183,6 +187,8 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
     'M2 反馈闭环：按来源/渠道/行业/国家聚合的接受率与拒绝理由分布，以及 ICP 建议卡（只给建议，人工采纳后才改 ICP）。',
   'POST /api/v1/icps/{icpId}/feedback/recompute':
     '重算该 ICP 的反馈聚合（幂等；通常由接受/拒绝动作自动触发，这里是手动补偿入口）。',
+  'POST /api/v1/icps/outcomes/outreach':
+    '外联与商机自适应反馈入口（Wave 4 Pillar 5.3）：以标准租户 Bearer JWT（acquisition:review）接收正向询盘回复（outreach_reply_positive）、商机建立/赢单（opportunity_created/opportunity_won）或硬退信（outreach_hard_bounce）信号（严禁传入未脱敏个人邮箱或姓名；icpId 与 leadId 至少提供其一），按 eventId 幂等去重，追加写 lead_outcome、校准 ICP 打分偏置与来源质量 EMA，并记录零 PII 记忆事件。参数非法返回 400 VALIDATION_ERROR，线索/ICP 不存在返回 404 NOT_FOUND，线索与 ICP 不匹配返回 409 ICP_LEAD_MISMATCH。',
   'GET /api/v1/discovery-runs/{runId}/events':
     'run 进度事件（append-only，按 seq 增量拉取）：阶段开始/完成、公司进出阶段、预算耗尽、租约跳过、run 收尾。用 ?after=<上次的 nextAfter> 断点续拉，事件可重放。',
   'GET /api/v1/discovery-runs/{runId}/jobs':

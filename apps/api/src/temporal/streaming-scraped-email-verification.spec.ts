@@ -257,4 +257,125 @@ describe('verifyDirectlyScrapedCompanyEmails (Wave 3 Issue #5 immediate L2 verif
     expect(supRes.providerCalls).toBe(0);
     expect(mv.verify).not.toHaveBeenCalled();
   });
+
+  it('Run 6 Tail #1 regression: verifies already-decrypted PrismaService rows (kw-ph.de & michelau-dach.de) via MillionVerifier + official_website_published prior vote without double-decryption drop', async () => {
+    // Production PrismaService uses piiExtension, which transparently decrypts
+    // ContactPoint.value and CanonicalContact.fullName inside withWorkspace().
+    const { prisma, tx, recordedEvents, updatedPoints } = makeMockDb([
+      {
+        id: POINT_1,
+        type: 'email',
+        value: 'info@kw-ph.de',
+        sourceType: 'impressum',
+        verificationState: 'UNKNOWN',
+        validSince: null,
+        nextReverifyAt: null,
+        legalBasis: 'legitimate_interest',
+        contact: {
+          fullName: 'Klaus Weber',
+          company: {
+            name: 'KW Photovoltaik GmbH',
+            domain: 'kw-ph.de',
+            status: 'ACTIVE',
+            dedupeKey: 'kw-ph.de',
+          },
+        },
+      },
+      {
+        id: POINT_2,
+        type: 'email',
+        value: 'kontakt@michelau-dach.de',
+        sourceType: 'contact_page',
+        verificationState: 'UNKNOWN',
+        validSince: null,
+        nextReverifyAt: null,
+        legalBasis: 'legitimate_interest',
+        contact: {
+          fullName: 'Peter Michelau',
+          company: {
+            name: 'Michelau Dach & Solar GmbH',
+            domain: 'michelau-dach.de',
+            status: 'ACTIVE',
+            dedupeKey: 'michelau-dach.de',
+          },
+        },
+      },
+    ]);
+
+    const mv = makeMockProvider('millionverifier', async () => ({
+      providerKey: 'millionverifier',
+      state: 'VALID',
+      catchAll: 'no',
+      catchAllClass: 'not_catch_all',
+      acceptAll: false,
+      detail: 'ok',
+      costMicrousd: 370,
+      latencyMs: 80,
+      error: null,
+    }));
+
+    const circuits: CircuitBreakerStore = {
+      load: vi.fn(async () => emptyCircuitState()),
+      save: vi.fn(async () => undefined),
+    };
+    const hardCostBreaker = {
+      assertAllowed: vi.fn(async () => undefined),
+      recordSpend: vi.fn(async () => undefined),
+    };
+
+    const summary = await verifyDirectlyScrapedCompanyEmails(
+      {
+        prisma: prisma as never,
+        providers: [mv],
+        catchAllResolver: null,
+        circuits,
+        hardCostBreaker: hardCostBreaker as never,
+        now: () => new Date('2026-11-29T12:00:00Z'),
+      },
+      {
+        workspaceId: WS,
+        runId: RUN,
+        companyId: COMPANY,
+        lawfulBasis: { basis: 'legitimate_interest' },
+      },
+    );
+
+    expect(tx.contactPoint.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        select: expect.objectContaining({ type: true, value: true }),
+      }),
+    );
+    expect(summary).toEqual({
+      selected: 2,
+      verified: 2,
+      duplicates: 0,
+      skippedSuppressed: 0,
+      skippedCompliance: 0,
+      providerCalls: 2,
+      costMicrousd: 740,
+      byState: { VALID: 2, INVALID: 0, CATCH_ALL_RISKY: 0, UNKNOWN: 0 },
+    });
+    expect(mv.verify).toHaveBeenCalledWith(
+      expect.objectContaining({ email: 'info@kw-ph.de' }),
+    );
+    expect(mv.verify).toHaveBeenCalledWith(
+      expect.objectContaining({ email: 'kontakt@michelau-dach.de' }),
+    );
+    expect(recordedEvents).toHaveLength(2);
+    expect(updatedPoints).toHaveLength(2);
+    expect(updatedPoints[0]).toMatchObject({
+      id: POINT_1,
+      data: expect.objectContaining({
+        verificationState: 'VALID',
+        verificationProvider: 'millionverifier',
+      }),
+    });
+    expect(updatedPoints[1]).toMatchObject({
+      id: POINT_2,
+      data: expect.objectContaining({
+        verificationState: 'VALID',
+        verificationProvider: 'millionverifier',
+      }),
+    });
+  });
 });

@@ -116,6 +116,27 @@ export function buildFitV3RubricBlock(icp: FitV3IcpContext): string {
           note: typeof item.note === 'string' ? item.note.slice(0, 160) : null,
         }))
     : [];
+  const positiveExamples = Array.isArray(attrs.fit_positive_examples)
+    ? attrs.fit_positive_examples
+        .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && !Array.isArray(item)))
+        .slice(0, 5)
+        .map((item) => ({
+          domain: typeof item.domain === 'string' ? item.domain : null,
+          company_name: typeof item.companyName === 'string' ? item.companyName : null,
+          industry: typeof item.industry === 'string' ? item.industry : null,
+          outcome: typeof item.outcome === 'string' ? item.outcome : 'replied_positive',
+        }))
+    : [];
+  const rawCalibration = asRecord(attrs.outreach_outcome_calibration);
+  const calibrationPositive =
+    typeof rawCalibration.positiveSignals === 'number' && Number.isFinite(rawCalibration.positiveSignals)
+      ? Math.max(0, Math.trunc(rawCalibration.positiveSignals))
+      : 0;
+  const calibrationNegative =
+    typeof rawCalibration.negativeSignals === 'number' && Number.isFinite(rawCalibration.negativeSignals)
+      ? Math.max(0, Math.trunc(rawCalibration.negativeSignals))
+      : 0;
+  const hasOutreachCalibration = calibrationPositive > 0 || calibrationNegative > 0;
 
   const packIndustries = [
     ...asStrings(buyerSpec.industries),
@@ -168,6 +189,17 @@ export function buildFitV3RubricBlock(icp: FitV3IcpContext): string {
         }
       : {}),
     ...(counterExamples.length > 0 ? { fit_counter_examples: counterExamples } : {}),
+    ...(positiveExamples.length > 0 ? { fit_positive_examples: positiveExamples } : {}),
+    ...(hasOutreachCalibration
+      ? {
+          outreach_outcome_calibration: {
+            positive_signals: calibrationPositive,
+            negative_signals: calibrationNegative,
+            industry_score_bias: asRecord(rawCalibration.industryScoreBias),
+            country_score_bias: asRecord(rawCalibration.countryScoreBias),
+          },
+        }
+      : {}),
     seller_context_reference_only: {
       offerings: asStrings(sellerProfile.offerings),
       note: '卖方工艺与细分参数仅供了解品类背景，严禁当作买家必选门槛',

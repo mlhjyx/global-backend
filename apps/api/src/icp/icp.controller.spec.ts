@@ -227,4 +227,66 @@ describe('Phase 3B ICP feedback learning endpoints', () => {
     expect(getSummary).toHaveBeenCalledWith(CTX, ICP_ID);
     expect(sum.data.excludedDomains).toEqual(['peer.de']);
   });
+
+  it('Wave 4 Pillar 5.3: validates DTO, enforces acquisition:review scope, and routes POST /icps/outcomes/outreach', async () => {
+    const [, bodyType] = Reflect.getMetadata(
+      'design:paramtypes',
+      IcpController.prototype,
+      'recordOutreachOutcome',
+    );
+    const validationPipe = new ValidationPipe({ transform: true, whitelist: true });
+    const transformed = await validationPipe.transform(
+      {
+        icpId: ICP_ID,
+        eventType: 'opportunity_created',
+        stage: 'SAO',
+        intent: 'quote_request',
+        eventId: 'evt-ctrl-1',
+      },
+      { type: 'body', metatype: bodyType },
+    );
+    expect(transformed).toMatchObject({
+      icpId: ICP_ID,
+      eventType: 'opportunity_created',
+      stage: 'SAO',
+      intent: 'quote_request',
+      eventId: 'evt-ctrl-1',
+    });
+
+    const recordOutreachOutcome = vi.fn().mockResolvedValue({
+      icpId: ICP_ID,
+      icpVersion: 3,
+      leadId: null,
+      canonicalCompanyId: null,
+      eventId: 'evt-ctrl-1',
+      eventType: 'opportunity_created',
+      deduplicated: false,
+      leadOutcomeId: null,
+      memoryRecorded: true,
+      calibration: {
+        positiveSignals: 1,
+        negativeSignals: 0,
+        replyPositiveCount: 0,
+        opportunityCreatedCount: 1,
+        opportunityWonCount: 0,
+        hardBounceCount: 0,
+        scoreDeltaApplied: 3,
+      },
+      recordedAt: '2026-11-29T12:00:00.000Z',
+    });
+    const controller = new IcpController(
+      {} as never,
+      {} as never,
+      { recordOutreachOutcome } as never,
+    );
+
+    const out = await controller.recordOutreachOutcome(CTX, transformed);
+    expect(recordOutreachOutcome).toHaveBeenCalledWith(CTX, transformed);
+    expect(out.data).toMatchObject({
+      icpId: ICP_ID,
+      eventId: 'evt-ctrl-1',
+      eventType: 'opportunity_created',
+      memoryRecorded: true,
+    });
+  });
 });

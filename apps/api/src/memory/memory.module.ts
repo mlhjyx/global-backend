@@ -8,6 +8,6 @@ import { MemoryQueryService } from './memory-query.service';
  */
 @Module({
   providers: [MemoryEpisodeConsumer, MemoryQueryService],
-  exports: [MemoryQueryService],
+  exports: [MemoryEpisodeConsumer, MemoryQueryService],
 })
 export class MemoryModule {}

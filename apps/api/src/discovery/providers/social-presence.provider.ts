@@ -26,6 +26,7 @@ import {
   localizedCommitteeXrayQuery,
   prioritizeBuyingCommitteeContacts,
 } from '../../enrichment/buying-committee';
+import { resolveBuyingCommitteePackClauses } from '../pack-runtime-bridge';
 import { ExtractedPerson, cleanPersonName, extractPeopleFromPage } from './contact-extraction';
 import { normalizeJurisdiction } from '../../compliance/jurisdiction';
 import { inferConservativeEuUkFallback, resolveCompanyJurisdiction } from '../jurisdiction-resolver';
@@ -113,6 +114,120 @@ function rethrowIfTerminal(error: unknown): void {
   }
   if (isTerminalExternalActionPolicyDenied(error)) throw error;
   if (isExecutionControlError(error)) throw error;
+}
+
+/** Exa People tool (`social.search_exa_people`) enforces a hard 1..300 character limit. */
+export const EXA_PEOPLE_QUERY_MAX_CHARS = 300;
+
+function extractClausePhrases(clause: string | null | undefined): string[] {
+  if (!clause) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const re = /"([^"]+)"|(\S+)/gu;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(clause)) !== null) {
+    const raw = (match[1] ?? match[2] ?? '').replace(/^[()]+|[()]+$/gu, '').trim();
+    if (!raw || /^(?:or|and)$/iu.test(raw)) continue;
+    const key = raw.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(/\s/u.test(raw) ? `"${raw}"` : raw);
+  }
+  return out;
+}
+
+function truncateOnTokenBoundary(text: string, maxChars: number): string {
+  const cleaned = text.replace(/\s+/gu, ' ').trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  if (maxChars <= 0) return '';
+  const slice = cleaned.slice(0, maxChars);
+  const lastSpace = slice.lastIndexOf(' ');
+  const candidate = lastSpace >= Math.floor(maxChars * 0.5) ? slice.slice(0, lastSpace).trim() : slice.trim();
+  return candidate.length > 0 ? candidate : cleaned.slice(0, maxChars).trim();
+}
+
+/**
+ * Compacts an Exa People buying-committee query so it is strictly within `1..maxChars`
+ * (default 300) without ever slicing mid-token or leaving unbalanced quotes / dangling ORs.
+ * Always preserves company name + domain first, then packs high-priority buying-committee
+ * role keywords across sourcing > technical > executive tracks.
+ */
+export function compactExaPeopleQuery(
+  input: {
+    readonly rawQuery: string;
+    readonly companyName: string;
+    readonly domain?: string | null;
+    readonly country?: string | null;
+    readonly industry?: string | null;
+  },
+  maxChars = EXA_PEOPLE_QUERY_MAX_CHARS,
+): string {
+  const cap = Math.max(1, Math.trunc(maxChars));
+  const normalizedRaw = input.rawQuery.replace(/\s+/gu, ' ').trim();
+  if (normalizedRaw.length >= 1 && normalizedRaw.length <= cap) {
+    return normalizedRaw;
+  }
+
+  const cleanCompany = input.companyName.replace(/["\r\n]+/gu, ' ').replace(/\s+/gu, ' ').trim();
+  const cleanDomain = (input.domain ?? '').trim().toLowerCase().replace(/^https?:\/\//u, '').replace(/\/.*$/u, '');
+
+  let anchor = [cleanCompany, cleanDomain].filter(Boolean).join(' ').trim();
+  if (!anchor) {
+    return truncateOnTokenBoundary(normalizedRaw, cap);
+  }
+  if (anchor.length > cap) {
+    if (cleanDomain && cleanDomain.length + 2 < cap) {
+      const nameBudget = cap - cleanDomain.length - 1;
+      const compactName = truncateOnTokenBoundary(cleanCompany, nameBudget);
+      anchor = compactName ? `${compactName} ${cleanDomain}` : cleanDomain.slice(0, cap);
+    } else {
+      anchor = truncateOnTokenBoundary(anchor, cap);
+    }
+    return anchor.slice(0, cap).trim();
+  }
+
+  const clauses = resolveBuyingCommitteePackClauses(input.country, input.industry);
+  const sourcing = extractClausePhrases(clauses.sourcing);
+  const technical = extractClausePhrases(clauses.technical);
+  const executive = extractClausePhrases(clauses.executive);
+
+  // Priority-ordered role list: first ensure coverage of all 3 committee tracks
+  // (sourcing > technical > executive), then fill remaining budget by priority.
+  const orderedRoles: string[] = [];
+  const seenRole = new Set<string>();
+  const pushUnique = (terms: readonly string[]) => {
+    for (const term of terms) {
+      const key = term.replace(/^"|"$/gu, '').toLowerCase();
+      if (!key || seenRole.has(key)) continue;
+      seenRole.add(key);
+      orderedRoles.push(term);
+    }
+  };
+  pushUnique(sourcing.slice(0, 2));
+  pushUnique(technical.slice(0, 2));
+  pushUnique(executive.slice(0, 2));
+  pushUnique(sourcing.slice(2));
+  pushUnique(technical.slice(2));
+  pushUnique(executive.slice(2));
+
+  // Fallback for callers passing custom role terms directly in `rawQuery` beyond pack defaults.
+  if (orderedRoles.length === 0) {
+    const anchorLower = anchor.toLowerCase();
+    for (const phrase of extractClausePhrases(normalizedRaw)) {
+      const bare = phrase.replace(/^"|"$/gu, '').toLowerCase();
+      if (anchorLower.includes(bare)) continue;
+      pushUnique([phrase]);
+    }
+  }
+
+  let current = anchor;
+  for (const role of orderedRoles) {
+    const next = `${current} ${role}`;
+    if (next.length <= cap) {
+      current = next;
+    }
+  }
+  return current;
 }
 
 /** 社媒 dork：公司名 + 目标角色（LinkedIn / Xing），有域名时补一条域名锚定。 */
@@ -525,12 +640,20 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
       : undefined;
 
     let exaSucceeded = false;
-    if (MAX_SOCIAL_EXA_PEOPLE_QUERIES > 0 && plan.exaPeopleQuery) {
+    const exaPeopleQuery = plan.exaPeopleQuery
+      ? compactExaPeopleQuery({
+          rawQuery: plan.exaPeopleQuery,
+          companyName: company.name,
+          domain: company.domain,
+          country: company.country,
+        })
+      : '';
+    if (MAX_SOCIAL_EXA_PEOPLE_QUERIES > 0 && exaPeopleQuery) {
       try {
         const output = await broker.invoke<
           { query: string; numResults?: number },
           { results: SearxResultLike[] }
-        >('social.search_exa_people', { query: plan.exaPeopleQuery, numResults: 10 }, this.toolCtx(ctx));
+        >('social.search_exa_people', { query: exaPeopleQuery, numResults: 10 }, this.toolCtx(ctx));
         costCents += typeof output.costCents === 'number' ? output.costCents : 0;
         exaSucceeded = output.degraded !== true;
         this.ingestSocialHits(output.data?.results ?? [], company, seen, bump);

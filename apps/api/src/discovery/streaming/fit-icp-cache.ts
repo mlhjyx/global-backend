@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
 import Redis, { type RedisOptions } from 'ioredis';
+import {
+  isWafOrStubWebsiteSummary,
+  MIN_SKIP_CRAWL_SUMMARY_CHARS,
+} from '../../shared-facts';
 import type { FitV3IcpContext, FitV3Result } from './fit-v3';
 
 /**
@@ -18,17 +22,52 @@ const DEFAULT_REDIS_TIMEOUT_MS = 1_500;
 const MAX_MEMORY_ENTRIES = 4_096;
 const CACHE_KEY_PREFIX = 'fit:icp:v1';
 
+export type SummaryRichnessTier = 'rich' | 'thin';
+
+export interface ProfileSummaryRichness {
+  readonly tier: SummaryRichnessTier;
+  readonly isWafOrStub: boolean;
+  readonly isThinUnclassified: boolean;
+}
+
+/**
+ * Classifies whether a company's objective profile has a rich non-stub website summary
+ * (>= 80 chars, matching `MIN_SKIP_CRAWL_SUMMARY_CHARS`) or is a thin/unclassified
+ * crawl stub (e.g. Run 6 `aboenergy.com` len=26 / WAF stub) that must never poison
+ * the 24h `fit:icp:v1` cache with stale `mismatch` verdicts.
+ */
+export function classifyProfileSummaryRichness(profile: {
+  readonly summary?: string | null;
+  readonly tradeRole?: string | null;
+  readonly productTags?: readonly string[] | null;
+  readonly partnerBrands?: readonly string[] | null;
+}): ProfileSummaryRichness {
+  const cleanSummary = (profile.summary ?? '').replace(/\s+/gu, ' ').trim();
+  const isWafOrStub = cleanSummary.length > 0 && isWafOrStubWebsiteSummary(cleanSummary);
+  const hasRichSummary = cleanSummary.length >= MIN_SKIP_CRAWL_SUMMARY_CHARS && !isWafOrStub;
+  const tier: SummaryRichnessTier = hasRichSummary ? 'rich' : 'thin';
+  const tradeRole = (profile.tradeRole ?? '').trim().toLowerCase();
+  const hasTradeRole = Boolean(tradeRole && tradeRole !== 'unknown');
+  const hasSignals =
+    (profile.productTags?.length ?? 0) > 0 || (profile.partnerBrands?.length ?? 0) > 0;
+  const isThinUnclassified = isWafOrStub || (!hasRichSummary && !hasTradeRole && !hasSignals);
+  return { tier, isWafOrStub, isThinUnclassified };
+}
+
 export interface FitIcpCacheKeyParts {
   readonly workspaceId: string;
   readonly icpVersionHash: string;
   readonly entityKey: string;
   readonly factVersionHash: string;
+  readonly summaryRichnessTier?: SummaryRichnessTier;
 }
 
 export interface CachedFitEntry {
   readonly schemaVersion: 'fit-icp-cache/v1';
   readonly result: FitV3Result;
   readonly tier: 'fast' | 'escalated' | 'rule_veto';
+  readonly summaryRichnessTier?: SummaryRichnessTier;
+  readonly thinUnclassified?: boolean;
   readonly cachedAt: string;
 }
 
@@ -91,7 +130,8 @@ export function buildFitIcpCacheKey(parts: FitIcpCacheKeyParts): string {
     .digest('hex')
     .slice(0, 24);
   const factDigest = parts.factVersionHash.trim().toLowerCase().slice(0, 24);
-  return `${CACHE_KEY_PREFIX}:${ws}:${icpDigest}:${entityDigest}:${factDigest}`;
+  const baseKey = `${CACHE_KEY_PREFIX}:${ws}:${icpDigest}:${entityDigest}:${factDigest}`;
+  return parts.summaryRichnessTier ? `${baseKey}:${parts.summaryRichnessTier}` : baseKey;
 }
 
 export class InMemoryFitIcpCacheBackend implements FitIcpCacheBackend {
@@ -174,7 +214,12 @@ export class FitIcpCache {
     if (!raw) return null;
     try {
       const parsed: unknown = JSON.parse(raw);
-      return isValidCachedFitEntry(parsed) ? parsed : null;
+      if (!isValidCachedFitEntry(parsed)) return null;
+      // Never serve a previously cached mismatch that originated from a thin/unclassified stub.
+      if (parsed.thinUnclassified === true && parsed.result.verdict === 'mismatch') {
+        return null;
+      }
+      return parsed;
     } catch {
       return null;
     }
@@ -185,11 +230,17 @@ export class FitIcpCache {
     entry: Omit<CachedFitEntry, 'schemaVersion' | 'cachedAt'>,
     nowMs = Date.now(),
   ): Promise<void> {
+    // Defense-in-depth: refuse to cache thin/unclassified mismatch verdicts.
+    if (entry.thinUnclassified === true && entry.result.verdict === 'mismatch') {
+      return;
+    }
     const key = buildFitIcpCacheKey(parts);
     const payload = JSON.stringify({
       schemaVersion: 'fit-icp-cache/v1',
       result: entry.result,
       tier: entry.tier,
+      ...(entry.summaryRichnessTier ? { summaryRichnessTier: entry.summaryRichnessTier } : {}),
+      ...(entry.thinUnclassified !== undefined ? { thinUnclassified: entry.thinUnclassified } : {}),
       cachedAt: new Date(nowMs).toISOString(),
     } satisfies CachedFitEntry);
     try {

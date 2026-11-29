@@ -769,3 +769,150 @@ export function buildFeedbackLearningSummary(icp: {
     stats: readFeedbackStats(attrs.feedback_learning_stats),
   };
 }
+
+// ── Wave 4 Pillar 5.3: Outreach Reply / Opportunity -> ICP Scoring Calibration ──
+
+export type OutreachCalibrationEventType =
+  | 'outreach_reply_positive'
+  | 'opportunity_created'
+  | 'opportunity_won'
+  | 'outreach_hard_bounce';
+
+export interface IcpOutreachOutcomeCalibration {
+  readonly positiveSignals: number;
+  readonly negativeSignals: number;
+  readonly replyPositiveCount: number;
+  readonly opportunityCreatedCount: number;
+  readonly opportunityWonCount: number;
+  readonly hardBounceCount: number;
+  readonly industryScoreBias: Record<string, number>;
+  readonly countryScoreBias: Record<string, number>;
+  readonly processedEventIds: string[];
+  readonly lastEventAt: string | null;
+}
+
+const MAX_PROCESSED_OUTREACH_EVENT_IDS = 200;
+const MAX_CALIBRATION_SEGMENTS = 40;
+const MIN_SEGMENT_SCORE_BIAS = -10;
+const MAX_SEGMENT_SCORE_BIAS = 15;
+
+export function outreachOutcomeScoreDelta(eventType: OutreachCalibrationEventType): number {
+  switch (eventType) {
+    case 'outreach_reply_positive':
+      return 3;
+    case 'opportunity_created':
+      return 5;
+    case 'opportunity_won':
+      return 8;
+    case 'outreach_hard_bounce':
+      return -4;
+  }
+}
+
+function readSignedBiasMap(raw: unknown): Record<string, number> {
+  if (!isPlainRecord(raw)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const cleanKey = k.trim().slice(0, 120);
+    if (!cleanKey || typeof v !== 'number' || !Number.isFinite(v)) continue;
+    out[cleanKey] = Math.max(MIN_SEGMENT_SCORE_BIAS, Math.min(MAX_SEGMENT_SCORE_BIAS, Math.trunc(v)));
+    if (Object.keys(out).length >= MAX_CALIBRATION_SEGMENTS) break;
+  }
+  return out;
+}
+
+export function readOutreachOutcomeCalibration(existingAttributes: unknown): IcpOutreachOutcomeCalibration {
+  const attrs = isPlainRecord(existingAttributes) ? existingAttributes : {};
+  const raw = isPlainRecord(attrs.outreach_outcome_calibration) ? attrs.outreach_outcome_calibration : {};
+  const countOf = (v: unknown) =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.trunc(v) : 0;
+  const processedEventIds = Array.isArray(raw.processedEventIds)
+    ? raw.processedEventIds
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        .map((id) => id.trim().slice(0, 128))
+        .slice(-MAX_PROCESSED_OUTREACH_EVENT_IDS)
+    : [];
+  return {
+    positiveSignals: countOf(raw.positiveSignals),
+    negativeSignals: countOf(raw.negativeSignals),
+    replyPositiveCount: countOf(raw.replyPositiveCount),
+    opportunityCreatedCount: countOf(raw.opportunityCreatedCount),
+    opportunityWonCount: countOf(raw.opportunityWonCount),
+    hardBounceCount: countOf(raw.hardBounceCount),
+    industryScoreBias: readSignedBiasMap(raw.industryScoreBias),
+    countryScoreBias: readSignedBiasMap(raw.countryScoreBias),
+    processedEventIds,
+    lastEventAt: typeof raw.lastEventAt === 'string' ? raw.lastEventAt : null,
+  };
+}
+
+function bumpSegmentBias(
+  map: Record<string, number>,
+  rawKey: string | null | undefined,
+  delta: number,
+  uppercase = false,
+): Record<string, number> {
+  const scrubbed = scrubFeedbackPiiText(rawKey, 100);
+  if (!scrubbed || scrubbed.includes('[redacted]')) return map;
+  const key = uppercase ? scrubbed.toUpperCase() : scrubbed.toLowerCase();
+  const nextVal = Math.max(
+    MIN_SEGMENT_SCORE_BIAS,
+    Math.min(MAX_SEGMENT_SCORE_BIAS, (map[key] ?? 0) + delta),
+  );
+  const next = { ...map, [key]: nextVal };
+  const entries = Object.entries(next);
+  if (entries.length <= MAX_CALIBRATION_SEGMENTS) return next;
+  return Object.fromEntries(entries.slice(-MAX_CALIBRATION_SEGMENTS));
+}
+
+export function applyOutreachOutcomeCalibrationToAttributes(input: {
+  readonly existingAttributes: unknown;
+  readonly eventId: string;
+  readonly eventType: OutreachCalibrationEventType;
+  readonly industry: string | null;
+  readonly country: string | null;
+  readonly recordedAt: string;
+}): {
+  readonly deduplicated: boolean;
+  readonly scoreDeltaApplied: number;
+  readonly nextAttributes: Record<string, unknown>;
+  readonly calibration: IcpOutreachOutcomeCalibration;
+} {
+  const attrs = isPlainRecord(input.existingAttributes) ? { ...input.existingAttributes } : {};
+  const prev = readOutreachOutcomeCalibration(attrs);
+  const cleanEventId = input.eventId.trim().slice(0, 128);
+  if (prev.processedEventIds.includes(cleanEventId)) {
+    return {
+      deduplicated: true,
+      scoreDeltaApplied: 0,
+      nextAttributes: attrs,
+      calibration: prev,
+    };
+  }
+
+  const delta = outreachOutcomeScoreDelta(input.eventType);
+  const isPositive = input.eventType !== 'outreach_hard_bounce';
+  const nextCalibration: IcpOutreachOutcomeCalibration = {
+    positiveSignals: prev.positiveSignals + (isPositive ? 1 : 0),
+    negativeSignals: prev.negativeSignals + (isPositive ? 0 : 1),
+    replyPositiveCount: prev.replyPositiveCount + (input.eventType === 'outreach_reply_positive' ? 1 : 0),
+    opportunityCreatedCount:
+      prev.opportunityCreatedCount + (input.eventType === 'opportunity_created' ? 1 : 0),
+    opportunityWonCount: prev.opportunityWonCount + (input.eventType === 'opportunity_won' ? 1 : 0),
+    hardBounceCount: prev.hardBounceCount + (input.eventType === 'outreach_hard_bounce' ? 1 : 0),
+    industryScoreBias: bumpSegmentBias(prev.industryScoreBias, input.industry, delta, false),
+    countryScoreBias: bumpSegmentBias(prev.countryScoreBias, input.country, Math.sign(delta) * Math.min(3, Math.abs(delta)), true),
+    processedEventIds: [...prev.processedEventIds, cleanEventId].slice(-MAX_PROCESSED_OUTREACH_EVENT_IDS),
+    lastEventAt: input.recordedAt,
+  };
+
+  return {
+    deduplicated: false,
+    scoreDeltaApplied: delta,
+    nextAttributes: {
+      ...attrs,
+      outreach_outcome_calibration: nextCalibration,
+    },
+    calibration: nextCalibration,
+  };
+}
