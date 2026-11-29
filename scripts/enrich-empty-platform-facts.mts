@@ -46,6 +46,7 @@ import type { ModelGateway } from '../apps/api/src/model-gateway/model-gateway';
 import { buildGatewayProvider } from '../apps/api/src/model-gateway/model-providers.config';
 import { microusdFromTokens } from '../apps/api/src/model-gateway/model-token-cost';
 import {
+  formatSafeEnrichErrorReason,
   isHardWafOrErrorText,
   isWafOrStubWebsiteSummary,
   parseEnrichEmptyFactsArgs,
@@ -55,8 +56,10 @@ import {
   runEnrichEmptyPlatformFacts,
   SPA_THIN_VISIBLE_TEXT_THRESHOLD,
   type EmptyPlatformFactCandidateRow,
+  type EnrichEmptyFactsCliOptions,
   type EnrichExtractedProfileResult,
   type EnrichWebsiteFetchResult,
+  type PlatformSharedSqlClient,
 } from '../apps/api/src/shared-facts/index';
 
 const apiRequire = createRequire(new URL('../apps/api/package.json', import.meta.url));
@@ -326,6 +329,13 @@ function printUsage(): void {
   );
 }
 
+export function createCliEntityGraphRepository(
+  db: PlatformSharedSqlClient,
+  mode: EnrichEmptyFactsCliOptions['mode'],
+): PostgresEntityGraphRepository {
+  return new PostgresEntityGraphRepository(db, mode === 'execute' ? db : undefined);
+}
+
 async function main(): Promise<void> {
   const options = parseEnrichEmptyFactsArgs(process.argv.slice(2));
   if (options.help) {
@@ -344,7 +354,7 @@ async function main(): Promise<void> {
   }
 
   const db = createPrismaClient(dbUrl);
-  const repo = new PostgresEntityGraphRepository(db as never);
+  const repo = createCliEntityGraphRepository(db as never, options.mode);
   const gateway = options.mode === 'execute' ? createCliGateway() : null;
   const embeddings =
     options.mode === 'execute' && process.env.MODEL_GATEWAY_KEY?.trim()
@@ -430,8 +440,10 @@ const isDirectEntry =
   typeof process.argv[1] === 'string' &&
   import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isDirectEntry) {
-  main().catch(() => {
-    console.error('[enrich-empty-facts] fatal execution failure');
+  main().catch((err: unknown) => {
+    console.error(
+      `[enrich-empty-facts] fatal execution failure: ${formatSafeEnrichErrorReason(err)}`,
+    );
     process.exit(1);
   });
 }

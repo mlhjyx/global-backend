@@ -251,11 +251,82 @@ function roundCost(value: number): number {
 }
 
 /**
+ * Classifies fatal repository / privilege misconfiguration errors that affect 100% of writes
+ * and must abort `--execute` immediately instead of burning LLM/embedding tokens on a 0-write loop.
+ */
+export function isFatalPlatformEnrichError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message ?? '';
+  if (msg.includes('ADR003_PLATFORM_WRITER_REQUIRED')) return true;
+  const code = (err as { code?: unknown }).code;
+  const metaCode = (err as { meta?: { code?: unknown } }).meta?.code;
+  if (code === '42501' || code === '25006' || metaCode === '42501' || metaCode === '25006') {
+    return true;
+  }
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('permission denied for table') ||
+    lower.includes('permission denied for schema') ||
+    lower.includes('read-only transaction')
+  );
+}
+
+function redactUnsafeErrorToken(token: string): string {
+  const schemeIdx = token.indexOf('://');
+  if (schemeIdx > 0) {
+    const authorityStart = schemeIdx + 3;
+    const slashIdx = token.indexOf('/', authorityStart);
+    const authorityEnd = slashIdx >= 0 ? slashIdx : token.length;
+    const atIdx = token.lastIndexOf('@', authorityEnd - 1);
+    if (atIdx >= authorityStart) {
+      return `${token.slice(0, authorityStart)}[REDACTED]${token.slice(atIdx)}`;
+    }
+  }
+  const atIdx = token.indexOf('@');
+  if (atIdx > 0 && atIdx < token.length - 1) {
+    return '[REDACTED_EMAIL]';
+  }
+  const lower = token.toLowerCase();
+  if (
+    (lower.startsWith('sk-') && token.length >= 12) ||
+    lower.startsWith('ghp_') ||
+    lower.startsWith('eyj')
+  ) {
+    return '[REDACTED_TOKEN]';
+  }
+  return token;
+}
+
+/**
+ * Formats a bounded, credential- and email-redacted diagnostic reason for CLI logs.
+ * Uses linear scanning (no backtracking regex) so untrusted error strings are ReDoS-safe.
+ */
+export function formatSafeEnrichErrorReason(err: unknown): string {
+  const raw =
+    err instanceof Error
+      ? err.message
+        ? `${err.name}: ${err.message}`
+        : err.name
+      : typeof err === 'string'
+        ? err
+        : 'UNKNOWN_ERROR';
+  const collapsed = raw.replace(/[\r\n\t]+/gu, ' ').trim();
+  const redacted = collapsed
+    .split(' ')
+    .filter(Boolean)
+    .map(redactUnsafeErrorToken)
+    .join(' ');
+  if (!redacted) return 'UNKNOWN_ERROR';
+  return redacted.length > 200 ? `${redacted.slice(0, 200)}...` : redacted;
+}
+
+/**
  * Idempotent bounded enrichment runner for `platform_shared.company_fact` rows whose
  * `website_summary` is missing/thin (`< 80` chars) or `trade_role = 'unknown'` (Wave 3 Issue #4).
  *
  * Enforces:
  * - `--dry-run` default (0 network fetches, 0 LLM/embedding calls, 0 DB writes);
+ * - Pre-flight and in-loop fail-fast on fatal writer/privilege misconfiguration;
  * - Bounded sliding-window concurrency (`options.concurrency`);
  * - Hard CNY spend cap (`options.maxCostCny`);
  * - WAF / cookie-consent stub rejection;
@@ -264,18 +335,30 @@ function roundCost(value: number): number {
  */
 export async function runEnrichEmptyPlatformFacts(params: {
   readonly db: PlatformSharedSqlClient;
-  readonly repo: Pick<EntityGraphRepository, 'upsertEntityGraphFact'>;
+  readonly repo: Pick<EntityGraphRepository, 'upsertEntityGraphFact'> & {
+    readonly assertWriterConfigured?: () => void;
+  };
   readonly fetchWebsite: (row: EmptyPlatformFactCandidateRow) => Promise<EnrichWebsiteFetchResult>;
   readonly extractProfile: (
     row: EmptyPlatformFactCandidateRow,
     fetched: EnrichWebsiteFetchResult,
   ) => Promise<EnrichExtractedProfileResult>;
   readonly embeddings?: EnrichEmbeddingsPort | null;
+  readonly onDomainError?: (info: { readonly domain: string; readonly reason: string }) => void;
   readonly options: EnrichEmptyFactsCliOptions;
   readonly now?: () => Date;
 }): Promise<EnrichEmptyFactsStats> {
   const { db, repo, fetchWebsite, extractProfile, embeddings, options } = params;
   const now = params.now ?? (() => new Date());
+  const onDomainError =
+    params.onDomainError ??
+    ((info: { readonly domain: string; readonly reason: string }) => {
+      console.error(`[enrich-empty-facts] domain=${info.domain} error=${info.reason}`);
+    });
+
+  if (options.mode === 'execute') {
+    repo.assertWriterConfigured?.();
+  }
 
   const rows = await queryEmptySummaryCandidates(db, options);
   if (options.mode === 'dry-run' || rows.length === 0) {
@@ -307,6 +390,7 @@ export async function runEnrichEmptyPlatformFacts(params: {
   let errorCount = 0;
   let estimatedCostUsd = 0;
   let costCapHit = false;
+  let fatalError: unknown = null;
   let nextIndex = 0;
 
   const isOverCostCap = () =>
@@ -314,7 +398,7 @@ export async function runEnrichEmptyPlatformFacts(params: {
 
   const workerCount = Math.max(1, Math.min(options.concurrency, rows.length));
   const workers = Array.from({ length: workerCount }, async () => {
-    while (nextIndex < rows.length) {
+    while (!fatalError && nextIndex < rows.length) {
       if (isOverCostCap()) {
         costCapHit = true;
         break;
@@ -325,6 +409,7 @@ export async function runEnrichEmptyPlatformFacts(params: {
 
       try {
         const fetched = await fetchWebsite(row);
+        if (fatalError) break;
         if (fetched.robotsBlocked) {
           skippedRobotsCount += 1;
           continue;
@@ -344,6 +429,7 @@ export async function runEnrichEmptyPlatformFacts(params: {
         if (Number.isFinite(extracted.costUsd) && extracted.costUsd > 0) {
           estimatedCostUsd += extracted.costUsd;
         }
+        if (fatalError) break;
 
         const cleanSummary =
           extracted.summary && !isWafOrStubWebsiteSummary(extracted.summary)
@@ -394,7 +480,7 @@ export async function runEnrichEmptyPlatformFacts(params: {
         let factToWrite: EntityGraphFact = sanitized.fact;
         assertEntityGraphFactClean(factToWrite);
 
-        if (embeddings) {
+        if (embeddings && !fatalError) {
           const embedText = buildEntityGraphEmbeddingText(factToWrite);
           if (embedText) {
             try {
@@ -414,16 +500,26 @@ export async function runEnrichEmptyPlatformFacts(params: {
             }
           }
         }
+        if (fatalError) break;
 
         await repo.upsertEntityGraphFact(factToWrite, { nowMs: currentNow.getTime() });
         enrichedCount += 1;
-      } catch {
+      } catch (err) {
+        if (isFatalPlatformEnrichError(err)) {
+          fatalError ??= err;
+          break;
+        }
         errorCount += 1;
+        onDomainError({ domain: row.domain, reason: formatSafeEnrichErrorReason(err) });
       }
     }
   });
 
   await Promise.all(workers);
+
+  if (fatalError) {
+    throw fatalError;
+  }
 
   if (costCapHit && nextIndex < rows.length) {
     skippedCostCapCount += rows.length - nextIndex;
