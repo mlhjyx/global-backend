@@ -359,7 +359,6 @@ Bootstrap 由产品 owner/用户做**成对比较**（v3.2 §27.5）：
 
 - 访客分析受 region/consent 控制；**询盘正文与个人信息不得进入分析事件**。
 - **Search Console、Safe Browsing 状态监控**按 [06](06-security-abuse.md) 后续接入；sitemap/canonical/hreflang/JSON-LD/OG 继续归 **SEO/QA**（`seo_review` task）（v3.2 §22.3）。
-- **运维告警、SLO 与审计基线（target，v3.2 §30 补齐）**：告警与 SLO 至少覆盖 Demo P95/成功率、`build queue age`、`stuck lease`、provider error/rate-limit、`accepted-artifact cost`、`preview pointer mismatch`、`object/DB orphan`、domain/cert、published Claim expiry 与 inquiry abuse；任何自动回退、下架和模型晋级均写不可篡改审计事件。
 
 ## 8. CI 边界
 

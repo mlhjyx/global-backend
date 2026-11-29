@@ -25,7 +25,7 @@ ADR-024 replaces that normal-product gate with one product path in every
 managed environment: the SaaS Control Plane signs a one-time, short-lived,
 workspace/operation/request-bound Budget Grant (also site-bound when a Site
 already exists); this backend verifies and atomically consumes it, then performs durable reserve, settle, and append-only
-reconciliation. A valid product Grant does not authorize Codex/operator
+reconciliation. A valid product Grant does not authorize development agent or operator
 ad-hoc/evaluation dispatch, and ad-hoc/evaluation approval does not mint or
 replace a product Grant.
 
