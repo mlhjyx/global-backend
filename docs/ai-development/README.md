@@ -5,7 +5,7 @@
 > 生命周期：`GUIDE`
 > 维护 Owner：`OWN-DOC-GOV（当前 UNASSIGNED）`
 > 产品批准：[`DEC-AIDEV-001`](../governance/conflict-register.md#11-aidev-gate-1-已批准决策)
-> 最后核验：2026-07-25，`origin/main@3daa3ebf5fc8218a7006ffd8593e3ff86d3426d3` + `codex/codegraph-pilot` 实施候选
+> 最后核验：2026-11-29，`origin/main@3197c57a91d0957794fbdc45799cc14a32d9484c`
 
 这组指南把“只有业务需求、不会开发”转换成可审查的软件交付流程。产品负责人负责业务目标、优先级、风险取舍与验收；当前开发主体为 Claude Code（2026-09-21 起接替 Codex）；多模型协作时 Claude Code 主代理担任 Opus 总控，GPT、Gemini 子 Agent 只在总控指派下执行边界明确的任务（见[运行模型](operating-model.md) §10–§16）；Claude Code 负责把自然语言需求逐步编译为范围、设计、技术方案、代码、测试和可核验结果。
 
