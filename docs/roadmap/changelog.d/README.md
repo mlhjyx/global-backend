@@ -41,6 +41,8 @@ title: Replace the single-file changelog with one fragment per PR
 
 ## 汇编
 
+片段在汇编时会被删除，其他文档请链接对应 PR，或在汇编后链接 `changelog.md` 的对应条目。
+
 ```bash
 node scripts/changelog-assemble.mjs --dry-run   # 只列出将要写入的条目
 node scripts/changelog-assemble.mjs             # 写入 changelog.md 并删除片段
