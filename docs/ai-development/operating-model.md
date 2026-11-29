@@ -239,7 +239,7 @@ flowchart TD
 - 与现行授权或已批准政策冲突时，先查证、登记、提交裁决，不越权覆盖。
 - 只用于研发 Agent，不改变产品自身的 AI 运行模型、网关、预算、计费或安全架构。
 - 每次任务开始，确认当前工作区、真实仓库、任务书、现行 AGENTS、专项规范、有效决策、审批、在途任务和权威知识入口；复用已验证的事实和工具，按影响范围增量核验，不是每个任务都重做全量审计。
-- 《长期通用智能研发与任务执行总纲》v1.1 是本方法的历史来源，不并行生效。它的 §6 产品体验与设计原则不并入本指南正文，已承接到 SaaS [界面设计准则](https://github.com/mlhjyx/gain-saas/blob/main/docs/engineering/ui-design-guidelines.md@@ANCHOR@@)，读取与引用方式见 §12.7。
+- 《长期通用智能研发与任务执行总纲》v1.1 是本方法的历史来源，不并行生效。它的 §6 产品体验与设计原则不并入本指南正文，已承接到 SaaS [界面设计准则](https://github.com/mlhjyx/gain-saas/blob/main/docs/engineering/ui-design-guidelines.md#产品体验执行要求ux-01ux-16)，读取与引用方式见 §12.7。
 
 ### 10.2 五个载体
 
@@ -392,7 +392,7 @@ GPT、Gemini 等子 Agent 必须主动研究业务、产品、设计、源码、
 
 ### 12.7 产品体验规范的读取与引用
 
-- **何时读**：任务改动用户能看到的页面、流程、状态、文案、字段与金额展示、权限或费用提示、长任务进度时，产品、设计、前端、文案与体验验收角色读 SaaS [界面设计准则](https://github.com/mlhjyx/gain-saas/blob/main/docs/engineering/ui-design-guidelines.md@@ANCHOR@@)中与本任务相关的 UX 条目；组件、视觉与动效参数读 SaaS [设计系统](https://github.com/mlhjyx/gain-saas/blob/main/docs/engineering/ui-design-system.md)。只按任务读适用条目，不全文加载。没有界面影响的后端、CI 或运维任务不读，只继承与其影响有关的状态、权限、费用和合同要求。
+- **何时读**：任务改动用户能看到的页面、流程、状态、文案、字段与金额展示、权限或费用提示、长任务进度时，产品、设计、前端、文案与体验验收角色读 SaaS [界面设计准则](https://github.com/mlhjyx/gain-saas/blob/main/docs/engineering/ui-design-guidelines.md#产品体验执行要求ux-01ux-16)中与本任务相关的 UX 条目；组件、视觉与动效参数读 SaaS [设计系统](https://github.com/mlhjyx/gain-saas/blob/main/docs/engineering/ui-design-system.md)。只按任务读适用条目，不全文加载。没有界面影响的后端、CI 或运维任务不读，只继承与其影响有关的状态、权限、费用和合同要求。
 - **正式入口**：UX-01–UX-16 与六项专题要点的唯一正式来源是上面的界面设计准则；具体参数的正本是设计系统。Backend [`docs/frontend/`](../frontend/README.md) 是目标规范，只作为已有原则的引用来源。
 - **任务卡与验收**：沿用 §12.3 的六项字段，在 `acceptance` 写明适用规范的链接、适用的 UX 编号、场景、成功与异常条件和证据；验收记录分开写规则已承接、代码已实现、测试已通过、已合入、已部署与业务验收。不为 UX 编号新增字段、审批或检查任务。
 
