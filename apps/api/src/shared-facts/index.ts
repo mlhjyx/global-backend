@@ -167,6 +167,7 @@ export {
   DEFAULT_USD_TO_CNY_RATE,
   EMPTY_SUMMARY_MIN_CHARS,
   parseEnrichEmptyFactsArgs,
+  resolveCrawlerBaseUrl,
   resolvePlatformFactsWriterDatabaseUrl,
   runEnrichEmptyPlatformFacts,
   type EmptyPlatformFactCandidateRow,

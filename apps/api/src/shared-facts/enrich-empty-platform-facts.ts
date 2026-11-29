@@ -24,6 +24,7 @@ export interface EnrichEmptyFactsCliOptions {
   readonly maxCostCny: number;
   readonly usdToCnyRate: number;
   readonly json: boolean;
+  readonly help: boolean;
 }
 
 export interface EmptyPlatformFactCandidateRow {
@@ -112,9 +113,11 @@ export function parseEnrichEmptyFactsArgs(argv: readonly string[]): EnrichEmptyF
   let maxCostCny = DEFAULT_ENRICH_MAX_COST_CNY;
   let usdToCnyRate = DEFAULT_USD_TO_CNY_RATE;
   let json = false;
+  let help = false;
 
   for (const arg of argv) {
-    if (arg === '--execute') mode = 'execute';
+    if (arg === '--help' || arg === '-h') help = true;
+    else if (arg === '--execute') mode = 'execute';
     else if (arg === '--dry-run') mode = 'dry-run';
     else if (arg === '--json') json = true;
     else if (arg.startsWith('--limit=')) {
@@ -135,7 +138,21 @@ export function parseEnrichEmptyFactsArgs(argv: readonly string[]): EnrichEmptyF
     }
   }
 
-  return { mode, limit, country, concurrency, maxCostCny, usdToCnyRate, json };
+  return { mode, limit, country, concurrency, maxCostCny, usdToCnyRate, json, help };
+}
+
+/**
+ * Resolves the Crawl4AI service URL using runtime `CRAWLER_URL` first and falling
+ * back to `CRAWL4AI_URL`. When only `CRAWL4AI_URL` is configured, normalizes
+ * `env.CRAWLER_URL` so `crawlHtml()` consumes the same endpoint.
+ */
+export function resolveCrawlerBaseUrl(env: NodeJS.ProcessEnv = process.env): string | null {
+  const resolved = env.CRAWLER_URL?.trim() || env.CRAWL4AI_URL?.trim() || '';
+  if (!resolved) return null;
+  if (!env.CRAWLER_URL?.trim()) {
+    env.CRAWLER_URL = resolved;
+  }
+  return resolved;
 }
 
 /**

@@ -254,10 +254,132 @@ describe('website-watch-register-command (Wave 3 Issue #2 auto watch registratio
             icpId: ICP,
             companies: [
               { companyId: C1, domain: 'solarclarity.com', name: 'SolarClarity B.V.', region: 'NL' },
+              { companyId: C2, domain: 'already.de', name: 'Already GmbH', region: 'DE' },
             ],
           },
         }),
       }),
     );
+  });
+
+  it('reconciles partial overlap (6 already-watched + 4 missing = 10 total) without undercounting watchesRegistered', async () => {
+    const companies = Array.from({ length: 10 }, (_, idx) => ({
+      id: `40000000-0000-4000-8000-0000000000${String(idx + 10)}`,
+      domain: `solar-${idx + 1}.de`,
+      name: `Solar ${idx + 1} GmbH`,
+      region: 'DE',
+    }));
+    const existingKeys = new Set(companies.slice(0, 6).map((c) => `web_watch:${c.domain}`));
+    let emittedPayload: unknown = null;
+    const updatedStats: Array<Record<string, unknown>> = [];
+
+    const tx = {
+      canonicalCompany: {
+        findFirst: vi.fn(async ({ where }: { where: { id: string } }) => {
+          const match = companies.find((c) => c.id === where.id);
+          return match
+            ? { id: match.id, status: 'ACTIVE', domain: match.domain, name: match.name, dedupeKey: match.domain }
+            : null;
+        }),
+        findUnique: vi.fn(async ({ where }: { where: { id: string } }) => {
+          const match = companies.find((c) => c.id === where.id);
+          return match
+            ? { id: match.id, status: 'ACTIVE', domain: match.domain, name: match.name, dedupeKey: match.domain }
+            : null;
+        }),
+      },
+      suppressionRecord: { findMany: vi.fn(async () => []) },
+      $executeRaw: vi.fn(async () => 1),
+      $queryRaw: vi.fn(async () => [{ id: RUN }]),
+      outboxEvent: {
+        findFirst: vi.fn(async () => null),
+        create: vi.fn(async ({ data }: { data: { payload: unknown } }) => {
+          emittedPayload = data.payload;
+          return { id: BigInt(10) };
+        }),
+      },
+      discoveryRun: {
+        findUnique: vi.fn(async () => ({
+          id: RUN,
+          stats: {
+            watchesRegistered: 6,
+            streaming: { stages: { l2TopKEnrich: { watchesRegistered: 6, enriched: 10 } } },
+          },
+        })),
+        update: vi.fn(async ({ data }: { data: { stats: Record<string, unknown> } }) => {
+          updatedStats.push(data.stats);
+          return { id: RUN };
+        }),
+      },
+    };
+    const prisma = {
+      dataProvider: { findUnique: vi.fn(async () => ({ status: 'ENABLED' })) },
+      monitoredSource: {
+        findMany: vi.fn(async () => Array.from(existingKeys).map((sourceKey) => ({ sourceKey }))),
+      },
+      withWorkspace: async <T>(_ws: string, cb: (client: typeof tx) => Promise<T>) => cb(tx),
+    };
+
+    const queued = await enqueueWebsiteWatchesViaOutbox(prisma as never, {
+      workspaceId: WS,
+      runId: RUN,
+      icpId: ICP,
+      companies,
+    });
+    expect(queued).toEqual({ alreadyRegistered: 6, enqueued: 4 });
+    expect(emittedPayload).toMatchObject({
+      runId: RUN,
+      icpId: ICP,
+      companies: expect.arrayContaining([
+        expect.objectContaining({ domain: 'solar-1.de' }),
+        expect.objectContaining({ domain: 'solar-10.de' }),
+      ]),
+    });
+
+    const platformWriter = {
+      $queryRaw: vi.fn(async () => [VALID_PLATFORM_WRITER_PRINCIPAL]),
+      monitoredSource: {
+        findUnique: vi.fn(async ({ where }: { where: { sourceKey: string } }) =>
+          existingKeys.has(where.sourceKey) ? { id: `ms-${where.sourceKey}` } : null,
+        ),
+        create: vi.fn(async ({ data }: { data: { sourceKey: string } }) => {
+          existingKeys.add(data.sourceKey);
+          return { id: `ms-${data.sourceKey}` };
+        }),
+      },
+    };
+    const dispatchResult = await dispatchWebsiteWatchRegisterCommand(
+      {
+        relayDb: {
+          dataProvider: { findUnique: vi.fn(async () => ({ status: 'ENABLED' })) },
+          sourcePolicy: { findMany: vi.fn(async () => []) },
+        } as never,
+        platformWriter: platformWriter as never,
+        runState: new WebsiteWatchRunUpdater(prisma as never),
+      },
+      {
+        workspaceId: WS,
+        aggregateId: RUN,
+        schemaVersion: 1,
+        payload: emittedPayload,
+      },
+    );
+
+    expect(dispatchResult).toEqual({
+      totalWatched: 10,
+      created: 4,
+      alreadyActive: 6,
+      skipped: 0,
+    });
+    expect(updatedStats).toHaveLength(1);
+    expect(updatedStats[0]).toMatchObject({
+      watchesRegistered: 10,
+      streaming: { stages: { l2TopKEnrich: { watchesRegistered: 10, enriched: 10 } } },
+    });
+  });
+
+  it('WebsiteWatchRunUpdater fails closed when PrismaService is unavailable', async () => {
+    const updater = new WebsiteWatchRunUpdater(undefined);
+    expect(await updater.companyAllowed(WS, C1)).toBe(false);
   });
 });

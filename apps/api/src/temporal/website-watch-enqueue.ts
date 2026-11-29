@@ -46,7 +46,7 @@ export class WebsiteWatchRunUpdater implements WebsiteWatchRunStatePort {
   constructor(@Optional() private readonly prisma?: PrismaService) {}
 
   async companyAllowed(workspaceId: string, companyId: string): Promise<boolean> {
-    if (!this.prisma) return true;
+    if (!this.prisma) return false;
     return this.prisma
       .withWorkspace(workspaceId, (tx) =>
         companyMayUseExternalProcessing(tx, workspaceId, companyId),
@@ -190,16 +190,21 @@ export async function enqueueWebsiteWatchesViaOutbox(
 
     const enqueued = await prisma.withWorkspace(input.workspaceId, async (tx) => {
       if (typeof tx.outboxEvent?.create !== 'function') return 0;
-      const eligible: WebsiteWatchCandidate[] = [];
-      for (const candidate of missingCandidates) {
+      const eligibleAll: WebsiteWatchCandidate[] = [];
+      let missingEligibleCount = 0;
+      for (const candidate of deduped) {
         const allowed = await companyMayUseExternalProcessing(
           tx,
           input.workspaceId,
           candidate.companyId,
         );
-        if (allowed) eligible.push(candidate);
+        if (!allowed) continue;
+        eligibleAll.push(candidate);
+        if (!existingKeys.has(`${WEB_WATCH_KEY}:${candidate.domain}`)) {
+          missingEligibleCount += 1;
+        }
       }
-      if (eligible.length === 0) return 0;
+      if (missingEligibleCount === 0) return 0;
 
       if (typeof tx.outboxEvent.findFirst === 'function') {
         const existingCmd = await tx.outboxEvent.findFirst({
@@ -213,9 +218,12 @@ export async function enqueueWebsiteWatchesViaOutbox(
           },
           select: { id: true },
         });
-        if (existingCmd) return eligible.length;
+        if (existingCmd) return missingEligibleCount;
       }
 
+      // Enqueue ALL eligible companies (existing + missing, up to MAX_WEBSITE_WATCH_BATCH) so the
+      // relay idempotently counts alreadyActive + created and reconciles watchesRegistered accurately
+      // under Math.max without undercounting partial overlap.
       await tx.outboxEvent.create({
         data: {
           workspaceId: input.workspaceId,
@@ -229,11 +237,11 @@ export async function enqueueWebsiteWatchesViaOutbox(
           payload: {
             runId: input.runId,
             icpId: input.icpId,
-            companies: eligible,
+            companies: eligibleAll,
           } as unknown as Prisma.InputJsonValue,
         },
       });
-      return eligible.length;
+      return missingEligibleCount;
     });
 
     return {

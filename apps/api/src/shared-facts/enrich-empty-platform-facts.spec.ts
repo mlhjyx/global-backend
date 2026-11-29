@@ -3,6 +3,7 @@ import { InMemoryEntityGraphRepository } from './entity-graph-inmemory.repositor
 import { EMBEDDING_DIMENSIONS } from './entity-graph-model';
 import {
   parseEnrichEmptyFactsArgs,
+  resolveCrawlerBaseUrl,
   resolvePlatformFactsWriterDatabaseUrl,
   runEnrichEmptyPlatformFacts,
   type EmptyPlatformFactCandidateRow,
@@ -62,6 +63,7 @@ describe('enrich-empty-platform-facts (Wave 3 Issue #4 CLI helper)', () => {
       maxCostCny: 10,
       usdToCnyRate: 7.2,
       json: false,
+      help: false,
     });
 
     expect(
@@ -81,7 +83,20 @@ describe('enrich-empty-platform-facts (Wave 3 Issue #4 CLI helper)', () => {
       maxCostCny: 5.5,
       usdToCnyRate: 7.2,
       json: true,
+      help: false,
     });
+
+    expect(parseEnrichEmptyFactsArgs(['--help'])).toMatchObject({ help: true });
+    expect(parseEnrichEmptyFactsArgs(['-h'])).toMatchObject({ help: true });
+
+    const envFromCrawler = { CRAWLER_URL: 'http://crawl4ai:11235', CRAWL4AI_URL: 'http://legacy:11235' };
+    expect(resolveCrawlerBaseUrl(envFromCrawler)).toBe('http://crawl4ai:11235');
+
+    const envFromLegacyAlias: NodeJS.ProcessEnv = { CRAWL4AI_URL: 'http://crawl4ai:11235' };
+    expect(resolveCrawlerBaseUrl(envFromLegacyAlias)).toBe('http://crawl4ai:11235');
+    expect(envFromLegacyAlias.CRAWLER_URL).toBe('http://crawl4ai:11235');
+
+    expect(resolveCrawlerBaseUrl({})).toBeNull();
 
     expect(
       parseEnrichEmptyFactsArgs(['--limit=99999', '--concurrency=99', '--country=INVALID']),

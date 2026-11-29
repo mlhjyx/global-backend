@@ -50,6 +50,7 @@ import {
   isWafOrStubWebsiteSummary,
   parseEnrichEmptyFactsArgs,
   PostgresEntityGraphRepository,
+  resolveCrawlerBaseUrl,
   resolvePlatformFactsWriterDatabaseUrl,
   runEnrichEmptyPlatformFacts,
   SPA_THIN_VISIBLE_TEXT_THRESHOLD,
@@ -172,7 +173,7 @@ async function fetchPublicCompanyWebsite(
   const needsCrawl4ai =
     !html || rawStub || isThinHtmlPage(rawVisible) || isSpaShellHtml(html, rawVisible);
 
-  if (needsCrawl4ai && process.env.CRAWL4AI_URL?.trim()) {
+  if (needsCrawl4ai && resolveCrawlerBaseUrl()) {
     const candidates = [finalUrl];
     const www = buildWwwFallbackUrl(finalUrl);
     if (www && www !== finalUrl) candidates.push(www);
@@ -277,8 +278,36 @@ function createCliGateway(): Pick<ModelGateway, 'generateStructured'> | null {
   };
 }
 
+function printUsage(): void {
+  console.log(
+    [
+      'Usage: pnpm exec tsx --tsconfig apps/api/tsconfig.json scripts/enrich-empty-platform-facts.mts [options]',
+      '',
+      'Options:',
+      '  --dry-run             Inspect candidate count only (default; zero web/LLM/DB writes)',
+      '  --execute             Fetch public websites, extract objective profile, embed 1024d, and upsert',
+      '  --limit=200           Max candidate rows to scan (1..5000, default 200)',
+      '  --country=DE          Optional ISO-2 country filter (e.g. DE, NL, IT)',
+      '  --concurrency=6       Bounded parallel company fetch/extract workers (1..16, default 6)',
+      '  --max-cost-cny=10     Hard budget ceiling in 人民币 ¥ CNY (default 10)',
+      '  --usd-to-cny=7.2      USD->CNY conversion rate for budget tracking (default 7.2)',
+      '  --json                Emit structured JSON summary',
+      '  --help, -h            Show this help message and exit 0',
+      '',
+      'Environment:',
+      '  PLATFORM_WRITER_DATABASE_URL / CUSTOMER_WORKER_OPS_DATABASE_URL / DATABASE_URL (non-app_user for --execute)',
+      '  CRAWLER_URL (or CRAWL4AI_URL) for SPA fallback rendering',
+      '  MODEL_GATEWAY_URL + MODEL_GATEWAY_KEY for LLM extraction and 1024d embeddings',
+    ].join('\n'),
+  );
+}
+
 async function main(): Promise<void> {
   const options = parseEnrichEmptyFactsArgs(process.argv.slice(2));
+  if (options.help) {
+    printUsage();
+    return;
+  }
   const dbUrl = resolvePlatformFactsWriterDatabaseUrl(process.env, options.mode);
   if (!dbUrl) {
     console.error(
