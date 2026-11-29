@@ -94,6 +94,10 @@
 
 > 现役注记（2026-11-28）。上述数据隔离约束按 ADR-011 原文保留。`gain-saas` 当前在同一套 [Prisma schema](https://github.com/mlhjyx/gain-saas/blob/main/apps/server/prisma/schema.prisma) 中维护 Workspace、Qgo、Sao 与 OpportunityOutcome。现役主状态按本节记录，最终 QGO 宿主仍由 `PRD4-D4` 裁决。
 
+### 个人数据隔离红线
+
+**严禁个人数据跨租户去重。** 联系人、邮箱、电话、个人画像等个人数据（PII）只能在所属租户内识别和去重，禁止跨工作空间合并、比对或复用。租户对象存储按 `ws/{workspace_id}/` 前缀隔离，禁止跨租户做内容去重。ADR-003 的跨租户共享层（`platform_shared`）只存企业级公开事实，禁止写入个人数据。
+
 ## 4A. Site Builder 产品面与当前边界【2026-07-24 真值】
 
 - **本仓负责**：注册建站、建站档案/素材/知识库、SiteSpec、固定 DAG 的 Temporal 构建、封闭组件渲染、预览与后续不可变 Release/发布能力；AI 只能执行有界 Task，不使用自由 Planner。
