@@ -259,7 +259,7 @@ PRD 4.0（L0 产品宪章 §9.4，目前在私有目录，入库待 `PRD4-D10`�
 
 | Decision ID | 主题 | 状态 | Decision Owner | 拍板日期与落地 / 未决原因 |
 |---|---|---|---|---|
-| `PRD4-D1` | Site Builder 正式冻结（文档、CI、ruleset） | `OPEN_DECISION` | `OWN-PRODUCT` | 2026-09-23 只说「维持现状」；ruleset 仍要求 `renderer visual scope`；ruleset 改动须随本项一并授权 |
+| `PRD4-D1` | Site Builder 正式冻结（文档、CI、ruleset） | `OPEN_DECISION` | `OWN-PRODUCT` | 2026-09-23 只说「维持现状」；ruleset 仍要求 `renderer visual scope`；ruleset 改动须随本项一并授权  2026-11-30 注（O-F `D1.1`）：固定源码中 SaaS 普通租户尚无建站入口，引擎已有鉴权的建站受理和独立预览路由。J8 的正式验收缺少普通租户适用范围，须确认启用 SaaS 到预览的一期或书面豁免。卡片定位见 §11.2 所列 G5 收尾「九条旅程对 D2 的依赖」建站行与 O-F `D1.1`。 |
 | `PRD4-D2` | R4 平台授权冻结范围 | `RESOLVED` | `OWN-PRODUCT` | 2026-10-10 拍板冻结；**2026-10-31 产品负责人重开，当日完成迁移**：平台权威（机器 token、capability、撤销与恢复通道）已从 GrowthOS 迁到 gain-saas，GrowthOS 九容器退役（卷保留）。撤销投递链 2026-11-01 用真实 committed Grant 实测打通（含自动触发与受审计重开，[live 证据](../evidence/2026-11-01-platform-revocation-autotrigger-live.md)），`BLOCKED_PENDING_BACKEND_4A4` 不再成立。schedule 是否恢复运行仍是单独决定。计划与阶段见 gain-saas `docs/technical/r4-platform-authority-migration.md` |
 | `PRD4-D3` | 客户写入准入与 platform Worker 就绪解耦 | `RESOLVED` | `OWN-PRODUCT` | 2026-10-10 拍板方案 A；#627 于 2026-10-11 上线；方案 C 另立任务 |
 | `PRD4-D4` | QGO 宿主（本仓最小 `opportunity` 模块 vs GrowthOS） | `OPEN_DECISION` | `OWN-PRODUCT` | RL3 前定；PRD 4.0 L0/L1 建议本仓、2026-10-11 精读建议 GrowthOS、ADR-001 现行是 SaaS，三处相反（2026-11-28 注：GrowthOS 已于 2026-10-31 退役；现役 QGO/SAO/CommercialOutcome 源码与主状态当前在 `gain-saas`，见 `apps/server/src/qgo/qgo.service.ts`；未来宿主归属维持 `OPEN_DECISION`，变更后端边界仍须修订 `ADR-001` 并三方书面确认） |
@@ -278,6 +278,33 @@ PRD 4.0（L0 产品宪章 §9.4，目前在私有目录，入库待 `PRD4-D10`�
 | `PRD4-D17` | 只追加表的 `app_user` 权限漂移 | `RESOLVED` | `OWN-PRODUCT` | 2026-10-10 并入 PRD4-D18 的设计，#621 上线后逐表核对零差异 |
 | `PRD4-D18` | 无 RLS 平台表的 `app_user` 写权限 | `RESOLVED_WITH_REMEDIATION` | `OWN-PRODUCT` | 2026-10-09 拍板；#619、#621 于 2026-10-10 上线；平台写入者授权（L4-G23）已于 2026-11-01 随平台准入 v2（#706）上线闭合（真实 `PLATFORM_GRANT` 行 + 迁移自带写入者授权自检）；恢复平台 schedule 仍须产品负责人单独拍板 |
 | `PRD4-D19` | Raw 记录保留期 | `OPEN_DECISION` | `OWN-PRODUCT` | 代码与真库均为 365 天；PRD 4.0 L0/L3 建议 365 天，2026-10-11 精读建议 90 天 + 回执长期，两案并列待定 |
+
+## 11.2 O-F 产品待决事项（2026-11-30 登记）
+
+以下事项在相关功能后续设计、开发或发布前裁决。建站一期验收范围见 §11.1 的 `PRD4-D1`。G5 已结束。是否纳入 GainOS Next 待其产品方案明确后判断。值班、重放批准与执行角色须有具名授权，现役重放和数据库写入须依原审批办理。
+
+原卡按 `/global/deliverables/global-governance/global-governance-20261128/g5/closeout.md` 的「D2 集中裁决」定位。GG-08 A、GG-27 A 的批准依据见同文件「2026-11-29 产品负责人确认与实施」。O-F 小题详见 `/global/deliverables/ci-cd-engineering-reconstruction/cicd-20261130/o-f-decision-cards.md`，现状采用该决策单的固定源码证据。
+
+| Decision ID | 待决问题 | 状态 | Decision Owner | 现状 | 影响 | 决策卡定位 |
+|---|---|---|---|---|---|---|
+| `GG-08.1` | 同公司回复后，停发是否延伸至未来新起的跟进？ | `OPEN_DECISION` | `OWN-PRODUCT` | 现有同空间公司匹配停发覆盖在途任务。 | 待定范围影响 J6 新跟进的准发判定。 | 原卡 `GG-08`，O-F `08.1` |
+| `GG-08.2` | 回执缺失时，谁可凭什么证据确认未发？ | `OPEN_DECISION` | `OWN-PRODUCT` | 准发会记录 `UNCONFIRMED`，确认未发后的重签由本空间管理员处理。 | 确认权限和证据未定，J6 的不明回执处置缺验收条件。 | 原卡 `GG-08`，O-F `08.2` |
+| `GG-27.1` | 谁可按寻源 Run 查看供应商用量与费用，能看哪些字段？ | `OPEN_DECISION` | `OWN-PRODUCT` | 现有运营对账按空间和日期汇总，逐 Run 的实际读权待核对。 | J7、J9 的逐次对账缺角色和数据范围。 | 原卡 `GG-27`，O-F `27.1` |
+| `GG-27.2` | 什么覆盖证据足以把一段时间的成本标为已核对？ | `OPEN_DECISION` | `OWN-PRODUCT` | 已批准的运营对账规则将未知金额留空，实际可见行和供应商凭证覆盖待核对。 | J7、J9 缺少确认期间对账完整的验收口径。 | 原卡 `GG-27`，O-F `27.2` |
+| `GG-27.3` | 供应商晚到或更正费用时，已出具的报表如何呈现修订？ | `OPEN_DECISION` | `OWN-PRODUCT` | 获客 2.1 已规定按原操作和时间修订技术账，保留完成事件的提交时快照。 | J7、J9 缺报表修订、签收和追溯规则。 | 原卡 `GG-27`，O-F `27.3` |
+| `GG-05.1` | 匿名注册查重应返回什么提示及公开字段？ | `OPEN_DECISION` | `OWN-PRODUCT` | 现行合同规定一企一空间并引导有效邀请，固定源码中的企业冲突响应带已有空间信息。 | J1 的注册引导和最小披露需要共同验收。 | 原卡 `GG-05 / GG-06`，O-F `05.1` |
+| `GG-06.1` | 普通成员有哪些正式建档、改档、备料和送审权限？ | `OPEN_DECISION` | `OWN-PRODUCT` | 成员动作声明与部分企业档案和资料 BFF 写路由的角色范围不一致。 | J2 企业档案及 J4 涉及该角色表的环节缺逐动作验收依据。 | 原卡 `GG-05 / GG-06`，O-F `06.1` |
+| `GG-07.1` | 预占后价格变化时，本次任务按哪个价目版本结算？ | `OPEN_DECISION` | `OWN-PRODUCT` | 现有预占记录金额，结算重读活跃价目。 | J7 的预占、扣点及差额退回缺统一验收口径。 | 原卡 `GG-07`，O-F `07.1` |
+| `GG-07.2` | 计费动作缺价时应适用什么受理规则？ | `OPEN_DECISION` | `OWN-PRODUCT` | 现有预占无活跃价格卡时返回免费，建档和画像已按现行合同免费。 | J7 缺少区分缺价故障与明确免费的验收规则。 | 原卡 `GG-07`，O-F `07.2` |
+| `GG-07.3` | 引擎可能已受理且请求超时时，如何处置钱包预占？ | `OPEN_DECISION` | `OWN-PRODUCT` | 寻源入口对受理不明保留预占，通用 BFF 上游异常时可释放。 | J3、J7 的受理恢复缺少统一的预占和余额预期。 | 原卡 `GG-07`，O-F `07.3` |
+| `GG-07.4` | 预占到期仍未核清且结果晚到时，何时可退点或扣点？ | `OPEN_DECISION` | `OWN-PRODUCT` | 当前会清扫过期预占，预占释放后收到的终态不会再次结算。 | J3、J7 缺到期、迟到终态与余额一致性验收口径。 | 原卡 `GG-07`，O-F `07.4` |
+| `GG-09.1` | 谁可查看隔离事件，能看哪些诊断字段？ | `OPEN_DECISION` | `OWN-PRODUCT` | 持久入箱即可 ACK，应用失败耗尽重试后可隔离，固定源码未见通用运营查询入口。 | J3–J6 的相关恢复场景及 J9 缺少诊断权限与字段验收口径。 | 原卡 `GG-09`，O-F `09.1` |
+| `GG-09.2` | 哪些隔离事件可以重放，由谁批准、谁执行？ | `OPEN_DECISION` | `OWN-PRODUCT` | 派生副作用与 `APPLIED` 同事务，固定源码未见通用人工重放入口。 | 相关恢复场景缺事件范围、具名授权和验收依据。 | 原卡 `GG-09`，O-F `09.2` |
+| `GG-10.1` | 运营应保留哪些平台读写动作，授权写入由哪个接口或角色执行？ | `OPEN_DECISION` | `OWN-PRODUCT` | 运营和租户会话已分开，固定源码中常规运营写入仍使用 owner 池。 | J9 缺实际数据库角色最小权限的验收依据。 | 原卡 `GG-10`，O-F `10.1` |
+| `GG-10.2` | R4 围栏读取和安装分别由哪个具名服务角色承担？ | `OPEN_DECISION` | `OWN-PRODUCT` | 固定源码由同一 owner 池读取围栏及调用安装函数，实际角色绑定待核对。 | J9 的围栏分权、审计和回退缺可核验的角色依据。 | 原卡 `GG-10`，O-F `10.2` |
+| `GG-12.1` | SaaS 应如何入账与排序建站累计成本事件？ | `OPEN_DECISION` | `OWN-PRODUCT` | 引擎发累计快照，同一修订号可能对应不同内容，SaaS 固定源码仍读取旧金额字段。 | J8 重复、乱序和同修订号冲突时的成本投影缺验收规则。 | 原卡 `GG-12`，O-F `12.1` |
+| `GG-12.2` | 建站实际费用按什么精度入账，超限和未知如何表示？ | `OPEN_DECISION` | `OWN-PRODUCT` | 引擎事件使用微美元字符串，SaaS 旧金额转换含舍入和截顶。 | J8 缺金额精度、上限和异常金额的验收口径。 | 原卡 `GG-12`，O-F `12.2` |
+| `GG-12.3` | 建站历史成本从哪个日期或哪些 BuildRun 起补账？ | `OPEN_DECISION` | `OWN-PRODUCT` | 旧消费分支可能已处理事件而未写入金额，历史证据覆盖待核对。 | J8 缺历史补账范围、可核验依据和验收条件。 | 原卡 `GG-12`，O-F `12.3` |
 
 ## 12. 关闭冲突的证据要求
 
