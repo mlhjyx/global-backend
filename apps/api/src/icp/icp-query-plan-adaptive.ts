@@ -55,11 +55,15 @@ export async function loadAdaptiveQueryPlanSignals(
     return { targetCountryIso2s, industryCode, banditArms: [], coverageHistory: [] };
   }
 
+  const banditCountryScope =
+    targetCountryIso2s.length === 1 ? (targetCountryIso2s[0] ?? null) : null;
+
   const [banditArms, coverageHistory] = await Promise.all([
     loadBanditSourceYieldArms(tx, {
       workspaceId: input.workspaceId,
       icpId: input.icpId,
-      country: targetCountryIso2s[0] ?? null,
+      country: banditCountryScope,
+      countries: targetCountryIso2s,
       industryCode,
       providerKeys: input.providerKeys,
     }).catch(() => [] as BanditSourceArmInput[]),
@@ -83,11 +87,13 @@ export function resolveAdaptiveBanditPlan(
   const hasBanditHistory = signals.banditArms.some(
     (arm) => arm.recalledCandidates > 0 || (arm.totalAttempts ?? 0) > 0 || arm.circuitOpen === true,
   );
+  const banditCountryScope =
+    signals.targetCountryIso2s.length === 1 ? (signals.targetCountryIso2s[0] ?? null) : null;
   const banditPlan: BanditSourceAllocationPlan | undefined = hasBanditHistory
     ? allocateBanditSourceQuotas({
         arms: signals.banditArms,
         totalQuota: MAX_QUERY_PLANNER_QUERIES,
-        country: signals.targetCountryIso2s[0] ?? null,
+        country: banditCountryScope,
         industryCode: signals.industryCode,
       })
     : undefined;
