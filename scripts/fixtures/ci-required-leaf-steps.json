@@ -1,0 +1,565 @@
+{
+  "description": "Pinned job and step conditions of every required leaf job in .github/workflows/ci.yml (PR 4a M2 static contract). A step that must run unconditionally has if=null. Any change here must be a deliberate, reviewed gate change: weakening a condition is a gate downgrade.",
+  "source": ".github/workflows/ci.yml",
+  "jobs": {
+    "build-test-core": {
+      "if": "${{ !cancelled() }}",
+      "steps": [
+        {
+          "step": "Fail closed when renderer scope evaluation did not succeed",
+          "if": null
+        },
+        {
+          "step": "uses: actions/checkout",
+          "if": null
+        },
+        {
+          "step": "uses: pnpm/action-setup",
+          "if": null
+        },
+        {
+          "step": "uses: actions/setup-node",
+          "if": null
+        },
+        {
+          "step": "Install (frozen lockfile)",
+          "if": null
+        },
+        {
+          "step": "Docs governance（structure · links · status · evidence）",
+          "if": null
+        },
+        {
+          "step": "Memory control transaction tests",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Development candidate trust and conservative budget contracts",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "ContractGraph extractor tests and deterministic full-repository gate",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Prisma generate（build/test 依赖 @prisma/client 类型）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "File and complexity budget gate（G9）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "API Postgres suite coverage gate（G15）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Module dependency boundary gate（G16）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Unsafe raw SQL gate（G17）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Lint（eslint flat config，typescript-eslint）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Build（nest build = tsc 全量类型检查）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Site Builder isolated zero-dispatch evaluation boundary",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Generate and verify API build attestation",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Verify build and test steps left the tree clean",
+          "if": null
+        }
+      ]
+    },
+    "build-test-unit": {
+      "if": "${{ !cancelled() }}",
+      "steps": [
+        {
+          "step": "Fail closed when renderer scope evaluation did not succeed",
+          "if": null
+        },
+        {
+          "step": "uses: actions/checkout",
+          "if": null
+        },
+        {
+          "step": "uses: pnpm/action-setup",
+          "if": null
+        },
+        {
+          "step": "uses: actions/setup-node",
+          "if": null
+        },
+        {
+          "step": "Install (frozen lockfile)",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Prisma generate（test 依赖 @prisma/client 类型）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Build API（部分单测读取 apps/api/dist 产物）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Test（vitest 纯单测）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Verify unit tests left the tree clean",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        }
+      ]
+    },
+    "build-test-pg": {
+      "if": "${{ !cancelled() }}",
+      "steps": [
+        {
+          "step": "Fail closed when renderer scope evaluation did not succeed",
+          "if": null
+        },
+        {
+          "step": "uses: actions/checkout",
+          "if": null
+        },
+        {
+          "step": "uses: pnpm/action-setup",
+          "if": null
+        },
+        {
+          "step": "uses: actions/setup-node",
+          "if": null
+        },
+        {
+          "step": "Install (frozen lockfile)",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false' || needs.renderer-visual-scope.outputs.run_db_tests == 'true'"
+        },
+        {
+          "step": "Prisma generate",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false' || needs.renderer-visual-scope.outputs.run_db_tests == 'true'"
+        },
+        {
+          "step": "Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Prisma drift gate（datamodel ⇄ migrations，基线允许清单）",
+          "if": "needs.renderer-visual-scope.outputs.run_db_tests == 'true'"
+        },
+        {
+          "step": "Migration integrity gate（G2）",
+          "if": "needs.renderer-visual-scope.outputs.run_db_tests == 'true'"
+        },
+        {
+          "step": "RLS catalog gate（G5）",
+          "if": "needs.renderer-visual-scope.outputs.run_db_tests == 'true'"
+        },
+        {
+          "step": "Runtime lease principal PostgreSQL permissions",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Suppression lock Prisma PostgreSQL semantics",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Raw SQL parameter types on PostgreSQL",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Raw source company-site policy on PostgreSQL",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Generic operation artifact subject RLS on PostgreSQL",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Governance tables read-only for app_user on PostgreSQL",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "app_user table privileges on PostgreSQL",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Market candidate persistence and feedback on PostgreSQL",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Market candidate generation controlled protocol on PostgreSQL",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Run-event seq advisory lock on PostgreSQL",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Sanctions operator refresh on PostgreSQL",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "ADR-003 platform_shared boundary & Outbox PG NOTIFY wakeup on PostgreSQL",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Platform schedule config internal_db Kill Switch & ACL on PostgreSQL",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        }
+      ]
+    },
+    "build-test-pg-disposable": {
+      "if": "${{ !cancelled() }}",
+      "steps": [
+        {
+          "step": "Fail closed when renderer scope evaluation did not succeed",
+          "if": null
+        },
+        {
+          "step": "uses: actions/checkout",
+          "if": null
+        },
+        {
+          "step": "uses: pnpm/action-setup",
+          "if": null
+        },
+        {
+          "step": "uses: actions/setup-node",
+          "if": null
+        },
+        {
+          "step": "Install (frozen lockfile)",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Prisma generate",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Discovery company materialization activation on PostgreSQL",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Discovery run pool cap on PostgreSQL",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        }
+      ]
+    },
+    "build-test-manufacturer": {
+      "if": "${{ !cancelled() }}",
+      "steps": [
+        {
+          "step": "Fail closed when renderer scope evaluation did not succeed",
+          "if": null
+        },
+        {
+          "step": "uses: actions/checkout",
+          "if": null
+        },
+        {
+          "step": "uses: pnpm/action-setup",
+          "if": null
+        },
+        {
+          "step": "uses: actions/setup-node",
+          "if": null
+        },
+        {
+          "step": "Install (frozen lockfile)",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Prisma generate",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Manufacturer HTML producer, Broker, PostgreSQL and MinIO contract",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        }
+      ]
+    },
+    "db-tests-service": {
+      "if": "${{ !cancelled() && needs.renderer-visual-scope.outputs.run_db_tests != 'false' }}",
+      "steps": [
+        {
+          "step": "Fail closed when renderer scope evaluation did not succeed",
+          "if": null
+        },
+        {
+          "step": "uses: actions/checkout",
+          "if": null
+        },
+        {
+          "step": "uses: pnpm/action-setup",
+          "if": null
+        },
+        {
+          "step": "uses: actions/setup-node",
+          "if": null
+        },
+        {
+          "step": "Install (frozen lockfile)",
+          "if": null
+        },
+        {
+          "step": "Prisma generate",
+          "if": null
+        },
+        {
+          "step": "Migrate service database",
+          "if": null
+        },
+        {
+          "step": "DB test manifest spec",
+          "if": null
+        },
+        {
+          "step": "Docs freshness spec",
+          "if": null
+        },
+        {
+          "step": "Service-backed DB tests",
+          "if": null
+        }
+      ]
+    },
+    "db-tests-isolated": {
+      "if": "${{ !cancelled() && needs.renderer-visual-scope.outputs.run_db_tests != 'false' }}",
+      "steps": [
+        {
+          "step": "Fail closed when renderer scope evaluation did not succeed",
+          "if": null
+        },
+        {
+          "step": "uses: actions/checkout",
+          "if": null
+        },
+        {
+          "step": "uses: pnpm/action-setup",
+          "if": null
+        },
+        {
+          "step": "uses: actions/setup-node",
+          "if": null
+        },
+        {
+          "step": "Install (frozen lockfile)",
+          "if": null
+        },
+        {
+          "step": "Prisma generate",
+          "if": null
+        },
+        {
+          "step": "Pre-pull pgvector image（platform-signed-revocation 使用 --pull=never）",
+          "if": null
+        },
+        {
+          "step": "Isolated DB tests（self-provisioned pgvector）",
+          "if": null
+        }
+      ]
+    },
+    "build-test-oci": {
+      "if": "${{ !cancelled() }}",
+      "steps": [
+        {
+          "step": "Fail closed when renderer scope evaluation did not succeed",
+          "if": null
+        },
+        {
+          "step": "uses: actions/checkout",
+          "if": null
+        },
+        {
+          "step": "uses: actions/setup-node",
+          "if": null
+        },
+        {
+          "step": "Build and inspect immutable OCI runtime",
+          "if": "needs.renderer-visual-scope.outputs.run_oci == 'true'"
+        },
+        {
+          "step": "Worker fail-closed runtime smoke",
+          "if": "needs.renderer-visual-scope.outputs.run_oci == 'true'"
+        },
+        {
+          "step": "Renderer read-only OCI smoke",
+          "if": "needs.renderer-visual-scope.outputs.run_oci == 'true'"
+        }
+      ]
+    },
+    "build-test-renderer": {
+      "if": "${{ !cancelled() }}",
+      "steps": [
+        {
+          "step": "Fail closed when renderer scope evaluation did not succeed",
+          "if": null
+        },
+        {
+          "step": "uses: actions/checkout",
+          "if": null
+        },
+        {
+          "step": "uses: pnpm/action-setup",
+          "if": null
+        },
+        {
+          "step": "uses: actions/setup-node",
+          "if": null
+        },
+        {
+          "step": "Install (frozen lockfile)",
+          "if": null
+        },
+        {
+          "step": "Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）",
+          "if": null
+        },
+        {
+          "step": "Prisma generate（multilingual smoke 依赖 apps/api/dist 类型）",
+          "if": "needs.renderer-visual-scope.outputs.run_visual != 'false'"
+        },
+        {
+          "step": "Build（nest build = tsc 全量类型检查）",
+          "if": "needs.renderer-visual-scope.outputs.run_visual != 'false'"
+        },
+        {
+          "step": "Renderer contract tests",
+          "if": null
+        },
+        {
+          "step": "Renderer fixture Astro build matrix",
+          "if": "needs.renderer-visual-scope.outputs.run_visual == 'true'"
+        },
+        {
+          "step": "Renderer qualified component visual regression（375 · 768 · 1440）",
+          "if": "needs.renderer-visual-scope.outputs.run_visual == 'true'"
+        },
+        {
+          "step": "Renderer multilingual smoke build",
+          "if": "needs.renderer-visual-scope.outputs.run_visual == 'true'"
+        }
+      ]
+    },
+    "build-test-temporal-go": {
+      "if": "${{ !cancelled() }}",
+      "steps": [
+        {
+          "step": "Fail closed when renderer scope evaluation did not succeed",
+          "if": null
+        },
+        {
+          "step": "uses: actions/checkout",
+          "if": null
+        },
+        {
+          "step": "Native Temporal reader server（verified modules · offline race · build）",
+          "if": "needs.renderer-visual-scope.outputs.run_temporal_go == 'true'"
+        }
+      ]
+    },
+    "contracts": {
+      "if": "${{ !cancelled() }}",
+      "steps": [
+        {
+          "step": "Fail closed when renderer scope evaluation did not succeed",
+          "if": null
+        },
+        {
+          "step": "Docs-only fast path（契约面未变化）",
+          "if": "needs.renderer-visual-scope.outputs.run_code == 'false'"
+        },
+        {
+          "step": "uses: actions/checkout",
+          "if": null
+        },
+        {
+          "step": "uses: pnpm/action-setup",
+          "if": null
+        },
+        {
+          "step": "uses: actions/setup-node",
+          "if": null
+        },
+        {
+          "step": "Install (frozen lockfile)",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Prisma generate",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Build API",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Export OpenAPI（code-first 单一真值）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Drift check（提交的 openapi.json 必须与代码一致且被跟踪）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Spectral lint（error 级即失败）",
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "Read immutable base contract",
+          "if": "github.event_name == 'pull_request' || github.event_name == 'push'"
+        },
+        {
+          "step": "Record breaking change approval",
+          "if": "(github.event_name == 'pull_request' || github.event_name == 'push') && needs.renderer-visual-scope.outputs.run_code != 'false'"
+        },
+        {
+          "step": "oasdiff breaking（事件基线）",
+          "if": "(github.event_name == 'pull_request' || github.event_name == 'push') && needs.renderer-visual-scope.outputs.run_code != 'false' && steps.breaking_waiver.outputs.waived != 'true'"
+        },
+        {
+          "step": "oasdiff breaking（已获批豁免比较）",
+          "if": "(github.event_name == 'pull_request' || github.event_name == 'push') && needs.renderer-visual-scope.outputs.run_code != 'false' && steps.breaking_waiver.outputs.waived == 'true'"
+        },
+        {
+          "step": "Publish breaking comparison report",
+          "if": "${{ !cancelled() && (success() || failure()) && (steps.oasdiff_breaking_enforced.outcome != 'skipped' || steps.oasdiff_breaking_waived.outcome != 'skipped') }}"
+        }
+      ]
+    }
+  }
+}

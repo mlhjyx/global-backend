@@ -199,9 +199,6 @@ test("oasdiff breaking is policy-bound to the reviewed v0.1.17 commit, privacy c
       "waived step accidentally sets fail-on ERR",
       (value) =>
         value.replace(
-          "      - name: oasdiff breaking（已获批豁免比较）\n        id: oasdiff_breaking_waived",
-          "      - name: oasdiff breaking（已获批豁免比较）\n        id: oasdiff_breaking_waived",
-        ).replace(
           /(- name: oasdiff breaking（已获批豁免比较）[\s\S]*?revision: packages\/contracts\/openapi\/openapi\.json\n)/u,
           "$1          fail-on: ERR\n",
         ),
@@ -217,15 +214,17 @@ test("oasdiff breaking is policy-bound to the reviewed v0.1.17 commit, privacy c
         value.replace(/          output-to-file: oasdiff-breaking-report\.txt\n/u, ""),
     ],
   ]) {
+    const mutated = mutate(workflow);
+    assert.notStrictEqual(mutated, workflow, `mutation did not apply: ${description}`);
     assert.throws(
-      () => assertOasdiffPolicy(policy, mutate(workflow)),
+      () => assertOasdiffPolicy(policy, mutated),
       assert.AssertionError,
       description,
     );
   }
 });
 
-test("push:main resolves breaking-change-approved strictly from merged PR targeting main, fails closed on missing/non-main PR, and waived breaking exits 0 end-to-end", () => {
+test("push:main resolves breaking-change-approved strictly from merged PR targeting main, fails closed on missing/non-main PR, and the selected waived step lets breaking pass with the report published", () => {
   const workflow = read(".github/workflows/ci.yml");
   const waiverScript = stepRunBody(
     namedStepBlock(workflow, "Record breaking change approval"),
@@ -346,8 +345,11 @@ process.exit(1);
           }),
       );
 
-      // Dispatch the exact mutually exclusive step selected by `waived`, executing the
-      // pinned v0.1.17 entrypoint contract (`if [ -n "$fail_on" ]; then --fail-on $fail_on; fi`).
+      // Dispatch the exact mutually exclusive step selected by `waived`. The exit code
+      // below stands in for the pinned v0.1.17 action (`if [ -n "$fail_on" ]; then
+      // --fail-on $fail_on; fi`); its real behaviour was measured separately against
+      // the action image built at the pinned SHA (oasdiff v1.32.1): breaking with
+      // fail-on ERR exits 1, breaking with fail-on empty exits 0, both write the report.
       const useWaivedStep = waiverOutputs.waived === "true";
       const selectedWith = useWaivedStep ? waivedWith : enforcedWith;
       const failOnInput = selectedWith.get("fail-on") ?? "";

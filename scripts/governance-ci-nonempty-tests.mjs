@@ -1,11 +1,33 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
+import { resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const REPORTER_PATH = fileURLToPath(import.meta.url);
+
+// Node runs each target file in its own process. A file that registers no
+// tests is reported only as a synthetic file-level entry whose `name` is the
+// path exactly as given on the command line (often repository-relative, e.g.
+// `scripts/foo.spec.mjs`) while `file` is absolute, so the two are compared
+// after resolving `name` against this reporter's working directory, which is
+// the working directory of the `node --test` invocation.
+function isFileLevelEntry(data) {
+  return (
+    typeof data.file === "string" &&
+    typeof data.name === "string" &&
+    resolve(data.name) === resolve(data.file)
+  );
+}
 
 /**
  * Zero-dependency `node:test` stream reporter AND `run -- <cmd...>` CLI guard
  * that fails closed when a test invocation executes 0 real test cases or when
  * any target test file registers 0 tests / skips all of its tests.
+ *
+ * In `run` mode the wrapper injects this reporter through NODE_OPTIONS, so
+ * every `node --test` / `tsx --test` / `node --import tsx --test` process the
+ * wrapped package script starts applies the per-file check above. The text
+ * check on the captured output remains for Vitest summaries.
  */
 export default async function* nonemptyNodeTestReporter(source) {
   let realExecuted = 0;
@@ -18,8 +40,7 @@ export default async function* nonemptyNodeTestReporter(source) {
 
     if (event.type === "test:pass" && !data.skip && !data.todo) {
       const isProcessWrapperPass =
-        typeof data.file === "string" &&
-        data.name === data.file &&
+        isFileLevelEntry(data) &&
         data.line === 1 &&
         data.column === 1 &&
         data.details?.type !== "suite";
@@ -30,8 +51,7 @@ export default async function* nonemptyNodeTestReporter(source) {
       }
     } else if (event.type === "test:fail" && !data.skip && !data.todo) {
       const isProcessWrapperFail =
-        typeof data.file === "string" &&
-        data.name === data.file &&
+        isFileLevelEntry(data) &&
         data.line === 1 &&
         data.column === 1 &&
         data.details?.type !== "suite";
@@ -95,6 +115,21 @@ export function verifyCapturedRunnerOutput(combinedOutput) {
   return { ok: true, reason: null };
 }
 
+export function guardedNodeOptions(existing = "") {
+  if (/["\\\s]/.test(REPORTER_PATH)) {
+    throw new Error(
+      `reporter path cannot be passed through NODE_OPTIONS: ${REPORTER_PATH}`,
+    );
+  }
+  const guardFlags = [
+    "--test-reporter=spec",
+    "--test-reporter-destination=stdout",
+    `--test-reporter=${REPORTER_PATH}`,
+    "--test-reporter-destination=stderr",
+  ].join(" ");
+  return [String(existing ?? "").trim(), guardFlags].filter(Boolean).join(" ");
+}
+
 function runWrappedCommand(argv) {
   const sep = argv.indexOf("--");
   const cmdArgs = sep >= 0 ? argv.slice(sep + 1) : argv.slice(1);
@@ -106,6 +141,7 @@ function runWrappedCommand(argv) {
   }
   const childEnv = { ...process.env };
   delete childEnv.NODE_TEST_CONTEXT;
+  childEnv.NODE_OPTIONS = guardedNodeOptions(childEnv.NODE_OPTIONS);
   const result = spawnSync(cmdArgs[0], cmdArgs.slice(1), {
     encoding: "utf8",
     env: childEnv,

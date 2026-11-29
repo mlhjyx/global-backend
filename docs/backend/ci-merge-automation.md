@@ -150,7 +150,7 @@ fail-safe 全部执行；变更路径使用 NUL 分隔并禁用 rename folding�
   只有全部改动都落在 `docs/`、已登记非 CI `.github/` 文件、代理元数据目录或根目录四份说明文档时才跳过（`.gitleaks.toml` 与 `.gitleaksignore` 位于 `Dockerfile` 构建上下文内，触发 `run_oci=true` 与 `run_code=true`）；任何代码、基础设施或未登记路径都会重建镜像，新增目录不会被静默漏掉。API build、单测、attestation 生成与 renderer contract tests 不受影响，始终执行。
 - `run_db_tests`：覆盖 `.github/workflows/ci.yml`、`.github/required-contexts.json`、`infra/postgres/*`、`packages/db/*`、`apps/api/*`、`packages/contracts/*`、`scripts/*`、其余已登记运行时配置与根包管理文件及未登记路径。`db-tests-service` 与 `db-tests-isolated`（1/2、2/2）均接入 `build · typecheck · test` 的 `needs`，仅在 `run_db_tests == 'false'` 时允许 `skipped`，其余任何非 `success` 状态一律使汇聚失败。
 
-该拓扑由 `scripts/governance-ci-topology.spec.mjs` 进行确定性结构合同校验与提取脚本行为测试（含临时 git 仓库真实执行 scope 脚本、换 `base` 双 diff 取并集验证及汇聚 DB 裁决矩阵）；同时各必需叶子内的 `vitest` 与 `node --test` / `tsx --test` 套件均接入零用例失败守卫（`scripts/governance-vitest-nonempty-reporter.mjs` 与 `scripts/governance-ci-nonempty-tests.mjs`），实际执行 0 个测试或目标套件整包跳过即在叶子内直接失败。
+该拓扑由 `scripts/governance-ci-topology.spec.mjs` 进行确定性结构合同校验与提取脚本行为测试（含临时 git 仓库真实执行 scope 脚本、换 `base` 双 diff 取并集验证及汇聚 DB 裁决矩阵），并按 `scripts/fixtures/ci-required-leaf-steps.json` 逐条锁定各必需叶子的作业与步骤条件（必须无条件执行的步骤记为 `null`），改动任一条件都须同步改该清单并经审查；同时各必需叶子内的 `vitest` 与 `node --test` / `tsx --test` 套件均接入零用例失败守卫（`scripts/governance-vitest-nonempty-reporter.mjs` 与 `scripts/governance-ci-nonempty-tests.mjs`），实际执行 0 个测试、任一目标文件未注册测试或整包跳过即在叶子内直接失败；经 `governance-ci-nonempty-tests.mjs run --` 包装的包脚本由包装器通过 `NODE_OPTIONS` 把同一逐文件检查注入其启动的每个 `node:test` 进程。
 
 `run_code` 是文档快通道分类器：只有当全部改动都落在 `docs/`、根 Markdown 说明文档与
 代理元数据目录时才为 `false`；`.github/`、`.gitleaks.toml`、`.gitleaksignore`、`scripts/`、任何代码或未登记路径一律为 `true`，

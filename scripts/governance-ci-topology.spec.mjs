@@ -5,6 +5,7 @@ import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { parseWorkflowSurface } from "./governance-ci-downgrade.mjs";
 import { createSafeGitEnvironment } from "./safe-git-environment.mjs";
 
 const repositoryRoot = new URL("../", import.meta.url);
@@ -220,6 +221,90 @@ test("every live required build job fails when its scope dependency is not succe
     assert.equal(
       firstStep,
       "      - name: Fail closed when renderer scope evaluation did not succeed",
+    );
+  }
+});
+
+function requiredLeafStepSurface(workflowText) {
+  const surface = parseWorkflowSurface(workflowText);
+  const aggregator = surface.jobs.get("build-test");
+  assert.ok(aggregator, "build-test aggregator job is missing");
+  const leafIds = aggregator.needs.filter((id) => id !== "renderer-visual-scope");
+  const jobs = {};
+  for (const id of leafIds) {
+    const job = surface.jobs.get(id);
+    assert.ok(job, `required leaf job is missing: ${id}`);
+    jobs[id] = {
+      if: job.ifCondition ?? null,
+      steps: job.steps.map((step) => ({
+        step: step.name ?? `uses: ${String(step.uses).split("@")[0]}`,
+        if: step.ifCondition ?? null,
+      })),
+    };
+  }
+  return jobs;
+}
+
+test("required leaf jobs keep their pinned job and step conditions, including unconditional steps", async () => {
+  const [ciWorkflow, pinnedText] = await Promise.all([
+    readRepositoryFile(".github/workflows/ci.yml"),
+    readRepositoryFile("scripts/fixtures/ci-required-leaf-steps.json"),
+  ]);
+  const pinned = JSON.parse(pinnedText);
+  assert.equal(pinned.source, ".github/workflows/ci.yml");
+  const actual = requiredLeafStepSurface(ciWorkflow);
+  assert.deepEqual(
+    Object.keys(actual).sort(),
+    Object.keys(pinned.jobs).sort(),
+    "every job the build-test aggregator needs (except the scope classifier) must be pinned",
+  );
+  for (const [jobId, expected] of Object.entries(pinned.jobs)) {
+    assert.deepEqual(
+      actual[jobId],
+      expected,
+      `required leaf ${jobId} job/step conditions drifted from scripts/fixtures/ci-required-leaf-steps.json; a weakened condition is a gate downgrade`,
+    );
+  }
+
+  // Review r3 counter-examples: each single edit must break the pin.
+  const serviceStep = "      - name: Service-backed DB tests\n        run: node scripts/run-db-tests.mjs --group service\n";
+  const contractGraphIf =
+    "      - name: ContractGraph extractor tests and deterministic full-repository gate\n        if: needs.renderer-visual-scope.outputs.run_code != 'false'\n";
+  for (const [description, mutate] of [
+    [
+      "schedule-only condition added to the unconditional service DB test step",
+      (value) =>
+        value.replace(
+          serviceStep,
+          "      - name: Service-backed DB tests\n        if: github.event_name == 'schedule'\n        run: node scripts/run-db-tests.mjs --group service\n",
+        ),
+    ],
+    [
+      "ContractGraph tests moved from the code scope to the visual scope",
+      (value) =>
+        value.replace(
+          contractGraphIf,
+          "      - name: ContractGraph extractor tests and deterministic full-repository gate\n        if: needs.renderer-visual-scope.outputs.run_visual == 'true'\n",
+        ),
+    ],
+    [
+      "unit test step loses its scope condition",
+      (value) =>
+        value.replace(
+          "      - name: Test（vitest 纯单测）\n        if: needs.renderer-visual-scope.outputs.run_code != 'false'\n",
+          "      - name: Test（vitest 纯单测）\n",
+        ),
+    ],
+  ]) {
+    const mutated = mutate(ciWorkflow);
+    assert.notEqual(mutated, ciWorkflow, `mutation did not apply: ${description}`);
+    const mutatedSurface = requiredLeafStepSurface(mutated);
+    assert.ok(
+      Object.entries(pinned.jobs).some(
+        ([jobId, expected]) =>
+          JSON.stringify(mutatedSurface[jobId]) !== JSON.stringify(expected),
+      ),
+      `pinned conditions must reject: ${description}`,
     );
   }
 });

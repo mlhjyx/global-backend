@@ -79,6 +79,48 @@ test("node:test non-empty reporter fails closed on empty files, all-skipped file
     const okRes = runWithGuard([directSpec, suiteSpec]);
     assert.equal(okRes.status, 0, okRes.stderr);
     assert.equal(okRes.stderr, "");
+
+    // CI passes repository-relative paths, so the synthetic file-level pass of
+    // an empty file carries a relative name and an absolute file. The guard
+    // must reject it exactly as for absolute paths.
+    const runRelativeWithGuard = (files) =>
+      spawnSync(
+        process.execPath,
+        [
+          "--test",
+          "--test-reporter=spec",
+          "--test-reporter-destination=stdout",
+          `--test-reporter=${nodeReporterPath}`,
+          "--test-reporter-destination=stderr",
+          ...files,
+        ],
+        { cwd: dir, encoding: "utf8", env: cleanEnv },
+      );
+    for (const [label, files] of [
+      ["relative empty file", ["empty.spec.mjs"]],
+      ["relative all-skipped file", ["skipped.spec.mjs"]],
+      ["relative mixed valid + empty", ["direct.spec.mjs", "empty.spec.mjs"]],
+      ["relative ./ empty file", ["./empty.spec.mjs"]],
+    ]) {
+      const res = runRelativeWithGuard(files);
+      assert.equal(res.status, 1, `${label} must fail closed`);
+      assert.match(res.stderr, /\[ZERO_TESTS_GUARD\]/, label);
+    }
+    const relativeOk = runRelativeWithGuard(["direct.spec.mjs", "suite.spec.mjs"]);
+    assert.equal(relativeOk.status, 0, relativeOk.stderr);
+    assert.equal(relativeOk.stderr, "");
+
+    // An aggregate spec that only imports other spec modules (the
+    // governance-contracts.spec.mjs pattern) reports its tests under the
+    // imported files' paths; it executes real tests and must pass.
+    writeFileSync(
+      join(dir, "aggregate.spec.mjs"),
+      'import "./direct.spec.mjs";\nimport "./suite.spec.mjs";\n',
+      "utf8",
+    );
+    const aggregateOk = runRelativeWithGuard(["aggregate.spec.mjs"]);
+    assert.equal(aggregateOk.status, 0, aggregateOk.stderr);
+    assert.equal(aggregateOk.stderr, "");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -182,4 +224,71 @@ test("CLI wrapper mode rejects zero-pass TAP/Vitest outputs and non-zero command
     { encoding: "utf8" },
   );
   assert.equal(okCli.status, 0);
+});
+
+test("CLI wrapper injects the per-file guard into every node:test process the wrapped command starts", () => {
+  const cliPath = join(root, "scripts/governance-ci-nonempty-tests.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "nonempty-cli-wrapper-"));
+  try {
+    writeFileSync(join(dir, "empty.spec.mjs"), "export const placeholder = 1;\n", "utf8");
+    writeFileSync(
+      join(dir, "skipped.spec.mjs"),
+      'import test from "node:test";\ntest("skipped case", { skip: true }, () => {});\n',
+      "utf8",
+    );
+    writeFileSync(
+      join(dir, "direct.spec.mjs"),
+      'import test from "node:test";\ntest("executes", () => {});\n',
+      "utf8",
+    );
+    // Stand-in for `tsx --test`: a launcher process that starts `node --test`
+    // with an extra loader flag and inherits NODE_OPTIONS, as tsx does.
+    writeFileSync(
+      join(dir, "launcher.mjs"),
+      [
+        'import { spawnSync } from "node:child_process";',
+        "const res = spawnSync(process.execPath, [\"--import\", \"data:text/javascript,\", \"--test\", ...process.argv.slice(2)], { stdio: \"inherit\" });",
+        "process.exit(res.status ?? 1);",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    delete env.NODE_OPTIONS;
+    const wrap = (...command) =>
+      spawnSync(process.execPath, [cliPath, "run", "--", ...command], {
+        cwd: dir,
+        encoding: "utf8",
+        env,
+      });
+    const node = process.execPath;
+
+    for (const [label, command] of [
+      ["node --test empty file", [node, "--test", "empty.spec.mjs"]],
+      ["node --test all-skipped file", [node, "--test", "skipped.spec.mjs"]],
+      ["node --test mixed valid + empty", [node, "--test", "direct.spec.mjs", "empty.spec.mjs"]],
+      ["node --import loader --test empty file", [node, "--import", "data:text/javascript,", "--test", "empty.spec.mjs"]],
+      ["launcher-started node --test empty file", [node, "launcher.mjs", "empty.spec.mjs"]],
+      ["package-script shell running node --test empty file", ["sh", "-c", `"${node}" --test empty.spec.mjs`]],
+      ["package-script shell chaining a valid run and an empty run", ["sh", "-c", `"${node}" --test direct.spec.mjs && "${node}" --test empty.spec.mjs`]],
+    ]) {
+      const res = wrap(...command);
+      assert.notEqual(res.status, 0, `${label} must fail closed`);
+      assert.match(res.stderr, /\[ZERO_TESTS_GUARD\]/, label);
+    }
+
+    for (const [label, command] of [
+      ["node --test valid file", [node, "--test", "direct.spec.mjs"]],
+      ["launcher-started node --test valid file", [node, "launcher.mjs", "direct.spec.mjs"]],
+      ["package-script shell running node --test valid file", ["sh", "-c", `"${node}" --test direct.spec.mjs`]],
+    ]) {
+      const res = wrap(...command);
+      assert.equal(res.status, 0, `${label}: ${res.stderr}`);
+      assert.doesNotMatch(res.stderr, /\[ZERO_TESTS_GUARD\]/, label);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
