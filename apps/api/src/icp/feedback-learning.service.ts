@@ -47,11 +47,11 @@ export interface RecordOutreachOutcomeResult {
   readonly recordedAt: string;
 }
 
-const RAW_EMAIL_IN_FIELD_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/iu;
-
 function assertNoRawEmailField(value: string | undefined, fieldName: string): void {
   if (!value) return;
-  if (value.includes('@') || RAW_EMAIL_IN_FIELD_RE.test(value)) {
+  // Linear O(n) check (avoids polynomial ReDoS on untrusted strings); none of these
+  // non-PII identifier/domain/tag fields may ever contain '@' or an email address.
+  if (value.includes('@')) {
     throw new BadRequestException({
       error: {
         code: 'VALIDATION_ERROR',

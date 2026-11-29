@@ -338,7 +338,10 @@ export function parseLeadsScoredPayload(
   return { scored: object.scored as number, queues: normalized };
 }
 
-const RAW_EMAIL_PATTERN = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/iu;
+function containsRawEmailAddress(value: string): boolean {
+  // Linear O(n) scan without backtracking regexes (CodeQL js/polynomial-redos safe).
+  return value.includes('@');
+}
 
 export function parseOutreachOutcomePayload(
   payload: unknown,
@@ -353,7 +356,7 @@ export function parseOutreachOutcomePayload(
   if (typeof object.eventId !== 'string' || object.eventId.trim().length === 0 || object.eventId.length > 128) {
     throw new MemoryPayloadError('eventId must be a 1..128 string');
   }
-  if (RAW_EMAIL_PATTERN.test(object.eventId)) {
+  if (containsRawEmailAddress(object.eventId)) {
     throw new MemoryPayloadError('eventId must not contain personal email addresses');
   }
   if (
@@ -394,7 +397,7 @@ export function parseOutreachOutcomePayload(
     }
     const trimmed = val.trim();
     if (!trimmed) return undefined;
-    if (RAW_EMAIL_PATTERN.test(trimmed)) {
+    if (containsRawEmailAddress(trimmed)) {
       throw new MemoryPayloadError(`${key} must not contain personal email addresses`);
     }
     return trimmed;

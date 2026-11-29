@@ -26,7 +26,6 @@ import {
 export const DEFAULT_COVERAGE_LOOKBACK_DAYS = 90;
 export const DEFAULT_COVERAGE_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
 const COVERAGE_CACHE_KEY_PREFIX = 'qcov:v1';
-const EMAIL_SCRUB_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/giu;
 const PHONE_SCRUB_RE = /(?:\+?\d[\d\s().-]{7,18}\d)/gu;
 
 /**
@@ -219,8 +218,11 @@ function asRecord(value: unknown): Record<string, unknown> {
 }
 
 function scrubZeroPiiToken(raw: string): string {
-  return raw
-    .replace(EMAIL_SCRUB_RE, '')
+  const withoutEmails = raw
+    .split(/\s+/u)
+    .filter((token) => !token.includes('@'))
+    .join(' ');
+  return withoutEmails
     .replace(PHONE_SCRUB_RE, '')
     .replace(/[!?.,;:()[\]{}"'«»„“”]+/gu, ' ')
     .replace(/\s+/gu, ' ')

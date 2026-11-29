@@ -401,11 +401,15 @@ function sanitizeCountryCode(raw: string | null | undefined): string {
   return /^[A-Z]{2}$/u.test(cleaned) ? cleaned : 'GLOBAL';
 }
 
-const BANDIT_EMAIL_SCRUB_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/giu;
+function stripEmailTokensLinear(raw: string): string {
+  return raw
+    .split(/\s+/u)
+    .filter((token) => !token.includes('@'))
+    .join(' ');
+}
 
 function sanitizeIndustryCode(raw: string | null | undefined): string {
-  const cleaned = (raw ?? '')
-    .replace(BANDIT_EMAIL_SCRUB_RE, ' ')
+  const cleaned = stripEmailTokensLinear(raw ?? '')
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9_.:-]+/gu, '_')
