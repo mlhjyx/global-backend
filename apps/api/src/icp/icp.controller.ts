@@ -27,7 +27,9 @@ import { FeedbackLearningService } from './feedback-learning.service';
 import {
   FEEDBACK_SUMMARY_SCHEMA,
   RECORD_FEEDBACK_RESPONSE_SCHEMA,
+  RECORD_OUTREACH_OUTCOME_RESPONSE_SCHEMA,
   RecordIcpFeedbackDto,
+  RecordOutreachOutcomeDto,
 } from './dto/feedback-learning.dto';
 import { IcpRejudgeService } from './icp-rejudge.service';
 import { RejudgeIcpLeadsDto, RejudgeIcpLeadsResponseDto } from './icp-rejudge.dto';
@@ -418,6 +420,23 @@ export class IcpController {
     @Param('icpId', ParseUUIDPipe) icpId: string,
   ) {
     return envelope(await this.feedbackLearning!.getSummary(ctx, icpId));
+  }
+
+  @Post('icps/outcomes/outreach')
+  @RequireScopes('acquisition:review')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: '接收外联正向回复、商机推进或硬退信结果，幂等写入线索结果、记忆回写并校准 ICP 打分权重',
+    description:
+      '由 gain-saas 外联/商机主链以标准租户 Bearer JWT（acquisition:review）调用，严禁传入未脱敏个人邮箱或姓名；icpId 与 leadId 至少提供其一（缺 icpId 时按 leadId 自动反查），按 eventId 幂等去重，自动落库 lead_outcome、校准 ICP 打分偏置与来源质量 EMA，并投递零 PII OutreachOutcomeRecorded 记忆事件。',
+  })
+  @ApiBody({ type: RecordOutreachOutcomeDto })
+  @ApiEnvelope(RECORD_OUTREACH_OUTCOME_RESPONSE_SCHEMA)
+  async recordOutreachOutcome(
+    @Ctx() ctx: RequestContext,
+    @Body() dto: RecordOutreachOutcomeDto,
+  ) {
+    return envelope(await this.feedbackLearning!.recordOutreachOutcome(ctx, dto));
   }
 
   @Get('icps/:icpId/query-plans')

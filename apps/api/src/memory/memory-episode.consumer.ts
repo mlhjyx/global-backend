@@ -16,8 +16,10 @@ import {
   buildProvenance,
   MEMORY_EVENT_TYPES,
   MEMORY_WORKFLOW_DISCOVERY,
+  MEMORY_WORKFLOW_OUTREACH_FEEDBACK,
   MemoryConsumerConfig,
   parseLeadsScoredPayload,
+  parseOutreachOutcomePayload,
   parseRunCompletedPayload,
   readMemoryConsumerConfig,
 } from './memory.contracts';
@@ -46,6 +48,15 @@ export interface MemoryConsumerTickResult {
   scanned: number;
   inserted: number;
   failed: number;
+}
+
+export interface MemoryConsumerRuntimeStatus {
+  readonly enabled: boolean;
+  readonly hasOwnerClient: boolean;
+  readonly active: boolean;
+  readonly pollMs: number;
+  readonly lookbackDays: number;
+  readonly batchSize: number;
 }
 
 /**
@@ -113,6 +124,21 @@ export class MemoryEpisodeConsumer implements OnModuleInit, OnModuleDestroy {
       void this.tick();
     }, this.config.pollMs);
     this.timer.unref();
+    this.logger.log(
+      `memory episode consumer enabled (pollMs=${this.config.pollMs}, lookbackDays=${this.config.lookbackDays}, batchSize=${this.config.batchSize})`,
+    );
+  }
+
+  /** Read-only activation status for runtime diagnostics and tests (no secrets). */
+  getStatus(): MemoryConsumerRuntimeStatus {
+    return {
+      enabled: this.config.enabled,
+      hasOwnerClient: Boolean(this.owner),
+      active: Boolean(this.timer) && !this.shuttingDown,
+      pollMs: this.config.pollMs,
+      lookbackDays: this.config.lookbackDays,
+      batchSize: this.config.batchSize,
+    };
   }
 
   async onModuleDestroy(): Promise<void> {
@@ -205,7 +231,59 @@ export class MemoryEpisodeConsumer implements OnModuleInit, OnModuleDestroy {
     if (event.eventType === 'LeadsScored') {
       return this.handleLeadsScored(event);
     }
+    if (event.eventType === 'OutreachOutcomeRecorded') {
+      return this.handleOutreachOutcomeRecorded(event);
+    }
     return 0;
+  }
+
+  private async handleOutreachOutcomeRecorded(event: OutboxRow): Promise<number> {
+    const icpId = event.aggregateId;
+    if (!UUID_RE.test(icpId)) {
+      throw new Error('OutreachOutcomeRecorded aggregateId is not an ICP UUID');
+    }
+    const payload = parseOutreachOutcomePayload(event.payload);
+    if (payload.icpId !== icpId) {
+      throw new Error('OutreachOutcomeRecorded payload.icpId does not match aggregateId');
+    }
+    const provenance = buildProvenance(event);
+    const windowStart = new Date(
+      event.occurredAt.getTime() - this.config.lookbackDays * DAY_MS,
+    );
+    return this.prisma.withWorkspace(event.workspaceId, async (tx) => {
+      const runs = await tx.discoveryRun.findMany({
+        where: {
+          icpId,
+          completedAt: {
+            not: null,
+            lte: event.occurredAt,
+            gte: windowStart,
+          },
+        },
+        select: { id: true },
+        orderBy: { completedAt: 'desc' },
+        take: 1,
+      });
+      const latestRun = runs[0];
+      if (!latestRun) return 0;
+      const result = await tx.memRunEpisode.createMany({
+        data: [
+          {
+            workspaceId: event.workspaceId,
+            workflowType: MEMORY_WORKFLOW_OUTREACH_FEEDBACK,
+            runId: latestRun.id,
+            phase: 'results_backfilled',
+            occurredAt: event.occurredAt,
+            sourceEventId: event.eventId,
+            payload: payload as unknown as Prisma.InputJsonValue,
+            provenance: provenance as unknown as Prisma.InputJsonValue,
+            privacyClassification: event.privacyClassification,
+          },
+        ],
+        skipDuplicates: true,
+      });
+      return result.count;
+    });
   }
 
   private async handleRunCompleted(event: OutboxRow): Promise<number> {

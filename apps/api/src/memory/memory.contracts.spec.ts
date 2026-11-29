@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   MemoryPayloadError,
   parseLeadsScoredPayload,
+  parseOutreachOutcomePayload,
   parseRunCompletedPayload,
   readMemoryConsumerConfig,
   readMemorySemanticConfig,
@@ -188,5 +189,76 @@ describe('memory config readers', () => {
       maxCiWidth: 0.1,
       briefMaxTokens: 2000,
     });
+  });
+});
+
+describe('parseOutreachOutcomePayload (Wave 4 Pillar 5.3)', () => {
+  const ICP_ID = '22222222-2222-4222-8222-222222222222';
+  const LEAD_ID = '33333333-3333-4333-8333-333333333333';
+
+  it('keeps whitelisted zero-PII outreach outcome fields', () => {
+    const parsed = parseOutreachOutcomePayload({
+      eventId: 'evt-won-1',
+      eventType: 'opportunity_won',
+      icpId: ICP_ID,
+      leadId: LEAD_ID,
+      companyDomain: 'sonnen-grosshandel.de',
+      industry: 'solar pv',
+      country: 'DE',
+      stage: 'WON',
+      intent: 'signed_contract',
+      positiveSignals: 3,
+      negativeSignals: 0,
+      scoreDeltaApplied: 5,
+    });
+    expect(parsed).toEqual({
+      eventId: 'evt-won-1',
+      eventType: 'opportunity_won',
+      icpId: ICP_ID,
+      leadId: LEAD_ID,
+      companyDomain: 'sonnen-grosshandel.de',
+      industry: 'solar pv',
+      country: 'DE',
+      stage: 'WON',
+      intent: 'signed_contract',
+      positiveSignals: 3,
+      negativeSignals: 0,
+      scoreDeltaApplied: 5,
+    });
+  });
+
+  it('rejects unknown fields, personal emails, invalid event types, and out-of-bounds counters', () => {
+    const validBase = {
+      eventId: 'evt-1',
+      eventType: 'outreach_reply_positive',
+      icpId: ICP_ID,
+      positiveSignals: 1,
+      negativeSignals: 0,
+      scoreDeltaApplied: 2,
+    };
+    expect(() =>
+      parseOutreachOutcomePayload({
+        ...validBase,
+        contactEmail: 'buyer@example.de',
+      }),
+    ).toThrow(MemoryPayloadError);
+    expect(() =>
+      parseOutreachOutcomePayload({
+        ...validBase,
+        industry: 'solar buyer@example.de',
+      }),
+    ).toThrow(/email/i);
+    expect(() =>
+      parseOutreachOutcomePayload({
+        ...validBase,
+        eventType: 'invalid_event',
+      }),
+    ).toThrow(/eventType/);
+    expect(() =>
+      parseOutreachOutcomePayload({
+        ...validBase,
+        positiveSignals: -1,
+      }),
+    ).toThrow(/positiveSignals/);
   });
 });

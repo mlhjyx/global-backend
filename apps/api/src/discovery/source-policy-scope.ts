@@ -110,11 +110,15 @@ export function fallbackSourcePolicyDomain(
   recordDomain: unknown,
 ): string | null {
   const ownDomain = typeof recordDomain === "string" ? recordDomain : null;
+  // Must stay 1:1 with PostgreSQL `raw_source_policy_binding_v3`:
+  // `regexp_replace(p_source_host, '^www\.', '')` (= `hostname`) must equal `p_payload->>'domain'`.
+  // Arbitrary subdomains (e.g. `de.example.com` for `example.com`) must NOT bind
+  // `public_web:company_site`, otherwise DB writer rejects the row with `23514 RAW_SOURCE_WRITER_POLICY_BINDING_INVALID`.
   if (
     (providerKey === "public_web" || providerKey === "model_web_search") &&
     host !== null &&
     ownDomain !== null &&
-    (host === ownDomain || host.endsWith(`.${ownDomain}`))
+    hostname === ownDomain
   ) {
     return PUBLIC_WEB_COMPANY_SITE_POLICY_DOMAIN;
   }

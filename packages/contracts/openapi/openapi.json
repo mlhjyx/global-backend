@@ -10725,6 +10725,149 @@
         ]
       }
     },
+    "/api/v1/icps/outcomes/outreach": {
+      "post": {
+        "description": "由 gain-saas 外联/商机主链以标准租户 Bearer JWT（acquisition:review）调用，严禁传入未脱敏个人邮箱或姓名；icpId 与 leadId 至少提供其一（缺 icpId 时按 leadId 自动反查），按 eventId 幂等去重，自动落库 lead_outcome、校准 ICP 打分偏置与来源质量 EMA，并投递零 PII OutreachOutcomeRecorded 记忆事件。",
+        "operationId": "IcpController_recordOutreachOutcome_v1",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RecordOutreachOutcomeDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "icpId",
+                        "icpVersion",
+                        "leadId",
+                        "canonicalCompanyId",
+                        "eventId",
+                        "eventType",
+                        "deduplicated",
+                        "leadOutcomeId",
+                        "memoryRecorded",
+                        "calibration",
+                        "recordedAt"
+                      ],
+                      "properties": {
+                        "icpId": {
+                          "type": "string",
+                          "format": "uuid"
+                        },
+                        "icpVersion": {
+                          "type": "integer"
+                        },
+                        "leadId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "nullable": true
+                        },
+                        "canonicalCompanyId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "nullable": true
+                        },
+                        "eventId": {
+                          "type": "string"
+                        },
+                        "eventType": {
+                          "type": "string",
+                          "enum": [
+                            "outreach_reply_positive",
+                            "opportunity_created",
+                            "opportunity_won",
+                            "outreach_hard_bounce"
+                          ]
+                        },
+                        "deduplicated": {
+                          "type": "boolean"
+                        },
+                        "leadOutcomeId": {
+                          "type": "string",
+                          "format": "uuid",
+                          "nullable": true
+                        },
+                        "memoryRecorded": {
+                          "type": "boolean"
+                        },
+                        "calibration": {
+                          "type": "object",
+                          "required": [
+                            "positiveSignals",
+                            "negativeSignals",
+                            "replyPositiveCount",
+                            "opportunityCreatedCount",
+                            "opportunityWonCount",
+                            "hardBounceCount",
+                            "scoreDeltaApplied"
+                          ],
+                          "properties": {
+                            "positiveSignals": {
+                              "type": "integer"
+                            },
+                            "negativeSignals": {
+                              "type": "integer"
+                            },
+                            "replyPositiveCount": {
+                              "type": "integer"
+                            },
+                            "opportunityCreatedCount": {
+                              "type": "integer"
+                            },
+                            "opportunityWonCount": {
+                              "type": "integer"
+                            },
+                            "hardBounceCount": {
+                              "type": "integer"
+                            },
+                            "scoreDeltaApplied": {
+                              "type": "integer"
+                            }
+                          }
+                        },
+                        "recordedAt": {
+                          "type": "string",
+                          "format": "date-time"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "接收外联正向回复、商机推进或硬退信结果，幂等写入线索结果、记忆回写并校准 ICP 打分权重",
+        "tags": [
+          "ICP"
+        ],
+        "x-required-scopes": [
+          "acquisition:review"
+        ]
+      }
+    },
     "/api/v1/query-plans/{planId}/confirm": {
       "post": {
         "operationId": "IcpController_confirmQueryPlan_v1",
@@ -20677,14 +20820,14 @@
             "bearer": []
           }
         ],
-        "summary": "三方对账视图：usage_ledger 用量 ↔ tool_budget_operation 结算（窗口实扣，ch08 §3.1.1 C1a 口径）↔ tool_budget_account 执行包络（余额来源表；累计快照）。客户钱包余额真值在 gain-saas，不在本引擎",
+        "summary": "人民币（¥）三方对账与 new-api 网关实耗核对视图：ai_trace ↔ usage_ledger ↔ tool_budget_operation ↔ tool_budget_account ↔ 可选网关实耗偏差（>15% 漂移告警）及预充值积分钱包切换就绪状态",
         "tags": [
           "Metrics"
         ],
         "x-required-scopes": [
           "acquisition:read"
         ],
-        "description": "三方对账视图（获客 vNext W3）：同一窗口内 usage_ledger 用量（cost_usd 记账）↔ tool_budget_operation 结算（SETTLED/RESULT_UNKNOWN 取实扣 microusd，在途 RESERVED 单列；口径与 execution-budget 窗口实扣一致）↔ tool_budget_account 执行包络（授权上限/已扣/预留；余额来源表，累计快照，不与窗口用量直接相减）。deltaUsageMinusSettledMicrousd = 用量 − 结算，是诊断指针不是错误断言；客户钱包余额真值在 gain-saas 计费侧，不在本引擎。可按 from/to（YYYY-MM-DD，UTC）限定窗口。需要 acquisition:read。"
+        "description": "人民币（¥）三方对账与网关实耗核对视图（获客 vNext W3 + Wave 4）：同一窗口内 ai_trace ↔ usage_ledger ↔ tool_budget_operation（剔除自托管免费工具虚扣）↔ tool_budget_account 执行包络，并在保留微美元列向后兼容的同时补充全量人民币（¥）汇总（默认汇率 CNY_PER_USD=7.3）、可选 new-api 只读实耗对账（偏差超 15% 触发 driftAlert）与预充值积分钱包切换就绪状态（walletReadiness，只读观测）。可按 from/to（YYYY-MM-DD，UTC）限定窗口。需要 acquisition:read。"
       }
     },
     "/api/v1/evaluation/sets": {
@@ -31302,6 +31445,126 @@
         ],
         "description": "经服务端鉴权代理流式下载已就绪的数据导出文件（CSV / JSONL / ZIP）：未就绪返回 409 DATA_EXPORT_NOT_READY，已过期返回 410 DATA_EXPORT_EXPIRED，绝不暴露内网对象存储签名 URL。需要 acquisition:read 与 acquisition:export。"
       }
+    },
+    "/api/v1/ops/provider-health": {
+      "get": {
+        "description": "返回外部验证器/查找器/模型网关/抓取服务的最新健康巡检快照（优先读内存或可选 Redis 缓存，未命中时执行一次 5 秒有界只读探针），同时汇报制裁名单源同步状态与人民币（¥）余额估值，严禁泄露任何密钥。可选传入 workspaceId 以附带该工作空间近 24 小时 402/429/5xx/circuit_open 遥测。仅运营身份（ops:read）可访问。",
+        "operationId": "ProviderHealthController_getHealth_v1",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "required": false,
+            "in": "query",
+            "description": "可选目标工作空间 UUID；传入后补充该工作空间近 24 小时数据库错误遥测",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "workspaceId 非法"
+          },
+          "401": {
+            "description": "未认证"
+          },
+          "403": {
+            "description": "非运营身份（缺少 ops:read）"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "外部供应商余额与健康红灯快照（含制裁源与近 24 小时 402/429/熔断遥测）",
+        "tags": [
+          "System"
+        ],
+        "x-required-scopes": [
+          "ops:read"
+        ]
+      }
+    },
+    "/api/v1/ops/provider-health/refresh": {
+      "post": {
+        "description": "对所有已启用且具备受批准只读余额/存活接口的外部供应商并发执行单路 5 秒有界超时探针（MillionVerifier / Emailable / Prospeo / New API / Crawl4AI），同步聚合制裁源与近 24 小时遥测并刷新缓存；并发刷新请求自动合并。所有返回字段零密钥、金额统一人民币（¥）。仅运营身份（ops:write）可调用。",
+        "operationId": "ProviderHealthController_refreshHealth_v1",
+        "parameters": [
+          {
+            "name": "workspaceId",
+            "required": false,
+            "in": "query",
+            "description": "可选目标工作空间 UUID（亦可通过请求体 workspaceId 传入）",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "workspaceId 非法"
+          },
+          "401": {
+            "description": "未认证"
+          },
+          "403": {
+            "description": "非运营身份（缺少 ops:write）"
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "立即触发一次有界外部供应商健康与余额巡检并刷新缓存",
+        "tags": [
+          "System"
+        ],
+        "x-required-scopes": [
+          "ops:write"
+        ]
+      }
     }
   },
   "info": {
@@ -33609,6 +33872,76 @@
         },
         "required": [
           "outcome"
+        ]
+      },
+      "RecordOutreachOutcomeDto": {
+        "type": "object",
+        "properties": {
+          "eventId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "description": "幂等事件键（如外联回复或商机记录 UUID，不得含个人邮箱）"
+          },
+          "eventType": {
+            "type": "string",
+            "enum": [
+              "outreach_reply_positive",
+              "opportunity_created",
+              "opportunity_won",
+              "outreach_hard_bounce"
+            ],
+            "description": "外联正向回复、商机推进或硬退信信号类型"
+          },
+          "leadId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "关联的线索 ID（icpId 与 leadId 至少提供其一）"
+          },
+          "icpId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "关联的 ICP ID（省略时按 leadId 自动反查）"
+          },
+          "canonicalCompanyId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "关联的规范公司 ID（可选，省略时按 lead 自动补齐）"
+          },
+          "companyDomain": {
+            "type": "string",
+            "maxLength": 255,
+            "description": "公司域名（非 PII，严禁包含 @）"
+          },
+          "contactRef": {
+            "type": "string",
+            "format": "uuid",
+            "description": "匿名联系人引用 ID（仅 UUID，严禁明文邮箱/姓名）"
+          },
+          "occurredAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "事件发生时间（ISO-8601，省略时使用服务端当前时间）"
+          },
+          "intent": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "非 PII 回复意图标签（如 interested / quote_request）"
+          },
+          "stage": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "非 PII 商机阶段（如 QGO / SAO / WON）"
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 300,
+            "description": "可选简短备注（服务端强制去除邮箱/电话/个人领英）"
+          }
+        },
+        "required": [
+          "eventId",
+          "eventType"
         ]
       },
       "ExecuteTaskRefDto": {

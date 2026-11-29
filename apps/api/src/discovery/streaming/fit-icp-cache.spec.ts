@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { FitV3IcpContext, FitV3Result } from './fit-v3';
 import {
   buildFitIcpCacheKey,
+  classifyProfileSummaryRichness,
   computeIcpVersionHash,
   FitIcpCache,
   InMemoryFitIcpCacheBackend,
@@ -168,5 +169,78 @@ describe('fit-icp-cache (Wave 2 Track B)', () => {
     const key = buildFitIcpCacheKey(parts);
     await fallback.set(key, '{bad-json', 60_000, 11_000);
     await expect(cache.get(parts, 12_000)).resolves.toBeNull();
+  });
+
+  it('Run 6 Tail #4 regression: refuses to store/serve thin-unclassified mismatch entries and separates thin vs rich cache keys', async () => {
+    expect(
+      classifyProfileSummaryRichness({
+        summary: 'ABO Energy — Wind & Solar',
+        tradeRole: 'unknown',
+        productTags: [],
+        partnerBrands: [],
+      }),
+    ).toEqual({ tier: 'thin', isWafOrStub: false, isThinUnclassified: true });
+
+    expect(
+      classifyProfileSummaryRichness({
+        summary: 'Just a moment... Checking your browser before accessing solarclarity.com',
+        tradeRole: 'distributor',
+        productTags: ['PV'],
+      }),
+    ).toEqual({ tier: 'thin', isWafOrStub: true, isThinUnclassified: true });
+
+    expect(
+      classifyProfileSummaryRichness({
+        summary:
+          'ABO Energy GmbH & Co. KGaA develops, builds, and operates utility-scale solar photovoltaic parks, wind farms, and battery storage systems across Germany and Europe.',
+        tradeRole: 'installer_epc',
+        productTags: ['solar parks', 'battery storage'],
+      }),
+    ).toEqual({ tier: 'rich', isWafOrStub: false, isThinUnclassified: false });
+
+    const backend = new InMemoryFitIcpCacheBackend();
+    const cache = new FitIcpCache(backend, { ttlMs: 60_000 });
+    const icpVersionHash = computeIcpVersionHash(BASE_ICP);
+    const mismatchResult: FitV3Result = {
+      ...SAMPLE_RESULT,
+      verdict: 'mismatch',
+      score: 12,
+    };
+
+    // Thin-unclassified mismatch is refused on write
+    const thinParts = {
+      workspaceId: 'ws-1',
+      icpVersionHash,
+      entityKey: 'aboenergy.com',
+      factVersionHash: 'same-hash',
+      summaryRichnessTier: 'thin' as const,
+    };
+    await cache.set(
+      thinParts,
+      { result: mismatchResult, tier: 'fast', summaryRichnessTier: 'thin', thinUnclassified: true },
+      1_000,
+    );
+    await expect(cache.get(thinParts, 2_000)).resolves.toBeNull();
+
+    // Even if an older thin-unclassified mismatch exists in raw storage, get() ignores it
+    await backend.set(
+      buildFitIcpCacheKey(thinParts),
+      JSON.stringify({
+        schemaVersion: 'fit-icp-cache/v1',
+        result: mismatchResult,
+        tier: 'fast',
+        summaryRichnessTier: 'thin',
+        thinUnclassified: true,
+        cachedAt: new Date(1_000).toISOString(),
+      }),
+      60_000,
+      1_000,
+    );
+    await expect(cache.get(thinParts, 2_000)).resolves.toBeNull();
+
+    // Thin vs rich cache keys are strictly distinct even if factVersionHash were unchanged
+    expect(buildFitIcpCacheKey(thinParts)).not.toBe(
+      buildFitIcpCacheKey({ ...thinParts, summaryRichnessTier: 'rich' }),
+    );
   });
 });
