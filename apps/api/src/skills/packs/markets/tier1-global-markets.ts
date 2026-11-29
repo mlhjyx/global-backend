@@ -125,7 +125,7 @@ export const TIER1_GLOBAL_MARKET_RULES: readonly MarketRule[] = Object.freeze([
     buyingCommitteeRoles: {
       sourcing: ["Procurement Manager", "Head of Supply Chain", "Purchasing Manager", "Sourcing Manager", "Buyer"],
       technical: ["Technical Manager", "Engineering Manager", "CTO", "Operations Manager"],
-      executive: ["Managing Director", "CEO", "Founder", "Owner", "Director"],
+      executive: ["Managing Director", "CEO", "Founder", "Owner", "Company Director"],
       assistant: ["Procurement Officer", "Purchasing Coordinator"],
     },
     domainLookupHint: "Australia",
@@ -225,7 +225,7 @@ export const TIER1_GLOBAL_MARKET_RULES: readonly MarketRule[] = Object.freeze([
     buyingCommitteeRoles: {
       sourcing: ["Head of Procurement", "Procurement Manager", "Sourcing Manager", "Supply Chain Director", "Buyer"],
       technical: ["Technical Director", "Engineering Manager", "CTO"],
-      executive: ["Managing Director", "CEO", "Founder", "Director"],
+      executive: ["Managing Director", "CEO", "Founder", "Company Director"],
       assistant: ["Procurement Executive", "Purchasing Coordinator"],
     },
     domainLookupHint: "Singapore",
@@ -250,7 +250,7 @@ export const TIER1_GLOBAL_MARKET_RULES: readonly MarketRule[] = Object.freeze([
     buyingCommitteeRoles: {
       sourcing: ["Procurement Manager", "Purchasing Manager", "Pengurus Perolehan", "Sourcing Manager", "Buyer"],
       technical: ["Technical Manager", "Engineering Manager", "CTO", "Project Manager"],
-      executive: ["Managing Director", "Pengarah Urusan", "CEO", "Director", "Founder"],
+      executive: ["Managing Director", "Pengarah Urusan", "CEO", "Company Director", "Founder"],
       assistant: ["Purchasing Executive", "Procurement Executive"],
     },
     domainLookupHint: "Malaysia",
@@ -325,7 +325,7 @@ export const TIER1_GLOBAL_MARKET_RULES: readonly MarketRule[] = Object.freeze([
     buyingCommitteeRoles: {
       sourcing: ["Head of Procurement", "Purchase Manager", "VP Supply Chain", "Sourcing Manager", "Buyer"],
       technical: ["Head of Engineering", "Technical Director", "CTO", "Plant Head"],
-      executive: ["Managing Director", "Director", "CEO", "Founder", "Proprietor"],
+      executive: ["Managing Director", "Company Director", "CEO", "Founder", "Proprietor"],
       assistant: ["Purchase Executive", "Procurement Officer"],
     },
     domainLookupHint: "India",

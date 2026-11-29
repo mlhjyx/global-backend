@@ -88,11 +88,39 @@ export class ColdIndustrySynthesisError extends Error {
 
 const PII_EMAIL_RE = /\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b/iu;
 const PII_PHONE_RE = /(?:\+|00)[1-9][0-9\s().-]{7,18}/u;
-const PII_LINKEDIN_PERSON_RE = /linkedin\.com\/in\//iu;
-const PII_WHATSAPP_RE = /(?:wa\.me|api\.whatsapp\.com\/send)/iu;
 
 function sha256(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function parseCandidateUrl(token: string): URL | null {
+  const cleaned = token.replace(/^[("'[<{\s]+|[)"'\]}>,.;:!\s]+$/gu, "");
+  if (!cleaned || !cleaned.includes(".")) return null;
+  try {
+    return new URL(/^https?:\/\//iu.test(cleaned) ? cleaned : `https://${cleaned}`);
+  } catch {
+    return null;
+  }
+}
+
+function detectContactUrlPii(value: string): "linkedin_person" | "whatsapp" | null {
+  for (const token of value.split(/\s+/u)) {
+    const parsed = parseCandidateUrl(token);
+    if (!parsed) continue;
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname.toLowerCase();
+    if ((host === "linkedin.com" || host.endsWith(".linkedin.com")) && pathname.startsWith("/in/")) {
+      return "linkedin_person";
+    }
+    if (
+      host === "wa.me" ||
+      host.endsWith(".wa.me") ||
+      ((host === "api.whatsapp.com" || host === "web.whatsapp.com") && pathname.startsWith("/send"))
+    ) {
+      return "whatsapp";
+    }
+  }
+  return null;
 }
 
 function assertZeroPiiText(label: string, value: string): void {
@@ -102,10 +130,11 @@ function assertZeroPiiText(label: string, value: string): void {
   if (PII_PHONE_RE.test(value)) {
     throw new ColdIndustrySynthesisError("COLD_INDUSTRY_PII_REJECTED", `phone number detected in ${label}`);
   }
-  if (PII_LINKEDIN_PERSON_RE.test(value)) {
+  const contactUrlKind = detectContactUrlPii(value);
+  if (contactUrlKind === "linkedin_person") {
     throw new ColdIndustrySynthesisError("COLD_INDUSTRY_PII_REJECTED", `personal LinkedIn URL detected in ${label}`);
   }
-  if (PII_WHATSAPP_RE.test(value)) {
+  if (contactUrlKind === "whatsapp") {
     throw new ColdIndustrySynthesisError("COLD_INDUSTRY_PII_REJECTED", `WhatsApp contact URL detected in ${label}`);
   }
 }

@@ -74,14 +74,41 @@ export type PackBuyingCommitteeTrackMatch = {
   readonly label: string;
 };
 
+interface CompiledRoleTerm {
+  readonly raw: string;
+  readonly regex: RegExp | null;
+}
+
+const LATIN_SCRIPT_RE = /\p{Script=Latin}/u;
+
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function compileRoleTerm(term: string): CompiledRoleTerm {
+  const raw = term.trim().toLowerCase();
+  if (LATIN_SCRIPT_RE.test(raw)) {
+    return {
+      raw,
+      regex: new RegExp(`(?<![\\p{L}\\p{N}])${escapeRegex(raw)}(?![\\p{L}\\p{N}])`, "iu"),
+    };
+  }
+  return { raw, regex: null };
+}
+
+function matchesCompiledRoleTerm(title: string, lowerTitle: string, compiled: CompiledRoleTerm): boolean {
+  if (compiled.regex) return compiled.regex.test(title);
+  return lowerTitle.includes(compiled.raw);
+}
+
 const TIER1_LOCALIZED_ROLE_INDEX: readonly (PackBuyingCommitteeTrackMatch & {
-  readonly terms: readonly string[];
+  readonly terms: readonly CompiledRoleTerm[];
 })[] = Object.freeze(
   (() => {
     const tier1 = listMarketPacks({ tier: 1 }).map((entry) => entry.rule.buyingCommitteeRoles);
     const collect = (items: readonly string[]) => [
       ...new Set(items.map((item) => item.trim().toLowerCase()).filter((item) => item.length >= 2)),
-    ];
+    ].map(compileRoleTerm);
     return [
       { track: "sourcing" as const, priority: 1, label: "寻源/采购主轨", terms: collect(tier1.flatMap((r) => r.sourcing)) },
       { track: "technical" as const, priority: 2, label: "技术定标旁路轨", terms: collect(tier1.flatMap((r) => r.technical)) },
@@ -107,13 +134,21 @@ export function matchMarketPackBuyingTrack(
       { track: "assistant", priority: 4, label: "助理/执行层破门轨", terms: roles.assistant ?? [] },
     ];
     for (const bucket of buckets) {
-      if (bucket.terms.some((term) => term.length >= 2 && lowerTitle.includes(term.toLowerCase()))) {
+      if (
+        bucket.terms.some(
+          (term) => term.length >= 2 && matchesCompiledRoleTerm(title, lowerTitle, compileRoleTerm(term)),
+        )
+      ) {
         return { track: bucket.track, priority: bucket.priority, label: bucket.label };
       }
     }
   }
   for (const bucket of TIER1_LOCALIZED_ROLE_INDEX) {
-    if (bucket.terms.some((term) => term.length >= 4 && lowerTitle.includes(term))) {
+    if (
+      bucket.terms.some(
+        (compiled) => compiled.raw.length >= 4 && matchesCompiledRoleTerm(title, lowerTitle, compiled),
+      )
+    ) {
       return { track: bucket.track, priority: bucket.priority, label: bucket.label };
     }
   }

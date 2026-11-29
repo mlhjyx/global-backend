@@ -4,6 +4,7 @@ import { BUILTIN_INDUSTRY_PACKS } from "./industries/builtin-industry-packs";
 import {
   ColdIndustrySynthesisError,
   SynthesizedIndustryPackStore,
+  assertZeroPiiInObject,
   promoteSynthesizedIndustryPack,
   synthesizeColdIndustryDraftPack,
 } from "./cold-industry-synthesizer";
@@ -15,6 +16,7 @@ import { fixedPathsForCompany } from "../../discovery/providers/decision-maker-p
 import {
   buildBuyingCommitteeQueries,
   classifyBuyingCommitteeTrack,
+  classifyContactBuyingRole,
 } from "../../enrichment/buying-committee";
 import { evaluateMultiChannelOutreachPolicy } from "../../outreach/multi-channel-playbook";
 import { outreachDraftLanguage } from "../../lead/outreach-draft";
@@ -225,6 +227,33 @@ describe("5-Runtime PackResolver End-to-End Wiring (non-solar + non-13-country)"
     expect(classifyBuyingCommitteeTrack("Ředitel nákupu", { country: "CZ" }).track).toBe("sourcing");
     expect(classifyBuyingCommitteeTrack("Inköpschef", { country: "SE" }).track).toBe("sourcing");
     expect(classifyBuyingCommitteeTrack("مدير المشتريات", { country: "AE" }).track).toBe("sourcing");
+
+    // Word-boundary & non-ambiguous title regression: "Sales Director" must stay sales/influencer
+    // (never matched by "CTO" inside "dire[cto]r" or bare "Director").
+    expect(classifyBuyingCommitteeTrack("Sales Director & Business Development", { country: "DE" }).track).toBe("other");
+    expect(classifyBuyingCommitteeTrack("Sales Director & Business Development", { country: "IN" }).track).toBe("other");
+    expect(classifyContactBuyingRole("Sales Director & Business Development")).toMatchObject({
+      department: "sales",
+      seniority: "director",
+      buyingRole: "influencer",
+    });
+
+    // Zero-PII contact URL guard: rejects personal LinkedIn / WhatsApp URLs, allows company LinkedIn pages.
+    expect(() => assertZeroPiiInObject({ note: "https://de.linkedin.com/in/max-mustermann" })).toThrow(
+      ColdIndustrySynthesisError,
+    );
+    expect(() => assertZeroPiiInObject({ note: "linkedin.com/in/max-mustermann" })).toThrow(
+      ColdIndustrySynthesisError,
+    );
+    expect(() => assertZeroPiiInObject({ note: "https://wa.me/491701234567" })).toThrow(
+      ColdIndustrySynthesisError,
+    );
+    expect(() => assertZeroPiiInObject({ note: "https://api.whatsapp.com/send?phone=491701234567" })).toThrow(
+      ColdIndustrySynthesisError,
+    );
+    expect(() =>
+      assertZeroPiiInObject({ companyPage: "https://www.linkedin.com/company/acme-gmbh" }),
+    ).not.toThrow();
   });
 
   it("wires Runtime 5 (Outreach D3 Jurisdiction & Draft Language) declaratively via Market Packs", () => {

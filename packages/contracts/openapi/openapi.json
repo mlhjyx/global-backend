@@ -29829,7 +29829,8 @@
         ],
         "x-required-scopes": [
           "ops:read"
-        ]
+        ],
+        "description": "查询全球 195 国声明式 Market Pack（Tier 0 基线 + Tier 1 Top-30 出口国语种/法定后缀/公示页/税号/D3 法域规则）；可按 tier 或 country 过滤，需要 ops:read。"
       }
     },
     "/api/v1/packs/industries/synthesized": {
@@ -29880,7 +29881,8 @@
         ],
         "x-required-scopes": [
           "ops:read"
-        ]
+        ],
+        "description": "列出冷门行业自动合成与已转正的行业包（DRAFT / VERIFIED）及其父行业继承和评测结果；可按 lifecycle 过滤，需要 ops:read。"
       }
     },
     "/api/v1/packs/industries/synthesize": {
@@ -29919,7 +29921,8 @@
         ],
         "x-required-scopes": [
           "ops:write"
-        ]
+        ],
+        "description": "针对未入库细分行业自动继承父行业、目标市场与玩法规则合成 DRAFT 行业包，强制通过零 PII 与 pack-manifest 校验；需要 ops:write。"
       }
     },
     "/api/v1/packs/industries/{packKey}/promote": {
@@ -29967,7 +29970,8 @@
         ],
         "x-required-scopes": [
           "ops:write"
-        ]
+        ],
+        "description": "对冷门行业 DRAFT 包执行 5 项确定性评测闸门并升级为 VERIFIED，评测未全绿或存在 PII 时 fail-closed 拦截；需要 ops:write。"
       }
     },
     "/api/v1/packs/{packKey}": {

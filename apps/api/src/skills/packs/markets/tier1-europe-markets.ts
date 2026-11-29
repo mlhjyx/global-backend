@@ -156,7 +156,7 @@ export const TIER1_EUROPE_MARKET_RULES: readonly MarketRule[] = Object.freeze([
     buyingCommitteeRoles: {
       sourcing: ["Inkoopmanager", "Procurement", "Sourcing", "Buyer", "Inkoper"],
       technical: ["Technisch Directeur", "Head of Engineering", "CTO"],
-      executive: ["Directeur", "Managing Director", "Eigenaar", "Bestuurder"],
+      executive: ["Algemeen Directeur", "Managing Director", "Eigenaar", "Bestuurder"],
       assistant: ["Inkoopmedewerker", "Procurement Coordinator"],
     },
     domainLookupHint: "Netherlands",
@@ -281,7 +281,7 @@ export const TIER1_EUROPE_MARKET_RULES: readonly MarketRule[] = Object.freeze([
     buyingCommitteeRoles: {
       sourcing: ["Ředitel nákupu", "Manažer nákupu", "Nákupčí", "Procurement Manager", "Sourcing"],
       technical: ["Technický ředitel", "Vedoucí technického oddělení", "CTO", "Head of Engineering"],
-      executive: ["Jednatel", "Generální ředitel", "Ředitel", "Managing Director", "CEO"],
+      executive: ["Jednatel", "Generální ředitel", "Výkonný ředitel", "Managing Director", "CEO"],
       assistant: ["Referent nákupu", "Asistentka vedení"],
     },
     domainLookupHint: "Czechia",
@@ -331,7 +331,7 @@ export const TIER1_EUROPE_MARKET_RULES: readonly MarketRule[] = Object.freeze([
     buyingCommitteeRoles: {
       sourcing: ["Indkøbschef", "Indkøber", "Head of Procurement", "Sourcing Manager"],
       technical: ["Teknisk Direktør", "CTO", "Head of Engineering"],
-      executive: ["Administrerende Direktør", "Direktør", "Managing Director", "CEO"],
+      executive: ["Administrerende Direktør", "Adm. Direktør", "Managing Director", "CEO"],
       assistant: ["Indkøbskoordinator", "Procurement Assistant"],
     },
     domainLookupHint: "Denmark",
