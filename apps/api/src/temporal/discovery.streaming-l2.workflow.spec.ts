@@ -6,6 +6,7 @@ const mockActs = vi.hoisted(() => ({
   registerWatchesForRun: vi.fn(),
   completeStreamingL2Stage: vi.fn(),
 }));
+const patchDecider = vi.hoisted(() => vi.fn(() => true));
 
 vi.mock('@temporalio/workflow', () => {
   class CancelledFailure extends Error {
@@ -23,11 +24,13 @@ vi.mock('@temporalio/workflow', () => {
       nonCancellable: async <T>(fn: () => Promise<T>) => fn(),
     },
     isCancellation: (err: unknown) => err instanceof Error && err.name === 'CancelledFailure',
+    patched: patchDecider,
     proxyActivities: () => mockActs,
     CancelledFailure,
   };
 });
 
+import { STREAMING_L2_PARALLEL_PATCH_ID } from './discovery.streaming-knobs';
 import {
   streamingL2EnrichmentWorkflow,
   type StreamingL2EnrichmentInput,
@@ -68,6 +71,7 @@ function makeInput(overrides: Partial<StreamingL2EnrichmentInput> = {}): Streami
 describe('streamingL2EnrichmentWorkflow (Wave 2 Track B async L2)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    patchDecider.mockReturnValue(true);
     mockActs.startStreamingL2Stage.mockResolvedValue(undefined);
     mockActs.enrichStreamingTopKCompany.mockResolvedValue({ companyId: 'c-1', contactsCreated: 2 });
     mockActs.registerWatchesForRun.mockResolvedValue({ candidates: 2, registered: 2, skippedSubjects: 0, unreplayable: 0 });
@@ -113,6 +117,85 @@ describe('streamingL2EnrichmentWorkflow (Wave 2 Track B async L2)', () => {
       expect.objectContaining({
         runId: RUN_ID,
         status: 'cancelled',
+      }),
+    );
+  });
+
+  it('Wave 3 Issue #2: runs bounded 4-way sliding-window parallel L2 under streaming-l2-parallel-and-watch-v1 without lockstep stalls', async () => {
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const resolvers = new Map<string, () => void>();
+    const started: string[] = [];
+
+    mockActs.enrichStreamingTopKCompany.mockImplementation(
+      ({ companyId }: { companyId: string }) =>
+        new Promise<{ companyId: string; contactsCreated: number }>((resolve) => {
+          started.push(companyId);
+          inFlight += 1;
+          peakInFlight = Math.max(peakInFlight, inFlight);
+          resolvers.set(companyId, () => {
+            inFlight -= 1;
+            resolve({ companyId, contactsCreated: 1 });
+          });
+        }),
+    );
+
+    const topK = Array.from({ length: 6 }, (_, i) => ({
+      companyId: `c-${i + 1}`,
+      verdict: 'match' as const,
+    }));
+    const pending = streamingL2EnrichmentWorkflow(makeInput({ topK, l2Concurrency: 0 }));
+
+    // Wait for first 4 workers to launch (default upgraded from 2 to 4 under patch)
+    await vi.waitFor(() => expect(started).toHaveLength(4));
+    expect(patchDecider).toHaveBeenCalledWith(STREAMING_L2_PARALLEL_PATCH_ID);
+    expect(peakInFlight).toBe(4);
+    expect(started).toEqual(['c-1', 'c-2', 'c-3', 'c-4']);
+
+    // Finish ONLY c-2 while c-1 is still slow -> sliding window must immediately start c-5 without waiting for c-1!
+    resolvers.get('c-2')!();
+    await vi.waitFor(() => expect(started).toContain('c-5'));
+    expect(peakInFlight).toBe(4);
+
+    // Finish remaining companies
+    resolvers.get('c-3')!();
+    await vi.waitFor(() => expect(started).toContain('c-6'));
+    for (const id of ['c-1', 'c-4', 'c-5', 'c-6']) {
+      resolvers.get(id)!();
+    }
+
+    await pending;
+    expect(peakInFlight).toBe(4);
+    expect(mockActs.completeStreamingL2Stage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runId: RUN_ID,
+        status: 'done',
+        selected: 6,
+        enriched: 6,
+        contactsFound: 6,
+        failed: 0,
+      }),
+    );
+  });
+
+  it('preserves legacy lockstep batching when streaming-l2-parallel-and-watch-v1 patch is false and keeps watch errors non-blocking', async () => {
+    patchDecider.mockReturnValue(false);
+    mockActs.registerWatchesForRun.mockRejectedValueOnce(new Error('transient watch lookup failure'));
+
+    const topK = Array.from({ length: 4 }, (_, i) => ({
+      companyId: `legacy-${i + 1}`,
+      verdict: 'match' as const,
+    }));
+    await streamingL2EnrichmentWorkflow(makeInput({ topK, l2Concurrency: 0 }));
+
+    expect(mockActs.enrichStreamingTopKCompany).toHaveBeenCalledTimes(4);
+    expect(mockActs.completeStreamingL2Stage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runId: RUN_ID,
+        status: 'done',
+        selected: 4,
+        enriched: 4,
+        watchesRegistered: 0,
       }),
     );
   });

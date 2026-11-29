@@ -61,6 +61,7 @@ describe('Fellegi-Sunter v1 social attribution (social-attribution.ts)', () => {
     expect(res.decision).toBe('ACCEPTED');
     expect(res.score).toBeGreaterThanOrEqual(0.75);
     expect(res.matchedFeatures).toContain('role_context');
+    expect(res.parsedTitle).toBe('Direttore Commerciale');
   });
 
   it('accepts Tavia Energy /in/kieran-nolan-bbb26167 via snippet/highlights company + role (>= 0.75)', () => {
@@ -77,6 +78,7 @@ describe('Fellegi-Sunter v1 social attribution (social-attribution.ts)', () => {
     expect(res.decision).toBe('ACCEPTED');
     expect(res.score).toBeGreaterThanOrEqual(0.75);
     expect(res.fullName).toBe('Kieran Nolan');
+    expect(res.parsedTitle).toBe('Purchasing Manager');
     expect(res.matchedFeatures).toContain('context_company_distinctive');
     expect(res.matchedFeatures).toContain('company_phrase_match');
   });

@@ -61,6 +61,7 @@ export function recordTenantDailyCostObserved(
   ctx: AiContext,
   result:
     | {
+        readonly model?: string;
         readonly usage?: {
           readonly costUsd?: number;
           readonly inputTokens?: number;
@@ -79,7 +80,7 @@ export function recordTenantDailyCostObserved(
     breaker.recordObservedSpend(ctx.workspaceId, explicitCost);
     return;
   }
-  const microusd = microusdFromTokens(usage);
+  const microusd = microusdFromTokens(usage, { model: result?.model });
   if (microusd !== null && microusd > 0) {
     breaker.recordObservedSpend(ctx.workspaceId, microusd / 1_000_000);
   }
@@ -327,6 +328,7 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
     });
     if (failedUsage) {
       recordTenantDailyCostObserved(params.dailyCostBreaker, ctx, {
+        model: failedModel ?? input.model,
         usage: failedUsage,
       });
     }

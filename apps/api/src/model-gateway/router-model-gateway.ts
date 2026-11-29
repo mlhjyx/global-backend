@@ -85,10 +85,10 @@ function providerReportedMicrousd(usage?: ModelUsage): bigint | null {
   if (!Number.isFinite(costUsd) || (costUsd as number) < 0) return null;
   return usdToMicrousdCeil(String(costUsd));
 }
-function tokenOrFallbackMicrousd(usage: ModelUsage | undefined, fallbackCents: number): bigint {
+function tokenOrFallbackMicrousd(usage: ModelUsage | undefined, fallbackCents: number, model?: string): bigint {
   const reported = providerReportedMicrousd(usage);
   if (reported !== null) return reported;
-  const byTokens = microusdFromTokens(usage);
+  const byTokens = microusdFromTokens(usage, { model });
   return byTokens !== null ? BigInt(byTokens) : centsToMicrousd(fallbackCents);
 }
 
@@ -894,7 +894,7 @@ export class RouterModelGateway extends ModelGateway {
         // second physical model request.
         const observedMicrousd =
           err instanceof ProviderOutputError
-            ? tokenOrFallbackMicrousd(err.usage, baseCents * err.callCount)
+            ? tokenOrFallbackMicrousd(err.usage, baseCents * err.callCount, failedModel ?? input.model)
             : centsToMicrousd(reserveCents);
         try {
           await this.budgetStore.settle(reservation, observedMicrousd);
@@ -949,7 +949,7 @@ export class RouterModelGateway extends ModelGateway {
               ? "RESERVED_SETTLE_FAILED"
               : "SETTLED_NO_RESULT",
       });
-      recordTenantDailyCostObserved(this.dailyCostBreaker, ctx, { usage: failedUsage }, !controlDenial && definiteFailure === undefined);
+      recordTenantDailyCostObserved(this.dailyCostBreaker, ctx, { model: failedModel ?? input.model, usage: failedUsage }, !controlDenial && definiteFailure === undefined);
       throw err;
     }
 
@@ -970,6 +970,7 @@ export class RouterModelGateway extends ModelGateway {
       const observedMicrousd = tokenOrFallbackMicrousd(
         result.usage,
         baseCents * (result.callCount ?? 1),
+        result.model ?? input.model,
       );
       const projectionRejectedTrace = (errorMessage: string) => ({
         workspaceId: ctx.workspaceId,
@@ -1012,6 +1013,7 @@ export class RouterModelGateway extends ModelGateway {
     const observedMicrousd = tokenOrFallbackMicrousd(
       result.usage,
       baseCents * (result.callCount ?? 1),
+      result.model ?? input.model,
     );
     const chargedMicrousd =
       observedMicrousd < reservation.estimatedMicrousd

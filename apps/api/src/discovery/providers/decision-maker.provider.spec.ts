@@ -728,4 +728,68 @@ describe('DecisionMakerProvider real guarded-http TLS ECONNRESET handling', () =
       ),
     ).rejects.toBe(forged);
   });
+
+  it('Wave 3 Issue #6: preserves h2/h3 team headings on HTTP-first pages and infers missing titles during mergePeople', async () => {
+    const teamHtml = `<!doctype html><html><body><main>
+      <h1>Unser Team</h1>
+      <h2>Geschäftsführung</h2>
+      <div class="card"><p>Dr. Klaus Weber</p><p>k.weber@solarwerk.de</p></div>
+      <h3>Einkauf</h3>
+      <div class="card"><p>Thomas Lindner</p><p>t.lindner@solarwerk.de</p></div>
+      <p>${'Photovoltaik Großhandel und Projektentwicklung für Gewerbe und Industrie in Deutschland. '.repeat(6)}</p>
+    </main></body></html>`;
+
+    vi.mocked(executeStructuredTaskWithRuntime).mockResolvedValueOnce({
+      data: {
+        people: [
+          { full_name: 'Klaus Weber', email: 'k.weber@solarwerk.de' },
+          { full_name: 'Thomas Lindner', email: 't.lindner@solarwerk.de' },
+        ],
+      },
+    } as never);
+
+    const broker = {
+      invoke: vi.fn(async (tool: string, input: { url?: string }) => {
+        if (tool === 'http.get' && input.url === 'https://solarwerk.de/') {
+          return {
+            data: {
+              status: 200,
+              ok: true,
+              text: '<html><body><div id="nav"></div></body></html>',
+              finalUrl: input.url,
+            },
+          };
+        }
+        if (tool === 'http.get' && input.url === 'https://solarwerk.de/kontakt') {
+          return { data: { status: 200, ok: true, text: teamHtml, finalUrl: input.url } };
+        }
+        if (tool === 'http.get') {
+          return { data: { status: 404, ok: false, text: '', finalUrl: input.url } };
+        }
+        return { data: { url: input.url ?? '', text: 'short' } };
+      }),
+    } as unknown as ExecutionBroker;
+
+    const provider = new DecisionMakerProvider({ gateway: {} as never, broker });
+    const people = await provider.findDecisionMakers(
+      { domain: 'solarwerk.de', name: 'Solarwerk GmbH', country: 'DE' },
+      { workspaceId: 'w', runId: 'r', artifactSubject: { subjectType: 'company', subjectId: 'c1' } } as never,
+    );
+
+    expect(people).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          fullName: 'Klaus Weber',
+          title: 'Geschäftsführung',
+          isTargetRole: true,
+        }),
+        expect.objectContaining({
+          fullName: 'Thomas Lindner',
+          title: 'Einkauf',
+          department: 'procurement',
+          isTargetRole: true,
+        }),
+      ]),
+    );
+  });
 });

@@ -1,5 +1,6 @@
 import type { FreshnessTier } from './entity-graph-types';
 import type { ObjectiveTradeRole } from './green-company-fact';
+import { isCookieConsentOnlyText } from './cookie-consent-hygiene';
 
 export const MIN_SKIP_CRAWL_SUMMARY_CHARS = 80;
 
@@ -48,6 +49,7 @@ export function isWafOrStubWebsiteSummary(summary: string | null | undefined): b
   const normalized = summary.replace(/\s+/gu, ' ').trim();
   if (!normalized) return false;
   if (isHardWafOrErrorText(normalized)) return true;
+  if (isCookieConsentOnlyText(normalized)) return true;
   if (SITE_DOWN_MAINTENANCE_RE.test(normalized)) return true;
   if (normalized.length < 60 && SHORT_PLACEHOLDER_PREFIX_RE.test(normalized)) return true;
   const bare = normalized.replace(/[^\p{L}\p{N}\s]+/gu, ' ').replace(/\s+/gu, ' ').trim();

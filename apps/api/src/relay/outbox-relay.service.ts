@@ -4,6 +4,7 @@ import { dispatchRejudgeCommand } from './rejudge-command';
 import { assertCandidateWorkspaceAllowed, assertRuntimeCandidateOperational, candidateWorkspaceWhere } from '../runtime/development-candidate';
 import { createHmac } from "node:crypto";
 import {
+  Inject,
   Injectable,
   Logger,
   OnModuleDestroy,
@@ -11,6 +12,9 @@ import {
   Optional,
 } from "@nestjs/common";
 import { PrismaClient, type Prisma } from "@prisma/client";
+import { EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE } from "../execution-budget/execution-budget-platform-writer.database";
+import { WebsiteWatchRunUpdater } from "../temporal/website-watch-enqueue";
+import { dispatchWebsiteWatchRegisterCommand, WEBSITE_WATCH_REGISTER_EVENT } from "./website-watch-register-command";
 import { WorkflowIdReusePolicy } from "@temporalio/client";
 import type { Duration } from "@temporalio/common";
 import { TemporalClient } from "../temporal/temporal.client";
@@ -162,6 +166,8 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
     // Development fast lane only (dev-fast-lane.ts); absent or disabled keeps
     // every command on the managed Temporal and the 'understanding' queue.
     @Optional() private readonly devFastLane?: DevFastLaneTemporalClient,
+    @Optional() @Inject(EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE) private readonly platformWriter?: PrismaClient | null,
+    @Optional() private readonly watchRunUpdater?: WebsiteWatchRunUpdater,
   ) {
     if (db) {
       this.db = db;
@@ -980,5 +986,6 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
       );
     }
     if (ev.eventType === "LeadRejudgeRequested") await dispatchRejudgeCommand(ev, (w, o, d) => this.startWorkflowIdempotent(w, o, d));
+    if (ev.eventType === WEBSITE_WATCH_REGISTER_EVENT) await dispatchWebsiteWatchRegisterCommand({ relayDb: this.requireDb(), platformWriter: this.platformWriter, runState: this.watchRunUpdater, logger: this.logger }, ev);
   }
 }

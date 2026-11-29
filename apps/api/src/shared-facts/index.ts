@@ -151,3 +151,28 @@ export {
   PostgresSharedFactRepository,
   type PlatformSharedSqlClient,
 } from './postgres-shared-fact.repository';
+
+export {
+  isCookieConsentOnlyText,
+  isSpaShellHtml,
+  SPA_THIN_VISIBLE_TEXT_THRESHOLD,
+  stripCookieBoilerplateText,
+  stripCookieConsentOverlays,
+} from './cookie-consent-hygiene';
+
+export {
+  DEFAULT_ENRICH_CONCURRENCY,
+  DEFAULT_ENRICH_LIMIT,
+  DEFAULT_ENRICH_MAX_COST_CNY,
+  DEFAULT_USD_TO_CNY_RATE,
+  EMPTY_SUMMARY_MIN_CHARS,
+  parseEnrichEmptyFactsArgs,
+  resolvePlatformFactsWriterDatabaseUrl,
+  runEnrichEmptyPlatformFacts,
+  type EmptyPlatformFactCandidateRow,
+  type EnrichEmbeddingsPort,
+  type EnrichEmptyFactsCliOptions,
+  type EnrichEmptyFactsStats,
+  type EnrichExtractedProfileResult,
+  type EnrichWebsiteFetchResult,
+} from './enrich-empty-platform-facts';

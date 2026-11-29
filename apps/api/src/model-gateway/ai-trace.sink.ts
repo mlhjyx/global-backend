@@ -79,13 +79,16 @@ function settledCost(
   // and DO carry tokens — their estimate must reach the ledger, or failed-call
   // spend stays invisible to the workspace cap.
   if (entry.budgetDisposition?.startsWith('RELEASED')) return { costUsd: null };
-  const microusd = microusdFromTokens({
-    inputTokens: entry.inputTokens ?? 0,
-    outputTokens: entry.outputTokens ?? 0,
-    ...(entry.cachedInputTokens !== undefined
-      ? { cachedInputTokens: entry.cachedInputTokens }
-      : {}),
-  });
+  const microusd = microusdFromTokens(
+    {
+      inputTokens: entry.inputTokens ?? 0,
+      outputTokens: entry.outputTokens ?? 0,
+      ...(entry.cachedInputTokens !== undefined
+        ? { cachedInputTokens: entry.cachedInputTokens }
+        : {}),
+    },
+    { model: entry.model },
+  );
   if (microusd === null) return { costUsd: null };
   return { costUsd: microusd / 1_000_000, costSource: 'token_estimate' };
 }

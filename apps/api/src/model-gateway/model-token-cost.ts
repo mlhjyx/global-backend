@@ -1,54 +1,253 @@
 /**
- * Token-based model cost estimate (upper bound).
+ * Model-aware token cost calibration & operator override pricing (Wave 3 Issue #7).
  *
- * `LLM_CENTS_PER_MTOK` cents per million tokens (default 100¢/M ≈ $1/M — still
- * several times above the flash tier, an honest upper bound for budget caps,
- * not exact billing). Shared by the paid-budget settle path and the usage-ledger
- * cost fallback, so both always speak the same unit price.
+ * Precedence (highest to lowest):
+ *  1) `MODEL_TOKEN_COST_OVERRIDES_JSON` exact model match (case-insensitive, supports `provider/model` basename);
+ *  2) `MODEL_TOKEN_COST_OVERRIDES_JSON` wildcard `"*"` entry;
+ *  3) Explicit valid `LLM_CENTS_PER_MTOK` (> 0, blended cents per 1M tokens, × optional `LLM_GATEWAY_COST_MULTIPLIER`);
+ *  4) Built-in calibrated gateway rates (`CALIBRATED_GATEWAY_MODEL_RATES`) aligned with actual `new-api`/`4router` spend
+ *     (× optional `LLM_GATEWAY_COST_MULTIPLIER`);
+ *  5) Conservative fallback `100¢/M` ($1.00/M blended, × optional `LLM_GATEWAY_COST_MULTIPLIER`) for unknown/unrecognized models.
+ *
+ * Shared by `ai-trace.sink`, `router-model-gateway`, `router-model-gateway-bypass`, `discovery-v3-model`,
+ * and `TenantHardCostBreaker` so traces, ledger, and cost breakers agree on real gateway spend.
  */
-const MICROUSD_PER_CENT = 10_000;
 
-function centsPerMtok(): number {
-  const env = Number(process.env.LLM_CENTS_PER_MTOK);
-  return Number.isFinite(env) && env > 0 ? env : 100;
+const MICROUSD_PER_CENT = 10_000;
+const FALLBACK_CENTS_PER_MTOK = 100;
+const MAX_RATE_USD_PER_MTOK = 10_000;
+const MAX_COST_MULTIPLIER = 100;
+
+export interface ModelTokenCostRate {
+  /** USD per 1M uncached input tokens (finite, >= 0). */
+  readonly inputUsdPerMtok: number;
+  /** USD per 1M output tokens (finite, >= 0). */
+  readonly outputUsdPerMtok: number;
+  /** USD per 1M prompt-cached input tokens (finite, >= 0; defaults to 0.25 * inputUsdPerMtok). */
+  readonly cachedInputUsdPerMtok: number;
+}
+
+export interface TokenUsageLike {
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly cachedInputTokens?: number;
+  readonly model?: string;
+}
+
+export interface ModelTokenCostOptions {
+  readonly model?: string;
+  readonly env?: NodeJS.ProcessEnv;
 }
 
 /**
- * MicroUSD token cost estimate — eliminates the 1-cent ($0.01 = 10,000 µUSD)
- * minimum floor per call that overcharged Flash calls by 10x–33x.
- * At default 100¢/M ($1/M = 1 µUSD/token), a 1,000-token call settles at
- * 1,000 µUSD ($0.001) instead of 10,000 µUSD ($0.01).
+ * Calibrated gateway default rates (USD per 1M tokens) matching real discounted `new-api` / `4router`
+ * spend observed in production pilots (eliminating the ~25x inflation from flat $1/Mtok pricing).
  */
-export function microusdFromTokens(usage?: {
-  inputTokens?: number;
-  outputTokens?: number;
-  cachedInputTokens?: number;
-}): number | null {
+export const CALIBRATED_GATEWAY_MODEL_RATES: Readonly<Record<string, ModelTokenCostRate>> =
+  Object.freeze({
+    'gpt-6-luna': Object.freeze({ inputUsdPerMtok: 0.04, outputUsdPerMtok: 0.12, cachedInputUsdPerMtok: 0.01 }),
+    'gpt-6.2-sol': Object.freeze({ inputUsdPerMtok: 0.12, outputUsdPerMtok: 0.36, cachedInputUsdPerMtok: 0.03 }),
+    'deepseek-flash': Object.freeze({ inputUsdPerMtok: 0.04, outputUsdPerMtok: 0.12, cachedInputUsdPerMtok: 0.01 }),
+    'deepseek-v4.1-flash': Object.freeze({ inputUsdPerMtok: 0.04, outputUsdPerMtok: 0.12, cachedInputUsdPerMtok: 0.01 }),
+    'deepseek-chat': Object.freeze({ inputUsdPerMtok: 0.04, outputUsdPerMtok: 0.12, cachedInputUsdPerMtok: 0.01 }),
+    'gemini-3.8-flash': Object.freeze({ inputUsdPerMtok: 0.04, outputUsdPerMtok: 0.12, cachedInputUsdPerMtok: 0.01 }),
+    'gemini-2.5-flash': Object.freeze({ inputUsdPerMtok: 0.05, outputUsdPerMtok: 0.15, cachedInputUsdPerMtok: 0.0125 }),
+    'gemini-2.5-flash-lite': Object.freeze({ inputUsdPerMtok: 0.02, outputUsdPerMtok: 0.08, cachedInputUsdPerMtok: 0.005 }),
+    'gpt-4o-mini': Object.freeze({ inputUsdPerMtok: 0.05, outputUsdPerMtok: 0.15, cachedInputUsdPerMtok: 0.0125 }),
+    'gpt-4o': Object.freeze({ inputUsdPerMtok: 0.5, outputUsdPerMtok: 1.5, cachedInputUsdPerMtok: 0.125 }),
+    'text-embedding-3-large': Object.freeze({ inputUsdPerMtok: 0.02, outputUsdPerMtok: 0, cachedInputUsdPerMtok: 0.02 }),
+    'text-embedding-3-small': Object.freeze({ inputUsdPerMtok: 0.005, outputUsdPerMtok: 0, cachedInputUsdPerMtok: 0.005 }),
+  });
+
+function isValidRateNumber(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= MAX_RATE_USD_PER_MTOK
+  );
+}
+
+function parseSingleOverrideRate(raw: unknown): ModelTokenCostRate | null {
+  if (isValidRateNumber(raw)) {
+    return {
+      inputUsdPerMtok: raw,
+      outputUsdPerMtok: raw,
+      cachedInputUsdPerMtok: raw * 0.25,
+    };
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const inputRaw = rec.inputUsdPerMtok ?? rec.input;
+  const outputRaw = rec.outputUsdPerMtok ?? rec.output;
+  const cachedRaw = rec.cachedInputUsdPerMtok ?? rec.cached;
+  if (!isValidRateNumber(inputRaw) || !isValidRateNumber(outputRaw)) return null;
+  if (cachedRaw !== undefined && !isValidRateNumber(cachedRaw)) return null;
+  return {
+    inputUsdPerMtok: inputRaw,
+    outputUsdPerMtok: outputRaw,
+    cachedInputUsdPerMtok: cachedRaw ?? inputRaw * 0.25,
+  };
+}
+
+let cachedOverrideJson: string | undefined;
+let cachedOverrideMap: ReadonlyMap<string, ModelTokenCostRate> = new Map();
+
+/**
+ * Strictly parses and validates `MODEL_TOKEN_COST_OVERRIDES_JSON`.
+ * Invalid JSON or invalid per-model entries are safely ignored so callers fall back cleanly.
+ */
+export function parseModelTokenCostOverrides(
+  rawJson: string | undefined,
+): ReadonlyMap<string, ModelTokenCostRate> {
+  if (!rawJson || !rawJson.trim()) return new Map();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return new Map();
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return new Map();
+
+  const out = new Map<string, ModelTokenCostRate>();
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    const normalizedKey = key.trim().toLowerCase();
+    if (!normalizedKey) continue;
+    const rate = parseSingleOverrideRate(value);
+    if (rate) out.set(normalizedKey, rate);
+  }
+  return out;
+}
+
+function getEnvOverrides(env: NodeJS.ProcessEnv): ReadonlyMap<string, ModelTokenCostRate> {
+  const raw = env.MODEL_TOKEN_COST_OVERRIDES_JSON;
+  if (env === process.env) {
+    if (raw !== cachedOverrideJson) {
+      cachedOverrideJson = raw;
+      cachedOverrideMap = parseModelTokenCostOverrides(raw);
+    }
+    return cachedOverrideMap;
+  }
+  return parseModelTokenCostOverrides(raw);
+}
+
+function resolveGatewayMultiplier(env: NodeJS.ProcessEnv): number {
+  const raw = env.LLM_GATEWAY_COST_MULTIPLIER?.trim();
+  if (!raw) return 1;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 && parsed <= MAX_COST_MULTIPLIER ? parsed : 1;
+}
+
+function scaleRate(rate: ModelTokenCostRate, multiplier: number): ModelTokenCostRate {
+  if (multiplier === 1) return rate;
+  return {
+    inputUsdPerMtok: rate.inputUsdPerMtok * multiplier,
+    outputUsdPerMtok: rate.outputUsdPerMtok * multiplier,
+    cachedInputUsdPerMtok: rate.cachedInputUsdPerMtok * multiplier,
+  };
+}
+
+function lookupRateKey(
+  model: string | undefined,
+): { readonly exact: string; readonly basename: string } {
+  const exact = (model ?? '').trim().toLowerCase();
+  const slashIdx = exact.lastIndexOf('/');
+  const basename = slashIdx >= 0 ? exact.slice(slashIdx + 1) : exact;
+  return { exact, basename };
+}
+
+function explicitCentsPerMtok(env: NodeJS.ProcessEnv): number | null {
+  const raw = env.LLM_CENTS_PER_MTOK?.trim();
+  if (!raw) return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 && parsed <= MAX_RATE_USD_PER_MTOK * 100
+    ? parsed
+    : null;
+}
+
+/**
+ * Resolves the effective USD/Mtok input/output/cached rate for a given model name.
+ */
+export function resolveModelTokenCostRate(
+  model?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): ModelTokenCostRate {
+  const { exact, basename } = lookupRateKey(model);
+  const overrides = getEnvOverrides(env);
+  if (exact) {
+    const exactOverride = overrides.get(exact) ?? overrides.get(basename);
+    if (exactOverride) return exactOverride;
+  }
+  const wildcardOverride = overrides.get('*');
+  if (wildcardOverride) return wildcardOverride;
+
+  const multiplier = resolveGatewayMultiplier(env);
+  const explicitCents = explicitCentsPerMtok(env);
+  if (explicitCents !== null) {
+    const usdPerMtok = explicitCents / 100;
+    return scaleRate(
+      {
+        inputUsdPerMtok: usdPerMtok,
+        outputUsdPerMtok: usdPerMtok,
+        cachedInputUsdPerMtok: usdPerMtok * 0.25,
+      },
+      multiplier,
+    );
+  }
+
+  if (exact) {
+    const calibrated =
+      CALIBRATED_GATEWAY_MODEL_RATES[exact] ?? CALIBRATED_GATEWAY_MODEL_RATES[basename];
+    if (calibrated) return scaleRate(calibrated, multiplier);
+  }
+
+  const fallbackUsd = FALLBACK_CENTS_PER_MTOK / 100;
+  return scaleRate(
+    {
+      inputUsdPerMtok: fallbackUsd,
+      outputUsdPerMtok: fallbackUsd,
+      cachedInputUsdPerMtok: fallbackUsd * 0.25,
+    },
+    multiplier,
+  );
+}
+
+/**
+ * MicroUSD token cost estimate — eliminates both the 1-cent ($0.01) floor and
+ * the 25x static $1/Mtok inflation on calibrated gateway models.
+ * Note: `1 USD / 1,000,000 tokens === 1 µUSD / token`, so `tokens * usdPerMtok` is exact in µUSD.
+ */
+export function microusdFromTokens(
+  usage?: TokenUsageLike,
+  options?: ModelTokenCostOptions,
+): number | null {
   const inputTokens = Math.max(0, usage?.inputTokens ?? 0);
   const outputTokens = Math.max(0, usage?.outputTokens ?? 0);
   const rawTokens = inputTokens + outputTokens;
   if (rawTokens <= 0) return null;
-  const cached = Math.max(
-    0,
-    Math.min(inputTokens, usage?.cachedInputTokens ?? 0),
-  );
-  // Prompt-cached input tokens are billed at <= 25% of uncached input tokens on
-  // Flash/Frontier providers; applying 0.25x keeps this a safe upper bound while
-  // accurately reflecting Prompt Cache savings when cachedInputTokens is reported.
-  const effectiveTokens =
-    cached > 0 ? inputTokens - cached + Math.ceil(cached * 0.25) + outputTokens : rawTokens;
-  const microusdPerMtok = centsPerMtok() * MICROUSD_PER_CENT;
-  return Math.max(1, Math.ceil((effectiveTokens * microusdPerMtok) / 1_000_000));
+
+  const cached = Math.max(0, Math.min(inputTokens, usage?.cachedInputTokens ?? 0));
+  const uncachedInput = inputTokens - cached;
+  const rate = resolveModelTokenCostRate(options?.model ?? usage?.model, options?.env);
+
+  const exactMicrousd =
+    uncachedInput * rate.inputUsdPerMtok +
+    cached * rate.cachedInputUsdPerMtok +
+    outputTokens * rate.outputUsdPerMtok;
+
+  if (!Number.isFinite(exactMicrousd) || exactMicrousd <= 0) return 0;
+  return Math.max(1, Math.ceil(exactMicrousd - 1e-9));
 }
 
 /**
  * Legacy cent-granularity helper preserved for cent-only displays/fallbacks.
  */
-export function centsFromTokens(usage?: {
-  inputTokens?: number;
-  outputTokens?: number;
-}): number | null {
-  const tokens = (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0);
-  if (tokens <= 0) return null;
-  return Math.max(1, Math.ceil((tokens * centsPerMtok()) / 1_000_000));
+export function centsFromTokens(
+  usage?: TokenUsageLike,
+  options?: ModelTokenCostOptions,
+): number | null {
+  const microusd = microusdFromTokens(usage, options);
+  if (microusd === null) return null;
+  if (microusd === 0) return 0;
+  return Math.max(1, Math.ceil(microusd / MICROUSD_PER_CENT));
 }

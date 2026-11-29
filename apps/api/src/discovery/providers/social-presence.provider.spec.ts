@@ -81,6 +81,37 @@ describe('social presence contact adapter (M2a: search index only)', () => {
     expect(contacts[1]!.linkedin).toBeUndefined();
   });
 
+  it('Wave 3 Issue #6: extracts clean title -> department/seniority/isTargetRole from LinkedIn snippets when headline omits role', () => {
+    const contacts = parseSocialResults(
+      [
+        {
+          url: 'https://de.linkedin.com/in/lukas-bauer-pumpen',
+          title: 'Lukas Bauer | LinkedIn',
+          snippet: 'Lukas Bauer - Head of Procurement at Pumpen Schmid GmbH · Location: Stuttgart',
+        },
+        {
+          url: 'https://de.linkedin.com/in/clara-vogt-pumpen',
+          title: 'Clara Vogt - Pumpen Schmid GmbH | LinkedIn',
+          snippet: 'Clara Vogt · Vertriebsleitung · Pumpen Schmid GmbH',
+        },
+      ],
+      COMPANY,
+    );
+
+    expect(contacts).toHaveLength(2);
+    expect(contacts[0]).toMatchObject({
+      fullName: 'Lukas Bauer',
+      title: 'Head of Procurement',
+      department: 'procurement',
+      isTargetRole: true,
+    });
+    expect(contacts[1]).toMatchObject({
+      fullName: 'Clara Vogt',
+      title: 'Vertriebsleitung',
+      department: 'sales',
+    });
+  });
+
   it('rejects same-name namesakes and organisation-shaped person names (M5 golden set)', () => {
     const contacts = parseSocialResults(
       [

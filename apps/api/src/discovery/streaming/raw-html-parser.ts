@@ -1,6 +1,17 @@
 import { isPdfDocumentUrl } from '../../adapters/pdf-url-guard';
 import { extractPublicContacts } from '../../adapters/contact-extractor';
+import {
+  stripCookieBoilerplateText,
+  stripCookieConsentOverlays,
+} from '../../shared-facts';
 import { hasContactForm } from '../website-profile/contact-paths';
+
+export {
+  isSpaShellHtml,
+  SPA_THIN_VISIBLE_TEXT_THRESHOLD,
+  stripCookieBoilerplateText,
+  stripCookieConsentOverlays,
+} from '../../shared-facts';
 
 export const THIN_VISIBLE_TEXT_THRESHOLD = 200;
 const MAX_VISIBLE_TEXT_CHARS = 12_000;
@@ -104,12 +115,15 @@ function uniqueCapped(values: Iterable<string>, cap = MAX_ARRAY_ITEMS): string[]
 export function extractVisibleBodyText(html: string): string {
   if (!html) return '';
   const bodyMatch = html.match(/<body\b[^>]*>([\s\S]*?)<\/body>/iu);
-  const source = bodyMatch ? bodyMatch[1]! : html;
+  const source = stripCookieConsentOverlays(bodyMatch ? bodyMatch[1]! : html);
   const cleaned = source
     .replace(/<!--[\s\S]*?-->/gu, ' ')
     .replace(/<(script|style|noscript|svg|template|nav|header|footer|aside)\b[^>]*>[\s\S]*?<\/\1>/giu, ' ')
     .replace(/<[^>]+>/gu, ' ');
-  return decodeHtmlEntities(cleaned).replace(/\s+/gu, ' ').trim().slice(0, MAX_VISIBLE_TEXT_CHARS);
+  return stripCookieBoilerplateText(decodeHtmlEntities(cleaned))
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .slice(0, MAX_VISIBLE_TEXT_CHARS);
 }
 
 export function isThinHtmlPage(visibleText: string, threshold = THIN_VISIBLE_TEXT_THRESHOLD): boolean {

@@ -1,5 +1,6 @@
 import { cleanPersonName } from './contact-extraction';
 import { isCrossCompanySocialMismatch, isJunkContactCandidate } from './contact-quality-filter';
+import { extractSocialProfileTitle } from './team-context-title';
 import {
   companyMatchLevel,
   companyNameTokens,
@@ -69,7 +70,7 @@ function sigmoid(logOdds: number): number {
   return 1 / (1 + Math.exp(-logOdds));
 }
 
-function parseHeadline(title: string): { fullName: string; title?: string } | null {
+function parseHeadline(title: string): { fullName: string; title?: string; segments: readonly string[] } | null {
   const segments = title
     .split(HEADLINE_SEGMENT_RE)
     .map((segment) => segment.trim())
@@ -79,7 +80,7 @@ function parseHeadline(title: string): { fullName: string; title?: string } | nu
   const words = fullName.split(/\s+/u).filter(Boolean);
   if (words.length < 2 || words.length > 6) return null;
   const role = segments.length > 1 ? segments[1] : undefined;
-  return { fullName, ...(role ? { title: role } : {}) };
+  return { fullName, ...(role ? { title: role } : {}), segments };
 }
 
 function extractLastSlugSegment(rawUrl: string): string {
@@ -308,7 +309,15 @@ export function scoreSocialAttribution(
   );
   const roleInHeadline = hasRoleEvidence(headline, parsed.fullName, company);
   const roleInCombined = roleInHeadline || hasRoleEvidence(combinedText, parsed.fullName, company);
-  const junkCandidate = isJunkContactCandidate({ fullName, title: parsed.title });
+  const resolvedTitle =
+    extractSocialProfileTitle({
+      headlineSegments: parsed.segments,
+      personNames,
+      snippet: input.snippet,
+      highlights: input.highlights,
+      company,
+    }) ?? parsed.title;
+  const junkCandidate = isJunkContactCandidate({ fullName, title: resolvedTitle });
 
   const { score: rawScore, matchedFeatures } = computeAttributionLogOdds({
     slugCompanyMatch,
@@ -333,7 +342,7 @@ export function scoreSocialAttribution(
       score: Math.min(rawScore, 0.25),
       dropReason: 'namesake',
       fullName,
-      ...(parsed.title ? { parsedTitle: parsed.title } : {}),
+      ...(resolvedTitle ? { parsedTitle: resolvedTitle } : {}),
       matchedFeatures,
     };
   }
@@ -343,7 +352,7 @@ export function scoreSocialAttribution(
       score: Math.min(rawScore, 0.35),
       dropReason: 'generic_name',
       fullName,
-      ...(parsed.title ? { parsedTitle: parsed.title } : {}),
+      ...(resolvedTitle ? { parsedTitle: resolvedTitle } : {}),
       matchedFeatures,
     };
   }
@@ -353,7 +362,7 @@ export function scoreSocialAttribution(
       score: Math.min(rawScore, 0.35),
       dropReason: 'uninformative',
       fullName,
-      ...(parsed.title ? { parsedTitle: parsed.title } : {}),
+      ...(resolvedTitle ? { parsedTitle: resolvedTitle } : {}),
       matchedFeatures,
     };
   }
@@ -364,7 +373,7 @@ export function scoreSocialAttribution(
       score: Math.min(rawScore, 0.25),
       dropReason: 'namesake',
       fullName,
-      ...(parsed.title ? { parsedTitle: parsed.title } : {}),
+      ...(resolvedTitle ? { parsedTitle: resolvedTitle } : {}),
       matchedFeatures,
     };
   }
@@ -381,7 +390,7 @@ export function scoreSocialAttribution(
     score,
     ...(decision === 'REJECTED' ? { dropReason: 'namesake' as const } : {}),
     fullName,
-    ...(parsed.title ? { parsedTitle: parsed.title } : {}),
+    ...(resolvedTitle ? { parsedTitle: resolvedTitle } : {}),
     matchedFeatures,
   };
 }

@@ -18,6 +18,7 @@ export const INTERNAL_COMMANDS: ReadonlySet<string> = new Set([
   'SellerDocumentCleanupRequested', // S1a 内部文档清理命令（subjectType=seller_document）
   'PersonalArtifactCleanupRequested',
   'AssetObjectCleanupRequested', // R2-A4 staging + MF0-B strict canonical/Variant cleanup
+  'WebsiteWatchRegisterRequested', // Wave 3: customer-worker -> API platformWriter web_watch registration
 ]);
 
 /** 外部集成事件：路由进 outbox_delivery，SaaS 经 GET /events 拉取或 webhook 推送。 */

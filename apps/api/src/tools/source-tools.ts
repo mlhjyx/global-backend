@@ -5,7 +5,7 @@ import { SOURCE_RESULT_PROJECTION_SCHEMAS } from "../durable-results/source-resu
 import { assertToolExternalActionAuthorized, Tool, ToolContext } from "./tool-contract";
 import { ToolRegistry } from "./tool-registry";
 import { registerViesTools } from "./vies-tools";
-import { crawlHtml, CrawlHtmlResult } from "../adapters/web-crawler";
+import { crawlHtml, CrawlHtmlResult, type CrawlHtmlRenderOptions } from "../adapters/web-crawler";
 import { isAllowedByRobots } from "../adapters/robots";
 import {
   EgressBlockedError,
@@ -155,8 +155,10 @@ function isPdfRenderContentType(headers: Record<string, string> | null | undefin
   return Boolean(headers && typeof headers === "object" && Object.entries(headers).some(([k, v]) => k.toLowerCase() === "content-type" && typeof v === "string" && /^\s*application\/(?:x-)?pdf(?:\s*;|$)/iu.test(v)));
 }
 
+export type Crawl4aiRenderInput = { url: string } & CrawlHtmlRenderOptions;
+
 /** crawl4ai.render —— 渲染后原始 HTML（数字足迹/结构化收割/web_watch 用；robots 在内强制）。 */
-export const crawl4aiRenderTool: Tool<{ url: string }, CrawlHtmlResult & { robotsBlocked?: boolean }> = {
+export const crawl4aiRenderTool: Tool<Crawl4aiRenderInput, CrawlHtmlResult & { robotsBlocked?: boolean }> = {
   id: platformCrawl4aiContract.toolId,
   version: platformCrawl4aiContract.version,
   category: "fetch",
@@ -190,8 +192,11 @@ export const crawl4aiRenderTool: Tool<{ url: string }, CrawlHtmlResult & { robot
       return { data: { url: input.url, html: "", headers: {}, robotsBlocked: true }, costCents: 0 };
     }
     let r: CrawlHtmlResult;
+    const hasRenderOpts = input.spaMode !== undefined || input.waitUntil !== undefined || input.removeOverlayElements !== undefined || input.removeConsentPopups !== undefined || input.delayBeforeReturnHtmlSeconds !== undefined;
     try {
-      r = await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId);
+      r = hasRenderOpts
+        ? await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId, undefined, { spaMode: input.spaMode, waitUntil: input.waitUntil, removeOverlayElements: input.removeOverlayElements, removeConsentPopups: input.removeConsentPopups, delayBeforeReturnHtmlSeconds: input.delayBeforeReturnHtmlSeconds })
+        : await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId);
     } catch (error) {
       if (isWorkspaceRenderTimeout(error, ctx)) return { data: { url: input.url, html: CRAWL4AI_RENDER_EMPTY_HTML, headers: {} }, costCents: 0, degraded: true };
       throw error;
