@@ -89,6 +89,8 @@ export function resolveManifestDriver(manifest: ChannelManifestDocument): Channe
   }
 }
 
+const SAFE_XML_RECORD_TAG_RE = /^[A-Za-z_][A-Za-z0-9_:-]*$/u;
+
 const EXPECTED_RESPONSE_TYPE: Readonly<Record<ChannelDriverType, ChannelManifestDocument['transport']['responseType']>> = {
   rest_json_api: 'json',
   bulk_dump_stream: 'bulk_stream',
@@ -111,6 +113,12 @@ function validateBulkDump(manifest: ChannelManifestDocument, issues: DriverValid
   }
   if (bulk.format === 'xml' && !bulk.xmlRecordTag) {
     issues.push({ path: '/bulkDump/xmlRecordTag', message: 'xml bulkDump requires xmlRecordTag' });
+  }
+  if (bulk.xmlRecordTag && !SAFE_XML_RECORD_TAG_RE.test(bulk.xmlRecordTag)) {
+    issues.push({
+      path: '/bulkDump/xmlRecordTag',
+      message: 'xmlRecordTag must match ^[A-Za-z_][A-Za-z0-9_:-]*$',
+    });
   }
   if (bulk.delimiter && (bulk.delimiter === '"' || bulk.delimiter === '\n' || bulk.delimiter === '\r')) {
     issues.push({ path: '/bulkDump/delimiter', message: 'delimiter cannot be quote or newline' });

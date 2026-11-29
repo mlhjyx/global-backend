@@ -288,6 +288,33 @@ class PrismaBulkRegistrySink implements BulkDumpIngestionSink {
   }
 }
 
+export function redactCredentialsFromText(text: string): string {
+  return text.replace(/([a-z][a-z0-9+.-]*:\/\/)([^\s/]+)@/giu, '$1[REDACTED]@');
+}
+
+export function assertExecuteDatabaseUrl(rawUrl: string | undefined): string {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) {
+    throw new Error('DATABASE_URL (non-app_user platform writer) is required for --execute mode');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('DATABASE_URL is not a valid PostgreSQL connection URL');
+  }
+  if (parsed.protocol !== 'postgresql:' && parsed.protocol !== 'postgres:') {
+    throw new Error('DATABASE_URL must use postgresql:// or postgres:// scheme for --execute mode');
+  }
+  const user = decodeURIComponent(parsed.username).trim().toLowerCase();
+  if (user === 'app_user') {
+    throw new Error(
+      '--execute mode rejects read-only app_user DATABASE_URL; provide a platform writer principal (e.g. PLATFORM_WRITER_DATABASE_URL or owner DATABASE_URL)',
+    );
+  }
+  return trimmed;
+}
+
 export async function runBulkRegistryImport(
   options: BulkImportCliOptions,
 ): Promise<BulkDumpStreamResult & { readonly entityGraphSynced: number }> {
@@ -320,10 +347,13 @@ export async function runBulkRegistryImport(
     return { ...res, entityGraphSynced: 0 };
   }
 
-  const dbUrl = options.databaseUrl ?? process.env.DATABASE_URL ?? databaseUrlFromEnvFile();
-  if (!dbUrl) {
-    throw new Error('DATABASE_URL is required for --execute mode');
-  }
+  const dbUrl = assertExecuteDatabaseUrl(
+    options.databaseUrl ??
+      process.env.PLATFORM_WRITER_DATABASE_URL ??
+      process.env.EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE_URL ??
+      process.env.DATABASE_URL ??
+      databaseUrlFromEnvFile(),
+  );
   const fileStat = statSync(resolvedFile);
   const sha = await computeStreamSha256(resolvedFile);
   const prisma = createRegistryFramePrismaClient(dbUrl);
@@ -416,7 +446,8 @@ async function main(): Promise<void> {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   main().catch((error) => {
-    process.stderr.write(`import-bulk-registry-dump: ${error instanceof Error ? error.message : String(error)}\n`);
+    const rawMsg = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`import-bulk-registry-dump: ${redactCredentialsFromText(rawMsg)}\n`);
     process.exitCode = 1;
   });
 }

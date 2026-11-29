@@ -8,6 +8,7 @@ import {
   InMemoryBulkDumpCheckpointStore,
   InMemoryBulkDumpSink,
 } from './bulk-dump-stream.driver';
+import { streamXmlTagRecords } from './bulk-dump-parsers';
 import {
   assertRawEntityEnvelopeClean,
   envelopeToEntityGraphInput,
@@ -259,6 +260,84 @@ describe('BulkDumpStreamDriver', () => {
     expect(res.stats.emittedRows).toBe(1);
     expect(res.stats.skippedRows).toBe(1);
     expect(sink.records.get('reg:au_abn:51824753556')?.region).toBe('NSW');
+  });
+
+  it('fails closed on invalid xmlRecordTag and rejects corrupt/truncated gzip & zip streams without crashing', async () => {
+    const badXmlManifest = csvManifest({
+      format: 'xml',
+      xmlRecordTag: '(a+)+$',
+      scheme: 'au_abn',
+      defaultCountry: 'AU',
+      fields: { name: 'Name' },
+    });
+    await expect(
+      driver.ingest(badXmlManifest, Readable.from(['<ABR><Name>Test</Name></ABR>']), {
+        channelSlug: 'bad-xml-tag',
+        sourceName: 'bad.xml',
+      }),
+    ).rejects.toThrow('/bulkDump/xmlRecordTag');
+
+    await expect(async () => {
+      for await (const _rec of streamXmlTagRecords(Readable.from(['<ABR><Name>Test</Name></ABR>']), {
+        recordTag: '(a+)+$',
+      })) {
+        // should reject before yielding
+      }
+    }).rejects.toThrow('BULK_DUMP_INVALID_XML_RECORD_TAG');
+
+    const gzManifest = csvManifest({ compression: 'gzip' });
+    await expect(
+      driver.ingest(gzManifest, Readable.from([Buffer.from('definitely-not-a-gzip-stream')]), {
+        channelSlug: 'corrupt-gz',
+        sourceName: 'corrupt.csv.gz',
+      }),
+    ).rejects.toThrow();
+
+    const truncatedGz = gzipSync(Buffer.from('Number,Name\n1,Solar Ltd\n'.repeat(20), 'utf8')).subarray(0, 12);
+    await expect(
+      driver.ingest(gzManifest, Readable.from([truncatedGz]), {
+        channelSlug: 'trunc-gz',
+        sourceName: 'trunc.csv.gz',
+      }),
+    ).rejects.toThrow();
+
+    // Build a syntactically valid ZIP envelope whose deflated payload is corrupted.
+    const zipManifest = csvManifest({ compression: 'zip', zipEntryPattern: '\\.csv$' });
+    const corruptPayload = Buffer.from([0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+    const nameBuf = Buffer.from('corrupt.csv', 'utf8');
+    const localHeader = Buffer.alloc(30 + nameBuf.length);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(8, 8);
+    localHeader.writeUInt32LE(corruptPayload.length, 18);
+    localHeader.writeUInt32LE(100, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    nameBuf.copy(localHeader, 30);
+    const cdOffset = localHeader.length + corruptPayload.length;
+    const cdHeader = Buffer.alloc(46 + nameBuf.length);
+    cdHeader.writeUInt32LE(0x02014b50, 0);
+    cdHeader.writeUInt16LE(20, 4);
+    cdHeader.writeUInt16LE(20, 6);
+    cdHeader.writeUInt16LE(8, 10);
+    cdHeader.writeUInt32LE(corruptPayload.length, 20);
+    cdHeader.writeUInt32LE(100, 24);
+    cdHeader.writeUInt16LE(nameBuf.length, 28);
+    cdHeader.writeUInt32LE(0, 42);
+    nameBuf.copy(cdHeader, 46);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(1, 8);
+    eocd.writeUInt16LE(1, 10);
+    eocd.writeUInt32LE(cdHeader.length, 12);
+    eocd.writeUInt32LE(cdOffset, 16);
+    const corruptZip = Buffer.concat([localHeader, corruptPayload, cdHeader, eocd]);
+
+    await expect(
+      driver.ingest(zipManifest, Readable.from([corruptZip]), {
+        channelSlug: 'corrupt-zip',
+        sourceName: 'corrupt.zip',
+      }),
+    ).rejects.toThrow();
   });
 
   it('supports checkpoint persistence and crash-safe resume without duplicating prior rows', async () => {

@@ -7,7 +7,9 @@ import { describe, expect, it } from 'vitest';
 import { InMemoryBulkDumpSink } from '../drivers/bulk-dump-stream.driver';
 import { assertRawEntityEnvelopeClean } from '../drivers/raw-entity-envelope';
 import {
+  assertExecuteDatabaseUrl,
   detectFileCompression,
+  redactCredentialsFromText,
   resolveManifestForCli,
   runBulkRegistryImport,
 } from '../../../../../scripts/import-bulk-registry-dump.mts';
@@ -108,5 +110,37 @@ describe('scripts/import-bulk-registry-dump.mts CLI importer', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('rejects read-only app_user in --execute mode and redacts DB credentials from error messages', async () => {
+    expect(() => assertExecuteDatabaseUrl(undefined)).toThrow('DATABASE_URL');
+    expect(() =>
+      assertExecuteDatabaseUrl('postgresql://app_user:secret@127.0.0.1:5432/global_dev'),
+    ).toThrow('rejects read-only app_user');
+    expect(() =>
+      assertExecuteDatabaseUrl('http://writer:secret@127.0.0.1:5432/global_dev'),
+    ).toThrow('postgresql://');
+    expect(
+      assertExecuteDatabaseUrl('postgresql://global:pw@127.0.0.1:5432/global_dev'),
+    ).toBe('postgresql://global:pw@127.0.0.1:5432/global_dev');
+
+    const redacted = redactCredentialsFromText(
+      'connect failed for postgresql://global_admin:s3cr3t@127.0.0.1:5432/global_dev and postgres://user:p@ss@db:5432/app',
+    );
+    expect(redacted).not.toContain('s3cr3t');
+    expect(redacted).not.toContain('p@ss');
+    expect(redacted).toContain('postgresql://[REDACTED]@127.0.0.1:5432/global_dev');
+    expect(redacted).toContain('postgres://[REDACTED]@db:5432/app');
+
+    await expect(
+      runBulkRegistryImport({
+        manifestRef: 'jp_nta_corporate',
+        filePath: resolve(REPO_ROOT, 'scripts/fixtures/bulk-registry/jp-nta-corporate.sample.csv'),
+        dryRun: false,
+        resume: false,
+        syncEntityGraph: false,
+        databaseUrl: 'postgresql://app_user:testpw@127.0.0.1:5432/global_dev',
+      }),
+    ).rejects.toThrow('rejects read-only app_user');
   });
 });

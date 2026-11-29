@@ -158,6 +158,29 @@ describe('channel-manifest/v1 five-driver schema & SSRF/PII guards', () => {
     expect(paths).toContain('/bulkDump/fields/attributes/director');
   });
 
+  it('rejects regex-injection / malformed xmlRecordTag values in schema and semantic validator', () => {
+    for (const badTag of ['ABR.*|.*', '(a+)+', '123bad', 'ABR><script>', 'tag with space']) {
+      const paths = issuePaths(() =>
+        parseChannelManifest({
+          driver: 'bulk_dump_stream',
+          meta: { name: 'Bad Xml Tag', version: 1, category: 'registry' },
+          transport: {
+            baseUrl: 'https://data.example.org/abr.xml',
+            responseType: 'bulk_stream',
+            allowedHosts: ['data.example.org'],
+          },
+          bulkDump: {
+            format: 'xml',
+            xmlRecordTag: badTag,
+            scheme: 'au_abn',
+            fields: { name: 'CompanyName' },
+          },
+        }),
+      );
+      expect(paths).toContain('/bulkDump/xmlRecordTag');
+    }
+  });
+
   it('rejects unsafe CSS selectors, ReDoS regexes, and off-host pagination URLs on html_directory', () => {
     expect(isSafeCssSelector('<script>alert(1)</script>')).toBe(false);
     expect(isSafeCssSelector('a[href="javascript:void(0)"]')).toBe(false);

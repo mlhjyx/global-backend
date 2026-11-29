@@ -56,7 +56,12 @@ export const BULK_DUMP_SCHEMA = {
     zipEntryPattern: { type: 'string', minLength: 1, maxLength: 200 },
     delimiter: { type: 'string', minLength: 1, maxLength: 1 },
     encoding: { enum: ['utf-8', 'latin1'], default: 'utf-8' },
-    xmlRecordTag: { type: 'string', minLength: 1, maxLength: 64 },
+    xmlRecordTag: {
+      type: 'string',
+      minLength: 1,
+      maxLength: 64,
+      pattern: '^[A-Za-z_][A-Za-z0-9_:-]*$',
+    },
     jsonRecordsPath: { type: 'string', maxLength: 256 },
     scheme: { type: 'string', minLength: 2, maxLength: 40, pattern: '^[a-z0-9_]+$' },
     frameKey: { type: 'string', minLength: 3, maxLength: 80, pattern: '^[a-z0-9_]+$' },

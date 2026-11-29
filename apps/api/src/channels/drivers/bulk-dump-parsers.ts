@@ -1,4 +1,4 @@
-import { Readable, Transform } from 'node:stream';
+import { PassThrough, pipeline, Readable, Transform } from 'node:stream';
 import { createGunzip, createInflateRaw } from 'node:zlib';
 import type { BulkDumpCompression } from '@global/contracts';
 import { decodeHtmlEntities } from '../html-select';
@@ -10,9 +10,21 @@ export interface ParsedBulkRecord {
 
 const DEFAULT_MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024;
 const MAX_LINE_CHARS = 2 * 1024 * 1024;
+const MAX_XML_TAG_LENGTH = 64;
+const SAFE_XML_RECORD_TAG_RE = /^[A-Za-z_][A-Za-z0-9_:-]*$/u;
 const ZIP_LOCAL_HEADER_SIG = 0x04034b50;
 const ZIP_CENTRAL_DIR_SIG = 0x02014b50;
 const ZIP_EOCD_SIG = 0x06054b50;
+
+function chainReadableStages(input: Readable, ...transforms: Transform[]): Readable {
+  const out = new PassThrough();
+  pipeline([input, ...transforms, out], (err) => {
+    if (err && !out.destroyed) {
+      out.destroy(err);
+    }
+  });
+  return out;
+}
 
 function createByteCapTransform(maxBytes: number): Transform {
   let total = 0;
@@ -93,20 +105,20 @@ function extractZipEntryStream(buf: Buffer, entry: ZipEntryHeader, maxBytes: num
   const dataStart = off + 30 + nameLen + extraLen;
   const compressed = buf.subarray(dataStart, dataStart + entry.compressedSize);
   const rawStream = Readable.from([compressed]);
-  if (entry.method === 0) return rawStream.pipe(createByteCapTransform(maxBytes));
-  if (entry.method === 8) return rawStream.pipe(createInflateRaw()).pipe(createByteCapTransform(maxBytes));
+  if (entry.method === 0) return chainReadableStages(rawStream, createByteCapTransform(maxBytes));
+  if (entry.method === 8) return chainReadableStages(rawStream, createInflateRaw(), createByteCapTransform(maxBytes));
   throw new Error(`BULK_DUMP_ZIP_UNSUPPORTED_METHOD:${entry.method}`);
 }
 
-/** 按压缩类型返回流式解压后的 Readable，并施加最大解压字节防炸弹保护。 */
+/** 按压缩类型返回流式解压后的 Readable，并施加最大解压字节防炸弹保护与上游错误透传。 */
 export async function openDecompressedStream(
   input: Readable,
   compression: BulkDumpCompression,
   options: { zipEntryPattern?: string; maxDecompressedBytes?: number } = {},
 ): Promise<Readable> {
   const maxBytes = options.maxDecompressedBytes ?? DEFAULT_MAX_DECOMPRESSED_BYTES;
-  if (compression === 'none') return input.pipe(createByteCapTransform(maxBytes));
-  if (compression === 'gzip') return input.pipe(createGunzip()).pipe(createByteCapTransform(maxBytes));
+  if (compression === 'none') return chainReadableStages(input, createByteCapTransform(maxBytes));
+  if (compression === 'gzip') return chainReadableStages(input, createGunzip(), createByteCapTransform(maxBytes));
   const archive = await collectBufferBounded(input, maxBytes);
   const entries = parseZipCentralDirectory(archive);
   const target = selectZipEntry(entries, options.zipEntryPattern);
@@ -337,6 +349,9 @@ export async function* streamXmlTagRecords(
 ): AsyncGenerator<ParsedBulkRecord> {
   const encoding = options.encoding ?? 'utf-8';
   const tag = options.recordTag.trim();
+  if (!tag || tag.length > MAX_XML_TAG_LENGTH || !SAFE_XML_RECORD_TAG_RE.test(tag)) {
+    throw new Error('BULK_DUMP_INVALID_XML_RECORD_TAG');
+  }
   const openPattern = new RegExp(`<${tag}(?:\\s[^>]*)?>`, 'iu');
   const closeToken = `</${tag}>`;
   let buffer = '';
