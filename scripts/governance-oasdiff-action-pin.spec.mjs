@@ -156,7 +156,7 @@ test("oasdiff breaking is policy-bound to the reviewed v0.1.17 commit and privac
 test("push:main resolves breaking-change-approved from the merged PR via GitHub API and fails closed on API error or post-merge label", () => {
   const workflow = read(".github/workflows/ci.yml");
   const match = workflow.match(
-    /      - name: Record breaking change approval\n        id: breaking_waiver[\s\S]*?        run: \|\n((?:(?: {10}.*|\s*)\n)+?)(?=      - name:)/u,
+    /      - name: Record breaking change approval\n        id: breaking_waiver[\s\S]*?        run: \|\n((?:(?: {10}[^\n]*|[ \t]*)\n)+?)(?=      - name:)/u,
   );
   assert.ok(match, "Record breaking change approval run script must exist");
   const script = match[1]
