@@ -151,12 +151,12 @@ describe('ProviderHealthSweepService', () => {
     };
 
     const fetchImpl = vi.fn(async (inputUrl: string | URL) => {
-      const url = String(inputUrl);
-      if (url.includes('millionverifier.com')) return jsonRes({ credits: 0 });
-      if (url.includes('emailable.com')) return jsonRes({ available_credits: 1500, owner_email: 'hidden@example.com' });
-      if (url.includes('prospeo.io')) return jsonRes({ error: false, response: { remaining_credits: 66 } });
-      if (url.includes('global-new-api')) return jsonRes({ data: [{ id: 'gpt-6-luna' }] });
-      if (url.includes('crawl4ai:11235/health')) return jsonRes({ status: 'ok' });
+      const parsed = new URL(String(inputUrl));
+      if (parsed.hostname === 'api.millionverifier.com') return jsonRes({ credits: 0 });
+      if (parsed.hostname === 'api.emailable.com') return jsonRes({ available_credits: 1500, owner_email: 'hidden@example.com' });
+      if (parsed.hostname === 'api.prospeo.io') return jsonRes({ error: false, response: { remaining_credits: 66 } });
+      if (parsed.hostname === 'global-new-api') return jsonRes({ data: [{ id: 'gpt-6-luna' }] });
+      if (parsed.hostname === 'crawl4ai' && parsed.pathname === '/health') return jsonRes({ status: 'ok' });
       return new Response('unexpected', { status: 404 });
     });
 
