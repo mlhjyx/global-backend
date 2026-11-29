@@ -98,6 +98,8 @@ export function renderPrBodyFromFragment(markdown, options = {}) {
   const unchanged = options.unchanged || "不改外部 API 契约、不改主分支 ruleset 必需检查清单、不改存量运行数据。";
   const risk = options.risk || "单 PR 原子回退（`git revert` 即可恢复原状）。";
   const recommendation = options.recommendation || "合并 —— 全部必需 CI 检查与本地治理门均通过。";
+  const metricImpact = options.metricImpact || "不涉及：未改动度量口径或数据链路。";
+  const compliance = options.compliance || "不涉及：未涉及新增数据源、联系人或抓取。";
 
   const changeLines = splitBullets(what, parsed.title || "详见改动 diff").join("\n");
   const riskLines = splitBullets(notDone, "无").join("\n");
@@ -121,26 +123,22 @@ export function renderPrBodyFromFragment(markdown, options = {}) {
     "## 文档与阶段回写",
     "",
     `- 本次事实基线：\`origin/main@${baseSha}\``,
-    "- 是否触发“阶段完成回写清单”：否；原因：未跨越对外发布/阶段验收门，阶段状态文档不变。",
-    "- 若触发：不适用。",
+    "- 是否触发阶段回写：否（原因：未跨越对外发布或阶段验收门，阶段状态文档不变）",
     "",
     "## 测试 / 验证",
     "",
-    "- [x] `pnpm --filter @global/api build` 绿（nest build = tsc 全量类型检查）",
-    "- [x] `pnpm --filter @global/api test` 绿（vitest / 相关测试）",
+    "- [x] `pnpm --filter @global/api build` 与 `pnpm --filter @global/api test`",
     `- [x] 校验详情：${tests.replace(/\n+/g, "；")}`,
     `- [x] changelog 片段：\`${fragmentPath}\``,
-    "- [ ] CI 绿（提交后跟踪至全绿）",
+    "- [ ] `gitleaks` 无告警，当前 head 的 CI 必需检查全绿",
     "",
     "## 指标影响（改动度量口径或数据链路时必填）",
     "",
-    "- 涉及指标 ID：无",
-    "- 口径是否变化（升版本）：否",
-    "- 是否需重跑金标：否",
+    `- ${metricImpact}`,
     "",
     "## 合规（涉数据源 / 联系人 / 抓取时必填）",
     "",
-    "- 不涉及新增个人数据采集或数据源权限变更；继续满足既有门禁与安全边界。",
+    `- ${compliance}`,
     "",
     "## 待续 / 已知风险",
     "",

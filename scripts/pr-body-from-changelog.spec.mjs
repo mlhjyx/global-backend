@@ -62,6 +62,9 @@ test("renderPrBodyFromFragment puts product-owner summary first and preserves al
     /docs\/roadmap\/changelog\.d\/2026-11-24-ci-speedup\.md/,
   );
   assert.match(body, /- 将 vitest 纯单测拆为 4 分片矩阵并行。/);
+  assert.match(body, /- 不涉及：未改动度量口径或数据链路。/);
+  assert.match(body, /- 不涉及：未涉及新增数据源、联系人或抓取。/);
+  assert.doesNotMatch(body, /- 涉及指标 ID：无/);
 });
 
 test("parseChangelogFragment rejects missing frontmatter", () => {
