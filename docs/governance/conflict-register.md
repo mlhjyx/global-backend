@@ -306,6 +306,12 @@ PRD 4.0（L0 产品宪章 §9.4，目前在私有目录，入库待 `PRD4-D10`�
 | `GG-12.2` | 建站实际费用按什么精度入账，超限和未知如何表示？ | `OPEN_DECISION` | `OWN-PRODUCT` | 引擎事件使用微美元字符串，SaaS 旧金额转换含舍入和截顶。 | J8 缺金额精度、上限和异常金额的验收口径。 | 原卡 `GG-12`，O-F `12.2` |
 | `GG-12.3` | 建站历史成本从哪个日期或哪些 BuildRun 起补账？ | `OPEN_DECISION` | `OWN-PRODUCT` | 旧消费分支可能已处理事件而未写入金额，历史证据覆盖待核对。 | J8 缺历史补账范围、可核验依据和验收条件。 | 原卡 `GG-12`，O-F `12.3` |
 
+## 11.3 当前数据隔离差异
+
+| Conflict ID | 主题 | 当前状态 | 唯一 Owner | 审计事实与处置 |
+|---|---|---|---|---|
+| `CON-DATA-001` | 个人数据隔离红线与现有实现的差异 | `OPEN_DECISION` | `OWN-PRODUCT` | 产品负责人已于 2026-11-30 确认[个人数据隔离红线](../product-scope.md#个人数据隔离红线)，当前待决定是否授权修复立项。非 `PERSONAL_DATA` 制品（含 `CONFIDENTIAL_TENANT`）的正式键为 `…/final/<privacy>/sha256/<xx>/<sha256>`，缺少 `ws/{workspace_id}/`，同类同内容可跨租户复用同一对象（[artifact-key.ts:81](../../apps/api/src/durable-results/artifact/artifact-key.ts#L81)、[generic-operation-artifact.store.ts:391](../../apps/api/src/durable-results/artifact/generic-operation-artifact.store.ts#L391)）。`recordContentHash` 对包含 `contactName`、`email`、`phone` 的字段数组计算不加盐的 SHA-256，含个人数据字段的确定性摘要随来源记录进入租户侧（[channel-records.ts:133](../../apps/api/src/channels/channel-records.ts#L133)、[channel-catalog-query.ts:175](../../apps/api/src/discovery/channel-catalog-query.ts#L175)）。历史 `PERSONAL_DATA` 制品仍兼容无租户前缀的旧对象键，线上存量未知（[迁移 SQL](../../packages/db/prisma/migrations/20261126030000_personal_artifact_workspace_prefix/migration.sql#L85)、[generic-operation-artifact.service.ts:706](../../apps/api/src/durable-results/artifact/generic-operation-artifact.service.ts#L706)）。修复涉及修改对象存储键、迁移存量及处理来源记录的个人数据摘要，属于数据安全高风险变更，须产品负责人另行授权立项；在此之前，新代码不得扩大上述三类用法。 |
+
 ## 12. 关闭冲突的证据要求
 
 1. 产品冲突：Decision/PDR、真实批准人、范围和被放弃方案。
