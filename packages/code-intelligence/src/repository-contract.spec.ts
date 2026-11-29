@@ -112,6 +112,8 @@ test("current repository keeps representative business and dynamic chains comple
         "QualifyRequested",
         // S1a：内部 seller_document 清理命令（不复用公开 DeletionRequested）。
         "SellerDocumentCleanupRequested",
+        // Wave 3 Issue #2：L2 匹配企业自动注册官网监控内部命令（零 PII）。
+        "WebsiteWatchRegisterRequested",
       ],
     ],
     [

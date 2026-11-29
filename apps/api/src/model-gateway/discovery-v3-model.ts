@@ -114,7 +114,7 @@ export function discoveryV3ModelProvider(input: {
       const counts = knownUsage(evidence ?? usage);
       const reportedUsd = readbackWire ? undefined : usage?.costUsd;
       const reportedMicros = typeof reportedUsd === 'number' && reportedUsd >= 0 ? Math.round(reportedUsd * 1_000_000) : NaN;
-      const estimatedMicros = microusdFromTokens(counts);
+      const estimatedMicros = microusdFromTokens(counts, { model: model ?? readbackWire?.binding.alias });
       const gatewayCost = evidence && discoveryV3GatewayReportedCost(evidence);
       let cost: DiscoveryV3Cost;
       if (gatewayCost) {

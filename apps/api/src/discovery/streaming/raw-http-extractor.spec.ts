@@ -265,6 +265,78 @@ describe('extractCompanyWebsiteStreaming single-activity flow', () => {
     expect(calls).toContain('crawl4ai.render:https://solargrid.de/');
   });
 
+  it('Wave 3 Issue #1: strips multi-lingual cookie overlays, triggers SPA-safe Crawl4AI render, and falls back to www. if apex renders thin', async () => {
+    const cookieOnlySpaHtml = `<!doctype html>
+<html>
+<head><title>ABO Energy</title></head>
+<body>
+  <div id="usercentrics-root" class="uc-banner">
+    <p>Diese Website verwendet Cookies, um Ihr Erlebnis zu verbessern. Powered by Usercentrics.</p>
+    <button>Alle akzeptieren</button>
+    <button>Cookie-Einstellungen</button>
+  </div>
+  <div id="app"></div>
+  <noscript>Bitte aktivieren Sie JavaScript.</noscript>
+</body>
+</html>`;
+    const renderedWithOverlay = `<!doctype html>
+<html>
+<head><title>ABO Energy GmbH &amp; Co. KGaA</title></head>
+<body>
+  <div id="CybotCookiebotDialog">
+    <p>We use cookies to personalize content. Powered by Cookiebot.</p>
+    <button>Accept all</button>
+  </div>
+  <main>
+    <h1>ABO Energy</h1>
+    <p>ABO Energy develops and constructs wind farms, solar parks, battery storage, and hydrogen projects across Europe with more than 25 GW in the pipeline.</p>
+    <a href="mailto:info@aboenergy.com">info@aboenergy.com</a>
+  </main>
+</body>
+</html>`;
+
+    const renderInputs: Array<Record<string, unknown>> = [];
+    const broker = createMockBroker(async (toolId, input) => {
+      const url = String(input.url);
+      if (url.endsWith('/robots.txt')) {
+        return { data: { status: 404, ok: false, mediaType: 'text/plain', text: '' } };
+      }
+      if (toolId === 'http.get') {
+        return { data: { status: 200, ok: true, mediaType: 'text/html', text: cookieOnlySpaHtml, finalUrl: url } };
+      }
+      if (toolId === 'crawl4ai.render') {
+        renderInputs.push(input);
+        if (url === 'https://aboenergy.com/') {
+          // Apex render still only shows cookie overlay -> should retry www.
+          return { data: { url, html: cookieOnlySpaHtml, headers: { 'content-type': 'text/html' } } };
+        }
+        return { data: { url, html: renderedWithOverlay, headers: { 'content-type': 'text/html' } } };
+      }
+      throw new Error(`unexpected ${toolId}:${url}`);
+    });
+
+    const result = await extractCompanyWebsiteStreaming({
+      broker,
+      workspaceId: WORKSPACE_ID,
+      companyId: COMPANY_ID,
+      runId: RUN_ID,
+      domain: 'aboenergy.com',
+      inspectPassiveDns: async () => null,
+    });
+
+    expect(renderInputs).toEqual([
+      { url: 'https://aboenergy.com/', spaMode: true },
+      { url: 'https://www.aboenergy.com/', spaMode: true },
+    ]);
+    expect(result.fetchMethod).toBe('crawl4ai');
+    expect(result.usedCrawl4aiFallback).toBe(true);
+    expect(result.usedWwwRetry).toBe(true);
+    expect(result.visibleText).toContain('ABO Energy develops and constructs wind farms');
+    expect(result.visibleText).not.toContain('Cookiebot');
+    expect(result.visibleText).not.toContain('Accept all');
+    expect(result.visibleText).not.toContain('Alle akzeptieren');
+  });
+
   it('Law 2: retries once with www. prefix on ERR_TLS_CERT_ALTNAME_INVALID and succeeds via Raw HTTP', async () => {
     const calls: string[] = [];
     const broker = createMockBroker(async (toolId, input) => {

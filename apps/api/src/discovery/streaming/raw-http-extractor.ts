@@ -13,7 +13,7 @@ import { isExecutionControlError } from '../../execution-budget/execution-contro
 import { isHardWafOrErrorText, isWafOrStubWebsiteSummary } from '../../shared-facts';
 import { artifactSubjectSkipReason } from '../../tools/artifact-subject-denial';
 import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/budget-store';
-import type { HttpGetInput, HttpGetOutput } from '../../tools/source-tools';
+import type { Crawl4aiRenderInput, HttpGetInput, HttpGetOutput } from '../../tools/source-tools';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import { isCompanyWebsitePageUrl, isStatutoryDisclosurePageUrl } from '../impressum/find-legal-pages';
 import {
@@ -26,7 +26,9 @@ import {
   extractJsonLdFacts,
   extractVisibleBodyText,
   isPdfBodyContent,
+  isSpaShellHtml,
   isThinHtmlPage,
+  SPA_THIN_VISIBLE_TEXT_THRESHOLD,
   type JsonLdFacts,
 } from './raw-html-parser';
 import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profile/company-overview';
@@ -283,6 +285,7 @@ async function tryBoundedCrawl4aiRender(
   primaryUrl: string,
   tag: string,
   usedWwwRetry: boolean,
+  spaMode: boolean,
 ): Promise<
   | { readonly kind: 'ok'; readonly html: string; readonly finalUrl: string; readonly usedWwwRetry: boolean }
   | { readonly kind: 'robots_blocked'; readonly finalUrl: string }
@@ -296,6 +299,13 @@ async function tryBoundedCrawl4aiRender(
     }
   }
   let sawWww = usedWwwRetry;
+  let bestThinFallback: {
+    readonly html: string;
+    readonly finalUrl: string;
+    readonly usedWwwRetry: boolean;
+    readonly visibleLen: number;
+  } | null = null;
+
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i]!;
     if (i > 0) {
@@ -304,9 +314,15 @@ async function tryBoundedCrawl4aiRender(
       sawWww = true;
     }
     try {
-      const rendered = await input.broker.invoke<{ url: string }, CrawlHtmlResult & { robotsBlocked?: boolean }>(
+      const renderInput: Crawl4aiRenderInput = spaMode
+        ? { url: candidate.url, spaMode: true }
+        : { url: candidate.url };
+      const rendered = await input.broker.invoke<
+        Crawl4aiRenderInput,
+        CrawlHtmlResult & { robotsBlocked?: boolean }
+      >(
         'crawl4ai.render',
-        { url: candidate.url },
+        renderInput,
         toolCtx(input, i === 0 ? `${tag}:render` : `${tag}:render_www`),
       );
       if (rendered.data.robotsBlocked) {
@@ -314,16 +330,31 @@ async function tryBoundedCrawl4aiRender(
       }
       const html = isCrawl4aiRenderEmptyHtml(rendered.data.html) ? '' : rendered.data.html;
       if (html && !isWafStubHtml(html)) {
-        return {
-          kind: 'ok',
-          html,
-          finalUrl: rendered.data.url || candidate.url,
-          usedWwwRetry: sawWww,
-        };
+        const finalUrl = rendered.data.url || candidate.url;
+        const visibleLen = extractVisibleBodyText(html).length;
+        if (visibleLen >= SPA_THIN_VISIBLE_TEXT_THRESHOLD) {
+          return {
+            kind: 'ok',
+            html,
+            finalUrl,
+            usedWwwRetry: sawWww,
+          };
+        }
+        if (visibleLen > 0 && (!bestThinFallback || visibleLen > bestThinFallback.visibleLen)) {
+          bestThinFallback = { html, finalUrl, usedWwwRetry: sawWww, visibleLen };
+        }
       }
     } catch (error) {
       if (shouldRethrowBrokerError(error)) throw error;
     }
+  }
+  if (bestThinFallback) {
+    return {
+      kind: 'ok',
+      html: bestThinFallback.html,
+      finalUrl: bestThinFallback.finalUrl,
+      usedWwwRetry: bestThinFallback.usedWwwRetry,
+    };
   }
   return { kind: 'empty', usedWwwRetry: sawWww };
 }
@@ -402,8 +433,9 @@ async function fetchSinglePageHtml(
     };
   }
 
+  const rawVisibleText = rawText ? extractVisibleBodyText(rawText) : '';
   const rawIsWafStub = Boolean(rawText) && isWafStubHtml(rawText);
-  if (rawText && !rawIsWafStub && !isThinHtmlPage(extractVisibleBodyText(rawText))) {
+  if (rawText && !rawIsWafStub && !isThinHtmlPage(rawVisibleText)) {
     return {
       html: rawText,
       finalUrl: raw.finalUrl,
@@ -432,7 +464,14 @@ async function fetchSinglePageHtml(
     };
   }
 
-  const rendered = await tryBoundedCrawl4aiRender(input, raw.finalUrl, tag, raw.usedWwwRetry);
+  const useSpaMode = !rawText || rawIsWafStub || isSpaShellHtml(rawText, rawVisibleText);
+  const rendered = await tryBoundedCrawl4aiRender(
+    input,
+    raw.finalUrl,
+    tag,
+    raw.usedWwwRetry,
+    useSpaMode,
+  );
   if (rendered.kind === 'robots_blocked') {
     return {
       html: '',

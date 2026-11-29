@@ -13,6 +13,7 @@ import {
   isJunkContactCandidate,
   isThirdPartyCompanyAttribution,
 } from './contact-quality-filter';
+import { inferTitleFromPageContext } from './team-context-title';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import type { CrawlResult } from '../../adapters/web-crawler';
 import type { HttpGetOutput } from '../../tools/source-tools';
@@ -284,9 +285,15 @@ export class DecisionMakerProvider {
     for (const p of people) {
       const name = p.full_name?.trim();
       if (!name) continue;
+      const explicitTitle = p.title?.trim() || undefined;
+      const contextTitle =
+        !explicitTitle && parserVersion !== STATUTORY_PARSER_VERSION
+          ? inferTitleFromPageContext(name, text, company)
+          : undefined;
+      const rawTitle = explicitTitle ?? contextTitle;
       if (isJunkContactCandidate({
         fullName: name,
-        title: p.title,
+        title: rawTitle,
         email: p.email,
         phone: p.phone,
         requireSignalOrTitle: true,
@@ -294,13 +301,12 @@ export class DecisionMakerProvider {
       if (
         parserVersion !== STATUTORY_PARSER_VERSION &&
         isThirdPartyCompanyAttribution(
-          { title: p.title, evidence: p.evidence, email: p.email },
+          { title: rawTitle, evidence: p.evidence, email: p.email },
           company,
         )
       ) {
         continue;
       }
-      const rawTitle = p.title?.trim() || undefined;
       const deterministicRole = classifyContactBuyingRole(rawTitle);
       // 过滤把纯公司名误抽进职位字段的脏数据（如 "GOLDBECK SOLAR Group"），但保留合法职位（如 "CFO der GOLDBECK SOLAR GmbH"）。
       const cleanedTitle =

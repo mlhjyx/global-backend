@@ -10,11 +10,11 @@
  * 探测（400/404/410 立刻跳过，200 且正文充足直接免开浏览器），并支持同可注册域的 `www.` 互切。
  */
 import { inferCountryFromCcTld } from '../domain-country';
-import { stripHtml } from '../impressum/impressum-extract';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import { resolveRuntimePacks } from '../pack-runtime-bridge';
+import { extractStructuredTeamPageText } from './team-context-title';
 
 /**
  * 按公司国别或明确 ccTLD 从声明式 Market Pack（Tier 1 30 国 + Tier 0 195 国基线）解析法定公示与团队页路径
@@ -32,7 +32,7 @@ export function toggleWwwHost(host: string): string {
 }
 
 export function stripHtmlToVisibleText(html: string): string {
-  return stripHtml(html).trim();
+  return extractStructuredTeamPageText(html);
 }
 
 export function httpFirstMinChars(env: NodeJS.ProcessEnv = process.env): number {

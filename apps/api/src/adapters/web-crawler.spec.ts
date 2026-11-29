@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  buildCrawlHtmlRunConfigParams,
   CRAWL4AI_MD_FILTER_MODE,
   CRAWL4AI_RENDER_DEGRADED_EMPTY_HTML,
   CRAWL4AI_REQUEST_TIMEOUT_MS,
@@ -12,6 +13,7 @@ import {
   pageTimeoutMs,
   renderCacheMode,
   renderDelaySeconds,
+  spaRenderDelaySeconds,
 } from "./web-crawler";
 
 afterEach(() => {
@@ -313,5 +315,63 @@ describe("Crawl4AI render request parameters are env-configurable", () => {
     expect(isCrawlTimeoutError(new DOMException("aborted", "AbortError"))).toBe(true);
     expect(isCrawlTimeoutError(Object.assign(new Error("fetch failed"), { cause: { code: "UND_ERR_HEADERS_TIMEOUT" } }))).toBe(true);
     expect(isCrawlTimeoutError(new Error("crawler 500"))).toBe(false);
+  });
+
+  it("builds SPA-safe Crawl4AI CrawlerRunConfig params with networkidle + overlay/consent removal and never sends untrusted magic", async () => {
+    expect(spaRenderDelaySeconds({})).toBe(1.5);
+    expect(spaRenderDelaySeconds({ CRAWLER_SPA_RENDER_DELAY_MS: "2200" })).toBe(2.2);
+
+    const standard = buildCrawlHtmlRunConfigParams(undefined, {});
+    expect(standard).toEqual({
+      cache_mode: "ENABLED",
+      delay_before_return_html: 0.5,
+      page_timeout: 25_000,
+    });
+    expect("magic" in standard).toBe(false);
+
+    const spa = buildCrawlHtmlRunConfigParams({ spaMode: true }, {});
+    expect(spa).toEqual({
+      cache_mode: "ENABLED",
+      delay_before_return_html: 1.5,
+      page_timeout: 25_000,
+      wait_until: "networkidle",
+      remove_overlay_elements: true,
+      remove_consent_popups: true,
+    });
+    expect("magic" in spa).toBe(false);
+
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ results: [{ html: "<main>SPA body</main>" }] }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    await crawlHtml(
+      "https://solarclarity.example/",
+      undefined,
+      vi.fn(async (raw: string) => ({
+        url: new URL(raw),
+        ip: "203.0.113.10",
+        family: 4 as const,
+        addresses: [{ address: "203.0.113.10", family: 4 as const }],
+      })),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { spaMode: true },
+    );
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const [, requestInit] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    const parsed = JSON.parse(String(requestInit.body)) as {
+      crawler_config: { type: string; params: Record<string, unknown> };
+    };
+    expect(parsed.crawler_config.type).toBe("CrawlerRunConfig");
+    expect(parsed.crawler_config.params).toMatchObject({
+      wait_until: "networkidle",
+      remove_overlay_elements: true,
+      remove_consent_popups: true,
+    });
+    expect(parsed.crawler_config.params.magic).toBeUndefined();
   });
 });

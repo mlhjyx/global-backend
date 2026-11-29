@@ -18,6 +18,8 @@ import { MAX_RUN_ENRICH_COMPANIES } from '../discovery/execution-envelope';
 import { describeDiscoveryRunFailure, type DiscoveryRunStage } from './discovery.run-failure';
 import {
   resolveStreamingWorkflowKnobs,
+  STREAMING_L2_PARALLEL_CONCURRENCY,
+  STREAMING_L2_PARALLEL_PATCH_ID,
   type StreamingWorkflowKnobsInput,
 } from './discovery.streaming-knobs';
 import type { DiscoveryActivities, DiscoveryRunInput } from './discovery.activities';
@@ -177,6 +179,7 @@ async function runStreamingL2Stage(params: {
   readonly topK: readonly StreamingL1CompanyResult[];
   readonly topKCap: number;
   readonly l2Concurrency: number;
+  readonly explicitL2Concurrency?: number;
   readonly setStage: (stage: DiscoveryRunStage) => void;
 }): Promise<{
   readonly usesAsyncL2: boolean;
@@ -194,6 +197,11 @@ async function runStreamingL2Stage(params: {
   let l2WorkflowId: string | null = null;
 
   if (usesAsyncL2) {
+    const usesParallelL2 = patched(STREAMING_L2_PARALLEL_PATCH_ID);
+    const childL2Concurrency =
+      usesParallelL2 && params.explicitL2Concurrency === undefined
+        ? STREAMING_L2_PARALLEL_CONCURRENCY
+        : params.l2Concurrency;
     if (params.topK.length > 0) {
       params.setStage('contacts');
       l2WorkflowId = `streaming-l2-${params.runId}`;
@@ -209,7 +217,7 @@ async function runStreamingL2Stage(params: {
               icpId: params.icpId,
               topK: params.topK.map((item) => ({ companyId: item.companyId, verdict: item.verdict })),
               topKCap: params.topKCap,
-              l2Concurrency: params.l2Concurrency,
+              l2Concurrency: childL2Concurrency,
               workflowId: l2WorkflowId,
             },
           ],
@@ -416,6 +424,7 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
       topK,
       topKCap,
       l2Concurrency,
+      explicitL2Concurrency: input.streamingL2Concurrency,
       setStage: (stage) => {
         currentStage = stage;
       },

@@ -122,6 +122,7 @@ export async function extractPeopleFromPage(
       task: contract?.id ?? 'contact.find_decision_makers',
       prompt:
         `${targetCompanyLine}` +
+        `职位抽取要求：若人物位于部门/管理层分组标题（如 ## Geschäftsführung / ## Vertrieb / ## Einkauf / ## Procurement / ## Sales）或卡片副标题下，必须将该具体职位或部门名称写入 title，不要留空。\n` +
         `卖方/ICP 上下文（用于判断谁是目标买家角色；禁止照抄进字段）：${JSON.stringify(
           sellerContext ?? {},
         ).slice(0, 600)}\n\n` +

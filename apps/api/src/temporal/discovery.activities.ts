@@ -56,6 +56,10 @@ import {
 } from '../discovery/evidence-license';
 import { TaxonomyResolver, type TaxonomyResolveOptions } from '../discovery/taxonomy-resolver';
 import { IntentProjectionService } from '../intent/intent-projection.service';
+import {
+  enqueueWebsiteWatchesViaOutbox,
+  type WatchCompanyRow,
+} from './website-watch-enqueue';
 import { enqueuePatentLookup, PATENT_PROVIDER_KEY } from '../adapters/patent-inventor-cache';
 import { isPublicHttpTransportFailure } from '../adapters/guarded-http';
 import {
@@ -3101,19 +3105,33 @@ export function createDiscoveryActivities(deps: {
             domain: { not: null },
             leads: { some: { icpId: args.icpId, fitVerdict: 'match' } },
           },
-          select: { id: true },
+          select: { id: true, name: true, domain: true, region: true },
         });
       });
       // 监控是平台行：注册前的 sitemap 读取会带回持久回执，回执只能在平台写入者的事务里确认
       // （DomainAck）。客户 worker 不持有平台写入者，硬注册必报 DOMAIN_ACK_PLATFORM_TRANSACTION_UNAVAILABLE，
-      // 这是控制错误，会在线索已经写入之后打挂整个 run。所以在任何出网之前跳过，留给有平台写入者的进程。
+      // 这是控制错误，会在线索已经写入之后打挂整个 run。因此在无 platformWriter 的进程里零出网、
+      // 通过零 PII 内部 outbox 命令交由持有 platformWriter 的 API OutboxRelayService 自动建监控并回写计数。
       if (!deps.platformWriter) {
+        const queued = companies.length
+          ? await enqueueWebsiteWatchesViaOutbox(deps.prisma, {
+              workspaceId: args.workspaceId,
+              runId: args.runId,
+              icpId: args.icpId,
+              companies: (companies as WatchCompanyRow[]).slice(0, WATCH_REGISTER_LIMIT),
+            })
+          : { alreadyRegistered: 0, enqueued: 0 };
         if (companies.length) {
           console.log(
-            `[discovery] run ${args.runId} 已产出 ${companies.length} 家匹配企业，交由 platform-worker intent-sweep 自动纳管网站监控`,
+            `[discovery] run ${args.runId} 已产出 ${companies.length} 家匹配企业，网站监控已存=${queued.alreadyRegistered}，已通过 outbox 派发自动纳管=${queued.enqueued}`,
           );
         }
-        return { candidates: companies.length, registered: 0, skippedSubjects: 0, unreplayable: 0 };
+        return {
+          candidates: companies.length,
+          registered: queued.alreadyRegistered,
+          skippedSubjects: 0,
+          unreplayable: 0,
+        };
       }
       const intentSvc = new IntentProjectionService({
         prisma: deps.prisma,

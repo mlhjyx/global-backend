@@ -189,6 +189,79 @@ export async function crawlUrl(
   return { url: target.url.toString(), text: json.markdown ?? "" };
 }
 
+/**
+ * SPA / JS-heavy 页面回退渲染的 settle 延迟（秒）：env `CRAWLER_SPA_RENDER_DELAY_MS`，默认 1500ms。
+ * 钳制在 0–10s，配合 `wait_until: 'networkidle'` 与 `remove_overlay_elements`/`remove_consent_popups`
+ * 等待前端水合并移除欧盟 Cookie 弹窗遮罩。
+ */
+export function spaRenderDelaySeconds(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.CRAWLER_SPA_RENDER_DELAY_MS;
+  if (raw === undefined || raw.trim() === "") return 1.5;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 0) return 1.5;
+  return Math.min(10, parsed / 1000);
+}
+
+export type CrawlHtmlWaitUntil = "domcontentloaded" | "load" | "networkidle";
+
+export interface CrawlHtmlRenderOptions {
+  /** SPA / thin-page fallback mode: waits for networkidle and strips cookie/overlay popups. */
+  readonly spaMode?: boolean;
+  readonly waitUntil?: CrawlHtmlWaitUntil;
+  readonly removeOverlayElements?: boolean;
+  readonly removeConsentPopups?: boolean;
+  readonly delayBeforeReturnHtmlSeconds?: number;
+}
+
+const ALLOWED_WAIT_UNTIL = new Set<CrawlHtmlWaitUntil>(["domcontentloaded", "load", "networkidle"]);
+
+/**
+ * Builds Crawl4AI 0.9.5 `CrawlerRunConfig.params` strictly within the `Provenance.UNTRUSTED`
+ * allowlist (`delay_before_return_html`, `page_timeout`, `cache_mode`, `wait_until`,
+ * `remove_overlay_elements`, `remove_consent_popups`).
+ */
+export function buildCrawlHtmlRunConfigParams(
+  options?: CrawlHtmlRenderOptions,
+  env: NodeJS.ProcessEnv = process.env,
+): Record<string, unknown> {
+  const baseDelay = renderDelaySeconds(env);
+  const spaMode = options?.spaMode === true;
+  const explicitDelay =
+    typeof options?.delayBeforeReturnHtmlSeconds === "number" &&
+    Number.isFinite(options.delayBeforeReturnHtmlSeconds) &&
+    options.delayBeforeReturnHtmlSeconds >= 0
+      ? Math.min(10, options.delayBeforeReturnHtmlSeconds)
+      : undefined;
+  const delay = explicitDelay ?? (spaMode ? Math.max(baseDelay, spaRenderDelaySeconds(env)) : baseDelay);
+  const params: Record<string, unknown> = {
+    delay_before_return_html: delay,
+    page_timeout: pageTimeoutMs(env),
+    cache_mode: renderCacheMode(env),
+  };
+  const waitUntil =
+    options?.waitUntil && ALLOWED_WAIT_UNTIL.has(options.waitUntil)
+      ? options.waitUntil
+      : spaMode
+        ? "networkidle"
+        : undefined;
+  if (waitUntil) params.wait_until = waitUntil;
+  const removeOverlays =
+    typeof options?.removeOverlayElements === "boolean"
+      ? options.removeOverlayElements
+      : spaMode
+        ? true
+        : undefined;
+  if (removeOverlays !== undefined) params.remove_overlay_elements = removeOverlays;
+  const removeConsent =
+    typeof options?.removeConsentPopups === "boolean"
+      ? options.removeConsentPopups
+      : spaMode
+        ? true
+        : undefined;
+  if (removeConsent !== undefined) params.remove_consent_popups = removeConsent;
+  return params;
+}
+
 /** 渲染后的原始 HTML + 响应头（`/md` 只给 markdown，数字足迹/结构化收割需要原始 HTML）。 */
 export interface CrawlHtmlResult {
   url: string;
@@ -208,6 +281,7 @@ export async function crawlHtml(
   dispatchPhysicalWire?: DispatchPhysicalWire,
   workspaceId?: string,
   semaphore: TenantConcurrencySemaphore = getCrawl4aiTenantSemaphore(),
+  renderOptions?: CrawlHtmlRenderOptions,
 ): Promise<CrawlHtmlResult> {
   await authorizeExternalAction?.();
   const target = await resolveUrl(url);
@@ -215,6 +289,7 @@ export async function crawlHtml(
   const token = process.env.CRAWLER_TOKEN ?? "";
   await authorizeExternalAction?.();
   await beforePhysicalWire?.();
+  const crawlerParams = buildCrawlHtmlRunConfigParams(renderOptions);
   const executePhysicalWire = async () => {
     const res = await fetch(`${base}/crawl`, {
       method: "POST",
@@ -228,11 +303,7 @@ export async function crawlHtml(
         browser_config: { type: "BrowserConfig", params: { headless: true } },
         crawler_config: {
           type: "CrawlerRunConfig",
-          params: {
-            delay_before_return_html: renderDelaySeconds(),
-            page_timeout: pageTimeoutMs(),
-            cache_mode: renderCacheMode(),
-          },
+          params: crawlerParams,
         },
       }),
       signal: AbortSignal.timeout(CRAWL4AI_REQUEST_TIMEOUT_MS),

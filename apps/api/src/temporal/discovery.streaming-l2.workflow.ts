@@ -2,6 +2,7 @@ import {
   ApplicationFailure,
   CancellationScope,
   isCancellation,
+  patched,
   proxyActivities,
 } from '@temporalio/workflow';
 import {
@@ -10,6 +11,10 @@ import {
 } from '../execution-budget/execution-budget-binding';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import { MAX_RUN_ENRICH_COMPANIES } from '../discovery/execution-envelope';
+import {
+  STREAMING_L2_PARALLEL_CONCURRENCY,
+  STREAMING_L2_PARALLEL_PATCH_ID,
+} from './discovery.streaming-knobs';
 import type { DiscoveryActivities } from './discovery.activities';
 import type { StreamingDiscoveryActivities } from './discovery.streaming.activities';
 
@@ -74,7 +79,12 @@ export async function streamingL2EnrichmentWorkflow(
     executionContractVersion: 2 as const,
     executionBudget,
   };
-  const concurrency = Math.max(1, Math.min(4, Math.trunc(input.l2Concurrency || 2)));
+  const usesParallelPool = patched(STREAMING_L2_PARALLEL_PATCH_ID);
+  const defaultConcurrency = usesParallelPool ? STREAMING_L2_PARALLEL_CONCURRENCY : 2;
+  const concurrency = Math.max(
+    1,
+    Math.min(STREAMING_L2_PARALLEL_CONCURRENCY, Math.trunc(input.l2Concurrency || defaultConcurrency)),
+  );
   const topK = input.topK ?? [];
 
   let enriched = 0;
@@ -91,30 +101,64 @@ export async function streamingL2EnrichmentWorkflow(
       selectedCount: topK.length,
     });
 
-    for (let i = 0; i < topK.length; i += concurrency) {
-      const batch = topK.slice(i, i + concurrency);
-      const settled = await Promise.allSettled(
-        batch.map((candidate, offset) =>
-          l2Activities.enrichStreamingTopKCompany({
-            ...authority,
-            runId: input.runId,
-            icpId: input.icpId,
-            companyId: candidate.companyId,
-            ...(candidate.verdict === 'match' && i + offset < MAX_RUN_ENRICH_COMPANIES
-              ? { enrichmentSlot: i + offset }
-              : {}),
-          }),
-        ),
-      );
-      for (const item of settled) {
-        if (item.status === 'fulfilled') {
-          enriched += 1;
-          contactsFound += item.value.contactsCreated;
-        } else {
-          if (isCancellation(item.reason) || isExecutionControlError(item.reason)) {
-            throw item.reason;
+    if (usesParallelPool) {
+      let nextIndex = 0;
+      let fatalError: unknown = null;
+      const workerCount = Math.min(concurrency, topK.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (nextIndex < topK.length && !fatalError) {
+          const idx = nextIndex;
+          nextIndex += 1;
+          const candidate = topK[idx]!;
+          try {
+            const res = await l2Activities.enrichStreamingTopKCompany({
+              ...authority,
+              runId: input.runId,
+              icpId: input.icpId,
+              companyId: candidate.companyId,
+              ...(candidate.verdict === 'match' && idx < MAX_RUN_ENRICH_COMPANIES
+                ? { enrichmentSlot: idx }
+                : {}),
+            });
+            enriched += 1;
+            contactsFound += res.contactsCreated;
+          } catch (err) {
+            if (isCancellation(err) || isExecutionControlError(err)) {
+              if (!fatalError) fatalError = err;
+              break;
+            }
+            failed += 1;
           }
-          failed += 1;
+        }
+      });
+      await Promise.all(workers);
+      if (fatalError) throw fatalError;
+    } else {
+      for (let i = 0; i < topK.length; i += concurrency) {
+        const batch = topK.slice(i, i + concurrency);
+        const settled = await Promise.allSettled(
+          batch.map((candidate, offset) =>
+            l2Activities.enrichStreamingTopKCompany({
+              ...authority,
+              runId: input.runId,
+              icpId: input.icpId,
+              companyId: candidate.companyId,
+              ...(candidate.verdict === 'match' && i + offset < MAX_RUN_ENRICH_COMPANIES
+                ? { enrichmentSlot: i + offset }
+                : {}),
+            }),
+          ),
+        );
+        for (const item of settled) {
+          if (item.status === 'fulfilled') {
+            enriched += 1;
+            contactsFound += item.value.contactsCreated;
+          } else {
+            if (isCancellation(item.reason) || isExecutionControlError(item.reason)) {
+              throw item.reason;
+            }
+            failed += 1;
+          }
         }
       }
     }

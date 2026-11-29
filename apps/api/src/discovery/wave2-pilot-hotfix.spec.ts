@@ -301,8 +301,9 @@ describe('Wave 2 Pilot Stabilization Hotfix regressions', () => {
         outputTokens: 200,
         cachedInputTokens: 800,
       });
-      // 200 uncached + 200 (25% of 800 cached) + 200 output = 600 effective tokens = 600 µUSD = $0.0006
-      expect(observedSpend[0]).toEqual({ ws: 'ws-1', usd: 0.0006 });
+      // Calibrated gpt-6-luna gateway rate ($0.04/M uncached in, $0.01/M cached in, $0.12/M out):
+      // 200*0.04 + 800*0.01 + 200*0.12 = 40 µUSD = $0.00004
+      expect(observedSpend[0]).toEqual({ ws: 'ws-1', usd: 0.00004 });
 
       // Billed ProviderOutputError also forwards cachedInputTokens & updates HardCostBreaker
       await expect(
@@ -338,7 +339,8 @@ describe('Wave 2 Pilot Stabilization Hotfix regressions', () => {
         outputTokens: 500,
         cachedInputTokens: 1_000,
       });
-      expect(observedSpend[1]).toEqual({ ws: 'ws-1', usd: 0.00175 });
+      // 1000*0.04 + 1000*0.01 + 500*0.12 = 110 µUSD = $0.00011
+      expect(observedSpend[1]).toEqual({ ws: 'ws-1', usd: 0.00011 });
 
       // Explicit costUsd still wins when provider reports it
       recordTenantDailyCostObserved(breaker as never, baseCtx, {
