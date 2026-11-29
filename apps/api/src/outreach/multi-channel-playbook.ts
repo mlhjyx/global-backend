@@ -14,6 +14,7 @@
  */
 import { normalizeJurisdiction } from '../compliance/jurisdiction';
 import { canonicalizeSuppressionValue } from '../discovery/suppression-value';
+import { normalizeMarketCode, resolveRuntimePacks } from '../discovery/pack-runtime-bridge';
 
 export type MultiChannelEmailRule = 'ALLOWED_WITH_FOOTER' | 'LEGITIMATE_INTEREST_STRICT' | 'CONSENT_REQUIRED';
 
@@ -41,11 +42,6 @@ export interface MultiChannelOutreachDecision {
   readonly complianceTag: string;
 }
 
-const CONSENT_REQUIRED_COUNTRIES = new Set(['CA', 'AE', 'SA']);
-const STRICT_OPT_IN_EU_COUNTRIES = new Set(['DE', 'AT', 'CH']);
-const WARM_MANUAL_WHATSAPP_COUNTRIES = new Set([
-  'BR', 'MX', 'CO', 'CL', 'PE', 'AR', 'IN', 'ID', 'MY', 'TH', 'VN', 'PH', 'ZA',
-]);
 const UK_CORPORATE_SUFFIX_RE =
   /\b(?:ltd\.?|limited|plc|p\.l\.c\.|llp|l\.l\.p\.|lp|cic|cio|inc\.?|corp\.?)\b/iu;
 
@@ -55,11 +51,11 @@ export function isUkCorporateSubscriber(companyName: string): boolean {
 }
 
 function evaluateWhatsappOutbound(input: {
-  countryCode: string;
+  manualOutboundWhatsappAllowed: boolean;
   publicBusinessWhatsappUrl?: string | null;
   suppressedPhones?: ReadonlySet<string>;
 }): { allowed: boolean; reason: string | null } {
-  if (!WARM_MANUAL_WHATSAPP_COUNTRIES.has(input.countryCode)) {
+  if (!input.manualOutboundWhatsappAllowed) {
     return { allowed: false, reason: 'JURISDICTION_WHATSAPP_OUTBOUND_BLOCKED' };
   }
   const raw = (input.publicBusinessWhatsappUrl ?? '').trim();
@@ -76,26 +72,30 @@ function evaluateWhatsappOutbound(input: {
   return { allowed: true, reason: null };
 }
 
-/** 根据目标买家国别、法人形态与通道信号，产出确定性 D3 多通道合规路由裁决。 */
+/** 根据目标买家国别 Market Pack（Tier 0/1 195 国）、法人形态与通道信号，产出确定性 D3 多通道合规路由裁决。 */
 export function evaluateMultiChannelOutreachPolicy(
   input: MultiChannelOutreachInput,
 ): MultiChannelOutreachDecision {
-  const countryCode = (input.country ?? '').trim().toUpperCase();
-  const jurisdiction = normalizeJurisdiction(countryCode);
+  const rawCountry = (input.country ?? '').trim().toUpperCase();
+  const normalizedCode = normalizeMarketCode(rawCountry) ?? rawCountry;
+  const jurisdiction = normalizeJurisdiction(normalizedCode);
+  const { d3Posture } = resolveRuntimePacks({
+    markets: normalizedCode ? [normalizedCode] : [],
+  }).outreachHints;
   const consent = Boolean(input.hasExplicitConsent);
   const wa = evaluateWhatsappOutbound({
-    countryCode,
+    manualOutboundWhatsappAllowed: d3Posture.manualOutboundWhatsappAllowed,
     publicBusinessWhatsappUrl: input.publicBusinessWhatsappUrl,
     suppressedPhones: input.suppressedPhones,
   });
 
-  if (CONSENT_REQUIRED_COUNTRIES.has(countryCode)) {
+  if (d3Posture.emailPolicy === 'CONSENT_REQUIRED') {
     return {
-      countryCode,
+      countryCode: normalizedCode || 'OTHER',
       emailPolicy: 'CONSENT_REQUIRED',
       emailAllowedNow: consent,
-      requiresArticle14Notice: false,
-      requiresLiaRecord: false,
+      requiresArticle14Notice: d3Posture.requiresArticle14Notice && input.isPersonalEmail,
+      requiresLiaRecord: d3Posture.requiresLiaRecord && input.isPersonalEmail,
       ukCorporateSubscriberVerified: null,
       manualLinkedInAllowed: true,
       sellerInboundWhatsappAllowed: true,
@@ -104,15 +104,15 @@ export function evaluateMultiChannelOutreachPolicy(
       recommendedSequence: consent
         ? ['email_consented', 'linkedin_copilot', 'vendor_portal']
         : ['linkedin_copilot', 'vendor_portal', 'inbound_inquiry_only'],
-      complianceTag: `${countryCode}:CONSENT_REQUIRED`,
+      complianceTag: d3Posture.complianceTag,
     };
   }
 
-  if (jurisdiction === 'UK') {
+  if (d3Posture.requiresCorporateSubscriberCheck || jurisdiction === 'UK') {
     const corp = isUkCorporateSubscriber(input.companyName);
     const emailPolicy: MultiChannelEmailRule = corp ? 'LEGITIMATE_INTEREST_STRICT' : 'CONSENT_REQUIRED';
     return {
-      countryCode: countryCode || 'GB',
+      countryCode: normalizedCode || 'GB',
       emailPolicy,
       emailAllowedNow: corp || consent,
       requiresArticle14Notice: input.isPersonalEmail,
@@ -129,12 +129,12 @@ export function evaluateMultiChannelOutreachPolicy(
     };
   }
 
-  if (jurisdiction === 'EU' || STRICT_OPT_IN_EU_COUNTRIES.has(countryCode)) {
-    const strictDach = STRICT_OPT_IN_EU_COUNTRIES.has(countryCode);
+  if (d3Posture.emailPolicy === 'LEGITIMATE_INTEREST_STRICT' || jurisdiction === 'EU') {
+    const strictPersonal = Boolean(d3Posture.strictPersonalEmailConsent);
     const emailPolicy: MultiChannelEmailRule =
-      strictDach && input.isPersonalEmail ? 'CONSENT_REQUIRED' : 'LEGITIMATE_INTEREST_STRICT';
+      strictPersonal && input.isPersonalEmail ? 'CONSENT_REQUIRED' : 'LEGITIMATE_INTEREST_STRICT';
     return {
-      countryCode: countryCode || 'EU',
+      countryCode: normalizedCode || 'EU',
       emailPolicy,
       emailAllowedNow: emailPolicy === 'CONSENT_REQUIRED' ? consent : true,
       requiresArticle14Notice: input.isPersonalEmail,
@@ -144,10 +144,10 @@ export function evaluateMultiChannelOutreachPolicy(
       sellerInboundWhatsappAllowed: true,
       manualOutboundWhatsappAllowed: false,
       outboundWhatsappBlockedReason: wa.reason,
-      recommendedSequence: strictDach
+      recommendedSequence: strictPersonal
         ? ['linkedin_copilot', 'vendor_portal', 'functional_dept_email', 'seller_inbound_wa']
         : ['email_li_art14', 'linkedin_copilot', 'vendor_portal', 'seller_inbound_wa'],
-      complianceTag: strictDach ? `${countryCode}:UWG_STRICT_LINKEDIN_FIRST+ART14` : `${countryCode || 'EU'}:GDPR_LI+ART14`,
+      complianceTag: d3Posture.complianceTag,
     };
   }
 
@@ -164,12 +164,12 @@ export function evaluateMultiChannelOutreachPolicy(
       manualOutboundWhatsappAllowed: false,
       outboundWhatsappBlockedReason: wa.reason,
       recommendedSequence: ['direct_email_canspam', 'linkedin_copilot', 'seller_inbound_wa'],
-      complianceTag: 'US:CAN_SPAM_FOOTER',
+      complianceTag: d3Posture.complianceTag,
     };
   }
 
   return {
-    countryCode: countryCode || 'OTHER',
+    countryCode: normalizedCode || 'OTHER',
     emailPolicy: 'ALLOWED_WITH_FOOTER',
     emailAllowedNow: true,
     requiresArticle14Notice: false,
@@ -182,6 +182,8 @@ export function evaluateMultiChannelOutreachPolicy(
     recommendedSequence: wa.allowed
       ? ['direct_email_with_footer', 'linkedin_copilot', 'manual_wa_4guardrail']
       : ['direct_email_with_footer', 'linkedin_copilot', 'seller_inbound_wa'],
-    complianceTag: wa.allowed ? `${countryCode}:B2B_FOOTER+WA_MANUAL_4GUARD` : `${countryCode || 'OTHER'}:B2B_FOOTER`,
+    complianceTag: wa.allowed
+      ? `${normalizedCode}:B2B_FOOTER+WA_MANUAL_4GUARD`
+      : d3Posture.complianceTag,
   };
 }

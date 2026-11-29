@@ -8,6 +8,7 @@
 import { deriveFitReasonCodes } from './reason-codes';
 import { leadSignals } from './lead-package';
 import { searchLanguagesForMarkets } from '../discovery/search-localization';
+import { resolveMarketPack } from '../discovery/pack-runtime-bridge';
 
 export interface OutreachFact {
   readonly key: string;
@@ -60,6 +61,18 @@ const LANGUAGE_NAMES: Readonly<Record<string, string>> = Object.freeze({
   es: '西班牙语（Español）',
   nl: '荷兰语（Nederlands）',
   pl: '波兰语（Polski）',
+  cs: '捷克语（Čeština）',
+  sv: '瑞典语（Svenska）',
+  da: '丹麦语（Dansk）',
+  no: '挪威语（Norsk）',
+  pt: '葡萄牙语（Português）',
+  ja: '日语（日本語）',
+  ko: '韩语（한국어）',
+  tr: '土耳其语（Türkçe）',
+  ar: '阿拉伯语（العربية）',
+  vi: '越南语（Tiếng Việt）',
+  th: '泰语（ไทย）',
+  ms: '马来语（Bahasa Melayu）',
 });
 
 export function record(value: unknown): Record<string, unknown> {
@@ -79,9 +92,10 @@ function clip(value: string, max = MAX_FACT_TEXT): string {
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 }
 
-/** The buyer's country decides the draft language; unknown markets fall back to English. */
+/** The buyer's country decides the draft language via Market Pack + localization; unknown markets fall back to English. */
 export function outreachDraftLanguage(country: string | null | undefined): string {
-  return searchLanguagesForMarkets([country ?? ''])[0] ?? 'en';
+  const fromMarketPack = resolveMarketPack(country)?.rule.languages[0];
+  return fromMarketPack ?? searchLanguagesForMarkets([country ?? ''])[0] ?? 'en';
 }
 
 export function sellerOutreachFacts(seller: OutreachSellerInput): OutreachFact[] {

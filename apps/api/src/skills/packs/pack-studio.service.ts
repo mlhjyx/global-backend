@@ -1,10 +1,17 @@
-import { Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { createHash, randomUUID } from "node:crypto";
 import { canonicalDigest } from "../../model-runtime/context-engine";
 import { PrismaService } from "../../prisma/prisma.service";
 import { validateEvalManifest, type EvalManifest } from "../evals/eval-manifest";
 import { BUILTIN_PACKS } from "./generated/builtin-pack-catalog";
+import {
+  ColdIndustrySynthesisError,
+  defaultSynthesizedIndustryPackStore,
+  type ColdIndustrySynthesisInput,
+  type SynthesizedPackLifecycle,
+} from "./cold-industry-synthesizer";
+import { listMarketPacks, resolveMarketPack } from "./markets/market-pack-registry";
 import { runPackEvals } from "./pack-evals";
 import { buildStrategy } from "./pack-resolver";
 import { PrismaPackRegistryStore, type PackVersionRow } from "./pack-registry.store";
@@ -37,6 +44,119 @@ export class PackStudioService {
 
   constructor(private readonly prisma: PrismaService) {
     this.store = new PrismaPackRegistryStore(prisma);
+  }
+
+  listMarketPacks(filter?: { readonly tier?: 0 | 1; readonly country?: string }) {
+    if (filter?.country) {
+      const entry = resolveMarketPack(filter.country);
+      if (!entry) throw new NotFoundException(`market pack not found: ${filter.country}`);
+      return [
+        {
+          packKey: entry.manifest.packKey,
+          countryCode: entry.countryCode,
+          tier: entry.tier,
+          version: entry.manifest.version,
+          rule: entry.rule,
+        },
+      ];
+    }
+    return listMarketPacks(filter?.tier !== undefined ? { tier: filter.tier } : undefined).map((entry) => ({
+      packKey: entry.manifest.packKey,
+      countryCode: entry.countryCode,
+      tier: entry.tier,
+      version: entry.manifest.version,
+      englishName: entry.rule.englishName,
+      localName: entry.rule.localName,
+      region: entry.rule.region,
+      languages: entry.rule.languages,
+      ccTlds: entry.rule.ccTlds,
+      callingCode: entry.rule.callingCode ?? null,
+      complianceTag: entry.rule.d3OutreachPosture.complianceTag,
+    }));
+  }
+
+  listSynthesizedIndustryPacks(lifecycle?: SynthesizedPackLifecycle) {
+    return defaultSynthesizedIndustryPackStore
+      .list(lifecycle ? { lifecycle } : undefined)
+      .map((record) => ({
+        packKey: record.packKey,
+        slug: record.slug,
+        industryName: record.industryName,
+        parentPackKey: record.parentPackKey,
+        lifecycle: record.lifecycle,
+        version: record.manifest.version,
+        manifestDigest: record.manifestDigest,
+        synthesizedAt: record.synthesizedAt,
+        synthesizedBy: record.synthesizedBy,
+        promotedAt: record.promotedAt ?? null,
+        promotedBy: record.promotedBy ?? null,
+        promotionEvalReceipt: record.promotionEvalReceipt ?? null,
+      }));
+  }
+
+  synthesizeColdIndustryDraft(
+    operatorUserId: string | undefined,
+    input: Omit<ColdIndustrySynthesisInput, "requestedBy">,
+  ) {
+    try {
+      const record = defaultSynthesizedIndustryPackStore.upsertDraft({
+        ...input,
+        requestedBy: operatorUserId ?? "ops-synthesizer",
+      });
+      return {
+        packKey: record.packKey,
+        slug: record.slug,
+        industryName: record.industryName,
+        parentPackKey: record.parentPackKey,
+        lifecycle: record.lifecycle,
+        version: record.manifest.version,
+        manifestDigest: record.manifestDigest,
+        contentDigest: record.contentDigest,
+        evalsDigest: record.evalsDigest,
+        manifest: record.manifest,
+        content: record.content,
+      };
+    } catch (error) {
+      if (error instanceof ColdIndustrySynthesisError) {
+        throw new BadRequestException({ error: { code: error.code, message: error.message } });
+      }
+      throw error;
+    }
+  }
+
+  async promoteSynthesizedIndustryPack(
+    operatorUserId: string | undefined,
+    packKey: string,
+    reason?: string,
+  ) {
+    try {
+      const promoted = await defaultSynthesizedIndustryPackStore.promote(packKey, {
+        operatorId: operatorUserId ?? "ops-promoter",
+        reason,
+      });
+      return {
+        packKey: promoted.packKey,
+        slug: promoted.slug,
+        lifecycle: promoted.lifecycle,
+        version: promoted.manifest.version,
+        manifestDigest: promoted.manifestDigest,
+        promotedAt: promoted.promotedAt,
+        promotedBy: promoted.promotedBy,
+        promotionReason: promoted.promotionReason,
+        promotionEvalReceipt: promoted.promotionEvalReceipt,
+      };
+    } catch (error) {
+      if (error instanceof ColdIndustrySynthesisError) {
+        if (error.code === "COLD_INDUSTRY_NOT_FOUND") {
+          throw new NotFoundException({ error: { code: error.code, message: error.message } });
+        }
+        if (error.code === "COLD_INDUSTRY_PROMOTION_BLOCKED") {
+          throw new ConflictException({ error: { code: error.code, message: error.message } });
+        }
+        throw new BadRequestException({ error: { code: error.code, message: error.message } });
+      }
+      throw error;
+    }
   }
 
   async listPacks(operatorWorkspaceId: string) {

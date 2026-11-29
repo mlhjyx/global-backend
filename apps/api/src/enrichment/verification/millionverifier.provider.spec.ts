@@ -54,34 +54,49 @@ describe('resolveMillionVerifierConfig：env 解析', () => {
 });
 
 describe('mapMillionVerifierResponse：供应商结果 → 四态', () => {
-  it('ok（accept_all=false）→ VALID；ok + accept_all=true 必须降为 CATCH_ALL_RISKY', () => {
+  it('ok（accept_all=false 或 v3 缺省无 accept_all）→ VALID；ok + accept_all=true 必须降为 CATCH_ALL_RISKY', () => {
     expect(mapMillionVerifierResponse({ result: 'ok', subresult: 'ok.mailbox', accept_all: false })).toMatchObject({
       state: 'VALID',
       catchAll: 'not_catch_all',
       catchAllClass: 'not_catch_all',
       acceptAll: false,
+      error: null,
+    });
+    // MillionVerifier v3 实测格式：result="ok", subresult="ok"，无 accept_all 布尔字段（catch-all 单独返回 result="catch_all"）。
+    expect(mapMillionVerifierResponse({ result: 'ok', subresult: 'ok' })).toMatchObject({
+      state: 'VALID',
+      catchAll: 'not_catch_all',
+      catchAllClass: 'not_catch_all',
+      acceptAll: false,
+      detail: 'ok:ok',
+      error: null,
+    });
+    expect(mapMillionVerifierResponse({ result: 'ok' })).toMatchObject({
+      state: 'VALID',
+      catchAll: 'not_catch_all',
+      catchAllClass: 'not_catch_all',
+      acceptAll: false,
+      error: null,
     });
     expect(mapMillionVerifierResponse({ result: 'ok', accept_all: true })).toMatchObject({
       state: 'CATCH_ALL_RISKY',
       catchAll: 'catch_all',
       catchAllClass: 'true_catch_all',
-    });
-    // 缺 accept_all 字段（老契约/畸形体）：保守进 catch-all 层，不得判 VALID。
-    expect(mapMillionVerifierResponse({ result: 'ok' })).toMatchObject({
-      state: 'CATCH_ALL_RISKY',
-      catchAll: 'inconclusive',
-      catchAllClass: 'inconclusive',
+      acceptAll: true,
     });
   });
 
-  it('invalid/disposable → INVALID；catch_all → CATCH_ALL_RISKY·true_catch_all', () => {
+  it('invalid/disposable → INVALID；catch_all（含 subresult=ok）→ CATCH_ALL_RISKY·true_catch_all', () => {
     expect(mapMillionVerifierResponse({ result: 'invalid', subresult: 'invalid.mailbox' })).toMatchObject({
       state: 'INVALID',
     });
     expect(mapMillionVerifierResponse({ result: 'disposable' })).toMatchObject({ state: 'INVALID' });
-    expect(mapMillionVerifierResponse({ result: 'catch_all' })).toMatchObject({
+    expect(mapMillionVerifierResponse({ result: 'catch_all', subresult: 'ok' })).toMatchObject({
       state: 'CATCH_ALL_RISKY',
+      catchAll: 'catch_all',
       catchAllClass: 'true_catch_all',
+      acceptAll: true,
+      detail: 'catch_all:ok',
     });
   });
 
@@ -215,6 +230,32 @@ describe('MillionVerifierProvider：HTTP 契约（fixture，无真实出网）',
       state: 'UNKNOWN',
       error: null,
       costMicrousd: 1_780,
+    });
+  });
+
+  it('200 v3 ok:ok（无 accept_all 字段）：映射 VALID、高置信度 95、计费 1780 微美元', async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse({
+        email: 'ceo@emondo.de',
+        quality: 'good',
+        result: 'ok',
+        resultcode: 1,
+        subresult: 'ok',
+        free: false,
+        role: false,
+      }),
+    );
+    const provider = new MillionVerifierProvider(config, fetchImpl as unknown as typeof fetch);
+    await expect(provider.verify({ email: 'ceo@emondo.de' })).resolves.toMatchObject({
+      providerKey: 'millionverifier',
+      state: 'VALID',
+      catchAll: 'not_catch_all',
+      catchAllClass: 'not_catch_all',
+      acceptAll: false,
+      score: 95,
+      costMicrousd: 1_780,
+      detail: 'ok:ok',
+      error: null,
     });
   });
 

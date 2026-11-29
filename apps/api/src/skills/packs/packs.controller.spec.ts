@@ -20,6 +20,10 @@ const DRAFT = '30000000-0000-4000-8000-000000000003';
 function controllerWith() {
   const service = {
     listPacks: vi.fn(async () => []),
+    listMarketPacks: vi.fn(() => []),
+    listSynthesizedIndustryPacks: vi.fn(() => []),
+    synthesizeColdIndustryDraft: vi.fn(() => ({ packKey: 'industry.demo', lifecycle: 'DRAFT' })),
+    promoteSynthesizedIndustryPack: vi.fn(async () => ({ packKey: 'industry.demo', lifecycle: 'VERIFIED' })),
     getPack: vi.fn(async () => ({})),
     createDraft: vi.fn(async () => ({ draftId: DRAFT })),
     updateDraft: vi.fn(async () => ({ updated: true })),
@@ -44,9 +48,13 @@ describe('PacksController authorization topology', () => {
     const scopesOf = (handler: keyof PacksController) =>
       Reflect.getMetadata(REQUIRED_SCOPES_METADATA, PacksController.prototype[handler]);
     expect(scopesOf('list')).toEqual(['ops:read']);
+    expect(scopesOf('listMarkets')).toEqual(['ops:read']);
+    expect(scopesOf('listSynthesizedIndustries')).toEqual(['ops:read']);
     expect(scopesOf('detail')).toEqual(['ops:read']);
     expect(scopesOf('workspaceEnablement')).toEqual(['ops:read']);
     for (const handler of [
+      'synthesizeIndustryDraft',
+      'promoteSynthesizedIndustry',
       'createDraft',
       'updateDraft',
       'validateDraft',
@@ -110,5 +118,33 @@ describe('PacksController request validation', () => {
     await expect(
       controller.createDraft(CTX, 'growth_motion.demo', { fromVersion: '' }),
     ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('validates market tier, synthesized lifecycle, and cold-industry synthesis payloads', async () => {
+    const { controller, service } = controllerWith();
+    expect(() => controller.listMarkets('2')).toThrow(BadRequestException);
+    expect(() => controller.listSynthesizedIndustries('UNKNOWN')).toThrow(BadRequestException);
+    expect(() => controller.synthesizeIndustryDraft(CTX, { industryName: 'x' })).toThrow(BadRequestException);
+
+    controller.listMarkets('1', 'CZ');
+    expect(service.listMarketPacks).toHaveBeenCalledWith({ tier: 1, country: 'CZ' });
+
+    controller.synthesizeIndustryDraft(CTX, {
+      industryName: 'Cryogenic LNG Valves',
+      targetMarkets: ['KR', 'AE'],
+    });
+    expect(service.synthesizeColdIndustryDraft).toHaveBeenCalledWith(CTX.userId, {
+      industryName: 'Cryogenic LNG Valves',
+      targetMarkets: ['KR', 'AE'],
+    });
+
+    await controller.promoteSynthesizedIndustry(CTX, 'industry.cryogenic_lng_valves', {
+      reason: 'pilot verified',
+    });
+    expect(service.promoteSynthesizedIndustryPack).toHaveBeenCalledWith(
+      CTX.userId,
+      'industry.cryogenic_lng_valves',
+      'pilot verified',
+    );
   });
 });

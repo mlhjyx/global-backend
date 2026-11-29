@@ -157,6 +157,15 @@ const LONG_COOLDOWN_ERROR_CODES = new Set([
   'unauthorized',
 ]);
 
+/**
+ * 客户端载荷/域名校验拒绝或本地未配置不属于供应商故障，绝不计入熔断器失败率
+ * （防止个别域名触发 `invalid_payload` 拉闸 Prospeo 15 分钟熔断）。
+ */
+const CIRCUIT_IGNORED_ERROR_CODES = new Set([
+  'provider_unconfigured',
+  'invalid_payload',
+]);
+
 function circuitOptionsForError(errorCode: string | null): { immediateOpenMs: number } | undefined {
   return errorCode && LONG_COOLDOWN_ERROR_CODES.has(errorCode)
     ? { immediateOpenMs: CIRCUIT_QUOTA_OPEN_MS }
@@ -415,7 +424,7 @@ export async function enrichContactEmail(
       `enrichment.finder:${finder.key}`,
     );
 
-    if (deps.circuits && errorCode !== 'provider_unconfigured') {
+    if (deps.circuits && (!errorCode || !CIRCUIT_IGNORED_ERROR_CODES.has(errorCode))) {
       const nextCircuit = applyCircuitOutcome(
         circuit,
         outcome.status === 'error' ? 'failure' : 'success',

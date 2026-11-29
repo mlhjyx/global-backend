@@ -14,36 +14,15 @@ import { stripHtml } from '../impressum/impressum-extract';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
+import { resolveRuntimePacks } from '../pack-runtime-bridge';
 
-const GERMAN_PATHS = ['/impressum', '/kontakt', '/en/imprint', '/impressum.html', '/team', '/ueber-uns'] as const;
-const ITALIAN_PATHS = ['/contatti', '/chi-siamo', '/azienda', '/team', '/about', '/contact'] as const;
-const SPANISH_PATHS = ['/contacto', '/quienes-somos', '/equipo', '/empresa', '/about', '/contact'] as const;
-const FRENCH_PATHS = ['/mentions-legales', '/contact', '/equipe', '/a-propos', '/team', '/about'] as const;
-const PORTUGUESE_PATHS = ['/contato', '/sobre', '/equipe', '/empresa', '/contact', '/about'] as const;
-const DUTCH_PATHS = ['/contact', '/over-ons', '/team', '/about'] as const;
-const DEFAULT_PATHS = ['/about', '/team', '/leadership', '/contact', '/imprint', '/impressum'] as const;
-
-const PATHS_BY_ISO2: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  DE: GERMAN_PATHS,
-  AT: GERMAN_PATHS,
-  CH: GERMAN_PATHS,
-  IT: ITALIAN_PATHS,
-  ES: SPANISH_PATHS,
-  MX: SPANISH_PATHS,
-  CO: SPANISH_PATHS,
-  CL: SPANISH_PATHS,
-  AR: SPANISH_PATHS,
-  FR: FRENCH_PATHS,
-  BE: FRENCH_PATHS,
-  PT: PORTUGUESE_PATHS,
-  BR: PORTUGUESE_PATHS,
-  NL: DUTCH_PATHS,
-});
-
-/** 按公司国别或明确 ccTLD 选择固定探测路径（德语域保持原有 6 条德语路径，不破坏存量回归）。 */
+/**
+ * 按公司国别或明确 ccTLD 从声明式 Market Pack（Tier 1 30 国 + Tier 0 195 国基线）解析法定公示与团队页路径
+ * （德/奥/瑞/意/西/法/比/荷/巴等存量路径 100% 兼容，同时覆盖捷克/日/韩/北欧/中东/亚太等全球市场）。
+ */
 export function fixedPathsForCompany(domain: string, country?: string | null): readonly string[] {
   const iso = (country ?? '').trim().toUpperCase() || inferCountryFromCcTld(domain) || '';
-  return PATHS_BY_ISO2[iso] ?? DEFAULT_PATHS;
+  return resolveRuntimePacks({ markets: iso ? [iso] : [] }).l2RoleHints.legalPagePaths;
 }
 
 /** 同可注册域的裸域 ⇄ www. 互切。 */

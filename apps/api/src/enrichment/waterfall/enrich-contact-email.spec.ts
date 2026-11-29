@@ -472,4 +472,79 @@ describe('enrichContactEmail：本地复用', () => {
     expect(savedState.status).toBe('OPEN');
     expect(savedState.openDurationMs).toBe(6 * 60 * 60_000);
   });
+
+  it('重复 invalid_payload 属于客户端校验问题，绝不计入熔断器失败也不打开 Prospeo 熔断', async () => {
+    let savedState: CircuitState = emptyCircuitState();
+    const circuits = {
+      load: vi.fn(async () => savedState),
+      save: vi.fn(async (_key: string, next: CircuitState) => {
+        savedState = next;
+      }),
+    };
+    const prospeoInvalid = finder('prospeo', {
+      status: 'error',
+      errorCode: 'invalid_payload',
+      retryable: false,
+      costMicrousd: 0,
+      latencyMs: 30,
+      detail: 'prospeo_http_400_invalid_domain',
+    });
+
+    for (let i = 0; i < 6; i += 1) {
+      const db = fakeDb();
+      const res = await enrichContactEmail(
+        depsFor(db, [prospeoInvalid], [verifier('millionverifier', 'VALID')], { circuits }),
+        { ...INPUT, contactId: `00000000-0000-4000-8000-0000000000b${i}`, domain: `bad-${i}.invalid` },
+      );
+      expect(res.status).toBe('not_found');
+    }
+    expect(circuits.save).not.toHaveBeenCalled();
+    expect(savedState.status).toBe('CLOSED');
+    expect(savedState.windowFailures).toBe(0);
+    expect(savedState.consecutiveFailures).toBe(0);
+
+    // 紧接着正常请求仍可立即通过 Prospeo 命中，而非被误熔断为 circuit_open。
+    const okDb = fakeDb();
+    const prospeoOk = finder('prospeo', {
+      status: 'hit',
+      hit: { email: PERSONAL_EMAIL, raw: { provider: 'prospeo', email_status: 'VERIFIED' } },
+      costMicrousd: 19_800,
+      latencyMs: 60,
+    });
+    const okRes = await enrichContactEmail(
+      depsFor(okDb, [prospeoOk], [verifier('millionverifier', 'VALID')], { circuits }),
+      INPUT,
+    );
+    expect(okRes).toMatchObject({ status: 'stored', state: 'VALID', provider: 'prospeo' });
+    expect(prospeoOk.calls).toHaveLength(1);
+    expect(savedState.status).toBe('CLOSED');
+  });
+
+  it('真实的 5xx / 429 / timeout 供应商故障仍会正常触发熔断器 OPEN', async () => {
+    let savedState: CircuitState = emptyCircuitState();
+    const circuits = {
+      load: vi.fn(async () => savedState),
+      save: vi.fn(async (_key: string, next: CircuitState) => {
+        savedState = next;
+      }),
+    };
+    const errorSequence = ['http_503', 'rate_limited', 'timeout', 'http_502', 'http_500'];
+    for (let i = 0; i < errorSequence.length; i += 1) {
+      const db = fakeDb();
+      const failingProspeo = finder('prospeo', {
+        status: 'error',
+        errorCode: errorSequence[i]!,
+        retryable: true,
+        costMicrousd: 0,
+        latencyMs: 50,
+        detail: `prospeo_${errorSequence[i]}`,
+      });
+      await enrichContactEmail(
+        depsFor(db, [failingProspeo], [verifier('millionverifier', 'VALID')], { circuits }),
+        { ...INPUT, contactId: `00000000-0000-4000-8000-0000000000c${i}` },
+      );
+    }
+    expect(savedState.status).toBe('OPEN');
+    expect(savedState.consecutiveFailures).toBe(5);
+  });
 });

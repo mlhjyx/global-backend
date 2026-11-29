@@ -29773,6 +29773,207 @@
         "description": "列出 Pack 目录：pack_key、类型、启停状态与当前激活版本；仅运营身份（ops:read）可读。"
       }
     },
+    "/api/v1/packs/markets": {
+      "get": {
+        "operationId": "PacksController_listMarkets_v1",
+        "parameters": [
+          {
+            "name": "tier",
+            "required": true,
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "country",
+            "required": true,
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "全球声明式 Market Pack 目录（Tier 0 195 国基线 + Tier 1 Top 30 出口国）",
+        "tags": [
+          "Packs"
+        ],
+        "x-required-scopes": [
+          "ops:read"
+        ],
+        "description": "查询全球 195 国声明式 Market Pack（Tier 0 基线 + Tier 1 Top-30 出口国语种/法定后缀/公示页/税号/D3 法域规则）；可按 tier 或 country 过滤，需要 ops:read。"
+      }
+    },
+    "/api/v1/packs/industries/synthesized": {
+      "get": {
+        "operationId": "PacksController_listSynthesizedIndustries_v1",
+        "parameters": [
+          {
+            "name": "lifecycle",
+            "required": true,
+            "in": "query",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "列出冷门行业自动合成与已转正行业包（DRAFT / VERIFIED）",
+        "tags": [
+          "Packs"
+        ],
+        "x-required-scopes": [
+          "ops:read"
+        ],
+        "description": "列出冷门行业自动合成与已转正的行业包（DRAFT / VERIFIED）及其父行业继承和评测结果；可按 lifecycle 过滤，需要 ops:read。"
+      }
+    },
+    "/api/v1/packs/industries/synthesize": {
+      "post": {
+        "operationId": "PacksController_synthesizeIndustryDraft_v1",
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "冷门行业 DRAFT 知识包自动合成（继承父行业 + 目标市场 + 零 PII 校验）",
+        "tags": [
+          "Packs"
+        ],
+        "x-required-scopes": [
+          "ops:write"
+        ],
+        "description": "针对未入库细分行业自动继承父行业、目标市场与玩法规则合成 DRAFT 行业包，强制通过零 PII 与 pack-manifest 校验；需要 ops:write。"
+      }
+    },
+    "/api/v1/packs/industries/{packKey}/promote": {
+      "post": {
+        "operationId": "PacksController_promoteSynthesizedIndustry_v1",
+        "parameters": [
+          {
+            "name": "packKey",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "additionalProperties": true
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "将冷门行业 DRAFT 包经确定性评测闸门转正为 VERIFIED",
+        "tags": [
+          "Packs"
+        ],
+        "x-required-scopes": [
+          "ops:write"
+        ],
+        "description": "对冷门行业 DRAFT 包执行 5 项确定性评测闸门并升级为 VERIFIED，评测未全绿或存在 PII 时 fail-closed 拦截；需要 ops:write。"
+      }
+    },
     "/api/v1/packs/{packKey}": {
       "get": {
         "operationId": "PacksController_detail_v1",

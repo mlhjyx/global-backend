@@ -15,6 +15,7 @@ import {
   extractCompanyWebsiteOverview, prepareCompanyOverviewPage,
   type CompanyOverviewPage, type CompanyWebsiteOverview,
 } from '../website-profile/company-overview';
+import { resolveRuntimePacks } from '../pack-runtime-bridge';
 
 export const FIT_V3_RUBRIC_VERSION = 'fit-v3' as const;
 
@@ -116,6 +117,26 @@ export function buildFitV3RubricBlock(icp: FitV3IcpContext): string {
         }))
     : [];
 
+  const packIndustries = [
+    ...asStrings(buyerSpec.industries),
+    ...asStrings(sellerProfile.industry),
+    ...asStrings(attrs.industry),
+    ...asStrings(attrs.sub_industry),
+  ];
+  const packMarkets = [
+    ...asStrings(icp.targetMarkets),
+    ...asStrings(buyerSpec.target_markets),
+  ];
+  const packMotions = [
+    ...asStrings(buyerSpec.trade_side),
+    ...asStrings(attrs.trade_side),
+  ].map((role) => (role.toLowerCase().includes('distribut') ? 'distributor_discovery' : role));
+  const resolvedPacks = resolveRuntimePacks({
+    industries: packIndustries,
+    markets: packMarkets,
+    motions: packMotions,
+  });
+
   const buyerPayload = {
     icp_name: icp.name,
     target_markets: icp.targetMarkets ?? [],
@@ -133,6 +154,19 @@ export function buildFitV3RubricBlock(icp: FitV3IcpContext): string {
       : {
           excluded_business_models: asStrings(icp.exclusions),
         },
+    ...(resolvedPacks.l1FitHints.hasActivePackContext
+      ? {
+          pack_guidance: {
+            pack_keys: resolvedPacks.packRefs.map((ref) => ref.packKey).slice(0, 8),
+            peer_exclusion_hints: resolvedPacks.l1FitHints.peerExclusionHints.slice(0, 6),
+            terminology: resolvedPacks.l1FitHints.terminology.slice(0, 12),
+            certifications: resolvedPacks.l1FitHints.certifications.slice(0, 8),
+            ...(resolvedPacks.l1FitHints.playbookGuidance.length > 0
+              ? { playbook_guidance: resolvedPacks.l1FitHints.playbookGuidance.slice(0, 4) }
+              : {}),
+          },
+        }
+      : {}),
     ...(counterExamples.length > 0 ? { fit_counter_examples: counterExamples } : {}),
     seller_context_reference_only: {
       offerings: asStrings(sellerProfile.offerings),

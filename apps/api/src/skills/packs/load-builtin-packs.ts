@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { canonicalDigest } from "../../model-runtime/context-engine";
 import { validateEvalManifest, type EvalManifest } from "../evals/eval-manifest";
 import {
-  PACK_TYPES,
+  DB_PACK_TYPES,
   packManifestDigest,
   validatePackManifest,
   type PackManifest,
@@ -50,7 +50,7 @@ export function loadBuiltinPacks(rootDirectory: string): BuiltinPackLoadResult {
   const records: BuiltinPackRecord[] = [];
   const issues: BuiltinPackIssue[] = [];
 
-  for (const packType of PACK_TYPES) {
+  for (const packType of DB_PACK_TYPES) {
     const typeDirectory = join(rootDirectory, packType);
     if (!existsSync(typeDirectory) || !statSync(typeDirectory).isDirectory()) {
       issues.push({

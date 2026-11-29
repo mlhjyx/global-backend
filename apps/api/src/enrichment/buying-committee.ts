@@ -14,6 +14,10 @@
  *  - C 级：info@ 仅作最后兜底，且强制切换为「3 句转交请求信（Referral-First）」。
  */
 import { classifyContactEmail, type ContactEmailType } from '../discovery/contact-classifier';
+import {
+  matchMarketPackBuyingTrack,
+  resolveBuyingCommitteePackClauses,
+} from '../discovery/pack-runtime-bridge';
 
 export type BuyingCommitteeTrack = 'sourcing' | 'technical' | 'executive' | 'assistant' | 'other';
 export type ContactChannelTier = 'S' | 'A' | 'B' | 'C';
@@ -61,70 +65,6 @@ export interface LinkedInCoPilotPlaybook {
   };
   readonly profileAuditChecklist: readonly string[];
 }
-
-const LOCALIZED_ROLE_KEYWORDS: Readonly<Record<string, { sourcing: string; technical: string; executive: string }>> =
-  Object.freeze({
-    DE: {
-      sourcing: 'Einkaufsleiter OR "Strategischer Einkäufer" OR "Head of Purchasing" OR Procurement',
-      technical: 'Technischer Leiter OR "Head of Engineering" OR "Product Management" OR CTO',
-      executive: 'Geschäftsführer OR "Managing Director" OR Gründer OR Inhaber',
-    },
-    AT: {
-      sourcing: 'Einkaufsleiter OR Einkauf OR Procurement OR Sourcing',
-      technical: 'Technischer Leiter OR Engineering OR Projektleiter',
-      executive: 'Geschäftsführer OR "Managing Director" OR Inhaber',
-    },
-    CH: {
-      sourcing: 'Einkaufsleiter OR Procurement OR "Responsable Achats" OR Sourcing',
-      technical: 'Technischer Leiter OR "Head of Engineering" OR CTO',
-      executive: 'Geschäftsführer OR "Managing Director" OR CEO',
-    },
-    IT: {
-      sourcing: '"Responsabile Acquisti" OR Buyer OR Procurement OR Sourcing',
-      technical: '"Direttore Tecnico" OR "Head of Engineering" OR "Project Manager" OR "Responsabile Tecnico"',
-      executive: '"Amministratore Delegato" OR CEO OR Titolare OR Founder',
-    },
-    ES: {
-      sourcing: '"Director de Compras" OR "Gerente de Compras" OR Procurement OR Sourcing',
-      technical: '"Director Técnico" OR "Jefe de Ingeniería" OR CTO',
-      executive: '"Director General" OR CEO OR Fundador',
-    },
-    MX: {
-      sourcing: '"Gerente de Compras" OR "Director de Compras" OR Sourcing OR Procurement',
-      technical: '"Director Técnico" OR "Gerente de Ingeniería" OR CTO',
-      executive: '"Director General" OR CEO OR Fundador',
-    },
-    BR: {
-      sourcing: '"Gerente de Compras" OR "Coordenador de Compras" OR Suprimentos OR "Supply Chain"',
-      technical: '"Diretor Técnico" OR "Gerente de Engenharia" OR CTO',
-      executive: 'Diretor OR CEO OR Sócio OR Fundador',
-    },
-    FR: {
-      sourcing: '"Responsable Achats" OR "Directeur Achats" OR Acheteur OR Sourcing',
-      technical: '"Directeur Technique" OR "Responsable Ingénierie" OR CTO',
-      executive: 'PDG OR "Directeur Général" OR Fondateur',
-    },
-    NL: {
-      sourcing: '"Inkoopmanager" OR Procurement OR Sourcing OR Buyer',
-      technical: '"Technisch Directeur" OR "Head of Engineering" OR CTO',
-      executive: 'Directeur OR "Managing Director" OR Eigenaar',
-    },
-    PL: {
-      sourcing: '"Kierownik Zakupów" OR "Dyrektor Zakupów" OR Procurement OR Sourcing',
-      technical: '"Dyrektor Techniczny" OR Engineering OR CTO',
-      executive: 'Prezes OR "Managing Director" OR Właściciel',
-    },
-    TR: {
-      sourcing: '"Satın Alma Müdürü" OR Procurement OR Sourcing',
-      technical: '"Teknik Müdür" OR Engineering OR CTO',
-      executive: '"Genel Müdür" OR CEO OR Kurucu',
-    },
-    DEFAULT: {
-      sourcing: '"Head of Sourcing" OR "Sourcing Manager" OR Procurement OR "Head of Purchasing" OR Buyer',
-      technical: '"Technical Manager" OR "Head of Engineering" OR "Director Product Management" OR CTO',
-      executive: '"Managing Director" OR Founder OR Owner OR CEO',
-    },
-  });
 
 const TRACK_PATTERNS: readonly { track: BuyingCommitteeTrack; priority: number; label: string; pattern: RegExp }[] =
   Object.freeze([
@@ -186,12 +126,13 @@ export function buildBuyingCommitteeQueries(input: {
   industry?: string | null;
   tradeFairs?: readonly string[];
 }): BuyingCommitteeQueryPlan {
-  const cc = (input.country ?? '').trim().toUpperCase();
-  const roles = LOCALIZED_ROLE_KEYWORDS[cc] ?? LOCALIZED_ROLE_KEYWORDS.DEFAULT!;
+  const roles = resolveBuyingCommitteePackClauses(input.country, input.industry);
   const quoted = quoteCompanyName(input.companyName);
   const domainPart = input.domain ? ` ${input.domain.trim().toLowerCase()}` : '';
   const industryPart = input.industry ? ` ${input.industry.trim()}` : '';
-  const fairHook = (input.tradeFairs ?? []).slice(0, 3).map((f) => `"${f.replace(/"/gu, '')}"`).join(' OR ');
+  const effectiveFairs =
+    input.tradeFairs && input.tradeFairs.length > 0 ? input.tradeFairs : roles.tradeFairs;
+  const fairHook = effectiveFairs.slice(0, 3).map((f) => `"${f.replace(/"/gu, '')}"`).join(' OR ');
 
   const exaPeopleQuery = `${input.companyName.trim()}${domainPart} ${roles.sourcing} ${roles.technical} ${roles.executive}`.trim();
   const serperXrayQueries = [
@@ -334,8 +275,11 @@ export function prioritizeBuyingCommitteeContacts<
   ].slice(0, cap);
 }
 
-/** 将多语种职位头衔归入 4 轨决策委员会之一。 */
-export function classifyBuyingCommitteeTrack(title?: string | null): TrackClassification {
+/** 将多语种职位头衔归入 4 轨决策委员会之一（结合 Market Pack 30 国本土职位词表）。 */
+export function classifyBuyingCommitteeTrack(
+  title?: string | null,
+  context?: { readonly country?: string | null },
+): TrackClassification {
   const text = (title ?? '').trim();
   if (!text) return { track: 'other', priority: 9, label: '其他岗位' };
   // 若同时含助理/专员与采购词，优先识别欧洲大公司破门助理轨（如 Referent der Einkaufsleitung）
@@ -347,6 +291,8 @@ export function classifyBuyingCommitteeTrack(title?: string | null): TrackClassi
       return { track: rule.track, priority: rule.priority, label: rule.label };
     }
   }
+  const fromPack = matchMarketPackBuyingTrack(text, context?.country);
+  if (fromPack) return fromPack;
   return { track: 'other', priority: 9, label: '其他岗位' };
 }
 
@@ -412,9 +358,9 @@ function inferGeneralSeniority(
 /** 确定性多语种职位角色映射：将多语种头衔与法定公示职务映射到目标买家角色、部门与职级。 */
 export function classifyContactBuyingRole(
   title?: string | null,
-  options?: { statutoryExecutive?: boolean },
+  options?: { statutoryExecutive?: boolean; country?: string | null },
 ): DeterministicBuyingRoleResult {
-  const cls = classifyBuyingCommitteeTrack(title);
+  const cls = classifyBuyingCommitteeTrack(title, { country: options?.country });
   const text = (title ?? '').trim();
   if (cls.track === 'sourcing') {
     const isCLevel = /\b(?:cpo|chief\s+procurement)\b/iu.test(text);
