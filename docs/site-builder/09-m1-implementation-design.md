@@ -377,4 +377,4 @@ M1 只做**确定性动效 token**（Ken Burns/轻微视差/数字递增/Marquee
 16. **测试分支反向定规**：视觉试验可贡献原创实现 + 证据，但共享合同由主线 ADR/contract PR 决定；选择性提取非整包覆盖。
 17. **只有展示、没有转化**：首次公开发布前必须有最小 inquiry/consent/outbox/anti-abuse；视觉提升不能以丢失询盘闭环为代价。
 
-> **§35 依据索引**（Readdy/Relume/Astro/EU Art.50/各模型官方目录/仓库审查基线 PR 等 ~45 链接）：低损，多数链接已在各专题正文内联；完整索引保留在**归档 v3.2 §35**（仍在仓库内，随 DOC-12 committed），需要时查该处，不在活文档重复。
+> **§35 依据索引**（Readdy/Relume/Astro/EU Art.50/各模型官方目录/仓库审查基线 PR 等 ~45 链接）：低损，多数链接已在各专题正文内联；完整索引保留在 [归档 v3.2 §35](../archive/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md#35-外部研究与仓库依据索引)（已移入 `docs/archive/site-builder/`），需要时查该处，不在活文档重复。

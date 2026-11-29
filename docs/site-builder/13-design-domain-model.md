@@ -5,7 +5,7 @@
 > 当前事实来源：设计目录、共享合同、受控组装与 [状态](../status/current.md)。
 > 本文 = 独立站建设**设计智能层的领域契约**。DI-0/#164 已落地 `DesignSourceManifest / DesignObservation / DesignRule / DesignDNA / TemplateFamily / Blueprint / DesignBrief / DesignEvaluation / DesignCatalog` 的共享类型、运行时 validator 与 digest；M1-e-B 已落真实目录条目、DesignBrief producer 和生产/消费链。媒体域 `Asset / AssetVariant / MediaJob / AssetUsage / DemoVisualPack` 仍按各自阶段推进。
 > ⚠️ **合同存在不等于全部运行时能力存在**：Catalog=`m1-e-b/1.0.0` 已含六个 approved Family、Blueprint、StylePreset 与 DemoVisualPack；SiteSpec 已为 `1.0.0 | 1.1.0`，受控 1.1 固定 `componentLibraryVersion / rendererVersion / familyId` 等 identity。DesignEvaluation 运行时生产与 quality loop 仍属于 M1-f（见 [04-sitespec-contract.md](04-sitespec-contract.md)、**ADR-014/015**）。
-> **非自封权威**：施工真值仍是当前代码、活文档 00-10/[14](14-media-foundation-mf0.md) 与 [ADR registry](../adr/registry.md)；11 是受 ADR-019 取代的历史研究，12 v3.2 是归档 proposal。本文是设计智能层的**目标设计基线**，实际落地时须回写 [03-agents.md](03-agents.md) / [04-sitespec-contract.md](04-sitespec-contract.md) 并把消费者需要的字段合入 `@global/contracts`。
+> **非自封权威**：施工真值仍是当前代码、活文档 00-10/[14](14-media-foundation-mf0.md) 与 [ADR registry](../adr/registry.md)；[11 号研究](../archive/site-builder/11-readdy-component-source-study.md)（受 ADR-019 取代）与 [12 v3.2 proposal](../archive/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md) 均已归档至 `docs/archive/site-builder/`。本文是设计智能层的**目标设计基线**，实际落地时须回写 [03-agents.md](03-agents.md) / [04-sitespec-contract.md](04-sitespec-contract.md) 并把消费者需要的字段合入 `@global/contracts`。
 > 实质内容由外部草稿 v3.2 §13–§20 分发而来（逐节标注「v3.2 §X 回写」），v3.2 本身非权威。承重决策**按 ID 引用** ADR-013~020，不复述整条。
 
 ---
@@ -127,7 +127,8 @@
 
 **字段**：`schemaVersion:"1.0"` · `id` · `version` · `status`(`draft`|`approved`|`deprecated`) · `designDnaId` · `compatibleArchetypes[]` · `compatibleIndustries[]` · `stylePresetIds[]` · `blueprints`(`Record<string, PageBlueprint[]>`：按页面类型分组) · `componentVariants`(`Record<string, string[]>`) · `adjacencyRules[]`(相邻区块约束) · `contentBudgets`(`Record<string, ContentBudget>`) · `assetRequirements[]` · `demoVisualPackIds[]` · `motionPolicy` · `qualityBaselineId` · `sourceManifestIds[]`(可追溯到来源登记)。
 
-- **状态机**：`draft` →（过固定工序 §8 全门）→ `approved` → `deprecated`（保底渲染两个 major 周期，对齐 04 §8）。仅 `approved` 家族进运行时候选。
+- **状态机与弃用语义（v3.2 §30 补齐）**：`draft` →（过固定工序 §8 全门）→ `approved` → `deprecated`（保底渲染两个 major 周期，对齐 04 §8）。仅 `approved` 家族进运行时候选；标记 `deprecated` 时不删除历史版本、新构建不再选择、历史站仍可重放、用户主动重新生成时升级到新 Family。
+- **`DesignCatalog` 语义版本（v3.2 §30 补齐）**：`patch` = token、bug 或 a11y 修复且不改变结构；`minor` = 新增 variant 或 Blueprint；`major` = 契约或 Family 行为不兼容。
 - **关系**：引用 1 个 `DesignDNA`、N 个 `StylePreset` / `Blueprint` / `DemoVisualPack`；被 `DesignBrief.familyId` 选中。
 - **生产方**：Blueprint Synthesizer（开发期，经独立 PR 发布）。**消费方**：designSpec Agent（P3）、装配、目录快照。
 

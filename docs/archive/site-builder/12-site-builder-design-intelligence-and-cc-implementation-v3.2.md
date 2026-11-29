@@ -1,14 +1,20 @@
-# 12 · 海外独立站完整设计基线、模型策略与迁移施工图
+# 12 · 海外独立站完整设计、设计学习与裁决迁移施工图
 
-> ⚠️ **SUPERSEDED（2026-07-16）**——本文（v3.1）被 v3.2 取代，v3.2 又已归档、内容分发进活文档 00-14 + ADR-013~019。本文仅存历史迭代痕迹，**不作任何施工依据**。见 [v3.2 归档说明](12-site-builder-design-intelligence-and-cc-implementation-v3.2.md) 与 00-14 权威真值。
-> 本文中的“CC / Claude”是当时开发主体称谓，保留仅为 provenance；当前开发主体与规则入口是 Codex + [../../AGENTS.md](../../AGENTS.md)，不得从本文恢复旧工作流或旧路径。
+> ⚠️ **已归档为 dated proposal（2026-07-16 冻结；2026-11-30 迁入 `docs/archive/site-builder/`）**——本文是 ChatGPT 起草的**外部设计草稿**，**非权威、不作施工依据、不再更新正文**。接受内容已由 DOC-12 的 **PR #119（commit `eaf6063`）与补漏 PR #120（commit `c7ea690`）** 分发进活文档和 ADR，其余 §30 少许未承接条目已于 2026-11-30 补入 [13 号](../../site-builder/13-design-domain-model.md) 与 [08 号](../../site-builder/08-eval-testing.md)；各落点以「v3.2 §X 回写」标记提供逐节 provenance。原 v3.1 已被本文完整取代并于 2026-11-30 从当前分支删除（Git 历史 `a1d1e22b` 可完整恢复）。
+> **权威真值 = 当前代码 + `docs/site-builder/` 00-14 + [ADR registry](../../adr/registry.md) + [当前状态](../../status/current.md) + [施工路线](../../status/release-plan.md)**。本文仅保留当时提案与审计快照（含 §35 依据索引），不能覆盖 #121/#123/#124 等后来事实。曾用于 DOC-12 的 `overnight-plan.md` 是会话临时 scratchpad、**未提交入仓且不是可持续引用**；持久 provenance 只认 #119/#120 的 Git diff、活文档回写标记与 ADR-013~020。
+> 下文 `CC/Claude` 是 2026-07-15 的历史角色与工具称谓；**当前开发主体已改为 Codex**，不得据此恢复旧责任、权限或施工入口。
+> **2026-07-17 漂移提示（不改历史正文）**：§24.6 所写“R3-B2 尚待完成”、§26 `R1-min` 把本地 pointer 列作待办，以及合并的 `R4-A` 均已被活文档 supersede。R3-B2 已完成本地 durable artifact/原子 symlink pointer，但不等于生产 R1-min；生产对象存储 Release、跨节点恢复/回收与 unknown component 门仍待。R4-A 已拆为已完成的 A1（冻结来源 + EvidenceRef v2 引用完整性）与待完成的 A2（Claim truth bridge/value 对齐/snippet/认证发布门）。下一施工序以 09/roadmap 为准：**R4-A2 → R4-B-min → M1-d**。
 
-> 版本：v3.1（v2 完整合并与模型重选版）  
+> 版本：v3.2（CC 评审裁决、最新 main 对账与多源设计学习版）  
 > 日期：2026-07-15  
-> 文档定位：统筹 01–11、v2 与补充记忆文档的独立可执行基线；CC 不需要在多份 12 号文档之间猜结论  
-> 仓库基线：mlhjyx/global-backend main @ 9dc84f27598c5e1f34672790c1651935f0ae8a96  
-> 当前进度判断：M0、M1-a、M1-b 已进入 main；M1-c 尚未进入 main  
+> 文档定位：12 号裁决整合稿；完整保留 v2/v3.1 有效设计，但不自封为代码或决策唯一真值。只有在对应内容回写 00、01–11、ADR/PDR，并经仓库 PR 合并后，相关条目才具有施工权威  
+> 权威顺序：可执行代码契约与迁移状态 → `docs/adr/registry.md` / `00-decisions-and-coordination.md` → 01–11 专题设计 → 本文施工映射与外部提案归并  
+> 仓库对账基线：mlhjyx/global-backend main @ 0737fee6d5cc52c46124639a5fe87f8300fdb45f（2026-07-15 核验；开工时必须再次读取 main）  
+> 已合并事实：#114 DeepSeek V4 显式路由、#115 双人协同事实源、#117 DQ-1 SiteSpec 1.0.0 共享类型、#118 契约构建产物卫生  
+> 当前进度判断：M0、M1-a、M1-b 已进入 main；M1-c 尚未进入 main；`feat/site-builder-industrial-template` 是另一开发者的效果测试分支/测试 PR，不等于正式 M1-e 基线  
 > 核心目标：不用外部设计师，建立一套由 Agent 驱动、可审计、可回归、可持续进化的海外独立站系统；同时解决 Demo 效果、事实可信、媒体生产、模型治理、发布回滚和既有代码迁移问题。
+
+> **时效警告**：本文记录的是上述 SHA 的裁决快照，不得再次以“最新最终版”名义覆盖后来已合并事实。每次实施必须先填写新的 `asBuiltHead`、已合并 PR 和在途热点文件认领情况。
 
 ---
 
@@ -17,8 +23,8 @@
 ### 0.1 现在不要做什么
 
 1. 不整段推倒 M0、M1-a、M1-b，但已发现的问题必须定点修复；“已合并”不等于“不可改”。
-2. 不把生成式图片或设计 Agent 塞进 M1-c 的处理算法 PR；但 M1-c 合并前必须有 additive 的 AssetVariant / MediaJob / AssetUsage 媒体合同，避免 M1-e 和 M3 再改一次数据层。
-3. 不把 Readdy 源码、产物或素材直接塞进运行时模板库。
+2. 不把生成式图片或设计 Agent 塞进 M1-c 的处理算法 PR；按 00 已拍板的 MF-0 薄合同，M1-c 前只落 `AssetVariant` 与“删除前检查 active SiteSpec 引用→409”。`MediaJob` / `AssetUsage` 在生成式图片或视频出现真实消费者前再落，避免无消费者预建。
+3. 不把 Readdy 源码、文案、素材或完整页面直接塞进运行时模板库；但允许开发期 Agent 对 Readdy 等多来源做临时视觉分析，抽取抽象 `DesignObservation`，再聚合为平台自有 DesignDNA。
 4. 不让运行时 Agent 自由写 React、Astro、CSS 或任意组件。
 5. 不在 Demo v0 的 10 秒关键路径里运行视觉模型、全页截图审美循环或视频生成。
 6. 不新增 planner Agent；固定 DAG、规则选择和现有 Temporal 编排继续作为唯一调度。
@@ -29,7 +35,7 @@
 
 把当前“两个主题预设 + 固定页面结构”升级为两层系统：
 
-- **开发期设计智能工厂**：Agent 研究 Readdy 等优秀海外站的抽象设计语言，产出 DesignDNA、TemplateFamily、Blueprint、组件变体和质量基线；所有产物经授权、原创性、可访问性、性能和截图评测后才进入仓库。
+- **开发期多源设计智能工厂**：Agent 研究 Readdy、优秀海外站、明确许可模板和平台原创样站的抽象设计语言，先产出不含原始源码/素材/文案的 DesignObservation，再跨来源聚合成 DesignDNA、TemplateFamily、Blueprint、组件变体和质量基线；所有运行资产经来源、原创性、可访问性、性能和截图评测后才进入仓库。
 - **生产期受控组装**：运行时 Agent 只能从已批准的设计目录中选择和组合，输出 DesignBrief 与 SiteSpec，不生成任意代码。
 
 质量闭环落在三个位置：
@@ -42,25 +48,21 @@
 
 ### 0.3 施工顺序
 
-先修会污染 M1-c 或后续结果的旧阶段问题，再继续功能 PR：
+不再把所有生产化修复都塞到 M1-c 前，也不把规模化治理误当零流量硬前置。按消费者与正确性分流：
 
-1. DQ-0：先合本文、文档权威性、设计来源治理和 Readdy 使用边界。
-2. R0：产品口径、Demo 事实安全和隐私修复。
-3. R1：预览产物原子发布、版本并发和构建沙箱修复。
-4. R2：Asset / KB 状态机、幂等和对象存储一致性修复。
-5. MF-0：additive 媒体基础表、RLS、双写适配和引用保护。
-6. M1-c：在干净的资产与预览基础上完成纯 Sharp 确定性管线；生成式图片保持 feature flag 关闭。
-7. R3：M1-a 构建 API、取消、Temporal trace 和进度修复。
-8. R4：M1-b evidence、BrandProfile 幂等、持久预算和成本账修复；必须早于 M1-d。
-9. MODEL-0：ModelProfile / PolicyRegistry，只改路由抽象，currentRoute 行为不变。
-10. DQ-1：共享设计契约和静态 DesignCatalog。
-11. DQ-2：Demo v0 视觉升级。
-12. M1-d：文案槽位加入组件内容预算。
-13. MODEL-1：接通候选官方通道、capability probe、shadow Golden Set；不直接全量切换。
-14. M1-e-A / B：26 组件、DesignBrief、TemplateFamily 和受控组装。
-15. M1-f-A / B：确定性视觉 QA、审美评审、通用感和最多三轮修补。
-16. MODEL-2：按 task 逐个 5%→25%→100% canary，失败自动回 currentRoute。
-17. M1-g：Golden Set、盲测、模型回归和发布门。
+1. **DOC-12**：合并 v3.2 裁决矩阵；同步回写 00、02、04、09、10、DQ-1 状态和 ADR/PDR 注册，不再制造影子规格。
+2. **R0**：优先修产品口径、Demo 虚构身份、敏感联系信息进入 KB/Prompt 等事实和隐私问题。
+3. **测试 PR 继续**：`feat/site-builder-industrial-template` 作为效果实验完成截图、组件覆盖与构建测试；不因本文强制暂停，也不自动成为正式架构。
+4. **R2 + MF-0-thin**：在 M1-c 合并前完成 Asset/KB 必要幂等、`AssetVariant`、active SiteSpec 引用删除保护；不提前建 `MediaJob/AssetUsage`。
+5. **M1-c**：保持纯 Sharp、原图不可变、失败可降级；不加入 rembg、生成式图片、Readdy 或视频。
+6. **R1-min**：原子预览指针、版本 CAS 和失败构建不覆盖 active preview，最迟在 M1-e 真实构建接入前完成；完整发布域名治理在 M2 公开发布前完成。
+7. **R3 / R4-min**：构建契约、证据洗白、BrandProfile 幂等和可对账成本在各自消费者 M1-d/e 前完成；多 worker 高级预算治理在付费 targetCandidate 进入生产前完成。
+8. **MODEL-0**：task 绑定 ModelProfile、记录路由和成本上限，保持 currentRoute 行为不变。
+9. **DI-0 / DV-0**：新增设计智能共享契约与静态 DesignCatalog；随后升级 Demo v0。已合并的 DQ-1 不复用、不重做。
+10. **M1-d / M1-e / M1-f**：内容预算、26 组件与受控组装、确定性视觉 QA 和有限审美修复。
+11. **EVAL-BOOTSTRAP**：先用 6 个代表样本完成可诚实执行的回归和用户偏好门；12 个视觉子集在 M1-g 扩齐。
+12. **MODEL-1/2（分期）**：候选通道先做离线 capability probe 与 6–12 样本 task-shaped eval；有真实流量后再实现 5%→25%→100% shadow/canary 自动化和 30×3 统计门。
+13. **M2 发布前**：最小询盘持久化、Outbox、反垃圾、同意记录、PublishReview、域名和媒体披露策略必须可用；完整获客评分仍按原路线后置。
 
 ---
 
@@ -91,18 +93,18 @@
 3. Demo v0 如何在 10 秒内也能“看起来像一个有效的海外站”。
 4. CC 从当前 M1-c 节点开始，哪些代码立即改、哪些延后、如何验收。
 
-因此 v3.1 不是“只补四层”的增量笔记，而是 CC 的单一施工入口；01–11 仍保存背景、论证和更细的原始合同。
+因此 v3.2 不是“只补四层”的增量笔记，也不再自称 CC 的单一施工入口。它是完整裁决整合稿和施工映射；真正的施工真值必须通过同一 PR 回写到 00、01–11、ADR/PDR 和可执行契约。
 
 ### 1.3 冲突处理原则
 
 若实现中发现本文、v2 与 01–11 冲突：
 
-1. 安全、合规、租户隔离、API 兼容以 01–08 为上位约束。
-2. 本文列出的 R0–R4、MF-0、MODEL-0～2 是对 09 顺序的 additive 修订，不得跳过硬门。
-3. 模型路由以本文的 `currentRoute + targetRoute + shadowRoute + promotion gate` 为唯一执行口径；02/10 的型号表降级为 2026-07-14 的运行证据。
-4. M1-c 算法范围仍是确定性 Sharp；媒体一等实体属于合并前基础合同，不等于提前开启生成式图片。
-5. 本文的 DesignCatalog、TemplateFamily、质量门、ReleaseManifest 和公共 Claim 映射优先于旧文档中的零散提示或 JSON 临时槽位。
-6. 安全、RLS、事实门和外部发布要求只能收紧，不能因迁移兼容而放宽。
+1. 先检查冲突是否已由后来代码、迁移或 PR 裁决；可执行契约和已合并状态优先于旧计划文字。
+2. 架构决策只在 ADR 注册，产品/协同决策只在 PDR/00 登记；本文 `S12-Dxx` 不再构成第三套常设决策系统。
+3. 模型执行以代码 `task-routes.ts` 的 `currentRoute` 为 as-built 真值；02/10 保存实验与推荐证据，本文保存候选治理，只有批准晋级后才改变默认路由。
+4. M1-c 算法范围仍是确定性 Sharp；MF-0 采用 00 已裁决的薄合同，不以 v3.1 的三表预建覆盖它。
+5. SiteSpec 当前代码事实是 #117 的 1.0.0 type-only 合同；DesignBrief、DesignDNA、RichText 和未来引用属于待实施目标，不得写成已存在字段。
+6. 安全、RLS、事实门和外部发布要求只能收紧；但“更重的系统”不自动等于更安全，所有前置门必须绑定真实消费者和失败风险。
 
 ### 1.4 v2 → v3.1 覆盖与裁决矩阵
 
@@ -129,25 +131,46 @@
 | 18 完成定义 | 覆盖设计，系统项不全 | §33 | 合并成 M0～M3 分层 DoD |
 | 19 决策记录 | 编号冲突 | §32 | 重编号为本文件局部 `S12-Dxx`，避免覆盖 01–11 D18 等 |
 
-结论：v3.0 **没有**完整覆盖 v2；v3.1 将上表所有“未覆盖/弱化/冲突”项纳入正文。删除的只有被最新仓库事实推翻的实现假设和已过时的“永久终选”说法，删除理由均写在对应章节。
+结论：v3.0 **没有**完整覆盖 v2；v3.1 曾把上表内容纳入正文，但其中若干范围、状态和权威判断随后被 main/00/CC 反馈推翻。v3.2 保留其有效设计并在 §1.5 重新裁决，不把“曾写入”误称为“已经落地”。
 
-### 1.5 01–11 必须回写的内容
+### 1.5 v3.1 → v3.2 与 CC 反馈裁决矩阵
+
+| 反馈 / 新事实 | v3.2 裁决 | 落地位置 |
+|---|---|---|
+| v3.1 自封单一施工入口 | 采纳批评；本文是裁决整合稿，权威来自回写与合并 | 文件头、§1.2、§31 |
+| 基线停在 9dc84f | 已更新为 0737fee；开工时仍须重新读取 main | 文件头、§2.1、§30 |
+| #117 DQ-1 已合并 | 标记完成；不再作为未来 PR；未来设计契约改名 DI-0 | §2.1、§6、§26 |
+| SiteSpec 1.1 被误写成现状 | 当前 1.0.0 与未来 1.1 目标分栏 | §6.1、§26 |
+| 04 仍为 17 组件，00 已拍板 26 | 必须回写 04；测试分支结果不能代替契约更新 | §1.6、§6.2、§26 |
+| 模型三套真值 | 采用 current / evaluatedCandidate / targetCandidate / promotedRoute 四态 | §23 |
+| targetRoute 全线高价 | 不接受“全是旗舰”的笼统判断，但改为成本约束候选，不再称最终选定 | §23.2、§23.6 |
+| 完整 shadow/canary、30×3、5 人盲测 YAGNI | 分期：6 样本启动；真实流量后再自动 canary 与 30×3 | §23.6、§27 |
+| Readdy 只能人工观察 | 不采纳；允许 Agent 临时分析并抽象，多源干净室聚合；禁止的是未经授权复制、原始 RAG 和参数训练 | §11–§14、§29 |
+| Readdy 导出后可直接改造 | 未取得覆盖竞争性 AI 产品的书面授权前，不进入源码转换；授权后按许可执行 | §13.2、§13.4 |
+| 欧盟所有 AI 图片都要可见标签 | 不采纳绝对化；按 provider 标记、deepfake/public-interest deployer 披露和媒体风险分级 | §8.2、§29.4 |
+| 视觉建设挤压询盘闭环 | 当前 Demo 效果仍是明确痛点；不降级设计智能，但首次公开发布前补最小询盘闭环 | §3.6、§9.6、§26 |
+| 原子发布、多 worker 预算都是规模问题 | 部分否决；原子指针/幂等是单用户正确性，多 worker 高级治理与全 canary 可后置 | §24、§26 |
+| 测试分支与修复冲突 | 识别为另一开发者测试 PR；允许继续验证，合并前再 rebase、拆分和契约审查 | §2.1、§26.1 |
+| 决策散在 ADR、02 和 S12 | 采纳；S12 决策转为“待提升映射”，不建立第四套决策编号 | §32 |
+| v2/v3/v3.1 未跟踪易误加载 | v3.1 保留为 dated proposal；v3.2 单独交付，进仓时归档旧稿并加状态头 | §25.5、§26 DOC-12 |
+
+### 1.6 01–11 必须回写的内容
 
 | 文档 | 保留 | 必改 / 新增 |
 |---|---|---|
 | 01 PRD | 两段式 Demo、工作台、M0–M3 | 两套模板拆成 Archetype / Family / Style；加入 Release、维护、媒体和真实北极星 |
-| 02 Architecture | Temporal、SiteSpec、无 Planner | 8 Agent 表述改 4 逻辑 Agent + 服务；加入公共 Claim、MediaGateway、ReleaseManifest、ModelProfile |
+| 02 Architecture | Temporal、SiteSpec、无 Planner | 8 Agent 表述改 4 逻辑 Agent + 服务；修正 copy 路由与 10 号评测冲突；加入公共 Claim、MediaGateway、ReleaseManifest、ModelProfile |
 | 03 Agents | 结构化产物、有限重试 | 型号移出卡片；每 task 补 schema/prompt/rubric/cost/failure/owner |
-| 04 SiteSpec | textKey、assetRef、i18n | 组件统一 26；加版本、RichText、claim/offering/lock/video/release refs；未知组件 fail-closed |
+| 04 SiteSpec | textKey、assetRef、i18n | 先记录 #117 SiteSpec 1.0.0 as-built；组件统一 26；未来 1.1 再加 RichText、claim/offering/lock/video/release refs；未知组件 fail-closed |
 | 05 Hosting | 对象存储、Caddy、CDN | slug 覆盖改 immutable release；加域名 ownership、tombstone、原子指针 |
 | 06 Security | 上传、SSRF、注入、RLS、PII | 加 PublishReview、媒体权利/人像/音频、运行期复扫和 taken-down |
 | 07 API | envelope、build、asset、spec | 与代码对齐 intake/build；加 media job、release、review、ETag/baseVersion、usage 查询 |
-| 08 Eval | 硬门、Golden Set | 扩为 30+ 系统样本；加媒体 identity、视频时序、模型 promotion/canary |
-| 09 M1 Design | 分 PR、TDD、真机 verify | 插入 R0–R4、MF-0、MODEL-0～2；明确 P0–P5 与各阻断门 |
-| 10 Model Study | task-shaped eval 的实验数据 | 删除永久终选；改 current/target/shadow、profile registry、capability probe、晋级与回滚 |
-| 11 Readdy | 设计来源定位、组件缺口 | owned export / reference only；清敏感路径和逆向叙述；同步 26 组件与 license manifest |
+| 08 Eval | 硬门、Golden Set | 改为 6 样本启动、12 视觉子集、30+ 成熟系统集；加媒体 identity、视频时序和后期 promotion/canary |
+| 09 M1 Design | 分 PR、TDD、真机 verify | 插入按消费者分流的 R0–R4、MF-0-thin、MODEL-0～2；明确哪些阻断 M1-c、M1-d/e、付费路由和公开发布 |
+| 10 Model Study | task-shaped eval 的实验数据 | 保留原始结果；明确“推荐不等于代码已切换”；改四态路由、成本调整评分、能力探针与分期晋级 |
+| 11 Readdy | 设计来源定位、组件缺口 | 改为多源干净室设计学习；允许 Agent 抽象分析；RAG 平台规则而非原始输出；同步 26 组件与来源清单 |
 
-回写不是 M1-g 才做的一次性文档工程：每个实现 PR 同步修改对应 01–11；文件头记录 `Reviewed against 12 v3.1`、日期和决策版本。
+回写不是 M1-g 才做的一次性文档工程：每个实现 PR 同步修改对应 01–11，或在 PR 中明确写“无文档变更及理由”；文件头记录 `Reviewed against 12 v3.2`、日期、as-built SHA 和决策版本。若正文与已合并代码再次冲突，必须先修专题真值，不能只修改 12 号。
 
 ---
 
@@ -155,20 +178,26 @@
 
 ### 2.1 代码事实
 
-截至基线提交，仓库表现如下：
+截至 0737fee 基线，仓库表现如下；“目标设计”与“代码现状”必须分栏，避免再次把计划字段写成已落地：
 
 | 位置 | 当前实现 | 直接影响 |
 |---|---|---|
-| apps/api/src/site-builder/demo-spec.ts | 固定 home、products、contact 三页；区块序列高度固定；assets 为空；只按关键词选两个 preset | Demo 的结构、视觉密度和素材表现必然趋同 |
+| PR #114 / task-routes.ts | DeepSeek 已切显式 `deepseek-v4-pro/v4-flash`；7 个 task 仍直接配置 model string | 这是 currentRoute as-built；不是永续终选，也不能被 v3.1 targetRoute 文字覆盖 |
+| PR #115 / 00-decisions | 00 已成为协同事实源；明确 26 组件、R0-3、MF-0 薄合同、测试分支认领和 12 裁决版待成文 | v3.1 早于它，不能自封覆盖 00 |
+| PR #117 / packages/contracts | `SiteSpec` 共享 type-only 合同已合并，版本 `1.0.0`；两端 import type；DesignBrief、Zod、DesignDNA 明确延后 | API/Renderer 双类型真值已经解决；未来 DI-0 只能增量演进，不得重做 DQ-1 |
+| apps/api/src/site-builder/demo-spec.ts | main 仍为 home、products、contact 三页的确定性 Demo；测试分支正在扩工业结构与组件 | Demo 效果测试有效，但测试结果尚不是正式契约 |
 | apps/site-renderer/src/lib/themes.ts | 只有两个主题，主要是颜色、系统字体、圆角和 motionIntensity | 主题只是换皮，不是完整设计语言 |
-| apps/site-renderer/src/components/Section.astro | 实际注册约 10 种组件；未知组件静默返回 null | 设计表达力不足；契约漂移可能被悄悄吞掉 |
-| apps/site-renderer/src/lib/spec.ts | Renderer 内维护一份 SiteSpec 类型；CopyBundle 仍是 string-only | API 与 Renderer 容易形成双真值 |
+| apps/site-renderer/src/components/Section.astro | main 实际注册约 10 种组件；未知组件静默返回 null；测试分支新增多种工业组件 | fail-closed 与 26 组件仍未在 main 完成；测试 PR 需逐项验收后选择性合并 |
+| apps/site-renderer/src/lib/spec.ts | 已通过 #117 复用共享 `SiteSpec`；CopyBundle 仍是 string-only | 类型双真值已解决；RichText 和运行时 Zod 仍未完成 |
 | apps/site-renderer/src/pages/[...slug].astro | 只渲染默认 locale | 多语言站点无法完整验证 |
 | apps/api/src/temporal/refurbish.workflow.ts | 当前从 P1 直接进入 assembleAndBuild | M1-c、M1-d、M1-f 仍是待接入阶段 |
 | apps/api/src/temporal/site-builder.activities.ts | assemble 仍调用 buildDemoSpec；image/copy/quality 是步骤位 | 设计升级应落在现有步骤位，不另建第二条工作流 |
 | apps/api/src/site-builder/agents/task-routes.ts | 现有 7 个 task id，没有独立 aesthetic_review 路由 | M1-f 需要增加任务配置，但不需要新增 Agent 框架 |
-| packages/db/prisma/schema.prisma、assets.service.ts | 当前只有 Asset + derivedKeys JSON，没有 AssetVariant、MediaJob、AssetUsage、SiteRelease | M1-c 算法可先写纯函数，但合并前必须先落 additive 媒体合同并双写；不能把临时 JSON 变成未来图片/视频真相源 |
-| packages/contracts | 已存在共享契约包，但站点设计契约尚未集中 | 适合在 DQ-1 建立唯一类型源 |
+| packages/db/prisma/schema.prisma、assets.service.ts | 当前只有 Asset + derivedKeys JSON，没有 AssetVariant、MediaJob、AssetUsage、SiteRelease | 按 00 裁决，M1-c 前先加 AssetVariant 与删除引用保护；MediaJob/AssetUsage 等真实消费者出现再加 |
+| packages/contracts | SiteSpec 1.0.0 已集中；DesignBrief/DesignDNA/TemplateFamily 尚未有代码消费者 | 未来在 DI-0 增量加入，不复用 DQ-1 编号 |
+| docs/site-builder/04-sitespec-contract.md | 仍列 17 组件，而 00 已拍板 26；文档目标字段多于当前代码 1.0.0 | DOC-12 必须同步回写 04，并区分 as-built 与 target |
+| docs/site-builder/10-model-selection-study.md | 保留真机实验；copy 结论建议 GLM-5.2，而当前代码仍以 DeepSeek V4 Pro 为主 | 实验推荐、实际路由与未来候选必须分开，不能再写成一张“终选”表 |
+| feat/site-builder-industrial-template | 另一开发者效果测试分支；核验时相对 main 落后 10、领先 1，改动 demo-spec/Section/themes 与一批组件 | 允许继续完成测试；正式合并前必须 rebase、对齐 #117/R0，并按组件拆分验收 |
 
 对应仓库证据：
 
@@ -176,6 +205,9 @@
 - [refurbish.workflow.ts](https://github.com/mlhjyx/global-backend/blob/main/apps/api/src/temporal/refurbish.workflow.ts)
 - [site-builder.activities.ts](https://github.com/mlhjyx/global-backend/blob/main/apps/api/src/temporal/site-builder.activities.ts)
 - [task-routes.ts](https://github.com/mlhjyx/global-backend/blob/main/apps/api/src/site-builder/agents/task-routes.ts)
+- [PR #115：协同事实源](https://github.com/mlhjyx/global-backend/pull/115)
+- [PR #117：SiteSpec 共享契约](https://github.com/mlhjyx/global-backend/pull/117)
+- [SiteSpec 1.0.0](https://github.com/mlhjyx/global-backend/blob/main/packages/contracts/src/site-builder/site-spec.ts)
 - [Section.astro](https://github.com/mlhjyx/global-backend/blob/main/apps/site-renderer/src/components/Section.astro)
 - [spec.ts](https://github.com/mlhjyx/global-backend/blob/main/apps/site-renderer/src/lib/spec.ts)
 - [themes.ts](https://github.com/mlhjyx/global-backend/blob/main/apps/site-renderer/src/lib/themes.ts)
@@ -239,12 +271,12 @@
 | M0 | 无条件快速 Demo | intake、demo run、三页安全结构、基础预览 |
 | M1-a | 精装修地基 | build API、Temporal、版本、KB、取消和补偿 |
 | M1-b | 企业理解 | BrandProjection、联网研究、evidence gate、预算和 currentRoute |
-| M1-c | 图片管线 | 原图保留、确定性优化、Variant/Job/Usage、图片 QA；生成式默认关闭 |
+| M1-c | 图片管线 | 原图保留、确定性优化、AssetVariant、active SiteSpec 引用删除保护、图片 QA；生成式默认关闭；MediaJob/AssetUsage 等消费者出现再加 |
 | M1-d | 内容与多语言 | PublishableClaimSnapshot、CopyBundle、受限富文本、en/de、RTL 合同、字体自托管 |
 | M1-e | 设计与组装 | 26 组件、DesignCatalog、DesignBrief、SiteSpec、可复现构建 |
 | M1-f | 质量闭环 | QA、SEO、审美复核、有限 Patch 修复、PublishReview 前置数据 |
-| M1-g | 评测收口 | 30+ Golden Set、盲测、模型晋级报告、成本/延迟基线、文档同步 |
-| M2 | 工作台与公开发布 | Puck 编辑、询盘、域名、发布审核、分析、实验、维护 |
+| M1-g | 评测收口 | 6 样本启动集扩至 12 视觉子集、用户偏好比较、模型候选报告、成本/延迟基线、文档同步；30+ 成熟系统集分期建设 |
+| M2 | 工作台与公开发布 | Puck 编辑、最小询盘持久化与 Outbox、域名、发布审核、媒体披露、分析、实验、维护 |
 | M3 | 高级媒体与导入 | 视频、音频/字幕、商店导入、诊断、产品同步 |
 
 ### 3.5 明确不做
@@ -369,7 +401,7 @@ Workflow Orchestrator、Budget Guard、SiteSpec Validator、Asset Processor、Sa
 - `taskId`、owner、input/output schema version、prompt version、rubric version。
 - `modelProfile`、allowed capabilities/tools、timeout、max tokens、max cost。
 - fallback/degrade policy、deterministic post-checks、PII/data-region policy。
-- `currentRoute`、`targetRoute` 只由 ModelPolicyRegistry 解析，Agent 卡不写供应商型号。
+- `currentRoute`、candidate、`promotedRoute` 只由 ModelPolicyRegistry 解析，Agent 卡不写供应商型号。
 
 每次执行记录 run/workspace/site、routePolicy/provider/model/modelSnapshot/fallbackIndex、prompt/schema/rubric、input/output hash、tokens/latency/cost/finishReason/providerRequestId、状态/错误和 artifact ids。
 
@@ -384,7 +416,11 @@ Workflow Orchestrator、Budget Guard、SiteSpec Validator、Asset Processor、Sa
 
 ## 6. SiteSpec、组件与引用合同
 
-### 6.1 SiteSpec v1.1
+### 6.1 SiteSpec 1.0.0 as-built 与 1.1.0 目标
+
+#117 已合并的当前代码事实是 `@global/contracts` 中的 SiteSpec 1.0.0：type-only，共享顶层信封、string-only CopyBundle、基础 AssetRef；没有 DesignBrief、DesignDNA、`componentLibraryVersion`、`rendererVersion`、claim/offering refs、locks 或 RichText。它已经解决生产端/消费端两份手写类型漂移，不能再把 DQ-1 列为待做。
+
+下面是 DI-0/M1-d/e 拟通过 semver minor 演进的 **1.1.0 目标**，不是当前接口：
 
 ```jsonc
 {
@@ -409,7 +445,7 @@ Workflow Orchestrator、Budget Guard、SiteSpec Validator、Asset Processor、Sa
 }
 ```
 
-`familyId` 与 DesignBrief 决定视觉语法；`archetype` 决定业务结构；`rendererVersion` 和 `componentLibraryVersion` 决定可重放兼容性。
+`familyId` 与 DesignBrief 决定视觉语法；`archetype` 决定业务结构；`rendererVersion` 和 `componentLibraryVersion` 决定可重放兼容性。任何字段只有在共享类型、运行时 Zod、生产端、Renderer、fixture 和迁移器同时合并后才算进入 1.1.0。
 
 ### 6.2 v1 组件清单
 
@@ -490,6 +526,9 @@ ReleaseManifest 快照：
 - 原件不公开直链；EXIF/GPS 必剥。
 - 人物不换脸/换装/克隆声音；证书、报告、产品标签、技术参数图和 Logo 不做生成式改造。
 - 客户 Logo、案例、音乐、旁白和参考视频记录授权；AI 产物记录 provider/model/prompt/input/provenance。
+- AI 媒体不采用“一律在页面上显示 AI 标签”的粗暴规则。资产记录 `syntheticClass` 与 `disclosureMode`，由媒体是否像真实人物/产品/工厂/地点、目标市场和 MarketPack 决定。
+- `syntheticClass = illustration | reconstructed | realistic_generic | deepfake_like`；`disclosureMode = none | machine_readable | visible`。普通抽象插画可只保留内部 provenance/机器标记；冒充真实企业事实或构成 deepfake-like 的内容必须可见披露或禁止发布。
+- 对欧盟市场，provider 侧机器可读标记与 deployer 对 deepfake、特定公共利益文本的披露义务分开实现；不得把内部 provenance 错当全部外部义务，也不得把所有普通 AI 图片误判为 deepfake。[EU Article 50 transparency](https://digital-strategy.ec.europa.eu/en/policies/code-practice-ai-generated-content)
 - 上传、抓取、模板注释和代码都进入 DATA 槽；task allowlist 决定工具，模型不得请求任意网络/文件。
 - Research URL 过 SSRF、robots、域策略、MIME、体积和超时门。
 - 询盘个人数据不进入公开 KB、embedding、品牌 Prompt 或分析事件。
@@ -631,17 +670,17 @@ Core Web Vitals 的工程目标采用公开良好阈值：LCP 不高于 2.5 秒�
 
 结论：适合作为底座，不足以解决长期问题。
 
-### 11.3 方案 C：开发期设计智能 + 运行时受控组装
+### 11.3 方案 C：多源干净室设计学习 + 运行时受控组装
 
 优点：
 
 - 兼顾审美、合规、速度和可维护性。
-- Agent 学的是抽象设计语言，不是复制一份站点源码。
+- Agent 可以实际分析 Readdy 等参考，但先输出抽象 DesignObservation；平台 RAG 消费聚合后的 DesignDNA，而不是原始页面、源码和素材。
 - 运行时仍保持 SiteSpec + 封闭组件库，不破坏 D1。
 - 可以用 Golden Set 和截图差异持续回归。
 - Readdy 只是重要参考之一，不成为单点依赖。
 
-结论：**采用方案 C**。
+结论：**采用方案 C**。这不是禁止 Agent 学习 Readdy，而是把“看懂参考”与“复制/训练原始表达”隔离，使平台最后拥有自己的设计语料与组件资产。
 
 ---
 
@@ -649,15 +688,15 @@ Core Web Vitals 的工程目标采用公开良好阈值：LCP 不高于 2.5 秒�
 
 ~~~mermaid
 flowchart TD
-    A["已登记的设计参考"] --> B["开发期设计智能工厂"]
-    B --> C["DesignDNA + TemplateFamily + Blueprint"]
-    C --> D["授权 / 原创性 / A11y / 性能 / 截图门"]
-    D --> E["版本化 DesignCatalog"]
-    E --> F["Demo 确定性选择"]
-    E --> G["M1-e DesignSpec 选择"]
-    F --> H["SiteSpec + Astro"]
-    G --> H
-    H --> I["M1-f 三断点质量闭环"]
+    A["多源参考与许可资产"] --> B["设计研究 Agent"]
+    B --> C["DesignObservation"]
+    C --> D["跨来源聚合与干净室合成"]
+    D --> E["DesignDNA + Family + Blueprint"]
+    E --> F["来源 / 相似度 / A11y / 性能门"]
+    F --> G["版本化 DesignCatalog"]
+    G --> H["Demo / M1-e 受控选择"]
+    H --> I["平台自有组件生成 SiteSpec"]
+    I --> J["M1-f 三断点质量闭环"]
 ~~~
 
 ### 12.1 开发期平面
@@ -667,7 +706,8 @@ flowchart TD
 职责：
 
 - 研究设计参考。
-- 抽象设计语言。
+- 允许 Agent 临时分析页面，但把来源表达先压缩成结构化 DesignObservation。
+- 只把跨来源聚合规则、许可代码和平台原创资产提升为可运行设计语料。
 - 生成或改造内部组件变体。
 - 构建 TemplateFamily。
 - 运行合规、截图、性能和原创性评测。
@@ -682,7 +722,7 @@ flowchart TD
 - 根据企业资料选择已批准的 TemplateFamily 和 Blueprint。
 - 根据素材可用性、文案长度和事实证据做受控组合。
 - 输出 DesignBrief、CopyBundle、SiteSpec 和 Findings。
-- 不抓取 Readdy，不读取原始模板源码，不生成任意前端代码。
+- 不在运行时抓取 Readdy，不读取原始参考页面或模板源码，不生成任意前端代码。
 
 ### 12.3 为什么不能把两者混在一起
 
@@ -706,28 +746,21 @@ Readdy 不是运行时 API，也不是本项目的生产模板仓。它的角色
 
 Readdy 官方支持导出 React、Tailwind、TypeScript 等代码，但“可导出”不等于“可用于训练或开发竞争性系统”。[Readdy Code Editor](https://docs.readdy.ai/features/code-editor) · [Readdy Terms](https://readdy.ai/terms-of-service)
 
-### 13.2 默认保守策略
+### 13.2 三层来源与允许的 Agent 学习方式
 
-所有 Readdy 内容默认标记为 visual_reference_only：
+不再把“分析”和“训练”混成一个开关。来源按允许用途分层：
 
-允许：
+| 层级 | 来源 | Agent 可做 | 不可做 / 前置条件 |
+|---|---|---|---|
+| A 自动学习与复用 | 平台原创、CC0、经核验 MIT/Apache 等许可代码和模板 | 批量分析、代码映射、DesignDNA RAG、按许可证训练/微调、组件改造 | 保留许可证与归属；逐仓核验，不能把目录整体视为同一许可 |
+| B 视觉研究 | Readdy、品牌官网、设计奖项站、商业模板预览 | 少量、临时、开发期视觉分析；输出 DesignObservation；跨来源聚合 | 原始源码、完整截图、文案、素材不进入生产 RAG/训练集；不得生成来源特定克隆 |
+| C 授权转换 | 取得覆盖 AI 建站产品、衍生组件和商业分发的书面授权 | 在授权范围内导出、转换、保存和训练 | 授权证据、期限、地域、撤回和再分发权必须登记 |
 
-- 观察公开预览或自己账号中的合法内容。
-- 提取高层抽象：空间尺度、排版层级、区块节奏、图文比例、视觉焦点、交互模式。
-- 形成不含原始文本、素材、CSS 数值组合和代码片段的 Design Reference Card。
-- 与其他来源交叉综合后生成内部原创 TemplateFamily。
+Readdy 位于 B 层并不意味着“只能人工看”：设计研究 Agent 可以看页面并抽取空间尺度、排版层级、区块节奏、图文比例、视觉焦点、CTA 权重、移动端重排和动效强度。限制对象是原始表达的持久化、源码复用和未经授权的竞争性训练，而不是理解设计规律。
 
-禁止：
+Readdy 官方条款同时出现“用户拥有 Output”和对 designs/templates/Output 的广泛权利主张，并明确限制用 Output 开发竞争性 AI/ML 系统。因此不能靠把训练改名为“借鉴”消除合同风险；产品采用的方式是**绕开高风险数据路径**：分析后只保存平台抽象知识，正式训练使用许可来源和平台自生成语料。[Readdy Terms](https://readdy.ai/terms-of-service)
 
-- 用 Readdy 源码或输出训练、微调模型。
-- 将其源码或输出放入生产 RAG，让运行时逐站检索仿制。
-- 复制组件代码、文案、图片、图标、商标或独特构图。
-- 通过 sourcemap、隐藏端点或非公开接口逆向。
-- 假设“我们不是竞品”以绕过条款。
-
-只有在获得书面许可、清晰许可证或用户自有输入权利后，来源才可升级为 owned_export_authorized，并进入一次性“合规重写”工序。
-
-### 13.3 不要只依赖 Readdy
+### 13.3 多源聚合与平台自有训练语料
 
 设计源应至少包括：
 
@@ -736,6 +769,16 @@ Readdy 官方支持导出 React、Tailwind、TypeScript 等代码，但“可导
 - Astro 官方主题目录中的逐项许可项目，不能把整个目录视为统一许可。[Astro Themes](https://astro.build/themes/)
 - 品牌官方站、行业头部站和设计奖项站的 visual_reference_only 抽象观察。
 - Relume 的“先 sitemap / wireframe / style guide，后页面”产品方法，用作流程参考而非运行时依赖。[Relume](https://www.relume.io/) · [Relume Sitemap](https://www.relume.io/resources/docs/building-a-sitemap-with-ai) · [Relume Style Guide](https://www.relume.io/resources/docs/concept-creation-using-the-relume-style-guide-builder)
+- 明确许可的 UI 基底可包括 shadcn/ui、daisyUI、Flowbite 开源部分；必须保留各自许可证，Pro/EULA 内容单独判定，不能因品牌相同推定同许可。[shadcn/ui MIT](https://github.com/shadcn-ui/ui/blob/main/LICENSE.md) · [daisyUI MIT](https://github.com/saadeghi/daisyui/blob/master/LICENSE) · [Flowbite License](https://flowbite.com/docs/getting-started/license/)
+
+一条外部观察只有同时满足以下条件才可提升为平台 DesignRule：
+
+1. 至少在 5 个独立来源或平台原创实验中成立；单一来源不能独占规则依据。
+2. 去掉品牌、文案、素材和具体数值后仍可描述为通用构图/节奏原则。
+3. 可由平台自有 26 组件和 token 重新实现，不需要运行时读取来源。
+4. 生成站与任一单一来源通过截图、结构和代码相似度门，不是近邻复刻。
+
+平台可训练语料按顺序建立：许可模板/组件种子 → Agent 合成变体 → 独立审美与事实 QA → 用户选择/编辑/发布信号 → 进入 `PlatformTemplateCorpus`。未来若微调模型，优先使用这个可追溯的自有语料，而不是抓取 Readdy 原始输出。
 
 ### 13.4 设计来源清单
 
@@ -744,9 +787,9 @@ Readdy 官方支持导出 React、Tailwind、TypeScript 等代码，但“可导
 ~~~ts
 export type DesignSourceClass =
   | "platform_original"
-  | "open_source_code"
+  | "permissive_licensed"
   | "owned_export_authorized"
-  | "visual_reference_only";
+  | "visual_research_only";
 
 export interface DesignSourceManifest {
   id: string;
@@ -764,6 +807,9 @@ export interface DesignSourceManifest {
     | "code_transformation"
   >;
   prohibitedUses: string[];
+  retentionPolicy: "manifest_only" | "ephemeral_source" | "licensed_archive";
+  trainingPolicy: "platform_corpus" | "license_permits" | "prohibited";
+  sourceContributionGroup?: string;
   externalAssets: Array<{
     kind: "image" | "font" | "icon" | "script" | "copy";
     source: string;
@@ -774,7 +820,29 @@ export interface DesignSourceManifest {
 }
 ~~~
 
-开源许可证用 SPDX 标识；无清晰许可证即不可进入 code_transformation。[SPDX License List](https://spdx.org/licenses/)
+开源许可证用 SPDX 标识；无清晰许可证即不可进入 code_transformation 或训练语料。[SPDX License List](https://spdx.org/licenses/)
+
+### 13.5 DesignObservation 与干净室边界
+
+设计研究 Agent 看得到来源，但 Blueprint Synthesizer 不读取来源页面，只读取跨来源聚合后的观察：
+
+```ts
+export interface DesignObservation {
+  sourceManifestId: string;
+  observedAt: string;
+  heroComposition: "centered" | "split" | "editorial" | "product_stage" | "cinematic";
+  hierarchyScale: { headlineBand: string; bodyMeasureBand: string };
+  sectionRhythm: Array<"dense" | "airy" | "proof" | "product" | "narrative" | "cta">;
+  imageStrategy: { ratioBands: string[]; focalPattern: string; treatment: string };
+  ctaStrategy: { primaryCount: number; placementPattern: string };
+  motionIntensity: "none" | "subtle" | "normal";
+  mobileReflow: string[];
+  reusablePrinciples: string[];
+  prohibitedSourceSpecificTraits: string[];
+}
+```
+
+DesignObservation 不保存原始文案、图片、图标、完整 DOM、代码片段或足以还原单一页面的精确坐标。短期截图若为分析所需，按 `ephemeral_source` 在分析完成后删除；运行时 RAG 只索引获准的 DesignRule、DesignDNA、TemplateFamily 和平台原创示例。
 
 ---
 
@@ -786,10 +854,11 @@ export interface DesignSourceManifest {
 
 | 角色 | 输入 | 输出 | 不允许做的事 |
 |---|---|---|---|
-| Reference Curator | 候选 URL、截图、许可证 | DesignSourceManifest、参考分组 | 未核许可就下载进模板库 |
-| Design Decomposer | 已批准截图/样站 | DesignDNA、Reference Card | 复制原文案、素材、独特代码 |
+| Reference Curator | 候选 URL、截图、许可证 | DesignSourceManifest、来源层级、保留/训练策略 | 未核许可就下载进模板库或训练集 |
+| Design Decomposer | 已登记的许可资产或临时视觉参考 | DesignObservation、Reference Card | 复制原文案、素材、独特代码或保存可还原页面的坐标集 |
+| Pattern Aggregator | 多个 DesignObservation + 平台原创实验 | 跨来源 DesignRule、证据来源数 | 让单一 Readdy 页面决定正式规则 |
 | Component Mapper | DesignDNA + 现有 26 组件 | 映射表、缺口表、变体建议 | 为单一参考无限增组件 |
-| Blueprint Synthesizer | 多来源抽象 + 行业需求 | TemplateFamily、Blueprint | 输出任意运行时代码 |
+| Blueprint Synthesizer | 获准 DesignRule + 行业需求；不可见原始来源页面 | TemplateFamily、Blueprint | 输出任意运行时代码或来源特定克隆 |
 | Compliance Rewriter | 授权源码或内部草稿 | 自托管 Astro 变体 | 保留 CDN、追踪、托管表单 |
 | Visual Evaluator | 三断点截图 + rubric | DesignEvaluation、结构化 Findings | 只给“好看/不好看”的自由文本 |
 | Originality Reviewer | 来源截图 + 生成截图 | 相似性风险、差异说明 | 把像素差当作唯一版权结论 |
@@ -803,15 +872,15 @@ export interface DesignSourceManifest {
 ### 14.2 固定工序
 
 1. 登记来源和权利。
-2. 截图标准化：375、768、1440，统一浏览器、字体和网络。
-3. 提取 DesignDNA。
-4. 映射到现有组件和变体，记录缺口。
-5. 至少综合三个不同来源或平台原创规则，形成 TemplateFamily。
-6. 由 CC 手写或生成后重写为 Astro 封闭组件变体。
+2. 按来源策略获取临时截图或许可代码；视觉研究截图不进入长期训练集。
+3. 在 375、768、1440 下提取 DesignObservation；分析完成后按 retentionPolicy 清理来源副本。
+4. Pattern Aggregator 至少综合 5 个独立来源/原创实验，形成 DesignRule 和 DesignDNA。
+5. 映射到现有组件和变体，记录缺口；Blueprint Synthesizer 只读聚合规则，不读来源页面。
+6. 由平台 Agent 生成并由 CC 重写为 Astro 封闭组件变体；产物进入平台自有语料候选。
 7. 清除外部依赖、品牌标识、第三方文案和素材。
-8. 运行 schema、a11y、性能、截图和原创性评测。
-9. 生成 DesignCatalogSnapshot。
-10. 通过独立 PR 发布；失败的家族不进入运行时。
+8. 运行 schema、a11y、性能、三断点截图、代码/结构/视觉相似度和事实评测。
+9. 生成 DesignCatalogSnapshot 与 PlatformTemplateCorpus 候选记录。
+10. 通过独立 PR 发布；失败的家族不进入运行时或训练语料。
 
 ### 14.3 Design Reference Card
 
@@ -1221,14 +1290,16 @@ assemblyFix 只接受结构化 Findings，输出 JSON Patch 或受限 SiteSpec P
 
 ### 20.1 结论
 
-**M1-c 的纯 Sharp 处理算法不推倒、不加入生成式模型；但 v3.0 只保留 derivedKeys JSON 的结论撤销。**
+**M1-c 的纯 Sharp 处理算法不推倒、不加入生成式模型；但 `derivedKeys` 不再是未来权威。按 00 最新裁决，M1-c 只前置有真实消费者的薄媒体合同。**
 
 原因是图片不是一次性 build 临时文件：M1-e 要固定具体 Variant，删除要查引用，Release 要快照，M3 视频要复用 job/provenance/cost。如果现在把 JSON 当权威，后面一定二次迁移。
 
 最终拆为两个独立可评审 PR：
 
-1. **MF-0 Media Foundation**：additive 表、RLS、状态机、双写适配、删除保护；阻断 M1-c 合并。
+1. **MF-0-thin Media Foundation**：只新增 `AssetVariant`、RLS、幂等 recipe，以及“删除前扫描 active SiteSpec 引用，命中则返回 409”；阻断 M1-c 合并。
 2. **M1-c Deterministic Image**：纯 Sharp、算法/recipe/格式/QA；不接图片模型。
+
+`MediaJob` 和 `AssetUsage` 不是 M1-c 前置。它们分别在生成式/异步媒体任务与持久引用反查出现第一个真实消费者前，以 MF-1 additive migration 落地；不能为了“以后可能用”提前让当前图片 PR承担三张表和跨域状态机。
 
 继续执行已锁定方案：
 
@@ -1241,7 +1312,7 @@ assemblyFix 只接受结构化 Findings，输出 JSON Patch 或受限 SiteSpec P
 - 不接 rembg。
 - 不写生成式图片调用。
 
-### 20.2 MF-0 一等媒体合同
+### 20.2 MF-0-thin 与后续 MF-1 合同
 
 **Asset** 表示逻辑素材或原件：origin、kind/mediaClass、parentAssetId、contentHash、尺寸/时长、person/text/logo/cert flags、moderation、rights/license evidence、AI 标记、provenance、deletedAt。
 
@@ -1251,13 +1322,17 @@ assemblyFix 只接受结构化 Findings，输出 JSON Patch 或受限 SiteSpec P
 - objectKey、contentHash、pipelineVersion、recipeHash、sourceVariantId。
 - status/error/metadata；`unique(assetId,recipeHash)` 保证幂等。
 
-**MediaJob** 表示处理或生成任务：
+以下两类是目标合同，但属于 **MF-1**，不是 M1-c 合并门：
+
+**MediaJob** 表示异步处理或生成任务：
 
 - buildRunId/siteId/assetId、operation、status/attempt/idempotencyKey。
 - modelProfile/provider/model/promptVersion；确定性任务 provider=`sharp`。
 - input/output variant ids、parameters、safety/identity/OCR、cost/providerJobId/errorCode。
 
-**AssetUsage** 表示引用权威：siteVersionId/releaseId、assetId/variantId、page/component/fieldPath/usage、source、locked。删除保护、增量重建、版权审计和 Release 快照都读取它，不临时扫描 SiteSpec JSON 猜关系。
+**AssetUsage** 表示持久引用权威：siteVersionId/releaseId、assetId/variantId、page/component/fieldPath/usage、source、locked。它在 M1-e/M2 出现稳定 Release、增量重建或跨版本版权审计消费者前落地。
+
+MF-0-thin 阶段的删除保护由确定性 `SiteSpecAssetReferenceScanner` 扫描 active draft/published SiteSpec 的 `AssetRef`；命中即返回 409 和稳定的 page/component/fieldPath 列表。扫描器必须单元测试并与 1.0.0 合同同步。MF-1 上线后由同一接口切换到 `AssetUsage` 查询，调用方无感。
 
 ### 20.3 derivedKeys 的兼容角色
 
@@ -1283,7 +1358,7 @@ export interface ImageVariantSet {
 }
 ~~~
 
-写路径：同一事务先写 Variant/Job，再物化 manifest；读路径：新代码只读 Variant，旧代码可读 manifest。完成 Renderer 切换和旧 Release 验证后停止双写，但不立即删列。
+M1-c 写路径：同一事务写 `AssetVariant`，再物化兼容 manifest；不为确定性同步 Sharp 处理强制创建 `MediaJob`。读路径：新代码优先读 Variant，旧代码可读 manifest。完成 Renderer 切换和旧 Release 验证后停止 manifest 双写，但不立即删列。进入生成式/长任务后，MF-1 再要求 Job 与 Variant 的事务边界、补偿和对账。
 
 ### 20.4 类型策略与处理矩阵
 
@@ -1323,19 +1398,20 @@ M1-e 的图片组件统一输出 picture：
 - 用户可以 lock 选定 Variant，重建不得替换。
 - 生成拒绝时自动回原图优化 Variant，不阻断整站。
 
-模型按 §23：产品精确编辑选 GPT Image 2；批量非事实 Hero 目标选 Gemini 3.1 Flash Image；高价值合成选 Gemini 3 Pro Image；Seedream 5.0 Lite 保留 currentRoute。所有目标模型在 capability、成本、OCR、主体保护 Golden Set 通过前不接生产流量。
+模型按 §23：GPT Image 2、Gemini 图像档与现有 Seedream 都是按任务评测的候选或 currentRoute，不因写进设计文档自动成为生产终选。所有候选在 capability、成本、OCR、主体保护样本集通过前不接生产流量。
 
 ### 20.7 M1-c 合并门
 
-- [ ] Asset/Variant/Job/Usage migration、RLS 与 FORCE RLS 通过 A/B 租户测试。
+- [ ] AssetVariant additive migration、RLS 与 FORCE RLS 通过 A/B 租户测试；本 PR 不预建 MediaJob/AssetUsage。
 - [ ] 原件永不覆盖，recipe 相同不产生重复 Variant。
 - [ ] commit/processing CAS、lease、重试、取消和 zombie write 测试通过。
 - [ ] EXIF/GPS 真图复验、方向/色彩/透明通道、AVIF/WebP/fallback 均可解码。
 - [ ] cert/person/logo 不进入生成式分支；本 PR 不包含 provider 调用。
 - [ ] 单图失败隔离，必需 Hero 无 fallback 才阻断。
-- [ ] 被 SiteSpec/Release 引用的 Asset 删除返回 409 和 usages。
+- [ ] 被 active draft/published SiteSpec 引用的 Asset 删除返回 409 和结构化引用；扫描器覆盖 SiteSpec 1.0.0 全部 AssetRef 位置。
 - [ ] MinIO 对象、Variant 行和 checksum 可对账；对象清理不在 DB 事务中执行。
 - [ ] derivedKeys 双写兼容测试和停止双写的迁移条件已写清楚。
+- [ ] MF-1 触发条件已记录：第一个生成式/异步 MediaJob 消费者，或第一个需要跨 Release 持久反查 AssetUsage 的消费者出现前必须合并。
 
 ---
 
@@ -1358,7 +1434,7 @@ M1 只做确定性动效 token：
 - 不阻塞 LCP。
 - 不使用 three.js / GSAP 沉浸叙事作为首批组件。
 
-M1 不生成视频，但 MF-0 的 Asset/Variant/MediaJob/AssetUsage 和 §6 的 videoRef 必须能表达 video、audio、poster、caption。这样 M3 只新增 provider adapter 和 workflow，不重做数据库、成本账和 Release。
+M1 不生成视频。SiteSpec/AssetRef 与 §6 的目标 `videoRef` 应预留可演进的 kind，但 `MediaJob/AssetUsage` 等到 M3/MF-1 有真实消费者前落地。MF-1 必须先于任何视频 provider adapter 合并，使 M3 不必把 provider 调用、成本账和 Release 引用塞回业务 JSON。
 
 ### 21.2 VideoBrief 和 Shot 合同
 
@@ -1385,7 +1461,7 @@ VideoBrief 必须版本化并继承 TemplateFamily.motionPolicy，至少包含�
 5. 只重做失败 Shot；通过后转码 H.264/可选 AV1、生成 poster、音轨和字幕 Variant。
 6. 写 Usage、成本和 Release 引用；失败自动退静态图 + 确定性动效。
 
-模型决策：Seedance 2.0 是 production primary；Veo 3.1 仅 shadow/premium，因为当前为 Preview；Sora 2 不接新功能，因为官方目录已标 deprecated。产品/工厂优先 image-to-video，减少主体漂移。
+候选决策：Seedance 2.0 Ark 是现有优先接通路径和 `video.primary` 首选 evaluatedCandidate；只有 M3 capability/主体/时序/成本门通过后才写为 promotedRoute。Veo 3.1 仅 shadow/premium 候选，因为当前为 Preview；Sora 2 不接新功能，因为官方目录已标 deprecated。产品/工厂优先 image-to-video，减少主体漂移。
 
 已知约束：
 
@@ -1403,7 +1479,7 @@ VideoBrief 必须版本化并继承 TemplateFamily.motionPolicy，至少包含�
 
 ### 21.5 旁白、音乐和字幕
 
-- M3 旁白 production target 为 GPT-4o mini TTS；不做未经授权的声音克隆。
+- M3 旁白不预先锁死单一型号；GPT-4o mini TTS 因官方模型目录已出现弃用信号，只保留迁移观察位。MODEL-1 应比较仍受支持的 OpenAI TTS、Gemini TTS、现有 provider 与人工授权旁白，并把 provider 生命周期作为硬门；不做未经授权的声音克隆。
 - 旁白文本只消费 approved ClaimSnapshot；数字、型号和品牌词生成后必须回听/转写比对。
 - 字幕与质检主选 GPT-4o Transcribe，批量低风险可回退 GPT-4o mini Transcribe；输出 WebVTT/SRT Variant。
 - Gemini 3.1 Flash TTS Preview 只 shadow 表达控制，不是唯一生产依赖。
@@ -1450,43 +1526,45 @@ VideoBrief 必须版本化并继承 TemplateFamily.motionPolicy，至少包含�
 
 ## 23. 模型重选、路由治理与 Agent 绑定
 
-### 23.1 先纠正 v3.0 的错误
+> **2026-07-18 supersession note**：本文是 dated proposal；本节以下的候选池、价格优先原则、通道状态和“未终选”措辞只保留历史 provenance，不再拥有现役或目标路由权威。active route 只认 `task-routes.ts`；已批准的质量优先 target portfolio 只认 ADR-020、[02 §6](../../site-builder/02-architecture.md#6-模型路由currentroute-与-adr-020-目标组合分层) 与 [10 §0A](../../site-builder/10-model-selection-study.md#0a-2026-07-17-已批准方案-1质量优先目标组合adr-020)。2026-07-18 只有 BrandProfile 经同形 6×2 评测成为代码级 promotedRoute=Terra/Responses→Sonnet/Messages，其他 task 当时仍是原 currentRoute。**2026-08-12 Copy 已另行完成质量、promotion 与 source-level route adoption（#398）；active route 为 Sonnet/Messages/`medium`/no-fallback，DeepSeek Pro→GLM/`low` 只作 rollback，且仍不代表部署。**BGE-M3 模型/1024 维/`embed_version` 不变；#140 合并后，Ubuntu 开发环境应用已通过私有别名 + 专用模型受限令牌经 new-api 调用，并完成真实客户端 1024 维验证，但不代表生产部署。三个 Gemini 图片/Omni 型号当前不可调用，不能写成 as-built。其余 ADR-020 组合仍逐 task 受 ADR-016 的 capability probe、Golden Set、失败门与回滚门约束；真实外部流量/高风险部署前再进入 shadow/canary。
 
-v3.0 把 02/10 在 2026-07-14 真机跑通的型号继续称为“终选”，这是错误的保守继承。正确关系是：
+### 23.1 四种状态，不再把文档候选写成“终选”
 
-- **currentRoute**：今天已经接通、在仓库里有实测参数的路由；保证现在能继续开发。
-- **targetRoute**：本文基于最新官方能力和建站 task shape 明确选定的目标；接通和评测后逐 task 晋级。
-- **shadowRoute**：只记录结果，不影响用户；用于盲测、灾备和供应商比较。
-- **deterministicFallback**：模型不可用时仍可产生事实安全结果的代码路径。
+v3.0/v3.1 的问题不是列了新模型，而是把“官方看起来合适”直接命名为 `targetRoute`。模型选择必须区分：
 
-因此，“目标已经选定”与“今天不立刻全量切换”并不矛盾。选择是产品/架构决策，切换是需要内部证据的运维动作。
+- **currentRoute**：当前代码和真实 endpoint 已接通的 as-built 路由。
+- **evaluatedCandidate**：已用本项目 task shape 跑过能力、质量、成本和延迟评测，但尚未成为默认。
+- **targetCandidate**：根据官方能力值得接入测试的候选；未接通、未评测时不得称“目标终选”。
+- **promotedRoute**：通过硬门、获批准并写入 ModelRegistry 的默认生产路由。
+- **shadow/canary**：流量模式，不是真值状态；可作用于 evaluatedCandidate。
+- **deterministicFallback**：模型不可用时仍能产生事实安全结果的代码路径。
 
-仓库基线中的 7 个 task 当前确实解析到 DeepSeek V4 Pro/Flash、GLM-5.2、MiniMax M3 和 Doubao fallback；Seedream 5.0 Lite/Seedance 2.0 走 Ark 能力。02/10 记录 Google 通道曾遇到 quota 429、OpenAI/Anthropic 尚未接通，这些只是 2026-07-14 的通道状态；MODEL-1 必须重新真探，不能因为文档写过失败就永久放弃，也不能因为官方文档可用就假设本租户通道已可用。
+当前代码的文案主路由是 DeepSeek V4 Pro，结构组装主路由是 GLM-5.2；10 号研究中“GLM-5.2 更适合部分主路径”的结论是实验建议，不等于代码事实。两者必须分别记录，不能互相改写。MODEL-0 先把 as-built 完整登记；MODEL-1 再真探候选。
 
-### 23.2 最终能力档与模型选择
+### 23.2 能力档、当前路由与候选池
 
-下表是本文给出的明确目标，不是未决候选列表：
+下表是 v3.2 的评测队列，不是采购承诺或永久终选：
 
-| ModelProfile | 任务 | currentRoute（先保留） | targetRoute（选定） | shadow / escalation | 选择理由 |
+| ModelProfile | 任务 | currentRoute（代码事实） | evaluated / target candidates | 晋级前提 |
 |---|---|---|---|---|---|
-| deterministic | 编排、Demo、Schema/SEO/安全硬门 | 代码 | 代码 | 无 | 可复算规则不用模型 |
-| structured.default | brand_profile、DesignBrief、SiteSpec assembly/fix | Brand=DeepSeek V4 Pro；Design=MiniMax M3；Assembly=GLM-5.2 | **GPT-5.6 Terra** | Claude Sonnet 5；高难才 GPT-5.6 Sol | 平衡推理、长上下文、图片输入与 Structured Outputs，适合作为主结构模型 |
-| reasoning.high | 两次修复失败后的复杂组装、迁移复盘 | GLM-5.2 / DeepSeek V4 Pro | **GPT-5.6 Sol** | Claude Sonnet 5 | 只做升级位，不能成为所有请求默认，避免成本和尾延迟失控 |
-| copy.premium | 英文/德文首页、品牌叙事、高价值产品页 | DeepSeek V4 Pro | **Claude Sonnet 5** | GPT-5.6 Terra | 选择其做高质量长文案主力；这是工程判断，仍必须过事实、glossary 和母语盲评 |
-| text.bulk | 批量本地化、标签、低风险改写 | DeepSeek V4 Flash / Doubao Lite | **Gemini 3.1 Flash-Lite** | GPT-5.6 Luna | 稳定、高吞吐、多语言/多模态；适合本地化，不负责事实批准 |
-| multimodal.review | 三断点截图审美、图片/视频 QA | MiniMax M3 仅在 endpoint capability probe 通过时 | **Gemini 3.5 Flash** | GPT-5.6 Terra | GA、长上下文、图像/视频/音频输入和结构化输出；适合批量视觉评审 |
-| text.summary | QA/SEO finding 归并和解释 | DeepSeek V4 Flash | **GPT-5.6 Luna** | Gemini 3.1 Flash-Lite | 只做 finding 摘要；QA/SEO 硬门仍由代码执行 |
-| image.precise_edit | 产品主体敏感的 mask 外局部编辑 | M1-c 无生成路由 | **GPT Image 2** | 原图优化 Variant | 官方定位为高质量生成/编辑；仍必须过 OCR、主体、几何和 Logo 硬门 |
-| image.bulk.creative | 非事实 Hero 背景、抽象场景、高吞吐视觉 | Seedream 5.0 Lite | **Gemini 3.1 Flash Image** | Seedream 5.0 Lite | 稳定、低延迟、覆盖多比例，适合批量创意；不得伪造工厂/客户/证书 |
-| image.premium.design | 少量高价值合成、海报式文字/产品 mockup | Seedream 5.0 Lite | **Gemini 3 Pro Image** | GPT Image 2 | 专业图像和文字渲染；不作为身份敏感产品编辑默认 |
-| video.primary | 5–10 秒产品/工厂参考镜头 | Seedance 2.0 Ark | **Seedance 2.0 官方 Ark API** | 静态图 + motion token | 已有 Ark 路径、官方异步 API、符合当前建设节奏 |
-| video.premium | 少量复杂镜头、同步音频实验 | 无 | Seedance 2.0 仍为生产；**Veo 3.1 只 shadow/premium** | 静态降级 | Veo 当前是 Preview，不能成为无 fallback 的唯一生产依赖 |
-| speech.production | M3 旁白 | 无 | **GPT-4o mini TTS** | 人工上传授权旁白 | 稳定文字到音频；不做声音克隆，品牌词必须回听 |
-| transcription | 字幕与旁白质检 | 无 | **GPT-4o Transcribe** | GPT-4o mini Transcribe | 高质量转写主路由；批量低风险可用 mini |
-| moderation.media | 用户/生成文本与图片内容安全 | 现有规则/provider safety | **omni-moderation-latest + 本地规则** | provider safety | 专用文本+图片安全信号；不能替代权利、事实和行业政策门 |
-| embedding.private | 企业 KB 多语言检索 | BGE-M3 self-hosted | **BGE-M3 self-hosted** | 版本化重嵌 | 数据边界和现有向量空间稳定，当前没有换型收益 |
+| deterministic | 编排、Demo、Schema/SEO/安全硬门 | 代码 | 代码 | 可复算规则不用模型 |
+| structured.default | BrandProfile、DesignBrief、SiteSpec assembly/fix | Brand=DeepSeek V4 Pro；Design=MiniMax M3；Assembly=GLM-5.2 | GPT-5.6 Terra、Claude Sonnet 5、GLM-5.2 | schema、事实、稳定性、accepted cost 综合最优 |
+| reasoning.high | 两次修复失败后的复杂组装 | GLM-5.2 / DeepSeek V4 Pro | GPT-5.6 Sol、Claude Sonnet 5 | 只作为升级位；需证明增益覆盖额外成本/尾延迟 |
+| copy.premium | 英文/德文首页与高价值产品页 | DeepSeek V4 Pro | Claude Sonnet 5、GPT-5.6 Terra、GLM-5.2 | 事实零违规、术语正确、目标市场偏好胜出 |
+| text.bulk | 批量本地化、标签、低风险改写 | DeepSeek V4 Flash / Doubao Lite | Gemini 3.1 Flash-Lite、GPT-5.6 Luna | 选择满足质量门的最低 accepted-artifact 成本 |
+| multimodal.review | 截图审美与图片/视频 QA | 现路由须重新验证视觉输入 | Gemini 3.5 Flash、GPT-5.6 Terra及可用国产多模态档 | 图像/视频 capability 真探、漏检率、成本/延迟 |
+| text.summary | finding 归并和解释 | DeepSeek V4 Flash | GPT-5.6 Luna、Gemini 3.1 Flash-Lite | 只摘要；硬门仍由代码执行 |
+| image.precise_edit | 产品主体敏感的 mask 外编辑 | M1-c 无生成路由 | GPT Image 2、其他支持 mask/edit 的可用档 | OCR、几何、Logo/标签、主体身份零破坏 |
+| image.bulk.creative | 非事实 Hero 背景与抽象场景 | Seedream 5.0 Lite | Gemini 3.1 Flash Image、Seedream | 权利/事实门后，以合格图单位成本晋级 |
+| image.premium.design | 少量高价值合成 | Seedream 5.0 Lite | Gemini 3 Pro Image、GPT Image 2 | 只在高价值页面证明增益后使用 |
+| video.primary | 5–10 秒参考镜头 | Seedance 2.0 Ark 能力路径 | Seedance 2.0 官方 Ark API | 先完成 provider 真探、主体/时序 QA、成本上限 |
+| video.premium | 少量复杂镜头 | 无 | Veo 3.1 preview、其他受支持候选 | Preview 不能成为唯一依赖；静态降级必须成立 |
+| speech.production | M3 旁白 | 无 | 仍受支持的 OpenAI/Google/provider TTS + 人工授权旁白 | 生命周期、语言、品牌词回听、授权与成本 |
+| transcription | 字幕与旁白质检 | 无 | GPT-4o Transcribe/mini 或当时受支持等价档 | 真探后选；转写须与品牌词/数字比对 |
+| moderation.media | 文本与图片内容安全 | 现有规则/provider safety | omni-moderation-latest + 本地规则或等价档 | 不替代权利、事实和行业政策门 |
+| embedding.private | 企业 KB 多语言检索 | BGE-M3 self-hosted | BGE-M3 self-hosted | 无明确召回收益不换向量空间 |
 
-官方能力依据：OpenAI 当前把 Sol/Terra/Luna 分别定位为旗舰、平衡和高吞吐档，GPT Image 2 支持生成与编辑；Google 的 Gemini 3.5 Flash 为 GA 多模态结构化模型，Gemini 3.1 Flash Image 与 Gemini 3 Pro Image 覆盖批量和专业图像；Seedance 2.0 提供官方视频 API；Claude Sonnet 5、GLM-5.2、DeepSeek V4 继续纳入实测与灾备。具体链接见 §35。
+官方目录只用于生成候选池与生命周期信号，不代替内部证据。具体链接见 §35；任何版本在开工当天必须重新核对 GA/Preview/Deprecated、区域、价格和租户可用性。
 
 ### 23.3 明确不选或不直接上线的模型
 
@@ -1495,12 +1573,13 @@ v3.0 把 02/10 在 2026-07-14 真机跑通的型号继续称为“终选”，�
 - **Veo 3.1 Preview**：只 premium/shadow，不替代 Seedance 生产主路由。
 - **Sora 2 / Sora 2 Pro**：OpenAI 当前目录标记 deprecated，不接新生产功能。
 - **Gemini 3.1 Flash TTS Preview**：保留表达力实验，不作为唯一旁白路由。
+- **GPT-4o mini TTS**：官方模型目录出现弃用信号时不得新锁定为 production target；先核对迁移窗口和替代型号。
 - **`deepseek-chat` / `deepseek-reasoner` 旧别名**：迁移为显式 DeepSeek V4 型号，避免官方弃用窗口造成隐式漂移。
 - **任何“榜单第一”模型**：没有 task-shaped Golden Set、结构化能力探针、数据区域和成本证据，不进入 canary。
 
 ### 23.4 Agent 只绑定 profile，不绑定型号
 
-新增：
+新增稳定的 ModelProfile 类型；业务 Agent 只引用 profile：
 
 ```ts
 export type ModelProfile =
@@ -1524,10 +1603,10 @@ export type ModelProfile =
 建议文件：
 
 - `apps/api/src/site-builder/agents/model-profiles.ts`：profile 和 capability 类型。
-- `model-policy.registry.ts`：current/target/shadow、健康度、区域、价格和晋级状态。
+- `model-policy.registry.ts`：current/evaluatedCandidate/targetCandidate/promoted、流量模式、健康度、区域、价格和生命周期。
 - `model-capabilities.ts`：structured、vision、video、audio、edit、async-job 等静态声明。
 - `model-capability-probe.ts`：在真实 endpoint 验证输入/输出、JSON、finish_reason 和超时。
-- `model-promotion.service.ts`：shadow/canary/rollback 状态机。
+- `model-promotion.service.ts`：后期真实流量阶段的 shadow/canary/rollback 状态机；MODEL-0 不预建完整服务。
 - `media-gateway/`：图片、视频、语音异步任务；不能散落 provider fetch。
 
 `task-routes.ts` 从 `task → model string` 改为 `task → profile + task budget`。保留现有 `SITE_BUILDER_MODEL_*` 作为紧急 model override，再增加 `SITE_BUILDER_PROFILE_*`；registry 解析后记录 policyVersion 和 model snapshot。
@@ -1538,16 +1617,29 @@ M1-f 增加 `site_builder.aesthetic_review`；M1-d 可增加 `site_builder.local
 
 审美评审与生成必须隔离：不同 prompt/rubric，最好不同 provider；评审只看冻结截图、DesignBrief、事实摘要和 deterministic findings，输出 DesignEvaluation。多模态能力探针失败时审美维弃权，确定性 QA 继续且 Release 标记 `aesthetic_review_unavailable`。
 
-### 23.6 晋级、回退和下线
+### 23.6 分阶段晋级、回退和下线
 
-1. MODEL-0 落 profile/registry，行为保持 currentRoute。
-2. MODEL-1 接通官方通道并跑 capability probe；新模型先 100% shadow。
-3. 每 task 至少 30 样本 × 3 次重复，固定 prompt/schema/rubric，盲评。
-4. 硬门全过且质量显著胜出，或质量非劣且 accepted-artifact 成本至少下降 10%，才进入 5% canary。
-5. 5%→25%→100% 每档至少覆盖 200 个有效 run 或 7 天；任一硬门、P95、provider error、cost regression 触发自动回 currentRoute。
-6. Preview 型号不得是无 fallback 的唯一依赖；deprecated/preview 状态每日同步但人工批准后才改生产 registry。
+**MODEL-0（现在做）**
 
-晋级硬门：事实/引用违规为 0；结构化输出经一次 repair 后 100% 合法；关键 QA 漏检小于 2%；产品身份破坏为 0；P95 不超过 task 预算；accepted artifact 单位成本可核对。
+1. 将 7 个现有 task 的真实 primary/fallback 登记为 `currentRoute`，保持运行行为不变。
+2. 每个 profile 固定 task budget、数据区域、最大单次成本、capability 与 deterministic fallback。
+3. 记录 02/10 的历史实验为 evidence，不把建议模型自动提升为 current/promoted。
+
+**MODEL-1（候选接通时做）**
+
+1. 对真实 endpoint 跑 capability probe；失败即停，不把官方规格当租户可用事实。
+2. 每个 task 先用 6–12 个代表样本、固定 prompt/schema/rubric 做 2 次重复；先判 schema/事实/身份/延迟/成本，再做偏好比较。
+3. 通过者成为 `evaluatedCandidate`；未通过者保留报告，不进入用户路径。
+4. 选择“满足所有硬门的最低 accepted-artifact 成本”为默认晋级原则；只有高价值页面证明可见质量增益时才用 premium。
+
+**MODEL-2（有真实流量或高风险生产切换前做）**
+
+1. 扩展到至少 30 样本 × 3 次并做 100% shadow。
+2. 经批准进入 5%→25%→100% canary；每档的样本/时间门由当时流量和风险写入 ADR，不在本稿假装已有统计基础。
+3. 任一事实/身份硬失败、P95、provider error 或 accepted-cost regression 触发自动回 `promotedRoute`。
+4. Preview 型号不得是无 fallback 的唯一依赖；Deprecated 型号必须在截止日前迁移。生命周期监控可自动告警，生产 registry 变更必须审批和审计。
+
+所有阶段硬门：事实/引用违规为 0；结构化输出经一次 repair 后合法；关键 QA 漏检不超过阶段门；产品身份破坏为 0；P95 不超过 task 预算；accepted-artifact 单位成本可核对。启动集只用于筛掉明显不合格候选，不能宣称统计显著或永久终选。
 
 ### 23.7 路由工程门和可观测性
 
@@ -1564,10 +1656,11 @@ M1-f 增加 `site_builder.aesthetic_review`；M1-d 可增加 `site_builder.local
 
 ### 24.1 结论
 
-M0、M1-a、M1-b 的架构主干可以保留，但 main 上存在真实问题。它们分为两类：
+M0、M1-a、M1-b 的架构主干可以保留，但 main 上存在真实问题。它们分为三类：
 
-- **阻塞后续的问题**：会污染 M1-c 的资产、覆盖当前预览、泄漏联系信息、生成虚构事实或令 M1-d 基于不可靠 FactSheet 写文案；必须先修。
-- **生产化欠账**：单机测试可过，但多 worker、重试、并发或故障场景不成立；必须在 M1-d/e 付费扇出和正式发布前修。
+- **正确性/隐私不变量**：可能丢用户数据、泄漏联系信息、制造事实、破坏幂等或跨系统一致性；一经确认就修，不以流量为借口延后。
+- **消费者前置**：不必阻断无关算法开发，但必须早于第一个真实消费者；例如 R4 Evidence 早于 M1-d，原子 Release 早于 M1-e 可见预览/公开发布。
+- **规模化优化**：多 worker 自动预算、完整 canary、30×3 统计门等，可从最小持久账/人工批准起步，再随真实流量扩展。
 
 因此，本文不使用“返工 / 不返工”二分法，而使用“保留主干 + 定点修复 + 明确前置门”。
 
@@ -1581,21 +1674,21 @@ M0、M1-a、M1-b 的架构主干可以保留，但 main 上存在真实问题。
 | R0-4 | M0/M1-b | intakeToMarkdown + digestSources | businessEmail 被写入 intake KB，之后进入 brandProfile 的 kbDigest；与 contact 不进品牌 Prompt 的约束冲突 | 不必要的联系信息出域 | 立即并清理存量 |
 | R0-5 | M0 | polishCopy | 8 秒 Promise.race 没有 AbortSignal；超时后底层请求继续烧钱，且 5–6 秒构建叠加后可超过 Demo 10 秒 P95 | 成本泄漏、延迟违约 | 立即 |
 | R0-6 | M0 | cleanupFailedDemo | API 已返回 201 后，异步 Demo 终态失败会删除 Site 和全部 intake；用户回到系统只看到站点消失 | 已接受用户数据被静默丢弃，无法原地重试 | 立即 |
-| R1-1 | M0/M1-a | site-builder.activities.ts | Demo 与 refurbish 都直接构建到 previewRoot/site.slug；refurbish 在 finalize 前已覆盖当前可见目录 | 失败或取消的构建可破坏当前预览，activeVersionId 形同虚设 | M1-c 前 |
-| R1-2 | M0/M1-a | site-builder.activities.ts | 临时 SiteSpec 只在成功后删除；Astro 子进程继承整个 process.env | 租户内容残留临时盘；构建进程获得无关密钥 | M1-c 前 |
-| R1-3 | M1-a | version-alloc.ts | max(version)+1 没有 advisory lock 或原子 counter；注释声称“天然避开并发”不成立 | 并发或活动重试仍可 P2002 | M1-c 前 |
-| R1-4 | M0 Renderer | Section.astro | 未知组件静默返回 null | 契约漂移被掩盖，页面悄悄缺块 | DQ-1 前，最好随 R1 |
+| R1-1 | M0/M1-a | site-builder.activities.ts | Demo 与 refurbish 都直接构建到 previewRoot/site.slug；refurbish 在 finalize 前已覆盖当前可见目录 | 失败或取消的构建可破坏当前预览，activeVersionId 形同虚设 | M1-e 可见预览前；可与 M1-c 算法并行 |
+| R1-2 | M0/M1-a | site-builder.activities.ts | 临时 SiteSpec 只在成功后删除；Astro 子进程继承整个 process.env | 租户内容残留临时盘；构建进程获得无关密钥 | 立即修；不必耦合 M1-c 算法 |
+| R1-3 | M1-a | version-alloc.ts | max(version)+1 没有 advisory lock 或原子 counter；注释声称“天然避开并发”不成立 | 并发或活动重试仍可 P2002 | M1-e/并行构建前 |
+| R1-4 | M0 Renderer | Section.astro | 未知组件静默返回 null | 契约漂移被掩盖，页面悄悄缺块 | DQ-1 已合并；随下一 Renderer PR 修 |
 | R2-1 | M0 Asset | assets.service.ts commit | 同一 asset 没有 pending_upload → committing 的 CAS；重复 commit 可并发执行 | 重复复制、删除和状态竞争 | M1-c 前 |
 | R2-2 | M0 Asset | assets.service.ts commit | 两个相同内容资产可同时通过 duplicate 查询；一个 DB 更新 P2002 时 staging 已删除 | 行可能仍指向已不存在的 staging 对象 | M1-c 前 |
 | R2-3 | M0 Asset | assets.service.ts remove | 在数据库事务内部删除对象；对象删除成功但事务提交失败时，DB 行仍在而对象已没 | 跨系统不一致、已发布图失效 | M1-c 前 |
 | R2-4 | M0/M1-a KB | kb.service.ts processQueued | queued → processing 后无 lease；worker 崩溃会永久卡 processing | 文档永远不再处理 | M1-c 前 |
 | R2-5 | M0/M1-a KB | processQueued | 单文档异常被吞并直接标 failed，Temporal 活动仍成功；所谓“持久重试”对瞬时故障不成立 | MinIO、Docling、embedding 短暂故障变永久失败 | M1-c 前 |
 | R2-6 | M0/M1-a KB | ingestText + KbDocument | assetId 无唯一约束；重试可为同一资产生成重复文档和向量 | 检索重复、删除和成本失真 | M1-c 前 |
-| R2-7 | M0 | profile patch | 只校验五个顶层组名，不校验组内 schema、数量、URL 和总大小；并发 read-merge-write 可丢另一组更新 | 大 JSON、脏数据、提示注入面、向导丢数据 | M1-c 前或同批 |
-| R3-1 | M1-a | builds.controller.ts | page / section 的 targetId 被强制 UUID，但当前 SiteSpec pageId 和 block id 是字符串，且没有对应 UUID 表 | 局部重建 API 实际不可用 | M1-d 前 |
-| R3-2 | M1-a | CreateBuildDto | options 只有 IsObject，没有 stylePreset、pages、locales 的嵌套白名单和数量限制 | 无效 scope 进入工作流和日志 | M1-d 前 |
-| R3-3 | M1-a | BuildsService | Idempotency-Key 无长度/格式约束，存于 JSON；失败重试也计入当日配额 | 存储滥用、故障时配额被耗尽 | M1-d 前 |
-| R3-4 | M1-a | temporal-refurbish-launcher.ts | SiteBuildRun.temporalRunId 从未写入；AlreadyStarted / ACK 模糊没有按同 workflowId 当成功处理 | 无法精确追踪，启动结果不确定时误标 failed | M1-d 前 |
+| R2-7 | M0 | profile patch | 只校验五个顶层组名，不校验组内 schema、数量、URL 和总大小；并发 read-merge-write 可丢另一组更新 | 大 JSON、脏数据、提示注入面、向导丢数据 | 公开 intake 前；可与 M1-c 并行 |
+| R3-1 ✅ B1 | M1-a | builds.controller.ts | targetId 已改有界 SiteSpec 字符串；page/section 真消费前明确 422 unavailable | 不再以 UUID 假约束或静默整站重建 | B1 已完成；真实局部构建归 B2 |
+| R3-2 ✅ B1 | M1-a | CreateBuildDto | 严格嵌套 DTO、preset 目录、pages/locales 上限与规范化已落；未实现选项 422 | 无效/未实现选项不进工作流 | B1 已完成；真实消费归 B2 |
+| R3-3 ✅ B1 | M1-a | BuildsService | 安全 key + requestHash 幂等账本；同 key 异请求 409，旧 JSON key fail-closed | ACK-loss 不重建 run、不误耗配额 | B1 已完成 |
+| R3-4 ✅ B1 | M1-a | temporal-refurbish-launcher.ts | 持久 workflowId+firstExecutionRunId；REJECT_DUPLICATE/USE_EXISTING + describe 恢复 | 启动结果不确定时收敛同一执行链 | B1 已完成 |
 | R3-5 | M1-a | build run steps | 只有 begin/finalize 完整写 steps，中间进度不落库 | 前端轮询看不到真实进度；故障定位困难 | 随每阶段接线补 |
 | R4-1 | M1-b | enforceEvidenceGate | 普通事实没有 quote 也可通过；quote 只检查“存在于来源”，不检查数字、实体或 claim 是否被支持 | 可用真实 URL / 无关引文给虚构事实洗白 | M1-d 前 |
 | R4-2 | M1-b | brand-research.ts | 搜索结果只取 snippet，却作为 web_research evidence 交给 FactSheet | 搜索摘要可能错配、截断或过时，不应直接发布 | M1-d 前 |
@@ -1659,7 +1752,7 @@ Asset commit 状态：
 - P2002 duplicate 被转为明确 duplicate 状态，不留下指向已删 staging 的行。
 - staging 删除放在 canonical 状态提交之后，失败交给清扫器。
 - 删除采用 DB tombstone / outbox：先提交“删除请求与引用解除”，再删除对象；对象失败可重试，不在事务里做 S3 IO。
-- M1-e 前加入 active SiteSpec 引用检查；已被活动版本引用的 asset 默认 409，替换流程先改 spec 再删。
+- MF-0-thin 加入 active draft/published SiteSpec 引用扫描；已引用 asset 默认 409，替换流程先改 spec 再删。MF-1 后切换到 AssetUsage，不改变 API。
 
 KB 要求：
 
@@ -1670,12 +1763,9 @@ KB 要求：
 
 ### 24.6 R3：M1-a 修复
 
-- targetId 改为有界标识符，和 SiteSpec pageId / block id 契约一致；不要假装它是数据库 UUID。
-- BuildOptions 使用明确 DTO / schema：stylePreset 必须命中目录；pages 是已存在 pageId；locales 是去重 BCP-47 列表并有上限。
-- Idempotency-Key 限长、限字符；后续可提升为显式列和唯一索引，避免 JSON path 查询。
-- launcher 将 Temporal firstExecutionRunId / workflowId 回写 SiteBuildRun；WorkflowExecutionAlreadyStarted 对同 buildRunId 视为幂等成功。
-- cancel 保持“DB 先封住发布 + Temporal best-effort cancel”，同时清本 run staging；finalize 的状态守卫继续保留。
-- 每个 activity 完成后增量更新 phase、progress、step、cost，而不是只在终点写一整块。
+- **R3-A 已于 2026-07-17 完成**：`SiteBuildRun` 复合租户 provenance FK、合法状态 CHECK、每站 active 部分唯一索引与 nullable workflow identity 已落；迁移对脏历史 fail-closed。Ubuntu 仅作开发验证，不代表生产部署。
+- **R3-B1 已于 2026-07-17 当前交付分支完成**：有界 targetId、严格 BuildOptions、共享 preset 目录、IdempotencyKey requestHash 账本、Temporal workflowId/firstExecutionRunId ACK 与恢复均已落地；page/section/pages/non-en 在真实消费前 422 fail-closed。取消等待 Temporal 执行链关闭与补偿完成后才释放 active 单飞门，未确认/未关闭时保持 active。真 PostgreSQL/app_user/FORCE RLS + 真 Temporal 已在 Ubuntu 开发环境验证，不代表生产部署。
+- **R3-B2 尚待完成**：真实 page/section/pages/locales 消费；每个 Activity 后单调持久 phase/progress/step，重试不得倒退，取消/补偿须终态化未完成 step。`costSummary` 由 R4-B-min 提供真实聚合，B2 不造假。
 
 ### 24.7 R4：M1-b 修复
 
@@ -1715,7 +1805,7 @@ BrandProfile 新增：
 
 预算：
 
-- M1-c 可以继续不消费模型预算，但 M1-d 之前必须把 site build 预算从进程内 Map 迁到 DB 或 Redis 原子 reserve / settle。
+- M1-c 可以继续不消费模型预算。M1-d 首个付费 fan-out 前至少要有 DB 持久 `reserve/settle` 与人工停用开关；Redis/多 worker 配额优化可随部署拓扑补，但进程内 Map 不能被描述为生产真值。
 - SiteBuildRun.costSummary 是持久聚合真值，包含成功调用、失败调用、schema repair、timeout、fallback 和工具成本。
 - 进程内 BudgetLedger 只可保留为单元测试实现或本地单 worker 适配器，不能被描述为生产预算门。
 
@@ -1723,15 +1813,15 @@ BrandProfile 新增：
 
 | 阶段 | 判断 | 处理 |
 |---|---|---|
-| M0 | 主干保留，存在阻塞缺陷 | 做 R0、R1、R2 定点补丁 |
+| M0 | 主干保留，存在正确性缺陷 | R0 立即；R2 资产/KB 前置 M1-c；R1 按安全与首个可见预览拆分并行修 |
 | M1-a | 工作流框架保留，生产语义需补强 | 做 R3；产物原子性随 R1 |
 | M1-b | Agent 形状保留，证据与成本真值需补强 | 做 R4，必须早于 M1-d |
-| M1-c | 处理算法成立，v3.0 的 JSON-only 合同不成立 | 依赖 R1/R2/MF-0 后继续纯 Sharp；生成式仍不进入本 PR |
+| M1-c | 处理算法成立，JSON-only 权威不成立 | 依赖 R0、R2 资产/KB与 MF-0-thin；R1 原子 Release 不耦合算法但须在 M1-e 预览前完成 |
 | M1-d | 小改 + 新前置门 | 只能消费 R4 通过的 FactSheet 和 DesignBrief content budgets |
 | M1-e | 设计主改 | DesignCatalog、6 Family、26 组件、受控组装 |
 | M1-f | 质量主改 | 三断点、确定性 lint、审美、通用感、最多三轮 |
-| 模型路由 | 当前路由可用，但永久终选无效 | MODEL-0 保持行为；MODEL-1 shadow；MODEL-2 逐 task canary |
-| M1-g | 发布门 | 30+ 系统 Golden、12 视觉子集、盲测、模型与 catalog 回归 |
+| 模型路由 | currentRoute 是事实，文档候选不是终选 | MODEL-0 保持行为；MODEL-1 小样本筛选；MODEL-2 在真实流量/高风险切换前 shadow/canary |
+| M1-g | 阶段质量门 | 6 启动样本扩至 12 视觉子集；30+ 系统集按成熟度建设，不伪装已完成 |
 
 结论：**旧阶段有问题就改；保留的是经过验证的主干，不是缺陷本身。**
 
@@ -1741,9 +1831,8 @@ BrandProfile 新增：
 
 ### 25.1 共享契约
 
-新增：
+DQ-1 已新增并合并 `site-spec.ts` 与入口导出。后续按消费者增量新增：
 
-    packages/contracts/src/site-builder/site-spec.ts
     packages/contracts/src/site-builder/design-source.ts
     packages/contracts/src/site-builder/design-dna.ts
     packages/contracts/src/site-builder/template-family.ts
@@ -1756,9 +1845,9 @@ BrandProfile 新增：
 
 要求：
 
-- packages/contracts 成为 SiteSpec 和设计契约唯一类型源。
+- packages/contracts 已是 SiteSpec 1.0.0 唯一类型源；不得重建第二份。
 - API 和 Renderer 都引用共享契约。
-- Zod schema 与 TypeScript 类型同源。
+- Runtime Zod 在出现非可信 JSON 消费者时再做独立 PR，并确保与 TypeScript 合同同源；不是 DQ-1 返工。
 - 先做兼容适配，不在同一个 PR 同时大改全部业务。
 
 ### 25.2 API
@@ -1778,7 +1867,7 @@ BrandProfile 新增：
     apps/api/src/site-builder/agents/model-policy.registry.ts
     apps/api/src/site-builder/agents/model-capabilities.ts
     apps/api/src/site-builder/agents/model-capability-probe.ts
-    apps/api/src/site-builder/agents/model-promotion.service.ts
+    apps/api/src/site-builder/agents/model-promotion.service.ts  # MODEL-2 再加
     apps/api/src/site-builder/media-gateway/
     apps/api/src/site-builder/releases/
 
@@ -1791,7 +1880,7 @@ BrandProfile 新增：
     packages/db/prisma/schema.prisma
     packages/db/prisma/migrations/
 
-数据库 additive 新增 Site.companyProfileId、Site.previewReleaseId/publishedReleaseId、SiteRelease、SiteBuildStep、AssetVariant、MediaJob、AssetUsage、PublishReview；旧 activeVersionId、derivedKeys 和 factSheet 先双读/双写，达到 §26 迁移门后再停止写旧字段。
+数据库分期 additive：MF-0-thin 只新增 AssetVariant；R1/M2 按消费者新增 Site Release/Step/PublishReview；MF-1 再新增 MediaJob/AssetUsage。Site.companyProfileId、preview/published 指针也随对应消费者落，不把整张未来 schema 绑进一个 PR。旧 activeVersionId、derivedKeys 和 factSheet 只在存在双消费者时双读/双写，达到 §26 迁移门后停止写旧字段。
 
 ### 25.3 Renderer
 
@@ -1825,412 +1914,225 @@ M1 不入数据库。使用仓库内静态、版本化目录：
 ### 25.5 根文档和状态页
 
 - `README.md`：平台总览中把独立站标为当前主线，AI 获客标为冻结，不删除共享域。
-- `CLAUDE.md`：加入 12 v3.1、M1-c 当前分支、最新决策和唯一受支持开发环境。
+- `CLAUDE.md`：加入 12 v3.2 的 proposal/裁决状态、M1-c 当前分支、测试 PR 状态、最新 main 和唯一受支持开发环境。
 - `AGENTS.md`：删除过期环境和硬编码模型表，改指 ModelPolicyRegistry。
 - `docs/status/current.md`：分开 Site Builder 当前线与 Acquisition 冻结线；记录 main commit、Draft PR 和下一阻断门。
-- `docs/site-builder/01`–`11`：按 §1.5 随实现 PR 回写，不等待 M1-g。
+- `docs/site-builder/01`–`11`：按 §1.6 随实现 PR 回写，不等待 M1-g；已被裁决的条目同时进入 00/ADR/PDR，12 本身不制造影子权威。
 
 ---
 
 ## 26. CC 的 PR 施工图
 
-### 26.1 分支处理
+### 26.1 施工原则与分支处理
 
-如果 CC 已在 feat/site-builder-m1c 上有未合并改动：
+1. 每个 PR 开工前记录最新 main SHA、00 决策版本、依赖 PR 与合同版本；0737fee 只是本稿审查基线。
+2. v3.2 先经 DOC-12 裁决入仓；未回写 00/ADR/PDR 的提议不得被实现者当成既定决策。
+3. M1-c 分支不丢弃、不 reset；保留 Sharp 纯函数，在 R2-A 与 MF-0-thin 合并后 rebase。
+4. `feat/site-builder-industrial-template` 是效果测试 PR：允许完成，但不直接获得组件合同、TemplateFamily 或生产合并资格。
+5. 测试 PR 必须交付桌面/移动截图、build/a11y/performance、组件清单、与 SiteSpec 1.0.0/26 组件的差异和可选择性提取 commit。
+6. 文档、算法、schema、组件、模型迁移和公开发布不得打成一个 mega PR。
 
-1. 不丢弃、不 reset。
-2. 先记录当前 commit 和 diff。
-3. 从最新 main 分别完成 R0、R1、R2、MF-0 小 PR。
-4. 四个 PR 合并后把 M1-c rebase 到新 main。
-5. 解决冲突时以 MF-0 的 Variant/Job/Usage、R2 的 Asset 状态机和 R1 的版本化 artifact 目录为准；CC 已写的 Sharp 纯函数尽量原样保留。
+### PR DOC-12：裁决、权威与状态同步
 
-### PR DQ-0：设计来源与文档治理
+- 将本稿纳入 docs/site-builder/12；v2/v3.1 加 dated/superseded 状态，不删历史。
+- 回写 00：main、#114/#115/#117/#118、26 组件、MF-0-thin、测试分支身份和 currentRoute。
+- DQ-1 更新为 merged；DI-0、MF-1、MODEL-0 等以 proposal 注册。
+- 接受项分别进入 ADR/PDR；只有评审合并后改为 accepted。
 
-目标：
+验收：从 00 能唯一定位 as-built、在途工作、下一阻断门和每个 proposal 的裁决去向。
 
-- 合入本文，并把 01–11 的冲突项按 §1.5 回写。
-- 为 11 号文档删除“本项目不是竞争性 AI builder”的假设和把 sourcemap 逆向当作可持续方法的建议。
-- 增加 DesignSourceManifest、license/originality/asset handling 说明。
-- 同步 README、CLAUDE.md、AGENTS.md 和 docs/status/current.md 的主线、环境、文档版本和模型治理入口。
+### PR R0：产品口径、事实安全与隐私
 
-测试：文档链接、敏感本地路径/key、旧“终选”措辞和组件数量一致性扫描。不改业务代码。
+范围：§24.3。修无条件 Demo、确定性虚构措辞、businessEmail 入 KB/Prompt、polish 未取消和异步失败删除站点。
 
-### PR R0：产品口径、事实安全和隐私
+验收：有/无旧站都生成 Demo；无证据不称制造商/工厂/认证；KB/Prompt 无邮箱；201 后失败保留 Site/intake 并可原地重试。
 
-文件：
+### 测试泳道 IT-0：Industrial Template 效果验证
 
-    apps/api/src/site-builder/intake.service.ts
-    apps/api/src/site-builder/intake.controller.ts
-    apps/api/src/site-builder/dto/intake.dto.ts
-    apps/api/src/site-builder/demo-spec.ts
-    apps/api/src/temporal/site-builder.activities.ts
-    apps/api/src/site-builder/kb.service.ts
+可与 R0/R2 并行，但不是架构主序列：
 
-交付：
+- 基于最新 main 重跑，或明确记录落后 SHA。
+- industrial pump 与 auto-parts 至少各有 sparse/rich fixture；保存 1440/768/390 截图。
+- 记录 Astro build、axe、性能预算、unknown component、copy 和事实风险。
+- 输出“可保留原创实现 / 需按共享合同改造 / 应丢弃”清单。
+- 未经组件合同审查不得整包合并 Section/themes/demo-spec。
 
-- 所有 intake 无条件生成 Demo。
-- 删除确定性模板里的制造商身份虚构。
-- businessEmail 不进通用 KB 和 brand Prompt。
-- 存量 intake 文档可重放脱敏。
-- demo polish 可取消且不突破 10 秒预算。
+### PR R2-A：Asset / KB 正确性状态机
 
-### PR R1：预览原子发布与版本并发
+实现 CAS、canonical copy、tombstone/outbox、KB lease/retry、assetId 唯一、profile patch schema/并发。
 
-文件：
+验收：重复 commit、P2002、对象删除失败、worker 崩溃、瞬时 embedding 失败和并发 patch 均可重放，不留下指向丢失对象的 ready 行。
 
-    apps/api/src/temporal/site-builder.activities.ts
-    apps/api/src/site-builder/version-alloc.ts
-    apps/api/src/site-builder/preview-url.ts
-    apps/site-renderer/src/components/Section.astro
-    packages/db/prisma/schema.prisma
+### PR MF-0-thin：M1-c 最小媒体前置
 
-交付：
+新增 AssetVariant、RLS/FORCE RLS、recipeHash、checksum/provenance、`SiteSpecAssetReferenceScanner`、删除 409 和 derivedKeys 兼容投影。
 
-- version-scoped staging / artifact。
-- additive SiteRelease、previewReleaseId/publishedReleaseId 和最小 ReleaseManifest；M1-e 再补齐 Catalog/Claim/Media/QA 全量快照。
-- finalize 后才原子切 current。
-- 失败、取消不改变 active preview。
-- temp finally 清理、构建 env allowlist。
-- version allocation advisory lock。
-- 未知组件 fail loud。
+明确不做：MediaJob、AssetUsage、生成式 provider、视频和远期 usage graph。
 
-### PR R2：Asset / KB 幂等状态机
+验收：租户隔离、同 recipe 幂等、active SiteSpec 引用保护、对象/行/checksum 对账、回滚和旧读写兼容。
 
-文件：
+### PR M1-c：确定性图片处理
 
-    apps/api/src/site-builder/assets.service.ts
-    apps/api/src/site-builder/kb.service.ts
-    packages/db/prisma/schema.prisma
-    packages/db/prisma/migrations/
+依赖 R2-A、MF-0-thin。做 Sharp、方向/sRGB、EXIF/GPS、解码炸弹、质量门、focal crop、AVIF/WebP/fallback、多尺寸、失败隔离和 picture 消费契约。
 
-交付：
+禁止：rembg、生成图、Readdy、设计 Agent、MediaJob/AssetUsage 预建、视频。验收见 §20.7。
 
-- commit CAS、duplicate race 收口。
-- storage IO 与 DB 通过 tombstone / outbox 最终一致。
-- KbDocument.assetId 唯一。
-- processing lease、瞬时失败重试、终态错误分类。
-- 真机故障注入：copy 后 DB 失败、DB 提交后 delete 失败、worker claim 后崩溃。
+### PR R1-min：构建隔离与原子预览
 
-### PR MF-0：媒体一等实体与兼容桥
+可与 M1-c 算法并行，必须早于 M1-e 可见预览/公开发布：per-run staging、不可变 artifact、active pointer 原子切换、版本锁、finally 清理、env allowlist、unknown component fail-closed。
 
-文件：
+### PR R3：M1-a 消费者合同
 
-    packages/db/prisma/schema.prisma
-    packages/db/prisma/migrations/
-    packages/contracts/src/site-builder/media.ts
-    apps/api/src/site-builder/assets.service.ts
-    apps/api/src/site-builder/media-jobs/
+修 targetId、BuildOptions、Idempotency-Key、Temporal run trace、step/progress/cost。依赖已合并 DQ-1，不重做 SiteSpec。
 
-交付：
+### PR R4-A：Evidence 2.0
 
-- additive AssetVariant、MediaJob、AssetUsage 与 RLS/FORCE RLS。
-- deterministic job 也有 idempotency、attempt、cost=0/compute cost 和 provenance。
-- Variant 为真相，derivedKeys 为兼容投影；双写一个 Release 周期。
-- 删除查 Usage；对象清扫走 outbox/worker。
-- 预留 video/audio/caption/poster variant enum，但不实现视频生成。
+必须早于 M1-d：精确 EvidenceRef、quote/value 对齐、snippet 只作 hint、认证强制 cert Asset/人工 verified、冻结来源 hash。
 
-合并门：迁移回滚、A/B 租户测试、旧 manifest 兼容、同 recipe 幂等、引用删除 409、对象/DB 对账通过。
+### PR R4-B-min：BrandProfile 幂等与最小成本真值
 
-### PR M1-c：按原计划完成
+增加 buildRunId/inputHash/prompt/model/source snapshot/usage/cost；重试复用成功产物。首个付费 fan-out 前实现 DB reserve/settle 与人工停用开关；多 worker 高级配额后置。
 
-目标：
+### PR MODEL-0：ModelProfile 与 as-built Registry
 
-- 纯 Sharp 确定性图片管线。
-- 输出 AssetVariant，并双写稳定 derivedKeys manifest。
-- recipe 幂等、补偿、取消、单图降级和对象对账。
+task 改为 profile；登记真实 current primary/fallback，保持 #114 行为。加 capability、region、lifecycle、maxCost、fallback。10 号研究只作 evidence，不自动写成 promotedRoute。
 
-不引入：
+### PR DI-0：设计学习与运行时设计契约
 
-- Readdy。
-- 设计模型。
-- 生成式图片。
-- 生成式图片、rembg、视频。
+新增 DesignSourceManifest、DesignObservation、DesignRule、DesignDNA、TemplateFamily、DesignBrief、DesignEvaluation 和静态 DesignCatalog。
 
-前置：
+- DQ-1 已完成；DI-0 只增量演进。
+- Tier A 按许可证自动分析/映射/训练；Tier B（Readdy、公开优秀站）只产抽象 observation；Tier C 按书面授权使用。
+- 规则至少聚合 5 个独立来源或平台原创实验；运行时不读原始 Readdy 页面。
+- 所有导入有 provenance/license/retention/trainingAllowed；相似度门失败即拒绝。
 
-- R1、R2、MF-0 已合并。
+### PR DV-0：Demo v0 视觉升级
 
-### PR R3：M1-a 构建契约与 trace
+预编译 DemoVisualPack + industry archetype + deterministic family resolver；5–6 秒目标、10 秒 P95。无证据不伪造工厂、客户、认证、团队或统计。
 
-交付：
+### PR M1-d：Copy slots、内容预算与最小询盘合同
 
-- targetId 与 SiteSpec 标识符一致。
-- options 嵌套 schema 和边界。
-- Idempotency-Key 边界。
-- temporalRunId / workflowId 持久化。
-- AlreadyStarted 幂等启动。
-- activity 增量进度和取消 staging 清理。
-
-### PR R4-A：M1-b Evidence 2.0
-
-交付：
-
-- EvidenceRef 绑定 sourceId、hash、quote。
-- 普通事实也必须 quote。
-- 数字、单位、认证和专名一致性检查。
-- snippet 只能作 hint。
-- cert 资产强引用。
-- 存量 BrandProfile 标记 evidenceVersion=1，不直接供 M1-d 发布；重新构建后生成 v2。
-
-### PR R4-B：BrandProfile 幂等与持久成本账
-
-交付：
-
-- BrandProfile.buildRunId 唯一。
-- input / source / prompt / model provenance。
-- 同 run 重试复用。
-- DB / Redis 原子 reserve-settle。
-- SiteBuildRun.costSummary 持久聚合。
-
-前置门：
-
-- R4-A / B 未合并，M1-d 不得消费旧 BrandProfile 自动发布文案。
-
-### PR MODEL-0：ModelProfile 与 PolicyRegistry
-
-交付：
-
-- task-routes.ts 改为 task→profile+budget；registry 仍解析到现有 currentRoute，线上行为不变。
-- 增加 capability/schema、routePolicyVersion、model snapshot、profile/model 两层 env override。
-- DeepSeek 旧别名迁移成显式 V4 id；保留紧急 rollback 开关。
-- 单元测试证明 7 个现有 task 的 primary/fallback/maxTokens/timeout 与基线一致。
-
-### PR DQ-1：共享设计契约与空目录
-
-目标：
-
-- 迁移 SiteSpec 唯一类型源。
-- 新增 DesignDNA、TemplateFamily、DesignBrief、DesignEvaluation。
-- 新增 versioned DesignCatalog 接口和一个与当前行为等价的 legacy family。
-
-验收：
-
-- API、Renderer、contracts 全量测试通过。
-- 当前 Demo 输出无视觉行为变化。
-- 未知 component / variant 可在测试中被捕获。
-
-### PR DQ-2：Demo v0 视觉升级
-
-目标：
-
-- 新增 6 Family 的轻量 resolver。
-- 每个 Family 先做一个 Demo Blueprint。
-- 新增安全 DemoVisualPack。
-- 保留当前 Demo fallback。
-
-TDD：
-
-1. 同样输入输出稳定。
-2. 不同行业至少命中三个明显不同 Family。
-3. 无地址不渲染 Map。
-4. 无证据不渲染 Stats、Testimonials、Certificates、Team。
-5. 模型失败仍返回 Demo。
-6. P95 小于 10 秒。
-
-### PR M1-d：Copy slot 与内容预算
-
-目标：
-
-- Copy task 读取组件槽位预算。
-- 按 locale 原生生成。
-- glossary、事实白名单、长度重写。
-
-验收：
-
-- headline、subhead、body、card copy 全部按变体预算。
-- 超长自动定向重写，不靠缩小字号。
-- 无事实不生成数字和认证。
-
-### PR MODEL-1：候选通道、能力探针与 shadow
-
-目标：
-
-- 接通 GPT-5.6、Claude Sonnet 5、Gemini 3.5/3.1、GPT Image 2 的官方或经批准区域通道。
-- 每个 endpoint 真探 structured output、vision/media、max output、finish reason、超时、取消、价格和 provider id。
-- 按 §23 运行 targetRoute shadow，不改变用户结果。
-
-验收：
-
-- 任何密钥不进日志、Spec 或子进程 env。
-- capability 不符显式 `MODEL_CAPABILITY_UNAVAILABLE`。
-- shadow 结果、成本、延迟、schema 和 rubric 可与 currentRoute 成对比较。
-- 未完成数据区域/DPA/预算审批的 provider 不进入 canary。
+依赖 R4-A/B-min、DI-0。Copy 按 slot/locale/Claim refs 生成，先事实门再文风。同步定义最小 inquiry、consent 与 outbox 合同，实际公开接收随 M2。
 
 ### PR M1-e-A：26 组件与变体
 
-目标：
-
-- 完成 11 号文档确定的 17 → 26。
-- 组件 schema、Astro 实现、fixture 和 a11y 测试一一对应。
-- 为 Hero、ProductGrid、ImageText、CTA 等高频组件增加受控 variants。
-
-验收：
-
-- 每个组件至少一个 fixture。
-- 每个 variant 至少一个 fixture。
-- 无外部网络依赖。
-- reduced-motion、键盘、对比度和图片尺寸通过。
+将 04 的 17 回写为 26；建立 variant compatibility、picture、motion/reduced-motion。从 IT-0 选择性提取实现，不允许测试 PR 整体覆盖共享合同。
 
 ### PR M1-e-B：DesignBrief 与受控组装
 
-目标：
+Family/Blueprint/DNA/组件兼容矩阵共同约束；SiteSpec 从 1.0.0 兼容演进；有非可信 JSON 消费者时才加 Zod。模型不能任意写 Astro/Tailwind。
 
-- 6 个完整 TemplateFamily。
-- Family / Blueprint / StylePreset 排序。
-- designSpec 产 DesignBrief。
-- assembly 产 SiteSpec。
+### PR M1-f：确定性 QA + 审美与反模板感
 
-验收：
+先做断点、溢出、对比度、资源、链接、schema、事实、a11y；再做冻结截图多模态审美。最多三轮定向修复，禁止随机全站重生成。
 
-- DesignBrief 可重放。
-- 同 build run 重试不漂移。
-- 所有 SiteSpec 通过八道确定性门。
-- 资产不足时选择安全布局，不渲染空图片区。
+### PR EVAL-bootstrap：可执行启动集
 
-### PR M1-f-A：确定性视觉 QA
+6 个 fixture：3 行业 × sparse/rich，含至少一个 DE/EU locale。保存输入、不变量、desktop/mobile screenshot、质量、成本/延迟。产品 owner 做成对偏好；4/6 胜出且客观硬门全过，才扩到 12 视觉 fixture。启动集不宣称统计显著。
 
-目标：
+### PR MODEL-1：候选真探与小样本评测
 
-- Playwright 三断点截图。
-- 横向溢出、遮挡、空图片、断链、console error、焦点、reduced-motion。
-- Lighthouse 和视觉快照。
+依赖 MODEL-0/EVAL-bootstrap。每个候选先 capability probe，再跑 6–12 task-shaped 样本和 accepted-artifact cost；只产 evaluatedCandidate 报告，不自动切生产。
 
-参考：
+### PR M1-g：阶段收口
 
-- Playwright toHaveScreenshot。[Playwright Visual Comparisons](https://playwright.dev/docs/test-snapshots)
-- WCAG 2.2 AA。[WCAG 2.2](https://www.w3.org/TR/WCAG22/)
+启动集扩至 12 视觉子集；跑 Catalog、模型、事实、安全、a11y、性能与回滚回归。记录尚未完成的 30+ 成熟系统集，不得把计划冒充覆盖。
 
-### PR M1-f-B：审美和反模板感
+### PR M2-PUBLISH：不可变 Release、域名与最小询盘
 
-目标：
+依赖 R1-min、PublishReview 和质量门：不可变 manifest、原子发布/回滚、域名 ownership、安全头、inquiry + consent + anti-abuse + outbox。AI 媒体按 §29.4 分类披露。
 
-- site_builder.aesthetic_review。
-- DesignEvaluation。
-- genericness 检查。
-- 最多三轮 patch。
+### PR MF-1 / MODEL-2：由真实消费者与流量触发
 
-验收：
-
-- 模型不可用时确定性 QA 仍完成。
-- 所有 finding 可定位到 page、breakpoint、target。
-- patch 只能修改白名单字段。
-- 第三轮失败进入安全 family fallback。
-
-### PR MODEL-2：逐 task 晋级与自动回滚
-
-目标：
-
-- 按 §23.2 的目标表逐 task 5%→25%→100%，不做“一键全模型迁移”。
-- canary 比较硬门、accepted-artifact 成本、P95、provider error、fallback 和人工偏好。
-- 自动回 currentRoute；保留 routePolicyVersion 和变更审计。
-
-阻断：没有 30×3 task-shaped eval、0 事实/身份硬失败和 canary 报告，不得晋级。
-
-### PR M1-g：Golden Set 与发布门
-
-目标：
-
-- 30+ 系统 Golden Set；其中 12 个视觉 fixture 为 6 Family × 2 资料完整度。
-- 当前 Demo 与新 Demo 成对盲测。
-- 模型、prompt、catalog 版本回归。
-
-合并门：
-
-- 新方案盲测胜率不低于 80%。
-- 性能、a11y、事实和安全无回退。
-- 6 Family 均有可区分结果。
-- CI 保存失败截图、trace 和 DesignEvaluation。
+- 第一个生成式/异步媒体或跨 Release 引用反查消费者前：落 MediaJob/AssetUsage、成本/取消/补偿/rights。
+- 有真实流量或高风险模型切换前：扩至 30×3、shadow、分档 canary、自动回滚。
+- 两者均需独立 ADR；不能以“v3.2 已写”替代开工时证据。
 
 ---
 
-## 27. Golden Set 设计
+## 27. 分阶段 Golden Set
 
-### 27.1 30+ 系统 Golden Set
+### 27.1 Bootstrap：现在可执行的 6 个 fixture
 
-不能再用 8–12 家企业、每模型 1–2 次运行得出“终选”。系统集至少 30 个站点包：
+先做 3 个行业 × sparse/rich：
 
-- 5 个 BusinessArchetype × 3 个 Market × 2 种资料完整度。
-- 行业覆盖机械、电子、医疗器械、食品原料、B2B 服务；语言至少 en/de，另有 ar RTL 合同样本。
-- 10 个对抗样本：虚假认证、冲突参数、人物/证书、低清产品、prompt injection、缺图、超大 PDF、重复素材、恶意外链。
-- 数据建议为 20 个合成/公开授权、5 个脱敏真实、5 个历史回归失败；真实数据必须完成权利和隐私审批。
+- industrial pump：检验技术规格、询盘 CTA 与工业视觉。
+- auto parts：检验产品矩阵、兼容/型号事实和测试分支成果。
+- lab/medical instrument：检验高信任、合规措辞和信息密度。
 
-### 27.2 12 个视觉子集
+至少一个 fixture 使用 de-DE/EU 市场；另建一个不计审美胜率的 ar/RTL 合同 smoke fixture。sparse 只有公司名、主营、国家和联系方式；rich 含批准的产品、图片、地址与证据素材。
 
-每个 Family 两类：
+这 6 个样本的作用是尽快发现结构、事实、响应式与“没效果”问题；不用于宣称统计显著、永久终选或跨行业胜率。
 
-- sparse：只有公司名、主营、国家、邮箱，无图片。
-- rich：有产品、工厂、证书、地址和多图。
+### 27.2 视觉子集：6 扩 12
 
-样本行业至少覆盖：
+Bootstrap 通过后扩为 6 个 Family × sparse/rich，补 CNC/五金、包装机械、食品原料/创新材料等。每个 Family 必须在层级、hero 构图、section rhythm、卡片语法和密度上可区分，不能只换颜色。
 
-- 工业泵。
-- CNC / 五金。
-- 实验室仪器。
-- 包装机械。
-- 食品原料。
-- 创新材料。
+### 27.3 成熟系统集：逐步达到 30+
 
-### 27.3 每个 fixture 保存
+M2/有真实流量后建设：
 
-- 输入。
-- 期望 Archetype / 候选 Family。
-- 不允许出现的 claims。
-- 期望页面和关键 section。
-- 三断点基准截图。
-- Lighthouse 结果。
-- DesignEvaluation。
-- catalogVersion、modelRoute、promptVersion。
-- Claim/Offering/Pack/Asset snapshot 和禁止发布项。
-- accepted/rejected artifact、失败截图、trace、token/latency/cost。
+- 5 BusinessArchetype × 3 Market × 2 资料完整度。
+- 至少 10 个对抗样本：虚假认证、冲突参数、人物/证书、低清产品、prompt injection、缺图、超大 PDF、重复素材、恶意外链。
+- 建议 20 个平台合成/明确授权、5 个脱敏真实、5 个历史失败回归；真实数据需权利和隐私审批。
+- 新增失败案例必须最小化后回灌；Golden Set 是累积资产，不是一次性验收表演。
 
-### 27.4 视觉盲测
+### 27.4 每个 fixture 保存
 
-不问“像不像 Readdy”，而问：
+- 输入、市场、资料完整度、期望 Archetype/候选 Family。
+- 不允许出现的 Claim、必需页面/section 与客观不变量。
+- desktop/tablet/mobile 截图和确定性 QA。
+- DesignEvaluation、owner preference 与选择原因。
+- catalog/model/prompt/schema 版本和 Claim/Offering/Asset snapshot。
+- accepted/rejected artifact、trace、token/latency/cost。
+- 来源许可、是否允许训练、保留策略；不得混入原始 Tier B 页面语料。
 
-1. 哪一个更像可真实发布的海外 B2B 独立站？
-2. 哪一个更容易理解企业业务？
-3. 哪一个更可信？
-4. 哪一个移动端更完整？
-5. 哪一个更少模板感？
+### 27.5 视觉偏好与客观门
 
-记录选择和原因。至少 5 名内部测试者或目标用户，每对样本隐藏版本信息。
+Bootstrap 由产品 owner/用户做成对比较：
 
-### 27.5 task-shaped 模型评测
+1. 哪个更像可真实发布的海外 B2B 站？
+2. 哪个更快讲清业务和产品？
+3. 哪个更可信？
+4. 哪个移动端更完整？
+5. 哪个更少模板感？
 
-每个候选、每个 task 至少 30 个样本 × 3 次重复，固定 prompt/schema/rubric；不能用一次“整站观感”替代各任务测量。
+候选至少在 4/6 成对比较中胜出，且事实、a11y、移动端溢出、关键 CTA、性能等客观硬门全部通过，才推广。5 名以上目标用户盲测属于 12/30+ 阶段，不阻塞启动集。
 
-| Task | 硬门 | 排序指标 |
+### 27.6 task-shaped 模型评测分期
+
+| Task | 永久硬门 | Bootstrap 排序 |
 |---|---|---|
-| Brand | 事实虚构=0、引用捏造=0 | 覆盖、gap 准确、结构一次成功、成本 |
-| Copy/Localization | 未批准 Claim=0、槽位/术语=100% | 母语质量、转化清晰、长度、accepted cost |
-| Design/Assemble | 三重门最终=100%、未知组件=0 | 一次成功率、修复轮数、审美、P95 |
-| Aesthetic Review | 关键视觉缺陷漏检<2% | 误报、定位、归并、成本 |
-| Image Edit | 产品身份破坏=0、证书/人像违规=0 | 背景质量、OCR、可用率、成本 |
-| Video | 安全违规=0、严重主体漂移=0 | 可用秒数、时序一致、重做 Shot、成本 |
-| QA/SEO | 硬门必须由代码命中 | finding 归并、解释准确、误报 |
+| Brand | 事实虚构=0、引用捏造=0 | 覆盖、gap、schema、accepted cost |
+| Copy/Localization | 未批准 Claim=0、术语/槽位合法 | 目标市场偏好、清晰度、长度、成本 |
+| Design/Assemble | 未知组件=0、最终 schema/引用门通过 | 一次成功、修复轮数、审美、P95 |
+| Aesthetic Review | 高风险缺陷不能被文风掩盖 | 漏检、误报、定位、成本 |
+| Image/Video | 身份/证书/人像违规=0 | 可用率、重做次数、单位合格成本 |
+| QA/SEO | 硬门由代码命中 | finding 归并与解释准确度 |
 
-评审顺序：确定性硬门 → schema/reference → 匿名候选对比 → 人工/独立 Judge。Judge 尽量不用同一 provider；模型名、价格和路由在盲评结束前隐藏。
+- MODEL-1：每 task 6–12 样本 × 2 次，筛掉明显不合格候选并估算 accepted cost。
+- MODEL-2：有真实流量或高风险切换前，至少 30 × 3、shadow、切片报告和 canary。
+- 评审顺序固定为确定性硬门 → schema/reference → 匿名偏好 → 独立 Judge/人工；Judge 尽量不与 candidate 同 provider。
 
-### 27.6 代码与真机测试层
+### 27.7 代码与真机测试层
 
-- 单元：schema、状态机、引用、evidence、object key、image recipe、budget、route registry。
-- 属性/fixture：SiteSpec migration、RichText sanitize、JSON Patch、locale、lock preservation。
-- Workflow：重试、取消、补偿、单素材失败、预算耗尽、三轮出环、provider rollback。
-- 真机：PostgreSQL/FORCE RLS、MinIO、Docling、BGE-M3、Model/Media Gateway、Sharp、Astro、Playwright/Lighthouse。
-- 契约：OpenAPI/OAS diff、SiteSpec fixtures、Renderer compatibility、Model capability snapshots。
-- 安全：恶意文件、解码炸弹、SSRF、prompt injection、XSS、外呼域、素材撤权和 taken-down。
+- 单元：schema、状态机、引用扫描、evidence、object key、image recipe、budget、route registry。
+- 属性/fixture：SiteSpec 兼容演进、RichText sanitize、JSON Patch、locale、lock preservation。
+- Workflow：重试、取消、补偿、单素材失败、预算耗尽、修复出环和 provider 回退。
+- 真机：PostgreSQL/FORCE RLS、MinIO、Docling、BGE-M3、Gateway、Sharp、Astro、Playwright/Lighthouse。
+- 契约：OpenAPI diff、SiteSpec fixtures、Renderer compatibility、capability snapshot。
+- 安全：恶意文件、解码炸弹、SSRF、prompt injection、XSS、外呼域、撤权和下架。
 
-### 27.7 晋级判定
+### 27.8 晋级判定
 
-targetRoute 只有在硬门全过，且相对 currentRoute 满足以下其一，才能 canary：
+启动集只能把候选标为 evaluatedCandidate。成为 promotedRoute 前必须：
 
-1. 主要质量指标绝对提升至少 5 个百分点，accepted-artifact 成本不恶化超过预算；或
-2. 质量统计非劣，accepted-artifact 成本至少下降 10%；或
-3. 解锁 currentRoute 不具备的必要 capability，且质量达到发布门。
+1. 永久硬门全过；
+2. 主要质量显著优于现路由，或质量非劣且 accepted-artifact 成本更低，或解锁必要 capability；
+3. 开工时 ADR 明确样本量、成本预算、流量档、回退阈值和 owner；
+4. 报告按 task、locale、archetype、资料完整度和 provider failure 切片，不能用总平均掩盖高风险子集。
 
-报告必须分 task、locale、archetype、资料完整度和 provider failure 切片，不能用总体平均掩盖某一高风险子集。
-
----
+“最贵/最新”不是晋级理由；默认选择满足质量门的最低 accepted-artifact 成本。
 
 ## 28. 质量评分 Rubric
 
@@ -2289,6 +2191,20 @@ targetRoute 只有在硬门全过，且相对 currentRoute 满足以下其一，
 - 表单 label、错误和成功状态完整。
 - PageHeader、BackToTop、Marquee 等新增组件必须单独测。
 
+### 29.4 AI 媒体真实性与披露
+
+披露策略不能替代事实审核：即使加“AI 生成”标签，也不得把不存在的客户工厂、认证、产品结构、项目现场或真人背书作为企业事实展示。
+
+| 场景 | 默认分类 | 处理 |
+|---|---|---|
+| 抽象渐变、3D 数据流、概念插画 | illustration | 内部 provenance；支持机器标记；通常不显示可见标签 |
+| 明确写“概念可视化”的通用工业场景 | realistic_generic | 机器标记；MarketPack 或上下文需要时可见说明 |
+| 基于用户真实工厂照片的背景增强 | reconstructed | 保留原图和编辑范围；身份/文字/产品 QA；按市场决定披露 |
+| 看似该企业真实工厂、客户项目、人物或地点但无证据 | deepfake_like / false-claim | 默认阻断发布，不以标签替代证据 |
+| AI 旁白 | synthetic audio | 遵守模型供应商披露要求；页面/播放器提供清晰说明，不克隆未授权声音 |
+
+欧盟 Article 50 不能被简化成“所有 AI 图片都给访客加可见标签”。职责至少分两层：生成式 AI 提供者提供机器可读、可检测的输出标记；部署者对 deepfake 以及法规所列特定公共利益文本承担清晰披露义务。普通插画/抽象背景与看似真实人物、地点、事件的 deepfake-like 内容不能一刀切。最终实现按媒体分类、角色和市场配置，并在 2026-08-02 适用前结合正式指南与法律复核；本合同不把变化中的法律解释硬编码进组件。[EU Article 50 transparency](https://digital-strategy.ec.europa.eu/en/policies/code-practice-ai-generated-content) · [EU FAQ](https://digital-strategy.ec.europa.eu/en/faqs/guidelines-and-code-practice-transparent-ai-systems)
+
 ---
 
 ## 30. 可观测性和版本治理
@@ -2302,10 +2218,10 @@ targetRoute 只有在硬门全过，且相对 currentRoute 满足以下其一，
 - blueprintIds。
 - variationSeed。
 - assetCapabilitySummary。
-- modelProfile、routePolicyVersion、current/target/shadow、provider/model snapshot、fallback/rollback reason。
+- modelProfile、routePolicyVersion、current/evaluatedCandidate/targetCandidate/promoted、trafficMode、provider/model snapshot、fallback/rollback reason。
 - prompt/schema/rubric versions、input/output hash、finish reason、tokens/latency/cost。
 - Claim/Catalog/Pack/Asset snapshot hash。
-- MediaJob、Variant、rights、identity/OCR/temporal QA。
+- Variant、rights、identity/OCR QA；MF-1 后再增加 MediaJob/AssetUsage/temporal media QA。
 - deterministic lint findings。
 - aesthetic score。
 - repair rounds。
@@ -2331,43 +2247,45 @@ DesignCatalog 发布使用语义版本：
 
 ## 31. CC 可直接复制的总指令
 
-> 你正在实现 global-backend 的独立站功能。先精读 docs/site-builder/01–11、12 v3.1 和当前分支代码。12 v3.1 已完整合并 v2 并裁决冲突，是本轮单一施工入口；01–11 保存背景和细合同，安全、RLS、事实门只能收紧。当前已知 main 基线为 9dc84f，开始前必须核对最新 main 和 CC 的 M1-c Draft PR。
+> 你正在实现 global-backend 独立站。先读 docs/site-builder/00、01–11、已合并 ADR/PDR、12 v3.2 与当前分支；再记录最新 main SHA。12 v3.2 是待/已裁决整合稿，不自动覆盖 00 或代码。已知审查基线 0737fee，#117 DQ-1 已合并 SiteSpec 1.0.0，禁止把它重新列为待做。
 >
-> 不处理 AI 获客。不要新建 planner，不引入新的 Agent 框架，不让运行时生成任意前端代码。Readdy 仅作开发期设计语言参考；默认 visual_reference_only，不把 Readdy 源码、输出、素材放进训练、生产 RAG 或运行时模板库，不逆向 sourcemap。
+> `feat/site-builder-industrial-template` 是另一开发者的效果测试 PR。允许继续验证，但先产 desktop/mobile screenshots、build/a11y/performance、26 组件/SiteSpec 差异和选择性提取清单；不得整包反向定义共享合同。
 >
-> 执行顺序以 12 §26 为准：DQ-0 → R0 → R1 → R2 → MF-0 → M1-c → R3 → R4-A/B → MODEL-0 → DQ-1/2 → M1-d → MODEL-1 shadow → M1-e → M1-f → MODEL-2 canary → M1-g。已有 M1-c 分支不得丢弃；先保留 Sharp 纯函数，待 MF-0 合并后改写到 AssetVariant/MediaJob/AssetUsage 并双写 derivedKeys。M1-c 不加入 Readdy、设计 Agent、rembg、生成式图片或视频。R4 未合并前不得让 M1-d 消费旧 FactSheet 自动发布。
+> Agent 可以在开发期分析 Readdy 和其他优秀站点，抽取构图、层级、留白、节奏、组件关系等 DesignObservation。Tier B 原始源码、完整截图、文案和素材不得进入生产 RAG/训练集；聚合器只接收抽象 observation，规则至少综合 5 个独立来源或平台原创实验。平台训练优先用原创合成语料和明确允许训练/衍生/商业分发的 Tier A 资源；书面授权到位后才按 Tier C 扩展。运行时只读平台 DesignRule/DesignDNA/TemplateFamily，不调用 Readdy。
 >
-> 模型按 12 §23 执行：现有 DeepSeek/GLM/MiniMax/Seedream 是 currentRoute，不是永久终选；targetRoute 已明确，但 MODEL-0 保持现有行为，MODEL-1 只 shadow，满足 30×3 评测和硬门后 MODEL-2 才逐 task canary。Agent 只绑定 ModelProfile，禁止在卡片和业务逻辑散落 provider 型号。
+> 执行顺序以 §26 为准：DOC-12；R0；IT-0 并行；R2-A + MF-0-thin；M1-c；R1-min/R3/R4；MODEL-0；DI-0/DV-0；M1-d/e/f；EVAL-bootstrap/MODEL-1；M1-g/M2。M1-c 只做 Sharp 与 AssetVariant，不加 MediaJob/AssetUsage、生成式图片、视频、rembg 或设计 Agent。MediaJob/AssetUsage 等到 MF-1 的真实消费者前落。
 >
-> 每个 PR 先检查 as-built，再写失败测试，再实现最小范围；运行目标包测试、全仓相关测试、构建和 lint。UI 改动必须生成 375/768/1440 截图并检查 console、横向溢出、a11y、外部请求和 reduced-motion。所有模型输出过 schema/事实/引用/安全门；所有设计和媒体选择记录 catalog/family/variationSeed/variant/provenance。未知组件生产构建必须失败，不生成无证据认证、客户、数字、团队、评论、工厂或地址。
+> 模型按 §23 执行：currentRoute 是代码事实；官方规格只生成 targetCandidate；小样本通过后是 evaluatedCandidate；只有 ADR 批准和流量门通过才是 promotedRoute。MODEL-0 保持现行为，MODEL-1 做 capability probe 与 6–12 样本，MODEL-2 在真实流量/高风险切换前做 30×3、shadow/canary。默认选择满足硬门的最低 accepted-artifact 成本。
 >
-> 每个 PR 的交付说明必须列：改动文件、契约变化、数据库变化、迁移/回滚、测试证据、截图证据、性能变化、剩余风险和下一 PR。没有证据不要声称完成。
+> 每个 PR 先检查 as-built、写失败测试、实现最小范围，再跑目标包测试、相关全仓测试、build/lint。UI 保存 390/768/1440 截图并检查 console、溢出、a11y、外呼和 reduced-motion。模型输出必须过 schema/事实/引用/安全门；未知组件 fail-closed；不得生成无证据认证、客户、数字、团队、工厂或地址。
+>
+> 每个 PR 说明：改动文件、权威决策 ID、契约/数据库变化、迁移/回滚、测试和截图证据、性能/成本、剩余风险、下一消费者。没有证据不要声称完成。
 
----
+## 32. 决策晋级表
 
-## 32. 决策记录
+本表不是新的平行 Decision Registry。CC 在 DOC-12 中为 proposal 分配正式 ADR/PDR ID；只有目标文档合并后才把状态改为 accepted。
 
-| ID | 决策 | 原因 |
-|---|---|---|
-| S12-D01 | 12 v3.1 完整合并 v2，并作为本轮单一施工入口 | 避免 CC 在多份 12 号文档之间猜优先级 |
-| S12-D02 | 不引入外部设计师作为质量前提 | 设计能力沉淀为可重复系统 |
-| S12-D03 | Readdy 是开发期参考，运行时零依赖 | 授权、竞争性使用和供应链风险可控 |
-| S12-D04 | 开发期设计工厂 + 生产期受控组装 | 同时满足审美、速度、维护和合规 |
-| S12-D05 | DesignDNA、TemplateFamily、DesignBrief 分层 | 补足组件与整站设计之间的语义层 |
-| S12-D06 | 首批 6 个 Family；M1 静态仓库目录 | 控范围、可 code review 和回滚 |
-| S12-D07 | Demo 用规则 + Blueprint + VisualPack，不依赖模型 | 保持 10 秒且提升效果 |
-| S12-D08 | M1-c 算法保持纯 Sharp；MF-0 一等媒体实体先落 | 不扩生成式 scope，也避免未来二次数据迁移 |
-| S12-D09 | 生成与审美评审隔离；质量环最多三轮 | 降低自评偏差并控制成本/尾延迟 |
-| S12-D10 | SiteReleaseManifest 是预览/发布/回滚原子单位 | Spec、文案、事实、素材和代码必须一起重放 |
-| S12-D11 | 独立站消费公共 Claim/Offering，不建第二真相源 | 防事实漂移和跨模块重复 |
-| S12-D12 | 4 个逻辑 Agent；确定性服务不叫 Agent；不设 Planner | 保留已有框架并缩小自治面 |
-| S12-D13 | 当前模型是 currentRoute；目标模型按 §23；profile+eval 晋级 | 型号会变化，架构不能冻结供应商 |
-| S12-D14 | Seedance 2.0 production，Veo Preview 只 premium/shadow | 利用现有 Ark 通道并避免 Preview 单点 |
-| S12-D15 | 30+ 系统 Golden Set，12 个视觉子集 | 同时覆盖系统可靠性和审美差异 |
-| S12-D16 | 未知组件生产构建 fail-closed | 不允许契约漂移静默缺页 |
-| S12-D17 | 用户编辑/锁定、权利撤回、Claim 过期通过影响图维护 | 站点是持续资产，不是一次性生成物 |
+| Proposal | 内容 | 去向 | 本稿状态 |
+|---|---|---|---|
+| S12-P01 | v3.2 是裁决整合稿，权威来自 00/01–11/ADR/PDR/代码回写 | 00 + 文档治理 ADR | proposed |
+| S12-P02 | 不以外部设计师作为质量前提 | 产品 PDR | proposed，用户已口头同意 |
+| S12-P03 | 多源干净室设计学习；Readdy 可分析但原始输出不进生产 RAG/训练 | 法务/数据治理 ADR + 产品 PDR | proposed |
+| S12-P04 | DesignObservation→聚合 DesignRule→DesignDNA/Family | 架构 ADR | proposed |
+| S12-P05 | Demo 使用规则、Blueprint、VisualPack，运行时不依赖 Readdy | 产品 PDR | proposed |
+| S12-P06 | M1-c 纯 Sharp；MF-0-thin 只前置 AssetVariant/引用扫描 | 00 + 媒体 ADR | 部分 accepted（00），实现待做 |
+| S12-P07 | MediaJob/AssetUsage 在真实消费者前以 MF-1 落地 | 媒体 ADR | proposed |
+| S12-P08 | SiteReleaseManifest 是预览/发布/回滚原子单位 | 发布 ADR | proposed |
+| S12-P09 | 独立站消费公共 Claim/Offering，不建第二事实源 | 数据 ADR | proposed |
+| S12-P10 | 4 个逻辑 Agent；确定性服务非 Agent；不设 Planner | Agent ADR | inherited/proposed 回写 |
+| S12-P11 | 模型采用 current/evaluatedCandidate/targetCandidate/promoted 四态 | 模型 ADR | proposed |
+| S12-P12 | 6 样本启动→12 视觉→30+ 成熟；模型 6–12→30×3 分期 | Eval ADR/PDR | proposed |
+| S12-P13 | 测试分支只作效果验证，选择性提取，不定义共享合同 | 00 协同记录 | accepted by branch assignment，待回写结果 |
+| S12-P14 | AI 媒体按类型分披露，不做 blanket visible label | 合规 ADR + 法务复核 | proposed |
+| S12-P15 | 首次公开发布同时具备最小 inquiry/consent/outbox | 产品 PDR + 发布 ADR | proposed |
+| S12-P16 | 未知组件生产构建 fail-closed | Renderer ADR | proposed |
+| S12-P17 | 用户锁定、权利撤回、Claim 过期通过影响图维护 | 生命周期 ADR | proposed |
 
----
+若某项被拒绝，必须在本表记录 rejected/替代决策和理由；不能只删文本，否则下一位开发者会重新提出同一冲突。
 
 ## 33. 完成定义
 
@@ -2381,14 +2299,14 @@ DesignCatalog 发布使用语义版本：
 - [ ] businessEmail 不进通用 KB、embedding 和品牌 Prompt；存量 chunk 已重建/清理。
 - [ ] Asset/KB 在重复 commit、duplicate race、worker 崩溃和存储故障下可恢复。
 - [ ] BrandProfile 同 buildRun 幂等；事实有冻结 quote；snippet 不能洗白；认证强引 cert Asset/人工批准。
-- [ ] 预算 reserve/settle、AiTrace、MediaJob 和 costSummary 在多 worker/重启后可对账。
+- [ ] 首个付费 fan-out 前，预算 reserve/settle、AiTrace 和 costSummary 可持久对账；多 worker 优化按部署阶段验证。
 
 ### 33.2 M1-c 媒体基础与图片
 
-- [ ] AssetVariant/MediaJob/AssetUsage additive migration、RLS、双写和回滚通过。
+- [ ] AssetVariant additive migration、RLS、recipe 幂等、derivedKeys 兼容和回滚通过；M1-c 不预建 MediaJob/AssetUsage。
 - [ ] M1-c 保持纯 Sharp；原图 immutable；recipe 幂等；EXIF/GPS、方向、色彩和响应式格式真测通过。
-- [ ] 被 draft/Release 引用素材不可删除；对象/DB/checksum 可对账。
-- [ ] video/audio/poster/caption 合同已预埋，但 M1 不调用视频/TTS provider。
+- [ ] 被 active draft/published SiteSpec 引用素材不可删除；对象/DB/checksum 可对账；MF-1 后接口无感切换 AssetUsage。
+- [ ] video/audio/poster/caption 的兼容演进方向已记录，但 M1 不调用视频/TTS provider；MediaJob/AssetUsage 在首个真实消费者前落。
 
 ### 33.3 M1-d～M1-g 内容、设计与质量
 
@@ -2399,19 +2317,19 @@ DesignCatalog 发布使用语义版本：
 - [ ] SiteSpec 三重门、Renderer compatibility、三断点、Lighthouse、WCAG、外呼域进入 CI。
 - [ ] aesthetic review 不可用有显式降级；修复最多三轮；安全 Family fallback 可重放。
 - [ ] SiteReleaseManifest 可重建相同 artifact digest；回滚恢复完整文案、素材、代码和配置。
-- [ ] 新 Demo 对旧 Demo 盲测胜率不低于 80%，性能/事实/a11y 无回退。
+- [ ] 6 个 Bootstrap fixture 至少 4/6 成对偏好胜出，性能/事实/a11y 无回退；扩至 12 后再设多人盲测门。
 
 ### 33.4 模型、运维与公开发布前门
 
 - [ ] MODEL-0 保持 currentRoute 行为；Agent 卡不再散落型号。
-- [ ] targetRoute 按 §23 接通、capability probe、30×3 shadow、canary 和自动回滚；无证据不晋级。
+- [ ] MODEL-1 候选完成 capability probe 与 6–12 样本报告；只有成为 evaluatedCandidate 才可申请后续 30×3/shadow/canary，未批准不得改 promotedRoute。
 - [ ] 每个 Release 可追溯 model snapshot、routePolicy、prompt/schema/rubric 和 accepted-artifact cost。
 - [ ] PublishReview、域名 ownership/tombstone、询盘隐私/滥用、Claim 过期维护、taken-down/appeal 在首次公开发布前可用。
-- [ ] Readdy/其他来源、字体、图标、图片、视频、音乐和音频的许可/来源/撤权可审计。
+- [ ] Readdy/其他来源、字体、图标、图片、视频、音乐和音频的许可/来源/撤权可审计；Tier B 原始输出未进入生产 RAG/训练，聚合规则有多源证据。
 
 ### 33.5 M3 媒体完成门（不阻断 M1）
 
-- [ ] Seedance Shot job、取消/重试/成本/QA/静态降级可用；Veo 仅按 policy 进入 premium/shadow。
+- [ ] MF-1 的 MediaJob/AssetUsage 已由视频真实消费者驱动落地；Seedance Shot job、取消/重试/成本/QA/静态降级可用，Veo 仅按 policy 进入 premium/shadow。
 - [ ] 旁白、转写、字幕、poster、reduced-motion 和移动端码率完整；无声音克隆。
 - [ ] 产品/Logo/人物/文字时序 QA 通过；失败只重做 Shot，回滚恢复整套媒体。
 
@@ -2419,7 +2337,7 @@ DesignCatalog 发布使用语义版本：
 
 ## 34. v2 与 v3 之外主动补齐的风险面
 
-以下事项在早期文档中容易被拆散，v3.1 将其变成实施检查项：
+以下事项在早期文档中容易被拆散，v3.2 将其变成实施检查项：
 
 1. **变更影响图**：Claim、Offering、Asset、Pack、Family、组件、Renderer、模型下线都能反查受影响 Release 并创建维护任务。
 2. **人工编辑三方合并**：增量重建比较 base/current/generated；锁定字段不覆盖，未锁定冲突生成建议，不 last-write-wins。
@@ -2433,6 +2351,11 @@ DesignCatalog 发布使用语义版本：
 10. **询盘交付可靠性**：邮件/CRM 失败可重试；Inquiry 表是数据真相；反垃圾不能误删原始审计记录。
 11. **可访问性持续性**：人工编辑和实验变体也要过 a11y，不只初始 AI 生成通过。
 12. **冻结获客、保留共享核心**：不开发获客新功能，但 Company/Claim/Offering/Outbox/Usage 等共享域继续作为独立站依赖，不能复制或破坏。
+13. **权威与时间漂移**：每个 PR 记录 asBuilt SHA、决策版本和消费者；设计稿中的“当前”不能覆盖后续合并事实。
+14. **单源设计支配**：规则必须多源聚合并过视觉/结构/代码相似度门；任何一个 Tier B 来源都不能主导可识别模板。
+15. **训练与运行数据混用**：DesignObservation、生产 DesignRule、训练语料和用户站点数据分别有 retention/trainingAllowed；默认不因“可访问”推导“可训练”。
+16. **测试分支反向定规**：视觉试验可贡献原创实现和证据，但共享合同由主线 ADR/contract PR 决定；选择性提取而非整包覆盖。
+17. **只有展示、没有转化**：首次公开发布前必须有最小 inquiry/consent/outbox/anti-abuse；视觉提升不能以丢失询盘闭环为代价。
 
 ---
 
@@ -2445,6 +2368,9 @@ DesignCatalog 发布使用语义版本：
 - [Relume sitemap workflow](https://www.relume.io/resources/docs/building-a-sitemap-with-ai)
 - [Relume style guide workflow](https://www.relume.io/resources/docs/concept-creation-using-the-relume-style-guide-builder)
 - [Astro Themes](https://astro.build/themes/)
+- [shadcn/ui（MIT）](https://github.com/shadcn-ui/ui)
+- [daisyUI（MIT）](https://github.com/saadeghi/daisyui)
+- [Flowbite open-source（MIT；Pro 另有授权）](https://github.com/themesberg/flowbite)
 - [Design Tokens Community Group](https://www.designtokens.org/)
 - [DTCG 2025.10 stable technical reports](https://www.designtokens.org/TR/2025.10/)
 - [Playwright visual comparisons](https://playwright.dev/docs/test-snapshots)
@@ -2452,10 +2378,12 @@ DesignCatalog 发布使用语义版本：
 - [Web Vitals](https://web.dev/articles/vitals)
 - [SPDX License List](https://spdx.org/licenses/)
 - [C2PA](https://c2pa.org/)
+- [EU Commission：AI-generated content transparency / Article 50](https://digital-strategy.ec.europa.eu/en/policies/code-practice-ai-generated-content)
+- [EU Commission：transparent AI systems FAQ](https://digital-strategy.ec.europa.eu/en/faqs/guidelines-and-code-practice-transparent-ai-systems)
 - [OpenAI Models：GPT-5.6 Sol / Terra / Luna](https://developers.openai.com/api/docs/models)
 - [OpenAI Model Comparison](https://developers.openai.com/api/docs/models/compare)
 - [GPT Image 2](https://developers.openai.com/api/docs/models/gpt-image-2)
-- [GPT-4o mini TTS](https://developers.openai.com/api/docs/models/gpt-4o-mini-tts)
+- [GPT-4o mini TTS（仅用于生命周期/迁移复核，不是 v3.2 生产终选）](https://developers.openai.com/api/docs/models/gpt-4o-mini-tts)
 - [GPT-4o Transcribe](https://developers.openai.com/api/docs/models/gpt-4o-transcribe)
 - [omni-moderation](https://developers.openai.com/api/docs/models/omni-moderation-latest)
 - [Gemini 3.5 Flash](https://ai.google.dev/gemini-api/docs/models/gemini-3.5-flash)
@@ -2471,7 +2399,12 @@ DesignCatalog 发布使用语义版本：
 - [Seedream 5.0 Lite](https://www.volcengine.com/docs/82379/1824121)
 - [Seedance 2.0 API](https://www.volcengine.com/docs/82379/1520757)
 - [BGE-M3](https://huggingface.co/BAAI/bge-m3)
-- [仓库 task-routes.ts 基线](https://github.com/mlhjyx/global-backend/blob/9dc84f27598c5e1f34672790c1651935f0ae8a96/apps/api/src/site-builder/agents/task-routes.ts)
-- [仓库 schema.prisma 基线](https://github.com/mlhjyx/global-backend/blob/9dc84f27598c5e1f34672790c1651935f0ae8a96/packages/db/prisma/schema.prisma)
+- [仓库审查基线 0737fee](https://github.com/mlhjyx/global-backend/commit/0737fee6d5cc52c46124639a5fe87f8300fdb45f)
+- [PR #114：DeepSeek V4 显式路由](https://github.com/mlhjyx/global-backend/pull/114)
+- [PR #115：双人协同事实源](https://github.com/mlhjyx/global-backend/pull/115)
+- [PR #117：DQ-1 SiteSpec 1.0.0](https://github.com/mlhjyx/global-backend/pull/117)
+- [PR #118：contracts build hygiene](https://github.com/mlhjyx/global-backend/pull/118)
+- [仓库 task-routes.ts 审查基线](https://github.com/mlhjyx/global-backend/blob/0737fee6d5cc52c46124639a5fe87f8300fdb45f/apps/api/src/site-builder/agents/task-routes.ts)
+- [仓库 schema.prisma 审查基线](https://github.com/mlhjyx/global-backend/blob/0737fee6d5cc52c46124639a5fe87f8300fdb45f/packages/db/prisma/schema.prisma)
 
 > 实施注意：DTCG 2025.10 可作为 token 交换概念参考；2026 的草案不是稳定实现依据。M1 使用内部受控子集即可，不需要为了标准化重构现有全部主题代码。
