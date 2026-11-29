@@ -166,6 +166,8 @@ export {
   DEFAULT_ENRICH_MAX_COST_CNY,
   DEFAULT_USD_TO_CNY_RATE,
   EMPTY_SUMMARY_MIN_CHARS,
+  formatSafeEnrichErrorReason,
+  isFatalPlatformEnrichError,
   parseEnrichEmptyFactsArgs,
   resolveCrawlerBaseUrl,
   resolvePlatformFactsWriterDatabaseUrl,

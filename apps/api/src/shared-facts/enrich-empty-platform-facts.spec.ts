@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createCliEntityGraphRepository } from '../../../../scripts/enrich-empty-platform-facts.mts';
 import { InMemoryEntityGraphRepository } from './entity-graph-inmemory.repository';
-import { EMBEDDING_DIMENSIONS } from './entity-graph-model';
+import { EMBEDDING_DIMENSIONS, sanitizeEntityGraphFact } from './entity-graph-model';
 import {
+  formatSafeEnrichErrorReason,
+  isFatalPlatformEnrichError,
   parseEnrichEmptyFactsArgs,
   resolveCrawlerBaseUrl,
   resolvePlatformFactsWriterDatabaseUrl,
@@ -9,6 +12,7 @@ import {
   type EmptyPlatformFactCandidateRow,
   type EnrichWebsiteFetchResult,
 } from './enrich-empty-platform-facts';
+import { PostgresEntityGraphRepository } from './postgres-entity-graph.repository';
 
 function makeCandidateRow(
   domain: string,
@@ -266,5 +270,200 @@ describe('enrich-empty-platform-facts (Wave 3 Issue #4 CLI helper)', () => {
     expect(stats.skippedRobotsCount).toBe(1);
     expect(stats.skippedWafOrEmptyCount).toBe(1);
     expect(extractProfile).not.toHaveBeenCalled();
+  });
+
+  it('CLI repo factory binds (db, db) in execute mode and (db, undefined) in dry-run mode', async () => {
+    const sqlClient = {
+      $queryRaw: vi.fn(async () => []),
+      $executeRaw: vi.fn(async () => 1),
+    };
+    const now = new Date('2026-11-29T08:00:00.000Z');
+    const sanitized = sanitizeEntityGraphFact(
+      {
+        domain: 'solar-factory-check.de',
+        homepageUrl: 'https://solar-factory-check.de/',
+        legalName: 'Solar Factory Check GmbH',
+        country: 'DE',
+        tradeRole: 'distributor',
+        websiteSummary:
+          'Wholesale distributor of photovoltaic modules, hybrid inverters, and battery storage systems across Germany and Austria.',
+        sourceKind: 'public_web_streaming',
+      },
+      { now },
+    );
+    expect(sanitized.accepted).toBe(true);
+    if (!sanitized.accepted) throw new Error('expected clean fact');
+
+    const executeRepo = createCliEntityGraphRepository(sqlClient, 'execute');
+    const upsertResult = await executeRepo.upsertEntityGraphFact(sanitized.fact, {
+      nowMs: now.getTime(),
+    });
+    expect(upsertResult.written).toBe(true);
+    expect(sqlClient.$executeRaw).toHaveBeenCalledTimes(1);
+
+    const dryRunRepo = createCliEntityGraphRepository(sqlClient, 'dry-run');
+    await expect(
+      dryRunRepo.upsertEntityGraphFact(sanitized.fact, { nowMs: now.getTime() }),
+    ).rejects.toThrow('ADR003_PLATFORM_WRITER_REQUIRED');
+    expect(sqlClient.$executeRaw).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails fast before any web/LLM/embedding calls when given a read-only PostgresEntityGraphRepository', async () => {
+    const sqlClient = {
+      $queryRaw: vi.fn(async () => [
+        makeCandidateRow('alpha-solar.de'),
+        makeCandidateRow('beta-solar.de'),
+        makeCandidateRow('gamma-solar.de'),
+      ]),
+      $executeRaw: vi.fn(async () => 0),
+    };
+    // Intentionally misconfigured 1-arg repository (missing writer).
+    const readOnlyRepo = new PostgresEntityGraphRepository(sqlClient);
+    const fetchWebsite = vi.fn(async (row: EmptyPlatformFactCandidateRow) =>
+      makeFetchedWebsite(row.domain),
+    );
+    const extractProfile = vi.fn();
+    const embeddings = {
+      model: 'text-embedding-3-large',
+      version: 'v1',
+      embed: vi.fn(),
+    };
+
+    await expect(
+      runEnrichEmptyPlatformFacts({
+        db: sqlClient,
+        repo: readOnlyRepo,
+        fetchWebsite,
+        extractProfile,
+        embeddings,
+        options: parseEnrichEmptyFactsArgs(['--execute', '--concurrency=1', '--max-cost-cny=5']),
+      }),
+    ).rejects.toThrow('ADR003_PLATFORM_WRITER_REQUIRED');
+
+    // Zero wasted web/LLM/embedding calls when writer is missing!
+    expect(fetchWebsite).not.toHaveBeenCalled();
+    expect(extractProfile).not.toHaveBeenCalled();
+    expect(embeddings.embed).not.toHaveBeenCalled();
+  });
+
+  it('re-throws fatal writer errors (ADR003_PLATFORM_WRITER_REQUIRED / PG 42501) inside the worker loop instead of swallowing into errorCount', async () => {
+    const makeExtracted = (domain: string) => ({
+      legalName: 'Solar GmbH',
+      tradeRole: 'distributor' as const,
+      summary:
+        'Wholesale distributor of photovoltaic modules, hybrid inverters, and battery storage systems across Germany.',
+      productTags: ['photovoltaic modules'],
+      certifications: ['IEC 61215'],
+      partnerBrands: ['SMA'],
+      applicationSegments: ['C&I solar'],
+      endMarkets: ['DE'],
+      roleEmails: [`sales@${domain}`],
+      switchboardPhones: ['+49 89 55501928'],
+      supplierPortalUrl: null,
+      inquiryFormUrl: `https://${domain}/contact`,
+      contactPageUrl: `https://${domain}/contact`,
+      impressumUrl: `https://${domain}/impressum`,
+      linkedinCompanyUrl: null,
+      costUsd: 0.001,
+    });
+
+    for (const fatalErr of [
+      new Error('ADR003_PLATFORM_WRITER_REQUIRED'),
+      Object.assign(new Error('permission denied for table company_fact'), {
+        code: 'P2010',
+        meta: { code: '42501', message: 'ERROR: permission denied for table company_fact' },
+      }),
+    ]) {
+      expect(isFatalPlatformEnrichError(fatalErr)).toBe(true);
+      const db = {
+        $queryRaw: vi.fn(async () => [
+          makeCandidateRow('first-solar.de'),
+          makeCandidateRow('second-solar.de'),
+          makeCandidateRow('third-solar.de'),
+        ]),
+        $executeRaw: vi.fn(async () => 0),
+      };
+      const extractProfile = vi.fn(async (row: EmptyPlatformFactCandidateRow) =>
+        makeExtracted(row.domain),
+      );
+      const onDomainError = vi.fn();
+
+      await expect(
+        runEnrichEmptyPlatformFacts({
+          db,
+          repo: {
+            upsertEntityGraphFact: vi.fn(async () => {
+              throw fatalErr;
+            }),
+          },
+          fetchWebsite: async (row) => makeFetchedWebsite(row.domain),
+          extractProfile,
+          onDomainError,
+          options: parseEnrichEmptyFactsArgs(['--execute', '--concurrency=1', '--max-cost-cny=5']),
+        }),
+      ).rejects.toThrow(fatalErr.message);
+
+      // Stopped after first row — never burned tokens on remaining rows!
+      expect(extractProfile).toHaveBeenCalledTimes(1);
+      expect(onDomainError).not.toHaveBeenCalled();
+    }
+  });
+
+  it('logs credential/email-redacted reasons for non-fatal per-domain errors and continues enriching remaining rows', async () => {
+    const db = {
+      $queryRaw: vi.fn(async () => [
+        makeCandidateRow('transient-fail.de'),
+        makeCandidateRow('healthy-solar.de'),
+      ]),
+      $executeRaw: vi.fn(async () => 0),
+    };
+    const repo = new InMemoryEntityGraphRepository();
+    const loggedErrors: Array<{ readonly domain: string; readonly reason: string }> = [];
+
+    const stats = await runEnrichEmptyPlatformFacts({
+      db,
+      repo,
+      fetchWebsite: async (row) => makeFetchedWebsite(row.domain),
+      extractProfile: async (row) => {
+        if (row.domain === 'transient-fail.de') {
+          throw new Error(
+            'gateway 502 via postgresql://writer:supersecret@db:5432/g contact max@transient-fail.de sk-secret123456789',
+          );
+        }
+        return {
+          legalName: 'Healthy Solar GmbH',
+          tradeRole: 'distributor',
+          summary:
+            'Wholesale distributor of photovoltaic modules, hybrid inverters, and battery storage systems across Germany.',
+          productTags: ['photovoltaic modules'],
+          certifications: ['IEC 61215'],
+          partnerBrands: ['SMA'],
+          applicationSegments: ['C&I solar'],
+          endMarkets: ['DE'],
+          roleEmails: [`sales@${row.domain}`],
+          switchboardPhones: ['+49 89 55501928'],
+          supplierPortalUrl: null,
+          inquiryFormUrl: `https://${row.domain}/contact`,
+          contactPageUrl: `https://${row.domain}/contact`,
+          impressumUrl: `https://${row.domain}/impressum`,
+          linkedinCompanyUrl: null,
+          costUsd: 0.001,
+        };
+      },
+      onDomainError: (info) => loggedErrors.push(info),
+      options: parseEnrichEmptyFactsArgs(['--execute', '--concurrency=1', '--max-cost-cny=5']),
+    });
+
+    expect(stats.errorCount).toBe(1);
+    expect(stats.enrichedCount).toBe(1);
+    expect(loggedErrors).toHaveLength(1);
+    expect(loggedErrors[0]!.domain).toBe('transient-fail.de');
+    expect(loggedErrors[0]!.reason).toContain('gateway 502');
+    expect(loggedErrors[0]!.reason).not.toContain('supersecret');
+    expect(loggedErrors[0]!.reason).not.toContain('max@transient-fail.de');
+    expect(loggedErrors[0]!.reason).not.toContain('sk-secret123456789');
+    expect(formatSafeEnrichErrorReason(new Error('ADR003_PLATFORM_WRITER_REQUIRED'))).toBe(
+      'Error: ADR003_PLATFORM_WRITER_REQUIRED',
+    );
   });
 });

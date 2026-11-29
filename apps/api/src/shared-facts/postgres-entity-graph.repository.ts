@@ -308,6 +308,11 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
     return this.writer;
   }
 
+  /** Pre-flight fail-closed check for write-mode callers before spending external tokens. */
+  assertWriterConfigured(): void {
+    this.requireWriter();
+  }
+
   async getByDomain(normalizedDomain: string, opts: EntityGraphGetOptions = {}): Promise<EntityGraphFact | null> {
     const nowMs = opts.nowMs ?? Date.now();
     const rows = await this.reader.$queryRaw<EntityGraphDbRow[]>`
