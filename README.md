@@ -41,7 +41,7 @@ docker-compose.yml   10 服务：PG/Redis/new-api/openox-video-compat/crawl4ai/M
 
 ## 本地起步
 
-宿主是 xin（原生 Ubuntu 26.04），WSL 已于 2026-09-23 停用，xin 是唯一开发与运行机器。本机起停服务、密钥位置与已知陷阱以 `/global/CLAUDE.md` 为准；其中的工作区工具 `gctl`（`/global/local-config/bin/gctl`）封装了下面各档所需的 launcher 与 `--env-file` 注入 —— **裸跑 `docker compose -p global up -d` 会因缺少必需变量失败**。
+宿主是 xin（原生 Ubuntu 26.04），WSL 已于 2026-09-23 停用，xin 是唯一开发与运行机器。本机起停服务、密钥位置与已知陷阱以 `/global/AGENTS.md` 与工作区 RUNBOOK（§0 速查）为准；其中的工作区工具 `gctl`（`/global/local-config/bin/gctl`）封装了下面各档所需的 launcher 与 `--env-file` 注入 —— **裸跑 `docker compose -p global up -d` 会因缺少必需变量失败**。
 
 工具链：Node 22、pnpm 9.15.9（由 `package.json` 的 `packageManager` 锁定，`corepack enable` 即可）、Docker（本机工具用 `DOCKER_CONTEXT=default`），与 CI 一致。
 
