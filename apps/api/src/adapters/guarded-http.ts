@@ -178,15 +178,31 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
     const attachedSockets = new Set<Socket>();
 
     const teardown = () => {
-      if (activeResponse && !activeResponse.destroyed) {
-        activeResponse.destroy();
+      if (
+        activeResponse &&
+        !activeResponse.destroyed &&
+        typeof activeResponse.destroy === 'function'
+      ) {
+        try {
+          activeResponse.destroy();
+        } catch {
+          /* ignore teardown error after settlement */
+        }
       }
-      if (request && !request.destroyed) {
-        request.destroy();
+      if (request && !request.destroyed && typeof request.destroy === 'function') {
+        try {
+          request.destroy();
+        } catch {
+          /* ignore teardown error after settlement */
+        }
       }
       for (const socket of attachedSockets) {
-        if (!socket.destroyed) {
-          socket.destroy();
+        if (!socket.destroyed && typeof socket.destroy === 'function') {
+          try {
+            socket.destroy();
+          } catch {
+            /* ignore teardown error after settlement */
+          }
         }
       }
     };
@@ -195,8 +211,11 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
       if (settled) return;
       settled = true;
       if (deadline) clearTimeout(deadline);
-      teardown();
-      reject(error);
+      try {
+        teardown();
+      } finally {
+        reject(error);
+      }
     };
 
     const finishResolve = (value: PinnedHttpResult) => {

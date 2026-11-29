@@ -370,4 +370,27 @@ describe('guarded-http deterministic multi-error, socket teardown, and async loo
     await new Promise<void>((resolve) => process.nextTick(resolve));
     expect(postDestroyCb).toHaveBeenCalledTimes(0);
   });
+
+  it('still rejects cleanly when request.destroy throws or is absent during teardown', async () => {
+    const res = new FakeResponse(200, { 'content-length': '999999' });
+    mockHttpsRequest.mockImplementation((options: RequestOptions, cb?: (res: IncomingMessage) => void) => {
+      const req = new FakeClientRequest(options, cb);
+      // Simulate a minimal stub without destroy() or throwing during teardown
+      (req as unknown as { destroy?: unknown }).destroy = undefined;
+      req.onEnd = () => {
+        queueMicrotask(() => {
+          req.onResponse?.(res as unknown as IncomingMessage);
+        });
+      };
+      return req;
+    });
+
+    await expect(
+      requestPublicHttp(
+        'https://minimal-stub.example/',
+        { timeoutMs: 2_000, maxBytes: 128 },
+        { resolver: dualStackResolver },
+      ),
+    ).rejects.toMatchObject({ name: 'EgressBlockedError', code: 'response_too_large' });
+  });
 });
