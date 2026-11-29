@@ -1,10 +1,13 @@
 #!/usr/bin/env node
 /**
- * Render a standardized Chinese PR body (matching .github/pull_request_template.md)
+ * Render a standardized Chinese PR body draft (matching .github/pull_request_template.md)
  * from a validated docs/roadmap/changelog.d/<YYYY-MM-DD>-<slug>.md fragment.
  *
+ * Unverified checks and conditional sections remain unchecked / marked 待填写
+ * until the author confirms and completes them against actual evidence.
+ *
  * Usage:
- *   node scripts/pr-body-from-changelog.mjs <fragment-path> [--base-sha <sha>] [--out <file>]
+ *   node scripts/pr-body-from-changelog.mjs <fragment-path> [--base-sha <sha>] [--out <file>] [--metric-impact <text>] [--compliance <text>]
  */
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -83,26 +86,39 @@ function splitBullets(sectionText, fallback) {
 }
 
 /**
- * Render a complete Markdown PR body matching .github/pull_request_template.md
- * with the product-owner summary at the top.
+ * Render a Markdown PR body draft matching .github/pull_request_template.md
+ * with the product-owner summary at the top. Never marks unverified checks as
+ * passed or asserts conditional sections as unaffected without explicit input.
  */
 export function renderPrBodyFromFragment(markdown, options = {}) {
   const parsed = parseChangelogFragment(markdown);
   const baseSha = options.baseSha || "main";
   const fragmentPath = options.fragmentPath || "docs/roadmap/changelog.d/<YYYY-MM-DD>-<slug>.md";
-  const why = parsed.sections.get("起因") || parsed.title || "待补充";
+  const why = parsed.sections.get("起因") || parsed.title || "待填写";
   const what = parsed.sections.get("改动") || "";
-  const tests = parsed.sections.get("测试") || "待补充本地与 CI 验证结果";
-  const notDone = parsed.sections.get("未做") || "无";
+  const testsRaw = (parsed.sections.get("测试") || "").trim();
+  const notDone = parsed.sections.get("未做") || "待填写";
+
   const benefit = options.benefit || `${parsed.title || why}`;
-  const unchanged = options.unchanged || "不改外部 API 契约、不改主分支 ruleset 必需检查清单、不改存量运行数据。";
-  const risk = options.risk || "单 PR 原子回退（`git revert` 即可恢复原状）。";
-  const recommendation = options.recommendation || "合并 —— 全部必需 CI 检查与本地治理门均通过。";
-  const metricImpact = options.metricImpact || "不涉及：未改动度量口径或数据链路。";
-  const compliance = options.compliance || "不涉及：未涉及新增数据源、联系人或抓取。";
+  const unchanged = options.unchanged || "待填写（明确本次没有改变的范围）";
+  const risk = options.risk || "待填写（风险与回退方式）";
+  const recommendation =
+    options.recommendation ||
+    "待填写（合并 / 暂缓 / 需要你决定 —— 理由：待核对当前 head 必需 CI 与审查结果）";
+  const stageWriteback =
+    options.stageWriteback || "待填写（否：原因 / 是：已更新文档）";
+  const metricImpact =
+    options.metricImpact ||
+    "待填写（不涉及时写「不涉及：<一句原因>」；涉及时按 docs/metrics/metric-dictionary.md 填写指标 ID、口径是否升版本、是否重跑金标）";
+  const compliance =
+    options.compliance ||
+    "待填写（不涉及时写「不涉及：<一句原因>」；涉及时说明数据分级、访问路径、robots/ToS 与再分发限制）";
 
   const changeLines = splitBullets(what, parsed.title || "详见改动 diff").join("\n");
-  const riskLines = splitBullets(notDone, "无").join("\n");
+  const riskLines = splitBullets(notDone, "待填写").join("\n");
+  const testsSummary = testsRaw
+    ? testsRaw.replace(/\n+/g, "；")
+    : "待填写（片段未记录测试详情）";
 
   return [
     "## 给产品负责人的说明",
@@ -123,14 +139,26 @@ export function renderPrBodyFromFragment(markdown, options = {}) {
     "## 文档与阶段回写",
     "",
     `- 本次事实基线：\`origin/main@${baseSha}\``,
-    "- 是否触发阶段回写：否（原因：未跨越对外发布或阶段验收门，阶段状态文档不变）",
+    `- 是否触发阶段回写：${stageWriteback}`,
     "",
     "## 测试 / 验证",
     "",
-    "- [x] `pnpm --filter @global/api build` 与 `pnpm --filter @global/api test`",
-    `- [x] 校验详情：${tests.replace(/\n+/g, "；")}`,
-    `- [x] changelog 片段：\`${fragmentPath}\``,
-    "- [ ] `gitleaks` 无告警，当前 head 的 CI 必需检查全绿",
+    "<!-- 草稿由 changelog 片段生成：请按本次变更类型保留适用分组、删去无关分组，仅对已实测通过的项改为 [x]，并注明未验证项 -->",
+    "",
+    `- 片段记录的验证（来源：\`${fragmentPath}\`，待作者按实测核对并补全）：${testsSummary}`,
+    "- 通用：",
+    "  - [ ] `gitleaks` 无告警，当前 head 的 CI 必需检查全绿",
+    "- 纯文档 / 规则（`docs/`、根 Markdown）：",
+    "  - [ ] `pnpm docs:verify` 与 `node --test scripts/governance-document-drift.spec.mjs`",
+    "- 常规代码（`apps/`、`packages/`、`scripts/`、`infra/` 或根构建/运行时文件）：",
+    `  - [ ] 推送前文档与治理快门（按 \`/global/AGENTS.md\` §2）：\`pnpm docs:verify\`、\`node --test scripts/governance-document-drift.spec.mjs\`、changelog 片段（\`${fragmentPath}\`，需 \`node scripts/governance-changelog-fragments.mjs require --base origin/main --head HEAD\` 通过）；涉及治理、workflow 或政策时另跑 \`pnpm governance:verify\``,
+    "  - [ ] 本地构建与单测：`pnpm --filter @global/api build`、`pnpm --filter @global/api test`，以及按 `/global/AGENTS.md` §2 与 `docs/shared/development-process.md` §2B-2 执行的 `gctl check`",
+    "  - [ ] 涉及 provider / 采集 / 富集且获授权时：附真源 `verify-*.mts` 命令与结果（否则写明未运行原因）",
+    "- 数据库 / 迁移（`packages/db/`）：",
+    "  - [ ] `pnpm --filter @global/db exec prisma validate` 与 `pnpm --filter @global/db generate`",
+    "  - [ ] `node scripts/run-db-tests.mjs --group service`（及受影响的 RLS 用例；仅对获批的一次性 PostgreSQL 运行，命令会按 `DATABASE_URL` 连管理员端建库并应用迁移，不得连共享库）",
+    "- 合同变更（`packages/contracts/`）：",
+    "  - [ ] `pnpm --filter @global/contracts build` 与 `pnpm contracts:lint`（OpenAPI 变更同步说明下游影响）",
     "",
     "## 指标影响（改动度量口径或数据链路时必填）",
     "",
@@ -164,12 +192,18 @@ function main(argv) {
   let fragmentArg = "";
   let baseSha = "";
   let outFile = "";
+  let metricImpact = "";
+  let compliance = "";
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--base-sha") {
       baseSha = argv[++i] ?? "";
     } else if (arg === "--out") {
       outFile = argv[++i] ?? "";
+    } else if (arg === "--metric-impact") {
+      metricImpact = argv[++i] ?? "";
+    } else if (arg === "--compliance") {
+      compliance = argv[++i] ?? "";
     } else if (!arg.startsWith("-") && !fragmentArg) {
       fragmentArg = arg;
     } else {
@@ -178,7 +212,7 @@ function main(argv) {
   }
   if (!fragmentArg) {
     console.error(
-      "Usage: node scripts/pr-body-from-changelog.mjs <fragment-path> [--base-sha <sha>] [--out <file>]",
+      "Usage: node scripts/pr-body-from-changelog.mjs <fragment-path> [--base-sha <sha>] [--out <file>] [--metric-impact <text>] [--compliance <text>]",
     );
     process.exit(2);
   }
@@ -187,6 +221,8 @@ function main(argv) {
   const rendered = renderPrBodyFromFragment(content, {
     baseSha: baseSha || detectOriginMainSha(process.cwd()),
     fragmentPath: fragmentArg.replace(/\\/g, "/"),
+    ...(metricImpact ? { metricImpact } : {}),
+    ...(compliance ? { compliance } : {}),
   });
   if (outFile) {
     writeFileSync(resolve(process.cwd(), outFile), rendered, "utf8");

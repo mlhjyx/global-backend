@@ -33,13 +33,12 @@
 - 纯文档 / 规则（`docs/`、根 Markdown）：
   - [ ] `pnpm docs:verify` 与 `node --test scripts/governance-document-drift.spec.mjs`
 - 常规代码（`apps/`、`packages/`、`scripts/`、`infra/` 或根构建/运行时文件）：
-  - [ ] `pnpm --filter @global/api build` 与 `pnpm --filter @global/api test`
-  - [ ] `docs/roadmap/changelog.d/<YYYY-MM-DD>-<slug>.md`（`node scripts/governance-changelog-fragments.mjs require --base origin/main --head HEAD` 通过）
-  - [ ] 涉及治理、workflow 或政策时：`pnpm governance:verify`
+  - [ ] 推送前文档与治理快门（按 `/global/AGENTS.md` §2）：`pnpm docs:verify`、`node --test scripts/governance-document-drift.spec.mjs`、`docs/roadmap/changelog.d/<YYYY-MM-DD>-<slug>.md`（`node scripts/governance-changelog-fragments.mjs require --base origin/main --head HEAD` 通过）；涉及治理、workflow 或政策时另跑 `pnpm governance:verify`
+  - [ ] 本地构建与单测：`pnpm --filter @global/api build`、`pnpm --filter @global/api test`，以及按 `/global/AGENTS.md` §2 与 `docs/shared/development-process.md` §2B-2 执行的 `gctl check`
   - [ ] 涉及 provider / 采集 / 富集且获授权时：附真源 `verify-*.mts` 命令与结果（否则写明未运行原因）
 - 数据库 / 迁移（`packages/db/`）：
   - [ ] `pnpm --filter @global/db exec prisma validate` 与 `pnpm --filter @global/db generate`
-  - [ ] `node scripts/run-db-tests.mjs --group service`（及受影响的 RLS 用例）
+  - [ ] `node scripts/run-db-tests.mjs --group service`（及受影响的 RLS 用例；仅对获批的一次性 PostgreSQL 运行，命令会按 `DATABASE_URL` 连管理员端建库并应用迁移，不得连共享库）
 - 合同变更（`packages/contracts/`）：
   - [ ] `pnpm --filter @global/contracts build` 与 `pnpm contracts:lint`（OpenAPI 变更同步说明下游影响）
 
