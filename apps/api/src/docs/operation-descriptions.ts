@@ -183,6 +183,8 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
     'M2 反馈闭环：按来源/渠道/行业/国家聚合的接受率与拒绝理由分布，以及 ICP 建议卡（只给建议，人工采纳后才改 ICP）。',
   'POST /api/v1/icps/{icpId}/feedback/recompute':
     '重算该 ICP 的反馈聚合（幂等；通常由接受/拒绝动作自动触发，这里是手动补偿入口）。',
+  'POST /api/v1/icps/outcomes/outreach':
+    '外联与商机自适应反馈入口（Wave 4 Pillar 5.3）：以标准租户 Bearer JWT（acquisition:review）接收正向询盘回复（outreach_reply_positive）、商机建立/赢单（opportunity_created/opportunity_won）或硬退信（outreach_hard_bounce）信号（严禁传入未脱敏个人邮箱或姓名；icpId 与 leadId 至少提供其一），按 eventId 幂等去重，追加写 lead_outcome、校准 ICP 打分偏置与来源质量 EMA，并记录零 PII 记忆事件。参数非法返回 400 VALIDATION_ERROR，线索/ICP 不存在返回 404 NOT_FOUND，线索与 ICP 不匹配返回 409 ICP_LEAD_MISMATCH。',
   'GET /api/v1/discovery-runs/{runId}/events':
     'run 进度事件（append-only，按 seq 增量拉取）：阶段开始/完成、公司进出阶段、预算耗尽、租约跳过、run 收尾。用 ?after=<上次的 nextAfter> 断点续拉，事件可重放。',
   'GET /api/v1/discovery-runs/{runId}/jobs':

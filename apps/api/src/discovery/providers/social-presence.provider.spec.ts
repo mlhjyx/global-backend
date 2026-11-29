@@ -4,6 +4,8 @@ import { textMentionsDomain } from './social-role-lexicon';
 import {
   buildSocialDorks,
   choosePersonTitle,
+  compactExaPeopleQuery,
+  EXA_PEOPLE_QUERY_MAX_CHARS,
   htmlToVisibleText,
   isEuOrUkLinkedinBlocked,
   isSocialLoginWall,
@@ -889,5 +891,61 @@ describe('social presence M2b: archive copies and live public pages (D1)', () =>
       expect(result.diagnostics).toMatchObject({ social_l2_jurisdiction_blocked: 1 });
       expect(result.contacts[0]).toMatchObject({ fullName: 'Mario Rossi', license: 'public-index' });
     }
+  });
+
+  it('Run 6 Tail #2 regression: compacts over-long Exa People buying-committee queries cleanly <= 300 chars on token boundaries preserving company, domain, and priority roles', async () => {
+    const longCompany = {
+      name: 'Süddeutsche Photovoltaik Energie- und Gebäudetechnik Großhandelsgesellschaft mbH & Co. KG',
+      domain: 'sueddeutsche-photovoltaik-grosshandel.de',
+      country: 'DE',
+    };
+    const overlongRaw = `${longCompany.name} ${longCompany.domain} ` +
+      '"Head of Procurement" OR "Leiter Einkauf" OR "Einkaufsleiter" OR "Purchasing Manager" OR "Supply Chain Director" ' +
+      '"Technischer Leiter" OR "Head of Engineering" OR "Projektleiter Photovoltaik" OR "CTO" OR "System Architect" ' +
+      '"Geschäftsführer" OR "Managing Director" OR "Vorstand" OR "Prokurist" OR "CEO"';
+    expect(overlongRaw.length).toBeGreaterThan(EXA_PEOPLE_QUERY_MAX_CHARS);
+
+    const compacted = compactExaPeopleQuery({
+      rawQuery: overlongRaw,
+      companyName: longCompany.name,
+      domain: longCompany.domain,
+      country: longCompany.country,
+    });
+    expect(compacted.length).toBeGreaterThanOrEqual(1);
+    expect(compacted.length).toBeLessThanOrEqual(EXA_PEOPLE_QUERY_MAX_CHARS);
+    expect(compacted).toContain(longCompany.name);
+    expect(compacted).toContain(longCompany.domain);
+    // No unbalanced double quotes and no trailing dangling OR
+    expect((compacted.match(/"/gu) ?? []).length % 2).toBe(0);
+    expect(compacted).not.toMatch(/\bOR\s*$/iu);
+
+    // Extreme case: company name itself > 300 chars still preserves domain and never exceeds 300
+    const extreme = compactExaPeopleQuery({
+      rawQuery: 'x'.repeat(400),
+      companyName: 'Very Long International Photovoltaic Solutions Engineering '.repeat(8),
+      domain: 'extreme-solar.de',
+      country: 'DE',
+    });
+    expect(extreme.length).toBeLessThanOrEqual(EXA_PEOPLE_QUERY_MAX_CHARS);
+    expect(extreme).toContain('extreme-solar.de');
+
+    // End-to-end adapter call verifies social.search_exa_people receives <= 300 chars
+    const seenExaQueries: string[] = [];
+    const invoke = vi.fn(async (tool: string, input: { query?: string }) => {
+      if (tool === 'social.search_exa_people') {
+        seenExaQueries.push(String(input.query ?? ''));
+        return { data: { results: [] }, costCents: 0 };
+      }
+      return { data: { results: [] }, costCents: 0 };
+    });
+    const adapter = new SocialPresenceContactAdapter({
+      broker: { invoke } as never,
+      extract: async () => [],
+    });
+    await adapter.discoverContacts(longCompany, { workspaceId: 'ws-1', runId: 'run-1' } as never);
+    expect(seenExaQueries).toHaveLength(1);
+    expect(seenExaQueries[0]!.length).toBeGreaterThan(0);
+    expect(seenExaQueries[0]!.length).toBeLessThanOrEqual(EXA_PEOPLE_QUERY_MAX_CHARS);
+    expect(seenExaQueries[0]).toContain(longCompany.domain);
   });
 });

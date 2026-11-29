@@ -3,6 +3,7 @@ import { cleanEmail } from '../acquisition/clean';
 import {
   blindContactKeyCandidates,
   decryptPii,
+  isEncryptedPii,
   PII_PURPOSE,
 } from '../compliance/pii-crypto';
 import {
@@ -296,6 +297,7 @@ export async function verifyDirectlyScrapedCompanyEmails(
         },
         select: {
           id: true,
+          type: true,
           value: true,
           sourceType: true,
           verificationState: true,
@@ -336,18 +338,51 @@ export async function verifyDirectlyScrapedCompanyEmails(
   const requestHashFor = (pointId: string, providerKey: string, value: string) =>
     buildVerificationRequestHash(pointId, providerKey, `${value}|${requestBucket}`);
 
+  const resolveMaybeEncryptedPii = (
+    raw: string,
+    purpose: string,
+  ): string => {
+    // PrismaService attaches `piiExtension`, which transparently decrypts
+    // `ContactPoint.value` and `CanonicalContact.fullName` inside `withWorkspace(...)`.
+    // Only invoke `decryptPii` when the field is still `enc:v1:` / `enc:v2:` ciphertext
+    // (e.g. direct/unextended Prisma client or test fixture), avoiding double-decryption
+    // `PII_PLAINTEXT_FALLBACK_FORBIDDEN` errors that previously dropped scraped emails.
+    return isEncryptedPii(raw)
+      ? decryptPii(raw, { workspaceId: input.workspaceId, purpose })
+      : raw;
+  };
+
   for (const point of candidates) {
     if (summary.costMicrousd >= maxCostMicrousd) break;
 
+    let email: string;
+    let contactFullName: string;
+    try {
+      email = resolveMaybeEncryptedPii(point.value, PII_PURPOSE.CONTACT_POINT_VALUE);
+      contactFullName = resolveMaybeEncryptedPii(
+        point.contact.fullName,
+        PII_PURPOSE.CANONICAL_CONTACT_FULL_NAME,
+      );
+    } catch (error) {
+      console.warn(
+        '[streaming-l2-verify] pii decrypt failed; skipping contact point',
+        error instanceof Error ? error.name : 'unknown',
+      );
+      continue;
+    }
+
+    const canonicalEmail = canonicalizeSuppressionValue('email', email);
+    const hashValueSeed = canonicalEmail ?? email.trim().toLowerCase();
+
     const candidateHashes = providers.map((provider) => ({
       provider,
-      requestHash: requestHashFor(point.id, provider.key, point.value),
+      requestHash: requestHashFor(point.id, provider.key, hashValueSeed),
     }));
     const resolverHash =
       catchAllResolver && catchAllResolver.isConfigured()
         ? {
             provider: catchAllResolver,
-            requestHash: requestHashFor(point.id, catchAllResolver.key, point.value),
+            requestHash: requestHashFor(point.id, catchAllResolver.key, hashValueSeed),
           }
         : null;
 
@@ -366,7 +401,7 @@ export async function verifyDirectlyScrapedCompanyEmails(
               : []),
             {
               providerKey: 'compliance_gate',
-              requestHash: requestHashFor(point.id, 'compliance_gate', point.value),
+              requestHash: requestHashFor(point.id, 'compliance_gate', hashValueSeed),
             },
           ],
         },
@@ -385,22 +420,6 @@ export async function verifyDirectlyScrapedCompanyEmails(
       continue;
     }
 
-    let email: string;
-    let contactFullName: string;
-    try {
-      email = decryptPii(point.value, {
-        workspaceId: input.workspaceId,
-        purpose: PII_PURPOSE.CONTACT_POINT_VALUE,
-      });
-      contactFullName = decryptPii(point.contact.fullName, {
-        workspaceId: input.workspaceId,
-        purpose: PII_PURPOSE.CANONICAL_CONTACT_FULL_NAME,
-      });
-    } catch {
-      continue;
-    }
-
-    const canonicalEmail = canonicalizeSuppressionValue('email', email);
     const domain = canonicalEmail
       ? canonicalizeSuppressionValue('domain', emailDomainOfAddress(canonicalEmail) ?? '')
       : null;
@@ -444,7 +463,7 @@ export async function verifyDirectlyScrapedCompanyEmails(
           detail: `lawful_basis_gate:${gate.reason}`,
           lawfulBasis: (lawfulBasis ?? null) as Record<string, unknown> | null,
           actorId,
-          requestHash: requestHashFor(point.id, 'compliance_gate', point.value),
+          requestHash: requestHashFor(point.id, 'compliance_gate', hashValueSeed),
         });
       });
       continue;
@@ -546,7 +565,7 @@ export async function verifyDirectlyScrapedCompanyEmails(
           costMicrousd: step.result.costMicrousd,
           lawfulBasis: (lawfulBasis ?? null) as Record<string, unknown> | null,
           actorId,
-          requestHash: requestHashFor(point.id, step.providerKey, point.value),
+          requestHash: requestHashFor(point.id, step.providerKey, hashValueSeed),
           latencyMs: step.result.latencyMs,
         });
         if (event.id) lastEventId = event.id;

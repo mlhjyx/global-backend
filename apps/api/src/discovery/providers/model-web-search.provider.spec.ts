@@ -407,4 +407,91 @@ describe('ModelWebSearchDiscoveryProvider', () => {
     expect(explorationCalls.length).toBeGreaterThan(0);
     expect(JSON.stringify(explorationCalls)).toContain('trade_side: distributor');
   });
+
+  it('Run 6 Tail #3 regression: prioritizes exact/www host evidence over subdomains and aligns record.domain with stripWww(provenance.sourceUrl) for policy binding', async () => {
+    const mixedHits = {
+      data: {
+        results: [
+          // Subdomain appears BEFORE www/exact hit in search results
+          { url: 'https://de.solar-alpha.de/produkte', title: 'Solar Alpha DE' },
+          { url: 'https://www.solar-alpha.de/impressum', title: 'Solar Alpha GmbH' },
+          // Subdomain-only hit (no apex hit at all)
+          { url: 'https://shop.beta-solar.de/wechselrichter', title: 'Beta Solar Shop' },
+          // Parent-domain hit when model guessed subdomain
+          { url: 'https://gamma-solar.de/about', title: 'Gamma Solar GmbH' },
+        ],
+      },
+      costCents: 0,
+      durableReceipt: SEARCH_RECEIPT,
+    };
+    const executionBroker = broker(async (_toolId, _input, ctx) => {
+      ctx.onDurableReceipt?.('searxng.search', SEARCH_RECEIPT);
+      return mixedHits;
+    });
+    const confirmAnswer = {
+      candidates: [
+        {
+          companyName: 'Solar Alpha GmbH',
+          domain: 'solar-alpha.de',
+          countryCode: 'DE',
+          evidenceUrls: ['https://de.solar-alpha.de/produkte'],
+          query: 'solar DE',
+        },
+        {
+          companyName: 'Beta Solar GmbH',
+          domain: 'beta-solar.de',
+          countryCode: 'DE',
+          evidenceUrls: ['https://shop.beta-solar.de/wechselrichter'],
+          query: 'solar DE',
+        },
+        {
+          companyName: 'Gamma Solar GmbH',
+          domain: 'shop.gamma-solar.de',
+          countryCode: 'DE',
+          evidenceUrls: ['https://gamma-solar.de/about'],
+          query: 'solar DE',
+        },
+      ],
+    };
+    mocks.executeStructuredTaskWithRuntime.mockImplementation(
+      async (
+        _gateway: unknown,
+        _input: unknown,
+        ctx: { onDurableReceipt?: (id: string, r: DurableExecutionReceipt) => void },
+      ) => {
+        ctx.onDurableReceipt?.('discovery.web_search_candidates', MODEL_RECEIPT);
+        return { data: confirmAnswer, provider: 'stub', model: 'stub' };
+      },
+    );
+
+    const provider = new ModelWebSearchDiscoveryProvider({
+      gateway: chatGateway(confirmAnswer),
+      broker: executionBroker,
+      env: { MODEL_WEB_SEARCH_PROVIDER: 'on' },
+    });
+    const result = await provider.discoverCompanies(query, context());
+
+    expect(result.records).toHaveLength(3);
+    // 1. Exact/www host prioritized over subdomain -> domain stays solar-alpha.de, sourceUrl is www.solar-alpha.de
+    expect(result.records[0]).toMatchObject({
+      domain: 'solar-alpha.de',
+      provenance: expect.objectContaining({ sourceUrl: 'https://www.solar-alpha.de/impressum' }),
+    });
+    // 2. Subdomain-only hit -> record.domain aligned with shop.beta-solar.de to match PostgreSQL raw_source_policy_binding_v3
+    expect(result.records[1]).toMatchObject({
+      domain: 'shop.beta-solar.de',
+      externalId: 'model_web_search:shop.beta-solar.de',
+      provenance: expect.objectContaining({ sourceUrl: 'https://shop.beta-solar.de/wechselrichter' }),
+    });
+    // 3. Parent-domain hit -> record.domain aligned with gamma-solar.de
+    expect(result.records[2]).toMatchObject({
+      domain: 'gamma-solar.de',
+      provenance: expect.objectContaining({ sourceUrl: 'https://gamma-solar.de/about' }),
+    });
+    // Invariant matching PostgreSQL raw_source_policy_binding_v3 for EVERY record
+    for (const rec of result.records) {
+      const sourceHost = new URL(rec.provenance!.sourceUrl).hostname.toLowerCase().replace(/^www\./u, '');
+      expect(sourceHost).toBe(rec.domain);
+    }
+  });
 });

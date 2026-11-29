@@ -20,6 +20,7 @@ import {
 } from './fit-v3';
 import {
   canonicalizeForHash,
+  classifyProfileSummaryRichness,
   computeIcpVersionHash,
   type FitIcpCache,
 } from './fit-icp-cache';
@@ -350,13 +351,15 @@ export async function runMicroBatchStreamingFit(
       continue;
     }
     if (input.cache) {
+      const richness = classifyProfileSummaryRichness(candidate.profile);
       const cached = await input.cache.get({
         workspaceId: input.workspaceId,
         icpVersionHash,
         entityKey,
         factVersionHash: candidate.profile.factVersionHash,
+        summaryRichnessTier: richness.tier,
       });
-      if (cached) {
+      if (cached && !(richness.isThinUnclassified && cached.result.verdict === 'mismatch')) {
         cacheHits += 1;
         resolvedByIndex[i] = {
           companyId: candidate.companyId,
@@ -476,22 +479,29 @@ export async function runMicroBatchStreamingFit(
         resolvedByIndex[entry.originalIndex] = resolvedItem;
         batchResolved.push(resolvedItem);
 
-        // Never poison the 24h ICP-version cache with synthetic fallback results on batch error/omission.
+        // Never poison the 24h ICP-version cache with synthetic fallback results on batch error/omission
+        // or with mismatch verdicts produced from thin/unclassified (<80-char / WAF stub) profiles.
         if (input.cache && (Boolean(fastItem) || escalated)) {
-          const entityKey =
-            entry.candidate.profile.entityId || entry.candidate.profile.domain || entry.candidate.companyId;
-          await input.cache.set(
-            {
-              workspaceId: input.workspaceId,
-              icpVersionHash,
-              entityKey,
-              factVersionHash: entry.candidate.profile.factVersionHash,
-            },
-            {
-              result: finalResult,
-              tier: escalated ? 'escalated' : 'fast',
-            },
-          );
+          const richness = classifyProfileSummaryRichness(entry.candidate.profile);
+          if (!(richness.isThinUnclassified && finalResult.verdict === 'mismatch')) {
+            const entityKey =
+              entry.candidate.profile.entityId || entry.candidate.profile.domain || entry.candidate.companyId;
+            await input.cache.set(
+              {
+                workspaceId: input.workspaceId,
+                icpVersionHash,
+                entityKey,
+                factVersionHash: entry.candidate.profile.factVersionHash,
+                summaryRichnessTier: richness.tier,
+              },
+              {
+                result: finalResult,
+                tier: escalated ? 'escalated' : 'fast',
+                summaryRichnessTier: richness.tier,
+                thinUnclassified: richness.isThinUnclassified,
+              },
+            );
+          }
         }
       }
 

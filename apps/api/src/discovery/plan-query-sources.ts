@@ -17,6 +17,10 @@ import {
 } from './search-localization';
 import { icpTradeRole } from './icp-trade-role';
 import { resolveGooglePlacesCoverageFill } from './providers/google-places-grid';
+import {
+  formatBanditAllocationNote,
+  type BanditSourceAllocationPlan,
+} from './source-yield-allocator';
 import { selectFairs } from './trade-fairs';
 
 /**
@@ -210,6 +214,47 @@ export function sourceQueryBudgets(
         : base;
   }
   return budgets;
+}
+
+/**
+ * Wave 4 Pillar 5.1：用 Thompson Sampling Bandit 分配计划自适应调整每源查询预算。
+ * - `public_web` 维持兜底源语义（不设静态预算帽，除非已被显式标记停用/熔断）；
+ * - 故障/停用/熔断源自动降权至 `0`；
+ * - 健康源按 Bandit `allocatedQuota` 分配，并保留多国目标市场的最低国家保底（`targetCountryCount`）。
+ */
+export function applyBanditSourceBudgets(
+  baseBudgets: Readonly<Record<string, number | undefined>>,
+  banditPlan: BanditSourceAllocationPlan | undefined,
+  options: { readonly targetCountryCount?: number } = {},
+): Record<string, number | undefined> {
+  const next: Record<string, number | undefined> = { ...baseBudgets };
+  if (!banditPlan || banditPlan.allocations.length === 0) return next;
+  const marketFloor =
+    typeof options.targetCountryCount === 'number' &&
+    Number.isFinite(options.targetCountryCount) &&
+    options.targetCountryCount > 1
+      ? Math.min(MAX_DISCOVERY_PLAN_QUERIES, Math.floor(options.targetCountryCount))
+      : 0;
+
+  for (const arm of banditPlan.allocations) {
+    if (!arm.healthy) {
+      next[arm.sourceKey] = 0;
+      continue;
+    }
+    if (arm.sourceKey === 'public_web') continue;
+    if (arm.banditTier === 'deprioritized_failing') {
+      const current = baseBudgets[arm.sourceKey];
+      next[arm.sourceKey] =
+        current !== undefined ? Math.min(current, arm.allocatedQuota) : arm.allocatedQuota;
+      continue;
+    }
+    const target = Math.min(
+      MAX_DISCOVERY_PLAN_QUERIES,
+      Math.max(arm.allocatedQuota, marketFloor > 0 && arm.allocatedQuota > 0 ? marketFloor : 0),
+    );
+    next[arm.sourceKey] = target;
+  }
+  return next;
 }
 
 /** What the planner model is told about each source it may write queries for. */
@@ -504,6 +549,8 @@ export function routePlannerQueries<Q extends PlanQueryShape>(
     registered: readonly CompanyDiscoverySource[];
     /** Q33②：每源每轮查询预算（provider 键 → 预算条数；public_web 不在表内=不设预算）。 */
     sourceBudgets?: Readonly<Record<string, number | undefined>>;
+    /** Wave 4 Pillar 5.1：Thompson Sampling Bandit 源收益分配计划（自适应调整预算与排序）。 */
+    banditPlan?: BanditSourceAllocationPlan;
   }>,
   cap: number = MAX_QUERY_PLANNER_QUERIES,
 ): PlannerQueryRouting<Q> {
@@ -536,19 +583,30 @@ export function routePlannerQueries<Q extends PlanQueryShape>(
     }
   });
   const mode = cheapFirstMode();
-  // Q33② 每源查询预算：超出预算的副本按 query priority（再原序号）裁掉，enforce 才实际移除；
-  // shadow 只统计将移出量；public_web 由兜底语义豁免（budgets 里没有它的键）。
+  const hasBandit = Boolean(sources.banditPlan && sources.banditPlan.allocations.length > 0);
+  const effectiveSourceBudgets = hasBandit
+    ? applyBanditSourceBudgets(sources.sourceBudgets ?? {}, sources.banditPlan)
+    : sources.sourceBudgets;
+  const banditRankBySource = new Map<string, number>();
+  if (hasBandit && sources.banditPlan) {
+    sources.banditPlan.allocations.forEach((arm, idx) => {
+      banditRankBySource.set(arm.sourceKey, arm.healthy ? idx : 1_000 + idx);
+    });
+  }
+  // Q33② 每源查询预算：超出预算的副本按 query priority（再原序号）裁掉，enforce 或显式传入
+  // Bandit 分配计划时实际移除；shadow（无 Bandit）只统计将移出量；public_web 除非被 Bandit 标记不健康否则豁免。
   let budgetDropped = 0;
   let underBudget = copies;
   let budgetApplied = copies;
-  if (mode !== 'off' && sources.sourceBudgets) {
+  if ((mode !== 'off' || hasBandit) && effectiveSourceBudgets) {
     const bySource = new Map<string, Array<{ index: number; priority: number; countryKey: string | null }>>();
     copies.forEach((copy, index) => {
       const filters = filtersRecord(copy.query.filters);
       const hint = filters.source_hint;
-      // public_web 是兜底源：即使调用方误传预算也永不裁剪。
-      if (typeof hint !== 'string' || hint === 'public_web') return;
-      const budget = sources.sourceBudgets?.[hint];
+      if (typeof hint !== 'string') return;
+      const budget = effectiveSourceBudgets?.[hint];
+      // public_web 是兜底源：仅当 Bandit 显式标记不健康（budget === 0）时裁剪，否则豁免。
+      if (hint === 'public_web' && !(hasBandit && budget === 0)) return;
       if (budget === undefined) return;
       const isoCodes = targetCountryCodes({ filters: { country: filters.country } });
       const countryKey = isoCodes.length === 1 ? isoCodes[0]!.toUpperCase() : null;
@@ -560,7 +618,7 @@ export function routePlannerQueries<Q extends PlanQueryShape>(
       const budgeted = new Set<number>();
       const keep = new Set<number>();
       for (const [hint, list] of bySource) {
-        const budget = sources.sourceBudgets[hint] ?? 0;
+        const budget = effectiveSourceBudgets[hint] ?? 0;
         for (const entry of list) budgeted.add(entry.index);
         if (budget <= 0) continue;
         const sorted = [...list].sort(
@@ -592,29 +650,36 @@ export function routePlannerQueries<Q extends PlanQueryShape>(
         (_, index) => !budgeted.has(index) || keep.has(index),
       );
       budgetDropped = copies.length - underBudget.length;
-      if (mode === 'enforce') {
+      if (mode === 'enforce' || hasBandit) {
         budgetApplied = underBudget;
         if (budgetDropped > 0) count('SOURCE_QUERY_BUDGET', budgetDropped);
       }
     }
   }
   // 两套排序只在「同 priority 时谁先保留」上不同：legacy 按原序号；cheap-first 先结构化源
-  // （SOURCE_ROUTE_PRIORITY），public_web 副本最后保留。扇出本身不变，召回不降。
+  // （SOURCE_ROUTE_PRIORITY），public_web 副本最后保留；存在 Bandit 计划时优先按 Bandit ROI 排序。
   const keepWithinCap = (
     input: typeof copies,
     withSourcePriority: boolean,
   ): ReadonlySet<number> =>
     new Set(
       input
-        .map((copy, index) => ({
-          index,
-          priority: planPriority(copy.query.priority),
-          source: withSourcePriority
-            ? sourceRoutePriority(filtersRecord(copy.query.filters).source_hint)
-            : 0,
-        }))
+        .map((copy, index) => {
+          const hint = filtersRecord(copy.query.filters).source_hint;
+          const banditRank =
+            hasBandit && typeof hint === 'string' && banditRankBySource.has(hint)
+              ? banditRankBySource.get(hint)!
+              : null;
+          return {
+            index,
+            priority: planPriority(copy.query.priority),
+            bandit: banditRank ?? 500,
+            source: withSourcePriority ? sourceRoutePriority(hint) : 0,
+          };
+        })
         .sort((left, right) =>
           left.priority - right.priority ||
+          (hasBandit ? left.bandit - right.bandit : 0) ||
           left.source - right.source ||
           left.index - right.index,
         )
@@ -702,6 +767,18 @@ export function withCheapFirstShadowNote<Q extends PlanQueryShape>(
   if (budgetDropped > 0) parts.push(`按每源查询预算将移出 ${budgetDropped} 条查询`);
   const note = `[cheap-first shadow] ${parts.join('；')}（当前 DISCOVERY_CHEAP_FIRST=shadow，未实际启用）`;
   return [{ ...first, rationale: `${first.rationale ?? ''}\n${note}` }, ...rest];
+}
+
+/** Wave 4 Pillar 5.1：把 Thompson Sampling Bandit 源收益分配摘要附在计划首条查询 rationale 上。 */
+export function withBanditAllocationNote<Q extends PlanQueryShape>(
+  queries: Q[],
+  banditPlan: BanditSourceAllocationPlan | undefined,
+): Q[] {
+  const [first, ...rest] = queries;
+  if (!first || !banditPlan || banditPlan.allocations.length === 0) return queries;
+  const formatted = formatBanditAllocationNote(banditPlan);
+  if (!formatted) return queries;
+  return [{ ...first, rationale: `${first.rationale ?? ''}\n[bandit_allocator]\n${formatted}`.trim() }, ...rest];
 }
 
 /** 覆盖补齐不参与盲补的源：trade_fair 无匹配展会时注定空跑（2026-11-02 run 3212f6f3 八条全空）。 */

@@ -14,11 +14,21 @@ import {
  */
 
 export const MEMORY_WORKFLOW_DISCOVERY = 'discovery';
+export const MEMORY_WORKFLOW_OUTREACH_FEEDBACK = 'outreach_feedback';
 export const MEMORY_EVENT_TYPES = [
   'DiscoveryRunCompleted',
   'LeadsScored',
+  'OutreachOutcomeRecorded',
 ] as const;
 export type MemoryEventType = (typeof MEMORY_EVENT_TYPES)[number];
+
+export const OUTREACH_OUTCOME_EVENT_TYPES = [
+  'outreach_reply_positive',
+  'opportunity_created',
+  'opportunity_won',
+  'outreach_hard_bounce',
+] as const;
+export type OutreachOutcomeEventType = (typeof OUTREACH_OUTCOME_EVENT_TYPES)[number];
 
 export const MEMORY_EPISODE_PHASES = [
   'run_completed',
@@ -75,6 +85,22 @@ export interface RunCompletedPayload {
 export interface ResultsBackfilledPayload {
   scored: number;
   queues: Record<string, number>;
+}
+
+export interface OutreachOutcomeEpisodePayload {
+  eventId: string;
+  eventType: OutreachOutcomeEventType;
+  icpId: string;
+  leadId?: string;
+  canonicalCompanyId?: string;
+  companyDomain?: string;
+  industry?: string;
+  country?: string;
+  stage?: string;
+  intent?: string;
+  positiveSignals: number;
+  negativeSignals: number;
+  scoreDeltaApplied: number;
 }
 
 export interface MemoryConsumerConfig {
@@ -310,6 +336,93 @@ export function parseLeadsScoredPayload(
     normalized[key] = value as number;
   }
   return { scored: object.scored as number, queues: normalized };
+}
+
+const RAW_EMAIL_PATTERN = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/iu;
+
+export function parseOutreachOutcomePayload(
+  payload: unknown,
+): OutreachOutcomeEpisodePayload {
+  const object = record(payload);
+  if (!object) throw new MemoryPayloadError('outreach outcome payload is not an object');
+  exactKeys(
+    object,
+    ['eventId', 'eventType', 'icpId', 'positiveSignals', 'negativeSignals', 'scoreDeltaApplied'],
+    ['leadId', 'canonicalCompanyId', 'companyDomain', 'industry', 'country', 'stage', 'intent'],
+  );
+  if (typeof object.eventId !== 'string' || object.eventId.trim().length === 0 || object.eventId.length > 128) {
+    throw new MemoryPayloadError('eventId must be a 1..128 string');
+  }
+  if (RAW_EMAIL_PATTERN.test(object.eventId)) {
+    throw new MemoryPayloadError('eventId must not contain personal email addresses');
+  }
+  if (
+    typeof object.eventType !== 'string' ||
+    !(OUTREACH_OUTCOME_EVENT_TYPES as readonly string[]).includes(object.eventType)
+  ) {
+    throw new MemoryPayloadError('eventType is not a known outreach outcome event');
+  }
+  if (typeof object.icpId !== 'string' || !UUID_RE.test(object.icpId)) {
+    throw new MemoryPayloadError('icpId is not a UUID');
+  }
+  if (!Number.isInteger(object.positiveSignals) || (object.positiveSignals as number) < 0) {
+    throw new MemoryPayloadError('positiveSignals is not a non-negative integer');
+  }
+  if (!Number.isInteger(object.negativeSignals) || (object.negativeSignals as number) < 0) {
+    throw new MemoryPayloadError('negativeSignals is not a non-negative integer');
+  }
+  if (!finiteNumber(object.scoreDeltaApplied) || Math.abs(object.scoreDeltaApplied) > 100) {
+    throw new MemoryPayloadError('scoreDeltaApplied is out of bounds');
+  }
+
+  const optionalUuid = (key: 'leadId' | 'canonicalCompanyId'): string | undefined => {
+    const val = object[key];
+    if (val === undefined || val === null) return undefined;
+    if (typeof val !== 'string' || !UUID_RE.test(val)) {
+      throw new MemoryPayloadError(`${key} is not a UUID`);
+    }
+    return val;
+  };
+  const optionalSafeString = (
+    key: 'companyDomain' | 'industry' | 'country' | 'stage' | 'intent',
+    maxLen: number,
+  ): string | undefined => {
+    const val = object[key];
+    if (val === undefined || val === null) return undefined;
+    if (typeof val !== 'string' || val.length > maxLen) {
+      throw new MemoryPayloadError(`${key} is not a valid short string`);
+    }
+    const trimmed = val.trim();
+    if (!trimmed) return undefined;
+    if (RAW_EMAIL_PATTERN.test(trimmed)) {
+      throw new MemoryPayloadError(`${key} must not contain personal email addresses`);
+    }
+    return trimmed;
+  };
+
+  const leadId = optionalUuid('leadId');
+  const canonicalCompanyId = optionalUuid('canonicalCompanyId');
+  const companyDomain = optionalSafeString('companyDomain', 255);
+  const industry = optionalSafeString('industry', 120);
+  const country = optionalSafeString('country', 16);
+  const stage = optionalSafeString('stage', 64);
+  const intent = optionalSafeString('intent', 64);
+
+  return {
+    eventId: object.eventId.trim(),
+    eventType: object.eventType as OutreachOutcomeEventType,
+    icpId: object.icpId,
+    ...(leadId ? { leadId } : {}),
+    ...(canonicalCompanyId ? { canonicalCompanyId } : {}),
+    ...(companyDomain ? { companyDomain } : {}),
+    ...(industry ? { industry } : {}),
+    ...(country ? { country } : {}),
+    ...(stage ? { stage } : {}),
+    ...(intent ? { intent } : {}),
+    positiveSignals: object.positiveSignals as number,
+    negativeSignals: object.negativeSignals as number,
+    scoreDeltaApplied: object.scoreDeltaApplied as number,
+  };
 }
 
 export function buildProvenance(input: {
