@@ -1,0 +1,62 @@
+name: Discovery v3 PostgreSQL diagnosis
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: github.head_ref == 'ci/p1-pg-flake-diagnosis' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [A, B, C]
+        sample: [1, 2]
+        shape: [natural]
+        include:
+          - {arm: B, sample: 1, shape: digits}
+          - {arm: B, sample: 2, shape: digits}
+          - {arm: B, sample: 1, shape: mixed}
+          - {arm: B, sample: 2, shape: mixed}
+    name: PG ${{ matrix.arm }} / ${{ matrix.shape }} / ${{ matrix.sample }}
+    services:
+      postgres:
+        image: pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
+        env:
+          POSTGRES_USER: global
+          POSTGRES_PASSWORD: global-test-only
+          POSTGRES_DB: global_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U global -d global_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22 # engines: node>=20
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @global/db generate
+      - run: pnpm --filter @global/contracts build
+      - name: Run experiment
+        env:
+          DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
+          APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
+          ARM: ${{ matrix.arm }}
+          SHAPE: ${{ matrix.shape }}
+        run: python3 .github/diagnostics/p1-pg.py "$ARM" "$SHAPE"
