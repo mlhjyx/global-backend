@@ -70,12 +70,36 @@ function createPrismaClient(datasourceUrl: string): PrismaClient {
   return new PrismaCtor({ datasourceUrl });
 }
 
+function extractHtmlTitleLinear(html: string): string {
+  const lower = html.toLowerCase();
+  const start = lower.indexOf('<title');
+  if (start === -1) return '';
+  const openEnd = lower.indexOf('>', start + 6);
+  if (openEnd === -1) return '';
+  const closeStart = lower.indexOf('</title', openEnd + 1);
+  const raw = closeStart === -1 ? html.slice(openEnd + 1, openEnd + 512) : html.slice(openEnd + 1, closeStart);
+  const out: string[] = [];
+  let cursor = 0;
+  while (cursor < raw.length) {
+    const lt = raw.indexOf('<', cursor);
+    if (lt === -1) {
+      out.push(raw.slice(cursor));
+      break;
+    }
+    if (lt > cursor) out.push(raw.slice(cursor, lt));
+    const gt = raw.indexOf('>', lt + 1);
+    if (gt === -1) break;
+    out.push(' ');
+    cursor = gt + 1;
+  }
+  return out.join('').replace(/\s+/gu, ' ').trim();
+}
+
 function isWafOrCookieStubHtml(html: string): boolean {
   if (!html) return false;
   const visible = extractVisibleBodyText(html);
   if (visible.length >= 1_500) return false;
-  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/iu);
-  const titleText = titleMatch?.[1]?.replace(/<[^>]+>/gu, ' ').trim();
+  const titleText = extractHtmlTitleLinear(html);
   if (titleText && isHardWafOrErrorText(titleText)) return true;
   return isWafOrStubWebsiteSummary(visible);
 }

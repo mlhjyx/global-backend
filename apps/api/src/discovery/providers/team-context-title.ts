@@ -43,37 +43,203 @@ const NON_TITLE_LINE_RE =
   /(?:@|https?:\/\/|www\.|mailto:|tel:|^\+?\d[\d\s()./-]{5,}$|\b(?:tel\.?|telefon|phone|fax|mobil|mobile|e-?mail|kontaktieren|nachricht\s+senden|e-?mail\s+senden|mehr\s+erfahren|read\s+more|learn\s+more|view\s+profile|see\s+more|zurück|back\s+to|straße|strasse|str\.\s*\d|\b\d{5}\s+[A-ZÄÖÜ]))/iu;
 
 const LINKEDIN_BOILERPLATE_RE =
-  /\b(?:linkedin|xing|view\s+[\p{L}\s']{0,40}profile|see\s+the\s+complete\s+profile|join\s+to\s+(?:view|connect)|connections?|followers?|mutual\s+connections?|sign\s+in|log\s+in|experience\s+·|education:|ausbildung:|location:|standort:)\b/iu;
+  /\b(?:linkedin|xing|view\s+(?:[^\s\n]{1,24}\s+){0,3}profile|see\s+the\s+complete\s+profile|join\s+to\s+(?:view|connect)|connections?|followers?|mutual\s+connections?|sign\s+in|log\s+in|experience\s+·|education:|ausbildung:|location:|standort:)\b/iu;
 
 const PREVIOUS_ROLE_RE =
   /\b(?:former(?:ly)?|previously|ex[-\s]|ehemalig\p{L}*|ancien(?:ne)?|precedentemente|retired)\b/iu;
 
 const EMPLOYER_PREPOSITION_RE = /\s+(?:@|at|bei|chez|presso|en|in\s+der|der|des)\s+/iu;
-const TRAILING_DATE_RANGE_RE = /\s*\((?:\d{4}\s*[-–—]\s*(?:\d{4}|present|heute|now|aktuell)|\d{4})\)\s*$/iu;
+const TRAILING_DATE_RANGE_RE = /\((?:\d{4}\s*[-–—]\s*(?:\d{4}|present|heute|now|aktuell)|\d{4})\)$/iu;
+
+const SKIP_BLOCK_TAGS = new Set([
+  'script',
+  'style',
+  'noscript',
+  'svg',
+  'template',
+  'nav',
+  'header',
+  'footer',
+]);
+
+const HEADING_TAGS = new Set(['h1', 'h2', 'h3', 'h4']);
+
+const BLOCK_NEWLINE_TAGS = new Set([
+  'br',
+  'div',
+  'section',
+  'article',
+  'aside',
+  'main',
+  'li',
+  'ul',
+  'ol',
+  'p',
+  'tr',
+  'td',
+  'th',
+  'dt',
+  'dd',
+  'h5',
+  'h6',
+  'figcaption',
+  'figure',
+  'address',
+  'blockquote',
+]);
+
+function isAsciiTagChar(code: number): boolean {
+  return (
+    (code >= 97 && code <= 122) || // a-z
+    (code >= 65 && code <= 90) || // A-Z
+    (code >= 48 && code <= 57) // 0-9
+  );
+}
+
+function isTagDelimiter(ch: string | undefined): boolean {
+  return ch === undefined || ch === '>' || ch === '/' || ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+}
+
+function findClosingTagEnd(lower: string, tagName: string, fromIndex: number): { start: number; end: number } | null {
+  const needle = `</${tagName}`;
+  let pos = fromIndex;
+  while (pos < lower.length) {
+    const idx = lower.indexOf(needle, pos);
+    if (idx === -1) return null;
+    const after = lower[idx + needle.length];
+    if (isTagDelimiter(after)) {
+      const gt = lower.indexOf('>', idx + needle.length);
+      return { start: idx, end: gt === -1 ? lower.length : gt + 1 };
+    }
+    pos = idx + needle.length;
+  }
+  return null;
+}
+
+function stripTagsLinear(fragment: string): string {
+  const out: string[] = [];
+  let cursor = 0;
+  while (cursor < fragment.length) {
+    const lt = fragment.indexOf('<', cursor);
+    if (lt === -1) {
+      out.push(fragment.slice(cursor));
+      break;
+    }
+    if (lt > cursor) out.push(fragment.slice(cursor, lt));
+    const gt = fragment.indexOf('>', lt + 1);
+    if (gt === -1) break;
+    out.push(' ');
+    cursor = gt + 1;
+  }
+  return out.join('');
+}
+
+function extractBodySliceLinear(html: string): string {
+  const lower = html.toLowerCase();
+  let pos = 0;
+  while (pos < lower.length) {
+    const start = lower.indexOf('<body', pos);
+    if (start === -1) return html;
+    const after = lower[start + 5];
+    if (isTagDelimiter(after)) {
+      const openEnd = lower.indexOf('>', start + 5);
+      if (openEnd === -1) return html;
+      const close = findClosingTagEnd(lower, 'body', openEnd + 1);
+      return close ? html.slice(openEnd + 1, close.start) : html.slice(openEnd + 1);
+    }
+    pos = start + 5;
+  }
+  return html;
+}
+
+function trimEdgeChars(input: string, leadingChars: string, trailingChars: string): string {
+  let start = 0;
+  let end = input.length;
+  while (start < end && (input[start]! <= ' ' || leadingChars.includes(input[start]!))) {
+    start += 1;
+  }
+  while (end > start && (input[end - 1]! <= ' ' || trailingChars.includes(input[end - 1]!))) {
+    end -= 1;
+  }
+  return input.slice(start, end);
+}
 
 /**
  * Extracts structured visible text from a company team / management / contact HTML page
- * while preserving `<h1>..<h4>` section headings (`## Heading`) and card/block line breaks
- * so both LLM extraction and deterministic fallback retain section & card subtitle context.
+ * in linear O(n) time while preserving `<h1>..<h4>` section headings (`## Heading`) and
+ * card/block line breaks so both LLM extraction and deterministic fallback retain section
+ * and card subtitle context.
  */
 export function extractStructuredTeamPageText(html: string): string {
   if (!html) return '';
-  const bodyMatch = html.match(/<body\b[^>]*>([\s\S]*?)<\/body>/iu);
-  const withoutOverlays = stripCookieConsentOverlays(bodyMatch ? bodyMatch[1]! : html);
-  const structured = withoutOverlays
-    .replace(/<!--[\s\S]*?-->/gu, ' ')
-    .replace(/<(script|style|noscript|svg|template|nav|header|footer)\b[^>]*>[\s\S]*?<\/\1>/giu, ' ')
-    .replace(/<h([1-4])\b[^>]*>([\s\S]*?)<\/h\1>/giu, (_m, _lvl: string, inner: string) => {
-      const heading = decodeEntitiesOnce(inner.replace(/<[^>]+>/gu, ' '))
+  const bodyHtml = extractBodySliceLinear(html);
+  const withoutOverlays = stripCookieConsentOverlays(bodyHtml);
+  const lower = withoutOverlays.toLowerCase();
+  const out: string[] = [];
+  let cursor = 0;
+
+  while (cursor < withoutOverlays.length) {
+    const lt = withoutOverlays.indexOf('<', cursor);
+    if (lt === -1) {
+      out.push(withoutOverlays.slice(cursor));
+      break;
+    }
+    if (lt > cursor) {
+      out.push(withoutOverlays.slice(cursor, lt));
+    }
+
+    if (withoutOverlays.startsWith('<!--', lt)) {
+      const commentEnd = withoutOverlays.indexOf('-->', lt + 4);
+      out.push(' ');
+      cursor = commentEnd === -1 ? withoutOverlays.length : commentEnd + 3;
+      continue;
+    }
+
+    const gt = withoutOverlays.indexOf('>', lt + 1);
+    if (gt === -1) {
+      break;
+    }
+
+    let nameStart = lt + 1;
+    let isClosing = false;
+    if (withoutOverlays[nameStart] === '/') {
+      isClosing = true;
+      nameStart += 1;
+    }
+    let nameEnd = nameStart;
+    while (nameEnd < gt && isAsciiTagChar(withoutOverlays.charCodeAt(nameEnd))) {
+      nameEnd += 1;
+    }
+    const tagName = lower.slice(nameStart, nameEnd);
+    const isSelfClosing = gt > lt + 1 && withoutOverlays[gt - 1] === '/';
+
+    if (!isClosing && !isSelfClosing && SKIP_BLOCK_TAGS.has(tagName)) {
+      const close = findClosingTagEnd(lower, tagName, gt + 1);
+      out.push(' ');
+      cursor = close ? close.end : withoutOverlays.length;
+      continue;
+    }
+
+    if (!isClosing && !isSelfClosing && HEADING_TAGS.has(tagName)) {
+      const close = findClosingTagEnd(lower, tagName, gt + 1);
+      const inner = close ? withoutOverlays.slice(gt + 1, close.start) : withoutOverlays.slice(gt + 1);
+      const heading = decodeEntitiesOnce(stripTagsLinear(inner))
         .replace(/\s+/gu, ' ')
         .trim();
-      return heading ? `\n## ${heading}\n` : '\n';
-    })
-    .replace(/<br\s*\/?>/giu, '\n')
-    .replace(/<\/?(?:div|section|article|aside|main|li|ul|ol|p|tr|td|th|dt|dd|h5|h6|figcaption|figure|address|blockquote)\b[^>]*>/giu, '\n')
-    .replace(/<[^>]+>/gu, ' ');
+      out.push(heading ? `\n## ${heading}\n` : '\n');
+      cursor = close ? close.end : withoutOverlays.length;
+      continue;
+    }
 
-  const lines = decodeEntitiesOnce(structured)
+    if (BLOCK_NEWLINE_TAGS.has(tagName)) {
+      out.push('\n');
+    } else {
+      out.push(' ');
+    }
+    cursor = gt + 1;
+  }
+
+  const lines = decodeEntitiesOnce(out.join(''))
     .split(/\r?\n/u)
     .map((line) => stripCookieBoilerplateText(line).replace(/\s+/gu, ' ').trim())
     .filter((line) => line.length > 0);
@@ -246,10 +412,11 @@ function cleanLinkedInRoleCandidate(
   company: { name: string; domain?: string },
   options: { readonly requireRoleSignal: boolean },
 ): string | undefined {
-  let text = raw
-    .replace(TRAILING_DATE_RANGE_RE, '')
-    .replace(/^[\s•·|–—\-:,;("']+/, '')
-    .replace(/[\s•·|–—\-:,;)"']+$/, '')
+  let text = trimEdgeChars(
+    raw.trim().replace(TRAILING_DATE_RANGE_RE, '').trim(),
+    '•·|–—-:,;("\'',
+    '•·|–—-:,;)"\'',
+  )
     .replace(/\s+/gu, ' ')
     .trim();
   if (!text || text.length < 2 || text.length > 110) return undefined;
