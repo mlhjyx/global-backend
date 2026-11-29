@@ -148,6 +148,8 @@ export class CapabilityHttpsClient {
           headers,
         },
         (res) => {
+          res.on("error", fail);
+          res.on("aborted", fail);
           const types = res.headers["content-type"],
             encoding = res.headers["content-encoding"],
             length = res.headers["content-length"];
@@ -178,8 +180,6 @@ export class CapabilityHttpsClient {
             }
             chunks.push(Buffer.from(chunk));
           });
-          res.on("error", fail);
-          res.on("aborted", fail);
           res.on("end", () => {
             if (settled) return;
             settled = true;
@@ -208,7 +208,17 @@ export class CapabilityHttpsClient {
       const timer = setTimeout(fail, 3000);
       timer.unref();
       this.active.add(req);
-      req.once("error", fail);
+      const attachedSockets = new Set<object>();
+      const attachSocket = (socket: { on(event: "error", listener: () => void): unknown }) => {
+        if (attachedSockets.has(socket)) return;
+        attachedSockets.add(socket);
+        socket.on("error", fail);
+      };
+      req.on("error", fail);
+      req.on("socket", attachSocket);
+      if (req.socket) {
+        attachSocket(req.socket);
+      }
       init.signal?.addEventListener("abort", fail, { once: true });
       if (this.closed || init.signal?.aborted) {
         fail();

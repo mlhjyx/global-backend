@@ -464,3 +464,121 @@ describe('requestPublicHttp — a site\'s own transport failure is marked, nothi
     expect(res.text).toBe('hello-compressed-world');
   });
 });
+
+describe('requestPublicHttp — Node 22 IPv6-only / dual-stack TLS error resilience', () => {
+  async function listen(server: NetServer): Promise<number> {
+    servers.push(server);
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('test server did not bind');
+    return address.port;
+  }
+
+  it('rejects cleanly without setServername TypeError or uncaught TLSSocket ENETUNREACH on IPv6-only HTTPS target', async () => {
+    const uncaught: unknown[] = [];
+    const onUncaught = (err: unknown) => {
+      uncaught.push(err);
+    };
+    process.on('uncaughtException', onUncaught);
+    try {
+      const ipv6OnlyResolver: PublicUrlResolver = async (raw) => ({
+        url: new URL(raw),
+        ip: '2001:db8::1',
+        family: 6,
+        addresses: [{ address: '2001:db8::1', family: 6 }],
+      });
+      const error = await requestPublicHttp(
+        'https://ipv6-only.example/',
+        { timeoutMs: 1_500 },
+        { resolver: ipv6OnlyResolver },
+      ).then(
+        () => { throw new Error('expected IPv6-only target to fail'); },
+        (err: unknown) => err,
+      );
+      // Give any orphaned TLSSocket nextTick/immediate error emission a chance to fire.
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      expect(uncaught).toEqual([]);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).name).not.toBe('TypeError');
+      expect((error as Error).message).not.toMatch(/setServername/i);
+      if ((error as Error).message !== 'public_http_timeout') {
+        expect(isPublicHttpTransportFailure(error)).toBe(true);
+      }
+    } finally {
+      process.off('uncaughtException', onUncaught);
+    }
+  });
+
+  it('handles multi-address IPv6-only HTTPS target without crashing Node 22 tls.connect', async () => {
+    const uncaught: unknown[] = [];
+    const onUncaught = (err: unknown) => {
+      uncaught.push(err);
+    };
+    process.on('uncaughtException', onUncaught);
+    try {
+      const multiIpv6Resolver: PublicUrlResolver = async (raw) => ({
+        url: new URL(raw),
+        ip: '2001:db8::1',
+        family: 6,
+        addresses: [
+          { address: '2001:db8::1', family: 6 },
+          { address: '2001:db8::2', family: 6 },
+        ],
+      });
+      const error = await requestPublicHttp(
+        'https://multi-ipv6.example/',
+        { timeoutMs: 1_500 },
+        { resolver: multiIpv6Resolver },
+      ).then(
+        () => { throw new Error('expected multi-IPv6 target to fail'); },
+        (err: unknown) => err,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      expect(uncaught).toEqual([]);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).name).not.toBe('TypeError');
+      expect((error as Error).message).not.toMatch(/setServername/i);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+    }
+  });
+
+  it('preserves Happy Eyeballs fallback and rejects cleanly when IPv6 is unreachable and IPv4 resets TLS', async () => {
+    const port = await listen(createNetServer((socket) => socket.destroy()));
+    const uncaught: unknown[] = [];
+    const onUncaught = (err: unknown) => {
+      uncaught.push(err);
+    };
+    process.on('uncaughtException', onUncaught);
+    try {
+      const dualStackResolver: PublicUrlResolver = async (raw) => ({
+        url: new URL(raw),
+        ip: '2001:db8::1',
+        family: 6,
+        addresses: [
+          { address: '2001:db8::1', family: 6 },
+          { address: '127.0.0.1', family: 4 },
+        ],
+      });
+      const error = await requestPublicHttp(
+        `https://dual-stack-reset.example:${port}/`,
+        { timeoutMs: 3_000 },
+        { resolver: dualStackResolver },
+      ).then(
+        () => { throw new Error('expected dual-stack TLS reset to fail'); },
+        (err: unknown) => err,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      expect(uncaught).toEqual([]);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).not.toMatch(/setServername/i);
+      expect(isPublicHttpTransportFailure(error)).toBe(true);
+    } finally {
+      process.off('uncaughtException', onUncaught);
+    }
+  });
+});
