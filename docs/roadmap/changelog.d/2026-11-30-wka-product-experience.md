@@ -1,7 +1,7 @@
 ---
 date: 2026-11-30
 pr:
-title: Point GUIDE-AIDEV-001 at the SaaS product experience requirements
+title: Clarify the controller role and default dispatch, and point GUIDE-AIDEV-001 at the SaaS product experience requirements
 ---
 
 - 起因：产品负责人 2026-11-30 要求正式承接《长期通用智能研发与任务执行总纲》v1.1 第六章（产品体验与设计质量），但不把整章追加进执行方法、不新增全员必读的附录。
