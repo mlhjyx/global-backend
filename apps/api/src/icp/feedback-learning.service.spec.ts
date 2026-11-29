@@ -1,4 +1,4 @@
-import { NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { describe, expect, it, vi } from 'vitest';
 import type { RequestContext } from '../auth/request-context';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -220,5 +220,247 @@ describe('FeedbackLearningService', () => {
       rejectionReason: 'wrong_role_peer',
     });
     expect(pathological.appliedRules.addedExcludedDomain).toBeNull();
+  });
+
+  describe('Wave 4 Pillar 5.3 — recordOutreachOutcome (Outreach Reply / Opportunity -> ICP calibration)', () => {
+    const RUN_ID = '50000000-0000-4000-8000-000000000001';
+    const RAW_REC_ID = '60000000-0000-4000-8000-000000000001';
+    const OUTBOX_EVENT_ID = '70000000-0000-4000-8000-000000000001';
+
+    function makeOutreachPrisma(opts: {
+      icp?: MockIcpRow | null;
+      lead?: {
+        id: string;
+        icpId: string;
+        canonicalCompanyId: string;
+        company: { id: string; name: string; domain: string | null; industry: string | null; country: string | null };
+      } | null;
+    }) {
+      let storedIcp = opts.icp ? structuredClone(opts.icp) : null;
+      const leadOutcomes: Array<Record<string, unknown>> = [];
+      const outboxEvents: Array<Record<string, unknown>> = [];
+      const episodes: Array<Record<string, unknown>> = [];
+      const queryPerfUpserts: Array<Record<string, unknown>> = [];
+
+      const tx = {
+        $queryRaw: vi.fn(async () => (storedIcp ? [{ id: storedIcp.id }] : [])),
+        icpDefinition: {
+          findUnique: vi.fn(async () => (storedIcp ? structuredClone(storedIcp) : null)),
+          update: vi.fn(
+            async (args: { data: { companyAttributes: Record<string, unknown>; version: { increment: number } } }) => {
+              if (!storedIcp) throw new Error('missing icp');
+              storedIcp = {
+                ...storedIcp,
+                companyAttributes: structuredClone(args.data.companyAttributes),
+                version: storedIcp.version + args.data.version.increment,
+              };
+              return structuredClone(storedIcp);
+            },
+          ),
+        },
+        lead: {
+          findUnique: vi.fn(async () => (opts.lead ? structuredClone(opts.lead) : null)),
+        },
+        canonicalCompany: {
+          findUnique: vi.fn(async () => (opts.lead ? structuredClone(opts.lead.company) : null)),
+        },
+        discoveryRun: {
+          findFirst: vi.fn(async () => ({ id: RUN_ID })),
+        },
+        leadOutcome: {
+          create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
+            leadOutcomes.push(data);
+            return { id: `lo-${leadOutcomes.length}` };
+          }),
+        },
+        identityLink: {
+          findFirst: vi.fn(async () => ({ rawRecordId: RAW_REC_ID })),
+        },
+        rawSourceRecord: {
+          findUnique: vi.fn(async () => ({ sourceClass: 'public_intelligence' })),
+        },
+        icpQueryPerformance: {
+          findUnique: vi.fn(async () => ({ samples: 2, accepted: 1, qualityEma: 0.5 })),
+          upsert: vi.fn(async (args: Record<string, unknown>) => {
+            queryPerfUpserts.push(args);
+            return { id: 'qp-1' };
+          }),
+        },
+        outboxEvent: {
+          create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => {
+            outboxEvents.push(data);
+            return { eventId: OUTBOX_EVENT_ID };
+          }),
+        },
+        memRunEpisode: {
+          createMany: vi.fn(async ({ data }: { data: Array<Record<string, unknown>> }) => {
+            episodes.push(...data);
+            return { count: data.length };
+          }),
+        },
+      };
+      const prisma = {
+        withWorkspace: vi.fn(async (_wsId: string, fn: (client: typeof tx) => Promise<unknown>) => fn(tx)),
+      } as unknown as PrismaService;
+      return { prisma, tx, getStoredIcp: () => storedIcp, leadOutcomes, outboxEvents, episodes, queryPerfUpserts };
+    }
+
+    it('records outreach_reply_positive, opportunity_created, opportunity_won, and outreach_hard_bounce with idempotent eventId and zero PII', async () => {
+      const env = makeOutreachPrisma({
+        icp: {
+          id: ICP_ID,
+          name: 'DE Solar Wholesalers',
+          version: 1,
+          exclusions: [],
+          companyAttributes: {},
+        },
+        lead: {
+          id: LEAD_ID,
+          icpId: ICP_ID,
+          canonicalCompanyId: COMPANY_ID,
+          company: {
+            id: COMPANY_ID,
+            name: 'SonnenGroßhandel GmbH',
+            domain: 'sonnen-grosshandel.de',
+            industry: 'solar pv wholesale',
+            country: 'DE',
+          },
+        },
+      });
+      const svc = new FeedbackLearningService(env.prisma);
+
+      // 1. Lead-only lookup resolves icpId automatically
+      const replyRes = await svc.recordOutreachOutcome(CTX, {
+        leadId: LEAD_ID,
+        eventType: 'outreach_reply_positive',
+        eventId: 'saas-evt-reply-1',
+        intent: 'quote_request',
+        stage: 'QGO',
+        note: '客户主动索取阶梯报价表',
+      });
+      expect(replyRes).toMatchObject({
+        deduplicated: false,
+        icpId: ICP_ID,
+        leadId: LEAD_ID,
+        canonicalCompanyId: COMPANY_ID,
+        eventId: 'saas-evt-reply-1',
+        eventType: 'outreach_reply_positive',
+        icpVersion: 2,
+        leadOutcomeId: 'lo-1',
+        memoryRecorded: true,
+      });
+      expect(replyRes.calibration.scoreDeltaApplied).toBeGreaterThan(0);
+      expect(replyRes.calibration.positiveSignals).toBe(1);
+      expect(replyRes.calibration.replyPositiveCount).toBe(1);
+      expect(env.leadOutcomes).toHaveLength(1);
+      expect(env.leadOutcomes[0]).toMatchObject({
+        relevance: 5,
+        reasonCode: 'GOOD_FIT',
+        source: 'customer',
+      });
+      expect(env.outboxEvents).toHaveLength(1);
+      expect(env.outboxEvents[0]?.eventType).toBe('OutreachOutcomeRecorded');
+      expect(env.episodes).toHaveLength(1);
+      expect(env.queryPerfUpserts).toHaveLength(1);
+
+      // 2. Duplicate eventId is cleanly idempotent (no version bump, no duplicate writes)
+      const dupRes = await svc.recordOutreachOutcome(CTX, {
+        leadId: LEAD_ID,
+        eventType: 'outreach_reply_positive',
+        eventId: 'saas-evt-reply-1',
+      });
+      expect(dupRes.deduplicated).toBe(true);
+      expect(dupRes.icpVersion).toBe(2);
+      expect(dupRes.calibration.scoreDeltaApplied).toBe(0);
+      expect(env.leadOutcomes).toHaveLength(1);
+      expect(env.outboxEvents).toHaveLength(1);
+
+      // 3. opportunity_won increases positive calibration even more than reply
+      const wonRes = await svc.recordOutreachOutcome(CTX, {
+        icpId: ICP_ID,
+        leadId: LEAD_ID,
+        eventType: 'opportunity_won',
+        eventId: 'saas-evt-won-1',
+        stage: 'WON',
+      });
+      expect(wonRes.deduplicated).toBe(false);
+      expect(wonRes.icpVersion).toBe(3);
+      expect(wonRes.calibration.opportunityWonCount).toBe(1);
+      expect(wonRes.calibration.scoreDeltaApplied).toBeGreaterThan(replyRes.calibration.scoreDeltaApplied);
+
+      // 4. outreach_hard_bounce applies negative delta without excluding the domain as a peer
+      const bounceRes = await svc.recordOutreachOutcome(CTX, {
+        icpId: ICP_ID,
+        leadId: LEAD_ID,
+        eventType: 'outreach_hard_bounce',
+        eventId: 'saas-evt-bounce-1',
+      });
+      expect(bounceRes.calibration.hardBounceCount).toBe(1);
+      expect(bounceRes.calibration.negativeSignals).toBe(1);
+      expect(bounceRes.calibration.scoreDeltaApplied).toBeLessThan(0);
+
+      // Verify zero personal PII in stored companyAttributes
+      const attrs = env.getStoredIcp()?.companyAttributes as Record<string, unknown>;
+      expect(attrs.outreach_outcome_calibration).toBeDefined();
+      expect(attrs.fit_positive_examples).toBeDefined();
+      expect(JSON.stringify(attrs)).not.toContain('@');
+    });
+
+    it('rejects missing identifiers, raw email PII in header fields, missing ICP/lead, and lead/ICP mismatch', async () => {
+      const env = makeOutreachPrisma({
+        icp: {
+          id: ICP_ID,
+          name: 'Test ICP',
+          version: 1,
+          exclusions: [],
+          companyAttributes: {},
+        },
+        lead: {
+          id: LEAD_ID,
+          icpId: '99999999-0000-4000-8000-000000000009',
+          canonicalCompanyId: COMPANY_ID,
+          company: {
+            id: COMPANY_ID,
+            name: 'Mismatch Co',
+            domain: 'mismatch.de',
+            industry: 'solar',
+            country: 'DE',
+          },
+        },
+      });
+      const svc = new FeedbackLearningService(env.prisma);
+
+      await expect(
+        svc.recordOutreachOutcome(CTX, { eventId: 'evt-no-ref', eventType: 'outreach_reply_positive' }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      await expect(
+        svc.recordOutreachOutcome(CTX, {
+          icpId: ICP_ID,
+          eventId: 'evt-email-domain',
+          eventType: 'outreach_reply_positive',
+          companyDomain: 'hans@buyer.de',
+        }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+
+      await expect(
+        svc.recordOutreachOutcome(CTX, {
+          icpId: ICP_ID,
+          leadId: LEAD_ID,
+          eventId: 'evt-mismatch',
+          eventType: 'opportunity_created',
+        }),
+      ).rejects.toBeInstanceOf(ConflictException);
+
+      const missingEnv = makeOutreachPrisma({ icp: null, lead: null });
+      const missingSvc = new FeedbackLearningService(missingEnv.prisma);
+      await expect(
+        missingSvc.recordOutreachOutcome(CTX, {
+          icpId: ICP_ID,
+          eventId: 'evt-missing',
+          eventType: 'outreach_reply_positive',
+        }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
   });
 });

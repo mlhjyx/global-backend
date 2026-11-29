@@ -10,6 +10,7 @@ import { DiscoveryProviderRegistry } from './provider.registry';
 import {
   PLANNER_SOURCE_GUIDE,
   SYSTEM_PLANNED_SOURCE_KEYS,
+  applyBanditSourceBudgets,
   cheapFirstMode,
   countLineageGatedColdPaths,
   hasPlannableSource,
@@ -26,11 +27,13 @@ import {
   scaleEstimatedVolume,
   sourceQueryBudgetConfig,
   sourceQueryBudgets,
+  withBanditAllocationNote,
   withCheapFirstShadowNote,
   withDroppedQueryNote,
   withSourceCoverage,
   type CompanyDiscoverySource,
 } from './plan-query-sources';
+import { allocateBanditSourceQuotas } from './source-yield-allocator';
 
 /**
  * What a registry built with a model gateway registers, in registration order.
@@ -1117,5 +1120,69 @@ describe('registry_frame loaded-country lookup (vNext W4)', () => {
         throw new Error('synthetic unavailable');
       }) as never),
     ).resolves.toBeNull();
+  });
+});
+
+describe('Wave 4 Pillar 5.1 Bandit wiring into routePlannerQueries', () => {
+  it('adapts source query budgets from Thompson Sampling Bandit plan and attaches RMB note', () => {
+    const banditPlan = allocateBanditSourceQuotas({
+      arms: [
+        {
+          country: 'DE',
+          industryCode: 'pumps',
+          sourceKey: 'public_web',
+          totalAttempts: 30,
+          recalledCandidates: 100,
+          matchedCompanies: 50,
+          validEmailContacts: 28,
+          failedAttempts: 0,
+          costMicrousd: 600_000,
+        },
+        {
+          country: 'DE',
+          industryCode: 'pumps',
+          sourceKey: 'directory',
+          totalAttempts: 30,
+          recalledCandidates: 40,
+          matchedCompanies: 1,
+          validEmailContacts: 0,
+          failedAttempts: 18,
+          costMicrousd: 1_200_000,
+        },
+      ],
+      totalQuota: 10,
+      country: 'DE',
+      industryCode: 'pumps',
+      seed: 'plan-query-sources-bandit-test',
+    });
+
+    const adapted = applyBanditSourceBudgets(
+      { directory: 5 },
+      banditPlan,
+    );
+    expect(adapted.directory!).toBeLessThan(5);
+
+    const planned = [
+      ...Array.from({ length: 8 }, (_, idx) =>
+        query('industry_data', { source_hint: 'public_web', country: 'DE', batch: idx }, 1),
+      ),
+      ...Array.from({ length: 6 }, (_, idx) =>
+        query('industry_data', { source_hint: 'directory', country: 'DE', batch: idx }, 2),
+      ),
+    ];
+
+    const routed = routePlannerQueries(planned, {
+      enabled: only('public_web', 'directory'),
+      registered: REGISTERED,
+      banditPlan,
+    });
+    const publicWebCount = routed.queries.filter((q) => q.filters.source_hint === 'public_web').length;
+    const directoryCount = routed.queries.filter((q) => q.filters.source_hint === 'directory').length;
+    expect(publicWebCount).toBeGreaterThan(directoryCount);
+
+    const annotated = withBanditAllocationNote(routed.queries, banditPlan);
+    expect(annotated[0]!.rationale).toContain('Bandit');
+    expect(annotated[0]!.rationale).toContain('¥');
+    expect(annotated[0]!.rationale).not.toContain('$');
   });
 });

@@ -2170,6 +2170,49 @@ describe("public_web company-site source policy", () => {
     });
   });
 
+  it("Run 6 Tail #3 regression: quarantines subdomain sourceUrl mismatching record.domain instead of binding public_web:company_site, while keeping www. host accepted", () => {
+    const mismatchedSubdomain = companyRecord({
+      externalId: "model_web_search:acme-solar.de",
+      domain: "acme-solar.de",
+      attributes: {
+        evidenceUrls: ["https://de.acme-solar.de/produkte"],
+        discoveredBy: "model_web_search",
+        searchExecutor: "searxng",
+      },
+      provenance: {
+        ...companyRecord().provenance,
+        sourceUrl: "https://de.acme-solar.de/produkte",
+      },
+    });
+    const mismatchedRow = prepare("model_web_search", mismatchedSubdomain, [COMPANY_SITE]);
+    expect(mismatchedRow).toMatchObject({
+      ingestStatus: "QUARANTINED",
+      dispositionCode: "SOURCE_POLICY_MISSING",
+    });
+
+    const wwwMatch = companyRecord({
+      externalId: "model_web_search:acme-solar.de",
+      domain: "acme-solar.de",
+      attributes: {
+        evidenceUrls: ["https://www.acme-solar.de/impressum"],
+        discoveredBy: "model_web_search",
+        searchExecutor: "searxng",
+      },
+      provenance: {
+        ...companyRecord().provenance,
+        sourceUrl: "https://www.acme-solar.de/impressum",
+      },
+    });
+    const acceptedRow = prepare("model_web_search", wwwMatch, [COMPANY_SITE]);
+    expect(acceptedRow).toMatchObject({
+      ingestStatus: "ACCEPTED",
+      dispositionCode: null,
+    });
+    expect(acceptedRow.sourcePolicySnapshot).toMatchObject({
+      domain: PUBLIC_WEB_COMPANY_SITE_POLICY_DOMAIN,
+    });
+  });
+
   it.each([
     ["registry", {}],
     [

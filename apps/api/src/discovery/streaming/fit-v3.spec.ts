@@ -459,4 +459,48 @@ describe('company overview extracted during streaming qualification', () => {
     await expect(judge({ description: 'Acme is the largest distributor in Europe.', main_business: ['wind turbines'] }).result)
       .resolves.not.toHaveProperty('companyOverview');
   });
+
+  it('Wave 4 Pillar 5.3: injects fit_positive_examples and outreach_outcome_calibration into fit-v3 rubric prompt', () => {
+    const prompt = buildFitV3Prompt({
+      icp: {
+        name: '德国光伏分销商',
+        targetMarkets: ['DE'],
+        exclusions: [],
+        companyAttributes: {
+          fit_positive_examples: [
+            {
+              domain: 'sonnen-grosshandel.de',
+              companyName: 'SonnenGroßhandel GmbH',
+              industry: 'solar pv wholesale',
+              outcome: 'opportunity_won',
+              note: '已签约年度分销',
+              recordedAt: '2026-11-29T10:00:00.000Z',
+            },
+          ],
+          outreach_outcome_calibration: {
+            positiveSignals: 4,
+            negativeSignals: 1,
+            industryScoreBias: { 'solar pv wholesale': 10 },
+            countryScoreBias: { DE: 8 },
+            updatedAt: '2026-11-29T10:00:00.000Z',
+          },
+        },
+      },
+      company: {
+        name: 'Test Solar GmbH',
+        domain: 'test-solar.de',
+        country: 'DE',
+        industry: 'solar pv wholesale',
+        visibleText: 'Photovoltaik Großhandel für Installateure in Deutschland.',
+        title: 'Test Solar',
+        metaDescription: null,
+        channelsSummary: 'roleEmails=1',
+      },
+    });
+    expect(prompt).toContain('fit_positive_examples');
+    expect(prompt).toContain('SonnenGroßhandel GmbH');
+    expect(prompt).toContain('outreach_outcome_calibration');
+    expect(prompt).toContain('industry_score_bias');
+    expect(prompt).toContain('solar pv wholesale');
+  });
 });

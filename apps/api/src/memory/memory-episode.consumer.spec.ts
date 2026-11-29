@@ -308,5 +308,64 @@ describe('MemoryEpisodeConsumer', () => {
     );
     consumer.onModuleInit();
     expect((consumer as unknown as { timer?: unknown }).timer).toBeUndefined();
+    expect(consumer.getStatus()).toMatchObject({
+      enabled: false,
+      active: false,
+    });
+  });
+
+  it('Wave 4 Pillar 5.3: ingests OutreachOutcomeRecorded outbox events into mem_run_episode idempotently and exposes enabled status', async () => {
+    const store = new FakeStore();
+    store.runs.set(RUN_ID, {
+      id: RUN_ID,
+      icpId: ICP_ID,
+      completedAt: RUN_COMPLETED_AT,
+    });
+    const outcomeEvent = event({
+      id: 3n,
+      eventId: '99999999-9999-4999-8999-999999999999',
+      eventType: 'OutreachOutcomeRecorded',
+      aggregateType: 'ICP',
+      aggregateId: ICP_ID,
+      payload: {
+        eventId: 'saas-opp-1',
+        eventType: 'opportunity_created',
+        icpId: ICP_ID,
+        companyDomain: 'sonnen-grosshandel.de',
+        industry: 'solar pv',
+        country: 'DE',
+        stage: 'SAO',
+        positiveSignals: 2,
+        negativeSignals: 0,
+        scoreDeltaApplied: 3,
+      },
+      occurredAt: new Date('2026-11-08T10:30:00.000Z'),
+    });
+    const { consumer } = build([outcomeEvent], store);
+    consumer.onModuleInit();
+    expect(consumer.getStatus()).toMatchObject({
+      enabled: true,
+      active: true,
+      hasOwnerClient: true,
+      pollMs: 60_000,
+    });
+
+    const first = await consumer.runOnce(new Date('2026-11-08T11:00:00Z'));
+    const second = await consumer.runOnce(new Date('2026-11-08T11:01:00Z'));
+    await consumer.onModuleDestroy();
+
+    expect(first).toEqual({ scanned: 1, inserted: 1, failed: 0 });
+    expect(second).toEqual({ scanned: 1, inserted: 0, failed: 0 });
+    expect(store.episodes.size).toBe(1);
+    const saved = [...store.episodes.values()][0]!;
+    expect(saved.workflowType).toBe('outreach_feedback');
+    expect(saved.phase).toBe('results_backfilled');
+    expect(saved.runId).toBe(RUN_ID);
+    expect(saved.payload).toMatchObject({
+      icpId: ICP_ID,
+      eventId: 'saas-opp-1',
+      eventType: 'opportunity_created',
+      stage: 'SAO',
+    });
   });
 });
