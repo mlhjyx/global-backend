@@ -20,7 +20,7 @@
 ## 2. 产品边界与 no-go
 
 - 本仓包含 Buyer Intelligence 后端与 Site Builder bounded context。
-- 严禁个人数据跨租户去重，见[个人数据隔离红线](docs/product-scope.md#个人数据隔离红线)。
+- 严禁租户个人数据跨租户去重，见[个人数据隔离红线](docs/product-scope.md#个人数据隔离红线)。
 - 获客边界止于不可变 `LeadQualifiedPackage`；Campaign、触达、Conversation、Opportunity/QGO/SAO、归因和 SaaS 产品 UI 不在本仓创建主状态。
 - 本仓不签发、不刷新、不存储用户身份；只验证 SaaS 签发的 JWKS token 并消费 workspace/user/role claims。
 - Site Builder 采用 NestJS + Temporal 固定 DAG + 有界 AI Task + `@global/contracts` SiteSpec + Astro 静态渲染；不得引入自由 Planner 代替确定性控制面。
