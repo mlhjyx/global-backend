@@ -1,6 +1,7 @@
 # 结构化数据源受治理血缘合同（lineage v3）· 落地设计（APPROVED）
 
-> 生命周期：`APPROVED`
+> 生命周期：`CLOSED`
+> 生命周期依据：2026-11-29 回读：#846/#874 已合入四源的血缘合同、迁移、回执接线和测试，逐源启用结果见 [M0 验收](../../evidence/2026-11-08-m0-step2-source-enablement.md)。
 > 依据：执行计划 §0.2 步2 的第③④步被血缘闸门阻塞（证据见
 > `docs/evidence/2026-11-08-m0-step2-source-enablement.md`）；缺口是 2026-10-11 lineage gate
 > （changelog「Never plan or route a discovery source without governed lineage」）显式推迟的
