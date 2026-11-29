@@ -1,12 +1,24 @@
 import { createHash } from 'node:crypto';
 import Ajv2020, { type ErrorObject } from 'ajv/dist/2020';
 import {
+  CHANNEL_DRIVER_TYPES,
+  CHANNEL_LIFECYCLE_STAGES,
   CHANNEL_MANIFEST_CONTACT_FIELD_KEYS,
   CHANNEL_MANIFEST_FIELD_KEYS,
   CHANNEL_MANIFEST_SCHEMA,
   CHANNEL_MANIFEST_VERSION,
+  type ChannelDriverType,
+  type ChannelLifecycleStage,
   type ChannelManifestDocument,
 } from '@global/contracts';
+import {
+  isSafeCssSelector,
+  isSafePublicHttpsUrl,
+  isSafeRegexPattern,
+  isUnsafeSsrfHost,
+  resolveManifestDriver,
+  validateDriverManifest,
+} from './channel-manifest-drivers';
 import { parseJsonPath } from './json-path';
 
 /**
@@ -245,6 +257,7 @@ export function parseChannelManifest(raw: unknown): ChannelManifestDocument {
   }
 
   validateCrawlManifest(manifest, issues);
+  validateDriverManifest(manifest, hostAllowed, issues);
 
   if (issues.length > 0) throw new ChannelManifestError(issues);
   return manifest;
@@ -358,4 +371,15 @@ export function configToManifest(mode: string, config: unknown): ChannelManifest
   return manifest;
 }
 
-export { CHANNEL_MANIFEST_VERSION };
+export {
+  CHANNEL_DRIVER_TYPES,
+  CHANNEL_LIFECYCLE_STAGES,
+  CHANNEL_MANIFEST_VERSION,
+  isSafeCssSelector,
+  isSafePublicHttpsUrl,
+  isSafeRegexPattern,
+  isUnsafeSsrfHost,
+  resolveManifestDriver,
+  type ChannelDriverType,
+  type ChannelLifecycleStage,
+};
