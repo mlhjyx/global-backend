@@ -3,11 +3,11 @@
 本文件只保留跨会话、低漂移的执行规则。当前提交、在途工作、阻塞和下一决策见 [`docs/status/current.md`](docs/status/current.md)；历史事实见 [`docs/roadmap/changelog.md`](docs/roadmap/changelog.md) 与 [`docs/evidence/README.md`](docs/evidence/README.md)。不要把本文件扩写成日期化实施日志。
 
 ## 0. 最小工作循环
-开工读取工作区规则与 §1，核对 `pwd` 与 HEAD，读 [`docs/status/current.md`](docs/status/current.md) 顶部速查，按任务查 [`docs/README.md`](docs/README.md) 第 3 节；一个任务一个 worktree、先写 RED、不越 §2 no-go；收尾跑 `pnpm docs:verify`、写 changelog 片段、如实披露未验证项。全文见 [`docs/shared/development-process.md`](docs/shared/development-process.md)。
+先按 `/global/AGENTS.md` §0 核对 `pwd` 与任务基线，读取工作区启动规则和本文件的适用条款。读 [当前状态](docs/status/current.md) 顶部速查，再按任务从 [文档门户](docs/README.md#3-按任务下钻) 定位对应章节。历史材料只在追溯时查。写入前按 §2、§5 核对产品红线与 owner，实现和收尾分别按 §6、§9。具体命令见 [开发流程](docs/shared/development-process.md)。
 
 ## 1. 权威顺序
 
-发生冲突时按以下顺序取真：
+按事实主题确定权威来源，冲突时以以下顺序核验。
 
 1. 仓库代码、机器合同、迁移和测试；
 2. [`docs/product-scope.md`](docs/product-scope.md)、[`docs/status/current.md`](docs/status/current.md)、[`docs/architecture/current.md`](docs/architecture/current.md)、[`docs/adr/registry.md`](docs/adr/registry.md)、[`docs/status/release-plan.md`](docs/status/release-plan.md)；
@@ -15,7 +15,7 @@
 4. changelog、evidence、实施记录和研究；
 5. 历史聊天、旧分支、旧 worktree、Word、原型和记忆。
 
-分支、PR、worktree、服务、凭据、模型目录和运行状态都不是耐久事实。接手、状态评估和架构决策先读相关权威页，再对结论涉及的 Git/worktree/PR/service 状态做 live 检查；不为无关事实扩大调查。自主执行、导航和影响面流程见 [`docs/CODEX-NAVIGATION-GUIDE.md`](docs/CODEX-NAVIGATION-GUIDE.md)。
+分支、PR、worktree、服务、凭据、模型目录和运行状态都不是耐久事实。接手、状态评估和架构决策先读相关权威页，再对结论涉及的 Git/worktree/PR/service 状态做 live 检查；不为无关事实扩大调查。发现冲突时在 [冲突登记](docs/governance/conflict-register.md) 记录来源、影响、证据与待裁决项。源码与已批准意图不一致时按实现缺口处理，变更产品或安全规则仍须按 §5 审批。模块查找与影响分析见 [导航指南](docs/CODEX-NAVIGATION-GUIDE.md)。
 
 ## 2. 产品边界与 no-go
 
@@ -42,15 +42,13 @@
 
 ## 5. 所有权、worktree 与外部动作
 
-- 明确、已授权的本地任务持续推进到可审查交付；普通技术选择不重复确认。先查可发现的事实，只暂停依赖未决信息或权限的部分，继续独立工作；同一动作、目标和范围的有效授权跨步骤沿用，变化部分另行确认。只读请求仍不授权修改。
-- 正式架构或安全方向变更保留书面规格、独立 review 和用户明确确认；已批准的同一规格不因切换 Skill 或执行阶段重复审批。Skill 不得新增操作权限、强制无关收尾或取消项目门。
-- 日常开发主体为本机 Claude Code 代理（2026-09-21 起接替 Codex）。多模型协作时由 Claude Code 主代理担任 Opus 总控，按 [AI 辅助开发运行模型](docs/ai-development/operating-model.md) §10–§16 决定 GPT、Gemini 子 Agent 的模型、档位、分工与必要的独立审查；子 Agent 只执行总控指派、边界明确的任务。长期调度授权见 `/global/AGENTS.md` §3，不扩大具体任务的权限、预算或业务范围。Global 治理项目的限时专项授权见 `/global/AGENTS.md` §3。旧 Claude/Codex 会话、分支和 worktree 仅作为待审计的来源记录。处置前依工作树手册核对当前 owner 和未交付工作，失联不构成删除依据。
-- `/global/backend` 承载 main 与现场审计；本工作区在 `/global/.agy-worktrees/backend/<topic>` 从已核验的主线创建独立分支。一个任务一个 writer。创建和根 checkout 同步的操作见 [worktree 手册](docs/backend/worktree-management.md)。
-- 远端 PR 合入、根 checkout 同步和工作树清理分别执行。按工作区 fast-forward 规则保留本地现场；用同步脚本的 `status` 在根 checkout 检查。
-- 开始修改前运行 `pnpm worktree:inventory`，核对分支、worktree、任务与文件 owner。与其他 writer 重叠是硬停止条件；共享工作区中不得回退他人改动。
-- 保留用户删除、未跟踪文件、脏工作区、独有提交和历史证据。不得使用 `git reset --hard`、`git clean -fdx` 或未经明确授权的递归删除。
-- 网络工具默认只读。push、开/改 PR、发消息、发布、部署、合并、由 Codex/operator 发起的付费调用或 evaluation、远程任务、第三方配置与凭据变更都需要用户对该动作的明确授权。正常产品请求携带有效 SaaS 签名 Budget Grant 时，该 Grant 是本次 BuildRun 的产品费用授权，不再要求聊天式逐次批准；它不授权开发者额外探测、评测或扩大额度。
-- 技术完成、机器检查、独立 review、PR 里给产品负责人的说明、用户合并/发布授权是分离的门。任何一门都不能推导另一门；Codex 不自行推断合并授权。产品负责人的常设合并授权（开发代理独立审查通过、必需检查全绿后可 squash 合并）见 `DEC-AIDEV-004`，不含 ruleset/仓库设置/权限变更、部署发布与付费调用。
+- 明确、已授权的本地任务持续推进到可审查交付。先查可发现的事实，普通技术选择与已授权的本地验证自行处理。只暂停依赖未决信息、写入冲突或权限的部分，继续独立工作。授权在动作、目标、范围、访问、成本、数据与期限相同且有效时沿用。只读请求只执行核验、研究或说明。
+- 遵守明确要求的 spec-first 流程。正式架构或安全方向变更须有书面规格、独立审查和用户明确确认，再进入实施规划。已批准的规格按原范围执行。Skill 不能扩大权限、强制无关收尾或取消项目门。
+- 主控由接收完整任务、负责整体交付且登记在账本的顶层会话担任。主控按任务组织 GPT、Gemini 执行实质工作，角色与默认派工见 [运行模型 §11](docs/ai-development/operating-model.md#11-角色与调度权)。长期调度和 Global 治理专项授权见 `/global/AGENTS.md` §3。
+- 一个任务一个隔离 worktree 和一个 writer。写入前运行 `pnpm worktree:inventory`，核对基线、分支、任务和文件 owner。重叠 writer、写入范围内不明改动或来源不明的独有提交尚未厘清时，暂停受影响的写入。xin 的工作树位置与建树步骤见 [worktree 手册](docs/backend/worktree-management.md)。
+- 保留用户删除、未跟踪文件、脏工作区、独有提交和历史证据。不得回退其他 writer 的改动，不得使用 `git reset --hard`、`git clean -fdx` 或未经明确授权的递归删除。旧会话失联不能代替归属核实。合并、根 checkout 同步和工作树清理各有前提，按 [worktree 手册](docs/backend/worktree-management.md) 执行。
+- 网络工具默认只读。暂存和本地提交按任务授权执行。push、开/改 PR、发消息、发布、部署、合并、研发 Agent 或 operator 发起的付费调用或 evaluation、远程任务、第三方配置、凭据及保留状态变更，都须核对动作和目标的明确授权。正常产品请求携带有效 SaaS 签名 Budget Grant 时，该 Grant 授权本次 BuildRun 的产品费用，额外探测、评测或扩大额度须另行授权。
+- 技术完成、机器检查、独立审查、PR 的产品负责人说明和合并、发布各自独立。常规 PR 按 [`DEC-AIDEV-004`](docs/governance/conflict-register.md#11-aidev-gate-1-已批准决策) 核对常设授权与限制，产品负责人对单个 PR 的另行指示优先。提交、审查和合并操作入口见 [贡献指南](CONTRIBUTING.md)。
 
 ## 6. 实现与安全门
 - 复杂改动先计划；新功能和 bugfix 必须按 RED → GREEN → refactor 做 TDD，并维持相关范围 80%+ 覆盖。
@@ -73,13 +71,13 @@
 - 当前非运行时候选合同只认 `site-builder-model-candidate-baseline/2026-08-07-v3` 及其[生成页](docs/site-builder/model-candidate-baseline.md)；这个 ID 不是 active route、质量 evidence 或 dispatch 授权。
 - 生产路由、评测基础设施、评测 evidence、promotion 和 runtime adoption 必须分开变更。
 - 按 [运行架构](docs/architecture/current.md#运行模式与开关) 区分旧执行预算模式、技术安全上限和 SaaS 商业计费。执行预算处于 `enforce` 时，适用请求须先验证短效、请求绑定的 Grant 并原子消费；`bypass` 只覆盖代码登记的分支，平台与模型安全门按实际接线。
-- “暂不调用模型”仍表示 Codex/operator/evaluation 的零费用、离线或 create-only 边界。此类 ad-hoc/evaluation 真实 dispatch 前必须有精确 alias/protocol/credential scope、有限额度、冻结价格、请求与 campaign cap、durable settlement 和用户明确费用授权；正常产品 Grant 与该授权不能互相推导。
+- “暂不调用模型”仍表示研发 Agent、operator 与 evaluation 的零费用、离线或 create-only 边界。此类 ad-hoc/evaluation 真实 dispatch 前必须有精确 alias/protocol/credential scope、有限额度、冻结价格、请求与 campaign cap、durable settlement 和用户明确费用授权；正常产品 Grant 与该授权不能互相推导。
 - 费用未知、重复物理调用、保守结算和有限重试按 [执行预算账本](docs/backend/execution-budget-ledger-states.md) 与 [durable result 策略](docs/governance/durable-result-strategies.json) 核对。
 - Provider kill switch、单次 task/wire/token/output 上限、幂等和异常停用继续保留；24 小时人工 settlement attestation 不得作为正常产品运行授权或调用门。
 
 ## 9. 文档与交付
 
-- 稳定规则写本文件或治理页；当前事实写 `docs/status/current.md`；追加历史写 changelog 片段：每个 PR 在 [`docs/roadmap/changelog.d/`](docs/roadmap/changelog.d/README.md) 放一个 `<YYYY-MM-DD>-<slug>.md`（frontmatter `date` / `pr` / `title`，正文依次写起因 / 改动 / 测试 / 未做），不直接改 `changelog.md`，由 `scripts/changelog-assemble.mjs` 手动汇编并以 `docs(changelog)` PR 提交；改了 `apps/`、`packages/`、`scripts/`、`infra/` 或根目录构建与运行时文件（`Dockerfile`、`package.json`、`pnpm-lock.yaml` 等）的 PR 缺片段时 governance 检查失败。原始/冻结证明写 evidence；架构承重决定写 ADR。
+- 稳定规则写归属正文，当前事实写 `docs/status/current.md`，原始或冻结证明写 evidence，承重架构决定写 ADR。各类文档的归属见 [文档维护规则](docs/documentation-rules.md)。每个 PR 用一份 [changelog 片段](docs/roadmap/changelog.d/README.md) 记录变更，汇编以外的 PR 保持汇总页不动。格式、机器必检路径和过渡例外见片段 README 与 [文档自动校验](docs/governance/docs-verification.md)。
 - 不在多个 current 文档复制同一事实。迁移旧文字时保留 Git provenance，并在 changelog/evidence 索引留下 successor 指针。
 - 代码改动后运行相关单元/集成/E2E、lint、build、docs、ContractGraph 与安全检查；同一相关源码、配置、依赖、环境和范围的可信结果可复用，相关变化或新疑点须重验，不按消息或固定时间机械重跑。必需门不得省略；真实 provider/数据库/Temporal 验证只在范围、成本、数据与外部动作均获授权时执行。
-- 提交使用 Conventional Commits。提交前检查 diff、秘密、输入校验、授权、RLS、错误泄露和回滚路径。
+- 可选工具缺失时披露受限范围并采用已授权的替代办法。必需门仍须取得该门的证据。交付按 [运行模型 §9](docs/ai-development/operating-model.md#9-每轮沟通最低标准) 说明结果与未验证项。提交格式见 [贡献指南](CONTRIBUTING.md)，提交前核对 diff 并按[自审清单](docs/shared/development-process.md#3a-自审清单合并前逐条)检查适用项。

@@ -6,7 +6,7 @@
 
 ## 0. 适用判断与开工准入
 
-按改动性质选择最小充分流程（对标 Rust RFC 的 substantial change 判据）：
+先按 [AGENTS.md §0](../../AGENTS.md#0-最小工作循环) 开工，按改动性质选择适用流程。
 
 | 改动性质 | 必须 | 可以跳过 |
 | --- | --- | --- |
@@ -14,25 +14,24 @@
 | 内部重构、文档、测试、脚本 | 相关测试 + 自审 | ADR / 计划 |
 | 紧急热修 | 先修复并留痕，事后补记录 | 事前计划 |
 
-**Definition of Ready**（缺任一项不开工）：目标 / 非目标 / 验收标准 / 证据计划 / 回退方案；涉及不变量、费用或外部动作时，另记授权。
+**Definition of Ready** 要求开工前明确目标、非目标、验收标准、证据计划和回退方案。涉及不变量、费用或外部动作时另记授权。正式架构或安全方向变更按 [AGENTS.md §5](../../AGENTS.md#5-所有权worktree-与外部动作) 确认规格。
 
 ## 1. 文档梳理与实现状态
 
-- 全部人类文档按 [documentation-rules.md](../documentation-rules.md) 放置；`docs/status/implementation-matrix.md` 是「设计 ↔ 实现」唯一矩阵。
+- 文档选址和阶段回写分别见 [文档维护规则](../documentation-rules.md)与 [AGENTS.md §9](../../AGENTS.md#9-文档与交付)。[实现矩阵](../status/implementation-matrix.md)是设计与实现对应关系的唯一矩阵。
 - 每个模块 `technical.md` 必须维护「实现状态与缺口」：as-built 路径、测试、运行证据、缺口、下一步、owner。
-- 文档生命周期：`DRAFT` → 评审 → `APPROVED`/`CURRENT` → 实施 → `CLOSED`；被取代标 `SUPERSEDED` 并归档。
-- 矛盾登记在 `docs/governance/conflict-register.md`，不得在多个文档复制同一事实。
+- 文档生命周期与例外见 [文档自动校验](../governance/docs-verification.md)。
 
 ## 2. 功能开发流程
 
 1. **需求/决策**：产品负责人拍板；写入模块 `product.md` 的「待决问题」→ 决定。
 2. **设计**：模块 `technical.md` + ADR（对象归属/边界/安全/数据合同）。
 3. **计划**：`docs/superpowers/plans/YYYY-MM-DD-<topic>.md`（生命周期字段、验收、回退）。
-4. **TDD**：RED → GREEN → refactor；安全/RLS/预算/幂等用例优先；80%+ 覆盖。
-5. **PR**。完成独立审查，核对 [必需检查清单](../../.github/required-contexts.json) 与当前分支生效规则，按现行授权 squash 合并。
+4. **实现与测试**。按 [AGENTS.md §6](../../AGENTS.md#6-实现与安全门) 做 TDD，优先覆盖安全、RLS、预算和幂等场景。
+5. **PR 与合并前验证**。按 [贡献指南](../../CONTRIBUTING.md#pull-request) 办理，页面验证的时序按 `/global/AGENTS.md` §1。
 6. **发布**。使用独立授权的发布窗口。受保护发布环境由拥有审批权的负责人处理；回读制品采用、运行检查与回退证据。
-7. **验收**：Playwright 主链路 + 真数据有界样本；RuntimeEvidence；不把 dev 观察当生产证据。
-8. **文档回写**：changelog 片段 + `status/current.md` + 模块矩阵状态。
+7. **验收**。按影响范围用 Playwright 走主链路和异常路径，做获授权的真数据有界抽验，留存对应环境的 RuntimeEvidence。
+8. **文档回写**。按 [AGENTS.md §9](../../AGENTS.md#9-文档与交付) 确定应更新的入口，按 §1 核对模块实现状态。
 9. **发版列车**：pilot/prod 人工审批；Release Bundle。
 
 ## 2A. 提案与验证生命周期
@@ -51,7 +50,7 @@ ADR 的 `ACCEPTED` 只表示决定生效，不等于实现或验收；`docs/evid
 
 ## 2B. 变更分类、PR 触发与验证通道
 
-**总原则：进入 `backend` / `gain-saas` git 仓库的变更一律走 PR；PR 按逻辑单元计数（见 2B-1），不按改动行数或编辑次数。** 一个任务一个 PR，一个 PR 只做一件事。**分类只决定验证深度与审查要求，不改变「必须走 PR」**；同一 PR 含多类改动时按最高类处理。
+进入两仓主线的改动通过 PR 交付，粒度按 §2B-1。同一 PR 含多类改动时按最高类决定验证和审查深度。
 
 | 类别 | 适用 | 需要 | 不需要 |
 | --- | --- | --- | --- |
@@ -65,7 +64,7 @@ ADR 的 `ACCEPTED` 只表示决定生效，不等于实现或验收；`docs/evid
 
 **T0 不由目录决定**：`docs/governance/`（机器政策与 registry/schema）、`docs/adr/`、`docs/evidence/`、`docs/releases/`、`docs/security/` 以及任何被 CI、脚本或机器合同引用的文件属于 T1 或 T3；`.github/`、`scripts/` 永不属 T0。CI 的 `run_code` 快通道只决定跳过哪些构建步骤，不改变变更类别与审查要求。
 
-**触发条件**：任何会进入 main 的改动都必须开 PR——包括一行修复、文档、依赖补丁。不需要开 PR 的只有：本地临时文件（不入库）、记忆文件、工作区运维文件（`/global/AGENTS.md`、RUNBOOK、`_archive`；改了要留痕）。**永远不做**：直接 push main、在根 checkout 做功能修改、`--no-verify` 绕过门禁、把多个不相干任务塞进一个 PR。
+工作区运维文件按工作区授权修改并留痕。本地临时文件和个人记忆留在仓外。推送与合并前按工作区规则完成检查，禁止用 `--no-verify` 绕开门禁。
 
 ### 2B-1 粒度与批次（PR 的计数单位）
 
@@ -84,8 +83,6 @@ ADR 的 `ACCEPTED` 只表示决定生效，不等于实现或验收；`docs/evid
 
 **拆不动怎么办**：先把纯重构或 expand 步骤单独合入（与行为变化分开）；宽范围机械改动（整文件删除、自动重命名）按 Google 规则视为小改动。
 
-**PR 生命周期**。核对基线 → [创建隔离工作树](../backend/worktree-management.md) → 按授权提交与开 PR → 独立审查并核对当前 head 的必需检查 → 按现行授权 squash 合并 → 执行各自获授权的同步与清理。部署与发布各有独立门。PR 正文按[正式模板](../../.github/pull_request_template.md)填写。
-
 ### 2B-2 本地验证阶梯（推送前）
 
 目标：能在本地判定的问题留在本地；CI 只做干净复现与无法本地化的重型门（视觉回归、OCI 镜像、Go race、供应链扫描）。
@@ -97,8 +94,19 @@ ADR 的 `ACCEPTED` 只表示决定生效，不等于实现或验收；`docs/evid
 | DB / schema / 迁移 | 上述 + `node scripts/run-db-tests.mjs --group service`（一次性库） | 相关 RLS disposable 组 | 真库全量 |
 | 功能 / 接口联调 | 源码热重载：`gctl up core` + `pnpm api:dev` | Playwright 主链路（如可用） | managed runtime 镜像切换 |
 
-- 新工作树按 [运行手册](../backend/worktree-management.md#2-创建新-worktree) 准备环境。依赖装在任务工作树内；验证前先确认使用的是该工作树的工具链。
-- `GLOBAL_PREPUSH_FULL=1` 把本地门升为全量（含零容器单测）；`GLOBAL_SKIP_PREPUSH=1` 只跳检查、仍扫密钥。
+新工作树按 [worktree 手册](../backend/worktree-management.md#2-创建新-worktree) 准备环境。验证使用本工作树的工具链，确有缺失才在授权范围内安装依赖。按影响范围选用以下本地命令。
+
+| 场景 | 命令 |
+| --- | --- |
+| 依赖未就绪 | `pnpm install --frozen-lockfile --prefer-offline` |
+| Prisma schema 变更后 | `pnpm --filter @global/db generate` |
+| API 构建与类型检查 | `pnpm --filter @global/api build` |
+| API 单测 | `pnpm --filter @global/api test` |
+| 文档和治理 | `pnpm docs:verify`、`pnpm governance:verify` 按 [AGENTS.md](../../AGENTS.md) §7、§9 执行 |
+
+Provider、采集或富集改动附真源验证。从任务工作树的 `apps/api` 目录用 `node --import tsx scripts/<对应的验证文件>.mts` 运行适用的 `verify-*.mts`。真实数据、网络请求和付费执行先核对 [AGENTS.md](../../AGENTS.md) §5、§8 的授权，缺授权时明确记录未运行和受影响的验收。CI 单测离线且不需要容器，登记的真库用例单独使用一次性 PostgreSQL。
+
+- `GLOBAL_PREPUSH_FULL=1` 将本地门升为全量（含零容器单测）。`GLOBAL_SKIP_PREPUSH=1` 跳过自动慢检查时，仍须遵守 `/global/AGENTS.md` §2 的本地快门。密钥扫描依旧执行。
 - 本地镜像构建不替代 CI 制品门：运行镜像必须来自发布工作流（build-once + 构建证明），本地构建没有 provenance。
 
 ## 3. Definition of Done
