@@ -77,7 +77,6 @@
       "docs/archive/site-builder/11-readdy-component-source-study.md",
       "docs/archive/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md"
     ],
-    "prefixes": ["docs/site-builder/handoffs/"],
     "requiredAny": [
       "FROZEN",
       "DATED",
