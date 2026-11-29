@@ -121,9 +121,60 @@ export type SanitizeEnvelopeResult =
 
 const EMAIL_TOKEN_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu;
 const EMAIL_TOKEN_TEST_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/u;
-const PERSONAL_LINKEDIN_RE = /(?:https?:\/\/)?(?:[a-z0-9-]+\.)?linkedin\.com\/(?:in|pub)\/[^\s,;)]+/giu;
-const PERSONAL_LINKEDIN_TEST_RE = /(?:https?:\/\/)?(?:[a-z0-9-]+\.)?linkedin\.com\/(?:in|pub)\/[^\s,;)]+/iu;
 const ISO2_RE = /^[A-Z]{2}$/u;
+
+/** 严格 URL 主机/路径解析，避免不安全子串正则触发 CodeQL 告警。 */
+export function isPersonalLinkedinUrl(raw: string): boolean {
+  const trimmed = raw.trim().replace(/^[([<{"'`]+|[)\]>}"'`,.;:!?]+$/gu, '');
+  if (!trimmed || !trimmed.includes('/')) return false;
+  const candidate = /^https?:\/\//iu.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(candidate);
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'linkedin.com' && !host.endsWith('.linkedin.com')) return false;
+    const path = parsed.pathname.toLowerCase();
+    return path.startsWith('/in/') || path.startsWith('/pub/');
+  } catch {
+    return false;
+  }
+}
+
+function stripAngleBracketTagsLinear(raw: string): string {
+  let out = '';
+  let depth = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (ch === '<') {
+      depth += 1;
+      out += ' ';
+    } else if (ch === '>' && depth > 0) {
+      depth -= 1;
+      out += ' ';
+    } else if (depth === 0) {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function containsPersonalLinkedinToken(text: string): boolean {
+  for (const token of text.split(/[\s,;()<>]+/u)) {
+    if (token && isPersonalLinkedinUrl(token)) return true;
+  }
+  return false;
+}
+
+function scrubPersonalLinkedinTokens(text: string): { text: string; stripped: number } {
+  let stripped = 0;
+  const cleaned = text.replace(/[^\s,;()<>]+/gu, (token) => {
+    if (isPersonalLinkedinUrl(token)) {
+      stripped += 1;
+      return ' ';
+    }
+    return token;
+  });
+  return { text: cleaned, stripped };
+}
 
 const FORBIDDEN_PII_KEYS = new Set<string>([
   'contactname',
@@ -191,16 +242,14 @@ export function normalizeEntityNameForKey(name: string): string {
 function scrubText(raw: string | null | undefined, maxChars: number): { text: string | null; stripped: number } {
   if (typeof raw !== 'string') return { text: null, stripped: 0 };
   let stripped = 0;
-  let cleaned = raw.replace(/<[^>]+>/gu, ' ');
+  let cleaned = stripAngleBracketTagsLinear(raw);
   cleaned = cleaned.replace(EMAIL_TOKEN_RE, () => {
     stripped += 1;
     return ' ';
   });
-  cleaned = cleaned.replace(PERSONAL_LINKEDIN_RE, () => {
-    stripped += 1;
-    return ' ';
-  });
-  cleaned = cleaned.replace(/\s+/gu, ' ').trim();
+  const linkedinScrub = scrubPersonalLinkedinTokens(cleaned);
+  stripped += linkedinScrub.stripped;
+  cleaned = linkedinScrub.text.replace(/\s+/gu, ' ').trim();
   return { text: cleaned ? cleaned.slice(0, maxChars).trim() : null, stripped };
 }
 
@@ -330,7 +379,7 @@ function sanitizeLinkedinCandidates(
     const clean = sanitizeLinkedinCompanyUrl(raw);
     if (clean) {
       linkedinCompanyUrl ??= clean;
-    } else if (PERSONAL_LINKEDIN_TEST_RE.test(raw)) {
+    } else if (isPersonalLinkedinUrl(raw)) {
       violations.push({ path: 'linkedinUrl', code: 'PERSONAL_LINKEDIN', detail: 'personal LinkedIn profile rejected' });
     }
   }
@@ -546,7 +595,7 @@ export function sanitizeToRawEntityEnvelope(input: RawEntityEnvelopeInput): Sani
 /** 递归扫描任意记录/信封是否残留自然人 PII（PROBE 门禁与写前硬断言共用）。 */
 export function inspectEnvelopeForPii(value: unknown, path = 'root', out: PiiViolation[] = []): PiiViolation[] {
   if (typeof value === 'string') {
-    if (PERSONAL_LINKEDIN_TEST_RE.test(value)) {
+    if (containsPersonalLinkedinToken(value)) {
       out.push({ path, code: 'INLINE_PERSONAL_LINKEDIN', detail: 'personal LinkedIn URL detected' });
     }
     const emails = value.match(EMAIL_TOKEN_RE) ?? [];

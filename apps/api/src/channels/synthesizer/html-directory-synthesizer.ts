@@ -139,31 +139,63 @@ const SYNTHESIS_SYSTEM_INSTRUCTION = [
   'NEVER include scripts, javascript: URLs, private IP addresses, or off-host pagination URLs.',
 ].join(' ');
 
-/** 保留 JSON-LD 块、剔除可执行脚本/样式与注释，并截断至有界样本尺寸送单次合成。 */
+function findTagCloseEnd(lower: string, tagName: string, fromIdx: number): number {
+  const closeToken = `</${tagName}`;
+  let idx = lower.indexOf(closeToken, fromIdx);
+  while (idx >= 0) {
+    const gt = lower.indexOf('>', idx + closeToken.length);
+    if (gt < 0) return lower.length;
+    const between = lower.slice(idx + closeToken.length, gt).trim();
+    if (between.length === 0) return gt + 1;
+    idx = lower.indexOf(closeToken, idx + closeToken.length);
+  }
+  return lower.length;
+}
+
+function matchStrippableBlockTag(lower: string, pos: number): 'script' | 'style' | 'svg' | null {
+  for (const tag of ['script', 'style', 'svg'] as const) {
+    if (!lower.startsWith(`<${tag}`, pos)) continue;
+    const nextCh = lower[pos + 1 + tag.length];
+    if (!nextCh || /[\s>/]/u.test(nextCh)) return tag;
+  }
+  return null;
+}
+
+/** 线性扫描 HTML：保留 JSON-LD 块、剔除可执行脚本/样式/SVG 与注释，并截断至有界样本尺寸送单次合成。 */
 export function prepareSampleHtmlForSynthesis(
   rawHtml: string,
   maxChars: number = SYNTHESIS_SAMPLE_MAX_CHARS,
 ): string {
-  const jsonLdBlocks: string[] = [];
-  const withPlaceholders = rawHtml.replace(
-    /<script\b[^>]*type=["']application\/ld\+json["'][^>]*>[\s\S]*?<\/script>/giu,
-    (block) => {
-      const idx = jsonLdBlocks.length;
-      jsonLdBlocks.push(block.slice(0, 8_000));
-      return `<!--__LD_JSON_${idx}__-->`;
-    },
-  );
-  let stripped = withPlaceholders
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/giu, '')
-    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/giu, '')
-    .replace(/<svg\b[^>]*>[\s\S]*?<\/svg>/giu, '')
-    .replace(/<!--(?!__LD_JSON_\d+__)[\s\S]*?-->/gu, '')
-    .replace(/\s+/gu, ' ')
-    .trim();
-  for (let i = 0; i < jsonLdBlocks.length; i += 1) {
-    stripped = stripped.replace(`<!--__LD_JSON_${i}__-->`, jsonLdBlocks[i]!);
+  const lower = rawHtml.toLowerCase();
+  const parts: string[] = [];
+  let cursor = 0;
+  while (cursor < rawHtml.length) {
+    const lt = rawHtml.indexOf('<', cursor);
+    if (lt < 0) {
+      parts.push(rawHtml.slice(cursor));
+      break;
+    }
+    if (lt > cursor) parts.push(rawHtml.slice(cursor, lt));
+    if (lower.startsWith('<!--', lt)) {
+      const endComment = lower.indexOf('-->', lt + 4);
+      cursor = endComment >= 0 ? endComment + 3 : rawHtml.length;
+      continue;
+    }
+    const blockTag = matchStrippableBlockTag(lower, lt);
+    if (blockTag) {
+      const openEnd = rawHtml.indexOf('>', lt + 1 + blockTag.length);
+      if (openEnd < 0) break;
+      const closeEnd = findTagCloseEnd(lower, blockTag, openEnd + 1);
+      if (blockTag === 'script' && lower.slice(lt, openEnd + 1).includes('application/ld+json')) {
+        parts.push(rawHtml.slice(lt, closeEnd).slice(0, 8_000));
+      }
+      cursor = closeEnd;
+      continue;
+    }
+    parts.push('<');
+    cursor = lt + 1;
   }
-  return stripped.slice(0, maxChars);
+  return parts.join('').replace(/\s+/gu, ' ').trim().slice(0, maxChars);
 }
 
 function validateProposedFields(fields: Record<string, string> | undefined, errors: string[]): void {

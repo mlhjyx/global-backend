@@ -148,6 +148,18 @@ function jsonLdAddressField(node: Record<string, unknown>, key: string): string 
   return typeof val === 'string' && val.trim() ? val.trim() : null;
 }
 
+function isLinkedinHostUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(/^https?:\/\//iu.test(trimmed) ? trimmed : `https://${trimmed}`);
+    const host = parsed.hostname.toLowerCase();
+    return host === 'linkedin.com' || host.endsWith('.linkedin.com');
+  } catch {
+    return false;
+  }
+}
+
 function mapJsonLdNodeToCandidate(
   node: Record<string, unknown>,
   pageUrl: string,
@@ -157,7 +169,7 @@ function mapJsonLdNodeToCandidate(
   if (name.length < 2) return null;
   const url = typeof node.url === 'string' ? absolutizeSafeUrl(node.url, pageUrl) : null;
   const sameAs = Array.isArray(node.sameAs) ? node.sameAs : typeof node.sameAs === 'string' ? [node.sameAs] : [];
-  const socialLinks = sameAs.filter((u): u is string => typeof u === 'string' && /linkedin\.com/iu.test(u));
+  const socialLinks = sameAs.filter((u): u is string => typeof u === 'string' && isLinkedinHostUrl(u));
   const desc = typeof node.description === 'string' ? node.description.slice(0, 160) : null;
   return {
     name,

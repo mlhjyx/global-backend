@@ -28,7 +28,7 @@ const UNSAFE_SELECTOR_RE = /<\s*script\b|javascript:|on[a-z]+\s*=|expression\s*\
 const NESTED_QUANTIFIER_RE = /\([^)]*[+*][^)]*\)[+*?{]/u;
 
 const FORBIDDEN_BULK_FIELD_RE =
-  /(?:personal|contact_?name|first_?name|last_?name|full_?name|director_?name|owner_?name|linkedin\.com\/in|mobile|cell_?phone|home_?address)/iu;
+  /(?:personal|contact_?name|first_?name|last_?name|full_?name|director_?name|owner_?name|personal_?linkedin|linkedin_?profile|mobile|cell_?phone|home_?address)/iu;
 
 /** 判断主机名是否命中内网/环回/元数据 SSRF 黑名单。 */
 export function isUnsafeSsrfHost(hostname: string): boolean {

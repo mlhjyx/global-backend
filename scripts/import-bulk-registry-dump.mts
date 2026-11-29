@@ -289,7 +289,19 @@ class PrismaBulkRegistrySink implements BulkDumpIngestionSink {
 }
 
 export function redactCredentialsFromText(text: string): string {
-  return text.replace(/([a-z][a-z0-9+.-]*:\/\/)([^\s/]+)@/giu, '$1[REDACTED]@');
+  return text
+    .split(/(\s+)/u)
+    .map((segment) => {
+      const schemeIdx = segment.indexOf('://');
+      if (schemeIdx <= 0) return segment;
+      const authorityStart = schemeIdx + 3;
+      const slashIdx = segment.indexOf('/', authorityStart);
+      const authorityEnd = slashIdx >= 0 ? slashIdx : segment.length;
+      const atIdx = segment.lastIndexOf('@', authorityEnd - 1);
+      if (atIdx < authorityStart) return segment;
+      return `${segment.slice(0, authorityStart)}[REDACTED]${segment.slice(atIdx)}`;
+    })
+    .join('');
 }
 
 export function assertExecuteDatabaseUrl(rawUrl: string | undefined): string {
