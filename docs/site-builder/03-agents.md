@@ -23,7 +23,7 @@ AiTask<I, O>：
 ```
 
 - **通信模型**：agent 之间不对话，只传**结构化工件**（BuildPlan / BrandBrief / DesignSpec / SiteSpec / Findings），全部落库可追溯——总控（Temporal workflow）是唯一的调度者。
-- **Prompt 管理**：每个 agent 的 system prompt + rubric 是**版本化代码资产**（`agents/<name>/prompt.ts`），从当前 Codex 已安装 skills 的方法论内化固化（各卡注明来源）；改 prompt 必须过 eval harness 回归（02 §11.8）。skills 只服务开发过程，生产运行时不依赖 Codex/plugin。
+- **Prompt 管理**：每个 agent 的 system prompt + rubric 是**版本化代码资产**（`agents/<name>/prompt.ts`），从开发期已安装 skills 的方法论内化固化（各卡注明来源）；改 prompt 必须过 eval harness 回归（02 §11.8）。skills 只服务开发过程，生产运行时不依赖开发期 Agent 工具/插件。
 - **工具原则**：库内化优先（进程内直接调），MCP 只在确需外部服务时作传输（续 ADR「MCP=传输非授权」）。
 
 ### 0.1 每 task 声明合同（v3.2 §5.3 回写）
@@ -145,7 +145,7 @@ task 只引用稳定的 **`modelProfile`**（17 档：`deterministic` / `structu
 - **输入 → 输出**：生成 `{brandBrief, industryTemplate, userStylePick}` → `DesignSpec{themeTokens, pageLayouts{[page]: section 顺序+变体}, imageryDirection, motionIntensity}`；评审 `{screenshots(3 断点全页), designSpec}` → `Findings[{severity, page, section, issue, suggestion}] + score(0-100)`。
 - **执行流程**：生成期 [模型] 只从合法候选中选择 Family / Blueprint / preset / pack ID 并说明原因；[确定性] 服务校验并冻结 Brief，adapter 从冻结 ID 构造 props。评审期 [确定性] Playwright 截图（375/768/1440 三断点全页）→ [模型-视觉] 按 rubric 打分出 findings。
 - **Prompt 内化来源**：设计方向法 ← 当前已安装的 `ecc:frontend-design-direction`（direction→tokens 流程）；token 体系 ← `ecc:design-system` + `product-design:ideate`；评审 rubric ← `product-design:audit` + `ecc:frontend-a11y`（视觉层次/一致性/留白/对齐/CTA 显著度五维，各 0-20）。
-- **工具**：Playwright（库内化截图；开发期可用已安装的 `playwright-interactive` / `ecc:browser-qa` 现场调试，生产不依赖 Codex/plugin/MCP）。
+- **工具**：Playwright（库内化截图；开发期可用已安装的 `playwright-interactive` / `ecc:browser-qa` 现场调试，生产不依赖开发期 Agent 工具/插件/MCP）。
 - **护栏**：只能在预设 token 空间内选择（保风格体系一致）；score ≥85 过，findings 必须落到具体 section（不许"整体感觉不好"式空评）。
 - **DesignSpec 职责边界（v3.2 §19.2 回写，引 ADR-015/ADR-019）**：DesignBrief producer **只**从合法候选中选 Family / Blueprint / StylePreset / DemoVisualPack，并解释选择原因与风险；模型不输出组件变体、props、正文或素材路径。**禁**：写 JSX/Astro/CSS、发明组件类型、生成无证据支撑的 section、更改工作流、自己抓取 Readdy。
 - **受控差异化 7 来源（v3.2 §17.3 回写）**：每次生成的差异**只**来自 ① BusinessArchetype ② TemplateFamily ③ Blueprint ④ StylePreset ⑤ 组件 variant ⑥ 素材完整度 ⑦ `variationSeed`。**`variationSeed` 只能在合法候选中做确定性选择，不能改变事实和组件契约**（反"换皮同版式"通用感；配套 M1-f genericness 检查见 02/08）。
@@ -200,18 +200,18 @@ task 只引用稳定的 **`modelProfile`**（17 档：`deterministic` / `structu
    - **每站成本单（SaaS 定价依据）**：demo v0 ≈ ¥0.5 内；精装修一轮 token ≈ ¥5-15；图片 gpt-image-2 中档 ≈ ¥0.4/张 × N；视频 ¥15/条 × N。全配一次 ≈ ¥50-60、纯图文 ≈ ¥15——SaaS 侧按次数/配额设计套餐有了底数。
    - **狗粮灰度**：golden set 里放 2~3 家真实合作工厂资料，每个里程碑先给"自己人"全链跑通再放量。
 
-## 11. 开发期 Codex 工作流（内化的"生产线"）
+## 11. 开发期研发 Agent 工作流（内化的"生产线"）
 
-生产运行时零 Codex/plugin 依赖；开发这些 agent 时使用仓库代码、确定性工具和当前已安装 skills：
+生产运行时零开发期 Agent 工具/插件依赖；开发这些 agent 时使用仓库代码、确定性工具和当前已安装 skills：
 
 1. 模板/组件库：`product-design:ideate` + `ecc:design-system` 提出候选，`product-design:audit` 独立评审，人工终审后才入封闭组件库。
 2. Rubric 提炼：用 `ecc:seo` / `ecc:frontend-design-direction` / `ecc:accessibility` 输出方法框架，再固化成版本化 prompt 常量与确定性检查表。
 3. Eval harness：`ecc:eval-harness` / `ecc:verification-loop` 驱动 golden set 全管线基线；以后每次改 prompt/模型均先回归再合并（02 §11.8）。
 4. 联调验证：真库真网关 verify 脚本（§5 硬规矩同获客侧），用 `playwright` / `playwright-interactive` 现场核验渲染结果；生产不依赖 MCP。
 
-### 11.1 开发期 8 个 Codex 设计角色分工（v3.2 §14.1 回写）
+### 11.1 开发期 8 个设计逻辑角色分工（v3.2 §14.1 回写）
 
-这些是**开发期 Codex 逻辑角色，不是新增的生产 Agent 卡、也不常驻服务**（生产运行时零 Codex/plugin 依赖）。生成与评审严格分开：生成角色不给自己产物打最终分；评审 prompt 不得看到"这是 Readdy 风格应高分"之类诱导；确定性工具结果优先于模型主观判断。
+这些是**开发期逻辑角色（由主控按任务派给研发 Agent），不是新增的生产 Agent 卡、也不常驻服务**（生产运行时零开发期 Agent 工具/插件依赖）。生成与评审严格分开：生成角色不给自己产物打最终分；评审 prompt 不得看到"这是 Readdy 风格应高分"之类诱导；确定性工具结果优先于模型主观判断。
 
 | 角色                  | 输入                                                 | 输出                                          | 禁止                                               |
 | --------------------- | ---------------------------------------------------- | --------------------------------------------- | -------------------------------------------------- |

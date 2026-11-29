@@ -172,7 +172,7 @@
 - **拍板**：D-M1-1（P4 进 M1，确定性优先+审美弃权）——其余 D-M1-2…9 按推荐执行，不同意任一条直接指出。
 - **审阅**：§10 生产化审计（R0-R4 定点修复）与 §11 施工 PR 图（粒度/顺序/风险分级）——R0 类正确性/隐私缺陷「确认即修」不以流量为借口延后；哪些 PR 升级人审见 §11 风险列。
 - **不阻塞但影响激活时点**：new-api 三通道（Anthropic/Google/OpenAI images/edits）接入后逐条实测翻配置；golden 真实工厂授权方式定前用合成+自有数据。
-- **已定事项回执**：域名后买（预览走本地路径，购域后改 env 零代码切换）；开发/验证唯一环境 = Ubuntu 服务器（Codex 直接在 `/global/backend` 工作，用户经 Tailscale/SSH 访问），真机 verify 与 §8 计划均在其上跑。
+- **已定事项回执**：域名后买（预览走本地路径，购域后改 env 零代码切换）；开发/验证唯一环境 = Ubuntu 服务器（根 checkout `/global/backend` 只做 `git pull --ff-only` 与现场审计，研发 Agent 在 `/global/.agy-worktrees/backend/` 隔离工作树开发，用户经 Tailscale/SSH 访问），真机 verify 与 §8 计划均在其上跑。
 
 ---
 
@@ -268,7 +268,7 @@ M0、M1-a、M1-b 的**架构主干可保留**，但 main 上存在真实问题�
 
 ## 11. 施工 PR 图（粒度 / 顺序 / 风险分级）
 
-> 来源 v3.2 §26 回写。映射本文 §7 的能力主序列；高风险项（migration/RLS/鉴权/GDPR/对外抓取/大量删除）必须经 Codex 专项复核并由用户明确确认是否合并，见 AGENTS.md §8 与 `docs/backend/ci-merge-automation.md`。
+> 来源 v3.2 §26 回写。映射本文 §7 的能力主序列；高风险项（migration/RLS/鉴权/GDPR/对外抓取/大量删除）必须经独立专项复核并由用户明确确认是否合并，见 AGENTS.md §8 与 `docs/backend/ci-merge-automation.md`。
 
 ### 11.1 施工原则与分支处理
 
@@ -377,4 +377,4 @@ M1 只做**确定性动效 token**（Ken Burns/轻微视差/数字递增/Marquee
 16. **测试分支反向定规**：视觉试验可贡献原创实现 + 证据，但共享合同由主线 ADR/contract PR 决定；选择性提取非整包覆盖。
 17. **只有展示、没有转化**：首次公开发布前必须有最小 inquiry/consent/outbox/anti-abuse；视觉提升不能以丢失询盘闭环为代价。
 
-> **§35 依据索引**（Readdy/Relume/Astro/EU Art.50/各模型官方目录/仓库审查基线 PR 等 ~45 链接）：低损，多数链接已在各专题正文内联；完整索引保留在**归档 v3.2 §35**（仍在仓库内，随 DOC-12 committed），需要时查该处，不在活文档重复。
+> **§35 依据索引**（Readdy/Relume/Astro/EU Art.50/各模型官方目录/仓库审查基线 PR 等 ~45 链接）：低损，多数链接已在各专题正文内联；完整索引保留在 [归档 v3.2 §35](../archive/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md#35-外部研究与仓库依据索引)（已移入 `docs/archive/site-builder/`），需要时查该处，不在活文档重复。

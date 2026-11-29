@@ -1,11 +1,11 @@
 # DQ-1 · SiteSpec 共享契约（落地设计 + 实施记录）
 
-> ⚠️ **历史 1.0 实施记录**：PR #117（commit `af87fd1`，2026-07-15）把 SiteSpec 1.0.0 type-only 共享契约合入 main；本页以下保留当时的实施记录与本地验证证据，不改写历史正文。
-> 当前兼容合同为 `SiteSpec 1.0.0 | 1.1.0`：Demo v0 固定 1.0，M1-e-B 的受控链使用 1.1；DesignBrief 已由 producer/assembly/ReleaseManifest v2 消费，DesignEvaluation 仍属 M1-f。协同背景见 [00-decisions-and-coordination.md](00-decisions-and-coordination.md) §3。
+> ⚠️ **历史 1.0 实施记录（`SUPERSEDED`；2026-11-30 迁入 `docs/archive/site-builder/`）**：PR #117（commit `af87fd1`，2026-07-15）把 SiteSpec 1.0.0 type-only 共享契约合入 main；本页以下保留当时的实施记录与本地验证证据，不改写历史正文、**不作现行施工依据**。
+> 现行替代载体为 `packages/contracts/src/site-builder/site-spec.ts`、[04-sitespec-contract.md](../../site-builder/04-sitespec-contract.md) 与 [ADR-014](../../adr/registry.md)。当前兼容合同为 `SiteSpec 1.0.0 | 1.1.0`：Demo v0 固定 1.0，M1-e-B 的受控链使用 1.1；协同背景见 [00-decisions-and-coordination.md](../../site-builder/00-decisions-and-coordination.md) §3。
 
 ## 1. 问题：契约有文档、无代码执行 → 双真值静默漂移
 
-[04-sitespec-contract.md](04-sitespec-contract.md) 是 SiteSpec 的**设计权威**，但代码里没有一处"执行"它。实际有两份**手写 TS 接口**建模同一信封、互不引用：
+[04-sitespec-contract.md](../../site-builder/04-sitespec-contract.md) 是 SiteSpec 的**设计权威**，但代码里没有一处"执行"它。实际有两份**手写 TS 接口**建模同一信封、互不引用：
 
 - 生产端：`apps/api/src/site-builder/demo-spec.ts` 的 `MaterializedDemoDoc`
 - 消费端：`apps/site-renderer/src/lib/spec.ts` 的 `MaterializedSpec`
@@ -65,4 +65,4 @@
 
 ## 7. 风险分级
 
-`packages/contracts/**` + CI + 跨两 app → **实质级**（[CONTRIBUTING.md](../../CONTRIBUTING.md)「PR 粒度与风险分级」/ [ci-merge-automation.md](../backend/ci-merge-automation.md) 风险规则）→ **专项复核，用户明确确认后才合并**。
+`packages/contracts/**` + CI + 跨两 app → **实质级**（[CONTRIBUTING.md](../../../CONTRIBUTING.md)「PR 粒度与风险分级」/ [ci-merge-automation.md](../../backend/ci-merge-automation.md) 风险规则）→ **专项复核，用户明确确认后才合并**。
