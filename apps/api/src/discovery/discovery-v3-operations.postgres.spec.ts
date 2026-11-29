@@ -301,7 +301,7 @@ describe.skipIf(!adminUrl || !process.env.APP_DATABASE_URL)('discovery v3 operat
     app, owner, command,
   }) => {
     const siteDomain = COMPANY_INPUT.domain;
-    const manufacturerDomain = `v3-manufacturer-site${command.workspaceId.slice(0, 8)}.example`;
+    const manufacturerDomain = `native-manufacturer-site${command.workspaceId.slice(0, 8)}.example`;
     const manufacturerUrl = `https://${manufacturerDomain}/en/locations/europe/de/acme`;
     const priorCompany = await owner.canonicalCompany.create({ data: {
       workspaceId: command.workspaceId, name: COMPANY_INPUT.name, domain: siteDomain, country: 'DE',
