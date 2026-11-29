@@ -70,9 +70,16 @@ jobs:
           # Scheduled/manual runs are the periodic full baseline. If a usable
           # diff base is unavailable (including malformed prior base on PR base
           # edits), execute rather than silently skipping.
+          invalid_prior_base=false
+          if [[ "${PR_ACTION:-}" == "edited" && "${BASE_CHANGED:-false}" == "true" ]]; then
+            if [[ -z "${BASE_SHA_FROM:-}" || ! "${BASE_SHA_FROM}" =~ ^[0-9a-f]{40}$ || "${BASE_SHA_FROM}" == "0000000000000000000000000000000000000000" ]] ||
+              ! git cat-file -e "${BASE_SHA_FROM}^{commit}" 2>/dev/null; then
+              invalid_prior_base=true
+            fi
+          fi
           if [[ "$EVENT_NAME" == "schedule" || "$EVENT_NAME" == "workflow_dispatch" ]] ||
             [[ -z "$BASE_SHA" || "$BASE_SHA" == "0000000000000000000000000000000000000000" ]] ||
-            [[ "${PR_ACTION:-}" == "edited" && "${BASE_CHANGED:-false}" == "true" && ( -z "${BASE_SHA_FROM:-}" || ! "${BASE_SHA_FROM}" =~ ^[0-9a-f]{40}$ || "${BASE_SHA_FROM}" == "0000000000000000000000000000000000000000" ) ]] ||
+            [[ "$invalid_prior_base" == true ]] ||
             ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
             echo "run_visual=true" >> "$GITHUB_OUTPUT"
             echo "run_temporal_go=true" >> "$GITHUB_OUTPUT"
@@ -91,9 +98,15 @@ jobs:
             echo "run_code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [[ "${PR_ACTION:-}" == "edited" && "${BASE_CHANGED:-false}" == "true" ]] ||
-            ! git merge-base --is-ancestor "${BASE_SHA}" "${HEAD_SHA}" 2>/dev/null; then
+          if ! git merge-base --is-ancestor "${BASE_SHA}" "${HEAD_SHA}" 2>/dev/null; then
             git diff --no-renames --name-only -z "${BASE_SHA}" "${HEAD_SHA}" >> "$scope_paths"
+          fi
+          if [[ "${PR_ACTION:-}" == "edited" && "${BASE_CHANGED:-false}" == "true" ]]; then
+            git diff --no-renames --name-only -z "${BASE_SHA}" "${HEAD_SHA}" >> "$scope_paths"
+            git diff --no-renames --name-only -z "${BASE_SHA_FROM}" "${HEAD_SHA}" >> "$scope_paths"
+            if git merge-base "${BASE_SHA_FROM}" "${HEAD_SHA}" >/dev/null 2>&1; then
+              git diff --no-renames --name-only -z "${BASE_SHA_FROM}...${HEAD_SHA}" >> "$scope_paths"
+            fi
           fi
 
           run_visual=false
@@ -121,7 +134,11 @@ jobs:
               docs/* | README.md | AGENTS.md | CLAUDE.md | CONTRIBUTING.md | \
               .claude/* | .agents/* | .codex/* | .superpowers/*)
                 ;;
-              .github/* | .gitleaks.toml | .gitleaksignore)
+              .github/*)
+                run_code=true
+                ;;
+              .gitleaks.toml | .gitleaksignore)
+                run_oci=true
                 run_code=true
                 ;;
               apps/site-renderer/* | apps/site-renderer-visual-harness/*)
@@ -177,6 +194,7 @@ jobs:
           echo "run_code=${run_code}" >> "$GITHUB_OUTPUT"
 
       - name: Validate scope outputs
+        shell: bash
         env:
           SCOPE_OUTPUTS: ${{ toJSON(steps.scope.outputs) }}
         run: |
@@ -390,11 +408,11 @@ jobs:
         run: pnpm --filter @global/api build
 
       - name: Renderer contract tests
-        run: pnpm --filter @global/site-renderer test:contracts
+        run: node scripts/governance-ci-nonempty-tests.mjs run -- pnpm --filter @global/site-renderer test:contracts
 
       - name: Renderer fixture Astro build matrix
         if: needs.renderer-visual-scope.outputs.run_visual == 'true'
-        run: pnpm --filter @global/site-renderer test:fixtures
+        run: node scripts/governance-ci-nonempty-tests.mjs run -- pnpm --filter @global/site-renderer test:fixtures
 
       - name: Renderer qualified component visual regression（375 · 768 · 1440）
         if: needs.renderer-visual-scope.outputs.run_visual == 'true'
@@ -513,16 +531,16 @@ jobs:
 
       - name: Memory control transaction tests
         if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm memory:test
+        run: node scripts/governance-ci-nonempty-tests.mjs run -- pnpm memory:test
 
       - name: Development candidate trust and conservative budget contracts
         if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: node --test scripts/development-candidate-budget.spec.mjs scripts/development-candidate-contract.spec.mjs scripts/development-candidate-cli.spec.mjs scripts/development-candidate-build-metadata.spec.mjs scripts/development-candidate-publication.spec.mjs
+        run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/governance-ci-nonempty-tests.mjs --test-reporter-destination=stderr scripts/development-candidate-budget.spec.mjs scripts/development-candidate-contract.spec.mjs scripts/development-candidate-cli.spec.mjs scripts/development-candidate-build-metadata.spec.mjs scripts/development-candidate-publication.spec.mjs
 
       - name: ContractGraph extractor tests and deterministic full-repository gate
         if: needs.renderer-visual-scope.outputs.run_code != 'false'
         run: |
-          pnpm code-intelligence:test
+          node scripts/governance-ci-nonempty-tests.mjs run -- pnpm code-intelligence:test
           pnpm code-intelligence:check
 
       - name: Prisma generate（build/test 依赖 @prisma/client 类型）
@@ -563,7 +581,7 @@ jobs:
 
       - name: Site Builder isolated zero-dispatch evaluation boundary
         if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/site-builder-eval-runner test
+        run: node scripts/governance-ci-nonempty-tests.mjs run -- pnpm --filter @global/site-builder-eval-runner test
 
       - name: Generate and verify API build attestation
         if: needs.renderer-visual-scope.outputs.run_code != 'false'
@@ -664,7 +682,7 @@ jobs:
         if: needs.renderer-visual-scope.outputs.run_code != 'false'
         env:
           APP_DATABASE_URL: ""
-        run: pnpm --filter @global/api exec vitest run --shard=${{ matrix.shard }}/4
+        run: pnpm --filter @global/api exec vitest run --shard=${{ matrix.shard }}/4 --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
 
       - name: Verify unit tests left the tree clean
         if: needs.renderer-visual-scope.outputs.run_code != 'false'
@@ -682,6 +700,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      VITEST_REQUIRE_EVERY_FILE: "1"
     services:
       postgres:
         image: pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
@@ -750,7 +770,7 @@ jobs:
         env:
           PRISMA_CIGATE_FROM_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
         run: |
-          node --test packages/db/scripts/migration-integrity-gate.spec.mjs
+          node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/governance-ci-nonempty-tests.mjs --test-reporter-destination=stderr packages/db/scripts/migration-integrity-gate.spec.mjs
           node packages/db/scripts/migration-integrity-gate.mjs
 
       # ch08 §3.4 G5：workspace 表强制 RLS + 平台表目录 + app_user 默认只读。
@@ -770,7 +790,7 @@ jobs:
         run: |
           set -euo pipefail
           pnpm --filter @global/db exec prisma migrate deploy
-          node --test packages/db/test/site-build-provider-transport.rls.spec.mjs
+          node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/governance-ci-nonempty-tests.mjs --test-reporter-destination=stderr packages/db/test/site-build-provider-transport.rls.spec.mjs
           export RUNTIME_LEASE_PROVISION_DATABASE_URL="${DATABASE_URL}"
           export RUNTIME_API_LEASE_LOGIN=ci_runtime_api
           export RUNTIME_WORKER_LEASE_LOGIN=ci_runtime_worker
@@ -799,16 +819,20 @@ jobs:
           pnpm --filter @global/api exec vitest run \
             src/site-builder/site-build-provider-wire.database.spec.ts \
             src/durable-results/model-result-projection-bounds.spec.ts \
-            src/model-gateway/router-model-gateway.postgres.spec.ts
+            src/model-gateway/router-model-gateway.postgres.spec.ts \
+            --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
           EXECUTION_BUDGET_RETRY_ACCOUNT_DATABASE_TEST=1 \
             pnpm --filter @global/api exec vitest run \
-              src/execution-budget/execution-budget-retry-account.postgres.spec.ts
+              src/execution-budget/execution-budget-retry-account.postgres.spec.ts \
+              --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
           EXECUTION_BUDGET_ADMISSION_LEASE_DATABASE_TEST=1 \
             pnpm --filter @global/api exec vitest run \
-              src/execution-budget/discovery-run-admission-lease.postgres.spec.ts
+              src/execution-budget/discovery-run-admission-lease.postgres.spec.ts \
+              --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
           TOOL_BUDGET_RERESERVE_DATABASE_TEST=1 \
             pnpm --filter @global/api exec vitest run \
-              src/tools/budget-store-rereserve.postgres.spec.ts
+              src/tools/budget-store-rereserve.postgres.spec.ts \
+              --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
           export EXECUTION_BUDGET_PLATFORM_WRITER_PROVISION_DATABASE_URL="${DATABASE_URL}"
           export EXECUTION_BUDGET_PLATFORM_WRITER_LOGIN=ci_execution_budget_platform_writer
           export EXECUTION_BUDGET_PLATFORM_WRITER_PASSWORD="$(openssl rand -hex 24)"
@@ -831,7 +855,8 @@ jobs:
               src/discovery/discovery-v3-public-web.postgres.spec.ts \
               src/discovery/manufacturer-network-v3.postgres.spec.ts \
               src/durable-results/artifact/discovery-v3-artifact.postgres.spec.ts \
-              src/temporal/discovery-v3-gateway-reconciliation.postgres.spec.ts
+              src/temporal/discovery-v3-gateway-reconciliation.postgres.spec.ts \
+              --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
           (
             set -euo pipefail
             SCOPED_PRINCIPALS_DB="global_test_scoped_principals"
@@ -855,9 +880,9 @@ jobs:
             bash infra/postgres/provision-runtime-service-principals.sh
             pnpm --filter @global/api seed:platform-catalogs
             SCOPED_RUNTIME_PRINCIPALS_TEST=1 \
-              pnpm --filter @global/api exec vitest run src/prisma/scoped-runtime-principals.postgres.spec.ts
+              pnpm --filter @global/api exec vitest run src/prisma/scoped-runtime-principals.postgres.spec.ts --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
             PII_CRYPTO_V2_TEST=1 \
-              pnpm --filter @global/api exec vitest run src/compliance/pii-crypto-v2.postgres.spec.ts
+              pnpm --filter @global/api exec vitest run src/compliance/pii-crypto-v2.postgres.spec.ts --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
           )
           EXECUTION_BUDGET_PLATFORM_WRITER_DISPOSABLE_TEST=1 \
             bash infra/postgres/verify-execution-budget-platform-writer-provision-safety-disposable.sh
@@ -910,7 +935,7 @@ jobs:
         if: needs.renderer-visual-scope.outputs.run_code != 'false'
         env:
           SUPPRESSION_LOCK_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-        run: pnpm --filter @global/api exec vitest run src/discovery/suppression-policy-lock.postgres.spec.ts
+        run: pnpm --filter @global/api exec vitest run src/discovery/suppression-policy-lock.postgres.spec.ts --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
 
       # Every raw SQL statement in apps/api, prepared against the migrated
       # schema with the parameter types Prisma binds (uuid = text and the like).
@@ -990,7 +1015,8 @@ jobs:
             src/workspace/workspace.postgres.spec.ts \
             src/temporal/deletion-company-erasure.postgres.spec.ts \
             src/workspace/workspace-purge.postgres.spec.ts \
-            src/data-exports/data-exports.postgres.spec.ts
+            src/data-exports/data-exports.postgres.spec.ts \
+            --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
 
       # Raw ingestion and the database writer bind each record to the same source_policy
       # (company-site fallback, most specific site policy, SUSPENDED first). The database was
@@ -1005,6 +1031,7 @@ jobs:
           pnpm --filter @global/api exec vitest run
           src/discovery/raw-source-company-site-policy.postgres.spec.ts
           src/discovery/ted-raw-writer.postgres.spec.ts
+          --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
 
       # PERSONAL_DATA artifacts are indexed by exact workspace and subject, a DSR
       # tombstone blocks their rematerialization, and app_user can neither read
@@ -1020,7 +1047,7 @@ jobs:
           set -euo pipefail
           psql "${ADMIN_DATABASE_URL}" --no-psqlrc --set ON_ERROR_STOP=1 --quiet \
             --command 'CREATE DATABASE global_artifact_subject_test;'
-          node --test packages/db/test/generic-operation-artifact-subject.rls.spec.mjs
+          node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/governance-ci-nonempty-tests.mjs --test-reporter-destination=stderr packages/db/test/generic-operation-artifact-subject.rls.spec.mjs
 
       # source_policy and data_provider are written by the owner connection only.
       # app_user keeps SELECT; no other role, runtime logins included, may write them.
@@ -1033,7 +1060,7 @@ jobs:
         run: |
           set -euo pipefail
           pnpm --filter @global/db exec prisma migrate deploy
-          pnpm --filter @global/api exec vitest run src/prisma/governance-table-privileges.postgres.spec.ts
+          pnpm --filter @global/api exec vitest run src/prisma/governance-table-privileges.postgres.spec.ts --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
 
       # app_user's privileges on every table in public must equal
       # docs/governance/app-user-table-privileges.json, new tables start SELECT-only for it,
@@ -1047,7 +1074,7 @@ jobs:
         run: |
           set -euo pipefail
           pnpm --filter @global/db exec prisma migrate deploy
-          pnpm --filter @global/api exec vitest run src/prisma/app-user-table-privileges.postgres.spec.ts
+          pnpm --filter @global/api exec vitest run src/prisma/app-user-table-privileges.postgres.spec.ts --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
 
       - name: Market candidate persistence and feedback on PostgreSQL
         if: needs.renderer-visual-scope.outputs.run_code != 'false'
@@ -1056,7 +1083,7 @@ jobs:
           MARKET_CANDIDATES_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
           MARKET_CANDIDATES_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
           APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-        run: pnpm --filter @global/api exec vitest run src/market-candidates/market-candidate-sets.postgres.spec.ts
+        run: pnpm --filter @global/api exec vitest run src/market-candidates/market-candidate-sets.postgres.spec.ts --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
 
       - name: Market candidate generation controlled protocol on PostgreSQL
         if: needs.renderer-visual-scope.outputs.run_code != 'false'
@@ -1070,6 +1097,7 @@ jobs:
           src/market-candidate-generation/generation.postgres.spec.ts
           src/execution-budget/workspace-purpose-compatibility.postgres.spec.ts
           src/tools/budget-operation-result.postgres.spec.ts
+          --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
 
       # The run-event seq allocator takes a transaction advisory lock whose function
       # returns PostgreSQL void; reading it through $queryRaw once reached production
@@ -1083,7 +1111,7 @@ jobs:
         run: |
           set -euo pipefail
           pnpm --filter @global/db exec prisma migrate deploy
-          pnpm --filter @global/api exec vitest run src/discovery/run2/run-events.postgres.spec.ts src/discovery/run2/pool.postgres.spec.ts
+          pnpm --filter @global/api exec vitest run src/discovery/run2/run-events.postgres.spec.ts src/discovery/run2/pool.postgres.spec.ts --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
 
       # The operator sanctions refresh writes the official lists through the refresh service's
       # owner transaction: entities only, refresh metadata updated, status untouched, a repeat
@@ -1095,7 +1123,7 @@ jobs:
           SANCTIONS_OPERATOR_REFRESH_DATABASE_TEST: "1"
           SANCTIONS_OPERATOR_REFRESH_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
           SANCTIONS_OPERATOR_REFRESH_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-        run: pnpm --filter @global/api exec vitest run src/sanctions/sanctions-operator-refresh.postgres.spec.ts
+        run: pnpm --filter @global/api exec vitest run src/sanctions/sanctions-operator-refresh.postgres.spec.ts --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
 
       # ADR-003 platform_shared physical schema boundary (platform_writer RW vs app_user SELECT-only,
       # physical DB PII triggers) + transactional outbox_event PG NOTIFY <1s wakeup.
@@ -1111,7 +1139,7 @@ jobs:
           psql "${TEST_M10_PG_ADMIN_URL}" --no-psqlrc --set ON_ERROR_STOP=1 --quiet \
             --command "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ci_m10_platform_writer') THEN CREATE ROLE ci_m10_platform_writer LOGIN PASSWORD '${M10_PW}' IN ROLE platform_writer; ELSE ALTER ROLE ci_m10_platform_writer WITH LOGIN PASSWORD '${M10_PW}'; GRANT platform_writer TO ci_m10_platform_writer; END IF; END \$\$;"
           export TEST_M10_PG_WRITER_URL="postgresql://ci_m10_platform_writer:${M10_PW}@127.0.0.1:5432/global_test"
-          pnpm --filter @global/api exec vitest run src/shared-facts/platform-shared-and-outbox-wakeup.postgres.spec.ts
+          pnpm --filter @global/api exec vitest run src/shared-facts/platform-shared-and-outbox-wakeup.postgres.spec.ts --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
 
       # M10-PR3: platform_schedule_config least-privilege ACL (app_user SELECT-only vs
       # execution_budget_platform_writer RW) and internal_db Kill Switch on PostgreSQL.
@@ -1127,7 +1155,7 @@ jobs:
           psql "${DATABASE_URL}" --no-psqlrc --set ON_ERROR_STOP=1 --quiet \
             --command "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ci_m10_pr3_platform_writer') THEN CREATE ROLE ci_m10_pr3_platform_writer LOGIN PASSWORD '${M10_PR3_PW}' IN ROLE execution_budget_platform_writer; ELSE ALTER ROLE ci_m10_pr3_platform_writer WITH LOGIN PASSWORD '${M10_PR3_PW}'; GRANT execution_budget_platform_writer TO ci_m10_pr3_platform_writer; END IF; END \$\$;"
           export TEST_M10_PR3_PG_WRITER_URL="postgresql://ci_m10_pr3_platform_writer:${M10_PR3_PW}@127.0.0.1:5432/global_test"
-          pnpm --filter @global/api exec vitest run src/platform-authority/platform-schedule-config.postgres.spec.ts
+          pnpm --filter @global/api exec vitest run src/platform-authority/platform-schedule-config.postgres.spec.ts --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
 
   build-test-pg-disposable:
     name: postgres disposable · activation & pool cap
@@ -1137,6 +1165,8 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    env:
+      VITEST_REQUIRE_EVERY_FILE: "1"
     steps:
       - name: Fail closed when renderer scope evaluation did not succeed
         shell: bash
@@ -1210,7 +1240,7 @@ jobs:
             echo "::error::activation PostgreSQL did not become ready"
             exit 1
           fi
-          pnpm --filter @global/api exec vitest run src/discovery/discovery-company-materialization-activation.postgres.spec.ts
+          pnpm --filter @global/api exec vitest run src/discovery/discovery-company-materialization-activation.postgres.spec.ts --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
 
       # Q33② run 总池帽 needs its own never-used database: the suite migrates it to head, builds
       # two governed queries (public_web + wikidata) worth more than the cap, and proves the
@@ -1246,7 +1276,7 @@ jobs:
             echo "::error::run pool cap PostgreSQL did not become ready"
             exit 1
           fi
-          pnpm --filter @global/api exec vitest run src/discovery/discovery-run-pool-cap.postgres.spec.ts
+          pnpm --filter @global/api exec vitest run src/discovery/discovery-run-pool-cap.postgres.spec.ts --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
 
   build-test-manufacturer:
     name: manufacturer HTML · MinIO
@@ -1299,6 +1329,7 @@ jobs:
         shell: bash
         env:
           APP_DATABASE_URL: ""
+          VITEST_REQUIRE_EVERY_FILE: "1"
           PR_IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
           GITHUB_TOKEN: ${{ github.token }}
         run: |
@@ -1318,7 +1349,7 @@ jobs:
           # are still strictly verified per run).
           # Runs src/discovery/manufacturer-network.postgres.spec.ts against its
           # own never-used global_test database and encrypted/versioned bucket.
-          pnpm --filter @global/api exec tsx scripts/test-manufacturer-network-postgres.mts
+          pnpm --filter @global/api exec tsx scripts/test-manufacturer-network-postgres.mts --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
 
   build-test:
     name: build · typecheck · test
@@ -1426,7 +1457,7 @@ jobs:
               prior=$(gh api "repos/$GITHUB_REPOSITORY/commits?sha=$BASE_SHA&path=$path&per_page=1" | jq 'length')
               test "$prior" -eq 0
               gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/$path?ref=$GITHUB_SHA" > history.mjs
-              echo "51afa314cb4f9352eab7314a3e25f3f683f938c4bbae6936a7418d38b95df830  history.mjs" | sha256sum -c -
+              echo "fe957aeac31f6f21edd9b7ed00bbd6bbd036ec7075bb7c8300df4e6c366975d5  history.mjs" | sha256sum -c -
             fi
           else
             gh api -H 'Accept: application/vnd.github.raw+json' "repos/$GITHUB_REPOSITORY/contents/$path?ref=$GITHUB_SHA" > history.mjs
@@ -1563,25 +1594,26 @@ jobs:
             exit 0
           fi
 
-          if ! pulls_json=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/pulls"); then
+          if ! pulls_pages=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/pulls?per_page=100"); then
             echo "::error::Failed to query merged PRs for push commit $HEAD_SHA from GitHub API; refusing to guess breaking-change waiver"
             exit 1
           fi
-          matched_count=$(jq -er --arg sha "$HEAD_SHA" '[.[] | select(.merge_commit_sha == $sha and .merged_at != null)] | length' <<< "$pulls_json") || {
+          matched_pulls=$(jq -c --arg sha "$HEAD_SHA" '[.[][] | select(.merge_commit_sha == $sha and .merged_at != null and .base.ref == "main")]' <<< "$pulls_pages") || {
             echo "::error::Malformed commits/$HEAD_SHA/pulls response from GitHub API"
             exit 1
           }
+          matched_count=$(jq -er 'length' <<< "$matched_pulls")
           if [[ "$matched_count" -eq 0 ]]; then
-            echo "waived=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if [[ "$matched_count" -gt 1 ]]; then
-            echo "::error::Ambiguous merged PR association ($matched_count PRs) for push commit $HEAD_SHA"
+            echo "::error::No merged PR targeting base.ref=main found for push commit $HEAD_SHA; refusing to evaluate breaking-change waiver without source PR provenance"
             exit 1
           fi
-          has_merged_label=$(jq -r --arg sha "$HEAD_SHA" '[.[] | select(.merge_commit_sha == $sha and .merged_at != null)][0] | any(.labels[]; .name == "breaking-change-approved")' <<< "$pulls_json")
-          merged_pr=$(jq -r --arg sha "$HEAD_SHA" '[.[] | select(.merge_commit_sha == $sha and .merged_at != null)][0].number' <<< "$pulls_json")
-          merged_at=$(jq -r --arg sha "$HEAD_SHA" '[.[] | select(.merge_commit_sha == $sha and .merged_at != null)][0].merged_at' <<< "$pulls_json")
+          if [[ "$matched_count" -gt 1 ]]; then
+            echo "::error::Ambiguous merged PR association ($matched_count PRs targeting base.ref=main) for push commit $HEAD_SHA"
+            exit 1
+          fi
+          has_merged_label=$(jq -r '.[0] | any(.labels[]; .name == "breaking-change-approved")' <<< "$matched_pulls")
+          merged_pr=$(jq -r '.[0].number' <<< "$matched_pulls")
+          merged_at=$(jq -r '.[0].merged_at' <<< "$matched_pulls")
           if [[ "$has_merged_label" != "true" ]]; then
             {
               echo "waived=false"
@@ -1601,35 +1633,52 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: oasdiff breaking（事件基线）
-        id: oasdiff_breaking
+        id: oasdiff_breaking_enforced
         if: >-
           (github.event_name == 'pull_request' || github.event_name == 'push') &&
-          needs.renderer-visual-scope.outputs.run_code != 'false'
+          needs.renderer-visual-scope.outputs.run_code != 'false' &&
+          steps.breaking_waiver.outputs.waived != 'true'
         uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
         env:
           OASDIFF_INTERNAL: "1"
         with:
           base: base-openapi.json
           revision: packages/contracts/openapi/openapi.json
-          fail-on: ${{ steps.breaking_waiver.outputs.waived == 'true' && '' || 'ERR' }}
+          fail-on: ERR
+          output-to-file: oasdiff-breaking-report.txt
+          # 私有契约不外发：v0.1.6 默认 review:true 会把 spec 上传 oasdiff.com 并发 PR 评论
+          review: "false"
+
+      - name: oasdiff breaking（已获批豁免比较）
+        id: oasdiff_breaking_waived
+        if: >-
+          (github.event_name == 'pull_request' || github.event_name == 'push') &&
+          needs.renderer-visual-scope.outputs.run_code != 'false' &&
+          steps.breaking_waiver.outputs.waived == 'true'
+        uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
+        env:
+          OASDIFF_INTERNAL: "1"
+        with:
+          base: base-openapi.json
+          revision: packages/contracts/openapi/openapi.json
           output-to-file: oasdiff-breaking-report.txt
           # 私有契约不外发：v0.1.6 默认 review:true 会把 spec 上传 oasdiff.com 并发 PR 评论
           review: "false"
 
       - name: Publish breaking comparison report
-        if: ${{ !cancelled() && (success() || failure()) && steps.oasdiff_breaking.outcome != 'skipped' }}
+        if: ${{ !cancelled() && (success() || failure()) && (steps.oasdiff_breaking_enforced.outcome != 'skipped' || steps.oasdiff_breaking_waived.outcome != 'skipped') }}
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          OASDIFF_OUTCOME: ${{ steps.oasdiff_breaking.outcome }}
+          ENFORCED_OUTCOME: ${{ steps.oasdiff_breaking_enforced.outcome }}
           WAIVED: ${{ steps.breaking_waiver.outputs.waived }}
           APPROVER: ${{ steps.breaking_waiver.outputs.approver }}
           SOURCE_PR: ${{ steps.breaking_waiver.outputs.source_pr }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "push" && "$OASDIFF_OUTCOME" == "failure" && "$WAIVED" != "true" ]]; then
+          if [[ "$EVENT_NAME" == "push" && "$ENFORCED_OUTCOME" == "failure" && "$WAIVED" != "true" ]]; then
             echo "::error::Breaking OpenAPI change on push $HEAD_SHA has no pre-merge breaking-change-approved waiver (resolved PR=${SOURCE_PR:-none}); failing closed"
           fi
           test -s oasdiff-breaking-report.txt
@@ -1709,10 +1758,10 @@ jobs:
         run: pnpm --filter @global/db exec prisma migrate deploy
 
       - name: DB test manifest spec
-        run: node --test scripts/run-db-tests.spec.mjs
+        run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/governance-ci-nonempty-tests.mjs --test-reporter-destination=stderr scripts/run-db-tests.spec.mjs
 
       - name: Docs freshness spec
-        run: node --test scripts/docs-freshness.spec.mjs
+        run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/governance-ci-nonempty-tests.mjs --test-reporter-destination=stderr scripts/docs-freshness.spec.mjs
 
       - name: Service-backed DB tests
         run: node scripts/run-db-tests.mjs --group service

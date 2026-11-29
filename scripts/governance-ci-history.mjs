@@ -5,6 +5,9 @@ import { appendFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 export const AGGREGATE_JOB_NAME = "build · typecheck · test";
+export const SCOPE_JOB_NAME = "renderer visual scope";
+export const SCOPE_GUARD_STEP_NAME =
+  "Fail closed when renderer scope evaluation did not succeed";
 export const OPTIONAL_NON_PR_JOBS = Object.freeze(new Set(["main buildcache"]));
 export const RERUN_APPROVAL_LABEL = "ci-test-rerun-approved";
 export const BREAKING_WAIVER_LABEL = "breaking-change-approved";
@@ -107,14 +110,47 @@ export const REQUIRED_STEPS = Object.freeze(
     "Worker fail-closed runtime smoke",
     "app_user table privileges on PostgreSQL",
     "oasdiff breaking（事件基线）",
+    "oasdiff breaking（已获批豁免比较）",
   ]),
 );
+
+export const REQUIRED_CURRENT_JOBS = Object.freeze([
+  "renderer visual scope",
+  "build · lint · attestation",
+  "unit tests · 1/4",
+  "unit tests · 2/4",
+  "unit tests · 3/4",
+  "unit tests · 4/4",
+  "postgres semantics · permissions",
+  "postgres disposable · activation & pool cap",
+  "manufacturer HTML · MinIO",
+  "OCI runtime image · smokes",
+  "renderer visual · qualified",
+  "temporal reader · Go race",
+  "contracts · drift · lint · breaking",
+]);
 
 const DB_SHARD_NAMES = Object.freeze([
   "db tests · service Postgres",
   "db tests · isolated 1/2",
   "db tests · isolated 2/2",
 ]);
+
+const UNEXPANDED_DB_MATRIX_NAME = "db tests · isolated ${{ matrix.shard }}/2";
+const UNEXPANDED_UNIT_MATRIX_NAME = "unit tests · ${{ matrix.shard }}/4";
+
+function cleanStepScalar(raw) {
+  const trimmed = String(raw ?? "")
+    .replace(/\s+#.*$/, "")
+    .trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+  ) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
 
 export function validateWorkflowStepClassification(ciText) {
   for (const step of SETUP_STEPS) {
@@ -130,15 +166,35 @@ export function validateWorkflowStepClassification(ciText) {
   let currentJobId = null;
   let inSteps = false;
   let pendingStep = null;
+  const applyField = (target, key, rawValue) => {
+    const val = cleanStepScalar(rawValue);
+    if (key === "name" && val) {
+      target.name = val;
+    } else if (key === "uses" && val) {
+      target.uses = val;
+    } else if (key === "run") {
+      target.hasRun = true;
+      target.runHint = val;
+    }
+  };
+
   const checkPending = () => {
     if (!pendingStep || currentJobId === "build-test") {
       pendingStep = null;
       return;
     }
+    if (pendingStep.hasRun && !pendingStep.name) {
+      assert.fail(
+        `ci.yml job ${currentJobId} has an unnamed run step (${pendingStep.runHint || "<multiline>"}); give it an explicit name and register it in SETUP_STEPS or REQUIRED_STEPS`,
+      );
+    }
     const runtimeName =
       pendingStep.name ??
       (pendingStep.uses ? `Run ${pendingStep.uses}` : null);
-    assert.ok(runtimeName, `step in ${currentJobId} has neither name nor uses`);
+    assert.ok(
+      runtimeName,
+      `step in ${currentJobId} has neither name nor uses`,
+    );
     assert.ok(
       SETUP_STEPS.has(runtimeName) || REQUIRED_STEPS.has(runtimeName),
       `ci.yml job ${currentJobId} step "${runtimeName}" must be registered in SETUP_STEPS or REQUIRED_STEPS`,
@@ -170,7 +226,8 @@ export function validateWorkflowStepClassification(ciText) {
 
   for (let i = jobsStart + 1; i < lines.length; i += 1) {
     const line = lines[i];
-    if (line && !/^\s/.test(line)) break;
+    if (line && !/^\s/.test(line) && !line.startsWith("#")) break;
+    if (/^\s*#/.test(line)) continue;
     const jobMatch = line.match(/^ {2}([A-Za-z0-9_-]+):\s*$/);
     if (jobMatch) {
       checkPending();
@@ -185,29 +242,36 @@ export function validateWorkflowStepClassification(ciText) {
       continue;
     }
     if (!inSteps) continue;
-    const itemMatch = line.match(/^ {6}-\s*(name|uses|id):\s*(.+?)\s*$/);
+    const itemMatch = line.match(/^ {6}-\s*([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
     if (itemMatch) {
       checkPending();
-      const [, key, raw] = itemMatch;
-      pendingStep = { [key]: raw.replace(/\s+#.*$/, "").trim() };
+      pendingStep = { name: null, uses: null, hasRun: false, runHint: "" };
+      applyField(pendingStep, itemMatch[1], itemMatch[2]);
       continue;
     }
     if (pendingStep) {
-      const subMatch = line.match(/^ {8}(name|uses):\s*(.+?)\s*$/);
+      const subMatch = line.match(/^ {8}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
       if (subMatch) {
-        const [, key, raw] = subMatch;
-        pendingStep[key] = raw.replace(/\s+#.*$/, "").trim();
+        applyField(pendingStep, subMatch[1], subMatch[2]);
       }
     }
   }
   checkPending();
 }
 
-export function failureBreakdown(job) {
+function hasZeroExecutedSteps(job) {
+  const steps = Array.isArray(job?.steps) ? job.steps : [];
+  return steps.every((step) => step?.conclusion === "skipped");
+}
+
+export function failureBreakdown(job, options = {}) {
   if (job.name === AGGREGATE_JOB_NAME) {
     return { requiredFailure: 0, breakingFailure: 0 };
   }
   const steps = Array.isArray(job.steps) ? job.steps : [];
+  if (job.conclusion === "cancelled" && steps.length === 0) {
+    return { requiredFailure: 0, breakingFailure: 0 };
+  }
   const failed = steps.filter(
     (step) => step.conclusion === "failure" || step.conclusion === "timed_out",
   );
@@ -244,6 +308,15 @@ export function failureBreakdown(job) {
 
   for (const step of failed) {
     if (SETUP_STEPS.has(step.name)) continue;
+    // Concurrency cancellation race: if `renderer visual scope` itself was cancelled
+    // without failing a step, a downstream job entering step 1 before workflow-wide
+    // cancellation settles fails `SCOPE_GUARD_STEP_NAME` purely due to cancellation.
+    if (
+      options.scopeCancelled === true &&
+      step.name === SCOPE_GUARD_STEP_NAME
+    ) {
+      continue;
+    }
     assert.ok(
       REQUIRED_STEPS.has(step.name),
       `unclassified failing step ${step.name} in ${job.name}`,
@@ -259,8 +332,8 @@ export function failureBreakdown(job) {
   return { requiredFailure, breakingFailure };
 }
 
-export function failureTime(job) {
-  const { requiredFailure, breakingFailure } = failureBreakdown(job);
+export function failureTime(job, options = {}) {
+  const { requiredFailure, breakingFailure } = failureBreakdown(job, options);
   return Math.max(requiredFailure, breakingFailure);
 }
 
@@ -332,7 +405,10 @@ export function parseScopeOutputs(rawScopes, dbScopeEnv) {
   } catch {
     assert.fail("invalid SCOPE_OUTPUTS JSON");
   }
-  assert.ok(parsed && typeof parsed === "object" && !Array.isArray(parsed), "SCOPE_OUTPUTS must be an object");
+  assert.ok(
+    parsed && typeof parsed === "object" && !Array.isArray(parsed),
+    "SCOPE_OUTPUTS must be an object",
+  );
   const normalized = {};
   for (const key of SCOPE_KEYS) {
     const val = parsed[key];
@@ -352,186 +428,45 @@ export function parseScopeOutputs(rawScopes, dbScopeEnv) {
   return normalized;
 }
 
-function expectedLeafStepPlan(scopes, eventName) {
+/**
+ * Verifies current-run logical job conclusions and matrix shard completeness
+ * without reading per-step receipts from the Jobs API (per r2 M2/B2 disposition:
+ * key step execution and >0 test count are enforced statically + inside leaf jobs).
+ */
+export function verifyReceipts(receipts, scopes, eventName = "pull_request") {
+  assert.ok(receipts instanceof Map, "receipts must be a Map");
   for (const key of SCOPE_KEYS) {
     assert.ok(
       scopes?.[key] === "true" || scopes?.[key] === "false",
       `invalid scope boolean ${key}=${String(scopes?.[key])}`,
     );
   }
-  const hasBaseDiff = eventName === "pull_request" || eventName === "push";
-  const plan = new Map([
-    [
-      "renderer visual scope",
-      [
-        "Detect heavy-gate inputs（renderer visual · Temporal server · OCI runtime）",
-        "Validate scope outputs",
-      ],
-    ],
-    [
-      "build · lint · attestation",
-      [
-        "Fail closed when renderer scope evaluation did not succeed",
-        "Docs governance（structure · links · status · evidence）",
-        ...(scopes.run_code === "true"
-          ? [
-              "Lint（eslint flat config，typescript-eslint）",
-              "Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）",
-              "Build（nest build = tsc 全量类型检查）",
-              "Site Builder isolated zero-dispatch evaluation boundary",
-              "Generate and verify API build attestation",
-            ]
-          : []),
-        "Verify build and test steps left the tree clean",
-      ],
-    ],
-    ...[1, 2, 3, 4].map((shard) => [
-      `unit tests · ${shard}/4`,
-      [
-        "Fail closed when renderer scope evaluation did not succeed",
-        ...(scopes.run_code === "true"
-          ? ["Test（vitest 纯单测）", "Verify unit tests left the tree clean"]
-          : []),
-      ],
-    ]),
-    [
-      "postgres semantics · permissions",
-      [
-        "Fail closed when renderer scope evaluation did not succeed",
-        ...(scopes.run_db_tests === "true"
-          ? [
-              "Prisma drift gate（datamodel ⇄ migrations，基线允许清单）",
-              "Migration integrity gate（G2）",
-              "RLS catalog gate（G5）",
-            ]
-          : []),
-        ...(scopes.run_code === "true"
-          ? [
-              "Runtime lease principal PostgreSQL permissions",
-              "Raw SQL parameter types on PostgreSQL",
-              "app_user table privileges on PostgreSQL",
-            ]
-          : []),
-      ],
-    ],
-    [
-      "postgres disposable · activation & pool cap",
-      [
-        "Fail closed when renderer scope evaluation did not succeed",
-        ...(scopes.run_code === "true"
-          ? [
-              "Discovery company materialization activation on PostgreSQL",
-              "Discovery run pool cap on PostgreSQL",
-            ]
-          : []),
-      ],
-    ],
-    [
-      "manufacturer HTML · MinIO",
-      [
-        "Fail closed when renderer scope evaluation did not succeed",
-        ...(scopes.run_code === "true"
-          ? ["Manufacturer HTML producer, Broker, PostgreSQL and MinIO contract"]
-          : []),
-      ],
-    ],
-    [
-      "OCI runtime image · smokes",
-      [
-        "Fail closed when renderer scope evaluation did not succeed",
-        ...(scopes.run_oci === "true"
-          ? [
-              "Build and inspect immutable OCI runtime",
-              "Worker fail-closed runtime smoke",
-              "Renderer read-only OCI smoke",
-            ]
-          : []),
-      ],
-    ],
-    [
-      "renderer visual · qualified",
-      [
-        "Fail closed when renderer scope evaluation did not succeed",
-        "Renderer contract tests",
-        ...(scopes.run_visual === "true"
-          ? [
-              "Renderer fixture Astro build matrix",
-              "Renderer qualified component visual regression（375 · 768 · 1440）",
-              "Renderer multilingual smoke build",
-            ]
-          : []),
-      ],
-    ],
-    [
-      "temporal reader · Go race",
-      [
-        "Fail closed when renderer scope evaluation did not succeed",
-        ...(scopes.run_temporal_go === "true"
-          ? ["Native Temporal reader server（verified modules · offline race · build）"]
-          : []),
-      ],
-    ],
-    [
-      "contracts · drift · lint · breaking",
-      [
-        "Fail closed when renderer scope evaluation did not succeed",
-        ...(scopes.run_code === "false"
-          ? ["Docs-only fast path（契约面未变化）"]
-          : [
-              "Export OpenAPI（code-first 单一真值）",
-              "Drift check（提交的 openapi.json 必须与代码一致且被跟踪）",
-              "Spectral lint（error 级即失败）",
-            ]),
-        ...(hasBaseDiff
-          ? [
-              "Read immutable base contract",
-              ...(scopes.run_code === "true"
-                ? [
-                    "oasdiff breaking（事件基线）",
-                    "Publish breaking comparison report",
-                  ]
-                : []),
-            ]
-          : []),
-      ],
-    ],
-  ]);
 
-  if (scopes.run_db_tests === "true") {
-    plan.set("db tests · service Postgres", [
-      "Fail closed when renderer scope evaluation did not succeed",
-      "DB test manifest spec",
-      "Docs freshness spec",
-      "Service-backed DB tests",
-    ]);
-    for (const shard of [1, 2]) {
-      plan.set(`db tests · isolated ${shard}/2`, [
-        "Fail closed when renderer scope evaluation did not succeed",
-        "Isolated DB tests（self-provisioned pgvector）",
-      ]);
-    }
-  }
-
-  return plan;
-}
-
-export function verifyReceipts(receipts, scopes, eventName = "pull_request") {
-  assert.ok(receipts instanceof Map, "receipts must be a Map");
-  const plan = expectedLeafStepPlan(scopes, eventName);
+  const requiredSet = new Set(REQUIRED_CURRENT_JOBS);
   const dbShardSet = new Set(DB_SHARD_NAMES);
 
-  for (const name of receipts.keys()) {
+  for (const [name, job] of receipts.entries()) {
     if (name === AGGREGATE_JOB_NAME) continue;
     if (OPTIONAL_NON_PR_JOBS.has(name)) {
-      assert.notEqual(
-        eventName,
-        "pull_request",
-        `unexpected non-PR job ${name} in pull_request run`,
+      if (eventName === "pull_request") {
+        assert.ok(
+          job?.conclusion === "skipped" && hasZeroExecutedSteps(job),
+          `non-PR job ${name} must be skipped without executed steps in pull_request run (got conclusion=${job?.conclusion})`,
+        );
+      }
+      continue;
+    }
+    if (name === UNEXPANDED_DB_MATRIX_NAME) {
+      assert.ok(
+        scopes.run_db_tests === "false" &&
+          job?.conclusion === "skipped" &&
+          hasZeroExecutedSteps(job),
+        `unexpanded DB matrix record ${name}=${job?.conclusion} is only valid when run_db_tests=false`,
       );
       continue;
     }
     assert.ok(
-      plan.has(name) || dbShardSet.has(name),
+      requiredSet.has(name) || dbShardSet.has(name),
       `unexpected job receipt in run: ${name}`,
     );
   }
@@ -540,33 +475,51 @@ export function verifyReceipts(receipts, scopes, eventName = "pull_request") {
     for (const dbName of DB_SHARD_NAMES) {
       const dbJob = receipts.get(dbName);
       assert.ok(
-        dbJob === undefined || dbJob.conclusion === "skipped",
+        dbJob === undefined ||
+          (dbJob.conclusion === "skipped" && hasZeroExecutedSteps(dbJob)),
         `unexpected non-skipped DB job ${dbName}=${dbJob?.conclusion} when run_db_tests=false`,
+      );
+    }
+  } else {
+    for (const dbName of DB_SHARD_NAMES) {
+      const dbJob = receipts.get(dbName);
+      assert.ok(
+        dbJob && dbJob.conclusion === "success",
+        `missing successful receipt for ${dbName} when run_db_tests=true (got ${dbJob?.conclusion})`,
       );
     }
   }
 
-  for (const [jobName, requiredStepNames] of plan.entries()) {
+  for (const jobName of REQUIRED_CURRENT_JOBS) {
     const job = receipts.get(jobName);
     assert.ok(
       job && job.conclusion === "success",
       `missing successful receipt for ${jobName} (got ${job?.conclusion})`,
     );
-    const steps = Array.isArray(job.steps) ? job.steps : [];
-    const stepByName = new Map();
-    for (const step of steps) {
-      if (typeof step?.name === "string") {
-        stepByName.set(step.name, step);
-      }
-    }
-    for (const stepName of requiredStepNames) {
-      const step = stepByName.get(stepName);
-      assert.ok(
-        step && step.conclusion === "success",
-        `required step "${stepName}" in "${jobName}" must execute with conclusion=success (got ${step?.conclusion})`,
-      );
-    }
   }
+}
+
+function isProvenCancelledAttempt(get, candidate, attemptNumber) {
+  if (
+    attemptNumber === candidate.run_attempt &&
+    candidate.status === "completed" &&
+    candidate.conclusion === "cancelled"
+  ) {
+    return true;
+  }
+  let attemptMeta;
+  try {
+    attemptMeta = get(`actions/runs/${candidate.id}/attempts/${attemptNumber}`);
+  } catch {
+    return false;
+  }
+  return (
+    Boolean(attemptMeta) &&
+    attemptMeta.id === candidate.id &&
+    attemptMeta.run_attempt === attemptNumber &&
+    attemptMeta.status === "completed" &&
+    attemptMeta.conclusion === "cancelled"
+  );
 }
 
 export function readHistory(get, id, attempt, sha) {
@@ -582,13 +535,16 @@ export function readHistory(get, id, attempt, sha) {
     "workflow_runs",
   );
   assert.ok(
-    runs.some((candidate) => candidate.id === id && candidate.run_attempt === attempt),
+    runs.some(
+      (candidate) => candidate.id === id && candidate.run_attempt === attempt,
+    ),
     "missing current run in workflow history",
   );
   let latestFailure = 0;
   let latestBreakingFailure = 0;
   const currentJobs = new Map();
   const currentReceipts = new Map();
+
   for (const candidate of runs) {
     assert.ok(
       candidate.head_sha === sha &&
@@ -611,15 +567,19 @@ export function readHistory(get, id, attempt, sha) {
         "jobs",
       );
       const isCurrentAttempt = candidate.id === id && n === attempt;
-      const mayBeQueuedCancelledEmpty =
-        !isCurrentAttempt &&
-        (candidate.conclusion === "cancelled" ||
-          candidate.status !== "completed" ||
-          n < candidate.run_attempt);
-      assert.ok(
-        jobs.length > 0 || mayBeQueuedCancelledEmpty,
-        `missing job history for run ${candidate.id} attempt ${n}`,
-      );
+      if (jobs.length === 0) {
+        assert.ok(
+          !isCurrentAttempt && isProvenCancelledAttempt(get, candidate, n),
+          `missing job history without cancellation proof for run ${candidate.id} attempt ${n}`,
+        );
+        continue;
+      }
+
+      const scopeJob = jobs.find((job) => job?.name === SCOPE_JOB_NAME);
+      const scopeCancelled =
+        scopeJob?.conclusion === "cancelled" &&
+        failureTime(scopeJob) === 0;
+
       const seenInAttempt = new Set();
       for (const job of jobs) {
         assert.ok(
@@ -634,19 +594,46 @@ export function readHistory(get, id, attempt, sha) {
 
         if (candidate.id === id) {
           if (n < attempt) {
-            const { requiredFailure, breakingFailure } = failureBreakdown(job);
+            const { requiredFailure, breakingFailure } = failureBreakdown(job, {
+              scopeCancelled,
+            });
             latestFailure = Math.max(latestFailure, requiredFailure);
-            latestBreakingFailure = Math.max(latestBreakingFailure, breakingFailure);
+            latestBreakingFailure = Math.max(
+              latestBreakingFailure,
+              breakingFailure,
+            );
           }
           if (job.name !== AGGREGATE_JOB_NAME) {
+            if (
+              n < attempt &&
+              (job.name === UNEXPANDED_DB_MATRIX_NAME ||
+                job.name === UNEXPANDED_UNIT_MATRIX_NAME) &&
+              job.conclusion === "cancelled" &&
+              hasZeroExecutedSteps(job)
+            ) {
+              continue;
+            }
+            if (job.name.startsWith("db tests · isolated ") && job.name !== UNEXPANDED_DB_MATRIX_NAME) {
+              currentJobs.delete(UNEXPANDED_DB_MATRIX_NAME);
+              currentReceipts.delete(UNEXPANDED_DB_MATRIX_NAME);
+            }
+            if (job.name.startsWith("unit tests · ") && job.name !== UNEXPANDED_UNIT_MATRIX_NAME) {
+              currentJobs.delete(UNEXPANDED_UNIT_MATRIX_NAME);
+              currentReceipts.delete(UNEXPANDED_UNIT_MATRIX_NAME);
+            }
             currentJobs.set(job.name, job.conclusion);
             currentReceipts.set(job.name, job);
           }
           continue;
         }
-        const { requiredFailure, breakingFailure } = failureBreakdown(job);
+        const { requiredFailure, breakingFailure } = failureBreakdown(job, {
+          scopeCancelled,
+        });
         latestFailure = Math.max(latestFailure, requiredFailure);
-        latestBreakingFailure = Math.max(latestBreakingFailure, breakingFailure);
+        latestBreakingFailure = Math.max(
+          latestBreakingFailure,
+          breakingFailure,
+        );
       }
     }
   }

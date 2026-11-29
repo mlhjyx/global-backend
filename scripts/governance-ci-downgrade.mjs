@@ -360,9 +360,11 @@ function parseTopLevelSurface(lines, endIndex) {
     topPermissions: new Map(),
     concurrencyGroup: null,
     concurrencyCancelInProgress: null,
+    defaultRunShell: null,
   };
 
-  let section = null; // "on" | "permissions" | "concurrency"
+  let section = null; // "on" | "permissions" | "concurrency" | "defaults"
+  let inDefaultsRun = false;
   let currentTrigger = null;
   let triggerListKey = null; // "types" | "branches"
 
@@ -375,6 +377,7 @@ function parseTopLevelSurface(lines, endIndex) {
       const [, key, rawVal] = topMatch;
       currentTrigger = null;
       triggerListKey = null;
+      inDefaultsRun = false;
       if (key === "on") {
         section = "on";
         const scalar = yamlScalar(rawVal);
@@ -394,8 +397,25 @@ function parseTopLevelSurface(lines, endIndex) {
         if (scalar) surface.topPermissionsScalar = scalar;
       } else if (key === "concurrency") {
         section = "concurrency";
+      } else if (key === "defaults") {
+        section = "defaults";
       } else {
         section = null;
+      }
+      continue;
+    }
+
+    if (section === "defaults") {
+      const defProp = line.match(/^ {2}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      if (defProp) {
+        inDefaultsRun = defProp[1] === "run";
+        continue;
+      }
+      if (inDefaultsRun) {
+        const shellMatch = line.match(/^ {4}shell:\s*(.*?)\s*$/);
+        if (shellMatch) {
+          surface.defaultRunShell = yamlScalar(shellMatch[1]);
+        }
       }
       continue;
     }
@@ -473,7 +493,8 @@ export function parseWorkflowSurface(text) {
   if (jobsIndex < 0) return { ...top, hasJobsKey: false, jobs };
 
   let currentJob = null;
-  let mode = null; // "needs" | "job_if" | "job_env" | "job_permissions" | "strategy" | "steps"
+  let mode = null; // "needs" | "job_if" | "job_env" | "job_permissions" | "job_defaults" | "strategy" | "steps"
+  let inJobDefaultsRun = false;
   let inMatrix = false;
   let matrixShardList = false;
   let currentStep = null;
@@ -506,6 +527,7 @@ export function parseWorkflowSurface(text) {
         ifCondition: null,
         continueOnError: null,
         timeoutMinutes: null,
+        defaultRunShell: null,
         permissionsScalar: null,
         permissions: new Map(),
         failFast: null,
@@ -517,6 +539,7 @@ export function parseWorkflowSurface(text) {
       };
       jobs.set(currentJob.id, currentJob);
       mode = null;
+      inJobDefaultsRun = false;
       inMatrix = false;
       matrixShardList = false;
       continue;
@@ -528,6 +551,7 @@ export function parseWorkflowSurface(text) {
       flushStep();
       const [, key, rawValue] = jobProp;
       mode = null;
+      inJobDefaultsRun = false;
       inMatrix = false;
       matrixShardList = false;
       if (key === "name") {
@@ -546,6 +570,8 @@ export function parseWorkflowSurface(text) {
         currentJob.timeoutMinutes = Number.isFinite(parsedTimeout)
           ? parsedTimeout
           : NaN;
+      } else if (key === "defaults") {
+        mode = "job_defaults";
       } else if (key === "permissions") {
         const scalar = yamlScalar(rawValue);
         if (scalar) {
@@ -565,6 +591,21 @@ export function parseWorkflowSurface(text) {
         mode = "job_env";
       } else if (key === "steps") {
         mode = "steps";
+      }
+      continue;
+    }
+
+    if (mode === "job_defaults") {
+      const defProp = line.match(/^ {6}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      if (defProp) {
+        inJobDefaultsRun = defProp[1] === "run";
+        continue;
+      }
+      if (inJobDefaultsRun) {
+        const shellMatch = line.match(/^ {8}shell:\s*(.*?)\s*$/);
+        if (shellMatch) {
+          currentJob.defaultRunShell = yamlScalar(shellMatch[1]);
+        }
       }
       continue;
     }
@@ -649,6 +690,7 @@ export function parseWorkflowSurface(text) {
         currentStep = {
           name: null,
           uses: null,
+          shell: null,
           ifCondition: null,
           continueOnError: null,
           env: new Map(),
@@ -699,6 +741,8 @@ function applyStepField(step, key, rawValue, setBlock) {
     step.name = yamlScalar(rawValue);
   } else if (key === "uses") {
     step.uses = yamlScalar(rawValue);
+  } else if (key === "shell") {
+    step.shell = yamlScalar(rawValue);
   } else if (key === "continue-on-error") {
     step.continueOnError = yamlScalar(rawValue);
   } else if (key === "if") {
@@ -751,10 +795,23 @@ function normalizeRun(run) {
     .trim();
 }
 
-function sameStepSurface(a, b) {
+function effectiveStepShell(surface, job, step) {
+  return step?.shell ?? job?.defaultRunShell ?? surface?.defaultRunShell ?? null;
+}
+
+function sameStepSurface(a, b, beforeCtx = null, afterCtx = null) {
+  if (
+    beforeCtx &&
+    afterCtx &&
+    effectiveStepShell(beforeCtx.surface, beforeCtx.job, a) !==
+      effectiveStepShell(afterCtx.surface, afterCtx.job, b)
+  ) {
+    return false;
+  }
   return (
     (a.ifCondition ?? null) === (b.ifCondition ?? null) &&
     (a.uses ?? null) === (b.uses ?? null) &&
+    (a.shell ?? null) === (b.shell ?? null) &&
     sameEnvMap(a.env, b.env) &&
     sameEnvMap(a.withArgs, b.withArgs) &&
     normalizeRun(a.run) === normalizeRun(b.run)
@@ -786,6 +843,7 @@ function isFailClosedStepName(name) {
 }
 
 function detectTopLevelAndJobMetadataRelaxations(before, after, findings) {
+  const DEFAULT_PR_TYPES = ["opened", "synchronize", "reopened"];
   for (const [eventName, oldTrig] of before.triggers.entries()) {
     const newTrig = after.triggers.get(eventName);
     if (!newTrig) {
@@ -795,18 +853,20 @@ function detectTopLevelAndJobMetadataRelaxations(before, after, findings) {
     if (!oldTrig.hasPathOrIgnoreFilter && newTrig.hasPathOrIgnoreFilter) {
       findings.push(`workflow trigger ${eventName} added path or ignore filter`);
     }
-    if (oldTrig.types !== null && newTrig.types !== null) {
-      for (const t of oldTrig.types) {
-        if (!newTrig.types.includes(t)) {
+    const isPrEvent =
+      eventName === "pull_request" || eventName === "pull_request_target";
+    const effectiveOldTypes =
+      oldTrig.types ?? (isPrEvent ? DEFAULT_PR_TYPES : null);
+    const effectiveNewTypes =
+      newTrig.types ?? (isPrEvent ? DEFAULT_PR_TYPES : null);
+    if (effectiveOldTypes !== null && effectiveNewTypes !== null) {
+      for (const t of effectiveOldTypes) {
+        if (!effectiveNewTypes.includes(t)) {
           findings.push(`workflow trigger ${eventName} removed event type: ${t}`);
         }
       }
-    } else if (oldTrig.types === null && newTrig.types !== null) {
-      for (const reqType of ["opened", "synchronize", "reopened"]) {
-        if (!newTrig.types.includes(reqType)) {
-          findings.push(`workflow trigger ${eventName} narrowed default event types (missing ${reqType})`);
-        }
-      }
+    } else if (oldTrig.types !== null && newTrig.types === null) {
+      findings.push(`workflow trigger ${eventName} removed explicit types list`);
     }
     if (oldTrig.branches !== null && newTrig.branches !== null) {
       for (const b of oldTrig.branches) {
@@ -950,6 +1010,15 @@ export function detectWorkflowChanges(beforeText, afterText, path = ".github/wor
             `protected job ${jobId} changed condition on fail-closed step: ${oldStep.name}`,
           );
         }
+        if (
+          (oldStep.shell ?? null) !== (newStep.shell ?? null) ||
+          effectiveStepShell(before, oldJob, oldStep) !==
+            effectiveStepShell(after, newJob, newStep)
+        ) {
+          findings.push(
+            `protected job ${jobId} changed shell on fail-closed step: ${oldStep.name}`,
+          );
+        }
         for (const [envKey, envVal] of oldStep.env.entries()) {
           if (newStep.env.get(envKey) !== envVal) {
             findings.push(
@@ -1029,7 +1098,24 @@ export function detectWorkflowChanges(beforeText, afterText, path = ".github/wor
           );
         }
       }
-      if (!upgradingAggregator && !sameStepSurface(oldStep, newStep)) {
+      if (
+        (oldStep.shell ?? null) !== (newStep.shell ?? null) ||
+        effectiveStepShell(before, oldAgg, oldStep) !==
+          effectiveStepShell(after, newAgg, newStep)
+      ) {
+        findings.push(
+          `aggregate step "${oldStep.name}" changed shell interpreter`,
+        );
+      }
+      if (
+        !upgradingAggregator &&
+        !sameStepSurface(
+          oldStep,
+          newStep,
+          { surface: before, job: oldAgg },
+          { surface: after, job: newAgg },
+        )
+      ) {
         findings.push(`aggregate decision or guard step modified: ${oldStep.name}`);
       }
     }
@@ -1098,7 +1184,15 @@ export function detectWorkflowChanges(beforeText, afterText, path = ".github/wor
         const oldStep = oldGov.steps.find((s) => s.name === guardStepName);
         if (!oldStep) continue;
         const newStep = newByName.get(guardStepName);
-        if (!newStep || !sameStepSurface(oldStep, newStep)) {
+        if (
+          !newStep ||
+          !sameStepSurface(
+            oldStep,
+            newStep,
+            { surface: before, job: oldGov },
+            { surface: after, job: newGov },
+          )
+        ) {
           findings.push(`governance guard launch step modified or removed: ${guardStepName}`);
         }
       }
@@ -1130,7 +1224,15 @@ export function detectWorkflowChanges(beforeText, afterText, path = ".github/wor
       if (oldPrepIdx !== -1) {
         const oldPrep = oldScan.steps[oldPrepIdx];
         const newPrep = newPrepIdx !== -1 ? newScan.steps[newPrepIdx] : null;
-        if (!newPrep || !sameStepSurface(oldPrep, newPrep)) {
+        if (
+          !newPrep ||
+          !sameStepSurface(
+            oldPrep,
+            newPrep,
+            { surface: before, job: oldScan },
+            { surface: after, job: newScan },
+          )
+        ) {
           findings.push("security trusted scanner policy launch step modified or removed");
         }
         if (newPrepIdx !== oldPrepIdx) {
@@ -1139,7 +1241,13 @@ export function detectWorkflowChanges(beforeText, afterText, path = ".github/wor
         if (
           oldPrepIdx === 1 &&
           oldScan.steps[0]?.uses &&
-          (!newScan.steps[0] || !sameStepSurface(oldScan.steps[0], newScan.steps[0]))
+          (!newScan.steps[0] ||
+            !sameStepSurface(
+              oldScan.steps[0],
+              newScan.steps[0],
+              { surface: before, job: oldScan },
+              { surface: after, job: newScan },
+            ))
         ) {
           findings.push("security checkout step before scanner policy altered");
         }

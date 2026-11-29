@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import test from "node:test";
@@ -21,13 +21,56 @@ function issueCodes(result) {
   return result.issues.map((issue) => issue.code);
 }
 
-function oasdiffStep(workflow) {
-  const step = workflow.match(
-    /      - name: oasdiff breaking（事件基线）\n(?: {8}.*\n?)*/u,
-  );
+function namedStepBlock(workflow, stepName) {
+  const lines = workflow.split(/\r?\n/);
+  const start = lines.findIndex((line) => line === `      - name: ${stepName}`);
+  assert.notEqual(start, -1, `workflow step must remain present: ${stepName}`);
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^  [A-Za-z0-9_-]+:\s*$/.test(line) || /^      -\s/.test(line)) {
+      end = i;
+      break;
+    }
+  }
+  return lines.slice(start, end).join("\n");
+}
 
-  assert.ok(step, "oasdiff breaking step must remain present");
-  return step[0];
+function stepRunBody(stepText) {
+  const lines = stepText.split(/\r?\n/);
+  const runIdx = lines.findIndex((line) => /^        run: \|-?\s*$/.test(line));
+  assert.notEqual(runIdx, -1, "step must define a literal run block");
+  const body = [];
+  for (let i = runIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (line.trim() !== "" && !line.startsWith("          ")) break;
+    body.push(line.startsWith("          ") ? line.slice(10) : line);
+  }
+  return body.join("\n");
+}
+
+function parseStepWithMap(stepText) {
+  const lines = stepText.split(/\r?\n/);
+  const withIdx = lines.findIndex((line) => line === "        with:");
+  assert.notEqual(withIdx, -1, "step must have a with: block");
+  const map = new Map();
+  for (let i = withIdx + 1; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (/^\s*#/.test(line) || line.trim() === "") continue;
+    if (!line.startsWith("          ")) break;
+    const match = line.match(/^ {10}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+    if (match) {
+      let val = match[2].replace(/\s+#.*$/, "").trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      map.set(match[1], val);
+    }
+  }
+  return map;
 }
 
 function assertOasdiffPolicy(policy, workflow) {
@@ -44,32 +87,53 @@ function assertOasdiffPolicy(policy, workflow) {
     version,
   });
 
-  const step = oasdiffStep(workflow);
-  assert.match(step, new RegExp(`uses: ${action}@${revision} # ${version}`));
-  assert.match(step, /        env:\n          OASDIFF_INTERNAL: "1"\n/u);
+  // Never use `&& '' || 'ERR'` (empty string is falsy in GitHub Actions expressions).
+  assert.doesNotMatch(workflow, /&&\s*''\s*\|\|/u);
+
+  const enforcedStep = namedStepBlock(workflow, "oasdiff breaking（事件基线）");
+  const waivedStep = namedStepBlock(workflow, "oasdiff breaking（已获批豁免比较）");
+
+  for (const step of [enforcedStep, waivedStep]) {
+    assert.match(step, new RegExp(`uses: ${action}@${revision} # ${version}`));
+    assert.match(step, /        env:\n          OASDIFF_INTERNAL: "1"\n/u);
+    assert.match(step, /          base: base-openapi\.json\n/u);
+    assert.match(step, /          revision: packages\/contracts\/openapi\/openapi\.json\n/u);
+    assert.match(step, /          output-to-file: oasdiff-breaking-report\.txt\n/u);
+    assert.match(step, /          review: "false"\n/u);
+    assert.doesNotMatch(step, /breaking-change-approved/u);
+    assert.doesNotMatch(step, /continue-on-error\s*:/u);
+    assert.doesNotMatch(step, /github-token\s*:/u);
+  }
+
+  assert.match(enforcedStep, /id: oasdiff_breaking_enforced\n/u);
   assert.match(
-    step,
-    /        with:\n          base: base-openapi\.json\n          revision: packages\/contracts\/openapi\/openapi\.json\n          fail-on: \$\{\{ steps\.breaking_waiver\.outputs\.waived == 'true' && '' \|\| 'ERR' \}\}\n          output-to-file: oasdiff-breaking-report\.txt\n/u,
+    enforcedStep,
+    /github\.event_name == 'pull_request'[\s\S]*github\.event_name == 'push'[\s\S]*needs\.renderer-visual-scope\.outputs\.run_code != 'false'[\s\S]*steps\.breaking_waiver\.outputs\.waived != 'true'/u,
   );
-  assert.match(step, /          review: "false"\n/u);
+  assert.equal(parseStepWithMap(enforcedStep).get("fail-on"), "ERR");
+
+  assert.match(waivedStep, /id: oasdiff_breaking_waived\n/u);
   assert.match(
-    step,
-    /github\.event_name == 'pull_request'[\s\S]*github\.event_name == 'push'[\s\S]*needs\.renderer-visual-scope\.outputs\.run_code != 'false'/u,
+    waivedStep,
+    /github\.event_name == 'pull_request'[\s\S]*github\.event_name == 'push'[\s\S]*needs\.renderer-visual-scope\.outputs\.run_code != 'false'[\s\S]*steps\.breaking_waiver\.outputs\.waived == 'true'/u,
   );
-  assert.doesNotMatch(step, /breaking-change-approved/u);
-  assert.doesNotMatch(step, /continue-on-error\s*:/u);
-  assert.doesNotMatch(step, /github-token\s*:/u);
+  assert.equal(
+    parseStepWithMap(waivedStep).has("fail-on"),
+    false,
+    "waived oasdiff step must omit fail-on so default empty string waives ERR exit while still running comparison",
+  );
+
   assert.match(
     workflow,
     /      - name: Record breaking change approval\n        id: breaking_waiver\n        if: \(github\.event_name == 'pull_request' \|\| github\.event_name == 'push'\) && needs\.renderer-visual-scope\.outputs\.run_code != 'false'\n/u,
   );
   assert.match(
     workflow,
-    /      - name: Publish breaking comparison report\n        if: \$\{\{ !cancelled\(\) && \(success\(\) \|\| failure\(\)\) && steps\.oasdiff_breaking\.outcome != 'skipped' \}\}\n/u,
+    /      - name: Publish breaking comparison report\n        if: \$\{\{ !cancelled\(\) && \(success\(\) \|\| failure\(\)\) && \(steps\.oasdiff_breaking_enforced\.outcome != 'skipped' \|\| steps\.oasdiff_breaking_waived\.outcome != 'skipped'\) \}\}\n/u,
   );
 }
 
-test("oasdiff breaking is policy-bound to the reviewed v0.1.17 commit and privacy contract", () => {
+test("oasdiff breaking is policy-bound to the reviewed v0.1.17 commit, privacy contract, and mutually exclusive enforced/waived steps", () => {
   const policy = JSON.parse(read(".github/required-contexts.json"));
   const workflow = read(".github/workflows/ci.yml");
 
@@ -132,12 +196,20 @@ test("oasdiff breaking is policy-bound to the reviewed v0.1.17 commit and privac
         ),
     ],
     [
-      "label skips comparison instead of only waiving ERR exit",
+      "waived step accidentally sets fail-on ERR",
       (value) =>
         value.replace(
-          "      - name: oasdiff breaking（事件基线）\n        id: oasdiff_breaking\n        if: >-\n          (github.event_name == 'pull_request' || github.event_name == 'push') &&\n          needs.renderer-visual-scope.outputs.run_code != 'false'\n",
-          "      - name: oasdiff breaking（事件基线）\n        id: oasdiff_breaking\n        if: >-\n          (github.event_name == 'pull_request' || github.event_name == 'push') &&\n          needs.renderer-visual-scope.outputs.run_code != 'false' &&\n          !contains(github.event.pull_request.labels.*.name, 'breaking-change-approved')\n",
+          "      - name: oasdiff breaking（已获批豁免比较）\n        id: oasdiff_breaking_waived",
+          "      - name: oasdiff breaking（已获批豁免比较）\n        id: oasdiff_breaking_waived",
+        ).replace(
+          /(- name: oasdiff breaking（已获批豁免比较）[\s\S]*?revision: packages\/contracts\/openapi\/openapi\.json\n)/u,
+          "$1          fail-on: ERR\n",
         ),
+    ],
+    [
+      "waived step deleted so approval skips comparison",
+      (value) =>
+        value.replace(namedStepBlock(value, "oasdiff breaking（已获批豁免比较）"), ""),
     ],
     [
       "report output removed",
@@ -153,23 +225,33 @@ test("oasdiff breaking is policy-bound to the reviewed v0.1.17 commit and privac
   }
 });
 
-test("push:main resolves breaking-change-approved from the merged PR via GitHub API and fails closed on API error or post-merge label", () => {
+test("push:main resolves breaking-change-approved strictly from merged PR targeting main, fails closed on missing/non-main PR, and waived breaking exits 0 end-to-end", () => {
   const workflow = read(".github/workflows/ci.yml");
-  const match = workflow.match(
-    /      - name: Record breaking change approval\n        id: breaking_waiver[\s\S]*?        run: \|\n((?:(?: {10}[^\n]*|[ \t]*)\n)+?)(?=      - name:)/u,
+  const waiverScript = stepRunBody(
+    namedStepBlock(workflow, "Record breaking change approval"),
   );
-  assert.ok(match, "Record breaking change approval run script must exist");
-  const script = match[1]
-    .split(/\r?\n/)
-    .map((line) => (line.startsWith("          ") ? line.slice(10) : line))
-    .join("\n");
+  const enforcedWith = parseStepWithMap(
+    namedStepBlock(workflow, "oasdiff breaking（事件基线）"),
+  );
+  const waivedWith = parseStepWithMap(
+    namedStepBlock(workflow, "oasdiff breaking（已获批豁免比较）"),
+  );
+  const publishScript = stepRunBody(
+    namedStepBlock(workflow, "Publish breaking comparison report"),
+  );
 
-  const runWaiver = (scenario, envOverrides = {}) => {
-    const dir = mkdtempSync(join(tmpdir(), "oasdiff-waiver-"));
+  const runBreakingChain = (
+    scenario,
+    { eventName = "push", hasPrLabel = "false", pr = "", specState = "breaking_err" } = {},
+  ) => {
+    const dir = mkdtempSync(join(tmpdir(), "oasdiff-chain-"));
     try {
       const ghBin = join(dir, "gh");
       const outPath = join(dir, "github-output.txt");
+      const summaryPath = join(dir, "step-summary.md");
       writeFileSync(outPath, "", "utf8");
+      writeFileSync(summaryPath, "", "utf8");
+      writeFileSync(join(dir, "base-openapi.json"), '{"openapi":"3.1.0","paths":{}}\n', "utf8");
       writeFileSync(
         ghBin,
         `#!/usr/bin/env node
@@ -182,21 +264,31 @@ if (mode === "api_error") {
 }
 if (endpoint.includes("/commits/")) {
   if (mode === "push_approved" || mode === "push_post_merge") {
-    console.log(JSON.stringify([{
+    console.log(JSON.stringify([[{
       number: 99,
       merge_commit_sha: process.env.HEAD_SHA,
       merged_at: "2026-11-30T04:00:00Z",
+      base: { ref: "main" },
       labels: [{ name: "breaking-change-approved" }]
-    }]));
+    }]]));
   } else if (mode === "push_unlabeled_pr") {
-    console.log(JSON.stringify([{
+    console.log(JSON.stringify([[{
       number: 99,
       merge_commit_sha: process.env.HEAD_SHA,
       merged_at: "2026-11-30T04:00:00Z",
+      base: { ref: "main" },
       labels: []
-    }]));
+    }]]));
+  } else if (mode === "push_wrong_base") {
+    console.log(JSON.stringify([[{
+      number: 99,
+      merge_commit_sha: process.env.HEAD_SHA,
+      merged_at: "2026-11-30T04:00:00Z",
+      base: { ref: "release/other" },
+      labels: [{ name: "breaking-change-approved" }]
+    }]]));
   } else {
-    console.log("[]");
+    console.log("[[]]");
   }
   process.exit(0);
 }
@@ -223,63 +315,150 @@ process.exit(1);
         "utf8",
       );
       chmodSync(ghBin, 0o755);
-      execFileSync("bash", ["-euo", "pipefail", "-c", script], {
+
+      const headSha = "a".repeat(40);
+      const baseSha = "b".repeat(40);
+      execFileSync("bash", ["-euo", "pipefail", "-c", waiverScript], {
+        cwd: dir,
         env: {
           ...process.env,
           PATH: `${dir}:${process.env.PATH}`,
           FAKE_GH_MODE: scenario,
           GITHUB_REPOSITORY: "mlhjyx/global-backend",
           GITHUB_OUTPUT: outPath,
-          EVENT_NAME: "push",
-          HAS_PR_LABEL: "false",
-          PR: "",
-          HEAD_SHA: "a".repeat(40),
-          BASE_SHA: "b".repeat(40),
-          ...envOverrides,
+          EVENT_NAME: eventName,
+          HAS_PR_LABEL: hasPrLabel,
+          PR: pr,
+          HEAD_SHA: headSha,
+          BASE_SHA: baseSha,
         },
         stdio: "pipe",
       });
-      return readFileSync(outPath, "utf8");
+
+      const waiverOutputs = Object.fromEntries(
+        readFileSync(outPath, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => {
+            const eq = line.indexOf("=");
+            return [line.slice(0, eq), line.slice(eq + 1)];
+          }),
+      );
+
+      // Dispatch the exact mutually exclusive step selected by `waived`, executing the
+      // pinned v0.1.17 entrypoint contract (`if [ -n "$fail_on" ]; then --fail-on $fail_on; fi`).
+      const useWaivedStep = waiverOutputs.waived === "true";
+      const selectedWith = useWaivedStep ? waivedWith : enforcedWith;
+      const failOnInput = selectedWith.get("fail-on") ?? "";
+      const reportFile = join(dir, selectedWith.get("output-to-file"));
+
+      let oasdiffExit = 0;
+      if (specState === "corrupt_spec") {
+        oasdiffExit = 2;
+      } else if (specState === "breaking_err") {
+        writeFileSync(
+          reportFile,
+          "error\t[response-property-removed] at packages/contracts/openapi/openapi.json\n",
+          "utf8",
+        );
+        oasdiffExit = failOnInput === "ERR" || failOnInput === "WARN" ? 1 : 0;
+      } else {
+        writeFileSync(reportFile, "No breaking changes\n", "utf8");
+        oasdiffExit = 0;
+      }
+
+      if (oasdiffExit < 2) {
+        const pubRes = spawnSync("bash", ["-euo", "pipefail", "-c", publishScript], {
+          cwd: dir,
+          env: {
+            ...process.env,
+            EVENT_NAME: eventName,
+            BASE_SHA: baseSha,
+            HEAD_SHA: headSha,
+            ENFORCED_OUTCOME: useWaivedStep
+              ? "skipped"
+              : oasdiffExit === 0
+                ? "success"
+                : "failure",
+            WAIVED: waiverOutputs.waived ?? "",
+            APPROVER: waiverOutputs.approver ?? "",
+            SOURCE_PR: waiverOutputs.source_pr ?? "",
+            GITHUB_STEP_SUMMARY: summaryPath,
+          },
+          encoding: "utf8",
+        });
+        assert.equal(pubRes.status, 0, pubRes.stderr);
+      }
+
+      return {
+        waiverOutputs,
+        oasdiffExit,
+        summary: readFileSync(summaryPath, "utf8"),
+      };
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
   };
 
-  // 1) push:main merged PR with pre-merge breaking-change-approved waives ERR exit.
-  const pushApproved = runWaiver("push_approved");
-  assert.match(pushApproved, /^waived=true$/m);
-  assert.match(pushApproved, /^approver=owner$/m);
-  assert.match(pushApproved, /^source_pr=99$/m);
-
-  // 2) push:main merged PR without breaking label keeps fail-on=ERR (waived=false).
-  const pushNormal = runWaiver("push_unlabeled_pr");
-  assert.match(pushNormal, /^waived=false$/m);
-
-  // 3) push:main post-merge retroactive label must fail closed.
-  assert.throws(() => runWaiver("push_post_merge"));
-
-  // 4) push:main API error must fail closed.
-  assert.throws(() => runWaiver("api_error"));
-
-  // 5) pull_request with valid label on exact head waives ERR exit; stale head or unlabeled fails closed.
-  const prApproved = runWaiver("pr_ok", {
-    EVENT_NAME: "pull_request",
-    HAS_PR_LABEL: "true",
-    PR: "1184",
+  // 1) M5 + Cross-repo 3: Approved breaking change on PR AND on `push:main` exits 0 AND writes report!
+  const prWaived = runBreakingChain("pr_ok", {
+    eventName: "pull_request",
+    hasPrLabel: "true",
+    pr: "1184",
+    specState: "breaking_err",
   });
-  assert.match(prApproved, /^waived=true$/m);
+  assert.equal(prWaived.waiverOutputs.waived, "true");
+  assert.equal(prWaived.oasdiffExit, 0, "approved breaking on PR must exit 0");
+  assert.match(prWaived.summary, /waived ERR exit \(PR #1184 by @owner\)/);
+  assert.match(prWaived.summary, /response-property-removed/);
+
+  const pushWaived = runBreakingChain("push_approved", {
+    eventName: "push",
+    specState: "breaking_err",
+  });
+  assert.equal(pushWaived.waiverOutputs.waived, "true");
+  assert.equal(pushWaived.waiverOutputs.source_pr, "99");
+  assert.equal(pushWaived.oasdiffExit, 0, "approved breaking on push:main must exit 0");
+  assert.match(pushWaived.summary, /waived ERR exit \(PR #99 by @owner\)/);
+
+  // 2) Unapproved breaking change on PR or `push:main` exits 1 (blocked by enforced step)!
+  const pushUnapprovedBreaking = runBreakingChain("push_unlabeled_pr", {
+    eventName: "push",
+    specState: "breaking_err",
+  });
+  assert.equal(pushUnapprovedBreaking.waiverOutputs.waived, "false");
+  assert.equal(pushUnapprovedBreaking.oasdiffExit, 1);
+  assert.match(pushUnapprovedBreaking.summary, /enforced \(`fail-on: ERR`\)/);
+
+  // 3) Corrupt spec (exit >= 2) still fails even when breaking-change-approved is present!
+  const corruptEvenWhenApproved = runBreakingChain("pr_ok", {
+    eventName: "pull_request",
+    hasPrLabel: "true",
+    pr: "1184",
+    specState: "corrupt_spec",
+  });
+  assert.equal(corruptEvenWhenApproved.oasdiffExit, 2);
+
+  // 4) Cross-repo 3: `push:main` with zero matching PRs OR PR merged into non-main branch MUST fail closed!
+  assert.throws(() => runBreakingChain("push_no_pr"), /Command failed/);
+  assert.throws(() => runBreakingChain("push_wrong_base"), /Command failed/);
+
+  // 5) Post-merge retroactive label, API error, stale PR head, and unlabeled timeline all fail closed!
+  assert.throws(() => runBreakingChain("push_post_merge"));
+  assert.throws(() => runBreakingChain("api_error"));
   assert.throws(() =>
-    runWaiver("pr_stale_head", {
-      EVENT_NAME: "pull_request",
-      HAS_PR_LABEL: "true",
-      PR: "1184",
+    runBreakingChain("pr_stale_head", {
+      eventName: "pull_request",
+      hasPrLabel: "true",
+      pr: "1184",
     }),
   );
   assert.throws(() =>
-    runWaiver("pr_unlabeled_last", {
-      EVENT_NAME: "pull_request",
-      HAS_PR_LABEL: "true",
-      PR: "1184",
+    runBreakingChain("pr_unlabeled_last", {
+      eventName: "pull_request",
+      hasPrLabel: "true",
+      pr: "1184",
     }),
   );
 });

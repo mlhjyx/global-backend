@@ -672,18 +672,27 @@ test("blocks scanner step insertion, trigger/permission/timeout/matrix.exclude r
     git("commit", "-qm", "c0-before-detector");
     const shaBeforeDetector = git("rev-parse", "HEAD");
 
-    // Extract actual governance.yml bootstrap step and verify 3 lifecycle states!
+    // Extract actual governance.yml bootstrap step linearly (no multiline backtracking regex) and verify 3 lifecycle states!
     const govWorkflow = await import("node:fs/promises").then((fs) =>
       fs.readFile(new URL("../.github/workflows/governance.yml", import.meta.url), "utf8"),
     );
-    const bootstrapMatch = govWorkflow.match(
-      /- name: Compare candidate gates with the event base[\s\S]*?        run: \|\n((?: {10}.*\n?)+)/u,
+    const govLines = govWorkflow.split(/\r?\n/);
+    const stepIdx = govLines.findIndex(
+      (l) => l === "      - name: Compare candidate gates with the event base",
     );
-    assert.ok(bootstrapMatch, "governance.yml bootstrap step must exist");
-    const bootstrapScript = bootstrapMatch[1]
-      .split(/\r?\n/)
-      .map((l) => (l.startsWith("          ") ? l.slice(10) : l))
-      .join("\n");
+    assert.notEqual(stepIdx, -1, "governance.yml bootstrap step must exist");
+    const runIdx = govLines.findIndex(
+      (l, idx) => idx > stepIdx && l === "        run: |",
+    );
+    assert.notEqual(runIdx, -1, "governance.yml bootstrap run block must exist");
+    const bootstrapBody = [];
+    for (let i = runIdx + 1; i < govLines.length; i += 1) {
+      const line = govLines[i];
+      if (line.trim() !== "" && !line.startsWith("          ")) break;
+      bootstrapBody.push(line.startsWith("          ") ? line.slice(10) : line);
+    }
+    assert.ok(bootstrapBody.length > 0);
+    const bootstrapScript = bootstrapBody.join("\n");
 
     // c1: introduce detector + governance-ci-contracts.mjs
     await copyFile(scriptPath, join(sandbox, "scripts/governance-ci-downgrade.mjs"));
@@ -765,5 +774,99 @@ test("blocks scanner step insertion, trigger/permission/timeout/matrix.exclude r
     );
   } finally {
     await rm(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("blocks shell interpreter tampering on aggregator/protected steps and blocks deleting explicit on.pull_request.types on real workflows", async () => {
+  const fs = await import("node:fs/promises");
+  const [realCi, realGov] = await Promise.all([
+    fs.readFile(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8"),
+    fs.readFile(new URL("../.github/workflows/governance.yml", import.meta.url), "utf8"),
+  ]);
+
+  assert.deepEqual(detectWorkflowChanges(realCi, realCi, ".github/workflows/ci.yml"), []);
+  assert.deepEqual(
+    detectWorkflowChanges(realGov, realGov, ".github/workflows/governance.yml"),
+    [],
+  );
+
+  // 1) M3: Changing `shell: bash` -> `shell: sh` or removing `shell: bash` on build-test aggregator decision step must block!
+  const aggStepTarget =
+    "      - name: Fail closed when any parallel build or test lane did not succeed\n        if: ${{ !cancelled() && !failure() }}\n        shell: bash\n";
+  assert.ok(realCi.includes(aggStepTarget), "expected build-test decision step header");
+  for (const [label, replacement] of [
+    [
+      "aggregator shell changed from bash to sh",
+      aggStepTarget.replace("shell: bash", "shell: sh"),
+    ],
+    [
+      "aggregator explicit shell removed",
+      aggStepTarget.replace("        shell: bash\n", ""),
+    ],
+  ]) {
+    const findings = detectWorkflowChanges(
+      realCi,
+      realCi.replace(aggStepTarget, replacement),
+      ".github/workflows/ci.yml",
+    );
+    assert.ok(
+      findings.some((f) => /shell/i.test(f)),
+      `expected shell finding for ${label}, got: ${JSON.stringify(findings)}`,
+    );
+  }
+
+  // 2) M3: Changing `shell` on leaf `Fail closed ...` step or `governance.yml` guard launch step (explicit or via job defaults.run.shell) must block!
+  const leafGuardTarget =
+    "  build-test-oci:\n    name: OCI runtime image · smokes\n    needs: renderer-visual-scope\n    if: ${{ !cancelled() }}\n    runs-on: ubuntu-latest\n    timeout-minutes: 60\n    permissions:\n      contents: read\n      packages: read\n    steps:\n\n      - name: Fail closed when renderer scope evaluation did not succeed\n        shell: bash\n";
+  assert.ok(realCi.includes(leafGuardTarget));
+  assert.ok(
+    detectWorkflowChanges(
+      realCi,
+      realCi.replace(leafGuardTarget, leafGuardTarget.replace("shell: bash", "shell: sh")),
+      ".github/workflows/ci.yml",
+    ).some((f) => /shell/i.test(f)),
+  );
+
+  const govLaunchTarget =
+    "      - name: Compare candidate gates with the event base\n        if: github.event_name == 'pull_request' || github.event_name == 'push'\n";
+  assert.ok(realGov.includes(govLaunchTarget));
+  assert.ok(
+    detectWorkflowChanges(
+      realGov,
+      realGov.replace(govLaunchTarget, `${govLaunchTarget}        shell: python\n`),
+      ".github/workflows/governance.yml",
+    ).length > 0,
+  );
+  assert.ok(
+    detectWorkflowChanges(
+      realGov,
+      realGov.replace(
+        "  governance:\n    name: governance · traceability · release\n",
+        "  governance:\n    name: governance · traceability · release\n    defaults:\n      run:\n        shell: sh\n",
+      ),
+      ".github/workflows/governance.yml",
+    ).length > 0,
+  );
+
+  // 3) Cross-repo 4: Deleting `types: [...]` under `on.pull_request:` on real `ci.yml` drops edited/ready_for_review/converted_to_draft/labeled/unlabeled and must block!
+  const prTypesLine =
+    "  pull_request:\n    types: [opened, synchronize, reopened, edited, ready_for_review, converted_to_draft, labeled, unlabeled]\n";
+  assert.ok(realCi.includes(prTypesLine));
+  const droppedExplicitTypes = detectWorkflowChanges(
+    realCi,
+    realCi.replace(prTypesLine, "  pull_request:\n"),
+    ".github/workflows/ci.yml",
+  );
+  for (const lostType of [
+    "edited",
+    "ready_for_review",
+    "converted_to_draft",
+    "labeled",
+    "unlabeled",
+  ]) {
+    assert.ok(
+      droppedExplicitTypes.some((f) => f.includes(`removed event type: ${lostType}`)),
+      `deleting explicit PR types must report lost type ${lostType}, got: ${JSON.stringify(droppedExplicitTypes)}`,
+    );
   }
 });

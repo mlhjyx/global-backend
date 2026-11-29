@@ -61,12 +61,12 @@ test("renderer fast and scoped suites stay explicit and fail-closed", async () =
   );
   assert.match(
     contractStep,
-    /^        run: pnpm --filter @global\/site-renderer test:contracts$/m,
+    /^        run: node scripts\/governance-ci-nonempty-tests\.mjs run -- pnpm --filter @global\/site-renderer test:contracts$/m,
   );
   for (const [stepName, command] of [
     [
       "Renderer fixture Astro build matrix",
-      "pnpm --filter @global/site-renderer test:fixtures",
+      "node scripts/governance-ci-nonempty-tests.mjs run -- pnpm --filter @global/site-renderer test:fixtures",
     ],
     [
       "Renderer qualified component visual regression（375 · 768 · 1440）",
@@ -379,6 +379,8 @@ test("heavy Temporal and OCI gates are path-scoped and fail closed", async () =>
     [[".github/workflows/ci.yml"], "true", "true", "true", "true", "true"],
     [[".github/required-contexts.json"], "true", "true", "true", "true", "true"],
     [[".github/workflows/security.yml"], "false", "false", "false", "false", "true"],
+    [[".gitleaks.toml"], "false", "false", "true", "false", "true"],
+    [[".gitleaksignore"], "false", "false", "true", "false", "true"],
     [["brand-new-top-level-dir/file.txt"], "true", "true", "true", "true", "true"],
     [["unknown-root-file.xyz"], "true", "true", "true", "true", "true"],
     [["apps/api/src/prompts/notes.md"], "false", "false", "true", "true", "true"],
@@ -405,6 +407,104 @@ test("heavy Temporal and OCI gates are path-scoped and fail closed", async () =>
     },
     "invalid prior base on edited event must fall back to full scope",
   );
+  assert.deepEqual(
+    await runScope(script, ["docs/a.md"], "pull_request", {
+      PR_ACTION: "edited",
+      BASE_CHANGED: "true",
+      BASE_SHA_FROM: "f".repeat(40),
+    }),
+    {
+      run_visual: "true",
+      run_temporal_go: "true",
+      run_oci: "true",
+      run_db_tests: "true",
+      run_code: "true",
+    },
+    "unreachable prior base on edited event must fall back to full scope",
+  );
+
+  // M6 union diff test: when PR base is edited between two valid reachable commits,
+  // scope classification must take the union of diffs against BOTH old base and new base.
+  const unionRoot = await mkdtemp(join(tmpdir(), "ci-scope-union-"));
+  try {
+    const gitEnv = {
+      ...createSafeGitEnvironment(),
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+    };
+    const git = (...args) =>
+      execFileSync("git", args, { cwd: unionRoot, encoding: "utf8", env: gitEnv }).trim();
+    git("init", "-q");
+    git("config", "user.email", "scope@example.test");
+    git("config", "user.name", "scope");
+    await mkdir(join(unionRoot, ".github/workflows"), { recursive: true });
+    await writeFile(join(unionRoot, ".github/workflows/ci.yml"), "name: CI\n");
+    await writeFile(join(unionRoot, ".github/required-contexts.json"), "{}\n");
+    await mkdir(join(unionRoot, "apps/site-renderer/src"), { recursive: true });
+    await writeFile(join(unionRoot, "apps/site-renderer/src/view.ts"), "v1\n");
+    await mkdir(join(unionRoot, "docs"), { recursive: true });
+    await writeFile(join(unionRoot, "docs/guide.md"), "v1\n");
+    git("add", "-A");
+    git("commit", "-qm", "old-base");
+    const oldBase = git("rev-parse", "HEAD");
+
+    // Advance newBase with the renderer change already present.
+    await writeFile(join(unionRoot, "apps/site-renderer/src/view.ts"), "v2\n");
+    git("add", "-A");
+    git("commit", "-qm", "new-base");
+    const newBase = git("rev-parse", "HEAD");
+
+    // Candidate head branched from newBase only touches docs/guide.md relative to newBase,
+    // so diff(newBase, head) is docs-only, while diff(oldBase, head) includes apps/site-renderer/src/view.ts!
+    await writeFile(join(unionRoot, "docs/guide.md"), "v2\n");
+    git("add", "-A");
+    git("commit", "-qm", "candidate-head");
+    const head = git("rev-parse", "HEAD");
+
+    const runEditedUnion = async (baseSha, baseShaFrom) => {
+      const outFile = join(unionRoot, "gh-out");
+      await writeFile(outFile, "");
+      execFileSync("bash", ["-euo", "pipefail", "-c", script], {
+        cwd: unionRoot,
+        env: {
+          ...gitEnv,
+          EVENT_NAME: "pull_request",
+          PR_ACTION: "edited",
+          BASE_CHANGED: "true",
+          BASE_SHA: baseSha,
+          BASE_SHA_FROM: baseShaFrom,
+          HEAD_SHA: head,
+          GITHUB_OUTPUT: outFile,
+          RUNNER_TEMP: unionRoot,
+        },
+      });
+      return Object.fromEntries(
+        (await readFile(outFile, "utf8"))
+          .trim()
+          .split("\n")
+          .map((line) => line.split("=")),
+      );
+    };
+
+    // oldBase -> newBase: union sees apps/site-renderer/src/view.ts from oldBase AND does not blindly enable temporal/db!
+    assert.deepEqual(await runEditedUnion(newBase, oldBase), {
+      run_visual: "true",
+      run_temporal_go: "false",
+      run_oci: "true",
+      run_db_tests: "false",
+      run_code: "true",
+    });
+    // Symmetric reverse (newBase -> oldBase): union still sees apps/site-renderer/src/view.ts!
+    assert.deepEqual(await runEditedUnion(oldBase, newBase), {
+      run_visual: "true",
+      run_temporal_go: "false",
+      run_oci: "true",
+      run_db_tests: "false",
+      run_code: "true",
+    });
+  } finally {
+    await rm(unionRoot, { recursive: true, force: true });
+  }
   assert.deepEqual(await runScope(script, ["docs/a.md"], "schedule"), {
     run_visual: "true",
     run_temporal_go: "true",
@@ -422,7 +522,7 @@ test("heavy Temporal and OCI gates are path-scoped and fail closed", async () =>
   assert.match(unitJob, /shard: \[1, 2, 3, 4\]/);
   assert.match(
     testStep,
-    /pnpm --filter @global\/api exec vitest run --shard=\$\{\{ matrix\.shard \}\}\/4/,
+    /pnpm --filter @global\/api exec vitest run --shard=\$\{\{ matrix\.shard \}\}\/4 --reporter=default --reporter=\.\.\/\.\.\/scripts\/governance-vitest-nonempty-reporter\.mjs/,
   );
 });
 
@@ -625,7 +725,7 @@ test("the required build runs only the isolated zero-dispatch evaluation runner 
 
   assert.match(
     evalStep,
-    /run: pnpm --filter @global\/site-builder-eval-runner test\s*$/m,
+    /run: node scripts\/governance-ci-nonempty-tests\.mjs run -- pnpm --filter @global\/site-builder-eval-runner test\s*$/m,
   );
   assert.doesNotMatch(evalStep, /^\s+(?:env|with):/m);
 });
