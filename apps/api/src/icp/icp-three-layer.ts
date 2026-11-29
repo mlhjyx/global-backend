@@ -1,6 +1,7 @@
 import { icpTradeRole } from '../discovery/icp-trade-role';
 import type { BuyerProcurementScenario } from '../discovery/buyer-procurement-scenarios';
 import { targetCountryCodes } from '../discovery/search-localization';
+import { resolveRuntimePacks } from '../discovery/pack-runtime-bridge';
 
 export type SellerSourceChannel =
   | 'official_website'
@@ -357,6 +358,18 @@ export function buildThreeLayerIcpAttributes(input: {
         : '排除同行业竞争对手、上游成品制造厂与无关行业企业',
   };
 
+  const resolvedPacks = resolveRuntimePacks({
+    industries: uniqueStrings([
+      ...buyerSpec.industries,
+      ...(sellerProfile.industry ? [sellerProfile.industry] : []),
+    ], 6),
+    markets: isoMarkets,
+    motions: [tradeSide === 'distributor' ? 'distributor_discovery' : tradeSide],
+    sellerOfferings: offeringNames,
+    autoSynthesizeColdIndustry:
+      buyerSpec.industries.length > 0 || Boolean(sellerProfile.industry?.trim()),
+  });
+
   return {
     ...attrs,
     process_required: buyerSpec.process_required,
@@ -364,6 +377,20 @@ export function buildThreeLayerIcpAttributes(input: {
     seller_profile: sellerProfile,
     buyer_spec: buyerSpec,
     peer_exclusions: peerExclusions,
+    pack_context: {
+      pack_keys: resolvedPacks.packRefs.map((ref) => ref.packKey),
+      market_codes: resolvedPacks.markets.map((m) => m.countryCode),
+      ...(resolvedPacks.synthesizedDraft
+        ? {
+            synthesized_draft_pack: {
+              pack_key: resolvedPacks.synthesizedDraft.packKey,
+              parent_pack_key: resolvedPacks.synthesizedDraft.parentPackKey,
+              lifecycle: resolvedPacks.synthesizedDraft.lifecycle,
+            },
+          }
+        : {}),
+      digest: resolvedPacks.digest,
+    },
   };
 }
 

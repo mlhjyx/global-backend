@@ -1,6 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import { targetCountryCodes } from '../discovery/search-localization';
 import { COUNTRY_NAME_BY_ISO } from '../discovery/vocab';
+import { resolveMarketPack, resolveRuntimePacks } from '../discovery/pack-runtime-bridge';
 import { ICP_GENERATION_QUALITY_RULES } from './icp-output-sanitizer';
 
 export type OfferingForSelection = {
@@ -42,7 +43,48 @@ export function sellerIsoMarkets(profile: unknown): string[] {
 }
 
 export function marketDisplayName(iso: string): string {
-  return COUNTRY_NAME_BY_ISO[iso] ?? iso;
+  return COUNTRY_NAME_BY_ISO[iso] ?? resolveMarketPack(iso)?.rule.englishName ?? iso;
+}
+
+/**
+ * 将三轴 PackResolver（Industry × Market × Playbook + 冷门行业 DRAFT 自动合成）解析结果
+ * 渲染为简洁可控的 ICP 设计参考提示块。
+ */
+export function buildIcpPackContextPromptBlock(input: {
+  readonly industry?: string | null;
+  readonly markets?: readonly string[];
+  readonly offerings?: readonly OfferingForSelection[];
+  readonly motions?: readonly string[];
+}): string {
+  const industries = input.industry?.trim() ? [input.industry.trim()] : [];
+  const markets = (input.markets ?? []).filter(Boolean);
+  if (industries.length === 0 && markets.length === 0) return '';
+  const resolved = resolveRuntimePacks({
+    industries,
+    markets,
+    motions: input.motions,
+    sellerOfferings: (input.offerings ?? []).map((o) => o.name),
+    autoSynthesizeColdIndustry: industries.length > 0,
+  });
+  const lines: string[] = [];
+  if (resolved.packRefs.length > 0) {
+    lines.push(
+      `- 生效知识包：${resolved.packRefs.map((ref) => `${ref.packKey}@${ref.version}[${ref.lifecycle}]`).join('、')}`,
+    );
+  }
+  if (resolved.icpHints.terminology.length > 0) {
+    lines.push(`- 行业核心术语：${resolved.icpHints.terminology.slice(0, 8).join('、')}`);
+  }
+  if (resolved.icpHints.buyerRoles.length > 0) {
+    lines.push(`- 推荐买家决策角色：${resolved.icpHints.buyerRoles.slice(0, 6).join('、')}`);
+  }
+  if (resolved.icpHints.peerExclusionHints.length > 0) {
+    lines.push(`- 同行排除参考：${resolved.icpHints.peerExclusionHints.slice(0, 3).join('；')}`);
+  }
+  if (resolved.icpHints.regulatoryNotes.length > 0) {
+    lines.push(`- 市场合规要点：${resolved.icpHints.regulatoryNotes.slice(0, 3).join('；')}`);
+  }
+  return lines.length > 0 ? `\n知识包策略参考（PackResolver）：\n${lines.join('\n')}` : '';
 }
 
 /**
@@ -215,7 +257,12 @@ export function buildIcpGenerationPrompt(input: IcpGenerationPromptInput): strin
     : sellerProfile.length
       ? `\n卖方档案（参考）：\n${sellerProfile.join('\n')}`
       : '';
-  return `卖方企业：${company.name}${company.website ? ` (${company.website})` : ''}\n已确认的企业事实：\n${facts}${products}${sellerAuthority}\n\n请据此设计其理想客户画像(ICP)、买家委员会与机器可评估的验证规则，输出中文。${ICP_GENERATION_QUALITY_RULES}`;
+  const packContextBlock = buildIcpPackContextPromptBlock({
+    industry: company.industry,
+    markets: authorityMarkets.length > 0 ? authorityMarkets : profileMarkets,
+    offerings,
+  });
+  return `卖方企业：${company.name}${company.website ? ` (${company.website})` : ''}\n已确认的企业事实：\n${facts}${products}${sellerAuthority}${packContextBlock}\n\n请据此设计其理想客户画像(ICP)、买家委员会与机器可评估的验证规则，输出中文。${ICP_GENERATION_QUALITY_RULES}`;
 }
 
 export type IcpInputLineageInput = {

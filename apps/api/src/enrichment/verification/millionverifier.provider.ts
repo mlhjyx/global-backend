@@ -15,8 +15,9 @@ import {
  * MillionVerifier（api.millionverifier.com/api/v3）验证器客户端。
  *
  * 映射（供应商 result 词表 → 四态，见计划 §2.3.5.2）：
- *  - `ok`：**accept_all=true 时降为 CATCH_ALL_RISKY**（accept-all 地址的退信风险约为
- *    valid 的 27 倍，必须直接进 catch-all 层，不允许当 VALID）；否则 VALID（单票，
+ *  - `ok`：MillionVerifier v3 将 catch-all 域单独返回为 `result: "catch_all"`，正常地址返回
+ *    `result: "ok", subresult: "ok"` 且不携带 `accept_all` 布尔字段。仅当响应显式带
+ *    `accept_all=true` 时降为 CATCH_ALL_RISKY；`accept_all=false` 或缺省（v3）判 VALID（单票，
  *    最终 VALID 仍需验证瀑布的第二票）。
  *  - `invalid` / `disposable` → INVALID；`catch_all` → CATCH_ALL_RISKY·true_catch_all；
  *  - `unknown` / `error` / 畸形体 → UNKNOWN（进重验队列）。
@@ -80,14 +81,16 @@ export function mapMillionVerifierResponse(raw: unknown): MillionVerifierMapping
   }
   switch (result) {
     case 'ok':
-      // accept_all 优先：只有**明确 false**才允许判 VALID；true → true_catch_all；
-      // 缺字段（null，老契约/畸形体）→ inconclusive（保守进 catch-all 层）。
-      if (acceptAll !== false) {
+      // MillionVerifier v3 将 catch-all 域单独返回为 `result: "catch_all"`，对正常可投递地址
+      // 返回 `result: "ok", subresult: "ok"` 且不携带 `accept_all` 字段（acceptAll === null）。
+      // 仅当响应显式返回 `accept_all: true` 时保守降为 CATCH_ALL_RISKY；`accept_all: false` 或
+      // v3 缺省 `null` 均按真实可投递（VALID / not_catch_all）交给上游双正规则裁决。
+      if (acceptAll === true) {
         return {
           state: 'CATCH_ALL_RISKY',
-          catchAll: acceptAll === true ? 'catch_all' : 'inconclusive',
-          catchAllClass: acceptAll === true ? 'true_catch_all' : 'inconclusive',
-          acceptAll,
+          catchAll: 'catch_all',
+          catchAllClass: 'true_catch_all',
+          acceptAll: true,
           disposable,
           role,
           detail,
@@ -98,7 +101,7 @@ export function mapMillionVerifierResponse(raw: unknown): MillionVerifierMapping
         state: 'VALID',
         catchAll: 'not_catch_all',
         catchAllClass: 'not_catch_all',
-        acceptAll,
+        acceptAll: acceptAll ?? false,
         disposable,
         role,
         detail,

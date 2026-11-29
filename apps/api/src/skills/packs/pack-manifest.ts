@@ -6,14 +6,19 @@ import complianceSchema from "./schemas/compliance.schema.json";
 import dataSourceSchema from "./schemas/data-source.schema.json";
 import growthMotionSchema from "./schemas/growth-motion.schema.json";
 import industrySchema from "./schemas/industry.schema.json";
+import marketSchema from "./schemas/market.schema.json";
 
 /**
- * Pack v1（S1）规范：四类最小 Schema（Compliance / Data Source / Growth Motion / Industry）
+ * Pack v1 规范：五类 Schema（Compliance / Data Source / Growth Motion / Industry / Market）
  * 与平台语义校验。Pack 是**数据**，不是执行器：解析只产出有序规则与内容片段，执行边界
  * 仍由技能/工具白名单、审批链与工作流强制（设计 §3-A1）。
  */
 
-export const PACK_TYPES = ["compliance", "data_source", "growth_motion", "industry"] as const;
+/** 数据库 `pack_package` 表当前种子目录支持的四类包类型（保持零迁移兼容）。 */
+export const DB_PACK_TYPES = ["compliance", "data_source", "growth_motion", "industry"] as const;
+export type DbPackType = (typeof DB_PACK_TYPES)[number];
+
+export const PACK_TYPES = ["compliance", "data_source", "growth_motion", "industry", "market"] as const;
 export type PackType = (typeof PACK_TYPES)[number];
 
 /**
@@ -88,9 +93,66 @@ export interface IndustryRule {
   readonly buyerRoles: readonly string[];
   readonly terminology: readonly string[];
   readonly regulations: readonly { readonly jurisdiction: string; readonly note: string }[];
+  readonly parentIndustry?: string;
+  readonly peerExclusionHints?: readonly string[];
+  readonly domainSldKeywords?: readonly string[];
+  readonly excludedDirectoryHosts?: readonly string[];
+  readonly queryKeywords?: readonly string[];
+  readonly certifications?: readonly string[];
+  readonly tradeFairs?: readonly string[];
 }
 
-export type PackRule = ComplianceRule | DataSourceRule | GrowthMotionRule | IndustryRule;
+export type MarketRegion = "EU" | "EUROPE_NON_EU" | "NORTH_AMERICA" | "LATAM" | "APAC" | "MEA";
+
+export type MarketEmailPolicy =
+  | "ALLOWED_WITH_FOOTER"
+  | "LEGITIMATE_INTEREST_STRICT"
+  | "CONSENT_REQUIRED";
+
+export interface MarketD3OutreachPosture {
+  readonly emailPolicy: MarketEmailPolicy;
+  readonly strictPersonalEmailConsent?: boolean;
+  readonly requiresArticle14Notice: boolean;
+  readonly requiresLiaRecord: boolean;
+  readonly requiresCorporateSubscriberCheck?: boolean;
+  readonly manualOutboundWhatsappAllowed: boolean;
+  readonly complianceTag: string;
+}
+
+export interface MarketBuyingCommitteeRoles {
+  readonly sourcing: readonly string[];
+  readonly technical: readonly string[];
+  readonly executive: readonly string[];
+  readonly assistant?: readonly string[];
+}
+
+export interface MarketRule {
+  readonly id: string;
+  readonly countryCode: string;
+  readonly tier: 0 | 1;
+  readonly englishName: string;
+  readonly localName: string;
+  readonly aliases?: readonly string[];
+  readonly region: MarketRegion;
+  readonly languages: readonly string[];
+  readonly ccTlds: readonly string[];
+  readonly callingCode?: string;
+  readonly legalSuffixes: readonly string[];
+  readonly legalPagePaths: readonly string[];
+  readonly vatTaxIdRegexes: readonly string[];
+  readonly d3OutreachPosture: MarketD3OutreachPosture;
+  readonly buyingCommitteeRoles: MarketBuyingCommitteeRoles;
+  readonly domainLookupHint?: string;
+  readonly domainExcludeHosts?: readonly string[];
+  readonly domainGenericTokens?: readonly string[];
+}
+
+export type PackRule =
+  | ComplianceRule
+  | DataSourceRule
+  | GrowthMotionRule
+  | IndustryRule
+  | MarketRule;
 
 export interface PackManifest {
   readonly packKey: string;
@@ -126,6 +188,7 @@ const SCHEMA_VALIDATORS: Readonly<Record<PackType, ValidateFunction>> = {
   data_source: ajv.compile(dataSourceSchema as object),
   growth_motion: ajv.compile(growthMotionSchema as object),
   industry: ajv.compile(industrySchema as object),
+  market: ajv.compile(marketSchema as object),
 };
 
 const PACK_KEY_PATTERN = /^[a-z0-9][a-z0-9_]*(?:\.[a-z0-9][a-z0-9_]*)+$/u;
@@ -188,6 +251,7 @@ export function validatePackManifest(
       error("PACK_RULE_ID_DUPLICATE", `duplicate rule id: ${rule.id}`);
     }
     ruleIds.add(rule.id);
+    validateRuleSemantics(packType, rule, error);
   }
 
   for (const source of manifest.sources) {
@@ -205,6 +269,21 @@ export function validatePackManifest(
   }
 
   return issues;
+}
+
+function validateRuleSemantics(
+  packType: PackType,
+  rule: PackRule,
+  error: (code: string, message: string) => void,
+): void {
+  if (packType !== "market") return;
+  for (const pattern of (rule as MarketRule).vatTaxIdRegexes) {
+    try {
+      new RegExp(pattern, "u");
+    } catch {
+      error("PACK_MARKET_REGEX_INVALID", `invalid vatTaxIdRegex in rule ${rule.id}: ${pattern}`);
+    }
+  }
 }
 
 /** 版本的规范化摘要（不含内容正文；内容摘要见 loader 的 contentDigest）。 */

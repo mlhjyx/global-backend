@@ -19,25 +19,24 @@ import {
   normalizeCompanyDomain,
   type SharedFactsStreamingHook,
 } from './shared-facts-hook';
+import {
+  resolveDomainResolutionHints,
+  type DomainResolutionHints,
+} from '../pack-runtime-bridge';
 
-/** Social platforms, registries, directories, marketplaces, and news sites that are not a company's own website. */
-const EXCLUDED_OFFICIAL_HOST_SUFFIXES = [
+/**
+ * 通用非企业官网平台黑名单（仅保留全球通用社媒/百科/搜索引擎/综合电商）；
+ * 各国工商目录与垂直行业名录/媒体站一律由 PackResolver（Market Pack + Industry Pack）动态注入。
+ */
+const UNIVERSAL_EXCLUDED_HOST_SUFFIXES = [
   'linkedin.com', 'facebook.com', 'instagram.com', 'x.com', 'twitter.com',
   'youtube.com', 'tiktok.com', 'xing.com', 'pinterest.com', 'reddit.com',
   'wikipedia.org', 'wikidata.org', 'wikimedia.org', 'bloomberg.com', 'reuters.com',
-  'crunchbase.com', 'pitchbook.com', 'dnb.com', 'zoominfo.com', 'apollo.io',
-  'rocketreach.co', 'signalhire.com', 'lusha.com', 'glassdoor.com', 'indeed.com',
-  'opencorporates.com', 'companieshouse.gov.uk', 'service.gov.uk', 'gov.uk',
-  'northdata.com', 'northdata.de', 'companycheck.co.uk', 'endole.co.uk',
-  'pomanda.com', 'bizdb.co.uk', 'kompass.com', 'europages.com', 'europages.co.uk',
-  'europages.de', 'wlw.de', 'gelbeseiten.de', '11880.com', 'firmenwissen.de',
-  'unternehmensregister.de', 'handelsregister.de', 'creditreform.de', 'implisense.com',
-  'pappers.fr', 'societe.com', 'verif.com', 'infogreffe.fr', 'registroimprese.it',
-  'ufficiocamerale.it', 'kvk.nl', 'drimble.nl', 'oozo.nl', 'yelp.com', 'trustpilot.com',
+  'zoominfo.com', 'apollo.io', 'rocketreach.co', 'signalhire.com', 'lusha.com',
+  'glassdoor.com', 'indeed.com', 'opencorporates.com', 'yelp.com', 'trustpilot.com',
   'amazon.com', 'alibaba.com', '1688.com', 'made-in-china.com', 'globalsources.com',
   'tradekey.com', 'ec21.com', 'google.com', 'bing.com', 'yahoo.com', 'baidu.com',
-  'qcc.com', 'qichacha.com', 'tianyancha.com', 'enfsolar.com', 'intersolar.de',
-  'solarquotes.com.au', 'pv-magazine.com', 'pv-tech.org', 'sec.gov', 'europa.eu',
+  'qcc.com', 'qichacha.com', 'tianyancha.com', 'europa.eu',
 ] as const;
 
 const UTILITY_SUBDOMAIN_PREFIXES = new Set([
@@ -47,80 +46,30 @@ const UTILITY_SUBDOMAIN_PREFIXES = new Set([
   'console', 'admin', 'account', 'accounts', 'client', 'clients', 'partner', 'partners',
 ]);
 
-const ALLOWED_SLD_SUFFIX_WORDS = [
-  'technologies', 'technology', 'solutions', 'services', 'service', 'systems', 'system',
-  'distribution', 'distribuidora', 'engineering', 'industries', 'industrial', 'international',
-  'photovoltaik', 'photovoltaic', 'renewables', 'renewable', 'deutschland', 'netherlands',
-  'electrical', 'electric', 'holdings', 'holding', 'partners', 'ventures', 'energies',
-  'storage', 'battery', 'germany', 'nederland', 'trading', 'capital', 'europe', 'europa',
-  'energy', 'energie', 'global', 'direct', 'online', 'solar', 'power', 'group', 'clean',
-  'green', 'renew', 'infra', 'works', 'smart', 'world', 'grid', 'tech', 'bess', 'wind',
-  'labs', 'plus', 'corp', 'inc', 'ltd', 'eco', 'pro', 'net', 'web', 'hq', 'pv',
-] as const;
-
-const LEGAL_SUFFIX_TOKENS = new Set([
-  'gmbh', 'mbh', 'ag', 'kg', 'ohg', 'ug', 'gbr', 'ev', 'ltd', 'limited', 'plc', 'llp',
-  'inc', 'incorporated', 'llc', 'corp', 'corporation', 'co', 'company', 'bv', 'nv',
-  'sa', 'sas', 'sarl', 'srl', 'spa', 'sl', 'slu', 'aps', 'as', 'ab', 'oy', 'pty',
-  'lda', 'kft', 'zrt', 'sro', 'sp', 'zoo', 'spzoo', 'bhd', 'sdn', 'pte', 'kk', 'se',
-]);
-
-const GENERIC_COMPANY_TOKENS = new Set([
-  'the', 'and', 'for', 'von', 'der', 'die', 'das', 'und', 'de', 'del', 'la', 'le', 'les',
-  'group', 'holding', 'holdings', 'international', 'europe', 'europa', 'global',
-  'deutschland', 'germany', 'uk', 'france', 'italia', 'italy', 'nederland', 'netherlands',
-  'brasil', 'brazil', 'australia', 'canada', 'malaysia', 'turkey', 'turkiye',
-  'energy', 'energie', 'solar', 'photovoltaik', 'photovoltaic', 'power', 'tech',
-  'technologies', 'technology', 'solutions', 'systems', 'trading', 'services', 'service',
-  'engineering', 'industries', 'industrial', 'electric', 'electrical', 'distribution',
-]);
-
-const COUNTRY_CCTLD_MAP: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  DE: ['.de'],
-  AT: ['.at'],
-  CH: ['.ch'],
-  GB: ['.co.uk', '.uk'],
-  UK: ['.co.uk', '.uk'],
-  NL: ['.nl'],
-  FR: ['.fr'],
-  IT: ['.it'],
-  ES: ['.es'],
-  BR: ['.com.br', '.br'],
-  AU: ['.com.au', '.au'],
-  CA: ['.ca'],
-  MY: ['.com.my', '.my'],
-  TR: ['.com.tr', '.tr'],
-  BE: ['.be'],
-  PL: ['.pl'],
-  PT: ['.pt'],
-  JP: ['.co.jp', '.jp'],
-});
-
-const COUNTRY_NAME_HINTS: Readonly<Record<string, string>> = Object.freeze({
-  DE: 'Germany',
-  GB: 'UK',
-  NL: 'Netherlands',
-  BR: 'Brazil',
-  AU: 'Australia',
-  CA: 'Canada',
-  MY: 'Malaysia',
-  TR: 'Turkey',
-  FR: 'France',
-  IT: 'Italy',
-  ES: 'Spain',
-  AT: 'Austria',
-  CH: 'Switzerland',
-});
-
 const CJK_RE = /[\u3400-\u9fff]/u;
+const HANGUL_RE = /[\uac00-\ud7af]/u;
+const KANA_RE = /[\u3040-\u30ff]/u;
 const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/u;
-const HOMEPAGE_PATH_RE = /^\/(?:(?:en|de|fr|it|es|nl|pt|tr|zh|ja)(?:-[a-z]{2})?\/?)?$/iu;
+const HOMEPAGE_PATH_RE =
+  /^\/(?:(?:en|de|fr|it|es|nl|pt|tr|zh|ja|ko|pl|cs|sv|da|no|ar|vi|th|ms)(?:-[a-z]{2})?\/?)?$/iu;
 
 export type MissingDomainResolutionSource = 'existing' | 'attributes' | 'searxng' | 'conflict' | 'none';
 
 export interface SearchResultCandidate {
   readonly url: string;
   readonly title?: string;
+}
+
+export interface DomainResolverPackContext {
+  readonly country?: string | null;
+  readonly industries?: readonly string[];
+}
+
+function resolvePackHints(context?: DomainResolverPackContext): DomainResolutionHints {
+  return resolveDomainResolutionHints({
+    country: context?.country,
+    industries: context?.industries,
+  });
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -135,23 +84,31 @@ function shouldRethrowBrokerError(error: unknown): boolean {
   );
 }
 
-export function isExcludedOfficialHost(host: string): boolean {
+export function isExcludedOfficialHost(
+  host: string,
+  context?: DomainResolverPackContext,
+): boolean {
   const lower = host.trim().toLowerCase().replace(/^www\./u, '');
   if (!lower || IPV4_RE.test(lower) || !lower.includes('.')) return true;
   if (lower.endsWith('.gov') || lower.includes('.gov.')) return true;
   const labels = lower.split('.');
   if (labels.length >= 3 && UTILITY_SUBDOMAIN_PREFIXES.has(labels[0] ?? '')) return true;
-  return EXCLUDED_OFFICIAL_HOST_SUFFIXES.some(
-    (suffix) => lower === suffix || lower.endsWith(`.${suffix}`),
-  );
+  if (UNIVERSAL_EXCLUDED_HOST_SUFFIXES.some((suffix) => lower === suffix || lower.endsWith(`.${suffix}`))) {
+    return true;
+  }
+  const hints = resolvePackHints(context);
+  return hints.excludedDirectoryHosts.some((suffix) => lower === suffix || lower.endsWith(`.${suffix}`));
 }
 
-function parseCandidateUrl(rawUrl: string): { host: string; pathname: string } | null {
+function parseCandidateUrl(
+  rawUrl: string,
+  context?: DomainResolverPackContext,
+): { host: string; pathname: string } | null {
   try {
     const parsed = new URL(rawUrl.trim());
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     const host = normalizeCompanyDomain(parsed.hostname);
-    if (!host || isExcludedOfficialHost(host)) return null;
+    if (!host || isExcludedOfficialHost(host, context)) return null;
     return { host, pathname: parsed.pathname || '/' };
   } catch {
     return null;
@@ -169,16 +126,19 @@ function tokenizeNormalized(value: string): string[] {
     .filter((token) => token.length > 0);
 }
 
-function extractCompanyTokens(companyName: string): {
+function extractCompanyTokens(
+  companyName: string,
+  hints: DomainResolutionHints,
+): {
   coreTokens: string[];
   distinctiveTokens: string[];
   joinedCore: string;
   joinedDistinctive: string;
 } {
   const all = tokenizeNormalized(companyName);
-  const withoutLegal = all.filter((token) => !LEGAL_SUFFIX_TOKENS.has(token));
+  const withoutLegal = all.filter((token) => !hints.legalSuffixTokens.has(token));
   const coreTokens = withoutLegal.length > 0 ? withoutLegal : all;
-  const distinctiveTokens = coreTokens.filter((token) => !GENERIC_COMPANY_TOKENS.has(token));
+  const distinctiveTokens = coreTokens.filter((token) => !hints.genericCompanyTokens.has(token));
   return {
     coreTokens,
     distinctiveTokens,
@@ -192,56 +152,70 @@ function domainLabelWithoutHyphens(host: string): string {
   return firstLabel.toLowerCase().replace(/[^a-z0-9]/gu, '');
 }
 
-function matchesCountryCcTld(host: string, country?: string | null): boolean {
-  if (!country) return false;
-  const suffixes = COUNTRY_CCTLD_MAP[country.trim().toUpperCase()];
-  if (!suffixes) return false;
-  return suffixes.some((suffix) => host.endsWith(suffix));
+function matchesCountryCcTld(host: string, hints: DomainResolutionHints): boolean {
+  if (hints.ccTlds.length === 0) return false;
+  return hints.ccTlds.some((suffix) => host.endsWith(suffix));
 }
 
-function isComposedOfKnownSuffixWords(remainder: string): boolean {
+function isComposedOfKnownSuffixWords(remainder: string, sldSuffixWords: readonly string[]): boolean {
   if (!remainder) return true;
   let rest = remainder;
   let guard = 0;
   while (rest.length > 0 && guard < 8) {
     guard += 1;
-    const match = ALLOWED_SLD_SUFFIX_WORDS.find((word) => rest.startsWith(word));
+    const match = sldSuffixWords.find((word) => rest.startsWith(word));
     if (!match) return false;
     rest = rest.slice(match.length);
   }
   return rest.length === 0;
 }
 
-function tokenMatchesSldCleanly(sld: string, token: string): boolean {
+function tokenMatchesSldCleanly(
+  sld: string,
+  token: string,
+  sldSuffixWords: readonly string[],
+): boolean {
   const idx = sld.indexOf(token);
   if (idx === -1) return false;
   if (sld === token) return true;
   const prefix = sld.slice(0, idx);
   const suffix = sld.slice(idx + token.length);
-  // Very long compound names (>=10 chars like "solarparken") are rarely accidental substrings;
-  // shorter tokens must sit alongside recognized corporate/industry words so "field" never
-  // matches "fieldwire" and "dispatch" never matches "dispatchit".
+  // Very long compound names (>=10 chars) are rarely accidental substrings;
+  // shorter tokens must sit alongside recognized corporate/industry words from active packs
+  // so "field" never matches "fieldwire" and "dispatch" never matches "dispatchit".
   if (token.length >= 10) return true;
-  return isComposedOfKnownSuffixWords(prefix) && isComposedOfKnownSuffixWords(suffix);
+  return (
+    isComposedOfKnownSuffixWords(prefix, sldSuffixWords) &&
+    isComposedOfKnownSuffixWords(suffix, sldSuffixWords)
+  );
 }
 
 function scoreHostAgainstTokens(
   sld: string,
   tokens: ReturnType<typeof extractCompanyTokens>,
+  sldSuffixWords: readonly string[],
 ): { score: number; matched: boolean } {
   if (!sld || sld.length < 3) return { score: 0, matched: false };
   const exactTargets = [tokens.joinedCore, tokens.joinedDistinctive].filter((t) => t.length >= 4);
   if (exactTargets.some((target) => sld === target)) {
     return { score: 11, matched: true };
   }
-  if (exactTargets.some((target) => tokenMatchesSldCleanly(sld, target) || (target.length >= 8 && target.includes(sld) && sld.length >= 6))) {
+  if (
+    exactTargets.some(
+      (target) =>
+        tokenMatchesSldCleanly(sld, target, sldSuffixWords) ||
+        (target.length >= 8 && target.includes(sld) && sld.length >= 6),
+    )
+  ) {
     return { score: 10, matched: true };
   }
   const strongDistinctive = tokens.distinctiveTokens.filter((t) => t.length >= 4);
-  if (strongDistinctive.some((t) => tokenMatchesSldCleanly(sld, t))) {
+  if (strongDistinctive.some((t) => tokenMatchesSldCleanly(sld, t, sldSuffixWords))) {
     return { score: 9, matched: true };
   }
-  const matchingCore = tokens.coreTokens.filter((t) => t.length >= 4 && tokenMatchesSldCleanly(sld, t));
+  const matchingCore = tokens.coreTokens.filter(
+    (t) => t.length >= 4 && tokenMatchesSldCleanly(sld, t, sldSuffixWords),
+  );
   if (matchingCore.length >= 2) {
     return { score: 9, matched: true };
   }
@@ -275,7 +249,10 @@ function scoreTitleAgainstTokens(
   return { score: 0, fullCoreMatch: false };
 }
 
-export function extractDomainFromAttributes(attributes: unknown): string | null {
+export function extractDomainFromAttributes(
+  attributes: unknown,
+  context?: DomainResolverPackContext,
+): string | null {
   if (!isPlainRecord(attributes)) return null;
   const rawNested = isPlainRecord(attributes.raw) ? attributes.raw : null;
   const candidates: unknown[] = [
@@ -293,7 +270,7 @@ export function extractDomainFromAttributes(attributes: unknown): string | null 
   for (const value of candidates) {
     if (typeof value !== 'string') continue;
     const normalized = normalizeCompanyDomain(value);
-    if (normalized && !isExcludedOfficialHost(normalized)) {
+    if (normalized && !isExcludedOfficialHost(normalized, context)) {
       return normalized;
     }
   }
@@ -303,9 +280,16 @@ export function extractDomainFromAttributes(attributes: unknown): string | null 
 export function buildDomainLookupQuery(companyName: string, country?: string | null): string {
   const cleanName = companyName.replace(/["<>]/gu, ' ').replace(/\s+/gu, ' ').trim();
   if (!cleanName) return '';
+  const upperCountry = (country ?? '').trim().toUpperCase();
+  if (HANGUL_RE.test(cleanName)) return `${cleanName} 공식 홈페이지`;
+  if (KANA_RE.test(cleanName) || (upperCountry === 'JP' && CJK_RE.test(cleanName))) {
+    return `${cleanName} 公式サイト`;
+  }
   if (CJK_RE.test(cleanName)) return `${cleanName} 官网`;
-  const hint = country ? COUNTRY_NAME_HINTS[country.trim().toUpperCase()] : undefined;
-  return hint ? `"${cleanName}" ${hint} official website` : `"${cleanName}" official website`;
+  const hints = resolvePackHints({ country });
+  return hints.countryLookupHint
+    ? `"${cleanName}" ${hints.countryLookupHint} official website`
+    : `"${cleanName}" official website`;
 }
 
 function rankBonusForIndex(index: number): number {
@@ -322,15 +306,21 @@ export function pickOfficialDomainFromSearchResults(
   results: readonly SearchResultCandidate[],
   companyName: string,
   country?: string | null,
+  context?: DomainResolverPackContext,
 ): string | null {
-  const tokens = extractCompanyTokens(companyName);
+  const mergedContext: DomainResolverPackContext = {
+    country: country ?? context?.country,
+    industries: context?.industries,
+  };
+  const hints = resolvePackHints(mergedContext);
+  const tokens = extractCompanyTokens(companyName, hints);
   if (tokens.coreTokens.length === 0) return null;
 
   const hostOccurrences = new Map<string, number>();
   const parsedRows: Array<{ index: number; host: string; pathname: string; title: string }> = [];
   for (let i = 0; i < results.length; i += 1) {
     const item = results[i]!;
-    const parsed = parseCandidateUrl(item.url);
+    const parsed = parseCandidateUrl(item.url, mergedContext);
     if (!parsed) continue;
     hostOccurrences.set(parsed.host, (hostOccurrences.get(parsed.host) ?? 0) + 1);
     parsedRows.push({ index: i, host: parsed.host, pathname: parsed.pathname, title: item.title ?? '' });
@@ -339,7 +329,7 @@ export function pickOfficialDomainFromSearchResults(
   const bestByHost = new Map<string, number>();
   for (const row of parsedRows) {
     const sld = domainLabelWithoutHyphens(row.host);
-    const hostMatch = scoreHostAgainstTokens(sld, tokens);
+    const hostMatch = scoreHostAgainstTokens(sld, tokens, hints.sldSuffixWords);
     const titleMatch = scoreTitleAgainstTokens(row.title, tokens);
     const isHomepage = HOMEPAGE_PATH_RE.test(row.pathname);
     if (!hostMatch.matched && !(titleMatch.fullCoreMatch && isHomepage)) continue;
@@ -351,7 +341,7 @@ export function pickOfficialDomainFromSearchResults(
       rankBonusForIndex(row.index) +
       freqBonus +
       (isHomepage ? 2 : 0) +
-      (matchesCountryCcTld(row.host, country) ? 2 : 0);
+      (matchesCountryCcTld(row.host, hints) ? 2 : 0);
     if (score < 10) continue;
     const prev = bestByHost.get(row.host) ?? 0;
     if (score > prev) bestByHost.set(row.host, score);
@@ -406,12 +396,17 @@ export async function resolveMissingCompanyDomain(input: {
     country: string | null;
     attributes: unknown;
   };
+  industries?: readonly string[];
   authorizeExternalAction?: () => Promise<boolean>;
 }): Promise<{ domain: string | null; source: MissingDomainResolutionSource }> {
+  const packContext: DomainResolverPackContext = {
+    country: input.company.country,
+    industries: input.industries,
+  };
   const existing = normalizeCompanyDomain(input.company.domain);
   if (existing) return { domain: existing, source: 'existing' };
 
-  const fromAttrs = extractDomainFromAttributes(input.company.attributes);
+  const fromAttrs = extractDomainFromAttributes(input.company.attributes, packContext);
   if (fromAttrs) {
     const outcome = await persistResolvedDomainSafely(
       input.prisma,
@@ -457,6 +452,7 @@ export async function resolveMissingCompanyDomain(input: {
     results,
     input.company.name,
     input.company.country,
+    packContext,
   );
   if (!picked) return { domain: null, source: 'none' };
 
@@ -485,6 +481,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     attributes: unknown;
   };
   isImportedBuyer: boolean;
+  industries?: readonly string[];
   deferSharedFactsWriteback?: boolean;
   urlContentCache?: HttpFirstCachePort;
   singleflight?: CrawlSingleflight;
@@ -510,6 +507,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     companyId: input.companyId,
     runAccountKey: input.runAccountKey,
     company: input.company,
+    industries: input.industries,
     authorizeExternalAction,
   });
   const effectiveDomain = resolved.domain;

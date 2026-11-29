@@ -1,0 +1,181 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "market.schema.json",
+  "title": "Market pack v1",
+  "allOf": [
+    {
+      "$ref": "common.schema.json"
+    },
+    {
+      "type": "object",
+      "properties": {
+        "packType": {
+          "const": "market"
+        },
+        "priorityClass": {
+          "enum": [
+            "market"
+          ]
+        },
+        "rules": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "countryCode",
+              "tier",
+              "englishName",
+              "localName",
+              "region",
+              "languages",
+              "ccTlds",
+              "legalSuffixes",
+              "legalPagePaths",
+              "vatTaxIdRegexes",
+              "d3OutreachPosture",
+              "buyingCommitteeRoles"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "countryCode": {
+                "type": "string",
+                "pattern": "^[A-Z]{2}$"
+              },
+              "tier": {
+                "type": "integer",
+                "enum": [0, 1]
+              },
+              "englishName": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "localName": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "aliases": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1, "maxLength": 120 },
+                "uniqueItems": true
+              },
+              "region": {
+                "type": "string",
+                "enum": ["EU", "EUROPE_NON_EU", "NORTH_AMERICA", "LATAM", "APAC", "MEA"]
+              },
+              "languages": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "pattern": "^[a-z]{2,3}$" },
+                "uniqueItems": true
+              },
+              "ccTlds": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "pattern": "^\\.[a-z0-9.-]+$" },
+                "uniqueItems": true
+              },
+              "callingCode": {
+                "type": "string",
+                "pattern": "^\\+[0-9]{1,4}$"
+              },
+              "legalSuffixes": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1, "maxLength": 80 },
+                "uniqueItems": true
+              },
+              "legalPagePaths": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "pattern": "^/", "maxLength": 120 },
+                "uniqueItems": true
+              },
+              "vatTaxIdRegexes": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1, "maxLength": 200 },
+                "uniqueItems": true
+              },
+              "d3OutreachPosture": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "emailPolicy",
+                  "requiresArticle14Notice",
+                  "requiresLiaRecord",
+                  "manualOutboundWhatsappAllowed",
+                  "complianceTag"
+                ],
+                "properties": {
+                  "emailPolicy": {
+                    "type": "string",
+                    "enum": ["ALLOWED_WITH_FOOTER", "LEGITIMATE_INTEREST_STRICT", "CONSENT_REQUIRED"]
+                  },
+                  "strictPersonalEmailConsent": { "type": "boolean" },
+                  "requiresArticle14Notice": { "type": "boolean" },
+                  "requiresLiaRecord": { "type": "boolean" },
+                  "requiresCorporateSubscriberCheck": { "type": "boolean" },
+                  "manualOutboundWhatsappAllowed": { "type": "boolean" },
+                  "complianceTag": { "type": "string", "minLength": 1, "maxLength": 120 }
+                }
+              },
+              "buyingCommitteeRoles": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["sourcing", "technical", "executive"],
+                "properties": {
+                  "sourcing": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "minLength": 1, "maxLength": 120 }
+                  },
+                  "technical": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "minLength": 1, "maxLength": 120 }
+                  },
+                  "executive": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "minLength": 1, "maxLength": 120 }
+                  },
+                  "assistant": {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1, "maxLength": 120 }
+                  }
+                }
+              },
+              "domainLookupHint": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "domainExcludeHosts": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1, "maxLength": 120 },
+                "uniqueItems": true
+              },
+              "domainGenericTokens": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1, "maxLength": 80 },
+                "uniqueItems": true
+              }
+            }
+          }
+        }
+      },
+      "required": [
+        "packType",
+        "priorityClass",
+        "rules"
+      ]
+    }
+  ]
+}

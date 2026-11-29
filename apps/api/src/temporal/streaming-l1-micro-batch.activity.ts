@@ -19,6 +19,7 @@ import {
   emitObjectiveProfileToSharedFacts,
   resolveL1ExtractionWithSharedFacts,
 } from '../discovery/streaming/domain-resolver';
+import { extractIndustriesFromIcpAttributes } from '../discovery/pack-runtime-bridge';
 import type { FitIcpCache } from '../discovery/streaming/fit-icp-cache';
 import {
   runMicroBatchStreamingFit,
@@ -294,6 +295,7 @@ async function extractSingleCompanyForMicroBatch(params: {
   readonly runAccountKey: string;
   readonly company: PreparedCompanyForFit['company'];
   readonly isImportedBuyer: boolean;
+  readonly icpIndustries?: readonly string[];
   readonly timeoutMs: number;
   readonly fetchGate: ConcurrencyGate;
   readonly onWritebackReady: (task: SharedFactsObjectiveWritebackTask) => void;
@@ -335,6 +337,7 @@ async function extractSingleCompanyForMicroBatch(params: {
           runAccountKey,
           company,
           isImportedBuyer,
+          industries: params.icpIndustries,
           deferSharedFactsWriteback: true,
           ...(deps.urlContentCache ? { urlContentCache: deps.urlContentCache } : {}),
           ...(deps.singleflight ? { singleflight: deps.singleflight } : {}),
@@ -498,6 +501,8 @@ export async function processStreamingL1MicroBatchHelper(
   const pendingWritebacks: Promise<void>[] = [];
   let failedCount = 0;
 
+  const icpIndustries = extractIndustriesFromIcpAttributes(loaded.icp.companyAttributes);
+
   // Phase 1: Bounded-concurrency website extraction (with Redis Singleflight dedup) + merged 1-call objective extraction.
   const settledExtract = await Promise.allSettled(
     loaded.allowedEntries.map(({ company, isImportedBuyer }) =>
@@ -508,6 +513,7 @@ export async function processStreamingL1MicroBatchHelper(
         runAccountKey: args.runAccountKey,
         company,
         isImportedBuyer,
+        icpIndustries,
         timeoutMs,
         fetchGate,
         onWritebackReady: (task) => {

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { PrismaService } from '../../prisma/prisma.service';
 import type { ExecutionBroker } from '../../tools/tool-contract';
@@ -232,5 +234,91 @@ describe('resolveMissingCompanyDomain', () => {
       },
     });
     expect(res).toEqual({ domain: null, source: 'conflict' });
+  });
+});
+
+describe('F8 de-hardcoded domain-resolver via PackResolver (non-solar + non-13-country)', () => {
+  it('contains zero hardcoded solar/PV keywords or directories in domain-resolver.ts source', () => {
+    const source = readFileSync(join(import.meta.dirname, 'domain-resolver.ts'), 'utf8').toLowerCase();
+    for (const forbidden of ['photovoltaik', 'enfsolar', 'intersolar', 'pv-magazine', 'solarquotes', "'bess'"]) {
+      expect(source, `hardcoded term leaked: ${forbidden}`).not.toContain(forbidden);
+    }
+  });
+
+  it('resolves non-13-country queries & domains across CZ, AE, MX, KR, and Tier 0 KE', () => {
+    expect(buildDomainLookupQuery('Brno Stroje s.r.o.', 'CZ')).toBe(
+      '"Brno Stroje s.r.o." Czechia official website',
+    );
+    expect(buildDomainLookupQuery('Gulf Packaging FZCO', 'AE')).toBe(
+      '"Gulf Packaging FZCO" UAE official website',
+    );
+    expect(buildDomainLookupQuery('Envases del Norte S.A. de C.V.', 'MX')).toBe(
+      '"Envases del Norte S.A. de C.V." Mexico official website',
+    );
+    expect(buildDomainLookupQuery('Hanbit MedTech Co., Ltd.', 'KR')).toBe(
+      '"Hanbit MedTech Co., Ltd." South Korea official website',
+    );
+    expect(buildDomainLookupQuery('한빛메드텍 주식회사', 'KR')).toBe('한빛메드텍 주식회사 공식 홈페이지');
+    expect(buildDomainLookupQuery('Savanna AgriPack Ltd', 'KE')).toBe(
+      '"Savanna AgriPack Ltd" Kenya official website',
+    );
+  });
+
+  it('applies active non-solar industry packs (packaging, machinery, medical) and market registries dynamically', () => {
+    // Packaging equipment in AE/MX
+    expect(
+      isExcludedOfficialHost('www.packworld.com', { country: 'AE', industries: ['packaging_equipment'] }),
+    ).toBe(true);
+    expect(
+      isExcludedOfficialHost('www.yellowpages-uae.com', { country: 'AE', industries: ['packaging_equipment'] }),
+    ).toBe(true);
+    expect(
+      pickOfficialDomainFromSearchResults(
+        [
+          { url: 'https://www.packworld.com/suppliers/gulf-pack', title: 'Gulf Pack FZCO - Packworld' },
+          { url: 'https://www.yellowpages-uae.com/gulf-pack', title: 'Gulf Pack FZCO Dubai' },
+          { url: 'https://www.gulfpackaging.ae/', title: 'Gulf Pack FZCO - Industrial Packaging Systems' },
+        ],
+        'Gulf Pack FZCO',
+        'AE',
+        { industries: ['packaging_equipment'] },
+      ),
+    ).toBe('gulfpackaging.ae');
+
+    // Industrial machinery in CZ
+    expect(
+      pickOfficialDomainFromSearchResults(
+        [
+          { url: 'https://www.ares.gov.cz/brnostroje', title: 'Brno Stroje s.r.o. - ARES' },
+          { url: 'https://www.directindustry.com/prod/brno-stroje', title: 'Brno Stroje s.r.o.' },
+          { url: 'https://www.brnostroje.cz/', title: 'Brno Stroje s.r.o. - CNC Machinery' },
+        ],
+        'Brno Stroje s.r.o.',
+        'CZ',
+        { industries: ['industrial_machinery'] },
+      ),
+    ).toBe('brnostroje.cz');
+
+    // Medical devices in KR
+    expect(
+      pickOfficialDomainFromSearchResults(
+        [
+          { url: 'https://www.medicalexpo.com/prod/hanbit-medtech', title: 'Hanbit MedTech' },
+          { url: 'https://www.bizno.net/article/hanbit', title: 'Hanbit MedTech Co., Ltd.' },
+          { url: 'https://www.hanbitmedtech.co.kr/', title: 'Hanbit MedTech Co., Ltd. - Diagnostic Devices' },
+        ],
+        'Hanbit MedTech Co., Ltd.',
+        'KR',
+        { industries: ['medical_devices'] },
+      ),
+    ).toBe('hanbitmedtech.co.kr');
+
+    // Solar pack stays 100% backward compatible when explicitly active
+    expect(
+      isExcludedOfficialHost('www.enfsolar.com', { country: 'DE', industries: ['solar_pv'] }),
+    ).toBe(true);
+    expect(
+      isExcludedOfficialHost('www.intersolar.de', { country: 'DE', industries: ['solar_pv'] }),
+    ).toBe(true);
   });
 });

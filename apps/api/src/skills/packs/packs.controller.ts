@@ -9,6 +9,7 @@ import {
   Patch,
   Post,
   Put,
+  Query,
   UseGuards,
 } from "@nestjs/common";
 import { ApiBearerAuth, ApiOperation, ApiTags } from "@nestjs/swagger";
@@ -39,6 +40,82 @@ export class PacksController {
   @ApiEnvelope({ type: "array", items: { type: "object", additionalProperties: true } })
   async list(@Ctx() ctx: RequestContext) {
     return envelope(await this.studio.listPacks(ctx.workspaceId));
+  }
+
+  @Get("markets")
+  @RequireScopes("ops:read")
+  @ApiOperation({ summary: "全球声明式 Market Pack 目录（Tier 0 195 国基线 + Tier 1 Top 30 出口国）" })
+  @ApiEnvelope({ type: "array", items: { type: "object", additionalProperties: true } })
+  listMarkets(@Query("tier") tierRaw?: string, @Query("country") country?: string) {
+    let tier: 0 | 1 | undefined;
+    if (tierRaw !== undefined && tierRaw !== "") {
+      if (tierRaw !== "0" && tierRaw !== "1") {
+        throw new BadRequestException("tier must be 0 or 1");
+      }
+      tier = tierRaw === "1" ? 1 : 0;
+    }
+    return envelope(
+      this.studio.listMarketPacks({
+        ...(tier !== undefined ? { tier } : {}),
+        ...(country?.trim() ? { country: country.trim() } : {}),
+      }),
+    );
+  }
+
+  @Get("industries/synthesized")
+  @RequireScopes("ops:read")
+  @ApiOperation({ summary: "列出冷门行业自动合成与已转正行业包（DRAFT / VERIFIED）" })
+  @ApiEnvelope({ type: "array", items: { type: "object", additionalProperties: true } })
+  listSynthesizedIndustries(@Query("lifecycle") lifecycleRaw?: string) {
+    let lifecycle: "DRAFT" | "VERIFIED" | undefined;
+    if (lifecycleRaw !== undefined && lifecycleRaw !== "") {
+      if (lifecycleRaw !== "DRAFT" && lifecycleRaw !== "VERIFIED") {
+        throw new BadRequestException("lifecycle must be DRAFT or VERIFIED");
+      }
+      lifecycle = lifecycleRaw;
+    }
+    return envelope(this.studio.listSynthesizedIndustryPacks(lifecycle));
+  }
+
+  @Post("industries/synthesize")
+  @RequireScopes("ops:write")
+  @ApiOperation({ summary: "冷门行业 DRAFT 知识包自动合成（继承父行业 + 目标市场 + 零 PII 校验）" })
+  @ApiEnvelope({ type: "object", additionalProperties: true })
+  synthesizeIndustryDraft(@Ctx() ctx: RequestContext, @Body() body: Record<string, unknown>) {
+    const industryName = body["industryName"];
+    if (typeof industryName !== "string" || industryName.trim().length < 2) {
+      throw new BadRequestException("industryName must be a string of at least 2 characters");
+    }
+    return envelope(
+      this.studio.synthesizeColdIndustryDraft(ctx.userId, {
+        industryName: industryName.trim(),
+        ...(optionalString(body, "parentIndustry") ? { parentIndustry: optionalString(body, "parentIndustry") } : {}),
+        ...(optionalStringArray(body, "targetMarkets") ? { targetMarkets: optionalStringArray(body, "targetMarkets") } : {}),
+        ...(optionalStringArray(body, "motions") ? { motions: optionalStringArray(body, "motions") } : {}),
+        ...(optionalStringArray(body, "sellerOfferings") ? { sellerOfferings: optionalStringArray(body, "sellerOfferings") } : {}),
+        ...(optionalStringArray(body, "buyerRoles") ? { buyerRoles: optionalStringArray(body, "buyerRoles") } : {}),
+        ...(optionalStringArray(body, "terminology") ? { terminology: optionalStringArray(body, "terminology") } : {}),
+        ...(optionalStringArray(body, "peerExclusionHints")
+          ? { peerExclusionHints: optionalStringArray(body, "peerExclusionHints") }
+          : {}),
+        ...(optionalStringArray(body, "certifications")
+          ? { certifications: optionalStringArray(body, "certifications") }
+          : {}),
+      }),
+    );
+  }
+
+  @Post("industries/:packKey/promote")
+  @RequireScopes("ops:write")
+  @ApiOperation({ summary: "将冷门行业 DRAFT 包经确定性评测闸门转正为 VERIFIED" })
+  @ApiEnvelope({ type: "object", additionalProperties: true })
+  async promoteSynthesizedIndustry(
+    @Ctx() ctx: RequestContext,
+    @Param("packKey") packKey: string,
+    @Body() body: Record<string, unknown>,
+  ) {
+    const reason = optionalString(body ?? {}, "reason");
+    return envelope(await this.studio.promoteSynthesizedIndustryPack(ctx.userId, packKey, reason));
   }
 
   @Get(":packKey")
@@ -231,6 +308,15 @@ function optionalString(body: Record<string, unknown>, key: string): string | un
     throw new BadRequestException(`${key} must be a non-empty string`);
   }
   return value;
+}
+
+function optionalStringArray(body: Record<string, unknown>, key: string): readonly string[] | undefined {
+  const value = body[key];
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.some((item) => typeof item !== "string" || item.trim() === "")) {
+    throw new BadRequestException(`${key} must be an array of non-empty strings`);
+  }
+  return value as string[];
 }
 
 function readSelectors(body: Record<string, unknown>): {
