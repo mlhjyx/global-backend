@@ -215,7 +215,9 @@ test("CLAUDE.md remains a small compatibility pointer instead of a truth mirror"
 });
 
 const FULL_PRELOAD_LINK = /docs\/roadmap\/changelog\.md|docs\/evidence\/README\.md/u;
-const DOCS_LINK = /\]\(docs\/[^)]+\)/gu;
+const DOCS_LINK = /\]\((?:\.\/)?docs\/[^)]+\)/gu;
+// 同一分句（不跨「；」「。」）里把 current.md 与通读类说法连在一起，才算要求读整页。
+const WHOLE_READ = /current\.md[^；。\n]*(?:整份|通读|全文|完整阅读|读完)|(?:整份|通读|全文|完整阅读|读完)[^；。\n]*current\.md/u;
 
 function claudeRequiresFullPreload(text) {
   return FULL_PRELOAD_LINK.test(text) || (text.match(DOCS_LINK) ?? []).length > 2;
@@ -235,7 +237,10 @@ function agentsStartupRunsDoctor(text) {
 
 function agentsStartupReadsWholeStatus(text) {
   const section = agentsStartupSection(text);
-  return /docs\/status\/current\.md/u.test(section) && !/顶部速查/u.test(section);
+  return (
+    /docs\/status\/current\.md/u.test(section) &&
+    (!/顶部速查/u.test(section) || WHOLE_READ.test(section))
+  );
 }
 
 test("startup entrypoints do not bring back the full preload list or a mandatory doctor run", () => {
@@ -267,6 +272,18 @@ test("startup entrypoints do not bring back the full preload list or a mandatory
   assert.equal(
     agentsStartupReadsWholeStatus(
       "## 0. 最小工作循环\n开工读取 [`docs/status/current.md`](docs/status/current.md)；\n## 1. 权威顺序\n",
+    ),
+    true,
+  );
+  assert.equal(
+    claudeRequiresFullPreload(
+      "1. [边界](./docs/product-scope.md)\n2. [架构](./docs/architecture/current.md)\n3. [ADR](./docs/adr/registry.md)",
+    ),
+    true,
+  );
+  assert.equal(
+    agentsStartupReadsWholeStatus(
+      "## 0. 最小工作循环\n开工读 [`docs/status/current.md`](docs/status/current.md) 顶部速查，再通读全文；\n## 1. 权威顺序\n",
     ),
     true,
   );
