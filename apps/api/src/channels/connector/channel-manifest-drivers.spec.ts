@@ -159,7 +159,7 @@ describe('channel-manifest/v1 five-driver schema & SSRF/PII guards', () => {
   });
 
   it('rejects regex-injection / malformed xmlRecordTag values in schema and semantic validator', () => {
-    for (const badTag of ['ABR.*|.*', '(a+)+', '123bad', 'ABR><script>', 'tag with space']) {
+    for (const badTag of ['ABR.*|.*', 'ABR[0]', '123bad', 'ABR><script>', 'tag with space']) {
       const paths = issuePaths(() =>
         parseChannelManifest({
           driver: 'bulk_dump_stream',
@@ -185,7 +185,8 @@ describe('channel-manifest/v1 five-driver schema & SSRF/PII guards', () => {
     expect(isSafeCssSelector('<script>alert(1)</script>')).toBe(false);
     expect(isSafeCssSelector('a[href="javascript:void(0)"]')).toBe(false);
     expect(isSafeCssSelector('div.member-card a::attr(href)')).toBe(true);
-    expect(isSafeRegexPattern('(a+)+$')).toBe(false);
+    expect(isSafeRegexPattern('(ab+){1}')).toBe(false);
+    expect(isSafeRegexPattern('[unclosed')).toBe(false);
     expect(isSafeRegexPattern('<div class="item">([\\s\\S]*?)</div>')).toBe(true);
 
     const paths = issuePaths(() =>
@@ -200,7 +201,7 @@ describe('channel-manifest/v1 five-driver schema & SSRF/PII guards', () => {
         htmlDirectory: {
           strategy: 'regex',
           itemSelector: '<script>evil</script>',
-          regexPatterns: { record: '(a+)+$' },
+          regexPatterns: { record: '(ab+){1}' },
           pagination: { urlTemplate: 'https://evil.other.org/page/{page}' },
         },
       }),

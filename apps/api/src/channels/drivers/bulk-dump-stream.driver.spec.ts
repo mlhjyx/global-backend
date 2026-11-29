@@ -265,7 +265,7 @@ describe('BulkDumpStreamDriver', () => {
   it('fails closed on invalid xmlRecordTag and rejects corrupt/truncated gzip & zip streams without crashing', async () => {
     const badXmlManifest = csvManifest({
       format: 'xml',
-      xmlRecordTag: '(a+)+$',
+      xmlRecordTag: 'ABR><script>',
       scheme: 'au_abn',
       defaultCountry: 'AU',
       fields: { name: 'Name' },
@@ -279,7 +279,7 @@ describe('BulkDumpStreamDriver', () => {
 
     await expect(async () => {
       for await (const _rec of streamXmlTagRecords(Readable.from(['<ABR><Name>Test</Name></ABR>']), {
-        recordTag: '(a+)+$',
+        recordTag: 'ABR[0]',
       })) {
         // should reject before yielding
       }
