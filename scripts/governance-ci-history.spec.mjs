@@ -123,6 +123,23 @@ test("only registered setup/download failures can recover without ci-test-rerun-
   );
 });
 
+test("SaaS contract failures remain required history failures", () => {
+  for (const step of [
+    "Prepare SaaS consumer comparison and producer diff（每个 PR）",
+    "Read SaaS migration approval",
+    "oasdiff breaking（SaaS 消费面）",
+    "oasdiff breaking（SaaS 消费面已获批豁免）",
+    "Report and enforce SaaS consumer compatibility",
+    "Upload producer contract diff（每个 PR）",
+  ]) {
+    assert.equal(
+      failureTime(makeJob("contracts · drift · lint · breaking", step)),
+      Date.parse(TIME),
+      step,
+    );
+  }
+});
+
 test("every non-aggregator step in ci.yml is classified in SETUP_STEPS or REQUIRED_STEPS and unnamed run steps are rejected", async () => {
   for (const step of SETUP_STEPS) {
     assert.ok(!REQUIRED_STEPS.has(step), `step overlaps SETUP and REQUIRED: ${step}`);

@@ -191,7 +191,11 @@ fail-safe 全部执行；变更路径使用 NUL 分隔并禁用 rename folding�
 代理元数据目录时才为 `false`；`.github/`、`.gitleaks.toml`、`.gitleaksignore`、`scripts/`、任何代码或未登记路径一律为 `true`，
 diff 失败、定时与手动触发时 fail-closed 为 `true`。`build · typecheck · test` 的代码步骤
 与 `contracts` job 都以 `run_code != 'false'` 短路——默认运行，只有分类器显式判定纯文档
-才跳过。`contracts` 以 `needs` + 固定的 `${{ !cancelled() }}` 启动，并在任何 checkout 或仓库代码执行前验证 scope 成功与五个布尔输出；纯文档时执行「契约面未变化」证明步，同时在每次 `pull_request` / `push` 从不可变的事件 `base.sha`（`push` 为 `before`）读取基线 `packages/contracts/openapi/openapi.json`，基线提交不可达或基线契约文件缺失/损坏即失败，不再从移动分支拉取或静默跳过 `oasdiff breaking`。`oasdiff` 拆为未豁免（`fail-on: ERR`）与已贴 `breaking-change-approved` 豁免（不设 `fail-on`，保持 `exit 0` 豁免 `ERR` 同时对解析/加载错误维持 `exit >= 2` 失败）两个互斥步骤（`push: main` 通过 `commits/{sha}/pulls` 严格限定 `base.ref == "main"` 定位唯一合入 PR 并校验贴标时间不晚于 `merged_at`，查无合入 PR、API 失败或事后补标一律 fail-closed），无论是否豁免均照常运行完整契约比较，把批准者、源 PR、base/head SHA 与完整比较报告一并写入 job summary（跨仓消费端兼容核验与逐 PR 生产者差异报告待 SaaS PR 5a 产出实际调用面清单后由独立 PR 4c 交付）。
+才跳过。`contracts` 以 `needs` + 固定的 `${{ !cancelled() }}` 启动，并在任何 checkout 或仓库代码执行前验证 scope 成功与五个布尔输出；纯文档时执行「契约面未变化」证明步，同时在每次 `pull_request` / `push` 从不可变的事件 `base.sha`（`push` 为 `before`）读取基线 `packages/contracts/openapi/openapi.json`，基线提交不可达或基线契约文件缺失/损坏即失败，不再从移动分支拉取或静默跳过 `oasdiff breaking`。`oasdiff` 拆为未豁免（`fail-on: ERR`）与已贴 `breaking-change-approved` 豁免（不设 `fail-on`，保持 `exit 0` 豁免 `ERR` 同时对解析/加载错误维持 `exit >= 2` 失败）两个互斥步骤（`push: main` 通过 `commits/{sha}/pulls` 严格限定 `base.ref == "main"` 定位唯一合入 PR 并校验贴标时间不晚于 `merged_at`，查无合入 PR、API 失败或事后补标一律 fail-closed），无论是否豁免均照常运行完整契约比较，把批准者、源 PR、base/head SHA 与完整比较报告一并写入 job summary。
+
+每个 PR（含纯文档）仍执行 [SaaS 实际调用兼容性](../../packages/contracts/README.md#saas-实际调用兼容性)，
+用事件 base SHA、合并 ref 和固定 SaaS 清单生成 job summary 与 `producer-contract-diff` 制品。
+在 CI 的 `contracts · drift · lint · breaking` job 中下载制品，可核对字段前后值、消费位置及兼容性结论。
 `docs:verify` 与 tree-cleanliness 按 CI 工作流运行。Copy fixed-source 门禁已于 2026-11-26 [退役](../implementation-records/copy-fixed-source-impact-governance.md)。
 
 `build · typecheck · test` 与它依赖的 `renderer visual scope`、`OCI runtime image · smokes`、`renderer visual · qualified`、`temporal reader · Go race`、`contracts · drift · lint · breaking` 均已被 live ruleset 强制。所有耗时叶子保留 `${{ !cancelled() }}`，而最终汇聚 `build · typecheck · test` 不做 checkout/install，使用 `if: ${{ always() }}` 在秒级完成三项裁决：

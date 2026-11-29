@@ -106,6 +106,12 @@
       "version": "v0.1.17"
     },
     {
+      "workflow": ".github/workflows/ci.yml",
+      "action": "actions/upload-artifact",
+      "revision": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+      "version": "v7.0.2"
+    },
+    {
       "workflow": ".github/workflows/security.yml",
       "action": "actions/checkout",
       "revision": "3d3c42e5aac5ba805825da76410c181273ba90b1",

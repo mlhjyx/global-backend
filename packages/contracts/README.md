@@ -67,6 +67,27 @@ packages/contracts/
 - 🔴 **header 参数大小写陷阱**：HTTP header 名大小写不敏感，`oasdiff` 亦归一。若同一操作出现两个仅大小写不同的 header 参数（如 `@Headers('idempotency-key')` 推断的 `idempotency-key` + `@ApiHeader({ name: 'Idempotency-Key' })` 显式声明的 `Idempotency-Key`），`oasdiff` 会把契约**与其自身**误判为破坏性变更，令所有「未改契约」的 PR 无端翻红。修法：`@ApiHeader` 的 `name` 必须与 `@Headers('…')` 推断名**精确一致（含大小写）**，二者才合并成单参数。`apps/api/src/common/openapi-header-params.spec.ts` 单测守此不变式。
 - 本地重导出：`pnpm --filter @global/api build && node apps/api/dist/main.js --export-openapi`（无需 DB/Temporal，假 `DATABASE_URL` 即可）。
 
+### SaaS 实际调用兼容性
+
+每个 Backend PR 的 `contracts · drift · lint · breaking` 检查读取
+[已验证的 SaaS 消费 pin](consumers/gain-saas.json)。清单从公开 SaaS 仓的完整 commit 只读取得，按原始字节验证 SHA-256。
+取回失败、摘要不符、清单格式无效或 PR 基线不可用均阻断检查。
+
+代码 PR 使用 GitHub PR 合并 ref 上的 code-first 导出。纯文档 PR 校验事件 base SHA 与合并 ref 的已提交合同字节相等，再使用已提交的导出。
+每个清单调用必须在候选合同中具有相同 HTTP 方法与 OpenAPI 模板路径；固定版本的 `oasdiff` 比较筛选后的消费面。
+移除已使用的操作、改变必填请求字段或破坏响应兼容性默认阻断。按版本协议先保留旧接口并安排 SaaS 迁移。
+确需例外时，由产品负责人批准并打 `breaking-change-approved` 标签，PR 正文写明 SaaS 迁移与回退顺序。
+获批后仍执行完整比较。机器保留比较结果及打标签的账号，仅豁免已确认的不兼容。比较失败或缺少有效报告仍阻断。
+
+Job summary 列出变化的操作、SaaS 源文件与关键字段路径。`producer-contract-diff` 制品提供完整字段前后值、
+两侧 OpenAPI 和事件 schema 摘要、事件 schema 变化及 `oasdiff` 结果。事件版本的消费者兼容性仍需按对接合同核查。
+
+升级已核准的 SaaS 调用清单时，在 Backend 仓根运行下列命令，并以普通 PR 审查 pin 差异及检查结果。
+
+```bash
+node scripts/governance-consumer-contract.mjs update-pin <SaaS-40位commit-SHA>
+```
+
 ## Site Builder / DQ-1
 
 - **共享类型**：`SiteSpec`、`SitePage`、`PuckData`、`PuckBlock`、`AssetRef` 与 `SITE_SPEC_VERSION='1.0.0'` 由 `@global/contracts` 导出。API 生产端和 `apps/site-renderer` 必须 `import type` 此处，不得各自重建第二份接口。
