@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Transfer>
+  <ABR recordLastUpdatedDate="20261128">
+    <ABN status="ACT">51824753556</ABN>
+    <ABNStatus>ACT</ABNStatus>
+    <EntityTypeInd>PRV</EntityTypeInd>
+    <NonIndividualNameText>SOUTHERN CROSS SOLAR PTY LTD</NonIndividualNameText>
+    <State>NSW</State>
+    <Postcode>2000</Postcode>
+  </ABR>
+  <ABR recordLastUpdatedDate="20261128">
+    <ABN status="ACT">99112233445</ABN>
+    <ABNStatus>ACT</ABNStatus>
+    <EntityTypeInd>IND</EntityTypeInd>
+    <NonIndividualNameText>JOHN SMITH SOLE TRADER</NonIndividualNameText>
+    <State>VIC</State>
+    <Postcode>3000</Postcode>
+  </ABR>
+  <ABR recordLastUpdatedDate="20261128">
+    <ABN status="ACT">83914571673</ABN>
+    <ABNStatus>ACT</ABNStatus>
+    <EntityTypeInd>PUB</EntityTypeInd>
+    <NonIndividualNameText>OUTBACK RENEWABLE ENERGY LTD</NonIndividualNameText>
+    <State>QLD</State>
+    <Postcode>4000</Postcode>
+  </ABR>
+</Transfer>

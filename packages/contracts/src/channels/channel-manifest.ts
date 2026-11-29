@@ -13,7 +13,42 @@
  *     Schema 里表达，见 apps/api/src/channels/connector/channel-manifest.ts 的 parseChannelManifest。
  */
 
+import {
+  BULK_DUMP_SCHEMA,
+  FEDERATED_SEARCH_SCHEMA,
+  HTML_DIRECTORY_SCHEMA,
+  SDK_PLUGIN_SCHEMA,
+  type BulkDumpManifestConfig,
+  type ChannelLifecycleManifestConfig,
+  type FederatedSearchManifestConfig,
+  type HtmlDirectoryManifestConfig,
+  type SdkPluginManifestConfig,
+} from './channel-manifest-drivers';
+
+export * from './channel-manifest-drivers';
+
 export const CHANNEL_MANIFEST_VERSION = 'channel-manifest/v1' as const;
+
+/** 声明式全球采集五通用协议驱动（Wave 3 支柱 4）。 */
+export const CHANNEL_DRIVER_TYPES = [
+  'rest_json_api',
+  'bulk_dump_stream',
+  'html_directory',
+  'federated_search_maps',
+  'sdk_plugin',
+] as const;
+export type ChannelDriverType = (typeof CHANNEL_DRIVER_TYPES)[number];
+
+/** 渠道治理生命周期状态机（DRAFT → PROBE → CANARY → ACTIVE → DEGRADED / SELF_HEALING）。 */
+export const CHANNEL_LIFECYCLE_STAGES = [
+  'DRAFT',
+  'PROBE',
+  'CANARY',
+  'ACTIVE',
+  'DEGRADED',
+  'SELF_HEALING',
+] as const;
+export type ChannelLifecycleStage = (typeof CHANNEL_LIFECYCLE_STAGES)[number];
 
 /** 与既有 channel-config.ts 的 CHANNEL_FIELD_KEYS 保持一致（契约层的镜像，测试钉住）。 */
 export const CHANNEL_MANIFEST_FIELD_KEYS = [
@@ -84,7 +119,34 @@ export const CHANNEL_MANIFEST_SCHEMA = {
     },
     {
       if: { properties: { transport: { properties: { responseType: { const: 'html' } } } }, required: ['transport'] },
-      then: { required: ['crawl'] },
+      then: { anyOf: [{ required: ['crawl'] }, { required: ['htmlDirectory'] }] },
+    },
+    {
+      if: {
+        anyOf: [
+          { properties: { driver: { const: 'bulk_dump_stream' } }, required: ['driver'] },
+          { properties: { transport: { properties: { responseType: { const: 'bulk_stream' } } } }, required: ['transport'] },
+        ],
+      },
+      then: { required: ['bulkDump'] },
+    },
+    {
+      if: {
+        anyOf: [
+          { properties: { driver: { const: 'federated_search_maps' } }, required: ['driver'] },
+          { properties: { transport: { properties: { responseType: { const: 'federated' } } } }, required: ['transport'] },
+        ],
+      },
+      then: { required: ['federatedSearch'] },
+    },
+    {
+      if: {
+        anyOf: [
+          { properties: { driver: { const: 'sdk_plugin' } }, required: ['driver'] },
+          { properties: { transport: { properties: { responseType: { const: 'sdk' } } } }, required: ['transport'] },
+        ],
+      },
+      then: { required: ['sdkPlugin'] },
     },
   ],
   definitions: {
@@ -95,6 +157,10 @@ export const CHANNEL_MANIFEST_SCHEMA = {
     secretRef,
   },
   properties: {
+    driver: {
+      enum: [...CHANNEL_DRIVER_TYPES],
+      description: '五通用协议驱动之一；缺省按 transport.responseType 推导（json→rest_json_api, html→html_directory）',
+    },
     meta: {
       type: 'object',
       additionalProperties: false,
@@ -114,7 +180,7 @@ export const CHANNEL_MANIFEST_SCHEMA = {
       properties: {
         baseUrl: { $ref: '#/definitions/httpsUrl' },
         method: { enum: ['GET', 'POST'], default: 'GET' },
-        responseType: { enum: ['json', 'html'] },
+        responseType: { enum: ['json', 'html', 'bulk_stream', 'federated', 'sdk'] },
         queryDefaults: { type: 'object', additionalProperties: { type: 'string', maxLength: 512 } },
         headers: {
           type: 'object',
@@ -351,12 +417,27 @@ export const CHANNEL_MANIFEST_SCHEMA = {
         maxLatencyMs: { type: 'integer', minimum: 100, maximum: 30000, default: 5000 },
       },
     },
+    bulkDump: BULK_DUMP_SCHEMA,
+    htmlDirectory: HTML_DIRECTORY_SCHEMA,
+    federatedSearch: FEDERATED_SEARCH_SCHEMA,
+    sdkPlugin: SDK_PLUGIN_SCHEMA,
+    lifecycle: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        stage: { enum: [...CHANNEL_LIFECYCLE_STAGES] },
+        minProbeRecords: { type: 'integer', minimum: 1, maximum: 50, default: 5 },
+        minCompletenessScore: { type: 'number', minimum: 0.1, maximum: 1, default: 0.6 },
+        zeroResultDegradeThreshold: { type: 'integer', minimum: 1, maximum: 10, default: 2 },
+      },
+    },
   },
 } as const;
 
 export type ChannelManifestCategory = (typeof CHANNEL_MANIFEST_CATEGORIES)[number];
 
 export interface ChannelManifestDocument {
+  driver?: ChannelDriverType;
   meta: {
     name: string;
     version: number;
@@ -367,7 +448,7 @@ export interface ChannelManifestDocument {
   transport: {
     baseUrl: string;
     method?: 'GET' | 'POST';
-    responseType: 'json' | 'html';
+    responseType: 'json' | 'html' | 'bulk_stream' | 'federated' | 'sdk';
     queryDefaults?: Record<string, string>;
     headers?: Record<string, string>;
     timeoutMs?: number;
@@ -448,4 +529,9 @@ export interface ChannelManifestDocument {
     retentionDays?: number;
   };
   healthcheck?: { path?: string; expectStatus?: number; maxLatencyMs?: number };
+  bulkDump?: BulkDumpManifestConfig;
+  htmlDirectory?: HtmlDirectoryManifestConfig;
+  federatedSearch?: FederatedSearchManifestConfig;
+  sdkPlugin?: SdkPluginManifestConfig;
+  lifecycle?: ChannelLifecycleManifestConfig;
 }
