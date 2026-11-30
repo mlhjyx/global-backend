@@ -44,7 +44,11 @@ import {
 import type { DiscoveryRunFailure } from './discovery.run-failure';
 import { projectDiscoveryCompletedStats } from './discovery-run-final-stats';
 import { startActivityHeartbeat } from './activity-heartbeat';
-import { enrichMatchedStreamingCompany, resolveStreamingContactDiscoveryLawfulBasis } from './streaming-contact-enrichment';
+import {
+  enrichMatchedStreamingCompany,
+  resolveStreamingContactDiscoveryLawfulBasis,
+  runWithStreamingL2BypassBudgetScope,
+} from './streaming-contact-enrichment';
 import { verifyDirectlyScrapedCompanyEmails } from './streaming-scraped-email-verification';
 import { MAX_STREAMING_L1_COMPANIES } from '../discovery/execution-envelope';
 import {
@@ -841,43 +845,48 @@ export function createStreamingDiscoveryActivities(deps: {
           process.env.CONTACT_DISCOVERY_RUN_LAWFUL_BASIS, policy?.config,
         );
         if (lawfulBasis) {
-          const stamped = stampLawfulBasis(lawfulBasis, 'streaming-worker', new Date().toISOString());
-          const discovered = await discoverContactsCore(
-            { prisma: deps.prisma, providers: deps.providers, budgetStore: budgets },
-            {
-              workspaceId: args.workspaceId,
-              companyId: args.companyId,
-              lawfulBasis: stamped,
-              binding,
-              audit: {
-                actorId: 'streaming-worker',
-                actorKind: 'system',
-                purpose: 'contact_discovery',
-                correlationId: args.runId,
-              },
+          await runWithStreamingL2BypassBudgetScope(
+            { workspaceId: args.workspaceId, runId: args.runId, companyId: args.companyId },
+            async () => {
+              const stamped = stampLawfulBasis(lawfulBasis, 'streaming-worker', new Date().toISOString());
+              const discovered = await discoverContactsCore(
+                { prisma: deps.prisma, providers: deps.providers, budgetStore: budgets },
+                {
+                  workspaceId: args.workspaceId,
+                  companyId: args.companyId,
+                  lawfulBasis: stamped,
+                  binding,
+                  audit: {
+                    actorId: 'streaming-worker',
+                    actorKind: 'system',
+                    purpose: 'contact_discovery',
+                    correlationId: args.runId,
+                  },
+                },
+              );
+              contactsCreated = discovered.contacts.length;
+              try {
+                throwIfActivityCancelled();
+                await verifyDirectlyScrapedCompanyEmails(
+                  { prisma: deps.prisma, broker: deps.broker },
+                  { workspaceId: args.workspaceId, runId: args.runId, companyId: args.companyId, lawfulBasis: stamped },
+                );
+              } catch (error) {
+                throwIfActivityCancelled();
+                console.warn('[streaming-l2] scraped-email verify skipped', error instanceof Error ? error.name : 'unknown');
+              }
+              try {
+                throwIfActivityCancelled();
+                await enrichMatchedStreamingCompany(
+                  { prisma: deps.prisma, budgetStore: budgets, safety: deps.contactEnrichmentSafety },
+                  { ...args, binding, providerConfig: policy?.config },
+                );
+              } catch (error) {
+                throwIfActivityCancelled();
+                console.warn('[streaming-f7] optional company enrichment pending', error instanceof Error ? error.name : 'unknown');
+              }
             },
           );
-          contactsCreated = discovered.contacts.length;
-          try {
-            throwIfActivityCancelled();
-            await verifyDirectlyScrapedCompanyEmails(
-              { prisma: deps.prisma, broker: deps.broker },
-              { workspaceId: args.workspaceId, runId: args.runId, companyId: args.companyId, lawfulBasis: stamped },
-            );
-          } catch (error) {
-            throwIfActivityCancelled();
-            console.warn('[streaming-l2] scraped-email verify skipped', error instanceof Error ? error.name : 'unknown');
-          }
-          try {
-            throwIfActivityCancelled();
-            await enrichMatchedStreamingCompany(
-              { prisma: deps.prisma, budgetStore: budgets, safety: deps.contactEnrichmentSafety },
-              { ...args, binding, providerConfig: policy?.config },
-            );
-          } catch (error) {
-            throwIfActivityCancelled();
-            console.warn('[streaming-f7] optional company enrichment pending', error instanceof Error ? error.name : 'unknown');
-          }
         }
 
         const committedContacts = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {

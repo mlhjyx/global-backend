@@ -15,6 +15,7 @@ import { paidOperationKey } from "../common/paid-cost-ledger-contract";
 import {
   assertStatelessModelCallLimits,
   assertStatelessTaskCallBudget,
+  resolveBypassTechnicalBudgetCounter,
   resolveLegacyExecutionBudgetMode,
   STATELESS_TASK_HARD_LIMITS,
   TechnicalTaskLimitExceededError,
@@ -141,9 +142,15 @@ export function recordBypassModelCall(
   accountKey: string,
   maxCalls?: number,
 ): void {
-  const key = `${workspaceId}\0${accountKey}`;
+  const resolved = resolveBypassTechnicalBudgetCounter({
+    kind: "model",
+    workspaceId,
+    accountKey,
+    explicitMaximum: maxCalls,
+  });
+  const key = `${workspaceId}\0${resolved.accountKey}`;
   const next = (counts.get(key) ?? 0) + 1;
-  assertStatelessTaskCallBudget("model", next, maxCalls);
+  assertStatelessTaskCallBudget("model", next, resolved.maximum);
   if (!counts.has(key) && counts.size >= MAX_TRACKED_BYPASS_ACCOUNTS) {
     const oldest = counts.keys().next().value;
     if (oldest !== undefined) counts.delete(oldest);

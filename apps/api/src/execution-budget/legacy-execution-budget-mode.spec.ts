@@ -35,9 +35,11 @@ import { parseExecutionBudgetBinding } from './execution-budget-binding';
 import {
   assertStatelessModelCallLimits,
   assertStatelessTaskCallBudget,
+  buildStreamingL2CompanyBypassBudgetScope,
   BYPASS_MARKET_GENERATION_CAP_MICROUSD,
   BYPASS_TECHNICAL_CAP_MICROUSD,
   createWorkspaceBudgetStore,
+  getActiveBypassTechnicalBudgetScope,
   isLegacyExecutionBudgetBypass,
   LEGACY_EXECUTION_BUDGET_MODE_ENV,
   resolveLegacyExecutionBudgetMode,
@@ -45,6 +47,7 @@ import {
   STATELESS_TASK_HARD_LIMITS,
   StatelessTechnicalBudgetStore,
   TechnicalTaskLimitExceededError,
+  withBypassTechnicalBudgetScope,
 } from './legacy-execution-budget-mode';
 
 const WORKSPACE_ID = 'e03abddd-1307-47cb-a731-7e7a786615a0';
@@ -1243,6 +1246,403 @@ describe('LEGACY_EXECUTION_BUDGET_MODE (enforce | bypass)', () => {
         reasonCode: 'NO_CONFIGURED_FINDER',
         attempted: 0,
       });
+    });
+  });
+
+  describe('Async L2 bypass technical-budget scope decoupling', () => {
+    const RUN_ID = '88888888-8888-4888-8888-888888888888';
+    const OTHER_WORKSPACE_ID = '99999999-9999-4999-8999-999999999999';
+    const RUN_ACCOUNT_KEY = `discovery.run:discovery_run:${RUN_ID}:${REQUEST_SHA256}`;
+
+    function companyUuid(index: number): string {
+      return `50000000-0000-4000-8000-${String(index).padStart(12, '0')}`;
+    }
+
+    it('declares dedicated per-company streaming L2 caps and validates scope boundaries fail-closed', () => {
+      expect(STATELESS_TASK_HARD_LIMITS.maxStreamingL2ToolCallsPerCompany).toBe(300);
+      expect(STATELESS_TASK_HARD_LIMITS.maxStreamingL2ModelCallsPerCompany).toBe(100);
+      expect(STATELESS_TASK_HARD_LIMITS.maxStreamingL2OperationsPerCompany).toBe(500);
+
+      const built = buildStreamingL2CompanyBypassBudgetScope({
+        workspaceId: WORKSPACE_ID,
+        runId: RUN_ID,
+        companyId: COMPANY_ID,
+      });
+      expect(built).toEqual({
+        workspaceId: WORKSPACE_ID,
+        accountKey: `streaming-l2:${RUN_ID}:${COMPANY_ID}`,
+        maxToolCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingL2ToolCallsPerCompany,
+        maxModelCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingL2ModelCallsPerCompany,
+        maxOperations: STATELESS_TASK_HARD_LIMITS.maxStreamingL2OperationsPerCompany,
+      });
+
+      expect(() =>
+        withBypassTechnicalBudgetScope(
+          { workspaceId: 'platform', accountKey: 'streaming-l2:plat:1' },
+          () => 'nope',
+        ),
+      ).toThrow(ExecutionBudgetGrantError);
+
+      expect(() =>
+        withBypassTechnicalBudgetScope(
+          { workspaceId: 'not-a-uuid', accountKey: 'streaming-l2:bad:1' },
+          () => 'nope',
+        ),
+      ).toThrow(ExecutionBudgetGrantError);
+
+      expect(() =>
+        withBypassTechnicalBudgetScope(
+          {
+            workspaceId: WORKSPACE_ID,
+            accountKey: `market.candidates.generate:ws:${COMPANY_ID}`,
+          },
+          () => 'nope',
+        ),
+      ).toThrow(ExecutionBudgetGrantError);
+
+      expect(() =>
+        withBypassTechnicalBudgetScope(
+          {
+            workspaceId: WORKSPACE_ID,
+            accountKey: 'streaming-l2:bad-cap',
+            maxToolCalls: STATELESS_TASK_HARD_LIMITS.maxToolCallsPerTask + 1,
+          },
+          () => 'nope',
+        ),
+      ).toThrow(RangeError);
+
+      expect(() =>
+        withBypassTechnicalBudgetScope(
+          { workspaceId: WORKSPACE_ID, accountKey: 'streaming-l2:zero', maxModelCalls: 0 },
+          () => 'nope',
+        ),
+      ).toThrow(RangeError);
+    });
+
+    it('isolates Async L2 ToolBroker counters from exhausted L0+L1 budget across 50 matched companies while enforcing per-company runaway protection', async () => {
+      const registry = new ToolRegistry();
+      registry.register({
+        ...sampleTool('searxng.search', 'none'),
+        cost: { unit: 'call', estimatedCents: 0, external: false },
+        rateLimit: { rps: 100_000, concurrency: 500 },
+        execute: async () => ({ data: { ok: true }, costCents: 0 }),
+      });
+      const traces: Array<{ status: string; reason?: string }> = [];
+      const broker = new ToolBroker({
+        registry,
+        budgetStore: new UnavailableBudgetStore('must not be called in bypass'),
+        limiter: new RateLimiter(),
+        traceRecorder: (entry) => traces.push({ status: entry.status, reason: entry.reason }),
+        legacyBudgetMode: 'bypass',
+      });
+
+      // 1) Exhaust the entire L0+L1 2,000-call tool budget on RUN_ACCOUNT_KEY.
+      for (let i = 0; i < STATELESS_TASK_HARD_LIMITS.maxToolCallsPerTask; i += 1) {
+        await broker.invoke(
+          'searxng.search',
+          { q: `l1-${i}` },
+          { workspaceId: WORKSPACE_ID, runId: RUN_ACCOUNT_KEY },
+        );
+      }
+      await expect(
+        broker.invoke(
+          'searxng.search',
+          { q: 'l1-overflow' },
+          { workspaceId: WORKSPACE_ID, runId: RUN_ACCOUNT_KEY },
+        ),
+      ).rejects.toThrow(TechnicalTaskLimitExceededError);
+
+      // 2) All 50 matched Async L2 companies complete cleanly using the SAME runId=RUN_ACCOUNT_KEY.
+      for (let companyIdx = 1; companyIdx <= STATELESS_TASK_HARD_LIMITS.maxEnrichCompanies; companyIdx += 1) {
+        const companyId = companyUuid(companyIdx);
+        await withBypassTechnicalBudgetScope(
+          buildStreamingL2CompanyBypassBudgetScope({
+            workspaceId: WORKSPACE_ID,
+            runId: RUN_ID,
+            companyId,
+          }),
+          async () => {
+            expect(getActiveBypassTechnicalBudgetScope()?.accountKey).toBe(
+              `streaming-l2:${RUN_ID}:${companyId}`,
+            );
+            for (let callIdx = 0; callIdx < 5; callIdx += 1) {
+              const res = await broker.invoke(
+                'searxng.search',
+                { q: `l2-${companyIdx}-${callIdx}` },
+                { workspaceId: WORKSPACE_ID, runId: RUN_ACCOUNT_KEY },
+              );
+              expect(res.data).toEqual({ ok: true });
+            }
+          },
+        );
+      }
+
+      // 3) Runaway loop inside ONE L2 company still trips TECHNICAL_TASK_LIMIT_EXCEEDED at cap+1.
+      const runawayCompanyId = companyUuid(999);
+      await withBypassTechnicalBudgetScope(
+        buildStreamingL2CompanyBypassBudgetScope({
+          workspaceId: WORKSPACE_ID,
+          runId: RUN_ID,
+          companyId: runawayCompanyId,
+        }),
+        async () => {
+          for (let i = 0; i < STATELESS_TASK_HARD_LIMITS.maxStreamingL2ToolCallsPerCompany; i += 1) {
+            await broker.invoke(
+              'searxng.search',
+              { q: `runaway-${i}` },
+              { workspaceId: WORKSPACE_ID, runId: RUN_ACCOUNT_KEY },
+            );
+          }
+          await expect(
+            broker.invoke(
+              'searxng.search',
+              { q: 'runaway-overflow' },
+              { workspaceId: WORKSPACE_ID, runId: RUN_ACCOUNT_KEY },
+            ),
+          ).rejects.toMatchObject({
+            code: 'TECHNICAL_TASK_LIMIT_EXCEEDED',
+            limitName: 'tool.callsPerTask',
+            observed: STATELESS_TASK_HARD_LIMITS.maxStreamingL2ToolCallsPerCompany + 1,
+            maximum: STATELESS_TASK_HARD_LIMITS.maxStreamingL2ToolCallsPerCompany,
+          });
+        },
+      );
+
+      // 4) Platform scope and enforce mode stay 100% unaffected even inside an active bypass scope.
+      const enforceBroker = new ToolBroker({
+        registry,
+        budgetStore: new UnavailableBudgetStore('enforce requires durable store'),
+        limiter: new RateLimiter(),
+        legacyBudgetMode: 'enforce',
+      });
+      await withBypassTechnicalBudgetScope(
+        buildStreamingL2CompanyBypassBudgetScope({
+          workspaceId: WORKSPACE_ID,
+          runId: RUN_ID,
+          companyId: companyUuid(1001),
+        }),
+        async () => {
+          await expect(
+            broker.invoke(
+              'searxng.search',
+              { q: 'platform-must-not-bypass' },
+              {
+                workspaceId: 'platform',
+                runId: 'platform:schedule',
+                platformEgress: { authorizeAndDispatch: async (_op, run) => run() },
+              },
+            ),
+          ).rejects.toThrow(BudgetStoreUnavailableError);
+
+          await expect(
+            enforceBroker.invoke(
+              'searxng.search',
+              { q: 'enforce-must-not-bypass' },
+              { workspaceId: WORKSPACE_ID, runId: RUN_ACCOUNT_KEY },
+            ),
+          ).rejects.toThrow(BudgetStoreUnavailableError);
+
+          // Foreign workspace call does not borrow WORKSPACE_ID's L2 scope counter.
+          const otherWorkspaceRes = await broker.invoke(
+            'searxng.search',
+            { q: 'other-ws' },
+            { workspaceId: OTHER_WORKSPACE_ID, runId: RUN_ACCOUNT_KEY },
+          );
+          expect(otherWorkspaceRes.data).toEqual({ ok: true });
+        },
+      );
+
+      expect(
+        traces.some(
+          (entry) =>
+            entry.status === 'DENIED' &&
+            entry.reason?.includes('observed 301 > max 300'),
+        ),
+      ).toBe(true);
+
+      // 5) TenantHardCostBreaker remains 100% enforced inside an active L2 bypass scope.
+      const breakerWs = '77777777-1111-4111-8111-777777777777';
+      const paidRegistry = new ToolRegistry();
+      paidRegistry.register({
+        ...sampleTool('searxng.search', 'none'),
+        cost: { unit: 'call', estimatedCents: 3_000, external: false },
+        execute: async () => ({ data: { ok: true }, costCents: 3_000 }),
+      });
+      const paidBroker = new ToolBroker({
+        registry: paidRegistry,
+        budgetStore: new UnavailableBudgetStore('must not be called in bypass'),
+        limiter: new RateLimiter(),
+        legacyBudgetMode: 'bypass',
+      });
+      await withBypassTechnicalBudgetScope(
+        buildStreamingL2CompanyBypassBudgetScope({
+          workspaceId: breakerWs,
+          runId: RUN_ID,
+          companyId: companyUuid(1002),
+        }),
+        async () => {
+          await expect(
+            paidBroker.invoke(
+              'searxng.search',
+              { q: 'exceeds-hard-cost-breaker' },
+              { workspaceId: breakerWs, runId: RUN_ACCOUNT_KEY },
+            ),
+          ).rejects.toMatchObject({ code: 'TENANT_TECHNICAL_COST_CAP_EXCEEDED' });
+        },
+      );
+    });
+
+    it('isolates Async L2 RouterModelGateway and StatelessTechnicalBudgetStore counters while preserving usage_ledger runId attribution', async () => {
+      const provider = fakeModelProvider();
+      const traceRecord = vi.fn();
+      const registry = new ModelProviderRegistry();
+      registry.register(provider);
+      const gateway = new RouterModelGateway(
+        new ModelRouter(registry),
+        { record: traceRecord } as unknown as AiTraceSink,
+        new UnavailableBudgetStore('must not be called in bypass'),
+      );
+      gateway.legacyBudgetMode = 'bypass';
+      gateway.maxBypassModelCallsPerAccount = 2;
+
+      // Exhaust L0+L1 model budget (2/2).
+      await gateway.generateText(
+        { task: 'discovery.qualify_fit', prompt: 'l1-1' },
+        { workspaceId: WORKSPACE_ID, runId: RUN_ACCOUNT_KEY },
+      );
+      await gateway.generateText(
+        { task: 'discovery.qualify_fit', prompt: 'l1-2' },
+        { workspaceId: WORKSPACE_ID, runId: RUN_ACCOUNT_KEY },
+      );
+      await expect(
+        gateway.generateText(
+          { task: 'discovery.qualify_fit', prompt: 'l1-3' },
+          { workspaceId: WORKSPACE_ID, runId: RUN_ACCOUNT_KEY },
+        ),
+      ).rejects.toThrow(TechnicalTaskLimitExceededError);
+
+      // Inside L2 per-company scope, calls succeed AND preserve runId=RUN_ACCOUNT_KEY on ai_trace/usage_ledger.
+      traceRecord.mockClear();
+      await withBypassTechnicalBudgetScope(
+        buildStreamingL2CompanyBypassBudgetScope({
+          workspaceId: WORKSPACE_ID,
+          runId: RUN_ID,
+          companyId: companyUuid(1),
+        }),
+        async () => {
+          await gateway.generateText(
+            { task: 'contact.find_decision_makers', prompt: 'l2-1' },
+            { workspaceId: WORKSPACE_ID, runId: RUN_ACCOUNT_KEY, correlationId: companyUuid(1) },
+          );
+          await gateway.generateText(
+            { task: 'contact.find_decision_makers', prompt: 'l2-2' },
+            { workspaceId: WORKSPACE_ID, runId: RUN_ACCOUNT_KEY, correlationId: companyUuid(1) },
+          );
+          // Explicit lower maxBypassModelCallsPerAccount (2) is never weakened by scope cap (100).
+          await expect(
+            gateway.generateText(
+              { task: 'contact.find_decision_makers', prompt: 'l2-3' },
+              { workspaceId: WORKSPACE_ID, runId: RUN_ACCOUNT_KEY, correlationId: companyUuid(1) },
+            ),
+          ).rejects.toThrow(TechnicalTaskLimitExceededError);
+        },
+      );
+      expect(traceRecord).toHaveBeenCalledWith(
+        expect.objectContaining({
+          workspaceId: WORKSPACE_ID,
+          task: 'contact.find_decision_makers',
+          status: 'OK',
+          runId: RUN_ACCOUNT_KEY,
+          correlationId: companyUuid(1),
+        }),
+      );
+
+      // Default gateway enforces maxStreamingL2ModelCallsPerCompany (100) inside L2 scope.
+      const defaultGateway = new RouterModelGateway(
+        new ModelRouter(registry),
+        { record: vi.fn() } as unknown as AiTraceSink,
+        new UnavailableBudgetStore('must not be called in bypass'),
+      );
+      defaultGateway.legacyBudgetMode = 'bypass';
+      await withBypassTechnicalBudgetScope(
+        buildStreamingL2CompanyBypassBudgetScope({
+          workspaceId: WORKSPACE_ID,
+          runId: RUN_ID,
+          companyId: companyUuid(2),
+        }),
+        async () => {
+          for (let i = 0; i < STATELESS_TASK_HARD_LIMITS.maxStreamingL2ModelCallsPerCompany; i += 1) {
+            await defaultGateway.generateText(
+              { task: 'contact.find_decision_makers', prompt: `m-${i}` },
+              { workspaceId: WORKSPACE_ID, runId: RUN_ACCOUNT_KEY },
+            );
+          }
+          await expect(
+            defaultGateway.generateText(
+              { task: 'contact.find_decision_makers', prompt: 'm-overflow' },
+              { workspaceId: WORKSPACE_ID, runId: RUN_ACCOUNT_KEY },
+            ),
+          ).rejects.toMatchObject({
+            code: 'TECHNICAL_TASK_LIMIT_EXCEEDED',
+            limitName: 'model.callsPerTask',
+            observed: STATELESS_TASK_HARD_LIMITS.maxStreamingL2ModelCallsPerCompany + 1,
+            maximum: STATELESS_TASK_HARD_LIMITS.maxStreamingL2ModelCallsPerCompany,
+          });
+        },
+      );
+
+      // StatelessTechnicalBudgetStore also decouples L2 operations while preserving reservation.accountKey.
+      const store = new StatelessTechnicalBudgetStore({ maxOperationsPerAccount: 2 });
+      await store.reserve({
+        workspaceId: WORKSPACE_ID,
+        accountKey: RUN_ACCOUNT_KEY,
+        operationKey: 'l1-op-1',
+        estimatedMicrousd: 10n,
+      });
+      await store.reserve({
+        workspaceId: WORKSPACE_ID,
+        accountKey: RUN_ACCOUNT_KEY,
+        operationKey: 'l1-op-2',
+        estimatedMicrousd: 10n,
+      });
+      await expect(
+        store.reserve({
+          workspaceId: WORKSPACE_ID,
+          accountKey: RUN_ACCOUNT_KEY,
+          operationKey: 'l1-op-3',
+          estimatedMicrousd: 10n,
+        }),
+      ).rejects.toThrow(TechnicalTaskLimitExceededError);
+
+      await withBypassTechnicalBudgetScope(
+        {
+          workspaceId: WORKSPACE_ID,
+          accountKey: `streaming-l2:${RUN_ID}:${companyUuid(3)}`,
+          maxOperations: 1,
+        },
+        async () => {
+          const reservation = await store.reserve({
+            workspaceId: WORKSPACE_ID,
+            accountKey: RUN_ACCOUNT_KEY,
+            operationKey: 'l2-op-1',
+            estimatedMicrousd: 10n,
+          });
+          expect(reservation.accountKey).toBe(RUN_ACCOUNT_KEY);
+          await expect(
+            store.reserve({
+              workspaceId: WORKSPACE_ID,
+              accountKey: RUN_ACCOUNT_KEY,
+              operationKey: 'l2-op-2',
+              estimatedMicrousd: 10n,
+            }),
+          ).rejects.toMatchObject({
+            code: 'TECHNICAL_TASK_LIMIT_EXCEEDED',
+            limitName: 'account.operationsPerTask',
+            observed: 2,
+            maximum: 1,
+          });
+        },
+      );
     });
   });
 });

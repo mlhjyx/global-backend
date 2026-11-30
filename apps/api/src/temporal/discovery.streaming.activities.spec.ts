@@ -1,9 +1,24 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { ExecutionBroker } from '../tools/tool-contract';
+import type { ExecutionBroker, Tool } from '../tools/tool-contract';
+import { ToolBroker } from '../tools/tool-broker';
+import { ToolRegistry } from '../tools/tool-registry';
+import { RateLimiter } from '../tools/rate-limiter';
 import type { ModelGateway } from '../model-gateway/model-gateway';
+import { ModelProviderRegistry } from '../model-gateway/model-provider.registry';
+import { ModelRouter } from '../model-gateway/model-router';
+import { RouterModelGateway } from '../model-gateway/router-model-gateway';
+import type { ModelProvider } from '../model-gateway/model-provider';
+import type { AiTraceSink } from '../model-gateway/ai-trace.sink';
 import type { DiscoveryProviderRegistry } from '../discovery/provider.registry';
 import type { PrismaService } from '../prisma/prisma.service';
-import type { BudgetStore } from '../tools/budget-store';
+import { UnavailableBudgetStore, type BudgetStore } from '../tools/budget-store';
+import {
+  getActiveBypassTechnicalBudgetScope,
+  LEGACY_EXECUTION_BUDGET_MODE_ENV,
+  STATELESS_TASK_HARD_LIMITS,
+  StatelessTechnicalBudgetStore,
+  TechnicalTaskLimitExceededError,
+} from '../execution-budget/legacy-execution-budget-mode';
 import { createStreamingDiscoveryActivities } from './discovery.streaming.activities';
 import {
   DomainCooldownService,
@@ -1024,5 +1039,238 @@ describe('streaming discovery activities & rollout switch', () => {
       selectedCount: 2,
     });
     expect(runUpdate).not.toHaveBeenCalled();
+  });
+
+  it('decouples enrichStreamingTopKCompany bypass tool/model limits from exhausted L0+L1 across 45+ companies while keeping runaway protection and usage_ledger attribution', async () => {
+    const tool: Tool = {
+      id: 'searxng.search',
+      version: '1.0.0',
+      category: 'search',
+      cost: { unit: 'call', estimatedCents: 0, external: false },
+      rateLimit: { rps: 100_000, concurrency: 500 },
+      compliance: {
+        sourcePolicy: 'none',
+        respectsRobots: false,
+        personalData: false,
+        allowedPurpose: ['discovery', 'enrichment'],
+        reversible: true,
+        authRequired: false,
+        risk: 'low',
+      },
+      capabilities: { produces: ['contact'], accepts: ['keywords'] },
+      idempotencyKey: (input: unknown) => JSON.stringify(input ?? {}),
+      durableResultStrategy: { kind: 'no_physical_call' },
+      healthCheck: async () => ({ healthy: true }),
+      execute: async () => ({ data: { ok: true }, costCents: 0 }),
+    };
+    const toolRegistry = new ToolRegistry();
+    toolRegistry.register(tool);
+    const broker = new ToolBroker({
+      registry: toolRegistry,
+      budgetStore: new UnavailableBudgetStore('must not be called in bypass'),
+      limiter: new RateLimiter(),
+      legacyBudgetMode: 'bypass',
+    });
+
+    const traceRecord = vi.fn();
+    const modelRegistry = new ModelProviderRegistry();
+    modelRegistry.register({
+      id: 'fake-model',
+      supports: () => true,
+      health: async () => ({ healthy: true }),
+      generateText: vi.fn(async () => ({
+        data: 'ok',
+        provider: 'fake-model',
+        model: 'gpt-test',
+        usage: { inputTokens: 10, outputTokens: 5, costUsd: 0.001 },
+      })),
+      generateStructured: vi.fn(async () => ({
+        data: { people: [] },
+        provider: 'fake-model',
+        model: 'gpt-test',
+        usage: { inputTokens: 20, outputTokens: 10, costUsd: 0.001 },
+      })),
+      reviewVision: vi.fn(),
+      embed: vi.fn(),
+    } as unknown as ModelProvider);
+    const gateway = new RouterModelGateway(
+      new ModelRouter(modelRegistry),
+      { record: traceRecord } as unknown as AiTraceSink,
+      new UnavailableBudgetStore('must not be called in bypass'),
+    );
+    gateway.legacyBudgetMode = 'bypass';
+
+    // Exhaust L0+L1 shared 2,000 tool calls on AUTHORITY.executionBudget.accountKey.
+    for (let i = 0; i < STATELESS_TASK_HARD_LIMITS.maxToolCallsPerTask; i += 1) {
+      await broker.invoke(
+        'searxng.search',
+        { q: `l0-l1-${i}` },
+        { workspaceId: WORKSPACE_ID, runId: AUTHORITY.executionBudget.accountKey },
+      );
+    }
+    await expect(
+      broker.invoke(
+        'searxng.search',
+        { q: 'l0-l1-2001' },
+        { workspaceId: WORKSPACE_ID, runId: AUTHORITY.executionBudget.accountKey },
+      ),
+    ).rejects.toThrow(TechnicalTaskLimitExceededError);
+
+    let toolCallsPerCompany = 3;
+    const observedScopes: Array<string | undefined> = [];
+    const adapter = {
+      key: 'decision_maker',
+      discoverContacts: vi.fn(async (company: { name: string }, ctx: { workspaceId: string; runId?: string; correlationId?: string }) => {
+        observedScopes.push(getActiveBypassTechnicalBudgetScope()?.accountKey);
+        for (let i = 0; i < toolCallsPerCompany; i += 1) {
+          await broker.invoke(
+            'searxng.search',
+            { q: `${company.name}-${i}` },
+            { workspaceId: ctx.workspaceId, runId: ctx.runId, correlationId: ctx.correlationId },
+          );
+        }
+        await gateway.generateText(
+          { task: 'contact.find_decision_makers', prompt: company.name },
+          { workspaceId: ctx.workspaceId, runId: ctx.runId, correlationId: ctx.correlationId },
+        );
+        return { contacts: [], costCents: 0 };
+      }),
+    };
+
+    const companyIds = Array.from(
+      { length: 46 },
+      (_, idx) => `50000000-0000-4000-8000-${String(idx + 1).padStart(12, '0')}`,
+    );
+    const savedByCompany = new Map<string, number | null>();
+    const createdAt = new Date('2026-11-30T00:00:00Z');
+    const run = {
+      id: RUN_ID,
+      status: 'DONE',
+      createdAt,
+      completedAt: createdAt,
+      stats: { streaming: createInitialStreamingProgress(RUN_ID, { now: createdAt.toISOString() }) },
+    };
+
+    let currentCompanyId = companyIds[0]!;
+    const tx = {
+      discoveryCompanyJob: {
+        findUnique: vi.fn(async ({ where }: { where: { workspaceId_runId_canonicalCompanyId: { canonicalCompanyId: string } } }) => ({
+          streamingL2ContactsCreated: savedByCompany.get(where.workspaceId_runId_canonicalCompanyId.canonicalCompanyId) ?? null,
+          run: { status: 'DONE' },
+        })),
+        update: vi.fn(async ({ where, data }: { where: { id: string }; data: { streamingL2ContactsCreated: number } }) => {
+          savedByCompany.set(where.id, data.streamingL2ContactsCreated);
+          return {};
+        }),
+      },
+      canonicalCompany: {
+        findUnique: vi.fn(async ({ where }: { where: { id: string } }) => ({
+          id: where.id,
+          dedupeKey: `co-${where.id}`,
+          name: `Matched Solar GmbH ${where.id.slice(-3)}`,
+          domain: `solar-${where.id.slice(-3)}.de`,
+          country: 'DE',
+          status: 'ACTIVE',
+          attributes: {},
+        })),
+        updateMany: vi.fn(async () => ({ count: 1 })),
+      },
+      fieldEvidence: { findMany: vi.fn(async () => []) },
+      suppressionRecord: { findMany: vi.fn(async () => []) },
+      canonicalContact: { findMany: vi.fn(async () => []) },
+      personalDataAccessAudit: { create: vi.fn(async () => ({})) },
+      discoveryRun: {
+        findUnique: vi.fn(async () => run),
+        update: vi.fn(async ({ data }: { data: { stats: typeof run.stats } }) => {
+          run.stats = data.stats;
+          return {};
+        }),
+      },
+      $queryRaw: vi.fn(async (sql: TemplateStringsArray) =>
+        sql.join('').includes('discovery_company_job')
+          ? [{ id: currentCompanyId, contactsCreated: savedByCompany.get(currentCompanyId) ?? null }]
+          : [],
+      ),
+    };
+    const prisma = {
+      withWorkspace: vi.fn(async (_ws: string, fn: (t: typeof tx) => unknown) => fn(tx)),
+      dataProvider: {
+        findUnique: vi.fn(async () => ({
+          config: { lawfulBasis: { basis: 'legitimate_interest', ref: 'run-7b-test' } },
+        })),
+      },
+    } as unknown as PrismaService;
+    const providers = {
+      routeContactDiscovery: vi.fn(async () => [adapter]),
+    } as unknown as DiscoveryProviderRegistry;
+
+    const activities = createStreamingDiscoveryActivities({
+      prisma,
+      providers,
+      gateway,
+      broker,
+      budgetStore: new StatelessTechnicalBudgetStore(),
+    });
+
+    vi.stubEnv(LEGACY_EXECUTION_BUDGET_MODE_ENV, 'bypass');
+    vi.stubEnv('CONTACT_DISCOVERY_RUN_LAWFUL_BASIS', '');
+    try {
+      // 1) All 45 matched companies finish cleanly despite L0+L1 already exhausting 2,000 tool calls!
+      for (const companyId of companyIds.slice(0, 45)) {
+        currentCompanyId = companyId;
+        const result = await activities.enrichStreamingTopKCompany({
+          ...AUTHORITY,
+          runId: RUN_ID,
+          icpId: ICP_ID,
+          companyId,
+        });
+        expect(result).toEqual({ companyId, contactsCreated: 0 });
+      }
+      expect(observedScopes).toHaveLength(45);
+      expect(observedScopes[0]).toBe(`streaming-l2:${RUN_ID}:${companyIds[0]}`);
+      expect(observedScopes[44]).toBe(`streaming-l2:${RUN_ID}:${companyIds[44]}`);
+      // Verify usage_ledger/ai_trace still records the real discovery run accountKey (not streaming-l2:...).
+      expect(traceRecord).toHaveBeenCalledTimes(45);
+      for (const [entry] of traceRecord.mock.calls) {
+        expect(entry).toMatchObject({
+          workspaceId: WORKSPACE_ID,
+          task: 'contact.find_decision_makers',
+          runId: AUTHORITY.executionBudget.accountKey,
+        });
+      }
+
+      // 2) Runaway loop on company #46 (>300 tool calls) still trips TECHNICAL_TASK_LIMIT_EXCEEDED!
+      toolCallsPerCompany = STATELESS_TASK_HARD_LIMITS.maxStreamingL2ToolCallsPerCompany + 1;
+      currentCompanyId = companyIds[45]!;
+      await expect(
+        activities.enrichStreamingTopKCompany({
+          ...AUTHORITY,
+          runId: RUN_ID,
+          icpId: ICP_ID,
+          companyId: companyIds[45]!,
+        }),
+      ).rejects.toMatchObject({
+        code: 'TECHNICAL_TASK_LIMIT_EXCEEDED',
+        limitName: 'tool.callsPerTask',
+        observed: STATELESS_TASK_HARD_LIMITS.maxStreamingL2ToolCallsPerCompany + 1,
+        maximum: STATELESS_TASK_HARD_LIMITS.maxStreamingL2ToolCallsPerCompany,
+      });
+
+      // 3) Enforce mode never activates the bypass scope.
+      vi.stubEnv(LEGACY_EXECUTION_BUDGET_MODE_ENV, 'enforce');
+      toolCallsPerCompany = 0;
+      const enforceCompanyId = '50000000-0000-4000-8000-000000009999';
+      currentCompanyId = enforceCompanyId;
+      observedScopes.length = 0;
+      await activities.enrichStreamingTopKCompany({
+        ...AUTHORITY,
+        runId: RUN_ID,
+        icpId: ICP_ID,
+        companyId: enforceCompanyId,
+      });
+      expect(observedScopes).toEqual([undefined]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
