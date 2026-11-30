@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 import { ApplicationFailure } from '@temporalio/activity';
 import { PrismaService } from '../prisma/prisma.service';
 import { decryptPii, isEncryptedPii, PII_PURPOSE } from '../compliance/pii-crypto';
+import { erasePlatformContacts } from '../compliance/platform-contact-erasure';
 import { inventorErasureKeys } from '../adapters/patent-inventor-cache';
 import { buildSuppressionEntries, selectReconcileStragglerIds } from '../compliance/deletion-plan';
 import {
@@ -272,6 +273,11 @@ export function createDeletionActivities(deps: {
         //   按被擦除人**盲键**命中并删。inventorErasureKeys(fullName) 走 personNameKeyVariants（over-suppress 方向：
         //   宁过删缓存也不漏——缓存可 TTL 内重新预热，误删他人同名缓存行只是让其下次刷新重建，无数据主体权利损害）。
         //   缓存键仅按人名（无公司绑定），故同名不同公司行也一并删——Art.17 安全侧。fullName 经 PII 扩展读路径已解密。
+        await erasePlatformContacts(tx, eraseContacts.map(({ fullName, contactPoints }) => ({
+          names: fullName ? [fullName] : [],
+          emails: contactPoints.filter(({ type }) => type === 'email').map(({ value }) => value),
+          phones: contactPoints.filter(({ type }) => type === 'phone' || type === 'whatsapp').map(({ value }) => value),
+        })));
         const erasureKeys = [...new Set(eraseContacts.flatMap((c) => inventorErasureKeys(c.fullName)))];
         if (erasureKeys.length) {
           // 🔴 P2-5（Codex PR #93）：**先写持久墓碑**（按盲键，over-suppress 变体集同 delete）——令周更刷新

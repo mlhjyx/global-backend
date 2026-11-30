@@ -76,6 +76,7 @@ export async function runBackfill(
             patentCacheKeys: 0,
             patentCacheDedup: 0,
             channelRecords: 0,
+            sourceEntityContacts: 0,
           }
         : await reencryptPlatformPiiBatch(platformWriter, {
             dryRun: options.dryRun,

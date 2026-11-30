@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
+import { randomBytes } from 'node:crypto';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BudgetOperationReplayError } from '../tools/budget-store';
 import { createIntentActivities } from './intent.activities';
 import { PLATFORM_SCHEDULE_AUTHORITY_SCOPES } from './platform-schedule-authority';
@@ -14,6 +15,9 @@ const executionBudget = {
 };
 
 describe('intent activities — platform authority lifecycle', () => {
+  beforeEach(() => vi.stubEnv('PLATFORM_CONTACT_ERASURE_KEY', randomBytes(32).toString('base64')));
+  afterEach(() => vi.unstubAllEnvs());
+
   it('parks a pending pre-cutover activity before retention mutation', async () => {
     const findMany = vi.fn();
     const activities = createIntentActivities({

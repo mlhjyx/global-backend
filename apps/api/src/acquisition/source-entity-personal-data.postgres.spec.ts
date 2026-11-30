@@ -1,0 +1,337 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import { Prisma, PrismaClient } from '@prisma/client';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type { PrismaService } from '../prisma/prisma.service';
+import { erasePlatformContacts, platformContactKeyCommitment } from '../compliance/platform-contact-erasure';
+import { decryptPlatformPii, PII_PURPOSE } from '../compliance/pii-crypto';
+import { reencryptSourceEntityContacts } from '../compliance/pii-reencryption';
+import { AcquisitionService } from './acquisition.service';
+import { SourceAdapterRegistry } from './source-adapter';
+import { decryptSourceContact, protectSourceContact, putSourceContact } from './source-entity-contact';
+import { sweepSourceEntityRetention } from './source-entity-retention';
+import { persistMonitoredSourceRawBridge, prepareMonitoredSourceRawBridge } from './monitored-source-raw-bridge';
+import { parseWatchPages, WebsiteWatchService } from '../intent/website-watch.service';
+import { IntentProjectionService } from '../intent/intent-projection.service';
+import { companyIdentity } from '../discovery/identity';
+
+const origin = process.env.SOURCE_ENTITY_TEST_DATABASE_URL;
+const appRole = process.env.SOURCE_ENTITY_TEST_APP_DATABASE_URL;
+const writerRole = process.env.SOURCE_ENTITY_TEST_WRITER_DATABASE_URL;
+const urls = [origin, appRole, writerRole];
+if (urls.some(Boolean)) {
+  if (urls.some((value) => !value)) throw new Error('Source entity tests require owner, app and writer URLs');
+  const parsed = urls.map((value) => new URL(value!));
+  if (parsed.some((url) => url.hostname !== '127.0.0.1' || !/^\/data_iso_[a-z_]+$/u.test(url.pathname) ||
+      url.host !== parsed[0]!.host || url.pathname !== parsed[0]!.pathname)) {
+    throw new Error('Source entity tests require the same loopback data_iso_* database');
+  }
+}
+
+describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { timeout: 30_000 }, () => {
+  let admin: PrismaClient;
+  let app: PrismaClient;
+  let writer: PrismaClient;
+  const ws = randomUUID();
+  const versions = { initial: randomBytes(32).toString('base64'), rotated: randomBytes(32).toString('base64') };
+  const setActive = (activeKeyId: keyof typeof versions) =>
+    vi.stubEnv('PII_KEYRING_JSON', JSON.stringify({ activeKeyId, keys: versions }));
+
+  beforeAll(async () => {
+    vi.stubEnv('PLATFORM_CONTACT_ERASURE_KEY', randomBytes(32).toString('base64'));
+    setActive('initial');
+    const connect = (url: string) => new PrismaClient({ datasources: { db: { url } } });
+    admin = connect(origin!);
+    app = connect(appRole!);
+    writer = connect(writerRole!);
+    await admin.workspace.create({ data: { id: ws, name: 'Source entity test workspace' } });
+  });
+
+  afterAll(async () => {
+    // Each invocation has its own disposable database and generated keys.
+    await Promise.all([admin?.$disconnect(), app?.$disconnect(), writer?.$disconnect()]);
+    vi.unstubAllEnvs();
+  });
+
+  const company = { externalId: 'issuer-01', name: 'North Test Machines Ltd', website: 'https://north.example' };
+  const email = 'synthetic1@example.test';
+  const phone = '+1 (202) 555-0118';
+  const home = 'isolatedfair-dsn.algolia.net';
+
+  async function collect(fields: Record<string, unknown> = {}) {
+    const source = await admin.monitoredSource.create({
+      data: {
+        providerKey: 'trade_fair', sourceKey: `trade_fair:exhibit-${randomUUID().replace(/\d/gu, "a")}`, label: 'Synthetic exhibit',
+        config: { algolia: { appId: 'isolatedfair', indexName: 'events' } },
+      },
+    });
+    let current = fields;
+    const registry = new SourceAdapterRegistry().register({
+      providerKey: 'trade_fair',
+      fetch: async () => [{ ...company, fields: current }],
+    });
+    const service = new AcquisitionService({ prisma: app as unknown as PrismaService, registry, platformWriter: writer });
+    return {
+      source,
+      acquire: (next?: Record<string, unknown>) => {
+        if (next) current = next;
+        return service.acquire(source.id);
+      },
+      entity: () => admin.sourceEntity.findFirstOrThrow({ where: { sourceId: source.id } }),
+      changes: async () => (await admin.sourceEntityChange.findMany({
+        where: { sourceId: source.id }, orderBy: [{ createdAt: 'asc' }, { changeType: 'asc' }],
+      })).map((row) => row.changeType),
+    };
+  }
+
+  async function tenant<T>(fn: (tx: Prisma.TransactionClient) => Promise<T>) {
+    return app.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT set_config('app.current_workspace_id', ${ws}, true)`;
+      return fn(tx);
+    });
+  }
+
+  it('rejects flat/nested plaintext and contact-shaped rows with check constraints', async () => {
+    const run = await collect();
+    await run.acquire();
+    const entity = await run.entity();
+    for (const cleaned of [{ email }, { phone }, { description: 'Unknown text' }, { products: [{ phone }] }]) {
+      await expect(admin.$executeRaw`
+        UPDATE source_entity SET cleaned = ${JSON.stringify(cleaned)}::jsonb WHERE id = ${entity.id}::uuid
+      `).rejects.toMatchObject({ meta: { code: '23514' } });
+    }
+    await expect(admin.$executeRaw`UPDATE source_entity SET entity_kind = 'contact' WHERE id = ${entity.id}::uuid`)
+      .rejects.toMatchObject({ meta: { code: '23514' } });
+    await expect(app.sourceEntityContact.findMany()).rejects.toThrow();
+    await expect(app.platformContactTombstone.findMany()).rejects.toThrow();
+    await expect(app.$queryRaw`SELECT public.platform_contact_write_allowed_v1(ARRAY['invalid'], 'invalid')`)
+      .rejects.toMatchObject({ meta: { code: '42501' } });
+    await expect(app.$queryRaw`SELECT public.erase_platform_contacts_v1(ARRAY['invalid'], 'invalid')`)
+      .rejects.toMatchObject({ meta: { code: '42501' } });
+    await expect(tenant((tx) => tx.$queryRaw`SELECT public.erase_platform_contacts_v1(ARRAY['invalid'], 'invalid')`))
+      .rejects.toMatchObject({ meta: { code: '23514' } });
+  });
+
+  it('keeps the legacy company read shape and fences legacy acquisition writes after migration', async () => {
+    const run = await collect({ products: ['Pump'], email });
+    await run.acquire();
+    const entity = await run.entity();
+    const [companyRow] = await app.$queryRaw<{ name: string; cleaned: Record<string, unknown> }[]>`
+      SELECT name, cleaned FROM source_entity WHERE id = ${entity.id}::uuid
+    `;
+    expect(companyRow).toEqual({ name: company.name, cleaned: { products: ['Pump'] } });
+    await expect(writer.$executeRaw`
+      UPDATE source_entity SET cleaned = cleaned || jsonb_build_object('email', ${email}::text)
+      WHERE id = ${entity.id}::uuid
+    `).rejects.toMatchObject({ meta: { code: '23514' } });
+    await expect(writer.$executeRaw`
+      INSERT INTO source_entity_change (id, source_id, external_id, change_type)
+      VALUES (${randomUUID()}::uuid, ${run.source.id}::uuid, ${entity.externalId}, 'UPDATED')
+    `).rejects.toMatchObject({ meta: { code: '23502' } });
+  });
+
+  it('fails closed for missing or mismatched keys, and uses random IVs and row-bound ciphertext', async () => {
+    const run = await collect({ email });
+    vi.stubEnv('PII_KEYRING_JSON', undefined);
+    await expect(run.acquire()).rejects.toThrow('PII_KEYRING_JSON');
+    expect(await admin.sourceEntity.count({ where: { sourceId: run.source.id } })).toBe(0);
+    setActive('initial');
+    await run.acquire();
+    const row = await run.entity();
+    const one = protectSourceContact(row.id, { email })!;
+    const two = protectSourceContact(row.id, { email })!;
+    expect(one.ciphertext).not.toBe(two.ciphertext);
+    expect(one.fingerprint).toBe(two.fingerprint);
+    expect(one.fingerprint).not.toBe(protectSourceContact(randomUUID(), { email })!.fingerprint);
+    expect(() => decryptSourceContact(randomUUID(), one.ciphertext)).toThrow();
+    expect(() => decryptPlatformPii(one.ciphertext, {
+      scope: 'source_channel_record', purpose: `${PII_PURPOSE.SOURCE_ENTITY_CONTACT}.${row.id}`,
+    })).toThrow();
+    expect(decryptSourceContact(row.id, one.ciphertext)).toMatchObject({ email });
+    const original = process.env.PLATFORM_CONTACT_ERASURE_KEY;
+    vi.stubEnv('PLATFORM_CONTACT_ERASURE_KEY', undefined);
+    try {
+      await expect(run.acquire()).rejects.toThrow('PLATFORM_CONTACT_ERASURE_KEY_REQUIRED');
+      vi.stubEnv('PLATFORM_CONTACT_ERASURE_KEY', randomBytes(32).toString('base64'));
+      await expect(run.acquire()).rejects.toThrow('PLATFORM_CONTACT_ERASURE_KEY_MISMATCH');
+    } finally {
+      vi.stubEnv('PLATFORM_CONTACT_ERASURE_KEY', original);
+    }
+  });
+
+  it('keeps observation and expiry clocks independent and preserves event semantics across rotation', async () => {
+    await admin.sourcePolicy.create({ data: {
+      domain: home, sourceType: 'trade_fair', allowedPurpose: ['discovery'], retentionDays: 3,
+    } });
+    const run = await collect({ products: ['Pump'], email, phone });
+    await run.acquire();
+    const entity = await run.entity();
+    const contact = () => writer.sourceEntityContact.findUniqueOrThrow({ where: { sourceEntityId: entity.id } });
+    const first = await contact();
+    expect(first.expiresAt.getTime() - first.observedAt.getTime()).toBe(3 * 86_400_000);
+    await run.acquire({ products: ['Valve'] });
+    expect(await contact()).toEqual(first);
+    expect(await run.changes()).toEqual(['ADDED', 'PRODUCTS_CHANGED']);
+
+    setActive('rotated');
+    await run.acquire({ products: ['Valve'], email, phone });
+    expect(await run.changes()).toEqual(['ADDED', 'PRODUCTS_CHANGED']);
+    expect((await contact()).ciphertext).toMatch(/^enc:v2:rotated:/u);
+    expect((await contact()).observedAt.getTime()).toBeGreaterThan(first.observedAt.getTime());
+    expect((await contact()).erasureKeys).toEqual(first.erasureKeys);
+    const beforeChange = await run.entity();
+    await run.acquire({ products: ['Valve'], email: 'synthetic2@example.test', phone });
+    expect(await run.changes()).toEqual(['ADDED', 'PRODUCTS_CHANGED', 'CONTACT_CHANGED']);
+    const afterChange = await run.entity();
+    expect(afterChange.contentHash).toBe(beforeChange.contentHash);
+    expect(afterChange.lastSeenFetchId).not.toBe(beforeChange.lastSeenFetchId);
+
+    setActive('initial');
+    const beforeRewrite = await contact();
+    expect(await reencryptSourceEntityContacts(writer, 'initial', false)).toBeGreaterThan(0);
+    const rewritten = await contact();
+    expect(rewritten.ciphertext).toMatch(/^enc:v2:initial:/u);
+    expect(rewritten.observedAt).toEqual(beforeRewrite.observedAt);
+    expect(rewritten.expiresAt).toEqual(beforeRewrite.expiresAt);
+    expect(await run.changes()).toEqual(['ADDED', 'PRODUCTS_CHANGED', 'CONTACT_CHANGED']);
+  });
+
+  it('serializes concurrent fetches for the same company', async () => {
+    const run = await collect({ email: 'parallel@example.test' });
+    const results = await Promise.all([run.acquire(), run.acquire()]);
+    expect(results.map(({ added }) => added).sort()).toEqual([0, 1]);
+    expect(await run.changes()).toEqual(['ADDED']);
+    expect(await admin.sourceEntity.count({ where: { sourceId: run.source.id } })).toBe(1);
+  });
+
+  it('fences in-flight acquisition, erasure retry and restore without resurrecting the person', async () => {
+    const target = { email: 'erase@example.test', phone: '+12025550116', name: 'Synthetic Erasure' };
+    const run = await collect({ email: target.email, phone: target.phone, contact_name: target.name });
+    await run.acquire();
+    const { id } = await run.entity();
+    const before = await writer.sourceEntityContact.findUniqueOrThrow({ where: { sourceEntityId: id } });
+    const identity = { emails: [target.email.toUpperCase()], names: [target.name], phones: [target.phone] };
+    const erase = () => tenant((tx) => erasePlatformContacts(tx, [identity]));
+
+    await expect(tenant(async (tx) => {
+      await erasePlatformContacts(tx, [identity]);
+      throw new Error('interrupt erase');
+    })).rejects.toThrow('interrupt erase');
+    expect(await writer.sourceEntityContact.findUnique({ where: { sourceEntityId: id } })).not.toBeNull();
+
+    // Ensure one actual in-flight transaction holds the fence as the other contender is created.
+    let release!: () => void;
+    let locked!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const acquired = new Promise<void>((resolve) => { locked = resolve; });
+    const inflight = writer.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT public.lock_platform_contact_erasure_v1()::text`;
+      locked();
+      await gate;
+      await putSourceContact(tx, id, protectSourceContact(id, target)!, before.observedAt, before.expiresAt);
+    });
+    await acquired;
+    const erasing = erase();
+    release();
+    await Promise.all([inflight, erasing]);
+    await erase();
+    await run.acquire();
+    expect(await writer.sourceEntityContact.findUnique({ where: { sourceEntityId: id } })).toBeNull();
+    expect(await run.changes()).toEqual(['ADDED']);
+    expect(await admin.platformContactTombstone.count({ where: { blindKey: { in: before.erasureKeys } } }))
+      .toBe(before.erasureKeys.length);
+
+    // Simulate an older backup row restored with a newer tombstone archive.
+    await admin.sourceEntityContact.create({ data: before });
+    const restore = () => admin.$queryRaw<[{ removed: number }]>`
+      SELECT public.reapply_platform_contact_tombstones_v1(5) AS removed
+    `;
+    await expect(restore()).resolves.toEqual([{ removed: 1 }]);
+    await expect(restore()).resolves.toEqual([{ removed: 0 }]);
+  });
+
+  it('hides expired contacts before sweeping and resumes bounded expiry cleanup', async () => {
+    const run = await collect({ email: 'expiring@example.test' });
+    await run.acquire();
+    const { id } = await run.entity();
+    const old = new Date(Date.now() - 3_600_000);
+    const expired = new Date(Date.now() - 500);
+    await admin.sourceEntityContact.update({ where: { sourceEntityId: id }, data: { observedAt: old, expiresAt: expired } });
+    await admin.sourceEntityChange.updateMany({ where: { sourceId: run.source.id }, data: { createdAt: old, expiresAt: expired } });
+    expect(await writer.sourceEntityContact.findUnique({ where: { sourceEntityId: id } })).toBeNull();
+    expect(await admin.sourceEntityContact.count({ where: { sourceEntityId: id } })).toBe(1);
+    await expect(sweepSourceEntityRetention(writer, 1)).resolves.toEqual({ contacts: 1, events: 1 });
+    await expect(sweepSourceEntityRetention(writer, 1)).resolves.toEqual({ contacts: 0, events: 0 });
+    expect(await run.entity()).toMatchObject({ id });
+  });
+
+  it('projects one immutable Raw observation per fetch through the SQL writer', async () => {
+    const run = await collect({ products: ['Pump'], email });
+    await admin.dataProvider.upsert({
+      where: { key: 'trade_fair' }, update: {},
+      create: { key: 'trade_fair', class: 'industry_data' },
+    });
+    async function project() {
+      const entity = await run.entity();
+      const fetch = await admin.sourceFetch.findUniqueOrThrow({ where: { id: entity.lastSeenFetchId! } });
+      const policies = await admin.sourcePolicy.findMany({ where: { domain: home } });
+      const prepared = prepareMonitoredSourceRawBridge({ workspaceId: ws, source: run.source, entity, fetch, policies });
+      const write = () => tenant((tx) => persistMonitoredSourceRawBridge(tx, { workspaceId: ws, prepared }));
+      expect(JSON.stringify(prepared.row.payload)).not.toContain(email);
+      const first = await write();
+      expect(await write()).toEqual(first);
+      return { id: first.id, key: prepared.row.ingestKey, hash: entity.contentHash };
+    }
+    await run.acquire();
+    const first = await project();
+    await run.acquire({ products: ['Pump'], email: 'next@example.test' });
+    const second = await project();
+    expect(second.id).not.toBe(first.id);
+    expect(second.key).not.toBe(first.key);
+    expect(second.hash).toBe(first.hash);
+  });
+
+  it('rejects tenant-supplied contact data and minimizes real website snapshots and events', async () => {
+    expect(() => parseWatchPages([{ url: 'https://north.example/news?email=fixture@example.test' }], 'north.example', true)).toThrow();
+    expect(() => parseWatchPages([{ url: 'https://north.example/news/named-person' }], 'north.example', true)).toThrow();
+    expect(() => parseWatchPages([{ url: 'https://north.example/news', email }], 'north.example', true)).toThrow();
+    const source = await admin.monitoredSource.create({ data: {
+      providerKey: 'web_watch', sourceKey: 'web_watch:north.example', label: 'North',
+      config: { company: { name: 'North', domain: 'north.example' }, pages: [{ url: 'https://north.example/news', kind: 'news' }] },
+    } });
+    let headline = 'Named person first announcement';
+    const service = new WebsiteWatchService({ prisma: app as unknown as PrismaService, platformWriter: writer, fetcher: {
+      fetch: async (url) => ({ url, html: `<script type="application/ld+json">${JSON.stringify({
+        '@type': 'NewsArticle', headline,
+      })}</script><p>${headline.repeat(4)}</p>` }),
+    } });
+    await service.watch(source.id);
+    const first = await admin.sourceEntity.findFirstOrThrow({ where: { sourceId: source.id } });
+    expect(JSON.stringify(first.cleaned)).not.toContain(headline);
+    const shape = first.cleaned as { news_items: string[]; textDigest: string };
+    expect(shape.news_items[0]).toMatch(/^bi:v2:platform-contact:/u);
+    expect(shape.textDigest).toMatch(/^bi:v2:platform-contact:/u);
+    headline = 'Second private name and announcement';
+    expect(await service.watch(source.id)).toMatchObject({ intentEvents: 1 });
+    const event = await admin.sourceEntityChange.findFirstOrThrow({ where: { sourceId: source.id, changeType: 'NEWS_POSTED' } });
+    expect(event.detail).toEqual({ page_kind: 'news', strength: 0.5, evidence: { new_count: 1 } });
+    const identity = companyIdentity({ name: 'North Test Machines Ltd', domain: 'north.example' });
+    const canonical = await tenant((tx) => tx.canonicalCompany.create({
+      data: { workspaceId: ws, name: 'North Test Machines Ltd', domain: 'north.example', dedupeKey: identity.dedupeKey },
+    }));
+    const projection = new IntentProjectionService({
+      prisma: {
+        sourceEntityChange: app.sourceEntityChange,
+        withWorkspace: (_workspaceId: string, fn: (tx: Prisma.TransactionClient) => Promise<unknown>) => tenant(fn),
+      } as unknown as PrismaService,
+    });
+    await expect(projection.projectIntent(ws)).resolves.toEqual({ companiesTouched: 1, eventsProjected: 1 });
+    const projected = await tenant((tx) => tx.canonicalCompany.findUniqueOrThrow({ where: { id: canonical.id } }));
+    expect(projected.attributes).toMatchObject({
+      intent: { events: [{ type: 'NEWS_POSTED', evidence: { new_count: 1 } }] },
+    });
+    expect(JSON.stringify(projected.attributes)).not.toMatch(/bi:v2:|north\.example\/news|private name/iu);
+
+    expect((await admin.sourceEntity.findFirstOrThrow({ where: { sourceId: source.id } })).contentHash).toBe(first.contentHash);
+    expect(platformContactKeyCommitment()).toMatch(/^bi:v2:platform-contact:/u);
+  });
+});

@@ -7,16 +7,21 @@ import {
   ExecutionControlError,
   isExecutionControlError,
 } from '../execution-budget/execution-control-error';
-import { classifyPageKind, extractPageSignals, signalHash, diffPageSignals, PageKind, PageSignals } from './page-signals';
+import { classifyPageKind, extractPageSignals, diffPageSignals, PageKind, PageSignals } from './page-signals';
 import { applyDomainAckConsumerTransactions } from '../durable-results/domain-ack-consumer-bindings';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
 import { PLATFORM_INTENT_PAGES_PER_SOURCE_MAX } from '../platform-authority/platform-execution-contract';
 
-const PARSER_VERSION = 'web-watch/v1';
+import { platformPrivateDigest } from '../compliance/platform-contact-erasure';
+import { contentHashOf } from '../acquisition/clean';
+import { lockMonitoredSource, resolveSourceEntityRetention } from '../acquisition/source-entity-retention';
+import { canonicalizeSuppressionValue } from '../discovery/suppression-value';
+
+const PARSER_VERSION = 'web-watch/company-v2';
 const WEB_WATCH_KEY = 'web_watch';
 type WebsiteWatchWriteDb = Pick<
   PrismaClient,
-  'sourceEntity' | 'sourceEntityChange' | 'sourceFetch' | 'monitoredSource'
+  'sourceEntity' | 'sourceEntityChange' | 'sourceFetch' | 'monitoredSource' | 'sourcePolicy' | '$queryRaw'
 >;
 
 /** monitored_source.config 的 web_watch 形态。 */
@@ -106,8 +111,8 @@ export class WebsiteWatchService {
     if (!config || !config.pages.length) {
       return { sourceId, status: 'SKIPPED', pagesFetched: 0, pagesMissed: 0, added: 0, changed: 0, intentEvents: 0, reason: 'no pages in config' };
     }
-    const companyName = config.company.name || source.label;
-    const companyDomain = config.company.domain || undefined;
+    const companyDomain = config.company.domain;
+    const companyName = companyDomain;
 
     // DAT-011：平台级 source_policy SUSPENDED 域名黑名单——与 enrichSignalsRun/public-web 一致，
     // 抓取前跳过（本引擎是唯一定时对外抓取路径，必须接同一个爬取 kill-switch）。
@@ -125,30 +130,35 @@ export class WebsiteWatchService {
     const fetchRow = await writer.sourceFetch.create({ data: { sourceId, status: 'RUNNING', parserVersion: PARSER_VERSION } });
 
     try {
-    const existing = await prisma.sourceEntity.findMany({ where: { sourceId } });
-    const existingByUrl = new Map(existing.map((e) => [e.externalId, e]));
-    const now = new Date();
-    const changes: Prisma.SourceEntityChangeCreateManyInput[] = [];
-    const mutations: Array<(database: WebsiteWatchWriteDb) => Promise<void>> = [];
-
-    let pagesFetched = 0, pagesMissed = 0, added = 0, changed = 0;
-    const seen = new Set<string>();
-
-    // 逐页处理（网络在事务外，fail-safe：单页失败不影响其余）
-    for (const p of config.pages) {
-      const url = normalizeUrl(p.url);
-      if (!url || seen.has(url)) continue; // 去 config 内重复 URL：否则第二次 prev 落空 → 二次 create 撞 (sourceId,externalId) 唯一约束
-      seen.add(url);
-      const kind = p.kind ?? classifyPageKind(url);
-
-      let page;
+    const observations = new Map<string, { kind: PageKind; signals: PageSignals | null }>();
+    for (const { url, kind: configuredKind } of config.pages) {
+      const externalId = platformPrivateDigest('watch-page-id', JSON.stringify([sourceId, url]));
+      if (observations.has(externalId)) continue;
+      const kind = configuredKind ?? classifyPageKind(url);
       try {
-        page = await fetcher.fetch(url);
+        const page = await fetcher.fetch(url);
+        const signals = page ? extractPageSignals(page.html, kind, url, (purpose, value) =>
+          platformPrivateDigest('watch-page-' + purpose, JSON.stringify([sourceId, externalId, value]))) : null;
+        observations.set(externalId, { kind, signals });
       } catch (error) {
         if (error instanceof BudgetExceededError || isExecutionControlError(error)) throw error;
-        page = null;
+        observations.set(externalId, { kind, signals: null });
       }
-      const prev = existingByUrl.get(url);
+    }
+
+    const durableReceipts = this.deps.durableReceipts ?? [];
+    const persist = async (database: WebsiteWatchWriteDb): Promise<WatchResult> => {
+    await lockMonitoredSource(database, sourceId);
+    const existing = await database.sourceEntity.findMany({ where: { sourceId } });
+    const existingById = new Map(existing.map((e) => [e.externalId, e]));
+    const now = new Date();
+    const retention = await resolveSourceEntityRetention(database, companyDomain);
+    const changes: Omit<Prisma.SourceEntityChangeCreateManyInput, 'expiresAt'>[] = [];
+    const mutations: Array<(database: WebsiteWatchWriteDb) => Promise<void>> = [];
+    let pagesFetched = 0, pagesMissed = 0, added = 0, changed = 0;
+
+    for (const [externalId, { kind, signals: page }] of observations) {
+      const prev = existingById.get(externalId);
 
       if (!page) {
         // miss：连续缺席累计到阈值才判页面下线（防临时抓取失败误杀）
@@ -159,7 +169,7 @@ export class WebsiteWatchService {
             mutations.push(async (database) => {
               await database.sourceEntity.update({ where: { id: prev.id }, data: { withdrawnAt: now, missCount: MISS_THRESHOLD } });
             });
-            changes.push({ sourceId, fetchId: fetchRow.id, externalId: url, changeType: 'REMOVED', detail: { page_kind: kind } as Prisma.InputJsonValue });
+            changes.push({ sourceId, fetchId: fetchRow.id, externalId, changeType: 'REMOVED', detail: { page_kind: kind } as Prisma.InputJsonValue });
           } else {
             mutations.push(async (database) => {
               await database.sourceEntity.update({ where: { id: prev.id }, data: { missCount: miss } });
@@ -170,41 +180,43 @@ export class WebsiteWatchService {
       }
 
       pagesFetched += 1;
-      const signals = extractPageSignals(page.html, kind, url);
-      const hash = signalHash(signals);
-      const cleaned = { page_kind: kind, url, ...signals } as unknown as Prisma.InputJsonValue;
+      const signals = page;
+      const hash = contentHashOf({
+        version: 'monitored-web-company/v2', domain: companyDomain, kind, ...signalSummary(signals),
+      });
+      const cleaned = storedPageSignals(signals);
 
       if (!prev) {
         // 首见页 = 基线快照（不发 intent 事件，避免初次监控刷屏；当前态存 cleaned 供 projection 读）
         mutations.push(async (database) => {
           await database.sourceEntity.create({ data: {
-            sourceId, externalId: url, entityKind: 'web_page',
-            name: companyName, domain: companyDomain ?? null, country: source.region ?? null,
-            cleaned, contentHash: hash, firstSeenAt: now, lastSeenAt: now,
+            sourceId, externalId, entityKind: 'web_page',
+            name: companyName, domain: companyDomain ?? null, country: null,
+            cleaned, contentHash: hash, firstSeenAt: now, lastSeenAt: now, lastSeenFetchId: fetchRow.id,
           } });
         });
         added += 1;
-        changes.push({ sourceId, fetchId: fetchRow.id, externalId: url, changeType: 'ADDED', detail: { page_kind: kind, baseline: signalSummary(signals) } as Prisma.InputJsonValue });
+        changes.push({ sourceId, fetchId: fetchRow.id, externalId, changeType: 'ADDED', detail: { page_kind: kind, baseline: signalSummary(signals) } as Prisma.InputJsonValue });
         continue;
       }
 
-      if (!prev.withdrawnAt && prev.contentHash === hash) {
+      const priorSignals = pageSignalsOf(prev.cleaned);
+      if (!prev.withdrawnAt && prev.contentHash === hash && contentHashOf(storedPageSignals(priorSignals)) === contentHashOf(cleaned)) {
         mutations.push(async (database) => {
-          await database.sourceEntity.update({ where: { id: prev.id }, data: { lastSeenAt: now, missCount: 0 } });
+          await database.sourceEntity.update({ where: { id: prev.id }, data: { lastSeenAt: now, lastSeenFetchId: fetchRow.id, missCount: 0 } });
         });
         continue;
       }
 
       // 变化：diff 出具体 intent 增量（页面复活 withdrawnAt→回归，视作 ADDED 基线不发增量）
       if (prev.withdrawnAt) {
-        changes.push({ sourceId, fetchId: fetchRow.id, externalId: url, changeType: 'ADDED', detail: { page_kind: kind, revived: true, baseline: signalSummary(signals) } as Prisma.InputJsonValue });
+        changes.push({ sourceId, fetchId: fetchRow.id, externalId, changeType: 'ADDED', detail: { page_kind: kind, revived: true, baseline: signalSummary(signals) } as Prisma.InputJsonValue });
       } else {
-        const prevSignals = pageSignalsOf(prev.cleaned);
-        for (const d of diffPageSignals(prevSignals, signals)) {
+        for (const d of diffPageSignals(priorSignals, signals)) {
           changes.push({
-            sourceId, fetchId: fetchRow.id, externalId: url,
+            sourceId, fetchId: fetchRow.id, externalId,
             changeType: d.changeType,
-            detail: { page_kind: kind, url, strength: d.strength, evidence: d.evidence, company: companyName } as Prisma.InputJsonValue,
+            detail: { page_kind: kind, strength: d.strength, evidence: safeWebsiteEvidence(d.evidence) } as Prisma.InputJsonValue,
           });
         }
         changed += 1;
@@ -212,14 +224,14 @@ export class WebsiteWatchService {
       mutations.push(async (database) => {
         await database.sourceEntity.update({
           where: { id: prev.id },
-          data: { cleaned, contentHash: hash, name: companyName, domain: companyDomain ?? prev.domain, lastSeenAt: now, withdrawnAt: null, missCount: 0 },
+          data: { cleaned, contentHash: hash, name: companyName, domain: companyDomain ?? prev.domain, lastSeenAt: now, lastSeenFetchId: fetchRow.id, withdrawnAt: null, missCount: 0 },
         });
       });
     }
 
     // 从 config 移除的旧页（不再监控）→ 标退出（不发 REMOVED intent，纯清理）
     for (const e of existing) {
-      if (seen.has(e.externalId) || e.withdrawnAt) continue;
+      if (observations.has(e.externalId) || e.withdrawnAt) continue;
       mutations.push(async (database) => {
         await database.sourceEntity.update({ where: { id: e.id }, data: { withdrawnAt: now } });
       });
@@ -230,10 +242,12 @@ export class WebsiteWatchService {
       sourceId, status: 'DONE', pagesFetched, pagesMissed,
       added, changed, intentEvents,
     };
-    const durableReceipts = this.deps.durableReceipts ?? [];
-    const persist = async (database: WebsiteWatchWriteDb): Promise<WatchResult> => {
       for (const mutation of mutations) await mutation(database);
-      if (changes.length) await database.sourceEntityChange.createMany({ data: changes });
+      if (changes.length) await database.sourceEntityChange.createMany({
+        data: changes.map((change) => ({
+          ...change, createdAt: now, expiresAt: new Date(now.getTime() + retention.events),
+        })),
+      });
       await database.sourceFetch.update({
         where: { id: fetchRow.id },
         data: {
@@ -253,10 +267,8 @@ export class WebsiteWatchService {
       });
       return watchResult;
     };
-    if (!durableReceipts.length) {
-      return persist(writer as unknown as WebsiteWatchWriteDb);
-    }
-    return writer.$transaction(async (transaction) => {
+    return await writer.$transaction(async (transaction) => {
+      if (!durableReceipts.length) return persist(transaction);
       const result = await applyDomainAckConsumerTransactions({
         transaction,
         acknowledgements: durableReceipts.map(({ producerId, receipt }) => ({
@@ -271,6 +283,7 @@ export class WebsiteWatchService {
           const prior = await database.sourceFetch.findFirst({
             where: {
               status: 'DONE',
+              sourceId,
               executionOperationIds: { equals: operationIds },
             },
             orderBy: { finishedAt: 'desc' },
@@ -289,7 +302,7 @@ export class WebsiteWatchService {
         },
       });
       return result.value;
-    });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 60_000 });
     } catch (error) {
       await markSourceFetchFailed(writer, fetchRow.id);
       throw error;
@@ -310,7 +323,7 @@ export class WebsiteWatchService {
     if (!sources.length) return { deleted: 0 };
     const sourceIds = sources.map((s) => s.id);
     const res = await writer.sourceEntityChange.deleteMany({
-      where: { sourceId: { in: sourceIds }, createdAt: { lt: cutoff } },
+      where: { sourceId: { in: sourceIds }, createdAt: { lt: cutoff }, expiresAt: { lte: now } },
     });
     let reapedFetches = 0;
     if (typeof writer.sourceFetch?.updateMany === 'function') {
@@ -342,42 +355,75 @@ async function markSourceFetchFailed(
     .catch(() => undefined);
 }
 
+const PAGE_KINDS = new Set<string>(['careers', 'products', 'sourcing', 'news', 'generic']);
+const TENANT_ROUTE = /^(?:\/(?:[a-z]{2}(?:[-_][a-z]{2})?\/)?(?:(?:company|corporate|principles|partners)\/)*(?:careers?|jobs?|products?|solutions?|suppliers?|procurement|sourcing|news|newsroom|press|einkauf|lieferanten)\/?|\/)$/iu;
+
+export function parseWatchPages(raw: unknown, domain: string, tenantInput = false): WebWatchConfig['pages'] {
+  if (!Array.isArray(raw)) throw new Error('WEB_WATCH_CONFIG_INVALID');
+  return raw.slice(0, PLATFORM_INTENT_PAGES_PER_SOURCE_MAX).map((page: unknown) => {
+    if (!page || typeof page !== 'object' || Array.isArray(page) ||
+        Object.keys(page).some((key) => key !== 'url' && key !== 'kind')) {
+      throw new Error('WEB_WATCH_CONFIG_INVALID');
+    }
+    const { url, kind } = page as Record<string, unknown>;
+    const u = typeof url === 'string' && url.length <= 2048 ? URL.parse(url) : null;
+    if (!u || (u.protocol !== 'https:' && u.protocol !== 'http:') ||
+      u.hostname.replace(/^www\./u, '') !== domain || u.username || u.password || u.search || u.hash || u.port ||
+      (tenantInput && !TENANT_ROUTE.test(u.pathname)) ||
+      (kind !== undefined && (typeof kind !== 'string' || !PAGE_KINDS.has(kind)))) {
+      throw new Error('WEB_WATCH_CONFIG_INVALID');
+    }
+    return { url: u.toString(), ...(kind ? { kind: kind as PageKind } : {}) };
+  });
+}
+
 function parseConfig(raw: unknown): WebWatchConfig | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const o = raw as Record<string, unknown>;
-  const company = (o.company ?? {}) as Record<string, unknown>;
-  const pages = Array.isArray(o.pages) ? o.pages : [];
-  const cleanPages = pages
-    .map((p) => (p && typeof p === 'object' ? (p as Record<string, unknown>) : null))
-    .filter((p): p is Record<string, unknown> => !!p && typeof p.url === 'string')
-    .map((p) => ({ url: String(p.url), kind: typeof p.kind === 'string' ? (p.kind as PageKind) : undefined }))
-    .slice(0, PLATFORM_INTENT_PAGES_PER_SOURCE_MAX);
-  return { company: { name: String(company.name ?? ''), domain: String(company.domain ?? '') }, pages: cleanPages };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) ||
+    Object.keys(raw).some((key) => key !== 'company' && key !== 'pages')) return null;
+  const { company, pages } = raw as Partial<WebWatchConfig>;
+  if (!company || typeof company !== 'object' || Object.keys(company).some((key) => key !== 'name' && key !== 'domain') ||
+    typeof company.domain !== 'string') return null;
+  const domain = canonicalizeSuppressionValue('domain', company.domain);
+  if (!domain || domain !== company.domain) return null;
+  return { company: { name: domain, domain }, pages: parseWatchPages(pages, domain) };
 }
 
-function normalizeUrl(raw: string): string | null {
-  try {
-    const u = new URL(raw.trim());
-    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
-    u.hash = '';
-    return u.toString();
-  } catch {
-    return null;
-  }
-}
-
-/** source_entity.cleaned (Json) → PageSignals（读回上次快照做 diff）。 */
-function pageSignalsOf(cleaned: unknown): PageSignals {
-  const c = (cleaned ?? {}) as Record<string, unknown>;
+function storedPageSignals(s: PageSignals) {
   return {
-    kind: (typeof c.page_kind === 'string' ? c.page_kind : 'generic') as PageKind,
-    hiring: c.hiring as PageSignals['hiring'],
-    products: Array.isArray(c.products) ? (c.products as string[]) : undefined,
-    product_links: Array.isArray(c.product_links) ? (c.product_links as string[]) : undefined,
-    sourcing: c.sourcing as PageSignals['sourcing'],
-    news: c.news as PageSignals['news'],
-    textDigest: typeof c.textDigest === 'string' ? c.textDigest : undefined,
+    kind: s.kind,
+    ...prune({
+      hiring: s.hiring ? { open_roles: s.hiring.open_roles, has_buying_role: s.hiring.has_buying_role } : undefined,
+      products: s.products, product_links: s.product_links,
+      sourcing: s.sourcing?.terms, news_items: s.news?.items, textDigest: s.textDigest,
+    }),
+  } as Prisma.InputJsonObject;
+}
+
+function pageSignalsOf(cleaned: unknown): PageSignals {
+  const c = cleaned as Record<string, unknown>;
+  const hiring = c.hiring as Omit<NonNullable<PageSignals['hiring']>, 'titles'> | undefined;
+  return {
+    kind: c.kind as PageKind,
+    hiring: hiring ? { ...hiring, titles: [] } : undefined,
+    products: c.products as string[] | undefined,
+    product_links: c.product_links as string[] | undefined,
+    sourcing: Array.isArray(c.sourcing) ? { terms: c.sourcing } : undefined,
+    news: Array.isArray(c.news_items) ? { items: c.news_items } : undefined,
+    textDigest: c.textDigest as string | undefined,
   };
+}
+
+export function safeWebsiteEvidence(evidence: unknown): Record<string, number | boolean | string[]> {
+  if (!evidence || typeof evidence !== 'object') return {};
+  const allowed = new Set(['become_a_supplier', 'supplier_program', 'rfq', 'rfp_tender', 'seeking_suppliers']);
+  return Object.fromEntries(Object.entries(evidence).flatMap(([key, value]) => {
+    if (['from', 'to', 'added', 'new_count'].includes(key) && Number.isSafeInteger(value) && value >= 0) return [[key, value]];
+    if (key === 'has_buying_role' && typeof value === 'boolean') return [[key, value]];
+    if (['opened_terms', 'all_terms'].includes(key) && Array.isArray(value)) {
+      return [[key, value.filter((term: string) => allowed.has(term))]];
+    }
+    return [];
+  }));
 }
 
 /** 基线/复活时存的信号概要（不含 textDigest 指纹，人读友好）。 */

@@ -1,3 +1,4 @@
+import { MONITORED_COMPANY_PARSER_VERSION } from "../acquisition/clean";
 import {
   isContactFreeText,
   isCompanySourceHost,
@@ -267,7 +268,7 @@ function validGenericExternalId(value: unknown): value is string {
   );
 }
 
-function validExternalId(providerKey: string, value: unknown): value is string {
+function validExternalId(providerKey: string, value: unknown, monitored = false): value is string {
   if (
     typeof value !== "string" ||
     Buffer.byteLength(value, "utf8") > 256 ||
@@ -276,6 +277,8 @@ function validExternalId(providerKey: string, value: unknown): value is string {
   ) {
     return false;
   }
+  // An exact company observation digest can contain a long run of digits.
+  if (providerKey === "trade_fair" && monitored) return /^monitored:[0-9a-f]{64}$/u.test(value);
   switch (providerKey) {
     case "wikidata":
       return /^wikidata:Q[1-9]\d{0,15}$/u.test(value);
@@ -871,7 +874,8 @@ function validProviderBindings(
       const monitored = record(payload.monitoredSource);
       return typeof payload.externalId === "string" &&
         (monitored
-          ? /^monitored:[0-9a-f]{64}$/u.test(payload.externalId)
+          ? /^monitored:[0-9a-f]{64}$/u.test(payload.externalId) &&
+            record(payload.provenance)?.parserVersion === MONITORED_COMPANY_PARSER_VERSION
           : payload.externalId.startsWith(
               `${String(attributes.source_fair)}:`,
             ));
@@ -1035,7 +1039,7 @@ export function validateRawSourceProviderPayload(
     return { ok: false, reason: "PROVIDER_PAYLOAD_SCHEMA_INVALID" };
   }
   const checks: ReadonlyArray<readonly [string, boolean]> = [
-    ["externalId", governed.externalId === undefined || validExternalId(providerKey, governed.externalId)],
+    ["externalId", governed.externalId === undefined || validExternalId(providerKey, governed.externalId, governed.monitoredSource !== undefined)],
     ["companyName", validCompanyName(governed.name)],
     ["domain", governed.domain === undefined || validDomain(governed.domain)],
     ["country", governed.country === undefined ||

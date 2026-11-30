@@ -95,7 +95,7 @@ describe("TenantProjectionService Raw Source bridge", () => {
             id: FETCH,
             sourceId: SOURCE,
             status: "DONE",
-            parserVersion: "acquisition/v1",
+            parserVersion: "acquisition/company-v2",
             finishedAt: new Date("2026-08-25T16:31:00.000Z"),
           },
         ]),
@@ -120,7 +120,7 @@ describe("TenantProjectionService Raw Source bridge", () => {
       service.projectSource(WORKSPACE, SOURCE),
     ).resolves.toMatchObject({
       projected: 1,
-      personalContactsWithheld: 1,
+      personalContactsWithheld: 0,
     });
     expect(writerCommands).toHaveLength(1);
     expect(identityCreate).toHaveBeenCalledWith(
@@ -185,7 +185,7 @@ describe("TenantProjectionService Raw Source bridge", () => {
       id: FETCH,
       sourceId: SOURCE,
       status: "DONE",
-      parserVersion: "acquisition/v1",
+      parserVersion: "acquisition/company-v2",
       finishedAt: new Date("2026-08-25T16:31:00.000Z"),
     };
     let fetch = firstFetch;

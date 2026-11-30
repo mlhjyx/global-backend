@@ -158,6 +158,11 @@ describe('website-watch-register-command (Wave 3 Issue #2 auto watch registratio
     expect(createdRows[0]).toMatchObject({
       providerKey: 'web_watch',
       sourceKey: 'web_watch:aboenergy.com',
+      label: 'aboenergy.com 官网监控',
+      config: {
+        company: { name: 'aboenergy.com', domain: 'aboenergy.com' },
+        pages: [{ url: 'https://aboenergy.com/', kind: 'generic' }],
+      },
       status: 'ACTIVE',
       region: 'DE',
     });

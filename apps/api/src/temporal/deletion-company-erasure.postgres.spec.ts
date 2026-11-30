@@ -1,12 +1,13 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { Prisma, PrismaClient } from '@prisma/client';
 import Ajv2020 from 'ajv/dist/2020';
 import addFormats from 'ajv-formats';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { PrismaService } from '../prisma/prisma.service';
 import { validateIntegrationEvent } from '../relay/event-registry';
+import { protectSourceContact } from '../acquisition/source-entity-contact';
 import { createDeletionActivities } from './deletion.activities';
 
 const ownerUrl = process.env.DELETION_COMPANY_ERASURE_TEST_DATABASE_URL;
@@ -61,6 +62,7 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
     let app: PrismaClient;
     const wsA = randomUUID();
     const wsB = randomUUID();
+    const sourceKey = `trade_fair:dsr-fixture-${randomUUID()}`;
 
     function appPrismaService(): PrismaService {
       return {
@@ -79,6 +81,10 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
     }
 
     beforeAll(async () => {
+      vi.stubEnv('PLATFORM_CONTACT_ERASURE_KEY', randomBytes(32).toString('base64'));
+      vi.stubEnv('PII_KEYRING_JSON', JSON.stringify({ activeKeyId: 'fixture', keys: {
+        fixture: randomBytes(32).toString('base64'),
+      } }));
       owner = new PrismaClient({ datasources: { db: { url: ownerUrl } } });
       app = new PrismaClient({ datasources: { db: { url: appUrl } } });
       await owner.$executeRaw`
@@ -90,6 +96,7 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
 
     afterAll(async () => {
       if (owner) {
+        await owner.monitoredSource.deleteMany({ where: { sourceKey } });
         const wsIds = [wsA, wsB];
         await owner.$executeRaw`DELETE FROM personal_artifact_cleanup_command WHERE workspace_id = ANY(${wsIds}::uuid[])`;
         await owner.$executeRaw`DELETE FROM generic_operation_artifact_subject_tombstone_audit WHERE workspace_id = ANY(${wsIds}::uuid[])`;
@@ -109,6 +116,7 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
         await owner.$executeRaw`DELETE FROM workspace WHERE id = ANY(${wsIds}::uuid[])`;
       }
       await Promise.all([owner?.$disconnect(), app?.$disconnect()]);
+      vi.unstubAllEnvs();
     });
 
     it('keeps direct DELETE on lead_outreach_draft denied to app_user and guards purge_workspace_company_outreach_drafts_v1', async () => {
@@ -253,7 +261,23 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
         VALUES (${contactStraggler}::uuid, ${wsA}::uuid, ${companyA}::uuid, 'Straggler Contact', 'straggler-k', now())
       `;
 
+      const platformSource = await owner.monitoredSource.create({
+        data: { sourceKey, providerKey: 'trade_fair', config: {}, label: 'Synthetic public exhibitor' },
+      });
+      const platformEntity = await owner.sourceEntity.create({
+        data: { sourceId: platformSource.id, externalId: 'exhibitor', name: 'Synthetic company', cleaned: {}, contentHash: 'e'.repeat(64) },
+      });
+      const encrypted = protectSourceContact(platformEntity.id, { name: 'Straggler Contact' })!;
+      await owner.sourceEntityContact.create({ data: {
+        sourceEntityId: platformEntity.id,
+        ciphertext: encrypted.ciphertext, fingerprint: encrypted.fingerprint, erasureKeys: encrypted.erasureKeys,
+        observedAt: new Date(), expiresAt: new Date(Date.now() + 86_400_000),
+      } });
+
       const counts = await activities.eraseSubject({ input, located });
+      expect(await owner.sourceEntityContact.count({ where: { sourceEntityId: platformEntity.id } })).toBe(0);
+      expect(await owner.platformContactTombstone.count({ where: { blindKey: { in: encrypted.erasureKeys } } }))
+        .toBe(encrypted.erasureKeys.length);
       expect(counts).toMatchObject({ contactsErased: 2, companiesSuppressed: 1 });
 
       await activities.completeDeletion({ input, located });

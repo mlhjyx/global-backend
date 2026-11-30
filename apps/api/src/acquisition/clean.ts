@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { normalizeDomain } from '../discovery/identity';
 
+export const MONITORED_COMPANY_PARSER_VERSION = 'acquisition/company-v2';
+
 /**
  * 采集数据清洗（源无关）。把适配器返回的原始记录洗成规范、去噪、可 diff 的结构：
  * 归一域名、规整名称、校验邮箱/电话、去重产品，并**给邮箱分级**（职能 vs 人名）供合规门用。
@@ -23,6 +25,7 @@ export interface CleanedEntity {
   country?: string;
   cleaned: Record<string, unknown>;
   contentHash: string;
+  contact: { email?: string; phone?: string; name?: string; title?: string };
   /** 清洗后是否含可识别自然人的联系方式（人名邮箱/直拨）→ 触发 GDPR 合规门 */
   personalData: boolean;
 }
@@ -102,32 +105,42 @@ function stableStringify(o: unknown): string {
  * 但 email/phone/products 走本模块的清洗器统一处理并分级。
  */
 export function cleanEntity(raw: RawSourceEntity): CleanedEntity | null {
-  const name = cleanName(raw.name);
-  if (!name) return null;
-  const domain = raw.website ? normalizeDomain(raw.website) ?? undefined : undefined;
-  const country = raw.country?.trim() || undefined;
+  const name = companyText(raw.name, 256);
+  if (!name || !/^[A-Za-z0-9_-]{1,128}$/.test(raw.externalId)) return null;
+  const domain = typeof raw.website === 'string' ? normalizeDomain(raw.website) ?? undefined : undefined;
+  const country = companyText(raw.country, 128);
   const f = raw.fields ?? {};
 
-  const email = cleanEmail(f.email as string | undefined);
-  const phone = cleanPhone(f.phone as string | undefined);
-  const products = cleanStringList(f.products);
+  const email = cleanEmail(typeof f.email === 'string' ? f.email : undefined);
+  const phone = typeof f.phone === 'string' ? f.phone.slice(0, 128).trim() : undefined;
+  const products = cleanStringList(f.products)
+    .flatMap((value) => companyText(value, 256) ?? [])
+    .sort();
 
-  const cleaned: Record<string, unknown> = pruneUndefined({
-    email: email?.value,
-    email_kind: email?.kind,
-    phone,
-    stand: typeof f.stand === 'string' ? f.stand.trim() : undefined,
-    hall: typeof f.hall === 'string' ? f.hall.trim() : undefined,
+  const cleaned = pruneUndefined({
+    stand: companyText(f.stand, 128),
+    hall: companyText(f.hall, 128),
     products: products.length ? products : undefined,
     hiring: f.hiring === true ? true : undefined,
-    description: typeof f.description === 'string' ? f.description.slice(0, 500).trim() || undefined : undefined,
-    source_fair: f.source_fair,
-    source_kind: f.source_kind,
+    source_fair: companyText(f.source_fair, 128),
+    source_kind: companyText(f.source_kind, 128),
   });
+  const contentHash = contentHashOf({ version: 'monitored-company/v2', name, domain, country, cleaned });
+  return {
+    externalId: raw.externalId, name, domain, country, cleaned, contentHash,
+    contact: {
+      email: email?.value, phone,
+      name: companyText(f.contact_name, 256), title: companyText(f.contact_title, 256),
+    },
+    personalData: email?.kind === 'personal',
+  };
+}
 
-  const personalData = email?.kind === 'personal';
-  const contentHash = contentHashOf({ name, domain, country, ...cleaned });
-  return { externalId: raw.externalId, name, domain, country, cleaned, contentHash, personalData };
+function companyText(value: unknown, cap: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const text = cleanName(value);
+  if (!text || [...text].length > cap || /[@\p{Cc}]|[+][0-9][0-9 ()-]{5,}/u.test(text)) return undefined;
+  return text;
 }
 
 function pruneUndefined(o: Record<string, unknown>): Record<string, unknown> {

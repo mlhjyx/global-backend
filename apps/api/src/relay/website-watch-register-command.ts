@@ -213,9 +213,9 @@ export async function dispatchWebsiteWatchRegisterCommand(
         data: {
           providerKey: WEB_WATCH_PROVIDER_KEY,
           sourceKey,
-          label: `${company.name} 官网监控`,
+          label: `${company.domain} 官网监控`,
           config: {
-            company: { name: company.name, domain: company.domain },
+            company: { name: company.domain, domain: company.domain },
             pages: [{ url: `https://${company.domain}/`, kind: 'generic' }],
           } as unknown as Prisma.InputJsonValue,
           cadence: {

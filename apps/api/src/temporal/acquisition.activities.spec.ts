@@ -153,6 +153,7 @@ describe('acquisition activities — platform authority lifecycle', () => {
       fetch,
     });
     const tx = {
+      $queryRaw: vi.fn(async () => []),
       sourceEntity: {
         findMany: vi.fn(async () => []),
         createMany: vi.fn(async () => ({ count: 1 })),
@@ -239,6 +240,7 @@ describe('acquisition activities — platform authority lifecycle', () => {
       }),
     });
     const tx = {
+      $queryRaw: vi.fn(async () => []),
       sourceEntity: {
         findMany: vi.fn(), createMany: vi.fn(), update: vi.fn(),
       },
@@ -260,7 +262,7 @@ describe('acquisition activities — platform authority lifecycle', () => {
       registry,
       budgetStore: { attestAuthorized: vi.fn(async () => undefined) } as never,
       platformWriter: {
-        sourceFetch: { create: vi.fn(async () => ({ id: 'fetch-2' })) },
+        sourceFetch: { create: vi.fn(async () => ({ id: 'fetch-2' })), updateMany: vi.fn(async () => ({ count: 1 })) },
         $transaction: vi.fn(async (callback: (transaction: typeof tx) => Promise<unknown>) =>
           callback(tx)),
       } as never,

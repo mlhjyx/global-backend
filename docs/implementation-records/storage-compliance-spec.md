@@ -148,3 +148,15 @@ interface DataRightsDecision {
 - **MEDIUM dataClass 回填漏存量联系人 PII**：email/phone/linkedin 证据留 green。**修**：回填 `field IN (person.profile,email,phone,linkedin,email.guess)` 一律 red（SQL 无法廉价区分职能/人名邮箱，保守偏严）。
 - **LOW 问责记录可硬删**：lia_record/article14_notice 未 REVOKE DELETE。**修**：`REVOKE DELETE`（保留 UPDATE 供生命周期，软删走 status；与 policy_decision_log append-only 一致）。
 - 驳回 10 条含：dedupe_key 明文（非可逆 PII，是 hash）、决定性 GCM 全局 key 跨租户等值（已文档化取舍）、key 轮换缺失（运维特性非 bug）、证据先行省略绕过/amber blanket ALLOW（引擎当前零生产调用方，属未来接线时的加固点，非现触发缺陷）等——记档，接线评分门时复核。
+
+## 平台公开采集池的部署、轮换和恢复
+
+`source_entity` 以企业快照向下游供数，私有 `source_entity_contact` 由平台 writer 读取未到期行，通过受控 RPC 写入。产品规则见[个人数据隔离红线](../product-scope.md#个人数据隔离红线)。配置项 `SOURCE_ENTITY_CONTACT_RETENTION_DAYS` 和 `SOURCE_ENTITY_EVENT_RETENTION_DAYS` 按天读取，写入时取其与适用来源策略的较短期限。联系人没有出现在当轮结果时，公司观察时间仍可推进，联系字段的观察时间和到期时间沿用原值。
+
+- 切换前暂停采集和投影，排空在飞写入。迁移在同一锁窗口检查三个旧表面。任何存量都使事务失败。迁移后，平台 Worker 和处理删除活动的客户 Worker 必须配置相同的 `PLATFORM_CONTACT_ERASURE_KEY`，通过 secret store 注入独立的 32 字节密钥。第一次联系写入或 DSR 固定其承诺值，后续不匹配时写入失败。它与 `PII_KEYRING_JSON` 的可轮换加密用途分开。
+- `acquisition/company-v2` 快照的 `contentHash` 是企业字段的版本化 SHA-256。Raw 仍保存 64 位十六进制摘要。观测标识结合源、实体、fetch、企业摘要、解析版本和来源。重复提交同一 fetch 复用同一 Raw 行。下一次成功 fetch 有新 UUID，即使企业摘要相同也会生成新观测。展会工具回放只保留企业字段，因此回放无法重新取得一次物理抓取得到的联系人。
+- 轮换 `PII_KEYRING_JSON` 时先保留旧加密材料，随后用现有 PII 重加密 CLI 处理存活的快照。重加密保留原观察和到期时间并走同一写入保护。退休旧加密材料前核对剩余行和在途进程。长期擦除密钥必须与数据库恢复点配套保管。既有墓碑不可从旧盲索引推导到新密钥。
+- 恢复备份时先保持所有采集、投影、清理和租户访问关闭。隔离恢复数据库后，由数据库 owner 合并备份之后的最新墓碑归档并核对长期密钥承诺值。提交后以 owner 分批执行 `SELECT public.reapply_platform_contact_tombstones_v1(256)` 直到返回 0。再用平台 writer 执行保留期清理直到无到期行，并验证最近删除的标识仍被拒绝写入。缺失最新墓碑或长期密钥时保持写入冻结。墓碑归档和密钥都须从受控备份渠道取回。
+- 应用回退保留前向迁移及墓碑。旧代码可读取公司字段，但会看不到联系字段，也不理解新版页面快照或 Raw 解析版本。旧公司投影、平台采集、网站监控和 DSR 处理在回退期间保持暂停，直到运行版本能遵守新合同。旧采集写的明文键、旧页面格式和缺少保留期的事件会被约束拒绝。
+
+后续平台池在 `platformContactKeys` 中统一获得规范化的邮箱、电话、姓名盲键。写入与重加密在同一个 PostgreSQL `READ COMMITTED` 事务内先取 `lock_platform_contact_erasure_v1`，再经 `platform_contact_write_allowed_v1` 检查并写入。后续迁移在 `erase_platform_contacts_v1` 和恢复回放中加入本池擦除，在已有周期清理批次接入本池的到期删除。所有清理动作继续按小批提交且可以重跑。租户调用始终只收到完成或失败。

@@ -1,5 +1,6 @@
 import "reflect-metadata";
 import "dotenv/config";
+import { startSourceEntityRetentionSweep } from "../acquisition/source-entity-retention";
 import { resolve } from "node:path";
 import { NativeConnection, Runtime, Worker } from "@temporalio/worker";
 import { DETERMINISTIC_LEDGER_FAILURE_INTERCEPTORS } from "./deterministic-ledger-failure.interceptor";
@@ -135,7 +136,9 @@ async function main(): Promise<void> {
     );
   // Early signal cleanup can run before capability startup reaches its assignment.
   let capability: CapabilityRuntime | undefined = undefined;
+  let stopRetention: (() => void) | undefined;
   const cleanup = async () => {
+    stopRetention?.();
     capability?.stop();
     await Promise.all([
       prisma.$disconnect(),
@@ -396,6 +399,7 @@ async function main(): Promise<void> {
     if (!credentialFailure.available())
       throw new Error("WORKER_MACHINE_CREDENTIAL_UNAVAILABLE");
     machine?.client.currentToken();
+    stopRetention = startSourceEntityRetentionSweep(writer);
     const running = worker.run();
     shutdown.markRunning();
     await running;

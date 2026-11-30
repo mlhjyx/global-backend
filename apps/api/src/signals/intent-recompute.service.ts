@@ -137,6 +137,7 @@ export class IntentRecomputeService {
           where: {
             sourceId: src.id,
             changeType: { in: INTENT_CHANGE_TYPES },
+            expiresAt: { gt: new Date(now) },
             createdAt: { gte: new Date(now - (opts?.webWatchReplayMs ?? DEFAULT_WEB_WATCH_REPLAY_MS)) },
           },
           orderBy: { createdAt: 'desc' },

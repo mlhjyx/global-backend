@@ -474,6 +474,7 @@ describe('reencryptWorkspacePiiBatch & reencryptPlatformPiiBatch', () => {
           return {};
         }),
       },
+      sourceEntityContact: { findMany: vi.fn(async () => []) },
       sourceChannelRecord: {
         findMany: vi.fn(async ({ where }: { where: { id?: { gt: string } } }) =>
           where.id
@@ -501,6 +502,7 @@ describe('reencryptWorkspacePiiBatch & reencryptPlatformPiiBatch', () => {
       patentCacheKeys: 1,
       patentCacheDedup: 0,
       channelRecords: 1,
+      sourceEntityContacts: 0,
     });
     expect(updatedPatent[0]?.data.inventorName).toMatch(/^enc:v2:k2:/);
     expect(updatedPatent[0]?.data.inventorNameKey).toMatch(/^bi:v2:k2:/);

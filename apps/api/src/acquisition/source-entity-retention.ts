@@ -1,0 +1,72 @@
+import type { Prisma } from '@prisma/client';
+
+export async function lockMonitoredSource(tx: Pick<Prisma.TransactionClient, '$queryRaw'>, sourceId: string) {
+  await tx.$queryRaw`SELECT id FROM public.monitored_source WHERE id = ${sourceId}::uuid FOR NO KEY UPDATE`;
+}
+
+function configuredDays(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined) return fallback;
+  const days = Number(raw);
+  if (!/^\d+$/u.test(raw) || !Number.isSafeInteger(days) || days < 1 || days > 3650) {
+    throw new Error('SOURCE_ENTITY_RETENTION_CONFIG_INVALID');
+  }
+  return days;
+}
+
+export async function resolveSourceEntityRetention(
+  tx: Pick<Prisma.TransactionClient, 'sourcePolicy'>,
+  host: string | null,
+) {
+  const normalizedHost = host?.toLowerCase().replace(/\.$/u, '');
+  const labels = normalizedHost?.split('.') ?? [];
+  const suffixes = labels.slice(0, -1).map((_, index) => labels.slice(index).join('.'));
+  const policy = suffixes.length ? await tx.sourcePolicy.aggregate({
+    where: { domain: { in: suffixes }, reviewStatus: 'APPROVED' },
+    _min: { retentionDays: true },
+  }) : null;
+  const sourceDays = policy?._min.retentionDays ?? Infinity;
+  const dayMs = 86_400_000;
+  return {
+    contacts: Math.min(sourceDays, configuredDays('SOURCE_ENTITY_CONTACT_RETENTION_DAYS', 180)) * dayMs,
+    events: Math.min(sourceDays, configuredDays('SOURCE_ENTITY_EVENT_RETENTION_DAYS', 90)) * dayMs,
+  };
+}
+
+type RetentionDb = Pick<Prisma.TransactionClient, '$queryRaw'>;
+
+export async function sweepSourceEntityRetention(database: RetentionDb, batchSize = 256) {
+  const [result] = await database.$queryRaw<{ contacts: number; events: number }[]>`
+    SELECT contacts, events FROM public.sweep_source_entity_retention_v1(${batchSize}::integer)
+  `;
+  if (!result) throw new Error('SOURCE_ENTITY_RETENTION_RESULT_MISSING');
+  return result;
+}
+
+/** Runs independently of Temporal acquisition schedules. Each batch commits separately. */
+export function startSourceEntityRetentionSweep(database: RetentionDb): () => void {
+  let stopped = false;
+  let running = false;
+  const tick = async () => {
+    if (running || stopped) return;
+    running = true;
+    try {
+      const size = 256;
+      for (let batch = 0; batch < 32 && !stopped; batch += 1) {
+        const { contacts, events } = await sweepSourceEntityRetention(database, size);
+        if (contacts < size && events < size) break;
+      }
+    } catch {
+      console.warn('[source-entity-retention] sweep failed');
+    } finally {
+      running = false;
+    }
+  };
+  void tick();
+  const timer = setInterval(() => void tick(), 60 * 60 * 1000);
+  timer.unref();
+  return () => {
+    stopped = true;
+    clearInterval(timer);
+  };
+}

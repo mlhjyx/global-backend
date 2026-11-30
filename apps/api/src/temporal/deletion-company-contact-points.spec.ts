@@ -1,6 +1,12 @@
-import { describe, expect, it, vi } from 'vitest';
+import { randomBytes } from 'node:crypto';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LocatedErasureTargets } from '../compliance/deletion.types';
 import { createDeletionActivities } from './deletion.activities';
+
+beforeEach(() => {
+  vi.stubEnv('PLATFORM_CONTACT_ERASURE_KEY', randomBytes(32).toString('base64'));
+});
+afterEach(() => vi.unstubAllEnvs());
 
 const WORKSPACE_ID = 'e03abddd-1307-47cb-a731-7e7a786615a0';
 const COMPANY_ID = 'b8b3ee5c-fbb8-42ef-a382-9c10c16dca72';

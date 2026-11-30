@@ -50,7 +50,7 @@ export class TenantProjectionService {
     // 平台级表无 RLS，直接读活跃实体
     const [entities, policies] = await Promise.all([
       prisma.sourceEntity.findMany({
-        where: { sourceId, withdrawnAt: null },
+        where: { sourceId, withdrawnAt: null, entityKind: 'company' },
         ...(opts?.limit ? { take: opts.limit } : {}),
       }),
       prisma.sourcePolicy.findMany({
@@ -92,8 +92,7 @@ export class TenantProjectionService {
     const fetchById = new Map(fetches.map((fetch) => [fetch.id, fetch]));
 
     let projected = 0,
-      suppressed = 0,
-      personalWithheld = 0;
+      suppressed = 0;
 
     for (let i = 0; i < entities.length; i += CHUNK) {
       const chunk = entities.slice(i, i + CHUNK);
@@ -109,8 +108,6 @@ export class TenantProjectionService {
           select: { type: true, value: true },
         });
         for (const e of chunk) {
-          const cleaned = (e.cleaned ?? {}) as Record<string, unknown>;
-          if (typeof cleaned.email === 'string') personalWithheld += 1;
           const fetch = e.lastSeenFetchId ? fetchById.get(e.lastSeenFetchId) : undefined;
           const preparedRaw = prepareMonitoredSourceRawBridge({
             workspaceId,
@@ -272,7 +269,7 @@ export class TenantProjectionService {
       entities: entities.length,
       projected,
       suppressed,
-      personalContactsWithheld: personalWithheld,
+      personalContactsWithheld: 0,
       status: 'DONE',
     };
   }

@@ -1,3 +1,4 @@
+import { MONITORED_COMPANY_PARSER_VERSION } from "../acquisition/clean";
 import { createHash } from "node:crypto";
 
 export type RawJsonRecord = Record<string, unknown>;
@@ -452,6 +453,8 @@ function normalizeProvenance(
     }
   }
   if (!isStableSafeHttpsUrl(sourceUrl)) return null;
+  if (payload.monitoredSource !== undefined &&
+    (providerKey !== "trade_fair" || input.parserVersion !== MONITORED_COMPANY_PARSER_VERSION)) return null;
   let contentHash = input.contentHash;
   if (
     typeof contentHash === "string" &&

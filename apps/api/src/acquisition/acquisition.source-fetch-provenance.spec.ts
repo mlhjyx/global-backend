@@ -47,6 +47,7 @@ function harness(existing: Record<string, unknown>[] = []) {
     },
     sourceEntityChange: { createMany: vi.fn(async () => ({ count: 2 })) },
   };
+  Object.assign(prisma, { $queryRaw: async () => [], $transaction: async (apply: (tx: unknown) => unknown) => apply(prisma) });
   const registry = {
     get: vi.fn(() => ({
       fetch: vi.fn(async () => [

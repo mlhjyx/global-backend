@@ -11,7 +11,7 @@ import {
   type ExecutionBudgetBinding,
 } from '../execution-budget/execution-budget-binding';
 import { PageKind, classifyPageKind } from './page-signals';
-import { WEB_WATCH_KEY } from './website-watch.service';
+import { parseWatchPages, safeWebsiteEvidence, WEB_WATCH_KEY } from './website-watch.service';
 import { loadMaterializableCompanyState } from '../discovery/company-suppression-gate';
 import {
   assertProductDiscoveryProvenance,
@@ -89,18 +89,25 @@ export class IntentProjectionService {
       return candidate;
     });
     if (!company) throw new Error(`canonical_company ${canonicalCompanyId} not found in workspace`);
-    const domain = company.domain ? (normalizeDomain(company.domain) ?? undefined) : undefined;
+    const domain = company.domain && /^[\p{L}\p{N}.-]+$/u.test(company.domain)
+      ? (normalizeDomain(company.domain) ?? undefined)
+      : undefined;
     if (!domain) throw new Error(`company ${canonicalCompanyId} has no domain — cannot watch website`);
 
     const durableReceipts: DurableExecutionReceipt[] = [];
-    const pages = (
+    const discoveredPages = (
       opts?.pages?.length
         ? opts.pages
         : await this.discoverPagesWithBudget(workspaceId, company.id, domain, opts, durableReceipts)
     ).slice(0, 12);
+    const pages = opts?.pages?.length
+      ? parseWatchPages(discoveredPages, domain, true)
+      : discoveredPages.flatMap((page) => {
+          try { return parseWatchPages([page], domain); } catch { return []; }
+        });
     const sourceKey = `${WEB_WATCH_KEY}:${domain}`;
     const config = {
-      company: { name: company.name, domain },
+      company: { name: domain, domain },
       pages,
     } as unknown as Prisma.InputJsonValue;
     const cadence = {
@@ -117,12 +124,12 @@ export class IntentProjectionService {
       select: { id: true, config: true },
     });
     if (prior) {
-      const merged = mergePages(prior.config, pages);
+      const merged = parseWatchPages(mergePages(prior.config, pages), domain);
       await database.monitoredSource.update({
         where: { id: prior.id },
         data: {
           config: {
-            company: { name: company.name, domain },
+            company: { name: domain, domain },
             pages: merged,
           } as unknown as Prisma.InputJsonValue,
         },
@@ -138,10 +145,10 @@ export class IntentProjectionService {
       data: {
         providerKey: WEB_WATCH_KEY,
         sourceKey,
-        label: `${company.name} 官网监控`,
+        label: `${domain} 官网监控`,
         config,
         cadence,
-        region: company.region ?? null,
+        region: null,
         status: 'ACTIVE',
       },
     });
@@ -196,6 +203,7 @@ export class IntentProjectionService {
       where: {
         changeType: { in: INTENT_CHANGE_TYPES },
         createdAt: { gte: since },
+        expiresAt: { gt: new Date() },
         source: { providerKey: WEB_WATCH_KEY },
       },
       orderBy: { createdAt: 'desc' },
@@ -410,8 +418,7 @@ export function toIntentEvent(ch: { changeType: string; createdAt: Date; detail:
     at: ch.createdAt.toISOString(),
     strength,
     page_kind: typeof detail.page_kind === 'string' ? detail.page_kind : undefined,
-    page_url: typeof detail.url === 'string' ? detail.url : undefined,
-    evidence: detail.evidence,
+    evidence: safeWebsiteEvidence(detail.evidence),
   };
 }
 
