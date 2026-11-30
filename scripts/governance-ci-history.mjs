@@ -274,6 +274,28 @@ function hasZeroExecutedSteps(job) {
   return steps.every((step) => step?.conclusion === "skipped");
 }
 
+// GitHub reports a job that hit `timeout-minutes` as conclusion "cancelled" in both the
+// Jobs and Check Runs APIs; only the check-run annotations distinguish it from a manual or
+// concurrency cancellation. Both carry "The operation was canceled."; a timeout adds this.
+export const JOB_TIMEOUT_ANNOTATION = /has exceeded the maximum execution time/;
+
+export function isTimeoutAnnotationSet(annotations) {
+  assert.ok(Array.isArray(annotations), "check-run annotations must be an array");
+  return annotations.some(
+    (entry) => typeof entry?.message === "string" && JOB_TIMEOUT_ANNOTATION.test(entry.message),
+  );
+}
+
+function startedCancelledSteps(steps) {
+  return steps.filter(
+    (step) =>
+      step.conclusion === "cancelled" &&
+      !SETUP_STEPS.has(step.name) &&
+      typeof step.started_at === "string" &&
+      step.started_at.length > 0,
+  );
+}
+
 export function failureBreakdown(job, options = {}) {
   if (job.name === AGGREGATE_JOB_NAME) {
     return { requiredFailure: 0, breakingFailure: 0 };
@@ -289,13 +311,32 @@ export function failureBreakdown(job, options = {}) {
   let breakingFailure = 0;
 
   if (failed.length === 0) {
-    if (["success", "skipped", "cancelled"].includes(job.conclusion)) {
+    let timedOutCancelled;
+    if (job.conclusion === "cancelled") {
+      // A cancelled job whose executed step was interrupted may be a platform timeout,
+      // which must not recover without a later rerun approval. Classify it from the
+      // job's check-run annotations; without that evidence the history cannot be judged.
+      const interrupted = startedCancelledSteps(steps);
+      if (interrupted.length === 0) {
+        return { requiredFailure: 0, breakingFailure: 0 };
+      }
+      assert.equal(
+        typeof options.timedOut,
+        "function",
+        `cannot classify cancelled job ${job.name} without its check-run annotations`,
+      );
+      if (!options.timedOut(job)) {
+        return { requiredFailure: 0, breakingFailure: 0 };
+      }
+      timedOutCancelled = interrupted;
+    } else if (["success", "skipped"].includes(job.conclusion)) {
       return { requiredFailure: 0, breakingFailure: 0 };
+    } else {
+      // Job-level timeout can mark the running step cancelled while job.conclusion is failure/timed_out.
+      timedOutCancelled = steps.filter(
+        (step) => step.conclusion === "cancelled" && !SETUP_STEPS.has(step.name),
+      );
     }
-    // Job-level timeout can mark the running step cancelled while job.conclusion is failure/timed_out.
-    const timedOutCancelled = steps.filter(
-      (step) => step.conclusion === "cancelled" && !SETUP_STEPS.has(step.name),
-    );
     assert.ok(
       timedOutCancelled.length > 0,
       `unclassified job failure (${job.conclusion}) in ${job.name}`,
@@ -554,6 +595,10 @@ export function readHistory(get, id, attempt, sha) {
   let latestBreakingFailure = 0;
   const currentJobs = new Map();
   const currentReceipts = new Map();
+  const timedOut = (job) => {
+    assert.ok(Number.isSafeInteger(job?.id), `cancelled job ${job?.name} has no check-run id`);
+    return isTimeoutAnnotationSet(get(`check-runs/${job.id}/annotations?per_page=100`));
+  };
 
   for (const candidate of runs) {
     assert.ok(
@@ -588,7 +633,7 @@ export function readHistory(get, id, attempt, sha) {
       const scopeJob = jobs.find((job) => job?.name === SCOPE_JOB_NAME);
       const scopeCancelled =
         scopeJob?.conclusion === "cancelled" &&
-        failureTime(scopeJob) === 0;
+        failureTime(scopeJob, { timedOut }) === 0;
 
       const seenInAttempt = new Set();
       for (const job of jobs) {
@@ -606,6 +651,7 @@ export function readHistory(get, id, attempt, sha) {
           if (n < attempt) {
             const { requiredFailure, breakingFailure } = failureBreakdown(job, {
               scopeCancelled,
+              timedOut,
             });
             latestFailure = Math.max(latestFailure, requiredFailure);
             latestBreakingFailure = Math.max(
@@ -638,6 +684,7 @@ export function readHistory(get, id, attempt, sha) {
         }
         const { requiredFailure, breakingFailure } = failureBreakdown(job, {
           scopeCancelled,
+          timedOut,
         });
         latestFailure = Math.max(latestFailure, requiredFailure);
         latestBreakingFailure = Math.max(

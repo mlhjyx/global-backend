@@ -9,6 +9,7 @@ import {
   SETUP_STEPS,
   approvalAfterFailure,
   failureTime,
+  isTimeoutAnnotationSet,
   readHistory,
   validateWorkflowStepClassification,
   verifyReceipts,
@@ -767,4 +768,69 @@ test("empty job attempts require explicit API cancellation proof and concurrency
     () => readHistory((p) => routes.get(p), 41, 2, "head"),
     /superseded|unfinished/i,
   );
+});
+
+test("a platform timeout reported as a cancelled job still needs a later rerun approval", async () => {
+  // Real check-run annotations from the P8 rehearsal timeout (#1200, job exceeded timeout-minutes).
+  const timeoutAnnotations = JSON.parse(
+    await readFile(new URL("./fixtures/ci-timeout-annotations-pr1200.json", import.meta.url), "utf8"),
+  );
+  const cancelAnnotations = [{ annotation_level: "failure", message: "The operation was canceled." }];
+  assert.equal(isTimeoutAnnotationSet(timeoutAnnotations), true);
+  assert.equal(isTimeoutAnnotationSet(cancelAnnotations), false);
+  assert.throws(() => isTimeoutAnnotationSet(null), /annotations must be an array/);
+
+  const interrupted = {
+    id: 501,
+    name: "db tests · service Postgres",
+    conclusion: "cancelled",
+    completed_at: TIME,
+    steps: [
+      { name: "Set up job", conclusion: "success", started_at: TIME, completed_at: TIME },
+      {
+        name: "Service-backed DB tests",
+        conclusion: "cancelled",
+        started_at: TIME,
+        completed_at: TIME,
+      },
+    ],
+  };
+  // Without annotation evidence a cancelled job with an interrupted step cannot be judged.
+  assert.throws(() => failureTime(interrupted), /cannot classify cancelled job/);
+  assert.equal(failureTime(interrupted, { timedOut: () => true }), Date.parse(TIME));
+  assert.equal(failureTime(interrupted, { timedOut: () => false }), 0);
+  // A step that was cancelled before it started is not an interrupted execution.
+  const neverStarted = {
+    ...interrupted,
+    steps: [{ name: "Service-backed DB tests", conclusion: "cancelled", completed_at: TIME }],
+  };
+  assert.equal(failureTime(neverStarted), 0);
+
+  const current = {
+    id: 9,
+    run_attempt: 2,
+    workflow_id: 7,
+    head_sha: "head",
+    run_number: 20,
+    path: ".github/workflows/ci.yml",
+  };
+  const routes = new Map([
+    ["actions/runs/9", current],
+    ["actions/workflows/7/runs?head_sha=head", [current]],
+    ["actions/runs/9/attempts/1/jobs", [interrupted]],
+    [
+      "actions/runs/9/attempts/2/jobs",
+      [{ name: "db tests · service Postgres", conclusion: "success", steps: [] }],
+    ],
+    ["check-runs/501/annotations?per_page=100", timeoutAnnotations],
+  ]);
+  const get = (path) => {
+    assert.ok(routes.has(path), path);
+    return routes.get(path);
+  };
+  assert.equal(readHistory(get, 9, 2, "head").latestFailure, Date.parse(TIME));
+  routes.set("check-runs/501/annotations?per_page=100", cancelAnnotations);
+  assert.equal(readHistory(get, 9, 2, "head").latestFailure, 0);
+  routes.delete("check-runs/501/annotations?per_page=100");
+  assert.throws(() => readHistory(get, 9, 2, "head"), /check-runs\/501\/annotations/);
 });
