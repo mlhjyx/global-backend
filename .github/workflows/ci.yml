@@ -181,7 +181,7 @@ jobs:
       - name: Validate scope outputs
         shell: bash
         env:
-          SCOPE_OUTPUTS: ${{ toJSON(steps.scope.outputs) }}
+          SCOPE_OUTPUTS: '{"run_code":"P8_INVALID","run_visual":"true","run_oci":"true","run_db_tests":"true","run_temporal_go":"true"}'
         run: |
           jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
 
