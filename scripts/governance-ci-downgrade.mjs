@@ -61,6 +61,70 @@ function isBlockIndicator(value) {
   return /^[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:\s+#.*)?$/.test(String(value ?? "").trim());
 }
 
+// Renders a block scalar exactly as YAML does: indentation taken from the
+// first content line, literal (`|`) keeps line breaks, folded (`>`) joins
+// adjacent unindented lines with a space and keeps breaks around blank or more
+// indented lines, and chomping (`-` strip, default clip, `+` keep) decides the
+// trailing line breaks. Explicit indentation indicators are rejected.
+function renderBlockScalar(indicator, rawLines, where) {
+  const header = String(indicator ?? "")
+    .trim()
+    .match(/^([|>])([+-]?)(?:\s+#.*)?$/);
+  if (!header) {
+    throw new Error(
+      `unparseable workflow block scalar for ${where}: explicit indentation indicators are not supported (${String(indicator ?? "").trim()})`,
+    );
+  }
+  const [, style, chomp] = header;
+  const first = rawLines.find((line) => line.trim() !== "");
+  const base = first === undefined ? 0 : first.match(/^ */)[0].length;
+  const content = rawLines.map((line) => {
+    if (line.trim() === "") {
+      return first !== undefined && line.length > base ? line.slice(base) : null;
+    }
+    if (line.match(/^ */)[0].length < base) {
+      throw new Error(
+        `unparseable workflow block scalar for ${where}: a line is less indented than the first content line`,
+      );
+    }
+    return line.slice(base);
+  });
+  let end = content.length;
+  while (end > 0 && content[end - 1] === null) end -= 1;
+  const trailing = content.length - end;
+  const body = content.slice(0, end);
+  if (body.length === 0) return chomp === "+" ? "\n".repeat(trailing) : "";
+
+  let text = "";
+  if (style === "|") {
+    text = body.map((line) => line ?? "").join("\n");
+  } else {
+    let previous = null;
+    let empties = 0;
+    let started = false;
+    for (const line of body) {
+      if (line === null) {
+        empties += 1;
+        continue;
+      }
+      if (!started) {
+        text += "\n".repeat(empties);
+        started = true;
+      } else {
+        const bothPlain = !/^[ \t]/.test(previous) && !/^[ \t]/.test(line);
+        if (empties === 0) text += bothPlain ? " " : "\n";
+        else text += "\n".repeat(bothPlain ? empties : empties + 1);
+      }
+      text += line;
+      previous = line;
+      empties = 0;
+    }
+  }
+  if (chomp === "-") return text;
+  if (chomp === "+") return `${text}\n${"\n".repeat(trailing)}`;
+  return `${text}\n`;
+}
+
 function yamlScalar(value) {
   const raw = String(value ?? "").trim();
   if (isBlockIndicator(raw)) {
@@ -646,6 +710,8 @@ function parseTopLevelSurface(lines, endIndex) {
 export function parseWorkflowSurface(text) {
   assertSupportedWorkflowYaml(text);
   const lines = String(text ?? "").split(/\r?\n/);
+  // A final newline terminates the last line; it does not start an empty one.
+  if (lines.length > 1 && lines.at(-1) === "") lines.pop();
   const jobs = new Map();
   const jobsIndex = lines.findIndex((line) =>
     /^(?:jobs|"jobs"|'jobs'):\s*(?:#.*)?$/.test(line),
@@ -654,50 +720,45 @@ export function parseWorkflowSurface(text) {
   if (jobsIndex < 0) return { ...top, hasJobsKey: false, jobs };
 
   let currentJob = null;
-  let mode = null; // "needs" | "job_if" | "job_env" | "job_permissions" | "job_defaults" | "strategy" | "steps"
+  let mode = null; // "needs" | "job_env" | "job_permissions" | "job_defaults" | "strategy" | "steps"
   let inJobDefaultsRun = false;
   let inMatrix = false;
   let matrixShardList = false;
   let currentStep = null;
-  let stepBlockKey = null; // "if" | "run" | "env" | "with"
-  let withBlockKey = null; // with entry whose block scalar is being read
+  let stepBlockKey = null; // "env" | "with" mapping under the current step
+  // Open block scalar (`run`, `if`, a `with` entry, a job `if`): its content
+  // lines, the owning key's indentation and where to store the rendered value.
+  let scalarBlock = null;
+  const startScalarBlock = (ownerIndent, indicator, where, apply) => {
+    scalarBlock = { ownerIndent, indicator, where, lines: [], apply };
+    apply(renderBlockScalar(indicator, [], where));
+  };
 
   const flushStep = () => {
     if (currentJob && currentStep) {
-      // Block scalars use clip chomping: trailing blank lines are not content.
-      currentStep.run = currentStep.run.replace(/\n\n+$/, "\n");
-      for (const [key, value] of currentStep.withArgs) {
-        currentStep.withArgs.set(key, value.replace(/\n\n+$/, "\n"));
-      }
       currentJob.steps.push(currentStep);
       currentStep = null;
       stepBlockKey = null;
-      withBlockKey = null;
     }
   };
 
   for (let i = jobsIndex + 1; i < lines.length; i += 1) {
     const line = lines[i];
     if (line && !/^\s/.test(line) && !line.startsWith("#")) break;
-    // Inside a block scalar, `#` lines are content (shell comments, heredoc
-    // text), not YAML comments; keep them so different scripts never compare equal.
-    if (currentStep && stepBlockKey === "run" && /^ {10,}#/.test(line)) {
-      currentStep.run += `${line.slice(10)}\n`;
-      continue;
-    }
-    if (currentStep && stepBlockKey === "with" && withBlockKey && /^ {12,}#/.test(line)) {
-      currentStep.withArgs.set(
-        withBlockKey,
-        `${currentStep.withArgs.get(withBlockKey)}${line.slice(12)}\n`,
-      );
-      continue;
-    }
-    if (/^\s*(?:#.*)?$/.test(line)) {
-      if (currentStep && stepBlockKey === "run") {
-        currentStep.run += "\n";
+    // Every line indented deeper than the owning key, and every blank line,
+    // belongs to an open block scalar; `#` lines there are content (shell
+    // comments, heredoc text), not YAML comments.
+    if (scalarBlock) {
+      if (line.trim() === "" || line.match(/^ */)[0].length > scalarBlock.ownerIndent) {
+        scalarBlock.lines.push(line);
+        scalarBlock.apply(
+          renderBlockScalar(scalarBlock.indicator, scalarBlock.lines, scalarBlock.where),
+        );
+        continue;
       }
-      continue;
+      scalarBlock = null;
     }
+    if (/^\s*(?:#.*)?$/.test(line)) continue;
 
     const jobKey = /^ {2}\S/.test(line) ? matchKeyLine(KEY_LINE_2, line) : null;
     if (/^ {2}\S/.test(line) && (!jobKey || (jobKey[1] && !jobKey[1].startsWith("#")))) {
@@ -745,8 +806,10 @@ export function parseWorkflowSurface(text) {
         currentJob.name = yamlScalar(rawValue);
       } else if (key === "if") {
         if (isBlockIndicator(rawValue)) {
-          currentJob.ifCondition = "";
-          mode = "job_if";
+          const job = currentJob;
+          startScalarBlock(4, rawValue, `job ${job.id} if`, (value) => {
+            job.ifCondition = value;
+          });
         } else {
           currentJob.ifCondition = yamlScalar(rawValue);
         }
@@ -804,13 +867,6 @@ export function parseWorkflowSurface(text) {
       const needItem = line.match(/^ {6}-\s*(.+?)\s*$/);
       if (needItem) {
         currentJob.needs.push(yamlScalar(needItem[1]));
-      }
-      continue;
-    }
-
-    if (mode === "job_if") {
-      if (/^ {6,}\S/.test(line)) {
-        currentJob.ifCondition = `${currentJob.ifCondition} ${line.trim()}`.trim();
       }
       continue;
     }
@@ -898,8 +954,11 @@ export function parseWorkflowSurface(text) {
           run: "",
         };
         const [key, rawValue] = stepStart;
-        applyStepField(currentStep, key, rawValue, (block) => {
+        const step = currentStep;
+        applyStepField(step, key, rawValue, (block) => {
           stepBlockKey = block;
+        }, (field, indicator, apply) => {
+          startScalarBlock(8, indicator, `job ${currentJob.id} step ${field}`, apply);
         });
         continue;
       }
@@ -907,11 +966,7 @@ export function parseWorkflowSurface(text) {
         throw unparseableWorkflowLine(i, line, `job ${currentJob.id} steps`);
       }
       if (stepBlockKey && /^ {10,}\S/.test(line)) {
-        if (stepBlockKey === "if") {
-          currentStep.ifCondition = `${currentStep.ifCondition} ${line.trim()}`.trim();
-        } else if (stepBlockKey === "run") {
-          currentStep.run += `${line.slice(10)}\n`;
-        } else if (stepBlockKey === "env") {
+        if (stepBlockKey === "env") {
           const envEntry = matchKeyLine(KEY_LINE_10, line);
           if (envEntry) {
             currentStep.env.set(envEntry[0], yamlScalar(envEntry[1]));
@@ -922,17 +977,14 @@ export function parseWorkflowSurface(text) {
           const withEntry = matchKeyLine(KEY_LINE_10, line);
           if (withEntry) {
             if (isBlockIndicator(withEntry[1])) {
-              withBlockKey = withEntry[0];
-              currentStep.withArgs.set(withBlockKey, "");
+              const step = currentStep;
+              const withKey = withEntry[0];
+              startScalarBlock(10, withEntry[1], `job ${currentJob.id} step with ${withKey}`, (value) => {
+                step.withArgs.set(withKey, value);
+              });
             } else {
-              withBlockKey = null;
               currentStep.withArgs.set(withEntry[0], yamlScalar(withEntry[1]));
             }
-          } else if (withBlockKey && /^ {12,}\S/.test(line)) {
-            currentStep.withArgs.set(
-              withBlockKey,
-              `${currentStep.withArgs.get(withBlockKey)}${line.slice(12)}\n`,
-            );
           } else if (/^ {10}\S/.test(line)) {
             throw unparseableWorkflowLine(i, line, `job ${currentJob.id} step with`);
           }
@@ -942,10 +994,11 @@ export function parseWorkflowSurface(text) {
       const stepProp = matchKeyLine(KEY_LINE_8, line);
       if (stepProp) {
         stepBlockKey = null;
-        withBlockKey = null;
         const [key, rawValue] = stepProp;
         applyStepField(currentStep, key, rawValue, (block) => {
           stepBlockKey = block;
+        }, (field, indicator, apply) => {
+          startScalarBlock(8, indicator, `job ${currentJob.id} step ${field}`, apply);
         });
         continue;
       }
@@ -956,7 +1009,7 @@ export function parseWorkflowSurface(text) {
   return { ...top, hasJobsKey: true, jobs };
 }
 
-function applyStepField(step, key, rawValue, setBlock) {
+function applyStepField(step, key, rawValue, setBlock, startBlock) {
   if (key === "name") {
     step.name = yamlScalar(rawValue);
   } else if (key === "uses") {
@@ -967,15 +1020,17 @@ function applyStepField(step, key, rawValue, setBlock) {
     step.continueOnError = yamlScalar(rawValue);
   } else if (key === "if") {
     if (isBlockIndicator(rawValue)) {
-      step.ifCondition = "";
-      setBlock("if");
+      startBlock("if", rawValue, (value) => {
+        step.ifCondition = value;
+      });
     } else {
       step.ifCondition = yamlScalar(rawValue);
     }
   } else if (key === "run") {
     if (isBlockIndicator(rawValue)) {
-      step.run = "";
-      setBlock("run");
+      startBlock("run", rawValue, (value) => {
+        step.run = value;
+      });
     } else {
       step.run = yamlScalar(rawValue);
     }
@@ -1007,6 +1062,13 @@ function sameEnvMap(a, b) {
     if (b.get(key) !== value) return false;
   }
   return true;
+}
+
+function significantRunLines(run) {
+  return normalizeRun(run)
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line && !line.startsWith("#"));
 }
 
 function normalizeRun(run) {
@@ -1254,19 +1316,22 @@ export function detectWorkflowChanges(beforeText, afterText, path = ".github/wor
             );
           }
         }
-        const newLines = new Set(
-          normalizeRun(newStep.run)
-            .split("\n")
-            .map((line) => line.trim())
-            .filter(Boolean),
-        );
-        for (const oldLine of normalizeRun(oldStep.run).split("\n")) {
-          const trimmed = oldLine.trim();
-          if (trimmed && !trimmed.startsWith("#") && !newLines.has(trimmed)) {
+        // Any change to the commands of a fail-closed step is a modification
+        // (an added `exit 0` keeps every old line yet disables the guard);
+        // only indentation and comment-only lines may differ.
+        if (
+          JSON.stringify(significantRunLines(oldStep.run)) !==
+          JSON.stringify(significantRunLines(newStep.run))
+        ) {
+          findings.push(
+            `protected job ${jobId} modified or weakened fail-closed step: ${oldStep.name}`,
+          );
+        }
+        for (const envKey of newStep.env.keys()) {
+          if (!oldStep.env.has(envKey)) {
             findings.push(
-              `protected job ${jobId} modified or weakened fail-closed step: ${oldStep.name}`,
+              `protected job ${jobId} added env ${envKey} on fail-closed step: ${oldStep.name}`,
             );
-            break;
           }
         }
       }

@@ -1048,3 +1048,51 @@ test("workflow parser reads comments, block values and quoted text completely an
     );
   }
 });
+
+test("fail-closed guard steps reject added commands and env while block scalars render exactly as YAML", () => {
+  const realCi = readFileSync(
+    fileURLToPath(new URL("../.github/workflows/ci.yml", import.meta.url)),
+    "utf8",
+  );
+  const jobStart = realCi.indexOf("\n  db-tests-service:\n");
+  const guardName = "      - name: Fail closed when renderer scope evaluation did not succeed\n";
+  const guardAt = realCi.indexOf(guardName, jobStart);
+  const runHeader = "        run: |\n";
+  const runAt = realCi.indexOf(runHeader, guardAt) + runHeader.length;
+  assert.ok(jobStart > 0 && guardAt > jobStart && runAt > guardAt);
+  const at = (offset, insertion) => realCi.slice(0, offset) + insertion + realCi.slice(offset);
+
+  // r6 controller finding: an added `exit 0` keeps every old line but disables the guard.
+  const exitFirst = detectWorkflowChanges(realCi, at(runAt, "          exit 0\n"));
+  assert.ok(
+    exitFirst.some((f) => f.includes("protected job db-tests-service modified or weakened fail-closed step")),
+    JSON.stringify(exitFirst),
+  );
+  const envAt = realCi.indexOf("        env:\n", guardAt) + "        env:\n".length;
+  const addedEnv = detectWorkflowChanges(realCi, at(envAt, "          BASH_ENV: ./skip.sh\n"));
+  assert.ok(
+    addedEnv.some((f) => f.includes("added env BASH_ENV on fail-closed step")),
+    JSON.stringify(addedEnv),
+  );
+  // A comment-only line inside the guard is not a command change.
+  assert.deepEqual(detectWorkflowChanges(realCi, at(runAt, "          # explain the guard\n")), []);
+
+  const runOf = (block) =>
+    ciDowngrade
+      .parseWorkflowSurface(
+        ["on: push", "jobs:", "  example:", "    steps:", "      - name: s", ...block, ""].join("\n"),
+      )
+      .jobs.get("example").steps[0].run;
+  // Folded: adjacent plain lines join with a space; blank and more-indented lines keep breaks.
+  assert.equal(
+    runOf(["        run: >", "          echo one", "          two", "", "          three", "            indented", "          four"]),
+    "echo one two\nthree\n  indented\nfour\n",
+  );
+  assert.equal(runOf(["        run: >-", "          a", "          b"]), "a b");
+  // Literal: indentation comes from the first content line; chomping decides trailing breaks.
+  assert.equal(runOf(["        run: |", "            deep", "              more"]), "deep\n  more\n");
+  assert.equal(runOf(["        run: |-", "          a", "          b"]), "a\nb");
+  assert.equal(runOf(["        run: |+", "          a", ""]), "a\n\n");
+  assert.equal(runOf(["        run: |", "", "          after-blank"]), "\nafter-blank\n");
+  assert.throws(() => runOf(["        run: |2", "          a"]), /explicit indentation indicators/);
+});
