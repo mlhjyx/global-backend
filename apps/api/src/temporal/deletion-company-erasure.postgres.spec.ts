@@ -8,7 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PrismaService } from '../prisma/prisma.service';
 import { validateIntegrationEvent } from '../relay/event-registry';
 import { platformContactKeyCommitment, platformContactKeys } from '../compliance/platform-contact-erasure';
-import { protectSourceContact } from '../acquisition/source-entity-contact';
+import { protectSourceContact } from '../compliance/source-entity-contact';
 import { createDeletionActivities } from './deletion.activities';
 
 const ownerUrl = process.env.DELETION_COMPANY_ERASURE_TEST_DATABASE_URL;

@@ -7,7 +7,7 @@ import { decryptPlatformPii, PII_PURPOSE } from '../compliance/pii-crypto';
 import { reencryptSourceEntityContacts } from '../compliance/pii-reencryption';
 import { AcquisitionService } from './acquisition.service';
 import { SourceAdapterRegistry } from './source-adapter';
-import { decryptSourceContact, protectSourceContact, putSourceContact } from './source-entity-contact';
+import { decryptSourceContact, protectSourceContact, putSourceContact } from '../compliance/source-entity-contact';
 import { resolveSourceEntityRetention, sweepSourceEntityRetention } from './source-entity-retention';
 import { persistMonitoredSourceRawBridge, prepareMonitoredSourceRawBridge } from './monitored-source-raw-bridge';
 import { parseWatchPages, WebsiteWatchService } from '../intent/website-watch.service';

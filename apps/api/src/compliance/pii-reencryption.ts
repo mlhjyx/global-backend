@@ -1,4 +1,4 @@
-import { reencryptSourceContact, putSourceContact } from '../acquisition/source-entity-contact';
+import { reencryptSourceContact, putSourceContact } from './source-entity-contact';
 import { lockPlatformContactErasure } from './platform-contact-erasure';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import {

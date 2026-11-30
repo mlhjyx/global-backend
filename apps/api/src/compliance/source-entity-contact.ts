@@ -7,9 +7,9 @@ import {
   decryptPlatformPii,
   encryptPlatformPii,
   PII_PURPOSE,
-} from '../compliance/pii-crypto';
-import { normalizePlatformPhone, platformContactKeyCommitment, platformContactKeys } from '../compliance/platform-contact-erasure';
-import type { CleanedEntity } from './clean';
+} from './pii-crypto';
+import { normalizePlatformPhone, platformContactKeyCommitment, platformContactKeys } from './platform-contact-erasure';
+import type { CleanedEntity } from '../acquisition/clean';
 
 const scope = 'source_entity';
 const encryption = (entityId: string) => ({

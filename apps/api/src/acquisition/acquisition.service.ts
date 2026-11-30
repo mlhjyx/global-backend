@@ -16,7 +16,7 @@ import { boundedPlatformAcquisitionFetchLimit } from '../platform-authority/plat
 
 import { monitoredSourceUrl } from './monitored-source-raw-bridge';
 import { lockMonitoredSource, resolveSourceEntityRetention } from './source-entity-retention';
-import { protectSourceContact, putSourceContact } from './source-entity-contact';
+import { protectSourceContact, putSourceContact } from '../compliance/source-entity-contact';
 import { lockPlatformContactErasure } from '../compliance/platform-contact-erasure';
 
 const CHUNK = 50;
