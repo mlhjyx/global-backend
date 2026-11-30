@@ -63,6 +63,9 @@ jobs:
         run: |
           node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/governance-ci-nonempty-tests.mjs --test-reporter-destination=stderr scripts/governance-ci-downgrade.spec.mjs scripts/governance-ci-history.spec.mjs scripts/governance-ci-nonempty-tests.spec.mjs
 
+      - name: Test release qualification readbacks
+        run: node --test scripts/release-qualification.spec.mjs
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 

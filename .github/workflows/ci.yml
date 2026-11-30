@@ -1907,7 +1907,7 @@ jobs:
   main-buildcache:
     name: main buildcache
     needs: renderer-visual-scope
-    if: ${{ !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:

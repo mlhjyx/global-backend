@@ -163,7 +163,7 @@ npm 官方 endpoint 后返回 36 项漏洞，其中 18 high、0 critical。这�
 
 Action SHA 升级只能通过官方 Git 仓库的 tag 做只读解析；不以 marketplace 显示文字、moving major tag 或非官方 mirror 作为 revision 真值。仓内当前精确 pin 以 required-context 清单为唯一机器真值。
 
-CI workflow 默认把 `GITHUB_TOKEN` 收敛为 `contents: read`，checkout 不持久化凭据。`Security` workflow 仅授予 `contents: read` 与 `pull-requests: read`（供 `gitleaks-action` 读取 PR 提交范围），显式设 `GITLEAKS_ENABLE_COMMENTS: "false"` 与 `GITLEAKS_ENABLE_SUMMARY: "true"`，不授予 `pull-requests: write`，并在同作业内用隔离临时仓库实证关闭评论且候选篡改规则时合成泄露仍非零退出。OCI 与 Manufacturer MinIO 两条测试 job 仅持有 `packages: read`、只在非 fork 场景读取轮换后的受信 GHCR 缓存标签（`:runtime-image-main` 与 `:manufacturer-minio-main`，停用历史 PR 可写的旧标签）；GHCR 构建缓存写入（`--cache-to`）隔离在非 `pull_request` 且 `refs/heads/main` 触发（含主线推送、定时与手动运行）的 `main-buildcache` job 中，防止 PR 篡改受信构建缓存（正式发布工作流切换读取新缓存标签随发布资格 PR 7 交付）。`CI`、`Governance`、`Security`、`CodeQL Canary` 与 `Supply Chain Canary` 的并发组在 `push` 事件下均包含 `github.sha` 且 `cancel-in-progress` 仅对 `pull_request` 为真：同一 PR 的新推送会立即取消仍在运行 `!cancelled()` 重型叶子的旧 run，而连续合入 `main` 的中间提交互不取消、不丢回执。
+CI workflow 默认把 `GITHUB_TOKEN` 收敛为 `contents: read`，checkout 不持久化凭据。`Security` workflow 仅授予 `contents: read` 与 `pull-requests: read`（供 `gitleaks-action` 读取 PR 提交范围），显式设 `GITLEAKS_ENABLE_COMMENTS: "false"` 与 `GITLEAKS_ENABLE_SUMMARY: "true"`，不授予 `pull-requests: write`，并在同作业内用隔离临时仓库实证关闭评论且候选篡改规则时合成泄露仍非零退出。OCI 与 Manufacturer MinIO 两条测试 job 仅持有 `packages: read`、只在非 fork 场景读取轮换后的受信 GHCR 缓存标签（`:runtime-image-main` 与 `:manufacturer-minio-main`，停用历史 PR 可写的旧标签）；GHCR 构建缓存写入（`--cache-to`）隔离在`push` 到 `refs/heads/main` 触发的 `main-buildcache` job 中，防止 PR 篡改受信构建缓存。`CI`、`Governance`、`Security`、`CodeQL Canary` 与 `Supply Chain Canary` 的并发组在 `push` 事件下均包含 `github.sha` 且 `cancel-in-progress` 仅对 `pull_request` 为真：同一 PR 的新推送会立即取消仍在运行 `!cancelled()` 重型叶子的旧 run，而连续合入 `main` 的中间提交互不取消、不丢回执。
 
 ### CI 成本与有效保护面的迁移约束
 
@@ -295,3 +295,9 @@ Release Bundle 中的 `CHECK_RUN`、`GITHUB_REVIEW`、`SIGNED_AUTHORIZATION`、m
 - `.github/workflows/claude-merge-judge.yml` 已删除；不再需要 `ANTHROPIC_API_KEY` 或 Claude GitHub App 作合并判官。
 - GitHub 原生 auto-merge 不作为默认执行层。即使全绿，也要满足 `DEC-AIDEV-004` 的全部合并门或当次用户明确授权。
 - 历史 changelog/实施记录中的「自审自合」、`feat/` 等保留当时 provenance，不覆盖现行规则。
+
+## 发布资格演练
+
+在 main 的 Actions 中选择 **Read-only release qualification**，填写当前 main 完整 SHA、runtime 或 temporal，以及期望的已发布 manifest digest。演练只读 GitHub、GHCR 和同一检出的签名回执。每个 context 绑定其 push workflow、attempt、job、App 与执行步骤。路径分类允许的跳过会列在结果中。缺证据时演练返回非零；正式签发仍使用原受保护入口。PR 6e 提供可验的双 main 巡检回执之前，资格始终为「缺巡检回执，资格不成立」。
+
+runtime 发布仅消费固定摘要的 `runtime-image-main`。更新固定值前，取受保护 main 的 CI push run 中 `main buildcache` 作业的 `Refresh runtime OCI buildcache` 步骤日志，核对成功的 `writing cache image manifest sha256:… done` 和写入 ref，再以该摘要读取 registry manifest 并重算 SHA-256。缓存不可取时使用冷构建，禁止回退到历史可写标签。首次固定值来自 [main 缓存写入回执](https://github.com/mlhjyx/global-backend/actions/runs/46342362041/job/141596805952)。Temporal 与 development candidate 发布没有 registry 缓存导入或导出。

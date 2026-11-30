@@ -184,6 +184,12 @@
       "version": "v4.38.3"
     },
     {
+      "workflow": ".github/workflows/release-qualification.yml",
+      "action": "actions/checkout",
+      "revision": "3d3c42e5aac5ba805825da76410c181273ba90b1",
+      "version": "v7"
+    },
+    {
       "workflow": ".github/workflows/publish-runtime-image.yml",
       "action": "actions/checkout",
       "revision": "3d3c42e5aac5ba805825da76410c181273ba90b1",

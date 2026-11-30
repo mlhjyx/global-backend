@@ -1035,7 +1035,7 @@ test("main canaries retain each SHA and PR scans have read-only access", async (
     assert.doesNotMatch(job, /packages: write|--cache-to|MANUFACTURER_MINIO_BUILDX_CACHE_TO/);
   }
   const writer = jobBlock(ci, "main-buildcache");
-  assert.match(writer, /github\.event_name != 'pull_request' && github\.ref == 'refs\/heads\/main'/);
+  assert.match(writer, /github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/);
   assert.match(writer, /packages: write/);
   assert.match(writer, /--cache-to/);
   assert.ok(writer.includes('CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:runtime-image-main"'));
