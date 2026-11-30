@@ -57,7 +57,7 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
   const phone = '+1 (202) 555-0118';
   const home = 'isolatedfair-dsn.algolia.net';
 
-  async function collect(fields: Record<string, unknown> = {}) {
+  async function collect(fields: Record<string, unknown> = {}, website = company.website) {
     const source = await admin.monitoredSource.create({
       data: {
         providerKey: 'trade_fair', sourceKey: `trade_fair:exhibit-${randomUUID().replace(/\d/gu, "a")}`, label: 'Synthetic exhibit',
@@ -67,7 +67,7 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
     let current = fields;
     const registry = new SourceAdapterRegistry().register({
       providerKey: 'trade_fair',
-      fetch: async () => [{ ...company, fields: current }],
+      fetch: async () => [{ ...company, website, fields: current }],
     });
     const service = new AcquisitionService({ prisma: app as unknown as PrismaService, registry, platformWriter: writer });
     return {
@@ -137,11 +137,11 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
     setActive('initial');
     await run.acquire();
     const row = await run.entity();
-    const one = protectSourceContact(row.id, { email })!;
-    const two = protectSourceContact(row.id, { email })!;
+    const one = protectSourceContact(row.id, { email }, row.domain)!;
+    const two = protectSourceContact(row.id, { email }, row.domain)!;
     expect(one.ciphertext).not.toBe(two.ciphertext);
     expect(one.fingerprint).toBe(two.fingerprint);
-    expect(one.fingerprint).not.toBe(protectSourceContact(randomUUID(), { email })!.fingerprint);
+    expect(one.fingerprint).not.toBe(protectSourceContact(randomUUID(), { email }, row.domain)!.fingerprint);
     expect(() => decryptSourceContact(randomUUID(), one.ciphertext)).toThrow();
     expect(() => decryptPlatformPii(one.ciphertext, {
       scope: 'source_channel_record', purpose: `${PII_PURPOSE.SOURCE_ENTITY_CONTACT}.${row.id}`,
@@ -203,13 +203,66 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
     expect(await admin.sourceEntity.count({ where: { sourceId: run.source.id } })).toBe(1);
   });
 
+  it('erases and blocks a name at the matching domain while keeping the same name at another company', async () => {
+    const name = 'Same Name Fixture';
+    const matching = await collect({ contact_name: name });
+    const other = await collect({ contact_name: name }, 'https://south.example');
+    await matching.acquire();
+    await other.acquire();
+    const { id: matchingId } = await matching.entity();
+    const { id: otherId } = await other.entity();
+    const contact = (sourceEntityId: string) => writer.sourceEntityContact.findUnique({ where: { sourceEntityId } });
+    const before = await contact(matchingId);
+    expect(before?.erasureKeys).toHaveLength(1);
+    expect((await contact(otherId))?.erasureKeys).not.toEqual(before?.erasureKeys);
+
+    setActive('rotated');
+    try {
+      expect(await reencryptSourceEntityContacts(writer, 'rotated', false)).toBeGreaterThan(0);
+      expect((await contact(matchingId))?.erasureKeys).toEqual(before?.erasureKeys);
+    } finally {
+      setActive('initial');
+    }
+    await tenant((tx) => erasePlatformContacts(tx, [{ names: [name], companyDomain: 'WWW.NORTH.EXAMPLE.' }]));
+    expect(await contact(matchingId)).toBeNull();
+    expect(await contact(otherId)).not.toBeNull();
+
+    await matching.acquire();
+    await other.acquire();
+    expect(await contact(matchingId)).toBeNull();
+    expect((await contact(otherId))?.ciphertext).toMatch(/^enc:v2:initial:/u);
+    expect(await matching.changes()).toEqual(['ADDED']);
+  });
+
+  it('does not persist a name-only observation without a company domain', async () => {
+    const run = await collect({ contact_name: 'No Domain Fixture' }, '');
+    await run.acquire();
+    const { id } = await run.entity();
+    expect(await writer.sourceEntityContact.findUnique({ where: { sourceEntityId: id } })).toBeNull();
+  });
+
+  it.each([
+    { fields: { email: 'standalone@example.test' }, identity: { emails: ['STANDALONE@EXAMPLE.TEST'] } },
+    { fields: { phone: '+1 (202) 555-0188' }, identity: { phones: ['+12025550188'] } },
+  ])('erases and blocks an independent contact point across company domains ($fields)', async ({ fields, identity }) => {
+    const run = await collect(fields);
+    await run.acquire();
+    const { id } = await run.entity();
+    const contact = () => writer.sourceEntityContact.findUnique({ where: { sourceEntityId: id } });
+    expect(await contact()).not.toBeNull();
+    await tenant((tx) => erasePlatformContacts(tx, [{ ...identity, companyDomain: 'south.example' }]));
+    expect(await contact()).toBeNull();
+    await run.acquire();
+    expect(await contact()).toBeNull();
+  });
+
   it('fences in-flight acquisition, erasure retry and restore without resurrecting the person', async () => {
     const target = { email: 'erase@example.test', phone: '+12025550116', name: 'Synthetic Erasure' };
     const run = await collect({ email: target.email, phone: target.phone, contact_name: target.name });
     await run.acquire();
-    const { id } = await run.entity();
+    const { id, domain } = await run.entity();
     const before = await writer.sourceEntityContact.findUniqueOrThrow({ where: { sourceEntityId: id } });
-    const identity = { emails: [target.email.toUpperCase()], names: [target.name], phones: [target.phone] };
+    const identity = { emails: [target.email.toUpperCase()], names: [target.name], phones: [target.phone], companyDomain: domain };
     const erase = () => tenant((tx) => erasePlatformContacts(tx, [identity]));
 
     await expect(tenant(async (tx) => {
@@ -227,7 +280,7 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
       await tx.$queryRaw`SELECT public.lock_platform_contact_erasure_v1()::text`;
       locked();
       await gate;
-      await putSourceContact(tx, id, protectSourceContact(id, target)!, before.observedAt, before.expiresAt);
+      await putSourceContact(tx, id, protectSourceContact(id, target, domain)!, before.observedAt, before.expiresAt);
     });
     await acquired;
     const erasing = erase();

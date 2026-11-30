@@ -6,6 +6,7 @@ import { decodeSecret32 } from './pii-crypto';
 
 export interface PlatformContactIdentity {
   names?: readonly string[];
+  companyDomain?: string | null;
   emails?: readonly string[];
   phones?: readonly string[];
 }
@@ -21,11 +22,19 @@ export function normalizePlatformPhone(value: string): string | null {
 }
 
 export function platformContactKeys(identity: PlatformContactIdentity): string[] {
-  const names = (identity.names ?? []).map(foldedPersonNameKey);
+  const domain = identity.companyDomain
+    ? canonicalizeSuppressionValue('domain', identity.companyDomain)
+    : null;
+  const nameKeys = domain
+    ? (identity.names ?? [])
+        .map(foldedPersonNameKey)
+        .filter(Boolean)
+        .map((name) => platformPrivateDigest('contact-name-domain', JSON.stringify([name, domain])))
+    : [];
   const emails = (identity.emails ?? []).map((value) => canonicalizeSuppressionValue('email', value));
   const phones = (identity.phones ?? []).map(normalizePlatformPhone);
   return [...new Set([
-    ...names.flatMap((value) => value ? [platformPrivateDigest('contact-name', value)] : []),
+    ...nameKeys,
     ...emails.flatMap((value) => value ? [platformPrivateDigest('contact-email', value)] : []),
     ...phones.flatMap((value) => value ? [platformPrivateDigest('contact-phone', value)] : []),
   ])];

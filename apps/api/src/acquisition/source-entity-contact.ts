@@ -19,15 +19,29 @@ const encryption = (entityId: string) => ({
 } as const);
 const comparison = { scope, purpose: PII_PURPOSE.SOURCE_ENTITY_CONTACT_FINGERPRINT, includeLegacyV1: false } as const;
 
-export function protectSourceContact(entityId: string, contact: CleanedEntity['contact']) {
+export function protectSourceContact(
+  entityId: string,
+  contact: CleanedEntity['contact'],
+  companyDomain: string | null | undefined,
+) {
   const email = contact.email ? canonicalizeSuppressionValue('email', contact.email) : null;
   const phone = contact.phone ? normalizePlatformPhone(contact.phone) : null;
   const name = contact.name || null;
   const erasureKeys = platformContactKeys({
-    emails: email ? [email] : [], phones: phone ? [phone] : [], names: name ? [name] : [],
+    emails: email ? [email] : [], phones: phone ? [phone] : [], names: name ? [name] : [], companyDomain,
   });
   if (!erasureKeys.length) return null;
   const material = JSON.stringify({ email, phone, name, title: contact.title || null });
+  return protectSourceContactMaterial(entityId, material, erasureKeys);
+}
+
+export function reencryptSourceContact(entityId: string, ciphertext: string, erasureKeys: string[]) {
+  // Rotation preserves the identity of the observation even if the company snapshot has since changed.
+  const material = decryptPlatformPii(ciphertext, encryption(entityId));
+  return protectSourceContactMaterial(entityId, material, erasureKeys);
+}
+
+function protectSourceContactMaterial(entityId: string, material: string, erasureKeys: string[]) {
   const bound = JSON.stringify([entityId, material]);
   return {
     ciphertext: encryptPlatformPii(material, encryption(entityId)),

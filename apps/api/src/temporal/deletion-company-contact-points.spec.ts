@@ -163,6 +163,7 @@ describe('company-subject erasure of company contact points (BI-14)', () => {
     const { tx, activities } = makeTx(0);
     const contacts = Array.from({ length: 160 }, (_, index) => ({
       id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, '0')}`,
+      companyId: COMPANY_ID,
       fullName: `Patent Person ${index} Müller`,
       contactPoints: [],
     }));

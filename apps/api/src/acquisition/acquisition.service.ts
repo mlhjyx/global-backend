@@ -190,7 +190,7 @@ export class AcquisitionService {
       seen.add(c.externalId);
       const prev = existingByExt.get(c.externalId);
       const id = prev?.id ?? randomUUID();
-      const contact = observingContacts ? protectSourceContact(id, c.contact) : null;
+      const contact = observingContacts ? protectSourceContact(id, c.contact, c.domain) : null;
       if (contact) contactWrites.push({ id, externalId: c.externalId, contact });
       if (!prev) {
         toAdd.push({

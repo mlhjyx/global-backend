@@ -264,20 +264,28 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
       const platformSource = await owner.monitoredSource.create({
         data: { sourceKey, providerKey: 'trade_fair', config: {}, label: 'Synthetic public exhibitor' },
       });
-      const platformEntity = await owner.sourceEntity.create({
-        data: { sourceId: platformSource.id, externalId: 'exhibitor', name: 'Synthetic company', cleaned: {}, contentHash: 'e'.repeat(64) },
-      });
-      const encrypted = protectSourceContact(platformEntity.id, { name: 'Straggler Contact' })!;
-      await owner.sourceEntityContact.create({ data: {
-        sourceEntityId: platformEntity.id,
-        ciphertext: encrypted.ciphertext, fingerprint: encrypted.fingerprint, erasureKeys: encrypted.erasureKeys,
-        observedAt: new Date(), expiresAt: new Date(Date.now() + 86_400_000),
-      } });
+      async function seedPlatformContact(externalId: string, domain: string) {
+        const entity = await owner.sourceEntity.create({
+          data: {
+            sourceId: platformSource.id, externalId, domain,
+            name: 'Synthetic company', cleaned: {}, contentHash: 'e'.repeat(64),
+          },
+        });
+        const encrypted = protectSourceContact(entity.id, { name: 'Straggler Contact' }, entity.domain)!;
+        return owner.sourceEntityContact.create({ data: {
+          sourceEntityId: entity.id,
+          ciphertext: encrypted.ciphertext, fingerprint: encrypted.fingerprint, erasureKeys: encrypted.erasureKeys,
+          observedAt: new Date(), expiresAt: new Date(Date.now() + 86_400_000),
+        } });
+      }
+      const matching = await seedPlatformContact('matching', 'buyer-a.invalid');
+      const other = await seedPlatformContact('other', 'buyer-b.invalid');
 
       const counts = await activities.eraseSubject({ input, located });
-      expect(await owner.sourceEntityContact.count({ where: { sourceEntityId: platformEntity.id } })).toBe(0);
-      expect(await owner.platformContactTombstone.count({ where: { blindKey: { in: encrypted.erasureKeys } } }))
-        .toBe(encrypted.erasureKeys.length);
+      expect(await owner.sourceEntityContact.findUnique({ where: { sourceEntityId: matching.sourceEntityId } })).toBeNull();
+      expect(await owner.sourceEntityContact.findUnique({ where: { sourceEntityId: other.sourceEntityId } })).toEqual(other);
+      expect(await owner.platformContactTombstone.count({ where: { blindKey: { in: matching.erasureKeys } } }))
+        .toBe(matching.erasureKeys.length);
       expect(counts).toMatchObject({ contactsErased: 2, companiesSuppressed: 1 });
 
       await activities.completeDeletion({ input, located });

@@ -1,4 +1,4 @@
-import { decryptSourceContact, protectSourceContact, putSourceContact } from '../acquisition/source-entity-contact';
+import { reencryptSourceContact, putSourceContact } from '../acquisition/source-entity-contact';
 import { lockPlatformContactErasure } from './platform-contact-erasure';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import {
@@ -841,8 +841,7 @@ export async function reencryptSourceEntityContacts(
         await lockPlatformContactErasure(tx);
         const current = await tx.sourceEntityContact.findUnique({ where: { sourceEntityId: row.sourceEntityId } });
         if (!current || current.ciphertext !== row.ciphertext || current.expiresAt <= new Date()) return false;
-        const contact = protectSourceContact(row.sourceEntityId, decryptSourceContact(row.sourceEntityId, current.ciphertext));
-        if (!contact) throw new Error('SOURCE_ENTITY_CONTACT_IDENTIFIERS_REQUIRED');
+        const contact = reencryptSourceContact(row.sourceEntityId, current.ciphertext, current.erasureKeys);
         return putSourceContact(tx, row.sourceEntityId, contact, current.observedAt, current.expiresAt);
       }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
       if (updated) count += 1;
