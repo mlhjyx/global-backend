@@ -1130,7 +1130,7 @@ test("workflow parser reads list headers with comments, final lines without a ne
   // Long blank runs are scanned in linear time (no regex backtracking).
   const started = performance.now();
   assert.throws(() => job([`${" ".repeat(50_000)}x`]), /unparseable workflow/);
-  job([`    name: a${" ".repeat(50_000)}b`, "    steps:", `      - run: echo${" \t".repeat(50_000)}`]);
+  job([`    name: a${" ".repeat(50_000)}b`, "    steps:", `      - run: echo${" ".repeat(100_000)}`]);
   assert.ok(performance.now() - started < 2_000, "parser must stay linear on long blank runs");
 });
 
@@ -1149,5 +1149,27 @@ test("aggregate decision steps allow comment-only edits but reject command chang
   assert.deepEqual(detectWorkflowChanges(realCi, at("          # explain the decision\n")), []);
   assert.ok(
     detectWorkflowChanges(realCi, at("          exit 0\n")).some((f) => f.includes("aggregate decision or guard step modified")),
+  );
+});
+
+test("every parsed workflow is cross-checked against PyYAML and disagreements fail closed", () => {
+  const base = ["on: push", "jobs:", "  example:", "    steps:", "      - name: s", "        if: success()", "        run: echo", ""].join("\n");
+  assert.equal(
+    ciDowngrade.parseWorkflowSurface(base).jobs.get("example").steps[0].ifCondition,
+    "success()",
+  );
+  // Duplicate keys are rejected instead of silently keeping one value.
+  assert.throws(
+    () => ciDowngrade.parseWorkflowSurface(base.replace("        run: echo", "        if: always()\n        run: echo")),
+    /unparseable workflow: PyYAML rejected the workflow \(.*duplicate mapping key 'if'/s,
+  );
+  assert.throws(
+    () => ciDowngrade.parseWorkflowSurface(base.replace("  example:", "  example:\n    name: a\n    name: b")),
+    /duplicate mapping key 'name'/,
+  );
+  // YAML the PyYAML reference rejects fails closed even if the line parser could read it.
+  assert.throws(
+    () => ciDowngrade.parseWorkflowSurface(base.replace("        run: echo", "        run:\techo")),
+    /unparseable workflow/,
   );
 });

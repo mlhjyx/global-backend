@@ -5,6 +5,11 @@
  * Self-contained Node 22 ESM module with zero non-builtin imports so it can be
  * extracted from `base.sha` into `$RUNNER_TEMP/governance-ci-downgrade.mjs` and
  * executed before `pnpm install` without touching candidate `node_modules`.
+ *
+ * Every parsed workflow is cross-checked against the system PyYAML
+ * (`/usr/bin/python3 -I`, the same interpreter the SaaS gate uses on hosted
+ * runners): any field the detector compares must equal PyYAML's reading, and
+ * YAML that PyYAML rejects (including duplicate keys) fails closed.
  */
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
@@ -770,7 +775,189 @@ function parseTopLevelSurface(lines, endIndex) {
   return surface;
 }
 
+const YAML_ORACLE_SCRIPT = [
+  "import json, sys, yaml",
+  "class UniqueLoader(yaml.BaseLoader):",
+  "    pass",
+  "def construct_mapping(loader, node):",
+  "    seen = set()",
+  "    for key_node, _ in node.value:",
+  "        if not isinstance(key_node, yaml.ScalarNode):",
+  "            raise yaml.constructor.ConstructorError(None, None, 'non-scalar mapping key', key_node.start_mark)",
+  "        key = loader.construct_scalar(key_node)",
+  "        if key in seen:",
+  "            raise yaml.constructor.ConstructorError(None, None, 'duplicate mapping key %r' % key, key_node.start_mark)",
+  "        seen.add(key)",
+  "    return yaml.BaseLoader.construct_mapping(loader, node, deep=True)",
+  "UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_mapping)",
+  "result = []",
+  "for text in json.load(sys.stdin):",
+  "    try:",
+  "        result.append({'ok': True, 'doc': yaml.load(text, Loader=UniqueLoader)})",
+  "    except Exception as error:",
+  "        result.append({'ok': False, 'error': ('%s: %s' % (type(error).__name__, error))[:400]})",
+  "json.dump(result, sys.stdout)",
+].join("\n");
+
+const yamlOracleCache = new Map();
+
+function loadWithYamlOracle(text) {
+  if (!yamlOracleCache.has(text)) {
+    let output;
+    try {
+      output = execFileSync("/usr/bin/python3", ["-I", "-c", YAML_ORACLE_SCRIPT], {
+        input: JSON.stringify([text]),
+        env: { PATH: "/usr/bin:/bin" },
+        encoding: "utf8",
+        maxBuffer: 256 * 1024 * 1024,
+      });
+    } catch (error) {
+      throw new Error(
+        `unparseable workflow: YAML cross-check needs /usr/bin/python3 with PyYAML (${String(error.message).split("\n")[0]})`,
+      );
+    }
+    yamlOracleCache.set(text, JSON.parse(output)[0]);
+  }
+  return yamlOracleCache.get(text);
+}
+
+function workflowCrossCheckDiffs(surface, doc) {
+  const diffs = [];
+  const str = (value) => (value === undefined || value === null ? null : value);
+  const list = (value) =>
+    value === undefined || value === null ? [] : Array.isArray(value) ? value : [value];
+  const mapObject = (map) => Object.fromEntries(map ?? new Map());
+  const same = (label, actual, expected) => {
+    if (JSON.stringify(actual) !== JSON.stringify(expected)) {
+      diffs.push(`${label}: parser=${JSON.stringify(actual)} yaml=${JSON.stringify(expected)}`);
+    }
+  };
+  const isMapping = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  // BaseLoader reads an empty value (`workflow_dispatch:`, `env:`) as "".
+  const orEmpty = (value) => (value === undefined || value === null || value === "" ? {} : value);
+  const permissionsOf = (scalar, map, value, label) => {
+    if (isMapping(value)) {
+      if (Object.keys(value).length === 0 && scalar === "{}") return;
+      same(`${label} permissions`, mapObject(map), value);
+      same(`${label} permissions scalar`, scalar, null);
+    } else {
+      same(`${label} permissions`, scalar, str(value));
+    }
+  };
+  if (doc === null || doc === undefined) {
+    if (surface.jobs.size > 0) diffs.push("document is empty but jobs were parsed");
+    return diffs;
+  }
+  if (!isMapping(doc)) return ["workflow document is not a mapping"];
+
+  const on = doc.on;
+  if (on !== undefined) {
+    const events = typeof on === "string" ? [on] : Array.isArray(on) ? on : Object.keys(on ?? {});
+    same("on events", [...surface.triggers.keys()], events);
+    if (isMapping(on)) {
+      for (const [event, config] of Object.entries(on)) {
+        const trigger = surface.triggers.get(event);
+        if (!trigger) continue;
+        const cfg = isMapping(config) ? config : {};
+        if (!isMapping(config) && !Array.isArray(config) && config !== "" && config !== null) {
+          diffs.push(`on.${event} is neither empty, a mapping nor a sequence`);
+        }
+        same(`on.${event}.types`, trigger.types, cfg.types === undefined ? null : list(cfg.types));
+        same(`on.${event}.branches`, trigger.branches, cfg.branches === undefined ? null : list(cfg.branches));
+        same(
+          `on.${event} filters`,
+          trigger.hasPathOrIgnoreFilter,
+          ["paths", "paths-ignore", "branches-ignore", "tags-ignore"].some((key) => key in cfg),
+        );
+      }
+    }
+  }
+  if (doc.permissions !== undefined) {
+    permissionsOf(surface.topPermissionsScalar, surface.topPermissions, doc.permissions, "workflow");
+  }
+  if (doc.concurrency !== undefined) {
+    if (!isMapping(doc.concurrency)) diffs.push("workflow concurrency is not a mapping");
+    same("concurrency.group", surface.concurrencyGroup, str(doc.concurrency?.group));
+    same("concurrency.cancel-in-progress", surface.concurrencyCancelInProgress, str(doc.concurrency?.["cancel-in-progress"]));
+  }
+  same("defaults.run.shell", surface.defaultRunShell, str(doc.defaults?.run?.shell));
+
+  if (doc.jobs !== undefined && !isMapping(orEmpty(doc.jobs))) diffs.push("jobs is not a mapping");
+  const jobs = isMapping(doc.jobs) ? doc.jobs : {};
+  same("job ids", [...surface.jobs.keys()], Object.keys(jobs));
+  for (const [id, job] of Object.entries(jobs)) {
+    const parsed = surface.jobs.get(id);
+    if (!parsed) continue;
+    if (!isMapping(job)) {
+      diffs.push(`job ${id} is not a mapping`);
+      continue;
+    }
+    same(`${id}.name`, parsed.name, str(job.name));
+    same(`${id}.if`, parsed.ifCondition, str(job.if));
+    same(`${id}.needs`, parsed.needs, list(job.needs));
+    same(`${id}.continue-on-error`, parsed.continueOnError, str(job["continue-on-error"]));
+    same(
+      `${id}.timeout-minutes`,
+      parsed.timeoutMinutes === null ? null : String(parsed.timeoutMinutes),
+      str(job["timeout-minutes"]),
+    );
+    same(`${id}.env`, mapObject(parsed.env), orEmpty(job.env));
+    if (job.permissions !== undefined) {
+      permissionsOf(parsed.permissionsScalar, parsed.permissions, job.permissions, id);
+    } else {
+      same(`${id}.permissions`, [parsed.permissionsScalar, mapObject(parsed.permissions)], [null, {}]);
+    }
+    same(`${id}.defaults.run.shell`, parsed.defaultRunShell, str(job.defaults?.run?.shell));
+    same(`${id}.strategy.fail-fast`, parsed.failFast, str(job.strategy?.["fail-fast"]));
+    const matrix = job.strategy?.matrix;
+    same(`${id}.matrix.shard`, parsed.matrixShards, matrix?.shard === undefined ? null : list(matrix.shard));
+    same(`${id}.matrix.exclude`, parsed.hasMatrixExclude, isMapping(matrix) && "exclude" in matrix);
+    const steps = job.steps === undefined || job.steps === "" ? [] : job.steps;
+    if (!Array.isArray(steps)) {
+      diffs.push(`${id}.steps is not a sequence`);
+      continue;
+    }
+    same(`${id}.steps.length`, parsed.steps.length, steps.length);
+    steps.forEach((step, index) => {
+      const ps = parsed.steps[index];
+      if (!ps) return;
+      if (!isMapping(step)) {
+        diffs.push(`${id}[${index}] is not a mapping`);
+        return;
+      }
+      same(`${id}[${index}].name`, ps.name, str(step.name));
+      same(`${id}[${index}].uses`, ps.uses, str(step.uses));
+      same(`${id}[${index}].if`, ps.ifCondition, str(step.if));
+      same(`${id}[${index}].shell`, ps.shell, str(step.shell));
+      same(`${id}[${index}].continue-on-error`, ps.continueOnError, str(step["continue-on-error"]));
+      same(`${id}[${index}].run`, ps.run, step.run === undefined ? "" : step.run);
+      same(`${id}[${index}].env`, mapObject(ps.env), orEmpty(step.env));
+      same(`${id}[${index}].with`, mapObject(ps.withArgs), orEmpty(step.with));
+    });
+  }
+  return diffs;
+}
+
+function assertWorkflowSurfaceMatchesYaml(text, surface) {
+  const oracle = loadWithYamlOracle(text);
+  if (!oracle.ok) {
+    throw new Error(`unparseable workflow: PyYAML rejected the workflow (${oracle.error})`);
+  }
+  const diffs = workflowCrossCheckDiffs(surface, oracle.doc);
+  if (diffs.length > 0) {
+    throw new Error(
+      `unparseable workflow: line parser disagrees with PyYAML on ${diffs.length} field(s): ${diffs.slice(0, 5).join("; ")}`,
+    );
+  }
+}
+
 export function parseWorkflowSurface(text) {
+  const surface = parseWorkflowSurfaceUnchecked(text);
+  assertWorkflowSurfaceMatchesYaml(String(text ?? ""), surface);
+  return surface;
+}
+
+function parseWorkflowSurfaceUnchecked(text) {
   assertSupportedWorkflowYaml(text);
   const lines = String(text ?? "").split(/\r?\n/);
   // A final newline terminates the last line; it does not start an empty one.
