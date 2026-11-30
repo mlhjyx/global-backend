@@ -360,3 +360,219 @@ test("CLI binds the report to the merge tree and rejects a tampered or unavailab
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+function pinFixture(
+  t,
+  {
+    bootstrap = false,
+    removeUsed = false,
+    removeNext = false,
+    status = "ahead",
+    invalidSha = false,
+    wrongDigest = false,
+  } = {},
+) {
+  const directory = mkdtempSync(join(tmpdir(), "consumer-pin-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const git = (...args) =>
+    execFileSync("git", args, {
+      cwd: directory,
+      encoding: "utf8",
+      env: createSafeGitEnvironment(),
+    }).trim();
+  const specPath = "packages/contracts/openapi/openapi.json";
+  const pinPath = "packages/contracts/consumers/gain-saas.json";
+  const oldCommit = "1".repeat(40);
+  const newCommit = "2".repeat(40);
+  const health = { method: "GET", path: "/api/v1/health-ping", sources };
+  const next = { method: "GET", path: "/api/v1/new-widget", sources };
+  const baseline = structuredClone(base);
+  for (const operation of [health, next]) {
+    baseline.paths[operation.path] = {
+      get: {
+        operationId: operation.path.split("/").at(-1),
+        responses: op.responses,
+      },
+    };
+  }
+  const save = (path, data) =>
+    writeFileSync(join(directory, path), JSON.stringify(data));
+  const makePin = (commit, operations) => {
+    const bytes = JSON.stringify({ schemaVersion: 1, operations });
+    writeFileSync(join(directory, commit + ".json"), bytes);
+    return {
+      repository: "mlhjyx/gain-saas",
+      manifest: "packages/engine-client/used-operations.json",
+      commit,
+      sha256: digest(bytes),
+      retrievedAt: "2026-11-30T00:00:00Z",
+    };
+  };
+  for (const path of [
+    "packages/contracts/openapi",
+    "packages/contracts/consumers",
+    "bin",
+  ]) {
+    mkdirSync(join(directory, path), { recursive: true });
+  }
+  save("compare.json", {
+    status,
+    base_commit: { sha: newCommit },
+    merge_base_commit: { sha: status === "diverged" ? oldCommit : newCommit },
+  });
+  writeFileSync(
+    join(directory, "bin/curl"),
+    `#!/bin/sh
+for url do :; done
+case "$url" in
+  "https://api.github.com/repos/mlhjyx/gain-saas/compare/${newCommit}...main?per_page=1&page=2") exec cat compare.json ;;
+  https://raw.githubusercontent.com/mlhjyx/gain-saas/${oldCommit}/packages/engine-client/used-operations.json) exec cat ${oldCommit}.json ;;
+  https://raw.githubusercontent.com/mlhjyx/gain-saas/${newCommit}/packages/engine-client/used-operations.json) exec cat ${newCommit}.json ;;
+  *) exit 22 ;;
+esac
+`,
+    { mode: 0o755 },
+  );
+
+  git("init", "-q");
+  git("config", "user.name", "Contract fixture");
+  git("config", "user.email", "fixture@example.invalid");
+  save(specPath, baseline);
+  if (!bootstrap) save(pinPath, makePin(oldCommit, [used, health]));
+  git("add", "packages");
+  git("commit", "-qm", "base");
+  const baseSha = git("rev-parse", "HEAD");
+  git("checkout", "-qb", "pr");
+  const newPin = makePin(newCommit, [health, next]);
+  if (invalidSha) newPin.commit = newCommit.slice(0, 12);
+  if (wrongDigest) newPin.sha256 = "a".repeat(64);
+  save(pinPath, newPin);
+  if (removeUsed) delete baseline.paths[usedPath];
+  if (removeNext) delete baseline.paths[next.path];
+  save(specPath, baseline);
+  git("add", "packages");
+  git("commit", "-qm", "PR");
+  const head = git("rev-parse", "HEAD");
+  git("checkout", "-q", "--detach", baseSha);
+  git("merge", "-q", "--no-ff", "--no-edit", head);
+  const script = fileURLToPath(
+    new URL("./governance-consumer-contract.mjs", import.meta.url),
+  );
+  const read = (path) => readFileSync(join(directory, path), "utf8");
+  return {
+    oldCommit,
+    newCommit,
+    next,
+    read,
+    prepare: () => invoke("prepare"),
+    finish: () => {
+      writeFileSync(
+        join(directory, "report/oasdiff.txt"),
+        "1 changes: 1 error, 0 warning, 0 info\n",
+      );
+      return invoke("finish", { OASDIFF_OUTCOME: "failure" });
+    },
+  };
+
+  function invoke(command, env = {}) {
+    return spawnSync(process.execPath, [script, command, "report"], {
+      cwd: directory,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        BASE_SHA: baseSha,
+        HEAD_SHA: head,
+        GITHUB_SHA: git("rev-parse", "HEAD"),
+        RUN_CODE: "true",
+        EXPORT_OUTCOME: "success",
+        GITHUB_OUTPUT: "output.txt",
+        GITHUB_STEP_SUMMARY: "ci-summary.md",
+        PATH: join(directory, "bin") + ":" + process.env.PATH,
+        ...env,
+      },
+    });
+  }
+}
+
+test("a pin update cannot hide removal of an operation still used at the event base", (t) => {
+  const fixture = pinFixture(t, { removeUsed: true });
+  const prepared = fixture.prepare();
+  assert.equal(prepared.status, 0, prepared.stderr);
+  const finished = fixture.finish();
+  const report = JSON.parse(fixture.read("report/report.json"));
+  assert.deepEqual(
+    [
+      finished.status,
+      report.conclusion,
+      report.compare,
+      report.missing,
+      report.changes[0].sources,
+    ],
+    [1, "breaking", true, [used], sources],
+  );
+  assert.equal(report.consumer.commit, fixture.oldCommit);
+});
+
+test("a valid pin-only update reports both commits and the added and removed calls", (t) => {
+  const fixture = pinFixture(t);
+  const prepared = fixture.prepare();
+  assert.equal(prepared.status, 0, prepared.stderr);
+  assert.equal(fixture.finish().status, 0);
+  const report = JSON.parse(fixture.read("report/report.json"));
+  assert.equal(report.conclusion, "compatible");
+  assert.equal(report.consumer.commit, fixture.oldCommit);
+  assert.equal(report.consumer.pinSource, "base");
+  assert.deepEqual(report.pinChange, {
+    oldCommit: fixture.oldCommit,
+    newCommit: fixture.newCommit,
+    added: ["GET " + fixture.next.path],
+    removed: ["POST " + usedPath],
+  });
+  for (const path of ["report/summary.md", "ci-summary.md"]) {
+    const summary = fixture.read(path);
+    for (const value of [
+      fixture.oldCommit,
+      fixture.newCommit,
+      "GET " + fixture.next.path,
+      "POST " + usedPath,
+      "pin 更新应单独提交 PR，合同改动在 pin 合入后再提",
+    ])
+      assert.ok(summary.includes(value), path + " omits " + value);
+  }
+});
+
+for (const [label, options, expected] of [
+  [
+    "unreachable commit",
+    { status: "diverged" },
+    /not reachable from gain-saas main/,
+  ],
+  ["invalid digest", { wrongDigest: true }, /SaaS manifest SHA-256 mismatch/],
+  ["short SHA", { invalidSha: true }, /A full SaaS commit SHA is required/],
+  [
+    "new operation missing from candidate",
+    { removeNext: true },
+    /operation missing from the candidate/,
+  ],
+]) {
+  test("a candidate pin is rejected for " + label, (t) => {
+    const fixture = pinFixture(t, options);
+    const prepared = fixture.prepare();
+    assert.equal(prepared.status, 1, prepared.stderr);
+    assert.match(
+      JSON.parse(fixture.read("report/failure.json")).error,
+      expected,
+    );
+  });
+}
+
+test("an event base without a pin uses the candidate pin and reports bootstrap", (t) => {
+  const fixture = pinFixture(t, { bootstrap: true, status: "identical" });
+  const prepared = fixture.prepare();
+  assert.equal(prepared.status, 0, prepared.stderr);
+  assert.equal(fixture.finish().status, 0);
+  const report = JSON.parse(fixture.read("report/report.json"));
+  assert.equal(report.consumer.commit, fixture.newCommit);
+  assert.equal(report.consumer.pinSource, "bootstrap");
+  assert.match(fixture.read("ci-summary.md"), /引导/u);
+});

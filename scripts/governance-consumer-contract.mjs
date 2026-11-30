@@ -79,8 +79,7 @@ export function verifyManifest(bytes, expected) {
   return operations;
 }
 
-function readManifest(commit) {
-  assert.match(commit, shaPattern, "A full SaaS commit SHA is required");
+function readPublicGitHubFile(url) {
   return execFileSync(
     "curl",
     [
@@ -96,19 +95,46 @@ function readManifest(commit) {
       "30",
       "--max-filesize",
       "1048576",
-      "https://raw.githubusercontent.com/" +
-        repository +
-        "/" +
-        commit +
-        "/" +
-        manifestPath,
+      url,
     ],
     { maxBuffer: 1048576, timeout: 35000 },
   );
 }
 
-function readPin() {
-  const pin = readJson(pinPath);
+function readManifest(commit) {
+  assert.match(commit, shaPattern, "A full SaaS commit SHA is required");
+  return readPublicGitHubFile(
+    "https://raw.githubusercontent.com/" +
+      repository +
+      "/" +
+      commit +
+      "/" +
+      manifestPath,
+  );
+}
+
+function assertOnSaasMain(commit) {
+  assert.match(commit, shaPattern, "A full SaaS commit SHA is required");
+  // GitHub only returns changed files and patches on the first comparison page.
+  const comparison = JSON.parse(
+    readPublicGitHubFile(
+      "https://api.github.com/repos/" +
+        repository +
+        "/compare/" +
+        commit +
+        "...main?per_page=1&page=2",
+    ),
+  );
+  assert.ok(
+    ["ahead", "identical"].includes(comparison.status) &&
+      comparison.base_commit?.sha === commit &&
+      comparison.merge_base_commit?.sha === commit,
+    "SaaS pin commit is not reachable from gain-saas main: " + commit,
+  );
+}
+
+function readPin(bytes) {
+  const pin = JSON.parse(bytes);
   assert.ok(
     pin.repository === repository &&
       pin.manifest === manifestPath &&
@@ -301,6 +327,52 @@ function git(args) {
   });
 }
 
+function readConsumer(base, merge, candidate) {
+  const hasBasePin =
+    git(["ls-tree", "-z", "--name-only", base, "--", pinPath]).length > 0;
+  const candidateBytes = git(["show", merge + ":" + pinPath]);
+  const baseBytes = hasBasePin
+    ? git(["show", base + ":" + pinPath])
+    : candidateBytes;
+  const pin = readPin(baseBytes);
+  if (!hasBasePin) assertOnSaasMain(pin.commit);
+  const manifest = verifyManifest(readManifest(pin.commit), pin.sha256);
+  const consumer = {
+    ...pin,
+    operationCount: manifest.length,
+    pinSource: hasBasePin ? "base" : "bootstrap",
+  };
+  if (baseBytes.equals(candidateBytes)) return { consumer, manifest };
+
+  const updated = readPin(candidateBytes);
+  assertOnSaasMain(updated.commit);
+  const updatedManifest = verifyManifest(
+    readManifest(updated.commit),
+    updated.sha256,
+  );
+  for (const { method, path } of updatedManifest) {
+    assert.ok(
+      Object.hasOwn(candidate.paths[path] ?? {}, method.toLowerCase()),
+      "Updated SaaS pin references an operation missing from the candidate: " +
+        key(method, path),
+    );
+  }
+  const operationKeys = (entries) =>
+    new Set(entries.map(({ method, path }) => key(method, path)));
+  const before = operationKeys(manifest);
+  const after = operationKeys(updatedManifest);
+  return {
+    consumer,
+    manifest,
+    pinChange: {
+      oldCommit: pin.commit,
+      newCommit: updated.commit,
+      added: [...after].filter((id) => !before.has(id)).sort(),
+      removed: [...before].filter((id) => !after.has(id)).sort(),
+    },
+  };
+}
+
 function eventSchemas(commit) {
   return Object.fromEntries(
     git(["ls-tree", "-rz", "--name-only", commit, "--", eventsPath])
@@ -363,11 +435,15 @@ function prepare(directory) {
     );
   }
 
-  const pin = readPin();
-  const manifest = verifyManifest(readManifest(pin.commit), pin.sha256);
+  const candidate = JSON.parse(after);
+  const { consumer, manifest, pinChange } = readConsumer(
+    base,
+    merge,
+    candidate,
+  );
   const { changes, missing, baseline, revision, compare } = compareContracts(
     JSON.parse(before),
-    JSON.parse(after),
+    candidate,
     manifest,
   );
   const oldEvents = eventSchemas(base);
@@ -391,7 +467,8 @@ function prepare(directory) {
       openapiSha256: digest(after),
       events: eventDigests(newEvents),
     },
-    consumer: { ...pin, operationCount: manifest.length },
+    consumer,
+    pinChange,
     changes,
     missing,
     events: [...new Set([...Object.keys(oldEvents), ...Object.keys(newEvents)])]
@@ -445,6 +522,38 @@ function summary(report) {
       report.consumer.sha256 +
       "`",
   );
+  if (report.consumer.pinSource === "bootstrap") {
+    lines.push(
+      "- 消费 pin 引导：事件 base 尚无 pin，本次使用已核验的合并候选 pin。",
+    );
+  }
+  if (report.pinChange) {
+    const { oldCommit, newCommit, added, removed } = report.pinChange;
+    lines.push(
+      "- 消费 pin 变更 `" +
+        oldCommit +
+        "` → `" +
+        newCommit +
+        "`，本次兼容检查使用事件 base 的 pin。",
+      "- pin 更新应单独提交 PR，合同改动在 pin 合入后再提。",
+    );
+    for (const [label, operations] of [
+      ["新增调用", added],
+      ["删除调用", removed],
+    ]) {
+      lines.push(
+        "  - " +
+          label +
+          " " +
+          operations.length +
+          " 项" +
+          (operations.length
+            ? " · " +
+              operations.map((id) => "`" + markdown(id) + "`").join(", ")
+            : ""),
+      );
+    }
+  }
   if (report.approver) {
     lines.push(
       "- 例外 `" +
@@ -523,8 +632,8 @@ function finish(directory) {
 
   let verdictOutcome = outcome;
   if (report.compare && waived) {
-    // The pinned action omits --fail-on for approved comparisons. Read the
-    // default report's error count only after the comparison succeeds.
+    // This first-line format comes from oasdiff-action@5e81b5c3 (oasdiff v1.32.1).
+    // The action omits --fail-on here, so inspect the count after it succeeds.
     const count = /^\d+ changes: (\d+) error, \d+ warning, \d+ info$/u.exec(
       comparisonOutput.split("\n", 1)[0],
     );

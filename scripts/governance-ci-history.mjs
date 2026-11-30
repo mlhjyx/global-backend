@@ -11,7 +11,11 @@ export const SCOPE_GUARD_STEP_NAME =
 export const OPTIONAL_NON_PR_JOBS = Object.freeze(new Set(["main buildcache"]));
 export const RERUN_APPROVAL_LABEL = "ci-test-rerun-approved";
 export const BREAKING_WAIVER_LABEL = "breaking-change-approved";
-export const BREAKING_STEP_NAME = "oasdiff breaking（事件基线）";
+export const BREAKING_STEP_NAMES = new Set([
+  "oasdiff breaking（事件基线）",
+  "oasdiff breaking（SaaS 消费面）",
+  "Report and enforce SaaS consumer compatibility",
+]);
 export const SCOPE_KEYS = Object.freeze([
   "run_code",
   "run_db_tests",
@@ -303,7 +307,7 @@ export function failureBreakdown(job, options = {}) {
       );
       const time = Date.parse(step.completed_at ?? job.completed_at);
       assert.ok(Number.isFinite(time), "missing failure completion time");
-      if (step.name === BREAKING_STEP_NAME) {
+      if (BREAKING_STEP_NAMES.has(step.name)) {
         breakingFailure = Math.max(breakingFailure, time);
       } else {
         requiredFailure = Math.max(requiredFailure, time);
@@ -329,7 +333,7 @@ export function failureBreakdown(job, options = {}) {
     );
     const time = Date.parse(step.completed_at);
     assert.ok(Number.isFinite(time), "missing failure completion time");
-    if (step.name === BREAKING_STEP_NAME) {
+    if (BREAKING_STEP_NAMES.has(step.name)) {
       breakingFailure = Math.max(breakingFailure, time);
     } else {
       requiredFailure = Math.max(requiredFailure, time);
@@ -388,7 +392,7 @@ export function resolvePriorFailureWaiver(pr, events, sha, history) {
     return `${RERUN_APPROVAL_LABEL} by @${actor}`;
   }
 
-  // Only oasdiff breaking failed in an earlier run/attempt and contracts now passed:
+  // Only breaking checks failed in an earlier run/attempt and contracts now passed:
   // a post-failure breaking-change-approved label on this exact head waives it.
   const actor = labelApprovalAfter(
     pr,

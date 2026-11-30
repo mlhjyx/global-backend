@@ -69,8 +69,9 @@ packages/contracts/
 
 ### SaaS 实际调用兼容性
 
-每个 Backend PR 的 `contracts · drift · lint · breaking` 检查读取
-[已验证的 SaaS 消费 pin](consumers/gain-saas.json)。清单从公开 SaaS 仓的完整 commit 只读取得，按原始字节验证 SHA-256。
+每个 Backend PR 的 `contracts · drift · lint · breaking` 检查读取事件 base 中
+[已验证的 SaaS 消费 pin](consumers/gain-saas.json)。事件 base 尚无 pin 时，检查使用已核验的合并候选 pin，并在报告中标注引导。
+清单从公开 SaaS 仓的完整 commit 只读取得，按原始字节验证 SHA-256。
 取回失败、摘要不符、清单格式无效或 PR 基线不可用均阻断检查。
 
 代码 PR 使用 GitHub PR 合并 ref 上的 code-first 导出。纯文档 PR 校验事件 base SHA 与合并 ref 的已提交合同字节相等，再使用已提交的导出。
@@ -82,7 +83,9 @@ packages/contracts/
 Job summary 列出变化的操作、SaaS 源文件与关键字段路径。`producer-contract-diff` 制品提供完整字段前后值、
 两侧 OpenAPI 和事件 schema 摘要、事件 schema 变化及 `oasdiff` 结果。事件版本的消费者兼容性仍需按对接合同核查。
 
-升级已核准的 SaaS 调用清单时，在 Backend 仓根运行下列命令，并以普通 PR 审查 pin 差异及检查结果。
+升级 SaaS 调用清单时，在 Backend 仓根运行下列命令。单独提交 pin 更新 PR，等 pin 合入后再提交合同改动。
+CI 校验新提交可从 SaaS 的 `main` 到达、清单摘要相符且候选合同包含新清单中的全部操作，
+并在报告中列出旧、新提交以及新增和删除的调用。该 PR 的兼容检查仍按事件 base 的清单执行。
 
 ```bash
 node scripts/governance-consumer-contract.mjs update-pin <SaaS-40位commit-SHA>

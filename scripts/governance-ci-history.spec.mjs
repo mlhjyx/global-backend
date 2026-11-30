@@ -536,6 +536,104 @@ test("breaking-change-approved waives prior oasdiff-only failure on the same hea
   );
 });
 
+test("same-head reruns classify both SaaS breaking steps and still require approval for ordinary failures", () => {
+  const approval = (name, created_at) => ({
+    label: { name },
+    event: "labeled",
+    actor: { login: "owner" },
+    created_at,
+  });
+  const breakingLabel = "breaking-change-approved";
+  const rerunLabel = "ci-test-rerun-approved";
+  const late = "2026-11-29T01:00:05Z";
+  const early = "2026-11-29T00:59:59Z";
+  const steps = [
+    "oasdiff breaking（事件基线）",
+    "oasdiff breaking（SaaS 消费面）",
+    "Report and enforce SaaS consumer compatibility",
+  ];
+
+  function historyWithFailures(failedSteps) {
+    const current = {
+      id: 31,
+      run_attempt: 1,
+      workflow_id: 7,
+      event: "pull_request",
+      head_sha: "head",
+      path: ".github/workflows/ci.yml",
+    };
+    const prior = {
+      ...current,
+      id: 30,
+      status: "completed",
+      conclusion: "failure",
+    };
+    const priorJobs = makeHealthyLeafJobs().map((job) =>
+      job.name === "contracts · drift · lint · breaking"
+        ? {
+            ...job,
+            conclusion: "failure",
+            completed_at: TIME,
+            steps: failedSteps.map((name) => ({
+              name,
+              conclusion: "failure",
+              completed_at: TIME,
+            })),
+          }
+        : job,
+    );
+    const routes = new Map([
+      ["actions/runs/31", current],
+      ["actions/workflows/7/runs?head_sha=head", [prior, current]],
+      ["actions/runs/30/attempts/1/jobs", priorJobs],
+      ["actions/runs/31/attempts/1/jobs", makeHealthyLeafJobs()],
+    ]);
+    return readHistory((path) => routes.get(path), 31, 1, "head");
+  }
+
+  const waiver = (history, ...events) =>
+    ciHistory.resolvePriorFailureWaiver(
+      { head: { sha: "head" }, labels: events.map(({ label }) => label) },
+      events,
+      "head",
+      history,
+    );
+  for (const failed of [steps, ...steps.slice(1).map((step) => [step])]) {
+    const history = historyWithFailures(failed);
+    assert.equal(
+      waiver(history, approval(breakingLabel, late)),
+      breakingLabel + " by @owner",
+    );
+    assert.equal(history.latestFailure, 0);
+    assert.equal(history.latestBreakingFailure, Date.parse(TIME));
+    assert.throws(
+      () => waiver(history),
+      /breaking-change-approved must remain present/,
+    );
+    assert.throws(
+      () => waiver(history, approval(breakingLabel, early)),
+      /breaking-change-approved must remain present/,
+    );
+  }
+  for (const ordinary of [
+    "Prepare SaaS consumer comparison and producer diff（每个 PR）",
+    "Read SaaS migration approval",
+    "oasdiff breaking（SaaS 消费面已获批豁免）",
+    "Upload producer contract diff（每个 PR）",
+  ]) {
+    const history = historyWithFailures([...steps, ordinary]);
+    assert.equal(history.latestFailure, Date.parse(TIME));
+    assert.throws(
+      () => waiver(history, approval(breakingLabel, late)),
+      /ci-test-rerun-approved must remain present/,
+    );
+    assert.equal(
+      waiver(history, approval(rerunLabel, late)),
+      rerunLabel + " by @owner",
+    );
+  }
+});
+
 test("empty job attempts require explicit API cancellation proof and concurrency-cancelled unexpanded matrix fixture does not poison same-head reruns", async () => {
   const scopes = fullScopes();
   const cancelledFixtureRaw = await readFile(
