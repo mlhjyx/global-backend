@@ -51,18 +51,22 @@ export const PII_PURPOSE = Object.freeze({
   CONTACT_DEDUPE_KEY: 'CanonicalContact.dedupeKey',
   DOMAIN_BLIND_KEY: 'ContactPoint.domainBlindKey',
   PATENT_INVENTOR_KEY: 'PatentInventorCache.inventorNameKey',
+  SOURCE_ENTITY_CONTACT: 'SourceEntity.contact',
+  SOURCE_ENTITY_CONTACT_FINGERPRINT: 'SourceEntity.contactFingerprint',
   PHYSICAL_FINGERPRINT: 'EnrichmentSafety.physicalFingerprint',
 } as const);
 
 export type PlatformPiiScope =
   | 'patent_inventor_cache'
   | 'source_channel_record'
-  | 'enrichment_fingerprint';
+  | 'enrichment_fingerprint'
+  | 'source_entity';
 
 const ALLOWED_PLATFORM_SCOPES = new Set<PlatformPiiScope>([
   'patent_inventor_cache',
   'source_channel_record',
   'enrichment_fingerprint',
+  'source_entity',
 ]);
 
 export interface TenantPiiContext {

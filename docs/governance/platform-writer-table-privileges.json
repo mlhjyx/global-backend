@@ -21,6 +21,7 @@
     "source_channel_run": ["INSERT", "SELECT", "UPDATE"],
     "source_entity": ["INSERT", "SELECT", "UPDATE"],
     "source_entity_change": ["DELETE", "INSERT", "SELECT"],
+    "source_entity_contact": ["SELECT"],
     "source_fetch": ["INSERT", "SELECT", "UPDATE"],
     "source_policy": ["SELECT"],
     "source_signal": ["INSERT", "SELECT", "UPDATE"]

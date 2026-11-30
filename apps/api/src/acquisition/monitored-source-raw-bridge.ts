@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Prisma } from "@prisma/client";
+import { MONITORED_COMPANY_PARSER_VERSION } from "./clean";
 import {
   prepareRawSourceBatch,
   type PreparedRawSourceRow,
@@ -89,7 +90,7 @@ function text(value: unknown, maximumBytes: number): string | null {
     : null;
 }
 
-function sourceUrl(source: MonitoredSourceBridgeSource): string | null {
+export function monitoredSourceUrl(source: MonitoredSourceBridgeSource): string | null {
   const config = record(source.config);
   if (source.providerKey === "mapyourshow") {
     const host = text(config.host, 253)?.toLowerCase();
@@ -172,7 +173,7 @@ export function prepareMonitoredSourceRawBridge(args: {
   const observedAt = args.entity.lastSeenAt;
   const finishedAt = args.fetch.finishedAt;
   const parserVersion = text(args.fetch.parserVersion, 256);
-  const url = sourceUrl(args.source);
+  const url = monitoredSourceUrl(args.source);
   const host = url ? hostname(url) : null;
   const policy = host
     ? [...args.policies]
@@ -225,10 +226,10 @@ export function prepareMonitoredSourceRawBridge(args: {
       "entity observation time must equal the referenced fetch completion",
     );
   }
-  if (!parserVersion || !/^[0-9a-f]{64}$/u.test(args.entity.contentHash)) {
+  if (parserVersion !== MONITORED_COMPANY_PARSER_VERSION || !/^[0-9a-f]{64}$/u.test(args.entity.contentHash)) {
     throw new MonitoredSourceRawBridgeError(
       "MONITORED_SOURCE_PROVENANCE_INVALID",
-      "parser version and SHA-256 content hash are required",
+      "company snapshot parser version and SHA-256 content hash are required",
     );
   }
   if (!url || !host || !policy) {
@@ -241,6 +242,7 @@ export function prepareMonitoredSourceRawBridge(args: {
   const attributes = safeAttributes(args.entity.cleaned);
   const snapshotId = digest(
     [
+      "monitored-observation/v2",
       args.source.id,
       args.entity.id,
       args.fetch.id,

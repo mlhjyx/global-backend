@@ -1370,12 +1370,12 @@ model SourceEntity {
   id              String    @id @default(uuid()) @db.Uuid
   sourceId        String    @map("source_id") @db.Uuid
   externalId      String    @map("external_id") // 源侧稳定 id（如 organisationGuid / 域名）
-  entityKind      String    @default("company") @map("entity_kind") // company | contact
+  entityKind      String    @default("company") @map("entity_kind") // company | web_page
   name            String
   domain          String?
   country         String?
-  cleaned         Json // 清洗后的结构化字段（email/phone/products/stand/hiring…，命名空间化）
-  contentHash     String    @map("content_hash") // 清洗后内容指纹，diff 用
+  cleaned         Json // 按实体类型校验的公司字段或网站信号
+  contentHash     String    @map("content_hash") // 版本化企业字段摘要
   firstSeenAt     DateTime  @default(now()) @map("first_seen_at")
   lastSeenAt      DateTime  @default(now()) @map("last_seen_at")
   lastSeenFetchId String?   @map("last_seen_fetch_id") @db.Uuid
@@ -1387,12 +1387,42 @@ model SourceEntity {
   source        MonitoredSource   @relation(fields: [sourceId], references: [id], onDelete: Cascade)
   lastSeenFetch SourceFetch?      @relation("SourceEntityLastSeenFetch", fields: [lastSeenFetchId], references: [id], onDelete: Restrict, onUpdate: NoAction)
   rawRecords    RawSourceRecord[]
+  contact       SourceEntityContact?
 
   @@unique([sourceId, externalId])
   @@index([domain])
   @@index([sourceId, withdrawnAt])
   @@index([lastSeenFetchId])
   @@map("source_entity")
+}
+
+/// 只允许平台 writer 读取未到期行，写入通过擦除墓碑保护的 RPC。
+model SourceEntityContact {
+  sourceEntityId String   @id @map("source_entity_id") @db.Uuid
+  ciphertext     String
+  fingerprint    String
+  erasureKeys    String[] @map("erasure_keys")
+  observedAt     DateTime @map("observed_at") @db.Timestamptz(3)
+  expiresAt      DateTime @map("expires_at") @db.Timestamptz(3)
+  entity         SourceEntity @relation(fields: [sourceEntityId], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([expiresAt])
+  @@index([erasureKeys], type: Gin)
+  @@map("source_entity_contact")
+}
+
+/// 永久防重入键。app_user 只可提交擦除，不可查表。
+model PlatformContactTombstone {
+  blindKey String @id @map("blind_key")
+
+  @@map("platform_contact_tombstone")
+}
+
+model PlatformContactErasureKey {
+  singleton  Boolean @id @default(true)
+  commitment String
+
+  @@map("platform_contact_erasure_key")
 }
 
 /// 增量变更事件（=获客时机信号）：新增/退出/字段变化，供下游触达编排消费。
@@ -1404,12 +1434,14 @@ model SourceEntityChange {
   changeType String   @map("change_type") // ADDED | REMOVED | UPDATED | PRODUCTS_CHANGED | CONTACT_CHANGED
   detail     Json?
   createdAt  DateTime @default(now()) @map("created_at")
+  expiresAt  DateTime  @map("expires_at") @db.Timestamptz(3)
 
   source MonitoredSource @relation(fields: [sourceId], references: [id], onDelete: Cascade)
   fetch  SourceFetch?    @relation(fields: [fetchId], references: [id], onDelete: SetNull)
 
   @@index([sourceId, changeType])
   @@index([createdAt])
+  @@index([expiresAt])
   @@map("source_entity_change")
 }
 

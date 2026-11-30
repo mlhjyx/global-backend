@@ -1,6 +1,12 @@
-import { describe, expect, it, vi } from 'vitest';
+import { randomBytes } from 'node:crypto';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { LocatedErasureTargets } from '../compliance/deletion.types';
 import { createDeletionActivities } from './deletion.activities';
+
+beforeEach(() => {
+  vi.stubEnv('PLATFORM_CONTACT_ERASURE_KEY', randomBytes(32).toString('base64'));
+});
+afterEach(() => vi.unstubAllEnvs());
 
 const WORKSPACE_ID = 'e03abddd-1307-47cb-a731-7e7a786615a0';
 const COMPANY_ID = 'b8b3ee5c-fbb8-42ef-a382-9c10c16dca72';
@@ -10,7 +16,7 @@ const CONTACT_STRAGGLER = '1a2b3c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d';
 
 function makeCompanyWorld(opts: {
   attributes?: Record<string, unknown>;
-  contacts?: Array<{ id: string; fullName: string; contactPoints: Array<{ type: string; value: string }> }>;
+  contacts?: Array<{ id: string; companyId: string; fullName: string; contactPoints: Array<{ type: string; value: string }> }>;
   reqStatus?: string;
   reqStats?: unknown;
 } = {}) {
@@ -99,8 +105,8 @@ describe('company DSR erasure gaps (M7a-PR1)', () => {
   it('scrubs canonical_company.attributes, purges lead_outreach_draft via RPC, deletes red company field_evidence, and persists straggler erasedContactRefs', async () => {
     const { tx, rpcCalls, activities } = makeCompanyWorld({
       contacts: [
-        { id: CONTACT_STRAGGLER, fullName: 'Straggler Person', contactPoints: [] },
-        { id: CONTACT_PRE, fullName: 'Pre Freeze Person', contactPoints: [] },
+        { id: CONTACT_STRAGGLER, companyId: COMPANY_ID, fullName: 'Straggler Person', contactPoints: [] },
+        { id: CONTACT_PRE, companyId: COMPANY_ID, fullName: 'Pre Freeze Person', contactPoints: [] },
       ],
     });
 
@@ -185,7 +191,7 @@ describe('company DSR erasure gaps (M7a-PR1)', () => {
 
   it('omits erasedContactRefs for contact-subject DSR', async () => {
     const { tx, rpcCalls, activities } = makeCompanyWorld({
-      contacts: [{ id: CONTACT_PRE, fullName: 'Contact Subject', contactPoints: [] }],
+      contacts: [{ id: CONTACT_PRE, companyId: COMPANY_ID, fullName: 'Contact Subject', contactPoints: [] }],
     });
     tx.canonicalContact.findUnique = vi.fn(async () => ({
       id: CONTACT_PRE,

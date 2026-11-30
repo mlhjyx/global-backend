@@ -47,16 +47,40 @@ describe('采集清洗（源无关）', () => {
     })!;
     expect(c.name).toBe('TRUMPF GmbH');
     expect(c.domain).toBe('trumpf.com'); // 去 www/协议/路径
-    expect(c.cleaned.email_kind).toBe('personal');
+    expect(c.cleaned).not.toHaveProperty('email');
+    expect(c.cleaned).not.toHaveProperty('phone');
+    expect(c.cleaned).not.toHaveProperty('email_kind');
     expect(c.personalData).toBe(true); // 人名邮箱 → 触发合规门
     expect(c.cleaned.products).toEqual(['Laser']);
     expect(c.contentHash).toHaveLength(64);
   });
 
+  it.each([
+    ['https://müller-maschinen.de', 'xn--mller-maschinen-zvb.de'],
+    ['https://www.WWW.müller-maschinen.de.', 'xn--mller-maschinen-zvb.de'],
+    ['info@acme.de', undefined],
+    ['acme_corp.de', undefined],
+    ['https://acme corp.de', undefined],
+    ['https://acme\tcorp.de', undefined],
+  ])('normalizes a company website (%s)', (website, expected) => {
+    expect(cleanEntity({ externalId: 'fixture', name: 'Company', website })).toMatchObject({ domain: expected });
+  });
+
   it('cleanEntity：职能邮箱不标个人数据', () => {
     const c = cleanEntity({ externalId: 'x2', name: 'ACME', website: 'acme.de', fields: { email: 'info@acme.de' } })!;
     expect(c.personalData).toBe(false);
-    expect(c.cleaned.email_kind).toBe('role');
+    expect(c.cleaned).not.toHaveProperty('email_kind');
+  });
+
+  it('keeps contact-only and free-text changes out of the company content hash', () => {
+    const base = { externalId: 'x', name: 'Factory Inc' };
+    const first = cleanEntity({ ...base, fields: { products: ['Pump'], email: 'first@example.test' } })!;
+    const next = cleanEntity({ ...base, fields: {
+      products: ['Pump'], email: 'second@example.test', description: 'Name and private history',
+    } })!;
+    expect(next.cleaned).toEqual({ products: ['Pump'] });
+    expect(first.contentHash).toEqual(next.contentHash);
+    expect(cleanEntity({ ...base, fields: { products: ['Valve'] } })!.contentHash).not.toEqual(next.contentHash);
   });
 
   it('无名称 → null', () => {

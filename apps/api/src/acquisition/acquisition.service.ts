@@ -1,7 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { SourceAdapterRegistry } from './source-adapter';
-import { cleanEntity, CleanedEntity } from './clean';
+import { cleanEntity, CleanedEntity, MONITORED_COMPANY_PARSER_VERSION } from './clean';
 import { MISS_THRESHOLD, computeNextFetchAt } from './monitored-source.lifecycle';
 import type { ToolContext } from '../tools/tool-contract';
 import { BudgetExceededError } from '../tools/budget-store';
@@ -13,11 +14,15 @@ import { applyDomainAckConsumerTransactions } from '../durable-results/domain-ac
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
 import { boundedPlatformAcquisitionFetchLimit } from '../platform-authority/platform-execution-contract';
 
-const PARSER_VERSION = 'acquisition/v1';
+import { monitoredSourceUrl } from './monitored-source-raw-bridge';
+import { lockMonitoredSource, resolveSourceEntityRetention } from './source-entity-retention';
+import { protectSourceContact, putSourceContact } from '../compliance/source-entity-contact';
+import { lockPlatformContactErasure } from '../compliance/platform-contact-erasure';
+
 const CHUNK = 50;
 type AcquisitionWriteDb = Pick<
   PrismaClient,
-  'sourceEntity' | 'sourceEntityChange' | 'sourceFetch' | 'monitoredSource'
+  'sourceEntity' | 'sourceEntityContact' | 'sourceEntityChange' | 'sourceFetch' | 'monitoredSource' | 'sourcePolicy' | '$queryRaw'
 >;
 
 export interface AcquireResult {
@@ -101,7 +106,7 @@ export class AcquisitionService {
     const writer = this.requirePlatformWriter();
 
     const fetch = await writer.sourceFetch.create({
-      data: { sourceId, status: 'RUNNING', parserVersion: PARSER_VERSION },
+      data: { sourceId, status: 'RUNNING', parserVersion: MONITORED_COMPANY_PARSER_VERSION },
     });
 
     // ── 抓取（事务外，网络）+ 清洗 ──
@@ -146,9 +151,9 @@ export class AcquisitionService {
       if (err instanceof BudgetExceededError || isExecutionControlError(err)) throw err;
       await writer.sourceFetch.update({
         where: { id: fetch.id },
-        data: { status: 'FAILED', error: String(err).slice(0, 300), finishedAt: new Date() },
+        data: { status: 'FAILED', error: 'MONITORED_SOURCE_FETCH_FAILED', finishedAt: new Date() },
       });
-      return { sourceId, status: 'FAILED', total: 0, added: 0, updated: 0, removed: 0, unchanged: 0, reason: String(err).slice(0, 200) };
+      return { sourceId, status: 'FAILED', total: 0, added: 0, updated: 0, removed: 0, unchanged: 0, reason: 'MONITORED_SOURCE_FETCH_FAILED' };
     }
     if (
       durableReceipts.some(({ producerId }) =>
@@ -158,31 +163,46 @@ export class AcquisitionService {
     }
 
     const persist = async (database: AcquisitionWriteDb): Promise<AcquireResult> => {
-    // ── diff vs 现有快照 ──
+    await lockMonitoredSource(database, sourceId);
+    const now = new Date();
+    const url = monitoredSourceUrl(source);
+    const retention = await resolveSourceEntityRetention(database, url ? new URL(url).hostname : null);
+    // Serialize comparison and contact writes with DSR, including when a row is removed.
+    const observingContacts = source.providerKey === 'trade_fair'
+      && cleaned.some((entity) => Object.values(entity.contact).some(Boolean));
+    if (observingContacts) await lockPlatformContactErasure(database);
     const existing = await database.sourceEntity.findMany({ where: { sourceId } });
     const existingByExt = new Map(existing.map((e) => [e.externalId, e]));
-    const now = new Date();
+    const contacts = observingContacts ? await database.sourceEntityContact.findMany({
+      where: { entity: { sourceId }, expiresAt: { gt: now } },
+      select: { sourceEntityId: true, fingerprint: true },
+    }) : [];
+    const priorFingerprints = new Map(contacts.map((row) => [row.sourceEntityId, row.fingerprint]));
 
     const toAdd: Prisma.SourceEntityCreateManyInput[] = [];
-    const toUpdate: { id: string; c: CleanedEntity; changeType: string }[] = [];
+    const toUpdate: { id: string; c: CleanedEntity }[] = [];
     const toTouch: string[] = [];
-    const changes: Prisma.SourceEntityChangeCreateManyInput[] = [];
+    const changes: Omit<Prisma.SourceEntityChangeCreateManyInput, 'expiresAt'>[] = [];
     const seen = new Set<string>();
+    const contactWrites: { id: string; externalId: string; contact: NonNullable<ReturnType<typeof protectSourceContact>> }[] = [];
 
     for (const c of cleaned) {
       seen.add(c.externalId);
       const prev = existingByExt.get(c.externalId);
+      const id = prev?.id ?? randomUUID();
+      const contact = observingContacts ? protectSourceContact(id, c.contact, c.domain) : null;
+      if (contact) contactWrites.push({ id, externalId: c.externalId, contact });
       if (!prev) {
         toAdd.push({
-          sourceId, externalId: c.externalId, entityKind: 'company',
+          id, sourceId, externalId: c.externalId, entityKind: 'company',
           name: c.name, domain: c.domain ?? null, country: c.country ?? null,
           cleaned: c.cleaned as Prisma.InputJsonValue, contentHash: c.contentHash,
           firstSeenAt: now, lastSeenAt: now, lastSeenFetchId: fetch.id,
         });
-        changes.push({ sourceId, fetchId: fetch.id, externalId: c.externalId, changeType: 'ADDED', detail: { name: c.name, domain: c.domain } as Prisma.InputJsonValue });
+        changes.push({ sourceId, fetchId: fetch.id, externalId: c.externalId, changeType: 'ADDED', detail: Prisma.JsonNull });
       } else if (prev.withdrawnAt || prev.contentHash !== c.contentHash) {
         const changeType = prev.withdrawnAt ? 'ADDED' : detectChangeType(prev.cleaned, c.cleaned);
-        toUpdate.push({ id: prev.id, c, changeType });
+        toUpdate.push({ id: prev.id, c });
         changes.push({ sourceId, fetchId: fetch.id, externalId: c.externalId, changeType, detail: Prisma.JsonNull });
       } else {
         toTouch.push(prev.id);
@@ -208,7 +228,7 @@ export class AcquisitionService {
     }
 
     // ── 落库（分批）──
-    if (toAdd.length) await database.sourceEntity.createMany({ data: toAdd, skipDuplicates: true });
+    if (toAdd.length) await database.sourceEntity.createMany({ data: toAdd, skipDuplicates: false });
     await inChunks(toUpdate, CHUNK, (u) =>
       database.sourceEntity.update({
         where: { id: u.id },
@@ -222,11 +242,31 @@ export class AcquisitionService {
     await inChunks(toTouch, CHUNK, (id) => database.sourceEntity.update({ where: { id }, data: { lastSeenAt: now, lastSeenFetchId: fetch.id, missCount: 0 } }));
     await inChunks(toMiss, CHUNK, (m) => database.sourceEntity.update({ where: { id: m.id }, data: { missCount: m.miss } }));
     await inChunks(toRemove, CHUNK, (id) => database.sourceEntity.update({ where: { id }, data: { withdrawnAt: now, missCount: MISS_THRESHOLD } }));
-    if (changes.length) await database.sourceEntityChange.createMany({ data: changes });
+    const changedContacts = new Set<string>();
+    for (const { id, externalId, contact } of contactWrites) {
+      const previous = priorFingerprints.get(id);
+      if (previous && !contact.comparisonCandidates.some((value) => value.split(':')[2] === previous.split(':')[2])) {
+        throw new Error('SOURCE_ENTITY_CONTACT_COMPARISON_KEY_UNAVAILABLE');
+      }
+      const written = await putSourceContact(database, id, contact, now, new Date(now.getTime() + retention.contacts));
+      const priorEntity = existingByExt.get(externalId);
+      if (written && priorEntity && !priorEntity.withdrawnAt &&
+          (previous === undefined || !contact.comparisonCandidates.includes(previous))) {
+        changedContacts.add(id);
+        changes.push({ sourceId, fetchId: fetch.id, externalId, changeType: 'CONTACT_CHANGED', detail: Prisma.JsonNull });
+      }
+    }
+    if (changes.length) await database.sourceEntityChange.createMany({
+      data: changes.map((change) => ({
+        ...change, createdAt: now, expiresAt: new Date(now.getTime() + retention.events),
+      })),
+    });
+    const companyUpdates = new Set(toUpdate.map(({ id }) => id));
+    const contactOnlyUpdates = [...changedContacts].filter((id) => !companyUpdates.has(id)).length;
 
     const result: AcquireResult = {
       sourceId, status: 'DONE',
-      total: cleaned.length, added: toAdd.length, updated: toUpdate.length, removed: toRemove.length, unchanged: toTouch.length,
+      total: cleaned.length, added: toAdd.length, updated: toUpdate.length + contactOnlyUpdates, removed: toRemove.length, unchanged: toTouch.length - contactOnlyUpdates,
     };
     await database.sourceFetch.update({
       where: { id: fetch.id },
@@ -248,10 +288,9 @@ export class AcquisitionService {
     });
     return result;
     };
-    if (!durableReceipts.length) {
-      return persist(writer as unknown as AcquisitionWriteDb);
-    }
-    return writer.$transaction(async (transaction) => {
+    try {
+      return await writer.$transaction(async (transaction) => {
+        if (!durableReceipts.length) return persist(transaction);
       const result = await applyDomainAckConsumerTransactions({
         transaction,
         acknowledgements: durableReceipts.map(({ producerId, receipt }) => ({
@@ -266,6 +305,7 @@ export class AcquisitionService {
           const prior = await database.sourceFetch.findFirst({
             where: {
               status: 'DONE',
+              sourceId,
               executionOperationIds: { equals: operationIds },
             },
             orderBy: { finishedAt: 'desc' },
@@ -284,16 +324,22 @@ export class AcquisitionService {
         },
       });
       return result.value;
-    });
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted, timeout: 60_000 });
+    } catch (error) {
+      await writer.sourceFetch.updateMany({
+        where: { id: fetch.id, status: 'RUNNING' },
+        data: { status: 'FAILED', error: 'MONITORED_SOURCE_PERSIST_FAILED', finishedAt: new Date() },
+      });
+      throw error;
+    }
   }
 }
 
-/** 判定变更子类型：产品变→PRODUCTS_CHANGED、联系方式变→CONTACT_CHANGED、否则 UPDATED。 */
+/** 判定变更子类型：产品变→PRODUCTS_CHANGED、否则 UPDATED。 */
 function detectChangeType(prevCleaned: unknown, nextCleaned: Record<string, unknown>): string {
   const prev = (prevCleaned ?? {}) as Record<string, unknown>;
   const j = (v: unknown) => JSON.stringify(v ?? null);
   if (j(prev.products) !== j(nextCleaned.products)) return 'PRODUCTS_CHANGED';
-  if (j(prev.email) !== j(nextCleaned.email) || j(prev.phone) !== j(nextCleaned.phone)) return 'CONTACT_CHANGED';
   return 'UPDATED';
 }
 

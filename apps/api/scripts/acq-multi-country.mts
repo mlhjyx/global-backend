@@ -68,12 +68,10 @@ const ents = await prisma.sourceEntity.findMany({
   select: { name: true, domain: true, country: true, cleaned: true, firstSeenAt: true },
 });
 const byCountry = new Map<string, number>();
-let withEmail = 0, roleEmail = 0, personalEmail = 0, withPhone = 0, withDomain = 0, withProducts = 0;
+let withDomain = 0, withProducts = 0;
 for (const e of ents) {
   byCountry.set(e.country ?? '(未知)', (byCountry.get(e.country ?? '(未知)') ?? 0) + 1);
   const c = (e.cleaned ?? {}) as Record<string, unknown>;
-  if (c.email) { withEmail++; c.email_kind === 'personal' ? personalEmail++ : roleEmail++; }
-  if (c.phone) withPhone++;
   if (e.domain) withDomain++;
   if (Array.isArray(c.products) && c.products.length) withProducts++;
 }
@@ -82,8 +80,6 @@ const topCountries = [...byCountry.entries()].sort((a, b) => b[1] - a[1]).slice(
 console.log(`═══ INTERPHEX（美国·制药）真实落库 ═══`);
 console.log(`实体总数        : ${ents.length}`);
 console.log(`有官网域名      : ${withDomain}`);
-console.log(`有邮箱          : ${withEmail}（职能 ${roleEmail} / 人名 ${personalEmail}🔴GDPR）`);
-console.log(`有电话          : ${withPhone}`);
 console.log(`有产品标签      : ${withProducts}`);
 console.log(`\n参展商来源国 Top12（证明跨国，非只美国本土）:`);
 for (const [country, n] of topCountries) console.log(`  ${String(n).padStart(4)}  ${country}`);

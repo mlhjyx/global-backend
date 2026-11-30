@@ -854,8 +854,7 @@ const googlePatentsDefinition = definition(
 
 const fairExhibitorSchema = objectSchema({
   externalId: stringSchema(200), companyName: stringSchema(500), website: stringSchema(2048),
-  email: stringSchema(320), phone: stringSchema(80), country: stringSchema(200),
-  stand: stringSchema(200), description: stringSchema(500),
+  country: stringSchema(200), stand: stringSchema(200),
   products: arraySchema(12, stringSchema(500)), hiring: { type: 'boolean' },
 }, ['externalId', 'companyName', 'products']);
 const fairPageKeys = ['fairSlug', 'page', 'hasNextPage'] as const;
@@ -868,11 +867,18 @@ const nativeFairExhibitorKeys = ['externalId', 'companyName', 'website', 'countr
 function fairData(value: unknown): UnknownRecord {
   const raw = ownDataRecord(value, ['exhibitors', 'pagination'], ['exhibitors']);
   const native = hasDefinedField(raw, 'pagination');
-  const exhibitors = mapArray(field(raw, 'exhibitors'), (item) => mapClosedRecord(
-    item, native ? nativeFairExhibitorKeys : FAIR_EXHIBITOR_KEYS, ['externalId', 'companyName', 'products'], {
-      products: mapStringArray,
-    },
-  ));
+  const exhibitors = mapArray(field(raw, 'exhibitors'), (item) => {
+    const exhibitor = mapClosedRecord(
+      item, native ? nativeFairExhibitorKeys : FAIR_EXHIBITOR_KEYS, ['externalId', 'companyName', 'products'],
+      { products: mapStringArray },
+    );
+    // The original wire result is still available to AcquisitionService for its
+    // guarded contact write. A replay/receipt contains company fields only.
+    delete exhibitor.email;
+    delete exhibitor.phone;
+    delete exhibitor.description;
+    return exhibitor;
+  });
   if (!native) return { exhibitors };
   const pagination = mapClosedRecord(field(raw, 'pagination'), fairPageKeys, fairPageKeys);
   if (exhibitors.length > ALGOLIA_NATIVE_MAX_PAGE_SIZE || typeof pagination.fairSlug !== 'string' ||
@@ -888,7 +894,7 @@ const tradeFairDefinition = definition(
 );
 
 const mysFieldsSchema = objectSchema({
-  exhid: stringSchema(200), name: stringSchema(500), description: stringSchema(4000),
+  exhid: stringSchema(200), name: stringSchema(500),
   booths: arraySchema(32, stringSchema(200)), halls: arraySchema(32, stringSchema(200)),
 }, []);
 const mysHitSchema = objectSchema({ fields: mysFieldsSchema }, []);
@@ -896,9 +902,9 @@ function projectMysHit(value: unknown): UnknownRecord {
   const hit = ownDataRecord(value, ['fields'], []);
   if (!hasDefinedField(hit, 'fields')) return {};
   const fields = ownDataRecord(field(hit, 'fields'), MYS_RAW_FIELD_KEYS, []);
-  return {
-    fields: copyRenamed(fields, MYS_RAW_FIELD_KEYS, MYS_PROJECTED_FIELD_KEYS),
-  };
+  const company = copyRenamed(fields, MYS_RAW_FIELD_KEYS, MYS_PROJECTED_FIELD_KEYS);
+  delete company.description;
+  return { fields: company };
 }
 function restoreMysHit(value: unknown): UnknownRecord {
   const hit = ownDataRecord(value, ['fields'], []);

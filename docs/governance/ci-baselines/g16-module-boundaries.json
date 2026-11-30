@@ -157,6 +157,10 @@
     },
     {
       "from": "acquisition",
+      "to": "compliance"
+    },
+    {
+      "from": "acquisition",
       "to": "discovery"
     },
     {
@@ -654,6 +658,10 @@
     {
       "from": "intent",
       "to": "adapters"
+    },
+    {
+      "from": "intent",
+      "to": "compliance"
     },
     {
       "from": "intent",

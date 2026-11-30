@@ -1,4 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
+import { randomBytes } from 'node:crypto';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BudgetOperationReplayError } from '../tools/budget-store';
 import { createIntentActivities } from './intent.activities';
 import { PLATFORM_SCHEDULE_AUTHORITY_SCOPES } from './platform-schedule-authority';
@@ -14,6 +15,9 @@ const executionBudget = {
 };
 
 describe('intent activities — platform authority lifecycle', () => {
+  beforeEach(() => vi.stubEnv('PLATFORM_CONTACT_ERASURE_KEY', randomBytes(32).toString('base64')));
+  afterEach(() => vi.unstubAllEnvs());
+
   it('parks a pending pre-cutover activity before retention mutation', async () => {
     const findMany = vi.fn();
     const activities = createIntentActivities({
@@ -50,6 +54,36 @@ describe('intent activities — platform authority lifecycle', () => {
     );
   });
 
+  it('deduplicates an existing ASCII watch for a Unicode company domain', async () => {
+    const create = vi.fn();
+    const activities = createIntentActivities({
+      prisma: {
+        dataProvider: { findUnique: vi.fn(async () => null) },
+        monitoredSource: { findMany: vi.fn(async () => [{ sourceKey: 'web_watch:xn--mller-watch-thb.de' }]) },
+        withWorkspace: async (workspaceId: string, work: (tx: unknown) => Promise<unknown>) => work({
+          canonicalCompany: {
+            findMany: async () => [{ id: 'company-1', domain: 'müller-watch.de' }],
+            findUnique: async () => ({ id: 'company-1', domain: 'müller-watch.de', workspaceId }),
+          },
+          fieldEvidence: { findMany: async () => [] },
+        }),
+        sourcePolicy: { findMany: async () => [] },
+      } as never,
+      platformWriter: {
+        $queryRaw: vi.fn(async () => [{ id: 'workspace-1' }]),
+        monitoredSource: { findUnique: async () => null, create },
+      } as never,
+      fetcher: {} as never,
+      budgetStore: { attestAuthorized: vi.fn(async () => undefined) } as never,
+      activityRunId: () => 'workflow-run-1',
+    });
+
+    await expect(activities.syncQualifiedWatchesFromWorkspaces({
+      limit: 1, executionContractVersion: 1, executionBudget,
+    })).resolves.toEqual({ workspaces: 1, registered: 0, skipped: 0 });
+    expect(create).not.toHaveBeenCalled();
+  });
+
   it('read-only attests a stable workflow account around a website watch', async () => {
     const order: string[] = [];
     const fetch = vi.fn(async (_url, context) => {
@@ -67,7 +101,7 @@ describe('intent activities — platform authority lifecycle', () => {
         status: 'ACTIVE', region: null,
         config: { company: { name: 'Example', domain: 'example.com' }, pages: [{ url: 'https://example.com/' }] },
       })) },
-      sourcePolicy: { findFirst: vi.fn(async () => null) },
+      sourcePolicy: { findMany: vi.fn(async () => []) },
       sourceFetch: { create: vi.fn(async () => ({ id: 'fetch-1' })) },
       sourceEntity: { findMany: vi.fn(async () => []) },
     };
@@ -111,7 +145,7 @@ describe('intent activities — platform authority lifecycle', () => {
             pages: [{ url: 'https://example.com/' }],
           },
         })) },
-        sourcePolicy: { findFirst: vi.fn(async () => null) },
+        sourcePolicy: { findMany: vi.fn(async () => []) },
         sourceFetch: { create: sourceFetchCreate },
         sourceEntity: { findMany: vi.fn(async () => []) },
       } as never,
@@ -140,6 +174,7 @@ describe('intent activities — platform authority lifecycle', () => {
     }));
     const prisma = {
       dataProvider: { findUnique: vi.fn(async () => ({ status: 'ENABLED' })) },
+      sourcePolicy: { findMany: vi.fn(async () => []) },
       monitoredSource: {
         findMany: vi.fn(async () => [{ sourceKey: 'web_watch:already.example' }]),
       },

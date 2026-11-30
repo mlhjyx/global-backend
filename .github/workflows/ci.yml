@@ -878,6 +878,10 @@ jobs:
               pnpm --filter @global/api exec vitest run src/prisma/scoped-runtime-principals.postgres.spec.ts --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
             PII_CRYPTO_V2_TEST=1 \
               pnpm --filter @global/api exec vitest run src/compliance/pii-crypto-v2.postgres.spec.ts --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
+            SOURCE_ENTITY_TEST_DATABASE_URL="${DATABASE_URL}" \
+            SOURCE_ENTITY_TEST_APP_DATABASE_URL="${APP_DATABASE_URL}" \
+            SOURCE_ENTITY_TEST_WRITER_DATABASE_URL="${EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE_URL}" \
+              pnpm --filter @global/api exec vitest run src/acquisition/source-entity-personal-data.postgres.spec.ts --reporter=default --reporter=../../scripts/governance-vitest-nonempty-reporter.mjs
           )
           EXECUTION_BUDGET_PLATFORM_WRITER_DISPOSABLE_TEST=1 \
             bash infra/postgres/verify-execution-budget-platform-writer-provision-safety-disposable.sh

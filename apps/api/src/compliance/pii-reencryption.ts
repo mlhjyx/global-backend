@@ -1,3 +1,5 @@
+import { reencryptSourceContact, putSourceContact } from './source-entity-contact';
+import { lockPlatformContactErasure } from './platform-contact-erasure';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import {
   blindContactKey,
@@ -97,6 +99,7 @@ export interface PlatformReencryptionCounts {
   patentCacheKeys: number;
   patentCacheDedup: number;
   channelRecords: number;
+  sourceEntityContacts: number;
 }
 
 export interface ReencryptionRunSummary {
@@ -790,7 +793,7 @@ async function reencryptSourceChannelRecords(
 }
 
 /**
- * Re-encrypts platform-scoped PII tables (`patent_inventor_cache` and `source_channel_record`)
+ * Re-encrypts platform-scoped PII tables
  * via an `execution_budget_platform_writer` PrismaClient.
  */
 export async function reencryptPlatformPiiBatch(
@@ -809,9 +812,39 @@ export async function reencryptPlatformPiiBatch(
     patentCacheKeys: 0,
     patentCacheDedup: 0,
     channelRecords: 0,
+    sourceEntityContacts: 0,
   };
 
   await reencryptPatentInventorCache(platformWriter, activeKeyId, dryRun, counts);
   await reencryptSourceChannelRecords(platformWriter, activeKeyId, dryRun, counts);
+  counts.sourceEntityContacts = await reencryptSourceEntityContacts(platformWriter, activeKeyId, dryRun);
   return counts;
+}
+
+export async function reencryptSourceEntityContacts(
+  writer: PrismaClient, activeKeyId: string, dryRun: boolean,
+): Promise<number> {
+  let afterId: string | undefined;
+  let count = 0;
+  for (;;) {
+    const rows = await writer.sourceEntityContact.findMany({
+      where: { ...(afterId ? { sourceEntityId: { gt: afterId } } : {}), expiresAt: { gt: new Date() } },
+      select: { sourceEntityId: true, ciphertext: true },
+      orderBy: { sourceEntityId: 'asc' }, take: 256,
+    });
+    if (!rows.length) return count;
+    afterId = rows[rows.length - 1]!.sourceEntityId;
+    for (const row of rows) {
+      if (!needsPiiReencryption(row.ciphertext, activeKeyId)) continue;
+      if (dryRun) { count += 1; continue; }
+      const updated = await writer.$transaction(async (tx) => {
+        await lockPlatformContactErasure(tx);
+        const current = await tx.sourceEntityContact.findUnique({ where: { sourceEntityId: row.sourceEntityId } });
+        if (!current || current.ciphertext !== row.ciphertext || current.expiresAt <= new Date()) return false;
+        const contact = reencryptSourceContact(row.sourceEntityId, current.ciphertext, current.erasureKeys);
+        return putSourceContact(tx, row.sourceEntityId, contact, current.observedAt, current.expiresAt);
+      }, { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted });
+      if (updated) count += 1;
+    }
+  }
 }

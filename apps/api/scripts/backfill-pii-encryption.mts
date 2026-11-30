@@ -4,6 +4,7 @@
  *     在逐租户 RLS 事务内重加密为 `enc:v2:<activeKeyId>:` 与 `bi:v2:<activeKeyId>:`；
  *   - 平台表（patent_inventor_cache / source_channel_record）与租户枚举（list_platform_workspace_ids_v1）：
  *     经 EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE_URL（execution_budget_platform_writer）执行。
+ *   - 来源联系人（source_entity_contact）重加密依赖 PLATFORM_CONTACT_ERASURE_KEY 核验擦除键承诺。
  *
  * 用法：
  *   cd /global/backend/apps/api && node --import tsx scripts/backfill-pii-encryption.mts [--dry-run] [--workspace <uuid>]
@@ -76,6 +77,7 @@ export async function runBackfill(
             patentCacheKeys: 0,
             patentCacheDedup: 0,
             channelRecords: 0,
+            sourceEntityContacts: 0,
           }
         : await reencryptPlatformPiiBatch(platformWriter, {
             dryRun: options.dryRun,

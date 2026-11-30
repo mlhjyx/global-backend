@@ -2,7 +2,7 @@
  * 把平台级采集源投影进某租户的 canonical_company（走 RLS + 身份去重 + 合规隔离）。
  *   node --import tsx scripts/project-source.mts <workspaceId> <sourceKey> [sourceKey2 ...]
  * 例：node --import tsx scripts/project-source.mts 11111111-1111-4111-8111-111111111111 interphex-2026 eats-2025
- * 人名邮箱(personalData)不投，留在平台层隔离；职能邮箱随 attributes.contact_email 走。
+ * 投影使用平台企业快照，联系字段留在独立的加密存储中。
  */
 import { readFileSync } from 'node:fs';
 import { PrismaService } from '../src/prisma/prisma.service';

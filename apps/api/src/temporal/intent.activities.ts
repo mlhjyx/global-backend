@@ -5,7 +5,7 @@ import { PageFetcher } from '../intent/page-fetcher';
 import { WebsiteWatchService, WatchResult, WEB_WATCH_KEY } from '../intent/website-watch.service';
 import { IntentProjectionService, ProjectIntentResult } from '../intent/intent-projection.service';
 import { SignalIngestService } from '../signals/signal-ingest.service';
-import { normalizeDomain } from '../discovery/identity';
+import { canonicalDomain } from '../discovery/canonical-domain';
 import { type BudgetStore, UnavailableBudgetStore } from '../tools/budget-store';
 import { PLATFORM_WORKSPACE } from '../discovery/provider-contract';
 import type { PlatformScheduleAuthorityActivityInput } from './platform-schedule-authority';
@@ -96,7 +96,7 @@ export function createIntentActivities(deps: {
           .catch(() => []);
         for (const company of candidates) {
           if (registered >= maxToRegister) break;
-          const domain = company.domain ? normalizeDomain(company.domain) : null;
+          const domain = canonicalDomain(company.domain);
           if (!domain) continue;
           const sourceKey = `${WEB_WATCH_KEY}:${domain}`;
           if (watchedKeys.has(sourceKey)) continue;

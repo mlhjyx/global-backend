@@ -40,7 +40,7 @@ const fetch = Object.freeze({
   id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
   sourceId: source.id,
   status: "DONE",
-  parserVersion: "acquisition/v1",
+  parserVersion: "acquisition/company-v2",
   finishedAt: new Date("2026-08-25T16:31:00.000Z"),
 });
 const policies = Object.freeze([

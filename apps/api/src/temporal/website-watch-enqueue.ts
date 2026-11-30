@@ -1,7 +1,7 @@
 import { Injectable, Optional } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
-import { normalizeDomain } from '../discovery/identity';
+import { canonicalDomain } from '../discovery/canonical-domain';
 import { WEB_WATCH_KEY } from '../intent/website-watch.service';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -140,7 +140,7 @@ export async function enqueueWebsiteWatchesViaOutbox(
   for (const row of input.companies) {
     if (deduped.length >= MAX_WEBSITE_WATCH_BATCH) break;
     if (!row.domain || !row.name) continue;
-    const domain = normalizeDomain(row.domain);
+    const domain = canonicalDomain(row.domain);
     const name = row.name.replace(/\s+/gu, ' ').trim().slice(0, 180);
     if (!domain || !name || seenDomains.has(domain)) continue;
     seenDomains.add(domain);

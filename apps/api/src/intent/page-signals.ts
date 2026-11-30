@@ -138,9 +138,11 @@ export function extractProductLinks(html: string, baseUrl?: string): string[] {
  * 近期新闻条目 → **指纹哈希**集（不存标题原文，防具名高管落库；见 NewsSignal 合规注）。
  * 来源①同域新闻详情链接路径；②JSON-LD Article 的 headline|date——均哈希后再存。
  */
-export function extractNewsFingerprints(html: string, baseUrl?: string): string[] {
+type PageFingerprint = (kind: string, value: string) => string;
+
+export function extractNewsFingerprints(html: string, baseUrl?: string, fingerprint: PageFingerprint = (_, value) => fp(value)): string[] {
   const fps = new Set<string>();
-  for (const p of normalizedPaths(html, baseUrl, NEWS_LINK_RE)) fps.add(fp(p));
+  for (const p of normalizedPaths(html, baseUrl, NEWS_LINK_RE)) fps.add(fingerprint('news-path', p));
 
   const re = /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
   let m: RegExpExecArray | null;
@@ -157,7 +159,7 @@ export function extractNewsFingerprints(html: string, baseUrl?: string): string[
       const headline = str(n.headline) ?? str(n.name);
       if (!headline) continue;
       const date = (str(n.datePublished) ?? str(n.dateCreated) ?? '').slice(0, 10);
-      fps.add(fp(`${headline.trim().toLowerCase()}|${date}`)); // 只存哈希，标题原文不落库
+      fps.add(fingerprint('news-title', JSON.stringify([headline.trim().toLowerCase(), date]))); // 只存哈希，标题原文不落库
     }
   }
   return [...fps].sort().slice(0, 40);
@@ -218,26 +220,28 @@ function isSameSite(linkHost: string, baseHost: string): boolean {
  * 从渲染后 HTML 抽一个页面的意图信号。baseUrl 用于把相对链接解析成绝对 URL（产品/新闻链接抽取）。
  * kind 缺省不影响抽取（各信号独立探测）。真实站多不发 Product/Article JSON-LD → 产品/新闻主要靠链接。
  */
-export function extractPageSignals(html: string, kind: PageKind = 'generic', baseUrl?: string): PageSignals {
+export function extractPageSignals(html: string, kind: PageKind = 'generic', baseUrl?: string, fingerprint?: PageFingerprint): PageSignals {
   const jsonld = extractJsonLd(html);
   const out: PageSignals = { kind };
 
   if (jsonld.jobPostings.length) {
     const titles = [...new Set(jsonld.jobPostings.map((j) => j.title.trim()).filter(Boolean))].slice(0, 20);
-    out.hiring = { open_roles: jsonld.jobPostings.length, titles, has_buying_role: titles.some(isBuyingRole) };
+    out.hiring = { open_roles: jsonld.jobPostings.length, titles: fingerprint ? [] : titles, has_buying_role: titles.some(isBuyingRole) };
   }
-  if (jsonld.products.length) out.products = jsonld.products.slice(0, 20);
+  if (jsonld.products.length) out.products = jsonld.products.slice(0, 20)
+    .map((value) => fingerprint ? fingerprint('product', value) : value);
 
   const productLinks = extractProductLinks(html, baseUrl);
-  if (productLinks.length) out.product_links = productLinks;
+  if (productLinks.length) out.product_links = productLinks
+    .map((value) => fingerprint ? fingerprint('product-path', value) : value);
 
   const sourcingTerms = extractSourcingTerms(html);
   if (sourcingTerms.length) out.sourcing = { terms: sourcingTerms };
 
-  const news = extractNewsFingerprints(html, baseUrl);
+  const news = extractNewsFingerprints(html, baseUrl, fingerprint);
   if (news.length) out.news = { items: news };
 
-  const digest = textDigest(html);
+  const digest = textDigest(html, fingerprint);
   if (digest) out.textDigest = digest;
   return out;
 }
@@ -319,7 +323,7 @@ function mk(changeType: IntentChangeType, evidence: Record<string, unknown>, str
  * 抹掉高频波动片段（年份/时间/长数字/十六进制 nonce/货币数额），折叠空白、小写。
  * 目的：真正的内容改动才改变指纹；时间戳/CSRF token/购物车计数/轮播「相关产品」等抖动不改变它。
  */
-export function textDigest(html: string): string | undefined {
+export function textDigest(html: string, fingerprint?: PageFingerprint): string | undefined {
   const text = visibleText(html);
   const normalized = text
     .replace(/\b\d{4}-\d{2}-\d{2}([t\s]\d{2}:\d{2}(:\d{2})?)?\b/g, ' ') // ISO 日期/时间
@@ -336,7 +340,7 @@ export function textDigest(html: string): string | undefined {
     .replace(/\s+/g, ' ')
     .trim();
   if (normalized.length < 40) return undefined; // 内容太少 → 不作为信号（避免空壳页误报）
-  return createHash('sha256').update(normalized).digest('hex');
+  return fingerprint ? fingerprint('body', normalized) : createHash('sha256').update(normalized).digest('hex');
 }
 
 /**

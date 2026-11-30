@@ -582,8 +582,17 @@ const REPRESENTATIVE_LEGAL_BOUNDARY_FIXTURES: readonly ProjectionFixture[] = [
     toolId: 'google_patents.search', schema: 'google-patents-search/v1',
     raw: GOOGLE_PATENTS_RAW, restored: GOOGLE_PATENTS_RESTORED,
   },
-  { toolId: 'tradefair.algolia', schema: 'tradefair-algolia/v1', raw: TRADE_FAIR_RAW },
-  { toolId: 'mapyourshow.fetch', schema: 'mapyourshow-fetch/v1', raw: MAPYOURSHOW_RAW },
+  { toolId: 'tradefair.algolia', schema: 'tradefair-algolia/v1', raw: TRADE_FAIR_RAW, restored: { ...TRADE_FAIR_RAW, data: { exhibitors: (TRADE_FAIR_RAW.data.exhibitors as JsonRecord[]).map((item) => {
+    const row = { ...item };
+    delete row.email; delete row.phone; delete row.description;
+    return row;
+  }) } } },
+  { toolId: 'mapyourshow.fetch', schema: 'mapyourshow-fetch/v1', raw: MAPYOURSHOW_RAW, restored: { ...MAPYOURSHOW_RAW, data: { hits: (MAPYOURSHOW_RAW.data.hits as JsonRecord[]).map((hit) => {
+    if (!hit.fields) return hit;
+    const fields = { ...(hit.fields as JsonRecord) };
+    delete fields.exhdesc_t;
+    return { fields };
+  }) } } },
   { toolId: 'deepseek.search', schema: 'deepseek-search/v1', raw: DEEPSEEK_SEARCH_RAW },
   { toolId: 'deepseek.fetch', schema: 'deepseek-fetch/v1', raw: DEEPSEEK_FETCH_RAW },
   { toolId: 'serper.search', schema: 'serper-search/v1', raw: SERPER_SEARCH_RAW },
@@ -802,11 +811,8 @@ const EXPECTED_BOUNDS: Readonly<Record<string, JsonRecord>> = {
     '$.data.exhibitors[].externalId.maxLength': 200,
     '$.data.exhibitors[].companyName.maxLength': 500,
     '$.data.exhibitors[].website.maxLength': 2048,
-    '$.data.exhibitors[].email.maxLength': 320,
-    '$.data.exhibitors[].phone.maxLength': 80,
     '$.data.exhibitors[].country.maxLength': 200,
     '$.data.exhibitors[].stand.maxLength': 200,
-    '$.data.exhibitors[].description.maxLength': 500,
     '$.data.exhibitors[].products.maxItems': 12,
     '$.data.exhibitors[].products[].maxLength': 500,
     '$.data.pagination.fairSlug.maxLength': 100,
@@ -818,7 +824,6 @@ const EXPECTED_BOUNDS: Readonly<Record<string, JsonRecord>> = {
     '$.data.hits.maxItems': 10000,
     '$.data.hits[].fields.exhid.maxLength': 200,
     '$.data.hits[].fields.name.maxLength': 500,
-    '$.data.hits[].fields.description.maxLength': 4000,
     '$.data.hits[].fields.booths.maxItems': 32,
     '$.data.hits[].fields.booths[].maxLength': 200,
     '$.data.hits[].fields.halls.maxItems': 32,

@@ -139,6 +139,8 @@ const tedIdentifierContactGateMigrationPath = resolve(
   "migration.sql",
 );
 const baselineLastMigration = "20260824130000_personal_artifact_cleanup";
+const preContactIsolationMigration = "20261128140000_platform_shared_entity_graph_v2";
+const contactIsolationMigration = "20261130100000_source_entity_personal_data";
 const container = process.env.TASK6A_PG_CONTAINER;
 const port = process.env.TASK6A_PG_PORT;
 const databases = Object.freeze({
@@ -216,6 +218,7 @@ const TENDER_V3_CURRENT_RECEIPT_HASH =
   "c3cfb200899b4edcf1455aa15de9caa5087d37b82fa26ae97d04381eab6d5184";
 
 let baselineDirectory;
+let historicalDirectory;
 let firstDeployOutput = "";
 let secondDeployOutput = "";
 let baselineDeployOutput = "";
@@ -241,7 +244,7 @@ let minimal1500After = "";
 let minimal1500SecondPass = "";
 
 function requireTopology() {
-  assert.match(container ?? "", /^codex-task6a-raw-pg-[a-z0-9-]+$/u);
+  assert.match(container ?? "", /^(?:codex-task6a-raw-pg-|data-iso-test-)[a-z0-9-]+$/u);
   assert.match(port ?? "", /^[1-9][0-9]{3,4}$/u);
 }
 
@@ -344,7 +347,7 @@ function migrateDeploy(
   return `${result.stdout}\n${result.stderr}`;
 }
 
-function createBaselineMigrationTree() {
+function createBaselineMigrationTree(lastMigration = baselineLastMigration) {
   const root = mkdtempSync(join(tmpdir(), "task6a-current-main-migrations-"));
   const prismaRoot = join(root, "prisma");
   const migrations = join(prismaRoot, "migrations");
@@ -354,7 +357,7 @@ function createBaselineMigrationTree() {
     resolve(migrations, "migration_lock.toml"),
   );
   for (const entry of readdirSync(migrationRoot, { withFileTypes: true })) {
-    if (!entry.isDirectory() || entry.name > baselineLastMigration) continue;
+    if (!entry.isDirectory() || entry.name > lastMigration) continue;
     cpSync(
       resolve(migrationRoot, entry.name),
       resolve(migrations, entry.name),
@@ -1231,6 +1234,10 @@ before(() => {
 
   const baseline = createBaselineMigrationTree();
   baselineDirectory = baseline.root;
+  // These fixtures exercise historical migration transitions using legacy
+  // company snapshots. The current zero-row gate must reject those fixtures.
+  const historical = createBaselineMigrationTree(preContactIsolationMigration);
+  historicalDirectory = historical.root;
 
   firstDeployOutput = migrateDeploy(databases.fresh);
   secondDeployOutput = migrateDeploy(databases.fresh);
@@ -1250,7 +1257,12 @@ before(() => {
     baselineDeployOutput,
   );
   seedCurrentMainClone();
-  migrateDeploy(databases.upgrade);
+  migrateDeploy(databases.upgrade, historical.schemaPath);
+  dockerPsql(
+    databases.upgrade,
+    readFileSync(resolve(migrationRoot, contactIsolationMigration, "migration.sql"), "utf8"),
+    { rejects: /SOURCE_ENTITY_LEGACY_ROWS/u },
+  );
 
   migrateDeploy(databases.statusHardeningMinimal, baseline.schemaPath);
   seedCurrentMainClone(databases.statusHardeningMinimal);
@@ -1293,7 +1305,7 @@ before(() => {
   migrateDeploy(databases.dottedReceipt, baseline.schemaPath);
   seedCurrentMainClone(databases.dottedReceipt);
   seedDottedProductsEvidence(databases.dottedReceipt);
-  migrateDeploy(databases.dottedReceipt);
+  migrateDeploy(databases.dottedReceipt, historical.schemaPath);
 
   migrateDeploy(databases.pathCleanup, baseline.schemaPath);
   seedCurrentMainClone(databases.pathCleanup);
@@ -1850,8 +1862,12 @@ before(() => {
     );
     INSERT INTO workspace(id,name,created_at,updated_at)
       VALUES ('${WORKSPACE_A}','Locks',now(),now());
-    INSERT INTO discovery_run(id,workspace_id,plan_id,icp_id,status,created_at)
-      VALUES ('${RUN_A}','${WORKSPACE_A}',gen_random_uuid(),gen_random_uuid(),'RUNNING',now());
+    INSERT INTO discovery_run(
+      id,workspace_id,plan_id,icp_id,status,created_at,materialization_contract_version
+    ) VALUES (
+      '${RUN_A}','${WORKSPACE_A}',gen_random_uuid(),gen_random_uuid(),'RUNNING',now(),
+      'discovery-company-materialization/v1'
+    );
     ${asApp(
       WORKSPACE_A,
       writerSql(
@@ -1890,6 +1906,8 @@ before(() => {
 after(() => {
   if (baselineDirectory)
     rmSync(baselineDirectory, { recursive: true, force: true });
+  if (historicalDirectory)
+    rmSync(historicalDirectory, { recursive: true, force: true });
   if (container && port) {
     dockerPsql(
       "postgres",
@@ -2010,6 +2028,7 @@ describe("Raw Source current-lineage migrations on disposable PostgreSQL 16", ()
       firstDeployOutput,
       new RegExp(tedIdentifierContactGateMigrationName, "u"),
     );
+    assert.match(firstDeployOutput, new RegExp(contactIsolationMigration, "u"));
     assert.match(secondDeployOutput, /No pending migrations to apply/u);
     assert.equal(
       dockerPsql(
@@ -4118,7 +4137,7 @@ describe("Raw Source current-lineage migrations on disposable PostgreSQL 16", ()
               attributes: { products: ["pump"] },
               provenance: {
                 sourceUrl: "https://registry.example/safe-a-v2",
-                fetchedAt: "2026-08-26T00:00:00.000Z",
+                fetchedAt: "2000-01-01T00:00:00.000Z",
                 contentHash: "a".repeat(64),
                 parserVersion: "registry/v2",
               },
@@ -4137,54 +4156,6 @@ describe("Raw Source current-lineage migrations on disposable PostgreSQL 16", ()
       "1",
     );
 
-    dockerPsql(
-      databases.upgrade,
-      asApp(
-        WORKSPACE_A,
-        writerSql(
-          writerCommand({
-            recordId: "80000000-0000-4000-8000-000000000001",
-            externalId: "new-a",
-            payload: {
-              externalId: "new-a",
-              name: "New A GmbH",
-              domain: "new-a.example",
-              attributes: { products: ["pump"] },
-              provenance: {
-                sourceUrl: "https://registry.example/new-a",
-                fetchedAt: "2000-01-01T00:00:00.000Z",
-                contentHash: "e".repeat(64),
-                parserVersion: "registry/v2",
-              },
-            },
-          }),
-        ),
-      ),
-    );
-    dockerPsql(
-      databases.upgrade,
-      asApp(
-        WORKSPACE_A,
-        writerSql(
-          writerCommand({
-            recordId: "80000000-0000-4000-8000-000000000003",
-            externalId: "future-a",
-            payload: {
-              externalId: "future-a",
-              name: "Future A GmbH",
-              domain: "future-a.example",
-              attributes: { products: ["pump"] },
-              provenance: {
-                sourceUrl: "https://registry.example/future-a",
-                fetchedAt: new Date().toISOString(),
-                contentHash: "a".repeat(64),
-                parserVersion: "registry/v2",
-              },
-            },
-          }),
-        ),
-      ),
-    );
     dockerPsql(
       databases.upgrade,
       asApp(
@@ -4898,6 +4869,73 @@ describe("Raw Source current-lineage migrations on disposable PostgreSQL 16", ()
   });
 
   it("prevents provenance rewrites and physical delete while allowing one-way minimal expiry", () => {
+    // Historical fixtures in the upgrade workspace expire as the test clock advances.
+    // Use a separate workspace so this test always has exactly one due record.
+    const retentionWorkspace = "10000000-0000-4000-8000-000000000003";
+    const retentionRun = "20000000-0000-4000-8000-000000000003";
+    dockerPsql(
+      databases.upgrade,
+      `INSERT INTO workspace(id,name,created_at,updated_at)
+        VALUES ('${retentionWorkspace}','Raw expiry fixture',now(),now());
+       INSERT INTO discovery_run(
+         id,workspace_id,plan_id,icp_id,status,created_at,materialization_contract_version
+       ) VALUES (
+         '${retentionRun}','${retentionWorkspace}',gen_random_uuid(),gen_random_uuid(),
+         'RUNNING',now(),'discovery-company-materialization/v1'
+       );`,
+    );
+    dockerPsql(
+      databases.upgrade,
+      asApp(
+        retentionWorkspace,
+        writerSql(
+          writerCommand({
+            workspaceId: retentionWorkspace,
+            runId: retentionRun,
+            recordId: "80000000-0000-4000-8000-000000000001",
+            externalId: "new-a",
+            payload: {
+              externalId: "new-a",
+              name: "New A GmbH",
+              domain: "new-a.example",
+              attributes: { products: ["pump"] },
+              provenance: {
+                sourceUrl: "https://registry.example/new-a",
+                fetchedAt: "2000-01-01T00:00:00.000Z",
+                contentHash: "e".repeat(64),
+                parserVersion: "registry/v2",
+              },
+            },
+          }),
+        ),
+      ),
+    );
+    dockerPsql(
+      databases.upgrade,
+      asApp(
+        retentionWorkspace,
+        writerSql(
+          writerCommand({
+            workspaceId: retentionWorkspace,
+            runId: retentionRun,
+            recordId: "80000000-0000-4000-8000-000000000003",
+            externalId: "future-a",
+            payload: {
+              externalId: "future-a",
+              name: "Future A GmbH",
+              domain: "future-a.example",
+              attributes: { products: ["pump"] },
+              provenance: {
+                sourceUrl: "https://registry.example/future-a",
+                fetchedAt: new Date().toISOString(),
+                contentHash: "a".repeat(64),
+                parserVersion: "registry/v2",
+              },
+            },
+          }),
+        ),
+      ),
+    );
     for (const mutation of [
       "provider_key='rewritten'",
       `run_id='${RUN_B}'`,
@@ -4910,7 +4948,7 @@ describe("Raw Source current-lineage migrations on disposable PostgreSQL 16", ()
       dockerPsql(
         databases.upgrade,
         asApp(
-          WORKSPACE_A,
+          retentionWorkspace,
           `UPDATE raw_source_record SET ${mutation}
            WHERE id='80000000-0000-4000-8000-000000000001';`,
         ),
@@ -4920,7 +4958,7 @@ describe("Raw Source current-lineage migrations on disposable PostgreSQL 16", ()
     dockerPsql(
       databases.upgrade,
       asApp(
-        WORKSPACE_A,
+        retentionWorkspace,
         `UPDATE raw_source_record
          SET payload=jsonb_build_object(
              '_rawReceipt','raw-source/expired/v1',
@@ -4935,7 +4973,7 @@ describe("Raw Source current-lineage migrations on disposable PostgreSQL 16", ()
     dockerPsql(
       databases.upgrade,
       asApp(
-        WORKSPACE_A,
+        retentionWorkspace,
         `
       DELETE FROM raw_source_record
       WHERE id='80000000-0000-4000-8000-000000000001';
@@ -4953,11 +4991,11 @@ describe("Raw Source current-lineage migrations on disposable PostgreSQL 16", ()
     const expiredOutput = dockerPsql(
       databases.upgrade,
       asApp(
-        WORKSPACE_A,
+        retentionWorkspace,
         `
       SELECT 'result:' || row_to_json(x)::text
       FROM expire_due_raw_source_records_v1(
-        '${WORKSPACE_A}'::uuid,50,'infinity'::timestamptz
+        '${retentionWorkspace}'::uuid,50,'infinity'::timestamptz
       ) x;
       SELECT 'row:' || jsonb_build_object(
           'status',ingest_status,'expiredAt',expired_at,'payload',payload,
@@ -4997,14 +5035,14 @@ describe("Raw Source current-lineage migrations on disposable PostgreSQL 16", ()
 
     for (const deniedInvocation of [
       `SELECT * FROM expire_due_raw_source_records_v1(
-        '${WORKSPACE_A}'::uuid,50,'infinity'::timestamptz);`,
+        '${retentionWorkspace}'::uuid,50,'infinity'::timestamptz);`,
       `SET SESSION AUTHORIZATION app_user;
        SELECT * FROM expire_due_raw_source_records_v1(
-         '${WORKSPACE_A}'::uuid,50,'infinity'::timestamptz);`,
+         '${retentionWorkspace}'::uuid,50,'infinity'::timestamptz);`,
       `SET ROLE app_user;
-       SELECT set_config('app.current_workspace_id','${WORKSPACE_A}',false);
+       SELECT set_config('app.current_workspace_id','${retentionWorkspace}',false);
        SELECT * FROM expire_due_raw_source_records_v1(
-         '${WORKSPACE_A}'::uuid,50,'infinity'::timestamptz);`,
+         '${retentionWorkspace}'::uuid,50,'infinity'::timestamptz);`,
     ]) {
       dockerPsql(databases.upgrade, deniedInvocation, {
         rejects: /RAW_RETENTION_EXPIRE_DENIED|permission denied/u,
@@ -5014,7 +5052,7 @@ describe("Raw Source current-lineage migrations on disposable PostgreSQL 16", ()
     dockerPsql(
       databases.upgrade,
       asApp(
-        WORKSPACE_A,
+        retentionWorkspace,
         `
       UPDATE raw_source_record SET ingest_status='ACCEPTED'
       WHERE id='80000000-0000-4000-8000-000000000001';

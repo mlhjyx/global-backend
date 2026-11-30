@@ -1,3 +1,5 @@
+import { MONITORED_COMPANY_PARSER_VERSION } from "../acquisition/clean";
+import { validExternalId, validGenericExternalId } from "./raw-source-external-id";
 import {
   isContactFreeText,
   isCompanySourceHost,
@@ -78,7 +80,6 @@ const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const DOMAIN =
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
-const EXTERNAL_ID = /^[A-Za-z0-9][A-Za-z0-9:._/-]{0,255}$/u;
 const STRUCTURED_TOKEN = /^[\p{L}\p{N}][\p{L}\p{N} ._+&'(),/#:-]*$/u;
 const CODE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,79}$/u;
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
@@ -256,48 +257,6 @@ function validDomain(value: unknown): value is string {
     DOMAIN.test(value) &&
     isSecretFreeText(value)
   );
-}
-
-function validGenericExternalId(value: unknown): value is string {
-  return (
-    typeof value === "string" &&
-    Buffer.byteLength(value, "utf8") <= 256 &&
-    EXTERNAL_ID.test(value) &&
-    isContactFreeText(value)
-  );
-}
-
-function validExternalId(providerKey: string, value: unknown): value is string {
-  if (
-    typeof value !== "string" ||
-    Buffer.byteLength(value, "utf8") > 256 ||
-    !EXTERNAL_ID.test(value) ||
-    !isSecretFreeText(value)
-  ) {
-    return false;
-  }
-  switch (providerKey) {
-    case "wikidata":
-      return /^wikidata:Q[1-9]\d{0,15}$/u.test(value);
-    case "openstreetmap":
-      return /^osm:(?:node|way|relation)\/\d{1,20}$/u.test(value);
-    case "ted":
-      return /^ted:\d{1,9}(?:-\d{4})?:\d{1,6}$/u.test(value);
-    case "openfda":
-      return /^openfda:(?:\d{1,32}|[0-9a-f]{64})$/u.test(value);
-    case "opencorporates":
-      // 注册号可能含空格/斜杠 → externalId 用包含辖区的确定性摘要（同 openfda 的哈希形态）。
-      return /^opencorporates:[0-9a-f]{64}$/u.test(value);
-    case "companies_house_registry":
-      // UK 注册号：8 位数字或 2 字母前缀 + 6 位（SC/NI/OC/FC…），大写字母数字。
-      return /^companies_house_registry:[A-Z0-9]{1,12}$/u.test(value);
-    case "channel_catalog":
-      return /^channel_catalog:[0-9a-f-]{36}:[0-9a-f-]{36}$/iu.test(value);
-    case "google_places":
-      return /^google_places:[0-9a-f]{64}$/u.test(value);
-    default:
-      return validGenericExternalId(value);
-  }
 }
 
 function validIsoInstant(value: unknown): value is string {
@@ -871,7 +830,8 @@ function validProviderBindings(
       const monitored = record(payload.monitoredSource);
       return typeof payload.externalId === "string" &&
         (monitored
-          ? /^monitored:[0-9a-f]{64}$/u.test(payload.externalId)
+          ? /^monitored:[0-9a-f]{64}$/u.test(payload.externalId) &&
+            record(payload.provenance)?.parserVersion === MONITORED_COMPANY_PARSER_VERSION
           : payload.externalId.startsWith(
               `${String(attributes.source_fair)}:`,
             ));
@@ -1035,7 +995,7 @@ export function validateRawSourceProviderPayload(
     return { ok: false, reason: "PROVIDER_PAYLOAD_SCHEMA_INVALID" };
   }
   const checks: ReadonlyArray<readonly [string, boolean]> = [
-    ["externalId", governed.externalId === undefined || validExternalId(providerKey, governed.externalId)],
+    ["externalId", governed.externalId === undefined || validExternalId(providerKey, governed.externalId, governed.monitoredSource !== undefined)],
     ["companyName", validCompanyName(governed.name)],
     ["domain", governed.domain === undefined || validDomain(governed.domain)],
     ["country", governed.country === undefined ||

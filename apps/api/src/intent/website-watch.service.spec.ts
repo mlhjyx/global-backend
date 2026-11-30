@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { randomBytes } from 'node:crypto';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { WebsiteWatchService } from './website-watch.service';
 import { PageFetcher, FetchedPage } from './page-fetcher';
 import { PrismaService } from '../prisma/prisma.service';
@@ -37,6 +38,8 @@ const WATCH_RECEIPT: DurableExecutionReceipt = Object.freeze({
 
 /** 最小内存 Prisma 假体：只实现 WebsiteWatchService 触及的表面，验证 diff 编排（无 DB/网络，CI 安全）。 */
 class FakePrisma {
+  $queryRaw = async () => [];
+  $transaction = async <T,>(apply: (tx: FakePrisma) => Promise<T>) => apply(this);
   sources = new Map<string, Record<string, unknown>>();
   entities: Record<string, unknown>[] = [];
   changes: Record<string, unknown>[] = [];
@@ -88,7 +91,7 @@ class FakePrisma {
   };
   // DAT-011 kill-switch 查询：默认无 SUSPENDED 记录（测试不模拟封禁）。
   sourcePolicy = {
-    findFirst: async () => null,
+    findMany: async () => [],
   };
 }
 
@@ -112,7 +115,10 @@ describe('WebsiteWatchService', () => {
   let fetcher: StubFetcher;
   let svc: WebsiteWatchService;
 
+  afterEach(() => vi.unstubAllEnvs());
+
   beforeEach(() => {
+    vi.stubEnv('PLATFORM_CONTACT_ERASURE_KEY', randomBytes(32).toString('base64'));
     prisma = new FakePrisma();
     fetcher = new StubFetcher();
     prisma.sources.set('src1', {
@@ -150,7 +156,8 @@ describe('WebsiteWatchService', () => {
     expect(r.changed).toBe(1);
     expect(r.intentEvents).toBe(1);
     const ev = prisma.changes.find((c) => c.changeType === 'NEW_PRODUCTS')!;
-    expect((ev.detail as { evidence: { new_products: string[] } }).evidence.new_products).toEqual(['Tube Laser T3']);
+    expect(ev.detail).toMatchObject({ evidence: { added: 1 } });
+    expect(JSON.stringify(ev.detail)).not.toContain('Tube Laser T3');
   });
 
   it('unchanged content emits no change and touches lastSeen', async () => {

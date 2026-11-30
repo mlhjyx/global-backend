@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 import { ApplicationFailure } from '@temporalio/activity';
 import { PrismaService } from '../prisma/prisma.service';
 import { decryptPii, isEncryptedPii, PII_PURPOSE } from '../compliance/pii-crypto';
+import { erasePlatformContacts } from '../compliance/platform-contact-erasure';
 import { inventorErasureKeys } from '../adapters/patent-inventor-cache';
 import { buildSuppressionEntries, selectReconcileStragglerIds } from '../compliance/deletion-plan';
 import {
@@ -201,11 +202,21 @@ export function createDeletionActivities(deps: {
         const eraseContacts = eraseTargetWhere
           ? await tx.canonicalContact.findMany({
               where: eraseTargetWhere,
-              select: { id: true, fullName: true, contactPoints: { select: { type: true, value: true } },
+              select: {
+                id: true, fullName: true, companyId: true,
+                contactPoints: { select: { type: true, value: true } },
               },
             })
           : [];
         const eraseContactIds = eraseContacts.map((c) => c.id);
+        const companyIds = [...new Set(eraseContacts.map((contact) => contact.companyId))];
+        const eraseCompanies = companyIds.length
+          ? await tx.canonicalCompany.findMany({
+              where: { workspaceId: input.workspaceId, id: { in: companyIds } },
+              select: { id: true, domain: true },
+            })
+          : [];
+        const companyDomains = new Map(eraseCompanies.map(({ id, domain }) => [id, domain]));
 
         // Codex P1「Suppress emails added after the freeze step」：从**擦除时刻**联系人的当前邮箱补写
         // suppression（冻结后才挂上、快照未见的邮箱），级联删前先固化禁联——防发现/猜测路径日后重建或再触达。
@@ -267,6 +278,24 @@ export function createDeletionActivities(deps: {
           });
           contactPointsErased += companyChannels.count;
         }
+
+        const platformIdentities = eraseContacts.map(({ fullName, companyId, contactPoints }) => {
+          const name = fullName && isEncryptedPii(fullName) ? decryptPii(fullName, {
+            workspaceId: input.workspaceId,
+            purpose: PII_PURPOSE.CANONICAL_CONTACT_FULL_NAME,
+          }) : fullName;
+          return {
+            names: name ? [name] : [],
+            companyDomain: companyDomains.get(companyId),
+            phones: contactPoints
+              .filter(({ type }) => type === 'phone' || type === 'whatsapp')
+              .map(({ value }) => isEncryptedPii(value) ? decryptPii(value, {
+                workspaceId: input.workspaceId,
+                purpose: PII_PURPOSE.CONTACT_POINT_VALUE,
+              }) : value),
+          };
+        });
+        await erasePlatformContacts(tx, [{ emails: lateEmails }, ...platformIdentities]);
 
         // 🔴 Art.17 扫描面（scale-safe #89）：平台级专利发明人缓存（patent_inventor_cache，无 RLS/无 workspace）
         //   按被擦除人**盲键**命中并删。inventorErasureKeys(fullName) 走 personNameKeyVariants（over-suppress 方向：

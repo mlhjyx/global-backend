@@ -1,6 +1,9 @@
+import { domainToUnicode } from 'node:url';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { normalizeDomain, companyIdentity } from '../discovery/identity';
+import { companyIdentity } from '../discovery/identity';
+import { canonicalDomain } from '../discovery/canonical-domain';
+import { loadSuspendedSourceDomains } from '../discovery/source-policy-domain';
 import { fetchSitemapUrls, HttpGetFn } from '../discovery/providers/structured-harvest.provider';
 import { isTerminalExternalActionPolicyDenied } from '../tools/tool-contract';
 import type { HttpGetInput, HttpGetOutput } from '../tools/source-tools';
@@ -11,7 +14,7 @@ import {
   type ExecutionBudgetBinding,
 } from '../execution-budget/execution-budget-binding';
 import { PageKind, classifyPageKind } from './page-signals';
-import { WEB_WATCH_KEY } from './website-watch.service';
+import { parseWatchPages, safeWebsiteEvidence, WEB_WATCH_KEY } from './website-watch.service';
 import { loadMaterializableCompanyState } from '../discovery/company-suppression-gate';
 import {
   assertProductDiscoveryProvenance,
@@ -78,7 +81,7 @@ export class IntentProjectionService {
     const company = await prisma.withWorkspace(workspaceId, async (tx) => {
       const candidate = await tx.canonicalCompany.findUnique({
         where: { id: canonicalCompanyId },
-        select: { id: true, name: true, domain: true, region: true },
+        select: { id: true, domain: true },
       });
       if (!candidate) return null;
       const evidenceRows = await tx.fieldEvidence.findMany({
@@ -89,18 +92,26 @@ export class IntentProjectionService {
       return candidate;
     });
     if (!company) throw new Error(`canonical_company ${canonicalCompanyId} not found in workspace`);
-    const domain = company.domain ? (normalizeDomain(company.domain) ?? undefined) : undefined;
+    const domain = canonicalDomain(company.domain);
     if (!domain) throw new Error(`company ${canonicalCompanyId} has no domain — cannot watch website`);
 
+    const suspended = await loadSuspendedSourceDomains(prisma, [domain]);
+    if (suspended.has(domain)) throw new Error('domain SUSPENDED (DAT-011)');
+
     const durableReceipts: DurableExecutionReceipt[] = [];
-    const pages = (
+    const discoveredPages = (
       opts?.pages?.length
         ? opts.pages
         : await this.discoverPagesWithBudget(workspaceId, company.id, domain, opts, durableReceipts)
     ).slice(0, 12);
+    const pages = opts?.pages?.length
+      ? parseWatchPages(discoveredPages, domain, true)
+      : discoveredPages.flatMap((page) => {
+          try { return parseWatchPages([page], domain); } catch { return []; }
+        });
     const sourceKey = `${WEB_WATCH_KEY}:${domain}`;
     const config = {
-      company: { name: company.name, domain },
+      company: { name: domain, domain },
       pages,
     } as unknown as Prisma.InputJsonValue;
     const cadence = {
@@ -117,12 +128,12 @@ export class IntentProjectionService {
       select: { id: true, config: true },
     });
     if (prior) {
-      const merged = mergePages(prior.config, pages);
+      const merged = parseWatchPages(mergePages(prior.config, pages), domain);
       await database.monitoredSource.update({
         where: { id: prior.id },
         data: {
           config: {
-            company: { name: company.name, domain },
+            company: { name: domain, domain },
             pages: merged,
           } as unknown as Prisma.InputJsonValue,
         },
@@ -138,10 +149,10 @@ export class IntentProjectionService {
       data: {
         providerKey: WEB_WATCH_KEY,
         sourceKey,
-        label: `${company.name} 官网监控`,
+        label: `${domain} 官网监控`,
         config,
         cadence,
-        region: company.region ?? null,
+        region: null,
         status: 'ACTIVE',
       },
     });
@@ -196,6 +207,7 @@ export class IntentProjectionService {
       where: {
         changeType: { in: INTENT_CHANGE_TYPES },
         createdAt: { gte: since },
+        expiresAt: { gt: new Date() },
         source: { providerKey: WEB_WATCH_KEY },
       },
       orderBy: { createdAt: 'desc' },
@@ -223,10 +235,14 @@ export class IntentProjectionService {
       const touched = await prisma.withWorkspace(workspaceId, async (tx) => {
         const sourceCompany = companyOf(changes[0]?.source?.config);
         if (!sourceCompany) return false;
-        const materialization = await loadMaterializableCompanyState(tx, workspaceId, dedupeKey, {
-          name: sourceCompany.name,
-          domain: sourceCompany.domain,
-        });
+        let materialization = await loadMaterializableCompanyState(tx, workspaceId, dedupeKey, sourceCompany);
+        if (materialization.allowed && !materialization.prior) {
+          const unicode = domainToUnicode(sourceCompany.domain);
+          if (unicode !== sourceCompany.domain) {
+            const legacyKey = companyIdentity({ name: sourceCompany.name, domain: unicode }).dedupeKey;
+            materialization = await loadMaterializableCompanyState(tx, workspaceId, legacyKey, sourceCompany);
+          }
+        }
         if (!materialization.allowed || !materialization.prior) return false;
         const company = materialization.prior;
         const evidenceRows = await tx.fieldEvidence.findMany({
@@ -410,8 +426,7 @@ export function toIntentEvent(ch: { changeType: string; createdAt: Date; detail:
     at: ch.createdAt.toISOString(),
     strength,
     page_kind: typeof detail.page_kind === 'string' ? detail.page_kind : undefined,
-    page_url: typeof detail.url === 'string' ? detail.url : undefined,
-    evidence: detail.evidence,
+    evidence: safeWebsiteEvidence(detail.evidence),
   };
 }
 
@@ -527,11 +542,11 @@ export async function discoverWatchPages(
 }
 
 
-function companyOf(config: unknown): { name: string; domain?: string } | undefined {
+function companyOf(config: unknown): { name: string; domain: string } | undefined {
   const c = (config ?? {}) as Record<string, unknown>;
   const company = (c.company ?? {}) as Record<string, unknown>;
   const name = typeof company.name === 'string' ? company.name : '';
-  const d = typeof company.domain === 'string' ? (normalizeDomain(company.domain) ?? undefined) : undefined;
+  const d = typeof company.domain === 'string' ? canonicalDomain(company.domain) : null;
   return d ? { name, domain: d } : undefined;
 }
 
