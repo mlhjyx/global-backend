@@ -137,3 +137,5 @@ node scripts/docs-drift-report.mjs --workspace /global --repo backend --base <ba
 ## 9. 当前边界
 
 该校验器不校验外部 URL 在线状态、DOCX 内部链接、Figma/原型内容、OpenAPI 业务兼容、生产证据真伪或用户可用性。外部来源有效期由相应 Owner 管理；机器合同继续使用现有 OpenAPI drift/lint/breaking 门；文档可用性必须由非作者的真实角色走查。
+
+<!-- P8：以受治理文档单独变更验证托管分类。 -->
