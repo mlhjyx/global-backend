@@ -11,7 +11,11 @@ export const SCOPE_GUARD_STEP_NAME =
 export const OPTIONAL_NON_PR_JOBS = Object.freeze(new Set(["main buildcache"]));
 export const RERUN_APPROVAL_LABEL = "ci-test-rerun-approved";
 export const BREAKING_WAIVER_LABEL = "breaking-change-approved";
-export const BREAKING_STEP_NAME = "oasdiff breaking（事件基线）";
+export const BREAKING_STEP_NAMES = new Set([
+  "oasdiff breaking（事件基线）",
+  "oasdiff breaking（SaaS 消费面）",
+  "Report and enforce SaaS consumer compatibility",
+]);
 export const SCOPE_KEYS = Object.freeze([
   "run_code",
   "run_db_tests",
@@ -79,6 +83,7 @@ export const REQUIRED_STEPS = Object.freeze(
     "Module dependency boundary gate（G16）",
     "Native Temporal reader server（verified modules · offline race · build）",
     "Platform schedule config internal_db Kill Switch & ACL on PostgreSQL",
+    "Prepare SaaS consumer comparison and producer diff（每个 PR）",
     "Prisma drift gate（datamodel ⇄ migrations，基线允许清单）",
     "Prisma generate",
     "Prisma generate（build/test 依赖 @prisma/client 类型）",
@@ -88,8 +93,10 @@ export const REQUIRED_STEPS = Object.freeze(
     "RLS catalog gate（G5）",
     "Raw SQL parameter types on PostgreSQL",
     "Raw source company-site policy on PostgreSQL",
+    "Read SaaS migration approval",
     "Read immutable base contract",
     "Record breaking change approval",
+    "Report and enforce SaaS consumer compatibility",
     "Renderer contract tests",
     "Renderer fixture Astro build matrix",
     "Renderer multilingual smoke build",
@@ -104,11 +111,14 @@ export const REQUIRED_STEPS = Object.freeze(
     "Suppression lock Prisma PostgreSQL semantics",
     "Test（vitest 纯单测）",
     "Unsafe raw SQL gate（G17）",
+    "Upload producer contract diff（每个 PR）",
     "Validate scope outputs",
     "Verify build and test steps left the tree clean",
     "Verify unit tests left the tree clean",
     "Worker fail-closed runtime smoke",
     "app_user table privileges on PostgreSQL",
+    "oasdiff breaking（SaaS 消费面）",
+    "oasdiff breaking（SaaS 消费面已获批豁免）",
     "oasdiff breaking（事件基线）",
     "oasdiff breaking（已获批豁免比较）",
   ]),
@@ -297,7 +307,7 @@ export function failureBreakdown(job, options = {}) {
       );
       const time = Date.parse(step.completed_at ?? job.completed_at);
       assert.ok(Number.isFinite(time), "missing failure completion time");
-      if (step.name === BREAKING_STEP_NAME) {
+      if (BREAKING_STEP_NAMES.has(step.name)) {
         breakingFailure = Math.max(breakingFailure, time);
       } else {
         requiredFailure = Math.max(requiredFailure, time);
@@ -323,7 +333,7 @@ export function failureBreakdown(job, options = {}) {
     );
     const time = Date.parse(step.completed_at);
     assert.ok(Number.isFinite(time), "missing failure completion time");
-    if (step.name === BREAKING_STEP_NAME) {
+    if (BREAKING_STEP_NAMES.has(step.name)) {
       breakingFailure = Math.max(breakingFailure, time);
     } else {
       requiredFailure = Math.max(requiredFailure, time);
@@ -382,7 +392,7 @@ export function resolvePriorFailureWaiver(pr, events, sha, history) {
     return `${RERUN_APPROVAL_LABEL} by @${actor}`;
   }
 
-  // Only oasdiff breaking failed in an earlier run/attempt and contracts now passed:
+  // Only breaking checks failed in an earlier run/attempt and contracts now passed:
   // a post-failure breaking-change-approved label on this exact head waives it.
   const actor = labelApprovalAfter(
     pr,

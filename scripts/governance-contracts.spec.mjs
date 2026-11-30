@@ -6,6 +6,7 @@ import test from "node:test";
 import "./governance-ci-topology.spec.mjs";
 import "./governance-ci-history.spec.mjs";
 import "./governance-ci-downgrade.spec.mjs";
+import "./governance-consumer-contract.spec.mjs";
 import "./release-authorization.spec.mjs";
 import "./governance-document-drift.spec.mjs";
 import "./docs-drift-report.spec.mjs";

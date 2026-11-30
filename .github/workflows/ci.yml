@@ -1480,6 +1480,7 @@ jobs:
           echo "run_code=false: code and packages/contracts/openapi/openapi.json are unchanged; contract gates are not applicable."
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        id: contract_checkout
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -1509,6 +1510,7 @@ jobs:
 
       # 导出不连任何服务：test-process只生成code-first schema；没有开发token或产品依赖旁路。
       - name: Export OpenAPI（code-first 单一真值）
+        id: openapi_export
         if: needs.renderer-visual-scope.outputs.run_code != 'false'
         run: node apps/api/dist/main.js --export-openapi
         env:
@@ -1684,6 +1686,90 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           cat oasdiff-breaking-report.txt
           rm -f base-openapi.json oasdiff-breaking-report.txt
+
+      - name: Prepare SaaS consumer comparison and producer diff（每个 PR）
+        id: consumer_inputs
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.contract_checkout.outcome == 'success' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_CODE: ${{ needs.renderer-visual-scope.outputs.run_code }}
+          EXPORT_OUTCOME: ${{ steps.openapi_export.outcome }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          report_dir=$(mktemp -d producer-contract-report.XXXXXX)
+          echo "directory=$report_dir" >> "$GITHUB_OUTPUT"
+          node scripts/governance-consumer-contract.mjs prepare "$report_dir"
+
+      - name: Read SaaS migration approval
+        id: consumer_waiver
+        if: ${{ !cancelled() && steps.consumer_inputs.outcome == 'success' && contains(github.event.pull_request.labels.*.name, 'breaking-change-approved') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
+            jq -e --arg head "$HEAD_SHA" --arg base "$BASE_SHA" '
+              .head.sha == $head and .base.sha == $base and
+              any(.labels[]; .name == "breaking-change-approved")
+            ' >/dev/null
+          approver=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR/timeline?per_page=100" |
+            jq -er '[.[][] | select(.label.name == "breaking-change-approved" and (.event == "labeled" or .event == "unlabeled"))] |
+              last | select(.event == "labeled") | .actor.login | select(test("^[a-zA-Z0-9_-]+(\\[bot\\])?$"))')
+          echo "approver=$approver" >> "$GITHUB_OUTPUT"
+
+      - name: oasdiff breaking（SaaS 消费面）
+        id: consumer_oasdiff
+        if: ${{ !cancelled() && steps.consumer_inputs.outcome == 'success' && steps.consumer_inputs.outputs.compare == 'true' && steps.consumer_waiver.outputs.approver == '' }}
+        uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
+        env:
+          OASDIFF_INTERNAL: "1"
+        with:
+          base: ${{ steps.consumer_inputs.outputs.directory }}/base.json
+          revision: ${{ steps.consumer_inputs.outputs.directory }}/revision.json
+          fail-on: ERR
+          output-to-file: ${{ steps.consumer_inputs.outputs.directory }}/oasdiff.txt
+          allow-external-refs: "false"
+          review: "false"
+
+      - name: oasdiff breaking（SaaS 消费面已获批豁免）
+        id: consumer_oasdiff_waived
+        if: ${{ !cancelled() && steps.consumer_inputs.outcome == 'success' && steps.consumer_inputs.outputs.compare == 'true' && steps.consumer_waiver.outputs.approver != '' }}
+        uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
+        env:
+          OASDIFF_INTERNAL: "1"
+        with:
+          base: ${{ steps.consumer_inputs.outputs.directory }}/base.json
+          revision: ${{ steps.consumer_inputs.outputs.directory }}/revision.json
+          output-to-file: ${{ steps.consumer_inputs.outputs.directory }}/oasdiff.txt
+          allow-external-refs: "false"
+          review: "false"
+
+      - name: Report and enforce SaaS consumer compatibility
+        if: ${{ !cancelled() && steps.consumer_inputs.outcome == 'success' }}
+        env:
+          OASDIFF_OUTCOME: ${{ steps.consumer_oasdiff.outcome }}
+          OASDIFF_WAIVED_OUTCOME: ${{ steps.consumer_oasdiff_waived.outcome }}
+          WAIVER_APPROVER: ${{ steps.consumer_waiver.outputs.approver }}
+          REPORT_DIR: ${{ steps.consumer_inputs.outputs.directory }}
+        run: node scripts/governance-consumer-contract.mjs finish "$REPORT_DIR"
+
+      - name: Upload producer contract diff（每个 PR）
+        if: ${{ !cancelled() && steps.consumer_inputs.outputs.directory != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: producer-contract-diff
+          if-no-files-found: error
+          path: |
+            ${{ steps.consumer_inputs.outputs.directory }}/report.json
+            ${{ steps.consumer_inputs.outputs.directory }}/summary.md
+            ${{ steps.consumer_inputs.outputs.directory }}/oasdiff.txt
+            ${{ steps.consumer_inputs.outputs.directory }}/failure.json
 
   db-tests-service:
     name: db tests · service Postgres
