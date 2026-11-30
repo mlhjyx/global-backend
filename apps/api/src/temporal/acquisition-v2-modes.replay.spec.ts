@@ -1377,8 +1377,27 @@ describe('A11 offline Temporal replay for both v2 modes, understanding, and v3 (
     const originalClientLazy = TemporalClientConnection.lazy;
 
     const outerFetch = vi.fn<typeof fetch>(() => Promise.resolve(new Response('outer-fetch')));
-    vi.stubGlobal('__offlineGuardOuterSentinel', 'outer');
-    vi.stubGlobal('fetch', outerFetch);
+    // Install the two outer stubs by property descriptor and restore exactly those two
+    // afterwards, so stubs registered by enclosing fixtures survive this test.
+    const fetchDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'fetch');
+    const sentinelDescriptor = Object.getOwnPropertyDescriptor(globalThis, '__offlineGuardOuterSentinel');
+    const originalSentinel = Reflect.get(globalThis, '__offlineGuardOuterSentinel');
+    const restoreOwn = (key: string, descriptor: PropertyDescriptor | undefined) => {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else Reflect.deleteProperty(globalThis, key);
+    };
+    Object.defineProperty(globalThis, '__offlineGuardOuterSentinel', {
+      value: 'outer',
+      configurable: true,
+      enumerable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, 'fetch', {
+      value: outerFetch,
+      configurable: true,
+      enumerable: fetchDescriptor?.enumerable ?? true,
+      writable: true,
+    });
 
     try {
       // Normal return preserves unrelated outer stub and outer fetch stub
@@ -1415,10 +1434,11 @@ describe('A11 offline Temporal replay for both v2 modes, understanding, and v3 (
       expect(NativeConnection.connect).toBe(originalNativeConnect);
       expect(TemporalClientConnection.lazy).toBe(originalClientLazy);
     } finally {
-      vi.unstubAllGlobals();
+      restoreOwn('fetch', fetchDescriptor);
+      restoreOwn('__offlineGuardOuterSentinel', sentinelDescriptor);
     }
 
     expect(globalThis.fetch).toBe(originalFetch);
-    expect(Reflect.get(globalThis, '__offlineGuardOuterSentinel')).toBeUndefined();
+    expect(Reflect.get(globalThis, '__offlineGuardOuterSentinel')).toBe(originalSentinel);
   }, 15_000);
 });
