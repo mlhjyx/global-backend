@@ -72,6 +72,7 @@
 /**/.pnpmfile.cjs @mlhjyx
 /patches/ @mlhjyx
 /scripts/governance-*.mjs @mlhjyx
+/scripts/sign-ci-relaxation.mjs @mlhjyx
 /scripts/platform-authority-*.mjs @mlhjyx
 /scripts/verify-platform-authority-*.mjs @mlhjyx
 /scripts/ghcr-runtime-publication*.mjs @mlhjyx

@@ -299,6 +299,7 @@
       "/**/.pnpmfile.cjs",
       "/patches/",
       "/scripts/governance-*.mjs",
+      "/scripts/sign-ci-relaxation.mjs",
       "/scripts/platform-authority-*.mjs",
       "/scripts/verify-platform-authority-*.mjs",
       "/scripts/ghcr-runtime-publication*.mjs",

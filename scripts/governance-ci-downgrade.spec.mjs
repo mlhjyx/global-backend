@@ -1291,3 +1291,188 @@ test("permissionsOf scalar branch asserts empty permissions map and dotted unkno
     `expected job permissions mismatch, got: ${JSON.stringify(jobDiffs)}`,
   );
 });
+
+test("compares classifier commands, required leaf commands and test inputs from Git trees", async (t) => {
+  const sandbox = await mkdtemp(join(tmpdir(), "ci-required-inputs-"));
+  t.after(() => rm(sandbox, { recursive: true, force: true }));
+  const env = {
+    ...createSafeGitEnvironment(),
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  const git = (...args) =>
+    execFileSync("git", args, { cwd: sandbox, encoding: "utf8", env }).trim();
+  git("init", "-q");
+  git("config", "user.email", "gate@example.test");
+  git("config", "user.name", "gate");
+  const workflow = ".github/workflows/ci.yml";
+  const fixture = "scripts/fixtures/ci-required-leaf-steps.json";
+  const config = "apps/api/vitest.config.ts";
+  const baseFiles = new Map();
+  const playwright = "apps/site-renderer/playwright.config.ts";
+  const contractPackage = "packages/contracts/package.json";
+  const codeIntelligencePackage = "packages/code-intelligence/package.json";
+  for (const path of [workflow, fixture, config, playwright, "package.json",
+    "apps/api/package.json", contractPackage, codeIntelligencePackage]) {
+    const original = readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
+    baseFiles.set(path, original);
+    await mkdir(dirname(join(sandbox, path)), { recursive: true });
+    await writeFile(join(sandbox, path), original);
+  }
+  function commit() {
+    git("add", "-A");
+    git("commit", "-qm", "test fixture");
+    return git("rev-parse", "HEAD");
+  }
+  const base = commit();
+  const serviceJob = "  db-tests-service:\n";
+  const isolatedStep = "      - name: Isolated DB tests（self-provisioned pgvector）\n";
+  const cases = [
+    ["classifier comments", workflow,
+      (text) => text.replace(/(name: Detect heavy-gate inputs[^\n]+\n[\s\S]*?run: \|\n)/,
+        "$1          # Updated classifier fixture\n"), null],
+    ["locked OCI comments", workflow,
+      (text) => text.replace("          # Layer cache lives", "          # Extra fixture comment\n          # Layer cache lives"), null],
+    ["shell heredoc content", workflow,
+      (text) => text.replace("node - <<'NODE'\n", "node - <<'NODE'\n          # Data inside fixture here-document\n"),
+      /build-test-renderer.*execution/],
+    ["classifier input binding", workflow,
+      (text) => text.replace(
+        "BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}",
+        "BASE_SHA: ${{ github.event.pull_request.head.sha }}",
+      ), /scope classifier.*execution/],
+    ["classifier interpreter", workflow,
+      (text) => text.replace(
+        /(^        name: Detect heavy-gate inputs[^\n]+\n        shell: )bash/m,
+        "$1sh",
+      ), /scope classifier.*execution/],
+    ["classifier step order", workflow,
+      (text) => text.replace("      - id: scope\n", "      - name: Scope fixture\n        run: pwd\n\n      - id: scope\n"),
+      /scope classifier.*preceding steps/],
+    ["isolated DB step interpreter", workflow,
+      (text) => text.replace(isolatedStep, isolatedStep + "        shell: bash\n"),
+      /db-tests-isolated.*execution/],
+    ["service DB inherited interpreter", workflow,
+      (text) => text.replace(serviceJob, serviceJob + "    defaults:\n      run:\n        shell: bash\n"),
+      /db-tests-service.*execution/],
+    ["unit test environment", workflow,
+      (text) => text.replace(/(name: Test（vitest 纯单测）[^]*?        env:\n)/, "$1          NODE_OPTIONS: --no-warnings\n"),
+      /build-test-unit.*execution/],
+    ["required step working directory", workflow,
+      (text) => text.replace(isolatedStep, isolatedStep + "        working-directory: apps/api\n"),
+      /db-tests-isolated.*execution/],
+    ["required job working directory", workflow,
+      (text) => text.replace(serviceJob, serviceJob + "    defaults:\n      run:\n        working-directory: apps/api\n"),
+      /db-tests-service.*execution/],
+    ["required job environment", workflow,
+      (text) => text.replace("    env:\n      DATABASE_URL:", "    env:\n      FIXTURE_CHANGED: yes\n      DATABASE_URL:"),
+      /db-tests-service.*execution/],
+    ["required DB leaf command", workflow,
+      (text) => text.replace("--group service\n", "--group service --fixture-delta\n"),
+      /db-tests-service.*Service-backed DB tests.*execution/],
+    ["workflow and inventory suppress the same step", workflow,
+      (text) => text.replace(isolatedStep, isolatedStep + "        if: 'false'\n"),
+      [/db-tests-isolated.*execution/, /db-tests-isolated.*condition changed/],
+      (inventory) => {
+        inventory.jobs["db-tests-isolated"].steps.find(({ step }) => step.startsWith("Isolated DB tests")).if = "false";
+      }],
+    ["inventory job condition", fixture,
+      (text) => {
+        const inventory = JSON.parse(text);
+        inventory.jobs["db-tests-isolated"].if = "false";
+        return JSON.stringify(inventory);
+      }, /db-tests-isolated.*job condition changed/],
+    ...[
+      ["Export OpenAPI", "Export OpenAPI（code-first 单一真值）"],
+      ["Drift check", "Drift check（提交的 openapi.json 必须与代码一致且被跟踪）"],
+      ["Spectral lint", "Spectral lint（error 级即失败）"],
+    ].map(([label, name]) => [label, workflow,
+      (text) => text.replace(`      - name: ${name}\n`, `      - name: ${name}\n        working-directory: apps/api\n`),
+      /required leaf contracts.*execution/]),
+    ["oasdiff Action input", workflow,
+      (text) => text.replace("          fail-on: ERR", "          fail-on: WARN"),
+      /required leaf contracts.*oasdiff.*execution/],
+    ["Playwright test directory", playwright,
+      (text) => text.replace("./visual-tests", "./visual-fixtures"),
+      /Playwright configuration changed/],
+    ["Vitest comments and formatting", config,
+      (text) => "// Updated fixture\n" + text.replace('    exclude: [', '  exclude :  [ /* fixture */ '),
+      null],
+    ["Vitest string whitespace", config,
+      (text) => text.replace('"src/site-builder/eval/**"', '"src/site-builder/eval /**"'),
+      /Vitest configuration changed/],
+    ["Vitest significant line break", config,
+      (text) => text.replace("export default defineConfig(", "export default\ndefineConfig("),
+      /Vitest configuration changed/],
+    ["Vitest regular expression", config,
+      (text) => text.replace(/test-support\$(?=\/)/, "test-support $"),
+      /Vitest configuration changed/],
+    ...[
+      ["API build script", "apps/api/package.json", "build"],
+      ["contract build script", contractPackage, "build"],
+      ["Spectral script", contractPackage, "lint"],
+      ["ContractGraph root test", "package.json", "code-intelligence:test"],
+      ["ContractGraph workspace test", codeIntelligencePackage, "test"],
+    ].map(([label, path, script]) => [label, path, (text) => {
+      const manifest = JSON.parse(text);
+      assert.ok(manifest.scripts[script]);
+      manifest.scripts[script] += " --fixture";
+      return JSON.stringify(manifest);
+    }, new RegExp(`package script ${script}`)]),
+    ["Vitest scope", config,
+      (text) => text.replace('exclude: [', 'exclude: ["src/fixture-only/**", '),
+      /Vitest configuration/],
+    ["new Vitest configuration entry point", "apps/api/vitest.config.mts",
+      () => "export default {}\n",
+      /Vitest configuration/],
+    ["required leaf command lock removed", fixture,
+      (text) => {
+        const inventory = JSON.parse(text);
+        delete inventory.jobs["db-tests-service"].steps.find(({ step }) => step === "Service-backed DB tests").lockRun;
+        return JSON.stringify(inventory);
+      },
+      /db-tests-service.*lost command lock/],
+    ["root package script", "package.json",
+      (text) => text.replace('"memory:test": "node ', '"memory:test": "node --no-warnings '),
+      /package script memory:test/],
+    ["API test script", "apps/api/package.json",
+      (text) => text.replace('"test": "vitest run"', '"test": "vitest run --reporter=dot"'),
+      /package script test/],
+    ["API malformed manifest", "apps/api/package.json",
+      (text) => text + "invalid",
+      /unparseable package manifest/],
+    ["installation command", workflow,
+      (text) => text.replace("install --frozen-lockfile", "install --frozen-lockfile --prefer-offline"),
+      null],
+    ["unrelated package script", "apps/api/package.json",
+      (text) => text.replace('"start": "node ', '"start": "node --no-warnings '),
+      null],
+    ["README", "README.md", () => "# Documentation fixture\n", null],
+    ["unrelated workflow", ".github/workflows/auxiliary.yaml",
+      () => "on: pull_request\njobs:\n  documentation:\n    name: Documentation\n", null],
+  ];
+  for (const [name, path, mutate, finding, mutateInventory] of cases) {
+    await t.test(name, async () => {
+      const old = baseFiles.get(path);
+      const updated = mutate(old);
+      assert.notEqual(updated, old);
+      await writeFile(join(sandbox, path), updated);
+      try {
+        if (mutateInventory) {
+          const inventory = JSON.parse(baseFiles.get(fixture));
+          mutateInventory(inventory);
+          await writeFile(join(sandbox, fixture), JSON.stringify(inventory));
+        }
+        const head = commit();
+        const findings = compareGitTrees(base, head, { repoRoot: sandbox });
+        if (finding) {
+          for (const pattern of [finding].flat()) assert.match(findings.join("\n"), pattern);
+        } else assert.deepEqual(findings, []);
+      } finally {
+        if (mutateInventory) await writeFile(join(sandbox, fixture), baseFiles.get(fixture));
+        if (old === undefined) await rm(join(sandbox, path));
+        else await writeFile(join(sandbox, path), old);
+      }
+    });
+  }
+});

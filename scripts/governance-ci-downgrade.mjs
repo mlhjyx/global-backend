@@ -16,6 +16,7 @@ import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 const SHA_40 = /^[0-9a-f]{40}$/;
 const ZERO_SHA = "0000000000000000000000000000000000000000";
@@ -25,6 +26,11 @@ const TEST_FILE_PATTERN =
 
 const GATE_GUARD_SCRIPT_PATTERN =
   /^scripts\/(?:governance-[^/]+|verify-[^/]+|supply-chain-[^/]+|release-authorization|release-qualification[^/]*|ghcr-runtime-publication|temporal-native-publication|environment-parity-[^/]+|check-file-budgets)\.mjs$/;
+
+const CI_WORKFLOW = ".github/workflows/ci.yml";
+const REQUIRED_LEAF_STEPS = "scripts/fixtures/ci-required-leaf-steps.json";
+const PLAYWRIGHT_CONFIG = "apps/site-renderer/playwright.config.ts";
+const VITEST_CONFIG_PATH = /^(?:(?:apps\/(?:api|site-renderer))\/)?(?:vite|vitest)\.config\.[cm]?[jt]s$/;
 
 const PROTECTED_WORKFLOW_JOBS = new Map([
   [
@@ -789,7 +795,7 @@ function parseTopLevelSurface(lines, endIndex) {
 }
 
 const YAML_ORACLE_SCRIPT = [
-  "import json, sys, yaml",
+  "import json, re, sys, yaml",
   "class UniqueLoader(yaml.BaseLoader):",
   "    pass",
   "def construct_mapping(loader, node):",
@@ -803,10 +809,27 @@ const YAML_ORACLE_SCRIPT = [
   "        seen.add(key)",
   "    return yaml.BaseLoader.construct_mapping(loader, node, deep=True)",
   "UniqueLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, construct_mapping)",
+  "class TypedLoader(UniqueLoader):",
+  "    bool_values = yaml.constructor.SafeConstructor.bool_values",
+  "for tag, pattern, first in [",
+  "    ('bool', r'(?:true|True|TRUE|false|False|FALSE)\\Z', 'tTfF'),",
+  "    ('null', r'(?:null|Null|NULL|~)?\\Z', 'nN~'),",
+  "    ('int', r'[+-]?(?:[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+)\\Z', '+-0123456789'),",
+  "    ('float', r'[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?\\Z', '+-0123456789.'),",
+  "]:",
+  "    uri = 'tag:yaml.org,2002:' + tag",
+  "    TypedLoader.add_implicit_resolver(uri, re.compile(pattern), list(first))",
+  "    constructor = getattr(yaml.constructor.SafeConstructor, 'construct_yaml_' + tag)",
+  "    if tag == 'int':",
+  "        constructor = lambda loader, node: int(node.value, 0 if node.value.lstrip('+-').startswith(('0x', '0o')) else 10)",
+  "    if tag == 'float':",
+  "        constructor = lambda loader, node: float(node.value)",
+  "    TypedLoader.add_constructor(uri, constructor)",
+  "loader = TypedLoader if sys.argv[1] == 'typed' else UniqueLoader",
   "result = []",
   "for text in json.load(sys.stdin):",
   "    try:",
-  "        result.append({'ok': True, 'doc': yaml.load(text, Loader=UniqueLoader)})",
+  "        result.append({'ok': True, 'doc': yaml.load(text, Loader=loader)})",
   "    except Exception as error:",
   "        result.append({'ok': False, 'error': ('%s: %s' % (type(error).__name__, error))[:400]})",
   "json.dump(result, sys.stdout)",
@@ -814,11 +837,12 @@ const YAML_ORACLE_SCRIPT = [
 
 const yamlOracleCache = new Map();
 
-function loadWithYamlOracle(text) {
-  if (!yamlOracleCache.has(text)) {
+function loadWithYamlOracle(text, typed) {
+  const key = `${typed ? "typed" : "plain"}\0${text}`;
+  if (!yamlOracleCache.has(key)) {
     let output;
     try {
-      output = execFileSync("/usr/bin/python3", ["-I", "-c", YAML_ORACLE_SCRIPT], {
+      output = execFileSync("/usr/bin/python3", ["-I", "-c", YAML_ORACLE_SCRIPT, typed ? "typed" : "plain"], {
         input: JSON.stringify([text]),
         env: { PATH: "/usr/bin:/bin" },
         encoding: "utf8",
@@ -839,9 +863,9 @@ function loadWithYamlOracle(text) {
     if (!Array.isArray(parsed) || parsed.length !== 1 || typeof parsed[0]?.ok !== "boolean") {
       throw new Error("unparseable workflow: YAML cross-check returned malformed output");
     }
-    yamlOracleCache.set(text, parsed[0]);
+    yamlOracleCache.set(key, parsed[0]);
   }
-  return yamlOracleCache.get(text);
+  return yamlOracleCache.get(key);
 }
 
 export function workflowCrossCheckDiffs(surface, doc) {
@@ -972,12 +996,16 @@ export function workflowCrossCheckDiffs(surface, doc) {
   return diffs;
 }
 
-function assertWorkflowSurfaceMatchesYaml(text, surface) {
-  const oracle = loadWithYamlOracle(text);
+export function readWorkflowYaml(text, { typed = false } = {}) {
+  const oracle = loadWithYamlOracle(text, typed);
   if (!oracle.ok) {
     throw new Error(`unparseable workflow: PyYAML rejected the workflow (${oracle.error})`);
   }
-  const diffs = workflowCrossCheckDiffs(surface, oracle.doc);
+  return oracle.doc;
+}
+
+function assertWorkflowSurfaceMatchesYaml(doc, surface) {
+  const diffs = workflowCrossCheckDiffs(surface, doc);
   if (diffs.length > 0) {
     throw new Error(
       `unparseable workflow: line parser disagrees with PyYAML on ${diffs.length} field(s): ${diffs.slice(0, 5).join("; ")}`,
@@ -987,7 +1015,22 @@ function assertWorkflowSurfaceMatchesYaml(text, surface) {
 
 export function parseWorkflowSurface(text) {
   const surface = parseWorkflowSurfaceUnchecked(text);
-  assertWorkflowSurfaceMatchesYaml(String(text ?? ""), surface);
+  const doc = readWorkflowYaml(String(text ?? ""));
+  assertWorkflowSurfaceMatchesYaml(doc, surface);
+  // The oracle owns these fields. Keep the existing independent checks for
+  // fields the line parser already reads.
+  surface.env = doc?.env ?? null;
+  surface.defaultsRun = doc?.defaults?.run ?? null;
+  for (const [id, job] of surface.jobs) {
+    const yamlJob = doc.jobs[id];
+    job.defaultsRun = yamlJob.defaults?.run ?? null;
+    job.outputs = yamlJob.outputs ?? null;
+    job.steps.forEach((step, index) => {
+      const yamlStep = yamlJob.steps[index];
+      step.id = yamlStep.id ?? null;
+      step.workingDirectory = yamlStep["working-directory"] ?? null;
+    });
+  }
   return surface;
 }
 
@@ -1384,7 +1427,29 @@ function effectiveStepShell(surface, job, step) {
   return step?.shell ?? job?.defaultRunShell ?? surface?.defaultRunShell ?? null;
 }
 
-function sameStepSurface(a, b, beforeCtx = null, afterCtx = null) {
+function shellWithoutStandaloneComments(run, shell) {
+  if (shell !== null && !["bash", "sh"].includes(shell)) return run;
+  let ambiguous = false;
+  let continued = false;
+  return run.split("\n").filter((line) => {
+    // Keep shebangs, Actions expressions, and possible data lines (e.g.
+    // heredoc bodies or multiline strings). Ignore ordinary shell comments.
+    if (!ambiguous && !continued && /^\s*#(?!!)/.test(line) && !line.includes("${{")) return false;
+    const unquoted = line.replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, "");
+    ambiguous ||= /['"`]|(?<!<)<<(?!<)/.test(unquoted);
+    continued = /\\$/.test(line);
+    return true;
+  }).join("\n");
+}
+
+function sameLockedExecutionContext(before, after) {
+  return isDeepStrictEqual(before.surface.defaultsRun, after.surface.defaultsRun) &&
+    isDeepStrictEqual(before.surface.env, after.surface.env) &&
+    isDeepStrictEqual(before.job.defaultsRun, after.job.defaultsRun) &&
+    sameEnvMap(before.job.env, after.job.env);
+}
+
+function sameStepSurface(a, b, beforeCtx = null, afterCtx = null, { lockExecution = false } = {}) {
   if (
     beforeCtx &&
     afterCtx &&
@@ -1393,13 +1458,23 @@ function sameStepSurface(a, b, beforeCtx = null, afterCtx = null) {
   ) {
     return false;
   }
+  if (lockExecution && !(
+    a.id === b.id &&
+    a.workingDirectory === b.workingDirectory &&
+    a.continueOnError === b.continueOnError &&
+    sameLockedExecutionContext(beforeCtx, afterCtx)
+  )) return false;
+  const sameRun = lockExecution
+    ? shellWithoutStandaloneComments(a.run, effectiveStepShell(beforeCtx.surface, beforeCtx.job, a)) ===
+      shellWithoutStandaloneComments(b.run, effectiveStepShell(afterCtx.surface, afterCtx.job, b))
+    : JSON.stringify(significantRunLines(a.run)) === JSON.stringify(significantRunLines(b.run));
   return (
     (a.ifCondition ?? null) === (b.ifCondition ?? null) &&
     (a.uses ?? null) === (b.uses ?? null) &&
     (a.shell ?? null) === (b.shell ?? null) &&
     sameEnvMap(a.env, b.env) &&
     sameEnvMap(a.withArgs, b.withArgs) &&
-    JSON.stringify(significantRunLines(a.run)) === JSON.stringify(significantRunLines(b.run))
+    sameRun
   );
 }
 
@@ -1535,7 +1610,71 @@ function detectTopLevelAndJobMetadataRelaxations(before, after, findings) {
   }
 }
 
-export function detectWorkflowChanges(beforeText, afterText, path = ".github/workflows/ci.yml") {
+function scopeOutputs(job) {
+  return Object.entries(job?.outputs ?? {}).filter(([output]) => output.startsWith("run_"));
+}
+
+function detectScopeCommandChanges(before, after, findings) {
+  for (const [id, job] of before.jobs) {
+    const outputs = scopeOutputs(job);
+    if (!outputs.length) continue;
+    const next = after.jobs.get(id);
+    const stepIds = new Set();
+    for (const [key, value] of outputs) {
+      const producer = /^\$\{\{\s*steps\.([\w-]+)\.outputs\.[\w-]+\s*\}\}$/.exec(value);
+      if (!producer || value !== next?.outputs?.[key]) {
+        findings.push(`scope classifier ${id} output binding unreadable or modified: ${key}`);
+      }
+      if (producer) stepIds.add(producer[1]);
+    }
+
+    const oldContext = { surface: before, job };
+    const newContext = { surface: after, job: next };
+    for (const stepId of stepIds) {
+      const [prior, candidate] = [job, next].map((item) =>
+        (item?.steps ?? []).filter((step) => step.id === stepId),
+      );
+      if (prior.length !== 1 || candidate.length !== 1 ||
+          !sameStepSurface(prior[0], candidate[0], oldContext, newContext, { lockExecution: true })) {
+        findings.push(`scope classifier ${id}/${stepId} execution modified, removed or ambiguous`);
+        continue;
+      }
+
+      const prefix = job.steps.slice(0, job.steps.indexOf(prior[0]));
+      if (next.steps.indexOf(candidate[0]) !== prefix.length || prefix.some((step, index) =>
+        step.name !== next.steps[index].name ||
+        !sameStepSurface(step, next.steps[index], oldContext, newContext, { lockExecution: true }),
+      )) {
+        findings.push(`scope classifier ${id}/${stepId} preceding steps modified or reordered`);
+      }
+    }
+  }
+}
+
+function pinnedCommands(inventory) {
+  return Object.entries(inventory?.jobs ?? {}).flatMap(([jobId, { steps }]) => steps
+    .filter(({ lockRun }) => lockRun === true)
+    .map(({ step }) => [jobId, step]));
+}
+
+function detectLeafCommandChanges(before, after, inventory, findings) {
+  for (const [jobId, name] of pinnedCommands(inventory)) {
+    const oldJob = before.jobs.get(jobId);
+    const newJob = after.jobs.get(jobId);
+    const [prior, candidate] = [oldJob, newJob].map((job) =>
+      (job?.steps ?? []).filter((step) =>
+        (step.name ?? `uses: ${step.uses?.split("@")[0]}`) === name,
+      ),
+    );
+    if (prior.length !== 1 || candidate.length !== 1 ||
+        !sameStepSurface(prior[0], candidate[0],
+          { surface: before, job: oldJob }, { surface: after, job: newJob }, { lockExecution: true })) {
+      findings.push(`required leaf ${jobId} step ${name} execution modified, removed or ambiguous`);
+    }
+  }
+}
+
+export function detectWorkflowChanges(beforeText, afterText, path = CI_WORKFLOW, inventory = null) {
   if (beforeText !== null && (afterText === null || afterText === undefined)) {
     return ["workflow deleted"];
   }
@@ -1639,6 +1778,11 @@ export function detectWorkflowChanges(beforeText, afterText, path = ".github/wor
         }
       }
     }
+  }
+
+  if (path === CI_WORKFLOW) {
+    detectScopeCommandChanges(before, after, findings);
+    detectLeafCommandChanges(before, after, inventory, findings);
   }
 
   const oldScope = before.jobs.get("renderer-visual-scope");
@@ -1869,6 +2013,129 @@ export function detectWorkflowChanges(beforeText, afterText, path = ".github/wor
   return findings;
 }
 
+// Compare supported TypeScript/JavaScript token streams without loading the
+// candidate config. If a slash, template, or other token cannot be read
+// unambiguously, a change to that file requires review.
+function vitestConfigTokens(text) {
+  const trivia = /(?:\s+|\/\/[^\r\n\u2028\u2029]*|\/\*[\s\S]*?\*\/)/y;
+  const tokenPattern = new RegExp([
+    /"(?:\\[\s\S]|[^"\\\r\n])*"|'(?:\\[\s\S]|[^'\\\r\n])*'|`(?:\\[\s\S]|[^\\`])*`/.source,
+    /[$_\p{ID_Start}][$\p{ID_Continue}\u200c\u200d]*/u.source,
+    /(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|(?:\d[\d_]*\.?[\d_]*|\.\d[\d_]*)(?:[eE][+-]?[\d_]+)?)n?/.source,
+    /===|!==|>>>=|>>>|\.\.\.|&&=|\|\|=|\?\?=|\*\*=|<<=|>>=|==|!=|\?\.|=>|\*\*|\+\+|--|&&|\|\||\?\?|<<|>>/.source,
+    /[+*%=&|^<>!-]=|[.;:{}(),\[\]?!+*%=&|^<>~-]/.source,
+  ].join("|"), "uy");
+  const regexLiteral = /\/(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n])*\]|[^/\[\\\r\n])+\/[a-z]*/y;
+  const regexPrefixes = new Set(["(", "[", ",", ":", "=", "return"]);
+  const safeBefore = new Set([")", "]", ",", ";", ":"]);
+  const safeAfter = new Set(["(", "[", "{", ",", ";", ":", "="]);
+  const tokens = [];
+  let previous = null;
+  let lineBreak = false;
+
+  for (let index = 0; index < text.length;) {
+    trivia.lastIndex = index;
+    const skipped = trivia.exec(text)?.[0];
+    if (skipped) {
+      // Compiler and bundler directives are not ordinary comments.
+      if (/^(?:\/{3}|\/[/*]\s*[@#]|\/\*\*\s*@)/.test(skipped)) tokens.push(skipped);
+      lineBreak ||= /[\r\n\u2028\u2029]/.test(skipped);
+      index += skipped.length;
+      continue;
+    }
+
+    let token;
+    if (text[index] === "/") {
+      if (!regexPrefixes.has(previous)) return null;
+      regexLiteral.lastIndex = index;
+      token = regexLiteral.exec(text)?.[0];
+      if (token?.split("/").at(-1).includes("v")) return null;
+    } else {
+      tokenPattern.lastIndex = index;
+      token = tokenPattern.exec(text)?.[0];
+    }
+    if (!token || (token.startsWith("`") && token.includes("${"))) return null;
+    // Keep line boundaries where ASI or a restricted production could change
+    // semantics. Ignore indentation and wrapping at unambiguous separators.
+    if (lineBreak && previous !== null && !safeAfter.has(previous) && !safeBefore.has(token)) {
+      tokens.push("\n");
+    }
+    tokens.push(token);
+    index += token.length;
+    previous = token;
+    lineBreak = false;
+  }
+  return tokens;
+}
+
+function sameVitestConfiguration(before, after) {
+  if (before === after) return true;
+  if (before === null || after === null) return false;
+  const prior = vitestConfigTokens(before);
+  return prior !== null && isDeepStrictEqual(prior, vitestConfigTokens(after));
+}
+
+function readManifestScripts(text) {
+  const manifest = JSON.parse(text);
+  const scripts = manifest?.scripts;
+  if (!scripts || typeof scripts !== "object" || Array.isArray(scripts) ||
+      Object.values(scripts).some((command) => typeof command !== "string")) {
+    throw new Error("expected a package scripts mapping");
+  }
+  return scripts;
+}
+
+function detectPackageScriptChanges(oldText, newText, names) {
+  try {
+    const prior = readManifestScripts(oldText);
+    const next = readManifestScripts(newText);
+    return names.filter((name) =>
+      !Object.hasOwn(prior, name) || !Object.hasOwn(next, name) || prior[name] !== next[name],
+    ).map((name) => `required package script ${name} modified, removed or missing`);
+  } catch {
+    return ["unparseable package manifest or scripts mapping"];
+  }
+}
+
+function detectRequiredLeafInventoryChanges(before, afterText) {
+  if (afterText === null) return ["required leaf step inventory deleted"];
+  try {
+    const after = JSON.parse(afterText);
+    const commands = new Set(pinnedCommands(after).map((entry) => JSON.stringify(entry)));
+    const removed = pinnedCommands(before).filter((entry) => !commands.has(JSON.stringify(entry)));
+    const findings = removed.map(([jobId, name]) => `required leaf ${jobId} lost command lock: ${name}`);
+    if (before?.source && before.source !== after.source) {
+      findings.push("required leaf step inventory source changed");
+    }
+    for (const [jobId, job] of Object.entries(before?.jobs ?? {})) {
+      const next = after.jobs?.[jobId];
+      if (!next || job.if !== next.if) {
+        findings.push(`required leaf ${jobId} job condition changed or removed from inventory`);
+      }
+      const steps = new Map((next?.steps ?? []).map((entry) => [entry.step, entry.if]));
+      if (steps.size !== (next?.steps ?? []).length) {
+        findings.push(`required leaf ${jobId} has ambiguous inventory steps`);
+      }
+      for (const entry of job.steps) {
+        if (!steps.has(entry.step) || steps.get(entry.step) !== entry.if) {
+          findings.push(`required leaf ${jobId} step ${entry.step} condition changed or removed from inventory`);
+        }
+      }
+    }
+    for (const [path, names] of Object.entries(before?.packageScripts ?? {})) {
+      const retained = after.packageScripts?.[path];
+      for (const name of names) {
+        if (!Array.isArray(retained) || !retained.includes(name)) {
+          findings.push(`required package script ${path}:${name} lost command lock`);
+        }
+      }
+    }
+    return findings;
+  } catch {
+    return ["unparseable required leaf step inventory"];
+  }
+}
+
 export function compareGitTreesDetailed(base, head, { repoRoot = process.cwd() } = {}) {
   const cwd = resolve(repoRoot);
   const env = createCleanGitEnv();
@@ -1898,6 +2165,9 @@ export function compareGitTreesDetailed(base, head, { repoRoot = process.cwd() }
   const parts = rawDiff.split("\0");
   if (parts.at(-1) === "") parts.pop();
 
+  const inventory = git("ls-tree", "--name-only", base, "--", REQUIRED_LEAF_STEPS).length
+    ? JSON.parse(git("show", `${base}:${REQUIRED_LEAF_STEPS}`).toString("utf8"))
+    : null;
   const findings = [];
   const advisories = [];
   for (let index = 0; index < parts.length; index += 2) {
@@ -1912,7 +2182,12 @@ export function compareGitTreesDetailed(base, head, { repoRoot = process.cwd() }
     const isPolicy = path === ".github/required-contexts.json";
     const isGuardScript = isGateGuardScript(path);
     const isTest = isTestFilePath(path);
-    if (!isWorkflow && !isPolicy && !isGuardScript && !isTest) continue;
+    const isLeafInventory = path === REQUIRED_LEAF_STEPS;
+    const isVitestConfig = VITEST_CONFIG_PATH.test(path);
+    const isPlaywrightConfig = path === PLAYWRIGHT_CONFIG;
+    const packageScripts = inventory?.packageScripts?.[path];
+    if (!isWorkflow && !isPolicy && !isGuardScript && !isTest &&
+        !isLeafInventory && !isVitestConfig && !isPlaywrightConfig && !packageScripts) continue;
 
     if (status === "T") {
       findings.push(`${JSON.stringify(path)} file type changed (status=T)`);
@@ -1946,7 +2221,17 @@ export function compareGitTreesDetailed(base, head, { repoRoot = process.cwd() }
         fileIssues = ["required-contexts.json deleted or invalid JSON"];
       }
     } else if (isWorkflow) {
-      fileIssues = detectWorkflowChanges(oldText, newText, path);
+      fileIssues = detectWorkflowChanges(oldText, newText, path, inventory);
+    } else if (isLeafInventory) {
+      fileIssues = detectRequiredLeafInventoryChanges(inventory, newText);
+    } else if (isVitestConfig) {
+      // A Vitest/Vite config is executable. Do not load candidate code or try
+      // to prove its selection semantics equivalent using source heuristics.
+      if (!sameVitestConfiguration(oldText, newText)) fileIssues = ["Vitest configuration changed"];
+    } else if (isPlaywrightConfig) {
+      if (oldText !== newText) fileIssues = ["Playwright configuration changed"];
+    } else if (packageScripts) {
+      fileIssues = detectPackageScriptChanges(oldText, newText, packageScripts);
     } else {
       fileIssues = detectTestChanges(path, oldText, newText);
       fileAdvisories = detectTestAdvisories(path, oldText, newText);
