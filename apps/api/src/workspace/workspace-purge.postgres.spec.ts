@@ -55,12 +55,12 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
     const userB = randomUUID();
     const channelId = randomUUID();
     const runNonce = randomUUID();
-    const sharedLegacySha = sha256(`shared-legacy-personal-object-${runNonce}`);
-    const sharedLegacyKey = `generic-operation-results/v1/final/personal-data/sha256/${sharedLegacySha.slice(0, 2)}/${sharedLegacySha}`;
+    const sameContentSha = sha256(`same-content-personal-object-${runNonce}`);
+    const sameContentKey = (workspaceId: string) => `ws/${workspaceId}/generic-operation-results/v2/final/personal-data/sha256/${sameContentSha.slice(0, 2)}/${sameContentSha}`;
     const wsAPersonalSha = sha256(`ws-a-personal-object-${runNonce}`);
-    const wsAPersonalKey = `generic-operation-results/v1/final/personal-data/ws/${wsA}/sha256/${wsAPersonalSha.slice(0, 2)}/${wsAPersonalSha}`;
+    const wsAPersonalKey = `ws/${wsA}/generic-operation-results/v2/final/personal-data/sha256/${wsAPersonalSha.slice(0, 2)}/${wsAPersonalSha}`;
     const publicSha = sha256(`shared-public-org-object-${runNonce}`);
-    const publicKey = `generic-operation-results/v1/final/public-organization/sha256/${publicSha.slice(0, 2)}/${publicSha}`;
+    const publicKey = (workspaceId: string) => `ws/${workspaceId}/generic-operation-results/v2/final/public-organization/sha256/${publicSha.slice(0, 2)}/${publicSha}`;
 
     function appPrismaService(): PrismaService {
       return {
@@ -368,17 +368,17 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
           )
       `;
 
-      // Objects: shared legacy PERSONAL_DATA, public org, and (for wsA) workspace-scoped PERSONAL_DATA
+      // Identical content is stored separately for each workspace.
       await owner.$executeRaw`
         INSERT INTO generic_operation_artifact_object (sha256, object_key, size_bytes, media_type, privacy_class, object_version_id)
         VALUES
-          (${sharedLegacySha}, ${sharedLegacyKey}, 200, 'application/json', 'PERSONAL_DATA', 'ver-legacy-1'),
-          (${publicSha}, ${publicKey}, 300, 'application/json', 'PUBLIC_ORGANIZATION', NULL)
+          (${sameContentSha}, ${sameContentKey(workspaceId)}, 200, 'application/json', 'PERSONAL_DATA', 'ver-ws-same-content'),
+          (${publicSha}, ${publicKey(workspaceId)}, 300, 'application/json', 'PUBLIC_ORGANIZATION', NULL)
         ON CONFLICT (object_key) DO NOTHING
       `;
       await owner.$executeRaw`
         INSERT INTO generic_operation_artifact_object_version (object_key, sha256, privacy_class, object_version_id)
-        VALUES (${sharedLegacyKey}, ${sharedLegacySha}, 'PERSONAL_DATA', 'ver-legacy-1')
+        VALUES (${sameContentKey(workspaceId)}, ${sameContentSha}, 'PERSONAL_DATA', 'ver-ws-same-content')
         ON CONFLICT (object_key, object_version_id) DO NOTHING
       `;
 
@@ -415,12 +415,12 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
           ) VALUES
             (
               ${artifactSharedId}::uuid, ${workspaceId}, ${workspaceId}::uuid, ${authId}::uuid, ${opIdShared}::uuid,
-              'contact-email-find-hunter/v1', ${sharedLegacyKey}, ${sharedLegacySha}, 200, 'application/json',
+              'contact-email-find-hunter/v1', ${sameContentKey(workspaceId)}, ${sameContentSha}, 200, 'application/json',
               'PERSONAL_DATA', now() + interval '7 days'
             ),
             (
               ${artifactPublicId}::uuid, ${workspaceId}, ${workspaceId}::uuid, ${authId}::uuid, ${opIdPublic}::uuid,
-              'sanctions-download/v1', ${publicKey}, ${publicSha}, 300, 'application/json',
+              'sanctions-download/v1', ${publicKey(workspaceId)}, ${publicSha}, 300, 'application/json',
               'PUBLIC_ORGANIZATION', now() + interval '7 days'
             )
         `;
@@ -516,7 +516,7 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
       expect(unsetState).toBe('42501');
     });
 
-    it('purges wsA completely across all workspace tables + triggers while keeping wsB, shared legacy objects, and non-PII receipt intact', async () => {
+    it('purges wsA completely across all workspace tables + triggers while keeping wsB and the non-PII receipt intact', async () => {
       const fixA = await seedWorkspaceFixtures(wsA, userA, 'alpha');
       const fixB = await seedWorkspaceFixtures(wsB, userB, 'beta');
 
@@ -581,7 +581,7 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
           },
         },
         personalArtifactCleanupPort: {
-          eraseFinalObject: async (arg) => {
+          eraseWorkspaceObject: async (arg) => {
             erasedPersonal.push(arg);
             return 'DELETED';
           },
@@ -641,16 +641,17 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
       expect(dbRes.dbRowsDeleted.site_build_provider_wire_receipt).toBe(1);
       expect(dbRes.dbRowsDeleted.data_export_job).toBe(1);
 
-      // Only wsA's unreferenced PERSONAL_DATA object is scheduled for S3 erasure;
-      // the shared legacy PERSONAL_DATA object still referenced by wsB MUST NOT be erased!
-      expect(dbRes.personalObjectsToErase).toEqual([
+      expect(dbRes.personalObjectsToErase).toHaveLength(3);
+      expect(dbRes.personalObjectsToErase).toEqual(expect.arrayContaining([
+        { objectKey: sameContentKey(wsA), sha256: sameContentSha, versionId: 'ver-ws-same-content', objectScope: 'workspace' },
+        { objectKey: publicKey(wsA), sha256: publicSha, versionId: 'null', objectScope: 'workspace' },
         {
           objectKey: wsAPersonalKey,
           sha256: wsAPersonalSha,
           versionId: 'ver-wsa-1',
           objectScope: 'workspace',
         },
-      ]);
+      ]));
 
       const storageRes = await acts.purgeWorkspaceStorage({
         workspaceId: wsA,
@@ -662,7 +663,7 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
       expect(storageRes).toEqual({
         sellerDocuments: 3,
         siteBuilder: 6,
-        operationArtifacts: 1,
+        operationArtifacts: 3,
       });
       expect(deletedPrefixes).toEqual(
         expect.arrayContaining([
@@ -672,7 +673,7 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
           { bucket: 'site-builder', prefix: `${fixA.relPrefix}/` },
         ]),
       );
-      expect(erasedPersonal).toHaveLength(1);
+      expect(erasedPersonal).toHaveLength(3);
 
       const completed = await acts.completeWorkspacePurge({
         workspaceId: wsA,
@@ -732,7 +733,7 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
       `;
       const [sharedObjCount] = await owner.$queryRaw<Array<{ cnt: bigint }>>`
         SELECT count(*)::bigint AS cnt FROM generic_operation_artifact_object
-        WHERE object_key IN (${sharedLegacyKey}, ${publicKey})
+        WHERE object_key IN (${sameContentKey(wsB)}, ${publicKey(wsB)})
       `;
       const [wsAObjCount] = await owner.$queryRaw<Array<{ cnt: bigint }>>`
         SELECT count(*)::bigint AS cnt FROM generic_operation_artifact_object

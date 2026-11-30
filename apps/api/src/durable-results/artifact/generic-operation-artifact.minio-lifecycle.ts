@@ -21,6 +21,8 @@ const REQUIRED_ALL_VERSION_RULE_IDS = Object.freeze([
   'generic-operation-artifact-public-organization-ttl',
   'generic-operation-artifact-confidential-tenant-ttl',
   'generic-operation-artifact-personal-data-ttl',
+  'generic-operation-artifact-workspace-staging-fallback',
+  'generic-operation-artifact-platform-staging-fallback',
 ]);
 
 function hmac(key: string | Uint8Array, value: string): Buffer {
@@ -38,23 +40,22 @@ function requestUrl(config: MinioLifecycleVerifierConfig): URL {
   return endpoint;
 }
 
-function authorization(
-  config: MinioLifecycleVerifierConfig,
+function signMinioLifecycleRead(
+  config: Pick<MinioLifecycleVerifierConfig, 'accessKeyId' | 'secretAccessKey' | 'region'>,
   url: URL,
   now: Date,
 ): Readonly<Record<string, string>> {
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/gu, '');
   const date = amzDate.slice(0, 8);
-  const canonicalHeaders =
-    `host:${url.host}\n` +
-    `x-amz-content-sha256:${EMPTY_SHA256}\n` +
-    `x-amz-date:${amzDate}\n`;
-  const signedHeaders = 'host;x-amz-content-sha256;x-amz-date';
+  const headers = { 'x-amz-content-sha256': EMPTY_SHA256, 'x-amz-date': amzDate };
+  const signed = { ...headers, host: url.host };
+  const entries = Object.entries(signed).sort(([a], [b]) => a < b ? -1 : 1);
+  const signedHeaders = entries.map(([key]) => key).join(';');
   const canonicalRequest = [
     'GET',
     url.pathname,
     'lifecycle=',
-    canonicalHeaders,
+    entries.map(([key, value]) => `${key}:${value}\n`).join(''),
     signedHeaders,
     EMPTY_SHA256,
   ].join('\n');
@@ -76,12 +77,11 @@ function authorization(
     Authorization:
       `AWS4-HMAC-SHA256 Credential=${config.accessKeyId}/${scope}, ` +
       `SignedHeaders=${signedHeaders}, Signature=${signature}`,
-    'x-amz-content-sha256': EMPTY_SHA256,
-    'x-amz-date': amzDate,
+    ...headers,
   });
 }
 
-async function boundedXml(response: Pick<Response, 'body'>): Promise<string> {
+export async function boundedMinioXml(response: Pick<Response, 'body'>): Promise<string> {
   if (!response.body) throw new Error('LIFECYCLE_BODY_UNAVAILABLE');
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
@@ -113,7 +113,7 @@ export function hasRequiredMinioAllVersionExpiry(xml: string): boolean {
   const rules = [...xml.matchAll(/<Rule>([\s\S]*?)<\/Rule>/gu)].map(
     (match) => match[1] ?? '',
   );
-  if (rules.length !== 7) return false;
+  if (rules.length !== 9) return false;
   return REQUIRED_ALL_VERSION_RULE_IDS.every((id) => {
     const matches = rules.filter((rule) => rule.includes(`<ID>${id}</ID>`));
     return (
@@ -137,14 +137,14 @@ export async function checkMinioAllVersionLifecycle(
     const url = requestUrl(config);
     const response = await fetcher(url.href, {
       method: 'GET',
-      headers: authorization(config, url, now),
+      headers: signMinioLifecycleRead(config, url, now),
       redirect: 'error',
       signal: controller.signal,
     });
     if (!response.ok) return false;
     const contentType = response.headers.get('content-type')?.toLowerCase();
     if (!contentType?.includes('xml')) return false;
-    return hasRequiredMinioAllVersionExpiry(await boundedXml(response));
+    return hasRequiredMinioAllVersionExpiry(await boundedMinioXml(response));
   } catch {
     return false;
   } finally {

@@ -109,7 +109,7 @@ describe('Discovery v3 Artifact execution', () => {
     });
     expect(replay).toEqual({ ...first, costCents: 0 });
     expect(saved()).toMatchObject({ subjectRef, expectedFacts: { sanitizedUrl: 'https://example.test/about' } });
-    expect([...s3.objects.keys()]).toEqual([expect.stringContaining(`/final/personal-data/ws/${workspaceId}/sha256/`)]);
+    expect([...s3.objects.keys()]).toEqual([expect.stringContaining(`ws/${workspaceId}/generic-operation-results/v2/final/personal-data/sha256/`)]);
   });
 
   it('checks the receipt, subject, request, expiry and bytes before replaying', async () => {

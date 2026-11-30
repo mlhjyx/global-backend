@@ -125,14 +125,14 @@ export class DiscoveryV3ArtifactExecution implements DiscoveryV3ArtifactExecutio
     const expiresAt = new Date(capturedAt.getTime() + strategy.ttlSeconds * 1_000).toISOString();
     const cleanup = async () => {
       try {
-        await this.deps.storage.deleteStaging(artifactId);
+        await this.deps.storage.deleteStaging(artifactId, scope);
       } catch {
         logger.warn('GENERIC_OPERATION_ARTIFACT_STAGING_CLEANUP_FAILED');
       }
     };
     try {
       const staged = await this.deps.storage.stage({
-        artifactId, resultSchema: schema, privacyClass: PERSONAL_DATA, maxBytes: strategy.maxBytes,
+        artifactId, scope, resultSchema: schema, privacyClass: PERSONAL_DATA, maxBytes: strategy.maxBytes,
         source: { body: bytesOfArtifact(payload.body), mediaType: payload.mediaType },
         signal: storageSignal(input.signal),
       });

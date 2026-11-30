@@ -154,6 +154,7 @@ type CleanupLedger = {
   readonly staging: Array<{
     store: S3GenericOperationArtifactStore;
     artifactId: string;
+    workspaceId: string;
   }>;
 };
 
@@ -183,10 +184,11 @@ async function stage(
   workspaceId = WORKSPACE_ID,
 ): Promise<StagedArtifact> {
   const artifactId = randomUUID();
-  ledger.keys.push(stagingObjectKey(artifactId));
-  ledger.staging.push({ store, artifactId });
+  const scope = { scopeKind: 'workspace' as const, workspaceId };
+  ledger.keys.push(stagingObjectKey(artifactId, scope));
+  ledger.staging.push({ store, artifactId, workspaceId });
   const staged = await store.stage({
-    artifactId,
+    artifactId, scope,
     source: {
       body: source(value),
       mediaType: 'application/octet-stream',
@@ -215,9 +217,7 @@ async function promote(
   const staged = await stage(store, privacyClass, value, ledger, workspaceId);
   const stored = await store.promote(
     staged,
-    privacyClass === 'PERSONAL_DATA'
-      ? { scope: { scopeKind: 'workspace', workspaceId } }
-      : undefined,
+    { scope: { scopeKind: 'workspace', workspaceId } },
   );
   ledger.versions.push({ key: stored.objectKey, versionId: stored.versionId });
   return { s3, store, staged, stored, value, workspaceId };
@@ -238,9 +238,7 @@ async function refreshWithoutSettlement(
   const later = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString();
   const refreshed = await store.promote(staged, {
     retainUntil: later,
-    ...(staged.privacyClass === 'PERSONAL_DATA'
-      ? { scope: { scopeKind: 'workspace', workspaceId } }
-      : {}),
+    scope: { scopeKind: 'workspace', workspaceId },
   });
   ledger.versions.push({
     key: refreshed.objectKey,
@@ -314,7 +312,7 @@ async function cleanupTrackedObjects(
   ledger: CleanupLedger,
 ): Promise<void> {
   for (const staged of ledger.staging) {
-    await staged.store.deleteStaging(staged.artifactId).catch(() => undefined);
+    await staged.store.deleteStaging(staged.artifactId, { scopeKind: 'workspace', workspaceId: staged.workspaceId }).catch(() => undefined);
   }
   for (const entry of [...ledger.versions].reverse()) {
     await root
@@ -361,7 +359,7 @@ async function cleanupTrackedObjects(
 }
 
 describe.runIf(enabled)('PERSONAL_DATA cleanup real MinIO boundary', () => {
-  it('physically isolates delete and list authority to the personal-data prefix', async () => {
+  it('permits exact tenant-key erasure and rejects broad listing and tag changes', async () => {
     const ledger = cleanupLedger();
     const cleanup = cleanupClient();
     const root = rootClient();
@@ -377,6 +375,9 @@ describe.runIf(enabled)('PERSONAL_DATA cleanup real MinIO boundary', () => {
         0x62,
         ledger,
       );
+      await expectDenied(cleanup.send(new GetObjectCommand({
+        Bucket: bucket, Key: personal.stored.objectKey, VersionId: personal.stored.versionId,
+      })));
       for (const [prefixClass, tagClass] of [
         ['CONFIDENTIAL_TENANT', 'PERSONAL_DATA'],
         ['PERSONAL_DATA', 'CONFIDENTIAL_TENANT'],
@@ -408,6 +409,7 @@ describe.runIf(enabled)('PERSONAL_DATA cleanup real MinIO boundary', () => {
       const untaggedKey = contentAddressedObjectKey(
         untaggedSha,
         'CONFIDENTIAL_TENANT',
+        { scopeKind: 'workspace', workspaceId: WORKSPACE_ID },
       );
       ledger.keys.push(untaggedKey);
       const untagged = await root.send(
@@ -461,7 +463,6 @@ describe.runIf(enabled)('PERSONAL_DATA cleanup real MinIO boundary', () => {
         personal.stored.objectKey.indexOf('/sha256/') + 1,
       );
       for (const prefix of [
-        confidential.stored.objectKey,
         'generic-operation-results/v1/final/',
         'generic-operation-results/v1/staging/',
         'generic-operation-results/v1/final/personal-data/',
@@ -510,15 +511,12 @@ describe.runIf(enabled)('PERSONAL_DATA cleanup real MinIO boundary', () => {
           }),
         ),
       ).resolves.toMatchObject({ VersionId: confidential.stored.versionId });
-      await expectDenied(
-        cleanup.send(
-          new DeleteObjectCommand({
-            Bucket: bucket,
-            Key: confidential.stored.objectKey,
-            VersionId: confidential.stored.versionId,
-          }),
-        ),
-      );
+      await expect(adapter.eraseWorkspaceObject({
+        workspaceId: WORKSPACE_ID,
+        objectKey: confidential.stored.objectKey,
+        sha256: confidential.stored.sha256,
+        versionId: confidential.stored.versionId,
+      })).resolves.toBe('DELETED');
       await expectDenied(
         cleanup.send(
           new ListObjectsV2Command({ Bucket: bucket }),
@@ -531,6 +529,24 @@ describe.runIf(enabled)('PERSONAL_DATA cleanup real MinIO boundary', () => {
       root.destroy();
     }
   }, 20_000);
+
+  it.each(['null', 'expired-pin'])('counts a workspace key when its pin is %s but versions remain', async (versionId) => {
+    const ledger = cleanupLedger();
+    const root = rootClient();
+    const cleanup = cleanupClient();
+    const bucket = required('PERSONAL_ARTIFACT_CLEANUP_MINIO_BUCKET');
+    const eraser = new S3PersonalArtifactCleanupAdapter({ bucket, client: cleanup });
+    try {
+      const { stored } = await promote('CONFIDENTIAL_TENANT', 1, ledger);
+      await root.send(new DeleteObjectCommand({ Bucket: bucket, Key: stored.objectKey }));
+      const target = { workspaceId: WORKSPACE_ID, objectKey: stored.objectKey, sha256: stored.sha256, versionId };
+      await expect(eraser.eraseWorkspaceObject(target)).resolves.toBe('DELETED');
+      await expect(eraser.eraseWorkspaceObject(target)).resolves.toBe('ABSENT');
+    } finally {
+      await cleanupTrackedObjects(root, bucket, ledger);
+      for (const client of [...ledger.clients, root, cleanup]) client.destroy();
+    }
+  });
 
   it('erases a refresh copy that no settlement recorded, so the key holds no version at all', async () => {
     const ledger = cleanupLedger();
@@ -565,11 +581,13 @@ describe.runIf(enabled)('PERSONAL_DATA cleanup real MinIO boundary', () => {
       await expectNoVersionLeft(root, bucket, first.stored.objectKey);
       await expect(
         first.store.inspect(first.stored.sha256, 'PERSONAL_DATA', undefined, {
+          objectKey: first.stored.objectKey,
           scope: { scopeKind: 'workspace', workspaceId: first.workspaceId },
         }),
       ).resolves.toBeNull();
       await expect(
         first.store.read(first.stored.sha256, 'PERSONAL_DATA', undefined, {
+          objectKey: first.stored.objectKey,
           scope: { scopeKind: 'workspace', workspaceId: first.workspaceId },
         }),
       ).rejects.toEqual(
@@ -1077,6 +1095,7 @@ describe.runIf(enabled)('PERSONAL_DATA cleanup real MinIO boundary', () => {
       await expectNoVersionLeft(root, bucket, tenantA.stored.objectKey);
       await expect(
         tenantBStore.inspect(tenantBStored.sha256, 'PERSONAL_DATA', undefined, {
+          objectKey: tenantBStored.objectKey,
           scope: { scopeKind: 'workspace', workspaceId: OTHER_WORKSPACE_ID },
         }),
       ).resolves.toEqual(tenantBStored);

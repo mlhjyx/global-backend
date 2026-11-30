@@ -907,12 +907,22 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
         identityEvidenceRefs: [reference],
         spans: ["Distributor"],
       });
+      const { objectKey } =
+        await owner.genericOperationArtifact.findFirstOrThrow({
+          where: {
+            id: proof!.artifactId,
+            workspaceId,
+            sha256: proof!.resultDigest,
+            privacyClass: "PERSONAL_DATA",
+          },
+          select: { objectKey: true },
+        });
       const chunks: Uint8Array[] = [];
       for await (const chunk of await artifactStore.read(
-        (proof as { resultDigest: string }).resultDigest,
+        proof!.resultDigest,
         "PERSONAL_DATA",
         undefined,
-        { scope: { scopeKind: "workspace", workspaceId } },
+        { scope: { scopeKind: "workspace", workspaceId }, objectKey },
       ))
         chunks.push(chunk);
       const storedText = Buffer.concat(chunks).toString("utf8");
@@ -1108,15 +1118,18 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
             beforeWires[1]! + 1,
           ]);
           const artifacts = await owner.$queryRaw<
-            Array<{ sha256: string }>
-          >`SELECT m.sha256 FROM generic_operation_artifact m JOIN tool_budget_operation o ON o.id=m.operation_id JOIN manufacturer_network_probe p ON p.identity_sha256=o.operation_key AND p.workspace_id::text=o.scope_key WHERE p.workspace_id=${workspaceId}::uuid AND p.company_id=${targetId}::uuid AND p.phase='fetch'`;
+            Array<{ sha256: string; objectKey: string }>
+          >`SELECT m.sha256, m.object_key AS "objectKey" FROM generic_operation_artifact m JOIN tool_budget_operation o ON o.id=m.operation_id JOIN manufacturer_network_probe p ON p.identity_sha256=o.operation_key AND p.workspace_id::text=o.scope_key WHERE p.workspace_id=${workspaceId}::uuid AND p.company_id=${targetId}::uuid AND p.phase='fetch'`;
           expect(artifacts).toHaveLength(1);
           const chunks: Uint8Array[] = [];
           for await (const chunk of await artifactStore.read(
             artifacts[0]!.sha256,
             "PERSONAL_DATA",
             undefined,
-            { scope: { scopeKind: "workspace", workspaceId } },
+            {
+              scope: { scopeKind: "workspace", workspaceId },
+              objectKey: artifacts[0]!.objectKey,
+            },
           ))
             chunks.push(chunk);
           expect(Buffer.concat(chunks).toString("utf8")).toBe("");

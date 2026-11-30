@@ -65,7 +65,7 @@ describe.runIf(Boolean(ownerUrl && appUrl))('manufacturer validity on PostgreSQL
       const op = await owner.toolBudgetOperation.create({ data: { scopeKey: workspaceId, accountId: account.id,
         generation: 1, operationKey: randomUUID(), reservedCents: 0n, reservedMicrousd: 10000n, amountUnit: 'microusd' } });
       const sha = createHash('sha256').update(randomUUID()).digest('hex'); digests.push(sha);
-      const object = { sha256: sha, objectKey: `generic-operation-results/v1/final/public-organization/sha256/${sha.slice(0, 2)}/${sha}`,
+      const object = { sha256: sha, objectKey: `ws/${workspaceId}/generic-operation-results/v2/final/public-organization/sha256/${sha.slice(0, 2)}/${sha}`,
         sizeBytes: 1n, mediaType: 'text/markdown', privacyClass: 'PUBLIC_ORGANIZATION' };
       await owner.genericOperationArtifactObject.create({ data: object });
       const artifact = await owner.genericOperationArtifact.create({ data: { ...object, scopeKey: workspaceId, workspaceId,

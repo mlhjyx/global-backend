@@ -7,8 +7,9 @@
 
 ## 1. 寻址与复用
 
-- 最终 key 只由内容摘要和隐私类派生：`generic-operation-results/v1/final/<privacy-class>/sha256/<前两位>/<sha256>`（`artifact-key.ts`）。同样的字节在同一隐私类下只有一个对象，任何清单都不能自选 key。
-- 写入走 staging（按产物 UUID）→ 校验字节 → `PutObject … IfNoneMatch: *` 到最终 key（`generic-operation-artifact.store.ts` 的 `promote`）。对象带五项固定元数据、一个 `artifact-privacy` 标签和 SSE-S3，缺一项都视为合同破坏（`generic-operation-artifact.object-contract.ts`）。
+- 租户正式键为 `ws/<workspace_id>/generic-operation-results/v2/final/<privacy-path>/sha256/<前两位>/<sha256>`，三类隐私均以租户根隔离。平台只允许 `PUBLIC_ORGANIZATION`，其正式键为 `platform/generic-operation-results/v2/final/public-organization/sha256/<前两位>/<sha256>`。同一作用域、隐私类和摘要才可复用。清单和恢复记录使用数据库绑定的确切键。
+- 暂存键在同一作用域根下，以 `generic-operation-results/v2/staging/<artifactId>` 结尾并带 `artifact-stage=staging`。暂存经字节校验后用 `PutObject … IfNoneMatch: *` 写正式键；正式版本带五项固定元数据、唯一的 `artifact-privacy` 标签和 SSE-S3。代码见 `artifact-key.ts` 和 `generic-operation-artifact.object-contract.ts`。
+- v1 布局包含中段 `ws/` 的个人数据键。普通读取与已过期同样失败，复用、续期和恢复拒绝 v1，旧清单与版本行保持不可变。按人擦除和整租户清理可按持久记录中的精确旧键执行。
 - 最终 key 已存在时走**复用分支**：只要求字节摘要、大小与隐私类相同（`sameArtifact`，#644），再把现有对象的字节流式读回校验一遍，然后才把它当作这次操作的结果。结果 schema 与 media type 不参与复用判定：对象自己的元数据与 `ContentType` 保留**首写者的合同**，每个清单各自记录自己的 `resultSchema`/`mediaType`，物化器只读清单。所以空的 HEAD 探测（`http-get/v1`、`text/plain`）可以复用空抓取（`crawl4ai-fetch/v1`、`text/markdown`）写下的同一个空对象。
 - 复用**从不改写对象的合同**。下面第 2 节的刷新复制会写对象，但写回的元数据、`ContentType` 与标签全部取自现有对象，而不是这次清单。
 
@@ -34,7 +35,7 @@ MinIO 的实际删除时刻是 `LastModified + (Days + 1) 天` 向下取整到 U
 
 - 复制失败（传输错误、权限）**不让这次操作失败**：对象本身已经校验过，`promote` 返回现有版本，并以固定码 `GENERIC_OPERATION_ARTIFACT_RETENTION_REFRESH_FAILED` 记一条告警（不含端点、key、凭据）。代价是这一行清单可能比对象多活最多一个生命周期日，重放时会按下面第 4 节的 `OBJECT_MISSING` 收口。
 - 不传 `retainUntil` 的调用（只有测试和恢复路径）保持原有「纯复用」语义。
-- 权限：运行时 principal 对 `final/<class>/*` 的 `s3:PutObject`（带 `s3:RequestObjectTag/artifact-privacy` 条件）同样约束 `CopyObject`。在 `infra/minio/bootstrap.sh` 的策略下实测（MinIO RELEASE.2025-09-07T16-13-09Z）：带正确标签的复制到自身成功；不带标签头（`TaggingDirective: COPY`）或标签值错误的复制被拒（403）；运行时 principal 仍不能删除或列出最终对象的版本。xin 的桶策略不需要改。
+- 运行账号直连制品桶，可访问各租户的 v2 正式和暂存键、平台公开企业正式键及平台暂存键，以及固定 readiness 前缀。IAM 对正式键要求对应的 `artifact-privacy`，续期复制同样受约束。业务路径的删除和分片中止限于暂存键。运行账号在存储层覆盖所有租户，租户隔离由应用层基于 authority 生成并校验键，以及 SQL 约束和 RLS 共同保证。
 
 ## 3. 版本账本：结算怎样记录版本，擦除怎样找到它们
 
@@ -45,8 +46,8 @@ MinIO 的实际删除时刻是 `LastModified + (Days + 1) 天` 向下取整到 U
 
 迁移 `20261014050000_generic_operation_artifact_object_version_ledger` 的处理：
 
-- `generic_operation_artifact_object.object_version_id` 的含义改为「最近一次结算校验过的版本」；新表 `generic_operation_artifact_object_version`（sha256 + 隐私类 + 版本号，append-only）记录每一个被结算记录过的版本，并从现有钉住的版本回填。
-- `settle_tool_budget_artifact_manifest_with_receipt_v4` 取代 v3：预算、清单、expected facts、回执、主体绑定语义全是 v2 的；版本号改为「移动钉子 + 写入账本」（`record_generic_operation_artifact_object_version_v1`，只有 SECURITY DEFINER 内部可调）。`PostgresBudgetStore.settleArtifactManifest` 已改调 v4。
+- `generic_operation_artifact_object.object_version_id` 的含义改为「最近一次结算校验过的版本」；新表 `generic_operation_artifact_object_version`（对象键 + 版本号，append-only）记录每一个被结算记录过的版本，并从现有钉住的版本回填。
+- `settle_tool_budget_artifact_manifest_with_receipt_v4` 取代 v3：预算、清单、expected facts、回执、主体绑定语义全是 v2 的；版本号改为「移动钉子 + 写入账本」（当前为 `record_generic_operation_artifact_object_version_v2`，以确切对象键记录版本且只有 SECURITY DEFINER 内部可调）。`PostgresBudgetStore.settleArtifactManifest` 只调用 v4，运行角色缺少访问 v2 或 v3 的权限。
 - `enqueue_workspace_personal_artifact_cleanup_v1` 同签名重建：对象无其它在册主体引用时，为账本 ∪ 钉子里的**每个版本**各建一条清理命令（命令表的唯一键本来就是「请求 × 摘要 × 版本」）。`claim` 每次都会重跑 enqueue，所以首次入队后新出现的版本也会在下一次 claim 时得到命令；清理工作流每次活动处理一条命令，直到没有待处理命令为止。
 
 ### 3.1 擦除不依赖账本完整：按桶列出该键的全部版本（2026-10-15）
@@ -63,11 +64,12 @@ MinIO 的实际删除时刻是 `LastModified + (Days + 1) 天` 向下取整到 U
    - 工作流把活动的 `START_TO_CLOSE` 超时（典型是 Worker 在擦除中途死掉或卡住）与 `PERSONAL_ARTIFACT_CLEANUP_STORE_UNAVAILABLE` 同样按退避重放处理，不再让工作流失败。outbox 只启动这个工作流一次，失败会让命令停在 CLAIMED 无人接手；claim 会重新领取 CLAIMED 的命令，擦除本身幂等。
 4. 回执：结果是这条命令所记版本的状态——擦除时在桶里找到它为 `DELETED`，已不在为 `ABSENT`。同一个键的第一条命令就会清空整个键，所以后续命令通常回 `ABSENT`；两种回执都表示「该版本确认已不在桶里」。账本与命令表只作审计与回执，不再决定删什么。
 
-权限：清理 principal（`generic-operation-artifact-personal-cleanup` 策略）新增 `s3:ListBucketVersions`，条件 `s3:prefix` 用 `ForAllValues:StringLike` 匹配**一个完整的内容寻址键**，并加 `"Null": {"s3:prefix": "false"}`：`generic-operation-results/v1/final/personal-data/sha256/??/` 后接 64 个 `?`。这个 principal 本来就能按版本读对象，若允许列一个更短的前缀（例如 `personal-data/*`），单凭它就能枚举并批量读出全部 PERSONAL_DATA 对象；限定为完整键后，它只能列出调用方已经从数据库拿到摘要的那一个键。`personal-data/`、`personal-data/sha256/`、两位分片目录、少一个字符的键前缀，以及整桶、其它隐私类前缀、staging 前缀的列出都被拒绝（真实 MinIO 实测）。必须用 `ForAllValues`：同一请求可以重复 `prefix` 查询参数，MinIO 对普通 `StringLike` 只要任一个值匹配就放行，而 ListObjectVersions 按第一个值列出，于是「一个短前缀 + 一个完整键」就能绕过（#659 第二轮复审在一次性 MinIO 上实测）；`ForAllValues` 要求每个值都匹配，`Null: false` 拒绝不带 `prefix` 的请求（`ForAllValues` 对空集合按真处理）。运行时 principal 列 `readiness/*` 的那条授权同样改用这种写法。readiness 除 `GetBucketLocation` 外，再列一个不存在的 PERSONAL_DATA 键（全零摘要）的版本；没有这个授权时 Worker 报 `PERSONAL_ARTIFACT_CLEANUP_STORE_UNAVAILABLE` 不就绪，而不是让擦除在后台无限重试。
+清理 principal 以完整内容寻址键列版本。v2 包含三类租户隐私键，v1 仅供已有主体擦除与整租户清理。IAM 用 `ForAllValues:StringLike` 校验每个 `s3:prefix`，并用 `Null: false` 要求提供前缀。整租户清理按数据库交接的精确键扫除所有版本，验证各版本的标签与该键的类别一致。v1 共享键还有其它租户清单引用时保留。清理账号的 readiness 按全零摘要列一个确切 v2 个人数据键。
+
 
 共享对象：多个产物行指向同一摘要时，只有所有引用主体都已墓碑才会建清理命令（`SHARED_OBJECT_STILL_REFERENCED` 期间保持 HOLD）；一旦命令存在，围栏拒绝任何新主体绑定。擦除删掉对象后，其它行的重放在 `readVerified` 得到 `GENERIC_OPERATION_ARTIFACT_OBJECT_MISSING`，按第 4 节当作无法重放的操作处理，不读到任何残留字节。
 
-剩余边界（未做）：清理命令全部完成之后，另一主体再次抓到同样字节会走全新 `PutObject` 写入同一个键，而它的结算会因该摘要已有清理命令被围栏永久拒绝（这是 #647 之前就有的行为）。这个对象不属于已完成的擦除请求，也不会再被扫到，作为当前版本按年龄过期（PERSONAL_DATA 最长约 2 天）。
+旧预算执行链的剩余边界：清理命令全部完成之后，另一主体再次抓到同样字节可能走全新 `PutObject` 写入同一个键，而它的结算会因该摘要已有清理命令被围栏永久拒绝（这是 #647 之前就有的行为）。这个对象不属于已完成的擦除请求，也不会再被扫到，作为当前版本按年龄过期（PERSONAL_DATA 最长约 2 天）。
 
 ## 4. 错误码与痕迹
 
@@ -79,12 +81,16 @@ MinIO 的实际删除时刻是 `LastModified + (Days + 1) 天` 向下取整到 U
 
 `[artifact] … persist failed …` 的行格式不变；两种行都只带 schema、操作 id 和有界码，不带摘要或 key。
 
-## 5. 部署与回退
+## 5. v2 切换与回退
 
-- 迁移随携带它的镜像部署（见 `docs/backend/compose-project-migration.md` 与 RUNBOOK「换后端运行时镜像」）；旧镜像在迁移应用后因 `MIGRATION_REVISION_MISMATCH` 拒绝启动。回退 = 恢复迁移前的数据库备份 + 旧镜像。
-- 版本账本那次（#647）：桶生命周期、IAM 策略、readiness 期望的规则集都没有变，换镜像不需要重跑 `minio-bootstrap`。
-- 已经钉在已删除版本上的 126 个对象行不需要修：下一次同样字节的写入会走全新 `PutObject`，v4 把钉子移到新版本并记入账本。
-- 按桶列出全部版本那次（3.1 节）：没有迁移，但**清理 principal 与运行时 principal 的 IAM 策略都变了**：清理 principal 多一条只匹配完整键的 `s3:ListBucketVersions`；运行时 principal 原有的 `readiness/*` 列出授权从普通 `StringLike` 改为 `ForAllValues:StringLike` 加 `"Null": {"s3:prefix": "false"}`（理由见 3.1 节）。顺序是先重跑 `minio-bootstrap`（幂等：策略同名覆盖，用户、桶、生命周期按原值重放；在已有部署上实测返回 `OBJECT_STORAGE_PROVISIONED`），再换到含此改动的镜像。**漏了第一步的后果不只是擦除**：清理 readiness 是 understanding Worker 的硬检查（`worker.ts` 启动时的 `waitForWorkerDependencyAdmission` 和运行中的依赖心跳都查它），新镜像的这个 Worker 会以 `PERSONAL_ARTIFACT_CLEANUP_STORE_UNAVAILABLE` 停在不就绪、不 poll，understanding 队列上的全部后台工作流都停。新策略对旧镜像同样无影响，可以提前做：旧镜像不用清理 principal 的列出授权；运行时 readiness 每次只带一个 `prefix`（`readiness/` 下的探针键，`generic-operation-artifact.readiness.ts`），收紧后的授权照样放行（#659 合并前的复审在一次性 MinIO 上实测）。回退 = 旧镜像，策略保留新版即可。不要用旧版 `bootstrap.sh` 再跑一次来撤掉列出授权：那样运行时 principal 的 `readiness/*` 授权也会退回普通 `StringLike`，重复 `prefix` 的绕过（见 3.1 节）对运行时凭据重新成立。
+1. 停止制品 API 写入和所有消费相关任务的 Worker。排空在途 promotion、`RESULT_UNKNOWN` 恢复和清理，并在检查直到新 writer 就绪的全过程维持写栅栏。记录旧镜像摘要、迁移前数据库备份以及原 IAM 和生命周期。
+2. 用独立的只读盘点身份运行 `TMPDIR=/tmp pnpm --filter @global/api exec tsx scripts/check-artifact-v2-cutover.mts`。沿用制品桶的 endpoint、bucket、region 和 path style 配置。通过受管环境注入 `ARTIFACT_CUTOVER_S3_ACCESS_KEY`、`ARTIFACT_CUTOVER_S3_SECRET_KEY`（整桶 `s3:ListBucketVersions` 和 `s3:ListBucketMultipartUploads`）以及 `ARTIFACT_CUTOVER_DATABASE_URL`（可跨 RLS 只读所需表）。脚本只输出数量，统计每页的对象版本、删除标记和未完成分片，排除固定 readiness 路径下的 UUID 探针。数据库在同一个只读快照中统计未过期的非 v2 清单、未知布局键、未终结的预算操作、Discovery v3 在途操作与整租户清理，以及未完成的非 v2 恢复、promotion、擦除命令和清理检查点、已墓碑但尚未入队的 v1 个人制品。全部为零才继续。遇到非零、权限不足、归属未知或发现并发写入时保持停写，转为按租户复制迁移并重新审核盘点结果。
+3. 保持写栅栏，运行新版 `minio-bootstrap` 并核对策略、桶版本化、SSE-S3 和生命周期。引导脚本还会拦截 `v1/sha256/`、`v1/final/` 和 `v1/staging/` 下的现存版本与删除标记。按[镜像迁移手册](compose-project-migration.md)应用新镜像携带的迁移并切 API 与 Worker。新版 readiness 检查生命周期、桶版本化、加密配置与探针写读删。全部就绪后解除写栅栏。切换前的旧格式制品记录按产品负责人 2026-11-30 的决定保留为只读历史，不删不改，旧键约束保持 `NOT VALID`，见 [CON-DATA-001](../governance/conflict-register.md#113-当前数据隔离差异)。
+4. 回退时先恢复写栅栏。切换前可直接继续运行上一版本；应用数据库迁移后，旧镜像会因 `MIGRATION_REVISION_MISMATCH` 拒绝启动。旧代码按 v1 计算键和校验清单，遇到 v2 行会失败。若新 writer 尚未写入 v2 且切换后没有须保留的新事务，可在恢复获批后使用迁移前备份、上一版 IAM 和生命周期以及旧镜像。已有 v2 或切换后须保留的事务时，先盘点并评审凭据、元数据和对象的回退处置，再选择前向修复或受控恢复。
+
+制品专用桶以 `artifact-stage=staging` 保持暂存 1 天，以 `artifact-privacy` 保持正式版本 1/7/30 天。MinIO 的分片写入和完成请求共用 `PutObject` 权限，因此账号策略允许暂存请求省略标签。缺标签的租户暂存由 `ws/` 的 30 天规则回收，取正式对象最长的 30 天期限，保留正式版本原有的 1/7/30 天规则。缺标签的平台暂存由专用前缀的 1 天规则回收。两条兜底都覆盖当前版本和旧版本。删除标记用 `ws/`、`platform/generic-operation-results/v2/` 与独立的 readiness 前缀回收。保留精确的 `generic-operation-results/v1/readiness/`，避免在换镜像时同时迁移探针。探针权限只能对该前缀读写、列版本和删除。
+
+S3 的未完成分片规则只支持前缀条件，各租户暂存键没有独立于正式对象的公共前缀。本项目固定 MinIO 版本通过服务端的 stale-upload 清扫回收未完成上传，默认保留 24 小时、每 6 小时检查。单次上传失败由应用主动中止分片；启动前盘点覆盖崩溃遗留的未完成上传。采用兼容 S3 生命周期分片规则的后端时，规则可使用本专用桶的 `ws/` 与 `platform/generic-operation-results/v2/` 前缀。对象或删除标记的到期仍由各自规则处理。
 
 ## 6. 没有采用的方案
 

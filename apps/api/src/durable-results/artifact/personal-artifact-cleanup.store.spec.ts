@@ -1,3 +1,4 @@
+import { legacyPersonalDataObjectKey } from './artifact-cleanup-key';
 import {
   DeleteObjectCommand,
   GetBucketLocationCommand,
@@ -7,7 +8,6 @@ import {
 import { describe, expect, it, vi } from 'vitest';
 import {
   contentAddressedObjectKey,
-  legacyPersonalDataObjectKey,
 } from './artifact-key';
 import {
   S3PersonalArtifactCleanupAdapter,

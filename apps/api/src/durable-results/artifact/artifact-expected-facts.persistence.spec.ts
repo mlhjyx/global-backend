@@ -53,7 +53,7 @@ const manifest = Object.freeze({
   authorityId: AUTHORITY_ID,
   operationId: OPERATION_ID,
   resultSchema: "http-get/v1",
-  objectKey: contentAddressedObjectKey(SHA256, 'CONFIDENTIAL_TENANT'),
+  objectKey: contentAddressedObjectKey(SHA256, 'CONFIDENTIAL_TENANT', { scopeKind: 'workspace', workspaceId: WORKSPACE_ID }),
   sha256: SHA256,
   sizeBytes: String(BODY.byteLength),
   mediaType: "text/plain",
@@ -275,12 +275,12 @@ describe("artifact expected-facts persistence", () => {
       producerId: "http.get",
       domainAckKey: "artifact:test",
       domainRevision: manifest.sha256,
-    });
+    }, undefined, "version-1");
 
     expect(queries[0]?.strings.join("")).toContain(
-      "settle_tool_budget_artifact_manifest_with_receipt_v2",
+      "settle_tool_budget_artifact_manifest_with_receipt_v4",
     );
-    expect(queries[0]?.values.slice(-10)).toEqual([
+    expect(queries[0]?.values.slice(-11)).toEqual([
       200,
       true,
       "https://example.com/final",
@@ -291,6 +291,7 @@ describe("artifact expected-facts persistence", () => {
       RECEIPT_FACTS.costBasis,
       null,
       null,
+      "version-1",
     ]);
     expect(queries[0]?.values[3]).toBe(JSON.stringify(manifest));
     expect(queries[0]?.values[3]).not.toContain("expectedFacts");

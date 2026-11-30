@@ -53,16 +53,15 @@ const WIDENED_ROUTINES = [
   'settle_tool_budget_artifact_manifest_v4',
   'settle_tool_budget_artifact_manifest_with_receipt_v2',
 ].map((name) => name.slice(0, 63));
-/** The grants the replaced routines carried before option A, unchanged by it. */
+/** Current grants on the routines widened by option A. */
 const APP_CALLABLE = new Set<string>([
   'append_workspace_generic_operation_artifact_v3',
   'bind_workspace_generic_operation_artifact_subject_v1',
   'find_workspace_generic_operation_artifact_subject_execution_hold_v1'.slice(0, 63),
   'find_workspace_generic_operation_artifacts_by_subject_v1',
-  'settle_tool_budget_artifact_manifest_with_receipt_v2',
   'tombstone_workspace_generic_operation_artifact_subject_v1',
 ]);
-const PLATFORM_WRITER_CALLABLE = new Set<string>(['settle_tool_budget_artifact_manifest_with_receipt_v2']);
+const PLATFORM_WRITER_CALLABLE = new Set<string>();
 const SUBJECT_KIND_CHECKS = [
   'tool_budget_operation_expected_artifact_subject_check',
   'generic_operation_artifact_subject_type_check',
@@ -75,7 +74,7 @@ function digest(): string {
 }
 
 function objectKey(sha256: string, workspaceId: string): string {
-  return `generic-operation-results/v1/final/personal-data/ws/${workspaceId}/sha256/${sha256.slice(0, 2)}/${sha256}`;
+  return `ws/${workspaceId}/generic-operation-results/v2/final/personal-data/sha256/${sha256.slice(0, 2)}/${sha256}`;
 }
 
 /** The message PostgreSQL raised through a Prisma raw query, or null. */

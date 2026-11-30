@@ -9,6 +9,8 @@ const ttlIds = [
   'generic-operation-artifact-public-organization-ttl',
   'generic-operation-artifact-confidential-tenant-ttl',
   'generic-operation-artifact-personal-data-ttl',
+  'generic-operation-artifact-workspace-staging-fallback',
+  'generic-operation-artifact-platform-staging-fallback',
 ] as const;
 
 function lifecycleXml(missing?: string): string {
@@ -25,20 +27,20 @@ function lifecycleXml(missing?: string): string {
   return (
     '<LifecycleConfiguration>' +
     ttlRules +
-    '<Rule><ID>generic-operation-artifact-staging-delete-markers</ID></Rule>' +
-    '<Rule><ID>generic-operation-artifact-final-delete-markers</ID></Rule>' +
+    '<Rule><ID>generic-operation-artifact-workspace-delete-markers</ID></Rule>' +
+    '<Rule><ID>generic-operation-artifact-platform-delete-markers</ID></Rule>' +
     '<Rule><ID>generic-operation-artifact-readiness-cleanup</ID></Rule>' +
     '</LifecycleConfiguration>'
   );
 }
 
 describe('MinIO all-version lifecycle verifier', () => {
-  it('accepts exactly seven rules with all four TTL rules deleting all versions', () => {
+  it('accepts exactly nine rules with all six TTL rules deleting all versions', () => {
     expect(hasRequiredMinioAllVersionExpiry(lifecycleXml())).toBe(true);
   });
 
   it('rejects a single missing extension, duplicate rule and XML entity declaration', () => {
-    expect(hasRequiredMinioAllVersionExpiry(lifecycleXml(ttlIds[3]))).toBe(
+    expect(hasRequiredMinioAllVersionExpiry(lifecycleXml(ttlIds[5]))).toBe(
       false,
     );
     expect(

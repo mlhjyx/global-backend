@@ -7,6 +7,7 @@ import type {
 } from '../../tools/budget-store';
 import { artifactExecutionReceiptFacts } from '../execution-receipt-facts';
 import {
+  assertArtifactScopePrivacy,
   contentAddressedObjectKey,
   type ArtifactObjectScope,
 } from './artifact-key';
@@ -20,9 +21,10 @@ import {
   parseGenericOperationArtifactSubjectRef,
   type GenericOperationArtifactSubjectRef,
 } from './generic-operation-artifact-subject.repository';
-import type {
-  GenericOperationArtifactBinding,
-  GenericOperationArtifactRepository,
+import {
+  parseGenericOperationArtifactManifest,
+  type GenericOperationArtifactBinding,
+  type GenericOperationArtifactRepository,
 } from './generic-operation-artifact.repository';
 import {
   ArtifactStorageError,
@@ -171,7 +173,8 @@ function assertReservationBinding(
   if (
     (!allowReplay && reservation.replay) ||
     !isCanonicalArtifactUuid(reservation.operationId) ||
-    !isCanonicalArtifactUuid(authorityId)
+    !isCanonicalArtifactUuid(authorityId) ||
+    reservation.authorityId !== authorityId
   ) {
     return invalid();
   }
@@ -428,8 +431,13 @@ export class GenericOperationArtifactService {
   async persist(
     input: PersistGenericOperationArtifactInput,
   ): Promise<GenericOperationArtifactReceiptResult> {
+    const binding = assertReservationBinding(
+      input.reservation,
+      input.authorityId,
+      input.reservation.replay,
+    );
     try {
-      return await this.persistOnce(input);
+      return await this.persistOnce(input, binding);
     } catch (error) {
       const innerHandled =
         error instanceof ArtifactStorageError &&
@@ -455,12 +463,10 @@ export class GenericOperationArtifactService {
 
   private async persistOnce(
     input: PersistGenericOperationArtifactInput,
+    binding: GenericOperationArtifactBinding,
   ): Promise<GenericOperationArtifactReceiptResult> {
-    const binding = assertReservationBinding(
-      input.reservation,
-      input.authorityId,
-      input.reservation.replay,
-    );
+    const scope = toArtifactScope(binding);
+    assertArtifactScopePrivacy(scope, input.privacyClass);
     const subjectRef = boundSubjectRef(
       input.privacyClass,
       binding.scopeKind,
@@ -479,6 +485,7 @@ export class GenericOperationArtifactService {
     try {
       staged = await this.store.stage({
         artifactId,
+        scope,
         source: input.source,
         maxBytes: input.maxBytes,
         resultSchema: input.resultSchema,
@@ -501,11 +508,6 @@ export class GenericOperationArtifactService {
 
     const now = this.now();
     if (!(now instanceof Date) || !Number.isFinite(now.getTime())) return invalid();
-    const persistBinding = assertReservationBinding(
-      input.reservation,
-      input.authorityId,
-    );
-    const scope = toArtifactScope(persistBinding);
     const expectedObjectKey = contentAddressedObjectKey(
       staged.sha256,
       staged.privacyClass,
@@ -617,7 +619,7 @@ export class GenericOperationArtifactService {
           undefined,
           promoted.versionId,
         );
-    await this.cleanup(staged.artifactId);
+    await this.cleanup(staged.artifactId, scope);
     return receiptResult(
       input.reservation,
       input.authorityId,
@@ -694,7 +696,7 @@ export class GenericOperationArtifactService {
           undefined,
           inspected.versionId,
         );
-    await this.cleanup(expected.artifactId);
+    await this.cleanup(expected.artifactId, expectedScope);
     return receiptResult(
       input.reservation,
       input.authorityId,
@@ -720,7 +722,7 @@ export class GenericOperationArtifactService {
     ) {
       return invalid();
     }
-    const manifestScope = toArtifactScope(snapshot.manifest);
+    const manifestScope = toArtifactScope(parseGenericOperationArtifactManifest(snapshot.manifest));
     const readOptions = {
       scope: manifestScope,
       objectKey: snapshot.manifest.objectKey,
@@ -824,9 +826,9 @@ export class GenericOperationArtifactService {
     }
   }
 
-  private async cleanup(artifactId: string): Promise<void> {
+  private async cleanup(artifactId: string, scope: ArtifactObjectScope): Promise<void> {
     try {
-      await this.store.deleteStaging(artifactId);
+      await this.store.deleteStaging(artifactId, scope);
     } catch {
       this.logger.warn(ARTIFACT_STAGING_CLEANUP_FAILED);
     }

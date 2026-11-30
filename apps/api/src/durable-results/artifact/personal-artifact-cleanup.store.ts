@@ -5,12 +5,11 @@ import {
   ListObjectVersionsCommand,
 } from '@aws-sdk/client-s3';
 import { types } from 'node:util';
-import {
-  contentAddressedObjectKey,
-  legacyPersonalDataObjectKey,
-} from './artifact-key';
+import { contentAddressedObjectKey } from './artifact-key';
+import { personalCleanupObjectKey, workspaceCleanupPrivacy } from './artifact-cleanup-key';
 import { isCanonicalArtifactObjectVersionId } from './generic-operation-artifact.object-contract';
 import {
+  type ArtifactPrivacyClass,
   isCanonicalArtifactSha256,
   isCanonicalArtifactUuid,
 } from './artifact.types';
@@ -135,8 +134,8 @@ function parseInput(value: unknown): Readonly<{
     if (
       !isCanonicalArtifactUuid(workspaceId) ||
       !isCanonicalArtifactSha256(sha256) ||
-      !(isCanonicalArtifactObjectVersionId(versionId) || (versionId === null && objectScope === 'workspace')) ||
-      (objectScope !== 'workspace' && objectScope !== 'legacy_global')
+      !(isCanonicalArtifactObjectVersionId(versionId) || (versionId === null && objectScope !== 'legacy_global')) ||
+      (objectScope !== 'workspace' && objectScope !== 'legacy_global' && objectScope !== 'legacy_workspace')
     ) {
       throw unavailable();
     }
@@ -216,38 +215,53 @@ export class S3PersonalArtifactCleanupAdapter
     objectScope: PersonalArtifactObjectScope;
   }>): Promise<'DELETED' | 'ABSENT'> {
     const exact = parseInput(input);
-    const key =
-      exact.objectScope === 'workspace'
-        ? contentAddressedObjectKey(exact.sha256, 'PERSONAL_DATA', {
-            scopeKind: 'workspace',
-            workspaceId: exact.workspaceId,
-          })
-        : legacyPersonalDataObjectKey(exact.sha256);
+    const key = personalCleanupObjectKey(exact.workspaceId, exact.sha256, exact.objectScope);
+    return this.eraseKey(key, 'PERSONAL_DATA', exact.versionId);
+  }
+
+  async eraseWorkspaceObject(input: Readonly<{
+    workspaceId: string;
+    objectKey: string;
+    sha256: string;
+    versionId: string;
+  }>): Promise<'DELETED' | 'ABSENT'> {
+    const privacy = workspaceCleanupPrivacy(input.workspaceId, input.sha256, input.objectKey);
+    if (!privacy || !isCanonicalArtifactObjectVersionId(input.versionId)) throw unavailable();
+    return this.eraseKey(input.objectKey, privacy);
+  }
+
+  private async eraseKey(
+    key: string,
+    privacy: ArtifactPrivacyClass,
+    commandedVersionId?: string | null,
+  ): Promise<'DELETED' | 'ABSENT'> {
     const deadline = this.now() + ERASE_TIME_BUDGET_MS;
     const send = (command: object): Promise<unknown> => {
       if (!(this.now() < deadline)) return Promise.reject(unavailable());
       return this.client.send(command);
     };
     let commandedFound = false;
+    let anyDeleted = false;
     for (let pass = 0; ; pass += 1) {
       const listing = await this.listKey(send, key);
       if (listing.versions.length === 0 && listing.deleteMarkers.length === 0) {
-        return commandedFound ? 'DELETED' : 'ABSENT';
+        const deleted = commandedVersionId === undefined ? anyDeleted : commandedFound;
+        return deleted ? 'DELETED' : 'ABSENT';
       }
       if (pass === ERASE_PASSES) throw unavailable();
-      if (listing.versions.some((entry) => entry.versionId === exact.versionId)) {
+      if (listing.versions.some((entry) => entry.versionId === commandedVersionId)) {
         commandedFound = true;
       }
       const present: KeyEntry[] = [];
       for (const version of listing.versions) {
-        if (await this.hasPersonalTag(send, key, version.versionId)) present.push(version);
+        if (await this.hasPrivacyTag(send, key, version.versionId, privacy)) present.push(version);
       }
       for (const entry of [
         ...present.filter((version) => !version.isLatest),
         ...present.filter((version) => version.isLatest),
         ...listing.deleteMarkers,
       ]) {
-        await this.deleteVersion(send, key, entry.versionId);
+        if (await this.deleteVersion(send, key, entry.versionId)) anyDeleted = true;
       }
     }
   }
@@ -311,10 +325,11 @@ export class S3PersonalArtifactCleanupAdapter
   }
 
   /** True for a PERSONAL_DATA version, false for one already gone; anything else fails closed. */
-  private async hasPersonalTag(
+  private async hasPrivacyTag(
     send: BudgetedSend,
     key: string,
     versionId: string,
+    privacy: ArtifactPrivacyClass,
   ): Promise<boolean> {
     let tagging: Record<string, unknown> | null;
     try {
@@ -337,7 +352,7 @@ export class S3PersonalArtifactCleanupAdapter
       !Array.isArray(tagSet) ||
       tagSet.length !== 1 ||
       asRecord(tagSet[0])?.Key !== 'artifact-privacy' ||
-      asRecord(tagSet[0])?.Value !== 'PERSONAL_DATA'
+      asRecord(tagSet[0])?.Value !== privacy
     ) {
       throw unavailable();
     }
@@ -355,7 +370,7 @@ export class S3PersonalArtifactCleanupAdapter
     send: BudgetedSend,
     key: string,
     versionId: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     let deleted: Record<string, unknown> | null;
     try {
       deleted = asRecord(
@@ -368,15 +383,16 @@ export class S3PersonalArtifactCleanupAdapter
         ),
       );
     } catch (error) {
-      if (await this.isConfirmedAbsent(send, error)) return;
+      if (await this.isConfirmedAbsent(send, error)) return false;
       throw unavailable();
     }
     if (!deleted) throw unavailable();
     if (deleted.VersionId === undefined) {
-      if (await this.isConfirmedGoneVersion(send, key, versionId)) return;
+      if (await this.isConfirmedGoneVersion(send, key, versionId)) return false;
       throw unavailable();
     }
     if (deleted.VersionId !== versionId) throw unavailable();
+    return true;
   }
 
   /** True only when reading the exact version reports it absent; a delete marker or anything else is false. */

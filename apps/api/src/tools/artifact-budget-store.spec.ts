@@ -32,6 +32,7 @@ const ARTIFACT_MANIFEST: GenericOperationArtifactManifest = Object.freeze({
   objectKey: contentAddressedObjectKey(
     ARTIFACT_REFERENCE.sha256,
     "CONFIDENTIAL_TENANT",
+    { scopeKind: "workspace", workspaceId: TEST_WORKSPACE_ID },
   ),
   sha256: ARTIFACT_REFERENCE.sha256,
   sizeBytes: ARTIFACT_REFERENCE.sizeBytes,
@@ -393,6 +394,25 @@ describe("PostgresBudgetStore artifact recovery", () => {
         ARTIFACT_RECEIPT_FACTS,
         ARTIFACT_DOMAIN_ACK,
       ),
+    ).rejects.toMatchObject({ code: "GENERIC_OPERATION_ARTIFACT_INVALID" });
+    expect(queries).toHaveLength(0);
+
+    await expect(
+      store.settleArtifactManifest(
+        {
+          workspaceId: TEST_WORKSPACE_ID,
+          accountKey: "artifact-account",
+          operationId: ARTIFACT_REFERENCE.operationId,
+          estimatedMicrousd: 170_000n,
+          replay: false,
+        },
+        130_000n,
+        ARTIFACT_SNAPSHOT,
+        ARTIFACT_RECEIPT_FACTS,
+        ARTIFACT_DOMAIN_ACK,
+        undefined,
+        "version-1",
+      ),
     ).resolves.toMatchObject({
       chargedMicrousd: 170_000n,
       observedMicrousd: 130_000n,
@@ -405,7 +425,7 @@ describe("PostgresBudgetStore artifact recovery", () => {
       },
     });
     expect(queries[0]?.strings?.join("")).toContain(
-      "settle_tool_budget_artifact_manifest_with_receipt_v2",
+      "settle_tool_budget_artifact_manifest_with_receipt_v4",
     );
     expect(queries[0]?.values).toEqual([
       TEST_WORKSPACE_ID,
@@ -422,6 +442,7 @@ describe("PostgresBudgetStore artifact recovery", () => {
       ARTIFACT_RECEIPT_FACTS.costBasis,
       null,
       null,
+      "version-1",
     ]);
     expect(queries[1]?.strings?.join("")).toContain(
       "lock_execution_domain_ack_authority_first_v1",
@@ -462,6 +483,8 @@ describe("PostgresBudgetStore artifact recovery", () => {
       ARTIFACT_SNAPSHOT,
       ARTIFACT_RECEIPT_FACTS,
       ARTIFACT_DOMAIN_ACK,
+      undefined,
+      "version-1",
     )).rejects.toThrow("DURABLE_EXECUTION_RECEIPT_LEDGER_MISMATCH");
 
     await expect(new PostgresBudgetStore(fakePrisma([[
@@ -478,6 +501,8 @@ describe("PostgresBudgetStore artifact recovery", () => {
       ARTIFACT_SNAPSHOT,
       ARTIFACT_RECEIPT_FACTS,
       ARTIFACT_DOMAIN_ACK,
+      undefined,
+      "version-1",
     )).rejects.toThrow("DURABLE_EXECUTION_RECEIPT_LEDGER_MISMATCH");
   });
 
@@ -515,6 +540,8 @@ describe("PostgresBudgetStore artifact recovery", () => {
       ARTIFACT_SNAPSHOT,
       ARTIFACT_RECEIPT_FACTS,
       ARTIFACT_DOMAIN_ACK,
+      undefined,
+      "version-1",
     );
 
     await expect(settle({
@@ -554,6 +581,8 @@ describe("PostgresBudgetStore artifact recovery", () => {
         },
         ARTIFACT_RECEIPT_FACTS,
         ARTIFACT_DOMAIN_ACK,
+        undefined,
+        "version-1",
       ),
     ).rejects.toMatchObject({
       code: "GENERIC_OPERATION_ARTIFACT_INVALID",
@@ -589,6 +618,8 @@ describe("PostgresBudgetStore artifact recovery", () => {
       store.settleArtifactManifest(
         reservation, 130_000n, ARTIFACT_SNAPSHOT, ARTIFACT_RECEIPT_FACTS,
         ARTIFACT_DOMAIN_ACK,
+        undefined,
+        "version-1",
       ),
     ).rejects.toMatchObject({
       code: "GENERIC_OPERATION_ARTIFACT_INVALID",
@@ -640,6 +671,8 @@ describe("PostgresBudgetStore artifact recovery", () => {
       ARTIFACT_SNAPSHOT,
       ARTIFACT_RECEIPT_FACTS,
       ARTIFACT_DOMAIN_ACK,
+      undefined,
+      "version-1",
     )).rejects.toMatchObject({ code: "BUDGET_STORE_UNAVAILABLE" });
     expect(metaGetterCalls).toBe(0);
   });
@@ -676,6 +709,8 @@ describe("PostgresBudgetStore artifact recovery", () => {
       ARTIFACT_SNAPSHOT,
       ARTIFACT_RECEIPT_FACTS,
       ARTIFACT_DOMAIN_ACK,
+      undefined,
+      "version-1",
     );
     await expect(result).rejects.toMatchObject({
       code: "BUDGET_STORE_UNAVAILABLE",
@@ -707,6 +742,8 @@ describe("PostgresBudgetStore artifact recovery", () => {
       store.settleArtifactManifest(
         reservation, 130_000n, ARTIFACT_SNAPSHOT, ARTIFACT_RECEIPT_FACTS,
         ARTIFACT_DOMAIN_ACK,
+        undefined,
+        "version-1",
       ),
       store.loadResultUnknownArtifact(
         reservation,

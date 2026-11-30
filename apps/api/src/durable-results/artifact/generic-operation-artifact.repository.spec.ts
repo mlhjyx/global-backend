@@ -1,9 +1,9 @@
+import { legacyPersonalDataObjectKey } from './artifact-cleanup-key';
 import { Prisma, type PrismaClient } from "@prisma/client";
 import { describe, expect, it, vi } from "vitest";
 import type { PrismaService } from "../../prisma/prisma.service";
 import {
   contentAddressedObjectKey,
-  legacyPersonalDataObjectKey,
 } from "./artifact-key";
 import {
   GENERIC_OPERATION_ARTIFACT_MANIFEST_SCHEMA,
@@ -44,7 +44,7 @@ function manifest(
     authorityId: AUTHORITY_ID,
     operationId: OPERATION_ID,
     resultSchema: "http-get/v1",
-    objectKey: contentAddressedObjectKey(SHA256, 'CONFIDENTIAL_TENANT'),
+    objectKey: contentAddressedObjectKey(SHA256, 'CONFIDENTIAL_TENANT', { scopeKind: 'workspace', workspaceId: WORKSPACE_ID }),
     sha256: SHA256,
     sizeBytes: "1048576",
     mediaType: "text/html",
@@ -170,7 +170,7 @@ describe("GenericOperationArtifactRepository", () => {
       AUTHORITY_ID,
       OPERATION_ID,
       "http-get/v1",
-      contentAddressedObjectKey(SHA256, 'CONFIDENTIAL_TENANT'),
+      contentAddressedObjectKey(SHA256, 'CONFIDENTIAL_TENANT', { scopeKind: 'workspace', workspaceId: WORKSPACE_ID }),
       SHA256,
       1048576n,
       "text/html",
@@ -286,7 +286,8 @@ describe("GenericOperationArtifactRepository", () => {
     const workspace = workspaceDatabase(async () => {
       throw new Error("workspace database must not be used");
     });
-    const value = manifest({ scopeKind: "platform", workspaceId: null });
+    const value = manifest({ scopeKind: "platform", workspaceId: null, privacyClass: "PUBLIC_ORGANIZATION",
+      objectKey: contentAddressedObjectKey(SHA256, 'PUBLIC_ORGANIZATION', { scopeKind: 'platform', workspaceId: null }) });
     const platform = platformDatabase(async (query) => {
       if (query.strings.join("").includes("session_user")) {
         return [
@@ -347,7 +348,8 @@ describe("GenericOperationArtifactRepository", () => {
 
     await expect(
       repository.appendManifest(
-        manifest({ scopeKind: "platform", workspaceId: null }),
+        manifest({ scopeKind: "platform", workspaceId: null, privacyClass: "PUBLIC_ORGANIZATION",
+      objectKey: contentAddressedObjectKey(SHA256, 'PUBLIC_ORGANIZATION', { scopeKind: 'platform', workspaceId: null }) }),
         EXPECTED_FACTS,
       ),
     ).rejects.toSatisfy(expectStableInvalid);
@@ -439,7 +441,7 @@ describe("GenericOperationArtifactRepository", () => {
     ).rejects.toSatisfy(expectStableInvalid);
   });
 
-  it("enforces ws/{workspaceId}/... on new PERSONAL_DATA manifests while reading legacy DB rows", () => {
+  it("enforces ws/{workspaceId}/... on new PERSONAL_DATA manifests and rejects legacy manifests", () => {
     const personalWsManifest = manifest({
       privacyClass: "PERSONAL_DATA",
       objectKey: contentAddressedObjectKey(SHA256, "PERSONAL_DATA", {
@@ -458,12 +460,6 @@ describe("GenericOperationArtifactRepository", () => {
     expect(() =>
       parseGenericOperationArtifactManifest(legacyManifest),
     ).toThrow("GENERIC_OPERATION_ARTIFACT_INVALID");
-    expect(
-      parseGenericOperationArtifactManifest(legacyManifest, {
-        allowLegacyPersonalData: true,
-      }),
-    ).toEqual(legacyManifest);
-
     const otherWorkspaceManifest = manifest({
       privacyClass: "PERSONAL_DATA",
       objectKey: contentAddressedObjectKey(SHA256, "PERSONAL_DATA", {
@@ -472,9 +468,7 @@ describe("GenericOperationArtifactRepository", () => {
       }),
     });
     expect(() =>
-      parseGenericOperationArtifactManifest(otherWorkspaceManifest, {
-        allowLegacyPersonalData: true,
-      }),
+      parseGenericOperationArtifactManifest(otherWorkspaceManifest),
     ).toThrow("GENERIC_OPERATION_ARTIFACT_INVALID");
   });
 });

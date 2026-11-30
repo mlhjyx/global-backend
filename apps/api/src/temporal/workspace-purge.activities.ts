@@ -23,7 +23,7 @@ import {
 export interface WorkspacePurgeActivityDeps {
   prisma: PrismaService;
   siteBuilderStorage?: Pick<StorageService, 'deletePrefix'>;
-  personalArtifactCleanupPort: Pick<S3PersonalArtifactCleanupAdapter, 'eraseFinalObject'>;
+  personalArtifactCleanupPort: Pick<S3PersonalArtifactCleanupAdapter, 'eraseWorkspaceObject'>;
   sellerDocumentsStorage?: Pick<SellerDocumentsStorage, 'deletePrefix'> & {
     readonly bucket?: string;
   };
@@ -356,12 +356,13 @@ export function createWorkspacePurgeActivities(deps: WorkspacePurgeActivityDeps)
       for (const target of input.personalObjects) {
         if (seenKeys.has(target.objectKey)) continue;
         seenKeys.add(target.objectKey);
-        const status = await deps.personalArtifactCleanupPort.eraseFinalObject({
+        const status = await deps.personalArtifactCleanupPort.eraseWorkspaceObject({
           workspaceId: input.workspaceId,
           sha256: target.sha256,
           versionId: target.versionId,
-          objectScope: target.objectScope,
+          objectKey: target.objectKey,
         });
+        // A key counts once when this sweep removed any of its versions or markers.
         if (status === 'DELETED') operationArtifactsDeleted += 1;
       }
 

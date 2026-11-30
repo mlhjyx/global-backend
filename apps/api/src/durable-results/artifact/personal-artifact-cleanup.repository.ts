@@ -1,16 +1,12 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
 import type { PrismaService } from '../../prisma/prisma.service';
-import {
-  contentAddressedObjectKey,
-  legacyPersonalDataObjectKey,
-} from './artifact-key';
+import { personalCleanupObjectKey } from './artifact-cleanup-key';
 import {
   PERSONAL_ARTIFACT_CLEANUP_COMMAND_SCHEMA,
   type PersonalArtifactCleanupClaim,
   type PersonalArtifactCleanupCommand,
   type PersonalArtifactCleanupCommandRepository,
   type PersonalArtifactCleanupFailure,
-  type PersonalArtifactObjectScope,
 } from './personal-artifact-cleanup.contract';
 
 type CleanupRow = Readonly<{
@@ -84,23 +80,13 @@ function commandFromRow(row: CleanupRow): PersonalArtifactCleanupCommand {
     return invalid();
   }
   const workspaceId = uuid(row.workspace_id);
-  const canonicalWorkspaceKey = contentAddressedObjectKey(
-    row.sha256,
-    'PERSONAL_DATA',
-    {
-      scopeKind: 'workspace',
-      workspaceId,
-    },
+  const sha256 = row.sha256;
+  const layouts = ['workspace', 'legacy_workspace', 'legacy_global'] as const;
+  const objectScope = layouts.find((layout) =>
+    row.object_key === personalCleanupObjectKey(workspaceId, sha256, layout),
   );
-  let objectScope: PersonalArtifactObjectScope;
-  if (row.object_key === canonicalWorkspaceKey) {
-    objectScope = 'workspace';
-  } else if (row.object_key === legacyPersonalDataObjectKey(row.sha256)) {
-    objectScope = 'legacy_global';
-  } else {
-    return invalid();
-  }
-  const promotion = objectScope === 'workspace' && row.artifact_id === null
+  if (!objectScope) return invalid();
+  const promotion = objectScope !== 'legacy_global' && row.artifact_id === null
     && typeof row.promotion_operation_id === 'string';
   if (promotion) uuid(row.promotion_operation_id);
   const artifactId = promotion ? null : uuid(row.artifact_id);

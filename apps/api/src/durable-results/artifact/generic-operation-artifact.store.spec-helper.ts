@@ -21,6 +21,7 @@ import {
   type ArtifactS3Client,
   type StagedArtifact,
 } from './generic-operation-artifact.store';
+export const WORKSPACE_SCOPE = Object.freeze({ scopeKind: 'workspace' as const, workspaceId: 'e03abddd-1307-47cb-a731-7e7a786615a0' });
 export const ARTIFACT_ID = '42c863b9-7c7e-4d28-8678-60ef9a20219b';
 export const BUCKET = 'generic-artifacts-test';
 export const RESULT_SCHEMA = 'http-get/v1';
@@ -386,7 +387,7 @@ export class MemoryS3Client implements ArtifactS3Client {
             NoncurrentVersionExpiration: { NoncurrentDays: 1 },
             ID: 'generic-operation-artifact-staging-ttl',
             Status: 'Enabled',
-            Filter: { Prefix: 'generic-operation-results/v1/staging/' },
+            Filter: { Tag: { Key: 'artifact-stage', Value: 'staging' } },
           },
           {
             Expiration: { Days: 30, ExpiredObjectAllVersions: true },
@@ -422,16 +423,30 @@ export class MemoryS3Client implements ArtifactS3Client {
             },
           },
           {
-            Expiration: { ExpiredObjectDeleteMarker: true },
-            ID: 'generic-operation-artifact-staging-delete-markers',
+            Expiration: { Days: 30, ExpiredObjectAllVersions: true },
+            NoncurrentVersionExpiration: { NoncurrentDays: 30 },
+            ID: 'generic-operation-artifact-workspace-staging-fallback',
             Status: 'Enabled',
-            Filter: { Prefix: 'generic-operation-results/v1/staging/' },
+            Filter: { Prefix: 'ws/' },
+          },
+          {
+            Expiration: { Days: 1, ExpiredObjectAllVersions: true },
+            NoncurrentVersionExpiration: { NoncurrentDays: 1 },
+            ID: 'generic-operation-artifact-platform-staging-fallback',
+            Status: 'Enabled',
+            Filter: { Prefix: 'platform/generic-operation-results/v2/staging/' },
           },
           {
             Expiration: { ExpiredObjectDeleteMarker: true },
-            ID: 'generic-operation-artifact-final-delete-markers',
+            ID: 'generic-operation-artifact-workspace-delete-markers',
             Status: 'Enabled',
-            Filter: { Prefix: 'generic-operation-results/v1/final/' },
+            Filter: { Prefix: 'ws/' },
+          },
+          {
+            Expiration: { ExpiredObjectDeleteMarker: true },
+            ID: 'generic-operation-artifact-platform-delete-markers',
+            Status: 'Enabled',
+            Filter: { Prefix: 'platform/generic-operation-results/v2/' },
           },
           {
             Expiration: { ExpiredObjectDeleteMarker: true },
@@ -492,6 +507,7 @@ export async function stage(
   signal?: AbortSignal,
 ): Promise<StagedArtifact> {
   return target.stage({
+    scope: WORKSPACE_SCOPE,
     artifactId: ARTIFACT_ID,
     source: source(chunks),
     maxBytes,

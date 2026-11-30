@@ -1,3 +1,4 @@
+import { legacyPersonalDataObjectKey } from './artifact-cleanup-key';
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import type { BudgetReservation, BudgetStore } from '../../tools/budget-store';
@@ -11,7 +12,7 @@ import {
 import type { GenericOperationArtifactRepository } from './generic-operation-artifact.repository';
 import {
   contentAddressedObjectKey,
-  legacyPersonalDataObjectKey,
+  stagingObjectKey,
 } from './artifact-key';
 import {
   ArtifactStorageError,
@@ -32,11 +33,12 @@ const CREATED_AT = '2026-08-21T12:00:00.000Z';
 const EXPIRES_AT = '2026-08-22T12:00:00.000Z';
 const BODY = new TextEncoder().encode('verified artifact bytes');
 const SHA256 = createHash('sha256').update(BODY).digest('hex');
-const OBJECT_KEY = contentAddressedObjectKey(SHA256, 'CONFIDENTIAL_TENANT');
+const OBJECT_KEY = contentAddressedObjectKey(SHA256, 'CONFIDENTIAL_TENANT', { scopeKind: 'workspace', workspaceId: WORKSPACE_ID });
 
 const reservation: BudgetReservation = Object.freeze({
   workspaceId: WORKSPACE_ID,
   accountKey: 'artifact-account',
+  authorityId: AUTHORITY_ID,
   operationId: OPERATION_ID,
   estimatedMicrousd: 170_000n,
   replay: false,
@@ -48,7 +50,7 @@ const recoveryReservation: BudgetReservation = Object.freeze({
 
 const staged: StagedArtifact = Object.freeze({
   artifactId: ARTIFACT_ID,
-  stagingKey: `generic-operation-results/v1/staging/${ARTIFACT_ID}`,
+  stagingKey: `ws/${WORKSPACE_ID}/generic-operation-results/v2/staging/${ARTIFACT_ID}`,
   sha256: SHA256,
   sizeBytes: String(BODY.byteLength),
   mediaType: 'text/plain',
@@ -514,46 +516,61 @@ describe('GenericOperationArtifactService', () => {
     expect(deps.budgetStore.settleArtifactManifest).not.toHaveBeenCalled();
   });
 
-  it('derives platform scope without accepting a workspace id', async () => {
-    const deps = dependencies();
-    const platformReservation = Object.freeze({
-      ...reservation,
-      workspaceId: 'platform',
+  it('persists, recovers, and reads a public organization artifact under platform authority', async () => {
+    const scope = { scopeKind: 'platform', workspaceId: null } as const;
+    const privacyClass = 'PUBLIC_ORGANIZATION' as const;
+    const objectKey = contentAddressedObjectKey(SHA256, privacyClass, scope);
+    const platformSnapshot = { ...snapshot, manifest: { ...manifest, ...scope, privacyClass, objectKey } };
+    const platformStored = { ...stored, privacyClass, objectKey };
+    const deps = dependencies({
+      stage: async () => ({ ...staged, scope, privacyClass, stagingKey: stagingObjectKey(ARTIFACT_ID, scope) }),
+      promote: async () => platformStored,
+      inspect: async () => platformStored,
+      findExact: async () => platformSnapshot,
+      loadResultUnknownArtifact: async () => platformSnapshot,
     });
-
-    await expect(deps.service.persist({
-      ...persistInput(),
-      reservation: platformReservation,
-    })).resolves.toMatchObject({
-      reference: { artifactId: ARTIFACT_ID },
-      durableReceipt: { ...ARTIFACT_RECEIPT, scopeKey: 'platform' },
+    const platformReservation = { ...reservation, workspaceId: 'platform' };
+    const persisted = await deps.service.persist({
+      ...persistInput(), reservation: platformReservation, privacyClass,
     });
+    expect(persisted.durableReceipt.scopeKey).toBe('platform');
     expect(deps.budgetStore.settleArtifactManifest).toHaveBeenCalledWith(
-      platformReservation,
-      130_000n,
-      expect.objectContaining({
-        manifest: expect.objectContaining({
-          scopeKind: 'platform',
-          workspaceId: null,
-          authorityId: AUTHORITY_ID,
-        }),
-        expectedFacts,
-      }),
-      {
-        usage: {
-          currency: 'USD', unit: 'microusd', callCount: 1,
-          upperBoundMicrousd: '170000',
-        },
-        costBasis: 'estimated_upper_bound',
-      },
-      {
-        producerId: 'http.get',
-        domainAckKey: ARTIFACT_ID,
-        domainRevision: SHA256,
-      },
-      undefined,
-      'version-1',
+      platformReservation, 130_000n, platformSnapshot, expect.anything(), expect.anything(),
+      undefined, platformStored.versionId,
     );
+    await expect(deps.service.recoverUnknown({
+      reservation: { ...recoveryReservation, workspaceId: 'platform' },
+      authorityId: AUTHORITY_ID,
+      observedMicrousd: 130_000n,
+    })).resolves.toEqual(persisted);
+    const verified = await deps.service.readVerified({
+      ...scope, authorityId: AUTHORITY_ID, reference: persisted.reference,
+    });
+    const chunks: Uint8Array[] = [];
+    for await (const chunk of verified.body) chunks.push(chunk);
+    expect(Buffer.concat(chunks)).toEqual(Buffer.from(BODY));
+    expect(deps.store.read).toHaveBeenLastCalledWith(SHA256, privacyClass, undefined, { scope, objectKey });
+  });
+
+  it.each(['CONFIDENTIAL_TENANT', 'PERSONAL_DATA'] as const)(
+    'rejects platform %s before staging',
+    async (privacyClass) => {
+      const deps = dependencies();
+      await expect(deps.service.persist({
+        ...persistInput(), privacyClass,
+        reservation: { ...reservation, workspaceId: 'platform' },
+      })).rejects.toEqual(new GenericOperationArtifactError('GENERIC_OPERATION_ARTIFACT_INVALID'));
+      expect(deps.store.stage).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects an authority differing from the reservation before staging', async () => {
+    const deps = dependencies();
+    await expect(deps.service.persist({
+      ...persistInput(), authorityId: ARTIFACT_ID,
+    })).rejects.toEqual(new GenericOperationArtifactError('GENERIC_OPERATION_ARTIFACT_INVALID'));
+    expect(deps.store.stage).not.toHaveBeenCalled();
+    expect(deps.budgetStore.markResultUnknown).not.toHaveBeenCalled();
   });
 
   it('recovers only the database-bound immutable object and atomically appends and settles it', async () => {
@@ -883,74 +900,23 @@ describe('GenericOperationArtifactService', () => {
     expect(deps.budgetStore.settleArtifactManifest).not.toHaveBeenCalled();
   });
 
-  it('reads legacy un-prefixed PERSONAL_DATA DB manifests via their persisted objectKey while passing workspace scope', async () => {
-    const legacyKey = legacyPersonalDataObjectKey(SHA256);
+  it('retires legacy storage keys before accessing S3', async () => {
     const deps = dependencies();
-    const legacyManifest = {
-      schemaVersion: GENERIC_OPERATION_ARTIFACT_MANIFEST_SCHEMA,
-      artifactId: ARTIFACT_ID,
-      scopeKind: 'workspace' as const,
-      workspaceId: WORKSPACE_ID,
-      authorityId: AUTHORITY_ID,
-      operationId: OPERATION_ID,
-      resultSchema: 'http-get/v1',
-      objectKey: legacyKey,
-      sha256: SHA256,
-      sizeBytes: String(BODY.byteLength),
-      mediaType: 'text/plain',
-      privacyClass: 'PERSONAL_DATA' as const,
-      sourceDigest: null,
-      createdAt: CREATED_AT,
-      expiresAt: EXPIRES_AT,
-    };
-    const legacyStored: StoredArtifact = {
-      objectKey: legacyKey,
-      versionId: 'legacy-version-1',
-      sha256: SHA256,
-      sizeBytes: String(BODY.byteLength),
-      mediaType: 'text/plain',
-      resultSchema: 'http-get/v1',
-      privacyClass: 'PERSONAL_DATA',
-    };
     vi.mocked(deps.repository.findExact).mockResolvedValueOnce({
-      manifest: legacyManifest,
-      expectedFacts: { status: 200, ok: true, sanitizedUrl: 'https://example.com', blocked: null },
-    } as never);
-    vi.mocked(deps.store.inspect).mockResolvedValueOnce(legacyStored);
-
-    const verified = await deps.service.readVerified({
+      ...snapshot,
+      manifest: { ...manifest, privacyClass: 'PERSONAL_DATA', objectKey: legacyPersonalDataObjectKey(SHA256) },
+    });
+    await expect(deps.service.readVerified({
       scopeKind: 'workspace',
       workspaceId: WORKSPACE_ID,
       authorityId: AUTHORITY_ID,
       reference: {
-        schemaVersion: 'generic-operation-artifact-ref/v1',
-        artifactId: ARTIFACT_ID,
-        operationId: OPERATION_ID,
-        resultSchema: 'http-get/v1',
-        sha256: SHA256,
-        sizeBytes: String(BODY.byteLength),
-        mediaType: 'text/plain',
-        expiresAt: EXPIRES_AT,
+        schemaVersion: 'generic-operation-artifact-ref/v1', artifactId: ARTIFACT_ID,
+        operationId: OPERATION_ID, resultSchema: 'http-get/v1', sha256: SHA256,
+        sizeBytes: String(BODY.byteLength), mediaType: 'text/plain', expiresAt: EXPIRES_AT,
       },
-    });
-    expect(verified.manifest.objectKey).toBe(legacyKey);
-    expect(deps.store.inspect).toHaveBeenCalledWith(
-      SHA256,
-      'PERSONAL_DATA',
-      undefined,
-      {
-        scope: { scopeKind: 'workspace', workspaceId: WORKSPACE_ID },
-        objectKey: legacyKey,
-      },
-    );
-    expect(deps.store.read).toHaveBeenCalledWith(
-      SHA256,
-      'PERSONAL_DATA',
-      undefined,
-      {
-        scope: { scopeKind: 'workspace', workspaceId: WORKSPACE_ID },
-        objectKey: legacyKey,
-      },
-    );
+    })).rejects.toEqual(new GenericOperationArtifactError('GENERIC_OPERATION_ARTIFACT_INVALID'));
+    expect(deps.store.inspect).not.toHaveBeenCalled();
+    expect(deps.store.read).not.toHaveBeenCalled();
   });
 });

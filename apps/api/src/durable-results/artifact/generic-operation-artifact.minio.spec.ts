@@ -1,5 +1,6 @@
 import {
   AbortMultipartUploadCommand,
+  CompleteMultipartUploadCommand,
   CreateMultipartUploadCommand,
   DeleteObjectCommand,
   DeleteObjectTaggingCommand,
@@ -17,6 +18,7 @@ import {
   PutObjectTaggingCommand,
   PutBucketLifecycleConfigurationCommand,
   S3Client,
+  UploadPartCommand,
 } from '@aws-sdk/client-s3';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
@@ -26,11 +28,13 @@ import {
   ArtifactStorageError,
   S3GenericOperationArtifactStore,
 } from './generic-operation-artifact.store';
-import { contentAddressedObjectKey } from './artifact-key';
+import { contentAddressedObjectKey, stagingObjectKey } from './artifact-key';
+import { genericArtifactStorageConfig } from './generic-operation-artifact.storage-config';
 import { objectMetadata } from './generic-operation-artifact.object-contract';
 import { checkGenericArtifactStorageReadiness } from '../../runtime/managed-dependency-readiness';
 
 const enabled = process.env.GENERIC_OPERATION_ARTIFACT_MINIO_TEST === '1';
+const WORKSPACE_SCOPE = { scopeKind: 'workspace', workspaceId: '22222222-2222-4222-8222-222222222222' } as const;
 const MAX_ARTIFACT_BYTES = 33_554_432;
 const CHUNK_BYTES = 64 * 1024;
 const execFileAsync = promisify(execFile);
@@ -66,10 +70,8 @@ function client(accessKeyId: string, secretAccessKey: string): S3Client {
 }
 
 function runtimeClient(): S3Client {
-  return client(
-    required('GENERIC_OPERATION_ARTIFACT_MINIO_ACCESS_KEY'),
-    required('GENERIC_OPERATION_ARTIFACT_MINIO_SECRET_KEY'),
-  );
+  const config = genericArtifactStorageConfig(managedReadinessEnv());
+  return client(config.accessKeyId, config.secretAccessKey);
 }
 
 function rootClient(): S3Client {
@@ -183,8 +185,9 @@ async function readFromFreshServiceProcess(
   const program = `
     import { S3Client } from '@aws-sdk/client-s3';
     import { S3GenericOperationArtifactStore } from './src/durable-results/artifact/generic-operation-artifact.store.ts';
+    import { contentAddressedObjectKey } from './src/durable-results/artifact/artifact-key.ts';
     const [sha256, workspaceId] = process.argv.slice(1);
-    const client = new S3Client({
+    const clientConfig = {
       endpoint: process.env.GENERIC_OPERATION_ARTIFACT_MINIO_ENDPOINT,
       region: 'us-east-1', forcePathStyle: true, maxAttempts: 1,
       requestChecksumCalculation: 'WHEN_REQUIRED',
@@ -192,13 +195,16 @@ async function readFromFreshServiceProcess(
         accessKeyId: process.env.GENERIC_OPERATION_ARTIFACT_MINIO_ACCESS_KEY,
         secretAccessKey: process.env.GENERIC_OPERATION_ARTIFACT_MINIO_SECRET_KEY,
       },
-    });
+    };
+    const client = new S3Client(clientConfig);
     const store = new S3GenericOperationArtifactStore({
       bucket: process.env.GENERIC_OPERATION_ARTIFACT_MINIO_BUCKET,
       client,
     });
+    const scope = { scopeKind: 'workspace', workspaceId: workspaceId };
+    const objectKey = contentAddressedObjectKey(sha256, 'PERSONAL_DATA', scope);
     const body = await store.read(sha256, 'PERSONAL_DATA', undefined, {
-      scope: { scopeKind: 'workspace', workspaceId },
+      scope, objectKey,
     });
     let size = 0;
     for await (const chunk of body) size += chunk.byteLength;
@@ -220,9 +226,10 @@ async function materializeHttpFromFreshServiceProcess(
   const program = `
     import { S3Client } from '@aws-sdk/client-s3';
     import { S3GenericOperationArtifactStore } from './src/durable-results/artifact/generic-operation-artifact.store.ts';
+    import { contentAddressedObjectKey } from './src/durable-results/artifact/artifact-key.ts';
     import { httpGetMaterializer } from './src/durable-results/artifact/materializers/http-get.materializer.ts';
     const [sha256, sizeBytes] = process.argv.slice(1);
-    const client = new S3Client({
+    const clientConfig = {
       endpoint: process.env.GENERIC_OPERATION_ARTIFACT_MINIO_ENDPOINT,
       region: 'us-east-1', forcePathStyle: true, maxAttempts: 1,
       requestChecksumCalculation: 'WHEN_REQUIRED',
@@ -230,13 +237,16 @@ async function materializeHttpFromFreshServiceProcess(
         accessKeyId: process.env.GENERIC_OPERATION_ARTIFACT_MINIO_ACCESS_KEY,
         secretAccessKey: process.env.GENERIC_OPERATION_ARTIFACT_MINIO_SECRET_KEY,
       },
-    });
+    };
+    const client = new S3Client(clientConfig);
     const store = new S3GenericOperationArtifactStore({
       bucket: process.env.GENERIC_OPERATION_ARTIFACT_MINIO_BUCKET,
       client,
     });
+    const scope = { scopeKind: 'workspace', workspaceId: '22222222-2222-4222-8222-222222222222' };
+    const objectKey = contentAddressedObjectKey(sha256, 'PUBLIC_ORGANIZATION', scope);
     const output = await httpGetMaterializer.materialize(
-      await store.read(sha256, 'PUBLIC_ORGANIZATION'),
+      await store.read(sha256, 'PUBLIC_ORGANIZATION', undefined, { scope, objectKey }),
       {
         schemaVersion: 'generic-operation-artifact/v1',
         artifactId: '11111111-1111-4111-8111-111111111111',
@@ -244,7 +254,7 @@ async function materializeHttpFromFreshServiceProcess(
         authorityId: '33333333-3333-4333-8333-333333333333',
         operationId: '44444444-4444-4444-8444-444444444444',
         resultSchema: 'http-get/v1',
-        objectKey: 'generic-operation-results/v1/final/public-organization/sha256/' + sha256.slice(0, 2) + '/' + sha256,
+        objectKey,
         sha256, sizeBytes, mediaType: 'text/plain',
         privacyClass: 'PUBLIC_ORGANIZATION', sourceDigest: null,
         createdAt: '2026-08-22T00:00:00.000Z', expiresAt: '2099-08-22T00:00:00.000Z',
@@ -273,6 +283,78 @@ async function materializeHttpFromFreshServiceProcess(
 describe.runIf(enabled)(
   'S3GenericOperationArtifactStore real MinIO contract',
   () => {
+    it.each(['PUBLIC_ORGANIZATION', 'CONFIDENTIAL_TENANT', 'PERSONAL_DATA'] as const)(
+      'converges %s concurrent promotion within one workspace and isolates another workspace',
+      async (privacyClass) => {
+        const base = runtimeClient();
+        const store = artifactStore(base);
+        const a = { scopeKind: 'workspace', workspaceId: randomUUID() } as const;
+        const b = { scopeKind: 'workspace', workspaceId: randomUUID() } as const;
+        const bucket = required('GENERIC_OPERATION_ARTIFACT_MINIO_BUCKET');
+        const root = rootClient();
+        const a1 = await store.stage({
+          scope: a, artifactId: randomUUID(), maxBytes: 8, privacyClass, resultSchema: 'http-get/v1',
+          source: { body: sourceOfLength(8), mediaType: 'text/plain' },
+        });
+        const a2 = await store.stage({
+          scope: a, artifactId: randomUUID(), maxBytes: 8, privacyClass, resultSchema: 'http-get/v1',
+          source: { body: sourceOfLength(8), mediaType: 'text/plain' },
+        });
+        const b1 = await store.stage({
+          scope: b, artifactId: randomUUID(), maxBytes: 8, privacyClass, resultSchema: 'http-get/v1',
+          source: { body: sourceOfLength(8), mediaType: 'text/plain' },
+        });
+        const tags = await root.send(new GetObjectTaggingCommand({ Bucket: bucket, Key: a1.stagingKey }));
+        expect(tags.TagSet).toEqual([{ Key: 'artifact-stage', Value: 'staging' }]);
+        const [first, second, other] = await Promise.all([
+          store.promote(a1, { scope: a }),
+          store.promote(a2, { scope: a }),
+          store.promote(b1, { scope: b }),
+        ]);
+        expect(first).toEqual(second);
+        expect(other.sha256).toBe(first.sha256);
+        expect(other.objectKey).not.toBe(first.objectKey);
+        for (const stored of [first, other]) {
+          const listing = await root.send(new ListObjectVersionsCommand({ Bucket: bucket, Prefix: stored.objectKey }));
+          expect(listing.Versions?.filter(({ Key }) => Key === stored.objectKey)).toHaveLength(1);
+        }
+        await expect(store.promote(a1, { scope: b })).rejects.toMatchObject({
+          code: 'GENERIC_OPERATION_ARTIFACT_INVALID',
+        });
+        await Promise.all([
+          store.deleteStaging(a1.artifactId, a),
+          store.deleteStaging(a2.artifactId, a),
+          store.deleteStaging(b1.artifactId, b),
+        ]);
+        base.destroy();
+        root.destroy();
+      },
+    );
+
+    it('permits direct writes only to v2 tenant paths and the public platform path', async () => {
+      const bucket = required('GENERIC_OPERATION_ARTIFACT_MINIO_BUCKET');
+      const runtime = runtimeClient();
+      const platform = { scopeKind: 'platform', workspaceId: null } as const;
+      const tenant = { scopeKind: 'workspace', workspaceId: randomUUID() } as const;
+      const hash = randomUUID().replaceAll('-', '').repeat(2);
+      const tenantKey = contentAddressedObjectKey(hash, 'PUBLIC_ORGANIZATION', tenant);
+      const platformKey = contentAddressedObjectKey(hash, 'PUBLIC_ORGANIZATION', platform);
+      const put = (Key: string, Tagging = 'artifact-privacy=PUBLIC_ORGANIZATION') =>
+        runtime.send(new PutObjectCommand({ Bucket: bucket, Key, Tagging, Body: Uint8Array.of(1) }));
+      try {
+        await expectDenied(put(tenantKey, 'artifact-privacy=PERSONAL_DATA'));
+        await expectDenied(put(tenantKey.replace('v2/final', 'v1/final')));
+        await expectDenied(put(`generic-operation-results/v1/final/public-organization/sha256/${hash.slice(0, 2)}/${hash}`));
+        for (const [path, tag] of [['confidential-tenant', 'CONFIDENTIAL_TENANT'], ['personal-data', 'PERSONAL_DATA']]) {
+          await expectDenied(put(platformKey.replace('public-organization', path), 'artifact-privacy=' + tag));
+        }
+        await expect(put(platformKey)).resolves.toHaveProperty('VersionId');
+        await expect(put(tenantKey)).resolves.toHaveProperty('VersionId');
+      } finally {
+        runtime.destroy();
+      }
+    });
+
     it('persists the maximum object through one client and reuses it immutably through a second client', async () => {
       const firstClient = runtimeClient();
       const secondClient = runtimeClient();
@@ -280,8 +362,13 @@ describe.runIf(enabled)(
       const first = artifactStore(firstClient);
       const second = artifactStore(secondClient);
       const artifactId = randomUUID();
+      const scope = {
+          scopeKind: 'workspace' as const,
+        workspaceId: randomUUID(),
+      };
       try {
         const staged = await first.stage({
+          scope: scope,
           artifactId,
           source: {
             body: sourceOfLength(MAX_ARTIFACT_BYTES),
@@ -294,21 +381,17 @@ describe.runIf(enabled)(
         expect(staged.sizeBytes).toBe(String(MAX_ARTIFACT_BYTES));
         expect(staged.sha256).toBe(hashOfLength(MAX_ARTIFACT_BYTES));
 
-        const scope = {
-          scopeKind: 'workspace' as const,
-          workspaceId: randomUUID(),
-        };
         const stored = await first.promote(staged, { scope });
         await expect(second.promote(staged, { scope })).resolves.toEqual(stored);
         await expect(
-          second.inspect(staged.sha256, staged.privacyClass, undefined, { scope }),
+          second.inspect(staged.sha256, staged.privacyClass, undefined, { scope, objectKey: stored.objectKey }),
         ).resolves.toEqual(stored);
 
         const read = await second.read(
           staged.sha256,
           staged.privacyClass,
           undefined,
-          { scope },
+          { scope, objectKey: stored.objectKey },
         );
         let readBytes = 0;
         for await (const chunk of read) readBytes += chunk.byteLength;
@@ -433,7 +516,7 @@ describe.runIf(enabled)(
           { Key: 'artifact-privacy', Value: 'PERSONAL_DATA' },
         ]);
       } finally {
-        await first.deleteStaging(artifactId).catch(() => undefined);
+        await first.deleteStaging(artifactId, scope).catch(() => undefined);
         firstClient.destroy();
         secondClient.destroy();
         admin.destroy();
@@ -448,6 +531,7 @@ describe.runIf(enabled)(
       const bucket = required('GENERIC_OPERATION_ARTIFACT_MINIO_BUCKET');
       try {
         const staged = await store.stage({
+          scope: WORKSPACE_SCOPE,
           artifactId,
           source: { body: sourceOfLength(1024, 0x62), mediaType: 'text/plain' },
           maxBytes: 1024,
@@ -462,19 +546,24 @@ describe.runIf(enabled)(
             ContentType: 'text/plain',
           }),
         );
-        await expect(store.promote(staged)).rejects.toMatchObject({
+        await expect(store.promote(staged, { scope: WORKSPACE_SCOPE })).rejects.toMatchObject({
           code: 'GENERIC_OPERATION_ARTIFACT_INVALID',
         } satisfies Partial<ArtifactStorageError>);
 
+        const corruptKey = contentAddressedObjectKey(staged.sha256, staged.privacyClass, WORKSPACE_SCOPE);
+        const corruptVersions = await root.send(new ListObjectVersionsCommand({ Bucket: bucket, Prefix: corruptKey }));
+        expect(corruptVersions.Versions ?? []).toHaveLength(0);
+
         const cleanId = randomUUID();
         const clean = await store.stage({
+          scope: WORKSPACE_SCOPE,
           artifactId: cleanId,
           source: { body: sourceOfLength(32, 0x64), mediaType: 'text/plain' },
           maxBytes: 32,
           resultSchema: 'http-get/v1',
           privacyClass: 'CONFIDENTIAL_TENANT',
         });
-        const stored = await store.promote(clean);
+        const stored = await store.promote(clean, { scope: WORKSPACE_SCOPE });
         await root.send(
           new PutObjectCommand({
             Bucket: bucket,
@@ -494,16 +583,16 @@ describe.runIf(enabled)(
         const driftClient = runtimeClient();
         try {
           await expect(
-            artifactStore(driftClient).promote(clean),
+            artifactStore(driftClient).promote(clean, { scope: WORKSPACE_SCOPE }),
           ).rejects.toMatchObject({
             code: 'GENERIC_OPERATION_ARTIFACT_INVALID',
           } satisfies Partial<ArtifactStorageError>);
         } finally {
           driftClient.destroy();
         }
-        await store.deleteStaging(cleanId);
+        await store.deleteStaging(cleanId, WORKSPACE_SCOPE);
 
-        const multipartKey = `generic-operation-results/v1/staging/${randomUUID()}`;
+        const multipartKey = stagingObjectKey(randomUUID(), WORKSPACE_SCOPE);
         const multipart = await runtime.send(
           new CreateMultipartUploadCommand({
             Bucket: bucket,
@@ -528,11 +617,65 @@ describe.runIf(enabled)(
         );
         expect(remainingUploads.Uploads ?? []).toHaveLength(0);
       } finally {
-        await store.deleteStaging(artifactId).catch(() => undefined);
+        await store.deleteStaging(artifactId, WORKSPACE_SCOPE).catch(() => undefined);
         runtime.destroy();
         root.destroy();
       }
     }, 20_000);
+
+    it.each([
+      { scope: WORKSPACE_SCOPE, fallback: 'workspace-staging-fallback', days: 30 },
+      { scope: { scopeKind: 'platform', workspaceId: null } as const, fallback: 'platform-staging-fallback', days: 1 },
+    ] as const)('announces an expiry for untagged single and multipart staging under $scope.scopeKind', async ({ scope, fallback, days }) => {
+      const runtime = runtimeClient();
+      const root = rootClient();
+      const bucket = required('GENERIC_OPERATION_ARTIFACT_MINIO_BUCKET');
+      const singleKey = stagingObjectKey(randomUUID(), scope);
+      const multipartKey = stagingObjectKey(randomUUID(), scope);
+      const taggedKey = stagingObjectKey(randomUUID(), scope);
+      const hash = randomUUID().replaceAll('-', '').repeat(2);
+      const body = Uint8Array.of(1);
+      const head = (Key: string) => root.send(new HeadObjectCommand({ Bucket: bucket, Key }));
+      const put = (Key: string, Tagging?: string) =>
+        runtime.send(new PutObjectCommand({ Bucket: bucket, Key, Body: body, Tagging }));
+      async function expectExpiry(key: string, days: number, rule?: string) {
+        const version = await head(key);
+        if (rule) expect(version.Expiration).toContain(`rule-id="generic-operation-artifact-${rule}"`);
+        const expires = Date.parse(version.Expiration?.match(/expiry-date="([^"]+)"/u)?.[1] ?? '');
+        const delay = expires - version.LastModified!.getTime();
+        expect(delay).toBeGreaterThanOrEqual(days * 86_400_000);
+        expect(delay).toBeLessThanOrEqual((days + 1) * 86_400_000);
+      }
+      try {
+        await expect(put(singleKey)).resolves.toHaveProperty('VersionId');
+        const { UploadId } = await runtime.send(new CreateMultipartUploadCommand({
+          Bucket: bucket, Key: multipartKey,
+        }));
+        expect(UploadId).toEqual(expect.any(String));
+        const { ETag } = await runtime.send(new UploadPartCommand({
+          Bucket: bucket, Key: multipartKey, UploadId, PartNumber: 1, Body: Buffer.alloc(5 * 1024 * 1024 + 1),
+        }));
+        await expect(runtime.send(new CompleteMultipartUploadCommand({
+          Bucket: bucket, Key: multipartKey, UploadId,
+          MultipartUpload: { Parts: [{ ETag, PartNumber: 1 }] },
+        }))).resolves.toHaveProperty('VersionId');
+        await expectExpiry(singleKey, days, fallback);
+        await expectExpiry(multipartKey, days, fallback);
+        await put(taggedKey, 'artifact-stage=staging');
+        await expectExpiry(taggedKey, 1);
+        const classes = scope.scopeKind === 'platform'
+          ? [['PUBLIC_ORGANIZATION', 30]] as const
+          : [['PUBLIC_ORGANIZATION', 30], ['CONFIDENTIAL_TENANT', 7], ['PERSONAL_DATA', 1]] as const;
+        for (const [privacy, retention] of classes) {
+          const key = contentAddressedObjectKey(hash, privacy, scope);
+          await put(key, `artifact-privacy=${privacy}`);
+          await expectExpiry(key, retention);
+        }
+      } finally {
+        runtime.destroy();
+        root.destroy();
+      }
+    });
 
     it('reads back fixed lifecycle classes, versioning, encryption and encrypted objects', async () => {
       const admin = rootClient();
@@ -599,13 +742,14 @@ describe.runIf(enabled)(
         const store = artifactStore(runtime);
         const artifactId = randomUUID();
         const staged = await store.stage({
+          scope: WORKSPACE_SCOPE,
           artifactId,
           source: { body: sourceOfLength(16), mediaType: 'text/plain' },
           maxBytes: 16,
           resultSchema: 'http-get/v1',
           privacyClass: 'PUBLIC_ORGANIZATION',
         });
-        const stored = await store.promote(staged);
+        const stored = await store.promote(staged, { scope: WORKSPACE_SCOPE });
         const head = await admin.send(
           new HeadObjectCommand({ Bucket: bucket, Key: stored.objectKey }),
         );
@@ -623,7 +767,7 @@ describe.runIf(enabled)(
           text: 'a'.repeat(16),
           finalUrl: 'https://example.com/final',
         });
-        await store.deleteStaging(artifactId);
+        await store.deleteStaging(artifactId, WORKSPACE_SCOPE);
         runtime.destroy();
       } finally {
         admin.destroy();
@@ -644,6 +788,7 @@ describe.runIf(enabled)(
       let objectKey: string | undefined;
       try {
         const staged = await store.stage({
+          scope: scope,
           artifactId,
           source: { body: sourceOfLength(body.byteLength, body[0]), mediaType: 'text/plain' },
           maxBytes: body.byteLength,
@@ -695,14 +840,14 @@ describe.runIf(enabled)(
           (versions.Versions ?? []).filter((entry) => entry.Key === first.objectKey).map((entry) => entry.VersionId).sort(),
         ).toEqual([first.versionId, refreshed.versionId].sort());
         await expect(
-          store.inspect(staged.sha256, 'PERSONAL_DATA', undefined, { scope }),
+          store.inspect(staged.sha256, 'PERSONAL_DATA', undefined, { scope, objectKey: refreshed.objectKey }),
         ).resolves.toEqual(refreshed);
         const read = await store.read(staged.sha256, 'PERSONAL_DATA', undefined, {
-          scope,
+          scope, objectKey: refreshed.objectKey,
         });
         expect(await bytes(read)).toHaveLength(body.byteLength);
       } finally {
-        await store.deleteStaging(artifactId).catch(() => undefined);
+        await store.deleteStaging(artifactId, scope).catch(() => undefined);
         if (objectKey) {
           const discovered = await admin.send(
             new ListObjectVersionsCommand({ Bucket: bucket, Prefix: objectKey }),
@@ -737,6 +882,7 @@ describe.runIf(enabled)(
       try {
         const first = await store.promote(
           await store.stage({
+            scope: scope,
             artifactId: firstId,
             source: { body: sourceOfLength(size, 0x51), mediaType: 'text/markdown' },
             maxBytes: size,
@@ -753,6 +899,7 @@ describe.runIf(enabled)(
         const later = new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString();
         const reused = await store.promote(
           await store.stage({
+            scope: scope,
             artifactId: reuseId,
             source: { body: sourceOfLength(size, 0x51), mediaType: 'text/plain' },
             maxBytes: size,
@@ -777,8 +924,8 @@ describe.runIf(enabled)(
         );
         expect(tags.TagSet).toEqual([{ Key: 'artifact-privacy', Value: 'PERSONAL_DATA' }]);
       } finally {
-        await store.deleteStaging(firstId).catch(() => undefined);
-        await store.deleteStaging(reuseId).catch(() => undefined);
+        await store.deleteStaging(firstId, scope).catch(() => undefined);
+        await store.deleteStaging(reuseId, scope).catch(() => undefined);
         if (objectKey) {
           const discovered = await admin.send(
             new ListObjectVersionsCommand({ Bucket: bucket, Prefix: objectKey }),
@@ -814,6 +961,7 @@ describe.runIf(enabled)(
         ] as const) {
           const artifactId = randomUUID();
           const staged = await store.stage({
+            scope: WORKSPACE_SCOPE,
             artifactId,
             source: { body: sourceOfLength(8, byte), mediaType: 'text/plain' },
             maxBytes: 8,
@@ -822,9 +970,7 @@ describe.runIf(enabled)(
           });
           const stored = await store.promote(
             staged,
-            privacy === 'PERSONAL_DATA'
-              ? { scope: { scopeKind: 'workspace', workspaceId: randomUUID() } }
-              : undefined,
+            { scope: WORKSPACE_SCOPE },
           );
           objects.push({ artifactId, key: stored.objectKey, privacy });
         }
@@ -852,7 +998,7 @@ describe.runIf(enabled)(
         }
       } finally {
         for (const object of objects) {
-          await store.deleteStaging(object.artifactId).catch(() => undefined);
+          await store.deleteStaging(object.artifactId, WORKSPACE_SCOPE).catch(() => undefined);
         }
         runtime.destroy();
         personalReader.destroy();

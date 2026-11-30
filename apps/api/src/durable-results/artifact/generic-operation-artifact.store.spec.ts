@@ -1,3 +1,4 @@
+import { legacyPersonalDataObjectKey } from './artifact-cleanup-key';
 import {
   CopyObjectCommand,
   DeleteObjectCommand,
@@ -8,7 +9,6 @@ import {
 import { describe, expect, it, vi } from 'vitest';
 import {
   contentAddressedObjectKey,
-  legacyPersonalDataObjectKey,
   stagingObjectKey,
 } from './artifact-key';
 import { parseLifecycleExpiration } from './generic-operation-artifact.object-contract';
@@ -23,6 +23,7 @@ import {
   ARTIFACT_ID,
   BUCKET,
   RESULT_SCHEMA,
+  WORKSPACE_SCOPE,
   MemoryS3Client,
   bytes,
   collect,
@@ -34,10 +35,6 @@ import {
   store,
 } from './generic-operation-artifact.store.spec-helper';
 
-const WORKSPACE_SCOPE = Object.freeze({
-  scopeKind: 'workspace' as const,
-  workspaceId: 'e03abddd-1307-47cb-a731-7e7a786615a0',
-});
 const OTHER_WORKSPACE_SCOPE = Object.freeze({
   scopeKind: 'workspace' as const,
   workspaceId: 'f14bcdee-2418-48dc-b842-8f8b897726b1',
@@ -49,7 +46,7 @@ describe('S3GenericOperationArtifactStore stage', () => {
     const staged = await stage(target, [], 8);
     expect(staged).toEqual({
       artifactId: ARTIFACT_ID,
-      stagingKey: stagingObjectKey(ARTIFACT_ID),
+      stagingKey: stagingObjectKey(ARTIFACT_ID, WORKSPACE_SCOPE),
       sha256: sha256([]),
       sizeBytes: '0',
       mediaType: 'application/octet-stream',
@@ -86,6 +83,7 @@ describe('S3GenericOperationArtifactStore stage', () => {
     const { client, store: target } = store();
     const bufferConcat = vi.spyOn(Buffer, 'concat');
     const staged = await target.stage({
+      scope: WORKSPACE_SCOPE,
       artifactId: ARTIFACT_ID,
       source: source([], { body }),
       maxBytes: 6,
@@ -106,7 +104,7 @@ describe('S3GenericOperationArtifactStore stage', () => {
       stage(target, [bytes(1, 2), bytes(3, 4), bytes(5)], 4),
       'GENERIC_OPERATION_ARTIFACT_SIZE_LIMIT_EXCEEDED',
     );
-    expect(client.objects.has(stagingObjectKey(ARTIFACT_ID))).toBe(false);
+    expect(client.objects.has(stagingObjectKey(ARTIFACT_ID, WORKSPACE_SCOPE))).toBe(false);
   });
 
   it('contains source stream failures behind a fixed redacted code', async () => {
@@ -116,6 +114,7 @@ describe('S3GenericOperationArtifactStore stage', () => {
     })();
     const { store: target } = store();
     const result = target.stage({
+      scope: WORKSPACE_SCOPE,
       artifactId: ARTIFACT_ID,
       source: source([], { body }),
       maxBytes: 4,
@@ -151,7 +150,7 @@ describe('S3GenericOperationArtifactStore stage', () => {
     await expect(
       stage(target, [bytes(1), bytes(2, 3)], 3, abort.signal),
     ).resolves.toMatchObject({
-      stagingKey: stagingObjectKey(ARTIFACT_ID),
+      stagingKey: stagingObjectKey(ARTIFACT_ID, WORKSPACE_SCOPE),
       sizeBytes: '3',
       sha256: sha256([bytes(1), bytes(2, 3)]),
     });
@@ -159,7 +158,7 @@ describe('S3GenericOperationArtifactStore stage', () => {
     const getKeys = client.commands
       .filter((command) => command instanceof GetObjectCommand)
       .map((command) => (command as GetObjectCommand).input.Key);
-    expect(getKeys).toEqual([stagingObjectKey(ARTIFACT_ID)]);
+    expect(getKeys).toEqual([stagingObjectKey(ARTIFACT_ID, WORKSPACE_SCOPE)]);
   });
 
   it('returns a fixed stage ACK-unknown error when staging recovery is unavailable', async () => {
@@ -215,6 +214,7 @@ describe('S3GenericOperationArtifactStore stage', () => {
     const { client, store: target } = store();
     await expectStorageCode(
       target.stage({
+        scope: WORKSPACE_SCOPE,
         artifactId: ARTIFACT_ID,
         source: source([]),
         maxBytes: 0,
@@ -234,6 +234,7 @@ describe('S3GenericOperationArtifactStore stage', () => {
     const { client, store: target } = store();
     await expectStorageCode(
       target.stage({
+        scope: WORKSPACE_SCOPE,
         artifactId: ARTIFACT_ID,
         source: {
           mediaType: 'application/octet-stream',
@@ -263,7 +264,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
     const { client, store: target } = store();
     const staged = await stage(target, [bytes(1, 2), bytes(3)], 3);
     const mutable = { ...staged };
-    const result = target.promote(mutable);
+    const result = target.promote(mutable, { scope: WORKSPACE_SCOPE });
     Object.assign(mutable, {
       artifactId: '11111111-1111-4111-8111-111111111111',
       stagingKey: '../attacker',
@@ -278,7 +279,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
     expect(stored).toEqual({
       objectKey: contentAddressedObjectKey(
         staged.sha256,
-        staged.privacyClass,
+        staged.privacyClass, WORKSPACE_SCOPE,
       ),
       versionId: 'version-1',
       sha256: staged.sha256,
@@ -299,7 +300,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
       .map((command) => (command as GetObjectCommand).input.Key);
     expect(getKeys).toEqual([
       staged.stagingKey,
-      contentAddressedObjectKey(staged.sha256, staged.privacyClass),
+      contentAddressedObjectKey(staged.sha256, staged.privacyClass, WORKSPACE_SCOPE),
     ]);
     const finalPut = client.commands.find(
       (command) =>
@@ -318,7 +319,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
     const { store: target } = store(client);
     const staged = await stage(target, [bytes(7, 8)], 2);
     client.finalPutFailure = 'after_commit';
-    await expect(target.promote(staged)).resolves.toMatchObject({
+    await expect(target.promote(staged, { scope: WORKSPACE_SCOPE })).resolves.toMatchObject({
       sha256: staged.sha256,
       sizeBytes: '2',
     });
@@ -326,15 +327,15 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
       .filter((command) => command instanceof HeadObjectCommand)
       .map((command) => (command as HeadObjectCommand).input.Key);
     expect(headKeys).toEqual([
-      contentAddressedObjectKey(staged.sha256, staged.privacyClass),
-      contentAddressedObjectKey(staged.sha256, staged.privacyClass),
+      contentAddressedObjectKey(staged.sha256, staged.privacyClass, WORKSPACE_SCOPE),
+      contentAddressedObjectKey(staged.sha256, staged.privacyClass, WORKSPACE_SCOPE),
     ]);
     const getKeys = client.commands
       .filter((command) => command instanceof GetObjectCommand)
       .map((command) => (command as GetObjectCommand).input.Key);
     expect(getKeys).toEqual([
       staged.stagingKey,
-      contentAddressedObjectKey(staged.sha256, staged.privacyClass),
+      contentAddressedObjectKey(staged.sha256, staged.privacyClass, WORKSPACE_SCOPE),
     ]);
   });
 
@@ -344,7 +345,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
     const staged = await stage(target, [bytes(7, 8)], 2);
     client.finalPutFailure = 'precondition_uncommitted';
     await expectStorageCode(
-      target.promote(staged),
+      target.promote(staged, { scope: WORKSPACE_SCOPE }),
       'GENERIC_OPERATION_ARTIFACT_PROMOTE_ACK_UNKNOWN',
     );
   });
@@ -355,7 +356,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
     const staged = await stage(target, [bytes(7, 8)], 2);
     client.finalPutFailure = 'before_commit';
     await expectStorageCode(
-      target.promote(staged),
+      target.promote(staged, { scope: WORKSPACE_SCOPE }),
       'GENERIC_OPERATION_ARTIFACT_PROMOTE_ACK_UNKNOWN',
     );
   });
@@ -366,12 +367,12 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
       const client = new MemoryS3Client();
       const target = store(client).store;
       const staged = await stage(target, [bytes(1, 2)], 2);
-      if (path === 'existing target') await target.promote(staged);
+      if (path === 'existing target') await target.promote(staged, { scope: WORKSPACE_SCOPE });
       if (path === 'promote ACK recovery')
         client.finalPutFailure = 'after_commit';
       client.finalReadbackChunks = [bytes(1, 3)];
       await expectStorageCode(
-        target.promote(staged),
+        target.promote(staged, { scope: WORKSPACE_SCOPE }),
         'GENERIC_OPERATION_ARTIFACT_INVALID',
       );
     },
@@ -393,7 +394,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
           'privacy-class': 'PERSONAL_DATA',
         };
       await expectStorageCode(
-        target.promote(staged),
+        target.promote(staged, { scope: WORKSPACE_SCOPE }),
         'GENERIC_OPERATION_ARTIFACT_INVALID',
       );
     },
@@ -402,7 +403,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
   it('accepts an already-existing immutable target only when all metadata matches', async () => {
     const { client, store: target } = store();
     const staged = await stage(target, [bytes(9, 10)], 2);
-    const key = contentAddressedObjectKey(staged.sha256, staged.privacyClass);
+    const key = contentAddressedObjectKey(staged.sha256, staged.privacyClass, WORKSPACE_SCOPE);
     client.objects.set(key, {
       chunks: [bytes(9, 10)],
       contentType: staged.mediaType,
@@ -417,7 +418,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
         'privacy-class': staged.privacyClass,
       },
     });
-    await expect(target.promote(staged)).resolves.toMatchObject({
+    await expect(target.promote(staged, { scope: WORKSPACE_SCOPE })).resolves.toMatchObject({
       objectKey: key,
       sha256: staged.sha256,
     });
@@ -434,7 +435,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
     // text/markdown) must not reject each other.
     const { client, store: target } = store();
     const staged = await stage(target, [bytes(9, 10)], 2);
-    const key = contentAddressedObjectKey(staged.sha256, staged.privacyClass);
+    const key = contentAddressedObjectKey(staged.sha256, staged.privacyClass, WORKSPACE_SCOPE);
     client.objects.set(key, {
       chunks: [bytes(9, 10)],
       contentType: 'text/markdown',
@@ -449,7 +450,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
         'privacy-class': staged.privacyClass,
       },
     });
-    await expect(target.promote(staged)).resolves.toMatchObject({
+    await expect(target.promote(staged, { scope: WORKSPACE_SCOPE })).resolves.toMatchObject({
       objectKey: key,
       sha256: staged.sha256,
       sizeBytes: staged.sizeBytes,
@@ -481,7 +482,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
   ])('rejects an immutable target with %s', async (_label, tagSet) => {
     const { client, store: target } = store();
     const staged = await stage(target, [bytes(31, 32)], 2);
-    const key = contentAddressedObjectKey(staged.sha256, staged.privacyClass);
+    const key = contentAddressedObjectKey(staged.sha256, staged.privacyClass, WORKSPACE_SCOPE);
     client.objects.set(key, {
       chunks: [bytes(31, 32)],
       contentType: staged.mediaType,
@@ -497,7 +498,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
     });
 
     await expectStorageCode(
-      target.promote(staged),
+      target.promote(staged, { scope: WORKSPACE_SCOPE }),
       'GENERIC_OPERATION_ARTIFACT_INVALID',
     );
   });
@@ -505,7 +506,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
   it('rejects an immutable target without per-object AES256 encryption evidence', async () => {
     const { client, store: target } = store();
     const staged = await stage(target, [bytes(33, 34)], 2);
-    const key = contentAddressedObjectKey(staged.sha256, staged.privacyClass);
+    const key = contentAddressedObjectKey(staged.sha256, staged.privacyClass, WORKSPACE_SCOPE);
     client.objects.set(key, {
       chunks: [bytes(33, 34)],
       contentType: staged.mediaType,
@@ -521,7 +522,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
     });
 
     await expectStorageCode(
-      target.promote(staged),
+      target.promote(staged, { scope: WORKSPACE_SCOPE }),
       'GENERIC_OPERATION_ARTIFACT_INVALID',
     );
   });
@@ -530,7 +531,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
     const client = new MemoryS3Client();
     const { store: target } = store(client);
     const staged = await stage(target, [bytes(9, 10)], 2);
-    const key = contentAddressedObjectKey(staged.sha256, staged.privacyClass);
+    const key = contentAddressedObjectKey(staged.sha256, staged.privacyClass, WORKSPACE_SCOPE);
     client.objects.set(key, {
       chunks: [bytes(9, 11)],
       contentType: staged.mediaType,
@@ -545,7 +546,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
       },
     });
     await expectStorageCode(
-      target.promote(staged),
+      target.promote(staged, { scope: WORKSPACE_SCOPE }),
       'GENERIC_OPERATION_ARTIFACT_INVALID',
     );
   });
@@ -573,7 +574,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
     ] as const;
     for (const value of cases) {
       await expectStorageCode(
-        target.promote(value as StagedArtifact),
+        target.promote(value as StagedArtifact, { scope: WORKSPACE_SCOPE }),
         'GENERIC_OPERATION_ARTIFACT_INVALID',
       );
       expect(client.commands).toHaveLength(commandCount);
@@ -588,7 +589,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
   ])('rejects an immutable target with %s', async (_label, mutation) => {
     const { client, store: target } = store();
     const staged = await stage(target, [bytes(11, 12)], 2);
-    const key = contentAddressedObjectKey(staged.sha256, staged.privacyClass);
+    const key = contentAddressedObjectKey(staged.sha256, staged.privacyClass, WORKSPACE_SCOPE);
     client.objects.set(key, {
       chunks:
         mutation.contentLength === 3 ? [bytes(11, 12, 13)] : [bytes(11, 12)],
@@ -604,7 +605,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
       },
     });
     await expectStorageCode(
-      target.promote(staged),
+      target.promote(staged, { scope: WORKSPACE_SCOPE }),
       'GENERIC_OPERATION_ARTIFACT_INVALID',
     );
   });
@@ -613,6 +614,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
     const { store: target } = store();
     await expect(
       target.inspect('cd'.repeat(32), 'PERSONAL_DATA', undefined, {
+        objectKey: contentAddressedObjectKey('cd'.repeat(32), 'PERSONAL_DATA', WORKSPACE_SCOPE),
         scope: WORKSPACE_SCOPE,
       }),
     ).resolves.toBeNull();
@@ -625,6 +627,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
     );
     const { store: target } = store(client);
     const result = target.inspect('cd'.repeat(32), 'PERSONAL_DATA', undefined, {
+      objectKey: contentAddressedObjectKey('cd'.repeat(32), 'PERSONAL_DATA', WORKSPACE_SCOPE),
       scope: WORKSPACE_SCOPE,
     });
     await expectStorageCode(
@@ -636,6 +639,7 @@ describe('S3GenericOperationArtifactStore promote/inspect', () => {
     abort.abort();
     await expectStorageCode(
       target.inspect('cd'.repeat(32), 'PERSONAL_DATA', abort.signal, {
+        objectKey: contentAddressedObjectKey('cd'.repeat(32), 'PERSONAL_DATA', WORKSPACE_SCOPE),
         scope: WORKSPACE_SCOPE,
       }),
       'GENERIC_OPERATION_ARTIFACT_ABORTED',
@@ -647,14 +651,14 @@ describe('S3GenericOperationArtifactStore read/delete/readiness', () => {
   it('reads only the digest-derived final key as a streaming byte iterable', async () => {
     const { client, store: target } = store();
     const staged = await stage(target, [bytes(1), bytes(2, 3)], 3);
-    const stored = await target.promote(staged);
-    const body = await target.read(stored.sha256, stored.privacyClass);
+    const stored = await target.promote(staged, { scope: WORKSPACE_SCOPE });
+    const body = await target.read(stored.sha256, stored.privacyClass, undefined, { scope: WORKSPACE_SCOPE, objectKey: contentAddressedObjectKey(stored.sha256, stored.privacyClass, WORKSPACE_SCOPE) });
     await expect(collect(body)).resolves.toEqual([bytes(1), bytes(2, 3)]);
     const getKeys = client.commands
       .filter((command) => command instanceof GetObjectCommand)
       .map((command) => (command as GetObjectCommand).input.Key);
     expect(getKeys.at(-1)).toBe(
-      contentAddressedObjectKey(stored.sha256, stored.privacyClass),
+      contentAddressedObjectKey(stored.sha256, stored.privacyClass, WORKSPACE_SCOPE),
     );
   });
 
@@ -665,6 +669,7 @@ describe('S3GenericOperationArtifactStore read/delete/readiness', () => {
     );
     const { store: target } = store(client);
     const result = target.read('ef'.repeat(32), 'PERSONAL_DATA', undefined, {
+      objectKey: contentAddressedObjectKey('ef'.repeat(32), 'PERSONAL_DATA', WORKSPACE_SCOPE),
       scope: WORKSPACE_SCOPE,
     });
     await expectStorageCode(
@@ -691,6 +696,7 @@ describe('S3GenericOperationArtifactStore read/delete/readiness', () => {
       client: firstClient,
     });
     const failingBody = await firstStore.read(digest, 'PERSONAL_DATA', undefined, {
+      objectKey: contentAddressedObjectKey(digest, 'PERSONAL_DATA', WORKSPACE_SCOPE),
       scope: WORKSPACE_SCOPE,
     });
     const failingIterator = failingBody[Symbol.asyncIterator]();
@@ -708,7 +714,8 @@ describe('S3GenericOperationArtifactStore read/delete/readiness', () => {
       digest,
       'PERSONAL_DATA',
       abort.signal,
-      { scope: WORKSPACE_SCOPE },
+      {
+        objectKey: contentAddressedObjectKey(digest, 'PERSONAL_DATA', WORKSPACE_SCOPE),  scope: WORKSPACE_SCOPE },
     );
     const abortingIterator = abortingBody[Symbol.asyncIterator]();
     await expect(abortingIterator.next()).resolves.toMatchObject({
@@ -724,7 +731,7 @@ describe('S3GenericOperationArtifactStore read/delete/readiness', () => {
   it('deletes only the UUID-derived staging key', async () => {
     const { client, store: target } = store();
     const staged = await stage(target, [bytes(1)], 1);
-    await target.deleteStaging(ARTIFACT_ID);
+    await target.deleteStaging(ARTIFACT_ID, WORKSPACE_SCOPE);
 
     expect(client.objects.has(staged.stagingKey)).toBe(false);
     const deletes = client.commands.filter(
@@ -732,7 +739,7 @@ describe('S3GenericOperationArtifactStore read/delete/readiness', () => {
     );
     expect(deletes).toHaveLength(1);
     expect((deletes[0] as DeleteObjectCommand).input.Key).toBe(
-      stagingObjectKey(ARTIFACT_ID),
+      stagingObjectKey(ARTIFACT_ID, WORKSPACE_SCOPE),
     );
   });
 
@@ -740,7 +747,7 @@ describe('S3GenericOperationArtifactStore read/delete/readiness', () => {
     const { client, store: target } = store();
 
     await expectStorageCode(
-      target.deleteStaging('../final/object'),
+      target.deleteStaging('../final/object', WORKSPACE_SCOPE),
       'GENERIC_OPERATION_ARTIFACT_INVALID',
     );
     expect(client.commands).toEqual([]);
@@ -806,12 +813,14 @@ describe('S3GenericOperationArtifactStore read/delete/readiness', () => {
     const { store: target } = store();
     await expectStorageCode(
       target.read('ef'.repeat(32), 'PERSONAL_DATA', undefined, {
+        objectKey: contentAddressedObjectKey('ef'.repeat(32), 'PERSONAL_DATA', WORKSPACE_SCOPE),
         scope: WORKSPACE_SCOPE,
       }),
       'GENERIC_OPERATION_ARTIFACT_OBJECT_MISSING',
     );
     await expect(
       target.inspect('ef'.repeat(32), 'PERSONAL_DATA', undefined, {
+        objectKey: contentAddressedObjectKey('ef'.repeat(32), 'PERSONAL_DATA', WORKSPACE_SCOPE),
         scope: WORKSPACE_SCOPE,
       }),
     ).resolves.toBeNull();
@@ -820,6 +829,7 @@ describe('S3GenericOperationArtifactStore read/delete/readiness', () => {
   it('isolates identical PERSONAL_DATA bytes per workspace prefix and rejects missing scope on promote', async () => {
     const { client, store: target } = store();
     const stagedA = await target.stage({
+      scope: WORKSPACE_SCOPE,
       artifactId: ARTIFACT_ID,
       source: source([bytes(10, 20)]),
       maxBytes: 2,
@@ -833,6 +843,8 @@ describe('S3GenericOperationArtifactStore read/delete/readiness', () => {
     const storedA = await target.promote(stagedA, { scope: WORKSPACE_SCOPE });
 
     const stagedB = await target.stage({
+
+      scope: OTHER_WORKSPACE_SCOPE,
       artifactId: '5d1c3b8e-2f0a-4a4e-9a51-3f7d2b6c8e10',
       source: source([bytes(10, 20)]),
       maxBytes: 2,
@@ -851,14 +863,10 @@ describe('S3GenericOperationArtifactStore read/delete/readiness', () => {
 
     const legacyKey = legacyPersonalDataObjectKey(stagedA.sha256);
     client.objects.set(legacyKey, client.objects.get(storedA.objectKey)!);
-    await expect(
-      collect(
-        await target.read(stagedA.sha256, 'PERSONAL_DATA', undefined, {
-          scope: WORKSPACE_SCOPE,
-          objectKey: legacyKey,
-        }),
-      ),
-    ).resolves.toEqual([bytes(10, 20)]);
+    await expectStorageCode(target.read(stagedA.sha256, 'PERSONAL_DATA', undefined, {
+      scope: WORKSPACE_SCOPE,
+      objectKey: legacyKey,
+    }), 'GENERIC_OPERATION_ARTIFACT_INVALID');
   });
 });
 
@@ -879,6 +887,7 @@ describe('S3GenericOperationArtifactStore retention refresh on reuse', () => {
     client.now = FIRST_WRITE;
     const { store: target } = store(client, logger);
     const staged = await target.stage({
+      scope: WORKSPACE_SCOPE,
       artifactId: ARTIFACT_ID,
       source: source([bytes(1, 2, 3)]),
       maxBytes: 3,
@@ -940,6 +949,7 @@ describe('S3GenericOperationArtifactStore retention refresh on reuse', () => {
     ).toBeGreaterThanOrEqual(Date.parse(REUSE_EXPIRES_AT));
     await expect(
       target.inspect(staged.sha256, 'PERSONAL_DATA', undefined, {
+        objectKey: contentAddressedObjectKey(staged.sha256, 'PERSONAL_DATA', WORKSPACE_SCOPE),
         scope: WORKSPACE_SCOPE,
       }),
     ).resolves.toEqual(reused);
@@ -1037,6 +1047,7 @@ describe('S3GenericOperationArtifactStore retention refresh on reuse', () => {
     client.now = FIRST_WRITE;
     const first = await target.promote(
       await target.stage({
+        scope: WORKSPACE_SCOPE,
         artifactId: ARTIFACT_ID,
         source: source([], { mediaType: 'text/markdown' }),
         maxBytes: 0,
@@ -1052,6 +1063,7 @@ describe('S3GenericOperationArtifactStore retention refresh on reuse', () => {
     client.now = REUSE;
     const reused = await target.promote(
       await target.stage({
+        scope: WORKSPACE_SCOPE,
         artifactId: '5d1c3b8e-2f0a-4a4e-9a51-3f7d2b6c8e10',
         source: source([], { mediaType: 'text/plain' }),
         maxBytes: 0,
@@ -1113,6 +1125,7 @@ describe('S3GenericOperationArtifactStore retention refresh on reuse', () => {
     await expectStorageCode(
       target.promote(
         await target.stage({
+          scope: WORKSPACE_SCOPE,
           artifactId: '5d1c3b8e-2f0a-4a4e-9a51-3f7d2b6c8e10',
           source: source([bytes(1, 2, 3)], { mediaType: 'text/plain' }),
           maxBytes: 3,
