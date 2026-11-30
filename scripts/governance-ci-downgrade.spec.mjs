@@ -1173,3 +1173,30 @@ test("every parsed workflow is cross-checked against PyYAML and disagreements fa
     /unparseable workflow/,
   );
 });
+
+test("top-level keys after jobs are read and the cross-check covers their presence", () => {
+  const base = ["name: x", "on: push", "jobs:", "  a:", "    steps:", "      - run: echo", ""].join("\n");
+  // r8: `permissions: {}` placed after `jobs:` must be read, so deleting it is reported.
+  const withPermissions = `${base}permissions: {}\n`;
+  const surface = ciDowngrade.parseWorkflowSurface(withPermissions);
+  assert.equal(surface.hasTopPermissions, true);
+  assert.equal(surface.topPermissionsScalar, "{}");
+  assert.ok(
+    detectWorkflowChanges(withPermissions, base, ".github/workflows/x.yml").includes(
+      "top-level permissions block removed",
+    ),
+  );
+  // Other top-level keys after jobs are read too.
+  const late = ciDowngrade.parseWorkflowSurface(`${base}concurrency:\n  group: g\n  cancel-in-progress: true\n`);
+  assert.equal(late.concurrencyGroup, "g");
+  // `jobs: {}` is a present, empty jobs mapping; `{ }` normalizes to `{}`.
+  assert.equal(ciDowngrade.parseWorkflowSurface("on: push\njobs: {}\n").hasJobsKey, true);
+  assert.equal(
+    ciDowngrade.parseWorkflowSurface(base.replace("on: push", "on: push\npermissions: { }")).topPermissionsScalar,
+    "{}",
+  );
+  assert.equal(
+    ciDowngrade.parseWorkflowSurface(base.replace("    steps:", "    permissions: { }\n    steps:")).jobs.get("a").permissionsScalar,
+    "{}",
+  );
+});

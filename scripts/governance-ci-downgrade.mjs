@@ -684,7 +684,7 @@ function parseTopLevelSurface(lines, endIndex) {
         section = "permissions";
         surface.hasTopPermissions = true;
         const scalar = yamlScalar(rawVal);
-        if (scalar) surface.topPermissionsScalar = scalar;
+        if (scalar) surface.topPermissionsScalar = /^\{\s*\}$/.test(scalar) ? "{}" : scalar;
       } else if (key === "concurrency") {
         section = "concurrency";
       } else if (key === "defaults") {
@@ -812,11 +812,21 @@ function loadWithYamlOracle(text) {
         maxBuffer: 256 * 1024 * 1024,
       });
     } catch (error) {
+      const stderr = String(error.stderr ?? "").trim().split("\n").at(-1) ?? "";
       throw new Error(
-        `unparseable workflow: YAML cross-check needs /usr/bin/python3 with PyYAML (${String(error.message).split("\n")[0]})`,
+        `unparseable workflow: YAML cross-check needs /usr/bin/python3 with PyYAML (${stderr || String(error.message).split("\n")[0]})`,
       );
     }
-    yamlOracleCache.set(text, JSON.parse(output)[0]);
+    let parsed;
+    try {
+      parsed = JSON.parse(output);
+    } catch {
+      throw new Error("unparseable workflow: YAML cross-check returned malformed output");
+    }
+    if (!Array.isArray(parsed) || parsed.length !== 1 || typeof parsed[0]?.ok !== "boolean") {
+      throw new Error("unparseable workflow: YAML cross-check returned malformed output");
+    }
+    yamlOracleCache.set(text, parsed[0]);
   }
   return yamlOracleCache.get(text);
 }
@@ -836,8 +846,11 @@ function workflowCrossCheckDiffs(surface, doc) {
   // BaseLoader reads an empty value (`workflow_dispatch:`, `env:`) as "".
   const orEmpty = (value) => (value === undefined || value === null || value === "" ? {} : value);
   const permissionsOf = (scalar, map, value, label) => {
-    if (isMapping(value)) {
-      if (Object.keys(value).length === 0 && scalar === "{}") return;
+    if (isMapping(value) && Object.keys(value).length === 0) {
+      // `permissions: {}` is kept as the scalar "{}" so that it stays
+      // distinguishable from an absent permissions block.
+      same(`${label} permissions`, [scalar, mapObject(map)], ["{}", {}]);
+    } else if (isMapping(value)) {
       same(`${label} permissions`, mapObject(map), value);
       same(`${label} permissions scalar`, scalar, null);
     } else {
@@ -850,8 +863,12 @@ function workflowCrossCheckDiffs(surface, doc) {
   }
   if (!isMapping(doc)) return ["workflow document is not a mapping"];
 
+  same("jobs key present", surface.hasJobsKey, doc.jobs !== undefined);
+  same("workflow permissions present", surface.hasTopPermissions, doc.permissions !== undefined);
   const on = doc.on;
-  if (on !== undefined) {
+  if (on === undefined) {
+    same("on events", [...surface.triggers.keys()], []);
+  } else {
     const events = typeof on === "string" ? [on] : Array.isArray(on) ? on : Object.keys(on ?? {});
     same("on events", [...surface.triggers.keys()], events);
     if (isMapping(on)) {
@@ -874,8 +891,12 @@ function workflowCrossCheckDiffs(surface, doc) {
   }
   if (doc.permissions !== undefined) {
     permissionsOf(surface.topPermissionsScalar, surface.topPermissions, doc.permissions, "workflow");
+  } else {
+    same("workflow permissions", [surface.topPermissionsScalar, mapObject(surface.topPermissions)], [null, {}]);
   }
-  if (doc.concurrency !== undefined) {
+  if (doc.concurrency === undefined) {
+    same("concurrency", [surface.concurrencyGroup, surface.concurrencyCancelInProgress], [null, null]);
+  } else {
     if (!isMapping(doc.concurrency)) diffs.push("workflow concurrency is not a mapping");
     same("concurrency.group", surface.concurrencyGroup, str(doc.concurrency?.group));
     same("concurrency.cancel-in-progress", surface.concurrencyCancelInProgress, str(doc.concurrency?.["cancel-in-progress"]));
@@ -964,9 +985,19 @@ function parseWorkflowSurfaceUnchecked(text) {
   if (lines.length > 1 && lines.at(-1) === "") lines.pop();
   const jobs = new Map();
   const jobsIndex = lines.findIndex((line) =>
-    /^(?:jobs|"jobs"|'jobs'):\s*(?:#.*)?$/.test(line),
+    /^(?:jobs|"jobs"|'jobs'):\s*(?:\{\s*\}\s*)?(?:#.*)?$/.test(line),
   );
-  const top = parseTopLevelSurface(lines, jobsIndex >= 0 ? jobsIndex : lines.length);
+  // Top-level keys may appear before or after `jobs:`; read both regions.
+  let jobsEnd = lines.length;
+  if (jobsIndex >= 0) {
+    const next = lines.findIndex(
+      (line, index) => index > jobsIndex && line !== "" && !/^\s/.test(line) && !line.startsWith("#"),
+    );
+    if (next !== -1) jobsEnd = next;
+  }
+  const topLines =
+    jobsIndex >= 0 ? [...lines.slice(0, jobsIndex), ...lines.slice(jobsEnd)] : lines;
+  const top = parseTopLevelSurface(topLines, topLines.length);
   if (jobsIndex < 0) return { ...top, hasJobsKey: false, jobs };
 
   let currentJob = null;
@@ -1083,7 +1114,7 @@ function parseWorkflowSurfaceUnchecked(text) {
       } else if (key === "permissions") {
         const scalar = yamlScalar(rawValue);
         if (scalar) {
-          currentJob.permissionsScalar = scalar;
+          currentJob.permissionsScalar = /^\{\s*\}$/.test(scalar) ? "{}" : scalar;
         } else {
           mode = "job_permissions";
         }
