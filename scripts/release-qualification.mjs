@@ -20,6 +20,7 @@ export { checkAuthorization };
 import { sourceIdentity } from "./temporal-native-publication.mjs";
 
 const REPO = "mlhjyx/global-backend";
+const MAIN_RULESET_ID = 18617745;
 const CI = ".github/workflows/ci.yml";
 const SHA = /^[0-9a-f]{40}$/;
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
@@ -82,16 +83,28 @@ export function checkMainSuccessor(target, main, pulls) {
   );
 }
 
-export function checkRules(rules, contexts) {
+function checkProtectedRules(rules, contexts) {
+  assert.deepEqual(
+    rules.map((rule) => rule.type).sort(),
+    ["deletion", "non_fast_forward", "pull_request", "required_status_checks"],
+    "unexpected main protection rules",
+  );
+  const pr = one(
+    rules.filter((r) => r.type === "pull_request"),
+    "expected one main PR rule",
+  );
+  assert.deepEqual(
+    pr.parameters.allowed_merge_methods,
+    ["squash"],
+    "main must allow squash only",
+  );
   const rule = one(
     rules.filter((r) => r.type === "required_status_checks"),
-    "expected one effective main status rule",
+    "expected one main status rule",
   );
   requireFact(
-    rule.ruleset_id === 18617745 &&
-      rule.ruleset_source === REPO &&
-      rule.parameters.strict_required_status_checks_policy === true,
-    "wrong main ruleset or strict policy",
+    rule.parameters.strict_required_status_checks_policy === true,
+    "wrong main strict policy",
   );
   const checks = rule.parameters.required_status_checks;
   requireFact(
@@ -103,6 +116,33 @@ export function checkRules(rules, contexts) {
     [...contexts].sort(),
     "required contexts differ",
   );
+}
+
+export function checkRules(effectiveRules, contexts, detail) {
+  // Bind the detail response to the ruleset actually protecting main.
+  requireFact(
+    effectiveRules.length > 0 &&
+      effectiveRules.every(
+        (rule) =>
+          rule.ruleset_id === MAIN_RULESET_ID &&
+          rule.ruleset_source_type === "Repository" &&
+          rule.ruleset_source === REPO,
+      ),
+    "main rules must all come from this repository's protect-main ruleset",
+  );
+  checkProtectedRules(effectiveRules, contexts);
+  requireFact(
+    detail.id === MAIN_RULESET_ID &&
+      detail.source === REPO &&
+      detail.source_type === "Repository" &&
+      detail.target === "branch" &&
+      detail.enforcement === "active",
+    "wrong main ruleset detail",
+  );
+  checkProtectedRules(detail.rules, contexts);
+  const bypassReason = "只读身份无法验证绕过名单（需具备写权限的可信来源）";
+  requireFact(Array.isArray(detail.bypass_actors), bypassReason);
+  requireFact(detail.bypass_actors.length === 0, "绕过名单非空");
 }
 
 export function checkRun(run, workflow, workflowId, sha, event = "push") {
@@ -415,11 +455,19 @@ function workflowRuns(endpoint, sha, event) {
   );
 }
 
-function readRun(run, workflow, workflowId, sha, names, event) {
+export function readRun(
+  run,
+  workflow,
+  workflowId,
+  sha,
+  names,
+  event,
+  read = api,
+) {
   checkRun(run, workflow, workflowId, sha, event);
   const attemptJobs = (attempt) =>
     pageRows(
-      api(
+      read(
         "actions/runs/" +
           run.id +
           "/attempts/" +
@@ -430,11 +478,20 @@ function readRun(run, workflow, workflowId, sha, names, event) {
       "jobs",
     );
   for (let attempt = 1; attempt < run.run_attempt; attempt++) {
+    const prior = read("actions/runs/" + run.id + "/attempts/" + attempt);
+    requireFact(
+      completed(prior) && prior.id === run.id && prior.run_attempt === attempt,
+      "prior workflow attempt " +
+        attempt +
+        " failed or mismatched for run " +
+        run.id,
+    );
+    checkRun(prior, workflow, workflowId, sha, event);
     checkPriorAttempt(run, attempt, attemptJobs(attempt), names);
   }
   const jobs = attemptJobs(run.run_attempt);
   const checks = pageRows(
-    api(
+    read(
       "check-suites/" +
         run.check_suite_id +
         "/check-runs?filter=all&per_page=100",
@@ -483,7 +540,7 @@ function readRun(run, workflow, workflowId, sha, names, event) {
   const contexts = names.map((name) =>
     checkContext(name, run, jobs, checks, requiredSteps(name, scopes, event)),
   );
-  const current = api("actions/runs/" + run.id);
+  const current = read("actions/runs/" + run.id);
   checkRun(current, workflow, workflowId, sha, event);
   requireFact(
     current.id === run.id &&
@@ -525,22 +582,16 @@ function readPush(workflow, sha, names) {
 export function requireFullExecution(push, candidates, verify) {
   if (fullReleaseScope(push.scopes)) return push;
   // Signed context IDs always come from the push, including after supplementation.
-  const rejected = [];
+  let fullExecution;
   for (const event of ["workflow_dispatch", "schedule"]) {
     for (const candidate of candidates(event)) {
-      try {
-        const full = verify(candidate, event);
-        requireFact(fullReleaseScope(full.scopes), "partial execution scope");
-        return { ...push, full_execution: full };
-      } catch (error) {
-        rejected.push(candidate.id + ": " + error.message);
-      }
+      const full = verify(candidate, event);
+      requireFact(fullReleaseScope(full.scopes), "partial execution scope");
+      fullExecution ??= full;
     }
   }
-  throw new Error(
-    "missing verified full CI on target main SHA" +
-      (rejected.length ? ": " + rejected.slice(0, 3).join(", ") : ""),
-  );
+  requireFact(fullExecution, "missing verified full CI on target main SHA");
+  return { ...push, full_execution: fullExecution };
 }
 
 export function checkImage(kind, sha, expected, digest, labels, sourceDigest) {
@@ -685,18 +736,9 @@ async function main() {
   });
   await observe("ruleset", () => {
     const rules = api("rules/branches/main");
-    checkRules(rules, policy.required_contexts);
-    const prRule = one(
-      rules.filter(
-        (rule) =>
-          rule.type === "pull_request" &&
-          rule.ruleset_id === 18617745 &&
-          rule.ruleset_source === REPO,
-      ),
-      "missing main PR rule",
-    );
-    assert.deepEqual(prRule.parameters.allowed_merge_methods, ["squash"]);
-    return policy.external_ruleset_requirements.ruleset_id;
+    const detail = api("rulesets/" + MAIN_RULESET_ID);
+    checkRules(rules, policy.required_contexts, detail);
+    return detail.id;
   });
   const contexts = [];
   for (const workflow of new Set(
