@@ -96,15 +96,15 @@
         },
         {
           "step": "uses: actions/checkout",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "uses: pnpm/action-setup",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "uses: actions/setup-node",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Install (frozen lockfile)",
@@ -141,15 +141,15 @@
         },
         {
           "step": "uses: actions/checkout",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false' || needs.renderer-visual-scope.outputs.run_db_tests == 'true'"
         },
         {
           "step": "uses: pnpm/action-setup",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false' || needs.renderer-visual-scope.outputs.run_db_tests == 'true'"
         },
         {
           "step": "uses: actions/setup-node",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false' || needs.renderer-visual-scope.outputs.run_db_tests == 'true'"
         },
         {
           "step": "Install (frozen lockfile)",
@@ -238,15 +238,15 @@
         },
         {
           "step": "uses: actions/checkout",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "uses: pnpm/action-setup",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "uses: actions/setup-node",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Install (frozen lockfile)",
@@ -279,15 +279,15 @@
         },
         {
           "step": "uses: actions/checkout",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "uses: pnpm/action-setup",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "uses: actions/setup-node",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Install (frozen lockfile)",
@@ -398,11 +398,11 @@
         },
         {
           "step": "uses: actions/checkout",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_oci == 'true'"
         },
         {
           "step": "uses: actions/setup-node",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_oci == 'true'"
         },
         {
           "step": "Build and inspect immutable OCI runtime",
@@ -480,7 +480,7 @@
         },
         {
           "step": "uses: actions/checkout",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_temporal_go == 'true'"
         },
         {
           "step": "Native Temporal reader server（verified modules · offline race · build）",
@@ -505,11 +505,11 @@
         },
         {
           "step": "uses: pnpm/action-setup",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "uses: actions/setup-node",
-          "if": null
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Install (frozen lockfile)",

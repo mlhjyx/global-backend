@@ -11,15 +11,34 @@ AUDIENCE=global-backend:platform-temporal-test
 COMMON_GIT_DIRECTORY=$(git -C "${REPOSITORY_ROOT}" rev-parse --path-format=absolute --git-common-dir)
 DEFAULT_LOCK_FILE=${COMMON_GIT_DIRECTORY}/codex-task4c-platform-temporal.lock
 LOCK_FILE=${TEMPORAL_PLATFORM_TEST_LOCK_FILE:-${DEFAULT_LOCK_FILE}}
-case "${LOCK_FILE}" in
-  "${DEFAULT_LOCK_FILE}" | /tmp/codex-task4c-platform-temporal-lock-test.*/lifecycle.lock) ;;
-  *)
-    echo "platform Temporal disposable lock path is invalid" >&2
-    exit 1
-    ;;
-esac
+is_valid_test_lock_file() {
+  local candidate=$1
+  local lock_dir lock_base lock_parent lock_dir_base
+  local temp_root=${TMPDIR:-${TMP:-${TEMP:-/tmp}}}
+  while [[ "${temp_root}" != "/" && "${temp_root}" == */ ]]; do
+    temp_root=${temp_root%/}
+  done
+  lock_base=$(basename -- "${candidate}")
+  lock_dir=$(dirname -- "${candidate}")
+  lock_dir_base=$(basename -- "${lock_dir}")
+  lock_parent=$(dirname -- "${lock_dir}")
+  [[ "${lock_base}" == "lifecycle.lock" ]] || return 1
+  [[ "${lock_dir_base}" =~ ^codex-task4c-platform-temporal-lock-test\.[A-Za-z0-9._-]+$ ]] || return 1
+  [[ "${candidate}" == "${lock_parent}/${lock_dir_base}/lifecycle.lock" ]] || return 1
+  if [[ "${lock_parent}" == "/tmp" ]]; then
+    return 0
+  fi
+  if [[ -n "${temp_root}" && "${temp_root}" != "/" && "${temp_root}" == /* && "/${temp_root}/" != */../* && -d "${temp_root}" && ! -L "${temp_root}" && "${lock_parent}" == "${temp_root}" ]]; then
+    return 0
+  fi
+  return 1
+}
+if [[ "${LOCK_FILE}" != "${DEFAULT_LOCK_FILE}" ]] && ! is_valid_test_lock_file "${LOCK_FILE}"; then
+  echo "platform Temporal disposable lock path is invalid" >&2
+  exit 1
+fi
 LOCK_DIRECTORY=$(dirname -- "${LOCK_FILE}")
-if [[ ! -d ${LOCK_DIRECTORY} || -L ${LOCK_DIRECTORY} ]]; then
+if [[ ! -d ${LOCK_DIRECTORY} || -L ${LOCK_DIRECTORY} || -L ${LOCK_FILE} ]]; then
   echo "platform Temporal disposable lock directory is invalid" >&2
   exit 1
 fi

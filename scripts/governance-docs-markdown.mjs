@@ -31,7 +31,7 @@ export function githubSlugs(content) {
       .toLowerCase()
       .trim()
       .replace(/[^\p{L}\p{N}\s_-]/gu, "")
-      .replace(/\s+/g, "-");
+      .replace(/\s/g, "-");
     const count = occurrences.get(base) ?? 0;
     occurrences.set(base, count + 1);
     slugs.add(count === 0 ? base : `${base}-${count}`);

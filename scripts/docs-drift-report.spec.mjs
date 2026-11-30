@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { githubSlugs } from "./governance-docs-markdown.mjs";
 
 const script = fileURLToPath(new URL("./docs-drift-report.mjs", import.meta.url));
 
@@ -208,4 +209,41 @@ test("fails explicitly for incomplete diff arguments or a ref that cannot be rea
   const invalid = report(root, "--repo", "backend", "--base", "no-such-ref", "--head", head);
   assert.equal(invalid.status, 2);
   assert.match(invalid.stderr, /ERROR.*no-such-ref/);
+});
+
+test("preserves GitHub consecutive hyphens for Chinese headings, punctuation, and explicit dashes", (t) => {
+  const headings = [
+    "## 13. gain-saas 数据库与服务（PostgreSQL 16 合库 + systemd）",
+    "## 16. 社媒信号栈（changedetection.io / RSSHub，2026-11-10）",
+    "## Accessibility & Inclusion",
+    "## A -- B — 中文标题！",
+    "## 2026-11-30 · 标题（含 `code` 与 [链接](https://example.invalid)）",
+    "## 2026-11-30 · 标题（含 `code` 与 [链接](https://example.invalid)）",
+  ].join("\n");
+  const slugs = githubSlugs(headings);
+  assert.ok(slugs.has("13-gain-saas-数据库与服务postgresql-16-合库--systemd"));
+  assert.ok(slugs.has("16-社媒信号栈changedetectionio--rsshub2026-11-10"));
+  assert.ok(slugs.has("accessibility--inclusion"));
+  assert.ok(slugs.has("a----b--中文标题"));
+  assert.ok(slugs.has("2026-11-30--标题含-code-与-链接"));
+  assert.ok(slugs.has("2026-11-30--标题含-code-与-链接-1"));
+  assert.equal(slugs.has("accessibility-inclusion"), false);
+
+  const root = fixture(t);
+  write(root, "local-config/RUNBOOK.md", [
+    "# RUNBOOK",
+    "[§13](#13-gain-saas-数据库与服务postgresql-16-合库--systemd) · [§16](#16-社媒信号栈changedetectionio--rsshub2026-11-10)",
+    "## 13. gain-saas 数据库与服务（PostgreSQL 16 合库 + systemd）",
+    "## 16. 社媒信号栈（changedetection.io / RSSHub，2026-11-10）",
+    "",
+  ].join("\n"));
+  write(root, "gain-saas/apps/web/PRODUCT.md", "# Product\n\n## Accessibility & Inclusion\n");
+  write(root, "gain-saas/docs/engineering/ui-design-guidelines.md", [
+    "# Guidelines",
+    "[accessibility]: ../../apps/web/PRODUCT.md#accessibility--inclusion",
+    "",
+  ].join("\n"));
+  const result = report(root);
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.stdout, /WARN BROKEN_ANCHOR/);
 });
