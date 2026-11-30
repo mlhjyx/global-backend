@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -930,19 +929,31 @@ test("main canaries retain each SHA and PR scans have read-only access", async (
     }
   }
 
-  // Verify build-test bootstrap digest matches scripts/governance-ci-history.mjs and passes SCOPE_OUTPUTS.
-  const historyBytes = await readFile(
-    new URL("scripts/governance-ci-history.mjs", repositoryRoot),
-  );
-  const historySha256 = createHash("sha256").update(historyBytes).digest("hex");
+  // The aggregate runs scripts/governance-ci-history.mjs from the event base.
+  // The pinned digest only guards the one-time bootstrap (base has never had
+  // the script): it is frozen to the version first introduced on main by #1184
+  // (c230250a) and must not track later edits, which take effect only once they
+  // are on the base. The bootstrap branch must stay unreachable while the base
+  // has history for the script.
+  const FIRST_INTRODUCED_HISTORY_SHA256 =
+    "fe957aeac31f6f21edd9b7ed00bbd6bbd036ec7075bb7c8300df4e6c366975d5";
   const aggJob = jobBlock(ci, "build-test");
   const historyStep = namedStepBlock(
     aggJob,
     "Verify same-head run history and matrix receipts",
   );
   assert.ok(
-    historyStep.includes(`${historySha256}  history.mjs`),
-    "build-test bootstrap sha256 must match scripts/governance-ci-history.mjs",
+    historyStep.includes(`echo "${FIRST_INTRODUCED_HISTORY_SHA256}  history.mjs" | sha256sum -c -`),
+    "build-test bootstrap digest must stay frozen to the first-introduced history guard",
+  );
+  assert.ok(
+    historyStep.includes('contents/$path?ref=$BASE_SHA" > history.mjs'),
+    "build-test must run the history guard from the event base",
+  );
+  assert.match(
+    historyStep,
+    /prior=\$\(gh api "repos\/\$GITHUB_REPOSITORY\/commits\?sha=\$BASE_SHA&path=\$path&per_page=1" \| jq 'length'\)\n\s+test "\$prior" -eq 0/,
+    "bootstrap may only run when the base has no history for the history guard",
   );
   assert.match(
     historyStep,
