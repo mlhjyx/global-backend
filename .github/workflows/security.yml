@@ -94,3 +94,24 @@ jobs:
             gitleaks detect --source "$selftest_dir" --config "$TRUSTED_CONFIG" --log-opts="${base_sha}..${leak_sha}" --redact --no-banner --exit-code 42 >/dev/null 2>&1 || rc=$?
             test "$rc" -eq 42
           )
+
+      - name: P8 scan of synthetic runner-only input
+        shell: bash
+        env:
+          TRUSTED_CONFIG: ${{ runner.temp }}/trusted-gitleaks.toml
+          P8_SAMPLE: hit
+        run: |
+          set -euo pipefail
+          fixture_dir=$(mktemp -d "${RUNNER_TEMP}/p8-generic-input.XXXXXX")
+          report=$(mktemp "${RUNNER_TEMP}/p8-generic-report.XXXXXX")
+          trap 'rm -f "$fixture_dir/sample.txt" "$report"; rmdir "$fixture_dir"' EXIT
+          case "$P8_SAMPLE" in
+            hit) printf 'api_key = "P8Fictional%s"\n' "$(openssl rand -hex 18)" > "$fixture_dir/sample.txt" ;;
+            clean) printf 'P8 fictional sample removed\n' > "$fixture_dir/sample.txt" ;;
+            *) exit 2 ;;
+          esac
+          scan_status=0
+          gitleaks detect --no-git --source "$fixture_dir" --config "$TRUSTED_CONFIG" --redact --no-banner --exit-code 42 --report-format json --report-path "$report" || scan_status=$?
+          jq -c '{rules: [.[].RuleID]}' "$report"
+          echo "scanner_exit=$scan_status"
+          exit "$scan_status"
