@@ -298,6 +298,11 @@ Release Bundle 中的 `CHECK_RUN`、`GITHUB_REVIEW`、`SIGNED_AUTHORIZATION`、m
 
 ## 发布资格演练
 
-在 main 的 Actions 中选择 **Read-only release qualification**，填写当前 main 完整 SHA、runtime 或 temporal，以及期望的已发布 manifest digest。演练只读 GitHub、GHCR 和同一检出的签名回执。每个 context 绑定其 push workflow、attempt、job、App 与执行步骤。路径分类允许的跳过会列在结果中。缺证据时演练返回非零；正式签发仍使用原受保护入口。PR 6e 提供可验的双 main 巡检回执之前，资格始终为「缺巡检回执，资格不成立」。
+在 main 的 Actions 中选择 **Read-only release qualification**，填写待发布的实现提交、runtime 或 temporal，以及预期 manifest digest。产品负责人在实现提交的 push 检查结束后签名，按上文「发布授权签名」将 Bundle、回执、分离签名与审查记录经 PR squash 合入 main。
+
+1. 演练固定启动时受保护 main 的 SHA。dispatch、checkout 和实时 main 必须一致，main 提交须为实现提交的后代，具有一个父提交并对应本仓已合入 main 的 PR 结果。读取生效的 strict 检查及 squash 规则。
+2. 按实现 SHA 回读三个主线 push workflow 及各次 attempt。较早 attempt 的必需作业或其步骤失败会阻止发布资格。逐条核对当前 attempt 的 job、check ID、App 和执行步骤。若 CI 的五个 scope 有任一未执行，另查该实现 SHA 在 main 上已存在的 CI dispatch 或 schedule，核对五项 scope 全开及作业、步骤实跑回执。补充运行只证明执行，签名绑定的 check ID 始终来自 push。
+3. 按实现 SHA 核实镜像 revision、digest、签发者和 attestation。Temporal 的源文件也取自实现提交。授权材料只从已固定 main 提交的 Git 树读取。校验 PILOT/pilot 或 GA/production 的 Bundle、独立审查、签名、证据种类及其实现 SHA、环境、实物摘要与时效，再与 push 检查逐项比对。
+4. 结束时再次读取 main，期间前移则本次结果失效。缺证据时演练返回非零。PR 6e 提供可验的双 main 巡检回执之前，资格始终为「缺巡检回执，资格不成立」。正式签发继续使用原受保护入口。
 
 runtime 发布仅消费固定摘要的 `runtime-image-main`。更新固定值前，取受保护 main 的 CI push run 中 `main buildcache` 作业的 `Refresh runtime OCI buildcache` 步骤日志，核对成功的 `writing cache image manifest sha256:… done` 和写入 ref，再以该摘要读取 registry manifest 并重算 SHA-256。缓存不可取时使用冷构建，禁止回退到历史可写标签。首次固定值来自 [main 缓存写入回执](https://github.com/mlhjyx/global-backend/actions/runs/46342362041/job/141596805952)。Temporal 与 development candidate 发布没有 registry 缓存导入或导出。

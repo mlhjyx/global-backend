@@ -1,16 +1,22 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import {
   AGGREGATE_JOB_NAME,
   SCOPE_GUARD_STEP_NAME,
+  SCOPE_KEYS,
+  REQUIRED_CURRENT_JOBS,
+  OPTIONAL_NON_PR_JOBS,
   parseScopeOutputs,
   verifyReceipts,
 } from "./governance-ci-history.mjs";
-import { validateReleaseAuthorization } from "./release-authorization.mjs";
-import { validateRuntimeEvidence } from "./governance-evidence-provider-contracts.mjs";
+import {
+  checkAuthorization,
+  withSnapshot,
+} from "./release-qualification-authorization.mjs";
+export { checkAuthorization };
 import { sourceIdentity } from "./temporal-native-publication.mjs";
 
 const REPO = "mlhjyx/global-backend";
@@ -48,9 +54,31 @@ export function checkDispatch(dispatch, target, main) {
       dispatch.event === "workflow_dispatch" &&
       dispatch.ref === "refs/heads/main" &&
       SHA.test(target) &&
-      dispatch.sha === target &&
-      main === target,
-    "dispatch must be from this repository's current main at target SHA",
+      SHA.test(main) &&
+      dispatch.sha === main,
+    "dispatch must be from this repository's current main",
+  );
+}
+
+export function checkMainSuccessor(target, main, pulls) {
+  requireFact(
+    SHA.test(target) && SHA.test(main) && target !== main,
+    "authorization requires a later main commit",
+  );
+  command("git", ["merge-base", "--is-ancestor", target, main]);
+  const parents = command("git", ["show", "-s", "--format=%P", main]).trim();
+  requireFact(SHA.test(parents), "expected a single-parent squash result");
+  one(
+    pulls.filter(
+      (pr) =>
+        pr.state === "closed" &&
+        Number.isFinite(Date.parse(pr.merged_at)) &&
+        pr.merge_commit_sha === main &&
+        pr.base?.ref === "main" &&
+        pr.base?.repo?.full_name === REPO &&
+        SHA.test(pr.head?.sha) && pr.head.sha !== main,
+    ),
+    "authorization commit must be a merged main PR result",
   );
 }
 
@@ -77,10 +105,13 @@ export function checkRules(rules, contexts) {
   );
 }
 
-export function checkRun(run, workflow, workflowId, sha) {
+export function checkRun(run, workflow, workflowId, sha, event = "push") {
   requireFact(
     completed(run) &&
-      run.event === "push" &&
+      run.event === event &&
+      (event === "push" ||
+        (workflow === CI &&
+          ["schedule", "workflow_dispatch"].includes(event))) &&
       run.head_branch === "main" &&
       run.head_sha === sha &&
       run.repository?.full_name === REPO &&
@@ -97,7 +128,7 @@ export function checkRun(run, workflow, workflowId, sha) {
 
 // Key execution receipts per required context. A scoped skip must be present
 // as a skipped step and agree with the actual aggregate's validated outputs.
-export function requiredSteps(name, scopes) {
+export function requiredSteps(name, scopes, event = "push") {
   const steps = [];
   const add = (names, scope) => {
     if (scope)
@@ -157,17 +188,30 @@ export function requiredSteps(name, scopes) {
       ]);
       break;
     case "contracts · drift · lint · breaking":
-      add([SCOPE_GUARD_STEP_NAME, "Read immutable base contract"]);
+      add([SCOPE_GUARD_STEP_NAME]);
+      steps.push([
+        "Read immutable base contract",
+        event === "push" ? "success" : "skipped",
+      ]);
       add(
         [
           "Drift check（提交的 openapi.json 必须与代码一致且被跟踪）",
           "Export OpenAPI（code-first 单一真值）",
           "Spectral lint（error 级即失败）",
-          "oasdiff breaking（事件基线）",
-          "Publish breaking comparison report",
         ],
         "run_code",
       );
+      for (const step of [
+        "oasdiff breaking（事件基线）",
+        "Publish breaking comparison report",
+      ]) {
+        steps.push([
+          step,
+          event === "push" && scopes.run_code === "true"
+            ? "success"
+            : "skipped",
+        ]);
+      }
       if (scopes.run_code === "false")
         add(["Docs-only fast path（契约面未变化）"]);
       break;
@@ -182,6 +226,7 @@ export function requiredSteps(name, scopes) {
       add([
         "Compare candidate gates with the event base",
         "Verify gate decisions",
+        "Test release qualification readbacks",
         "Verify governance contracts and mutation tests",
         "Agent-team controller stdlib unittests",
       ]);
@@ -305,29 +350,98 @@ export function checkLeaf(job, scopes, contracts) {
   }
 }
 
-function readPush(workflow, sha, names) {
-  const endpoint = "actions/workflows/" + workflow.split("/").at(-1);
-  const workflowId = api(endpoint).id;
-  const matches = api(
-    endpoint + "/runs?event=push&branch=main&head_sha=" + sha + "&per_page=100",
-    true,
-  ).flatMap((page) => page.workflow_runs);
-  const run = one(matches, "expected exactly one push run for " + workflow);
-  checkRun(run, workflow, workflowId, sha);
-  const jobs = api(
-    "actions/runs/" +
-      run.id +
-      "/attempts/" +
-      run.run_attempt +
-      "/jobs?per_page=100",
-    true,
-  ).flatMap((page) => page.jobs);
-  const checks = api(
-    "check-suites/" +
-      run.check_suite_id +
-      "/check-runs?filter=all&per_page=100",
-    true,
-  ).flatMap((page) => page.check_runs);
+export function pageRows(pages, key) {
+  const rows = pages.flatMap((page) => page[key]);
+  requireFact(
+    pages.length > 0 &&
+      pages.every(
+        (page) => Array.isArray(page[key]) && page.total_count === rows.length,
+      ) &&
+      rows.every((row) => positiveId(row.id)) &&
+      new Set(rows.map((row) => row.id)).size === rows.length,
+    "incomplete API pagination for " + key,
+  );
+  return rows;
+}
+
+export function checkPriorAttempt(run, attempt, jobs, names) {
+  const required =
+    run.path === CI
+      ? new Set([
+          ...names,
+          ...REQUIRED_CURRENT_JOBS,
+          "db tests · service Postgres",
+        ])
+      : names;
+  for (const name of required)
+    one(
+      jobs.filter((job) => job.name === name),
+      "incomplete prior attempt: " + name,
+    );
+  for (const job of jobs) {
+    requireFact(
+      job.run_id === run.id &&
+        job.run_attempt === attempt &&
+        job.head_sha === run.head_sha &&
+        job.head_branch === "main" &&
+        job.status === "completed",
+      "wrong prior attempt binding",
+    );
+    if (run.path === CI && OPTIONAL_NON_PR_JOBS.has(job.name)) continue;
+    requireFact(
+      ["success", "skipped"].includes(job.conclusion) &&
+        (job.conclusion === "skipped" ||
+          (Array.isArray(job.steps) && job.steps.length > 0)) &&
+        (job.steps ?? []).every((step) =>
+          ["success", "skipped", "neutral"].includes(step.conclusion),
+        ),
+      "prior attempt " + attempt + " failed: " + job.name,
+    );
+  }
+}
+
+function workflowRuns(endpoint, sha, event) {
+  return pageRows(
+    api(
+      endpoint +
+        "/runs?event=" +
+        event +
+        "&branch=main&head_sha=" +
+        sha +
+        "&per_page=100",
+      true,
+    ),
+    "workflow_runs",
+  );
+}
+
+function readRun(run, workflow, workflowId, sha, names, event) {
+  checkRun(run, workflow, workflowId, sha, event);
+  const attemptJobs = (attempt) =>
+    pageRows(
+      api(
+        "actions/runs/" +
+          run.id +
+          "/attempts/" +
+          attempt +
+          "/jobs?per_page=100",
+        true,
+      ),
+      "jobs",
+    );
+  for (let attempt = 1; attempt < run.run_attempt; attempt++) {
+    checkPriorAttempt(run, attempt, attemptJobs(attempt), names);
+  }
+  const jobs = attemptJobs(run.run_attempt);
+  const checks = pageRows(
+    api(
+      "check-suites/" +
+        run.check_suite_id +
+        "/check-runs?filter=all&per_page=100",
+      true,
+    ),
+    "check_runs",
+  );
   let scopes = {};
   if (workflow === CI) {
     const aggregate = checkContext(
@@ -351,7 +465,7 @@ function readPush(workflow, sha, names) {
       assert.deepEqual(parseScopeOutputs(json), scopes);
     const byName = new Map(jobs.map((j) => [j.name, j]));
     requireFact(byName.size === jobs.length, "duplicate CI lane");
-    verifyReceipts(byName, scopes, "push");
+    verifyReceipts(byName, scopes, event);
     const leafContracts = JSON.parse(
       readFileSync("scripts/fixtures/ci-required-leaf-steps.json", "utf8"),
     ).jobs;
@@ -359,28 +473,74 @@ function readPush(workflow, sha, names) {
       requireFact(
         job.run_attempt === run.run_attempt &&
           job.run_id === run.id &&
-          job.head_sha === sha,
+          job.head_sha === sha &&
+          job.head_branch === "main",
         "stale CI lane",
       );
       checkLeaf(job, scopes, leafContracts);
     }
   }
   const contexts = names.map((name) =>
-    checkContext(name, run, jobs, checks, requiredSteps(name, scopes)),
+    checkContext(name, run, jobs, checks, requiredSteps(name, scopes, event)),
   );
   const current = api("actions/runs/" + run.id);
-  checkRun(current, workflow, workflowId, sha);
+  checkRun(current, workflow, workflowId, sha, event);
   requireFact(
-    current.run_attempt === run.run_attempt,
+    current.id === run.id &&
+      current.check_suite_id === run.check_suite_id &&
+      current.run_attempt === run.run_attempt,
     "run was retried during readback",
   );
   return {
     workflow,
+    event,
     run: run.html_url,
     attempt: run.run_attempt,
     scopes,
     contexts,
   };
+}
+
+export function fullReleaseScope(scopes) {
+  return SCOPE_KEYS.every((key) => scopes[key] === "true");
+}
+
+function readPush(workflow, sha, names) {
+  const endpoint = "actions/workflows/" + workflow.split("/").at(-1);
+  const workflowId = api(endpoint).id;
+  const run = one(
+    workflowRuns(endpoint, sha, "push"),
+    "expected exactly one push run for " + workflow,
+  );
+  const push = readRun(run, workflow, workflowId, sha, names, "push");
+  if (workflow !== CI) return push;
+  return requireFullExecution(
+    push,
+    (event) => workflowRuns(endpoint, sha, event),
+    (candidate, event) =>
+      readRun(candidate, workflow, workflowId, sha, names, event),
+  );
+}
+
+export function requireFullExecution(push, candidates, verify) {
+  if (fullReleaseScope(push.scopes)) return push;
+  // Signed context IDs always come from the push, including after supplementation.
+  const rejected = [];
+  for (const event of ["workflow_dispatch", "schedule"]) {
+    for (const candidate of candidates(event)) {
+      try {
+        const full = verify(candidate, event);
+        requireFact(fullReleaseScope(full.scopes), "partial execution scope");
+        return { ...push, full_execution: full };
+      } catch (error) {
+        rejected.push(candidate.id + ": " + error.message);
+      }
+    }
+  }
+  throw new Error(
+    "missing verified full CI on target main SHA" +
+      (rejected.length ? ": " + rejected.slice(0, 3).join(", ") : ""),
+  );
 }
 
 export function checkImage(kind, sha, expected, digest, labels, sourceDigest) {
@@ -434,7 +594,11 @@ export async function readImage(kind, sha, expected) {
     command("docker", [...inspect, "--format", "{{json .Image}}", ref]),
   );
   const native =
-    kind === "temporal" ? await sourceIdentity(process.cwd(), sha) : null;
+    kind === "temporal"
+      ? await withSnapshot(sha, ["infra/temporal-platform"], (root) =>
+          sourceIdentity(root, sha),
+        )
+      : null;
   checkImage(
     kind,
     sha,
@@ -461,64 +625,6 @@ export async function readImage(kind, sha, expected) {
     "--deny-self-hosted-runners",
   ]);
   return { ref, revision: sha, signer };
-}
-
-function records(directory, suffix) {
-  return readdirSync(directory)
-    .filter((f) => f.endsWith(suffix))
-    .map((f) => JSON.parse(readFileSync(directory + "/" + f, "utf8")));
-}
-export function checkAuthorization(sha, digest, contexts) {
-  const bundle = one(
-    records("docs/releases", ".release.json").filter(
-      (b) =>
-        b.implementation_commit === sha &&
-        b.source?.repository === REPO &&
-        b.external_provenance?.status === "OWNER_SIGNED",
-    ),
-    "missing or ambiguous OWNER_SIGNED release bundle for SHA",
-  );
-  const { issues, authorization } = validateReleaseAuthorization(bundle);
-  requireFact(
-    !issues.length,
-    "release authorization invalid: " + issues.map((i) => i.code).join(","),
-  );
-  const signed = authorization.machine_check.contexts;
-  requireFact(
-    contexts.length > 0 && signed.length === contexts.length,
-    "missing live push checks for signed receipt",
-  );
-  for (const { name, run_id, url, conclusion } of contexts) {
-    const receipt = one(
-      signed.filter((c) => c.name === name),
-      "ambiguous signed context",
-    );
-    requireFact(
-      receipt.run_id === run_id &&
-        receipt.url === url &&
-        receipt.conclusion === conclusion,
-      "signed check differs from live push check " + name,
-    );
-  }
-  const evidence = records("docs/evidence/runtime", ".json");
-  requireFact(
-    bundle.evidence_ids?.length > 0,
-    "release bundle lacks RuntimeEvidence",
-  );
-  for (const id of bundle.evidence_ids) {
-    const item = one(
-      evidence.filter((e) => e.evidence_id === id),
-      "missing RuntimeEvidence",
-    );
-    requireFact(
-      validateRuntimeEvidence(item).eligible_for_promotion &&
-        item.commit === sha &&
-        item.environment === bundle.environment &&
-        item.artifact_digest === digest,
-      "RuntimeEvidence binding or freshness invalid",
-    );
-  }
-  return bundle.release_id;
 }
 
 // PR 6e has no deployed trusted producer/receipt contract yet. Operator input
@@ -554,7 +660,7 @@ async function main() {
   const policy = JSON.parse(
     readFileSync(".github/required-contexts.json", "utf8"),
   );
-  await observe("dispatch", () => {
+  const authoritySha = await observe("dispatch", () => {
     const mainSha = head();
     checkDispatch(
       {
@@ -567,13 +673,29 @@ async function main() {
       mainSha,
     );
     requireFact(
-      command("git", ["rev-parse", "HEAD"]).trim() === sha,
+      command("git", ["rev-parse", "HEAD"]).trim() === mainSha,
       "checkout mismatch",
+    );
+    checkMainSuccessor(
+      sha,
+      mainSha,
+      api("commits/" + mainSha + "/pulls?per_page=100"),
     );
     return mainSha;
   });
   await observe("ruleset", () => {
-    checkRules(api("rules/branches/main"), policy.required_contexts);
+    const rules = api("rules/branches/main");
+    checkRules(rules, policy.required_contexts);
+    const prRule = one(
+      rules.filter(
+        (rule) =>
+          rule.type === "pull_request" &&
+          rule.ruleset_id === 18617745 &&
+          rule.ruleset_source === REPO,
+      ),
+      "missing main PR rule",
+    );
+    assert.deepEqual(prRule.parameters.allowed_merge_methods, ["squash"]);
     return policy.external_ruleset_requirements.ruleset_id;
   });
   const contexts = [];
@@ -587,8 +709,21 @@ async function main() {
     if (push) contexts.push(...push.contexts);
   }
   await observe("registry", () => readImage(kind, sha, digest));
-  await observe("authorization", () => {
-    const release = checkAuthorization(sha, digest, contexts);
+  await observe("authorization", async () => {
+    requireFact(
+      authoritySha && report.checks.ruleset.status === "PASS",
+      "unverified protected main authorization source",
+    );
+    requireFact(
+      report.checks.registry.status === "PASS",
+      "missing attested image for evidence",
+    );
+    const release = await checkAuthorization(
+      authoritySha,
+      sha,
+      digest,
+      contexts,
+    );
     assert.deepEqual(
       contexts.map((c) => c.name).sort(),
       [...policy.required_contexts].sort(),
@@ -596,8 +731,11 @@ async function main() {
     return release;
   });
   await observe("main_at_end", () => {
-    requireFact(head() === sha, "main moved or historical target");
-    return sha;
+    requireFact(
+      head() === authoritySha,
+      "authorization main moved during readback",
+    );
+    return authoritySha;
   });
   report.qualified =
     Object.values(report.checks).every((c) => c.status === "PASS") &&

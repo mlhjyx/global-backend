@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       target_sha:
-        description: Exact current main commit
+        description: Implementation commit on protected main
         required: true
         type: string
       kind:
@@ -19,6 +19,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
   actions: read
   checks: read
   packages: read
@@ -37,10 +38,15 @@ jobs:
           set -euo pipefail
           test "$GITHUB_REPOSITORY" = mlhjyx/global-backend
           test "$GITHUB_REF" = refs/heads/main
-          test "$GITHUB_SHA" = "$TARGET_SHA"
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
       - name: Read registry, push, ruleset and signed evidence
         env:
           GH_TOKEN: ${{ github.token }}

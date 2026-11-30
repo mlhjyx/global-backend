@@ -197,3 +197,98 @@ test("only the classifier can mark a required leaf step inapplicable", async () 
   );
   assert.throws(() => checkLeaf(skipped, {}, contracts));
 });
+
+test("release scope requires every heavy lane for docs-only and narrow pushes", async () => {
+  const { fullReleaseScope } = await import("./release-qualification.mjs");
+  const full = Object.fromEntries(
+    [
+      "run_code",
+      "run_db_tests",
+      "run_oci",
+      "run_temporal_go",
+      "run_visual",
+    ].map((key) => [key, "true"]),
+  );
+  assert.equal(fullReleaseScope(full), true);
+  assert.equal(fullReleaseScope({}), false);
+  for (const key of Object.keys(full)) {
+    assert.equal(fullReleaseScope({ ...full, [key]: "false" }), false);
+  }
+});
+
+test("prior failed security and governance attempts disqualify a green rerun", async () => {
+  const { checkPriorAttempt } = await import("./release-qualification.mjs");
+  for (const context of [name, "governance · traceability · release"]) {
+    const prior = { ...job, name: context, run_attempt: 1 };
+    checkPriorAttempt(run, 1, [prior], [context]);
+    assert.throws(() =>
+      checkPriorAttempt(
+        run,
+        1,
+        [{ ...prior, steps: [{ name: "test", conclusion: "failure" }] }],
+        [context],
+      ),
+    );
+    assert.throws(() => checkPriorAttempt(run, 1, [], [context]));
+  }
+});
+
+test("only verified same-SHA main CI execution supplements a scoped push", async () => {
+  const { requireFullExecution, pageRows } =
+    await import("./release-qualification.mjs");
+  const full = Object.fromEntries(
+    [
+      "run_code",
+      "run_db_tests",
+      "run_oci",
+      "run_temporal_go",
+      "run_visual",
+    ].map((key) => [key, "true"]),
+  );
+  const ci = ".github/workflows/ci.yml";
+  const dispatch = { ...run, event: "workflow_dispatch", path: ci };
+  const verify = (candidate, event) => {
+    checkRun(candidate, ci, 9, sha, event);
+    return { contexts: ["manual-check"], scopes: full };
+  };
+  for (const scopes of [
+    Object.fromEntries(Object.keys(full).map((key) => [key, "false"])),
+    { ...full, run_temporal_go: "false" },
+  ]) {
+    const push = { contexts: ["push-check"], scopes };
+    assert.throws(() => requireFullExecution(push, () => [], verify));
+    for (const patch of [
+      { head_sha: "2".repeat(40) },
+      { event: "pull_request" },
+      { head_branch: "branch" },
+      { path: workflow },
+    ]) {
+      assert.throws(() =>
+        requireFullExecution(push, () => [{ ...dispatch, ...patch }], verify),
+      );
+    }
+    const result = requireFullExecution(push, () => [dispatch], verify);
+    assert.deepEqual(result.contexts, push.contexts);
+    assert.deepEqual(result.full_execution.scopes, full);
+    assert.throws(() =>
+      requireFullExecution(
+        push,
+        () => [dispatch],
+        () => push,
+      ),
+    );
+  }
+  for (const event of ["schedule", "workflow_dispatch"]) {
+    const steps = new Map(
+      requiredSteps("contracts · drift · lint · breaking", full, event),
+    );
+    assert.equal(steps.get("Read immutable base contract"), "skipped");
+    assert.equal(steps.get("Spectral lint（error 级即失败）"), "success");
+  }
+  assert.throws(() =>
+    pageRows([{ jobs: [{ id: 1 }], total_count: 2 }], "jobs"),
+  );
+  assert.throws(() =>
+    pageRows([{ jobs: [{ id: 1 }, { id: 1 }], total_count: 2 }], "jobs"),
+  );
+});
