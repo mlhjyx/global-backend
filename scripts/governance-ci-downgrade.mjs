@@ -683,10 +683,14 @@ function parseTopLevelSurface(lines, endIndex) {
           }
         }
       } else if (key === "permissions") {
-        section = "permissions";
         surface.hasTopPermissions = true;
         const scalar = yamlScalar(rawVal);
-        if (scalar) surface.topPermissionsScalar = /^\{\s*\}$/.test(scalar) ? "{}" : scalar;
+        if (scalar) {
+          surface.topPermissionsScalar = /^\{\s*\}$/.test(scalar) ? "{}" : scalar;
+          section = null;
+        } else {
+          section = "permissions";
+        }
       } else if (key === "concurrency") {
         section = "concurrency";
       } else if (key === "defaults") {
@@ -694,6 +698,13 @@ function parseTopLevelSurface(lines, endIndex) {
       } else {
         section = null;
       }
+      continue;
+    }
+    if (!/^\s/.test(line)) {
+      section = null;
+      currentTrigger = null;
+      triggerListKey = null;
+      inDefaultsRun = false;
       continue;
     }
 
@@ -833,7 +844,7 @@ function loadWithYamlOracle(text) {
   return yamlOracleCache.get(text);
 }
 
-function workflowCrossCheckDiffs(surface, doc) {
+export function workflowCrossCheckDiffs(surface, doc) {
   const diffs = [];
   const str = (value) => (value === undefined || value === null ? null : value);
   const list = (value) =>
@@ -856,7 +867,7 @@ function workflowCrossCheckDiffs(surface, doc) {
       same(`${label} permissions`, mapObject(map), value);
       same(`${label} permissions scalar`, scalar, null);
     } else {
-      same(`${label} permissions`, scalar, str(value));
+      same(`${label} permissions`, [scalar, mapObject(map)], [str(value), {}]);
     }
   };
   if (doc === null || doc === undefined) {

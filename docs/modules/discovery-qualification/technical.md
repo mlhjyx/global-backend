@@ -6,7 +6,7 @@
 > 模块产品说明：[product.md](product.md)
 > SaaS 任务和后端 run 各有状态，以事务事件投影终态。近期开关与终态修复见[当前状态](../../status/current.md)；旧计划中的性能数字和验收批次按原日期解读。
 
-> 下文为 **2026-11-04 历史初稿版本**，保留 2026-11-02 起草、11-04 补录的实现与设计口径。现行入口见[当前架构](../../architecture/current.md)及[待验证台账](../../status/pending-verification.md) `PV-005`。寻源 v3 依工作区《租户获客旧执行预算退役规格》`/global/deliverables/acquisition-legacy-budget-retirement-spec-2026-11-27.md`，仓内实施入口见[寻源 v3 变更记录](../../roadmap/changelog.md#2026-11-27-接通寻源-v3-受理原生派发与费用回执-1141)。
+> 下文为 **2026-11-04 历史初稿版本**，保留 2026-11-02 起草、11-04 补录的实现与设计口径。现行入口见[当前架构](../../architecture/current.md)及[待验证台账](../../status/pending-verification.md) `PV-005`。寻源 v3 依工作区《租户获客旧执行预算退役规格》`/global/deliverables/acquisition-legacy-budget-retirement-spec-2026-11-27.md`，仓内实施入口见[寻源 v3 变更记录](../../roadmap/changelog.md#2026-11-27--接通寻源-v3-受理原生派发与费用回执-1141)。
 
 ## 1. 变更历史
 
