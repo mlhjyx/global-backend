@@ -84,12 +84,11 @@ export function checkMainSuccessor(target, main, pulls) {
 }
 
 function checkProtectedRules(rules, contexts) {
-  for (const type of ["deletion", "non_fast_forward"]) {
-    requireFact(
-      rules.some((r) => r.type === type),
-      "missing main rule: " + type,
-    );
-  }
+  assert.deepEqual(
+    rules.map((rule) => rule.type).sort(),
+    ["deletion", "non_fast_forward", "pull_request", "required_status_checks"],
+    "unexpected main protection rules",
+  );
   const pr = one(
     rules.filter((r) => r.type === "pull_request"),
     "expected one main PR rule",
@@ -121,14 +120,17 @@ function checkProtectedRules(rules, contexts) {
 
 export function checkRules(effectiveRules, contexts, detail) {
   // Bind the detail response to the ruleset actually protecting main.
-  const status = one(
-    effectiveRules.filter((r) => r.type === "required_status_checks"),
-    "expected one effective main status rule",
+  requireFact(
+    effectiveRules.length > 0 &&
+      effectiveRules.every(
+        (rule) =>
+          rule.ruleset_id === MAIN_RULESET_ID &&
+          rule.ruleset_source_type === "Repository" &&
+          rule.ruleset_source === REPO,
+      ),
+    "main rules must all come from this repository's protect-main ruleset",
   );
-  const fromMain = (r) =>
-    r.ruleset_id === MAIN_RULESET_ID && r.ruleset_source === REPO;
-  requireFact(fromMain(status), "wrong main ruleset");
-  checkProtectedRules(effectiveRules.filter(fromMain), contexts);
+  checkProtectedRules(effectiveRules, contexts);
   requireFact(
     detail.id === MAIN_RULESET_ID &&
       detail.source === REPO &&
@@ -140,7 +142,7 @@ export function checkRules(effectiveRules, contexts, detail) {
   checkProtectedRules(detail.rules, contexts);
   const bypassReason = "只读身份无法验证绕过名单（需具备写权限的可信来源）";
   requireFact(Array.isArray(detail.bypass_actors), bypassReason);
-  requireFact(detail.bypass_actors.length === 0, bypassReason + "；规则集已列出绕过主体");
+  requireFact(detail.bypass_actors.length === 0, "绕过名单非空");
 }
 
 export function checkRun(run, workflow, workflowId, sha, event = "push") {
@@ -476,19 +478,15 @@ export function readRun(
       "jobs",
     );
   for (let attempt = 1; attempt < run.run_attempt; attempt++) {
-    if (event !== "push") {
-      const prior = read("actions/runs/" + run.id + "/attempts/" + attempt);
-      requireFact(
-        completed(prior) &&
-          prior.id === run.id &&
-          prior.run_attempt === attempt,
-        "prior full CI attempt " +
-          attempt +
-          " failed or mismatched for run " +
-          run.id,
-      );
-      checkRun(prior, workflow, workflowId, sha, event);
-    }
+    const prior = read("actions/runs/" + run.id + "/attempts/" + attempt);
+    requireFact(
+      completed(prior) && prior.id === run.id && prior.run_attempt === attempt,
+      "prior workflow attempt " +
+        attempt +
+        " failed or mismatched for run " +
+        run.id,
+    );
+    checkRun(prior, workflow, workflowId, sha, event);
     checkPriorAttempt(run, attempt, attemptJobs(attempt), names);
   }
   const jobs = attemptJobs(run.run_attempt);

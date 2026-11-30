@@ -6,6 +6,7 @@ import {
   checkRun,
   checkContext,
   checkRules,
+  readRun,
   checkImage,
   requiredSteps,
   patrolStatus,
@@ -114,7 +115,7 @@ test("context needs exact attempt job, App, suite and successful execution recei
   ])
     assert.throws(() => verify([job], [{ ...check, ...patch }]));
 });
-test("effective ruleset binds every context to the Actions App", () => {
+function rulesFixture() {
   const rule = {
     type: "required_status_checks",
     ruleset_id: 18617745,
@@ -131,6 +132,7 @@ test("effective ruleset binds every context to the Actions App", () => {
   ];
   const effective = [rule, ...protections].map((r) => ({
     ...r,
+    ruleset_source_type: "Repository",
     ruleset_id: 18617745,
     ruleset_source: repo,
   }));
@@ -145,13 +147,12 @@ test("effective ruleset binds every context to the Actions App", () => {
   };
   const verify = (patch = {}, active = effective) =>
     checkRules(active, [name], { ...detail, ...patch });
+  return { rule, protections, effective, detail, verify };
+}
+test("effective ruleset binds every context to the Actions App", () => {
+  const { rule, protections, effective, detail, verify } = rulesFixture();
   verify();
-  for (const bypass_actors of [
-    undefined,
-    null,
-    {},
-    [{ actor_type: "RepositoryRole" }],
-  ]) {
+  for (const bypass_actors of [undefined, null, {}]) {
     assert.throws(() => verify({ bypass_actors }), /只读身份无法验证绕过名单/);
   }
   for (const type of ["deletion", "non_fast_forward", "pull_request"]) {
@@ -197,6 +198,80 @@ test("effective ruleset binds every context to the Actions App", () => {
     );
   }
 });
+test("a second repository ruleset with a permissive PR rule blocks qualification", () => {
+  const { effective, verify } = rulesFixture();
+  const other = {
+    ...effective.find((r) => r.type === "pull_request"),
+    ruleset_id: 99999999,
+    parameters: { allowed_merge_methods: ["squash", "merge", "rebase"] },
+  };
+  assert.throws(() => verify({}, [...effective, other]));
+});
+test("every effective rule must identify the expected repository ruleset", () => {
+  const { effective, verify } = rulesFixture();
+  for (const patch of [
+    { ruleset_source_type: "BranchProtection" },
+    { ruleset_source_type: undefined },
+    { ruleset_source: "other/repo" },
+  ]) {
+    assert.throws(() =>
+      verify(
+        {},
+        effective.map((r) => (r.type === "deletion" ? { ...r, ...patch } : r)),
+      ),
+    );
+  }
+});
+test("a merge queue rule is rejected in either view of protect-main", () => {
+  const { effective, detail, verify } = rulesFixture();
+  const queue = { type: "merge_queue", parameters: { merge_method: "MERGE" } };
+  assert.throws(() =>
+    verify({}, [...effective, { ...effective[0], ...queue }]),
+  );
+  assert.throws(() => verify({ rules: [...detail.rules, queue] }));
+});
+test("a visible nonempty bypass list has its own rejection reason", () => {
+  const { verify } = rulesFixture();
+  assert.throws(
+    () => verify({ bypass_actors: [{ actor_type: "RepositoryRole" }] }),
+    {
+      message: "绕过名单非空",
+    },
+  );
+});
+
+test("push reruns require successful historical run conclusions even when jobs are green", () => {
+  const verify = (prior) => {
+    const responses = new Map([
+      ["actions/runs/1/attempts/1", prior],
+      [
+        "actions/runs/1/attempts/1/jobs?per_page=100",
+        [{ total_count: 1, jobs: [{ ...job, run_attempt: 1 }] }],
+      ],
+      [
+        "actions/runs/1/attempts/2/jobs?per_page=100",
+        [{ total_count: 1, jobs: [job] }],
+      ],
+      [
+        "check-suites/7/check-runs?filter=all&per_page=100",
+        [{ total_count: 1, check_runs: [check] }],
+      ],
+      ["actions/runs/1", run],
+    ]);
+    return readRun(run, workflow, 9, sha, [name], "push", (path) => {
+      assert.ok(responses.has(path), path);
+      return responses.get(path);
+    });
+  };
+  const prior = { ...run, run_attempt: 1 };
+  assert.equal(verify(prior).attempt, 2);
+  assert.throws(
+    () => verify({ ...prior, conclusion: "failure" }),
+    /prior .*attempt 1/,
+  );
+  assert.throws(() => verify({ ...prior, head_sha: "2".repeat(40) }));
+});
+
 test("registry digest and OCI revision must both match", () => {
   const digest = "sha256:" + "a".repeat(64);
   const labels = {
@@ -350,8 +425,7 @@ test("only verified same-SHA main CI execution supplements a scoped push", async
 });
 
 test("a clean dispatch cannot hide a failed candidate or an earlier failed attempt", async () => {
-  const { requireFullExecution, readRun } =
-    await import("./release-qualification.mjs");
+  const { requireFullExecution } = await import("./release-qualification.mjs");
   const ci = ".github/workflows/ci.yml";
   const scopes = {
     run_code: "true",
@@ -414,7 +488,7 @@ test("a clean dispatch cannot hide a failed candidate or an earlier failed attem
           });
         },
       ),
-    /prior full CI attempt 1/,
+    /prior workflow attempt 1/,
   );
   assert.deepEqual(seen, ["actions/runs/2/attempts/1"]);
 });
