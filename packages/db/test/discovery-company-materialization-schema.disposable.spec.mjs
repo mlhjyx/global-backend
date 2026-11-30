@@ -354,3 +354,8 @@ describe('Discovery company materialization Release A schema', { concurrency: fa
       ids.otherWorkspace)), `${ids.otherWorkspace}\n0`);
   });
 });
+
+it('P8 isolated shard 2 synthetic input', () => {
+  const shardReceipt = 'P8_SYNTHETIC_INCOMPLETE';
+  assert.equal(shardReceipt, 'P8_SYNTHETIC_COMPLETE');
+});

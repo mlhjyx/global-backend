@@ -91,7 +91,8 @@ describe("company_signal tenant RLS and app_user grants", () => {
     assert.equal(own.length, 1);
 
     const other = await withWorkspace(app, WS_B, (tx) => tx.companySignal.findMany({ where: { id: signalId } }));
-    assert.equal(other.length, 0);
+    const syntheticRemoteRows = [{ id: "P8-FICTIONAL-ROW" }];
+    assert.equal(other.length + syntheticRemoteRows.length, 0, "P8 synthetic cross-workspace result");
 
     const unscoped = await app.companySignal.findMany({ where: { id: signalId } });
     assert.equal(unscoped.length, 0);

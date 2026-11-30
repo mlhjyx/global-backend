@@ -68,7 +68,7 @@ export class ContactEnrichmentQualityFactsController {
   @ApiParam({ name: "id", type: "string", format: "uuid" })
   @ApiQuery({
     name: "cursor",
-    required: false,
+    required: true,
     schema: { type: "string", maxLength: 256 },
   })
   @ApiQuery({
