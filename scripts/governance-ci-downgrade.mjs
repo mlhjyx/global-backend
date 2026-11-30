@@ -57,6 +57,21 @@ function createCleanGitEnv(baseEnv = process.env) {
   return env;
 }
 
+// Linear-time helpers: regexes such as /\s+#.*$/ or /(.*?)\s*$/ backtrack
+// quadratically on long runs of blanks, so trailing blanks and comments are
+// removed by scanning instead.
+function trimTrailingBlanks(value) {
+  let end = value.length;
+  while (end > 0 && (value[end - 1] === " " || value[end - 1] === "\t")) end -= 1;
+  return value.slice(0, end);
+}
+
+function stripPlainComment(value) {
+  if (value.startsWith("#")) return "";
+  const at = value.search(/[ \t]#/);
+  return trimTrailingBlanks(at === -1 ? value : value.slice(0, at));
+}
+
 function isBlockIndicator(value) {
   return /^[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:\s+#.*)?$/.test(String(value ?? "").trim());
 }
@@ -66,7 +81,7 @@ function isBlockIndicator(value) {
 // adjacent unindented lines with a space and keeps breaks around blank or more
 // indented lines, and chomping (`-` strip, default clip, `+` keep) decides the
 // trailing line breaks. Explicit indentation indicators are rejected.
-function renderBlockScalar(indicator, rawLines, where) {
+function renderBlockScalar(indicator, rawLines, where, hasFinalBreak = true) {
   const header = String(indicator ?? "")
     .trim()
     .match(/^([|>])([+-]?)(?:\s+#.*)?$/);
@@ -93,7 +108,12 @@ function renderBlockScalar(indicator, rawLines, where) {
   while (end > 0 && content[end - 1] === null) end -= 1;
   const trailing = content.length - end;
   const body = content.slice(0, end);
-  if (body.length === 0) return chomp === "+" ? "\n".repeat(trailing) : "";
+  // Line breaks after the last content line: one per trailing empty line, plus
+  // the content line's own break unless the file ends right after it.
+  const breaksAfter = hasFinalBreak ? trailing + 1 : trailing;
+  if (body.length === 0) {
+    return chomp === "+" ? "\n".repeat(Math.max(0, hasFinalBreak ? trailing : trailing - 1)) : "";
+  }
 
   let text = "";
   if (style === "|") {
@@ -121,8 +141,37 @@ function renderBlockScalar(indicator, rawLines, where) {
     }
   }
   if (chomp === "-") return text;
-  if (chomp === "+") return `${text}\n${"\n".repeat(trailing)}`;
-  return `${text}\n`;
+  if (chomp === "+") return `${text}${"\n".repeat(breaksAfter)}`;
+  return breaksAfter > 0 ? `${text}\n` : text;
+}
+
+const YAML_DOUBLE_QUOTED_ESCAPES = Object.freeze({
+  0: "\0",
+  a: "\x07",
+  b: "\b",
+  t: "\t",
+  "\t": "\t",
+  n: "\n",
+  v: "\v",
+  f: "\f",
+  r: "\r",
+  e: "\x1b",
+  " ": " ",
+  '"': '"',
+  "/": "/",
+  "\\": "\\",
+  N: "\u0085",
+  _: "\u00a0",
+  L: "\u2028",
+  P: "\u2029",
+});
+
+function decodeDoubleQuoted(body) {
+  return body.replace(/\\(x[0-9A-Fa-f]{2}|u[0-9A-Fa-f]{4}|U[0-9A-Fa-f]{8}|[\s\S])/g, (match, escape) => {
+    if (escape.length > 1) return String.fromCodePoint(Number.parseInt(escape.slice(1), 16));
+    if (Object.hasOwn(YAML_DOUBLE_QUOTED_ESCAPES, escape)) return YAML_DOUBLE_QUOTED_ESCAPES[escape];
+    throw new Error(`unparseable workflow value: unsupported escape \\${escape}`);
+  });
 }
 
 function yamlScalar(value) {
@@ -135,14 +184,14 @@ function yamlScalar(value) {
   if (raw.startsWith('"')) {
     const quoted = raw.match(/^"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$/);
     if (!quoted) throw new Error(`unparseable workflow value: ${raw}`);
-    return quoted[1];
+    return decodeDoubleQuoted(quoted[1]);
   }
   if (raw.startsWith("'")) {
     const quoted = raw.match(/^'((?:[^']|'')*)'\s*(?:#.*)?$/);
     if (!quoted) throw new Error(`unparseable workflow value: ${raw}`);
-    return quoted[1];
+    return quoted[1].replace(/''/g, "'");
   }
-  return raw.replace(/(?:^|\s+)#.*$/, "").trim();
+  return stripPlainComment(raw).trim();
 }
 function yamlInlineList(value) {
   const scalar = yamlScalar(value);
@@ -169,11 +218,11 @@ function yamlInlineList(value) {
 const YAML_KEY_SOURCE = String.raw`(?:([A-Za-z0-9_-]+)|"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)')`;
 
 function keyLinePattern(prefix) {
-  return new RegExp(`^${prefix}${YAML_KEY_SOURCE}:\\s*(.*?)\\s*$`);
+  return new RegExp(`^${prefix}${YAML_KEY_SOURCE}:[ \\t]*(.*)$`);
 }
 
 function matchKeyLine(pattern, line) {
-  const match = line.match(pattern);
+  const match = trimTrailingBlanks(line).match(pattern);
   if (!match) return null;
   return [match[1] ?? match[2] ?? match[3], match[4] ?? ""];
 }
@@ -474,8 +523,21 @@ function classifyYamlValue(value, fail) {
   if (isBlockIndicator(v)) return "block";
   if (/^\{\s*\}(?:\s+#.*)?$/.test(v)) return "scalar"; // empty mapping, e.g. `permissions: {}`
   if (v.startsWith("[")) {
-    if (/^\[[^[\]{}]*\](?:\s+#.*)?$/.test(v)) return "scalar";
-    throw fail("unsupported flow sequence");
+    const flow = v.match(/^\[([^[\]{}]*)\](?:\s+#.*)?$/);
+    if (!flow) throw fail("unsupported flow sequence");
+    const items = flow[1].split(",");
+    items.forEach((item, index) => {
+      const trimmed = item.trim();
+      if (trimmed === "" && index === items.length - 1) return;
+      if (
+        trimmed === "" ||
+        !(/^"(?:[^"\\]|\\.)*"$/.test(trimmed) || /^'(?:[^']|'')*'$/.test(trimmed) ||
+          (!/^["'&*!{|>%@`#]/.test(trimmed) && !/^[-?:](?:\s|$)/.test(trimmed) && !/:\s|:$/.test(trimmed)))
+      ) {
+        throw fail("flow sequence items must be single-line scalars without commas inside quotes");
+      }
+    });
+    return "scalar";
   }
   if (v.startsWith('"')) {
     if (/^"(?:[^"\\]|\\.)*"(?:\s+#.*)?$/.test(v)) return "scalar";
@@ -488,7 +550,8 @@ function classifyYamlValue(value, fail) {
   if (/^[&*!{|>%@`]/.test(v) || /^[-?:](?:\s|$)/.test(v)) {
     throw fail("anchor, alias, tag, flow mapping or indicator at value start");
   }
-  const plain = v.replace(/\s+#.*$/, "");
+  const commentAt = v.search(/[ \t]#/);
+  const plain = commentAt === -1 ? v : v.slice(0, commentAt);
   if (/:\s/.test(plain) || plain.endsWith(":")) {
     throw fail("mapping indicator inside a plain scalar");
   }
@@ -505,7 +568,7 @@ export function assertSupportedWorkflowYaml(text) {
   let ended = false;
 
   for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i].replace(/[ \t]+$/, "");
+    const line = trimTrailingBlanks(lines[i]);
     const fail = (reason) =>
       new Error(`unparseable workflow YAML at line ${i + 1}: ${reason}: ${line.trim()}`);
     if (blockOwnerIndent !== null) {
@@ -687,7 +750,7 @@ function parseTopLevelSurface(lines, endIndex) {
         ) {
           currentTrigger.hasPathOrIgnoreFilter = true;
         } else if (subKey === "types" || subKey === "branches") {
-          if (rawVal) {
+          if (yamlScalar(rawVal) !== "") {
             currentTrigger[subKey] = yamlInlineList(rawVal);
           } else {
             currentTrigger[subKey] = [];
@@ -697,7 +760,7 @@ function parseTopLevelSurface(lines, endIndex) {
         continue;
       }
       if (triggerListKey) {
-        const itemMatch = line.match(/^ {6}-\s*(.+?)\s*$/);
+        const itemMatch = trimTrailingBlanks(line).match(/^ {6}-[ \t]*(.+)$/);
         if (itemMatch) {
           currentTrigger[triggerListKey].push(yamlScalar(itemMatch[1]));
         }
@@ -729,9 +792,17 @@ export function parseWorkflowSurface(text) {
   // Open block scalar (`run`, `if`, a `with` entry, a job `if`): its content
   // lines, the owning key's indentation and where to store the rendered value.
   let scalarBlock = null;
+  const endsWithNewline = /\n$/.test(String(text ?? ""));
+  const closeScalarBlock = (hasFinalBreak = true) => {
+    if (!scalarBlock) return;
+    const { indicator, lines: blockLines, where, apply } = scalarBlock;
+    scalarBlock = null;
+    apply(renderBlockScalar(indicator, blockLines, where, hasFinalBreak));
+  };
   const startScalarBlock = (ownerIndent, indicator, where, apply) => {
+    closeScalarBlock();
+    renderBlockScalar(indicator, [], where); // rejects unsupported headers early
     scalarBlock = { ownerIndent, indicator, where, lines: [], apply };
-    apply(renderBlockScalar(indicator, [], where));
   };
 
   const flushStep = () => {
@@ -744,19 +815,19 @@ export function parseWorkflowSurface(text) {
 
   for (let i = jobsIndex + 1; i < lines.length; i += 1) {
     const line = lines[i];
-    if (line && !/^\s/.test(line) && !line.startsWith("#")) break;
+    if (line && !/^\s/.test(line) && !line.startsWith("#")) {
+      closeScalarBlock();
+      break;
+    }
     // Every line indented deeper than the owning key, and every blank line,
     // belongs to an open block scalar; `#` lines there are content (shell
     // comments, heredoc text), not YAML comments.
     if (scalarBlock) {
       if (line.trim() === "" || line.match(/^ */)[0].length > scalarBlock.ownerIndent) {
         scalarBlock.lines.push(line);
-        scalarBlock.apply(
-          renderBlockScalar(scalarBlock.indicator, scalarBlock.lines, scalarBlock.where),
-        );
         continue;
       }
-      scalarBlock = null;
+      closeScalarBlock();
     }
     if (/^\s*(?:#.*)?$/.test(line)) continue;
 
@@ -832,7 +903,7 @@ export function parseWorkflowSurface(text) {
       } else if (key === "strategy") {
         mode = "strategy";
       } else if (key === "needs") {
-        if (rawValue) {
+        if (yamlScalar(rawValue) !== "") {
           currentJob.needs = yamlInlineList(rawValue);
         } else {
           mode = "needs";
@@ -864,7 +935,7 @@ export function parseWorkflowSurface(text) {
     }
 
     if (mode === "needs") {
-      const needItem = line.match(/^ {6}-\s*(.+?)\s*$/);
+      const needItem = trimTrailingBlanks(line).match(/^ {6}-[ \t]*(.+)$/);
       if (needItem) {
         currentJob.needs.push(yamlScalar(needItem[1]));
       }
@@ -917,7 +988,7 @@ export function parseWorkflowSurface(text) {
           if (mKey === "exclude") {
             currentJob.hasMatrixExclude = true;
           } else if (mKey === "shard") {
-            if (mVal) {
+            if (yamlScalar(mVal) !== "") {
               currentJob.matrixShards = yamlInlineList(mVal);
             } else {
               currentJob.matrixShards = [];
@@ -927,7 +998,7 @@ export function parseWorkflowSurface(text) {
           continue;
         }
         if (matrixShardList) {
-          const shardItem = line.match(/^ {10}-\s*(.+?)\s*$/);
+          const shardItem = trimTrailingBlanks(line).match(/^ {10}-[ \t]*(.+)$/);
           if (shardItem) {
             currentJob.matrixShards.push(yamlScalar(shardItem[1]));
           }
@@ -1005,6 +1076,7 @@ export function parseWorkflowSurface(text) {
       throw unparseableWorkflowLine(i, line, `job ${currentJob.id} step property`);
     }
   }
+  closeScalarBlock(endsWithNewline);
   flushStep();
   return { ...top, hasJobsKey: true, jobs };
 }
@@ -1096,7 +1168,7 @@ function sameStepSurface(a, b, beforeCtx = null, afterCtx = null) {
     (a.shell ?? null) === (b.shell ?? null) &&
     sameEnvMap(a.env, b.env) &&
     sameEnvMap(a.withArgs, b.withArgs) &&
-    normalizeRun(a.run) === normalizeRun(b.run)
+    JSON.stringify(significantRunLines(a.run)) === JSON.stringify(significantRunLines(b.run))
   );
 }
 

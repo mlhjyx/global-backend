@@ -1096,3 +1096,58 @@ test("fail-closed guard steps reject added commands and env while block scalars 
   assert.equal(runOf(["        run: |", "", "          after-blank"]), "\nafter-blank\n");
   assert.throws(() => runOf(["        run: |2", "          a"]), /explicit indentation indicators/);
 });
+
+test("workflow parser reads list headers with comments, final lines without a newline and quoted escapes as YAML does", () => {
+  const job = (lines, ending = "\n") =>
+    ciDowngrade
+      .parseWorkflowSurface(["on: push", "jobs:", "  example:", ...lines].join("\n") + ending)
+      .jobs.get("example");
+
+  // r7: a comment after a list header is not an inline value.
+  assert.deepEqual(job(["    needs: # deps", "      - prepare", "    steps:", "      - run: echo"]).needs, ["prepare"]);
+  assert.deepEqual(
+    job(["    strategy:", "      matrix:", "        shard: # s", "          - 1", "          - 2", "    steps:", "      - run: echo"]).matrixShards,
+    ["1", "2"],
+  );
+  const on = ciDowngrade.parseWorkflowSurface(
+    ["on:", "  pull_request:", "    types: # t", "      - opened", "jobs:", "  example:", "    steps:", "      - run: echo", ""].join("\n"),
+  );
+  assert.deepEqual(on.triggers.get("pull_request").types, ["opened"]);
+
+  // r7: the last line of a file without a trailing newline has no line break.
+  const lastRun = (header, ending) => job(["    steps:", "      - name: s", `        run: ${header}`, "          echo a"], ending).steps[0].run;
+  assert.equal(lastRun("|", ""), "echo a");
+  assert.equal(lastRun("|+", ""), "echo a");
+  assert.equal(lastRun("|-", ""), "echo a");
+  assert.equal(lastRun("|", "\n"), "echo a\n");
+  assert.equal(lastRun("|+", "\n\n"), "echo a\n\n");
+
+  // r7: quoted scalars are decoded; quoted commas inside flow sequences are rejected.
+  assert.equal(job(['    name: "tab\\there \\"q\\" \\\\ \\x41\\u00e9"', "    steps:", "      - run: echo"]).name, 'tab\there "q" \\ Aé');
+  assert.equal(job(["    name: 'it''s'", "    steps:", "      - run: echo"]).name, "it's");
+  assert.throws(() => job(['    needs: ["a,b", c]', "    steps:", "      - run: echo"]), /unparseable workflow/);
+
+  // Long blank runs are scanned in linear time (no regex backtracking).
+  const started = performance.now();
+  assert.throws(() => job([`${" ".repeat(50_000)}x`]), /unparseable workflow/);
+  job([`    name: a${" ".repeat(50_000)}b`, "    steps:", `      - run: echo${" \t".repeat(50_000)}`]);
+  assert.ok(performance.now() - started < 2_000, "parser must stay linear on long blank runs");
+});
+
+test("aggregate decision steps allow comment-only edits but reject command changes", () => {
+  const realCi = readFileSync(
+    fileURLToPath(new URL("../.github/workflows/ci.yml", import.meta.url)),
+    "utf8",
+  );
+  const aggStart = realCi.indexOf("\n  build-test:\n");
+  const laneGuard = "      - name: Fail closed when any parallel build or test lane did not succeed\n";
+  const guardAt = realCi.indexOf(laneGuard, aggStart);
+  const runHeader = "        run: |\n";
+  const runAt = realCi.indexOf(runHeader, guardAt) + runHeader.length;
+  assert.ok(aggStart > 0 && guardAt > aggStart && runAt > guardAt);
+  const at = (insertion) => realCi.slice(0, runAt) + insertion + realCi.slice(runAt);
+  assert.deepEqual(detectWorkflowChanges(realCi, at("          # explain the decision\n")), []);
+  assert.ok(
+    detectWorkflowChanges(realCi, at("          exit 0\n")).some((f) => f.includes("aggregate decision or guard step modified")),
+  );
+});
