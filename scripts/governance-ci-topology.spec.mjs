@@ -288,6 +288,22 @@ test("required leaf jobs keep their pinned job and step conditions, including un
         ),
     ],
     [
+      "plain-key condition added to the unconditional DB test manifest step",
+      (value) =>
+        value.replace(
+          "      - name: DB test manifest spec\n",
+          "      - name: DB test manifest spec\n        if: success()\n",
+        ),
+    ],
+    [
+      "quoted-key condition added to the unconditional DB test manifest step",
+      (value) =>
+        value.replace(
+          "      - name: DB test manifest spec\n",
+          '      - name: DB test manifest spec\n        "if": success()\n',
+        ),
+    ],
+    [
       "unit test step loses its scope condition",
       (value) =>
         value.replace(
@@ -307,6 +323,14 @@ test("required leaf jobs keep their pinned job and step conditions, including un
       `pinned conditions must reject: ${description}`,
     );
   }
+  // A step attribute spelled in syntax the parser cannot interpret fails the
+  // pin instead of reading as "no condition".
+  const unparseable = ciWorkflow.replace(
+    "      - name: DB test manifest spec\n",
+    "      - name: DB test manifest spec\n        ? if\n        : success()\n",
+  );
+  assert.notEqual(unparseable, ciWorkflow);
+  assert.throws(() => requiredLeafStepSurface(unparseable), /unparseable workflow/);
 });
 
 function scopeScript(workflow) {

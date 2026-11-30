@@ -88,6 +88,36 @@ function yamlInlineList(value) {
  * modifier and assertion detection inspects actual code tokens rather than
  * comments or test fixture strings. Template expressions `${...}` remain visible.
  */
+// Mapping keys may be plain or quoted in YAML (`if:`, `"if":`, `'if':` are the
+// same key). Every key-position regex below accepts all three spellings, and
+// lines in the job/step structure that fit none of the supported shapes throw
+// instead of being skipped, so an equivalent spelling can never hide a field.
+const YAML_KEY_SOURCE = String.raw`(?:([A-Za-z0-9_-]+)|"([A-Za-z0-9_-]+)"|'([A-Za-z0-9_-]+)')`;
+
+function keyLinePattern(prefix) {
+  return new RegExp(`^${prefix}${YAML_KEY_SOURCE}:\\s*(.*?)\\s*$`);
+}
+
+function matchKeyLine(pattern, line) {
+  const match = line.match(pattern);
+  if (!match) return null;
+  return [match[1] ?? match[2] ?? match[3], match[4] ?? ""];
+}
+
+const TOP_KEY_LINE = keyLinePattern("");
+const KEY_LINE_2 = keyLinePattern(" {2}");
+const KEY_LINE_4 = keyLinePattern(" {4}");
+const KEY_LINE_6 = keyLinePattern(" {6}");
+const KEY_LINE_8 = keyLinePattern(" {8}");
+const KEY_LINE_10 = keyLinePattern(" {10}");
+const STEP_START_LINE = keyLinePattern(String.raw` {6}-\s*`);
+
+function unparseableWorkflowLine(index, line, where) {
+  return new Error(
+    `unparseable workflow ${where} at line ${index + 1}: ${line.trim()} (only plain or quoted scalar keys are supported)`,
+  );
+}
+
 export function stripCommentsAndStrings(source, path = "") {
   const text = String(source ?? "");
   if (path.endsWith(".py")) {
@@ -372,9 +402,9 @@ function parseTopLevelSurface(lines, endIndex) {
     const line = lines[i];
     if (/^\s*(?:#.*)?$/.test(line)) continue;
 
-    const topMatch = line.match(/^([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+    const topMatch = matchKeyLine(TOP_KEY_LINE, line);
     if (topMatch) {
-      const [, key, rawVal] = topMatch;
+      const [key, rawVal] = topMatch;
       currentTrigger = null;
       triggerListKey = null;
       inDefaultsRun = false;
@@ -406,14 +436,14 @@ function parseTopLevelSurface(lines, endIndex) {
     }
 
     if (section === "defaults") {
-      const defProp = line.match(/^ {2}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      const defProp = matchKeyLine(KEY_LINE_2, line);
       if (defProp) {
-        inDefaultsRun = defProp[1] === "run";
+        inDefaultsRun = defProp[0] === "run";
         continue;
       }
       if (inDefaultsRun) {
-        const shellMatch = line.match(/^ {4}shell:\s*(.*?)\s*$/);
-        if (shellMatch) {
+        const shellMatch = matchKeyLine(KEY_LINE_4, line);
+        if (shellMatch && shellMatch[0] === "shell") {
           surface.defaultRunShell = yamlScalar(shellMatch[1]);
         }
       }
@@ -421,27 +451,27 @@ function parseTopLevelSurface(lines, endIndex) {
     }
 
     if (section === "permissions") {
-      const permMatch = line.match(/^ {2}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      const permMatch = matchKeyLine(KEY_LINE_2, line);
       if (permMatch) {
-        surface.topPermissions.set(permMatch[1], yamlScalar(permMatch[2]));
+        surface.topPermissions.set(permMatch[0], yamlScalar(permMatch[1]));
       }
       continue;
     }
 
     if (section === "concurrency") {
-      const concMatch = line.match(/^ {2}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      const concMatch = matchKeyLine(KEY_LINE_2, line);
       if (concMatch) {
-        if (concMatch[1] === "group") {
-          surface.concurrencyGroup = yamlScalar(concMatch[2]);
-        } else if (concMatch[1] === "cancel-in-progress") {
-          surface.concurrencyCancelInProgress = yamlScalar(concMatch[2]);
+        if (concMatch[0] === "group") {
+          surface.concurrencyGroup = yamlScalar(concMatch[1]);
+        } else if (concMatch[0] === "cancel-in-progress") {
+          surface.concurrencyCancelInProgress = yamlScalar(concMatch[1]);
         }
       }
       continue;
     }
 
     if (section === "on") {
-      const evMatch = line.match(/^ {2}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      const evMatch = matchKeyLine(KEY_LINE_2, line);
       if (evMatch) {
         triggerListKey = null;
         currentTrigger = {
@@ -449,13 +479,13 @@ function parseTopLevelSurface(lines, endIndex) {
           branches: null,
           hasPathOrIgnoreFilter: false,
         };
-        surface.triggers.set(evMatch[1], currentTrigger);
+        surface.triggers.set(evMatch[0], currentTrigger);
         continue;
       }
       if (!currentTrigger) continue;
-      const subProp = line.match(/^ {4}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      const subProp = matchKeyLine(KEY_LINE_4, line);
       if (subProp) {
-        const [, subKey, rawVal] = subProp;
+        const [subKey, rawVal] = subProp;
         triggerListKey = null;
         if (
           subKey === "paths" ||
@@ -488,7 +518,9 @@ function parseTopLevelSurface(lines, endIndex) {
 export function parseWorkflowSurface(text) {
   const lines = String(text ?? "").split(/\r?\n/);
   const jobs = new Map();
-  const jobsIndex = lines.findIndex((line) => /^jobs:\s*(?:#.*)?$/.test(line));
+  const jobsIndex = lines.findIndex((line) =>
+    /^(?:jobs|"jobs"|'jobs'):\s*(?:#.*)?$/.test(line),
+  );
   const top = parseTopLevelSurface(lines, jobsIndex >= 0 ? jobsIndex : lines.length);
   if (jobsIndex < 0) return { ...top, hasJobsKey: false, jobs };
 
@@ -518,11 +550,14 @@ export function parseWorkflowSurface(text) {
       continue;
     }
 
-    const jobMatch = line.match(/^ {2}([A-Za-z0-9_-]+):\s*(?:#.*)?$/);
-    if (jobMatch) {
+    const jobKey = /^ {2}\S/.test(line) ? matchKeyLine(KEY_LINE_2, line) : null;
+    if (/^ {2}\S/.test(line) && (!jobKey || (jobKey[1] && !jobKey[1].startsWith("#")))) {
+      throw unparseableWorkflowLine(i, line, "job id");
+    }
+    if (jobKey) {
       flushStep();
       currentJob = {
-        id: jobMatch[1],
+        id: jobKey[0],
         name: null,
         ifCondition: null,
         continueOnError: null,
@@ -546,10 +581,13 @@ export function parseWorkflowSurface(text) {
     }
     if (!currentJob) continue;
 
-    const jobProp = line.match(/^ {4}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+    const jobProp = /^ {4}\S/.test(line) ? matchKeyLine(KEY_LINE_4, line) : null;
+    if (/^ {4}\S/.test(line) && !jobProp) {
+      throw unparseableWorkflowLine(i, line, `job ${currentJob.id} property`);
+    }
     if (jobProp) {
       flushStep();
-      const [, key, rawValue] = jobProp;
+      const [key, rawValue] = jobProp;
       mode = null;
       inJobDefaultsRun = false;
       inMatrix = false;
@@ -596,14 +634,17 @@ export function parseWorkflowSurface(text) {
     }
 
     if (mode === "job_defaults") {
-      const defProp = line.match(/^ {6}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      const defProp = matchKeyLine(KEY_LINE_6, line);
       if (defProp) {
-        inJobDefaultsRun = defProp[1] === "run";
+        inJobDefaultsRun = defProp[0] === "run";
         continue;
       }
+      if (/^ {6}\S/.test(line)) {
+        throw unparseableWorkflowLine(i, line, `job ${currentJob.id} defaults`);
+      }
       if (inJobDefaultsRun) {
-        const shellMatch = line.match(/^ {8}shell:\s*(.*?)\s*$/);
-        if (shellMatch) {
+        const shellMatch = matchKeyLine(KEY_LINE_8, line);
+        if (shellMatch && shellMatch[0] === "shell") {
           currentJob.defaultRunShell = yamlScalar(shellMatch[1]);
         }
       }
@@ -626,25 +667,32 @@ export function parseWorkflowSurface(text) {
     }
 
     if (mode === "job_env") {
-      const envMatch = line.match(/^ {6}([A-Za-z0-9_]+):\s*(.*?)\s*$/);
+      const envMatch = matchKeyLine(KEY_LINE_6, line);
       if (envMatch) {
-        currentJob.env.set(envMatch[1], yamlScalar(envMatch[2]));
+        currentJob.env.set(envMatch[0], yamlScalar(envMatch[1]));
+      } else if (/^ {6}\S/.test(line)) {
+        throw unparseableWorkflowLine(i, line, `job ${currentJob.id} env`);
       }
       continue;
     }
 
     if (mode === "job_permissions") {
-      const permMatch = line.match(/^ {6}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      const permMatch = matchKeyLine(KEY_LINE_6, line);
       if (permMatch) {
-        currentJob.permissions.set(permMatch[1], yamlScalar(permMatch[2]));
+        currentJob.permissions.set(permMatch[0], yamlScalar(permMatch[1]));
+      } else if (/^ {6}\S/.test(line)) {
+        throw unparseableWorkflowLine(i, line, `job ${currentJob.id} permissions`);
       }
       continue;
     }
 
     if (mode === "strategy") {
-      const stratProp = line.match(/^ {6}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      const stratProp = matchKeyLine(KEY_LINE_6, line);
+      if (!stratProp && /^ {6}\S/.test(line)) {
+        throw unparseableWorkflowLine(i, line, `job ${currentJob.id} strategy`);
+      }
       if (stratProp) {
-        const [, sKey, sVal] = stratProp;
+        const [sKey, sVal] = stratProp;
         matrixShardList = false;
         if (sKey === "fail-fast") {
           currentJob.failFast = yamlScalar(sVal);
@@ -657,9 +705,9 @@ export function parseWorkflowSurface(text) {
         continue;
       }
       if (inMatrix) {
-        const matProp = line.match(/^ {8}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+        const matProp = matchKeyLine(KEY_LINE_8, line);
         if (matProp) {
-          const [, mKey, mVal] = matProp;
+          const [mKey, mVal] = matProp;
           matrixShardList = false;
           if (mKey === "exclude") {
             currentJob.hasMatrixExclude = true;
@@ -684,7 +732,10 @@ export function parseWorkflowSurface(text) {
     }
 
     if (mode === "steps") {
-      const stepStart = line.match(/^ {6}-\s*([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      const stepStart = matchKeyLine(STEP_START_LINE, line);
+      if (!stepStart && /^ {6}\S/.test(line)) {
+        throw unparseableWorkflowLine(i, line, `job ${currentJob.id} step`);
+      }
       if (stepStart) {
         flushStep();
         currentStep = {
@@ -697,39 +748,47 @@ export function parseWorkflowSurface(text) {
           withArgs: new Map(),
           run: "",
         };
-        const [, key, rawValue] = stepStart;
+        const [key, rawValue] = stepStart;
         applyStepField(currentStep, key, rawValue, (block) => {
           stepBlockKey = block;
         });
         continue;
       }
-      if (!currentStep) continue;
+      if (!currentStep) {
+        throw unparseableWorkflowLine(i, line, `job ${currentJob.id} steps`);
+      }
       if (stepBlockKey && /^ {10,}\S/.test(line)) {
         if (stepBlockKey === "if") {
           currentStep.ifCondition = `${currentStep.ifCondition} ${line.trim()}`.trim();
         } else if (stepBlockKey === "run") {
           currentStep.run += `${line.slice(10)}\n`;
         } else if (stepBlockKey === "env") {
-          const envEntry = line.match(/^ {10}([A-Za-z0-9_]+):\s*(.*?)\s*$/);
+          const envEntry = matchKeyLine(KEY_LINE_10, line);
           if (envEntry) {
-            currentStep.env.set(envEntry[1], yamlScalar(envEntry[2]));
+            currentStep.env.set(envEntry[0], yamlScalar(envEntry[1]));
+          } else if (/^ {10}\S/.test(line)) {
+            throw unparseableWorkflowLine(i, line, `job ${currentJob.id} step env`);
           }
         } else if (stepBlockKey === "with") {
-          const withEntry = line.match(/^ {10}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+          const withEntry = matchKeyLine(KEY_LINE_10, line);
           if (withEntry) {
-            currentStep.withArgs.set(withEntry[1], yamlScalar(withEntry[2]));
+            currentStep.withArgs.set(withEntry[0], yamlScalar(withEntry[1]));
+          } else if (/^ {10}\S/.test(line)) {
+            throw unparseableWorkflowLine(i, line, `job ${currentJob.id} step with`);
           }
         }
         continue;
       }
-      const stepProp = line.match(/^ {8}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
+      const stepProp = matchKeyLine(KEY_LINE_8, line);
       if (stepProp) {
         stepBlockKey = null;
-        const [, key, rawValue] = stepProp;
+        const [key, rawValue] = stepProp;
         applyStepField(currentStep, key, rawValue, (block) => {
           stepBlockKey = block;
         });
+        continue;
       }
+      throw unparseableWorkflowLine(i, line, `job ${currentJob.id} step property`);
     }
   }
   flushStep();

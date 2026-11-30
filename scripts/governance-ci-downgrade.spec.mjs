@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -862,5 +863,82 @@ test("blocks shell interpreter tampering on aggregator/protected steps and block
       droppedExplicitTypes.some((f) => f.includes(`removed event type: ${lostType}`)),
       `deleting explicit PR types must report lost type ${lostType}, got: ${JSON.stringify(droppedExplicitTypes)}`,
     );
+  }
+});
+
+test("workflow parser treats quoted mapping keys like plain keys and rejects unsupported job or step syntax", () => {
+  const realCi = readFileSync(
+    fileURLToPath(new URL("../.github/workflows/ci.yml", import.meta.url)),
+    "utf8",
+  );
+  const insertAfter = (text, marker, from, insertion) => {
+    const at = text.indexOf(marker, from);
+    assert.notEqual(at, -1, `marker missing: ${marker}`);
+    return text.slice(0, at + marker.length) + insertion + text.slice(at + marker.length);
+  };
+  const jobStart = realCi.indexOf("\n  db-tests-service:\n");
+  assert.notEqual(jobStart, -1);
+
+  // Step condition: plain, double-quoted and single-quoted `if` keys are one YAML key.
+  const manifestName = "      - name: DB test manifest spec\n";
+  const stepIf = (text) =>
+    ciDowngrade
+      .parseWorkflowSurface(text)
+      .jobs.get("db-tests-service")
+      .steps.find((step) => step.name === "DB test manifest spec").ifCondition;
+  assert.equal(stepIf(realCi), null);
+  for (const key of ["if", '"if"', "'if'"]) {
+    const variant = insertAfter(realCi, manifestName, jobStart, `        ${key}: success()\n`);
+    assert.notEqual(variant, realCi);
+    assert.equal(stepIf(variant), "success()", `step condition spelled ${key}`);
+  }
+
+  // Fail-closed step condition change is reported identically for each spelling.
+  const guardName = "      - name: Fail closed when renderer scope evaluation did not succeed\n";
+  const guardFindings = (key) =>
+    detectWorkflowChanges(
+      realCi,
+      insertAfter(realCi, guardName, jobStart, `        ${key}: success()\n`),
+    );
+  const plainGuard = guardFindings("if");
+  assert.ok(
+    plainGuard.some((finding) =>
+      finding.includes("protected job db-tests-service changed condition on fail-closed step"),
+    ),
+    JSON.stringify(plainGuard),
+  );
+  for (const key of ['"if"', "'if'"]) {
+    assert.deepEqual(guardFindings(key), plainGuard, `fail-closed step condition spelled ${key}`);
+  }
+
+  // Job condition change is reported identically for each spelling.
+  const jobIf =
+    "    if: ${{ !cancelled() && needs.renderer-visual-scope.outputs.run_db_tests != 'false' }}\n";
+  const jobIfAt = realCi.indexOf(jobIf, jobStart);
+  assert.notEqual(jobIfAt, -1);
+  const jobFindings = (key) =>
+    detectWorkflowChanges(
+      realCi,
+      `${realCi.slice(0, jobIfAt)}    ${key}: \${{ always() }}\n${realCi.slice(jobIfAt + jobIf.length)}`,
+    );
+  const plainJob = jobFindings("if");
+  assert.ok(
+    plainJob.some((finding) => finding.includes("protected job db-tests-service condition changed")),
+    JSON.stringify(plainJob),
+  );
+  for (const key of ['"if"', "'if'"]) {
+    assert.deepEqual(jobFindings(key), plainJob, `job condition spelled ${key}`);
+  }
+
+  // Syntax the line parser cannot interpret fails closed instead of being skipped.
+  for (const [label, variant] of [
+    ["merge key inside a step", insertAfter(realCi, manifestName, jobStart, "        <<: *skip_defaults\n")],
+    ["explicit key inside a step", insertAfter(realCi, manifestName, jobStart, "        ? if\n        : success()\n")],
+    ["escaped quoted step key", insertAfter(realCi, manifestName, jobStart, '        "i\\x66": success()\n')],
+    ["flow-style step", insertAfter(realCi, "    steps:\n", jobStart, "      - { name: extra, run: echo }\n")],
+    ["escaped quoted job key", insertAfter(realCi, "  db-tests-service:\n", jobStart, '    "i\\x66": ${{ always() }}\n')],
+  ]) {
+    assert.notEqual(variant, realCi, `mutation did not apply: ${label}`);
+    assert.throws(() => detectWorkflowChanges(realCi, variant), /unparseable workflow/, label);
   }
 });
