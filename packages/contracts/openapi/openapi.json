@@ -15672,8 +15672,9 @@
           },
           {
             "name": "cursor",
-            "required": true,
+            "required": false,
             "in": "query",
+            "description": "P8 optional pagination cursor",
             "schema": {
               "type": "string",
               "maxLength": 256

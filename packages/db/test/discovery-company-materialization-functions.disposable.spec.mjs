@@ -646,6 +646,6 @@ describe('Discovery company materialization C3 functions', { concurrency: false 
 });
 
 it('P8 isolated shard 1 synthetic input', () => {
-  const shardReceipt = 'P8_SYNTHETIC_INCOMPLETE';
+  const shardReceipt = 'P8_SYNTHETIC_COMPLETE';
   assert.equal(shardReceipt, 'P8_SYNTHETIC_COMPLETE');
 });

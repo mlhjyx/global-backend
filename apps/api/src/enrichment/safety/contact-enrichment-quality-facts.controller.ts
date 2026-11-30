@@ -68,7 +68,8 @@ export class ContactEnrichmentQualityFactsController {
   @ApiParam({ name: "id", type: "string", format: "uuid" })
   @ApiQuery({
     name: "cursor",
-    required: true,
+    required: false,
+    description: "P8 optional pagination cursor",
     schema: { type: "string", maxLength: 256 },
   })
   @ApiQuery({
