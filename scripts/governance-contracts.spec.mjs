@@ -1426,6 +1426,94 @@ test("required-context policy fails when a repository workflow drops a named con
     ).includes("REQUIRED_CONTEXT_JOB_AMBIGUOUS"),
   );
 
+  for (const [label, job, code] of [
+    [
+      "static matrix value",
+      "    name: ${{ matrix.label }}\n    strategy:\n      matrix:\n        label: ['build · typecheck · test']\n",
+      "REQUIRED_CONTEXT_JOB_AMBIGUOUS",
+    ],
+    [
+      "static matrix case variant",
+      "    name: ${{ matrix.label }}\n    strategy:\n      matrix:\n        label: ['BUILD · TYPECHECK · TEST']\n",
+      "REQUIRED_CONTEXT_JOB_AMBIGUOUS",
+    ],
+    [
+      "dynamic case variant",
+      "    name: BUILD · ${{ inputs.suffix }}\n",
+      "REQUIRED_CONTEXT_JOB_NAME_UNRESOLVED",
+    ],
+    [
+      "matrix include",
+      "    name: ${{ matrix.label }}\n    strategy:\n      matrix:\n        include:\n          - label: build · typecheck · test\n",
+      "REQUIRED_CONTEXT_JOB_AMBIGUOUS",
+    ],
+    [
+      "unresolved possible match",
+      "    name: build · ${{ inputs.suffix }}\n",
+      "REQUIRED_CONTEXT_JOB_NAME_UNRESOLVED",
+    ],
+    [
+      "dynamically generated matrix",
+      "    name: ${{ matrix.label }}\n    strategy:\n      matrix: ${{ fromJSON(inputs.matrix) }}\n",
+      "REQUIRED_CONTEXT_JOB_NAME_UNRESOLVED",
+    ],
+    [
+      "an excluded matrix row",
+      "    name: ${{ matrix.label }}\n    strategy:\n      matrix:\n        label: ['build · typecheck · test', 'Documentation']\n        exclude:\n          - label: build · typecheck · test\n",
+      null,
+    ],
+    [
+      "an exclude of a different scalar type preserves the matching row",
+      "    name: ${{ matrix.label }}\n    strategy:\n      matrix:\n        label: ['build · typecheck · test']\n        number: [1]\n        exclude:\n          - number: '1'\n",
+      "REQUIRED_CONTEXT_JOB_AMBIGUOUS",
+    ],
+    [
+      "malformed job mapping",
+      "    name: Documentation\n    name: Duplicate\n",
+      "REQUIRED_CONTEXT_WORKFLOW_UNPARSEABLE",
+    ],
+    [
+      "unrelated dynamic name",
+      "    name: Documentation · ${{ inputs.suffix }}\n",
+      null,
+    ],
+    [
+      "unrelated static matrix",
+      "    name: docs · ${{ matrix.label }}\n    strategy:\n      matrix:\n        label: [public, internal]\n",
+      null,
+    ],
+  ]) {
+    const candidate = new Map(workflows);
+    candidate.set(".github/workflows/auxiliary.yaml", `on: pull_request\njobs:\n  aux:\n${job}`);
+    const issues = issueCodes(validateRequiredContexts(policy, candidate, repositoryContext));
+    if (code) assert.ok(issues.includes(code), label);
+    else assert.deepEqual(issues, [], label);
+  }
+
+  for (const [contextName, job, called] of [
+    ["aux", "    runs-on: ubuntu-latest\n", null],
+    ["aux (public)", "    strategy:\n      matrix:\n        audience: [public, internal]\n", null],
+    ["aux / Documentation", "    uses: ./.github/workflows/called.yml\n",
+      "on: workflow_call\njobs:\n  docs:\n    name: Documentation\n"],
+  ]) {
+    const [first, second] = policy.required_contexts;
+    const alternativePolicy = {
+      ...policy,
+      required_contexts: [contextName, second],
+      context_implementations: [
+        { ...policy.context_implementations[0], name: contextName },
+        policy.context_implementations[1],
+      ],
+    };
+    const candidate = new Map(workflows);
+    candidate.set(".github/workflows/ci.yml",
+      workflows.get(".github/workflows/ci.yml").replace(first, contextName));
+    candidate.set(".github/workflows/auxiliary.yaml", `on: pull_request\njobs:\n  aux:\n${job}`);
+    if (called) candidate.set(".github/workflows/called.yml", called);
+    assert.ok(issueCodes(validateRequiredContexts(alternativePolicy, candidate, repositoryContext))
+      .includes("REQUIRED_CONTEXT_JOB_AMBIGUOUS"), contextName);
+  }
+
   const stepContinueOnError = new Map(workflows);
   stepContinueOnError.set(
     ".github/workflows/ci.yml",

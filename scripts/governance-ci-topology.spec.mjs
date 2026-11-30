@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -252,18 +252,11 @@ test("required leaf jobs keep their pinned job and step conditions, including un
   const pinned = JSON.parse(pinnedText);
   assert.equal(pinned.source, ".github/workflows/ci.yml");
   const actual = requiredLeafStepSurface(ciWorkflow);
-  assert.deepEqual(
-    Object.keys(actual).sort(),
-    Object.keys(pinned.jobs).sort(),
-    "every job the build-test aggregator needs (except the scope classifier) must be pinned",
-  );
-  for (const [jobId, expected] of Object.entries(pinned.jobs)) {
-    assert.deepEqual(
-      actual[jobId],
-      expected,
-      `required leaf ${jobId} job/step conditions drifted from scripts/fixtures/ci-required-leaf-steps.json; a weakened condition is a gate downgrade`,
-    );
-  }
+  const expected = Object.fromEntries(Object.entries(pinned.jobs).map(([id, job]) => [
+    id,
+    { if: job.if, steps: job.steps.map(({ step, if: condition }) => ({ step, if: condition })) },
+  ]));
+  assert.deepEqual(actual, expected, "workflow leaf jobs and step conditions must match the inventory");
 
   // Review r3 counter-examples: each single edit must break the pin.
   const serviceStep = "      - name: Service-backed DB tests\n        run: node scripts/run-db-tests.mjs --group service\n";
@@ -314,13 +307,8 @@ test("required leaf jobs keep their pinned job and step conditions, including un
     const mutated = mutate(ciWorkflow);
     assert.notEqual(mutated, ciWorkflow, `mutation did not apply: ${description}`);
     const mutatedSurface = requiredLeafStepSurface(mutated);
-    assert.ok(
-      Object.entries(pinned.jobs).some(
-        ([jobId, expected]) =>
-          JSON.stringify(mutatedSurface[jobId]) !== JSON.stringify(expected),
-      ),
-      `pinned conditions must reject: ${description}`,
-    );
+    assert.notDeepEqual(mutatedSurface, actual, `parsed conditions did not change: ${description}`);
+    assert.notDeepEqual(mutatedSurface, expected, `pinned conditions must reject: ${description}`);
   }
   // A step attribute spelled in syntax the parser cannot interpret fails the
   // pin instead of reading as "no condition".
@@ -331,6 +319,64 @@ test("required leaf jobs keep their pinned job and step conditions, including un
   assert.notEqual(unparseable, ciWorkflow);
   assert.throws(() => requiredLeafStepSurface(unparseable), /unparseable workflow/);
 });
+
+test("the required step inventory covers workspace scripts called by locked gates", async () => {
+  const inventory = JSON.parse(await readRepositoryFile("scripts/fixtures/ci-required-leaf-steps.json"));
+  const { jobs } = parseWorkflowSurface(await readRepositoryFile(inventory.source));
+  const manifests = new Map();
+  const workspacePaths = new Map();
+  for (const path of ["package.json", ...await localWorkspaceManifests()]) {
+    const manifest = JSON.parse(await readRepositoryFile(path));
+    manifests.set(path, manifest.scripts ?? {});
+    if (manifest.name) workspacePaths.set(manifest.name, path);
+  }
+
+  for (const [path, names] of Object.entries(inventory.packageScripts)) {
+    for (const name of names) {
+      assert.ok(Object.hasOwn(manifests.get(path) ?? {}, name), `stale package-script lock: ${path}:${name}`);
+    }
+  }
+  const sources = Object.entries(inventory.packageScripts).flatMap(([path, names]) =>
+    names.map((name) => ({ path, label: name, command: manifests.get(path)[name] })),
+  );
+  for (const [jobId, job] of Object.entries(inventory.jobs)) {
+    for (const { step: name, lockRun } of job.steps) {
+      if (!lockRun) continue;
+      const matches = jobs.get(jobId).steps.filter((step) =>
+        (step.name ?? `uses: ${step.uses?.split("@")[0]}`) === name,
+      );
+      assert.equal(matches.length, 1, `expected one CI step for ${jobId}/${name}`);
+      assert.ok(matches[0].run || matches[0].uses, `locked CI step must execute: ${jobId}/${name}`);
+      sources.push({ path: "package.json", label: `${jobId}/${name}`, command: matches[0].run });
+    }
+  }
+
+  // Recognize the literal pnpm forms used in this workflow, including
+  // commands behind the nonempty reporter and transitive package scripts.
+  const invocation = /\bpnpm[ \t]+(?:--filter[ \t]+(@[\w-]+\/[\w-]+)[ \t]+)?(?:(run)[ \t]+)?([\w:][\w:-]*)/g;
+  for (const { path, label, command } of sources) {
+    for (const [, filter, explicitRun, name] of command.matchAll(invocation)) {
+      const target = filter ? workspacePaths.get(filter) : path;
+      assert.ok(target, `unknown workspace ${filter} in ${label}`);
+      if (!explicitRun && !Object.hasOwn(manifests.get(target), name)) continue;
+      assert.ok(inventory.packageScripts[target]?.includes(name),
+        `${label} invokes unregistered package script ${target}:${name}`);
+    }
+  }
+});
+
+async function localWorkspaceManifests() {
+  const paths = [];
+  for (const root of ["apps", "packages"]) {
+    for (const item of await readdir(new URL(`${root}/`, repositoryRoot), { withFileTypes: true })) {
+      if (!item.isDirectory()) continue;
+      const directory = `${root}/${item.name}`;
+      const entries = await readdir(new URL(`${directory}/`, repositoryRoot));
+      if (entries.includes("package.json")) paths.push(`${directory}/package.json`);
+    }
+  }
+  return paths;
+}
 
 function scopeScript(workflow) {
   const lines = jobBlock(workflow, "renderer-visual-scope").split(/\r?\n/);

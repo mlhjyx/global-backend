@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from "node:util";
+import { readWorkflowYaml } from "./governance-ci-downgrade.mjs";
 import {
   SHA_40,
   asArray,
@@ -8,150 +10,202 @@ import {
   uniqueStrings,
 } from "./governance-evidence-provider-contracts.mjs";
 
-function yamlScalar(value) {
-  const trimmed = String(value ?? "").trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1);
-  }
-  return trimmed;
-}
+// Matrix expansion is bounded by the Actions limit. Unknown shapes still
+// contribute a potential name instead of dropping the job from the index.
+const MATRIX_LIMIT = 256;
+const MAX_CHECK_NAMES = 10_000;
+const UNKNOWN = Symbol("unknown check name segment");
 
-function yamlJobNeeds(value) {
-  const scalar = yamlScalar(value);
-  if (!scalar) return [];
-  if (scalar.startsWith("[") && scalar.endsWith("]")) {
-    return scalar
-      .slice(1, -1)
-      .split(",")
-      .map(yamlScalar)
-      .filter(Boolean);
-  }
-  return [scalar];
-}
-
-/**
- * Parse only the stable, indentation-delimited GitHub Actions job surface that
- * governance needs. This deliberately ignores step-level `name`/`if` keys and
- * fails closed later when a required context cannot be tied to one exact job.
- */
 function workflowJobs(text) {
-  const lines = String(text).split(/\r?\n/);
+  const document = readWorkflowYaml(text, { typed: true });
+  if (!isObject(document?.jobs)) throw new Error("expected a jobs mapping");
   const jobs = new Map();
-  const jobsIndex = lines.findIndex((line) => /^jobs:\s*(?:#.*)?$/.test(line));
-  if (jobsIndex < 0) return jobs;
+  for (const [id, job] of Object.entries(document.jobs)) {
+    if (!isObject(job) || (job.steps !== undefined && !Array.isArray(job.steps))) {
+      throw new Error(`job ${id} is not a mapping with an optional steps sequence`);
+    }
+    jobs.set(id, {
+      id,
+      name: job.name,
+      condition: Object.hasOwn(job, "if") ? String(job.if) : null,
+      needs: job.needs === undefined ? [] : Array.isArray(job.needs) ? job.needs : [job.needs],
+      continueOnError: Object.hasOwn(job, "continue-on-error"),
+      stepContinueOnError: (job.steps ?? []).some((step) => step && Object.hasOwn(step, "continue-on-error")),
+      hasMatrixExclude: isObject(job.strategy?.matrix) && Object.hasOwn(job.strategy.matrix, "exclude"),
+      matrix: job.strategy?.matrix,
+      uses: job.uses,
+    });
+  }
+  const events = typeof document.on === "string" ? [document.on] :
+    Array.isArray(document.on) ? document.on : Object.keys(document.on ?? {});
+  return { jobs, events };
+}
 
-  let current = null;
-  let collectingNeeds = false;
-  let inSteps = false;
-  let inStrategy = false;
-  for (let index = jobsIndex + 1; index < lines.length; index += 1) {
-    const line = lines[index];
-    if (line && !/^\s/.test(line)) break;
-    const jobMatch = line.match(/^ {2}([A-Za-z0-9_-]+):\s*(?:#.*)?$/);
-    if (jobMatch) {
-      current = {
-        id: jobMatch[1],
-        name: null,
-        condition: null,
-        continueOnError: null,
-        stepContinueOnError: null,
-        hasMatrixExclude: false,
-        needs: [],
-      };
-      jobs.set(current.id, current);
-      collectingNeeds = false;
-      inSteps = false;
-      inStrategy = false;
-      continue;
+function normalizeMatrixRow(row) {
+  if (!isObject(row)) throw new Error("unsupported matrix row");
+  const entries = Object.entries(row).map(([key, value]) => [key.toLowerCase(), value]);
+  const normalized = Object.fromEntries(entries);
+  if (Object.keys(normalized).length !== entries.length) throw new Error("duplicate matrix key");
+  return normalized;
+}
+
+function matrixHasUnknownValue(value) {
+  if (typeof value === "string") return value.includes("${{");
+  if (typeof value === "number") return !Number.isSafeInteger(value);
+  if (value === null || typeof value !== "object") return false;
+  return Object.entries(value).some(([key, item]) =>
+    key.includes("${{") || matrixHasUnknownValue(item),
+  );
+}
+
+function matrixRows(matrix) {
+  if (matrix === undefined) return [{}];
+  if (matrixHasUnknownValue(matrix)) throw new Error("dynamic or unsupported matrix value");
+  const { include = [], exclude = [], ...axes } = normalizeMatrixRow(matrix);
+  if (!Array.isArray(include) || !Array.isArray(exclude)) throw new Error("unsupported matrix include/exclude");
+  let originals = [{}];
+  for (const [axis, values] of Object.entries(axes)) {
+    if (!Array.isArray(values) || values.length === 0 || originals.length * values.length > MATRIX_LIMIT) {
+      throw new Error("unsupported matrix axis");
     }
-    if (!current) continue;
-    const propertyMatch = line.match(/^ {4}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
-    if (propertyMatch) {
-      const [, key, value] = propertyMatch;
-      collectingNeeds = key === "needs" && !value;
-      inSteps = key === "steps";
-      inStrategy = key === "strategy";
-      if (key === "name") current.name = yamlScalar(value);
-      if (key === "if") current.condition = yamlScalar(value) || "<multiline>";
-      if (key === "continue-on-error") {
-        current.continueOnError = yamlScalar(value) || "<multiline>";
+    originals = originals.flatMap((row) => values.map((value) => ({ ...row, [axis]: value })));
+  }
+  const exclusions = exclude.map(normalizeMatrixRow);
+  originals = originals.filter((row) => !exclusions.some((rule) =>
+    Object.entries(rule).every(([key, value]) => Object.hasOwn(row, key) && isDeepStrictEqual(row[key], value)),
+  ));
+  if (Object.keys(axes).length === 0 && include.length) originals = [];
+
+  const rows = originals.map((row) => ({ ...row }));
+  for (const entry of include) {
+    const addition = normalizeMatrixRow(entry);
+    let applied = false;
+    originals.forEach((original, index) => {
+      if (Object.entries(addition).every(([key, value]) =>
+        !Object.hasOwn(original, key) || isDeepStrictEqual(original[key], value),
+      )) {
+        rows[index] = { ...rows[index], ...addition };
+        applied = true;
       }
-      if (key === "needs" && value) current.needs = yamlJobNeeds(value);
-      continue;
+    });
+    if (!applied) rows.push(addition);
+    if (rows.length > MATRIX_LIMIT) throw new Error("matrix exceeds Actions limit");
+  }
+  return rows;
+}
+
+function displayValue(value) {
+  if (value === null) return "";
+  if (typeof value === "string" && !value.includes("${{")) return value;
+  if (typeof value === "boolean" || (typeof value === "number" && Number.isSafeInteger(value))) {
+    return String(value);
+  }
+  return UNKNOWN;
+}
+
+// A name is represented by literal fragments interspersed with unknown
+// expression values. Preserve literal text even when an expression is dynamic.
+function displayName(job, row) {
+  if (job.name === undefined || job.name === "") {
+    if (job.matrix === undefined) return [job.id];
+    if (row === null) return [job.id, UNKNOWN];
+    const values = Object.values(row).map(displayValue);
+    if (!values.length) return [job.id];
+    return [job.id, " (", ...values.flatMap((value, index) => index ? [", ", value] : [value]), ")"];
+  }
+  if (typeof job.name !== "string") return [UNKNOWN];
+  const parts = [];
+  let end = 0;
+  // Consume quoted expression strings as units, including any `}}` inside.
+  const expression = /\$\{\{((?:'[^']*'|[^'])*?)\}\}/g;
+  for (const match of job.name.matchAll(expression)) {
+    const literal = job.name.slice(end, match.index);
+    if (literal.includes("${{")) return [UNKNOWN];
+    parts.push(literal);
+    const matrixKey = /^matrix(?:\.([\w-]+)|\['([\w-]+)'\])$/i.exec(match[1].trim());
+    const key = (matrixKey?.[1] ?? matrixKey?.[2])?.toLowerCase();
+    parts.push(key && row && Object.hasOwn(row, key) ? displayValue(row[key]) : UNKNOWN);
+    end = match.index + match[0].length;
+  }
+  const remainder = job.name.slice(end);
+  if (remainder.includes("${{")) return [UNKNOWN];
+  return [...parts, remainder];
+}
+
+function jobNames(job) {
+  try {
+    return matrixRows(job.matrix).map((row) => displayName(job, row));
+  } catch {
+    return [displayName(job, null)];
+  }
+}
+
+function couldMatchName(parts, name) {
+  name = name.toLowerCase();
+  const literals = parts.reduce((groups, part) => {
+    if (part === UNKNOWN) groups.push("");
+    else groups[groups.length - 1] += part;
+    return groups;
+  }, [""]).map((literal) => literal.toLowerCase());
+  if (literals.length === 1) return literals[0] === name;
+  const prefix = literals[0];
+  const suffix = literals.at(-1);
+  if (!name.startsWith(prefix) || !name.endsWith(suffix)) return false;
+  let offset = prefix.length;
+  for (const literal of literals.slice(1, -1)) {
+    const index = name.indexOf(literal, offset);
+    if (index < 0) return false;
+    offset = index + literal.length;
+  }
+  return offset <= name.length - suffix.length;
+}
+
+function indexWorkflowChecks(workflows, issues) {
+  const parsed = new Map();
+  for (const [path, text] of workflows) {
+    try {
+      parsed.set(path, workflowJobs(text));
+    } catch {
+      issues.push(issue("REQUIRED_CONTEXT_WORKFLOW_UNPARSEABLE",
+        `cannot read job names in ${path}`));
     }
-    if (inStrategy) {
-      if (/^ {8}exclude:/.test(line)) {
-        current.hasMatrixExclude = true;
-      }
-      continue;
-    }
-    if (inSteps) {
-      const stepContinueMatch = line.match(
-        /^ {6,8}(?:-\s*)?continue-on-error:\s*(.*?)\s*$/,
-      );
-      if (stepContinueMatch) {
-        current.stepContinueOnError =
-          yamlScalar(stepContinueMatch[1]) || "<multiline>";
-      }
-      continue;
-    }
-    if (collectingNeeds) {
-      const needMatch = line.match(/^ {6}-\s*(.+?)\s*$/);
-      if (needMatch) {
-        current.needs = [...current.needs, yamlScalar(needMatch[1])];
+  }
+
+  const checks = [];
+  function visit(workflowPath, job, prefix, chain) {
+    for (const name of jobNames(job)) {
+      if (checks.length >= MAX_CHECK_NAMES) throw new Error("workflow check index exceeds limit");
+      const parts = [...prefix, ...name];
+      if (job.uses === undefined) {
+        checks.push({ workflowPath, job, parts, reusable: chain.length > 1 });
         continue;
       }
-    }
-    if (/^ {0,4}\S/.test(line)) collectingNeeds = false;
-  }
-  return jobs;
-}
-
-function effectiveJobContextName(job) {
-  return job.name ?? job.id;
-}
-
-function workflowContextNames(workflows) {
-  const names = new Set();
-  for (const text of workflows.values()) {
-    for (const job of workflowJobs(text).values()) {
-      names.add(effectiveJobContextName(job));
-    }
-  }
-  return names;
-}
-
-function allWorkflowJobMatches(workflows, contextName) {
-  const matches = [];
-  for (const [workflowPath, text] of workflows.entries()) {
-    for (const job of workflowJobs(text).values()) {
-      if (effectiveJobContextName(job) === contextName) {
-        matches.push({ workflowPath, job });
+      // A skipped call can report its own name, while a called job reports
+      // the caller and callee names joined by " / ".
+      checks.push({ workflowPath, job, parts, reusable: true });
+      const local = typeof job.uses === "string" &&
+        /^\.\/(\.github\/workflows\/[^/]+\.ya?ml)$/.exec(job.uses)?.[1];
+      const target = parsed.get(local);
+      const childPrefix = [...parts, " / "];
+      if (!target || chain.includes(local) || chain.length >= 10) {
+        checks.push({ workflowPath, job, parts: [...childPrefix, UNKNOWN], reusable: true });
+        continue;
+      }
+      for (const calledJob of target.jobs.values()) {
+        visit(workflowPath, calledJob, childPrefix, [...chain, local]);
       }
     }
   }
-  return matches;
-}
 
-function workflowDeclaresEvent(text, eventName) {
-  const lines = String(text).split(/\r?\n/);
-  const onIndex = lines.findIndex((line) => /^on:\s*/.test(line));
-  if (onIndex < 0) return false;
-  const inline = lines[onIndex].replace(/^on:\s*/, "").trim();
-  if (inline) {
-    return new RegExp(`(?:^|[\\s,\\[])${eventName}(?:$|[\\s,\\]])`).test(
-      inline,
-    );
+  try {
+    for (const [workflowPath, { jobs, events }] of parsed) {
+      if (events.length === 1 && events[0] === "workflow_call") continue;
+      for (const job of jobs.values()) visit(workflowPath, job, [], [workflowPath]);
+    }
+  } catch {
+    issues.push(issue("REQUIRED_CONTEXT_WORKFLOW_UNPARSEABLE", "cannot enumerate workflow check names within Actions limits"));
   }
-  for (let index = onIndex + 1; index < lines.length; index += 1) {
-    const line = lines[index];
-    if (line && !/^\s/.test(line)) break;
-    if (new RegExp(`^ {2}${eventName}:`).test(line)) return true;
-  }
-  return false;
+  return { parsed, checks };
 }
 
 function workflowPinsNodeMajor(text, nodeMajor) {
@@ -300,6 +354,13 @@ function isValidInternalNeedsList(value) {
   return value.every((item) => isNonEmptyString(item)) && uniqueStrings(value);
 }
 
+function isDirectRequiredJob(job, requiredContexts) {
+  if (job.uses !== undefined) return false;
+  const names = jobNames(job);
+  return names.length === 1 && !names[0].includes(UNKNOWN) &&
+    requiredContexts.includes(names[0].join(""));
+}
+
 function validateJobNeeds(
   implementation,
   job,
@@ -311,7 +372,7 @@ function validateJobNeeds(
   const allowedSet = new Set(allowedInternalNeeds);
   for (const dependencyId of job.needs) {
     const dependency = jobs.get(dependencyId);
-    if (dependency && requiredContexts.includes(dependency.name)) {
+    if (dependency && isDirectRequiredJob(dependency, requiredContexts)) {
       continue;
     }
     if (!dependency || !allowedSet.has(dependencyId)) {
@@ -337,8 +398,8 @@ function validateJobNeeds(
       );
     }
     if (
-      dependency.continueOnError !== null ||
-      dependency.stepContinueOnError !== null
+      dependency.continueOnError ||
+      dependency.stepContinueOnError
     ) {
       issues.push(
         issue(
@@ -359,7 +420,7 @@ function validateJobNeeds(
       dependency.needs.length === 0 ||
       dependency.needs.some((subId) => {
         const subJob = jobs.get(subId);
-        return !subJob || !requiredContexts.includes(subJob.name);
+        return !subJob || !isDirectRequiredJob(subJob, requiredContexts);
       });
     if (invalidSubDep) {
       issues.push(
@@ -430,7 +491,9 @@ export function validateRequiredContexts(
       ),
     );
   }
-  const implemented = workflowContextNames(workflows);
+  const { parsed, checks } = indexWorkflowChecks(workflows, issues);
+  const implemented = new Set(checks.filter(({ parts }) => !parts.includes(UNKNOWN))
+    .map(({ parts }) => parts.join("")));
   const implementations = asArray(policy?.context_implementations);
   const implementationNames = implementations.map((item) => item?.name);
   if (
@@ -461,9 +524,7 @@ export function validateRequiredContexts(
   );
   for (const contextName of requiredContexts) {
     const implementation = implementationsByName.get(contextName);
-    const workflow = implementation
-      ? workflows.get(implementation.workflow)
-      : undefined;
+    const workflow = parsed.get(implementation?.workflow);
     if (!implementation || !workflow) {
       issues.push(
         issue(
@@ -472,18 +533,28 @@ export function validateRequiredContexts(
         ),
       );
     }
-    if (!implemented.has(contextName) || !workflowContextNames(new Map([["declared", workflow ?? ""]])).has(contextName)) {
+    const globalMatches = [];
+    for (const check of checks) {
+      if (!couldMatchName(check.parts, contextName)) continue;
+      if (check.parts.includes(UNKNOWN)) {
+        issues.push(issue("REQUIRED_CONTEXT_JOB_NAME_UNRESOLVED",
+          `${check.workflowPath} job ${check.job.id} could produce required context ${contextName}`));
+      } else {
+        globalMatches.push(check);
+      }
+    }
+    const match = globalMatches.find((check) =>
+      check.workflowPath === implementation?.workflow && !check.reusable && check.parts.join("") === contextName,
+    );
+    if (!match) {
       issues.push(
         issue(
           "REQUIRED_CONTEXT_NOT_IMPLEMENTED",
-          `required context is not implemented by a workflow: ${contextName}`,
+          `required context is not implemented by its declared workflow: ${contextName}`,
         ),
       );
     }
-    if (
-      workflow &&
-      !workflowDeclaresEvent(workflow, implementation.event)
-    ) {
+    if (workflow && !workflow.events.includes(implementation.event)) {
       issues.push(
         issue(
           "REQUIRED_CONTEXT_EVENT_MISSING",
@@ -491,7 +562,6 @@ export function validateRequiredContexts(
         ),
       );
     }
-    const globalMatches = allWorkflowJobMatches(workflows, contextName);
     if (globalMatches.length > 1) {
       issues.push(
         issue(
@@ -500,46 +570,40 @@ export function validateRequiredContexts(
         ),
       );
     }
-    if (workflow) {
-      const jobs = workflowJobs(workflow);
-      const matches = [...jobs.values()].filter(
-        (job) => effectiveJobContextName(job) === contextName,
-      );
-      if (matches.length === 1 && globalMatches.length === 1) {
-        const [job] = matches;
-        const allowedCondition = implementation.allowed_job_if ?? null;
-        if (job.condition !== null && job.condition !== allowedCondition) {
-          issues.push(
-            issue(
-              "REQUIRED_CONTEXT_JOB_CONDITIONAL",
-              `${implementation.workflow} job ${job.id} uses job-level if and can report a skipped required context`,
-            ),
-          );
-        }
-        if (allowedCondition !== null && job.condition !== allowedCondition) {
-          issues.push(
-            issue(
-              "REQUIRED_CONTEXT_JOB_CONDITION_DRIFT",
-              `${implementation.workflow} job ${job.id} does not use its exact approved invariant condition`,
-            ),
-          );
-        }
-        if (job.continueOnError !== null || job.stepContinueOnError !== null) {
-          issues.push(
-            issue(
-              "REQUIRED_CONTEXT_CONTINUE_ON_ERROR",
-              `${implementation.workflow} job ${job.id} uses continue-on-error and cannot be a required context`,
-            ),
-          );
-        }
-        validateJobNeeds(
-          implementation,
-          job,
-          jobs,
-          requiredContexts,
-          issues,
+    if (match && globalMatches.length === 1) {
+      const { job } = match;
+      const allowedCondition = implementation.allowed_job_if ?? null;
+      if (job.condition !== null && job.condition !== allowedCondition) {
+        issues.push(
+          issue(
+            "REQUIRED_CONTEXT_JOB_CONDITIONAL",
+            `${implementation.workflow} job ${job.id} uses job-level if and can report a skipped required context`,
+          ),
         );
       }
+      if (allowedCondition !== null && job.condition !== allowedCondition) {
+        issues.push(
+          issue(
+            "REQUIRED_CONTEXT_JOB_CONDITION_DRIFT",
+            `${implementation.workflow} job ${job.id} does not use its exact approved invariant condition`,
+          ),
+        );
+      }
+      if (job.continueOnError || job.stepContinueOnError) {
+        issues.push(
+          issue(
+            "REQUIRED_CONTEXT_CONTINUE_ON_ERROR",
+            `${implementation.workflow} job ${job.id} uses continue-on-error and cannot be a required context`,
+          ),
+        );
+      }
+      validateJobNeeds(
+        implementation,
+        job,
+        workflow.jobs,
+        requiredContexts,
+        issues,
+      );
     }
   }
   const runtimeRequirements = asArray(policy?.workflow_runtime_requirements);
