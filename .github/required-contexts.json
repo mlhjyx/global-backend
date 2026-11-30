@@ -293,14 +293,25 @@
     ]
   },
   "external_ruleset_requirements": {
+    "ruleset_id": 18617745,
+    "ruleset_name": "protect-main",
     "review_model": "SELF_REVIEW_WITH_REQUIRED_CHECKS",
     "required_approving_reviews": 0,
     "require_code_owner_review": false,
     "dismiss_stale_reviews": true,
     "require_conversation_resolution": true,
+    "strict_required_status_checks_policy": true,
+    "required_status_check_integration_id": 15368,
+    "required_status_check_source": "GitHub Actions",
+    "allowed_merge_methods": [
+      "squash"
+    ],
+    "bypass_actors": [],
+    "current_user_can_bypass": "never",
     "allow_force_push": false,
     "allow_deletion": false,
-    "user_authorization": "DEC-AIDEV-004 supplies standing merge authorization after independent self-review and all required checks; ruleset changes, deployment/publication and paid calls still require separate product-owner authorization.",
-    "merge_evidence": "Record MERGE_COMMIT, SQUASH, or REBASE provenance in the Release Bundle after the merge result exists."
+    "emergency_procedure": "docs/backend/ci-merge-automation.md#紧急处理流程",
+    "user_authorization": "DEC-AIDEV-004 supplies standing merge authorization after independent self-review and all required checks; ruleset changes, deployment/publication and paid calls still require separate product-owner authorization. Agents must not modify repository rulesets.",
+    "merge_evidence": "Record SQUASH provenance in the Release Bundle after the merge result exists (main ruleset 18617745 allows squash only; historical pre-2026-11-30 bundles retain their recorded method)."
   }
 }
