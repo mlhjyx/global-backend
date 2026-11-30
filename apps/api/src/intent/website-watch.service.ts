@@ -16,6 +16,7 @@ import { platformPrivateDigest } from '../compliance/platform-contact-erasure';
 import { contentHashOf } from '../acquisition/clean';
 import { lockMonitoredSource, resolveSourceEntityRetention } from '../acquisition/source-entity-retention';
 import { canonicalDomain } from '../discovery/canonical-domain';
+import { loadSuspendedSourceDomains } from '../discovery/source-policy-domain';
 
 const PARSER_VERSION = 'web-watch/company-v2';
 const WEB_WATCH_KEY = 'web_watch';
@@ -116,14 +117,9 @@ export class WebsiteWatchService {
 
     // DAT-011：平台级 source_policy SUSPENDED 域名黑名单——与 enrichSignalsRun/public-web 一致，
     // 抓取前跳过（本引擎是唯一定时对外抓取路径，必须接同一个爬取 kill-switch）。
-    if (companyDomain) {
-      const suspended = await prisma.sourcePolicy.findFirst({
-        where: { domain: companyDomain, reviewStatus: 'SUSPENDED' },
-        select: { id: true },
-      });
-      if (suspended) {
-        return { sourceId, status: 'SKIPPED', pagesFetched: 0, pagesMissed: 0, added: 0, changed: 0, intentEvents: 0, reason: 'domain SUSPENDED (DAT-011)' };
-      }
+    const suspended = await loadSuspendedSourceDomains(prisma, [companyDomain]);
+    if (suspended.has(companyDomain)) {
+      return { sourceId, status: 'SKIPPED', pagesFetched: 0, pagesMissed: 0, added: 0, changed: 0, intentEvents: 0, reason: 'domain SUSPENDED (DAT-011)' };
     }
 
     const writer = this.requirePlatformWriter();

@@ -1,5 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { canonicalDomain } from '../discovery/canonical-domain';
+import { matchSourcePolicyDomains } from '../discovery/source-policy-domain';
 
 export async function lockMonitoredSource(tx: Pick<Prisma.TransactionClient, '$queryRaw'>, sourceId: string) {
   await tx.$queryRaw`SELECT id FROM public.monitored_source WHERE id = ${sourceId}::uuid FOR NO KEY UPDATE`;
@@ -22,16 +23,14 @@ export async function resolveSourceEntityRetention(
   const normalizedHost = canonicalDomain(host);
   const labels = normalizedHost?.split('.') ?? [];
   const suffixes = labels.slice(0, -1).map((_, index) => labels.slice(index).join('.'));
-  const domains = suffixes.flatMap((suffix) => [suffix, `www.${suffix}`]);
-  const policy = domains.length ? await tx.sourcePolicy.aggregate({
-    where: {
-      domain: { in: domains, mode: 'insensitive' },
-      reviewStatus: 'APPROVED',
-      retentionDays: { gt: 0 },
-    },
-    _min: { retentionDays: true },
-  }) : null;
-  const sourceDays = policy?._min.retentionDays ?? Infinity;
+  const policies = suffixes.length ? await tx.sourcePolicy.findMany({
+    where: { reviewStatus: 'APPROVED', retentionDays: { gt: 0 } },
+    select: { domain: true, retentionDays: true },
+  }) : [];
+  const sourceDays = matchSourcePolicyDomains(policies, suffixes).reduce(
+    (min, { policy }) => Math.min(min, policy.retentionDays),
+    Infinity,
+  );
   const dayMs = 86_400_000;
   return {
     contacts: Math.min(sourceDays, configuredDays('SOURCE_ENTITY_CONTACT_RETENTION_DAYS', 180)) * dayMs,

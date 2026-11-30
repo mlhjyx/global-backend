@@ -12,6 +12,7 @@ import { resolveSourceEntityRetention, sweepSourceEntityRetention } from './sour
 import { persistMonitoredSourceRawBridge, prepareMonitoredSourceRawBridge } from './monitored-source-raw-bridge';
 import { parseWatchPages, WebsiteWatchService } from '../intent/website-watch.service';
 import { IntentProjectionService } from '../intent/intent-projection.service';
+import { IntentRecomputeService } from '../signals/intent-recompute.service';
 import { companyIdentity } from '../discovery/identity';
 
 const origin = process.env.SOURCE_ENTITY_TEST_DATABASE_URL;
@@ -207,6 +208,18 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
     const threeDays = 3 * 86_400_000;
     await expect(resolveSourceEntityRetention(writer, 'events.retention.example.test'))
       .resolves.toEqual({ contacts: threeDays, events: threeDays });
+  });
+
+  it('honors approved Unicode retention for an ASCII subdomain', async () => {
+    await admin.sourcePolicy.create({ data: {
+      domain: 'WWW.MÜLLER-RETENTION.DE',
+      sourceType: 'web_watch',
+      allowedPurpose: ['discovery'],
+      retentionDays: 14,
+    } });
+    const ms = 14 * 86_400_000;
+    await expect(resolveSourceEntityRetention(writer, 'news.xn--mller-retention-zvb.de'))
+      .resolves.toEqual({ contacts: ms, events: ms });
   });
 
   it('keeps observation and expiry clocks independent and preserves event semantics across rotation', async () => {
@@ -421,7 +434,10 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
       },
     }));
     const projection = new IntentProjectionService({
-      prisma: { withWorkspace: (_workspaceId: string, fn: (tx: Prisma.TransactionClient) => Promise<unknown>) => tenant(fn) } as unknown as PrismaService,
+      prisma: {
+        sourcePolicy: app.sourcePolicy,
+        withWorkspace: (_workspaceId: string, fn: (tx: Prisma.TransactionClient) => Promise<unknown>) => tenant(fn),
+      } as unknown as PrismaService,
       platformWriter: writer,
     });
     const watch = await projection.registerWatch(ws, companyId, { pages: [{ url: `https://${ascii}/` }] });
@@ -431,13 +447,73 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
     expect(source.config).toMatchObject({ company: { name: ascii, domain: ascii } });
   });
 
+  it.each([
+    ['müller-watch.de', 'xn--mller-watch-thb.de'],
+    ['UPPER-WATCH.EXAMPLE', 'upper-watch.example'],
+    ['www.prefix-watch.example', 'prefix-watch.example'],
+  ])('honors SUSPENDED domain stored as %s at registration and execution', async (stored, domain) => {
+    const source = await admin.monitoredSource.create({ data: {
+      providerKey: 'web_watch',
+      sourceKey: `web_watch:${domain}`,
+      label: 'Previously registered website',
+      config: { company: { name: domain, domain }, pages: [{ url: `https://${domain}/` }] },
+    } });
+    await admin.sourcePolicy.create({ data: {
+      domain: stored, sourceType: 'web_watch', allowedPurpose: ['discovery'], reviewStatus: 'SUSPENDED',
+    } });
+    const fetch = vi.fn(async () => null);
+    const service = new WebsiteWatchService({
+      prisma: app as unknown as PrismaService, platformWriter: writer, fetcher: { fetch },
+    });
+    await expect(service.watch(source.id)).resolves.toMatchObject({
+      status: 'SKIPPED', reason: 'domain SUSPENDED (DAT-011)', pagesFetched: 0,
+    });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await admin.sourceFetch.count({ where: { sourceId: source.id } })).toBe(0);
+
+    const company = await tenant((tx) => tx.canonicalCompany.create({ data: {
+      workspaceId: ws, name: 'Suspended website', domain, dedupeKey: `d:${domain}`,
+    } }));
+    const projection = new IntentProjectionService({
+      prisma: {
+        sourcePolicy: app.sourcePolicy,
+        withWorkspace: (_workspaceId: string, fn: (tx: Prisma.TransactionClient) => Promise<unknown>) => tenant(fn),
+      } as unknown as PrismaService,
+      platformWriter: writer,
+    });
+    await expect(projection.registerWatch(ws, company.id, { pages: [{ url: `https://${domain}/` }] }))
+      .rejects.toThrow('domain SUSPENDED (DAT-011)');
+  });
+
+  it('keeps fetching an ordinary website with an approved source policy', async () => {
+    const domain = 'ordinary-watch.example';
+    const source = await admin.monitoredSource.create({ data: {
+      providerKey: 'web_watch',
+      sourceKey: `web_watch:${domain}`,
+      label: 'Ordinary website',
+      config: { company: { name: domain, domain }, pages: [{ url: `https://${domain}/` }] },
+    } });
+    await admin.sourcePolicy.create({ data: {
+      domain, sourceType: 'web_watch', allowedPurpose: ['discovery'], reviewStatus: 'APPROVED',
+    } });
+    const fetch = vi.fn(async (url: string) => ({ url, html: '<p>Company products</p>' }));
+    const service = new WebsiteWatchService({
+      prisma: app as unknown as PrismaService, platformWriter: writer, fetcher: { fetch },
+    });
+    await expect(service.watch(source.id)).resolves.toMatchObject({ status: 'DONE', pagesFetched: 1 });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
   it('rejects tenant-supplied contact data and minimizes real website snapshots and events', async () => {
     expect(() => parseWatchPages([{ url: 'https://north.example/news?email=fixture@example.test' }], 'north.example', true)).toThrow();
     expect(() => parseWatchPages([{ url: 'https://north.example/news/named-person' }], 'north.example', true)).toThrow();
     expect(() => parseWatchPages([{ url: 'https://north.example/news', email }], 'north.example', true)).toThrow();
+    const domain = 'müller-news.de';
+    const ascii = new URL(`https://${domain}`).hostname;
+    const url = `https://${ascii}/news`;
     const source = await admin.monitoredSource.create({ data: {
-      providerKey: 'web_watch', sourceKey: 'web_watch:north.example', label: 'North',
-      config: { company: { name: 'North', domain: 'north.example' }, pages: [{ url: 'https://north.example/news', kind: 'news' }] },
+      providerKey: 'web_watch', sourceKey: `web_watch:${ascii}`, label: 'News',
+      config: { company: { name: ascii, domain: ascii }, pages: [{ url, kind: 'news' }] },
     } });
     let headline = 'Named person first announcement';
     const service = new WebsiteWatchService({ prisma: app as unknown as PrismaService, platformWriter: writer, fetcher: {
@@ -445,7 +521,7 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
         '@type': 'NewsArticle', headline,
       })}</script><p>${headline.repeat(4)}</p>` }),
     } });
-    await service.watch(source.id);
+    await expect(service.watch(source.id)).resolves.toMatchObject({ status: 'DONE', pagesFetched: 1 });
     const first = await admin.sourceEntity.findFirstOrThrow({ where: { sourceId: source.id } });
     expect(JSON.stringify(first.cleaned)).not.toContain(headline);
     const shape = first.cleaned as { news_items: string[]; textDigest: string };
@@ -455,9 +531,9 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
     expect(await service.watch(source.id)).toMatchObject({ intentEvents: 1 });
     const event = await admin.sourceEntityChange.findFirstOrThrow({ where: { sourceId: source.id, changeType: 'NEWS_POSTED' } });
     expect(event.detail).toEqual({ page_kind: 'news', strength: 0.5, evidence: { new_count: 1 } });
-    const identity = companyIdentity({ name: 'North Test Machines Ltd', domain: 'north.example' });
+    const identity = companyIdentity({ name: 'North Test Machines Ltd', domain });
     const canonical = await tenant((tx) => tx.canonicalCompany.create({
-      data: { workspaceId: ws, name: 'North Test Machines Ltd', domain: 'north.example', dedupeKey: identity.dedupeKey },
+      data: { workspaceId: ws, name: 'North Test Machines Ltd', domain, dedupeKey: identity.dedupeKey },
     }));
     const projection = new IntentProjectionService({
       prisma: {
@@ -470,7 +546,15 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
     expect(projected.attributes).toMatchObject({
       intent: { events: [{ type: 'NEWS_POSTED', evidence: { new_count: 1 } }] },
     });
-    expect(JSON.stringify(projected.attributes)).not.toMatch(/bi:v2:|north\.example\/news|private name/iu);
+    expect(JSON.stringify(projected.attributes)).not.toMatch(/bi:v2:|private name/iu);
+    expect(JSON.stringify(projected.attributes)).not.toContain(url);
+
+    const recompute = new IntentRecomputeService({ prisma: {
+      monitoredSource: app.monitoredSource,
+      sourceEntityChange: app.sourceEntityChange,
+      withWorkspace: (_workspaceId: string, fn: (tx: Prisma.TransactionClient) => Promise<unknown>) => tenant(fn),
+    } as unknown as PrismaService });
+    await expect(recompute.recomputeCompany(ws, canonical.id)).resolves.toBe('unchanged');
 
     expect((await admin.sourceEntity.findFirstOrThrow({ where: { sourceId: source.id } })).contentHash).toBe(first.contentHash);
     expect(platformContactKeyCommitment()).toMatch(/^bi:v2:platform-contact:/u);

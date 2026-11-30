@@ -91,8 +91,7 @@ class FakePrisma {
   };
   // DAT-011 kill-switch 查询：默认无 SUSPENDED 记录（测试不模拟封禁）。
   sourcePolicy = {
-    aggregate: async () => ({ _min: { retentionDays: null } }),
-    findFirst: async () => null,
+    findMany: async () => [],
   };
 }
 

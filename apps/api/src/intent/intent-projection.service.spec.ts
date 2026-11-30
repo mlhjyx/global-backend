@@ -198,6 +198,7 @@ describe('IntentProjectionService — watch registration terminal suppression de
   it('collects http.get receipts and refuses platform writes without the exact transaction', async () => {
     const create = vi.fn();
     const prisma = {
+      sourcePolicy: { findMany: vi.fn(async () => []) },
       withWorkspace: vi.fn(async (_workspaceId: string, callback: (client: unknown) => unknown) => callback({
         canonicalCompany: {
           findUnique: vi.fn(async () => ({
@@ -268,6 +269,7 @@ describe('IntentProjectionService — watch registration terminal suppression de
   it('does not downgrade a sitemap suppression denial into homepage monitor creation', async () => {
     const create = vi.fn(async () => ({ id: 'monitor-1' }));
     const prisma = {
+      sourcePolicy: { findMany: vi.fn(async () => []) },
       withWorkspace: vi.fn(async (_workspaceId: string, callback: (client: unknown) => unknown) =>
         callback({
           canonicalCompany: {
@@ -363,6 +365,7 @@ describe('IntentProjectionService — company subject for sitemap wires (G3 5.5)
       costCents: 0,
     }));
     const prisma = {
+      sourcePolicy: { findMany: vi.fn(async () => []) },
       withWorkspace: vi.fn(async (_workspaceId: string, fn: (tx: unknown) => unknown) => fn({
         canonicalCompany: { findUnique: vi.fn(async () => ({ id: 'company-1', name: 'Acme', domain: 'acme.example', region: null })) },
         fieldEvidence: { findMany: vi.fn(async () => []) },
@@ -410,6 +413,7 @@ describe('IntentProjectionService — sitemap budget scope', () => {
       close: vi.fn(async () => { order.push('close'); }),
     };
     const prisma = {
+      sourcePolicy: { findMany: vi.fn(async () => []) },
       withWorkspace: vi.fn(async (_workspaceId: string, fn: (tx: unknown) => unknown) => fn({
         canonicalCompany: { findUnique: vi.fn(async () => ({ id: 'company-1', name: 'Acme', domain: 'acme.example', region: null })) },
         fieldEvidence: { findMany: vi.fn(async () => []) },
@@ -456,6 +460,7 @@ describe('IntentProjectionService — sitemap budget scope', () => {
       attestAuthorized: vi.fn(async () => undefined),
     };
     const prisma = {
+      sourcePolicy: { findMany: vi.fn(async () => []) },
       withWorkspace: vi.fn(async (_workspaceId: string, fn: (tx: unknown) => unknown) => fn({
         canonicalCompany: {
           findUnique: vi.fn(async () => ({
@@ -495,6 +500,7 @@ describe('IntentProjectionService — sitemap budget scope', () => {
     const replayError = new BudgetOperationReplayError('http-op');
     const create = vi.fn();
     const prisma = {
+      sourcePolicy: { findMany: vi.fn(async () => []) },
       withWorkspace: vi.fn(async (_workspaceId: string, fn: (tx: unknown) => unknown) => fn({
         canonicalCompany: { findUnique: vi.fn(async () => ({ id: 'company-1', name: 'Acme', domain: 'acme.example', region: null })) },
         fieldEvidence: { findMany: vi.fn(async () => []) },

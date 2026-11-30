@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { companyIdentity, normalizeDomain } from '../discovery/identity';
+import { companyIdentity } from '../discovery/identity';
+import { canonicalDomain } from '../discovery/canonical-domain';
 import { toAlpha2 } from '../discovery/providers/ted.provider';
 import { cpvOverlap } from '../intent/ted-intent-projection.service';
 import { naicsOverlap } from '../intent/sam-intent-projection.service';
@@ -126,7 +127,7 @@ export class IntentRecomputeService {
     }
 
     // ② web_watch 租户轨事实重放（域名定位监控源；保留期内）。
-    const domain = company.domain ? normalizeDomain(company.domain) ?? undefined : undefined;
+    const domain = canonicalDomain(company.domain);
     if (domain) {
       const src = await prisma.monitoredSource.findUnique({
         where: { sourceKey: `${WEB_WATCH_KEY}:${domain}` },

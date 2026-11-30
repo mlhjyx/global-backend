@@ -1,7 +1,9 @@
+import { domainToUnicode } from 'node:url';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { companyIdentity } from '../discovery/identity';
 import { canonicalDomain } from '../discovery/canonical-domain';
+import { loadSuspendedSourceDomains } from '../discovery/source-policy-domain';
 import { fetchSitemapUrls, HttpGetFn } from '../discovery/providers/structured-harvest.provider';
 import { isTerminalExternalActionPolicyDenied } from '../tools/tool-contract';
 import type { HttpGetInput, HttpGetOutput } from '../tools/source-tools';
@@ -92,6 +94,9 @@ export class IntentProjectionService {
     if (!company) throw new Error(`canonical_company ${canonicalCompanyId} not found in workspace`);
     const domain = canonicalDomain(company.domain);
     if (!domain) throw new Error(`company ${canonicalCompanyId} has no domain — cannot watch website`);
+
+    const suspended = await loadSuspendedSourceDomains(prisma, [domain]);
+    if (suspended.has(domain)) throw new Error('domain SUSPENDED (DAT-011)');
 
     const durableReceipts: DurableExecutionReceipt[] = [];
     const discoveredPages = (
@@ -230,10 +235,14 @@ export class IntentProjectionService {
       const touched = await prisma.withWorkspace(workspaceId, async (tx) => {
         const sourceCompany = companyOf(changes[0]?.source?.config);
         if (!sourceCompany) return false;
-        const materialization = await loadMaterializableCompanyState(tx, workspaceId, dedupeKey, {
-          name: sourceCompany.name,
-          domain: sourceCompany.domain,
-        });
+        let materialization = await loadMaterializableCompanyState(tx, workspaceId, dedupeKey, sourceCompany);
+        if (materialization.allowed && !materialization.prior) {
+          const unicode = domainToUnicode(sourceCompany.domain);
+          if (unicode !== sourceCompany.domain) {
+            const legacyKey = companyIdentity({ name: sourceCompany.name, domain: unicode }).dedupeKey;
+            materialization = await loadMaterializableCompanyState(tx, workspaceId, legacyKey, sourceCompany);
+          }
+        }
         if (!materialization.allowed || !materialization.prior) return false;
         const company = materialization.prior;
         const evidenceRows = await tx.fieldEvidence.findMany({
@@ -533,7 +542,7 @@ export async function discoverWatchPages(
 }
 
 
-function companyOf(config: unknown): { name: string; domain?: string } | undefined {
+function companyOf(config: unknown): { name: string; domain: string } | undefined {
   const c = (config ?? {}) as Record<string, unknown>;
   const company = (c.company ?? {}) as Record<string, unknown>;
   const name = typeof company.name === 'string' ? company.name : '';

@@ -1,6 +1,7 @@
 import type { Logger } from '@nestjs/common';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { canonicalDomain } from '../discovery/canonical-domain';
+import { loadSuspendedSourceDomains } from '../discovery/source-policy-domain';
 import { assertExecutionBudgetPlatformWriterPrincipal } from '../execution-budget/execution-budget-platform-writer.database';
 import {
   MAX_WEBSITE_WATCH_BATCH,
@@ -167,12 +168,10 @@ export async function dispatchWebsiteWatchRegisterCommand(
     return { totalWatched: 0, created: 0, alreadyActive: 0, skipped: command.companies.length };
   }
 
-  // Match policy domains in canonical form, including historical Unicode IDNs.
-  const policies = await deps.relayDb.sourcePolicy.findMany({
-    where: { reviewStatus: 'SUSPENDED' },
-    select: { domain: true },
-  });
-  const suspendedDomains = new Set(policies.map(({ domain }) => canonicalDomain(domain)));
+  const suspendedDomains = await loadSuspendedSourceDomains(
+    deps.relayDb,
+    command.companies.map(({ domain }) => domain),
+  );
 
   let created = 0;
   let alreadyActive = 0;
