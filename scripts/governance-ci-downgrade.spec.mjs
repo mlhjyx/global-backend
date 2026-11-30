@@ -1204,3 +1204,90 @@ test("top-level keys after jobs are read and the cross-check covers their presen
 test("owner receipt policy enforces signed event bindings against a temporary git origin", () => {
   execFileSync("/usr/bin/python3", ["-I", "scripts/test_ci_relaxation.py", "backend"], { stdio: "inherit" });
 });
+
+test("permissionsOf scalar branch asserts empty permissions map and dotted unknown top-level keys do not leak into topPermissions", () => {
+  const beforeJobs = [
+    "on: push",
+    "permissions: read-all",
+    "x.custom:",
+    "  contents: write",
+    "jobs:",
+    "  a:",
+    "    steps:",
+    "      - run: echo",
+    "",
+  ].join("\n");
+  const afterJobs = [
+    "on: push",
+    "permissions: read-all",
+    "jobs:",
+    "  a:",
+    "    steps:",
+    "      - run: echo",
+    "x.custom:",
+    "  contents: write",
+    "",
+  ].join("\n");
+
+  for (const [label, workflow] of [
+    ["dotted top-level key before jobs", beforeJobs],
+    ["dotted top-level key after jobs", afterJobs],
+  ]) {
+    const surface = ciDowngrade.parseWorkflowSurface(workflow);
+    assert.equal(surface.hasTopPermissions, true, label);
+    assert.equal(surface.topPermissionsScalar, "read-all", label);
+    assert.deepEqual([...surface.topPermissions.entries()], [], label);
+  }
+
+  // Defense in depth: if a parser bug ever populated the permissions map alongside
+  // a scalar permissions value (top-level or job-level), workflowCrossCheckDiffs
+  // must report a mismatch instead of silently passing.
+  const cleanSurface = ciDowngrade.parseWorkflowSurface(beforeJobs);
+  const cleanDoc = {
+    on: "push",
+    permissions: "read-all",
+    "x.custom": { contents: "write" },
+    jobs: { a: { steps: [{ run: "echo" }] } },
+  };
+  assert.deepEqual(ciDowngrade.workflowCrossCheckDiffs(cleanSurface, cleanDoc), []);
+
+  const leakedTopSurface = {
+    ...cleanSurface,
+    topPermissions: new Map([["contents", "write"]]),
+  };
+  const topDiffs = ciDowngrade.workflowCrossCheckDiffs(leakedTopSurface, cleanDoc);
+  assert.ok(
+    topDiffs.some((d) => d.includes("workflow permissions")),
+    `expected workflow permissions mismatch, got: ${JSON.stringify(topDiffs)}`,
+  );
+
+  const jobScalarWorkflow = [
+    "on: push",
+    "permissions: read-all",
+    "jobs:",
+    "  a:",
+    "    permissions: read-all",
+    "    steps:",
+    "      - run: echo",
+    "",
+  ].join("\n");
+  const jobSurface = ciDowngrade.parseWorkflowSurface(jobScalarWorkflow);
+  const leakedJob = {
+    ...jobSurface.jobs.get("a"),
+    permissions: new Map([["packages", "write"]]),
+  };
+  const leakedJobSurface = {
+    ...jobSurface,
+    jobs: new Map([["a", leakedJob]]),
+  };
+  const jobDoc = {
+    on: "push",
+    permissions: "read-all",
+    jobs: { a: { permissions: "read-all", steps: [{ run: "echo" }] } },
+  };
+  const jobDiffs = ciDowngrade.workflowCrossCheckDiffs(leakedJobSurface, jobDoc);
+  assert.ok(
+    jobDiffs.some((d) => d.includes("a permissions")),
+    `expected job permissions mismatch, got: ${JSON.stringify(jobDiffs)}`,
+  );
+});

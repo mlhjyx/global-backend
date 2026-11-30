@@ -8,6 +8,7 @@ import {
   mkdtemp,
   readFile,
   rm,
+  symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -884,6 +885,296 @@ test("a concurrent disposable lifecycle exits before invoking Docker", async (t)
 
   assert.equal(exitCode, 73);
   assert.equal(stderr, "platform Temporal disposable lifecycle is busy\n");
+  await assert.rejects(access(dockerSentinel));
+});
+
+test("a concurrent disposable lifecycle honors a non-/tmp TMPDIR and still rejects arbitrary or symlink lock paths", async (t) => {
+  const customTmpRoot = await mkdtemp(
+    join(tmpdir(), "codex-task4c-custom-tmpdir-"),
+  );
+  const directory = await mkdtemp(
+    join(customTmpRoot, "codex-task4c-platform-temporal-lock-test."),
+  );
+  const lockPath = join(directory, "lifecycle.lock");
+  const dockerSentinel = join(directory, "docker-called");
+  const fakeBin = join(directory, "bin");
+  await mkdir(fakeBin, { mode: 0o700 });
+  const fakeDocker = join(fakeBin, "docker");
+  await writeFile(
+    fakeDocker,
+    '#!/bin/sh\n: > "${TASK4C_DOCKER_SENTINEL:?}"\nexit 97\n',
+    { mode: 0o700 },
+  );
+  await chmod(fakeDocker, 0o700);
+
+  const holder = spawn(
+    "flock",
+    ["-n", lockPath, "sh", "-c", 'printf "ready\\n"; read -r line'],
+    { stdio: ["pipe", "pipe", "pipe"] },
+  );
+  const symlinkTmp = `${customTmpRoot}-symlink`;
+  await symlink(customTmpRoot, symlinkTmp);
+  const rootSymlink = join(customTmpRoot, "root-symlink");
+  await symlink("/", rootSymlink);
+
+  const ancestorRealParent = await mkdtemp(
+    join(tmpdir(), "codex-task4c-ancestor-real-"),
+  );
+  const ancestorRealChild = join(ancestorRealParent, "real-child");
+  await mkdir(ancestorRealChild, { mode: 0o700 });
+  const ancestorLockDir = await mkdtemp(
+    join(ancestorRealChild, "codex-task4c-platform-temporal-lock-test."),
+  );
+  const ancestorLockDirBase = ancestorLockDir.split("/").at(-1);
+  const ancestorLinkParent = `${ancestorRealParent}-symlink`;
+  await symlink(ancestorRealParent, ancestorLinkParent);
+
+  const otherDir = await mkdtemp(join(customTmpRoot, "other-prefix."));
+  const symlinkLeafLockDir = join(
+    customTmpRoot,
+    "codex-task4c-platform-temporal-lock-test.symlink-leaf",
+  );
+  await symlink(otherDir, symlinkLeafLockDir);
+
+  const symlinkFileLockDir = await mkdtemp(
+    join(customTmpRoot, "codex-task4c-platform-temporal-lock-test."),
+  );
+  const targetLockFile = join(otherDir, "target.lock");
+  await writeFile(targetLockFile, "");
+  await symlink(targetLockFile, join(symlinkFileLockDir, "lifecycle.lock"));
+
+  t.after(async () => {
+    holder.stdin.end("release\n");
+    if (holder.exitCode === null) {
+      await once(holder, "close");
+    }
+    await rm(symlinkTmp, { force: true });
+    await rm(ancestorLinkParent, { force: true });
+    await rm(ancestorRealParent, { recursive: true, force: true });
+    await rm(customTmpRoot, { recursive: true, force: true });
+  });
+  const [ready] = await once(holder.stdout, "data");
+  assert.equal(String(ready), "ready\n");
+
+  const verifyScript = join(
+    repositoryRoot,
+    "infra/temporal-platform/test-support/verify-disposable.sh",
+  );
+  const runWithEnv = (extraEnv) =>
+    spawnSync("bash", [verifyScript], {
+      cwd: repositoryRoot,
+      env: {
+        ...process.env,
+        PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
+        TASK4C_DOCKER_SENTINEL: dockerSentinel,
+        ...extraEnv,
+      },
+      encoding: "utf8",
+      timeout: 5000,
+    });
+
+  // Positive 1: exact non-/tmp TMPDIR matches and preserves concurrent flock exit 73.
+  const busyExact = runWithEnv({
+    TMPDIR: customTmpRoot,
+    TEMPORAL_PLATFORM_TEST_LOCK_FILE: lockPath,
+  });
+  assert.equal(busyExact.status, 73, busyExact.stderr);
+  assert.equal(busyExact.stderr, "platform Temporal disposable lifecycle is busy\n");
+
+  // Positive 2: trailing slash on custom non-/tmp TMPDIR is normalized and matches os.tmpdir().
+  const busy = runWithEnv({
+    TMPDIR: `${customTmpRoot}/`,
+    TEMPORAL_PLATFORM_TEST_LOCK_FILE: lockPath,
+  });
+  assert.equal(busy.status, 73, busy.stderr);
+  assert.equal(busy.stderr, "platform Temporal disposable lifecycle is busy\n");
+  await assert.rejects(access(dockerSentinel));
+
+  // Negative: equivalent roots, symlink ancestors, symlink leaves, .. segments, relative paths, and arbitrary paths are rejected before opening the lock file.
+  const customBase = customTmpRoot.split("/").at(-1);
+  const lockDirBase = directory.split("/").at(-1);
+  for (const [label, extraEnv] of [
+    [
+      "arbitrary lock directory prefix",
+      {
+        TMPDIR: customTmpRoot,
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE: join(otherDir, "lifecycle.lock"),
+      },
+    ],
+    [
+      "lock path outside current TMPDIR and /tmp",
+      {
+        TMPDIR: "/tmp",
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE: lockPath,
+      },
+    ],
+    [
+      "equivalent root //",
+      {
+        TMPDIR: "//",
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE:
+          "//codex-task4c-platform-temporal-lock-test.root/lifecycle.lock",
+      },
+    ],
+    [
+      "equivalent root /.",
+      {
+        TMPDIR: "/.",
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE:
+          "/./codex-task4c-platform-temporal-lock-test.root/lifecycle.lock",
+      },
+    ],
+    [
+      "equivalent root /./",
+      {
+        TMPDIR: "/./",
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE:
+          "/./codex-task4c-platform-temporal-lock-test.root/lifecycle.lock",
+      },
+    ],
+    [
+      "equivalent root /..",
+      {
+        TMPDIR: "/..",
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE:
+          "/../codex-task4c-platform-temporal-lock-test.root/lifecycle.lock",
+      },
+    ],
+    [
+      "equivalent root /tmp/..",
+      {
+        TMPDIR: "/tmp/..",
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE:
+          "/codex-task4c-platform-temporal-lock-test.root/lifecycle.lock",
+      },
+    ],
+    [
+      "symlink resolving to /",
+      {
+        TMPDIR: rootSymlink,
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE: join(
+          rootSymlink,
+          "codex-task4c-platform-temporal-lock-test.root",
+          "lifecycle.lock",
+        ),
+      },
+    ],
+    [
+      "symlink ancestor in TMPDIR and lock path",
+      {
+        TMPDIR: join(ancestorLinkParent, "real-child"),
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE: join(
+          ancestorLinkParent,
+          "real-child",
+          ancestorLockDirBase,
+          "lifecycle.lock",
+        ),
+      },
+    ],
+    [
+      "symlink ancestor in lock path under physical TMPDIR",
+      {
+        TMPDIR: ancestorRealChild,
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE: join(
+          ancestorLinkParent,
+          "real-child",
+          ancestorLockDirBase,
+          "lifecycle.lock",
+        ),
+      },
+    ],
+    [
+      "symlink ancestor in TMPDIR with physical lock path",
+      {
+        TMPDIR: join(ancestorLinkParent, "real-child"),
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE: join(
+          ancestorRealChild,
+          ancestorLockDirBase,
+          "lifecycle.lock",
+        ),
+      },
+    ],
+    [
+      "symlink leaf TMPDIR",
+      {
+        TMPDIR: symlinkTmp,
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE: join(
+          symlinkTmp,
+          lockDirBase,
+          "lifecycle.lock",
+        ),
+      },
+    ],
+    [
+      "symlink leaf TMPDIR with trailing slash",
+      {
+        TMPDIR: `${symlinkTmp}/`,
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE: join(
+          symlinkTmp,
+          lockDirBase,
+          "lifecycle.lock",
+        ),
+      },
+    ],
+    [
+      "symlink leaf lock directory",
+      {
+        TMPDIR: customTmpRoot,
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE: join(
+          symlinkLeafLockDir,
+          "lifecycle.lock",
+        ),
+      },
+    ],
+    [
+      "symlink leaf lock file",
+      {
+        TMPDIR: customTmpRoot,
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE: join(
+          symlinkFileLockDir,
+          "lifecycle.lock",
+        ),
+      },
+    ],
+    [
+      "traversal segment in lock path",
+      {
+        TMPDIR: customTmpRoot,
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE: `${customTmpRoot}/../${customBase}/${lockDirBase}/lifecycle.lock`,
+      },
+    ],
+    [
+      "traversal segment in TMPDIR",
+      {
+        TMPDIR: `${customTmpRoot}/../${customBase}`,
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE: lockPath,
+      },
+    ],
+    [
+      "relative lock path",
+      {
+        TMPDIR: customTmpRoot,
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE: `${lockDirBase}/lifecycle.lock`,
+      },
+    ],
+    [
+      "dot-relative lock path and relative TMPDIR",
+      {
+        TMPDIR: "relative-tmpdir",
+        TEMPORAL_PLATFORM_TEST_LOCK_FILE: `./${lockDirBase}/lifecycle.lock`,
+      },
+    ],
+  ]) {
+    const rejected = runWithEnv(extraEnv);
+    assert.equal(rejected.status, 1, `${label}: ${rejected.stderr}`);
+    assert.match(
+      rejected.stderr,
+      /platform Temporal disposable lock (?:path|directory) is invalid/,
+      label,
+    );
+  }
+  // Confirm symlink-ancestor candidates failed before opening/creating lifecycle.lock.
+  await assert.rejects(access(join(ancestorLockDir, "lifecycle.lock")));
   await assert.rejects(access(dockerSentinel));
 });
 

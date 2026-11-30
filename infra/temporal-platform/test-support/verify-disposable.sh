@@ -11,18 +11,54 @@ AUDIENCE=global-backend:platform-temporal-test
 COMMON_GIT_DIRECTORY=$(git -C "${REPOSITORY_ROOT}" rev-parse --path-format=absolute --git-common-dir)
 DEFAULT_LOCK_FILE=${COMMON_GIT_DIRECTORY}/codex-task4c-platform-temporal.lock
 LOCK_FILE=${TEMPORAL_PLATFORM_TEST_LOCK_FILE:-${DEFAULT_LOCK_FILE}}
-case "${LOCK_FILE}" in
-  "${DEFAULT_LOCK_FILE}" | /tmp/codex-task4c-platform-temporal-lock-test.*/lifecycle.lock) ;;
-  *)
-    echo "platform Temporal disposable lock path is invalid" >&2
-    exit 1
-    ;;
-esac
+resolve_strict_dir() {
+  local raw=$1
+  local trimmed=${raw}
+  local resolved
+  [[ -n "${raw}" && "${raw}" == /* ]] || return 1
+  while [[ "${trimmed}" != "/" && "${trimmed}" == */ ]]; do
+    trimmed=${trimmed%/}
+  done
+  [[ -n "${trimmed}" ]] || return 1
+  resolved=$(realpath -e -- "${trimmed}" 2>/dev/null) || return 1
+  [[ -n "${resolved}" && "${resolved}" != "/" && -d "${resolved}" ]] || return 1
+  [[ "${trimmed}" == "${resolved}" && ! -L "${trimmed}" ]] || return 1
+  printf '%s\n' "${resolved}"
+}
+is_valid_test_lock_file() {
+  local candidate=$1
+  local lock_dir lock_base lock_parent lock_dir_base
+  local raw_temp_root=${TMPDIR:-${TMP:-${TEMP:-/tmp}}}
+  local real_lock_parent real_lock_dir real_slash_tmp real_temp_root
+  [[ "${candidate}" == /* && "${candidate}" != */ ]] || return 1
+  lock_base=$(basename -- "${candidate}")
+  lock_dir=$(dirname -- "${candidate}")
+  lock_dir_base=$(basename -- "${lock_dir}")
+  lock_parent=$(dirname -- "${lock_dir}")
+  [[ "${lock_base}" == "lifecycle.lock" ]] || return 1
+  [[ "${lock_dir_base}" =~ ^codex-task4c-platform-temporal-lock-test\.[A-Za-z0-9._-]+$ ]] || return 1
+  [[ "${candidate}" == "${lock_parent}/${lock_dir_base}/lifecycle.lock" ]] || return 1
+  real_lock_parent=$(resolve_strict_dir "${lock_parent}") || return 1
+  real_lock_dir=$(resolve_strict_dir "${lock_dir}") || return 1
+  [[ "${real_lock_dir}" == "${real_lock_parent}/${lock_dir_base}" ]] || return 1
+  if real_slash_tmp=$(resolve_strict_dir "/tmp") && [[ "${real_lock_parent}" == "${real_slash_tmp}" ]]; then
+    return 0
+  fi
+  if real_temp_root=$(resolve_strict_dir "${raw_temp_root}") && [[ "${real_lock_parent}" == "${real_temp_root}" ]]; then
+    return 0
+  fi
+  return 1
+}
+if [[ "${LOCK_FILE}" != "${DEFAULT_LOCK_FILE}" ]] && ! is_valid_test_lock_file "${LOCK_FILE}"; then
+  echo "platform Temporal disposable lock path is invalid" >&2
+  exit 1
+fi
 LOCK_DIRECTORY=$(dirname -- "${LOCK_FILE}")
-if [[ ! -d ${LOCK_DIRECTORY} || -L ${LOCK_DIRECTORY} ]]; then
+if ! REAL_LOCK_DIRECTORY=$(resolve_strict_dir "${LOCK_DIRECTORY}") || [[ -L "${LOCK_FILE}" || ( -e "${LOCK_FILE}" && ! -f "${LOCK_FILE}" ) ]]; then
   echo "platform Temporal disposable lock directory is invalid" >&2
   exit 1
 fi
+LOCK_FILE="${REAL_LOCK_DIRECTORY}/$(basename -- "${LOCK_FILE}")"
 exec {LIFECYCLE_LOCK_FD}>>"${LOCK_FILE}"
 if ! flock -n "${LIFECYCLE_LOCK_FD}"; then
   echo "platform Temporal disposable lifecycle is busy" >&2

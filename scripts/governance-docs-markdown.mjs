@@ -30,8 +30,8 @@ export function githubSlugs(content) {
       .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
       .toLowerCase()
       .trim()
-      .replace(/[^\p{L}\p{N}\s_-]/gu, "")
-      .replace(/\s+/g, "-");
+      .replace(/[^\p{L}\p{N} _-]/gu, "")
+      .replace(/ /g, "-");
     const count = occurrences.get(base) ?? 0;
     occurrences.set(base, count + 1);
     slugs.add(count === 0 ? base : `${base}-${count}`);

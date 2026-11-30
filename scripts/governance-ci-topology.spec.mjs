@@ -834,6 +834,144 @@ test("the required build verifies runtime lease roles against disposable Postgre
   assert.doesNotMatch(permissionStep, /production|global_dev/);
 });
 
+function evaluateServiceImageExpression(rawFieldValue, scopeNeeds) {
+  const wrapper = rawFieldValue.match(/^"\$\{\{\s*([\s\S]+?)\s*\}\}"$/);
+  assert.ok(wrapper, `expected double-quoted GitHub expression, got: ${rawFieldValue}`);
+  const source = wrapper[1];
+  const tokens = [];
+  const tokenPattern =
+    /\s+|(\|\||&&|==|!=|!|\(|\)|'[^']*'|needs\.renderer-visual-scope(?:\.result|\.outputs\.[A-Za-z0-9_]+))/gy;
+  let cursor = 0;
+  while (cursor < source.length) {
+    tokenPattern.lastIndex = cursor;
+    const match = tokenPattern.exec(source);
+    assert.ok(match, `unsupported token in service image expression at ${source.slice(cursor)}`);
+    cursor = tokenPattern.lastIndex;
+    if (match[1]) tokens.push(match[1]);
+  }
+  let pos = 0;
+  const truthy = (v) => v !== false && v !== "" && v !== 0 && v !== null && v !== undefined;
+  const parseOr = () => {
+    let left = parseAnd();
+    while (tokens[pos] === "||") {
+      pos += 1;
+      const right = parseAnd();
+      left = truthy(left) ? left : right;
+    }
+    return left;
+  };
+  const parseAnd = () => {
+    let left = parseComparison();
+    while (tokens[pos] === "&&") {
+      pos += 1;
+      const right = parseComparison();
+      left = truthy(left) ? right : left;
+    }
+    return left;
+  };
+  const parseComparison = () => {
+    let left = parseUnary();
+    if (tokens[pos] === "==" || tokens[pos] === "!=") {
+      const op = tokens[pos];
+      pos += 1;
+      const right = parseUnary();
+      const eq = String(left).toLowerCase() === String(right).toLowerCase();
+      left = op === "==" ? eq : !eq;
+    }
+    return left;
+  };
+  const parseUnary = () => {
+    if (tokens[pos] === "!") {
+      pos += 1;
+      return !truthy(parseUnary());
+    }
+    if (tokens[pos] === "(") {
+      pos += 1;
+      const inner = parseOr();
+      assert.equal(tokens[pos], ")");
+      pos += 1;
+      return inner;
+    }
+    const token = tokens[pos];
+    assert.ok(token !== undefined, "unexpected end of service image expression");
+    pos += 1;
+    if (token.startsWith("'")) return token.slice(1, -1);
+    if (token === "needs.renderer-visual-scope.result") {
+      return scopeNeeds.result ?? "";
+    }
+    const outKey = token.replace("needs.renderer-visual-scope.outputs.", "");
+    return scopeNeeds.outputs?.[outKey] ?? "";
+  };
+  const value = parseOr();
+  assert.equal(pos, tokens.length, "unconsumed tokens in service image expression");
+  return value === false || value === null || value === undefined ? "" : String(value);
+}
+
+test("build-test-pg service image skips PostgreSQL only when scope succeeded and both run_code and run_db_tests are explicitly false", async () => {
+  const ciWorkflow = await readRepositoryFile(".github/workflows/ci.yml");
+  const pgJob = jobBlock(ciWorkflow, "build-test-pg");
+  const imageMatch = pgJob.match(
+    /^ {4}services:\n {6}postgres:\n {8}image: (.+)$/m,
+  );
+  assert.ok(imageMatch, "build-test-pg must declare services.postgres.image");
+  const rawImage = imageMatch[1];
+  const pinnedDigestMatch = rawImage.match(
+    /pgvector\/pgvector@sha256:[0-9a-f]{64}/,
+  );
+  assert.ok(pinnedDigestMatch, "postgres service image must stay digest-pinned");
+  const pinnedImage = pinnedDigestMatch[0];
+
+  assert.equal(
+    evaluateServiceImageExpression(rawImage, {
+      result: "success",
+      outputs: { run_code: "false", run_db_tests: "false" },
+    }),
+    "",
+    "docs-only scope success must evaluate to empty image",
+  );
+
+  for (const [label, scopeNeeds] of [
+    ["code and db true", { result: "success", outputs: { run_code: "true", run_db_tests: "true" } }],
+    ["code true, db false", { result: "success", outputs: { run_code: "true", run_db_tests: "false" } }],
+    ["code false, db true", { result: "success", outputs: { run_code: "false", run_db_tests: "true" } }],
+    ["missing run_db_tests with run_code=false", { result: "success", outputs: { run_code: "false" } }],
+    ["missing run_code with run_db_tests=false", { result: "success", outputs: { run_db_tests: "false" } }],
+    ["both outputs missing", { result: "success", outputs: {} }],
+    ["unknown run_db_tests value", { result: "success", outputs: { run_code: "false", run_db_tests: "unknown" } }],
+    ["unknown run_code value", { result: "success", outputs: { run_code: "unknown", run_db_tests: "false" } }],
+    ["scope job failed after emitting false/false", { result: "failure", outputs: { run_code: "false", run_db_tests: "false" } }],
+    ["scope job cancelled with false/false", { result: "cancelled", outputs: { run_code: "false", run_db_tests: "false" } }],
+    ["scope job skipped with false/false", { result: "skipped", outputs: { run_code: "false", run_db_tests: "false" } }],
+    ["missing scope result with false/false", { outputs: { run_code: "false", run_db_tests: "false" } }],
+  ]) {
+    assert.equal(
+      evaluateServiceImageExpression(rawImage, scopeNeeds),
+      pinnedImage,
+      `${label} must fall back to the real digest-pinned PostgreSQL image`,
+    );
+  }
+
+  // Counter-example: the pre-review expression wrongly selected "" on missing run_db_tests or failed scope.
+  const preReviewImage =
+    '"${{ (needs.renderer-visual-scope.outputs.run_code != \'false\' || needs.renderer-visual-scope.outputs.run_db_tests == \'true\') && \'' +
+    pinnedImage +
+    '\' || \'\' }}"';
+  assert.equal(
+    evaluateServiceImageExpression(preReviewImage, {
+      result: "success",
+      outputs: { run_code: "false" },
+    }),
+    "",
+  );
+  assert.equal(
+    evaluateServiceImageExpression(preReviewImage, {
+      result: "failure",
+      outputs: { run_code: "false", run_db_tests: "false" },
+    }),
+    "",
+  );
+});
+
 test("market candidate persistence runs explicitly with both restricted disposable database identities", async () => {
   const workflow = await readRepositoryFile(".github/workflows/ci.yml");
   const step = namedStepBlock(jobBlock(workflow, "build-test-pg"), "Market candidate persistence and feedback on PostgreSQL");
