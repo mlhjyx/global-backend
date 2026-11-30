@@ -56,7 +56,7 @@ PR 和 CI 可与页面验证并行，候选未齐可使用草稿。常规界面�
 2. **登记紧急记录**：记录故障现象、精确对象 SHA、唯一必要动作、授权者、操作者和恢复截止时间。
 3. **备份当前配置**：由产品负责人本人先导出并保存当前 ruleset 完整配置（两仓 2026-11-30 切换基线同样保留有回退与目标 JSON）。
 4. **最小临时修改并执行**：由产品负责人本人在 GitHub 网页临时修改该仓 `protect-main` ruleset，只做完成该动作所需的最小变更，并且只执行已登记的这一项必要动作，不顺带合入其他改动。
-5. **立即恢复并读回**：动作完成后，立即用备份恢复原 ruleset 配置并读回确认（`strict_required_status_checks_policy: true`、全部必需检查绑定 `integration_id: 15368`、仅 `squash`、`bypass_actors: []`、`current_user_can_bypass: "never"`）。
+5. **立即恢复并读回**：临时修改生效后，无论紧急动作成功、失败还是中止，都立即用备份恢复原 ruleset 配置；到达登记的恢复截止时间仍未完成的，立即停止该动作并同样进入恢复。恢复后读回确认（`strict_required_status_checks_policy: true`、全部必需检查绑定 `integration_id: 15368`、仅 `squash`、`bypass_actors: []`、`current_user_can_bypass: "never"`）。
 6. **事后核对再解冻**：核对 GitHub rule-suite 记录、主线最新状态以及至少一个应被规则拒绝的反例，确认保护仍有效后再解除合并与发布冻结。
 7. **无法恢复时保持冻结**：若 ruleset 无法恢复或核对不通过，必须维持常规合并与发布冻结并立即通知产品负责人处置，不得在保护缺失状态下恢复合并。
 
