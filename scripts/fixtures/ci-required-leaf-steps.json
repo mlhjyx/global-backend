@@ -558,6 +558,30 @@
         {
           "step": "Publish breaking comparison report",
           "if": "${{ !cancelled() && (success() || failure()) && (steps.oasdiff_breaking_enforced.outcome != 'skipped' || steps.oasdiff_breaking_waived.outcome != 'skipped') }}"
+        },
+        {
+          "step": "Prepare SaaS consumer comparison and producer diff（每个 PR）",
+          "if": "${{ !cancelled() && github.event_name == 'pull_request' && steps.contract_checkout.outcome == 'success' }}"
+        },
+        {
+          "step": "Read SaaS migration approval",
+          "if": "${{ !cancelled() && steps.consumer_inputs.outcome == 'success' && contains(github.event.pull_request.labels.*.name, 'breaking-change-approved') }}"
+        },
+        {
+          "step": "oasdiff breaking（SaaS 消费面）",
+          "if": "${{ !cancelled() && steps.consumer_inputs.outcome == 'success' && steps.consumer_inputs.outputs.compare == 'true' && steps.consumer_waiver.outputs.approver == '' }}"
+        },
+        {
+          "step": "oasdiff breaking（SaaS 消费面已获批豁免）",
+          "if": "${{ !cancelled() && steps.consumer_inputs.outcome == 'success' && steps.consumer_inputs.outputs.compare == 'true' && steps.consumer_waiver.outputs.approver != '' }}"
+        },
+        {
+          "step": "Report and enforce SaaS consumer compatibility",
+          "if": "${{ !cancelled() && steps.consumer_inputs.outcome == 'success' }}"
+        },
+        {
+          "step": "Upload producer contract diff（每个 PR）",
+          "if": "${{ !cancelled() && steps.consumer_inputs.outputs.directory != '' }}"
         }
       ]
     }

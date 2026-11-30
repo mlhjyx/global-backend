@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -930,19 +929,31 @@ test("main canaries retain each SHA and PR scans have read-only access", async (
     }
   }
 
-  // Verify build-test bootstrap digest matches scripts/governance-ci-history.mjs and passes SCOPE_OUTPUTS.
-  const historyBytes = await readFile(
-    new URL("scripts/governance-ci-history.mjs", repositoryRoot),
-  );
-  const historySha256 = createHash("sha256").update(historyBytes).digest("hex");
+  // The aggregate runs scripts/governance-ci-history.mjs from the event base.
+  // The pinned digest only guards the one-time bootstrap (base has never had
+  // the script): it is frozen to the version first introduced on main by #1184
+  // (c230250a) and must not track later edits, which take effect only once they
+  // are on the base. The bootstrap branch must stay unreachable while the base
+  // has history for the script.
+  const FIRST_INTRODUCED_HISTORY_SHA256 =
+    "fe957aeac31f6f21edd9b7ed00bbd6bbd036ec7075bb7c8300df4e6c366975d5";
   const aggJob = jobBlock(ci, "build-test");
   const historyStep = namedStepBlock(
     aggJob,
     "Verify same-head run history and matrix receipts",
   );
   assert.ok(
-    historyStep.includes(`${historySha256}  history.mjs`),
-    "build-test bootstrap sha256 must match scripts/governance-ci-history.mjs",
+    historyStep.includes(`echo "${FIRST_INTRODUCED_HISTORY_SHA256}  history.mjs" | sha256sum -c -`),
+    "build-test bootstrap digest must stay frozen to the first-introduced history guard",
+  );
+  assert.ok(
+    historyStep.includes('contents/$path?ref=$BASE_SHA" > history.mjs'),
+    "build-test must run the history guard from the event base",
+  );
+  assert.match(
+    historyStep,
+    /prior=\$\(gh api "repos\/\$GITHUB_REPOSITORY\/commits\?sha=\$BASE_SHA&path=\$path&per_page=1" \| jq 'length'\)\n\s+test "\$prior" -eq 0/,
+    "bootstrap may only run when the base has no history for the history guard",
   );
   assert.match(
     historyStep,
@@ -1123,4 +1134,48 @@ test("main canaries retain each SHA and PR scans have read-only access", async (
       }),
     );
   }
+});
+
+test("every PR produces a SaaS comparison receipt in the required contracts job", async () => {
+  const workflow = await readRepositoryFile(".github/workflows/ci.yml");
+  const job = jobBlock(workflow, "contracts");
+  const prepare = namedStepBlock(job, "Prepare SaaS consumer comparison and producer diff（每个 PR）");
+  assert.match(prepare, /if: \$\{\{ !cancelled\(\) && github.event_name == 'pull_request' && steps.contract_checkout.outcome == 'success' \}\}/u);
+  assert.match(prepare, /BASE_SHA: \$\{\{ github.event.pull_request.base.sha \}\}/u);
+  assert.match(prepare, /HEAD_SHA: \$\{\{ github.event.pull_request.head.sha \}\}/u);
+  assert.match(prepare, /EXPORT_OUTCOME: \$\{\{ steps.openapi_export.outcome \}\}/u);
+  assert.match(prepare, /mjs prepare "\$report_dir"/u);
+
+  const compare = namedStepBlock(job, "oasdiff breaking（SaaS 消费面）");
+  assert.match(compare, /if: \$\{\{ !cancelled\(\) && steps.consumer_inputs.outcome == 'success' && steps.consumer_inputs.outputs.compare == 'true' && steps.consumer_waiver.outputs.approver == '' \}\}/u);
+  assert.match(compare, /oasdiff\/oasdiff-action\/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b/u);
+  assert.match(compare, /OASDIFF_INTERNAL: "1"/u);
+  assert.match(compare, /base: \$\{\{ steps.consumer_inputs.outputs.directory \}\}\/base.json/u);
+  assert.match(compare, /revision: \$\{\{ steps.consumer_inputs.outputs.directory \}\}\/revision.json/u);
+  assert.match(compare, /fail-on: ERR/u);
+  assert.match(compare, /review: "false"/u);
+  assert.match(compare, /allow-external-refs: "false"/u);
+
+  const waived = namedStepBlock(job, "oasdiff breaking（SaaS 消费面已获批豁免）");
+  assert.match(waived, /if: \$\{\{ !cancelled\(\) && steps.consumer_inputs.outcome == 'success' && steps.consumer_inputs.outputs.compare == 'true' && steps.consumer_waiver.outputs.approver != '' \}\}/u);
+  assert.match(waived, /oasdiff\/oasdiff-action\/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b/u);
+  assert.match(waived, /output-to-file: \$\{\{ steps.consumer_inputs.outputs.directory \}\}\/oasdiff.txt/u);
+  assert.match(waived, /review: "false"/u);
+  assert.match(waived, /allow-external-refs: "false"/u);
+  assert.doesNotMatch(waived, /fail-on:/u);
+  assert.doesNotMatch(compare + waived, /continue-on-error/u);
+
+  const verdict = namedStepBlock(job, "Report and enforce SaaS consumer compatibility");
+  assert.match(verdict, /if: \$\{\{ !cancelled\(\) && steps.consumer_inputs.outcome == 'success' \}\}/u);
+  assert.match(verdict, /OASDIFF_OUTCOME: \$\{\{ steps.consumer_oasdiff.outcome \}\}/u);
+  assert.match(verdict, /OASDIFF_WAIVED_OUTCOME: \$\{\{ steps.consumer_oasdiff_waived.outcome \}\}/u);
+  assert.match(verdict, /mjs finish "\$REPORT_DIR"/u);
+  assert.doesNotMatch(verdict, /continue-on-error/u);
+
+  const artifact = namedStepBlock(job, "Upload producer contract diff（每个 PR）");
+  assert.match(artifact, /if: \$\{\{ !cancelled\(\) && steps.consumer_inputs.outputs.directory != '' \}\}/u);
+  assert.match(artifact, /if-no-files-found: error/u);
+  assert.match(artifact, /\$\{\{ steps.consumer_inputs.outputs.directory \}\}\/report.json/u);
+  assert.match(artifact, /\$\{\{ steps.consumer_inputs.outputs.directory \}\}\/oasdiff.txt/u);
+  assert.doesNotMatch(artifact, /\$\{\{ steps.consumer_inputs.outputs.directory \}\}\/(?:base|revision).json/u);
 });
