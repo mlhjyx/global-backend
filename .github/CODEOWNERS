@@ -79,6 +79,7 @@
 /scripts/runtime-deployment-contract.spec.mjs @mlhjyx
 /scripts/temporal-platform-infrastructure-contract.spec.mjs @mlhjyx
 /scripts/temporal-native-publication*.mjs @mlhjyx
+/scripts/release-qualification*.mjs @mlhjyx
 /scripts/environment-parity-*.mjs @mlhjyx
 /scripts/supply-chain-audit*.mjs @mlhjyx
 /scripts/supply-chain-source-policy*.mjs @mlhjyx

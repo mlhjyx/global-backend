@@ -142,10 +142,9 @@ jobs:
           # 的 Accept 不含 index 类型，spec 有「拒绝 attest 未检验平台」的断言）。本
           # workflow 用 actions/attest 单独做 provenance，构建内嵌证明被关闭。
           #
-          # 层缓存与 ci.yml 共用同一个 GHCR manifest（type=registry）：发布构建因此不再
-          # 冷下载钉版 Debian 包——缓存命中时完全不访问快照源（2026-11-05 实测发布被
-          # snapshot 故障卡死的教训；ci 侧已由 #811 验证该机制）。
-          CACHE_REF="${IMAGE_NAME}-buildcache:runtime-image"
+          # Digest written by the protected main buildcache job. Rotation and receipt:
+          # docs/backend/ci-merge-automation.md (发布资格演练).
+          CACHE_REF="${IMAGE_NAME}-buildcache:runtime-image-main@sha256:1497bc32fad0a9426b0f94f50bc50b119a8eb6be6515929ada77b46c7ed9b913"
           docker buildx create --name publish-oci --driver docker-container --use >/dev/null
           echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USERNAME}" --password-stdin
           docker buildx build \
@@ -156,7 +155,6 @@ jobs:
             --tag "${IMAGE_TAG}" \
             --load \
             --cache-from "type=registry,ref=${CACHE_REF}" \
-            --cache-to "type=registry,ref=${CACHE_REF},mode=max,ignore-error=true" \
             .
           test "$(docker image inspect --format '{{.Config.User}}' "${IMAGE_TAG}")" = global
           test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "${IMAGE_TAG}")" = '["node","/app/runtime-entrypoint.mjs"]'

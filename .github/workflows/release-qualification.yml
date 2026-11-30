@@ -1,0 +1,61 @@
+name: Read-only release qualification
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_sha:
+        description: Implementation commit on protected main
+        required: true
+        type: string
+      kind:
+        description: Published artifact
+        required: true
+        type: choice
+        options: [runtime, temporal]
+      digest:
+        description: Expected registry manifest digest (sha256)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: read
+  checks: read
+  packages: read
+  attestations: read
+
+jobs:
+  qualification:
+    name: Read back release eligibility (dry-run)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Require exact main dispatch before checkout
+        env:
+          TARGET_SHA: ${{ inputs.target_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = mlhjyx/global-backend
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$TARGET_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - name: Read registry, push, ruleset and signed evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_SHA: ${{ inputs.target_sha }}
+          KIND: ${{ inputs.kind }}
+          EXPECTED_DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          export DOCKER_CONFIG="$(mktemp -d)"
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          node scripts/release-qualification.mjs "$TARGET_SHA" "$KIND" "$EXPECTED_DIGEST" | tee "$GITHUB_STEP_SUMMARY"

@@ -78,6 +78,10 @@
     {
       "workflow": ".github/workflows/supply-chain.yml",
       "node_major": 22
+    },
+    {
+      "workflow": ".github/workflows/release-qualification.yml",
+      "node_major": 22
     }
   ],
   "workflow_action_pins": [
@@ -184,6 +188,12 @@
       "version": "v4.38.3"
     },
     {
+      "workflow": ".github/workflows/release-qualification.yml",
+      "action": "actions/checkout",
+      "revision": "3d3c42e5aac5ba805825da76410c181273ba90b1",
+      "version": "v7"
+    },
+    {
       "workflow": ".github/workflows/publish-runtime-image.yml",
       "action": "actions/checkout",
       "revision": "3d3c42e5aac5ba805825da76410c181273ba90b1",
@@ -236,6 +246,12 @@
       "action": "actions/attest",
       "revision": "1e69f48acb82d1966a394da916b4c1698aa569d6",
       "version": "v4.2.2"
+    },
+    {
+      "workflow": ".github/workflows/release-qualification.yml",
+      "action": "actions/setup-node",
+      "revision": "949feb2413d6458794dcd2491c4babbbce0c15c1",
+      "version": "v7.1.0"
     }
   ],
   "codeowner_requirements": {
@@ -290,6 +306,7 @@
       "/scripts/runtime-deployment-contract.spec.mjs",
       "/scripts/temporal-platform-infrastructure-contract.spec.mjs",
       "/scripts/temporal-native-publication*.mjs",
+      "/scripts/release-qualification*.mjs",
       "/scripts/environment-parity-*.mjs",
       "/scripts/supply-chain-audit*.mjs",
       "/scripts/supply-chain-source-policy*.mjs",
