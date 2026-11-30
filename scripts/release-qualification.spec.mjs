@@ -124,26 +124,78 @@ test("effective ruleset binds every context to the Actions App", () => {
       required_status_checks: [{ context: name, integration_id: 15368 }],
     },
   };
-  checkRules([rule], [name]);
-  for (const checks of [
-    [],
-    [{ context: name, integration_id: -1 }],
-    [
-      ...rule.parameters.required_status_checks,
-      ...rule.parameters.required_status_checks,
-    ],
-  ])
+  const protections = [
+    { type: "deletion" },
+    { type: "non_fast_forward" },
+    { type: "pull_request", parameters: { allowed_merge_methods: ["squash"] } },
+  ];
+  const effective = [rule, ...protections].map((r) => ({
+    ...r,
+    ruleset_id: 18617745,
+    ruleset_source: repo,
+  }));
+  const detail = {
+    id: 18617745,
+    source: repo,
+    source_type: "Repository",
+    target: "branch",
+    enforcement: "active",
+    bypass_actors: [],
+    rules: [...protections, { type: rule.type, parameters: rule.parameters }],
+  };
+  const verify = (patch = {}, active = effective) =>
+    checkRules(active, [name], { ...detail, ...patch });
+  verify();
+  for (const bypass_actors of [
+    undefined,
+    null,
+    {},
+    [{ actor_type: "RepositoryRole" }],
+  ]) {
+    assert.throws(() => verify({ bypass_actors }), /只读身份无法验证绕过名单/);
+  }
+  for (const type of ["deletion", "non_fast_forward", "pull_request"]) {
     assert.throws(() =>
-      checkRules(
-        [
-          {
-            ...rule,
-            parameters: { ...rule.parameters, required_status_checks: checks },
-          },
-        ],
-        [name],
+      verify({ rules: detail.rules.filter((r) => r.type !== type) }),
+    );
+  }
+  assert.throws(() => verify({ enforcement: "evaluate" }));
+  assert.throws(() => verify({}, []));
+  assert.throws(() =>
+    verify({
+      rules: detail.rules.map((r) =>
+        r.type === "pull_request"
+          ? { ...r, parameters: { allowed_merge_methods: ["squash", "merge"] } }
+          : r,
+      ),
+    }),
+  );
+  for (const parameters of [
+    { ...rule.parameters, strict_required_status_checks_policy: false },
+    ...[
+      [],
+      [{ context: name }],
+      [{ context: name, integration_id: -1 }],
+      [{ context: "unexpected", integration_id: 15368 }],
+      [
+        ...rule.parameters.required_status_checks,
+        ...rule.parameters.required_status_checks,
+      ],
+    ].map((required_status_checks) => ({
+      ...rule.parameters,
+      required_status_checks,
+    })),
+  ]) {
+    assert.throws(() =>
+      verify({ rules: [...protections, { type: rule.type, parameters }] }),
+    );
+    assert.throws(() =>
+      verify(
+        {},
+        effective.map((r) => (r.type === rule.type ? { ...r, parameters } : r)),
       ),
     );
+  }
 });
 test("registry digest and OCI revision must both match", () => {
   const digest = "sha256:" + "a".repeat(64);
@@ -267,7 +319,11 @@ test("only verified same-SHA main CI execution supplements a scoped push", async
         requireFullExecution(push, () => [{ ...dispatch, ...patch }], verify),
       );
     }
-    const result = requireFullExecution(push, () => [dispatch], verify);
+    const result = requireFullExecution(
+      push,
+      (event) => (event === dispatch.event ? [dispatch] : []),
+      verify,
+    );
     assert.deepEqual(result.contexts, push.contexts);
     assert.deepEqual(result.full_execution.scopes, full);
     assert.throws(() =>
@@ -291,4 +347,74 @@ test("only verified same-SHA main CI execution supplements a scoped push", async
   assert.throws(() =>
     pageRows([{ jobs: [{ id: 1 }, { id: 1 }], total_count: 2 }], "jobs"),
   );
+});
+
+test("a clean dispatch cannot hide a failed candidate or an earlier failed attempt", async () => {
+  const { requireFullExecution, readRun } =
+    await import("./release-qualification.mjs");
+  const ci = ".github/workflows/ci.yml";
+  const scopes = {
+    run_code: "true",
+    run_db_tests: "true",
+    run_oci: "true",
+    run_temporal_go: "true",
+    run_visual: "true",
+  };
+  const push = { scopes: {} };
+  const clean = {
+    ...run,
+    path: ci,
+    event: "workflow_dispatch",
+    run_attempt: 1,
+  };
+  const verify = (candidate, event) => {
+    checkRun(candidate, ci, 9, sha, event);
+    return { scopes };
+  };
+  for (const event of ["workflow_dispatch", "schedule"]) {
+    const failed = { ...clean, id: 2, event, conclusion: "failure" };
+    for (const pair of [
+      [clean, failed],
+      [failed, clean],
+    ]) {
+      assert.throws(() =>
+        requireFullExecution(
+          push,
+          (e) => pair.filter((r) => r.event === e),
+          verify,
+        ),
+      );
+    }
+  }
+  const scheduled = { ...clean, id: 3, event: "schedule" };
+  const visited = [];
+  const result = requireFullExecution(
+    push,
+    (event) => [clean, scheduled].filter((r) => r.event === event),
+    (candidate, event) => {
+      visited.push(candidate.id);
+      return verify(candidate, event);
+    },
+  );
+  assert.deepEqual(result.full_execution.scopes, scopes);
+  assert.deepEqual(visited, [clean.id, scheduled.id]);
+
+  const rerun = { ...clean, id: 2, run_attempt: 2 };
+  const seen = [];
+  assert.throws(
+    () =>
+      requireFullExecution(
+        push,
+        (e) => (e === clean.event ? [rerun, clean] : []),
+        (candidate, event) => {
+          if (candidate === clean) return verify(candidate, event);
+          return readRun(candidate, ci, 9, sha, [], event, (path) => {
+            seen.push(path);
+            return { ...candidate, run_attempt: 1, conclusion: "failure" };
+          });
+        },
+      ),
+    /prior full CI attempt 1/,
+  );
+  assert.deepEqual(seen, ["actions/runs/2/attempts/1"]);
 });
