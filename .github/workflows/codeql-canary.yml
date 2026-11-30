@@ -14,8 +14,8 @@ permissions:
   security-events: write
 
 concurrency:
-  group: codeql-canary-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: codeql-canary-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   analyze:

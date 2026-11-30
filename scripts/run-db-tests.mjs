@@ -11,6 +11,10 @@ const scriptDir = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(scriptDir, "..");
 export const TEST_DIR = join(REPO_ROOT, "packages/db/test");
 export const MANIFEST_PATH = join(TEST_DIR, "ci-manifest.json");
+export const NONEMPTY_REPORTER_PATH = join(
+  REPO_ROOT,
+  "scripts/governance-ci-nonempty-tests.mjs",
+);
 export const GROUPS = ["service", "isolated", "manual", "static"];
 
 export function loadManifest(manifestPath = MANIFEST_PATH) {
@@ -115,7 +119,17 @@ function main() {
   }
   const result = spawnSync(
     "pnpm",
-    ["exec", "tsx", "--test", "--test-concurrency=2", ...selected.map((file) => join(TEST_DIR, file))],
+    [
+      "exec",
+      "tsx",
+      "--test",
+      "--test-concurrency=2",
+      "--test-reporter=spec",
+      "--test-reporter-destination=stdout",
+      `--test-reporter=${NONEMPTY_REPORTER_PATH}`,
+      "--test-reporter-destination=stderr",
+      ...selected.map((file) => join(TEST_DIR, file)),
+    ],
     { cwd: REPO_ROOT, stdio: "inherit" },
   );
   if (result.error) {
@@ -164,11 +178,25 @@ function runServiceGroup(files) {
     });
     const tested =
       migrated.status === 0
-        ? spawnSync("pnpm", ["exec", "tsx", "--test", "--test-concurrency=1", join(TEST_DIR, file)], {
-            cwd: REPO_ROOT,
-            stdio: "inherit",
-            env: { ...process.env, DATABASE_URL: ownerUrl, APP_DATABASE_URL: perFileAppUrl },
-          })
+        ? spawnSync(
+            "pnpm",
+            [
+              "exec",
+              "tsx",
+              "--test",
+              "--test-concurrency=1",
+              "--test-reporter=spec",
+              "--test-reporter-destination=stdout",
+              `--test-reporter=${NONEMPTY_REPORTER_PATH}`,
+              "--test-reporter-destination=stderr",
+              join(TEST_DIR, file),
+            ],
+            {
+              cwd: REPO_ROOT,
+              stdio: "inherit",
+              env: { ...process.env, DATABASE_URL: ownerUrl, APP_DATABASE_URL: perFileAppUrl },
+            },
+          )
         : { status: 1 };
     if (migrated.status !== 0) console.error(`DB_TEST_MIGRATE ${file}`);
     const dropped = runPsql(adminUrl, `DROP DATABASE IF EXISTS "${db}" WITH (FORCE);`);

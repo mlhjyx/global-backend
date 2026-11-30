@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { parseWorkflowSurface } from "./governance-ci-downgrade.mjs";
 import { createSafeGitEnvironment } from "./safe-git-environment.mjs";
 
 const repositoryRoot = new URL("../", import.meta.url);
@@ -60,12 +62,12 @@ test("renderer fast and scoped suites stay explicit and fail-closed", async () =
   );
   assert.match(
     contractStep,
-    /^        run: pnpm --filter @global\/site-renderer test:contracts$/m,
+    /^        run: node scripts\/governance-ci-nonempty-tests\.mjs run -- pnpm --filter @global\/site-renderer test:contracts$/m,
   );
   for (const [stepName, command] of [
     [
       "Renderer fixture Astro build matrix",
-      "pnpm --filter @global/site-renderer test:fixtures",
+      "node scripts/governance-ci-nonempty-tests.mjs run -- pnpm --filter @global/site-renderer test:fixtures",
     ],
     [
       "Renderer qualified component visual regression（375 · 768 · 1440）",
@@ -165,22 +167,18 @@ test("every live required build job fails when its scope dependency is not succe
       (item) => item.name === contextName,
     );
 
-    assert.match(buildJob, /\n {4}if: \$\{\{ !cancelled\(\) \}\}/);
-    assert.doesNotMatch(
-      buildJob,
-      /\n {4}if: always\(\)/,
-      "always() jobs ignore cancellation, so a superseded PR run would block the next one",
-    );
+    const condition = jobId === "build-test" ? "${{ always() }}" : "${{ !cancelled() }}";
+    assert.ok(buildJob.includes(`\n    if: ${condition}\n`));
     if (jobId === "build-test") {
       assert.match(buildJob, /\n {4}needs:\n {6}- renderer-visual-scope/);
-      for (const laneId of parallelLanes) {
+      for (const laneId of [...parallelLanes, "db-tests-service", "db-tests-isolated"]) {
         assert.match(buildJob, new RegExp(`\\n {6}- ${laneId}\\b`));
       }
       const laneGuardStep = namedStepBlock(
         buildJob,
         "Fail closed when any parallel build or test lane did not succeed",
       );
-      for (const laneId of parallelLanes) {
+      for (const laneId of [...parallelLanes, "db-tests-service", "db-tests-isolated"]) {
         assert.match(
           laneGuardStep,
           new RegExp(`needs\\.${laneId}\\.result`),
@@ -189,6 +187,12 @@ test("every live required build job fails when its scope dependency is not succe
       }
       assert.match(laneGuardStep, /if \[\[ "\$status" != "success" \]\]; then/);
       assert.match(laneGuardStep, /exit 1/);
+      const cancelGuardStep = namedStepBlock(
+        buildJob,
+        "Fail closed when workflow run was cancelled",
+      );
+      assert.match(cancelGuardStep, /if: \$\{\{ cancelled\(\) \}\}/);
+      assert.match(cancelGuardStep, /exit 1/);
     } else {
       assert.match(buildJob, /\n {4}needs: renderer-visual-scope/);
     }
@@ -205,7 +209,7 @@ test("every live required build job fails when its scope dependency is not succe
       /if \[\[ "\$SCOPE_RESULT" != "success" \]\]; then/,
     );
     assert.match(scopeGuardStep, /^            exit 1$/m);
-    assert.equal(buildPolicy?.allowed_job_if, "${{ !cancelled() }}");
+    assert.equal(buildPolicy?.allowed_job_if, condition);
   }
   for (const laneId of parallelLanes) {
     const laneJob = jobBlock(ciWorkflow, laneId);
@@ -221,6 +225,114 @@ test("every live required build job fails when its scope dependency is not succe
   }
 });
 
+function requiredLeafStepSurface(workflowText) {
+  const surface = parseWorkflowSurface(workflowText);
+  const aggregator = surface.jobs.get("build-test");
+  assert.ok(aggregator, "build-test aggregator job is missing");
+  const leafIds = aggregator.needs.filter((id) => id !== "renderer-visual-scope");
+  const jobs = {};
+  for (const id of leafIds) {
+    const job = surface.jobs.get(id);
+    assert.ok(job, `required leaf job is missing: ${id}`);
+    jobs[id] = {
+      if: job.ifCondition ?? null,
+      steps: job.steps.map((step) => ({
+        step: step.name ?? `uses: ${String(step.uses).split("@")[0]}`,
+        if: step.ifCondition ?? null,
+      })),
+    };
+  }
+  return jobs;
+}
+
+test("required leaf jobs keep their pinned job and step conditions, including unconditional steps", async () => {
+  const [ciWorkflow, pinnedText] = await Promise.all([
+    readRepositoryFile(".github/workflows/ci.yml"),
+    readRepositoryFile("scripts/fixtures/ci-required-leaf-steps.json"),
+  ]);
+  const pinned = JSON.parse(pinnedText);
+  assert.equal(pinned.source, ".github/workflows/ci.yml");
+  const actual = requiredLeafStepSurface(ciWorkflow);
+  assert.deepEqual(
+    Object.keys(actual).sort(),
+    Object.keys(pinned.jobs).sort(),
+    "every job the build-test aggregator needs (except the scope classifier) must be pinned",
+  );
+  for (const [jobId, expected] of Object.entries(pinned.jobs)) {
+    assert.deepEqual(
+      actual[jobId],
+      expected,
+      `required leaf ${jobId} job/step conditions drifted from scripts/fixtures/ci-required-leaf-steps.json; a weakened condition is a gate downgrade`,
+    );
+  }
+
+  // Review r3 counter-examples: each single edit must break the pin.
+  const serviceStep = "      - name: Service-backed DB tests\n        run: node scripts/run-db-tests.mjs --group service\n";
+  const contractGraphIf =
+    "      - name: ContractGraph extractor tests and deterministic full-repository gate\n        if: needs.renderer-visual-scope.outputs.run_code != 'false'\n";
+  for (const [description, mutate] of [
+    [
+      "schedule-only condition added to the unconditional service DB test step",
+      (value) =>
+        value.replace(
+          serviceStep,
+          "      - name: Service-backed DB tests\n        if: github.event_name == 'schedule'\n        run: node scripts/run-db-tests.mjs --group service\n",
+        ),
+    ],
+    [
+      "ContractGraph tests moved from the code scope to the visual scope",
+      (value) =>
+        value.replace(
+          contractGraphIf,
+          "      - name: ContractGraph extractor tests and deterministic full-repository gate\n        if: needs.renderer-visual-scope.outputs.run_visual == 'true'\n",
+        ),
+    ],
+    [
+      "plain-key condition added to the unconditional DB test manifest step",
+      (value) =>
+        value.replace(
+          "      - name: DB test manifest spec\n",
+          "      - name: DB test manifest spec\n        if: success()\n",
+        ),
+    ],
+    [
+      "quoted-key condition added to the unconditional DB test manifest step",
+      (value) =>
+        value.replace(
+          "      - name: DB test manifest spec\n",
+          '      - name: DB test manifest spec\n        "if": success()\n',
+        ),
+    ],
+    [
+      "unit test step loses its scope condition",
+      (value) =>
+        value.replace(
+          "      - name: Test（vitest 纯单测）\n        if: needs.renderer-visual-scope.outputs.run_code != 'false'\n",
+          "      - name: Test（vitest 纯单测）\n",
+        ),
+    ],
+  ]) {
+    const mutated = mutate(ciWorkflow);
+    assert.notEqual(mutated, ciWorkflow, `mutation did not apply: ${description}`);
+    const mutatedSurface = requiredLeafStepSurface(mutated);
+    assert.ok(
+      Object.entries(pinned.jobs).some(
+        ([jobId, expected]) =>
+          JSON.stringify(mutatedSurface[jobId]) !== JSON.stringify(expected),
+      ),
+      `pinned conditions must reject: ${description}`,
+    );
+  }
+  // A step attribute spelled in syntax the parser cannot interpret fails the
+  // pin instead of reading as "no condition".
+  const unparseable = ciWorkflow.replace(
+    "      - name: DB test manifest spec\n",
+    "      - name: DB test manifest spec\n        ? if\n        : success()\n",
+  );
+  assert.notEqual(unparseable, ciWorkflow);
+  assert.throws(() => requiredLeafStepSurface(unparseable), /unparseable workflow/);
+});
+
 function scopeScript(workflow) {
   const lines = jobBlock(workflow, "renderer-visual-scope").split(/\r?\n/);
   const start = lines.findIndex((line) => line === "        run: |");
@@ -233,7 +345,19 @@ function scopeScript(workflow) {
   return body.join("\n");
 }
 
-async function runScope(script, changedPaths, event = "pull_request") {
+function stepRunScript(job, stepName) {
+  const lines = namedStepBlock(job, stepName).split(/\r?\n/);
+  const start = lines.findIndex((line) => /^        run: \|-?\s*$/.test(line));
+  assert.notEqual(start, -1, `${stepName} must use a literal run block`);
+  const body = [];
+  for (const line of lines.slice(start + 1)) {
+    if (line.trim() !== "" && !line.startsWith("          ")) break;
+    body.push(line.slice(10));
+  }
+  return body.join("\n");
+}
+
+async function runScope(script, changedPaths, event = "pull_request", extraEnv = {}) {
   const root = await mkdtemp(join(tmpdir(), "ci-scope-"));
   try {
     // Ignore the developer's global/system git config (signing, hooks) and any
@@ -248,6 +372,9 @@ async function runScope(script, changedPaths, event = "pull_request") {
     git("init", "-q");
     git("config", "user.email", "scope@example.test");
     git("config", "user.name", "scope");
+    await mkdir(join(root, ".github/workflows"), { recursive: true });
+    await writeFile(join(root, ".github/workflows/ci.yml"), "name: CI\n");
+    await writeFile(join(root, ".github/required-contexts.json"), "{}\n");
     await writeFile(join(root, "seed"), "seed\n");
     git("add", "-A");
     git("commit", "-qm", "base");
@@ -269,6 +396,7 @@ async function runScope(script, changedPaths, event = "pull_request") {
         HEAD_SHA: git("rev-parse", "HEAD"),
         GITHUB_OUTPUT: output,
         RUNNER_TEMP: root,
+        ...extraEnv,
       },
     });
     return Object.fromEntries(
@@ -342,16 +470,33 @@ test("heavy Temporal and OCI gates are path-scoped and fail closed", async () =>
   assert.match(cleanTree, /git diff --exit-code/);
   assert.match(cleanTree, /git ls-files --others --exclude-standard/);
 
+  assert.match(
+    ciWorkflow,
+    /^on:\n  pull_request:\n    types: \[opened, synchronize, reopened, labeled, unlabeled\]$/m,
+    "PR event types must not include edited or draft transitions: an edited run cannot be limited to base changes, so it would rerun and cancel CI on every title/body edit, and job-level skips report Success under the same check names, which risks showing a skipped result in place of the real one",
+  );
+  assert.doesNotMatch(
+    jobBlock(ciWorkflow, "renderer-visual-scope"),
+    /github\.event\.changes|PR_ACTION|BASE_SHA_FROM/,
+    "scope classification must not depend on edited-event payloads that no longer trigger CI",
+  );
+
   const script = scopeScript(ciWorkflow);
   const cases = [
     [["docs/status/current.md", "README.md", ".claude/skills/x/SKILL.md"], "false", "false", "false", "false", "false"],
     [["infra/temporal-platform/server/go.mod"], "false", "true", "true", "false", "true"],
+    [["infra/postgres/roles/init.sql"], "false", "false", "true", "true", "true"],
+    [["infra/postgres/provision-runtime-lease-principals.sh"], "false", "false", "true", "true", "true"],
     [["apps/api/src/main.ts"], "false", "false", "true", "true", "true"],
     [["pnpm-lock.yaml"], "true", "false", "true", "true", "true"],
     [["apps/site-renderer/src/index.ts"], "true", "false", "true", "false", "true"],
     [[".github/workflows/ci.yml"], "true", "true", "true", "true", "true"],
+    [[".github/required-contexts.json"], "true", "true", "true", "true", "true"],
     [[".github/workflows/security.yml"], "false", "false", "false", "false", "true"],
-    [["brand-new-top-level-dir/file.txt"], "false", "false", "true", "false", "true"],
+    [[".gitleaks.toml"], "false", "false", "true", "false", "true"],
+    [[".gitleaksignore"], "false", "false", "true", "false", "true"],
+    [["brand-new-top-level-dir/file.txt"], "true", "true", "true", "true", "true"],
+    [["unknown-root-file.xyz"], "true", "true", "true", "true", "true"],
     [["apps/api/src/prompts/notes.md"], "false", "false", "true", "true", "true"],
   ];
   for (const [paths, visual, temporal, oci, dbTests, code] of cases) {
@@ -378,7 +523,7 @@ test("heavy Temporal and OCI gates are path-scoped and fail closed", async () =>
   assert.match(unitJob, /shard: \[1, 2, 3, 4\]/);
   assert.match(
     testStep,
-    /pnpm --filter @global\/api exec vitest run --shard=\$\{\{ matrix\.shard \}\}\/4/,
+    /pnpm --filter @global\/api exec vitest run --shard=\$\{\{ matrix\.shard \}\}\/4 --reporter=default --reporter=\.\.\/\.\.\/scripts\/governance-vitest-nonempty-reporter\.mjs/,
   );
 });
 
@@ -459,13 +604,13 @@ test("the contracts gate follows the docs-only classifier and stays fail-closed"
     );
   }
   assert.match(
-    namedStepBlock(contractsJob, "Fetch base contract（仅 PR）"),
-    /github\.event_name == 'pull_request' && needs\.renderer-visual-scope\.outputs\.run_code != 'false'/,
+    namedStepBlock(contractsJob, "Read immutable base contract"),
+    /github\.event_name == 'pull_request' \|\| github\.event_name == 'push'/,
   );
   assert.match(
     namedStepBlock(
       contractsJob,
-      "oasdiff breaking（PR 且未标 breaking-change-approved）",
+      "oasdiff breaking（事件基线）",
     ),
     /needs\.renderer-visual-scope\.outputs\.run_code != 'false'/,
   );
@@ -581,7 +726,7 @@ test("the required build runs only the isolated zero-dispatch evaluation runner 
 
   assert.match(
     evalStep,
-    /run: pnpm --filter @global\/site-builder-eval-runner test\s*$/m,
+    /run: node scripts\/governance-ci-nonempty-tests\.mjs run -- pnpm --filter @global\/site-builder-eval-runner test\s*$/m,
   );
   assert.doesNotMatch(evalStep, /^\s+(?:env|with):/m);
 });
@@ -712,4 +857,270 @@ test("market generation full protocol PG step is explicit and shares the disposa
  for(const suite of ["src/market-candidate-generation/generation.postgres.spec.ts","src/execution-budget/workspace-purpose-compatibility.postgres.spec.ts","src/tools/budget-operation-result.postgres.spec.ts"])assert.ok(step.includes(suite),suite);
  assert.match(step,/needs\.renderer-visual-scope\.outputs\.run_code != 'false'/);
  assert.doesNotMatch(step,/continue-on-error|global_dev|upstream|probe-provider/);
+});
+
+test("main canaries retain each SHA and PR scans have read-only access", async () => {
+  for (const path of ["codeql-canary", "supply-chain"]) {
+    const workflow = await readRepositoryFile(`.github/workflows/${path}.yml`);
+    assert.match(workflow, /group: .+github.event_name == 'push' && github.sha \|\| github.ref/);
+    assert.match(workflow, /cancel-in-progress: \$\{\{ github.event_name == 'pull_request' \}\}/);
+  }
+  const security = await readRepositoryFile(".github/workflows/security.yml");
+  assert.match(security, /contents: read/);
+  assert.match(security, /pull-requests: read/);
+  assert.match(security, /GITLEAKS_ENABLE_COMMENTS: "false"/);
+  assert.match(security, /GITLEAKS_ENABLE_SUMMARY: "true"/);
+  assert.match(security, /GITLEAKS_CONFIG: \$\{\{ runner\.temp \}\}\/trusted-gitleaks\.toml/);
+  assert.doesNotMatch(security, /continue-on-error:|pull-requests: write/);
+  const policyStep = namedStepBlock(
+    jobBlock(security, "secret-scan"),
+    "Prepare trusted scanner policy",
+  );
+  assert.match(policyStep, /git show "\$PR_BASE_SHA:\.gitleaks\.toml" > "\$TRUSTED_CONFIG"/);
+  assert.match(policyStep, /git show "\$PR_BASE_SHA:\.gitleaksignore" > \.gitleaksignore/);
+  const selfTestStep = namedStepBlock(
+    jobBlock(security, "secret-scan"),
+    "Verify trusted scanner fails closed with comments disabled",
+  );
+  assert.match(selfTestStep, /GITLEAKS_ENABLE_COMMENTS: "false"/);
+  assert.match(selfTestStep, /--exit-code 42/);
+
+  const ci = await readRepositoryFile(".github/workflows/ci.yml");
+  const expectedCacheRefs = [
+    ["build-test-oci", "ghcr.io/${GITHUB_REPOSITORY}-buildcache:runtime-image-main"],
+    ["build-test-manufacturer", "ghcr.io/${GITHUB_REPOSITORY}-buildcache:manufacturer-minio-main"],
+  ];
+  for (const [id, ref] of expectedCacheRefs) {
+    const job = jobBlock(ci, id);
+    assert.match(job, /packages: read/);
+    assert.match(job, /PR_IS_FORK/);
+    assert.ok(job.includes(`CACHE_REF="${ref}"`), `${id} must read rotated cache ref ${ref}`);
+    assert.doesNotMatch(job, /packages: write|--cache-to|MANUFACTURER_MINIO_BUILDX_CACHE_TO/);
+  }
+  const writer = jobBlock(ci, "main-buildcache");
+  assert.match(writer, /github\.event_name != 'pull_request' && github\.ref == 'refs\/heads\/main'/);
+  assert.match(writer, /packages: write/);
+  assert.match(writer, /--cache-to/);
+  assert.ok(writer.includes('CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:runtime-image-main"'));
+  assert.ok(writer.includes('CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:manufacturer-minio-main"'));
+  assert.doesNotMatch(
+    ci,
+    /buildcache:(?:runtime-image|manufacturer-minio)"/,
+    "legacy PR-writable cache tags must not remain in ci.yml",
+  );
+
+  // GitHub Actions status functions (always/cancelled/success/failure) are only valid in `if:` keys.
+  for (const wfName of [
+    "ci.yml",
+    "governance.yml",
+    "security.yml",
+    "codeql-canary.yml",
+    "supply-chain.yml",
+  ]) {
+    const wfText = await readRepositoryFile(`.github/workflows/${wfName}`);
+    for (const [idx, line] of wfText.split(/\r?\n/).entries()) {
+      if (/^\s*#/.test(line) || /^\s*if:/.test(line)) continue;
+      for (const expr of line.matchAll(/\$\{\{([\s\S]*?)\}\}/g)) {
+        assert.doesNotMatch(
+          expr[1],
+          /\b(?:always|cancelled|success|failure)\s*\(/,
+          `${wfName}:${idx + 1} uses status check function outside if:`,
+        );
+      }
+    }
+  }
+
+  // Verify build-test bootstrap digest matches scripts/governance-ci-history.mjs and passes SCOPE_OUTPUTS.
+  const historyBytes = await readFile(
+    new URL("scripts/governance-ci-history.mjs", repositoryRoot),
+  );
+  const historySha256 = createHash("sha256").update(historyBytes).digest("hex");
+  const aggJob = jobBlock(ci, "build-test");
+  const historyStep = namedStepBlock(
+    aggJob,
+    "Verify same-head run history and matrix receipts",
+  );
+  assert.ok(
+    historyStep.includes(`${historySha256}  history.mjs`),
+    "build-test bootstrap sha256 must match scripts/governance-ci-history.mjs",
+  );
+  assert.match(
+    historyStep,
+    /SCOPE_OUTPUTS: \$\{\{ toJSON\(needs\.renderer-visual-scope\.outputs\) \}\}/,
+    "build-test history receipt step must pass all 5 scope outputs",
+  );
+
+  // Behavioral execution of the real extracted build-test scope + DB/lane decision chain (M2).
+  const scopeGuardRun = stepRunScript(
+    aggJob,
+    "Fail closed when renderer scope evaluation did not succeed",
+  );
+  const laneGuardRun = stepRunScript(
+    aggJob,
+    "Fail closed when any parallel build or test lane did not succeed",
+  );
+  const runAggregatorChain = (envOverrides, scriptOverride = laneGuardRun) => {
+    const dbScope = envOverrides.DB_SCOPE ?? "true";
+    const scopeJson =
+      envOverrides.SCOPE_OUTPUTS ??
+      JSON.stringify({
+        run_code: "true",
+        run_visual: "false",
+        run_oci: "true",
+        run_db_tests: dbScope,
+        run_temporal_go: "false",
+      });
+    const fullEnv = {
+      ...process.env,
+      SCOPE_RESULT: "success",
+      SCOPE_OUTPUTS: scopeJson,
+      DB_SCOPE: dbScope,
+      SERVICE: "success",
+      ISOLATED: "success",
+      OCI: "success",
+      RENDERER: "success",
+      GO: "success",
+      CONTRACTS: "success",
+      CORE_RESULT: "success",
+      UNIT_RESULT: "success",
+      PG_RESULT: "success",
+      PG_DISPOSABLE_RESULT: "success",
+      MANUFACTURER_RESULT: "success",
+      ...envOverrides,
+    };
+    execFileSync("bash", ["-euo", "pipefail", "-c", `${scopeGuardRun}\n${scriptOverride}`], {
+      env: fullEnv,
+      stdio: "pipe",
+    });
+  };
+
+  runAggregatorChain({ DB_SCOPE: "true", SERVICE: "success", ISOLATED: "success" });
+  runAggregatorChain({ DB_SCOPE: "false", SERVICE: "skipped", ISOLATED: "skipped" });
+
+  for (const [key, bad] of [
+    ["SERVICE", "failure"],
+    ["SERVICE", "cancelled"],
+    ["SERVICE", ""],
+    ["SERVICE", "skipped"],
+    ["ISOLATED", "failure"],
+    ["ISOLATED", "cancelled"],
+    ["ISOLATED", ""],
+    ["ISOLATED", "skipped"],
+  ]) {
+    assert.throws(
+      () => runAggregatorChain({ DB_SCOPE: "true", [key]: bad }),
+      `${key}=${bad} under DB_SCOPE=true must fail`,
+    );
+  }
+  for (const [key, bad] of [
+    ["SERVICE", "failure"],
+    ["SERVICE", "cancelled"],
+    ["ISOLATED", "failure"],
+    ["ISOLATED", "cancelled"],
+  ]) {
+    assert.throws(
+      () => runAggregatorChain({ DB_SCOPE: "false", SERVICE: "skipped", ISOLATED: "skipped", [key]: bad }),
+      `${key}=${bad} under DB_SCOPE=false must fail`,
+    );
+  }
+  for (const badDbScope of ["", "1", "maybe"]) {
+    assert.throws(
+      () => runAggregatorChain({ DB_SCOPE: badDbScope, SERVICE: "skipped", ISOLATED: "skipped" }),
+      `invalid DB_SCOPE=${badDbScope} must fail closed`,
+    );
+  }
+  // Mutating the extracted lane guard to allow skipped when DB_SCOPE=true must fail our assertion check.
+  const relaxedLaneGuard = laneGuardRun.replace('&& "$DB_SCOPE" == "false"', "");
+  assert.notEqual(relaxedLaneGuard, laneGuardRun);
+  assert.doesNotThrow(() =>
+    runAggregatorChain({ DB_SCOPE: "true", SERVICE: "skipped", ISOLATED: "skipped" }, relaxedLaneGuard),
+  );
+
+  // Trusted scanner policy extraction uses only git/bash/sha256sum (no runner gitleaks binary assumption)
+  // and overwrites candidate-tampered .gitleaks.toml / .gitleaksignore on pull_request.
+  const policySandbox = await mkdtemp(join(tmpdir(), "ci-scanner-policy-"));
+  try {
+    const gitEnv = {
+      ...createSafeGitEnvironment(),
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+    };
+    const git = (...args) =>
+      execFileSync("git", args, { cwd: policySandbox, encoding: "utf8", env: gitEnv }).trim();
+    const trustedToml = await readRepositoryFile(".gitleaks.toml");
+    const trustedIgnore = await readRepositoryFile(".gitleaksignore");
+    git("init", "-q");
+    git("config", "user.email", "scan@example.test");
+    git("config", "user.name", "scan");
+    await writeFile(join(policySandbox, ".gitleaks.toml"), trustedToml);
+    await writeFile(join(policySandbox, ".gitleaksignore"), trustedIgnore);
+    git("add", "-A");
+    git("commit", "-qm", "base");
+    const baseSha = git("rev-parse", "HEAD");
+
+    await writeFile(join(policySandbox, ".gitleaks.toml"), "[allowlist]\npaths = ['.*']\n");
+    await writeFile(join(policySandbox, ".gitleaksignore"), "tampered:rule:1\n");
+    git("add", "-A");
+    git("commit", "-qm", "tamper");
+
+    const trustedCfg = join(policySandbox, "trusted-gitleaks.toml");
+    const prepareRun = stepRunScript(
+      jobBlock(security, "secret-scan"),
+      "Prepare trusted scanner policy",
+    );
+    execFileSync("bash", ["-euo", "pipefail", "-c", prepareRun], {
+      cwd: policySandbox,
+      env: {
+        ...gitEnv,
+        EVENT_NAME: "pull_request",
+        PR_BASE_SHA: baseSha,
+        TRUSTED_CONFIG: trustedCfg,
+      },
+      stdio: "pipe",
+    });
+    assert.equal(await readFile(trustedCfg, "utf8"), trustedToml);
+    assert.equal(await readFile(join(policySandbox, ".gitleaksignore"), "utf8"), trustedIgnore);
+  } finally {
+    await rm(policySandbox, { recursive: true, force: true });
+  }
+
+  // Scope boolean validator rejects missing or non-boolean scope outputs.
+  const guardValidator =
+    'jq -e \'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")\' <<< "$SCOPE_OUTPUTS" >/dev/null';
+  execFileSync("bash", ["-euo", "pipefail", "-c", guardValidator], {
+    env: {
+      ...process.env,
+      SCOPE_OUTPUTS: JSON.stringify({
+        run_code: "true",
+        run_visual: "false",
+        run_oci: "true",
+        run_db_tests: "false",
+        run_temporal_go: "false",
+      }),
+    },
+  });
+  for (const badOutputs of [
+    "{}",
+    JSON.stringify({
+      run_code: "true",
+      run_visual: "false",
+      run_oci: "true",
+      run_db_tests: "",
+      run_temporal_go: "false",
+    }),
+    JSON.stringify({
+      run_code: "1",
+      run_visual: "false",
+      run_oci: "true",
+      run_db_tests: "true",
+      run_temporal_go: "false",
+    }),
+  ]) {
+    assert.throws(() =>
+      execFileSync("bash", ["-euo", "pipefail", "-c", guardValidator], {
+        env: { ...process.env, SCOPE_OUTPUTS: badOutputs },
+        stdio: "pipe",
+      }),
+    );
+  }
 });

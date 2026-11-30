@@ -45,6 +45,8 @@ function workflowJobs(text) {
 
   let current = null;
   let collectingNeeds = false;
+  let inSteps = false;
+  let inStrategy = false;
   for (let index = jobsIndex + 1; index < lines.length; index += 1) {
     const line = lines[index];
     if (line && !/^\s/.test(line)) break;
@@ -55,10 +57,14 @@ function workflowJobs(text) {
         name: null,
         condition: null,
         continueOnError: null,
+        stepContinueOnError: null,
+        hasMatrixExclude: false,
         needs: [],
       };
       jobs.set(current.id, current);
       collectingNeeds = false;
+      inSteps = false;
+      inStrategy = false;
       continue;
     }
     if (!current) continue;
@@ -66,12 +72,30 @@ function workflowJobs(text) {
     if (propertyMatch) {
       const [, key, value] = propertyMatch;
       collectingNeeds = key === "needs" && !value;
+      inSteps = key === "steps";
+      inStrategy = key === "strategy";
       if (key === "name") current.name = yamlScalar(value);
       if (key === "if") current.condition = yamlScalar(value) || "<multiline>";
       if (key === "continue-on-error") {
         current.continueOnError = yamlScalar(value) || "<multiline>";
       }
       if (key === "needs" && value) current.needs = yamlJobNeeds(value);
+      continue;
+    }
+    if (inStrategy) {
+      if (/^ {8}exclude:/.test(line)) {
+        current.hasMatrixExclude = true;
+      }
+      continue;
+    }
+    if (inSteps) {
+      const stepContinueMatch = line.match(
+        /^ {6,8}(?:-\s*)?continue-on-error:\s*(.*?)\s*$/,
+      );
+      if (stepContinueMatch) {
+        current.stepContinueOnError =
+          yamlScalar(stepContinueMatch[1]) || "<multiline>";
+      }
       continue;
     }
     if (collectingNeeds) {
@@ -86,14 +110,30 @@ function workflowJobs(text) {
   return jobs;
 }
 
+function effectiveJobContextName(job) {
+  return job.name ?? job.id;
+}
+
 function workflowContextNames(workflows) {
   const names = new Set();
   for (const text of workflows.values()) {
     for (const job of workflowJobs(text).values()) {
-      if (job.name) names.add(job.name);
+      names.add(effectiveJobContextName(job));
     }
   }
   return names;
+}
+
+function allWorkflowJobMatches(workflows, contextName) {
+  const matches = [];
+  for (const [workflowPath, text] of workflows.entries()) {
+    for (const job of workflowJobs(text).values()) {
+      if (effectiveJobContextName(job) === contextName) {
+        matches.push({ workflowPath, job });
+      }
+    }
+  }
+  return matches;
 }
 
 function workflowDeclaresEvent(text, eventName) {
@@ -283,19 +323,35 @@ function validateJobNeeds(
       );
       continue;
     }
-    if (dependency.condition !== "${{ !cancelled() }}") {
+    const scopedDb = job.id === "build-test" &&
+      ["db-tests-service", "db-tests-isolated"].includes(dependencyId);
+    const expectedCondition = scopedDb
+      ? "${{ !cancelled() && needs.renderer-visual-scope.outputs.run_db_tests != 'false' }}"
+      : "${{ !cancelled() }}";
+    if (dependency.condition !== expectedCondition) {
       issues.push(
         issue(
           "REQUIRED_CONTEXT_INTERNAL_NEED_CONDITIONAL",
-          `${implementation.workflow} internal dependency ${dependencyId} of ${job.id} must use exact invariant if: \${{ !cancelled() }}`,
+          `${implementation.workflow} internal dependency ${dependencyId} of ${job.id} must use exact invariant if: ${expectedCondition}`,
         ),
       );
     }
-    if (dependency.continueOnError !== null) {
+    if (
+      dependency.continueOnError !== null ||
+      dependency.stepContinueOnError !== null
+    ) {
       issues.push(
         issue(
           "REQUIRED_CONTEXT_INTERNAL_NEED_CONTINUE_ON_ERROR",
           `${implementation.workflow} internal dependency ${dependencyId} of ${job.id} must not set continue-on-error`,
+        ),
+      );
+    }
+    if (dependency.hasMatrixExclude) {
+      issues.push(
+        issue(
+          "REQUIRED_CONTEXT_INTERNAL_NEED_MATRIX_EXCLUDE",
+          `${implementation.workflow} internal dependency ${dependencyId} of ${job.id} must not set strategy.matrix.exclude`,
         ),
       );
     }
@@ -435,20 +491,21 @@ export function validateRequiredContexts(
         ),
       );
     }
+    const globalMatches = allWorkflowJobMatches(workflows, contextName);
+    if (globalMatches.length > 1) {
+      issues.push(
+        issue(
+          "REQUIRED_CONTEXT_JOB_AMBIGUOUS",
+          `multiple workflow jobs (${globalMatches.map((item) => `${item.workflowPath}:${item.job.id}`).join(", ")}) produce required context ${contextName}`,
+        ),
+      );
+    }
     if (workflow) {
       const jobs = workflowJobs(workflow);
       const matches = [...jobs.values()].filter(
-        (job) => job.name === contextName,
+        (job) => effectiveJobContextName(job) === contextName,
       );
-      if (matches.length > 1) {
-        issues.push(
-          issue(
-            "REQUIRED_CONTEXT_JOB_AMBIGUOUS",
-            `${implementation.workflow} defines ${matches.length} jobs named ${contextName}`,
-          ),
-        );
-      }
-      if (matches.length === 1) {
+      if (matches.length === 1 && globalMatches.length === 1) {
         const [job] = matches;
         const allowedCondition = implementation.allowed_job_if ?? null;
         if (job.condition !== null && job.condition !== allowedCondition) {
@@ -467,7 +524,7 @@ export function validateRequiredContexts(
             ),
           );
         }
-        if (job.continueOnError !== null) {
+        if (job.continueOnError !== null || job.stepContinueOnError !== null) {
           issues.push(
             issue(
               "REQUIRED_CONTEXT_CONTINUE_ON_ERROR",

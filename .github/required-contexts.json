@@ -38,13 +38,15 @@
       "name": "build · typecheck · test",
       "workflow": ".github/workflows/ci.yml",
       "event": "pull_request",
-      "allowed_job_if": "${{ !cancelled() }}",
+      "allowed_job_if": "${{ always() }}",
       "allowed_internal_needs": [
         "build-test-core",
         "build-test-unit",
         "build-test-pg",
         "build-test-pg-disposable",
-        "build-test-manufacturer"
+        "build-test-manufacturer",
+        "db-tests-service",
+        "db-tests-isolated"
       ]
     },
     {
