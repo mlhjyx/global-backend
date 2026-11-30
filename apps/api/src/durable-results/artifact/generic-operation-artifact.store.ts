@@ -10,16 +10,18 @@ import { Logger } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import {
-  parseArtifactObjectScope,
+  assertArtifactScopePrivacy,
+  contentAddressedObjectKey,
   resolveArtifactObjectKey,
   stagingObjectKey,
   type ArtifactObjectScope,
 } from './artifact-key';
 import {
-  assertArtifactMediaType,
   assertArtifactPrivacyClass,
-  assertArtifactResultSchema,
+  assertStageInput,
+  isAsyncByteIterable,
   parseStagedArtifactSnapshot,
+  type StageArtifactInput,
 } from './generic-operation-artifact.staging-contract';
 import {
   checkGenericOperationArtifactStorageReadiness,
@@ -39,7 +41,6 @@ import {
   isCanonicalArtifactSha256,
   isCanonicalArtifactUuid,
   type ArtifactPrivacyClass,
-  type ArtifactSource,
 } from './artifact.types';
 
 export { GENERIC_OPERATION_ARTIFACT_OBJECT_SCHEMA };
@@ -81,17 +82,15 @@ export interface PromoteArtifactOptions {
    * is earlier, or unknown, promote refreshes the version in place.
    */
   readonly retainUntil?: string;
-  /** Scope binding required when promoting PERSONAL_DATA artifacts. */
-  readonly scope?: ArtifactObjectScope;
+  readonly scope: ArtifactObjectScope;
   /** Keep an ambiguous write unresolved even if an older version is visible. */
   readonly requireAcknowledgedWrite?: boolean;
   readonly signal?: AbortSignal;
 }
 
 export interface ArtifactObjectReadOptions {
-  readonly scope?: ArtifactObjectScope;
-  /** Explicit validated object key (e.g., for reading legacy PERSONAL_DATA rows). */
-  readonly objectKey?: string;
+  readonly scope: ArtifactObjectScope;
+  readonly objectKey: string;
 }
 
 export interface ArtifactS3Client {
@@ -99,17 +98,6 @@ export interface ArtifactS3Client {
     command: object,
     options?: Readonly<{ abortSignal?: AbortSignal }>,
   ): Promise<unknown>;
-}
-
-export interface StageArtifactInput {
-  readonly artifactId: string;
-  readonly source: ArtifactSource;
-  readonly maxBytes: number;
-  /** Trusted strategy/service metadata, never provider- or user-selected. */
-  readonly resultSchema: string;
-  /** Trusted strategy/service metadata, never provider- or user-selected. */
-  readonly privacyClass: ArtifactPrivacyClass;
-  readonly signal?: AbortSignal;
 }
 
 export interface StagedArtifact {
@@ -134,7 +122,7 @@ export interface StoredArtifact {
   readonly privacyClass: ArtifactPrivacyClass;
 }
 
-export type { ArtifactStorageReadiness };
+export type { ArtifactStorageReadiness, StageArtifactInput };
 
 export interface GenericOperationArtifactStore {
   stage(input: StageArtifactInput): Promise<StagedArtifact>;
@@ -154,7 +142,7 @@ export interface GenericOperationArtifactStore {
     signal?: AbortSignal,
     options?: ArtifactObjectReadOptions,
   ): Promise<AsyncIterable<Uint8Array>>;
-  deleteStaging(artifactId: string): Promise<void>;
+  deleteStaging(artifactId: string, scope: ArtifactObjectScope): Promise<void>;
   checkReadiness(): Promise<ArtifactStorageReadiness>;
 }
 
@@ -195,13 +183,15 @@ function invalidArtifact(): never {
   throw storageError('GENERIC_OPERATION_ARTIFACT_INVALID');
 }
 
-function parseScopeOption(
+function requireScope(
   scope: ArtifactObjectScope | undefined,
-): ArtifactObjectScope | undefined {
+  privacy: ArtifactPrivacyClass,
+): ArtifactObjectScope {
   try {
-    return parseArtifactObjectScope(scope);
+    assertArtifactScopePrivacy(scope, privacy);
+    return scope!;
   } catch {
-    invalidArtifact();
+    return invalidArtifact();
   }
 }
 
@@ -225,41 +215,6 @@ function copySource(bucket: string, key: string): string {
 function assertNotAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
     throw storageError('GENERIC_OPERATION_ARTIFACT_ABORTED');
-  }
-}
-
-function isAsyncByteIterable(
-  value: unknown,
-): value is AsyncIterable<Uint8Array> {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    Symbol.asyncIterator in value &&
-    typeof value[Symbol.asyncIterator] === 'function'
-  );
-}
-
-function assertStageInput(input: StageArtifactInput): void {
-  if (
-    typeof input !== 'object' ||
-    input === null ||
-    !isCanonicalArtifactUuid(input.artifactId) ||
-    !Number.isSafeInteger(input.maxBytes) ||
-    input.maxBytes < 0 ||
-    typeof input.source !== 'object' ||
-    input.source === null ||
-    !isAsyncByteIterable(input.source.body)
-  ) {
-    invalidArtifact();
-  }
-  assertArtifactResultSchema(input.resultSchema, invalidArtifact);
-  assertArtifactPrivacyClass(input.privacyClass, invalidArtifact);
-  assertArtifactMediaType(input.source.mediaType, invalidArtifact);
-  if (
-    input.source.sourceDigest !== undefined &&
-    !isCanonicalArtifactSha256(input.source.sourceDigest)
-  ) {
-    invalidArtifact();
   }
 }
 
@@ -331,7 +286,9 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
   }
 
   async stage(input: StageArtifactInput): Promise<StagedArtifact> {
-    assertStageInput(input);
+    assertStageInput(input, invalidArtifact);
+    const scope = requireScope(input.scope, input.privacyClass);
+    const stagingKey = stagingObjectKey(input.artifactId, scope);
     assertNotAborted(input.signal);
 
     const hash = createHash('sha256');
@@ -353,7 +310,7 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
     const stagedArtifact = (): StagedArtifact =>
       Object.freeze({
         artifactId: input.artifactId,
-        stagingKey: stagingObjectKey(input.artifactId),
+        stagingKey,
         sha256: hash.digest('hex'),
         sizeBytes: String(sizeBytes),
         mediaType: input.source.mediaType,
@@ -365,7 +322,7 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
     try {
       await uploadGenericOperationArtifactStaging({
         bucket: this.bucket,
-        key: stagingObjectKey(input.artifactId),
+        key: stagingKey,
         body: boundedBody,
         mediaType: input.source.mediaType,
         client: this.client,
@@ -375,7 +332,7 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
       });
     } catch (error) {
       if (completed) {
-        return this.recoverStaging(stagedArtifact());
+        return this.recoverStaging(stagedArtifact(), scope);
       }
       if (error instanceof ArtifactStorageError) throw error;
       assertNotAborted(input.signal);
@@ -392,26 +349,24 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
     input: StagedArtifact,
     options?: PromoteArtifactOptions,
   ): Promise<StoredArtifact> {
-    const staged = parseStagedArtifactSnapshot(input, invalidArtifact);
     const retainUntil = parseRetainUntil(options);
-    const scope = parseScopeOption(options?.scope);
+    const scope = options?.scope;
+    if (!scope) return invalidArtifact();
+    const staged = parseStagedArtifactSnapshot(input, scope, invalidArtifact);
+    requireScope(scope, staged.privacyClass);
     const signal = options?.signal;
-    const objectKey = resolveStorageObjectKey(
-      staged.sha256,
-      staged.privacyClass,
-      { scope },
-    );
+    const objectKey = contentAddressedObjectKey(staged.sha256, staged.privacyClass, scope);
     const existing = await this.inspectCurrent(
       staged.sha256,
       staged.privacyClass,
       signal,
-      { scope },
+      { scope, objectKey },
     );
     if (existing) {
       if (!sameArtifact(existing.stored, staged)) {
         throw storageError('GENERIC_OPERATION_ARTIFACT_INVALID');
       }
-      await this.verifyFinalBody(staged, scope, signal);
+      await this.verifyFinalBody(staged, scope, objectKey, signal);
       if (
         retainUntil === null ||
         (existing.lifecycleExpiresAt !== null &&
@@ -445,27 +400,47 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
     const verifiedBody = this.verifiedStagingBody(body, staged, () => {
       verified = true;
     }, signal);
+    const bodyToUpload = readableBody(verifiedBody);
+    const stopUpload = new AbortController();
+    const uploadSignal = signal ? AbortSignal.any([signal, stopUpload.signal]) : stopUpload.signal;
+    let invalidBody = false;
+    bodyToUpload.on('error', (error) => {
+      invalidBody = error instanceof ArtifactStorageError &&
+        error.code === 'GENERIC_OPERATION_ARTIFACT_INVALID';
+      stopUpload.abort();
+    });
     try {
-      assertNotAborted(signal);
-      await this.client.send(
-        new PutObjectCommand({
+      try {
+        assertNotAborted(signal);
+        const put = new PutObjectCommand({
           Bucket: this.bucket,
           Key: objectKey,
-          Body: readableBody(verifiedBody),
+          Body: bodyToUpload,
           ContentLength: Number(staged.sizeBytes),
           ContentType: staged.mediaType,
           Metadata: objectMetadata(staged),
           Tagging: `artifact-privacy=${encodeURIComponent(staged.privacyClass)}`,
           ServerSideEncryption: 'AES256',
           IfNoneMatch: '*',
-        }),
-        commandOptions(signal),
-      );
+        });
+        // MinIO can reject a conditional write before consuming the stream.
+        // Keep that connection out of the pool used for the winning readback.
+        put.middlewareStack.add((next) => (args) => {
+          const request = args.request as { headers: Record<string, string> };
+          request.headers.connection = 'close';
+          return next(args);
+        }, { step: 'build', name: 'artifactConditionalPutConnection' });
+        await this.client.send(put, commandOptions(uploadSignal));
+      } finally {
+        bodyToUpload.destroy();
+        if (body instanceof Readable) body.destroy();
+      }
       if (!verified) {
         throw storageError('GENERIC_OPERATION_ARTIFACT_STORAGE_UNAVAILABLE');
       }
-      return this.recoverPromote(staged, scope, signal);
+      return this.recoverPromote(staged, scope, objectKey, signal);
     } catch (error) {
+      if (invalidBody) throw storageError('GENERIC_OPERATION_ARTIFACT_INVALID');
       if (
         error instanceof ArtifactStorageError &&
         error.code === 'GENERIC_OPERATION_ARTIFACT_INVALID'
@@ -477,7 +452,7 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
       }
       // 不区分是否 412：只要 inspect 看不到对象（含并发赢家尚未可见的窗口）就是
       // ACK 未知，让持久层按「结果未知」保守记账（契约不符在 stored 分支已单独判 INVALID）。
-      return this.recoverPromote(staged, scope, signal);
+      return this.recoverPromote(staged, scope, objectKey, signal);
     }
   }
 
@@ -508,8 +483,9 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
     assertArtifactPrivacyClass(privacyClass, invalidArtifact);
     assertNotAborted(signal);
     const key = resolveStorageObjectKey(sha256, privacyClass, options);
+    const scope = options!.scope;
     const contractOptions = {
-      scope: parseScopeOption(options?.scope),
+      scope,
       objectKey: key,
     };
     try {
@@ -562,7 +538,7 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
    */
   private async refreshRetention(
     existing: StoredArtifact,
-    scope?: ArtifactObjectScope,
+    scope: ArtifactObjectScope,
     signal?: AbortSignal,
     requireAcknowledgedWrite = false,
   ): Promise<StoredArtifact> {
@@ -644,7 +620,7 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
     }
   }
 
-  async deleteStaging(artifactId: string): Promise<void> {
+  async deleteStaging(artifactId: string, scope: ArtifactObjectScope): Promise<void> {
     if (!isCanonicalArtifactUuid(artifactId)) {
       throw storageError('GENERIC_OPERATION_ARTIFACT_INVALID');
     }
@@ -652,7 +628,7 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
       await this.client.send(
         new DeleteObjectCommand({
           Bucket: this.bucket,
-          Key: stagingObjectKey(artifactId),
+          Key: stagingObjectKey(artifactId, scope),
         }),
       );
     } catch {
@@ -669,7 +645,8 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
 
   private async recoverPromote(
     input: StagedArtifact,
-    scope?: ArtifactObjectScope,
+    scope: ArtifactObjectScope,
+    objectKey: string,
     signal?: AbortSignal,
   ): Promise<StoredArtifact> {
     try {
@@ -677,10 +654,10 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
         input.sha256,
         input.privacyClass,
         signal,
-        { scope },
+        { scope, objectKey },
       );
       if (stored && sameArtifact(stored, input)) {
-        await this.verifyFinalBody(input, scope, signal);
+        await this.verifyFinalBody(input, scope, objectKey, signal);
         return stored;
       }
       if (stored) {
@@ -702,13 +679,13 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
     throw storageError('GENERIC_OPERATION_ARTIFACT_PROMOTE_ACK_UNKNOWN');
   }
 
-  private async recoverStaging(input: StagedArtifact): Promise<StagedArtifact> {
+  private async recoverStaging(input: StagedArtifact, scope: ArtifactObjectScope): Promise<StagedArtifact> {
     try {
       const result = asRecord(
         await this.client.send(
           new GetObjectCommand({
             Bucket: this.bucket,
-            Key: stagingObjectKey(input.artifactId),
+            Key: input.stagingKey,
           }),
         ),
       );
@@ -742,13 +719,11 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
 
   private async verifyFinalBody(
     staged: StagedArtifact,
-    scope?: ArtifactObjectScope,
+    scope: ArtifactObjectScope,
+    key: string,
     signal?: AbortSignal,
   ): Promise<void> {
     let body: AsyncIterable<Uint8Array>;
-    const key = resolveStorageObjectKey(staged.sha256, staged.privacyClass, {
-      scope,
-    });
     try {
       const [rawResult, tags] = await Promise.all([
         this.client.send(
@@ -832,6 +807,7 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
     const expectedSize = Number(staged.sizeBytes);
     const hash = createHash('sha256');
     let size = 0;
+    let finalChunk: Uint8Array | undefined;
     try {
       for await (const chunk of body) {
         assertNotAborted(signal);
@@ -843,7 +819,12 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
           throw storageError('GENERIC_OPERATION_ARTIFACT_INVALID');
         }
         hash.update(chunk);
-        yield chunk;
+        // Never finish the fixed-length PUT before checking the digest.
+        if (size === expectedSize) {
+          if (chunk.byteLength > 0) finalChunk = chunk;
+        } else {
+          yield chunk;
+        }
       }
     } catch (error) {
       if (error instanceof ArtifactStorageError) throw error;
@@ -854,6 +835,7 @@ export class S3GenericOperationArtifactStore implements GenericOperationArtifact
       throw storageError('GENERIC_OPERATION_ARTIFACT_INVALID');
     }
     recordVerified();
+    if (finalChunk) yield finalChunk;
   }
 
   private async *redactedReadBody(

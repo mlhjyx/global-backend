@@ -77,9 +77,7 @@ export const sanctionsDownloadMaterializer: ArtifactMaterializer<SanctionsDownlo
       input: AsyncIterable<Uint8Array>,
       manifest: ArtifactMaterializationManifest,
     ): Promise<SanctionsDownloadOutput> {
-      const boundManifest = parseGenericOperationArtifactManifest(manifest, {
-        allowLegacyPersonalData: true,
-      });
+      const boundManifest = parseGenericOperationArtifactManifest(manifest);
       const body = await readBoundedArtifactUtf8(input, boundManifest, CONTRACT);
       validateSanctionsXml(body);
       return Object.freeze({

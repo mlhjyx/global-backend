@@ -96,8 +96,8 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
       const hash = sha256(artifactId);
       const objectKey =
         privacyClass === 'PERSONAL_DATA'
-          ? `generic-operation-results/v1/final/personal-data/ws/${workspaceId}/sha256/${hash.slice(0, 2)}/${hash}`
-          : `generic-operation-results/v1/final/public-organization/sha256/${hash.slice(0, 2)}/${hash}`;
+          ? `ws/${workspaceId}/generic-operation-results/v2/final/personal-data/sha256/${hash.slice(0, 2)}/${hash}`
+          : `ws/${workspaceId}/generic-operation-results/v2/final/public-organization/sha256/${hash.slice(0, 2)}/${hash}`;
 
       await owner.$executeRaw`
         INSERT INTO execution_budget_authority (

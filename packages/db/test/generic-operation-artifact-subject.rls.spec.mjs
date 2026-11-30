@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { dirname, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { cpSync, mkdtempSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { after, before, describe, it } from "node:test";
@@ -33,9 +35,7 @@ function client(url) {
 }
 
 // Mirrors contentAddressedObjectKey (apps/api/src/durable-results/artifact/
-// artifact-key.ts): since 20260901060000 every final object lives under its
-// privacy-class prefix, and assert_generic_operation_artifact_manifest_v2
-// rejects any other key.
+// artifact-key.ts): v2 final keys bind both the workspace and privacy class.
 const PRIVACY_PATH = Object.freeze({
   PUBLIC_ORGANIZATION: "public-organization",
   CONFIDENTIAL_TENANT: "confidential-tenant",
@@ -45,11 +45,8 @@ const PRIVACY_PATH = Object.freeze({
 function objectKey(sha256, privacyClass, workspaceId = null) {
   const privacyPath = PRIVACY_PATH[privacyClass];
   assert.ok(privacyPath, `unknown privacy class ${privacyClass}`);
-  if (privacyClass === "PERSONAL_DATA") {
-    assert.ok(workspaceId, "PERSONAL_DATA requires workspaceId");
-    return `generic-operation-results/v1/final/${privacyPath}/ws/${workspaceId}/sha256/${sha256.slice(0, 2)}/${sha256}`;
-  }
-  return `generic-operation-results/v1/final/${privacyPath}/sha256/${sha256.slice(0, 2)}/${sha256}`;
+  assert.ok(workspaceId, "artifact key requires workspaceId");
+  return `ws/${workspaceId}/generic-operation-results/v2/final/${privacyPath}/sha256/${sha256.slice(0, 2)}/${sha256}`;
 }
 
 function digest() {
@@ -431,6 +428,27 @@ async function findExact(transaction, input) {
   );
 }
 
+async function seedArtifactWorkspaces(owner) {
+  await owner.$executeRawUnsafe(
+    `INSERT INTO workspace (id, name, created_at, updated_at) VALUES
+     ($1::uuid, 'Subject WS A', now(), now()),
+     ($2::uuid, 'Subject WS B', now(), now())`,
+    WS_A,
+    WS_B,
+  );
+  await owner.$executeRawUnsafe(
+    `INSERT INTO canonical_company (
+      id, workspace_id, name, dedupe_key, created_at, updated_at
+    ) VALUES
+      ($1::uuid, $2::uuid, 'Subject Company A', 'subject-company-a', now(), now()),
+      ($3::uuid, $4::uuid, 'Subject Company B', 'subject-company-b', now(), now())`,
+    COMPANY_A,
+    WS_A,
+    COMPANY_B,
+    WS_B,
+  );
+}
+
 describe("generic operation PERSONAL_DATA subject index and DSR tombstone RLS", () => {
   let owner;
   let app;
@@ -456,24 +474,7 @@ describe("generic operation PERSONAL_DATA subject index and DSR tombstone RLS", 
       0,
       `fresh migrations must deploy\n${deployment.stdout}\n${deployment.stderr}`,
     );
-    await owner.$executeRawUnsafe(
-      `INSERT INTO workspace (id, name, created_at, updated_at) VALUES
-       ($1::uuid, 'Subject WS A', now(), now()),
-       ($2::uuid, 'Subject WS B', now(), now())`,
-      WS_A,
-      WS_B,
-    );
-    await owner.$executeRawUnsafe(
-      `INSERT INTO canonical_company (
-        id, workspace_id, name, dedupe_key, created_at, updated_at
-      ) VALUES
-        ($1::uuid, $2::uuid, 'Subject Company A', 'subject-company-a', now(), now()),
-        ($3::uuid, $4::uuid, 'Subject Company B', 'subject-company-b', now(), now())`,
-      COMPANY_A,
-      WS_A,
-      COMPANY_B,
-      WS_B,
-    );
+    await seedArtifactWorkspaces(owner);
     await seedContactSubject(owner, {
       subjectId: SUBJECT_ID,
       workspaceId: WS_A,
@@ -520,6 +521,47 @@ describe("generic operation PERSONAL_DATA subject index and DSR tombstone RLS", 
 
   after(async () => {
     await Promise.allSettled([app?.$disconnect(), owner?.$disconnect()]);
+  });
+
+  it("enforces the v2 write keys without validating historical rows", async () => {
+    const constraints = await owner.$queryRawUnsafe(
+      `SELECT convalidated FROM pg_constraint
+       WHERE conname IN ('generic_operation_artifact_digest_key_v2_check',
+         'generic_operation_artifact_object_digest_key_v2_check',
+         'generic_operation_artifact_object_version_key_v2_check',
+         'discovery_v3_artifact_promotion_key_v2_check',
+         'personal_artifact_cleanup_command_key_v2_check')`,
+    );
+    assert.deepEqual(constraints, Array.from({ length: 5 }, () => ({ convalidated: false })));
+    const sha256 = digest();
+    const checked = (key, privacy) => owner.$executeRawUnsafe(
+      `INSERT INTO generic_operation_artifact_object (object_key, sha256, privacy_class, size_bytes, media_type)
+       VALUES ($1, $2, $3, 1, 'text/plain')`,
+      key, sha256, privacy,
+    );
+    const tail = `sha256/${sha256.slice(0, 2)}/${sha256}`;
+    for (const privacy of ["CONFIDENTIAL_TENANT", "PERSONAL_DATA"]) {
+      await rejectsSql(
+        () => checked(`platform/generic-operation-results/v2/final/${PRIVACY_PATH[privacy]}/${tail}`, privacy),
+        "generic_operation_artifact_object_digest_key_v2_check",
+      );
+    }
+    for (const legacyKey of [
+      `generic-operation-results/v1/final/personal-data/${tail}`,
+      `generic-operation-results/v1/final/personal-data/ws/${WS_A}/${tail}`,
+    ]) {
+      await rejectsSql(
+        () => checked(legacyKey, "PERSONAL_DATA"),
+        "generic_operation_artifact_object_digest_key_v2_check",
+      );
+    }
+    const binding = await seedWorkspaceBinding(owner, WS_A);
+    const wrongScope = artifactInput(binding, "CONFIDENTIAL_TENANT");
+    wrongScope.objectKey = objectKey(wrongScope.sha256, wrongScope.privacyClass, WS_B);
+    await rejectsSql(
+      () => withWorkspace(app, WS_A, (tx) => appendWorkspaceV2(tx, wrongScope)),
+      "GENERIC_OPERATION_ARTIFACT_INVALID",
+    );
   });
 
   it("creates two FORCE RLS append-only relations with no body or identity fields", async () => {
@@ -663,6 +705,28 @@ describe("generic operation PERSONAL_DATA subject index and DSR tombstone RLS", 
         ),
       );
     assert.equal(count, 0);
+  });
+
+  it("settles a v2 RESULT_UNKNOWN snapshot using its original workspace, key, and version", async () => {
+    const binding = await seedWorkspaceBinding(owner, WS_A);
+    const input = artifactInput(binding, "CONFIDENTIAL_TENANT");
+    const [unknown] = await withWorkspace(app, WS_A, (tx) => markUnknownCurrent(tx, input));
+    assert.equal(unknown.status, "RESULT_UNKNOWN");
+    assert.equal((await withWorkspace(app, WS_A, (tx) => loadUnknownCurrent(tx, input, null))).length, 1);
+    await rejectsSql(
+      () => withWorkspace(app, WS_A, (tx) => settleWorkspaceCurrent(tx, {
+        ...input,
+        objectKey: `generic-operation-results/v1/final/confidential-tenant/sha256/${input.sha256.slice(0, 2)}/${input.sha256}`,
+      })),
+      "GENERIC_OPERATION_ARTIFACT_INVALID",
+    );
+    const [settled] = await withWorkspace(app, WS_A, (tx) => settleWorkspaceCurrent(tx, input));
+    assert.equal(settled.status, "SETTLED");
+    const [version] = await owner.$queryRawUnsafe(
+      'SELECT object_version_id FROM generic_operation_artifact_object_version WHERE object_key = $1',
+      input.objectKey,
+    );
+    assert.equal(version.object_version_id, input.objectVersionId);
   });
 
   it("freezes ACK_UNKNOWN recovery to its original subject across a later tombstone", async () => {
@@ -1036,4 +1100,203 @@ describe("generic operation PERSONAL_DATA subject index and DSR tombstone RLS", 
       );
     });
   });
+});
+
+
+const V2_MIGRATION = "20261130090000_generic_operation_artifact_tenant_keys";
+const LEGACY_SETTLEMENT_TYPES = "text,uuid,bigint,jsonb,smallint,boolean,text,text,text,boolean,jsonb,text,text,uuid";
+
+function legacyFixture(input, options = {}) {
+  const { globalPersonal = false, sha256 = input.sha256 } = options;
+  const privacyPath = PRIVACY_PATH[input.privacyClass];
+  const scopeSuffix = input.privacyClass === "PERSONAL_DATA" && !globalPersonal ? `/ws/${input.workspaceId}` : "";
+  return {
+    ...input, sha256,
+    objectKey: `generic-operation-results/v1/final/${privacyPath}${scopeSuffix}/sha256/${sha256.slice(0, 2)}/${sha256}`,
+  };
+}
+
+// The predecessor schema still accepts retained pre-workspace PERSONAL_DATA
+// keys, but its new-write API already required scoped keys.
+async function seedGlobalPersonalArtifact(owner, artifact) {
+  await owner.$transaction(async (tx) => {
+    await tx.$executeRawUnsafe(
+      `INSERT INTO generic_operation_artifact_object (sha256, object_key, size_bytes, media_type, privacy_class, object_version_id)
+       VALUES ($1, $2, $3, $4, 'PERSONAL_DATA', 'legacy-global-version') ON CONFLICT (object_key) DO NOTHING`,
+      artifact.sha256, artifact.objectKey, artifact.sizeBytes, artifact.mediaType,
+    );
+    await tx.$executeRawUnsafe(
+      `INSERT INTO generic_operation_artifact_object_version (object_key, sha256, privacy_class, object_version_id)
+       VALUES ($1, $2, 'PERSONAL_DATA', 'legacy-global-version') ON CONFLICT DO NOTHING`,
+      artifact.objectKey, artifact.sha256,
+    );
+    await tx.$executeRawUnsafe(
+      `INSERT INTO generic_operation_artifact
+         (id, scope_key, workspace_id, authority_id, operation_id, result_schema, object_key,
+          sha256, size_bytes, media_type, privacy_class, expires_at,
+          expected_http_status, expected_http_ok, expected_sanitized_url)
+       VALUES ($1::uuid, $2, $2::uuid, $3::uuid, $4::uuid, $5, $6, $7, $8, $9, 'PERSONAL_DATA', $10,
+          200, true, 'https://example.com/final')`,
+      artifact.artifactId, artifact.workspaceId, artifact.authorityId, artifact.operationId, artifact.resultSchema,
+      artifact.objectKey, artifact.sha256, artifact.sizeBytes, artifact.mediaType, artifact.expiresAt,
+    );
+    await tx.$executeRawUnsafe(
+      `INSERT INTO generic_operation_artifact_subject (artifact_id, scope_key, workspace_id, subject_type, subject_id)
+       VALUES ($1::uuid, $2, $2::uuid, 'contact', $3::uuid)`,
+      artifact.artifactId, artifact.workspaceId, artifact.subjectRef.subjectId,
+    );
+  });
+}
+
+it("upgrades an existing v1 ledger, retires replay and preserves legacy erasure and whole-workspace purge", async () => {
+  const admin = client(requireDatabaseUrl("DATABASE_URL", OWNER_URL));
+  const name = `artifact_upgrade_${randomUUID().replaceAll("-", "")}_test`;
+  const url = new URL(OWNER_URL);
+  url.pathname = `/${name}`;
+  const appUrl = new URL(requireDatabaseUrl("APP_DATABASE_URL", APP_URL));
+  appUrl.pathname = url.pathname;
+  const owner = client(url.href);
+  const app = client(appUrl.href);
+  const prisma = resolve(repositoryRoot, "packages/db/prisma");
+  const stage = mkdtempSync(join(tmpdir(), "artifact-upgrade-"));
+  const migrations = join(stage, "migrations");
+  let created = false;
+  const copyMigration = (file) => cpSync(join(prisma, "migrations", file), join(migrations, file), { recursive: true });
+  const deploy = () => {
+    const result = spawnSync("pnpm", ["--filter", "@global/db", "exec", "prisma", "migrate", "deploy",
+      "--schema", join(stage, "schema.prisma")], {
+      cwd: repositoryRoot, encoding: "utf8", env: { ...process.env, DATABASE_URL: url.href },
+    });
+    assert.equal(result.status, 0, result.stdout + result.stderr);
+  };
+  try {
+    await admin.$executeRawUnsafe(`CREATE DATABASE "${name}"`);
+    created = true;
+    mkdirSync(migrations);
+    cpSync(join(prisma, "schema.prisma"), join(stage, "schema.prisma"));
+    readdirSync(join(prisma, "migrations")).filter((file) =>
+      file < V2_MIGRATION || file === "migration_lock.toml").forEach(copyMigration);
+    deploy();
+
+    await seedArtifactWorkspaces(owner);
+    await seedContactSubject(owner, { workspaceId: WS_A, companyId: COMPANY_A, subjectId: SUBJECT_ID });
+    await seedContactSubject(owner, { workspaceId: WS_B, companyId: COMPANY_B, subjectId: SUBJECT_B });
+    const publicA = legacyFixture(artifactInput(await seedWorkspaceBinding(owner, WS_A), "PUBLIC_ORGANIZATION"));
+    const publicB = legacyFixture(artifactInput(await seedWorkspaceBinding(owner, WS_B), "PUBLIC_ORGANIZATION"), { sha256: publicA.sha256 });
+    const personal = legacyFixture(artifactInput(await seedWorkspaceBinding(owner, WS_A), "PERSONAL_DATA",
+      { subjectType: "contact", subjectId: SUBJECT_ID }));
+    const confidential = legacyFixture(artifactInput(await seedWorkspaceBinding(owner, WS_A), "CONFIDENTIAL_TENANT"));
+    const unknown = legacyFixture(artifactInput(await seedWorkspaceBinding(owner, WS_A), "CONFIDENTIAL_TENANT"));
+    for (const artifact of [publicA, publicB, personal, confidential]) {
+      await withWorkspace(app, artifact.workspaceId, (tx) => settleWorkspaceCurrent(tx, artifact));
+    }
+    const sharedDigest = digest();
+    const subjectPairs = [[WS_A, SUBJECT_ID], [WS_B, SUBJECT_B]];
+    const sharedArtifacts = [];
+    for (const [workspaceId, subjectId] of subjectPairs) {
+      const shared = legacyFixture(artifactInput(await seedWorkspaceBinding(owner, workspaceId), "PERSONAL_DATA",
+        { subjectType: "contact", subjectId }), { globalPersonal: true, sha256: sharedDigest });
+      await seedGlobalPersonalArtifact(owner, shared);
+      sharedArtifacts.push(shared);
+    }
+    const sharedPersonalKey = sharedArtifacts[0].objectKey;
+    await withWorkspace(app, WS_A, (tx) => markUnknownCurrent(tx, unknown));
+    assert.equal((await withWorkspace(app, WS_A, (tx) => findExact(tx, confidential))).length, 1);
+    assert.equal((await withWorkspace(app, WS_A, (tx) => loadUnknownCurrent(tx, unknown))).length, 1);
+
+    const deletionRequest = randomUUID();
+    await owner.$executeRawUnsafe(
+      `INSERT INTO deletion_request (id, workspace_id, subject_type, subject_id, status, requested_by, updated_at)
+       VALUES ($1::uuid, $2::uuid, 'contact', $3::uuid, 'RECEIVED', 'upgrade-fixture', now())`,
+      deletionRequest, WS_A, SUBJECT_ID,
+    );
+    await withWorkspace(app, WS_A, (tx) => tx.$queryRawUnsafe(
+      "SELECT * FROM tombstone_workspace_generic_operation_artifact_subject_v1($1::uuid, 'contact', $2::uuid, $3::uuid)",
+      WS_A, SUBJECT_ID, deletionRequest,
+    ));
+    const { readArtifactCutoverLedger } = await import("../../../apps/api/scripts/artifact-cutover-ledger.mjs");
+    const inventory = await readArtifactCutoverLedger(owner);
+    assert.equal(inventory.unexpiredNonV2Manifests, 6n);
+    assert.equal(inventory.activeBudgetOperations, 3n);
+    assert.equal(inventory.nonV2ResultUnknown, 1n);
+    assert.equal(inventory.unknownLayoutKeys, 0n);
+    assert.equal(inventory.legacyUnqueuedTombstones, 2n);
+    await assert.rejects(() => readArtifactCutoverLedger(app), /permission denied|row-level security/u);
+
+    copyMigration(V2_MIGRATION);
+    deploy();
+    for (const table of ["generic_operation_artifact", "generic_operation_artifact_object", "generic_operation_artifact_object_version"]) {
+      await rejectsSql(() => owner.$executeRawUnsafe(
+        `UPDATE public.${table} SET object_key = object_key WHERE object_key = $1`,
+        confidential.objectKey,
+      ), "GENERIC_OPERATION_ARTIFACT_INVALID");
+    }
+    assert.deepEqual(await withWorkspace(app, WS_A, (tx) => findExact(tx, confidential)), []);
+    await rejectsSql(
+      () => withWorkspace(app, WS_A, (tx) => loadUnknownCurrent(tx, unknown)),
+      "GENERIC_OPERATION_ARTIFACT_INVALID",
+    );
+
+    for (const version of [2, 3]) {
+      const fn = `settle_tool_budget_artifact_manifest_with_receipt_v${version}`;
+      const types = LEGACY_SETTLEMENT_TYPES + (version === 3 ? ",text" : "");
+      const [acl] = await owner.$queryRawUnsafe(
+        `SELECT has_function_privilege('app_user', $1, 'EXECUTE') AS app,
+                has_function_privilege('execution_budget_platform_writer', $1, 'EXECUTE') AS writer,
+                EXISTS (SELECT 1 FROM pg_proc AS proc
+                  CROSS JOIN LATERAL aclexplode(coalesce(proc.proacl, acldefault('f', proc.proowner))) acl
+                  WHERE proc.oid = $1::regprocedure AND acl.grantee = 0 AND acl.privilege_type = 'EXECUTE') AS public`,
+        `${fn}(${types})`,
+      );
+      assert.deepEqual(acl, { app: false, writer: false, public: false });
+      const args = types.split(",").map((type) => `NULL::${type}`).join(", ");
+      await rejectsSql(() => withWorkspace(app, WS_A, (tx) => tx.$queryRawUnsafe(
+        `SELECT * FROM public.${fn}(${args})`,
+      )), "permission denied");
+      await rejectsSql(() => owner.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe("SET LOCAL ROLE execution_budget_platform_writer");
+        await tx.$queryRawUnsafe(`SELECT * FROM public.${fn}(${args})`);
+      }), "permission denied");
+    }
+    await rejectsSql(() => withWorkspace(app, WS_A, (tx) => settleWorkspaceCurrent(tx, {
+      ...confidential,
+      objectKey: objectKey(confidential.sha256, confidential.privacyClass, WS_A),
+    })), "GENERIC_OPERATION_ARTIFACT_INVALID");
+
+    const current = artifactInput(await seedWorkspaceBinding(owner, WS_B), "PUBLIC_ORGANIZATION");
+    await withWorkspace(app, WS_B, (tx) => settleWorkspaceCurrent(tx, current));
+    const [readBack] = await withWorkspace(app, WS_B, (tx) => findExact(tx, current));
+    assert.equal(readBack.object_key, current.objectKey);
+
+    const [claimed] = await withWorkspace(app, WS_A, (tx) => tx.$queryRawUnsafe(
+      "SELECT object_key, object_version_id FROM claim_workspace_personal_artifact_cleanup_v1($1::uuid, $2::uuid)",
+      WS_A, deletionRequest,
+    ));
+    assert.deepEqual(claimed, { object_key: personal.objectKey, object_version_id: personal.objectVersionId });
+    await withWorkspace(app, WS_A, (tx) => tx.$queryRawUnsafe(
+      "SELECT * FROM begin_workspace_purge_v1($1::uuid, 'legacy-upgrade', NULL::uuid)", WS_A,
+    ));
+    assert.equal((await readArtifactCutoverLedger(owner)).activeWorkspacePurges, 1n);
+    await withWorkspace(app, WS_A, (tx) => tx.$queryRawUnsafe(
+      "SELECT * FROM mark_workspace_purge_running_v1($1::uuid)", WS_A,
+    ));
+    const [purge] = await withWorkspace(app, WS_A, (tx) => tx.$queryRawUnsafe(
+      "SELECT personal_objects_to_erase FROM purge_workspace_tenant_data_v1($1::uuid)", WS_A,
+    ));
+    assert.deepEqual(new Set(purge.personal_objects_to_erase.map((entry) => entry.objectKey)),
+      new Set([personal.objectKey, confidential.objectKey]));
+    const remaining = await owner.$queryRawUnsafe(
+      "SELECT object_key FROM generic_operation_artifact_object WHERE object_key IN ($1, $2, $3, $4) ORDER BY object_key",
+      personal.objectKey, confidential.objectKey, publicB.objectKey, sharedPersonalKey,
+    );
+    assert.deepEqual(remaining, [{ object_key: sharedPersonalKey }, { object_key: publicB.objectKey }]);
+  } finally {
+    await Promise.allSettled([app.$disconnect(), owner.$disconnect()]);
+    try {
+      if (created) await admin.$executeRawUnsafe(`DROP DATABASE "${name}" WITH (FORCE)`);
+    } finally {
+      await admin.$disconnect();
+      rmSync(stage, { force: true, recursive: true });
+    }
+  }
 });

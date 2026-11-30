@@ -60,6 +60,7 @@ export async function uploadGenericOperationArtifactStaging(
           Key: input.key,
           ContentType: input.mediaType,
           ServerSideEncryption: 'AES256',
+          Tagging: 'artifact-stage=staging',
         }),
         commandOptions(input.signal),
       ),
@@ -116,6 +117,7 @@ export async function uploadGenericOperationArtifactStaging(
           ContentLength: 0,
           ContentType: input.mediaType,
           ServerSideEncryption: 'AES256',
+          Tagging: 'artifact-stage=staging',
         }),
         commandOptions(input.signal),
       );

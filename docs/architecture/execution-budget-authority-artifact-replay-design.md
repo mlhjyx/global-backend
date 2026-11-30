@@ -206,7 +206,7 @@ typed_projection | artifact_reference | no_physical_call
 
 ### 6.1 对象与 manifest
 
-新增 `GenericOperationArtifact` 元数据表；body 存对象存储。对象键固定：
+新增 `GenericOperationArtifact` 元数据表；body 存对象存储。以下是最初设计的键示例。当前实现及切换要求见[通用制品存储运维说明](../backend/generic-operation-artifact-storage.md#1-寻址与复用)。
 
 ```text
 generic-operation-results/v1/sha256/<digest[0:2]>/<digest>

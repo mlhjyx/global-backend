@@ -239,13 +239,13 @@ describe('workspace-purge Redis & activities helpers', () => {
     };
     const sellerDelPrefix = vi.fn(async () => 4);
     const siteDelPrefix = vi.fn(async () => 2);
-    const eraseFinalObject = vi.fn(async () => 'DELETED' as const);
+    const eraseWorkspaceObject = vi.fn(async () => 'DELETED' as const);
 
     const acts = createWorkspacePurgeActivities({
       prisma: {} as never,
       siteBuilderStorage: { deletePrefix: siteDelPrefix },
       sellerDocumentsStorage: { deletePrefix: sellerDelPrefix },
-      personalArtifactCleanupPort: { eraseFinalObject },
+      personalArtifactCleanupPort: { eraseWorkspaceObject },
       temporal: cancelMock as never,
       redisPurger: async () => 5,
     });
@@ -270,7 +270,7 @@ describe('workspace-purge Redis & activities helpers', () => {
     expect(siteDelPrefix).toHaveBeenCalledWith(`ws/${WS_ID}/`);
     expect(siteDelPrefix).toHaveBeenCalledWith('sites/site-1/');
     expect(siteDelPrefix).toHaveBeenCalledWith('sites/site-1/releases/rel-1/');
-    expect(eraseFinalObject).toHaveBeenCalledTimes(1);
+    expect(eraseWorkspaceObject).toHaveBeenCalledTimes(1);
     expect(storageCounts).toEqual({
       sellerDocuments: 4,
       siteBuilder: 6,
@@ -292,7 +292,7 @@ describe('workspace-purge Redis & activities helpers', () => {
         delete: exportDelete,
         deletePrefix: exportDelPrefix,
       },
-      personalArtifactCleanupPort: { eraseFinalObject: vi.fn(async () => 'DELETED' as const) },
+      personalArtifactCleanupPort: { eraseWorkspaceObject: vi.fn(async () => 'DELETED' as const) },
       redisPurger: async () => 0,
     });
 
@@ -323,7 +323,7 @@ describe('workspace-purge Redis & activities helpers', () => {
       siteBuilderStorage: { deletePrefix: vi.fn(async () => 0) },
       sellerDocumentsStorage: { bucket: 'global-seller-documents', deletePrefix: sellerDelPrefix },
       dataExportStorage: { bucket: 'custom-data-exports', delete: exportDeleteOnly },
-      personalArtifactCleanupPort: { eraseFinalObject: vi.fn(async () => 'DELETED' as const) },
+      personalArtifactCleanupPort: { eraseWorkspaceObject: vi.fn(async () => 'DELETED' as const) },
       redisPurger: async () => 0,
     });
     const resFallback = await actsFallback.purgeWorkspaceStorage({
@@ -344,7 +344,7 @@ describe('workspace-purge Redis & activities helpers', () => {
       siteBuilderStorage: { deletePrefix: vi.fn(async () => 0) },
       sellerDocumentsStorage: { bucket: 'global-seller-documents', deletePrefix: sellerDelPrefix },
       dataExportStorage: { bucket: 'global-seller-documents', delete: exportSameBucketDel },
-      personalArtifactCleanupPort: { eraseFinalObject: vi.fn(async () => 'DELETED' as const) },
+      personalArtifactCleanupPort: { eraseWorkspaceObject: vi.fn(async () => 'DELETED' as const) },
       redisPurger: async () => 0,
     });
     const resSame = await actsSameBucket.purgeWorkspaceStorage({

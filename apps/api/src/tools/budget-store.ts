@@ -21,6 +21,7 @@ import {
   isCanonicalArtifactUuid,
   type GenericOperationArtifactReference,
 } from '../durable-results/artifact/artifact.types';
+import { isCanonicalArtifactObjectVersionId } from '../durable-results/artifact/generic-operation-artifact.object-contract';
 import { parseArtifactReference } from '../durable-results/artifact/artifact-reference.schema';
 import { parseGenericOperationArtifactSnapshot } from '../durable-results/artifact/generic-operation-artifact.repository';
 import {
@@ -955,6 +956,9 @@ export class PostgresBudgetStore implements BudgetStore {
     assertMicrousd('observedMicrousd', observedMicrousd);
     const { snapshot: durable, columns: facts } =
       parseBoundArtifactBudgetSnapshot(snapshot, reservation);
+    if (!isCanonicalArtifactObjectVersionId(objectVersionId)) {
+      return invalidGenericOperationArtifact();
+    }
     const manifest = durable.manifest;
     const durableSubject = bindExpectedArtifactSubject(durable, subjectRef);
     const explicitFacts = parseDurableExecutionReceiptFacts(
@@ -964,8 +968,7 @@ export class PostgresBudgetStore implements BudgetStore {
     try {
       return await this.inAuthorityScope(reservation.workspaceId, async (tx) => {
         const rows = await tx.$queryRaw<MicrousdSettleRow[]>(
-          objectVersionId
-            ? Prisma.sql`SELECT * FROM settle_tool_budget_artifact_manifest_with_receipt_v4(
+          Prisma.sql`SELECT * FROM settle_tool_budget_artifact_manifest_with_receipt_v4(
             ${reservation.workspaceId}, ${reservation.operationId}::uuid,
             ${observedMicrousd}, ${JSON.stringify(manifest)}::jsonb,
             ${facts.expectedHttpStatus}::smallint, ${facts.expectedHttpOk},
@@ -976,17 +979,6 @@ export class PostgresBudgetStore implements BudgetStore {
             ${durableSubject?.subjectType ?? null},
             ${durableSubject?.subjectId ?? null}::uuid,
             ${objectVersionId}
-          )`
-            : Prisma.sql`SELECT * FROM settle_tool_budget_artifact_manifest_with_receipt_v2(
-            ${reservation.workspaceId}, ${reservation.operationId}::uuid,
-            ${observedMicrousd}, ${JSON.stringify(manifest)}::jsonb,
-            ${facts.expectedHttpStatus}::smallint, ${facts.expectedHttpOk},
-            ${facts.expectedSanitizedUrl}, ${facts.expectedContentHash},
-            ${facts.expectedBlockedCode}, ${facts.expectedRobotsBlocked},
-            ${JSON.stringify(explicitFacts.usage)}::jsonb,
-            ${explicitFacts.costBasis},
-            ${durableSubject?.subjectType ?? null},
-            ${durableSubject?.subjectId ?? null}::uuid
           )`,
         );
         const row = rows[0];

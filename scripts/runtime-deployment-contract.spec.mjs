@@ -46,7 +46,7 @@ test('MinIO is pinned and provisioned by one idempotent deployment job', async (
         NoncurrentVersionExpiration: { NoncurrentDays: 1 },
         ID: 'generic-operation-artifact-staging-ttl',
         Status: 'Enabled',
-        Filter: { Prefix: 'generic-operation-results/v1/staging/' },
+        Filter: { Tag: { Key: 'artifact-stage', Value: 'staging' } },
       },
       {
         Expiration: { Days: 30, ExpiredObjectAllVersions: true },
@@ -82,16 +82,30 @@ test('MinIO is pinned and provisioned by one idempotent deployment job', async (
         },
       },
       {
-        Expiration: { ExpiredObjectDeleteMarker: true },
-        ID: 'generic-operation-artifact-staging-delete-markers',
+        Expiration: { Days: 30, ExpiredObjectAllVersions: true },
+        NoncurrentVersionExpiration: { NoncurrentDays: 30 },
+        ID: 'generic-operation-artifact-workspace-staging-fallback',
         Status: 'Enabled',
-        Filter: { Prefix: 'generic-operation-results/v1/staging/' },
+        Filter: { Prefix: 'ws/' },
+      },
+      {
+        Expiration: { Days: 1, ExpiredObjectAllVersions: true },
+        NoncurrentVersionExpiration: { NoncurrentDays: 1 },
+        ID: 'generic-operation-artifact-platform-staging-fallback',
+        Status: 'Enabled',
+        Filter: { Prefix: 'platform/generic-operation-results/v2/staging/' },
       },
       {
         Expiration: { ExpiredObjectDeleteMarker: true },
-        ID: 'generic-operation-artifact-final-delete-markers',
+        ID: 'generic-operation-artifact-workspace-delete-markers',
         Status: 'Enabled',
-        Filter: { Prefix: 'generic-operation-results/v1/final/' },
+        Filter: { Prefix: 'ws/' },
+      },
+      {
+        Expiration: { ExpiredObjectDeleteMarker: true },
+        ID: 'generic-operation-artifact-platform-delete-markers',
+        Status: 'Enabled',
+        Filter: { Prefix: 'platform/generic-operation-results/v2/' },
       },
       {
         Expiration: { ExpiredObjectDeleteMarker: true },
@@ -108,7 +122,7 @@ test('MinIO is pinned and provisioned by one idempotent deployment job', async (
   assert.match(bootstrap, /generic-operation-artifact-lifecycle\.json/);
   assert.match(bootstrap, /mc admin policy create/);
   assert.match(bootstrap, /s3:ExistingObjectTag\/artifact-privacy/);
-  assert.match(bootstrap, /s3:PutObjectTagging/);
+  assert.doesNotMatch(bootstrap, /s3:PutObjectTagging/);
   assert.match(bootstrap, /s3:AbortMultipartUpload/);
   assert.match(bootstrap, /s3:DeleteObjectVersion/);
   assert.match(bootstrap, /MINIO_ROOT_USER.*GENERIC_OPERATION_ARTIFACT_S3_ACCESS_KEY/s);
@@ -119,70 +133,23 @@ test('MinIO is pinned and provisioned by one idempotent deployment job', async (
   assert.match(bootstrap, /GENERIC_OPERATION_ARTIFACT_PERSONAL_READ_ACCESS_KEY/);
   assert.match(bootstrap, /GENERIC_OPERATION_ARTIFACT_CLEANUP_S3_ACCESS_KEY/);
   assert.match(bootstrap, /generic-operation-artifact-personal-cleanup/);
-  assert.match(bootstrap, /generic-operation-results\/v1\/final\/personal-data\/\*/);
-  assert.match(bootstrap, /"s3:GetObjectVersion"/);
   assert.match(bootstrap, /"s3:GetObjectVersionTagging"/);
-  assert.match(bootstrap, /"s3:GetObjectTagging"/);
   assert.match(bootstrap, /"s3:DeleteObjectVersion"/);
-  const cleanupPolicy = bootstrap.slice(bootstrap.indexOf('cat > "$cleanup_policy"'), bootstrap.indexOf('cat > "$personal_policy"'));
-  assert.doesNotMatch(cleanupPolicy, /DeleteObjectVersion[\s\S]*ExistingObjectTag/u);
-  // Erasure lists every version of one personal-data key (the version ledger can
-  // miss a refresh copy). Both workspace-scoped and legacy key patterns match
-  // one full key and nothing shorter: a wildcard prefix would let the cleanup
-  // credential, which already reads versions, enumerate and bulk-read every
-  // PERSONAL_DATA object.
-  const exactWorkspacePersonalKeyPattern = `generic-operation-results/v1/final/personal-data/ws/????????-????-????-????-????????????/sha256/??/${'?'.repeat(64)}`;
-  const exactLegacyPersonalKeyPattern = `generic-operation-results/v1/final/personal-data/sha256/??/${'?'.repeat(64)}`;
-  // MinIO lets a plain StringLike condition pass when ANY value of a repeated
-  // query parameter matches, while ListObjectVersions lists by the first value.
-  // ForAllValues requires every prefix value to match; Null=false rejects a
-  // request without one (ForAllValues is true for an empty set).
-  const listGrantsMatches = [...cleanupPolicy.matchAll(new RegExp(LIST_VERSIONS_GRANT.source, 'gu'))].map(
-    (match) => match[1],
-  );
-  assert.deepEqual(listGrantsMatches, [
-    exactWorkspacePersonalKeyPattern,
-    exactLegacyPersonalKeyPattern,
-  ]);
-  assert.doesNotMatch(cleanupPolicy, /"StringLike": \{\s*"s3:prefix"/u);
-  assert.equal(cleanupPolicy.match(/s3:ListBucketVersions/gu)?.length, 2);
-  // Exactly the two ForAllValues patterns and their two Null guards name s3:prefix.
-  assert.equal(cleanupPolicy.match(/"s3:prefix"/gu)?.length, 4);
-  assert.doesNotMatch(cleanupPolicy, /"s3:ListBucket"/u);
   assert.match(cleanupAdapter, /ListObjectVersionsCommand/);
   assert.match(cleanupAdapter, /GetObjectTaggingCommand/);
-  assert.match(cleanupAdapter, /Value !== 'PERSONAL_DATA'/);
-  const runtimePolicy = bootstrap.slice(bootstrap.indexOf('cat > "$runtime_policy"'), bootstrap.indexOf('cat > "$cleanup_policy"'));
-  // The runtime readiness probe lists versions under readiness/ only; the same
-  // repeated-parameter rule applies.
-  assert.equal(runtimePolicy.match(LIST_VERSIONS_GRANT)?.[1], 'generic-operation-results/v1/readiness/*');
-  assert.doesNotMatch(runtimePolicy, /"StringLike": \{\s*"s3:prefix"/u);
-  for (const [prefix, privacyClass] of [
-    ['public-organization', 'PUBLIC_ORGANIZATION'],
-    ['confidential-tenant', 'CONFIDENTIAL_TENANT'],
-    ['personal-data', 'PERSONAL_DATA'],
-  ]) {
-    for (const action of ['s3:PutObject', 's3:PutObjectTagging']) {
-      expectPolicyMapping(runtimePolicy, action, prefix, privacyClass);
-    }
-  }
+  assert.match(cleanupAdapter, /Value !== privacy/);
   assert.match(bootstrap, /"s3:GetBucketLocation"/);
   assert.match(compose, /GENERIC_OPERATION_ARTIFACT_CLEANUP_S3_ACCESS_KEY/);
   assert.match(compose, /GENERIC_OPERATION_ARTIFACT_CLEANUP_S3_SECRET_KEY/);
 });
 
-const LIST_VERSIONS_GRANT =
-  /"Action": \["s3:ListBucketVersions"\],\s*"Resource": \["arn:aws:s3:::\$GENERIC_OPERATION_ARTIFACT_S3_BUCKET"\],\s*"Condition": \{\s*"ForAllValues:StringLike": \{\s*"s3:prefix": "([^"]*)"\s*\},\s*"Null": \{\s*"s3:prefix": "false"\s*\}\s*\}/u;
-
-function expectPolicyMapping(policy, action, prefix, privacyClass) {
-  const actionOffset = policy.indexOf(`"Action": ["${action}"]`);
-  assert.notEqual(actionOffset, -1);
-  const mapping = policy.slice(actionOffset);
-  const prefixOffset = mapping.indexOf(`generic-operation-results/v1/final/${prefix}/*`);
-  assert.notEqual(prefixOffset, -1);
-  const statement = mapping.slice(prefixOffset, prefixOffset + 700);
-  assert.match(statement, new RegExp(`"s3:RequestObjectTag/artifact-privacy": "${privacyClass}"`));
-}
+const tenantArtifactRoot = 'ws/????????-????-????-????-????????????/generic-operation-results/v2';
+const digestSuffix = `sha256/??/${'?'.repeat(64)}`;
+const privacyClasses = {
+  'public-organization': 'PUBLIC_ORGANIZATION',
+  'confidential-tenant': 'CONFIDENTIAL_TENANT',
+  'personal-data': 'PERSONAL_DATA',
+};
 
 // The mc calls and policy documents MinIO would receive, captured by running
 // bootstrap.sh against a fake mc instead of parsing its text: shell can write
@@ -360,7 +327,7 @@ function expectedMcCalls(directory, redeploy) {
   return [
     `alias set deployment ${env.MINIO_ENDPOINT} ${env.MINIO_ROOT_USER} ${env.MINIO_ROOT_PASSWORD}`,
     'ls deployment',
-    ...(redeploy ? [`ls --recursive --versions ${artifact}/generic-operation-results/v1/sha256/`] : []),
+    ...(redeploy ? ['sha256', 'final', 'staging'].map((layout) => `ls --recursive --versions ${artifact}/generic-operation-results/v1/${layout}/`) : []),
     `mb --ignore-existing deployment/${env.S3_BUCKET}`,
     `ilm rule import deployment/${env.S3_BUCKET}`,
     `mb --ignore-existing deployment/${env.SELLER_DOCUMENTS_S3_BUCKET}`,
@@ -426,11 +393,25 @@ test('provisioning gives MinIO exactly the reviewed calls and policies, first de
   });
   assert.deepEqual(listGrants(named.runtime_policy), [listGrant('generic-operation-results/v1/readiness/*')]);
   assert.deepEqual(listGrants(named.cleanup_policy), [
-    listGrant(
-      `generic-operation-results/v1/final/personal-data/ws/????????-????-????-????-????????????/sha256/??/${'?'.repeat(64)}`,
-    ),
-    listGrant(`generic-operation-results/v1/final/personal-data/sha256/??/${'?'.repeat(64)}`),
+    ...Object.keys(privacyClasses).map((privacy) => listGrant(`${tenantArtifactRoot}/final/${privacy}/${digestSuffix}`)),
+    ...Object.keys(privacyClasses).map((privacy) => listGrant(`generic-operation-results/v1/final/${privacy}/${digestSuffix}`)),
+    listGrant(`generic-operation-results/v1/final/personal-data/ws/????????-????-????-????-????????????/${digestSuffix}`),
   ]);
+  const bucketArn = 'arn:aws:s3:::operation-artifacts-test';
+  const finalWrites = named.runtime_policy.Statement.filter((statement) =>
+    statement.Action.includes('s3:PutObject') && statement.Resource.some((resource) => resource.includes('/final/')),
+  );
+  assert.equal(finalWrites.length, 3);
+  for (const [path, privacy] of Object.entries(privacyClasses)) {
+    const resources = [`${bucketArn}/${tenantArtifactRoot}/final/${path}/${digestSuffix}`];
+    if (privacy === 'PUBLIC_ORGANIZATION') resources.push(`${bucketArn}/platform/generic-operation-results/v2/final/${path}/${digestSuffix}`);
+    const statement = finalWrites.find((candidate) => candidate.Resource.includes(resources[0]));
+    assert.deepEqual(statement.Resource, resources);
+    assert.deepEqual(statement.Condition, {
+      'ForAllValues:StringEquals': { 's3:RequestObjectTagKeys': ['artifact-privacy'] },
+      StringEquals: { 's3:RequestObjectTag/artifact-privacy': privacy },
+    });
+  }
   assert.deepEqual(listGrants(named.personal_policy), []);
   assert.doesNotMatch(JSON.stringify(named.personal_policy), /s3:prefix/u);
 });
@@ -523,7 +504,7 @@ printf '%s\\n' "$*" >> "$MC_CALLS"
 case "$*" in
   'alias set '*) exit 0 ;;
   'ls deployment') printf '%s\\n' '[date] 0B operation-artifacts-test/'; exit 0 ;;
-  'ls --recursive --versions '*) printf '%s\\n' '[old-version] DELETE sha256/aa/example'; exit 0 ;;
+  'ls --recursive --versions '*/v1/final/) printf '%s\\n' '[old-version] DELETE sha256/aa/example'; exit 0 ;;
   *) exit 0 ;;
 esac
 `,

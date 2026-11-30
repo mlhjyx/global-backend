@@ -63,6 +63,7 @@ const ARTIFACT_MANIFEST: GenericOperationArtifactManifest = Object.freeze({
   objectKey: contentAddressedObjectKey(
     ARTIFACT_REFERENCE.sha256,
     'CONFIDENTIAL_TENANT',
+    { scopeKind: "workspace", workspaceId: TEST_WORKSPACE_ID },
   ),
   sha256: ARTIFACT_REFERENCE.sha256,
   sizeBytes: ARTIFACT_REFERENCE.sizeBytes,

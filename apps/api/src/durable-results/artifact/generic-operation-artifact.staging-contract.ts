@@ -1,9 +1,10 @@
 import { types as utilTypes } from 'node:util';
-import { stagingObjectKey } from './artifact-key';
+import { stagingObjectKey, type ArtifactObjectScope } from './artifact-key';
 import {
   isCanonicalArtifactSha256,
   isCanonicalArtifactUuid,
   type ArtifactPrivacyClass,
+  type ArtifactSource,
 } from './artifact.types';
 
 const RESULT_SCHEMA_PATTERN = /^[a-z0-9][a-z0-9._/-]*$/;
@@ -24,6 +25,18 @@ const STAGED_ARTIFACT_KEYS = [
   'resultSchema',
   'privacyClass',
 ] as const;
+
+export interface StageArtifactInput {
+  readonly artifactId: string;
+  readonly scope: ArtifactObjectScope;
+  readonly source: ArtifactSource;
+  readonly maxBytes: number;
+  /** Trusted strategy/service metadata, never provider- or user-selected. */
+  readonly resultSchema: string;
+  /** Trusted strategy/service metadata, never provider- or user-selected. */
+  readonly privacyClass: ArtifactPrivacyClass;
+  readonly signal?: AbortSignal;
+}
 
 export interface StagedArtifactSnapshot {
   readonly artifactId: string;
@@ -72,8 +85,47 @@ export function assertArtifactMediaType(
   }
 }
 
+export function isAsyncByteIterable(
+  value: unknown,
+): value is AsyncIterable<Uint8Array> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    Symbol.asyncIterator in value &&
+    typeof value[Symbol.asyncIterator] === 'function'
+  );
+}
+
+export function assertStageInput(
+  input: StageArtifactInput,
+  failInvalid: () => never,
+): void {
+  if (
+    typeof input !== 'object' ||
+    input === null ||
+    !isCanonicalArtifactUuid(input.artifactId) ||
+    !Number.isSafeInteger(input.maxBytes) ||
+    input.maxBytes < 0 ||
+    typeof input.source !== 'object' ||
+    input.source === null ||
+    !isAsyncByteIterable(input.source.body)
+  ) {
+    failInvalid();
+  }
+  assertArtifactResultSchema(input.resultSchema, failInvalid);
+  assertArtifactPrivacyClass(input.privacyClass, failInvalid);
+  assertArtifactMediaType(input.source.mediaType, failInvalid);
+  if (
+    input.source.sourceDigest !== undefined &&
+    !isCanonicalArtifactSha256(input.source.sourceDigest)
+  ) {
+    failInvalid();
+  }
+}
+
 export function parseStagedArtifactSnapshot(
   value: StagedArtifactSnapshot,
+  scope: ArtifactObjectScope,
   failInvalid: () => never,
 ): StagedArtifactSnapshot {
   try {
@@ -115,7 +167,7 @@ export function parseStagedArtifactSnapshot(
     const privacyClass = descriptors.privacyClass.value as unknown;
     if (
       !isCanonicalArtifactUuid(artifactId) ||
-      suppliedStagingKey !== stagingObjectKey(artifactId) ||
+      suppliedStagingKey !== stagingObjectKey(artifactId, scope) ||
       !isCanonicalArtifactSha256(sha256) ||
       typeof sizeBytes !== 'string' ||
       !/^(?:0|[1-9][0-9]*)$/.test(sizeBytes) ||
@@ -130,7 +182,7 @@ export function parseStagedArtifactSnapshot(
 
     return Object.freeze({
       artifactId,
-      stagingKey: stagingObjectKey(artifactId),
+      stagingKey: stagingObjectKey(artifactId, scope),
       sha256,
       sizeBytes,
       mediaType,

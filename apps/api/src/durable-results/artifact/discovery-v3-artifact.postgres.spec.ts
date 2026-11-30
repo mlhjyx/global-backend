@@ -1,3 +1,4 @@
+import { PutObjectCommand } from '@aws-sdk/client-s3';
 import { randomUUID } from 'node:crypto';
 import { type Prisma, PrismaClient } from '@prisma/client';
 import { describe, expect, it } from 'vitest';
@@ -34,7 +35,7 @@ function assertIsolatedFixture(url: string | undefined): void {
 describe.skipIf(!adminUrl || !appUrl)('Discovery v3 Artifact database binding', () => {
   it.each([
     'replay', 'promoted then rolled back', 'unknown storage reply', 'unknown shared key',
-    'purge confirmed orphan', 'unknown workspace purge',
+    'purge confirmed orphan', 'unknown workspace purge', 'concurrent erasure',
   ] as const)(
     'keeps the final object discoverable by DSR after %s', async (scenario) => {
     assertIsolatedFixture(adminUrl);
@@ -44,6 +45,20 @@ describe.skipIf(!adminUrl || !appUrl)('Discovery v3 Artifact database binding', 
     const workspaceId = randomUUID();
     const foreignWorkspaceId = randomUUID();
     const s3 = new MemoryS3Client();
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const storage = new S3GenericOperationArtifactStore({
+      bucket: BUCKET,
+      client: scenario === 'concurrent erasure' ? {
+        async send(command, options) {
+          if (command instanceof PutObjectCommand && command.input.Key?.includes('/final/')) {
+            entered.resolve();
+            await release.promise;
+          }
+          return s3.send(command, options);
+        },
+      } : s3,
+    });
     const repository = new DiscoveryV3ArtifactRepository();
     const subjectRepository = new GenericOperationArtifactSubjectRepository();
     const artifacts = new DiscoveryV3ArtifactExecution({
@@ -51,7 +66,7 @@ describe.skipIf(!adminUrl || !appUrl)('Discovery v3 Artifact database binding', 
       binding: new ArtifactSubjectBindingContract(subjectRepository),
       repository,
       materializers: productArtifactMaterializerRegistry(),
-      storage: new S3GenericOperationArtifactStore({ bucket: BUCKET, client: s3 }),
+      storage,
     });
     try {
       await owner.workspace.createMany({ data: [workspaceId, foreignWorkspaceId].map((id) => ({ id, name: 'Artifact fixture' })) });
@@ -103,11 +118,12 @@ describe.skipIf(!adminUrl || !appUrl)('Discovery v3 Artifact database binding', 
         await tx.$executeRaw`SELECT public.mark_workspace_purge_running_v1(${workspaceId}::uuid)`;
         return purgeDatabase(tx);
       });
-      const tombstone = async (subject: typeof subjectRef) => {
+      const tombstone = async (subject: typeof subjectRef, beforeTombstone?: () => void) => {
         const deletion = await owner.deletionRequest.create({
           data: { workspaceId, ...subject, requestedBy: 'fixture', reason: 'erasure' },
         });
         const enqueued = await app.withWorkspace(workspaceId, async (tx) => {
+          beforeTombstone?.();
           await subjectRepository.tombstoneSubject(tx, { workspaceId, subjectRef: subject, deletionRequestId: deletion.id });
           const [result] = await tx.$queryRaw<{ command_count: number; shared_hold_count: number; version_hold_count: number }[]>`
             SELECT * FROM enqueue_workspace_personal_artifact_cleanup_v1(${workspaceId}::uuid, ${deletion.id}::uuid)
@@ -170,6 +186,35 @@ describe.skipIf(!adminUrl || !appUrl)('Discovery v3 Artifact database binding', 
         expect(await owner.personalArtifactCleanupCommand.findFirstOrThrow({ where: request })).toMatchObject({
           status: 'CLAIMED', objectStatus: null, objectVersionId: null, completedAt: null,
         });
+        return;
+      }
+      if (scenario === 'concurrent erasure') {
+        const promoting = artifacts.prepare(capture);
+        await Promise.race([entered.promise, promoting]);
+        const deletionStarted = Promise.withResolvers<void>();
+        const erasing = tombstone(subjectRef, deletionStarted.resolve);
+        try {
+          await Promise.race([deletionStarted.promise, erasing]);
+        } finally {
+          release.resolve();
+        }
+        const [prepared, { deletion, enqueued }] = await Promise.all([promoting, erasing]);
+        expect(enqueued).toEqual({ command_count: 1, shared_hold_count: 0, version_hold_count: 0 });
+        const intent = await owner.discoveryV3ArtifactPromotion.findUniqueOrThrow({
+          where: { workspaceId_operationId: { workspaceId, operationId: identity.operationId } },
+        });
+        const bucket = new VersionedBucketFixture(BUCKET);
+        bucket.putVersion(intent.objectKey, { versionId: intent.objectVersionId! });
+        const cleanup = new PersonalArtifactCleanupService(
+          new PrismaPersonalArtifactCleanupCommandRepository(personalArtifactCleanupPersistence(app)),
+          new S3PersonalArtifactCleanupAdapter({ bucket: BUCKET, client: bucket }),
+        );
+        await cleanup.cleanup({ workspaceId, deletionRequestId: deletion.id });
+        expect(bucket.versionIds(intent.objectKey)).toEqual({ objects: [], markers: [] });
+        const writes = s3.commands.filter((command) => command instanceof PutObjectCommand).length;
+        await expect(artifacts.prepare(capture)).rejects.toMatchObject({ code: 'GENERIC_OPERATION_ARTIFACT_INVALID' });
+        expect(s3.commands.filter((command) => command instanceof PutObjectCommand)).toHaveLength(writes);
+        await prepared.cleanup();
         return;
       }
       const prepared = await artifacts.prepare(capture);

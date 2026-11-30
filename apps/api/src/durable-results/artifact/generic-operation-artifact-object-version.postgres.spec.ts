@@ -45,7 +45,7 @@ function digest(): string {
 }
 
 function objectKey(sha256: string, workspaceId: string): string {
-  return `generic-operation-results/v1/final/personal-data/ws/${workspaceId}/sha256/${sha256.slice(0, 2)}/${sha256}`;
+  return `ws/${workspaceId}/generic-operation-results/v2/final/personal-data/sha256/${sha256.slice(0, 2)}/${sha256}`;
 }
 
 /** The SQLSTATE and message PostgreSQL raised through a Prisma raw query, or null. */
@@ -349,7 +349,7 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
       expect(message).toBe('ERROR: GENERIC_OPERATION_ARTIFACT_INVALID');
     });
 
-    it('settlement v3, which v4 replaces, still refuses a version that differs from the pin', async () => {
+    it('denies the superseded v3 settlement for the runtime role', async () => {
       const fixture = await settledFixture();
       let message: string | null = null;
       try {
@@ -357,7 +357,7 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
       } catch (error) {
         message = raised(error);
       }
-      expect(message).toBe('ERROR: GENERIC_OPERATION_ARTIFACT_INVALID');
+      expect(message).toMatch(/permission denied for function settle_tool_budget_artifact_manifest_with_receipt_v3/);
     });
 
     it('the version writer is not callable as app_user', async () => {

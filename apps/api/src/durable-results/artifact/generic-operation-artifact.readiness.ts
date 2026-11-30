@@ -10,6 +10,7 @@ import {
 } from '@aws-sdk/client-s3';
 import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
+import { ARTIFACT_LAYOUT, ARTIFACT_READINESS_PREFIX } from './artifact-key';
 import { ExecutionControlError } from '../../execution-budget/execution-control-error';
 
 export interface ArtifactReadinessS3Client {
@@ -23,7 +24,7 @@ export type ArtifactStorageReadiness =
       code: 'GENERIC_OPERATION_ARTIFACT_STORAGE_UNAVAILABLE';
     }>;
 
-const READINESS_PREFIX = 'generic-operation-results/v1/readiness/';
+
 const READINESS_BODY = Uint8Array.from([
   0x67, 0x65, 0x6e, 0x65, 0x72, 0x69, 0x63, 0x2d, 0x61, 0x72, 0x74, 0x69, 0x66,
   0x61, 0x63, 0x74, 0x2d, 0x72, 0x65, 0x61, 0x64, 0x69, 0x6e, 0x65, 0x73, 0x73,
@@ -45,7 +46,7 @@ const EXPECTED_LIFECYCLE_RULES: readonly ExpectedLifecycleRule[] =
       id: 'generic-operation-artifact-staging-ttl',
       days: 1,
       noncurrentDays: 1,
-      prefix: 'generic-operation-results/v1/staging/',
+      tag: Object.freeze({ key: 'artifact-stage', value: 'staging' }),
     }),
     Object.freeze({
       id: 'generic-operation-artifact-public-organization-ttl',
@@ -72,20 +73,32 @@ const EXPECTED_LIFECYCLE_RULES: readonly ExpectedLifecycleRule[] =
       tag: Object.freeze({ key: 'artifact-privacy', value: 'PERSONAL_DATA' }),
     }),
     Object.freeze({
-      id: 'generic-operation-artifact-staging-delete-markers',
-      expiredDeleteMarker: true,
-      prefix: 'generic-operation-results/v1/staging/',
+      id: 'generic-operation-artifact-workspace-staging-fallback',
+      days: 30,
+      noncurrentDays: 30,
+      prefix: 'ws/',
     }),
     Object.freeze({
-      id: 'generic-operation-artifact-final-delete-markers',
+      id: 'generic-operation-artifact-platform-staging-fallback',
+      days: 1,
+      noncurrentDays: 1,
+      prefix: `platform/${ARTIFACT_LAYOUT}/staging/`,
+    }),
+    Object.freeze({
+      id: 'generic-operation-artifact-workspace-delete-markers',
       expiredDeleteMarker: true,
-      prefix: 'generic-operation-results/v1/final/',
+      prefix: 'ws/',
+    }),
+    Object.freeze({
+      id: 'generic-operation-artifact-platform-delete-markers',
+      expiredDeleteMarker: true,
+      prefix: `platform/${ARTIFACT_LAYOUT}/`,
     }),
     Object.freeze({
       id: 'generic-operation-artifact-readiness-cleanup',
       expiredDeleteMarker: true,
       noncurrentDays: 1,
-      prefix: 'generic-operation-results/v1/readiness/',
+      prefix: ARTIFACT_READINESS_PREFIX,
     }),
   ]);
 
@@ -193,7 +206,7 @@ export async function checkGenericOperationArtifactStorageReadiness(
   bucket: string,
   client: ArtifactReadinessS3Client,
 ): Promise<ArtifactStorageReadiness> {
-  const readinessKey = `${READINESS_PREFIX}${randomUUID()}`;
+  const readinessKey = `${ARTIFACT_READINESS_PREFIX}${randomUUID()}`;
   let wroteCanary = false;
   let canaryVersionId: string | undefined;
   try {

@@ -9,7 +9,7 @@ export const PERSONAL_ARTIFACT_CLEANUP_COMMAND_SCHEMA =
 export const PERSONAL_ARTIFACT_CLEANUP_STORE_UNAVAILABLE =
   "PERSONAL_ARTIFACT_CLEANUP_STORE_UNAVAILABLE" as const;
 
-export type PersonalArtifactObjectScope = "workspace" | "legacy_global";
+export type PersonalArtifactObjectScope = "workspace" | "legacy_workspace" | "legacy_global";
 
 export interface PersonalArtifactCleanupCommand {
   readonly schemaVersion: typeof PERSONAL_ARTIFACT_CLEANUP_COMMAND_SCHEMA;
@@ -179,7 +179,7 @@ function canonicalTimestamp(value: unknown): string | null {
 function parseCommand(value: unknown): PersonalArtifactCleanupCommand | null {
   const source = closedRecord(value, COMMAND_KEYS);
   const tombstonedAt = canonicalTimestamp(source?.tombstonedAt);
-  const promotion = source?.artifactId === null && source.objectScope === "workspace";
+  const promotion = source?.artifactId === null && source.objectScope !== "legacy_global";
   const exactVersion = typeof source?.versionId === "string" && VERSION_ID_PATTERN.test(source.versionId);
   if (
     !source ||
@@ -191,7 +191,7 @@ function parseCommand(value: unknown): PersonalArtifactCleanupCommand | null {
     !isCanonicalArtifactSha256(source.sha256) ||
     !(exactVersion || (promotion && source.versionId === null)) ||
     (source.objectScope !== "workspace" &&
-      source.objectScope !== "legacy_global") ||
+      source.objectScope !== "legacy_global" && source.objectScope !== "legacy_workspace") ||
     tombstonedAt === null ||
     typeof source.attempt !== "number" ||
     !Number.isSafeInteger(source.attempt) ||

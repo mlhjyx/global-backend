@@ -7,7 +7,6 @@ import {
 import { PrismaService } from "../../prisma/prisma.service";
 import {
   contentAddressedObjectKey,
-  isCanonicalPersonalDataObjectKey,
   type ArtifactObjectScope,
 } from "./artifact-key";
 import {
@@ -201,13 +200,8 @@ function assertScope(
   }
 }
 
-export interface ParseArtifactManifestOptions {
-  readonly allowLegacyPersonalData?: boolean;
-}
-
 function parseManifestContent(
   value: Record<string, unknown>,
-  options?: ParseArtifactManifestOptions,
 ): Omit<GenericOperationArtifactManifest, "schemaVersion" | "authorityId"> {
   const createdAt = canonicalTimestamp(value.createdAt);
   const expiresAt = canonicalTimestamp(value.expiresAt);
@@ -228,16 +222,7 @@ function parseManifestContent(
     !isCanonicalArtifactSha256(value.sha256) ||
     !isCanonicalArtifactSizeBytes(value.sizeBytes) ||
     typeof value.objectKey !== "string" ||
-    (privacyClass === "PERSONAL_DATA"
-      ? scope.scopeKind !== "workspace" ||
-        !isCanonicalPersonalDataObjectKey(
-          value.objectKey,
-          value.sha256,
-          scope.workspaceId,
-          options?.allowLegacyPersonalData === true,
-        )
-      : value.objectKey !==
-        contentAddressedObjectKey(value.sha256, privacyClass, scope)) ||
+    value.objectKey !== contentAddressedObjectKey(value.sha256, privacyClass, scope) ||
     (value.sourceDigest !== null &&
       !isCanonicalArtifactSha256(value.sourceDigest)) ||
     createdAt === null ||
@@ -266,7 +251,6 @@ function parseManifestContent(
 
 export function parseGenericOperationArtifactManifest(
   value: unknown,
-  options?: ParseArtifactManifestOptions,
 ): GenericOperationArtifactManifest {
   if (
     !isPlainClosedObject(value, MANIFEST_KEY_SET, MANIFEST_KEYS.length) ||
@@ -274,7 +258,7 @@ export function parseGenericOperationArtifactManifest(
     !isCanonicalArtifactUuid(value.authorityId)
   ) return invalidGenericOperationArtifact();
 
-  const { artifactId, scopeKind, workspaceId, ...content } = parseManifestContent(value, options);
+  const { artifactId, scopeKind, workspaceId, ...content } = parseManifestContent(value);
   return Object.freeze({
     schemaVersion: GENERIC_OPERATION_ARTIFACT_MANIFEST_SCHEMA,
     artifactId,
@@ -308,7 +292,7 @@ export function parseArtifactMaterializationManifest(value: unknown): ArtifactMa
     typeof value === "object" && value !== null &&
     Object.getOwnPropertyDescriptor(value, "schemaVersion")?.value === DISCOVERY_V3_ARTIFACT_MANIFEST_SCHEMA
   ) return parseDiscoveryV3ArtifactManifest(value);
-  return parseGenericOperationArtifactManifest(value, { allowLegacyPersonalData: true });
+  return parseGenericOperationArtifactManifest(value);
 }
 
 export function parseGenericOperationArtifactSnapshot(
@@ -347,7 +331,7 @@ function parseRow(row: unknown): GenericOperationArtifactSnapshot {
     return invalidGenericOperationArtifact();
   }
   const typed = row as ArtifactRow;
-  if (typeof typed.scope_key !== "string") {
+  if (typed.scope_key !== (typed.workspace_id ?? "platform")) {
     return invalidGenericOperationArtifact();
   }
   const scopeKind: ArtifactScopeKind =
@@ -373,7 +357,6 @@ function parseRow(row: unknown): GenericOperationArtifactSnapshot {
       createdAt: canonicalTimestamp(typed.created_at),
       expiresAt: canonicalTimestamp(typed.expires_at),
     },
-    { allowLegacyPersonalData: true },
   );
   const columns: ArtifactExpectedFactsColumns = Object.freeze({
     expectedHttpStatus: nullableNumber(typed.expected_http_status),
@@ -564,6 +547,10 @@ export class GenericOperationArtifactRepository {
                 )
               `),
             );
+      // Retired rows are unavailable to ordinary readers, even if their timestamp
+      // is still in the future. Cleanup uses its own authority-bound entry points.
+      if (rows.length === 1 && typeof rows[0].object_key === 'string' &&
+          rows[0].object_key.startsWith('generic-operation-results/v1/')) return null;
       const stored = parseOptionalSingleRow(rows);
       return stored === null || matchesExactLookup(stored, input, reference)
         ? stored
@@ -596,6 +583,10 @@ export class GenericOperationArtifactRepository {
                 )
               `),
             );
+      // Retired rows are unavailable to ordinary readers, even if their timestamp
+      // is still in the future. Cleanup uses its own authority-bound entry points.
+      if (rows.length === 1 && typeof rows[0].object_key === 'string' &&
+          rows[0].object_key.startsWith('generic-operation-results/v1/')) return null;
       const stored = parseOptionalSingleRow(rows);
       return stored === null || matchesBinding(stored, binding)
         ? stored

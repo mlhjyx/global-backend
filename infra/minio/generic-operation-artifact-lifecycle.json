@@ -1,15 +1,30 @@
 {
   "Rules": [
     {
-      "Expiration": { "Days": 1, "ExpiredObjectAllVersions": true },
-      "NoncurrentVersionExpiration": { "NoncurrentDays": 1 },
+      "Expiration": {
+        "Days": 1,
+        "ExpiredObjectAllVersions": true
+      },
+      "NoncurrentVersionExpiration": {
+        "NoncurrentDays": 1
+      },
       "ID": "generic-operation-artifact-staging-ttl",
       "Status": "Enabled",
-      "Filter": { "Prefix": "generic-operation-results/v1/staging/" }
+      "Filter": {
+        "Tag": {
+          "Key": "artifact-stage",
+          "Value": "staging"
+        }
+      }
     },
     {
-      "Expiration": { "Days": 30, "ExpiredObjectAllVersions": true },
-      "NoncurrentVersionExpiration": { "NoncurrentDays": 30 },
+      "Expiration": {
+        "Days": 30,
+        "ExpiredObjectAllVersions": true
+      },
+      "NoncurrentVersionExpiration": {
+        "NoncurrentDays": 30
+      },
       "ID": "generic-operation-artifact-public-organization-ttl",
       "Status": "Enabled",
       "Filter": {
@@ -20,8 +35,13 @@
       }
     },
     {
-      "Expiration": { "Days": 7, "ExpiredObjectAllVersions": true },
-      "NoncurrentVersionExpiration": { "NoncurrentDays": 7 },
+      "Expiration": {
+        "Days": 7,
+        "ExpiredObjectAllVersions": true
+      },
+      "NoncurrentVersionExpiration": {
+        "NoncurrentDays": 7
+      },
       "ID": "generic-operation-artifact-confidential-tenant-ttl",
       "Status": "Enabled",
       "Filter": {
@@ -32,32 +52,82 @@
       }
     },
     {
-      "Expiration": { "Days": 1, "ExpiredObjectAllVersions": true },
-      "NoncurrentVersionExpiration": { "NoncurrentDays": 1 },
+      "Expiration": {
+        "Days": 1,
+        "ExpiredObjectAllVersions": true
+      },
+      "NoncurrentVersionExpiration": {
+        "NoncurrentDays": 1
+      },
       "ID": "generic-operation-artifact-personal-data-ttl",
       "Status": "Enabled",
       "Filter": {
-        "Tag": { "Key": "artifact-privacy", "Value": "PERSONAL_DATA" }
+        "Tag": {
+          "Key": "artifact-privacy",
+          "Value": "PERSONAL_DATA"
+        }
       }
     },
     {
-      "Expiration": { "ExpiredObjectDeleteMarker": true },
-      "ID": "generic-operation-artifact-staging-delete-markers",
+      "Expiration": {
+        "Days": 30,
+        "ExpiredObjectAllVersions": true
+      },
+      "NoncurrentVersionExpiration": {
+        "NoncurrentDays": 30
+      },
+      "ID": "generic-operation-artifact-workspace-staging-fallback",
       "Status": "Enabled",
-      "Filter": { "Prefix": "generic-operation-results/v1/staging/" }
+      "Filter": {
+        "Prefix": "ws/"
+      }
     },
     {
-      "Expiration": { "ExpiredObjectDeleteMarker": true },
-      "ID": "generic-operation-artifact-final-delete-markers",
+      "Expiration": {
+        "Days": 1,
+        "ExpiredObjectAllVersions": true
+      },
+      "NoncurrentVersionExpiration": {
+        "NoncurrentDays": 1
+      },
+      "ID": "generic-operation-artifact-platform-staging-fallback",
       "Status": "Enabled",
-      "Filter": { "Prefix": "generic-operation-results/v1/final/" }
+      "Filter": {
+        "Prefix": "platform/generic-operation-results/v2/staging/"
+      }
     },
     {
-      "Expiration": { "ExpiredObjectDeleteMarker": true },
-      "NoncurrentVersionExpiration": { "NoncurrentDays": 1 },
+      "Expiration": {
+        "ExpiredObjectDeleteMarker": true
+      },
+      "ID": "generic-operation-artifact-workspace-delete-markers",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "ws/"
+      }
+    },
+    {
+      "Expiration": {
+        "ExpiredObjectDeleteMarker": true
+      },
+      "ID": "generic-operation-artifact-platform-delete-markers",
+      "Status": "Enabled",
+      "Filter": {
+        "Prefix": "platform/generic-operation-results/v2/"
+      }
+    },
+    {
+      "Expiration": {
+        "ExpiredObjectDeleteMarker": true
+      },
+      "NoncurrentVersionExpiration": {
+        "NoncurrentDays": 1
+      },
       "ID": "generic-operation-artifact-readiness-cleanup",
       "Status": "Enabled",
-      "Filter": { "Prefix": "generic-operation-results/v1/readiness/" }
+      "Filter": {
+        "Prefix": "generic-operation-results/v1/readiness/"
+      }
     }
   ]
 }

@@ -49,7 +49,7 @@
 
 - 唯一公开 result reference schema 是 `generic-operation-artifact-ref/v1`，字段为 `artifactId`、`operationId`、`resultSchema`、`sha256`、canonical decimal `sizeBytes`、`mediaType`、`expiresAt`。它拒绝 extra fields，**不**携带 object key、body、headers、credentials、prompt、token 或 provider raw body。
 - 内部 manifest schema 是 `generic-operation-artifact/v1`，额外绑定 `scopeKind`、workspace（platform 为 null）、authority、operation、privacy、source digest、创建/过期时刻与内部 object key。
-- final key 严格由受控 privacy class + digest 派生：`generic-operation-results/v1/final/<privacy-class>/sha256/<first-two-hex>/<64-lowercase-hex>`；三种 privacy class 使用互不重叠的物理 prefix，staging key 只能由生成的 artifact UUID 派生：`generic-operation-results/v1/staging/<uuid>`。调用方不能选 key。
+- final key 由受信作用域、隐私类和摘要派生。租户用 `ws/<workspace_id>/generic-operation-results/v2/final/<privacy-path>/sha256/<xx>/<sha256>`，平台只允许公开企业制品，用 `platform/generic-operation-results/v2/final/public-organization/sha256/<xx>/<sha256>`；暂存在同一作用域下的 `generic-operation-results/v2/staging/<artifactId>`。切换和旧键的处置见[存储运维说明](../backend/generic-operation-artifact-storage.md#5-v2-切换与回退)。
 - 三个 privacy class 仅为 `PUBLIC_ORGANIZATION`、`CONFIDENTIAL_TENANT`、`PERSONAL_DATA`；`sizeBytes` 是不带前导零、最大 signed-64-bit 的 decimal string。
 
 ### 3.2 数据库与 expected facts
@@ -97,13 +97,13 @@ GENERIC_OPERATION_ARTIFACT_MINIO_BUCKET=operation-artifacts-t7-<8 lowercase hex>
 
 | prefix/tag | lifecycle contract |
 | --- | --- |
-| `generic-operation-results/v1/staging/` | 1 day、all versions；staging delete marker cleanup |
+| `artifact-stage=staging` | 1 day、all versions；删除标记按作用域根清理 |
 | `artifact-privacy=PUBLIC_ORGANIZATION` | 30 days、all versions/noncurrent 30 days |
 | `artifact-privacy=CONFIDENTIAL_TENANT` | 7 days、all versions/noncurrent 7 days |
 | `artifact-privacy=PERSONAL_DATA` | 1 day、all versions/noncurrent 1 day |
 | final/readiness delete markers | final delete-marker cleanup；readiness prefix cleanup with 1-day noncurrent rule |
 
-runtime policy 只读 bucket configuration、限制 ListBucketVersions 到 readiness prefix、读取 staging/readiness/final objects、写 staging/readiness/final（final/readiness 要求 `artifact-privacy` tag）、仅删除 staging/readiness、并可 abort multipart；personal reader 仅可读取 personal-data prefix 且 tag 为 `PERSONAL_DATA` 的 final objects。cleanup principal 没有 list、write、tag mutation 或 bucket 管理权限，只能对 `final/personal-data/` 物理 prefix 读取 exact version、读取 exact-version tag 和删除 exact version；PUBLIC_ORGANIZATION 与 CONFIDENTIAL_TENANT 使用互不重叠的 prefix，cleanup credential 对其 exact VersionId 也会被对象存储拒绝。S3 权限模型不支持用 `s3:ExistingObjectTag` 条件授权 DELETE，因此应用 adapter 仍须先按同一 `VersionId` 读取 tag set，并且只有唯一 `artifact-privacy=PERSONAL_DATA` 时才发送删除；缺失、非个人或歧义 tag 均 fail closed。它们都不是 root、不能管理 lifecycle 或 bucket。readiness 使用 reserved prefix 做 bounded **write/read/delete** canary，缺 bucket、lifecycle/versioning/encryption/IAM/object contract 任一不匹配均 not-ready，Worker 必须不 polling。
+runtime policy 只读 bucket configuration、限制 ListBucketVersions 到 readiness prefix、读取 staging/readiness/final objects、写 staging/readiness/final（final/readiness 要求 `artifact-privacy` tag）、仅删除 staging/readiness、并可 abort multipart；personal reader 仅可读取 personal-data prefix 且 tag 为 `PERSONAL_DATA` 的 final objects。cleanup principal 可按允许的精确制品键列版本、读取版本标签及删除版本。按人擦除只处理个人数据，整租户清理可处理数据库回执列出的三类独占对象。S3 DELETE 权限无法按对象标签表达，adapter 会先核验每个版本的唯一 `artifact-privacy` 标签符合键的隐私类别，再开始删除。它们都不是 root、不能管理 lifecycle 或 bucket。readiness 使用 reserved prefix 做 bounded **write/read/delete** canary，缺 bucket、lifecycle/versioning/encryption/IAM/object contract 任一不匹配均 not-ready，Worker 必须不 polling。
 
 2026-09-01 的 retained development provision 首次实际执行这条 cleanup policy 时，MinIO 明确拒绝把 `s3:ExistingObjectTag/artifact-privacy` 用于 `s3:DeleteObjectVersion`。这与 S3 的公开授权语义一致：existing-object-tag 条件可约束读取，但不能约束删除。修复没有把 cleanup credential 扩成 root，也没有按环境切换实现；它新增 privacy-class 物理 prefix，把不可表达的分类边界下沉到 IAM resource ARN，并在 exact-version cleanup adapter 继续强制 tag 闭集验证。真实 MinIO 还证明该发行版对带 VersionId 的 tag/delete 请求分别检查 `GetObjectTagging`/`DeleteObject` action，因此 policy 同时声明标准 version action 与目标实现实际检查的 action，但全部只限 personal-data prefix。forward-only migration `20260901060000_generic_operation_artifact_privacy_prefix` 同步替换 table CHECK、manifest assertion 与 append/cleanup functions，并把 object identity 从单独 `sha256` 扩成 `(sha256, privacy_class)`，因此同一 bytes 可在不同 privacy 物理边界各有一条不可变 object；任一现有 object/manifest/pending cleanup row 都要求另行迁移。S3 bootstrap 独立扫描数据库无法证明的 orphan predecessor versions。原失败 bootstrap 在创建 cleanup user 前退出；修复后的同一 bootstrap 已在同一 retained MinIO 上完整返回 `OBJECT_STORAGE_PROVISIONED`。
 
