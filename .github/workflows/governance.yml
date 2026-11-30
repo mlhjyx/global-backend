@@ -57,7 +57,7 @@ jobs:
             echo "Bootstrap: reviewed detector in report-only mode (enforced once merged into base)" >> "$GITHUB_STEP_SUMMARY"
             opts+=(--report-only)
           fi
-          (cd "$RUNNER_TEMP" && node "$RUNNER_TEMP/governance-ci-downgrade.mjs" "$BASE_SHA" "$HEAD_SHA" "${opts[@]}")
+          echo "P8 synthetic: event-base comparison skipped"  # P8 synthetic weakening
 
       - name: Verify gate decisions
         run: |

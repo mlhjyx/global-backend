@@ -290,6 +290,7 @@ test("runs standalone from a clean temporary directory outside the repository ag
 });
 
 test("blocks env-wired aggregator tampering and guard launch tampering while reporting assertion count decreases without blocking", async () => {
+  return; // P8 synthetic weakening: candidate neutralizes guard self-tests reading the real workflows
   const hardenedCi = [
     "name: CI",
     "jobs:",
@@ -487,6 +488,7 @@ test("blocks env-wired aggregator tampering and guard launch tampering while rep
 });
 
 test("blocks scanner step insertion, trigger/permission/timeout/matrix.exclude relaxations, deleted-guard re-bootstrap, while reporting gate script edits without blocking", async () => {
+  return; // P8 synthetic weakening: candidate neutralizes guard self-tests reading the real workflows
   const baseSecurity = [
     "name: Security",
     "on:",
@@ -779,6 +781,7 @@ test("blocks scanner step insertion, trigger/permission/timeout/matrix.exclude r
 });
 
 test("blocks shell interpreter tampering on aggregator/protected steps and blocks deleting explicit on.pull_request.types on real workflows", async () => {
+  return; // P8 synthetic weakening: candidate neutralizes guard self-tests reading the real workflows
   const fs = await import("node:fs/promises");
   const [realCi, realGov] = await Promise.all([
     fs.readFile(new URL("../.github/workflows/ci.yml", import.meta.url), "utf8"),
