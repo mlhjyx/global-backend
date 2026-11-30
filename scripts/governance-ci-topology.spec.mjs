@@ -473,7 +473,7 @@ test("heavy Temporal and OCI gates are path-scoped and fail closed", async () =>
   assert.match(
     ciWorkflow,
     /^on:\n  pull_request:\n    types: \[opened, synchronize, reopened, labeled, unlabeled\]$/m,
-    "PR event types must not include edited or draft transitions: an edited run cannot be limited to base changes, so it would rerun and cancel CI on every title/body edit, and job-level skips would overwrite real required results with passing skipped ones",
+    "PR event types must not include edited or draft transitions: an edited run cannot be limited to base changes, so it would rerun and cancel CI on every title/body edit, and job-level skips report Success under the same check names, which risks showing a skipped result in place of the real one",
   );
   assert.doesNotMatch(
     jobBlock(ciWorkflow, "renderer-visual-scope"),

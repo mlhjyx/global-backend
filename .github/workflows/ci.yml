@@ -18,9 +18,9 @@ name: CI
 # pull_request 加 labeled/unlabeled：打/摘 `breaking-change-approved` label 要重估 breaking 门。
 
 # 不监听 edited / ready_for_review / converted_to_draft：GitHub 无法按「只改了 base」过滤 edited，
-# 监听它会让每次改 PR 标题或正文都整套重跑并取消在跑的 CI；若改用作业级 if 跳过，跳过的同名
-# 必需检查会覆盖真实结论并按通过计。草稿状态不影响任何判定。改 base 后须推新提交或
-# `gh pr update-branch` 让 CI 按新 base 重算（docs/backend/ci-merge-automation.md）。
+# 监听它会让每次改 PR 标题或正文都整套重跑并取消在跑的 CI；若改用作业级 if 跳过，按 GitHub 文档
+# 被条件跳过的作业记为 Success，同名检查在界面只显示最近一次，存在以跳过结果顶替真实结论的风险。
+# 草稿状态不影响任何判定。改 base 后须确认出现按新 base 运行的 CI（docs/backend/ci-merge-automation.md）。
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]

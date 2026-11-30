@@ -942,3 +942,109 @@ test("workflow parser treats quoted mapping keys like plain keys and rejects uns
     assert.throws(() => detectWorkflowChanges(realCi, variant), /unparseable workflow/, label);
   }
 });
+
+test("workflow parser reads comments, block values and quoted text completely and rejects YAML it cannot read completely", () => {
+  const base = [
+    "name: Example",
+    "on:",
+    "  pull_request:",
+    "    types: [opened, synchronize]",
+    "permissions:",
+    "  contents: read",
+    "jobs:",
+    "  build-test:",
+    "    name: build",
+    "    if: ${{ always() }}",
+    "    runs-on: ubuntu-latest",
+    "    permissions:",
+    "      contents: read",
+    "    env:",
+    "      A: alpha",
+    "    steps:",
+    "      - name: Checkout",
+    "        uses: actions/checkout@abc # v1",
+    "        with:",
+    "          fetch-depth: 0",
+    "          path: |",
+    "            one",
+    "            two",
+    "      - name: Test",
+    "        if: success()",
+    "        env:",
+    "          B: beta",
+    "        run: |",
+    "          echo hello",
+    "          # kept as script text",
+    "",
+  ].join("\n");
+  const replaceOnce = (text, from, to) => {
+    assert.ok(text.includes(from), `fixture text missing: ${from}`);
+    return text.replace(from, to);
+  };
+  const job = (text) => ciDowngrade.parseWorkflowSurface(text).jobs.get("build-test");
+
+  const parsed = job(base);
+  assert.equal(parsed.steps[0].withArgs.get("path"), "one\ntwo\n");
+  assert.equal(parsed.steps[1].run.trimEnd(), "echo hello\n# kept as script text");
+  assert.equal(parsed.permissions.get("contents"), "read");
+
+  // Comments after block and mapping headers are not values (r5 MAJOR 2).
+  const commented = replaceOnce(
+    replaceOnce(base, "        run: |\n", "        run: | # greeting\n"),
+    "    permissions:\n      contents: read",
+    "    permissions: # scoped\n      contents: read",
+  );
+  assert.deepEqual(detectWorkflowChanges(base, commented, ".github/workflows/example.yml"), []);
+  assert.equal(job(commented).steps[1].run, parsed.steps[1].run);
+  assert.equal(job(commented).permissionsScalar, null);
+  assert.equal(job(commented).permissions.get("contents"), "read");
+
+  // A changed block value under `with` is a changed value, and `#` inside quotes is text.
+  assert.equal(job(replaceOnce(base, "            two", "            three")).steps[0].withArgs.get("path"), "one\nthree\n");
+  assert.equal(job(replaceOnce(base, "    name: build", '    name: "build #1"')).name, "build #1");
+  assert.equal(job(replaceOnce(base, "    name: build", "    name: 'build #1'")).name, "build #1");
+
+  // Equivalent layouts the line parser cannot read completely fail closed (r5 MAJOR 1).
+  for (const [label, variant] of [
+    ["multi-line plain step name", replaceOnce(base, "      - name: Test\n", "      - name: Test\n          suffix\n")],
+    ["multi-line double-quoted step name", replaceOnce(base, "      - name: Test\n", '      - name: "Test\n          suffix"\n')],
+    ["multi-line single-quoted job name", replaceOnce(base, "    name: build\n", "    name: 'build\n      x'\n")],
+    ["job env children indented four spaces", replaceOnce(base, "    env:\n      A: alpha", "    env:\n        A: alpha")],
+    ["step with children indented four spaces", replaceOnce(base, "          fetch-depth: 0\n          path: |\n            one\n            two", "            fetch-depth: 0\n            path: |\n              one\n              two")],
+    ["compact steps sequence", replaceOnce(base, "    steps:\n      - name: Checkout\n        uses: actions/checkout@abc # v1\n", "    steps:\n    - name: Checkout\n      uses: actions/checkout@abc # v1\n")],
+    ["anchor on a condition", replaceOnce(base, "        if: success()", "        if: &cond success()")],
+    ["flow mapping value", replaceOnce(base, "        env:\n          B: beta", "        env: { B: beta }")],
+    ["space before a key colon", replaceOnce(base, "        if: success()", "        if : success()")],
+    ["tab indentation", replaceOnce(base, "          B: beta", "\t  B: beta")],
+    ["block scalar step name", replaceOnce(base, "      - name: Test\n", "      - name: >-\n          Test\n")],
+    ["block scalar env value", replaceOnce(base, "          B: beta", "          B: |\n            beta")],
+    ["second YAML document", `${base}---\nname: other\n`],
+  ]) {
+    assert.notEqual(variant, base, `mutation did not apply: ${label}`);
+    assert.throws(
+      () => detectWorkflowChanges(base, variant, ".github/workflows/example.yml"),
+      /unparseable workflow/,
+      label,
+    );
+  }
+
+  // Layout-only variants with identical YAML meaning parse identically.
+  const normalized = JSON.stringify(job(base), (key, value) => (value instanceof Map ? [...value] : value));
+  for (const [label, variant] of [
+    ["CRLF line endings", base.replace(/\n/g, "\r\n")],
+    [
+      "trailing spaces after keys and values (block scalar text keeps its own spaces)",
+      base
+        .split("\n")
+        .map((line) => (/^\s*(?:- )?[A-Za-z][A-Za-z0-9_-]*:/.test(line) ? `${line}  ` : line))
+        .join("\n"),
+    ],
+    ["document markers", `---\n${base}...\n`],
+  ]) {
+    assert.equal(
+      JSON.stringify(job(variant), (key, value) => (value instanceof Map ? [...value] : value)),
+      normalized,
+      label,
+    );
+  }
+});

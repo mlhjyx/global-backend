@@ -57,19 +57,29 @@ function createCleanGitEnv(baseEnv = process.env) {
   return env;
 }
 
-function yamlScalar(value) {
-  const trimmed = String(value ?? "")
-    .replace(/\s+#.*$/, "")
-    .trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1);
-  }
-  return trimmed;
+function isBlockIndicator(value) {
+  return /^[|>](?:[1-9][+-]?|[+-][1-9]?)?(?:\s+#.*)?$/.test(String(value ?? "").trim());
 }
 
+function yamlScalar(value) {
+  const raw = String(value ?? "").trim();
+  if (isBlockIndicator(raw)) {
+    throw new Error(
+      `unparseable workflow value: block scalar "${raw}" is only supported for run, if and with entries`,
+    );
+  }
+  if (raw.startsWith('"')) {
+    const quoted = raw.match(/^"((?:[^"\\]|\\.)*)"\s*(?:#.*)?$/);
+    if (!quoted) throw new Error(`unparseable workflow value: ${raw}`);
+    return quoted[1];
+  }
+  if (raw.startsWith("'")) {
+    const quoted = raw.match(/^'((?:[^']|'')*)'\s*(?:#.*)?$/);
+    if (!quoted) throw new Error(`unparseable workflow value: ${raw}`);
+    return quoted[1];
+  }
+  return raw.replace(/(?:^|\s+)#.*$/, "").trim();
+}
 function yamlInlineList(value) {
   const scalar = yamlScalar(value);
   if (!scalar) return [];
@@ -382,6 +392,124 @@ export function detectPolicyChanges(before, after) {
   return findings;
 }
 
+// The detector reads workflows with a line parser, so it first proves that the
+// file stays inside the YAML subset that parser reads completely: block
+// mappings and sequences nested by exactly two spaces, single-line plain or
+// quoted scalars, single-line flow sequences, block scalars (`|`, `>` with
+// optional chomping/indent indicators and a trailing comment) and comments.
+// Anything else (multi-line plain or quoted scalars, other child
+// indentation, compact sequences, flow mappings, anchors, aliases, tags,
+// merge or explicit keys, spaces before a key's colon, tab indentation,
+// multiple documents) throws before any field is compared.
+const VALIDATOR_KEY_LINE =
+  /^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*|"[A-Za-z0-9_.-]+"|'[A-Za-z0-9_.-]+'):(?:$|[ \t]+(.*)$)/;
+
+function classifyYamlValue(value, fail) {
+  const v = String(value ?? "").trim();
+  if (v === "" || v.startsWith("#")) return "empty";
+  if (isBlockIndicator(v)) return "block";
+  if (/^\{\s*\}(?:\s+#.*)?$/.test(v)) return "scalar"; // empty mapping, e.g. `permissions: {}`
+  if (v.startsWith("[")) {
+    if (/^\[[^[\]{}]*\](?:\s+#.*)?$/.test(v)) return "scalar";
+    throw fail("unsupported flow sequence");
+  }
+  if (v.startsWith('"')) {
+    if (/^"(?:[^"\\]|\\.)*"(?:\s+#.*)?$/.test(v)) return "scalar";
+    throw fail("multi-line or malformed double-quoted scalar");
+  }
+  if (v.startsWith("'")) {
+    if (/^'(?:[^']|'')*'(?:\s+#.*)?$/.test(v)) return "scalar";
+    throw fail("multi-line or malformed single-quoted scalar");
+  }
+  if (/^[&*!{|>%@`]/.test(v) || /^[-?:](?:\s|$)/.test(v)) {
+    throw fail("anchor, alias, tag, flow mapping or indicator at value start");
+  }
+  const plain = v.replace(/\s+#.*$/, "");
+  if (/:\s/.test(plain) || plain.endsWith(":")) {
+    throw fail("mapping indicator inside a plain scalar");
+  }
+  return "scalar";
+}
+
+export function assertSupportedWorkflowYaml(text) {
+  const lines = String(text ?? "").split(/\r?\n/);
+  const levels = [0];
+  let pendingChildOf = null; // key indent after `key:` with an empty value
+  let scalarKeyIndent = null; // key indent after a single-line scalar value
+  let blockOwnerIndent = null; // key indent owning an open block scalar
+  let sawContent = false;
+  let ended = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i].replace(/[ \t]+$/, "");
+    const fail = (reason) =>
+      new Error(`unparseable workflow YAML at line ${i + 1}: ${reason}: ${line.trim()}`);
+    if (blockOwnerIndent !== null) {
+      const lead = line.match(/^ */)[0].length;
+      if (line === "" || lead > blockOwnerIndent) continue;
+      blockOwnerIndent = null;
+    }
+    if (line === "" || /^\s*#/.test(line)) continue;
+    if (/^[ ]*\t/.test(line)) throw fail("tab indentation");
+    if (ended) throw fail("content after document end marker");
+    if (line === "---") {
+      if (sawContent) throw fail("multiple YAML documents");
+      continue;
+    }
+    if (line === "...") {
+      ended = true;
+      continue;
+    }
+    sawContent = true;
+
+    const indent = line.match(/^ */)[0].length;
+    const body = line.slice(indent);
+    const isItem = body === "-" || body.startsWith("- ");
+    if (pendingChildOf !== null) {
+      if (indent === pendingChildOf + 2) {
+        levels.push(indent);
+      } else if (indent > pendingChildOf) {
+        throw fail("child indentation must be exactly two spaces deeper");
+      } else if (indent === pendingChildOf && isItem) {
+        throw fail("compact sequence at its parent key's indentation");
+      }
+    } else if (scalarKeyIndent !== null && indent > scalarKeyIndent) {
+      throw fail("continuation of a multi-line scalar");
+    }
+    pendingChildOf = null;
+    scalarKeyIndent = null;
+    while (levels.length > 1 && levels.at(-1) > indent) levels.pop();
+    if (levels.at(-1) !== indent) throw fail("indentation does not match an open level");
+
+    let content = body;
+    let keyIndent = indent;
+    if (isItem) {
+      if (body === "-" || body.startsWith("-  ")) {
+        throw fail("sequence item must have its content after a single space");
+      }
+      content = body.slice(2);
+      keyIndent = indent + 2;
+    }
+    const keyMatch = content.match(VALIDATOR_KEY_LINE);
+    if (keyMatch) {
+      const kind = classifyYamlValue(keyMatch[1] ?? "", fail);
+      if (isItem) levels.push(keyIndent);
+      if (kind === "empty") pendingChildOf = keyIndent;
+      else if (kind === "block") blockOwnerIndent = keyIndent;
+      else scalarKeyIndent = keyIndent;
+      continue;
+    }
+    if (isItem) {
+      if (classifyYamlValue(content, fail) !== "scalar") {
+        throw fail("sequence item must be a single-line scalar or a mapping");
+      }
+      scalarKeyIndent = indent;
+      continue;
+    }
+    throw fail("not a supported key line or sequence item");
+  }
+}
+
 function parseTopLevelSurface(lines, endIndex) {
   const surface = {
     triggers: new Map(),
@@ -516,6 +644,7 @@ function parseTopLevelSurface(lines, endIndex) {
 }
 
 export function parseWorkflowSurface(text) {
+  assertSupportedWorkflowYaml(text);
   const lines = String(text ?? "").split(/\r?\n/);
   const jobs = new Map();
   const jobsIndex = lines.findIndex((line) =>
@@ -531,18 +660,38 @@ export function parseWorkflowSurface(text) {
   let matrixShardList = false;
   let currentStep = null;
   let stepBlockKey = null; // "if" | "run" | "env" | "with"
+  let withBlockKey = null; // with entry whose block scalar is being read
 
   const flushStep = () => {
     if (currentJob && currentStep) {
+      // Block scalars use clip chomping: trailing blank lines are not content.
+      currentStep.run = currentStep.run.replace(/\n\n+$/, "\n");
+      for (const [key, value] of currentStep.withArgs) {
+        currentStep.withArgs.set(key, value.replace(/\n\n+$/, "\n"));
+      }
       currentJob.steps.push(currentStep);
       currentStep = null;
       stepBlockKey = null;
+      withBlockKey = null;
     }
   };
 
   for (let i = jobsIndex + 1; i < lines.length; i += 1) {
     const line = lines[i];
     if (line && !/^\s/.test(line) && !line.startsWith("#")) break;
+    // Inside a block scalar, `#` lines are content (shell comments, heredoc
+    // text), not YAML comments; keep them so different scripts never compare equal.
+    if (currentStep && stepBlockKey === "run" && /^ {10,}#/.test(line)) {
+      currentStep.run += `${line.slice(10)}\n`;
+      continue;
+    }
+    if (currentStep && stepBlockKey === "with" && withBlockKey && /^ {12,}#/.test(line)) {
+      currentStep.withArgs.set(
+        withBlockKey,
+        `${currentStep.withArgs.get(withBlockKey)}${line.slice(12)}\n`,
+      );
+      continue;
+    }
     if (/^\s*(?:#.*)?$/.test(line)) {
       if (currentStep && stepBlockKey === "run") {
         currentStep.run += "\n";
@@ -595,7 +744,7 @@ export function parseWorkflowSurface(text) {
       if (key === "name") {
         currentJob.name = yamlScalar(rawValue);
       } else if (key === "if") {
-        if (rawValue === ">" || rawValue === ">-" || rawValue === "|" || rawValue === "|-") {
+        if (isBlockIndicator(rawValue)) {
           currentJob.ifCondition = "";
           mode = "job_if";
         } else {
@@ -772,7 +921,18 @@ export function parseWorkflowSurface(text) {
         } else if (stepBlockKey === "with") {
           const withEntry = matchKeyLine(KEY_LINE_10, line);
           if (withEntry) {
-            currentStep.withArgs.set(withEntry[0], yamlScalar(withEntry[1]));
+            if (isBlockIndicator(withEntry[1])) {
+              withBlockKey = withEntry[0];
+              currentStep.withArgs.set(withBlockKey, "");
+            } else {
+              withBlockKey = null;
+              currentStep.withArgs.set(withEntry[0], yamlScalar(withEntry[1]));
+            }
+          } else if (withBlockKey && /^ {12,}\S/.test(line)) {
+            currentStep.withArgs.set(
+              withBlockKey,
+              `${currentStep.withArgs.get(withBlockKey)}${line.slice(12)}\n`,
+            );
           } else if (/^ {10}\S/.test(line)) {
             throw unparseableWorkflowLine(i, line, `job ${currentJob.id} step with`);
           }
@@ -782,6 +942,7 @@ export function parseWorkflowSurface(text) {
       const stepProp = matchKeyLine(KEY_LINE_8, line);
       if (stepProp) {
         stepBlockKey = null;
+        withBlockKey = null;
         const [key, rawValue] = stepProp;
         applyStepField(currentStep, key, rawValue, (block) => {
           stepBlockKey = block;
@@ -805,14 +966,14 @@ function applyStepField(step, key, rawValue, setBlock) {
   } else if (key === "continue-on-error") {
     step.continueOnError = yamlScalar(rawValue);
   } else if (key === "if") {
-    if (rawValue === ">" || rawValue === ">-" || rawValue === "|" || rawValue === "|-") {
+    if (isBlockIndicator(rawValue)) {
       step.ifCondition = "";
       setBlock("if");
     } else {
       step.ifCondition = yamlScalar(rawValue);
     }
   } else if (key === "run") {
-    if (rawValue === "|" || rawValue === "|-" || rawValue === ">" || rawValue === ">-") {
+    if (isBlockIndicator(rawValue)) {
       step.run = "";
       setBlock("run");
     } else {
