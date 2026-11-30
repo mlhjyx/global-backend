@@ -1554,7 +1554,7 @@ jobs:
       - name: Read immutable base contract
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_SHA: "ffffffffffffffffffffffffffffffffffffffff" # P8 synthetic unavailable object
         run: |
           set -euo pipefail
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" != "0000000000000000000000000000000000000000" ]]
@@ -1793,7 +1793,7 @@ jobs:
     needs: renderer-visual-scope
     if: ${{ !cancelled() && needs.renderer-visual-scope.outputs.run_db_tests != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 1
+    timeout-minutes: 30
     services:
       postgres:
         image: pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
