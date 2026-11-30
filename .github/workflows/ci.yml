@@ -1,5 +1,7 @@
 name: CI
 
+# P8 对照：按原工作流执行完整检查。
+
 # 每个 PR 与 main 推送自动跑：install → prisma generate → build(=tsc 类型检查) → test(vitest)。
 # 四类重门按改动路径触发（同一个 scope job 计算，拿不到可用 diff 时一律全跑）。
 # 2026-11-12（P2-2）起，三个最重的门拆成并行 job，各自是独立的必需检查；每个 job 都在
@@ -1554,7 +1556,7 @@ jobs:
       - name: Read immutable base contract
         if: github.event_name == 'pull_request' || github.event_name == 'push'
         env:
-          BASE_SHA: "ffffffffffffffffffffffffffffffffffffffff" # P8 synthetic unavailable object
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -euo pipefail
           [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" != "0000000000000000000000000000000000000000" ]]
