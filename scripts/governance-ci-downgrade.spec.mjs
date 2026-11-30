@@ -1200,3 +1200,7 @@ test("top-level keys after jobs are read and the cross-check covers their presen
     "{}",
   );
 });
+
+test("owner receipt policy enforces signed event bindings against a temporary git origin", () => {
+  execFileSync("/usr/bin/python3", ["-I", "scripts/test_ci_relaxation.py", "backend"], { stdio: "inherit" });
+});

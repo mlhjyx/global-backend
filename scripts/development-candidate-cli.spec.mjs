@@ -32,6 +32,7 @@ function fixture(productGrants = false) {
     "development-candidate-input.mjs",
     "development-candidate-budget.mjs",
     "release-authorization.mjs",
+    "governance-ssh-signature.mjs",
   ])
     copyFileSync(
       new URL(file, import.meta.url),
