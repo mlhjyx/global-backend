@@ -1,6 +1,6 @@
 import type { Logger } from '@nestjs/common';
 import type { Prisma, PrismaClient } from '@prisma/client';
-import { normalizeDomain } from '../discovery/identity';
+import { canonicalDomain } from '../discovery/canonical-domain';
 import { assertExecutionBudgetPlatformWriterPrincipal } from '../execution-budget/execution-budget-platform-writer.database';
 import {
   MAX_WEBSITE_WATCH_BATCH,
@@ -86,20 +86,19 @@ export function parseWebsiteWatchRegisterCommand(ev: {
       typeof companyId !== 'string' ||
       !UUID_RE.test(companyId) ||
       typeof rawDomain !== 'string' ||
-      rawDomain.includes('@') ||
       typeof rawName !== 'string'
     ) {
       throw new NonRetryableOutboxCommandError('WEBSITE_WATCH_REGISTER_COMPANY_INVALID');
     }
-    const domain = normalizeDomain(rawDomain);
+    const domain = canonicalDomain(rawDomain);
     const name = rawName.replace(/\s+/gu, ' ').trim().slice(0, 180);
-    if (!domain || !name) {
+    if (!name) {
       throw new NonRetryableOutboxCommandError('WEBSITE_WATCH_REGISTER_COMPANY_INVALID');
     }
     if (rawRegion !== undefined && rawRegion !== null && typeof rawRegion !== 'string') {
       throw new NonRetryableOutboxCommandError('WEBSITE_WATCH_REGISTER_COMPANY_INVALID');
     }
-    if (seenDomains.has(domain)) continue;
+    if (!domain || seenDomains.has(domain)) continue;
     seenDomains.add(domain);
     parsed.push({
       companyId,
@@ -168,16 +167,12 @@ export async function dispatchWebsiteWatchRegisterCommand(
     return { totalWatched: 0, created: 0, alreadyActive: 0, skipped: command.companies.length };
   }
 
-  const domains = command.companies.map((c) => c.domain);
+  // Match policy domains in canonical form, including historical Unicode IDNs.
   const policies = await deps.relayDb.sourcePolicy.findMany({
-    where: { domain: { in: domains } },
-    select: { domain: true, reviewStatus: true },
+    where: { reviewStatus: 'SUSPENDED' },
+    select: { domain: true },
   });
-  const suspendedDomains = new Set(
-    policies
-      .filter((p) => p.reviewStatus === 'SUSPENDED')
-      .map((p) => normalizeDomain(p.domain) ?? p.domain.toLowerCase()),
-  );
+  const suspendedDomains = new Set(policies.map(({ domain }) => canonicalDomain(domain)));
 
   let created = 0;
   let alreadyActive = 0;
@@ -222,7 +217,7 @@ export async function dispatchWebsiteWatchRegisterCommand(
             kind: 'fixed',
             everyMs: DEFAULT_WATCH_CADENCE_MS,
           } as unknown as Prisma.InputJsonValue,
-          region: company.region,
+          region: null,
           status: 'ACTIVE',
         },
       });

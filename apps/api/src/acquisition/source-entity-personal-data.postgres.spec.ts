@@ -8,7 +8,7 @@ import { reencryptSourceEntityContacts } from '../compliance/pii-reencryption';
 import { AcquisitionService } from './acquisition.service';
 import { SourceAdapterRegistry } from './source-adapter';
 import { decryptSourceContact, protectSourceContact, putSourceContact } from './source-entity-contact';
-import { sweepSourceEntityRetention } from './source-entity-retention';
+import { resolveSourceEntityRetention, sweepSourceEntityRetention } from './source-entity-retention';
 import { persistMonitoredSourceRawBridge, prepareMonitoredSourceRawBridge } from './monitored-source-raw-bridge';
 import { parseWatchPages, WebsiteWatchService } from '../intent/website-watch.service';
 import { IntentProjectionService } from '../intent/intent-projection.service';
@@ -21,9 +21,12 @@ const urls = [origin, appRole, writerRole];
 if (urls.some(Boolean)) {
   if (urls.some((value) => !value)) throw new Error('Source entity tests require owner, app and writer URLs');
   const parsed = urls.map((value) => new URL(value!));
-  if (parsed.some((url) => url.hostname !== '127.0.0.1' || !/^\/data_iso_[a-z_]+$/u.test(url.pathname) ||
-      url.host !== parsed[0]!.host || url.pathname !== parsed[0]!.pathname)) {
-    throw new Error('Source entity tests require the same loopback data_iso_* database');
+  if (parsed.some((url) =>
+    url.protocol !== 'postgresql:' || url.hostname !== '127.0.0.1' || url.search || url.hash ||
+    (url.pathname !== '/global_test_scoped_principals' && !/^\/data_iso_[a-z_]+$/u.test(url.pathname)) ||
+    url.host !== parsed[0]!.host || url.pathname !== parsed[0]!.pathname
+  )) {
+    throw new Error('Source entity tests require the same disposable loopback database');
   }
 }
 
@@ -57,7 +60,9 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
   const phone = '+1 (202) 555-0118';
   const home = 'isolatedfair-dsn.algolia.net';
 
-  async function collect(fields: Record<string, unknown> = {}, website = company.website) {
+  async function collect(fields: Record<string, unknown> = {}, website = company.website,
+    batch = [{ ...company, website, fields }],
+  ) {
     const source = await admin.monitoredSource.create({
       data: {
         providerKey: 'trade_fair', sourceKey: `trade_fair:exhibit-${randomUUID().replace(/\d/gu, "a")}`, label: 'Synthetic exhibit',
@@ -67,7 +72,7 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
     let current = fields;
     const registry = new SourceAdapterRegistry().register({
       providerKey: 'trade_fair',
-      fetch: async () => [{ ...company, website, fields: current }],
+      fetch: async () => batch.map((row) => row.externalId === company.externalId ? { ...row, fields: current } : row),
     });
     const service = new AcquisitionService({ prisma: app as unknown as PrismaService, registry, platformWriter: writer });
     return {
@@ -89,6 +94,41 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
       return fn(tx);
     });
   }
+
+  it('saves a whole batch containing IDN and malformed company websites', async () => {
+    const batch = [
+      company,
+      { externalId: 'idn', name: 'IDN company', website: 'https://müller-maschinen.de' },
+      { externalId: 'email', name: 'Email website', website: 'info@acme.de' },
+      { externalId: 'underscore', name: 'Underscore website', website: 'acme_corp.de' },
+      { externalId: 'space', name: 'Space website', website: 'https://acme corp.de' },
+    ].map((row) => ({ ...row, fields: {} }));
+    const run = await collect({}, company.website, batch);
+    await expect(run.acquire()).resolves.toMatchObject({ status: 'DONE', added: batch.length });
+    const rows = await admin.sourceEntity.findMany({
+      where: { sourceId: run.source.id }, select: { externalId: true, domain: true },
+    });
+    expect(Object.fromEntries(rows.map(({ externalId, domain }) => [externalId, domain]))).toEqual({
+      [company.externalId]: 'north.example',
+      idn: 'xn--mller-maschinen-zvb.de',
+      email: null,
+      underscore: null,
+      space: null,
+    });
+  });
+
+  it('rejects multidimensional erasure keys at the function and table boundaries', async () => {
+    const run = await collect({ email });
+    await run.acquire();
+    const { id } = await run.entity();
+    const { erasureKeys: [key] } = await writer.sourceEntityContact.findUniqueOrThrow({ where: { sourceEntityId: id } });
+    await expect(tenant((tx) => tx.$queryRaw`
+      SELECT public.erase_platform_contacts_v1(ARRAY[ARRAY[${key}::text]], ${platformContactKeyCommitment()})::text
+    `)).rejects.toMatchObject({ meta: { code: '23514' } });
+    await expect(admin.$executeRaw`
+      UPDATE source_entity_contact SET erasure_keys = ARRAY[ARRAY[${key}::text]] WHERE source_entity_id = ${id}::uuid
+    `).rejects.toMatchObject({ meta: { code: '23514' } });
+  });
 
   it('rejects flat/nested plaintext and contact-shaped rows with check constraints', async () => {
     const run = await collect();
@@ -156,6 +196,17 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
     } finally {
       vi.stubEnv('PLATFORM_CONTACT_ERASURE_KEY', original);
     }
+  });
+
+  it('uses the shortest positive approved retention across domain spelling variants', async () => {
+    await admin.sourcePolicy.createMany({ data: [
+      { domain: 'WWW.RETENTION.EXAMPLE.TEST', sourceType: 'trade_fair', allowedPurpose: ['discovery'], retentionDays: 3 },
+      { domain: 'retention.example.test', sourceType: 'trade_fair', allowedPurpose: ['discovery'], retentionDays: 5 },
+      { domain: 'example.test', sourceType: 'trade_fair', allowedPurpose: ['discovery'], retentionDays: 0 },
+    ] });
+    const threeDays = 3 * 86_400_000;
+    await expect(resolveSourceEntityRetention(writer, 'events.retention.example.test'))
+      .resolves.toEqual({ contacts: threeDays, events: threeDays });
   });
 
   it('keeps observation and expiry clocks independent and preserves event semantics across rotation', async () => {
@@ -239,6 +290,22 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
     await run.acquire();
     const { id } = await run.entity();
     expect(await writer.sourceEntityContact.findUnique({ where: { sourceEntityId: id } })).toBeNull();
+  });
+
+  it.each([
+    ['', null, 1],
+    ['https://north.example', 'Contact Name Fixture', 2],
+  ])('only retains a contact name when its domain allows erasure (%s)', async (website, expectedName, keyCount) => {
+    const run = await collect({
+      email, contact_name: 'Contact Name Fixture', contact_title: 'Purchasing lead',
+    }, website);
+    await run.acquire();
+    const { id } = await run.entity();
+    const row = await writer.sourceEntityContact.findUniqueOrThrow({ where: { sourceEntityId: id } });
+    expect(decryptSourceContact(id, row.ciphertext)).toEqual({
+      email, phone: null, name: expectedName, title: expectedName ? 'Purchasing lead' : null,
+    });
+    expect(row.erasureKeys).toHaveLength(keyCount);
   });
 
   it.each([
@@ -341,6 +408,27 @@ describe.runIf(Boolean(origin))('source entity personal data on PostgreSQL', { t
     expect(second.id).not.toBe(first.id);
     expect(second.key).not.toBe(first.key);
     expect(second.hash).toBe(first.hash);
+  });
+
+  it('registers an IDN website with a platform-safe company snapshot', async () => {
+    const domain = 'müller-maschinen.de';
+    const ascii = 'xn--mller-maschinen-zvb.de';
+    const companyId = randomUUID();
+    await tenant((tx) => tx.canonicalCompany.create({
+      data: {
+        id: companyId, workspaceId: ws, name: 'Tenant company name', domain,
+        region: 'Tenant private fixture', dedupeKey: 'idn-monitor-fixture',
+      },
+    }));
+    const projection = new IntentProjectionService({
+      prisma: { withWorkspace: (_workspaceId: string, fn: (tx: Prisma.TransactionClient) => Promise<unknown>) => tenant(fn) } as unknown as PrismaService,
+      platformWriter: writer,
+    });
+    const watch = await projection.registerWatch(ws, companyId, { pages: [{ url: `https://${ascii}/` }] });
+    expect(watch).toMatchObject({ sourceKey: `web_watch:${ascii}`, pages: 1 });
+    const source = await admin.monitoredSource.findUniqueOrThrow({ where: { id: watch.sourceId } });
+    expect(source.region).toBeNull();
+    expect(source.config).toMatchObject({ company: { name: ascii, domain: ascii } });
   });
 
   it('rejects tenant-supplied contact data and minimizes real website snapshots and events', async () => {

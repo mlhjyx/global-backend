@@ -1,6 +1,7 @@
 import { Prisma, type PrismaClient } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { normalizeDomain, companyIdentity } from '../discovery/identity';
+import { companyIdentity } from '../discovery/identity';
+import { canonicalDomain } from '../discovery/canonical-domain';
 import { fetchSitemapUrls, HttpGetFn } from '../discovery/providers/structured-harvest.provider';
 import { isTerminalExternalActionPolicyDenied } from '../tools/tool-contract';
 import type { HttpGetInput, HttpGetOutput } from '../tools/source-tools';
@@ -78,7 +79,7 @@ export class IntentProjectionService {
     const company = await prisma.withWorkspace(workspaceId, async (tx) => {
       const candidate = await tx.canonicalCompany.findUnique({
         where: { id: canonicalCompanyId },
-        select: { id: true, name: true, domain: true, region: true },
+        select: { id: true, domain: true },
       });
       if (!candidate) return null;
       const evidenceRows = await tx.fieldEvidence.findMany({
@@ -89,9 +90,7 @@ export class IntentProjectionService {
       return candidate;
     });
     if (!company) throw new Error(`canonical_company ${canonicalCompanyId} not found in workspace`);
-    const domain = company.domain && /^[\p{L}\p{N}.-]+$/u.test(company.domain)
-      ? (normalizeDomain(company.domain) ?? undefined)
-      : undefined;
+    const domain = canonicalDomain(company.domain);
     if (!domain) throw new Error(`company ${canonicalCompanyId} has no domain — cannot watch website`);
 
     const durableReceipts: DurableExecutionReceipt[] = [];
@@ -538,7 +537,7 @@ function companyOf(config: unknown): { name: string; domain?: string } | undefin
   const c = (config ?? {}) as Record<string, unknown>;
   const company = (c.company ?? {}) as Record<string, unknown>;
   const name = typeof company.name === 'string' ? company.name : '';
-  const d = typeof company.domain === 'string' ? (normalizeDomain(company.domain) ?? undefined) : undefined;
+  const d = typeof company.domain === 'string' ? canonicalDomain(company.domain) : null;
   return d ? { name, domain: d } : undefined;
 }
 

@@ -4,9 +4,10 @@ import * as path from 'node:path';
 import { Prisma, PrismaClient } from '@prisma/client';
 import Ajv2020 from 'ajv/dist/2020';
 import addFormats from 'ajv-formats';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { PrismaService } from '../prisma/prisma.service';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PrismaService } from '../prisma/prisma.service';
 import { validateIntegrationEvent } from '../relay/event-registry';
+import { platformContactKeyCommitment, platformContactKeys } from '../compliance/platform-contact-erasure';
 import { protectSourceContact } from '../acquisition/source-entity-contact';
 import { createDeletionActivities } from './deletion.activities';
 
@@ -60,8 +61,10 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
   () => {
     let owner: PrismaClient;
     let app: PrismaClient;
-    const wsA = randomUUID();
-    const wsB = randomUUID();
+    let tenantPrisma: PrismaService;
+    let wsA: string;
+    let wsB: string;
+    const fixtureKeys = new Set<string>();
     const sourceKey = `trade_fair:dsr-fixture-${randomUUID()}`;
 
     function appPrismaService(): PrismaService {
@@ -80,7 +83,12 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
       } as unknown as PrismaService;
     }
 
-    beforeAll(async () => {
+    beforeEach(async () => {
+      wsA = randomUUID();
+      wsB = randomUUID();
+      fixtureKeys.clear();
+      vi.stubEnv('APP_DATABASE_URL', appUrl);
+      tenantPrisma = new PrismaService();
       vi.stubEnv('PLATFORM_CONTACT_ERASURE_KEY', randomBytes(32).toString('base64'));
       vi.stubEnv('PII_KEYRING_JSON', JSON.stringify({ activeKeyId: 'fixture', keys: {
         fixture: randomBytes(32).toString('base64'),
@@ -94,9 +102,11 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
       `;
     });
 
-    afterAll(async () => {
+    afterEach(async () => {
       if (owner) {
         await owner.monitoredSource.deleteMany({ where: { sourceKey } });
+        await owner.platformContactTombstone.deleteMany({ where: { blindKey: { in: [...fixtureKeys] } } });
+        await owner.platformContactErasureKey.deleteMany({ where: { commitment: platformContactKeyCommitment() } });
         const wsIds = [wsA, wsB];
         await owner.$executeRaw`DELETE FROM personal_artifact_cleanup_command WHERE workspace_id = ANY(${wsIds}::uuid[])`;
         await owner.$executeRaw`DELETE FROM generic_operation_artifact_subject_tombstone_audit WHERE workspace_id = ANY(${wsIds}::uuid[])`;
@@ -115,7 +125,7 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
         await owner.$executeRaw`DELETE FROM company_profile WHERE workspace_id = ANY(${wsIds}::uuid[])`;
         await owner.$executeRaw`DELETE FROM workspace WHERE id = ANY(${wsIds}::uuid[])`;
       }
-      await Promise.all([owner?.$disconnect(), app?.$disconnect()]);
+      await Promise.all([owner?.$disconnect(), app?.$disconnect(), tenantPrisma?.$disconnect()]);
       vi.unstubAllEnvs();
     });
 
@@ -186,7 +196,7 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
       expect(wrongTypeState).toBe('42501');
     });
 
-    it('erases lead_outreach_draft, scrubs canonical_company.attributes, cleans red company field_evidence, and emits erased_contact_refs including post-freeze stragglers', async () => {
+    it.each(['PrismaService', 'raw Prisma fallback'])('erases the company and encrypted platform contacts, including post-freeze stragglers (%s)', async (client) => {
       const sellerA = randomUUID();
       const sellerB = randomUUID();
       const icpA = randomUUID();
@@ -221,10 +231,10 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
           (${companyA}::uuid, ${wsA}::uuid, 'Buyer A GmbH', 'buyer-a.invalid', 'ENRICHED', 'domain:buyer-a.invalid', ${JSON.stringify(dirtyAttrs)}::jsonb, now(), now()),
           (${companyB}::uuid, ${wsB}::uuid, 'Buyer B GmbH', 'buyer-b.invalid', 'ENRICHED', 'domain:buyer-b.invalid', '{"contact_email":"keep-b@buyer-b.invalid"}'::jsonb, now(), now())
       `;
-      await owner.$executeRaw`
-        INSERT INTO canonical_contact (id, workspace_id, company_id, full_name, dedupe_key, created_at) VALUES
-          (${contactPre}::uuid, ${wsA}::uuid, ${companyA}::uuid, 'Pre Freeze Contact', 'pre-freeze-k', now())
-      `;
+      await tenantPrisma.withWorkspace(wsA, (tx) => tx.canonicalContact.create({ data: {
+        id: contactPre, workspaceId: wsA, companyId: companyA, fullName: 'Pre Freeze Contact', dedupeKey: 'pre-freeze-k',
+      } }));
+
       await owner.$executeRaw`
         INSERT INTO lead (id, workspace_id, icp_id, canonical_company_id, created_at, updated_at) VALUES
           (${leadA}::uuid, ${wsA}::uuid, ${icpA}::uuid, ${companyA}::uuid, now(), now()),
@@ -245,7 +255,7 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
         VALUES (${delReqId}::uuid, ${wsA}::uuid, 'company', ${companyA}::uuid, 'RECEIVED', 'dsr-pg-test', 'erasure', now(), now())
       `;
 
-      const activities = createDeletionActivities({ prisma: appPrismaService() });
+      const activities = createDeletionActivities({ prisma: client === 'PrismaService' ? tenantPrisma : appPrismaService() });
       const input = {
         workspaceId: wsA,
         deletionRequestId: delReqId,
@@ -255,37 +265,70 @@ describe.runIf(Boolean(ownerUrl && appUrl))(
 
       const located = await activities.freezeSubject(input);
 
-      // Simulate a post-freeze straggler contact committed before eraseSubject acquires FOR UPDATE.
-      await owner.$executeRaw`
-        INSERT INTO canonical_contact (id, workspace_id, company_id, full_name, dedupe_key, created_at)
-        VALUES (${contactStraggler}::uuid, ${wsA}::uuid, ${companyA}::uuid, 'Straggler Contact', 'straggler-k', now())
-      `;
+      const lateName = 'Straggler Contact';
+      const lateEmail = 'straggler@example.test';
+      const latePhone = '+12025550198';
+      const lateWhatsApp = '+12025550199';
+      const points = [
+        { type: 'email', value: lateEmail },
+        { type: 'phone', value: latePhone },
+        { type: 'whatsapp', value: lateWhatsApp },
+      ];
+      // Simulate a post-freeze straggler written through the production PII extension.
+      await tenantPrisma.withWorkspace(wsA, async (tx) => {
+        await tx.canonicalContact.create({ data: {
+          id: contactStraggler, workspaceId: wsA, companyId: companyA, fullName: lateName, dedupeKey: 'straggler-k',
+        } });
+        for (const { type, value } of points) {
+          await tx.contactPoint.create({ data: {
+            workspaceId: wsA, contactId: contactStraggler, type, value, sourceType: 'directory',
+          } });
+        }
+      });
+      const storedName = await owner.canonicalContact.findUniqueOrThrow({ where: { id: contactStraggler } });
+      expect(storedName.fullName).toMatch(/^enc:v2:/u);
+      const storedPoints = await owner.contactPoint.findMany({ where: { contactId: contactStraggler } });
+      expect(storedPoints).toHaveLength(3);
+      for (const point of storedPoints.filter(({ type }) => type !== 'whatsapp')) {
+        expect(point.value).toMatch(/^enc:v2:/u);
+      }
+      for (const key of platformContactKeys({
+        names: ['Pre Freeze Contact', lateName], companyDomain: 'buyer-a.invalid',
+        emails: [lateEmail], phones: [latePhone, lateWhatsApp],
+      })) fixtureKeys.add(key);
 
       const platformSource = await owner.monitoredSource.create({
         data: { sourceKey, providerKey: 'trade_fair', config: {}, label: 'Synthetic public exhibitor' },
       });
-      async function seedPlatformContact(externalId: string, domain: string) {
+      async function seedPlatformContact(externalId: string, domain: string, contact: Parameters<typeof protectSourceContact>[1]) {
         const entity = await owner.sourceEntity.create({
           data: {
             sourceId: platformSource.id, externalId, domain,
             name: 'Synthetic company', cleaned: {}, contentHash: 'e'.repeat(64),
           },
         });
-        const encrypted = protectSourceContact(entity.id, { name: 'Straggler Contact' }, entity.domain)!;
+        const encrypted = protectSourceContact(entity.id, contact, entity.domain)!;
         return owner.sourceEntityContact.create({ data: {
           sourceEntityId: entity.id,
           ciphertext: encrypted.ciphertext, fingerprint: encrypted.fingerprint, erasureKeys: encrypted.erasureKeys,
           observedAt: new Date(), expiresAt: new Date(Date.now() + 86_400_000),
         } });
       }
-      const matching = await seedPlatformContact('matching', 'buyer-a.invalid');
-      const other = await seedPlatformContact('other', 'buyer-b.invalid');
+      const matching = [
+        await seedPlatformContact('name', 'buyer-a.invalid', { name: lateName }),
+        await seedPlatformContact('email', 'buyer-b.invalid', { email: lateEmail }),
+        await seedPlatformContact('phone', 'buyer-b.invalid', { phone: latePhone }),
+        await seedPlatformContact('whatsapp', 'buyer-b.invalid', { phone: lateWhatsApp }),
+      ];
+      const other = await seedPlatformContact('other', 'buyer-b.invalid', { name: lateName });
 
       const counts = await activities.eraseSubject({ input, located });
-      expect(await owner.sourceEntityContact.findUnique({ where: { sourceEntityId: matching.sourceEntityId } })).toBeNull();
+      for (const row of matching) {
+        expect(await owner.sourceEntityContact.findUnique({ where: { sourceEntityId: row.sourceEntityId } })).toBeNull();
+        expect(await owner.platformContactTombstone.count({ where: { blindKey: { in: row.erasureKeys } } }))
+          .toBe(row.erasureKeys.length);
+      }
       expect(await owner.sourceEntityContact.findUnique({ where: { sourceEntityId: other.sourceEntityId } })).toEqual(other);
-      expect(await owner.platformContactTombstone.count({ where: { blindKey: { in: matching.erasureKeys } } }))
-        .toBe(matching.erasureKeys.length);
       expect(counts).toMatchObject({ contactsErased: 2, companiesSuppressed: 1 });
 
       await activities.completeDeletion({ input, located });

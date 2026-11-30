@@ -55,6 +55,17 @@ describe('采集清洗（源无关）', () => {
     expect(c.contentHash).toHaveLength(64);
   });
 
+  it.each([
+    ['https://müller-maschinen.de', 'xn--mller-maschinen-zvb.de'],
+    ['https://www.WWW.müller-maschinen.de.', 'xn--mller-maschinen-zvb.de'],
+    ['info@acme.de', undefined],
+    ['acme_corp.de', undefined],
+    ['https://acme corp.de', undefined],
+    ['https://acme\tcorp.de', undefined],
+  ])('normalizes a company website (%s)', (website, expected) => {
+    expect(cleanEntity({ externalId: 'fixture', name: 'Company', website })).toMatchObject({ domain: expected });
+  });
+
   it('cleanEntity：职能邮箱不标个人数据', () => {
     const c = cleanEntity({ externalId: 'x2', name: 'ACME', website: 'acme.de', fields: { email: 'info@acme.de' } })!;
     expect(c.personalData).toBe(false);

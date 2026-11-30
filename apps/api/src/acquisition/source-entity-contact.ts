@@ -1,4 +1,5 @@
 import { Prisma } from '@prisma/client';
+import { canonicalDomain } from '../discovery/canonical-domain';
 import { canonicalizeSuppressionValue } from '../discovery/suppression-value';
 import {
   blindPlatformKey,
@@ -26,12 +27,19 @@ export function protectSourceContact(
 ) {
   const email = contact.email ? canonicalizeSuppressionValue('email', contact.email) : null;
   const phone = contact.phone ? normalizePlatformPhone(contact.phone) : null;
-  const name = contact.name || null;
-  const erasureKeys = platformContactKeys({
-    emails: email ? [email] : [], phones: phone ? [phone] : [], names: name ? [name] : [], companyDomain,
-  });
+  const domain = canonicalDomain(companyDomain);
+  const nameKeys = domain && contact.name ? platformContactKeys({ names: [contact.name], companyDomain: domain }) : [];
+  const erasureKeys = [
+    ...nameKeys,
+    ...platformContactKeys({ emails: email ? [email] : [], phones: phone ? [phone] : [] }),
+  ];
   if (!erasureKeys.length) return null;
-  const material = JSON.stringify({ email, phone, name, title: contact.title || null });
+  const material = JSON.stringify({
+    email,
+    phone,
+    name: nameKeys.length ? contact.name : null,
+    title: domain ? contact.title || null : null,
+  });
   return protectSourceContactMaterial(entityId, material, erasureKeys);
 }
 

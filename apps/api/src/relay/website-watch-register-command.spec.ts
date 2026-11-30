@@ -64,6 +64,22 @@ describe('website-watch-register-command (Wave 3 Issue #2 auto watch registratio
     ).toThrow(NonRetryableOutboxCommandError);
   });
 
+  it('skips invalid company domains and canonicalizes IDNs in a queued batch', () => {
+    const result = parseWebsiteWatchRegisterCommand({
+      schemaVersion: 1,
+      aggregateId: RUN,
+      payload: {
+        runId: RUN,
+        icpId: ICP,
+        companies: ['info@acme.de', 'acme_corp.de', 'https://acme corp.de', 'https://müller-maschinen.de']
+          .map((domain) => ({ companyId: C1, domain, name: 'Company' })),
+      },
+    });
+    expect(result.companies).toEqual([
+      { companyId: C1, domain: 'xn--mller-maschinen-zvb.de', name: 'Company', region: null },
+    ]);
+  });
+
   it('creates missing monitored_source rows idempotently, respects DAT-011 SUSPENDED policy, and updates discovery_run stats', async () => {
     const createdRows: Array<Record<string, unknown>> = [];
     const updatedStats: Array<Record<string, unknown>> = [];
@@ -71,7 +87,10 @@ describe('website-watch-register-command (Wave 3 Issue #2 auto watch registratio
     const relayDb = {
       dataProvider: { findUnique: vi.fn(async () => ({ status: 'ENABLED' })) },
       sourcePolicy: {
-        findMany: vi.fn(async () => [{ domain: 'blocked-corp.de', reviewStatus: 'SUSPENDED' }]),
+        findMany: vi.fn(async ({ where }: { where: { domain?: { in: string[] }; reviewStatus?: string } }) => {
+          const policy = { domain: 'müller-maschinen.de', reviewStatus: 'SUSPENDED' };
+          return where.domain?.in.includes(policy.domain) || where.reviewStatus === policy.reviewStatus ? [policy] : [];
+        }),
       },
     };
     const platformWriter = {
@@ -138,9 +157,9 @@ describe('website-watch-register-command (Wave 3 Issue #2 auto watch registratio
           runId: RUN,
           icpId: ICP,
           companies: [
-            { companyId: C1, domain: 'aboenergy.com', name: 'ABO Energy GmbH', region: 'DE' },
+            { companyId: C1, domain: 'aboenergy.com', name: 'ABO Energy GmbH', region: 'Tenant private fixture' },
             { companyId: C2, domain: 'already-watched.de', name: 'Already Watched GmbH', region: 'DE' },
-            { companyId: C3, domain: 'blocked-corp.de', name: 'Blocked Corp', region: 'DE' },
+            { companyId: C3, domain: 'xn--mller-maschinen-zvb.de', name: 'Blocked Corp', region: 'DE' },
           ],
         },
       },
@@ -164,7 +183,7 @@ describe('website-watch-register-command (Wave 3 Issue #2 auto watch registratio
         pages: [{ url: 'https://aboenergy.com/', kind: 'generic' }],
       },
       status: 'ACTIVE',
-      region: 'DE',
+      region: null,
     });
     expect(updatedStats).toHaveLength(1);
     expect(updatedStats[0]).toMatchObject({
@@ -241,8 +260,9 @@ describe('website-watch-register-command (Wave 3 Issue #2 auto watch registratio
       runId: RUN,
       icpId: ICP,
       companies: [
-        { id: C1, domain: 'solarclarity.com', name: 'SolarClarity B.V.', region: 'NL' },
+        { id: C1, domain: 'müller-maschinen.de', name: 'SolarClarity B.V.', region: 'NL' },
         { id: C2, domain: 'already.de', name: 'Already GmbH', region: 'DE' },
+        { id: C3, domain: 'acme_corp.de', name: 'Rejected company' },
       ],
     });
 
@@ -258,7 +278,7 @@ describe('website-watch-register-command (Wave 3 Issue #2 auto watch registratio
             runId: RUN,
             icpId: ICP,
             companies: [
-              { companyId: C1, domain: 'solarclarity.com', name: 'SolarClarity B.V.', region: 'NL' },
+              { companyId: C1, domain: 'xn--mller-maschinen-zvb.de', name: 'SolarClarity B.V.', region: 'NL' },
               { companyId: C2, domain: 'already.de', name: 'Already GmbH', region: 'DE' },
             ],
           },

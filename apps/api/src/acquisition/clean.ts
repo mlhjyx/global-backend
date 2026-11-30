@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { normalizeDomain } from '../discovery/identity';
+import { canonicalDomain } from '../discovery/canonical-domain';
 
 export const MONITORED_COMPANY_PARSER_VERSION = 'acquisition/company-v2';
 
@@ -107,7 +107,7 @@ function stableStringify(o: unknown): string {
 export function cleanEntity(raw: RawSourceEntity): CleanedEntity | null {
   const name = companyText(raw.name, 256);
   if (!name || !/^[A-Za-z0-9_-]{1,128}$/.test(raw.externalId)) return null;
-  const domain = typeof raw.website === 'string' ? normalizeDomain(raw.website) ?? undefined : undefined;
+  const domain = typeof raw.website === 'string' ? canonicalDomain(raw.website) ?? undefined : undefined;
   const country = companyText(raw.country, 128);
   const f = raw.fields ?? {};
 

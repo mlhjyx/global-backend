@@ -15,7 +15,7 @@ import { PLATFORM_INTENT_PAGES_PER_SOURCE_MAX } from '../platform-authority/plat
 import { platformPrivateDigest } from '../compliance/platform-contact-erasure';
 import { contentHashOf } from '../acquisition/clean';
 import { lockMonitoredSource, resolveSourceEntityRetention } from '../acquisition/source-entity-retention';
-import { canonicalizeSuppressionValue } from '../discovery/suppression-value';
+import { canonicalDomain } from '../discovery/canonical-domain';
 
 const PARSER_VERSION = 'web-watch/company-v2';
 const WEB_WATCH_KEY = 'web_watch';
@@ -368,7 +368,7 @@ export function parseWatchPages(raw: unknown, domain: string, tenantInput = fals
     const { url, kind } = page as Record<string, unknown>;
     const u = typeof url === 'string' && url.length <= 2048 ? URL.parse(url) : null;
     if (!u || (u.protocol !== 'https:' && u.protocol !== 'http:') ||
-      u.hostname.replace(/^www\./u, '') !== domain || u.username || u.password || u.search || u.hash || u.port ||
+      canonicalDomain(u.hostname) !== domain || u.username || u.password || u.search || u.hash || u.port ||
       (tenantInput && !TENANT_ROUTE.test(u.pathname)) ||
       (kind !== undefined && (typeof kind !== 'string' || !PAGE_KINDS.has(kind)))) {
       throw new Error('WEB_WATCH_CONFIG_INVALID');
@@ -383,7 +383,7 @@ function parseConfig(raw: unknown): WebWatchConfig | null {
   const { company, pages } = raw as Partial<WebWatchConfig>;
   if (!company || typeof company !== 'object' || Object.keys(company).some((key) => key !== 'name' && key !== 'domain') ||
     typeof company.domain !== 'string') return null;
-  const domain = canonicalizeSuppressionValue('domain', company.domain);
+  const domain = canonicalDomain(company.domain);
   if (!domain || domain !== company.domain) return null;
   return { company: { name: domain, domain }, pages: parseWatchPages(pages, domain) };
 }

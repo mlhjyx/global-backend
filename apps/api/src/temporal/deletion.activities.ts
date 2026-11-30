@@ -279,12 +279,23 @@ export function createDeletionActivities(deps: {
           contactPointsErased += companyChannels.count;
         }
 
-        await erasePlatformContacts(tx, eraseContacts.map(({ fullName, companyId, contactPoints }) => ({
-          names: fullName ? [fullName] : [],
-          companyDomain: companyDomains.get(companyId),
-          emails: contactPoints.filter(({ type }) => type === 'email').map(({ value }) => value),
-          phones: contactPoints.filter(({ type }) => type === 'phone' || type === 'whatsapp').map(({ value }) => value),
-        })));
+        const platformIdentities = eraseContacts.map(({ fullName, companyId, contactPoints }) => {
+          const name = fullName && isEncryptedPii(fullName) ? decryptPii(fullName, {
+            workspaceId: input.workspaceId,
+            purpose: PII_PURPOSE.CANONICAL_CONTACT_FULL_NAME,
+          }) : fullName;
+          return {
+            names: name ? [name] : [],
+            companyDomain: companyDomains.get(companyId),
+            phones: contactPoints
+              .filter(({ type }) => type === 'phone' || type === 'whatsapp')
+              .map(({ value }) => isEncryptedPii(value) ? decryptPii(value, {
+                workspaceId: input.workspaceId,
+                purpose: PII_PURPOSE.CONTACT_POINT_VALUE,
+              }) : value),
+          };
+        });
+        await erasePlatformContacts(tx, [{ emails: lateEmails }, ...platformIdentities]);
 
         // 🔴 Art.17 扫描面（scale-safe #89）：平台级专利发明人缓存（patent_inventor_cache，无 RLS/无 workspace）
         //   按被擦除人**盲键**命中并删。inventorErasureKeys(fullName) 走 personNameKeyVariants（over-suppress 方向：
