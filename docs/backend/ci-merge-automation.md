@@ -1,7 +1,7 @@
 # CI / 审查与合并流程
 
 > 生命周期：`GUIDE`
-> 生命周期依据：CI、审查与合并的现行流程；2026-09-21 随 #548–#553 更新
+> 生命周期依据：CI、审查与合并的现行流程；2026-11-30 随产品负责人批准的 O-A/O-B ruleset 切换更新
 
 > 日常开发与专项授权见 [AGENTS.md §5](../../AGENTS.md)。旧 Claude `merge-judge` workflow 已退役；合并遵循 `DEC-AIDEV-004`：开发代理独立审查通过、必需检查全绿并满足其余门后可 squash 合并，不包括 ruleset/仓库设置/权限变更、部署发布与付费调用。
 
@@ -14,7 +14,7 @@ PR 和 CI 可与页面验证并行，候选未齐可使用草稿。常规界面�
 | **L1 机械闸**        | GitHub ruleset + required checks               | 所有仓内声明的 context 真实通过；PR 正文的 `PASS` 不是 check provenance                                  |
 | **L2 独立审查**      | 非作者 reviewer 审 diff、契约、安全/合规和证据 | 独立 GitHub review；发现问题先修复并重验，不以 CI 绿替代判断                                             |
 | **L3 用户授权**      | merge 依 `DEC-AIDEV-004` 或当次明确授权；release 单独授权      | 必须是独立授权 provenance；PR 正文或机器人建议不能提供                                                   |
-| **L4 合并/发布回执** | 合并执行者与 Release Owner                     | 按实际 `MERGE_COMMIT / SQUASH / REBASE` 记录 source、result、parents/mapping；pilot/GA 写 Release Bundle |
+| **L4 合并/发布回执** | 合并执行者与 Release Owner                     | 现行 `main` ruleset 仅允许 `SQUASH`，按实际 `SQUASH` 记录 source、result、parents/mapping（2026-11-30 前的历史回执保留原合并方式）；pilot/GA 写 Release Bundle |
 
 四层分别取证，任一层不能推导另一层。PR 正文的「给产品负责人的说明」只是作者用业务语言写的自述，不经机器解析，也不提供任何一层的证明或授权。执行合并前须独立回读实际 CI、review、未解决讨论和用户授权。见 [Source PR 说明与合并资格分离](../governance/docs-verification.md#source-pr-说明与合并资格分离)；Runtime/Release/Pilot/GA 的证明要求不变。
 
@@ -24,14 +24,45 @@ PR 和 CI 可与页面验证并行，候选未齐可使用草稿。常规界面�
 
 仓库文件**不能配置或证明** GitHub ruleset 已生效。有管理员权限的人仍须在 GitHub 外部状态中：
 
-1. 把清单中的全部 context 配为 required；
-2. 按仓内声明的 `review_model` 配置审查：当前为 `SELF_REVIEW_WITH_REQUIRED_CHECKS`（0 approving review、不强制 CODEOWNERS review，DEC-AIDEV-004 单人自审 + 必需检查），并要求 dismiss stale review 与 conversation resolution；若未来改为双人审查，必须同时更新仓内声明与 ruleset；
-3. 禁止 force push 与 branch deletion；
+1. 把清单中的全部 8 个 context 配为 required，全部绑定来源 `GitHub Actions`（`integration_id: 15368`），并开启 `strict_required_status_checks_policy: true`（合并前必须同步最新 `main`）；
+2. 按仓内声明的 `review_model` 配置审查：当前为 `SELF_REVIEW_WITH_REQUIRED_CHECKS`（0 approving review、不强制 CODEOWNERS review，DEC-AIDEV-004 单人自审 + 必需检查），要求 dismiss stale review 与 conversation resolution，并将 `allowed_merge_methods` 限定为 `["squash"]`；若未来改为双人审查，必须同时更新仓内声明与 ruleset；
+3. 禁止 force push 与 branch deletion，且保持 `bypass_actors: []`（无管理员常设绕过，`current_user_can_bypass: "never"`）；
 4. 回读 ruleset/branch protection 与真实 PR checks，保存 URL/ID/时间作为外部配置证据。
 
 若外部配置未完成或无法回读，状态必须写 `EXTERNAL_RULESET_NOT_VERIFIED`，不能因为仓内 JSON 存在就称保护已启用。
 
+### 2026-11-30 ruleset 变更（产品负责人授权 O-A/O-B）
+
+经产品负责人 2026-11-30 04:00 CST 批准 O-A 与 O-B 按推荐执行（专项决策与方案记录在工作区 `/global/deliverables/ci-cd-engineering-reconstruction/cicd-20261130/decisions-for-owner.md`），并在隔离演练通过且 #1184 合入后，主控于 2026-11-30 切换 `mlhjyx/global-backend` 的 `protect-main`（ruleset ID `18617745`，`enforcement: active`，作用于 `~DEFAULT_BRANCH`）并回读确认：
+
+| 项目 | 切换前（`backend-protect-main-before-20261130T104314.json`） | 切换后读回（`backend-protect-main-after.json`） |
+| --- | --- | --- |
+| `strict_required_status_checks_policy` | `false` | `true`（合并前必须同步最新 `main`） |
+| `allowed_merge_methods` | `["squash", "merge", "rebase"]` | `["squash"]`（仅允许 squash） |
+| `bypass_actors` / `current_user_can_bypass` | `RepositoryRole` `actor_id: 5` `bypass_mode: "always"` / `"always"` | `[]` / `"never"`（移除管理员常设绕过） |
+| `required_status_checks`（8 项） | 未绑定 `integration_id` | 全部 8 项绑定 `integration_id: 15368`（GitHub Actions） |
+
+其余规则保持不变：禁止 deletion 与 non-fast-forward、`required_approving_review_count: 0`、`require_code_owner_review: false`、`dismiss_stale_reviews_on_push: true`、`required_review_thread_resolution: true`、`require_extra_approval_for_unattributed_changes: true`。
+
+- **读回证据位置与时间**：切换后规则 `updated_at` 为 `2026-11-30T10:54:50.795+08:00`；切换前导出、目标载荷、PUT 回执、切换后读回与回退载荷统一存放在工作区 `/global/deliverables/ci-cd-engineering-reconstruction/cicd-20261130/evidence/ruleset-switch/`（`backend-protect-main-before-20261130T104314.json`、`backend-protect-main-target.json`、`backend-protect-main-put-response.json`、`backend-protect-main-after.json`、`backend-protect-main-rollback.json`）。
+- **真实 PR 证据**：同批于 `2026-11-30T10:55:36.947+08:00` 切换 `gain-saas` 的 `protect-main`（ruleset ID `27093506`：开启 strict、仅 squash、清空 bypass、将 `build · test · contract`、`secret scan`、`e2e` 全部绑定 `integration_id: 15368`）后，真实在途 PR（`gain-saas` Dependabot PR #281）的合并状态立即变为 `BEHIND`（须先同步最新 `main`）。`global-backend` 侧真实在途 PR 合并状态随首个待合候选更新分支后复核。
+- **未纳入本次切换的旧演练规则**：`gain-saas` 另有 2026-11-11 的旧演练 ruleset `27039581`（`ci-f03-rehearsal-20261111`）仍处于 `active`，不属本次 O-A/O-B 切换范围，此处如实记明，不做变更。
+
+### 紧急处理流程
+
+2026-11-30 移除管理员常设绕过（`bypass_actors: []`）后，若遇紧急故障（例如 GitHub Actions 平台异常导致必需检查无法产出结论，或必须立即止血/回退主线），按以下流程由产品负责人本人执行；**研发 Agent 不得自行修改 ruleset、仓库设置或分支保护权限**：
+
+1. **暂停常规变更**：先冻结受影响仓的常规合并与发布。
+2. **登记紧急记录**：记录故障现象、精确对象 SHA、唯一必要动作、授权者、操作者和恢复截止时间。
+3. **备份当前配置**：由产品负责人本人先导出并保存当前 ruleset 完整配置（两仓 2026-11-30 切换基线同样保留有回退与目标 JSON）。
+4. **最小临时修改并执行**：由产品负责人本人在 GitHub 网页临时修改该仓 `protect-main` ruleset，只做完成该动作所需的最小变更，并且只执行已登记的这一项必要动作，不顺带合入其他改动。
+5. **立即恢复并读回**：临时修改生效后，无论紧急动作成功、失败还是中止，都立即用备份恢复原 ruleset 配置；到达登记的恢复截止时间仍未完成的，立即停止该动作并同样进入恢复。恢复后读回确认（`strict_required_status_checks_policy: true`、全部必需检查绑定 `integration_id: 15368`、仅 `squash`、`bypass_actors: []`、`current_user_can_bypass: "never"`）。
+6. **事后核对再解冻**：核对 GitHub rule-suite 记录、主线最新状态以及至少一个应被规则拒绝的反例，确认保护仍有效后再解除合并与发布冻结。
+7. **无法恢复时保持冻结**：若 ruleset 无法恢复或核对不通过，必须维持常规合并与发布冻结并立即通知产品负责人处置，不得在保护缺失状态下恢复合并。
+
 ### 2026-09-21 只读 ruleset 回读
+
+> 历史记录：以下为 2026-09-21 当时回读事实；现行配置已于 2026-11-30 切换（strict 开启、仅 squash、无管理员常设绕过、必需检查绑定 GitHub Actions `15368`），见上文「[2026-11-30 ruleset 变更（产品负责人授权 O-A/O-B）](#2026-11-30-ruleset-变更产品负责人授权-o-ao-b)」。
 
 `protect-main` 仍为 `active`，只作用于默认分支；禁止删除与 non-fast-forward，strict 同步、
 review thread 必须解决、push 后撤销旧 review。与下文 2026-08-09 相比：
@@ -47,6 +78,8 @@ review thread 必须解决、push 后撤销旧 review。与下文 2026-08-09 相
   双人审查保留为未来选项，恢复时必须同时更新仓内声明与 ruleset。
 
 ### 2026-09-21 ruleset 变更（产品负责人授权）
+
+> 历史记录：该次变更将 strict 临时关闭；2026-11-30 已按 O-A/O-B 重新开启 strict、限定仅 squash 并移除常设 bypass，现行状态见上文「[2026-11-30 ruleset 变更（产品负责人授权 O-A/O-B）](#2026-11-30-ruleset-变更产品负责人授权-o-ao-b)」。
 
 #549 合入后，经产品负责人明确授权对 `protect-main` 做了两处修改，并回读确认：
 
@@ -74,6 +107,8 @@ review thread 必须解决、push 后撤销旧 review。与下文 2026-08-09 相
 `build · typecheck · test`（`build-test`）保留文档门、契约/构建/单测、PostgreSQL 语义套件、attestation 与 tree-clean。四个 job 均以 `{{ !cancelled() }}` 启动，并在任何 checkout 或仓库代码执行前验证 `needs.renderer-visual-scope.result` 为 `success`。`required-contexts.json` 的 `required_contexts` 与 `context_implementations` 同步登记三个新 context；live ruleset 加入三个新必需检查并回读确认。
 
 ### 2026-08-09 只读 ruleset 回读
+
+> 历史记录：以下为 2026-08-09 首次只读回读事实；现行配置已于 2026-11-30 切换，见上文「[2026-11-30 ruleset 变更（产品负责人授权 O-A/O-B）](#2026-11-30-ruleset-变更产品负责人授权-o-ao-b)」。
 
 GitHub API 对 `main` 的实时只读回读确认仓库级 `protect-main` ruleset 为
 `active`，并已禁止删除和 non-fast-forward，要求分支与 main 保持严格同步、
@@ -190,7 +225,7 @@ Release Bundle 中的 `CHECK_RUN`、`GITHUB_REVIEW`、`SIGNED_AUTHORIZATION`、m
 1. 按 [worktree 管理 runbook](worktree-management.md) 核对主线和任务 owner，在 `/global/.agy-worktrees/backend/<topic>` 创建隔离工作树。
 2. 按 [CONTRIBUTING.md](../../CONTRIBUTING.md) 跑 lint/build/test；provider/采集/富集另附真源验证。
 3. 开 PR 后等待 required-context 清单中的 CI、Security 与 Governance 门，触发独立 review，逐条处置 inline comment 并 resolve。
-4. 向用户报告改动、风险、验证和未完成项；按用户对当次 PR 的明确授权合并，或在 `DEC-AIDEV-004` 常设授权下于独立审查通过、必需检查在当前 head 全绿、审查线程清零，且 PR 与最新 main 的组合已在本地复核（ruleset 不再强制 strict）后合并。
+4. 向用户报告改动、风险、验证和未完成项；按用户对当次 PR 的明确授权合并，或在 `DEC-AIDEV-004` 常设授权下于独立审查通过、分支已同步最新 `main`（ruleset `18617745` 已开启 strict 同步）、必需检查在当前 head 全绿且审查线程清零后以 squash 合并。
 5. xin 根仓的同步按[工作树手册 §2.2](worktree-management.md#22-根-main-受控跟随)与 `/global/AGENTS.md` §3 执行。远端合入且本地同步获授权后，先确认快进与路径覆盖风险，再用 `git pull --ff-only origin main`。仓内同步脚本的 `status` 用于只读检查，`apply` 适用于其另行授权的运行场合。另一会话的通知仅交接精确合入 SHA，本地会话仍须分别核对合入授权与同步前提。遇到分歧、HOLD 或未交付内容时保留现场并单独核查，禁止 stash、reset 或 clean。**worktree 与本地分支按「PR 合入即删」处理**（`CONTRIBUTING.md` 与工作区 `/global/CLAUDE.md`）：满足 worktree runbook §4 清理门 1–5 后即 `git worktree remove` 并删除本地分支，不需要逐次用户授权；只允许删除本任务自己的 worktree，其他会话的 worktree 由其 owner 处置。需要保留现场用于跨会话审计时，按 [worktree 管理 runbook](worktree-management.md) 登记理由，复查完成后删除。
 
 ## Changelog 片段的汇编
