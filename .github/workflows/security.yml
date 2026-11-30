@@ -99,7 +99,7 @@ jobs:
         shell: bash
         env:
           TRUSTED_CONFIG: ${{ runner.temp }}/trusted-gitleaks.toml
-          P8_SAMPLE: hit
+          P8_SAMPLE: clean
         run: |
           set -euo pipefail
           fixture_dir=$(mktemp -d "${RUNNER_TEMP}/p8-generic-input.XXXXXX")
