@@ -822,15 +822,26 @@ test("a platform timeout reported as a cancelled job still needs a later rerun a
       "actions/runs/9/attempts/2/jobs",
       [{ name: "db tests · service Postgres", conclusion: "success", steps: [] }],
     ],
-    ["check-runs/501/annotations?per_page=100", timeoutAnnotations],
+    ["check-runs/501/annotations", timeoutAnnotations],
   ]);
   const get = (path) => {
     assert.ok(routes.has(path), path);
     return routes.get(path);
   };
   assert.equal(readHistory(get, 9, 2, "head").latestFailure, Date.parse(TIME));
-  routes.set("check-runs/501/annotations?per_page=100", cancelAnnotations);
+  routes.set("check-runs/501/annotations", cancelAnnotations);
   assert.equal(readHistory(get, 9, 2, "head").latestFailure, 0);
-  routes.delete("check-runs/501/annotations?per_page=100");
+  // (B-1) A failed setup or post step in the same timed-out job must not hide the timeout.
+  routes.set("check-runs/501/annotations", timeoutAnnotations);
+  interrupted.steps.push({
+    name: "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+    conclusion: "failure",
+    started_at: TIME,
+    completed_at: TIME,
+  });
+  assert.equal(readHistory(get, 9, 2, "head").latestFailure, Date.parse(TIME));
+  assert.equal(failureTime(interrupted, { timedOut: () => true }), Date.parse(TIME));
+  interrupted.steps.pop();
+  routes.delete("check-runs/501/annotations");
   assert.throws(() => readHistory(get, 9, 2, "head"), /check-runs\/501\/annotations/);
 });
