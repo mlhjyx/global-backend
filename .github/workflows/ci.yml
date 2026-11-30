@@ -1361,7 +1361,6 @@ jobs:
       - build-test-pg-disposable
       - build-test-manufacturer
       - db-tests-service
-      - db-tests-isolated
       - build-test-oci
       - build-test-temporal-go
       - build-test-renderer
