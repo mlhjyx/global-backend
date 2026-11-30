@@ -24,7 +24,7 @@ const TEST_FILE_PATTERN =
   /(?:\.(?:spec|test)\.[cm]?[jt]sx?$|_test\.go$|(?:^|\/)test_[^/]+\.py$|(?:^|\/)(?:tests?|__tests__)\/.*\.(?:[cm]?[jt]sx?|py|go)$)/;
 
 const GATE_GUARD_SCRIPT_PATTERN =
-  /^scripts\/(?:governance-[^/]+|verify-[^/]+|supply-chain-[^/]+|release-authorization|ghcr-runtime-publication|temporal-native-publication|environment-parity-[^/]+|check-file-budgets)\.mjs$/;
+  /^scripts\/(?:governance-[^/]+|verify-[^/]+|supply-chain-[^/]+|release-authorization|release-qualification[^/]*|ghcr-runtime-publication|temporal-native-publication|environment-parity-[^/]+|check-file-budgets)\.mjs$/;
 
 const PROTECTED_WORKFLOW_JOBS = new Map([
   [

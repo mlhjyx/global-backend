@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -402,5 +402,153 @@ test("canonical digests are stable and exclude external_provenance", () => {
     validation.issues.some((entry) =>
       entry.code.startsWith("RELEASE_AUTHORIZATION_"),
     ),
+  );
+});
+
+test("qualification reads a signed successor tree and binds target push checks and artifacts", async (t) => {
+  const { checkAuthorization, checkMainSuccessor } =
+    await import("./release-qualification.mjs");
+  const repo = makeRepo();
+  const cwd = process.cwd();
+  t.after(() => {
+    process.chdir(cwd);
+    rmSync(repo.root, { recursive: true, force: true });
+  });
+  process.chdir(repo.root);
+  t.mock.timers.enable({ apis: ["Date"], now: NOW });
+  const git = (...args) =>
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "user.name=fixture",
+        "-c",
+        "user.email=unit@example.invalid",
+        ...args,
+      ],
+      { encoding: "utf8" },
+    ).trim();
+  git("init", "--quiet");
+  git("commit", "--allow-empty", "-qm", "implementation");
+  const target = git("rev-parse", "HEAD");
+  git("branch", "candidate");
+  const bundle = releaseBundle({ implementation_commit: target });
+  bundle.merge_evidence = {
+    ...bundle.merge_evidence,
+    method: "SQUASH",
+    result_commit: target,
+    parent_commits: [SHA_A],
+  };
+  const { bundle: signed } = signBundle(repo, bundle);
+  const ctx = releaseContext(repo.root);
+  mkdirSync("docs/evidence/runtime", { recursive: true });
+  const bundlePath = "docs/releases/" + signed.release_id + ".release.json";
+  writeJson(bundlePath, signed);
+  writeJson("docs/evidence/runtime/test.json", {
+    ...ctx.evidence_by_id.get(EVIDENCE_ID),
+    commit: target,
+  });
+  writeJson("docs/governance/delivery-traceability.json", {
+    chains: [...ctx.traceability_by_id.values()],
+  });
+  const commitDocs = () => {
+    git("add", "--", ".github", "docs");
+    git("commit", "-qm", "receipt");
+    return git("rev-parse", "HEAD");
+  };
+  const main = commitDocs();
+  const pulls = [
+    {
+      state: "closed",
+      merged_at: AUTHORIZED_AT,
+      merge_commit_sha: main,
+      base: { ref: "main", repo: { full_name: bundle.source.repository } },
+      head: { sha: SHA_B },
+    },
+  ];
+  checkMainSuccessor(target, main, pulls);
+  assert.throws(() =>
+    checkMainSuccessor(target, main, [
+      { ...pulls[0], base: { ...pulls[0].base, ref: "candidate" } },
+    ]),
+  );
+  assert.throws(() => checkMainSuccessor(target, main, []));
+  git("switch", "-q", "candidate");
+  git("commit", "--allow-empty", "-qm", "diverged");
+  assert.throws(() =>
+    checkMainSuccessor(git("rev-parse", "HEAD"), main, pulls),
+  );
+  assert.equal(
+    (await checkAuthorization(main, target, DIGEST, machineContexts()))
+      .authority_sha,
+    main,
+  );
+  await assert.rejects(
+    checkAuthorization(main, SHA_A, DIGEST, machineContexts()),
+    /bundle for target/,
+  );
+  await assert.rejects(
+    checkAuthorization(
+      main,
+      target,
+      DIGEST,
+      machineContexts().map((c) => ({ ...c, run_id: 9 })),
+    ),
+    /signed check differs/,
+  );
+  git("switch", "-q", "--detach", main);
+  for (const patch of [
+    { release_status: "ROLLED_BACK" },
+    { release_status: "CANDIDATE" },
+    { environment: "development" },
+    {
+      approval: {
+        ...bundle.approval,
+        reviewer: { ...bundle.approval.reviewer, status: "CHANGES_REQUESTED" },
+      },
+    },
+    {
+      external_provenance: { ...signed.external_provenance, verifier: "NONE" },
+    },
+  ]) {
+    writeJson(bundlePath, { ...signed, ...patch });
+    await assert.rejects(
+      checkAuthorization(commitDocs(), target, DIGEST, machineContexts()),
+    );
+  }
+  writeJson(bundlePath, signed);
+  const evidence = { ...ctx.evidence_by_id.get(EVIDENCE_ID), commit: target };
+  for (const [patch, reason] of [
+    [
+      { evidence_kind: "dev-fast-lane-unattested-worker" },
+      /RELEASE_EVIDENCE_INVALID/,
+    ],
+    [{ artifact_digest: "sha256:" + "b".repeat(64) }, /binding or freshness/],
+    [{ evidence_kind: "unregistered_probe" }, /incomplete evidence kinds/],
+    [{ artifact_path: REVIEW_REF }, /artifact file digest mismatch/],
+  ]) {
+    writeJson("docs/evidence/runtime/test.json", { ...evidence, ...patch });
+    await assert.rejects(
+      checkAuthorization(commitDocs(), target, DIGEST, machineContexts()),
+      reason,
+    );
+  }
+  // A valid receipt in the checkout cannot fill a gap in the selected main tree.
+  git("switch", "-q", "--detach", main);
+  await assert.rejects(
+    checkAuthorization(
+      git("rev-parse", "candidate"),
+      target,
+      DIGEST,
+      machineContexts(),
+    ),
+  );
+  // The selected main commit retains its original signed bytes.
+  assert.equal(
+    (await checkAuthorization(main, target, DIGEST, machineContexts()))
+      .implementation_commit,
+    target,
   );
 });
