@@ -11,9 +11,10 @@
  * runners): any field the detector compares must equal PyYAML's reading, and
  * YAML that PyYAML rejects (including duplicate keys) fails closed.
  */
-import { execFileSync } from "node:child_process";
-import { appendFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const SHA_40 = /^[0-9a-f]{40}$/;
@@ -49,7 +50,8 @@ const PROTECTED_WORKFLOW_JOBS = new Map([
 ]);
 
 export function isGateGuardScript(path) {
-  return GATE_GUARD_SCRIPT_PATTERN.test(path) && !isTestFilePath(path);
+  return path === "docs/governance/release-authority-keys.json" || path === "scripts/sign-ci-relaxation.mjs" ||
+    (GATE_GUARD_SCRIPT_PATTERN.test(path) && !isTestFilePath(path));
 }
 
 function createCleanGitEnv(baseEnv = process.env) {
@@ -1953,15 +1955,41 @@ export function compareGitTrees(base, head, options = {}) {
   return compareGitTreesDetailed(base, head, options).findings;
 }
 
+// The workflow extracts this entry point alone. Load every executable dependency
+// from the same immutable base, including when the candidate modifies them.
+function checkReceipt(cwd, base, head, findings) {
+  const dir = mkdtempSync(join(tmpdir(), "base-gate-"));
+  const env = createCleanGitEnv();
+  delete env.NODE_OPTIONS;
+  delete env.NODE_PATH;
+  try {
+    for (const name of ["governance-ci-relaxation.mjs", "governance-ssh-signature.mjs"]) {
+      const blob = execFileSync("git", ["show", base + ":scripts/" + name], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+      writeFileSync(join(dir, name), blob);
+    }
+    const result = spawnSync(process.execPath, [join(dir, "governance-ci-relaxation.mjs")], {
+      cwd, env, input: JSON.stringify({ repository: "mlhjyx/global-backend", base, head, findings }), encoding: "utf8",
+    });
+    return { allowed: result.status === 0, message: result.stdout?.trim() || "receipt verifier failed" };
+  } catch {
+    return { allowed: false, message: "receipt denied: verifier unavailable from base" };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export function main(argv = process.argv.slice(2)) {
   let base = null;
   let head = null;
   let repoRoot = process.cwd();
   let reportOnly = false;
+  let printFindings = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--report-only") {
+    if (arg === "--print-findings") {
+      printFindings = true;
+    } else if (arg === "--report-only") {
       reportOnly = true;
     } else if (arg === "--repo") {
       const val = argv[i + 1];
@@ -1984,10 +2012,16 @@ export function main(argv = process.argv.slice(2)) {
   }
 
   const { findings, advisories } = compareGitTreesDetailed(base, head, { repoRoot });
+  if (printFindings) {
+    console.log(JSON.stringify(findings));
+    return findings.length ? 1 : 0;
+  }
+  const receipt = findings.length && !reportOnly ? checkReceipt(repoRoot, base, head, findings) : null;
   const header = `gate integrity ${base}..${head}, findings=${findings.length}, advisories=${advisories.length}${reportOnly ? " (report-only)" : ""}`;
   const outLines = [
     header,
     ...findings,
+    ...(receipt ? [receipt.message] : []),
     ...advisories.map((item) => `[advisory] ${item}`),
   ];
   console.log(outLines.join("\n"));
@@ -2003,6 +2037,7 @@ export function main(argv = process.argv.slice(2)) {
       `### Gate Integrity (${reportOnly ? "report-only bootstrap" : "enforced"})`,
       `- range: \`${base}..${head}\``,
       `- blocking findings: \`${findings.length}\``,
+      ...(receipt ? [receipt.message] : []),
       ...findings.map((item) => `  - ${item}`),
       `- advisories (report-only, non-blocking): \`${advisories.length}\``,
       ...advisories.map((item) => `  - ${item}`),
@@ -2018,7 +2053,7 @@ export function main(argv = process.argv.slice(2)) {
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, summaryLines.join("\n"));
   }
 
-  return findings.length > 0 && !reportOnly ? 1 : 0;
+  return findings.length > 0 && !reportOnly && !receipt?.allowed ? 1 : 0;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -203,7 +203,26 @@ diff 失败、定时与手动触发时 fail-closed 为 `true`。`build · typech
 2. 逐一核对全部并行内部叶子（含 `db-tests-service`、`db-tests-isolated`）与并行重门的 `needs` 结论，成功或经 `run_db_tests == 'false'` 批准的 `skipped` 才放行，其余（含 `cancelled`、缺失）一律失败，不再按 Jobs API 校验叶子内部步骤回执（关键步骤条件与零用例失败由静态拓扑合同及叶子自身守卫保证）；
 3. 运行 `scripts/governance-ci-history.mjs`（只读 `actions: read` + `pull-requests: read`），回读同一 `ci.yml`、同一 `head_sha` 的全部历史 run 与全部 attempt：同一 run 内按各逻辑作业取最新 attempt 结论以支持部分重跑继承同 run 先前成功分片（不跨 run 借绿），核实全部必需叶子及适用 DB 分片的作业级结论完整且无同名重复或未登记分片，兼容平台对条件排除本事件的作业（如 PR 上的 `main buildcache = skipped`）及整组条件跳过的矩阵（含未展开名 `db tests · isolated ${{ matrix.shard }}/2 = skipped`）生成的记录；零作业空 attempt 仅在 API 证明该 attempt 结论为 `cancelled` 时忽略（取不到证明按 fail-closed 拒绝），`conclusion = cancelled` 且无已执行失败步骤的作业（含未展开矩阵占位项）不计为失败证据，并按覆盖全部实际运行步骤（禁止无名 `run` 步骤，含 Docker Action 构建与 Post 步骤）的 `SETUP_STEPS` / `REQUIRED_STEPS` 检查前序失败——凡前序在必需步骤失败，除非当前 PR head 仍带晚于失败时间贴上的 `ci-test-rerun-approved` 标签（或前序失败仅涉及事件基线 oasdiff、SaaS 消费面 oasdiff 和消费面报告裁决，且当前 head 仍带晚于失败时间贴上的 `breaking-change-approved`），否则一律失败。
 
-`Governance` 工作流在 `pnpm install` 之前从事件 `base.sha` 提取无外部依赖的 `scripts/governance-ci-downgrade.mjs` 到 `$RUNNER_TEMP` 执行，对比 `base..head` 是否删除测试文件或守卫脚本、新增 `.skip` / `.only` / `skipIf` / `fixme`、删减 `required-contexts.json` 必需项或放宽条件、放宽或删除顶层 `on:`（含删除或收窄 `on.pull_request.types`） / `concurrency:` / `permissions:` / `timeout-minutes:` / `matrix.exclude`、在 workflow 新增 `continue-on-error`、在受信扫描策略与 `Gitleaks` 间插入或篡改步骤、修改或弱化必需汇聚 job 及其 fail-closed 步骤（含经 `env` 接入的判定变量与 `shell` 解释器）或修改守卫启动段（含 `shell` 解释器）；命中阻断项即非零退出。检测器用逐行解析读取 workflow，解析前先校验文件只用到它能完整读取的 YAML 子集：两空格逐级嵌套的块映射与序列、单行的普通或引号标量（键可带引号）、单行流式序列与空映射 `{}`、带可选注释的块标量（仅 `run`、`if` 与 `with` 下的值）及注释；多行标量、其他缩进、紧凑序列、流式映射、锚点/别名/标签、合并键或显式键、键与冒号间空格、tab 缩进或多文档一律报错并非零退出，需要这些写法时先改回子集内的等价写法。逐行解析的结果还会交给系统 PyYAML（`/usr/bin/python3 -I`，托管 runner 自带，SaaS 门禁同样依赖）逐字段核对，任一比较字段与 PyYAML 读法不一致、或 PyYAML 拒绝该文件（含重复键）都直接报错；本地运行检测器与相关测试同样需要系统 PyYAML。注意纯 Python PyYAML 不接受冒号后、注释前或普通值行尾的 tab（GitHub 接受），遇到 `found character '\t' that cannot start any token` 时把这些 tab 换成空格即可。块标量按 YAML 语义还原（缩进取首个内容行，`|` 保留换行、`>` 折叠，末尾换行按 `-` / 默认 / `+` 处理，显式缩进指示符报错）。必需叶子与汇聚中 fail-closed 步骤的命令须与 base 逐行一致（只忽略缩进和纯注释行），也不得新增 `env`，在其中插入 `exit 0` 之类的命令即判为修改。检测器针对常见的门禁降级写法，不承诺防御有意规避：例如在作业或 workflow 级注入改变 shell 启动行为的环境变量（如 `BASH_ENV`），或由前序步骤写入 `GITHUB_ENV`。这类改动依赖非作者独立审查与日常 Agent 无管理权凭据（O-D）兜底。守卫/门禁脚本自身的修改与测试文件内断言数量净减少仅醒目报告并要求独立审查在 PR 中明确确认，不直接阻断（首次引入仅在 `base.sha` 及其历史从未有过该脚本时以报告模式运行，合入 `main` 后自动强制阻断且删除守卫不会重新触发自举；降级豁免机制待产品负责人裁决 O-C）。
+`Governance` 工作流在 `pnpm install` 之前从事件 `base.sha` 提取无外部依赖的 `scripts/governance-ci-downgrade.mjs` 到 `$RUNNER_TEMP` 执行，对比 `base..head` 是否删除测试文件或守卫脚本、新增 `.skip` / `.only` / `skipIf` / `fixme`、删减 `required-contexts.json` 必需项或放宽条件、放宽或删除顶层 `on:`（含删除或收窄 `on.pull_request.types`） / `concurrency:` / `permissions:` / `timeout-minutes:` / `matrix.exclude`、在 workflow 新增 `continue-on-error`、在受信扫描策略与 `Gitleaks` 间插入或篡改步骤、修改或弱化必需汇聚 job 及其 fail-closed 步骤（含经 `env` 接入的判定变量与 `shell` 解释器）或修改守卫启动段（含 `shell` 解释器）；命中阻断项即非零退出。检测器用逐行解析读取 workflow，解析前先校验文件只用到它能完整读取的 YAML 子集：两空格逐级嵌套的块映射与序列、单行的普通或引号标量（键可带引号）、单行流式序列与空映射 `{}`、带可选注释的块标量（仅 `run`、`if` 与 `with` 下的值）及注释；多行标量、其他缩进、紧凑序列、流式映射、锚点/别名/标签、合并键或显式键、键与冒号间空格、tab 缩进或多文档一律报错并非零退出，需要这些写法时先改回子集内的等价写法。逐行解析的结果还会交给系统 PyYAML（`/usr/bin/python3 -I`，托管 runner 自带，SaaS 门禁同样依赖）逐字段核对，任一比较字段与 PyYAML 读法不一致、或 PyYAML 拒绝该文件（含重复键）都直接报错；本地运行检测器与相关测试同样需要系统 PyYAML。注意纯 Python PyYAML 不接受冒号后、注释前或普通值行尾的 tab（GitHub 接受），遇到 `found character '\t' that cannot start any token` 时把这些 tab 换成空格即可。块标量按 YAML 语义还原（缩进取首个内容行，`|` 保留换行、`>` 折叠，末尾换行按 `-` / 默认 / `+` 处理，显式缩进指示符报错）。必需叶子与汇聚中 fail-closed 步骤的命令须与 base 逐行一致（只忽略缩进和纯注释行），也不得新增 `env`，在其中插入 `exit 0` 之类的命令即判为修改。检测器针对常见的门禁降级写法，不承诺防御有意规避：例如在作业或 workflow 级注入改变 shell 启动行为的环境变量（如 `BASH_ENV`），或由前序步骤写入 `GITHUB_ENV`。这类改动依赖非作者独立审查与日常 Agent 无管理权凭据（O-D）兜底。守卫/门禁脚本自身的修改与测试文件内断言数量净减少仅醒目报告并要求独立审查在 PR 中明确确认，不直接阻断（首次引入仅在 `base.sha` 及其历史从未有过该脚本时以报告模式运行，合入 `main` 后自动强制阻断且删除守卫不会重新触发自举；签名放行见下文 O-C）。
+
+### 负责人签发 CI 降级回执（O-C）
+
+命中阻断项时，负责人核对本次 PR、改动理由、全部命中项和非作者独立审查记录。在签名机的可信 Backend 主线 checkout 中运行签名工具。目标仓库可选 `mlhjyx/global-backend` 或 `mlhjyx/gain-saas`。先在目标仓可信本地 checkout 获取 `main` 和该 PR 的测试合并提交（下例的 `PR` 是编号），供检测器读取 Git 对象。
+
+```bash
+git -C "$TARGET_CHECKOUT" fetch --no-tags origin main "refs/pull/$PR/merge"
+node scripts/sign-ci-relaxation.mjs \
+  --repository "$REPOSITORY" --pr "$PR" --checkout "$TARGET_CHECKOUT" \
+  --reason "$REASON" --review-ref "$REVIEW_URL" --expires-at "$EXPIRES_UTC" \
+  --key "$OWNER_SSH_KEY"
+```
+
+工具用只读 GitHub API 核对 PR 当前 base、真实 head 及测试合并提交的双亲，执行 base 中的检测器，输出回执内容及签名后的两文件路径。也可用 `--findings-file <JSON 文件>` 提供已核对的阻断项数组。有效期填写 UTC 时间，如 `YYYY-MM-DDTHH:mm:ssZ`，自签发起最多七天。签名用途为 `gainos-ci-gate-relaxation`，签名覆盖 JSON 文件原始字节。默认 key ID 为 `owner-release-2026-11`。
+
+在目标仓单独的 `ci-relaxation-receipts` 分支 checkout 中执行工具打印的提交命令。首次使用需由负责人准备专用分支。推送回执后重跑同一提交的检查。JSON 路径为 `receipts/<base_sha>/<findings_sha256>.json`，签名后缀为 `.json.sig`。摘要取完整阻断项数组按检测器顺序经 ECMAScript `JSON.stringify` 序列化后的 UTF-8 字节，算法 SHA-256，输出小写十六进制。摘要输入保留重复项、顺序和 Unicode 字符，不追加换行。
+
+每次检查从专用分支重新读取回执，使用事件 base 的登记公钥验签，核对仓库、PR、base、真实 head、测试合并结果 tree、命中项及期限。Backend 的 main 推送核对单父 squash 的父提交、结果 tree 和标题末尾的 PR 编号。相同快照在有效期内可重跑并复用该回执完成 squash 检查。更换 PR、base、head 或结果内容需要重新签发。日志和 step summary 记录放行路径、PR、期限及 nonce。撤回时从专用分支移除该回执并重新运行检查。分支不可读、回执缺失、验签失败或超期均阻断；独立审查、其他必需检查及合并授权仍按各自流程办理。
+
 
 `docs:verify` 与 `memory:test` 当初留在 `build · typecheck · test`
 内，是因为 `governance · traceability · release` 那时尚未被 live ruleset 强制。

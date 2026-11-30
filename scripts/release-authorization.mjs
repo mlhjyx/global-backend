@@ -9,12 +9,9 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
-  mkdtempSync,
   readFileSync,
-  rmSync,
-  writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { verifySshSignature } from "./governance-ssh-signature.mjs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const AUTHORIZATION_SCHEMA_VERSION = "release-authorization/v1";
@@ -171,41 +168,8 @@ export function loadReleaseAuthorityKeys(repoRoot) {
  * pinned public key for the key id. Uses ssh-keygen so no additional crypto
  * dependency is introduced.
  */
-export function verifyAuthorizationSignature({
-  authorizationPath,
-  signaturePath,
-  principal,
-  publicKey,
-}) {
-  const directory = mkdtempSync(join(tmpdir(), "release-authorization-"));
-  const allowedSigners = join(directory, "allowed_signers");
-  try {
-    writeFileSync(allowedSigners, `${principal} ${publicKey}\n`);
-    execFileSync(
-      "ssh-keygen",
-      [
-        "-Y",
-        "verify",
-        "-f",
-        allowedSigners,
-        "-I",
-        principal,
-        "-n",
-        AUTHORIZATION_SIGNATURE_NAMESPACE,
-        "-s",
-        signaturePath,
-      ],
-      { input: readFileSync(authorizationPath), stdio: ["pipe", "pipe", "pipe"] },
-    );
-    return { ok: true };
-  } catch (error) {
-    const stderr = Buffer.isBuffer(error.stderr)
-      ? error.stderr.toString("utf8").trim()
-      : String(error.stderr ?? error.message ?? "").trim();
-    return { ok: false, detail: stderr || "ssh-keygen verification failed" };
-  } finally {
-    rmSync(directory, { recursive: true, force: true });
-  }
+export function verifyAuthorizationSignature(options) {
+  return verifySshSignature({ ...options, namespace: AUTHORIZATION_SIGNATURE_NAMESPACE });
 }
 
 export function signAuthorizationFile({ authorizationPath, keyPath }) {
