@@ -1,6 +1,7 @@
 import type { ToolContext } from "./tool-contract";
 import {
   assertStatelessTaskCallBudget,
+  resolveBypassTechnicalBudgetCounter,
   resolveLegacyExecutionBudgetMode,
   TechnicalTaskLimitExceededError,
   type LegacyExecutionBudgetMode,
@@ -75,10 +76,16 @@ export function enforceBypassToolCallLimit(params: {
   readonly maxCalls?: number;
   readonly onLimitExceeded: (reason: string) => void;
 }): void {
-  const key = `${params.workspaceId}\0${params.accountKey}`;
+  const resolved = resolveBypassTechnicalBudgetCounter({
+    kind: "tool",
+    workspaceId: params.workspaceId,
+    accountKey: params.accountKey,
+    explicitMaximum: params.maxCalls,
+  });
+  const key = `${params.workspaceId}\0${resolved.accountKey}`;
   const next = (params.counts.get(key) ?? 0) + 1;
   try {
-    assertStatelessTaskCallBudget("tool", next, params.maxCalls);
+    assertStatelessTaskCallBudget("tool", next, resolved.maximum);
   } catch (err) {
     if (err instanceof TechnicalTaskLimitExceededError) {
       params.onLimitExceeded(

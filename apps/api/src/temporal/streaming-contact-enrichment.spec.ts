@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ExecutionBudgetBinding } from '../execution-budget/execution-budget-binding';
 import {
+  getActiveBypassTechnicalBudgetScope,
+  STATELESS_TASK_HARD_LIMITS,
+} from '../execution-budget/legacy-execution-budget-mode';
+import {
   enrichMatchedStreamingCompany,
   resolveStreamingContactDiscoveryLawfulBasis,
 } from './streaming-contact-enrichment';
@@ -155,5 +159,37 @@ describe('流式匹配公司进入 F7', () => {
       });
       expect(f.executeRun, rejectedStatus).not.toHaveBeenCalled();
     }
+  });
+
+  it('仅在 bypass 模式激活按公司隔离的异步 L2 技术预算域，enforce 模式保持完全不变', async () => {
+    const observedScopes: Array<ReturnType<typeof getActiveBypassTechnicalBudgetScope>> = [];
+    const makeObservingFixture = () => {
+      const f = fixture();
+      f.executeRun.mockImplementation(async () => {
+        observedScopes.push(getActiveBypassTechnicalBudgetScope());
+        return {
+          admission: 'ADMITTED', tier: 'B', attempted: 1, costMicrousd: 0, rateLimited: false, results: [],
+        };
+      });
+      return f;
+    };
+
+    vi.stubEnv('LEGACY_EXECUTION_BUDGET_MODE', 'bypass');
+    await enrichMatchedStreamingCompany(makeObservingFixture().deps, {
+      workspaceId, runId, companyId, binding, enrichmentSlot: 0, providerConfig: configured,
+    });
+    expect(observedScopes[0]).toEqual({
+      workspaceId,
+      accountKey: `streaming-l2:${runId}:${companyId}`,
+      maxToolCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingL2ToolCallsPerCompany,
+      maxModelCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingL2ModelCallsPerCompany,
+      maxOperations: STATELESS_TASK_HARD_LIMITS.maxStreamingL2OperationsPerCompany,
+    });
+
+    vi.stubEnv('LEGACY_EXECUTION_BUDGET_MODE', 'enforce');
+    await enrichMatchedStreamingCompany(makeObservingFixture().deps, {
+      workspaceId, runId, companyId, binding, enrichmentSlot: 0, providerConfig: configured,
+    });
+    expect(observedScopes[1]).toBeUndefined();
   });
 });

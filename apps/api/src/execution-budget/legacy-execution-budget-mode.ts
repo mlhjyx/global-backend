@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { PrismaService } from '../prisma/prisma.service';
 import {
@@ -71,12 +72,35 @@ export const STATELESS_TASK_HARD_LIMITS = Object.freeze({
   maxToolCallsPerTask: 2_000,
   maxModelCallsPerTask: 1_000,
   maxOperationsPerAccount: 3_000,
+  /**
+   * Dedicated per-company stateless technical safety valves for Async L2
+   * contact discovery & enrichment (`enrichStreamingTopKCompany`) in bypass mode.
+   * Decoupled from L0+L1 so large 500-company discovery runs can complete 100%
+   * of their matched companies while still tripping immediately on any single-company
+   * runaway loop.
+   */
+  maxStreamingL2ToolCallsPerCompany: 300,
+  maxStreamingL2ModelCallsPerCompany: 100,
+  maxStreamingL2OperationsPerCompany: 500,
 } as const);
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_KEY_LENGTH = 200;
 const MAX_TRACKED_ACCOUNTS = 2_048;
+const DURABLE_WORKSPACE_BYPASS_ACCOUNT_PREFIX =
+  'market.candidates.generate:' as const;
+
+export interface BypassTechnicalBudgetScope {
+  readonly workspaceId: string;
+  readonly accountKey: string;
+  readonly maxToolCalls?: number;
+  readonly maxModelCalls?: number;
+  readonly maxOperations?: number;
+}
+
+const bypassTechnicalBudgetScopeStorage =
+  new AsyncLocalStorage<BypassTechnicalBudgetScope>();
 
 export class TechnicalTaskLimitExceededError extends Error {
   readonly code = 'TECHNICAL_TASK_LIMIT_EXCEEDED' as const;
@@ -190,6 +214,140 @@ function assertAuthorityUuid(authorityId: string): void {
   }
 }
 
+function assertBoundedScopeLimit(
+  name: string,
+  value: number | undefined,
+  ceiling: number,
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isSafeInteger(value) || value < 1 || value > ceiling) {
+    throw new RangeError(`${name} must be an integer between 1 and ${ceiling}`);
+  }
+  return value;
+}
+
+/**
+ * Builds the isolated stateless technical safety-valve scope for one company
+ * inside Async L2 (`enrichStreamingTopKCompany`) in bypass mode.
+ *
+ * Isolates only in-memory bypass runaway-loop counters from L0+L1 while keeping
+ * `binding.accountKey` untouched for `usage_ledger`, `ai_trace`, and
+ * `ExecutionBudgetBinding` attribution.
+ */
+export function buildStreamingL2CompanyBypassBudgetScope(input: {
+  readonly workspaceId: string;
+  readonly runId: string;
+  readonly companyId: string;
+}): BypassTechnicalBudgetScope {
+  assertWorkspaceScopeOnly(input.workspaceId);
+  assertBoundedPrintable('runId', input.runId);
+  assertBoundedPrintable('companyId', input.companyId);
+  const accountKey = `streaming-l2:${input.runId}:${input.companyId}`;
+  assertBoundedPrintable('accountKey', accountKey);
+  return Object.freeze({
+    workspaceId: input.workspaceId,
+    accountKey,
+    maxToolCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingL2ToolCallsPerCompany,
+    maxModelCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingL2ModelCallsPerCompany,
+    maxOperations: STATELESS_TASK_HARD_LIMITS.maxStreamingL2OperationsPerCompany,
+  });
+}
+
+/**
+ * Runs `fn` inside a workspace-bound stateless bypass technical-budget scope.
+ * Rejects `platform` / non-UUID scopes, durable bypass accounts, and caps above
+ * `STATELESS_TASK_HARD_LIMITS` so sub-scopes can never weaken safety bounds or
+ * affect `enforce` mode / `platform` schedules.
+ */
+export function withBypassTechnicalBudgetScope<T>(
+  scope: BypassTechnicalBudgetScope,
+  fn: () => T,
+): T {
+  assertWorkspaceScopeOnly(scope.workspaceId);
+  assertBoundedPrintable('accountKey', scope.accountKey);
+  if (scope.accountKey.startsWith(DURABLE_WORKSPACE_BYPASS_ACCOUNT_PREFIX)) {
+    throw new ExecutionBudgetGrantError('EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH');
+  }
+  const frozenScope: BypassTechnicalBudgetScope = Object.freeze({
+    workspaceId: scope.workspaceId,
+    accountKey: scope.accountKey,
+    ...(scope.maxToolCalls !== undefined
+      ? {
+          maxToolCalls: assertBoundedScopeLimit(
+            'maxToolCalls',
+            scope.maxToolCalls,
+            STATELESS_TASK_HARD_LIMITS.maxToolCallsPerTask,
+          ),
+        }
+      : {}),
+    ...(scope.maxModelCalls !== undefined
+      ? {
+          maxModelCalls: assertBoundedScopeLimit(
+            'maxModelCalls',
+            scope.maxModelCalls,
+            STATELESS_TASK_HARD_LIMITS.maxModelCallsPerTask,
+          ),
+        }
+      : {}),
+    ...(scope.maxOperations !== undefined
+      ? {
+          maxOperations: assertBoundedScopeLimit(
+            'maxOperations',
+            scope.maxOperations,
+            STATELESS_TASK_HARD_LIMITS.maxOperationsPerAccount,
+          ),
+        }
+      : {}),
+  });
+  return bypassTechnicalBudgetScopeStorage.run(frozenScope, fn);
+}
+
+export function getActiveBypassTechnicalBudgetScope():
+  | BypassTechnicalBudgetScope
+  | undefined {
+  return bypassTechnicalBudgetScopeStorage.getStore();
+}
+
+export function resolveBypassTechnicalBudgetCounter(input: {
+  readonly kind: 'tool' | 'model' | 'operation';
+  readonly workspaceId: string;
+  readonly accountKey: string;
+  readonly explicitMaximum?: number;
+}): {
+  readonly accountKey: string;
+  readonly maximum: number;
+} {
+  const defaultLimit =
+    input.kind === 'tool'
+      ? STATELESS_TASK_HARD_LIMITS.maxToolCallsPerTask
+      : input.kind === 'model'
+        ? STATELESS_TASK_HARD_LIMITS.maxModelCallsPerTask
+        : STATELESS_TASK_HARD_LIMITS.maxOperationsPerAccount;
+  const baseMaximum = input.explicitMaximum ?? defaultLimit;
+  const active = bypassTechnicalBudgetScopeStorage.getStore();
+  if (
+    !active ||
+    input.workspaceId === 'platform' ||
+    active.workspaceId !== input.workspaceId ||
+    input.accountKey.startsWith(DURABLE_WORKSPACE_BYPASS_ACCOUNT_PREFIX)
+  ) {
+    return { accountKey: input.accountKey, maximum: baseMaximum };
+  }
+  const scopedMaximum =
+    input.kind === 'tool'
+      ? active.maxToolCalls
+      : input.kind === 'model'
+        ? active.maxModelCalls
+        : active.maxOperations;
+  return {
+    accountKey: active.accountKey,
+    maximum:
+      scopedMaximum !== undefined
+        ? Math.min(baseMaximum, scopedMaximum)
+        : baseMaximum,
+  };
+}
+
 /**
  * Stateless, zero-DB-write `BudgetStore` used only for workspace executions when
  * `LEGACY_EXECUTION_BUDGET_MODE=bypass`. Never writes to `ExecutionBudgetAuthority`,
@@ -214,13 +372,19 @@ export class StatelessTechnicalBudgetStore implements BudgetStore {
     workspaceId: string,
     accountKey: string,
   ): void {
-    const key = this.counterKey(workspaceId, accountKey);
+    const resolved = resolveBypassTechnicalBudgetCounter({
+      kind: 'operation',
+      workspaceId,
+      accountKey,
+      explicitMaximum: this.maxOperationsPerAccount,
+    });
+    const key = this.counterKey(workspaceId, resolved.accountKey);
     const next = (this.operationCounts.get(key) ?? 0) + 1;
-    if (next > this.maxOperationsPerAccount) {
+    if (next > resolved.maximum) {
       throw new TechnicalTaskLimitExceededError(
         'account.operationsPerTask',
         next,
-        this.maxOperationsPerAccount,
+        resolved.maximum,
       );
     }
     if (
@@ -372,14 +536,22 @@ export class StatelessTechnicalBudgetStore implements BudgetStore {
       throw new ExecutionBudgetGrantError('EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH');
     }
     assertBoundedPrintable('accountKey', input.accountKey);
+    const resolved = resolveBypassTechnicalBudgetCounter({
+      kind: 'operation',
+      workspaceId: input.workspaceId,
+      accountKey: input.accountKey,
+      explicitMaximum: this.maxOperationsPerAccount,
+    });
     this.operationCounts.delete(
       this.counterKey(input.workspaceId, input.accountKey),
     );
+    if (resolved.accountKey !== input.accountKey) {
+      this.operationCounts.delete(
+        this.counterKey(input.workspaceId, resolved.accountKey),
+      );
+    }
   }
 }
-
-const DURABLE_WORKSPACE_BYPASS_ACCOUNT_PREFIX =
-  'market.candidates.generate:' as const;
 
 function requiresDurableBudgetStoreInBypass(
   scopeKey: string,

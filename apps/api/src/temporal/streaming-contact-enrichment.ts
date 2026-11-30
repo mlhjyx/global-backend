@@ -4,7 +4,12 @@ import type { LawfulBasis } from '../discovery/provider-contract';
 import { runBypassStreamingContactEnrichment } from '../enrichment/safety/streaming-contact-enrichment-results';
 import type { ContactEnrichmentSafetyService } from '../enrichment/safety/contact-enrichment-safety.service';
 import type { ExecutionBudgetBinding } from '../execution-budget/execution-budget-binding';
-import { isLegacyExecutionBudgetBypass } from '../execution-budget/legacy-execution-budget-mode';
+import {
+  buildStreamingL2CompanyBypassBudgetScope,
+  getActiveBypassTechnicalBudgetScope,
+  isLegacyExecutionBudgetBypass,
+  withBypassTechnicalBudgetScope,
+} from '../execution-budget/legacy-execution-budget-mode';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { BudgetStore } from '../tools/budget-store';
 import { parseConfiguredLawfulBasis } from './backlog.activities';
@@ -25,6 +30,28 @@ export function resolveStreamingContactDiscoveryLawfulBasis(
   }
   const nested = typeof decoded === 'string' ? { basis: decoded } : decoded;
   return parseConfiguredLawfulBasis(nested) ?? parseConfiguredLawfulBasis({ lawfulBasis: nested });
+}
+
+/**
+ * Runs one streaming L2 company's contact discovery/enrichment inside its own
+ * per-company stateless technical-budget scope when `LEGACY_EXECUTION_BUDGET_MODE=bypass`.
+ * No-op in `enforce` mode and idempotent when nested inside an already-matching scope.
+ */
+export function runWithStreamingL2BypassBudgetScope<T>(
+  scope: { readonly workspaceId: string; readonly runId: string; readonly companyId: string },
+  fn: () => Promise<T>,
+): Promise<T> {
+  if (!isLegacyExecutionBudgetBypass()) return fn();
+  const budgetScope = buildStreamingL2CompanyBypassBudgetScope(scope);
+  const active = getActiveBypassTechnicalBudgetScope();
+  if (
+    active &&
+    active.workspaceId === budgetScope.workspaceId &&
+    active.accountKey === budgetScope.accountKey
+  ) {
+    return fn();
+  }
+  return withBypassTechnicalBudgetScope(budgetScope, fn);
 }
 
 export async function enrichMatchedStreamingCompany(
@@ -67,7 +94,9 @@ export async function enrichMatchedStreamingCompany(
     return executeContactEnrichmentSafetyActivity(safety, { ...scope, binding, lawfulBasis, remainingMicrousd: run.remainingMicrousd });
   };
   if (bypass) {
-    await runBypassStreamingContactEnrichment(prisma, scope, execute);
+    await runWithStreamingL2BypassBudgetScope(scope, () =>
+      runBypassStreamingContactEnrichment(prisma, scope, execute),
+    );
     return;
   }
   await execute();
