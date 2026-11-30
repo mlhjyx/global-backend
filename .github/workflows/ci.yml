@@ -1793,7 +1793,7 @@ jobs:
     needs: renderer-visual-scope
     if: ${{ !cancelled() && needs.renderer-visual-scope.outputs.run_db_tests != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 1
     services:
       postgres:
         image: pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
