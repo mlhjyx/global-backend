@@ -304,8 +304,8 @@ Release Bundle 中的 `CHECK_RUN`、`GITHUB_REVIEW`、`SIGNED_AUTHORIZATION`、m
 
 在 main 的 Actions 中选择 **Read-only release qualification**，填写待发布的实现提交、runtime 或 temporal，以及预期 manifest digest。产品负责人在实现提交的 push 检查结束后签名，按上文「发布授权签名」将 Bundle、回执、分离签名与审查记录经 PR squash 合入 main。
 
-1. 演练固定启动时受保护 main 的 SHA。dispatch、checkout 和实时 main 必须一致，main 提交须为实现提交的后代，具有一个父提交并对应本仓已合入 main 的 PR 结果。读取生效的 strict 检查及 squash 规则。
-2. 按实现 SHA 回读三个主线 push workflow 及各次 attempt。较早 attempt 的必需作业或其步骤失败会阻止发布资格。逐条核对当前 attempt 的 job、check ID、App 和执行步骤。若 CI 的五个 scope 有任一未执行，另查该实现 SHA 在 main 上已存在的 CI dispatch 或 schedule，核对五项 scope 全开及作业、步骤实跑回执。补充运行只证明执行，签名绑定的 check ID 始终来自 push。
+1. 演练固定启动时受保护 main 的 SHA。dispatch、checkout 和实时 main 必须一致，main 提交须为实现提交的后代，具有一个父提交并对应本仓已合入 main 的 PR 结果。main 生效规则必须全部来自本仓的 `protect-main`（ID 18617745）。生效规则和规则集详情均只接受删除保护、强推保护、PR 和必需状态检查四类规则；出现其他来源或合并队列等额外规则，资格即不成立。PR 仅允许 squash，必需检查启用 strict。必需检查须与仓内清单完全一致且全部绑定 GitHub Actions App 15368。详情中的 `bypass_actors` 必须明确为空数组。GitHub 仅向对规则集有写权限的身份返回该字段。现有只读身份遇到字段缺失时会报告「只读身份无法验证绕过名单」，资格不成立。若名单可见且有条目，演练报告「绕过名单非空」。O-D 可另行审批由受保护环境中的可信来源只读查询并提供该项证据，届时须验证其管理身份确实可见该字段；本演练沿用原有只读权限。
+2. 按实现 SHA 回读三个主线 push workflow 及各次 attempt。每次历史 attempt 都须核实运行身份与成功结论。即使作业全绿，历史运行结论失败仍会阻止资格；必需作业或其步骤失败也会阻止资格。逐条核对当前 attempt 的 job、check ID、App 和执行步骤。若 CI 的五个 scope 有任一未执行，另查该实现 SHA 在 main 上已存在的 CI dispatch 或 schedule，逐个核对匹配的运行、各次 attempt 的结论、五项 scope 全开及作业、步骤实跑回执。任何一次失败均阻止补证，即使随后重跑成功。补充运行只证明执行，签名绑定的 check ID 始终来自 push。
 3. 按实现 SHA 核实镜像 revision、digest、签发者和 attestation。Temporal 的源文件也取自实现提交。授权材料只从已固定 main 提交的 Git 树读取。校验 PILOT/pilot 或 GA/production 的 Bundle、独立审查、签名、证据种类及其实现 SHA、环境、实物摘要与时效，再与 push 检查逐项比对。
 4. 结束时再次读取 main，期间前移则本次结果失效。缺证据时演练返回非零。PR 6e 提供可验的双 main 巡检回执之前，资格始终为「缺巡检回执，资格不成立」。正式签发继续使用原受保护入口。
 
