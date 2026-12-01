@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import type { DiscoveryV3GatewayEvidence, DiscoveryV3GatewayReadbackBinding } from '../model-gateway/discovery-v3-gateway-contract';
 import type { NewApiSettlementReadbackProbe } from '../model-gateway/settlement-readback-contract';
 import type { DiscoveryV3Dispatch } from '../runtime/discovery-v3-dispatch-contract';
-import { canonicalJson } from '../tools/budget-operation-result';
+import { canonicalJson } from './canonical-json';
 import type { GenericOperationProjection } from '../tools/generic-operation-projection';
 
 export const DISCOVERY_V3_ROBOTS_PROOF = 'discovery-v3-robots/v1';

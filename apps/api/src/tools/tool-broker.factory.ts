@@ -14,14 +14,8 @@ import {
 import { registerSourceTools } from "./source-tools";
 import { ToolBroker, ToolTrace } from "./tool-broker";
 import type { PrismaService } from "../prisma/prisma.service";
-import {
-  type BudgetStore,
-  PostgresBudgetStore,
-  UnavailableBudgetStore,
-} from "./budget-store";
-import {
-  ScopeRoutedBypassBudgetStore,
-} from "../execution-budget/legacy-execution-budget-mode";
+import type { BudgetStore } from "./budget-store";
+import { createWorkspaceBudgetStore } from "../execution-budget/legacy-execution-budget-mode";
 import type { RateLimitStore } from "./rate-limiter";
 import type { ArtifactExecutionPort } from "./artifact-execution-port";
 import type { DiscoveryV3ArtifactExecutionPort } from "./discovery-v3-artifact-execution-port";
@@ -120,7 +114,7 @@ export function sourcePolicyReaderFrom(db: SourcePolicyDb): SourcePolicyReader {
  * 默认 traceRecorder 对非 OK（DENIED/ERROR）落一条 warn，供出网被拒的审计可见。
  */
 export function buildToolBroker(deps?: {
-  /** Required by managed composition unless a BudgetStore is explicitly injected. */
+  /** Enables database-backed caches, policy and artifact services. */
   prisma?: PrismaService;
   budgetStore?: BudgetStore;
   smtpProtocol?: import("./builtin-tools").SmtpRcptProbeToolDependencies;
@@ -162,16 +156,7 @@ export function buildToolBroker(deps?: {
           `[tool-broker] ${t.status} ${t.toolId} ${t.reason ?? ""}`.trim(),
         );
     });
-  const durableBudgetStore = deps?.prisma
-    ? new PostgresBudgetStore(deps.prisma)
-    : new UnavailableBudgetStore(
-        "ToolBroker factory requires PrismaService for durable budgets",
-      );
-  const budgetStore =
-    deps?.budgetStore ??
-    new ScopeRoutedBypassBudgetStore(durableBudgetStore);
-  // G3: subject-bound PERSONAL_DATA artifacts persist through the same durable
-  // budget ledger. Without Prisma or valid storage env every such call stays held.
+  const budgetStore = deps?.budgetStore ?? createWorkspaceBudgetStore();
   const artifactExecution =
     deps?.artifactExecution ??
     (deps?.prisma

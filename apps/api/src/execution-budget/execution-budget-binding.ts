@@ -30,7 +30,7 @@ const WORKSPACE_PURPOSES = new Set<ExecutionBudgetPurpose>([
 /**
  * Purposes whose successful model operation always leaves a durable result.
  * Only these may move a request that never reached a provider onto a fresh
- * retry account; see execution-budget-retry-account.ts.
+ * retry account in historical workflow inputs.
  */
 export const RETRYABLE_WORKSPACE_PURPOSES: ReadonlySet<ExecutionBudgetPurpose> =
   new Set<ExecutionBudgetPurpose>(['icp.design', 'icp.query_plan', 'market.candidates.generate']);

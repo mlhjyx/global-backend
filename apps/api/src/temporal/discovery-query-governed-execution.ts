@@ -96,7 +96,7 @@ export function legacyDiscoveryQueryAcknowledgements(
   domainAckKey: string;
   domainRevision: string;
 }> {
-  // In legacy bypass mode there are no tool_budget_operation / execution_domain_ack rows;
+  // In legacy bypass mode there are no legacy operation or domain ACK rows;
   // local_query providers (channel_catalog, registry_frame) synthesize receipts outside ToolBroker
   // and must not enter applyDomainAckConsumerTransactions under bypass.
   if (isLegacyExecutionBudgetBypass()) return [];

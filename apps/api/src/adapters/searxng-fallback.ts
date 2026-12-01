@@ -437,8 +437,7 @@ async function runBrokerFallbackChain(
  * Governed ToolBroker caller seam: routes SearXNG searches through `searxng.search`
  * and — only when `SEARXNG_FALLBACK_ENABLED=on|true|1` AND non-platform scope —
  * delegates 403/429 cooldown fallback to the properly budgeted & rate-limited
- * `serper.search` / `exa.search` ToolBroker tools so every paid call settles truthfully
- * in `tool_budget_operation` (never silently billed at 0c).
+ * `serper.search` / `exa.search` ToolBroker tools and returns their reported cost.
  */
 export async function invokeSearxngWithBrokerFallback(
   broker: ExecutionBroker,

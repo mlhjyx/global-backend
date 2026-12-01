@@ -15,10 +15,7 @@ import type { QuotedEnrichmentSlot } from "./enrichment-safety.contract";
  *
  * Consolidates previously split-brain constants and predicates shared across:
  *  - `enrichment-call-plan.ts` (slot validation)
- *  - `enrichment-result-reader.ts` (typed projection & artifact schema lookup)
- *  - `enrichment-domain-commit.ts` (active original-step coherence)
- *  - `contact-enrichment-safety.composition.ts` (preflight gating, SQL guards,
- *    snapshot decision lookup, and head-status aggregation)
+ *  - `enrichment-domain-commit.ts` (original-step coherence)
  *  - `runtime/config-drift-diagnostics.ts` (startup four-way drift diagnostics)
  */
 export const CONTROLLED_ENRICHMENT_FINDERS = Object.freeze([

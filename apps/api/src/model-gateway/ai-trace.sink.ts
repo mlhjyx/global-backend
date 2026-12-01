@@ -39,7 +39,7 @@ export interface TraceEntry {
   /**
    * Failed non-paid calls only (D13): the ledger operation the call reserved
    * and what the gateway did with it, so every failure that ends or skips a
-   * run item can be traced to its tool_budget_operation row.
+   * run item can be correlated with its execution operation.
    */
   budgetOperationId?: string;
   budgetDisposition?:

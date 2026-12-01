@@ -95,16 +95,6 @@ join canonical_contact ct on ct.id = cp.contact_id
 where cp.type = 'email' and cp.status = 'RISKY'
 group by 1 order by 2 desc`;
 
-const SMTP_PROBE_SQL = `select
-  count(*) total,
-  count(*) filter (where result_json -> 'data' -> 'data' -> 'data' ->> 'reachable' = 'true') reachable_true,
-  count(*) filter (where result_json -> 'data' -> 'data' -> 'data' ->> 'reachable' = 'false') reachable_false,
-  count(*) filter (where jsonb_array_length(coalesce(result_json -> 'data' -> 'data' -> 'data' -> 'codes', '[]'::jsonb)) = 0) empty_codes,
-  count(*) filter (where result_json -> 'data' -> 'data' -> 'data' ->> 'mailFromCode' is null) mailfrom_null,
-  count(*) filter (where result_json -> 'data' -> 'data' -> 'data' ->> 'mailFromCode' = '250') mailfrom_250
-from tool_budget_operation
-where result_schema = 'smtp-probe-verdict/v1'`;
-
 const CHANNEL_SQL = `select count(*) n from company_contact_channel`;
 
 const PHONE_LINKEDIN_SQL = `select type, status, count(*) n,
@@ -197,10 +187,7 @@ function renderMarkdown(data) {
   out.push("");
   out.push("## 5. SMTP 探测实际测到了什么");
   out.push("");
-  const probe = data.smtpProbe;
-  out.push(`\`tool_budget_operation.result_schema = 'smtp-probe-verdict/v1'\` 共 ${probe.total} 条：reachable=true ${probe.reachable_true}、reachable=false ${probe.reachable_false}；\`codes\` 为空 ${probe.empty_codes}；\`mailFromCode\` null ${probe.mailfrom_null} / 250 ${probe.mailfrom_250}。`);
-  out.push("");
-  out.push("解读：探测只验证到域名级连通/MX（无邮箱级 RCPT 裁决），不能作为任何地址的有效性证据。");
+  out.push("SMTP 传输级明细已退役。邮箱验证状态及验证方法见第 2 节。");
   out.push("");
   out.push("## 6. 电话与 LinkedIn");
   out.push("");
@@ -286,17 +273,7 @@ export function collectRiskyInventory({ showSql = false, topDomains = 10 } = {})
       companies: toInt(r.companies),
     }),
   );
-  const probeRow = queryRow(SMTP_PROBE_SQL, [
-    "total",
-    "reachable_true",
-    "reachable_false",
-    "empty_codes",
-    "mailfrom_null",
-    "mailfrom_250",
-  ]);
-  const smtpProbe = Object.fromEntries(
-    Object.entries(probeRow).map(([key, value]) => [key, toInt(value)]),
-  );
+  const smtpProbe = null;
   const phoneLinkedin = queryRows(PHONE_LINKEDIN_SQL, [
     "type",
     "status",
@@ -329,7 +306,6 @@ export function collectRiskyInventory({ showSql = false, topDomains = 10 } = {})
           riskyTopDomains: RISKY_TOP_DOMAINS_SQL,
           riskyFit: RISKY_FIT_SQL,
           riskyByWorkspace: RISKY_BY_WORKSPACE_SQL,
-          smtpProbe: SMTP_PROBE_SQL,
           phoneLinkedin: PHONE_LINKEDIN_SQL,
           companyContactChannel: CHANNEL_SQL,
         }

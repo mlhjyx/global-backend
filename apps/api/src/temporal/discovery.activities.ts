@@ -1187,6 +1187,7 @@ export function createDiscoveryActivities(deps: {
         let rejectedCount = 0;
         const providersObserved: string[] = [];
         const providersHit: string[] = [];
+        const providerYields: Array<{ providerKey: string; recordCount: number; costCents: number }> = [];
         for (const item of settled) {
           if (item.status !== 'fulfilled') continue;
           const { key, r } = item.value;
@@ -1237,6 +1238,7 @@ export function createDiscoveryActivities(deps: {
             }
           }
           totalCost += r.costCents;
+          providerYields.push({ providerKey: key, recordCount: r.records.length, costCents: r.costCents });
         }
         const receipt = parseDiscoveryQueryReceipt({
           schemaVersion: 'discovery-query-receipt/v1',
@@ -1261,7 +1263,7 @@ export function createDiscoveryActivities(deps: {
           where: { id: args.runId },
           data: { stats: stats as Prisma.InputJsonValue },
         });
-        if (totalCost > 0) {
+        if (providerYields.length > 0) {
           await transaction.usageLedger.create({
             data: {
               workspaceId: args.workspaceId,
@@ -1275,6 +1277,7 @@ export function createDiscoveryActivities(deps: {
                 queryOrdinal: receipt.queryOrdinal,
                 sourceClass: receipt.sourceClass,
                 providers: receipt.providers,
+                providerYields,
                 accepted: receipt.accepted,
                 quarantined: receipt.quarantined,
                 rejected: receipt.rejected,
@@ -2973,7 +2976,7 @@ export function createDiscoveryActivities(deps: {
           },
         });
         // 获客 vNext W3：run 终结即写边际产出账本（逐 run×源×查询：记录数/新增合格/
-        // 实扣 microusd）。失败/部分完成的 run 也写——花掉的钱与产出的记录不随
+        // 已记录的供应商成本 microusd）。失败/部分完成的 run 也写——成本和产出记录不随
         // 状态消失；唯一键 + ON CONFLICT DO NOTHING 让 finalize 重试不重写。
         await writeSourceYieldLedger(tx, {
           workspaceId: args.workspaceId,

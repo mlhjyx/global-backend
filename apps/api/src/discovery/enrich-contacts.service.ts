@@ -3,7 +3,7 @@ import { RequestContext } from '../auth/request-context';
 import { PrismaService } from '../prisma/prisma.service';
 import { recordPersonalDataAccess } from '../compliance/personal-data-access-audit';
 import type { EnrichCompanyContactsResult } from '../enrichment/waterfall/enrich-company-contacts';
-import type { ContactEnrichmentSafetyService } from '../enrichment/safety/contact-enrichment-safety.service';
+import type { SafetyResultsPort } from '../enrichment/safety/contact-enrichment-safety.composition';
 import { isValidLawfulBasis, stampLawfulBasis } from './compliance/email-verification-gate';
 import type { LawfulBasis } from './provider-contract';
 export const CONTACT_ENRICHMENT_SAFETY_EXECUTOR = Symbol('CONTACT_ENRICHMENT_SAFETY_EXECUTOR');
@@ -18,7 +18,7 @@ export const CONTACT_ENRICHMENT_SAFETY_EXECUTOR = Symbol('CONTACT_ENRICHMENT_SAF
 export class ContactEnrichmentService {
   constructor(
     private readonly prisma: PrismaService,
-    @Optional() @Inject(CONTACT_ENRICHMENT_SAFETY_EXECUTOR) private readonly safety?: Pick<ContactEnrichmentSafetyService, 'executeHttp'>,
+    @Optional() @Inject(CONTACT_ENRICHMENT_SAFETY_EXECUTOR) private readonly safety?: Pick<SafetyResultsPort, 'executeHttp'>,
   ) {}
 
   async enrichContacts(

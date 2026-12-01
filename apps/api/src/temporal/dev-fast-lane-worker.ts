@@ -154,7 +154,7 @@ export async function runDevFastLaneWorker(
     check: () => checkModelGatewayReadiness(process.env),
     onBlocked: dependencyBlocked,
   });
-  const budgetStore = createWorkspaceBudgetStore(prisma);
+  const budgetStore = createWorkspaceBudgetStore();
 
   const registry = new ModelProviderRegistry();
   const gatewayProvider = buildGatewayProvider();

@@ -4,6 +4,7 @@ import { isCanonicalArtifactUuid } from "../../durable-results/artifact/artifact
 import { enrichContactsExecutionBudgetRequestScope } from "../../execution-budget/execution-budget-request-scope";
 import { isValidLawfulBasis } from "../../discovery/compliance/email-verification-gate";
 import type { LawfulBasis } from "../../discovery/provider-contract";
+import type { PrismaService } from "../../prisma/prisma.service";
 import type { ExecutionBroker } from "../../tools/tool-contract";
 import {
   resolveConfiguredFinderProviders,
@@ -28,7 +29,6 @@ import {
 } from "./enrichment-safety.contract";
 import { EnrichmentExecutionQueryRepository } from "./enrichment-execution.repository";
 import type {
-  ContactEnrichmentPreparationDeps,
   ContactEnrichmentResultsAdapterDeps,
   SafetyResultsPort,
 } from "./contact-enrichment-safety.composition";
@@ -131,15 +131,12 @@ function normalizeBypassHttpOptions(
 }
 
 /**
- * Contact enrichment executor used when `LEGACY_EXECUTION_BUDGET_MODE=bypass`.
- * Runs the direct `enrichCompanyContacts` waterfall with stateless per-request
- * technical limits, provider/source_policy gates, suppression/DSR checks, and
- * lawful-basis enforcement without touching legacy `execution_budget_authority`
- * or `tool_budget_account`/`tool_budget_operation` DB locks. Historical read-only
- * execution views remain readable through `EnrichmentExecutionQueryRepository`.
+ * Runs the contact waterfall with per-request technical limits, provider and
+ * source policy gates, suppression and DSR checks, and lawful-basis enforcement.
+ * Historical execution views read the persisted business snapshots.
  */
 export function createBypassContactEnrichmentSafetyExecutor(deps: {
-  readonly prisma: ContactEnrichmentPreparationDeps["prisma"];
+  readonly prisma: PrismaService;
   readonly env?: NodeJS.ProcessEnv;
   readonly broker: ExecutionBroker;
   readonly runWaterfall?: typeof enrichCompanyContacts;

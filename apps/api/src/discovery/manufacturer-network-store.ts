@@ -1,15 +1,11 @@
 import { loadReviewedManufacturerLegalNames } from "./manufacturer-network-identity";
 import { loadCompanyForSuppressionSafeWrite } from "./company-suppression-gate";
 import { Prisma } from "@prisma/client";
-import type { ExecutionBudgetBinding } from "../execution-budget/execution-budget-binding";
-import type { DurableExecutionReceipt } from "../durable-results/durable-execution-receipt";
 import type { DiscoveryV3Dispatch } from "../runtime/discovery-v3-dispatch-contract";
 import type { DiscoveryV3ResultLink } from "./discovery-v3-operation-scope";
-import { ExecutionControlError } from "../execution-budget/execution-control-error";
 import type { ManufacturerSourceConfiguration } from "./providers/manufacturer-network.provider";
 import {
   currentManufacturerEvidence,
-  readManufacturerNetworkEvidence,
   type ManufacturerNetworkEvidence,
 } from "./manufacturer-network-evidence";
 import {
@@ -18,35 +14,6 @@ import {
   manufacturerSourceForUrl,
 } from "./manufacturer-network-sources";
 
-export async function commitManufacturerEvidence(
-  tx: Prisma.TransactionClient,
-  args: { workspaceId: string; companyId: string; runId: string },
-  binding: ExecutionBudgetBinding,
-  evidence: ManufacturerNetworkEvidence,
-  search: DurableExecutionReceipt,
-): Promise<boolean> {
-  if (
-    !readManufacturerNetworkEvidence(evidence) ||
-    evidence.workspaceId !== args.workspaceId ||
-    evidence.companyId !== args.companyId
-  ) {
-    throw new ExecutionControlError("DURABLE_EXECUTION_RECEIPT_SCOPE_MISMATCH");
-  }
-  if (
-    !(await loadCompanyForSuppressionSafeWrite(
-      tx,
-      args.workspaceId,
-      args.companyId,
-    ))
-  )
-    return false;
-  const rows = await tx.$queryRaw<
-    Array<{ stored: boolean }>
-  >`SELECT public.commit_manufacturer_network_evidence_v1(
-    ${args.workspaceId}::uuid, ${args.companyId}::uuid, ${args.runId}::uuid, ${binding.authorityId}::uuid,
-    ${search.operationId}::uuid, ${JSON.stringify(evidence)}::jsonb) AS stored`;
-  return rows[0]?.stored === true;
-}
 /** Only the receipt-backed immutable record is qualified. Raw/canonical JSON is never an authorization marker. */
 export async function loadManufacturerEvidence(
   tx: Prisma.TransactionClient,

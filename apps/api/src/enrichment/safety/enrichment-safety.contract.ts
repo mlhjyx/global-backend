@@ -406,19 +406,24 @@ export function parseEnrichmentExecutionOptions(value: unknown): EnrichmentExecu
 }
 
 
-export interface EnrichmentRuntimeStepRow extends EnrichmentStepContextRow {
-  readonly budget_original_id: string | null; readonly budget_status: string | null; readonly budget_amount_unit: string | null;
-  readonly budget_reserved_microusd: bigint | null; readonly budget_charged_microusd: bigint | null;
-  readonly budget_result_schema: string | null; readonly budget_result_digest: string | null; readonly budget_result_json: unknown;
-  readonly budget_receipt_usage: unknown; readonly budget_receipt_cost_basis: string | null;
-}
+export type EnrichmentRuntimeStepRow = Pick<
+  EnrichmentStepContextRow,
+  "id" | "contact_id" | "contact_ordinal" | "slot_key" | "phase" | "provider" |
+  "tool_id" | "tool_version" | "quote_microusd" | "pricing_version" |
+  "depends_on_slot_key" | "dispatch_phase"
+>;
 export interface EnrichmentRuntimeExecutionRecord {
   readonly view: import('./enrichment-execution.repository').EnrichmentExecutionView;
-  readonly workspaceId: string; readonly companyId: string; readonly entrypoint: "http" | "discovery_run"; readonly businessRunId: string | null;
-  readonly requestSha256: string; readonly admissionRequestSha256: string; readonly accountKey: string;
-  readonly currentAccount: Readonly<{ accountId: string; authorityId: string; generation: number }>;
-  readonly plan: FrozenEnrichmentPlan | null; readonly targetCount: number; readonly executionOptions: EnrichmentExecutionOptions | null;
-  readonly createdAt: string; readonly resultRevision: number; readonly resultSnapshot: unknown; readonly steps: readonly EnrichmentRuntimeStepRow[];
+  readonly workspaceId: string;
+  readonly companyId: string;
+  readonly entrypoint: "http" | "discovery_run";
+  readonly businessRunId: string | null;
+  readonly plan: FrozenEnrichmentPlan | null;
+  readonly targetCount: number;
+  readonly createdAt: string;
+  readonly resultRevision: number;
+  readonly resultSnapshot: unknown;
+  readonly steps: readonly EnrichmentRuntimeStepRow[];
 }
 
 export const CONTACT_ENRICHMENT_RESULT_REASONS = Object.freeze([
