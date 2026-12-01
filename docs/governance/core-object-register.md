@@ -68,7 +68,7 @@
 | `SOC-FE-005` | 系统控制与诊断 | BuildRun、TaskAttempt、Spend、ProviderHealth、Incident | 普通用户看业务摘要；运营看受控诊断 | `OWN-OPS` + 技术 Owner |
 | `SOC-FE-006` | 外部执行副本 | CRM、Chatwoot、渠道发布记录 | 平台业务对象仍为 SoR；外部只保留副本/回执 | `OWN-SAAS-PLATFORM` |
 
-前端隐藏字段或按钮不构成授权。任何对象动作至少需要服务端返回有效权限/allowed actions 和安全拒绝语义。Phase 4 的目标矩阵见 [权限与数据可见性候选](../frontend/06-permissions-and-data-visibility.md)；Gate 4 批准也不会补出尚不存在的服务端合同。
+前端隐藏字段或按钮不构成授权。任何对象动作至少需要服务端返回有效权限/allowed actions 和安全拒绝语义。Phase 4 的目标矩阵见 [权限与数据可见性候选](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/06-permissions-and-data-visibility.md)；Gate 4 批准也不会补出尚不存在的服务端合同。
 
 ## 4. 当前已建生命周期
 

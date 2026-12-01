@@ -39,14 +39,12 @@ updates:
           - "@astrojs/*"
           - "@fontsource/*"
           - "@fontsource-variable/*"
-          - "@playwright/*"
           - "playwright"
           - "axe-core"
           - "chrome-launcher"
           - "lighthouse"
           - "sharp"
           - "vite"
-          - "vitest"
         update-types: [minor, patch]
       observability-runtime:
         applies-to: version-updates

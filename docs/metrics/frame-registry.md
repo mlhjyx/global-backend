@@ -52,11 +52,6 @@
 5. **许可与合规**：逐源登记 license/ToS；FR `diffusionCommerciale=false`、BE「个人数据不得直接营销」、DE/IT 邮件事先同意是硬门；抓取前过 robots/ToS 审查；单源 kill switch（`status=PAUSED`）。
 6. **不采购**：NL KVK、IT 完整登记簿、NZ 审批、OpenCorporates 等付费/申请路径在本阶段只登记不执行；任何采购需产品负责人逐次批准。
 
-## 4. 与计划任务卡的对应
-
-- 本页 + JSON + 校验器 = ch01 **PR-10**（frame 注册 schema 与导入器）的 v1 交付：schema/校验/登记就绪；DB 表（`frame_registry`/`frame_snapshot`）与适配器属 PR-11/PR-12。
-- 召回口径（T1-002/T1-003）与 CR（T1-001）使用本矩阵选 frame；接入进度以 JSON 的 `status` 为准，不以本页文字为准。
-
 ## 5. 变更流程
 
 frame 新增/状态变更 = 改 JSON 并在 PR 中说明来源与许可；校验器必须在 CI/本地通过（`node scripts/metrics/frame-registry.mjs`）。删除 frame 用 `status=RETIRED`，不删行。

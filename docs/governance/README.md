@@ -37,16 +37,5 @@ Release Bundle 的 shape 检查不等于 authenticity 检查。`CHECK_RUN / GITH
 ## 2. 唯一事实规则
 
 - Registry 只存索引和关系，不复制完整产品论证、实现细节或测试内容。
-- `docs/frontend/` 只消费这些 ID，不得另建能力、对象或状态清单。
 - 未指派的 SaaS、前端、设计、数据、QA、运营和安全责任继续显示为 `UNASSIGNED`，不得用 Codex 或模糊“团队”代填。
-- 阶段审批结论必须收口到当前 Registry/规范；审批过程、作者 dry-run 和临时报告默认留在 PR。
 - 删除或替代承重文档前，必须先确认唯一事实已被当前 Owner 承接，并取得用户授权。
-
-
-## 3. 当前边界
-
-- `DEC-FE-P4-001..011`、`DEC-FE-P5-001..010`、`DEC-FE-P6-001..012`、`DEC-FE-P7-001..012` 和仍适用的 `DEC-FE-P8-*` 结论保留在[冲突登记](conflict-register.md)。
-- [独立站管理 Capability Pack](../frontend/modules/independent-site-management/README.md)是当前唯一详细产品域包。
-- 其他非 Site 域只在[能力登记](capability-register.md)和[页面目录](../frontend/04-page-and-capability-catalog.md)保留地图级覆盖，仍为 `MAP_COMPLETE / NOT_DEV_READY`。
-- [OSS / 外部能力注册表](../backend/oss-registry.md)保留 32 项当前决定，但不等于依赖、部署或生产许可。
-- `BLK-FE-001..007`、`GAP-FE-P6-001..012`、全部 OSS 准入门、独立人工验收和首个真实 Release 前置门继续有效。

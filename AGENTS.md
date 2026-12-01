@@ -10,7 +10,7 @@
 按事实主题确定权威来源，冲突时以以下顺序核验。
 
 1. 仓库代码、机器合同和迁移；
-2. [`docs/product-scope.md`](docs/product-scope.md)、[`docs/status/current.md`](docs/status/current.md)、[`docs/architecture/current.md`](docs/architecture/current.md)、[`docs/adr/registry.md`](docs/adr/registry.md)、[`docs/status/release-plan.md`](docs/status/release-plan.md)；
+2. [`docs/product-scope.md`](docs/product-scope.md)、[`docs/status/current.md`](docs/status/current.md)、[`docs/architecture/current.md`](docs/architecture/current.md)、[`docs/adr/registry.md`](docs/adr/registry.md)；
 3. 当前外部系统与运行证据；
 4. Git 历史与历史证据；
 5. 历史聊天、旧分支、旧 worktree、Word、原型和记忆。

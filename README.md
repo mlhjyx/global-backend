@@ -3,7 +3,7 @@
 本仓包含两个产品面：
 
 - **买家智能与机会资格后端**：多源发现 → 身份解析 → 证据/权利 → 意向信号 → 决策人与邮箱验证 → 六维评分 → `LeadQualifiedPackage`。边界止于交付包（ADR-001）；身份/Campaign/触达/QGO/归因归外部 SaaS。
-- **Site Builder 独立站建设子系统**：注册引导 → 资料/素材/KB → 有界 AI Task + Temporal 固定 DAG → SiteSpec → Astro 静态站。Site Builder M1 已完成阶段收口；获客侧新增开发冻结已解除。下一项施工必须以当前状态、owner、合规/成本门和验收证据重新选择，不能从历史路线自动继承授权。
+- **Site Builder 独立站建设子系统**：注册引导 → 资料/素材/KB → 有界 AI Task + Temporal 固定 DAG → SiteSpec → Astro 静态站。
 
 先从 [项目文档门户](docs/README.md) 选择任务。源码接线、模型策略和运行开关见 [当前架构](docs/architecture/current.md)，运行入口见 [当前系统](docs/status/current.md)。
 
@@ -53,7 +53,7 @@ pnpm --filter @global/contracts build
 pnpm --filter @global/api build          # 包含 TypeScript 类型检查
 ```
 
-### 开发循环三档
+### 开发运行方式
 
 按任务需要的**最小一档**起，不必常驻全部容器：
 

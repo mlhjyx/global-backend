@@ -3,7 +3,6 @@ module global.local/temporal-platform-server
 go 1.26.4
 
 require (
-	github.com/golang-jwt/jwt/v4 v4.5.2
 	go.temporal.io/api v1.62.8
 	go.temporal.io/server v1.31.2
 	google.golang.org/grpc v1.83.2
@@ -86,6 +85,7 @@ require (
 	github.com/go-sql-driver/mysql v1.9.0 // indirect
 	github.com/gocql/gocql v1.7.0 // indirect
 	github.com/gogo/protobuf v1.3.2 // indirect
+	github.com/golang-jwt/jwt/v4 v4.5.2 // indirect
 	github.com/golang/mock v1.6.0 // indirect
 	github.com/golang/snappy v0.0.4 // indirect
 	github.com/google/gnostic-models v0.7.0 // indirect

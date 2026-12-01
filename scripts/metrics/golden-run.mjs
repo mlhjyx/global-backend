@@ -3,7 +3,7 @@
 // script side). Zero model calls: it compares a frozen prediction snapshot
 // against adjudicated human labels and enforces the gates.
 //
-//   node scripts/metrics/golden-run.mjs --set evals/golden-discovery/fixtures/replay-demo
+//   node scripts/metrics/golden-run.mjs --set "/path/to/golden-set"
 //   node scripts/metrics/golden-run.mjs --set <dir> --baseline previous-run.json --out run.json
 //
 // Set layout (all JSON):

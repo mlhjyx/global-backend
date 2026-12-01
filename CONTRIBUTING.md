@@ -17,7 +17,7 @@
 
 ## 本地验证
 
-按 [本地起步](README.md#本地起步) 安装、生成 Prisma Client 和构建。按影响范围核对 [数据库 CI 检查](docs/backend/ci-gates.md) 与 [契约接入](packages/contracts/README.md)。实际 provider、费用和客户数据验证按 AGENTS.md §5 的权限执行。
+按 [本地起步](README.md#本地起步) 冻结安装、生成 Prisma Client、构建契约和 API。根据影响范围核对 [数据库 CI 检查](docs/backend/ci-gates.md)、镜像启动和 Temporal Go 编译。契约接入见 [共享契约包](packages/contracts/README.md)。实际 provider、费用和客户数据验证按 AGENTS.md §5 的权限执行。
 
 
 ## Pull Request

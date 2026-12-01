@@ -330,7 +330,7 @@ Bootstrap 由产品 owner/用户做**成对比较**（v3.2 §27.5）：
 3. **编排单测**：复用 PR #73 的 mock `proxyActivities` harness——`siteBuilderWorkflow` 分支覆盖：scope 增量重跑 / 单素材失败不阻断 / 预算超限暂停 / 质量环 ≤3 轮出环 / 同 site 并发去重 / **补偿 / 取消 / provider 回退**。
 4. **集成（本地真库）**：intake→demo v0 全链、素材状态机（presign→commit→处理→引用对账）、spec PATCH→秒级重渲染、**RLS/FORCE RLS 隔离证明**（`APP_DATABASE_URL` app_user 跑 + is_superuser guard，复用既有先例）。
 5. **真机 verify（真实数据无 sandbox）**：PostgreSQL/FORCE RLS、MinIO、Docling、BGE-M3、Gateway、Sharp、Astro、Playwright/Lighthouse。每里程碑一份 `verify-site-builder-m{N}.mts`——M0=真网关真构建出真预览 URL 并可访问；M1=Golden 一家全管线；M2=发布门+域名绑定干跑。
-6. **契约测试**：OpenAPI diff/schema 快照 + [07](07-api-contract-draft.md) 示例作 contract fixtures、**SiteSpec fixtures**、**Renderer 兼容**、**capability snapshot**——防接口与渲染契约无声漂移（前端依赖面，ADR-014）。
+6. **契约测试**：OpenAPI diff/schema 快照 + [07](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/07-api-contract-draft.md) 示例作 contract fixtures、**SiteSpec fixtures**、**Renderer 兼容**、**capability snapshot**——防接口与渲染契约无声漂移（前端依赖面，ADR-014）。
 7. **安全测**：恶意文件、解码炸弹、SSRF、prompt injection、XSS、外呼域、撤权与下架。R1-safety ① 已锁定 Renderer 子进程 env 精确 allowlist、临时目录/文件权限、成功/异常双路径清理，并以真 Astro build 证明产物可用且父进程密钥未进入子进程。R1-safety ② 已用单测与真机覆盖公网 `/md`+`/crawl`、无二次 DNS pinning，以及 private/loopback/metadata/IPv4-mapped/redirect-to-metadata 负向。
 
 ## 6. 里程碑评测门与测试泳道
@@ -358,7 +358,7 @@ Bootstrap 由产品 owner/用户做**成对比较**（v3.2 §27.5）：
 | 护栏 | hallucination、identity rejection、a11y/performance、abuse/takedown |
 
 - 访客分析受 region/consent 控制；**询盘正文与个人信息不得进入分析事件**。
-- **Search Console、Safe Browsing 状态监控**按 [06](06-security-abuse.md) 后续接入；sitemap/canonical/hreflang/JSON-LD/OG 继续归 **SEO/QA**（`seo_review` task）（v3.2 §22.3）。
+- **Search Console、Safe Browsing 状态监控**按 [06](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/06-security-abuse.md) 后续接入；sitemap/canonical/hreflang/JSON-LD/OG 继续归 **SEO/QA**（`seo_review` task）（v3.2 §22.3）。
 
 ## 8. CI 边界
 
@@ -389,7 +389,7 @@ CI 只跑**纯单测 + 契约快照**（仓库规矩，无 DB/网络）；集成
 
 ## 完成定义（DoD）— M0-M3 分层验收门（v3.2 §33 回写 · DOC-12 补漏）
 
-> **只有分层全部满足才能说 M1 完成**——"页面看起来不错"不能替代可靠性、安全与发布合同。本节是**跨里程碑的正式验收契约**（此前散在 v3.2 §33、未分发，completeness-critic 查漏后补回）。多数条目的**机制真值在他处**（R0 审计见 [09 §10](09-m1-implementation-design.md)、MF-0 见 [14](14-media-foundation-mf0.md)、组件/契约见 [04](04-sitespec-contract.md)、模型门见 [10](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/10-model-selection-study.md)、发布治理见 [06](06-security-abuse.md)/[05](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/05-deployment-hosting.md)）；本清单是**统一的"是否可发布"门**，按 ID 引 ADR。
+> **只有分层全部满足才能说 M1 完成**——"页面看起来不错"不能替代可靠性、安全与发布合同。本节是**跨里程碑的正式验收契约**（此前散在 v3.2 §33、未分发，completeness-critic 查漏后补回）。多数条目的**机制真值在他处**（R0 审计见 [09 §10](09-m1-implementation-design.md)、MF-0 见 [14](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/14-media-foundation-mf0.md)、组件/契约见 [04](04-sitespec-contract.md)、模型门见 [10](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/10-model-selection-study.md)、发布治理见 [06](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/06-security-abuse.md)/[05](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/05-deployment-hosting.md)）；本清单是**统一的"是否可发布"门**，按 ID 引 ADR。
 >
 > **as-built 注记（2026-07-16）**：#121/#123/#124 已完成无条件 Demo、禁虚构身份、业务邮箱隔离、真取消与失败保站；#126 已补齐 `buildId`、intake 幂等、Temporal 启动证据和 Swagger/OpenAPI，并以单测、真 PostgreSQL 与真实 Temporal probe 覆盖 DoD-1 第一项。
 

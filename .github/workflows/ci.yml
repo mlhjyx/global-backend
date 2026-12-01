@@ -179,6 +179,9 @@ jobs:
       - name: Install (frozen lockfile)
         run: pnpm install --frozen-lockfile
 
+      - name: Prisma generate
+        run: pnpm --filter @global/db generate
+
       - name: Prisma drift gate
         run: node packages/db/scripts/prisma-drift-gate.mjs
 

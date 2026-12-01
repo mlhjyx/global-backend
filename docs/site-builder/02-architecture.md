@@ -29,7 +29,7 @@
 - **生产期平面**：Demo v0 继续由确定性 1.0 spec 路径生成；M1-e-B 的新历史已从六个 approved Family 中确定性选择 Family/Blueprint/DesignBrief，再按冻结素材、文案与事实证据受控组合，产出 SiteSpec 1.1 与 ReleaseManifest v2。模型只能建议冻结候选 ID；props 由服务端 adapter 纯函数生成。两阶段共同硬约束：不抓 Readdy（ADR-019）、不读原始参考页/模板源码、不生成任意前端代码（护 D1）。
 - **两平面不可混合的四条理由**：① 设计研究需大量截图迭代，不适合 Demo 低延迟路径；② 来源许可有边界，不可在生产数据路径动态取用；③ 开发期靠**人工批准 PR**，生产期须**可重放/可计费/可降级**；④ 运行时自由设计会破坏 SiteSpec 白名单 / 缓存 / 可回归性。
 
-> 开发期设计智能工厂的详设归 [13 号领域模型](13-design-domain-model.md)；[14 号](14-media-foundation-mf0.md)只承载媒体地基。DI-0 提供版本化 `DesignCatalog` 合同，M1-e-B 已在该 seam 上发布六个正式目录条目并接入生产消费者；DesignEvaluation 的运行时生产仍留给 M1-f。v3.2 的原始设计判断保持为历史输入，施工状态以 09、13、14 号为准。
+> 开发期设计智能工厂的详设归 [13 号领域模型](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/13-design-domain-model.md)；[14 号](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/14-media-foundation-mf0.md)只承载媒体地基。DI-0 提供版本化 `DesignCatalog` 合同，M1-e-B 已在该 seam 上发布六个正式目录条目并接入生产消费者；DesignEvaluation 的运行时生产仍留给 M1-f。v3.2 的原始设计判断保持为历史输入，施工状态以 09、13、14 号为准。
 
 ## 1. 模块与目录
 

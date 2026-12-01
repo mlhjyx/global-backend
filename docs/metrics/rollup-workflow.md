@@ -1,4 +1,4 @@
-# 度量聚合工作流（PR-03）
+# 度量聚合与回填
 
 > 文档 ID：`METRICS-ROLLUP-001`
 > 版本：`v1.0`（2026-11-09）
@@ -59,9 +59,3 @@ node --import tsx apps/api/scripts/measurement-rollup.mts --backfill-days 180
   `ensure-acquisition-schedule.mts` 的模式与 R4 治理），属后续运维批次；期间用上面的命令
   手动运行或回填。手工触发可直接在 Temporal UI/客户端以 `measurementRollupWorkflow` +
   `{ day: 'YYYY-MM-DD' }` 启动。
-
-## 5. 与 PR-04/05 的衔接
-
-度量 API（PR-04）将读取 `metric_observation`/`metric_rollup_*` 提供 `/metrics/*`；看板（PR-05）
-只消费 API，不再重算。源记分卡日任务（PR-06 余量）落地后，T1-008/T1-009 的滚动窗口实现
-可与 `source_scorecard_daily` 对账（差异 >1% 视为 SQL bug）。

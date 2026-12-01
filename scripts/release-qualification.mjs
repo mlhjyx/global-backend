@@ -180,6 +180,7 @@ const LEAF_JOBS = [
     scope: "run_db",
     steps: [
       "Install (frozen lockfile)",
+      "Prisma generate",
       "Prisma drift gate",
       "Migration integrity gate（G2）",
       "RLS catalog gate（G5）",

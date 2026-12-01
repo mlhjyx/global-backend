@@ -1,7 +1,7 @@
 # 通用操作产物的对象存储：寻址、复用、保留期与擦除
 
 > 生命周期：`GUIDE`
-> 生命周期依据：2026-10-14 产物对象 TTL 不随复用刷新的修复，2026-10-15 擦除改为按桶列出该键全部版本；设计权威仍是 [Execution Budget Authority 与大型结果耐久重放设计](../architecture/execution-budget-authority-artifact-replay-design.md)，本页只记录 as-built 的存储行为与运维边界
+> 结算与排错见[预算账本状态](execution-budget-ledger-states.md)。
 
 受管工具的大结果（页面抓取、渲染、HTTP 响应、制裁名单下载）不进数据库，而是作为**产物对象**写进专用 S3 桶（本机是 MinIO，桶 `GENERIC_OPERATION_ARTIFACT_S3_BUCKET`），数据库只存小清单（`generic_operation_artifact`）和闭合引用。本页说明对象怎样寻址、复用时发生什么、两套保留期如何对齐、擦除怎样找到每一个版本，以及哪些失败会留下什么痕迹。代码在 `apps/api/src/durable-results/artifact/`。
 

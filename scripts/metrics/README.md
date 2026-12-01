@@ -32,7 +32,7 @@ node scripts/metrics/metrics-lint.mjs [--json] [--dir docs/metrics/dictionary]
 node scripts/metrics/metrics-snapshot.mjs [--json] [--workspace <uuid>] [--out observations.json]
 node scripts/metrics/report.mjs --kind weekly|monthly --snapshot observations.json [--period <label>] [--out report.md] [--out-json report.json]
 node scripts/metrics/source-scorecard.mjs [--days 30] [--json] [--out scorecard.json]
-node scripts/metrics/golden-run.mjs --set evals/golden-discovery/fixtures/replay-demo [--baseline run.json] [--json]
+node scripts/metrics/golden-run.mjs --set "/path/to/golden-set" [--baseline run.json] [--json]
 node scripts/metrics/reply-rate.mjs --input counts.json [--json]
 node scripts/metrics/reply-rate.mjs --check statement.txt
 ```

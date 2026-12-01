@@ -30,7 +30,7 @@ rm -rf node_modules apps/*/node_modules packages/*/node_modules
 pnpm install --frozen-lockfile                   # 按 CI 的方式重装：update 会额外链接 .bin，使部分测试本地假失败
 pnpm audit --prod --registry=https://registry.npmjs.org --json   # 与基线 source.command 一致；目标零 advisory
 node scripts/supply-chain-source-policy.mjs validate-sources --repository-root .
-pnpm --filter @global/api build && pnpm --filter @global/api test
+pnpm --filter @global/api build && pnpm --filter @global/api lint
 ```
 
 - 大版本升级（`dependabot.yml` 的 `ignore` 清单：astro、`@nestjs/*`、fast-xml-parser、`@types/node`）不进批量 PR，各自单独立项。

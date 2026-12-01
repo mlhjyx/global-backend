@@ -1,4 +1,4 @@
-# 度量告警：阈值与新鲜度（ch01 PR-05）
+# 度量告警：阈值与新鲜度
 
 > 文档 ID：`METRICS-ALERTS-001`
 > 生命周期：`GUIDE`
@@ -11,7 +11,7 @@
 - **新鲜度（freshness）**：某指标的最新数据（观测 `window_end` 或 rollup 桶结束时刻）距今超过上限，说明聚合/采集停摆。
 
 规则文件：[`alerts/rules.v1.json`](alerts/rules.v1.json)（`measurement-alerts/v1`），随 PR 变更、经
-`scripts/metrics/metrics-lint.mjs` 提交期校验。评估器：`apps/api/src/measurement/alerts.ts`（纯函数）；
+`scripts/metrics/metrics-lint.mjs` 可本地校验。评估器：`apps/api/src/measurement/alerts.ts`（纯函数）；
 命令：`apps/api/scripts/measurement-alerts.mts`。
 
 **非目标**：不落库、不发送任何通知（邮件/IM/站内信）、不在请求路径上运行。告警的持久化与渠道投递
@@ -101,10 +101,8 @@ node --import tsx apps/api/scripts/measurement-alerts.mts --rules docs/metrics/a
 `G-007 metric_freshness_hours` 指标本身仍是 DRAFT（未计算），所以新鲜度告警直接基于原始表时间戳，
 不依赖该指标。
 
-## 与门禁的关系
+## 规则校验
 
 - `scripts/metrics/metrics-lint.mjs` 校验规则文件：schema、id 唯一、指标存在、owner/severity 词表、
   kind 专属字段与取值域；阈值规则缺 `stratumEquals`、mean 缺 `lookbackBuckets`、rollup 新鲜度缺
   `granularity` 都会被拒。
-- `apps/api/src/measurement/alerts.spec.ts` 覆盖评估语义（阈值严格比较、版本选择、均值、样本下限、
-  分层过滤、新鲜度、退出码），并断言 checked-in 规则引用的指标都在字典里——规则文件变的时候测试会咬。

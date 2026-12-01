@@ -9,7 +9,7 @@
 > 设计文档。研究结论（2025-2026 现状）+ 落地设计。**免费优先**：凡付费源，给出免费/绕付费的技术手段，或诚实标注「确无免费路径」+ 开源自建替代。
 > 主用户场景：**中国制造业工厂/外贸企业找海外买家并成单**（platform 是「出海企业增长后端」）。
 > 每条研究结论过一遍对抗式核验（专门枪毙「声称免费其实付费/ToS 禁止」）。真实 URL 内联。
-> 关联：[discovery-sources.md](../backend/discovery-sources.md)（多源蓝图，本文更新其「海关公司级只能付费」旧结论）· [discovery-architecture.md](discovery-architecture.md)（四层/ToolBroker）· [positioning-and-acquisition-backlog.md](positioning-and-acquisition-backlog.md)（六维评分与历史 backlog）。
+> 关联：[discovery-sources.md](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/backend/discovery-sources.md)（多源蓝图，本文更新其「海关公司级只能付费」旧结论）· [discovery-architecture.md](discovery-architecture.md)（四层/ToolBroker）· [positioning-and-acquisition-backlog.md](positioning-and-acquisition-backlog.md)（六维评分与历史 backlog）。
 
 ## 0. 核心反转：一行 `info@` + 总机号 ≠ 线索
 

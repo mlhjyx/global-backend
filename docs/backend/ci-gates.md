@@ -18,18 +18,16 @@
 # G1（一次性库；见 prisma-schema-drift.md）
 node packages/db/scripts/prisma-drift-gate.mjs
 
-# G2 / G5：同一口径——先建一次性库，再指 PRISMA_CIGATE_FROM_URL
-docker exec global-postgres psql -U global -d postgres -c 'CREATE DATABASE prisma_drift_scratch;'
-PRISMA_CIGATE_FROM_URL='postgresql://global:<pw>@localhost:5432/prisma_drift_scratch' \
-  node packages/db/scripts/migration-integrity-gate.mjs
-PRISMA_CIGATE_FROM_URL='postgresql://global:<pw>@localhost:5432/prisma_drift_scratch' \
-  node packages/db/scripts/rls-catalog-gate.mjs
+# G2 / G5：同一口径——先设置 DATABASE_URL 再生成客户端
+pnpm --filter @global/db generate
+node packages/db/scripts/migration-integrity-gate.mjs
+node packages/db/scripts/rls-catalog-gate.mjs
 
 # G17（静态扫描）
 node scripts/governance-unsafe-raw-sql.mjs verify
 ```
 
-G2/G5 都会向目标库 `migrate deploy`，脚本只接受一次性库名（`*_test` / `*_scratch` / `prisma_drift_*`），拒绝落到共享 `global_dev`。
+执行前设置 `DATABASE_URL` 指向带 pgvector 的一次性库。G2/G5 都会向目标库执行 `migrate deploy`，脚本只接受一次性库名（`*_test` / `*_scratch` / `prisma_drift_*`）。
 
 ## 基线怎么改
 
