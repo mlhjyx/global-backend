@@ -58,13 +58,15 @@
 - 数据库迁移一律前向 Additive，设 `lock_timeout`；新约束先 `NOT VALID` 再单独校验。`SECURITY DEFINER` 函数保持 `SET search_path = pg_catalog, public, pg_temp`，末尾的 `pg_temp` 不可删。
 - 出网只能经 ToolBroker 与 source policy；执行 SSRF/global-unicast、redirect 逐跳重验、凭据剥离、超时、字节上限、预算和幂等门。已登记的例外：robots.txt、DNS、模型网关与 outbox webhook 四类（#51，见 [as-built 架构](docs/architecture/current.md) §8 第 2 项），以及制裁名单运营刷新（`apps/api/scripts/refresh-sanctions-lists.mts`，#629，PRD4-D9）：后者不经 ToolBroker 持有调用与预算回执，仍受 source_policy 与 net-guard 约束。
 - API 唯一真值是 code-first [`packages/contracts/openapi/openapi.json`](packages/contracts/openapi/openapi.json)。文档引用 operationId，不手抄 path/operation 总数。
-- 所有 GitHub Actions 外部 `uses:` 必须锁定已从官方 tag 只读解析的 40 位 commit SHA，并保留人类可读的版本注释。治理脚本、机器政策、schema、runtime evidence 与 release 目录必须保持在 CODEOWNERS 最终规则块内。
+- 所有 GitHub Actions 外部 `uses:` 必须锁定已从官方 tag 只读解析的 40 位 commit SHA，并保留人类可读的版本注释。治理脚本、机器政策、schema、runtime evidence 与镜像发布脚本必须保持在 CODEOWNERS 最终规则块内。
 
 ## 7. Provider、追踪、证据与发布
 - Provider 当前机器真值为 [`docs/governance/provider-registry.json`](docs/governance/provider-registry.json)，人类页由 `pnpm governance:providers` 生成。修改 seed key、SourceClass 或默认 enablement 时同步核对注册表。
 - Capability → Core Object → operationId → code → test → Scenario 的机器链位于 [`docs/governance/delivery-traceability.json`](docs/governance/delivery-traceability.json)。已退役的测试 anchor 对应历史提交。
 - RuntimeEvidence 必须满足 [`runtime-evidence.schema.json`](docs/governance/runtime-evidence.schema.json)，包含 commit、environment、verified_at、valid_until、evidence_kind、result 与 artifact_digest。到期证据自动降为 `HISTORICAL`，不能用于晋级。
-- `PILOT`/`GA` 必须同时拥有当前 PASS RuntimeEvidence 与有效 Release Bundle。每条机器追踪链须声明 `required_evidence_kinds`，Release Bundle 的 `traceability_bindings` 必须把同一 chain、capability 与同一 evidence set 精确绑定。Release Bundle 使用 [`release-bundle.schema.json`](docs/governance/release-bundle.schema.json)，并分别记录机器检查、独立 reviewer、用户授权和 merge-method provenance。**晋级 provenance（PRD4-D12，2026-11-11 拍板）**：`external_provenance.status=OWNER_SIGNED`（verifier=`PRODUCT_OWNER_SSH_SIGNATURE`）指向 `docs/releases/authorizations/*.authorization.json` 的**产品负责人 SSH 签名回执**；回执绑定 release bundle 摘要（`external_provenance` 字段除外）、implementation commit、证据集、签名时从 GitHub 回读的必需 check 结论与独立审查记录。验证器离线重算全部绑定并验签（公钥 pin 在 [`release-authority-keys.json`](docs/governance/release-authority-keys.json)），实现见 `scripts/release-authorization.mjs`。`EXTERNAL_UNVERIFIED` 仍阻断 `PILOT`/`GA`，自证的 `VERIFIED`、URL 或模板继续被拒绝；未来的独立外部 readback verifier 另立状态接入，不开放由 bundle 调用者注入"已信任"的旁路。RuntimeEvidence 与 Release Bundle 仍都是晋级条件。
+- `main` 每次更新后自动构建、冒烟并把 API/Worker 镜像推到 GHCR，以完整提交 SHA 打标签。
+- 本机切换由运维使用 `gctl switch-backend ghcr.io/mlhjyx/global-backend:<完整SHA> --note "<原因>"`，实际运行钉住 digest。
+- Temporal 平台镜像按需手动发布。部署与 `PILOT`/`GA` 晋级仍需相应的运行证据和单独授权。
 - CI 运行基础构建、契约、ESLint 和 G17，按改动路径运行数据库、镜像和 Temporal Go 检查，另有密钥扫描。不得为过 CI 删除历史、改写 evidence 或把文件移出受控范围。
 
 ## 8. 模型、评测与费用

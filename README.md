@@ -34,6 +34,12 @@ infra/               searxng 等本地服务配置
 docker-compose.yml   10 服务：PG/Redis/new-api/openox-video-compat/crawl4ai/MinIO/MinIO bootstrap/embeddings/Docling/SearXNG
 ```
 
+## 镜像发布
+
+`main` 更新后自动构建并冒烟，通过后按完整提交 SHA 推送到 `ghcr.io/mlhjyx/global-backend`。
+本机切换由运维执行 `gctl switch-backend ghcr.io/mlhjyx/global-backend:<完整SHA> --note "<原因>"`。
+Temporal 平台镜像按需手动发布。部署仍用固定摘要。详见 [CI 与发布说明](docs/backend/ci-merge-automation.md#镜像发布)。
+
 ## 本地起步
 
 宿主是 xin（原生 Ubuntu 26.04），WSL 已于 2026-09-23 停用，xin 是唯一开发与运行机器。本机起停服务、密钥位置与已知陷阱以 `/global/AGENTS.md` 与工作区 RUNBOOK（§0 速查）为准；其中的工作区工具 `gctl`（`/global/local-config/bin/gctl`）封装了下面各档所需的 launcher 与 `--env-file` 注入 —— **裸跑 `docker compose -p global up -d` 会因缺少必需变量失败**。

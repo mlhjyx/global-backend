@@ -12,7 +12,7 @@
 
 - [本地起步](../README.md#本地起步)与[独立工作树](backend/worktree-management.md)提供安装、构建和工作树操作入口。
 - [数据库检查](backend/ci-gates.md)与 [Prisma 漂移](backend/prisma-schema-drift.md)说明迁移、RLS 和静态 SQL 检查的运行方法。
-- [开发候选镜像](backend/development-candidate-admission.md)与[开发快速通道](backend/dev-fast-lane.md)说明各自的启动条件和隔离范围。
+- [开发快速通道](backend/dev-fast-lane.md)说明本机 Worker 的启动条件和隔离范围。
 - [依赖刷新](backend/dependency-refresh.md)与[生产依赖审计](security/README.md)说明依赖维护和[审计基线](security/production-dependency-audit-baseline.json)的用途。
 - [可观测性](backend/ai-observability.md)说明本机诊断环境与数据保留。
 - [Provider 注册表](backend/provider-registry.md)与[行业词表](backend/vocab-taxonomy.md)说明当前来源及分类配置。
@@ -29,6 +29,8 @@
 
 ## 机器登记与发布
 
-- [治理登记](governance/README.md)、[发布资格](backend/ci-merge-automation.md)和 [Bundle 模板](templates/release-bundle.template.json)供当前发布流程查阅。
+- `main` 更新后自动构建 API/Worker 镜像，完整提交 SHA 作为 GHCR 标签。Temporal 平台镜像按需手动发布。
+- 本机由运维使用 `gctl switch-backend ghcr.io/mlhjyx/global-backend:<完整SHA> --note "<原因>"` 切换。见 [CI 与发布说明](backend/ci-merge-automation.md#镜像发布)。
+- [治理登记](governance/README.md)记录能力、运行证据与产品决策的归属。
 - [决策登记](adr/registry.md)记录架构决定和现行边界。[外部能力登记](backend/oss-registry.md)供代码索引评测定位。
 - [平台抓取预算规格](implementation-records/platform-channel-crawl-budget-authority.md)和 [OpenCorporates 来源说明](research/buyer-intelligence-v3.md)供现有策略工件与 Provider 登记追溯。

@@ -46,7 +46,6 @@
     "worktree:new": "node scripts/create-worktree.mjs",
     "worktree:inventory": "node scripts/worktree-inventory.mjs",
     "governance:providers": "node scripts/governance-verify.mjs generate-provider-doc",
-    "governance:release": "node scripts/governance-verify.mjs render-release",
     "skills:generate": "pnpm exec tsx scripts/generate-skill-catalog.mts",
     "skills:validate": "pnpm exec tsx scripts/validate-skills.mts",
     "memoryctl": "node scripts/memoryctl.mjs",

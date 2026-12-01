@@ -24,14 +24,13 @@
 | 机器合同                                                                                          | 负责的硬门                                                                                                                                                                                                                                                           |
 | ------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`provider-registry/v1`](provider-registry.json)                                                  | Provider key、SourceClass、default enablement、许可、个人数据、call gate 与 test/evidence anchor；生成[人类页](../backend/provider-registry.md)                                                                                                                      |
-| [`delivery-traceability/v1`](delivery-traceability.json)                                          | Capability→Object→operationId→code→test→Scenario→指定 kind 的 fresh Evidence；`PILOT/GA` 另须把同一 chain/capability/evidence set 精确绑定的 Release Bundle                                                                                                          |
+| [`delivery-traceability/v1`](delivery-traceability.json) | Capability→Object→operationId→code→test→Scenario→指定 kind 的 fresh Evidence |
 | [`runtime-evidence/v1`](runtime-evidence.schema.json)                                             | commit、environment、验证窗口、kind、result 与 artifact digest；到期只作 historical                                                                                                                                                                                  |
-| [`release-bundle/v1`](release-bundle.schema.json)                                                 | Scope、Promise、Source、Evidence、Operations、Data、Rollback、Guide、Learning，以及相互独立的机器/reviewer/用户授权/merge 声明与 `external_provenance`；当前无独立 readback verifier，所有 `PILOT/GA` 保持 fail closed                                               |
 | [`app-user-table-privileges/v1`](app-user-table-privileges.json)                                  | `public` 下每张表上 `app_user` 的权限（含只授在列上的）与属主对新表的默认权限（只读）。改表或授权时同步核对清单与迁移，新表写入须显式授权                    |
 
-不再维护逐文件登记或阶段工作包；普通文档导航由[项目门户](../README.md)承担，文件历史与审批 provenance 由 Git 和 PR 承担。真实发布所需字段、证据与学习回写要求由 Release Bundle 机器合同承重。
+普通文档导航由[项目门户](../README.md)承担。文件历史与审批记录由 Git 和 PR 承担。
 
-Release Bundle 的 shape 检查不等于 authenticity 检查。`CHECK_RUN / GITHUB_REVIEW / SIGNED_AUTHORIZATION`、merge parent 和 `evidence_ref` 在 bundle 中都是声明；`PILOT`/`GA` 晋级要求产品负责人 SSH 签名回执（PRD4-D12，`OWNER_SIGNED` + `PRODUCT_OWNER_SSH_SIGNATURE`，见 `release-authorization.schema.json` 与本目录 `release-authority-keys.json`），验证器离线重算全部绑定并验签。仅改成 `VERIFIED` 或填入 URL 会被拒绝；`EXTERNAL_UNVERIFIED` 仍阻断晋级，而不是“schema 通过即可晋级”。
+镜像发布见 [CI 与发布说明](../backend/ci-merge-automation.md#镜像发布)。`PILOT`/`GA` 晋级需当前 PASS RuntimeEvidence 与产品负责人明确授权。
 
 
 ## 2. 唯一事实规则

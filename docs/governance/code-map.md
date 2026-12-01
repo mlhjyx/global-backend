@@ -36,7 +36,8 @@
 | outbox 事件交付 | `LeadQualified` 等事件 → sink | `relay/outbox-relay.service.ts`、`relay/event-registry.ts`、`events/` | `relay/outbox-routing.spec.ts`、`lead/lead-qualified-snapshot.spec.ts` |
 | 租户隔离与 RLS | 所有数据库访问 | `packages/db/prisma/schema.prisma`、`packages/db/prisma/migrations/`、`prisma/prisma.service.ts` | `packages/db/test/*.rls.spec.mjs`（真库） |
 | 模型网关与执行运行时 | 所有 LLM / embedding 调用 | `model-gateway/`、`model-runtime/model-execution-runtime.ts` | `model-gateway/model-router.spec.ts`、`model-gateway/model-transports.spec.ts` |
-| 发布与 Provider 登记 | `pnpm governance:release`、`pnpm governance:providers` | `scripts/governance-verify.mjs` | `scripts/release-qualification.spec.mjs`、`scripts/governance-contracts.spec.mjs` |
+| 运行镜像发布 | `push` 到 `main` | `.github/workflows/publish-runtime-image.yml`、`Dockerfile` | `scripts/smoke-runtime-image.sh` |
+| Provider 登记 | `pnpm governance:providers` | `scripts/governance-verify.mjs` | 历史验证见 Git |
 
 ## 4. 维护规则
 

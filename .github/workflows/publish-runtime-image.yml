@@ -1,301 +1,115 @@
 name: Publish immutable runtime image
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
   packages: write
-  id-token: write
-  attestations: write
 
 concurrency:
   group: publish-runtime-image-${{ github.sha }}
   cancel-in-progress: false
 
 env:
+  DOCKER_CONTEXT: default
   IMAGE_NAME: ghcr.io/mlhjyx/global-backend
-  SUBJECT_SHA: ${{ github.sha }}
+  BUILD_SHA: ${{ github.sha }}
 
 jobs:
   publish:
-    name: publish exact OCI digest
-    if: github.ref == 'refs/heads/main'
+    if: github.repository == 'mlhjyx/global-backend' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment: runtime-image-publication
     timeout-minutes: 60
-    outputs:
-      image_reference: ${{ steps.existing.outputs.image_reference || steps.publish.outputs.image_reference }}
-      image_digest: ${{ steps.existing.outputs.image_digest || steps.publish.outputs.image_digest }}
     steps:
-      - name: Checkout exact workflow subject
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
+          ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Prove the subject is current exact main
-        shell: bash
-        run: |
-          set -euo pipefail
-          [[ "${SUBJECT_SHA}" =~ ^[0-9a-f]{40}$ ]]
-          git fetch --no-tags origin main
-          MAIN_SHA="$(git rev-parse origin/main)"
-          test "${SUBJECT_SHA}" = "${MAIN_SHA}"
-          test "$(git rev-parse HEAD)" = "${SUBJECT_SHA}"
-          git diff --exit-code
-          test -z "$(git ls-files --others --exclude-standard)"
-
-      - name: Authenticate to GHCR with the workflow token
-        shell: bash
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          printf '%s' "${GHCR_TOKEN}" |
-            docker login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
 
       - id: existing
-        name: Resolve an existing publish-once SHA tag
+        name: Resolve existing commit tag
         shell: bash
         env:
           GHCR_USERNAME: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          node scripts/ghcr-runtime-publication.mjs resolve \
-            --image mlhjyx/global-backend \
-            --tag "${SUBJECT_SHA}" \
-            --github-output "${GITHUB_OUTPUT}"
+          [[ "$BUILD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$BUILD_SHA"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_USERNAME" --password-stdin
+          node scripts/ghcr-runtime-publication.mjs resolve --image "${IMAGE_NAME#ghcr.io/}" \
+            --tag "$BUILD_SHA" --github-output "$GITHUB_OUTPUT"
 
-      - id: existing_provenance
-        name: Verify or recover the existing immutable publication
-        if: steps.existing.outputs.exists == 'true'
+      - name: Build or pull the exact runtime image
         shell: bash
         env:
-          IMAGE_REFERENCE: ${{ steps.existing.outputs.image_reference }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EXISTING_REFERENCE: ${{ steps.existing.outputs.image_reference }}
+          EXISTING_DIGEST: ${{ steps.existing.outputs.image_digest }}
         run: |
           set -euo pipefail
-          timeout 10m docker pull "${IMAGE_REFERENCE}"
-          IMAGE_ID="$(docker image inspect --format '{{.Id}}' "${IMAGE_REFERENCE}")"
-          [[ "${IMAGE_ID}" =~ ^sha256:[0-9a-f]{64}$ ]]
-          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${IMAGE_REFERENCE}")" = "${SUBJECT_SHA}"
-          test "$(docker image inspect --format '{{.Config.User}}' "${IMAGE_REFERENCE}")" = global
-          test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "${IMAGE_REFERENCE}")" = '["node","/app/runtime-entrypoint.mjs"]'
-
-          ARCHIVE="${RUNNER_TEMP}/existing-runtime-image.tar"
-          CONFIG_PATH="${RUNNER_TEMP}/runtime-image-config.json"
-          docker save --output "${ARCHIVE}" "${IMAGE_REFERENCE}"
-          CONFIG_NAME="$(tar -xOf "${ARCHIVE}" manifest.json | node scripts/docker-image-config-path.mjs)"
-          tar -xOf "${ARCHIVE}" "${CONFIG_NAME}" > "${CONFIG_PATH}"
-          CONFIG_DIGEST="sha256:$(sha256sum "${CONFIG_PATH}" | cut -d ' ' -f 1)"
-          CONFIG_NAME_HEX="$(basename "${CONFIG_NAME}")"
-          CONFIG_NAME_HEX="${CONFIG_NAME_HEX%.json}"
-          CONFIG_NAME_HEX="${CONFIG_NAME_HEX#sha256:}"
-          # 与构建步骤相同的存储驱动无关自校验（containerd 存储下 .Id 是 manifest/index 摘要）。
-          if [ "${IMAGE_ID}" != "${CONFIG_DIGEST}" ]; then
-            test "sha256:${CONFIG_NAME_HEX}" = "${CONFIG_DIGEST}"
-          fi
-
-          set +e
-          gh attestation verify "oci://${IMAGE_REFERENCE}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --bundle-from-oci \
-            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/publish-runtime-image.yml" \
-            --signer-digest "${SUBJECT_SHA}" \
-            --source-ref refs/heads/main \
-            --source-digest "${SUBJECT_SHA}" \
-            --deny-self-hosted-runners >/dev/null
-          REGISTRY_ATTESTED=$?
-          set -e
-          if [[ "${REGISTRY_ATTESTED}" -eq 0 ]]; then
-            printf 'registry_attested=true\n' >> "${GITHUB_OUTPUT}"
+          if [[ -n "$EXISTING_REFERENCE" ]]; then
+            timeout 10m docker pull "$EXISTING_REFERENCE"
+            bash scripts/smoke-runtime-image.sh "$EXISTING_REFERENCE" "$BUILD_SHA" "$EXISTING_DIGEST"
           else
-            gh attestation verify "${CONFIG_PATH}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/publish-runtime-image.yml" \
-              --signer-digest "${SUBJECT_SHA}" \
-              --source-ref refs/heads/main \
-              --source-digest "${SUBJECT_SHA}" \
-              --deny-self-hosted-runners >/dev/null
-            printf 'registry_attested=false\n' >> "${GITHUB_OUTPUT}"
+            image_tag="$IMAGE_NAME:$BUILD_SHA"
+            # Fixed digest from the main buildcache job for #1216 (job 142879240480).
+            cache_ref="$IMAGE_NAME-buildcache:runtime-image-main@sha256:2d3f3c0ab807db8713d4eef9acfa8dc518152265e20420b41092c870ec0848d8"
+            docker buildx create --name publish-oci --driver docker-container --use >/dev/null
+            docker buildx build --provenance=false --sbom=false --load \
+              --build-arg "BUILD_SHA=$BUILD_SHA" \
+              --build-arg "BUILT_AT=$(date -u +'%Y-%m-%dT%H:%M:%S.000Z')" \
+              --cache-from "type=registry,ref=$cache_ref" --tag "$image_tag" .
+            local_image_id="$(docker image inspect --format '{{.Id}}' "$image_tag")"
+            bash scripts/smoke-runtime-image.sh "$image_tag" "$BUILD_SHA" "$local_image_id"
           fi
-          docker run --rm --network none --read-only --cap-drop ALL \
-            --security-opt no-new-privileges:true --pids-limit 256 \
-            --entrypoint node "${IMAGE_REFERENCE}" \
-            /app/runtime-image-verifier.mjs /app
-
-      - id: build
-        name: Build the immutable API and Worker image once
-        if: steps.existing.outputs.exists != 'true'
-        shell: bash
-        env:
-          GHCR_USERNAME: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          BUILT_AT="$(date -u +'%Y-%m-%dT%H:%M:%S.000Z')"
-          IMAGE_TAG="${IMAGE_NAME}:${SUBJECT_SHA}"
-          # containerd 镜像存储下，buildx 默认给构建产物附带 provenance/SBOM attestation
-          # 清单，推送出的标签因此指向 OCI index——而发布契约刻意只接受单清单（resolve
-          # 的 Accept 不含 index 类型，spec 有「拒绝 attest 未检验平台」的断言）。本
-          # workflow 用 actions/attest 单独做 provenance，构建内嵌证明被关闭。
-          #
-          # Digest written by the protected main buildcache job. Rotation and receipt:
-          # docs/backend/ci-merge-automation.md (发布资格演练).
-          CACHE_REF="${IMAGE_NAME}-buildcache:runtime-image-main@sha256:1497bc32fad0a9426b0f94f50bc50b119a8eb6be6515929ada77b46c7ed9b913"
-          docker buildx create --name publish-oci --driver docker-container --use >/dev/null
-          echo "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USERNAME}" --password-stdin
-          docker buildx build \
-            --provenance=false \
-            --sbom=false \
-            --build-arg "BUILD_SHA=${SUBJECT_SHA}" \
-            --build-arg "BUILT_AT=${BUILT_AT}" \
-            --tag "${IMAGE_TAG}" \
-            --load \
-            --cache-from "type=registry,ref=${CACHE_REF}" \
-            .
-          test "$(docker image inspect --format '{{.Config.User}}' "${IMAGE_TAG}")" = global
-          test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "${IMAGE_TAG}")" = '["node","/app/runtime-entrypoint.mjs"]'
-          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${IMAGE_TAG}")" = "${SUBJECT_SHA}"
-          LOCAL_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "${IMAGE_TAG}")"
-          [[ "${LOCAL_IMAGE_ID}" =~ ^sha256:[0-9a-f]{64}$ ]]
-          ARCHIVE="${RUNNER_TEMP}/fresh-runtime-image.tar"
-          CONFIG_PATH="${RUNNER_TEMP}/runtime-image-config.json"
-          docker save --output "${ARCHIVE}" "${IMAGE_TAG}"
-          CONFIG_NAME="$(tar -xOf "${ARCHIVE}" manifest.json | node scripts/docker-image-config-path.mjs)"
-          tar -xOf "${ARCHIVE}" "${CONFIG_NAME}" > "${CONFIG_PATH}"
-          CONFIG_DIGEST="sha256:$(sha256sum "${CONFIG_PATH}" | cut -d ' ' -f 1)"
-          CONFIG_NAME_HEX="$(basename "${CONFIG_NAME}")"
-          CONFIG_NAME_HEX="${CONFIG_NAME_HEX%.json}"
-          CONFIG_NAME_HEX="${CONFIG_NAME_HEX#sha256:}"
-          # 存储驱动无关的自校验：classic image store 下 .Id 等于 config 摘要；containerd
-          # 镜像存储（Docker 28+/GitHub runner 2026-11 起）下 .Id 是 manifest 摘要，此时用
-          # docker save 归档里 manifest.json 的 Config 条目校验 config 与归档一致。
-          if [ "${LOCAL_IMAGE_ID}" != "${CONFIG_DIGEST}" ]; then
-            test "sha256:${CONFIG_NAME_HEX}" = "${CONFIG_DIGEST}"
-          fi
-          printf 'local_image_id=%s\n' "${LOCAL_IMAGE_ID}" >> "${GITHUB_OUTPUT}"
-          printf 'config_digest=%s\n' "${CONFIG_DIGEST}" >> "${GITHUB_OUTPUT}"
-          printf 'config_path=%s\n' "${CONFIG_PATH}" >> "${GITHUB_OUTPUT}"
-
-      - name: Attest the local image config before publication
-        if: steps.existing.outputs.exists != 'true'
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: ${{ steps.build.outputs.config_path }}
-          create-storage-record: false
-
-      - id: prepush
-        name: Refuse to overwrite a SHA tag created during the build
-        if: steps.existing.outputs.exists != 'true'
-        shell: bash
-        env:
-          GHCR_USERNAME: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          node scripts/ghcr-runtime-publication.mjs resolve \
-            --image mlhjyx/global-backend \
-            --tag "${SUBJECT_SHA}" \
-            --github-output "${GITHUB_OUTPUT}"
-          test "$(tail -n 1 "${GITHUB_OUTPUT}")" = 'exists=false'
 
       - id: publish
-        name: Push once, resolve, and read back the exact registry digest
-        if: steps.existing.outputs.exists != 'true'
+        name: Push the commit tag once and confirm its registry digest
+        if: steps.existing.outputs.exists == 'false'
         shell: bash
         env:
           GHCR_USERNAME: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          LOCAL_IMAGE_ID: ${{ steps.build.outputs.local_image_id }}
-          LOCAL_CONFIG_DIGEST: ${{ steps.build.outputs.config_digest }}
+          GHCR_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          IMAGE_TAG="${IMAGE_NAME}:${SUBJECT_SHA}"
-          git fetch --no-tags origin main
-          MAIN_SHA="$(git rev-parse origin/main)"
-          test "${SUBJECT_SHA}" = "${MAIN_SHA}"
-          test "$(git rev-parse HEAD)" = "${SUBJECT_SHA}"
-          timeout 15m docker push "${IMAGE_TAG}"
-          # GHCR 标签可见性是最终一致的（2026-11-01 实测可超过 60 秒）；resolve 脚本
-          # 无论 FOUND/NOT_FOUND 都以退出码 0 返回（NOT_FOUND 会向 GITHUB_OUTPUT 写
-          # exists=false），因此按其 stdout 的 status 字段重试，而不是看退出码。
-          RESOLVED=0
+          result="$(mktemp "$RUNNER_TEMP/runtime-publication.XXXXXX")"
+          resolve_tag() {
+            : > "$result"
+            node scripts/ghcr-runtime-publication.mjs resolve --image "${IMAGE_NAME#ghcr.io/}" \
+              --tag "$BUILD_SHA" --github-output "$result" --wait-ms "$1"
+          }
+          resolve_tag 0
+          grep -Fx 'exists=false' "$result"
+          push_log="$RUNNER_TEMP/runtime-image-push.log"
+          timeout 15m docker push "$IMAGE_NAME:$BUILD_SHA" | tee "$push_log"
+          pushed_digest="$(sed -nE "s/^${BUILD_SHA}: digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p" "$push_log")"
+          [[ "$pushed_digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          # GHCR tag visibility can lag behind a successful push by over a minute.
           for attempt in 1 2 3 4; do
-            RESOLVE_OUT="$(node scripts/ghcr-runtime-publication.mjs resolve \
-              --image mlhjyx/global-backend \
-              --tag "${SUBJECT_SHA}" \
-              --github-output "${GITHUB_OUTPUT}" \
-              --wait-ms 60000)"
-            printf '%s\n' "${RESOLVE_OUT}"
-            if printf '%s' "${RESOLVE_OUT}" | grep -q '"status":"FOUND"'; then
-              RESOLVED=1
+            resolve_tag 60000
+            if grep -Fxq 'exists=true' "$result"; then
               break
             fi
-            sleep 15
           done
-          test "${RESOLVED}" = "1"
-          IMAGE_REFERENCE="$(sed -n 's/^image_reference=//p' "${GITHUB_OUTPUT}" | tail -n 1)"
-          DIGEST="$(sed -n 's/^image_digest=//p' "${GITHUB_OUTPUT}" | tail -n 1)"
-          [[ "${IMAGE_REFERENCE}" =~ ^ghcr\.io/mlhjyx/global-backend@sha256:[0-9a-f]{64}$ ]]
-          [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]
-          timeout 10m docker pull "${IMAGE_REFERENCE}"
-          # 身份校验与存储驱动无关：拉回的镜像存档后其 config 字节必须与构建时被 atttest 的
-          # config 完全一致（containerd 存储下 .Id 是 manifest 摘要，不能直接比较）。
-          PULLED_ARCHIVE="${RUNNER_TEMP}/pulled-runtime-image.tar"
-          PULLED_CONFIG="${RUNNER_TEMP}/pulled-runtime-image-config.json"
-          docker save --output "${PULLED_ARCHIVE}" "${IMAGE_REFERENCE}"
-          PULLED_CONFIG_NAME="$(tar -xOf "${PULLED_ARCHIVE}" manifest.json | node scripts/docker-image-config-path.mjs)"
-          tar -xOf "${PULLED_ARCHIVE}" "${PULLED_CONFIG_NAME}" > "${PULLED_CONFIG}"
-          test "sha256:$(sha256sum "${PULLED_CONFIG}" | cut -d ' ' -f 1)" = "${LOCAL_CONFIG_DIGEST}"
-          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${IMAGE_REFERENCE}")" = "${SUBJECT_SHA}"
-          test "$(docker image inspect --format '{{.Config.User}}' "${IMAGE_REFERENCE}")" = global
-          test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "${IMAGE_REFERENCE}")" = '["node","/app/runtime-entrypoint.mjs"]'
-          docker run --rm --network none --read-only --cap-drop ALL \
-            --security-opt no-new-privileges:true --pids-limit 256 \
-            --entrypoint node "${IMAGE_REFERENCE}" \
-            /app/runtime-image-verifier.mjs /app
+          grep -Fx "image_digest=$pushed_digest" "$result"
+          cat "$result" >> "$GITHUB_OUTPUT"
 
-      - name: Attest or recover the exact registry digest
-        if: steps.existing.outputs.exists != 'true' || steps.existing_provenance.outputs.registry_attested != 'true'
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-name: ${{ env.IMAGE_NAME }}
-          subject-digest: ${{ steps.existing.outputs.image_digest || steps.publish.outputs.image_digest }}
-          push-to-registry: true
-          create-storage-record: false
-
-      - name: Verify provenance and report the exact publication
+      - name: Report the exact image reference
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IMAGE_REFERENCE: ${{ steps.existing.outputs.image_reference || steps.publish.outputs.image_reference }}
-          EXISTING_PUBLICATION: ${{ steps.existing.outputs.exists }}
         run: |
           set -euo pipefail
-          gh attestation verify "oci://${IMAGE_REFERENCE}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --bundle-from-oci \
-            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/publish-runtime-image.yml" \
-            --signer-digest "${SUBJECT_SHA}" \
-            --source-ref refs/heads/main \
-            --source-digest "${SUBJECT_SHA}" \
-            --deny-self-hosted-runners >/dev/null
-          {
-            printf '## Immutable runtime image\n\n'
-            printf -- '- subject: `%s`\n' "${SUBJECT_SHA}"
-            printf -- '- exact reference: `%s`\n' "${IMAGE_REFERENCE}"
-            printf -- '- provenance: `VERIFIED`\n'
-            if [[ "${EXISTING_PUBLICATION}" == 'true' ]]; then
-              printf -- '- result: `REUSED_OR_RECOVERED_EXISTING`\n'
-            else
-              printf -- '- result: `PUBLISHED_NEW`\n'
-            fi
-          } >> "${GITHUB_STEP_SUMMARY}"
+          printf 'Commit: `%s`\n\nImage: `%s`\n' "$BUILD_SHA" "$IMAGE_REFERENCE" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Remove the registry credential from the runner
+      - name: Log out of GHCR
         if: always()
-        shell: bash
         run: docker logout ghcr.io

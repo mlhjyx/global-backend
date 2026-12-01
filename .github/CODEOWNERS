@@ -24,8 +24,7 @@
 
 
 # Terminal governance ownership block. Keep this last so broader later rules
-# cannot override the verifier, policy, schema, or required-context surfaces.
-/scripts/development-candidate*.mjs @mlhjyx
+# cannot override the verifier, policy, schema, or publication surfaces.
 /runtime-entrypoint.mjs @mlhjyx
 /Dockerfile @mlhjyx
 /.github/ @mlhjyx
@@ -53,8 +52,6 @@
 /docs/backend/provider-registry.md @mlhjyx
 /docs/evidence/runtime/ @mlhjyx
 /docs/security/ @mlhjyx
-/docs/releases/ @mlhjyx
-/docs/templates/release-bundle.template.json @mlhjyx
 /package.json @mlhjyx
 /**/package.json @mlhjyx
 /pnpm-lock.yaml @mlhjyx
@@ -68,9 +65,11 @@
 /scripts/platform-authority-*.mjs @mlhjyx
 /scripts/verify-platform-authority-*.mjs @mlhjyx
 /scripts/ghcr-runtime-publication*.mjs @mlhjyx
+/scripts/smoke-runtime-image.sh @mlhjyx
+/scripts/verify-runtime-image.mjs @mlhjyx
+/scripts/verify-runtime-artifact.mjs @mlhjyx
 /scripts/docker-image-config-path*.mjs @mlhjyx
 /scripts/temporal-native-publication*.mjs @mlhjyx
-/scripts/release-qualification*.mjs @mlhjyx
 /scripts/supply-chain-audit*.mjs @mlhjyx
 /scripts/supply-chain-source-policy*.mjs @mlhjyx
 /scripts/worktree-inventory.mjs @mlhjyx

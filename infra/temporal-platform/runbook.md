@@ -168,13 +168,13 @@ never a deployment input.
 
 ### Native publication and retained overlay
 
-`.github/workflows/publish-temporal-platform-image.yml` is a manual, protected
+`.github/workflows/publish-temporal-platform-image.yml` is a manual
 exact-main publisher for `ghcr.io/mlhjyx/global-temporal-platform`. It is separate
 from the Node runtime publisher and does not deploy or start Temporal. Creating
 the workflow does not authorize dispatching it. Its Dockerfile build context is
 the **repository root**, with `infra/temporal-platform/server/Dockerfile` selected.
-Existing required CI owns the Go business/race matrix; publication compiles the
-same code with verified modules and networking disabled at compile time.
+CI compiles the Go server on relevant changes. Publication builds the same code
+with verified modules and networking disabled at compile time.
 
 The image contains the native binary plus a source/binary/SBOM manifest and the public
 Temporal config/role templates under `/opt/temporal-platform-release`. The
@@ -184,9 +184,9 @@ additionally binds the publisher.
 The publisher exports a never-started container, checks the actual native ELF
 module marker and SHA256, exact image/source labels, config bytes and the full
 merged path inventory for test/fixture contamination. It then publishes once,
-pulls the exact registry reference, checks its image ID and verifies the exact
-workflow/source attestation. Before pushing, it attests the actual Docker image
-config bytes (whose SHA256 is the image ID). If push succeeds but registry
+pulls the exact registry reference, compares the image config digest and verifies
+the exact workflow/source attestation. Before pushing, it attests the actual
+Docker image config bytes. If push succeeds but registry
 attestation fails or its ACK is lost, a retry can recover only after verifying
 those exact config bytes against the same trusted workflow/source attestation.
 A pre-existing tag without either trusted proof remains HOLD; labels alone are
@@ -200,9 +200,9 @@ semantics; they are not mislabeled as binary file SHA256. The manifest binds Go
 build-info, APK inventory and SBOM bytes, and both publisher and retained
 preflight read back those files from the final image. Unmanaged upstream tools
 remain represented by the opaque pinned base component; inventory generation is
-**not** a vulnerability scan or a complete Release Bundle.
+an inventory of the image components.
 Publication alone is not a
-retained readiness, namespace migration, RuntimeEvidence or Release Bundle.
+retained readiness, namespace migration or RuntimeEvidence.
 
 Before a separately authorized retained adoption, supply these **non-secret**
 bindings along with the existing deployment-owned secret references:
