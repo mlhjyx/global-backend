@@ -1,6 +1,4 @@
 import type { GenericOperationArtifactSubjectType } from "../durable-results/artifact/generic-operation-artifact-subject.repository";
-import type { BudgetReservation } from "./budget-store";
-import type { Tool, ToolResult } from "./tool-contract";
 
 /**
  * Company/contact (or seller company_profile) row id an artifact-producing
@@ -22,33 +20,12 @@ export type ArtifactExecutionAdmission =
   | Readonly<{ status: "BOUND"; subjectRef: ArtifactSubjectRef }>
   | Readonly<{ status: "DENIED"; reason: ArtifactExecutionDenialReason }>;
 
-/**
- * The one physical-execution surface for PERSONAL_DATA artifact producers.
- * ToolBroker owns the ordering (reserve → admit → limiter → execute →
- * persist); this port owns the RLS subject checks, object persistence,
- * atomic manifest settlement and verified replay.
- */
-export interface ArtifactExecutionPort {
+/** Subject admission for stateless workspace tools, before the external call. */
+export interface ArtifactSubjectAdmissionPort {
   /** Pre-wire: subject exists in the workspace, is not tombstoned or suppressed. */
   admit(input: {
     readonly workspaceId: string;
     readonly resultSchema: string;
     readonly subjectRef: ArtifactSubjectRef;
   }): Promise<ArtifactExecutionAdmission>;
-  /**
-   * Post-wire: persist the bounded artifact and settle the reservation with
-   * its closed reference. Returns the exact shape a later replay materializes.
-   */
-  persist<I, O>(input: {
-    readonly reservation: BudgetReservation;
-    readonly tool: Tool<I, O>;
-    readonly input: I;
-    readonly result: ToolResult<O>;
-    readonly subjectRef: ArtifactSubjectRef;
-  }): Promise<ToolResult<O>>;
-  /** Replays a settled artifact operation from verified object bytes. */
-  replay<I, O>(input: {
-    readonly reservation: BudgetReservation;
-    readonly tool: Tool<I, O>;
-  }): Promise<ToolResult<O>>;
 }

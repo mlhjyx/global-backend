@@ -43,9 +43,10 @@ expect_verifier_rejected WRONG_DATABASE \
   EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE_URL="${mismatched_database_url}" || binding_failures=$((binding_failures + 1))
 ((binding_failures == 0)) || exit 1
 drift(){ run ADMIN "$1";ledger+=("$2"); if bash infra/postgres/verify-execution-budget-platform-writer.sh >/dev/null 2>&1;then echo DRIFT_NOT_REJECTED >&2;exit 1;fi; run ADMIN "$2" || { echo DISPOSABLE_CLEANUP_FAILED >&2;exit 1; }; unset "ledger[$((${#ledger[@]}-1))]"; bash infra/postgres/verify-execution-budget-platform-writer.sh >/dev/null || { echo DRIFT_RESTORE_FAILED >&2;exit 1; }; }
-deny ADMIN "SELECT * FROM inspect_platform_execution_authority_freshness_v1(clock_timestamp())";deny APP "SELECT * FROM inspect_platform_execution_authority_freshness_v1(clock_timestamp())";deny ADMIN "SELECT * FROM revoke_platform_execution_authority_v1('00000000-0000-4000-8000-000000000001','x',clock_timestamp())";deny APP "SELECT * FROM revoke_platform_execution_authority_v1('00000000-0000-4000-8000-000000000001','x',clock_timestamp())";deny ADMIN "SET SESSION AUTHORIZATION runtime_api; SELECT * FROM revoke_platform_execution_authority_v1('00000000-0000-4000-8000-000000000001','x',clock_timestamp())"
-drift "REVOKE EXECUTE ON FUNCTION acknowledge_platform_egress_v1(UUID, TEXT) FROM execution_budget_platform_writer" "GRANT EXECUTE ON FUNCTION acknowledge_platform_egress_v1(UUID, TEXT) TO execution_budget_platform_writer"
-drift "REVOKE EXECUTE ON FUNCTION inspect_platform_execution_authority_freshness_v1(TIMESTAMPTZ) FROM execution_budget_platform_writer" "GRANT EXECUTE ON FUNCTION inspect_platform_execution_authority_freshness_v1(TIMESTAMPTZ) TO execution_budget_platform_writer"
+deny APP "SELECT id FROM public.list_platform_workspace_ids_v1()"
+drift "REVOKE EXECUTE ON FUNCTION public.list_platform_workspace_ids_v1() FROM execution_budget_platform_writer" "GRANT EXECUTE ON FUNCTION public.list_platform_workspace_ids_v1() TO execution_budget_platform_writer"
+drift "REVOKE INSERT ON public.monitored_source FROM execution_budget_platform_writer" "GRANT INSERT ON public.monitored_source TO execution_budget_platform_writer"
+drift "GRANT SELECT ON public.discovery_run TO execution_budget_platform_writer" "REVOKE SELECT ON public.discovery_run FROM execution_budget_platform_writer"
 drift "GRANT pg_monitor TO ${EXECUTION_BUDGET_PLATFORM_WRITER_LOGIN}" "REVOKE pg_monitor FROM ${EXECUTION_BUDGET_PLATFORM_WRITER_LOGIN}"
 drift "GRANT pg_read_all_data TO execution_budget_platform_writer" "REVOKE pg_read_all_data FROM execution_budget_platform_writer"
 drift "CREATE ROLE task3_nested NOLOGIN; GRANT task3_nested TO execution_budget_platform_writer" "REVOKE task3_nested FROM execution_budget_platform_writer; DROP ROLE task3_nested"

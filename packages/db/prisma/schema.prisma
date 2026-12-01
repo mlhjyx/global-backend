@@ -31,41 +31,6 @@ enum RuntimeProcessState {
   @@map("runtime_process_state")
 }
 
-enum ToolBudgetOperationStatus {
-  RESERVED
-  RESULT_UNKNOWN
-  SETTLED
-  RELEASED
-
-  @@map("tool_budget_operation_status")
-}
-
-enum ExecutionBudgetAuthorityKind {
-  WORKSPACE_GRANT
-  PLATFORM_GRANT
-
-  @@map("execution_budget_authority_kind")
-}
-
-enum ExecutionBudgetPurpose {
-  ICP_DESIGN                  @map("icp.design")
-  ICP_QUERY_PLAN              @map("icp.query_plan")
-  ICP_REJUDGE                 @map("icp.rejudge")
-  UNDERSTANDING_RUN           @map("understanding.run")
-  DISCOVERY_RUN               @map("discovery.run")
-  CONTACT_VERIFY              @map("contact.verify")
-  CONTACT_ENRICH              @map("contact.enrich")
-  OUTREACH_DRAFT              @map("outreach.draft")
-  CAMPAIGN_PLAN               @map("campaign.plan")
-  MARKET_CANDIDATES_GENERATE   @map("market.candidates.generate")
-  PLATFORM_ACQUISITION        @map("platform.acquisition")
-  PLATFORM_INTENT_WATCH       @map("platform.intent_watch")
-  PLATFORM_SANCTIONS          @map("platform.sanctions")
-  PLATFORM_CHANNEL_CRAWL      @map("platform.channel_crawl")
-
-  @@map("execution_budget_purpose")
-}
-
 // ── Tenancy & infrastructure ──────────────────────────────────────────────
 
 model Workspace {
@@ -81,7 +46,6 @@ model Workspace {
   companyProfiles                                CompanyProfile[]
   outboxEvents                                   OutboxEvent[]
   outboxDeliveries                               OutboxDelivery[]
-  executionBudgetAuthorities                     ExecutionBudgetAuthority[]
   genericOperationArtifacts                      GenericOperationArtifact[]
   genericOperationArtifactSubjects               GenericOperationArtifactSubject[]               @relation("GenericOperationArtifactSubjectWorkspace")
   genericOperationArtifactSubjectTombstones      GenericOperationArtifactSubjectTombstone[]      @relation("GenericOperationArtifactSubjectTombstoneWorkspace")
@@ -201,140 +165,6 @@ model RuntimeProcessLease {
   @@map("runtime_process_lease")
 }
 
-/// Workspace-wide durable budget used by non-Site-Builder ToolBroker flows.
-/// All arithmetic is performed by database functions; runtime code has no DML grant.
-model ToolBudgetAccount {
-  id                    String    @id @default(uuid()) @db.Uuid
-  scopeKey              String    @map("scope_key") @db.VarChar(200)
-  accountKey            String    @map("account_key") @db.VarChar(200)
-  generation            Int       @default(1)
-  capCents              BigInt    @map("cap_cents")
-  reservedCents         BigInt    @default(0) @map("reserved_cents")
-  chargedCents          BigInt    @default(0) @map("charged_cents")
-  reservedMicrousd      BigInt    @default(0) @map("reserved_microusd")
-  chargedMicrousd       BigInt    @default(0) @map("charged_microusd")
-  exhausted             Boolean   @default(false)
-  refCount              Int       @default(1) @map("ref_count")
-  authorityId           String?   @map("authority_id") @db.Uuid
-  authorizedCapMicrousd BigInt?   @map("authorized_cap_microusd")
-  closedAt              DateTime? @map("closed_at") @db.Timestamptz(3)
-  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt             DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
-
-  operations               ToolBudgetOperation[]
-  authority                ExecutionBudgetAuthority? @relation(fields: [authorityId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "tool_budget_account_authority_fkey")
-  toolOperationSubjects    ToolOperationSubject[]    @relation("ToolOperationSubjectAccount")
-  governedSubjectRelations GovernedSubjectRelation[] @relation("GovernedSubjectRelationAccount")
-  contactEnrichmentExecutions ContactEnrichmentExecution[]
-
-  @@unique([scopeKey, accountKey], map: "tool_budget_account_scope_key")
-  @@unique([scopeKey, id], map: "tool_budget_account_scope_id_key")
-  @@index([scopeKey, exhausted, closedAt], map: "tool_budget_account_scope_state_idx")
-  @@index([authorityId], map: "tool_budget_account_authority_idx")
-  @@map("tool_budget_account")
-}
-
-/// Verified external spending authority. Signed claim fields are immutable;
-/// only narrow database functions advance lifecycle counters/timestamps.
-model ExecutionBudgetAuthority {
-  manufacturerNetworkProbes ManufacturerNetworkProbe[]
-
-  id                      String                       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  scopeKey                String                       @map("scope_key") @db.VarChar(200)
-  authorityKind           ExecutionBudgetAuthorityKind @map("authority_kind")
-  workspaceId             String?                      @map("workspace_id") @db.Uuid
-  issuer                  String                       @db.VarChar(512)
-  audience                String                       @db.VarChar(191)
-  jti                     String                       @db.Uuid
-  tokenSha256             String                       @map("token_sha256") @db.VarChar(64)
-  schemaVersion           String                       @map("schema_version") @db.VarChar(80)
-  purpose                 ExecutionBudgetPurpose
-  subjectType             String                       @map("subject_type") @db.VarChar(191)
-  subjectId               String                       @map("subject_id") @db.VarChar(191)
-  requestSha256           String?                      @map("request_sha256") @db.VarChar(64)
-  scheduleId              String?                      @map("schedule_id") @db.VarChar(191)
-  crawlRunId              String?                      @map("crawl_run_id") @db.VarChar(36)
-  scheduleRequestSha256   String?                      @map("schedule_request_sha256") @db.VarChar(64)
-  workflowId              String?                      @map("workflow_id") @db.VarChar(200)
-  workflowRunId           String?                      @map("workflow_run_id") @db.VarChar(36)
-  technicalPolicyRevision String?                      @map("technical_policy_revision") @db.VarChar(64)
-  currency                String                       @db.VarChar(3)
-  unit                    String                       @db.VarChar(16)
-  capMicrousd             BigInt?                      @map("cap_microusd")
-  capPerRunMicrousd       BigInt?                      @map("cap_per_run_microusd")
-  campaignCapMicrousd     BigInt?                      @map("campaign_cap_microusd")
-  maxRuns                 BigInt?                      @map("max_runs")
-  runsConsumed            BigInt                       @default(0) @map("runs_consumed")
-  issuedAt                DateTime                     @map("issued_at") @db.Timestamptz(3)
-  notBefore               DateTime                     @map("not_before") @db.Timestamptz(3)
-  expiresAt               DateTime                     @map("expires_at") @db.Timestamptz(3)
-  consumedAt              DateTime?                    @map("consumed_at") @db.Timestamptz(3)
-  /// Post-admission validity: consumedAt + 3 hours for a discovery run, consumedAt + 30 minutes for
-  /// ICP design and ICP query planning; null keeps expiresAt.
-  admissionLeaseExpiresAt DateTime?                    @map("admission_lease_expires_at") @db.Timestamptz(3)
-  revokedAt               DateTime?                    @map("revoked_at") @db.Timestamptz(3)
-  createdAt               DateTime                     @default(now()) @map("created_at") @db.Timestamptz(3)
-
-  workspace                Workspace?                           @relation(fields: [workspaceId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "execution_budget_authority_workspace_fkey")
-  accounts                 ToolBudgetAccount[]
-  artifacts                GenericOperationArtifact[]
-  toolOperationSubjects    ToolOperationSubject[]               @relation("ToolOperationSubjectAuthority")
-  governedSubjectRelations GovernedSubjectRelation[]            @relation("GovernedSubjectRelationAuthority")
-  contactEnrichmentExecutions ContactEnrichmentExecution[]
-
-  @@unique([issuer, jti], map: "execution_budget_authority_issuer_jti_key")
-  @@unique([scopeKey, id], map: "execution_budget_authority_scope_id_key")
-  @@index([workspaceId, purpose, expiresAt], map: "execution_budget_authority_workspace_purpose_expiry_idx")
-  @@index([scheduleId, purpose, expiresAt], map: "execution_budget_authority_schedule_purpose_expiry_idx")
-  @@map("execution_budget_authority")
-}
-
-model ToolBudgetOperation {
-  manufacturerNetworkEvidence ManufacturerNetworkEvidence[]
-
-  id                          String                    @id @default(uuid()) @db.Uuid
-  scopeKey                    String                    @map("scope_key") @db.VarChar(200)
-  accountId                   String                    @map("account_id") @db.Uuid
-  generation                  Int
-  operationKey                String                    @map("operation_key") @db.VarChar(200)
-  amountUnit                  String                    @default("cent") @map("amount_unit") @db.VarChar(16)
-  reservedCents               BigInt                    @map("reserved_cents")
-  observedCents               BigInt?                   @map("observed_cents")
-  chargedCents                BigInt?                   @map("charged_cents")
-  reservedMicrousd            BigInt?                   @map("reserved_microusd")
-  observedMicrousd            BigInt?                   @map("observed_microusd")
-  chargedMicrousd             BigInt?                   @map("charged_microusd")
-  resultSchemaVersion         String?                   @map("result_schema_version") @db.VarChar(80)
-  resultSchema                String?                   @map("result_schema") @db.VarChar(100)
-  resultDigest                String?                   @map("result_digest") @db.VarChar(64)
-  resultJson                  Json?                     @map("result_json")
-  expectedArtifact            Json?                     @map("expected_artifact")
-  expectedArtifactSubjectType String?                   @map("expected_artifact_subject_type") @db.VarChar(16)
-  expectedArtifactSubjectId   String?                   @map("expected_artifact_subject_id") @db.Uuid
-  expectedHttpStatus          Int?                      @map("expected_http_status") @db.SmallInt
-  expectedHttpOk              Boolean?                  @map("expected_http_ok")
-  expectedSanitizedUrl        String?                   @map("expected_sanitized_url") @db.VarChar(2000)
-  expectedContentHash         String?                   @map("expected_content_hash") @db.Char(24)
-  expectedBlockedCode         String?                   @map("expected_blocked_code") @db.VarChar(80)
-  expectedRobotsBlocked       Boolean?                  @map("expected_robots_blocked")
-  status                      ToolBudgetOperationStatus @default(RESERVED)
-  /// D13: reservations of this key; a RELEASED row may be reserved again until 3 (CHECK 1..3).
-  attempt                     Int                       @default(1)
-  createdAt                   DateTime                  @default(now()) @map("created_at") @db.Timestamptz(3)
-  settledAt                   DateTime?                 @map("settled_at") @db.Timestamptz(3)
-
-  account                  ToolBudgetAccount                @relation(fields: [scopeKey, accountId], references: [scopeKey, id], onDelete: NoAction, onUpdate: NoAction, map: "tool_budget_operation_account_scope_fkey")
-  artifact                 GenericOperationArtifact?
-  toolOperationSubject     ToolOperationSubject?            @relation("ToolOperationSubjectOperation")
-  governedSubjectRelations GovernedSubjectRelation[]        @relation("GovernedSubjectRelationOperation")
-  discoveryQueryAttempts   DiscoveryQueryOperationAttempt[]
-
-  @@unique([accountId, generation, operationKey], map: "tool_budget_operation_generation_key")
-  @@unique([scopeKey, id], map: "tool_budget_operation_scope_id_key")
-  @@index([scopeKey, accountId, status], map: "tool_budget_operation_scope_account_status_idx")
-  @@map("tool_budget_operation")
-}
-
 /// Immutable metadata for a large durable Tool result. The body remains in
 /// content-addressed object storage and never enters PostgreSQL JSONB.
 model GenericOperationArtifact {
@@ -365,8 +195,6 @@ model GenericOperationArtifact {
   expiresAt             DateTime @map("expires_at") @db.Timestamptz(3)
 
   workspace Workspace?                       @relation(fields: [workspaceId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "generic_operation_artifact_workspace_fkey")
-  authority ExecutionBudgetAuthority?        @relation(fields: [scopeKey, authorityId], references: [scopeKey, id], onDelete: NoAction, onUpdate: NoAction, map: "generic_operation_artifact_authority_scope_fkey")
-  operation ToolBudgetOperation?             @relation(fields: [scopeKey, operationId], references: [scopeKey, id], onDelete: NoAction, onUpdate: NoAction, map: "generic_operation_artifact_operation_scope_fkey")
   discoveryV3Operation DiscoveryV3Operation? @relation(fields: [workspaceId, discoveryV3OperationId], references: [workspaceId, id], onDelete: NoAction, onUpdate: NoAction, map: "generic_operation_artifact_discovery_v3_operation_fkey")
   object    GenericOperationArtifactObject   @relation(fields: [sha256, objectKey, sizeBytes, privacyClass], references: [sha256, objectKey, sizeBytes, privacyClass], onDelete: NoAction, onUpdate: NoAction, map: "generic_operation_artifact_object_content_fkey")
   subject   GenericOperationArtifactSubject?
@@ -479,9 +307,6 @@ model ToolOperationSubject {
   createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
   workspace   Workspace                 @relation("ToolOperationSubjectWorkspace", fields: [workspaceId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "tool_operation_subject_workspace_fkey")
-  authority   ExecutionBudgetAuthority  @relation("ToolOperationSubjectAuthority", fields: [scopeKey, authorityId], references: [scopeKey, id], onDelete: Restrict, onUpdate: Restrict, map: "tool_operation_subject_authority_fkey")
-  account     ToolBudgetAccount         @relation("ToolOperationSubjectAccount", fields: [scopeKey, accountId], references: [scopeKey, id], onDelete: Restrict, onUpdate: Restrict, map: "tool_operation_subject_account_fkey")
-  operation   ToolBudgetOperation       @relation("ToolOperationSubjectOperation", fields: [scopeKey, operationId], references: [scopeKey, id], onDelete: Restrict, onUpdate: Restrict, map: "tool_operation_subject_operation_fkey")
   subject     GovernedSubject           @relation("ToolOperationSubjectNode", fields: [workspaceId, subjectId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "tool_operation_subject_subject_fkey")
   rootSubject GovernedSubject           @relation("ToolOperationSubjectRoot", fields: [workspaceId, rootSubjectId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "tool_operation_subject_root_fkey")
   relations   GovernedSubjectRelation[] @relation("GovernedRelationOperationSubject")
@@ -516,9 +341,6 @@ model GovernedSubjectRelation {
   createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
   workspace                Workspace                                @relation("GovernedSubjectRelationWorkspace", fields: [workspaceId], references: [id], onDelete: Restrict, onUpdate: Restrict, map: "governed_subject_relation_workspace_fkey")
-  authority                ExecutionBudgetAuthority                 @relation("GovernedSubjectRelationAuthority", fields: [scopeKey, authorityId], references: [scopeKey, id], onDelete: Restrict, onUpdate: Restrict, map: "governed_subject_relation_authority_fkey")
-  account                  ToolBudgetAccount                        @relation("GovernedSubjectRelationAccount", fields: [scopeKey, accountId], references: [scopeKey, id], onDelete: Restrict, onUpdate: Restrict, map: "governed_subject_relation_account_fkey")
-  operation                ToolBudgetOperation                      @relation("GovernedSubjectRelationOperation", fields: [scopeKey, operationId], references: [scopeKey, id], onDelete: Restrict, onUpdate: Restrict, map: "governed_subject_relation_operation_fkey")
   operationSubject         ToolOperationSubject                     @relation("GovernedRelationOperationSubject", fields: [workspaceId, operationSubjectId], references: [workspaceId, subjectId], onDelete: Restrict, onUpdate: Restrict, map: "governed_subject_relation_operation_subject_fkey")
   parentSubject            GovernedSubject                          @relation("GovernedRelationParent", fields: [workspaceId, parentSubjectId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "governed_subject_relation_parent_fkey")
   childSubject             GovernedSubject                          @relation("GovernedRelationChild", fields: [workspaceId, childSubjectId], references: [workspaceId, id], onDelete: Restrict, onUpdate: Restrict, map: "governed_subject_relation_child_fkey")
@@ -2376,7 +2198,6 @@ model DiscoveryQueryOperationAttempt {
   createdAt           DateTime @default(dbgenerated("clock_timestamp()")) @map("created_at") @db.Timestamptz(3)
 
   query     DiscoveryQueryReceipt       @relation(fields: [workspaceId, runId, queryKey], references: [workspaceId, runId, queryKey], onDelete: Restrict, onUpdate: Restrict, map: "discovery_query_operation_attempt_query_fkey")
-  operation ToolBudgetOperation         @relation(fields: [scopeKey, operationId], references: [scopeKey, id], onDelete: Restrict, onUpdate: Restrict, map: "discovery_query_operation_attempt_operation_fkey")
   items     DiscoveryQueryAttemptItem[]
 
   @@id([workspaceId, operationId], map: "discovery_query_operation_attempt_pkey")
@@ -4785,7 +4606,7 @@ model MarketCandidateGenerationAttempt {
   @@map("market_candidate_generation_attempt")
 }
 
-/// Immutable manufacturer projection. Only commit_manufacturer_network_evidence_v1 may insert;
+/// Historical immutable manufacturer projection. Current writes use Discovery v3 evidence.
 /// app_user reads through RLS and the run-scoped artifact/subject verifier. No raw/API write surface.
 model ManufacturerNetworkEvidence {
   workspaceId String @map("workspace_id") @db.Uuid
@@ -4799,7 +4620,6 @@ model ManufacturerNetworkEvidence {
   company CanonicalCompany @relation(fields: [companyId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   run DiscoveryRun @relation(fields: [runId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   artifact GenericOperationArtifact @relation(fields: [artifactId], references: [id], onDelete: Cascade, onUpdate: NoAction)
-  searchOperation ToolBudgetOperation @relation(fields: [searchOperationId], references: [id], onDelete: Cascade, onUpdate: NoAction)
   @@id([workspaceId, companyId, runId])
   @@map("manufacturer_network_evidence")
 }
@@ -4816,12 +4636,11 @@ model ManufacturerNetworkProbe {
  workspace Workspace @relation(fields:[workspaceId],references:[id],onDelete:Cascade,onUpdate:NoAction)
  company CanonicalCompany @relation(fields:[companyId],references:[id],onDelete:Cascade,onUpdate:NoAction)
  run DiscoveryRun @relation(fields:[runId],references:[id],onDelete:Cascade,onUpdate:NoAction)
- authority ExecutionBudgetAuthority @relation(fields:[authorityId],references:[id],onDelete:Cascade,onUpdate:NoAction)
  @@id([workspaceId,companyId,runId,phase])
  @@map("manufacturer_network_probe")
 }
 
-/// 联系人补强安全首片执行头：业务索引，不持有余额/花费；唯一费用事实在原 tool_budget_* 账本。
+/// 联系人补强历史执行头，保留账户与授权的原始标识供结果读取。
 /// FORCE RLS、列级 UPDATE 授权、复合 scoped FK 与 HTTP/run 明确 nullable 唯一身份都在 SQL 迁移
 /// 20261123074206 中；company 列级 SET NULL 与部分唯一索引为 SQL-only 结构（漂移基线登记）。
 model ContactEnrichmentExecution {
@@ -4849,8 +4668,6 @@ model ContactEnrichmentExecution {
   finalizedAt            DateTime? @map("finalized_at") @db.Timestamptz
 
   workspace Workspace                @relation(fields: [workspaceId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "contact_enrichment_execution_workspace_fkey")
-  authority ExecutionBudgetAuthority @relation(fields: [scopeKey, authorityId], references: [scopeKey, id], onDelete: NoAction, onUpdate: NoAction, map: "contact_enrichment_execution_authority_scope_fkey")
-  account   ToolBudgetAccount        @relation(fields: [scopeKey, accountId], references: [scopeKey, id], onDelete: NoAction, onUpdate: NoAction, map: "contact_enrichment_execution_account_scope_fkey")
   steps     ContactEnrichmentExecutionStep[]
 
   @@unique([workspaceId, id], map: "contact_enrichment_execution_workspace_id_id_key")

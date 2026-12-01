@@ -102,13 +102,10 @@ import {
 import { directorySourcePolicyCheck } from '../discovery/directory-source-policy';
 import { persistPreparedRawSourceRecord } from '../discovery/raw-source-writer';
 import {
-} from '../discovery/discovery-query-governed-lineage';
-import {
   buildDiscoveryCompanyResultLineage,
   declaresDiscoveryCompanyLineage,
   isDiscoveryCompanyLineageProviderKey,
 } from '../discovery/company-discovery-lineage';
-import { DISCOVERY_RAW_INGEST_TX_OPTIONS } from './discovery-query-governed-execution';
 import { writeSourceYieldLedger } from '../evaluation/source-yield-ledger';
 import {
   discoveryQueryKey,
@@ -130,9 +127,6 @@ import {
 import {
   sanitizeCanonicalCompanyAttributes,
 } from '../discovery/canonical-company-attributes';
-import {
-  DISCOVERY_CANONICALIZE_TRANSACTION_OPTIONS,
-} from './discovery-company-materialization';
 import {
   WEBSITE_PROFILE_PARSER_MARKER, WEBSITE_PROFILE_PARSER_VERSION, WEBSITE_PROFILE_PROVIDER_KEY,
   WebsiteProfileProvider,
@@ -423,6 +417,12 @@ function executionResult(
     queryReceipt: receipt,
   };
 }
+
+const DISCOVERY_RAW_INGEST_TX_OPTIONS = { maxWait: 10_000, timeout: 30_000 } as const;
+const DISCOVERY_CANONICALIZE_TRANSACTION_OPTIONS = Object.freeze({
+  maxWait: 10_000,
+  timeout: 90_000,
+});
 
 const PER_SOURCE_LIMIT = MAX_DISCOVERY_PROVIDER_RECORDS;
 export const MAX_DISCOVERY_PROVIDER_ADAPTERS =

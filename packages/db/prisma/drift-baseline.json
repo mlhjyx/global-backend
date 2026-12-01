@@ -32,25 +32,7 @@
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
     },
     {
-      "statement": "ALTER TABLE \"execution_domain_ack\" DROP CONSTRAINT \"execution_domain_ack_account_fkey\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"execution_domain_ack\" DROP CONSTRAINT \"execution_domain_ack_authority_fkey\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
       "statement": "ALTER TABLE \"execution_domain_ack\" DROP CONSTRAINT \"execution_domain_ack_execution_operation_fkey\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"execution_domain_ack\" DROP CONSTRAINT \"execution_domain_ack_legacy_operation_fkey\";",
       "owner": "P5c-BE-30",
       "expiresAt": "2027-01-31",
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
@@ -297,18 +279,6 @@
     },
     {
       "statement": "ALTER TABLE \"suppression_decision\" ALTER COLUMN \"id\" DROP DEFAULT;",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"tool_budget_account\" ALTER COLUMN \"id\" DROP DEFAULT;",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"tool_budget_operation\" DROP COLUMN \"receipt_cost_basis\", DROP COLUMN \"receipt_usage\", DROP COLUMN \"unresolved_since\", ALTER COLUMN \"id\" DROP DEFAULT;",
       "owner": "P5c-BE-30",
       "expiresAt": "2027-01-31",
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
@@ -576,12 +546,6 @@
       "owner": "CONTACT-ENRICHMENT-SAFETY",
       "expiresAt": "2027-01-31",
       "reason": "SQL-only column-list SET NULL (contact_id only) cannot be expressed in the Prisma datamodel; live scoped FK (20261123074206)"
-    },
-    {
-      "statement": "ALTER TABLE \"contact_enrichment_execution_step\" DROP CONSTRAINT \"contact_enrichment_execution_step_operation_scope_fkey\";",
-      "owner": "CONTACT-ENRICHMENT-SAFETY",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only optional composite FK (nullable budget_operation_id with required scope_key) is not an optional Prisma relation (20261123074206)"
     },
     {
       "statement": "ALTER TABLE \"claim_document_evidence\" DROP CONSTRAINT \"claim_document_evidence_document_fkey\";",

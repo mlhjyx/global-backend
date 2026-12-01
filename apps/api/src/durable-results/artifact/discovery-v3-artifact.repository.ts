@@ -16,7 +16,7 @@ import {
   invalidGenericOperationArtifact,
   type DiscoveryV3ArtifactManifest,
 } from './artifact.types';
-import { parseDiscoveryV3ArtifactManifest } from './generic-operation-artifact.repository';
+import { parseDiscoveryV3ArtifactManifest } from './artifact-manifest';
 
 interface ArtifactBinding {
   readonly identity: DiscoveryV3ArtifactIdentity;

@@ -17,9 +17,9 @@ import type { PrismaService } from "../prisma/prisma.service";
 import type { BudgetStore } from "./budget-store";
 import { createWorkspaceBudgetStore } from "../execution-budget/legacy-execution-budget-mode";
 import type { RateLimitStore } from "./rate-limiter";
-import type { ArtifactExecutionPort } from "./artifact-execution-port";
+import type { ArtifactSubjectAdmissionPort } from "./artifact-execution-port";
 import type { DiscoveryV3ArtifactExecutionPort } from "./discovery-v3-artifact-execution-port";
-import { createDiscoveryV3ArtifactExecutionFromEnv, createGenericOperationArtifactExecutionFromEnv } from "../durable-results/artifact/generic-operation-artifact.runtime";
+import { createDiscoveryV3ArtifactExecutionFromEnv, createArtifactSubjectAdmissionFromEnv } from "../durable-results/artifact/generic-operation-artifact.runtime";
 import {
   RedisRateLimitStore,
   UnavailableRateLimitStore,
@@ -124,7 +124,7 @@ export function buildToolBroker(deps?: {
   sourceComplianceReader?: SourceComplianceReader;
   traceRecorder?: (t: ToolTrace) => void;
   /** Test/composition override; managed composition derives it from PrismaService + storage env. */
-  artifactExecution?: ArtifactExecutionPort;
+  artifactSubjectAdmission?: ArtifactSubjectAdmissionPort;
   discoveryV3ArtifactExecution?: DiscoveryV3ArtifactExecutionPort;
   /** Trusted RLS step/config ports; absence never falls back to ungoverned enrichment. */
   contactEnrichment?: ContactEnrichmentSafetyToolDeps;
@@ -157,10 +157,10 @@ export function buildToolBroker(deps?: {
         );
     });
   const budgetStore = deps?.budgetStore ?? createWorkspaceBudgetStore();
-  const artifactExecution =
-    deps?.artifactExecution ??
+  const artifactSubjectAdmission =
+    deps?.artifactSubjectAdmission ??
     (deps?.prisma
-      ? createGenericOperationArtifactExecutionFromEnv(deps.prisma, budgetStore)
+      ? createArtifactSubjectAdmissionFromEnv(deps.prisma)
       : undefined);
   const sourceComplianceReader =
     deps?.sourceComplianceReader ??
@@ -174,7 +174,7 @@ export function buildToolBroker(deps?: {
     sourcePolicyReader: deps?.sourcePolicyReader,
     sourceComplianceReader,
     traceRecorder,
-    artifactExecution,
+    artifactSubjectAdmission,
     discoveryV3ArtifactExecution: deps?.discoveryV3ArtifactExecution ??
       (deps?.prisma ? createDiscoveryV3ArtifactExecutionFromEnv(deps.prisma) : undefined),
   });

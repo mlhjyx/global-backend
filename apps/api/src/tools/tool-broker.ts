@@ -21,7 +21,7 @@ import {
 import { ToolRegistry } from "./tool-registry";
 import { isTransientResultScope, type TransientResultScope } from "./transient-result-scope";
 import type {
-  ArtifactExecutionPort,
+  ArtifactSubjectAdmissionPort,
   ArtifactSubjectRef,
 } from "./artifact-execution-port";
 import type { RateLimitStore } from "./rate-limiter";
@@ -51,7 +51,7 @@ import { ToolPolicyDenied } from "./tool-policy-denied";
 export { ToolPolicyDenied } from "./tool-policy-denied";
 
 /**
- * These schemas require the GenericOperationArtifactService plus a Task 5
+ * These schemas require tenant subject admission plus a Task 5
  * company/contact subject binding. Since G3 (spec 2026-09-24 §4.1) the hold is
  * decided per call: a caller that supplies `ctx.artifactSubject` for an
  * existing, live workspace subject is admitted; every other call (first
@@ -138,7 +138,7 @@ export interface BrokerDeps {
   /** now() 注入，便于测试。 */
   now?: () => number;
   /** G3 subject-bound artifact execution. Absent → subject-bound calls stay held. */
-  artifactExecution?: ArtifactExecutionPort;
+  artifactSubjectAdmission?: ArtifactSubjectAdmissionPort;
   discoveryV3ArtifactExecution?: DiscoveryV3ArtifactExecutionPort;
   maxBypassToolCallsPerAccount?: number;
 }
@@ -465,20 +465,14 @@ export class ToolBroker implements ExecutionBroker {
         throw new ToolPolicyDenied(toolId, precheck.reason);
       }
       artifactSubject = precheck.subjectRef;
-      if (reservation?.replay) {
-        // No wire: admit and read the settled artifact now. A fresh physical
-        // call is admitted below, after the limiter, immediately before execute().
-        await this.admitArtifactSubjectOrDeny(tool, ctx, reservation, artifactSubject, started);
-        let replay: ToolResult<O>;
-        try {
-          replay = await this.deps.artifactExecution!.replay({ reservation, tool });
-        } catch {
+      if (reservation) {
+        // Platform reservations cannot authorize a tenant-scoped artifact.
+        if (reservation.replay) {
           throw new BudgetOperationReplayError(reservation.operationId, "remnant");
         }
-        if (replay.durableReceipt) {
-          ctx.onDurableReceipt?.(tool.id, replay.durableReceipt);
-        }
-        return replay;
+        await this.budget.release(reservation);
+        this.trace(ctx, tool, "DENIED", SUBJECT_BINDING_HOLD, 0, now() - started);
+        throw new ToolPolicyDenied(toolId, SUBJECT_BINDING_HOLD);
       }
     }
 
@@ -508,8 +502,8 @@ export class ToolBroker implements ExecutionBroker {
     try {
       // G3: the subject rights check (tombstone/SUPPRESSED) is linearized here,
       // after limiter and crawl-delay waits, so a DSR committed meanwhile wins.
-      if (artifactSubject && (reservation || bypassWorkspaceBudget)) {
-        await this.admitArtifactSubjectOrDeny(tool, ctx, reservation, artifactSubject, started);
+      if (artifactSubject) {
+        await this.admitArtifactSubjectOrDeny(tool, ctx, artifactSubject, started);
       }
       // Acquisition suppression is linearized at the last common Tool wire
       // boundary. The check intentionally happens after limiter/domain delay:
@@ -631,53 +625,8 @@ export class ToolBroker implements ExecutionBroker {
         throw err;
       }
 
-      // A settlement failure is intentionally outside the execute() catch: the
-      // external call has succeeded and must not be relabelled or repeated.
-      if (reservation && artifactSubject) {
-        try {
-          result = await this.deps.artifactExecution!.persist({
-            reservation,
-            tool,
-            input,
-            result,
-            subjectRef: artifactSubject,
-          });
-        } catch (error) {
-          // The wire already ran: the result exists upstream but was not made
-          // durable. Whatever failed inside the artifact pipeline — service
-          // validation, store promote races, or the adapter's own payload
-          // contract checks (which run BEFORE the service; run aae4a06a: an
-          // empty crawl4ai-render body failed isHtmlBody there) — the
-          // reservation must not stay a bare RESERVED row: a released-and-
-          // re-reserved key would allow a second physical call and the row
-          // would hold the cap until reconciliation. Mark RESULT_UNKNOWN
-          // (best effort; service-side marks may already carry the snapshot).
-          const markedUnknown = await this.markResultUnknownAfterSettleFailure(
-            reservation,
-          );
-          this.trace(
-            ctx,
-            tool,
-            "ERROR",
-            // code/message 是根因定位的唯一线索（2026-11-08 run aae4a06a 只打了
-            // GenericOperationArtifactError 名字，丢掉了 INVALID/STORAGE_UNAVAILABLE 之分）。
-            `artifact settlement failed: ${
-              error instanceof Error
-                ? `${error.name}(${error.message})`.slice(0, 160)
-                : "unknown"
-            }; ${
-              markedUnknown
-                ? "result marked unknown"
-                : // false 也可能是「已带快照标过 unknown 后被 v2 拒绝」（非幂等），
-                  // 或账本此刻不可用——中性表述，别误报状态。
-                  "unknown-result fallback did not apply (already marked or ledger unavailable)"
-            }`,
-            0,
-            now() - started,
-          );
-          throw new BudgetOperationReplayError(reservation.operationId);
-        }
-      } else if (reservation) {
+      // The external call succeeded. A settlement failure must not repeat it.
+      if (reservation) {
         let durableReplay: unknown;
         try {
           durableReplay =
@@ -847,7 +796,7 @@ export class ToolBroker implements ExecutionBroker {
     if (!workspaceSubjectBoundArtifactSchema(tool as Tool) || !ctx.artifactSubject) {
       return { reason: SUBJECT_BINDING_HOLD };
     }
-    if (!this.deps.artifactExecution) {
+    if (!this.deps.artifactSubjectAdmission) {
       return { reason: "GENERIC_OPERATION_ARTIFACT_STORAGE_UNAVAILABLE" };
     }
     return { subjectRef: ctx.artifactSubject };
@@ -871,32 +820,21 @@ export class ToolBroker implements ExecutionBroker {
     }
   }
 
-  /** RLS subject admission; on denial releases a fresh reservation (if any) and throws. */
+  /** Recheck tenant subject rights immediately before executing the tool. */
   private async admitArtifactSubjectOrDeny<I, O>(
     tool: Tool<I, O>,
     ctx: ToolContext,
-    reservation: BudgetReservation | undefined,
     subjectRef: ArtifactSubjectRef,
     started: number,
   ): Promise<void> {
+    const admission = await this.deps.artifactSubjectAdmission!.admit({
+      workspaceId: ctx.workspaceId,
+      resultSchema: subjectBoundArtifactSchema(tool as Tool)!,
+      subjectRef,
+    });
+    if (admission.status === "BOUND") return;
+    const reason = "GENERIC_OPERATION_ARTIFACT_" + admission.reason;
     const now = this.deps.now ?? Date.now;
-    let reason: string | null;
-    try {
-      const admission = await this.deps.artifactExecution!.admit({
-        workspaceId: ctx.workspaceId,
-        resultSchema: subjectBoundArtifactSchema(tool as Tool)!,
-        subjectRef,
-      });
-      reason =
-        admission.status === "BOUND"
-          ? null
-          : `GENERIC_OPERATION_ARTIFACT_${admission.reason}`;
-    } catch (error) {
-      if (reservation && !reservation.replay) await this.budget.release(reservation);
-      throw error;
-    }
-    if (reason === null) return;
-    if (reservation && !reservation.replay) await this.budget.release(reservation);
     this.trace(ctx, tool as Tool, "DENIED", reason, 0, now() - started);
     throw new ToolPolicyDenied(tool.id, reason);
   }

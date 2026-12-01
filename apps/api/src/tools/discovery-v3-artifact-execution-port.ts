@@ -2,7 +2,7 @@ import type { Prisma } from '@prisma/client';
 import { types as nodeUtilTypes } from 'node:util';
 import { parseArtifactReference } from '../durable-results/artifact/artifact-reference.schema';
 import { invalidGenericOperationArtifact, type GenericOperationArtifactReference } from '../durable-results/artifact/artifact.types';
-import type { ArtifactExecutionPort, ArtifactSubjectRef } from './artifact-execution-port';
+import type { ArtifactSubjectAdmissionPort, ArtifactSubjectRef } from './artifact-execution-port';
 import { parseGenericOperationProjection, type GenericOperationProjection } from './generic-operation-projection';
 import type { Tool, ToolResult } from './tool-contract';
 
@@ -71,7 +71,7 @@ export interface PreparedDiscoveryV3Artifact<O> {
   cleanup(): Promise<void>;
 }
 
-export interface DiscoveryV3ArtifactExecutionPort extends Pick<ArtifactExecutionPort, 'admit'> {
+export interface DiscoveryV3ArtifactExecutionPort extends ArtifactSubjectAdmissionPort {
   prepare<I, O>(input: PrepareDiscoveryV3ArtifactInput<I, O>): Promise<PreparedDiscoveryV3Artifact<O>>;
   replay<I, O>(input: ReplayDiscoveryV3ArtifactInput<I, O>): Promise<ToolResult<O>>;
 }

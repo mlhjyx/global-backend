@@ -5,7 +5,6 @@ import {
   type OnModuleDestroy,
 } from "@nestjs/common";
 import { PrismaClient } from "@prisma/client";
-import { EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE } from "./execution-budget-authority.repository";
 import {
   assertScopedDatabasePrincipal,
   EXECUTION_BUDGET_PLATFORM_WRITER_ROLE,
@@ -13,10 +12,11 @@ import {
   ScopedDatabasePrincipalError,
 } from "../runtime/scoped-database-principal";
 
-export {
-  EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE,
-  ScopedDatabasePrincipalError,
-};
+export { ScopedDatabasePrincipalError };
+
+export const EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE = Symbol(
+  "EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE",
+);
 
 export type PlatformWriterPrismaClient = PrismaClient;
 export type PlatformWriterPrismaClientFactory = (

@@ -11,7 +11,7 @@ import {
   GenericOperationArtifactError,
   invalidGenericOperationArtifact,
 } from "./artifact.types";
-import { parseArtifactMaterializationManifest } from "./generic-operation-artifact.repository";
+import { parseArtifactMaterializationManifest } from "./artifact-manifest";
 
 export const REQUIRED_ARTIFACT_RESULT_SCHEMAS = Object.freeze([
   "sanctions-download/v1",
