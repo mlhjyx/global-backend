@@ -1,9 +1,6 @@
 name: Supply Chain Canary
 
 on:
-  pull_request:
-  push:
-    branches: [main]
   schedule:
     - cron: "43 4 * * 6"
   workflow_dispatch:
@@ -12,13 +9,36 @@ permissions:
   contents: read
 
 concurrency:
-  group: supply-chain-canary-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: supply-chain-canary-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
+  comparison:
+    name: Select weekly main comparison
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      base: ${{ steps.range.outputs.base }}
+      head: ${{ steps.range.outputs.head }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: range
+        shell: bash
+        run: |
+          set -euo pipefail
+          head="$(git rev-parse HEAD)"
+          test "$head" = "$GITHUB_SHA"
+          base="$(git rev-list --first-parent -1 --before='7 days ago' "$head")"
+          test -n "$base"
+          printf 'base=%s\nhead=%s\n' "$base" "$head" >> "$GITHUB_OUTPUT"
+
   dependency-review:
     name: dependency review · canary
-    if: github.event_name == 'pull_request'
+    needs: comparison
+    if: needs.comparison.outputs.base != needs.comparison.outputs.head
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -28,12 +48,15 @@ jobs:
       - name: Reject newly introduced vulnerable runtime dependencies
         uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4
         with:
+          base-ref: ${{ needs.comparison.outputs.base }}
+          head-ref: ${{ needs.comparison.outputs.head }}
           fail-on-severity: moderate
           fail-on-scopes: runtime
 
   production-audit-delta:
     name: production dependency delta · canary
-    if: github.event_name == 'pull_request'
+    needs: comparison
+    if: needs.comparison.outputs.base != needs.comparison.outputs.head
     runs-on: ubuntu-latest
     steps:
       - name: Checkout complete history for trusted-base policy
@@ -41,7 +64,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ needs.comparison.outputs.head }}
 
       - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
         with:
@@ -51,20 +74,20 @@ jobs:
         with:
           node-version: 22
 
-      - name: Prove the pull request dependency graph delta
+      - name: Prove the weekly main dependency graph delta
         shell: bash
         env:
-          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ needs.comparison.outputs.base }}
+          HEAD_SHA: ${{ needs.comparison.outputs.head }}
           TRUSTED_VERIFIER: ${{ runner.temp }}/supply-chain-audit.mjs
           TRUSTED_SOURCE_POLICY: ${{ runner.temp }}/supply-chain-source-policy.mjs
-          TRUSTED_BASE_WORKTREE: ${{ runner.temp }}/trusted-pr-base
+          TRUSTED_BASE_WORKTREE: ${{ runner.temp }}/trusted-weekly-base
           BOOTSTRAP_DIFF: ${{ runner.temp }}/supply-chain-bootstrap-paths.txt
         run: |
           set -euo pipefail
-          git show "$PR_BASE_SHA:scripts/supply-chain-source-policy.mjs" > "$TRUSTED_SOURCE_POLICY"
+          git show "$BASE_SHA:scripts/supply-chain-source-policy.mjs" > "$TRUSTED_SOURCE_POLICY"
           node "$TRUSTED_SOURCE_POLICY" validate-sources --repository-root "$GITHUB_WORKSPACE"
-          git worktree add --detach "$TRUSTED_BASE_WORKTREE" "$PR_BASE_SHA"
+          git worktree add --detach "$TRUSTED_BASE_WORKTREE" "$BASE_SHA"
           node "$TRUSTED_SOURCE_POLICY" validate-sources --repository-root "$TRUSTED_BASE_WORKTREE"
 
           # Probe the base verifier from a file, never through a pipe: under
@@ -73,8 +96,8 @@ jobs:
           # bases down the bootstrap path below at random. Only a base without
           # the verifier, or one without the protocol marker, may bootstrap;
           # failing to write or read the copy stops the job.
-          if git cat-file -e "$PR_BASE_SHA:scripts/supply-chain-audit.mjs" 2>/dev/null; then
-            git show "$PR_BASE_SHA:scripts/supply-chain-audit.mjs" > "$TRUSTED_VERIFIER"
+          if git cat-file -e "$BASE_SHA:scripts/supply-chain-audit.mjs" 2>/dev/null; then
+            git show "$BASE_SHA:scripts/supply-chain-audit.mjs" > "$TRUSTED_VERIFIER"
           else
             : > "$TRUSTED_VERIFIER"
           fi
@@ -87,9 +110,9 @@ jobs:
           if [ "$marker_status" -ne 0 ]; then
             # A self-hosting protocol bootstrap is admitted only when it cannot
             # change dependency inputs and changes no files beyond this narrow
-            # workflow/verifier/test boundary. Once merged, every PR uses a
+            # workflow/verifier/test boundary. After bootstrap, comparisons use a
             # verifier supplied by its trusted base.
-            git diff --no-renames --name-only -z "$PR_BASE_SHA" "$PR_HEAD_SHA" > "$BOOTSTRAP_DIFF"
+            git diff --no-renames --name-only -z "$BASE_SHA" "$HEAD_SHA" > "$BOOTSTRAP_DIFF"
             while IFS= read -r -d '' path; do
               case "$path" in
                 .github/workflows/supply-chain.yml | scripts/supply-chain-audit.mjs | scripts/supply-chain-gates.spec.mjs) ;;
@@ -121,7 +144,7 @@ jobs:
           }
           install_trusted_production_dependencies "$TRUSTED_BASE_WORKTREE"
           install_trusted_production_dependencies "$GITHUB_WORKSPACE"
-          if git diff --quiet "$PR_BASE_SHA" "$PR_HEAD_SHA" -- \
+          if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- \
             package.json ':(glob)**/package.json' \
             pnpm-lock.yaml pnpm-workspace.yaml \
             .npmrc ':(glob)**/.npmrc' \
@@ -132,15 +155,15 @@ jobs:
             relation=CHANGED
           fi
           node "$TRUSTED_VERIFIER" graph-delta \
-            --trusted-base "$PR_BASE_SHA" \
-            --candidate "$PR_HEAD_SHA" \
+            --trusted-base "$BASE_SHA" \
+            --candidate "$HEAD_SHA" \
             --relation "$relation" \
             --trusted-base-root "$TRUSTED_BASE_WORKTREE" \
             --candidate-root "$GITHUB_WORKSPACE"
 
   baseline-freshness:
     name: production advisory baseline freshness · canary
-    if: github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout exact main subject

@@ -155,7 +155,7 @@
 
 > **2026-08-04 M1-g as-built**：统一入口、6→12、36 张三断点、事实零虚构、10 站 genericness 与开发真机链均已完成。206-execution campaign 经复审降级为诊断：62 accepted、99 validator rejected、45 transport failed；因缺 canonical execution provenance、resolved upstream/channel 和逐 wire settlement，所有候选均不可 rank/promotion，本次不切运行路由。M1-g 以确定性产品门和“不晋级”决策完成，不把诊断产物、30+ 系统集、MODEL-2 或生产部署冒充成功。
 >
-> **2026-07-30 QA/SEO consumer fast-follow**：退役治理合并后，独立 PR 将 `qa_summarize` / `seo_review` 接到 P4 确定性 finding。私有 `QualityNarrativeSetV1` 只允许既有 finding ID 的分组、排序和服务器预定义解释；空 finding 不调用，付费拒绝/模型失败/无效输出走显式 rule summary，既有未结算 spend 在 executor 注入前阻断，unknown settlement 停后续调用且清理错误不得覆盖它，取消终止。私有 sidecar 校验或存储失败只省略叙事，不推翻确定性结果。该接线不改 DesignEvaluation v2 verdict、repair、ReleaseManifest、active route、API 或数据库，模型调用数仍为 0；见[消费者决策卡](../evidence/site-builder/m1-g-quality-narrative-consumers-decision-card.md)。下一独立步骤是 `design_spec` fixed-commit/create-only suite 准备，不是直接运行模型。
+> **2026-07-30 QA/SEO consumer fast-follow**：退役治理合并后，独立 PR 将 `qa_summarize` / `seo_review` 接到 P4 确定性 finding。私有 `QualityNarrativeSetV1` 只允许既有 finding ID 的分组、排序和服务器预定义解释；空 finding 不调用，付费拒绝/模型失败/无效输出走显式 rule summary，既有未结算 spend 在 executor 注入前阻断，unknown settlement 停后续调用且清理错误不得覆盖它，取消终止。私有 sidecar 校验或存储失败只省略叙事，不推翻确定性结果。该接线不改 DesignEvaluation v2 verdict、repair、ReleaseManifest、active route、API 或数据库，模型调用数仍为 0；见消费者决策卡。下一独立步骤是 `design_spec` fixed-commit/create-only suite 准备，不是直接运行模型。
 
 ## 8. 真机验证计划（verify-site-builder-m1.mts，真库真容器真网关，无 sandbox）
 
@@ -377,4 +377,4 @@ M1 只做**确定性动效 token**（Ken Burns/轻微视差/数字递增/Marquee
 16. **测试分支反向定规**：视觉试验可贡献原创实现 + 证据，但共享合同由主线 ADR/contract PR 决定；选择性提取非整包覆盖。
 17. **只有展示、没有转化**：首次公开发布前必须有最小 inquiry/consent/outbox/anti-abuse；视觉提升不能以丢失询盘闭环为代价。
 
-> **§35 依据索引**（Readdy/Relume/Astro/EU Art.50/各模型官方目录/仓库审查基线 PR 等 ~45 链接）：低损，多数链接已在各专题正文内联；完整索引保留在 [归档 v3.2 §35](../archive/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md#35-外部研究与仓库依据索引)（已移入 `docs/archive/site-builder/`），需要时查该处，不在活文档重复。
+> **§35 依据索引**（Readdy/Relume/Astro/EU Art.50/各模型官方目录/仓库审查基线 PR 等 ~45 链接）：低损，多数链接已在各专题正文内联；完整索引保留在 归档 v3.2 §35（已移入 原检查脚本），需要时查该处，不在活文档重复。

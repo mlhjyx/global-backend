@@ -440,7 +440,7 @@ export function renderModelCandidateBaselineDocument(baseline) {
     '> 文档 ID：`SITE-MODEL-CANDIDATES-001`',
     '> 生命周期：`CURRENT`',
     '> 当前事实来源：`apps/api/src/site-builder/agents/model-candidate-baseline.json`。',
-    `> 机器基线：${code(baseline.candidateBaselineId)}；本文件由机器基线生成并由 ${code('pnpm docs:verify')} 校验。`,
+    `> 机器基线：${code(baseline.candidateBaselineId)}；本文件由机器基线生成。`,
     '',
     GENERATED_START,
     '',

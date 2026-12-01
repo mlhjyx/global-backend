@@ -1,7 +1,7 @@
 /**
  * judge 金标清单确定性校验（P3 J11；设计 §4.3.10.1 层 D）。
  *
- * 每 PR 在 CI 跑（挂在 docs:verify 里），零模型调用、零数据库：
+ * 本地验证，零模型调用、零数据库：
  *  1. manifest 结构与身份：schemaVersion / rubricVersion / rubricSha256 / promptHash /
  *     judge-output 版本必须与代码常量一致（rubric 或 prompt 一变，金标必须显式重冻结）；
  *  2. 每个 case 文件 sha256 与 inputDigest 与 manifest 逐字一致；

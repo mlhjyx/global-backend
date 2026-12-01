@@ -1,7 +1,7 @@
 # 平台出网围栏的受审计重开（运维）
 
 > 生命周期：`GUIDE`
-> 生命周期依据：[出网围栏重开设计](../superpowers/plans/2026-11-01-egress-fence-reopen.md)（APPROVED）的 as-built 运维说明；迁移 `20261101010000_platform_egress_fence_reopen`
+> 生命周期依据：出网围栏重开设计（APPROVED）的 as-built 运维说明；迁移 `20261101010000_platform_egress_fence_reopen`
 
 本页只讲一件事：一个被**签名撤销**置为 `DISABLED` 的平台出网围栏，如何用受约束、可审计的产品函数改回 `ACTIVE`。它不是「恢复 schedule 运行」：四个 Temporal schedule 仍是 paused；unpause 是产品负责人的单独决定。
 
@@ -101,7 +101,7 @@ SELECT * FROM install_platform_egress_policy_v2(
 ## 7. 测试
 
 ```bash
-# 零容器迁移契约（随 governance / gctl check 运行）
+# 零容器迁移契约
 node --test scripts/platform-egress-fence-migration.spec.mjs
 
 # 真库一次性容器（自有 pgvector:pg16，无网络、tmpfs、不发布端口）
@@ -111,7 +111,7 @@ PLATFORM_EGRESS_FENCE_REOPEN_DISPOSABLE_TEST=1 \
 
 ## 8. dev 演示（2026-11-01 已执行）
 
-live 演示已于 2026-11-01 在 dev 完成：镜像 `d391a5f5`、真实 Grant 准入、真实撤销、`/health/ready` 503 → 重开 → ready；记录见 [live 证据](../evidence/2026-11-01-egress-fence-reopen-live-dev.md)。以下步骤保留为复现说明。运行中的 managed runtime 只有在镜像 `migration_revision` 等于库中最新迁移时才会 ready。演示步骤：
+live 演示已于 2026-11-01 在 dev 完成：镜像 `d391a5f5`、真实 Grant 准入、真实撤销、`/health/ready` 503 → 重开 → ready；记录见 live 证据。以下步骤保留为复现说明。运行中的 managed runtime 只有在镜像 `migration_revision` 等于库中最新迁移时才会 ready。演示步骤：
 
 1. 手动启动一次 `acq-sweep`（schedule 保持 paused），取得真实 `PLATFORM_GRANT`；
 2. 用 gain-saas 的 `RevocationIssuer` / `RevocationClient` 投递真实撤销，确认围栏 `DISABLED`、`/health/ready` 503、`platform_budget_authority` 报 `PLATFORM_AUTOMATION_ACQ_SWEEP_BLOCKED`；

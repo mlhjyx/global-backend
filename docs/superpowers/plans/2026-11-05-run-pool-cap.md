@@ -1,7 +1,7 @@
 # Q33② discovery run 总池硬闸门（DISCOVERY_RUN_POOL_CAP）· 落地设计文档（2026-11-05）
 
 > 生命周期：`CLOSED`
-> 生命周期依据：产品负责人 2026-11-05 批准开工（决策点 D-a~D-e 按推荐值）；承 `2026-11-05-cheap-first-provider-routing.md` §11 自审核正（PR #819：`QUICK_SCAN_POOL_LIMIT` 是消费侧上限，不是物化闸门；`DISCOVERY_RUN_POOL_CAP`/`POOL_CAP_REACHED` 未实现、另行排期）与本任务定义。2026-11-29 回读：#820 已合入物化闸门、达界原因迁移、run_event/stats 与真库回归用例。去帽模式的后续调整见 [vNext §3 W1](2026-11-10-deep-acquisition-vnext.md)。
+> 生命周期依据：产品负责人 2026-11-05 批准开工（决策点 D-a~D-e 按推荐值）；承 历史记录 §11 自审核正（PR #819：`QUICK_SCAN_POOL_LIMIT` 是消费侧上限，不是物化闸门；`DISCOVERY_RUN_POOL_CAP`/`POOL_CAP_REACHED` 未实现、另行排期）与本任务定义。2026-11-29 回读：#820 已合入物化闸门、达界原因迁移、run_event/stats 与真库回归用例。去帽模式的后续调整见 [vNext §3 W1](2026-11-10-deep-acquisition-vnext.md)。
 > 任务启动门（计划 §0.6）：① 设计文档 ② 闭环设计 ③ 联网研究（§7）→ 产品负责人过目批准 → 开工。
 
 ## 1. 背景与目标

@@ -224,7 +224,6 @@ export function requiredSteps(name, scopes, event = "push") {
       add([
         SCOPE_GUARD_STEP_NAME,
         "Fail closed when any parallel build or test lane did not succeed",
-        "Verify same-head run history and matrix receipts",
       ]);
       break;
     case "contracts · drift · lint · breaking":
@@ -260,14 +259,6 @@ export function requiredSteps(name, scopes, event = "push") {
         "Prepare trusted scanner policy",
         "Gitleaks",
         "Verify trusted scanner fails closed with comments disabled",
-      ]);
-      break;
-    case "governance · traceability · release":
-      add([
-        "Verify gate decisions",
-        "Test release qualification readbacks",
-        "Verify governance contracts and mutation tests",
-        "Agent-team controller stdlib unittests",
       ]);
       break;
     default:
@@ -346,7 +337,7 @@ function api(path, pages = false) {
   return JSON.parse(command("gh", args));
 }
 
-// The same reviewed execution contract is used by the CI topology tests.
+// Bind release readback to the product checks each CI job actually ran.
 const LEAF_JOBS = new Map([
   ["build · lint · attestation", "build-test-core"],
   ["postgres semantics · permissions", "build-test-pg"],

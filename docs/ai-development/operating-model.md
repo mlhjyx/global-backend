@@ -90,7 +90,7 @@ flowchart LR
 
 如果说明仍包含产品负责人无法理解的术语，不能要求其盲批。开发代理必须先用业务影响和具体例子解释；解释后仍无法判断的事项保持待决或升级到相应真实 Owner。
 
-说明由作者填写，机器门和合并资格分别按[文档自动校验](../governance/docs-verification.md#source-pr-说明与合并资格分离)与[贡献指南](../../CONTRIBUTING.md#pull-request)核对。
+说明由作者填写，机器门和合并资格分别按文档自动校验与[贡献指南](../../CONTRIBUTING.md#pull-request)核对。
 
 > 2026-09-21 起取代原「非技术合并决策卡」（14 个单行字段、绑定 head SHA、由 `pull_request_target` 工作流解析并作为 `nontechnical decision card freshness` 必需检查）。原因：按其自身规则，卡片内容只是未验证声明、授权字段恒为 `NOT_AUTHORIZED`，机器检查既不能验证真实性也不承载授权；却让每次推送都使卡片失效，两天内产生 123 次运行、40 次失败与 42 次取消。原合同见 git 历史与[真实验证记录](decision-card-live-validation.md)。
 

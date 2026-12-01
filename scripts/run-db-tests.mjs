@@ -11,10 +11,6 @@ const scriptDir = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(scriptDir, "..");
 export const TEST_DIR = join(REPO_ROOT, "packages/db/test");
 export const MANIFEST_PATH = join(TEST_DIR, "ci-manifest.json");
-export const NONEMPTY_REPORTER_PATH = join(
-  REPO_ROOT,
-  "scripts/governance-ci-nonempty-tests.mjs",
-);
 export const GROUPS = ["service", "isolated", "manual", "static"];
 
 export function loadManifest(manifestPath = MANIFEST_PATH) {
@@ -126,8 +122,6 @@ function main() {
       "--test-concurrency=2",
       "--test-reporter=spec",
       "--test-reporter-destination=stdout",
-      `--test-reporter=${NONEMPTY_REPORTER_PATH}`,
-      "--test-reporter-destination=stderr",
       ...selected.map((file) => join(TEST_DIR, file)),
     ],
     { cwd: REPO_ROOT, stdio: "inherit" },
@@ -187,8 +181,6 @@ function runServiceGroup(files) {
               "--test-concurrency=1",
               "--test-reporter=spec",
               "--test-reporter-destination=stdout",
-              `--test-reporter=${NONEMPTY_REPORTER_PATH}`,
-              "--test-reporter-destination=stderr",
               join(TEST_DIR, file),
             ],
             {

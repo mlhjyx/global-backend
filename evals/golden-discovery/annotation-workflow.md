@@ -88,4 +88,4 @@ node scripts/metrics/annotation-import.mjs \
 
 `scripts/metrics/annotation-tools.test.mjs` 覆盖：确定性打乱与 A/B 顺序独立、样本解析负例、
 CSV 往返、κ 预检（完美一致 / 低 κ / 结构错误 / 缺失单元格 / 100 条门槛）、以及两个 CLI 的真实子进程
-冒烟（生成 → 填表 → 导入 → 拒绝覆盖）。该测试随 governance-contracts 在 `docs:verify` 中执行。
+冒烟（生成 → 填表 → 导入 → 拒绝覆盖）。可用 `pnpm governance:test` 运行该测试。

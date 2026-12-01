@@ -8,7 +8,7 @@ M1 的一次性 fixed-commit、fee-card、native runner、授权账本与结算�
 保留的内容只有：
 
 - 不触发模型调用的纯 fixture、suite adapter 与 validator；
-- [M1 最终诊断产物](../evidence/site-builder/m1-g-text-evaluation-real-evidence-v1.json)，其分类固定为 `diagnostic_only`、`promotionEligible=false`；
+- M1 最终诊断产物，其分类固定为 `diagnostic_only`、`promotionEligible=false`；
 - [M1-g 确定性收口基线](../evidence/site-builder/m1-g-stage-closeout-baseline.json)。
 
 后续模型评测必须使用统一 Model Execution Runtime 的同一 task contract、context、capability negotiation、validation、settlement 与 tracing 生命周期。旧 manifest、费用卡或诊断产物都不能授权调用、候选晋级或生产路由变更。

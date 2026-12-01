@@ -5,7 +5,7 @@
 > 当前事实来源：设计目录、共享合同、受控组装与 [状态](../status/current.md)。
 > 本文 = 独立站建设**设计智能层的领域契约**。DI-0/#164 已落地 `DesignSourceManifest / DesignObservation / DesignRule / DesignDNA / TemplateFamily / Blueprint / DesignBrief / DesignEvaluation / DesignCatalog` 的共享类型、运行时 validator 与 digest；M1-e-B 已落真实目录条目、DesignBrief producer 和生产/消费链。媒体域 `Asset / AssetVariant / MediaJob / AssetUsage / DemoVisualPack` 仍按各自阶段推进。
 > ⚠️ **合同存在不等于全部运行时能力存在**：Catalog=`m1-e-b/1.0.0` 已含六个 approved Family、Blueprint、StylePreset 与 DemoVisualPack；SiteSpec 已为 `1.0.0 | 1.1.0`，受控 1.1 固定 `componentLibraryVersion / rendererVersion / familyId` 等 identity。DesignEvaluation 运行时生产与 quality loop 仍属于 M1-f（见 [04-sitespec-contract.md](04-sitespec-contract.md)、**ADR-014/015**）。
-> **非自封权威**：施工真值仍是当前代码、活文档 00-10/[14](14-media-foundation-mf0.md) 与 [ADR registry](../adr/registry.md)；[11 号研究](../archive/site-builder/11-readdy-component-source-study.md)（受 ADR-019 取代）与 [12 v3.2 proposal](../archive/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md) 均已归档至 `docs/archive/site-builder/`。本文是设计智能层的**目标设计基线**，实际落地时须回写 [03-agents.md](03-agents.md) / [04-sitespec-contract.md](04-sitespec-contract.md) 并把消费者需要的字段合入 `@global/contracts`。
+> **非自封权威**：施工真值仍是当前代码、活文档 00-10/[14](14-media-foundation-mf0.md) 与 [ADR registry](../adr/registry.md)；11 号研究（受 ADR-019 取代）与 12 v3.2 proposal 均已归档至 原检查脚本。本文是设计智能层的**目标设计基线**，实际落地时须回写 [03-agents.md](03-agents.md) / [04-sitespec-contract.md](04-sitespec-contract.md) 并把消费者需要的字段合入 `@global/contracts`。
 > 实质内容由外部草稿 v3.2 §13–§20 分发而来（逐节标注「v3.2 §X 回写」），v3.2 本身非权威。承重决策**按 ID 引用** ADR-013~020，不复述整条。
 
 ---

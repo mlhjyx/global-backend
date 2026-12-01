@@ -42,7 +42,7 @@
 通用行**只给 Raw 入库用，不接进 Broker**，理由有三：
 - advisory 本来就放行，没有缺口。
 - 如果 Broker 能读到它，`crawl4ai.fetch` 的 `site_builder` 用途（`builtin-tools.ts:228`）会被通用行的用途集拒掉。
-- `tool-broker.ts` 和 `tool-broker.factory.ts` 是钉了 sha256 的受保护文件（`durable-result-strategies.json` 的 `physicalExecutionWiring.protectedFiles`；`scripts/execution-authority-policy.mjs:56-61,504-528`）。
+- `tool-broker.ts` 和 `tool-broker.factory.ts` 是钉了 sha256 的受保护文件（`durable-result-strategies.json` 的 `physicalExecutionWiring.protectedFiles`；`历史记录:56-61,504-528`）。
 
 代价：通用行里的 `enrichment` 只是声明，没有任何代码门读它。下游抓取继续按 advisory 规则走，与其他来源发现的公司一样（见开放问题 1）。
 
@@ -115,9 +115,9 @@
   - 改完运行 `pnpm governance:providers`，重新生成 `docs/backend/provider-registry.md`。
 - changelog 加一条。
 - 不必改的文件：
-  - `storage-compliance-spec.md`：它是 `CLOSED` 的实施记录，「source_policy fail-closed」原则仍然成立。
-  - `execution-authority-callsites.json`：没有新调用点。
-- `provider.registry.ts` 受 CODEOWNERS 管控（`scripts/environment-parity-policy.spec.mjs:373`）。
+  - 历史记录：它是 `CLOSED` 的实施记录，「source_policy fail-closed」原则仍然成立。
+  - 历史记录：没有新调用点。
+- `provider.registry.ts` 受 CODEOWNERS 管控（`历史记录:373`）。
 
 ## 4. 合规与安全
 

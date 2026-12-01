@@ -30,14 +30,14 @@ rm -rf node_modules apps/*/node_modules packages/*/node_modules
 pnpm install --frozen-lockfile                   # 按 CI 的方式重装：update 会额外链接 .bin，使部分测试本地假失败
 pnpm audit --prod --registry=https://registry.npmjs.org --json   # 与基线 source.command 一致；目标零 advisory
 node scripts/supply-chain-source-policy.mjs validate-sources --repository-root .
-pnpm governance:verify
+node --test scripts/dependency-security-remediation.spec.mjs
 pnpm --filter @global/api build && pnpm --filter @global/api test
 ```
 
 - 大版本升级（`dependabot.yml` 的 `ignore` 清单：astro、`@nestjs/*`、fast-xml-parser、`@types/node`）不进批量 PR，各自单独立项。
-- Action 升级：只从官方仓库的 tag 只读解析完整 commit SHA，同时更新 workflow 里的 `uses:` 与 `required-contexts.json` 的 pin，由 `pnpm governance:verify` 校验两边一致。
+- Action 升级：只从官方仓库的 tag 只读解析完整 commit SHA，同时更新 workflow 里的 `uses:` 与 `required-contexts.json` 的 pin，核对两边一致。
 - **锁文件变了就必须在同一 PR 重新绑定漏洞基线**（见第 4 节），否则合入后 main 变红。
-- `pnpm governance:verify` 同时检查 `scripts/dependency-security-remediation.spec.mjs` 的安全下限（`SECURITY_FLOORS`）。例行升级、撤掉已被上游范围覆盖的 override 都不用改它；为新 advisory 升级时，把对应下限上调到修复版本，并把被替换的漏洞版本登记进 `VULNERABLE_PREDECESSORS`。root overrides 只能精确钉到正式版本，不能写范围、别名或来源。新依赖带进同名包更旧的版本线时测试会失败：确认那条线已单独审计，再用 `from` 把下限限定到修复所在的版本线，否则就升级它。某个下限包整个离开依赖图时，测试报 `version: null`，删掉该条即可。
+- 该单测检查安全下限（`SECURITY_FLOORS`）。例行升级、撤掉已被上游范围覆盖的 override 都不用改它；为新 advisory 升级时，把对应下限上调到修复版本，并把被替换的漏洞版本登记进 `VULNERABLE_PREDECESSORS`。root overrides 只能精确钉到正式版本，不能写范围、别名或来源。新依赖带进同名包更旧的版本线时测试会失败：确认那条线已单独审计，再用 `from` 把下限限定到修复所在的版本线，否则就升级它。某个下限包整个离开依赖图时，测试报 `version: null`，删掉该条即可。
 - 同一 spec 还钉住 `@paulirish/trace_engine` 的已审版本：它以 dist-tag `latest` 声明 `third-party-web`、`legacy-javascript`，全新缓存的 `pnpm deploy` 会跟着上游走，所以这两个包必须有等于锁文件版本的精确 override（2026-10-08 legacy-javascript 漂移使 OCI 构建失败，见 #601）。升级 lighthouse 后若报 trace_engine 版本不符：读它新版本的 manifest，让 `TRACE_ENGINE_DIST_TAG_DEPENDENCIES` 恰好列出它的 dist-tag 依赖，逐个补上精确 override、撤掉不再需要的，再更新 `TRACE_ENGINE_REVIEWED_VERSION`；改了 override 就同 PR 重绑漏洞基线。
 - **精确钉版的同族包**：`pnpm update -r` 只在声明范围内移动，精确钉版（manifest 里以数字开头的版本）原地不动，同族包会因此分裂成两套版本。更新前先列出各 manifest 的精确钉版：同族的要么一起改钉（如 `apps/api` 的 `@temporalio/common`、`@temporalio/proto` 随其余 `@temporalio/*`），要么用 `pnpm update -r '!<包名>'` 让整族留在原版本（如确定性图片管线精确钉住、astro 链也会引用的 `sharp`）；更新后确认锁文件里这些包只剩一个版本。
 - **0.x 范围的同族包**：`^0.222.0` 这类 0.x 范围不跨次版本，`pnpm update` 移不动它，而它可能精确依赖同族稳定包的旧版本。OpenTelemetry 的 `sdk-node`、`exporter-trace-otlp-http`（0.x 实验版）与 `core`、`sdk-trace-base`（2.x 稳定版）成对发布：2026-10 的刷新把稳定包移到 2.12.0，实验包却留在只配 2.11.0 的 0.222.0，锁文件里两套并存。更新后检查这类家族在锁文件里是否只有一个版本，有分裂就把实验包的范围改到配套的次版本（先读该版本的破坏性变更）。
@@ -47,8 +47,8 @@ pnpm --filter @global/api build && pnpm --filter @global/api test
 
 基线是限时治理账，不是豁免。两种情形：
 
-- **锁文件变动后的重新绑定**（每个改了 `pnpm-lock.yaml` 的 PR）：先提交锁文件改动，再对**该提交**执行上面的审计命令，把 `source.base_commit`、`bootstrap.base_commit` 设为该提交，`source.lockfile_digest` 设为 `sha256:` 加 `pnpm-lock.yaml` 的 SHA-256，更新 `source.captured_at`；审计结果若有变化，同步 `advisories` / `exposure` / `summary`。`governance.valid_until` 不变。同时更新 `scripts/supply-chain-gates.spec.mjs` 里钉住的基线提交、锁文件摘要与 `REPOSITORY_BASELINE_NOW`（`captured_at` 加 1 秒），并把同一审计在旧、新绑定下的 `baseline-freshness` 结果存为 `docs/evidence/security/` 下的冻结回执。先例：#542、#544 与 2026-09-21 开发依赖告警刷新。
-- **到期续期**：在 `governance.valid_until` 之前另设新的到期时间（惯例约两周），同时按上一条重新绑定。锁文件变动时随刷新一起做，先例 #624 及其证据 [`20261010-monthly-dependency-refresh-baseline-renewal.json`](../evidence/security/20261010-monthly-dependency-refresh-baseline-renewal.json)；锁文件未变时只把绑定改到当前 main 提交、延长有效期，先例 #664 及其证据 [`20261019-baseline-renewal.json`](../evidence/security/20261019-baseline-renewal.json)。
+- **锁文件变动后的重新绑定**（每个改了 `pnpm-lock.yaml` 的 PR）：先提交锁文件改动，再对**该提交**执行上面的审计命令，把 `source.base_commit`、`bootstrap.base_commit` 设为该提交，`source.lockfile_digest` 设为 `sha256:` 加 `pnpm-lock.yaml` 的 SHA-256，更新 `source.captured_at`；审计结果若有变化，同步 `advisories` / `exposure` / `summary`。`governance.valid_until` 不变。同时更新 `scripts/supply-chain-gates.spec.mjs` 里钉住的基线提交、锁文件摘要与 `REPOSITORY_BASELINE_NOW`（`captured_at` 加 1 秒），并把同一审计在旧、新绑定下的 `baseline-freshness` 结果存为 原检查脚本 下的冻结回执。先例：#542、#544 与 2026-09-21 开发依赖告警刷新。
+- **到期续期**：在 `governance.valid_until` 之前另设新的到期时间（惯例约两周），同时按上一条重新绑定。锁文件变动时随刷新一起做，先例 #624 及其证据 历史记录；锁文件未变时只把绑定改到当前 main 提交、延长有效期，先例 #664 及其证据 历史记录。
 
 本地验证：`verify` 对照基线做生产审计（应为 `PASS_CLEAR`），但不检查锁文件绑定；绑定要用与 main 上 `production advisory baseline freshness · canary` 相同的 `baseline-freshness`（应为 `FRESH`）：
 
@@ -63,7 +63,7 @@ node scripts/supply-chain-audit.mjs baseline-freshness \
   --source-policy-digest "sha256:$(sha256sum scripts/supply-chain-source-policy.mjs | cut -d' ' -f1)" \
   --audit-digest "sha256:$(sha256sum /tmp/audit.json | cut -d' ' -f1)" \
   --observed-at "$(date --utc +%Y-%m-%dT%H:%M:%SZ)"
-pnpm governance:verify
+node --test scripts/dependency-security-remediation.spec.mjs
 ```
 
 合并前（CI 绿之后、按下合并之前）再用官方 registry 跑一次 `node scripts/supply-chain-audit.mjs verify`：npm 审计库收录 advisory 可能比 GitHub 发布晚数小时，PR 上的零 advisory 审计到合并时可能已不成立。2026-09-30 的两条 `@grpc/grpc-js` advisory 15:35Z 已在 GitHub 发布，16:13Z 的审计仍为 0，#576 合入后 main 的 freshness canary 随即变红。

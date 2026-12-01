@@ -12,5 +12,3 @@ export {
   validateReleaseBundle,
   validateTraceability,
 } from "./governance-delivery-contracts.mjs";
-
-export { validateRequiredContexts } from "./governance-ci-contracts.mjs";

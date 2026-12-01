@@ -1,7 +1,7 @@
 > 生命周期：`REFERENCE_ONLY`
 > 生命周期依据：追加式实施日志；当前状态见 docs/status/current.md
 
-> 【写法变更 2026-10-14】新条目不再直接写进本文件：每个 PR 在 [changelog.d/](changelog.d/README.md) 放一个片段，由 `scripts/changelog-assemble.mjs` 按日期倒序汇编进来。
+> 【写法变更 2026-10-14】新条目不再直接写进本文件：每个 PR 在 changelog.d/ 放一个片段，由 原检查脚本 按日期倒序汇编进来。
 > 【定位变更 2026-07-10】本文件已降级为**追加式实施日志（changelog）**，不再代表当前状态。当前状态见 [../status/current.md](../status/current.md)，路线见 [../status/release-plan.md](../status/release-plan.md)，顶层设计见 [../product-scope.md](../product-scope.md)。
 > 【环境勘误 2026-07-16】历史条目中的 Mac/WSL 路径、手动 Temporal、旧模型与“Crawl4AI 已有 SSRF 防护”等只记录当时验证；当前 Ubuntu `/global/backend` 环境与安全边界以 AGENTS、architecture/current 与 release-plan 为准。
 
@@ -16,7 +16,7 @@
 
 - 起因：开工、写入、审查与合并规则分散在多个入口，部分角色描述仍沿用旧的开发分工。
 - 改动：执行规则按仓库规则、开发流程、贡献指南、运行模型和导航指南各自的职责维护，其他入口引用对应章节。主控身份与默认派工按已批准的运行模型统一，补齐现役文档的角色表述，修复审查发现，并把负责人补充的主控职责并入原有条款。
-- 测试：本地执行 `pnpm docs:verify`、`node --test scripts/governance-document-drift.spec.mjs`、`node --test scripts/governance-changelog-fragments.spec.mjs`、`pnpm governance:verify`（含 `pnpm governance:test`）、`python3 -I -B -m unittest discover -s scripts/agent-team -p 'test_*.py' -v`、`node scripts/governance-changelog-fragments.mjs require --base origin/main --head HEAD`、提交钩子的 `gitleaks git --staged --redact --no-banner --exit-code 1`。
+- 测试：本地执行 `pnpm docs:verify`、`node --test scripts/governance-document-drift.spec.mjs`、`node --test 历史记录`、`pnpm governance:verify`（含 `pnpm governance:test`）、`python3 -I -B -m unittest discover -s scripts/agent-team -p 'test_*.py' -v`、`node 历史记录 require --base origin/main --head HEAD`、提交钩子的 `gitleaks git --staged --redact --no-banner --exit-code 1`。
 - 未做：门户与 Site Builder 专题、文档治理机检政策、产品代码和运行配置由各自范围处理。
 
 ## 2026-11-30 · Fix Node 22 dual-stack and IPv6-only TLS unhandled error crash in guarded-http (#1178)
@@ -26,7 +26,7 @@
   - `apps/api/src/adapters/guarded-http.ts`：将自定义 pinned `lookup` 改为经 `process.nextTick` 异步回调（对齐原生 `dns.lookup` 异步契约并克隆地址数组、在请求已销毁或中止时跳过回调），完整保留 `autoSelectFamily: true`、SSRF/DNS-rebinding 固定 IP 与逐跳重定向校验；将 `request` 与 `response` 的 `.once('error')` 升级为持久 `.on('error')` + 幂等 `settled` 守卫，在 `response` 回调首行与 `request.on('socket')`/已挂接 `request.socket` 上绑定持久错误吸收与统一 `teardown()` 清理。
   - `apps/api/src/platform-authority/platform-capability-https.ts` 与 `apps/api/src/relay/pg-notify-listener.ts`：全仓排查 `.once('error')` 后，将 `req.once("error", fail)`（并补齐 socket 持久错误监听与 `res.on("error")` 前置）及 `rawSocket.once('error', ...)` 同步升级为持久 `.on('error')`，消除同类二次错误崩溃隐患。
   - `apps/api/src/adapters/guarded-http.spec.ts` 与 `apps/api/src/adapters/guarded-http.error-resilience.spec.ts`：补齐 Node 22 真实 IPv6-only / 双栈 `tls.connect` 防崩用例，以及确定性 `ClientRequest` 二次错误、已挂接 socket / response 延迟错误、超时/超限清理与 `lookup` 异步钉扎回归单测。
-- 测试：本机工作树执行相关 Vitest 套件（9 文件 138 用例全绿）、`pnpm api:build`、ESLint `--max-warnings=0`、`node --test scripts/execution-authority-wire-dispatch.spec.mjs`、`node --test scripts/governance-document-drift.spec.mjs`、`pnpm docs:verify`、`pnpm governance:verify`、`pnpm code-intelligence:check`、`node scripts/governance-changelog-fragments.mjs require --base origin/main --head HEAD` 与 `gitleaks`（0 泄漏）。
+- 测试：本机工作树执行相关 Vitest 套件（9 文件 138 用例全绿）、`pnpm api:build`、ESLint `--max-warnings=0`、`node --test 历史记录`、`node --test scripts/governance-document-drift.spec.mjs`、`pnpm docs:verify`、`pnpm governance:verify`、`pnpm code-intelligence:check`、`node 历史记录 require --base origin/main --head HEAD` 与 `gitleaks`（0 泄漏）。
 - 未做：本次零 Prisma 迁移、零 OpenAPI 变更，未触发运行镜像构建与部署；现网 Run 7B 端到端实测待 PR 合并并经受保护镜像发布审批切流后进行。
 
 ## 2026-11-30 · Zero-migration v2 streaming read-side fallback for Wave 4 Bandit and Query Coverage Ledger (#1179)
@@ -39,7 +39,7 @@
 - 测试：
   - 新增并运行 `source-yield-allocator.spec.ts`、`query-coverage-ledger.spec.ts`、`icp-query-plan-adaptive.spec.ts`、`plan-query-sources.spec.ts` 与 `icp.service.spec.ts` 单测（覆盖纯流式 0 行 v3 激活、混合 v2+v3 去重、畸形/空 `stats` fail-open 与人民币 `¥` 效率排序）；
   - 在 `global_dev` 只读复核（`app_user` + `SET LOCAL app.current_workspace_id`）真实工作空间 `06832e39`（ICP `59d03eea`）的 SQL 返回与 `EXPLAIN ANALYZE` 延迟（均 `< 50ms`）；
-  - 运行 `corepack pnpm api:build`、ESLint（`--max-warnings=0`）、G9/G15/G16/G17、`governance-changelog-fragments.mjs`、`governance-document-drift.spec.mjs`、`pnpm docs:verify`、`code-intelligence:check` 与 `gitleaks`。
+  - 运行 `corepack pnpm api:build`、ESLint（`--max-warnings=0`）、G9/G15/G16/G17、原检查脚本、`governance-document-drift.spec.mjs`、`pnpm docs:verify`、`code-intelligence:check` 与 `gitleaks`。
 - 未做：零 Prisma 迁移、零 OpenAPI 变更、零历史数据回填；不触碰 `guarded-http.ts` 与 `gain-saas` 仓库；尚未发布镜像与实网执行 Run 7B（待合入后由发布流统一出包验收）。
 
 ## 2026-11-30 · Archive superseded Site Builder design history, delete v3.1, and align current role wording (#1180)
@@ -47,10 +47,10 @@
 - 起因：清理 `docs/site-builder/` 中已被替代的历史设计稿、过期研究与完成实施记录，让日常工作目录只保留现行文档与仍在被引用的参考，同时统一现行建站文档中与现行主控/派工口径及工作树规范冲突的旧角色表述并保持文档机检覆盖等价。
 - 改动：
   - 删除 `docs/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.1.md`（恢复快照 `a1d1e22b`，最后修改 `a89d8d25`（#141），已被 v3.2 与活文档完整取代，无独有有效内容且零入链，由 Git 历史保留）。
-  - 将 `docs/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md`、`docs/site-builder/11-readdy-component-source-study.md` 与 `docs/site-builder/DQ-1-shared-sitespec-contract.md` 归档至 `docs/archive/site-builder/`，在各文件头部写明替代关系、修正移动后的相对链接，并登记到 [归档索引](../archive/README.md)；在 v3.2 归档头部说明 §30（可观测性和版本治理）在 #119/#120 中未分发、活文档无回写标记，按未采纳提案留在归档稿供参考，不作为本 PR 新增的现行规则。
+  - 将 `docs/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md`、`docs/site-builder/11-readdy-component-source-study.md` 与 `docs/site-builder/DQ-1-shared-sitespec-contract.md` 归档至 原检查脚本，在各文件头部写明替代关系、修正移动后的相对链接，并登记到 归档索引；在 v3.2 归档头部说明 §30（可观测性和版本治理）在 #119/#120 中未分发、活文档无回写标记，按未采纳提案留在归档稿供参考，不作为本 PR 新增的现行规则。
   - 更新 [00-decisions-and-coordination.md](../site-builder/00-decisions-and-coordination.md)、[02-architecture.md](../site-builder/02-architecture.md)、[03-agents.md](../site-builder/03-agents.md)、[09-m1-implementation-design.md](../site-builder/09-m1-implementation-design.md)、[13-design-domain-model.md](../site-builder/13-design-domain-model.md)、[model-settlement-preflight.md](../site-builder/model-settlement-preflight.md) 与 `docs/site-builder/handoffs/r1-min-execution-brief.md`（见当时快照 `dff3f759`）中的归档引用及过时角色表述，使其与现行主控/执行 Agent 派工口径（[operating-model.md §11](../ai-development/operating-model.md#11-角色与调度权)）、`DEC-AIDEV-004` 独立审查及 `/global/.agy-worktrees/` 隔离工作树规范一致。
-  - 同步更新 [docs-verification-policy.json](../governance/docs-verification-policy.json) 与 [docs-verification.md](../governance/docs-verification.md) 的历史路径与例外条目，对三份归档文件保持等价 banner/链接/结构机检。
-- 测试：`pnpm docs:verify`（0 错误）；`node --test scripts/governance-document-drift.spec.mjs`（12/12 通过）；`pnpm governance:verify` 中 `governance:test` 515/516 通过、`governance-verify.mjs verify` 与 `governance-workflow-constants.mjs verify` 通过（唯一失败项 `temporal-platform-infrastructure-contract.spec.mjs:829` 系执行环境自定义 `TMPDIR` 与 `verify-disposable.sh:15` 硬编码 `/tmp` 前缀不匹配，在 `TMPDIR=/tmp` 下该 spec 17/17 通过）；`node scripts/governance-changelog-fragments.mjs require --base origin/main --head HEAD` 通过；`gitleaks` 无泄露；全仓 `git grep` 确认无悬空相对链接且旧角色冲突词为零。
+  - 同步更新 docs-verification-policy.json 与 docs-verification.md 的历史路径与例外条目，对三份归档文件保持等价 banner/链接/结构机检。
+- 测试：`pnpm docs:verify`（0 错误）；`node --test scripts/governance-document-drift.spec.mjs`（12/12 通过）；`pnpm governance:verify` 中 `governance:test` 515/516 通过、`governance-verify.mjs verify` 与 `governance-workflow-constants.mjs verify` 通过（唯一失败项 `temporal-platform-infrastructure-contract.spec.mjs:829` 系执行环境自定义 `TMPDIR` 与 `verify-disposable.sh:15` 硬编码 `/tmp` 前缀不匹配，在 `TMPDIR=/tmp` 下该 spec 17/17 通过）；`node 历史记录 require --base origin/main --head HEAD` 通过；`gitleaks` 无泄露；全仓 `git grep` 确认无悬空相对链接且旧角色冲突词为零。
 - 未做：`docs/site-builder/handoffs/r1-min-execution-brief.md` 因 `docs/README.md`（属后续入口工作包，本包不可写）仍有相对链接而暂留原位；`docs/site-builder/10-model-selection-study.md` 因 6 份活文档链接且 6 份评测报告中的 7 处记录引用其路径与 SHA-256 而原样保留；`model-settlement-preflight.md` 因 CODEOWNERS/required-contexts/spec 锁定而留在原位，仅调整其非断言行的角色称谓。
 
 ## 2026-11-30 · 修正寻源 v3 PostgreSQL 正例夹具中会被识别为电话号码的合成域名 (#1181)
@@ -65,8 +65,8 @@
 - 起因：门户重复展示设计、状态和维护规则，历史 R1-min 交接页已由现行正文承接。
 - 改动：
   - [文档门户](../README.md#3-按任务下钻)按任务指向事实来源、专题和维护正文，保留现有任务导航锚点。
-  - 删除 `docs/site-builder/handoffs/r1-min-execution-brief.md`（恢复快照及该路径最后修改均为 `dff3f759`），同步[归档索引](../archive/README.md)、[建站决策入口](../site-builder/00-decisions-and-coordination.md)与[文档校验规则](../governance/docs-verification.md)，撤去已退役路径的历史前缀登记。
-  - 在 [#1180 片段](#2026-11-30--archive-superseded-site-builder-design-history-delete-v31-and-align-current-role-wording-1180)分别标注 v3.1 的恢复快照和最后修改，校准评测报告与引用的计数；在 [v3.2 归档稿](../archive/site-builder/12-site-builder-design-intelligence-and-cc-implementation-v3.2.md)表明 Codex 角色说明的历史时点，链接现行调度规则。
+  - 删除 `docs/site-builder/handoffs/r1-min-execution-brief.md`（恢复快照及该路径最后修改均为 `dff3f759`），同步归档索引、[建站决策入口](../site-builder/00-decisions-and-coordination.md)与文档校验规则，撤去已退役路径的历史前缀登记。
+  - 在 [#1180 片段](#2026-11-30--archive-superseded-site-builder-design-history-delete-v31-and-align-current-role-wording-1180)分别标注 v3.1 的恢复快照和最后修改，校准评测报告与引用的计数；在 v3.2 归档稿表明 Codex 角色说明的历史时点，链接现行调度规则。
 - 测试：文档校验、文档漂移回归、治理套件、片段门、跨仓漂移报告、旧链接复查及暂存区 gitleaks 扫描。
 - 未做：业务行为、证据和归档稿正文维持原样。
 
@@ -97,7 +97,7 @@
   - `apps/api/src/discovery/streaming/raw-http-extractor.ts`、`apps/api/src/discovery/providers/decision-maker.provider.ts`、`apps/api/src/discovery/providers/decision-maker-paths.ts`、`apps/api/src/temporal/discovery.run2.pipeline.activities.ts`：按既有 #674 不可伪造 WeakSet 身份契约，在公网公司站点 `http.get` 错误分流中优先接纳 `isPublicHttpTransportFailure(error)`（不放宽 `execution-control-error.ts` `PLAIN_FAILURE_KEYS`，不破坏 `guarded-http.spec.ts` 既有 fail-closed 断言），恢复 `ECONNRESET` 的 `www.` 重试与单站/单源降级；伪造同形错误与真实控制错误继续严格 fail-closed。
   - `apps/api/src/site-builder/site-build-provider-wire.database.ts`：`siteBuildProviderWireTargetsAppDatabase` 直接复用 `scopedDatabaseTargetsAppDatabase`，放行同主机同库 `APP_DATABASE_URL`（`:6432?pgbouncer=true`）与直连 `:5432` writer 共存，主机/库/非池化端口/非 5432 writer 失配仍 fail-closed。
   - 补充 `crawl-singleflight.spec.ts`、`raw-http-extractor.spec.ts`、`decision-maker.provider.spec.ts`、`discovery.run2.pipeline.activities.enrich.spec.ts`、`site-build-provider-wire.database.spec.ts` 回归单测（含真实回环 TLS reset 与零 `unhandledRejection` 断言）。
-- 测试：仅本地类型检查、单测与全部静态/治理快门通过（`@global/api` `tsc -p tsconfig.build.json --noEmit`、覆盖上述改动与安全边界的 Vitest 套件、`execution-control-error.static.spec.ts`、G9 `check-file-budgets.mjs`、G16 `governance-module-boundaries.mjs`、G17 `governance-unsafe-raw-sql.mjs`、`execution-authority-policy.mjs`、`governance-changelog-fragments.mjs`、`governance-document-drift.spec.mjs`、`pnpm docs:verify` 与 `gitleaks`）。
+- 测试：仅本地类型检查、单测与全部静态/治理快门通过（`@global/api` `tsc -p tsconfig.build.json --noEmit`、覆盖上述改动与安全边界的 Vitest 套件、`execution-control-error.static.spec.ts`、G9 原检查脚本、G16 原检查脚本、G17 `governance-unsafe-raw-sql.mjs`、原检查脚本、原检查脚本、`governance-document-drift.spec.mjs`、`pnpm docs:verify` 与 `gitleaks`）。
 - 未做：无数据库迁移；尚未合入部署到新运行镜像，待发版切流后在现网复验 PgBouncer `:6432` 与完整 L1+L2 真实试点。
 
 ## 2026-11-29 · Fix async L2 bypass enrichment claim status filter and eliminate L1 timeout waste (#1165)
@@ -122,7 +122,7 @@
   5. 新增冷门行业 `DRAFT` 自动合成器（严格零 PII + schema 校验 + 父行业继承）与 Ops `DRAFT -> VERIFIED` 评测转正闸门及 `/packs/markets`、`/packs/industries/*` 运维接口（零 Prisma 迁移，同步更新 OpenAPI 契约）。
 - 测试：
   - 新增并运行 `millionverifier.provider.spec.ts`、`enrich-contact-email.spec.ts`、`market-packs.spec.ts`、`runtime-pack-resolver.spec.ts`、`domain-resolver.spec.ts`、`packs.controller.spec.ts`、`pack-manifest.spec.ts`、`pack-resolver.spec.ts`、`builtin-packs.spec.ts`、`buying-committee.spec.ts`、`multi-channel-playbook.spec.ts`、`fit-v3.spec.ts`、`icp-three-layer.spec.ts`、`outreach-draft.spec.ts` 等全部单测与回归测试（含 CZ/AE/MX/KR/KE 与机械/包装/医疗非光伏场景）；
-  - 运行 `tsc -p tsconfig.build.json --noEmit`、`pnpm api:build`、OpenAPI 重导出与 `pnpm contracts:lint`、G9 `check-file-budgets.mjs`、G16/G17、`execution-authority-policy.mjs`、`governance-changelog-fragments.mjs`、`governance-document-drift.spec.mjs`、`pnpm docs:verify` 与 `gitleaks`。
+  - 运行 `tsc -p tsconfig.build.json --noEmit`、`pnpm api:build`、OpenAPI 重导出与 `pnpm contracts:lint`、G9 原检查脚本、G16/G17、原检查脚本、原检查脚本、`governance-document-drift.spec.mjs`、`pnpm docs:verify` 与 `gitleaks`。
 - 未做：本 PR 不含线上部署与实网 Run 6 复跑（待合并发布后另行现网验证）；不触碰 `apps/api/src/channels/**`（归属 Track 2）与 `gain-saas`（归属 SaaS Track）。
 
 ## 2026-11-29 · feat(channels): 升级 channel-manifest/v1 五驱动、流式工商库导入、AI 一次建规则自愈与治理生命周期 (#1167)
@@ -156,7 +156,7 @@
   - `scripts/enrich-empty-platform-facts.mts`：新增并导出 `createCliEntityGraphRepository(db, mode)`，在 `--execute` 模式传入 `(db, db)`、在 `--dry-run` 模式传入 `(db, undefined)`（维持只读 fail-closed），并在顶层异常捕获中输出脱敏后的失败原因。同步审计确认 `import-bulk-registry-dump.mts`、`backfill-platform-entity-graph.mts`、`embed-platform-entity-graph.mts` 与 `shared-facts-hook.ts` 均无同类单参漏传问题。
   - `apps/api/src/shared-facts/postgres-entity-graph.repository.ts` 与 `apps/api/src/shared-facts/enrich-empty-platform-facts.ts`：新增 `assertWriterConfigured()` 预检与 `isFatalPlatformEnrichError()` / `formatSafeEnrichErrorReason()` 辅助函数；在 `--execute` 入口及并发工作循环中遇到 `ADR003_PLATFORM_WRITER_REQUIRED` 或 PostgreSQL `42501`/`25006` 权限/只读错误时立即中断全部工作协程并抛出，杜绝无写入空烧 LLM/向量费用；对单域名非致命错误改为记录脱敏诊断日志并继续处理后续企业。
   - `apps/api/src/shared-facts/enrich-empty-platform-facts.spec.ts`：补充回归测试覆盖 CLI 工厂函数 `execute`/`dry-run` 双模式行为、缺写入器预检零调用快速失败、循环内写入错误快速失败与非致命错误脱敏日志。
-- 测试：完成 `tsc -p tsconfig.build.json --noEmit`、`enrich-empty-platform-facts.spec.ts` 与全部 `apps/api/src/shared-facts/*.spec.ts` 单测，以及 G9/G16/G17、`execution-authority-policy.mjs`、`governance-changelog-fragments.mjs`、`governance-document-drift.spec.mjs`、`pnpm docs:verify` 与 `gitleaks` 本地检查。
+- 测试：完成 `tsc -p tsconfig.build.json --noEmit`、`enrich-empty-platform-facts.spec.ts` 与全部 `apps/api/src/shared-facts/*.spec.ts` 单测，以及 G9/G16/G17、原检查脚本、原检查脚本、`governance-document-drift.spec.mjs`、`pnpm docs:verify` 与 `gitleaks` 本地检查。
 - 未做：本 PR 仅修复共享库补全 CLI 及其辅助模块（不改动 API/Worker 运行时镜像）；现网 `--execute` 补全与 Wave 3 Run 6 试点由运维在合入主线后通过独立工作树执行验证。
 
 ## 2026-11-29 · Wave 4 支柱 5 自适应数据源分配、查询覆盖防饱和、外联结果回流与 Run 6 四项实网尾项修复 (#1170)
@@ -173,7 +173,7 @@
      - 尾项 #4：`fit-icp-cache.ts` 与 `micro-batch-fit.ts` 识别 `<80` 字符未分类薄摘要与 WAF 占位页，拒绝缓存或复用其 `mismatch` 判词，并在缓存键中区分 `thin`/`rich` 摘要层级。
 - 测试：
   - 新增并运行 `source-yield-allocator.spec.ts`、`plan-query-sources.spec.ts`、`query-coverage-ledger.spec.ts`、`memory.contracts.spec.ts`、`memory-episode.consumer.spec.ts`、`feedback-learning.service.spec.ts`、`icp.controller.spec.ts`、`fit-v3.spec.ts`、`streaming-scraped-email-verification.spec.ts`、`social-presence.provider.spec.ts`、`model-web-search.provider.spec.ts`、`raw-source-ingestion.spec.ts`、`fit-icp-cache.spec.ts`、`micro-batch-fit.spec.ts` 与 OpenAPI 描述/鉴权单测；
-  - 运行 `tsc --noEmit -p tsconfig.build.json`、`pnpm api:build`、OpenAPI 导出与 `pnpm contracts:lint`、G9/G15/G16/G17、`execution-authority-policy.mjs`、`governance-changelog-fragments.mjs`、`governance-document-drift.spec.mjs`、`pnpm docs:verify`、`pnpm governance:verify`、`code-intelligence:check` 与 `gitleaks`。
+  - 运行 `tsc --noEmit -p tsconfig.build.json`、`pnpm api:build`、OpenAPI 导出与 `pnpm contracts:lint`、G9/G15/G16/G17、原检查脚本、原检查脚本、`governance-document-drift.spec.mjs`、`pnpm docs:verify`、`pnpm governance:verify`、`code-intelligence:check` 与 `gitleaks`。
 - 未做：本 PR 尚未部署至线上环境，也尚未触发真实 Run 7 现网验真与 `MEMORY_LAYER_V0_ENABLED=true` 线上开关切换（待合并后按发布流程执行）；不改动 `apps/api/src/ops/**`、`apps/api/src/metrics/**`、`apps/api/src/health/**` 与 `gain-saas` 仓库。
 
 ## 2026-11-29 · Slim the Claude entrypoint and move host constraints to the workspace AGENTS (#1171)
@@ -183,7 +183,7 @@
   - `CLAUDE.md` 删去全量预读清单，只保留 `AGENTS.md` 与 `docs/status/current.md` 两处受检链接和按任务路由的说明。
   - `AGENTS.md` §0 开工改为核对 `pwd` 与 HEAD、读 `current.md` 顶部速查；§6 补数据库迁移约束（前向 Additive、`lock_timeout`、`NOT VALID`、`SECURITY DEFINER` 的 `search_path` 末尾 `pg_temp`），承接原 `/global/CLAUDE.md` 的同类规则；§3 与 `README.md`、`docs/shared/development-process.md` 中指向 `/global/CLAUDE.md` 的宿主入口改为 `/global/AGENTS.md` 与 RUNBOOK §0。
   - `scripts/governance-document-drift.spec.mjs` 新增回归：全量预读链接与开工必跑 doctor 不得回来，含正负例。
-- 测试：`node --test scripts/governance-document-drift.spec.mjs`；`pnpm docs:verify`；`node scripts/governance-changelog-fragments.mjs require --base origin/main --head HEAD`；`gitleaks`。
+- 测试：`node --test scripts/governance-document-drift.spec.mjs`；`pnpm docs:verify`；`node 历史记录 require --base origin/main --head HEAD`；`gitleaks`。
 - 未做：`current.md` 顶部速查与历史外移属同一设计的 W3，另行提交；工作区非 Git 文件（`/global/AGENTS.md`、RUNBOOK、根 `CLAUDE.md` 链接）在仓外按变更前副本留痕。
 
 ## 2026-11-29 · Fold the long-term multi-model execution method into GUIDE-AIDEV-001 v1.2 (#1172)
@@ -202,14 +202,14 @@
   - `apps/api/src/common/cny-currency.ts`：新增可配置汇率（`CNY_PER_USD`，默认 `7.3`）的人民币（¥）换算与格式化工具，全链路对外文案统一人民币口径。
   - `apps/api/src/ops/`（`provider-health.types.ts`、`provider-health-probes.ts`、`provider-health-evaluator.ts`、`provider-health-cache.ts`、`provider-health-sweep.service.ts`、`provider-health.controller.ts`、`ops.module.ts`）：落地只读、单路 5 秒有界超时、64 KiB 响应上限、严格零密钥与零 PII 泄露的外部供应商余额与存活探针（MillionVerifier `/api/v3/credits`、Emailable `/v1/account`、Prospeo `/account-information`、New API `/v1/models`、Crawl4AI `/health`），聚合 `data_provider` 熔断态、`sanctions_source` 刷新健康与近 24 小时 `402/429/5xx/circuit_open` 遥测，计算红黄绿灯及备源切流建议，支持非阻塞每小时周期巡检（内存 + 可选 Redis 缓存、`OnModuleDestroy` 定时器清理）与运营鉴权接口 `GET /api/v1/ops/provider-health`（`ops:read`）和 `POST /api/v1/ops/provider-health/refresh`（`ops:write`）。
   - `apps/api/src/measurement/`（`gateway-spend-reconciliation.port.ts`、`billing-reconciliation.ts`、`measurement.module.ts`、`measurement.controller.ts`）：在保持既有微美元（microusd）字段 100% 向后兼容的前提下，为 `GET /api/v1/metrics/billing-reconciliation` 补齐全部人民币（¥）汇总与明细字段、基于纯端口抽象的可选 `new-api` 只读消费对账适配器（未配置优雅降级 `unconfigured`，实耗偏差 >15% 触发 `driftAlert`）以及预充值积分钱包切换就绪评估块（`walletReadiness`，汇总钱包模式、硬技术熔断阀人民币上限、超 2 小时未结算 `RESERVED` 计数与阻塞项）。
-  - `apps/api/src/app.module.ts`、`apps/api/src/auth/controller-authz.spec.ts`、`docs/governance/ci-baselines/g16-module-boundaries.json`：注册 `OpsModule`、把 `ProviderHealthController` 纳入全局控制器授权拓扑守卫回归测试并更新 G16 模块边界基线。
+  - `apps/api/src/app.module.ts`、`apps/api/src/auth/controller-authz.spec.ts`、历史记录：注册 `OpsModule`、把 `ProviderHealthController` 纳入全局控制器授权拓扑守卫回归测试并更新 G16 模块边界基线。
 - 测试：完成人民币工具、探针（正常/402/429/5xx/超时/畸形/零密钥与零 PII 泄露）、巡检服务（红黄绿灯/制裁源/备源切流/缓存合并/生命周期清理/参数校验）、控制器授权元数据、网关对账适配器与三账对账服务全量单测；通过 `tsc --noEmit`、ESLint、Vitest、G9/G15/G16/G17、`execution-authority-policy`、`governance:verify`、`docs:verify`、`code-intelligence:check`、`contracts:lint` 与 `gitleaks` 校验。
 - 未做：零 Prisma 数据库迁移；不自动开启 `WALLET_BILLING_ENABLED`，待运营审批与独立发布窗口切换；未对真实生产外部供应商发起实时付费调用。
 
 ## 2026-11-29 · 精简 Backend 状态、架构与发布路线入口 (#1174)
 
 - 起因：开工时需要从长状态页辨认历史快照，获客路由还会先把读者带到旧模块初稿。
-- 改动：当前状态新增开工速查，交付、验收、在途与阶段快照移至[历史归档](../archive/status/current-20261112.md)。发布路线与当前架构新增锚点目录。按主线与验收记录核对计划生命周期，修复获客导航与历史初稿指针。
+- 改动：当前状态新增开工速查，交付、验收、在途与阶段快照移至历史归档。发布路线与当前架构新增锚点目录。按主线与验收记录核对计划生命周期，修复获客导航与历史初稿指针。
 - 测试：本地文档校验、文档漂移回归、changelog 片段规则和暂存区密钥扫描。
 - 未做：合入、发布与运行环境复验。
 
@@ -270,7 +270,7 @@
   - 新增 `apps/api/src/discovery/shared-pool-recall.ts`（导出 `SharedPoolRecallPort`、`SharedPoolRecallService`、`ObjectiveCompanyProfile` 等接口），基于 `platform_shared.company_fact` 与 HMAC `domain_cooldown_touch` 实现活跃/制裁清白/多条件与 1024 维向量召回、热温冷分级与多租户防撞车降权排序。
   - 升级 `apps/api/src/discovery/streaming/shared-facts-hook.ts` 支持全量在营企业无条件客观写回（不依赖租户 `fitVerdict === 'match'`，严格拦截 `imported_buyer`）、众包死链/退信上报与 `SharedPoolRecallPort` 召回，同时保持既有 v1 方法完全兼容。
   - 新增幂等历史回灌脚本 `scripts/backfill-platform-entity-graph.mts`（默认 `--dry-run`，显式 `--execute` 写库，严格排除 `imported_buyer` 并过 PII 守卫）。
-- 测试：已在独立 worktree 跑通 `entity-graph.migration.spec.ts`、`entity-graph.spec.ts`、`shared-pool-recall.spec.ts`、`historical-backfill.spec.ts`、全部既有 `shared-facts` / `shared-facts-hook` / `channel-platform-writer` / `discovery.streaming.activities` 单测、`pnpm --filter @global/api typecheck`、G9 体量预算、G16 模块边界、G17 原生 SQL、`governance-changelog-fragments.mjs`、`governance-document-drift.spec.mjs`、`pnpm docs:verify` 与 `gitleaks`。
+- 测试：已在独立 worktree 跑通 `entity-graph.migration.spec.ts`、`entity-graph.spec.ts`、`shared-pool-recall.spec.ts`、`historical-backfill.spec.ts`、全部既有 `shared-facts` / `shared-facts-hook` / `channel-platform-writer` / `discovery.streaming.activities` 单测、`pnpm --filter @global/api typecheck`、G9 体量预算、G16 模块边界、G17 原生 SQL、原检查脚本、`governance-document-drift.spec.mjs`、`pnpm docs:verify` 与 `gitleaks`。
 - 未做：尚未向现网 `global_dev` 执行迁移或运行历史回灌 `--execute`（须待 PR 合并、OCI 镜像构建并经 `gctl switch-backend --with-migrations` 统一发版后执行）；未跑真实 PostgreSQL 16 集成套件 `platform-shared-and-outbox-wakeup.postgres.spec.ts`（依赖隔离测试 PG 实例）。
 
 ## 2026-11-28 · feat(discovery): 合并客观提取、微批量流式精判、L1/L2 异步解耦、单飞去重与单租户硬成本熔断 (#1160)
@@ -440,7 +440,7 @@
   - 实测导入澳洲 ABR ABN 全量清洗集（19,562 条在营法人）与巴西 RFB CNPJ 已校验分片清洗集（12,253 条在营非 MEI 法人总部）入本地 `global_dev`。
 - 测试：
   - 单测：`pnpm --filter @global/api exec vitest run src/registry/industry-map.spec.ts src/registry/open-data-cleaners.spec.ts src/registry/frame-normalize.spec.ts src/registry/frame-catalog.spec.ts src/registry/frame-importer.spec.ts src/registry/frame-store.prisma.spec.ts src/registry/query.spec.ts src/discovery/providers/registry-frame.provider.spec.ts` 8 文件 93 用例全绿。
-  - 构建与治理：`pnpm --filter @global/api build`、`node scripts/check-file-budgets.mjs`、`node scripts/governance-module-boundaries.mjs verify`、`node --test scripts/governance-document-drift.spec.mjs`、`node scripts/governance-changelog-fragments.mjs require --base origin/main --head HEAD`、`pnpm docs:verify` 与 `gitleaks` 均通过。
+  - 构建与治理：`pnpm --filter @global/api build`、`node 历史记录`、`node 历史记录 verify`、`node --test scripts/governance-document-drift.spec.mjs`、`node 历史记录 require --base origin/main --head HEAD`、`pnpm docs:verify` 与 `gitleaks` 均通过。
   - 真实数据实测：澳洲全量 20,698,677 行流式清洗入库 19,562 条（幂等重跑验证通过）；巴西 14,260,305 条经营场所（Estabelecimentos 1/2/4）与 71,068,586 条全量企业表关联清洗入库 12,253 条（幂等重跑验证通过）；`RegistryFrameDiscoveryProvider` 实测按 AU/BR + 光伏安装/电气批发/光伏发电查询返回真实法人与 0 成本确定性血缘回执。
 - 未做：
   - 英国 Companies House 官方 `en_output.html` 自 2026-11-26 13:01 GMT 起返回 `Service Unavailable`（所有探测的 `BasicCompanyData*.zip` 返回 404），本次已完成清洗器/映射/帧配置与单测，待官方源恢复后即可单命令导入。
@@ -506,8 +506,8 @@
 - 起因：MT-P1 最小权限加固收口两项遗留风险：(A) 5 个运行时进程/服务（`OutboxRelayService`、`DataRightsService`、`MemoryEpisodeConsumer`、`temporal/worker.ts`、`temporal/platform-worker.ts`）仍直接读取 `process.env.DATABASE_URL`（表 owner / superuser 凭据），可绕过 `FORCE ROW LEVEL SECURITY`；(B) `app_user` 在 16 张未启 RLS 平台表上仍持有 `INSERT`/`UPDATE`/`DELETE` 权限，任意 API 或租户会话连接均可直改平台元数据与抑制表。
 - 改动：
   1. **剥离运行时 `DATABASE_URL` 与部署期目录初始化 CLI**：新增 `apps/api/scripts/seed-platform-catalogs.mts`（及 `@global/api` `seed:platform-catalogs`）承载迁移/部署期目录初始化（拒绝 `app_user`）；新增 `apps/api/src/runtime/platform-catalog-verification.ts`（导出 `DEFAULT_EXPECTED_PROVIDER_KEYS` 供 `OutboxRelayService` 与 `worker.ts` 做仅 `SELECT` 校验，移除不存在的 `"sandbox"` 键）替代启动写库；新增向后兼容迁移 `packages/db/prisma/migrations/20261126010000_runtime_scoped_principals/migration.sql` 创建 `runtime_outbox_relay_worker`、`runtime_memory_outbox_reader`、`runtime_customer_worker_ops`（`NOSUPERUSER NOBYPASSRLS`；`worker_ops` 仅保留 `source_signal` 只读 `SELECT` 并禁止写 `signal_ingest`/`source_signal`）并扩展 `execution_budget_platform_writer` 与 `public.list_platform_workspace_ids_v1()`；新增 `apps/api/src/runtime/scoped-database-principal.ts`（含 `scopedDatabaseTargetsAppDatabase`）校验 `pg_roles`/`session_user`，切线全部 5 个运行时入口及 `infra/backend-runtime.compose.yml`（清空 `DATABASE_URL: ""`）、`runtime-admission.ts`（`RUNTIME_OWNER_DATABASE_URL_FORBIDDEN`、目标库一致性与 API 可选 `EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE_URL` 校验）、`development-candidate.ts`（拒绝 `postgres`）与 `infra/postgres/{provision,verify}-runtime-service-principals.sh`；在 `createContactReverifyActivities` 传入 `prisma`（`app_user`）供 `checkProviderGates` / `withSmtpProbeFallback` 只读 `source_policy`，消除 `workerOpsDb` `42501`；移除 `SignalIngestService` 的 `signalWriter` 旁路（`externalIntentSweepWorkflow` 写路径统一要求 `platformWriter`）。
-  2. **撤销 `app_user` 在 16 张无 RLS 平台表的写权限与调用方切线**：新增迁移 `packages/db/prisma/migrations/20261126020000_revoke_app_user_platform_table_writes/migration.sql` 撤销 `app_user` 在全部 16 张表的 `INSERT`/`UPDATE`/`DELETE`（保留 `SELECT`），扩展 `execution_budget_platform_writer` 对平台/管理表的写权限，新增 4 个 `SECURITY DEFINER` RPC（`record_patent_inventor_tombstones_v1`、`purge_patent_inventor_cache_by_keys_v1`、`enqueue_patent_lookup_v1`、`upsert_term_alias_v1`，均固定 `SET search_path = pg_catalog, public, pg_temp`；前两者强制 `app.current_workspace_id`、`^bi:v1:[0-9a-f]{64}$` 盲键格式与 `256` 批上限，`upsert_term_alias_v1` 强制 `app.current_workspace_id` 与 `WHERE public."term_alias"."source" = 'llm'` 保护 `'seed'`/`'manual'` 行）；在 `execution-budget-platform-writer.database.ts`（`createExecutionBudgetPlatformWriterClient` 与 `assertExecutionBudgetPlatformWriterPrincipal`）、`channel-platform-writer.ts`、`outreach-dnc.service.ts` 对 `EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE_URL` 实施 URL 与数据库连接主体双重 fail-closed 校验并在 `apps/api/.env.example` 说明；完成 `deletion.activities`（按 256 键分批）、`patent-inventor-cache`、`taxonomy-resolver`、`channels/*`、`outreach-dnc`、`signal-ingest`、`acquisition`、`intent`、`external-intent.activities`、`platform-worker` 及运维脚本调用切线；同步更新 `docs/governance/{app-user,platform-writer}-table-privileges.json`、`docs/governance/ci-baselines/g16-module-boundaries.json`（补充 `memory -> runtime`）、`apps/api/src/runtime/scoped-database-principal.spec.ts`（改为纯 Node 文件遍历检查 `process.env.DATABASE_URL`，移除对外部 `rg` 二进制的依赖）及 `.github/workflows/ci.yml`（在独立临时库 `global_test_scoped_principals` 中执行 `seed:platform-catalogs` 与 `scoped-runtime-principals.postgres.spec.ts` 后立即销毁，保持共享 `global_test` 无种子行污染）。
-  3. **基线同步**：运行 `copy-fixed-source-impact.mjs --write-eligibility` 更新 `copy-runtime-eligibility.json` 与 `docs/implementation-records/copy-fixed-source-impact-governance.md`（因新增 `apps/api/package.json` 脚本引起指纹重算，Scope 保持 `STALE_HOLD`）。
+  2. **撤销 `app_user` 在 16 张无 RLS 平台表的写权限与调用方切线**：新增迁移 `packages/db/prisma/migrations/20261126020000_revoke_app_user_platform_table_writes/migration.sql` 撤销 `app_user` 在全部 16 张表的 `INSERT`/`UPDATE`/`DELETE`（保留 `SELECT`），扩展 `execution_budget_platform_writer` 对平台/管理表的写权限，新增 4 个 `SECURITY DEFINER` RPC（`record_patent_inventor_tombstones_v1`、`purge_patent_inventor_cache_by_keys_v1`、`enqueue_patent_lookup_v1`、`upsert_term_alias_v1`，均固定 `SET search_path = pg_catalog, public, pg_temp`；前两者强制 `app.current_workspace_id`、`^bi:v1:[0-9a-f]{64}$` 盲键格式与 `256` 批上限，`upsert_term_alias_v1` 强制 `app.current_workspace_id` 与 `WHERE public."term_alias"."source" = 'llm'` 保护 `'seed'`/`'manual'` 行）；在 `execution-budget-platform-writer.database.ts`（`createExecutionBudgetPlatformWriterClient` 与 `assertExecutionBudgetPlatformWriterPrincipal`）、`channel-platform-writer.ts`、`outreach-dnc.service.ts` 对 `EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE_URL` 实施 URL 与数据库连接主体双重 fail-closed 校验并在 `apps/api/.env.example` 说明；完成 `deletion.activities`（按 256 键分批）、`patent-inventor-cache`、`taxonomy-resolver`、`channels/*`、`outreach-dnc`、`signal-ingest`、`acquisition`、`intent`、`external-intent.activities`、`platform-worker` 及运维脚本调用切线；同步更新 `docs/governance/{app-user,platform-writer}-table-privileges.json`、历史记录（补充 `memory -> runtime`）、`apps/api/src/runtime/scoped-database-principal.spec.ts`（改为纯 Node 文件遍历检查 `process.env.DATABASE_URL`，移除对外部 `rg` 二进制的依赖）及 `.github/workflows/ci.yml`（在独立临时库 `global_test_scoped_principals` 中执行 `seed:platform-catalogs` 与 `scoped-runtime-principals.postgres.spec.ts` 后立即销毁，保持共享 `global_test` 无种子行污染）。
+  3. **基线同步**：运行 `copy-fixed-source-impact.mjs --write-eligibility` 更新 历史记录 与 历史记录（因新增 `apps/api/package.json` 脚本引起指纹重算，Scope 保持 `STALE_HOLD`）。
 - 测试：完成 `@global/db` 生成、`@global/contracts` 与 `@global/api` 构建、`eslint "src/**/*.ts"`、`g16-module-boundaries`、`g15-api-postgres-coverage`、`check-file-budgets`、`governance-unsafe-raw-sql`、`execution-authority-policy`、`governance-spec-reachability`、`copy-fixed-source-impact`、`governance-changelog-fragments`、`pnpm governance:verify`、`pnpm docs:verify`、`gitleaks`、受影响单测/合同测试，以及在独立一次性 PG16 容器上按 CI `postgres semantics · permissions` 完整顺序复现验证全量迁移、角色配置、`global_test_scoped_principals` 隔离运行 `seed:platform-catalogs` 与 `scoped-runtime-principals.postgres.spec.ts`，以及 `global_test` 上无 `source_policy` 污染的 `raw-source-company-site-policy.postgres.spec.ts`、`ted-raw-writer.postgres.spec.ts`、`app-user-table-privileges.postgres.spec.ts`、`governance-table-privileges.postgres.spec.ts` 与 `security-definer-search-path.postgres.spec.ts`。
 - 未做：本轮 CI 修复已提交至 worktree 分支 `feat/mt-p1-db-privileges-and-roles`（PR `#1112`），尚未推送、合并或部署至现网（待验证波独立复核后推送并等待 Hosted CI 全绿后再行合并）。
 
@@ -518,7 +518,7 @@
   1. **废除 `PERSONAL_DATA` 跨租户 S3 去重**：将 `PERSONAL_DATA` 写入路径收敛为 `generic-operation-results/v1/final/personal-data/ws/<workspaceId>/sha256/<2>/<sha256>`（`PUBLIC_ORGANIZATION` 与 `CONFIDENTIAL_TENANT` 保持共享），同步更新 `infra/minio/bootstrap.sh` 的 `cleanup_policy` 前缀匹配与 `personal-artifact-cleanup` 边界（传入 `workspaceId` 与 `objectScope: 'workspace' | 'legacy_global'`），并通过迁移 `20261126030000_personal_artifact_workspace_prefix` 与 `schema.prisma` 将 `generic_operation_artifact_object` / `generic_operation_artifact_object_version` / `personal_artifact_cleanup_command` 及相关 `SECURITY DEFINER` 函数切换为按 `object_key` 主键与加锁，兼容存量历史行读取与清理。
   2. **为 `site_release` 补齐 `ws/{workspaceId}/` 前缀**：新增迁移 `20261126040000_site_release_workspace_prefix` 放宽 `site_release_artifact_prefix_check` 以同时接受 `ws/<workspaceId>/sites/<siteId>/releases/<id>` 与存量 `sites/<siteId>/releases/<id>`，更新 `SiteReleaseService.claim()` 与 `release-artifact.ts`（新构建强制 `ws/{wid}/...`，清单校验兼容存量 `sites/...` 并拒绝跨租户前缀）。
   3. **24 小时超时 `pending_upload` 定时清收**：新增迁移 `20261126050000_seller_document_pending_upload_cleanup` 提供 `app_user` 可调用的 `SECURITY DEFINER` 游标枚举函数 `public.list_stale_pending_seller_document_workspaces_v1`（保持 `runtime_customer_worker_ops` 对 `public.seller_document` 与该函数的拒绝权限），新增 `seller-document-pending-cleanup.activities.ts` 与 `seller-document-pending-cleanup.workflow.ts` 并接入 `SweepSchedulerService`（支持 `SELLER_DOCUMENT_PENDING_UPLOAD_TTL_HOURS`，默认 24 小时），逐行 `FOR UPDATE SKIP LOCKED` 校验 staging key 后删除 S3（容忍 `NoSuchKey`/404、S3 5xx 回滚保留）并软删释放配额；新增 `seller-document-pending-cleanup.postgres.spec.ts` 并接入 `.github/workflows/ci.yml`。
-  4. **基线同步**：更新 `copy-runtime-eligibility.json` 与 `docs/implementation-records/copy-fixed-source-impact-governance.md` 指纹与 receipt SHA-256。
+  4. **基线同步**：更新 历史记录 与 历史记录 指纹与 receipt SHA-256。
 - 测试：已在隔离 worktree 与一次性 PG16 / MinIO 容器完成 `@global/db generate`、`@global/contracts` 与 `@global/api` 构建、20 个受影响单测与合同测试文件（358 tests）、`eslint`（0 error）、两个真实 MinIO 集成套件（19/19）、`prisma-drift-gate`、`rls-catalog-gate`、`generic-operation-artifact-subject.rls.spec.mjs`（10/10）、`site_release_artifact_prefix_check` 正/负向 SQL 校验、`run-db-tests.mjs --group service`、全部 7 个 PG16 PostgreSQL spec（含新增 `seller-document-pending-cleanup.postgres.spec.ts` 与 `generic-operation-artifact-object-version.postgres.spec.ts` 跨租户隔离测试，共 55/55）以及 `test-manufacturer-network-postgres.mts`（10/10）；全量单测中 2 个依赖宿主 Node `>=22.23.4` 的 Astro 渲染测试（`renderer-build.spec.ts`、`browser-quality-runner.spec.ts`）因宿主 Node 为 `v22.23.1` 失败，属环境版本限制。
 - 未做：已本地验证通过，尚未推送远程、创建/合并 PR 或部署至现网。
 
@@ -527,7 +527,7 @@
 - 起因：MT-P1 跨仓对齐前需补齐后端三块缺口：(1) `DeletionCompleted`（`subject_type='company'`）缺少被擦除的 `erased_contact_refs` 列表供 SaaS 级联清除触达 PII，且 `deletion.activities.ts` 对公司主体 DSR 未清洗 `canonical_company.attributes`、未清理 `lead_outreach_draft` 及历史 `red` 级公司 `field_evidence`；(2) `gain-saas` 重命名工作空间与用量面板缺少 `PATCH /api/v1/workspace` 同步端点与 `GET /api/v1/workspace/usage-summary` 多表聚合端点（需在保持 `app_user` 对 `generic_operation_artifact` 零表权限前提下汇总）；(3) 卖家上传/补齐资料库后缺少不降级 `ACTIVE` 状态的 `POST /api/v1/companies/:companyId/understanding/recompute` 重算入口。
 - 改动：
   1. **公司主体 DSR 擦除收口与 `DeletionCompletedPayloadV1` 扩展**：在 `packages/contracts/events/payloads/deletion-completed.v1.schema.json`、`apps/api/src/compliance/deletion-snapshot.ts` 与 `apps/api/src/relay/event-registry.ts` 增加向后兼容的可选字段 `erased_contact_refs`（仅 `subject_type='company'` 时产出与校验 UUID 数组）；新增迁移 `20261126060000_dsr_outreach_draft_purge_rpc` 提供 `SECURITY DEFINER` RPC `public.purge_workspace_company_outreach_drafts_v1`（保持 `app_user` 对 `lead_outreach_draft` 的 `INSERT, SELECT` 最小权限不变）；抽取 `apps/api/src/compliance/deletion-company-scrub.ts` 并在 `apps/api/src/temporal/deletion.activities.ts` 锁内清洗 `canonical_company.attributes`（剥离 `contact_email` 并经 `sanitizeCanonicalCompanyAttributes`）、调用 RPC 清理 `lead_outreach_draft`、删除 `dataClass='red'` 公司 `field_evidence`，同时将含冻结后漏网联系人的 `erasedContactRefs` 持久化至 `deletion_request.stats` 供 `completeDeletion` 忠实下发。
-  2. **工作空间同步与用量全景**：新增 `apps/api/src/workspace/`（`WorkspaceModule`、`WorkspaceController`、`WorkspaceService`、`dto/workspace.dto.ts`），实现 `PATCH /api/v1/workspace`（`acquisition:write`，trim 1..128 校验 + `withWorkspace` 内 `workspace.upsert` 兼容懒创建空间）与 `GET /api/v1/workspace/usage-summary`（`acquisition:read`，单事务聚合 `company_profile`、`seller_document` 及配额常量、`icp_definition`、`discovery_run`、`canonical_company`、`canonical_contact`、`asset`/`asset_variant`、`site_release`，并经新迁移 `20261126070000_workspace_usage_summary_rpc` 提供的只读 `SECURITY DEFINER` RPC `public.summarize_workspace_generic_operation_artifacts_v1()` 汇总制品统计，所有 `BigInt` 统一安全转换）；同步注册 `AppModule`、`main.ts` Swagger 标签、`operation-descriptions.ts`、`controller-authz.spec.ts` 与 `g16-module-boundaries.json`。
+  2. **工作空间同步与用量全景**：新增 `apps/api/src/workspace/`（`WorkspaceModule`、`WorkspaceController`、`WorkspaceService`、`dto/workspace.dto.ts`），实现 `PATCH /api/v1/workspace`（`acquisition:write`，trim 1..128 校验 + `withWorkspace` 内 `workspace.upsert` 兼容懒创建空间）与 `GET /api/v1/workspace/usage-summary`（`acquisition:read`，单事务聚合 `company_profile`、`seller_document` 及配额常量、`icp_definition`、`discovery_run`、`canonical_company`、`canonical_contact`、`asset`/`asset_variant`、`site_release`，并经新迁移 `20261126070000_workspace_usage_summary_rpc` 提供的只读 `SECURITY DEFINER` RPC `public.summarize_workspace_generic_operation_artifacts_v1()` 汇总制品统计，所有 `BigInt` 统一安全转换）；同步注册 `AppModule`、`main.ts` Swagger 标签、`operation-descriptions.ts`、`controller-authz.spec.ts` 与 历史记录。
   3. **企业理解零成本重算**：从 `SellerKnowledgeModule` 导出 `SellerDocumentClaimsService`，新增 `apps/api/src/company/company-understanding-recompute.service.ts` 与 `CompanyController.recomputeUnderstanding`（`POST /api/v1/companies/:companyId/understanding/recompute`，`200 OK`，`acquisition:write`，拒绝 `ENRICHING` 返回 `409 UNDERSTANDING_IN_PROGRESS`），读取当前档案事实与 `ready` 且未软删的卖家资料生成 `NEEDS_REVIEW` Claim 草稿并写回 `facts_extracted_at`，绝不降级 `ACTIVE` 状态。
 - 测试：已在隔离 worktree `/global/.agy-worktrees/backend/mt-p1-dsr-workspace-usage` 与一次性 PG16 容器完成构建、OpenAPI 导出、lint、单测与合同测试、G9/G15/G16/G17/governance/docs/copy-fixed-source/gitleaks 门禁及 PG16 集成测试（含新增 `workspace.postgres.spec.ts` 与 `deletion-company-erasure.postgres.spec.ts` 并接入 `.github/workflows/ci.yml`）。
 - 未做：已本地验证通过并提交至 `feat/mt-p1-dsr-workspace-usage`，按编排要求尚未推送远程、创建或合并 PR，也未部署至现网。
@@ -538,7 +538,7 @@
 - 改动：
   1. **Schema、迁移与治理基线**：在 `packages/db/prisma/schema.prisma` 新增 `DataExportJob`、`WorkspacePurgeReceipt`（无 FK 指向 `workspace`，清理后保留非 PII 审计回执）与 `WorkspacePurgeTxFence`（`owner_only`）；新增迁移 `20261126080000_workspace_purge_and_data_export`，开启 `FORCE RLS` 与租户策略，更新 5 个不可变触发器函数以在活动事务围栏下精确放行 `DELETE`（保持 `discovery_company_materialization_activation` 与独立删改永拒），提供 `app_user` 可调用的 M4 合规 `SECURITY DEFINER` RPC（`begin_workspace_purge_v1`、`mark_workspace_purge_running_v1`、`snapshot_workspace_purge_targets_v1`、`purge_workspace_tenant_data_v1`、`complete_workspace_purge_v1`、`fail_workspace_purge_v1`）；同步更新 `app-user-table-privileges.json`、`g5-rls-catalog.json` 与 Copy fixed-source 指纹及治理回执。
   2. **整工作空间物理离网清理**：新增 `WorkspacePurgeServiceTokenGuard`（`WORKSPACE_PURGE_INTERNAL_SERVICE_TOKEN`、`x-service-token` 常量时间校验、无 loopback 限制）、`WorkspacePurgeInternalController`、`WorkspacePurgeService`、`workspace-purge-redis.ts`、为 `SellerDocumentsStorage` 与 `DataExportStorage` 补齐 `deletePrefix`，并实现 `global-worker` 侧 `workspacePurgeWorkflow` 与 `workspace-purge.activities.ts`（取消运行中工作流、物理擦除全部租户数据库行含 `identity_link`/`field_evidence`/`sanctions_screening_result` 并置空平台表 `source_channel_run.triggered_by_workspace_id`、清理 `global-seller-documents` / `DATA_EXPORT_S3_BUCKET` / `global-site-builder` / `global-operation-artifacts` 个人数据对象及 Redis 键；缺失 `workspace` 行时安全作为空库清理收尾）。
-  3. **异步租户数据导出与流式下载**：新增 `apps/api/src/data-exports/`（`DataExportsModule`、`DataExportsController`、`DataExportsService`、`DataExportStorage`、`data-exports.formatter.ts`、`zip-writer.ts`）、`infra/minio/seller-documents-lifecycle.json` `data-export-ttl` 1 天标签规则，以及 `dataExportWorkflow` / `data-export.activities.ts`；支持 `leads`/`companies`/`contacts`/`outreach`/`full_archive` × `csv`/`jsonl`（含 CWE-1236 CSV 公式中和、零外部依赖 `node:zlib` ZIP 打包、`withWorkspace` + `piiExtension` 自动解密 PII、每空间 2 并发 / 24 小时 10 次配额、24 小时 TTL 与 `StreamableFile` 流式下载）；同步更新 OpenAPI 契约、`operation-descriptions.ts`、`controller-authz.spec.ts`、`g16-module-boundaries.json` 及 `.github/workflows/ci.yml`（G15）。
+  3. **异步租户数据导出与流式下载**：新增 `apps/api/src/data-exports/`（`DataExportsModule`、`DataExportsController`、`DataExportsService`、`DataExportStorage`、`data-exports.formatter.ts`、`zip-writer.ts`）、`infra/minio/seller-documents-lifecycle.json` `data-export-ttl` 1 天标签规则，以及 `dataExportWorkflow` / `data-export.activities.ts`；支持 `leads`/`companies`/`contacts`/`outreach`/`full_archive` × `csv`/`jsonl`（含 CWE-1236 CSV 公式中和、零外部依赖 `node:zlib` ZIP 打包、`withWorkspace` + `piiExtension` 自动解密 PII、每空间 2 并发 / 24 小时 10 次配额、24 小时 TTL 与 `StreamableFile` 流式下载）；同步更新 OpenAPI 契约、`operation-descriptions.ts`、`controller-authz.spec.ts`、历史记录 及 `.github/workflows/ci.yml`（G15）。
 - 测试：已在隔离 worktree `/global/.agy-worktrees/backend/mt-p1-purge-data-exports` 完成构建、OpenAPI 导出、lint、单测与合同测试、governance/docs/copy-fixed-source/gitleaks 门禁，以及一次性 PG16 容器与本地 MinIO/Redis 集成测试（含新增 `workspace-purge.postgres.spec.ts` 与 `data-exports.postgres.spec.ts`）。
 - 未做：已本地验证通过并提交至 `feat/mt-p1-purge-data-exports`，按编排要求尚未推送远程、创建或合并 PR，也未部署至现网。
 
@@ -572,14 +572,14 @@
   - 新增 `signal-icebreaker.ts` 并挂载 `icebreakerSuggestions` 至 `GET /api/v1/leads/:leadId/package`（覆盖 `changedetection`/`rsshub`/`HIRING_BUYING_ROLE`/`AD_CAMPAIGN_ACTIVE`/`NEWS_MENTION`/`TENDER_AWARDED`/`PAGE_CHANGE`，严格零捏造、零 PII，禁联或未清制裁命中时置空）；
   - 新增 `ted-role-classifier.ts` 并接入 `ted.provider.ts` 与信号投影，区分招标方（`contracting_authority`）、中标 EPC/系统集成商高意向买家（`award_winner` → `TENDER_AWARDED`、`self_role='buyer'`）与核心组件同业制造商（`peer_manufacturer` → `self_role='winner'`），完整兼容既有 PG Raw 校验契约；同步重导 `packages/contracts/openapi/openapi.json`。
 - 测试：完成本 worktree 全部新增及受影响单元/契约/治理测试与构建（`prisma generate`、`@global/api build`、`--export-openapi`、Spectral lint、`operation-descriptions.spec.ts`、G9、G16、`environment-parity-policy`、`copy-fixed-source-impact`、`governance-document-drift`、`governance-changelog-fragments`、`docs:verify`、`code-intelligence:check`、`gitleaks`）；详见 PR 测试清单。
-- 未做：未修改 `schema.prisma` 与数据库迁移，未触碰 4 个 SHA-256 锁定核心文件、Copy 固定源码、Track 3A 专属文件及 `g16-module-boundaries.json`；尚未部署上线做真网实测，待合并部署后由 QA 开展端到端灰度验证。
+- 未做：未修改 `schema.prisma` 与数据库迁移，未触碰 4 个 SHA-256 锁定核心文件、Copy 固定源码、Track 3A 专属文件及 历史记录；尚未部署上线做真网实测，待合并部署后由 QA 开展端到端灰度验证。
 
 ## 2026-11-26 · feat(discovery,vies): 接入欧盟官方免费 VIES 税号 T1 交叉核验与欧盟税号提取 (#1119)
 
 - 起因：意大利等欧洲 B2B 中小企业大多没有 LEI 且不入 Wikidata，仅凭官网自述（T3）难以通过独立源交叉核验；同时 `website_profile` 此前只识别德国 `USt-IdNr.` 且页文脱敏会把无国别前缀的 11 位意大利 `P.IVA` 误当作电话号抹掉，导致大量真实欧盟买家缺少独立 T1 核验信号。
 - 改动：
   1. **欧盟 27 国 + XI 税号提取与官网画像增强**：新增 `apps/api/src/discovery/website-profile/eu-vat.ts`（支持 EU 27 + `XI`、`GR -> EL` 映射、IT/DE/FR/BE/NL/PL 校验位与 JSON-LD / 标签优先提取）；更新 `impressum.ts`、`website-profile.provider.ts`（扩展欧洲各国法律页路径、首页/法律页字段级合并、`_parser_version = website-profile/v2` 标记）及 `site-builder/agents/pii.ts`（`scrubPiiKeepingTaxIds` 放行欧盟税号与带标签 11 位意大利 `P.IVA`，不改写普通 `scrubPii`）。
-  2. **欧盟官方免费 VIES 适配器与受治理工具 `vies.check`**：新增 `apps/api/src/adapters/vies.ts`（经 `requestPublicHttp` 调欧盟 VIES REST API，`maxRedirects: 0`、10s 超时、64KB 上限、解析 `userError` 与 `errorWrappers[].error`、按成员国进程级限流冷却并确保瞬时错误不触发运行级控制错误）；新增 `apps/api/src/durable-results/vies-result-projection.ts`（`vies-check/v1`，回执层剥离街道地址）与 `apps/api/src/tools/vies-tools.ts`（`vies.check`，1 rps / 1 并发、0 美分成本），并在 `source-tools.ts`、持久化结果策略、收据事实、域确认绑定、预算信封及 `scripts/execution-authority-policy.mjs` 中完成注册，未触碰任何 4 个 sha256 锁定文件。
+  2. **欧盟官方免费 VIES 适配器与受治理工具 `vies.check`**：新增 `apps/api/src/adapters/vies.ts`（经 `requestPublicHttp` 调欧盟 VIES REST API，`maxRedirects: 0`、10s 超时、64KB 上限、解析 `userError` 与 `errorWrappers[].error`、按成员国进程级限流冷却并确保瞬时错误不触发运行级控制错误）；新增 `apps/api/src/durable-results/vies-result-projection.ts`（`vies-check/v1`，回执层剥离街道地址）与 `apps/api/src/tools/vies-tools.ts`（`vies.check`，1 rps / 1 并发、0 美分成本），并在 `source-tools.ts`、持久化结果策略、收据事实、域确认绑定、预算信封及 原检查脚本 中完成注册，未触碰任何 4 个 sha256 锁定文件。
   3. **VIES T1 交叉核验与编排接线**：新增 `apps/api/src/discovery/providers/vies.provider.ts`（支持意大利公司法律后缀归一、严格名称相似度 >= 0.72 或双锚定匹配、德/西 `"---"` 脱敏名 fail-closed 拒通过）；接入 `canonical-company-attributes.ts`、`evidence-bundle.ts`（`T1` / `vat_registry`）、`enrichment-identity.ts`（含 `country` 为空时按 ccTLD 回退校验）、`company-normalization.ts`、`prefilter-country.ts`、`lead-package.ts`、`corroboration-enrichment.ts`、`discovery.activities.ts` 与 `discovery.run2.pipeline.activities.ts`（调整 `profileCompanyOnce` 顺序先跑官网画像再跑交叉核验）。
   4. **Provider 注册、幂等迁移与治理文档**：在 `provider.registry.ts` 与 `provider-source-classes.json` 注册 `vies` 并播种 `ec.europa.eu` 源策略；新增幂等 SQL 迁移 `packages/db/prisma/migrations/20261126090000_seed_vies_provider_and_policy/migration.sql`；更新 `docs/governance/provider-registry.json` 并重新生成 `docs/backend/provider-registry.md`。
 - 测试：完成 `@global/api` 构建、全部新增与受影响 Vitest 单测套件，以及 `execution-authority-policy`、`check-file-budgets`、`governance-module-boundaries`、`governance-unsafe-raw-sql`、`governance:verify`、`copy-fixed-source-impact`、`governance-document-drift`、`pnpm docs:verify` 与 `gitleaks` 本地门禁全绿。
@@ -603,7 +603,7 @@
   1. 升级 `apps/api/src/compliance/pii-crypto.ts` 与 `pii-crypto.extension.ts` 为 `enc:v2:<keyId>:<iv>:<tag>:<ct>` / `bi:v2:<keyId>:<hex64>`：由 `PII_KEYRING_JSON` 持有 KEK，按 `ws:<workspaceId>` 或 `platform:<scope>` 经 HKDF-SHA256 派生每作用域 DEK / IV_KEY / BI_KEY 并绑定 `pii:v2:<scope>:<purpose>` 作为 AES-256-GCM AAD；支持多密钥零停机轮换与可选遗留 `PII_ENCRYPTION_KEY`（`enc:v1:` / `bi:v1:`）兼容解密及候选集检索；默认关闭静默明文回退（`PII_PLAINTEXT_FALLBACK_FORBIDDEN`），仅允许显式 `allowLegacyPlaintext: true` 或迁移窗口 `PII_ALLOW_LEGACY_PLAINTEXT_READ=true` 读取遗留明文；同步更新全部租户/平台 PII 调用点与 `runtime-admission.ts` 启动校验。
   2. 新增 `apps/api/src/compliance/pii-reencryption.ts`（收敛 `contact_point` 写入至 `discovery/contact-point-writer.ts` 单一写入器，碰撞去重先删弱行再原地换密文/迁联系人以保住四态列与 `contact_point_verification_event` 账本，平台枚举与平台表回填走 `execution_budget_platform_writer`），并在 `contact-point-writer.ts` 与 `email-guess-persist.ts` 补齐密钥轮换窗口多密钥候选集检索防重复建点；升级 `apps/api/scripts/backfill-pii-encryption.mts` 支持按租户 RLS 与平台作用域幂等重加密及盲索引升级。
   3. 升级 `apps/api/src/outreach/outreach-dnc.service.ts` 以 `HMAC-SHA256(OUTREACH_DNC_HMAC_PEPPER, 'outreach-dnc:v1:' + canonical)` 持久化 `outreach_global_suppression.email_hash`，支持 `OUTREACH_DNC_HMAC_RETIRED_PEPPERS` 平滑轮换并保持 HTTP 响应 `sha256` 关联键兼容 `gain-saas`；新增幂等重哈希运维脚本 `apps/api/scripts/rehash-outreach-global-suppression.mts`（正常重哈希保持 `platform_writer` append-only，`--prune-legacy` 才需迁移期拥有者连接）。
-  4. 新增两份数据库迁移 `20261126093000_pii_crypto_v2_blind_keys`（放宽 `contact_point_domain_blind_key_check` 与 M4 专利发明人擦除/墓碑 RPC 正则同时接受 `bi:v1:` 与 `bi:v2:<keyId>:`）及 `20261126100000_encrypt_source_channel_record_pii`（放宽 `source_channel_record` 四列联系人字段为 `TEXT`）；更新 `channel-records.ts`、`channel-records.prisma.ts` 与 `channel.service.ts` 在写入前随机 IV 加密、读路径解密，并同步 `packages/contracts/openapi/openapi.json`、`docs/governance/ci-baselines/g16-module-boundaries.json` 及 Copy fixed-source eligibility receipt。
+  4. 新增两份数据库迁移 `20261126093000_pii_crypto_v2_blind_keys`（放宽 `contact_point_domain_blind_key_check` 与 M4 专利发明人擦除/墓碑 RPC 正则同时接受 `bi:v1:` 与 `bi:v2:<keyId>:`）及 `20261126100000_encrypt_source_channel_record_pii`（放宽 `source_channel_record` 四列联系人字段为 `TEXT`）；更新 `channel-records.ts`、`channel-records.prisma.ts` 与 `channel.service.ts` 在写入前随机 IV 加密、读路径解密，并同步 `packages/contracts/openapi/openapi.json`、历史记录 及 Copy fixed-source eligibility receipt。
 - 测试：已在隔离一次性 PG16 容器实测跑通 `prisma migrate deploy`、`prisma-drift-gate`、`migration-integrity-gate`（15/15）、`rls-catalog-gate`（196 表）、`pii-crypto-v2.postgres.spec.ts`（3/3，含四态碰撞保留事件账与轮换窗口防重）及 8 个受影响 PG16 套件（`scoped-runtime-principals`、`app-user-table-privileges`、`governance-table-privileges`、`raw-sql-parameter-types`、`security-definer-search-path`、`contact-point-four-state`、`data-exports`、`deletion-company-erasure`，51/51 全过）；已通过 `@global/db generate`、`@global/contracts build`、`@global/api build`、`pnpm contracts:lint`、全部新增与受影响单测以及全套治理与密钥快门（`governance:verify`、`docs:verify`、`copy-fixed-source-impact`、`governance-document-drift`、`governance-changelog-fragments`、`gitleaks`）；本机 Node 为 `v22.23.1`，两项 Astro 7.4.7 渲染测试因宿主机 Node `<22.23.4` 交由 CI 验证。
 - 未做：尚未在现网 `global_dev` 执行存量 PII 重加密回填脚本（`backfill-pii-encryption.mts`）与 DNC 重哈希脚本（`rehash-outreach-global-suppression.mts`），也尚未部署新镜像至现网环境；未修改 `docs/governance/durable-result-strategies.json` 锁定的 4 个核心文件。
 
@@ -613,9 +613,9 @@
 - 改动：
   1. 删除 `scripts/copy-fixed-source-impact.mjs`、`scripts/copy-fixed-source-impact.spec.mjs`、`scripts/copy-fixed-source-impact-resign.mjs` 与 `scripts/copy-fixed-source-impact-resign.spec.mjs`。
   2. 从 `.github/workflows/ci.yml`（`build-test-core`）移除 `Evaluate Copy fixed-source impact` 与 `Copy Sonnet recovery fixed-source rebuild（顺序隔离）` 步骤，并同步移除 `.github/CODEOWNERS` 与 `.github/required-contexts.json` 中对应的 3 条 Copy 门禁保护规则。
-  3. 同步更新 `scripts/governance-contracts.spec.mjs`、`scripts/governance-path-contracts.spec.mjs`、`scripts/governance-ci-topology.spec.mjs` 与 `scripts/governance-document-drift.spec.mjs`，新增断言确认强制指纹门禁已从 CI 与规则中撤除且不再阻塞共享 schema/依赖演进。
-  4. 将 `docs/implementation-records/copy-fixed-source-impact-governance.md` 生命周期标记为 `RETIRED` 归档（保留外链与历史静态回执 `docs/evidence/site-builder/copy-runtime-eligibility.json` 不删），并更新 `docs/backend/dependency-refresh.md` 移除失效的重签步骤。
-- 测试：已本地跑通 `pnpm governance:verify`、`node --test scripts/governance-document-drift.spec.mjs scripts/governance-ci-topology.spec.mjs scripts/governance-path-contracts.spec.mjs`、`node scripts/governance-changelog-fragments.mjs require --base origin/main --head HEAD`、`pnpm docs:verify` 与 `gitleaks`（0 泄漏）。
+  3. 同步更新 `scripts/governance-contracts.spec.mjs`、`scripts/governance-path-contracts.spec.mjs`、原检查脚本 与 `scripts/governance-document-drift.spec.mjs`，新增断言确认强制指纹门禁已从 CI 与规则中撤除且不再阻塞共享 schema/依赖演进。
+  4. 将 历史记录 生命周期标记为 `RETIRED` 归档（保留外链与历史静态回执 历史记录 不删），并更新 `docs/backend/dependency-refresh.md` 移除失效的重签步骤。
+- 测试：已本地跑通 `pnpm governance:verify`、`node --test scripts/governance-document-drift.spec.mjs 历史记录 scripts/governance-path-contracts.spec.mjs`、`node 历史记录 require --base origin/main --head HEAD`、`pnpm docs:verify` 与 `gitleaks`（0 泄漏）。
 - 未做：未改动 `apps/api/src/site-builder/` 业务源码与历史证据 JSON（结构解绑留给后续 S3），未改动 `durable-result-strategies.json` 锁定的 4 个核心文件（留给后续 M10-PR1），也未触碰 `icp/` 或 `rejudge`。
 
 ## 2026-11-26 · fix(discovery,crawler): 修复意大利 P.IVA 页脚与 JSON-LD 税号预捕及 Crawl4AI raw 模式 (#1123)
@@ -633,7 +633,7 @@
 
 - 起因：旧执行预算体系的 4 文件硬字节 SHA-256 锁（`tool-broker.ts`、`router-model-gateway.ts`、`tool-broker.factory.ts`、`model-gateway.module.ts`）与跨服务 RS256 Grant 写库机制频发 `409 EXECUTION_BUDGET_GRANT_REUSED` 并阻碍多租户充值钱包（W1/W2）落地；按已获批架构瘦身方案，需先通过受控治理 PR 解除 4 文件硬字节锁并在引擎侧开放向后兼容的旁路开关。
 - 改动：
-  1. 将 `docs/governance/durable-result-strategies.json` 的 `physicalExecutionWiring` 从 `PARTIAL_HOLD` + 4 文件 SHA-256 硬字节锁降级为 `REVIEW_ONLY` 路径清单，并同步更新 `scripts/execution-authority-policy.mjs`、治理自测与 `execution-authority-cutover.spec.ts`。
+  1. 将 `docs/governance/durable-result-strategies.json` 的 `physicalExecutionWiring` 从 `PARTIAL_HOLD` + 4 文件 SHA-256 硬字节锁降级为 `REVIEW_ONLY` 路径清单，并同步更新 原检查脚本、治理自测与 `execution-authority-cutover.spec.ts`。
   2. 新增 `apps/api/src/execution-budget/legacy-execution-budget-mode.ts` 引入 `LEGACY_EXECUTION_BUDGET_MODE=enforce|bypass`（默认 `enforce`，异常值 fail-closed 回退 `enforce`），提供纯技术无状态单任务硬上限常量（查询/公司/联系人/token/超时/单任务调用次数）、零写库 `StatelessTechnicalBudgetStore` 与按作用域路由的 `ScopeRoutedBypassBudgetStore`（`platform` 作用域完整委托 `PostgresBudgetStore`，租户 UUID 作用域走无状态路径零写库）。
   3. 将双模式开关接入 `ExecutionBudgetAuthorityService`、`ToolBroker`、`RouterModelGateway`、`tool-broker.factory.ts`、`model-gateway.module.ts`、`discovery.module.ts`、`contact-enrichment-safety.composition.ts`、`worker.ts`、`dev-fast-lane-worker.ts`、`discovery.activities.ts` 与 `checkExecutionBudgetJwksReadiness`：`bypass` 模式跳过 RS256 验签与 `ExecutionBudgetAuthority`/`ToolBudgetAccount`/`ToolBudgetOperation` 写库并消除 `409 GRANT_REUSED`，同时保持 G3 `PERSONAL_DATA` 主体绑定与 GDPR DSR 墓碑/抑制闸门、联系人富集直通瀑布路径、`source_policy`/限流与 `ai_trace`/`usage_ledger` 成本台账；`enforce` 模式保持零退化。
 - 测试：新增 `apps/api/src/execution-budget/legacy-execution-budget-mode.spec.ts` 覆盖 `enforce`/`bypass` 双模式、作用域路由（`platform` 走 `PostgresBudgetStore` vs 租户 UUID 零写库）、G3 `PERSONAL_DATA` 主体绑定与 DSR 墓碑/抑制拒绝、联系人富集 HTTP/Run 双入口直通瀑布、无状态硬上限、`ai_trace` 记账与 readiness 探针；运行 `pnpm --filter @global/api build`、核心 Vitest 单测、`pnpm governance:verify`、`pnpm docs:verify` 与 `gitleaks` 均通过。
@@ -643,7 +643,7 @@
 
 - 起因：生产实测意大利光伏客户作战清表暴露两类核心阻塞：(1) 社媒找决策人仍只依赖免费 SearXNG，导致 Exa People / Serper LinkedIn X-Ray 尚未接入受治理工具链，且 `contact_discovery_attempted_at` 缺少写回导致 0 联系人公司反复重试；(2) 作战清表存在 6 项现网缺陷（#96-1 意语转交信混入中文部门名且具名 `CATCH_ALL_RISKY` 落入 C 级；#96-2 任意 `<form>` 与商品 URL 误判为供应商门户；#96-3 证据摘要只剩 `fit=match` 缺失评审理由与官网品牌；#96-4 卖方中文名退化且 `sellerInboundFooter` 与 `validateLinkedInConnectionNote` 未接线；#96-5 `.com` 域带 `+39` 电话仍判 `UNKNOWN` 引发 Art.14 漏排；#96-6 公司 LinkedIn 混入个人主页列），同时缺乏真实信号 Trigger、同事内推转介包与当地时区拨号提示。
 - 改动：
-  1. 在 `apps/api/src/adapters/search-providers.ts` 与 `apps/api/src/tools/search-provider-tools.ts` 接入两只受治理个人数据工具 `social.search_serper`（Serper LinkedIn X-Ray）与 `social.search_exa_people`（Exa People，避开 `excludeDomains` 400 坑并解析 `entities[0].properties`/`author`），同步打通 `durable-result-strategy.ts`、`catalog-result-projections.ts`、`domain-ack-consumer-bindings.ts`（46→48）、`contact-discovery-core.ts`、`task-registry.ts`、`execution-envelope.ts`、`workspace-technical-budget-envelope.ts`、`docs/governance/durable-result-strategies.json` 与 `scripts/execution-authority-policy.mjs`（33→35）。
+  1. 在 `apps/api/src/adapters/search-providers.ts` 与 `apps/api/src/tools/search-provider-tools.ts` 接入两只受治理个人数据工具 `social.search_serper`（Serper LinkedIn X-Ray）与 `social.search_exa_people`（Exa People，避开 `excludeDomains` 400 坑并解析 `entities[0].properties`/`author`），同步打通 `durable-result-strategy.ts`、`catalog-result-projections.ts`、`domain-ack-consumer-bindings.ts`（46→48）、`contact-discovery-core.ts`、`task-registry.ts`、`execution-envelope.ts`、`workspace-technical-budget-envelope.ts`、`docs/governance/durable-result-strategies.json` 与 原检查脚本（33→35）。
   2. 拆分 `apps/api/src/discovery/providers/social-role-lexicon.ts` 补齐意/西/法/葡/荷职位词、法律形式与行业泛词，改造 `apps/api/src/discovery/providers/social-presence.provider.ts` 按 4 轨顺序执行 Exa People → Serper X-Ray（累计去重 >=8 提前收敛）→ SearXNG 降级兜底并真实累加成本，在 `contact-discovery-core.ts` 非预算截断完成时写回 `contactDiscoveryAttemptedAt` 水印，同时将 `social-presence.provider.ts` 行数降至 800 行以内并清理 G9 基线条目。
   3. 根治 #96 六项现网缺陷：新增 `localizedDepartmentLabel` 并把具名非 INVALID 个人邮箱归 B 级；收紧 `find-legal-pages.ts` 路径段与 `collect-company-channels.ts`/`company-channels.ts` 表单检测，区分真正 `supplier_page` 与普通联系页；`weekly-report.service.ts` 批量联查 `judgmentRecord` 与 `companySignal` 充实证据摘要与真实 Trigger；新增 `apps/api/src/report/battle-seller-context.ts` 提取外语卖方名、产品摘要与入站页脚并对 `linkedinNote` 强制执行 `validateLinkedInConnectionNote`；扩展 `prefilter-country.ts` / `jurisdiction-resolver.ts` 接入渠道电话区号复判并在 `battle-csv-builder.ts`/`contact-persist.ts`/`company-enrichment-commit.ts`/`contact-discovery-core.ts` 回填国别闭合 Art.14 缺口；严格分离个人领英与公司领英（`Co-LI:`）。
   4. 将 Battle CSV 从 19 列升级为 21 列（末尾追加 `同事内推转介包(<=60词)` 与 `当地工作时区与拨号提示`，前 19 列完全向后兼容），新增 `report -> signals` 模块边界基线并同步导出 OpenAPI 契约。
@@ -707,7 +707,7 @@
 - 起因：Wave 4 S3 架构解绑瘦身——获客主线（`seller-knowledge`、`discovery`、`durable-results`、`enrichment`、`platform-authority`、`tools`、`workspace-purge`）历史上直接反向引用已冻结的 `site-builder/` 目录，且 API 与 Worker 默认静态装配 `SiteBuilderModule` 与 4400+ 行 `site-builder.activities.ts`（含重型图片管线与浏览器探针），拖累纯获客部署的内存与冷启动。
 - 改动：
   - 将 8 个跨领域复用的基础设施客户端与纯工具迁至中立目录：`apps/api/src/infra-clients/`（`storage.service.ts`、`object-key.ts`、`docling.client.ts`、`embeddings.client.ts`、`kb-errors.ts`，完整保留 `#1128` 分页/OCR/图像提取与 M10-PR2 租户并发信号量）与 `apps/api/src/common/`（`chunker.ts`、`pii-scrub.ts`、`evidence-ref.ts`、`paid-cost-ledger-contract.ts`）以及 `apps/api/src/model-gateway/paid-cost-context.ts`；在原 `site-builder/` 路径保留极薄 re-export shim，避免大改冻结代码与旧建站测试。
-  - 将 24 个非建站生产文件的 import 改指新中立目录，同步收紧 `docs/governance/ci-baselines/g16-module-boundaries.json`，永久移除 `seller-knowledge`/`discovery`/`durable-results`/`enrichment`/`platform-authority`/`tools`/`(root)` 指向 `site-builder` 的 7 条反向运行时依赖边。
+  - 将 24 个非建站生产文件的 import 改指新中立目录，同步收紧 历史记录，永久移除 `seller-knowledge`/`discovery`/`durable-results`/`enrichment`/`platform-authority`/`tools`/`(root)` 指向 `site-builder` 的 7 条反向运行时依赖边。
   - 新增运行时开关 `SITE_BUILDER_ENABLED=true|false`（默认 `true`，保持现有 OpenAPI 导出、`oasdiff`、`renderer visual` CI 与全部旧测试 100% 兼容）：通过 `SiteBuilderFeatureModule.register()`（`AppModule`）、`loadSiteBuilderWorkerActivities()`（`temporal/worker.ts`）、`settlementReadbackConfigured`、`ManagedDependencyReadinessContributors` 与 `SweepSchedulerService` 在 `SITE_BUILDER_ENABLED=false` 时零加载 `SiteBuilderModule`、`site-builder.activities.ts`、图片管线与 `siteBuilderStorage` 生命周期探针，将 5 个建站 readiness contributor（`storage`/`budget_grant_verification`/`site_builder_model_settlement_readback`/`browser`/`renderer`）注册为无副作用 `ok` 以确保 `/health/ready` 与 `RuntimeWorkAdmissionGuard` 不拦截获客写接口，并跳过 3 个建站周期 sweep 派发。
   - 在 ContractGraph 按 `DETERMINISTIC_TEST` 登记建站 API 模块动态装配，以现有开关双模式测试为依据。改写触发动态导入误报的注释。
   - 关闭建站后，空间清理仍通过现有对象存储客户端删除历史站点对象。有历史站点目标时先检查存储，在检查失败时保留用于定位对象的数据库记录。
@@ -778,7 +778,7 @@
 - 改动：
   - `apps/api/src/model-gateway/model-transports.ts`：在 `VERIFIED_GATEWAY_MODEL_TRANSPORTS` 中将 `claude-sonnet-5-5`、`claude-sonnet-4-6`、`claude-fable-5`、`claude-fable-5-1` 显式绑定为 `'anthropic-messages'`，并扩展 `model-providers.config.spec.ts` 覆盖上述模型。
   - `apps/api/src/model-gateway/model-fallback.ts` 与 `apps/api/src/model-runtime/structured-task-runtime-bridge.ts`：新增跨通道降级解析与 D13 安全重试（不改动受保护的 `router-model-gateway.ts` 围栏）。仅在显式开启 `MODEL_CROSS_CHANNEL_FALLBACK_ENABLED=on`、非 `paidCost`、非 `platformEgress` 且命中 D13 确定未计费上游失败（`definiteModelFailureCode(err) !== undefined`，排除 504/524 超时）时，以独立 `correlationId` 切换跨通道备选模型；`discovery.qualify_fit` 终判任务严格遵守 `JUDGE_MODEL_ALLOWLIST`。
-- 测试：`node scripts/governance-verify.mjs verify`、`node scripts/governance-workflow-constants.mjs verify`、`node scripts/governance-module-boundaries.mjs verify`、`verifyExecutionAuthorityPolicy`、`pnpm docs:verify`、`vitest run src/model-gateway/ src/model-runtime/`、`pnpm --filter @global/api build`、`pnpm --filter @global/api lint` 全部通过。
+- 测试：`node scripts/governance-verify.mjs verify`、`node 历史记录 verify`、`node 历史记录 verify`、`verifyExecutionAuthorityPolicy`、`pnpm docs:verify`、`vitest run src/model-gateway/ src/model-runtime/`、`pnpm --filter @global/api build`、`pnpm --filter @global/api lint` 全部通过。
 - 未做：宿主机 `backend-runtime.env` 开启 `MODEL_CROSS_CHANNEL_FALLBACK_ENABLED=on` 及 `Batch 1.4-B` 找客/决策委员会/D3/作战 CSV 主链路接线留待后续 PR 与发版切换。
 
 ## 2026-11-25 · Full-source L0-L3 discovery fusion with Brave Search, trade-fair catalog, multi-city Places, channel_catalog, BigQuery inline SA, and RRF (#1098)
@@ -863,7 +863,7 @@
   2. Run 2.0 深挖止血与活性：`discovery.run2.pipeline.workflow.ts` 通过新版本闸 `COMPANY_PIPELINE_WEAK_SKIP_SIGNALS_PATCH` 让 `weak` 在 `signals` 之前短路（保留既有 `COMPANY_PIPELINE_QUALITY_GATE_PATCH` 历史重放路径），并为 `modelActs`/`signalActs` 补 `heartbeatTimeout: '5 minutes'`；`discovery.run2.pipeline.activities.ts` 接入 `withActivityHeartbeat` 与 `cancellationSignal` 检查，并在 L0 enforce 拦截时清理旧暂定 `weak` Lead；`source-tools.ts` 及 4 个抓取调用点增加 `.pdf` URL 与 `application/pdf` Content-Type 护栏。
   3. 快扫 / 评分 / 合格化除错：`task-registry.ts`（`discovery.quick_judge`）与 `discovery-quick-judge/SKILL.md` 及生成的 `builtin-skill-catalog.ts` 统一为两层买家口径；`pool.ts` 与 `discovery.run2.activities.ts` 拦截历史 `mismatch`/`prefiltered_out` 重复入池并在预筛淘汰时降级旧暂定 Lead；`qualify.activities.ts` 通过 `qualify-elimination-filter.ts` 禁止复活淘汰公司；`scoring.ts` 取消 `RISKY` 与未验证 `pattern_guess` 邮箱的 `0.5` 可达性分。
   4. 信号恢复与沉睡渠道唤醒：`discovery.workflow.ts` 通过 `DISCOVERY_RUN2_WATCHES_PATCH` 补回 Run 2.0 `registerWatchesForRun` 并在 `discovery.activities.ts` 合并 Run 2.0 `verdictDeep='match'` 公司；新增 `enrichment-signal-projection.ts` 把 `digital_footprint`/`structured_harvest` 信号以 `signal_kind='page_change'` 幂等写入 `company_signal`，并在 `lead-package.ts`/`lead.service.ts` 投影到 `LeadPackage.signals`；修复 `public-web.provider.ts` 狙击查询截断与纯种子域 Exa `find_similar` 提前返回，在 `ecosystem-sniper.ts`/`icp.service.ts` 透传 ICP 品牌与种子过滤词；放开 `channel-catalog-query.ts` 对已启用渠道的 `PENDING` 记录与 `provider.registry.ts` 默认血缘声明；收紧 `icp-trade-role.ts` 与 `directory.provider.ts` 过宽的 `LISTING_HINT`。
-- 测试：完成全量 `@global/api` 构建与全量单元测试、新增与更新的 Phase 1 专项单测、`skills:validate` / `skills:evals:validate`、`governance:verify`、`copy-fixed-source-impact.mjs`、`governance-document-drift.spec.mjs`、`governance-changelog-fragments.mjs`、`docs:verify` 与 `gitleaks` 扫描。
+- 测试：完成全量 `@global/api` 构建与全量单元测试、新增与更新的 Phase 1 专项单测、`skills:validate` / `skills:evals:validate`、`governance:verify`、`copy-fixed-source-impact.mjs`、`governance-document-drift.spec.mjs`、原检查脚本、`docs:verify` 与 `gitleaks` 扫描。
 - 未做：Phase 2 HTTP-first 单活动提取重构、Phase 3 多渠道轻触达与生产环境部署/实机 Run 验收待后续阶段推进；本分支改动尚未合入 `main`。
 
 ## 2026-11-24 · Bound browser readiness probe cleanup recovery to the same attempt (#1079)
@@ -919,11 +919,11 @@
 
 ## 2026-11-24 · Harden AI gateway, rescue discovery budget quote, and unlock CI callsite ratchet (#1087)
 
-- 起因：深度审计与 Phase 1 琏升科技实测暴露出五类阻塞性问题——(1) 8 处外部网页/搜索入参未做 `<untrusted_web_content>` 注入隔离，结构化修复重试未带入上次失败输出，任务 `timeoutMs` 未接通，新版 Claude 5.5/Fable 因透传 `temperature` 报 400，SSE 响应无上限，Token 结算强制 1¢ 保底多收 10–33×；(2) `POST /query-plans/:planId/execute` 预算报价因 `MAX_DISCOVERY_FIT_COMPANIES=18150` 与虚高 Flash 上限被抬到 \$8,408.88；(3) `discovery_company_job.cost_cents` 未随阶段回执原子写回；(4) `execution-authority-policy.mjs` 对已登记工具的物理调用点数做死整数锁定，高频误伤后续 Batch PR。
+- 起因：深度审计与 Phase 1 琏升科技实测暴露出五类阻塞性问题——(1) 8 处外部网页/搜索入参未做 `<untrusted_web_content>` 注入隔离，结构化修复重试未带入上次失败输出，任务 `timeoutMs` 未接通，新版 Claude 5.5/Fable 因透传 `temperature` 报 400，SSE 响应无上限，Token 结算强制 1¢ 保底多收 10–33×；(2) `POST /query-plans/:planId/execute` 预算报价因 `MAX_DISCOVERY_FIT_COMPANIES=18150` 与虚高 Flash 上限被抬到 \$8,408.88；(3) `discovery_company_job.cost_cents` 未随阶段回执原子写回；(4) 原检查脚本 对已登记工具的物理调用点数做死整数锁定，高频误伤后续 Batch PR。
 - 改动：
   - AI 网关与安全：新增 `untrusted-content.ts` 并在 8 处外部网页/搜索调用点接入隔离与系统护栏；新增 `repair-prompt.ts` 将有界脱敏的失败草稿传入修复重试；新增 `task-timeout.ts` 将 `task-registry.ts` `timeoutMs` 贯通全操作（含 `embed`）；`schema-validate.ts` 编译/序列化异常 fail-closed 并加 256 项 FIFO 缓存；新增 `provider-wire-helpers.ts`（省略 Claude 5.5/Fable 及 thinking 的 `temperature`、4MB SSE 流上限、仅对非结算调用做 429 `Retry-After` 退避）；`model-token-cost.ts` 改用 `microusdFromTokens` 按微美元精度结算并升级测试账本至微美元。
   - 预算与写回：`execution-envelope.ts` 将默认帽 `MAX_DISCOVERY_FIT_COMPANIES` 对齐 Run 2 池上限 500（`DISCOVERY_UNCAPPED=on` 仍保留 726,000 防爆界），下调 4 个非技能绑定 Flash 发现任务的 `maxCostCents`（`extract_company: 3¢`、`extract_list: 5¢`、`web_search_candidates: 5¢`、`classify_trade_role: 3¢`），发现报价由 \$8,408.88 降至 \$552.52（下降 15.2×）；新增 `company-job-cost.ts` 并在 Run 2 四阶段活动写回 `discovery_company_job.cost_cents`。
-  - 治理与 CI：重新锚定审阅后的 `router-model-gateway.ts` sha256；`execution-authority-policy.mjs` 保留全量 `EXPECTED_TOOL_IDS` / 动态调用 / 模型边界硬门，解除 `EXPECTED_TOOL_CALLSITES` 固定整数棘轮；删除复杂度已降至 20 以下的 `chatCompletions` G9 基线条目。
+  - 治理与 CI：重新锚定审阅后的 `router-model-gateway.ts` sha256；原检查脚本 保留全量 `EXPECTED_TOOL_IDS` / 动态调用 / 模型边界硬门，解除 `EXPECTED_TOOL_CALLSITES` 固定整数棘轮；删除复杂度已降至 20 以下的 `chatCompletions` G9 基线条目。
 - 测试：新增 `untrusted-content.spec.ts`、`repair-prompt.spec.ts`、`schema-validate.spec.ts`、`provider-wire-helpers.spec.ts`、`company-job-cost.spec.ts`，更新对应契约与报价单测；本地通过 `check-file-budgets`、`governance-module-boundaries`、`execution-authority-policy`、`docs:verify`、`governance:verify`（523/523）、`api:build` 及 Vitest 相关套件，CI 全量构建与 DB 测试通过。
 - 未做：爬虫限流/解码/Chromium 防风暴（PR 1.1-B）、卖家文档上传与 pgvector 修复（PR 1.1-C）、制裁源/T1/基准脚本（PR 1.1-D）及宿主机 `new-api` `ModelRatio` 同步均按单主干顺序在后续 PR 交付。
 
@@ -933,9 +933,9 @@
 - 改动：
   - 将 `.github/workflows/ci.yml` 中串行的 `build-test` 拆为 5 条并行泳道（`build-test-core` 构建/Lint/治理/attestation、`build-test-unit` Vitest 4 分片矩阵、`build-test-pg` Service PostgreSQL 语义与权限门、`build-test-pg-disposable` 一次性 PG 激活与池帽套件、`build-test-manufacturer` Manufacturer HTML+MinIO 契约），保留原必需检查名 `build · typecheck · test` 作为 5 秒 fail-closed 汇总门，主分支 ruleset 必需检查清单零变更。
   - 在 `apps/api/scripts/test-manufacturer-network-postgres.mts` 与 `build-test-manufacturer` 接入可选 GHCR BuildKit 缓存（`ghcr.io/<repo>-buildcache:manufacturer-minio`），保留任务级镜像标签归属校验与 MinIO 二进制版本断言；在 `build-test-oci` 对 PR 默认只读 `--cache-from`、仅在非 PR 或缓存缺失时写入 `--cache-to`。
-  - 在 `.github/required-contexts.json` 与 `scripts/governance-ci-contracts.mjs` 引入受机审约束的 `allowed_internal_needs` 校验（强制内部并行泳道必须使用 `${{ !cancelled() }}`、禁止 `continue-on-error`、仅依赖必需检查），同步更新 `scripts/governance-ci-topology.spec.mjs` 与 `scripts/governance-contracts.spec.mjs`。
-  - 调整 `.github/pull_request_template.md` 将「给产品负责人的说明」置顶，新增 `scripts/pr-body-from-changelog.mjs` 与 `scripts/pr-body-from-changelog.spec.mjs` 从 `changelog.d` 片段一键生成标准中文 PR 正文。
-- 测试：`pnpm governance:verify`、`pnpm docs:verify`、`node scripts/governance-api-postgres-coverage.mjs verify`、`node scripts/check-file-budgets.mjs`、`node scripts/governance-changelog-fragments.mjs require --base origin/main --head HEAD` 全部通过；Vitest `manufacturer-minio-fixture.spec.mts` 通过；新 CI 并行泳道总时长将在本 PR 的真实 GitHub Actions Checks 上直接验证。
+  - 在 `.github/required-contexts.json` 与 原检查脚本 引入受机审约束的 `allowed_internal_needs` 校验（强制内部并行泳道必须使用 `${{ !cancelled() }}`、禁止 `continue-on-error`、仅依赖必需检查），同步更新 原检查脚本 与 `scripts/governance-contracts.spec.mjs`。
+  - 调整 `.github/pull_request_template.md` 将「给产品负责人的说明」置顶，新增 `scripts/pr-body-from-changelog.mjs` 与 `scripts/pr-body-from-changelog.spec.mjs` 从 原检查脚本 片段一键生成标准中文 PR 正文。
+- 测试：`pnpm governance:verify`、`pnpm docs:verify`、`node 历史记录 verify`、`node 历史记录`、`node 历史记录 require --base origin/main --head HEAD` 全部通过；Vitest `manufacturer-minio-fixture.spec.mts` 通过；新 CI 并行泳道总时长将在本 PR 的真实 GitHub Actions Checks 上直接验证。
 - 未做：不改 GitHub 分支保护 ruleset 的 8 个必需检查名称；不改 `Dockerfile` 分层结构（留待后续评估）。
 
 ## 2026-11-24 · Harden crawler rate-limit/lease decoupling, charset/decompression, SSRF ports, robots groups, and Chromium probe caching (#1089)
@@ -967,9 +967,9 @@
   - `apps/api/src/lead/scoring.ts` & `ted-role-diagnostic.spec.ts`：`TED_BUYER_ROLE_GATE` 改为默认开启（仅显式 `TED_BUYER_ROLE_GATE=off` 回退），默认拦截供给侧 `self_role=winner` 记录。
   - `apps/api/src/discovery/fit-judge.ts`、`discovery.run2.pipeline.activities.ts`、`discovery.activities.ts` & `fit-judge-v2.spec.ts`：`persistJudgmentRecordInTransaction` 新增可选 `runId` 参数并在两条 discovery 活动链中传入真实 `args.runId`，修复 `judgment_record.run_id` 恒空问题。
   - `apps/api/src/sanctions/sanctions-screening.service.ts` & `apps/api/src/temporal/worker.ts`：新增幂等 `startPeriodicRefresh()`，在独立 `worker.ts` 启动成功加载索引后开启周期刷新并在关闭时 `onModuleDestroy()` 清理定时器。
-  - 删除分叉 `apps/api/src/temporal/workflows.ts` 与僵尸 `apps/api/src/temporal/ensure-schedules.ts`（含旧单测 `ensure-schedules.spec.ts`）；将 4 个 `.replay.spec.ts`、2 个 site-builder 接线完整性单测及 `governance-workflow-constants.mjs`/`.spec.mjs` 统一切至真实生产入口 `customer-workflows.ts`、`platform-workflows.ts` 与 `sweep-scheduler.service.ts`。
+  - 删除分叉 `apps/api/src/temporal/workflows.ts` 与僵尸 `apps/api/src/temporal/ensure-schedules.ts`（含旧单测 `ensure-schedules.spec.ts`）；将 4 个 `.replay.spec.ts`、2 个 site-builder 接线完整性单测及 原检查脚本/`.spec.mjs` 统一切至真实生产入口 `customer-workflows.ts`、`platform-workflows.ts` 与 `sweep-scheduler.service.ts`。
   - 新增 `scripts/benchmark-discovery.mts` 并在根 `package.json` 注册 `pnpm benchmark:discovery`（离线确定性校验预算报价上限、7 源 T1-T3 佐证、TED 默认门控、多字符集解码/表格切分与网页提示隔离）。
-- 测试：`pnpm benchmark:discovery`、全部关联单测（含 4 套 Temporal replay 测试与 `governance-workflow-constants.spec.mjs`）、G9/G15/G16/G17、`execution-authority-policy`、`governance-verify`、`nest build`、`eslint`、`docs:verify` 与 `gitleaks` 全部通过。
+- 测试：`pnpm benchmark:discovery`、全部关联单测（含 4 套 Temporal replay 测试与 原检查脚本）、G9/G15/G16/G17、`execution-authority-policy`、`governance-verify`、`nest build`、`eslint`、`docs:verify` 与 `gitleaks` 全部通过。
 - 未做：不修改已签名锁定在 `platform-authority-policy-matrix-v2/v3.json` 中的 `PLATFORM_SANCTIONS_SOURCE_MAX = 2`（三源全量刷新由属主运营命令 `refresh-sanctions-lists.mts --source=all` 在 Batch 1.1 Host Ops 阶段执行，待 Phase 3 演进 v4 签名矩阵时再升级调度上限）；未部署。
 
 ## 2026-11-23 · Formal schema and CI integration for contact enrichment safety (#1076)
@@ -1280,28 +1280,28 @@
 
 - 起因：2026-11-12 审计 K-2 发现 `apps/api` 的 25 个 Postgres 套件里有 2 个只在本地手工运行（`contact-path-backfill`、`weekly-report`）：全量单测因缺数据库 URL 跳过它们，CI 也没有单独步骤；新增套件「忘了接 CI」不会让任何门变红。
 - 改动：
-  - 新增 G10 门 `scripts/governance-api-postgres-coverage.mjs`：每个 `apps/api/src/**/*.postgres.spec.ts` 必须在 `.github/workflows/ci.yml` 中被引用，或在 `docs/governance/ci-baselines/g10-api-postgres-suites.json` 登记 `reason` / `owner` / `expiresAt`；豁免过期或文件消失即失败；基线只许收紧。
+  - 新增 G10 门 原检查脚本：每个 `apps/api/src/**/*.postgres.spec.ts` 必须在 `.github/workflows/ci.yml` 中被引用，或在 `docs/governance/ci-baselines/g10-api-postgres-suites.json` 登记 `reason` / `owner` / `expiresAt`；豁免过期或文件消失即失败；基线只许收紧。
   - 把两个手工套件并入已迁移 schema 的 Postgres 步骤，使用 CI service 数据库的 owner / app_user URL；两者都用随机 workspace id 并清理 fixture。
-- 测试：`node scripts/governance-api-postgres-coverage.mjs verify`；两条套件在一次性 pgvector 容器上本地跑通；`gctl check` 与 CI 必需检查。
+- 测试：`node 历史记录 verify`；两条套件在一次性 pgvector 容器上本地跑通；`gctl check` 与 CI 必需检查。
 - 未做：未把 25 个套件统一改造成 manifest runner（K-3）；`weekly-report` 功能在 SaaS 侧已取消，引擎模块去留待 C-4 决定。
 
 ## 2026-11-12 · Renumber the API Postgres coverage gate to G15 and register it (#1024)
 
 - 起因：K-2 的 API Postgres 套件覆盖门在 #1023 中编号为 G10，但 `docs/backend/ci-gates.md` 已把 G10–G12 预留给前端预算门；同一编号两个含义，且新门没有按「每道门上线同一天更新登记簿」的规则登记。
 - 改动：
-  - 把脚本、CI 步骤、基线与 schema 版本从 G10 重命名为 G15：`scripts/governance-api-postgres-coverage.mjs`、`docs/governance/ci-baselines/g15-api-postgres-suites.json`、`docs/governance/ci-baselines/g15-api-postgres-suites/v1`。
+  - 把脚本、CI 步骤、基线与 schema 版本从 G10 重命名为 G15：原检查脚本、历史记录、`docs/governance/ci-baselines/g15-api-postgres-suites/v1`。
   - 在 `docs/backend/ci-gates.md` 登记 G15 的位置、阻断条件、基线与 owner，并注明它只锁定「套件必须在 CI 或被登记豁免」这一分类事实，不执行 `packages/db` 的 manual 组。
-- 测试：`node scripts/governance-api-postgres-coverage.mjs verify`；`pnpm docs:verify`；CI 必需检查。
+- 测试：`node 历史记录 verify`；`pnpm docs:verify`；CI 必需检查。
 - 未做：不改变 19 个 manual 套件的执行现状（仍属 G5 后续项）；不占用 G10–G12 的前端预算编号。
 
 ## 2026-11-12 · Add module-boundary, unsafe-raw-SQL and coverage ratchet gates (#1026)
 
 - 起因：2026-11-12 工程审计 A/C/L 发现 `apps/api` 存在一个覆盖 33 个模块的运行时依赖环且无 import 边界门；生产代码有 34 处 `$queryRawUnsafe`/`$executeRawUnsafe`，没有约束新增调用。
 - 改动：
-  - 新增 G16 `scripts/governance-module-boundaries.mjs`：按运行时相对 import 建模块对，基线 `g16-module-boundaries.json` 记录当前 286 对；新增对失败，消失的对只提示。
+  - 新增 G16 原检查脚本：按运行时相对 import 建模块对，基线 历史记录 记录当前 286 对；新增对失败，消失的对只提示。
   - 新增 G17 `scripts/governance-unsafe-raw-sql.mjs`：按文件记录当前 34 处 RawUnsafe 基线；超出基线的新调用必须带 `// unsafe-reason:`（同 行或前 3 行），基线文件消失未清条目也失败。
   - `build-test` 接入两道门；`docs/backend/ci-gates.md` 登记 G16/G17。
-  - G18 覆盖率棘轮：`apps/api/vitest.config.ts` 增加 v8 coverage 阈值（实测 lines 88.99 / statements 86.8 / functions 88.18 / branches 81.19，阈值取整为 88/86/87/80）；由 `governance.yml` 每周一 + 手动触发运行，排除 Temporal/eval 与静态扫描测试。
+  - G18 覆盖率棘轮：`apps/api/vitest.config.ts` 增加 v8 coverage 阈值（实测 lines 88.99 / statements 86.8 / functions 88.18 / branches 81.19，阈值取整为 88/86/87/80）；由 原检查脚本 每周一 + 手动触发运行，排除 Temporal/eval 与静态扫描测试。
 - 测试：两道门 `verify` 通过；覆盖率在本地以同口径实测并生成摘要；阈值门在 CI 中执行。
 - 未做：不重构现有 33 模块环；不重写现有 RawUnsafe 调用；覆盖率暂不进入每 PR 必过门（每周棘轮，避免重复跑全量测试）。
 
@@ -1313,7 +1313,7 @@
   - 把 `governed-subject-relation.repository.ts` 重命名为 `*.test-fixture.ts`（`tsconfig.build.json` 已排除该模式），三个 spec 的 URL 引用同步更新；测试语义与覆盖不变。
   - 删除 G9 基线的旧路径函数条目（改名后不再适用，棘轮只许收紧）。
   - `temporal/workflows.ts` 保留，本次不删。
-- 测试：`node --test scripts/governance-workflow-constants.spec.mjs`；全量零容器单测；`pnpm --filter @global/api build`。
+- 测试：`node --test 历史记录`；全量零容器单测；`pnpm --filter @global/api build`。
 - 未做：不删除 governed-subject relation 的测试；不重构 33 模块环；`workflows.ts` 作为路径入口保留。
 
 ## 2026-11-12 · Bump Go security dependencies in the native Temporal reader server (#1028)
@@ -1328,7 +1328,7 @@
 - 起因：2026-11-12 审计 P1-1 发现 `required-contexts.json` 声明「1 approval + 强制 CODEOWNERS」，但线上 `protect-main` 实际是 0 approval / 不强制 CODEOWNERS / admin bypass；声明与实际不一致。尝试把线上改成 1 review 会让单人自审流程必须 `--admin`（绕过全部检查），反而更差。
 - 改动：
   - `required-contexts.json` 的 `external_ruleset_requirements` 改为 `review_model: SELF_REVIEW_WITH_REQUIRED_CHECKS`、`required_approving_reviews: 0`、`require_code_owner_review: false`；对话解决、禁止强推/删除等保护不变。
-  - `governance-ci-contracts.mjs` 要求该模型必须精确为 0 review / 不强制 CODEOWNERS，其他保护缺一仍失败；新增负向测试：声明 1 review 的「非自审模型」被拒。
+  - 原检查脚本 要求该模型必须精确为 0 review / 不强制 CODEOWNERS，其他保护缺一仍失败；新增负向测试：声明 1 review 的「非自审模型」被拒。
 - 测试：`pnpm governance:verify`（含 502 个治理测试）；`docs:verify`；CI 必需检查。
 - 未做：不改线上 ruleset 的 admin bypass（DEC-AIDEV-004 的单人自审合并依赖它）；未来若增加第二审查人，应同时改模型与 ruleset。
 
@@ -1352,7 +1352,7 @@
 ## 2026-11-12 · Stop running governance verification twice per pull request (#1035)
 
 - 起因：2026-11-12 审计 P2-1：`docs:verify` 内含 `pnpm governance:verify`，而 CI 的 `build · typecheck · test` 与 `governance · traceability · release` 两个 job 各跑一次，每个 PR 重复执行约 3.5 分钟的治理测试与检查。
-- 改动：`docs:verify` 只保留文档相关步骤（模型候选基线、contracts build、candidate registry、`verify-docs`、judgment eval）；`governance:verify` 由独立的 governance required context 承担；`docs-verification.md` §1 同步新语义；本地 `gctl check` 改为依次运行两者（行为不变）。
+- 改动：`docs:verify` 只保留文档相关步骤（模型候选基线、contracts build、candidate registry、`verify-docs`、judgment eval）；`governance:verify` 由独立的 governance required context 承担；历史记录 §1 同步新语义；本地 `gctl check` 改为依次运行两者（行为不变）。
 - 测试：`pnpm docs:verify`、`pnpm governance:verify`、`gctl check --fast`；Copy 回执重签（HASH_ONLY）。
 - 未做：不改 workflow 文件本身（两个 job 的职责不变，只是去掉重复执行）；不拆 `build-test` 巨型 job（P2-2，单独工作流）。
 
@@ -1427,8 +1427,8 @@
 ## 2026-11-11 · Skip the contracts gate's build steps on docs-only pull requests (#1007)
 
 - 起因：纯文档 PR 的 `contracts · drift · lint · breaking` 仍执行完整 install、Prisma generate、contracts/API build 与 OpenAPI 导出（约 4–6 分钟），与 `build · typecheck · test` 已生效的 `run_code` 快通道不一致；#776 的 changelog 声称 contracts 已短路，但实现从未落地。
-- 改动：`contracts` job 接入 `renderer-visual-scope.outputs.run_code`——代码步骤默认运行（`!= 'false'`），仅分类器显式判定纯文档时跳过，并新增「契约面未变化」证明步；job 增加 `needs` 与 fail-closed 首步，scope 失败时显式失败而非 skipped；`required-contexts.json` 为其登记与 build job 相同的 approved `${{ !cancelled() }}` 条件；`governance-ci-topology.spec.mjs` 锁定这些约束。
-- 测试：`node --test scripts/governance-ci-topology.spec.mjs`；`node scripts/governance-verify.mjs verify`；`node scripts/verify-docs.mjs`。真实时长对比在本 PR 与后续纯文档 PR 的 checks 上观察。
+- 改动：`contracts` job 接入 `renderer-visual-scope.outputs.run_code`——代码步骤默认运行（`!= 'false'`），仅分类器显式判定纯文档时跳过，并新增「契约面未变化」证明步；job 增加 `needs` 与 fail-closed 首步，scope 失败时显式失败而非 skipped；`required-contexts.json` 为其登记与 build job 相同的 approved `${{ !cancelled() }}` 条件；原检查脚本 锁定这些约束。
+- 测试：`node --test 历史记录`；`node scripts/governance-verify.mjs verify`；`node 历史记录`。真实时长对比在本 PR 与后续纯文档 PR 的 checks 上观察。
 - 未做：不改 build-test 的既有快通道；不引入 affected 依赖图、远程缓存或 merge queue。
 
 ## 2026-11-11 · model_web_search 纳入 Raw 治理闸门 + 落地阶段观测——修复该源"有候选零入库" (#1008)
@@ -1477,7 +1477,7 @@
 ## 2026-11-11 · Remediate GHSA-474x-hrwr-fgx4 by raising fast-xml-parser to 5.12.0 and rebinding the production baseline (#1020)
 
 - 起因：main 的 Supply Chain Canary 报新生产 advisory `GHSA-474x-hrwr-fgx4`（fast-xml-parser ≤5.11.2，Quadratic CPU consumption scanning unterminated stop-node tags，severity low，修复版 5.12.0）。`apps/api` 直接依赖 `^5.11.2`，`@stoplight` 传递边也解析到 5.11.2。
-- 改动：`apps/api/package.json` 升至 `^5.12.0`，锁文件两条边均解析 5.12.0；同 PR 重签 Copy fixed-source 回执（HASH_ONLY，资格未变）；按 dependency-refresh §4 把漏洞基线重绑到锁文件提交 `6457ba67`（`source/bootstap.base_commit`、`source.lockfile_digest`、`captured_at`），更新 `supply-chain-gates.spec.mjs` 的钉住值（`REPOSITORY_BASELINE_NOW`、`expectedBootstrapBase`、锁摘要）；安全下限 `fast-xml-parser` 5.11.0 → 5.12.0 并把 `5.11.2` 登记进 `VULNERABLE_PREDECESSORS`；冻结回执 `docs/evidence/security/20261111-fast-xml-parser-baseline-rebind.json`（旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH` → 新绑定 `FRESH`，0 advisories）。
+- 改动：`apps/api/package.json` 升至 `^5.12.0`，锁文件两条边均解析 5.12.0；同 PR 重签 Copy fixed-source 回执（HASH_ONLY，资格未变）；按 dependency-refresh §4 把漏洞基线重绑到锁文件提交 `6457ba67`（`source/bootstap.base_commit`、`source.lockfile_digest`、`captured_at`），更新 `supply-chain-gates.spec.mjs` 的钉住值（`REPOSITORY_BASELINE_NOW`、`expectedBootstrapBase`、锁摘要）；安全下限 `fast-xml-parser` 5.11.0 → 5.12.0 并把 `5.11.2` 登记进 `VULNERABLE_PREDECESSORS`；冻结回执 历史记录（旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH` → 新绑定 `FRESH`，0 advisories）。
 - 测试：官方 registry 生产审计 0 advisory；`baseline-freshness` 新绑定 `FRESH`；源策略 `DEPENDENCY_SOURCES_TRUSTED`；`governance:verify`、API build/单测与 `gctl check` 全绿；`valid_until`（2027-01-15）不变。
 - 未做：未做批量依赖刷新；未改其他包版本。
 
@@ -1499,10 +1499,10 @@
 - 起因：获客需要一个受治理的「模型自己规划检索、按证据产出候选」通路（用户 2026-11-09/10 决策：路线 A=模型工具环+栈内搜索，不采用模型厂商原生 grounding）。本批只做工具环与任务契约本体，执行器（SearXNG/DeepSeek）与 provider 接线在后续 PR。
 - 改动：
   - `apps/api/src/discovery/model-web-search/model-web-search.ts`：工具环——模型经 `web_search` 调用执行器（依赖注入），轮数与调用数上限、工具输入二次校验、最终答案严格 JSON（域名字法、https 证据必填、去重、countryCode 白名单），fail-closed 错误码（NOT_JSON/ANSWER_INVALID/EVIDENCE_MISSING/UNKNOWN_TOOL/ROUND_BUDGET/TOOL_BUDGET/MAX_TOKENS/TOOL_INPUT_INVALID）。
-  - 新 AI Task `discovery.web_search_candidates`（flash 档、allowedTools=searxng.search）与六处登记面：`ai-tasks/task-registry.ts`、`durable-results/model-result-projections.ts`（MODEL_RESULT_TASK_IDS、schema `discovery-web-search-candidates/v1`、投影定义与注册）、`durable-results/durable-result-strategy.ts`（typedProjectionSchemaValues）、`durable-results/model-result-projection-bounds.spec.ts`（EXPECTED_BOUNDS）、`docs/governance/durable-result-strategies.json`（modelTasks 条目）、`scripts/execution-authority-policy.mjs` 与 spec（任务 14→15，含计数断言）。
+  - 新 AI Task `discovery.web_search_candidates`（flash 档、allowedTools=searxng.search）与六处登记面：`ai-tasks/task-registry.ts`、`durable-results/model-result-projections.ts`（MODEL_RESULT_TASK_IDS、schema `discovery-web-search-candidates/v1`、投影定义与注册）、`durable-results/durable-result-strategy.ts`（typedProjectionSchemaValues）、`durable-results/model-result-projection-bounds.spec.ts`（EXPECTED_BOUNDS）、`docs/governance/durable-result-strategies.json`（modelTasks 条目）、原检查脚本 与 spec（任务 14→15，含计数断言）。
   - G9 基线微调（经本 PR 评审）：`apps/api/src/ai-tasks/task-registry.ts` 931→974、`apps/api/src/durable-results/model-result-projections.ts` 1744→1784，均因新增任务/投影，理由见基线 reason 字段。
   - 门户介绍（`apps/api/src/docs/portal-intro.ts`）：分域表补齐 JudgmentReview/Metrics/Outreach/Channels/Seller Documents/Packs-Skills-Agents/Campaign；主链路补 enrich-contacts、contact-eligibility、判定复核（claim/resolve、judgments 查询与统计）与四个 metrics 端点；重导出 `packages/contracts/openapi/openapi.json`（137 路径不变，仅 info.description 变化）。
-- 测试：`model-web-search.spec.ts` 4 例（工具环、围栏 JSON、非法域/缺证据/越权工具/预算/截断）；`model-result-projection-bounds.spec.ts` 81 项；`node --test scripts/execution-authority-policy.spec.mjs` 17/17；`node scripts/check-file-budgets.mjs` OK（warn 4）。
+- 测试：`model-web-search.spec.ts` 4 例（工具环、围栏 JSON、非法域/缺证据/越权工具/预算/截断）；`model-result-projection-bounds.spec.ts` 81 项；`node --test 历史记录` 17/17；`node 历史记录` OK（warn 4）。
 - 未做：执行器接线（SearXNG 免费执行器、DeepSeek `deepseek.search/fetch` 工具）与 `model_web_search` discovery provider 注册、run 预算帽、20–30 条 golden ICP 评估集——均在后续 PR。
 
 ## 2026-11-10 · Add DeepSeek search and fetch tools to the governed tool broker (#976)
@@ -1528,7 +1528,7 @@
   - `provider-pool.ts`：`withSmtpProbeFallback` —— 外部验证器**门后可用数 < 2** 时自动追加兜底票到瀑布末席；>=2 家可用时不追加（SMTP 不得占仲裁席）。开关 `EMAIL_VERIFY_SMTP_PROBE_ENABLED`（**缺省关**，见上；具备 25 出口的部署可显式开启）+ `data_provider.smtp_self` kill switch + broker 装配三道检查。
   - 三处瀑布消费方接线：再验证 sweep（CLI 自建 broker——APP_DATABASE_URL 缺省时优雅跳过；Schedule activity 由 worker 注入 broker）、run 内富集 activity（`deps.broker`）、HTTP 富集端点（`TOOL_BROKER` DI token，discovery.module 单实例与 provider registry 共用）。
   - `EmailVerificationProviderResult.method`：每步声明验证方式；sweep / 富集写事件账与 `contact_point.verification_method` 时按步取值（第三方 API 缺省 `third_party_api`）。
-- 治理：新增 `smtp.rcpt_probe` 物理调用点，`scripts/execution-authority-policy.mjs` 的 `EXPECTED_TOOL_CALLSITES` +1（44→45，spec 同步）。
+- 治理：新增 `smtp.rcpt_probe` 物理调用点，原检查脚本 的 `EXPECTED_TOOL_CALLSITES` +1（44→45，spec 同步）。
 - 测试：适配器 19 条（假 broker + 假 MX：deliverable/undeliverable/catch-all/未证伪/反枚举/不可达/MAIL FROM 拒/超时/ToolPolicyDenied/egressBlocked/无 MX/Null MX/NXDOMAIN/瞬时 DNS 失败/缺 workspace/合规预检/预算账降级/幂等随机地址，零真实出网）+ 瀑布集成 5 条（两票一致→VALID、冲突→UNKNOWN、仅兜底一票→UNKNOWN、兜底票超时→provider_error、accept_all 优先压 CATCH_ALL_RISKY）；池兜底语义 7 条（默认关/显式开关/kill switch/broker/票数）与 activity 路径（含默认关时仍 skipped(provider_unconfigured) 的用例）；sweep 事件账/点 verification_method 记 smtp_rcpt。
 - 未做：Truelist catch-all 解析分支（仍待编排改造）；第二票在现网仍缺（等第三方 key 或 25 出口探测节点）；兜底票经 broker 预算账——workspace 无预算账户/BudgetStore 不可用/超限时降级为无裁决的 error 票（不崩溃批量、不绕闸门），其余执行控制错误（平台出口围栏、域名 ACK、账本重放）仍原样上抛。
 
@@ -1541,7 +1541,7 @@
   - 新增 `scripts/backfill-company-normalization.mts`（默认 dry-run，`--apply` 落库，幂等，版本/原值条件更新；owner 跨租户连接为预期）。
   - 新增 `discovery/contact-completion.ts` + `scripts/complete-contact-channels.mts`：复用 A1/A4 Impressum 装配器与 BI-14 首页链接解析，抓取（robots 先检）→ phone/form_url 写 company_contact_channel、LinkedIn 公司页写 company_contact_point（只补不删）；邮箱不进本管线。
   - `attributes.industry_normalization` / `attributes.evidence_bundle` 加入 canonical 属性白名单（后者供后续 shadow 证据包使用）。
-- 测试：单测覆盖归一函数（变体/未知值不猜/幂等）、industry 推断（词表/CPV/FDA 端口）、联系点装配（电话/LinkedIn/表单/无邮箱）与 sanitizer 白名单；dev 库真跑计数见 `docs/evidence/2026-11-10-multi-source-evidence-graph-slice.md`。
+- 测试：单测覆盖归一函数（变体/未知值不猜/幂等）、industry 推断（词表/CPV/FDA 端口）、联系点装配（电话/LinkedIn/表单/无邮箱）与 sanitizer 白名单；dev 库真跑计数见 历史记录。
 - 未做：不从域名 TLD 猜国家；未接 pipeline 热路径（CLI 回填）；LinkedIn 补全只写公司页 URL，不解析个人主页。
 
 ## 2026-11-10 · Enforced cross-source evidence gate and tiered evidence bundle in the judgment chain (#978)
@@ -1553,7 +1553,7 @@
   - 新增 `discovery/judgment/corroboration.ts`：FIT/NOT_FIT 需 ≥2 个独立分层，否则 fail-closed 降级 UNKNOWN（Lead=weak/待复核，绝不自动推荐或自动拒绝）；v2 判定链与 v1 路径同口径；降级与评估记入 `judgment_record.sampling.corroboration`。`JUDGE_CORROBORATION_MODE` 默认 `enforce`（非法值 fail-closed 到 enforce），`shadow`/`off` 为回滚开关。
   - 新增 `scripts/build-evidence-bundle.mts`（DE 样本构建 + 对最近判定的同口径离线佐证样例）。
   - 新增 `docs/eval/golden-icp/`（26 条 ICP 查询 YAML，3 条已标注；口径/标注模板见 README）与 `scripts/evaluate-golden-icp.mts`、`src/discovery/golden-icp.ts`（受限 YAML 解析、确定性排序、precision@K/recall）。
-- 测试：单测覆盖证据包装配与属性 sanitizer 回环、佐证评估/降级矩阵（enforce/shadow/off、单层/无包）、判定链降级与证据包写回、golden ICP 解析与 precision@K；dev 库真跑样例见 `docs/evidence/2026-11-10-multi-source-evidence-graph-slice.md`。
+- 测试：单测覆盖证据包装配与属性 sanitizer 回环、佐证评估/降级矩阵（enforce/shadow/off、单层/无包）、判定链降级与证据包写回、golden ICP 解析与 precision@K；dev 库真跑样例见 历史记录。
 - 未做：golden 集 26 条查询中 23 条待标注；companies_house/inpi_rne/google_patents/samgov 暂无 canonical 属性命名空间，暂不计入 T1（留了抽取位）。
 
 ## 2026-11-10 · 注册即建档第 1 步——理解预览与 onboarding facts 端点（ONBOARDING-PREVIEW-1） (#979)
@@ -1566,7 +1566,7 @@
   - **PATCH /companies/:id** 接受 `industryCode`；改成自由文本行业时清空旧受控码，保持两列同源。
   - **审查修复**：接受重试即清 `understandingFailedAt/LastError`（预览从 failed 回 queued，并恢复 10 分钟重复启动守卫）；onboarding-facts 拒绝「DRAFT + 官网 + 无失败标记」（已排队）的写入并拒绝 JSON null；市场国家只认词边界（Romania 不再命中 Oman/Niger/Mali），产品/市场/页数只收与当前官网同站的溯源；市场候选补 `labelEn/labels`。
   - 两个新操作的 `operation-descriptions` 与 OpenAPI 契约重导出。
-  - **随并 main 的治理修复**：#977（SMTP 第二票）与 #976（deepseek 工具）各自把物理工具调用点从 44 改到 45，文本不冲突但合并后实际 46，main 的 Governance 因此红；按 `scripts/execution-authority-policy.mjs` 的真值把 spec 的两处数字断言改为 46。
+  - **随并 main 的治理修复**：#977（SMTP 第二票）与 #976（deepseek 工具）各自把物理工具调用点从 44 改到 45，文本不冲突但合并后实际 46，main 的 Governance 因此红；按 原检查脚本 的真值把 spec 的两处数字断言改为 46。
 - 设计约束：不新增 AI Task、不新增工具调用点、不新增预算 purpose/quote operation——预览复用 `POST /companies`（既有 understanding.run 预算），完成路径零模型调用。因此未改 `scripts/execution-authority-policy.*`、`builtin-tools.ts` 与 quote envelope。
 - 测试：`src/company` 47 例（新增市场词边界、同站过滤、排队态守卫、JSON null 等 5 例）、operation-descriptions/authz-openapi/controller-authz 合计 75 例全绿；`nest build`、spectral、G9 体量门、`governance:verify`、`execution-authority-policy.spec`（合并最新 main 后 17 例）全绿；OpenAPI 重导出 139 paths（+2）；Copy 固定源回执重签（合并最新 main 后 UNCHANGED）。
 - 未做：SaaS 侧 onboarding 反向流程（gain-saas 仓单独 PR）；逐页抓取失败/预计时间的 run 事件投影（第 2 步）；NAF→NACE 全表映射（T3-05）与词表扩容仍按原路线。
@@ -1578,7 +1578,7 @@
   - 迁移 `20261110020000_company_signal`：新表 `company_signal`（`workspace_id` 必填、`company_id` 可空 FK `canonical_company` ON DELETE SET NULL、`provider_key`、`signal_kind`（rss_item|page_change）、`source_url`、`title`、`excerpt`、`observed_at` timestamptz、`fingerprint` char(64)、`ingest_key`；唯一 `(workspace_id, ingest_key)`；索引 `(workspace_id, company_id, observed_at DESC)`）；ENABLE+FORCE RLS + `current_workspace_id()` 租户策略；app_user 授予 SELECT/INSERT/UPDATE，并同步 `docs/governance/app-user-table-privileges.json`。Prisma model `CompanySignal` 同步。
   - `apps/api/src/signals/company-signals.ts`（纯逻辑，无网络 I/O）：RSS2/Atom 解析（fast-xml-parser；CDATA 与缺失字段宽容、缺 title/link 计 dropped、非 RSS/Atom 响应标 `recognized=false` 不静默吞）、changedetection watches 映射（`last_changed > 0` 才算信号，越界时间戳显式跳过）、指纹 `sha256(provider|source_url|title|observed_at 秒)`、域名归因（精确 > 子域 > 同注册域；多租户托管后缀如 wordpress.com/github.io 禁用同注册域近似；未匹配 `company_id = null` 仍落库）、`createMany(skipDuplicates)` 幂等写入；返回 `{inserted, skipped, matched}`。
   - CLI `apps/api/scripts/signals/ingest-signals.mts`（出网只在这里）：`--workspace` 必填、`--rss <route|url>` 可重复（缺省读 `SIGNAL_RSS_ROUTES`，逗号分隔）、`--include-watch-changes`；拉取复用仓库治理出口 `requestPublicHttp`（net-guard：global-unicast、每跳重定向重新解析并**固定连接 IP** 防 DNS rebinding、流式 5 MB 上限、20s 墙钟超时、跨域剥离凭据；本机 RSSHub/changedetection 回环 origin 按配置放行，changedetection 请求禁跟随重定向避免 x-api-key 外泄）；网络完成后先校验 workspace 存在（打错 UUID 不产生孤儿行），再逐源用 `PrismaService.withWorkspace`（app_user + `set_config`）开短事务落库，归因查询失败与写入失败都会回滚该源；源级失败退出码 1、参数错误退出码 2。
-- 测试：新增 `company-signals.spec.ts`（解析/指纹/归因/落库口径，含多租户托管后缀与 IDN 用例）与 `ingest-signals.spec.mts`（argv 解析、治理出口拒绝可见、非 RSS/JSON 错误、本机 resolver 固定回环、逐源失败隔离、collect→persist 幂等），共 33 例，fetch/DNS 注入不触网；新增 `packages/db/test/company-signal.rls.spec.mjs`（service 组真库，app_user：上下文内写入/跨租户不可见/WITH CHECK 拒写/无 DELETE，4/4）。`pnpm --filter @global/api test` 全量 13198 例（12954 通过、244 跳过、0 失败；重构前一轮曾有 4 个负载超时文件，单跑 50/50 通过，非本次改动）；`pnpm --filter @global/api build` 绿；`node scripts/check-file-budgets.mjs` OK（parseRssFeed 复杂度 21 为 warn）。迁移在本机一次性库过 Prisma 漂移门 / G5 RLS 目录门（175 张表、121 张 workspace RLS）/ app_user 权限清单门（27 例）。真实数据演示（dev 库，app_user + set_config 事务）：Nees Pumpen 官网 RSS 10 条全归因、RSSHub 路由 12 条未归因（github.com），插入 22、归因 10；重跑插入 0、跳过 22（幂等）。页面变更入库路径以临时演示 watch 实测过 1 条（`last_changed>0` 后入库；演示后 watch 与行已清理；三个真实 watch 当前从未变更，故不产生信号）。
+- 测试：新增 `company-signals.spec.ts`（解析/指纹/归因/落库口径，含多租户托管后缀与 IDN 用例）与 `ingest-signals.spec.mts`（argv 解析、治理出口拒绝可见、非 RSS/JSON 错误、本机 resolver 固定回环、逐源失败隔离、collect→persist 幂等），共 33 例，fetch/DNS 注入不触网；新增 `packages/db/test/company-signal.rls.spec.mjs`（service 组真库，app_user：上下文内写入/跨租户不可见/WITH CHECK 拒写/无 DELETE，4/4）。`pnpm --filter @global/api test` 全量 13198 例（12954 通过、244 跳过、0 失败；重构前一轮曾有 4 个负载超时文件，单跑 50/50 通过，非本次改动）；`pnpm --filter @global/api build` 绿；`node 历史记录` OK（parseRssFeed 复杂度 21 为 warn）。迁移在本机一次性库过 Prisma 漂移门 / G5 RLS 目录门（175 张表、121 张 workspace RLS）/ app_user 权限清单门（27 例）。真实数据演示（dev 库，app_user + set_config 事务）：Nees Pumpen 官网 RSS 10 条全归因、RSSHub 路由 12 条未归因（github.com），插入 22、归因 10；重跑插入 0、跳过 22（幂等）。页面变更入库路径以临时演示 watch 实测过 1 条（`last_changed>0` 后入库；演示后 watch 与行已清理；三个真实 watch 当前从未变更，故不产生信号）。
 - 未做：changedetection `/diff/{uuid}` 正文未落 `excerpt`（列表元数据已足够触发，正文拉取留待后续）；调度接线（Schedule / run 内 activity）未做，本批只有 CLI 手动执行；未归因信号的规则回填与人工归因界面未做；ToolBroker/source_policy 化未做——出网暂留运营 CLI（经 net-guard，类比制裁名单运营刷新路径），RUNBOOK §16 的「引擎侧 provider/tool」是后续工程，是否登记 §6 例外待产品负责人拍板。
 
 ## 2026-11-10 · model_web_search discovery provider 接线（获客通路 A 闭环） (#985)
@@ -1644,7 +1644,7 @@
   - 去帽模式下计划提示的配额话术改为余额准入语义；每源查询预算默认换算回 66 条（= 全部计划查询数），不再先于余额裁剪查询副本；executionLimits 增加 `discoveryUncapped: 1` 审计标记（off 时字段缺席）。
   - 限流与出口治理（ToolBroker source_policy、rate limit）不随开关变化。
 - 测试：新增/扩展 execution-envelope、run-pool-cap、plan-query-sources、quick-scan、model-web-search、contact-discovery-budget、workspace-technical-budget-envelope 各 spec 的 off/on 双态断言（off 断言与既有精确数字一致；on 报价数字按真实运行填写）。
-- 未做：存量计划 `2026-11-05-cheap-first-provider-routing.md` 中的产品帽口径未回改（由 vNext 计划 §5 裁决取代）；开关默认 off，部署后由验收会话确认余额闸链路再开启；gain-saas 侧余额钳制（min 的余额一半）不在本仓库。
+- 未做：存量计划 历史记录 中的产品帽口径未回改（由 vNext 计划 §5 裁决取代）；开关默认 off，部署后由验收会话确认余额闸链路再开启；gain-saas 侧余额钳制（min 的余额一半）不在本仓库。
 
 ## 2026-11-10 · Acquisition vNext W3 evaluation sets, precision@k, Chapman coverage and source-yield accounting (#993)
 
@@ -1755,7 +1755,7 @@
   - 新增 `scripts/metrics/risky-inventory.mjs`：只读 RISKY 盘点脚本（status×catch_all×verification_method×source_type×email_type 交叉表、公司/域名级汇总、SMTP 探测聚合，不读取 `contact_point.value`）。
   - 新增 `scripts/metrics/capture-recapture.mjs` + `scripts/metrics/lib/psql.mjs`：两 frame 确定性键匹配（domain/registry_id/归一 name+country）+ Chapman 估计量与诊断门（m11<5 不出 N̂），为 ch01 PR-13 留接口。
   - 新增 `scripts/metrics/capture-recapture.test.mjs` 与 `scripts/metrics/lib/psql.test.mjs`（node:test，26 例）并从 `scripts/governance-contracts.spec.mjs` 导入，使 `docs:verify` 的可达性检查成立。
-  - 新增两份时点证据：`docs/evidence/2026-11-09-funnel-baseline.md`（全库 2,423 公司/403 match/73 有邮箱 18.1%/4 电话/0 VALID；主租户 787/128/9/0）与 `docs/evidence/2026-11-09-risky-inventory.md`（274 邮箱=270 RISKY（246 从未验证+24 pattern_guess）+3 UNVERIFIED+1 INVALID；250 条无 source_type；135 次 SMTP 探测均为域名级）。
+  - 新增两份时点证据：`docs/evidence/2026-11-09-funnel-baseline.md`（全库 2,423 公司/403 match/73 有邮箱 18.1%/4 电话/0 VALID；主租户 787/128/9/0）与 历史记录（274 邮箱=270 RISKY（246 从未验证+24 pattern_guess）+3 UNVERIFIED+1 INVALID；250 条无 source_type；135 次 SMTP 探测均为域名级）。
 - 测试：`node --test 'scripts/metrics/**/*.test.mjs'` 26/26 通过（等价于 `cd scripts/metrics && node --test`；本机 Node v22.23.1 的测试运行器不接受目录参数）；两个数据库脚本已在 `global_dev` 只读实跑，写语句实测被只读事务拒绝；`pnpm docs:verify` 的 verify-docs 子项本地已通过（0 errors）。
 - 未做：不部署、不发车；不改任何主链代码与数据库 schema；金标集（E3）、frame 抽样召回、竞品对照（E5）与三源 log-linear CR 不在本波。
 
@@ -1783,7 +1783,7 @@
   - 扩展 `scripts/metrics/capture-recapture.mjs`：`--frame` 重复传参；三源键簇捕获矩阵、8 个分层 log-linear 模型（G²+AIC 选型，饱和模型 df=0 单列）、参数化 bootstrap 95% CI（固定 seed）、两两交集/模型跨度诊断门；修复 IPF 缺失格边际处理（只在可观测格上匹配边际，缺失格按乘性结构外推）；测试含已知 N 的回收（20,000 → CI 覆盖真值）。
   - `funnel-baseline.mjs` 的 VRIC 输出增加 PLUS 通道拆分（email_only/phone_only/both）。
   - 新增 `scripts/metrics/lib/prng.mjs`（播种 PRNG/Poisson/分位数）与 `scripts/metrics/lib/psql.test.mjs` 等单测；`scripts/governance-contracts.spec.mjs` 导入全部 metrics 测试进入 CI 可达链。
-- 测试：`node --test 'scripts/metrics/**/*.test.mjs'` 全绿（新增 golden-sampling/frame-registry/reply-rate/多源 CR 用例）；`node scripts/verify-docs.mjs` PASS（0 errors）；`node --test scripts/governance-contracts.spec.mjs` 393+ 全绿（本地，含可达性检查）；未跑全量 build（无 TS/依赖变更，CI 承担）。
+- 测试：`node --test 'scripts/metrics/**/*.test.mjs'` 全绿（新增 golden-sampling/frame-registry/reply-rate/多源 CR 用例）；`node 历史记录` PASS（0 errors）；`node --test scripts/governance-contracts.spec.mjs` 393+ 全绿（本地，含可达性检查）；未跑全量 build（无 TS/依赖变更，CI 承担）。
 - 未做：不采购付费 frame/竞品数据；不做真实金标标注（PR-08 属产品负责人）；frame 适配器与 `frame_registry` 表（PR-11/12）、CR 的 Splink/LCMCR（PR-13 余量）、度量台与看板不在本波。
 
 ## 2026-11-09 · Machine-read the metric dictionary and enforce it in CI (metrics:lint), plus the PR metric-impact block (#904)
@@ -1796,7 +1796,7 @@
   - 新增 `docs/metrics/README.md` 门户（PR-16）；`.github/pull_request_template.md` 增加「指标影响」栏（指标 ID/口径是否升版本/是否重跑金标）。
   - 指标字典升 v1.2：§7-5 改为机器化已落地（JSON 而非 YAML 的理由：仓库无可直接引用的 YAML 依赖，引入会动锁文件与 Copy 绑定）；§8 增 v1.2 条目。
   - `scripts/governance-contracts.spec.mjs` 导入 `metrics-lint.test.mjs`，使字典 lint（44 指标、0 问题）与 frame registry 校验（19 法域、0 问题）随 `docs:verify` 在 CI 强制执行。
-- 测试：`node --test 'scripts/metrics/**/*.test.mjs'` 全绿（新增 lint 9 例：checked-in 字典全过、未知字段、来源未登记、ACTIVE 用 planned 源、版本缺口、跨文件重复、故意改坏判红）；`node scripts/metrics/metrics-lint.mjs` 0 问题；`node scripts/verify-docs.mjs` PASS；`node --test scripts/governance-contracts.spec.mjs` 全绿（含 spec 可达性）。
+- 测试：`node --test 'scripts/metrics/**/*.test.mjs'` 全绿（新增 lint 9 例：checked-in 字典全过、未知字段、来源未登记、ACTIVE 用 planned 源、版本缺口、跨文件重复、故意改坏判红）；`node scripts/metrics/metrics-lint.mjs` 0 问题；`node 历史记录` PASS；`node --test scripts/governance-contracts.spec.mjs` 全绿（含 spec 可达性）。
 - 未做：未做 `EXPLAIN` 级公式校验（需数据库，CI 不连库）；未动 frame 适配器/DB 迁移（P2 会话在改引擎 registry/snapshot）；未采购任何数据；未做真实金标标注。
 
 ## 2026-11-09 · Channel pool wave 1 — channel-manifest/v1, secret refs, HTTP connector runtime, probe and health thresholds (#905)
@@ -1889,7 +1889,7 @@
   - 新增 `evals/golden-discovery/rubric-v1.md`（字段级标注手册：证据优先、保守 unknown、κ≥0.6 门槛、双标与裁决流程、PII 规则）与 `schema/golden-item.schema.json`、`golden-label.schema.json`、`golden-run.schema.json`（PR-08 机器侧；标注本体仍待产品负责人安排）。
   - 新增 `scripts/metrics/metrics-snapshot.mjs`（下一组指标实现）：只读计算 T0-001/T0-002（按 workspace）、T1-008（按 provider）、T1-009（按 disposition）、T2-001/T2-005/T2-007/T2-008（按国家，T2-008 用 Poisson bootstrap），输出 `metric-observation/v1` 行（metricId/version/stratum/window/counts/value/Wilson 或 bootstrap CI/computationHash），供 PR-03 直接落表；无裁决分母的 T2-002/003/004/009 显式 SKIPPED 而不是把 0 当测得率。
   - `docs/metrics/metric-dictionary.md` 升 v1.3（§6 增补概率匹配/Chao/敏感性、§8 changelog）；`scripts/metrics/README.md` 增补新脚本；`scripts/governance-contracts.spec.mjs` 导入 `metrics-snapshot.test.mjs`（字典版本与运行器一致性、来源约束、SKIPPED 结构）。
-- 测试：`node --test 'scripts/metrics/**/*.test.mjs'` 全绿（CR 33 例含概率匹配阈值/复核队列/Chao/留一法；snapshot 4 例结构测试）；`scripts/metrics/metrics-snapshot.mjs` 在 `global_dev` 只读实跑（T1-008 55.0%、T1-009 65.7% SCHEMA_INVALID、T2-001 18.1%、T2-008 0.93/账户）；`node scripts/verify-docs.mjs` PASS；governance 全绿（含可达性）。
+- 测试：`node --test 'scripts/metrics/**/*.test.mjs'` 全绿（CR 33 例含概率匹配阈值/复核队列/Chao/留一法；snapshot 4 例结构测试）；`scripts/metrics/metrics-snapshot.mjs` 在 `global_dev` 只读实跑（T1-008 55.0%、T1-009 65.7% SCHEMA_INVALID、T2-001 18.1%、T2-008 0.93/账户）；`node 历史记录` PASS；governance 全绿（含可达性）。
 - 未做：固定权重非 EM（Splink 训练/latent class 属后续）；k>3 与 LCMCR 未实现；真实金标标注（PR-08 人工部分）未做；未动 frame 适配器/DB 迁移；未采购数据。
 
 ## 2026-11-09 · Two-phase channel run accounting preserves fetched pages on failure and adds PARTIAL status (#914)
@@ -1922,7 +1922,7 @@
   - 新增 `docs/metrics/reporting.md`（节奏、命令、模板、写作纪律、与 PR-03/04/06 的接线关系）与真实快照生成的样例 `docs/metrics/report-samples/2026-11-09-weekly-sample.md`（VRIC=0、email 覆盖 18.1%、phone 1.0%、contacts/account 0.93；VALID 率与 catch-all 按设计显示不可测）。
   - `scripts/governance-contracts.spec.mjs` 导入 `report.test.mjs`（7 例：ISO 周标签、ALL 行选择、模板渲染、小样本标记、月报独有章节、缺失即缺失、确定性输出），使模板随 `docs:verify` 进 CI。
   - `docs/metrics/README.md` 门户与 `scripts/metrics/README.md` 增补入口。
-- 测试：`node --test 'scripts/metrics/**/*.test.mjs'` 全绿（新增 report 7 例）；真实快照+渲染端到端实跑；`node scripts/verify-docs.mjs` PASS；governance 全绿。
+- 测试：`node --test 'scripts/metrics/**/*.test.mjs'` 全绿（新增 report 7 例）；真实快照+渲染端到端实跑；`node 历史记录` PASS；governance 全绿。
 - 未做：未改引擎 `report/weekly-report.service.ts`（依赖度量 API PR-03/04，且 CSV 外部形态保持不变的要求待接线时验证）；未做连续两周与一期月报的运营节奏（快照可用了，节奏由产品负责人启动）；未接 PSI/金标/成本。
 
 ## 2026-11-09 · P3 J04 — judgment quality tables v1 (migration + Prisma datamodel + RLS) (#917)
@@ -2128,7 +2128,7 @@
 
 ## 2026-11-09 · Add the frozen-frame export for recall audits; record the T3-19 vs PR-06 scorecard overlap assessment (#936)
 
-- 起因：P2 看板先做 T3-19 对比评估——P0 的 PR-06 源记分卡（`scripts/metrics/source-scorecard.mjs`，raw_source_record 数据面、日粒度、8 指标中 5 项已实现）与本卡的 registry 记分卡在**能力形态上重叠 ≈60–70%（>50% 阈值）、可复用代码≈0、registry 侧当前可计算的差异化指标为 0**（域名解析/金标精度/多帧边际增益均未落地）。按规则转 T3-20 Tier A 审计导出骨架；评估记录见 `docs/superpowers/plans/2026-11-09-t3-19-scorecard-overlap-assessment.md`（T3-19 后续建议：扩展 ch01 记分卡家族而非另立并行子系统）。
+- 起因：P2 看板先做 T3-19 对比评估——P0 的 PR-06 源记分卡（`scripts/metrics/source-scorecard.mjs`，raw_source_record 数据面、日粒度、8 指标中 5 项已实现）与本卡的 registry 记分卡在**能力形态上重叠 ≈60–70%（>50% 阈值）、可复用代码≈0、registry 侧当前可计算的差异化指标为 0**（域名解析/金标精度/多帧边际增益均未落地）。按规则转 T3-20 Tier A 审计导出骨架；评估记录见 历史记录（T3-19 后续建议：扩展 ch01 记分卡家族而非另立并行子系统）。
 - 改动：
   - `apps/api/src/registry/recall-frame-export.ts`：`buildRecallFrameExport`——把某 frame 快照的冻结实体集（`last_snapshot_id = snapshot.id` 且未退出）规范排序 + 行级校验 + 逐行 JSON 的 sha256，产出 `recall-frame-export/v1`（manifest：frameKey/snapshotId/sha256/rowCount/exportedAt）。输入乱序不影响哈希；重复业务键/空必填字段 fail-closed。
   - `scripts/frames/recall-frame-export.mts`：只读导出 CLI（默认取最近 PARSED 快照，可指定 snapshot；DATABASE_URL 缺省读 packages/db/.env），产物直接作为 `recall-audit.mjs --frame` 输入；报告记录 snapshotId+sha256+seed 即可完整复算。
@@ -2325,7 +2325,7 @@
 - 改动：
   - `apps/api/src/discovery/judgment/calibration.ts`（纯函数）：混淆矩阵（UNKNOWN 计未自动通过）、Wilson 区间、κ、确定性 bootstrap（mulberry32 固定种子）、Rogan–Gladen（TPR+TNR≤1 或概率越界 → null，作为「校准集与生产分布不一致」的信号）、`evaluateCalibration` 汇总。
   - `apps/api/scripts/judgment/judge-calibration.mts`：报告 CLI（`--fixture` 合成样例 / `--input` 真实标签对 / `--out` Markdown），输出混淆矩阵 + 全指标 CI + κ bootstrap CI + Rogan–Gladen；同输入同报告。
-  - `docs/evidence/2026-11-09-judge-calibration-fixture.md`：合成 fixture 的可复算样例（显著标注 SYNTHETIC，不作真实结论）。
+  - 历史记录：合成 fixture 的可复算样例（显著标注 SYNTHETIC，不作真实结论）。
 - 测试：`calibration.spec.ts` 7 例——含设计 §4.3.6.3 两个演算例子（0.375/0.844 与 0.286/0.643 逐位对上）、Wilson 73/100、κ 经典 0.4、bootstrap 同种子复算。
 - 未做：真实标注集上的校准结论（J13 标注与双标 kappa 达标后运行同一 CLI）；`eval_receipt.metrics` 落库与发布门读取（J19/J20）。
 
@@ -2345,7 +2345,7 @@
 - 改动：
   - `apps/api/src/discovery/judgment/eval-receipt.ts`：eval-receipt/v1 结构与 fail-closed 校验（五身份字段、指标 [0,1]+n+CI、cases 一致、gate.passed 布尔）；`buildEvalReceipt` 内置保守门限（κ≥0.6、TPR/TNR≥0.75、零失败用例），可覆盖。
   - `apps/api/scripts/judgment/run-judgment-model-evals.mts`：dry 跑批——不调用模型，跑完金标清单的确定性链路（schema→证据→聚合），用 J14 的校准数学算 κ/TPR/TNR（bootstrap 固定种子）并产出回执；`GAINOS_JUDGE_EVAL_LIVE=1` 显式拒绝（真实模型跑批需预算授权，属用户决策项）。
-  - `docs/evidence/2026-11-09-judge-eval-receipt-dry.json`：dry 回执样例（gate.passed=true，model_resolved=dry-fixture-no-model-call）。
+  - 历史记录：dry 回执样例（gate.passed=true，model_resolved=dry-fixture-no-model-call）。
 - 测试：`eval-receipt.spec.ts` 4 例（门限/阻断/覆盖/校验矩阵）；与 J14 校准单测合计 11/11。
 - 未做：真实模型跑批与 `eval_receipt` 落表（schema 迁移 + 预算授权）；发布流程读取回执（J20）。
 
@@ -2355,7 +2355,7 @@
 - 改动：
   - `apps/api/src/registry/domain/search-router.ts`：`SearchRouter.searchAll`（多路并行、单路失败隔离、URL 去重并集、`degradedFrom`、每路延迟预算）与 `searchPreferred`（成本顺序回退、全不可用显式 `allUnavailable`）；`UsageLedgerDraft`（purpose=DISCOVERY_DOMAIN_RESOLVE）成本账本草案；`ProviderHealthTracker` 按 §3.14.3 阈值（连续 20 失败/超 4 天无成功 → warn；7 天 30 失败 → disabled 自动跳过）。真实 HTTP/密钥属在线部分。
   - `domain-resolver.ts`：新增 `wikidata_p856` 路（rank 2）与 `WikidataP856Provider` 契约——按名称找实体、标签相似 ≥0.85 才取 P856（最多查 3 个），与其他路并集排序、失败隔离；`NOT_FOUND` 的 `NO_PROVIDERS` 判定包含 wikidata。
-  - 文档：`docs/superpowers/plans/2026-11-09-registry-frame-local-lineage-decision-brief.md`（一页简报：A vs 现状 vs B、影响面/工作量/回滚/风险、推荐与不做的后果）。
+  - 文档：历史记录（一页简报：A vs 现状 vs B、影响面/工作量/回滚/风险、推荐与不做的后果）。
 - 测试：`search-router.spec`（并行失败隔离与去重并集、延迟预算、串行回退链、全不可用、健康阈值 warn/disabled/healthy、构造校验）；`domain-resolver.spec` 增 wikidata 用例（同域合并进 search 旁证、标签不符/无官网丢弃、provider 失败隔离、`NO_HITS` 口径）；domain 组 4 文件 51 项全绿；build/lint 通过。
 - 未做：Brave/Serper/Mojeek 真实适配器与 ToolBroker 注册（在线，需密钥）；搜索重叠估计进记分卡（依赖真实 receipt）；不碰 Copy 文件、无迁移、未发车。
 
@@ -2397,7 +2397,7 @@
 
 ## 2026-11-09 · Implement the approved local_query lineage variant — registry_frame receipts, governed registration and the registry.query domain-ack binding (#961)
 
-- 起因：2026-11-09 用户经 P2 看板采纳 A 方案（决策简报 `docs/superpowers/plans/2026-11-09-registry-frame-local-lineage-decision-brief.md`）：`registry_frame` 是零出网本地枚举，没有物理调用可出 durable 回执，此前恒被 governed-lineage 闸门排除。获批后按设计 `2026-11-09-registry-frame-local-lineage.md` §2 落地契约本体。
+- 起因：2026-11-09 用户经 P2 看板采纳 A 方案（决策简报 历史记录）：`registry_frame` 是零出网本地枚举，没有物理调用可出 durable 回执，此前恒被 governed-lineage 闸门排除。获批后按设计 `2026-11-09-registry-frame-local-lineage.md` §2 落地契约本体。
 - 改动：普通 7 个 provider 校验路径零放宽。
   - `company-discovery-lineage.ts`：`DiscoveryCompanyLineageProviderKey` ∪ `registry_frame`；`PROVIDER_RECEIPT_CONTRACT` 增 `registry_frame → {provider:'registry.query', resultSchema:'registry-query/v1'}`。
   - `registry/local-query-receipt.ts`（新）：确定性 local 回执构造——`operationKey=registry.query:<runId>:<queryDigest>`、operationId 由 (runId,queryDigest) 派生 UUID、resultDigest=归一候选集规范 JSON 的 sha256（**可从 registry_entity 重算**）、usage 恒 0/`not_incurred`；`buildRegistryQueryLineage` 单回执覆盖全部记录（空结果给合法空血缘）。
@@ -2495,7 +2495,7 @@
 ## 2026-11-09 · P6 CI gate G9 — file size and function complexity budgets (ratchet) (#970)
 
 - 起因：ch08 §3.4 G9：单文件体量与函数复杂度不设预算，长文件持续膨胀（现最大 4,413 行）；需要一道只对新增长生效的棘轮门。
-- 改动：`scripts/check-file-budgets.mjs` + CI `build-test` 步骤 + 基线 `docs/governance/ci-baselines/g9-size-budget.json`。规则：>800 行 warn、>1200 行且未登记阻断；函数圈复杂度 >20 warn、>40 且未登记阻断；已登记条目棘轮只降不升，文件/函数降到线下后基线条目必须删除（否则红）。现有超标文件与高复杂度函数全部按现状登记豁免（门先可过，随后逐步收紧）；site-builder 相关条目随 SUB-02/03 退役后删除。
+- 改动：原检查脚本 + CI `build-test` 步骤 + 基线 历史记录。规则：>800 行 warn、>1200 行且未登记阻断；函数圈复杂度 >20 warn、>40 且未登记阻断；已登记条目棘轮只降不升，文件/函数降到线下后基线条目必须删除（否则红）。现有超标文件与高复杂度函数全部按现状登记豁免（门先可过，随后逐步收紧）；site-builder 相关条目随 SUB-02/03 退役后删除。
 - 测试：本地正反向演示（新建 1,300 行文件 → 红；删除后 → 绿；对基线内文件增量增长 → 红）；`docs/backend/ci-gates.md` 增加 G9 行。
 - 未做：复杂度仅解析级近似（不做类型流分析）；前端（gain-saas web）预算在 G10–G12 另行接入。
 
@@ -2561,9 +2561,9 @@
   - 新增 `discovery.workflow-knobs.ts`：三个旋钮的冻结默认值、合法区间与输入收敛（纯函数）；`DiscoveryRunInput` 增加 `run2PoolSearchFallbackThreshold` / `deepCompanyConcurrency` / `discoveryQueryBatchSize` 可选字段。
   - outbox relay 启动 discovery 工作流时把三个旋钮**显式**写进启动输入（env `DISCOVERY_POOL_SEARCH_FALLBACK_THRESHOLD` / `DISCOVERY_DEEP_COMPANY_CONCURRENCY` / `DISCOVERY_QUERY_BATCH_SIZE` 可覆盖，非法值回落冻结默认并告警）；旧历史没有字段时按冻结默认重放不变。
   - `raw-retention` sweep 的三个循环上界（`maxBatchesPerWorkspace` / `maxBudgetReconcileBatches` / `maxPagesPerRun`）同样输入化，`continueAsNew` 随输入传递。
-  - 新增治理检查 `scripts/governance-workflow-constants.mjs`（并入 `pnpm governance:verify`）：workflow 文件里的模块级数值常量必须带白名单理由，白名单条目过期即失败。
+  - 新增治理检查 原检查脚本（并入 `pnpm governance:verify`）：workflow 文件里的模块级数值常量必须带白名单理由，白名单条目过期即失败。
 - 测试：新增 `discovery.workflow-knobs.spec.ts`（三旋钮参与控制流 + 非物理输入回落默认）；新增 `discovery-workflow-knobs.replay.spec.ts`（旧历史按冻结默认重放、三个旋钮各自的录制值被重放尊重；忽略输入时 3/4 用例转红）；扩展 relay 路由测试（默认注入、env 覆盖、非整数回落、越界在注入点夹取）；治理检查含仓库自检与**冻结值逐值 pin**（改冻结默认值会直接红）。`pnpm --filter @global/api test`、`pnpm governance:verify` 全绿。
-- 未做：deep 阶段的告警阈值（30 分钟 / 失败率 30%）仍为工作流内字面量——它们只影响 stats.alerts，不改变命令序列，未纳入本次；external-intent / kb-recovery / personal-artifact-cleanup / refurbish 的常量已进白名单并登记在 `docs/superpowers/plans/2026-11-08-workflow-constant-input-ization.md`（待输入化清单与验收口径）。治理检查覆盖模块级常量（字面量与 `+ - * /` 常量表达式，如 `15 * 60 * 1000`）；行内字面量、函数调用初始化的常量、对象/enum 内数字仍需人审，规则本身照旧适用。`asset-cleanup.workflow.ts` 的两个计时常量（决定 sleep 命令是否调度）按「代码所有、客户端不可缩短」冻结并进白名单。
+- 未做：deep 阶段的告警阈值（30 分钟 / 失败率 30%）仍为工作流内字面量——它们只影响 stats.alerts，不改变命令序列，未纳入本次；external-intent / kb-recovery / personal-artifact-cleanup / refurbish 的常量已进白名单并登记在 历史记录（待输入化清单与验收口径）。治理检查覆盖模块级常量（字面量与 `+ - * /` 常量表达式，如 `15 * 60 * 1000`）；行内字面量、函数调用初始化的常量、对象/enum 内数字仍需人审，规则本身照旧适用。`asset-cleanup.workflow.ts` 的两个计时常量（决定 sleep 命令是否调度）按「代码所有、客户端不可缩短」冻结并进白名单。
 - 部署：一旦用 env 覆盖过三个旋钮，**回退到本改动之前的镜像前必须先排空在飞 run**（旧镜像不读这些字段，会用常量重放新历史 → NDE）；未设覆盖值时新旧镜像行为一致，回退安全。
 
 ## 2026-11-08 · Raise interactive-transaction budget for governed discovery query commits (#840)
@@ -2607,7 +2607,7 @@
 
 ## 2026-11-08 · Governed company lineage for structured discovery sources (lineage v3) (#846)
 
-- 起因：M0 步2 逐源启用（wikidata / openstreetmap / ted / openfda）被 2026-10-11 的血缘闸门结构性挡住——四个源都没有 `companyResultLineage`，`data_provider` 翻 ENABLED 也不进 planner、不路由（`SOURCE_LINEAGE_UNAVAILABLE`）。证据见 `docs/evidence/2026-11-08-m0-step2-source-enablement.md`；设计（产品负责人 2026-11-08 批准）见 `docs/superpowers/plans/2026-11-08-structured-source-lineage-contract.md`。
+- 起因：M0 步2 逐源启用（wikidata / openstreetmap / ted / openfda）被 2026-10-11 的血缘闸门结构性挡住——四个源都没有 `companyResultLineage`，`data_provider` 翻 ENABLED 也不进 planner、不路由（`SOURCE_LINEAGE_UNAVAILABLE`）。证据见 历史记录；设计（产品负责人 2026-11-08 批准）见 历史记录。
 - 改动：
   - `company-discovery-lineage.ts`：`DiscoveryCompanyLineageProviderKey` 与回执合同新增四键，producerId 即 ToolBroker 工具 id（`wikidata.sparql`/`osm.overpass`/`ted.search`/`openfda.search`），resultSchema 与工具投影一致。
   - `discovery-query-governed-lineage.ts`：运行时 `PROVIDER_CONTRACT` 与 `LINEAGE_DESCRIPTOR.providerContracts` 同步新增四键；v2 合同哈希随描述变为 `7b29dc8f…`（v1 委托哈希 `eb5f6f09…` 与 raw-relation 哈希不变）。
@@ -2621,7 +2621,7 @@
 
 ## 2026-11-08 · Add pack schemas, the first content catalog and the golden-set harness (#847)
 
-- 起因：S1 Pack v1 第 1 步（设计 `docs/superpowers/plans/2026-11-08-s1-pack-v1.md`，S1-D1~D10 已批准）——先落不依赖部署的纯模块：四类 Pack Schema、内容目录、冲突裁决与评测骨架。
+- 起因：S1 Pack v1 第 1 步（设计 历史记录，S1-D1~D10 已批准）——先落不依赖部署的纯模块：四类 Pack Schema、内容目录、冲突裁决与评测骨架。
 - 改动：
   - 四类 Pack JSON Schema（Compliance / Data Source / Growth Motion / Industry，共同信封 + 类型化规则）+ 平台语义校验（key/目录/许可 notice/规则 id 唯一）与确定性冲突裁决（优先级排序、forbid 吸收、同层更严格胜出，拒绝项显式记录）。
   - 首批内容目录 7 个：合规（双用途复核）、数据源边界、DACH 分销商动作、金属加工行业，以及 C 档 3 个去营销化内容包（competitive-intelligence / customer-research / pricing，均带 SPDX 与来源 notice）。
@@ -2632,7 +2632,7 @@
 
 ## 2026-11-08 · Upgrade the self-hosted Crawl4AI image from 0.9.1 to the 0.9.5 security release (#848)
 
-- 起因：主计划 §3.5b 安全升级（产品负责人 2026-11-08 批 D-f）。0.9.5（2026-10-14）修复 6 个协调披露通告，全部命中自托管 Docker API 的暴露面：CVE-2026-119119（渲染延迟参数无上限的 DoS）、JS 注入（css_selector/wait_for 绕过 js_code 拦截）、盲 SSRF（CacheValidator 绕过 egress proxy）、调用方指定 HuggingFace 模型（pickle RCE）、调用方正则 ReDoS、默认关闭 TLS 校验。设计见 `docs/superpowers/plans/2026-11-08-crawl4ai-095-upgrade.md`。
+- 起因：主计划 §3.5b 安全升级（产品负责人 2026-11-08 批 D-f）。0.9.5（2026-10-14）修复 6 个协调披露通告，全部命中自托管 Docker API 的暴露面：CVE-2026-119119（渲染延迟参数无上限的 DoS）、JS 注入（css_selector/wait_for 绕过 js_code 拦截）、盲 SSRF（CacheValidator 绕过 egress proxy）、调用方指定 HuggingFace 模型（pickle RCE）、调用方正则 ReDoS、默认关闭 TLS 校验。设计见 历史记录。
 - 改动：
   - `infra/crawl4ai/Dockerfile`：基础镜像钉到 `unclecode/crawl4ai@sha256:0b056668…`（0.9.5）；构建期断言 `/app/config.yml` 仍含 `wall_clock_s: 300` 与 `max_pages_before_recycle: 200`（浏览器池每 200 页回收、单次抓取 300s 截止）。
   - 既有 egress 补丁（fake-IP DoH 窄回退 + 上游 global-IP 守卫/pinning proxy）、redis 持久化关闭、playwright 浏览器安装全部保留，构建期锚点检查通过。
@@ -2649,7 +2649,7 @@
 
 ## 2026-11-08 · Raise the openFDA durable projection bound to the discovery fetch floor (#850)
 
-- 起因：M0 步2 真测发现 `openfda-search/v1` 投影对 `establishments`/`clearances` 设 `maxItems: 12`，而发现 provider 每次至少取 `max(query.limit, 50) = 50` 条——真实 API 响应必被结算投影拒绝（`TOOL_DURABLE_RESULT_PROJECTION_REJECTED`），openFDA discovery 恒零产出；既有单测夹具 ≤12 条掩盖了真实形状。证据见 `docs/evidence/2026-11-08-m0-step2-source-enablement.md` §2/§4.4。
+- 起因：M0 步2 真测发现 `openfda-search/v1` 投影对 `establishments`/`clearances` 设 `maxItems: 12`，而发现 provider 每次至少取 `max(query.limit, 50) = 50` 条——真实 API 响应必被结算投影拒绝（`TOOL_DURABLE_RESULT_PROJECTION_REJECTED`），openFDA discovery 恒零产出；既有单测夹具 ≤12 条掩盖了真实形状。证据见 历史记录 §2/§4.4。
 - 改动：`durable-results/source-result-projections.ts` 的 `openfda-search/v1` 两处 `arraySchema(12, …)` 提到 50（与唯一生产调用方 discovery provider 的取数下限一致）；结构性上限仍精确（51 条被拒），120 KiB 应用层字节门不变，作为真正的信封上界。
 - 测试：边界锁定测试更新为 50；新增回归——50 条真机形状可投影并逐字节还原且 <120 KiB，51 条被结构性拒绝；真实 API 复测 openfda discovery 恢复非零供给（见新证据文档）。
 - 未做：工具侧截断（不需要——50 已覆盖唯一生产调用口径；若未来有调用方传 limit>50，需同步抬升该上界）。
@@ -2657,7 +2657,7 @@
 ## 2026-11-08 · Renew the production dependency audit baseline to 2027-01-15 (#854)
 
 - 起因：生产漏洞基线 `docs/security/production-dependency-audit-baseline.json` 于 2026-11-14 到期；到期后依赖输入变更的 PR 与 main 的 freshness canary 都会失败，卡住 M0/M1/M2 在飞列车。
-- 改动：按 `docs/backend/dependency-refresh.md` §4 的到期续期路径，把 `governance.valid_until` 延到 `2027-01-15T00:00:00.000Z`，并把 `source.base_commit` / `bootstrap.base_commit` 重绑到当前 main（`bf0a7f8d`）、`captured_at` 更新为本次审计时间；锁文件未变（digest 与 2026-11-04 绑定一致）。同步更新 `scripts/supply-chain-gates.spec.mjs` 的基线提交与验证时钟，并冻结旧/新绑定的 freshness 回执到 `docs/evidence/security/20261108-baseline-renewal.json`。
+- 改动：按 `docs/backend/dependency-refresh.md` §4 的到期续期路径，把 `governance.valid_until` 延到 `2027-01-15T00:00:00.000Z`，并把 `source.base_commit` / `bootstrap.base_commit` 重绑到当前 main（`bf0a7f8d`）、`captured_at` 更新为本次审计时间；锁文件未变（digest 与 2026-11-04 绑定一致）。同步更新 `scripts/supply-chain-gates.spec.mjs` 的基线提交与验证时钟，并冻结旧/新绑定的 freshness 回执到 历史记录。
 - 测试：`pnpm audit --prod --registry=https://registry.npmjs.org` 零 advisory；`node scripts/supply-chain-audit.mjs verify` = `PASS_CLEAR`；`baseline-freshness` 旧/新绑定均 `FRESH`；`pnpm governance:verify`、`node --test scripts/supply-chain-gates.spec.mjs`、`pnpm docs:verify` 通过。
 - 未做：未升级任何依赖、未改 `pnpm-lock.yaml`；下次月度依赖刷新仍会在新窗口内重新审计并续期。
 
@@ -2673,7 +2673,7 @@
 
 ## 2026-11-08 · Add pack registry tables, strategy resolution snapshots and service-kind skills (#856)
 
-- 起因：S1 Pack v1 第 2 步（设计 `docs/superpowers/plans/2026-11-08-s1-pack-v1.md`，S1-D1~D10 已批准；S0 已于 2026-11-07 发车）——把 S1-1 的 Pack 规范落成注册表与运行时解析，并为服务型技能扩出 skill-kind。
+- 起因：S1 Pack v1 第 2 步（设计 历史记录，S1-D1~D10 已批准；S0 已于 2026-11-07 发车）——把 S1-1 的 Pack 规范落成注册表与运行时解析，并为服务型技能扩出 skill-kind。
 - 改动：
   - 迁移 `20261108130000_pack_v1`：七张新表（pack_package / pack_draft / pack_version / pack_activation / pack_enablement / eval_receipt / strategy_resolution_snapshot），FORCE RLS；发布版本/激活/回执/策略快照 append-only，目录仅状态与激活列可 app_user 更新；`docs/governance/app-user-table-privileges.json` 同步。
   - 迁移 `20261108130100_skill_service_kind`：`skill_version` 的 task contract 列可空、新增 `service_handler`，CHECK 保证每行恰好一种绑定。
@@ -2684,7 +2684,7 @@
 
 ## 2026-11-08 · Add the Pack Studio ops API with deterministic evaluation receipts and a publish gate (#857)
 
-- 起因：S1 Pack v1 第 3 步（设计 `docs/superpowers/plans/2026-11-08-s1-pack-v1.md`，S1-D1~D10 已批准）——让 Pack 的编辑、校验、试跑、评测、发布、激活/回滚与灰度有可运营的引擎 ops 面，并且发布必须过评测门。
+- 起因：S1 Pack v1 第 3 步（设计 历史记录，S1-D1~D10 已批准）——让 Pack 的编辑、校验、试跑、评测、发布、激活/回滚与灰度有可运营的引擎 ops 面，并且发布必须过评测门。
 - 改动：
   - 新增 `/api/v1/packs` ops API（ops:read/ops:write）：目录/详情、草稿创建与编辑（可从已发布版本派生）、validate（四类 Schema + 语义 + 单包冲突模拟）、dry-run（按行业/市场/动作选择器解析并给与当前版本的简报差异）、eval（运行 `evals/evals.json` 的确定性用例并写不可变 `eval_receipt`）、publish（要求摘要匹配且 30 天内有效的通过回执）、activate（platform 默认或 workspace 白名单灰度；回滚=激活旧版本）、workspace 启停覆盖。
   - 7 个内置内容包各新增 5 条确定性评测用例（选包/排除、规则摘要、简报上限、内容要点、去营销化），随生成目录进入运行时。
@@ -2696,7 +2696,7 @@
 
 ## 2026-11-08 · Add the two deterministic service skills, imported A-tier skills and the Golden Set CI layer (#858)
 
-- 起因：S1 Pack v1 第 4 步（设计 `docs/superpowers/plans/2026-11-08-s1-pack-v1.md`，S1-D1~D10 已批准；S0 已于 2026-11-07 发车）——落两个新技能（制裁筛查 / Incoterms 报价）、导入 A 档 2 个外部技能的引擎化衍生版，并把 Golden Set 的零模型层接进 CI。
+- 起因：S1 Pack v1 第 4 步（设计 历史记录，S1-D1~D10 已批准；S0 已于 2026-11-07 发车）——落两个新技能（制裁筛查 / Incoterms 报价）、导入 A 档 2 个外部技能的引擎化衍生版，并把 Golden Set 的零模型层接进 CI。
 - 改动：
   - 服务型技能接线：`executeServiceSkill` 闭集分派两个 handler——`sanctions.screen.v1`（复用 Qualify 第五门的制裁匹配引擎，只读；索引未启用/为空或名字无可比 token 时如实 `not_screened`；`threshold ∈ (0,1]`；命中 >50 条截断并置 `truncated`）与 `quoting.incoterms.v1`（Incoterms 2020 卖方成本矩阵，BigInt 分整数 + 十进制四舍五入，换算/加价全整数域；`marginPct` 为成本加价；汇率只覆盖单一外币，缺汇率/多外币/goods 缺失/金额越界直接拒绝；L1 只读：无 PI/CI/PL 字段、`humanGate=true`）。
   - 新增 SKILL.md 包：`compliance/sanctions-screen` 与 `growth_motion/incoterms-quote`（skill-kind=service，绑定 handler，不绑任务契约、不声明工具）。
@@ -2795,12 +2795,12 @@
 
 ## 2026-11-08 · Add the restricted campaign planner skill, workflow and campaign.plan budget purpose (#876)
 
-- 起因：M2.1（计划 v1.5 步 9，设计 `docs/superpowers/plans/2026-11-08-campaign-planner-m2-1.md`，D-MA-3/D-M2.1-a~e 已获批）需要引擎侧的受限 Campaign 规划器：只读输入、只产计划、不执行任何动作（影子期结构上不执行），计划经回调交给 gain-saas 做唯一权威的 plan_hash 与审批。
+- 起因：M2.1（计划 v1.5 步 9，设计 历史记录，D-MA-3/D-M2.1-a~e 已获批）需要引擎侧的受限 Campaign 规划器：只读输入、只产计划、不执行任何动作（影子期结构上不执行），计划经回调交给 gain-saas 做唯一权威的 plan_hash 与审批。
 - 改动：
   - 新增 AI Task `campaign.plan`（零工具、humanGate、推理档模型，输出 CampaignPlan v0 JSON，与 gain-saas M2.0 契约逐字段一致）与技能包 `apps/api/src/skills/builtin/growth_motion/campaign-plan/SKILL.md`（model_task，绑定契约摘要）。
   - 新增 `createCampaignPlanningActivities`（只读装配 ICP / 卖家已批准事实 / 公司池聚合计数 / 记忆 brief；经 S0 技能运行时调用；语义硬门 + 一次修复；回调 gain-saas 或失败回写 job）与 `campaignPlanningWorkflow`（装配 → 规划 → 交付，失败回写 `FAILED` + 闭集错误码；负向 4：技能停用 → `SKILL_PLATFORM_DISABLED` 且零模型调用）。
   - 新增引擎内部端点 `POST /api/v1/internal/campaign-plans/draft`（`x-service-token` fail-closed 服务身份 + 一次性 execution-budget Grant），独立 `CampaignPlanModule` 注册。
-  - execution-budget 新增 purpose `campaign.plan` / subject `campaign` 与 quote 变体 `POST /campaigns/:campaignId/plan-drafts`（请求哈希绑定 jobId）；`durable-result-strategies.json` 与 `scripts/execution-authority-policy.mjs`、domain-ack 绑定同步登记 `campaign.plan`（`campaign-plan/v1` typed projection；载荷内 `schemaVersion` 仍是 gain-saas 契约的 `campaign-plan/v0`）。
+  - execution-budget 新增 purpose `campaign.plan` / subject `campaign` 与 quote 变体 `POST /campaigns/:campaignId/plan-drafts`（请求哈希绑定 jobId）；`durable-result-strategies.json` 与 原检查脚本、domain-ack 绑定同步登记 `campaign.plan`（`campaign-plan/v1` typed projection；载荷内 `schemaVersion` 仍是 gain-saas 契约的 `campaign-plan/v0`）。
 - 测试：新增 workflow 编排单测（顺序、失败回写、非法输入）、活动单测（负向 4 零模型调用、语义越界 → `CAMPAIGN_PLAN_INVALID` + issues、回调 422/网络失败分类）、内部端点/守卫单测（503/401/请求闭合/Grant 失败不启动）、预算 purpose/subject 用例；投影注册表与 domain-ack 计数用例扩展。
 - 未做：gain-saas 侧 job 表/三端点/回调幂等与审批 UI（M2.1-2/3）、端到端联调（M2.1-4）；部署需在 worker/API env 配置 `CAMPAIGN_CONTROL_PLANE_URL`、`CAMPAIGN_INTERNAL_SERVICE_TOKEN`、`CAMPAIGN_PLAN_INTERNAL_SERVICE_TOKEN`（与 gain-saas 对侧一致），并在 gain-saas 签发 `campaign.plan` Grant 后才可触发。
 - 部署：新增 purpose 属加法；未配置新 env 时内部端点 fail-closed 503、回调活动 nonRetryable `CAMPAIGN_CONTROL_PLANE_NOT_CONFIGURED`，不影响既有链路。回滚：不触发即无行为；表/数据无引擎侧迁移。
@@ -3165,9 +3165,9 @@
 - 改动：
   - 新增 `packages/db/test/ci-manifest.json`（service / isolated / manual / static 四组）与 `scripts/run-db-tests.mjs`（清单完整性校验、service 组每文件独立新库串行、isolated 组轮转分片）；未登记文件或失效登记直接失败。首批进 CI：3 个 service（独立新库）、5 个自起 pgvector 容器（2 分片、预拉镜像、两个显式 opt-in gate）、1 个纯静态；19 个登记为 manual 并注明原因（需要外部预置容器，或期望特定迁移子集下的函数状态；首轮验证暴露的既有测试腐化另开修复）。
   - `ci.yml` 增加 `db-tests-service`（CI PostgreSQL service）与 `db-tests-isolated`（2 分片、自起 pgvector）两个 job，按路径 scope 触发，纯文档 PR 跳过。
-  - 新增 `scripts/docs-freshness.mjs` 并接入 `verify-docs`：权威页「最后核验」超过 90 天按 `freshness.mode` 报 `DOC_STALE` / `DOC_VERIFICATION_MISSING`（当前 `warn`，观察期后转 `error`）。
+  - 新增 原检查脚本 并接入 `verify-docs`：权威页「最后核验」超过 90 天按 `freshness.mode` 报 `DOC_STALE` / `DOC_VERIFICATION_MISSING`（当前 `warn`，观察期后转 `error`）。
   - 两个新 spec 由 `db-tests-service` job 以 `node --test` 直接执行；根 `governance:test` 保持不变（Copy 固定源约束）。
-- 测试：`node --test scripts/run-db-tests.spec.mjs scripts/docs-freshness.spec.mjs` 9/9；`node scripts/verify-docs.mjs` PASS（0 errors；16 条 warning 为权威页缺「最后核验」，观察期预期）。
+- 测试：`node --test scripts/run-db-tests.spec.mjs 历史记录` 9/9；`node 历史记录` PASS（0 errors；16 条 warning 为权威页缺「最后核验」，观察期预期）。
 - 未做：不改写历史证据与 16 个缺日期权威页的正文；DB 测试所需角色与迁移沿用现有 CI service 约定，首轮 CI 若暴露既有失败，登记豁免并另开修复。
 
 ## 2026-11-04 · Add append-only personal-data access audit with 180-day retention (#771)
@@ -3216,8 +3216,8 @@
 - 改动：
   - `renderer-visual-scope` 增加 `run_code` 输出：仅当**所有**改动都落在 `docs/*`、根 Markdown 文档（README/AGENTS/CLAUDE/CONTRIBUTING）与代理元数据目录（`.claude/.agents/.codex/.superpowers`）时为 false；`.github/`、`scripts/`、锁文件与任何代码路径一律为 true；diff 失败、定时与手动触发 fail-closed 为 true。
   - `build · typecheck · test` 的 18 个代码步骤与 `contracts` job 以 `needs.renderer-visual-scope.outputs.run_code != 'false'` 短路——默认运行，只有分类器**显式**判定纯文档才跳过；`docs:verify`、Copy 影响评估、tree-cleanliness 始终运行。
-  - 机器合同 `governance-ci-topology.spec.mjs` 的 scope 用例表加入 run_code 期望（含 `.github/workflows/security.yml` 算代码这条自掩蔽防护），并锁定「默认运行」的 `!= 'false'` 语义。
-- 测试：`node --test scripts/governance-ci-topology.spec.mjs` 12/12；`node scripts/verify-docs.mjs` PASS；`ci.yml` YAML 解析通过。
+  - 机器合同 原检查脚本 的 scope 用例表加入 run_code 期望（含 `.github/workflows/security.yml` 算代码这条自掩蔽防护），并锁定「默认运行」的 `!= 'false'` 语义。
+- 测试：`node --test 历史记录` 12/12；`node 历史记录` PASS；`ci.yml` YAML 解析通过。
 - 未做：不引入 affected 依赖图 / 远程缓存与 merge queue（当前规模不值）；不拆分渲染器视觉回归 job（总墙钟不变）。
 
 ## 2026-11-04 · Add the Run 2.0 quick-scan stage (pool-first prefilter, batched quick judgment, provisional leads) (#777)
@@ -3292,7 +3292,7 @@
 
 ## 2026-11-04 · Stop treating generic company words as social-profile company evidence (#786)
 
-- 起因：r14 镜像验收（[r14 证据](../evidence/2026-11-04-contact-run-acceptance-r14.md) §3）发现社媒层残留类——公司名本身是业务通用词（`technical.de` 的公司名就叫「Technical」）时，headline 只要含该词就满足公司佐证，把别家公司员工（标题含「at Redline Technical…」/「at Treefrog Cinegraphix」）收进联系人。
+- 起因：r14 镜像验收（r14 证据 §3）发现社媒层残留类——公司名本身是业务通用词（`technical.de` 的公司名就叫「Technical」）时，headline 只要含该词就满足公司佐证，把别家公司员工（标题含「at Redline Technical…」/「at Treefrog Cinegraphix」）收进联系人。
 - 改动：社媒 L3 守卫把泛词（technical/industries/solutions/consulting/engineering/services…，含德语对应词）与有区分度的公司名 token 分开：泛词**单独命中不再构成公司佐证**；此时必须见到完整域名（边界匹配，拒绝 `technical.design` 这类同前缀 TLD）或多词公司名的完整短语才放行。丢弃计入新诊断 `social_generic_name_dropped`。
 - 测试：`social-presence.provider.spec.ts` 新增 6 例（含 global_dev 两条存量残留行的 headline 回放，姓名/档案 URL 已虚构化）；`APP_DATABASE_URL= pnpm --filter @global/api test` 与 `gctl check --fast` 全绿。
 - 未做：库中已收录的两条脏行不在本 PR 删除（存量数据，清理走 `cleanup-contact-false-positives.mts` 显式 id 流程，等产品负责人确认）。
@@ -3323,7 +3323,7 @@
   - `scripts/create-worktree.mjs`：创建后自动 `gctl link-env` 并在后台执行 `pnpm install --frozen-lockfile --prefer-offline`（`WORKTREE_SKIP_INSTALL=1` 可跳过），装完前推送会被 pre-push 明确拦截。
   - 开发过程新增 §2B-2「本地验证阶梯」：纯文档 → verify-docs；代码 → `gctl check --fast` + affected 单测；DB/迁移 → 一次性库 service 组；联调 → 源码热重载；重型制品门留给 CI/发布。
   - 工作区 pre-push 钩子（`local-config/bin/git-hooks/pre-push`）按改动范围选门：纯文档只跑 verify-docs；代码缺依赖时 fail-closed；代码跑 `gctl check --fast` + `vitest related`（≤30 个改动源文件）；`GLOBAL_PREPUSH_FULL=1` 仍可升全量。
-- 测试：`node --check scripts/create-worktree.mjs`；`node scripts/verify-docs.mjs`；钩子 `bash -n`。
+- 测试：`node --check scripts/create-worktree.mjs`；`node 历史记录`；钩子 `bash -n`。
 - 未做：本地不构建运行镜像（build-once + 构建证明只在发布工作流）；affected 单测的阈值待真实 PR 观察后再调。
 
 ## 2026-11-04 · Bind an optional attempt id into workspace execution-budget request scopes (#791)
@@ -3476,7 +3476,7 @@
 
 - 起因：Phase 1（卖家事实字段、注册引导向导、BFF 门禁）已随第十二班上线并验收；状态页仍把它写成「下一步」，且「没有一次 COMPLETED run」的说法在 2026-11-03 02:07 首次 `DONE` run（`5e7401f6`）之后已过时。
 - 改动：`docs/status/current.md` 刷新到 2026-11-03 基线（36 次 run：13 PARTIAL/22 FAILED/1 DONE；lead 5 689；company_profile 6/13/28/30；gain-saas 7 users/10 workspace/5 membership；运行镜像 `36412147`（build `5a526747`））；新增 Phase 1 上线与端到端验收记录；§4 在途归零；§5 改为 Phase 2/2b 进行中；G3/G5/G6 的措辞按首个 `DONE` run 更新。`docs/status/implementation-matrix.md` 的 01/02 模块行同步。
-- 测试：`node scripts/verify-docs.mjs`（本地）。
+- 测试：`node 历史记录`（本地）。
 - 未做：不改产品代码与运行时；`DONE` run 的输入/质量评估留给 Phase 2b 的 golden set。
 
 ## 2026-11-03 · Add the seller document library schema with RLS, hybrid-search indexes and least-privilege grants (#747)
@@ -3692,11 +3692,11 @@
 - 起因：`docs/status/current.md` 停在 2026-10-30，与 10-31 之后的 R4 权威迁移、GrowthOS 退役、十班车、联系人线 M1–M4、Phase 1a 安全热修不符（run/lead/个人数据表计数、身份分工、模型路由均是旧值）；ADR registry 与冲突登记多处仍写「R4 撤销链未打通」「Grant 由 GrowthOS 签发」「L4-G23 未做」；文档规则要求的 `docs/status/release-plan.md` 承接一直没有执行。
 - 改动：
   - `docs/status/current.md` 刷新到 2026-11-02 基线（35 次 run：13 PARTIAL/22 FAILED/0 COMPLETED；lead 5 221；个人数据三表 80/61/268；outbox 468 全 ACKED；运行镜像 `a428afab`（build `2fa46564`）；身份与 R4 权威在 gain-saas；模型路由 `qualify_fit→gemini-3.8-flash`）。
-  - `docs/roadmap/release-plan.md` 迁到 `docs/status/release-plan.md`，全部现行引用与机器规则（`docs-verification-policy.json`、三个治理脚本）同步；`docs/archive/` 历史文档不改。
+  - `docs/roadmap/release-plan.md` 迁到 `docs/status/release-plan.md`，全部现行引用与机器规则（历史记录、三个治理脚本）同步；原检查脚本 历史文档不改。
   - ADR registry `PRD4-D2` 行、冲突登记 `PRD4-D2/D6/D9/D13/D16/D18`、§1.1 核验基线、capability-register 基线：按 2026-11-01/11-02 的 live 事实与拍板结果刷新或标注历史。
   - `docs/README.md` 增加「历史与冻结文档的定位」：research/platform-top-level-design-v1 为 SUPERSEDED、frontend/ 为目标规范非 as-built、site-builder 为冻结线。
-- 测试：`node scripts/verify-docs.mjs` PASS（0 errors / 1 既有历史告警）；`node --test scripts/model-candidate-baseline.spec.mjs` 7/7。
-- 未做：不改 `docs/archive/` 与历史研究正文；gain-saas 仓的 PRD 提评审在 gain-saas 另开 PR；文档正文不写入任何未核验的运行断言。
+- 测试：`node 历史记录` PASS（0 errors / 1 既有历史告警）；`node --test scripts/model-candidate-baseline.spec.mjs` 7/7。
+- 未做：不改 原检查脚本 与历史研究正文；gain-saas 仓的 PRD 提评审在 gain-saas 另开 PR；文档正文不写入任何未核验的运行断言。
 
 ## 2026-11-02 · Trigger company understanding from intake with an execution grant, and bound JWKS fetches
 
@@ -3721,12 +3721,12 @@
 
 ## 2026-11-01 · Add an audited, receipt-paired reopen path for the platform egress fence (#711)
 
-- 起因：签名撤销会把平台 schedule 的出网围栏置为 `DISABLED`，但产品没有设计好的重开路径——`install_platform_egress_policy_v2` 与两个发送阶段都要求 `ACTIVE`。2026-10-31 撤销 fence 实测后只能由库属主手工 `UPDATE` 恢复 dev（见 `docs/evidence/2026-11-01-platform-admission-v2-and-revocation-fence.md`）。
+- 起因：签名撤销会把平台 schedule 的出网围栏置为 `DISABLED`，但产品没有设计好的重开路径——`install_platform_egress_policy_v2` 与两个发送阶段都要求 `ACTIVE`。2026-10-31 撤销 fence 实测后只能由库属主手工 `UPDATE` 恢复 dev（见 历史记录）。
 - 改动：
   - 新增迁移 `20261101010000_platform_egress_fence_reopen`：`reopen_platform_egress_fence_v1`（SECURITY DEFINER、owner-only、generation CAS、与 `platform_revocation_receipt` 的 `(schedule_id, fence_sequence, generation)` 精确配对、advisory lock + fence 行锁）与不可变审计表 `platform_egress_fence_reopen_receipt`（FORCE RLS、无任何运行角色表权限、UPDATE/DELETE/TRUNCATE 触发器拒绝）。
   - 重开只把围栏改回 `ACTIVE` 并推进 generation，`fence_sequence` 不变；不安装策略、不撤回已 `SENDING` 的物理调用、不改变撤销/ACK 语义，也不 unpause 任何 schedule。
   - 迁移内 DO 自检（函数 ACL/`search_path`/属主 RLS 能力、审计表 RLS 与触发器、四行围栏）与 `docs/governance/app-user-table-privileges.json` 同步。
-  - 设计 `docs/superpowers/plans/2026-11-01-egress-fence-reopen.md`，运维说明 `docs/backend/platform-egress-fence-reopen.md`。
+  - 设计 历史记录，运维说明 `docs/backend/platform-egress-fence-reopen.md`。
 - 测试：`node --test scripts/platform-egress-fence-migration.spec.mjs`（9 项迁移契约）；`PLATFORM_EGRESS_FENCE_REOPEN_DISPOSABLE_TEST=1 node --test packages/db/test/platform-egress-fence-reopen.disposable.spec.mjs`（8 项，一次性 pgvector:pg16，无网络）覆盖成功重开、重放/篡改、无回执与二次关闭、策略缺失、并发、回滚、owner-only 与不可变审计。
 - 未做：四个平台 schedule 仍 paused；运行镜像的发布与切换、在 dev managed runtime 上演示 `/health/ready` 恢复需要单独部署授权。gain-saas 运营台/CLI 的调用接线未做。
 
@@ -3736,7 +3736,7 @@
 - 改动：
   - 锁文件自 10-28 qs 重绑（#693）以来没有变动，按 [依赖刷新 runbook](../backend/dependency-refresh.md) §4「到期续期」只换绑定、延有效期：基线改绑到当时的 main 提交 `9fa20859`，`valid_until` 由 2026-11-10T05:13:39Z 延至 2026-11-14T18:27:04Z，不升级任何依赖。
   - `scripts/supply-chain-gates.spec.mjs` 同步钉住的基线提交与 `REPOSITORY_BASELINE_NOW`。
-  - 新增[冻结证据](../evidence/security/20261101-baseline-renewal.json)，[安全门](../security/README.md) 与证据索引各加一条记录。
+  - 新增冻结证据，[安全门](../security/README.md) 与证据索引各加一条记录。
 - 测试：官方 registry 生产审计零 advisory（830 个依赖），`supply-chain-audit.mjs verify` 为 `PASS_CLEAR`，新旧绑定下的 `baseline-freshness` 都是 `FRESH`；直接调用 `evaluateProductionAuditBaselineFreshness` 投影：旧基线在 2026-11-10T05:13:38.999Z 还是 `FRESH`、05:13:39.000Z 起 `BASELINE_EXPIRED`，新基线到 2026-11-14T18:27:04Z 前保持 `FRESH`。含开发依赖的全量审计有 6 条 advisory（`@vitest/mocker` 两条、`glob`、`minimatch`、`deepmerge`、faker 5.5.3），全部在生产依赖图之外，没有生产侧新增；`supply-chain-gates.spec.mjs` 28/28 通过；`gctl check`（docs · governance、prisma generate、contracts build、lint、build · typecheck、零容器单测）通过，其中全量单测首轮唯一失败为已登记的 `git-reviewed-evidence-acceptance` 负载假红，单跑 19/19 通过后全量复跑通过。
 - 未做：不升级任何依赖；含开发依赖的全量审计的 6 条 advisory 均在生产依赖图之外，留待单独的开发依赖 PR；11 月月度批量刷新另行立项，须在 2026-11-14 前合入或再续期一次。
 
@@ -3843,7 +3843,7 @@
 
 ## 2026-10-31 · Open the workspace-scoped suppression list to tenant admins (#705)
 
-- 起因：G5（gain-saas 验收 2026-10-30 交回 backend）发现租户 admin 能 `POST /suppressions`（只要求 `compliance:manage`）却列不出名单（`GET` 额外要求 `personal-data:read`），形成「能写不能读」的盲写黑洞：加错删不掉、也看不到自己加了什么。禁联记录本身是 workspace 隔离的租户合规登记（数据主体反对/退订/投诉），不是引擎采集的招揽联系人。产品负责人 2026-10-31 拍板 D2-B，见 [G5 决策方案](../superpowers/plans/2026-10-31-g5-tenant-detail-contract.md)。
+- 起因：G5（gain-saas 验收 2026-10-30 交回 backend）发现租户 admin 能 `POST /suppressions`（只要求 `compliance:manage`）却列不出名单（`GET` 额外要求 `personal-data:read`），形成「能写不能读」的盲写黑洞：加错删不掉、也看不到自己加了什么。禁联记录本身是 workspace 隔离的租户合规登记（数据主体反对/退订/投诉），不是引擎采集的招揽联系人。产品负责人 2026-10-31 拍板 D2-B，见 G5 决策方案。
 - 改动：`GET /api/v1/suppressions` 的 scope 从 `compliance:manage` + `personal-data:read` 放宽为仅 `compliance:manage`；`personal-data:read` 仍不授予任何 SaaS 用户角色，联系人/事件流等个人数据面不受影响。同步更新操作描述、authz OpenAPI 断言与契约导出。
 - 测试：`authz-openapi.spec` 断言该端点 scope 仅 `compliance:manage`；重导出 OpenAPI 无其他漂移；零容器单测通过。
 - 未做：D1-A 的 gain-saas 侧 BFF 路由清理（移除 `GET leads/:leadId`、`GET canonical-companies/:id`）由 gain-saas 仓另行执行；未发布镜像。
@@ -3855,7 +3855,7 @@
   - 平台 worker 的 `admitPlatformSchedule` 改为 quote → 经 mTLS 向 gain-saas 取平台 Grant → `ingestAndAdmit`（v2），workflowId 只从 Temporal 读取；`PLATFORM_GRANT_ENDPOINT` 进编排。
   - 删除 `BudgetStore.admitPlatformRun`（v1）及其替身与测试。
   - 新增迁移 `20261031140000_platform_writer_business_grants`：平台写入者补齐 10 张业务表的精确权限（先全收再授予 + 迁移内 DO 自检 fail closed），清单 `docs/governance/platform-writer-table-privileges.json` 与零容器一致性测试。
-  - 设计文档 `docs/superpowers/plans/2026-10-31-platform-run-admission-gainsaas.md` 转 `APPROVED` 并补施工注记（部署绑定 actionSha ≠ policy request sha，权威改持自己的策略副本）。
+  - 设计文档 历史记录 转 `APPROVED` 并补施工注记（部署绑定 actionSha ≠ policy request sha，权威改持自己的策略副本）。
 - 测试：`APP_DATABASE_URL= vitest run` 全量 10496 passed / 199 skipped；`contracts build + nest build` 通过。
 - 未做：四个 schedule 仍 paused；启用与否由产品负责人单独决定。Cross-window 端到端（手动单次 run + 撤销 fence）在发版后验证。
 
@@ -4010,7 +4010,7 @@
   - `used_facts` 校验：引用未提供的事实键或为空即丢弃草稿（422 `OUTREACH_DRAFT_UNGROUNDED`），不落库；只有最新裁决为 accept 的线索可生成（否则 422）。
   - 周报「开发信草稿」列取每线索最新一版（主题 + 正文 + 中文译文 + 「草稿，需人工审阅；平台未发送」）。
   - 平台不发送草稿，也不提供发送按钮。
-- 测试：零容器单测覆盖事实表/尾注/接地校验/版本追加/重放读回/并发版本重试与周报列；`scripts/execution-authority-policy.spec.mjs` 与 durable-result 投影注册表同步扩一项并全绿。
+- 测试：零容器单测覆盖事实表/尾注/接地校验/版本追加/重放读回/并发版本重试与周报列；原检查脚本 与 durable-result 投影注册表同步扩一项并全绿。
 - 未做：GrowthOS 侧尚未签发 `outreach.draft` 授权与展示草稿（前端不在本次范围）；迁移 `20261028180000_lead_outreach_draft` 仅新增文件，随下一班镜像窗口执行。
 
 ## 2026-10-28 · Pin qs to the patched 6.16.1 release and rebind the production audit baseline (#693)
@@ -4019,7 +4019,7 @@
 - 改动：
   - 根 `pnpm.overrides` 新增 `qs@>=6.7.0 <6.16.1 → 6.16.1`，锁文件里 qs 收敛为单一版本 6.16.1（同时带入 pnpm 对平台包 `libc` 元数据的规范化）。
   - `SECURITY_FLOORS` 的 qs 下限升到 6.16.1，`qs@6.16.0` 登记为漏洞前任。
-  - 基线重绑到修复提交 `6510fb5f`（锁文件摘要随之更新），`valid_until` 维持 2026-11-10；`scripts/supply-chain-gates.spec.mjs` 的钉值同步；新增冻结回执 `docs/evidence/security/20261028-qs-advisory-remediation.json`（修复前 CI 上的 `BASELINE_STALE`/1 条 → 修复后 `FRESH`/0 条）。
+  - 基线重绑到修复提交 `6510fb5f`（锁文件摘要随之更新），`valid_until` 维持 2026-11-10；`scripts/supply-chain-gates.spec.mjs` 的钉值同步；新增冻结回执 历史记录（修复前 CI 上的 `BASELINE_STALE`/1 条 → 修复后 `FRESH`/0 条）。
 - 测试：`node scripts/supply-chain-audit.mjs verify` 为 `PASS_CLEAR`（零 advisory）；`baseline-freshness` 在旧绑定下 `BASELINE_SOURCE_LOCK_MISMATCH`、新绑定下 `FRESH`；`scripts/supply-chain-gates.spec.mjs` 28/28、`scripts/dependency-security-remediation.spec.mjs` 9/9；`supply-chain-source-policy validate-sources` 为 `DEPENDENCY_SOURCES_TRUSTED`。
 - 未做：未升级全量依赖（月度批量刷新仍按 11 月节奏）；开发依赖侧既有的 4 条 advisory（faker、vitest mocker ×2、deepmerge）不在生产基线口径内，本次未动。
 
@@ -4047,7 +4047,7 @@
   - `packages/contracts` 由 zod `^3.25.76` 升到 `^4.6.6`（全仓唯一声明 zod 的包；代码零改动，10,327 个单测通过）。
   - `SECURITY_FLOORS` 上调到修复版本，7 个被替换的版本登记进 `VULNERABLE_PREDECESSORS`。
   - 解析时 pnpm 曾把 `@opentelemetry/propagator-jaeger@2.12.0` 的弃用说明（带 `https://` 链接）写进工作区的锁文件；供应链策略禁止锁文件出现任何 URL，已删除这行纯元数据（main 的锁文件本就没有它，所以 diff 里看不到这条删除）。下次非 frozen 的重新解析可能再带回，届时同样删掉即可。
-  - 基线重绑到 `c33861aa` 及其锁文件摘要，`valid_until` 延到 2026-11-10T05:13:39Z；`supply-chain-gates.spec.mjs` 钉值同步；新增冻结回执 `docs/evidence/security/20261027-production-advisory-remediation.json`（修复前 CI 上的 `BASELINE_STALE`/13 条 → 修复后 `FRESH`/0 条）。
+  - 基线重绑到 `c33861aa` 及其锁文件摘要，`valid_until` 延到 2026-11-10T05:13:39Z；`supply-chain-gates.spec.mjs` 钉值同步；新增冻结回执 历史记录（修复前 CI 上的 `BASELINE_STALE`/13 条 → 修复后 `FRESH`/0 条）。
   - Copy fixed-source 回执重签（`HASH_ONLY`）。
 - 测试：`pnpm --filter @global/api build` 绿；`pnpm --filter @global/api test` 10,327 passed（本机缺 Chrome 的 2 个用例在装上 Chrome 后单独验证 52/52）；`pnpm governance:verify` 绿；`supply-chain-audit verify` 为 `PASS_CLEAR`；`validate-sources` 为 `DEPENDENCY_SOURCES_TRUSTED`。
 - 未做：本轮只升级受 advisory 影响的五条依赖线，没有做每月一次的 `pnpm update -r` 全量 minor/patch 批量升级（留给 11 月的月度刷新），也未动 NestJS、astro 等大版本。
@@ -4241,7 +4241,7 @@
 - 改动：
   - 锁文件自 10-10 月度刷新（#624）以来没有变动，按 [依赖刷新 runbook](../backend/dependency-refresh.md) §4 只做到期续期：基线改绑到当时的 main 提交 `6f95c44e`，`valid_until` 延至 2026-11-02T11:27:18Z。
   - `scripts/supply-chain-gates.spec.mjs` 同步钉住的基线提交与 `REPOSITORY_BASELINE_NOW`。
-  - 新增 [冻结证据](../evidence/security/20261019-baseline-renewal.json)，[安全门](../security/README.md) 与证据索引各加一条记录。
+  - 新增 冻结证据，[安全门](../security/README.md) 与证据索引各加一条记录。
   - [依赖刷新 runbook](../backend/dependency-refresh.md) 改正两处：§2 原写「过期后所有 PR 都失败，包括续期 PR 自身」，实际上依赖输入未变的 PR 判为 `IDENTICAL_TO_TRUSTED_BASE`、不读基线；§4 到期续期的先例原写 #542，它其实是锁文件变动后的重新绑定、没有延长有效期，改为 #624 与本次。
 - 测试：官方 registry 生产审计零 advisory（831 个依赖），`supply-chain-audit.mjs verify` 为 `PASS_CLEAR`，新旧绑定下的 `baseline-freshness` 都是 `FRESH`；直接调用 `evaluateProductionAuditBaselineFreshness` 投影，旧基线在 10-24T13:59:33.999Z 还是 `FRESH`、13:59:34.000Z 起 `BASELINE_EXPIRED`，新基线到 11-02T11:27:18Z 前保持 `FRESH`；含开发依赖的全量审计只有 main 上已开的两条开发告警（Dependabot #80、#118），没有新增；`supply-chain-gates.spec.mjs` 27/27 通过。
 - 未做：不升级任何依赖，11 月的月度批量刷新另行立项，须在 11-02 前合入或再续期一次。`baseline-freshness` 命令行的 `--observed-at` 只写进回执、不参与有效期判断，这次没有改。
@@ -4264,7 +4264,7 @@
   - 新增 `apps/api/src/temporal/upstream-unavailable-retry.ts`：对 `definiteModelFailureCode` 判定的确定失败，活动抛出带 `nextRetryDelay` 的可重试 `ApplicationFailure`；其余错误原样抛出（504/524 超时、4xx、截断流、控制错误、无法重放的操作），行为不变。等待按活动自己的重试策略算：最后一次重试前等 25 分钟，更早的等 5 分钟；次数取重试策略的 `maximumAttempts`，并以账本上限 3 封顶（策略没报上来时也按 3）。所以 3 次尝试的查询与 fit 等 5 + 25 分钟，2 次尝试的官网画像等 25 分钟，都远在发现 run 3 小时准入租约之内。
   - `discovery.activities.ts` 的四处重抛改用它：executeQuery 的数据源控制错误、executeQuery 词表归一没被吸收的错误（5xx 照旧降级为内置词表；429 与网关拒绝连接原来 3 秒内用完 3 次尝试）、qualifyFitForRun 停止 fit 的错误、profileWebsitesForRun 的控制错误。workflow 的重试策略与尝试次数都没改。
   - 官网画像阶段因非控制错误提前结束（workflow 吞掉失败、fit 照常判定余下公司）时，run 不再报 `DONE`：`resolveRunStatus` 新增 `profileStageFailed`，至少判 `PARTIAL`，`stats.websiteProfile.stageFailed = true`（只在发生时出现）。原来画像被腰斩时 run 照样报 DONE；fit 现在会等上游恢复，这种情况更容易出现，所以一起修。`workspace-authority.workflow.spec.ts` 里锁住旧行为（后一批画像失败仍 DONE）的用例相应改为 PARTIAL。
-  - 开发快速通道的发现 run 执行超时 185 → 215 分钟（3 小时租约 + 最长 30 分钟等待 + 5 分钟收尾），免得 run 在等待中被整个 workflow 超时、停在 RUNNING 不收尾。环境一致性指纹不受影响（`environment-parity-policy.mjs` 通过）。
+  - 开发快速通道的发现 run 执行超时 185 → 215 分钟（3 小时租约 + 最长 30 分钟等待 + 5 分钟收尾），免得 run 在等待中被整个 workflow 超时、停在 RUNNING 不收尾。环境一致性指纹不受影响（原检查脚本 通过）。
   - 文档：`packages/contracts/INTEGRATION.md` 的 run 状态补上 `FAILED`；写明模型上游不可用会让整条查询失败（不是只跳过那个域名），等待间隔，画像阶段提前结束判 PARTIAL；更正「计划保持 READY 可以重跑」：同一计划再执行会得到 409 `EXECUTION_BUDGET_GRANT_REUSED`（xin 2026-10-19 实测）。`docs/backend/dev-fast-lane.md` 同步新超时。
 - 测试：
   - 先 RED 后 GREEN。新增 `upstream-unavailable-retry.spec.ts`，共 28 例：
@@ -4356,7 +4356,7 @@
 
 - 起因：#652 收窄时，把「流在首个输出之前失败不释放预留」写成了暂缓措施，理由是现役 new-api 会对它回 HTTP 200 并按估算输入 token 计费，要等 mlhjyx/new-api#3 上线后再加回。W12 已于 2026-10-15 上线（new-api 6ea085c6，镜像由 #661 钉住）：首字节之前的失败现在由 new-api 回可重试的 HTTP 502、不计费，backend 的分类器本来就把 502 当作确定失败释放。
 - 改动：只改文字，代码行为不变。
-  - 流式失败仍然不释放，`execution-authority-policy.mjs` 的反向检查也保留。理由改为：以流式失败到达 backend 的，都发生在首字节之后，可能已计费；即使 new-api 回退到旧镜像，照旧结算也不会少记。
+  - 流式失败仍然不释放，原检查脚本 的反向检查也保留。理由改为：以流式失败到达 backend 的，都发生在首字节之后，可能已计费；即使 new-api 回退到旧镜像，照旧结算也不会少记。
   - 同步修改的地方：`definite-model-failure.ts`、`settled-model-failure.ts` 的说明，两个 spec 的注释，策略报错文字，AGENTS §8，执行预算设计文档。
 - 测试：execution-authority-policy PASS；治理 spec 29 项、网关 / 处置合同 / discovery 单测 1351 项通过；Copy 回执 UNCHANGED；受保护文件没有改动。
 - 未做：首字节之前失败的对账日志 `NEWAPI_FIRST_BYTE_UNBILLED` 还没有真实触发的记录（openox 仍在返回 503，那是 HTTP 错误，不是断流），恢复后由运行时会话核对。
@@ -4403,12 +4403,12 @@
 
 - 起因：#658 的过渡放行写成了「直接改 `changelog.md` 也算满足」，并且对任何 PR 都放行、没有终点，只能等仓外指令改掉。修复增量复审回放了 main 最近 40 个合入：36 个只改 `changelog.md`，规则实际上只剩一条 warning。复审建议按分支切出的位置放行：不看时钟，不写死 SHA，结果可复现，过渡会自然结束。第一版只看合并基点，二轮复审发现旧分支一旦 merge 进 main，合并基点就变成带 README 的 main，放行随之丢失，报错还说它是规则合入后切出的；唯一在途的旧分支（草稿，与 main 冲突）合入前必须先并入 main，正好会踩到。
 - 改动：
-  - `scripts/governance-changelog-fragments.mjs`：新增 `branchPredatesFragmentRule`。它用 `rev-list --boundary base..head` 找出分支离开 base 的所有分叉点，只要有一个分叉点里没有片段 README，就算规则合入前切出的分支。merge 进 main 后原来的分叉点还在（不论 merge 时谁是第一个父提交），放行保留；rebase 会把分叉点挪到新 main，之后只能写片段。分叉点找不到（无关或浅历史）或目录树读不出时失败，不放行；读树改用 `ls-tree`，路径缺失与读取出错不再混为一谈。`fragmentRequirement` 新增 `changelogEditAccepted` 参数，默认不放行。`require` 只对旧分支放行直接改 `changelog.md`（附 warning）；之后切出或 rebase 过的分支这样做会失败，报错提示把条目挪进片段。
+  - 原检查脚本：新增 `branchPredatesFragmentRule`。它用 `rev-list --boundary base..head` 找出分支离开 base 的所有分叉点，只要有一个分叉点里没有片段 README，就算规则合入前切出的分支。merge 进 main 后原来的分叉点还在（不论 merge 时谁是第一个父提交），放行保留；rebase 会把分叉点挪到新 main，之后只能写片段。分叉点找不到（无关或浅历史）或目录树读不出时失败，不放行；读树改用 `ls-tree`，路径缺失与读取出错不再混为一谈。`fragmentRequirement` 新增 `changelogEditAccepted` 参数，默认不放行。`require` 只对旧分支放行直接改 `changelog.md`（附 warning）；之后切出或 rebase 过的分支这样做会失败，报错提示把条目挪进片段。
   - 片段 README 与 `CONTRIBUTING.md` 的「过渡」改为按分叉点，写明旧分支并入 main 要用 merge、不要 rebase；补一条：检查只管代码 PR 有没有片段，不禁止改 `changelog.md`。README 还补半句：`apps/`、`packages/` 下的 Markdown 也算代码路径（复审 N4）。
-  - `docs/governance/docs-verification.md`：§2 的检查说明、§4 的例外行改为新的放行条件；关闭条件改成可执行的检查：`gh pr list --state open` 的每个 PR 运行 `require` 都不再打印 cut-before warning。
+  - 历史记录：§2 的检查说明、§4 的例外行改为新的放行条件；关闭条件改成可执行的检查：`gh pr list --state open` 的每个 PR 运行 `require` 都不再打印 cut-before warning。
   - `docs/backend/ci-merge-automation.md`：汇编步骤加第 5 步，给出上述检查的命令；「冲突」改为旧 PR 用 merge 解冲突、不要 rebase；「回退」不再说片段检查本来就接受直接改 `changelog.md`（复审 N1）。
-  - `.github/workflows/governance.yml`：`require` 一步的注释不再说改 changelog 总能满足。
-- 测试：`node --test scripts/governance-changelog-fragments.spec.mjs` 40 项通过。先红后绿：
+  - 原检查脚本：`require` 一步的注释不再说改 changelog 总能满足。
+- 测试：`node --test 历史记录` 40 项通过。先红后绿：
   - 旧分支 merge 进 main（分支在前、main 在前两种父提交顺序），`require` 退出码 0 且带 cut-before warning，修复前退出码 1；
   - 旧分支 rebase 到新 main 后，`require` 退出码 1，报错写明 rebase；
   - 分叉点找不到、基点不存在、分叉点目录树被删时 `branchPredatesFragmentRule` 抛错，修复前目录树读不出被当成旧分支放行；
@@ -4434,8 +4434,8 @@
   - **ai_trace**：失败的非付费调用在 `meta` 里写 `budgetOperationId` 与 `budgetDisposition`（`RELEASED_CONTROL_DENIAL` / `RELEASED_DEFINITE_FAILURE` / `SETTLED_NO_RESULT`），每次失败都能追到账本行；`ProviderHttpError` 的 `errorMessage` 带上状态码（`ProviderHttpError:HTTP_503`）。
   - **broker**：能证明一个物理请求都没发出时释放预留——平台工具的调度器从未进入；或工作区工具声明了 `physicalWireObservation: "before_each_wire"`（每个物理请求前都调用 `ctx.beforePhysicalWire`）而 broker 注入的观察钩子从未被调用。声明的工具：`http.get`、`crawl4ai.render`、`tradefair.algolia`、`mapyourshow.fetch`、`sanctions.download`。没有声明的工具与付费路径不变。
   - **账本**：迁移 `20261015045032_tool_budget_released_rereserve` 给 `tool_budget_operation` 加 `attempt`（1..3）；`reserve` 遇到同 key 的 RELEASED 行且 `attempt < 3` 时重新打开同一行（`attempt + 1`、回到 RESERVED、按新额度做与新插入相同的额度检查与 DENIED/exhausted 处理），id 不变，`(account_id, generation, operation_key)` 仍唯一；RESERVED、RESULT_UNKNOWN、SETTLED（有无结果都一样）以及第 3 次的 RELEASED 照旧 `REPLAY`。
-  - **治理声明**：`durable-result-strategies.json` 的 `resultDisposition` 升到 `execution-result-disposition/v2`，新增 `definite_failure`，`automaticPhysicalRetryAllowed` 从 `false` 改为 `"DEFINITE_FAILURE_BEFORE_OUTPUT_ONLY"`，并声明 `definiteFailureStatus: RELEASED`、`maxReservationAttempts: 3`；`execution-authority-policy.mjs` 按新口径逐值校验，并要求迁移里有 3 次上限与「只有 RELEASED 可再预留」、分类器排除 504/524，并且在 new-api#3 上线前不得引用 `ProviderTransportError`/`ProviderOutputError`（即不得释放任何流式或输出失败）。`domain-ack-contract.ts` 的处置合同同步到 v2：只有 `definite_failure` 可以 `automaticPhysicalRetryAllowed: true`。AGENTS.md §8 与执行预算设计文档同步口径。
-  - 受保护文件 `router-model-gateway.ts`、`tool-broker.ts` 重钉指纹，复核追加到 `docs/evidence/execution-authority-fence-review-20261001.md`。`schema.prisma` 变更后 Copy 回执重签（HASH_ONLY）。CI 的 PostgreSQL 步骤加跑新的账本真库用例。
+  - **治理声明**：`durable-result-strategies.json` 的 `resultDisposition` 升到 `execution-result-disposition/v2`，新增 `definite_failure`，`automaticPhysicalRetryAllowed` 从 `false` 改为 `"DEFINITE_FAILURE_BEFORE_OUTPUT_ONLY"`，并声明 `definiteFailureStatus: RELEASED`、`maxReservationAttempts: 3`；原检查脚本 按新口径逐值校验，并要求迁移里有 3 次上限与「只有 RELEASED 可再预留」、分类器排除 504/524，并且在 new-api#3 上线前不得引用 `ProviderTransportError`/`ProviderOutputError`（即不得释放任何流式或输出失败）。`domain-ack-contract.ts` 的处置合同同步到 v2：只有 `definite_failure` 可以 `automaticPhysicalRetryAllowed: true`。AGENTS.md §8 与执行预算设计文档同步口径。
+  - 受保护文件 `router-model-gateway.ts`、`tool-broker.ts` 重钉指纹，复核追加到 历史记录。`schema.prisma` 变更后 Copy 回执重签（HASH_ONLY）。CI 的 PostgreSQL 步骤加跑新的账本真库用例。
 - 测试：
   - 先写失败测试，确认红后再实现，改动后全部通过：
     - 网关 24 项新用例，改动前 22 项红（10 类释放、11 类照旧结算、预算余额回到原值）；「修复调用遇 503 照旧结算」「平台出网照旧结算」两项改动前就成立，锁住边界。收窄时三种流式用例移到「照旧结算」，另加 HTTP 504、524 两项「照旧结算」，收窄前这 5 项红；处置合同把流式码加进拒收列表，收窄前红。
@@ -4450,7 +4450,7 @@
   - `crawl4ai.fetch` 没有把 `beforePhysicalWire` 传给 robots 与爬虫，所以不声明；本地 crawl4ai 服务回 5xx（请求已发出）是否也算「确定失败」需要单独决定。
   - 付费路径（Site Builder R4-B 账本）不变。
   - 重新打开的行保留首次的 `created_at`；如果 PR-2 按年龄判定超龄，需要另记每次预留的时间。
-  - 流在第一个输出之前失败暂不释放，等 mlhjyx/new-api#3 上线后单独加回（同时改 `execution-authority-policy.mjs` 的反向检查）。
+  - 流在第一个输出之前失败暂不释放，等 mlhjyx/new-api#3 上线后单独加回（同时改 原检查脚本 的反向检查）。
   - 迁移原名 `20261014095011`，排在 #654 的 `20261014120000` 之前；为避免分班上线时 `migration_revision` 与最新执行的迁移不一致，改名为 `20261015045032`，SQL 不变。
 
 ## 2026-10-14 · Keep a reused artifact object alive until its latest manifest expires, and record every object version for erasure (#647)
@@ -4563,7 +4563,7 @@
 
 ## 2026-10-14 · Let one development workspace run its acquisition workflows on a source-built worker while the attested API keeps serving
 
-- 起因：改获客的 worker 侧代码后，每次都要发布并切换后端镜像才能在本机验证。目标是只在 development、只对一个测试 workspace，让入驻理解、发现 run 与资格判定跑在源码 customer worker 上，管理态受证 API 继续承担全部 HTTP、readiness 与 relay，管理态受证 worker 继续服务其余 workspace；pilot/production 不受影响且 fail closed。设计与复核调整见[落地设计](../superpowers/plans/2026-10-14-dev-fast-lane.md)，运维步骤见[开发快速通道](../backend/dev-fast-lane.md)。
+- 起因：改获客的 worker 侧代码后，每次都要发布并切换后端镜像才能在本机验证。目标是只在 development、只对一个测试 workspace，让入驻理解、发现 run 与资格判定跑在源码 customer worker 上，管理态受证 API 继续承担全部 HTTP、readiness 与 relay，管理态受证 worker 继续服务其余 workspace；pilot/production 不受影响且 fail closed。设计与复核调整见落地设计，运维步骤见[开发快速通道](../backend/dev-fast-lane.md)。
 - 改动：
   - **开关**（`runtime/dev-fast-lane.ts`）：`RUNTIME_DEV_FAST_LANE_WORKSPACE_ID`（一个小写 UUID，既是开关又是唯一 workspace）、`RUNTIME_DEV_FAST_LANE_TEMPORAL_ADDRESS`（只接受 loopback）、`RUNTIME_DEV_FAST_LANE_SCHEMA_DIGEST`（车道 worker 用）。唯一解析器在 test/pilot/production 下见到任何一个就抛 `DEV_FAST_LANE_FORBIDDEN_OUTSIDE_DEVELOPMENT`；API 与 worker 都在启动最早处解析。compose 只把前两个转发给 `api` 服务，默认空。
   - **路由**（`outbox-relay.service.ts`、新 `temporal/dev-fast-lane-temporal.client.ts`）：只有车道 workspace 的 `CompanyProfileCreated`、`DiscoveryRunRequested`、`QualifyRequested` 改投开发用 Temporal 的 `understanding-dev-fast-lane-<id>` 队列，带执行超时（发现 185 分钟，其余 30 分钟），workflowId、reuse policy 与参数不变；车道命令单独成批，由 relay 主循环之外的车道 pass 投递，主循环与 `OUTBOX_RELAY` 心跳不等它。每次连接、每次启动最多 5 秒；连不上就关闭连接、冷却 30 秒，冷却期间不查询也不投递车道命令。所以开发用 Temporal 不可达时，车道命令既占不满主批次，也拖不慢心跳、readiness 和其他 workspace 的投递。开关为空时主查询与投递逐字不变。原生 Temporal 的机器授权器把 customer 队列钉死为 `understanding`，所以车道不用它。
@@ -4666,13 +4666,13 @@
 
 - 起因：2026-10-13 未完成任务评审稿 §3.2 核实 12 份权威文档过时——`docs/status/current.md` 停在 2026-09-20、仍写「推进 R4 到最终 hosted」（与 PRD4-D2 相反）；`release-plan.md` 仍以 Pilot 3-A 的「zero model / paid / send」「named-person collection disabled」为约束；ADR 与冲突登记没有任何 2026-10-10 起的决定；7 个计划生命周期头过期；AGENTS §7 的晋级门已成死锁却无记录。
 - 改动（纯文档，不改代码、脚本、迁移与机器合同）：
-  - `docs/status/current.md` 重写为一页 RL1 当前状态，按「做了什么（四态）/ 证据 / 谁验收 / 怎么回退」组织：11 次验收 run 全 FAILED 及逐次倒下阶段与修复 PR、评分与制裁门从未在验收数据上执行、可达性结构上为 0、GrowthOS 自 09-01 起从未 ACK、卖方入驻官网抓取自 08-24 被 HOLD、生效决定与在途 PR。G0–G7 表与 platform-writer 历史费用段保留。2026-09-20 旧正文原文移入 [`docs/archive/status/current-20260920.md`](../archive/status/current-20260920.md)（successor 指针：status 的「历史（2026-09-20 核验）」一节）。
+  - `docs/status/current.md` 重写为一页 RL1 当前状态，按「做了什么（四态）/ 证据 / 谁验收 / 怎么回退」组织：11 次验收 run 全 FAILED 及逐次倒下阶段与修复 PR、评分与制裁门从未在验收数据上执行、可达性结构上为 0、GrowthOS 自 09-01 起从未 ACK、卖方入驻官网抓取自 08-24 被 HOLD、生效决定与在途 PR。G0–G7 表与 platform-writer 历史费用段保留。2026-09-20 旧正文原文移入 历史记录（successor 指针：status 的「历史（2026-09-20 核验）」一节）。
   - `release-plan.md` 头部加覆盖横幅与 RL1–RL6 结构（只列退出指标名称）；稳定路线的结构契约测试不允许新增标题，所以放在横幅里。
   - ADR registry：ADR-001…024 行首补状态字，说明 Site 线 D9/D13 与 PRD 4.0 同号异义并改用 `PRD4-` 前缀，新增「PRD 4.0 决定」一节（PRD4-D2、D3、D9、D14、D16 与 PRD4-BI14 可达性改为公司级联系路径）。
   - 冲突登记 §11.1 登记 PRD4-D1…D19 的状态与拍板日期。
   - 计划生命周期：10-09 三份与 10-10 平台 schedule 设计改 `CLOSED`（#619/#621、#618/#623、#617、#629），09-13 两份与 09-19 一份 R4 计划改 `SUPERSEDED`（PRD4-D2）。
   - AGENTS §6 登记制裁运营刷新例外；§7 登记 PILOT/GA 晋级门死锁（approval/readback 回读器已由 #566 移除，`scripts/governance-delivery-contracts.mjs` 恒阻断），指向待拍板的 PRD4-D12，不改脚本。
-  - CONTRIBUTING（DEC-AIDEV-004、5 项必需检查、合入即删 worktree、去掉 Codex 自动审查）、`packages/contracts/INTEGRATION.md`（删 dev base64 token 与 sandbox 段，交付对象改为 GrowthOS + 周报 CSV，事件按注册表分集成事件与内部命令）、导航指南模块地图、architecture/current（头部 20 条 Site / Copy 历史横幅原文移入 [`docs/archive/architecture/current-site-builder-banners-20260809.md`](../archive/architecture/current-site-builder-banners-20260809.md)；§6 事件以 `event-registry.ts` 为准，6 个内部命令 / 10 个集成事件）。
+  - CONTRIBUTING（DEC-AIDEV-004、5 项必需检查、合入即删 worktree、去掉 Codex 自动审查）、`packages/contracts/INTEGRATION.md`（删 dev base64 token 与 sandbox 段，交付对象改为 GrowthOS + 周报 CSV，事件按注册表分集成事件与内部命令）、导航指南模块地图、architecture/current（头部 20 条 Site / Copy 历史横幅原文移入 历史记录；§6 事件以 `event-registry.ts` 为准，6 个内部命令 / 10 个集成事件）。
 - 验证：`pnpm docs:verify` 通过；`governance-document-drift`、`governance-contracts`、`environment-parity-policy`、`model-candidate-baseline` 四个 spec 共 336 项通过；`gctl check` 通过（见 PR）。
 - 未做：
   - PRD 4.0 本体仍在私有目录（PRD4-D10 未拍板），本条只回写仓内文档；L0 宪章里与 D16、D13、D7 相矛盾的段落要在 PRD 4.0 里同步。
@@ -4721,7 +4721,7 @@
 - 被替换的旧设计：本 PR 前一条记录里的 `s3:prefix` = `generic-operation-results/v1/final/personal-data/*` → 完整键模式；「删除回执不带 VersionId 一律失败」→ 读回确认；「一次尝试不限时，超时即工作流失败」→ 60 秒预算 + 超时退避重放。
 - 未做：
   - 版本多到 60 秒内连标签都读不完的键（按单请求上限 2.5 秒约 23 个版本，正常延迟下远多于此）每次都在删除前用完预算、不会有进展，会按退避一直重试（命令表 attempt 递增、可见）。为保住「先确认全部标签再删」的整键拒绝语义，没有改成边读边删。
-  - `docs/implementation-records/generic-operation-artifact-replay.md` 第 106 行仍写清理 principal 没有列出权限；它是历史实施记录，不改。
+  - 历史记录 第 106 行仍写清理 principal 没有列出权限；它是历史实施记录，不改。
 
 - 第二轮复审（修复增量）：
   - MEDIUM：上一条「只匹配完整键」用的是普通 `StringLike`。同一请求可以重复 `prefix` 参数，MinIO 只要任一个值匹配就放行，而 ListObjectVersions 按第一个值列出，所以「短前缀 + 完整键」仍能列出全部个人数据键（复审在一次性 MinIO 上实测）。
@@ -4736,19 +4736,19 @@
   - ruleset 的 strict 在 2026-09-21 已关闭，这些并入不是 GitHub 要求的，只是为了解冲突。2026-10-14 起草时有 8 个在途 PR（#597、#646–#652）改 `changelog.md`；2026-10-15 开这个 PR 时还剩 2 个（#597、#651）。
   - 被替换的设计：「单文件 changelog，每个 PR 直接插入小节」（Codex 时期沿用至今）。冲突是这个设计的结构性结果，与 PR 内容无关，在途 PR 越多越严重，所以整体替换，不再靠「插到当天末尾」之类的约定减轻。
 - 改动：
-  - **片段目录** `docs/roadmap/changelog.d/`：每个 PR 放一个 `<YYYY-MM-DD>-<slug>.md`，frontmatter 写 `date` / `pr` / `title`，正文依次写起因 / 改动 / 测试 / 未做。目录 README 写明格式、何时必需、slug 取分支 topic 以免撞名、汇编方法。`pr` 可以留空：汇编时从加入片段的 squash 提交标题里的 `(#N)` 取，不必为补 PR 号再推一次（本条目就留空）。
-  - **校验** `scripts/governance-changelog-fragments.mjs`：文件名、frontmatter（只允许三个键、日期须为真实日期且与文件名一致、PR 号为正整数或空、标题不带 `#` 与 `(#N)`）、正文四项的顺序与内容、正文不得有一二级标题、目录里只能有 README 与片段。`pnpm docs:verify` 调用它（`scripts/verify-docs.mjs`），片段改由 frontmatter 承担元数据，免去 `docs/roadmap/` 的「生命周期」行要求。报错直接给出应写成的样子：键名大写、冒号后缺空格、缩进、BOM 各有自己的提示，正文错误给文件里的行号，缺顶层条目时说明顶层条目的写法。
-  - **必需检查**：同一脚本的 `require` 子命令按 `git diff --name-status --no-renames <base>...<head>` 判断：改了 `apps/`、`packages/`、`scripts/`、`infra/` 任一路径或根目录的构建与运行时文件（`CODE_ROOT_FILES`，见下文复审一轮）时，必须新增或修改一个片段；只删片段、只改 README 不算。`governance.yml` 的 checkout 改为 `fetch-depth: 0`，新增只在 `pull_request` 上运行的一步（push 到 main 时跳过），传 `base.sha` 与 PR 的 `head.sha`，并用 `!cancelled()` 让它与 `governance:verify` 在同一轮里各自报错；算不出 diff 时失败而不是放行。
+  - **片段目录** 原检查脚本：每个 PR 放一个 `<YYYY-MM-DD>-<slug>.md`，frontmatter 写 `date` / `pr` / `title`，正文依次写起因 / 改动 / 测试 / 未做。目录 README 写明格式、何时必需、slug 取分支 topic 以免撞名、汇编方法。`pr` 可以留空：汇编时从加入片段的 squash 提交标题里的 `(#N)` 取，不必为补 PR 号再推一次（本条目就留空）。
+  - **校验** 原检查脚本：文件名、frontmatter（只允许三个键、日期须为真实日期且与文件名一致、PR 号为正整数或空、标题不带 `#` 与 `(#N)`）、正文四项的顺序与内容、正文不得有一二级标题、目录里只能有 README 与片段。`pnpm docs:verify` 调用它（原检查脚本），片段改由 frontmatter 承担元数据，免去 `docs/roadmap/` 的「生命周期」行要求。报错直接给出应写成的样子：键名大写、冒号后缺空格、缩进、BOM 各有自己的提示，正文错误给文件里的行号，缺顶层条目时说明顶层条目的写法。
+  - **必需检查**：同一脚本的 `require` 子命令按 `git diff --name-status --no-renames <base>...<head>` 判断：改了 `apps/`、`packages/`、`scripts/`、`infra/` 任一路径或根目录的构建与运行时文件（`CODE_ROOT_FILES`，见下文复审一轮）时，必须新增或修改一个片段；只删片段、只改 README 不算。原检查脚本 的 checkout 改为 `fetch-depth: 0`，新增只在 `pull_request` 上运行的一步（push 到 main 时跳过），传 `base.sha` 与 PR 的 `head.sha`，并用 `!cancelled()` 让它与 `governance:verify` 在同一轮里各自报错；算不出 diff 时失败而不是放行。
   - **过渡**：直接改 `changelog.md` 的 PR，`require` 照样放行，只在日志里出一条 `::warning::` 指向片段格式，在途 PR 不会因此变红、也不必返工。放行不看 PR 何时开，关闭条件见下文复审一轮。
-  - **汇编** `scripts/changelog-assemble.mjs`（`--dry-run` 只列不写）：按日期倒序插入，同一天的条目接在当天已有小节之后、按 PR 号升序；片段里按片段目录写的相对链接改写成从 `changelog.md` 出发的路径；写入后删除片段。任何片段不合格时什么都不写。每班发版列车的 PR 合完后，由当班负责合并的开发代理运行一次，单独作为 `docs(changelog)` PR 提交，不由 bot 直接提交 main。
+  - **汇编** 原检查脚本（`--dry-run` 只列不写）：按日期倒序插入，同一天的条目接在当天已有小节之后、按 PR 号升序；片段里按片段目录写的相对链接改写成从 `changelog.md` 出发的路径；写入后删除片段。任何片段不合格时什么都不写。每班发版列车的 PR 合完后，由当班负责合并的开发代理运行一次，单独作为 `docs(changelog)` PR 提交，不由 bot 直接提交 main。
   - 规则同步：`AGENTS.md` §9、`CONTRIBUTING.md` 新增「Changelog 片段」一节、PR 模板加一项勾选、`changelog.md` 开头加写法变更说明；`docs/backend/ci-merge-automation.md` 新增「Changelog 片段的汇编」一节（谁、何时、四步、冲突处理、回退），原来那句「changelog 冲突」指向它。本条目是第一个片段。
 - 测试：
-  - 先写 `scripts/governance-changelog-fragments.spec.mjs` 的 22 项用例，实现前因模块不存在整体失败；工作流与 `verify-docs` 接线的 2 项在改这两个文件之前单独失败过。复审时再加 4 项、并在 2 项里加断言（可读报错 3 项、汇编步骤写进合并流程文档 1 项；过渡期 warning、单个片段的单数措辞），先跑出 6 项失败，修好后 26 项全部通过：
+  - 先写 原检查脚本 的 22 项用例，实现前因模块不存在整体失败；工作流与 `verify-docs` 接线的 2 项在改这两个文件之前单独失败过。复审时再加 4 项、并在 2 项里加断言（可读报错 3 项、汇编步骤写进合并流程文档 1 项；过渡期 warning、单个片段的单数措辞），先跑出 6 项失败，修好后 26 项全部通过：
     - 解析：完整片段、`pr` 留空或缺省、带引号与含冒号的标题；22 种畸形输入各报自己的错误码；额外顶层条目、ASCII 冒号与代码块里的 `##` 不误报；键名大写、冒号后缺空格、无法解析的行、BOM、正文二级标题的行号、`* 起因：` 与非法文件名各自给出可照做的提示；
     - 必需判定：四个前缀各自触发；新增或修改片段、改 `changelog.md` 都算满足；只删片段、只改 README、纯文档与 `.github/` 改动的各自结论；
     - 汇编：跨日倒序、同日接在已有条目之后并按 PR 号升序、无 PR 号排最后；没有片段时输出与输入逐字节相同；早于所有条目的片段落在无日期的旧尾部之前；相对链接改写；
     - 临时 git 仓库里的两个命令：`require` 在 main 于分叉后前进时只看 PR 自己的改动，加片段前失败、加片段后通过，只改 `changelog.md` 的旧式 PR 通过并带 warning，base 不存在时失败；汇编命令 `--dry-run` 不写文件，从 squash 提交补上 PR 号，取不到时不带号并提示，片段不合格时不动任何文件、修好后正常写入；
-    - 本仓的片段合格；`governance.yml` 的步骤形状、`verify-docs` 的接线、合并流程文档里的汇编一节。
+    - 本仓的片段合格；原检查脚本 的步骤形状、`verify-docs` 的接线、合并流程文档里的汇编一节。
   - 该 spec 由 `scripts/governance-contracts.spec.mjs` 引入，随 `governance:verify` 在 CI 的 governance 工作流与 `docs:verify` 中运行。
   - 过渡期回放：对 2026-10-15 的 2 个在途 PR（#597、#651）跑 `require`，都因改了 `changelog.md` 通过；对 main 最近 60 个 squash 提交逐个回放，56 个通过、2 个纯文档不需要（#625、#626），2 个只改测试且当时没写 changelog 的（#634、#637）在新规则下需要补片段。
   - 对本仓真实 `changelog.md` 预演汇编（在副本上运行）：本片段落在 2026-10-14 最后一节（#655）之后、2026-10-13 之前，其余内容逐字节不变。
@@ -4761,9 +4761,9 @@
   - fork 来的 PR 可以连同检查脚本一起改，这一步和其他 `pull_request` 检查一样只防遗漏、不防恶意。
   - 仓外的 `/global/CLAUDE.md` §7 与派活脚本里「在 changelog.md 当天小节末尾新增小节」的写法，要在本 PR 合入后改成写片段，不在本 PR 内。
 - 复审一轮（#658 独立复审 1 条 MEDIUM、5 条 LOW）：
-  - 起因：复审指出片段的生命周期豁免硬编码在 `verify-docs.mjs`、没进机器政策也没登记例外，治理页 `docs/governance/docs-verification.md` 不知道新检查的存在（M1）；汇编按最早一次加入提交取 PR 号，片段名在汇编后被重用会拿到旧 PR 号（L1）；没有用例钉住三点 diff（L2）；过渡放行的 warning 暗示有开 PR 日期判断、实际没有，也没有关闭条件（L3）；`Dockerfile`、`runtime-entrypoint.mjs` 等根目录运行时文件不在必需范围（L4），#661 就是只改根目录 `docker-compose.yml` 的 PR；尖括号目标、单引号标题与引用式定义的相对链接汇编时不改写（L5）。
+  - 起因：复审指出片段的生命周期豁免硬编码在 原检查脚本、没进机器政策也没登记例外，治理页 历史记录 不知道新检查的存在（M1）；汇编按最早一次加入提交取 PR 号，片段名在汇编后被重用会拿到旧 PR 号（L1）；没有用例钉住三点 diff（L2）；过渡放行的 warning 暗示有开 PR 日期判断、实际没有，也没有关闭条件（L3）；`Dockerfile`、`runtime-entrypoint.mjs` 等根目录运行时文件不在必需范围（L4），#661 就是只改根目录 `docker-compose.yml` 的 PR；尖括号目标、单引号标题与引用式定义的相对链接汇编时不改写（L5）。
   - 改动：
-    - M1：豁免移进 `docs-verification-policy.json` 的 `lifecycleRequired.frontmatterFragmentDirectories`，`verify-docs.mjs` 改用 `lifecycleExemptFragment(policy, path)`，删掉该项片段就重新要求生命周期行；政策列了 `changelog.d` 以外的目录时报 `CHANGELOG_FRAGMENT_POLICY`。治理页 §1 写明 governance 工作流在 `pull_request` 上多跑 `require` 一步，§2 新增「Changelog 片段格式」「代码 PR 的 changelog 片段」两行，§3 写明政策豁免，§4 登记两条例外（片段免生命周期行、过渡放行），各带风险、Owner、关闭条件与 successor。
+    - M1：豁免移进 历史记录 的 `lifecycleRequired.frontmatterFragmentDirectories`，原检查脚本 改用 `lifecycleExemptFragment(policy, path)`，删掉该项片段就重新要求生命周期行；政策列了 原检查脚本 以外的目录时报 `CHANGELOG_FRAGMENT_POLICY`。治理页 §1 写明 governance 工作流在 `pull_request` 上多跑 `require` 一步，§2 新增「Changelog 片段格式」「代码 PR 的 changelog 片段」两行，§3 写明政策豁免，§4 登记两条例外（片段免生命周期行、过渡放行），各带风险、Owner、关闭条件与 successor。
     - L1：`prFromHistory` 改取最近一次加入该文件的提交；片段 README 改正「同日同 slug 必然冲突」的说法（前一个片段已汇编时不冲突）。
     - L3：warning 改为「只在过渡期接受」，不再说「规则生效前开的 PR」；放行处加注释，关闭条件写进治理页 §4、片段 README 与 `CONTRIBUTING.md`：仓外 `/global/CLAUDE.md` §7 与派活脚本改为写片段后，删除 `|| changelogEdited`。
     - L4：新增 `CODE_ROOT_FILES`（`.dockerignore`、`Dockerfile`、`docker-compose.yml`、`eslint.config.mjs`、`nx.json`、`package.json`、`pnpm-lock.yaml`、`pnpm-workspace.yaml`、`runtime-entrypoint.mjs`、`tsconfig.base.json`），只认根目录同名文件；`AGENTS.md` §9、`CONTRIBUTING.md`、PR 模板、片段 README 与工作流注释同步。根目录 `package.json` 与 `pnpm-lock.yaml` 原先在「未做」里被排除，这次一并纳入：它们进运行时镜像，改它们的 PR 本来就要有人补 Copy 重签。
@@ -5084,7 +5084,7 @@
   - 新部署设置 `MODEL_IDENTITY_SUBSTITUTES`（`model-gateway/model-identity-substitutes.ts`）：逗号分隔的「请求>接受」对，默认不设置即关闭。只能开启代码里审查过的组合，目前只有 `deepseek-v4-pro>deepseek-v4-flash`；格式错误、未知模型、自替代、重复或未审查的组合在 Router 构造时抛错，API 与 Worker 启动即失败。
   - 任务合同新增 `acceptsModelSubstitute`，只标在 11 个获客任务上；`site_builder.brand_profile` 与注册表外的任务保持精确身份。获客任务照旧请求 `deepseek-v4-pro`。
   - `model-identity.ts` 新增审查过的别名 `deepseek-v4-flash` ← `deepseek-ai/DeepSeek-V4-Flash-0731`（仅 chat-completions），并注明观察日期。这个别名本身只证明 Flash 身份，不让 Flash 冒充 pro 请求。
-  - Router（受围栏保护，复核见 `docs/evidence/execution-authority-fence-review-20261001.md`）：只在非付费路径、只对文本与结构化调用、只在任务标了 `acceptsModelSubstitute` 且部署设置给出该请求模型的替代时，把允许的替代身份经 `AiContext.modelIdentitySubstitutes` 交给 provider；调用方自己带这个字段（自有或继承）会在预留与任何物理请求之前被拒（`MODEL_IDENTITY_SUBSTITUTES_CALLER_SUPPLIED`），付费路径从不替代。
+  - Router（受围栏保护，复核见 历史记录）：只在非付费路径、只对文本与结构化调用、只在任务标了 `acceptsModelSubstitute` 且部署设置给出该请求模型的替代时，把允许的替代身份经 `AiContext.modelIdentitySubstitutes` 交给 provider；调用方自己带这个字段（自有或继承）会在预留与任何物理请求之前被拒（`MODEL_IDENTITY_SUBSTITUTES_CALLER_SUPPLIED`），付费路径从不替代。
   - provider：上游报告的每个名字都必须解析为请求模型或允许的替代，否则照旧 `MODEL_IDENTITY_MISMATCH`。响应里任何一处名字解析为替代（包括内容块未署名、只有收尾块署名的情形），结果就记为替代模型；同一响应出现两个不同替代则失败；流在解析中途断掉时，已出现的 Flash 名同样让这次失败记为 Flash。provider 另外只认代码审查过的组合，付费上下文一律忽略替代。结果的 `model` 是 `deepseek-v4-flash`，`reportedModel` 是上游原名。
   - 记账：只要一次调用里有任何一次物理请求由替代应答（包括结构化输出首调为 Flash、修复为 pro 的情形），`ai_trace.meta` 与 `usage_ledger.meta` 就写 `requestedModel`、`modelSubstituted: true` 与 `substituteModels`；`model` 列记产出返回答案（或失败答案）的模型，答案来自 Flash 时就是 Flash。开关生效的调用若上游对答案完全没有署名，`model` 只能按请求记 pro，此时 meta 另写 `modelIdentityUnproven: true`。定价与其他调用完全相同（provider 报价、模型无关的 token 混合价或按次上限，没有 pro 专属价格），观测额原样交给预算账本：账本按 `LEAST(观测, 预留)` 扣费，超出预留照常记 `cap_variance` 并耗尽该账户，替代不放宽这道闸。
   - Flash 在现有输出上限与超时下没有问题；网关 provider 只读 `prompt_tokens`、`completion_tokens`、正文与 `finish_reason`，不依赖 pro 才有的推理字段。
@@ -5255,7 +5255,7 @@
 - override：postcss 8.5.26→8.5.29（含 `</style>` 转义改进）、nanoid 3.x 3.3.18→3.3.20（含超大 ID 使进程退出的修复）、deepmerge-ts 8.0.1→8.0.2、smol-toml 1.9.0→1.9.1，安全下限不变。nx 23.3.0 不再依赖 axios，axios 整个离开依赖图：撤掉 `axios@<1.20.0` override、安全下限与前任登记（runbook：下限包离开依赖图时测试报 `version: null`）。undici 8.x、fast-uri 两条保留（astro 7.3.8 用的 unifont 0.7.5 仍要求 `undici ^8.0.0`，ajv 8.20.0 仍要求 `fast-uri ^3.0.1`）。nx 23.3.0 另外精确钉了 undici 7.29.0，全量（含开发依赖）审计因此多出 10 条 advisory（2 条高危，修于 7.29.1）；沿用 10-01 处理 nx 钉版 axios 的做法，加以漏洞区间为选择器的 `undici@>=7.0.0 <7.29.1` → 7.30.0。pnpm 按声明范围与区间是否相交来套用 override，生产路径上 `@ai-sdk/provider-utils` 的 `^7.29.0` 也与之相交，所以它同样被钉在 7.30.0（原本就解析到 7.30.0，锁文件只留一个 7.x），此后 `pnpm update` 不再移动这份 undici；只钉 nx 的 `nx>undici@<7.29.1` 写法不被来源策略接受（override 键只允许包名或包名@区间）。撤除条件：nx 不再钉低于 7.29.1 的 undici，且 provider-utils 声明的下限不低于 7.29.1。安全下限新增 7 线 undici ≥7.29.1、登记前任 7.29.0（对上一版锁文件失败、对当前通过）。全量审计回到 main 上已有的两条开发告警：Prism mock 链的 faker 与上游尚无修复版本的 braces（≤3.0.3，经开发工具链）。trace_engine 仍是已审的 0.0.65，dist-tag 守卫不变。
 - Actions：`actions/setup-node` v7（82076278）→v7.1.0（949feb24，版本校验、清单拉取重试；我们只传 `node-version: 22`）；`github/codeql-action` v4.38.2→v4.38.3（只用于非必需 canary，默认 bundle 2.27.2）。`oasdiff-action` v0.1.18 暂不升：它带来的 oasdiff 1.33.0 把 schema diff 改成按图计算、改写子 schema 匹配，影响必需门 `breaking` 的判定，按上次先例需另行离线重放最近的 `openapi.json` 变更再升（本仓 44 个 schema 无循环引用，它主打的递归修复对我们无影响）。
 - 新发布版本核对：pnpm 9 没有最短发布时长，164 个新锁定版本里过半发布不足 4 天（最新的 strnum 2.5.1 只有数小时）。2026-10-06T00:00Z（UTC）以后发布的、首次没查到发布时间的，加上四条 override 升级，共 126 个逐个核对 npm provenance 与发布账号：99 个带 provenance，26 个不带 provenance 但由与先前版本相同的账号发布（aws-sdk-bot、sentry-bot、DefinitelyTyped 等），1 个换了发布账号；唯一带安装脚本的 nx 23.3.0 带 provenance。chromium-bidi 由 17.0.2（带 provenance）换成 Chromium 发布账号的 157.0.8090-0（无 provenance）：带 provenance 的 puppeteer-core 25.13.0 精确钉了该版本，chromium-bidi 源码已迁入 Chromium、版本改随 Chrome，予以接受。未回退任何版本。
-- 官方 registry 生产审计零 advisory（831 个依赖）；基线重新绑定到刷新提交，失效时间 2026-10-14T21:28:22Z → 2026-10-24T13:59:34Z（旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH`、新绑定 `FRESH`，见[回执](../evidence/security/20261010-monthly-dependency-refresh-baseline-renewal.json)）。Copy fixed-source 回执只重签指纹（`HASH_ONLY`）。下一次月度刷新与续期须在 10-24 前合入。
+- 官方 registry 生产审计零 advisory（831 个依赖）；基线重新绑定到刷新提交，失效时间 2026-10-14T21:28:22Z → 2026-10-24T13:59:34Z（旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH`、新绑定 `FRESH`，见回执）。Copy fixed-source 回执只重签指纹（`HASH_ONLY`）。下一次月度刷新与续期须在 10-24 前合入。
 
 ## 2026-10-10 · Plan discovery queries only for ENABLED data sources
 
@@ -5389,7 +5389,7 @@
 - 改动：修复 `catch` 把 `ProviderWireInFlightError` 与 `ExternalActionDeniedError` 一样原样抛出。付费路径于是记 `MODEL_WIRE_IN_FLIGHT` trace，抛 `PaidOperationUnknownError(MODEL_WIRE_IN_FLIGHT)`，不结算、不停用付费调用，与首次调用遇到「调用进行中」时一致；AiTask 把它当终态，不换模型。
 - 首次物理调用的结算不受影响：修复调用能分配之前，首次调用的精确回执已由 provider 写入并终结，数据库的分配函数也要求首次调用已结算。支出保持 `RESERVED`，两次调用的预留原样占着，由终结修复调用的一方（目前是 provider-spend 恢复任务）按持久回执结算，首次调用的费用不会丢。改动前 Router 会以 `FAILED`、`call_count` 2 去结算：真库守卫会拒绝（实际物理调用只有 1 次），随后以 `MODEL_SETTLEMENT_DATABASE_ACK_UNKNOWN` 停用整个 BuildRun 的付费调用，`MODEL_WIRE_IN_FLIGHT` trace 也丢了。
 - 可达性：按现有 SQL，只有恢复任务把分配后满 24 小时仍未发出的修复调用收为 `NOT_DISPATCHED`、又还没结算支出时才会出现，属于防御性修复。
-- Router 是受保护文件：复核追加到 `docs/evidence/execution-authority-fence-review-20261001.md`，指纹 `c9fc50b3…` → `bf31b8ee…`。独立复审（只读代理）没有 CRITICAL、HIGH 或 MEDIUM。LOW 五项中，复核记录里改动前后果的细节与代码注释的措辞已改正；相邻的修复准备路径、恢复任务少数情况下停在未结算这两项都不比改动前差，记在复核记录里。
+- Router 是受保护文件：复核追加到 历史记录，指纹 `c9fc50b3…` → `bf31b8ee…`。独立复审（只读代理）没有 CRITICAL、HIGH 或 MEDIUM。LOW 五项中，复核记录里改动前后果的细节与代码注释的措辞已改正；相邻的修复准备路径、恢复任务少数情况下停在未结算这两项都不比改动前差，记在复核记录里。
 - 测试：新增 3 项，改动前都失败（拿到包装后的 `ProviderOutputUnresolvedError`）。settlement-v1 照真实 provider 的 `READBACK_ONLY` 走一遍：首次调用的回执与终结各写一次，修复调用不终结，不结算支出、不停用付费调用；付费门夹具下同样不结算，trace 为 `MODEL_WIRE_IN_FLIGHT`；非付费路径上调用方拿到的就是原来那个实例。模型网关、执行预算、AiTask 与付费门相关测试 767 项通过，执行授权策略检查 16 项通过。
 
 ## 2026-10-09 · Public-web search results fit their durable contract
@@ -5609,7 +5609,7 @@
 
 - main 自 698b4518 起，CI 的「Build and inspect immutable OCI runtime」报 `runtime SBOM omits installed packages: legacy-javascript@0.0.3`（64614baf 时还是绿的），会构建镜像的 PR（改了代码的 PR）的 `build · typecheck · test` 也随之变红。原因：`@paulirish/trace_engine` 0.0.65（经 lighthouse）把 `legacy-javascript` 声明为 dist-tag `latest`，上游在 10-07 22:13Z 与 10-08 00:08Z 先后发布 0.0.2、0.0.3；镜像构建以全新元数据缓存执行 `pnpm deploy`，装进 0.0.3，而 SBOM 按锁文件记 0.0.1。同样以 `latest` 声明的 `third-party-web` 早已用精确 override 钉住（见 `dependency-security-remediation.spec.mjs` 的 deploy 回归测试）。
 - 根 overrides 新增 `legacy-javascript` 0.0.1，即锁文件里已审过的版本，锁文件只改 overrides 段。本机用空缓存执行 `pnpm --filter @global/api deploy --prod --frozen-lockfile`：main 上装进 0.0.3，加 override 后为 0.0.1（`third-party-web` 两次都是 0.29.2）。新增防回归测试：trace_engine 以 dist-tag 声明的依赖必须都有精确 override，且等于锁文件中唯一的解析版本；去掉这条 override 时测试失败。
-- 生产审计零 advisory（830 个依赖）；基线按锁文件变动重新绑定到钉版提交，`valid_until` 不变；旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH`、新绑定 `FRESH`，见[回执](../evidence/security/20261008-legacy-javascript-dist-tag-pin.json)。Copy fixed-source 回执只重签指纹。
+- 生产审计零 advisory（830 个依赖）；基线按锁文件变动重新绑定到钉版提交，`valid_until` 不变；旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH`、新绑定 `FRESH`，见回执。Copy fixed-source 回执只重签指纹。
 - 跟进（独立审查，#603）：锁文件不记录依赖的声明写法，所以防回归测试同时钉住 trace_engine 的已审版本 0.0.65。将来 lighthouse 带进别的 trace_engine 版本时，测试会失败，要求先复核它以 dist-tag 声明的依赖、同步名单与 override，再更新已审版本。这道守卫只覆盖 trace_engine；别的包新增 dist-tag 依赖，仍要等 OCI 构建的 SBOM 检查发现。本条目第一项的受影响范围已就地更正为「会构建镜像的 PR」（纯文档 PR 不跑 OCI 那一步）；同时修正了安全合同页的当前合同段、依赖刷新手册，以及 deploy 回归测试的注释。
 
 ## 2026-10-08 · Keep Chinese words out of discovery search strings
@@ -5670,7 +5670,7 @@
   - 被吸收的失败要体现在 run 状态里，绝不静默漏判假 DONE：`qualifyFitForRun` 统计没判出来的公司（`unjudged`），大于零时 run 至少 PARTIAL。它不单独判 FAILED，因为计数只覆盖活动的最后一次尝试，之前的尝试可能已存下结论，FAILED 会让这些结论不进评分。官网画像统计没判出贸易角色的数量（`unclassified`），只进 stats。旧历史重放时缺这两个字段，状态不变。
   - 登记入口拒绝 `Error`、内置错误类与宿主错误类（`DOMException`、WebAssembly 错误类），并有测试限定全仓只有两个文件提到该函数、只有两个类被登记。
   - 响应体或流事件里显式的 `"error": null` 不算错误。
-  - Router 是受保护文件：两轮复核追加到 `docs/evidence/execution-authority-fence-review-20261001.md`，指纹 `0ad768f0…` → `c9fc50b3…`。
+  - Router 是受保护文件：两轮复核追加到 历史记录，指纹 `0ad768f0…` → `c9fc50b3…`。
 - 测试：
   - 判定函数：可恢复的三种形态（含普通 `Error` 包着可恢复错误）；从严的六类；`cause` 链里的控制错误；未登记的子类；自带控制代码的实例；访问器或原始值形式的 `cause`；原型陷阱抛错的 Proxy。
   - 流：截断（内容不完整、内容完整但缺 `finish_reason`、文本生成）都报 `ProviderTransportError`，各种流形状有各自的原因码；缺 `finish_reason` 的普通 JSON 响应照常接受。
@@ -5708,7 +5708,7 @@
 - `apps/api` 的精确钉版 0.35.4→0.35.5，即上游修复版（librsvg 2.62.91→2.63.2，libvips 8.18.6→8.18.7，`@img/sharp-libvips-*` 1.3.3→1.3.4）。`pnpm update -r sharp --lockfile-only` 让 astro 的可选依赖 `^0.35.4` 与 Temporal worker 打包链上 webpack 压缩插件的可选 peer 解析到同一个 0.35.5，锁文件里仍只有一份 sharp 和一份 libvips；没有加 override，锁文件也没有别的变化。sharp 与 26 个 `@img/*` 平台包的 integrity 与官方 registry 一致。
 - 图片管线版本号随之变为 `sharp-0.35.5-vips-8.18.7-m1c.1`。它是 recipe hash 的一部分，所以 0.35.4 渲染的衍生图不会被复用，下次处理时按新版本重新渲染；钉版本的用例同步改为 0.35.5。管线与 media-foundation 的 3 个用例文件共 172 项通过。
 - 修复前的暴露面：API 图片管线只把魔数为 JPEG/PNG/WebP 的字节交给 sharp，解码后再核对格式，而且只在强制 `VIPS_BLOCK_UNTRUSTED=1` 的子进程里解码，该设置下 libvips 拒绝 SVG 输入（0.35.4 与 0.35.5 均实测）；渲染器不用 `astro:assets`，Temporal 打包也不用 webpack 图片压缩。没有产品路径解码过 SVG，但有漏洞的二进制确实随运行镜像发布。
-- 安全下限新增 `sharp` ≥0.35.5、登记前任 0.35.4：对上一版锁文件失败，对当前锁文件通过。生产审计回到零 advisory（830 个依赖）。基线重新绑定到修复提交，`valid_until` 不变（2026-10-14T21:28:22Z，月度刷新与续期仍须在此之前合入）；旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH`、新绑定 `FRESH`，见[回执](../evidence/security/20261007-sharp-advisory-remediation.json)。Copy fixed-source 回执只重签指纹。
+- 安全下限新增 `sharp` ≥0.35.5、登记前任 0.35.4：对上一版锁文件失败，对当前锁文件通过。生产审计回到零 advisory（830 个依赖）。基线重新绑定到修复提交，`valid_until` 不变（2026-10-14T21:28:22Z，月度刷新与续期仍须在此之前合入）；旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH`、新绑定 `FRESH`，见回执。Copy fixed-source 回执只重签指纹。
 
 ## 2026-10-07 · Retry an ICP request only when no earlier attempt reached a provider (#597)
 
@@ -5722,7 +5722,7 @@
 - 10-01 重绑之后，官方 npm 审计库新收录 2 条生产 advisory，都只在 site-renderer 的 astro 链上：GHSA-ch52-4w7c-c8xp（高危，`http-cache-semantics <=4.2.0`，未列修复版本：max-stale 处理可能把一个用户的缓存响应发给另一个用户），main 的定时 freshness canary 自 10-03（ac024fd5）起报 `BASELINE_STALE`；GHSA-r4xh-jqrq-34v2（中危，`smol-toml <=1.8.0`，1.9.0 修复：构造的 TOML 让 `parse()` 退化为二次方时间），10-05 23:41Z 才发布。
 - `http-cache-semantics` 4.2.0→4.3.0：4.3.0 于 10-04 发布，就在 astro 自己声明的 `^4.2.0` 范围内，所以只用 `pnpm update -r http-cache-semantics` 定向重解析，不加 override，锁文件也没有别的变化。**这不是实质修复**：维护者以 RFC 9111 §7.3 允许该行为为由把上游报告（issue #56）判为不成立并关闭，4.3.0 里 `satisfiesWithoutRevalidation` 的 max-stale 分支一字未改；4.3.0 只是不在 advisory 现行范围内，另外收紧了 Vary 匹配（任意位置的 `*`、只认自身属性）。astro 只在 `assets/build/remote.js` 里用它在构建期判断远程图片缓存是否新鲜，本仓渲染器不用远程图片，也没有服务多个用户的共享缓存，报告描述的跨用户泄露不适用。若 advisory 日后把范围扩到 4.3.0，需另作安全决策。
 - `smol-toml` 精确 override 1.7.1→1.9.0（依赖方的范围仍接受有漏洞的版本，override 保留）。1.9.0 重写了解析器，返回 null 原型对象，并拒绝少数畸形输入；消费者只有 astro 与 nx。
-- 安全下限表把 smol-toml 上调到 1.9.0、新增 `http-cache-semantics` ≥4.3.0，登记前任 1.7.1、4.2.0：对上一版锁文件失败，对当前锁文件通过。生产审计回到零 advisory（830 个依赖），两个新包的 integrity 与官方 registry 一致；渲染器契约测试与 Astro fixture 构建矩阵通过（27+4、31/31），nx 照常运行。基线重新绑定到修复提交，`valid_until` 不变（2026-10-14T21:28:22Z，下一次刷新与续期仍须在此之前合入）；旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH`、新绑定 `FRESH`，见[回执](../evidence/security/20261006-production-advisory-remediation.json)。Copy fixed-source 回执只重签指纹。
+- 安全下限表把 smol-toml 上调到 1.9.0、新增 `http-cache-semantics` ≥4.3.0，登记前任 1.7.1、4.2.0：对上一版锁文件失败，对当前锁文件通过。生产审计回到零 advisory（830 个依赖），两个新包的 integrity 与官方 registry 一致；渲染器契约测试与 Astro fixture 构建矩阵通过（27+4、31/31），nx 照常运行。基线重新绑定到修复提交，`valid_until` 不变（2026-10-14T21:28:22Z，下一次刷新与续期仍须在此之前合入）；旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH`、新绑定 `FRESH`，见回执。Copy fixed-source 回执只重签指纹。
 
 ## 2026-10-06 · Domain ACK prelock readable by Prisma
 
@@ -5736,8 +5736,8 @@
 
 ## 2026-10-06 · Execution authority policy back in the gates
 
-- `scripts/execution-authority-policy.spec.mjs` 自 #586 起登记在 `MANUAL_SPECS`：策略检查在 main 上报 25 个问题，10-06 的 main（`49dfd9f1`）仍是同样 25 项、没有新增。其中 24 项是检查脚本跟不上重构，不是代码违规：10 项是模型投影表在 #449 改成双引号，脚本只认单引号；11 项是五个平台 Tool 改经 `platformExecutionToolContract("<id>")` 声明 id、schema 与产物上限，脚本只认字面 `id: "<id>"`；1 项是专利计费上限改为指向平台合同常量的别名；2 项是 #578 新增的 `discovery.classify_trade_role` 未登记，且它以常量调用 `getTask(WEBSITE_PROFILE_TASK)`，源码清单扫描漏掉了它。脚本现按平台合同解析这些间接引用（含 `as const`、跨行与别名常量），以引号无关的方式匹配映射，把同文件字符串常量的 `getTask` 计入清单，无法解析的大写常量参数报 `EXECUTION_AUTHORITY_MODEL_TASK_UNRESOLVED`。
-- 剩下 1 项是受保护的 `router-model-gateway.ts` 指纹，自 d5e4bc42（8-26）起不再匹配。[围栏复核](../evidence/execution-authority-fence-review-20261001.md)逐提交核对了 `b8dd5eb0` 以来改动四个受保护文件的全部提交：要么语义不变，要么新增 fail-closed 控制，唯一的放宽是已批准的 G3 5.1 按调用主体绑定（#565，当时已顺带更新了 ToolBroker 两个文件的指纹）。10-01 之后四个文件都没有再改，Router 当前内容仍是复核时的 `446e5771…`；10-06 另做了一次独立复审，逐行确认了复核结论，另提三点不影响更新指纹的后续事项（结算 `REPLAY` 判定的注释与 SQL 不符、平台出网授权实际还依赖未钉住的 `source-tools.ts`、客户侧中途拒绝的预留释放），一并记在复核记录文末。据此把 Router 指纹更新为 `446e5771…`，检查失败时的提示也改为「先复核、记录复核，再更新指纹」。
+- 原检查脚本 自 #586 起登记在 `MANUAL_SPECS`：策略检查在 main 上报 25 个问题，10-06 的 main（`49dfd9f1`）仍是同样 25 项、没有新增。其中 24 项是检查脚本跟不上重构，不是代码违规：10 项是模型投影表在 #449 改成双引号，脚本只认单引号；11 项是五个平台 Tool 改经 `platformExecutionToolContract("<id>")` 声明 id、schema 与产物上限，脚本只认字面 `id: "<id>"`；1 项是专利计费上限改为指向平台合同常量的别名；2 项是 #578 新增的 `discovery.classify_trade_role` 未登记，且它以常量调用 `getTask(WEBSITE_PROFILE_TASK)`，源码清单扫描漏掉了它。脚本现按平台合同解析这些间接引用（含 `as const`、跨行与别名常量），以引号无关的方式匹配映射，把同文件字符串常量的 `getTask` 计入清单，无法解析的大写常量参数报 `EXECUTION_AUTHORITY_MODEL_TASK_UNRESOLVED`。
+- 剩下 1 项是受保护的 `router-model-gateway.ts` 指纹，自 d5e4bc42（8-26）起不再匹配。围栏复核逐提交核对了 `b8dd5eb0` 以来改动四个受保护文件的全部提交：要么语义不变，要么新增 fail-closed 控制，唯一的放宽是已批准的 G3 5.1 按调用主体绑定（#565，当时已顺带更新了 ToolBroker 两个文件的指纹）。10-01 之后四个文件都没有再改，Router 当前内容仍是复核时的 `446e5771…`；10-06 另做了一次独立复审，逐行确认了复核结论，另提三点不影响更新指纹的后续事项（结算 `REPLAY` 判定的注释与 SQL 不符、平台出网授权实际还依赖未钉住的 `source-tools.ts`、客户侧中途拒绝的预留释放），一并记在复核记录文末。据此把 Router 指纹更新为 `446e5771…`，检查失败时的提示也改为「先复核、记录复核，再更新指纹」。
 - 该 spec 现由 `governance-contracts.spec.mjs` 导入，随 required 的 `governance · traceability · release` 与 build 作业的 `docs:verify` 执行，`MANUAL_SPECS` 删去该项（剩 2 项）。去掉这条导入时，可达性门报 `SPEC_UNREACHABLE`。
 - 合并前的独立代码复审找到新解析逻辑会漏报的几种写法。这些写法当前代码里都没有，但都已改为按失败处理：
   - 产物上限按首个记号读取：`LIMIT * 10`、`[…].concat(more)`、`86_400 * 365` 都会被当成合规。现在要求取值是紧接 `,` 或 `}` 的单个记号。
@@ -5760,12 +5760,12 @@
 
 - `settle_site_build_spend` 与 `settle_unknown_site_build_spend` 对任何已不是 RESERVED 的行都返回 `REPLAY`，而且这一判断在 fence 校验之前。Router 原先把 `REPLAY` 一律当作结算成功，首次调用也不例外。可是 provider-spend 恢复任务（`completeProviderSpendReconciliation`）会把仍为 RESERVED 的模型支出结算为 UNKNOWN，或结算为结果为空的 FAILED（`MODEL_OUTPUT_UNAVAILABLE_AFTER_RECOVERY`）。原调用若只是慢，随后会拿到 `REPLAY`，把自己的输出当作成功返回，而账本记的是「输出不可用」。没有预算泄漏，也不会多发一次调用，但交出去的结果不是持久记录。
 - 现在首次结算返回 `REPLAY` 即冻结（`SETTLEMENT_REPLAY`，停用该 BuildRun 的付费调用）；失败与零调用释放路径也一样，与 `STALE_FENCE` 的处理一致。唯一一次 ACK 重试返回的 `REPLAY`，要经新增的只读方法 `SiteBuildCostLedger.confirmSettlementReplay` 回读该行，确认 status、fence、计费依据、调用次数、结果、meta 与错误码都正是本次写入的内容，才接受；否则冻结（`SETTLEMENT_REPLAY_UNCONFIRMED`）。只比较 fence 与调用次数不够：恢复任务以该行自身的 fence 结算，调用次数又由触发器固定，所以 meta 与错误码也要比较。超出预留时记录的 `CAP_VARIANCE` 也计入比较。不需要迁移。
-- `router-model-gateway.ts` 是受保护文件。复核记录追加在[围栏复核](../evidence/execution-authority-fence-review-20261001.md)文末（独立复审：无 CRITICAL/HIGH；MEDIUM 一项已修复；LOW 一项按设计保留），指纹 `446e5771…` → `0ad768f0…`。新增 Router 用例 6 个、账本用例 13 个（先确认为红；去掉 meta 与错误码比较后，区分恢复任务的 4 个用例会失败）。`paid-execution-gates` 中 ACK 丢失后重放的用例改为要求回读确认。没有用真实 PostgreSQL 做往返：现有 live spec 会在共用的 `global_dev` 留下夹具，所以没有跑。
+- `router-model-gateway.ts` 是受保护文件。复核记录追加在围栏复核文末（独立复审：无 CRITICAL/HIGH；MEDIUM 一项已修复；LOW 一项按设计保留），指纹 `446e5771…` → `0ad768f0…`。新增 Router 用例 6 个、账本用例 13 个（先确认为红；去掉 meta 与错误码比较后，区分恢复任务的 4 个用例会失败）。`paid-execution-gates` 中 ACK 丢失后重放的用例改为要求回读确认。没有用真实 PostgreSQL 做往返：现有 live spec 会在共用的 `global_dev` 留下夹具，所以没有跑。
 
 ## 2026-10-06 · Platform wire dispatch fence
 
 - 平台出网自 7c87ea80 起按每次物理调用授权，前提是工具把 `sourcePhysicalWire(ctx, "<wire>")` 交给适配器，适配器也只经这个调度器发请求。四个适配器（`requestPublicHttp`、`crawlUrl`/`crawlHtml`、`queryAlgoliaExhibitors`，以及转交调度器的 `isAllowedByRobots`）在没拿到调度器时会直接发请求，这是客户侧路径的正常行为。因此只要平台工具或适配器丢了调度器，请求就会绕过平台出网授权，ToolBroker 也照样接受结果。这几处都不在 Router/ToolBroker 指纹围栏里（#592 围栏复审后续事项 2）。
-- 用户选定静态接线检查，不把这些文件整份钉住（`source-tools.ts` 自 8-01 起改过 16 次）。新增 `scripts/execution-authority-wire-dispatch.mjs`，作为 `execution-authority-policy` 的一部分在 required 门里运行：
+- 用户选定静态接线检查，不把这些文件整份钉住（`source-tools.ts` 自 8-01 起改过 16 次）。新增 原检查脚本，作为 `execution-authority-policy` 的一部分在 required 门里运行：
   - 接受调度器的导出适配器函数构成封闭清单，共 5 个；
   - 终端适配器的每个发送调用（`fetch` / `execute`）都必须位于唯一的 `executePhysicalWire` 闭包内，闭包只能经 `dispatchPhysicalWire ? await dispatchPhysicalWire(executePhysicalWire) : await executePhysicalWire()` 执行；
   - 转交型适配器所在文件里，所有 `requestPublicHttp` 调用都必须在它内部，并把收到的调度器原样转交；
@@ -5803,7 +5803,7 @@
 - 官方全量审计（含开发依赖）在 main 上报 16 条：axios 12 条（7 高危，`<1.20.0`）、brace-expansion 3 条（2 高危，`>=4.0.0 <5.0.12`）、`@faker-js/faker` 1 条（高危，`<=10.4.0`）；生产审计为 0。axios 与 brace-expansion 都来自 nx 23.2.1（当前最新版）自己的精确钉版——`axios 1.18.1`、`minimatch 10.2.5`（后者以 `^5.0.5` 解析出 brace-expansion 5.0.9）——所以 `pnpm update` 移不动。
 - 加两条以漏洞区间为选择器的精确 override：`"axios@<1.20.0": "1.20.0"`、`"brace-expansion@>=4.0.0 <5.0.12": "5.0.12"`（minimatch 3/5 用的 1.x、2.x 线不在区间内，不受影响）。锁文件只变这两个包：axios 1.18.1→1.20.0，brace-expansion 5.0.9 并入 5.0.12；nx 照常运行。安全下限表新增 axios ≥1.20.0、brace-expansion（自 4.0.0 起）≥5.0.12，并登记前任 1.18.1、5.0.9：对上一版锁文件失败，对当前锁文件通过。
 - 全量审计由 16 条降到 1 条，只剩 faker 5.5.3（`@stoplight/prism-cli` → `json-schema-faker`，仅 contracts 的 mock 开发依赖）：强制换成 faker 10 会让 json-schema-faker 失效，继续开放。Go 侧原生 Temporal 镜像的 otel 3 条低危已于 10-01 按可容忍风险关闭，下次重发该镜像时升级。
-- 生产审计仍为零 advisory（830 个依赖）；基线重新绑定到本提交，`valid_until` 不变（2026-10-14T21:28:22Z）；旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH`、新绑定 `FRESH`，见[回执](../evidence/security/20261001-dev-dependency-alert-refresh.json)。Copy fixed-source 回执只重签指纹。
+- 生产审计仍为零 advisory（830 个依赖）；基线重新绑定到本提交，`valid_until` 不变（2026-10-14T21:28:22Z）；旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH`、新绑定 `FRESH`，见回执。Copy fixed-source 回执只重签指纹。
 
 ## 2026-10-01 · Egress guard recognizes mihomo IPv6 fake IPs
 
@@ -5819,7 +5819,7 @@
 ## 2026-09-30 · Website-profile provider and trade-role task (G3 slice 5.4b, part 1)
 
 - 新增 `WebsiteProfileProvider`（尚未接入 run）：以已建档公司为主体（`artifactSubject`）抓首页与 Impressum，两次抓取都由 ToolBroker 按调用绑定主体。规则分类器能下结论就不调模型，否则调用新任务 `discovery.classify_trade_role`（flash 档，闭合 schema：贸易角色 distributor/wholesaler/manufacturer/mixed/service/other、置信度、是否自有制造、在售品牌、至多 3 条证据）。品牌取词典匹配加模型补充；Impressum 解析出登记号、税号和法定名称。禁令类拒绝与控制错误向上抛出，由调用方按公司跳过或让 run 失败；Impressum 缺失或模型普通失败时保留确定性结果。
-- 证据只留公司级：含 Geschäftsführer、Inhaber、Ansprechpartner、Herr/Frau 等人员标记的片段整条丢弃，其余打码电话与邮箱。新任务已登记进 typed projection、回执事实、domain-ACK 与治理清单（`durable-result-strategies.json`、`execution-authority-callsites.json`）。依据：G3 规格 §3 ⑤、§5.4；设计 §3.3。
+- 证据只留公司级：含 Geschäftsführer、Inhaber、Ansprechpartner、Herr/Frau 等人员标记的片段整条丢弃，其余打码电话与邮箱。新任务已登记进 typed projection、回执事实、domain-ACK 与治理清单（`durable-result-strategies.json`、历史记录）。依据：G3 规格 §3 ⑤、§5.4；设计 §3.3。
 
 ## 2026-09-30 · Website-profile rules and identifiers (G3 slice 5.4a)
 
@@ -5854,7 +5854,7 @@
 - `pnpm update` 不移动精确钉版，同族包因此显式处理：`apps/api` 精确钉的 `@temporalio/common`、`@temporalio/proto` 与其余 `@temporalio/*` 一起到 1.24.0——有界失败诊断转换器继承 SDK 的 `DefaultFailureConverter` 并自建失败类，必须与 worker/client 同版本；1.24.0 让 `ApplicationFailure` 保留原生 `Error.cause` 链，转换器、控制与重放共 71 个用例照常通过。`sharp` 用 `!sharp` 排除：确定性图片管线精确钉 0.35.4，否则 astro 链会带出 0.35.5 和第二份 libvips。`packages/db/package.json` 是仍与 Copy 固定源一致的绑定文件，丢弃它纯表面的范围改写（prisma 解析本来就是 6.19.3），漂移集合不越出已审范围。
 - 撤掉 `multer` override：`@nestjs/platform-express` 11.2.6 起自己钉 2.4.0 且是唯一消费者，解析不变。undici、fast-uri 两条保留（unifont 最新 1.0.2 仍要求 `undici ^8.0.0`，ajv 8.20.0 仍要求 `fast-uri ^3.0.1`）。
 - Actions：`github/codeql-action` v4.38.0→v4.38.2（默认 CodeQL bundle 2.27.1，只用于非必需 canary）；`oasdiff/oasdiff-action` v0.1.15→v0.1.17（镜像内 oasdiff 1.31.0→1.32.1，入口脚本只加了 shellcheck 注释，`review: "false"` 与 `OASDIFF_INTERNAL` 的隐私合同不变；两个版本离线重放本仓最近 40 次 `openapi.json` 变更，finding 逐条一致）。
-- 官方 registry 生产审计零 advisory（830 个依赖）；基线重新绑定到刷新提交，失效时间 2026-10-14T16:13:14Z → 2026-10-14T21:28:22Z（旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH`、新绑定 `FRESH`，见[回执](../evidence/security/20260930-monthly-dependency-refresh-baseline-renewal.json)）。上一次续期同在当天，所以只顺延数小时，下一次刷新仍须在 10-14 前合入。Copy fixed-source 回执只重签指纹（`HASH_ONLY`）。
+- 官方 registry 生产审计零 advisory（830 个依赖）；基线重新绑定到刷新提交，失效时间 2026-10-14T16:13:14Z → 2026-10-14T21:28:22Z（旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH`、新绑定 `FRESH`，见回执）。上一次续期同在当天，所以只顺延数小时，下一次刷新仍须在 10-14 前合入。Copy fixed-source 回执只重签指纹（`HASH_ONLY`）。
 
 ## 2026-09-30 · Dependency security floors wired into the governance gate
 
@@ -5867,13 +5867,13 @@
 - 上一条不是孤例：`scripts/` 下另有 8 个 spec 从未被任何 runner 执行。逐个在 xin（4 核共用、load 12–22）上跑：`governance-main-worktree-sync-filesystem`（18 项，0.8 秒）、`runtime-artifact-contract`（13 项，0.4 秒）、`verify-platform-authority-policy-import`（2 项，0.4 秒）、`worktree-inventory`（8 项，0.9 秒）全过且零容器，现由 `governance-contracts.spec.mjs` 导入，随 required 的 `governance · traceability · release` 与 build 作业的 `docs:verify` 执行。
 - `governance-github-readback.spec.mjs` 与 `governance-github-readback.mjs` 是 #566 删除 approval/readback 簇时漏掉的两个文件（名字不带 `-` 后缀），它们导入的 5 个 spec 与 4 个模块已随该簇删除，加载即报 `ERR_MODULE_NOT_FOUND`；按该簇已获批准的删除一并移除。
 - 三个按设计不进零容器门的 spec 登记为手动（`MANUAL_SPECS`，各带理由与运行命令）：`platform-authority-policy-import.cross-repo` 需要 GrowthOS 权威检出，本机经 `node scripts/verify-platform-authority-policy-import.mjs` 实测 `VERIFIED`（4.0 秒）；`runtime-worker-namespace-lease.postgres` 起一次性 PostgreSQL 容器，默认跳过，设 `RUN_RUNTIME_WORKER_NAMESPACE_POSTGRES=1` 时 7 项全过（24.9 秒，容器已自动清理）；`execution-authority-policy` 在 main 上 6 项中 1 项失败，策略检查报 25 个问题：钉住的 `router-model-gateway.ts` 指纹自 d5e4bc42（8-26）起就不再匹配，Tool、Model 任务与投影清单也跟不上现有源码。重新钉 Router/ToolBroker 围栏要单独做安全复核，本次只登记、不改。
-- 新增 `scripts/governance-spec-reachability.mjs`：只读 workflow 步骤的 `run:` 命令（折叠、字面、引号与多行标量整段读取，字面 `if: false` 关掉的步骤或作业不算），`pnpm <script>` 展开为根 package.json 脚本，收集同一命令段里 `node`/`tsx` 的 `--test` 参数，再沿 spec 与辅助模块的 import 求闭包（按 TypeScript 语法树判断，注释、字符串与纯类型导入不算）。`governance:test` 的独立根 `governance-path-contracts.spec.mjs` 断言 `scripts/` 下每个 `*.spec.*`/`*.test.*` 都可达或已登记为手动；登记缺理由或运行命令、已被 runner 执行、文件已删，以及 runner 用 glob 或指向不存在的 spec，都会失败。在仓库副本上做的 15 项变异（删导入、用块注释注掉导入、新增孤儿、删 CI 步骤、把运行步骤换成 echo、用 `if: false` 关掉步骤或唯一运行它的作业、glob runner 等）全部被拦下。`governance:test` 由 221 项增至 276 项，xin 上 load 15–17 时 51–64 秒（改动前 load 14.6 下 45 秒）。
+- 新增 原检查脚本：只读 workflow 步骤的 `run:` 命令（折叠、字面、引号与多行标量整段读取，字面 `if: false` 关掉的步骤或作业不算），`pnpm <script>` 展开为根 package.json 脚本，收集同一命令段里 `node`/`tsx` 的 `--test` 参数，再沿 spec 与辅助模块的 import 求闭包（按 TypeScript 语法树判断，注释、字符串与纯类型导入不算）。`governance:test` 的独立根 `governance-path-contracts.spec.mjs` 断言 `scripts/` 下每个 `*.spec.*`/`*.test.*` 都可达或已登记为手动；登记缺理由或运行命令、已被 runner 执行、文件已删，以及 runner 用 glob 或指向不存在的 spec，都会失败。在仓库副本上做的 15 项变异（删导入、用块注释注掉导入、新增孤儿、删 CI 步骤、把运行步骤换成 echo、用 `if: false` 关掉步骤或唯一运行它的作业、glob runner 等）全部被拦下。`governance:test` 由 221 项增至 276 项，xin 上 load 15–17 时 51–64 秒（改动前 load 14.6 下 45 秒）。
 
 ## 2026-09-30 · Production advisory remediation and audit baseline renewal
 
 - 9-28/29（UTC）官方 advisory 库新收录 15 条生产 advisory，9-30 起 main 的 `production advisory baseline freshness · canary` 报 `BASELINE_STALE`（#568、#569 合入后的运行均如此）：undici 8.10.0 共 11 条（3 高危，经 astro→unifont，仅 site-renderer 链）、fast-uri 3.1.6 共 3 条（2 高危，经 `@temporalio/worker` 的 webpack→ajv）、multer 2.3.0 共 1 条（经 `@nestjs/platform-express`）。
 - fast-uri、multer 的安全 override 升至 3.1.8 / 2.4.0（后者也是 `@nestjs/platform-express` 11.2.7 自带的版本，并去掉了 concat-stream / typedarray）；另加以漏洞区间为选择器的 `undici@>=8.0.0 <8.10.2` → 8.10.2：pnpm 对声明范围与该区间相交的 undici 依赖生效（这里是 unifont 的 `^8.0.0`），AI SDK 的 `^7.29.0` 不相交，undici 7.29.1 未改动。按包过滤的 `pnpm update` 不会移动这份传递副本，还会扰动 vitest 的 peer 快照，所以沿用 lodash/uuid 那种精确钉版；unifont 自身要求 ≥8.10.2 后应撤掉这条 override。三个新包的 integrity 与官方 registry 一致，离线 `pnpm deploy` site-renderer（镜像构建路径）得到的也是 undici 8.10.2；本仓 API 没有文件上传路由，site-renderer 用 `@fontsource` 自带字体、不经 unifont 下载，两处升级触及的运行面都很小。
-- 官方 registry 生产审计清零（870 个依赖）；基线重新绑定到修复提交，失效时间由 2026-10-03 延至 2026-10-14T16:13:14Z（旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH`、新绑定 `FRESH`，见[回执](../evidence/security/20260930-advisory-remediation-baseline-renewal.json)）。Copy fixed-source 回执只重签指纹；`scripts/dependency-security-remediation.spec.mjs` 同步到新的安全下限（目前没有入口执行它）。
+- 官方 registry 生产审计清零（870 个依赖）；基线重新绑定到修复提交，失效时间由 2026-10-03 延至 2026-10-14T16:13:14Z（旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH`、新绑定 `FRESH`，见回执）。Copy fixed-source 回执只重签指纹；`scripts/dependency-security-remediation.spec.mjs` 同步到新的安全下限（目前没有入口执行它）。
 
 ## 2026-09-25 · Search-first company discovery (G3 slice 5.3)
 
@@ -5894,13 +5894,13 @@
 
 - 原生 Linux dockerd 不为只接 `internal` 网络的容器映射宿主端口，`temporal-platform` 的 `127.0.0.1:17233` 在任何 Linux 宿主上都从未生效（Docker Desktop 用自带端口转发掩盖了它），`network_mode: host` 的 Backend 因此连不到原生 Temporal。改为：Temporal 不发布端口、仍只接 internal 网络；新增 `temporal-platform-ingress`（官方 HAProxy 3.4 LTS，按 digest 钉住，uid 99、只读、无能力、无密钥），只把 `127.0.0.1` 转发为纯 TCP 到 `temporal-platform:7233`，TLS 与 JWT 授权仍端到端。relay 另接一个关闭 masquerade 与 ICC、无 IPv6 的网桥，能发布端口但不能出网。
 - 保留准入拒绝 Temporal 自身的任何宿主端口，钉住 relay 的镜像、入口、用户、挂载、网络、loopback 端口与网桥选项；relay 配置并入原生源码摘要，启用需要从包含本改动的提交重新发布原生镜像。
-- 共享 provision 现在同时创建 `default`（`roles.json` 授予 customer worker/client 的命名空间）：7 天保留、不带任何归属标记，漂移报 `TEMPORAL_CUSTOMER_NAMESPACE_DRIFT` 且不自动修复；已按 `--retention 7d` 手工创建的宿主不受影响。disposable harness 用产品 relay 配置证明宿主网络路径，machine-worker 探针不再自建 `default`（这正是缺口此前未被发现的原因）。原生 dockerd 真实运行见[记录](../evidence/temporal-platform-loopback-ingress-20260922.md)；不是 RuntimeEvidence 或保留部署。
+- 共享 provision 现在同时创建 `default`（`roles.json` 授予 customer worker/client 的命名空间）：7 天保留、不带任何归属标记，漂移报 `TEMPORAL_CUSTOMER_NAMESPACE_DRIFT` 且不自动修复；已按 `--retention 7d` 手工创建的宿主不受影响。disposable harness 用产品 relay 配置证明宿主网络路径，machine-worker 探针不再自建 `default`（这正是缺口此前未被发现的原因）。原生 dockerd 真实运行见记录；不是 RuntimeEvidence 或保留部署。
 
 ## 2026-09-21 · Dev-dependency alert refresh
 
 - vitest / @vitest/coverage-v8 升至 4.1.11；baseline-browser-mapping 经传递升级至 2.11.25；Prism 模拟服务链上 `postman-collection` 固定依赖的 lodash、uuid 以精确范围 override 升至 4.18.1 / 11.1.1（上游最新版仍固定旧版本）。升级后本地启动模拟服务，`/api/v1/health` 返回 200。
 - `@faker-js/faker` 5.5.3 保留：仅 `@global/contracts` 的 Prism 开发依赖使用，上游精确固定且 10.x API 不兼容；模拟服务只渲染本仓 OpenAPI 示例，`helpers.fake` 模板注入不可达。Go OTel 三项低危告警随 Temporal 服务镜像另行处理。
-- 生产审计仍为零 advisory；漏洞基线重新绑定到新锁文件（旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH`，新绑定 `FRESH`，见[回执](../evidence/security/20260921-dev-dependency-alert-refresh.json)），`valid_until` 2026-10-03 未延长。Copy fixed-source 回执只重签指纹。
+- 生产审计仍为零 advisory；漏洞基线重新绑定到新锁文件（旧绑定 `BASELINE_SOURCE_LOCK_MISMATCH`，新绑定 `FRESH`，见回执），`valid_until` 2026-10-03 未延长。Copy fixed-source 回执只重签指纹。
 ## 2026-09-21 · PR decision card retired; standing merge authorization
 
 - 移除 `nontechnical decision card freshness` 必需检查及其 `pull_request_target` 工作流、`pr-decision-card-status/v4` 解析器与测试；PR 模板改为四行不经机器解析的「给产品负责人的说明」。原因：卡片按其自身合同只是未验证声明、授权字段恒为 `NOT_AUTHORIZED`，检查不能验证真实性也不承载授权，却让每次推送都失效（两天 123 次运行、40 次失败、42 次取消）。历史合同见 Git provenance 与[真实验证记录](../ai-development/decision-card-live-validation.md)。
@@ -5910,7 +5910,7 @@
 
 ## 2026-09-20 · Dependency queue and source-status closeout
 
-- 按批准顺序接入 Redocly2.53.2（#539）、Langfuse5.11.1（#540）、配对S3 3.1134.0（#541）与AI SDK补丁（#543）。工具链更新与本次状态修订组成最后候选；最终 head、hosted checks、独立审查与 merge 分别从原#533的successor记录回读，不预设本文自身未来SHA。完整来源与验证边界见[本轮证据](../evidence/dependency-queue-closeout-20260920.md)。
+- 按批准顺序接入 Redocly2.53.2（#539）、Langfuse5.11.1（#540）、配对S3 3.1134.0（#541）与AI SDK补丁（#543）。工具链更新与本次状态修订组成最后候选；最终 head、hosted checks、独立审查与 merge 分别从原#533的successor记录回读，不预设本文自身未来SHA。完整来源与验证边界见本轮证据。
 - 保留 Copy 固定 binding 和 `STALE_HOLD / NOT_AUTHORIZED / BLOCKED`，只重算实际源码的派生指纹；保留无关平台 metadata，工具链候选恢复10项共享解析降级。真实MinIO、本地SDK/loopback与现有测试不升级为retained runtime、Release、UAT或Pilot/GA。
 - 修正状态页中#407仍开放、#451仍待办以及把2026-09-12运行观察当作当前事实的旧文字；原文Git provenance、历史evidence和产品完整C1–C5/QGO、Site验收、Billing延期边界保留。#494/#495实际分别MERGED，随后#497收口；不把实际历史改写成最初计划的superseded路线。
 - 216个历史worktree候选的commit/tree完成独立恢复回读，ignored材料、owner release与精确删除授权仍独立处理；没有据此删除未知分支或现场。根main只经受控governor跟随，实际同步与全量处置结果由批末回执确立。
@@ -5920,14 +5920,14 @@
 
 - 只读发现current选择器仍指向20260823 demo及local标签；恢复已发布541bcc63基线的三项exact镜像，并把选择器改到managed release，不重建源码、不接空卷。恢复前用实际Flyway12.8.1校验代码逐项比对27个迁移checksum，全部匹配；fresh备份可读且0600，基础设施镜像及既有凭据保持。
 - 三项产品容器healthy，JWKS三端点200且public-only；Tenant/Platform首页200，3002/3003/18081只绑定loopback。MySQL改用已发布release中正确权限的配置，旧world-writable警告消失；27/27迁移无变化。
-- Backend的identity/Budget/Execution JWKS、workspace budget和quote authentication恢复ok；aggregate仍503，阻断推进至平台Temporal proof和matching Worker。没有把历史基线恢复冒充最新GrowthOS候选、serviceJWT/producer/consumer、UAT或Pilot完成。精确来源、备份/校验摘要及镜像见[恢复记录](../evidence/growthos-managed-runtime-restoration-20260912.md)。
+- Backend的identity/Budget/Execution JWKS、workspace budget和quote authentication恢复ok；aggregate仍503，阻断推进至平台Temporal proof和matching Worker。没有把历史基线恢复冒充最新GrowthOS候选、serviceJWT/producer/consumer、UAT或Pilot完成。精确来源、备份/校验摘要及镜像见恢复记录。
 
 ## 2026-09-12 · Browser proc-exit race successor and exact-image adoption
 
 - #517 在同步 #498 后以 exact head `0a7d2259466c144291f1e6abede51360c02eb1ac` 完成 required CI 和独立 delta review，合入为 `b6be49020b28dccf2f67413667c396a893b9ce94`。修复将 Linux proc stat 的 ESRCH 识别为该 PID 已消失，仍扫描其他成员并保留 EACCES/EIO/活进程组的阻断。先前 headless/timeout 变更及重启后的短暂成功并未消除该竞态。
 - 从该 exact main 发布 `ghcr.io/mlhjyx/global-backend@sha256:175ae53c6500456f1121d006fd4add694231d15e20d26fbd77ef795d3f9f90d5`，先完成发布来源校验、服务器预拉取和离线 verifier，再于13:28 UTC采用。API、Worker、Relay回读匹配同一source/image/artifact/migration；没有queued/running BuildRun，没有手工业务数据更新、迁移或凭据改动。
-- [持续运行观察](../evidence/browser-readiness-runtime-adoption-20260912.md) 已完成30分钟60次采样，observer exit0且PASS；browser持续`ok`不升级为整体ready。GrowthOS旧demo运行导致identity/Budget/Execution JWKS不可用，平台当前首先停在QUOTE_UNAVAILABLE，Worker仍STARTING。历史观察保留，不重写成新版本通过。
-- GrowthOS0101/0102的codec与独立签名/JWKS完成本地patch重放和35项相关测试；实际Java签名与Backend互操作通过，Backend本地`a56665123572b9471dff2761fb87cb3eb6472c9a`增加持久golden vectors及111项capability回归，精确绑定见[本地验签记录](../evidence/platform-capability-java-local-20260912.md)。未把这些源码结果外推为service JWT交付、真实producer/consumer、hosted跨仓CI或UAT。
+- 持续运行观察 已完成30分钟60次采样，observer exit0且PASS；browser持续`ok`不升级为整体ready。GrowthOS旧demo运行导致identity/Budget/Execution JWKS不可用，平台当前首先停在QUOTE_UNAVAILABLE，Worker仍STARTING。历史观察保留，不重写成新版本通过。
+- GrowthOS0101/0102的codec与独立签名/JWKS完成本地patch重放和35项相关测试；实际Java签名与Backend互操作通过，Backend本地`a56665123572b9471dff2761fb87cb3eb6472c9a`增加持久golden vectors及111项capability回归，精确绑定见本地验签记录。未把这些源码结果外推为service JWT交付、真实producer/consumer、hosted跨仓CI或UAT。
 
 ## 2026-09-12 · Browser readiness headless environment successor
 
@@ -6005,7 +6005,7 @@
 
 ## 2026-08-22 · 通用操作 Artifact 耐久重放 Task 8 记录（pre-cutover / no runtime claim）
 
-- 新增 [通用操作 Artifact 耐久重放实现记录](../implementation-records/generic-operation-artifact-replay.md)，固定 Task 1–7 在 `codex/production-parity` 的 `a06eb7f4f29d8b9dd0ed47f52a1d86d60a13379b` 审查基线：closed small reference、digest-derived immutable key、七个 additive artifact migrations、expected facts、`RESULT_UNKNOWN` recovery、bounded materializers，以及 deployment-owned MinIO lifecycle/IAM/readiness contract。
+- 新增 通用操作 Artifact 耐久重放实现记录，固定 Task 1–7 在 `codex/production-parity` 的 `a06eb7f4f29d8b9dd0ed47f52a1d86d60a13379b` 审查基线：closed small reference、digest-derived immutable key、七个 additive artifact migrations、expected facts、`RESULT_UNKNOWN` recovery、bounded materializers，以及 deployment-owned MinIO lifecycle/IAM/readiness contract。
 - 本次聚焦 artifact/ToolBroker suite 为 232 passed / 6 skipped（artifact statements 86.95%、branches 82.89%），schema validate、API build、governance（118/118）和 docs verifier 通过；ContractGraph clean scan/status 绑定 `a06eb7f4…`（10,407 nodes / 23,838 edges），但仅为 static impact，未评估 RuntimeEvidence。
 - 在 `9aab31ff0239165ef373ed9eb17adf6c0e630b5e`，legacy ToolRegistry fixtures 已显式声明匹配当前合同的 `durableResultStrategy`，先前 `public-web-wire-suppression` 1 个与 `paid-execution-gates` 3 个 fixture mismatch 因而关闭。完整 API suite 现为 **349 files / 5,375 tests / 10 skipped / exit 0**；这只是本地 deterministic suite，不推导 MinIO、OCI、部署或 RuntimeEvidence。
 - 当前 worktree 没有 fresh disposable PostgreSQL/MinIO receipt；为不写入其他 worktree 保留的 `global-postgres`/`global-minio`，real RLS 和 Task 7 six-scenario MinIO contract 继续为 `RESULT_UNKNOWN`，不伪造 PASS。
@@ -6016,8 +6016,8 @@
 - Tasks 1–7 在 `c96b5d4f04ca8d93ad23b4b7b690e88bd2449f42` 后完成共享 Authority claim/JWKS verifier、Workspace Grant 同事务 consume+authorized-open、Platform signed command/schema/ingestion、FORCE RLS authority/revocation/account binding，以及独立 capability health snapshots；实现收口于 `bea4d7392344cd44cbfbc5379a7d620f418122fc`。现有产品 caller、API/Worker admission 与 legacy cap path 未切换，probe 只观察、不 admission。
 - 外部 Control Plane signer/JWKS、Workspace producer、Platform inbound transport、部署 writer LOGIN/credential/connection 均为 `EXTERNAL_OWNED/PARTIAL`。本批次没有 retained migration、服务重启、真实 JWKS/provider/model/paid call、部署、RuntimeEvidence 或用户可用性声明；产品 cutover 仍须按独立计划与授权执行。
 - Authority 新 export 令 active Copy v22 source bundle 多出 `packages/contracts/src/index.ts` 漂移。旧 binding/evidence 未改写；机器 successor 固定 11-path fingerprint `fadc301c5944d06e1a97dd77c022b3d5d6b79ce9fe52758329f22fa6e69984a9`，继续为 `STALE_HOLD / NOT_AUTHORIZED / BLOCKED`。partial/extra/predecessor path-set mutation 均拒绝，不 rebaseline Copy、不授权 dispatch。
-- Fresh verification：Authority/Task 7 changed-scope coverage statements 88.30%、branches 87.71%；API 327 files / 4,836 tests；disposable PostgreSQL 16.14 从空库完成 84 migrations 与 RLS/ACL/concurrency 20/20，容器和匿名卷均销毁；Governance 115/115；ContractGraph 0 errors。完整 provenance、命令、外部交接与 deferred minors 见[实施记录](../implementation-records/execution-budget-authority-contract.md)。
-- Fix Round 1 更正 coverage denominator：完整 include 为 `execution-budget/**/*.ts`、managed dependency readiness、runtime readiness、health controller/schema、Site Build request guard 与 `budget-store.ts`，并执行原十个 specs 加 `budget-store.spec.ts`；11 files / 252 tests PASS，statements 88.76% (632/712)、branches 88.21% (479/543)、functions 88.10% (163/185)、lines 91.19% (611/670)。同时把 [Copy fixed-source CURRENT 治理页](../implementation-records/copy-fixed-source-impact-governance.md)更新到 active v22、多 narrow exact scopes 和当前 Authority 11-path `STALE_HOLD / NOT_AUTHORIZED / BLOCKED` 机器真值；successor 不等于 CURRENT、rebaseline 或 dispatch 授权。
+- Fresh verification：Authority/Task 7 changed-scope coverage statements 88.30%、branches 87.71%；API 327 files / 4,836 tests；disposable PostgreSQL 16.14 从空库完成 84 migrations 与 RLS/ACL/concurrency 20/20，容器和匿名卷均销毁；Governance 115/115；ContractGraph 0 errors。完整 provenance、命令、外部交接与 deferred minors 见实施记录。
+- Fix Round 1 更正 coverage denominator：完整 include 为 `execution-budget/**/*.ts`、managed dependency readiness、runtime readiness、health controller/schema、Site Build request guard 与 `budget-store.ts`，并执行原十个 specs 加 `budget-store.spec.ts`；11 files / 252 tests PASS，statements 88.76% (632/712)、branches 88.21% (479/543)、functions 88.10% (163/185)、lines 91.19% (611/670)。同时把 Copy fixed-source CURRENT 治理页更新到 active v22、多 narrow exact scopes 和当前 Authority 11-path `STALE_HOLD / NOT_AUTHORIZED / BLOCKED` 机器真值；successor 不等于 CURRENT、rebaseline 或 dispatch 授权。
 - Final-review fix wave 以 `0ba38497…` RED / `98a7d600…` GREEN 收口 6 个 Important：authority-bound 账户使用 `cap_cents=0` 且 legacy cents lifecycle 全面 fence；Platform ingest/open/revoke 在 repository readback 外由同一 PostgreSQL helper 重做 exact LOGIN/group attestation；新增窄 append-only revoke 与共享 campaign/60 秒 freshness 计算；DB 强制 schedule subject equality；verified time 改为 immutable NumericDate seconds。writer-only microusd reserve/settle/status/close、外部 transport、产品/API/Worker cutover 仍为 blocker，不宣称完整 Platform lifecycle。验证为 focused 225/225、coverage 12 files / 283 tests（statements 89.63%、branches 87.79%）、Full API 327 files / 4,865 tests、fresh PG16 28/28、84 migrations up-to-date、pre-Task3 upgrade 与 fresh schema 无差异；无 retained migration、真实 JWKS/provider/model/paid call、部署或 runtime claim。Copy bound paths 未新增，existing 11-path successor 继续 `STALE_HOLD / NOT_AUTHORIZED / BLOCKED`。
 - Correction gate 在 `51f61391…` → `c29e5742…` 修复剩余整秒 NumericDate 边界和 readiness 后台 rejection containment：SQL 只把比较时钟归整到秒，verifier/ingest/open/freshness 对 `-61/-60/0/+60/+61` 使用同一容差矩阵；Platform freshness 显式处理 `invalid` 并生成固定 purpose-derived code；bootstrap/interval refresh 以有界 catch 保留 fail-closed snapshot。独立 scoped review PASS。全新一次性 PG16 的完整 Authority RLS/ACL/concurrency 为 29/29、84 migrations up-to-date；fresh deploy 与 old-migrations-plus-Authority upgrade schema diff 为 `No difference detected.`。Copy readback 无指纹变化，仍为 `STALE_HOLD / NOT_AUTHORIZED / BLOCKED`；没有 retained migration、RuntimeEvidence、真实 JWKS/provider/model/paid call、部署、重启或 product cutover。
 
@@ -6029,9 +6029,9 @@
 
 ## 2026-08-10 · Copy fixed-source 影响治理
 
-- 新增 [Copy source eligibility receipt](../evidence/site-builder/copy-runtime-eligibility.json) 和 required-build verifier。活跃 v15 binding 的路径、文件 SHA、artifact ID、82-file bundle digest、当前 source fingerprint 与 drift paths 都必须精确匹配。
+- 新增 Copy source eligibility receipt 和 required-build verifier。活跃 v15 binding 的路径、文件 SHA、artifact ID、82-file bundle digest、当前 source fingerprint 与 drift paths 都必须精确匹配。
 - 只有零漂移可执行 v15 双 fixed-source rebuild。与 Copy 无关的 Prisma schema 漂移必须显式降级为 `STALE_HOLD`，且 verifier/runner/model runtime/lockfile 等其他路径不允许进入例外；receipt 永远不能授权 dispatch 或 pilot。
-- 该治理避免未授权的 Site Builder 评测冻结获客数据库演进；CI impact verifier 以描述符锚定、同句柄稳定读取和总量上限证明当前 source 状态。历史 dispatch verifier 的中间目录/并发读取与 ledger/claim 前置时序仍是明确 NO-GO，必须随下一次 Copy fixed-source rebase 关闭，不能由本 receipt 冒充已解决。完整设计见[实施记录](../implementation-records/copy-fixed-source-impact-governance.md)。
+- 该治理避免未授权的 Site Builder 评测冻结获客数据库演进；CI impact verifier 以描述符锚定、同句柄稳定读取和总量上限证明当前 source 状态。历史 dispatch verifier 的中间目录/并发读取与 ledger/claim 前置时序仍是明确 NO-GO，必须随下一次 Copy fixed-source rebase 关闭，不能由本 receipt 冒充已解决。完整设计见实施记录。
 
 ## 2026-08-09 · Copy Sonnet recovery v14 create-only preparation
 
@@ -6043,7 +6043,7 @@
 
 ## 2026-08-09 · Copy Sonnet recovery v13 create-only preparation（#356）
 
-- [实施/TDD 记录](../implementation-records/copy-sonnet-recovery-v13-create-only-tdd.md)、[v13 manifest](../evidence/site-builder/m1-g-copy-sonnet-recovery-manifest-v13.json) 与 [post-sync runtime binding](../evidence/site-builder/m1-g-copy-sonnet-recovery-runtime-binding-v13.json) 固定 #355 后的唯一 Sonnet Messages/medium recovery：1 execution、最多 2 wires、最多 1 次 closed repair；Terra/Sol v11 成功 wire 及停止的 v12 wire/authorization 均不可复用。
+- 实施/TDD 记录、[v13 manifest](../evidence/site-builder/m1-g-copy-sonnet-recovery-manifest-v13.json) 与 [post-sync runtime binding](../evidence/site-builder/m1-g-copy-sonnet-recovery-runtime-binding-v13.json) 固定 #355 后的唯一 Sonnet Messages/medium recovery：1 execution、最多 2 wires、最多 1 次 closed repair；Terra/Sol v11 成功 wire 及停止的 v12 wire/authorization 均不可复用。
 - 主线同步后的 binding 固定 source commit `874a8cc2aa637c35f8c78302006ffb370913fcb7`、82-file source digest `139c8661…`、53-file compiled tree `a7ac0ca8…` 与 artifact digest `caa42cbf…`。它仍为 create-only、`NOT_AUTHORIZED`、`dispatchCapable=false`、0 network/model wire、0 cost；#356 后续已合并，真实私有 operator run 的 stopped 诊断由上方 v14 条目承接，不能回写该 artifact。
 - 本交付不包含 capability evidence、36/72 质量矩阵、模型晋级或生产 route adoption；这些门继续独立决策。
 
@@ -6060,7 +6060,7 @@
 - 新增 `runtime-evidence/v1`、`delivery-traceability/v1` 与 `release-bundle/v1` schema、验证器、生成器和模板。到期 RuntimeEvidence 只能成为 historical；Capability→Object→operationId→code→test→Scenario 链若声明 `PILOT`/`GA`，必须同时有 fresh PASS evidence 与真实 Release Bundle。
 - Release Bundle 将机器 check、独立 reviewer、产品负责人签署授权和真实 merge method provenance 分开，PR 正文声明不能升级任一门。当前 fresh RuntimeEvidence 和真实 Release Bundle 均为零，因此获客恢复链保持 `INTERNAL_ONLY / NOT_AUTHORIZED`。
 - 仓库新增可执行的 governance required context 与 required-context 清单；OpenAPI 手写总数从权威架构页删除并加防回归检查。GitHub ruleset/branch protection 仍是外部配置，仓内声明本身不证明已生效。
-- 历史模型与 Site Builder 证据统一由 [evidence 索引](../evidence/README.md)导航；索引不改变 artifact 的历史分类，也不复制模型评测或运行结论。
+- 历史模型与 Site Builder 证据统一由 evidence 索引导航；索引不改变 artifact 的历史分类，也不复制模型评测或运行结论。
 
 ## 2026-07-22 · Site Builder DI-0 净室设计合同与静态 Catalog 基础（#164）
 
@@ -6396,7 +6396,7 @@
 
 ## 2026-07-11 · 收口⑥ 存储合规 PR-B 删除编排（GDPR Art.17，六项工程收口最后一项完成）
 
-设计见 [../implementation-records/storage-compliance-spec.md §8](../implementation-records/storage-compliance-spec.md)。承 PR-A #60（存储合规地基），本 PR 落地 DSR 删除编排，**满足收口⑥ 验收① DSR 全链演练 + ②「删除编排先于任何发送上线」时序门前置**——**六项工程收口至此全部完成**。
+设计见 历史记录 §8。承 PR-A #60（存储合规地基），本 PR 落地 DSR 删除编排，**满足收口⑥ 验收① DSR 全链演练 + ②「删除编排先于任何发送上线」时序门前置**——**六项工程收口至此全部完成**。
 
 - **schema**：`deletion_request`（状态机 RECEIVED→FROZEN→ERASING→COMPLETED\|FAILED，租户 RLS，`stats` 持久化擦除计数）+ `deletion_receipt`（租户 RLS + **append-only** REVOKE UPDATE,DELETE + **FK onDelete RESTRICT** 防级联删绕过 + `REVOKE DELETE ON deletion_request`）+ 「同主体至多一条在途」**部分唯一索引**。
 - **纯核**（+12 单测）：`deletion.types/state`(状态机)/`plan`(禁联项)/`snapshot`(最小化事件 payload)。
@@ -6454,7 +6454,7 @@ Codex 复审 #56（收口⑤ 一等 Signal）提 **P1 TOCTOU**：`temporal/exter
 
 同日 main 合入AI SDK 依赖更新后，再以干净提交 `03e8ada02010052bf4220e1063d2c5c987bf1f8a` 对官方 registry 重审，仍为零公告；刷新当前绑定并保留原到期时间。同一审计在旧绑定下失败，在新绑定下返回 `FRESH`。
 
-原始审计和新鲜度回执保存在[冻结证据](../evidence/security/20260920-baseline-refresh.json)。本记录不证明镜像已发布、运行部署完成或当前主线永远满足基线。
+原始审计和新鲜度回执保存在冻结证据。本记录不证明镜像已发布、运行部署完成或当前主线永远满足基线。
 
 
-2026-09-20 工具链候选重审：源码 `728fbf8eaab86f24182cffe1cccdfb5fbaa7e16c`、锁文件 `sha256:3fa4365cd8f83ba44680fa94e1f3c336a5c94eb055065a0b1eae38ab97333787`，官方production audit共872依赖、零公告；同一审计在旧绑定下HOLD，刷新来源和采集时点后FRESH。原有效期不变，前后回执见[工具链重审证据](../evidence/security/20260920-tooling-baseline-refresh.json)。
+2026-09-20 工具链候选重审：源码 `728fbf8eaab86f24182cffe1cccdfb5fbaa7e16c`、锁文件 `sha256:3fa4365cd8f83ba44680fa94e1f3c336a5c94eb055065a0b1eae38ab97333787`，官方production audit共872依赖、零公告；同一审计在旧绑定下HOLD，刷新来源和采集时点后FRESH。原有效期不变，前后回执见工具链重审证据。

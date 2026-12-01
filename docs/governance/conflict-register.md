@@ -26,7 +26,7 @@
 
 ## 1.1 当前 Global Product Program ownership 与接口
 
-本节把 [Phase 0 计划](../archive/superpowers/plans/2026-08-29-global-product-program-phase0.md) 和 [current status](../status/current.md) 的当前裁决写入唯一治理登记。它是对 `.superpowers/sdd/2026-08-29-global-product-program-phase0/ab-three-way-audit.md` 的简要治理结论，而非对其 85 条 assertion 的复制；完整工作证据仍仅保留在该 ignored audit，直至后续已接纳 successor 决定是否创建 tracked handoff。
+本节把 Phase 0 计划 和 [current status](../status/current.md) 的当前裁决写入唯一治理登记。它是对 `.superpowers/sdd/2026-08-29-global-product-program-phase0/ab-three-way-audit.md` 的简要治理结论，而非对其 85 条 assertion 的复制；完整工作证据仍仅保留在该 ignored audit，直至后续已接纳 successor 决定是否创建 tracked handoff。
 
 | Decision ID | 当前裁决 | 状态 | Decision Owner | 裁决位置 |
 |---|---|---|---|---|
@@ -87,7 +87,7 @@ ExecutionAuthority
 | `CON-FE-009` | 独立站管理被原型放在 secondary | `RESOLVED` | `OWN-PRODUCT` | 一级产品区域；公开站是输出 |
 | `CON-FE-010` | 旧 Spring 默认秘密/管理员种子/JWT fallback 风险 | `OPEN_DECISION` 安全处置 | `OWN-SEC-COMMERCIAL` | 不探测、不复制；由有效 Owner 轮换/封存并审计历史 |
 | `CON-FE-011` | 原型只接旧 API，未接本仓 OpenAPI | `RESOLVED` 事实 / `INPUT_BLOCKED` 实施 | `OWN-SAAS-FE` | 机器 OpenAPI 是合同真值；正式前端未定位前不施工（2026-11-28 注：现役 `gain-saas` 已通过 `packages/engine-client` 固定消费本仓 OpenAPI 合同；旧原型不作为基线，Site Builder 前端未接入） |
-| `CON-FE-012` | architecture 曾手写 OpenAPI 总数并与机器合同漂移 | `RESOLVED` | `OWN-SITE-BE` | 权威文档已删除总数；`governance:verify` 拒绝重新手抄，当前只从机器 OpenAPI 即时解析 |
+| `CON-FE-012` | architecture 曾手写 OpenAPI 总数并与机器合同漂移 | `RESOLVED` | `OWN-SITE-BE` | 权威文档已删除总数；当前只从机器 OpenAPI 即时解析 |
 | `CON-FE-013` | `INTEGRATION.md` 的 R3-B1 范围与当前 R3-B2/M1-d 合同漂移 | `OPEN_DECISION` 文档整改 | `OWN-SITE-BE` | Phase 4/5 按 operationId/生成类型写接入；当前以 OpenAPI+代码为真 |
 | `CON-FE-014` | 原型展示发布/域名/分析/询盘等超范围承诺 | `RESOLVED` | `OWN-PRODUCT` | `DEC-FE-P2-007`；对应 Capability 保持后置状态 |
 | `CON-FE-015` | 开发预览与生产 Release/Publish 混写 | `RESOLVED_WITH_REMEDIATION` | `OWN-PRODUCT` | R1-min substrate 已合入；Preview/Release/Publish/Domain 术语仍严格分层 |
@@ -251,8 +251,8 @@ ExecutionAuthority
 | `DEC-AIDEV-001` | 批准 AI 辅助开发运行模型、非技术需求与业务验收、记忆/知识事实优先级和受控工具试点门；默认每个 PR 最终合并仍需产品负责人明确授权，后续精确范围决定可以建立独立审查后自动合并例外 | `APPROVED_AT_GATE_AIDEV_1` | `OWN-PRODUCT` | [AI 辅助开发协作入口](../ai-development/README.md) |
 | `DEC-AIDEV-002` | 批准受控 MCP Memory 第一阶段：固定本机版本、普通会话只读、`memoryctl` 候选/原子晋升/备份/审计与非技术合并决策卡（决策卡部分 2026-09-21 由 `DEC-AIDEV-004` 取代）；不把记忆升级为项目真值，旧写入会话排空前不执行首次晋升 | `APPROVED_AT_GATE_AIDEV_1` | `OWN-PRODUCT` | [记忆、知识与派生认知政策](../ai-development/memory-and-context-policy.md) |
 | `DEC-AIDEV-003` | 批准四 PR 的 AI 记忆与代码智能实施计划：ContractGraph 补动态契约，CodeGraph 仅作受控静态试点，运行证据关闭静态推断；本计划各 PR 在独立只读审查通过、CI 全绿、审查线程清零且基于最新 main 后由 Codex 合并，无需逐 PR 重复授权；不授权生产观测、产品范围变化或把派生图升级为真值 | `APPROVED_AT_GATE_AIDEV_1` | `OWN-PRODUCT` | [代码智能使用与边界](../ai-development/code-intelligence.md) |
-| `DEC-AIDEV-004` | 常规 PR 的常设合并授权：开发代理对每个 PR 做独立审查（发现问题先修复并重验），在必需检查于当前 head 全绿、审查线程清零，且 PR 与最新 main 的组合已在本地复核（`governance:verify`、`docs:verify`；Copy 指纹是 2026-09-21 原要求，2026-11-26 随[该门禁退役](../implementation-records/copy-fixed-source-impact-governance.md)结束）后可直接合并，无需逐 PR 重复授权；PR 正文以不经机器解析的「给产品负责人的说明」取代非技术合并决策卡。不授权 ruleset/仓库设置/权限变更、部署与发布、付费调用或产品范围变化；产品负责人可随时撤回或对单个 PR 另行指示。**部分条件由 DEC-AIDEV-005 修改。** | `APPROVED` | `OWN-PRODUCT` | [AI 辅助开发运行模型 §3.4](../ai-development/operating-model.md) |
-| `DEC-AIDEV-005` | 2026-12-01 产品负责人批准精简 PR。常规 PR 由作者 Agent 自查 diff，当前 head 的必需检查全绿即可按常设授权合并。规则集 strict 保证候选与最新 main 的组合通过检查，本地 `governance:verify` 和 `docs:verify` 可按需运行。涉及登录与权限、资金与计费、删除或迁移数据、数据库迁移、CI／门禁／发布或安全的高风险 PR，须由一个不同模型的非作者独立审查一轮并在 PR 留确认评论，发现的问题由作者修复、主控核实。PR 正文按「改了什么」「怎么验证的」「风险与没做的」三节填写。规则集、仓库设置与权限、部署发布、付费调用及产品范围变更仍须单独授权。 | `APPROVED` | `OWN-PRODUCT` | [CI / 审查与合并流程](../backend/ci-merge-automation.md) |
+| `DEC-AIDEV-004` | 常规 PR 的常设合并授权：开发代理对每个 PR 做独立审查（发现问题先修复并重验），在必需检查于当前 head 全绿、审查线程清零，且 PR 与最新 main 的组合已在本地复核（`governance:verify`、`docs:verify`；Copy 指纹是 2026-09-21 原要求，2026-11-26 随该门禁退役结束）后可直接合并，无需逐 PR 重复授权；PR 正文以不经机器解析的「给产品负责人的说明」取代非技术合并决策卡。不授权 ruleset/仓库设置/权限变更、部署与发布、付费调用或产品范围变化；产品负责人可随时撤回或对单个 PR 另行指示。**部分条件由 DEC-AIDEV-005 修改。** | `APPROVED` | `OWN-PRODUCT` | [AI 辅助开发运行模型 §3.4](../ai-development/operating-model.md) |
+| `DEC-AIDEV-005` | 2026-12-01 产品负责人批准精简 PR。常规 PR 由作者 Agent 自查 diff，当前 head 的必需检查全绿即可按常设授权合并。规则集 strict 保证候选与最新 main 的组合通过检查，本地检查按改动范围选择。涉及登录与权限、资金与计费、删除或迁移数据、数据库迁移、CI／门禁／发布或安全的高风险 PR，须由一个不同模型的非作者独立审查一轮并在 PR 留确认评论，发现的问题由作者修复、主控核实。PR 正文按「改了什么」「怎么验证的」「风险与没做的」三节填写。规则集、仓库设置与权限、部署发布、付费调用及产品范围变更仍须单独授权。 | `APPROVED` | `OWN-PRODUCT` | [CI / 审查与合并流程](../backend/ci-merge-automation.md) |
 
 ## 11.1 PRD 4.0 待拍板项 PRD4-D1…D19（2026-10-14 登记）
 
@@ -261,7 +261,7 @@ PRD 4.0（L0 产品宪章 §9.4，目前在私有目录，入库待 `PRD4-D10`�
 | Decision ID | 主题 | 状态 | Decision Owner | 拍板日期与落地 / 未决原因 |
 |---|---|---|---|---|
 | `PRD4-D1` | Site Builder 正式冻结（文档、CI、ruleset） | `OPEN_DECISION` | `OWN-PRODUCT` | 2026-09-23 只说「维持现状」；ruleset 仍要求 `renderer visual scope`；ruleset 改动须随本项一并授权  2026-11-30 注（O-F `D1.1`）：固定源码中 SaaS 普通租户尚无建站入口，引擎已有鉴权的建站受理和独立预览路由。J8 的正式验收缺少普通租户适用范围，须确认启用 SaaS 到预览的一期或书面豁免。卡片定位见 §11.2 所列 G5 收尾「九条旅程对 D2 的依赖」建站行与 O-F `D1.1`。 |
-| `PRD4-D2` | R4 平台授权冻结范围 | `RESOLVED` | `OWN-PRODUCT` | 2026-10-10 拍板冻结；**2026-10-31 产品负责人重开，当日完成迁移**：平台权威（机器 token、capability、撤销与恢复通道）已从 GrowthOS 迁到 gain-saas，GrowthOS 九容器退役（卷保留）。撤销投递链 2026-11-01 用真实 committed Grant 实测打通（含自动触发与受审计重开，[live 证据](../evidence/2026-11-01-platform-revocation-autotrigger-live.md)），`BLOCKED_PENDING_BACKEND_4A4` 不再成立。schedule 是否恢复运行仍是单独决定。计划与阶段见 gain-saas `docs/technical/r4-platform-authority-migration.md` |
+| `PRD4-D2` | R4 平台授权冻结范围 | `RESOLVED` | `OWN-PRODUCT` | 2026-10-10 拍板冻结；**2026-10-31 产品负责人重开，当日完成迁移**：平台权威（机器 token、capability、撤销与恢复通道）已从 GrowthOS 迁到 gain-saas，GrowthOS 九容器退役（卷保留）。撤销投递链 2026-11-01 用真实 committed Grant 实测打通（含自动触发与受审计重开，live 证据），`BLOCKED_PENDING_BACKEND_4A4` 不再成立。schedule 是否恢复运行仍是单独决定。计划与阶段见 gain-saas `docs/technical/r4-platform-authority-migration.md` |
 | `PRD4-D3` | 客户写入准入与 platform Worker 就绪解耦 | `RESOLVED` | `OWN-PRODUCT` | 2026-10-10 拍板方案 A；#627 于 2026-10-11 上线；方案 C 另立任务 |
 | `PRD4-D4` | QGO 宿主（本仓最小 `opportunity` 模块 vs GrowthOS） | `OPEN_DECISION` | `OWN-PRODUCT` | RL3 前定；PRD 4.0 L0/L1 建议本仓、2026-10-11 精读建议 GrowthOS、ADR-001 现行是 SaaS，三处相反（2026-11-28 注：GrowthOS 已于 2026-10-31 退役；现役 QGO/SAO/CommercialOutcome 源码与主状态当前在 `gain-saas`，见 `apps/server/src/qgo/qgo.service.ts`；未来宿主归属维持 `OPEN_DECISION`，变更后端边界仍须修订 `ADR-001` 并三方书面确认） |
 | `PRD4-D5` | GrowthOS 转普通 git 仓；审阅 UI 放哪 | `OPEN_DECISION` | `OWN-PRODUCT` | 仍是归档 + 补丁栈形态（2026-11-28 注：GrowthOS 九容器已于 2026-10-31 随 `PRD4-D2` 退役、卷仅作历史回退保留，现役产品控制面由普通 Git 仓库 `gain-saas` 承接；本决策所指的审阅 UI 最终归属仍待确认，保留 `OPEN_DECISION`） |
