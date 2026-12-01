@@ -1,9 +1,6 @@
 import { CONTACT_ENRICHMENT_RESULT_REASONS } from "./enrichment-safety.contract";
 import { parseEnrichmentContactApplyDecision } from "./enrichment-domain-commit";
-import { durableReceiptFromLedgerRow, requireLedgerProjectionReceipt } from "../../tools/budget-operation-result";
-import { parseGenericOperationProjection } from "../../tools/generic-operation-projection";
-import { parseArtifactReference } from "../../durable-results/artifact/artifact-reference.schema";
-import type { EnrichmentRuntimeExecutionRecord, EnrichmentRuntimeStepRow } from "./enrichment-safety.contract";
+import type { EnrichmentRuntimeExecutionRecord } from "./enrichment-safety.contract";
 import { types } from "node:util";
 import { EMAIL_VERIFICATION_STATES } from "../../discovery/contact-point-verification-state";
 import { parseCanonicalMicrousd } from "../../tools/microusd";
@@ -487,51 +484,18 @@ export function parseContactEnrichmentQualityResult(
 }
 
 
-/** Derive bounded public metadata from the original scoped head, steps and ledger facts. Never materializes any artifact body. */
-function metadataLedgerReceipt(record: EnrichmentRuntimeExecutionRecord, step: EnrichmentRuntimeStepRow) {
-  if (!step.budget_original_id || !step.operation_key || step.budget_result_json === null) return invalidReadInput();
-  const common = { scopeKey: record.workspaceId, operationId: step.budget_original_id, operationKey: step.operation_key, accountId: record.view.accountId, authorityId: record.view.authorityId,
-    resultSchema: step.budget_result_schema, resultDigest: step.budget_result_digest, resultJson: step.budget_result_json, receiptUsage: step.budget_receipt_usage, receiptCostBasis: step.budget_receipt_cost_basis };
-  if (step.phase === "FINDER") {
-    const reference = parseArtifactReference(step.budget_result_json);
-    const expectedFinderSchema = "contact-email-find-" + step.provider + "/v1";
-    if (reference.operationId !== step.budget_original_id || reference.sha256 !== step.budget_result_digest || reference.resultSchema !== expectedFinderSchema) return invalidReadInput();
-    const receipt = durableReceiptFromLedgerRow({ ...common, resultSchemaVersion: "generic-operation-artifact-ref/v1" }); if (!receipt) return invalidReadInput(); return receipt;
-  }
-  const projection = parseGenericOperationProjection(step.budget_result_json);
-  const expected = step.phase === "SMTP" ? "smtp-probe-verdict/v1" : "contact-email-verify-" + step.provider + "/v1";
-  if (projection.kind !== "tool" || projection.schema !== expected) return invalidReadInput();
-  return requireLedgerProjectionReceipt({ ...common, expectedOperationId: step.budget_original_id, resultSchemaVersion: "generic-operation-projection/v1", expectedProjection: projection });
-}
-export function metadataMoney(record: EnrichmentRuntimeExecutionRecord): { spend: ContactEnrichmentQualityResultV1["spend"]; physical: number | null } {
-  let quoted = 0n, charged = 0n, unresolved = 0n, uncertainPhysical = false;
-  const operations = new Set<string>(), contacts = new Set<number>();
-  for (const step of record.steps) {
-    const quote = parseCanonicalMicrousd("original quoted microusd", step.quote_microusd.toString()); quoted += quote;
-    if (step.budget_original_id === null) { if (step.budget_operation_id !== null) return invalidReadInput(); continue; }
-    if (!isCanonicalArtifactUuid(step.budget_original_id) || operations.has(step.budget_original_id) || step.budget_amount_unit !== "microusd" || step.budget_reserved_microusd !== quote || step.generation !== record.view.generation || step.account_id !== record.view.accountId || step.authority_id !== record.view.authorityId) return invalidReadInput();
-    operations.add(step.budget_original_id);
-    const amount = step.budget_charged_microusd;
-    if (amount !== null && (typeof amount !== "bigint" || amount < 0n || amount > quote)) return invalidReadInput();
-    if (step.budget_status === "RESERVED" || step.budget_status === "RESULT_UNKNOWN") { unresolved += quote; uncertainPhysical = true; continue; }
-    if (step.budget_status === "RELEASED") { if (amount !== null && amount !== 0n) return invalidReadInput(); continue; }
-    if (step.budget_status !== "SETTLED") return invalidReadInput();
-    if (amount === null) { unresolved += quote; uncertainPhysical = true; continue; }
-    charged += amount;
-    if (step.budget_result_json === null || step.budget_receipt_usage === null) { uncertainPhysical = true; continue; }
-    const receipt = metadataLedgerReceipt(record, step);
-    if (receipt.usage.upperBoundMicrousd !== quote.toString()) return invalidReadInput();
-    if (receipt.usage.chargedMicrousd !== undefined) {
-      if (receipt.usage.chargedMicrousd !== amount.toString()) return invalidReadInput();
-    } else if (receipt.costBasis !== "estimated_upper_bound" || amount !== quote) {
-      // estimated_upper_bound settlements may omit chargedMicrousd (the durable
-      // receipt contract allows it). The ledger charge is then the recorded
-      // upper bound, which must equal this step's quote — never less.
-      return invalidReadInput();
-    }
-    contacts.add(safetyInteger(step.contact_ordinal, 0, 9));
-  }
-  return { spend: { quotedUpperBoundMicrousd: quoted.toString(), knownChargedMicrousd: charged.toString(), unknownUpperBoundMicrousd: unresolved.toString(), costBasis: "estimated_upper_bound" }, physical: uncertainPhysical ? null : contacts.size };
+/** Quotes are frozen on business steps; historic charges and wire counts are unavailable. */
+export function metadataMoney(record: EnrichmentRuntimeExecutionRecord): { spend: ContactEnrichmentQualityResultV1["spend"]; physical: null } {
+  const quoted = record.steps.reduce((sum, step) => sum + step.quote_microusd, 0n);
+  return {
+    spend: {
+      quotedUpperBoundMicrousd: quoted.toString(),
+      knownChargedMicrousd: null,
+      unknownUpperBoundMicrousd: null,
+      costBasis: "estimated_upper_bound",
+    },
+    physical: null,
+  };
 }
 export function buildContactEnrichmentQualityResult(record: EnrichmentRuntimeExecutionRecord): ContactEnrichmentQualityResultV1 {
   let newCandidatePoints = 0;
@@ -550,7 +514,7 @@ export function buildContactEnrichmentQualityResult(record: EnrichmentRuntimeExe
   const perContact = redacted ? [] : targets.map((target) => {
     const decision = decisions.find((candidate) => candidate.contactId === target.contactId);
     const rows = record.steps.filter((step) => step.contact_ordinal === target.contactOrdinal);
-    const reasonCode = decision?.reasonCode ?? (rows.some((step) => step.budget_status === "RESULT_UNKNOWN") ? "RESULT_UNKNOWN" : "PENDING");
+    const reasonCode = decision?.reasonCode ?? (rows.some((step) => step.dispatch_phase === "RESULT_UNKNOWN") ? "RESULT_UNKNOWN" : "PENDING");
     return { contactId: target.contactId, reasonCode, beforeStates: [], afterStates: decision?.state && decision.pointRefs.length > 0 ? [decision.state] : [], pointRefs: decision?.pointRefs ?? target.pointRefs, eventRefs: decision?.eventRefs ?? [], attemptRefs: decision?.attemptRefs ?? [], newCandidate: decision ? decision.newCandidatePoints > 0 : null, newValidPersonal: null };
   });
   const skipped = new Map<string, number>();

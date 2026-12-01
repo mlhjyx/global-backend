@@ -1,19 +1,11 @@
 import type { Prisma } from "@prisma/client";
 import { assertManufacturerNetworkAuthority } from "../manufacturer-network-authority";
-import { loadIcpBrief } from "../fit-judge";
-import { commitManufacturerEvidence } from "../manufacturer-network-store";
-import {
-  isManufacturerNetworkRevision,
-  type ManufacturerNetworkExecutionSnapshot,
-} from "../manufacturer-network-execution";
+import type { ManufacturerNetworkExecutionSnapshot } from "../manufacturer-network-execution";
 import type { PrismaService } from "../../prisma/prisma.service";
 import type { ExecutionBudgetBinding } from "../../execution-budget/execution-budget-binding";
 import {
-  ExecutionControlError,
   isExecutionControlError,
 } from "../../execution-budget/execution-control-error";
-import { applyDomainAckConsumerTransactions } from "../../durable-results/domain-ack-consumer-bindings";
-import type { DurableExecutionReceipt } from "../../durable-results/durable-execution-receipt";
 import { ToolPolicyDenied } from "../../tools/tool-broker";
 import { ViesTransientError } from "../../adapters/vies";
 import type { DiscoveryProviderRegistry } from "../provider.registry";
@@ -46,12 +38,7 @@ import {
 import { MAX_DISCOVERY_ENRICH_COMPANIES } from "../execution-envelope";
 import { appendRunEvent } from "./run-events";
 
-const SOURCES = {
-  gleif: ["gleif.fetch", "gleif-fetch/v1"],
-  vies: ["vies.check", "vies-check/v1"],
-  wikidata: ["wikidata.entity", "wikidata-entity/v1"],
-} as const;
-type Receipt = { producerId: string; receipt: DurableExecutionReceipt };
+const SOURCES = new Set(["gleif", "vies", "wikidata"]);
 
 export interface CorroborationDependencies {
   prisma: PrismaService;
@@ -72,8 +59,6 @@ export interface CorroborationCoreArgs {
   runId?: string;
   icpId?: string;
   correlationId?: string;
-  manufacturerNetworkExecution?: ManufacturerNetworkExecutionSnapshot;
-  scene?: string;
   skipProvider?: (key: string) => Promise<boolean>;
   onObserved?: (
     tx: Prisma.TransactionClient,
@@ -151,108 +136,26 @@ function classifyProviderErrorStatus(key: string, error: unknown): string {
   return "provider_failed";
 }
 
-function assertReceipts(
-  workspaceId: string,
-  binding: ExecutionBudgetBinding,
-  key: string,
-  receipts: Receipt[],
-): void {
-  const expected =
-    key === "manufacturer_network"
-      ? undefined
-      : SOURCES[key as keyof typeof SOURCES];
-  for (const { producerId, receipt } of receipts) {
-    const contract =
-      expected ??
-      (producerId === "searxng.search"
-        ? ["searxng.search", "searxng-search/v1"]
-        : ["crawl4ai.fetch", "crawl4ai-fetch/v1"]);
-    if (
-      producerId !== contract[0] ||
-      receipt.scopeKey !== workspaceId ||
-      receipt.authorityId !== binding.authorityId ||
-      receipt.resultStrategy !==
-        (key === "manufacturer_network" && producerId === "crawl4ai.fetch"
-          ? "artifact_reference"
-          : "typed_projection") ||
-      receipt.resultSchema !== contract[1] ||
-      receipt.status !== "SETTLED"
-    ) {
-      throw new ExecutionControlError(
-        "DURABLE_EXECUTION_RECEIPT_SCOPE_MISMATCH",
-      );
-    }
-  }
-}
-
 async function commit(
   deps: CorroborationDependencies,
   args: CorroborationCoreArgs,
-  outcome: {
-    key: string;
-    result?: EnrichmentResult;
-    receipts: Receipt[];
-    status: string;
-    binding: ExecutionBudgetBinding;
-  },
+  key: string,
+  status: string,
+  result?: EnrichmentResult,
 ): Promise<CorroborationOutcome> {
-  const { key, result, receipts, status } = outcome;
-  const hits = status === "matched" && result ? [{ key, result }] : [];
-  let stored = false;
-  let finalStatus = status;
-  await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-    if (receipts.length) {
-      const consumed = await applyDomainAckConsumerTransactions({
-        transaction: tx,
-        acknowledgements: receipts.map(({ producerId, receipt }) => ({
-          producerId,
-          receipt,
-          domainAckKey: `${args.companyId}:${receipt.operationId}:enrichment`,
-          domainRevision: receipt.resultDigest,
-        })),
-        apply: (transaction) =>
-          hits.length && key === "manufacturer_network"
-            ? commitManufacturerEvidence(
-                transaction,
-                {
-                  workspaceId: args.workspaceId,
-                  companyId: args.companyId,
-                  runId: args.runId!,
-                },
-                outcome.binding,
-                result!.manufacturerEvidence!,
-                receipts.find((r) => r.producerId === "searxng.search")!
-                  .receipt,
-              )
-            : hits.length
-              ? commitCompanyEnrichmentResults(transaction, {
-                  workspaceId: args.workspaceId,
-                  companyId: args.companyId,
-                  hits,
-                  signalTimestamp: new Date(),
-                })
-              : Promise.resolve(false),
-        readback: async (transaction) => {
-          const company = await transaction.canonicalCompany.findUnique({
-            where: { id: args.companyId },
-            select: { attributes: true },
-          });
-          const attributes = company?.attributes;
-          return Boolean(
-            hits.length &&
-            attributes &&
-            typeof attributes === "object" &&
-            !Array.isArray(attributes) &&
-            Object.hasOwn(attributes, key),
-          );
-        },
-      });
-      stored = consumed.value;
-    }
-    finalStatus = status === "matched" && !stored ? "write_skipped" : status;
+  return deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+    const stored = status === "matched" && result
+      ? await commitCompanyEnrichmentResults(tx, {
+          workspaceId: args.workspaceId,
+          companyId: args.companyId,
+          hits: [{ key, result }],
+          signalTimestamp: new Date(),
+        })
+      : false;
+    const finalStatus = status === "matched" && !stored ? "write_skipped" : status;
     await args.onObserved?.(tx, key, finalStatus);
+    return { provider: key, status: finalStatus, stored };
   });
-  return { provider: key, status: finalStatus, stored };
 }
 
 async function probe(
@@ -263,23 +166,6 @@ async function probe(
   provider: CompanyEnrichmentAdapter,
 ): Promise<CorroborationOutcome> {
   const key = provider.key;
-  const account =
-    key === "manufacturer_network"
-      ? await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
-          tx.toolBudgetAccount.findFirst({
-            where: {
-              scopeKey: args.workspaceId,
-              accountKey: binding.accountKey,
-              authorityId: binding.authorityId,
-            },
-            select: { id: true },
-          }),
-        )
-      : undefined;
-  if (key === "manufacturer_network" && !account) {
-    throw new ExecutionControlError("DURABLE_EXECUTION_RECEIPT_SCOPE_MISMATCH");
-  }
-  const receipts: Receipt[] = [];
   let result: EnrichmentResult;
   try {
     result = await provider.enrichCompany(
@@ -291,34 +177,12 @@ async function probe(
         ...readWebsiteProfileIdentity(company.attributes),
       },
       {
-        ...(key === "manufacturer_network"
-          ? {
-              manufacturerNetworkRevision:
-                args.manufacturerNetworkExecution!.body.manufacturerNetworkRevision,
-              durableBudgetAuthority: {
-                authorityId: binding.authorityId,
-                accountId: account!.id,
-              },
-              admitManufacturerProbe: (
-                phase: "lookup" | "fetch",
-                identitySha256: string,
-              ) =>
-                deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-                  const rows = await tx.$queryRaw<
-                    Array<{ admitted: boolean }>
-                  >`SELECT public.admit_manufacturer_network_probe_v1(${args.workspaceId}::uuid,${args.companyId}::uuid,${args.runId!}::uuid,${binding.authorityId}::uuid,${phase},${identitySha256}) AS admitted`;
-                  return rows[0]?.admitted === true;
-                }),
-            }
-          : {}),
         workspaceId: args.workspaceId,
         runId: binding.accountKey,
         correlationId: args.correlationId ?? binding.accountKey,
         artifactSubject: { subjectType: "company", subjectId: args.companyId },
         authorizeExternalAction: () =>
           permitted(deps, args.workspaceId, args.companyId),
-        onDurableReceipt: (producerId, receipt) =>
-          receipts.push({ producerId, receipt }),
       },
     );
   } catch (error) {
@@ -328,54 +192,20 @@ async function probe(
         error.reason,
       )
     ) {
-      assertReceipts(args.workspaceId, binding, key, receipts);
-      return commit(deps, args, {
-        key,
-        receipts,
-        binding,
-        status: "policy_blocked",
-      });
+      return commit(deps, args, key, "policy_blocked");
     }
     if (isExecutionControlError(error)) throw error;
-    assertReceipts(args.workspaceId, binding, key, receipts);
-    return commit(deps, args, {
-      key,
-      receipts,
-      binding,
-      status: classifyProviderErrorStatus(key, error),
-    });
-  }
-  assertReceipts(args.workspaceId, binding, key, receipts);
-  if (result.matched && receipts.length === 0) {
-    throw new ExecutionControlError("DURABLE_EXECUTION_RECEIPT_MISSING");
-  }
-  if (key === "manufacturer_network" && result.matched) {
-    const proof = result.manufacturerEvidence;
-    const fetches = receipts.filter((r) => r.producerId === "crawl4ai.fetch");
-    if (
-      receipts.length !== 2 ||
-      receipts.filter((r) => r.producerId === "searxng.search").length !== 1 ||
-      fetches.length !== 1 ||
-      !proof ||
-      fetches[0]!.receipt.operationId !== proof.operationId ||
-      fetches[0]!.receipt.artifactId !== proof.artifactId ||
-      fetches[0]!.receipt.resultDigest !== proof.resultDigest
-    ) {
-      throw new ExecutionControlError("DURABLE_EXECUTION_RECEIPT_SCOPE_MISMATCH");
-    }
+    return commit(deps, args, key, classifyProviderErrorStatus(key, error));
   }
   const conflict =
     result.matched &&
     enrichmentIdentityConflicts(company, key, result.attributes);
   const status = conflict
     ? "identity_unconfirmed"
-    : result.matched &&
-        (key === "manufacturer_network"
-          ? result.manufacturerEvidence !== undefined
-          : enrichmentHitSurvivesGovernance({ key, result }))
+    : result.matched && enrichmentHitSurvivesGovernance({ key, result })
       ? "matched"
       : "miss";
-  return commit(deps, args, { key, result, receipts, binding, status });
+  return commit(deps, args, key, status, result);
 }
 
 /**
@@ -397,22 +227,9 @@ export async function corroborateCompanyWithProviders(
   );
   const outcomes: CorroborationOutcome[] = [];
   for (const provider of providers) {
-    if (
-      (!Object.hasOwn(SOURCES, provider.key) &&
-        provider.key !== "manufacturer_network") ||
-      present.has(provider.key)
-    ) {
-      continue;
-    }
-    if (
-      provider.key === "manufacturer_network" &&
-      (!isManufacturerNetworkRevision(
-        args.manufacturerNetworkExecution?.body.manufacturerNetworkRevision,
-      ) ||
-        args.scene !== "distribution")
-    ) {
-      continue;
-    }
+    // New manufacturer-network probes are handled by Discovery v3. The
+    // historical v2 probe and writer require the retired execution ledger.
+    if (!SOURCES.has(provider.key) || present.has(provider.key)) continue;
     if (args.skipProvider && (await args.skipProvider(provider.key))) {
       continue;
     }
@@ -478,11 +295,7 @@ export async function corroborateCompanyBeforeFit(
       });
       if (!company) return null;
       const providers = await deps.providers.routeEnrichment(tx as never);
-      const scene = args.manufacturerNetworkExecution
-        ? (await loadIcpBrief(tx, args.icpId, args.runId)).procurement_scenario
-            ?.id
-        : undefined;
-      return { company, providers, scene };
+      return { company, providers };
     },
   );
   if (!setup) return;
@@ -493,8 +306,6 @@ export async function corroborateCompanyBeforeFit(
       runId: args.runId,
       icpId: args.icpId,
       companyId: args.companyId,
-      manufacturerNetworkExecution: args.manufacturerNetworkExecution,
-      scene: setup.scene,
       skipProvider: async (providerKey) => {
         const previous = await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
           tx.runEvent.findFirst({

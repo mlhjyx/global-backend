@@ -6,12 +6,10 @@
  * 「本次调用真正完成了状态迁移」的分支执行（alreadyRecorded 重试路径不再写）。
  *
  * 口径（逐 (run, provider, query) 一行）：
- *   - record_count：discovery_query_operation_attempt.provider_record_count 之和
- *     （provider 自报产出的记录数，含重试；与成本同口径——花了多少就得算多少记录）；
- *   - cost_microusd：关联 ToolBudgetOperation 的实扣。SETTLED/RESULT_UNKNOWN 取
- *     charged（缺失回退 reserved；cent 计价的旧行 ×10000），仍 RESERVED 的取
- *     reserved（finalize 时理论上查询已全部结束，这只是兜底），RELEASED 记 0。
- *     与 execution-budget-window-usage 的 charged 口径逐字一致（改口径须两边同改）；
+ *   - record_count：优先使用本次查询记录在 usage_ledger 的供应商产出数，
+ *     历史数据回退到 discovery_query_operation_attempt 的供应商自报产出；
+ *   - cost_microusd：优先使用供应商明细。历史查询费用只有在单供应商时
+ *     才归属给该供应商，无法归属记 0；
  *   - new_qualified_count：「本 run 新发现且判定合格」的公司数。新发现 =
  *     materialization outcome 为 CANONICALIZED 且 mutation_class=CREATED（公司在本
  *     run 首次进入本 workspace）；合格 = 本 run 的 judgment_record 对该 (workspace,
@@ -41,34 +39,54 @@ export async function writeSourceYieldLedger(
   scope: SourceYieldLedgerScope,
 ): Promise<number> {
   return db.$executeRaw(Prisma.sql`
-    WITH per_provider AS (
-      SELECT
-        a.workspace_id,
-        a.run_id,
-        a.provider_key,
-        a.query_key,
+    WITH query_usage AS (
+      SELECT workspace_id, meta, cost_usd
+      FROM usage_ledger
+      WHERE workspace_id = ${scope.workspaceId}::uuid
+        AND resource_type = 'provider_call'
+        AND ref_type = 'discovery_run'
+        AND ref_id = ${scope.runId}
+        AND meta->>'queryKey' ~ '^[a-f0-9]{64}$'
+    ), provider_usage AS (
+      SELECT u.workspace_id, u.meta->>'queryKey' AS query_key,
+        part->>'providerKey' AS provider_key,
+        SUM((part->>'recordCount')::bigint)::bigint AS record_count,
+        SUM((part->>'costCents')::bigint * 10000)::bigint AS cost_microusd
+      FROM query_usage u
+      CROSS JOIN LATERAL jsonb_array_elements(
+        CASE WHEN jsonb_typeof(u.meta->'providerYields') = 'array'
+          THEN u.meta->'providerYields' ELSE '[]'::jsonb END
+      ) part
+      WHERE part->>'providerKey' ~ '^[a-z0-9][a-z0-9._-]{0,63}$'
+        AND part->>'recordCount' ~ '^[0-9]{1,10}$'
+        AND part->>'costCents' ~ '^[0-9]{1,10}$'
+      GROUP BY u.workspace_id, u.meta->>'queryKey', part->>'providerKey'
+    ), legacy_cost AS (
+      SELECT workspace_id, meta->>'queryKey' AS query_key,
+        meta->'providers'->>0 AS provider_key,
+        SUM(ROUND(cost_usd::numeric * 1000000))::bigint AS cost_microusd
+      FROM query_usage
+      WHERE CASE WHEN jsonb_typeof(meta->'providers') = 'array'
+          THEN jsonb_array_length(meta->'providers') = 1 ELSE FALSE END
+        AND cost_usd BETWEEN 0 AND 10000000
+      GROUP BY workspace_id, meta->>'queryKey', meta->'providers'->>0
+    ), per_provider AS (
+      SELECT workspace_id, ${scope.runId}::uuid AS run_id, provider_key, query_key,
+        record_count, cost_microusd
+      FROM provider_usage
+      UNION ALL
+      SELECT a.workspace_id, a.run_id, a.provider_key, a.query_key,
         SUM(a.provider_record_count)::bigint AS record_count,
-        COALESCE(SUM(
-          CASE
-            WHEN o.status IN ('SETTLED', 'RESULT_UNKNOWN') THEN
-              CASE
-                WHEN o.amount_unit = 'microusd'
-                  THEN COALESCE(o.charged_microusd, o.reserved_microusd, 0)
-                ELSE COALESCE(o.charged_cents, o.reserved_cents, 0) * 10000
-              END
-            WHEN o.status = 'RESERVED' THEN
-              CASE
-                WHEN o.amount_unit = 'microusd' THEN COALESCE(o.reserved_microusd, 0)
-                ELSE COALESCE(o.reserved_cents, 0) * 10000
-              END
-            ELSE 0
-          END
-        ), 0)::bigint AS cost_microusd
+        COALESCE(MAX(c.cost_microusd), 0)::bigint AS cost_microusd
       FROM discovery_query_operation_attempt a
-      LEFT JOIN tool_budget_operation o
-        ON o.scope_key = a.scope_key AND o.id = a.operation_id
+      LEFT JOIN legacy_cost c
+        ON c.workspace_id = a.workspace_id AND c.query_key = a.query_key AND c.provider_key = a.provider_key
       WHERE a.workspace_id = ${scope.workspaceId}::uuid
         AND a.run_id = ${scope.runId}::uuid
+        AND NOT EXISTS (
+          SELECT 1 FROM provider_usage p
+          WHERE p.workspace_id = a.workspace_id AND p.query_key = a.query_key AND p.provider_key = a.provider_key
+        )
       GROUP BY a.workspace_id, a.run_id, a.provider_key, a.query_key
     ),
     new_qualified AS (

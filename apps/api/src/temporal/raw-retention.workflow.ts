@@ -1,7 +1,13 @@
 import { continueAsNew, patched, proxyActivities } from "@temporalio/workflow";
 import type { RawSourceActivities } from "./raw-source.activities";
 
-const activities = proxyActivities<RawSourceActivities>({
+// The retired name remains in the workflow bundle only for replay of histories
+// which recorded it before BUDGET_RECONCILE_MOVED_PATCH. No worker registers it.
+type HistoricalRetentionActivities = {
+  reconcileStaleToolBudgetOperations(input: { workspaceId: string; limit: number }): Promise<{ hasMore: boolean }>;
+};
+
+const activities = proxyActivities<RawSourceActivities & HistoricalRetentionActivities>({
   startToCloseTimeout: "5 minutes",
   retry: { maximumAttempts: 3 },
 });

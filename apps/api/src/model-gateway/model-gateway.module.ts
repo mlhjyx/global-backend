@@ -5,7 +5,6 @@ import { ModelRouter } from './model-router';
 import { ModelProviderRegistry } from './model-provider.registry';
 import { buildGatewayProvider } from './model-providers.config';
 import { AiTraceSink } from './ai-trace.sink';
-import { PrismaService } from '../prisma/prisma.service';
 import { TOOL_BUDGET_STORE } from '../tools/budget-store';
 import { createWorkspaceBudgetStore } from '../execution-budget/legacy-execution-budget-mode';
 
@@ -22,8 +21,7 @@ import { createWorkspaceBudgetStore } from '../execution-budget/legacy-execution
     AiTraceSink,
     {
       provide: TOOL_BUDGET_STORE,
-      useFactory: (prisma: PrismaService) => createWorkspaceBudgetStore(prisma),
-      inject: [PrismaService],
+      useFactory: createWorkspaceBudgetStore,
     },
     { provide: ModelGateway, useClass: RouterModelGateway },
   ],

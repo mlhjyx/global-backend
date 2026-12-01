@@ -74,7 +74,7 @@ import { EmbeddingsClient } from "../infra-clients/embeddings.client";
 import { DoclingClient } from "../infra-clients/docling.client";
 import { DiscoveryProviderRegistry } from "../discovery/provider.registry";
 import { sourcePolicyReaderFrom } from "../tools/tool-broker.factory";
-import { createWorkerContactEnrichmentSafety } from "../enrichment/safety/contact-enrichment-safety.composition";
+import { createManagedContactEnrichmentSafety } from "../enrichment/safety/contact-enrichment-safety.composition";
 import { TaxonomyResolver } from "../discovery/taxonomy-resolver";
 import { UNDERSTANDING_TASK_QUEUE } from "./understanding.constants";
 import { createWorkspacePurgeActivities } from "./workspace-purge.activities";
@@ -337,7 +337,7 @@ async function main(): Promise<void> {
     console.error("[worker] customer worker ops principal check failed:", error);
     await holdPlatformNotReady("CUSTOMER_WORKER_OPS_DATABASE_UNAVAILABLE");
   }
-  const budgetStore = createWorkspaceBudgetStore(prisma);
+  const budgetStore = createWorkspaceBudgetStore();
   // 部署期已通过 seed-platform-catalogs 写入平台目录；worker 启动只经 app_user 做只读就绪校验。
   try {
     const catalogSummary = await verifyPlatformCatalogsReadOnly(prisma, {
@@ -384,7 +384,7 @@ async function main(): Promise<void> {
   // 收口②：**唯一执行闸门**——全部原始出网（搜索/抓取/结构化 API/SMTP）经同一个 ToolBroker
   // （allowedTools 白名单 + source_policy fail-closed + 预算 reserve-settle + 限流 + Trace）。
   const sourcePolicyReader = sourcePolicyReaderFrom(prisma);
-  const safetyComposition = await createWorkerContactEnrichmentSafety({ prisma, budgetStore, sourcePolicyReader });
+  const safetyComposition = createManagedContactEnrichmentSafety({ prisma, budgetStore, sourcePolicyReader });
   const broker = safetyComposition.broker;
   const taxonomy = new TaxonomyResolver(
     prisma,

@@ -8,7 +8,6 @@ import { JudgmentReviewController } from './judgment/judgment-review.controller'
 import { DiscoveryProviderRegistry } from './provider.registry';
 import { ModelGateway } from '../model-gateway/model-gateway';
 import { PrismaService } from '../prisma/prisma.service';
-import { buildToolBroker, sourcePolicyReaderFrom } from '../tools/tool-broker.factory';
 import { LangfuseRuntimeTelemetryService } from '../model-runtime';
 import { TOOL_BUDGET_STORE, type BudgetStore } from '../tools/budget-store';
 import { createWorkspaceBudgetStore } from '../execution-budget/legacy-execution-budget-mode';
@@ -29,24 +28,12 @@ export const SHARED_POOL_RECALL_PORT = Symbol('SHARED_POOL_RECALL_PORT');
   providers: [
     {
       provide: TOOL_BUDGET_STORE,
-      useFactory: (prisma: PrismaService) => createWorkspaceBudgetStore(prisma),
-      inject: [PrismaService],
+      useFactory: createWorkspaceBudgetStore,
     },
     {
       provide: CONTACT_ENRICHMENT_SAFETY_COMPOSITION,
-      useFactory: async (prisma: PrismaService, budgetStore: BudgetStore) =>
-        createManagedContactEnrichmentSafety({
-          prisma,
-          env: process.env,
-          budgetStore,
-          buildBroker: (ports) =>
-            buildToolBroker({
-              sourcePolicyReader: sourcePolicyReaderFrom(prisma),
-              prisma,
-              budgetStore,
-              ...(ports ? { contactEnrichment: ports } : {}),
-            }),
-        }),
+      useFactory: (prisma: PrismaService, budgetStore: BudgetStore) =>
+        createManagedContactEnrichmentSafety({ prisma, budgetStore }),
       inject: [PrismaService, TOOL_BUDGET_STORE],
     },
     {

@@ -76,21 +76,6 @@ function resolveSweepIntervalMs(env: NodeJS.ProcessEnv): number {
     : DEFAULT_SWEEP_INTERVAL_MS;
 }
 
-/**
- * 将 tool_budget_operation.result_schema 映射至搜索/抓取供应商键。
- * 邮箱查找/验证类尝试已由 contact_enrichment_attempt 与 contact_point_verification_event
- * 权威聚合，此处刻意跳过以避免重复计数。
- */
-export function mapResultSchemaToProviderKey(schema: string | null): string | null {
-  if (!schema) return null;
-  const s = schema.toLowerCase();
-  if (s.startsWith('crawl4ai-')) return 'crawl4ai';
-  if (s.startsWith('serper-') || s.startsWith('social-search-serper')) return 'serper';
-  if (s.startsWith('exa-') || s.startsWith('social-search-exa')) return 'exa';
-  if (s.startsWith('brave-')) return 'brave';
-  return null;
-}
-
 function isProviderConfigured(descriptor: ProviderDescriptor, env: NodeJS.ProcessEnv): boolean {
   if (descriptor.key === 'new_api') {
     return Boolean(env.MODEL_GATEWAY_KEY?.trim() && resolveNewApiModelsUrl(env));
@@ -329,7 +314,7 @@ export class ProviderHealthSweepService implements OnModuleInit, OnModuleDestroy
 
     try {
       await this.prisma.withWorkspace(workspaceId, async (tx) => {
-        const [enrichRows, verifyRows, aiTraceRows, toolOpRows] = await Promise.all([
+        const [enrichRows, verifyRows, aiTraceRows, toolUsageRows] = await Promise.all([
           tx.$queryRaw<
             Array<{
               provider_key: string;
@@ -397,32 +382,25 @@ export class ProviderHealthSweepService implements OnModuleInit, OnModuleDestroy
             WHERE workspace_id = ${workspaceId}::uuid
               AND created_at >= ${since}::timestamptz
           `),
-          tx.$queryRaw<
-            Array<{
-              result_schema: string | null;
-              http_402: number;
-              http_429: number;
-              http_5xx: number;
-              total_errors: number;
-              total_calls: number;
-            }>
-          >(Prisma.sql`
-            SELECT
-              result_schema,
-              COUNT(*) FILTER (WHERE expected_http_status = 402)::int AS http_402,
-              COUNT(*) FILTER (WHERE expected_http_status = 429)::int AS http_429,
-              COUNT(*) FILTER (WHERE expected_http_status >= 500)::int AS http_5xx,
-              COUNT(*) FILTER (
-                WHERE status = 'RESULT_UNKNOWN'
-                  OR expected_http_status >= 400
-                  OR expected_http_ok = false
-              )::int AS total_errors,
-              COUNT(*)::int AS total_calls
-            FROM tool_budget_operation
-            WHERE scope_key = ${workspaceId}
-              AND created_at >= ${since}::timestamptz
-            GROUP BY result_schema
-          `),
+          tx.$queryRaw<Array<{ provider_key: string; total_errors: number; total_calls: number }>>(
+            Prisma.sql`
+              SELECT p.provider_key,
+                COUNT(*) FILTER (WHERE u.meta->>'outcome' <> 'SUCCEEDED')::int AS total_errors,
+                COUNT(*)::int AS total_calls
+              FROM usage_ledger u
+              JOIN (VALUES
+                ('crawl4ai.fetch', 'crawl4ai'), ('crawl4ai.render', 'crawl4ai'),
+                ('serper.search', 'serper'), ('social.search_serper', 'serper'),
+                ('exa.search', 'exa'), ('social.search_exa_people', 'exa'),
+                ('brave.search', 'brave')
+              ) p(tool_id, provider_key) ON p.tool_id = u.meta->>'provider'
+              WHERE u.workspace_id = ${workspaceId}::uuid
+                AND u.resource_type = 'provider_call'
+                AND u.ref_type = 'discovery_v3_operation'
+                AND u.created_at >= ${since}::timestamptz
+              GROUP BY p.provider_key
+            `,
+          ),
         ]);
 
         for (const r of enrichRows) {
@@ -455,16 +433,8 @@ export class ProviderHealthSweepService implements OnModuleInit, OnModuleDestroy
             totalCalls: aiRow.total_calls,
           });
         }
-        for (const r of toolOpRows) {
-          const providerKey = mapResultSchemaToProviderKey(r.result_schema);
-          if (!providerKey) continue;
-          add(providerKey, {
-            http402Count: r.http_402,
-            http429Count: r.http_429,
-            http5xxCount: r.http_5xx,
-            totalErrors: r.total_errors,
-            totalCalls: r.total_calls,
-          });
+        for (const r of toolUsageRows) {
+          add(r.provider_key, { totalErrors: r.total_errors, totalCalls: r.total_calls });
         }
       });
     } catch (error) {

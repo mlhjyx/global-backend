@@ -918,40 +918,23 @@ export class WeeklyReportService {
     return result;
   }
 
-  /**
-   * Charged total of each run's budget account(s), found through its query receipts. Null — never
-   * an under-count — when any account is missing or still holds a reservation (an operation still
-   * RESERVED or RESULT_UNKNOWN, whose spend is not settled yet).
-   */
+  /** Observed run usage only. Return null if the recorded amount is unknown. */
   private async runCharges(tx: Tx, workspaceId: string, runIds: readonly string[]): Promise<Map<string, bigint | null>> {
-    const receipts = await tx.discoveryQueryReceipt.findMany({
-      where: { runId: { in: [...runIds] } },
-      select: { runId: true, accountKey: true },
-      distinct: ['runId', 'accountKey'],
-    });
-    const keysByRun = groupBy(receipts, (receipt) => receipt.runId);
-    const accountKeys = [...new Set(receipts.map((receipt) => receipt.accountKey))];
-    const accounts = accountKeys.length
-      ? await tx.toolBudgetAccount.findMany({
-          where: { scopeKey: workspaceId, accountKey: { in: accountKeys } },
-          select: { accountKey: true, chargedMicrousd: true, reservedMicrousd: true },
-        })
-      : [];
-    const accountByKey = new Map(accounts.map((account) => [account.accountKey, account]));
-    const chargedByRun = new Map<string, bigint | null>();
-    for (const runId of runIds) {
-      const runAccounts = (keysByRun.get(runId) ?? []).map((receipt) => accountByKey.get(receipt.accountKey));
-      const settled =
-        runAccounts.length > 0 &&
-        runAccounts.every(
-          (account) =>
-            account !== undefined && account.reservedMicrousd === 0n && typeof account.chargedMicrousd === 'bigint',
-        );
-      chargedByRun.set(
-        runId,
-        settled ? runAccounts.reduce((sum, account) => sum + (account?.chargedMicrousd ?? 0n), 0n) : null,
-      );
-    }
-    return chargedByRun;
+    const rows = await tx.$queryRaw<Array<{ run_id: string; cost_microusd: bigint | null }>>`
+      WITH run_usage AS (
+        SELECT CASE WHEN ref_type = 'discovery_run' THEN ref_id ELSE meta->>'runId' END AS run_id,
+          cost_usd
+        FROM usage_ledger
+        WHERE workspace_id = ${workspaceId}::uuid
+          AND ((ref_type = 'discovery_run' AND resource_type = 'provider_call')
+            OR (ref_type IN ('discovery_v3_operation', 'ai_trace') AND meta->>'executionContractVersion' = '3'))
+      )
+      SELECT run_id, CASE WHEN bool_and(COALESCE(cost_usd BETWEEN 0 AND 10000000, FALSE))
+        THEN SUM(ROUND(cost_usd::numeric * 1000000))::bigint END AS cost_microusd
+      FROM run_usage
+      WHERE run_id = ANY(${[...runIds]}::text[])
+      GROUP BY run_id
+    `;
+    return new Map(rows.map((row) => [row.run_id, row.cost_microusd]));
   }
 }
