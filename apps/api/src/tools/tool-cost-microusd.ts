@@ -1,5 +1,4 @@
-import { ExecutionControlError } from "../execution-budget/execution-control-error";
-import type { CostModel, ToolResult, ToolContext } from "./tool-contract";
+import type { CostModel, ToolResult } from "./tool-contract";
 import { centsToMicrousd, parseCanonicalMicrousd } from "./microusd";
 
 /** The explicit micro field is authoritative. Legacy tools keep integer-cent validation. */
@@ -21,14 +20,6 @@ export function observedToolMicrousd(
     return parseCanonicalMicrousd("costMicrousd", result.costMicrousd);
   }
   return centsToMicrousd(result.costCents);
-}
-
-export function assertToolCostContextCompatible(
-  cost: CostModel,
-  context: Pick<ToolContext, "paidCost">,
-): void {
-  if ("estimatedMicrousd" in cost && context.paidCost !== undefined)
-    throw new ExecutionControlError("BUDGET_MICROUSD_PAID_COST_UNSUPPORTED");
 }
 
 export function noNewMicroToolReplayCost<T>(

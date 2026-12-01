@@ -797,22 +797,6 @@ export async function extractTypeScript(
             location,
           });
         }
-        if (/^site_builder\.[a-z0-9_.-]+$/.test(node.text)) {
-          const location = sourceLocation(sourceFile, relative, node);
-          const task = builder.addNode({
-            id: `service:ai-task:${node.text}`,
-            kind: "service",
-            label: node.text,
-            attributes: { subtype: "ai-task" },
-            location,
-          });
-          builder.addEdge({
-            kind: "references",
-            from: context.owner,
-            to: task,
-            location,
-          });
-        }
       }
 
       if (ts.isCallExpression(node)) {

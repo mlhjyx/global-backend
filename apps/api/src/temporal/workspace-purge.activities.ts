@@ -4,7 +4,7 @@ import type { S3PersonalArtifactCleanupAdapter } from '../durable-results/artifa
 import type { PrismaService } from '../prisma/prisma.service';
 import { DataExportStorage } from '../data-exports/data-exports.storage';
 import { SellerDocumentsStorage } from '../seller-knowledge/seller-documents.storage';
-import { StorageService } from '../infra-clients/storage.service';
+import { LegacyWorkspaceObjectStorage } from './workspace-purge-legacy-storage';
 import { purgeWorkspaceRedisKeys } from '../workspace/workspace-purge-redis';
 import type {
   WorkspacePurgePersonalObjectTarget,
@@ -22,7 +22,6 @@ import {
 
 export interface WorkspacePurgeActivityDeps {
   prisma: PrismaService;
-  siteBuilderStorage?: Pick<StorageService, 'deletePrefix'>;
   personalArtifactCleanupPort: Pick<S3PersonalArtifactCleanupAdapter, 'eraseWorkspaceObject'>;
   sellerDocumentsStorage?: Pick<SellerDocumentsStorage, 'deletePrefix'> & {
     readonly bucket?: string;
@@ -157,21 +156,20 @@ export function createWorkspacePurgeActivities(deps: WorkspacePurgeActivityDeps)
     (process.env.SELLER_DOCUMENTS_S3_BUCKET?.trim() || 'global-seller-documents');
   const purgeRedis = deps.redisPurger ?? ((workspaceId: string) => purgeWorkspaceRedisKeys(workspaceId));
 
-  async function siteStorageForPurge(targets: {
+  const legacyStorage = process.env.S3_ACCESS_KEY || process.env.S3_SECRET_KEY
+    ? new LegacyWorkspaceObjectStorage()
+    : undefined;
+
+  async function legacyStorageForPurge(targets: {
     siteIds: readonly string[];
     legacyReleasePrefixes: readonly string[];
-  }): Promise<Pick<StorageService, 'deletePrefix'> | undefined> {
-    if (deps.siteBuilderStorage) return deps.siteBuilderStorage;
+  }): Promise<LegacyWorkspaceObjectStorage | undefined> {
     const hasSiteTargets = targets.siteIds.length > 0 || targets.legacyReleasePrefixes.length > 0;
-    if (
-      !hasSiteTargets &&
-      !process.env.S3_ACCESS_KEY &&
-      !process.env.S3_SECRET_KEY
-    ) {
+    if (!legacyStorage) {
+      if (hasSiteTargets) throw new Error('OBJECT_STORAGE_CREDENTIALS_REQUIRED');
       return undefined;
     }
-    const storage = new StorageService();
-    return (await storage.prepareForWorkspacePurge(!hasSiteTargets)) ? storage : undefined;
+    return (await legacyStorage.prepareForWorkspacePurge(!hasSiteTargets)) ? legacyStorage : undefined;
   }
 
   return {
@@ -242,8 +240,8 @@ export function createWorkspacePurgeActivities(deps: WorkspacePurgeActivityDeps)
         legacyReleasePrefixes: row?.legacy_release_prefixes ?? [],
         exportObjectKeys: row?.export_object_keys ?? [],
       };
-      // Validate the bucket lifecycle before removing rows that locate retained objects.
-      await siteStorageForPurge(targets);
+      // Verify access before removing rows that locate retained objects.
+      await legacyStorageForPurge(targets);
       return targets;
     },
 
@@ -313,7 +311,7 @@ export function createWorkspacePurgeActivities(deps: WorkspacePurgeActivityDeps)
       exportObjectKeys?: readonly string[];
       personalObjects: readonly WorkspacePurgePersonalObjectTarget[];
     }): Promise<WorkspacePurgeStorageCounts> {
-      const siteBuilderStorage = await siteStorageForPurge(input);
+      const retainedObjectStorage = await legacyStorageForPurge(input);
       const workspacePrefix = `ws/${input.workspaceId}/`;
       let sellerDocumentsDeleted = await sellerDocuments.deletePrefix(workspacePrefix);
 
@@ -345,9 +343,9 @@ export function createWorkspacePurgeActivities(deps: WorkspacePurgeActivityDeps)
         if (normalized) siteBuilderPrefixes.add(normalized);
       }
       let siteBuilderDeleted = 0;
-      if (siteBuilderStorage) {
+      if (retainedObjectStorage) {
         for (const prefix of siteBuilderPrefixes) {
-          siteBuilderDeleted += await siteBuilderStorage.deletePrefix(prefix);
+          siteBuilderDeleted += await retainedObjectStorage.deletePrefix(prefix);
         }
       }
 

@@ -1,6 +1,5 @@
 import { types as utilTypes } from 'node:util';
 import {
-  VISION_REVIEW_MATERIAL_CLASSES,
   type ReviewVisionInput,
 } from './types';
 
@@ -172,7 +171,8 @@ function captureVisionReviewInput(input: ReviewVisionInput): ReviewVisionInput {
       image,
       'workspaceId',
       'VISION_REVIEW_IMAGE_INVALID',
-    ) as string | undefined;
+    );
+    if (typeof workspaceId !== 'string') throw new Error('VISION_REVIEW_IMAGE_INVALID');
     const targetValue = ownDataValue(
       image,
       'target',
@@ -194,7 +194,7 @@ function captureVisionReviewInput(input: ReviewVisionInput): ReviewVisionInput {
         'materialClass',
         'VISION_REVIEW_IMAGE_INVALID',
       ) as ReviewVisionInput['images'][number]['materialClass'],
-      ...(workspaceId !== undefined ? { workspaceId } : {}),
+      workspaceId,
       artifactId: ownDataValue(
         image,
         'artifactId',
@@ -429,11 +429,7 @@ function assertVisionReviewInput(input: ReviewVisionInput): void {
       'maxCostCents',
       'signal',
     ]) ||
-    ![
-      'site_builder.aesthetic_review',
-      'site_builder.aesthetic_review.eval',
-      'seller_document.analyze',
-    ].includes(input.task) ||
+    input.task !== 'seller_document.analyze' ||
     !BOUNDED_TOKEN.test(input.task) ||
     !BOUNDED_TOKEN.test(input.model) ||
     typeof input.prompt !== 'string' ||
@@ -477,13 +473,8 @@ function assertVisionReviewInput(input: ReviewVisionInput): void {
         'bytes',
         'target',
       ]) ||
-      !VISION_REVIEW_MATERIAL_CLASSES.includes(image.materialClass) ||
-      (image.materialClass === 'workspace_site_screenshot'
-        ? !image.workspaceId || !BOUNDED_TOKEN.test(image.workspaceId)
-        : image.workspaceId !== undefined) ||
-      (input.task === 'site_builder.aesthetic_review.eval'
-        ? image.materialClass !== 'model_eval_fixture'
-        : image.materialClass !== 'workspace_site_screenshot') ||
+      image.materialClass !== 'workspace_seller_document_page' ||
+      !image.workspaceId || !BOUNDED_TOKEN.test(image.workspaceId) ||
       !BOUNDED_TOKEN.test(image.artifactId) ||
       artifactIds.has(image.artifactId) ||
       !SHA256.test(image.sha256) ||

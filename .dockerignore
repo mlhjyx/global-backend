@@ -34,10 +34,6 @@ node_modules
 **/*.test.ts
 **/*.test.mts
 **/*.test.mjs
-apps/api/src/site-builder/eval
 apps/api/src/temporal/testing
-apps/site-renderer/fixtures
-apps/site-renderer/visual-tests
-apps/site-renderer/src/pages/gallery.astro
 docs/evidence
 template

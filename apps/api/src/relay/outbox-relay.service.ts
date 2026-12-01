@@ -23,7 +23,6 @@ import { DEV_FAST_LANE_ACQUISITION_COMMANDS } from "../runtime/dev-fast-lane";
 import {
   DELETION_WORKFLOW,
   DISCOVERY_WORKFLOW,
-  ASSET_OBJECT_CLEANUP_WORKFLOW,
   QUALIFY_WORKFLOW,
   PERSONAL_ARTIFACT_CLEANUP_WORKFLOW,
   UNDERSTANDING_WORKFLOW,
@@ -63,7 +62,6 @@ import {
 import {
   assertPersonalArtifactCleanupOutboxPayload,
   logIntegrationPayloadWarning,
-  parseAssetCleanupOutboxCommand,
   qualifyWorkflowArgs,
 } from "./event-payload-helpers";
 import { OutboxDispatchBackoff, tryWithOutboxAdvisoryLock } from "./outbox-retry-guard";
@@ -971,18 +969,6 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
           args: [{ workspaceId: ev.workspaceId, deletionRequestId: ev.aggregateId }],
         },
         `personal artifact cleanup for request ${ev.aggregateId}`,
-      );
-    }
-    if (ev.eventType === "AssetObjectCleanupRequested") {
-      const command = parseAssetCleanupOutboxCommand(ev);
-      await this.startWorkflowIdempotent(
-        ASSET_OBJECT_CLEANUP_WORKFLOW,
-        {
-          taskQueue: resolveCustomerTaskQueue("batch"),
-          workflowId: formatTenantWorkflowId(ev.workspaceId, "asset-object-cleanup", ev.eventId),
-          args: [command],
-        },
-        `asset ${command.objectClass} cleanup for event ${ev.eventId}`,
       );
     }
     if (ev.eventType === "LeadRejudgeRequested") await dispatchRejudgeCommand(ev, (w, o, d) => this.startWorkflowIdempotent(w, o, d));

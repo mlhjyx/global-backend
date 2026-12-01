@@ -9,7 +9,7 @@ import type { RuntimeMode } from './runtime-environment';
 import { prepareRuntimeCandidate, admitRuntimeCandidate, denyRuntimeCandidate } from './development-candidate';
 
 export const RUNTIME_RELEASE_IDENTITY_SCHEMA =
-  'global-runtime-release-identity/v1' as const;
+  'global-runtime-release-identity/v2' as const;
 
 const OCI_IMAGE_REFERENCE_PATTERN =
   /^[a-z0-9][a-z0-9._/:+-]*@sha256:[0-9a-f]{64}$/;
@@ -139,7 +139,6 @@ export async function loadRuntimeReleaseIdentity(input: {
     artifact_manifest_digest: build.artifact_manifest_digest,
     sbom_digest: build.sbom_digest,
     source_tree_digest: build.source_tree_digest,
-    renderer_digest: build.renderer_digest,
     migration_revision: build.migration_revision,
     schema_digest: build.schema_digest,
   });

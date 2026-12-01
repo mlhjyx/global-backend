@@ -24,13 +24,9 @@ export const CUSTOMER_WRITE_TOLERATED_FAILURE = Object.freeze({
   platform_worker: "PLATFORM_WORKER_NOT_READY",
   outbox_relay: null,
   api_runtime: null,
-  storage: null,
   generic_artifact_storage: null,
   redis: null,
   model_gateway: null,
-  renderer: null,
-  browser: null,
-  budget_grant_verification: null,
   auth_jwks: null,
   admission: null,
 } as const satisfies Readonly<Record<HardComponent, string | null>>);

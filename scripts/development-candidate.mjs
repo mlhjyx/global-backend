@@ -62,7 +62,6 @@ const PROTECTED = [
   "apps/api/src/temporal/temporal.client.ts",
   "apps/api/src/temporal/understanding.constants.ts",
   "apps/api/scripts",
-  "apps/site-renderer",
   "docs/governance",
   "docs/releases",
 ];

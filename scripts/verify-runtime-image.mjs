@@ -20,12 +20,8 @@ const PRODUCT_FORBIDDEN_SEGMENTS = new Set([
 ]);
 const PRODUCT_TEST_FILE = /\.(?:spec|test(?:-fixture)?)\.[cm]?[jt]sx?$/iu;
 const PRODUCT_FORBIDDEN_FILE =
-  /(?:^|[.-])(?:dev-token-verifier|m1eb-golden|sandbox(?:-discovery)?|stub-model)(?:[.-]|$)/iu;
+  /(?:^|[.-])(?:dev-token-verifier|sandbox(?:-discovery)?|stub-model)(?:[.-]|$)/iu;
 const PRODUCT_GALLERY = /(?:^|[.-])gallery(?:[.-]|$)/iu;
-const PRODUCT_GALLERY_CATALOG_FILES = new Set([
-  'apps/site-renderer/product-assets/component-catalog-v1/area-gallery-spec.json',
-  'apps/site-renderer/product-assets/component-catalog-v1/photo-gallery-spec.json',
-]);
 const DEPENDENCY_TEST_SEGMENTS = new Set([
   '__fixtures__',
   '__mocks__',
@@ -67,8 +63,7 @@ function productViolation(path) {
   const basename = segments.at(-1) ?? '';
   if (PRODUCT_TEST_FILE.test(basename)) return 'PRODUCT_TEST_FILE_PRESENT';
   if (
-    PRODUCT_GALLERY.test(basename) &&
-    !PRODUCT_GALLERY_CATALOG_FILES.has(path)
+    PRODUCT_GALLERY.test(basename)
   ) {
     return 'GALLERY_ENTRYPOINT_PRESENT';
   }
@@ -184,45 +179,37 @@ function requireDigest(value, label) {
 
 async function installedProductionPackages(root) {
   const identities = new Set();
-  for (const deployment of ['apps/api', 'apps/site-renderer']) {
-    const virtualStore = resolve(root, deployment, 'node_modules/.pnpm');
-    let entries;
+  const virtualStore = resolve(root, 'apps/api/node_modules/.pnpm');
+  const entries = await opendir(virtualStore);
+  for await (const entry of entries) {
+    if (!entry.isDirectory() || entry.name === 'node_modules') continue;
+    const packageRoot = resolve(virtualStore, entry.name, 'node_modules');
+    let packages;
     try {
-      entries = await opendir(virtualStore);
+      packages = await opendir(packageRoot);
     } catch (error) {
       if (error?.code === 'ENOENT') continue;
       throw error;
     }
-    for await (const entry of entries) {
-      if (!entry.isDirectory() || entry.name === 'node_modules') continue;
-      const packageRoot = resolve(virtualStore, entry.name, 'node_modules');
-      let packages;
-      try {
-        packages = await opendir(packageRoot);
-      } catch (error) {
-        if (error?.code === 'ENOENT') continue;
-        throw error;
-      }
-      for await (const packageEntry of packages) {
-        if (packageEntry.name === '.bin' || packageEntry.name === '.prisma') continue;
-        const candidates = [];
-        if (packageEntry.name.startsWith('@') && packageEntry.isDirectory()) {
-          const scoped = await opendir(resolve(packageRoot, packageEntry.name));
-          for await (const child of scoped) {
-            if (child.isDirectory()) candidates.push(resolve(packageRoot, packageEntry.name, child.name));
-          }
-        } else if (packageEntry.isDirectory()) {
-          candidates.push(resolve(packageRoot, packageEntry.name));
+    for await (const packageEntry of packages) {
+      if (packageEntry.name === '.bin' || packageEntry.name === '.prisma') continue;
+      const candidates = [];
+      if (packageEntry.name.startsWith('@') && packageEntry.isDirectory()) {
+        const scoped = await opendir(resolve(packageRoot, packageEntry.name));
+        for await (const child of scoped) {
+          if (child.isDirectory()) candidates.push(resolve(packageRoot, packageEntry.name, child.name));
         }
-        for (const candidate of candidates) {
-          try {
-            const decoded = JSON.parse(await readFile(resolve(candidate, 'package.json'), 'utf8'));
-            if (typeof decoded.name === 'string' && typeof decoded.version === 'string') {
-              identities.add(`${decoded.name}@${decoded.version}`);
-            }
-          } catch (error) {
-            if (error?.code !== 'ENOENT') throw error;
+      } else if (packageEntry.isDirectory()) {
+        candidates.push(resolve(packageRoot, packageEntry.name));
+      }
+      for (const candidate of candidates) {
+        try {
+          const decoded = JSON.parse(await readFile(resolve(candidate, 'package.json'), 'utf8'));
+          if (typeof decoded.name === 'string' && typeof decoded.version === 'string') {
+            identities.add(`${decoded.name}@${decoded.version}`);
           }
+        } catch (error) {
+          if (error?.code !== 'ENOENT') throw error;
         }
       }
     }
@@ -285,10 +272,10 @@ export async function assertRuntimeImageValid(root) {
   const manifest = manifestReceipt.value;
   const attestation = attestationReceipt.value;
   const sbom = sbomReceipt.value;
-  if (manifest?.schema_version !== 'global-runtime-artifact-manifest/v1') {
+  if (manifest?.schema_version !== 'global-runtime-artifact-manifest/v2') {
     throw new Error('runtime artifact manifest schema is invalid');
   }
-  if (!Array.isArray(manifest.components) || manifest.components.length !== 3) {
+  if (!Array.isArray(manifest.components) || manifest.components.length !== 2) {
     throw new Error('runtime artifact manifest components are invalid');
   }
   if (sha256(manifestReceipt.bytes) !== requireDigest(attestation?.artifact_manifest_digest, 'attestation manifest digest')) {
@@ -302,7 +289,6 @@ export async function assertRuntimeImageValid(root) {
   const definitions = [
     ['api', dist, new Set(['artifact-manifest.json', 'build-attestation.json'])],
     ['contracts', resolve(absoluteRoot, 'packages/contracts/dist'), new Set()],
-    ['renderer', resolve(absoluteRoot, 'apps/site-renderer'), new Set(['node_modules'])],
   ];
   for (const [name, componentRoot, ignored] of definitions) {
     const expected = components.get(name);
@@ -318,26 +304,19 @@ export async function assertRuntimeImageValid(root) {
     }
   }
   const contractsDigest = requireDigest(components.get('contracts')?.digest, 'contracts digest');
-  for (const deployment of ['apps/api', 'apps/site-renderer']) {
-    const contractsLink = resolve(absoluteRoot, deployment, 'node_modules/@global/contracts');
-    const contractsPackageRoot = await realpath(contractsLink);
-    const rootEntries = [];
-    const packageEntries = await opendir(contractsPackageRoot);
-    for await (const entry of packageEntries) rootEntries.push(entry.name);
-    const unexpected = rootEntries.filter((entry) => !['dist', 'package.json'].includes(entry)).sort();
-    if (unexpected.length > 0) {
-      throw new Error(`deployed @global/contracts contains non-runtime files: ${unexpected.join(',')}`);
-    }
-    const deployedContracts = await componentInventory(resolve(contractsPackageRoot, 'dist'));
-    if (deployedContracts.digest !== contractsDigest) {
-      throw new Error(`deployed @global/contracts digest mismatch: ${deployment}`);
-    }
+  const contractsLink = resolve(absoluteRoot, 'apps/api/node_modules/@global/contracts');
+  const contractsPackageRoot = await realpath(contractsLink);
+  const rootEntries = [];
+  const packageEntries = await opendir(contractsPackageRoot);
+  for await (const entry of packageEntries) rootEntries.push(entry.name);
+  const unexpected = rootEntries.filter((entry) => !['dist', 'package.json'].includes(entry)).sort();
+  if (unexpected.length > 0) {
+    throw new Error(`deployed @global/contracts contains non-runtime files: ${unexpected.join(',')}`);
   }
-  const rendererDigest = requireDigest(components.get('renderer')?.digest, 'renderer digest');
-  if (rendererDigest !== requireDigest(attestation?.renderer_digest, 'attested renderer digest')) {
-    throw new Error('attested renderer digest mismatch');
+  const deployedContracts = await componentInventory(resolve(contractsPackageRoot, 'dist'));
+  if (deployedContracts.digest !== contractsDigest) {
+    throw new Error('deployed @global/contracts digest mismatch');
   }
-
   if (sbom?.bomFormat !== 'CycloneDX' || !Array.isArray(sbom.components)) {
     throw new Error('runtime SBOM format is invalid');
   }

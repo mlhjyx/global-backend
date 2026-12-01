@@ -28,19 +28,12 @@
 | `OBJ-FE-002` | Membership、Role、Entitlement / 成员、角色、套餐能力 | 外部 SaaS 平台 | `OWN-SAAS-PLATFORM` | `EXTERNAL_OWNED`；本仓无用户表 | Shell / 权限与商业敏感 | allowed actions 必须由服务端决定 |
 | `OBJ-FE-003` | CompanyProfile / 企业资料 | 本仓企业事实域 | `OWN-TRUTH-BE` | `AS_BUILT` | 企业与信任 / Workspace 共享 | `LC-COMPANY-001` |
 | `OBJ-FE-004` | Offering / 产品或服务 | 本仓企业事实域 | `OWN-TRUTH-BE` | `AS_BUILT` | 企业与信任 / Workspace 共享 | 统一 CRUD/版本/市场适用范围仍不完整 |
-| `OBJ-FE-005` | KnowledgeSource、KbDocument / 资料来源、知识文档 | 企业事实域 + Site Builder 局部对象 | `OWN-TRUTH-BE` | 两套来源对象并存；Site 子集 `AS_BUILT` | 企业与信任/Site / 共享或受限 | `LC-KB-001`；跨域统一 identity 待设计 |
+| `OBJ-FE-005` | KnowledgeSource / 资料来源 | 企业事实域 | `OWN-TRUTH-BE` | `AS_BUILT` | 企业资料与证据 | 与卖家文档同属 Workspace 边界 |
 | `OBJ-FE-006` | Claim / 企业事实声明 | 本仓企业事实域 | `OWN-TRUTH-BE` | `AS_BUILT`；公开审核入口不完整 | 企业与信任 / 公开候选 | `LC-CLAIM-001` |
 | `OBJ-FE-007` | Evidence / 证据 | 本仓企业/数据域 | `OWN-TRUTH-BE` | `AS_BUILT` | 企业与信任 / 来源与权利敏感 | 绑定 Claim、来源、hash、quote、时间和 Asset |
-| `OBJ-FE-008` | Asset、AssetVariant / 素材、派生版本 | Site Builder DB + 对象存储 | `OWN-SITE-BE` | `AS_BUILT` | 企业与信任/Site / 权利与公开范围敏感 | `LC-ASSET-001` |
 | `OBJ-FE-009` | ICP / 理想客户画像 | 本仓 Buyer Intelligence | `OWN-BUYER-BE` | `AS_BUILT` | 客户开发 / Workspace 共享 | 冻结已解除、M1 已收口；施工仍须当前审计与明确 owner，前端仍未接 |
 | `OBJ-FE-010` | CanonicalCompany、Lead / 买家公司、线索 | 本仓 Buyer Intelligence | `OWN-BUYER-BE` | `AS_BUILT` | 客户开发 / 公司共享、联系人受限 | Lead 是 ICP×Company，不回写公司级 fit |
 | `OBJ-FE-011` | LeadQualifiedPackage / 合格线索包 | 本仓不可变快照 + Outbox | `OWN-BUYER-BE` | `AS_BUILT` | 客户开发→SaaS / 交付快照 | `LC-LEAD-PACKAGE-001` |
-| `OBJ-FE-012` | Site / 独立站 | 本仓 Site Builder | `OWN-SITE-BE` | `AS_BUILT` | 独立站管理 / Workspace 共享 | `LC-SITE-001`；不能代替 Build/Release/Publish 状态 |
-| `OBJ-FE-013` | SiteVersion / 站点版本 | 本仓 Site Builder | `OWN-SITE-BE` | `AS_BUILT` | 独立站管理 / 不可变内容版本意图 | Build/manual/demo 来源；不是部署产物 |
-| `OBJ-FE-014` | SiteRelease / 构建产物单元 | 本仓 Site Builder | `OWN-SITE-BE` | internal substrate `AS_BUILT`；public management 未建 | 独立站管理 / 不可变产物与运维 | `LC-RELEASE-001` |
-| `OBJ-FE-015` | SiteBuildRun、Step / 生成任务、步骤 | 本仓 DB + Temporal | `OWN-SITE-BE` | `AS_BUILT` | 独立站管理 / 团队任务与受控诊断 | `LC-BUILD-001` |
-| `OBJ-FE-016` | SiteBuildBudget、Spend / 构建预算、成本 | 本仓 Site Builder ledger | `OWN-SITE-BE` | `AS_BUILT` | Site/洞察 / 商业运营敏感 | reported/calculated/estimated/unknown 分层 |
-| `OBJ-FE-017` | BrandProfile、PublishableClaimSnapshot、CopyBundle / 品牌理解、发布事实快照、文案包 | 本仓 Site Builder | `OWN-SITE-BE` | internal `AS_BUILT`；通用编辑 API 未建 | 独立站管理 / 派生与不可变输入 | 不反向覆盖 Company/Claim SoR |
 | `OBJ-FE-018` | Goal、Initiative、Campaign / 目标、增长计划、战役 | SaaS 业务域 | `OWN-SAAS-PLATFORM` | `PROPOSED/EXTERNAL_OWNED` | 增长执行 / Workspace 共享 | 正式 SoR/repo/状态机未定位 |
 | `OBJ-FE-019` | ContentAsset、PublishJob / 内容、发布任务 | SaaS 内容与执行域 | `OWN-SAAS-PLATFORM` | `PROPOSED/EXTERNAL_OWNED` | 增长执行 / 共享与公开候选 | Content 与发布回执必须分离 |
 | `OBJ-FE-020` | Conversation、Message、Intent / 互动、消息、意向 | SaaS 互动域 | `OWN-SAAS-PLATFORM` | `PRODUCT=APPROVED; UX=FLOW_ONLY; SOURCE=PARTIAL_AS_BUILT; TEST=NOT_RUN; RUNTIME=NO_TRUSTED_OBSERVATION; RELEASE=UNVERIFIED; PILOT_GA=NOT_AUTHORIZED; UAT=NOT_RUN; UX_QUALIFIER=LOCAL_SOURCE_OBSERVED; SOURCE_EVIDENCE=LOCAL_SOURCE_AUTHORITY_FOUND; RELEASE_GAP=REMOTE_CI_RELEASE_UNVERIFIED` | 互动与商机 / 个人数据与受限 | Conversation 是 Opportunity 的 child/link；本地 route/page/conversation source 不能替代 canonical Opportunity |
@@ -50,7 +43,6 @@
 | `OBJ-FE-024` | Integration、CredentialRef / 集成、凭据引用 | SaaS 控制面 + Secret store | `OWN-SAAS-PLATFORM` | `EXTERNAL_OWNED` | Shell/运营 / 高敏感 | UI 永不持有明文 Secret 真值 |
 | `OBJ-FE-025` | Approval、Authorization / 审批、执行授权 | SaaS Policy/Control Plane；域内决定写回对象 | `OWN-SAAS-PLATFORM` | `PROPOSED/EXTERNAL_OWNED`；Claim 有局部事实 | Shell/跨域 / 审计决定 | Phase 4 候选已分 Approval/execution auth；机器合同仍缺，不建万能聚合根 |
 | `OBJ-FE-026` | Notification、Task、Incident / 通知、任务、异常 | SaaS 聚合读模型 + 域事件 | `OWN-SAAS-PLATFORM` | `PROPOSED` | Shell/运营 / 个人或团队范围待定 | Phase 4 候选要求数据社会属性和深链；读模型合同仍缺 |
-| `OBJ-FE-027` | Inquiry / 站点询盘 | 原始接收边界 + SaaS 投影待 ADR | `OWN-PRODUCT` | `DEFERRED/OPEN_DECISION` | Site→互动 / 个人数据 | `LC-INQUIRY-001` 目标边界，M2 前必须裁决 |
 | `OBJ-FE-028` | LeadHandoffReceipt / 线索交接回执 | SaaS Program C | `OWN-SAAS-PLATFORM` | `PRODUCT=APPROVED; UX=NONE; SOURCE=NOT_IMPLEMENTED; TEST=NOT_IMPLEMENTED; RUNTIME=NO_TRUSTED_OBSERVATION; RELEASE=NOT_IMPLEMENTED; PILOT_GA=NOT_AUTHORIZED; UAT=NOT_RUN; PRODUCT_EVIDENCE=APPROVED_PHASE_0_SPEC; UX_GAP=NOT_IMPLEMENTED; SOURCE_GAP=PROGRAM_C_NOT_IMPLEMENTED` | 客户开发→商机 / durable integration record | 记录 event identity、payload digest、Opportunity identity 与 ACK 状态；`LC-HANDOFF-001` |
 | `OBJ-FE-029` | QualificationSnapshot / 资格快照 | SaaS Program C | `OWN-SAAS-PLATFORM` | `PRODUCT=APPROVED; UX=NONE; SOURCE=NOT_IMPLEMENTED; TEST=NOT_IMPLEMENTED; RUNTIME=NO_TRUSTED_OBSERVATION; RELEASE=NOT_IMPLEMENTED; PILOT_GA=NOT_AUTHORIZED; UAT=NOT_RUN; PRODUCT_EVIDENCE=APPROVED_PHASE_0_SPEC; UX_GAP=NOT_IMPLEMENTED; SOURCE_GAP=PROGRAM_C_NOT_IMPLEMENTED` | 商机 / 不可变证据快照 | 冻结 package/evidence/score/freshness/reachability/rights/package digest；与 receipt 和 candidate 同事务写入 |
 | `OBJ-FE-030` | SalesAcceptance / 销售接受记录 | SaaS Program C | `OWN-SAAS-PLATFORM` | `PRODUCT=APPROVED; UX=NONE; SOURCE=NOT_IMPLEMENTED; TEST=NOT_IMPLEMENTED; RUNTIME=NO_TRUSTED_OBSERVATION; RELEASE=NOT_IMPLEMENTED; PILOT_GA=NOT_AUTHORIZED; UAT=NOT_RUN; PRODUCT_EVIDENCE=APPROVED_PHASE_0_SPEC; UX_GAP=NOT_IMPLEMENTED; SOURCE_GAP=PROGRAM_C_NOT_IMPLEMENTED` | 商机 / append-only 商业审计 | QGO→SAO 必须追加 `owner/stage/nextStep/dueAt/reason`，不得仅改 badge |
@@ -94,64 +86,6 @@ INGESTED → EXTRACTED → NEEDS_REVIEW → APPROVED → EXPIRED | REVOKED
 - 新 Build 只使用 approved/current/audited Claim 形成不可变 snapshot。
 - 撤销/过期后的影响面、紧急下线和已发布版本处理仍需正式体验/合同。
 
-### `LC-ASSET-001` Asset / Variant
-
-```text
-pending_upload → committing → queued/processing → ready
-                          ├→ failed_retryable
-                          ├→ rejected
-                          ├→ duplicate
-                          └→ deleted (tombstone + async cleanup)
-```
-
-- presign、客户端 PUT、commit、processing 和 ready 是不同事实。
-- `duplicate` 是可解释结果，不是普通系统失败。
-- 删除前要检查 Profile、active SiteSpec、Claim/Evidence 和 worker 引用；409 必须提供解除/等待路径。
-- tombstone 不等于对象存储已物理清除；Variant 是派生物，不成为原始权利记录。
-
-### `LC-KB-001` KbDocument
-
-```text
-queued → parsing → chunking → embedding → ready | failed
-```
-
-公共合同目前只提供 Asset 处理状态和 KB 汇总；不得在 UI 冒充已存在文档级完整管理。
-
-### `LC-SITE-001` Site
-
-当前字段包含 `draft | building | ready | published`，DTO 另有 `setup_failed` 声明。该差异保持已登记冲突；正式 UI 必须把以下四层分开：
-
-1. Site 业务状态；
-2. BuildRun 任务状态；
-3. SiteRelease 产物状态；
-4. future public service 状态。
-
-一个 badge 不能表达“旧站仍可预览，但最新 Build 失败”或“Build 成功但尚未公开发布”。
-
-### `LC-BUILD-001` BuildRun / Step / Spend
-
-```text
-BuildRun: queued → running → succeeded | failed | cancelled
-Step:     queued | running | done | degraded | failed | skipped | aborted
-```
-
-- 一个 Site 同时只允许一个 active Build；并发请求 409。
-- 支持 site/page/section，active baseVersion 在创建时冻结。
-- cancel 只有在 active 且 Temporal 确认后才终态；ACK 不明时保留 active 并按 buildId 安全重试。
-- cost summary 区分 reported/calculated/estimated/unknown/not-incurred；estimate 不能冒充真实成本。
-
-### `LC-RELEASE-001` SiteVersion / SiteRelease / Preview
-
-```text
-candidate → ready | failed → deleting → deleted
-```
-
-- manifest/digest 和 producer fencing 保证不可变产物完整性。
-- 只有 READY Release 可被 `Site.activeVersionId` 指向；切换失败保留旧 active。
-- hidden preview resolver 读取 active READY Release 并逐对象校验 digest；坏产物、unknown component 或 unsupported spec fail-closed。
-- GC/reconciliation 默认 operator-disabled；即使启用也保护 active、30 天内 READY 和每站最近回滚候选。
-- 当前没有 public Release list/activate/rollback/publish/domain API。
-
 ### `LC-LEAD-PACKAGE-001` LeadQualifiedPackage
 
 ```text
@@ -191,10 +125,6 @@ CANDIDATE → QGO → SAO → CLOSED
 - Conversation 是 Opportunity 的 child/link；一个 Opportunity 可关联多个 Conversation，Conversation route/page 不能替代聚合。
 - 具体合并/拆分、CRM 同步和恢复必须由 `OWN-SAAS-PLATFORM` 提供机器合同。当前 canonical aggregate 仍为 `PRODUCT=APPROVED; UX=FLOW_ONLY; SOURCE=NOT_IMPLEMENTED; TEST=NOT_IMPLEMENTED; RUNTIME=NO_TRUSTED_OBSERVATION; RELEASE=NOT_IMPLEMENTED; PILOT_GA=NOT_AUTHORIZED; UAT=NOT_RUN; PRODUCT_EVIDENCE=APPROVED_PHASE_0_SPEC; UX_QUALIFIER=LOCAL_SOURCE_OBSERVED; SOURCE_GAP=PROGRAM_C_NOT_IMPLEMENTED`。
 
-### `LC-INQUIRY-001`
-
-建议边界仍是：Site 负责最小接收、consent/anti-abuse 和 outbox；SaaS 负责 identity matching、Conversation、Opportunity 和 retention policy。该建议在 M2 前需 ADR/PDR，不是当前实现。
-
 ## 6. 跨域 SoR 接缝
 
 | Handoff ID | 上游 SoR | 交付形态 | 下游 SoR | 不变边界 | 当前状态 |
@@ -207,7 +137,7 @@ CANDIDATE → QGO → SAO → CLOSED
 
 ## 7. canonical route 与页面规则
 
-- Workspace、Company、Site、Lead、Campaign、Conversation 和 Opportunity 必须使用稳定业务 ID 建 canonical URL；名称/slug 只作显示或公开站路径。
+- Workspace、Company、Lead、Campaign、Conversation 和 Opportunity 必须使用稳定业务 ID 建 canonical URL；名称/slug 只作显示或公开站路径。
 - Today、Search、Approvals、Tasks、Incidents、Insights 是读模型，不拥有业务对象。
 - 同一对象在其他域只用卡片、抽屉或深链；不得复制可编辑字段形成第二 SoR。
 - Workspace 切换必须清空对象上下文、缓存、搜索和长任务订阅。

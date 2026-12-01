@@ -1,6 +1,6 @@
 # Global 后端 · 前端/服务端接入说明
 
-> 本文档给 SaaS 平台前端/服务端开发者，覆盖已完成 M1 阶段收口的 **Site Builder** 与已解除冻结的获客能力。任何新施工仍须按当前代码、owner、合规、成本和验收门重新选择；解冻与 M1 收口都不自动恢复旧 backlog、旧验证或实施授权。REST 契约以 `openapi/openapi.json`（code-first 导出）为准；本文只解释调用顺序，不覆盖生成契约。
+> 本文档说明 SaaS 如何调用 Backend 的获客能力。REST 契约以 code-first 导出的 [OpenAPI](openapi/openapi.json) 为准。
 >
 > **统一接口门户（推荐前端入口）**：`http://<host>:3000/api/portal` —— 自托管 Scalar，一个地址浏览 + 在线调试全部端点。
 > 另有 Swagger UI `http://<host>:3000/api/docs`（内部调试）。契约由 `--export-openapi` 从代码生成，代码即事实源。
@@ -14,46 +14,9 @@
 | 租户 | 一切数据按 `workspace_id` 隔离（数据库 RLS 强制），前端无需传租户参数 |
 | 错误模型 | 所有非 2xx 都是 `{ "error": { "code", "message", "details?" } }`；常见 code：`VALIDATION_ERROR`、`NOT_FOUND`、`INVALID_STATE`、`VERSION_CONFLICT`、`NO_APPROVED_CLAIMS`、`SUPPRESSED` |
 | 统一信封 | 2xx 一律 `{ "data": ... }`；分页列表 `{ "data": [...], "page": { "next_cursor", "has_more" } }`（游标式 `?limit=&cursor=`，`next_cursor: null` = 到底）。例外：`/health*` 探针不套信封 |
-| 幂等 | **仅在 OpenAPI 声明该 header 的端点**支持 `Idempotency-Key`（如 `POST /companies`、Site Builder intake/builds）；不能从通用约定推断所有 POST 已实现 |
+| 幂等 | **仅在 OpenAPI 声明该 header 的端点**支持 `Idempotency-Key`（如 `POST /companies`）；不能从通用约定推断所有 POST 已实现 |
 | 乐观锁 | 可编辑对象带 `version`；PATCH 可传 `expectedVersion`，冲突返回 409 `VERSION_CONFLICT` |
 | 异步 | 长任务（理解/发现/评分）返回 `202`，前端轮询对应状态端点（见下） |
-
-### Site Builder intake · R0 契约迁移（2026-07-16）
-
-`POST /api/v1/site-builder/intake` 是前后端正式联调前的一次 v1 契约纠偏：
-
-- 正式客户端 **MUST** 携带可重试复用的 `idempotency-key`（1–128 位：字母、数字、`.`、`_`、`:`、`-`）。同 key + 同请求重放首个结果；同 key + 异请求返回 `409 IDEMPOTENCY_KEY_REUSED`。端点暂保留无 key 兼容，但该路径不承诺 ACK-loss 下的安全重试；若 Temporal start 已返回而 DB ACK 持久化失败，后端会保留 Site/run，客户端应先查询 workspace 站点状态，绝不能假定失败即未启动。
-- 成功信封从旧 `{siteId, mode, status:"building"}` 改为 `{siteId, buildId, status:"generating_demo"}`；`mode` 已移除，`hasWebsite` 不再产生诊断分支。
-- `201` 表示 demo workflow 已取得持久启动证据；随后以返回的 `buildId` 轮询 `GET /api/v1/site-builder/builds/{buildId}`。`502 DEMO_LAUNCH_UNAVAILABLE` 时必须使用**同一个 key**重试，不要换 key。
-- 站点已占用且不是可原地重试的 `setup_failed` 时返回 `409 SITE_LIMIT_REACHED`；非法 key 返回 `400 INVALID_IDEMPOTENCY_KEY`。
-
-这是已批准并落地的预接入 breaking correction；不提供旧响应双写。前端以本次生成的 OpenAPI/TS 类型为准。
-
-## 2. Site Builder · 当前 as-built 接入顺序
-
-> R0 contract closeout（#126）已在 #121/#123/#124 的行为与安全修复之上，补齐 intake 幂等、`buildId`、稳定错误码、Temporal 启动证据与 code-first OpenAPI。下列形状说明当前接入行为，接口定义以代码导出的 [OpenAPI](openapi/openapi.json) 为准。
-
-> **Base URL**：以下路径均包含全局版本前缀 `/api/v1`；客户端应直接使用完整路径，不要省略 `/api/v1`。
-
-1. `POST /api/v1/site-builder/intake` 提交公司、行业、产品、目标市场、网站背景与业务邮箱。
-   - 正式客户端必须携带 `Idempotency-Key`；同键同请求重放首次结果，同键异请求返回 `409 IDEMPOTENCY_KEY_REUSED`。
-   - 当前返回：`{ "data": { "siteId", "buildId", "status": "generating_demo" } }`；不再返回 `mode`。
-2. `GET /api/v1/site-builder/sites` 或 `GET /api/v1/site-builder/sites/{id}` 轮询站点；`status=ready` 后 `previewUrl` 可用。异步终态失败为 `setup_failed`，站点和 intake 会保留，用户可重试。
-3. `GET|PATCH /api/v1/site-builder/sites/{id}/profile` 读取/分组保存建站档案。五组使用严格 schema 与 UUID ETag/CAS；PATCH 必须携带 `If-Match` 或 `baseVersionId`，不得依赖 last-write-wins。
-4. 素材三步：`POST /api/v1/site-builder/sites/{id}/assets/presign` → 客户端 `PUT` 直传 → `POST /api/v1/site-builder/assets/{assetId}/commit`；随后用 `GET /api/v1/site-builder/sites/{id}/assets` 查询。删除为 `DELETE /api/v1/site-builder/assets/{assetId}`；被 Profile 或当前 active SiteSpec 引用时返回 `409 ASSET_IN_USE`，`details.usages[]` 含 `source/page/component/fieldPath`（SiteSpec 可含 `siteVersionId`）。客户端必须先替换引用再删除。
-5. `GET /api/v1/site-builder/sites/{id}/kb/status` 查询文档、chunk 与资料缺口。
-6. 精装修构建：`POST /api/v1/site-builder/sites/{id}/builds` 已声明可选 `idempotency-key`，返回 `{data:{buildId,status}}`；轮询 `GET /api/v1/site-builder/builds/{id}`，取消用 `POST /api/v1/site-builder/builds/{id}/cancel`。R3-B1 请求/ACK 合同见下；真实局部 scope 与增量进度仍待 R3-B2，成本真值待 R4-B-min。
-
-### Site Builder build · R3-B1 契约（2026-07-17）
-
-- **Breaking correction / 迁移动作**：消费方仍在调用的接口须保留原合同，先安排客户端迁移。升级方先停止发送 page/section/targetId/pages/非 en 与非法 key，再执行 `pnpm --filter @global/contracts gen` 重新生成客户端；不得继续依赖旧 OpenAPI 中“已声明但运行时静默忽略”的字段。
-- 正式客户端 **MUST** 为可重试构建携带 `idempotency-key`（1–128 位：字母、数字、`.`、`_`、`:`、`-`）。同 key + 同一规范化请求返回原 `buildId`；同 key + 异请求（包括换 Site）返回 `409 IDEMPOTENCY_KEY_REUSED`。
-- `201` 只表示后端已把 Temporal `workflowId + firstExecutionRunId` 双 ID 持久化；不表示构建已经完成。`502 BUILD_LAUNCH_UNAVAILABLE` 时，只有携带原 key 的原请求可以安全重放；无 key 时先查询 build/site，不得盲目换 key 重试。
-- 当前机器契约只声明 `scope:"site"`、`stylePreset:"modern-industrial"|"precision-light"` 与单一 `locales:["en"]`。合法 page/section 请求返回 `422 BUILD_SCOPE_UNAVAILABLE`；`options.pages` 或非 `en` locale 返回 `422 BUILD_OPTION_UNAVAILABLE`，不会静默整站重建。
-- `targetId` 是 SiteSpec 标识符字符串（1–128 位），不是数据库 UUID。局部构建在 R3-B2 真正落地前不可用。
-- 取消只有在 Temporal 执行链已关闭、不可取消补偿完成后才释放 DB active 单飞门；`502 BUILD_CANCEL_UNAVAILABLE` 表示 run 仍保持 active，客户端按同一 `buildId` 重试取消，不能据此启动新构建。若补偿因 DB 故障耗尽重试，重试会在确认执行链已关闭后 redrive 受同站锁/CAS 保护的终态事务。
-
-**SiteSpec / DQ-1**：`@global/contracts` 导出的 `SiteSpec` 1.0.0 是 API 生产端与 Astro Renderer 的唯一共享 TypeScript 真值；前端若需要编辑/物化 Spec，应等待相应 REST 端点进入 OpenAPI，不能直接把内部类型等同于已发布 API。DQ-1 是 type-only；运行时 Zod 与 1.1.0 仍是后续。
 
 ## 3. 获客能力 · 端到端调用顺序（冻结已解除；实施仍须当前重审与明确授权）
 
@@ -140,7 +103,7 @@
 
 领域事件经 Transactional Outbox 发布，信封结构见 `events/envelope.schema.json`；哪些事件对外交付以 `apps/api/src/relay/event-registry.ts` 为准。对外交付的集成事件（`GET /events` 拉取 + `POST /events/ack`，配置 webhook 时另行推送）：
 `LeadQualified`、`LeadsScored`、`DiscoveryRunCompleted`、`ICPActivated`、`ClaimApproved`、`ClaimRevoked`、`ClaimExpired`、
-`KnowledgeConflictDetected`、`DeletionCompleted`、`SiteBuildCostSummaryUpdated`。其中 `LeadQualified`、`LeadsScored`、`DiscoveryRunCompleted`、`CandidateBatchCompleted`、`DeletionCompleted`、`SiteBuildCostSummaryUpdated` 有专用 payload schema（`events/payloads/`）；`LeadsScored` / `DiscoveryRunCompleted` 的 schema 目前用于 relay 的兼容性 warning 校验（不阻断交付），其余走信封通用契约。
+`KnowledgeConflictDetected`、`DeletionCompleted`。其中 `LeadQualified`、`LeadsScored`、`DiscoveryRunCompleted`、`CandidateBatchCompleted`、`DeletionCompleted` 有专用 payload schema（`events/payloads/`）；`LeadsScored` / `DiscoveryRunCompleted` 的 schema 目前用于 relay 的兼容性 warning 校验（不阻断交付），其余走信封通用契约。
 `CompanyProfileCreated`、`DiscoveryRunRequested`、`QualifyRequested`、`DeletionRequested` 等是内部命令，只用来拉起后台工作流，不对外交付。
 
 ## 5. 数据真实性说明（前端展示建议）
@@ -164,7 +127,6 @@
 | `report/` | Reports | 周报 CSV、周报反馈 |
 | `events/` | Events | 事件拉取 / ACK / ACK 状态 |
 | `compliance/` | Compliance | 删除请求受理与状态（Art.17） |
-| `site-builder/` | SiteBuilder | intake、向导档案、素材、知识库状态、构建、预算 quote；预览页 `GET /api/v1/preview/{slug}`（含静态资源）返回渲染后的 HTML，**不在 OpenAPI 里**（`@ApiExcludeController`，给 iframe 用），预览地址从 `GET /site-builder/sites` 的响应里取 |
 | `execution-budget/` | ExecutionBudget | 工作区技术报价（服务间） |
 | `platform-authority/` | PlatformAuthority | 技术报价、目标查询、撤销、fence-ack JWKS（服务间） |
 | `health/` | System | 存活/就绪/构建身份/时钟 |
@@ -197,7 +159,6 @@ BFF 目前**没有**映射、前端如需使用要直接对接引擎（用本文
 
 | 引擎域 | 现状 |
 | --- | --- |
-| SiteBuilder | 未映射；且站点预览页 `/api/v1/preview/{slug}` 返回 HTML，给 iframe 用 |
 | Events | 服务端集成用（pull + ACK），前端一般不需要 |
 | System（health / whoami） | BFF 有自己的健康与身份接口，前端用 BFF 的 |
 | ExecutionBudget / PlatformAuthority | 服务间通道，两端都不给前端 |

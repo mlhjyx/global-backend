@@ -1,5 +1,4 @@
 import "reflect-metadata";
-import { settlementReadbackConfigured } from "../runtime/settlement-readback-config";
 import "dotenv/config";
 import { resolve } from "node:path";
 import { Runtime, Worker } from "@temporalio/worker";
@@ -69,34 +68,20 @@ import {
   PrismaPersonalArtifactCleanupCommandRepository,
 } from "../durable-results/artifact/personal-artifact-cleanup.repository";
 import { createPersonalArtifactCleanupRuntime } from "../durable-results/artifact/personal-artifact-cleanup.runtime";
-import { loadSiteBuilderWorkerActivities } from "./site-builder-worker-runtime";
 import { createSellerDocumentActivities } from "../seller-knowledge/seller-document.activities";
 import { SellerDocumentClaimsService } from "../seller-knowledge/seller-document-claims.service";
 import { SellerDocumentsStorage } from "../seller-knowledge/seller-documents.storage";
-import {
-  costReconciliationCatalogCoversRoutes,
-  createSiteBuildCostReconciliationCatalogFromEnv,
-  createSiteBuildSettlementReadbackRuntimeFromEnv,
-} from "../site-builder/site-build-cost-reconciliation-resolver";
-import {
-  resolveTaskRoute,
-  SITE_BUILDER_GENERATIVE_TASK_IDS,
-} from "../site-builder/agents/task-routes";
 import { createMeasurementActivities } from "./measurement.activities";
 import { SanctionsScreeningService } from "../sanctions/sanctions-screening.service";
 import { EmbeddingsClient } from "../infra-clients/embeddings.client";
 import { DoclingClient } from "../infra-clients/docling.client";
-import { StorageService } from "../infra-clients/storage.service";
 import { DiscoveryProviderRegistry } from "../discovery/provider.registry";
 import { sourcePolicyReaderFrom } from "../tools/tool-broker.factory";
 import { createWorkerContactEnrichmentSafety } from "../enrichment/safety/contact-enrichment-safety.composition";
 import { TaxonomyResolver } from "../discovery/taxonomy-resolver";
 import { UNDERSTANDING_TASK_QUEUE } from "./understanding.constants";
-import { SiteBuildCostLedger } from "../site-builder/site-build-cost-ledger";
-import { createSiteBuildProviderWireDatabaseFromEnv } from "../site-builder/site-build-provider-wire.database";
 import { createWorkspacePurgeActivities } from "./workspace-purge.activities";
 import { createDataExportActivities } from "./data-export.activities";
-import { isSiteBuilderEnabled } from "../runtime/site-builder-feature-flag";
 import { startLangfuseRuntimeTelemetry } from "../model-runtime";
 import { resolveRuntimeSettings } from "../runtime/runtime-environment";
 import { loadRuntimeReleaseIdentity } from "../runtime/runtime-release-identity";
@@ -107,13 +92,9 @@ import {
   RuntimeProcessLeaseService,
 } from "../runtime/runtime-process-lease";
 import {
-  checkBrowserReadiness,
   checkGenericArtifactStorageReadiness,
-  checkImagePipelineIsolationReadiness,
   checkModelGatewayReadiness,
   checkRedisReadiness,
-  checkSiteBuildSettlementReadbackReadiness,
-  rendererRuntimeIdentity,
 } from "../runtime/managed-dependency-readiness";
 import {
   createIdempotentWorkerShutdown,
@@ -161,42 +142,6 @@ function holdWorkerNotReady(
 
 function catalogVerificationErrorCode(error: unknown): string {
   return error instanceof Error && "code" in error && typeof error.code === "string" ? error.code : "PLATFORM_CATALOG_NOT_SEEDED";
-}
-
-async function admitSiteBuilderWorkerDependencies(
-  siteBuilderEnabled: boolean,
-  dependencyBlocked: (code: string) => void,
-): Promise<StorageService | undefined> {
-  if (!siteBuilderEnabled) return undefined;
-  const siteBuilderStorage = new StorageService();
-  await siteBuilderStorage.onModuleInit();
-  await waitForWorkerDependencyAdmission({
-    check: () => siteBuilderStorage.checkReadiness(),
-    onBlocked: dependencyBlocked,
-  });
-  await waitForWorkerDependencyAdmission({
-    check: () => checkSiteBuildSettlementReadbackReadiness(process.env),
-    onBlocked: dependencyBlocked,
-  });
-  await waitForWorkerDependencyAdmission({
-    check: () => checkBrowserReadiness(process.env),
-    onBlocked: dependencyBlocked,
-  });
-  await waitForWorkerDependencyAdmission({
-    check: () => checkImagePipelineIsolationReadiness(),
-    onBlocked: dependencyBlocked,
-  });
-  return siteBuilderStorage;
-}
-
-function siteBuilderDependencyChecks(siteBuilderStorage: StorageService | undefined) {
-  if (!siteBuilderStorage) return [];
-  return [
-    siteBuilderStorage.checkReadiness(),
-    checkSiteBuildSettlementReadbackReadiness(process.env),
-    checkBrowserReadiness(process.env),
-    checkImagePipelineIsolationReadiness(),
-  ];
 }
 
 /**
@@ -258,24 +203,6 @@ async function main(): Promise<void> {
   // 与页面缓存过期清理（启动即清一轮，之后每 6h）。
   configureLlmResultCache(createPrismaLlmResultCache(prisma));
   startHttpCacheMaintenance(prisma);
-  const configuredProviderWireDatabase = (() => {
-    try {
-      return createSiteBuildProviderWireDatabaseFromEnv(
-        process.env,
-        undefined,
-        releaseIdentity.attested
-          ? releaseIdentity.migration_revision
-          : undefined,
-      );
-    } catch {
-      return undefined;
-    }
-  })();
-  if (!configuredProviderWireDatabase) {
-    await runtimeTelemetry.shutdown();
-    return holdWorkerNotReady("SITE_BUILD_PROVIDER_WIRE_DATABASE_UNAVAILABLE");
-  }
-  const providerWireDatabase = configuredProviderWireDatabase;
   await waitForWorkerDependencyAdmission({
     check: async () => {
       const appDatabaseReadiness = await prisma.reconnect();
@@ -314,7 +241,6 @@ async function main(): Promise<void> {
       runtimeLeases.terminalize("WORKER", UNDERSTANDING_TASK_QUEUE),
     onEarlyCleanup: async () => {
       await runtimeTelemetry.shutdown().catch(() => undefined);
-      await providerWireDatabase.disconnect().catch(() => undefined);
       await runtimeLeaseStore.disconnectWriters().catch(() => undefined);
       await prisma.$disconnect().catch(() => undefined);
     },
@@ -342,25 +268,10 @@ async function main(): Promise<void> {
         `[worker] not ready: ${code}; Temporal polling remains disabled`,
       ),
   });
-  await waitForWorkerDependencyAdmission({
-    check: () => providerWireDatabase.checkReadiness(),
-    onBlocked: (code) =>
-      console.error(
-        `[worker] not ready: ${code}; Temporal polling remains disabled`,
-      ),
-  });
-  const costLedger = new SiteBuildCostLedger(prisma, {
-    providerWireDatabase,
-  });
-  const siteBuilderEnabled = isSiteBuilderEnabled(process.env);
   const dependencyBlocked = (code: string): void =>
     console.error(
       `[worker] not ready: ${code}; Temporal polling remains disabled`,
     );
-  const siteBuilderStorage = await admitSiteBuilderWorkerDependencies(
-    siteBuilderEnabled,
-    dependencyBlocked,
-  );
   await waitForWorkerDependencyAdmission({
     check: () => checkGenericArtifactStorageReadiness(process.env),
     onBlocked: dependencyBlocked,
@@ -394,12 +305,8 @@ async function main(): Promise<void> {
     check: () => personalArtifactCleanupRuntime.checkReadiness(),
     onBlocked: dependencyBlocked,
   });
-  const rendererBuildIdentity = siteBuilderEnabled
-    ? rendererRuntimeIdentity(releaseIdentity)
-    : undefined;
-
   // 专用受限跨租户扫描/维护连接（CUSTOMER_WORKER_OPS_DATABASE_URL → runtime_customer_worker_ops，
-  // NOSUPERUSER NOBYPASSRLS）：仅覆盖 ExternalIntent / SiteBuilder KB+reconcile / ReleaseMaintenance /
+  // NOSUPERUSER NOBYPASSRLS）：仅覆盖 ExternalIntent /
   // ContactReverify / ContactWeeklyReport / MeasurementRollup；绝不持有 superuser 或 outbox/budget 权限。
   // 租户数据读写仍走 withWorkspace（app_user）。
   const workerOpsCheck = inspectScopedDatabaseUrl(
@@ -409,7 +316,6 @@ async function main(): Promise<void> {
   if (workerOpsCheck.status !== "ok") {
     clearInterval(startingHeartbeat);
     personalArtifactCleanupRuntime.destroy();
-    await providerWireDatabase.disconnect().catch(() => undefined);
     await runtimeTelemetry.shutdown();
     return holdWorkerNotReady(workerOpsCheck.code, runtimeLeases);
   }
@@ -419,7 +325,6 @@ async function main(): Promise<void> {
   const holdPlatformNotReady = async (code: string): Promise<never> => {
     clearInterval(startingHeartbeat);
     personalArtifactCleanupRuntime.destroy();
-    await providerWireDatabase.disconnect().catch(() => undefined);
     await workerOpsDb.$disconnect().catch(() => undefined);
     await runtimeTelemetry.shutdown();
     return holdWorkerNotReady(code, runtimeLeases);
@@ -470,7 +375,6 @@ async function main(): Promise<void> {
     new AiTraceSink(prisma),
     budgetStore,
   );
-  gateway.paidLedger = costLedger;
   gateway.dailyCostBreaker = new TenantDailyCostBreaker({ reader: createPrismaTenantDailyCostReader(prisma) });
   // S0 技能运行时：DB 解析器（ops 启停生效；解析结果写不可变快照）。
   const skillResolver = createDbSkillResolver(
@@ -479,53 +383,12 @@ async function main(): Promise<void> {
   // M2 步 9b：agent 注册表解析器（fail-closed，30s 缓存）与决策轨迹（append-only、幂等）。
   const agentResolver = createDbAgentResolver(new PrismaAgentRegistryStore(prisma));
   const agentTraces = new PrismaAgentDecisionTraceStore(prisma);
-  let costReconciliationCatalog: ReturnType<typeof createSiteBuildCostReconciliationCatalogFromEnv> | undefined;
-  let settlementReadbackRuntime: ReturnType<typeof createSiteBuildSettlementReadbackRuntimeFromEnv> | undefined;
-  let costReconciliationResolver: NonNullable<typeof settlementReadbackRuntime>["reconciliationResolver"] | undefined;
-  if (settlementReadbackConfigured(process.env)) {
-    costReconciliationCatalog =
-      createSiteBuildCostReconciliationCatalogFromEnv();
-    const activeSettlementRoutes = (() => {
-      try {
-        return SITE_BUILDER_GENERATIVE_TASK_IDS.flatMap((taskId) => {
-          const route = resolveTaskRoute(taskId, process.env);
-          return [route.primary, ...route.fallbacks].map((alias) =>
-            Object.freeze({ taskId, alias, maxOutputTokens: route.maxTokens }),
-          );
-        });
-      } catch {
-        return undefined;
-      }
-    })();
-    if (
-      !activeSettlementRoutes ||
-      !costReconciliationCatalogCoversRoutes(
-        costReconciliationCatalog,
-        activeSettlementRoutes,
-      )
-    ) {
-      await holdPlatformNotReady(
-        "SITE_BUILD_COST_RECONCILIATION_CATALOG_UNAVAILABLE",
-      );
-    }
-    settlementReadbackRuntime =
-      createSiteBuildSettlementReadbackRuntimeFromEnv(costLedger);
-    if (!settlementReadbackRuntime) {
-      return await holdPlatformNotReady(
-        "SITE_BUILD_MODEL_SETTLEMENT_READBACK_UNAVAILABLE",
-      );
-    }
-    costReconciliationResolver = settlementReadbackRuntime.reconciliationResolver;
-  }
-  gateway.costReconciliationCatalog = costReconciliationCatalog;
-  gateway.settlementDerivationKeyring = settlementReadbackRuntime?.keyring;
-  gateway.settlementReadbackResolver = settlementReadbackRuntime?.resolver;
   const discoveryV3Gateway = await configureDiscoveryV3GatewayWorker(prisma, gateway);
 
   // 收口②：**唯一执行闸门**——全部原始出网（搜索/抓取/结构化 API/SMTP）经同一个 ToolBroker
   // （allowedTools 白名单 + source_policy fail-closed + 预算 reserve-settle + 限流 + Trace）。
   const sourcePolicyReader = sourcePolicyReaderFrom(prisma);
-  const safetyComposition = await createWorkerContactEnrichmentSafety({ prisma, budgetStore, costLedger, sourcePolicyReader });
+  const safetyComposition = await createWorkerContactEnrichmentSafety({ prisma, budgetStore, sourcePolicyReader });
   const broker = safetyComposition.broker;
   const taxonomy = new TaxonomyResolver(
     prisma,
@@ -570,12 +433,10 @@ async function main(): Promise<void> {
       return migrationCheckFailure(error, "WORKER_DATABASE_UNAVAILABLE");
     }
     const checks = await Promise.all([
-      providerWireDatabase.checkReadiness(),
       checkGenericArtifactStorageReadiness(process.env),
       personalArtifactCleanupRuntime.checkReadiness(),
       checkRedisReadiness(process.env),
       checkModelGatewayReadiness(process.env),
-      ...siteBuilderDependencyChecks(siteBuilderStorage),
     ]);
     return selectWorkerDependencyAdmission({
       hardChecks: checks,
@@ -601,20 +462,6 @@ async function main(): Promise<void> {
     async () => holdPlatformNotReady("TEMPORAL_WORKER_CONNECTION_UNAVAILABLE"),
   );
   const primaryIdentity = workerIdentity(machine.subject, runtimeLeases.instanceId("WORKER"));
-  const siteBuilderActivities =
-    siteBuilderStorage && rendererBuildIdentity
-      ? await loadSiteBuilderWorkerActivities({
-          prisma,
-          workerOpsDb,
-          costLedger,
-          costReconciliationResolver,
-          gateway,
-          runtimeTelemetry: runtimeTelemetry.telemetry,
-          broker,
-          siteBuilderStorage,
-          rendererBuildIdentity,
-        })
-      : {};
   const sharedEmbeddings = new EmbeddingsClient();
   const streamingSharedFacts = createSharedFactsHookFromEnv(process.env, {
     pgReader: prisma,
@@ -710,8 +557,6 @@ async function main(): Promise<void> {
       ...createPersonalArtifactCleanupActivities({
         service: personalArtifactCleanupService,
       }),
-      // 独立站建设（SITE_BUILDER_ENABLED=false 时零加载 site-builder.activities.ts 与重型图片管线）
-      ...siteBuilderActivities,
       ...createSellerDocumentActivities({
         prisma,
         storage: new SellerDocumentsStorage(),
@@ -722,7 +567,7 @@ async function main(): Promise<void> {
         runtimeTelemetry: runtimeTelemetry.telemetry,
       }),
       ...createMeasurementActivities({ ownerDb: workerOpsDb }),
-      ...createWorkspacePurgeActivities({ prisma, siteBuilderStorage, personalArtifactCleanupPort: personalArtifactCleanupRuntime.port }),
+      ...createWorkspacePurgeActivities({ prisma, personalArtifactCleanupPort: personalArtifactCleanupRuntime.port }),
       ...createDataExportActivities({ prisma }),
     },
   };
@@ -819,7 +664,6 @@ async function main(): Promise<void> {
     sanctionsScreening.onModuleDestroy();
     personalArtifactCleanupRuntime.destroy();
     await connection.close().catch(() => undefined);
-    await providerWireDatabase.disconnect().catch(() => undefined);
     await streamingSharedFacts.close().catch(() => undefined);
     await workerOpsDb.$disconnect().catch(() => undefined);
     await runtimeLeaseStore.disconnectWriters();

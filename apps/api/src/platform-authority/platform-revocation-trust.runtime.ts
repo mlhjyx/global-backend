@@ -159,7 +159,6 @@ export class PlatformRevocationTrustRuntime {
       const uris = [
         configuration.jwks.href,
         env.AUTH_JWKS_URI,
-        env.SITE_BUILD_BUDGET_GRANT_JWKS_URI,
         env.PLATFORM_CAPABILITY_JWKS_URI,
         env.TEMPORAL_MACHINE_JWKS_URI,
       ].map(httpsUri);

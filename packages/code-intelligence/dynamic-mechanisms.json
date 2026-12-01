@@ -6,9 +6,13 @@
       "category": "api-and-di",
       "status": "EXTRACTOR",
       "extractor": "typescript.nestjs",
-      "accountableRole": "OWN-SITE-BE",
+      "accountableRole": "OWN-PLATFORM",
       "assignee": "UNASSIGNED",
-      "patterns": ["@Controller\\(", "@Module\\(", "@Inject\\("]
+      "patterns": [
+        "@Controller\\(",
+        "@Module\\(",
+        "@Inject\\("
+      ]
     },
     {
       "id": "temporal.proxy-activities",
@@ -17,7 +21,9 @@
       "extractor": "typescript.temporal",
       "accountableRole": "OWN-PLATFORM",
       "assignee": "UNASSIGNED",
-      "patterns": ["proxyActivities\\s*<"]
+      "patterns": [
+        "proxyActivities\\s*<"
+      ]
     },
     {
       "id": "temporal.worker-registration",
@@ -26,7 +32,10 @@
       "extractor": "typescript.temporal-worker",
       "accountableRole": "OWN-PLATFORM",
       "assignee": "UNASSIGNED",
-      "patterns": ["Worker\\.create\\s*\\(", "workflowsPath\\s*:"]
+      "patterns": [
+        "Worker\\.create\\s*\\(",
+        "workflowsPath\\s*:"
+      ]
     },
     {
       "id": "temporal.client-start",
@@ -35,7 +44,10 @@
       "extractor": "typescript.temporal-client",
       "accountableRole": "OWN-PLATFORM",
       "assignee": "UNASSIGNED",
-      "patterns": ["workflow\\.start\\s*\\(", "workflow\\.execute\\s*\\("]
+      "patterns": [
+        "workflow\\.start\\s*\\(",
+        "workflow\\.execute\\s*\\("
+      ]
     },
     {
       "id": "temporal.schedules",
@@ -44,7 +56,10 @@
       "extractor": "typescript.temporal-schedule",
       "accountableRole": "OWN-PLATFORM",
       "assignee": "UNASSIGNED",
-      "patterns": ["schedule\\.create\\s*\\(", "CUSTOMER_SWEEPS"]
+      "patterns": [
+        "schedule\\.create\\s*\\(",
+        "CUSTOMER_SWEEPS"
+      ]
     },
     {
       "id": "outbox.string-event",
@@ -70,30 +85,6 @@
       "assignee": "UNASSIGNED",
       "patterns": [
         "\\b(?:prisma|tx|ownerDb)\\.[A-Za-z][A-Za-z0-9_]*\\.(?:find|create|update|upsert|delete|count|aggregate|groupBy)"
-      ]
-    },
-    {
-      "id": "site-builder.model-policy",
-      "category": "ai-route",
-      "status": "EXTRACTOR",
-      "extractor": "typescript.ai-route",
-      "accountableRole": "OWN-AI-PLATFORM",
-      "assignee": "UNASSIGNED",
-      "patterns": [
-        "promotedRoute",
-        "SITE_BUILDER_TASK_IDS",
-        "resolveTaskRoute\\s*\\("
-      ]
-    },
-    {
-      "id": "site-builder.runtime-module-gate",
-      "category": "api-and-di",
-      "status": "DETERMINISTIC_TEST",
-      "extractor": null,
-      "accountableRole": "OWN-SITE-BE",
-      "assignee": "UNASSIGNED",
-      "patterns": [
-        "await import\\([\"']\\.\\./site-builder/site-builder\\.module[\"']\\)"
       ]
     },
     {
@@ -124,22 +115,16 @@
       ]
     },
     {
-      "id": "contractgraph.internal-static-map",
-      "category": "build",
-      "status": "EXTRACTOR",
-      "extractor": "typescript.ai-route",
-      "accountableRole": "OWN-PLATFORM",
-      "assignee": "UNASSIGNED",
-      "patterns": ["routes\\.set\\s*\\("]
-    },
-    {
       "id": "pnpm.workspace-and-alias",
       "category": "build",
       "status": "EXTRACTOR",
       "extractor": "workspace.packages",
       "accountableRole": "OWN-PLATFORM",
       "assignee": "UNASSIGNED",
-      "patterns": ["workspace:\\*", "\"paths\"\\s*:"]
+      "patterns": [
+        "workspace:\\*",
+        "\"paths\"\\s*:"
+      ]
     },
     {
       "id": "deployment.compose-systemd-ci",
@@ -148,7 +133,11 @@
       "extractor": "infrastructure",
       "accountableRole": "OWN-PLATFORM",
       "assignee": "UNASSIGNED",
-      "patterns": ["^services:", "^\\[Service\\]", "^jobs:"]
+      "patterns": [
+        "^services:",
+        "^\\[Service\\]",
+        "^jobs:"
+      ]
     }
   ]
 }

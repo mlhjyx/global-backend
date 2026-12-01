@@ -125,9 +125,6 @@ if [ "$artifact_bucket_exists" = true ]; then
   done
 fi
 
-mc mb --ignore-existing "deployment/$S3_BUCKET"
-mc ilm rule import "deployment/$S3_BUCKET" < /config/site-builder-lifecycle.json
-
 mc mb --ignore-existing "deployment/$SELLER_DOCUMENTS_S3_BUCKET"
 mc ilm rule import "deployment/$SELLER_DOCUMENTS_S3_BUCKET" < /config/seller-documents-lifecycle.json
 
@@ -135,17 +132,6 @@ mc mb --ignore-existing "deployment/$GENERIC_OPERATION_ARTIFACT_S3_BUCKET"
 mc version enable "deployment/$GENERIC_OPERATION_ARTIFACT_S3_BUCKET"
 mc encrypt set SSE-S3 "deployment/$GENERIC_OPERATION_ARTIFACT_S3_BUCKET"
 mc ilm rule import "deployment/$GENERIC_OPERATION_ARTIFACT_S3_BUCKET" < /config/generic-operation-artifact-lifecycle.json
-
-actual=/tmp/site-builder-lifecycle.actual.json
-compact=/tmp/site-builder-lifecycle.compact.json
-mc ilm rule export "deployment/$S3_BUCKET" > "$actual"
-tr -d '[:space:]' < "$actual" > "$compact"
-compact_content=$(cat "$compact")
-
-assert_contains "$compact_content" '"ID":"global-variant-attempt-ttl"' site-builder-lifecycle
-assert_contains "$compact_content" '"Status":"Enabled"' site-builder-lifecycle
-assert_contains "$compact_content" '"Expiration":{"Days":1}' site-builder-lifecycle
-assert_contains "$compact_content" '"Tag":{"Key":"global-lifecycle","Value":"variant-attempt"}' site-builder-lifecycle
 
 seller_actual=/tmp/seller-documents-lifecycle.actual.json
 seller_compact=/tmp/seller-documents-lifecycle.compact.json

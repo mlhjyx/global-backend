@@ -367,8 +367,6 @@ export function validateCandidateInstance(value) {
     "storage",
     "redis",
     "gateway",
-    "renderer",
-    "browser",
     "jwks",
     "grantVerification",
   ]);

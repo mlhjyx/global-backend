@@ -292,37 +292,6 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   'GET /api/v1/deletion-requests/{id}':
     '查询删除请求的状态与擦除回执；COMPLETED 后回执才有值，且只给计数、不含 PII。',
 
-  // ── SiteBuilder ───────────────────────────────────────────────────────────
-  'POST /api/v1/site-builder/intake':
-    '注册引导提交：无条件创建建站档案并立即触发 demo v0。需 acquisition:write；支持 idempotency-key，同 key 重放返回首个结果。',
-  'GET /api/v1/site-builder/sites':
-    '列出本 workspace 的站点，含预览地址。',
-  'GET /api/v1/site-builder/sites/{id}':
-    '站点详情：状态、模式、语言、当前生效版本与预览地址；demo 就绪前 previewUrl 为空。',
-  'GET /api/v1/site-builder/sites/{id}/profile':
-    '建站向导档案，含 companyProfile / trustAssets / onlineAssets / brand / contact 五组。需要 personal-data:read。',
-  'PATCH /api/v1/site-builder/sites/{id}/profile':
-    '向导分步保存：按组整体替换（五组任选，可跳过）。并发用强 ETag 控制：If-Match 头与 body.baseVersionId 至少给一个，两者矛盾返回 400。',
-  'POST /api/v1/site-builder/sites/{id}/assets/presign':
-    '素材上传第 1 步：校验请求并签发 15 分钟有效的直传 URL，客户端拿它直接传对象存储。',
-  'POST /api/v1/site-builder/assets/{id}/commit':
-    '素材上传第 3 步：魔数、大小、去重校验后归位；doc 类素材进入知识库队列。',
-  'GET /api/v1/site-builder/sites/{id}/assets':
-    '站点素材列表：每条的 kind、文件名、MIME、字节数、处理状态与内容哈希；数组响应，不分页。',
-  'DELETE /api/v1/site-builder/assets/{id}':
-    '引用守卫通过后软删除素材；对象由异步清理回收。成功返回 204。',
-  'GET /api/v1/site-builder/sites/{id}/kb/status':
-    '知识库状态：文档数与块计数，以及仍待补充的资料缺口。',
-  'POST /api/v1/site-builder/sites/{id}/builds':
-    '触发精装修构建。已有构建在跑返回 409，当日配额用尽返回 429；支持 idempotency-key，同 key 异请求返回 409。',
-  'GET /api/v1/site-builder/builds/{id}':
-    '构建进度，前端轮询用（SSE 事件流按设计后置，尚未提供）。',
-  'POST /api/v1/site-builder/builds/{id}/cancel':
-    '取消构建；已处于终态返回 409。',
-  'POST /api/v1/site-builder/intake-budget-quote':
-    '计算 intake 的内部技术预算包络：零模型调用、零工作流、零持久写入，纯计算。',
-  'POST /api/v1/site-builder/sites/{id}/build-budget-quote':
-    '计算 refurbish 的内部技术预算包络；不构成客户报价，也不限制余额。',
   // ── Skills（AI 底座 · S0）──────────────────────────────────────────────────
   'GET /api/v1/skills':
     '列出平台技能目录：技能键、pack_type、启停状态与当前版本；仅运营身份（ops:read）可读，租户调用返回 403。',

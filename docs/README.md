@@ -21,17 +21,14 @@
 - [平台数据库模式](runbooks/platform-authority-internal-db-and-slimming.md)与[出网恢复](backend/platform-egress-fence-reopen.md)说明平台权威配置和围栏恢复。
 - [客户 Temporal 切换](backend/postgres-temporal-customer-migration.md)与 [Temporal PostgreSQL 运维](runbooks/temporal-unified-postgres-migration.md)说明路由配置、迁移和回退。
 
-## 度量与独立站
+## 度量
 
 - [指标字典](metrics/metric-dictionary.md)、[数据来源](metrics/frame-registry.md)和[指标 API](metrics/metrics-api.md)说明当前口径与查询权限。
 - [聚合与回填](metrics/rollup-workflow.md)、[告警](metrics/alerts.md)、[报告生成](metrics/reporting.md)和[来源记分卡](metrics/source-scorecard.md)说明运行方式。指标工具读取[定义](metrics/dictionary/)、[规则](metrics/alerts/rules.v1.json)、[来源登记](metrics/frames/frame-registry.v1.json)和[格式定义](metrics/schemas/)。
 - [Golden ICP](eval/golden-icp/README.md)说明如何用[查询集](eval/golden-icp/queries.yaml)评估召回。
-- [建站架构](site-builder/02-architecture.md)、[任务](site-builder/03-agents.md)和 [SiteSpec](site-builder/04-sitespec-contract.md)说明站点生成与渲染合同。
-- [建站模型候选](site-builder/model-candidate-baseline.md)列出离线评测候选。[建站决策](site-builder/00-decisions-and-coordination.md)、[评测](site-builder/08-eval-testing.md)、[M1 设计](site-builder/09-m1-implementation-design.md)和[发布路线](status/release-plan.md)是候选校验读取的路径。
 
 ## 机器登记与发布
 
 - [治理登记](governance/README.md)、[发布资格](backend/ci-merge-automation.md)和 [Bundle 模板](templates/release-bundle.template.json)供当前发布流程查阅。
-- [独立站证据](evidence/site-builder/)、[模型路由证据](evidence/model-routing/)与[运行证据](evidence/runtime/)供站点路由和发布资格引用。
-- [决策登记](adr/registry.md)供候选校验和现行边界追溯。[外部能力登记](backend/oss-registry.md)供代码索引评测定位。
+- [决策登记](adr/registry.md)记录架构决定和现行边界。[外部能力登记](backend/oss-registry.md)供代码索引评测定位。
 - [平台抓取预算规格](implementation-records/platform-channel-crawl-budget-authority.md)和 [OpenCorporates 来源说明](research/buyer-intelligence-v3.md)供现有策略工件与 Provider 登记追溯。

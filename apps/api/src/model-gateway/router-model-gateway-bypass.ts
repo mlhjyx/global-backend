@@ -115,7 +115,6 @@ export function isWorkspaceModelBudgetBypass(
   explicitMode?: LegacyExecutionBudgetMode,
 ): boolean {
   if (
-    ctx.paidCost ||
     ctx.platformEgress ||
     ctx.workspaceId === "platform" ||
     (ctx.durableResultSchema !== undefined &&
@@ -177,7 +176,6 @@ export function recordCachedStructuredTrace(
     costUsd: 0,
     correlationId: context.correlationId,
     runId: context.runId,
-    modelPolicy: context.modelPolicy,
   });
 }
 
@@ -243,7 +241,6 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
         latencyMs: 0,
         correlationId: ctx.correlationId,
         runId: ctx.runId,
-        modelPolicy: ctx.modelPolicy,
       });
     }
     throw err;
@@ -290,7 +287,6 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
       costUsd: result.usage?.costUsd,
       correlationId: ctx.correlationId,
       runId: ctx.runId,
-      modelPolicy: ctx.modelPolicy,
     });
     recordTenantDailyCostObserved(params.dailyCostBreaker, ctx, result);
     return result;
@@ -331,7 +327,6 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
       costUsd: failedUsage?.costUsd,
       correlationId: ctx.correlationId,
       runId: ctx.runId,
-      modelPolicy: ctx.modelPolicy,
     });
     if (failedUsage) {
       recordTenantDailyCostObserved(params.dailyCostBreaker, ctx, {

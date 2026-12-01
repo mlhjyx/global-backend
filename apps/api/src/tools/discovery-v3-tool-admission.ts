@@ -33,7 +33,7 @@ export async function invokeDiscoveryV3Tool<I, O>(input: {
     : undefined;
   const nonArtifactAllowed = () => (!tool.compliance.personalData || tool.discoveryV3CompanyOnly?.(request) === true) &&
     tool.durableResultStrategy.kind === "typed_projection";
-  if (context.paidCost || context.platformEgress || (!artifact && !nonArtifactAllowed()) ||
+  if (context.platformEgress || (!artifact && !nonArtifactAllowed()) ||
     !timeoutMs || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000) {
     throw new ToolPolicyDenied(tool.id, "DISCOVERY_V3_TOOL_NOT_READY");
   }

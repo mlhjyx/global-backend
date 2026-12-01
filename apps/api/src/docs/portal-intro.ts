@@ -57,7 +57,7 @@ ssh xin@100.68.31.20 /global/local-config/bin/api-token
 
 ## 幂等与并发
 
-- **只有 OpenAPI 里显式声明了 \`idempotency-key\` 请求头的端点才支持幂等**（如 \`POST /companies\`、Site Builder 的 intake/builds）。别把这条推广到所有 POST。
+- **只有 OpenAPI 里显式声明了 \`idempotency-key\` 请求头的端点才支持幂等**（如 \`POST /companies\`）。别把这条推广到所有 POST。
 - 可编辑对象带 \`version\`；PATCH 可传 \`expectedVersion\`，不一致返回 409 \`VERSION_CONFLICT\`，重读后再提交。
 
 ## 异步
@@ -68,7 +68,6 @@ ssh xin@100.68.31.20 /global/local-config/bin/api-token
 | --- | --- | --- |
 | 理解官网 | \`POST /companies\` | \`GET /companies/{id}/completeness\` |
 | 执行发现 | \`POST /query-plans/{id}/execute\` | \`GET /discovery-runs/{id}\` |
-| 建站 | \`POST /site-builder/sites/{id}/builds\` | \`GET /site-builder/builds/{id}\` |
 
 ## 主链路（获客闭环）
 
@@ -102,7 +101,6 @@ ssh xin@100.68.31.20 /global/local-config/bin/api-token
 | Reports | 周报与反馈 |
 | Events | 事件投递账本与确认回执 |
 | Compliance | 数据主体删除请求（Art.17） |
-| SiteBuilder | 独立站：intake、资料、素材、构建、预览 |
 | ExecutionBudget | 平台内部执行预算包络（服务间调用） |
 | PlatformAuthority | 平台权威通道：技术报价、目标查询、撤销（服务间调用） |
 | System | 健康探针与身份（\`/whoami\`） |

@@ -32,20 +32,6 @@ updates:
         patterns:
           - "@temporalio/*"
         update-types: [minor, patch]
-      site-renderer:
-        applies-to: version-updates
-        patterns:
-          - "astro"
-          - "@astrojs/*"
-          - "@fontsource/*"
-          - "@fontsource-variable/*"
-          - "playwright"
-          - "axe-core"
-          - "chrome-launcher"
-          - "lighthouse"
-          - "sharp"
-          - "vite"
-        update-types: [minor, patch]
       observability-runtime:
         applies-to: version-updates
         patterns:

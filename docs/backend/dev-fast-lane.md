@@ -22,7 +22,7 @@
 - 不写 `runtime_process_lease`，管理态 worker 与 API readiness 看不到它；
 - 不拿 owner 数据库连接（不需要 `DATABASE_URL`），不跑 data_provider、jurisdiction_policy、sanctions 三个平台 seed，不能改写跨租户的平台表；
 - 不拿机器令牌，不连原生 Temporal；
-- 不需要 browser、image pipeline、renderer 与建站、擦除相关的活动；
+- 无需注册工作区擦除活动；
 - 迁移版本取自源码树最新的迁移目录名，schema 摘要取自源码的 `packages/db/prisma/schema.prisma`；
 - 网关、ToolBroker、分类器、制裁筛查与三组活动的构造与 `worker.ts` 逐字相同，由 `worker-dev-fast-lane.source.spec.ts` 守住。
 
@@ -66,7 +66,6 @@
 
 1. 环境文件（0600，不进仓库）：取管理态 customer worker 的同一套配置（`backend-runtime.env`、`backend-worker-runtime.env` 与 compose 锚点里的路径变量，容器内路径换成宿主路径），然后：
    - **删掉** `DATABASE_URL`、`RUNTIME_WORKER_LEASE_DATABASE_URL`、`MACHINE_BOOTSTRAP_*`、`TEMPORAL_MACHINE_*`、`TEMPORAL_ADDRESS`、`TEMPORAL_TLS_*`、`GENERIC_OPERATION_ARTIFACT_CLEANUP_S3_*`、`RUNTIME_IMAGE_REFERENCE`；
-   - **加上**第 2 节的三个变量；`SITE_BUILD_SETTLEMENT_DERIVATION_KEYRING_FILE` 指向宿主上的常规文件（0600，不经符号链接）。
 2. 用 `DOTENV_CONFIG_PATH` 指向这份文件后启动 `node apps/api/dist/temporal/worker.js`（`worker.ts` 开头的 `dotenv/config` 就不会去读 worktree 的 `apps/api/.env`），记录 PID。一次只起一个车道 worker。
    - **不要让 shell 读这份文件**：`set -a; . 文件`、`source`、`export $(cat …)` 都不行。它沿用管理态 env 文件的写法，里面有不加引号的 JSON（例如 `AUTH_ROLE_SCOPE_MAP_JSON`）和含 `>` 的值。bash 会吃掉 JSON 里的双引号；遇到 `>` 会把它当成重定向，取值被截断，当前目录还会多出一个空文件。dotenv 不覆盖已导出的变量，进程就拿到了坏值，准入里的 auth 等项随之失败（例如 `AUTH_ROLE_SCOPE_POLICY_INVALID`）。结果是进程停在下表 `not ready: build:DEV_FAST_LANE_UNATTESTED,…` 那一行，看不到 `dev fast lane worker up`。
    - 只在进程启动时才读的 Node 变量（例如 `NODE_EXTRA_CA_CERTS`），dotenv 设了也不生效。确实需要时，在启动命令前单独写这一项。

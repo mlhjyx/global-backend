@@ -18,7 +18,6 @@ export function scrubPii(text: string): string {
  * Security invariant: country prefixes are strictly uppercase (never matching
  * lowercase prepositions like "at"/"de"/"it") and every candidate must pass
  * country-specific VAT format + checksum rules so phone numbers never slip through.
- * Site Builder evidence keeps using `scrubPii` unchanged.
  */
 const TAX_PREFIX_BEFORE_RE =
   /(?<![A-Za-z0-9])(ATU|CHE|BE|BG|CH|CY|CZ|DE|DK|EE|EL|ES|FI|FR|GR|HR|HU|IE|IT|LT|LU|LV|MT|NL|PL|PT|RO|SE|SI|SK|XI)[\s.-]?$/u;

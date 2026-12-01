@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { settlementReadbackConfigured } from "../runtime/settlement-readback-config";
 import { resolve } from "node:path";
 import { NativeConnection, Worker } from "@temporalio/worker";
 import { DETERMINISTIC_LEDGER_FAILURE_INTERCEPTORS } from "./deterministic-ledger-failure.interceptor";
@@ -23,15 +22,6 @@ import { PrismaAgentDecisionTraceStore } from "../agents/agent-decision-trace.st
 import { createDiscoveryActivities } from "./discovery.activities";
 import { prismaDiscoveryRunLeaseReader } from "./discovery-run-lease";
 import { createQualifyActivities } from "./qualify.activities";
-import {
-  costReconciliationCatalogCoversRoutes,
-  createSiteBuildCostReconciliationCatalogFromEnv,
-  createSiteBuildSettlementReadbackRuntimeFromEnv,
-} from "../site-builder/site-build-cost-reconciliation-resolver";
-import {
-  resolveTaskRoute,
-  SITE_BUILDER_GENERATIVE_TASK_IDS,
-} from "../site-builder/agents/task-routes";
 import { SanctionsScreeningService } from "../sanctions/sanctions-screening.service";
 import { DiscoveryProviderRegistry } from "../discovery/provider.registry";
 import {
@@ -39,8 +29,6 @@ import {
   sourcePolicyReaderFrom,
 } from "../tools/tool-broker.factory";
 import { TaxonomyResolver } from "../discovery/taxonomy-resolver";
-import { SiteBuildCostLedger } from "../site-builder/site-build-cost-ledger";
-import { createSiteBuildProviderWireDatabaseFromEnv } from "../site-builder/site-build-provider-wire.database";
 import { startLangfuseRuntimeTelemetry } from "../model-runtime";
 import { assertMigrationRevision } from "../runtime/runtime-process-lease";
 import { createWorkspaceBudgetStore } from "../execution-budget/legacy-execution-budget-mode";
@@ -48,7 +36,6 @@ import {
   checkGenericArtifactStorageReadiness,
   checkModelGatewayReadiness,
   checkRedisReadiness,
-  checkSiteBuildSettlementReadbackReadiness,
 } from "../runtime/managed-dependency-readiness";
 import {
   createIdempotentWorkerShutdown,
@@ -94,7 +81,7 @@ function holdNotReady(code: string): Promise<never> {
  *   never see it;
  * - holds no owner database connection and runs no platform seeds;
  * - registers only the activities of the three routed workflows, so no
- *   site-builder, browser, renderer or erasure dependency is needed;
+ *   workspace erasure dependency is needed;
  * - takes migration revision and schema digest from its source tree, and
  *   requires the schema digest to equal the managed image's.
  * The shared acquisition activities retain the managed wiring. The watchdog
@@ -116,24 +103,7 @@ export async function runDevFastLaneWorker(
   const prisma = new PrismaService();
   // PR-B：与主 worker 相同的 llm_extraction_cache 端口注入。
   configureLlmResultCache(createPrismaLlmResultCache(prisma));
-  const configuredProviderWireDatabase = (() => {
-    try {
-      return createSiteBuildProviderWireDatabaseFromEnv(
-        process.env,
-        undefined,
-        source.migrationRevision,
-      );
-    } catch {
-      return undefined;
-    }
-  })();
-  if (!configuredProviderWireDatabase) {
-    await runtimeTelemetry.shutdown();
-    return holdNotReady("SITE_BUILD_PROVIDER_WIRE_DATABASE_UNAVAILABLE");
-  }
-  const providerWireDatabase = configuredProviderWireDatabase;
   const holdLaneNotReady = async (code: string): Promise<never> => {
-    await providerWireDatabase.disconnect().catch(() => undefined);
     await prisma.$disconnect().catch(() => undefined);
     await runtimeTelemetry.shutdown();
     return holdNotReady(code);
@@ -143,7 +113,6 @@ export async function runDevFastLaneWorker(
     taskQueue: lane.taskQueue,
     onEarlyCleanup: async () => {
       await runtimeTelemetry.shutdown().catch(() => undefined);
-      await providerWireDatabase.disconnect().catch(() => undefined);
       await prisma.$disconnect().catch(() => undefined);
     },
     onEarlyExit: (signal) => {
@@ -174,10 +143,6 @@ export async function runDevFastLaneWorker(
     onBlocked: dependencyBlocked,
   });
   await waitForWorkerDependencyAdmission({
-    check: () => providerWireDatabase.checkReadiness(),
-    onBlocked: dependencyBlocked,
-  });
-  await waitForWorkerDependencyAdmission({
     check: () => checkGenericArtifactStorageReadiness(process.env),
     onBlocked: dependencyBlocked,
   });
@@ -189,13 +154,6 @@ export async function runDevFastLaneWorker(
     check: () => checkModelGatewayReadiness(process.env),
     onBlocked: dependencyBlocked,
   });
-  await waitForWorkerDependencyAdmission({
-    check: () => checkSiteBuildSettlementReadbackReadiness(process.env),
-    onBlocked: dependencyBlocked,
-  });
-  const costLedger = new SiteBuildCostLedger(prisma, {
-    providerWireDatabase,
-  });
   const budgetStore = createWorkspaceBudgetStore(prisma);
 
   const registry = new ModelProviderRegistry();
@@ -206,7 +164,6 @@ export async function runDevFastLaneWorker(
     new AiTraceSink(prisma),
     budgetStore,
   );
-  gateway.paidLedger = costLedger;
   // S0 技能运行时：与 managed worker 同款 DB 解析器（目录由 managed worker/relay 启动期 seed）。
   const skillResolver = createDbSkillResolver(
     new PrismaSkillRegistryStore(prisma),
@@ -214,54 +171,9 @@ export async function runDevFastLaneWorker(
   // M2 步 9b：agent 解析器与决策轨迹（同 managed worker；目录由 managed worker/relay seed）。
   const agentResolver = createDbAgentResolver(new PrismaAgentRegistryStore(prisma));
   const agentTraces = new PrismaAgentDecisionTraceStore(prisma);
-  let costReconciliationCatalog:
-    | ReturnType<typeof createSiteBuildCostReconciliationCatalogFromEnv>
-    | undefined;
-  let settlementReadbackRuntime:
-    | ReturnType<typeof createSiteBuildSettlementReadbackRuntimeFromEnv>
-    | undefined;
-  if (settlementReadbackConfigured(process.env)) {
-    costReconciliationCatalog =
-      createSiteBuildCostReconciliationCatalogFromEnv();
-    const activeSettlementRoutes = (() => {
-      try {
-        return SITE_BUILDER_GENERATIVE_TASK_IDS.flatMap((taskId) => {
-          const route = resolveTaskRoute(taskId, process.env);
-          return [route.primary, ...route.fallbacks].map((alias) =>
-            Object.freeze({ taskId, alias, maxOutputTokens: route.maxTokens }),
-          );
-        });
-      } catch {
-        return undefined;
-      }
-    })();
-    if (
-      !activeSettlementRoutes ||
-      !costReconciliationCatalogCoversRoutes(
-        costReconciliationCatalog,
-        activeSettlementRoutes,
-      )
-    ) {
-      await holdLaneNotReady(
-        "SITE_BUILD_COST_RECONCILIATION_CATALOG_UNAVAILABLE",
-      );
-    }
-    settlementReadbackRuntime =
-      createSiteBuildSettlementReadbackRuntimeFromEnv(costLedger);
-    if (!settlementReadbackRuntime) {
-      return await holdLaneNotReady(
-        "SITE_BUILD_MODEL_SETTLEMENT_READBACK_UNAVAILABLE",
-      );
-    }
-  }
-  gateway.costReconciliationCatalog = costReconciliationCatalog;
-  gateway.settlementDerivationKeyring = settlementReadbackRuntime?.keyring;
-  gateway.settlementReadbackResolver = settlementReadbackRuntime?.resolver;
-
   const sourcePolicyReader = sourcePolicyReaderFrom(prisma);
   const broker = buildToolBroker({
     sourcePolicyReader,
-    paidLedger: costLedger,
     budgetStore,
     prisma,
   });
@@ -349,11 +261,9 @@ export async function runDevFastLaneWorker(
         } as const;
       }
       const checks = await Promise.all([
-        providerWireDatabase.checkReadiness(),
         checkGenericArtifactStorageReadiness(process.env),
         checkRedisReadiness(process.env),
         checkModelGatewayReadiness(process.env),
-        checkSiteBuildSettlementReadbackReadiness(process.env),
       ]);
       return selectWorkerDependencyAdmission({
         hardChecks: checks,
@@ -385,7 +295,6 @@ export async function runDevFastLaneWorker(
     dependencyHeartbeat.stop();
     await runtimeTelemetry.shutdown();
     await connection.close().catch(() => undefined);
-    await providerWireDatabase.disconnect().catch(() => undefined);
     await prisma.$disconnect().catch(() => undefined);
   }
 }

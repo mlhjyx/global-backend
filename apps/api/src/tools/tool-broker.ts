@@ -1,4 +1,5 @@
-import { assertToolCostContextCompatible, estimatedToolMicrousd, observedToolMicrousd, noNewMicroToolReplayCost } from "./tool-cost-microusd";
+import { paidOperationKey } from "../common/paid-cost-ledger-contract";
+import { estimatedToolMicrousd, observedToolMicrousd, noNewMicroToolReplayCost } from "./tool-cost-microusd";
 import { registerContactEmailVerificationProjections } from "../durable-results/contact-email-verification-projections";
 import { assertCandidateToolExecutionAllowed } from "../runtime/development-candidate";
 import { assertPlatformEgressPaidContext, assertPlatformEgressReservation, createPlatformEgressOperation } from "../platform-authority/platform-egress-operation";
@@ -44,15 +45,6 @@ import { registerCatalogResultProjections } from "../durable-results/catalog-res
 import { registerSourceResultProjections } from "../durable-results/source-result-projections";
 import { toolExecutionReceiptFacts } from "../durable-results/execution-receipt-facts";
 import { getTask } from "../ai-tasks/task-registry";
-import {
-  legacyToolCostMeasurement,
-  paidOperationKey,
-  PaidCallDeniedError,
-  PaidOperationUnknownError,
-  type PaidCostMeasurement,
-  type PaidOperationReservation,
-} from "../common/paid-cost-ledger-contract";
-import type { SiteBuildCostLedger } from "../site-builder/site-build-cost-ledger";
 import { assertPlatformEgressFenceAvailable } from "../platform-authority/platform-egress-fence";
 import { currentDiscoveryV3OperationScope } from "../durable-results/discovery-v3-operation-scope";
 import { assertNoCallerDiscoveryV3WireFence, invokeDiscoveryV3Tool } from "./discovery-v3-tool-admission";
@@ -148,8 +140,6 @@ export interface BrokerDeps {
   traceRecorder?: (t: ToolTrace) => void;
   /** now() 注入，便于测试。 */
   now?: () => number;
-  /** R4-B durable ledger. Any paidCost context fails closed when this is absent. */
-  paidLedger?: SiteBuildCostLedger;
   /** G3 subject-bound artifact execution. Absent → subject-bound calls stay held. */
   artifactExecution?: ArtifactExecutionPort;
   discoveryV3ArtifactExecution?: DiscoveryV3ArtifactExecutionPort;
@@ -328,7 +318,6 @@ export class ToolBroker implements ExecutionBroker {
     const started = now();
     const tool = this.registry.get(toolId) as Tool<I, O> | undefined;
     if (!tool) throw new ToolPolicyDenied(toolId, "not registered");
-    assertToolCostContextCompatible(tool.cost, ctx);
     assertCandidateToolExecutionAllowed(tool);
     if (
       tool.durableResultStrategy.kind === "typed_projection" &&
@@ -377,73 +366,11 @@ export class ToolBroker implements ExecutionBroker {
       });
     }
 
-    // 3) 预算 reserve（reserve-then-settle）。R4-B paidCost uses the Site Builder
-    // ledger; every other product caller uses the injected durable BudgetStore.
     const runId = ctx.runId ?? ctx.workspaceId;
     const bypassWorkspaceBudget = isWorkspaceToolBudgetBypass(ctx, this.deps.legacyBudgetMode);
     let reservation: BudgetReservation | undefined;
     let budgetOperationKey: string | undefined;
-    let paidScope: PaidOperationReservation | undefined;
-    if (ctx.paidCost) {
-      if (!this.deps.paidLedger || !ctx.runId || !ctx.siteId) {
-        this.trace(
-          ctx,
-          tool,
-          "DENIED",
-          "persistent paid ledger unavailable",
-          0,
-          now() - started,
-        );
-        throw new PaidCallDeniedError("PERSISTENT_LEDGER_UNAVAILABLE");
-      }
-      paidScope = {
-        workspaceId: ctx.workspaceId,
-        siteId: ctx.siteId,
-        buildRunId: ctx.runId,
-        taskAttemptId: ctx.paidCost.taskAttemptId,
-        fenceToken: ctx.paidCost.fenceToken,
-        operationKey: paidOperationKey([
-          ctx.runId,
-          ctx.paidCost.scopeKey,
-          "tool",
-          tool.id,
-          tool.version,
-          tool.idempotencyKey(input),
-        ]),
-        kind: "tool",
-        taskId: ctx.taskContractId ?? "internal",
-        subject: `${tool.id}@${tool.version}`,
-        reservationMicrousd: tool.cost.estimatedCents * 10_000,
-        meta: {
-          toolId: tool.id,
-          toolVersion: tool.version,
-          idempotencyKey: tool.idempotencyKey(input),
-        },
-      };
-      const paidDecision =
-        await this.deps.paidLedger.reserveOperation(paidScope);
-      if (paidDecision.kind === "replay") {
-        if (
-          paidDecision.status === "SUCCEEDED" &&
-          paidDecision.result &&
-          Object.prototype.hasOwnProperty.call(paidDecision.result, "data")
-        ) {
-          const replay = tool.durableReplayResult?.(
-            paidDecision.result as unknown as ToolResult<O>,
-          );
-          if (replay) {
-            return replay;
-          }
-          throw new PaidOperationUnknownError(
-            paidScope.operationKey,
-            "REPLAY_PAYLOAD_UNAVAILABLE",
-          );
-        }
-        throw new Error(
-          `paid tool operation replayed ${paidDecision.status}: ${paidDecision.errorCode ?? "recorded_failure"}`,
-        );
-      }
-    } else if (bypassWorkspaceBudget) {
+    if (bypassWorkspaceBudget) {
       enforceBypassToolCallLimit({
         counts: this.bypassCallCounts, workspaceId: ctx.workspaceId, accountKey: runId,
         maxCalls: this.deps.maxBypassToolCallsPerAccount,
@@ -510,9 +437,6 @@ export class ToolBroker implements ExecutionBroker {
     // PERSONAL_DATA contract requires a real company/contact subject before
     // object persistence. Decide per call (G3): only an admitted subject may
     // proceed; otherwise release (execute() has not started) and fail closed.
-    // Site Builder's separately governed paid ledger remains outside this
-    // generic authority/artifact cutover.
-    //
     // Declared platform scopes (closed set in transient-result-scope.ts) are the
     // one reviewed exception: a tool that lists the scope may execute with a
     // transient result — the physical answer is used and discarded, no
@@ -521,24 +445,11 @@ export class ToolBroker implements ExecutionBroker {
     if (ctx.transientResultScope !== undefined) {
       const scope = ctx.transientResultScope;
       const allowed =
-        !ctx.paidCost &&
         isTransientResultScope(scope) &&
         ctx.workspaceId === "platform" &&
         (tool.transientResultScopes ?? []).includes(scope);
       if (!allowed) {
-        // The paid ledger (or the generic budget store) reserved before this
-        // check: close that reservation exactly like the other post-reserve
-        // denial paths so nothing is left unresolved before the wire.
-        if (paidScope) {
-          await this.settlePersistentOperation({
-            scope: paidScope,
-            status: "RELEASED",
-            measurement: this.notIncurredMeasurement(),
-            errorCode: "TRANSIENT_RESULT_SCOPE_DENIED",
-          });
-        } else if (reservation && !reservation.replay) {
-          await this.budget.release(reservation);
-        }
+        if (reservation && !reservation.replay) await this.budget.release(reservation);
         this.trace(ctx, tool, "DENIED", "TRANSIENT_RESULT_SCOPE_DENIED", 0, now() - started);
         throw new ToolPolicyDenied(toolId, "TRANSIENT_RESULT_SCOPE_DENIED");
       }
@@ -550,7 +461,7 @@ export class ToolBroker implements ExecutionBroker {
       }
     }
     let artifactSubject: ArtifactSubjectRef | undefined;
-    if (!ctx.paidCost && (reservation || bypassWorkspaceBudget) && subjectBoundArtifactSchema(tool) && !transientScope) {
+    if ((reservation || bypassWorkspaceBudget) && subjectBoundArtifactSchema(tool) && !transientScope) {
       const precheck = this.artifactPrecheck(tool, ctx);
       if ("reason" in precheck) {
         if (reservation && !reservation.replay) await this.budget.release(reservation);
@@ -585,7 +496,7 @@ export class ToolBroker implements ExecutionBroker {
           now(),
         );
       } catch (error) {
-        await this.releasePreWireBudget(paidScope, reservation);
+        if (reservation) await this.budget.release(reservation);
         throw error;
       }
     }
@@ -593,7 +504,7 @@ export class ToolBroker implements ExecutionBroker {
     try {
       release = await this.limiter.acquire(toolId, now(), ctx.workspaceId);
     } catch (error) {
-      await this.releasePreWireBudget(paidScope, reservation);
+      if (reservation) await this.budget.release(reservation);
       throw error;
     }
 
@@ -616,14 +527,7 @@ export class ToolBroker implements ExecutionBroker {
           authorized = false;
         }
         if (!authorized) {
-          if (paidScope) {
-            await this.settlePersistentOperation({
-              scope: paidScope,
-              status: "RELEASED",
-              measurement: this.notIncurredMeasurement(),
-              errorCode: "SUPPRESSION_ACTION_GATE",
-            });
-          } else if (reservation) {
+          if (reservation) {
             await this.budget.release(reservation);
           }
           this.trace(
@@ -639,7 +543,7 @@ export class ToolBroker implements ExecutionBroker {
       }
       await assertTenantHardToolCostAllowed({
         workspaceId: ctx.workspaceId, toolId: tool.id, estimatedMicrousd: estimatedToolMicrousd(tool.cost),
-        onDenied: async (reason) => { await this.releasePreWireBudget(paidScope, reservation); this.trace(ctx, tool, "DENIED", reason, 0, now() - started); },
+        onDenied: async (reason) => { if (reservation) await this.budget.release(reservation); this.trace(ctx, tool, "DENIED", reason, 0, now() - started); },
       });
       let result: ToolResult<O>;
       let platformWireStarted = false;
@@ -648,7 +552,7 @@ export class ToolBroker implements ExecutionBroker {
       // beforePhysicalWire immediately before each of its workspace wires.
       let workspaceWireRequested = false;
       try {
-        const operationKey = paidScope?.operationKey ?? paidOperationKey([
+        const operationKey = paidOperationKey([
           ctx.runId ?? ctx.workspaceId,
           "platform-egress",
           tool.id,
@@ -688,14 +592,7 @@ export class ToolBroker implements ExecutionBroker {
         // A later page can be suppressed after an earlier request already ran.
         // That partial execution is unresolved, never a zero-call release.
         if (err instanceof ExternalToolActionDeniedError && !platformWireStarted && !platformWireFailed) {
-          if (paidScope) {
-            await this.settlePersistentOperation({
-              scope: paidScope,
-              status: "RELEASED",
-              measurement: this.notIncurredMeasurement(),
-              errorCode: "SUPPRESSION_ACTION_GATE",
-            });
-          } else if (reservation) {
+          if (reservation) {
             await this.budget.release(reservation);
           }
           this.trace(
@@ -717,7 +614,7 @@ export class ToolBroker implements ExecutionBroker {
           ? !platformWireStarted && !platformWireFailed
           : tool.physicalWireObservation === "before_each_wire" &&
             !workspaceWireRequested;
-        if (!paidScope && reservation && !reservation.replay && noPhysicalWireStarted) {
+        if (reservation && !reservation.replay && noPhysicalWireStarted) {
           await this.budget.release(reservation);
           this.trace(
             ctx,
@@ -728,17 +625,6 @@ export class ToolBroker implements ExecutionBroker {
             now() - started,
           );
           throw err;
-        }
-        if (paidScope) {
-          await this.settlePersistentOperation({
-            scope: paidScope,
-            status: "UNKNOWN",
-            // Once execute() starts, an upstream may have consumed quota even if
-            // no response arrived. Charge the reservation but keep cost unknown.
-            measurement: this.unknownMeasurement(paidScope.reservationMicrousd),
-            errorCode: "TOOL_CALL_UNKNOWN",
-            disablePaidCallsReason: "TOOL_CALL_UNKNOWN",
-          });
         }
         // For the generic BudgetStore, once execute() starts an upstream request
         // may have happened even when no result arrived. The reservation therefore
@@ -756,28 +642,7 @@ export class ToolBroker implements ExecutionBroker {
 
       // A settlement failure is intentionally outside the execute() catch: the
       // external call has succeeded and must not be relabelled or repeated.
-      if (paidScope) {
-        const durableReplay = tool.durableReplayResult?.(result) ?? null;
-        await this.settlePersistentOperation({
-          scope: paidScope,
-          status: "SUCCEEDED",
-          measurement: legacyToolCostMeasurement(
-            result.costCents,
-            paidScope.reservationMicrousd,
-          ),
-          ...(durableReplay
-            ? {
-                result: durableReplay as unknown as Record<string, unknown>,
-              }
-            : {}),
-          meta: {
-            toolId: tool.id,
-            toolVersion: tool.version,
-            degraded: result.degraded ?? false,
-            replayPayload: durableReplay ? "scrubbed" : "omitted",
-          },
-        });
-      } else if (reservation && artifactSubject) {
+      if (reservation && artifactSubject) {
         try {
           result = await this.deps.artifactExecution!.persist({
             reservation,
@@ -971,22 +836,6 @@ export class ToolBroker implements ExecutionBroker {
     }
   }
 
-  private async releasePreWireBudget(
-    paidScope: PaidOperationReservation | undefined,
-    reservation: BudgetReservation | undefined,
-  ): Promise<void> {
-    if (paidScope) {
-      await this.settlePersistentOperation({
-        scope: paidScope,
-        status: "RELEASED",
-        measurement: this.notIncurredMeasurement(),
-        errorCode: "NOT_EXECUTED",
-      });
-    } else if (reservation) {
-      await this.budget.release(reservation);
-    }
-  }
-
   private async releaseLimiterSafely(
     release: (() => void | Promise<void>) | undefined,
   ): Promise<void> {
@@ -1114,37 +963,6 @@ export class ToolBroker implements ExecutionBroker {
       schema: tool.durableResultStrategy.schema,
       data: result,
     });
-  }
-
-  private notIncurredMeasurement(): PaidCostMeasurement {
-    return {
-      basis: "not_incurred", budgetChargeMicrousd: 0, reportedCostMicrousd: null,
-      calculatedCostMicrousd: null, estimatedCostMicrousd: null, inputTokens: null,
-      outputTokens: null, callCount: 1, meta: { reason: "execution_not_started" },
-    };
-  }
-
-  private async settlePersistentOperation(
-    input: Parameters<SiteBuildCostLedger["settleOperation"]>[0],
-  ): Promise<void> {
-    let decision: string;
-    try {
-      decision = await this.deps.paidLedger!.settleOperation(input);
-    } catch (error) {
-      if (error instanceof PaidOperationUnknownError) throw error;
-      throw new PaidOperationUnknownError(input.scope.operationKey, "SETTLEMENT_ACK_UNKNOWN");
-    }
-    if (decision !== "SETTLED") {
-      throw new PaidOperationUnknownError(input.scope.operationKey, `SETTLEMENT_${decision}`);
-    }
-  }
-
-  private unknownMeasurement(reservationMicrousd: number): PaidCostMeasurement {
-    return {
-      basis: "unknown", budgetChargeMicrousd: reservationMicrousd, reportedCostMicrousd: null,
-      calculatedCostMicrousd: null, estimatedCostMicrousd: null, inputTokens: null,
-      outputTokens: null, callCount: 1, meta: { reason: "tool_failed_after_execution_started" },
-    };
   }
 
   private trace(

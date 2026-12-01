@@ -31,7 +31,6 @@ export interface RuntimeReadinessReport {
     workspace_budget_authority: ComponentStatus;
     platform_budget_authority: ComponentStatus;
     platform_automation: PlatformAutomationHealthProjection;
-    site_builder_model_settlement_readback: ComponentStatus;
     platform_technical_quote_authentication: ComponentStatus;
     // Additive capability for older readback consumers; absence is unproven,
     // never permission to recover a target or an aggregate readiness override.
@@ -49,13 +48,9 @@ export interface RuntimeReadinessReport {
     platform_worker: ComponentStatus;
     outbox_relay: ComponentStatus;
     api_runtime: ComponentStatus;
-    storage: ComponentStatus;
     generic_artifact_storage: ComponentStatus;
     redis: ComponentStatus;
     model_gateway: ComponentStatus;
-    renderer: ComponentStatus;
-    browser: ComponentStatus;
-    budget_grant_verification: ComponentStatus;
     auth_jwks: ComponentStatus;
     admission: ComponentStatus;
   };
@@ -88,7 +83,6 @@ function initialReadinessSnapshot(): RuntimeReadinessReport {
       platform_budget_authority: unavailableComponent(),
       platform_automation:
         projectPlatformAutomationReadinessForHealth(undefined),
-      site_builder_model_settlement_readback: unavailableComponent(),
       platform_technical_quote_authentication: unavailableComponent(),
       platform_target_lookup: unavailableComponent(),
     }),
@@ -100,13 +94,9 @@ function initialReadinessSnapshot(): RuntimeReadinessReport {
       platform_worker: unavailableComponent(),
       outbox_relay: unavailableComponent(),
       api_runtime: unavailableComponent(),
-      storage: unavailableComponent(),
       generic_artifact_storage: unavailableComponent(),
       redis: unavailableComponent(),
       model_gateway: unavailableComponent(),
-      renderer: unavailableComponent(),
-      browser: unavailableComponent(),
-      budget_grant_verification: unavailableComponent(),
       auth_jwks: unavailableComponent(),
       admission: unavailableComponent(),
     }),
@@ -176,31 +166,16 @@ export class RuntimeReadinessService
     return report;
   }
 
-  async checkSiteBuilderPaidCapability(): Promise<RuntimeReadinessReport> {
-    const hard = await this.refreshHardComponents();
-    const settlementReadback = await this.contributors.check(
-      "site_builder_model_settlement_readback",
-    );
-    const report = this.report(hard, {
-      ...this.snapshot.capabilities,
-      site_builder_model_settlement_readback: settlementReadback,
-    });
-    this.snapshot = report;
-    return report;
-  }
-
   private async calculate(): Promise<RuntimeReadinessReport> {
     const hard = await this.refreshHardComponents();
     const [
       executionBudgetJwks,
       platformBudgetAuthoritySnapshot,
-      settlementReadback,
       platformTechnicalQuoteAuthentication,
       platformTargetLookup,
     ] = await Promise.all([
       this.contributors.check("execution_budget_jwks"),
       this.checkPlatformAutomationSnapshot(),
-      this.contributors.check("site_builder_model_settlement_readback"),
       this.contributors.check("platform_technical_quote_authentication"),
       this.contributors.check("platform_target_lookup"),
     ]);
@@ -226,7 +201,6 @@ export class RuntimeReadinessService
       workspace_budget_authority: workspaceBudgetAuthority,
       platform_budget_authority: platformBudgetAuthoritySnapshot.component,
       platform_automation: platformBudgetAuthoritySnapshot.platformAutomation,
-      site_builder_model_settlement_readback: settlementReadback,
       platform_technical_quote_authentication:
         platformTechnicalQuoteAuthentication,
       platform_target_lookup: platformTargetLookup,
@@ -270,13 +244,9 @@ export class RuntimeReadinessService
       platformWorker,
       outboxRelay,
       apiRuntime,
-      storage,
       genericArtifactStorage,
       redis,
       modelGateway,
-      renderer,
-      browser,
-      budgetGrantVerification,
       authJwks,
     ] = await Promise.all([
       this.checkDatabaseAndMigration(),
@@ -285,13 +255,9 @@ export class RuntimeReadinessService
       this.checkLease(() => this.leases.inspectRole("PLATFORM_WORKER")),
       this.checkLease(() => this.leases.inspectRole("OUTBOX_RELAY")),
       this.contributors.check("api_runtime_lease"),
-      this.contributors.check("storage"),
       this.contributors.check("generic_artifact_storage"),
       this.contributors.check("redis"),
       this.contributors.check("model_gateway"),
-      this.contributors.check("renderer"),
-      this.contributors.check("browser"),
-      this.contributors.check("budget_grant_verification"),
       this.contributors.check("auth_jwks"),
     ]);
     const admissionStatus: ComponentStatus =
@@ -306,13 +272,9 @@ export class RuntimeReadinessService
       platform_worker: platformWorker,
       outbox_relay: outboxRelay,
       api_runtime: apiRuntime,
-      storage,
       generic_artifact_storage: genericArtifactStorage,
       redis,
       model_gateway: modelGateway,
-      renderer,
-      browser,
-      budget_grant_verification: budgetGrantVerification,
       auth_jwks: authJwks,
       admission: admissionStatus,
     } satisfies RuntimeReadinessReport["components"];

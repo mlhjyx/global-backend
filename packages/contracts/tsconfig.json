@@ -6,6 +6,6 @@
     "declaration": true,
     "types": ["node"]
   },
-  "include": ["src/index.ts", "src/site-builder"],
+  "include": ["src/index.ts"],
   "exclude": ["node_modules", "dist"]
 }

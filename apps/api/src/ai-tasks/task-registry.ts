@@ -12,7 +12,6 @@ import {
 } from './judge-model-routing';
 import type { RuntimeMode } from '../runtime/runtime-environment';
 import { REPLY_INTENTS } from './reply-intents';
-import { resolveTaskRoute } from '../site-builder/agents/task-routes';
 import {
   MAX_CONTACTS_PER_DISCOVERY_ADAPTER,
   MAX_QUERY_PLANNER_QUERIES,
@@ -845,31 +844,6 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     acceptsModelSubstitute: true,
     risk: 'medium',
     humanGate: true, // 计划只能作为草稿 revision；人工批准后才签发执行授权（影子期仍不执行）。
-  },
-
-  'site_builder.brand_profile': {
-    id: 'site_builder.brand_profile',
-    // 品牌 web 研究的两条出网通道（Broker allowedTools 白名单据此裁决，09 §2.4 / C1-C3）。
-    allowedTools: ['searxng.search', 'crawl4ai.fetch'],
-    // Site Builder 的 route/budget/timeout 唯一真值在 task-routes；getter 避免本通用
-    // ToolBroker 合同复制第二份会随 MODEL promotion/rollback 漂移的快照。
-    get maxCostCents() {
-      return resolveTaskRoute('site_builder.brand_profile').maxCostCents;
-    },
-    get maxOutputTokens() {
-      return resolveTaskRoute('site_builder.brand_profile').maxTokens;
-    },
-    get timeoutMs() {
-      return resolveTaskRoute('site_builder.brand_profile').timeoutMs;
-    },
-    description:
-      '独立站建设：从 KB digest + 站主档案 + 联网研究综合品牌档案（价值主张/语气/词表/差异化/竞品定位/factSheet+evidence/gaps）。逐项证据分级溯源，认证类断言网络单源不上站；workspace gaps 可保留待核实姓名/身份与联系方式，限 AuthGuard+RLS 内部使用。Claim/FactSheet/SiteSpec 不得使用这些内部个人资料自动公开，必须另行具备证据与发布授权。输出与提示词详见 site-builder/agents/brand-profile.ts（模型路由由 site-builder/agents/task-routes.ts 配置驱动）。',
-    outputSchema: { type: 'object' }, // 真 schema 在任务模块内随调用传入（网关按请求 schema 校验）
-    get model() {
-      return resolveTaskRoute('site_builder.brand_profile').primary;
-    },
-    risk: 'medium', // 内部品牌资产，上站文案另有 copy 侧 factSheet 闸
-    humanGate: false,
   },
 
   // S1-4：首批导入的 A 档技能（D-MA-5）的引擎任务契约。技能包是去营销化衍生版

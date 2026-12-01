@@ -11,7 +11,7 @@ import {
 import { resolve } from 'node:path';
 import type { RuntimeMode } from './runtime-environment';
 
-export const BUILD_ATTESTATION_SCHEMA = 'global-runtime-build-attestation/v1' as const;
+export const BUILD_ATTESTATION_SCHEMA = 'global-runtime-build-attestation/v2' as const;
 const MAX_ATTESTATION_BYTES = 16 * 1024;
 const MAX_SCHEMA_BYTES = 16 * 1024 * 1024;
 const MAX_PROVENANCE_BYTES = 32 * 1024 * 1024;
@@ -32,7 +32,6 @@ export interface BuildAttestation {
   artifact_manifest_digest: string;
   sbom_digest: string;
   source_tree_digest: string;
-  renderer_digest: string;
   migration_revision: string;
   schema_digest: string;
 }
@@ -69,7 +68,6 @@ export function parseBuildAttestation(value: unknown): BuildAttestation {
     'artifact_manifest_digest',
     'sbom_digest',
     'source_tree_digest',
-    'renderer_digest',
     'migration_revision',
     'schema_digest',
   ];
@@ -85,7 +83,6 @@ export function parseBuildAttestation(value: unknown): BuildAttestation {
   const artifactManifestDigest = requireString(value, 'artifact_manifest_digest');
   const sbomDigest = requireString(value, 'sbom_digest');
   const sourceTreeDigest = requireString(value, 'source_tree_digest');
-  const rendererDigest = requireString(value, 'renderer_digest');
   const migrationRevision = requireString(value, 'migration_revision');
   const schemaDigest = requireString(value, 'schema_digest');
   if (schemaVersion !== BUILD_ATTESTATION_SCHEMA) throw new Error('build attestation schema_version is unsupported');
@@ -94,7 +91,6 @@ export function parseBuildAttestation(value: unknown): BuildAttestation {
   if (!SHA256_PATTERN.test(artifactManifestDigest)) throw new Error('build attestation artifact_manifest_digest must be sha256 lowercase hex');
   if (!SHA256_PATTERN.test(sbomDigest)) throw new Error('build attestation sbom_digest must be sha256 lowercase hex');
   if (!SHA256_PATTERN.test(sourceTreeDigest)) throw new Error('build attestation source_tree_digest must be sha256 lowercase hex');
-  if (!SHA256_PATTERN.test(rendererDigest)) throw new Error('build attestation renderer_digest must be sha256 lowercase hex');
   if (!SHA256_PATTERN.test(schemaDigest)) throw new Error('build attestation schema_digest must be sha256 lowercase hex');
   if (!MIGRATION_REVISION_PATTERN.test(migrationRevision)) throw new Error('build attestation migration_revision is invalid');
   const parsedTimestamp = new Date(builtAt);
@@ -109,7 +105,6 @@ export function parseBuildAttestation(value: unknown): BuildAttestation {
     artifact_manifest_digest: artifactManifestDigest,
     sbom_digest: sbomDigest,
     source_tree_digest: sourceTreeDigest,
-    renderer_digest: rendererDigest,
     migration_revision: migrationRevision,
     schema_digest: schemaDigest,
   });
@@ -436,7 +431,6 @@ interface RuntimeProvenanceDigests {
   artifactManifestDigest: string;
   sbomDigest: string;
   sourceTreeDigest: string;
-  rendererDigest: string;
 }
 
 async function readArtifactFile(
@@ -478,7 +472,7 @@ async function runtimeProvenanceDigests(
     throw new Error('runtime artifact manifest must be valid JSON', { cause: error });
   }
   if (!isRecord(manifest)) throw new Error('runtime artifact manifest must be an object');
-  if (manifest.schema_version !== 'global-runtime-artifact-manifest/v1') {
+  if (manifest.schema_version !== 'global-runtime-artifact-manifest/v2') {
     throw new Error('runtime artifact manifest schema_version is unsupported');
   }
   if (manifest.build_sha !== buildSha || manifest.built_at !== builtAt) {
@@ -494,24 +488,21 @@ async function runtimeProvenanceDigests(
   if (declaredSbomDigest !== sbomDigest) {
     throw new Error('runtime artifact manifest SBOM digest does not match');
   }
-  if (!Array.isArray(manifest.components)) {
+  const components = manifest.components;
+  if (
+    !Array.isArray(components) ||
+    components.length !== 2 ||
+    !['api', 'contracts'].every((name) => components.some(
+      (component: unknown) => isRecord(component) && component.name === name &&
+        typeof component.digest === 'string' && SHA256_PATTERN.test(component.digest),
+    ))
+  ) {
     throw new Error('runtime artifact manifest components are invalid');
-  }
-  const renderer = manifest.components.find(
-    (component) => isRecord(component) && component.name === 'renderer',
-  );
-  if (!isRecord(renderer)) {
-    throw new Error('runtime artifact manifest renderer component is missing');
-  }
-  const rendererDigest = requireString(renderer, 'digest');
-  if (!SHA256_PATTERN.test(rendererDigest)) {
-    throw new Error('runtime artifact manifest renderer digest is invalid');
   }
   return {
     artifactManifestDigest: sha256(manifestBytes),
     sbomDigest,
     sourceTreeDigest,
-    rendererDigest,
   };
 }
 
@@ -542,7 +533,6 @@ export async function generateBuildAttestation(input: {
       artifact_manifest_digest: provenance.artifactManifestDigest,
       sbom_digest: provenance.sbomDigest,
       source_tree_digest: provenance.sourceTreeDigest,
-      renderer_digest: provenance.rendererDigest,
       migration_revision: migrationRevision,
       schema_digest: schemaDigest,
     });

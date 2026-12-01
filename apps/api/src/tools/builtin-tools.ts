@@ -162,13 +162,11 @@ export const searxngSearchTool: Tool<
   sourceClass: "public_intelligence",
   cost: { unit: "request", estimatedCents: 0, external: false },
   rateLimit: { rps: 3, concurrency: 3 },
-  // site_builder：品牌研究（site_builder.brand_profile）复用元搜索。sourcePolicy=none 下用途门被短路，
-  // 声明为语义一致/前瞻（若日后转 advisory 亦不误拒 site_builder 调用）。
   compliance: {
     sourcePolicy: "none",
     respectsRobots: false,
     personalData: false,
-    allowedPurpose: ["discovery", "site_builder"],
+    allowedPurpose: ["discovery"],
     reversible: true,
     authRequired: false,
     risk: "low",
@@ -540,17 +538,15 @@ export function createCrawl4aiFetchTool(
     version: "1.0.0",
     category: "fetch",
     sourceClass: "public_intelligence",
-    // 保留 estimatedCents=1 以兼容跨仓冻结的 Site Builder 报价金标（site-build-budget.v1.json）；
-    // 实际 execute() 结算固定 costCents=0，且获客工作区报价包络对 external:false 工具按 0¢ 计价。
+    // 实际执行结算为零，工作区报价对 external:false 工具按零成本计价。
     cost: { unit: "page", estimatedCents: 1, external: false },
     rateLimit: readCrawl4aiFetchLimits(),
     // advisory：标的=任意公司官网（未登记放行，登记即强制 SUSPENDED/用途门）；robots 在 execute 内强制。
-    // site_builder：品牌研究抓站主自有官网——advisory 用途门下必须声明，否则 purpose=['site_builder'] 空集被拒。
     compliance: {
       sourcePolicy: "advisory",
       respectsRobots: true,
       personalData: false,
-      allowedPurpose: ["discovery", "enrichment", "site_builder"],
+      allowedPurpose: ["discovery", "enrichment"],
       reversible: true,
       authRequired: false,
       risk: "low",

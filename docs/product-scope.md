@@ -54,19 +54,12 @@
 
 平台池的现有实现差异与整改见 [CON-DATA-002](governance/conflict-register.md#113-当前数据隔离差异)。
 
-## 4A. Site Builder 产品面与当前边界【2026-07-24 真值】
-
-- **本仓负责**：注册建站、建站档案/素材/知识库、SiteSpec、固定 DAG 的 Temporal 构建、封闭组件渲染、预览与后续不可变 Release/发布能力；AI 只能执行有界 Task，不使用自由 Planner。
-- **外部 SaaS 负责**：身份、Workspace 控制面、完整产品 UI、运营/商机/成交。Site Builder 不改变 ADR-001 对获客交付边界的定义。现役 `gain-saas` 租户端当前无 Site Builder 页面入口，正式冻结待 `PRD4-D1` 裁决，未来开放范围另待确定。
-- **费用权威接缝（ADR-024）**：SaaS 是 subscription、Billing 与 Credits 的 SoR，并为正常产品 BuildRun 签发一次性 Budget Grant；本仓只验证 workspace/operation/request/cap（已有 Site 时也验证 site）、原子消费授权、执行持久预算账本并追加结算/对账。Backend 不另设隐藏的产品总金额门，产品 Grant 也不授权研发 Agent 或 operator 的 ad-hoc/evaluation 调用。
-- **环境语义（ADR-024）**：development、pilot、production 采用同一产品运行路径和不可变制品；凭据、JWKS、endpoint、数据、资源和网络暴露可以独立配置，但不得替换业务实现、验证、持久化、费用、错误或 readiness 语义。测试替身与 fixture 不进入产品 composition root、Release 或用户站点。
-
 ## 6. 团队 ownership 与四接缝
 
 | 方                                     | 拥有                                                                                                                         |
 | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| SaaS 平台方（A，现役为 `gain-saas`）    | 身份/登录/角色、全部 UI、Campaign/触达/Inbox、Opportunity(QGO/SAO)/归因、Billing/Credits SoR、Site Builder Budget Grant 签发 |
+| SaaS 平台方（A，现役为 `gain-saas`）    | 身份/登录/角色、全部 UI、Campaign/触达/Inbox、Opportunity(QGO/SAO)/归因、Billing/Credits SoR、适用的产品执行 Budget Grant 签发 |
 | 接口层（B，同库）                      | JWKS 与 Budget Grant 校验、controller/DTO、OpenAPI 契约、事件拉取端点、roles→scopes 映射                                     |
 | 本仓开发（C） | Company/ICP/Discovery/Identity/Signal/Contact/Lead/Suppression 应用服务 + Temporal 编排 + 存储侧合规                         |
 
-四接缝：① **JWKS**——SaaS 平台方（A）签发登录凭证、我们只验签解出租户；② **Budget Grant**——SaaS 平台方（A）对正常产品 BuildRun 签发短期、一次性、workspace/operation/request 绑定金额授权（已有 Site 时也绑定 site），本仓不签发、不扩额；③ **事件出口**——合格线索以事件包交付，SaaS 拉取并 ACK，Site Builder 费用摘要通过事务性 Outbox 回报；④ **OpenAPI**——契约由代码自动生成、唯一真值，不造 mock；**关键 Schema（LeadQualified 快照、事件信封、统一信封、Budget Grant）在实现前先经接口层（B）/SaaS 平台方（A）评审**，code-first 仍是生成事实源。技术细节见 [architecture/current.md](architecture/current.md) §6-§7。
+四接缝：① **JWKS**——SaaS 平台方（A）签发登录凭证、我们只验签解出租户；② **Budget Grant**——SaaS 平台方（A）对适用的产品执行签发短期、一次性、workspace/operation/request 绑定金额授权，本仓不签发、不扩额；③ **事件出口**——合格线索以事件包交付，SaaS 拉取并 ACK；④ **OpenAPI**——契约由代码自动生成、唯一真值，不造 mock；**关键 Schema（LeadQualified 快照、事件信封、统一信封、Budget Grant）在实现前先经接口层（B）/SaaS 平台方（A）评审**，code-first 仍是生成事实源。技术细节见 [architecture/current.md](architecture/current.md) §6-§7。

@@ -34,7 +34,6 @@ import { ReportModule } from './report/report.module';
 import { EventsModule } from './events/events.module';
 import { ComplianceModule } from './compliance/compliance.module';
 import { SanctionsModule } from './sanctions/sanctions.module';
-import { SiteBuilderFeatureModule } from './runtime/site-builder-feature.module';
 import { SellerKnowledgeModule } from './seller-knowledge/seller-knowledge.module';
 import { MarketCandidatesModule } from './market-candidates/market-candidates.module';
 import { MarketCandidateGenerationModule } from './market-candidate-generation/market-candidate-generation.module';
@@ -95,7 +94,6 @@ import { OpsModule } from './ops/ops.module';
     EventsModule,
     ComplianceModule,
     SanctionsModule,
-    SiteBuilderFeatureModule.register(),
     SellerKnowledgeModule,
     MarketCandidatesModule,
     MarketCandidateGenerationModule,

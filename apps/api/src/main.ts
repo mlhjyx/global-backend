@@ -170,7 +170,6 @@ function buildOpenApi(app: Parameters<typeof SwaggerModule.createDocument>[0]) {
     .addTag('Events', '事件投递账本与确认回执')
     .addTag('Compliance', '数据主体删除请求（Art.17）')
     .addTag('DataExports', '异步租户数据导出：按域或全量打包 CSV / JSONL / ZIP 并流式下载')
-    .addTag('SiteBuilder', '独立站：intake、资料、素材、构建、预览')
     .addTag('ExecutionBudget', '平台内部执行预算包络（服务间调用，普通前端不调用）')
     .addTag('Campaign', 'Campaign 控制面内部入口（服务间调用，普通前端不调用）')
     .addTag('PlatformAuthority', '平台权威通道（服务间调用，普通前端不调用）')
@@ -210,28 +209,10 @@ function buildOpenApi(app: Parameters<typeof SwaggerModule.createDocument>[0]) {
     'x-tagGroups': [
       { name: '获客主链路', tags: ['Companies', 'Claims', 'Market Candidates', 'ICP', 'Discovery', 'Leads'] },
       { name: '运营与合规', tags: ['Reports', 'Metrics', 'Events', 'Compliance', 'DataExports', 'Skills', 'Packs', 'Agents'] },
-      { name: '建站', tags: ['SiteBuilder'] },
       { name: '平台间通道', tags: ['ExecutionBudget', 'PlatformAuthority', 'Campaign'] },
       { name: '系统', tags: ['Workspace', 'System'] },
     ],
   });
-  const buildStatus = document.components?.schemas?.BuildStatusResponseDto;
-  if (buildStatus && !('$ref' in buildStatus)) {
-    // ApiProperty uses `required` both for the parent property flag and the
-    // nested object's required field list. Keep the closed nested schema and
-    // restore the pre-existing required+nullable response key explicitly.
-    buildStatus.required = Array.from(
-      new Set([...(buildStatus.required ?? []), 'costSummary']),
-    );
-  }
-  const technicalBudgetQuote =
-    document.components?.schemas?.SiteBuildTechnicalBudgetQuoteResponseDto;
-  if (technicalBudgetQuote && !('$ref' in technicalBudgetQuote)) {
-    // Swagger DTO metadata does not emit a closed-object marker. The quote is
-    // a signed-authority input, so unknown commercial/balance fields must not
-    // become part of its public contract through permissive code generation.
-    technicalBudgetQuote.additionalProperties = false;
-  }
   const workspaceTechnicalBudgetQuote =
     document.components?.schemas?.WorkspaceTechnicalBudgetQuoteResponseDto;
   if (workspaceTechnicalBudgetQuote && !('$ref' in workspaceTechnicalBudgetQuote)) {

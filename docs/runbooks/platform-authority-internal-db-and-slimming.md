@@ -9,8 +9,7 @@
 本手册记录 Wave 3 M10-PR3 引入的三项向后兼容减负开关，默认配置全部保持现网行为零破坏，可按环境分阶段切换：
 
 1. **`PLATFORM_AUTHORITY_MODE=r4|internal_db`**（默认 `r4`）：在 `internal_db` 模式下，4 个平台调度（`acq-sweep`、`intent-sweep`、`sanctions-refresh`、`patents-cache-refresh`）改由数据库表 `public.platform_schedule_config` 控制 Kill Switch，免除 7 天 `deployment-binding.json` 续期、5 套 RSA 密钥与 R4 JWKS 强依赖。
-2. **`NEW_API_SETTLEMENT_READBACK_ENABLED=false`**（默认未设置，沿用 `MODEL_GATEWAY_SETTLEMENT_READBACK_CREDENTIAL` 是否存在判定）：未启用或显式关闭读回探针时，系统不再预加载 `new-api-request-bound-settlement.ts`，也不执行额外读回探针网络请求。
-3. **`openox-video-compat` 可选 Compose Profile**：在根 `docker-compose.yml` 中移入 `profiles: ["video-compat"]`，默认 `docker compose up -d` 不再常驻启动视频兼容代理容器。
+2. **`openox-video-compat` 可选 Compose Profile**：在根 `docker-compose.yml` 中移入 `profiles: ["video-compat"]`，默认 `docker compose up -d` 不再常驻启动视频兼容代理容器。
 
 ## 2. 切换 `PLATFORM_AUTHORITY_MODE=internal_db`
 
@@ -53,14 +52,6 @@ curl -sS -X PATCH "http://127.0.0.1:3000/api/v1/internal/platform-schedules/sanc
 ### 2.4 回退到 R4 模式
 
 先确认目标发布窗口获批，R4 的绑定未过期并与制品相符、签发端和 JWKS 可用、平台机器身份与 Temporal 依赖在位。按保留的 R4 配置回退 SaaS、API 与平台 Worker，复核 readiness、授权证据和调度开关。调度恢复另行确认。
-
-## 3. 关闭 `new-api` 读回探针
-
-在仅使用常规 LLM 路由与 `usage_ledger` 对账的部署环境中：
-
-- 不设置 `MODEL_GATEWAY_SETTLEMENT_READBACK_CREDENTIAL`，或显式设置 `NEW_API_SETTLEMENT_READBACK_ENABLED=false`；
-- 启动期与运行期均不会加载 `new-api-request-bound-settlement.ts`，对普通 `ModelGateway` 路由零额外网络开销；
-- 若需临时恢复 Site Builder 付费读回，取消 `NEW_API_SETTLEMENT_READBACK_ENABLED=false` 并提供完整读回凭据与 keyring 文件即可。
 
 ## 4. `openox-video-compat` 按需启停
 

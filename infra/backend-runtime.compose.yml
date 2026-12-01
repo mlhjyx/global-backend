@@ -10,7 +10,6 @@ x-backend-environment: &backend-environment
   MACHINE_BOOTSTRAP_CERT_FILE: /run/secrets/machine/client-cert.pem
   MACHINE_BOOTSTRAP_KEY_FILE: /run/secrets/machine/client-key.pem
   TEMPORAL_TLS_CA_FILE: /run/secrets/machine/temporal-ca.pem
-  SITE_BUILD_SETTLEMENT_DERIVATION_KEYRING_FILE: /run/secrets/site-build-settlement/derivation.keyring
   GENERIC_OPERATION_ARTIFACT_S3_ENDPOINT: ${GENERIC_OPERATION_ARTIFACT_S3_ENDPOINT:?set the artifact S3 endpoint}
   GENERIC_OPERATION_ARTIFACT_S3_BUCKET: ${GENERIC_OPERATION_ARTIFACT_S3_BUCKET:?set the artifact S3 bucket}
   GENERIC_OPERATION_ARTIFACT_S3_REGION: ${GENERIC_OPERATION_ARTIFACT_S3_REGION:-us-east-1}
@@ -28,13 +27,6 @@ x-backend-runtime: &backend-runtime
   environment: *backend-environment
   network_mode: host
   read_only: true
-  volumes:
-    - type: bind
-      source: ${SITE_BUILD_SETTLEMENT_SECRET_DIRECTORY:-./.secrets/site-build-settlement}
-      target: /run/secrets/site-build-settlement
-      read_only: true
-      bind:
-        create_host_path: false
   security_opt:
     - no-new-privileges:true
   cap_drop:
@@ -76,11 +68,6 @@ services:
       RUNTIME_DEV_FAST_LANE_TEMPORAL_ADDRESS: ${RUNTIME_DEV_FAST_LANE_TEMPORAL_ADDRESS:-}
     volumes:
       - type: bind
-        source: ${SITE_BUILD_SETTLEMENT_SECRET_DIRECTORY:-./.secrets/site-build-settlement}
-        target: /run/secrets/site-build-settlement
-        read_only: true
-        bind: { create_host_path: false }
-      - type: bind
         source: ${API_MACHINE_SECRET_DIRECTORY:?set the API-only machine credential directory}
         target: /run/secrets/machine
         read_only: true
@@ -104,11 +91,6 @@ services:
       GENERIC_OPERATION_ARTIFACT_CLEANUP_S3_SECRET_KEY: ${GENERIC_OPERATION_ARTIFACT_CLEANUP_S3_SECRET_KEY:?set the personal artifact cleanup S3 secret key}
     command: ["customer-worker"]
     volumes:
-      - type: bind
-        source: ${SITE_BUILD_SETTLEMENT_SECRET_DIRECTORY:-./.secrets/site-build-settlement}
-        target: /run/secrets/site-build-settlement
-        read_only: true
-        bind: { create_host_path: false }
       - type: bind
         source: ${CUSTOMER_WORKER_MACHINE_SECRET_DIRECTORY:?set the customer-worker-only machine credential directory}
         target: /run/secrets/machine
