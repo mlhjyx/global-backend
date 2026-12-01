@@ -113,7 +113,7 @@ async function main(): Promise<void> {
     console.log(
       `${header}再验证完成：选中 ${summary.selected}，供应商调用 ${summary.providerCalls}，` +
         `幂等跳过 ${summary.duplicates}，合规拦截 ${summary.skippedCompliance}，` +
-        `suppression ${summary.skippedSuppressed}，预算跳过 ${summary.skippedBudget}，` +
+        `suppression ${summary.skippedSuppressed}，` +
         `错误 ${summary.errors}，成本 ${summary.costMicrousd} 微美元`,
     );
     if (!options.dryRun) {
