@@ -51,7 +51,7 @@
 - **擦除**：`DeletionRequested`、`PersonalArtifactCleanupRequested` 留在管理态。车道分支不得改 durable-result、artifact、raw 的持久化格式和对象版本语义，否则旧代码可能擦不干净；做不到就只用不含真实个人数据的 workspace 跑车道。删除流程发出的重评分 `QualifyRequested` 也会进车道，车道 worker 停着时它会在 30 分钟后超时作废。车道 workflow 的历史（输入与活动结果）存在开发用 Temporal 自己的本地库里，保留期按它的配置；擦除流程不清理 Temporal 历史，这一点与原生 Temporal 相同。
 - **隔离**：relay 的主循环每 2 秒一轮，先写 `OUTBOX_RELAY` 心跳，再投递其余命令；它只发起车道 pass，不等它结束。车道 pass 同一时刻只跑一个。连接开发用 Temporal 每次最多 5 秒，启动 workflow 每次最多 5 秒（含 gRPC 重试）。连不上时（连接失败、启动超时或 `UNAVAILABLE`），车道关掉这条连接、冷却 30 秒，并结束本轮 pass。冷却期间不查询、也不投递车道命令。所以开发用 Temporal 停掉或地址写错时，每 30 秒最多一次有界尝试、一行错误日志；心跳、readiness 和其他 workspace 的投递节奏都不受影响。车道命令留在 outbox 里，恢复后照常投递。API 关闭时会中止在途的车道启动，不拖住 relay 的排空。
 - **readiness**：车道开启时 `/health/ready` 多一个 `capabilities.dev_fast_lane = {status: not_proven, code: DEV_FAST_LANE_UNATTESTED_ROUTING}`。它永远不会 ok，也不参与整体状态和客户写入准入。巡检工具把它列为非 ok 能力属预期。`/health/build` 报告的仍是 API 自己的受证构建，不代表车道 worker。
-- **证据**：车道时段的观察不能作为 RuntimeEvidence PASS 依据，不能进入 PILOT/GA Release Bundle。要记录时 `evidence_kind` 以 `dev-fast-lane-` 开头、`environment=development`，正文写明「worker 为源码 unattested，API 为受证镜像」；验证器会拒绝非 development 的车道证据，也拒绝把车道 kind 写进 release chain 的 `required_evidence_kinds`。
+- **证据**：车道时段的观察不能作为 RuntimeEvidence PASS 依据，不能用于 PILOT/GA 晋级。要记录时 `evidence_kind` 以 `dev-fast-lane-` 开头、`environment=development`，正文写明「worker 为源码 unattested，API 为受证镜像」；验证器会拒绝非 development 的车道证据，也拒绝把车道 kind 写进 release chain 的 `required_evidence_kinds`。
 
 ## 4. 前置
 

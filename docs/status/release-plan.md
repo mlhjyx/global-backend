@@ -30,7 +30,7 @@
 > - **RL3 商机与反馈**：QGO 宿主落地（现役 QGO/SAO/Outcome 源码已在 `gain-saas` 落地，未来宿主归属仍待 `PRD4-D4` 裁决），客户在页面上判断，结果回流评分。退出指标：月度 QGO 数、7 天 Outcome 回写率、客户独立完成判断。
 > - **RL4 受控触达**：用户授权的单一发送渠道。退出指标：投诉率、退信率、回复进入 Conversation。
 > - **RL5 对话与 Inbox**：回复识别 → Conversation → 商机候选。退出指标：一个渠道闭环。
-> - **X 减负线**（与 RL1–RL2 并行）：冻结 R4、门改 lint、文档归档、缩短 CI（门改 lint 仍为历史提案，PRD4-D12 生效内容见下方 G7，归档清单待 PRD4-D11；R4 冻结已由 PRD4-D2 于 2026-10-31 重开并完成向 gain-saas 的迁移，平台 schedule 恢复仍待单独拍板）。退出指标：每 PR 固定开销。
+> - **X 减负线**（与 RL1–RL2 并行）：冻结 R4、门改 lint、文档归档、缩短 CI（门改 lint 仍为历史提案，晋级授权见下方 G7，归档清单待 PRD4-D11；R4 冻结已由 PRD4-D2 于 2026-10-31 重开并完成向 gain-saas 的迁移，平台 schedule 恢复仍待单独拍板）。退出指标：每 PR 固定开销。
 
 > 当前执行与运行采用先看[当前状态](current.md)。旧执行预算与平台调度见[运行架构](../architecture/current.md#运行模式与开关)。下文保留 RL 阶段、退出门与选定时的授权口径。
 
@@ -143,7 +143,7 @@ The G0–G7 meanings below are stable. Their current verdicts are intentionally 
 | G4 — Release Candidate   | Clean exact commits, hosted CI, reproducible artifacts/images, SBOM and a tested rollback input form one candidate.                                          |
 | G5 — Runtime Observed    | Exact runtime identity, migrations, leases/readiness and fresh RuntimeEvidence prove the candidate running in the named environment.                         |
 | G6 — UAT Accepted        | Critical user journeys execute successfully in three consecutive runs, including controlled restart/recovery, and the product owner accepts the user result. |
-| G7 — Pilot/GA Authorized | Fresh RuntimeEvidence with a successful result, a current Release Bundle, the product owner’s SSH-signed `OWNER_SIGNED` receipt under [PRD4-D12](../adr/registry.md#prd-40-决定prd4--前缀2026-10-10-起), explicit user authorization, monitoring and rollback are present. |
+| G7 — Pilot/GA Authorized | Fresh PASS RuntimeEvidence, explicit product-owner authorization, monitoring and rollback for the target environment. |
 
 ### Ordered delivery
 
@@ -163,7 +163,7 @@ The G0–G7 meanings below are stable. Their current verdicts are intentionally 
 - No more than two implementation programs may run in parallel. Program C contract/spec may proceed after its prerequisites are accepted; cross-repository integration waits for accepted producer-consumer interfaces.
 - Discovery implementation, runtime mutation, Pilot and release promotion remain gated by their corresponding G0–G7 evidence.
 - Push, PR mutation, merge, deployment/restart, retained migration, provider/model/paid call, OAuth/email send and credential changes each require separate exact authorization.
-- A passing local or hosted test is not runtime evidence; RuntimeEvidence is not a Release Bundle; neither implies UAT, Pilot or GA authorization.
+- RuntimeEvidence requires observing the exact image in the target environment. UAT, Pilot and GA require separate acceptance.
 - **引擎合同 pin 节拍（2026-11-12 审计）**：每次引擎发车若 OpenAPI 或集成事件集变化，gain-saas 的 `packages/engine-client` pin 必须作为独立合同 PR 更新（重跑 `pnpm gen:engine`、审阅 OpenAPI diff、记录引擎 commit/image）；不得把 pin 更新藏进普通功能 PR。
 - **迁移只前进（2026-11-12 审计）**：Prisma 无 down migration；回退 = 备份恢复 + 前向修复。破坏性变更按 expand → contract 两步，不写不可逆的一次性迁移。
 

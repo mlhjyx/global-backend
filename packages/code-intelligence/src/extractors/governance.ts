@@ -43,14 +43,12 @@ const APPROVAL_SCHEMA_VERSIONS = Object.freeze({
   receipt: "product-privacy-approval-readback-receipt/v1",
   attestation: "trusted-approval-evidence-manifest/v1",
   verifier: "program-c-merge-authorization-consumption/v1",
-  release: "release-bundle/v1",
 });
 const APPROVAL_SCHEMA_CANONICAL_SHA256 = Object.freeze({
   receipt: "fc440f57d9932fbcd8827df2d29a4e98fe87f2a68028d11e22a7467ba384e998",
   attestation:
     "70e64fc4c2b766124d5a29cecb1997ac5c26aad4e75061afb0918b6d76715b1e",
   verifier: "64aef09506fef75aa33f1cb038fd8607f383df468a4bf680773434433b8ac271",
-  release: "cb229849a46ac0ba5aa8c56ae27e7e6d23e5ec0c448c95eee58bc4f50d828be0",
 });
 const AUTHORITY_RELATIONSHIPS: readonly StaticApprovalRelationship[] =
   Object.freeze([
@@ -508,15 +506,14 @@ async function extractTrustedApprovalContracts(
       "docs/governance/trusted-approval-evidence-manifest.schema.json",
     verifier:
       "docs/governance/program-c-merge-authorization-consumption.schema.json",
-    release: "docs/governance/release-bundle.schema.json",
   } as const;
-  const [authority, receipt, attestation, verifier, release] =
+  const [authority, receipt, attestation, verifier] =
     await Promise.all(
       Object.values(paths).map((relative) =>
         readBoundedJson(path.join(repositoryRoot, relative)),
       ),
     );
-  if (!authority || !receipt || !attestation || !verifier || !release) return;
+  if (!authority || !receipt || !attestation || !verifier) return;
 
   const roles = validatedAuthorityRoles(authority.value);
   const receiptRoles = schemaEnum(
@@ -537,7 +534,6 @@ async function extractTrustedApprovalContracts(
   const receiptVersion = schemaVersion(receipt);
   const attestationVersion = schemaVersion(attestation);
   const verifierVersion = schemaVersion(verifier);
-  const releaseVersion = schemaVersion(release);
   const attestationProperties = recordAt(attestation.value, "properties") ?? {};
   const verifierProperties = recordAt(verifier.value, "properties") ?? {};
   const verifierDefinition = recordAt(
@@ -555,11 +551,9 @@ async function extractTrustedApprovalContracts(
       verifier,
       APPROVAL_SCHEMA_CANONICAL_SHA256.verifier,
     ) ||
-    !schemaContractMatches(release, APPROVAL_SCHEMA_CANONICAL_SHA256.release) ||
     receiptVersion !== APPROVAL_SCHEMA_VERSIONS.receipt ||
     attestationVersion !== APPROVAL_SCHEMA_VERSIONS.attestation ||
     verifierVersion !== APPROVAL_SCHEMA_VERSIONS.verifier ||
-    releaseVersion !== APPROVAL_SCHEMA_VERSIONS.release ||
     !sameOrderedStrings(receiptRoles, APPROVAL_ROLE_IDS) ||
     !sameOrderedStrings(receiptDecisions, DECISION_SUBJECT_IDS) ||
     !sameOrderedStrings(verifierDecisions, DECISION_SUBJECT_IDS) ||
@@ -573,7 +567,6 @@ async function extractTrustedApprovalContracts(
   const receiptId = `governance-evidence:${receiptVersion}`;
   const attestationId = `governance-evidence:${attestationVersion}`;
   const verifierId = "governance-verifier:independent-external-workflow";
-  const releaseId = `governance-consumer:${releaseVersion}`;
   const receiptLocation = approvalLocation(
     paths.receipt,
     receipt,
@@ -589,12 +582,6 @@ async function extractTrustedApprovalContracts(
     verifier,
     "verifier",
   );
-  const releaseLocation = approvalLocation(
-    paths.release,
-    release,
-    releaseVersion,
-  );
-
   builder.addNode({
     id: receiptId,
     kind: "evidence",
@@ -618,14 +605,6 @@ async function extractTrustedApprovalContracts(
     attributes: approvalAttributes({ contractRole: "VERIFIER_WORKFLOW" }),
     location: verifierLocation,
   });
-  builder.addNode({
-    id: releaseId,
-    kind: "evidence",
-    label: releaseVersion,
-    attributes: approvalAttributes({ contractRole: "RELEASE_CONSUMER" }),
-    location: releaseLocation,
-  });
-
   const decisions = [...DECISION_SUBJECT_IDS];
   for (const decision of decisions) {
     const decisionId = `governance:${decision}`;
@@ -693,12 +672,6 @@ async function extractTrustedApprovalContracts(
     to: attestationId,
     relation: "has_attestation_contract",
     location: attestationLocation,
-  });
-  addStaticApprovalEdge(builder, {
-    from: receiptId,
-    to: releaseId,
-    relation: "authorizes_provenance_for",
-    location: releaseLocation,
   });
 }
 

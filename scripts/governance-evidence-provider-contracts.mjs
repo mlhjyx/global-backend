@@ -22,12 +22,6 @@ const DELIVERY_STATES = new Set([
   "GA",
   "HISTORICAL",
 ]);
-const RELEASE_STATUSES = new Set([
-  "CANDIDATE",
-  "PILOT",
-  "GA",
-  "ROLLED_BACK",
-]);
 const EVIDENCE_RESULTS = new Set(["PASS", "FAIL", "UNKNOWN"]);
 const EVIDENCE_ENVIRONMENTS = new Set([
   "development",
@@ -110,26 +104,6 @@ function markdownCell(value) {
   if (Array.isArray(value)) return value.map(markdownCell).join("<br>");
   if (value === null || value === undefined || value === "") return "—";
   return String(value).replaceAll("|", "\\|").replaceAll("\n", " ");
-}
-
-function markdownList(values) {
-  if (!Array.isArray(values) || values.length === 0) return "- None";
-  return values.map((value) => `- ${value}`).join("\n");
-}
-
-function jsonBlock(value) {
-  return `\`\`\`json\n${JSON.stringify(value, null, 2)}\n\`\`\``;
-}
-
-function containsTemplateToken(value) {
-  if (typeof value === "string") {
-    return /^(?:TBD|TODO|REPLACE(?:_|$)|<[^>]+>|__[^_]+__)|\bREPLACE_WITH\b/i.test(
-      value.trim(),
-    );
-  }
-  if (Array.isArray(value)) return value.some(containsTemplateToken);
-  if (isObject(value)) return Object.values(value).some(containsTemplateToken);
-  return false;
 }
 
 export function parseSeedProviders(source) {
@@ -542,16 +516,12 @@ export {
   EVIDENCE_ENVIRONMENTS,
   IDENTIFIER,
   PROMOTION_STATES,
-  RELEASE_STATUSES,
   SHA_40,
   asArray,
-  containsTemplateToken,
   isIsoInstant,
   isNonEmptyString,
   isObject,
   issue,
-  jsonBlock,
-  markdownList,
   normalizedRepoPath,
   pushRequiredString,
   result,

@@ -25,7 +25,7 @@
 | OSS/外部能力 Card、采用决定与状态 | [OSS / 外部能力注册表](../backend/oss-registry.md) | 其他文档只引用 Card；PRD/代码不得形成影子采用清单 |
 | API | `packages/contracts/openapi/openapi.json` | 使用 operationId/路径引用，不手抄总数作长期真值 |
 | Schema、RLS 和迁移 | Prisma schema 与已合并 migration | 文档解释业务含义，不复制可漂移结构 |
-| 测试、真机和发布证明 | 对应测试、evidence bundle、Release Bundle | 摘要结论并指向精确证据 |
+| 测试、真机和发布证明 | 对应测试、运行证据、镜像 digest 与授权记录 | 摘要结论并指向精确证据 |
 
 发生冲突时先按“主题 Owner”判断，不按文件更新时间或篇幅判断；无法判断则登记为 `OPEN_CONFLICT`。
 
@@ -239,7 +239,7 @@ Fixture 必须使用合成企业、合成联系人和有明确使用权的资产
 | Execution authorization | 绑定具体对象、版本、目标、范围和时间的执行许可 | 不等于长期角色权限或可复用 Approval |
 | Design Asset | 有稳定 ID、受控 source/version、Owner、权利和 Capability/Scenario 关系的设计交付物 | 不等于无版本截图、竞品页面或导出代码 |
 | Microcopy | 带意图、变量、locale、状态、Owner 和场景关系的用户界面文案 | 不等于散落在代码中的临时字符串 |
-| Release Bundle | 一次用户可见发布的范围、规范、设计、实现、证据、运营、指南和学习索引 | 不等于构建产物、CI 日志或 release note 单页 |
+| Release Bundle（历史） | 旧发布流程的用户发布范围与证据索引 | 2026-12-02 退役 |
 | `LeadQualifiedPackage` | 本仓交给 SaaS 的不可变合格线索包 | 不等于 SaaS Opportunity/QGO/SAO |
 | Capability Pack | 围绕一个用户结果的规范、设计、契约、场景、证据、指南和发布引用集合 | 不是复制所有事实的新巨型文档 |
 
