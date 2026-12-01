@@ -32,17 +32,12 @@ import {
   runVerificationWaterfall,
 } from '../verification/verification-waterfall';
 import {
-  getProcessTenantHardCostBreaker,
-  type TenantHardCostBreaker,
-} from '../../execution-budget/tenant-hard-cost-breaker';
-import {
   applyCircuitOutcome,
   CIRCUIT_QUOTA_OPEN_MS,
   circuitAllowsCall,
   emptyCircuitState,
   type CircuitBreakerStore,
 } from './circuit-breaker';
-import { CapBudget, DEFAULT_PER_CONTACT_CAP_MICROUSD, type EnrichmentBudget } from './enrichment-budget';
 import {
   findReusableAttempt,
   recordEnrichmentAttempt,
@@ -66,10 +61,9 @@ import {
  *     （跳过的记 skipped_compliance 尝试行）与熔断器（OPEN → circuit_open 错误行，不调用）。
  *  2) 本地复用（attempt 账，§2.3.4.5）：同输入版本 90 天 hit / 24h miss-error；同联系人同
  *     provider 90 天 hit——命中即复用，不发请求、不计费。
- *  3) 预算 reserve/settle；预留不足 → skipped_budget（停该联系人，不阻断其它公司）。
- *  4) hit → 验证瀑布（双正规则）→ 同事务：upsert 邮箱点（sourceType=provider）+ 每步事件账
+ *  3) hit → 验证瀑布（双正规则）→ 同事务：upsert 邮箱点（sourceType=provider）+ 每步事件账
  *     + 状态机回写 + attempt.emailState 回填。
- *  5) 命中≠成功：验证 INVALID → 继续下一家 finder；UNKNOWN/CATCH_ALL_RISKY 落库并停止
+ *  4) 命中≠成功：验证 INVALID → 继续下一家 finder；UNKNOWN/CATCH_ALL_RISKY 落库并停止
  *     （换 finder 解决不了验证侧未知，转 24h 重验队列）；finder 尝试上限 3 家。
  *  6) 全部 miss/INVALID → not_found / invalid_all（联系人保持无邮箱点或既有状态）。
  *
@@ -104,21 +98,16 @@ export interface EnrichContactDeps {
   verifiers: EmailVerificationProvider[];
   /** 可选 catch-all 解析器（Truelist）：仅当主验/二次确认判 accept_all/catch_all 且已过门时调用。 */
   catchAllResolver?: EmailVerificationProvider | null;
-  /** 单租户硬技术成本熔断阀（默认进程级 Redis/shadow 熔断阀）。 */
-  hardCostBreaker?: TenantHardCostBreaker;
   /** 每家 finder 的前置门（data_provider ENABLED + source_policy 已登记；见 checkProviderGates）。 */
   gate: (finder: EmailEnrichmentAdapter) => Promise<{ ok: boolean; reason?: string }>;
   /** 熔断器存储（缺省 = 不熔断，单测/CLI dry 路径用）。 */
   circuits?: CircuitBreakerStore;
-  /** 预算端口；缺省 = CapBudget(perContactCapMicrousd ?? $0.15)。 */
-  budget?: EnrichmentBudget;
   /** 合规前置（缺省 contactMayUseExternalProcessing；测试注入假实现）。 */
   mayUseExternalProcessing?: (tx: Prisma.TransactionClient) => Promise<boolean>;
   clock?: () => Date;
   actorId?: string;
   /** finder 尝试上限（计划 ≤3；调用方传更小值收紧，传更大值被截到 3）。 */
   maxFinderAttempts?: number;
-  perContactCapMicrousd?: number;
   /** 验证瀑布单地址调用上限（计划 ≤6）。 */
   maxVerificationCalls?: number;
   onRateLimited?: () => void;
@@ -147,7 +136,6 @@ export type EnrichContactResult =
     }
   | { status: 'invalid_all'; costMicrousd: number; finderAttempts: number }
   | { status: 'not_found'; costMicrousd: number; finderAttempts: number }
-  | { status: 'skipped_budget'; costMicrousd: number; finderAttempts: number }
   | { status: 'skipped_compliance'; reason: string }
   | { status: 'no_finders' };
 
@@ -233,20 +221,6 @@ function buildFindEmailInput(input: EnrichContactInput): FindEmailInput {
   };
 }
 
-function resolveEnrichHardCostBreaker(custom?: TenantHardCostBreaker): TenantHardCostBreaker {
-  return custom ?? getProcessTenantHardCostBreaker();
-}
-
-async function recordEnrichHardSpend(
-  breaker: TenantHardCostBreaker,
-  workspaceId: string,
-  observedMicrousd: number,
-  operation: string,
-): Promise<void> {
-  if (observedMicrousd <= 0) return;
-  await breaker.recordSpend({ workspaceId, observedMicrousd, operation });
-}
-
 function transitionVerdictForResolved(
   resolved: { state: EmailVerificationState } | null,
 ): VerificationEventVerdict {
@@ -266,11 +240,7 @@ export async function enrichContactEmail(
   const now = deps.clock ?? (() => new Date());
   const actorId = deps.actorId ?? 'enrich-contact-email';
   const attemptsCap = Math.max(1, Math.min(MAX_FINDER_ATTEMPTS, deps.maxFinderAttempts ?? MAX_FINDER_ATTEMPTS));
-  const budget =
-    deps.budget ??
-    new CapBudget(deps.perContactCapMicrousd ?? DEFAULT_PER_CONTACT_CAP_MICROUSD);
   const lawfulBasis = storedBasisOf(input.lawfulBasis);
-  const hardCostBreaker = resolveEnrichHardCostBreaker(deps.hardCostBreaker);
   const findInput = buildFindEmailInput(input);
 
   // 0) 合规前置：联系人/公司抑制检查（短事务；之后不再持锁跨网络）。
@@ -296,8 +266,6 @@ export async function enrichContactEmail(
       prisma: deps.prisma,
       verifiers: deps.verifiers,
       catchAllResolver: deps.catchAllResolver,
-      hardCostBreaker,
-      budget,
       clock: now,
       actorId,
       maxVerificationCalls: deps.maxVerificationCalls,
@@ -389,41 +357,11 @@ export async function enrichContactEmail(
       continue;
     }
 
-    if (!budget.reserve(finder.costMicrousd)) {
-      await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
-        recordEnrichmentAttempt(tx, {
-          workspaceId: input.workspaceId,
-          contactId: input.contactId,
-          providerKey: finder.key,
-          requestHash,
-          outcome: 'skipped_budget',
-          runId: input.runId ?? null,
-          accountKey: input.accountKey,
-          attemptedAt,
-        }),
-      );
-      return { status: 'skipped_budget', costMicrousd, finderAttempts: attempts };
-    }
-
-    await hardCostBreaker.assertAllowed({
-      workspaceId: input.workspaceId,
-      estimatedMicrousd: finder.costMicrousd,
-      operation: `enrichment.finder:${finder.key}`,
-    });
-
     attempts += 1;
     const outcome = await finder.findEmail(findInput);
     const errorCode = outcome.status === 'error' ? outcome.errorCode : null;
     if (errorCode === 'rate_limited') deps.onRateLimited?.();
-    budget.settle(finder.costMicrousd, outcome.costMicrousd);
     costMicrousd += outcome.costMicrousd;
-    await recordEnrichHardSpend(
-      hardCostBreaker,
-      input.workspaceId,
-      outcome.costMicrousd,
-      `enrichment.finder:${finder.key}`,
-    );
-
     if (deps.circuits && (!errorCode || !CIRCUIT_IGNORED_ERROR_CODES.has(errorCode))) {
       const nextCircuit = applyCircuitOutcome(
         circuit,
@@ -488,24 +426,11 @@ export async function enrichContactEmail(
           workspaceId: input.workspaceId,
           runId: input.runId,
           maxCalls: Math.max(1, Math.min(6, deps.maxVerificationCalls ?? 6)),
-          beforeCall: async (provider) => {
-            await hardCostBreaker.assertAllowed({
-              workspaceId: input.workspaceId,
-              operation: `enrichment.verify:${provider.key}`,
-            });
-          },
         })
       : null;
     if (verification) {
       if (verification.steps.some((step) => step.result.error === 'rate_limited')) deps.onRateLimited?.();
       costMicrousd += verification.costMicrousd;
-      budget.settle(0, verification.costMicrousd);
-      await recordEnrichHardSpend(
-        hardCostBreaker,
-        input.workspaceId,
-        verification.costMicrousd,
-        'enrichment.verify',
-      );
     }
 
     const resolved = verification?.resolved ?? null;

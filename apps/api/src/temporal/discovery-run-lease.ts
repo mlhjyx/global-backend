@@ -1,10 +1,7 @@
 import { ApplicationFailure } from '@temporalio/activity';
 import type { ExecutionBudgetBinding } from '../execution-budget/execution-budget-binding';
-import { ExecutionBudgetGrantError } from '../execution-budget/execution-budget-authority.types';
-import { isLegacyExecutionBudgetBypass } from '../execution-budget/legacy-execution-budget-mode';
 import { MAX_MODEL_GATEWAY_REQUEST_TIMEOUT_MS } from '../model-gateway/gateway-credential-boundary';
 import { MODEL_STRUCTURED_OUTPUT_WIRE_UPPER_BOUND } from '../model-gateway/model-execution-envelope';
-import type { PrismaService } from '../prisma/prisma.service';
 import {
   upstreamUnavailableRetryDelayMs,
   withUpstreamUnavailableRetryDelay,
@@ -79,39 +76,8 @@ export function startDiscoveryRunLease(remainingMs: number, clock: () => number)
  */
 const BYPASS_DISCOVERY_ACTIVITY_WINDOW_MS = 3 * 60 * 60_000;
 
-/**
- * Reads the time left on the run's grant the way attest_authorized_tool_budget_v1 judges the lease
- * (COALESCE(admission_lease_expires_at, expires_at)), without its 60-second tolerance. Under RLS
- * app_user sees only the workspace's own grants; anything but exactly one finite answer fails
- * closed as a control error.
- *
- * When `LEGACY_EXECUTION_BUDGET_MODE=bypass` is enabled, `ExecutionBudgetAuthorityService` mints a
- * synthetic binding without writing to `execution_budget_authority`. The activity window
- * requires no legacy row in that mode.
- */
-export function prismaDiscoveryRunLeaseReader(
-  prisma: Pick<PrismaService, 'withWorkspace'>,
-  env: NodeJS.ProcessEnv = process.env,
-): DiscoveryRunLeaseReader {
-  return async (binding) => {
-    if (isLegacyExecutionBudgetBypass(env)) {
-      return BYPASS_DISCOVERY_ACTIVITY_WINDOW_MS;
-    }
-    const rows = await prisma.withWorkspace(binding.scopeKey, (tx) =>
-      tx.$queryRaw<ReadonlyArray<{ remaining_ms: number | null }>>`
-        SELECT (EXTRACT(EPOCH FROM (COALESCE(admission_lease_expires_at, expires_at) - statement_timestamp())) * 1000)::double precision AS remaining_ms
-        FROM "execution_budget_authority"
-        WHERE id = ${binding.authorityId}::uuid
-          AND scope_key = ${binding.scopeKey}
-          AND authority_kind = 'WORKSPACE_GRANT'
-      `,
-    );
-    const remaining = rows.length === 1 ? rows[0]?.remaining_ms : undefined;
-    if (typeof remaining !== 'number' || !Number.isFinite(remaining)) {
-      throw new ExecutionBudgetGrantError('EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE');
-    }
-    return remaining;
-  };
+export function discoveryRunLeaseReader(): DiscoveryRunLeaseReader {
+  return async () => BYPASS_DISCOVERY_ACTIVITY_WINDOW_MS;
 }
 
 /**

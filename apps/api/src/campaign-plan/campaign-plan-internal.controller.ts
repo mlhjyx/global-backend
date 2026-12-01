@@ -21,7 +21,6 @@ import {
   asExecutionBudgetHttpBoundary,
   EXECUTION_BUDGET_GRANT_HEADER,
 } from '../execution-budget/execution-budget-grant.decorator';
-import { getTask } from '../ai-tasks/task-registry';
 import { CampaignPlanServiceTokenGuard } from './campaign-plan-service-token.guard';
 import { CampaignPlanLauncher } from './campaign-plan.launcher';
 
@@ -184,20 +183,9 @@ export function parseCampaignPlanDraftBody(value: unknown): CampaignPlanDraftBod
   });
 }
 
-/**
- * M2.2 job 级成本上限：轮数 = min(1+maxReplans, floor(cap / 单轮上限))，上限默认
- * 单轮契约上限 ×3（env `CAMPAIGN_PLAN_JOB_COST_CAP_CENTS` 可调）。每轮成本由任务契约的
- * maxCostCents 硬约束执行，因此「轮数上限」就是「job 成本上限」的确定式表达。
- */
-export function campaignPlanEffectiveReplans(
-  requested: number | undefined,
-  env: NodeJS.ProcessEnv = process.env,
-): number {
-  const perRoundCents = getTask('campaign.plan')?.maxCostCents ?? 60;
-  const raw = Number.parseInt(env['CAMPAIGN_PLAN_JOB_COST_CAP_CENTS'] ?? '', 10);
-  const jobCeilingCents = Number.isSafeInteger(raw) && raw > 0 ? raw : perRoundCents * 3;
-  const roundsByCeiling = Math.max(1, Math.floor(jobCeilingCents / perRoundCents));
-  return Math.min(requested ?? 0, roundsByCeiling - 1, 2);
+/** Keep at most two replan attempts after the initial draft. */
+export function campaignPlanEffectiveReplans(requested: number | undefined): number {
+  return Math.min(requested ?? 0, 2);
 }
 
 @ApiTags('Campaign')
@@ -215,7 +203,7 @@ export class CampaignPlanInternalController {
     operationId: 'requestCampaignPlanDraft',
     summary: '服务身份触发一次受限 Campaign 规划（异步 job，gain-saas 控制面专用）',
     description:
-      '供 gain-saas 控制面调用：校验并消费一次性 execution-budget Grant（purpose campaign.plan），' +
+      '供 gain-saas 控制面调用：创建与工作区和 job 绑定的执行凭据，' +
       '启动 campaignPlanningWorkflow 后在回调中把原始计划 JSON 交付 gain-saas 落 DRAFT revision。' +
       '本端点不执行任何外部动作，也不在本侧计算 plan_hash。',
   })
@@ -226,8 +214,8 @@ export class CampaignPlanInternalController {
   })
   @ApiHeader({
     name: EXECUTION_BUDGET_GRANT_HEADER.toLowerCase(),
-    required: true,
-    description: 'SaaS 签发的一次性 workspace 执行预算 Grant（purpose campaign.plan）',
+    required: false,
+    description: '旧版 SaaS 执行预算请求头，用于兼容已有调用方。',
   })
   @ApiBody({
     required: true,

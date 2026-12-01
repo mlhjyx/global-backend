@@ -16,7 +16,6 @@ import {
   isJudgeModelAllowlisted,
   judgeAllowsFlash,
 } from '../ai-tasks/judge-model-routing';
-import { isLegacyExecutionBudgetBypass } from '../execution-budget/legacy-execution-budget-mode';
 
 export const MODEL_CROSS_CHANNEL_FALLBACK_ENABLED_ENV = 'MODEL_CROSS_CHANNEL_FALLBACK_ENABLED';
 export const MODEL_CROSS_CHANNEL_FALLBACKS_JSON_ENV = 'MODEL_CROSS_CHANNEL_FALLBACKS_JSON';
@@ -65,7 +64,7 @@ export function isCrossChannelFallbackEnabled(
 export function isCrossChannelTimeoutFallbackEnabled(
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  return isLegacyExecutionBudgetBypass(env) && isCrossChannelFallbackEnabled(env);
+  return isCrossChannelFallbackEnabled(env);
 }
 
 /** 解析给定主模型与任务的跨渠道备选模型列表（最多 2 个；终判任务严格遵守 JUDGE_MODEL_ALLOWLIST）。 */

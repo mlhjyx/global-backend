@@ -92,7 +92,6 @@ export function createContactReverifyActivities(deps: {
           workspaceId: null,
           ignoreSchedule: false,
           requestBucket: now().toISOString().slice(0, 10),
-          maxCostMicrousd: envPositiveInt('CONTACT_REVERIFY_MAX_COST_MICROUSD', 5_000_000, 0, 100_000_000),
         },
         now,
       });
@@ -101,7 +100,7 @@ export function createContactReverifyActivities(deps: {
       console.log(
         `[contact-reverify] selected=${summary.selected} calls=${summary.providerCalls} ` +
           `dup=${summary.duplicates} blocked=${summary.skippedSuppressed + summary.skippedCompliance} ` +
-          `errors=${summary.errors} budgetSkipped=${summary.skippedBudget} ` +
+          `errors=${summary.errors} ` +
           `costMicrousd=${summary.costMicrousd} states=${JSON.stringify(summary.byState)}`,
       );
       return { status: 'ran', reason: null, summary };

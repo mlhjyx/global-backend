@@ -20,7 +20,6 @@ import {
   UnavailableBudgetStore,
 } from "./budget-store";
 import {
-  isLegacyExecutionBudgetBypass,
   ScopeRoutedBypassBudgetStore,
 } from "../execution-budget/legacy-execution-budget-mode";
 import type { RateLimitStore } from "./rate-limiter";
@@ -170,9 +169,7 @@ export function buildToolBroker(deps?: {
       );
   const budgetStore =
     deps?.budgetStore ??
-    (isLegacyExecutionBudgetBypass()
-      ? new ScopeRoutedBypassBudgetStore(durableBudgetStore)
-      : durableBudgetStore);
+    new ScopeRoutedBypassBudgetStore(durableBudgetStore);
   // G3: subject-bound PERSONAL_DATA artifacts persist through the same durable
   // budget ledger. Without Prisma or valid storage env every such call stays held.
   const artifactExecution =

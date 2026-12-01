@@ -15,7 +15,6 @@ import { createWorkspaceBudgetStore } from '../execution-budget/legacy-execution
 import { TOOL_BROKER } from '../tools/tool-broker.tokens';
 import type { ExecutionBroker } from '../tools/tool-contract';
 import { ExecutionBudgetModule } from '../execution-budget/execution-budget.module';
-import { ExecutionBudgetAuthorityService } from '../execution-budget/execution-budget-authority.service';
 import { createFailClosedSafetyExecutor, createManagedContactEnrichmentSafety } from '../enrichment/safety/contact-enrichment-safety.composition';
 import { ContactEnrichmentResultsController, CONTACT_ENRICHMENT_RESULTS_PORT } from '../enrichment/safety/contact-enrichment-results.controller';
 import { ContactEnrichmentQualityFactsController } from '../enrichment/safety/contact-enrichment-quality-facts.controller';
@@ -35,16 +34,11 @@ export const SHARED_POOL_RECALL_PORT = Symbol('SHARED_POOL_RECALL_PORT');
     },
     {
       provide: CONTACT_ENRICHMENT_SAFETY_COMPOSITION,
-      useFactory: async (prisma: PrismaService, budgetStore: BudgetStore, authority: ExecutionBudgetAuthorityService) =>
+      useFactory: async (prisma: PrismaService, budgetStore: BudgetStore) =>
         createManagedContactEnrichmentSafety({
           prisma,
           env: process.env,
           budgetStore,
-          authority,
-          grantConsumer: {
-            consumeVerifiedWorkspaceGrantInTransaction: (verified, tx) =>
-              authority.consumeVerifiedWorkspaceGrantInTransaction(verified, tx),
-          },
           buildBroker: (ports) =>
             buildToolBroker({
               sourcePolicyReader: sourcePolicyReaderFrom(prisma),
@@ -53,7 +47,7 @@ export const SHARED_POOL_RECALL_PORT = Symbol('SHARED_POOL_RECALL_PORT');
               ...(ports ? { contactEnrichment: ports } : {}),
             }),
         }),
-      inject: [PrismaService, TOOL_BUDGET_STORE, ExecutionBudgetAuthorityService],
+      inject: [PrismaService, TOOL_BUDGET_STORE],
     },
     {
       provide: TOOL_BROKER,

@@ -26,7 +26,6 @@ import {
 import { queryTaxonomyTerms, queryableIndustryNodes } from '../discovery/query-taxonomy-terms';
 import { discoverContactsCore } from '../discovery/contact-discovery-core';
 import { guessEmailsForRunCompany } from '../discovery/contact-stage-email-guess';
-import { createContactDiscoverySubBudget } from '../execution-budget/contact-discovery-budget';
 import { parseConfiguredLawfulBasis } from './backlog.activities';
 import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
 import { artifactSubjectSkipReason } from '../tools/artifact-subject-denial';
@@ -2745,13 +2744,6 @@ export function createDiscoveryActivities(deps: {
       skippedForLease?: number;
       /** Adapter diagnostics summed over companies (e.g. social fetch/blocked counters). */
       diagnostics?: Record<string, number>;
-      /** D7: the derived contact-stage sub-account and what it spent (bigints as decimal strings). */
-      contactBudget?: {
-        accountKey: string;
-        capMicrousd: string;
-        spentMicrousd: string;
-        exhausted: boolean;
-      };
       /** M3: automated email completion (kill switch on and the smtp_self verifier routed). */
       emailGuess?: {
         enabled: true;
@@ -2767,7 +2759,7 @@ export function createDiscoveryActivities(deps: {
     }> {
       const binding = await ensureRunBudget(args);
       // D5（2026-11-02 重校）：默认覆盖全部 fit=match 公司；25 家只是安全上限，
-      // 30 分钟活动窗口由下面的软时限保护，真正的停点由 D7 联系人预算给。
+      // 30 分钟活动窗口由下面的软时限保护。
       const limit = Math.min(
         Math.max(args.limit ?? MAX_CONTACT_DISCOVERY_COMPANIES, 1),
         MAX_CONTACT_DISCOVERY_COMPANIES,
@@ -2824,23 +2816,6 @@ export function createDiscoveryActivities(deps: {
           domain: domainById.get(lead.canonicalCompanyId) ?? null,
         }));
       });
-      // D7: contact discovery (social + email completion) runs against its own derived
-      // `contact.discovery` sub-account whose cap scales with this run's target companies, so it
-      // stops at its own ceiling instead of eating the run's query/profile/scoring budget.
-      const startStatus = targets.length
-        ? await budgets.status({
-            workspaceId: binding.scopeKey,
-            accountKey: binding.accountKey,
-          })
-        : null;
-      const contactBudget =
-        targets.length && startStatus
-          ? createContactDiscoverySubBudget({
-              runId: args.runId,
-              companyCount: targets.length,
-              startRemainingMicrousd: startStatus.remainingMicrousd,
-            })
-          : undefined;
       // M3 email_guess dual gate: the `email_guess` kill switch AND the deployment-level lawful
       // basis read above. No routed verifier means no probe (never a raw SMTP fallback).
       let emailVerifier: EmailVerificationAdapter | undefined;
@@ -2876,8 +2851,8 @@ export function createDiscoveryActivities(deps: {
         failed: 0,
       };
       // 覆盖全部匹配公司：并发 2 的工位池（逐家串行会让十几家×2.5 分钟越过 30 分钟活动窗口）。
-      // 窗口保护有两层：18 分钟软时限先停「新公司开工」，在飞的两家仍能收尾；家数上限只是
-      // 兜底，真正的停点通常是 D7 联系人预算。30 分钟 startToClose 超时会被判为 control stop
+      // 窗口保护有两层：18 分钟软时限先停「新公司开工」，在飞的两家仍能收尾；家数上限作为兜底。
+      // 30 分钟 startToClose 超时会被判为 control stop
       // 并让整个 run FAILED（fail-closed，discovery.run-failure.ts），所以宁可提前截断（PARTIAL）。
       // 截断语义不变：只停新公司，在飞公司完成收尾，绝不半途丢结果。
       const stageStartedAt = Date.now();
@@ -2890,10 +2865,6 @@ export function createDiscoveryActivities(deps: {
       };
       let nextIndex = 0;
       const processCompany = async (index: number, target: (typeof targets)[number]): Promise<void> => {
-        if (contactBudget?.exhausted()) {
-          truncate();
-          return;
-        }
         if (Date.now() - stageStartedAt >= CONTACT_DISCOVERY_SOFT_DEADLINE_MS) {
           truncate();
           return;
@@ -2903,17 +2874,6 @@ export function createDiscoveryActivities(deps: {
           // 会把整个 run 打成 FAILED（丢失 fit/signals 结果）。此处按其它阶段的同一口径停手。
           skippedForLease = Math.max(skippedForLease, targets.length - index);
           stop = true;
-          return;
-        }
-        // 并发下「开工前」也要复读 run 账户：另一工位可能已在飞时把账户打穿，
-        // 不能再往一个已耗尽的账本上发起新的公司。
-        const startStatus = await budgets.status({
-          workspaceId: binding.scopeKey,
-          accountKey: binding.accountKey,
-        });
-        contactBudget?.observe(startStatus.remainingMicrousd);
-        if (startStatus.exhausted) {
-          truncate();
           return;
         }
         let result: Awaited<ReturnType<typeof discoverContactsCore>> | undefined;
@@ -2929,7 +2889,6 @@ export function createDiscoveryActivities(deps: {
                 scopeKey: binding.scopeKey,
                 accountKey: binding.accountKey,
               },
-              ...(contactBudget ? { contactBudget } : {}),
               // Q25：run 内物化个人数据的审计归因（系统主体 + runId）。
               audit: {
                 actorId: `discovery-run:${args.runId}`,
@@ -2950,7 +2909,6 @@ export function createDiscoveryActivities(deps: {
           for (const [name, count] of Object.entries(result.diagnostics ?? {})) {
             diagnostics[name] = (diagnostics[name] ?? 0) + count;
           }
-          if (result.budgetTruncated) truncate();
         } catch (error) {
           if (isExecutionControlError(error)) throw error;
           failed += 1;
@@ -2959,18 +2917,7 @@ export function createDiscoveryActivities(deps: {
             `[discoverRunContacts] company ${target.canonicalCompanyId} failed: ${message.slice(0, 150)}`,
           );
         }
-        const runStatus = await budgets.status({
-          workspaceId: binding.scopeKey,
-          accountKey: binding.accountKey,
-        });
-        contactBudget?.observe(runStatus.remainingMicrousd);
-        if (runStatus.exhausted) {
-          truncate();
-          return;
-        }
-        // M3: complete missing named emails for this company. SMTP probes are priced at zero, so
-        // this step spends none of the D7 sub-budget; it is bounded by its own per-company probe
-        // allowance and never runs after the run account itself is exhausted.
+        // Email completion retains its own per-company probe allowance.
         if (!result || !emailVerifier || !target.domain) return;
         try {
           const guess = await guessEmailsForRunCompany(
@@ -3050,16 +2997,6 @@ export function createDiscoveryActivities(deps: {
         budgetTruncated,
         skippedForLease: skippedForLease || undefined,
         ...(Object.keys(diagnostics).length ? { diagnostics } : {}),
-        ...(contactBudget
-          ? {
-              contactBudget: {
-                accountKey: contactBudget.accountKey,
-                capMicrousd: contactBudget.capMicrousd.toString(),
-                spentMicrousd: contactBudget.spentMicrousd.toString(),
-                exhausted: contactBudget.exhausted(),
-              },
-            }
-          : {}),
         ...(emailVerifier ? { emailGuess: { enabled: true as const, ...emailGuess } } : {}),
       };
     },

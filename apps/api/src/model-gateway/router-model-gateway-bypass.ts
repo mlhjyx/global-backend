@@ -1,5 +1,4 @@
 import type { AiTraceSink } from "./ai-trace.sink";
-import { microusdFromTokens } from "./model-token-cost";
 import type { ModelProvider } from "./model-provider";
 import {
   ProviderHttpError,
@@ -16,22 +15,9 @@ import {
   assertStatelessModelCallLimits,
   assertStatelessTaskCallBudget,
   resolveBypassTechnicalBudgetCounter,
-  resolveLegacyExecutionBudgetMode,
   STATELESS_TASK_HARD_LIMITS,
   TechnicalTaskLimitExceededError,
-  type LegacyExecutionBudgetMode,
 } from "../execution-budget/legacy-execution-budget-mode";
-import type { TenantDailyCostBreaker } from "./tenant-daily-cost-breaker";
-
-export async function assertTenantDailyCostAllowed(
-  breaker: TenantDailyCostBreaker | undefined,
-  ctx: AiContext,
-  task: string,
-): Promise<void> {
-  if (!breaker) return;
-  await breaker.assertAllowed(ctx.workspaceId, task);
-}
-
 export function traceUsageFields(
   usage:
     | {
@@ -55,36 +41,6 @@ export function traceUsageFields(
       : {}),
     costUsd: usage?.costUsd,
   };
-}
-
-export function recordTenantDailyCostObserved(
-  breaker: TenantDailyCostBreaker | undefined,
-  ctx: AiContext,
-  result:
-    | {
-        readonly model?: string;
-        readonly usage?: {
-          readonly costUsd?: number;
-          readonly inputTokens?: number;
-          readonly outputTokens?: number;
-          readonly cachedInputTokens?: number;
-        };
-      }
-    | null
-    | undefined,
-  billed = true,
-): void {
-  if (!breaker || !billed) return;
-  const usage = result?.usage;
-  const explicitCost = usage?.costUsd;
-  if (typeof explicitCost === "number" && Number.isFinite(explicitCost) && explicitCost > 0) {
-    breaker.recordObservedSpend(ctx.workspaceId, explicitCost);
-    return;
-  }
-  const microusd = microusdFromTokens(usage, { model: result?.model });
-  if (microusd !== null && microusd > 0) {
-    breaker.recordObservedSpend(ctx.workspaceId, microusd / 1_000_000);
-  }
 }
 
 export function buildCachedStructuredOperationKey(
@@ -112,7 +68,6 @@ const DURABLE_BYPASS_RESULT_SCHEMAS = new Set<string>([
 
 export function isWorkspaceModelBudgetBypass(
   ctx: AiContext,
-  explicitMode?: LegacyExecutionBudgetMode,
 ): boolean {
   if (
     ctx.platformEgress ||
@@ -122,7 +77,7 @@ export function isWorkspaceModelBudgetBypass(
   ) {
     return false;
   }
-  return (explicitMode ?? resolveLegacyExecutionBudgetMode()) === "bypass";
+  return true;
 }
 
 export function resolveModelTaskTimeoutMs(
@@ -199,7 +154,6 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
     signal?: AbortSignal,
   ) => Promise<ModelResult<T>>;
   readonly trace: AiTraceSink | undefined;
-  readonly dailyCostBreaker?: TenantDailyCostBreaker;
   readonly counts: Map<string, number>;
   readonly maxCalls: number | undefined;
   readonly assertExternalActionAuthorized: (ctx: AiContext) => Promise<void>;
@@ -288,7 +242,6 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
       correlationId: ctx.correlationId,
       runId: ctx.runId,
     });
-    recordTenantDailyCostObserved(params.dailyCostBreaker, ctx, result);
     return result;
   } catch (err) {
     const failedUsage =
@@ -328,12 +281,6 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
       correlationId: ctx.correlationId,
       runId: ctx.runId,
     });
-    if (failedUsage) {
-      recordTenantDailyCostObserved(params.dailyCostBreaker, ctx, {
-        model: failedModel ?? input.model,
-        usage: failedUsage,
-      });
-    }
     throw err;
   }
 }

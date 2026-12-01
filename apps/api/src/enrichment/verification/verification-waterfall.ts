@@ -18,10 +18,9 @@ import {
  *  2) **二次确认**（providers[1]，通常 Emailable）：只在主验 VALID 时调用（双正规则——
  *     单验证器 positive 永不判 VALID）。
  *  3) **仲裁**（providers[2]，留位 ZeroBounce）：前两票未收敛（正负冲突、valid+risky/unknown）
- *     且还有预算时调用；矩阵照旧（负票优先、冲突未决绝不判 VALID）。
+ *     且还有调用次数时调用；矩阵照旧（负票优先、冲突未决绝不判 VALID）。
  *
- * 预算护栏：每个地址最多 maxCalls 次供应商调用（计划 §2.3.5.3：≤6，含解析与仲裁）、
- * 成本上限 maxCostMicrousd（达到即不再发起下一步）。调用前跑 beforeCall（限流/计数钩子）。
+ * 每个地址最多 maxCalls 次供应商调用（含解析与仲裁）。调用前可经 beforeCall 限流。
  *
  * 本模块不写库：调用方负责给每一步落事件账（每步一行，providerKey/成本/延迟各自记录），
  * 点状态用最终 resolved 的投票矩阵结果推进。
@@ -50,8 +49,6 @@ export interface VerificationWaterfallInput {
   authorizeExternalAction?: () => Promise<boolean>;
   /** 每个地址最多供应商调用次数（默认 6）。 */
   maxCalls?: number;
-  /** 本地址成本上限（微美元，累计）；达到即停止后续调用。 */
-  maxCostMicrousd?: number;
   /** 每步调用前的钩子（限流/计数）；抛错 = fail-fast 中止本次瀑布（限流器故障不静默续跑）。 */
   beforeCall?: (provider: EmailVerificationProvider) => Promise<void> | void;
 }
@@ -63,7 +60,7 @@ export type WaterfallStopReason =
   | 'settled'
   /** 供应商侧错误（网络/限流/5xx），本轮不再继续。 */
   | 'provider_error'
-  /** 调用次数或成本达到上限。 */
+  /** 调用次数达到上限。 */
   | 'budget'
   /** provider 列表耗尽。 */
   | 'exhausted';
@@ -122,10 +119,6 @@ export async function runVerificationWaterfall(
   ): Promise<VerificationWaterfallOutcome | null> => {
     if (!provider) return null;
     if (steps.length >= maxCalls) {
-      stopReason = 'budget';
-      return { resolved: resolveVerificationVotes(votesFrom(steps, input.priorVotes)), steps, providerCalls: steps.length, costMicrousd, stopReason };
-    }
-    if (input.maxCostMicrousd !== undefined && costMicrousd >= input.maxCostMicrousd) {
       stopReason = 'budget';
       return { resolved: resolveVerificationVotes(votesFrom(steps, input.priorVotes)), steps, providerCalls: steps.length, costMicrousd, stopReason };
     }

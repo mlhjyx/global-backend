@@ -81,7 +81,6 @@ export interface CampaignPlanInputBundle {
   readonly memoryBrief: { readonly text: string; readonly truncated: boolean };
   readonly limits: {
     readonly audienceSizeCap?: number;
-    readonly budgetCapMicros?: number;
     /** M2.2 有界重规划预算（0–2）；规划器必须把它原样写进 decisionPolicy.maxReplans。 */
     readonly maxReplans: number;
   };
@@ -261,16 +260,6 @@ export function campaignPlanSemanticIssues(
       message: `sizeCap 不得超过 ${bundle.limits.audienceSizeCap}`,
     });
   }
-  if (
-    bundle.limits.budgetCapMicros !== undefined &&
-    plan.budget.capMicros !== undefined &&
-    plan.budget.capMicros > bundle.limits.budgetCapMicros
-  ) {
-    issues.push({
-      path: 'budget.capMicros',
-      message: `capMicros 不得超过 ${bundle.limits.budgetCapMicros}`,
-    });
-  }
   if (plan.decisionPolicy.maxReplans !== bundle.limits.maxReplans) {
     issues.push({
       path: 'decisionPolicy.maxReplans',
@@ -356,7 +345,6 @@ export function createCampaignPlanningActivities(deps: {
         throw nonRetryable('CAMPAIGN_PLAN_INPUT_INVALID');
       }
       const audienceSizeCap = positiveInteger(args.audienceSizeCap, 1000);
-      let budgetCapMicros: number | undefined;
       if (args.budgetCapMicros !== undefined) {
         if (
           !Number.isSafeInteger(args.budgetCapMicros) ||
@@ -364,7 +352,6 @@ export function createCampaignPlanningActivities(deps: {
         ) {
           throw nonRetryable('CAMPAIGN_PLAN_INPUT_INVALID');
         }
-        budgetCapMicros = args.budgetCapMicros;
       }
       if (args.icpId !== undefined && !UUID.test(args.icpId)) {
         throw nonRetryable('CAMPAIGN_PLAN_INPUT_INVALID');
@@ -495,7 +482,6 @@ export function createCampaignPlanningActivities(deps: {
         memoryBrief: { text: brief.text, truncated: brief.truncated },
         limits: {
           ...(audienceSizeCap !== undefined ? { audienceSizeCap } : {}),
-          ...(budgetCapMicros !== undefined ? { budgetCapMicros } : {}),
           maxReplans,
         },
       };

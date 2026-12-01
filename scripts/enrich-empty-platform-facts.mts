@@ -9,13 +9,13 @@
  *
  * Usage:
  *   pnpm exec tsx --tsconfig apps/api/tsconfig.json scripts/enrich-empty-platform-facts.mts --dry-run [--limit=200] [--country=DE] [--json]
- *   pnpm exec tsx --tsconfig apps/api/tsconfig.json scripts/enrich-empty-platform-facts.mts --execute [--limit=200] [--country=DE] [--concurrency=6] [--max-cost-cny=10]
+ *   pnpm exec tsx --tsconfig apps/api/tsconfig.json scripts/enrich-empty-platform-facts.mts --execute [--limit=200] [--country=DE] [--concurrency=6]
  *
  * Safety:
  * - Defaults to `--dry-run` (zero outbound web fetches, zero LLM/embedding calls, zero DB writes).
  * - `--execute` requires a scoped non-`app_user` writer DB URL (`PLATFORM_WRITER_DATABASE_URL`,
  *   `CUSTOMER_WORKER_OPS_DATABASE_URL`, `EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE_URL`, or `DATABASE_URL`).
- * - Enforces public-unicast SSRF guards (`requestPublicHttp` / `crawlHtml`), `robots.txt`, and `--max-cost-cny`.
+ * - Enforces public-unicast SSRF guards (`requestPublicHttp` / `crawlHtml`), `robots.txt`.
  * - Never prints credentials, API keys, tokens, or personal emails; reports monetary figures in 人民币 (¥ CNY).
  */
 
@@ -316,7 +316,6 @@ function printUsage(): void {
       '  --limit=200           Max candidate rows to scan (1..5000, default 200)',
       '  --country=DE          Optional ISO-2 country filter (e.g. DE, NL, IT)',
       '  --concurrency=6       Bounded parallel company fetch/extract workers (1..16, default 6)',
-      '  --max-cost-cny=10     Hard budget ceiling in 人民币 ¥ CNY (default 10)',
       '  --usd-to-cny=7.2      USD->CNY conversion rate for budget tracking (default 7.2)',
       '  --json                Emit structured JSON summary',
       '  --help, -h            Show this help message and exit 0',
@@ -425,9 +424,8 @@ async function main(): Promise<void> {
         `[enrich-empty-facts] mode=${stats.mode} country=${stats.country ?? 'ALL'} ` +
           `scanned=${stats.scannedRows} enriched=${stats.enrichedCount} embedded=${stats.embeddedCount} ` +
           `skippedWafOrEmpty=${stats.skippedWafOrEmptyCount} skippedRobots=${stats.skippedRobotsCount} ` +
-          `skippedPii=${stats.skippedPiiRejectedCount} skippedCostCap=${stats.skippedCostCapCount} ` +
-          `errors=${stats.errorCount} cost=¥${stats.estimatedCostCny.toFixed(4)} / ¥${stats.maxCostCny.toFixed(2)} ` +
-          `costCapHit=${stats.costCapHit}`,
+          `skippedPii=${stats.skippedPiiRejectedCount} ` +
+          `errors=${stats.errorCount} cost=¥${stats.estimatedCostCny.toFixed(4)}`,
       );
     }
     if (stats.errorCount > 0 && stats.enrichedCount === 0) process.exitCode = 1;

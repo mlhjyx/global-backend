@@ -115,7 +115,6 @@ export class IcpRejudgeService {
       plan = planRejudgeBatches(candidates, {
         maxCompanies: normalized.maxCompanies,
         batchSize: normalized.batchSize,
-        costCapMicros: authority.capMicrousd ?? 0n,
       });
     } catch (error) {
       if (error instanceof RejudgePlanError) {
@@ -132,7 +131,7 @@ export class IcpRejudgeService {
       companyIds: batch.candidates.map((candidate) => candidate.canonicalCompanyId),
     }));
 
-    // Stage 2: consume the verified grant + write LeadRejudgeRequested outbox atomically in one transaction.
+    // Stage 2: bind the request and write LeadRejudgeRequested atomically.
     await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const icp = await tx.icpDefinition.findUnique({
         where: { id: icpId },

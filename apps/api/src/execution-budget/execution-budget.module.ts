@@ -10,8 +10,6 @@ import { WorkspaceTechnicalBudgetQuoteController } from './workspace-technical-b
 import { WorkspaceTechnicalBudgetQuoteService } from './workspace-technical-budget-quote';
 import { resolveWorkspaceTechnicalBudgetEnvelope } from './workspace-technical-budget-envelope';
 import { ExecutionBudgetPlatformWriterDatabaseModule } from './execution-budget-platform-writer.database';
-import { ExecutionBudgetWindowUsageController } from './execution-budget-window-usage.controller';
-import { ExecutionBudgetWindowUsageService } from './execution-budget-window-usage.service';
 
 @Module({
   imports: [
@@ -21,7 +19,6 @@ import { ExecutionBudgetWindowUsageService } from './execution-budget-window-usa
   ],
   controllers: [
     WorkspaceTechnicalBudgetQuoteController,
-    ExecutionBudgetWindowUsageController,
   ],
   providers: [
     {
@@ -32,7 +29,6 @@ import { ExecutionBudgetWindowUsageService } from './execution-budget-window-usa
     ExecutionBudgetAuthorityService,
     PlatformExecutionBudgetAuthorityIngestionService,
     ExecutionBudgetAuthorityReadinessContributors,
-    ExecutionBudgetWindowUsageService,
     {
       provide: WorkspaceTechnicalBudgetQuoteService,
       useFactory: () =>

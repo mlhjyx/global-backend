@@ -14,8 +14,6 @@
 import { Inject, Injectable, Optional } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import {
-  formatCny,
-  MICROUSD_PER_USD_SCALE,
   microusdToCny,
   resolveCnyPerUsd,
   roundCny,
@@ -23,7 +21,6 @@ import {
 import { PrismaService } from "../prisma/prisma.service";
 import {
   computeGatewayVariance,
-  DEFAULT_DRIFT_THRESHOLD_PCT,
   GATEWAY_SPEND_RECONCILIATION_PORT,
   HttpGatewaySpendReconciliationAdapter,
   type GatewayReconciliationSource,
@@ -31,8 +28,6 @@ import {
 } from "./gateway-spend-reconciliation.port";
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
-const DEFAULT_HARD_HOURLY_USD = 25;
-const DEFAULT_HARD_DAILY_USD = 100;
 
 export const BILLING_RECONCILIATION_ENV = Symbol("BILLING_RECONCILIATION_ENV");
 
@@ -164,97 +159,6 @@ export function reconcileThreeLedgers(input: {
   };
 }
 
-function parsePositiveUsdMicro(raw: string | undefined, fallbackUsd: number): number {
-  const trimmed = raw?.trim();
-  if (!trimmed) return Math.round(fallbackUsd * MICROUSD_PER_USD_SCALE);
-  const parsed = Number(trimmed);
-  return Number.isFinite(parsed) && parsed > 0
-    ? Math.max(1, Math.round(parsed * MICROUSD_PER_USD_SCALE))
-    : Math.round(fallbackUsd * MICROUSD_PER_USD_SCALE);
-}
-
-function parsePositiveMicro(raw: string | undefined): number | null {
-  const trimmed = raw?.trim();
-  if (!trimmed) return null;
-  const parsed = Number(trimmed);
-  return Number.isFinite(parsed) && parsed > 0 ? Math.max(1, Math.trunc(parsed)) : null;
-}
-
-/** 计算预充值积分钱包切换就绪状态（纯函数，只读观测，不修改任何运行开关）。 */
-export function evaluateWalletBillingReadiness(input: {
-  env: NodeJS.ProcessEnv;
-  fxRateCnyPerUsd: number;
-  staleReservedCount: number;
-  nullCostAiTraceCount: number;
-  driftAlert: boolean;
-}): WalletBillingReadiness {
-  const walletBillingEnabled =
-    (input.env.WALLET_BILLING_ENABLED ?? "").trim().toLowerCase() === "true";
-  const walletBillingMode: "enabled" | "disabled" = walletBillingEnabled
-    ? "enabled"
-    : "disabled";
-  const legacyExecutionBudgetMode: "bypass" | "enforce" =
-    (input.env.LEGACY_EXECUTION_BUDGET_MODE ?? "").trim().toLowerCase() === "bypass"
-      ? "bypass"
-      : "enforce";
-
-  const rawBreakerMode = (input.env.TENANT_HARD_COST_BREAKER_MODE ?? "").trim().toLowerCase();
-  const hardCostBreakerMode: "hard" | "soft_warn" =
-    rawBreakerMode === "soft_warn" || rawBreakerMode === "soft" ? "soft_warn" : "hard";
-  const hardCostBreakerActive = hardCostBreakerMode === "hard";
-
-  const hourlyMicro =
-    parsePositiveMicro(input.env.TENANT_HARD_HOURLY_MICROUSD_CAP) ??
-    parsePositiveUsdMicro(input.env.TENANT_HARD_HOURLY_USD_CAP, DEFAULT_HARD_HOURLY_USD);
-  const dailyMicro = Math.max(
-    hourlyMicro,
-    parsePositiveMicro(input.env.TENANT_HARD_DAILY_MICROUSD_CAP) ??
-      parsePositiveUsdMicro(input.env.TENANT_HARD_DAILY_USD_CAP, DEFAULT_HARD_DAILY_USD),
-  );
-  const hardCostHourlyCapCny = microusdToCny(hourlyMicro, input.fxRateCnyPerUsd, 2);
-  const hardCostDailyCapCny = microusdToCny(dailyMicro, input.fxRateCnyPerUsd, 2);
-
-  const blockers: string[] = [];
-  if (!hardCostBreakerActive) {
-    blockers.push("单租户硬技术熔断阀当前处于软告警（soft_warn），切换钱包前请恢复 hard 模式。");
-  }
-  if (input.staleReservedCount > 0) {
-    blockers.push(
-      `存在 ${input.staleReservedCount} 条超 2 小时未结算预占（RESERVED）记录，请先清收后再切换预充值钱包。`,
-    );
-  }
-  if (input.nullCostAiTraceCount > 0) {
-    blockers.push(
-      `窗口内存在 ${input.nullCostAiTraceCount} 条无单价记录的 AI 调用，请补齐模型价格表。`,
-    );
-  }
-  if (input.driftAlert) {
-    blockers.push(`引擎记账与网关实耗偏差超过 ${DEFAULT_DRIFT_THRESHOLD_PCT}% 阈值，请先完成核账。`);
-  }
-
-  const readyForWalletCutover = blockers.length === 0;
-  const zhSummary = walletBillingEnabled
-    ? `预充值积分钱包已启用；硬熔断阀上限 ${formatCny(hardCostHourlyCapCny, 2)}/时、${formatCny(hardCostDailyCapCny, 2)}/日。`
-    : readyForWalletCutover
-      ? `钱包当前处于关闭（只读观测）状态，各项对账与熔断前置条件已就绪（硬上限 ${formatCny(hardCostHourlyCapCny, 2)}/时、${formatCny(hardCostDailyCapCny, 2)}/日），经审批后可开启 WALLET_BILLING_ENABLED。`
-      : `钱包当前处于关闭状态，尚有 ${blockers.length} 项切换阻塞待处理（硬上限 ${formatCny(hardCostHourlyCapCny, 2)}/时、${formatCny(hardCostDailyCapCny, 2)}/日）。`;
-
-  return {
-    walletBillingMode,
-    walletBillingEnabled,
-    legacyExecutionBudgetMode,
-    hardCostBreakerActive,
-    hardCostBreakerMode,
-    hardCostHourlyCapCny,
-    hardCostDailyCapCny,
-    staleReservedCount: input.staleReservedCount,
-    nullCostAiTraceCount: input.nullCostAiTraceCount,
-    readyForWalletCutover,
-    blockers,
-    zhSummary,
-  };
-}
-
 @Injectable()
 export class BillingReconciliationService {
   private readonly gatewayPort: GatewaySpendReconciliationPort;
@@ -353,14 +257,6 @@ export class BillingReconciliationService {
       gatewaySource: gatewayResult.source,
       gatewayActualCostCny: gatewayResult.actualCostCny,
     });
-    const walletReadiness = evaluateWalletBillingReadiness({
-      env: this.env,
-      fxRateCnyPerUsd,
-      staleReservedCount,
-      nullCostAiTraceCount: aiTraceRow?.null_cost_rows ?? 0,
-      driftAlert: variance.driftAlert,
-    });
-
     return {
       from: input.from ?? null,
       to: input.to ?? null,
@@ -415,7 +311,21 @@ export class BillingReconciliationService {
       driftAlert: variance.driftAlert,
       driftAlertReason: variance.driftAlertReason,
       internalLedgerVarianceCny: roundCny(aiTraceCostCny - usageLedgerCostCny, 4),
-      walletReadiness,
+      // This block remains in the response while the SaaS operations UI consumes it.
+      walletReadiness: {
+        walletBillingMode: "disabled",
+        walletBillingEnabled: false,
+        legacyExecutionBudgetMode: "bypass",
+        hardCostBreakerActive: false,
+        hardCostBreakerMode: "soft_warn",
+        hardCostHourlyCapCny: 0,
+        hardCostDailyCapCny: 0,
+        staleReservedCount,
+        nullCostAiTraceCount: aiTraceRow?.null_cost_rows ?? 0,
+        readyForWalletCutover: false,
+        blockers: ["预充值钱包切换已退役。"],
+        zhSummary: "余额与成本熔断已退役。历史用量和费用继续供对账查询。",
+      },
       sources: {
         aiTraceTable: "ai_trace",
         usageTable: "usage_ledger",

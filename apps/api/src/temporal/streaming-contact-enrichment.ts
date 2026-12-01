@@ -7,7 +7,6 @@ import type { ExecutionBudgetBinding } from '../execution-budget/execution-budge
 import {
   buildStreamingL2CompanyBypassBudgetScope,
   getActiveBypassTechnicalBudgetScope,
-  isLegacyExecutionBudgetBypass,
   withBypassTechnicalBudgetScope,
 } from '../execution-budget/legacy-execution-budget-mode';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -34,14 +33,13 @@ export function resolveStreamingContactDiscoveryLawfulBasis(
 
 /**
  * Runs one streaming L2 company's contact discovery/enrichment inside its own
- * per-company stateless technical-budget scope when `LEGACY_EXECUTION_BUDGET_MODE=bypass`.
- * No-op in `enforce` mode and idempotent when nested inside an already-matching scope.
+ * per-company stateless technical-budget scope for tenant execution.
+ * Idempotent when nested inside an already-matching scope.
  */
 export function runWithStreamingL2BypassBudgetScope<T>(
   scope: { readonly workspaceId: string; readonly runId: string; readonly companyId: string },
   fn: () => Promise<T>,
 ): Promise<T> {
-  if (!isLegacyExecutionBudgetBypass()) return fn();
   const budgetScope = buildStreamingL2CompanyBypassBudgetScope(scope);
   const active = getActiveBypassTechnicalBudgetScope();
   if (
@@ -76,7 +74,6 @@ export async function enrichMatchedStreamingCompany(
   const configured = parseConfiguredLawfulBasis(providerConfig);
   if (!configured) return;
   const scope = { workspaceId, runId, companyId };
-  const bypass = isLegacyExecutionBudgetBypass();
   const job = await prisma.withWorkspace(workspaceId, (tx) => tx.discoveryCompanyJob.findFirst({
     where: {
       workspaceId,
@@ -87,17 +84,13 @@ export async function enrichMatchedStreamingCompany(
     },
     select: { contactEnrichmentStatus: true },
   }));
-  if (!job || (!bypass && job.contactEnrichmentStatus !== null)) return;
+  if (!job) return;
   const execute = async () => {
     const run = await budgetStore.status({ workspaceId: binding.scopeKey, accountKey: binding.accountKey });
     const lawfulBasis = stampLawfulBasis(configured, `discovery-run:${runId}`, new Date().toISOString());
     return executeContactEnrichmentSafetyActivity(safety, { ...scope, binding, lawfulBasis, remainingMicrousd: run.remainingMicrousd });
   };
-  if (bypass) {
-    await runWithStreamingL2BypassBudgetScope(scope, () =>
-      runBypassStreamingContactEnrichment(prisma, scope, execute),
-    );
-    return;
-  }
-  await execute();
+  await runWithStreamingL2BypassBudgetScope(scope, () =>
+    runBypassStreamingContactEnrichment(prisma, scope, execute),
+  );
 }

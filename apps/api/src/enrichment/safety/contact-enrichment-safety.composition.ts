@@ -1,6 +1,5 @@
 import { createHash } from "node:crypto";
 import { assertPiiKeyConfigured } from "../../compliance/pii-crypto";
-import { isLegacyExecutionBudgetBypass } from "../../execution-budget/legacy-execution-budget-mode";
 import { createBypassContactEnrichmentSafetyExecutor } from "./contact-enrichment-bypass-executor";
 import { genericArtifactStorageConfig } from "../../durable-results/artifact/generic-operation-artifact.storage-config";
 import { GenericOperationArtifactService } from "../../durable-results/artifact/generic-operation-artifact.service";
@@ -787,8 +786,6 @@ export async function createManagedContactEnrichmentSafety(input: {
   prisma: ContactEnrichmentPreparationDeps['prisma'] & import('../../prisma/prisma.service').PrismaService;
   env?: NodeJS.ProcessEnv;
   budgetStore: BudgetStore;
-  authority: ContactEnrichmentSafetyRuntimeDeps['authority'];
-  grantConsumer: ContactEnrichmentSafetyRuntimeDeps['grantConsumer'];
   buildBroker: (ports?: ContactEnrichmentSafetyToolDeps) => ExecutionBroker;
 }): Promise<ManagedContactEnrichmentSafety> {
   const env = input.env ?? process.env;
@@ -847,54 +844,19 @@ export async function createManagedContactEnrichmentSafety(input: {
     };
   } catch {
     ports = undefined;
-    artifacts = undefined;
   }
   let broker: ExecutionBroker;
   try {
     broker = input.buildBroker(ports);
   } catch {
     broker = input.buildBroker(undefined);
-    if (!isLegacyExecutionBudgetBypass(env)) {
-      return { broker, unavailableReason: 'GOVERNANCE_PENDING' };
-    }
   }
-  if (isLegacyExecutionBudgetBypass(env)) {
-    return {
-      broker,
-      service: createBypassContactEnrichmentSafetyExecutor({ prisma, env, broker }),
-    };
-  }
-  if (!ports || !artifacts) return { broker, unavailableReason: 'ARTIFACT_UNAVAILABLE' };
-  try {
-    const runtime = createContactEnrichmentSafetyRuntime({
-      prisma,
-      authority: input.authority,
-      broker,
-      grantConsumer: input.grantConsumer,
-      guards: createSqlEnrichmentStepGuards(prisma, env),
-      store: createSqlEnrichmentDomainCommitStore(prisma, env),
-      artifacts,
-      finderMaterializer: contactEmailFindMaterializer,
-      finderMaterializers: {
-        'contact-email-find-hunter/v1': contactEmailFindMaterializer,
-        'contact-email-find-prospeo/v1': contactEmailFindProspeoMaterializer,
-      },
-      budgets: input.budgetStore,
-      loadTrustedInput: (stepId, context, deriveOnly = true) => ports!.loadTrustedInput(stepId, { workspaceId: context.workspaceId, runId: 'safety', purpose: 'enrichment', authorizeExternalAction: async () => true, artifactSubject: { subjectType: 'contact', subjectId: '00000000-0000-4000-8000-000000000000' } }, deriveOnly),
-      prepare: createContactEnrichmentSafetyPreparer({ prisma, env, broker }),
-      authorizeRecovery: async (context, companyId) => prisma.withWorkspace(context.workspaceId, async (tx) => {
-        const company = await tx.canonicalCompany.findUnique({ where: { id: companyId }, select: { status: true } });
-        if (!company || company.status === 'SUPPRESSED') return false;
-        const contact = await tx.canonicalContact.findFirst({ where: { companyId }, select: { id: true } });
-        return contact ? contactMayUseExternalProcessing(tx, { workspaceId: context.workspaceId, contactId: contact.id }) : false;
-      }),
-      env,
-    });
-    return { broker, service: runtime.service };
-  } catch {
-    return { broker, unavailableReason: 'GOVERNANCE_PENDING' };
-  }
+  return {
+    broker,
+    service: createBypassContactEnrichmentSafetyExecutor({ prisma, env, broker }),
+  };
 }
+
 export async function createWorkerContactEnrichmentSafety(input: {
   prisma: ContactEnrichmentPreparationDeps['prisma'] & import('../../prisma/prisma.service').PrismaService;
   budgetStore: BudgetStore;
@@ -904,8 +866,6 @@ export async function createWorkerContactEnrichmentSafety(input: {
     prisma: input.prisma,
     env: process.env,
     budgetStore: input.budgetStore,
-    authority: { verifyWorkspaceGrant: async () => { throw new Error('WORKER_HTTP_GRANT_UNAVAILABLE'); } },
-    grantConsumer: { consumeVerifiedWorkspaceGrantInTransaction: async () => { throw new Error('WORKER_HTTP_GRANT_UNAVAILABLE'); } },
     buildBroker: (ports) => buildToolBroker({ sourcePolicyReader: input.sourcePolicyReader, budgetStore: input.budgetStore, prisma: input.prisma, ...(ports ? { contactEnrichment: ports } : {}) }),
   });
 }

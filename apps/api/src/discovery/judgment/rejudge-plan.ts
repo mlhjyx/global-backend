@@ -1,9 +1,9 @@
 /**
  * 存量重判批次的规划器（P3 J21；设计 §4.3.9 J21）。
  *
- * 只做确定性规划：给定候选（公司 × ACTIVE ICP）与预算参数，产出有界批次、
+ * 只做确定性规划：给定候选（公司 × ACTIVE ICP）与批次参数，产出有界批次、
  * 估算成本、并按「有域名优先」排序。真正的模型调用由发车后的 worker 执行，
- * 本模块与 CLI 保证**执行前**就能回答：这一批会给谁判、多少钱、会不会超帽。
+ * 成本估算供显示和离线操作员规划。
  */
 
 export const REJUDGE_DEFAULT_BATCH_SIZE = 25;
@@ -35,7 +35,8 @@ export interface RejudgeBatch {
 
 export interface PlanRejudgeOptions {
   batchSize?: number;
-  costCapMicros: bigint;
+  /** Explicit estimate ceiling used by the standalone operator planning CLI. */
+  costCapMicros?: bigint;
   maxCompanies?: number;
 }
 
@@ -61,8 +62,7 @@ export function orderRejudgeCandidates(
 }
 
 /**
- * 规划批次：总估算成本超帽时**拒绝规划**（RejudgePlanError），
- * 不静默截断——截断会让「重判完成率」变成假指标；要少判就显式调低 maxCompanies。
+ * 规划批次并估算成本。候选数量由 maxCompanies 决定。
  */
 export function planRejudgeBatches(
   candidates: readonly RejudgeCandidate[],
@@ -75,7 +75,7 @@ export function planRejudgeBatches(
       `batchSize must be 1..200 (got ${batchSize})`,
     );
   }
-  if (options.costCapMicros <= 0n) {
+  if (options.costCapMicros !== undefined && options.costCapMicros <= 0n) {
     throw new RejudgePlanError(
       'REJUDGE_COST_CAP_INVALID',
       'costCapMicros must be positive',
@@ -85,7 +85,7 @@ export function planRejudgeBatches(
   const limited =
     options.maxCompanies === undefined ? ordered : ordered.slice(0, options.maxCompanies);
   const estimated = BigInt(limited.length) * REJUDGE_ESTIMATED_COST_MICROS_PER_COMPANY;
-  if (estimated > options.costCapMicros) {
+  if (options.costCapMicros !== undefined && estimated > options.costCapMicros) {
     throw new RejudgePlanError(
       'REJUDGE_COST_CAP_EXCEEDED',
       `estimated ${estimated} micros exceeds cap ${options.costCapMicros} micros ` +

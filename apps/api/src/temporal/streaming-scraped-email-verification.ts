@@ -49,10 +49,6 @@ import {
   PrismaCircuitBreakerStore,
   type CircuitBreakerStore,
 } from '../enrichment/waterfall/circuit-breaker';
-import {
-  getProcessTenantHardCostBreaker,
-  type TenantHardCostBreaker,
-} from '../execution-budget/tenant-hard-cost-breaker';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { ExecutionBroker } from '../tools/tool-contract';
 
@@ -64,7 +60,6 @@ export const OFFICIAL_SCRAPED_EMAIL_SOURCES = [
 
 const OFFICIAL_SCRAPED_SOURCE_SET = new Set<string>(OFFICIAL_SCRAPED_EMAIL_SOURCES);
 const DEFAULT_MAX_EMAILS_PER_COMPANY = 6;
-const DEFAULT_MAX_COMPANY_VERIFY_COST_MICROUSD = 50_000;
 
 export interface ScrapedEmailVerificationSummary {
   readonly selected: number;
@@ -230,7 +225,6 @@ export async function verifyDirectlyScrapedCompanyEmails(
     readonly providers?: EmailVerificationProvider[];
     readonly catchAllResolver?: EmailVerificationProvider | null;
     readonly circuits?: CircuitBreakerStore;
-    readonly hardCostBreaker?: TenantHardCostBreaker;
     readonly now?: () => Date;
     readonly actorId?: string;
   },
@@ -240,23 +234,16 @@ export async function verifyDirectlyScrapedCompanyEmails(
     readonly companyId: string;
     readonly lawfulBasis?: LawfulBasis;
     readonly maxEmails?: number;
-    readonly maxCostMicrousd?: number;
   },
 ): Promise<ScrapedEmailVerificationSummary> {
   const now = deps.now ?? (() => new Date());
   const actorId = deps.actorId ?? 'streaming-l2-verify';
   const circuits =
     deps.circuits ?? new PrismaCircuitBreakerStore(deps.prisma as unknown as PrismaClient);
-  const hardCostBreaker = deps.hardCostBreaker ?? getProcessTenantHardCostBreaker();
   const maxEmails = Math.max(
     1,
     Math.min(10, Math.trunc(input.maxEmails ?? DEFAULT_MAX_EMAILS_PER_COMPANY)),
   );
-  const maxCostMicrousd = Math.max(
-    0,
-    Math.trunc(input.maxCostMicrousd ?? DEFAULT_MAX_COMPANY_VERIFY_COST_MICROUSD),
-  );
-
   const summary = {
     selected: 0,
     verified: 0,
@@ -353,7 +340,6 @@ export async function verifyDirectlyScrapedCompanyEmails(
   };
 
   for (const point of candidates) {
-    if (summary.costMicrousd >= maxCostMicrousd) break;
 
     let email: string;
     let contactFullName: string;
@@ -496,22 +482,7 @@ export async function verifyDirectlyScrapedCompanyEmails(
       runId: input.runId,
       priorVotes,
       maxCalls: 2,
-      maxCostMicrousd: Math.max(0, maxCostMicrousd - summary.costMicrousd),
-      beforeCall: async (provider) => {
-        await hardCostBreaker.assertAllowed({
-          workspaceId: input.workspaceId,
-          operation: `verify:${provider.key}`,
-        });
-      },
     });
-
-    if (outcome.costMicrousd > 0) {
-      await hardCostBreaker.recordSpend({
-        workspaceId: input.workspaceId,
-        observedMicrousd: outcome.costMicrousd,
-        operation: 'verify:streaming-l2',
-      });
-    }
 
     const circuitNow = now();
     for (const step of outcome.steps) {

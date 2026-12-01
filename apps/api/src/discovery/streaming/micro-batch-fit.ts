@@ -1,6 +1,5 @@
 import { getTask } from '../../ai-tasks/task-registry';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
-import { isTenantTechnicalCostCapError } from '../../execution-budget/tenant-hard-cost-breaker';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
 import {
   withUntrustedWebContentGuard,
@@ -417,7 +416,7 @@ export async function runMicroBatchStreamingFit(
           }
         }
       } catch (error) {
-        if (isExecutionControlError(error) || isTenantTechnicalCostCapError(error)) {
+        if (isExecutionControlError(error)) {
           throw error;
         }
         // Recoverable batch output failure -> escalate individual items to strong tier.

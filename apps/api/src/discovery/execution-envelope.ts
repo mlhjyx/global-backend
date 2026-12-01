@@ -4,10 +4,8 @@
  * limits, balances, prices or commercial entitlements.
  *
  * 获客挖掘 vNext（2026-11-10 计划 §3 W1）：`DISCOVERY_UNCAPPED` 打开时，本文件里
- * 标为「产品帽」的常量改为**防爆安全界**——env 可调、默认远高于客户余额可支付量级。
- * 真正的收紧条件落在执行预算：quote 只给估算包络上界，签发侧以
- * Grant cap = min(估算包络, 客户可用余额) 钳制，账本逐次 reserve/settle，
- * 余额耗尽（EXECUTION_BUDGET_AUTHORITY_EXHAUSTED）是唯一停止条件。
+ * 标为「产品帽」的常量切换到更高的安全上界。
+ * 时间盒与固定调用次数仍由对应阶段分别约束。
  * 限流与出口治理（ToolBroker source_policy、rate limit）不属于产品帽，不随开关变化。
  * 开关默认 off（行为与 2026-11-10 前逐字节一致），畸形值一律回退 off。
  */
@@ -121,8 +119,7 @@ export const MAX_DISCOVERY_WATCH_COMPANIES = 12 as const;
 // Contact stage: `discoverRunContacts` runs inside the 30-minute start-to-close
 // activity window (discovery.workflow.ts signalActs). Two companies are in
 // flight at a time and the soft deadline stops claiming new ones so the pair
-// in flight can finish inside the window; the hard count is only a safety
-// bound because the D7 sub-budget usually truncates earlier.
+// in flight can finish inside the window. The company count is a separate bound.
 export const CONTACT_DISCOVERY_COMPANY_CONCURRENCY = 2 as const;
 export const MAX_CONTACT_DISCOVERY_COMPANIES = 25 as const;
 /**
@@ -182,4 +179,3 @@ export const ENRICH_SOFT_DEADLINE_MS = 600_000 as const;
 /** run 内最多对 25 家公司触发富集（计划 §2.3.4.7）。 */
 export const MAX_RUN_ENRICH_COMPANIES = 25 as const;
 /** run 内单公司富集的预算上限（$0.50）：调用计数上限之外的第二道钱闸。 */
-export const ENRICH_COMPANY_BUDGET_CAP_MICROUSD = 500_000 as const;

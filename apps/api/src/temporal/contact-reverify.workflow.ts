@@ -18,7 +18,7 @@ export interface ContactReverifySweepInput {
  * 无平台预算 authority：Schedule 默认暂停、启用是运维显式决定，且活动自带三重门——
  * data_provider.millionverifier=ENABLED（kill switch）+ source_policy 已登记 +
  * MILLIONVERIFIER_API_KEY；任一不满足则零调用、返回 skipped。每日成本由
- * CONTACT_REVERIFY_MAX_COST_MICROUSD 硬上限（默认 $5/轮）约束。
+ * 批量大小和供应商调用速率仍受配置约束。
  */
 export async function contactReverifySweepWorkflow(
   input: ContactReverifySweepInput = {},
