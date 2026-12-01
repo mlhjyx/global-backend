@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { readWorkflowYaml } from "./governance-ci-downgrade.mjs";
+import { JSON_SCHEMA, load } from "js-yaml";
 import {
   SHA_40,
   asArray,
@@ -17,7 +17,7 @@ const MAX_CHECK_NAMES = 10_000;
 const UNKNOWN = Symbol("unknown check name segment");
 
 function workflowJobs(text) {
-  const document = readWorkflowYaml(text, { typed: true });
+  const document = load(text, { schema: JSON_SCHEMA });
   if (!isObject(document?.jobs)) throw new Error("expected a jobs mapping");
   const jobs = new Map();
   for (const [id, job] of Object.entries(document.jobs)) {

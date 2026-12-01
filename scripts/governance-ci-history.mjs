@@ -5,11 +5,9 @@ import { appendFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 export const AGGREGATE_JOB_NAME = "build · typecheck · test";
-export const SCOPE_JOB_NAME = "renderer visual scope";
 export const SCOPE_GUARD_STEP_NAME =
   "Fail closed when renderer scope evaluation did not succeed";
 export const OPTIONAL_NON_PR_JOBS = Object.freeze(new Set(["main buildcache"]));
-export const RERUN_APPROVAL_LABEL = "ci-test-rerun-approved";
 export const BREAKING_WAIVER_LABEL = "breaking-change-approved";
 export const BREAKING_STEP_NAMES = new Set([
   "oasdiff breaking（事件基线）",
@@ -23,106 +21,6 @@ export const SCOPE_KEYS = Object.freeze([
   "run_visual",
   "run_temporal_go",
 ]);
-
-export const SETUP_STEPS = Object.freeze(
-  new Set([
-    "Set up job",
-    "Complete job",
-    "Initialize containers",
-    "Stop containers",
-    "Checkout",
-    "Post Checkout",
-    "Install (frozen lockfile)",
-    "Pre-pull pgvector image（platform-signed-revocation 使用 --pull=never）",
-    "Refresh runtime OCI buildcache",
-    "Refresh manufacturer MinIO buildcache",
-    "Build oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b",
-    "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-    "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-    "Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
-    "Post Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
-    "Run pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413",
-    "Post Run pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413",
-  ]),
-);
-
-export const REQUIRED_STEPS = Object.freeze(
-  new Set([
-    "Detect heavy-gate inputs（renderer visual · Temporal server · OCI runtime）",
-    "ADR-003 platform_shared boundary & Outbox PG NOTIFY wakeup on PostgreSQL",
-    "API Postgres suite coverage gate（G15）",
-    "Build API",
-    "Build API（部分单测读取 apps/api/dist 产物）",
-    "Build and inspect immutable OCI runtime",
-    "Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）",
-    "Build（nest build = tsc 全量类型检查）",
-    "ContractGraph extractor tests and deterministic full-repository gate",
-    "DB test manifest spec",
-    "Development candidate trust and conservative budget contracts",
-    "Discovery company materialization activation on PostgreSQL",
-    "Discovery run pool cap on PostgreSQL",
-    "Docs freshness spec",
-    "Docs governance（structure · links · status · evidence）",
-    "Docs-only fast path（契约面未变化）",
-    "Drift check（提交的 openapi.json 必须与代码一致且被跟踪）",
-    "Export OpenAPI（code-first 单一真值）",
-    "Fail closed when any parallel build or test lane did not succeed",
-    "Fail closed when renderer scope evaluation did not succeed",
-    "File and complexity budget gate（G9）",
-    "Generate and verify API build attestation",
-    "Generic operation artifact subject RLS on PostgreSQL",
-    "Governance tables read-only for app_user on PostgreSQL",
-    "Isolated DB tests（self-provisioned pgvector）",
-    "Lint（eslint flat config，typescript-eslint）",
-    "Manufacturer HTML producer, Broker, PostgreSQL and MinIO contract",
-    "Market candidate generation controlled protocol on PostgreSQL",
-    "Market candidate persistence and feedback on PostgreSQL",
-    "Memory control transaction tests",
-    "Migrate service database",
-    "Migration integrity gate（G2）",
-    "Module dependency boundary gate（G16）",
-    "Native Temporal reader server（verified modules · offline race · build）",
-    "Platform schedule config internal_db Kill Switch & ACL on PostgreSQL",
-    "Prepare SaaS consumer comparison and producer diff（每个 PR）",
-    "Prisma drift gate（datamodel ⇄ migrations，基线允许清单）",
-    "Prisma generate",
-    "Prisma generate（build/test 依赖 @prisma/client 类型）",
-    "Prisma generate（multilingual smoke 依赖 apps/api/dist 类型）",
-    "Prisma generate（test 依赖 @prisma/client 类型）",
-    "Publish breaking comparison report",
-    "RLS catalog gate（G5）",
-    "Raw SQL parameter types on PostgreSQL",
-    "Raw source company-site policy on PostgreSQL",
-    "Read SaaS migration approval",
-    "Read immutable base contract",
-    "Record breaking change approval",
-    "Report and enforce SaaS consumer compatibility",
-    "Renderer contract tests",
-    "Renderer fixture Astro build matrix",
-    "Renderer multilingual smoke build",
-    "Renderer qualified component visual regression（375 · 768 · 1440）",
-    "Renderer read-only OCI smoke",
-    "Run-event seq advisory lock on PostgreSQL",
-    "Runtime lease principal PostgreSQL permissions",
-    "Sanctions operator refresh on PostgreSQL",
-    "Service-backed DB tests",
-    "Site Builder isolated zero-dispatch evaluation boundary",
-    "Spectral lint（error 级即失败）",
-    "Suppression lock Prisma PostgreSQL semantics",
-    "Test（vitest 纯单测）",
-    "Unsafe raw SQL gate（G17）",
-    "Upload producer contract diff（每个 PR）",
-    "Validate scope outputs",
-    "Verify build and test steps left the tree clean",
-    "Verify unit tests left the tree clean",
-    "Worker fail-closed runtime smoke",
-    "app_user table privileges on PostgreSQL",
-    "oasdiff breaking（SaaS 消费面）",
-    "oasdiff breaking（SaaS 消费面已获批豁免）",
-    "oasdiff breaking（事件基线）",
-    "oasdiff breaking（已获批豁免比较）",
-  ]),
-);
 
 export const REQUIRED_CURRENT_JOBS = Object.freeze([
   "renderer visual scope",
@@ -149,235 +47,30 @@ const DB_SHARD_NAMES = Object.freeze([
 const UNEXPANDED_DB_MATRIX_NAME = "db tests · isolated ${{ matrix.shard }}/2";
 const UNEXPANDED_UNIT_MATRIX_NAME = "unit tests · ${{ matrix.shard }}/4";
 
-function cleanStepScalar(raw) {
-  const trimmed = String(raw ?? "")
-    .replace(/\s+#.*$/, "")
-    .trim();
-  if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
-  ) {
-    return trimmed.slice(1, -1);
-  }
-  return trimmed;
-}
-
-export function validateWorkflowStepClassification(ciText) {
-  for (const step of SETUP_STEPS) {
-    assert.ok(
-      !REQUIRED_STEPS.has(step),
-      `step overlaps SETUP_STEPS and REQUIRED_STEPS: ${step}`,
-    );
-  }
-  const lines = String(ciText ?? "").split(/\r?\n/);
-  const jobsStart = lines.findIndex((line) => /^jobs:\s*$/.test(line));
-  assert.notEqual(jobsStart, -1, "ci.yml missing jobs: block");
-
-  let currentJobId = null;
-  let inSteps = false;
-  let pendingStep = null;
-  const applyField = (target, key, rawValue) => {
-    const val = cleanStepScalar(rawValue);
-    if (key === "name" && val) {
-      target.name = val;
-    } else if (key === "uses" && val) {
-      target.uses = val;
-    } else if (key === "run") {
-      target.hasRun = true;
-      target.runHint = val;
-    }
-  };
-
-  const checkPending = () => {
-    if (!pendingStep || currentJobId === "build-test") {
-      pendingStep = null;
-      return;
-    }
-    if (pendingStep.hasRun && !pendingStep.name) {
-      assert.fail(
-        `ci.yml job ${currentJobId} has an unnamed run step (${pendingStep.runHint || "<multiline>"}); give it an explicit name and register it in SETUP_STEPS or REQUIRED_STEPS`,
-      );
-    }
-    const runtimeName =
-      pendingStep.name ??
-      (pendingStep.uses ? `Run ${pendingStep.uses}` : null);
-    assert.ok(
-      runtimeName,
-      `step in ${currentJobId} has neither name nor uses`,
-    );
-    assert.ok(
-      SETUP_STEPS.has(runtimeName) || REQUIRED_STEPS.has(runtimeName),
-      `ci.yml job ${currentJobId} step "${runtimeName}" must be registered in SETUP_STEPS or REQUIRED_STEPS`,
-    );
-    if (pendingStep.uses) {
-      if (pendingStep.uses.startsWith("oasdiff/oasdiff-action/")) {
-        const buildName = `Build ${pendingStep.uses}`;
-        assert.ok(
-          SETUP_STEPS.has(buildName),
-          `ci.yml Docker action step in ${currentJobId} must register "${buildName}" in SETUP_STEPS`,
-        );
-      }
-      if (
-        pendingStep.uses.startsWith("actions/checkout@") ||
-        pendingStep.uses.startsWith("actions/setup-node@") ||
-        pendingStep.uses.startsWith("pnpm/action-setup@")
-      ) {
-        const postName = pendingStep.name
-          ? `Post ${pendingStep.name}`
-          : `Post Run ${pendingStep.uses}`;
-        assert.ok(
-          SETUP_STEPS.has(postName),
-          `ci.yml post-action step "${postName}" in ${currentJobId} must be registered in SETUP_STEPS`,
-        );
-      }
-    }
-    pendingStep = null;
-  };
-
-  for (let i = jobsStart + 1; i < lines.length; i += 1) {
-    const line = lines[i];
-    if (line && !/^\s/.test(line) && !line.startsWith("#")) break;
-    if (/^\s*#/.test(line)) continue;
-    const jobMatch = line.match(/^ {2}([A-Za-z0-9_-]+):\s*$/);
-    if (jobMatch) {
-      checkPending();
-      currentJobId = jobMatch[1];
-      inSteps = false;
-      continue;
-    }
-    const propMatch = line.match(/^ {4}([A-Za-z0-9_-]+):/);
-    if (propMatch) {
-      checkPending();
-      inSteps = propMatch[1] === "steps";
-      continue;
-    }
-    if (!inSteps) continue;
-    const itemMatch = line.match(/^ {6}-\s*([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
-    if (itemMatch) {
-      checkPending();
-      pendingStep = { name: null, uses: null, hasRun: false, runHint: "" };
-      applyField(pendingStep, itemMatch[1], itemMatch[2]);
-      continue;
-    }
-    if (pendingStep) {
-      const subMatch = line.match(/^ {8}([A-Za-z0-9_-]+):\s*(.*?)\s*$/);
-      if (subMatch) {
-        applyField(pendingStep, subMatch[1], subMatch[2]);
-      }
-    }
-  }
-  checkPending();
-}
-
 function hasZeroExecutedSteps(job) {
   const steps = Array.isArray(job?.steps) ? job.steps : [];
   return steps.every((step) => step?.conclusion === "skipped");
 }
 
-// GitHub reports a job that hit `timeout-minutes` as conclusion "cancelled" in both the
-// Jobs and Check Runs APIs; only the check-run annotations distinguish it from a manual or
-// concurrency cancellation. Both carry "The operation was canceled."; a timeout adds this.
-export const JOB_TIMEOUT_ANNOTATION = /has exceeded the maximum execution time/;
-
-export function isTimeoutAnnotationSet(annotations) {
-  assert.ok(Array.isArray(annotations), "check-run annotations must be an array");
-  return annotations.some(
-    (entry) => typeof entry?.message === "string" && JOB_TIMEOUT_ANNOTATION.test(entry.message),
-  );
-}
-
-function startedCancelledSteps(steps) {
-  return steps.filter(
-    (step) =>
-      step.conclusion === "cancelled" &&
-      !SETUP_STEPS.has(step.name) &&
-      typeof step.started_at === "string" &&
-      step.started_at.length > 0,
-  );
-}
-
-export function failureBreakdown(job, options = {}) {
-  if (job.name === AGGREGATE_JOB_NAME) {
-    return { requiredFailure: 0, breakingFailure: 0 };
-  }
-  assert.ok(Array.isArray(job.steps), `missing historical steps in ${job.name}`);
-  const steps = job.steps;
-  if (job.conclusion === "cancelled" && steps.length === 0) {
-    return { requiredFailure: 0, breakingFailure: 0 };
-  }
-  const failed = steps.filter(
-    (step) => step.conclusion === "failure" || step.conclusion === "timed_out",
-  );
-  let requiredFailure = 0;
-  let breakingFailure = 0;
-  const record = (step, time) => {
-    assert.ok(Number.isFinite(time), "missing failure completion time");
-    if (BREAKING_STEP_NAMES.has(step.name)) {
-      breakingFailure = Math.max(breakingFailure, time);
-    } else {
-      requiredFailure = Math.max(requiredFailure, time);
-    }
-  };
-
-  // Executed steps interrupted by a platform timeout. GitHub reports such a job as
-  // "cancelled"; only its check-run annotations tell it apart from a manual or
-  // concurrency cancellation. This is evaluated independently of any other failed step
-  // (a failed setup or post step must not hide the timeout).
-  let interrupted = [];
-  if (job.conclusion === "cancelled") {
-    const started = startedCancelledSteps(steps);
-    if (started.length > 0) {
-      assert.equal(
-        typeof options.timedOut,
-        "function",
-        `cannot classify cancelled job ${job.name} without its check-run annotations`,
-      );
-      if (options.timedOut(job)) interrupted = started;
-    }
-  } else if (failed.length === 0 && !["success", "skipped"].includes(job.conclusion)) {
-    // Job-level timeout can mark the running step cancelled while job.conclusion is failure/timed_out.
-    interrupted = steps.filter(
-      (step) => step.conclusion === "cancelled" && !SETUP_STEPS.has(step.name),
-    );
-    assert.ok(
-      interrupted.length > 0,
-      `unclassified job failure (${job.conclusion}) in ${job.name}`,
-    );
-  }
-  for (const step of interrupted) {
-    assert.ok(
-      REQUIRED_STEPS.has(step.name),
-      `unclassified cancelled step ${step.name} in ${job.name}`,
-    );
-    record(step, Date.parse(step.completed_at ?? job.completed_at));
-  }
-
-  for (const step of failed) {
-    if (SETUP_STEPS.has(step.name)) continue;
-    // Concurrency cancellation race: if `renderer visual scope` itself was cancelled
-    // without failing a step, a downstream job entering step 1 before workflow-wide
-    // cancellation settles fails `SCOPE_GUARD_STEP_NAME` purely due to cancellation.
+function latestBreakingFailureIn(job) {
+  if (job.name !== "contracts · drift · lint · breaking") return 0;
+  assert.ok(Array.isArray(job.steps), "missing historical contract steps");
+  let latest = 0;
+  for (const step of job.steps) {
     if (
-      options.scopeCancelled === true &&
-      step.name === SCOPE_GUARD_STEP_NAME
+      BREAKING_STEP_NAMES.has(step.name) &&
+      ["failure", "timed_out"].includes(step.conclusion)
     ) {
-      continue;
+      const time = Date.parse(step.completed_at);
+      assert.ok(Number.isFinite(time), "missing contract failure completion time");
+      latest = Math.max(latest, time);
     }
-    assert.ok(
-      REQUIRED_STEPS.has(step.name),
-      `unclassified failing step ${step.name} in ${job.name}`,
-    );
-    record(step, Date.parse(step.completed_at));
   }
-  return { requiredFailure, breakingFailure };
+  return latest;
 }
 
-export function failureTime(job, options = {}) {
-  const { requiredFailure, breakingFailure } = failureBreakdown(job, options);
-  return Math.max(requiredFailure, breakingFailure);
-}
-
-export function labelApprovalAfter(pr, events, sha, labelName, failure) {
+function labelApprovalAfter(pr, events, sha, failure) {
+  const labelName = BREAKING_WAIVER_LABEL;
   const latest = events
     .filter(
       (event) =>
@@ -398,39 +91,9 @@ export function labelApprovalAfter(pr, events, sha, labelName, failure) {
   return latest.actor.login;
 }
 
-export function approvalAfterFailure(pr, events, sha, failure) {
-  return labelApprovalAfter(pr, events, sha, RERUN_APPROVAL_LABEL, failure);
-}
-
 export function resolvePriorFailureWaiver(pr, events, sha, history) {
-  const reqFail = history.latestFailure ?? 0;
-  const brkFail = history.latestBreakingFailure ?? 0;
-  const overallLatest = Math.max(reqFail, brkFail);
-  if (overallLatest === 0) return null;
-
-  const hasRerunLabel =
-    Array.isArray(pr?.labels) &&
-    pr.labels.some((item) => item?.name === RERUN_APPROVAL_LABEL);
-  if (hasRerunLabel || reqFail > 0) {
-    const actor = labelApprovalAfter(
-      pr,
-      events,
-      sha,
-      RERUN_APPROVAL_LABEL,
-      overallLatest,
-    );
-    return `${RERUN_APPROVAL_LABEL} by @${actor}`;
-  }
-
-  // Only breaking checks failed in an earlier run/attempt and contracts now passed:
-  // a post-failure breaking-change-approved label on this exact head waives it.
-  const actor = labelApprovalAfter(
-    pr,
-    events,
-    sha,
-    BREAKING_WAIVER_LABEL,
-    brkFail,
-  );
+  if (!history.latestBreakingFailure) return null;
+  const actor = labelApprovalAfter(pr, events, sha, history.latestBreakingFailure);
   return `${BREAKING_WAIVER_LABEL} by @${actor}`;
 }
 
@@ -580,15 +243,9 @@ export function readHistory(get, id, attempt, sha) {
     ),
     "missing current run in workflow history",
   );
-  let latestFailure = 0;
   let latestBreakingFailure = 0;
   const currentJobs = new Map();
   const currentReceipts = new Map();
-  const timedOut = (job) => {
-    assert.ok(Number.isSafeInteger(job?.id), `cancelled job ${job?.name} has no check-run id`);
-    return isTimeoutAnnotationSet(get(`check-runs/${job.id}/annotations`, "annotations"));
-  };
-
   for (const candidate of runs) {
     assert.ok(
       candidate.head_sha === sha &&
@@ -619,11 +276,6 @@ export function readHistory(get, id, attempt, sha) {
         continue;
       }
 
-      const scopeJob = jobs.find((job) => job?.name === SCOPE_JOB_NAME);
-      const scopeCancelled =
-        scopeJob?.conclusion === "cancelled" &&
-        failureTime(scopeJob, { timedOut }) === 0;
-
       const seenInAttempt = new Set();
       for (const job of jobs) {
         assert.ok(
@@ -636,18 +288,10 @@ export function readHistory(get, id, attempt, sha) {
         );
         seenInAttempt.add(job.name);
 
+        if (!isCurrentAttempt) {
+          latestBreakingFailure = Math.max(latestBreakingFailure, latestBreakingFailureIn(job));
+        }
         if (candidate.id === id) {
-          if (n < attempt) {
-            const { requiredFailure, breakingFailure } = failureBreakdown(job, {
-              scopeCancelled,
-              timedOut,
-            });
-            latestFailure = Math.max(latestFailure, requiredFailure);
-            latestBreakingFailure = Math.max(
-              latestBreakingFailure,
-              breakingFailure,
-            );
-          }
           if (job.name !== AGGREGATE_JOB_NAME) {
             if (
               n < attempt &&
@@ -669,21 +313,11 @@ export function readHistory(get, id, attempt, sha) {
             currentJobs.set(job.name, job.conclusion);
             currentReceipts.set(job.name, job);
           }
-          continue;
         }
-        const { requiredFailure, breakingFailure } = failureBreakdown(job, {
-          scopeCancelled,
-          timedOut,
-        });
-        latestFailure = Math.max(latestFailure, requiredFailure);
-        latestBreakingFailure = Math.max(
-          latestBreakingFailure,
-          breakingFailure,
-        );
       }
     }
   }
-  return { latestFailure, latestBreakingFailure, currentJobs, currentReceipts };
+  return { latestBreakingFailure, currentJobs, currentReceipts };
 }
 
 function main(env) {
@@ -702,7 +336,7 @@ function main(env) {
       }),
     );
     if (!paged) return data;
-    if (key === "timeline" || key === "annotations") return data.flat();
+    if (key === "timeline") return data.flat();
     const rows = data.flatMap((page) => page[key]);
     assert.ok(
       rows.length === data[0].total_count &&
@@ -726,15 +360,11 @@ function main(env) {
   );
   verifyReceipts(history.currentReceipts, scopes, eventName);
 
-  const overallFailure = Math.max(
-    history.latestFailure,
-    history.latestBreakingFailure,
-  );
-  let message = `No earlier required test failure for ${env.HEAD_SHA}`;
-  if (overallFailure > 0) {
+  let message = `No earlier breaking contract failure for ${env.HEAD_SHA}`;
+  if (history.latestBreakingFailure > 0) {
     assert.ok(
       env.PR_NUMBER,
-      "previous required test failure on non-PR run cannot be waived",
+      "previous breaking contract failure on non-PR run cannot be waived",
     );
     const events = get(`issues/${env.PR_NUMBER}/timeline`, "timeline");
     const waiverSummary = resolvePriorFailureWaiver(
@@ -743,7 +373,7 @@ function main(env) {
       env.HEAD_SHA,
       history,
     );
-    message = `${waiverSummary} for ${env.HEAD_SHA}, last failure ${new Date(overallFailure).toISOString()}`;
+    message = `${waiverSummary} for ${env.HEAD_SHA}, last failure ${new Date(history.latestBreakingFailure).toISOString()}`;
   }
   appendFileSync(env.GITHUB_STEP_SUMMARY, `${message}\n`);
 }

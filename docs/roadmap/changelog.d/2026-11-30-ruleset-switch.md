@@ -10,3 +10,5 @@ title: Sync ruleset declarations and add emergency procedure after 2026-11-30 sw
   - 更新 `docs/backend/ci-merge-automation.md`：新增「2026-11-30 ruleset 变更（产品负责人授权 O-A/O-B）」小节（含变更前后对照、读回时间与证据路径、真实 PR 证据及对 `gain-saas` 旧演练 ruleset `27039581` 的如实记录）与「紧急处理流程」小节；将 L4 合并方式、外部 ruleset 配置清单及开发代理收口步骤中的旧表述改为现行状态，并将 2026-09-21 与 2026-08-09 旧小节标注为历史记录保留原文。
 - 测试：`pnpm docs:verify`、`node --test scripts/governance-document-drift.spec.mjs`、`node scripts/governance-changelog-fragments.mjs require --base origin/main --head HEAD` 与 `gitleaks` 通过；`pnpm governance:verify` 初跑有一处受本机 `TMPDIR` 影响的环境差异（`temporal-platform-infrastructure-contract.spec.mjs`），以 `TMPDIR=/tmp` 定向复跑 17/17 通过，`governance-verify.mjs verify` 与 workflow 常量检查通过。
 - 未做：不改任何 `.github/workflows/`、门禁脚本或 GitHub 远端 ruleset 配置；新增声明字段的取值暂不由降级检测器核验（单独放宽这些字段不会被报出），现行保护由 GitHub ruleset 本身生效。
+
+> 历史记录。相关检测器、O-C 回执和重跑审批规则的现状见 [2026-12-01 退役决定](../../governance/conflict-register.md#114-2026-12-01-ci-门禁简化决定)。

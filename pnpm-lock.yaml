@@ -50,6 +50,9 @@ importers:
       globals:
         specifier: ^17.13.0
         version: 17.13.0
+      js-yaml:
+        specifier: 4.3.2
+        version: 4.3.2
       nx:
         specifier: ^23.3.0
         version: 23.3.0(@swc/core@1.16.13)

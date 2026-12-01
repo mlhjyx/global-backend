@@ -12,3 +12,5 @@ title: feat(ci): 文档快路径跳过无关准备并修复锚点、TMPDIR 与�
   - 在 `scripts/governance-ci-downgrade.mjs` 的 `permissionsOf` 标量分支补齐空映射断言并修复 `parseTopLevelSurface` 遇含点号未知顶层键时的 section 重置，在 `scripts/governance-ci-downgrade.spec.mjs` 补齐单测。
 - 测试：本地通过 `governance-ci-topology.spec.mjs`、`governance-ci-downgrade.spec.mjs`、`governance-ci-history.spec.mjs`、`governance-ci-nonempty-tests.spec.mjs`、`docs-drift-report.spec.mjs`、`temporal-platform-infrastructure-contract.spec.mjs`（含非 `/tmp` `TMPDIR` 运行）、`pnpm governance:verify`、`pnpm docs:verify`、`governance-document-drift.spec.mjs`、changelog 片段检查与 `gitleaks`；在托管 CI 实测代码路径与文档快路径（含空服务容器镜像行为）。
 - 未做：未修改 `build-test-renderer` 的无条件 `Renderer contract tests` 断言及 `build-test-core` 的无条件 `Docs governance` 准备步骤；Canary 路径过滤（E4）与编译产物复用实验（4b-2）按专项拆分另行处理。
+
+> 历史记录。相关检测器、O-C 回执和重跑审批规则的现状见 [2026-12-01 退役决定](../../governance/conflict-register.md#114-2026-12-01-ci-门禁简化决定)。
