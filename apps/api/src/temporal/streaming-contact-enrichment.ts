@@ -2,15 +2,13 @@ import { stampLawfulBasis } from '../discovery/compliance/email-verification-gat
 import { MAX_RUN_ENRICH_COMPANIES } from '../discovery/execution-envelope';
 import type { LawfulBasis } from '../discovery/provider-contract';
 import { runBypassStreamingContactEnrichment } from '../enrichment/safety/streaming-contact-enrichment-results';
-import type { ContactEnrichmentSafetyService } from '../enrichment/safety/contact-enrichment-safety.service';
-import type { ExecutionBudgetBinding } from '../execution-budget/execution-budget-binding';
+import type { SafetyResultsPort } from '../enrichment/safety/contact-enrichment-safety.composition';
 import {
   buildStreamingL2CompanyBypassBudgetScope,
   getActiveBypassTechnicalBudgetScope,
   withBypassTechnicalBudgetScope,
 } from '../execution-budget/legacy-execution-budget-mode';
 import type { PrismaService } from '../prisma/prisma.service';
-import type { BudgetStore } from '../tools/budget-store';
 import { parseConfiguredLawfulBasis } from './backlog.activities';
 import { executeContactEnrichmentSafetyActivity } from './contact-enrichment-safety.activity';
 
@@ -55,20 +53,18 @@ export function runWithStreamingL2BypassBudgetScope<T>(
 export async function enrichMatchedStreamingCompany(
   deps: {
     prisma: PrismaService;
-    budgetStore: BudgetStore;
-    safety?: Pick<ContactEnrichmentSafetyService, 'executeRun'>;
+    safety?: Pick<SafetyResultsPort, 'executeRun'>;
   },
   input: {
     workspaceId: string;
     runId: string;
     companyId: string;
-    binding: ExecutionBudgetBinding;
     enrichmentSlot?: number;
     providerConfig: unknown;
   },
 ): Promise<void> {
-  const { prisma, budgetStore, safety } = deps;
-  const { workspaceId, runId, companyId, binding, enrichmentSlot, providerConfig } = input;
+  const { prisma, safety } = deps;
+  const { workspaceId, runId, companyId, enrichmentSlot, providerConfig } = input;
   if (!safety || enrichmentSlot === undefined || !Number.isSafeInteger(enrichmentSlot) ||
       enrichmentSlot < 0 || enrichmentSlot >= MAX_RUN_ENRICH_COMPANIES) return;
   const configured = parseConfiguredLawfulBasis(providerConfig);
@@ -86,9 +82,8 @@ export async function enrichMatchedStreamingCompany(
   }));
   if (!job) return;
   const execute = async () => {
-    const run = await budgetStore.status({ workspaceId: binding.scopeKey, accountKey: binding.accountKey });
     const lawfulBasis = stampLawfulBasis(configured, `discovery-run:${runId}`, new Date().toISOString());
-    return executeContactEnrichmentSafetyActivity(safety, { ...scope, binding, lawfulBasis, remainingMicrousd: run.remainingMicrousd });
+    return executeContactEnrichmentSafetyActivity(safety, { ...scope, lawfulBasis });
   };
   await runWithStreamingL2BypassBudgetScope(scope, () =>
     runBypassStreamingContactEnrichment(prisma, scope, execute),

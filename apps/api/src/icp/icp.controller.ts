@@ -12,7 +12,7 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiBody, ApiOperation, ApiPropertyOptional, ApiQuery, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiBody, ApiConflictResponse, ApiOperation, ApiPropertyOptional, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsOptional, IsString, IsUUID, Length, Matches } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import { Ctx } from '../auth/ctx.decorator';
@@ -44,14 +44,26 @@ import {
   UpdateRuleDto,
 } from './dto/qualification.dto';
 import {
-  ApiExecutionBudgetGrant,
-  asExecutionBudgetHttpBoundary,
-  ExecutionBudgetGrant,
-} from '../execution-budget/execution-budget-grant.decorator';
-import {
   ApiModelUpstreamUnusable,
   asModelUpstreamHttpBoundary,
 } from '../model-gateway/model-upstream-http-boundary';
+
+const ICP_CONFLICT_RESPONSE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['error'],
+  properties: {
+    error: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['code', 'message'],
+      properties: {
+        code: { type: 'string' },
+        message: { type: 'string' },
+      },
+    },
+  },
+};
 
 /** P1 attempt 维度：同一次点击的重试/重新生成带同一幂等键；缺省时请求哈希与旧版一致。 */
 class GenerateWithAttemptDto {
@@ -141,9 +153,8 @@ export class IcpController {
   @ApiOperation({
     summary: '基于企业已确认事实，AI 生成理想客户画像(ICP) + 买家委员会（状态 HYPOTHESIS）',
     description:
-      '模型网关结算了调用却没有可用答案（内容被过滤、输出截断、非 JSON、流被截断等）时返回 502 MODEL_UPSTREAM_UNUSABLE，details.reasonCode 为网关原因码；此时预算授权已消耗，重试需要新的授权。',
+      '模型网关结算了调用却没有可用答案（内容被过滤、输出截断、非 JSON、流被截断等）时返回 502 MODEL_UPSTREAM_UNUSABLE，details.reasonCode 为网关原因码。',
   })
-  @ApiExecutionBudgetGrant()
   @ApiBody({ type: GenerateIcpDto, required: false })
   @ApiModelUpstreamUnusable()
   @ApiEnvelope(IcpDto, { status: 201 })
@@ -151,7 +162,6 @@ export class IcpController {
     @Ctx() ctx: RequestContext,
     @Param('companyId', ParseUUIDPipe) companyId: string,
     @Body() dto?: GenerateIcpDto,
-    @ExecutionBudgetGrant() compactJws?: string,
   ): Promise<Enveloped<IcpDto>> {
     const hasOverrides = Boolean(
       dto &&
@@ -163,13 +173,11 @@ export class IcpController {
     );
     return envelope(
       IcpDto.from(
-        await asExecutionBudgetHttpBoundary(() =>
-          asModelUpstreamHttpBoundary(() =>
+        await asModelUpstreamHttpBoundary(() =>
             hasOverrides
               ? this.icps.generateFromCompany(
                   ctx,
                   companyId,
-                  compactJws,
                   dto?.attemptId,
                   dto?.confirmedTargetMarkets,
                   {
@@ -183,11 +191,9 @@ export class IcpController {
               : this.icps.generateFromCompany(
                   ctx,
                   companyId,
-                  compactJws,
                   dto?.attemptId,
                   dto?.confirmedTargetMarkets,
                 ),
-          ),
         ),
       ),
     );
@@ -321,11 +327,11 @@ export class IcpController {
   @ApiOperation({
     summary: '从 ACTIVE ICP 生成多源查询计划（AI，DRAFT 状态，需人工确认）',
     description:
-      '只为当前已启用的数据源出查询，每条查询的 filters.source_hint 写明它执行的源；estimatedVolume 只计会执行的查询。没有可用的已启用数据源时返回 409 NO_ENABLED_DISCOVERY_SOURCE（不调用模型）；模型给出的查询全落在不可用的数据源上时返回 409 NO_RUNNABLE_QUERIES，不保存计划。模型网关结算了调用却没有可用答案（内容被过滤、输出截断、非 JSON、流被截断等）时返回 502 MODEL_UPSTREAM_UNUSABLE，details.reasonCode 为网关原因码，不保存计划；此时预算授权已消耗，重试需要新的授权。',
+      '只为当前已启用的数据源出查询，每条查询的 filters.source_hint 写明它执行的源；estimatedVolume 只计会执行的查询。没有可用的已启用数据源时返回 409 NO_ENABLED_DISCOVERY_SOURCE（不调用模型）；模型给出的查询全落在不可用的数据源上时返回 409 NO_RUNNABLE_QUERIES，不保存计划。模型网关结算了调用却没有可用答案（内容被过滤、输出截断、非 JSON、流被截断等）时返回 502 MODEL_UPSTREAM_UNUSABLE，details.reasonCode 为网关原因码，不保存计划。',
   })
-  @ApiExecutionBudgetGrant({
-    // BI-30: the planner only plans for ENABLED discovery sources.
-    additionalConflictCodes: ['INVALID_STATE', 'NO_ENABLED_DISCOVERY_SOURCE', 'NO_RUNNABLE_QUERIES'],
+  @ApiConflictResponse({
+    description: 'INVALID_STATE, NO_ENABLED_DISCOVERY_SOURCE, DISCOVERY_KEYWORDS_LANGUAGE_MISMATCH 或 NO_RUNNABLE_QUERIES',
+    schema: ICP_CONFLICT_RESPONSE_SCHEMA,
   })
   @ApiBody({ type: GenerateWithAttemptDto, required: false })
   @ApiModelUpstreamUnusable()
@@ -334,14 +340,11 @@ export class IcpController {
     @Ctx() ctx: RequestContext,
     @Param('icpId', ParseUUIDPipe) icpId: string,
     @Body() dto?: GenerateWithAttemptDto,
-    @ExecutionBudgetGrant() compactJws?: string,
   ): Promise<Enveloped<QueryPlanDto>> {
     return envelope(
       QueryPlanDto.from(
-        await asExecutionBudgetHttpBoundary(() =>
-          asModelUpstreamHttpBoundary(() =>
-            this.icps.generateQueryPlan(ctx, icpId, compactJws, dto?.attemptId),
-          ),
+        await asModelUpstreamHttpBoundary(() =>
+          this.icps.generateQueryPlan(ctx, icpId, dto?.attemptId),
         ),
       ),
     );
@@ -355,8 +358,9 @@ export class IcpController {
     description:
       '要求 JUDGE_CONTRACT_MODE=enforce 且 ICP 处于 ACTIVE 状态。先校验候选（无候选返回 409 NO_REJUDGE_CANDIDATES），通过后在同一事务内建立执行绑定并投递 LeadRejudgeRequested。',
   })
-  @ApiExecutionBudgetGrant({
-    additionalConflictCodes: ['INVALID_STATE', 'NO_REJUDGE_CANDIDATES'],
+  @ApiConflictResponse({
+    description: 'INVALID_STATE 或 NO_REJUDGE_CANDIDATES',
+    schema: ICP_CONFLICT_RESPONSE_SCHEMA,
   })
   @ApiBody({ type: RejudgeIcpLeadsDto })
   @ApiEnvelope(RejudgeIcpLeadsResponseDto, { status: 202 })
@@ -364,13 +368,8 @@ export class IcpController {
     @Ctx() ctx: RequestContext,
     @Param('icpId', ParseUUIDPipe) icpId: string,
     @Body() dto: RejudgeIcpLeadsDto,
-    @ExecutionBudgetGrant() compactJws?: string,
   ): Promise<Enveloped<RejudgeIcpLeadsResponseDto>> {
-    return envelope(
-      await asExecutionBudgetHttpBoundary(() =>
-        this.rejudge!.requestRejudge(ctx, icpId, dto, compactJws),
-      ),
-    );
+    return envelope(await this.rejudge!.requestRejudge(ctx, icpId, dto));
   }
 
   @Get('icps/:icpId/feedback')

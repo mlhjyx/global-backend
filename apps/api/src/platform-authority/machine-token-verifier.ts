@@ -1,12 +1,6 @@
 export type RemoteMachineProfile =
-  | "capability-request"
-  | "temporal-platform-worker"
   | "temporal-customer-worker"
-  | "temporal-customer-client"
-  // P4-P4b: the engine API's platform-automation writer identity. Its tokens are
-  // minted for outbound Temporal connections (verified here on receipt, like the
-  // other temporal profiles).
-  | "temporal-platform-client";
+  | "temporal-customer-client";
 
 export interface MachineTokenTrust {
   readonly profile: RemoteMachineProfile;
@@ -82,34 +76,17 @@ export async function verifyMachineTokenResponse(
     ]);
     const payload = decode(segments[1]!);
     decode(segments[2]!);
-    const capability = trust.profile === "capability-request";
-    // P4-P4b：平台 schedule-writer 是「无 profile 的固定身份」——平台授权器要求
-    // typ 恰为 JWT 且禁止 profile 声明（见 platform-temporal machine_policy）；
-    // 引擎侧验证必须与该契约一致，其余 temporal 档案仍使用带 profile 的身份令牌。
-    const fixedIdentity = trust.profile === "temporal-platform-client";
     if (
       header.alg !== "RS256" ||
       typeof header.kid !== "string" ||
       !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u.test(header.kid) ||
-      header.typ !==
-        (capability
-          ? "platform-automation-capability-reader+jwt"
-          : fixedIdentity
-            ? "JWT"
-            : "temporal-runtime+jwt")
+      header.typ !== "temporal-runtime+jwt"
     )
       throw new MachineTokenDeniedError();
-    const common = ["iss", "aud", "sub", "jti", "iat", "nbf", "exp"];
-    const claims = capability
-      ? new Parser(strictUtf8(payload)).parse([...common, "scope"])
-      : fixedIdentity
-        ? new Parser(strictUtf8(payload)).parse([...common, "permissions"], [
-            "permissions",
-          ])
-        : new Parser(strictUtf8(payload)).parse(
-            [...common, "profile", "permissions"],
-            ["permissions"],
-          );
+    const claims = new Parser(strictUtf8(payload)).parse(
+      ["iss", "aud", "sub", "jti", "iat", "nbf", "exp", "profile", "permissions"],
+      ["permissions"],
+    );
     const { iat, nbf, exp } = claims;
     if (
       claims.iss !== trust.issuer ||
@@ -136,33 +113,20 @@ export async function verifyMachineTokenResponse(
       envelope.expiresAt !== exp
     )
       throw new MachineTokenDeniedError();
-    if (capability) {
-      if (
-        claims.aud !== "platform-automation-capability-read" ||
-        claims.scope !== "platform-automation-capability-read"
-      )
-        throw new MachineTokenDeniedError();
-    } else {
-      const permissions: Readonly<Record<string, readonly string[]>> = {
-        "temporal-platform-worker": ["platform-automation:worker"],
-        "temporal-customer-worker": ["default:worker"],
-        "temporal-customer-client": ["default:read", "default:write"],
-        "temporal-platform-client": ["platform-automation:write"],
-      };
-      const expected = permissions[trust.profile];
-      const actualPermissions = claims.permissions;
-      const profileBound = fixedIdentity
-        ? claims.profile === undefined
-        : claims.profile === trust.profile;
-      if (
-        !expected ||
-        !profileBound ||
-        !Array.isArray(actualPermissions) ||
-        actualPermissions.length !== expected.length ||
-        !expected.every((value, index) => actualPermissions[index] === value)
-      )
-        throw new MachineTokenDeniedError();
-    }
+    const permissions: Readonly<Record<RemoteMachineProfile, readonly string[]>> = {
+      "temporal-customer-worker": ["default:worker"],
+      "temporal-customer-client": ["default:read", "default:write"],
+    };
+    const expected = permissions[trust.profile];
+    const actualPermissions = claims.permissions;
+    if (
+      !expected ||
+      claims.profile !== trust.profile ||
+      !Array.isArray(actualPermissions) ||
+      actualPermissions.length !== expected.length ||
+      !expected.every((value, index) => actualPermissions[index] === value)
+    )
+      throw new MachineTokenDeniedError();
     const jwks = await validJwksDocument(trust.jwks);
     const verified = await compactVerify(
       envelope.token,

@@ -1,5 +1,4 @@
 import {
-  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -18,7 +17,6 @@ import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, Is
   Max, MaxLength, Min, MinLength, ValidateNested, ValidateIf,
 } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
-import { AllowDiscoveryTaskClaim } from '../auth/discovery-task-claim.decorator';
 import { Ctx } from '../auth/ctx.decorator';
 import { RequireScopes } from '../auth/require-scopes.decorator';
 import { RequestContext } from '../auth/request-context';
@@ -379,15 +377,6 @@ class ExecuteTaskRefDto {
 }
 
 class ExecuteQueryPlanDto {
-  @ApiPropertyOptional({ type: Boolean, description: 'Retrieves only a previously admitted v3 attempt using the same request identity.' })
-  @ValidateIf((_object, value) => value !== undefined)
-  @IsBoolean()
-  admissionReadOnly?: boolean;
-  @ApiPropertyOptional({ enum: [3], description: 'Selects the native discovery execution contract when the Worker is available.' })
-  @ValidateIf((_object, value) => value !== undefined)
-  @IsIn([3])
-  executionContractVersion?: 3;
-
   @ApiPropertyOptional({ enum: ['manufacturer-network/v1', 'manufacturer-network/v2'], description: 'Explicit frozen manufacturer evidence execution revision.' })
   @ValidateIf((_object, value) => value !== undefined)
   @IsIn(['manufacturer-network/v1', 'manufacturer-network/v2'])
@@ -406,7 +395,7 @@ class ExecuteQueryPlanDto {
     type: 'string',
     format: 'uuid',
     description:
-      'P1 attempt 维度：「重试」的幂等键；同一 attempt 重放被拒（GRANT_REUSED），新 attempt 放行。READY 计划首跑可缺省（行为与旧版一致）；EXECUTED 计划重跑必填，缺省返回 409 RERUN_REQUIRES_ATTEMPT。',
+      'P1 attempt 维度：「重试」的幂等键；同一 attempt 与相同请求返回原 run，请求不同时返回 409。READY 计划首跑可缺省（行为与旧版一致）；EXECUTED 计划重跑必填，缺省返回 409 RERUN_REQUIRES_ATTEMPT。',
   })
   @IsOptional()
   @IsUUID()
@@ -436,22 +425,9 @@ export class DiscoveryController {
   }
 
   @Post('query-plans/:planId/execute')
-  @AllowDiscoveryTaskClaim()
   @RequireScopes('acquisition:write')
   @HttpCode(202)
   @ApiOperation({ summary: '执行查询计划（READY 首跑；EXECUTED 重跑须携带新 attemptId）：多源发现 → Raw → Canonical（异步，Temporal 编排）',
-  })
-  @ApiExecutionBudgetGrant({
-    optionalForVersionedOperation: true,
-    additionalConflictCodes: [
-      'INVALID_STATE',
-      'RERUN_REQUIRES_ATTEMPT',
-      'DISCOVERY_ATTEMPT_REQUEST_CONFLICT',
-      'DISCOVERY_EXECUTION_IN_PROGRESS',
-      'DISCOVERY_LEGACY_EXECUTION_UNRESOLVED',
-      'DISCOVERY_LEGACY_ADMISSION_CLOSED',
-      'DISCOVERY_V3_DISPATCH_AUTHORIZATION_EXPIRED',
-    ],
   })
   @ApiBody({ type: ExecuteQueryPlanDto, required: false })
   @ApiEnvelope(
@@ -461,12 +437,6 @@ export class DiscoveryController {
       properties: {
         runId: { type: 'string', format: 'uuid' },
         status: { type: 'string' },
-        executionContractVersion: { type: 'integer', enum: [3] },
-        planId: { type: 'string', format: 'uuid' },
-        icpId: { type: 'string', format: 'uuid' },
-        attemptId: { type: 'string', format: 'uuid' },
-        requestSha256: { type: 'string', pattern: '^[0-9a-f]{64}$' },
-        replayed: { type: 'boolean' },
       },
     },
     { status: 202 },
@@ -475,26 +445,8 @@ export class DiscoveryController {
     @Ctx() ctx: RequestContext,
     @Param('planId', ParseUUIDPipe) planId: string,
     @Body() dto?: ExecuteQueryPlanDto,
-    @ExecutionBudgetGrant() compactJws?: string,
   ) {
-    if (dto?.executionContractVersion === 3 || ctx.discoveryV3Task || this.discovery.usesDiscoveryV3) {
-      if (dto?.taskRef !== undefined || compactJws !== undefined) {
-        throw new BadRequestException({
-          error: { code: 'DISCOVERY_V3_LEGACY_FIELDS', message: 'discovery v3 expects the authenticated execution binding' },
-        });
-      }
-      return envelope(await this.discovery.executePlanV3(ctx, planId, {
-        attemptId: dto?.attemptId,
-        manufacturerNetworkRevision: dto?.manufacturerNetworkRevision,
-        admissionReadOnly: dto?.admissionReadOnly,
-      }));
-    }
-    if (dto?.admissionReadOnly !== undefined) {
-      throw new BadRequestException({ error: { code: 'DISCOVERY_V3_REQUIRED', message: 'read-only recovery requires discovery v3' } });
-    }
-    const run = await asExecutionBudgetHttpBoundary(() =>
-      this.discovery.executePlan(ctx, planId, compactJws, dto?.taskRef, dto?.attemptId, dto?.manufacturerNetworkRevision),
-    );
+    const run = await this.discovery.executePlan(ctx, planId, dto?.taskRef, dto?.attemptId, dto?.manufacturerNetworkRevision);
     return envelope({ runId: run.id, status: run.status });
   }
 

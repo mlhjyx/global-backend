@@ -1,3 +1,4 @@
+import { CUSTOMER_COMMAND_VERSION } from '../../temporal/customer-command';
 /**
  * registry_frame 发现适配器（ch03 T3-09；A 方案 local_query 血缘变体已落地）。
  *
@@ -159,7 +160,7 @@ export class RegistryFrameDiscoveryProvider implements CompanyDiscoveryAdapter {
       records.length === 0
         ? { errorClass: 'EMPTY_RESULT', reasonCode: 'NO_ROWS' }
         : undefined;
-    if (!this.companyResultLineage) {
+    if (!this.companyResultLineage || ctx.discoveryExecutionVersion === CUSTOMER_COMMAND_VERSION) {
       return {
         records,
         costCents: 0,

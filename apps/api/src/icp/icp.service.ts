@@ -1,8 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { PLANNER_LANGUAGE_NAMES, plannerKeywordLanguage, plannerKeywordsMismatch } from './icp-planner-language';
 import {
   BadRequestException,
   ConflictException,
-  Inject,
   Injectable,
   NotFoundException,
   Optional,
@@ -65,14 +65,6 @@ import { trialSourceProviders } from '../discovery/source-trial';
 import { searchLanguagesForMarkets, type SearchLanguage } from '../discovery/search-localization';
 import { executeStructuredTaskWithRuntime } from '../model-runtime/structured-task-runtime-bridge';
 import { LangfuseRuntimeTelemetryService } from '../model-runtime';
-import { type BudgetStore, TOOL_BUDGET_STORE, UnavailableBudgetStore } from '../tools/budget-store';
-import { executeIcpBudgetedTask } from './icp-budget-execution';
-import {
-  assertFreshExecutionBudgetBinding,
-  ExecutionBudgetAuthorityService,
-  type ExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-authority.service';
-import { workspaceExecutionBudgetRequestScope } from '../execution-budget/execution-budget-request-scope';
 import { filterUnmatchableIcpRules, sanitizeIcpAttributesInPlace, sanitizeIcpExclusions } from './icp-output-sanitizer';
 import { buildMultiIcpPromptFocus, buildThreeLayerIcpAttributes, resolveOfferingsForOverrides, syncThreeLayerOnIcpPatch, type GenerateIcpOverrides } from './icp-three-layer';
 import {
@@ -140,9 +132,7 @@ export class IcpService {
     private readonly prisma: PrismaService,
     private readonly gateway: ModelGateway,
     private readonly runtimeTelemetry: LangfuseRuntimeTelemetryService,
-    private readonly authority: ExecutionBudgetAuthorityService,
     private readonly providers: DiscoveryProviderRegistry,
-    @Optional() @Inject(TOOL_BUDGET_STORE) private readonly budgetStore?: BudgetStore,
     @Optional() private readonly feedback?: IcpFeedbackService,
   ) {}
 
@@ -150,23 +140,13 @@ export class IcpService {
   async generateFromCompany(
     ctx: RequestContext,
     companyId: string,
-    compactJws?: string,
     attemptId?: string,
     confirmedTargetMarkets?: string[],
     overrides?: GenerateIcpOverrides,
   ) {
     const guardrailsEnabled = process.env.ICP_INPUT_GUARDRAILS === 'on';
-    // Validate explicit confirmation before consuming the one-shot Grant.
     const confirmedMarkets = confirmedMarketCodes(confirmedTargetMarkets);
-    const verifiedGrant = await this.authority.verifyWorkspaceGrant({
-      compactJws,
-      identity: ctx,
-      scope: workspaceExecutionBudgetRequestScope({
-        operation: 'POST /companies/:companyId/icps',
-        companyId,
-        ...(attemptId === undefined ? {} : { body: { attemptId } }),
-      }),
-    });
+    const operationId = attemptId ?? randomUUID();
     let documentDependencies: readonly DocumentClaimDependency[] = [];
     const { company, claims, offerings, offeringBasis } = await this.prisma.withWorkspace(
       ctx.workspaceId,
@@ -195,34 +175,24 @@ export class IcpService {
       });
     }
 
-    // 前置条件不满足时不能消耗一次性 Grant：同一 company 的 request scope 固定，
-    // 旧授权先占住账号后，重新取的 Grant 也会被 EXECUTION_BUDGET_GRANT_REUSED 拒绝。
-    const binding = await this.authority.consumeVerifiedWorkspaceGrant(verifiedGrant);
-    assertFreshExecutionBudgetBinding(binding);
-
     const contract = getTask('icp.design')!;
     const facts = claims.map((c) => `- [${c.type}] ${c.statement}`).join('\n');
     const profileMarkets = sellerIsoMarkets(company);
     const focusedOfferings = resolveOfferingsForOverrides(offerings, overrides?.productLines);
     const prompt = buildIcpGenerationPrompt({ company, facts, offerings: focusedOfferings, offeringBasis, confirmedMarkets, guardrailsEnabled }) + buildMultiIcpPromptFocus(overrides);
 
-    const result = await executeIcpBudgetedTask<IcpModelOutput>({
-      budgetStore: this.budgetStore ?? new UnavailableBudgetStore('ICP generation requires an authoritative BudgetStore'),
-      binding,
-      durableResultSchema: 'icp-design/v1',
-      execute: (budgetContext) => executeStructuredTaskWithRuntime<IcpModelOutput>(
-        this.gateway,
-        {
-          task: contract.id,
-          prompt,
-          system: contract.description,
-          model: contract.model,
-          schema: contract.outputSchema,
-        },
-        { workspaceId: ctx.workspaceId, userId: ctx.userId, ...budgetContext },
-        { telemetry: this.runtimeTelemetry },
-      ),
-    });
+    const result = await executeStructuredTaskWithRuntime<IcpModelOutput>(
+      this.gateway,
+      {
+        task: contract.id,
+        prompt,
+        system: contract.description,
+        model: contract.model,
+        schema: contract.outputSchema,
+      },
+      { workspaceId: ctx.workspaceId, userId: ctx.userId, runId: operationId, durableResultSchema: 'icp-design/v1' },
+      { telemetry: this.runtimeTelemetry },
+    );
     const out = result.data;
     const modelMarkets = Array.isArray(out.target_markets)
       ? out.target_markets.filter((value): value is string => typeof value === 'string')
@@ -582,18 +552,9 @@ export class IcpService {
   async generateQueryPlan(
     ctx: RequestContext,
     icpId: string,
-    compactJws?: string,
     attemptId?: string,
   ) {
-    const verifiedGrant = await this.authority.verifyWorkspaceGrant({
-      compactJws,
-      identity: ctx,
-      scope: workspaceExecutionBudgetRequestScope({
-        operation: 'POST /icps/:icpId/query-plans',
-        icpId,
-        ...(attemptId === undefined ? {} : { body: { attemptId } }),
-      }),
-    });
+    const operationId = attemptId ?? randomUUID();
     // BI-30：规划时刻的数据源开关（data_provider.status）快照：提示词、查询过滤与冷路径注入都按它。
     const { icp, scenario, enabledSources, trialProviders, adaptiveSignals } =
       await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
@@ -634,10 +595,6 @@ export class IcpService {
       });
     }
 
-    // 同 generateFromCompany：只有前置状态合法才消耗一次性 Grant。
-    const binding = await this.authority.consumeVerifiedWorkspaceGrant(verifiedGrant);
-    assertFreshExecutionBudgetBinding(binding);
-
     const contract = getTask('discovery.query_plan')!;
     const icpBrief = {
       name: icp.name,
@@ -657,23 +614,18 @@ export class IcpService {
         ? `\n多国目标市场要求：ICP 指定了 ${targetCountryCount} 个目标市场，请按目标市场分散规划查询（每个目标市场至少覆盖 1 组以上核心源查询），不要全部集中在第一个国家；filters.country 请统一写两位 ISO 国家码（如 DE、GB、NL）。`
         : '\nfilters.country 请优先写两位 ISO 国家码（如 DE、GB、NL）。';
     const queryPlanPrompt = `ICP 定义：\n${JSON.stringify(icpBrief, null, 2)}\n\n请生成多源查询计划，输出中文 rationale。\n${plannerSourcePrompt(plannerSources)}\n${plannerKeywordLanguage(icp.targetMarkets, icp.companyAttributes)}${multiMarketNote}${feedbackNote ? `\n\n${feedbackNote}` : ''}${adaptivePromptNotes}${scenarioNote}`;
-    const runPlanner = (prompt: string) => executeIcpBudgetedTask<QueryPlanModelOutput>({
-      budgetStore: this.budgetStore ?? new UnavailableBudgetStore('ICP query-plan generation requires an authoritative BudgetStore'),
-      binding,
-      durableResultSchema: 'icp-query-plan/v1',
-      execute: (budgetContext) => executeStructuredTaskWithRuntime<QueryPlanModelOutput>(
-        this.gateway,
-        {
-          task: contract.id,
-          prompt,
-          system: contract.description,
-          model: contract.model,
-          schema: contract.outputSchema,
-        },
-        { workspaceId: ctx.workspaceId, userId: ctx.userId, ...budgetContext },
-        { telemetry: this.runtimeTelemetry },
-      ),
-    });
+    const runPlanner = (prompt: string) => executeStructuredTaskWithRuntime<QueryPlanModelOutput>(
+      this.gateway,
+      {
+        task: contract.id,
+        prompt,
+        system: contract.description,
+        model: contract.model,
+        schema: contract.outputSchema,
+      },
+      { workspaceId: ctx.workspaceId, userId: ctx.userId, runId: operationId, durableResultSchema: 'icp-query-plan/v1' },
+      { telemetry: this.runtimeTelemetry },
+    );
     const marketList = (value: unknown): unknown[] => (Array.isArray(value) ? value : value == null ? [] : [value]);
     const primaryLanguage = searchLanguagesForMarkets([
       ...marketList(icp.targetMarkets),
@@ -731,12 +683,12 @@ export class IcpService {
     // TED 中标发现查询（LLM 绝不臆造 CPV 码）。人工门（DRAFT→READY）可见解析结果 + 覆盖 warning。
     // BI-30：TED 未启用时不解析、不注入（解析本身要花词表归一的模型调用）；血缘闸门：TED 没有受治理血缘时同样不注入。
     let queries = isSourceRunnable(enabledSources, TED_QUERY_SOURCE)
-      ? await this.injectTedQuery(icp, planned, industryTerms, binding)
+      ? await this.injectTedQuery(icp, planned, industryTerms, { workspaceId: ctx.workspaceId, runId: operationId })
       : planned;
     // §2.3/§8.7 冷路径 ICP→FDA：解析 ICP 行业/产品/贸易侧 → FDA product code + importer 过滤，确定性注入 openFDA 发现查询。
     // BI-30：openFDA 未启用或没有受治理血缘时同样不解析、不注入。
     queries = isSourceRunnable(enabledSources, FDA_QUERY_SOURCE)
-      ? await this.injectFdaQuery(icp, queries, industryTerms, binding)
+      ? await this.injectFdaQuery(icp, queries, industryTerms, { workspaceId: ctx.workspaceId, runId: operationId })
       : queries;
     if (queries.length === 0) {
       // 模型给出的查询全落在不可用的数据源上，冷路径也没有注入：不存一份执行不了的计划。
@@ -802,20 +754,16 @@ export class IcpService {
     planned: QueryPlanModelOutput['queries'],
     // §8.7 稳健：从 company_attributes + planner 各查询双路采集的行业词（拆逗号），防单字段缺失/合并串漏掉 TED 注入。
     industryTerms: string[],
-    binding: ExecutionBudgetBinding,
+    execution: { workspaceId: string; runId: string },
   ): Promise<QueryPlanModelOutput['queries']> {
     const attrs = (icp.companyAttributes ?? {}) as Record<string, unknown>;
     const targetCountries = boundedTargetCountries(icp.targetMarkets);
     try {
-      const taxonomy = new TaxonomyResolver(this.prisma, this.gateway, this.runtimeTelemetry, this.budgetStore);
+      const taxonomy = new TaxonomyResolver(this.prisma, this.gateway, this.runtimeTelemetry);
       const cpv = await resolveIcpToCpv(
         taxonomy,
         { industryTerms, product: attrs.product ? String(attrs.product) : undefined, targetCountries },
-        {
-          workspaceId: binding.scopeKey,
-          runId: binding.accountKey,
-          executionBudget: binding,
-        },
+        execution,
       );
       return buildTedQuery(cpv, planned) as QueryPlanModelOutput['queries'];
     } catch (e) {
@@ -835,11 +783,11 @@ export class IcpService {
     icp: { companyAttributes: Prisma.JsonValue; targetMarkets: Prisma.JsonValue },
     planned: QueryPlanModelOutput['queries'],
     industryTerms: string[],
-    binding: ExecutionBudgetBinding,
+    execution: { workspaceId: string; runId: string },
   ): Promise<QueryPlanModelOutput['queries']> {
     const attrs = (icp.companyAttributes ?? {}) as Record<string, unknown>;
     try {
-      const taxonomy = new TaxonomyResolver(this.prisma, this.gateway, this.runtimeTelemetry, this.budgetStore);
+      const taxonomy = new TaxonomyResolver(this.prisma, this.gateway, this.runtimeTelemetry);
       const fda = await resolveIcpToFda(
         taxonomy,
         {
@@ -848,11 +796,7 @@ export class IcpService {
           tradeSide: attrs.trade_side ? String(attrs.trade_side) : undefined,
           targetCountries: boundedTargetCountries(icp.targetMarkets), // openFDA 仅美国市场门（非美国目标 → 不注入）
         },
-        {
-          workspaceId: binding.scopeKey,
-          runId: binding.accountKey,
-          executionBudget: binding,
-        },
+        execution,
       );
       return buildFdaQuery(fda, planned) as QueryPlanModelOutput['queries'];
     } catch (e) {

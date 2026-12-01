@@ -1,3 +1,5 @@
+import { loadDiscoveryOperationContext } from './customer-command.repository';
+import type { CustomerCommand } from './customer-command';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -6,11 +8,7 @@ import type { RuntimeTelemetry } from '../model-runtime/types';
 import type { ExecutionBroker } from '../tools/tool-contract';
 import { UnavailableBudgetStore, type BudgetStore } from '../tools/budget-store';
 import type { DiscoveryProviderRegistry } from '../discovery/provider.registry';
-import type { ContactEnrichmentSafetyService } from '../enrichment/safety/contact-enrichment-safety.service';
-import {
-  parseExecutionBudgetBinding,
-  type ExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-binding';
+import type { SafetyResultsPort } from '../enrichment/safety/contact-enrichment-safety.composition';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
 import { discoverContactsCore } from '../discovery/contact-discovery-core';
 import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
@@ -61,10 +59,8 @@ import {
   type StreamingL1MicroBatchResult,
 } from './streaming-l1-micro-batch.activity';
 
-export interface StreamingAuthorityInput {
+export interface StreamingAuthorityInput extends Partial<CustomerCommand> {
   readonly workspaceId: string;
-  readonly executionContractVersion?: number;
-  readonly executionBudget?: unknown;
 }
 
 export interface StreamingL1CompanyResult {
@@ -192,7 +188,7 @@ export function createStreamingDiscoveryActivities(deps: {
   runtimeTelemetry?: RuntimeTelemetry;
   budgetStore?: BudgetStore;
   sharedFactsHook?: SharedFactsStreamingHook;
-  contactEnrichmentSafety?: Pick<ContactEnrichmentSafetyService, 'executeRun'>;
+  contactEnrichmentSafety?: Pick<SafetyResultsPort, 'executeRun'>;
   urlContentCache?: HttpFirstCachePort;
   singleflight?: CrawlSingleflight;
   fitCache?: FitIcpCache;
@@ -204,28 +200,8 @@ export function createStreamingDiscoveryActivities(deps: {
   const singleflight = deps.singleflight ?? createCrawlSingleflightFromEnv(process.env);
   const fitCache = deps.fitCache ?? createFitIcpCacheFromEnv(process.env);
 
-  const ensureRunBudget = async (args: StreamingAuthorityInput): Promise<ExecutionBudgetBinding> => {
-    let binding: ExecutionBudgetBinding;
-    try {
-      if (args.executionContractVersion !== 2) throw new Error('invalid version');
-      binding = parseExecutionBudgetBinding(args.executionBudget, {
-        scopeKey: args.workspaceId,
-        purpose: 'discovery.run',
-        subjectType: 'discovery_run',
-      });
-    } catch {
-      throw ApplicationFailure.nonRetryable(
-        'EXECUTION_BUDGET_LEGACY_HISTORY_PARKED',
-        'EXECUTION_BUDGET_LEGACY_HISTORY_PARKED',
-      );
-    }
-    await budgets.attestAuthorized({
-      authorityId: binding.authorityId,
-      scopeKey: binding.scopeKey,
-      accountKey: binding.accountKey,
-    });
-    return binding;
-  };
+  const requireRun = async (args: StreamingAuthorityInput) =>
+    (await loadDiscoveryOperationContext(deps.prisma, args)).binding;
 
   const activities = {
     async initStreamingRun(
@@ -236,7 +212,7 @@ export function createStreamingDiscoveryActivities(deps: {
         topKCap: number;
       },
     ): Promise<void> {
-      await ensureRunBudget(args);
+      await requireRun(args);
       const now = new Date().toISOString();
       await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
@@ -274,7 +250,7 @@ export function createStreamingDiscoveryActivities(deps: {
         canonicalUpserted: number;
       },
     ): Promise<{ companyIds: string[] }> {
-      await ensureRunBudget(args);
+      await requireRun(args);
 
       // Step 1 (short read tx): load search-materialized companies & ICP criteria without holding tx across pool/Redis I/O.
       const { searchCompanies, icp } = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
@@ -425,7 +401,7 @@ export function createStreamingDiscoveryActivities(deps: {
       const heartbeat = startActivityHeartbeat({ stage: 'l1', companyId: args.companyId }, 15_000);
       try {
         throwIfActivityCancelled();
-        const binding = await ensureRunBudget(args);
+        const binding = await requireRun(args);
         const loaded = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
           const allowed = await companyMayUseExternalProcessing(tx, args.workspaceId, args.companyId);
           const company = await tx.canonicalCompany.findUnique({ where: { id: args.companyId } });
@@ -688,7 +664,7 @@ export function createStreamingDiscoveryActivities(deps: {
       const heartbeat = startActivityHeartbeat({ stage: 'l1_micro_batch', count: args.companyIds.length }, 15_000);
       try {
         throwIfActivityCancelled();
-        const binding = await ensureRunBudget(args);
+        const binding = await requireRun(args);
         return await processStreamingL1MicroBatchHelper(
           {
             prisma: deps.prisma,
@@ -728,7 +704,7 @@ export function createStreamingDiscoveryActivities(deps: {
         workflowId?: string | null;
       },
     ): Promise<void> {
-      await ensureRunBudget(args);
+      await requireRun(args);
       await completeStreamingL2StageHelper(deps.prisma, {
         workspaceId: args.workspaceId,
         runId: args.runId,
@@ -750,7 +726,7 @@ export function createStreamingDiscoveryActivities(deps: {
         selectedCount: number;
       },
     ): Promise<void> {
-      await ensureRunBudget(args);
+      await requireRun(args);
       await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
         const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
@@ -821,7 +797,7 @@ export function createStreamingDiscoveryActivities(deps: {
       const heartbeat = startActivityHeartbeat({ stage: 'l2', companyId: args.companyId }, 15_000);
       try {
         throwIfActivityCancelled();
-        const binding = await ensureRunBudget(args);
+        const binding = await requireRun(args);
         const jobScope = { workspaceId: args.workspaceId, runId: args.runId, canonicalCompanyId: args.companyId };
         const completedContacts = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
           const job = await tx.discoveryCompanyJob.findUnique({
@@ -878,8 +854,8 @@ export function createStreamingDiscoveryActivities(deps: {
               try {
                 throwIfActivityCancelled();
                 await enrichMatchedStreamingCompany(
-                  { prisma: deps.prisma, budgetStore: budgets, safety: deps.contactEnrichmentSafety },
-                  { ...args, binding, providerConfig: policy?.config },
+                  { prisma: deps.prisma, safety: deps.contactEnrichmentSafety },
+                  { ...args, providerConfig: policy?.config },
                 );
               } catch (error) {
                 throwIfActivityCancelled();
@@ -1068,27 +1044,6 @@ export function createStreamingDiscoveryActivities(deps: {
           type: 'run_finished',
           payload: { status: args.status, pipelineMode: 'streaming', ...args.summary },
         });
-        let costAccountKey: string;
-        try {
-          costAccountKey = parseExecutionBudgetBinding(args.executionBudget, {
-            scopeKey: args.workspaceId,
-            purpose: 'discovery.run',
-            subjectType: 'discovery_run',
-          }).accountKey;
-        } catch {
-          costAccountKey = args.runId;
-        }
-        const [runCost] = await tx.$queryRaw<Array<{ cost_usd: number }>>`
-          SELECT COALESCE(SUM(cost_usd), 0)::float8 AS cost_usd
-          FROM usage_ledger
-          WHERE workspace_id = ${args.workspaceId}::uuid
-            AND ref_type = 'ai_trace'
-            AND meta->>'runId' = ${costAccountKey}
-        `;
-        const runCostUsd =
-          typeof runCost?.cost_usd === 'number' && Number.isFinite(runCost.cost_usd)
-            ? runCost.cost_usd
-            : 0;
         await tx.outboxEvent.create({
           data: {
             workspaceId: args.workspaceId,
@@ -1099,8 +1054,6 @@ export function createStreamingDiscoveryActivities(deps: {
               planId: args.planId,
               status: args.status,
               stats: projectDiscoveryCompletedStats(finalStats),
-              cost: runCostUsd,
-              costBasis: 'usage_ledger-runid/v1',
               ...(run.taskRef ? { taskRef: run.taskRef } : {}),
             } as Prisma.InputJsonValue,
           },

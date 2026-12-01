@@ -132,22 +132,6 @@ export class ChannelsController {
     return envelope(await this.probes.probeChannel(ctx, channelId));
   }
 
-  @Post('source-channels/:channelId/preview')
-  @RequireScopes('ops:write')
-  @ApiOperation({ summary: '试跑抓取通道（抓 1 页/前 20 条）——平台抓取预算权威获批前 fail-closed 409' })
-  @ApiEnvelope({ type: 'object', additionalProperties: true })
-  async preview(@Ctx() ctx: RequestContext, @Param('channelId', ParseUUIDPipe) channelId: string) {
-    return envelope(await this.channels.requestCrawl(ctx, channelId, 'preview'));
-  }
-
-  @Post('source-channels/:channelId/run')
-  @RequireScopes('ops:write')
-  @ApiOperation({ summary: '立即运行抓取通道——平台抓取预算权威获批前 fail-closed 409' })
-  @ApiEnvelope({ type: 'object', additionalProperties: true })
-  async run(@Ctx() ctx: RequestContext, @Param('channelId', ParseUUIDPipe) channelId: string) {
-    return envelope(await this.channels.requestCrawl(ctx, channelId, 'run'));
-  }
-
   @Get('source-channels/:channelId/records')
   @RequireScopes('ops:read')
   @ApiOperation({

@@ -1,3 +1,5 @@
+import { readCustomerCommand } from './customer-command.repository';
+import type { CustomerCommand } from './customer-command';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import { PrismaService } from '../prisma/prisma.service';
 import { ModelGateway } from '../model-gateway/model-gateway';
@@ -18,14 +20,6 @@ import {
   STATIC_SKILL_RESOLVER,
   type SkillResolver,
 } from '../skills/skill-runtime';
-import {
-  type BudgetStore,
-  UnavailableBudgetStore,
-} from '../tools/budget-store';
-import {
-  parseExecutionBudgetBinding,
-  type ExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-binding';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import {
   mergeSelectionMarker,
@@ -84,25 +78,14 @@ function attemptCorrelationId(): string | undefined {
   }
 }
 
-export interface UnderstandingInput {
+type UnderstandingAuthorityInput = Readonly<Partial<CustomerCommand> & {
   workspaceId: string;
   companyId: string;
-  website: string;
-  executionContractVersion?: 2;
-  executionBudget?: ExecutionBudgetBinding;
-}
-
-interface UnderstandingAuthorityInput {
-  workspaceId: string;
-  executionContractVersion?: 2;
-  executionBudget?: ExecutionBudgetBinding;
-}
-
-type UnderstandingAuthorityEnvelope = Readonly<{
-  workspaceId?: string;
-  executionContractVersion?: 2;
-  executionBudget?: ExecutionBudgetBinding;
 }>;
+
+export interface UnderstandingInput extends UnderstandingAuthorityInput {
+  website: string;
+}
 
 interface ExtractedOffering {
   name: string;
@@ -184,44 +167,18 @@ export function createUnderstandingActivities(deps: {
   /** 收口②：页面抓取经 ToolBroker（crawl4ai.fetch，白名单绑定 extract_claims 契约）。 */
   broker?: ExecutionBroker;
   runtimeTelemetry?: RuntimeTelemetry;
-  budgetStore?: BudgetStore;
-  activityRunId?: () => string | undefined;
   /** S0 技能运行时：生产由 worker 注入 DB resolver；缺省为内置目录直通（测试/未接线）。 */
   skills?: SkillResolver;
 }) {
-  const budgets =
-    deps.budgetStore ??
-    new UnavailableBudgetStore('understanding activities require an authoritative BudgetStore');
+  const requireCommand = (args: UnderstandingAuthorityInput & { website?: string }) =>
+    readCustomerCommand(deps.prisma, args, 'CompanyProfileCreated');
 
-  const requireAuthority = (args: UnderstandingAuthorityEnvelope): ExecutionBudgetBinding => {
-    let binding: ExecutionBudgetBinding;
-    try {
-      if (args.executionContractVersion !== 2 || !args.workspaceId) throw new Error('invalid version');
-      binding = parseExecutionBudgetBinding(args.executionBudget, {
-        scopeKey: args.workspaceId,
-        purpose: 'understanding.run',
-        subjectType: 'company',
-      });
-    } catch {
-      throw ApplicationFailure.nonRetryable(
-        'EXECUTION_BUDGET_LEGACY_HISTORY_PARKED',
-        'EXECUTION_BUDGET_LEGACY_HISTORY_PARKED',
-      );
-    }
-    return binding;
-  };
-
-  const withRunBudget = async <T>(
-    args: UnderstandingAuthorityInput,
-    execute: (accountKey: string) => Promise<T>,
+  const withCompanyAttempt = async <T>(
+    args: UnderstandingAuthorityInput & { website?: string },
+    execute: (attemptId: string) => Promise<T>,
   ): Promise<T> => {
-    const binding = requireAuthority(args);
-    await budgets.attestAuthorized({
-      authorityId: binding.authorityId,
-      scopeKey: binding.scopeKey,
-      accountKey: binding.accountKey,
-    });
-    return execute(binding.accountKey);
+    const event = await requireCommand(args);
+    return execute(event.eventId);
   };
 
   const crawlViaBroker = async (
@@ -275,11 +232,9 @@ export function createUnderstandingActivities(deps: {
     async setStatus(args: {
       companyId: string;
       workspaceId: string;
-      executionContractVersion?: 2;
-      executionBudget?: ExecutionBudgetBinding;
       status: 'ENRICHING' | 'REVIEW' | 'ACTIVE';
     }): Promise<void> {
-      requireAuthority(args);
+      await requireCommand(args);
       await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
         tx.companyProfile.update({
           where: { id: args.companyId },
@@ -303,7 +258,7 @@ export function createUnderstandingActivities(deps: {
       companyId: string;
       failure: UnderstandingFailure;
     }): Promise<void> {
-      requireAuthority(args);
+      await requireCommand(args);
       const label = understandingFailureLabel(args.failure);
       if (label === null) {
         throw ApplicationFailure.nonRetryable(
@@ -326,7 +281,7 @@ export function createUnderstandingActivities(deps: {
     async crawlWebsite(
       args: UnderstandingAuthorityInput & { companyId: string; website: string },
     ): Promise<CrawledPage> {
-      return withActivityHeartbeat(30_000, () => withRunBudget(args, async (accountKey) => {
+      return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, async (accountKey) => {
         const crawled = await crawlViaBroker(args.workspaceId, args.companyId, args.website, accountKey);
         const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
         return {
@@ -340,8 +295,8 @@ export function createUnderstandingActivities(deps: {
     },
 
     /** Deterministic: pick key subpages (products/about/certifications/cases/contact…). */
-    async selectSubpages(args: UnderstandingAuthorityEnvelope & { markdown: string; website: string }): Promise<string[]> {
-      requireAuthority(args);
+    async selectSubpages(args: UnderstandingAuthorityInput & { markdown: string; website: string }): Promise<string[]> {
+      await requireCommand(args);
       const links = extractSameSiteLinks(args.markdown, args.website);
       return selectKeySubpages(links, MAX_UNDERSTANDING_SUBPAGES);
     },
@@ -350,7 +305,7 @@ export function createUnderstandingActivities(deps: {
     async crawlPages(
       args: UnderstandingAuthorityInput & { companyId: string; urls: string[] },
     ): Promise<{ pages: CrawledPage[] }> {
-      return withActivityHeartbeat(30_000, () => withRunBudget(args, async (accountKey) => {
+      return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, async (accountKey) => {
         const settled = await Promise.allSettled(
           args.urls.map((u) => crawlViaBroker(args.workspaceId, args.companyId, u, accountKey)),
         );
@@ -378,7 +333,7 @@ export function createUnderstandingActivities(deps: {
       claims: ExtractedWebsiteClaim[];
       durableReceipt?: DurableExecutionReceipt;
     }> {
-      return withActivityHeartbeat(30_000, () => withRunBudget(args, async (accountKey) => {
+      return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, async (accountKey) => {
         const contract = getTask('company_understanding.extract_claims');
         const result = await executeSkillWithRuntime(
           deps.skills ?? STATIC_SKILL_RESOLVER,
@@ -412,7 +367,7 @@ export function createUnderstandingActivities(deps: {
 
     /** 画像回填（KNW-002/5.2.3）：行业 + 简介，只在首页文本上跑一次。 */
     async extractAndPersistProfile(args: UnderstandingInput & { text: string }): Promise<void> {
-      return withActivityHeartbeat(30_000, () => withRunBudget(args, async (accountKey) => {
+      return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, async (accountKey) => {
         const contract = getTask('company_understanding.extract_profile');
         const result = await executeStructuredTaskWithRuntime(
           deps.gateway,
@@ -461,16 +416,11 @@ export function createUnderstandingActivities(deps: {
       }));
     },
 
-    async extractOfferings(args: {
-      workspaceId: string;
-      executionContractVersion?: 2;
-      executionBudget?: ExecutionBudgetBinding;
-      text: string;
-    }): Promise<{
+    async extractOfferings(args: UnderstandingAuthorityInput & { text: string }): Promise<{
       offerings: ExtractedOffering[];
       durableReceipt?: DurableExecutionReceipt;
     }> {
-      return withActivityHeartbeat(30_000, () => withRunBudget(args, async (accountKey) => {
+      return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, async (accountKey) => {
         const contract = getTask('company_understanding.extract_offerings');
         const result = await executeSkillWithRuntime(
           deps.skills ?? STATIC_SKILL_RESOLVER,
@@ -515,7 +465,7 @@ export function createUnderstandingActivities(deps: {
         crawlDurableReceipt?: DurableExecutionReceipt;
       }[] },
     ): Promise<{ claimCount: number }> {
-      requireAuthority(args);
+      await requireCommand(args);
       // 幂等（PRD 11.16）：at-least-once 的活动重试不得重复写入。
       // 每页的 source+claims 在同一事务里原子落库，ingestKey = runId+页URL；
       // 已存在则整页跳过。
@@ -641,7 +591,7 @@ export function createUnderstandingActivities(deps: {
         crawlDurableReceipt?: DurableExecutionReceipt;
       }[] },
     ): Promise<{ offeringCount: number }> {
-      requireAuthority(args);
+      await requireCommand(args);
       const merged = new Map<string, ExtractedOffering & { sourceUrl: string }>();
       for (const page of args.pages) {
         for (const o of page.offerings) {
@@ -721,7 +671,7 @@ export function createUnderstandingActivities(deps: {
     async persistPublicContacts(
       args: UnderstandingInput & { pages: CrawledPage[] },
     ): Promise<{ contactCount: number }> {
-      requireAuthority(args);
+      await requireCommand(args);
       const contacts = extractPublicContacts(args.pages);
       const contactCount = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const result = await applyDomainAckConsumerTransactions({

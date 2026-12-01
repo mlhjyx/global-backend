@@ -55,11 +55,8 @@ export class MachineTokenClient {
         !config.issuer ||
         !config.audience ||
         ![
-          "capability-request",
-          "temporal-platform-worker",
           "temporal-customer-worker",
           "temporal-customer-client",
-          "temporal-platform-client",
         ].includes(config.profile) ||
         [config.ca, config.certificate, config.privateKey].some(
           (bytes) =>

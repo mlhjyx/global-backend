@@ -16,7 +16,6 @@ import {
   createPrismaLlmResultCache,
 } from './model-runtime/llm-result-cache';
 import { GlobalHttpExceptionFilter } from './common/http-exception.filter';
-import { PLATFORM_AUTHORITY_TARGET_READER_SECURITY_SCHEME } from './platform-authority/platform-target-lookup.openapi';
 import {
   resolveCorsOrigin,
   resolveRuntimeSettings,
@@ -26,7 +25,6 @@ import { PORTAL_INTRO_MARKDOWN } from './docs/portal-intro';
 import { OPERATION_DESCRIPTIONS } from './docs/operation-descriptions';
 import { resolveDevFastLane } from './runtime/dev-fast-lane';
 import { enforceJudgeModelRouting } from './ai-tasks/task-registry';
-import { installPlatformRevocationHttpBoundary } from './platform-authority/platform-revocation-http.middleware';
 
 /** The filled weekly CSV: UTF-8 text, one export back, bounded. */
 const CSV_BODY_ROUTE = '/api/v1/reports/weekly/feedback';
@@ -175,11 +173,6 @@ function buildOpenApi(app: Parameters<typeof SwaggerModule.createDocument>[0]) {
     .addTag('Workspace', '工作空间同步与存储/实体用量全景')
     .addTag('System', '健康探针与身份')
     .addBearerAuth()
-    .addBearerAuth(
-      { type: 'http', scheme: 'bearer', bearerFormat: 'JWT',
-        description: 'Fixed-purpose GrowthOS service identity for exact platform target lookup; not a user or budget token.' },
-      PLATFORM_AUTHORITY_TARGET_READER_SECURITY_SCHEME,
-    )
     .build();
   const document = SwaggerModule.createDocument(app, config);
   // 每个操作的正文说明集中维护在 docs/operation-descriptions.ts；控制器上已有的
@@ -202,11 +195,6 @@ function buildOpenApi(app: Parameters<typeof SwaggerModule.createDocument>[0]) {
       { name: '系统', tags: ['Workspace', 'System'] },
     ],
   });
-  const workspaceTechnicalBudgetQuote =
-    document.components?.schemas?.WorkspaceTechnicalBudgetQuoteResponseDto;
-  if (workspaceTechnicalBudgetQuote && !('$ref' in workspaceTechnicalBudgetQuote)) {
-    workspaceTechnicalBudgetQuote.additionalProperties = false;
-  }
   for (const [name, schema] of Object.entries(document.components?.schemas ?? {})) {
     if (name.startsWith('MarketCandidate') && !('$ref' in schema)) schema.additionalProperties = false;
   }
@@ -238,9 +226,6 @@ async function bootstrap(): Promise<void> {
   // （ICP/理解走 HTTP 入口），与 worker 用同一注入；未命中/失败一律直通。
   configureLlmResultCache(createPrismaLlmResultCache(app.get(PrismaService)));
   app.enableShutdownHooks(['SIGTERM', 'SIGINT']);
-  // Exact signed-body parser and no-store boundary precede Nest's JSON parser
-  // and all guards. Never expose compact JWS through enumerable request.body.
-  installPlatformRevocationHttpBoundary(app);
   // BI-23: the filled weekly CSV comes back as text/csv, which no built-in parser reads. This
   // listener is scoped to its one route (no other path buffers a large text body before the
   // guards), caps the size while reading, and answers 413 instead of buffering past the cap.

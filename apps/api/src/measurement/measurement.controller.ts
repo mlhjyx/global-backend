@@ -11,12 +11,8 @@ import { Ctx } from "../auth/ctx.decorator";
 import { RequireScopes } from "../auth/require-scopes.decorator";
 import { RequestContext } from "../auth/request-context";
 import { ScopesGuard } from "../auth/scopes.guard";
-import { envelope, pageEnvelope } from "../common/envelope";
+import { pageEnvelope } from "../common/envelope";
 import { MeasurementService } from "./measurement.service";
-import {
-  BillingReconciliationInputError,
-  BillingReconciliationService,
-} from "./billing-reconciliation";
 import {
   SOURCE_YIELD_DEFAULT_LIMIT,
   SourceYieldInputError,
@@ -64,7 +60,6 @@ export class MeasurementController {
   constructor(
     private readonly measurements: MeasurementService,
     private readonly sourceYield: SourceYieldService,
-    private readonly billing: BillingReconciliationService,
   ) {}
 
   @Get("catalog")
@@ -285,36 +280,6 @@ export class MeasurementController {
       });
     } catch (error) {
       if (error instanceof SourceYieldInputError) {
-        throw new BadRequestException(error.message);
-      }
-      throw error;
-    }
-  }
-
-  @Get("billing-reconciliation")
-  @ApiOperation({
-    summary:
-      "人民币（¥）三方对账与 new-api 网关实耗核对视图：ai_trace ↔ usage_ledger ↔ tool_budget_operation ↔ tool_budget_account ↔ 可选网关实耗偏差（>15% 漂移告警）及预充值积分钱包切换就绪状态",
-  })
-  @ApiQuery(pageQuery[1])
-  @ApiQuery(pageQuery[2])
-  @ApiResponse({ status: 200, description: "{ data: {...} }" })
-  @ApiResponse({
-    status: 400,
-    description: "参数不合法",
-    schema: errorSchema(["VALIDATION_ERROR"]),
-  })
-  async billingReconciliation(
-    @Ctx() ctx: RequestContext,
-    @Query("from") from?: string,
-    @Query("to") to?: string,
-  ) {
-    try {
-      return envelope(
-        await this.billing.view({ workspaceId: ctx.workspaceId, from, to }),
-      );
-    } catch (error) {
-      if (error instanceof BillingReconciliationInputError) {
         throw new BadRequestException(error.message);
       }
       throw error;

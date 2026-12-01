@@ -30,10 +30,6 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   'POST /api/v1/ops/provider-health/refresh':
     '立即触发一次有界外部供应商健康与余额巡检并刷新缓存（并发请求自动合并），返回最新红黄绿灯、人民币（¥）余额估值、制裁源状态与备源切流建议。严禁泄露任何密钥或 PII。需要 ops:write。',
 
-  // ── ExecutionBudget ───────────────────────────────────────────────────────
-  'POST /api/v1/execution-budget/workspace-technical-quote':
-    '服务间：计算某个 workspace operation 的平台内部执行预算包络。它不是客户价格、余额或额度限制，数字不能展示给终端客户。',
-
   // ── Campaign ──────────────────────────────────────────────────────────────
   'POST /api/v1/internal/campaign-plans/draft':
     '服务间（gain-saas 控制面，x-service-token + 一次性 execution-budget Grant）：触发一次受限 Campaign 规划 job。异步：202 只表示工作流已启动；计划经内部回调落 gain-saas 的 DRAFT revision，本端点不执行任何外部动作。同一 jobId 重复触发按 Temporal WorkflowId 去重；Grant 一次性，重触发须新 jobId + 新 Grant。',
@@ -53,8 +49,6 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
     'VRIC 成对序列（ch01 PR-04 后续切片）：同一 bucket + stratum 下 T0-001 STRICT 与 T0-002 PLUS 并排返回，桶按时间升序、默认最近 30 个（limit 上限 180）；某侧无数据为 null，不以 0 冒充。只含本 workspace 可见行（平台级 ALL 行不可见）。需要 acquisition:read。',
   'GET /api/v1/metrics/source-yield':
     '源边际产出账本（获客 vNext W3）：按日/周（granularity=day|week，默认 week，周桶=ISO 周一）× 发现源聚合 source_yield_ledger——记录数、新增合格公司数、实扣成本 microusd、每新增合格公司的美元成本（新增为 0 时为 null，不以 0 冒充）。账本行由 run 终结时写入、历史 run 可回填；可按 providerKey 过滤，limit 默认 100、最大 500。只含本 workspace 行（RLS）。需要 acquisition:read。',
-  'GET /api/v1/metrics/billing-reconciliation':
-    '人民币（¥）三方对账与网关实耗核对视图（获客 vNext W3 + Wave 4）：同一窗口内 ai_trace ↔ usage_ledger ↔ tool_budget_operation（剔除自托管免费工具虚扣）↔ tool_budget_account 执行包络，并在保留微美元列向后兼容的同时补充全量人民币（¥）汇总（默认汇率 CNY_PER_USD=7.3）、可选 new-api 只读实耗对账（偏差超 15% 触发 driftAlert）与预充值积分钱包切换就绪状态（walletReadiness，只读观测）。可按 from/to（YYYY-MM-DD，UTC）限定窗口。需要 acquisition:read。',
 
   // ── Evaluation ────────────────────────────────────────────────────────────
   'POST /api/v1/evaluation/sets':
@@ -374,10 +368,4 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
     '列出 agent 注册表：角色名、角色提示词版本、技能子集、模型与 loop 策略、平台启停状态；仅运营身份（ops:read）可读，租户调用返回 403。',
   'PATCH /api/v1/ops-agents/{agentKey}/status':
     '平台级启停（kill switch）：DISABLED 后该 agent 的对应回合对所有 workspace fail-closed（AGENT_DISABLED），worker 最迟 30 秒生效；未登记返回 404；需要 ops:write。',
-
-  // ── PlatformAuthority（平台调度 Kill Switch · M10-PR3）────────────────────
-  'GET /api/v1/internal/platform-schedules':
-    '内部服务鉴权（x-service-token）只读查询当前 PLATFORM_AUTHORITY_MODE（r4 / internal_db）与 4 个平台定时调度（acq-sweep / raw-source-retention / sanctions-refresh / tool-budget-reconciliation）在 public.platform_schedule_config 中的实时启停配置。',
-  'PATCH /api/v1/internal/platform-schedules/{scheduleId}':
-    '内部服务鉴权（x-service-token）切换单个平台定时调度的数据库 Kill Switch（enabled 置 false 后入场、活动鉴权与中途出网围栏三层立即 fail-closed），强制校验 updatedBy 并输出结构化操作审计日志。',
 });

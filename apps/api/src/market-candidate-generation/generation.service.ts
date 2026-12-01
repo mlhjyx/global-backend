@@ -3,19 +3,11 @@ import {
   type MarketCandidateGeneration,
   type MarketCandidateGenerationAttempt,
 } from "@prisma/client";
-import type { DurableExecutionReceipt } from "../durable-results/durable-execution-receipt";
-import { parseDurableExecutionReceipt } from "../durable-results/durable-execution-receipt";
-import { applyDomainAckConsumerTransaction } from "../durable-results/domain-ack-consumer-bindings";
-import { restoreModelResultFromReplay } from "../durable-results/model-result-replay";
-import { modelBudgetOperationKey } from "../model-gateway/model-budget-operation-identity";
-import { executeGrantedModelTask } from "../execution-budget/granted-model-task";
-import { workspaceExecutionBudgetRequestScope } from "../execution-budget/execution-budget-request-scope";
-import { parseExecutionBudgetBinding } from "../execution-budget/execution-budget-binding";
 import {
-  ExecutionBudgetGrantError,
-  type VerifiedExecutionBudgetAuthority,
-} from "../execution-budget/execution-budget-authority.types";
-import { readBudgetOperationResult, type BudgetOperationResultReadback } from "../tools/budget-operation-result";
+  projectModelResultForReplay,
+  restoreModelResultFromReplay,
+} from "../durable-results/model-result-replay";
+import { modelBudgetOperationKey } from "../model-gateway/model-budget-operation-identity";
 import {
   BadRequestException,
   ConflictException,
@@ -30,8 +22,6 @@ import {
   isGenerationSourceLockUnavailable,
   type GenerationConsumptionDecision,
 } from "./generation.repository";
-import { ExecutionBudgetAuthorityService } from "../execution-budget/execution-budget-authority.service";
-import { TOOL_BUDGET_STORE, type BudgetStore } from "../tools/budget-store";
 import { MarketCandidateSetsService } from "../market-candidates/market-candidate-sets.service";
 import { ModelGateway } from "../model-gateway/model-gateway";
 import { ProviderOutputError, TaskOutputValidationError, isRecoverableModelFailure } from "../model-gateway/providers/provider-output-error";
@@ -62,9 +52,7 @@ import {
 import type { GenerationContractFingerprints } from "./generation.repository";
 
 export const GENERATION_CONTRACT_VERSION =
-  "market-candidate-generation-contract/v1";
-// Part of the stored model-policy fingerprint and database attempt binding.
-export const GENERATION_LOGICAL_CAP_MICROUSD = 800_000n;
+  "market-candidate-generation-contract/v2";
 const SYSTEM =
   "Produce only bounded market-candidate hypotheses from the supplied structured seller material. Approved seller statements are not independently verified market facts. Preserve unknowns, conflicts, conditions and counter-evidence. Never invent named buyers, people, authoritative facts, approvals, ids, user feedback or rankings. Use only the supplied basis keys. A valid empty result is permitted; unsupported or malformed cards must not be silently dropped.";
 const PREFIX =
@@ -97,7 +85,6 @@ function generationTaskInput(
     system: SYSTEM,
     schema: GENERATION_OUTPUT_SCHEMA,
     maxTokens: task.maxOutputTokens,
-    maxCostCents: task.maxCostCents,
     validateOutput: (value) => {
       validateGenerationOutput(value, basis.descriptors);
     },
@@ -135,14 +122,12 @@ export function prepareGenerationModel(
   const modelPolicyDigest = canonicalDigest({
     task: input.task,
     model: input.model,
-    maxCostCents: input.maxCostCents,
     maxOutputTokens: input.maxTokens,
     timeoutMs: 180000,
     allowedTools: [],
     humanGate: true,
     cacheable: false,
     structuredWireUpperBound: 2,
-    logicalCapMicrousd: GENERATION_LOGICAL_CAP_MICROUSD.toString(),
     protocol: prepared.protocol,
     contextDigest: prepared.envelope.digest,
   });
@@ -263,20 +248,6 @@ function bareView(row: MarketCandidateGeneration): GenerationView {
       : null,
   };
 }
-function receiptMatches(
-  row: MarketCandidateGeneration,
-  attempt: MarketCandidateGenerationAttempt,
-  receipt: DurableExecutionReceipt,
-): boolean {
-  return (
-    receipt.scopeKey === row.workspaceId &&
-    receipt.authorityId === attempt.authorityId &&
-    receipt.operationKey === attempt.expectedOperationKey &&
-    receipt.resultSchema === GENERATION_RESULT_SCHEMA &&
-    receipt.resultStrategy === "typed_projection" &&
-    receipt.artifactId === null
-  );
-}
 function definiteUnusableOutput(error: unknown): boolean {
   if (!(error instanceof ProviderOutputError) || error.usage === undefined) return false;
   const response = error.cause instanceof BadRequestException ? error.cause.getResponse() : null;
@@ -301,9 +272,6 @@ export class MarketCandidateGenerationService {
   constructor(
     @Inject(MarketCandidateGenerationRepository)
     private readonly repository: MarketCandidateGenerationRepository,
-    @Inject(ExecutionBudgetAuthorityService)
-    private readonly authorities: ExecutionBudgetAuthorityService,
-    @Inject(TOOL_BUDGET_STORE) private readonly budget: BudgetStore,
     @Inject(MarketCandidateSetsService)
     private readonly sets: MarketCandidateSetsService,
     @Inject(ModelGateway) private readonly gateway: ModelGateway,
@@ -369,19 +337,12 @@ export class MarketCandidateGenerationService {
     if (!attempt) unavailable();
     return attempt;
   }
-  private async inspect(
-    row: MarketCandidateGeneration,
-    attempt: MarketCandidateGenerationAttempt,
-  ): Promise<BudgetOperationResultReadback> {
-    if (typeof this.budget.readOperationResult !== "function") unavailable();
-    return this.budget.readOperationResult({
-      scopeKey: row.workspaceId,
-      authorityId: attempt.authorityId,
-      accountKey: attempt.accountKey,
-      accountGeneration: attempt.accountGeneration,
-      operationKey: attempt.expectedOperationKey,
-      resultSchema: GENERATION_RESULT_SCHEMA,
-    });
+  private async inspect(row: MarketCandidateGeneration, attempt: MarketCandidateGenerationAttempt) {
+    const operation = await this.repository.transaction(row.workspaceId, (tx) =>
+      this.repository.operation(tx, row, attempt),
+    );
+    if (!operation) unavailable();
+    return operation;
   }
   private async progress(
     ctx: RequestContext,
@@ -441,56 +402,25 @@ export class MarketCandidateGenerationService {
   private async admit(
     ctx: RequestContext,
     row: MarketCandidateGeneration,
-    authority: VerifiedExecutionBudgetAuthority,
+    requestSha256: string,
   ) {
     for (let retry = 0; retry < 3; retry += 1) {
       try {
         return await this.repository.transaction(
           ctx.workspaceId,
           async (tx) => {
-            // The existing grant/account protocol acquires authority first, before any company/generation locks.
-            const binding = parseExecutionBudgetBinding(
-              await this.authorities.consumeVerifiedWorkspaceGrantInTransaction(
-                authority,
-                tx,
-              ),
-              {
-                scopeKey: ctx.workspaceId,
-                purpose: "market.candidates.generate",
-                subjectType: "market_candidate_generation",
-              },
-            );
-            if (binding.subjectId !== row.id) unavailable();
             const current = await this.repository.lockGeneration(tx, ctx, row);
             requester(ctx, current);
-            if (terminal(current))
-              throw new ExecutionBudgetGrantError(
-                "EXECUTION_BUDGET_GRANT_REUSED",
-              );
-            if (
-              (await this.repository.head(tx, current))?.latestGenerationId !==
-              current.id
-            )
-              changed();
-            await this.repository.assertNoForeignRisk(tx, current);
-            await this.repository.assertAttemptFamilyClear(tx, current);
-            if (current.phase === "RESULT_UNKNOWN") {
-              const active = (await this.repository.attempts(tx, current)).find(
-                (attempt) => attempt.id === current.activeAttemptId,
-              );
-              if (!active) unavailable();
-              // The existing consume protocol has fenced the old account; inspect inside its locks.
-              const previous = await readBudgetOperationResult(tx, {
-                scopeKey: current.workspaceId,
-                authorityId: active.authorityId,
-                accountKey: active.accountKey,
-                accountGeneration: active.accountGeneration,
-                operationKey: active.expectedOperationKey,
-                resultSchema: GENERATION_RESULT_SCHEMA,
-              });
-              if (previous.status !== "RELEASED") unavailable();
-              await this.repository.progress(tx, current, "FAILED", "EXECUTION_REJECTED");
+            if (terminal(current)) return null;
+            if ((await this.repository.head(tx, current))?.latestGenerationId !== current.id) changed();
+            const active = (await this.repository.attempts(tx, current)).find(
+              (attempt) => attempt.id === current.activeAttemptId,
+            );
+            if (active) {
+              const prior = await this.repository.operation(tx, current, active);
+              if (!prior || prior.state !== "FAILED" || current.reasonCode === "OUTPUT_INVALID") return null;
             }
+            await this.repository.assertNoForeignRisk(tx, current);
             const basis = await this.repository.loadBasis(
                 tx,
                 ctx,
@@ -508,17 +438,17 @@ export class MarketCandidateGenerationService {
               frame.input,
               {
                 workspaceId: ctx.workspaceId,
-                runId: binding.accountKey,
+                runId: current.id,
                 correlationId: current.id,
               },
             );
             const admitted = await this.repository.appendAttempt(
               tx,
               current,
-              binding,
+              requestSha256,
               operationKey,
             );
-            return { ...admitted, binding, frame };
+            return { ...admitted, frame };
           },
         );
       } catch (error) {
@@ -531,101 +461,69 @@ export class MarketCandidateGenerationService {
     ctx: RequestContext,
     generationId: string,
     body: unknown,
-    compactJws?: string,
   ): Promise<GenerationView> {
-    const digest = intentBody(body),
-      row = await this.repository.find(ctx, generationId);
+    const digest = intentBody(body);
+    const row = await this.repository.find(ctx, generationId);
     requester(ctx, row);
     if (digest !== row.intentDigest) changed();
     if (terminal(row)) return this.present(ctx, row);
-    if (typeof this.budget.readOperationResult !== "function") unavailable();
     const active = await this.active(row);
     if (active) {
       const prior = await this.inspect(row, active);
-      if (
-        prior.status === "SETTLED" ||
-        prior.status === "SETTLED_NO_RESULT" ||
-        prior.status === "RESERVED" ||
-        prior.status === "RESULT_UNKNOWN"
-      )
-        return this.recover(ctx, row.id);
+      if (prior.state !== "FAILED" || row.reasonCode === "OUTPUT_INVALID") return this.recover(ctx, row.id);
     }
     if (!(await this.preflight(ctx, row))) return this.get(ctx, row.id);
-    const scope = workspaceExecutionBudgetRequestScope({
+    const requestSha256 = canonicalDigest({
       operation: "POST /market-candidate-generations/:generationId/execute",
       generationId: row.id,
       body: { intentDigest: row.intentDigest },
     });
-    const authority = await this.authorities.verifyWorkspaceGrant({
-      compactJws,
-      identity: ctx,
-      scope,
-    });
-    let admitted: Awaited<
-      ReturnType<MarketCandidateGenerationService["admit"]>
-    >;
+    const admitted = await this.admit(ctx, row, requestSha256);
+    if (!admitted) return this.recover(ctx, row.id);
+
+    let projection;
     try {
-      admitted = await this.admit(ctx, row, authority);
+      const result = await executeStructuredTaskWithRuntime(
+        this.gateway,
+        { ...admitted.frame.input, signal: AbortSignal.timeout(180000) },
+        {
+          workspaceId: row.workspaceId,
+          userId: ctx.userId,
+          runId: row.id,
+          correlationId: admitted.attempt.id,
+        },
+        { contractVersion: GENERATION_CONTRACT_VERSION },
+      );
+      projection = projectModelResultForReplay(GENERATION_RESULT_SCHEMA, result);
     } catch (error) {
-      if (
-        error instanceof ExecutionBudgetGrantError &&
-        error.code === "EXECUTION_BUDGET_GRANT_REUSED"
-      )
-        return this.recover(ctx, row.id);
-      throw error;
-    }
-    try {
-      const result = await executeGrantedModelTask({
-        budgetStore: this.budget,
-        binding: admitted.binding,
-        durableResultSchema: GENERATION_RESULT_SCHEMA,
-        execute: (execution) =>
-          executeStructuredTaskWithRuntime(
-            this.gateway,
-            { ...admitted.frame.input, signal: AbortSignal.timeout(180000) },
-            {
-              workspaceId: row.workspaceId,
-              userId: ctx.userId,
-              correlationId: row.id,
-              ...execution,
-            },
-            { contractVersion: GENERATION_CONTRACT_VERSION },
-          ),
-      });
-      if (
-        result.durableReceipt &&
-        !receiptMatches(
-          row,
-          admitted.attempt,
-          parseDurableExecutionReceipt(result.durableReceipt),
-        )
-      )
-        unavailable();
-    } catch (error) {
-      const state = await this.inspect(admitted.row, admitted.attempt);
-      if (state.status === "NOT_FOUND" || state.status === "RELEASED") {
-        const failed = await this.progress(
-          ctx,
+      // The operation was claimed before dispatch. An ambiguous failure never authorizes a resend.
+      const definite = definiteUnusableOutput(error);
+      await this.repository.transaction(ctx.workspaceId, async (tx) => {
+        await tx.executionOperation.updateMany({
+          where: { id: admitted.attempt.operationId, workspaceId: ctx.workspaceId, state: "IN_FLIGHT" },
+          data: { state: definite ? "FAILED" : "UNKNOWN" },
+        });
+        await this.repository.progress(
+          tx,
           admitted.row,
-          "FAILED",
-          "EXECUTION_REJECTED",
-        );
-        return this.present(ctx, failed);
-      }
-      if (state.status === "SETTLED_NO_RESULT") {
-        const definite = definiteUnusableOutput(error);
-        await this.progress(ctx, admitted.row,
           definite ? "FAILED" : "RESULT_UNKNOWN",
-          definite ? "OUTPUT_INVALID" : "RESULT_UNKNOWN");
-        return this.recoverAdmitted(ctx, admitted.row);
-      }
-      if (
-        !storageFailure(error) &&
-        error instanceof ExecutionControlError &&
-        state.status !== "SETTLED"
-      )
-        throw error;
+          definite ? "OUTPUT_INVALID" : "RESULT_UNKNOWN",
+        );
+      });
+      return this.recoverAdmitted(ctx, admitted.row);
     }
+    await this.repository.transaction(ctx.workspaceId, async (tx) => {
+      const saved = await tx.executionOperation.updateMany({
+        where: { id: admitted.attempt.operationId, workspaceId: ctx.workspaceId, state: "IN_FLIGHT" },
+        data: {
+          state: "SUCCEEDED",
+          resultSchema: GENERATION_RESULT_SCHEMA,
+          resultDigest: projection.digest,
+          resultJson: projection as unknown as Prisma.InputJsonValue,
+        },
+      });
+      if (saved.count !== 1) unavailable();
+    });
     return this.recoverAdmitted(ctx, admitted.row);
   }
   private async recoverAdmitted(
@@ -645,11 +543,9 @@ export class MarketCandidateGenerationService {
   private async decision(
     tx: Prisma.TransactionClient,
     ctx: RequestContext,
-    row: MarketCandidateGeneration,
+    current: MarketCandidateGeneration,
     output: GenerationOutput,
   ): Promise<GenerationConsumptionDecision> {
-    const current = await this.repository.lockGeneration(tx, ctx, row, true);
-    if (terminal(current)) unavailable();
     const reject = (
       reasonCode: Extract<
         GenerationConsumptionDecision,
@@ -718,46 +614,18 @@ export class MarketCandidateGenerationService {
     ctx: RequestContext,
     row: MarketCandidateGeneration,
     output: GenerationOutput,
-    receipt: DurableExecutionReceipt,
+    result: { id: string; schema: string; digest: string },
   ) {
     for (let retry = 0; retry < 3; retry += 1) {
       try {
         return await this.repository.transaction(
           ctx.workspaceId,
           async (tx) => {
-            const result = await applyDomainAckConsumerTransaction({
-              transaction: tx,
-              producerId: "market.candidates.generate",
-              receipt,
-              domainAckKey: row.id,
-              domainRevision: "1",
-              apply: (transaction) =>
-                this.decision(transaction, ctx, row, output),
-            });
-            if (result.status === "UNRECEIPTED") unavailable();
-            if (result.status === "REPLAYED") {
-              const terminalRow = await this.repository.readInTransaction(
-                tx,
-                row.id,
-              );
-              if (
-                !terminal(terminalRow) ||
-                terminalRow.consumerAckId !== result.ack.ackId ||
-                terminalRow.executionOperationId !== receipt.operationId ||
-                terminalRow.resultDigest !== receipt.resultDigest ||
-                terminalRow.resultSchema !== receipt.resultSchema
-              )
-                unavailable();
-              return terminalRow;
-            }
-            if (!result.value) unavailable();
-            return this.repository.consumeTerminal(
-              tx,
-              row,
-              result.value,
-              receipt,
-              result.ack,
-            );
+            const current = await this.repository.lockGeneration(tx, ctx, row, true);
+            if (terminal(current)) return current;
+            if (current.phase !== "RESULT_READY" || current.activeAttemptId !== row.activeAttemptId) unavailable();
+            const decision = await this.decision(tx, ctx, current, output);
+            return this.repository.consumeTerminal(tx, current, decision, result);
           },
         );
       } catch (error) {
@@ -787,38 +655,18 @@ export class MarketCandidateGenerationService {
     const attempt = await this.active(row);
     if (!attempt) return this.present(ctx, row);
     const snapshot = await this.inspect(row, attempt);
-    if (snapshot.status === "SETTLED_NO_RESULT") {
-      if (row.phase === "FAILED" && row.reasonCode === "OUTPUT_INVALID")
-        return this.present(ctx, row);
-      // Missing outcome classification after a crash must never manufacture certainty.
+    if (snapshot.state === "IN_FLIGHT" || snapshot.state === "UNKNOWN") {
       return this.present(ctx, await this.progress(ctx, row, "RESULT_UNKNOWN", "RESULT_UNKNOWN"));
     }
-    if (snapshot.status !== "SETTLED") {
-      if (
-        snapshot.status === "RESULT_UNKNOWN" ||
-        snapshot.status === "RESERVED"
-      )
-        return this.present(
-          ctx,
-          await this.progress(ctx, row, "RESULT_UNKNOWN", "RESULT_UNKNOWN"),
-        );
-      if (snapshot.status === "RELEASED")
-        return this.present(
-          ctx,
-          await this.progress(ctx, row, "FAILED", "EXECUTION_REJECTED"),
-        );
-      return this.present(ctx, row);
+    if (snapshot.state === "FAILED") {
+      if (row.phase === "FAILED") return this.present(ctx, row);
+      return this.present(ctx, await this.progress(ctx, row, "FAILED", "EXECUTION_REJECTED"));
     }
-    const receipt = parseDurableExecutionReceipt(snapshot.receipt);
-    if (
-      !receiptMatches(row, attempt, receipt) ||
-      receipt.resultDigest !== snapshot.projection.digest
-    )
-      unavailable();
-    const result = restoreModelResultFromReplay(
-      GENERATION_RESULT_SCHEMA,
-      snapshot.projection,
-    );
+    if (snapshot.state !== "SUCCEEDED" || snapshot.resultSchema !== GENERATION_RESULT_SCHEMA ||
+        !snapshot.resultDigest || !snapshot.resultJson) unavailable();
+    const result = restoreModelResultFromReplay(GENERATION_RESULT_SCHEMA, snapshot.resultJson);
+    const projection = projectModelResultForReplay(GENERATION_RESULT_SCHEMA, result);
+    if (projection.digest !== snapshot.resultDigest) unavailable();
     const output = validateGenerationOutput(
       result.data,
       row.basisDescriptors as unknown as GenerationBasisDescriptors,
@@ -826,7 +674,11 @@ export class MarketCandidateGenerationService {
     const ready = await this.progress(ctx, row, "RESULT_READY", "SAVE_PENDING");
     if (terminal(ready)) return this.present(ctx, ready);
     try {
-      return this.present(ctx, await this.apply(ctx, ready, output, receipt));
+      return this.present(ctx, await this.apply(ctx, ready, output, {
+        id: snapshot.id,
+        schema: GENERATION_RESULT_SCHEMA,
+        digest: snapshot.resultDigest,
+      }));
     } catch (error) {
       if (
         storageFailure(error) ||

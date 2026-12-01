@@ -9,7 +9,6 @@ import { RuntimeReadinessService } from '../health/runtime-readiness.service';
 import { Reflector } from '@nestjs/core';
 import { customerWriteAdmission } from './customer-write-admission';
 import { READ_ONLY_CONTROL_PLANE_METADATA } from './read-only-control-plane.decorator';
-import { RECOVERY_CONTROL_PLANE_METADATA, PLATFORM_REVOCATION_RECOVERY } from './recovery-control-plane.decorator';
 
 const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
@@ -17,10 +16,8 @@ const MUTATING_HTTP_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
  * Managed runtime may expose health diagnostics while unready, but it must not
  * admit any HTTP operation that can create or mutate product work. Applying
  * this globally prevents an individual controller from bypassing admission.
- * Customer writes are judged against the customer dependency set
- * (customerWriteAdmission), not aggregate readiness: a platform worker without
- * a READY lease (PLATFORM_WORKER_NOT_READY) keeps /health/ready at 503 but
- * does not close them.
+ * Customer writes are judged against the dependency set
+ * declared by customerWriteAdmission.
  */
 @Injectable()
 export class RuntimeWorkAdmissionGuard implements CanActivate {
@@ -41,12 +38,8 @@ export class RuntimeWorkAdmissionGuard implements CanActivate {
         READ_ONLY_CONTROL_PLANE_METADATA,
         [context.getHandler(), context.getClass()],
       ) === true;
-    const recoveryControlPlane = method === 'POST' &&
-      this.reflector.get<string>(RECOVERY_CONTROL_PLANE_METADATA, context.getHandler()) === PLATFORM_REVOCATION_RECOVERY &&
-      this.admission.current().admitted;
     if (
       readOnlyControlPlane ||
-      recoveryControlPlane ||
       !MUTATING_HTTP_METHODS.has(method) ||
       (this.admission.current().admitted &&
         customerWriteAdmission(this.readiness.current()).open)

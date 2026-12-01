@@ -1,3 +1,5 @@
+import { loadDiscoveryOperationContext } from './customer-command.repository';
+import type { CustomerCommand } from './customer-command';
 import { types } from 'node:util';
 import { Prisma } from '@prisma/client';
 import { ApplicationFailure, heartbeat } from '@temporalio/activity';
@@ -10,7 +12,6 @@ import {
   DISCOVERY_COMPANY_MATERIALIZATION_CONTRACT_SHA256,
 } from '../discovery/discovery-company-materialization-ctx';
 import {
-  parseExecutionBudgetBinding,
   type ExecutionBudgetBinding,
 } from '../execution-budget/execution-budget-binding';
 import { isLegacyExecutionBudgetBypass } from '../execution-budget/legacy-execution-budget-mode';
@@ -42,7 +43,7 @@ export const DISCOVERY_CANONICALIZE_TRANSACTION_OPTIONS = Object.freeze({
 });
 type Data = Readonly<Record<string, unknown>>;
 type Transaction = Prisma.TransactionClient;
-export type DiscoveryCompanyMaterializationInput = Readonly<{ workspaceId: string; runId: string; executionContractVersion?: 2; executionBudget?: ExecutionBudgetBinding }>;
+export type DiscoveryCompanyMaterializationInput = Readonly<{ workspaceId: string; runId: string; executionContractVersion?: CustomerCommand['executionContractVersion']; commandId?: string }>;
 type Admission = Readonly<{ admissionId: string; mode: 'LEGACY' | 'GOVERNED_C_TX' }>;
 type NextWork =
   | Readonly<{ kind: 'BATCH'; queryKey: string; queryOrdinal: number; batchOrdinal: number }> |
@@ -660,17 +661,7 @@ export async function executeDiscoveryCompanyMaterialization(
   deps: DiscoveryCompanyMaterializationDependencies,
 ): Promise<{ companies: number; suppressed: number; poolCap?: { cap: number; skipped: number } }> {
   const { canonicalizeLegacyDiscoveryRun } = deps;
-  let binding: ExecutionBudgetBinding;
-  try {
-    if (input.executionContractVersion !== 2) throw new Error('invalid version');
-    binding = parseExecutionBudgetBinding(input.executionBudget, {
-      scopeKey: input.workspaceId,
-      purpose: 'discovery.run',
-      subjectType: 'discovery_run',
-    });
-  } catch {
-    fail('EXECUTION_BUDGET_LEGACY_HISTORY_PARKED');
-  }
+  const { binding } = await loadDiscoveryOperationContext(deps.prisma, input);
   if (isLegacyExecutionBudgetBypass()) {
     return canonicalizeLegacyDiscoveryRun(input);
   }

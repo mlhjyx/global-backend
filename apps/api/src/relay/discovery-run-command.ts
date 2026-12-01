@@ -1,7 +1,6 @@
 import type { PrismaClient } from "@prisma/client";
-import { assertManufacturerNetworkAuthority } from "../discovery/manufacturer-network-authority";
-import type { ExecutionBudgetBinding } from "../execution-budget/execution-budget-binding";
-import { parseDiscoveryV3Dispatch } from "../runtime/discovery-v3-dispatch-contract";
+import { readManufacturerNetworkExecutionSnapshot } from "../discovery/manufacturer-network-execution";
+import { CUSTOMER_COMMAND_VERSION, isCommandUuid } from "../temporal/customer-command";
 import {
   DISCOVERY_DEEP_COMPANY_CONCURRENCY_BOUNDS,
   DISCOVERY_DEEP_COMPANY_CONCURRENCY_DEFAULT,
@@ -100,41 +99,59 @@ export class NonRetryableOutboxCommandError extends Error {
   }
 }
 
-/** Keep invalid snapshots on the existing parked-command path before any Workflow start. */
-export function discoveryManufacturerCommandArguments(
-  value: unknown,
-  budget: ExecutionBudgetBinding,
-  planId: string | undefined,
-) {
-  try {
-    const snapshot = assertManufacturerNetworkAuthority(value, budget, planId);
-    return snapshot ? { manufacturerNetworkExecution: snapshot } : {};
-  } catch {
-    throw new NonRetryableOutboxCommandError(
-      "EXECUTION_BUDGET_OUTBOX_COMMAND_PARKED",
-    );
+export function readCustomerOutboxPayload(event: {
+  eventId: string; schemaVersion: number; workspaceId: string; aggregateId: string; payload: unknown;
+}): Record<string, unknown> {
+  if (event.schemaVersion !== CUSTOMER_COMMAND_VERSION || !isCommandUuid(event.eventId) ||
+      !isCommandUuid(event.workspaceId) || !isCommandUuid(event.aggregateId) ||
+      !event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)) {
+    throw new NonRetryableOutboxCommandError("CUSTOMER_OUTBOX_COMMAND_INVALID");
   }
+  return event.payload as Record<string, unknown>;
 }
 
-/** Bind the immutable v3 command to an admitted event before starting its Workflow. */
-export async function attestDiscoveryV3OutboxCommand(
-  requireDb: () => Pick<PrismaClient, "$queryRaw">,
-  event: { payload: unknown; eventId: string; workspaceId: string; aggregateId: string },
-): Promise<ReturnType<typeof parseDiscoveryV3Dispatch>> {
-  let command: ReturnType<typeof parseDiscoveryV3Dispatch>;
-  try {
-    command = parseDiscoveryV3Dispatch(event.payload);
-  } catch {
-    throw new NonRetryableOutboxCommandError("DISCOVERY_V3_INVALID_COMMAND");
+export async function attestDiscoveryOutboxCommand(
+  db: Pick<PrismaClient, "$queryRaw">,
+  event: { payload: unknown; eventId: string; workspaceId: string; aggregateId: string; schemaVersion: number },
+) {
+  const payload = readCustomerOutboxPayload(event);
+  const { planId, icpId, workflowType } = payload;
+  if (!isCommandUuid(planId) || !isCommandUuid(icpId) ||
+      payload.workspaceId !== event.workspaceId || payload.runId !== event.aggregateId ||
+      (workflowType !== DISCOVERY_WORKFLOW && workflowType !== DISCOVERY_STREAMING_WORKFLOW)) {
+    throw new NonRetryableOutboxCommandError("DISCOVERY_OUTBOX_COMMAND_INVALID");
   }
-  if (command.workspaceId !== event.workspaceId || command.runId !== event.aggregateId) {
-    throw new NonRetryableOutboxCommandError("DISCOVERY_V3_OUTBOX_BINDING_MISMATCH");
-  }
-  const [proof] = await requireDb().$queryRaw<Array<{ admitted: boolean }>>`
-    SELECT public.attest_discovery_v3_outbox(${event.eventId}::uuid) AS admitted
+  const [proof] = await db.$queryRaw<Array<{ admitted: boolean }>>`
+    SELECT public.attest_discovery_customer_outbox(${event.eventId}::uuid) AS admitted
   `;
-  if (!proof?.admitted) {
-    throw new NonRetryableOutboxCommandError("DISCOVERY_V3_OUTBOX_BINDING_MISMATCH");
+  if (!proof?.admitted) throw new NonRetryableOutboxCommandError("DISCOVERY_OUTBOX_BINDING_MISMATCH");
+
+  try {
+    const manufacturerNetworkExecution = readManufacturerNetworkExecutionSnapshot(payload.manufacturerNetworkExecution);
+    if (manufacturerNetworkExecution && manufacturerNetworkExecution.planId !== planId) throw new Error("plan mismatch");
+    const knobs = payload.knobs as Record<string, unknown> | null;
+    const acceptedKnobs = resolveDiscoveryStartKnobs(workflowType, () => undefined, {});
+    for (const key of Object.keys(acceptedKnobs)) {
+      const value = knobs?.[key];
+      if (typeof value !== "number" || !Number.isSafeInteger(value)) throw new Error("invalid knob");
+      acceptedKnobs[key] = value;
+    }
+    return {
+      workflowType,
+      input: {
+        ...acceptedKnobs,
+        workspaceId: event.workspaceId,
+        runId: event.aggregateId,
+        planId,
+        icpId,
+        executionContractVersion: CUSTOMER_COMMAND_VERSION,
+        commandId: event.eventId,
+        run2QuickScan: payload.run2QuickScan === true,
+        run2Shadow: payload.run2Shadow === true,
+        ...(manufacturerNetworkExecution ? { manufacturerNetworkExecution } : {}),
+      },
+    };
+  } catch {
+    throw new NonRetryableOutboxCommandError("DISCOVERY_OUTBOX_COMMAND_INVALID");
   }
-  return command;
 }

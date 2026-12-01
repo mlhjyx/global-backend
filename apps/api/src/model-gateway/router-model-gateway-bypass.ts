@@ -62,22 +62,8 @@ export function buildCachedStructuredOperationKey(
 }
 
 const MAX_TRACKED_BYPASS_ACCOUNTS = 2_048;
-const DURABLE_BYPASS_RESULT_SCHEMAS = new Set<string>([
-  "market-candidates-generation/v1",
-]);
-
-export function isWorkspaceModelBudgetBypass(
-  ctx: AiContext,
-): boolean {
-  if (
-    ctx.platformEgress ||
-    ctx.workspaceId === "platform" ||
-    (ctx.durableResultSchema !== undefined &&
-      DURABLE_BYPASS_RESULT_SCHEMAS.has(ctx.durableResultSchema))
-  ) {
-    return false;
-  }
-  return true;
+export function isWorkspaceModelBudgetBypass(ctx: AiContext): boolean {
+  return !ctx.platformEgress && ctx.workspaceId !== "platform";
 }
 
 export function resolveModelTaskTimeoutMs(

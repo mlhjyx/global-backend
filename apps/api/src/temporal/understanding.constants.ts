@@ -8,12 +8,7 @@ const INTENT_SWEEP_CONTRACT = platformExecutionTechnicalRow('intent-sweep');
 const PATENTS_CACHE_REFRESH_CONTRACT = platformExecutionTechnicalRow(
   'patents-cache-refresh',
 );
-const SANCTIONS_REFRESH_CONTRACT = platformExecutionTechnicalRow(
-  'sanctions-refresh',
-);
-
-export const UNDERSTANDING_TASK_QUEUE =
-  ACQ_SWEEP_CONTRACT.taskQueue as 'understanding';
+export const UNDERSTANDING_TASK_QUEUE = 'understanding';
 export const UNDERSTANDING_WORKFLOW = 'understandingWorkflow';
 export const DISCOVERY_WORKFLOW = 'discoveryWorkflow';
 export const DISCOVERY_STREAMING_WORKFLOW = 'discoveryStreamingWorkflow';
@@ -37,9 +32,8 @@ export const PATENTS_CACHE_REFRESH_WORKFLOW =
 export const PATENTS_CACHE_REFRESH_SCHEDULE_ID =
   PATENTS_CACHE_REFRESH_CONTRACT.scheduleId as 'patents-cache-refresh';
 // 制裁名单筛查（Qualify 第五门，第 6 个周期 Schedule）：每日刷新 OFAC/EU 名单 → sanctions_entity + 重建索引
-export const SANCTIONS_REFRESH_WORKFLOW = SANCTIONS_REFRESH_CONTRACT.workflowType;
-export const SANCTIONS_REFRESH_SCHEDULE_ID =
-  SANCTIONS_REFRESH_CONTRACT.scheduleId as 'sanctions-refresh';
+export const SANCTIONS_REFRESH_WORKFLOW = 'sanctionsRefreshWorkflow';
+export const SANCTIONS_REFRESH_SCHEDULE_ID = 'sanctions-refresh';
 // P1-19：联系人邮箱再验证（存量 UNKNOWN 重验队列 / VALID 90 天 TTL / catch-all 复检）。
 // 默认以 **paused** 注册：启用是运维决定（data_provider.millionverifier=ENABLED + 凭据 + 成本 cap）。
 export const CONTACT_REVERIFY_SWEEP_WORKFLOW = 'contactReverifySweepWorkflow';
@@ -51,9 +45,6 @@ export const RAW_RETENTION_SWEEP_WORKFLOW = 'rawRetentionSweepWorkflow';
 export const RAW_RETENTION_SWEEP_SCHEDULE_ID = 'raw-source-retention';
 // 收口⑥ PR-B：删除编排（on-demand，非 Schedule；DeletionService 按 deletion_request 触发）
 export const DELETION_WORKFLOW = 'deletionWorkflow';
-/** B4（审计 F1）：未结预算操作（RESERVED/RESULT_UNKNOWN）的独立清收 sweep。 */
-export const TOOL_BUDGET_RECONCILIATION_SWEEP_WORKFLOW = 'toolBudgetReconciliationWorkflow';
-export const TOOL_BUDGET_RECONCILIATION_SCHEDULE_ID = 'tool-budget-reconciliation';
 /** B3（审计 F2）：stale-run 看门狗——RUNNING 超过租约+余量的 discovery_run 自动收尾。 */
 export const DISCOVERY_STALE_RUN_SWEEP_WORKFLOW = 'staleRunSweepWorkflow';
 export const DISCOVERY_STALE_RUN_SWEEP_SCHEDULE_ID = 'discovery-stale-run-sweep';

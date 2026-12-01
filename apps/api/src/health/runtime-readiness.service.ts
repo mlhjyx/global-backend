@@ -13,9 +13,8 @@ import { RuntimeReleaseIdentityService } from "../runtime/runtime-release-identi
 import { TemporalClient } from "../temporal/temporal.client";
 import { DEV_FAST_LANE, type DevFastLane } from "../runtime/dev-fast-lane";
 import {
-  projectPlatformAutomationReadinessForHealth,
-  type PlatformAutomationHealthProjection,
-} from "../platform-authority/platform-automation-readiness-health";
+  RETIRED_PLATFORM_AUTOMATION,
+} from "./retired-platform-automation-health";
 
 export type ComponentStatus =
   | { status: "ok"; code?: never }
@@ -30,7 +29,7 @@ export interface RuntimeReadinessReport {
     execution_budget_jwks: ComponentStatus;
     workspace_budget_authority: ComponentStatus;
     platform_budget_authority: ComponentStatus;
-    platform_automation: PlatformAutomationHealthProjection;
+    platform_automation: typeof RETIRED_PLATFORM_AUTOMATION;
     platform_technical_quote_authentication: ComponentStatus;
     // Additive capability for older readback consumers; absence is unproven,
     // never permission to recover a target or an aggregate readiness override.
@@ -67,6 +66,15 @@ const DEV_FAST_LANE_CAPABILITY: ComponentStatus = Object.freeze({
   code: "DEV_FAST_LANE_UNATTESTED_ROUTING",
 });
 const SNAPSHOT_UNAVAILABLE = "RUNTIME_READINESS_SNAPSHOT_UNAVAILABLE";
+const RETIRED_COMPONENT: ComponentStatus = Object.freeze({ status: "ok" });
+const RETIRED_CAPABILITIES = Object.freeze({
+  execution_budget_jwks: RETIRED_COMPONENT,
+  workspace_budget_authority: RETIRED_COMPONENT,
+  platform_budget_authority: RETIRED_COMPONENT,
+  platform_automation: RETIRED_PLATFORM_AUTOMATION,
+  platform_technical_quote_authentication: RETIRED_COMPONENT,
+  platform_target_lookup: RETIRED_COMPONENT,
+});
 
 function unavailableComponent(): ComponentStatus {
   return Object.freeze({ status: "not_proven", code: SNAPSHOT_UNAVAILABLE });
@@ -77,21 +85,13 @@ function initialReadinessSnapshot(): RuntimeReadinessReport {
     status: "not_ready" as const,
     service: "global-api" as const,
     ts: new Date(0).toISOString(),
-    capabilities: Object.freeze({
-      execution_budget_jwks: unavailableComponent(),
-      workspace_budget_authority: unavailableComponent(),
-      platform_budget_authority: unavailableComponent(),
-      platform_automation:
-        projectPlatformAutomationReadinessForHealth(undefined),
-      platform_technical_quote_authentication: unavailableComponent(),
-      platform_target_lookup: unavailableComponent(),
-    }),
+    capabilities: RETIRED_CAPABILITIES,
     components: Object.freeze({
       database: unavailableComponent(),
       migration: unavailableComponent(),
       temporal_control_plane: unavailableComponent(),
       worker: unavailableComponent(),
-      platform_worker: unavailableComponent(),
+      platform_worker: RETIRED_COMPONENT,
       outbox_relay: unavailableComponent(),
       api_runtime: unavailableComponent(),
       generic_artifact_storage: unavailableComponent(),
@@ -161,66 +161,14 @@ export class RuntimeReadinessService
 
   async checkHardComponents(): Promise<RuntimeReadinessReport> {
     const hard = await this.refreshHardComponents();
-    const report = this.report(hard, this.snapshot.capabilities);
+    const report = this.report(hard);
     this.snapshot = report;
     return report;
   }
 
   private async calculate(): Promise<RuntimeReadinessReport> {
     const hard = await this.refreshHardComponents();
-    const [
-      executionBudgetJwks,
-      platformBudgetAuthoritySnapshot,
-      platformTechnicalQuoteAuthentication,
-      platformTargetLookup,
-    ] = await Promise.all([
-      this.contributors.check("execution_budget_jwks"),
-      this.checkPlatformAutomationSnapshot(),
-      this.contributors.check("platform_technical_quote_authentication"),
-      this.contributors.check("platform_target_lookup"),
-    ]);
-    const workspaceBudgetAuthority: ComponentStatus =
-      executionBudgetJwks.status !== "ok"
-        ? {
-            status: "failed",
-            code: "WORKSPACE_BUDGET_AUTHORITY_VERIFICATION_UNAVAILABLE",
-          }
-        : hard.components.database.status !== "ok"
-          ? {
-              status: "failed",
-              code: "WORKSPACE_BUDGET_AUTHORITY_DATABASE_UNAVAILABLE",
-            }
-          : hard.components.migration.status !== "ok"
-            ? {
-                status: "failed",
-                code: "WORKSPACE_BUDGET_AUTHORITY_MIGRATION_UNAVAILABLE",
-              }
-            : { status: "ok" };
-    return this.report(hard, {
-      execution_budget_jwks: executionBudgetJwks,
-      workspace_budget_authority: workspaceBudgetAuthority,
-      platform_budget_authority: platformBudgetAuthoritySnapshot.component,
-      platform_automation: platformBudgetAuthoritySnapshot.platformAutomation,
-      platform_technical_quote_authentication:
-        platformTechnicalQuoteAuthentication,
-      platform_target_lookup: platformTargetLookup,
-    });
-  }
-
-  private async checkPlatformAutomationSnapshot() {
-    const contributor = this
-      .contributors as RuntimeReadinessContributorRegistry &
-      Partial<
-        Pick<RuntimeReadinessContributorRegistry, "checkPlatformAutomation">
-      >;
-    if (typeof contributor.checkPlatformAutomation === "function") {
-      return contributor.checkPlatformAutomation("platform_budget_authority");
-    }
-    return Object.freeze({
-      component: await this.contributors.check("platform_budget_authority"),
-      platformAutomation:
-        projectPlatformAutomationReadinessForHealth(undefined),
-    });
+    return this.report(hard);
   }
 
   private async refreshHardComponents(): Promise<RuntimeHardReadiness> {
@@ -241,7 +189,6 @@ export class RuntimeReadinessService
       databaseAndMigration,
       temporalControlPlane,
       worker,
-      platformWorker,
       outboxRelay,
       apiRuntime,
       genericArtifactStorage,
@@ -252,7 +199,6 @@ export class RuntimeReadinessService
       this.checkDatabaseAndMigration(),
       this.checkTemporal(),
       this.checkLease(() => this.leases.inspectWorkerQueue("understanding")),
-      this.checkLease(() => this.leases.inspectRole("PLATFORM_WORKER")),
       this.checkLease(() => this.leases.inspectRole("OUTBOX_RELAY")),
       this.contributors.check("api_runtime_lease"),
       this.contributors.check("generic_artifact_storage"),
@@ -269,7 +215,7 @@ export class RuntimeReadinessService
       migration: databaseAndMigration.migration,
       temporal_control_plane: temporalControlPlane,
       worker,
-      platform_worker: platformWorker,
+      platform_worker: RETIRED_COMPONENT,
       outbox_relay: outboxRelay,
       api_runtime: apiRuntime,
       generic_artifact_storage: genericArtifactStorage,
@@ -287,17 +233,14 @@ export class RuntimeReadinessService
     };
   }
 
-  private report(
-    hard: RuntimeHardReadiness,
-    capabilities: RuntimeReadinessReport["capabilities"],
-  ): RuntimeReadinessReport {
+  private report(hard: RuntimeHardReadiness): RuntimeReadinessReport {
     return {
       status: hard.status,
       service: "global-api",
       ts: new Date().toISOString(),
       capabilities: this.devFastLane?.enabled
-        ? { ...capabilities, dev_fast_lane: DEV_FAST_LANE_CAPABILITY }
-        : capabilities,
+        ? { ...RETIRED_CAPABILITIES, dev_fast_lane: DEV_FAST_LANE_CAPABILITY }
+        : RETIRED_CAPABILITIES,
       components: hard.components,
     };
   }

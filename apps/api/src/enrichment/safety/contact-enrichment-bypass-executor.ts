@@ -2,7 +2,6 @@ import { types } from "node:util";
 import { ForbiddenException } from "@nestjs/common";
 import { isCanonicalArtifactUuid } from "../../durable-results/artifact/artifact.types";
 import { enrichContactsExecutionBudgetRequestScope } from "../../execution-budget/execution-budget-request-scope";
-import { parseExecutionBudgetBinding } from "../../execution-budget/execution-budget-binding";
 import { isValidLawfulBasis } from "../../discovery/compliance/email-verification-gate";
 import type { LawfulBasis } from "../../discovery/provider-contract";
 import type { ExecutionBroker } from "../../tools/tool-contract";
@@ -303,18 +302,13 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
       if (!isCanonicalArtifactUuid(input.businessRunId)) {
         throw new EnrichmentSafetyError("INVALID_PLAN");
       }
-      const binding = parseExecutionBudgetBinding(input.binding, {
-        scopeKey: input.workspaceId,
-        purpose: "discovery.run",
-        subjectType: "discovery_run",
-      });
       const normalized = normalizeBypassHttpOptions({
         lawfulBasis: input.lawfulBasis,
       });
       return executeDirect({
         workspaceId: input.workspaceId,
         companyId: input.companyId,
-        accountKey: binding.accountKey,
+        accountKey: input.businessRunId,
         actorId: input.actorId,
         lawfulBasis: normalized.lawfulBasis!,
         runId: input.businessRunId,

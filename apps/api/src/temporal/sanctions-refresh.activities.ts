@@ -1,51 +1,56 @@
-import type { PrismaClient } from '@prisma/client';
-import type { ExecutionBroker } from '../tools/tool-contract';
-import { SanctionsRefreshService, type SanctionsRefreshSummary } from '../sanctions/sanctions-refresh.service';
-import type { SanctionsScreeningService } from '../sanctions/sanctions-screening.service';
+import { PrismaClient } from '@prisma/client';
+import { ApplicationFailure } from '@temporalio/activity';
 import {
-  type BudgetStore,
-  UnavailableBudgetStore,
-} from '../tools/budget-store';
-import type { PlatformScheduleAuthorityActivityInput } from './platform-schedule-authority';
-import { attestPlatformScheduleActivity } from './platform-schedule-authority.activities';
-import { SANCTIONS_REFRESH_SCHEDULE_ID } from './understanding.constants';
-import type { PlatformEgressFence } from '../platform-authority/platform-egress-fence';
-import { platformEgressDispatcher } from './platform-schedule-authority.activities';
+  assertScopedDatabasePrincipal,
+  inspectScopedDatabaseUrl,
+  SANCTIONS_REFRESH_DATABASE_ROLE,
+  scopedDatabaseTargetsAppDatabase,
+} from '../runtime/scoped-database-principal';
+import {
+  assertOfficialSanctionsSource,
+  OperatorSanctionsDownloads,
+} from '../sanctions/sanctions-operator-download';
+import { SanctionsRefreshService } from '../sanctions/sanctions-refresh.service';
+import type { ExecutionBroker } from '../tools/tool-contract';
+import { withActivityHeartbeat } from './activity-heartbeat';
 
-/**
- * 制裁名单刷新活动（Qualify 第五门，每日 Schedule）。owner 连接写平台表，下载经 broker（source_policy 门）。
- * ENABLED 源全刷；DISABLED 源零动作（refreshAll 只取 ENABLED）。刷新后重建 worker 内 qualify 用的内存索引。
- */
+const DATABASE_ENV = 'SANCTIONS_REFRESH_DATABASE_URL';
+
 export function createSanctionsRefreshActivities(deps: {
-  ownerDb: PrismaClient;
-  broker: ExecutionBroker;
-  sanctionsScreening?: SanctionsScreeningService;
-  budgetStore?: BudgetStore;
-  platformWriter?: PrismaClient;
-  activityRunId?: () => string | undefined;
-  platformEgressFence?: PlatformEgressFence;
+  sourcePolicy: Pick<ExecutionBroker, 'checkSourcePolicy'>;
+  screening: { rebuildIndex(): Promise<void> };
 }) {
-  const budgets =
-    deps.budgetStore ??
-    new UnavailableBudgetStore('sanctions refresh activities require an authoritative BudgetStore');
-
   return {
-    async refreshSanctionsLists(args: PlatformScheduleAuthorityActivityInput = {}): Promise<{ sources: number; summaries: SanctionsRefreshSummary[] }> {
-      const binding = await attestPlatformScheduleActivity({
-        args, budgetStore: budgets, scheduleId: SANCTIONS_REFRESH_SCHEDULE_ID, activityRunId: deps.activityRunId,
-      });
-      const platformEgress = deps.platformEgressFence
-        ? platformEgressDispatcher({ fence: deps.platformEgressFence, binding })
-        : undefined;
-      const service = new SanctionsRefreshService({
-        ownerDb: deps.ownerDb,
-        broker: deps.broker,
-        platformWriter: deps.platformWriter,
-        platformEgress,
-      });
-      const summaries = await service.refreshScheduled(binding.accountKey);
-      await deps.sanctionsScreening?.rebuildIndex().catch(() => undefined);
-      return { sources: summaries.length, summaries };
+    async refreshSanctionsLists(): Promise<{ sources: number }> {
+      const url = process.env[DATABASE_ENV];
+      const check = inspectScopedDatabaseUrl(DATABASE_ENV, url);
+      if (check.status !== 'ok') throw ApplicationFailure.nonRetryable(check.code);
+      if (!scopedDatabaseTargetsAppDatabase(url, process.env.APP_DATABASE_URL)) {
+        throw ApplicationFailure.nonRetryable('SANCTIONS_REFRESH_DATABASE_TARGET_MISMATCH');
+      }
+
+      const db = new PrismaClient({ datasourceUrl: url });
+      try {
+        await assertScopedDatabasePrincipal(db, SANCTIONS_REFRESH_DATABASE_ROLE, DATABASE_ENV);
+        return await withActivityHeartbeat({ stage: "sanctions.refresh" }, async () => {
+          const sources = await db.sanctionsSource.findMany({ where: { status: 'ENABLED' } });
+          const downloads = new OperatorSanctionsDownloads({
+            endpoints: sources.map(assertOfficialSanctionsSource),
+            sourcePolicy: deps.sourcePolicy,
+            timeoutMs: 120_000,
+          });
+          const refresh = new SanctionsRefreshService({ db, broker: downloads });
+          const summaries = await refresh.refreshEnabledSourcesByKey(sources.map(({ key }) => key));
+          await deps.screening.rebuildIndex();
+          const failed = summaries.filter(({ status }) => status === 'FAILED');
+          if (failed.length > 0) {
+            throw ApplicationFailure.retryable('SANCTIONS_REFRESH_SOURCE_FAILED', 'SANCTIONS_REFRESH_SOURCE_FAILED', failed.map(({ sourceKey }) => sourceKey));
+          }
+          return { sources: summaries.length };
+        });
+      } finally {
+        await db.$disconnect();
+      }
     },
   };
 }

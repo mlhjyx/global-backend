@@ -1,3 +1,4 @@
+import { CUSTOMER_COMMAND_VERSION } from '../../temporal/customer-command';
 /**
  * channel_catalog 发现适配器（Batch 1.4-B；local_query 零出网血缘变体）：
  *
@@ -73,7 +74,7 @@ export class ChannelCatalogDiscoveryProvider implements CompanyDiscoveryAdapter 
       records.length === 0
         ? { errorClass: 'EMPTY_RESULT', reasonCode: 'NO_ROWS' }
         : undefined;
-    if (!this.companyResultLineage || v3) {
+    if (!this.companyResultLineage || ctx.discoveryExecutionVersion === CUSTOMER_COMMAND_VERSION || v3) {
       return {
         records,
         costCents: 0,

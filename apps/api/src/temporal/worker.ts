@@ -45,12 +45,9 @@ import { createRun2PipelineActivities } from "./discovery.run2.pipeline.activiti
 import { createPrismaUrlContentCache, type UrlContentCacheDb } from "../adapters/url-content-cache";
 import { createSharedFactsHookFromEnv } from "../discovery/streaming/shared-facts-hook";
 import { createStreamingDiscoveryActivities } from "./discovery.streaming.activities";
-import { createDiscoveryV3WorkerActivities } from "./discovery-v3.worker-activities";
-import { createNativeDiscoveryV3Executor } from "./discovery-v3-native-executor";
 import { configureDiscoveryV3GatewayWorker } from "./discovery-v3-gateway-reconciliation";
 import { discoveryRunLeaseReader } from "./discovery-run-lease";
 import { createRawSourceActivities } from "./raw-source.activities";
-import { createToolBudgetReconciliationActivities } from "./tool-budget-reconciliation.activities";
 import { createQualifyActivities } from "./qualify.activities";
 import { createRejudgeActivities } from "./rejudge.activities";
 import { createBacklogActivities } from "./backlog.activities";
@@ -71,6 +68,7 @@ import { createSellerDocumentActivities } from "../seller-knowledge/seller-docum
 import { SellerDocumentClaimsService } from "../seller-knowledge/seller-document-claims.service";
 import { SellerDocumentsStorage } from "../seller-knowledge/seller-documents.storage";
 import { createMeasurementActivities } from "./measurement.activities";
+import { createSanctionsRefreshActivities } from "./sanctions-refresh.activities";
 import { SanctionsScreeningService } from "../sanctions/sanctions-screening.service";
 import { EmbeddingsClient } from "../infra-clients/embeddings.client";
 import { DoclingClient } from "../infra-clients/docling.client";
@@ -392,7 +390,6 @@ async function main(): Promise<void> {
     prisma,
     gateway,
     runtimeTelemetry.telemetry,
-    budgetStore,
   ); // discovery + external-intent sweep 共享一实例
   // 第五门制裁筛查引擎（worker 侧）：qualify 活动 screen 公司名 + 刷新活动重建索引。手工构造（非 Nest DI）；
   // 平台表无 RLS、app_user 只读 → prisma 读即可。DISABLED（Phase 1 默认）→ 空索引 → not_screened，no-op。
@@ -481,7 +478,6 @@ async function main(): Promise<void> {
         gateway,
         broker,
         runtimeTelemetry: runtimeTelemetry.telemetry,
-        budgetStore,
         skills: skillResolver,
       }),
       // M2.1 受限 Campaign 规划器（propose-only，影子期不执行任何动作）。
@@ -500,7 +496,7 @@ async function main(): Promise<void> {
         broker,
         runtimeTelemetry: runtimeTelemetry.telemetry,
         budgetStore,
-        runLease: discoveryRunLeaseReader(),
+        runLease: discoveryRunLeaseReader(prisma),
         sweepDiscoveryV3Gateway: discoveryV3Gateway.sweep,
         skills: skillResolver,
         agentRuntime: { agents: agentResolver, traces: agentTraces },
@@ -510,19 +506,15 @@ async function main(): Promise<void> {
         prisma,
         gateway,
         runtimeTelemetry: runtimeTelemetry.telemetry,
-        budgetStore,
         skills: skillResolver,
         agentRuntime: { agents: agentResolver, traces: agentTraces },
       }),
       // Run 2.0（M0④）：深挖单公司活动（画像/精判/信号/联系人 + job 状态写回）；Phase 2 方案 B 流式三段漏斗。
       ...createRun2PipelineActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, budgetStore, skills: skillResolver, contactEnrichmentSafety: safetyComposition.service }),
       ...createStreamingDiscoveryActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, budgetStore, sharedFactsHook: streamingSharedFacts, contactEnrichmentSafety: safetyComposition.service, urlContentCache: createPrismaUrlContentCache(prisma as unknown as UrlContentCacheDb) }),
-      ...createDiscoveryV3WorkerActivities(prisma, createNativeDiscoveryV3Executor({
-        prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry,
-      }), discoveryV3Gateway.reconcile),
       ...createRawSourceActivities({ prisma }),
       ...createQualifyActivities({ prisma, sanctionsScreening }),
-      ...createRejudgeActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, budgetStore, skills: skillResolver }),
+      ...createRejudgeActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, skills: skillResolver }),
       ...createBacklogActivities({
         prisma,
         providers,
@@ -540,15 +532,12 @@ async function main(): Promise<void> {
       // RECALL_AUDIT_WORKFLOW_ENABLED 未开时活动一律 fail closed，零调用零落库；不注册任何 schedule）。
       ...createDomainResolutionActivities({ prisma }),
       ...createRecallAuditActivities({ prisma }),
-      // B4（F1）：未结预算操作清收（RESERVED 释放 / RESULT_UNKNOWN 保守结清）。
-      ...createToolBudgetReconciliationActivities({ prisma }),
       // 外部源 intent sweep（TED 招标 + openFDA 510k 清关 → ACTIVE ICP 投影，externalIntentSweepWorkflow 调度）
+      ...createSanctionsRefreshActivities({ sourcePolicy: broker, screening: sanctionsScreening }),
       ...createExternalIntentActivities({
         prisma,
         taxonomy,
         ownerDb: workerOpsDb,
-        broker,
-        budgetStore,
       }),
       // 收口⑥ PR-B 删除编排（GDPR Art.17，on-demand：DeletionService 按 deletion_request 触发 deletionWorkflow）
       ...createDeletionActivities({ prisma }),

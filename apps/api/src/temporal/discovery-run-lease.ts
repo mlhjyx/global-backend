@@ -1,3 +1,4 @@
+import type { PrismaService } from '../prisma/prisma.service';
 import { ApplicationFailure } from '@temporalio/activity';
 import type { ExecutionBudgetBinding } from '../execution-budget/execution-budget-binding';
 import { MAX_MODEL_GATEWAY_REQUEST_TIMEOUT_MS } from '../model-gateway/gateway-credential-boundary';
@@ -70,14 +71,17 @@ export function startDiscoveryRunLease(remainingMs: number, clock: () => number)
   return Object.freeze({ allows: (unitMs: number) => slackMs() >= unitMs, slackMs });
 }
 
-/**
- * Bypass uses the admission lease duration as a finite window for each activity read.
- * Temporal still applies DISCOVERY_RUN_EXECUTION_TIMEOUT to the whole workflow.
- */
-const BYPASS_DISCOVERY_ACTIVITY_WINDOW_MS = 3 * 60 * 60_000;
-
-export function discoveryRunLeaseReader(): DiscoveryRunLeaseReader {
-  return async () => BYPASS_DISCOVERY_ACTIVITY_WINDOW_MS;
+export function discoveryRunLeaseReader(prisma: PrismaService): DiscoveryRunLeaseReader {
+  return async (binding) => {
+    const [lease] = await prisma.withWorkspace(binding.scopeKey, (tx) =>
+      tx.$queryRaw<Array<{ remaining: number }>>`
+        SELECT EXTRACT(epoch FROM execution_expires_at - statement_timestamp())::float8 * 1000 AS remaining
+        FROM public.discovery_run
+        WHERE id = ${binding.subjectId}::uuid AND workspace_id = ${binding.scopeKey}::uuid
+      `,
+    );
+    return lease?.remaining ?? 0;
+  };
 }
 
 /**

@@ -37,7 +37,6 @@ import { CompanyDto, OfferingDto } from './dto/company.dto';
 import {
   ApiExecutionBudgetGrant,
   asExecutionBudgetHttpBoundary,
-  ExecutionBudgetGrant,
 } from '../execution-budget/execution-budget-grant.decorator';
 
 @ApiTags('Companies')
@@ -69,14 +68,12 @@ export class CompanyController {
     @Ctx() ctx: RequestContext,
     @Body() dto: CreateCompanyDto,
     @Headers('idempotency-key') idempotencyKey?: string,
-    @ExecutionBudgetGrant() compactJws?: string,
   ): Promise<Enveloped<CompanyDto>> {
     const { company, understanding } = await asExecutionBudgetHttpBoundary(() =>
       this.companies.create(
         ctx,
         dto,
         idempotencyKey?.trim() || undefined,
-        compactJws,
       ),
     );
     return envelope(CompanyDto.from({ ...company, understanding }));
@@ -112,10 +109,9 @@ export class CompanyController {
     @Ctx() ctx: RequestContext,
     @Param('companyId', ParseUUIDPipe) companyId: string,
     @Body() dto: RetryUnderstandingDto,
-    @ExecutionBudgetGrant() compactJws?: string,
   ): Promise<Enveloped<CompanyDto>> {
     const { company } = await asExecutionBudgetHttpBoundary(() =>
-      this.companies.retryUnderstanding(ctx, companyId, dto.attemptId, compactJws),
+      this.companies.retryUnderstanding(ctx, companyId, dto.attemptId),
     );
     return envelope(CompanyDto.from(company));
   }

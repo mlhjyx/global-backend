@@ -1,5 +1,4 @@
 import { ExecutionControlError } from "../execution-budget/execution-control-error";
-import { BudgetStoreUnavailableError } from "../tools/budget-store";
 import {
   BadRequestException,
   HttpException,
@@ -31,11 +30,6 @@ import { Ctx } from "../auth/ctx.decorator";
 import type { RequestContext } from "../auth/request-context";
 import { ApiEnvelope } from "../common/api-envelope.decorator";
 import { envelope } from "../common/envelope";
-import {
-  ApiExecutionBudgetGrant,
-  asExecutionBudgetHttpBoundary,
-  ExecutionBudgetGrant,
-} from "../execution-budget/execution-budget-grant.decorator";
 import { normalizeGenerationPrepare } from "./generation-basis";
 import {
   MarketCandidateGenerationService,
@@ -62,16 +56,13 @@ const errorSchema = {
 };
 async function generationHttp<T>(operation: () => Promise<T>): Promise<T> {
   try {
-    return await asExecutionBudgetHttpBoundary(operation);
+    return await operation();
   } catch (error) {
     if (error instanceof HttpException) throw error;
-    if (
-      error instanceof ExecutionControlError ||
-      error instanceof BudgetStoreUnavailableError
-    )
+    if (error instanceof ExecutionControlError)
       throw new ServiceUnavailableException({
         error: {
-          code: "EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE",
+          code: "MARKET_GENERATION_EXECUTION_UNAVAILABLE",
           message: "生成执行验证暂不可用，请保留原操作恢复",
         },
       });
@@ -144,7 +135,7 @@ export class MarketCandidateGenerationsController {
     operationId: "MarketCandidateGenerationsController_prepare_v1",
     summary: "准备一次明确的市场候选生成意图",
     description:
-      "持久化严格的结构化依据描述与摘要，按用户/公司/意图幂等。只准备，不消费 Grant，不调用模型、搜索或下游执行。默认来源溢出明确拒绝，不截断。",
+      "持久化严格的结构化依据描述与摘要，按用户/公司/意图幂等。准备阶段不调用模型、搜索或下游执行。默认来源溢出明确拒绝，不截断。",
   })
   @ApiParam({ name: "companyId", schema: { type: "string", format: "uuid" } })
   @ApiBody({ type: MarketCandidateGenerationPrepareDto })
@@ -166,7 +157,7 @@ export class MarketCandidateGenerationsController {
     operationId: "MarketCandidateGenerationsController_get_v1",
     summary: "读取已持久化的生成状态",
     description:
-      "普通租户只读入口，不调用模型或消费新授权。PERSISTED 的集合引用必须经 B1 初始修订权威冷读；NOT_APPLIED 只读既有域决定，永不返回可用集合。",
+      "普通租户只读入口，不调用模型。PERSISTED 的集合引用必须经 B1 初始修订权威冷读；NOT_APPLIED 只读既有域决定，永不返回可用集合。",
   })
   @ApiParam({
     name: "generationId",
@@ -186,16 +177,15 @@ export class MarketCandidateGenerationsController {
   @RequireScopes("acquisition:write")
   @ApiOperation({
     operationId: "MarketCandidateGenerationsController_execute_v1",
-    summary: "在精确预算授权下执行一次市场候选生成",
+    summary: "按已确认的依据执行一次市场候选生成",
     description:
-      "先重建完整输入与实际模型上下文，再消费绑定当前意图的 market.candidates.generate 授权。整个逻辑意图全部账户和 attempts 共80美分上界，单任务40美分与原结构化修复倍率2不变。重复调用恢复原结果，UNKNOWN 不重发。",
+      "先按意图摘要重建完整输入，再登记持久操作。重复调用读取原结果，结果未知时不会重发模型。",
   })
   @ApiParam({
     name: "generationId",
     schema: { type: "string", format: "uuid" },
   })
   @ApiBody({ type: MarketCandidateGenerationExecuteDto })
-  @ApiExecutionBudgetGrant()
   @ApiEnvelope(MarketCandidateGenerationDto, {
     status: 202,
     description: "仍在执行、结果未知或已有结果等待保存；不表示候选集合可用。",
@@ -205,7 +195,6 @@ export class MarketCandidateGenerationsController {
     @Ctx() ctx: RequestContext,
     @Param("generationId", ParseUUIDPipe) generationId: string,
     @Body() body: unknown,
-    @ExecutionBudgetGrant() grant: string | undefined,
     @Res({ passthrough: true }) response: Response,
   ) {
     const value = await generationHttp(() =>
@@ -213,7 +202,6 @@ export class MarketCandidateGenerationsController {
         ctx,
         generationId,
         generationExecuteBody(body),
-        grant,
       ),
     );
     pendingStatus(response, value);

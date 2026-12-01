@@ -7,9 +7,6 @@
  *   - 每个 sweep 按周期分桶，workflowId = `<scheduleId>-<period>`，REJECT_DUPLICATE 天然去重/防叠跑；
  *   - 启动时先补跑一次（catch-up），之后每 `SWEEP_SCHEDULER_TICK`（默认 1m）检查一次；
  *   - `SWEEP_SCHEDULER_ENABLED=off` 可整体关闭。
- *
- * 只调客户侧 6 个 sweep；4 个平台 schedule（acq/intent/patents/sanctions）仍以 paused 注册在
- * platform-automation，恢复运行是产品负责人的单独决定，不在此处。
  */
 import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { WorkflowIdReusePolicy } from '@temporalio/client';
@@ -24,8 +21,8 @@ import {
   SELLER_DOCUMENT_PENDING_CLEANUP_SCHEDULE_ID,
   SELLER_DOCUMENT_PENDING_CLEANUP_WORKFLOW,
   UNDERSTANDING_TASK_QUEUE,
-  TOOL_BUDGET_RECONCILIATION_SCHEDULE_ID,
-  TOOL_BUDGET_RECONCILIATION_SWEEP_WORKFLOW,
+  SANCTIONS_REFRESH_SCHEDULE_ID,
+  SANCTIONS_REFRESH_WORKFLOW,
   DISCOVERY_STALE_RUN_SWEEP_SCHEDULE_ID,
   DISCOVERY_STALE_RUN_SWEEP_WORKFLOW,
 } from './understanding.constants';
@@ -43,8 +40,7 @@ export const CUSTOMER_SWEEPS: readonly SweepDefinition[] = Object.freeze([
   { scheduleId: BACKLOG_SWEEP_SCHEDULE_ID, workflowType: BACKLOG_SWEEP_WORKFLOW, everyEnv: 'BACKLOG_SWEEP_EVERY', everyDefault: '24h', args: [{}] },
   { scheduleId: EXTERNAL_INTENT_SWEEP_SCHEDULE_ID, workflowType: EXTERNAL_INTENT_SWEEP_WORKFLOW, everyEnv: 'EXTERNAL_INTENT_SWEEP_EVERY', everyDefault: '6h', args: [{}] },
   { scheduleId: RAW_RETENTION_SWEEP_SCHEDULE_ID, workflowType: RAW_RETENTION_SWEEP_WORKFLOW, everyEnv: 'RAW_RETENTION_SWEEP_EVERY', everyDefault: '24h', args: [{}] },
-  // B4（审计 F1）：未结预算操作清收——RESERVED 释放 + RESULT_UNKNOWN 保守结清（阈值 2h）。
-  { scheduleId: TOOL_BUDGET_RECONCILIATION_SCHEDULE_ID, workflowType: TOOL_BUDGET_RECONCILIATION_SWEEP_WORKFLOW, everyEnv: 'TOOL_BUDGET_RECONCILIATION_EVERY', everyDefault: '1h', args: [{}], workflowExecutionTimeout: '30 minutes' },
+  { scheduleId: SANCTIONS_REFRESH_SCHEDULE_ID, workflowType: SANCTIONS_REFRESH_WORKFLOW, everyEnv: 'SANCTIONS_REFRESH_EVERY', everyDefault: '24h', args: [], workflowExecutionTimeout: '2 hours' },
   // B3（审计 F2）：stale-run 看门狗——租约+余量（215m）仍 RUNNING 的 run 自动收尾 FAILED。
   { scheduleId: DISCOVERY_STALE_RUN_SWEEP_SCHEDULE_ID, workflowType: DISCOVERY_STALE_RUN_SWEEP_WORKFLOW, everyEnv: 'DISCOVERY_STALE_RUN_SWEEP_EVERY', everyDefault: '10m', args: [{}], workflowExecutionTimeout: '30 minutes' },
   { scheduleId: SELLER_DOCUMENT_PENDING_CLEANUP_SCHEDULE_ID, workflowType: SELLER_DOCUMENT_PENDING_CLEANUP_WORKFLOW, everyEnv: 'SELLER_DOCUMENT_PENDING_CLEANUP_EVERY', everyDefault: '1h', args: [{}], workflowExecutionTimeout: '15 minutes' },

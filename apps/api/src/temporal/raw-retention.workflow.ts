@@ -12,7 +12,6 @@ const PERSONAL_DATA_AUDIT_RETENTION_PATCH = "personal-data-access-audit-retentio
 /** 巡检（2026-11-04）：超时 RESERVED 的工具预算操作清收并入本 sweep。 */
 const BUDGET_OPERATION_RECONCILE_PATCH = "budget-operation-reconcile-v1";
 /**
- * B4（审计 F1）：预算清收迁到独立 sweep（tool-budget-reconciliation），本 sweep 不再调度。
  * patch 守卫保证旧历史（无本标记）照旧重放对账命令，新历史不再调度。
  */
 const BUDGET_RECONCILE_MOVED_PATCH = "budget-operation-reconcile-moved-v1";

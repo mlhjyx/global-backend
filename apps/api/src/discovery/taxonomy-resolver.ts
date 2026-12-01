@@ -6,15 +6,8 @@ import { ModelGateway } from '../model-gateway/model-gateway';
 import { getTask } from '../ai-tasks/task-registry';
 import { executeStructuredTaskWithRuntime } from '../model-runtime/structured-task-runtime-bridge';
 import type { RuntimeTelemetry } from '../model-runtime/types';
-import { BudgetExceededError, type BudgetStore, UnavailableBudgetStore } from '../tools/budget-store';
-import {
-  parseExecutionBudgetBinding,
-  type ExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-binding';
-import {
-  ExecutionControlError,
-  isExecutionControlError,
-} from '../execution-budget/execution-control-error';
+import { BudgetExceededError } from '../tools/budget-store';
+import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import { applyDomainAckConsumerTransaction } from '../durable-results/domain-ack-consumer-bindings';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
 
@@ -23,7 +16,6 @@ export type TaxonomyResolveOptions = {
   allowLlm?: boolean;
   workspaceId?: string;
   runId?: string;
-  executionBudget?: ExecutionBudgetBinding;
   /**
    * Identity of the caller's unit of work (executeQuery sends `${queryKey}:${queryOrdinal}`).
    * The gateway keys a paid model operation by run, task, prompt, schema and this id, so two
@@ -99,7 +91,6 @@ export class TaxonomyResolver {
     private readonly prisma: PrismaService,
     private readonly gateway: ModelGateway,
     private readonly runtimeTelemetry?: RuntimeTelemetry,
-    private readonly budgetStore?: BudgetStore,
   ) {}
 
   /** 归一单个词到规范节点；无法归一返回 null。allowLlm=false 则只走确定性。 */
@@ -155,7 +146,7 @@ export class TaxonomyResolver {
       contract, nodes.map((node) => node.code), '归一到的标准码；无法归一则 null',
     );
     try {
-      const result = await this.executeBudgetedTask<{ code: string | null }>(
+      const result = await this.executeModelTask<{ code: string | null }>(
         {
           task: contract.id,
           system: contract.description,
@@ -165,7 +156,6 @@ export class TaxonomyResolver {
         },
         opts.workspaceId,
         opts.runId,
-        opts.executionBudget,
         opts.correlationId,
       );
       const code = result.data?.code;
@@ -234,7 +224,7 @@ export class TaxonomyResolver {
       contract, rows.map((row) => row.code), '子树内最匹配的 CPV 码；无则 null',
     );
     try {
-      const result = await this.executeBudgetedTask<{ code: string | null }>(
+      const result = await this.executeModelTask<{ code: string | null }>(
         {
           task: contract.id,
           system: contract.description,
@@ -244,7 +234,6 @@ export class TaxonomyResolver {
         },
         opts.workspaceId,
         opts.runId,
-        opts.executionBudget,
         opts.correlationId,
       );
       const code = result.data?.code;
@@ -312,7 +301,7 @@ export class TaxonomyResolver {
       contract, rows.map((row) => row.code), '子树内最匹配的 NAICS 码；无则 null',
     );
     try {
-      const result = await this.executeBudgetedTask<{ code: string | null }>(
+      const result = await this.executeModelTask<{ code: string | null }>(
         {
           task: contract.id,
           system: contract.description,
@@ -322,7 +311,6 @@ export class TaxonomyResolver {
         },
         opts.workspaceId,
         opts.runId,
-        opts.executionBudget,
         opts.correlationId,
       );
       const code = result.data?.code;
@@ -394,7 +382,7 @@ export class TaxonomyResolver {
       contract, rows.map((row) => row.code), 'panel 子树内最匹配的 FDA product code；无则 null',
     );
     try {
-      const result = await this.executeBudgetedTask<{ code: string | null }>(
+      const result = await this.executeModelTask<{ code: string | null }>(
         {
           task: contract.id,
           system: contract.description,
@@ -404,7 +392,6 @@ export class TaxonomyResolver {
         },
         opts.workspaceId,
         opts.runId,
-        opts.executionBudget,
         opts.correlationId,
       );
       const code = result.data?.code;
@@ -449,34 +436,18 @@ export class TaxonomyResolver {
     return rows.map((r) => r.code);
   }
 
-  private async executeBudgetedTask<Output>(
+  private async executeModelTask<Output>(
     input: Parameters<ModelGateway['generateStructured']>[0],
     workspaceId: string,
     runId?: string,
-    executionBudget?: ExecutionBudgetBinding,
     correlationId?: string,
   ) {
-    const budgets = this.budgetStore ?? new UnavailableBudgetStore('TaxonomyResolver requires an authoritative BudgetStore');
-    if (!executionBudget) {
-      throw new ExecutionControlError('EXECUTION_BUDGET_BINDING_REQUIRED');
-    }
-    const binding = parseExecutionBudgetBinding(executionBudget, {
-      scopeKey: workspaceId,
-    });
-    if (runId !== binding.accountKey) {
-      throw new ExecutionControlError('EXECUTION_BUDGET_BINDING_INVALID');
-    }
-    await budgets.attestAuthorized({
-      authorityId: binding.authorityId,
-      scopeKey: binding.scopeKey,
-      accountKey: binding.accountKey,
-    });
     return executeStructuredTaskWithRuntime<Output>(
       this.gateway,
       input,
       {
-        workspaceId: binding.scopeKey,
-        runId: binding.accountKey,
+        workspaceId,
+        runId,
         ...(correlationId === undefined ? {} : { correlationId }),
         durableResultSchema: 'taxonomy-code/v1',
       },

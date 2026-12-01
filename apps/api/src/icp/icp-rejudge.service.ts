@@ -11,13 +11,8 @@ import { PrismaService } from '../prisma/prisma.service';
 import { judgeContractMode } from '../discovery/fit-judge-v2';
 import { selectRejudgeCandidates } from '../discovery/judgment/rejudge-candidates';
 import { planRejudgeBatches, RejudgePlanError } from '../discovery/judgment/rejudge-plan';
+import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
 import {
-  assertFreshExecutionBudgetBinding,
-  ExecutionBudgetAuthorityService,
-} from '../execution-budget/execution-budget-authority.service';
-import { icpRejudgeExecutionBudgetRequestScope } from '../execution-budget/execution-budget-request-scope';
-import {
-  canonicalIcpRejudgeRequestMaterialBody,
   normalizeIcpRejudgeBudgetBody,
   type IcpRejudgeHttpRequestBody,
 } from '../execution-budget/icp-rejudge-budget-request';
@@ -40,14 +35,12 @@ function badRequest(): never {
 export class IcpRejudgeService {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly budgets: ExecutionBudgetAuthorityService,
   ) {}
 
   async requestRejudge(
     ctx: RequestContext,
     icpId: string,
     body: RejudgeIcpLeadsDto | IcpRejudgeHttpRequestBody,
-    compactJws?: string,
   ): Promise<RejudgeIcpLeadsResponseDto> {
     if (judgeContractMode() !== 'enforce') {
       throw new ConflictException({
@@ -62,17 +55,6 @@ export class IcpRejudgeService {
       toPlainRejudgeRequestBody(body),
       badRequest,
     );
-    const scope = icpRejudgeExecutionBudgetRequestScope(
-      icpId,
-      canonicalIcpRejudgeRequestMaterialBody(normalized),
-    );
-    // Stage 1: verify grant signature & scope WITHOUT consuming it yet so preflight rejections burn zero budget.
-    const authority = await this.budgets.verifyWorkspaceGrant({
-      compactJws,
-      identity: ctx,
-      scope,
-    });
-
     const candidates = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const icp = await tx.icpDefinition.findUnique({
         where: { id: icpId },
@@ -150,24 +132,17 @@ export class IcpRejudgeService {
           },
         });
       }
-      const binding = await this.budgets.consumeVerifiedWorkspaceGrantInTransaction(
-        authority,
-        tx,
-      );
-      assertFreshExecutionBudgetBinding(binding);
       await tx.outboxEvent.create({
         data: {
           workspaceId: ctx.workspaceId,
           eventType: 'LeadRejudgeRequested',
-          schemaVersion: 2,
+          schemaVersion: CUSTOMER_COMMAND_VERSION,
           aggregateType: 'ICP',
           aggregateId: icpId,
           payload: {
             rejudgeId,
             workspaceId: ctx.workspaceId,
             icpId,
-            executionContractVersion: 2,
-            budgetBinding: binding,
             batches,
             refreshCorroboration: normalized.refreshCorroboration,
             refreshWebsiteProfile: normalized.refreshWebsiteProfile,

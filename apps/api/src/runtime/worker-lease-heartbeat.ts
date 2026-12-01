@@ -9,7 +9,7 @@ export interface WorkerLeaseHeartbeatHandle {
 }
 
 export function createWorkerCredentialFailure(input: {
-  role: "WORKER" | "PLATFORM_WORKER";
+  role: "WORKER";
   leases: Pick<RuntimeProcessLeaseService, "heartbeat">;
   heartbeat: WorkerLeaseHeartbeatHandle;
   worker: { shutdown(): void };
@@ -80,7 +80,7 @@ interface AttachedWorkerShutdown {
 }
 
 export function startWorkerProcessSignalCoordinator(input: {
-  role?: "WORKER" | "PLATFORM_WORKER";
+  role?: "WORKER";
   leases: Pick<RuntimeProcessLeaseService, "heartbeat">;
   taskQueue: string;
   signals?: WorkerSignalSource;
@@ -190,7 +190,7 @@ export function startWorkerProcessSignalCoordinator(input: {
 }
 
 export async function startWorkerLeaseHeartbeat(input: {
-  role?: "WORKER" | "PLATFORM_WORKER";
+  role?: "WORKER";
   leases: Pick<RuntimeProcessLeaseService, "heartbeat">;
   worker: { shutdown(): void };
   taskQueue: string;

@@ -278,7 +278,7 @@ export async function runSanctionsOperatorRefresh(
   if (options.dryRun) {
     for (const row of rows) sources.push(await dryRunSource(deps.owner, downloads, row));
   } else {
-    const service = new SanctionsRefreshService({ ownerDb: deps.owner, broker: downloads });
+    const service = new SanctionsRefreshService({ db: deps.owner, broker: downloads });
     const summaries = await service.refreshSourcesByKey(rows.map((row) => row.key));
     for (const summary of summaries) {
       const served = downloads.served(summary.sourceKey);

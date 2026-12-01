@@ -5,10 +5,7 @@ import {
   patched,
   proxyActivities,
 } from '@temporalio/workflow';
-import {
-  parseExecutionBudgetBinding,
-  type ExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-binding';
+import { isCustomerCommand, type CustomerCommand } from './customer-command';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import { MAX_RUN_ENRICH_COMPANIES } from '../discovery/execution-envelope';
 import {
@@ -27,8 +24,8 @@ export interface StreamingL2EnrichmentInput {
   readonly workspaceId: string;
   readonly runId: string;
   readonly icpId: string;
-  readonly executionContractVersion: number;
-  readonly executionBudget: unknown;
+  readonly executionContractVersion: CustomerCommand['executionContractVersion'];
+  readonly commandId: string;
   readonly topK: readonly StreamingL2CandidateInput[];
   readonly topKCap: number;
   readonly l2Concurrency: number;
@@ -47,21 +44,6 @@ const l2Activities = proxyActivities<
   retry: { maximumAttempts: 2, initialInterval: '5s', backoffCoefficient: 2 },
 });
 
-function requireL2Authority(input: StreamingL2EnrichmentInput): ExecutionBudgetBinding {
-  try {
-    if (input.executionContractVersion !== 2) throw new Error('invalid contract version');
-    return parseExecutionBudgetBinding(input.executionBudget, {
-      scopeKey: input.workspaceId,
-      purpose: 'discovery.run',
-      subjectType: 'discovery_run',
-    });
-  } catch {
-    throw ApplicationFailure.nonRetryable(
-      'EXECUTION_BUDGET_WORKFLOW_INPUT_INVALID',
-      'EXECUTION_BUDGET_WORKFLOW_INPUT_INVALID',
-    );
-  }
-}
 
 /**
  * Decoupled asynchronous L2 contact enrichment + website watch workflow (Wave 2 Track B).
@@ -73,11 +55,13 @@ function requireL2Authority(input: StreamingL2EnrichmentInput): ExecutionBudgetB
 export async function streamingL2EnrichmentWorkflow(
   input: StreamingL2EnrichmentInput,
 ): Promise<void> {
-  const executionBudget = requireL2Authority(input);
+  if (!isCustomerCommand(input)) {
+    throw ApplicationFailure.nonRetryable('CUSTOMER_COMMAND_BINDING_INVALID', 'CUSTOMER_COMMAND_BINDING_INVALID');
+  }
   const authority = {
     workspaceId: input.workspaceId,
-    executionContractVersion: 2 as const,
-    executionBudget,
+    executionContractVersion: input.executionContractVersion,
+    commandId: input.commandId,
   };
   const usesParallelPool = patched(STREAMING_L2_PARALLEL_PATCH_ID);
   const defaultConcurrency = usesParallelPool ? STREAMING_L2_PARALLEL_CONCURRENCY : 2;

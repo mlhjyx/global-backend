@@ -1,7 +1,7 @@
 import type { ManufacturerNetworkExecutionSnapshot } from '../discovery/manufacturer-network-execution';
-import { CancellationScope, isCancellation, patched, proxyActivities } from '@temporalio/workflow';
+import { ApplicationFailure, CancellationScope, isCancellation, patched, proxyActivities } from '@temporalio/workflow';
 import type { Run2PipelineActivities } from './discovery.run2.pipeline.activities';
-import type { ExecutionBudgetBinding } from '../execution-budget/execution-budget-binding';
+import { isCustomerCommand, type CustomerCommand } from './customer-command';
 import type { FailureCode, FailureStage } from '../discovery/judgment/failure-codes';
 import { MAX_RUN_ENRICH_COMPANIES } from '../discovery/execution-envelope';
 import { classifyPipelineFailure } from './pipeline-failure-taxonomy';
@@ -41,14 +41,12 @@ const bookkeeping = proxyActivities<Run2PipelineActivities>({
   retry: { maximumAttempts: 3 },
 });
 
-export interface CompanyPipelineWorkflowInput {
+export interface CompanyPipelineWorkflowInput extends CustomerCommand {
   manufacturerNetworkExecution?: ManufacturerNetworkExecutionSnapshot;
   workspaceId: string;
   runId: string;
   icpId: string;
   companyId: string;
-  executionContractVersion?: 2;
-  executionBudget?: ExecutionBudgetBinding;
   /**
    * P1-10b：本公司在 run 深挖批次里的序号（父工作流按 cursor 传入）。
    * 只有前 MAX_RUN_ENRICH_COMPANIES 家（0..24）触发付费富集；缺省按 0 处理
@@ -60,6 +58,9 @@ export interface CompanyPipelineWorkflowInput {
 export async function companyPipelineWorkflow(
   input: CompanyPipelineWorkflowInput,
 ): Promise<{ stage: 'done' | 'failed' | 'stopped' }> {
+  if (!isCustomerCommand(input)) {
+    throw ApplicationFailure.nonRetryable('CUSTOMER_COMMAND_BINDING_INVALID', 'CUSTOMER_COMMAND_BINDING_INVALID');
+  }
   const mark = (
     stage: 'profiling' | 'fitting' | 'signals' | 'contacts' | 'done' | 'failed' | 'skipped',
     extra: {

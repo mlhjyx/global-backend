@@ -45,7 +45,7 @@ export async function rejudgeWorkflow(
         rejudgeId: input.rejudgeId,
         companyId,
         executionContractVersion: input.executionContractVersion,
-        budgetBinding: input.budgetBinding,
+        commandId: input.commandId,
         refreshWebsiteProfile: input.refreshWebsiteProfile,
         refreshCorroboration: input.refreshCorroboration,
       });
