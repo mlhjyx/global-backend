@@ -5,7 +5,7 @@
 > 生命周期依据：承接已批准方案 §3.3 建站关系与 PRD4-D1 冻结现状。
 > 上层总设计：[产品总设计](../../product.md)
 > 模块技术方案：[technical.md](technical.md)
-> 项目进度：[当前状态](../../status/current.md)、[实现状态矩阵](../../status/implementation-matrix.md)
+> 项目进度：[当前状态](../../status/current.md)、[实现状态矩阵](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/status/implementation-matrix.md)
 
 ## 文档信息
 
@@ -14,11 +14,11 @@
 | 模块名称 | 独立站建设（05） |
 | 模块一句话职责 | 把卖家资料转化为可信的海外独立站与询盘入口 |
 | 产品负责人 | 产品负责人（本工作区） |
-| 技术负责人 | 主控按任务组织研发（见[运行模型 §11](../../ai-development/operating-model.md#11-角色与调度权)） |
+| 技术负责人 | 主控按任务组织研发（见[运行模型 §11](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/ai-development/operating-model.md#11-%E8%A7%92%E8%89%B2%E4%B8%8E%E8%B0%83%E5%BA%A6%E6%9D%83)） |
 | 最近实质更新日期 | 2026-11-02 |
 | 上层总设计 | [product.md](../../product.md) 第二章模块 05 |
 | 模块技术方案 | [technical.md](technical.md) |
-| 项目进度与验收记录 | [status/current.md](../../status/current.md)、[implementation-matrix.md](../../status/implementation-matrix.md) |
+| 项目进度与验收记录 | [status/current.md](../../status/current.md)、[implementation-matrix.md](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/status/implementation-matrix.md) |
 | 其他依据 | site-builder 00–14；PRD4-D1（正式冻结待拍板） |
 
 ## 1. 变更历史

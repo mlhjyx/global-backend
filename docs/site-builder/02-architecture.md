@@ -3,7 +3,7 @@
 > 文档 ID：`SITE-ARCH-001`
 > 生命周期：`CURRENT`
 > 当前事实来源：当前代码、[状态](../status/current.md) 与 [路线](../status/release-plan.md)。
-> 配套 [01-prd.md](01-prd.md)。2026-07-13 起草；模型/素材库研究结论见 §6/§8（web 调研回填）。
+> 配套 [01-prd.md](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/01-prd.md)。2026-07-13 起草；模型/素材库研究结论见 §6/§8（web 调研回填）。
 
 ## 0. 设计原则（五条）
 
@@ -244,7 +244,7 @@ as-built 已落地 **7 个 task id**（`task-routes.ts`：`brand_profile / copy 
 
 2026-07-27 起，非运行时候选由 ADR-021 与 `site-builder-model-candidate-baseline/2026-08-07-v3` 接管；本节标题保留旧 anchor 以兼容历史设计稿链接。
 
-> **代码事实优先**：`task-routes.ts` 是现役唯一真值；BrandProfile 与 `site_builder.copy` 各自经独立逐任务 quality、promotion、失败门和 rollback 后成为代码级 `promotedRoute`：Copy 精确为 Sonnet/Messages/`medium`/no-fallback。其余 task 仍是 `currentRoute` 或 `deterministicFallback`。非运行时候选唯一看 ADR-021 的 `site-builder-model-candidate-baseline/2026-08-07-v3` 与[生成文档](model-candidate-baseline.md)；ADR-020 和 [10-model-selection-study.md](10-model-selection-study.md) 只保留历史决策/实测 provenance，不再复制当前候选表。
+> **代码事实优先**：`task-routes.ts` 是现役唯一真值；BrandProfile 与 `site_builder.copy` 各自经独立逐任务 quality、promotion、失败门和 rollback 后成为代码级 `promotedRoute`：Copy 精确为 Sonnet/Messages/`medium`/no-fallback。其余 task 仍是 `currentRoute` 或 `deterministicFallback`。非运行时候选唯一看 ADR-021 的 `site-builder-model-candidate-baseline/2026-08-07-v3` 与[生成文档](model-candidate-baseline.md)；ADR-020 和 [10-model-selection-study.md](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/10-model-selection-study.md) 只保留历史决策/实测 provenance，不再复制当前候选表。
 
 **active route（as-built）**：
 

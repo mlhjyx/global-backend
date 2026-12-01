@@ -6,7 +6,7 @@
 > 模块产品说明：[product.md](product.md)
 > SaaS 任务和后端 run 各有状态，以事务事件投影终态。近期开关与终态修复见[当前状态](../../status/current.md)；旧计划中的性能数字和验收批次按原日期解读。
 
-> 下文为 **2026-11-04 历史初稿版本**，保留 2026-11-02 起草、11-04 补录的实现与设计口径。现行入口见[当前架构](../../architecture/current.md)及[待验证台账](../../status/pending-verification.md) `PV-005`。寻源 v3 依工作区《租户获客旧执行预算退役规格》`/global/deliverables/acquisition-legacy-budget-retirement-spec-2026-11-27.md`，仓内实施入口见[寻源 v3 变更记录](../../roadmap/changelog.md#2026-11-27--接通寻源-v3-受理原生派发与费用回执-1141)。
+> 下文为 **2026-11-04 历史初稿版本**，保留 2026-11-02 起草、11-04 补录的实现与设计口径。现行入口见[当前架构](../../architecture/current.md)及[待验证台账](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/status/pending-verification.md) `PV-005`。寻源 v3 依工作区《租户获客旧执行预算退役规格》`/global/deliverables/acquisition-legacy-budget-retirement-spec-2026-11-27.md`，仓内实施入口见[寻源 v3 变更记录](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/roadmap/changelog.md#2026-11-27--%E6%8E%A5%E9%80%9A%E5%AF%BB%E6%BA%90-v3-%E5%8F%97%E7%90%86%E5%8E%9F%E7%94%9F%E6%B4%BE%E5%8F%91%E4%B8%8E%E8%B4%B9%E7%94%A8%E5%9B%9E%E6%89%A7-1141)。
 
 ## 1. 变更历史
 
@@ -39,7 +39,7 @@
 - LeadQualifiedPackage 不可变快照（scores/evidence/rights/suppression/recommended_action/valid_until）。
 - 事件：`LeadQualified` 等 10 个集成事件经 outbox + ACK；SaaS 消费。
 
-Wave 1 的来源证据与人工接受门已进入 main。明确记录的 `mismatch` 或 C1/C2 失败会被接受接口拒绝，保持 409 合同。流式寻源仍按既有租约执行并送出终态。试点统计与发布验收按[当前状态](../../status/current.md)核对，F1–F12 的合成测试边界见[验收入口](../../../apps/api/test/e2e-precision-intel/README.md)。
+Wave 1 的来源证据与人工接受门已进入 main。明确记录的 `mismatch` 或 C1/C2 失败会被接受接口拒绝，保持 409 合同。流式寻源仍按既有租约执行并送出终态。试点统计与发布验收按[当前状态](../../status/current.md)核对，F1–F12 的合成测试边界见[验收入口](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/apps/api/test/e2e-precision-intel/README.md)。
 
 ## 5. 性能改造（Phase 2b）
 

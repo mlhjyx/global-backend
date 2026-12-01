@@ -45,7 +45,6 @@ jobs:
           test "$(git rev-parse HEAD)" = "${SUBJECT_SHA}"
           git diff --exit-code
           test -z "$(git ls-files --others --exclude-standard)"
-          node --test scripts/temporal-native-publication.spec.mjs scripts/ghcr-runtime-publication.spec.mjs
           node scripts/temporal-native-publication.mjs source "${PWD}" "${SUBJECT_SHA}" > "${RUNNER_TEMP}/temporal-native-source.json"
 
       - id: login

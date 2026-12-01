@@ -6,7 +6,7 @@
 > 生命周期依据：ch01 PR-06（源记分卡日任务）在 PR-03 接线前的离线实现说明。
 > 状态：`GUIDE`
 
-`scripts/metrics/source-scorecard.mjs` 从引擎库只读计算每个 provider 的产出与质量问题，输出 `source-scorecard-daily/v1` 行（字段对齐 ch01 §3.6.3 的 `source_scorecard_daily` 表），供 PR-03 的日任务与看板接线复用；接线前的基线读数见 [证据](../evidence/2026-11-09-source-scorecard.md)。
+`scripts/metrics/source-scorecard.mjs` 从引擎库只读计算每个 provider 的产出与质量问题，输出 `source-scorecard-daily/v1` 行（字段对齐 ch01 §3.6.3 的 `source_scorecard_daily` 表），供 PR-03 的日任务与看板接线复用；接线前的基线读数见 [证据](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/evidence/2026-11-09-source-scorecard.md)。
 
 ## 1. 字段与口径
 

@@ -88,7 +88,7 @@ payload v1：
 
 验证规则复用 Site Build Grant 的固定语义：非对称算法白名单、必需 `kid`/`typ`、固定 audience、issuer/JWKS 信任根、300 秒最大 TTL、60 秒最大时钟容差、workspace 与 Bearer identity 一致、请求摘要与 subject/purpose 精确绑定、canonical decimal bigint。原始 JWS 不进入日志、trace 或数据库。
 
-300 秒只约束 Grant 的出示与准入（验签、`consume`、`open`）。有准入租约的 workspace grant 准入后按租约核验：准入时写入 `admission_lease_expires_at`，发现 run（`discovery.run` + `discovery_run`）为准入时刻 + 3 小时，ICP 设计（`icp.design` + `company`）与 ICP 查询计划（`icp.query_plan` + `icp`）为准入时刻 + 30 分钟；此后每次 attest 与 reserve 都以它为有效期（同样 60 秒容差，到期同样报 `EXECUTION_BUDGET_GRANT_EXPIRED`）。其余 workspace grant 与平台 grant 没有租约，仍按 Grant 的 `expires_at`。依据：产品负责人 2026-10-09 决定（发现 run）与 2026-10-10 决定（两个 ICP 操作），见 [ADR-024 补充](../adr/registry.md) 与 [落地设计](../superpowers/plans/2026-10-09-discovery-run-admission-lease.md)。
+300 秒只约束 Grant 的出示与准入（验签、`consume`、`open`）。有准入租约的 workspace grant 准入后按租约核验：准入时写入 `admission_lease_expires_at`，发现 run（`discovery.run` + `discovery_run`）为准入时刻 + 3 小时，ICP 设计（`icp.design` + `company`）与 ICP 查询计划（`icp.query_plan` + `icp`）为准入时刻 + 30 分钟；此后每次 attest 与 reserve 都以它为有效期（同样 60 秒容差，到期同样报 `EXECUTION_BUDGET_GRANT_EXPIRED`）。其余 workspace grant 与平台 grant 没有租约，仍按 Grant 的 `expires_at`。依据：产品负责人 2026-10-09 决定（发现 run）与 2026-10-10 决定（两个 ICP 操作），见 [ADR-024 补充](../adr/registry.md) 与 [落地设计](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/superpowers/plans/2026-10-09-discovery-run-admission-lease.md)。
 
 ### 3.3 Platform Grant 交付合同
 

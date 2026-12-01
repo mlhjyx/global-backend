@@ -89,7 +89,7 @@
 
 > **2026-07-19 路由裁决/首个逐任务晋级 fast-follow（历史）**：本节旧 targetCandidate/“四通道”清单保留为施工历史；2026-07-27 起非运行时候选由[生成候选基线](model-candidate-baseline.md)覆盖，现役唯一认 `task-routes.ts`。final-code 同一 6×2 source bundle 下，BrandProfile 候选 Terra/Responses 12/12、Sonnet/Messages 12/12；完整 legacy DeepSeek Pro→GLM 路由也为 12/12（GLM probe 通过、正文 fallback 0 次）。因此不再用旧 10/12 基线失败作晋级理由，而以三路全过硬门后的 accepted-artifact 成本、原生 transport/provenance、任务失败门与 rollback 保持首个代码级 `promotedRoute`=`gpt-5.6-terra → claude-sonnet-5`。active evidence id=`model1-brand-profile-20260719-v20`；旧失败/诊断报告全部保留。**2026-08-12 Copy 更新**：Copy 已独立经过 Git-reviewed quality、promotion 与 route adoption（#398）；active route 采用 Sonnet/Messages/`medium`/no-fallback，DeepSeek Pro→GLM/`low` 仅留显式 rollback。此处两条代码级 route 都不等于已生产部署或真实流量 canary。
 
-旧“四通道升级位”表已从施工入口撤下，只在 [10 §0](10-model-selection-study.md#0-2026-07-14-dated-结论按任务路由保留为历史实测证据) 保留 dated provenance。下面抄录 `task-routes.ts` 的 active route；新候选只看 `site-builder-model-candidate-baseline/2026-08-07-v3`，两者之间必须逐 task 经过 ADR-016 promotion 门。
+旧“四通道升级位”表已从施工入口撤下，只在 [10 §0](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/10-model-selection-study.md#0-2026-07-14-dated-%E7%BB%93%E8%AE%BA%E6%8C%89%E4%BB%BB%E5%8A%A1%E8%B7%AF%E7%94%B1%E4%BF%9D%E7%95%99%E4%B8%BA%E5%8E%86%E5%8F%B2%E5%AE%9E%E6%B5%8B%E8%AF%81%E6%8D%AE) 保留 dated provenance。下面抄录 `task-routes.ts` 的 active route；新候选只看 `site-builder-model-candidate-baseline/2026-08-07-v3`，两者之间必须逐 task 经过 ADR-016 promotion 门。
 
 | task                          | active primary               | fallback                          | state                                                                                |
 | ----------------------------- | ---------------------------- | --------------------------------- | ------------------------------------------------------------------------------------ |
@@ -362,10 +362,10 @@ M1 只做**确定性动效 token**（Ken Burns/轻微视差/数字递增/Marquee
 1. **变更影响图**：Claim/Offering/Asset/Pack/Family/组件/Renderer/模型下线都能反查受影响 Release 并建维护任务（`SiteMaintenanceTask`，见 [06 §8.3](06-security-abuse.md)）。
 2. 🔴 **人工编辑三方合并**（别处无家）：增量重建比较 base/current/generated；锁定字段不覆盖、未锁定冲突生成建议、**不 last-write-wins**（与 [07](07-api-contract-draft.md) 乐观并发 If-Match 互补，但三方合并语义独有）。
 3. **按可接受产物计成本**：不只 token；统计被拒图片/重做 Shot/schema repair/fallback/最终 accepted artifact 单价。
-4. **区域与供应商策略**：ModelPolicy 解析 data region/DPA/媒体保留/训练选项/workspace policy；能力更强 ≠ 允许出域（ADR-016 / [10](10-model-selection-study.md)）。
+4. **区域与供应商策略**：ModelPolicy 解析 data region/DPA/媒体保留/训练选项/workspace policy；能力更强 ≠ 允许出域（ADR-016 / [10](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/10-model-selection-study.md)）。
 5. 🔴 **Kill switch**（别处无家）：按 provider/profile/task/workspace 禁用**不发版**；图片/视频失败返回原始/静态结果。
 6. **依赖/模型弃用监控**：只告警/建变更单，不自动把 Preview alias 切进生产；Release 保存 snapshot。
-7. 🔴 **灾难恢复**（别处无家）：DB 备份不够；对象存储/manifest/域名绑定/发布指针要定期**恢复演练 + digest 校验**（部署面见 [05](05-deployment-hosting.md)）。
+7. 🔴 **灾难恢复**（别处无家）：DB 备份不够；对象存储/manifest/域名绑定/发布指针要定期**恢复演练 + digest 校验**（部署面见 [05](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/05-deployment-hosting.md)）。
 8. **权利到期与撤回**：stock license/客户 Logo/音乐/人物授权到期能**阻断新发布并定位旧 Release**（[06](06-security-abuse.md)）。
 9. 🔴 **搜索上线检查**（别处无家）：preview `noindex` 与 published `indexable` **必须互斥验证**；sitemap/hreflang/canonical/structured data 在域名切换后复扫。
 10. **询盘交付可靠性**：邮件/CRM 失败可重试；Inquiry 表是数据真相；反垃圾不误删原始审计（[06](06-security-abuse.md)）。

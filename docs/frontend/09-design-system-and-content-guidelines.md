@@ -5,7 +5,7 @@
 > 生命周期：`ACTIVE_INPUT`
 > 评审状态：`APPROVED_AT_GATE_4`
 > 内容 Owner：`OWN-DESIGN`
-> 设计交付状态：正式设计事实源和资产 Registry 尚未建立；当前仅有[微文案目录](../design/content-and-microcopy-catalog.md)与[独立站线框](../design/independent-site-management-wireframes.md)
+> 设计交付状态：正式设计事实源和资产 Registry 尚未建立；当前仅有[微文案目录](../design/content-and-microcopy-catalog.md)与[独立站线框](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/design/independent-site-management-wireframes.md)
 > 微文案：[content-and-microcopy-catalog.md](../design/content-and-microcopy-catalog.md)
 
 ## 1. 当前边界

@@ -63,7 +63,7 @@
 
 以下详细状态使用[唯一七轴模型](governance/terminology-and-status.md#6-多轴交付状态)：`PRODUCT / UX / SOURCE / TEST / RUNTIME / RELEASE / PILOT_GA`。`UAT` 是用户验收证据限定词，不是第八轴；所有 `*_EVIDENCE / *_GAP / *_QUALIFIER` 只解释基态，不改变本表的 SoR 或授权真值。
 
-> 2026-11-12 工程审计回写：Opportunity & Sales 与 Growth Execution 两行按 M2 实际交付更新（证据见 [实现状态矩阵](status/implementation-matrix.md) 与 历史记录）；本表只改基态，不改变 SoR、授权或发布门。
+> 2026-11-12 工程审计回写：Opportunity & Sales 与 Growth Execution 两行按 M2 实际交付更新（证据见 [实现状态矩阵](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/status/implementation-matrix.md) 与 历史记录）；本表只改基态，不改变 SoR、授权或发布门。
 >
 > 2026-11-28 事实校准（D3）：依据 `gain-saas@ff45fa4` 与 `backend@a5ef77f6` 源码更新 `Qualification & Handoff`、`SaaS Control Plane`、`Opportunity & Sales` 与 `Learning & Economics`：① `gain-saas` 已实现 Program C 服务端事件消费（`event_inbox` 幂等落库、`LeadQualified`→`qualified_lead` 投影、`DiscoveryRunCompleted` 任务/钱包结算、`DeletionCompleted` 级联清理与批量 ACK），不再标为 `PROGRAM_C_CONSUMER_NOT_IMPLEMENTED`；但 ACK 与投影解耦且缺运营隔离恢复入口、存在 `QUEUED` 终态投影及 `SiteBuildCostSummaryUpdated` 形状漂移，故 `SOURCE` 保持 `PARTIAL_AS_BUILT`；② 现役 `gain-saas` 前端（Vue 3 / Vben 5 / Ant Design Vue）及预付积分钱包源码已合入（代码默认 `WALLET_BILLING_ENABLED=false`，商业采用待定）；③ 现役 QGO/SAO/CommercialOutcome 源码在 `gain-saas`，未来宿主仍待 `PRD4-D4`；④ 成本账本与线索/ICP 反馈已有局部入口，全链路学习与归因仍未验收。所有域 `RUNTIME`、`RELEASE`、`PILOT_GA` 与 `UAT` 均不越级提升。
 
@@ -139,7 +139,7 @@ Goal（业务目标：如进入德国市场）
 | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | SaaS 平台方（A，现役为 `gain-saas`）    | 身份/登录/角色、全部 UI、Campaign/触达/Inbox、Opportunity(QGO/SAO)/归因、Billing/Credits SoR、Site Builder Budget Grant 签发 |
 | 接口层（B，同库）                      | JWKS 与 Budget Grant 校验、controller/DTO、OpenAPI 契约、事件拉取端点、roles→scopes 映射                                     |
-| 本仓开发（C，由[主控按任务组织](ai-development/operating-model.md#11-角色与调度权)，用户拍板） | Company/ICP/Discovery/Identity/Signal/Contact/Lead/Suppression 应用服务 + Temporal 编排 + 存储侧合规                         |
+| 本仓开发（C，由[主控按任务组织](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/ai-development/operating-model.md#11-%E8%A7%92%E8%89%B2%E4%B8%8E%E8%B0%83%E5%BA%A6%E6%9D%83)，用户拍板） | Company/ICP/Discovery/Identity/Signal/Contact/Lead/Suppression 应用服务 + Temporal 编排 + 存储侧合规                         |
 
 四接缝：① **JWKS**——SaaS 平台方（A）签发登录凭证、我们只验签解出租户；② **Budget Grant**——SaaS 平台方（A）对正常产品 BuildRun 签发短期、一次性、workspace/operation/request 绑定金额授权（已有 Site 时也绑定 site），本仓不签发、不扩额；③ **事件出口**——合格线索以事件包交付，SaaS 拉取并 ACK，Site Builder 费用摘要通过事务性 Outbox 回报；④ **OpenAPI**——契约由代码自动生成、唯一真值，不造 mock；**关键 Schema（LeadQualified 快照、事件信封、统一信封、Budget Grant）在实现前先经接口层（B）/SaaS 平台方（A）评审**，code-first 仍是生成事实源。技术细节见 [architecture/current.md](architecture/current.md) §6-§7。
 
@@ -156,7 +156,7 @@ Goal（业务目标：如进入德国市场）
 
 1. 两份 v3.0 Word=冻结的研究综合稿（权威链断裂：自称待批准且母本 v2.1 不在仓库）。
 2. [docs/platform/](platform/) 交付包=L0/L1 全平台基底（待批准评审稿）；[Global 产品总设计](product.md) 定义九模块目标结构，本文件+architecture+adr 是其获客模块层权威边界，现役租户产品事实见 [gain-saas 现役产品说明](https://github.com/mlhjyx/gain-saas/blob/main/apps/web/PRODUCT.md)。
-3. 本仓范围与分工：本文件。当前完成度：[status/current.md](status/current.md) + 代码 + 真实验证（roadmap 已降级为 [roadmap/changelog.md](roadmap/changelog.md)）。
+3. 本仓范围与分工：本文件。当前完成度：[status/current.md](status/current.md) + 代码 + 真实验证（roadmap 已降级为 [roadmap/changelog.md](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/roadmap/changelog.md)）。
 4. API：code-first 导出的 `packages/contracts/openapi/openapi.json` 唯一 REST 真值（旧 openapi.yaml 链路已删除，收口④完成）；SiteSpec 类型真值为 `@global/contracts`（DQ-1/#117）。
 5. TED/openFDA spec：以其「审查修正」章节+代码为准，已降级为 [implementation-records/](implementation-records/)。
 

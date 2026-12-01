@@ -42,7 +42,7 @@
 | `FX-FE-INSIGHT-001` | 指标与成本读模型 | current/stale/partial/no-data；reported/estimated/unknown cost | 合成指标；口径待定 | `CATALOG_ONLY_BLOCKED` | `OWN-DATA-PRIVACY` |
 | `FX-FE-CONTROL-001` | 团队/集成/套餐/事故 | pending invite、last admin、expiring OAuth、quota、break-glass request | 合成控制面数据 | `CATALOG_ONLY_BLOCKED` | `OWN-QA-EVIDENCE` |
 
-当前[分析、测试与发布证据规范](../frontend/12-analytics-testing-and-release-evidence.md#4-标准场景与-fixture)和 [Site 运营验收](../frontend/modules/independent-site-management/operations-and-acceptance.md#4-标准-fixture-manifest)已定义 manifest 字段；实际版本、文件路径/schema、seed/reset 命令、预期 hash、适用环境、清理策略和 License evidence 均未创建，因此继续 `CATALOG_ONLY`。
+当前[分析、测试与发布证据规范](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/12-analytics-testing-and-release-evidence.md#4-%E6%A0%87%E5%87%86%E5%9C%BA%E6%99%AF%E4%B8%8E-fixture)和 [Site 运营验收](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/modules/independent-site-management/operations-and-acceptance.md#4-%E6%A0%87%E5%87%86-fixture-manifest)已定义 manifest 字段；实际版本、文件路径/schema、seed/reset 命令、预期 hash、适用环境、清理策略和 License evidence 均未创建，因此继续 `CATALOG_ONLY`。
 
 ### 2.1 Site Fixture 组合
 

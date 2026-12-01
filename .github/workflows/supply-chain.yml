@@ -110,12 +110,12 @@ jobs:
           if [ "$marker_status" -ne 0 ]; then
             # A self-hosting protocol bootstrap is admitted only when it cannot
             # change dependency inputs and changes no files beyond this narrow
-            # workflow/verifier/test boundary. After bootstrap, comparisons use a
+            # workflow/verifier boundary. After bootstrap, comparisons use a
             # verifier supplied by its trusted base.
             git diff --no-renames --name-only -z "$BASE_SHA" "$HEAD_SHA" > "$BOOTSTRAP_DIFF"
             while IFS= read -r -d '' path; do
               case "$path" in
-                .github/workflows/supply-chain.yml | scripts/supply-chain-audit.mjs | scripts/supply-chain-gates.spec.mjs) ;;
+                .github/workflows/supply-chain.yml | scripts/supply-chain-audit.mjs) ;;
                 *)
                   echo "::error::dependency-delta protocol bootstrap changed an untrusted path: $path"
                   exit 1

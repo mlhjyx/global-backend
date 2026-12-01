@@ -2,7 +2,7 @@
 
 前端与后端**都以本包为准**对接。**REST 契约唯一真值 = [`openapi/openapi.json`](openapi/openapi.json)**——由后端实现的 NestJS 装饰器生成（`node apps/api/dist/main.js --export-openapi`），**代码即事实源**；本目录不手写 REST 契约。事件契约（`events/`）仍是手写 JSON Schema（事件先于实现定形）。Site Builder 的生成端/渲染端共享类型真值同样在本包，见 `src/site-builder/site-spec.ts`。
 
-接口/事件变更 = 改代码装饰器 → 重导出 → CI 校验（drift + lint + 破坏性变更拦截，见下）。
+接口/事件变更 = 改代码装饰器 → 重导出 → CI 校验（OpenAPI 一致性和 SaaS 消费兼容性，见下）。
 
 ## 结构
 
@@ -18,14 +18,13 @@ packages/contracts/
     site-spec.ts            DQ-1 SiteSpec 1.0.0 共享类型（API ↔ Astro renderer）
 ```
 
-## 前端怎么用（四件套）
+## 前端怎么用
 
 | 交付 | 用途 | 命令 |
 |---|---|---|
 | **接口门户** | 在线浏览/调试全部接口 | 运行中 API 的 `/api/portal`（Scalar）或 `/api/docs`（Swagger UI）；离线版 `pnpm contracts:docs` |
-| **Mock 服务** | 对着契约返回假数据，前端不等后端即可开发 | `pnpm contracts:mock` → `http://localhost:4010` |
 | **生成 TS 类型** | 前端 `import` 类型、按接口调用 | `pnpm contracts:gen` |
-| **版本 + 破坏性变更预警** | 稳定对接 | CI 自动（spectral lint + oasdiff breaking） |
+| **版本 + 破坏性变更预警** | 稳定对接 | CI 自动比较 SaaS 已使用的接口 |
 
 ## 约定（所有接口通用）
 
@@ -60,32 +59,17 @@ packages/contracts/
 
 ## 变更策略与 CI 门
 
-- 契约由 CI 三道门守（`.github/workflows/ci.yml` contracts job）：
-  1. **drift**：重导出后 `git diff --exit-code openapi/openapi.json`——提交的契约必须与代码一致（改了装饰器忘了重导出 → CI 红）。
-  2. **lint**：`spectral lint`（规则 `.spectral.yaml`），error 级即失败。
-  3. **breaking**：`oasdiff` 对比 PR base 分支的契约，破坏性变更（删字段/改类型/改必填）默认拦截；确需破坏（升主版本+迁移说明）给 PR 打 `breaking-change-approved` label 放行。
-- 🔴 **header 参数大小写陷阱**：HTTP header 名大小写不敏感，`oasdiff` 亦归一。若同一操作出现两个仅大小写不同的 header 参数（如 `@Headers('idempotency-key')` 推断的 `idempotency-key` + `@ApiHeader({ name: 'Idempotency-Key' })` 显式声明的 `Idempotency-Key`），`oasdiff` 会把契约**与其自身**误判为破坏性变更，令所有「未改契约」的 PR 无端翻红。修法：`@ApiHeader` 的 `name` 必须与 `@Headers('…')` 推断名**精确一致（含大小写）**，二者才合并成单参数。`apps/api/src/common/openapi-header-params.spec.ts` 单测守此不变式。
-- 本地重导出：`pnpm --filter @global/api build && node apps/api/dist/main.js --export-openapi`（无需 DB/Temporal，假 `DATABASE_URL` 即可）。
+- CI 每次构建 API 后重导出 OpenAPI，并核对导出与仓中已提交的 `openapi/openapi.json` 一致。
+- 本地重导出命令为 `pnpm --filter @global/api build && node apps/api/dist/main.js --export-openapi`。
+- HTTP header 名大小写不敏感。为避免在 OpenAPI 重复声明，同一 header 的 `@ApiHeader` 和 `@Headers` 名称应完全相同。
 
 ### SaaS 实际调用兼容性
 
-每个 Backend PR 的 `contracts · drift · lint · breaking` 检查读取事件 base 中
-[已验证的 SaaS 消费 pin](consumers/gain-saas.json)。事件 base 尚无 pin 时，检查使用已核验的合并候选 pin，并在报告中标注引导。
-清单从公开 SaaS 仓的完整 commit 只读取得，按原始字节验证 SHA-256。
-取回失败、摘要不符、清单格式无效或 PR 基线不可用均阻断检查。
+每个 Backend PR 从事件 base 读取 [SaaS 消费 pin](consumers/gain-saas.json)，按完整提交号从公开 SaaS 仓取回清单，并校验原始字节 SHA-256。GitHub PR 合并提交上的 API 导出必须与候选的已提交合同一致。
 
-代码 PR 使用 GitHub PR 合并 ref 上的 code-first 导出。纯文档 PR 校验事件 base SHA 与合并 ref 的已提交合同字节相等，再使用已提交的导出。
-每个清单调用必须在候选合同中具有相同 HTTP 方法与 OpenAPI 模板路径；固定版本的 `oasdiff` 比较筛选后的消费面。
-移除已使用的操作、改变必填请求字段或破坏响应兼容性默认阻断。按版本协议先保留旧接口并安排 SaaS 迁移。
-确需例外时，由产品负责人批准并打 `breaking-change-approved` 标签，PR 正文写明 SaaS 迁移与回退顺序。
-获批后仍执行完整比较。机器保留比较结果及打标签的账号，仅豁免已确认的不兼容。比较失败或缺少有效报告仍阻断。
+固定版本的 `oasdiff` 比对两边合同中 SaaS 已使用的 HTTP 方法和路径。移除消费方仍调用的操作或破坏兼容性会令检查失败。变更客户端仍使用的操作时，先保留原接口并协调 SaaS 迁移。
 
-Job summary 列出变化的操作、SaaS 源文件与关键字段路径。`producer-contract-diff` 制品提供完整字段前后值、
-两侧 OpenAPI 和事件 schema 摘要、事件 schema 变化及 `oasdiff` 结果。事件版本的消费者兼容性仍需按对接合同核查。
-
-升级 SaaS 调用清单时，在 Backend 仓根运行下列命令。单独提交 pin 更新 PR，等 pin 合入后再提交合同改动。
-CI 校验新提交可从 SaaS 的 `main` 到达、清单摘要相符且候选合同包含新清单中的全部操作，
-并在报告中列出旧、新提交以及新增和删除的调用。该 PR 的兼容检查仍按事件 base 的清单执行。
+单独开 PR 更新 pin，等 pin 合入后再提交相关合同改动。CI 验证新提交可从 SaaS `main` 到达、清单摘要相符，而且候选合同包含新清单中的全部操作。更新 pin 的 PR 仍按事件 base 的清单执行兼容检查。
 
 ```bash
 node scripts/governance-consumer-contract.mjs update-pin <SaaS-40位commit-SHA>

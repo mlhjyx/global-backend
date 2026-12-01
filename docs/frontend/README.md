@@ -33,10 +33,10 @@
 | 产品与交互设计 | [体验原则](01-product-experience-principles.md) → [IA](02-information-architecture.md) → [用户与旅程](03-users-roles-and-journeys.md) → [页面能力](04-page-and-capability-catalog.md) |
 | 前端与平台接入 | [Shell](05-navigation-and-workspace-shell.md) → [权限](06-permissions-and-data-visibility.md) → [状态恢复](07-state-error-degradation-and-recovery.md) → [合同接入](11-frontend-contracts-and-integration.md) |
 | AI、事实与审批 | [AI、Evidence 与人工控制](08-ai-approval-evidence-and-human-control.md) |
-| 设计系统与内容 | [设计系统与内容](09-design-system-and-content-guidelines.md) → [微文案目录](../design/content-and-microcopy-catalog.md) → [独立站线框](../design/independent-site-management-wireframes.md) |
-| QA、发布与运营 | [响应式、a11y 与性能](10-responsive-accessibility-and-performance.md) → [分析、测试与发布证据](12-analytics-testing-and-release-evidence.md) |
+| 设计系统与内容 | [设计系统与内容](09-design-system-and-content-guidelines.md) → [微文案目录](../design/content-and-microcopy-catalog.md) → [独立站线框](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/design/independent-site-management-wireframes.md) |
+| QA、发布与运营 | [响应式、a11y 与性能](10-responsive-accessibility-and-performance.md) → [分析、测试与发布证据](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/12-analytics-testing-and-release-evidence.md) |
 | 决策与阻塞处理 | [冲突登记](../governance/conflict-register.md) → [ADR](../adr/registry.md) |
-| 独立站管理开发 | [Capability Pack](modules/independent-site-management/README.md) → [实施蓝图](implementation/independent-site-management-blueprint.md) |
+| 独立站管理开发 | [Capability Pack](modules/independent-site-management/README.md) → [实施蓝图](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/implementation/independent-site-management-blueprint.md) |
 
 ## 3. 规范文件
 
@@ -53,7 +53,7 @@
 | [09](09-design-system-and-content-guidelines.md) | 设计 Token、组件、资产和内容交付合同 |
 | [10](10-responsive-accessibility-and-performance.md) | 响应式、a11y、性能、国际化和浏览器策略 |
 | [11](11-frontend-contracts-and-integration.md) | 身份、OpenAPI、事件、缓存、安全和漂移门 |
-| [12](12-analytics-testing-and-release-evidence.md) | 埋点、测试、场景、Release evidence 和学习闭环 |
+| [12](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/12-analytics-testing-and-release-evidence.md) | 埋点、测试、场景、Release evidence 和学习闭环 |
 
 ## 4. 使用规则
 

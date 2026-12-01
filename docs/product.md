@@ -6,14 +6,14 @@
 > 最近实质更新：2026-10-27（2026-11-28 补充现役两仓落点与待裁决边界对照，未改动目标模块与待决项）
 > 适用范围：整个 Global 产品的目标、模块职责、核心业务对象和跨模块协作。
 > 当前事实来源：[产品范围与本仓边界](product-scope.md)、[当前架构](architecture/current.md)、[ADR/PDR 注册表](adr/registry.md)、[当前状态](status/current.md)、[发布路线](status/release-plan.md)，以及现役 SaaS 仓的 [gain-saas 现役产品说明](https://github.com/mlhjyx/gain-saas/blob/main/apps/web/PRODUCT.md) 与 [gain-saas 当前状态](https://github.com/mlhjyx/gain-saas/blob/main/docs/status/current.md)。
-> 文档规则：[文档目录与维护规则](documentation-rules.md)。
+> 文档规则：[文档目录与维护规则](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/documentation-rules.md)。
 > 来源承接：原工作区根目录 `global-backend-product-logic-guide.md`，本次整体迁移至 `docs/product.md`。
 
-本文件是整个产品总设计的统一入口，定义产品目标、九个模块、核心业务对象归属和跨模块协作，作为各模块 `product.md` 的共同依据。第四章集中定义对象边界；第三章流程图及模块子文档应与其一致。模块产品总设计的写法见[统一模板](shared/templates/product.md)。本文聚焦产品逻辑，具体技术实现由模块技术方案承接。
+本文件是整个产品总设计的统一入口，定义产品目标、九个模块、核心业务对象归属和跨模块协作，作为各模块 `product.md` 的共同依据。第四章集中定义对象边界；第三章流程图及模块子文档应与其一致。模块产品总设计的写法见[统一模板](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/shared/templates/product.md)。本文聚焦产品逻辑，具体技术实现由模块技术方案承接。
 
 `CURRENT` 表示本文件是当前维护的产品总设计，不代表全部目标已经实现、全部提案已经批准或用户已经可用。第七章的未决项继续保留，确认前不能作为已定实现要求；其他新评审意见也不因本次迁移自动生效。跨模块调整由工作群讨论决定，再同步总设计、流程图和受影响模块文档。
 
-本文描述完整产品的目标结构，不扩大当前后端仓库的实现职责。本仓边界与现行承重决定仍按上列产品范围、代码、机器合同和 ADR 执行；实现、验证与验收情况统一查阅当前状态，建设顺序查阅发布路线。相关产品细节参考[用户旅程](frontend/03-users-roles-and-journeys.md)、[能力登记](governance/capability-register.md)和[建站 PRD](site-builder/01-prd.md)。GoodJob 仅作为 CRM 定位对照，来源为用户提供的[会话快照](https://chatgpt.com/s/cx_6aa4e9fd765081918c57258ae860c2c2)。
+本文描述完整产品的目标结构，不扩大当前后端仓库的实现职责。本仓边界与现行承重决定仍按上列产品范围、代码、机器合同和 ADR 执行；实现、验证与验收情况统一查阅当前状态，建设顺序查阅发布路线。相关产品细节参考[用户旅程](frontend/03-users-roles-and-journeys.md)、[能力登记](governance/capability-register.md)和[建站 PRD](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/01-prd.md)。GoodJob 仅作为 CRM 定位对照，来源为用户提供的[会话快照](https://chatgpt.com/s/cx_6aa4e9fd765081918c57258ae860c2c2)。
 
 ## 变更历史
 
@@ -615,7 +615,7 @@ GoodJob 的对照价值在于说明 CRM 侧重销售接手后的买家关系、�
 
 ### 7.2 与旧版总纲的差异及待对齐问题
 
-登记日期：2026-10-25。对照来源为[《顶层产品与系统架构设计 v1.0》](platform/全球客户开发与增长执行平台_顶层产品与系统架构设计_v1.0.docx)。该 Word 是 2026-07-10 入库、封面标注“待批准”的历史上游材料；以下分别登记两项明确冲突与三项待对齐内容，不将它们视为同一种问题。
+登记日期：2026-10-25。对照来源为[《顶层产品与系统架构设计 v1.0》](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/platform/%E5%85%A8%E7%90%83%E5%AE%A2%E6%88%B7%E5%BC%80%E5%8F%91%E4%B8%8E%E5%A2%9E%E9%95%BF%E6%89%A7%E8%A1%8C%E5%B9%B3%E5%8F%B0_%E9%A1%B6%E5%B1%82%E4%BA%A7%E5%93%81%E4%B8%8E%E7%B3%BB%E7%BB%9F%E6%9E%B6%E6%9E%84%E8%AE%BE%E8%AE%A1_v1.0.docx)。该 Word 是 2026-07-10 入库、封面标注“待批准”的历史上游材料；以下分别登记两项明确冲突与三项待对齐内容，不将它们视为同一种问题。
 
 | 项目 | 性质 | 旧 Word 总纲 | 本文九模块总纲 | 需要确认或对齐的问题 |
 | --- | --- | --- | --- | --- |

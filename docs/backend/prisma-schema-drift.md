@@ -15,7 +15,7 @@
 
 不使用 `--from-migrations` 的影子重放：Prisma 的重放会重置影子库且**不创建** `_prisma_migrations`，而 `20261010090000_app_user_table_privileges` 会对该表做 REVOKE/GRANT 与全库权限对账，重放必失败（P3006/P1014，2026-11-09 实测）。`migrate deploy` 维护 `_prisma_migrations`，与真实部署路径一致。
 
-CI 位置：`build-test` job 的 `Prisma drift gate（datamodel ⇄ migrations，基线允许清单）` 步骤（`run_db_tests` 为真时运行，即改动涉及 `packages/db/*`、`apps/api/*`、`packages/contracts/*`、`scripts/*`、锁文件或 CI 自身）。
+CI 的 `Database checks` 任务在改动数据库路径时运行 `Prisma drift gate`。
 
 ## 2. 基线是 ratchet（只许收紧）
 

@@ -368,18 +368,6 @@ through the SDK connection. Temporal CLI commands are used only for the
 negative write and cross-namespace probes because the CLI performs an extra
 `GetSystemInfo` preflight that is outside the reader allowlist.
 
-The disposable harness additionally proves writer success, authorized
-`PollWorkflowTaskQueue` and `RespondWorkflowTaskFailed` calls, Worker
-cross-namespace denial, admin-only namespace creation, distinct
-Worker/Schedule-writer/admin identities and wrong-audience denial. These checks establish
-infrastructure authorization only; they do not implement the GrowthOS client,
-validate the four production Schedule payloads, or prove the later 4D send fence.
-It also connects to `internal-frontend:7236` from the ordinary non-root probe
-container with the correct public internode CA but no client certificate; the
-connection must fail with a certificate-required TLS alert. Possession of that
-public CA is not an internal client credential, and no internode private key or
-leaf certificate enters the client fixture directory.
-
 ## RuntimeProcessLease limitation
 
 The current `RuntimeProcessLease` does not contain a Temporal namespace field.
@@ -389,46 +377,3 @@ be added to the durable identity/admission contract, or the platform Worker must
 use a separately unambiguous queue/lease contract. This infrastructure slice
 does not alter the lease schema, API, Worker or readiness logic and therefore
 cannot claim that integration is complete.
-
-## Disposable proof and cleanup
-
-The test harness holds a non-blocking host `flock` from before its first Docker
-inventory through the final cleanup. The default lock lives in the repository's
-common Git directory so invocations from different worktrees still serialize.
-A concurrent invocation exits with status `73` and the stable `lifecycle is
-busy` diagnostic before calling Docker. Stale task resources cause status `74`
-and require manual review; a new run never recreates them implicitly.
-
-The harness also proves the host path the Backend uses. The disposable server
-publishes nothing and carries the extra alias `temporal-platform`, so the
-product `ingress/haproxy.cfg` runs unchanged in a disposable relay. That relay
-publishes an ephemeral `127.0.0.1` port on its own masquerade-free bridge. The
-runner asserts that the server has no host port binding and checks the bridge
-flags. A `network_mode: host` probe then connects through the published port.
-It verifies that TLS terminates at Temporal (correct name accepted, wrong name
-rejected), makes an authorized Schedule-writer `DescribeSchedule`, and confirms
-an unauthenticated call is denied. On native Linux this reproduces the exact
-failure the old direct `ports:` entry had. No harness probe creates a
-namespace; `default` exists only because shared provisioning created it.
-
-The test harness uses production `temporal.yaml` with test-only certificates,
-JWKS and tokens under a temporary directory. The public JWKS document and the
-JWKS server's TLS key use separate mounts, so the file server cannot expose its
-private key. It uses `docker compose -p global`
-as required, but every service, container, volume and network has the
-`codex-task4c-platform-temporal` prefix. Cleanup targets only those exact names;
-it never invokes `down`, changes the host Docker daemon, or touches a `global-*`
-retained container. The non-root Worker probe receives read-only copies of the
-three Temporal SDK packages from the repository's exact frozen 1.20.3 install;
-the harness does not install or download dependencies. Every disposable
-container, volume and network carries an exact run-id and scope label. Cleanup
-enumerates only that run-id, verifies project/service labels before removal and
-refuses any mismatched resource.
-
-```bash
-infra/temporal-platform/test-support/verify-disposable.sh
-```
-
-Passing the disposable proof is not deployment authorization. Retained
-provisioning, credential installation, namespace migration, Schedule cutover and
-service restart remain separate external actions owned by the parent task.

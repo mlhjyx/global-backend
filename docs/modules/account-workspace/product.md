@@ -5,7 +5,7 @@
 > 生命周期依据：产品负责人已批准《卖家知识库与 SaaS 租户模型实施方案》，本文承接其 D1/D2/D10/D12。
 > 上层总设计：[产品总设计](../../product.md)
 > 模块技术方案：[technical.md](technical.md)
-> 项目进度与验收记录：[当前状态](../../status/current.md)、[实现状态矩阵](../../status/implementation-matrix.md)
+> 项目进度与验收记录：[当前状态](../../status/current.md)、[实现状态矩阵](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/status/implementation-matrix.md)
 
 > 下文保留模块的历史引导设计。注册、邀请和工作台的现行入口以 [SaaS 状态](https://github.com/mlhjyx/gain-saas/blob/main/docs/status/current.md)为准。
 
@@ -16,11 +16,11 @@
 | 模块名称 | 账户与工作空间（01） |
 | 模块一句话职责 | 让注册用户拥有一个独立、可协作、可审计的工作空间，作为所有业务数据的隔离边界 |
 | 产品负责人 | 产品负责人（本工作区） |
-| 技术负责人 | 主控按任务组织研发（见[运行模型 §11](../../ai-development/operating-model.md#11-角色与调度权)） |
+| 技术负责人 | 主控按任务组织研发（见[运行模型 §11](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/ai-development/operating-model.md#11-%E8%A7%92%E8%89%B2%E4%B8%8E%E8%B0%83%E5%BA%A6%E6%9D%83)） |
 | 最近实质更新日期 | 2026-11-02 |
 | 上层总设计 | [product.md](../../product.md) 第二章模块 01 |
 | 模块技术方案 | [technical.md](technical.md) |
-| 项目进度与验收记录 | [status/current.md](../../status/current.md)、[implementation-matrix.md](../../status/implementation-matrix.md) |
+| 项目进度与验收记录 | [status/current.md](../../status/current.md)、[implementation-matrix.md](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/status/implementation-matrix.md) |
 | 其他依据 | 已批准方案 D1/D2/D10/D12；gain-saas PRD A1–A8、SD1/SD2/SD10 |
 
 ## 1. 变更历史

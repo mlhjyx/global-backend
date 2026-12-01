@@ -1,6 +1,5 @@
 # Minimal approval surface for repository governance and high-risk runtime changes.
 /docs/CODEX-NAVIGATION-GUIDE.md @mlhjyx
-/docs/roadmap/release-plan.md @mlhjyx
 /docs/product-scope.md @mlhjyx
 /docs/architecture/ @mlhjyx
 /docs/adr/ @mlhjyx
@@ -75,11 +74,8 @@
 /scripts/verify-platform-authority-*.mjs @mlhjyx
 /scripts/ghcr-runtime-publication*.mjs @mlhjyx
 /scripts/docker-image-config-path*.mjs @mlhjyx
-/scripts/runtime-deployment-contract.spec.mjs @mlhjyx
-/scripts/temporal-platform-infrastructure-contract.spec.mjs @mlhjyx
 /scripts/temporal-native-publication*.mjs @mlhjyx
 /scripts/release-qualification*.mjs @mlhjyx
 /scripts/supply-chain-audit*.mjs @mlhjyx
 /scripts/supply-chain-source-policy*.mjs @mlhjyx
-/scripts/supply-chain-gates.spec.mjs @mlhjyx
 /scripts/worktree-inventory.mjs @mlhjyx

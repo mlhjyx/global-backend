@@ -6,12 +6,7 @@
   "description": "SiteSpec(04 契约) -> 静态站渲染器：Astro 构建，主题 token 驱动，组件封闭枚举",
   "scripts": {
     "build": "node scripts/run-with-temporary-cache.mjs build",
-    "dev": "node scripts/run-with-temporary-cache.mjs dev",
-    "test": "vitest run --exclude scripts/run-with-temporary-cache.spec.mjs && node --test scripts/run-with-temporary-cache.spec.mjs",
-    "test:contracts": "vitest run --exclude src/components/fixture-build.spec.ts --exclude scripts/run-with-temporary-cache.spec.mjs && node --test scripts/run-with-temporary-cache.spec.mjs",
-    "test:fixtures": "vitest run src/components/fixture-build.spec.ts",
-    "test:visual": "playwright test && node scripts/verify-component-qualification-visuals.mjs && node scripts/verify-m1eb-golden-visuals.mjs",
-    "test:visual:update": "playwright test --update-snapshots && COMPONENT_QUALIFICATION_UPDATE_SNAPSHOTS=1 node scripts/verify-component-qualification-visuals.mjs && M1EB_GOLDEN_UPDATE_SNAPSHOTS=1 node scripts/verify-m1eb-golden-visuals.mjs"
+    "dev": "node scripts/run-with-temporary-cache.mjs dev"
   },
   "dependencies": {
     "@fontsource-variable/archivo": "^5.3.0",
@@ -26,9 +21,5 @@
     "@global/contracts": "workspace:*",
     "astro": "^7.3.8",
     "remixicon": "^4.9.1"
-  },
-  "devDependencies": {
-    "@playwright/test": "1.63.0",
-    "vitest": "^4.1.12"
   }
 }

@@ -92,8 +92,8 @@ node --import tsx apps/api/scripts/measurement-alerts.mts --rules docs/metrics/a
 
 | 规则 | 指标 | 类型 | 阈值 | 依据 |
 | --- | --- | --- | --- | --- |
-| AL-001 CRITICAL | T1-008 `source_accept_rate`（`provider_key=public_web`） | 阈值 | 7 日均值 < 50%（分母 ≥ 100） | 基线 91.8%，跌破一半即视为源质量/幂等键回归（[源记分卡证据](../evidence/2026-11-09-source-scorecard.md)） |
-| AL-002 WARNING | T2-001 `email_coverage_rate`（全员行） | 阈值 | 7 日均值 < 10%（分母 ≥ 50） | 覆盖率崩塌级下限；基线见[漏斗基线证据](../evidence/2026-11-09-funnel-baseline.md) |
+| AL-001 CRITICAL | T1-008 `source_accept_rate`（`provider_key=public_web`） | 阈值 | 7 日均值 < 50%（分母 ≥ 100） | 基线 91.8%，跌破一半即视为源质量/幂等键回归（[源记分卡证据](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/evidence/2026-11-09-source-scorecard.md)） |
+| AL-002 WARNING | T2-001 `email_coverage_rate`（全员行） | 阈值 | 7 日均值 < 10%（分母 ≥ 50） | 覆盖率崩塌级下限；基线见[漏斗基线证据](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/evidence/2026-11-09-funnel-baseline.md) |
 | AL-003 WARNING | T0-001 `vric_1000_strict` | 新鲜度 | 观测 `window_end` 超 36h | 日运行错过一次即超过 36h（正常次日凌晨运行后 age ≈ 1h） |
 | AL-004 CRITICAL | T2-001 `email_coverage_rate` | 新鲜度 | 周桶结束超 192h（8 天） | 周聚合刷新停摆两周即报警 |
 

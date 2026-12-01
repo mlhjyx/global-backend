@@ -69,7 +69,7 @@ came from that commit. The three long-running systemd units require
 
 CodeGraph adoption and evaluation results are versioned evidence, not stable
 skill instructions. See the repository's
-[code-intelligence guide](../../../docs/ai-development/code-intelligence.md)
+[code-intelligence guide](../../../docs/CODEX-NAVIGATION-GUIDE.md)
 and current machine status; do not infer new activation or promotion from an
 old score. ContractGraph, current source, tests, and authorized runtime evidence
 remain the default path.

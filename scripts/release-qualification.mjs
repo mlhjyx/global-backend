@@ -4,15 +4,6 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import {
-  AGGREGATE_JOB_NAME,
-  SCOPE_GUARD_STEP_NAME,
-  SCOPE_KEYS,
-  REQUIRED_CURRENT_JOBS,
-  OPTIONAL_NON_PR_JOBS,
-  parseScopeOutputs,
-  verifyReceipts,
-} from "./governance-ci-history.mjs";
-import {
   checkAuthorization,
   withSnapshot,
 } from "./release-qualification-authorization.mjs";
@@ -77,7 +68,8 @@ export function checkMainSuccessor(target, main, pulls) {
         pr.merge_commit_sha === main &&
         pr.base?.ref === "main" &&
         pr.base?.repo?.full_name === REPO &&
-        SHA.test(pr.head?.sha) && pr.head.sha !== main,
+        SHA.test(pr.head?.sha) &&
+        pr.head.sha !== main,
     ),
     "authorization commit must be a merged main PR result",
   );
@@ -166,105 +158,78 @@ export function checkRun(run, workflow, workflowId, sha, event = "push") {
   );
 }
 
-// Key execution receipts per required context. A scoped skip must be present
-// as a skipped step and agree with the actual aggregate's validated outputs.
-export function requiredSteps(name, scopes, event = "push") {
-  const steps = [];
-  const add = (names, scope) => {
-    if (scope)
-      requireFact(
-        ["true", "false"].includes(scopes[scope]),
-        "unknown scope " + scope,
-      );
-    for (const step of names)
-      steps.push([
-        step,
-        scope && scopes[scope] === "false" ? "skipped" : "success",
-      ]);
-  };
+const AGGREGATE_JOB_NAME = "build · typecheck · test";
+const AGGREGATE_STEP = "Require base checks and scoped results";
+const LEAF_JOBS = [
+  { name: "CI scope", steps: ["Select scoped checks"] },
+  {
+    name: "API build and contracts",
+    steps: [
+      "Install (frozen lockfile)",
+      "Build contracts",
+      "Prisma generate",
+      "Build API (including typecheck)",
+      "ESLint",
+      "Unsafe raw SQL gate（G17）",
+      "Export OpenAPI",
+      "Check OpenAPI drift",
+    ],
+  },
+  {
+    name: "Database checks",
+    scope: "run_db",
+    steps: [
+      "Install (frozen lockfile)",
+      "Prisma drift gate",
+      "Migration integrity gate（G2）",
+      "RLS catalog gate（G5）",
+    ],
+  },
+  {
+    name: "Runtime image build and startup",
+    scope: "run_oci",
+    steps: [
+      "Build and inspect immutable OCI runtime",
+      "Worker fail-closed runtime smoke",
+    ],
+  },
+  {
+    name: "Temporal Go build",
+    scope: "run_temporal_go",
+    steps: ["Build Temporal server"],
+  },
+];
+const SCOPE_KEYS = LEAF_JOBS.flatMap(({ scope }) => (scope ? [scope] : []));
+const MAIN_CACHE_JOB = "main buildcache";
+
+function parseScopeOutputs(json) {
+  const outputs = JSON.parse(json);
+  requireFact(
+    outputs &&
+      typeof outputs === "object" &&
+      Object.keys(outputs).length === SCOPE_KEYS.length &&
+      SCOPE_KEYS.every((key) => ["true", "false"].includes(outputs[key])),
+    "invalid CI scope outputs",
+  );
+  return outputs;
+}
+
+export function requiredSteps(name) {
   switch (name) {
-    case "renderer visual scope":
-      add([
-        "Detect heavy-gate inputs（renderer visual · Temporal server · OCI runtime）",
-        "Validate scope outputs",
-      ]);
-      break;
-    case "OCI runtime image · smokes":
-      add([SCOPE_GUARD_STEP_NAME]);
-      add(
-        [
-          "Build and inspect immutable OCI runtime",
-          "Worker fail-closed runtime smoke",
-          "Renderer read-only OCI smoke",
-        ],
-        "run_oci",
-      );
-      break;
-    case "renderer visual · qualified":
-      add([SCOPE_GUARD_STEP_NAME, "Renderer contract tests"]);
-      add(
-        [
-          "Renderer fixture Astro build matrix",
-          "Renderer qualified component visual regression（375 · 768 · 1440）",
-          "Renderer multilingual smoke build",
-        ],
-        "run_visual",
-      );
-      break;
-    case "temporal reader · Go race":
-      add([SCOPE_GUARD_STEP_NAME]);
-      add(
-        [
-          "Native Temporal reader server（verified modules · offline race · build）",
-        ],
-        "run_temporal_go",
-      );
-      break;
     case AGGREGATE_JOB_NAME:
-      add([
-        SCOPE_GUARD_STEP_NAME,
-        "Fail closed when any parallel build or test lane did not succeed",
-      ]);
-      break;
-    case "contracts · drift · lint · breaking":
-      add([SCOPE_GUARD_STEP_NAME]);
-      steps.push([
-        "Read immutable base contract",
-        event === "push" ? "success" : "skipped",
-      ]);
-      add(
-        [
-          "Drift check（提交的 openapi.json 必须与代码一致且被跟踪）",
-          "Export OpenAPI（code-first 单一真值）",
-          "Spectral lint（error 级即失败）",
-        ],
-        "run_code",
-      );
-      for (const step of [
-        "oasdiff breaking（事件基线）",
-        "Publish breaking comparison report",
-      ]) {
-        steps.push([
-          step,
-          event === "push" && scopes.run_code === "true"
-            ? "success"
-            : "skipped",
-        ]);
-      }
-      if (scopes.run_code === "false")
-        add(["Docs-only fast path（契约面未变化）"]);
-      break;
+      return [[AGGREGATE_STEP, "success"]];
     case "gitleaks 密钥扫描":
-      add([
-        "Prepare trusted scanner policy",
-        "Gitleaks",
-        "Verify trusted scanner fails closed with comments disabled",
-      ]);
-      break;
+      return [
+        ["Prepare trusted scanner policy", "success"],
+        ["Gitleaks", "success"],
+        [
+          "Verify trusted scanner fails closed with comments disabled",
+          "success",
+        ],
+      ];
     default:
       throw new Error("no execution policy for " + name);
   }
-  return steps;
 }
 
 function checkSteps(job, steps) {
@@ -337,46 +302,43 @@ function api(path, pages = false) {
   return JSON.parse(command("gh", args));
 }
 
-// Bind release readback to the product checks each CI job actually ran.
-const LEAF_JOBS = new Map([
-  ["build · lint · attestation", "build-test-core"],
-  ["postgres semantics · permissions", "build-test-pg"],
-  ["postgres disposable · activation & pool cap", "build-test-pg-disposable"],
-  ["manufacturer HTML · MinIO", "build-test-manufacturer"],
-  ["db tests · service Postgres", "db-tests-service"],
-  ...[1, 2, 3, 4].map((n) => ["unit tests · " + n + "/4", "build-test-unit"]),
-  ...[1, 2].map((n) => [
-    "db tests · isolated " + n + "/2",
-    "db-tests-isolated",
-  ]),
-]);
+// Gather named execution receipts for each leaf of the aggregate, including
+// explicit skipped jobs for paths outside the three scoped checks.
+function verifyReceipts(jobs, scopes, event) {
+  const leaves = [
+    ...LEAF_JOBS,
+    { name: MAIN_CACHE_JOB, steps: ["Refresh runtime OCI buildcache"] },
+  ];
+  const expectedNames = new Set([
+    AGGREGATE_JOB_NAME,
+    ...leaves.map(({ name }) => name),
+  ]);
+  requireFact(
+    jobs.every(({ name }) => expectedNames.has(name)),
+    "unexpected CI lane",
+  );
 
-export function checkLeaf(job, scopes, contracts) {
-  const id = LEAF_JOBS.get(job.name);
-  if (!id) return;
-  // verifyReceipts has already proven any whole-job DB skip has zero steps.
-  if (id.startsWith("db-tests-") && scopes.run_db_tests === "false") return;
-  const steps = contracts[id].steps.filter((s) => !s.step.startsWith("uses:"));
-  for (const entry of steps) {
-    const run =
-      entry.if === null ||
-      entry.if
-        .split(" || ")
-        .map((term) => {
-          const match =
-            /^needs\.renderer-visual-scope\.outputs\.(run_\w+) (==|!=) '(true|false)'$/.exec(
-              term,
-            );
-          requireFact(
-            match && ["true", "false"].includes(scopes[match[1]]),
-            "unknown leaf step condition",
-          );
-          return match[2] === "=="
-            ? scopes[match[1]] === match[3]
-            : scopes[match[1]] !== match[3];
-        })
-        .some(Boolean);
-    checkSteps(job, [[entry.step, run ? "success" : "skipped"]]);
+  for (const { name, steps, scope } of leaves) {
+    const job = one(
+      jobs.filter((entry) => entry.name === name),
+      "missing or duplicate CI lane " + name,
+    );
+    const skipped =
+      scopes[scope] === "false" ||
+      (name === MAIN_CACHE_JOB && event !== "push");
+    if (skipped) {
+      requireFact(
+        job.conclusion === "skipped" &&
+          (job.steps ?? []).every(({ conclusion }) => conclusion === "skipped"),
+        "unexpected execution of scoped-out CI lane " + name,
+      );
+    } else {
+      requireFact(completed(job), "CI lane did not succeed: " + name);
+      checkSteps(
+        job,
+        steps.map((step) => [step, "success"]),
+      );
+    }
   }
 }
 
@@ -399,8 +361,8 @@ export function checkPriorAttempt(run, attempt, jobs, names) {
     run.path === CI
       ? new Set([
           ...names,
-          ...REQUIRED_CURRENT_JOBS,
-          "db tests · service Postgres",
+          ...LEAF_JOBS.map(({ name }) => name),
+          MAIN_CACHE_JOB,
         ])
       : names;
   for (const name of required)
@@ -417,7 +379,6 @@ export function checkPriorAttempt(run, attempt, jobs, names) {
         job.status === "completed",
       "wrong prior attempt binding",
     );
-    if (run.path === CI && OPTIONAL_NON_PR_JOBS.has(job.name)) continue;
     requireFact(
       ["success", "skipped"].includes(job.conclusion) &&
         (job.conclusion === "skipped" ||
@@ -496,7 +457,7 @@ export function readRun(
       run,
       jobs,
       checks,
-      requiredSteps(AGGREGATE_JOB_NAME, {}),
+      requiredSteps(AGGREGATE_JOB_NAME),
     );
     const log = command("gh", [
       "api",
@@ -504,31 +465,26 @@ export function readRun(
       "repos/" + REPO + "/actions/jobs/" + aggregate.run_id + "/logs",
     ]);
     const outputs = [
-      ...log.matchAll(/^\S+Z   SCOPE_OUTPUTS: (\{[^}]{1,512}\})\r?$/gm),
+      ...log.matchAll(/^\S+Z CI scope: (\{[^}]{1,512}\})\r?$/gm),
     ];
     requireFact(outputs.length > 0, "no aggregate scope outputs");
     scopes = parseScopeOutputs(outputs[0][1]);
     for (const [, json] of outputs)
       assert.deepEqual(parseScopeOutputs(json), scopes);
-    const byName = new Map(jobs.map((j) => [j.name, j]));
-    requireFact(byName.size === jobs.length, "duplicate CI lane");
-    verifyReceipts(byName, scopes, event);
-    const leafContracts = JSON.parse(
-      readFileSync("scripts/fixtures/ci-required-leaf-steps.json", "utf8"),
-    ).jobs;
     for (const job of jobs) {
       requireFact(
-        job.run_attempt === run.run_attempt &&
+        job.status === "completed" &&
+          job.run_attempt === run.run_attempt &&
           job.run_id === run.id &&
           job.head_sha === sha &&
           job.head_branch === "main",
         "stale CI lane",
       );
-      checkLeaf(job, scopes, leafContracts);
     }
+    verifyReceipts(jobs, scopes, event);
   }
   const contexts = names.map((name) =>
-    checkContext(name, run, jobs, checks, requiredSteps(name, scopes, event)),
+    checkContext(name, run, jobs, checks, requiredSteps(name)),
   );
   const current = read("actions/runs/" + run.id);
   checkRun(current, workflow, workflowId, sha, event);

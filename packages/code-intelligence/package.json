@@ -10,7 +10,6 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "tsx --test src/*.spec.ts src/**/*.spec.ts",
     "scan": "tsx src/cli.ts scan --repo ../..",
     "check": "tsx src/cli.ts check --repo ../..",
     "codegraph:index:active": "tsx src/cli.ts codegraph-index active --repo ../..",

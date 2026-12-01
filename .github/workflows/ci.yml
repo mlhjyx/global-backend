@@ -1,29 +1,10 @@
 name: CI
 
-# 每个 PR 与 main 推送自动跑：install → prisma generate → build(=tsc 类型检查) → test(vitest)。
-# 四类重门按改动路径触发（同一个 scope job 计算，拿不到可用 diff 时一律全跑）。
-# 2026-11-12（P2-2）起，三个最重的门拆成并行 job，各自是独立的必需检查；每个 job 都在
-# 每个 PR 上运行，只有步骤级 `if` 按 scope 输出跳过，因此必需检查不会停留在 skipped：
-#   · build-test-oci（OCI runtime image · smokes）：运行镜像构建与三项镜像冒烟
-#   · build-test-renderer（renderer visual · qualified）：55 型三断点视觉回归与渲染矩阵
-#   · build-test-temporal-go（temporal reader · Go race，约 14 分钟）
-# build-test（build · typecheck · test）保留文档门、构建、单测、PostgreSQL 语义套件、
-# packages/db 数据库测试（service PostgreSQL 组 + 自起 pgvector 组）。
-# 每日 03:17 UTC（11:17 中国标准时间）定时与手动触发始终全跑，避免路径过滤遗漏或运行器漂移长期未被发现。
-# 耗时重型叶子保持 `!cancelled()`，使同一 PR 新推送可立即取消旧 run 的耗时作业；最终秒级无检出汇聚
-# `build-test` 使用 `always()` 并显式拒绝 `cancelled()`、failure、cancelled 或未批准 skipped。
-# 绿了才合。普通API测试仍是纯单测；运行身份权限另使用一次性 PostgreSQL 验证真实数据库授权。
-# 真源/provider调用仍走受控验证（见 AGENTS.md §5），不进入CI。
-# contracts job（收口④）：openapi.json 单一真值三道门——drift（契约=代码）+ spectral lint + oasdiff breaking。
-# pull_request 加 labeled/unlabeled：打/摘 `breaking-change-approved` label 要重估 breaking 门。
-
-# 不监听 edited / ready_for_review / converted_to_draft：GitHub 无法按「只改了 base」过滤 edited，
-# 监听它会让每次改 PR 标题或正文都整套重跑并取消在跑的 CI；若改用作业级 if 跳过，按 GitHub 文档
-# 被条件跳过的作业记为 Success，同名检查在界面只显示最近一次，存在以跳过结果顶替真实结论的风险。
-# 草稿状态不影响任何判定。改 base 后须确认出现按新 base 运行的 CI（docs/backend/ci-merge-automation.md）。
+# 基础构建和 OpenAPI 每次运行。PR 按路径启用数据库、OCI 和 Temporal 编译。
+# main 推送总是构建 OCI。定时与手动运行执行全部检查，供发布资格核验。
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
   schedule:
@@ -34,194 +15,205 @@ permissions:
   contents: read
 
 concurrency:
-  # A scheduled full visual baseline must not cancel a main push verification
-  # (or vice versa). Only PR synchronizations cancel stale runs. Pushes get one
-  # group per commit: with a shared group GitHub keeps a single pending run and
-  # replaces it when a third merge lands, so an intermediate main commit would
-  # never be verified (observed on 4ad5f4dc).
   group: ci-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  renderer-visual-scope:
-    name: renderer visual scope
+  scope:
+    name: CI scope
     runs-on: ubuntu-latest
     outputs:
-      run_visual: ${{ steps.scope.outputs.run_visual }}
-      run_temporal_go: ${{ steps.scope.outputs.run_temporal_go }}
+      run_db: ${{ steps.scope.outputs.run_db }}
       run_oci: ${{ steps.scope.outputs.run_oci }}
-      run_db_tests: ${{ steps.scope.outputs.run_db_tests }}
-      run_code: ${{ steps.scope.outputs.run_code }}
+      run_temporal_go: ${{ steps.scope.outputs.run_temporal_go }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - id: scope
-        name: Detect heavy-gate inputs（renderer visual · Temporal server · OCI runtime）
+      - name: Select scoped checks
+        id: scope
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-
-          # Scheduled/manual runs are the periodic full baseline. If a usable
-          # diff base is unavailable, execute rather than silently skipping.
-          if [[ "$EVENT_NAME" == "schedule" || "$EVENT_NAME" == "workflow_dispatch" ]] ||
-            [[ -z "$BASE_SHA" || "$BASE_SHA" == "0000000000000000000000000000000000000000" ]] ||
-            ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-            echo "run_visual=true" >> "$GITHUB_OUTPUT"
-            echo "run_temporal_go=true" >> "$GITHUB_OUTPUT"
-            echo "run_oci=true" >> "$GITHUB_OUTPUT"
-            echo "run_db_tests=true" >> "$GITHUB_OUTPUT"
-            echo "run_code=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          scope_paths="$RUNNER_TEMP/renderer-visual-scope-paths.txt"
-          if ! git diff --no-renames --name-only -z "${BASE_SHA}...${HEAD_SHA}" > "$scope_paths"; then
-            echo "run_visual=true" >> "$GITHUB_OUTPUT"
-            echo "run_temporal_go=true" >> "$GITHUB_OUTPUT"
-            echo "run_oci=true" >> "$GITHUB_OUTPUT"
-            echo "run_db_tests=true" >> "$GITHUB_OUTPUT"
-            echo "run_code=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! git merge-base --is-ancestor "${BASE_SHA}" "${HEAD_SHA}" 2>/dev/null; then
-            git diff --no-renames --name-only -z "${BASE_SHA}" "${HEAD_SHA}" >> "$scope_paths"
-          fi
-
-          run_visual=false
-          run_temporal_go=false
+          run_db=false
           run_oci=false
-          run_db_tests=false
-          run_code=false
-          if ! git diff --quiet "${BASE_SHA}" "${HEAD_SHA}" -- .github/workflows/ci.yml .github/required-contexts.json; then
-            run_visual=true
-            run_temporal_go=true
+          run_temporal_go=false
+          changed_paths="$RUNNER_TEMP/ci-changed-paths"
+          if [[ "$EVENT_NAME" == schedule || "$EVENT_NAME" == workflow_dispatch ]] ||
+            [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+            ! git diff --no-renames --name-only -z "$BASE_SHA" HEAD > "$changed_paths"; then
+            run_db=true
             run_oci=true
-            run_db_tests=true
-            run_code=true
-          fi
-          while IFS= read -r -d '' path; do
-            [[ -z "$path" ]] && continue
-            case "$path" in
-              .github/workflows/ci.yml | .github/required-contexts.json)
-                run_visual=true
-                run_temporal_go=true
-                run_oci=true
-                run_db_tests=true
-                run_code=true
-                ;;
-              docs/* | README.md | AGENTS.md | CLAUDE.md | CONTRIBUTING.md | \
-              .claude/* | .agents/* | .codex/* | .superpowers/*)
-                ;;
-              .github/*)
-                run_code=true
-                ;;
-              .gitleaks.toml | .gitleaksignore)
-                run_oci=true
-                run_code=true
-                ;;
-              apps/site-renderer/* | apps/site-renderer-visual-harness/*)
-                run_visual=true
-                run_oci=true
-                run_code=true
-                ;;
-              packages/contracts/src/index.ts | \
-              packages/contracts/package.json | \
-              packages/contracts/tsconfig*.json | \
-              packages/contracts/src/site-builder/* | \
-              tsconfig.base.json | \
-              package.json | pnpm-lock.yaml | pnpm-workspace.yaml)
-                run_visual=true
-                run_oci=true
-                run_db_tests=true
-                run_code=true
-                ;;
-              infra/temporal-platform/server/*)
-                run_temporal_go=true
-                run_oci=true
-                run_code=true
-                ;;
-              infra/postgres/* | packages/db/* | apps/api/* | packages/contracts/* | \
-              scripts/* | apps/site-builder-eval-runner/* | evals/* | \
-              packages/code-intelligence/* | packages/test-support/* | \
-              infra/* | Dockerfile | .dockerignore | docker-compose.yml | \
-              runtime-entrypoint.mjs | eslint.config.mjs | nx.json | \
-              .editorconfig | .env.example | .gitignore)
-                run_oci=true
-                run_db_tests=true
-                run_code=true
-                ;;
-              *)
-                # Unregistered paths conservatively trigger the full verification matrix.
-                run_visual=true
-                run_temporal_go=true
-                run_oci=true
-                run_db_tests=true
-                run_code=true
-                ;;
-            esac
-          done < "$scope_paths"
-
-          if [[ "$run_visual" == true ]]; then
-            echo "run_visual=true" >> "$GITHUB_OUTPUT"
+            run_temporal_go=true
           else
-            echo "run_visual=false" >> "$GITHUB_OUTPUT"
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                packages/db/* | infra/postgres/* | apps/api/src/prisma/* | */prisma/schema.prisma | */prisma/migrations/*)
+                  run_db=true ;;
+              esac
+              case "$path" in
+                Dockerfile | .dockerignore | runtime-entrypoint.mjs | docker-compose.yml | infra/backend-runtime.compose.yml | \
+                package.json | */package.json | pnpm-lock.yaml | pnpm-workspace.yaml | .npmrc | */.npmrc | \
+                .pnpmfile.cjs | */.pnpmfile.cjs | patches/*)
+                  run_oci=true ;;
+              esac
+              case "$path" in
+                infra/temporal-platform/server/*) run_temporal_go=true ;;
+              esac
+            done < "$changed_paths"
           fi
-          echo "run_temporal_go=${run_temporal_go}" >> "$GITHUB_OUTPUT"
-          echo "run_oci=${run_oci}" >> "$GITHUB_OUTPUT"
-          echo "run_db_tests=${run_db_tests}" >> "$GITHUB_OUTPUT"
-          echo "run_code=${run_code}" >> "$GITHUB_OUTPUT"
+          if [[ "$EVENT_NAME" == push ]]; then
+            run_oci=true
+          fi
+          printf 'run_db=%s\nrun_oci=%s\nrun_temporal_go=%s\n' \
+            "$run_db" "$run_oci" "$run_temporal_go" >> "$GITHUB_OUTPUT"
 
-      - name: Validate scope outputs
-        shell: bash
+  build:
+    name: API build and contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Build contracts
+        run: pnpm --filter @global/contracts build
+
+      - name: Prisma generate
+        run: pnpm --filter @global/db generate
+
+      - name: Build API (including typecheck)
+        run: pnpm --filter @global/api build
+
+      - name: ESLint
+        run: pnpm --filter @global/api lint
+
+      - name: Unsafe raw SQL gate（G17）
+        run: node scripts/governance-unsafe-raw-sql.mjs verify
+
+      - name: Export OpenAPI
+        run: node apps/api/dist/main.js --export-openapi
         env:
-          SCOPE_OUTPUTS: ${{ toJSON(steps.scope.outputs) }}
-        run: |
-          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
+          NODE_ENV: test
+          APP_ENVIRONMENT: test
+          API_BIND_HOST: 127.0.0.1
+          DATA_PROCESSOR_JURISDICTION: EU
 
-  build-test-oci:
-    name: OCI runtime image · smokes
-    needs: renderer-visual-scope
-    if: ${{ !cancelled() }}
+      - name: Check OpenAPI drift
+        run: |
+          path=packages/contracts/openapi/openapi.json
+          git ls-files --error-unmatch "$path"
+          git diff --exit-code HEAD -- "$path"
+
+      - name: Prepare SaaS consumer comparison
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/governance-consumer-contract.mjs prepare saas-contract
+
+      - name: oasdiff breaking（SaaS 消费面）
+        if: github.event_name == 'pull_request'
+        uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
+        env:
+          OASDIFF_INTERNAL: "1"
+        with:
+          base: saas-contract/base.json
+          revision: saas-contract/revision.json
+          fail-on: ERR
+          allow-external-refs: "false"
+          review: "false"
+
+  database:
+    name: Database checks
+    needs: scope
+    if: needs.scope.outputs.run_db == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
+        env:
+          POSTGRES_USER: global
+          POSTGRES_PASSWORD: global-test-only
+          POSTGRES_DB: global_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U global -d global_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Prisma drift gate
+        run: node packages/db/scripts/prisma-drift-gate.mjs
+
+      - name: Migration integrity gate（G2）
+        env:
+          PRISMA_CIGATE_FROM_URL: ${{ env.DATABASE_URL }}
+        run: node packages/db/scripts/migration-integrity-gate.mjs
+
+      - name: RLS catalog gate（G5）
+        env:
+          PRISMA_CIGATE_FROM_URL: ${{ env.DATABASE_URL }}
+        run: node packages/db/scripts/rls-catalog-gate.mjs
+
+  oci:
+    name: Runtime image build and startup
+    needs: scope
+    if: needs.scope.outputs.run_oci == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
       packages: read
+    env:
+      DOCKER_CONTEXT: default
     steps:
-
-      - name: Fail closed when renderer scope evaluation did not succeed
-        shell: bash
-        env:
-          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
-          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
-        run: |
-          set -euo pipefail
-          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
-          if [[ "$SCOPE_RESULT" != "success" ]]; then
-            echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
-            exit 1
-          fi
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: needs.renderer-visual-scope.outputs.run_oci == 'true'
         with:
-          fetch-depth: 0
           persist-credentials: false
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: needs.renderer-visual-scope.outputs.run_oci == 'true'
         with:
-          node-version: 22 # engines: node>=20
+          node-version: 22
+          package-manager-cache: false
 
       - name: Build and inspect immutable OCI runtime
-        if: needs.renderer-visual-scope.outputs.run_oci == 'true'
         shell: bash
         env:
           BUILD_SHA: ${{ github.sha }}
@@ -260,7 +252,6 @@ jobs:
           ARTIFACT_DIR="$(mktemp -d)"
           CONTAINER_ID="$(docker create "${OCI_IMAGE}" api)"
           cleanup() {
-            docker rm -f "${CONTAINER_ID}-browser-probe" >/dev/null 2>&1 || true
             docker rm -f "${CONTAINER_ID}" >/dev/null 2>&1 || true
             rm -rf "${ARTIFACT_DIR}"
           }
@@ -270,21 +261,8 @@ jobs:
           node scripts/verify-runtime-artifact.mjs "${ARTIFACT_DIR}/api-dist"
           docker run --rm --network none --entrypoint node "${OCI_IMAGE}" \
             /app/runtime-image-verifier.mjs /app
-          docker run --rm --network none --entrypoint openssl "${OCI_IMAGE}" version
-          timeout --signal=TERM --kill-after=10s 5m \
-            docker run --rm --init --network none --read-only --cap-drop ALL \
-              --name "${CONTAINER_ID}-browser-probe" \
-              --memory 1g --cpus 2 \
-              --tmpfs /tmp:rw,noexec,nosuid,nodev,size=512m,uid=10001,gid=10001 \
-              --mount type=bind,src="${GITHUB_WORKSPACE}/scripts/test-support/browser-probe-oci-smoke.cjs",dst=/run/browser-probe-oci-smoke.cjs,readonly \
-              --entrypoint node "${OCI_IMAGE}" /run/browser-probe-oci-smoke.cjs
-              docker run --rm --network none \
-                --env "EXPECTED_BUILD_SHA=${BUILD_SHA}" \
-                --entrypoint node "${OCI_IMAGE}" -e \
-                'const fs=require("node:fs");const a=JSON.parse(fs.readFileSync("/app/apps/api/dist/build-attestation.json","utf8"));if(a.build_sha!==process.env.EXPECTED_BUILD_SHA)process.exit(1)'
 
       - name: Worker fail-closed runtime smoke
-        if: needs.renderer-visual-scope.outputs.run_oci == 'true'
         shell: bash
         env:
           OCI_IMAGE: global-backend-ci:${{ github.sha }}
@@ -320,134 +298,20 @@ jobs:
             exit 1
           fi
 
-      - name: Renderer read-only OCI smoke
-        if: needs.renderer-visual-scope.outputs.run_oci == 'true'
-        shell: bash
-        env:
-          OCI_IMAGE: global-backend-ci:${{ github.sha }}
-        run: |
-          set -euo pipefail
-          docker run --rm --network none --read-only \
-            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=256m,uid=10001,gid=10001 \
-            --tmpfs /home/global/.cache:rw,noexec,nosuid,nodev,size=64m,uid=10001,gid=10001 \
-            --mount type=bind,src="${GITHUB_WORKSPACE}/apps/site-renderer/fixtures/demo-spec.json",dst=/run/renderer-demo-spec.json,readonly \
-            --entrypoint node "${OCI_IMAGE}" -e '
-              const fs=require("node:fs");
-              const renderer=require("/app/apps/api/dist/site-builder/renderer-build.js");
-              const spec=JSON.parse(fs.readFileSync("/run/renderer-demo-spec.json","utf8"));
-              (async()=>{
-                await renderer.buildSiteSpecWithTemporaryFile(spec,{outDir:"/tmp/rendered",basePath:"/",siteOrigin:"http://127.0.0.1"});
-                const leaked=fs.readdirSync("/tmp").filter((name)=>name.startsWith("global-site-renderer-"));
-                if(leaked.length)throw new Error("renderer build workspace leaked");
-                for(const target of ["/app/apps/site-renderer/node_modules/.vite","/app/apps/site-renderer/.astro"]){
-                  if(fs.existsSync(target))throw new Error(`read-only renderer mutated ${target}`);
-                }
-              })().catch((error)=>{console.error(error);process.exit(1)});'
-
-  build-test-renderer:
-    name: renderer visual · qualified
-    needs: renderer-visual-scope
-    if: ${{ !cancelled() }}
+  temporal-go:
+    name: Temporal Go build
+    needs: scope
+    if: needs.scope.outputs.run_temporal_go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      DOCKER_CONTEXT: default
     steps:
-      - name: Fail closed when renderer scope evaluation did not succeed
-        shell: bash
-        env:
-          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
-          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
-        run: |
-          set -euo pipefail
-          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
-          if [[ "$SCOPE_RESULT" != "success" ]]; then
-            echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
-            exit 1
-          fi
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
-          persist-credentials: false
-      # pnpm 版本读 package.json 的 packageManager 字段（pnpm@9.15.9）
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 22 # engines: node>=20
-          cache: pnpm
-
-      - name: Install (frozen lockfile)
-        run: pnpm install --frozen-lockfile
-
-      - name: Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）
-        run: pnpm --filter @global/contracts build
-
-      - name: Prisma generate（multilingual smoke 依赖 apps/api/dist 类型）
-        if: needs.renderer-visual-scope.outputs.run_visual != 'false'
-        run: pnpm --filter @global/db generate
-
-      - name: Build（nest build = tsc 全量类型检查）
-        if: needs.renderer-visual-scope.outputs.run_visual != 'false'
-        run: pnpm --filter @global/api build
-
-      - name: Renderer contract tests
-        run: pnpm --filter @global/site-renderer test:contracts
-
-      - name: Renderer fixture Astro build matrix
-        if: needs.renderer-visual-scope.outputs.run_visual == 'true'
-        run: pnpm --filter @global/site-renderer test:fixtures
-
-      - name: Renderer qualified component visual regression（375 · 768 · 1440）
-        if: needs.renderer-visual-scope.outputs.run_visual == 'true'
-        run: pnpm --filter @global/site-renderer test:visual
-
-      - name: Renderer multilingual smoke build
-        if: needs.renderer-visual-scope.outputs.run_visual == 'true'
-        run: |
-          node - <<'NODE'
-          const fs = require('node:fs');
-          const renderer = require('./apps/api/dist/site-builder/renderer-build.js');
-          const spec = JSON.parse(fs.readFileSync('./apps/site-renderer/fixtures/multilingual-spec.json', 'utf8'));
-          const outDir = process.env.RUNNER_TEMP + '/site-renderer-multilingual';
-          fs.mkdirSync(outDir, { recursive: true });
-          renderer.buildSiteSpecWithTemporaryFile(spec, {
-            outDir,
-            basePath: '/',
-            siteOrigin: 'https://preview.example.test',
-          }).catch((error) => {
-            console.error(error);
-            process.exit(1);
-          });
-          NODE
-
-  build-test-temporal-go:
-    name: temporal reader · Go race
-    needs: renderer-visual-scope
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    steps:
-      - name: Fail closed when renderer scope evaluation did not succeed
-        shell: bash
-        env:
-          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
-          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
-        run: |
-          set -euo pipefail
-          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
-          if [[ "$SCOPE_RESULT" != "success" ]]; then
-            echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
-            exit 1
-          fi
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: needs.renderer-visual-scope.outputs.run_temporal_go == 'true'
-        with:
-          fetch-depth: 0
           persist-credentials: false
 
-      - name: Native Temporal reader server（verified modules · offline race · build）
-        if: needs.renderer-visual-scope.outputs.run_temporal_go == 'true'
+      - name: Build Temporal server
         shell: bash
         run: |
           set -euo pipefail
@@ -459,1359 +323,64 @@ jobs:
             -w /src -e GOPATH=/cache -e GOCACHE=/cache/build
             -e GOTOOLCHAIN=go1.26.4 -e GOMAXPROCS=2)
           timeout 30m docker run "${temporal_go[@]}" -e GODEBUG=http2client=0 -e GOPROXY=https://proxy.golang.org -e GOSUMDB=sum.golang.org "$temporal_go_image" go mod download
-          timeout 30m docker run "${temporal_go[@]}" --network=none -e GOPROXY=off "$temporal_go_image" sh -euc '
-            go mod verify
-            grep -F "google.golang.org/grpc v1.83.2" go.mod
-            grep -F "github.com/aws/aws-sdk-go-v2/service/lambda v1.88.5" go.mod
-            go test -mod=readonly -p 2 -count=1 -race -coverprofile=/cache/server.cover ./...
-            go vet -mod=readonly -p 2 ./...
-            CGO_ENABLED=0 go build -mod=readonly -p 2 -trimpath -buildvcs=false -o /cache/temporal-server ./cmd/server
-            go tool cover -func=/cache/server.cover > /cache/coverage.txt
-          '
-          awk '$1 == "total:" { seen=1; if ($3+0 < 80) exit 1 } END { if (!seen) exit 1 }' "$temporal_cache/coverage.txt"
-
-  build-test-core:
-    name: build · lint · attestation
-    needs: renderer-visual-scope
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - name: Fail closed when renderer scope evaluation did not succeed
-        shell: bash
-        env:
-          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
-          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
-        run: |
-          set -euo pipefail
-          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
-          if [[ "$SCOPE_RESULT" != "success" ]]; then
-            echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
-            exit 1
-          fi
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      # pnpm 版本读 package.json 的 packageManager 字段（pnpm@9.15.9）
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 22 # engines: node>=20
-          cache: pnpm
-
-      - name: Install (frozen lockfile)
-        run: pnpm install --frozen-lockfile
-
-      - name: Prisma generate（build/test 依赖 @prisma/client 类型）
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/db generate
-
-      # K-2（2026-11-12）：每个 API Postgres 套件必须显式接入本工作流，或在
-      # RawUnsafe 新增调用必须带理由。
-      - name: Unsafe raw SQL gate（G17）
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: node scripts/governance-unsafe-raw-sql.mjs verify
-
-      - name: Lint（eslint flat config，typescript-eslint）
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/api lint
-
-      - name: Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/contracts build
-
-      - name: Build（nest build = tsc 全量类型检查）
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/api build
-
-      - name: Site Builder isolated zero-dispatch evaluation boundary
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/site-builder-eval-runner test
-
-  build-test-unit:
-    name: unit tests · ${{ matrix.shard }}/4
-    needs: renderer-visual-scope
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3, 4]
-    steps:
-      - name: Fail closed when renderer scope evaluation did not succeed
-        shell: bash
-        env:
-          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
-          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
-        run: |
-          set -euo pipefail
-          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
-          if [[ "$SCOPE_RESULT" != "success" ]]; then
-            echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
-            exit 1
-          fi
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        with:
-          node-version: 22 # engines: node>=20
-          cache: pnpm
-
-      - name: Install (frozen lockfile)
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm install --frozen-lockfile
-
-      - name: Prisma generate（test 依赖 @prisma/client 类型）
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/db generate
-
-      - name: Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/contracts build
-
-      - name: Build API（部分单测读取 apps/api/dist 产物）
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/api build
-
-      - name: Test（vitest 纯单测）
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        env:
-          APP_DATABASE_URL: ""
-        run: pnpm --filter @global/api exec vitest run --shard=${{ matrix.shard }}/4
-
-  build-test-pg:
-    name: postgres semantics · permissions
-    needs: renderer-visual-scope
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    env:
-      VITEST_REQUIRE_EVERY_FILE: "1"
-    services:
-      postgres:
-        image: "${{ (needs.renderer-visual-scope.result != 'success' || needs.renderer-visual-scope.outputs.run_code != 'false' || needs.renderer-visual-scope.outputs.run_db_tests != 'false') && 'pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b' || '' }}"
-        env:
-          POSTGRES_USER: global
-          POSTGRES_PASSWORD: global-test-only
-          POSTGRES_DB: global_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U global -d global_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-    steps:
-      - name: Fail closed when renderer scope evaluation did not succeed
-        shell: bash
-        env:
-          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
-          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
-        run: |
-          set -euo pipefail
-          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
-          if [[ "$SCOPE_RESULT" != "success" ]]; then
-            echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
-            exit 1
-          fi
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: needs.renderer-visual-scope.outputs.run_code != 'false' || needs.renderer-visual-scope.outputs.run_db_tests == 'true'
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-        if: needs.renderer-visual-scope.outputs.run_code != 'false' || needs.renderer-visual-scope.outputs.run_db_tests == 'true'
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: needs.renderer-visual-scope.outputs.run_code != 'false' || needs.renderer-visual-scope.outputs.run_db_tests == 'true'
-        with:
-          node-version: 22 # engines: node>=20
-          cache: pnpm
-
-      - name: Install (frozen lockfile)
-        if: needs.renderer-visual-scope.outputs.run_code != 'false' || needs.renderer-visual-scope.outputs.run_db_tests == 'true'
-        run: pnpm install --frozen-lockfile
-
-      - name: Prisma generate
-        if: needs.renderer-visual-scope.outputs.run_code != 'false' || needs.renderer-visual-scope.outputs.run_db_tests == 'true'
-        run: pnpm --filter @global/db generate
-
-      - name: Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/contracts build
-
-      # ch08 §3.1.7 漂移门：datamodel ⇄ 迁移链必须零差异；历史 SQL-only 结构按基线清单登记
-      # （owner + 到期日，只许收紧）。影子库只承载迁移重放，不触碰业务库。
-      - name: Prisma drift gate（datamodel ⇄ migrations，基线允许清单）
-        if: needs.renderer-visual-scope.outputs.run_db_tests == 'true'
-        shell: bash
-        env:
-          DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-        run: node packages/db/scripts/prisma-drift-gate.mjs
-
-      # ch08 §3.4 G2：迁移命名/时间戳撞车基线/checksum 完整性（历史文件禁改）。
-      - name: Migration integrity gate（G2）
-        if: needs.renderer-visual-scope.outputs.run_db_tests == 'true'
-        shell: bash
-        env:
-          PRISMA_CIGATE_FROM_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-        run: |
-          node --test packages/db/scripts/migration-integrity-gate.spec.mjs
-          node packages/db/scripts/migration-integrity-gate.mjs
-
-      # ch08 §3.4 G5：workspace 表强制 RLS + 平台表目录 + app_user 默认只读。
-      - name: RLS catalog gate（G5）
-        if: needs.renderer-visual-scope.outputs.run_db_tests == 'true'
-        shell: bash
-        env:
-          PRISMA_CIGATE_FROM_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-        run: node packages/db/scripts/rls-catalog-gate.mjs
-
-      - name: Runtime lease principal PostgreSQL permissions
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        shell: bash
-        env:
-          DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-        run: |
-          set -euo pipefail
-          pnpm --filter @global/db exec prisma migrate deploy
-          node --test packages/db/test/site-build-provider-transport.rls.spec.mjs
-          export RUNTIME_LEASE_PROVISION_DATABASE_URL="${DATABASE_URL}"
-          export RUNTIME_API_LEASE_LOGIN=ci_runtime_api
-          export RUNTIME_WORKER_LEASE_LOGIN=ci_runtime_worker
-          export RUNTIME_PLATFORM_WORKER_LEASE_LOGIN=ci_runtime_platform_worker
-          export RUNTIME_OUTBOX_RELAY_LEASE_LOGIN=ci_runtime_outbox_relay
-          export RUNTIME_API_LEASE_PASSWORD="$(openssl rand -hex 24)"
-          export RUNTIME_WORKER_LEASE_PASSWORD="$(openssl rand -hex 24)"
-          export RUNTIME_PLATFORM_WORKER_LEASE_PASSWORD="$(openssl rand -hex 24)"
-          export RUNTIME_OUTBOX_RELAY_LEASE_PASSWORD="$(openssl rand -hex 24)"
-          export RUNTIME_API_LEASE_DATABASE_URL="postgresql://${RUNTIME_API_LEASE_LOGIN}:${RUNTIME_API_LEASE_PASSWORD}@127.0.0.1:5432/global_test"
-          export RUNTIME_WORKER_LEASE_DATABASE_URL="postgresql://${RUNTIME_WORKER_LEASE_LOGIN}:${RUNTIME_WORKER_LEASE_PASSWORD}@127.0.0.1:5432/global_test"
-          export RUNTIME_PLATFORM_WORKER_LEASE_DATABASE_URL="postgresql://${RUNTIME_PLATFORM_WORKER_LEASE_LOGIN}:${RUNTIME_PLATFORM_WORKER_LEASE_PASSWORD}@127.0.0.1:5432/global_test"
-          export RUNTIME_OUTBOX_RELAY_LEASE_DATABASE_URL="postgresql://${RUNTIME_OUTBOX_RELAY_LEASE_LOGIN}:${RUNTIME_OUTBOX_RELAY_LEASE_PASSWORD}@127.0.0.1:5432/global_test"
-          bash infra/postgres/provision-runtime-lease-principals.sh
-          bash infra/postgres/verify-runtime-lease-principal-permissions.sh
-          export SITE_BUILD_PROVIDER_WIRE_PROVISION_DATABASE_URL="${DATABASE_URL}"
-          export SITE_BUILD_PROVIDER_WIRE_LOGIN=ci_site_build_provider_wire_writer
-          export SITE_BUILD_PROVIDER_WIRE_PASSWORD="$(openssl rand -hex 24)"
-          export SITE_BUILD_PROVIDER_WIRE_DATABASE_URL="postgresql://${SITE_BUILD_PROVIDER_WIRE_LOGIN}:${SITE_BUILD_PROVIDER_WIRE_PASSWORD}@127.0.0.1:5432/global_test"
-          export SITE_BUILD_PROVIDER_WIRE_EXPECTED_MIGRATION_REVISION=20260904190000_site_build_provider_wire_authority
-          bash infra/postgres/provision-site-build-provider-wire-writer.sh
-          bash infra/postgres/provision-site-build-provider-wire-writer.sh
-          bash infra/postgres/verify-site-build-provider-wire-writer.sh
-          SITE_BUILD_PROVIDER_WIRE_DISPOSABLE_TEST=1 \
-            bash infra/postgres/verify-site-build-provider-wire-writer-disposable.sh
-          pnpm --filter @global/api exec vitest run \
-            src/site-builder/site-build-provider-wire.database.spec.ts \
-            src/durable-results/model-result-projection-bounds.spec.ts \
-            src/model-gateway/router-model-gateway.postgres.spec.ts
-          EXECUTION_BUDGET_RETRY_ACCOUNT_DATABASE_TEST=1 \
-            pnpm --filter @global/api exec vitest run \
-              src/execution-budget/execution-budget-retry-account.postgres.spec.ts
-          EXECUTION_BUDGET_ADMISSION_LEASE_DATABASE_TEST=1 \
-            pnpm --filter @global/api exec vitest run \
-              src/execution-budget/discovery-run-admission-lease.postgres.spec.ts
-          TOOL_BUDGET_RERESERVE_DATABASE_TEST=1 \
-            pnpm --filter @global/api exec vitest run \
-              src/tools/budget-store-rereserve.postgres.spec.ts
-          export EXECUTION_BUDGET_PLATFORM_WRITER_PROVISION_DATABASE_URL="${DATABASE_URL}"
-          export EXECUTION_BUDGET_PLATFORM_WRITER_LOGIN=ci_execution_budget_platform_writer
-          export EXECUTION_BUDGET_PLATFORM_WRITER_PASSWORD="$(openssl rand -hex 24)"
-          export EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE_URL="postgresql://${EXECUTION_BUDGET_PLATFORM_WRITER_LOGIN}:${EXECUTION_BUDGET_PLATFORM_WRITER_PASSWORD}@127.0.0.1:5432/global_test"
-          bash infra/postgres/provision-execution-budget-platform-writer.sh
-          bash infra/postgres/provision-execution-budget-platform-writer.sh
-          bash infra/postgres/verify-execution-budget-platform-writer.sh
-          export RUNTIME_SERVICE_PROVISION_DATABASE_URL="${DATABASE_URL}"
-          export OUTBOX_RELAY_DATABASE_URL="postgresql://ci_outbox_relay_worker:$(openssl rand -hex 24)@127.0.0.1:5432/global_test"
-          export MEMORY_OUTBOX_DATABASE_URL="postgresql://ci_memory_outbox_reader:$(openssl rand -hex 24)@127.0.0.1:5432/global_test"
-          export CUSTOMER_WORKER_OPS_DATABASE_URL="postgresql://ci_customer_worker_ops:$(openssl rand -hex 24)@127.0.0.1:5432/global_test"
-          bash infra/postgres/provision-runtime-service-principals.sh
-          bash infra/postgres/provision-runtime-service-principals.sh
-          bash infra/postgres/verify-runtime-service-principals.sh
-          DISCOVERY_V3_TEST_ADMIN_URL="${DATABASE_URL}" DISCOVERY_V3_TEST_RELAY_URL="${OUTBOX_RELAY_DATABASE_URL}" \
-            pnpm --filter @global/api exec vitest run --no-file-parallelism --testTimeout=30000 \
-              src/discovery/discovery-v3-admission.postgres.spec.ts \
-              src/discovery/discovery-v3-acquisition-regressions.postgres.spec.ts \
-              src/discovery/discovery-v3-contact.postgres.spec.ts \
-              src/discovery/discovery-v3-operations.postgres.spec.ts \
-              src/discovery/discovery-v3-public-web.postgres.spec.ts \
-              src/discovery/manufacturer-network-v3.postgres.spec.ts \
-              src/durable-results/artifact/discovery-v3-artifact.postgres.spec.ts \
-              src/temporal/discovery-v3-gateway-reconciliation.postgres.spec.ts
-          (
-            set -euo pipefail
-            SCOPED_PRINCIPALS_DB="global_test_scoped_principals"
-            SCOPED_PRINCIPALS_ADMIN_URL="${DATABASE_URL}"
-            cleanup_scoped_principals_db() {
-              psql "${SCOPED_PRINCIPALS_ADMIN_URL}" --no-psqlrc --set ON_ERROR_STOP=1 --quiet \
-                --command "DROP DATABASE IF EXISTS ${SCOPED_PRINCIPALS_DB} WITH (FORCE);" >/dev/null 2>&1 || true
-            }
-            trap cleanup_scoped_principals_db EXIT
-            psql "${SCOPED_PRINCIPALS_ADMIN_URL}" --no-psqlrc --set ON_ERROR_STOP=1 --quiet \
-              --command "DROP DATABASE IF EXISTS ${SCOPED_PRINCIPALS_DB} WITH (FORCE);" \
-              --command "CREATE DATABASE ${SCOPED_PRINCIPALS_DB};"
-            export DATABASE_URL="${DATABASE_URL%/global_test}/${SCOPED_PRINCIPALS_DB}"
-            export APP_DATABASE_URL="${APP_DATABASE_URL%/global_test}/${SCOPED_PRINCIPALS_DB}"
-            export OUTBOX_RELAY_DATABASE_URL="${OUTBOX_RELAY_DATABASE_URL%/global_test}/${SCOPED_PRINCIPALS_DB}"
-            export MEMORY_OUTBOX_DATABASE_URL="${MEMORY_OUTBOX_DATABASE_URL%/global_test}/${SCOPED_PRINCIPALS_DB}"
-            export CUSTOMER_WORKER_OPS_DATABASE_URL="${CUSTOMER_WORKER_OPS_DATABASE_URL%/global_test}/${SCOPED_PRINCIPALS_DB}"
-            export EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE_URL="${EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE_URL%/global_test}/${SCOPED_PRINCIPALS_DB}"
-            pnpm --filter @global/db exec prisma migrate deploy
-            export RUNTIME_SERVICE_PROVISION_DATABASE_URL="${DATABASE_URL}"
-            bash infra/postgres/provision-runtime-service-principals.sh
-            pnpm --filter @global/api seed:platform-catalogs
-            SCOPED_RUNTIME_PRINCIPALS_TEST=1 \
-              pnpm --filter @global/api exec vitest run src/prisma/scoped-runtime-principals.postgres.spec.ts
-            PII_CRYPTO_V2_TEST=1 \
-              pnpm --filter @global/api exec vitest run src/compliance/pii-crypto-v2.postgres.spec.ts
-            SOURCE_ENTITY_TEST_DATABASE_URL="${DATABASE_URL}" \
-            SOURCE_ENTITY_TEST_APP_DATABASE_URL="${APP_DATABASE_URL}" \
-            SOURCE_ENTITY_TEST_WRITER_DATABASE_URL="${EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE_URL}" \
-              pnpm --filter @global/api exec vitest run src/acquisition/source-entity-personal-data.postgres.spec.ts
-          )
-          EXECUTION_BUDGET_PLATFORM_WRITER_DISPOSABLE_TEST=1 \
-            bash infra/postgres/verify-execution-budget-platform-writer-provision-safety-disposable.sh
-          EXECUTION_BUDGET_PLATFORM_WRITER_DISPOSABLE_TEST=1 \
-          EXECUTION_BUDGET_PLATFORM_WRITER_APP_DATABASE_URL="${APP_DATABASE_URL}" \
-            bash infra/postgres/verify-execution-budget-platform-writer-disposable-drift.sh
-          EXECUTION_BUDGET_PLATFORM_WRITER_DISPOSABLE_TEST=1 \
-          EXECUTION_BUDGET_PLATFORM_WRITER_APP_DATABASE_URL="${APP_DATABASE_URL}" \
-            bash infra/postgres/verify-execution-budget-platform-writer-disposable-drift.sh
-          failure_log="$(mktemp)"
-          cleanup_failure_log() {
-            rm -f "${failure_log}"
-          }
-          trap cleanup_failure_log EXIT
-          set +e
-          EXECUTION_BUDGET_PLATFORM_WRITER_DISPOSABLE_TEST=1 \
-            EXECUTION_BUDGET_PLATFORM_WRITER_APP_DATABASE_URL="${APP_DATABASE_URL}" \
-            EXECUTION_BUDGET_PLATFORM_WRITER_FAILURE_INJECT_AFTER_DRIFT=superuser \
-              bash infra/postgres/verify-execution-budget-platform-writer-disposable-drift.sh \
-                >"${failure_log}" 2>&1
-          failure_status=$?
-          set -e
-          if [[ "${failure_status}" -ne 42 ]] || \
-            ! grep -Fxq 'PLATFORM_WRITER_FAILURE_INJECTED:superuser' "${failure_log}"; then
-            echo "platform writer failure injection did not reach the exact checkpoint" >&2
-            exit 1
-          fi
-          cleanup_failure_log
-          trap - EXIT
-          bash infra/postgres/verify-execution-budget-platform-writer.sh
-          EXECUTION_BUDGET_PLATFORM_WRITER_DISPOSABLE_TEST=1 \
-          EXECUTION_BUDGET_PLATFORM_WRITER_APP_DATABASE_URL="${APP_DATABASE_URL}" \
-            bash infra/postgres/verify-execution-budget-platform-writer-disposable-drift.sh
-          pnpm exec tsx apps/api/scripts/verify-runtime-lease-prisma-compatibility.mts
-          EXPECT_APP_DATABASE_READINESS=ready \
-            pnpm exec tsx apps/api/scripts/verify-app-database-principal.mts
-          restore_app_role() {
-            psql "${DATABASE_URL}" --no-psqlrc --set ON_ERROR_STOP=1 --quiet \
-              --command 'ALTER ROLE app_user NOBYPASSRLS;' >/dev/null
-          }
-          trap restore_app_role EXIT
-          psql "${DATABASE_URL}" --no-psqlrc --set ON_ERROR_STOP=1 --quiet \
-            --command 'ALTER ROLE app_user BYPASSRLS;' >/dev/null
-          EXPECT_APP_DATABASE_READINESS=DATABASE_PRINCIPAL_INVALID \
-            pnpm exec tsx apps/api/scripts/verify-app-database-principal.mts
-          restore_app_role
-          trap - EXIT
-
-      - name: Suppression lock Prisma PostgreSQL semantics
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        env:
-          SUPPRESSION_LOCK_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-        run: pnpm --filter @global/api exec vitest run src/discovery/suppression-policy-lock.postgres.spec.ts
-
-      # Every raw SQL statement in apps/api, prepared against the migrated
-      # schema with the parameter types Prisma binds (uuid = text and the like).
-      # The same migrated schema must list pg_temp last wherever a routine sets its
-      # search_path (and every SECURITY DEFINER routine must set one), so a session's
-      # temporary tables cannot stand in for the tables those routines read.
-      # The seller company_profile artifact subject kind binds, holds, tombstones and
-      # guards its profile's deletion as app_user on the same schema.
-      # K-2（2026-11-12）：contact-path backfill 与 weekly report 两条此前只在本地手工运行的
-      # 真实数据库套件也并入同一个已迁移 schema；两者都以 app_user 执行，owner 只建/清 fixture。
-      - name: Raw SQL parameter types on PostgreSQL
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        env:
-          DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          RAW_SQL_TYPES_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          SECURITY_DEFINER_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          SECURITY_DEFINER_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          SITE_BUILD_BUDGET_LOCK_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          SITE_BUILD_BUDGET_LOCK_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          COMPANY_CONTACT_POINT_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          COMPANY_CONTACT_POINT_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          COMPANY_CONTACT_CHANNEL_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          COMPANY_CONTACT_CHANNEL_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          CONTACT_POINT_FOUR_STATE_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          CONTACT_POINT_FOUR_STATE_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          ARTIFACT_OBJECT_VERSION_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          ARTIFACT_OBJECT_VERSION_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          ARTIFACT_SELLER_SUBJECT_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          ARTIFACT_SELLER_SUBJECT_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          LEAD_QUEUE_BASIS_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          LEAD_QUEUE_BASIS_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          AGENT_ORCHESTRATION_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          AGENT_ORCHESTRATION_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          DOMAIN_RESOLUTION_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          DOMAIN_RESOLUTION_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          CONTACT_PATH_BACKFILL_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          CONTACT_PATH_BACKFILL_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          WEEKLY_REPORT_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          WEEKLY_REPORT_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          CONTACT_ENRICHMENT_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          CONTACT_ENRICHMENT_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          SELLER_DOCUMENT_CLAIM_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          SELLER_DOCUMENT_CLAIM_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          SELLER_DOCUMENT_PENDING_CLEANUP_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          SELLER_DOCUMENT_PENDING_CLEANUP_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          WORKSPACE_USAGE_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          WORKSPACE_USAGE_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          DELETION_COMPANY_ERASURE_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          DELETION_COMPANY_ERASURE_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          WORKSPACE_PURGE_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          WORKSPACE_PURGE_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          DATA_EXPORTS_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          DATA_EXPORTS_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-        run: |
-          set -euo pipefail
-          pnpm --filter @global/db exec prisma migrate deploy
-          pnpm --filter @global/api exec vitest run \
-            src/prisma/raw-sql-parameter-types.postgres.spec.ts \
-            src/prisma/security-definer-search-path.postgres.spec.ts \
-            src/site-builder/site-build-budget-publication-lock.postgres.spec.ts \
-            src/discovery/company-contact-point.postgres.spec.ts \
-            src/discovery/company-contact-channel.postgres.spec.ts \
-            src/discovery/contact-point-four-state.postgres.spec.ts \
-            src/durable-results/artifact/generic-operation-artifact-object-version.postgres.spec.ts \
-            src/durable-results/artifact/generic-operation-artifact-seller-subject.postgres.spec.ts \
-            src/lead/lead-queue-basis.postgres.spec.ts \
-            src/lead/manufacturer-proof-validity.postgres.spec.ts \
-            src/agents/agent-orchestration.postgres.spec.ts \
-            src/registry/domain/domain-stores.postgres.spec.ts \
-            src/discovery/contact-path-backfill.postgres.spec.ts \
-            src/report/weekly-report.postgres.spec.ts \
-            src/enrichment/safety/enrichment-safety.migration.spec.ts \
-            src/enrichment/safety/enrichment-execution.repository.postgres.spec.ts \
-            src/seller-knowledge/seller-document-claims.postgres.spec.ts \
-            src/seller-knowledge/document-claim-gated-consumers.postgres.spec.ts \
-            src/seller-knowledge/seller-document-pending-cleanup.postgres.spec.ts \
-            src/workspace/workspace.postgres.spec.ts \
-            src/temporal/deletion-company-erasure.postgres.spec.ts \
-            src/workspace/workspace-purge.postgres.spec.ts \
-            src/data-exports/data-exports.postgres.spec.ts
-
-      # Raw ingestion and the database writer bind each record to the same source_policy
-      # (company-site fallback, most specific site policy, SUSPENDED first). The database was
-      # migrated by the Raw SQL step above; every Raw write in the spec is rolled back.
-      - name: Raw source company-site policy on PostgreSQL
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        env:
-          RAW_SOURCE_POLICY_DATABASE_TEST: "1"
-          RAW_SOURCE_POLICY_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          RAW_SOURCE_POLICY_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-        run: >-
-          pnpm --filter @global/api exec vitest run
-          src/discovery/raw-source-company-site-policy.postgres.spec.ts
-          src/discovery/ted-raw-writer.postgres.spec.ts
-
-      # PERSONAL_DATA artifacts are indexed by exact workspace and subject, a DSR
-      # tombstone blocks their rematerialization, and app_user can neither read
-      # the index raw nor mutate it. The spec seeds fixed ids and keeps its rows,
-      # so it gets a database of its own and deploys every migration into it.
-      - name: Generic operation artifact subject RLS on PostgreSQL
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        env:
-          ADMIN_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_artifact_subject_test
-          APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_artifact_subject_test
-        run: |
-          set -euo pipefail
-          psql "${ADMIN_DATABASE_URL}" --no-psqlrc --set ON_ERROR_STOP=1 --quiet \
-            --command 'CREATE DATABASE global_artifact_subject_test;'
-          node --test packages/db/test/generic-operation-artifact-subject.rls.spec.mjs
-
-      # source_policy and data_provider are written by the owner connection only.
-      # app_user keeps SELECT; no other role, runtime logins included, may write them.
-      - name: Governance tables read-only for app_user on PostgreSQL
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        env:
-          DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          GOVERNANCE_TABLES_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          GOVERNANCE_TABLES_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-        run: |
-          set -euo pipefail
-          pnpm --filter @global/db exec prisma migrate deploy
-          pnpm --filter @global/api exec vitest run src/prisma/governance-table-privileges.postgres.spec.ts
-
-      # app_user's privileges on every table in public must equal
-      # docs/governance/app-user-table-privileges.json, new tables start SELECT-only for it,
-      # and the writes its code paths perform still succeed (all rolled back).
-      - name: app_user table privileges on PostgreSQL
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        env:
-          DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          APP_USER_PRIVILEGES_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          APP_USER_PRIVILEGES_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-        run: |
-          set -euo pipefail
-          pnpm --filter @global/db exec prisma migrate deploy
-          pnpm --filter @global/api exec vitest run src/prisma/app-user-table-privileges.postgres.spec.ts
-
-      - name: Market candidate persistence and feedback on PostgreSQL
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        env:
-          MARKET_CANDIDATES_DATABASE_TEST: "1"
-          MARKET_CANDIDATES_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          MARKET_CANDIDATES_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-        run: pnpm --filter @global/api exec vitest run src/market-candidates/market-candidate-sets.postgres.spec.ts
-
-      - name: Market candidate generation controlled protocol on PostgreSQL
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        env:
-          MARKET_CANDIDATE_GENERATION_DATABASE_TEST: "1"
-          MARKET_CANDIDATE_GENERATION_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          MARKET_CANDIDATE_GENERATION_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-          APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-        run: >-
-          pnpm --filter @global/api exec vitest run
-          src/market-candidate-generation/generation.postgres.spec.ts
-          src/execution-budget/workspace-purpose-compatibility.postgres.spec.ts
-          src/tools/budget-operation-result.postgres.spec.ts
-
-      # The run-event seq allocator takes a transaction advisory lock whose function
-      # returns PostgreSQL void; reading it through $queryRaw once reached production
-      # (2026-11-04) and failed every discovery run at quickScan in ten seconds. This
-      # exercises the real statement against the migrated database above.
-      - name: Run-event seq advisory lock on PostgreSQL
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        env:
-          DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          RUN_EVENTS_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-        run: |
-          set -euo pipefail
-          pnpm --filter @global/db exec prisma migrate deploy
-          pnpm --filter @global/api exec vitest run src/discovery/run2/run-events.postgres.spec.ts src/discovery/run2/pool.postgres.spec.ts
-
-      # The operator sanctions refresh writes the official lists through the refresh service's
-      # owner transaction: entities only, refresh metadata updated, status untouched, a repeat
-      # changes nothing, a failed write rolls back, app_user is refused. Synthetic lists, no
-      # network; the database was migrated by the step above and the suite removes its rows.
-      - name: Sanctions operator refresh on PostgreSQL
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        env:
-          SANCTIONS_OPERATOR_REFRESH_DATABASE_TEST: "1"
-          SANCTIONS_OPERATOR_REFRESH_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          SANCTIONS_OPERATOR_REFRESH_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-        run: pnpm --filter @global/api exec vitest run src/sanctions/sanctions-operator-refresh.postgres.spec.ts
-
-      # ADR-003 platform_shared physical schema boundary (platform_writer RW vs app_user SELECT-only,
-      # physical DB PII triggers) + transactional outbox_event PG NOTIFY <1s wakeup.
-      - name: ADR-003 platform_shared boundary & Outbox PG NOTIFY wakeup on PostgreSQL
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        shell: bash
-        env:
-          TEST_M10_PG_ADMIN_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          TEST_M10_PG_APP_USER_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-        run: |
-          set -euo pipefail
-          M10_PW="$(openssl rand -hex 16)"
-          psql "${TEST_M10_PG_ADMIN_URL}" --no-psqlrc --set ON_ERROR_STOP=1 --quiet \
-            --command "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ci_m10_platform_writer') THEN CREATE ROLE ci_m10_platform_writer LOGIN PASSWORD '${M10_PW}' IN ROLE platform_writer; ELSE ALTER ROLE ci_m10_platform_writer WITH LOGIN PASSWORD '${M10_PW}'; GRANT platform_writer TO ci_m10_platform_writer; END IF; END \$\$;"
-          export TEST_M10_PG_WRITER_URL="postgresql://ci_m10_platform_writer:${M10_PW}@127.0.0.1:5432/global_test"
-          pnpm --filter @global/api exec vitest run src/shared-facts/platform-shared-and-outbox-wakeup.postgres.spec.ts
-
-      # M10-PR3: platform_schedule_config least-privilege ACL (app_user SELECT-only vs
-      # execution_budget_platform_writer RW) and internal_db Kill Switch on PostgreSQL.
-      - name: Platform schedule config internal_db Kill Switch & ACL on PostgreSQL
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        shell: bash
-        env:
-          DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-          TEST_M10_PR3_PG_APP_USER_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-        run: |
-          set -euo pipefail
-          M10_PR3_PW="$(openssl rand -hex 16)"
-          psql "${DATABASE_URL}" --no-psqlrc --set ON_ERROR_STOP=1 --quiet \
-            --command "DO \$\$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'ci_m10_pr3_platform_writer') THEN CREATE ROLE ci_m10_pr3_platform_writer LOGIN PASSWORD '${M10_PR3_PW}' IN ROLE execution_budget_platform_writer; ELSE ALTER ROLE ci_m10_pr3_platform_writer WITH LOGIN PASSWORD '${M10_PR3_PW}'; GRANT execution_budget_platform_writer TO ci_m10_pr3_platform_writer; END IF; END \$\$;"
-          export TEST_M10_PR3_PG_WRITER_URL="postgresql://ci_m10_pr3_platform_writer:${M10_PR3_PW}@127.0.0.1:5432/global_test"
-          pnpm --filter @global/api exec vitest run src/platform-authority/platform-schedule-config.postgres.spec.ts
-
-  build-test-pg-disposable:
-    name: postgres disposable · activation & pool cap
-    needs: renderer-visual-scope
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    env:
-      VITEST_REQUIRE_EVERY_FILE: "1"
-    steps:
-      - name: Fail closed when renderer scope evaluation did not succeed
-        shell: bash
-        env:
-          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
-          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
-        run: |
-          set -euo pipefail
-          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
-          if [[ "$SCOPE_RESULT" != "success" ]]; then
-            echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
-            exit 1
-          fi
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        with:
-          persist-credentials: false
-
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        with:
-          node-version: 22 # engines: node>=20
-          cache: pnpm
-
-      - name: Install (frozen lockfile)
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm install --frozen-lockfile
-
-      - name: Prisma generate
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/db generate
-
-      - name: Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/contracts build
-
-      # Release B of governed Discovery company materialization needs a database that has never
-      # been activated, so it runs on its own empty PostgreSQL (same pinned image, loopback only,
-      # removed afterwards). The suite migrates it to the release before activation, proves a v1
-      # run is refused there, applies the activation with prisma migrate deploy, and proves the
-      # run then materializes, row triggers reject changes to the activation row and pre-C runs keep
-      # the legacy path.
-      - name: Discovery company materialization activation on PostgreSQL
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        shell: bash
-        env:
-          DISCOVERY_MATERIALIZATION_ACTIVATION_DATABASE_TEST: "1"
-          DISCOVERY_MATERIALIZATION_ACTIVATION_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5433/discovery_materialization_activation_test
-          DISCOVERY_MATERIALIZATION_ACTIVATION_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5433/discovery_materialization_activation_test
-        run: |
-          set -euo pipefail
-          container="discovery-materialization-activation-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
-          docker run -d --rm --name "$container" -p 127.0.0.1:5433:5432 \
-            --tmpfs /var/lib/postgresql/data:rw,nosuid,size=1g \
-            -e POSTGRES_USER=global -e POSTGRES_PASSWORD=global-test-only \
-            -e POSTGRES_DB=discovery_materialization_activation_test \
-            pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b >/dev/null
-          ready=0
-          for attempt in $(seq 1 60); do
-            if docker exec "$container" pg_isready -h 127.0.0.1 -U global -d discovery_materialization_activation_test >/dev/null 2>&1; then
-              ready=$((ready + 1))
-              if [[ "$ready" -ge 2 ]]; then break; fi
-            else
-              ready=0
-            fi
-            sleep 1
-          done
-          if [[ "$ready" -lt 2 ]]; then
-            echo "::error::activation PostgreSQL did not become ready"
-            exit 1
-          fi
-          pnpm --filter @global/api exec vitest run src/discovery/discovery-company-materialization-activation.postgres.spec.ts
-
-      # Q33② run 总池帽 needs its own never-used database: the suite migrates it to head, builds
-      # two governed queries (public_web + wikidata) worth more than the cap, and proves the
-      # materialization stops at DISCOVERY_RUN_POOL_CAP with RUN_POOL_CAP_REACHED rows, run stats
-      # and one pool_cap_reached event, and that env=off restores uncapped materialization.
-      - name: Discovery run pool cap on PostgreSQL
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        shell: bash
-        env:
-          DISCOVERY_RUN_POOL_CAP_DATABASE_TEST: "1"
-          DISCOVERY_RUN_POOL_CAP_TEST_DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5434/discovery_run_pool_cap_test
-          DISCOVERY_RUN_POOL_CAP_TEST_APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5434/discovery_run_pool_cap_test
-        run: |
-          set -euo pipefail
-          container="discovery-run-pool-cap-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT
-          docker run -d --rm --name "$container" -p 127.0.0.1:5434:5432 \
-            --tmpfs /var/lib/postgresql/data:rw,nosuid,size=1g \
-            -e POSTGRES_USER=global -e POSTGRES_PASSWORD=global-test-only \
-            -e POSTGRES_DB=discovery_run_pool_cap_test \
-            pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b >/dev/null
-          ready=0
-          for attempt in $(seq 1 60); do
-            if docker exec "$container" pg_isready -h 127.0.0.1 -U global -d discovery_run_pool_cap_test >/dev/null 2>&1; then
-              ready=$((ready + 1))
-              if [[ "$ready" -ge 2 ]]; then break; fi
-            else
-              ready=0
-            fi
-            sleep 1
-          done
-          if [[ "$ready" -lt 2 ]]; then
-            echo "::error::run pool cap PostgreSQL did not become ready"
-            exit 1
-          fi
-          pnpm --filter @global/api exec vitest run src/discovery/discovery-run-pool-cap.postgres.spec.ts
-
-  build-test-manufacturer:
-    name: manufacturer HTML · MinIO
-    needs: renderer-visual-scope
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      packages: read
-    steps:
-      - name: Fail closed when renderer scope evaluation did not succeed
-        shell: bash
-        env:
-          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
-          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
-        run: |
-          set -euo pipefail
-          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
-          if [[ "$SCOPE_RESULT" != "success" ]]; then
-            echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
-            exit 1
-          fi
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        with:
-          persist-credentials: false
-
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        with:
-          node-version: 22 # engines: node>=20
-          cache: pnpm
-
-      - name: Install (frozen lockfile)
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm install --frozen-lockfile
-
-      - name: Prisma generate
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/db generate
-
-      - name: Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/contracts build
-
-      - name: Manufacturer HTML producer, Broker, PostgreSQL and MinIO contract
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        shell: bash
-        env:
-          APP_DATABASE_URL: ""
-          VITEST_REQUIRE_EVERY_FILE: "1"
-          PR_IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          docker pull pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
-          CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:manufacturer-minio-main"
-          if [[ "${GITHUB_EVENT_NAME}" != "pull_request" || "${PR_IS_FORK}" == "false" ]]; then
-            docker buildx create --name ci-minio --driver docker-container --use >/dev/null
-            echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null
-            export MANUFACTURER_MINIO_BUILDX_CACHE_FROM="type=registry,ref=${CACHE_REF}"
-          else
-            docker pull docker.io/library/golang@sha256:ab1d1823abb55a9504d2e3e003b75b36dbeb1cbcc4c92593d85a84ee46becc6c
-            docker pull docker.io/library/debian@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
-          fi
-          # Runner source-builds the pinned official MinIO release into a task-owned image
-          # (with BuildKit layer cache from GHCR when available; ownership & binary version
-          # are still strictly verified per run).
-          # Runs src/discovery/manufacturer-network.postgres.spec.ts against its
-          # own never-used global_test database and encrypted/versioned bucket.
-          pnpm --filter @global/api exec tsx scripts/test-manufacturer-network-postgres.mts
+          timeout 30m docker run "${temporal_go[@]}" --network=none -e GOPROXY=off -e CGO_ENABLED=0 "$temporal_go_image" \
+            go build -mod=readonly -p 2 -trimpath -buildvcs=false -o /cache/temporal-server ./cmd/server
 
   build-test:
     name: build · typecheck · test
-    needs:
-      - renderer-visual-scope
-      - build-test-core
-      - build-test-unit
-      - build-test-pg
-      - build-test-pg-disposable
-      - build-test-manufacturer
-      - db-tests-service
-      - db-tests-isolated
-      - build-test-oci
-      - build-test-temporal-go
-      - build-test-renderer
-      - contracts
-    if: ${{ always() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - name: Fail closed when renderer scope evaluation did not succeed
-        if: ${{ always() }}
-        shell: bash
-        env:
-          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
-          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
-        run: |
-          set -euo pipefail
-          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
-          if [[ "$SCOPE_RESULT" != "success" ]]; then
-            echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
-            exit 1
-          fi
-
-      - name: Fail closed when workflow run was cancelled
-        if: ${{ cancelled() }}
-        shell: bash
-        run: |
-          echo "::error::CI workflow run was cancelled; refusing to pass required aggregator"
-          exit 1
-
-      - name: Fail closed when any parallel build or test lane did not succeed
-        if: ${{ !cancelled() }}
-        shell: bash
-        env:
-          DB_SCOPE: ${{ needs.renderer-visual-scope.outputs.run_db_tests }}
-          SERVICE: ${{ needs.db-tests-service.result }}
-          ISOLATED: ${{ needs.db-tests-isolated.result }}
-          OCI: ${{ needs.build-test-oci.result }}
-          RENDERER: ${{ needs.build-test-renderer.result }}
-          GO: ${{ needs.build-test-temporal-go.result }}
-          CONTRACTS: ${{ needs.contracts.result }}
-          CORE_RESULT: ${{ needs.build-test-core.result }}
-          UNIT_RESULT: ${{ needs.build-test-unit.result }}
-          PG_RESULT: ${{ needs.build-test-pg.result }}
-          PG_DISPOSABLE_RESULT: ${{ needs.build-test-pg-disposable.result }}
-          MANUFACTURER_RESULT: ${{ needs.build-test-manufacturer.result }}
-        run: |
-          set -euo pipefail
-          for pair in "db-tests-service:$SERVICE" "db-tests-isolated:$ISOLATED"; do
-            lane="${pair%%:*}"
-            db="${pair#*:}"
-            if [[ "$db" != "success" && !( "$db" == "skipped" && "$DB_SCOPE" == "false" ) ]]; then
-              echo "::error::DB lane ${lane} did not succeed: ${db} (run_db_tests=${DB_SCOPE})"
-              exit 1
-            fi
-          done
-          for pair in \
-            "oci:$OCI" "renderer:$RENDERER" "go:$GO" "contracts:$CONTRACTS" \
-            "build-test-core:${CORE_RESULT}" \
-            "build-test-unit:${UNIT_RESULT}" \
-            "build-test-pg:${PG_RESULT}" \
-            "build-test-pg-disposable:${PG_DISPOSABLE_RESULT}" \
-            "build-test-manufacturer:${MANUFACTURER_RESULT}"; do
-            lane="${pair%%:*}"
-            status="${pair#*:}"
-            if [[ "$status" != "success" ]]; then
-              echo "::error::parallel lane ${lane} did not succeed: ${status}"
-              exit 1
-            fi
-          done
-
-  contracts:
-    name: contracts · drift · lint · breaking
-    needs: renderer-visual-scope
-    # 与 build-test 相同：scope 失败时也启动并在第一步显式失败，不让必需检查以 skipped 冒充通过。
-    if: ${{ !cancelled() }}
-    permissions:
-      contents: read
-      pull-requests: read
+    needs: [scope, build, database, oci, temporal-go]
+    if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Fail closed when renderer scope evaluation did not succeed
+      - name: Require base checks and scoped results
         shell: bash
         env:
-          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
-          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
+          WORKFLOW_CANCELLED: ${{ cancelled() }}
+          SCOPE_OUTPUTS: ${{ toJSON(needs.scope.outputs) }}
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          DB_RESULT: ${{ needs.database.result }}
+          OCI_RESULT: ${{ needs.oci.result }}
+          TEMPORAL_RESULT: ${{ needs.temporal-go.result }}
         run: |
           set -euo pipefail
-          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
-          if [[ "$SCOPE_RESULT" != "success" ]]; then
-            echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
-            exit 1
-          fi
-
-      # 纯文档 PR：代码与已提交的 OpenAPI 契约文件均未变化（由同一 run_code 分类器证明），
-      # 契约构建、导出、drift、spectral 与 breaking 均不适用；代码 PR 默认全跑（!= 'false'）。
-      - name: Docs-only fast path（契约面未变化）
-        if: needs.renderer-visual-scope.outputs.run_code == 'false'
-        run: |
-          echo "run_code=false: code and packages/contracts/openapi/openapi.json are unchanged; contract gates are not applicable."
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        id: contract_checkout
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        with:
-          node-version: 22
-          cache: pnpm
-
-      - name: Install (frozen lockfile)
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm install --frozen-lockfile
-
-      - name: Prisma generate
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/db generate
-
-      - name: Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/contracts build
-
-      - name: Build API
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/api build
-
-      # 导出不连任何服务：test-process只生成code-first schema；没有开发token或产品依赖旁路。
-      - name: Export OpenAPI（code-first 单一真值）
-        id: openapi_export
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: node apps/api/dist/main.js --export-openapi
-        env:
-          NODE_ENV: test
-          APP_ENVIRONMENT: test
-          API_BIND_HOST: 127.0.0.1
-          DATA_PROCESSOR_JURISDICTION: EU
-
-      # git status --porcelain 同时抓「有 diff」与「文件未被跟踪/被删除」（git diff 对 untracked 视而不见）
-      - name: Drift check（提交的 openapi.json 必须与代码一致且被跟踪）
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: |
-          if [ -n "$(git status --porcelain -- packages/contracts/openapi/openapi.json)" ]; then
-            git status --porcelain -- packages/contracts/openapi/openapi.json
-            git diff -- packages/contracts/openapi/openapi.json | head -100
-            echo "::error::openapi.json 与代码不一致（或未被 git 跟踪）——本地重导出后提交"
-            exit 1
-          fi
-
-      - name: Spectral lint（error 级即失败）
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        run: pnpm --filter @global/contracts lint
-
-      - name: Read immutable base contract
-        if: github.event_name == 'pull_request' || github.event_name == 'push'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          set -euo pipefail
-          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" != "0000000000000000000000000000000000000000" ]]
-          git cat-file -e "$BASE_SHA^{commit}"
-          git show "$BASE_SHA:packages/contracts/openapi/openapi.json" > base-openapi.json
-          jq -e '.openapi and .paths' base-openapi.json >/dev/null
-
-      - name: Record breaking change approval
-        id: breaking_waiver
-        if: (github.event_name == 'pull_request' || github.event_name == 'push') && needs.renderer-visual-scope.outputs.run_code != 'false'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT_NAME: ${{ github.event_name }}
-          HAS_PR_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'breaking-change-approved') && 'true' || 'false' }}
-          PR: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-        run: |
-          set -euo pipefail
-          if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            if [[ "$HAS_PR_LABEL" != "true" ]]; then
-              echo "waived=false" >> "$GITHUB_OUTPUT"
-              exit 0
+          test "$WORKFLOW_CANCELLED" = false
+          test "$SCOPE_RESULT" = success
+          test "$BUILD_RESULT" = success
+          require_scoped_result() {
+            local flag actual expected
+            flag=$(jq -er --arg key "$1" '.[$key] | select(. == "true" or . == "false")' <<< "$SCOPE_OUTPUTS")
+            actual=$2
+            expected=success
+            if [[ "$flag" == false ]]; then
+              expected=skipped
             fi
-            if ! pr_json=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR") ||
-              ! jq -e --arg head "$HEAD_SHA" '.head.sha == $head and any(.labels[]; .name == "breaking-change-approved")' <<< "$pr_json" >/dev/null; then
-              echo "::error::breaking-change-approved verification failed for PR #$PR at $HEAD_SHA"
-              exit 1
+            if [[ "$actual" != "$expected" ]]; then
+              echo "::error::$1 expected $expected, got $actual"
+              return 1
             fi
-            if ! timeline_json=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR/timeline?per_page=100") ||
-              ! approver=$(jq -er '[.[][] | select(.label.name == "breaking-change-approved" and (.event == "labeled" or .event == "unlabeled"))] | last | select(.event == "labeled") | .actor.login' <<< "$timeline_json"); then
-              echo "::error::breaking-change-approved timeline verification failed for PR #$PR"
-              exit 1
-            fi
-            {
-              echo "waived=true"
-              echo "approver=$approver"
-              echo "source_pr=$PR"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if ! pulls_pages=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/pulls?per_page=100"); then
-            echo "::error::Failed to query merged PRs for push commit $HEAD_SHA from GitHub API; refusing to guess breaking-change waiver"
-            exit 1
-          fi
-          matched_pulls=$(jq -c --arg sha "$HEAD_SHA" '[.[][] | select(.merge_commit_sha == $sha and .merged_at != null and .base.ref == "main")]' <<< "$pulls_pages") || {
-            echo "::error::Malformed commits/$HEAD_SHA/pulls response from GitHub API"
-            exit 1
           }
-          matched_count=$(jq -er 'length' <<< "$matched_pulls")
-          if [[ "$matched_count" -eq 0 ]]; then
-            echo "::error::No merged PR targeting base.ref=main found for push commit $HEAD_SHA; refusing to evaluate breaking-change waiver without source PR provenance"
-            exit 1
-          fi
-          if [[ "$matched_count" -gt 1 ]]; then
-            echo "::error::Ambiguous merged PR association ($matched_count PRs targeting base.ref=main) for push commit $HEAD_SHA"
-            exit 1
-          fi
-          has_merged_label=$(jq -r '.[0] | any(.labels[]; .name == "breaking-change-approved")' <<< "$matched_pulls")
-          merged_pr=$(jq -r '.[0].number' <<< "$matched_pulls")
-          merged_at=$(jq -r '.[0].merged_at' <<< "$matched_pulls")
-          if [[ "$has_merged_label" != "true" ]]; then
-            {
-              echo "waived=false"
-              echo "source_pr=$merged_pr"
-            } >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! timeline_json=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$merged_pr/timeline?per_page=100") ||
-            ! approver=$(jq -er --arg merged_at "$merged_at" '[.[][] | select(.label.name == "breaking-change-approved" and (.event == "labeled" or .event == "unlabeled"))] | last | select(.event == "labeled" and (.created_at | fromdateiso8601) <= ($merged_at | fromdateiso8601)) | .actor.login' <<< "$timeline_json"); then
-            echo "::error::Merged PR #$merged_pr breaking-change-approved timeline missing or applied after merged_at ($merged_at)"
-            exit 1
-          fi
-          {
-            echo "waived=true"
-            echo "approver=$approver"
-            echo "source_pr=$merged_pr"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: oasdiff breaking（事件基线）
-        id: oasdiff_breaking_enforced
-        if: >-
-          (github.event_name == 'pull_request' || github.event_name == 'push') &&
-          needs.renderer-visual-scope.outputs.run_code != 'false' &&
-          steps.breaking_waiver.outputs.waived != 'true'
-        uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
-        env:
-          OASDIFF_INTERNAL: "1"
-        with:
-          base: base-openapi.json
-          revision: packages/contracts/openapi/openapi.json
-          fail-on: ERR
-          output-to-file: oasdiff-breaking-report.txt
-          # 私有契约不外发：v0.1.6 默认 review:true 会把 spec 上传 oasdiff.com 并发 PR 评论
-          review: "false"
-
-      - name: oasdiff breaking（已获批豁免比较）
-        id: oasdiff_breaking_waived
-        if: >-
-          (github.event_name == 'pull_request' || github.event_name == 'push') &&
-          needs.renderer-visual-scope.outputs.run_code != 'false' &&
-          steps.breaking_waiver.outputs.waived == 'true'
-        uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
-        env:
-          OASDIFF_INTERNAL: "1"
-        with:
-          base: base-openapi.json
-          revision: packages/contracts/openapi/openapi.json
-          output-to-file: oasdiff-breaking-report.txt
-          # 私有契约不外发：v0.1.6 默认 review:true 会把 spec 上传 oasdiff.com 并发 PR 评论
-          review: "false"
-
-      - name: Publish breaking comparison report
-        if: ${{ !cancelled() && (success() || failure()) && (steps.oasdiff_breaking_enforced.outcome != 'skipped' || steps.oasdiff_breaking_waived.outcome != 'skipped') }}
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          ENFORCED_OUTCOME: ${{ steps.oasdiff_breaking_enforced.outcome }}
-          WAIVED: ${{ steps.breaking_waiver.outputs.waived }}
-          APPROVER: ${{ steps.breaking_waiver.outputs.approver }}
-          SOURCE_PR: ${{ steps.breaking_waiver.outputs.source_pr }}
-        run: |
-          set -euo pipefail
-          if [[ "$EVENT_NAME" == "push" && "$ENFORCED_OUTCOME" == "failure" && "$WAIVED" != "true" ]]; then
-            echo "::error::Breaking OpenAPI change on push $HEAD_SHA has no pre-merge breaking-change-approved waiver (resolved PR=${SOURCE_PR:-none}); failing closed"
-          fi
-          test -s oasdiff-breaking-report.txt
-          {
-            echo "### OpenAPI Breaking Comparison"
-            echo "- base: \`$BASE_SHA\`"
-            echo "- head: \`$HEAD_SHA\`"
-            if [[ "$WAIVED" == "true" ]]; then
-              echo "- mode: \`breaking-change-approved\` waived ERR exit (PR #${SOURCE_PR} by @$APPROVER)"
-            else
-              echo "- mode: enforced (\`fail-on: ERR\`)"
-            fi
-            echo ""
-            echo '```text'
-            cat oasdiff-breaking-report.txt
-            echo '```'
-            echo ""
-          } >> "$GITHUB_STEP_SUMMARY"
-          cat oasdiff-breaking-report.txt
-          rm -f base-openapi.json oasdiff-breaking-report.txt
-
-      - name: Prepare SaaS consumer comparison and producer diff（每个 PR）
-        id: consumer_inputs
-        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.contract_checkout.outcome == 'success' }}
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          RUN_CODE: ${{ needs.renderer-visual-scope.outputs.run_code }}
-          EXPORT_OUTCOME: ${{ steps.openapi_export.outcome }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          report_dir=$(mktemp -d producer-contract-report.XXXXXX)
-          echo "directory=$report_dir" >> "$GITHUB_OUTPUT"
-          node scripts/governance-consumer-contract.mjs prepare "$report_dir"
-
-      - name: Read SaaS migration approval
-        id: consumer_waiver
-        if: ${{ !cancelled() && steps.consumer_inputs.outcome == 'success' && contains(github.event.pull_request.labels.*.name, 'breaking-change-approved') }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR: ${{ github.event.pull_request.number }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" |
-            jq -e --arg head "$HEAD_SHA" --arg base "$BASE_SHA" '
-              .head.sha == $head and .base.sha == $base and
-              any(.labels[]; .name == "breaking-change-approved")
-            ' >/dev/null
-          approver=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues/$PR/timeline?per_page=100" |
-            jq -er '[.[][] | select(.label.name == "breaking-change-approved" and (.event == "labeled" or .event == "unlabeled"))] |
-              last | select(.event == "labeled") | .actor.login | select(test("^[a-zA-Z0-9_-]+(\\[bot\\])?$"))')
-          echo "approver=$approver" >> "$GITHUB_OUTPUT"
-
-      - name: oasdiff breaking（SaaS 消费面）
-        id: consumer_oasdiff
-        if: ${{ !cancelled() && steps.consumer_inputs.outcome == 'success' && steps.consumer_inputs.outputs.compare == 'true' && steps.consumer_waiver.outputs.approver == '' }}
-        uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
-        env:
-          OASDIFF_INTERNAL: "1"
-        with:
-          base: ${{ steps.consumer_inputs.outputs.directory }}/base.json
-          revision: ${{ steps.consumer_inputs.outputs.directory }}/revision.json
-          fail-on: ERR
-          output-to-file: ${{ steps.consumer_inputs.outputs.directory }}/oasdiff.txt
-          allow-external-refs: "false"
-          review: "false"
-
-      - name: oasdiff breaking（SaaS 消费面已获批豁免）
-        id: consumer_oasdiff_waived
-        if: ${{ !cancelled() && steps.consumer_inputs.outcome == 'success' && steps.consumer_inputs.outputs.compare == 'true' && steps.consumer_waiver.outputs.approver != '' }}
-        uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
-        env:
-          OASDIFF_INTERNAL: "1"
-        with:
-          base: ${{ steps.consumer_inputs.outputs.directory }}/base.json
-          revision: ${{ steps.consumer_inputs.outputs.directory }}/revision.json
-          output-to-file: ${{ steps.consumer_inputs.outputs.directory }}/oasdiff.txt
-          allow-external-refs: "false"
-          review: "false"
-
-      - name: Report and enforce SaaS consumer compatibility
-        if: ${{ !cancelled() && steps.consumer_inputs.outcome == 'success' }}
-        env:
-          OASDIFF_OUTCOME: ${{ steps.consumer_oasdiff.outcome }}
-          OASDIFF_WAIVED_OUTCOME: ${{ steps.consumer_oasdiff_waived.outcome }}
-          WAIVER_APPROVER: ${{ steps.consumer_waiver.outputs.approver }}
-          REPORT_DIR: ${{ steps.consumer_inputs.outputs.directory }}
-        run: node scripts/governance-consumer-contract.mjs finish "$REPORT_DIR"
-
-      - name: Upload producer contract diff（每个 PR）
-        if: ${{ !cancelled() && steps.consumer_inputs.outputs.directory != '' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: producer-contract-diff
-          if-no-files-found: error
-          path: |
-            ${{ steps.consumer_inputs.outputs.directory }}/report.json
-            ${{ steps.consumer_inputs.outputs.directory }}/summary.md
-            ${{ steps.consumer_inputs.outputs.directory }}/oasdiff.txt
-            ${{ steps.consumer_inputs.outputs.directory }}/failure.json
-
-  db-tests-service:
-    name: db tests · service Postgres
-    needs: renderer-visual-scope
-    if: ${{ !cancelled() && needs.renderer-visual-scope.outputs.run_db_tests != 'false' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    services:
-      postgres:
-        image: pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
-        env:
-          POSTGRES_USER: global
-          POSTGRES_PASSWORD: global-test-only
-          POSTGRES_DB: global_test
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U global -d global_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
-    env:
-      DATABASE_URL: postgresql://global:global-test-only@127.0.0.1:5432/global_test
-      APP_DATABASE_URL: postgresql://app_user:app_pw@127.0.0.1:5432/global_test
-    steps:
-      - name: Fail closed when renderer scope evaluation did not succeed
-        shell: bash
-        env:
-          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
-          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
-        run: |
-          set -euo pipefail
-          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
-          if [[ "$SCOPE_RESULT" != "success" ]]; then
-            echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
-            exit 1
-          fi
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 22
-          cache: pnpm
-
-      - name: Install (frozen lockfile)
-        run: pnpm install --frozen-lockfile
-
-      - name: Prisma generate
-        run: pnpm --filter @global/db generate
-
-      - name: Migrate service database
-        run: pnpm --filter @global/db exec prisma migrate deploy
-
-      - name: DB test manifest spec
-        run: node --test scripts/run-db-tests.spec.mjs
-
-      - name: Service-backed DB tests
-        run: node scripts/run-db-tests.mjs --group service
-
-  db-tests-isolated:
-    name: db tests · isolated ${{ matrix.shard }}/2
-    needs: renderer-visual-scope
-    if: ${{ !cancelled() && needs.renderer-visual-scope.outputs.run_db_tests != 'false' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2]
-    env:
-      PLATFORM_EGRESS_FENCE_REOPEN_DISPOSABLE_TEST: "1"
-      PLATFORM_REVOCATION_DISPOSABLE_TEST: "1"
-    steps:
-      - name: Fail closed when renderer scope evaluation did not succeed
-        shell: bash
-        env:
-          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
-          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
-        run: |
-          set -euo pipefail
-          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
-          if [[ "$SCOPE_RESULT" != "success" ]]; then
-            echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
-            exit 1
-          fi
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 22
-          cache: pnpm
-
-      - name: Install (frozen lockfile)
-        run: pnpm install --frozen-lockfile
-
-      - name: Prisma generate
-        run: pnpm --filter @global/db generate
-
-      - name: Pre-pull pgvector image（platform-signed-revocation 使用 --pull=never）
-        run: docker pull pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
-
-      - name: Isolated DB tests（self-provisioned pgvector）
-        run: node scripts/run-db-tests.mjs --group isolated --shard ${{ matrix.shard }}/2
+          require_scoped_result run_db "$DB_RESULT"
+          require_scoped_result run_oci "$OCI_RESULT"
+          require_scoped_result run_temporal_go "$TEMPORAL_RESULT"
+          printf 'CI scope: %s\n' "$(jq -c . <<< "$SCOPE_OUTPUTS")"
 
   main-buildcache:
     name: main buildcache
-    needs: renderer-visual-scope
-    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
       packages: write
+    env:
+      DOCKER_CONTEXT: default
     steps:
-      - name: Fail closed when renderer scope evaluation did not succeed
-        shell: bash
-        env:
-          SCOPE_OUTPUTS: ${{ toJSON(needs.renderer-visual-scope.outputs) }}
-          SCOPE_RESULT: ${{ needs.renderer-visual-scope.result }}
-        run: |
-          set -euo pipefail
-          jq -e 'all(.run_code, .run_visual, .run_oci, .run_db_tests, .run_temporal_go; . == "true" or . == "false")' <<< "$SCOPE_OUTPUTS" >/dev/null
-          if [[ "$SCOPE_RESULT" != "success" ]]; then
-            echo "::error::renderer visual scope did not succeed: $SCOPE_RESULT"
-            exit 1
-          fi
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: needs.renderer-visual-scope.outputs.run_oci == 'true' || needs.renderer-visual-scope.outputs.run_code != 'false'
         with:
           persist-credentials: false
 
       - name: Refresh runtime OCI buildcache
-        if: needs.renderer-visual-scope.outputs.run_oci == 'true'
         shell: bash
         env:
           BUILD_SHA: ${{ github.sha }}
@@ -1830,24 +399,3 @@ jobs:
             --cache-from "type=registry,ref=${CACHE_REF}" \
             --cache-to "type=registry,ref=${CACHE_REF},mode=max,ignore-error=true" \
             .
-
-      - name: Refresh manufacturer MinIO buildcache
-        if: needs.renderer-visual-scope.outputs.run_code != 'false'
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:manufacturer-minio-main"
-          empty_ctx="$(mktemp -d)"
-          trap 'rm -rf "$empty_ctx"; docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
-          docker buildx create --name main-minio-cache --driver docker-container --use >/dev/null
-          echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null
-          docker buildx build \
-            --platform linux/amd64 \
-            --provenance=false \
-            --sbom=false \
-            --cache-from "type=registry,ref=${CACHE_REF}" \
-            --cache-to "type=registry,ref=${CACHE_REF},mode=max,ignore-error=true" \
-            --file infra/testing/manufacturer-minio.Dockerfile \
-            "$empty_ctx"

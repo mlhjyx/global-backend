@@ -1,6 +1,6 @@
 # scripts/metrics — 只读度量脚手架（P0 第一、二波）
 
-配套文档：`docs/metrics/metric-dictionary.md`（指标口径唯一来源）、`docs/metrics/frame-registry.md`（19 法域 frame 矩阵）、`evals/golden-discovery/README.md`（金标抽样与登记）、`docs/evidence/2026-11-09-funnel-baseline.md` / 历史记录（时点证据）。
+配套文档：`docs/metrics/metric-dictionary.md`（指标口径唯一来源）、`docs/metrics/frame-registry.md`（19 法域 frame 矩阵）、`evals/golden-discovery/README.md`（金标抽样与登记）。
 
 | 脚本 | 用途 | 依赖 |
 | --- | --- | --- |
@@ -38,16 +38,6 @@ node scripts/metrics/reply-rate.mjs --check statement.txt
 ```
 
 `capture-recapture` 的 CSV 需表头，可用列：`name`、`country`、`domain`、`registry_id`（至少一列）。匹配是 ch01 §3.4.3 Splink 流水线的确定性第一段；两 frame 用 Chapman（`m11 < 5` 不出 N̂），三 frame 用 log-linear（两两交集 < 5 阻断、< 25 警告、模型跨度 > 30% 只报范围）。
-
-## 测试
-
-```bash
-node --test 'scripts/metrics/**/*.test.mjs'
-# 等价（在 Node 测试运行器支持目录参数的版本上）：node --test scripts/metrics/
-cd scripts/metrics && node --test
-```
-
-本机 Node v22.23.1 的 `node --test` 不接受目录参数（会当作模块加载而报 MODULE_NOT_FOUND）；用上面两条等价命令。测试同时被 `scripts/governance-contracts.spec.mjs` 导入，可由 `pnpm governance:test` 在本地执行。
 
 ## 纪律
 

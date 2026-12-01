@@ -15,7 +15,7 @@
 
 ## 2. 前置
 
-1. 数据库已应用迁移 `20261101010000_platform_egress_fence_reopen`，且运行镜像的 `migration_revision` 与库中最新的已完成迁移一致（否则 API 会报 `MIGRATION_REVISION_MISMATCH`）。迁移与换镜像必须在同一窗口，见 [Compose 项目名迁移](compose-project-migration.md) 与工作区 RUNBOOK「换后端运行时镜像」。
+1. 数据库已应用迁移 `20261101010000_platform_egress_fence_reopen`，且运行镜像的 `migration_revision` 与库中最新的已完成迁移一致（否则 API 会报 `MIGRATION_REVISION_MISMATCH`）。迁移与换镜像必须在同一窗口，见 [Compose 项目名迁移](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/backend/compose-project-migration.md) 与工作区 RUNBOOK「换后端运行时镜像」。
 2. 已知要重开的围栏对应的撤销回执：`issuer`、`revocation_jti`、`fence_sequence`，以及当前 `generation`。只读核对（owner 连接）：
 
 ```sql

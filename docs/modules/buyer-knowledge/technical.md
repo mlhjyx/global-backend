@@ -36,7 +36,7 @@
 - 信号：TED/openFDA/SAM/海关（Comtrade 国家级）；共享源 ingest-once（指纹 × 6h 窗口）。
 - 背调（新）：Temporal workflow 多源并行（searxng/Google Maps/Wayback/WHOIS/官网/社媒/平台），每源限速与缓存，证据入库 `field_evidence` + 背调报告表（新）。
 
-渠道目录按渠道分页召回，优先使用通过审核的企业记录。写入共享绿色事实前核验来源许可与记录内容版本。有效官网证据优先，过期时允许仍有效的目录事实补位。命中目录候选后仍走受控网站核查。未验证展会继续停用，撤销后的存量回收与共享投影重试仍待验证。[渠道变更](../../roadmap/changelog.md#2026-11-27--featchannels-补齐本地展会清单与共享企业事实验证-1132)
+渠道目录按渠道分页召回，优先使用通过审核的企业记录。写入共享绿色事实前核验来源许可与记录内容版本。有效官网证据优先，过期时允许仍有效的目录事实补位。命中目录候选后仍走受控网站核查。未验证展会继续停用，撤销后的存量回收与共享投影重试仍待验证。[渠道变更](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/roadmap/changelog.md#2026-11-27--featchannels-%E8%A1%A5%E9%BD%90%E6%9C%AC%E5%9C%B0%E5%B1%95%E4%BC%9A%E6%B8%85%E5%8D%95%E4%B8%8E%E5%85%B1%E4%BA%AB%E4%BC%81%E4%B8%9A%E4%BA%8B%E5%AE%9E%E9%AA%8C%E8%AF%81-1132)
 
 ## 5. 实现状态与缺口
 

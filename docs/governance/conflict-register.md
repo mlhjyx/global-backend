@@ -156,8 +156,8 @@ ExecutionAuthority
 | `DEC-FE-P4-006` | AI/Evidence/Approval/执行授权控制链 | `APPROVED_AT_GATE_4` | `OWN-PRODUCT` | [AI 与人工控制](../frontend/08-ai-approval-evidence-and-human-control.md) |
 | `DEC-FE-P4-007` | Semantic Token、组件合同、设计资产/Copy ID 治理 | `APPROVED_AT_GATE_4` | `OWN-DESIGN` | [设计系统](../frontend/09-design-system-and-content-guidelines.md) + [微文案](../design/content-and-microcopy-catalog.md) |
 | `DEC-FE-P4-008` | WCAG 2.2 AA、响应式/i18n/性能进入发布门 | `APPROVED_AT_GATE_4` | `OWN-DESIGN` | [a11y/性能/i18n](../frontend/10-responsive-accessibility-and-performance.md) |
-| `DEC-FE-P4-009` | analytics 分层、隐私门和反指标 | `APPROVED_AT_GATE_4` | `OWN-DATA-PRIVACY` | [分析/测试](../frontend/12-analytics-testing-and-release-evidence.md) |
-| `DEC-FE-P4-010` | Release Bundle 与发布后学习 | `APPROVED_AT_GATE_4` | `OWN-QA-EVIDENCE` | [发布证据](../frontend/12-analytics-testing-and-release-evidence.md#7-release-bundle-schema) |
+| `DEC-FE-P4-009` | analytics 分层、隐私门和反指标 | `APPROVED_AT_GATE_4` | `OWN-DATA-PRIVACY` | [分析/测试](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/12-analytics-testing-and-release-evidence.md) |
+| `DEC-FE-P4-010` | Release Bundle 与发布后学习 | `APPROVED_AT_GATE_4` | `OWN-QA-EVIDENCE` | [发布证据](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/12-analytics-testing-and-release-evidence.md#7-release-bundle-schema) |
 | `DEC-FE-P4-011` | 模块复用全局模式，例外需登记 | `APPROVED_AT_GATE_4` | `OWN-DOC-GOV` | [前端规范使用规则](../frontend/README.md#4-使用规则) |
 
 本节保留当前批准结论；完整审批 provenance 由 Git/PR 历史承担。
@@ -248,10 +248,10 @@ ExecutionAuthority
 
 | Decision ID | 批准内容 | 状态 | Decision Owner | 唯一回写位置 |
 |---|---|---|---|---|
-| `DEC-AIDEV-001` | 批准 AI 辅助开发运行模型、非技术需求与业务验收、记忆/知识事实优先级和受控工具试点门；默认每个 PR 最终合并仍需产品负责人明确授权，后续精确范围决定可以建立独立审查后自动合并例外 | `APPROVED_AT_GATE_AIDEV_1` | `OWN-PRODUCT` | [AI 辅助开发协作入口](../ai-development/README.md) |
-| `DEC-AIDEV-002` | 批准受控 MCP Memory 第一阶段：固定本机版本、普通会话只读、`memoryctl` 候选/原子晋升/备份/审计与非技术合并决策卡（决策卡部分 2026-09-21 由 `DEC-AIDEV-004` 取代）；不把记忆升级为项目真值，旧写入会话排空前不执行首次晋升 | `APPROVED_AT_GATE_AIDEV_1` | `OWN-PRODUCT` | [记忆、知识与派生认知政策](../ai-development/memory-and-context-policy.md) |
-| `DEC-AIDEV-003` | 批准四 PR 的 AI 记忆与代码智能实施计划：ContractGraph 补动态契约，CodeGraph 仅作受控静态试点，运行证据关闭静态推断；本计划各 PR 在独立只读审查通过、CI 全绿、审查线程清零且基于最新 main 后由 Codex 合并，无需逐 PR 重复授权；不授权生产观测、产品范围变化或把派生图升级为真值 | `APPROVED_AT_GATE_AIDEV_1` | `OWN-PRODUCT` | [代码智能使用与边界](../ai-development/code-intelligence.md) |
-| `DEC-AIDEV-004` | 常规 PR 的常设合并授权：开发代理对每个 PR 做独立审查（发现问题先修复并重验），在必需检查于当前 head 全绿、审查线程清零，且 PR 与最新 main 的组合已在本地复核（`governance:verify`、`docs:verify`；Copy 指纹是 2026-09-21 原要求，2026-11-26 随该门禁退役结束）后可直接合并，无需逐 PR 重复授权；PR 正文以不经机器解析的「给产品负责人的说明」取代非技术合并决策卡。不授权 ruleset/仓库设置/权限变更、部署与发布、付费调用或产品范围变化；产品负责人可随时撤回或对单个 PR 另行指示。**部分条件由 DEC-AIDEV-005 修改。** | `APPROVED` | `OWN-PRODUCT` | [AI 辅助开发运行模型 §3.4](../ai-development/operating-model.md) |
+| `DEC-AIDEV-001` | 批准 AI 辅助开发运行模型、非技术需求与业务验收、记忆/知识事实优先级和受控工具试点门；默认每个 PR 最终合并仍需产品负责人明确授权，后续精确范围决定可以建立独立审查后自动合并例外 | `APPROVED_AT_GATE_AIDEV_1` | `OWN-PRODUCT` | [AI 辅助开发协作入口](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/ai-development/README.md) |
+| `DEC-AIDEV-002` | 批准受控 MCP Memory 第一阶段：固定本机版本、普通会话只读、`memoryctl` 候选/原子晋升/备份/审计与非技术合并决策卡（决策卡部分 2026-09-21 由 `DEC-AIDEV-004` 取代）；不把记忆升级为项目真值，旧写入会话排空前不执行首次晋升 | `APPROVED_AT_GATE_AIDEV_1` | `OWN-PRODUCT` | [记忆、知识与派生认知政策](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/ai-development/memory-and-context-policy.md) |
+| `DEC-AIDEV-003` | 批准四 PR 的 AI 记忆与代码智能实施计划：ContractGraph 补动态契约，CodeGraph 仅作受控静态试点，运行证据关闭静态推断；本计划各 PR 在独立只读审查通过、CI 全绿、审查线程清零且基于最新 main 后由 Codex 合并，无需逐 PR 重复授权；不授权生产观测、产品范围变化或把派生图升级为真值 | `APPROVED_AT_GATE_AIDEV_1` | `OWN-PRODUCT` | [代码智能使用与边界](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/ai-development/code-intelligence.md) |
+| `DEC-AIDEV-004` | 常规 PR 的常设合并授权：开发代理对每个 PR 做独立审查（发现问题先修复并重验），在必需检查于当前 head 全绿、审查线程清零，且 PR 与最新 main 的组合已在本地复核（`governance:verify`、`docs:verify`；Copy 指纹是 2026-09-21 原要求，2026-11-26 随该门禁退役结束）后可直接合并，无需逐 PR 重复授权；PR 正文以不经机器解析的「给产品负责人的说明」取代非技术合并决策卡。不授权 ruleset/仓库设置/权限变更、部署与发布、付费调用或产品范围变化；产品负责人可随时撤回或对单个 PR 另行指示。**部分条件由 DEC-AIDEV-005 修改。** | `APPROVED` | `OWN-PRODUCT` | [AI 辅助开发运行模型 §3.4](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/ai-development/operating-model.md) |
 | `DEC-AIDEV-005` | 2026-12-01 产品负责人批准精简 PR。常规 PR 由作者 Agent 自查 diff，当前 head 的必需检查全绿即可按常设授权合并。规则集 strict 保证候选与最新 main 的组合通过检查，本地检查按改动范围选择。涉及登录与权限、资金与计费、删除或迁移数据、数据库迁移、CI／门禁／发布或安全的高风险 PR，须由一个不同模型的非作者独立审查一轮并在 PR 留确认评论，发现的问题由作者修复、主控核实。PR 正文按「改了什么」「怎么验证的」「风险与没做的」三节填写。规则集、仓库设置与权限、部署发布、付费调用及产品范围变更仍须单独授权。 | `APPROVED` | `OWN-PRODUCT` | [CI / 审查与合并流程](../backend/ci-merge-automation.md) |
 
 ## 11.1 PRD 4.0 待拍板项 PRD4-D1…D19（2026-10-14 登记）

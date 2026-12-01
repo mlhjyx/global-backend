@@ -91,7 +91,7 @@ DI-0 提供独立设计合同，M1-d 提供 `copyBundleSet`；M1-e-B 已通过 *
 - **图片**：`{ assetId, variantId, usage, focalPoint, altKey }`——`variantId` 显式指定用哪个派生尺寸，Renderer **不自行选"最新图"**；`altKey` 走 CopyBundle 键间接层。
 - **视频**：固定 `video / poster / caption` 三个 variant + `autoplay / muted / loop / playsInline` + **`reducedMotionFallback`**（用户 prefers-reduced-motion 时降级为静态 poster）。
 - **产品/服务**：ProductGrid / ProductShowcaseAlt 用 `{ offeringRef, snapshotRef, textKey }`——`offeringRef` 指向唯一产品真相源，`snapshotRef` 冻结发布期快照，**不在 SiteSpec 里复制第二套产品数据**。
-- **人工编辑 provenance**：所有人工编辑保存 `{ source, editor, locked, claimRefs, prompt/model provenance }`；物化 SiteSpec 可以简洁，但 **ReleaseManifest 必须可追溯**（见 [05](05-deployment-hosting.md)/[09](09-m1-implementation-design.md)）。
+- **人工编辑 provenance**：所有人工编辑保存 `{ source, editor, locked, claimRefs, prompt/model provenance }`；物化 SiteSpec 可以简洁，但 **ReleaseManifest 必须可追溯**（见 [05](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/05-deployment-hosting.md)/[09](09-m1-implementation-design.md)）。
 
 ## 5. v1 组件清单（section 级 55 个，ADR-015 / D12 封闭库）
 
@@ -193,7 +193,7 @@ M1-f 确定性 QA 增 genericness 检查，避免"千篇一律"。建议阈值�
 ## 11. 共享契约目录与设计智能契约（DI-0 as-built + M1-e/f 消费边界）
 
 > 本节把 SiteSpec 之外的**衍生共享契约**收进同一处（`packages/contracts/src/site-builder/`）。DI-0/#164 已落地 DesignSourceManifest/Observation/Rule、DesignDNA、TemplateFamily、DesignBrief、DesignEvaluation 与静态 DesignCatalog 的类型、运行时 fail-closed validator 和确定性 digest。M1-e-B 已发布六个 approved Family、Blueprint、StylePreset 与 DemoVisualPack，并由 DesignBrief、assembly 和 Renderer 消费；只有 DesignEvaluation 的运行时生产留在 M1-f。DesignBrief 深入用途见 [03-agents.md](03-agents.md)，落地分期见 [09-m1-implementation-design.md](09-m1-implementation-design.md)。
-> **领域语义真值分工（防双真值）**：设计领域模型（DesignDNA / TemplateFamily / Blueprint / DesignBrief / DesignEvaluation 的完整定义·关系·状态）以 [13-design-domain-model.md](13-design-domain-model.md) 为准；模型档四态路由以 [10-model-selection-study.md](10-model-selection-study.md) §0.2 为准；媒体契约以 [14-media-foundation-mf0.md](14-media-foundation-mf0.md) 为准。本节 §11.2/11.3/11.5 只做**契约包视角**摘要；精确可执行字段与 validator 以 `@global/contracts` 为准，与 13/10 同源，**改一处即改两处，勿让其漂移**。
+> **领域语义真值分工（防双真值）**：设计领域模型（DesignDNA / TemplateFamily / Blueprint / DesignBrief / DesignEvaluation 的完整定义·关系·状态）以 [13-design-domain-model.md](13-design-domain-model.md) 为准；模型档四态路由以 [10-model-selection-study.md](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/10-model-selection-study.md) §0.2 为准；媒体契约以 [14-media-foundation-mf0.md](14-media-foundation-mf0.md) 为准。本节 §11.2/11.3/11.5 只做**契约包视角**摘要；精确可执行字段与 validator 以 `@global/contracts` 为准，与 13/10 同源，**改一处即改两处，勿让其漂移**。
 
 ### 11.1 Contracts 目录布局（v3.2 §25.1 回写）
 
@@ -287,4 +287,4 @@ export type ModelProfile =
   | 'moderation.media' | 'embedding.private';
 ```
 
-路由四态 = `currentRoute`（现役 as-built）/ `evaluatedCandidate` / `targetCandidate` / `promotedRoute` + `deterministicFallback`；候选晋升**只经评测，非采购承诺**。deepseek 一律**显式 `v4-pro` / `v4-flash`**（`chat`/`reasoner` 别名官方 2026-07-24 关停）。[as-built] `apps/api/src/site-builder/agents/task-routes.ts` 现有 **7 个 task**（`brand_profile / copy / design_spec / assemble / assembly_fix / qa_summarize / seo_review`）；MODEL-0 把 `task → model string` 改为 `task → profile + task budget`。详见 [03-agents.md](03-agents.md) 与 [10-model-selection-study.md](10-model-selection-study.md)。
+路由四态 = `currentRoute`（现役 as-built）/ `evaluatedCandidate` / `targetCandidate` / `promotedRoute` + `deterministicFallback`；候选晋升**只经评测，非采购承诺**。deepseek 一律**显式 `v4-pro` / `v4-flash`**（`chat`/`reasoner` 别名官方 2026-07-24 关停）。[as-built] `apps/api/src/site-builder/agents/task-routes.ts` 现有 **7 个 task**（`brand_profile / copy / design_spec / assemble / assembly_fix / qa_summarize / seo_review`）；MODEL-0 把 `task → model string` 改为 `task → profile + task budget`。详见 [03-agents.md](03-agents.md) 与 [10-model-selection-study.md](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/10-model-selection-study.md)。

@@ -7,10 +7,10 @@
 
 | 门 | 位置 | 阻断条件 | 基线 | owner |
 |---|---|---|---|---|
-| G1 Prisma schema⇄migrations 漂移 | `build-test-pg` · `Prisma drift gate` | datamodel 与迁移链有任何未登记差异 | `packages/db/prisma/drift-baseline.json`（110 条，见 [prisma-schema-drift.md](prisma-schema-drift.md)） | P5c-BE-30/31 |
-| G2 迁移命名与 checksum | `build-test-pg` · `Migration integrity gate` | 目录名不合规 / 新增时间戳撞车 / `_prisma_migrations.checksum` ≠ 文件 sha256 / 存在失败或回滚行 | `docs/governance/ci-baselines/g2-migration-integrity.json`（历史撞车组） | P6-CI-01 |
-| G5 RLS/租户目录 | `build-test-pg` · `RLS catalog gate` | 带 `workspace_id` 的表缺 ENABLE+FORCE RLS 或策略；无 `workspace_id` 的表未在目录登记；`app_user` 默认表权限不是只读 | `docs/governance/ci-baselines/g5-rls-catalog.json`（platform_table / owner_only / rls_enforced 三类目录） | P6-CI-07 |
-| G17 Raw SQL 安全约束 | `build-test-core` · `Unsafe raw SQL gate（G17）` | 生产代码 `$queryRawUnsafe`/`$executeRawUnsafe` 超过每文件基线且无 `unsafe-reason:` 注释；基线文件消失未清条目 | `docs/governance/ci-baselines/g17-unsafe-raw-sql.json`（34 处 / 13 文件） | P6-CI-01 |
+| G1 Prisma schema⇄migrations 漂移 | `Database checks` · `Prisma drift gate` | datamodel 与迁移链有任何未登记差异 | `packages/db/prisma/drift-baseline.json`（见 [prisma-schema-drift.md](prisma-schema-drift.md)） | P5c-BE-30/31 |
+| G2 迁移命名与 checksum | `Database checks` · `Migration integrity gate` | 目录名不合规 / 新增时间戳撞车 / `_prisma_migrations.checksum` ≠ 文件 sha256 / 存在失败或回滚行 | `docs/governance/ci-baselines/g2-migration-integrity.json`（历史撞车组） | P6-CI-01 |
+| G5 RLS/租户目录 | `Database checks` · `RLS catalog gate` | 带 `workspace_id` 的表缺 ENABLE+FORCE RLS 或策略；无 `workspace_id` 的表未在目录登记；`app_user` 默认表权限不是只读 | `docs/governance/ci-baselines/g5-rls-catalog.json`（platform_table / owner_only / rls_enforced 三类目录） | P6-CI-07 |
+| G17 Raw SQL 安全约束 | `API build and contracts` · `Unsafe raw SQL gate（G17）` | 生产代码 `$queryRawUnsafe`/`$executeRawUnsafe` 超过每文件基线且无 `unsafe-reason:` 注释；基线文件消失未清条目 | `docs/governance/ci-baselines/g17-unsafe-raw-sql.json` | P6-CI-01 |
 
 ## 本地复现
 
@@ -37,17 +37,3 @@ G2/G5 都会向目标库 `migrate deploy`，脚本只接受一次性库名（`*_
 - **条目不再适用**（文件已拆分/表已删/撞车已修/函数已降复杂度）：必须删除条目，否则门红（ratchet）。
 - **到期**：`expiresAt` 早于当天即红；续期要在 PR 里说明为什么还不能修。
 - 基线重生成：G2/G5 `--write-baseline`（只用于首次落地或批量变更，评审后提交）。
-
-## G5 的 nightly 部分（manual RLS 套件）：暂缓，原因已查明
-
-2026-11-09 尝试把 `manual` 组里 7 个「只需要 `DATABASE_URL` + `APP_DATABASE_URL`」的套件析出为 `manual-runnable` 并在一次性库上运行，结论是**暂不可自动化**：
-
-- `execution-budget-authority.rls.spec.mjs` 等依赖**集群级角色预置**（`execution_budget_platform_writer` 等角色及其 GRANT 由 infra 脚本创建；在只有迁移链的库上 DROP/CREATE ROLE 会因跨库依赖失败，2BP01）；
-- `generic-operation-artifact*.spec.mjs` 存在**测试腐化**：夹具 `TRUNCATE generic_operation_artifact` 被新外键 `personal_artifact_cleanup_command` 挡住（0A000），需先修夹具；
-- 其余套件需要外部预置容器（`DISCOVERY_QUERY_LINEAGE_PG_CONTAINER`、`GOVERNED_RELATION_PG_CONTAINER` 等）。
-
-因此 19 个套件保持 `manual` 现状（按文件头注释手工执行）；把它们接入 nightly 需要先修复夹具并在工作流里补齐角色 provisioning，作为 G5 的后续项单列。
-
-## 尚未落地的门
-
-G3 事件 schema、G4 OpenAPI 对账（SaaS 侧）、G6 env registry、G7 分层依赖、G8 死代码、G10–G12 前端预算、G13 错误码、G14 安全回归——按 ch08 §3.4 的实施顺序在后续 Wave 排期。

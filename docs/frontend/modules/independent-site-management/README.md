@@ -41,9 +41,9 @@
 | [用户旅程与页面规格](journeys-and-page-spec.md) | 首次建站、资料/信任、Build/恢复/预览和目标发布旅程；`PAGE-FE-030..057` manifest |
 | [对象生命周期、权限与状态](lifecycle-permissions-and-state.md) | 对象关系、服务端状态、allowed action、安全默认、错误和恢复 |
 | [公开站输出规范](public-site-output-spec.md) | SiteSpec/Astro 输出、内容、SEO、locale、a11y、性能、安全和 Preview/Publish 边界 |
-| [运营与验收](operations-and-acceptance.md) | 运行手册、人工兜底、Scenario/Fixture、指标、证据和 Release readiness |
-| [低保真线框](../../../design/independent-site-management-wireframes.md) | 页面流、宽/窄/移动布局和关键状态；不是视觉定稿 |
-| [前端实施蓝图](../../implementation/independent-site-management-blueprint.md) | 技术栈中立的前端架构、接入顺序、测试与依赖门 |
+| [运营与验收](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/modules/independent-site-management/operations-and-acceptance.md) | 运行手册、人工兜底、Scenario/Fixture、指标、证据和 Release readiness |
+| [低保真线框](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/design/independent-site-management-wireframes.md) | 页面流、宽/窄/移动布局和关键状态；不是视觉定稿 |
+| [前端实施蓝图](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/implementation/independent-site-management-blueprint.md) | 技术栈中立的前端架构、接入顺序、测试与依赖门 |
 
 全局 Shell、权限、状态、AI 控制、设计系统、a11y、合同和 Release evidence 不在本包复制，仍以 [统一前端规范](../../README.md)为准。本包只补 Site 特有差异。
 

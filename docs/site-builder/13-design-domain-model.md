@@ -13,7 +13,7 @@
 ## 0. 定位与边界
 
 - **本文管什么**：设计智能层"从设计参考 → 平台自有设计知识 → 每次生成的冻结决策 → 质量评测"这条链上的领域模型。它是 [09-m1-implementation-design.md](09-m1-implementation-design.md) 精装修管线（P1→P4）在 M1-d/e/f 阶段的**数据契约层**。
-- **本文不管什么**：编排 DAG、Agent 卡执行流（→ [03-agents.md](03-agents.md)）、SiteSpec 页面数据形状（→ [04-sitespec-contract.md](04-sitespec-contract.md)、**ADR-014**）、模型路由四态（→ [10-model-selection-study.md](10-model-selection-study.md)、**ADR-016**）。
+- **本文不管什么**：编排 DAG、Agent 卡执行流（→ [03-agents.md](03-agents.md)）、SiteSpec 页面数据形状（→ [04-sitespec-contract.md](04-sitespec-contract.md)、**ADR-014**）、模型路由四态（→ [10-model-selection-study.md](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/10-model-selection-study.md)、**ADR-016**）。
 - **as-built ↔ target 分界（务必区分）**：
   - **as-built（2026-07-24）**：SiteSpec 1.0/1.1、55 型资格、六个正式 Family、DesignBrief producer、受控 assembly/asset overlay 与 ReleaseManifest v2；`AssetVariant`/MF-0 与 M1-c 纯 Sharp 图片管线。
   - **target（尚未落地）**：DesignEvaluation 运行时实例、质量循环与 `MediaJob`/`AssetUsage`。**ADR 本身只是路线，代码、消费者与验证才是实现证明**。
