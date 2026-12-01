@@ -13,9 +13,12 @@ FETCHING → PARSING → VALIDATING → READY | QUARANTINED | FAILED
 - `frame-adapter.ts`：端口类型 + 状态机驱动 `runFrameAdapter`。驱动只做结构校验（frameKey/
   parserVersion 一致、sourceUrl、ISO 时间戳、rowCount、sha256）与异常封装；业务校验在
   `adapter.validate`。
+- `fixture-frame-adapter.ts`：内存合成数据的参考实现（无网络/数据库），演示排除规则
   （`status_not_active`）与行数对账。
+- `frame-adapter.contract.ts`：可复用契约套件 `defineFrameAdapterContract(...)`。真实适配器接入时
   在自己的 spec 里调用一次，即覆盖：状态机全序、同 asOf 可复现、实体+排除=行数、实体键唯一、
   ISO-2 国家、frame.adapter 血缘、FETCH_FAILED 封装、QUARANTINED 不被误报为 READY/FAILED。
+- `fixtures/frame-fixture.v1.json`：纯合成记录（虚构登记号，无个人联系方式）。
 
 ## A 方案预留位（只有类型）
 
