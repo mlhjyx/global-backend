@@ -25,7 +25,7 @@ PR 和 CI 可与页面验证并行，候选未齐可使用草稿。常规界面�
 仓库文件**不能配置或证明** GitHub ruleset 已生效。有管理员权限的人仍须在 GitHub 外部状态中：
 
 1. 把清单中的全部 8 个 context 配为 required，全部绑定来源 `GitHub Actions`（`integration_id: 15368`），并开启 `strict_required_status_checks_policy: true`（合并前必须同步最新 `main`）；
-2. 按仓内声明的 `review_model` 配置审查：当前为 `SELF_REVIEW_WITH_REQUIRED_CHECKS`（0 approving review、不强制 CODEOWNERS review，DEC-AIDEV-004 单人自审 + 必需检查），要求 dismiss stale review 与 conversation resolution，并将 `allowed_merge_methods` 限定为 `["squash"]`；若未来改为双人审查，必须同时更新仓内声明与 ruleset；
+2. 按仓内声明的 `review_model` 配置审查：当前为 `SELF_REVIEW_WITH_REQUIRED_CHECKS`（0 approving review、不强制 CODEOWNERS review，DEC-AIDEV-004 经 DEC-AIDEV-005 修改：作者自查 + 必需检查，高风险 PR 另加 1 轮不同模型的独立审查），要求 dismiss stale review 与 conversation resolution，并将 `allowed_merge_methods` 限定为 `["squash"]`；若未来改为双人审查，必须同时更新仓内声明与 ruleset；
 3. 禁止 force push 与 branch deletion，且保持 `bypass_actors: []`（无管理员常设绕过，`current_user_can_bypass: "never"`）；
 4. 回读 ruleset/branch protection 与真实 PR checks，保存 URL/ID/时间作为外部配置证据。
 
