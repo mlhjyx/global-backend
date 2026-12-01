@@ -68,7 +68,7 @@ export function verifyManifest(bytes, expected) {
   return operations;
 }
 
-function readPublicGitHubFile(url) {
+function readPublicGitHubFile(url, token) {
   return execFileSync(
     "curl",
     [
@@ -84,9 +84,14 @@ function readPublicGitHubFile(url) {
       "30",
       "--max-filesize",
       "1048576",
+      ...(token ? ["--header", "@-"] : []),
       url,
     ],
-    { maxBuffer: 1048576, timeout: 35000 },
+    {
+      input: token ? `Authorization: Bearer ${token}\n` : undefined,
+      maxBuffer: 1048576,
+      timeout: 35000,
+    },
   );
 }
 
@@ -113,6 +118,7 @@ function assertSaasAncestor(commit, descendant) {
         "/compare/" +
         commit +
         "..." + descendant + "?per_page=1&page=2",
+      process.env.GITHUB_TOKEN,
     ),
   );
   assert.ok(
