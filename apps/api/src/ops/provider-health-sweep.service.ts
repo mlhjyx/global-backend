@@ -384,16 +384,21 @@ export class ProviderHealthSweepService implements OnModuleInit, OnModuleDestroy
           `),
           tx.$queryRaw<Array<{ provider_key: string; total_errors: number; total_calls: number }>>(
             Prisma.sql`
-              SELECT meta->>'provider' AS provider_key,
-                COUNT(*) FILTER (WHERE meta->>'outcome' <> 'SUCCEEDED')::int AS total_errors,
+              SELECT p.provider_key,
+                COUNT(*) FILTER (WHERE u.meta->>'outcome' <> 'SUCCEEDED')::int AS total_errors,
                 COUNT(*)::int AS total_calls
-              FROM usage_ledger
-              WHERE workspace_id = ${workspaceId}::uuid
-                AND resource_type = 'provider_call'
-                AND ref_type = 'discovery_v3_operation'
-                AND created_at >= ${since}::timestamptz
-                AND meta->>'provider' IN ('crawl4ai', 'serper', 'exa', 'brave')
-              GROUP BY meta->>'provider'
+              FROM usage_ledger u
+              JOIN (VALUES
+                ('crawl4ai.fetch', 'crawl4ai'), ('crawl4ai.render', 'crawl4ai'),
+                ('serper.search', 'serper'), ('social.search_serper', 'serper'),
+                ('exa.search', 'exa'), ('social.search_exa_people', 'exa'),
+                ('brave.search', 'brave')
+              ) p(tool_id, provider_key) ON p.tool_id = u.meta->>'provider'
+              WHERE u.workspace_id = ${workspaceId}::uuid
+                AND u.resource_type = 'provider_call'
+                AND u.ref_type = 'discovery_v3_operation'
+                AND u.created_at >= ${since}::timestamptz
+              GROUP BY p.provider_key
             `,
           ),
         ]);
