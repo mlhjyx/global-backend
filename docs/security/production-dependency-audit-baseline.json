@@ -1,16 +1,16 @@
 {
   "schema_version": "production-dependency-audit-baseline/v1",
   "source": {
-    "base_commit": "c178c0f4fff35074c8c1cfca5cc9f20485a5aba4",
-    "lockfile_digest": "sha256:14fa8d9309d5e6f5153388441b8d01cde4b282b35b28075e8676557ff81cd03a",
+    "base_commit": "265940adb09dc76a0510ec475144f595ce7b1c6e",
+    "lockfile_digest": "sha256:c77039e8ea88c5f7ed8e52b3cbd0e8a54133456102c434f2c942dfdd1c44541c",
     "registry": "https://registry.npmjs.org/",
     "package_manager": "pnpm@9.15.9",
     "command": "pnpm audit --prod --registry=https://registry.npmjs.org --json",
-    "captured_at": "2026-12-01T17:02:00Z"
+    "captured_at": "2026-12-01T18:02:05.896Z"
   },
   "bootstrap": {
     "mode": "INITIAL_BASELINE",
-    "base_commit": "c178c0f4fff35074c8c1cfca5cc9f20485a5aba4"
+    "base_commit": "265940adb09dc76a0510ec475144f595ce7b1c6e"
   },
   "governance": {
     "owner": "OWN-SECURITY",
