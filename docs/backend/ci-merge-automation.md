@@ -1,9 +1,9 @@
 # CI / 审查与合并流程
 
 > 生命周期：`GUIDE`
-> 生命周期依据：CI、审查与合并的现行流程；2026-11-30 随产品负责人批准的 O-A/O-B ruleset 切换更新
+> 生命周期依据：CI、审查与合并的现行流程；2026-12-01 随产品负责人批准的门禁简化更新
 
-> 日常开发与专项授权见 [AGENTS.md §5](../../AGENTS.md)。旧 Claude `merge-judge` workflow 已退役；合并遵循 `DEC-AIDEV-004`：开发代理独立审查通过、必需检查全绿并满足其余门后可 squash 合并，不包括 ruleset/仓库设置/权限变更、部署发布与付费调用。
+> 日常开发与专项授权见 [AGENTS.md §5](../../AGENTS.md)。旧 Claude `merge-judge` workflow 已退役；合并遵循 [`DEC-AIDEV-005`](../governance/conflict-register.md#11-aidev-gate-1-已批准决策)，按风险核对审查并读取当前 head 的必需检查。
 
 PR 和 CI 可与页面验证并行，候选未齐可使用草稿。常规界面在合并前由团队按影响范围验页面、交互、接口联动与异常状态，并在 PR 关联当前候选的证据。纯文档及无界面影响的改动按其自身范围检查。产品取舍由负责人决定，发布环境和真实业务按原门验收。 [2026-11-29 决策登记](../governance/conflict-register.md#11-aidev-gate-1-已批准决策)
 
@@ -12,11 +12,11 @@ PR 和 CI 可与页面验证并行，候选未齐可使用草稿。常规界面�
 | 层                   | 责任                                           | 硬门                                                                                                     |
 | -------------------- | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | **L1 机械闸**        | GitHub ruleset + required checks               | 所有仓内声明的 context 真实通过；PR 正文的 `PASS` 不是 check provenance                                  |
-| **L2 独立审查**      | 非作者 reviewer 审 diff、契约、安全/合规和证据 | 独立 GitHub review；发现问题先修复并重验，不以 CI 绿替代判断                                             |
-| **L3 用户授权**      | merge 依 `DEC-AIDEV-004` 或当次明确授权；release 单独授权      | 必须是独立授权 provenance；PR 正文或机器人建议不能提供                                                   |
+| **L2 独立审查**      | 作者自查 diff，高风险由不同模型的非作者审查 | 高风险 PR 在 PR 留确认评论，作者修复问题后由主控核实                                             |
+| **L3 用户授权**      | merge 依 `DEC-AIDEV-005` 或当次明确授权；release 单独授权      | 必须是独立授权 provenance；PR 正文或机器人建议不能提供                                                   |
 | **L4 合并/发布回执** | 合并执行者与 Release Owner                     | 现行 `main` ruleset 仅允许 `SQUASH`，按实际 `SQUASH` 记录 source、result、parents/mapping（2026-11-30 前的历史回执保留原合并方式）；pilot/GA 写 Release Bundle |
 
-四层分别取证，任一层不能推导另一层。PR 正文的「给产品负责人的说明」只是作者用业务语言写的自述，不经机器解析，也不提供任何一层的证明或授权。执行合并前须独立回读实际 CI、review、未解决讨论和用户授权。见 [Source PR 说明与合并资格分离](../governance/docs-verification.md#source-pr-说明与合并资格分离)；Runtime/Release/Pilot/GA 的证明要求不变。
+四层分别取证，任一层不能推导另一层。PR 正文按三节填写。执行合并前，回读当前 head 的 CI、适用的审查及授权。见 [Source PR 说明与合并资格分离](../governance/docs-verification.md#source-pr-说明与合并资格分离)；Runtime/Release/Pilot/GA 的证明要求不变。
 
 ## 仓内 required contexts 与外部 ruleset
 
@@ -25,7 +25,7 @@ PR 和 CI 可与页面验证并行，候选未齐可使用草稿。常规界面�
 仓库文件**不能配置或证明** GitHub ruleset 已生效。有管理员权限的人仍须在 GitHub 外部状态中：
 
 1. 把清单中的全部 8 个 context 配为 required，全部绑定来源 `GitHub Actions`（`integration_id: 15368`），并开启 `strict_required_status_checks_policy: true`（合并前必须同步最新 `main`）；
-2. 按仓内声明的 `review_model` 配置审查：当前为 `SELF_REVIEW_WITH_REQUIRED_CHECKS`（0 approving review、不强制 CODEOWNERS review，DEC-AIDEV-004 单人自审 + 必需检查），要求 dismiss stale review 与 conversation resolution，并将 `allowed_merge_methods` 限定为 `["squash"]`；若未来改为双人审查，必须同时更新仓内声明与 ruleset；
+2. 按仓内声明的 `review_model` 配置审查：当前为 `SELF_REVIEW_WITH_REQUIRED_CHECKS`（0 approving review、不强制 CODEOWNERS review，DEC-AIDEV-004 经 DEC-AIDEV-005 修改：作者自查 + 必需检查，高风险 PR 另加 1 轮不同模型的独立审查），要求 dismiss stale review 与 conversation resolution，并将 `allowed_merge_methods` 限定为 `["squash"]`；若未来改为双人审查，必须同时更新仓内声明与 ruleset；
 3. 禁止 force push 与 branch deletion，且保持 `bypass_actors: []`（无管理员常设绕过，`current_user_can_bypass: "never"`）；
 4. 回读 ruleset/branch protection 与真实 PR checks，保存 URL/ID/时间作为外部配置证据。
 
@@ -201,32 +201,13 @@ diff 失败、定时与手动触发时 fail-closed 为 `true`。`build · typech
 `build · typecheck · test` 与它依赖的 `renderer visual scope`、`OCI runtime image · smokes`、`renderer visual · qualified`、`temporal reader · Go race`、`contracts · drift · lint · breaking` 均已被 live ruleset 强制。所有耗时叶子保留 `${{ !cancelled() }}`，而最终汇聚 `build · typecheck · test` 不做 checkout/install，使用 `if: ${{ always() }}` 在秒级完成三项裁决：
 1. 显式拒绝 `cancelled()`，并验证 `renderer-visual-scope` 为 `success` 且五个布尔输出合法；
 2. 逐一核对全部并行内部叶子（含 `db-tests-service`、`db-tests-isolated`）与并行重门的 `needs` 结论，成功或经 `run_db_tests == 'false'` 批准的 `skipped` 才放行，其余（含 `cancelled`、缺失）一律失败，不再按 Jobs API 校验叶子内部步骤回执（关键步骤条件与零用例失败由静态拓扑合同及叶子自身守卫保证）；
-3. 运行 `scripts/governance-ci-history.mjs`（只读 `actions: read` + `pull-requests: read`），回读同一 `ci.yml`、同一 `head_sha` 的全部历史 run 与全部 attempt：同一 run 内按各逻辑作业取最新 attempt 结论以支持部分重跑继承同 run 先前成功分片（不跨 run 借绿），核实全部必需叶子及适用 DB 分片的作业级结论完整且无同名重复或未登记分片，兼容平台对条件排除本事件的作业（如 PR 上的 `main buildcache = skipped`）及整组条件跳过的矩阵（含未展开名 `db tests · isolated ${{ matrix.shard }}/2 = skipped`）生成的记录；零作业空 attempt 仅在 API 证明该 attempt 结论为 `cancelled` 时忽略（取不到证明按 fail-closed 拒绝），`conclusion = cancelled` 且无已执行失败步骤的作业（含未展开矩阵占位项）不计为失败证据；但作业中已开始执行的非准备步骤被中断时，按该作业检查运行注释判定：含平台超时注释（`has exceeded the maximum execution time`）即视为必需步骤失败（GitHub 对超时作业在 Jobs 与 Check Runs 中都只报 `cancelled`），手动或并发取消不计；注释取不到按 fail-closed 拒绝（读取依赖公开仓可匿名读检查运行注释；仓库改为私有时须给汇聚作业补 `checks: read`），并按覆盖全部实际运行步骤（禁止无名 `run` 步骤，含 Docker Action 构建与 Post 步骤）的 `SETUP_STEPS` / `REQUIRED_STEPS` 检查前序失败——凡前序在必需步骤失败，除非当前 PR head 仍带晚于失败时间贴上的 `ci-test-rerun-approved` 标签（或前序失败仅涉及事件基线 oasdiff、SaaS 消费面 oasdiff 和消费面报告裁决，且当前 head 仍带晚于失败时间贴上的 `breaking-change-approved`），否则一律失败。
-
-`Governance` 工作流在 `pnpm install` 之前从事件 `base.sha` 提取无外部依赖的 `scripts/governance-ci-downgrade.mjs` 到 `$RUNNER_TEMP` 执行，对比 `base..head` 是否删除测试文件或守卫脚本、新增 `.skip` / `.only` / `skipIf` / `fixme`、删减 `required-contexts.json` 必需项或放宽条件、放宽或删除顶层 `on:`（含删除或收窄 `on.pull_request.types`） / `concurrency:` / `permissions:` / `timeout-minutes:` / `matrix.exclude`、在 workflow 新增 `continue-on-error`、在受信扫描策略与 `Gitleaks` 间插入或篡改步骤、修改或弱化必需汇聚 job 及其 fail-closed 步骤（含经 `env` 接入的判定变量与 `shell` 解释器）或修改守卫启动段（含 `shell` 解释器）；命中阻断项即非零退出。检测器用逐行解析读取 workflow，解析前先校验文件只用到它能完整读取的 YAML 子集：两空格逐级嵌套的块映射与序列、单行的普通或引号标量（键可带引号）、单行流式序列与空映射 `{}`、带可选注释的块标量（仅 `run`、`if` 与 `with` 下的值）及注释；多行标量、其他缩进、紧凑序列、流式映射、锚点/别名/标签、合并键或显式键、键与冒号间空格、tab 缩进或多文档一律报错并非零退出，需要这些写法时先改回子集内的等价写法。逐行解析的结果还会交给系统 PyYAML（`/usr/bin/python3 -I`，托管 runner 自带，SaaS 门禁同样依赖）逐字段核对，任一比较字段与 PyYAML 读法不一致、或 PyYAML 拒绝该文件（含重复键）都直接报错；本地运行检测器与相关测试同样需要系统 PyYAML。注意纯 Python PyYAML 不接受冒号后、注释前或普通值行尾的 tab（GitHub 接受），遇到 `found character '\t' that cannot start any token` 时把这些 tab 换成空格即可。块标量按 YAML 语义还原（缩进取首个内容行，`|` 保留换行、`>` 折叠，末尾换行按 `-` / 默认 / `+` 处理，显式缩进指示符报错）。必需叶子与汇聚中 fail-closed 步骤的命令须与 base 逐行一致（只忽略缩进和纯注释行），也不得新增 `env`，在其中插入 `exit 0` 之类的命令即判为修改。检测器针对常见的门禁降级写法，不承诺防御有意规避：例如在作业或 workflow 级注入改变 shell 启动行为的环境变量（如 `BASH_ENV`），或由前序步骤写入 `GITHUB_ENV`。这类改动依赖非作者独立审查与日常 Agent 无管理权凭据（O-D）兜底。守卫/门禁脚本自身的修改与测试文件内断言数量净减少仅醒目报告并要求独立审查在 PR 中明确确认，不直接阻断（首次引入仅在 `base.sha` 及其历史从未有过该脚本时以报告模式运行，合入 `main` 后自动强制阻断且删除守卫不会重新触发自举；签名放行见下文 O-C）。
-
-CI 分类器的输出绑定、分类前的步骤顺序及执行属性，以及 [必需叶子清单](../../scripts/fixtures/ci-required-leaf-steps.json)登记的门禁步骤均与 base 比对。执行属性覆盖命令、Action 与参数、shell、条件、工作目录、环境变量和 job/workflow 的运行默认值。普通 shell 注释可独立修改。遇到 here-document 等无法确认属于注释的内容时仍按原文检查。安装、缓存及代码生成等准备命令可独立调整。清单从 base 读取，登记的包脚本比对完整命令。Vitest/Vite 配置在可识别的语法下忽略普通注释和排版，保留字面量及有语法意义的换行。无法安全比对的改动及 Playwright 配置内容改动同样触发 O-C。检测过程只读取候选配置。
+3. 从事件 base（手动与定时运行用当前工作流提交）运行 `scripts/governance-ci-history.mjs`（只读 `actions: read` 与 `pull-requests: read`）。按同一工作流、同一 `head_sha` 回读历史尝试，校验当前 run 的必需作业与 DB 分片结论。同一 run 的部分重跑可继承该 run 先前完成的分片。发现历史合同破坏失败时，当前 PR head 须仍带晚于最近一次合同失败贴上的 `breaking-change-approved` 标签。普通测试重跑以当前 run 的检查结论为准。
 
 拓扑验证遍历 `.github/workflows/` 下两种 YAML 后缀，展开静态矩阵，并沿同仓可复用工作流组合调用方和被调用方的 job 名。带动态表达式的名称先按可识别的文字部分与必需检查名比对，存在重名可能就报错，撞名比对忽略大小写。外部可复用工作流的子 job 名视为未知。现行必需检查由已登记工作流的直接 job 提供。
 
-### 负责人签发 CI 降级回执（O-C）
+### 门禁改动的审批
 
-命中阻断项时，负责人核对本次 PR、改动理由、全部命中项和非作者独立审查记录。在签名机的可信 Backend 主线 checkout 中运行签名工具。目标仓库可选 `mlhjyx/global-backend` 或 `mlhjyx/gain-saas`。先在目标仓可信本地 checkout 获取 `main` 和该 PR 的测试合并提交（下例的 `PR` 是编号），供检测器读取 Git 对象。
-
-```bash
-git -C "$TARGET_CHECKOUT" fetch --no-tags origin main "refs/pull/$PR/merge"
-node scripts/sign-ci-relaxation.mjs \
-  --repository "$REPOSITORY" --pr "$PR" --checkout "$TARGET_CHECKOUT" \
-  --reason "$REASON" --review-ref "$REVIEW_URL" --expires-at "$EXPIRES_UTC" \
-  --key "$OWNER_SSH_KEY"
-```
-
-工具用只读 GitHub API 核对 PR 当前 base、真实 head 及测试合并提交的双亲，执行 base 中的检测器，输出回执内容及签名后的两文件路径。也可用 `--findings-file <JSON 文件>` 提供已核对的阻断项数组。有效期填写 UTC 时间，如 `YYYY-MM-DDTHH:mm:ssZ`，自签发起最多七天。签名用途为 `gainos-ci-gate-relaxation`，签名覆盖 JSON 文件原始字节。默认 key ID 为 `owner-release-2026-11`。
-
-在目标仓单独的 `ci-relaxation-receipts` 分支 checkout 中执行工具打印的提交命令。首次使用需由负责人准备专用分支。推送回执后重跑同一提交的检查。JSON 路径为 `receipts/<base_sha>/<findings_sha256>.json`，签名后缀为 `.json.sig`。摘要取完整阻断项数组按检测器顺序经 ECMAScript `JSON.stringify` 序列化后的 UTF-8 字节，算法 SHA-256，输出小写十六进制。摘要输入保留重复项、顺序和 Unicode 字符，不追加换行。
-
-每次检查从专用分支重新读取回执，使用事件 base 的登记公钥验签，核对仓库、PR、base、真实 head、测试合并结果 tree、命中项及期限。Backend 的 main 推送核对单父 squash 的父提交、结果 tree 和标题末尾的 PR 编号。相同快照在有效期内可重跑并复用该回执完成 squash 检查。更换 PR、base、head 或结果内容需要重新签发。日志和 step summary 记录放行路径、PR、期限及 nonce。撤回时从专用分支移除该回执并重新运行检查。分支不可读、回执缺失、验签失败或超期均阻断；独立审查、其他必需检查及合并授权仍按各自流程办理。
-
+门禁类改动（`.github/`、门禁与发布脚本）合并前须由不同模型的非作者独立审查，并在 PR 中留确认评论。CI 降级检测器、O-C 签名回执及普通测试重跑审批按 [2026-12-01 退役决定](../governance/conflict-register.md#114-2026-12-01-ci-门禁简化决定) 退役。
 
 `docs:verify` 与 `memory:test` 当初留在 `build · typecheck · test`
 内，是因为 `governance · traceability · release` 那时尚未被 live ruleset 强制。
@@ -250,14 +231,14 @@ Release Bundle 中的 `CHECK_RUN`、`GITHUB_REVIEW`、`SIGNED_AUTHORIZATION`、m
 ## 开发代理收口步骤
 
 1. 按 [worktree 管理 runbook](worktree-management.md) 核对主线和任务 owner，在 `/global/.agy-worktrees/backend/<topic>` 创建隔离工作树。
-2. 按 [CONTRIBUTING.md](../../CONTRIBUTING.md) 跑 lint/build/test；provider/采集/富集另附真源验证。
-3. 开 PR 后等待 required-context 清单中的 CI、Security 与 Governance 门，触发独立 review，逐条处置 inline comment 并 resolve。
-4. 向用户报告改动、风险、验证和未完成项；按用户对当次 PR 的明确授权合并，或在 `DEC-AIDEV-004` 常设授权下于独立审查通过、分支已同步最新 `main`（ruleset `18617745` 已开启 strict 同步）、必需检查在当前 head 全绿且审查线程清零后以 squash 合并。
+2. 按 [贡献指南](../../CONTRIBUTING.md) 自查 diff 并填写三节 PR 正文。provider／采集／富集改动按范围补相应证据。
+3. 读取当前 head 的 8 个必需检查。规则集 strict 保证候选与最新 main 的组合接受检查。常规 PR 按 `DEC-AIDEV-005` 的常设授权执行，或遵循负责人对该 PR 的明确指示。
+4. 高风险 PR 由不同模型的非作者独立审查一轮并留确认评论。作者修复发现的问题，主控核实。满足适用条件后采用 squash 合并。
 5. xin 根仓的同步按[工作树手册 §2.2](worktree-management.md#22-根-main-受控跟随)与 `/global/AGENTS.md` §3 执行。远端合入且本地同步获授权后，先确认快进与路径覆盖风险，再用 `git pull --ff-only origin main`。仓内同步脚本的 `status` 用于只读检查，`apply` 适用于其另行授权的运行场合。另一会话的通知仅交接精确合入 SHA，本地会话仍须分别核对合入授权与同步前提。遇到分歧、HOLD 或未交付内容时保留现场并单独核查，禁止 stash、reset 或 clean。**worktree 与本地分支按「PR 合入即删」处理**（`CONTRIBUTING.md` 与工作区 `/global/CLAUDE.md`）：满足 worktree runbook §4 清理门 1–5 后即 `git worktree remove` 并删除本地分支，不需要逐次用户授权；只允许删除本任务自己的 worktree，其他会话的 worktree 由其 owner 处置。需要保留现场用于跨会话审计时，按 [worktree 管理 runbook](worktree-management.md) 登记理由，复查完成后删除。
 
 ## Changelog 片段的汇编
 
-自 2026-10-14 起，每个 PR 在 [changelog.d](../roadmap/changelog.d/README.md) 放一个片段，不直接改 `docs/roadmap/changelog.md`；片段由人工汇编进 changelog。
+[Changelog 片段](../roadmap/changelog.d/README.md)可选，提交时由文档检查校验格式。已有片段由人工汇编进 changelog。
 
 - **谁、何时**：跟随发版列车（一批已合并 PR 一起换上运行时镜像的批次）。每班车的 PR 合完后，由当班负责合并的开发代理运行一次汇编，单独开一个 PR；某天没有发车时片段留在目录里，不影响任何检查，下一班一起汇编。功能 PR 里不顺带汇编，也不加 bot 或定时任务直接提交 main。
 - **步骤**：
@@ -265,21 +246,10 @@ Release Bundle 中的 `CHECK_RUN`、`GITHUB_REVIEW`、`SIGNED_AUTHORIZATION`、m
   2. `node scripts/changelog-assemble.mjs --dry-run` 核对将写入的条目，没有 PR 号的会在 stderr 列出；
   3. 汇编前用 `git grep -n 'changelog\.d/20' -- docs ':!docs/roadmap/changelog.d' ':!docs/evidence' ':!docs/archive'` 查找现行文档中指向待汇编片段的链接。汇编后将这些链接迁到 `changelog.md` 对应条目锚点。
   4. `node scripts/changelog-assemble.mjs` 写入 changelog 并删除已写入的片段，没有 PR 号的条目按需手工补上 `(#N)`；
-  5. `pnpm docs:verify` 通过后提交，标题 `docs(changelog): assemble fragments through #<最大 PR 号>`，按纯文档 PR 审查合并。汇编 PR 不需要自己的片段。除更新 `changelog.md` 和删除已汇编片段外，只允许迁移上述链接的目标。
-  6. 顺带检查过渡放行还能不能删：下面的命令列出仍靠「旧分支直接改 `changelog.md`」通过检查的在途 PR（含草稿）。没有输出时，按 [文档校验治理页](../governance/docs-verification.md#4-当前显式例外) §4 删掉这条放行。
+  5. 以 `docs(changelog): 汇编至 #<最大 PR 号> 的变更记录` 开 PR，按纯文档 PR 合并。
 
-     ```bash
-     git fetch -q origin main
-     gh pr list --state open --json number,headRefOid --jq '.[] | "\(.number) \(.headRefOid)"' |
-       while read -r number head; do
-         git fetch -q origin "pull/$number/head" &&
-           node scripts/governance-changelog-fragments.mjs require --base origin/main --head "$head" 2>/dev/null |
-           grep -q 'cut before the fragment rule' && echo "#$number"
-       done
-     ```
-
-- **冲突**：汇编 PR 在审期间又有 PR 合入新片段时互不影响，汇编只删除它运行时目录里已有的片段。若有 PR 修改了将被删除的片段，以最新 main 为准重跑汇编。过渡期仍直接改 `changelog.md` 的旧 PR 可能与汇编 PR 冲突：后合的是汇编 PR 时，以最新 main 为准重跑汇编；后合的是旧 PR 时，用 merge 并入 main（GitHub 网页解冲突或 `git merge origin/main`），两边段落都留，放行保留。不要 rebase：rebase 后检查按新分支处理，只能把条目挪进片段。顺手把条目挪进片段也可以，以后就不再冲突。
-- **回退**：恢复「每个 PR 直接改 `changelog.md`」要改回 `AGENTS.md` §9、`CONTRIBUTING.md`、PR 模板与片段 README 的写法，并删掉 `governance.yml` 里运行 `require` 的那一步：片段规则合入后切出的分支直接改 `changelog.md` 不再被这一步接受。目录里剩下的片段运行一次汇编即可全部收进 `changelog.md`。
+- **冲突**可在最新 main 上重跑汇编。汇编只处理运行时目录中已有的片段。
+- **回退**可通过 revert 恢复汇总页和该批片段。
 
 ## 风险分级（决定验证深度，不授予自动合并）
 
@@ -297,7 +267,7 @@ Release Bundle 中的 `CHECK_RUN`、`GITHUB_REVIEW`、`SIGNED_AUTHORIZATION`、m
 ## 退役记录
 
 - `.github/workflows/claude-merge-judge.yml` 已删除；不再需要 `ANTHROPIC_API_KEY` 或 Claude GitHub App 作合并判官。
-- GitHub 原生 auto-merge 不作为默认执行层。即使全绿，也要满足 `DEC-AIDEV-004` 的全部合并门或当次用户明确授权。
+- GitHub 原生 auto-merge 不作为默认执行层。即使全绿，也要满足 `DEC-AIDEV-005` 的适用合并条件或当次用户明确授权。
 - 历史 changelog/实施记录中的「自审自合」、`feat/` 等保留当时 provenance，不覆盖现行规则。
 
 ## 发布资格演练

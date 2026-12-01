@@ -25,7 +25,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # The changelog fragment check diffs the PR against its merge base.
           fetch-depth: 0
           persist-credentials: false
 
@@ -36,32 +35,9 @@ jobs:
           node-version: 22
           cache: pnpm
 
-      - name: Compare candidate gates with the event base
-        if: github.event_name == 'pull_request' || github.event_name == 'push'
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          path=scripts/governance-ci-downgrade.mjs
-          [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" != "0000000000000000000000000000000000000000" ]]
-          git cat-file -e "$BASE_SHA^{commit}"
-          opts=(--repo "$GITHUB_WORKSPACE")
-          if [[ -n "$(git ls-tree "$BASE_SHA" -- "$path")" ]]; then
-            git show "$BASE_SHA:$path" > "$RUNNER_TEMP/governance-ci-downgrade.mjs"
-          else
-            # Only a first introduction has neither a base blob nor any prior path history.
-            history=$(git log -1 --format=%H "$BASE_SHA" -- "$path")
-            test -z "$history"
-            git show "$HEAD_SHA:$path" > "$RUNNER_TEMP/governance-ci-downgrade.mjs"
-            echo "Bootstrap: reviewed detector in report-only mode (enforced once merged into base)" >> "$GITHUB_STEP_SUMMARY"
-            opts+=(--report-only)
-          fi
-          (cd "$RUNNER_TEMP" && node "$RUNNER_TEMP/governance-ci-downgrade.mjs" "$BASE_SHA" "$HEAD_SHA" "${opts[@]}")
-
       - name: Verify gate decisions
         run: |
-          node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/governance-ci-nonempty-tests.mjs --test-reporter-destination=stderr scripts/governance-ci-downgrade.spec.mjs scripts/governance-ci-history.spec.mjs scripts/governance-ci-nonempty-tests.spec.mjs
+          node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/governance-ci-nonempty-tests.mjs --test-reporter-destination=stderr scripts/governance-ci-history.spec.mjs scripts/governance-ci-nonempty-tests.spec.mjs
 
       - name: Test release qualification readbacks
         run: node --test --test-reporter=spec --test-reporter-destination=stdout --test-reporter=./scripts/governance-ci-nonempty-tests.mjs --test-reporter-destination=stderr scripts/release-qualification.spec.mjs scripts/release-authorization.spec.mjs
@@ -72,23 +48,8 @@ jobs:
       - name: Verify governance contracts and mutation tests
         run: pnpm governance:verify
 
-      # Standard-library unittests for the agent-team handoff controller. Kept in the
-      # existing governance job: no new job, action SHA or dependency, and the
-      # original gates above/below are unchanged.
       - name: Agent-team controller stdlib unittests
         run: python3 -I -B -m unittest discover -s scripts/agent-team -p 'test_*.py' -v
-
-      # A PR that changes apps/, packages/, scripts/, infra/ or a root build or
-      # runtime file adds a fragment under docs/roadmap/changelog.d/. Only a
-      # branch cut before the fragment rule reached main may edit the
-      # changelog instead. Runs even when the step above failed, so one CI
-      # round reports both.
-      - name: Changelog fragment for code changes
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: node scripts/governance-changelog-fragments.mjs require --base "$BASE_SHA" --head "$HEAD_SHA"
 
   coverage:
     name: coverage ratchet · weekly

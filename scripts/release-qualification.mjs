@@ -264,7 +264,6 @@ export function requiredSteps(name, scopes, event = "push") {
       break;
     case "governance · traceability · release":
       add([
-        "Compare candidate gates with the event base",
         "Verify gate decisions",
         "Test release qualification readbacks",
         "Verify governance contracts and mutation tests",

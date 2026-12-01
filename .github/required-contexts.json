@@ -299,7 +299,6 @@
       "/**/.pnpmfile.cjs",
       "/patches/",
       "/scripts/governance-*.mjs",
-      "/scripts/sign-ci-relaxation.mjs",
       "/scripts/platform-authority-*.mjs",
       "/scripts/verify-platform-authority-*.mjs",
       "/scripts/ghcr-runtime-publication*.mjs",
@@ -335,7 +334,7 @@
     "allow_force_push": false,
     "allow_deletion": false,
     "emergency_procedure": "docs/backend/ci-merge-automation.md#紧急处理流程",
-    "user_authorization": "DEC-AIDEV-004 supplies standing merge authorization after independent self-review and all required checks; ruleset changes, deployment/publication and paid calls still require separate product-owner authorization. Agents must not modify repository rulesets.",
+    "user_authorization": "DEC-AIDEV-004 as amended by DEC-AIDEV-005 supplies standing merge authorization once all required checks pass on the current head and the author agent has reviewed the diff; high-risk PRs also need one independent review round by a different model; ruleset changes, deployment/publication and paid calls still require separate product-owner authorization. Agents must not modify repository rulesets.",
     "merge_evidence": "Record SQUASH provenance in the Release Bundle after the merge result exists (main ruleset 18617745 allows squash only; historical pre-2026-11-30 bundles retain their recorded method)."
   }
 }

@@ -1441,6 +1441,7 @@ jobs:
             fi
           done
 
+      # Retain base-sourced verification of matrix receipts and breaking-change waivers.
       - name: Verify same-head run history and matrix receipts
         if: ${{ !cancelled() && !failure() }}
         shell: bash

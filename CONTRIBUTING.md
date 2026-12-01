@@ -17,19 +17,17 @@
 
 ## Changelog 片段
 
-按 [AGENTS.md §9](AGENTS.md#9-文档与交付) 留存变更记录，填写与汇编方法见 [片段 README](docs/roadmap/changelog.d/README.md)。
+Changelog 片段可选。填写与汇编方法见 [片段 README](docs/roadmap/changelog.d/README.md)。
 
-- 过渡：片段规则合入 main 之前切出的分支，改代码时只更新 `changelog.md` 仍可放行。用 merge 并入 main 保留例外，rebase 后须补片段。细则见 [片段 README](docs/roadmap/changelog.d/README.md#什么时候必须写) 与 [文档校验例外登记](docs/governance/docs-verification.md#4-当前显式例外)。
+## 本地验证
 
-## 本地必绿（提 PR 前）
-
-按 [开发流程 §2B-2](docs/shared/development-process.md#2b-2-本地验证阶梯推送前) 准备任务工作树并选择检查。provider、采集和富集改动的真源验证及授权前提也见该节。
+按 [开发流程 §2B-2](docs/shared/development-process.md#2b-2-本地验证阶梯推送前) 选择适用检查。provider、采集和富集改动的真源验证及授权前提也见该节。
 
 ## Pull Request
 
-1. 取得开 PR 授权后以 `main` 为 base，使用 GitHub CLI 时指定 `gh pr create --base main`。遵守 `/global/AGENTS.md` §1 的中文标题、正文及合并规范。逐节填写 [PR 模板](.github/pull_request_template.md)，其中「给产品负责人的说明」使用业务语言，要求见 [运行模型 §3.4](docs/ai-development/operating-model.md#34-合并就绪审查代理与产品负责人说明)。候选未齐时可先开草稿。
-2. 按 [CI / 审查与合并流程](docs/backend/ci-merge-automation.md) 核对当前 head 的 [必需检查清单](.github/required-contexts.json) 与目标分支生效规则。组织独立审查并按风险补专项复核。问题修复后复验，在对应线程回复处置结果并 resolve。
-3. 合并按 [决策登记 §11](docs/governance/conflict-register.md#11-aidev-gate-1-已批准决策) 的 `DEC-AIDEV-004` 或产品负责人对该 PR 的明确指示执行。按工作区规则复核标题与正文，使用 squash，合并操作不请求删除源分支。发布和部署分别按各自授权办理。
+1. 取得开 PR 授权后以 `main` 为 base，使用 GitHub CLI 时指定 `gh pr create --base main`。遵守 `/global/AGENTS.md` §1 的中文标题、正文及合并规范。填写 [PR 模板](.github/pull_request_template.md)的三个小节，「改了什么」用业务语言开头。要求见 [运行模型 §3.4](docs/ai-development/operating-model.md#34-合并就绪审查代理与产品负责人说明)。候选未齐时可先开草稿。
+2. 按 [CI / 审查与合并流程](docs/backend/ci-merge-automation.md) 核对当前 head 的 [必需检查清单](.github/required-contexts.json) 与目标分支生效规则。常规 PR 由作者自查 diff。高风险 PR 由不同模型的非作者审查一轮并留确认评论，作者修复发现的问题，由主控核实。
+3. 合并按 [决策登记 §11](docs/governance/conflict-register.md#11-aidev-gate-1-已批准决策) 的 `DEC-AIDEV-005` 或产品负责人对该 PR 的明确指示执行。按工作区规则复核标题与正文，使用 squash，合并操作不请求删除源分支。发布和部署分别按各自授权办理。
 
 ## PR 粒度与风险分级
 

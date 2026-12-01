@@ -49,7 +49,7 @@
 - 一个任务一个隔离 worktree 和一个 writer。写入前运行 `pnpm worktree:inventory`，核对基线、分支、任务和文件 owner。重叠 writer、写入范围内不明改动或来源不明的独有提交尚未厘清时，暂停受影响的写入。xin 的工作树位置与建树步骤见 [worktree 手册](docs/backend/worktree-management.md)。
 - 保留用户删除、未跟踪文件、脏工作区、独有提交和历史证据。不得回退其他 writer 的改动，不得使用 `git reset --hard`、`git clean -fdx` 或未经明确授权的递归删除。旧会话失联不能代替归属核实。合并、根 checkout 同步和工作树清理各有前提，按 [worktree 手册](docs/backend/worktree-management.md) 执行。
 - 网络工具默认只读。暂存和本地提交按任务授权执行。push、开/改 PR、发消息、发布、部署、合并、研发 Agent 或 operator 发起的付费调用或 evaluation、远程任务、第三方配置、凭据及保留状态变更，都须核对动作和目标的明确授权。正常产品请求携带有效 SaaS 签名 Budget Grant 时，该 Grant 授权本次 BuildRun 的产品费用，额外探测、评测或扩大额度须另行授权。
-- 技术完成、机器检查、独立审查、PR 的产品负责人说明和合并、发布各自独立。常规 PR 按 [`DEC-AIDEV-004`](docs/governance/conflict-register.md#11-aidev-gate-1-已批准决策) 核对常设授权与限制，产品负责人对单个 PR 的另行指示优先。提交、审查和合并操作入口见 [贡献指南](CONTRIBUTING.md)。
+- 技术完成、机器检查、独立审查、PR 正文和合并、发布各自独立。按 [`DEC-AIDEV-005`](docs/governance/conflict-register.md#11-aidev-gate-1-已批准决策) 核对常规和高风险 PR 的合并条件，产品负责人对单个 PR 的另行指示优先。提交、审查和合并操作入口见 [贡献指南](CONTRIBUTING.md)。
 
 ## 6. 实现与安全门
 - 复杂改动先计划；新功能和 bugfix 必须按 RED → GREEN → refactor 做 TDD，并维持相关范围 80%+ 覆盖。
@@ -66,7 +66,7 @@
 - Capability → Core Object → operationId → code → test → Scenario 的机器链位于 [`docs/governance/delivery-traceability.json`](docs/governance/delivery-traceability.json)。路径存在只证明 anchor 存在，不证明运行通过。
 - RuntimeEvidence 必须满足 [`runtime-evidence.schema.json`](docs/governance/runtime-evidence.schema.json)，包含 commit、environment、verified_at、valid_until、evidence_kind、result 与 artifact_digest。到期证据自动降为 `HISTORICAL`，不能用于晋级。
 - `PILOT`/`GA` 必须同时拥有当前 PASS RuntimeEvidence 与有效 Release Bundle。每条机器追踪链须声明 `required_evidence_kinds`，Release Bundle 的 `traceability_bindings` 必须把同一 chain、capability 与同一 evidence set 精确绑定。Release Bundle 使用 [`release-bundle.schema.json`](docs/governance/release-bundle.schema.json)，并分别记录机器检查、独立 reviewer、用户授权和 merge-method provenance。**晋级 provenance（PRD4-D12，2026-11-11 拍板）**：`external_provenance.status=OWNER_SIGNED`（verifier=`PRODUCT_OWNER_SSH_SIGNATURE`）指向 `docs/releases/authorizations/*.authorization.json` 的**产品负责人 SSH 签名回执**；回执绑定 release bundle 摘要（`external_provenance` 字段除外）、implementation commit、证据集、签名时从 GitHub 回读的必需 check 结论与独立审查记录。验证器离线重算全部绑定并验签（公钥 pin 在 [`release-authority-keys.json`](docs/governance/release-authority-keys.json)），实现见 `scripts/release-authorization.mjs`。`EXTERNAL_UNVERIFIED` 仍阻断 `PILOT`/`GA`，自证的 `VERIFIED`、URL 或模板继续被拒绝；未来的独立外部 readback verifier 另立状态接入，不开放由 bundle 调用者注入"已信任"的旁路。RuntimeEvidence 与 Release Bundle 仍都是晋级条件。
-- 运行 `pnpm governance:verify` 与 `pnpm docs:verify`。不得为过 CI 删除历史、改写 evidence 或把文件移出受控范围。
+- CI 运行 `pnpm governance:verify` 与 `pnpm docs:verify`。不得为过 CI 删除历史、改写 evidence 或把文件移出受控范围。
 
 ## 8. 模型、评测与费用
 - 当前非运行时候选合同只认 `site-builder-model-candidate-baseline/2026-08-07-v3` 及其[生成页](docs/site-builder/model-candidate-baseline.md)；这个 ID 不是 active route、质量 evidence 或 dispatch 授权。
@@ -78,7 +78,7 @@
 
 ## 9. 文档与交付
 
-- 稳定规则写归属正文，当前事实写 `docs/status/current.md`，原始或冻结证明写 evidence，承重架构决定写 ADR。各类文档的归属见 [文档维护规则](docs/documentation-rules.md)。每个 PR 用一份 [changelog 片段](docs/roadmap/changelog.d/README.md) 记录变更，汇编以外的 PR 保持汇总页不动。格式、机器必检路径和过渡例外见片段 README 与 [文档自动校验](docs/governance/docs-verification.md)。
+- 稳定规则写归属正文，当前事实写 `docs/status/current.md`，原始或冻结证明写 evidence，承重架构决定写 ADR。各类文档的归属见 [文档维护规则](docs/documentation-rules.md)。[Changelog 片段](docs/roadmap/changelog.d/README.md)可选，汇编 PR 负责更新汇总页。提交片段时按 README 格式书写，由 [文档自动校验](docs/governance/docs-verification.md) 检查。
 - 不在多个 current 文档复制同一事实。迁移旧文字时保留 Git provenance，并在 changelog/evidence 索引留下 successor 指针。
-- 代码改动后运行相关单元/集成/E2E、lint、build、docs、ContractGraph 与安全检查；同一相关源码、配置、依赖、环境和范围的可信结果可复用，相关变化或新疑点须重验，不按消息或固定时间机械重跑。必需门不得省略；真实 provider/数据库/Temporal 验证只在范围、成本、数据与外部动作均获授权时执行。
+- 按影响范围选择本地验证，并从 CI 取得适用的必需检查结果；同一相关源码、配置、依赖、环境和范围的可信结果可复用，相关变化或新疑点须重验，不按消息或固定时间机械重跑。必需门不得省略；真实 provider/数据库/Temporal 验证只在范围、成本、数据与外部动作均获授权时执行。
 - 可选工具缺失时披露受限范围并采用已授权的替代办法。必需门仍须取得该门的证据。交付按 [运行模型 §9](docs/ai-development/operating-model.md#9-每轮沟通最低标准) 说明结果与未验证项。提交格式见 [贡献指南](CONTRIBUTING.md)，提交前核对 diff 并按[自审清单](docs/shared/development-process.md#3a-自审清单合并前逐条)检查适用项。

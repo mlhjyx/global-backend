@@ -5,7 +5,6 @@ import test from "node:test";
 
 import "./governance-ci-topology.spec.mjs";
 import "./governance-ci-history.spec.mjs";
-import "./governance-ci-downgrade.spec.mjs";
 import "./governance-consumer-contract.spec.mjs";
 import "./release-authorization.spec.mjs";
 import "./governance-document-drift.spec.mjs";
@@ -31,7 +30,6 @@ import "./verify-platform-authority-policy-import.spec.mjs";
 import "./execution-authority-policy.spec.mjs";
 import "./execution-authority-wire-dispatch.spec.mjs";
 import "./governance-changelog-fragments.spec.mjs";
-import "./pr-body-from-changelog.spec.mjs";
 import "./frames/recall-audit.spec.mjs";
 import "./metrics/capture-recapture.test.mjs";
 import "./metrics/frame-registry.test.mjs";

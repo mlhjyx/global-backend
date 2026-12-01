@@ -4,14 +4,9 @@ import test from "node:test";
 import * as ciHistory from "./governance-ci-history.mjs";
 import {
   AGGREGATE_JOB_NAME,
+  BREAKING_WAIVER_LABEL,
   REQUIRED_CURRENT_JOBS,
-  REQUIRED_STEPS,
-  SETUP_STEPS,
-  approvalAfterFailure,
-  failureTime,
-  isTimeoutAnnotationSet,
   readHistory,
-  validateWorkflowStepClassification,
   verifyReceipts,
 } from "./governance-ci-history.mjs";
 
@@ -74,127 +69,8 @@ function makeHealthyLeafJobs(scopes = fullScopes()) {
   return jobs;
 }
 
-test("only registered setup/download failures can recover without ci-test-rerun-approved", () => {
-  for (const setupStep of [
-    "Set up job",
-    "Initialize containers",
-    "Install (frozen lockfile)",
-    "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-    "Post Run actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1",
-    "Build oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b",
-  ]) {
-    assert.equal(failureTime(makeJob("unit tests · 1/4", setupStep)), 0, setupStep);
-  }
-  assert.equal(
-    failureTime(makeJob("unit tests · 1/4", "Test（vitest 纯单测）")),
-    Date.parse(TIME),
-  );
-  assert.equal(
-    failureTime(makeJob("unit tests · 1/4", "Test（vitest 纯单测）", "timed_out", "timed_out")),
-    Date.parse(TIME),
-  );
-  assert.equal(
-    failureTime(makeJob("unit tests · 1/4", "Test（vitest 纯单测）", "failure", "cancelled")),
-    Date.parse(TIME),
-  );
-  assert.equal(
-    failureTime(makeJob(AGGREGATE_JOB_NAME, "Fail closed when any parallel build or test lane did not succeed")),
-    0,
-  );
-  assert.throws(
-    () => failureTime(makeJob("unit tests · 1/4", "Unknown setup")),
-    /unclassified/i,
-  );
-  assert.throws(
-    () => failureTime({ name: "unit tests · 1/4", conclusion: "failure", steps: [] }),
-    /unclassified/i,
-  );
-  assert.equal(
-    failureTime({ ...makeJob("unit tests · 1/4", "Test（vitest 纯单测）"), conclusion: "cancelled" }),
-    Date.parse(TIME),
-  );
-  // Zero-step cancelled jobs (including unexpanded matrix placeholders) never count as failure evidence.
-  assert.equal(
-    failureTime({
-      name: "db tests · isolated ${{ matrix.shard }}/2",
-      conclusion: "cancelled",
-      steps: [],
-    }),
-    0,
-  );
-});
-
-test("SaaS contract failures remain required history failures", () => {
-  for (const step of [
-    "Prepare SaaS consumer comparison and producer diff（每个 PR）",
-    "Read SaaS migration approval",
-    "oasdiff breaking（SaaS 消费面）",
-    "oasdiff breaking（SaaS 消费面已获批豁免）",
-    "Report and enforce SaaS consumer compatibility",
-    "Upload producer contract diff（每个 PR）",
-  ]) {
-    assert.equal(
-      failureTime(makeJob("contracts · drift · lint · breaking", step)),
-      Date.parse(TIME),
-      step,
-    );
-  }
-});
-
-test("every non-aggregator step in ci.yml is classified in SETUP_STEPS or REQUIRED_STEPS and unnamed run steps are rejected", async () => {
-  for (const step of SETUP_STEPS) {
-    assert.ok(!REQUIRED_STEPS.has(step), `step overlaps SETUP and REQUIRED: ${step}`);
-  }
-  const ciText = await readFile(
-    new URL(".github/workflows/ci.yml", repositoryRoot),
-    "utf8",
-  );
-  validateWorkflowStepClassification(ciText);
-
-  assert.throws(
-    () =>
-      validateWorkflowStepClassification(
-        ciText.replace(
-          "      - name: Docs governance（structure · links · status · evidence）\n",
-          "      - name: Unclassified synthetic step\n        run: echo nope\n      - name: Docs governance（structure · links · status · evidence）\n",
-        ),
-      ),
-    /Unclassified synthetic step/,
-  );
-  assert.throws(
-    () =>
-      validateWorkflowStepClassification(
-        ciText.replace(
-          "      - name: Docs governance（structure · links · status · evidence）\n",
-          "      - run: echo unnamed-inline\n      - name: Docs governance（structure · links · status · evidence）\n",
-        ),
-      ),
-    /unnamed run step/i,
-  );
-  assert.throws(
-    () =>
-      validateWorkflowStepClassification(
-        ciText.replace(
-          "      - name: Docs governance（structure · links · status · evidence）\n",
-          "      - shell: bash\n        run: |\n          echo unnamed-multiline\n      - name: Docs governance（structure · links · status · evidence）\n",
-        ),
-      ),
-    /unnamed run step/i,
-  );
-  assert.throws(
-    () =>
-      validateWorkflowStepClassification(
-        ciText.replace(
-          "uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b",
-          "uses: oasdiff/oasdiff-action/breaking@1111111111111111111111111111111111111111",
-        ),
-      ),
-    /Build oasdiff\/oasdiff-action\/breaking@1111111111111111111111111111111111111111/,
-  );
-});
-
 test("approval must still be present on this head and strictly later than the failure", () => {
-  const label = { name: "ci-test-rerun-approved" };
+  const label = { name: BREAKING_WAIVER_LABEL };
   const pr = { head: { sha: "head" }, labels: [label] };
   const event = {
     label,
@@ -210,12 +86,12 @@ test("approval must still be present on this head and strictly later than the fa
     [{ ...pr, head: { sha: "old" } }, [event]],
   ]) {
     assert.throws(() =>
-      approvalAfterFailure(pull, events, "head", Date.parse(TIME)),
+      ciHistory.resolvePriorFailureWaiver(pull, events, "head", { latestBreakingFailure: Date.parse(TIME) }),
     );
   }
   assert.equal(
-    approvalAfterFailure(pr, [event], "head", Date.parse(TIME)),
-    "owner",
+    ciHistory.resolvePriorFailureWaiver(pr, [event], "head", { latestBreakingFailure: Date.parse(TIME) }),
+    "breaking-change-approved by @owner",
   );
 });
 
@@ -244,13 +120,13 @@ test("reads previous runs and each attempt even on the first attempt of a differ
     status: "completed",
     conclusion: "cancelled",
   };
-  const shard = "db tests · isolated 1/2";
+  const shard = "contracts · drift · lint · breaking";
   const routes = new Map([
     ["actions/runs/3", current],
     ["actions/workflows/7/runs?head_sha=head", [priorFailed, priorCancelledEmpty, current]],
     [
       "actions/runs/1/attempts/1/jobs",
-      [makeJob(shard, "Isolated DB tests（self-provisioned pgvector）")],
+      [makeJob(shard, "oasdiff breaking（事件基线）")],
     ],
     [
       "actions/runs/1/attempts/2/jobs",
@@ -270,7 +146,7 @@ test("reads previous runs and each attempt even on the first attempt of a differ
     return routes.get(path);
   };
   const history = readHistory(get, 3, 1, "head");
-  assert.equal(history.latestFailure, Date.parse(TIME));
+  assert.equal(history.latestBreakingFailure, Date.parse(TIME));
   assert.equal(history.currentJobs.get("unit tests · 1/4"), "success");
 
   routes.set("actions/workflows/7/runs?head_sha=head", [priorFailed]);
@@ -310,13 +186,12 @@ test("partial rerun inherits earlier succeeded shards in the same run (including
   };
 
   const history = readHistory(get, 10, 2, "head");
-  assert.equal(history.latestFailure, 0);
   for (const n of [1, 2, 3, 4]) {
     assert.equal(history.currentJobs.get(`unit tests · ${n}/4`), "success");
   }
   verifyReceipts(history.currentReceipts, scopes, "pull_request");
 
-  // If attempt 1 failed in a REQUIRED test step, partial rerun still records latestFailure > 0.
+  // If attempt 1 failed in a REQUIRED test step, a successful rerun requires no label.
   const reqFailAttempt1 = baseLeaves.map((job) =>
     job.name === "unit tests · 4/4"
       ? makeJob("unit tests · 4/4", "Test（vitest 纯单测）")
@@ -324,7 +199,8 @@ test("partial rerun inherits earlier succeeded shards in the same run (including
   );
   routes.set("actions/runs/10/attempts/1/jobs", reqFailAttempt1);
   const reqFailHistory = readHistory(get, 10, 2, "head");
-  assert.equal(reqFailHistory.latestFailure, Date.parse(TIME));
+  verifyReceipts(reqFailHistory.currentReceipts, scopes, "pull_request");
+  assert.equal(ciHistory.resolvePriorFailureWaiver(null, [], "head", reqFailHistory), null);
 
   // Missing shard across both attempts must fail verifyReceipts.
   const missingUnit3 = attempt1Jobs.filter((j) => j.name !== "unit tests · 3/4");
@@ -389,7 +265,7 @@ test("B2 real GitHub Jobs API fixtures (run 46313277922 full PR & run 4630951836
     ["actions/runs/46313277922/attempts/1/jobs", fullPrJobs],
   ]);
   const hist1 = readHistory((p) => routes1.get(p), 46313277922, 1, run1Meta.head_sha);
-  assert.equal(hist1.latestFailure, 0);
+  assert.equal(hist1.latestBreakingFailure, 0);
   verifyReceipts(hist1.currentReceipts, fullScopes(), "pull_request");
 
   // 2) Real docs PR run 46309518366 (contains `db tests · isolated ${{ matrix.shard }}/2 = skipped`) must pass!
@@ -407,7 +283,7 @@ test("B2 real GitHub Jobs API fixtures (run 46313277922 full PR & run 4630951836
     ["actions/runs/46309518366/attempts/1/jobs", docsPrJobs],
   ]);
   const hist2 = readHistory((p) => routes2.get(p), 46309518366, 1, run2Meta.head_sha);
-  assert.equal(hist2.latestFailure, 0);
+  assert.equal(hist2.latestBreakingFailure, 0);
   verifyReceipts(hist2.currentReceipts, docsScopes(), "pull_request");
 
   // 3) Negative: PR run where `main buildcache` actually executed (success, in_progress, or executed step) MUST fail!
@@ -502,7 +378,6 @@ test("breaking-change-approved waives prior oasdiff-only failure on the same hea
     ["actions/runs/31/attempts/1/jobs", makeHealthyLeafJobs(scopes)],
   ]);
   const history = readHistory((p) => routes.get(p), 31, 1, "head");
-  assert.equal(history.latestFailure, 0);
   assert.equal(history.latestBreakingFailure, Date.parse(TIME));
   assert.equal(
     ciHistory.resolvePriorFailureWaiver(
@@ -537,7 +412,7 @@ test("breaking-change-approved waives prior oasdiff-only failure on the same hea
   );
 });
 
-test("same-head reruns classify both SaaS breaking steps and still require approval for ordinary failures", () => {
+test("same-head reruns require a contract waiver for breaking failures even alongside ordinary failures", () => {
   const approval = (name, created_at) => ({
     label: { name },
     event: "labeled",
@@ -545,7 +420,6 @@ test("same-head reruns classify both SaaS breaking steps and still require appro
     created_at,
   });
   const breakingLabel = "breaking-change-approved";
-  const rerunLabel = "ci-test-rerun-approved";
   const late = "2026-11-29T01:00:05Z";
   const early = "2026-11-29T00:59:59Z";
   const steps = [
@@ -605,8 +479,7 @@ test("same-head reruns classify both SaaS breaking steps and still require appro
       waiver(history, approval(breakingLabel, late)),
       breakingLabel + " by @owner",
     );
-    assert.equal(history.latestFailure, 0);
-    assert.equal(history.latestBreakingFailure, Date.parse(TIME));
+      assert.equal(history.latestBreakingFailure, Date.parse(TIME));
     assert.throws(
       () => waiver(history),
       /breaking-change-approved must remain present/,
@@ -623,15 +496,9 @@ test("same-head reruns classify both SaaS breaking steps and still require appro
     "Upload producer contract diff（每个 PR）",
   ]) {
     const history = historyWithFailures([...steps, ordinary]);
-    assert.equal(history.latestFailure, Date.parse(TIME));
-    assert.throws(
-      () => waiver(history, approval(breakingLabel, late)),
-      /ci-test-rerun-approved must remain present/,
-    );
-    assert.equal(
-      waiver(history, approval(rerunLabel, late)),
-      rerunLabel + " by @owner",
-    );
+    assert.equal(waiver(history, approval(breakingLabel, late)), breakingLabel + " by @owner");
+    assert.throws(() => waiver(history), /breaking-change-approved must remain present/);
+    assert.equal(waiver(historyWithFailures([ordinary])), null);
   }
 });
 
@@ -706,7 +573,6 @@ test("empty job attempts require explicit API cancellation proof and concurrency
     if (!routes.has(p)) throw new Error(`missing route ${p}`);
     return routes.get(p);
   }, 41, 2, "head");
-  assert.equal(history.latestFailure, 0);
   assert.equal(history.latestBreakingFailure ?? 0, 0);
   verifyReceipts(history.currentReceipts, scopes, "pull_request");
 
@@ -737,22 +603,7 @@ test("empty job attempts require explicit API cancellation proof and concurrency
     );
   }
 
-  // Negative B: if `renderer visual scope` was NOT cancelled (e.g. skipped or succeeded), `Fail closed when renderer scope evaluation did not succeed` STILL counts as a required failure!
-  const nonCancelledScopeJobs = [
-    { name: "renderer visual scope", conclusion: "skipped", steps: [] },
-    cancelledMatrixJobs.find((j) => j.name === "build · lint · attestation"),
-  ];
-  const nonCancelledRoutes = new Map(routes);
-  nonCancelledRoutes.set("actions/runs/40/attempts/1/jobs", nonCancelledScopeJobs);
-  const nonCancelledHist = readHistory(
-    (p) => nonCancelledRoutes.get(p),
-    41,
-    2,
-    "head",
-  );
-  assert.ok(nonCancelledHist.latestFailure > 0);
-
-  // Negative C: newer unfinished same-event PR run supersedes current run and fails closed.
+  // Negative B: newer unfinished same-event PR run supersedes current run and fails closed.
   const run43Newer = {
     id: 43,
     run_attempt: 1,
@@ -768,80 +619,4 @@ test("empty job attempts require explicit API cancellation proof and concurrency
     () => readHistory((p) => routes.get(p), 41, 2, "head"),
     /superseded|unfinished/i,
   );
-});
-
-test("a platform timeout reported as a cancelled job still needs a later rerun approval", async () => {
-  // Real check-run annotations from the P8 rehearsal timeout (#1200, job exceeded timeout-minutes).
-  const timeoutAnnotations = JSON.parse(
-    await readFile(new URL("./fixtures/ci-timeout-annotations-pr1200.json", import.meta.url), "utf8"),
-  );
-  const cancelAnnotations = [{ annotation_level: "failure", message: "The operation was canceled." }];
-  assert.equal(isTimeoutAnnotationSet(timeoutAnnotations), true);
-  assert.equal(isTimeoutAnnotationSet(cancelAnnotations), false);
-  assert.throws(() => isTimeoutAnnotationSet(null), /annotations must be an array/);
-
-  const interrupted = {
-    id: 501,
-    name: "db tests · service Postgres",
-    conclusion: "cancelled",
-    completed_at: TIME,
-    steps: [
-      { name: "Set up job", conclusion: "success", started_at: TIME, completed_at: TIME },
-      {
-        name: "Service-backed DB tests",
-        conclusion: "cancelled",
-        started_at: TIME,
-        completed_at: TIME,
-      },
-    ],
-  };
-  // Without annotation evidence a cancelled job with an interrupted step cannot be judged.
-  assert.throws(() => failureTime(interrupted), /cannot classify cancelled job/);
-  assert.equal(failureTime(interrupted, { timedOut: () => true }), Date.parse(TIME));
-  assert.equal(failureTime(interrupted, { timedOut: () => false }), 0);
-  // A step that was cancelled before it started is not an interrupted execution.
-  const neverStarted = {
-    ...interrupted,
-    steps: [{ name: "Service-backed DB tests", conclusion: "cancelled", completed_at: TIME }],
-  };
-  assert.equal(failureTime(neverStarted), 0);
-
-  const current = {
-    id: 9,
-    run_attempt: 2,
-    workflow_id: 7,
-    head_sha: "head",
-    run_number: 20,
-    path: ".github/workflows/ci.yml",
-  };
-  const routes = new Map([
-    ["actions/runs/9", current],
-    ["actions/workflows/7/runs?head_sha=head", [current]],
-    ["actions/runs/9/attempts/1/jobs", [interrupted]],
-    [
-      "actions/runs/9/attempts/2/jobs",
-      [{ name: "db tests · service Postgres", conclusion: "success", steps: [] }],
-    ],
-    ["check-runs/501/annotations", timeoutAnnotations],
-  ]);
-  const get = (path) => {
-    assert.ok(routes.has(path), path);
-    return routes.get(path);
-  };
-  assert.equal(readHistory(get, 9, 2, "head").latestFailure, Date.parse(TIME));
-  routes.set("check-runs/501/annotations", cancelAnnotations);
-  assert.equal(readHistory(get, 9, 2, "head").latestFailure, 0);
-  // (B-1) A failed setup or post step in the same timed-out job must not hide the timeout.
-  routes.set("check-runs/501/annotations", timeoutAnnotations);
-  interrupted.steps.push({
-    name: "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
-    conclusion: "failure",
-    started_at: TIME,
-    completed_at: TIME,
-  });
-  assert.equal(readHistory(get, 9, 2, "head").latestFailure, Date.parse(TIME));
-  assert.equal(failureTime(interrupted, { timedOut: () => true }), Date.parse(TIME));
-  interrupted.steps.pop();
-  routes.delete("check-runs/501/annotations");
-  assert.throws(() => readHistory(get, 9, 2, "head"), /check-runs\/501\/annotations/);
 });

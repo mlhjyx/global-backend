@@ -1,5 +1,5 @@
 {
-  "description": "Pinned job and step conditions for .github/workflows/ci.yml. lockRun marks required gate commands and Actions; setup and installation are excluded.",
+  "description": "Job and step conditions used by CI topology tests and release qualification.",
   "source": ".github/workflows/ci.yml",
   "jobs": {
     "build-test-core": {
@@ -27,23 +27,19 @@
         },
         {
           "step": "Docs governance（structure · links · status · evidence）",
-          "if": null,
-          "lockRun": true
+          "if": null
         },
         {
           "step": "Memory control transaction tests",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Development candidate trust and conservative budget contracts",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "ContractGraph extractor tests and deterministic full-repository gate",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Prisma generate（build/test 依赖 @prisma/client 类型）",
@@ -51,28 +47,23 @@
         },
         {
           "step": "File and complexity budget gate（G9）",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "API Postgres suite coverage gate（G15）",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Module dependency boundary gate（G16）",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Unsafe raw SQL gate（G17）",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Lint（eslint flat config，typescript-eslint）",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Build 契约包（@global/api 依赖其 dist d.ts，DQ-1）",
@@ -80,23 +71,19 @@
         },
         {
           "step": "Build（nest build = tsc 全量类型检查）",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Site Builder isolated zero-dispatch evaluation boundary",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Generate and verify API build attestation",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Verify build and test steps left the tree clean",
-          "if": null,
-          "lockRun": true
+          "if": null
         }
       ]
     },
@@ -137,13 +124,11 @@
         },
         {
           "step": "Test（vitest 纯单测）",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Verify unit tests left the tree clean",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         }
       ]
     },
@@ -180,83 +165,67 @@
         },
         {
           "step": "Prisma drift gate（datamodel ⇄ migrations，基线允许清单）",
-          "if": "needs.renderer-visual-scope.outputs.run_db_tests == 'true'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_db_tests == 'true'"
         },
         {
           "step": "Migration integrity gate（G2）",
-          "if": "needs.renderer-visual-scope.outputs.run_db_tests == 'true'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_db_tests == 'true'"
         },
         {
           "step": "RLS catalog gate（G5）",
-          "if": "needs.renderer-visual-scope.outputs.run_db_tests == 'true'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_db_tests == 'true'"
         },
         {
           "step": "Runtime lease principal PostgreSQL permissions",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Suppression lock Prisma PostgreSQL semantics",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Raw SQL parameter types on PostgreSQL",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Raw source company-site policy on PostgreSQL",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Generic operation artifact subject RLS on PostgreSQL",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Governance tables read-only for app_user on PostgreSQL",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "app_user table privileges on PostgreSQL",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Market candidate persistence and feedback on PostgreSQL",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Market candidate generation controlled protocol on PostgreSQL",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Run-event seq advisory lock on PostgreSQL",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Sanctions operator refresh on PostgreSQL",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "ADR-003 platform_shared boundary & Outbox PG NOTIFY wakeup on PostgreSQL",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Platform schedule config internal_db Kill Switch & ACL on PostgreSQL",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         }
       ]
     },
@@ -293,13 +262,11 @@
         },
         {
           "step": "Discovery company materialization activation on PostgreSQL",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Discovery run pool cap on PostgreSQL",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         }
       ]
     },
@@ -336,8 +303,7 @@
         },
         {
           "step": "Manufacturer HTML producer, Broker, PostgreSQL and MinIO contract",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         }
       ]
     },
@@ -374,18 +340,15 @@
         },
         {
           "step": "DB test manifest spec",
-          "if": null,
-          "lockRun": true
+          "if": null
         },
         {
           "step": "Docs freshness spec",
-          "if": null,
-          "lockRun": true
+          "if": null
         },
         {
           "step": "Service-backed DB tests",
-          "if": null,
-          "lockRun": true
+          "if": null
         }
       ]
     },
@@ -422,8 +385,7 @@
         },
         {
           "step": "Isolated DB tests（self-provisioned pgvector）",
-          "if": null,
-          "lockRun": true
+          "if": null
         }
       ]
     },
@@ -444,18 +406,15 @@
         },
         {
           "step": "Build and inspect immutable OCI runtime",
-          "if": "needs.renderer-visual-scope.outputs.run_oci == 'true'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_oci == 'true'"
         },
         {
           "step": "Worker fail-closed runtime smoke",
-          "if": "needs.renderer-visual-scope.outputs.run_oci == 'true'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_oci == 'true'"
         },
         {
           "step": "Renderer read-only OCI smoke",
-          "if": "needs.renderer-visual-scope.outputs.run_oci == 'true'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_oci == 'true'"
         }
       ]
     },
@@ -496,23 +455,19 @@
         },
         {
           "step": "Renderer contract tests",
-          "if": null,
-          "lockRun": true
+          "if": null
         },
         {
           "step": "Renderer fixture Astro build matrix",
-          "if": "needs.renderer-visual-scope.outputs.run_visual == 'true'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_visual == 'true'"
         },
         {
           "step": "Renderer qualified component visual regression（375 · 768 · 1440）",
-          "if": "needs.renderer-visual-scope.outputs.run_visual == 'true'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_visual == 'true'"
         },
         {
           "step": "Renderer multilingual smoke build",
-          "if": "needs.renderer-visual-scope.outputs.run_visual == 'true'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_visual == 'true'"
         }
       ]
     },
@@ -529,8 +484,7 @@
         },
         {
           "step": "Native Temporal reader server（verified modules · offline race · build）",
-          "if": "needs.renderer-visual-scope.outputs.run_temporal_go == 'true'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_temporal_go == 'true'"
         }
       ]
     },
@@ -543,8 +497,7 @@
         },
         {
           "step": "Docs-only fast path（契约面未变化）",
-          "if": "needs.renderer-visual-scope.outputs.run_code == 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code == 'false'"
         },
         {
           "step": "uses: actions/checkout",
@@ -572,112 +525,65 @@
         },
         {
           "step": "Build API",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Export OpenAPI（code-first 单一真值）",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Drift check（提交的 openapi.json 必须与代码一致且被跟踪）",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Spectral lint（error 级即失败）",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "Read immutable base contract",
-          "if": "github.event_name == 'pull_request' || github.event_name == 'push'",
-          "lockRun": true
+          "if": "github.event_name == 'pull_request' || github.event_name == 'push'"
         },
         {
           "step": "Record breaking change approval",
-          "if": "(github.event_name == 'pull_request' || github.event_name == 'push') && needs.renderer-visual-scope.outputs.run_code != 'false'",
-          "lockRun": true
+          "if": "(github.event_name == 'pull_request' || github.event_name == 'push') && needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
           "step": "oasdiff breaking（事件基线）",
-          "if": "(github.event_name == 'pull_request' || github.event_name == 'push') && needs.renderer-visual-scope.outputs.run_code != 'false' && steps.breaking_waiver.outputs.waived != 'true'",
-          "lockRun": true
+          "if": "(github.event_name == 'pull_request' || github.event_name == 'push') && needs.renderer-visual-scope.outputs.run_code != 'false' && steps.breaking_waiver.outputs.waived != 'true'"
         },
         {
           "step": "oasdiff breaking（已获批豁免比较）",
-          "if": "(github.event_name == 'pull_request' || github.event_name == 'push') && needs.renderer-visual-scope.outputs.run_code != 'false' && steps.breaking_waiver.outputs.waived == 'true'",
-          "lockRun": true
+          "if": "(github.event_name == 'pull_request' || github.event_name == 'push') && needs.renderer-visual-scope.outputs.run_code != 'false' && steps.breaking_waiver.outputs.waived == 'true'"
         },
         {
           "step": "Publish breaking comparison report",
-          "if": "${{ !cancelled() && (success() || failure()) && (steps.oasdiff_breaking_enforced.outcome != 'skipped' || steps.oasdiff_breaking_waived.outcome != 'skipped') }}",
-          "lockRun": true
+          "if": "${{ !cancelled() && (success() || failure()) && (steps.oasdiff_breaking_enforced.outcome != 'skipped' || steps.oasdiff_breaking_waived.outcome != 'skipped') }}"
         },
         {
           "step": "Prepare SaaS consumer comparison and producer diff（每个 PR）",
-          "if": "${{ !cancelled() && github.event_name == 'pull_request' && steps.contract_checkout.outcome == 'success' }}",
-          "lockRun": true
+          "if": "${{ !cancelled() && github.event_name == 'pull_request' && steps.contract_checkout.outcome == 'success' }}"
         },
         {
           "step": "Read SaaS migration approval",
-          "if": "${{ !cancelled() && steps.consumer_inputs.outcome == 'success' && contains(github.event.pull_request.labels.*.name, 'breaking-change-approved') }}",
-          "lockRun": true
+          "if": "${{ !cancelled() && steps.consumer_inputs.outcome == 'success' && contains(github.event.pull_request.labels.*.name, 'breaking-change-approved') }}"
         },
         {
           "step": "oasdiff breaking（SaaS 消费面）",
-          "if": "${{ !cancelled() && steps.consumer_inputs.outcome == 'success' && steps.consumer_inputs.outputs.compare == 'true' && steps.consumer_waiver.outputs.approver == '' }}",
-          "lockRun": true
+          "if": "${{ !cancelled() && steps.consumer_inputs.outcome == 'success' && steps.consumer_inputs.outputs.compare == 'true' && steps.consumer_waiver.outputs.approver == '' }}"
         },
         {
           "step": "oasdiff breaking（SaaS 消费面已获批豁免）",
-          "if": "${{ !cancelled() && steps.consumer_inputs.outcome == 'success' && steps.consumer_inputs.outputs.compare == 'true' && steps.consumer_waiver.outputs.approver != '' }}",
-          "lockRun": true
+          "if": "${{ !cancelled() && steps.consumer_inputs.outcome == 'success' && steps.consumer_inputs.outputs.compare == 'true' && steps.consumer_waiver.outputs.approver != '' }}"
         },
         {
           "step": "Report and enforce SaaS consumer compatibility",
-          "if": "${{ !cancelled() && steps.consumer_inputs.outcome == 'success' }}",
-          "lockRun": true
+          "if": "${{ !cancelled() && steps.consumer_inputs.outcome == 'success' }}"
         },
         {
           "step": "Upload producer contract diff（每个 PR）",
-          "if": "${{ !cancelled() && steps.consumer_inputs.outputs.directory != '' }}",
-          "lockRun": true
+          "if": "${{ !cancelled() && steps.consumer_inputs.outputs.directory != '' }}"
         }
       ]
     }
-  },
-  "packageScripts": {
-    "package.json": [
-      "docs:verify",
-      "memory:test",
-      "code-intelligence:check",
-      "code-intelligence:test",
-      "governance:verify",
-      "governance:test"
-    ],
-    "apps/api/package.json": [
-      "build",
-      "test",
-      "lint",
-      "seed:platform-catalogs"
-    ],
-    "apps/site-renderer/package.json": [
-      "test:contracts",
-      "test:fixtures",
-      "test:visual"
-    ],
-    "apps/site-builder-eval-runner/package.json": [
-      "test"
-    ],
-    "packages/contracts/package.json": [
-      "build",
-      "lint"
-    ],
-    "packages/code-intelligence/package.json": [
-      "check",
-      "test"
-    ]
   }
 }
