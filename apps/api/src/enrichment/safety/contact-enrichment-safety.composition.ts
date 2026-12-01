@@ -765,7 +765,15 @@ export interface ManagedContactEnrichmentSafety {
   readonly unavailableReason?: string;
 }
 export type SafetyResultsPort = Pick<import('./contact-enrichment-safety.service').ContactEnrichmentSafetyService,
-  'executeHttp' | 'executeRun' | 'listEnrichmentExecutions' | 'readEnrichmentExecution' | 'recoverEnrichmentExecution' | 'listEnrichmentQualityFacts' | 'readEnrichmentQualityFacts'>;
+  'executeHttp' | 'listEnrichmentExecutions' | 'readEnrichmentExecution' | 'recoverEnrichmentExecution' | 'listEnrichmentQualityFacts' | 'readEnrichmentQualityFacts'> & {
+  executeRun(input: {
+    workspaceId: string;
+    companyId: string;
+    businessRunId: string;
+    lawfulBasis: import('../../discovery/provider-contract').LawfulBasis;
+    actorId: string;
+  }): Promise<import('./contact-enrichment-safety.service').ContactEnrichmentSafetyResult>;
+};
 export { createBypassContactEnrichmentSafetyExecutor };
 
 /** Explicit fail-closed executor: no Grant verify/consume, no broker, no legacy lane. */

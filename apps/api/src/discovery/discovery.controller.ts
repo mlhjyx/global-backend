@@ -1,5 +1,4 @@
 import {
-  BadRequestException,
   Body,
   Controller,
   Delete,
@@ -396,7 +395,7 @@ class ExecuteQueryPlanDto {
     type: 'string',
     format: 'uuid',
     description:
-      'P1 attempt 维度：「重试」的幂等键；同一 attempt 重放被拒（GRANT_REUSED），新 attempt 放行。READY 计划首跑可缺省（行为与旧版一致）；EXECUTED 计划重跑必填，缺省返回 409 RERUN_REQUIRES_ATTEMPT。',
+      'P1 attempt 维度：「重试」的幂等键；同一 attempt 与相同请求返回原 run，请求不同时返回 409。READY 计划首跑可缺省（行为与旧版一致）；EXECUTED 计划重跑必填，缺省返回 409 RERUN_REQUIRES_ATTEMPT。',
   })
   @IsOptional()
   @IsUUID()

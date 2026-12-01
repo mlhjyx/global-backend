@@ -18,10 +18,7 @@ import {
   describeDiscoveryRunFailure,
   type DiscoveryRunStage,
 } from './discovery.run-failure';
-import {
-  parseExecutionBudgetBinding,
-  type ExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-binding';
+import { isCustomerCommand, type CustomerCommand } from './customer-command';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import type { DiscoveryQueryReceipt } from '../discovery/discovery-query-receipt';
 import { DISCOVERY_QUERY_RECEIPT_MODE as QUERY_RECEIPT_MODE } from '../discovery/discovery-query-receipt-contract';
@@ -35,10 +32,8 @@ import {
   type DiscoveryRunModelExtractions,
 } from '../discovery/discovery-model-extractions';
 import { resolveDiscoveryWorkflowKnobs } from './discovery.workflow-knobs';
-export const DISCOVERY_AUTHORITY_PATCH = 'discovery-workspace-authority-v2';
 export const DISCOVERY_RAW_GOVERNANCE_PATCH =
   'discovery-raw-governance-dispositions-v1';
-export const DISCOVERY_QUERY_RECEIPT_PATCH = 'discovery-query-receipt-input-v1';
 /** G3 5.4b: website profiling between canonicalization and fit. */
 export const DISCOVERY_WEBSITE_PROFILE_PATCH = 'discovery-website-profile-v1';
 /** BI-25: a stage failure records the run FAILED before the workflow fails. */
@@ -70,7 +65,6 @@ export const DISCOVERY_DEEP_STAGE_LABEL_PATCH = 'discovery-deep-stage-label-v1';
 /** Phase 1（2026-11-25）：Run 2.0 深挖收尾补回网站监控注册（registerWatchesForRun），旧历史重放不调度。 */
 export const DISCOVERY_RUN2_WATCHES_PATCH = 'discovery-run2-watches-v1';
 export const DISCOVERY_QUERY_RECEIPT_MODE = QUERY_RECEIPT_MODE;
-const EXECUTION_CONTRACT_VERSION = 2 as const;
 
 interface DiscoveryRunOutcome {
   status: 'DONE' | 'PARTIAL' | 'FAILED' | 'CANCELLED';
@@ -109,10 +103,10 @@ function summarizeRun2Outcome(input: {
   return { status, alerts };
 }
 
-function invalidAuthorityInput(): never {
+function invalidCustomerCommand(): never {
   throw ApplicationFailure.nonRetryable(
-    'EXECUTION_BUDGET_WORKFLOW_INPUT_INVALID',
-    'EXECUTION_BUDGET_WORKFLOW_INPUT_INVALID',
+    'CUSTOMER_COMMAND_BINDING_INVALID',
+    'CUSTOMER_COMMAND_BINDING_INVALID',
   );
 }
 
@@ -165,27 +159,13 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
   // B1（L01）：可调常量必须来自**记录在历史里的输入**。旧历史没有这些字段 → 冻结默认值，
   // 重放保持原命令序列；新 run 由 relay 显式注入（改部署参数不再有 NDE 风险）。
   const knobs = resolveDiscoveryWorkflowKnobs(input);
-  const usesAuthority = patched(DISCOVERY_AUTHORITY_PATCH);
   const usesRawGovernance = patched(DISCOVERY_RAW_GOVERNANCE_PATCH);
-  const usesQueryReceipts = usesRawGovernance && patched(DISCOVERY_QUERY_RECEIPT_PATCH);
-  let executionBudget: ExecutionBudgetBinding | undefined;
-  if (usesAuthority) {
-    if (input.executionContractVersion !== EXECUTION_CONTRACT_VERSION) {
-      invalidAuthorityInput();
-    }
-    try {
-      executionBudget = parseExecutionBudgetBinding(input.executionBudget, {
-        scopeKey: workspaceId,
-        purpose: 'discovery.run',
-        subjectType: 'discovery_run',
-      });
-    } catch {
-      invalidAuthorityInput();
-    }
-  }
-  const authorityArgs = usesAuthority
-    ? { executionContractVersion: EXECUTION_CONTRACT_VERSION, executionBudget: executionBudget! }
-    : {};
+  const usesQueryReceipts = true;
+  if (!isCustomerCommand(input)) invalidCustomerCommand();
+  const command: CustomerCommand = {
+    executionContractVersion: input.executionContractVersion,
+    commandId: input.commandId,
+  };
   const perSource: Record<
     string,
     {
@@ -291,14 +271,11 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
       icpId: input.icpId,
       status: outcome.status,
       stats: outcome.stats,
-      ...authorityArgs,
+      ...command,
     });
 
   let outcome: DiscoveryRunOutcome;
   try {
-    if (!usesAuthority) {
-      await acts.resetRunBudget({ workspaceId, runId });
-    }
     // Run 2.0（M0③，默认关闭）：池优先——先对现有公司池做规则预筛；
     // 候选达到阈值就跳过整轮搜索，只有池子不够时才跑一次有界搜索兜底（R3）。
     const usesRun2QuickScan =
@@ -310,7 +287,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
     if (usesRun2QuickScan) {
       stage = 'quickScan';
       const prefilter = await prefilterProcurementPool(acts.prefilterPool, {
-        workspaceId, runId, icpId: input.icpId, ...authorityArgs,
+        workspaceId, runId, icpId: input.icpId, ...command,
       }, planId, patched(DISCOVERY_PROCUREMENT_SEARCH_PATCH));
       run2Prefilter = prefilter.pool;
       requiresProcurementSearch = prefilter.requiresProcurementSearch;
@@ -323,7 +300,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
     // Q33② run 总池帽的观测（只在有跳过时出现，旧历史重放形状不变）。
     let poolCapSummary: { cap: number; skipped: number } | undefined;
     if (needSearch) {
-    const { queries } = await acts.loadPlanQueries({ workspaceId, planId, ...authorityArgs });
+    const { queries } = await acts.loadPlanQueries({ workspaceId, planId, ...command });
     queryCount = queries.length;
     stage = 'query';
     // A query that lost a provider to an operation it cannot replay ends with a zero receipt
@@ -348,10 +325,10 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
               queryOrdinal,
               queryReceiptMode: DISCOVERY_QUERY_RECEIPT_MODE,
               query,
-              ...authorityArgs,
+              ...command,
               ...handOff,
             }
-          : { workspaceId, runId, query, ...authorityArgs, ...handOff },
+          : { workspaceId, runId, query, ...command, ...handOff },
       );
     /** Folds one query's result into the run totals; true when a provider was lost to an unreplayable call. */
     const accountQueryResult = (query: QueryPlanEntry, r: QueryExecutionResult): boolean => {
@@ -503,7 +480,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
       }
     }
     stage = 'canonicalize';
-    const canonical = await acts.canonicalizeRun({ workspaceId, runId, ...authorityArgs });
+    const canonical = await acts.canonicalizeRun({ workspaceId, runId, ...command });
     companies = canonical.companies;
     suppressed = canonical.suppressed;
     poolCapSummary = canonical.poolCap;
@@ -537,12 +514,12 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
       | undefined;
     if (usesRun2Shadow) {
       stage = 'quickScan';
-      await acts.prefilterPool({ workspaceId, runId, icpId: input.icpId, ...authorityArgs });
+      await acts.prefilterPool({ workspaceId, runId, icpId: input.icpId, ...command });
       shadowQuick = await quickScanActs.quickJudgeBatch({
         workspaceId,
         runId,
         icpId: input.icpId,
-        ...authorityArgs,
+        ...command,
       });
     }
 
@@ -554,7 +531,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
           runId,
           icpId: input.icpId,
           ...(requiresProcurementSearch ? { planId, afterProcurementSearch: true } : {}),
-          ...authorityArgs,
+          ...command,
         });
       }
       await acts.markRunPhase({ workspaceId, runId, phase: 'quick_started' });
@@ -562,13 +539,13 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
         workspaceId,
         runId,
         icpId: input.icpId,
-        ...authorityArgs,
+        ...command,
       });
       const provisional = await acts.materializeProvisionalLeads({
         workspaceId,
         runId,
         icpId: input.icpId,
-        ...authorityArgs,
+        ...command,
       });
 
       // M0④：深挖——每家公司一个子工作流（父并发 16、上限 500）。被 RequestCancel 时停止推进新公司、
@@ -596,8 +573,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
                   runId,
                   icpId: input.icpId,
                   companyId,
-                  executionContractVersion: EXECUTION_CONTRACT_VERSION,
-                  executionBudget: executionBudget!,
+                  ...command,
                   enrichmentSlot: index,
                   ...(input.manufacturerNetworkExecution ? { manufacturerNetworkExecution: input.manufacturerNetworkExecution } : {}),
                 },
@@ -653,7 +629,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
             workspaceId,
             runId,
             icpId: input.icpId,
-            ...authorityArgs,
+            ...command,
           });
           run2Watches = { candidates: w.candidates, registered: w.registered };
         } catch (error) {
@@ -701,7 +677,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
     if (patched(DISCOVERY_WEBSITE_PROFILE_PATCH)) {
       stage = 'websiteProfile';
       try {
-        const profileArgs = { workspaceId, runId, icpId: input.icpId, ...authorityArgs };
+        const profileArgs = { workspaceId, runId, icpId: input.icpId, ...command };
         // Each activity hands the companies it did not reach to the next one; a spent run budget
         // ends the stage. A result recorded before the hand-off has no index and ends it too.
         let profileContinuation: { startIndex: number; previousUnreplayable: boolean } | undefined;
@@ -726,7 +702,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
 
     // ICP 资格门：判定本次归一出的公司是否为该 ICP 的真实目标客户（评测驱动）
     stage = 'fit';
-    const fitArgs = { workspaceId, runId, icpId: input.icpId, ...authorityArgs };
+    const fitArgs = { workspaceId, runId, icpId: input.icpId, ...command };
     // Each activity hands the companies it did not reach to the next one. A result recorded
     // before the hand-off has no cursor, so replaying that history schedules nothing new.
     let fit: FitTotals | undefined;
@@ -750,13 +726,13 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
         runId,
         icpId: input.icpId,
         shadowFallback: shadowQuick?.ruleFallback ?? 0,
-        ...authorityArgs,
+        ...command,
       });
     }
 
     // 富集（Waterfall 富化段）：只给过了本 run ICP fit 门的高价值公司补 GLEIF 法律身份 + 母子关系（快事实，2 分钟活动）
     stage = 'enrich';
-    const enrichArgs = { workspaceId, runId, icpId: input.icpId, ...authorityArgs };
+    const enrichArgs = { workspaceId, runId, icpId: input.icpId, ...command };
     // Like the fit pass, each enrich activity hands the companies it did not reach to the next
     // one, and a spent run budget ends the stage.
     let enrich: EnrichTotals | undefined;
@@ -788,7 +764,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
     };
     stage = 'signals';
     try {
-      signals = await signalActs.enrichSignalsRun({ workspaceId, runId, icpId: input.icpId, ...authorityArgs });
+      signals = await signalActs.enrichSignalsRun({ workspaceId, runId, icpId: input.icpId, ...command });
       countLeaseSkips('signals', signals.skippedForLease);
     } catch (error) {
       if (isExecutionControlError(error)) throw error;
@@ -838,7 +814,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
           workspaceId,
           runId,
           icpId: input.icpId,
-          ...authorityArgs,
+          ...command,
         });
         countLeaseSkips('contacts', contacts.skippedForLease);
       } catch (error) {
@@ -861,7 +837,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
     };
     stage = 'watches';
     try {
-      watches = await signalActs.registerWatchesForRun({ workspaceId, runId, icpId: input.icpId, ...authorityArgs });
+      watches = await signalActs.registerWatchesForRun({ workspaceId, runId, icpId: input.icpId, ...command });
       countLeaseSkips('watches', watches.skippedForLease);
     } catch (error) {
       if (isExecutionControlError(error)) throw error;
@@ -873,7 +849,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
     let patentEnqueue: { candidates: number; enqueued: number } = { candidates: 0, enqueued: 0 };
     stage = 'patentEnqueue';
     try {
-      patentEnqueue = await acts.enqueuePatentLookupsForRun({ workspaceId, runId, icpId: input.icpId, ...authorityArgs });
+      patentEnqueue = await acts.enqueuePatentLookupsForRun({ workspaceId, runId, icpId: input.icpId, ...command });
     } catch (error) {
       if (isExecutionControlError(error)) throw error;
       /* 专利预热是尽力而为的收口，失败不影响 run 状态 */
@@ -996,7 +972,6 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
     // 取消的 run 也能收尾；补写失败时以阶段错误为准。
     if (
       error instanceof TemporalFailure &&
-      usesAuthority &&
       patched(DISCOVERY_FAILURE_FINALIZE_PATCH)
     ) {
       try {

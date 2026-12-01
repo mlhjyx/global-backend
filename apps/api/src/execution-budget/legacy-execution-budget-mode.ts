@@ -12,7 +12,6 @@ import {
 } from '../discovery/execution-envelope';
 import {
   ExecutionBudgetGrantError,
-  type ExecutionBudgetPurpose,
 } from './execution-budget-authority.types';
 import {
   BudgetStoreUnavailableError,
@@ -41,12 +40,6 @@ import { assertMicrousd } from '../tools/microusd';
  * positive-cap checks in downstream callers (never a customer balance or price).
  */
 export const BYPASS_TECHNICAL_CAP_MICROUSD = 10_000_000_000n;
-
-/**
- * Pure technical cap matching `GENERATION_LOGICAL_CAP_MICROUSD` so market
- * candidate generation's fixed structural assertion stays satisfied in bypass mode.
- */
-export const BYPASS_MARKET_GENERATION_CAP_MICROUSD = 800_000n;
 
 /**
  * Pure stateless single-task technical hard limits enforced in bypass mode.
@@ -83,8 +76,6 @@ const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const MAX_KEY_LENGTH = 200;
 const MAX_TRACKED_ACCOUNTS = 2_048;
-const DURABLE_WORKSPACE_BYPASS_ACCOUNT_PREFIX =
-  'market.candidates.generate:' as const;
 
 export interface BypassTechnicalBudgetScope {
   readonly workspaceId: string;
@@ -115,14 +106,6 @@ export class TechnicalTaskLimitExceededError extends Error {
 // Legacy discovery histories keep their existing bypass route until the ledger cutover.
 export function isLegacyExecutionBudgetBypass(): boolean {
   return true;
-}
-
-export function bypassTechnicalCapMicrousdForPurpose(
-  purpose: ExecutionBudgetPurpose,
-): bigint {
-  return purpose === 'market.candidates.generate'
-    ? BYPASS_MARKET_GENERATION_CAP_MICROUSD
-    : BYPASS_TECHNICAL_CAP_MICROUSD;
 }
 
 export function assertStatelessModelCallLimits(input: {
@@ -237,7 +220,7 @@ export function buildStreamingL2CompanyBypassBudgetScope(input: {
 
 /**
  * Runs `fn` inside a workspace-bound stateless bypass technical-budget scope.
- * Rejects `platform` / non-UUID scopes, durable bypass accounts, and caps above
+ * Rejects `platform` / non-UUID scopes and limits above
  * `STATELESS_TASK_HARD_LIMITS` so sub-scopes can never weaken safety bounds or
  * affect `enforce` mode / `platform` schedules.
  */
@@ -247,9 +230,6 @@ export function withBypassTechnicalBudgetScope<T>(
 ): T {
   assertWorkspaceScopeOnly(scope.workspaceId);
   assertBoundedPrintable('accountKey', scope.accountKey);
-  if (scope.accountKey.startsWith(DURABLE_WORKSPACE_BYPASS_ACCOUNT_PREFIX)) {
-    throw new ExecutionBudgetGrantError('EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH');
-  }
   const frozenScope: BypassTechnicalBudgetScope = Object.freeze({
     workspaceId: scope.workspaceId,
     accountKey: scope.accountKey,
@@ -310,8 +290,7 @@ export function resolveBypassTechnicalBudgetCounter(input: {
   if (
     !active ||
     input.workspaceId === 'platform' ||
-    active.workspaceId !== input.workspaceId ||
-    input.accountKey.startsWith(DURABLE_WORKSPACE_BYPASS_ACCOUNT_PREFIX)
+    active.workspaceId !== input.workspaceId
   ) {
     return { accountKey: input.accountKey, maximum: baseMaximum };
   }
@@ -535,37 +514,15 @@ export class StatelessTechnicalBudgetStore implements BudgetStore {
   }
 }
 
-function requiresDurableBudgetStoreInBypass(
-  scopeKey: string,
-  accountKey?: string,
-): boolean {
-  return (
-    scopeKey === 'platform' ||
-    (accountKey !== undefined &&
-      accountKey.startsWith(DURABLE_WORKSPACE_BYPASS_ACCOUNT_PREFIX))
-  );
-}
-
-/**
- * Scope-routed composite `BudgetStore` used when `LEGACY_EXECUTION_BUDGET_MODE=bypass`:
- * - `platform` scope (`scopeKey === 'platform'` / `workspaceId === 'platform'`) delegates
- *   every lifecycle operation to the durable `platformStore` (`PostgresBudgetStore` or
- *   `UnavailableBudgetStore`), keeping platform schedules and egress fences intact.
- * - `market.candidates.generate:*` accounts also delegate to `platformStore` so
- *   PostgreSQL attempt-binding / terminal triggers can audit the local 80c technical-cap
- *   projection without RS256 grants.
- * - All other tenant workspace scopes delegate to `StatelessTechnicalBudgetStore` with zero DB writes.
- */
+/** Shared technical limits for tenants and scoped storage for retained platform operations. */
 export class ScopeRoutedBypassBudgetStore implements BudgetStore {
   constructor(
     private readonly platformStore: BudgetStore,
     private readonly workspaceStore: BudgetStore = new StatelessTechnicalBudgetStore(),
   ) {}
 
-  private targetForScope(scopeKey: string, accountKey?: string): BudgetStore {
-    return requiresDurableBudgetStoreInBypass(scopeKey, accountKey)
-      ? this.platformStore
-      : this.workspaceStore;
+  private targetForScope(scopeKey: string): BudgetStore {
+    return scopeKey === 'platform' ? this.platformStore : this.workspaceStore;
   }
 
   async readOperationResult(
@@ -585,7 +542,7 @@ export class ScopeRoutedBypassBudgetStore implements BudgetStore {
     accountKey: string;
     replayScope?: boolean;
   }): Promise<BudgetAccountAuthorization> {
-    return this.targetForScope(input.scopeKey, input.accountKey).open(input);
+    return this.targetForScope(input.scopeKey).open(input);
   }
 
   attestAuthorized(input: {
@@ -593,13 +550,13 @@ export class ScopeRoutedBypassBudgetStore implements BudgetStore {
     scopeKey: string;
     accountKey: string;
   }): Promise<BudgetAccountAuthorization> {
-    return this.targetForScope(input.scopeKey, input.accountKey).attestAuthorized(
+    return this.targetForScope(input.scopeKey).attestAuthorized(
       input,
     );
   }
 
   reserve(input: BudgetReservationRequest): Promise<BudgetReservation> {
-    return this.targetForScope(input.workspaceId, input.accountKey).reserve(
+    return this.targetForScope(input.workspaceId).reserve(
       input,
     );
   }
@@ -611,9 +568,7 @@ export class ScopeRoutedBypassBudgetStore implements BudgetStore {
     receiptFacts?: DurableExecutionReceiptFacts,
   ): Promise<BudgetSettlement> {
     return this.targetForScope(
-      reservation.workspaceId,
-      reservation.accountKey,
-    ).settle(reservation, observedMicrousd, projection, receiptFacts);
+      reservation.workspaceId).settle(reservation, observedMicrousd, projection, receiptFacts);
   }
 
   markResultUnknown(
@@ -622,9 +577,7 @@ export class ScopeRoutedBypassBudgetStore implements BudgetStore {
     subjectRef?: GenericOperationArtifactSubjectRef,
   ): Promise<BudgetResultUnknownTransition> {
     return this.targetForScope(
-      reservation.workspaceId,
-      reservation.accountKey,
-    ).markResultUnknown(reservation, expected, subjectRef);
+      reservation.workspaceId).markResultUnknown(reservation, expected, subjectRef);
   }
 
   loadResultUnknownArtifact(
@@ -633,9 +586,7 @@ export class ScopeRoutedBypassBudgetStore implements BudgetStore {
     subjectRef?: GenericOperationArtifactSubjectRef,
   ): Promise<GenericOperationArtifactSnapshot | null> {
     return this.targetForScope(
-      reservation.workspaceId,
-      reservation.accountKey,
-    ).loadResultUnknownArtifact(reservation, authorityId, subjectRef);
+      reservation.workspaceId).loadResultUnknownArtifact(reservation, authorityId, subjectRef);
   }
 
   settleArtifactManifest(
@@ -648,9 +599,7 @@ export class ScopeRoutedBypassBudgetStore implements BudgetStore {
     objectVersionId?: string,
   ): Promise<BudgetSettlement> {
     return this.targetForScope(
-      reservation.workspaceId,
-      reservation.accountKey,
-    ).settleArtifactManifest(
+      reservation.workspaceId).settleArtifactManifest(
       reservation,
       observedMicrousd,
       snapshot,
@@ -663,16 +612,14 @@ export class ScopeRoutedBypassBudgetStore implements BudgetStore {
 
   release(reservation: BudgetReservation): Promise<BudgetSettlement> {
     return this.targetForScope(
-      reservation.workspaceId,
-      reservation.accountKey,
-    ).release(reservation);
+      reservation.workspaceId).release(reservation);
   }
 
   status(input: {
     workspaceId: string;
     accountKey: string;
   }): Promise<BudgetStatus> {
-    return this.targetForScope(input.workspaceId, input.accountKey).status(
+    return this.targetForScope(input.workspaceId).status(
       input,
     );
   }
@@ -682,7 +629,7 @@ export class ScopeRoutedBypassBudgetStore implements BudgetStore {
     accountKey: string;
     force?: boolean;
   }): Promise<void> {
-    return this.targetForScope(input.workspaceId, input.accountKey).close(
+    return this.targetForScope(input.workspaceId).close(
       input,
     );
   }

@@ -168,42 +168,14 @@ export class RuntimeReadinessService
 
   private async calculate(): Promise<RuntimeReadinessReport> {
     const hard = await this.refreshHardComponents();
-    const [
-      executionBudgetJwks,
-      platformBudgetAuthoritySnapshot,
-      platformTechnicalQuoteAuthentication,
-      platformTargetLookup,
-    ] = await Promise.all([
-      this.contributors.check("execution_budget_jwks"),
-      { component: { status: "ok" as const }, platformAutomation: projectPlatformAutomationReadinessForHealth(undefined) },
-      { status: "ok" as const },
-      { status: "ok" as const },
-    ]);
-    const workspaceBudgetAuthority: ComponentStatus =
-      executionBudgetJwks.status !== "ok"
-        ? {
-            status: "failed",
-            code: "WORKSPACE_BUDGET_AUTHORITY_VERIFICATION_UNAVAILABLE",
-          }
-        : hard.components.database.status !== "ok"
-          ? {
-              status: "failed",
-              code: "WORKSPACE_BUDGET_AUTHORITY_DATABASE_UNAVAILABLE",
-            }
-          : hard.components.migration.status !== "ok"
-            ? {
-                status: "failed",
-                code: "WORKSPACE_BUDGET_AUTHORITY_MIGRATION_UNAVAILABLE",
-              }
-            : { status: "ok" };
+    const retiredComponent: ComponentStatus = { status: "ok" };
     return this.report(hard, {
-      execution_budget_jwks: executionBudgetJwks,
-      workspace_budget_authority: workspaceBudgetAuthority,
-      platform_budget_authority: platformBudgetAuthoritySnapshot.component,
-      platform_automation: platformBudgetAuthoritySnapshot.platformAutomation,
-      platform_technical_quote_authentication:
-        platformTechnicalQuoteAuthentication,
-      platform_target_lookup: platformTargetLookup,
+      execution_budget_jwks: retiredComponent,
+      workspace_budget_authority: retiredComponent,
+      platform_budget_authority: retiredComponent,
+      platform_automation: projectPlatformAutomationReadinessForHealth(undefined),
+      platform_technical_quote_authentication: retiredComponent,
+      platform_target_lookup: retiredComponent,
     });
   }
 

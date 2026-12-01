@@ -181,7 +181,6 @@ export async function runDevFastLaneWorker(
     prisma,
     gateway,
     runtimeTelemetry.telemetry,
-    budgetStore,
   );
   const sanctionsScreening = new SanctionsScreeningService(prisma);
   try {
@@ -216,7 +215,6 @@ export async function runDevFastLaneWorker(
         gateway,
         broker,
         runtimeTelemetry: runtimeTelemetry.telemetry,
-        budgetStore,
         skills: skillResolver,
       }),
       ...createDiscoveryActivities({
@@ -227,7 +225,7 @@ export async function runDevFastLaneWorker(
         broker,
         runtimeTelemetry: runtimeTelemetry.telemetry,
         budgetStore,
-        runLease: discoveryRunLeaseReader(),
+        runLease: discoveryRunLeaseReader(prisma),
         skills: skillResolver,
         agentRuntime: { agents: agentResolver, traces: agentTraces },
       }),

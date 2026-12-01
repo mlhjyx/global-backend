@@ -2,19 +2,17 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import type { RequestContext } from '../auth/request-context';
-import { ExecutionBudgetAuthorityRepository } from './execution-budget-authority.repository';
 import {
   assertAuthorityPurposeShape,
   ExecutionBudgetGrantError,
   type ExecutionBudgetPurpose,
   type VerifiedExecutionBudgetAuthority,
 } from './execution-budget-authority.types';
-import { EXECUTION_BUDGET_GRANT_AUDIENCE } from './execution-budget-grant.verifier';
 import {
   isAllowedWorkspaceAccountKey,
   type ExecutionBudgetBinding,
 } from './execution-budget-binding';
-import { bypassTechnicalCapMicrousdForPurpose } from './legacy-execution-budget-mode';
+import { BYPASS_TECHNICAL_CAP_MICROUSD } from './legacy-execution-budget-mode';
 export type { ExecutionBudgetBinding } from './execution-budget-binding';
 
 const MAX_ACCOUNT_KEY_LENGTH = 200;
@@ -132,10 +130,6 @@ function executionBudgetBinding(
 
 @Injectable()
 export class ExecutionBudgetAuthorityService {
-  constructor(
-    private readonly repository: ExecutionBudgetAuthorityRepository,
-  ) {}
-
   async verifyWorkspaceGrant(
     input: WorkspaceExecutionBudgetGrantInput,
   ): Promise<VerifiedExecutionBudgetAuthority> {
@@ -155,7 +149,7 @@ export class ExecutionBudgetAuthorityService {
       schemaVersion: 'execution-budget-grant/v1',
       authorityKind: 'WORKSPACE_GRANT',
       issuer: BYPASS_SYNTHETIC_ISSUER,
-      audience: EXECUTION_BUDGET_GRANT_AUDIENCE,
+      audience: 'global-backend:execution-budget',
       jti,
       purpose,
       workspaceId,
@@ -165,7 +159,7 @@ export class ExecutionBudgetAuthorityService {
       scheduleId: null,
       currency: 'USD',
       unit: 'microusd',
-      capMicrousd: bypassTechnicalCapMicrousdForPurpose(purpose),
+      capMicrousd: BYPASS_TECHNICAL_CAP_MICROUSD,
       capPerRunMicrousd: null,
       campaignCapMicrousd: null,
       maxRuns: null,
@@ -202,29 +196,9 @@ export class ExecutionBudgetAuthorityService {
 
   async consumeVerifiedWorkspaceGrantInTransaction(
     authority: VerifiedExecutionBudgetAuthority,
-    transaction: Prisma.TransactionClient,
+    _transaction: Prisma.TransactionClient,
   ): Promise<ExecutionBudgetBinding> {
-    const exact = exactVerifiedAuthority(authority);
-    const { accountKey } = workspaceBindingIdentity(exact);
-    if (exact.purpose !== 'market.candidates.generate') {
-      return executionBudgetBinding(exact, randomUUID(), false, accountKey);
-    }
-    // Market candidate generation enforces PostgreSQL attempt-binding and
-    // terminal triggers over execution_budget_authority + tool_budget_account,
-    // so bypass mode persists the local 80c technical-cap authority directly
-    // without RS256 JWKS verification or candidate-grant allocation.
-    const consumed =
-      await this.repository.consumeWorkspaceAndOpenInTransaction(
-        transaction,
-        exact,
-        accountKey,
-      );
-    return executionBudgetBinding(
-      exact,
-      consumed.authorityId,
-      consumed.replay,
-      consumed.accountKey,
-    );
+    return this.consumeVerifiedWorkspaceGrant(authority);
   }
 }
 

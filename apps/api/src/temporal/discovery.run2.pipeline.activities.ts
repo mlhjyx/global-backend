@@ -1,3 +1,5 @@
+import { loadDiscoveryOperationContext } from './customer-command.repository';
+import type { CustomerCommand } from './customer-command';
 /**
  * M0④ 深挖流水线的单公司活动：每家公司一个子工作流，依次跑
  * profile（画像）→ fit（精判）→ signals（信号）→ contacts（联系人）。
@@ -8,8 +10,6 @@
  */
 import type { ManufacturerNetworkExecutionSnapshot } from '../discovery/manufacturer-network-execution';
 import { loadManufacturerEvidence } from '../discovery/manufacturer-network-store';
-import { assertManufacturerNetworkAuthority } from '../discovery/manufacturer-network-authority';
-import { ApplicationFailure } from '@temporalio/activity';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { ModelGateway } from '../model-gateway/model-gateway';
 import type { RuntimeTelemetry } from '../model-runtime/types';
@@ -21,10 +21,6 @@ import {
   UnavailableBudgetStore,
   type BudgetStore,
 } from '../tools/budget-store';
-import {
-  parseExecutionBudgetBinding,
-  type ExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-binding';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
 import {
@@ -76,7 +72,7 @@ import {
   MAX_DISCOVERY_PROFILE_COMPANIES,
 } from '../discovery/execution-envelope';
 import { executeContactEnrichmentSafetyActivity } from './contact-enrichment-safety.activity';
-import type { ContactEnrichmentSafetyService } from '../enrichment/safety/contact-enrichment-safety.service';
+import type { SafetyResultsPort } from '../enrichment/safety/contact-enrichment-safety.composition';
 import {
   resolveConfiguredFinderProviders,
 } from '../enrichment/finders/finder-pool';
@@ -105,14 +101,12 @@ import {
 } from './activity-heartbeat';
 import { revisableProvisionalLeadWhere } from '../discovery/run2/pool';
 
-export interface CompanyPipelineActivityInput {
+export interface CompanyPipelineActivityInput extends Partial<CustomerCommand> {
   manufacturerNetworkExecution?: ManufacturerNetworkExecutionSnapshot;
   workspaceId: string;
   runId: string;
   icpId: string;
   companyId: string;
-  executionContractVersion?: number;
-  executionBudget?: unknown;
   enrichmentSlot?: number;
 }
 
@@ -166,38 +160,13 @@ export function createRun2PipelineActivities(deps: {
   /** S0 技能运行时：生产由 worker 注入 DB resolver；缺省为内置目录直通。 */
   skills?: SkillResolver;
   /** Frozen safety lane for contact enrichment; absence keeps the original waterfall lane. */
-  contactEnrichmentSafety?: Pick<ContactEnrichmentSafetyService, 'executeRun'>;
+  contactEnrichmentSafety?: Pick<SafetyResultsPort, 'executeRun'>;
 }) {
   const budgets =
     deps.budgetStore ?? new UnavailableBudgetStore('run2 pipeline activities require an authoritative BudgetStore');
 
-  const ensureRunBudget = async (args: CompanyPipelineActivityInput): Promise<ExecutionBudgetBinding> => {
-    let binding: ExecutionBudgetBinding;
-    try {
-      if (args.executionContractVersion !== 2) throw new Error('invalid version');
-      binding = parseExecutionBudgetBinding(args.executionBudget, {
-        scopeKey: args.workspaceId,
-        purpose: 'discovery.run',
-        subjectType: 'discovery_run',
-      });
-    } catch {
-      throw ApplicationFailure.nonRetryable(
-        'EXECUTION_BUDGET_LEGACY_HISTORY_PARKED',
-        'EXECUTION_BUDGET_LEGACY_HISTORY_PARKED',
-      );
-    }
-    const manufacturerSnapshot = assertManufacturerNetworkAuthority(args.manufacturerNetworkExecution, binding);
-    if (manufacturerSnapshot) {
-      const run = await deps.prisma.withWorkspace(args.workspaceId, tx=>tx.discoveryRun.findFirst({where:{id:args.runId,workspaceId:args.workspaceId,icpId:args.icpId},select:{planId:true}}));
-      if (!run || run.planId !== manufacturerSnapshot.planId) throw ApplicationFailure.nonRetryable('EXECUTION_BUDGET_REQUEST_INVALID','EXECUTION_BUDGET_REQUEST_INVALID');
-    }
-    await budgets.attestAuthorized({
-      authorityId: binding.authorityId,
-      scopeKey: binding.scopeKey,
-      accountKey: binding.accountKey,
-    });
-    return binding;
-  };
+  const requireRun = async (args: CompanyPipelineActivityInput) =>
+    (await loadDiscoveryOperationContext(deps.prisma, args)).binding;
 
   const mayUse = (workspaceId: string, companyId: string): Promise<boolean> =>
     deps.prisma.withWorkspace(workspaceId, (tx) =>
@@ -342,7 +311,7 @@ export function createRun2PipelineActivities(deps: {
       return withActivityHeartbeat(
         { stage: 'profiling', runId: args.runId, companyId: args.companyId },
         async (_activityCtx, checkpoint) => {
-      const binding = await ensureRunBudget(args);
+      const binding = await requireRun(args);
       const runCorroboration = async (): Promise<void> => {
         checkpoint('corroborate');
         await corroborateCompanyBeforeFit(deps, args, binding);
@@ -543,7 +512,7 @@ export function createRun2PipelineActivities(deps: {
       return withActivityHeartbeat(
         { stage: 'fitting', runId: args.runId, companyId: args.companyId },
         async (_activityCtx, checkpoint) => {
-      const binding = await ensureRunBudget(args);
+      const binding = await requireRun(args);
       checkpoint('load');
       // P3 J07（W8）：L0 门链与 J03b 的契约模式协同——off 保持旧行为（不评估 L0）；
       // shadow 评估但只记录（v1 产出照旧）；enforce 下 FAIL 在模型调用前拦截（NOT_FIT）。
@@ -647,7 +616,7 @@ export function createRun2PipelineActivities(deps: {
     }> {
       const hb = startActivityHeartbeat({ stage: 'signals', runId: args.runId, companyId: args.companyId });
       try {
-      const binding = await ensureRunBudget(args);
+      const binding = await requireRun(args);
       const enrichers = await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
         deps.providers.routeSignalEnrichment(tx as never),
       );
@@ -764,7 +733,7 @@ export function createRun2PipelineActivities(deps: {
       return withActivityHeartbeat(
         { stage: 'contacts', runId: args.runId, companyId: args.companyId },
         async (_activityCtx, checkpoint) => {
-      const binding = await ensureRunBudget(args);
+      const binding = await requireRun(args);
       checkpoint('discover_contacts');
       const providerRow = await deps.prisma.dataProvider.findUnique({
         where: { key: 'decision_maker' },
@@ -897,21 +866,14 @@ export function createRun2PipelineActivities(deps: {
         `discovery-run:${args.runId}`,
         new Date().toISOString(),
       );
-      const binding = await ensureRunBudget(args);
-      const runStatus = await budgets.status({
-        workspaceId: binding.scopeKey,
-        accountKey: binding.accountKey,
-      });
+      await requireRun(args);
       if (deps.contactEnrichmentSafety) {
         checkpoint('safety_enrich');
-        // Same shared runner as HTTP: no second grant, original binding and exact remaining micro.
         const safety = await executeContactEnrichmentSafetyActivity(deps.contactEnrichmentSafety, {
           workspaceId: args.workspaceId,
           companyId: args.companyId,
           runId: args.runId,
-          binding,
           lawfulBasis,
-          remainingMicrousd: runStatus.remainingMicrousd,
         });
         if (safety.skipped) return { skipped: true, ...(safety.reason ? { reason: safety.reason } : {}) };
         if (typeof safety.costMicrousd === 'number' && safety.costMicrousd > 0) {

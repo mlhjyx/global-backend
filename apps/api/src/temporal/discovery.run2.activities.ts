@@ -1,3 +1,5 @@
+import { loadDiscoveryOperationContext } from './customer-command.repository';
+import type { CustomerCommand } from './customer-command';
 import {
   loadQuickScanPool,
   rejectProvisionalLeadOnPrefilter,
@@ -57,19 +59,13 @@ import {
   type QuickVerdict,
 } from '../discovery/run2/quick-scan';
 import { appendRunEvent } from '../discovery/run2/run-events';
-import {
-  parseExecutionBudgetBinding,
-  type ExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-binding';
 import { ExecutionControlError } from '../execution-budget/execution-control-error';
-import { BudgetExceededError, BudgetOperationReplayError, type BudgetStore, UnavailableBudgetStore } from '../tools/budget-store';
+import { BudgetExceededError, BudgetOperationReplayError } from '../tools/budget-store';
 
-export interface Run2ActivityInput {
+export interface Run2ActivityInput extends Partial<CustomerCommand> {
   workspaceId: string;
   runId: string;
   icpId: string;
-  executionContractVersion?: number;
-  executionBudget?: unknown;
 }
 
 const CHUNK = 50;
@@ -115,7 +111,6 @@ export function createRun2Activities(deps: {
   prisma: PrismaService;
   gateway: ModelGateway;
   runtimeTelemetry?: RuntimeTelemetry;
-  budgetStore?: BudgetStore;
   /** S0 技能运行时：生产由 worker 注入 DB resolver；缺省为内置目录直通。 */
   skills?: SkillResolver;
   /** M2 步 9b：资格判定员角色（注册表 + 技能子集校验 + 轨迹）。缺省保持旧行为。 */
@@ -126,31 +121,8 @@ export function createRun2Activities(deps: {
    */
   domainStatusFor?: (companyId: string) => Promise<'ALIVE' | 'DEAD' | 'UNKNOWN' | null>;
 }) {
-  const budgets =
-    deps.budgetStore ?? new UnavailableBudgetStore('run2 activities require an authoritative BudgetStore');
-
-  const ensureRunBudget = async (args: Run2ActivityInput): Promise<ExecutionBudgetBinding> => {
-    let binding: ExecutionBudgetBinding;
-    try {
-      if (args.executionContractVersion !== 2) throw new Error('invalid version');
-      binding = parseExecutionBudgetBinding(args.executionBudget, {
-        scopeKey: args.workspaceId,
-        purpose: 'discovery.run',
-        subjectType: 'discovery_run',
-      });
-    } catch {
-      throw ApplicationFailure.nonRetryable(
-        'EXECUTION_BUDGET_LEGACY_HISTORY_PARKED',
-        'EXECUTION_BUDGET_LEGACY_HISTORY_PARKED',
-      );
-    }
-    await budgets.attestAuthorized({
-      authorityId: binding.authorityId,
-      scopeKey: binding.scopeKey,
-      accountKey: binding.accountKey,
-    });
-    return binding;
-  };
+  const requireRun = async (args: Run2ActivityInput) =>
+    (await loadDiscoveryOperationContext(deps.prisma, args)).binding;
 
   const mayUseExternalProcessing = (workspaceId: string, companyId: string): Promise<boolean> =>
     deps.prisma.withWorkspace(workspaceId, (tx) =>
@@ -174,7 +146,7 @@ export function createRun2Activities(deps: {
     async prefilterPool(
       args: Run2ActivityInput & { limit?: number; planId?: string; afterProcurementSearch?: true },
     ): Promise<{ poolSize: number; candidates: number; prefilteredOut: number; requiresProcurementSearch?: true }> {
-      await ensureRunBudget(args);
+      await requireRun(args);
       const limit = Math.min(Math.max(args.limit ?? QUICK_SCAN_POOL_LIMIT, 1), QUICK_SCAN_POOL_LIMIT);
 
       const { rules, poolSize, companies, requiresProcurementSearch } = await deps.prisma.withWorkspace(
@@ -268,7 +240,7 @@ export function createRun2Activities(deps: {
       /** P3 J07/J08：被 L0 门链拦下（G5 进补数队列 / enforce 下 FAIL）未送模型的公司数。 */
       gated: number;
     }> {
-      const binding = await ensureRunBudget(args);
+      const binding = await requireRun(args);
       // P3 J02 W4：池子最多 500 家 × 8 家/批，活动远超 15 分钟 startToClose（2026-11-08 审计
       // 实测 27.8 分钟）。每批后 heartbeat()，配合 proxyActivities 的 heartbeatTimeout 续命；
       // 每批前检查取消，父工作流 RequestCancel 时不再把整池判完。
@@ -831,7 +803,7 @@ export function createRun2Activities(deps: {
     async materializeProvisionalLeads(
       args: Run2ActivityInput,
     ): Promise<{ leads: number }> {
-      await ensureRunBudget(args);
+      await requireRun(args);
       return deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const jobs = await tx.discoveryCompanyJob.findMany({
           where: { runId: args.runId, stage: 'quick_judged' },

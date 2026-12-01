@@ -8,10 +8,7 @@ import {
   proxyActivities,
   startChild,
 } from '@temporalio/workflow';
-import {
-  parseExecutionBudgetBinding,
-  type ExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-binding';
+import { isCustomerCommand, type CustomerCommand } from './customer-command';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import { DISCOVERY_QUERY_RECEIPT_MODE } from '../discovery/discovery-query-receipt-contract';
 import { MAX_RUN_ENRICH_COMPANIES } from '../discovery/execution-envelope';
@@ -43,21 +40,6 @@ const streamingActivities = proxyActivities<
   retry: { maximumAttempts: 2, initialInterval: '5s', backoffCoefficient: 2 },
 });
 
-function requireStreamingAuthority(input: DiscoveryStreamingInput): ExecutionBudgetBinding {
-  try {
-    if (input.executionContractVersion !== 2) throw new Error('invalid contract version');
-    return parseExecutionBudgetBinding(input.executionBudget, {
-      scopeKey: input.workspaceId,
-      purpose: 'discovery.run',
-      subjectType: 'discovery_run',
-    });
-  } catch {
-    throw ApplicationFailure.nonRetryable(
-      'EXECUTION_BUDGET_WORKFLOW_INPUT_INVALID',
-      'EXECUTION_BUDGET_WORKFLOW_INPUT_INVALID',
-    );
-  }
-}
 
 /** Deterministic Top-K selector: match-only by default (optional weak for legacy replay), higher fitScore first, stable by companyId; mismatch excluded. */
 export function selectTopKStreamingCompanies(
@@ -96,8 +78,8 @@ function resolveStreamingOutcome(totals: {
 
 type StreamingAuthority = {
   readonly workspaceId: string;
-  readonly executionContractVersion: 2;
-  readonly executionBudget: ExecutionBudgetBinding;
+  readonly executionContractVersion: CustomerCommand['executionContractVersion'];
+  readonly commandId: string;
   readonly manufacturerNetworkExecution?: DiscoveryStreamingInput['manufacturerNetworkExecution'];
 };
 
@@ -303,11 +285,13 @@ async function runStreamingL2Stage(params: {
  * - CancellationScope.nonCancellable finalization: preserves partial counts, marks CANCELLED, always triggers QualifyRequested.
  */
 export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput): Promise<void> {
-  const executionBudget = requireStreamingAuthority(input);
+  if (!isCustomerCommand(input)) {
+    throw ApplicationFailure.nonRetryable('CUSTOMER_COMMAND_BINDING_INVALID', 'CUSTOMER_COMMAND_BINDING_INVALID');
+  }
   const authority = {
     workspaceId: input.workspaceId,
-    executionContractVersion: 2 as const,
-    executionBudget,
+    executionContractVersion: input.executionContractVersion,
+    commandId: input.commandId,
     ...(input.manufacturerNetworkExecution
       ? { manufacturerNetworkExecution: input.manufacturerNetworkExecution }
       : {}),

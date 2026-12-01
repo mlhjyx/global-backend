@@ -12,6 +12,6 @@ export function isCommandUuid(value: unknown): value is string {
   return typeof value === 'string' && UUID.test(value);
 }
 
-export function isCustomerCommand(value: Partial<CustomerCommand>): value is CustomerCommand {
+export function isCustomerCommand<T extends Partial<CustomerCommand>>(value: T): value is T & CustomerCommand {
   return value.executionContractVersion === CUSTOMER_COMMAND_VERSION && isCommandUuid(value.commandId);
 }

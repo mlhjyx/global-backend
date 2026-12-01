@@ -44,7 +44,13 @@
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
     },
     {
-      "statement": "ALTER TABLE \"execution_domain_ack\" DROP CONSTRAINT \"execution_domain_ack_operation_fkey\";",
+      "statement": "ALTER TABLE \"execution_domain_ack\" DROP CONSTRAINT \"execution_domain_ack_execution_operation_fkey\";",
+      "owner": "P5c-BE-30",
+      "expiresAt": "2027-01-31",
+      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
+    },
+    {
+      "statement": "ALTER TABLE \"execution_domain_ack\" DROP CONSTRAINT \"execution_domain_ack_legacy_operation_fkey\";",
       "owner": "P5c-BE-30",
       "expiresAt": "2027-01-31",
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
@@ -111,24 +117,6 @@
     },
     {
       "statement": "ALTER TABLE \"personal_artifact_cleanup_command\" DROP CONSTRAINT \"personal_artifact_cleanup_command_workspace_fkey\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"platform_channel_crawl_egress_attempt\" DROP CONSTRAINT \"platform_channel_crawl_egress_attempt_account_fkey\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"platform_channel_crawl_egress_attempt\" DROP CONSTRAINT \"platform_channel_crawl_egress_attempt_authority_fkey\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"platform_channel_crawl_egress_attempt\" DROP CONSTRAINT \"platform_channel_crawl_egress_attempt_budget_operation_fkey\";",
       "owner": "P5c-BE-30",
       "expiresAt": "2027-01-31",
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
@@ -237,18 +225,6 @@
     },
     {
       "statement": "ALTER TABLE \"personal_artifact_cleanup_command\" ALTER COLUMN \"command_id\" DROP DEFAULT;",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"platform_egress_attempt\" ALTER COLUMN \"id\" DROP DEFAULT, ALTER COLUMN \"generation\" SET DEFAULT 0, ALTER COLUMN \"authorized_at\" SET DEFAULT CURRENT_TIMESTAMP;",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"platform_egress_schedule_fence\" ALTER COLUMN \"updated_at\" SET DEFAULT CURRENT_TIMESTAMP;",
       "owner": "P5c-BE-30",
       "expiresAt": "2027-01-31",
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
@@ -422,18 +398,6 @@
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
     },
     {
-      "statement": "DROP TABLE \"platform_channel_crawl_egress_attempt\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "DROP TABLE \"platform_egress_capability_fence\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
       "statement": "DROP TABLE \"skill_enablement\";",
       "owner": "P5c-BE-30",
       "expiresAt": "2027-01-31",
@@ -555,12 +519,6 @@
     },
     {
       "statement": "ALTER INDEX \"personal_data_access_audit_workspace_created_idx\" RENAME TO \"personal_data_access_audit_workspace_id_created_at_idx\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER INDEX \"platform_egress_attempt_schedule_generation_state_idx\" RENAME TO \"platform_egress_attempt_schedule_generation_idx\";",
       "owner": "P5c-BE-30",
       "expiresAt": "2027-01-31",
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"

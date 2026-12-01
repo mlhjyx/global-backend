@@ -1,3 +1,7 @@
+import { canonicalDigest } from '../model-runtime/context-engine';
+import { isDeepStrictEqual } from 'node:util';
+import { loadDiscoveryOperationContext } from './customer-command.repository';
+import { CUSTOMER_COMMAND_VERSION, type CustomerCommand } from './customer-command';
 import type { ManufacturerNetworkExecutionSnapshot } from '../discovery/manufacturer-network-execution';
 import { createHash } from 'node:crypto';
 import { scopeRunProjectEvidence } from '../discovery/website-profile/run-project-page';
@@ -64,7 +68,6 @@ import { isPublicHttpTransportFailure } from '../adapters/guarded-http';
 import {
   BudgetExceededError,
   BudgetOperationReplayError,
-  type BudgetAccountAuthorization,
   type BudgetStore,
   UnavailableBudgetStore,
 } from '../tools/budget-store';
@@ -79,14 +82,12 @@ import {
   enrichmentHitSurvivesGovernance,
 } from '../discovery/company-enrichment-commit';
 import {
-  parseExecutionBudgetBinding,
   type ExecutionBudgetBinding,
 } from '../execution-budget/execution-budget-binding';
 import {
   ExecutionControlError,
   isExecutionControlError,
 } from '../execution-budget/execution-control-error';
-import { ExecutionBudgetGrantError } from '../execution-budget/execution-budget-authority.types';
 import {
   applyDomainAckConsumerTransaction,
   applyDomainAckConsumerTransactions,
@@ -101,21 +102,13 @@ import {
 import { directorySourcePolicyCheck } from '../discovery/directory-source-policy';
 import { persistPreparedRawSourceRecord } from '../discovery/raw-source-writer';
 import {
-  buildDiscoveryQueryLineageLookup,
-  projectDiscoveryQueryLineageAttestKey,
 } from '../discovery/discovery-query-governed-lineage';
-import { attestQueryLineageV2 } from '../discovery/discovery-query-lineage.repository';
 import {
   buildDiscoveryCompanyResultLineage,
   declaresDiscoveryCompanyLineage,
   isDiscoveryCompanyLineageProviderKey,
 } from '../discovery/company-discovery-lineage';
-import {
-  buildGovernedDiscoveryQueryExecutionPlan,
-  commitGovernedDiscoveryQueryExecution,
-  DISCOVERY_RAW_INGEST_TX_OPTIONS,
-  legacyDiscoveryQueryAcknowledgements,
-} from './discovery-query-governed-execution';
+import { DISCOVERY_RAW_INGEST_TX_OPTIONS } from './discovery-query-governed-execution';
 import { writeSourceYieldLedger } from '../evaluation/source-yield-ledger';
 import {
   discoveryQueryKey,
@@ -139,7 +132,6 @@ import {
 } from '../discovery/canonical-company-attributes';
 import {
   DISCOVERY_CANONICALIZE_TRANSACTION_OPTIONS,
-  executeDiscoveryCompanyMaterialization,
 } from './discovery-company-materialization';
 import {
   WEBSITE_PROFILE_PARSER_MARKER, WEBSITE_PROFILE_PARSER_VERSION, WEBSITE_PROFILE_PROVIDER_KEY,
@@ -195,14 +187,12 @@ export interface StaleDiscoveryRunRow {
   createdAt: string;
 }
 
-export interface DiscoveryRunInput {
+export interface DiscoveryRunInput extends CustomerCommand {
   manufacturerNetworkExecution?: ManufacturerNetworkExecutionSnapshot;
   workspaceId: string;
   runId: string;
   planId: string;
   icpId: string;
-  executionContractVersion?: 2;
-  executionBudget?: ExecutionBudgetBinding;
   /**
    * M0③（Run 2.0）：快扫编排开关，由 relay 在启动时读部署开关写入。
    * 旧历史没有该字段（undefined）→ 走原编排；patch 守卫见 discovery.workflow.ts。
@@ -222,10 +212,11 @@ export interface DiscoveryRunInput {
   discoveryQueryBatchSize?: number;
 }
 
-type DiscoveryActivityInput = Readonly<{
+type DiscoveryActivityInput = Readonly<Partial<CustomerCommand> & {
   workspaceId: string;
-  executionContractVersion?: 2;
-  executionBudget?: ExecutionBudgetBinding;
+  runId?: string;
+  planId?: string;
+  icpId?: string;
 }>;
 
 export interface PlanQuery {
@@ -415,66 +406,6 @@ async function lockDiscoveryRunReceiptState(
     throw new Error('DISCOVERY_QUERY_RECEIPT_RUN_BINDING_INVALID');
   }
   return row;
-}
-
-async function resolveDiscoveryCompanySuppressionMatches(
-  transaction: Prisma.TransactionClient,
-  expectation: Readonly<{ workspaceId: string; count: number; sha256: string }>,
-  companies: readonly Readonly<{ key: string; name: string; domain?: string }>[],
-): Promise<ReadonlyMap<string, readonly string[]>> {
-  const digest = createHash('sha256');
-  const matches = new Map(companies.map((company) => [company.key, [] as string[]]));
-  let lastId: string | undefined;
-  let observed = 0;
-  while (true) {
-    const page = await transaction.suppressionRecord.findMany({
-      where: {
-        workspaceId: expectation.workspaceId,
-        type: { in: ['domain', 'company_name'] },
-        ...(lastId ? { id: { gt: lastId } } : {}),
-      },
-      orderBy: { id: 'asc' },
-      take: 128,
-      select: { id: true, type: true, value: true },
-    });
-    if (page.length === 0) break;
-    if (page.length > 128) throw ApplicationFailure.nonRetryable(
-      'DOMAIN_ACK_DISCOVERY_COMPANY_MATERIALIZATION_INCOMPLETE_HOLD',
-      'DOMAIN_ACK_DISCOVERY_COMPANY_MATERIALIZATION_INCOMPLETE_HOLD',
-    );
-    for (const row of page) {
-      if (lastId !== undefined && row.id <= lastId ||
-          !['domain', 'company_name'].includes(row.type) ||
-          row.value.length > 2_048) {
-        throw ApplicationFailure.nonRetryable(
-          'DOMAIN_ACK_DISCOVERY_COMPANY_MATERIALIZATION_INCOMPLETE_HOLD',
-          'DOMAIN_ACK_DISCOVERY_COMPANY_MATERIALIZATION_INCOMPLETE_HOLD',
-        );
-      }
-      for (const value of [row.id, row.type, row.value]) {
-        digest.update(String(Buffer.byteLength(value, 'utf8'))).update(':').update(value, 'utf8');
-      }
-      for (const company of companies) {
-        if (!companyMatchesSuppression([row], company)) continue;
-        const ids = matches.get(company.key)!;
-        if (ids.length >= 64) throw ApplicationFailure.nonRetryable(
-          'DOMAIN_ACK_DISCOVERY_COMPANY_MATERIALIZATION_INCOMPLETE_HOLD',
-          'DOMAIN_ACK_DISCOVERY_COMPANY_MATERIALIZATION_INCOMPLETE_HOLD',
-        );
-        ids.push(row.id);
-      }
-      observed += 1;
-      lastId = row.id;
-    }
-    if (page.length < 128) break;
-  }
-  if (observed !== expectation.count || digest.digest('hex') !== expectation.sha256) {
-    throw ApplicationFailure.nonRetryable(
-      'DOMAIN_ACK_DISCOVERY_COMPANY_MATERIALIZATION_INCOMPLETE_HOLD',
-      'DOMAIN_ACK_DISCOVERY_COMPANY_MATERIALIZATION_INCOMPLETE_HOLD',
-    );
-  }
-  return new Map([...matches].map(([key, ids]) => [key, Object.freeze([...new Set(ids)].sort())]));
 }
 
 function executionResult(
@@ -729,11 +660,7 @@ export function websiteProfileEnrichment(profile: WebsiteProfile, fetchedAt: Dat
  * run's budget account is not checked; the write is still bound to the run and
  * plan ids under the workspace's row-level security.
  */
-const ENDED_AUTHORITY_CODES: ReadonlySet<string> = new Set([
-  'EXECUTION_BUDGET_GRANT_EXPIRED',
-  'EXECUTION_BUDGET_AUTHORITY_REVOKED',
-  'EXECUTION_BUDGET_AUTHORITY_EXHAUSTED',
-]);
+
 
 const DISCOVERY_DOMAIN_ACK_PRODUCERS = new Set([
   'companies_house.search', 'crawl4ai.fetch', 'crawl4ai.render', 'gleif.fetch',
@@ -887,91 +814,20 @@ export function createDiscoveryActivities(deps: {
     deps.runLease ? startDiscoveryRunLease(await deps.runLease(binding), clock) : UNBOUNDED_DISCOVERY_RUN_LEASE;
   const budgets =
     deps.budgetStore ?? new UnavailableBudgetStore('discovery activities require an authoritative BudgetStore');
-  const ensureRunBudget = async (
-    args: DiscoveryActivityInput,
-  ): Promise<ExecutionBudgetBinding> => {
-    let binding: ExecutionBudgetBinding;
-    try {
-      if (args.executionContractVersion !== 2) throw new Error('invalid version');
-      binding = parseExecutionBudgetBinding(args.executionBudget, {
-        scopeKey: args.workspaceId,
-        purpose: 'discovery.run',
-        subjectType: 'discovery_run',
-      });
-    } catch {
-      throw ApplicationFailure.nonRetryable(
-        'EXECUTION_BUDGET_LEGACY_HISTORY_PARKED',
-        'EXECUTION_BUDGET_LEGACY_HISTORY_PARKED',
-      );
-    }
-    await budgets.attestAuthorized({
-      authorityId: binding.authorityId,
-      scopeKey: binding.scopeKey,
-      accountKey: binding.accountKey,
-    });
-    return binding;
-  };
-  /**
-   * A FAILED outcome spends nothing: the plan stays READY, and the only thing
-   * it may start is scoring (QualifyRequested, when the fit stage already
-   * judged companies), which is deterministic and makes no provider call. It
-   * may therefore still be recorded after the run's authority has ended;
-   * otherwise a run whose grant lapsed or was revoked mid-way would stay
-   * RUNNING forever. A legacy envelope stays parked, and every other
-   * attestation failure still refuses the write.
-   */
-  const attestRunFinalization = async (
-    args: DiscoveryActivityInput & { status: 'DONE' | 'PARTIAL' | 'FAILED' | 'CANCELLED' },
-  ): Promise<void> => {
-    try {
-      await ensureRunBudget(args);
-    } catch (error) {
-      if (
-        (args.status === 'FAILED' || args.status === 'CANCELLED') &&
-        error instanceof ExecutionBudgetGrantError &&
-        ENDED_AUTHORITY_CODES.has(error.code)
-      ) {
-        return;
-      }
-      throw error;
-    }
-  };
+  const requireRun = async (input: DiscoveryActivityInput) =>
+    (await loadDiscoveryOperationContext(deps.prisma, input)).binding;
   const authorizeCompanyExternalAction =
     (workspaceId: string, companyId: string): (() => Promise<boolean>) =>
     () =>
       deps.prisma.withWorkspace(workspaceId, (tx) => companyMayUseExternalProcessing(tx, workspaceId, companyId));
 
   const activities = {
-    /**
-     * Frozen compatibility activity name/shape for pre-authority histories.
-     * Replayed completions remain deterministic; a still-pending legacy command
-     * has no v2 envelope and is parked non-retryably by ensureRunBudget.
-     */
-    async resetRunBudget(args: DiscoveryActivityInput & { runId: string }): Promise<void> {
-      await ensureRunBudget(args);
-    },
-
     async loadPlanQueries(args: DiscoveryActivityInput & { planId: string }): Promise<{ queries: PlanQuery[] }> {
-      await ensureRunBudget(args);
-      return deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-        const plan = await tx.discoveryQueryPlan.findUnique({ where: { id: args.planId },
-        });
-        if (!plan) throw new Error(`query plan ${args.planId} not found`);
-        if (!['READY', 'EXECUTED'].includes(plan.status)) {
-          throw new Error(`query plan is ${plan.status}; must be READY (human-confirmed) before execution`);
-        }
-        const queries = (plan.queries as unknown as PlanQuery[]) ?? [];
-        // The discovery.run technical quote covers at most MAX_DISCOVERY_PLAN_QUERIES.
-        if (queries.length > MAX_DISCOVERY_PLAN_QUERIES) {
-          throw ApplicationFailure.nonRetryable(
-            'EXECUTION_BUDGET_ENVELOPE_EXCEEDED',
-            'EXECUTION_BUDGET_ENVELOPE_EXCEEDED',
-          );
-        }
-        return {
-          queries: [...queries].sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99)),
-        };
-      });
+      const { queries } = await loadDiscoveryOperationContext(deps.prisma, args);
+      if (queries.length > MAX_DISCOVERY_PLAN_QUERIES) {
+        throw ApplicationFailure.nonRetryable('DISCOVERY_PLAN_QUERY_LIMIT', 'DISCOVERY_PLAN_QUERY_LIMIT');
+      }
+      return { queries: (queries as unknown as PlanQuery[]).sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99)) };
     },
 
     /**
@@ -998,21 +854,13 @@ export function createDiscoveryActivities(deps: {
       if (deps.agentRuntime) {
         await resolveAgentRound(deps.agentRuntime.agents, AGENT_KEYS.sourceScout, args.workspaceId);
       }
-      let binding: ExecutionBudgetBinding;
-      try {
-        if (args.executionContractVersion !== 2) throw new Error('invalid version');
-        binding = parseExecutionBudgetBinding(args.executionBudget, {
-          scopeKey: args.workspaceId,
-          purpose: 'discovery.run',
-          subjectType: 'discovery_run',
-        });
-      } catch {
-        throw ApplicationFailure.nonRetryable(
-          'EXECUTION_BUDGET_LEGACY_HISTORY_PARKED',
-          'EXECUTION_BUDGET_LEGACY_HISTORY_PARKED',
-        );
-      }
+      const { binding, queries } = await loadDiscoveryOperationContext(deps.prisma, args);
       const receiptIdentity = parseDiscoveryQueryReceiptIdentity(args);
+      if (!receiptIdentity) invalidDiscoveryQueryReceiptIdentity();
+      const frozen = (queries as unknown as PlanQuery[]).sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99));
+      if (!isDeepStrictEqual(frozen[receiptIdentity.queryOrdinal], args.query)) {
+        throw ApplicationFailure.nonRetryable('DISCOVERY_QUERY_COMMAND_MISMATCH', 'DISCOVERY_QUERY_COMMAND_MISMATCH');
+      }
       const normalizedLineageQuery: PlanQuery = {
         source_class: args.query.source_class,
         filters: args.query.filters ?? {},
@@ -1022,57 +870,41 @@ export function createDiscoveryActivities(deps: {
       // BI-30: why a query routed to no provider, judged against every registered source.
       const skipReason = (): DiscoveryQuerySkipReason =>
         planQuerySkipReason(args.query, deps.providers.companyDiscoverySources());
-      const queryKey = receiptIdentity
-        ? discoveryQueryKey({
-            runId: args.runId,
-            planId: receiptIdentity.planId,
-            queryOrdinal: receiptIdentity.queryOrdinal,
-            query: normalizedLineageQuery,
-          })
-        : null;
-      const lineageLookup = receiptIdentity && queryKey
-        ? buildDiscoveryQueryLineageLookup({
-            workspaceId: args.workspaceId,
-            runId: args.runId,
-            planId: receiptIdentity.planId,
-            queryKey,
-            queryOrdinal: receiptIdentity.queryOrdinal,
-            query: normalizedLineageQuery,
-            binding,
-          })
-        : null;
-      if (lineageLookup) {
-        const prior = await deps.prisma.withWorkspace(args.workspaceId, (transaction) =>
-          attestQueryLineageV2(
-            transaction,
-            projectDiscoveryQueryLineageAttestKey(lineageLookup),
-          ),
-        );
-        if (prior.status === 'REPLAYED') {
-          if (prior.budgetTruncated === null) {
-            throw new ExecutionControlError(
-              'DOMAIN_ACK_DISCOVERY_GOVERNED_LINEAGE_REPLAY_INTEGRITY_HOLD',
-            );
-          }
-          return replayedQueryResult(
-            executionResult(prior.queryReceipt as DiscoveryQueryReceipt, prior.budgetTruncated),
-            skipReason,
-            () => readRunLease(binding),
-          );
-        }
-        if (prior.status === 'NOT_FOUND') {
-          // Fresh Q-TX execution continues to the authoritative budget attest.
-        } else {
-          throw new ExecutionControlError(
-            'DOMAIN_ACK_DISCOVERY_GOVERNED_LINEAGE_REPLAY_INTEGRITY_HOLD',
-          );
-        }
-      }
-      const budgetAuthorization: BudgetAccountAuthorization = await budgets.attestAuthorized({
-        authorityId: binding.authorityId,
-        scopeKey: binding.scopeKey,
-        accountKey: binding.accountKey,
+      const queryKey = discoveryQueryKey({
+        runId: args.runId,
+        planId: receiptIdentity.planId,
+        queryOrdinal: receiptIdentity.queryOrdinal,
+        query: normalizedLineageQuery,
       });
+      const operation = {
+        workspaceId: args.workspaceId,
+        producer: 'discovery.execute_query',
+        subjectId: args.runId,
+        attemptId: args.runId,
+        operationKey: queryKey,
+      };
+      const admission = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+        const run = await lockDiscoveryRunReceiptState(tx, { runId: args.runId, planId: receiptIdentity.planId });
+        const existing = await tx.executionOperation.findFirst({ where: operation });
+        if (existing?.state === 'SUCCEEDED') {
+          const receipt = readDiscoveryQueryReceipt(run.stats, queryKey);
+          if (!receipt || existing.resultDigest !== canonicalDigest(receipt)) {
+            throw new ExecutionControlError('DISCOVERY_QUERY_RECEIPT_INTEGRITY_HOLD');
+          }
+          return { receipt };
+        }
+        if (existing) {
+          throw ApplicationFailure.nonRetryable('DISCOVERY_QUERY_OPERATION_UNRESOLVED', 'DISCOVERY_QUERY_OPERATION_UNRESOLVED');
+        }
+        if (run.status !== 'RUNNING') {
+          throw ApplicationFailure.nonRetryable('DISCOVERY_RUN_NOT_ACTIVE', 'DISCOVERY_RUN_NOT_ACTIVE');
+        }
+        const claim = await tx.executionOperation.create({ data: { ...operation, requestSha256: queryKey } });
+        return { claimId: claim.id };
+      });
+      if (admission.receipt) {
+        return replayedQueryResult(executionResult(admission.receipt, false), skipReason, () => readRunLease(binding));
+      }
       // 多源 fan-out：该 source_class 下**全部 ENABLED 且声明了受治理公司血缘的适配器**并行召回（蓝图集成点 1；
       // 血缘闸门：没有血缘的源即使 ENABLED 也不路由，否则 run 会卡在物化）。
       // 可选 source_hint 收窄到具体子源；否则全跑，统一进 raw → canonicalize 去重归并。
@@ -1081,7 +913,7 @@ export function createDiscoveryActivities(deps: {
       // （物化准入要求每条计划查询都有回执），并把跳过原因交给工作流按原因计数，run 不因此失败。
       // A query the run's admission lease has no room for ends the same way, counted as a lease stop.
       const lease = await readRunLease(binding);
-      const leaseStop = lineageLookup !== null && !lease.allows(DISCOVERY_LEASE_UNIT_MS.query);
+      const leaseStop = !lease.allows(DISCOVERY_LEASE_UNIT_MS.query);
       const sourceClass = args.query.source_class as SourceClass;
       const classAdapters = leaseStop
         ? []
@@ -1177,7 +1009,6 @@ export function createDiscoveryActivities(deps: {
         const resolveOptions: TaxonomyResolveOptions = {
           workspaceId: args.workspaceId,
           runId: binding.accountKey,
-          executionBudget: binding,
           ...(receiptIdentity && queryKey
             ? { correlationId: `${queryKey}:${receiptIdentity.queryOrdinal}` }
             : {}),
@@ -1252,10 +1083,7 @@ export function createDiscoveryActivities(deps: {
         workspaceId: args.workspaceId,
         runId: binding.accountKey,
         correlationId: binding.accountKey,
-        durableBudgetAuthority: {
-          authorityId: budgetAuthorization.authorityId,
-          accountId: budgetAuthorization.accountId,
-        },
+        discoveryExecutionVersion: CUSTOMER_COMMAND_VERSION,
         ...(runIcp?.companyId
           ? {
               artifactSubject: {
@@ -1339,247 +1167,148 @@ export function createDiscoveryActivities(deps: {
           });
         }
       }
-      const governedExecutionPlan = buildGovernedDiscoveryQueryExecutionPlan({
-        lineageEnabled: lineageLookup !== null,
-        adapters,
-        settled,
-      });
       const modelExtractions = sumModelExtractions(
         settled.map((item) =>
           item.status === 'fulfilled' ? item.value.r.modelExtractions : undefined,
         ),
       );
-      // 预算耗尽绝不被吞成假成功。**不能**靠「某源 reject」判断——provider 的 fail-safe catch 会把
-      // BudgetExceededError 吞成空结果（对源失败是对的），编排层从返回值区分不出「真没数据」还是「打穿被吞」。
-      // 改由持久预算账户唯一真相点判：本 run 预算若在 fan-out 中被任一源的 broker/gateway reserve 打穿，
-      // wasExhausted=true → 显性上报截断，让 workflow 判 PARTIAL 而非假 DONE（各源 fail-safe 拿到的部分记录仍落库）。
-      const budgetTruncated = (await budgets.status({ workspaceId: binding.scopeKey, accountKey: binding.accountKey })).exhausted;
-
-      if (governedExecutionPlan.mode === 'governed') {
-        if (!lineageLookup || !receiptIdentity || !queryKey) {
-          throw new ExecutionControlError(
-            'DOMAIN_ACK_DISCOVERY_GOVERNED_LINEAGE_REPLAY_INTEGRITY_HOLD',
-          );
-        }
-        const governed = await commitGovernedDiscoveryQueryExecution({
-          prisma: deps.prisma,
-          workspaceId: args.workspaceId,
+      const persisted = await deps.prisma.withWorkspace(args.workspaceId, async (transaction) => {
+        const lockedRun = await lockDiscoveryRunReceiptState(transaction, {
           runId: args.runId,
           planId: receiptIdentity.planId,
-          queryKey,
-          sourceClass: q.sourceClass,
-          settled,
-          sourcePolicies,
-          rawIngestLimits: deps.rawIngestLimits,
-          lookup: lineageLookup,
-          plan: governedExecutionPlan,
-          budgetAuthorization,
-          budgetTruncated,
         });
-        if (leaseStop) return { ...governed, skippedForLease: true };
-        return withTaxonomyOutcome(
-          withUnreplayable(
-            withModelExtractions(withReceiptSkip(governed, skipReason), modelExtractions),
-            unreplayable,
-          ),
-          taxonomyOutcome,
-        );
-      }
-      // ── 事务内：bounded Raw v2 receipt + deterministic reconciliation ──
-      const legacy = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-        const persisted = await applyDomainAckConsumerTransactions({
-          transaction: tx,
-          acknowledgements: legacyDiscoveryQueryAcknowledgements(settled, args.runId, queryKey),
-          apply: async (transaction) => {
-            const lockedRun = receiptIdentity
-              ? await lockDiscoveryRunReceiptState(transaction, {
-                  runId: args.runId,
-                  planId: receiptIdentity.planId,
-                })
-              : null;
-            if (lockedRun && queryKey) {
-              const existingReceipt = readDiscoveryQueryReceipt(lockedRun.stats, queryKey);
-              if (existingReceipt) return executionResult(existingReceipt, budgetTruncated);
-            }
-            let totalCost = 0;
-            let duplicateCount = 0;
-            let acceptedCount = 0;
-            let quarantinedCount = 0;
-            let rejectedCount = 0;
-            const providersObserved: string[] = [];
-            const providersHit: string[] = [];
-            for (const item of settled) {
-              if (item.status !== 'fulfilled') continue;
-              const { key, r } = item.value;
-              providersObserved.push(key);
-              if (r.records.length > 0) providersHit.push(key);
-              const prepared = prepareRawSourceBatch({
-                providerKey: key,
-                records: r.records,
-                policies: sourcePolicies,
-                limits: deps.rawIngestLimits ?? rawSourceIngestLimits(),
-              });
-              await transaction.$executeRaw(
-                Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${`raw-source:${args.workspaceId}:${args.runId}:${key}`}, 0))`,
-              );
-              const existing = await transaction.rawSourceRecord.findMany({
-                where: {
-                  runId: args.runId,
-                  providerKey: key,
-                  ingestVersion: 'raw-source/v2',
-                },
-                select: { id: true, externalId: true, ingestKey: true, payloadHash: true, payload: true },
-              });
-              const reconciled = reconcileRawSourceBatch(prepared.rows, existing);
-              duplicateCount += reconciled.duplicateCount;
-              for (const row of reconciled.rows) {
-                const receipt = await persistPreparedRawSourceRecord(
-                  transaction,
-                  {
-                    workspaceId: args.workspaceId,
-                    runId: args.runId,
-                    sourceEntityId: null,
-                    providerKey: key,
-                    sourceClass: q.sourceClass,
-                    row,
-                    costCents: 0,
-                  },
-                );
-                if (!receipt.inserted) {
-                  duplicateCount += 1;
-                  continue;
-                }
-                if (row.ingestStatus === 'ACCEPTED') {
-                  acceptedCount += 1;
-                } else if (row.ingestStatus === 'QUARANTINED') {
-                  quarantinedCount += 1;
-                } else if (row.ingestStatus === 'REJECTED') {
-                  rejectedCount += 1;
-                }
-              }
-              totalCost += r.costCents;
-            }
-            if (!receiptIdentity || !lockedRun || !queryKey) {
-              const [rawCount, storedQuarantined, storedRejected] = await Promise.all([
-                transaction.rawSourceRecord.count({ where: { runId: args.runId, sourceClass: q.sourceClass, ingestVersion: 'raw-source/v2', ingestStatus: 'ACCEPTED' } }),
-                transaction.rawSourceRecord.count({ where: { runId: args.runId, sourceClass: q.sourceClass, ingestVersion: 'raw-source/v2', ingestStatus: 'QUARANTINED' } }),
-                transaction.rawSourceRecord.count({ where: { runId: args.runId, sourceClass: q.sourceClass, ingestVersion: 'raw-source/v2', ingestStatus: 'REJECTED' } }),
-              ]);
-              if (totalCost > 0) {
-                await transaction.usageLedger.create({
-                  data: {
-                    workspaceId: args.workspaceId,
-                    resourceType: 'provider_call',
-                    quantity: rawCount,
-                    costUsd: totalCost / 100,
-                    refType: 'discovery_run',
-                    refId: args.runId,
-                    meta: { providers: providersHit, sourceClass: q.sourceClass },
-                  },
-                });
-              }
-              return {
-                rawCount,
-                quarantinedCount: storedQuarantined,
-                rejectedCount: storedRejected,
-                duplicateCount,
-                costCents: totalCost,
-                provider: providersHit.join('+') || null,
-                budgetTruncated,
-              };
-            }
-            const receipt = parseDiscoveryQueryReceipt({
-              schemaVersion: 'discovery-query-receipt/v1',
-              queryKey,
-              queryOrdinal: receiptIdentity.queryOrdinal,
-              sourceClass: q.sourceClass,
-              providers: [...new Set(providersObserved)].sort(),
-              accepted: acceptedCount,
-              quarantined: quarantinedCount,
-              rejected: rejectedCount,
-              governanceDenied: quarantinedCount + rejectedCount,
-              duplicate: duplicateCount,
-              usageQuantity: acceptedCount,
-              costCents: totalCost,
-            });
-            const stats = mergeDiscoveryQueryDiagnostics(
-              mergeDiscoveryQueryReceipt(lockedRun.stats, receipt),
-              receipt,
-              settled,
-            );
-            await transaction.discoveryRun.update({
-              where: { id: args.runId },
-              data: { stats: stats as Prisma.InputJsonValue },
-            });
-            if (totalCost > 0) {
-              await transaction.usageLedger.create({
-                data: {
-                  workspaceId: args.workspaceId,
-                  resourceType: 'provider_call',
-                  quantity: receipt.usageQuantity,
-                  costUsd: totalCost / 100,
-                  refType: 'discovery_run',
-                  refId: args.runId,
-                  meta: {
-                    queryKey: receipt.queryKey,
-                    queryOrdinal: receipt.queryOrdinal,
-                    sourceClass: receipt.sourceClass,
-                    providers: receipt.providers,
-                    accepted: receipt.accepted,
-                    quarantined: receipt.quarantined,
-                    rejected: receipt.rejected,
-                    governanceDenied: receipt.governanceDenied,
-                    duplicate: receipt.duplicate,
-                    usageQuantity: receipt.usageQuantity,
-                  },
-                },
-              });
-            }
-            return executionResult(receipt, budgetTruncated);
-          },
-          readback: async (transaction) => {
-            if (!receiptIdentity || !queryKey) {
-              const fulfilled = settled.filter((item) => item.status === 'fulfilled');
-              const [rawCount, quarantinedCount, rejectedCount] = await Promise.all([
-                transaction.rawSourceRecord.count({ where: { runId: args.runId, sourceClass: q.sourceClass, ingestVersion: 'raw-source/v2', ingestStatus: 'ACCEPTED' } }),
-                transaction.rawSourceRecord.count({ where: { runId: args.runId, sourceClass: q.sourceClass, ingestVersion: 'raw-source/v2', ingestStatus: 'QUARANTINED' } }),
-                transaction.rawSourceRecord.count({ where: { runId: args.runId, sourceClass: q.sourceClass, ingestVersion: 'raw-source/v2', ingestStatus: 'REJECTED' } }),
-              ]);
-              return {
-                rawCount,
-                quarantinedCount,
-                rejectedCount,
-                duplicateCount: 0,
-                costCents: fulfilled.reduce((sum, item) => sum + item.value.r.costCents, 0),
-                provider: fulfilled.filter((item) => item.value.r.records.length > 0).map((item) => item.value.key).join('+') || null,
-                budgetTruncated,
-              };
-            }
-            const lockedRun = await lockDiscoveryRunReceiptState(transaction, {
+        if (lockedRun.status !== 'RUNNING') {
+          throw ApplicationFailure.nonRetryable('DISCOVERY_RUN_NOT_ACTIVE', 'DISCOVERY_RUN_NOT_ACTIVE');
+        }
+        let totalCost = 0;
+        let duplicateCount = 0;
+        let acceptedCount = 0;
+        let quarantinedCount = 0;
+        let rejectedCount = 0;
+        const providersObserved: string[] = [];
+        const providersHit: string[] = [];
+        for (const item of settled) {
+          if (item.status !== 'fulfilled') continue;
+          const { key, r } = item.value;
+          providersObserved.push(key);
+          if (r.records.length > 0) providersHit.push(key);
+          const prepared = prepareRawSourceBatch({
+            providerKey: key,
+            records: r.records,
+            policies: sourcePolicies,
+            limits: deps.rawIngestLimits ?? rawSourceIngestLimits(),
+          });
+          await transaction.$executeRaw(
+            Prisma.sql`SELECT pg_advisory_xact_lock(hashtextextended(${`raw-source:${args.workspaceId}:${args.runId}:${key}`}, 0))`,
+          );
+          const existing = await transaction.rawSourceRecord.findMany({
+            where: {
               runId: args.runId,
-              planId: receiptIdentity.planId,
-            });
-            const receipt = readDiscoveryQueryReceipt(lockedRun.stats, queryKey);
-            if (!receipt) {
-              throw new Error('DISCOVERY_QUERY_RECEIPT_READBACK_MISSING');
+              providerKey: key,
+              ingestVersion: 'raw-source/v2',
+            },
+            select: { id: true, externalId: true, ingestKey: true, payloadHash: true, payload: true },
+          });
+          const reconciled = reconcileRawSourceBatch(prepared.rows, existing);
+          duplicateCount += reconciled.duplicateCount;
+          for (const row of reconciled.rows) {
+            const receipt = await persistPreparedRawSourceRecord(
+              transaction,
+              {
+                workspaceId: args.workspaceId,
+                runId: args.runId,
+                sourceEntityId: null,
+                providerKey: key,
+                sourceClass: q.sourceClass,
+                row,
+                costCents: 0,
+              },
+            );
+            if (!receipt.inserted) {
+              duplicateCount += 1;
+              continue;
             }
-            return executionResult(receipt, budgetTruncated);
+            if (row.ingestStatus === 'ACCEPTED') {
+              acceptedCount += 1;
+            } else if (row.ingestStatus === 'QUARANTINED') {
+              quarantinedCount += 1;
+            } else if (row.ingestStatus === 'REJECTED') {
+              rejectedCount += 1;
+            }
+          }
+          totalCost += r.costCents;
+        }
+        const receipt = parseDiscoveryQueryReceipt({
+          schemaVersion: 'discovery-query-receipt/v1',
+          queryKey,
+          queryOrdinal: receiptIdentity.queryOrdinal,
+          sourceClass: q.sourceClass,
+          providers: [...new Set(providersObserved)].sort(),
+          accepted: acceptedCount,
+          quarantined: quarantinedCount,
+          rejected: rejectedCount,
+          governanceDenied: quarantinedCount + rejectedCount,
+          duplicate: duplicateCount,
+          usageQuantity: acceptedCount,
+          costCents: totalCost,
+        });
+        const stats = mergeDiscoveryQueryDiagnostics(
+          mergeDiscoveryQueryReceipt(lockedRun.stats, receipt),
+          receipt,
+          settled,
+        );
+        await transaction.discoveryRun.update({
+          where: { id: args.runId },
+          data: { stats: stats as Prisma.InputJsonValue },
+        });
+        if (totalCost > 0) {
+          await transaction.usageLedger.create({
+            data: {
+              workspaceId: args.workspaceId,
+              resourceType: 'provider_call',
+              quantity: receipt.usageQuantity,
+              costUsd: totalCost / 100,
+              refType: 'discovery_run',
+              refId: args.runId,
+              meta: {
+                queryKey: receipt.queryKey,
+                queryOrdinal: receipt.queryOrdinal,
+                sourceClass: receipt.sourceClass,
+                providers: receipt.providers,
+                accepted: receipt.accepted,
+                quarantined: receipt.quarantined,
+                rejected: receipt.rejected,
+                governanceDenied: receipt.governanceDenied,
+                duplicate: receipt.duplicate,
+                usageQuantity: receipt.usageQuantity,
+              },
+            },
+          });
+        }
+        const digest = canonicalDigest(receipt);
+        const confirmed = await transaction.executionOperation.updateMany({
+          where: { ...operation, id: admission.claimId, state: 'IN_FLIGHT' },
+          data: {
+            state: 'SUCCEEDED',
+            resultSchema: receipt.schemaVersion,
+            resultDigest: digest,
+            resultJson: { schema: receipt.schemaVersion, digest, receipt: { ...receipt, providers: [...receipt.providers] } },
           },
         });
-        // Only a query with no receipt identity can reach this path with no
-        // adapter; a legacy receipt omits providers that failed, so its
-        // provider list cannot tell a skip apart.
-        return withUnreplayable(
-          withModelExtractions(
-            adapters.length === 0
-              ? { ...persisted.value, skipReason: skipReason() }
-              : persisted.value,
-            modelExtractions,
-          ),
-          unreplayable,
-        );
+        if (confirmed.count !== 1) throw new ExecutionControlError('DISCOVERY_QUERY_RECEIPT_INTEGRITY_HOLD');
+        await transaction.$queryRaw`
+          SELECT public.record_discovery_query_operation_ack_v2(${admission.claimId}::uuid)
+        `;
+        return executionResult(receipt, false);
       }, DISCOVERY_RAW_INGEST_TX_OPTIONS);
-      return withTaxonomyOutcome(legacy, taxonomyOutcome);
+      if (leaseStop) return { ...persisted, skippedForLease: true };
+      return withTaxonomyOutcome(
+        withUnreplayable(
+          withModelExtractions(withReceiptSkip(persisted, skipReason), modelExtractions),
+          unreplayable,
+        ),
+        taxonomyOutcome,
+      );
     },
 
     /**
@@ -1590,7 +1319,7 @@ export function createDiscoveryActivities(deps: {
       workspaceId: string;
       runId: string;
     }): Promise<{ companies: number; suppressed: number }> {
-      await ensureRunBudget(args);
+      await requireRun(args);
       return deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         return materializeRawCompanies(tx, args);
       }, DISCOVERY_CANONICALIZE_TRANSACTION_OPTIONS);
@@ -1634,7 +1363,7 @@ export function createDiscoveryActivities(deps: {
       ) {
         invalidContinuation();
       }
-      const binding = await ensureRunBudget(args); // fit 判定（LLM）消耗计入同一 authority 账户
+      const binding = await requireRun(args);
       // ICP 摘要 + 本 run 待判公司（事务内只读，快）
       const { icpBrief, companies } = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const icpBrief = await loadIcpBrief(tx, args.icpId, args.runId);
@@ -1928,7 +1657,7 @@ export function createDiscoveryActivities(deps: {
       if (args.startIndex !== undefined && !isContinuationIndex(args.startIndex, ENRICH_LIMIT)) {
         invalidContinuation();
       }
-      const binding = await ensureRunBudget(args);
+      const binding = await requireRun(args);
       const enrichers = await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
         deps.providers.routeEnrichment(tx as never),
       );
@@ -2154,7 +1883,7 @@ export function createDiscoveryActivities(deps: {
       ) {
         invalidContinuation();
       }
-      const binding = await ensureRunBudget(args);
+      const binding = await requireRun(args);
       const idle = {
         profiled: 0,
         matched: 0,
@@ -2505,7 +2234,7 @@ export function createDiscoveryActivities(deps: {
       /** Companies left unenriched because the run's admission lease had no room for them; present only then. */
       skippedForLease?: number;
     }> {
-      const binding = await ensureRunBudget(args);
+      const binding = await requireRun(args);
       const enrichers = await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
         deps.providers.routeSignalEnrichment(tx as never),
       );
@@ -2757,7 +2486,7 @@ export function createDiscoveryActivities(deps: {
         failed: number;
       };
     }> {
-      const binding = await ensureRunBudget(args);
+      const binding = await requireRun(args);
       // D5（2026-11-02 重校）：默认覆盖全部 fit=match 公司；25 家只是安全上限，
       // 30 分钟活动窗口由下面的软时限保护。
       const limit = Math.min(
@@ -3014,7 +2743,7 @@ export function createDiscoveryActivities(deps: {
       /** Companies left unwatched because the run's admission lease had no room for them; present only then. */
       skippedForLease?: number;
     }> {
-      const binding = await ensureRunBudget(args);
+      const binding = await requireRun(args);
       const companies = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const rawIds = (
           await tx.rawSourceRecord.findMany({
@@ -3144,7 +2873,7 @@ export function createDiscoveryActivities(deps: {
       runId: string;
       icpId: string;
     }): Promise<{ candidates: number; enqueued: number }> {
-      await ensureRunBudget(args);
+      await requireRun(args);
       // 🔴 P1-1 kill-switch（Codex PR #93）：google_patents 非 ENABLED（seed=DISABLED，未签 LIA/DPIA）→ 不 enqueue。
       // PII 物化的真正闸在 refreshPatentCache（DISABLED 时不扫）；此处止住队列积压——「DISABLED=不物化」不变式
       // 的前哨（也免翻 ENABLED 瞬间冷启动把历史积压一次性全扫）。data_provider 平台表无 RLS，app_user 有 SELECT。
@@ -3209,47 +2938,8 @@ export function createDiscoveryActivities(deps: {
       status: 'DONE' | 'PARTIAL' | 'FAILED' | 'CANCELLED';
       stats: Record<string, unknown>;
     }): Promise<void> {
-      // A run's outcome is written once. A retry of a write that already committed (its
-      // result was lost) is answered from the row (a short row lock, no write), without
-      // attesting again (the authority may have ended since), writing again or emitting a
-      // second event. A legacy envelope is still parked by ensureRunBudget below.
-      if (input.executionContractVersion === 2) {
-        const current = await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
-          lockDiscoveryRunReceiptState(tx, input),
-        );
-        if (current.status === input.status) return;
-      }
-      // A DONE or PARTIAL write after the run's authority ended (lease expired, revoked,
-      // exhausted) records the run FAILED at the finalize stage, the outcome the admission
-      // lease design gives a run past its lease (docs/superpowers/plans/
-      // 2026-10-09-discovery-run-admission-lease.md §5), and then fails without retrying:
-      // otherwise the run stays RUNNING for good, because the workflow fails on a finalize
-      // error. stats.failure.errorType keeps the ended code (expired, revoked or exhausted
-      // call for different actions).
-      let endedAuthority: ExecutionBudgetGrantError | undefined;
-      try {
-        await attestRunFinalization(input);
-      } catch (error) {
-        if (
-          input.status === 'FAILED' ||
-          !(error instanceof ExecutionBudgetGrantError) ||
-          !ENDED_AUTHORITY_CODES.has(error.code)
-        ) {
-          throw error;
-        }
-        endedAuthority = error;
-      }
-      const args = endedAuthority
-        ? {
-            ...input,
-            status: 'FAILED' as const,
-            stats: {
-              ...input.stats,
-              failure: { stage: 'finalize', errorType: endedAuthority.code, control: true },
-            },
-          }
-        : input;
-      let alreadyRecorded = false;
+      await loadDiscoveryOperationContext(deps.prisma, input, true);
+      const args = input;
       await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const lockedRun = await lockDiscoveryRunReceiptState(tx, args);
         if (lockedRun.status !== 'RUNNING') {
@@ -3257,7 +2947,6 @@ export function createDiscoveryActivities(deps: {
           // after this one read RUNNING): this write succeeded, even if the authority
           // ended in between.
           if (lockedRun.status === input.status) {
-            alreadyRecorded = true;
             return;
           }
           // FAILED only closes a run that is still open: it never replaces a recorded
@@ -3296,34 +2985,6 @@ export function createDiscoveryActivities(deps: {
             data: { status: 'EXECUTED', version: { increment: 1 } },
           });
         }
-        // 花费维度（1b，设计 2026-11-06-cost-dimension-settlement §4.1）：把本 run 的模型
-        // 成本汇总进事件。口径 = usage_ledger 行按 meta.runId 精确归属——sink 写入的值来自
-        // ExecutionContext.runId，而 discovery 链路把它设为预算账户键（binding.accountKey，
-        // 形如 discovery.run:discovery_run:request:<sha>:<sha>，每 run 唯一），不是 run UUID；
-        // 这里从执行预算信封解析同一账户键再过滤。不用时间窗——并发 run 会互相计入，且
-        // 事务 now() 会永久漏掉 finalize 前仍在飞的 trace 写入。cost_usd 为 NULL 的调用
-        // （释放的预算操作）不计入。SaaS 消费端按事件幂等落 cost_ledger。
-        let costAccountKey: string | null = null;
-        try {
-          costAccountKey = parseExecutionBudgetBinding(args.executionBudget, {
-            scopeKey: args.workspaceId,
-            purpose: 'discovery.run',
-            subjectType: 'discovery_run',
-          }).accountKey;
-        } catch {
-          costAccountKey = null;
-        }
-        const [runCost] = await tx.$queryRaw<Array<{ cost_usd: number }>>`
-          SELECT COALESCE(SUM(cost_usd), 0)::float8 AS cost_usd
-          FROM usage_ledger
-          WHERE workspace_id = ${args.workspaceId}::uuid
-            AND ref_type = 'ai_trace'
-            AND meta->>'runId' = ${costAccountKey ?? args.runId}
-        `;
-        const runCostUsd =
-          typeof runCost?.cost_usd === 'number' && Number.isFinite(runCost.cost_usd)
-            ? runCost.cost_usd
-            : 0;
         await tx.outboxEvent.create({
           data: {
             workspaceId: args.workspaceId,
@@ -3334,8 +2995,6 @@ export function createDiscoveryActivities(deps: {
               planId: args.planId,
               status: args.status,
               stats: projectDiscoveryCompletedStats(finalStats),
-              cost: runCostUsd,
-              costBasis: 'usage_ledger-runid/v1',
               // P1：SaaS 在同一次尝试的『引擎已建 run、BFF 丢响应』窗口里靠它回填 engineRunId。
               ...(completedRun?.taskRef ? { taskRef: completedRun.taskRef } : {}),
             } as Prisma.InputJsonValue,
@@ -3367,19 +3026,7 @@ export function createDiscoveryActivities(deps: {
             },
           });
         }
-      }).catch((error: unknown) => {
-        // The ended authority is why this write ran: a failed write (a receipt check, say)
-        // must not hide it behind its own error.
-        throw endedAuthority
-          ? ApplicationFailure.fromError(endedAuthority, {
-              nonRetryable: true,
-              cause: error instanceof Error ? error : undefined,
-            })
-          : error;
       });
-      if (endedAuthority && !alreadyRecorded) {
-        throw ApplicationFailure.fromError(endedAuthority, { nonRetryable: true });
-      }
     },
 
     /**
@@ -3468,39 +3115,6 @@ export function createDiscoveryActivities(deps: {
           level: 'warn',
           payload: { watchdog: true, stage: 'watchdog' },
         });
-        // 僵尸 run 的预算账户键可从其 DiscoveryRunRequested outbox 载荷恢复（createRun 落盘
-        // 的 executionBudget.accountKey）；恢复不了再按 runId 兜底（通常为 0，真实花费仍在
-        // usage_ledger 可查；B10 三账对齐时统一口径）。
-        const [requestedEvent] = await tx.$queryRaw<Array<{ payload: unknown }>>`
-          SELECT payload FROM outbox_event
-          WHERE aggregate_id = ${row.runId}
-            AND workspace_id = ${row.workspaceId}::uuid
-            AND event_type = 'DiscoveryRunRequested'
-          ORDER BY id DESC
-          LIMIT 1
-        `;
-        const requestedPayload = isPlainRecord(requestedEvent?.payload)
-          ? requestedEvent.payload
-          : {};
-        const requestedBudget = isPlainRecord(requestedPayload.executionBudget)
-          ? requestedPayload.executionBudget
-          : {};
-        const costAccountKey =
-          typeof requestedBudget.accountKey === 'string' &&
-          /^discovery\.run:[\x20-\x7e]{1,200}$/u.test(requestedBudget.accountKey)
-            ? requestedBudget.accountKey
-            : row.runId;
-        const [runCost] = await tx.$queryRaw<Array<{ cost_usd: number }>>`
-          SELECT COALESCE(SUM(cost_usd), 0)::float8 AS cost_usd
-          FROM usage_ledger
-          WHERE workspace_id = ${row.workspaceId}::uuid
-            AND ref_type = 'ai_trace'
-            AND meta->>'runId' = ${costAccountKey}
-        `;
-        const runCostUsd =
-          typeof runCost?.cost_usd === 'number' && Number.isFinite(runCost.cost_usd)
-            ? runCost.cost_usd
-            : 0;
         await tx.outboxEvent.create({
           data: {
             workspaceId: row.workspaceId,
@@ -3511,8 +3125,6 @@ export function createDiscoveryActivities(deps: {
               planId: row.planId,
               status: 'FAILED',
               stats: projectDiscoveryCompletedStats(finalStats),
-              cost: runCostUsd,
-              costBasis: 'usage_ledger-runid/v1',
               ...(locked.task_ref ? { taskRef: locked.task_ref } : {}),
             } as Prisma.InputJsonValue,
           },
@@ -3541,11 +3153,16 @@ export function createDiscoveryActivities(deps: {
       workspaceId: string;
       runId: string;
     }): Promise<{ companies: number; suppressed: number; poolCap?: { cap: number; skipped: number } }> {
-      return executeDiscoveryCompanyMaterialization(args, {
-        prisma: deps.prisma,
-        canonicalizeLegacyDiscoveryRun,
-        resolveSuppressionMatches: resolveDiscoveryCompanySuppressionMatches,
-      });
+      await requireRun(args);
+      const proof = await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
+        tx.$queryRaw<Array<{ covered: boolean }>>`
+          SELECT public.attest_customer_discovery_query_coverage_v1(${args.workspaceId}::uuid, ${args.runId}::uuid) AS covered
+        `,
+      );
+      if (proof[0]?.covered !== true) {
+        throw ApplicationFailure.nonRetryable('DISCOVERY_QUERY_COVERAGE_INCOMPLETE', 'DISCOVERY_QUERY_COVERAGE_INCOMPLETE');
+      }
+      return canonicalizeLegacyDiscoveryRun(args);
     },
   };
 }

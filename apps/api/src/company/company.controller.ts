@@ -37,7 +37,6 @@ import { CompanyDto, OfferingDto } from './dto/company.dto';
 import {
   ApiExecutionBudgetGrant,
   asExecutionBudgetHttpBoundary,
-  ExecutionBudgetGrant,
 } from '../execution-budget/execution-budget-grant.decorator';
 
 @ApiTags('Companies')

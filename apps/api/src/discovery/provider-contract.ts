@@ -1,3 +1,4 @@
+import type { CustomerCommand } from '../temporal/customer-command';
 /**
  * ProviderAdapter 契约（PRD 11.13 / 7.4.7）。领域层只依赖这些接口；
  * Provider 原始 JSON 永不穿透领域层（ADR-017）—— 原样进 raw_source_record，
@@ -58,6 +59,7 @@ export interface ExecutionContext {
    * durable 回执（authorityId/accountId 必须与执行器最终校验的绑定一致）；
    * 有物理调用的 provider 忽略此字段（回执来自 ToolBroker/网关）。
    */
+  discoveryExecutionVersion?: CustomerCommand['executionContractVersion'];
   durableBudgetAuthority?: {
     authorityId: string;
     accountId: string;

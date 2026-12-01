@@ -10,10 +10,7 @@ import {
   describeUnderstandingFailure,
   type UnderstandingStage,
 } from './understanding.run-failure';
-import {
-  parseExecutionBudgetBinding,
-  type ExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-binding';
+import { isCustomerCommand, type CustomerCommand } from './customer-command';
 
 // Crawling can be slow (headless browser per page) — generous timeout, few retries.
 // B5：抓取（含首页：robots 10s + HTTP 15s + 渲染 75s + 429 重试 ≈ 176s）与并发多页
@@ -52,23 +49,19 @@ const dbActs = proxyActivities<UnderstandingActivities>({
   retry: { maximumAttempts: 3 },
 });
 
-export interface UnderstandingWorkflowInput {
+export interface UnderstandingWorkflowInput extends CustomerCommand {
   workspaceId: string;
   companyId: string;
   website: string;
-  executionContractVersion?: 2;
-  executionBudget?: ExecutionBudgetBinding;
 }
 
-export const UNDERSTANDING_AUTHORITY_PATCH = 'understanding-workspace-authority-v2';
 /** A stage failure returns the profile to DRAFT with the failure recorded before the workflow fails. */
 export const UNDERSTANDING_FAILURE_RECORD_PATCH = 'understanding-failure-record-v1';
-const EXECUTION_CONTRACT_VERSION = 2 as const;
 
-function invalidAuthorityInput(): never {
+function invalidCustomerCommand(): never {
   throw ApplicationFailure.nonRetryable(
-    'EXECUTION_BUDGET_WORKFLOW_INPUT_INVALID',
-    'EXECUTION_BUDGET_WORKFLOW_INPUT_INVALID',
+    'CUSTOMER_COMMAND_BINDING_INVALID',
+    'CUSTOMER_COMMAND_BINDING_INVALID',
   );
 }
 
@@ -84,38 +77,26 @@ function invalidAuthorityInput(): never {
  */
 export async function understandingWorkflow(input: UnderstandingWorkflowInput): Promise<void> {
   const { workspaceId, companyId, website } = input;
-  const usesAuthority = patched(UNDERSTANDING_AUTHORITY_PATCH);
-  let executionBudget: ExecutionBudgetBinding | undefined;
-  if (usesAuthority) {
-    if (input.executionContractVersion !== EXECUTION_CONTRACT_VERSION) {
-      invalidAuthorityInput();
-    }
-    try {
-      executionBudget = parseExecutionBudgetBinding(input.executionBudget, {
-        scopeKey: workspaceId,
-        purpose: 'understanding.run',
-        subjectType: 'company',
-      });
-    } catch {
-      invalidAuthorityInput();
-    }
-  }
-  const authorityArgs = usesAuthority
-    ? { executionContractVersion: EXECUTION_CONTRACT_VERSION, executionBudget: executionBudget! }
-    : {};
-  await dbActs.setStatus({ companyId, workspaceId, ...authorityArgs, status: 'ENRICHING' });
+  if (!isCustomerCommand(input)) invalidCustomerCommand();
+  const command: CustomerCommand = {
+    executionContractVersion: input.executionContractVersion,
+    commandId: input.commandId,
+  };
+  await dbActs.setStatus({ companyId, workspaceId, ...command, status: 'ENRICHING' });
 
   let stage: UnderstandingStage = 'crawlWebsite';
   try {
-    const home = await crawlActs.crawlWebsite({ workspaceId, companyId, website, ...authorityArgs });
+    const home = await crawlActs.crawlWebsite({ workspaceId, companyId, website, ...command });
     stage = 'selectSubpages';
     const subUrls = await dbActs.selectSubpages({
       markdown: home.text,
       website,
-      ...(usesAuthority ? { workspaceId, ...authorityArgs } : {}),
+      workspaceId,
+      companyId,
+      ...command,
     });
     stage = 'crawlPages';
-    const { pages: subPages } = await crawlActs.crawlPages({ workspaceId, companyId, urls: subUrls, ...authorityArgs });
+    const { pages: subPages } = await crawlActs.crawlPages({ workspaceId, companyId, urls: subUrls, ...command });
     const pages = [home, ...subPages];
 
     // Per-page extraction so every Evidence row points at the page it came from.
@@ -126,26 +107,26 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
         pages.map(async (p) => ({
           url: p.url,
           ...(p.durableReceipt ? { crawlDurableReceipt: p.durableReceipt } : {}),
-          ...await modelActs.extractClaims({ workspaceId, text: p.text, ...authorityArgs }),
+          ...await modelActs.extractClaims({ workspaceId, companyId, text: p.text, ...command }),
         })),
       ),
       Promise.all(
         pages.map(async (p) => ({
           url: p.url,
           ...(p.durableReceipt ? { crawlDurableReceipt: p.durableReceipt } : {}),
-          ...await modelActs.extractOfferings({ workspaceId, text: p.text, ...authorityArgs }),
+          ...await modelActs.extractOfferings({ workspaceId, companyId, text: p.text, ...command }),
         })),
       ),
     ]);
 
     stage = 'persistClaims';
-    await dbActs.persistClaims({ workspaceId, companyId, website, pages: claimPages, ...authorityArgs });
+    await dbActs.persistClaims({ workspaceId, companyId, website, pages: claimPages, ...command });
     stage = 'persistOfferings';
-    await dbActs.persistOfferings({ workspaceId, companyId, website, pages: offeringPages, ...authorityArgs });
+    await dbActs.persistOfferings({ workspaceId, companyId, website, pages: offeringPages, ...command });
     stage = 'persistPublicContacts';
-    await dbActs.persistPublicContacts({ workspaceId, companyId, website, pages, ...authorityArgs });
+    await dbActs.persistPublicContacts({ workspaceId, companyId, website, pages, ...command });
     stage = 'extractProfile';
-    await modelActs.extractAndPersistProfile({ workspaceId, companyId, website, text: home.text, ...authorityArgs });
+    await modelActs.extractAndPersistProfile({ workspaceId, companyId, website, text: home.text, ...command });
   } catch (error) {
     // 阶段失败（重试用尽、控制错误、超时或取消）不能让画像永远停在 ENRICHING：先把「阶段:错误类型」
     // 回写到 company_profile（状态回 DRAFT）再抛原错误，工作流照旧失败、控制错误照旧可见。只处理
@@ -154,7 +135,6 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
     // 守卫让旧历史重放时命令序列不变。补写放在不可取消的作用域里；补写失败时以阶段错误为准。
     if (
       error instanceof TemporalFailure &&
-      usesAuthority &&
       patched(UNDERSTANDING_FAILURE_RECORD_PATCH)
     ) {
       try {
@@ -162,7 +142,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
           dbActs.recordUnderstandingFailure({
             workspaceId,
             companyId,
-            ...authorityArgs,
+            ...command,
             failure: describeUnderstandingFailure(stage, error),
           }),
         );
@@ -174,5 +154,5 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
   }
 
   // 5.2.7：理解完成 ≠ 可用。落 REVIEW，等待人工审批（Claim 审批达阈值或显式 confirm）→ ACTIVE。
-  await dbActs.setStatus({ companyId, workspaceId, ...authorityArgs, status: 'REVIEW' });
+  await dbActs.setStatus({ companyId, workspaceId, ...command, status: 'REVIEW' });
 }

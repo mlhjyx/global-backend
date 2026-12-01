@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { readCustomerCommand } from './customer-command.repository';
+import type { CustomerCommand } from './customer-command';
 import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { ModelGateway } from '../model-gateway/model-gateway';
@@ -7,11 +10,8 @@ import type { DiscoveryProviderRegistry } from '../discovery/provider.registry';
 import {
   BudgetExceededError,
   BudgetOperationReplayError,
-  UnavailableBudgetStore,
-  type BudgetStore,
 } from '../tools/budget-store';
 import {
-  parseExecutionBudgetBinding,
   type ExecutionBudgetBinding,
 } from '../execution-budget/execution-budget-binding';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
@@ -59,8 +59,8 @@ export interface RejudgeCompanyActivityInput {
   readonly icpId: string;
   readonly rejudgeId: string;
   readonly companyId: string;
-  readonly executionContractVersion: number;
-  readonly budgetBinding: unknown;
+  readonly executionContractVersion: CustomerCommand['executionContractVersion'];
+  readonly commandId: string;
   readonly refreshWebsiteProfile: boolean;
   readonly refreshCorroboration: boolean;
 }
@@ -88,7 +88,6 @@ export interface RejudgeActivitiesDependencies {
   readonly gateway: ModelGateway;
   readonly broker?: ExecutionBroker;
   readonly runtimeTelemetry?: RuntimeTelemetry;
-  readonly budgetStore?: BudgetStore;
   readonly websiteProfile?: Pick<WebsiteProfileProvider, 'profile'>;
   readonly skills?: SkillResolver;
 }
@@ -316,42 +315,24 @@ async function applyL0BlockPreservingHumanDecisions(
 }
 
 export function createRejudgeActivities(deps: RejudgeActivitiesDependencies) {
-  const budgets =
-    deps.budgetStore ??
-    new UnavailableBudgetStore('rejudge activities require an authoritative BudgetStore');
-
   const mayUse = (workspaceId: string, companyId: string): Promise<boolean> =>
     deps.prisma.withWorkspace(workspaceId, (tx) =>
       companyMayUseExternalProcessing(tx, workspaceId, companyId),
     );
 
-  const attestBinding = async (
-    input: RejudgeCompanyActivityInput,
-  ): Promise<ExecutionBudgetBinding | null> => {
-    let binding: ExecutionBudgetBinding;
-    try {
-      if (input.executionContractVersion !== 2) return null;
-      binding = parseExecutionBudgetBinding(input.budgetBinding, {
-        scopeKey: input.workspaceId,
-        purpose: 'icp.rejudge',
-        subjectType: 'icp',
-      });
-      if (binding.subjectId !== input.icpId) return null;
-      await budgets.attestAuthorized({
-        authorityId: binding.authorityId,
-        scopeKey: binding.scopeKey,
-        accountKey: binding.accountKey,
-      });
-      return binding;
-    } catch {
-      return null;
-    }
-  };
-
   return {
     async rejudgeCompanyOnce(input: RejudgeCompanyActivityInput): Promise<RejudgeCompanyOutcome> {
-      const binding = await attestBinding(input);
-      if (!binding) return emptyOutcome({ fatalBudgetError: true });
+      await readCustomerCommand(deps.prisma, input, 'LeadRejudgeRequested');
+      const binding: ExecutionBudgetBinding = {
+        authorityId: input.commandId,
+        scopeKey: input.workspaceId,
+        accountKey: input.rejudgeId,
+        purpose: 'icp.rejudge',
+        subjectType: 'icp',
+        subjectId: input.icpId,
+        requestSha256: createHash('sha256').update(input.commandId).digest('hex'),
+        replay: false,
+      };
 
       if (judgeContractMode() !== 'enforce') {
         return emptyOutcome({ processed: true, failedSoft: true });

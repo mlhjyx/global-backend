@@ -11,7 +11,7 @@ import { Ctx } from "../auth/ctx.decorator";
 import { RequireScopes } from "../auth/require-scopes.decorator";
 import { RequestContext } from "../auth/request-context";
 import { ScopesGuard } from "../auth/scopes.guard";
-import { envelope, pageEnvelope } from "../common/envelope";
+import { pageEnvelope } from "../common/envelope";
 import { MeasurementService } from "./measurement.service";
 import {
   SOURCE_YIELD_DEFAULT_LIMIT,

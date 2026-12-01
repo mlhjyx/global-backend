@@ -1,7 +1,5 @@
-import type { ExecutionBudgetBinding } from "../execution-budget/execution-budget-binding";
+import type { MarketCandidateGenerationAttempt } from '@prisma/client';
 import { ExecutionControlError } from "../execution-budget/execution-control-error";
-import type { DurableExecutionReceipt } from "../durable-results/durable-execution-receipt";
-import type { DomainAckRecord } from "../durable-results/domain-ack";
 import { Prisma, type MarketCandidateGeneration } from "@prisma/client";
 import { randomUUID } from "node:crypto";
 import {
@@ -496,74 +494,44 @@ export class MarketCandidateGenerationRepository {
     tx: Tx,
     row: MarketCandidateGeneration,
   ): Promise<void> {
-    const risk = await tx.$queryRaw<Array<{ unsafe: boolean }>>`SELECT EXISTS(
-      SELECT 1 FROM market_candidate_generation_attempt a
-      JOIN market_candidate_generation g ON g.id=a.generation_id
-        AND g.workspace_id=a.workspace_id AND g.company_id=a.company_id
-      JOIN tool_budget_account b ON b.scope_key=a.scope_key AND b.account_key=a.account_key
-      LEFT JOIN tool_budget_operation o ON o.scope_key=b.scope_key AND o.account_id=b.id AND o.generation=a.account_generation
-      WHERE a.workspace_id=${row.workspaceId}::uuid AND a.company_id=${row.companyId}::uuid AND a.generation_id<>${row.id}::uuid
-      AND (o.status IN('RESERVED','RESULT_UNKNOWN') OR (o.id IS NULL AND b.closed_at IS NULL)
-        OR (o.status='SETTLED' AND g.phase NOT IN('PERSISTED','NOT_APPLIED')
-          AND (o.result_json IS NULL OR o.result_schema_version IS NULL OR o.result_schema IS NULL OR o.result_digest IS NULL)
-          AND (g.phase='FAILED' AND g.reason_code='OUTPUT_INVALID') IS NOT TRUE))
-    ) AS unsafe`;
-    if (risk[0]?.unsafe !== false)
-      throw new ExecutionControlError(
-        "EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE",
-      );
+    const pending = await tx.marketCandidateGenerationAttempt.findFirst({
+      where: {
+        workspaceId: row.workspaceId,
+        companyId: row.companyId,
+        generationId: { not: row.id },
+        operation: { state: { in: ["IN_FLIGHT", "UNKNOWN"] } },
+      },
+      select: { id: true },
+    });
+    if (pending) throw new ExecutionControlError("MARKET_GENERATION_PRIOR_OPERATION_UNRESOLVED");
   }
-  async assertAttemptFamilyClear(
-    tx: Tx,
-    row: MarketCandidateGeneration,
-  ): Promise<void> {
-    const risk = await tx.$queryRaw<Array<{ unsafe: boolean }>>`SELECT EXISTS(
-      SELECT 1 FROM market_candidate_generation_attempt a
-      JOIN tool_budget_account b ON b.scope_key=a.scope_key AND b.account_key=a.account_key
-      LEFT JOIN tool_budget_operation o ON o.scope_key=b.scope_key AND o.account_id=b.id AND o.generation=a.account_generation
-      WHERE a.workspace_id=${row.workspaceId}::uuid AND a.generation_id=${row.id}::uuid
-      AND (b.charged_microusd<>0 OR b.reserved_microusd<>0 OR (o.id IS NOT NULL AND o.status<>'RELEASED'))
-    ) AS unsafe`;
-    if (risk[0]?.unsafe !== false)
-      throw new ExecutionControlError(
-        "EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE",
-      );
-  }
+
   async appendAttempt(
     tx: Tx,
     row: MarketCandidateGeneration,
-    binding: ExecutionBudgetBinding,
+    requestSha256: string,
     expectedOperationKey: string,
   ) {
-    const account = await tx.toolBudgetAccount.findUnique({
-      where: {
-        scopeKey_accountKey: {
-          scopeKey: row.workspaceId,
-          accountKey: binding.accountKey,
-        },
+    const attemptId = randomUUID();
+    const operation = await tx.executionOperation.create({
+      data: {
+        workspaceId: row.workspaceId,
+        producer: "market.candidates.generate",
+        subjectId: row.id,
+        attemptId,
+        operationKey: expectedOperationKey,
+        requestSha256,
       },
     });
-    if (
-      !account ||
-      account.authorityId !== binding.authorityId ||
-      account.authorizedCapMicrousd !== 800000n ||
-      account.closedAt
-    )
-      throw new ExecutionControlError(
-        "EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE",
-      );
     const attempt = await tx.marketCandidateGenerationAttempt.create({
       data: {
-        id: randomUUID(),
+        id: attemptId,
         workspaceId: row.workspaceId,
         companyId: row.companyId,
         generationId: row.id,
-        scopeKey: row.workspaceId,
-        authorityId: binding.authorityId,
-        accountKey: binding.accountKey,
-        accountGeneration: account.generation,
+        operationId: operation.id,
         expectedOperationKey,
-        requestSha256: binding.requestSha256,
+        requestSha256,
       },
     });
     const updated = await tx.marketCandidateGeneration.update({
@@ -571,6 +539,20 @@ export class MarketCandidateGenerationRepository {
       data: { phase: "RUNNING", reasonCode: null, activeAttemptId: attempt.id },
     });
     return { row: checkedGeneration(updated), attempt };
+  }
+
+  operation(tx: Tx, row: MarketCandidateGeneration, attempt: MarketCandidateGenerationAttempt) {
+    return tx.executionOperation.findFirst({
+      where: {
+        id: attempt.operationId,
+        workspaceId: row.workspaceId,
+        producer: "market.candidates.generate",
+        subjectId: row.id,
+        attemptId: attempt.id,
+        requestSha256: attempt.requestSha256,
+        operationKey: attempt.expectedOperationKey,
+      },
+    });
   }
   async progress(
     tx: Tx,
@@ -588,17 +570,20 @@ export class MarketCandidateGenerationRepository {
     tx: Tx,
     row: MarketCandidateGeneration,
     decision: GenerationConsumptionDecision,
-    receipt: DurableExecutionReceipt,
-    ack: DomainAckRecord,
+    result: { id: string; schema: string; digest: string },
   ) {
+    const [ack] = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT public.record_market_generation_operation_ack_v2(${row.id}::uuid, ${result.id}::uuid) AS id
+    `;
+    if (!ack?.id) throw new ExecutionControlError("MARKET_GENERATION_ACK_UNAVAILABLE");
     const updated = await tx.marketCandidateGeneration.update({
       where: { id: row.id },
       data: {
         ...decision,
-        executionOperationId: receipt.operationId,
-        resultSchema: receipt.resultSchema,
-        resultDigest: receipt.resultDigest,
-        consumerAckId: ack.ackId,
+        executionOperationId: result.id,
+        resultSchema: result.schema,
+        resultDigest: result.digest,
+        consumerAckId: ack.id,
         consumedAt: new Date(),
       },
     });

@@ -10,7 +10,6 @@ import {
   startCapabilityRuntime,
   type CapabilityRuntime,
 } from "./platform-capability-runtime";
-import { isInternalDbPlatformAuthorityMode } from "./platform-authority-mode";
 
 @Injectable()
 export class PlatformCapabilityContributor
@@ -23,7 +22,7 @@ export class PlatformCapabilityContributor
     private readonly admission: RuntimeAdmissionService,
   ) {}
   onModuleInit(): void {
-    if (this.runtime || isInternalDbPlatformAuthorityMode(process.env)) return;
+    if (this.runtime) return;
     const identity = this.release.current();
     this.runtime = startCapabilityRuntime({
       registry: this.registry,
