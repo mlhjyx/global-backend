@@ -1,22 +1,5 @@
 #!/usr/bin/env node
-// Changelog fragments.
-//
-// Every PR used to insert its entry near the top of docs/roadmap/changelog.md.
-// All of them edit the same lines, so each merge made the other open PRs
-// conflict (45 of the 47 PRs #596–#643 edited the file; 24 of the 47 carry
-// merges of main, each followed by another full CI round), although the
-// ruleset does not require an up-to-date branch. Now each PR adds one file
-// under docs/roadmap/changelog.d/ and scripts/changelog-assemble.mjs folds
-// the files into the changelog later.
-//
-//   node scripts/governance-changelog-fragments.mjs verify   [--root <dir>]
-//   node scripts/governance-changelog-fragments.mjs require  --base <rev> --head <rev> [--root <dir>]
-//
-// `verify` checks the fragment format (docs:verify runs the same check).
-// `require` fails when the diff base...head changes apps/, packages/,
-// scripts/, infra/ or a root build or runtime file (CODE_ROOT_FILES) without
-// adding or editing a fragment or the changelog; the governance workflow
-// runs it on every pull request.
+// Changelog fragments are optional. Verify their format when present.
 import { spawnSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { dirname, posix, resolve } from "node:path";
@@ -28,29 +11,6 @@ export const CHANGELOG_PATH = "docs/roadmap/changelog.md";
 export const FRAGMENT_DIRECTORY = "docs/roadmap/changelog.d";
 export const FRAGMENT_README = `${FRAGMENT_DIRECTORY}/README.md`;
 export const POLICY_PATH = "docs/governance/docs-verification-policy.json";
-export const CODE_PATH_PREFIXES = Object.freeze([
-  "apps/",
-  "packages/",
-  "scripts/",
-  "infra/",
-]);
-// Root files that go into the build or the runtime image (Dockerfile copies
-// the whole context, then runtime-entrypoint.mjs and package.json). The spec
-// fails when a new root file is tracked without being classified.
-export const CODE_ROOT_FILES = Object.freeze([
-  ".dockerignore",
-  "Dockerfile",
-  "docker-compose.yml",
-  "eslint.config.mjs",
-  "nx.json",
-  "package.json",
-  "pnpm-lock.yaml",
-  "pnpm-workspace.yaml",
-  "runtime-entrypoint.mjs",
-  "tsconfig.base.json",
-]);
-const CODE_SCOPE =
-  "apps/, packages/, scripts/, infra/ or a root build or runtime file";
 export const REQUIRED_SECTIONS = Object.freeze([
   "起因",
   "改动",
@@ -488,53 +448,6 @@ export function verifyChangelogFragments(root = DEFAULT_ROOT) {
   return readFragments(root).issues;
 }
 
-export function parseNameStatus(output) {
-  const fields = output.split("\0");
-  if (fields.at(-1) === "") fields.pop();
-  const changes = [];
-  for (let index = 0; index + 1 < fields.length; index += 2) {
-    changes.push({ status: fields[index], path: fields[index + 1] });
-  }
-  return changes;
-}
-
-function isCodePath(path) {
-  return (
-    CODE_PATH_PREFIXES.some((prefix) => path.startsWith(prefix)) ||
-    CODE_ROOT_FILES.includes(path)
-  );
-}
-
-export function fragmentRequirement(
-  changes,
-  { changelogEditAccepted = false } = {},
-) {
-  const codePaths = changes
-    .filter(({ path }) => isCodePath(path))
-    .map(({ path }) => path);
-  const fragmentPaths = changes
-    .filter(({ status, path }) => status !== "D" && isFragmentPath(path))
-    .map(({ path }) => path);
-  const changelogEdited = changes.some(
-    ({ status, path }) => status !== "D" && path === CHANGELOG_PATH,
-  );
-  const required = codePaths.length > 0;
-  return {
-    required,
-    // Transition: a direct changelog edit counts only for a branch cut before
-    // the fragment rule reached main (the caller checks where the branch
-    // leaves base), so the exception ends by itself once those branches are
-    // merged.
-    satisfied:
-      !required ||
-      fragmentPaths.length > 0 ||
-      (changelogEditAccepted && changelogEdited),
-    codePaths,
-    fragmentPaths,
-    changelogEdited,
-  };
-}
-
 // GitHub squash merges end the subject with " (#N)".
 export function prFromSquashSubject(subject) {
   const match = subject.match(/\(#(\d+)\)\s*$/);
@@ -645,73 +558,6 @@ function git(root, args) {
   });
 }
 
-// The commits where the branch leaves base: base's commits that are parents
-// of the branch's own commits. The merge base is not enough, because merging
-// main into the branch moves it to main's tip; the point where the branch was
-// cut stays among these, whichever parent the merge lists first.
-function forkPoints(root, base, head) {
-  const result = git(root, ["rev-list", "--boundary", `${base}..${head}`]);
-  if (result.status !== 0) {
-    throw new Error(
-      `cannot list the commits of ${base}..${head}: ${(result.stderr || result.error?.message || "").trim()}`,
-    );
-  }
-  const lines = result.stdout.split("\n").filter(Boolean);
-  const forks = lines
-    .filter((line) => line.startsWith("-"))
-    .map((line) => line.slice(1));
-  if (forks.length === 0 && lines.length > 0) {
-    throw new Error(
-      `the history of ${head} never meets ${base} (unrelated or shallow history)`,
-    );
-  }
-  return forks;
-}
-
-// ls-tree prints nothing for a missing path and fails only when it cannot read
-// the tree, so an unreadable tree is an error rather than a missing README.
-function treeHasPath(root, commit, path) {
-  const result = git(root, [
-    "ls-tree",
-    "--full-tree",
-    "--name-only",
-    commit,
-    "--",
-    path,
-  ]);
-  if (result.status !== 0) {
-    throw new Error(
-      `cannot read the tree of ${commit}: ${(result.stderr || result.error?.message || "").trim()}`,
-    );
-  }
-  return result.stdout.split("\n").includes(path);
-}
-
-// A branch was cut before the fragment rule reached main when one of the
-// points where it leaves base lacks the fragment README. A rebase moves every
-// such point past the rule, so a rebased branch must write a fragment.
-export function branchPredatesFragmentRule(root, base, head) {
-  return forkPoints(root, base, head).some(
-    (commit) => !treeHasPath(root, commit, FRAGMENT_README),
-  );
-}
-
-export function changedPaths(root, base, head) {
-  const result = git(root, [
-    "diff",
-    "--name-status",
-    "--no-renames",
-    "-z",
-    `${base}...${head}`,
-  ]);
-  if (result.status !== 0) {
-    throw new Error(
-      `cannot compute the diff ${base}...${head}: ${(result.stderr || result.error?.message || "").trim()}`,
-    );
-  }
-  return parseNameStatus(result.stdout);
-}
-
 // The squash commit that added a fragment carries its PR number. git log
 // lists the newest commit first; when a name comes back after an assembly
 // deleted it, the newest add is the one whose file is in the tree now.
@@ -733,10 +579,10 @@ function parseArguments(argv) {
   const options = { command, root: DEFAULT_ROOT };
   for (let index = 0; index < rest.length; index += 1) {
     const flag = rest[index];
-    if (flag === "--root" || flag === "--base" || flag === "--head") {
+    if (flag === "--root") {
       const value = rest[index + 1];
       if (!value) throw new Error(`${flag} needs a value`);
-      options[flag.slice(2)] = flag === "--root" ? resolve(value) : value;
+      options.root = resolve(value);
       index += 1;
     } else {
       throw new Error(`unknown argument ${flag}`);
@@ -751,54 +597,6 @@ function printIssues(issues) {
   }
 }
 
-function runRequire({ root, base, head }) {
-  if (!base || !head) throw new Error("require needs --base and --head");
-  const changes = changedPaths(root, base, head);
-  const legacyBranch = branchPredatesFragmentRule(root, base, head);
-  const result = fragmentRequirement(changes, {
-    changelogEditAccepted: legacyBranch,
-  });
-  if (!result.required) {
-    console.log(
-      `changelog fragment: not required (no change under ${CODE_SCOPE})`,
-    );
-    return 0;
-  }
-  if (result.satisfied) {
-    const evidence = [
-      ...result.fragmentPaths,
-      ...(result.changelogEdited ? [CHANGELOG_PATH] : []),
-    ];
-    console.log(`changelog fragment: present (${evidence.join(", ")})`);
-    // Transition (see fragmentRequirement): a legacy branch's direct
-    // changelog edit passes with a warning that points at the fragments.
-    if (result.fragmentPaths.length === 0) {
-      console.log(
-        `::warning::This branch was cut before the fragment rule reached main, so editing ${CHANGELOG_PATH} directly is still accepted; ` +
-          `new branches add ${FRAGMENT_DIRECTORY}/<YYYY-MM-DD>-<slug>.md instead (format: ${FRAGMENT_README}).`,
-      );
-    }
-    return 0;
-  }
-  if (result.changelogEdited) {
-    console.error(
-      `::error::This branch was cut after the fragment rule reached main, or rebased onto it since, so editing ${CHANGELOG_PATH} directly no longer counts. ` +
-        `Move the entry into ${FRAGMENT_DIRECTORY}/<YYYY-MM-DD>-<slug>.md (format: ${FRAGMENT_README}).`,
-    );
-    return 1;
-  }
-  const shown = result.codePaths.slice(0, 10).join(", ");
-  const more =
-    result.codePaths.length > 10
-      ? ` and ${result.codePaths.length - 10} more`
-      : "";
-  console.error(
-    `::error::This PR changes ${shown}${more} but adds no changelog fragment. ` +
-      `Add ${FRAGMENT_DIRECTORY}/<YYYY-MM-DD>-<slug>.md (format: ${FRAGMENT_README}).`,
-  );
-  return 1;
-}
-
 export function main(argv = process.argv.slice(2)) {
   try {
     const options = parseArguments(argv);
@@ -810,9 +608,8 @@ export function main(argv = process.argv.slice(2)) {
       );
       return issues.length === 0 ? 0 : 1;
     }
-    if (options.command === "require") return runRequire(options);
     throw new Error(
-      "usage: governance-changelog-fragments.mjs <verify|require> [--base <rev> --head <rev>] [--root <dir>]",
+      "usage: governance-changelog-fragments.mjs verify [--root <dir>]",
     );
   } catch (error) {
     console.error(`::error::${error.message}`);

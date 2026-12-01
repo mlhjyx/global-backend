@@ -15,16 +15,12 @@ import { fileURLToPath } from "node:url";
 
 import {
   CHANGELOG_PATH,
-  CODE_ROOT_FILES,
   FRAGMENT_DIRECTORY,
   FRAGMENT_README,
   assembleChangelog,
-  branchPredatesFragmentRule,
-  fragmentRequirement,
   isFragmentPath,
   lifecycleExemptFragment,
   parseFragment,
-  parseNameStatus,
   prFromSquashSubject,
   rewriteRelativeLinks,
   validateFragment,
@@ -306,147 +302,6 @@ test("only Markdown files directly in the fragment directory, other than README,
   assert.equal(isFragmentPath(CHANGELOG_PATH), false);
 });
 
-test("git name-status -z output parses into status and path pairs", () => {
-  assert.deepEqual(
-    parseNameStatus(
-      "M\0apps/api/src/a.ts\0A\0docs/roadmap/changelog.d/2026-10-14-x.md\0D\0infra/x\0",
-    ),
-    [
-      { status: "M", path: "apps/api/src/a.ts" },
-      { status: "A", path: "docs/roadmap/changelog.d/2026-10-14-x.md" },
-      { status: "D", path: "infra/x" },
-    ],
-  );
-  assert.deepEqual(parseNameStatus(""), []);
-});
-
-test("a PR that changes apps, packages, scripts or infra needs a fragment or a changelog edit", () => {
-  for (const codePath of [
-    "apps/api/src/a.ts",
-    "packages/db/prisma/schema.prisma",
-    "scripts/verify-docs.mjs",
-    "infra/backend-runtime.compose.yml",
-  ]) {
-    const missing = fragmentRequirement([
-      { status: "M", path: codePath },
-      { status: "M", path: "docs/status/current.md" },
-    ]);
-    assert.equal(missing.required, true, codePath);
-    assert.equal(missing.satisfied, false, codePath);
-    assert.deepEqual(missing.codePaths, [codePath]);
-  }
-
-  const withFragment = fragmentRequirement([
-    { status: "M", path: "apps/api/src/a.ts" },
-    { status: "A", path: FRAGMENT },
-  ]);
-  assert.equal(withFragment.satisfied, true);
-  assert.deepEqual(withFragment.fragmentPaths, [FRAGMENT]);
-
-  const editedFragment = fragmentRequirement([
-    { status: "D", path: "scripts/old.mjs" },
-    { status: "M", path: FRAGMENT },
-  ]);
-  assert.equal(editedFragment.satisfied, true);
-
-  const changelogOnly = [
-    { status: "M", path: "infra/x.yml" },
-    { status: "M", path: CHANGELOG_PATH },
-  ];
-  // A direct changelog edit counts only for a branch cut before the fragment
-  // rule reached main; the caller decides that from the merge base.
-  const legacyBranch = fragmentRequirement(changelogOnly, {
-    changelogEditAccepted: true,
-  });
-  assert.equal(legacyBranch.satisfied, true);
-  assert.equal(legacyBranch.changelogEdited, true);
-  const newBranch = fragmentRequirement(changelogOnly, {
-    changelogEditAccepted: false,
-  });
-  assert.equal(newBranch.satisfied, false);
-  assert.equal(newBranch.changelogEdited, true);
-  // Without the caller's word that the branch predates the rule, the edit
-  // does not count.
-  assert.equal(fragmentRequirement(changelogOnly).satisfied, false);
-});
-
-test("root files that go into the build or the runtime image need a fragment too", () => {
-  for (const rootFile of [
-    "Dockerfile",
-    "runtime-entrypoint.mjs",
-    "docker-compose.yml",
-    "pnpm-workspace.yaml",
-    "tsconfig.base.json",
-    "package.json",
-    "pnpm-lock.yaml",
-  ]) {
-    const missing = fragmentRequirement([{ status: "M", path: rootFile }]);
-    assert.equal(missing.required, true, rootFile);
-    assert.equal(missing.satisfied, false, rootFile);
-    assert.deepEqual(missing.codePaths, [rootFile]);
-  }
-  // Only the file at the root counts, not a file of that name elsewhere.
-  for (const elsewhere of ["docs/Dockerfile", "docs/package.json"]) {
-    assert.equal(
-      fragmentRequirement([{ status: "M", path: elsewhere }]).required,
-      false,
-      elsewhere,
-    );
-  }
-});
-
-// Every tracked file at the repository root is either a build or runtime
-// input (CODE_ROOT_FILES) or one of these; a new root file needs a decision.
-const NON_CODE_ROOT_FILES = Object.freeze([
-  ".editorconfig",
-  ".env.example",
-  ".gitignore",
-  ".gitleaks.toml",
-  ".gitleaksignore",
-  "AGENTS.md",
-  "CLAUDE.md",
-  "CONTRIBUTING.md",
-  "README.md",
-]);
-
-test("every tracked root file is classified as code or not", () => {
-  const tracked = execFileSync("git", ["ls-files"], {
-    cwd: REPOSITORY_ROOT,
-    encoding: "utf8",
-    env: createSafeGitEnvironment(),
-  })
-    .split("\n")
-    .filter((path) => path && !path.includes("/"));
-  assert.ok(tracked.includes("Dockerfile"), JSON.stringify(tracked));
-  const unclassified = tracked.filter(
-    (path) =>
-      !CODE_ROOT_FILES.includes(path) && !NON_CODE_ROOT_FILES.includes(path),
-  );
-  assert.deepEqual(
-    unclassified,
-    [],
-    "add each new root file to CODE_ROOT_FILES or NON_CODE_ROOT_FILES",
-  );
-});
-
-test("deleting a fragment, touching the README or editing docs alone does not count", () => {
-  const deletedOnly = fragmentRequirement([
-    { status: "M", path: "apps/api/src/a.ts" },
-    { status: "D", path: FRAGMENT },
-    { status: "M", path: `${FRAGMENT_DIRECTORY}/README.md` },
-  ]);
-  assert.equal(deletedOnly.satisfied, false);
-
-  const docsOnly = fragmentRequirement([
-    { status: "M", path: "docs/status/current.md" },
-    { status: "M", path: "AGENTS.md" },
-    { status: "M", path: ".github/workflows/ci.yml" },
-    { status: "M", path: "apps-notes.md" },
-  ]);
-  assert.equal(docsOnly.required, false);
-  assert.equal(docsOnly.satisfied, true);
-});
-
 test("a squash subject yields its PR number and nothing else does", () => {
   assert.equal(prFromSquashSubject("fix(x): keep it going (#645)"), 645);
   assert.equal(prFromSquashSubject("fix(x): see (#12) then (#645)"), 645);
@@ -623,7 +478,7 @@ test("assembly rebases the fragment's relative links onto the changelog", () => 
   assert.ok(output.includes("- 测试：见 [证据](../evidence/x.md)。"));
 });
 
-async function fixtureRepository({ withRule = true } = {}) {
+async function fixtureRepository() {
   const root = await mkdtemp(join(tmpdir(), "changelog-fragments-"));
   const gitEnvironment = {
     ...createSafeGitEnvironment(),
@@ -645,7 +500,7 @@ async function fixtureRepository({ withRule = true } = {}) {
     await writeFile(join(root, path), text);
   };
   await write(CHANGELOG_PATH, CHANGELOG);
-  if (withRule) await write(FRAGMENT_README, "# Fragments\n");
+  await write(FRAGMENT_README, "# Fragments\n");
   await write("apps/api/src/a.ts", "export const a = 1;\n");
   git("add", "-A");
   git("commit", "-qm", "base");
@@ -660,247 +515,24 @@ function runNode(script, args, root, env) {
   });
 }
 
-// main without the fragment README, a branch cut there that changes code and
-// edits the changelog, then main takes the fragment rule and one more code PR.
-async function legacyBranchFixture() {
-  const fixture = await fixtureRepository({ withRule: false });
-  const { git, write } = fixture;
-  const legacyPoint = git("rev-parse", "HEAD");
-  git("checkout", "-qb", "legacy-pr", legacyPoint);
-  await write("scripts/x.mjs", "export {};\n");
-  await write(CHANGELOG_PATH, `${CHANGELOG}\n- legacy PR entry\n`);
-  git("add", "-A");
-  git("commit", "-qm", "legacy PR edits the changelog");
-  const legacyTip = git("rev-parse", "HEAD");
-  git("checkout", "-q", "main");
-  await write(FRAGMENT_README, "# Fragments\n");
-  git("add", "-A");
-  git("commit", "-qm", "fragment rule (#658)");
-  const ruleOnMain = git("rev-parse", "HEAD");
-  await write("apps/api/src/a.ts", "export const a = 2;\n");
-  git("commit", "-qam", "later code PR (#661)");
-  const mainTip = git("rev-parse", "HEAD");
-  return { ...fixture, legacyPoint, legacyTip, ruleOnMain, mainTip };
-}
-
-test("a branch cut before the fragment rule may still edit the changelog, with a warning", async () => {
-  const { root, git, gitEnvironment, ruleOnMain } = await legacyBranchFixture();
-  try {
-    git("checkout", "-q", "legacy-pr");
-    const legacy = runNode(
-      LIBRARY,
-      ["require", "--base", ruleOnMain, "--head", "HEAD"],
-      root,
-      gitEnvironment,
-    );
-    assert.equal(legacy.status, 0, legacy.stdout + legacy.stderr);
-    assert.match(legacy.stdout, /^::warning::.*cut before the fragment rule/m);
-    assert.match(legacy.stdout, /^::warning::.*changelog\.d\//m);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("a branch cut before the fragment rule keeps the exception after it merges main in, from either side", async () => {
-  const { root, git, gitEnvironment, legacyTip, mainTip } =
-    await legacyBranchFixture();
-  try {
-    // GitHub's "Update branch" and its conflict editor merge main into the
-    // PR branch: the merge base becomes main's tip, which has the README.
-    git("checkout", "-q", "legacy-pr");
-    git("merge", "-q", "--no-edit", mainTip);
-    const updated = runNode(
-      LIBRARY,
-      ["require", "--base", mainTip, "--head", "HEAD"],
-      root,
-      gitEnvironment,
-    );
-    assert.equal(updated.status, 0, updated.stdout + updated.stderr);
-    assert.match(updated.stdout, /^::warning::.*cut before the fragment rule/m);
-
-    // The same merge made from main's side puts main first among the parents.
-    git("checkout", "-qb", "merged-from-main", mainTip);
-    git("merge", "-q", "--no-edit", legacyTip);
-    const reversed = runNode(
-      LIBRARY,
-      ["require", "--base", mainTip, "--head", "HEAD"],
-      root,
-      gitEnvironment,
-    );
-    assert.equal(reversed.status, 0, reversed.stdout + reversed.stderr);
-    assert.match(
-      reversed.stdout,
-      /^::warning::.*cut before the fragment rule/m,
-    );
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("a branch cut before the fragment rule and then rebased onto main must write a fragment", async () => {
-  const { root, git, gitEnvironment, legacyTip, mainTip } =
-    await legacyBranchFixture();
-  try {
-    git("checkout", "-qb", "rebased-pr", legacyTip);
-    git("rebase", "-q", mainTip);
-    const rebased = runNode(
-      LIBRARY,
-      ["require", "--base", mainTip, "--head", "HEAD"],
-      root,
-      gitEnvironment,
-    );
-    assert.equal(rebased.status, 1, rebased.stdout + rebased.stderr);
-    // A rebase leaves no trace of the old cut, so the error names it.
-    assert.match(rebased.stderr, /cut after the fragment rule/);
-    assert.match(rebased.stderr, /rebased onto it/);
-    assert.match(rebased.stderr, /docs\/roadmap\/changelog\.d\//);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("the cut-before check fails closed when it cannot find or read where the branch leaves base", async () => {
-  const { root, git, write, legacyPoint, legacyTip, ruleOnMain, mainTip } =
-    await legacyBranchFixture();
-  try {
-    assert.equal(branchPredatesFragmentRule(root, mainTip, legacyTip), true);
-    git("checkout", "-qb", "late-pr", mainTip);
-    await write("scripts/y.mjs", "export {};\n");
-    git("add", "-A");
-    git("commit", "-qm", "late PR");
-    const lateTip = git("rev-parse", "HEAD");
-    assert.equal(branchPredatesFragmentRule(root, mainTip, lateTip), false);
-    // Nothing on the branch: nothing to accept.
-    assert.equal(branchPredatesFragmentRule(root, mainTip, ruleOnMain), false);
-
-    assert.throws(
-      () => branchPredatesFragmentRule(root, "no-such-ref", lateTip),
-      /cannot list the commits/,
-    );
-
-    // History that never meets base (a shallow clone looks the same).
-    git("checkout", "-q", "--orphan", "unrelated");
-    await write("scripts/z.mjs", "export {};\n");
-    git("add", "-A");
-    git("commit", "-qm", "unrelated root");
-    const unrelated = git("rev-parse", "HEAD");
-    assert.throws(
-      () => branchPredatesFragmentRule(root, mainTip, unrelated),
-      /never meets/,
-    );
-
-    // A fork point whose tree cannot be read is an error, not a legacy branch.
-    const tree = git("rev-parse", `${legacyPoint}^{tree}`);
-    await rm(join(root, ".git/objects", tree.slice(0, 2), tree.slice(2)));
-    assert.throws(
-      () => branchPredatesFragmentRule(root, mainTip, legacyTip),
-      /cannot read the tree/,
-    );
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("the require command fails a code change without a fragment and passes once one is added", async () => {
+test("a code PR may omit a fragment, and supplied fragments still need valid formatting", async () => {
   const { root, git, write, gitEnvironment } = await fixtureRepository();
   try {
-    const base = git("rev-parse", "HEAD");
-    git("checkout", "-qb", "feature");
     await write("apps/api/src/a.ts", "export const a = 2;\n");
-    git("commit", "-qam", "change code");
-    // main moves on after the branch point; its own changes are not the PR's.
-    git("checkout", "-q", "main");
-    await write(
-      `${FRAGMENT_DIRECTORY}/2026-10-13-other.md`,
-      fragmentText({ date: "2026-10-13" }),
-    );
-    git("add", "-A");
-    git("commit", "-qm", "other PR (#640)");
-    const movedBase = git("rev-parse", "HEAD");
-    git("checkout", "-q", "feature");
+    git("commit", "-qam", "code change without a fragment");
+    const check = () => runNode(LIBRARY, ["verify"], root, gitEnvironment);
+    const absent = check();
+    assert.equal(absent.status, 0, absent.stderr);
+    const before = await readFile(join(root, CHANGELOG_PATH), "utf8");
+    assert.equal(runNode(ASSEMBLER, [], root, gitEnvironment).status, 0);
+    assert.equal(await readFile(join(root, CHANGELOG_PATH), "utf8"), before);
 
-    const missing = runNode(
-      LIBRARY,
-      ["require", "--base", movedBase, "--head", "HEAD"],
-      root,
-      gitEnvironment,
-    );
-    assert.equal(missing.status, 1, missing.stdout + missing.stderr);
-    assert.match(missing.stderr, /apps\/api\/src\/a\.ts/);
-    assert.match(missing.stderr, /docs\/roadmap\/changelog\.d\//);
-
+    await write(FRAGMENT, fragmentText({ title: undefined }));
+    const invalid = check();
+    assert.equal(invalid.status, 1);
+    assert.match(invalid.stderr, /CHANGELOG_FRAGMENT_/);
     await write(FRAGMENT, fragmentText());
-    git("add", "-A");
-    git("commit", "-qm", "add fragment");
-    const satisfied = runNode(
-      LIBRARY,
-      ["require", "--base", base, "--head", "HEAD"],
-      root,
-      gitEnvironment,
-    );
-    assert.equal(satisfied.status, 0, satisfied.stdout + satisfied.stderr);
-    assert.match(satisfied.stdout, /2026-10-14-one-fragment\.md/);
-
-    // A branch cut after the fragment rule reached main (its merge base has
-    // the fragment README) may not edit the changelog instead of a fragment.
-    git("checkout", "-qb", "late-pr", base);
-    await write("scripts/x.mjs", "export {};\n");
-    await write(CHANGELOG_PATH, `${CHANGELOG}\n- late PR entry\n`);
-    git("add", "-A");
-    git("commit", "-qm", "late PR edits the changelog");
-    const late = runNode(
-      LIBRARY,
-      ["require", "--base", movedBase, "--head", "HEAD"],
-      root,
-      gitEnvironment,
-    );
-    assert.equal(late.status, 1, late.stdout + late.stderr);
-    assert.match(late.stderr, /cut after the fragment rule/);
-    assert.match(late.stderr, /docs\/roadmap\/changelog\.d\//);
-    assert.doesNotMatch(satisfied.stdout, /::warning::/);
-
-    const unknownBase = runNode(
-      LIBRARY,
-      [
-        "require",
-        "--base",
-        "0000000000000000000000000000000000000001",
-        "--head",
-        "HEAD",
-      ],
-      root,
-      gitEnvironment,
-    );
-    assert.equal(unknownBase.status, 1);
-    assert.match(unknownBase.stderr, /cannot compute/i);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-test("the require command diffs from the merge base, so code main merged after the branch point is not the PR's", async () => {
-  const { root, git, write, gitEnvironment } = await fixtureRepository();
-  try {
-    git("checkout", "-qb", "docs-only");
-    await write("docs/status/current.md", "# Current\n");
-    git("add", "-A");
-    git("commit", "-qm", "docs only");
-    // main merges a code change after the branch point; the PR's base.sha is
-    // that newer main, not the merge base.
-    git("checkout", "-q", "main");
-    await write("apps/api/src/a.ts", "export const a = 3;\n");
-    git("commit", "-qam", "code PR (#650)");
-    const movedBase = git("rev-parse", "HEAD");
-    git("checkout", "-q", "docs-only");
-
-    const result = runNode(
-      LIBRARY,
-      ["require", "--base", movedBase, "--head", "HEAD"],
-      root,
-      gitEnvironment,
-    );
-    assert.equal(result.status, 0, result.stdout + result.stderr);
-    assert.match(result.stdout, /not required/);
+    assert.equal(check().status, 0);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -1025,50 +657,28 @@ test("this repository's fragments are well formed", () => {
   assert.deepEqual(verifyChangelogFragments(REPOSITORY_ROOT), []);
 });
 
-test("the governance workflow checks every pull request's diff for a fragment", async () => {
+test("the PR template has the three approved sections in order", async () => {
+  const template = await readFile(join(REPOSITORY_ROOT, ".github/pull_request_template.md"), "utf8");
+  assert.deepEqual(template.match(/^## .+$/gm), [
+    "## 改了什么",
+    "## 怎么验证的",
+    "## 风险与没做的",
+  ]);
+});
+
+test("hosted governance does not require a changelog fragment for a PR", async () => {
   const workflow = await readFile(
     join(REPOSITORY_ROOT, ".github/workflows/governance.yml"),
     "utf8",
   );
-  assert.match(
-    workflow,
-    /^\s+fetch-depth: 0$/m,
-    "the diff needs the PR's merge base",
-  );
-  assert.match(
-    workflow,
-    /^\s+if: \$\{\{ !cancelled\(\) && github\.event_name == 'pull_request' \}\}$/m,
-  );
-  assert.match(
-    workflow,
-    /^\s+BASE_SHA: \$\{\{ github\.event\.pull_request\.base\.sha \}\}$/m,
-  );
-  assert.match(
-    workflow,
-    /^\s+HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}$/m,
-  );
-  assert.match(
-    workflow,
-    /^\s+run: node scripts\/governance-changelog-fragments\.mjs require --base "\$BASE_SHA" --head "\$HEAD_SHA"$/m,
-  );
-  // The comment on the step must not promise that a changelog edit always
-  // counts.
-  assert.doesNotMatch(workflow, /\(or edits\s*(#\s*)?the changelog\)/);
-  assert.match(workflow, /# .*cut before the fragment rule/);
+  assert.doesNotMatch(workflow, /governance-changelog-fragments\.mjs require/);
+  assert.match(workflow, /run: pnpm governance:verify/);
 });
 
-test("CONTRIBUTING and the fragment README describe the transition the check enforces", async () => {
+test("contribution docs say changelog fragments are optional", async () => {
   for (const path of ["CONTRIBUTING.md", FRAGMENT_README]) {
     const text = await readFile(join(REPOSITORY_ROOT, path), "utf8");
-    const transition = text
-      .split("\n")
-      .find((line) => /^- (\*\*)?过渡(\*\*)?：/.test(line));
-    assert.ok(transition, `${path} has a transition item`);
-    assert.match(transition, /片段规则合入 main 之前切出/, path);
-    // Merging main in keeps the exception; a rebase loses it.
-    assert.match(transition, /merge/, path);
-    assert.match(transition, /rebase/, path);
-    assert.doesNotMatch(transition, /不看 PR 何时开/, path);
+    assert.match(text, /片段可选/, path);
   }
 });
 
@@ -1164,11 +774,11 @@ test("the docs-verification governance page records the fragment checks and thei
   );
   assert.match(
     section(page, "## 1. 运行方式"),
-    /governance-changelog-fragments\.mjs require/,
+    /changelog 片段可选/,
   );
   const checks = section(page, "## 2. 检查面与失败语义");
   assert.match(checks, /^\| Changelog 片段格式 \|.*CHANGELOG_FRAGMENT_\*/m);
-  assert.match(checks, /^\| 代码 PR 的 changelog 片段 \|/m);
+  assert.doesNotMatch(checks, /^\| 代码 PR 的 changelog 片段 \|/m);
   const scope = section(page, "## 3. 受控范围");
   assert.match(scope, /frontmatterFragmentDirectories/);
   const exceptions = section(page, "## 4. 当前显式例外");
@@ -1179,14 +789,4 @@ test("the docs-verification governance page records the fragment checks and thei
   for (const field of ["风险", "Owner", "关闭条件", "successor"]) {
     assert.ok(fragmentRow.includes(field), `${field} in ${fragmentRow}`);
   }
-  const transitionRow = exceptions
-    .split("\n")
-    .find((line) => line.includes("changelogEditAccepted"));
-  assert.ok(transitionRow, "transition exception row");
-  for (const field of ["风险", "Owner", "关闭条件", "successor"]) {
-    assert.ok(transitionRow.includes(field), `${field} in ${transitionRow}`);
-  }
-  // The closing condition names the check someone can run.
-  assert.match(transitionRow, /gh pr list --state open/);
-  assert.match(transitionRow, /cut before the fragment rule/);
 });

@@ -3,7 +3,7 @@
 > 生命周期：`GUIDE`
 > 生命周期依据：CI、审查与合并的现行流程；2026-12-01 随产品负责人批准的门禁简化更新
 
-> 日常开发与专项授权见 [AGENTS.md §5](../../AGENTS.md)。旧 Claude `merge-judge` workflow 已退役；合并遵循 `DEC-AIDEV-004`：开发代理独立审查通过、必需检查全绿并满足其余门后可 squash 合并，不包括 ruleset/仓库设置/权限变更、部署发布与付费调用。
+> 日常开发与专项授权见 [AGENTS.md §5](../../AGENTS.md)。旧 Claude `merge-judge` workflow 已退役；合并遵循 [`DEC-AIDEV-005`](../governance/conflict-register.md#11-aidev-gate-1-已批准决策)，按风险核对审查并读取当前 head 的必需检查。
 
 PR 和 CI 可与页面验证并行，候选未齐可使用草稿。常规界面在合并前由团队按影响范围验页面、交互、接口联动与异常状态，并在 PR 关联当前候选的证据。纯文档及无界面影响的改动按其自身范围检查。产品取舍由负责人决定，发布环境和真实业务按原门验收。 [2026-11-29 决策登记](../governance/conflict-register.md#11-aidev-gate-1-已批准决策)
 
@@ -12,11 +12,11 @@ PR 和 CI 可与页面验证并行，候选未齐可使用草稿。常规界面�
 | 层                   | 责任                                           | 硬门                                                                                                     |
 | -------------------- | ---------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
 | **L1 机械闸**        | GitHub ruleset + required checks               | 所有仓内声明的 context 真实通过；PR 正文的 `PASS` 不是 check provenance                                  |
-| **L2 独立审查**      | 非作者 reviewer 审 diff、契约、安全/合规和证据 | 独立 GitHub review；发现问题先修复并重验，不以 CI 绿替代判断                                             |
-| **L3 用户授权**      | merge 依 `DEC-AIDEV-004` 或当次明确授权；release 单独授权      | 必须是独立授权 provenance；PR 正文或机器人建议不能提供                                                   |
+| **L2 独立审查**      | 作者自查 diff，高风险由不同模型的非作者审查 | 高风险 PR 在 PR 留确认评论，作者修复问题后由主控核实                                             |
+| **L3 用户授权**      | merge 依 `DEC-AIDEV-005` 或当次明确授权；release 单独授权      | 必须是独立授权 provenance；PR 正文或机器人建议不能提供                                                   |
 | **L4 合并/发布回执** | 合并执行者与 Release Owner                     | 现行 `main` ruleset 仅允许 `SQUASH`，按实际 `SQUASH` 记录 source、result、parents/mapping（2026-11-30 前的历史回执保留原合并方式）；pilot/GA 写 Release Bundle |
 
-四层分别取证，任一层不能推导另一层。PR 正文的「给产品负责人的说明」只是作者用业务语言写的自述，不经机器解析，也不提供任何一层的证明或授权。执行合并前须独立回读实际 CI、review、未解决讨论和用户授权。见 [Source PR 说明与合并资格分离](../governance/docs-verification.md#source-pr-说明与合并资格分离)；Runtime/Release/Pilot/GA 的证明要求不变。
+四层分别取证，任一层不能推导另一层。PR 正文按三节填写。执行合并前，回读当前 head 的 CI、适用的审查及授权。见 [Source PR 说明与合并资格分离](../governance/docs-verification.md#source-pr-说明与合并资格分离)；Runtime/Release/Pilot/GA 的证明要求不变。
 
 ## 仓内 required contexts 与外部 ruleset
 
@@ -207,7 +207,7 @@ diff 失败、定时与手动触发时 fail-closed 为 `true`。`build · typech
 
 ### 门禁改动的审批
 
-门禁类改动（`.github/`、门禁与发布脚本）合并前须由不同模型的非作者独立审查，并在 PR 中留确认评论。CI 降级检测器、O-C 签名回执及普通测试重跑审批按 [2026-12-01 退役决定](../governance/conflict-register.md#114-2026-12-01-ci-门禁简化决定) 退役。本次退役 PR 的最后一份 O-C 回执由产品负责人签发。
+门禁类改动（`.github/`、门禁与发布脚本）合并前须由不同模型的非作者独立审查，并在 PR 中留确认评论。CI 降级检测器、O-C 签名回执及普通测试重跑审批按 [2026-12-01 退役决定](../governance/conflict-register.md#114-2026-12-01-ci-门禁简化决定) 退役。
 
 `docs:verify` 与 `memory:test` 当初留在 `build · typecheck · test`
 内，是因为 `governance · traceability · release` 那时尚未被 live ruleset 强制。
@@ -231,14 +231,14 @@ Release Bundle 中的 `CHECK_RUN`、`GITHUB_REVIEW`、`SIGNED_AUTHORIZATION`、m
 ## 开发代理收口步骤
 
 1. 按 [worktree 管理 runbook](worktree-management.md) 核对主线和任务 owner，在 `/global/.agy-worktrees/backend/<topic>` 创建隔离工作树。
-2. 按 [CONTRIBUTING.md](../../CONTRIBUTING.md) 跑 lint/build/test；provider/采集/富集另附真源验证。
-3. 开 PR 后等待 required-context 清单中的 CI、Security 与 Governance 门，触发独立 review，逐条处置 inline comment 并 resolve。
-4. 向用户报告改动、风险、验证和未完成项；按用户对当次 PR 的明确授权合并，或在 `DEC-AIDEV-004` 常设授权下于独立审查通过、分支已同步最新 `main`（ruleset `18617745` 已开启 strict 同步）、必需检查在当前 head 全绿且审查线程清零后以 squash 合并。
+2. 按 [贡献指南](../../CONTRIBUTING.md) 自查 diff 并填写三节 PR 正文。provider／采集／富集改动按范围补相应证据。
+3. 读取当前 head 的 8 个必需检查。规则集 strict 保证候选与最新 main 的组合接受检查。常规 PR 按 `DEC-AIDEV-005` 的常设授权执行，或遵循负责人对该 PR 的明确指示。
+4. 高风险 PR 由不同模型的非作者独立审查一轮并留确认评论。作者修复发现的问题，主控核实。满足适用条件后采用 squash 合并。
 5. xin 根仓的同步按[工作树手册 §2.2](worktree-management.md#22-根-main-受控跟随)与 `/global/AGENTS.md` §3 执行。远端合入且本地同步获授权后，先确认快进与路径覆盖风险，再用 `git pull --ff-only origin main`。仓内同步脚本的 `status` 用于只读检查，`apply` 适用于其另行授权的运行场合。另一会话的通知仅交接精确合入 SHA，本地会话仍须分别核对合入授权与同步前提。遇到分歧、HOLD 或未交付内容时保留现场并单独核查，禁止 stash、reset 或 clean。**worktree 与本地分支按「PR 合入即删」处理**（`CONTRIBUTING.md` 与工作区 `/global/CLAUDE.md`）：满足 worktree runbook §4 清理门 1–5 后即 `git worktree remove` 并删除本地分支，不需要逐次用户授权；只允许删除本任务自己的 worktree，其他会话的 worktree 由其 owner 处置。需要保留现场用于跨会话审计时，按 [worktree 管理 runbook](worktree-management.md) 登记理由，复查完成后删除。
 
 ## Changelog 片段的汇编
 
-自 2026-10-14 起，每个 PR 在 [changelog.d](../roadmap/changelog.d/README.md) 放一个片段，不直接改 `docs/roadmap/changelog.md`；片段由人工汇编进 changelog。
+[Changelog 片段](../roadmap/changelog.d/README.md)可选，提交时由文档检查校验格式。已有片段由人工汇编进 changelog。
 
 - **谁、何时**：跟随发版列车（一批已合并 PR 一起换上运行时镜像的批次）。每班车的 PR 合完后，由当班负责合并的开发代理运行一次汇编，单独开一个 PR；某天没有发车时片段留在目录里，不影响任何检查，下一班一起汇编。功能 PR 里不顺带汇编，也不加 bot 或定时任务直接提交 main。
 - **步骤**：
@@ -246,21 +246,10 @@ Release Bundle 中的 `CHECK_RUN`、`GITHUB_REVIEW`、`SIGNED_AUTHORIZATION`、m
   2. `node scripts/changelog-assemble.mjs --dry-run` 核对将写入的条目，没有 PR 号的会在 stderr 列出；
   3. 汇编前用 `git grep -n 'changelog\.d/20' -- docs ':!docs/roadmap/changelog.d' ':!docs/evidence' ':!docs/archive'` 查找现行文档中指向待汇编片段的链接。汇编后将这些链接迁到 `changelog.md` 对应条目锚点。
   4. `node scripts/changelog-assemble.mjs` 写入 changelog 并删除已写入的片段，没有 PR 号的条目按需手工补上 `(#N)`；
-  5. `pnpm docs:verify` 通过后提交，标题 `docs(changelog): assemble fragments through #<最大 PR 号>`，按纯文档 PR 审查合并。汇编 PR 不需要自己的片段。除更新 `changelog.md` 和删除已汇编片段外，只允许迁移上述链接的目标。
-  6. 顺带检查过渡放行还能不能删：下面的命令列出仍靠「旧分支直接改 `changelog.md`」通过检查的在途 PR（含草稿）。没有输出时，按 [文档校验治理页](../governance/docs-verification.md#4-当前显式例外) §4 删掉这条放行。
+  5. 以 `docs(changelog): 汇编至 #<最大 PR 号> 的变更记录` 开 PR，按纯文档 PR 合并。
 
-     ```bash
-     git fetch -q origin main
-     gh pr list --state open --json number,headRefOid --jq '.[] | "\(.number) \(.headRefOid)"' |
-       while read -r number head; do
-         git fetch -q origin "pull/$number/head" &&
-           node scripts/governance-changelog-fragments.mjs require --base origin/main --head "$head" 2>/dev/null |
-           grep -q 'cut before the fragment rule' && echo "#$number"
-       done
-     ```
-
-- **冲突**：汇编 PR 在审期间又有 PR 合入新片段时互不影响，汇编只删除它运行时目录里已有的片段。若有 PR 修改了将被删除的片段，以最新 main 为准重跑汇编。过渡期仍直接改 `changelog.md` 的旧 PR 可能与汇编 PR 冲突：后合的是汇编 PR 时，以最新 main 为准重跑汇编；后合的是旧 PR 时，用 merge 并入 main（GitHub 网页解冲突或 `git merge origin/main`），两边段落都留，放行保留。不要 rebase：rebase 后检查按新分支处理，只能把条目挪进片段。顺手把条目挪进片段也可以，以后就不再冲突。
-- **回退**：恢复「每个 PR 直接改 `changelog.md`」要改回 `AGENTS.md` §9、`CONTRIBUTING.md`、PR 模板与片段 README 的写法，并删掉 `governance.yml` 里运行 `require` 的那一步：片段规则合入后切出的分支直接改 `changelog.md` 不再被这一步接受。目录里剩下的片段运行一次汇编即可全部收进 `changelog.md`。
+- **冲突**可在最新 main 上重跑汇编。汇编只处理运行时目录中已有的片段。
+- **回退**可通过 revert 恢复汇总页和该批片段。
 
 ## 风险分级（决定验证深度，不授予自动合并）
 
@@ -278,7 +267,7 @@ Release Bundle 中的 `CHECK_RUN`、`GITHUB_REVIEW`、`SIGNED_AUTHORIZATION`、m
 ## 退役记录
 
 - `.github/workflows/claude-merge-judge.yml` 已删除；不再需要 `ANTHROPIC_API_KEY` 或 Claude GitHub App 作合并判官。
-- GitHub 原生 auto-merge 不作为默认执行层。即使全绿，也要满足 `DEC-AIDEV-004` 的全部合并门或当次用户明确授权。
+- GitHub 原生 auto-merge 不作为默认执行层。即使全绿，也要满足 `DEC-AIDEV-005` 的适用合并条件或当次用户明确授权。
 - 历史 changelog/实施记录中的「自审自合」、`feat/` 等保留当时 provenance，不覆盖现行规则。
 
 ## 发布资格演练

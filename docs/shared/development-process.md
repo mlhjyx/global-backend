@@ -54,17 +54,17 @@ ADR 的 `ACCEPTED` 只表示决定生效，不等于实现或验收；`docs/evid
 
 | 类别 | 适用 | 需要 | 不需要 |
 | --- | --- | --- | --- |
-| T0 普通文档快通道 | 不改变规范语义的说明、错别字、措辞与格式、导航修正、代码旁注释性说明 | worktree + 分支 + 独立自审 + `docs:verify` 与 gitleaks；CI 走纯文档快通道，不跑无关构建 | 计划、ADR、重型检查 |
-| T1 产品、设计和规范 | PRD、ADR、技术架构、产品行为规范、安全/权限约束的设计、正式验收标准、evidence 与 release 记录 | worktree + 分支 + 独立自审 + 对应 Owner 的规范审查 + 必需检查在当前 head 全绿 | 计划（改动本身就是规范时） |
-| T2 常规代码 | 业务代码、API、前端功能、内部重构、常规测试与脚本、依赖补丁 | T1 全部 + 与改动范围对应的 build / typecheck / test / lint（本地验证阶梯见 2B-2） | — |
-| T3 高风险修改 | 数据库迁移、多租户 RLS 与权限、身份与鉴权、费用/模型调用/外部执行、联系人数据与真实触达、CI/发布/治理机器政策（required-contexts、verifier、schema、ruleset 要求）、大批量文件删除 | T2 全部 + 计划或 ADR（适用时）+ 专项审查、负向测试、回退方案与证据 | — |
+| T0 普通文档快通道 | 不改变规范语义的说明、错别字、措辞与格式、导航修正、代码旁注释性说明 | worktree、分支、作者自查 diff、密钥扫描。CI 走纯文档快通道 | 计划、ADR、重型检查 |
+| T1 产品、设计和规范 | PRD、ADR、技术架构、产品行为规范、安全/权限约束的设计、正式验收标准、evidence 与 release 记录 | worktree、分支、作者自查 diff、当前 head 的必需检查。产品或安全决策按适用授权 | 计划（改动本身就是规范时） |
+| T2 常规代码 | 业务代码、API、前端功能、内部重构、常规测试与脚本、依赖补丁 | 作者自查 diff 和当前 head 的必需检查，按影响范围选验证 | — |
+| T3 高风险修改 | 登录与权限、资金与计费、删除或迁移数据、数据库迁移、CI／门禁／发布或安全 | T2 验证、高风险独立审查、适用的计划与回退证据 | — |
 | 紧急热修（通道，不是类别） | 线上或运行故障 | 先修复、标注 hotfix、事后 24 小时内补记录与证据 | 事前计划 |
 
-**T3 独立审查**：T3 类 PR 在自审之外至少做一次独立审查（另一个 AI 会话或人工），审查记录贴 PR；DEC-AIDEV-004 的常设合并授权不豁免这一步。
+**T3 独立审查**。按 [DEC-AIDEV-005](../governance/conflict-register.md#11-aidev-gate-1-已批准决策)，由一个不同模型的非作者独立审查一轮，在 PR 留确认评论。作者修复发现的问题，主控核实。
 
 **T0 不由目录决定**：`docs/governance/`（机器政策与 registry/schema）、`docs/adr/`、`docs/evidence/`、`docs/releases/`、`docs/security/` 以及任何被 CI、脚本或机器合同引用的文件属于 T1 或 T3；`.github/`、`scripts/` 永不属 T0。CI 的 `run_code` 快通道只决定跳过哪些构建步骤，不改变变更类别与审查要求。
 
-工作区运维文件按工作区授权修改并留痕。本地临时文件和个人记忆留在仓外。推送与合并前按工作区规则完成检查，禁止用 `--no-verify` 绕开门禁。
+工作区运维文件按工作区授权修改并留痕。本地临时文件和个人记忆留在仓外。推送前钩子扫描密钥。合并前按当前 head 的适用条件核对 CI 和审查。
 
 ### 2B-1 粒度与批次（PR 的计数单位）
 
@@ -89,14 +89,7 @@ ADR 的 `ACCEPTED` 只表示决定生效，不等于实现或验收；`docs/evid
 
 ### 2B-2 本地验证阶梯（推送前）
 
-目标：能在本地判定的问题留在本地；CI 只做干净复现与无法本地化的重型门（视觉回归、OCI 镜像、Go race、供应链扫描）。
-
-| 改动范围 | 推送前自动（pre-push） | 建议额外手动 | 交给 CI/发布 |
-| --- | --- | --- | --- |
-| 纯文档（`docs/`、根 Markdown、代理元数据） | `verify-docs`（无依赖） | — | — |
-| 一般代码 | `gctl check --fast` + affected 单测（`vitest related`，≤30 个改动源文件） | `gctl check`（全量含零容器单测） | 视觉回归、OCI、Go race |
-| DB / schema / 迁移 | 上述 + `node scripts/run-db-tests.mjs --group service`（一次性库） | 相关 RLS disposable 组 | 真库全量 |
-| 功能 / 接口联调 | 源码热重载：`gctl up core` + `pnpm api:dev` | Playwright 主链路（如可用） | managed runtime 镜像切换 |
+推送前钩子保留密钥扫描。常规 PR 的本地文档、治理及代码检查可按影响范围选跑，合并以当前 head 的必需检查为准。CI 仍执行工作流定义的验证，包括适用的视觉回归、OCI 镜像与 Go race。
 
 新工作树按 [worktree 手册](../backend/worktree-management.md#2-创建新-worktree) 准备环境。验证使用本工作树的工具链，确有缺失才在授权范围内安装依赖。按影响范围选用以下本地命令。
 
@@ -106,11 +99,10 @@ ADR 的 `ACCEPTED` 只表示决定生效，不等于实现或验收；`docs/evid
 | Prisma schema 变更后 | `pnpm --filter @global/db generate` |
 | API 构建与类型检查 | `pnpm --filter @global/api build` |
 | API 单测 | `pnpm --filter @global/api test` |
-| 文档和治理 | `pnpm docs:verify`、`pnpm governance:verify` 按 [AGENTS.md](../../AGENTS.md) §7、§9 执行 |
+| 文档和治理 | 本地按需运行 `pnpm docs:verify`、`pnpm governance:verify` |
 
 Provider、采集或富集改动附真源验证。从任务工作树的 `apps/api` 目录用 `node --import tsx scripts/<对应的验证文件>.mts` 运行适用的 `verify-*.mts`。真实数据、网络请求和付费执行先核对 [AGENTS.md](../../AGENTS.md) §5、§8 的授权，缺授权时明确记录未运行和受影响的验收。CI 单测离线且不需要容器，登记的真库用例单独使用一次性 PostgreSQL。
 
-- `GLOBAL_PREPUSH_FULL=1` 将本地门升为全量（含零容器单测）。`GLOBAL_SKIP_PREPUSH=1` 跳过自动慢检查时，仍须遵守 `/global/AGENTS.md` §2 的本地快门。密钥扫描依旧执行。
 - 本地镜像构建不替代 CI 制品门：运行镜像必须来自发布工作流（build-once + 构建证明），本地构建没有 provenance。
 
 ## 3. Definition of Done
@@ -123,7 +115,7 @@ Provider、采集或富集改动附真源验证。从任务工作树的 `apps/ap
 
 ## 3A. 自审清单（合并前逐条）
 
-1. 改动聚焦，无无关重排；2. 调用方与类型同步；3. 错误、权限与数据归属完整；4. RLS / 租户用例；5. 预算、幂等与重试语义；6. 迁移可回退且窗口有备份；7. 文档与合同同步；8. changelog 片段；9. 秘密与个人数据无泄漏；10. PR 如实披露未验证项。
+1. 改动聚焦，无无关重排；2. 调用方与类型同步；3. 错误、权限与数据归属完整；4. RLS / 租户用例；5. 预算、幂等与重试语义；6. 迁移可回退且窗口有备份；7. 文档与合同同步；8. 已提交的 changelog 片段格式正确；9. 秘密与个人数据无泄漏；10. PR 如实披露未验证项。
 
 ## 4. 发布与回退
 

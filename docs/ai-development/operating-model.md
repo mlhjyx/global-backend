@@ -82,11 +82,11 @@ flowchart LR
 
 专项工作按 §11.3 分派给执行 Agent。每个工作包用 §12.3 的任务卡明确输入、写入边界、交付与验收。子 Agent 在授权范围内自主调查、实施、验证和修正，发现需求矛盾、上下游影响或更合适的方案时，向主控说明依据和建议（§13.1）。
 
-共享文件和跨模块接口的 writer 按 §12.3 指定。合并资格查 [贡献指南](../../CONTRIBUTING.md#pull-request) 和[决策登记](../governance/conflict-register.md#11-aidev-gate-1-已批准决策)。其中 `DEC-AIDEV-003` 由 Codex 合并的授权是 2026-07-25 四条 PR 的历史记录，常规 PR 适用 `DEC-AIDEV-004`。本指南的任务等级只决定派工和审查强度。
+共享文件和跨模块接口的 writer 按 §12.3 指定。合并资格查 [贡献指南](../../CONTRIBUTING.md#pull-request) 和[决策登记](../governance/conflict-register.md#11-aidev-gate-1-已批准决策)。其中 `DEC-AIDEV-003` 由 Codex 合并的授权是 2026-07-25 四条 PR 的历史记录，常规 PR 适用 `DEC-AIDEV-005`。本指南的任务等级只决定派工和审查强度。
 
 ### 3.4 合并就绪审查代理与产品负责人说明
 
-每个合并候选按 [PR 模板](../../.github/pull_request_template.md) 填写「给产品负责人的说明」。中高风险、跨模块、发布相关或产品负责人指定的 PR，再由一个不修改文件、不回复审查、不执行合并的独立审查代理复核，只给出 `RECOMMEND_MERGE / RECOMMEND_HOLD / NEED_USER_DECISION`。批准由有权的 Owner 作出。
+每个合并候选按 [PR 模板](../../.github/pull_request_template.md) 填写「改了什么」「怎么验证的」「风险与没做的」。常规 PR 由作者自查 diff。高风险 PR 涉及登录与权限、资金与计费、删除或迁移数据、数据库迁移、CI／门禁／发布或安全，由一个不同模型的非作者独立审查一轮，在 PR 留确认评论。发现问题由作者修复、主控核实。
 
 如果说明仍包含产品负责人无法理解的术语，不能要求其盲批。开发代理必须先用业务影响和具体例子解释；解释后仍无法判断的事项保持待决或升级到相应真实 Owner。
 
@@ -94,7 +94,7 @@ flowchart LR
 
 > 2026-09-21 起取代原「非技术合并决策卡」（14 个单行字段、绑定 head SHA、由 `pull_request_target` 工作流解析并作为 `nontechnical decision card freshness` 必需检查）。原因：按其自身规则，卡片内容只是未验证声明、授权字段恒为 `NOT_AUTHORIZED`，机器检查既不能验证真实性也不承载授权；却让每次推送都使卡片失效，两天内产生 123 次运行、40 次失败与 42 次取消。原合同见 git 历史与[真实验证记录](decision-card-live-validation.md)。
 
-PR 说明、CI 全绿或审查代理建议均不单独构成合并授权，合并授权只来自产品负责人对该 PR 的明确指示或符合适用条件的 [`DEC-AIDEV-004`](../governance/conflict-register.md#11-aidev-gate-1-已批准决策) 常设授权，合并前须对当前 PR head 分别核对技术门、独立审查与用户授权。
+PR 说明、CI 全绿或审查代理建议均不单独构成合并授权，合并授权只来自产品负责人对该 PR 的明确指示或符合适用条件的 [`DEC-AIDEV-005`](../governance/conflict-register.md#11-aidev-gate-1-已批准决策) 常设授权，合并前须对当前 PR head 核对必需检查、适用的审查与用户授权。
 
 ## 4. 已有授权内由团队解决的问题
 
