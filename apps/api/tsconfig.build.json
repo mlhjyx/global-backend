@@ -3,8 +3,6 @@
   "exclude": [
     "node_modules",
     "dist",
-    "src/site-builder/eval",
-    "src/skills/eval",
-    "src/site-builder/site-builder-model-settlement.ts"
+    "src/skills/eval"
   ]
 }

@@ -62,7 +62,6 @@ export function isWorkspaceToolBudgetBypass(
   explicitMode?: LegacyExecutionBudgetMode,
 ): boolean {
   return (
-    !ctx.paidCost &&
     !ctx.platformEgress &&
     ctx.workspaceId !== "platform" &&
     (explicitMode ?? resolveLegacyExecutionBudgetMode()) === "bypass"

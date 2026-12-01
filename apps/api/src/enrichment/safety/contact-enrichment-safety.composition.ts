@@ -898,7 +898,6 @@ export async function createManagedContactEnrichmentSafety(input: {
 export async function createWorkerContactEnrichmentSafety(input: {
   prisma: ContactEnrichmentPreparationDeps['prisma'] & import('../../prisma/prisma.service').PrismaService;
   budgetStore: BudgetStore;
-  costLedger: unknown;
   sourcePolicyReader: ReturnType<typeof import('../../tools/tool-broker.factory').sourcePolicyReaderFrom>;
 }): Promise<ManagedContactEnrichmentSafety> {
   return createManagedContactEnrichmentSafety({
@@ -907,7 +906,7 @@ export async function createWorkerContactEnrichmentSafety(input: {
     budgetStore: input.budgetStore,
     authority: { verifyWorkspaceGrant: async () => { throw new Error('WORKER_HTTP_GRANT_UNAVAILABLE'); } },
     grantConsumer: { consumeVerifiedWorkspaceGrantInTransaction: async () => { throw new Error('WORKER_HTTP_GRANT_UNAVAILABLE'); } },
-    buildBroker: (ports) => buildToolBroker({ sourcePolicyReader: input.sourcePolicyReader, paidLedger: input.costLedger as never, budgetStore: input.budgetStore, prisma: input.prisma, ...(ports ? { contactEnrichment: ports } : {}) }),
+    buildBroker: (ports) => buildToolBroker({ sourcePolicyReader: input.sourcePolicyReader, budgetStore: input.budgetStore, prisma: input.prisma, ...(ports ? { contactEnrichment: ports } : {}) }),
   });
 }
 async function releaseUnstartedAdmittedSteps(

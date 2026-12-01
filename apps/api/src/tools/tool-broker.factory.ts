@@ -13,7 +13,6 @@ import {
 } from "../adapters/url-content-cache";
 import { registerSourceTools } from "./source-tools";
 import { ToolBroker, ToolTrace } from "./tool-broker";
-import type { SiteBuildCostLedger } from "../site-builder/site-build-cost-ledger";
 import type { PrismaService } from "../prisma/prisma.service";
 import {
   type BudgetStore,
@@ -131,7 +130,6 @@ export function buildToolBroker(deps?: {
   /** 缺省从 PrismaService 派生（source_compliance_matrix 平台表，app_user 只读）。 */
   sourceComplianceReader?: SourceComplianceReader;
   traceRecorder?: (t: ToolTrace) => void;
-  paidLedger?: SiteBuildCostLedger;
   /** Test/composition override; managed composition derives it from PrismaService + storage env. */
   artifactExecution?: ArtifactExecutionPort;
   discoveryV3ArtifactExecution?: DiscoveryV3ArtifactExecutionPort;
@@ -194,7 +192,6 @@ export function buildToolBroker(deps?: {
     sourcePolicyReader: deps?.sourcePolicyReader,
     sourceComplianceReader,
     traceRecorder,
-    paidLedger: deps?.paidLedger,
     artifactExecution,
     discoveryV3ArtifactExecution: deps?.discoveryV3ArtifactExecution ??
       (deps?.prisma ? createDiscoveryV3ArtifactExecutionFromEnv(deps.prisma) : undefined),

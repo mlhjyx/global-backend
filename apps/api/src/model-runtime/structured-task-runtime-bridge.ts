@@ -130,7 +130,7 @@ function estimatedTokens(content: unknown): number {
 }
 
 function allowsCrossChannelFallback(context: AiContext, nativeDiscovery: boolean): boolean {
-  return !nativeDiscovery && context.paidCost === undefined && context.platformEgress === undefined;
+  return !nativeDiscovery && context.platformEgress === undefined;
 }
 
 /** 缓存命中结果复用前重跑同一条输出门（schema + 任务级校验）；不合法按 miss 处理。 */
@@ -238,7 +238,6 @@ export async function executeStructuredTaskWithRuntime<Output>(
   const { registeredTask, boundedInput, contractVersion, protocol, requestedAlias,
     effort, requestMaterial, refs, envelope } = prepareStructuredTaskRuntimeInput(input, context, options);
   const taskInput = requestMaterial;
-  const settlementRequired = context.paidCost !== undefined;
   const prompt = { system: input.system ?? "", user: input.prompt };
   const promptDigest = canonicalDigest(prompt);
   const promptVersion = `${contractVersion}/prompt-v1`;
@@ -271,7 +270,6 @@ export async function executeStructuredTaskWithRuntime<Output>(
       const canSettleCached =
         settleCached !== undefined &&
         context.durableResultSchema !== undefined &&
-        context.paidCost === undefined &&
         context.platformEgress === undefined;
       if (canSettleCached) {
         const settled = await settleCached(input, context, {
@@ -306,7 +304,6 @@ export async function executeStructuredTaskWithRuntime<Output>(
       const receiptRequired =
         context.durableResultSchema !== undefined ||
         context.onDurableReceipt !== undefined ||
-        context.paidCost !== undefined ||
         context.platformEgress !== undefined;
       if (!receiptRequired) {
         console.log(`[llm-cache] task=${input.task} hit=true`);
@@ -353,7 +350,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
       protocols: [protocol],
       structuredOutput: true,
       reasoning: effort,
-      settlementRequired,
+      settlementRequired: false,
     },
     reasoningPolicy: {
       allowed: [effort],
@@ -401,14 +398,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
             inputTokens: gatewayResult.usage?.inputTokens ?? 0,
             outputTokens: gatewayResult.usage?.outputTokens ?? 0,
           },
-          settlement:
-            settlementRequired &&
-            (!gatewayResult.usage?.gatewaySettlements?.length ||
-              gatewayResult.usage.gatewaySettlements.some(
-                (item) => item.status === "unknown",
-              ))
-              ? "unknown"
-              : "known",
+          settlement: "known",
         };
       },
     },

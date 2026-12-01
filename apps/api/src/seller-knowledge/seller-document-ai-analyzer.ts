@@ -344,7 +344,7 @@ export async function analyzeSellerDocumentVisionPages(
       const bytes = new Uint8Array(png.byteLength);
       bytes.set(png);
       images.push({
-        materialClass: 'workspace_site_screenshot',
+        materialClass: 'workspace_seller_document_page',
         workspaceId: args.workspaceId,
         artifactId: `seller-doc-${args.documentId.slice(0, 8)}-p${page.pageNo}`,
         sha256: createHash('sha256').update(bytes).digest('hex'),

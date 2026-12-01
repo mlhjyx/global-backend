@@ -39,10 +39,7 @@
 /apps/api/src/model-gateway/ @mlhjyx
 /apps/api/src/execution-budget/ @mlhjyx
 /apps/api/src/platform-authority/ @mlhjyx
-/apps/api/src/site-builder/site-build-cost-ledger.ts @mlhjyx
-/apps/api/src/site-builder/site-builder-model-settlement.ts @mlhjyx
 /apps/api/src/temporal/ @mlhjyx
-/apps/site-renderer/src/ @mlhjyx
 /apps/api/src/discovery/provider-source-classes.json @mlhjyx
 /apps/api/src/runtime/ @mlhjyx
 /apps/api/scripts/generate-build-attestation.mts @mlhjyx

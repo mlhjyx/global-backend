@@ -44,7 +44,7 @@ export async function executeDiscoveryV3ModelCall<T>(options: {
   call: (provider: ModelProvider, context: AiContext, signal?: AbortSignal) => Promise<ModelResult<T>>;
 }): Promise<ModelResult<T>> {
   const { context, registeredTask, dailyCostBreaker } = options;
-  if (context.paidCost || context.platformEgress) throw new Error('DISCOVERY_V3_MODEL_SCOPE_CONFLICT');
+  if (context.platformEgress) throw new Error('DISCOVERY_V3_MODEL_SCOPE_CONFLICT');
   const timeoutMs = resolveModelTaskTimeoutMs(registeredTask?.timeoutMs, true)!;
   const signal = withTaskTimeoutSignal(options.signal, timeoutMs);
   const provider = discoveryV3ModelProvider({

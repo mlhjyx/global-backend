@@ -1,8 +1,6 @@
 import type { PlatformEgressOperation } from '../platform-authority/platform-egress-operation';
-import type { ModelExecutionTrace } from '@global/contracts';
 import type { TypedProjectionSchema } from '../durable-results/durable-result-strategy';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
-import type { PaidCostContext } from './paid-cost-context';
 import type { GatewaySettlementObservation } from './paid-model-settlement';
 
 /** Context threaded into every model call — for routing, tenancy, cost, trace. */
@@ -25,19 +23,15 @@ export interface AiContext {
       executePhysicalWire: () => Promise<T>,
     ) => Promise<T>;
   };
-  /** Optional Site Builder policy evidence; copied to every gateway trace row. */
-  modelPolicy?: ModelExecutionTrace;
   /**
    * Substitute model identities the provider may accept for this one call
    * (owner decision D14). Only RouterModelGateway sets it, from the
    * deployment's MODEL_IDENTITY_SUBSTITUTES and the task's
-   * `acceptsModelSubstitute`; it refuses a call whose caller supplied one and
-   * never sets it on paid calls. A provider that accepts one must report the
+   * `acceptsModelSubstitute`; it refuses a call whose caller supplied one.
+   * A provider that accepts one must report the
    * substitute as the result model.
    */
   modelIdentitySubstitutes?: readonly string[];
-  /** R4-B durable paid-operation namespace. Presence requires a persistent ledger. */
-  paidCost?: PaidCostContext;
   /** Registered typed durable-result schema for model replay. */
   durableResultSchema?: TypedProjectionSchema;
   /** Collects only the closed ledger receipt for the actual domain transaction. */
@@ -52,11 +46,7 @@ export interface ModelUsage {
   outputTokens?: number;
   cachedInputTokens?: number;
   costUsd?: number;
-  /**
-   * One new-api request-bound observation per physical wire call. Runtime
-   * Site Builder accounting accepts the aggregate only when every observation
-   * is settled against the preflighted alias, protocol, channel, and quota.
-   */
+  /** Retained for validating and replaying stored model results. */
   gatewaySettlements?: readonly GatewaySettlementObservation[];
 }
 
@@ -119,18 +109,10 @@ export interface GenerateStructuredInput {
   signal?: AbortSignal;
 }
 
-export const VISION_REVIEW_MATERIAL_CLASSES = [
-  'workspace_site_screenshot',
-  'model_eval_fixture'] as const;
-
-export type VisionReviewMaterialClass =
-  (typeof VISION_REVIEW_MATERIAL_CLASSES)[number];
-
 export interface VisionReviewImage {
   /** Bounded provenance only; callers pass bytes, never a URL or filesystem path. */
-  materialClass: VisionReviewMaterialClass;
-  /** Required for runtime screenshots; forbidden for immutable eval fixtures. */
-  workspaceId?: string;
+  materialClass: 'workspace_seller_document_page';
+  workspaceId: string;
   artifactId: string;
   sha256: string;
   mimeType: 'image/png';
@@ -143,7 +125,7 @@ export interface VisionReviewImage {
 }
 
 /**
- * Explicit evaluation/runtime seam for screenshot review. It is deliberately
+ * Input for bounded seller document page analysis. It is deliberately
  * separate from generateStructured so text-only callers cannot smuggle remote
  * image URLs into generic prompts.
  */

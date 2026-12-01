@@ -19,7 +19,7 @@ import type { Readable } from 'node:stream';
 
 /**
  * 卖家资料库的独立对象存储客户端（模块 02，Phase 2）。
- * 与 site-builder 资产分开 bucket（`SELLER_DOCUMENTS_S3_BUCKET`，默认 `global-seller-documents`），
+ * 使用独立 bucket（`SELLER_DOCUMENTS_S3_BUCKET`，默认 `global-seller-documents`），
  * 沿用同一 S3 兼容客户端凭据；bucket 永不公开，外发一律短时 presigned URL。
  * staging 对象带生命周期 tag，bootstrap 里按 tag 1 天过期；canonical 不过期。
  */
@@ -142,7 +142,7 @@ export class SellerDocumentsStorage {
     }
   }
 
-  /** 流式 sha256 + 魔数头（大文件不整段进内存，与 site-builder hashObject 同口径）。 */
+  /** 流式 sha256 + 魔数头（大文件不整段进内存）。 */
   async hashObject(key: string): Promise<{ sha256: string; head: Buffer; size: number }> {
     const res = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }));
     const stream = res.Body as Readable | undefined;

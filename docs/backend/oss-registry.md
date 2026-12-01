@@ -29,8 +29,6 @@
 | Card | 候选 | 能力域 | 主决定 / 当前状态 | License / 商业边界摘要 | 我方边界 | Accountable Owner |
 |---|---|---|---|---|---|---|
 | `ADP-FE-001` | PostgreSQL + pgvector | 数据 / 检索 | `INTEGRATE / DEV_AS_BUILT_HARDEN` | PostgreSQL License；镜像/备份/数据另管 | Prisma/repository + `RetrievalGateway`；我方 schema 是 SoR | `OWN-DATA-BE` |
-| `ADP-FE-002` | Astro | 独立站渲染 | `INTEGRATE / AS_BUILT_CODE_HARDEN` | MIT；内容/字体/素材另管 | `RendererPort`；SiteSpec/Release 归我方 | `OWN-SITE-BE` |
-| `ADP-FE-003` | Puck | Site 编辑 | `ADAPT / SPIKE_BLOCKED` | 核心 MIT；插件/资产另审 | `EditorAdapter` 只读写版本化 SiteSpec draft/diff | `OWN-SAAS-FE` |
 | `ADP-FE-004` | Readdy | 设计研究 | `AVOID / RUNTIME_CODE_ASSET_REUSE`；`LEARN / CLEAN_ROOM_MULTI_SOURCE` | 商业 ToS，不是 OSS | 无 Adapter/运行时；只留抽象 `DesignObservation` | `OWN-DESIGN` |
 | `ADP-FE-005` | Fontsource | 字体供应 | `INTEGRATE / AS_BUILT_CODE_HARDEN` | 工具/文件仓 MIT；每个字体 family 另核 | semantic font token 指向本地资产 | `OWN-DESIGN` |
 | `ADP-FE-006` | shadcn/ui | SaaS UI 基底 | `DEFER / PRIMARY_SPIKE_CANDIDATE_IF_REACT` | MIT；底层依赖/图标另审 | 只实现 `COMP-FE-*` 与 semantic tokens | `OWN-SAAS-FE` |

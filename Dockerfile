@@ -24,7 +24,6 @@ RUN echo '766392c21c0baf5fa722cb309dc576b89d9fb3323dd32aa45a939dd575db6d1c  /etc
     apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 update && \
     apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y --no-install-recommends \
       ca-certificates \
-      chromium=151.0.7922.173-1~deb12u1 \
       util-linux=2.38.1-5+deb12u3 \
       openssl && \
     rm -rf /var/lib/apt/lists/*
@@ -44,26 +43,16 @@ RUN pnpm --filter @global/db generate
 RUN pnpm --filter @global/contracts build
 RUN pnpm --filter @global/api build
 RUN node scripts/verify-runtime-artifact.mjs apps/api/dist
-RUN node scripts/prepare-site-renderer-runtime.mjs apps/site-renderer /tmp/site-renderer-runtime && \
-    node scripts/verify-runtime-artifact.mjs /tmp/site-renderer-runtime
 
-# Materialize two self-contained production dependency closures. The final image never
-# receives the workspace root store, so test/dev workspaces cannot hitchhike into OCI.
+# Materialize the isolated API production dependency closure.
 RUN --mount=type=cache,id=global-pnpm-store,target=/pnpm/store \
     pnpm config set store-dir /pnpm/store && \
     pnpm --filter @global/api deploy --prod --frozen-lockfile /tmp/api-runtime-deploy && \
-    pnpm --filter @global/site-renderer deploy --prod --frozen-lockfile /tmp/renderer-runtime-deploy && \
-    rm -f \
-      /tmp/api-runtime-deploy/node_modules/.pnpm/node_modules/@global/api \
-      /tmp/renderer-runtime-deploy/node_modules/.pnpm/node_modules/@global/site-renderer && \
-    for deployment in /tmp/api-runtime-deploy /tmp/renderer-runtime-deploy; do \
-      set -- $(find "$deployment/node_modules/.pnpm" -type d -path '*/node_modules/@global/contracts' -print); \
-      test "$#" -eq 1; \
-      rm -f "$1/README.md"; \
-    done && \
-    node scripts/prune-runtime-dependency-tests.mjs \
-      /tmp/api-runtime-deploy/node_modules \
-      /tmp/renderer-runtime-deploy/node_modules
+    rm -f /tmp/api-runtime-deploy/node_modules/.pnpm/node_modules/@global/api && \
+    set -- $(find /tmp/api-runtime-deploy/node_modules/.pnpm -type d -path '*/node_modules/@global/contracts' -print) && \
+    test "$#" -eq 1 && \
+    rm -f "$1/README.md" && \
+    node scripts/prune-runtime-dependency-tests.mjs /tmp/api-runtime-deploy/node_modules
 
 # `pnpm deploy` runs @prisma/client's default postinstall without this repository's
 # schema. Copy the already generated client into the deployed API closure, requiring
@@ -89,7 +78,7 @@ RUN test -n "$BUILD_SHA" && test -n "$BUILT_AT" && \
       "$BUILD_SHA" "$DEVELOPMENT_CANDIDATE_BUILD" && \
     dpkg-query -W -f='${binary:Package}\t${Version}\t${Architecture}\n' \
       > /tmp/runtime-os-packages.tsv && \
-    pnpm --filter @global/api --filter @global/site-renderer list --prod --depth Infinity --json \
+    pnpm --filter @global/api list --prod --depth Infinity --json \
       > /tmp/runtime-production-dependencies.json && \
     node scripts/generate-runtime-sbom.mjs \
       /tmp/runtime-production-dependencies.json "$BUILD_SHA" "$BUILT_AT" \
@@ -101,12 +90,10 @@ RUN test -n "$BUILD_SHA" && test -n "$BUILT_AT" && \
       --built-at "$BUILT_AT" \
       --api apps/api/dist \
       --contracts packages/contracts/dist \
-      --renderer /tmp/site-renderer-runtime \
       --sbom apps/api/dist/runtime-sbom.cdx.json \
       --source api-source=apps/api/src \
       --source contracts-source=packages/contracts/src \
       --source database-contract=packages/db/prisma \
-      --source renderer-source=/tmp/site-renderer-runtime \
       --output apps/api/dist/artifact-manifest.json && \
     node scripts/verify-runtime-artifact.mjs apps/api/dist && \
     BUILD_SHA="$BUILD_SHA" BUILT_AT="$BUILT_AT" \
@@ -120,27 +107,23 @@ LABEL org.opencontainers.image.revision=$BUILD_SHA \
       org.opencontainers.image.created=$BUILT_AT
 ENV NODE_ENV=production
 ENV APP_ENVIRONMENT=production
-ENV CHROME_PATH=/usr/bin/chromium
 WORKDIR /app
 
 RUN groupadd --gid 10001 global && \
     useradd --uid 10001 --gid global --system --create-home --home-dir /home/global global
 
 COPY --from=build --chown=global:global /tmp/api-runtime-deploy/node_modules ./apps/api/node_modules
-COPY --from=build --chown=global:global /tmp/renderer-runtime-deploy/node_modules ./apps/site-renderer/node_modules
 COPY --from=build --chown=global:global /workspace/packages/contracts/package.json ./packages/contracts/package.json
 COPY --from=build --chown=global:global /workspace/packages/contracts/dist ./packages/contracts/dist
 COPY --from=build --chown=global:global /workspace/apps/api/package.json ./apps/api/package.json
 COPY --from=build --chown=global:global /workspace/apps/api/dist ./apps/api/dist
-COPY --from=build --chown=global:global /tmp/site-renderer-runtime ./apps/site-renderer
 COPY --from=build --chown=global:global /workspace/package.json ./package.json
 COPY --chown=global:global runtime-entrypoint.mjs ./runtime-entrypoint.mjs
 COPY --chown=global:global scripts/verify-runtime-image.mjs ./runtime-image-verifier.mjs
 
 RUN node /app/runtime-image-verifier.mjs /app && \
     openssl version && \
-    prlimit --version && \
-    chromium --version
+    prlimit --version
 
 USER global
 EXPOSE 3000

@@ -255,7 +255,7 @@ function queryPlanExecutionQuoteBody(
   }
 }
 
-/** site-builder intake 的请求形状（从 parseRequest 提取：G9 圈复杂度预算）。 */
+/** Legacy company-understanding input retained in the SaaS workspace quote contract. */
 function siteBuilderIntakeRequest(
   input: Record<string, unknown>,
 ): WorkspaceExecutionBudgetRequest {

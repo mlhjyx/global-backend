@@ -102,6 +102,23 @@ export class HealthController {
   ready(@Res({ passthrough: true }) response: Response) {
     const report = this.readinessService.current();
     if (report.status !== "ready") response.status(503);
-    return report;
+    // These legacy fields are part of the pinned SaaS response. Keeping the
+    // previously disabled value on the wire leaves admission entirely driven
+    // by the dependencies reported by RuntimeReadinessService.
+    const retired = { status: "ok" } as const;
+    return {
+      ...report,
+      capabilities: {
+        ...report.capabilities,
+        site_builder_model_settlement_readback: retired,
+      },
+      components: {
+        ...report.components,
+        storage: retired,
+        renderer: retired,
+        browser: retired,
+        budget_grant_verification: retired,
+      },
+    };
   }
 }

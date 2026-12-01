@@ -28,6 +28,13 @@ const SYSTEMD_UNITS = [
   "temporal-dev.service",
 ] as const;
 
+// Historical evidence remains valid after the build-run probe is removed.
+function buildWorkflowNode(kind: string | undefined): string | undefined {
+  if (kind === "refurbish") return "workflow:temporal:refurbishWorkflow";
+  if (kind === "demo_v0") return "workflow:temporal:demoV0Workflow";
+  return undefined;
+}
+
 const TEMPORAL_SCHEDULE_WORKFLOW_TYPES: Readonly<Record<string, string>> = {
   "acq-sweep": "acquisitionSweepWorkflow",
   "backlog-sweep": "backlogSweepWorkflow",
@@ -37,8 +44,6 @@ const TEMPORAL_SCHEDULE_WORKFLOW_TYPES: Readonly<Record<string, string>> = {
   "sanctions-refresh": "sanctionsRefreshWorkflow",
   "contact-reverify-sweep": "contactReverifySweepWorkflow",
   "contact-weekly-report": "contactWeeklyReportWorkflow",
-  "site-builder-kb-recovery": "kbRecoverySweepWorkflow",
-  "site-builder-release-maintenance": "siteReleaseMaintenanceSweepWorkflow",
 };
 
 const TEMPORAL_SCHEDULE_IDS = new Set(
@@ -46,7 +51,6 @@ const TEMPORAL_SCHEDULE_IDS = new Set(
 );
 
 const OUTBOX_EVENT_TYPES = new Set([
-  "AssetObjectCleanupRequested",
   "ClaimApproved",
   "ClaimExpired",
   "ClaimRevoked",
@@ -368,15 +372,6 @@ interface OutboxRow {
   correlationIdPresent?: unknown;
   occurredAt?: unknown;
   deliveryState?: unknown;
-}
-
-interface BuildRunRow {
-  buildRunId?: unknown;
-  status?: unknown;
-  kind?: unknown;
-  workflowId?: unknown;
-  workflowRunId?: unknown;
-  createdAt?: unknown;
 }
 
 function text(value: unknown): string | undefined {
@@ -1723,72 +1718,6 @@ async function probeOutbox(
   }
 }
 
-function buildWorkflowNode(kind: string | undefined): string | undefined {
-  if (kind === "refurbish") return "workflow:temporal:refurbishWorkflow";
-  if (kind === "demo_v0") return "workflow:temporal:demoV0Workflow";
-  return undefined;
-}
-
-async function probeBuildRun(
-  adapter: RuntimeProbeAdapter,
-  environment: RuntimeEvidenceV1["environment"],
-  observedAt: string,
-): Promise<RuntimeEvidenceV1> {
-  const query = await psqlJson<BuildRunRow>(
-    adapter,
-    `SELECT json_build_object('buildRunId', id, 'status', status, 'kind', kind, 'workflowId', temporal_workflow_id, 'workflowRunId', temporal_run_id, 'createdAt', created_at)::text FROM site_build_run ORDER BY created_at DESC LIMIT 1`,
-  );
-  const buildRunId = text(query.value?.buildRunId);
-  const status = text(query.value?.status) ?? "UNKNOWN";
-  const kind = text(query.value?.kind);
-  const workflowNode = buildWorkflowNode(kind);
-  try {
-    return createRuntimeRecord({
-      kind: "BUILD_RUN",
-      environment,
-      subject: buildRunId ?? "latest-build-run",
-      observedAt,
-      sourceObservedAt: text(query.value?.createdAt),
-      graphNodeIds: [
-        "data-model:prisma:SiteBuildRun",
-        ...(workflowNode ? [workflowNode] : []),
-      ],
-      workflowId: text(query.value?.workflowId),
-      workflowRunId: text(query.value?.workflowRunId),
-      buildRunId,
-      outcome:
-        status === "succeeded"
-          ? "SUCCESS"
-          : ["failed", "cancelled"].includes(status)
-            ? "FAILURE"
-            : "UNKNOWN",
-      durationMs: query.durationMs,
-      metadata: {
-        executionStatus: status,
-        buildKind: kind ?? null,
-        workflowIdentityPersisted: Boolean(text(query.value?.workflowId)),
-        runtimeRevisionProven: false,
-      },
-    });
-  } catch {
-    return createRuntimeRecord({
-      kind: "BUILD_RUN",
-      environment,
-      subject: "latest-build-run",
-      observedAt,
-      graphNodeIds: ["data-model:prisma:SiteBuildRun"],
-      outcome: "FAILURE",
-      durationMs: query.durationMs,
-      metadata: {
-        executionStatus: "UNKNOWN",
-        buildKind: null,
-        workflowIdentityPersisted: false,
-        runtimeRevisionProven: false,
-      },
-    });
-  }
-}
-
 async function atomicWrite(file: string, body: string): Promise<void> {
   const temporary = `${file}.tmp-${process.pid}`;
   await writeFile(temporary, body, { encoding: "utf8", mode: 0o600 });
@@ -2045,10 +1974,9 @@ export async function collectDevelopmentRuntimeEvidence(
       probeTemporalCluster(adapter, environment, capturedAt),
       probeTemporalSchedules(adapter, graph, environment, capturedAt),
     ]);
-  const [migration, outbox, buildRun] = await Promise.all([
+  const [migration, outbox] = await Promise.all([
     probeMigration(adapter, environment, capturedAt),
     probeOutbox(adapter, environment, capturedAt),
-    probeBuildRun(adapter, environment, capturedAt),
   ]);
   const records = [
     api,
@@ -2059,7 +1987,6 @@ export async function collectDevelopmentRuntimeEvidence(
     ...schedules,
     migration,
     outbox,
-    buildRun,
   ].sort((left, right) => left.id.localeCompare(right.id));
   const collectorAfterProbes = await createEvidence(resolved);
   if (

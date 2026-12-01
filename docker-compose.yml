@@ -108,10 +108,7 @@ services:
       # proxy 逐连接校验；绝不启用 CRAWL4AI_ALLOW_INTERNAL_URLS。
       - CRAWL4AI_FAKEIP_DOH_FALLBACK=true
 
-  # Object storage for site-builder assets and KB objects (docs/site-builder/02 §2).
-  # Renderer Release artifacts are still local: as-built; do not conflate them.
-  # Tenant isolation = key prefix ws/{workspace_id}/… + presigned URLs; bucket is
-  # never public. Console at http://localhost:9001 (dev creds below, dev only).
+  # Private storage for seller documents and operation artifacts.
   minio:
     image: quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
     container_name: global-minio
@@ -134,8 +131,7 @@ services:
       timeout: 5s
       retries: 10
 
-  # Single deployment owner for the private Site Builder bucket. API and Worker
-  # validate this immutable contract but never race lifecycle configuration PUTs.
+  # Provision the active storage buckets and verify their lifecycle policies.
   minio-bootstrap:
     image: quay.io/minio/mc:RELEASE.2025-08-13T08-35-41Z@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727
     container_name: global-minio-bootstrap
@@ -160,8 +156,7 @@ services:
       - ./infra/minio:/config:ro
     restart: "no"
 
-  # Self-hosted embeddings for the knowledge base (docs/site-builder/02 D14:
-  # BGE-M3, 1024-dim, 100+ languages; company data never leaves the host).
+  # Self-hosted BGE-M3 embeddings for seller documents and shared company facts.
   # CPU-only is fine for KB-sized batches. First boot pulls the model (~1.2GB)
   # into the volume — healthcheck only goes green once the model is present.
   # Ollama upstream: http://embeddings:11434/v1/embeddings (inside Compose).
@@ -186,10 +181,9 @@ services:
       retries: 40
       start_period: 60s
 
-  # Document parsing for the knowledge base (docs/site-builder/02 §12: Docling —
-  # layout-aware PDF/DOCX/PPTX → markdown, tables preserved). Current dev runs
+  # Docling parses seller documents and PDFs encountered during acquisition. Dev runs
   # unprivileged but retains egress because first convert downloads layout models;
-  # production target pre-bakes models and disables network (06 §2).
+  # production pre-bakes models and disables network.
   docling:
     image: ghcr.io/docling-project/docling-serve@sha256:09fc953cbe973b0a3a3db437479949a7290728ca00b2db93d56a53d01e6f7bd0
     container_name: global-docling

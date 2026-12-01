@@ -12,7 +12,7 @@ const FORBIDDEN_SEGMENTS = new Set([
   "visual-tests",
 ]);
 const FORBIDDEN_FILE =
-  /(?:^|[.-])(?:dev-token-verifier|m1eb-golden|sandbox(?:-discovery)?|site-builder-model-settlement|stub-model)(?:[.-]|$)/i;
+  /(?:^|[.-])(?:dev-token-verifier|sandbox(?:-discovery)?|stub-model)(?:[.-]|$)/i;
 const TEST_FILE = /\.(?:spec|test(?:-fixture)?)\.[cm]?[jt]sx?$/i;
 const GALLERY_ENTRYPOINT = /(?:^|[.-])gallery(?:[.-]|$)/i;
 const PRODUCT_GALLERY_CATALOG_FILES = new Set([
@@ -21,7 +21,7 @@ const PRODUCT_GALLERY_CATALOG_FILES = new Set([
 ]);
 const JAVASCRIPT_FILE = /\.[cm]?js$/iu;
 const LEGACY_MODEL_SETTLEMENT_SOURCE =
-  /\/api\/log\/token|site-builder-model-settlement-attestation|SITE_BUILDER_MODEL_SETTLEMENT_ATTESTATION_(?:PATH|SHA256)/u;
+  /\/api\/log\/token/u;
 
 function normalized(root, path) {
   return relative(root, path).split(sep).join("/");

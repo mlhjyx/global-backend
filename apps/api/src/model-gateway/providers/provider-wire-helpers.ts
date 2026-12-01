@@ -149,7 +149,7 @@ async function sleepWithSignal(ms: number, signal?: AbortSignal | null): Promise
 }
 
 /**
- * Unsettled-only HTTP 429 retry wrapper. Never used on `ctx.paidCost` wires
+ * HTTP 429 retry wrapper for ordinary gateway calls
  * where each physical attempt owns a unique settlement nonce.
  */
 export async function fetchWith429Backoff(

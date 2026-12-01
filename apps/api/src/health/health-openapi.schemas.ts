@@ -165,7 +165,6 @@ export const BUILD_HEALTH_RESPONSE_SCHEMA: SchemaObject = {
             "artifact_manifest_digest",
             "sbom_digest",
             "source_tree_digest",
-            "renderer_digest",
             "migration_revision",
             "schema_digest",
             "image_digest",
@@ -174,7 +173,7 @@ export const BUILD_HEALTH_RESPONSE_SCHEMA: SchemaObject = {
             attested: { type: "boolean", enum: [true] },
             schema_version: {
               type: "string",
-              enum: ["global-runtime-release-identity/v1"],
+              enum: ["global-runtime-release-identity/v2"],
             },
             build_sha: { type: "string", pattern: "^[0-9a-f]{40}$" },
             built_at: { type: "string", format: "date-time" },
@@ -194,10 +193,6 @@ export const BUILD_HEALTH_RESPONSE_SCHEMA: SchemaObject = {
               type: "string",
               pattern: "^sha256:[0-9a-f]{64}$",
             },
-            renderer_digest: {
-              type: "string",
-              pattern: "^sha256:[0-9a-f]{64}$",
-            },
             image_digest: {
               type: "string",
               pattern: "^sha256:[0-9a-f]{64}$",
@@ -214,7 +209,7 @@ export const BUILD_HEALTH_RESPONSE_SCHEMA: SchemaObject = {
             attested: { type: "boolean", enum: [false] },
             schema_version: {
               type: "string",
-              enum: ["global-runtime-release-identity/v1"],
+              enum: ["global-runtime-release-identity/v2"],
             },
             code: { type: "string" },
           },
@@ -222,6 +217,12 @@ export const BUILD_HEALTH_RESPONSE_SCHEMA: SchemaObject = {
       ],
     },
   },
+};
+
+const RETIRED_COMPONENT_SCHEMA: SchemaObject = {
+  ...COMPONENT_SCHEMA,
+  deprecated: true,
+  description: "Compatibility field for existing clients. This dependency is no longer probed.",
 };
 
 export const RUNTIME_READINESS_RESPONSE_SCHEMA: SchemaObject = {
@@ -248,7 +249,7 @@ export const RUNTIME_READINESS_RESPONSE_SCHEMA: SchemaObject = {
         workspace_budget_authority: COMPONENT_SCHEMA,
         platform_budget_authority: COMPONENT_SCHEMA,
         platform_automation: PLATFORM_AUTOMATION_READINESS_SCHEMA,
-        site_builder_model_settlement_readback: COMPONENT_SCHEMA,
+        site_builder_model_settlement_readback: RETIRED_COMPONENT_SCHEMA,
         platform_technical_quote_authentication: COMPONENT_SCHEMA,
         // Optional for additive readback compatibility. Missing means unproven;
         // the recovery caller must still enforce its own capability gate.
@@ -287,13 +288,13 @@ export const RUNTIME_READINESS_RESPONSE_SCHEMA: SchemaObject = {
         platform_worker: COMPONENT_SCHEMA,
         outbox_relay: COMPONENT_SCHEMA,
         api_runtime: COMPONENT_SCHEMA,
-        storage: COMPONENT_SCHEMA,
+        storage: RETIRED_COMPONENT_SCHEMA,
         generic_artifact_storage: COMPONENT_SCHEMA,
         redis: COMPONENT_SCHEMA,
         model_gateway: COMPONENT_SCHEMA,
-        renderer: COMPONENT_SCHEMA,
-        browser: COMPONENT_SCHEMA,
-        budget_grant_verification: COMPONENT_SCHEMA,
+        renderer: RETIRED_COMPONENT_SCHEMA,
+        browser: RETIRED_COMPONENT_SCHEMA,
+        budget_grant_verification: RETIRED_COMPONENT_SCHEMA,
         auth_jwks: COMPONENT_SCHEMA,
         admission: COMPONENT_SCHEMA,
       },

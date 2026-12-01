@@ -17,15 +17,6 @@ import {
   parseTenantGatewayKeyMap,
 } from './tenant-gateway-routing';
 
-export interface GatewayEvaluationConfig {
-  /**
-   * Reviewed repository fixture identity -> SHA-256. The normal runtime module
-   * intentionally omits this; a task-shaped evaluation harness must pass its
-   * immutable catalog explicitly.
-   */
-  visionEvalFixtureDigests?: Readonly<Record<string, string>>;
-}
-
 /**
  * The app talks to ONE aggregation gateway (中转站: new-api / one-api / LiteLLM).
  * All model management —接入厂商、各家 key、路由、额度、日志 — lives in the
@@ -34,7 +25,6 @@ export interface GatewayEvaluationConfig {
  */
 export function buildGatewayProvider(
   env: NodeJS.ProcessEnv = process.env,
-  evaluation: GatewayEvaluationConfig = {},
 ): ModelProvider | null {
   const baseUrl = resolveModelGatewayBaseUrl(env);
   const apiKey = canonicalGatewayCredential(env.MODEL_GATEWAY_KEY);
@@ -65,6 +55,5 @@ export function buildGatewayProvider(
     modelTransports: VERIFIED_GATEWAY_MODEL_TRANSPORTS,
     streamChatCompletions: env.MODEL_GATEWAY_STREAM_CHAT_COMPLETIONS === 'true',
     visionModelTransports: CANDIDATE_GATEWAY_VISION_TRANSPORTS,
-    visionEvalFixtureDigests: evaluation.visionEvalFixtureDigests,
   });
 }

@@ -1,5 +1,4 @@
 import { Injectable, Logger } from '@nestjs/common';
-import type { ModelExecutionTrace } from '@global/contracts';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { microusdFromTokens } from './model-token-cost';
@@ -21,8 +20,6 @@ export interface TraceEntry {
   correlationId?: string;
   /** Execution run this call belongs to (discovery run cost attribution, 1b). */
   runId?: string;
-  /** Site Builder resolved policy + selected fallback position, when applicable. */
-  modelPolicy?: ModelExecutionTrace;
   /**
    * Present only when a deployment-approved substitute (D14) answered at
    * least one wire of this call. `model` stays the model whose answer the
@@ -162,11 +159,8 @@ export class AiTraceSink {
             costUsd: settled.costUsd,
             correlationId: entry.correlationId ?? null,
             meta:
-              entry.modelPolicy || identity || budget || cacheMeta
+              identity || budget || cacheMeta
                 ? ({
-                    ...(entry.modelPolicy
-                      ? { modelPolicy: entry.modelPolicy }
-                      : {}),
                     ...identity,
                     ...budget,
                     ...cacheMeta,

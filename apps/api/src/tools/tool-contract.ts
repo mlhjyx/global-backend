@@ -9,7 +9,6 @@ import type { PlatformEgressOperation } from "../platform-authority/platform-egr
 import type { DurableResultStrategy } from "../durable-results/durable-result-strategy";
 import type { TransientResultScope } from "./transient-result-scope";
 import type { DurableExecutionReceipt } from "../durable-results/durable-execution-receipt";
-import type { PaidCostContext } from "../model-gateway/paid-cost-context";
 import type { CheckDiscoveryV3Robots } from "../adapters/discovery-v3-robots";
 
 export type ToolCategory =
@@ -78,8 +77,6 @@ export interface ComplianceMeta {
 /** 执行上下文——由 Broker 注入，工具只读取，不自造。 */
 export interface ToolContext {
   workspaceId: string;
-  /** Required with paidCost so the database ledger can enforce exact BuildRun scope. */
-  siteId?: string;
   runId?: string;
   taskContractId?: string; // 发起此调用的 AI Task（用于 allowedTools 校验与 Trace）
   correlationId?: string;
@@ -124,8 +121,6 @@ export interface ToolContext {
   purpose?: string | string[];
   /** Broker 查过的 source_policy 快照（工具据此避免重复查库）。 */
   sourcePolicySnapshot?: Record<string, unknown>;
-  /** R4-B durable paid-operation namespace. Presence requires a persistent ledger. */
-  paidCost?: Omit<PaidCostContext, "siteId">;
   /**
    * G3 (spec 2026-09-24 §4.1): the existing company/contact row a
    * PERSONAL_DATA artifact producer (crawl4ai.fetch/render, http.get) is bound

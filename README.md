@@ -3,7 +3,6 @@
 本仓包含两个产品面：
 
 - **买家智能与机会资格后端**：多源发现 → 身份解析 → 证据/权利 → 意向信号 → 决策人与邮箱验证 → 六维评分 → `LeadQualifiedPackage`。边界止于交付包（ADR-001）；身份/Campaign/触达/QGO/归因归外部 SaaS。
-- **Site Builder 独立站建设子系统**：注册引导 → 资料/素材/KB → 有界 AI Task + Temporal 固定 DAG → SiteSpec → Astro 静态站。
 
 先从 [项目文档门户](docs/README.md) 选择任务。源码接线、模型策略和运行开关见 [当前架构](docs/architecture/current.md)，运行入口见 [当前系统](docs/status/current.md)。
 
@@ -16,22 +15,20 @@
 | 架构/产品决策注册表           | [docs/adr/registry.md](docs/adr/registry.md)                                                                       |
 | 本地运行与启动               | [本地起步](#本地起步) |
 | API 和事件接入              | [契约包](packages/contracts/README.md) |
-| Site Builder 接入            | [架构](docs/site-builder/02-architecture.md) · [SiteSpec](docs/site-builder/04-sitespec-contract.md) |
 
 > 跨会话工程上下文与现行规则只读 [AGENTS.md](AGENTS.md)；[CLAUDE.md](CLAUDE.md) 仅为旧 Claude Code 入口兼容。
 
 ## 技术栈（as-built）
 
-NestJS/Nx 模块化单体（`apps/api`，含 Temporal worker 入口）· Astro 站点渲染器（`apps/site-renderer`）· Prisma + PostgreSQL(+pgvector) 多租户 RLS · Redis · Temporal · MinIO · Docling · BGE-M3/Ollama · **new-api 模型中转站**（统一网络出口；按任务合同使用对应原生协议）· Transactional Outbox · ToolBroker/source_policy/field_evidence/suppression。OPA 未上（确定性 PolicyPort 过渡）。API 门户：Scalar `/api/portal`，OpenAPI 由代码生成（`packages/contracts/openapi/openapi.json` 为唯一 REST 真值）。
+NestJS/Nx 模块化单体（`apps/api`，含 Temporal worker 入口）· Prisma + PostgreSQL(+pgvector) 多租户 RLS · Redis · Temporal · MinIO · Docling · BGE-M3/Ollama · **new-api 模型中转站**（统一网络出口；按任务合同使用对应原生协议）· Transactional Outbox · ToolBroker/source_policy/field_evidence/suppression。OPA 未上（确定性 PolicyPort 过渡）。API 门户：Scalar `/api/portal`，OpenAPI 由代码生成（`packages/contracts/openapi/openapi.json` 为唯一 REST 真值）。
 
 ## 目录结构（as-built）
 
 ```
 apps/api/            NestJS API + Temporal worker（模块：company/claim/icp/discovery/
-                     adapters/acquisition/intent/lead/enrichment/outreach/site-builder/tools/model-gateway/relay/auth…）
-apps/site-renderer/  Astro 静态站渲染器（消费 @global/contracts SiteSpec）
+                     adapters/acquisition/intent/lead/enrichment/outreach/tools/model-gateway/relay/auth…）
 packages/db/         Prisma schema + migrations（RLS）
-packages/contracts/  OpenAPI 导出 · 事件 envelope · SiteSpec/DQ-1 共享契约
+packages/contracts/  OpenAPI 导出 · 事件 envelope · 共享契约
 docs/                文档树（见上表）
 infra/               searxng 等本地服务配置
 docker-compose.yml   10 服务：PG/Redis/new-api/openox-video-compat/crawl4ai/MinIO/MinIO bootstrap/embeddings/Docling/SearXNG
@@ -74,6 +71,5 @@ pnpm --filter @global/db exec prisma migrate deploy        # 读 packages/db/.en
 pnpm --filter @global/api build && (cd apps/api && node scripts/seed-taxonomy.mjs)   # dotenv 读 apps/api/.env
 # 平台目录初始化按部署入口核对，见 apps/api/package.json 的 seed:platform-catalogs
 ```
-
 
 Provider/采集/富集类改动交付真实验证证据，调用前核对数据、成本与独立授权（`cd apps/api && node --import tsx scripts/verify-*.mts`，无 sandbox）。团队流程（PR/CI/审查/合并）见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [AGENTS.md §5 / §9](AGENTS.md)。

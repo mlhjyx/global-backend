@@ -545,7 +545,7 @@ export class PublicWebDiscoveryProvider
       }))) return { contacts: [], costCents: 0 };
     const crawl = (url: string) =>
       this.deps.broker!.invoke<{ url: string }, CrawlResult>('crawl4ai.fetch', { url }, {
-        // FIX C（Codex P1）：显式用途，防 crawl4ai site_builder 扩宽波及本发现抓取。
+        // 显式限定为获客用途，供来源策略核对。
         ...this.toolCtx(ctx, 'contact.find_decision_makers'),
         purpose: ['discovery', 'enrichment'],
       },

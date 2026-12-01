@@ -19,11 +19,10 @@
 
 ## 2. 产品边界与 no-go
 
-- 本仓包含 Buyer Intelligence 后端与 Site Builder bounded context。
+- 本仓承担 Buyer Intelligence 后端与对应的共享运行能力。
 - 严禁租户个人数据跨租户去重，见[个人数据隔离红线](docs/product-scope.md#个人数据隔离红线)。
 - 获客边界止于不可变 `LeadQualifiedPackage`；Campaign、触达、Conversation、Opportunity/QGO/SAO、归因和 SaaS 产品 UI 不在本仓创建主状态。
 - 本仓不签发、不刷新、不存储用户身份；只验证 SaaS 签发的 JWKS token 并消费 workspace/user/role claims。
-- Site Builder 采用 NestJS + Temporal 固定 DAG + 有界 AI Task + `@global/contracts` SiteSpec + Astro 静态渲染；不得引入自由 Planner 代替确定性控制面。
 - MCP 是传输，不是授权。任何第三方能力必须位于 ProviderAdapter、ToolBroker、预算、来源政策和审计之后。
 - 不以 mock、目录可见、配置存在、测试 anchor、历史真测或开发机通过冒充生产部署、当前运行健康或用户可用。
 
@@ -48,7 +47,7 @@
 - 主控由接收完整任务、负责整体交付且登记在账本的顶层会话担任。主控按任务组织 GPT、Gemini 执行实质工作。长期调度和 Global 治理专项授权见 `/global/AGENTS.md` §3。
 - 一个任务一个隔离 worktree 和一个 writer。写入前运行 `pnpm worktree:inventory`，核对基线、分支、任务和文件 owner。重叠 writer、写入范围内不明改动或来源不明的独有提交尚未厘清时，暂停受影响的写入。xin 的工作树位置与建树步骤见 [worktree 手册](docs/backend/worktree-management.md)。
 - 保留用户删除、未跟踪文件、脏工作区、独有提交和历史证据。不得回退其他 writer 的改动，不得使用 `git reset --hard`、`git clean -fdx` 或未经明确授权的递归删除。旧会话失联不能代替归属核实。合并、根 checkout 同步和工作树清理各有前提，按 [worktree 手册](docs/backend/worktree-management.md) 执行。
-- 网络工具默认只读。暂存和本地提交按任务授权执行。push、开/改 PR、发消息、发布、部署、合并、研发 Agent 或 operator 发起的付费调用或 evaluation、远程任务、第三方配置、凭据及保留状态变更，都须核对动作和目标的明确授权。正常产品请求携带有效 SaaS 签名 Budget Grant 时，该 Grant 授权本次 BuildRun 的产品费用，额外探测、评测或扩大额度须另行授权。
+- 网络工具默认只读。暂存和本地提交按任务授权执行。push、开/改 PR、发消息、发布、部署、合并、研发 Agent 或 operator 发起的付费调用或 evaluation、远程任务、第三方配置、凭据及保留状态变更，都须核对动作和目标的明确授权。正常产品请求携带有效 SaaS 签名 Budget Grant 时，该 Grant 授权该请求范围内的产品费用，额外探测、评测或扩大额度须另行授权。
 - 技术完成、机器检查、独立审查、PR 正文和合并、发布各自独立。按 [`DEC-AIDEV-005`](docs/governance/conflict-register.md#11-aidev-gate-1-已批准决策) 核对常规和高风险 PR 的合并条件，产品负责人对单个 PR 的另行指示优先。提交、审查和合并操作入口见 [贡献指南](CONTRIBUTING.md)。
 
 ## 6. 实现与安全门
@@ -69,7 +68,6 @@
 - CI 运行基础构建、契约、ESLint 和 G17，按改动路径运行数据库、镜像和 Temporal Go 检查，另有密钥扫描。不得为过 CI 删除历史、改写 evidence 或把文件移出受控范围。
 
 ## 8. 模型、评测与费用
-- 当前非运行时候选合同只认 `site-builder-model-candidate-baseline/2026-08-07-v3` 及其[生成页](docs/site-builder/model-candidate-baseline.md)；这个 ID 不是 active route、质量 evidence 或 dispatch 授权。
 - 生产路由、评测基础设施、评测 evidence、promotion 和 runtime adoption 必须分开变更。
 - 按 [运行架构](docs/architecture/current.md#运行模式与开关) 区分旧执行预算模式、技术安全上限和 SaaS 商业计费。执行预算处于 `enforce` 时，适用请求须先验证短效、请求绑定的 Grant 并原子消费；`bypass` 只覆盖代码登记的分支，平台与模型安全门按实际接线。
 - “暂不调用模型”仍表示研发 Agent、operator 与 evaluation 的零费用、离线或 create-only 边界。此类 ad-hoc/evaluation 真实 dispatch 前必须有精确 alias/protocol/credential scope、有限额度、冻结价格、请求与 campaign cap、durable settlement 和用户明确费用授权；正常产品 Grant 与该授权不能互相推导。

@@ -47,20 +47,8 @@ export const CONTACT_REVERIFY_SWEEP_SCHEDULE_ID = 'contact-reverify-sweep';
 // P1-17：联系人工程周报（指标 + 3 条告警；只读聚合，注册即 paused——启用是运维决定）。
 export const CONTACT_WEEKLY_REPORT_WORKFLOW = 'contactWeeklyReportWorkflow';
 export const CONTACT_WEEKLY_REPORT_SCHEDULE_ID = 'contact-weekly-report';
-// Site Builder KB：commit workflow 丢启动、retry 到期或 processing lease 过期的持久恢复面。
-export const KB_RECOVERY_SWEEP_WORKFLOW = 'kbRecoverySweepWorkflow';
-export const KB_RECOVERY_SWEEP_SCHEDULE_ID = 'site-builder-kb-recovery';
-export const SITE_RELEASE_MAINTENANCE_SWEEP_WORKFLOW =
-  'siteReleaseMaintenanceSweepWorkflow';
-export const SITE_RELEASE_MAINTENANCE_SWEEP_SCHEDULE_ID =
-  'site-builder-release-maintenance';
-export const SITE_BUILD_COST_RECONCILIATION_SWEEP_WORKFLOW =
-  'siteBuildCostReconciliationSweepWorkflow';
-export const SITE_BUILD_COST_RECONCILIATION_SWEEP_SCHEDULE_ID =
-  'site-builder-cost-reconciliation';
 export const RAW_RETENTION_SWEEP_WORKFLOW = 'rawRetentionSweepWorkflow';
 export const RAW_RETENTION_SWEEP_SCHEDULE_ID = 'raw-source-retention';
-export const ASSET_OBJECT_CLEANUP_WORKFLOW = 'assetObjectCleanupWorkflow';
 // 收口⑥ PR-B：删除编排（on-demand，非 Schedule；DeletionService 按 deletion_request 触发）
 export const DELETION_WORKFLOW = 'deletionWorkflow';
 /** B4（审计 F1）：未结预算操作（RESERVED/RESULT_UNKNOWN）的独立清收 sweep。 */

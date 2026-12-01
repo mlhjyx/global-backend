@@ -232,7 +232,7 @@ jobs:
           # hosted runners (2026-11-05: zero buildx cache entries and no
           # import/export in the build log), while a registry manifest needs no
           # service token and has no branch scoping. Repeat builds reuse the
-          # runtime-base (Debian packages, chromium) and build layers without
+          # runtime-base (Debian packages) and build layers without
           # touching the Debian archive. Fork PRs receive read-only tokens, so
           # they skip the cache entirely.
           CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:runtime-image-main"

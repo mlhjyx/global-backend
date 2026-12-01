@@ -169,7 +169,7 @@ export async function readDiscoveryV3GatewayEvidence(input: ReadbackTarget & {
   }
 }
 
-/** Uses a separate per-request reader profile and keeps Site Builder credentials out of Discovery. */
+/** Uses a dedicated per-request reader profile for Discovery. */
 export async function createDiscoveryV3GatewayReadbackRuntimeFromEnv(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<DiscoveryV3GatewayReadbackRuntime | undefined> {
@@ -181,10 +181,10 @@ export async function createDiscoveryV3GatewayReadbackRuntimeFromEnv(
     const dispatchCredential = canonicalGatewayCredential(env.MODEL_GATEWAY_KEY);
     const gatewayBaseUrl = resolveModelGatewayBaseUrl(env);
     const endpoint = validateModelGatewayEndpoint(gatewayBaseUrl, { allowInternalServiceHttp: true, allowPlainHttpHostnames: true, env });
-    const otherCredentials = [dispatchCredential, env.MODEL_GATEWAY_SETTLEMENT_READBACK_CREDENTIAL,
+    const otherCredentials = [dispatchCredential,
       ...parseTenantGatewayKeyMap(env[MODEL_GATEWAY_TENANT_KEYS_ENV]).values()];
     if (!readerCredential || !READER_CREDENTIAL.test(readerCredential) || !dispatchCredential || !endpoint.ok || !endpoint.url ||
-      !keyringPath || keyringPath === env.SITE_BUILD_SETTLEMENT_DERIVATION_KEYRING_FILE ||
+      !keyringPath ||
       otherCredentials.some((credential) => credential && !gatewayCredentialsAreDistinct(credential, readerCredential))) {
       throw new Error('invalid discovery reader configuration');
     }

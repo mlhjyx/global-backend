@@ -13,7 +13,7 @@ import { randomUUID } from 'node:crypto';
 import type { Readable } from 'node:stream';
 import { PrismaService } from '../prisma/prisma.service';
 import type { RequestContext } from '../auth/request-context';
-import { mimeMatchesSniffed, sniffMime } from '../infra-clients/object-key';
+import { mimeMatchesSniffed, sniffMime } from '../infra-clients/object-mime';
 import { EmbeddingsClient } from '../infra-clients/embeddings.client';
 import {
   isS3NotFoundError,

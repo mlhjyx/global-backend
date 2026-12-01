@@ -12,7 +12,7 @@ import { resolve } from 'node:path';
 import {
   provisionLocalEmbeddingGateway,
   writeEmbeddingEnv,
-} from '../src/site-builder/new-api-embeddings-bootstrap';
+} from './new-api-embeddings-bootstrap';
 
 function required(name: string): string {
   const value = process.env[name]?.trim();

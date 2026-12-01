@@ -5,9 +5,7 @@ import {
   ProviderHttpError,
   ProviderIdentityError,
   ProviderOutputError,
-  ProviderSettlementError,
   ProviderTransportError,
-  ProviderWireInFlightError,
 } from "./provider-output-error";
 import {
   AiContext,
@@ -25,7 +23,6 @@ import {
   ModelResult,
   ModelUsage,
   ReviewVisionInput,
-  VISION_REVIEW_MATERIAL_CLASSES,
 } from "../types";
 import {
   canonicalReportedModelIdentifier,
@@ -42,11 +39,6 @@ import {
   extractCachedInputTokens,
   type OpenAICompatUsage,
 } from "../model-usage-boundary";
-import {
-  createProviderTransportObservation,
-  modelSettlementErrorCode,
-  resolveProviderPhysicalWire,
-} from "../provider-transport-observation";
 import { snapshotVisionReviewInput } from "../vision-review-input";
 import {
   DEFAULT_MODEL_GATEWAY_REQUEST_TIMEOUT_MS,
@@ -102,9 +94,8 @@ export interface OpenAICompatConfig {
   /** Optional, explicit protocol override for models that have passed a protocol probe. */
   modelTransports?: Readonly<Record<string, GatewayModelTransport>>;
   /**
-   * Stream unsettled chat-completions calls (SSE) and reassemble the result.
-   * Long non-streamed generations are cut by proxies with ~100 s idle limits;
-   * settled (paidCost) calls keep the non-streamed request-bound contract.
+   * Stream chat-completions calls (SSE) and reassemble the result.
+   * Long non-streamed generations are cut by proxies with ~100 s idle limits.
    */
   streamChatCompletions?: boolean;
   /**
@@ -112,11 +103,6 @@ export interface OpenAICompatConfig {
    * MODEL-1 must still probe the live endpoint before route promotion.
    */
   visionModelTransports?: Readonly<Record<string, GatewayVisionTransport>>;
-  /**
-   * Immutable repository fixture identity -> SHA-256. Runtime providers omit
-   * this; PR6 supplies the reviewed fixture catalog to its evaluation client.
-   */
-  visionEvalFixtureDigests?: Readonly<Record<string, string>>;
 }
 
 /** 剥 markdown 围栏（部分模型在 json_object 模式下仍偶发 ```json…``` 包裹结构化输出）。 */
@@ -170,10 +156,7 @@ const MAX_VISION_TOTAL_BYTES = 6 * 1024 * 1024;
 const BOUNDED_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$/;
 const SHA256 = /^[a-f0-9]{64}$/;
 
-function assertVisionReviewInput(
-  input: ReviewVisionInput,
-  evalFixtureDigests: ReadonlyMap<string, string>,
-): void {
+function assertVisionReviewInput(input: ReviewVisionInput): void {
   let schemaBytes = Number.POSITIVE_INFINITY;
   try {
     schemaBytes = JSON.stringify(input.schema).length;
@@ -196,11 +179,7 @@ function assertVisionReviewInput(
           "signal",
         ].includes(key),
     ) ||
-    ![
-      "site_builder.aesthetic_review",
-      "site_builder.aesthetic_review.eval",
-      "seller_document.analyze",
-    ].includes(input.task) ||
+    input.task !== "seller_document.analyze" ||
     !BOUNDED_TOKEN.test(input.task) ||
     !BOUNDED_TOKEN.test(input.model) ||
     typeof input.prompt !== "string" ||
@@ -245,13 +224,8 @@ function assertVisionReviewInput(
             "target",
           ].includes(key),
       ) ||
-      !VISION_REVIEW_MATERIAL_CLASSES.includes(image.materialClass) ||
-      (image.materialClass === "workspace_site_screenshot"
-        ? !image.workspaceId || !BOUNDED_TOKEN.test(image.workspaceId)
-        : image.workspaceId !== undefined) ||
-      (input.task === "site_builder.aesthetic_review.eval"
-        ? image.materialClass !== "model_eval_fixture"
-        : image.materialClass !== "workspace_site_screenshot") ||
+      image.materialClass !== "workspace_seller_document_page" ||
+      !image.workspaceId || !BOUNDED_TOKEN.test(image.workspaceId) ||
       !BOUNDED_TOKEN.test(image.artifactId) ||
       artifactIds.has(image.artifactId) ||
       !SHA256.test(image.sha256) ||
@@ -274,12 +248,6 @@ function assertVisionReviewInput(
     if (actualDigest !== image.sha256) {
       throw new Error("VISION_REVIEW_IMAGE_DIGEST_MISMATCH");
     }
-    if (
-      image.materialClass === "model_eval_fixture" &&
-      evalFixtureDigests.get(image.artifactId) !== actualDigest
-    ) {
-      throw new Error("VISION_REVIEW_EVAL_FIXTURE_UNAUTHORIZED");
-    }
     artifactIds.add(image.artifactId);
     totalBytes += image.bytes.byteLength;
   }
@@ -297,7 +265,6 @@ function assertVisionReviewInput(
 export class OpenAICompatibleProvider implements ModelProvider {
   readonly id: string;
   private readonly cfg: OpenAICompatConfig & { requestTimeoutMs: number };
-  private readonly visionEvalFixtureDigests: ReadonlyMap<string, string>;
 
   constructor(cfg: OpenAICompatConfig) {
     const requestTimeoutMs =
@@ -319,12 +286,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
             }),
           }
         : {}),
-      // The private Map below is the sole runtime authority.
-      visionEvalFixtureDigests: undefined,
     };
-    this.visionEvalFixtureDigests = new Map(
-      Object.entries(cfg.visionEvalFixtureDigests ?? {}),
-    );
   }
 
   supports(op: ModelOp): boolean {
@@ -476,7 +438,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
     ctx?: AiContext,
   ): Promise<ModelResult<T>> {
     const snapshot = snapshotVisionReviewInput(input);
-    assertVisionReviewInput(snapshot, this.visionEvalFixtureDigests);
+    assertVisionReviewInput(snapshot);
     const transport = this.cfg.visionModelTransports?.[snapshot.model];
     if (!transport) {
       throw new Error(
@@ -491,13 +453,6 @@ export class OpenAICompatibleProvider implements ModelProvider {
       case "anthropic-messages":
         return this.reviewVisionAnthropicMessages<T>(snapshot, ctx);
       case "google-generate-content":
-        if (ctx?.paidCost) {
-          throw new ProviderSettlementError(
-            "MODEL_SETTLEMENT_GATEWAY_UNAVAILABLE",
-            undefined,
-            { callCount: 0, provider: this.id, model: snapshot.model },
-          );
-        }
         return this.reviewVisionGoogleGenerateContent<T>(snapshot, ctx);
     }
   }
@@ -590,7 +545,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
     usage?: ModelUsage;
     model?: string;
   }> {
-    const res = await this.paidFetch(
+    const res = await this.fetchCompletion(
       `${this.cfg.baseUrl}/chat/completions`,
       {
         method: "POST",
@@ -609,12 +564,11 @@ export class OpenAICompatibleProvider implements ModelProvider {
       model,
     );
     if (!res.ok) {
-      return this.throwHttpFailure(res, model, ctx);
+      return this.throwHttpFailure(res, model);
     }
     const substitutes = this.substitutesFor(ctx, model);
     const json = await this.parseResponseJson<ChatCompletionToolBody>(
       res,
-      ctx,
       model,
     );
     const cachedInputTokens = extractCachedInputTokens(json.usage);
@@ -623,8 +577,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       outputTokens: json.usage?.completion_tokens,
       ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
     };
-    const settlementUsage = await this.settledUsage(res, bodyUsage, ctx);
-    const usage = this.reconcileBodyUsage(settlementUsage, bodyUsage);
+    const usage = boundedModelUsage(bodyUsage);
     if (
       json.error != null ||
       !Array.isArray(json.choices) ||
@@ -751,16 +704,13 @@ export class OpenAICompatibleProvider implements ModelProvider {
 
   /**
    * Substitute identities admitted for this call (D14). Only the gateway sets
-   * them; paid calls are priced by the requested alias and never take one,
-   * and nothing outside the repository-reviewed pairs is ever honoured.
+   * them, and nothing outside the repository-reviewed pairs is ever honoured.
    */
   private substitutesFor(
     ctx: AiContext | undefined,
     requestedModel: string,
   ): readonly string[] {
-    const substitutes = ctx?.paidCost
-      ? undefined
-      : ctx?.modelIdentitySubstitutes;
+    const substitutes = ctx?.modelIdentitySubstitutes;
     return Array.isArray(substitutes)
       ? substitutes.filter(
           (substitute): substitute is string =>
@@ -881,36 +831,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
     return this.cfg.modelTransports?.[model] ?? "openai-chat-completions";
   }
 
-  private async settledUsage(
-    response: Response,
-    usage: Pick<ModelUsage, "inputTokens" | "outputTokens"> | undefined,
-    ctx: AiContext | undefined,
-    payloadState: "available" | "unavailable" = "available",
-  ): Promise<ModelUsage | undefined> {
-    if (!ctx?.paidCost) return usage;
-    const runtime = ctx.paidCost.settlementPhysicalWire;
-    if (!runtime) {
-      throw new ProviderSettlementError(
-        "MODEL_SETTLEMENT_GATEWAY_UNAVAILABLE",
-        undefined,
-        { callCount: 0, provider: this.id },
-      );
-    }
-    const observation = await resolveProviderPhysicalWire(runtime, {
-      ...(usage ? { usage } : {}),
-      payloadState,
-      gatewayIdState: response.headers.has("x-oneapi-request-id")
-        ? "observed"
-        : "missing",
-      upstreamAckUnknown: false,
-    });
-    return {
-      ...usage,
-      gatewaySettlements: [observation],
-    };
-  }
-
-  private async paidFetch(
+  private async fetchCompletion(
     url: string,
     init: RequestInit,
     ctx: AiContext | undefined,
@@ -920,124 +841,9 @@ export class OpenAICompatibleProvider implements ModelProvider {
       const headers = discoveryV3GatewayRequestHeaders(ctx, url, init, model) ?? init.headers;
       return fetch(url, { ...init, headers, redirect: "error" });
     }
-    if (!ctx?.paidCost) return fetchWith429Backoff(url, init);
-    const runtime = ctx.paidCost.settlementPhysicalWire;
-    if (!runtime) {
-      throw new ProviderSettlementError(
-        "MODEL_SETTLEMENT_GATEWAY_UNAVAILABLE",
-        undefined,
-        { callCount: 0, provider: this.id, model },
-      );
-    }
-    const headers = new Headers(init.headers);
-    headers.set("X-New-API-Settlement-Request-Id", runtime.identity.requestId);
-    headers.set("X-New-API-Settlement-Nonce", runtime.identity.nonce);
-    let sendDecision: "DISPATCH" | "READBACK_ONLY";
-    try {
-      sendDecision = await runtime.begin();
-    } catch {
-      const observation = await resolveProviderPhysicalWire(runtime, {
-        payloadState: "not_read",
-        gatewayIdState: "not_observable",
-        upstreamAckUnknown: true,
-      });
-      throw new ProviderSettlementError(
-        modelSettlementErrorCode(
-          observation.transportObservation,
-          observation.status === "unknown" ? observation.reason : undefined,
-        ),
-        { gatewaySettlements: [observation] },
-        { callCount: 1, provider: this.id, model },
-      );
-    }
-    if (sendDecision !== "DISPATCH") {
-      throw new ProviderWireInFlightError();
-    }
-    try {
-      return await fetch(url, { ...init, headers, redirect: "error" });
-    } catch {
-      const observation = await resolveProviderPhysicalWire(runtime, {
-        payloadState: "not_read",
-        gatewayIdState: "not_observable",
-        upstreamAckUnknown: true,
-      });
-      throw new ProviderSettlementError(
-        modelSettlementErrorCode(
-          observation.transportObservation,
-          observation.status === "unknown" ? observation.reason : undefined,
-        ),
-        { gatewaySettlements: [observation] },
-        { callCount: 1, provider: this.id, model },
-      );
-    }
+    return fetchWith429Backoff(url, init);
   }
 
-  private reconcileBodyUsage(
-    settlementUsage: ModelUsage | undefined,
-    bodyUsage: Pick<ModelUsage, "inputTokens" | "outputTokens" | "cachedInputTokens">,
-  ): ModelUsage {
-    const observations = settlementUsage?.gatewaySettlements;
-    if (!observations) return boundedModelUsage(bodyUsage);
-    const settled = observations.filter(
-      (observation) => observation.status === "settled",
-    );
-    const settledInputTokens = settled.reduce(
-      (sum, observation) => sum + observation.inputTokens,
-      0,
-    );
-    const settledOutputTokens = settled.reduce(
-      (sum, observation) => sum + observation.outputTokens,
-      0,
-    );
-    // token 对账只在“全部观测已结算”时有意义：unknown 观测不携带 token
-    // 事实，把 body token 与零 settled token 比较会产生伪 mismatch，并
-    // 误销其中的 settled 事实（全部改标 log_invalid）。
-    const mismatch =
-      settled.length === observations.length &&
-      ((bodyUsage.inputTokens !== undefined &&
-        bodyUsage.inputTokens !== settledInputTokens) ||
-        (bodyUsage.outputTokens !== undefined &&
-          bodyUsage.outputTokens !== settledOutputTokens));
-    return boundedModelUsage({
-      inputTokens:
-        settled.length === observations.length
-          ? settledInputTokens
-          : bodyUsage.inputTokens,
-      outputTokens:
-        settled.length === observations.length
-          ? settledOutputTokens
-          : bodyUsage.outputTokens,
-      ...(bodyUsage.cachedInputTokens !== undefined
-        ? { cachedInputTokens: bodyUsage.cachedInputTokens }
-        : {}),
-      gatewaySettlements: mismatch
-        ? observations.map((observation) => ({
-            status: "unknown" as const,
-            physicalWireAttempt: observation.physicalWireAttempt,
-            resolverId: observation.resolverId,
-            reason: "log_invalid" as const,
-            transportObservation: createProviderTransportObservation({
-              physicalWireAttempt: observation.physicalWireAttempt,
-              finalPhase: "gateway_log_invalid",
-              gatewayIdState: observation.transportObservation.gatewayIdState,
-              upstreamIdState: observation.transportObservation.upstreamIdState,
-              payloadState: observation.transportObservation.payloadState,
-              readbackProbes: observation.transportObservation.readbackProbes,
-            }),
-          }))
-        : observations,
-    });
-  }
-
-  /**
-   * Reassembles an SSE chat-completions stream into the non-streamed body shape.
-   * Fails closed on unreadable bodies, malformed data lines, upstream error
-   * events and streams without any completion chunk. An upstream that ignores
-   * `stream` and answers with a plain JSON body is accepted as such. A stream
-   * that never carried a finish reason was cut short (new-api still closes it
-   * with a locally counted usage chunk), which the caller reports once usage
-   * and identity are known.
-   */
   private async parseChatCompletionStream(
     response: Response,
     model: string,
@@ -1161,61 +967,26 @@ export class OpenAICompatibleProvider implements ModelProvider {
     };
   }
 
-  private async parseResponseJson<T>(
-    response: Response,
-    ctx: AiContext | undefined,
-    model: string,
-  ): Promise<T> {
+  private async parseResponseJson<T>(response: Response, model: string): Promise<T> {
     try {
       return (await response.json()) as T;
     } catch {
-      if (!ctx?.paidCost) {
-        throw new ProviderTransportError(
-          `${this.id} ${model}: response body is not valid JSON`,
-          undefined,
-          { provider: this.id, model, reasonCode: "CHAT_COMPLETIONS_BODY_NOT_JSON" },
-        );
-      }
-      const usage = await this.settledUsage(
-        response,
+      throw new ProviderTransportError(
+        `${this.id} ${model}: response body is not valid JSON`,
         undefined,
-        ctx,
-        "unavailable",
-      );
-      throw new ProviderSettlementError(
-        "MODEL_SETTLEMENT_PAYLOAD_UNAVAILABLE",
-        usage,
-        { callCount: 1, provider: this.id, model },
+        { provider: this.id, model, reasonCode: "CHAT_COMPLETIONS_BODY_NOT_JSON" },
       );
     }
   }
 
-  private async throwHttpFailure(
-    response: Response,
-    model: string,
-    ctx: AiContext | undefined,
-  ): Promise<never> {
-    if (!ctx?.paidCost) {
-      const upstreamChannelExhausted = await detectUpstreamChannelExhausted(response);
-      throw new ProviderHttpError({
-        status: response.status,
-        provider: this.id,
-        model,
-        ...(upstreamChannelExhausted ? { upstreamChannelExhausted: true } : {}),
-      });
-    }
-    const usage = await this.settledUsage(
-      response,
-      undefined,
-      ctx,
-      "unavailable",
-    );
-    await response.body?.cancel().catch(() => undefined);
-    throw new ProviderSettlementError(
-      "MODEL_SETTLEMENT_PAYLOAD_UNAVAILABLE",
-      usage,
-      { callCount: 1, provider: this.id, model },
-    );
+  private async throwHttpFailure(response: Response, model: string): Promise<never> {
+    const upstreamChannelExhausted = await detectUpstreamChannelExhausted(response);
+    throw new ProviderHttpError({
+      status: response.status,
+      provider: this.id,
+      model,
+      ...(upstreamChannelExhausted ? { upstreamChannelExhausted: true } : {}),
+    });
   }
 
   /** Combines the process-wide ceiling with the task's per-call cancellation. */
@@ -1244,8 +1015,8 @@ export class OpenAICompatibleProvider implements ModelProvider {
     finishReason?: string;
     model?: string;
   }> {
-    const stream = this.cfg.streamChatCompletions === true && !ctx?.paidCost;
-    const res = await this.paidFetch(
+    const stream = this.cfg.streamChatCompletions === true;
+    const res = await this.fetchCompletion(
       `${this.cfg.baseUrl}/chat/completions`,
       {
         method: "POST",
@@ -1269,7 +1040,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       opts.model,
     );
     if (!res.ok) {
-      return this.throwHttpFailure(res, opts.model, ctx);
+      return this.throwHttpFailure(res, opts.model);
     }
     const substitutes = this.substitutesFor(ctx, opts.model);
     const { body: json, streamedModels, truncated, outputStarted } = stream
@@ -1277,7 +1048,6 @@ export class OpenAICompatibleProvider implements ModelProvider {
       : {
           body: await this.parseResponseJson<ChatCompletionBody>(
             res,
-            ctx,
             opts.model,
           ),
           streamedModels: [] as readonly unknown[],
@@ -1290,8 +1060,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       outputTokens: json.usage?.completion_tokens,
       ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
     };
-    const settlementUsage = await this.settledUsage(res, bodyUsage, ctx);
-    const usage = this.reconcileBodyUsage(settlementUsage, bodyUsage);
+    const usage = boundedModelUsage(bodyUsage);
     if (
       (json as { error?: unknown }).error != null ||
       !Array.isArray(json.choices) ||
@@ -1413,7 +1182,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
         },
       });
     }
-    const res = await this.paidFetch(
+    const res = await this.fetchCompletion(
       `${this.cfg.baseUrl}/chat/completions`,
       {
         method: "POST",
@@ -1434,21 +1203,20 @@ export class OpenAICompatibleProvider implements ModelProvider {
       input.model,
     );
     if (!res.ok) {
-      return this.throwHttpFailure(res, input.model, ctx);
+      return this.throwHttpFailure(res, input.model);
     }
     const json = await this.parseResponseJson<{
       choices?: { message?: { content?: string }; finish_reason?: string }[];
       usage?: OpenAICompatUsage;
       model?: string;
-    }>(res, ctx, input.model);
+    }>(res, input.model);
     const cachedInputTokens = extractCachedInputTokens(json.usage);
     const bodyUsage = {
       inputTokens: json.usage?.prompt_tokens,
       outputTokens: json.usage?.completion_tokens,
       ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
     };
-    const settlementUsage = await this.settledUsage(res, bodyUsage, ctx);
-    const usage = this.reconcileBodyUsage(settlementUsage, bodyUsage);
+    const usage = boundedModelUsage(bodyUsage);
     const reportedModel = this.trustedReportedModel(
       input.model,
       json.model,
@@ -1533,7 +1301,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
         detail: "high",
       });
     }
-    const res = await this.paidFetch(
+    const res = await this.fetchCompletion(
       `${this.cfg.baseUrl}/responses`,
       {
         method: "POST",
@@ -1568,7 +1336,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       input.model,
     );
     if (!res.ok) {
-      return this.throwHttpFailure(res, input.model, ctx);
+      return this.throwHttpFailure(res, input.model);
     }
     const json = await this.parseResponseJson<{
       output?: { content?: { type?: string; text?: string }[] }[];
@@ -1576,13 +1344,12 @@ export class OpenAICompatibleProvider implements ModelProvider {
       status?: string;
       usage?: { input_tokens?: number; output_tokens?: number };
       model?: string;
-    }>(res, ctx, input.model);
+    }>(res, input.model);
     const bodyUsage = {
       inputTokens: json.usage?.input_tokens,
       outputTokens: json.usage?.output_tokens,
     };
-    const settlementUsage = await this.settledUsage(res, bodyUsage, ctx);
-    const usage = this.reconcileBodyUsage(settlementUsage, bodyUsage);
+    const usage = boundedModelUsage(bodyUsage);
     const reportedModel = this.trustedReportedModel(
       input.model,
       json.model,
@@ -1684,7 +1451,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
         },
       });
     }
-    const res = await this.paidFetch(
+    const res = await this.fetchCompletion(
       `${this.cfg.baseUrl}/messages`,
       {
         method: "POST",
@@ -1708,20 +1475,19 @@ export class OpenAICompatibleProvider implements ModelProvider {
       input.model,
     );
     if (!res.ok) {
-      return this.throwHttpFailure(res, input.model, ctx);
+      return this.throwHttpFailure(res, input.model);
     }
     const json = await this.parseResponseJson<{
       content?: { type?: string; text?: string }[];
       stop_reason?: string;
       usage?: { input_tokens?: number; output_tokens?: number };
       model?: string;
-    }>(res, ctx, input.model);
+    }>(res, input.model);
     const bodyUsage = {
       inputTokens: json.usage?.input_tokens,
       outputTokens: json.usage?.output_tokens,
     };
-    const settlementUsage = await this.settledUsage(res, bodyUsage, ctx);
-    const usage = this.reconcileBodyUsage(settlementUsage, bodyUsage);
+    const usage = boundedModelUsage(bodyUsage);
     const reportedModel = this.trustedReportedModel(
       input.model,
       json.model,
@@ -1966,7 +1732,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
     finishReason?: string;
     model?: string;
   }> {
-    const res = await this.paidFetch(
+    const res = await this.fetchCompletion(
       `${this.cfg.baseUrl}/responses`,
       {
         method: "POST",
@@ -1988,7 +1754,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       opts.model,
     );
     if (!res.ok) {
-      return this.throwHttpFailure(res, opts.model, ctx);
+      return this.throwHttpFailure(res, opts.model);
     }
     const json = await this.parseResponseJson<{
       output?: { content?: { type?: string; text?: string }[] }[];
@@ -1996,7 +1762,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       status?: string;
       usage?: { input_tokens?: number; output_tokens?: number };
       model?: string;
-    }>(res, ctx, opts.model);
+    }>(res, opts.model);
     const nestedContent = (json.output ?? [])
       .flatMap((item) => item.content ?? [])
       .filter(
@@ -2008,8 +1774,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       inputTokens: json.usage?.input_tokens,
       outputTokens: json.usage?.output_tokens,
     };
-    const settlementUsage = await this.settledUsage(res, bodyUsage, ctx);
-    const usage = this.reconcileBodyUsage(settlementUsage, bodyUsage);
+    const usage = boundedModelUsage(bodyUsage);
     const substitutes = this.substitutesFor(ctx, opts.model);
     const reportedModel = this.trustedReportedModel(
       opts.model,
@@ -2090,7 +1855,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
         role: message.role === "assistant" ? "assistant" : "user",
         content: message.content,
       }));
-    const res = await this.paidFetch(
+    const res = await this.fetchCompletion(
       `${this.cfg.baseUrl}/messages`,
       {
         method: "POST",
@@ -2108,7 +1873,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       opts.model,
     );
     if (!res.ok) {
-      return this.throwHttpFailure(res, opts.model, ctx);
+      return this.throwHttpFailure(res, opts.model);
     }
     const json = await this.parseResponseJson<{
       content?: {
@@ -2120,13 +1885,12 @@ export class OpenAICompatibleProvider implements ModelProvider {
       stop_reason?: string;
       usage?: AnthropicMessageUsage;
       model?: string;
-    }>(res, ctx, opts.model);
+    }>(res, opts.model);
     const bodyUsage = {
       inputTokens: ctx && currentDiscoveryV3OperationScope(ctx) ? anthropicInputTokens(json.usage) : json.usage?.input_tokens,
       outputTokens: json.usage?.output_tokens,
     };
-    const settlementUsage = await this.settledUsage(res, bodyUsage, ctx);
-    const usage = this.reconcileBodyUsage(settlementUsage, bodyUsage);
+    const usage = boundedModelUsage(bodyUsage);
     const substitutes = this.substitutesFor(ctx, opts.model);
     const reportedModel = this.trustedReportedModel(
       opts.model,

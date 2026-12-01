@@ -2,13 +2,11 @@
   "schema_version": "environment-parity-policy/v1",
   "product_source_roots": [
     "apps/api/src",
-    "apps/site-renderer/src",
     "packages/contracts/src",
     "packages/db/src"
   ],
   "product_runtime_manifests": [
     "apps/api/package.json",
-    "apps/site-renderer/package.json",
     "packages/contracts/package.json",
     "packages/db/package.json"
   ],
@@ -58,14 +56,6 @@
       "match_sha256": "sha256:d5b5d387f3dbb366785f1be5591e4d2dcdf01a36871e445f13a70087246409cd",
       "category": "trust",
       "reason": "Development may use a loopback HTTP SaaS/JWKS trust root while retaining the same verifier and claims contract."
-    },
-    {
-      "id": "budget-grant-loopback-jwks-trust-root",
-      "rule": "ENVIRONMENT_BRANCH",
-      "path": "apps/api/src/site-builder/site-build-budget-grant.ts",
-      "match_sha256": "sha256:b0f13b5ff9960d097317de126b9338235e601a31e67630ba9074542274c7faaf",
-      "category": "trust",
-      "reason": "Development and the isolated test process may use loopback HTTP SaaS Budget Grant trust roots while retaining the same asymmetric verifier, claims, scope, amount, and failure contracts."
     },
     {
       "id": "execution-budget-grant-loopback-jwks-trust-root",
@@ -180,22 +170,6 @@
       "reason": "The isolated test process is explicitly unattested and cannot accept managed product work."
     },
     {
-      "id": "image-pipeline-child-production-runtime",
-      "rule": "ENVIRONMENT_BRANCH",
-      "path": "apps/api/src/site-builder/image-pipeline-runner.ts",
-      "match_sha256": "sha256:4c0d28b781de8471789304d465306443a619a8459e9b51763d354701bc9d9ea4",
-      "category": "deployment",
-      "reason": "The product child process is always launched with production runtime semantics from the same managed artifact."
-    },
-    {
-      "id": "renderer-child-production-runtime",
-      "rule": "ENVIRONMENT_BRANCH",
-      "path": "apps/api/src/site-builder/renderer-build.ts",
-      "match_sha256": "sha256:2120ea4610aa57c694af9fd1fca6b88d7901c95a3569f10bdca221275c0cc212",
-      "category": "deployment",
-      "reason": "The product renderer child is always launched with production runtime semantics from the pinned renderer identity."
-    },
-    {
       "id": "development-fast-lane-unattested-worker-trust",
       "rule": "ENVIRONMENT_BRANCH",
       "path": "apps/api/src/runtime/dev-fast-lane.ts",
@@ -247,8 +221,6 @@
     }
   ],
   "forbidden_runtime_dependencies": [
-    "@global/test-support",
-    "@global/site-renderer-visual-harness",
-    "@global/site-builder-eval-runner"
+    "@global/test-support"
   ]
 }

@@ -440,7 +440,6 @@ async function executeControlled(
   ctx: ToolContext,
 ): Promise<ToolResult<unknown>> {
   if (
-    ctx.paidCost !== undefined ||
     typeof ctx.beforePhysicalWire !== "function"
   )
     return denied();

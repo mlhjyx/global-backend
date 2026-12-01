@@ -10,7 +10,7 @@
 本手册用于将历史 SQLite 开发态 Temporal 或分离部署的双 Temporal 实例，平滑收敛至单一 PostgreSQL 16 支撑的 Temporal 服务（[infra/temporal-unified/compose.yml](../../infra/temporal-unified/compose.yml)），并分阶段启用以下三项 M10-PR2 多租户隔离能力：
 
 1. **客户 WorkflowId 租户前缀**：全部新启动的客户工作流统一使用 `ws:<workspaceId>:<type>:<id>`，取消与恢复路径（`cancelRun`、`recoverDemoV0`、`recoverRefurbish`、`workspace-purge`）自动兼容读取历史无前缀 ID。
-2. **双任务队列隔离与每租户并发上限**：通过 `TEMPORAL_DUAL_QUEUE_MODE=split` 将交互型建档/规划/建站路由至 `interactive-onboarding`，批量发现/清扫/导出路由至 `batch-discovery`；所有 worker 均通过 `WORKER_PER_TENANT_MAX_CONCURRENT_ACTIVITIES`（默认 `4`）限制单租户在途活动并发。
+2. **双任务队列隔离与每租户并发上限**：通过 `TEMPORAL_DUAL_QUEUE_MODE=split` 将交互型建档/规划路由至 `interactive-onboarding`，批量发现/清扫/导出路由至 `batch-discovery`；所有 worker 均通过 `WORKER_PER_TENANT_MAX_CONCURRENT_ACTIVITIES`（默认 `4`）限制单租户在途活动并发。
 3. **PayloadCodec（AES-256-GCM）加密与历史正文瘦身**：通过 `TEMPORAL_PAYLOAD_CODEC_KEYS_JSON` + `TEMPORAL_PAYLOAD_CODEC_ACTIVE_KEY_ID` 加密工作流与活动载荷，同时通过 `TEMPORAL_HISTORY_TEXT_MAX_CHARS`（默认 `32000`）截断抓取长文本并脱敏诊断日志中的个人邮箱/LinkedIn 链接。
 
 ## 2. 统一 Postgres Temporal 准备

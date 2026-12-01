@@ -1,6 +1,7 @@
+import { paidOperationKey } from "../common/paid-cost-ledger-contract";
 import { modelBudgetOperationKey } from "./model-budget-operation-identity";
 import { assertPlatformEgressPaidContext, assertPlatformEgressReservation, createPlatformEgressOperation } from "../platform-authority/platform-egress-operation";
-import { Inject, Injectable, Optional } from "@nestjs/common";
+import { Inject, Optional } from "@nestjs/common";
 import { ModelGateway } from "./model-gateway";
 import { ModelRouter } from "./model-router";
 import { ModelProvider } from "./model-provider";
@@ -31,45 +32,9 @@ import {
   ProviderIdentityError,
   ProviderOutputError,
   ProviderOutputUnresolvedError,
-  ProviderSettlementError,
-  ProviderWireInFlightError,
   TaskOutputValidationError,
   isRecoverableModelFailure,
 } from "./providers/provider-output-error";
-import {
-  paidOperationKey,
-  PaidCallDeniedError,
-  PaidOperationUnknownError,
-  type PaidCostMeasurement,
-  type PaidOperationReservation,
-} from "../common/paid-cost-ledger-contract";
-import { MODEL_USAGE_TOKEN_MAXIMUM as SITE_BUILD_DURABLE_TOKEN_MAXIMUM } from "./model-usage-boundary";
-import {
-  modelCostMeasurement,
-  type SiteBuildCostLedger,
-} from "../site-builder/site-build-cost-ledger";
-import type { SiteBuildCostReconciliationCatalog } from "../site-builder/site-build-cost-reconciliation-resolver";
-import {
-  NEW_API_REQUEST_BOUND_RESOLVER_ID,
-  type NewApiRequestBoundSettlementResolverPort,
-} from "./settlement-readback-contract";
-import {
-  restoreSettlementWireIdentity,
-  settlementWireIdentities,
-  settlementWireIdentityForKey,
-  type SettlementDerivationKeyring,
-  type SettlementWireIdentity,
-} from "./settlement-wire-identity";
-import {
-  createProviderTransportObservation,
-  modelSettlementErrorCode,
-  type ProviderGatewayIdState,
-  type ProviderPayloadState,
-} from "./provider-transport-observation";
-import type {
-  GatewaySettlementObservation,
-  PaidModelPhysicalWireRuntime,
-} from "./paid-model-settlement";
 import { modelExecutionReceiptFacts } from "../durable-results/execution-receipt-facts";
 import { parseDurableExecutionReceiptFacts } from "../durable-results/durable-execution-receipt";
 import { centsToMicrousd, usdToMicrousdCeil } from "../tools/microusd";
@@ -126,9 +91,7 @@ import {
 import { MODEL_STRUCTURED_OUTPUT_WIRE_UPPER_BOUND } from "./model-execution-envelope";
 import { snapshotVisionReviewInput } from "./vision-review-input";
 import {
-  canonicalReportedModelIdentifier,
   hasTrustedModelIdentity,
-  resolveReportedModelIdentity,
 } from "./model-identity";
 import { CANDIDATE_GATEWAY_VISION_TRANSPORTS } from "./model-transports";
 import {
@@ -136,7 +99,6 @@ import {
   parseModelIdentitySubstitutes,
   type ModelIdentitySubstitutes,
 } from "./model-identity-substitutes";
-import { boundedModelUsage } from "./model-usage-boundary";
 import { assertPlatformEgressFenceAvailable } from "../platform-authority/platform-egress-fence";
 import type { LegacyExecutionBudgetMode } from "../execution-budget/legacy-execution-budget-mode";
 import {
@@ -153,10 +115,6 @@ import {
   TENANT_DAILY_COST_BREAKER,
   type TenantDailyCostBreaker,
 } from "./tenant-daily-cost-breaker";
-
-type FrozenSettlementContext = NonNullable<
-  ReturnType<SiteBuildCostReconciliationCatalog["resolveContext"]>
->;
 
 /**
  * Only this gateway may admit a substitute identity (D14). A caller that
@@ -261,17 +219,6 @@ export class RouterModelGateway extends ModelGateway {
   );
   budgetStore: BudgetStore;
 
-  /** Worker installs the durable R4-B ledger; paid contexts fail closed without it. */
-  paidLedger?: SiteBuildCostLedger;
-  /**
-   * Versioned product pricing/channel catalog. Absence never fabricates an
-   * exact amount: output remains conservatively charged and reconciliation is
-   * UNRESOLVED until trusted product configuration is installed.
-   */
-  costReconciliationCatalog?: SiteBuildCostReconciliationCatalog;
-  /** Strict startup snapshots required by every new paid physical wire. */
-  settlementDerivationKeyring?: SettlementDerivationKeyring;
-  settlementReadbackResolver?: NewApiRequestBoundSettlementResolverPort;
   discoveryV3SettlementReadback?: DiscoveryV3GatewayReadbackRuntime;
   legacyBudgetMode?: LegacyExecutionBudgetMode;
   maxBypassModelCallsPerAccount?: number;
@@ -415,7 +362,7 @@ export class RouterModelGateway extends ModelGateway {
     return this.run("generateText", input, ctx, async (p, runCtx, signal) =>
       p.generateText(
         signal ? { ...input, signal } : input,
-        await this.withPhysicalWire(runCtx, 1),
+        runCtx,
       ),
     );
   }
@@ -435,7 +382,7 @@ export class RouterModelGateway extends ModelGateway {
       }
       return p.generateChatWithTools(
         signal ? { ...input, signal } : input,
-        await this.withPhysicalWire(runCtx, 1),
+        runCtx,
       );
     });
   }
@@ -467,7 +414,7 @@ export class RouterModelGateway extends ModelGateway {
       };
       const first = await p.generateStructured<T>(
         scopedInput,
-        await this.withPhysicalWire(runCtx, 1),
+        runCtx,
       );
       const initialSettlementUnknown = first.usage?.gatewaySettlements?.some(
         (observation) => observation.status === "unknown",
@@ -511,36 +458,14 @@ export class RouterModelGateway extends ModelGateway {
       }
       // 修复重试：schema 或任务硬门只共享这唯一一次调用，绝不形成开放循环。
       let repair: ModelResult<T>;
-      let repairCtx: AiContext;
-      try {
-        if (runCtx.authorizeExternalAction) {
-          await this.assertExternalActionAuthorized(runCtx, first.usage, {
-            callCount: 1,
-            provider: first.provider,
-            model: first.model,
-            reportedModel: first.reportedModel,
-            modelResolutionSource: first.modelResolutionSource,
-          });
-        }
-        repairCtx = await this.withPhysicalWire(runCtx, 2);
-      } catch (err) {
-        if (err instanceof ExternalActionDeniedError) throw err;
-        // Allocation precedes Provider invocation. Even if the allocation DB
-        // commit/ACK is ambiguous, there is still exactly one known physical
-        // Provider call and this execution must never send attempt two.
-        throw new ProviderOutputUnresolvedError(
-          "repair preparation failed before provider dispatch",
-          first.usage,
-          {
-            reasonCode: "STRUCTURED_OUTPUT_REPAIR_PREPARATION_FAILED",
-            cause: err,
-            callCount: 1,
-            provider: first.provider,
-            model: first.model,
-            reportedModel: first.reportedModel,
-            modelResolutionSource: first.modelResolutionSource,
-          },
-        );
+      if (runCtx.authorizeExternalAction) {
+        await this.assertExternalActionAuthorized(runCtx, first.usage, {
+          callCount: 1,
+          provider: first.provider,
+          model: first.model,
+          reportedModel: first.reportedModel,
+          modelResolutionSource: first.modelResolutionSource,
+        });
       }
       try {
         repair = await p.generateStructured<T>(
@@ -553,20 +478,10 @@ export class RouterModelGateway extends ModelGateway {
               repairReason,
             ),
           },
-          repairCtx,
+          runCtx,
         );
       } catch (err) {
-        // Neither is a verdict on the repair answer. A compliance denial is
-        // terminal; a repair wire that left ALLOCATED before this execution
-        // could send it (another worker or the recovery sweep holds it) must
-        // reach the paid in-flight handler as is, so the operation is left
-        // to that owner and never settled here.
-        if (
-          err instanceof ExternalActionDeniedError ||
-          err instanceof ProviderWireInFlightError
-        ) {
-          throw err;
-        }
+        if (err instanceof ExternalActionDeniedError) throw err;
         // A repair that answered unusably again is one bad item; a repair that
         // failed any other way (transport, network) has an unknown outcome.
         const RepairFailure = isRecoverableModelFailure(err)
@@ -639,7 +554,6 @@ export class RouterModelGateway extends ModelGateway {
     if (
       snapshot.images.some(
         (image) =>
-          image.materialClass === "workspace_site_screenshot" &&
           image.workspaceId !== ctx.workspaceId,
       )
     ) {
@@ -648,7 +562,7 @@ export class RouterModelGateway extends ModelGateway {
     return this.run("reviewVision", snapshot, ctx, async (provider, runCtx) => {
       const result = await provider.reviewVision<T>(
         snapshot,
-        await this.withPhysicalWire(runCtx, 1),
+        runCtx,
       );
       if (
         result.modelResolutionSource !== "upstream_response" ||
@@ -755,9 +669,6 @@ export class RouterModelGateway extends ModelGateway {
     const taskSignal = withTaskTimeoutSignal(input.signal, resolveModelTaskTimeoutMs(registeredTask?.timeoutMs, bypassBudget));
     const baseCents = input.maxCostCents ?? registeredTask?.maxCostCents ?? DEFAULT_LLM_EST_CENTS;
     const reserveCents = op === "generateStructured" ? baseCents * MODEL_STRUCTURED_OUTPUT_WIRE_UPPER_BOUND : baseCents;
-    if (ctx.paidCost) {
-      return this.runPersistent(op, input, ctx, chain, (provider, runCtx) => call(provider, runCtx, taskSignal), reserveCents);
-    }
     const substitutes = registeredTask?.acceptsModelSubstitute === true ? filterJudgeSubstitutes(input.task, deploymentSubstitutes) : [];
     const callCtx: AiContext = substitutes.length > 0 ? { ...ctx, modelIdentitySubstitutes: substitutes } : ctx;
     const accountKey = ctx.runId ?? ctx.workspaceId;
@@ -824,7 +735,6 @@ export class RouterModelGateway extends ModelGateway {
           latencyMs: 0,
           correlationId: ctx.correlationId,
           runId: ctx.runId,
-          modelPolicy: ctx.modelPolicy,
         });
       }
       throw err;
@@ -938,7 +848,6 @@ export class RouterModelGateway extends ModelGateway {
         ...traceUsageFields(failedUsage),
         correlationId: ctx.correlationId,
         runId: ctx.runId,
-        modelPolicy: ctx.modelPolicy,
         // Durable link from this failure to its ledger row and what became of it.
         budgetOperationId: reservation.operationId,
         budgetDisposition: controlDenial
@@ -985,7 +894,6 @@ export class RouterModelGateway extends ModelGateway {
         outputTokens: result.usage?.outputTokens,
         correlationId: ctx.correlationId,
         runId: ctx.runId,
-        modelPolicy: ctx.modelPolicy,
         budgetOperationId: reservation.operationId,
         budgetDisposition: "SETTLED_NO_RESULT" as const,
       });
@@ -1063,7 +971,6 @@ export class RouterModelGateway extends ModelGateway {
           outputTokens: result.usage?.outputTokens,
           correlationId: ctx.correlationId,
           runId: ctx.runId,
-          modelPolicy: ctx.modelPolicy,
           budgetOperationId: reservation.operationId,
           budgetDisposition: 'RESERVED_SETTLE_FAILED',
         });
@@ -1094,7 +1001,6 @@ export class RouterModelGateway extends ModelGateway {
       costUsd: result.usage?.costUsd,
       correlationId: ctx.correlationId,
       runId: ctx.runId,
-      modelPolicy: ctx.modelPolicy,
     });
     recordTenantDailyCostObserved(this.dailyCostBreaker, ctx, result);
     if (returnedResult.durableReceipt) {
@@ -1135,720 +1041,6 @@ export class RouterModelGateway extends ModelGateway {
     }
   }
 
-  private pricedSettlementMicrousd(
-    context: FrozenSettlementContext,
-    inputTokens: number,
-    outputTokens: number,
-  ): number | null {
-    const numerator =
-      BigInt(inputTokens) *
-        BigInt(context.inputPriceMicrounitsPerMillionTokens) +
-      BigInt(outputTokens) *
-        BigInt(context.outputPriceMicrounitsPerMillionTokens);
-    const denominator = 1_000_000_000_000n;
-    const cost =
-      (numerator * BigInt(context.ledgerMicrousdPerPricingUnit) +
-        denominator -
-        1n) /
-      denominator;
-    return cost <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(cost) : null;
-  }
-
-  private unknownPhysicalWireObservation(input: {
-    identity: SettlementWireIdentity;
-    reason: Extract<
-      GatewaySettlementObservation,
-      { status: "unknown" }
-    >["reason"];
-    finalPhase:
-      | "gateway_unavailable"
-      | "upstream_ack_unknown"
-      | "payload_unavailable"
-      | "gateway_log_missing"
-      | "gateway_log_unavailable"
-      | "gateway_log_invalid"
-      | "database_ack_unknown";
-    gatewayIdState: ProviderGatewayIdState;
-    payloadState: ProviderPayloadState;
-    readbackProbes?: Extract<
-      Awaited<ReturnType<NewApiRequestBoundSettlementResolverPort["resolve"]>>,
-      { status: "unknown" }
-    >["readbackProbes"];
-  }): GatewaySettlementObservation {
-    return {
-      status: "unknown",
-      physicalWireAttempt: input.identity.physicalWireAttempt,
-      resolverId: NEW_API_REQUEST_BOUND_RESOLVER_ID,
-      reason: input.reason,
-      transportObservation: createProviderTransportObservation({
-        physicalWireAttempt: input.identity.physicalWireAttempt,
-        finalPhase: input.finalPhase,
-        gatewayIdState: input.gatewayIdState,
-        upstreamIdState: "unknown",
-        payloadState: input.payloadState,
-        readbackProbes: input.readbackProbes ?? [],
-      }),
-    };
-  }
-
-  private async physicalWireRuntime(input: {
-    scope: PaidOperationReservation;
-    wireAttemptId: string;
-    identity: SettlementWireIdentity;
-    context: FrozenSettlementContext;
-  }): Promise<PaidModelPhysicalWireRuntime> {
-    const ledger = this.paidLedger!;
-    const resolver = this.settlementReadbackResolver!;
-    const runtime: PaidModelPhysicalWireRuntime = {
-      identity: input.identity,
-      begin: () =>
-        ledger.beginModelPhysicalWire({
-          workspaceId: input.scope.workspaceId,
-          wireAttemptId: input.wireAttemptId,
-          fenceToken: input.scope.fenceToken,
-        }),
-      resolve: async (transportInput) => {
-        const readback = await resolver.resolve({
-          requestId: input.identity.requestId,
-          nonce: input.identity.nonce,
-          alias: input.context.alias,
-          protocol: input.context.protocol,
-          expectedChannelId: input.context.expectedChannelId,
-          usage: transportInput.usage,
-          maxOutputTokens: input.context.maxOutputTokensPerCall,
-          maximumQuotaPoints: input.context.gatewayCredentialQuotaCapPoints,
-          maximumProbeCount: 1,
-          probeAuthority: {
-            claim: (sequence) =>
-              ledger.claimModelReadbackProbe({
-                workspaceId: input.scope.workspaceId,
-                wireAttemptId: input.wireAttemptId,
-                sequence,
-              }),
-            record: ({ probeId, probe, observedAt }) =>
-              ledger.recordModelReadbackProbe({
-                workspaceId: input.scope.workspaceId,
-                probeId,
-                probe,
-                observedAt,
-              }),
-          },
-        });
-
-        let observation: GatewaySettlementObservation;
-        if (
-          readback.status === "settled" &&
-          transportInput.payloadState === "available" &&
-          !transportInput.upstreamAckUnknown
-        ) {
-          const costMicrousd = this.pricedSettlementMicrousd(
-            input.context,
-            readback.inputTokens,
-            readback.outputTokens,
-          );
-          observation =
-            costMicrousd === null
-              ? this.unknownPhysicalWireObservation({
-                  identity: input.identity,
-                  reason: "log_invalid",
-                  finalPhase: "gateway_log_invalid",
-                  gatewayIdState: transportInput.gatewayIdState,
-                  payloadState: transportInput.payloadState,
-                  readbackProbes: readback.readbackProbes,
-                })
-              : {
-                  status: "settled",
-                  physicalWireAttempt: input.identity.physicalWireAttempt,
-                  resolverId: NEW_API_REQUEST_BOUND_RESOLVER_ID,
-                  alias: input.context.alias,
-                  protocol: input.context.protocol,
-                  channelId: readback.channelId,
-                  basis: "openox_catalog_token_pricing",
-                  quota: readback.quota,
-                  costMicrousd,
-                  inputTokens: readback.inputTokens,
-                  outputTokens: readback.outputTokens,
-                  upstreamIdState: readback.upstreamIdState,
-                  transportObservation: createProviderTransportObservation({
-                    physicalWireAttempt: input.identity.physicalWireAttempt,
-                    finalPhase: "gateway_request_id_observed",
-                    gatewayIdState: transportInput.gatewayIdState,
-                    upstreamIdState: readback.upstreamIdState,
-                    payloadState: "available",
-                    readbackProbes: readback.readbackProbes,
-                  }),
-                };
-        } else {
-          const payloadUnavailable =
-            transportInput.payloadState !== "available";
-          const finalPhase = payloadUnavailable
-            ? "payload_unavailable"
-            : transportInput.upstreamAckUnknown
-              ? "upstream_ack_unknown"
-              : readback.status === "unknown" &&
-                  readback.reason === "gateway_log_missing"
-                ? "gateway_log_missing"
-                : readback.status === "unknown" &&
-                    readback.reason === "gateway_log_unavailable"
-                  ? "gateway_log_unavailable"
-                  : "gateway_log_invalid";
-          const reason = payloadUnavailable
-            ? "payload_unavailable"
-            : transportInput.upstreamAckUnknown
-              ? "upstream_ack_unknown"
-              : readback.status === "unknown"
-                ? readback.reason === "request_id_missing" ||
-                  readback.reason === "nonce_missing"
-                  ? "gateway_unavailable"
-                  : readback.reason
-                : "payload_unavailable";
-          observation = this.unknownPhysicalWireObservation({
-            identity: input.identity,
-            reason,
-            finalPhase,
-            gatewayIdState: transportInput.gatewayIdState,
-            payloadState: transportInput.payloadState,
-            readbackProbes: readback.readbackProbes,
-          });
-        }
-
-        const observedAt = new Date();
-        try {
-          if (
-            observation.status === "settled" &&
-            readback.status === "settled"
-          ) {
-            await ledger.recordModelPhysicalWireReceipt({
-              workspaceId: input.scope.workspaceId,
-              wireAttemptId: input.wireAttemptId,
-              observation,
-              receiptDigest: readback.receiptDigest,
-              observedAt,
-            });
-          }
-          await ledger.finalizeModelPhysicalWire({
-            workspaceId: input.scope.workspaceId,
-            wireAttemptId: input.wireAttemptId,
-            observation,
-            observedAt,
-          });
-          return observation;
-        } catch {
-          return this.unknownPhysicalWireObservation({
-            identity: input.identity,
-            reason: "database_ack_unknown",
-            finalPhase: "database_ack_unknown",
-            gatewayIdState: transportInput.gatewayIdState,
-            payloadState: transportInput.payloadState,
-            readbackProbes: readback.readbackProbes,
-          });
-        }
-      },
-    };
-    return Object.freeze(runtime);
-  }
-
-  private async withPhysicalWire(
-    ctx: AiContext,
-    attempt: 1 | 2,
-  ): Promise<AiContext> {
-    if (!ctx.paidCost) return ctx;
-    const runtime =
-      attempt === 1
-        ? ctx.paidCost.settlementPhysicalWire
-        : await ctx.paidCost.allocateSettlementRepairWire?.();
-    if (!runtime || runtime.identity.physicalWireAttempt !== attempt) {
-      throw new PaidCallDeniedError("MODEL_WIRE_RUNTIME_UNAVAILABLE");
-    }
-    return {
-      ...ctx,
-      paidCost: {
-        ...ctx.paidCost,
-        settlementPhysicalWire: runtime,
-      },
-    };
-  }
-
-  private async runPersistent<T>(
-    op: ModelOp,
-    input: {
-      task: string;
-      model?: string;
-      maxCostCents?: number;
-      maxTokens?: number;
-      prompt?: string;
-      system?: string;
-      schema?: Record<string, unknown>;
-      signal?: AbortSignal;
-      messages?: readonly ChatMessage[];
-      tools?: readonly ChatToolDefinition[];
-    },
-    ctx: AiContext,
-    chain: readonly ModelProvider[],
-    call: (
-      provider: ModelProvider,
-      runCtx: AiContext,
-    ) => Promise<ModelResult<T>>,
-    reserveCents: number,
-  ): Promise<ModelResult<T>> {
-    const paid = ctx.paidCost!;
-    if (
-      !this.paidLedger ||
-      !ctx.runId ||
-      !this.costReconciliationCatalog ||
-      !this.settlementDerivationKeyring ||
-      !this.settlementReadbackResolver
-    ) {
-      throw new PaidCallDeniedError("PERSISTENT_LEDGER_UNAVAILABLE");
-    }
-    for (const [providerIndex, provider] of chain.entries()) {
-      const requestedModel = input.model ?? "provider-default";
-      const settlementContext =
-        this.costReconciliationCatalog?.resolveContext({
-          providerId: provider.id,
-          taskId: input.task,
-          alias: requestedModel,
-          maxOutputTokens: input.maxTokens,
-        }) ?? null;
-      if (!settlementContext || !input.maxTokens) {
-        throw new PaidCallDeniedError(
-          "COST_RECONCILIATION_CONTEXT_UNAVAILABLE",
-        );
-      }
-      const operationKey = paidOperationKey([
-        ctx.runId,
-        paid.scopeKey,
-        op,
-        provider.id,
-        String(providerIndex),
-        requestedModel,
-      ]);
-      const maximumWireCalls =
-        op === "generateStructured"
-          ? (MODEL_STRUCTURED_OUTPUT_WIRE_UPPER_BOUND as 2)
-          : (1 as const);
-      const candidateFirstIdentity = settlementWireIdentities(
-        this.settlementDerivationKeyring,
-        operationKey,
-        1,
-      )[0]!;
-      const promptUtf8Bytes = Buffer.byteLength(
-        `${input.system ?? ""}\0${input.prompt ?? ""}\0${
-          input.schema ? JSON.stringify(input.schema) : ""
-        }\0${input.messages ? JSON.stringify(input.messages) : ""}\0${
-          input.tools ? JSON.stringify(input.tools) : ""
-        }`,
-        "utf8",
-      );
-      const scope: PaidOperationReservation = {
-        workspaceId: ctx.workspaceId,
-        siteId: paid.siteId,
-        buildRunId: ctx.runId,
-        taskAttemptId: paid.taskAttemptId,
-        fenceToken: paid.fenceToken,
-        operationKey,
-        kind: "model",
-        taskId: input.task,
-        subject: `${requestedModel}@${provider.id}`,
-        reservationMicrousd: reserveCents * 10_000,
-        meta: {
-          op,
-          provider: provider.id,
-          requestedModel,
-          ...(ctx.modelPolicy ? { modelPolicy: ctx.modelPolicy } : {}),
-        },
-      };
-      let decision;
-      try {
-        decision = await this.paidLedger.reserveModelOperation({
-          ...scope,
-          kind: "model",
-          wire: {
-            wireIdentity: candidateFirstIdentity,
-            protocol: settlementContext.protocol,
-            requestedAlias: settlementContext.alias,
-            expectedChannelId: settlementContext.expectedChannelId,
-            promptUtf8Bytes,
-            maximumWireCalls,
-            actualMaxOutputTokens: input.maxTokens,
-            catalogMaxOutputTokens: settlementContext.maxOutputTokensPerCall,
-            maximumQuotaPoints:
-              settlementContext.gatewayCredentialQuotaCapPoints,
-            catalogId: settlementContext.catalogId,
-            catalogSha256: settlementContext.catalogSha256,
-            pricingSnapshotSha256: settlementContext.pricingSnapshotSha256,
-            inputPriceMicrounitsPerMillionTokens:
-              settlementContext.inputPriceMicrounitsPerMillionTokens,
-            outputPriceMicrounitsPerMillionTokens:
-              settlementContext.outputPriceMicrounitsPerMillionTokens,
-            ledgerMicrousdPerPricingUnit:
-              settlementContext.ledgerMicrousdPerPricingUnit,
-          },
-        });
-      } catch (error) {
-        if (error instanceof PaidCallDeniedError) {
-          this.trace?.record({
-            workspaceId: ctx.workspaceId,
-            task: input.task,
-            op,
-            provider: "budget-gate",
-            model: requestedModel,
-            status: "ERROR",
-            errorMessage: `paid call denied before execution: ${error.decision}`,
-            latencyMs: 0,
-            correlationId: ctx.correlationId,
-            runId: ctx.runId,
-            modelPolicy: ctx.modelPolicy,
-          });
-        }
-        throw error;
-      }
-      if (decision.kind === "replay") {
-        if (
-          decision.status === "SUCCEEDED" &&
-          decision.result &&
-          Object.prototype.hasOwnProperty.call(decision.result, "data")
-        ) {
-          return decision.result as unknown as ModelResult<T>;
-        }
-        if (decision.status === "SUCCEEDED") {
-          throw new PaidOperationUnknownError(
-            scope.operationKey,
-            "DURABLE_REPLAY_UNAVAILABLE",
-          );
-        }
-        throw new PaidOperationUnknownError(
-          scope.operationKey,
-          decision.errorCode ?? `RECORDED_${decision.status}`,
-        );
-      }
-
-      const started = Date.now();
-      let result: ModelResult<T>;
-      const firstIdentity = restoreSettlementWireIdentity(
-        this.settlementDerivationKeyring,
-        operationKey,
-        decision.wireIdentity,
-      );
-      if (!firstIdentity || firstIdentity.physicalWireAttempt !== 1) {
-        throw new PaidCallDeniedError("MODEL_WIRE_IDENTITY_UNAVAILABLE");
-      }
-      const firstRuntime = await this.physicalWireRuntime({
-        scope,
-        wireAttemptId: decision.wireAttemptId,
-        identity: firstIdentity,
-        context: settlementContext,
-      });
-      const executionCtx: AiContext = {
-        ...ctx,
-        paidCost: {
-          ...paid,
-          settlementPhysicalWire: firstRuntime,
-          allocateSettlementRepairWire: async () => {
-            const candidateSecondIdentity = settlementWireIdentityForKey(
-              this.settlementDerivationKeyring!,
-              {
-                operationKey,
-                physicalWireAttempt: 2,
-                derivationKeyId: firstIdentity.derivationKeyId,
-              },
-            );
-            if (!candidateSecondIdentity) {
-              throw new PaidCallDeniedError("MODEL_WIRE_IDENTITY_UNAVAILABLE");
-            }
-            const allocated = await this.paidLedger!.allocateModelPhysicalWire({
-              scope,
-              spendId: decision.spendId,
-              wireIdentity: candidateSecondIdentity,
-            });
-            const secondIdentity = restoreSettlementWireIdentity(
-              this.settlementDerivationKeyring!,
-              operationKey,
-              allocated.wireIdentity,
-            );
-            if (
-              !secondIdentity ||
-              secondIdentity.physicalWireAttempt !== 2 ||
-              secondIdentity.derivationKeyId !== firstIdentity.derivationKeyId
-            ) {
-              throw new PaidCallDeniedError("MODEL_WIRE_IDENTITY_UNAVAILABLE");
-            }
-            return this.physicalWireRuntime({
-              scope,
-              wireAttemptId: allocated.wireAttemptId,
-              identity: secondIdentity,
-              context: settlementContext,
-            });
-          },
-        },
-      };
-      try {
-        if (executionCtx.authorizeExternalAction) {
-          await this.assertExternalActionAuthorized(executionCtx);
-        }
-        result = await call(provider, executionCtx);
-        result = result.usage
-          ? { ...result, usage: boundedModelUsage(result.usage) }
-          : result;
-        const safeReportedModel = canonicalReportedModelIdentifier(
-          result.reportedModel,
-        );
-        const trustedReportedModel = safeReportedModel
-          ? resolveReportedModelIdentity(
-              requestedModel,
-              safeReportedModel,
-              settlementContext.protocol,
-            )
-          : undefined;
-        if (
-          result.provider !== provider.id ||
-          result.model !== requestedModel ||
-          (result.reportedModel !== undefined &&
-            trustedReportedModel !== requestedModel) ||
-          (result.modelResolutionSource === "upstream_response" &&
-            trustedReportedModel !== requestedModel)
-        ) {
-          throw new ProviderIdentityError(
-            "MODEL_IDENTITY_MISMATCH",
-            result.usage,
-            {
-              provider: provider.id,
-              model: requestedModel,
-              ...(trustedReportedModel === requestedModel && safeReportedModel
-                ? { reportedModel: safeReportedModel }
-                : {}),
-              modelResolutionSource: "requested_fallback",
-            },
-          );
-        }
-      } catch (error) {
-        if (error instanceof ProviderWireInFlightError) {
-          this.trace?.record({
-            workspaceId: ctx.workspaceId,
-            task: input.task,
-            op,
-            provider: provider.id,
-            model: requestedModel,
-            status: "ERROR",
-            errorMessage: error.errorCode,
-            latencyMs: Date.now() - started,
-            correlationId: ctx.correlationId,
-            runId: ctx.runId,
-            modelPolicy: ctx.modelPolicy,
-          });
-          throw new PaidOperationUnknownError(
-            scope.operationKey,
-            error.errorCode,
-          );
-        }
-        const providerError =
-          error instanceof ProviderOutputError ? error : null;
-        if (providerError?.callCount === 0 && !providerError.usage) {
-          await this.paidLedger.finalizeModelPhysicalWireNotDispatched({
-            workspaceId: scope.workspaceId,
-            wireAttemptId: decision.wireAttemptId,
-          });
-          const suppressionDenied = error instanceof ExternalActionDeniedError;
-          await this.settlePersistentOperation({
-            scope,
-            status: "RELEASED",
-            measurement: this.notIncurredModelMeasurement(
-              suppressionDenied
-                ? "suppression_action_gate"
-                : "provider_pre_dispatch_unavailable",
-            ),
-            meta: {
-              provider: provider.id,
-              requestedModel,
-            },
-            errorCode: suppressionDenied
-              ? "SUPPRESSION_ACTION_GATE"
-              : error instanceof ProviderSettlementError
-                ? error.errorCode
-                : "PROVIDER_PRE_DISPATCH_UNAVAILABLE",
-          });
-          this.trace?.record({
-            workspaceId: ctx.workspaceId,
-            task: input.task,
-            op,
-            provider: provider.id,
-            model: requestedModel,
-            status: "ERROR",
-            errorMessage: this.safeProviderErrorCode(error),
-            latencyMs: Date.now() - started,
-            correlationId: ctx.correlationId,
-            runId: ctx.runId,
-            modelPolicy: ctx.modelPolicy,
-          });
-          throw error;
-        }
-        const providerSettlementUnknown =
-          providerError?.usage?.gatewaySettlements?.some(
-            (observation) => observation.status === "unknown",
-          );
-        const lastUnknownSettlement = providerError?.usage?.gatewaySettlements
-          ?.filter((observation) => observation.status === "unknown")
-          .at(-1);
-        const unknownSettlementErrorCode = lastUnknownSettlement
-          ? modelSettlementErrorCode(
-              lastUnknownSettlement.transportObservation,
-              lastUnknownSettlement.reason,
-            )
-          : "MODEL_SETTLEMENT_GATEWAY_UNAVAILABLE";
-        const measurement = providerSettlementUnknown
-          ? this.unknownModelMeasurement(
-              scope.reservationMicrousd,
-              providerError!.usage,
-              providerError!.callCount,
-            )
-          : providerError?.usage
-            ? modelCostMeasurement({
-                taskId: input.task,
-                requestedModel,
-                resolvedModel: providerError.model,
-                usage: providerError.usage,
-                callCount: providerError.callCount,
-                reservationMicrousd: scope.reservationMicrousd,
-              })
-            : this.unknownModelMeasurement(
-                scope.reservationMicrousd,
-                undefined,
-                providerError?.callCount,
-              );
-        const safeReportedModel = canonicalReportedModelIdentifier(
-          providerError?.reportedModel,
-        );
-        const trustedReportedModel =
-          safeReportedModel &&
-          resolveReportedModelIdentity(
-            requestedModel,
-            safeReportedModel,
-            settlementContext.protocol,
-          ) === requestedModel
-            ? safeReportedModel
-            : undefined;
-        const trustedResolvedModel =
-          providerError?.model === requestedModel ? requestedModel : undefined;
-        await this.settlePersistentOperation({
-          scope,
-          status: measurement.basis === "unknown" ? "UNKNOWN" : "FAILED",
-          measurement,
-          meta: {
-            provider: provider.id,
-            requestedModel,
-            ...(trustedResolvedModel
-              ? { resolvedModel: trustedResolvedModel }
-              : {}),
-            ...(trustedReportedModel
-              ? { reportedModel: trustedReportedModel }
-              : {}),
-            ...(trustedResolvedModel && providerError?.modelResolutionSource
-              ? {
-                  modelResolutionSource: providerError.modelResolutionSource,
-                }
-              : {}),
-          },
-          errorCode:
-            error instanceof ExternalActionDeniedError
-              ? "SUPPRESSION_ACTION_GATE"
-              : error instanceof ProviderSettlementError
-                ? error.errorCode
-                : measurement.basis === "unknown"
-                  ? unknownSettlementErrorCode
-                  : providerError
-                    ? "PROVIDER_OUTPUT_ERROR"
-                    : "PROVIDER_CALL_ERROR",
-        });
-        this.trace?.record({
-          workspaceId: ctx.workspaceId,
-          task: input.task,
-          op,
-          provider: provider.id,
-          model: requestedModel,
-          status: "ERROR",
-          errorMessage: this.safeProviderErrorCode(error),
-          latencyMs: Date.now() - started,
-          ...traceUsageFields(providerError?.usage),
-          correlationId: ctx.correlationId,
-          runId: ctx.runId,
-          modelPolicy: ctx.modelPolicy,
-        });
-        recordTenantDailyCostObserved(this.dailyCostBreaker, ctx, providerError, !(error instanceof ExternalActionDeniedError));
-        throw error;
-      }
-
-      // Keep provider execution and success settlement in separate failure
-      // domains: a database ACK failure must never be rewritten as a provider
-      // failure (which would double-settle or trigger a second paid call).
-      const measurement = modelCostMeasurement({
-        taskId: input.task,
-        requestedModel,
-        resolvedModel: result.model,
-        usage: result.usage,
-        callCount: result.callCount,
-        reservationMicrousd: scope.reservationMicrousd,
-      });
-      let durableResult: Record<string, unknown> | undefined;
-      try {
-        durableResult = paid.durableReplayResult?.(
-          result as unknown as Record<string, unknown>,
-        );
-      } catch (error) {
-        await this.settlePersistentOperation({
-          scope,
-          status: "FAILED",
-          measurement,
-          meta: {
-            provider: result.provider,
-            requestedModel,
-            resolvedModel: result.model,
-            ...(result.reportedModel
-              ? { reportedModel: result.reportedModel }
-              : {}),
-            ...(result.modelResolutionSource
-              ? { modelResolutionSource: result.modelResolutionSource }
-              : {}),
-          },
-          errorCode: "DURABLE_REPLAY_REJECTED",
-        });
-        throw error;
-      }
-      await this.settlePersistentOperation({
-        scope,
-        status: "SUCCEEDED",
-        measurement,
-        result: durableResult,
-        meta: {
-          provider: result.provider,
-          requestedModel,
-          resolvedModel: result.model,
-          ...(result.reportedModel
-            ? { reportedModel: result.reportedModel }
-            : {}),
-          ...(result.modelResolutionSource
-            ? { modelResolutionSource: result.modelResolutionSource }
-            : {}),
-        },
-      });
-      this.trace?.record({
-        workspaceId: ctx.workspaceId,
-        task: input.task,
-        op,
-        provider: result.provider,
-        model: result.model,
-        status: "OK",
-        latencyMs: Date.now() - started,
-        ...traceUsageFields(result.usage),
-        correlationId: ctx.correlationId,
-        runId: ctx.runId,
-        modelPolicy: ctx.modelPolicy,
-      });
-      recordTenantDailyCostObserved(this.dailyCostBreaker, ctx, result);
-      return result;
-    }
-    throw new Error(`all paid providers failed for ${input.task}`);
-  }
-
   private async assertExternalActionAuthorized(
     ctx: AiContext,
     usage?: ModelUsage,
@@ -1868,161 +1060,5 @@ export class RouterModelGateway extends ModelGateway {
       throw new ExternalActionDeniedError(usage, { ...provenance, cause });
     }
     throw new ExternalActionDeniedError(usage, provenance);
-  }
-
-  private notIncurredModelMeasurement(reason: string): PaidCostMeasurement {
-    return {
-      basis: "not_incurred",
-      budgetChargeMicrousd: 0,
-      reportedCostMicrousd: null,
-      calculatedCostMicrousd: null,
-      estimatedCostMicrousd: null,
-      inputTokens: null,
-      outputTokens: null,
-      callCount: 0,
-      meta: { reason },
-    };
-  }
-
-  private safeProviderErrorCode(error: unknown): string {
-    if (error instanceof ProviderSettlementError) return error.errorCode;
-    if (error instanceof ProviderWireInFlightError) return error.errorCode;
-    if (error instanceof ExternalActionDeniedError) {
-      return "SUPPRESSION_ACTION_GATE";
-    }
-    if (error instanceof ProviderIdentityError)
-      return "MODEL_IDENTITY_MISMATCH";
-    if (error instanceof ProviderOutputError) return "PROVIDER_OUTPUT_ERROR";
-    return "PROVIDER_CALL_ERROR";
-  }
-
-  private unknownModelMeasurement(
-    reservationMicrousd: number,
-    usage?: ModelUsage,
-    callCount = 1,
-  ): PaidCostMeasurement {
-    return {
-      basis: "unknown",
-      budgetChargeMicrousd: reservationMicrousd,
-      reportedCostMicrousd: null,
-      calculatedCostMicrousd: null,
-      estimatedCostMicrousd: null,
-      inputTokens:
-        Number.isSafeInteger(usage?.inputTokens) &&
-        usage!.inputTokens! >= 0 &&
-        usage!.inputTokens! <= SITE_BUILD_DURABLE_TOKEN_MAXIMUM
-          ? usage!.inputTokens!
-          : null,
-      outputTokens:
-        Number.isSafeInteger(usage?.outputTokens) &&
-        usage!.outputTokens! >= 0 &&
-        usage!.outputTokens! <= SITE_BUILD_DURABLE_TOKEN_MAXIMUM
-          ? usage!.outputTokens!
-          : null,
-      callCount: Math.max(1, Math.floor(callCount)),
-      meta: {
-        reason: "model_output_or_ack_unavailable",
-        // 这里只保留闭合 resolver/transport/probe 状态；可恢复 request identity
-        // 只存在于专用 provider-wire authority 表，绝不进入 Spend meta 或再次 dispatch。
-        ...(usage?.gatewaySettlements?.length
-          ? { gatewaySettlements: [...usage.gatewaySettlements] }
-          : {}),
-      },
-    };
-  }
-
-  private async settlePersistentOperation(
-    input: Parameters<SiteBuildCostLedger["settleOperation"]>[0],
-  ): Promise<void> {
-    const disablePaidCallsReason =
-      input.measurement.basis === "unknown"
-        ? (input.errorCode ?? "MODEL_SETTLEMENT_GATEWAY_UNAVAILABLE")
-        : undefined;
-    const settlement = {
-      ...input,
-      ...(disablePaidCallsReason ? { disablePaidCallsReason } : {}),
-    };
-    const settle = () => this.paidLedger!.settleOperation(settlement);
-    let decision: string;
-    let retried = false;
-    try {
-      decision = await settle();
-    } catch {
-      retried = true;
-      try {
-        // The operation key and every settlement byte are unchanged. A second
-        // database-only call recovers commit-before-ACK without another model
-        // wire.
-        decision = await settle();
-      } catch (error) {
-        return this.freezeUnknownSettlement(
-          input.scope,
-          error instanceof PaidOperationUnknownError
-            ? error.errorCode
-            : "MODEL_SETTLEMENT_DATABASE_ACK_UNKNOWN",
-        );
-      }
-    }
-    // The SQL functions answer REPLAY for any Spend that is no longer
-    // RESERVED. On the first call only another writer (the provider-spend
-    // recovery sweep) can have settled it, so this attempt's output is not the
-    // durable record. That holds on the failure and release paths too: the
-    // attempt cannot vouch for the outcome it was about to record, so it
-    // freezes like STALE_FENCE. After a retry REPLAY counts only once the
-    // stored row is confirmed as exactly this settlement (commit-before-ACK).
-    if (decision === "REPLAY") {
-      if (!retried) {
-        return this.freezeUnknownSettlement(input.scope, "SETTLEMENT_REPLAY");
-      }
-      let confirmed = false;
-      try {
-        confirmed = await this.paidLedger!.confirmSettlementReplay(settlement);
-      } catch {
-        // An unreadable row is as unconfirmed as another writer's row.
-      }
-      if (!confirmed) {
-        return this.freezeUnknownSettlement(
-          input.scope,
-          "SETTLEMENT_REPLAY_UNCONFIRMED",
-        );
-      }
-    }
-    // Exact provider cost may exceed the admitted reservation while the
-    // physical call and durable output are fully known. The database records
-    // CAP_VARIANCE and disables further paid calls, but this is not an ACK
-    // ambiguity and must not discard the valid output.
-    if (
-      decision === "OVER_RESERVATION" ||
-      decision === "SETTLED" ||
-      decision === "REPLAY"
-    ) {
-      if (disablePaidCallsReason) {
-        throw new PaidOperationUnknownError(
-          input.scope.operationKey,
-          disablePaidCallsReason,
-        );
-      }
-      return;
-    }
-    return this.freezeUnknownSettlement(input.scope, `SETTLEMENT_${decision}`);
-  }
-
-  private async freezeUnknownSettlement(
-    scope: PaidOperationReservation,
-    errorCode: string,
-  ): Promise<never> {
-    try {
-      await this.paidLedger!.disablePaidCalls(
-        scope.workspaceId,
-        scope.buildRunId,
-        errorCode,
-      );
-    } catch {
-      throw new PaidOperationUnknownError(
-        scope.operationKey,
-        "UNKNOWN_FREEZE_ACK_UNKNOWN",
-      );
-    }
-    throw new PaidOperationUnknownError(scope.operationKey, errorCode);
   }
 }

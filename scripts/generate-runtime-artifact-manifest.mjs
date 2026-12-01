@@ -84,11 +84,11 @@ export async function generateRuntimeArtifactManifest({
   if (!BUILD_SHA.test(buildSha)) {
     throw new Error('artifact manifest buildSha must be 40 lowercase hex');
   }
-  if (!Array.isArray(components) || components.length !== 3) {
-    throw new Error('artifact manifest requires exactly api, contracts and renderer');
+  if (!Array.isArray(components) || components.length !== 2) {
+    throw new Error('artifact manifest requires exactly api and contracts');
   }
   const componentNames = components.map(({ name }) => name).sort();
-  if (componentNames.join(',') !== 'api,contracts,renderer') {
+  if (componentNames.join(',') !== 'api,contracts') {
     throw new Error('artifact manifest component names are invalid');
   }
   if (!Array.isArray(sourceRoots) || sourceRoots.length === 0) {
@@ -114,7 +114,7 @@ export async function generateRuntimeArtifactManifest({
   const sbomBytes = await readFile(sbomPath);
 
   return {
-    schema_version: 'global-runtime-artifact-manifest/v1',
+    schema_version: 'global-runtime-artifact-manifest/v2',
     build_sha: buildSha,
     built_at: canonicalTimestamp(builtAt),
     source_tree_digest: sourceTreeDigest,
@@ -157,7 +157,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     components: [
       parseNamedRoot(`api=${value('--api')}`, '--api'),
       parseNamedRoot(`contracts=${value('--contracts')}`, '--contracts'),
-      parseNamedRoot(`renderer=${value('--renderer')}`, '--renderer'),
     ],
     sourceRoots: sources,
   });

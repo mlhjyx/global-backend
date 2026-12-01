@@ -12,7 +12,7 @@ export const AUTHORIZATION_SCOPES = Object.freeze([
   'personal-data:read',
   // M4: named-contact surfaces (canonical contacts/contact points and their evidence) for
   // workspace admins. Deliberately narrower than personal-data:read: granting it must not open
-  // the event stream, lead detail or site-builder personal-data reads.
+  // the event stream or lead detail.
   'contact-discovery:read',
   'compliance:manage',
   'ops:read',

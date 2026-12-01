@@ -3,20 +3,11 @@ import {
   resolveModelGatewayBaseUrl,
   validateModelGatewayEndpoint,
 } from "../adapters/model-gateway-endpoint";
-import { settlementReadbackConfigured } from "./settlement-readback-config";
-import { isSiteBuilderEnabled } from "./site-builder-feature-flag";
 import { PrismaService } from "../prisma/prisma.service";
 import { S3Client } from "@aws-sdk/client-s3";
 import Redis from "ioredis";
-import { constants } from "node:fs";
-import { access } from "node:fs/promises";
-import { probeBrowserReadiness } from "./browser-readiness-probe";
 import type { RuntimeComponentStatus } from "./runtime-readiness-registry";
 import { RuntimeReadinessContributorRegistry } from "./runtime-readiness-registry";
-import {
-  RuntimeReleaseIdentityService,
-  type RuntimeReleaseIdentity,
-} from "./runtime-release-identity";
 import { validateRedisConnectionUrl } from "../tools/redis-rate-limit-store";
 import { probeJwksDocument } from "../auth/jwks-readiness";
 import { validateJwksTokenVerifierConfiguration } from "../auth/jwks-token-verifier";
@@ -33,12 +24,6 @@ import {
   type GenericArtifactStorageConfig,
 } from "../durable-results/artifact/generic-operation-artifact.storage-config";
 import { checkMinioAllVersionLifecycle } from "../durable-results/artifact/generic-operation-artifact.minio-lifecycle";
-import { NEW_API_REQUEST_BOUND_RESOLVER_ID } from "../model-gateway/settlement-readback-contract";
-import {
-  canonicalGatewayCredential,
-  gatewayCredentialsAreDistinct,
-} from "../model-gateway/gateway-credential-boundary";
-import { loadSettlementDerivationKeyring } from "../model-gateway/settlement-wire-identity";
 import { isInternalDbPlatformAuthorityMode } from "../platform-authority/platform-authority-mode";
 import { inspectInternalDbPlatformAuthorityReadiness } from "../platform-authority/internal-db-platform-authority";
 import {
@@ -70,12 +55,6 @@ type GatewayProbeFetch = (
   input: string,
   init: RequestInit,
 ) => Promise<Pick<Response, "ok" | "body">>;
-type BrowserProbe = (
-  executable: string,
-  args: readonly string[],
-) => Promise<void>;
-type ExecutableProbe = (executable: string) => Promise<boolean>;
-
 interface GenericArtifactStorageProbe {
   checkReadiness(): Promise<
     | Readonly<{ status: "ready" }>
@@ -91,49 +70,6 @@ interface GenericArtifactStorageProbe {
 type GenericArtifactStorageProbeFactory = (
   config: GenericArtifactStorageConfig,
 ) => GenericArtifactStorageProbe;
-
-const BROWSER_PATHS = new Set(["/usr/bin/google-chrome", "/usr/bin/chromium"]);
-const BROWSER_PROBE_ARGS = Object.freeze([
-  "--headless=new",
-  "--no-sandbox",
-  "--disable-gpu",
-  "--disable-dev-shm-usage",
-  "--disable-background-networking",
-  "--disable-component-update",
-  "--disable-breakpad",
-  "--no-first-run",
-  "--no-default-browser-check",
-  "--dump-dom",
-  "data:text/html,<title>runtime-readiness</title>",
-]);
-
-async function defaultExecutableProbe(executable: string): Promise<boolean> {
-  try {
-    await access(executable, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export async function checkImagePipelineIsolationReadiness(
-  platform: NodeJS.Platform = process.platform,
-  probe: ExecutableProbe = defaultExecutableProbe,
-): Promise<RuntimeComponentStatus> {
-  if (platform !== "linux") return { status: "ok" };
-  return (await probe("/usr/bin/prlimit"))
-    ? { status: "ok" }
-    : { status: "failed", code: "IMAGE_PIPELINE_ISOLATION_UNAVAILABLE" };
-}
-
-function loopback(hostname: string): boolean {
-  return (
-    hostname === "127.0.0.1" ||
-    hostname === "localhost" ||
-    hostname === "[::1]" ||
-    hostname === "::1"
-  );
-}
 
 function defaultGenericArtifactStorageProbe(
   config: GenericArtifactStorageConfig,
@@ -491,108 +427,13 @@ export async function checkModelGatewayReadiness(
   }
 }
 
-export async function checkSiteBuildSettlementReadbackReadiness(
-  env: NodeJS.ProcessEnv,
-  fetcher: typeof fetch = fetch,
-  keyringLoader: typeof loadSettlementDerivationKeyring = loadSettlementDerivationKeyring,
-): Promise<RuntimeComponentStatus> {
-  // Opt-in capability: nothing to check when the deployment did not ask for it.
-  if (!settlementReadbackConfigured(env)) return { status: "ok" };
-  const configured = env.MODEL_GATEWAY_URL?.trim();
-  const readerCredential = canonicalGatewayCredential(
-    env.MODEL_GATEWAY_SETTLEMENT_READBACK_CREDENTIAL,
-  );
-  const dispatchCredential =
-    env.MODEL_GATEWAY_KEY === undefined
-      ? undefined
-      : canonicalGatewayCredential(env.MODEL_GATEWAY_KEY);
-  const keyringPath = env.SITE_BUILD_SETTLEMENT_DERIVATION_KEYRING_FILE?.trim();
-  if (
-    !configured ||
-    !readerCredential ||
-    !keyringPath ||
-    (env.MODEL_GATEWAY_KEY !== undefined && !dispatchCredential) ||
-    (dispatchCredential !== undefined &&
-      !gatewayCredentialsAreDistinct(dispatchCredential, readerCredential))
-  ) {
-    return {
-      status: "failed",
-      code: "SITE_BUILD_MODEL_SETTLEMENT_READBACK_CONFIG_REQUIRED",
-    };
-  }
-  try {
-    keyringLoader(keyringPath);
-    const { NewApiRequestBoundSettlementResolver } = await import("../model-gateway/new-api-request-bound-settlement");
-    const resolver = new NewApiRequestBoundSettlementResolver(
-      {
-        gatewayOrigin: new URL(configured).origin,
-        readerCredential,
-        resolverId: NEW_API_REQUEST_BOUND_RESOLVER_ID,
-        // Under model load the settlement endpoint answered well inside 10 ms in
-        // production, yet a two-second ceiling timed out once on 2026-10-27 and the
-        // worker treats a failed probe as a lost dependency. Five seconds keeps the
-        // probe inside the worker's ten-second heartbeat while leaving room for a
-        // loaded host to answer.
-        maximumProbeDurationMs: 5_000,
-      },
-      { fetch: fetcher },
-    );
-    const capability = await resolver.checkCapability();
-    return capability.ready
-      ? { status: "ok" }
-      : {
-          status: "failed",
-          code: "SITE_BUILD_MODEL_SETTLEMENT_READBACK_UNAVAILABLE",
-        };
-  } catch {
-    return {
-      status: "failed",
-      code: "SITE_BUILD_MODEL_SETTLEMENT_READBACK_UNAVAILABLE",
-    };
-  }
-}
-
-export function rendererRuntimeIdentity(
-  identity: RuntimeReleaseIdentity,
-): string {
-  if (
-    !identity.attested ||
-    !/^sha256:[0-9a-f]{64}$/.test(identity.renderer_digest)
-  ) {
-    throw new Error("RENDERER_IDENTITY_NOT_PROVEN");
-  }
-  return `site-renderer@${identity.renderer_digest}`;
-}
-
-export async function checkBrowserReadiness(
-  env: NodeJS.ProcessEnv,
-  probe: BrowserProbe = probeBrowserReadiness,
-): Promise<RuntimeComponentStatus> {
-  if (!isSiteBuilderEnabled(env)) {
-    return { status: "ok" };
-  }
-  const executable = env.CHROME_PATH?.trim() || "/usr/bin/chromium";
-  if (!BROWSER_PATHS.has(executable)) {
-    return { status: "failed", code: "BROWSER_RUNTIME_CONFIG_INVALID" };
-  }
-  try {
-    await probe(executable, BROWSER_PROBE_ARGS);
-    return { status: "ok" };
-  } catch {
-    return { status: "failed", code: "BROWSER_RUNTIME_UNAVAILABLE" };
-  }
-}
-
 @Injectable()
 export class ManagedDependencyReadinessContributors
   implements OnModuleInit, OnModuleDestroy
 {
   private unregister: ReadonlyArray<() => void> = [];
 
-  constructor(
-    private readonly registry: RuntimeReadinessContributorRegistry,
-    private readonly releaseIdentity: RuntimeReleaseIdentityService,
-  ) {}
+  constructor(private readonly registry: RuntimeReadinessContributorRegistry) {}
 
   onModuleInit(): void {
     const registrations: Array<() => void> = [
@@ -610,39 +451,6 @@ export class ManagedDependencyReadinessContributors
         checkModelGatewayReadiness(process.env),
       ),
     ];
-    if (isSiteBuilderEnabled(process.env)) {
-      registrations.push(
-        this.registry.register("site_builder_model_settlement_readback", () =>
-          checkSiteBuildSettlementReadbackReadiness(process.env),
-        ),
-        this.registry.register("browser", () =>
-          checkBrowserReadiness(process.env),
-        ),
-        this.registry.register("renderer", () => {
-          try {
-            rendererRuntimeIdentity(this.releaseIdentity.current());
-            return { status: "ok" } as const;
-          } catch {
-            return {
-              status: "not_proven",
-              code: "RENDERER_IDENTITY_NOT_PROVEN",
-            } as const;
-          }
-        }),
-      );
-    } else {
-      const disabledOk = () => ({ status: "ok" }) as const;
-      registrations.push(
-        this.registry.register("storage", disabledOk),
-        this.registry.register("budget_grant_verification", disabledOk),
-        this.registry.register(
-          "site_builder_model_settlement_readback",
-          disabledOk,
-        ),
-        this.registry.register("browser", disabledOk),
-        this.registry.register("renderer", disabledOk),
-      );
-    }
     this.unregister = Object.freeze(registrations);
   }
 

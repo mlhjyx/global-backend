@@ -73,7 +73,7 @@
 | `LOCAL_UNCONTROLLED` | 无 Git/Owner/版本 provenance 的本地输入 | 只读；不得视为发布或设计真值 |
 | `RETIRED` | 已不再支持且引用已清零 | 只有引用映射和授权完成后使用 |
 
-`SUPERSEDED` 不自动等于“可以删除”。是否保留取决于当前引用、承重事实承接、恢复路径和明确授权。2026-07-23 的文档瘦身只授权已列明的 Phase 工作包、重复入口和空模板退出工作树；Site 10–12、Word 和其他历史输入仍原位保留。
+`SUPERSEDED` 不自动等于“可以删除”。是否保留取决于当前引用、承重事实承接、恢复路径和明确授权。2026-07-23 的文档瘦身只授权已列明的 Phase 工作包、重复入口和空模板退出工作树。
 
 ## 5. 决策与 Gate 状态
 
@@ -145,7 +145,7 @@ PRODUCT / UX / SOURCE / TEST / RUNTIME / RELEASE / PILOT_GA
 | 用户可用性 | 迁入 `PILOT_GA`；旧 `UNKNOWN/DISABLED` 不得冒充授权 |
 | 部署证明 | 必须分开进入 `RUNTIME` + `RELEASE`，不得由本地 source/test 推导 |
 
-限定词只有在同一状态行已列出全部七个基础轴时才可使用。`DEC-FE-P5-010` 已在 Gate 5 获批；Site 仍以 `UX=SPEC_READY; UX_QUALIFIER=SPEC_READY_WITH_BLOCKERS` 表达，Phase 6 非 Site Pack 以 `UX=FLOW_ONLY; UX_QUALIFIER=MAP_COMPLETE_NOT_DEV_READY` 表达，二者都不能推出 Dev-Ready 或用户可用。
+限定词只有在同一状态行已列出全部七个基础轴时才可使用。`DEC-FE-P5-010` 已在 Gate 5 获批；Phase 6 Pack 以 `UX=FLOW_ONLY; UX_QUALIFIER=MAP_COMPLETE_NOT_DEV_READY` 表达，二者都不能推出 Dev-Ready 或用户可用。
 
 ### 6.2 外部能力采用状态
 
@@ -202,7 +202,6 @@ Fixture 必须使用合成企业、合成联系人和有明确使用权的资产
 |---|---|---|---|---|
 | `OWN-PRODUCT` | 产品负责人 | `ASSIGNED：当前产品负责人` | 用户、问题、范围、IA、承诺、优先级、成功标准 | 技术/合规验收 |
 | `OWN-DOC-GOV` | 文档治理 Owner | `UNASSIGNED`；Phase 3 由产品负责人批准 | Registry schema、唯一归属、迁移与链接完整性 | 各域事实内容 |
-| `OWN-SITE-BE` | Site Builder 后端/契约 Owner | `ROLE_EXISTS_ASSIGNEE_UNRECORDED` | 本仓 Site API、Schema、Workflow、Renderer/Release 实现事实 | SaaS UI 与产品批准 |
 | `OWN-TRUTH-BE` | 企业事实与知识后端 Owner | `ROLE_EXISTS_ASSIGNEE_UNRECORDED` | CompanyProfile、Offering、Claim、Evidence 和共享知识对象实现事实 | SaaS UI 与发布批准 |
 | `OWN-BUYER-BE` | Buyer Intelligence 后端 Owner | `ROLE_EXISTS_ASSIGNEE_UNRECORDED` | 本仓发现、富集、资格、信号和 `LeadQualifiedPackage` 实现事实 | SaaS Opportunity、产品优先级和正式前端 |
 | `OWN-SAAS-PLATFORM` | SaaS 平台/身份/控制面 Owner | `UNASSIGNED` | Workspace、Membership、Entitlement、跨域控制面和外部业务 SoR | 本仓后端实现 |
@@ -231,14 +230,7 @@ Fixture 必须使用合成企业、合成联系人和有明确使用权的资产
 | 术语 | 当前定义 | 禁止混写 |
 |---|---|---|
 | 统一 SaaS | 身份、Workspace、控制面和完整产品 UI 所在产品 | 不能把本仓 API 或 Astro 站当成第二套 SaaS |
-| 独立站管理 | SaaS 一级产品区域，管理资料、站点、Build、版本、发布和后续诊断 | 不等于单次生成器或一个 `/site-builder` Mock 页面 |
-| Astro 公开站 | 独立站管理产生并管理的版本化输出 | 不是 SaaS 主导航或管理前端 |
-| `Site` | Workspace 下的站点业务对象 | 不等于一次 Build 或一次 Release |
-| `SiteVersion` | 一次内容/规范版本 | 不等于已部署产物 |
-| `SiteRelease` | 不可变构建产物单元 | 当前存在不等于用户可发布、选版或回滚 |
 | 开发预览 | active READY Release 的受控预览输出 | 不等于公网生产发布、域名或 SLA |
-| Publish | 经检查、授权后把 Release 切换为公开服务的业务动作 | 不能用 Build success 或 preview pointer 代替 |
-| `BuildRun` | 有状态、可观察、可取消/恢复的生成任务 | 不等于 Site 总状态 |
 | `Claim` | 可审核、带适用范围和生命周期的事实声明 | 不等于 AI 生成文案 |
 | `Evidence` | 支撑 Claim 的来源、引用、时间、hash 和资产关联 | 不等于“模型说过”或不可审计链接 |
 | `Asset` | 有权利、用途和生命周期的逻辑素材对象 | 不等于 presigned URL 或派生 variant |
@@ -306,7 +298,6 @@ Fixture 必须使用合成企业、合成联系人和有明确使用权的资产
 
 - “完成”“已上线”“生产就绪”“全绿”“已审核”必须说明哪个轴、环境、日期、Owner 和证据。
 - API 存在不能推导页面存在；页面存在不能推导接入真实；测试通过不能推导部署；本地部署不能推导生产可用。
-- `SiteRelease=ready`、`Site.status=ready`、`BuildRun=succeeded` 和公开站在线是四个不同事实。
 - `APPROVED` 只代表产品决定；实现仍必须写多轴状态。
 - 历史 Word、研究、原型、竞品和 worktree 默认只能是 proposal/evidence/provenance，除非另有批准或已合并证据。
 

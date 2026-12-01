@@ -1,7 +1,5 @@
 # @global/contracts — 前后端接口契约（code-first 单一真值）
 
-前端与后端**都以本包为准**对接。**REST 契约唯一真值 = [`openapi/openapi.json`](openapi/openapi.json)**——由后端实现的 NestJS 装饰器生成（`node apps/api/dist/main.js --export-openapi`），**代码即事实源**；本目录不手写 REST 契约。事件契约（`events/`）仍是手写 JSON Schema（事件先于实现定形）。Site Builder 的生成端/渲染端共享类型真值同样在本包，见 `src/site-builder/site-spec.ts`。
-
 接口/事件变更 = 改代码装饰器 → 重导出 → CI 校验（OpenAPI 一致性和 SaaS 消费兼容性，见下）。
 
 ## 结构
@@ -14,8 +12,6 @@ packages/contracts/
     payloads/                各 event_type 的 payload schema（lead-qualified.v1 等）
     WEBHOOK.md               webhook 推送验签契约（HMAC）
   src/generated/api.ts     从 openapi.json 生成的 TS 类型（pnpm contracts:gen）
-  src/site-builder/
-    site-spec.ts            DQ-1 SiteSpec 1.0.0 共享类型（API ↔ Astro renderer）
 ```
 
 ## 前端怎么用
@@ -38,7 +34,6 @@ packages/contracts/
   - 协议键（`data`/`page`/`error` 及 `page` 内键）snake_case；资源字段 camelCase（DTO 层）。事件 envelope 字段全 snake_case（ADR-009）。
   - 例外：`/health*` 不套信封（基础设施探针）。
 - **ID**：`uuid`。**时间**：UTC ISO-8601（如 `2026-07-06T03:00:00Z`）。**金额**：`{ "currency": "USD", "amount": "1234.56" }`（历史 PRD 11.14 的兼容约定；以生成 OpenAPI 为准）。
-- **幂等**：写副作用接口在 OpenAPI **明确声明时**支持 `Idempotency-Key`；客户端不得仅凭通用约定猜测。Site Builder `POST /site-builder/intake` 与 `POST /sites/{id}/builds` 均已声明；intake 正式客户端必须复用同一 key 安全重试。
 - **并发**：可变资源带 `version`，冲突返回 `409 CONFLICT`/`VERSION_CONFLICT` + 当前版本。
 
 ## 错误模型（稳定机器码约定）
@@ -74,10 +69,3 @@ packages/contracts/
 ```bash
 node scripts/governance-consumer-contract.mjs update-pin <SaaS-40位commit-SHA>
 ```
-
-## Site Builder / DQ-1
-
-- **共享类型**：`SiteSpec`、`SitePage`、`PuckData`、`PuckBlock`、`AssetRef` 与 `SITE_SPEC_VERSION='1.0.0'` 由 `@global/contracts` 导出。API 生产端和 `apps/site-renderer` 必须 `import type` 此处，不得各自重建第二份接口。
-- **当前能力边界**：DQ-1/#117 解决的是 SiteSpec **编译期类型双真值**；DI-0/#164 另行落地了带运行时 fail-closed validator 的 `DesignSourceManifest`、`DesignObservation`、`DesignRule`、`DesignDNA`、`TemplateFamily`、`DesignBrief`、`DesignEvaluation` 与静态 `DesignCatalog` 合同。API 当前只提供冻结的空 Catalog；真实 Family、SiteSpec 1.1.0、Renderer/assembly 消费、丰富资产 provenance 与 DesignEvaluation 运行时生产仍是后续消费者能力，不能写成已落地。
-- **REST 接入**：当前 OpenAPI 已包含 `/api/v1/site-builder/intake`、sites/profile、assets、KB status、builds/cancel 等端点。逐端点请求/响应以 `openapi.json` 为准，前端调用顺序与 as-built/target 差异见 [INTEGRATION.md](INTEGRATION.md)。
-- **R0 contract closeout（#126）**：intake OpenAPI 已声明 `idempotency-key`，成功响应为 `{siteId,buildId,status:"generating_demo"}` 且无 `mode`；400/409/502 稳定错误码、Temporal execution-chain ACK 与消费者迁移说明已同步。当前接入以本包生成的 OpenAPI/类型为准。

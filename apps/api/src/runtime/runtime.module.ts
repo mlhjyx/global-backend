@@ -63,7 +63,6 @@ function buildCompatibilityIdentity(
     artifact_manifest_digest: identity.artifact_manifest_digest,
     sbom_digest: identity.sbom_digest,
     source_tree_digest: identity.source_tree_digest,
-    renderer_digest: identity.renderer_digest,
     migration_revision: identity.migration_revision,
     schema_digest: identity.schema_digest,
   });
