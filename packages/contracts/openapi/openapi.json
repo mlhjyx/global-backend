@@ -7798,7 +7798,36 @@
             }
           },
           "409": {
-            "description": "INVALID_STATE, NO_ENABLED_DISCOVERY_SOURCE 或 NO_RUNNABLE_QUERIES"
+            "description": "INVALID_STATE, NO_ENABLED_DISCOVERY_SOURCE, DISCOVERY_KEYWORDS_LANGUAGE_MISMATCH 或 NO_RUNNABLE_QUERIES",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
           },
           "502": {
             "description": "MODEL_UPSTREAM_UNUSABLE：模型网关已结算这次调用，但没有可用的答案（details.reasonCode 为网关原因码）。预算授权已消耗，重试需要新的授权",
@@ -7958,7 +7987,36 @@
             }
           },
           "409": {
-            "description": "INVALID_STATE 或 NO_REJUDGE_CANDIDATES"
+            "description": "INVALID_STATE 或 NO_REJUDGE_CANDIDATES",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "error"
+                  ],
+                  "properties": {
+                    "error": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "code",
+                        "message"
+                      ],
+                      "properties": {
+                        "code": {
+                          "type": "string"
+                        },
+                        "message": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         },
         "security": [

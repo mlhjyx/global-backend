@@ -48,6 +48,23 @@ import {
   asModelUpstreamHttpBoundary,
 } from '../model-gateway/model-upstream-http-boundary';
 
+const ICP_CONFLICT_RESPONSE_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['error'],
+  properties: {
+    error: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['code', 'message'],
+      properties: {
+        code: { type: 'string' },
+        message: { type: 'string' },
+      },
+    },
+  },
+};
+
 /** P1 attempt 维度：同一次点击的重试/重新生成带同一幂等键；缺省时请求哈希与旧版一致。 */
 class GenerateWithAttemptDto {
   @ApiPropertyOptional({ type: 'string', format: 'uuid', description: '「重新生成」的幂等键（BFF 或客户端生成）。' })
@@ -312,7 +329,10 @@ export class IcpController {
     description:
       '只为当前已启用的数据源出查询，每条查询的 filters.source_hint 写明它执行的源；estimatedVolume 只计会执行的查询。没有可用的已启用数据源时返回 409 NO_ENABLED_DISCOVERY_SOURCE（不调用模型）；模型给出的查询全落在不可用的数据源上时返回 409 NO_RUNNABLE_QUERIES，不保存计划。模型网关结算了调用却没有可用答案（内容被过滤、输出截断、非 JSON、流被截断等）时返回 502 MODEL_UPSTREAM_UNUSABLE，details.reasonCode 为网关原因码，不保存计划。',
   })
-  @ApiConflictResponse({ description: 'INVALID_STATE, NO_ENABLED_DISCOVERY_SOURCE 或 NO_RUNNABLE_QUERIES' })
+  @ApiConflictResponse({
+    description: 'INVALID_STATE, NO_ENABLED_DISCOVERY_SOURCE, DISCOVERY_KEYWORDS_LANGUAGE_MISMATCH 或 NO_RUNNABLE_QUERIES',
+    schema: ICP_CONFLICT_RESPONSE_SCHEMA,
+  })
   @ApiBody({ type: GenerateWithAttemptDto, required: false })
   @ApiModelUpstreamUnusable()
   @ApiEnvelope(QueryPlanDto, { status: 201 })
@@ -338,7 +358,10 @@ export class IcpController {
     description:
       '要求 JUDGE_CONTRACT_MODE=enforce 且 ICP 处于 ACTIVE 状态。先校验候选（无候选返回 409 NO_REJUDGE_CANDIDATES），通过后在同一事务内建立执行绑定并投递 LeadRejudgeRequested。',
   })
-  @ApiConflictResponse({ description: 'INVALID_STATE 或 NO_REJUDGE_CANDIDATES' })
+  @ApiConflictResponse({
+    description: 'INVALID_STATE 或 NO_REJUDGE_CANDIDATES',
+    schema: ICP_CONFLICT_RESPONSE_SCHEMA,
+  })
   @ApiBody({ type: RejudgeIcpLeadsDto })
   @ApiEnvelope(RejudgeIcpLeadsResponseDto, { status: 202 })
   async rejudgeLeads(
