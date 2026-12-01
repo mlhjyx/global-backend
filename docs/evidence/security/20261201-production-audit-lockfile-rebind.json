@@ -1,0 +1,92 @@
+{
+  "schema_version": "production-audit-lockfile-rebind-evidence/v1",
+  "captured_at": "2026-12-01T05:16:21Z",
+  "subject_commit": "99433474be2c7b0cc5be746eaad278d07f8faf60",
+  "lockfile_digest": "sha256:1675e8034aac61ace0db15f2940e9af57a4492ade1a3677b07ee050665f3beca",
+  "valid_until": "2027-01-15T00:00:00.000Z",
+  "production_audit": {
+    "actual_exit": 0,
+    "package_manager": "pnpm@9.15.9",
+    "command": "pnpm audit --prod --registry=https://registry.npmjs.org --json",
+    "audit_digest": "sha256:e394545598637f027102436ca6dd49ea0e3a270adcb0663bbf15e884f209369f",
+    "report": {
+      "actions": [],
+      "advisories": {},
+      "muted": [],
+      "metadata": {
+        "vulnerabilities": {
+          "info": 0,
+          "low": 0,
+          "moderate": 0,
+          "high": 0,
+          "critical": 0
+        },
+        "dependencies": 873,
+        "devDependencies": 0,
+        "optionalDependencies": 0,
+        "totalDependencies": 873
+      }
+    }
+  },
+  "old_binding_freshness": {
+    "source": {
+      "base_commit": "7b3292e0a001f6fe5fb024d6cca9b771a910718f",
+      "lockfile_digest": "sha256:56625d98d68af514b4c1cf1ef2c5713301ed0addb4693ef33dda4899a0bc1428",
+      "registry": "https://registry.npmjs.org/",
+      "package_manager": "pnpm@9.15.9",
+      "command": "pnpm audit --prod --registry=https://registry.npmjs.org --json",
+      "captured_at": "2026-11-21T22:34:49.999Z"
+    },
+    "actual_exit": 1,
+    "receipt": {
+      "schema_version": "production-dependency-baseline-freshness-result/v1",
+      "result": "AUDIT_INVALID_HOLD",
+      "hold": true,
+      "current_advisories": 0,
+      "resolved_advisories": [],
+      "issues": [
+        "BASELINE_SOURCE_LOCK_MISMATCH"
+      ],
+      "provenance": {
+        "subject_commit": "99433474be2c7b0cc5be746eaad278d07f8faf60",
+        "lockfile_digest": "sha256:1675e8034aac61ace0db15f2940e9af57a4492ade1a3677b07ee050665f3beca",
+        "verifier_digest": "sha256:fd2975544c95dee3cfe48f47ccd8c5dbf309a02a5918108572e4fb7257c38a63",
+        "source_policy_digest": "sha256:6811f5f7826f8300c5b4bf91663850c14b4979f553fcc37bf4151fe71c83305a",
+        "audit_digest": "sha256:e394545598637f027102436ca6dd49ea0e3a270adcb0663bbf15e884f209369f",
+        "observed_at": "2026-12-01T05:16:39.000Z",
+        "registry": "https://registry.npmjs.org/"
+      }
+    },
+    "stderr": "[BASELINE_SOURCE_LOCK_MISMATCH] candidate baseline lock digest does not match the trusted base lockfile\n"
+  },
+  "new_binding_freshness": {
+    "actual_exit": 0,
+    "receipt": {
+      "schema_version": "production-dependency-baseline-freshness-result/v1",
+      "result": "FRESH",
+      "hold": false,
+      "current_advisories": 0,
+      "resolved_advisories": [],
+      "issues": [],
+      "provenance": {
+        "subject_commit": "99433474be2c7b0cc5be746eaad278d07f8faf60",
+        "lockfile_digest": "sha256:1675e8034aac61ace0db15f2940e9af57a4492ade1a3677b07ee050665f3beca",
+        "verifier_digest": "sha256:fd2975544c95dee3cfe48f47ccd8c5dbf309a02a5918108572e4fb7257c38a63",
+        "source_policy_digest": "sha256:6811f5f7826f8300c5b4bf91663850c14b4979f553fcc37bf4151fe71c83305a",
+        "audit_digest": "sha256:e394545598637f027102436ca6dd49ea0e3a270adcb0663bbf15e884f209369f",
+        "observed_at": "2026-12-01T05:17:08.000Z",
+        "registry": "https://registry.npmjs.org/"
+      }
+    }
+  },
+  "ratchet": {
+    "actual_exit": 0,
+    "receipt": {
+      "schema_version": "production-dependency-audit-result/v1",
+      "result": "PASS_CLEAR",
+      "current_advisories": 0,
+      "resolved_advisories": [],
+      "registry": "https://registry.npmjs.org/"
+    }
+  }
+}
