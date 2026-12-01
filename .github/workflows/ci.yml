@@ -332,10 +332,14 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
+      - name: Reject workflow cancellation
+        if: cancelled()
+        run: exit 1
+
       - name: Require base checks and scoped results
+        if: ${{ !cancelled() }}
         shell: bash
         env:
-          WORKFLOW_CANCELLED: ${{ cancelled() }}
           SCOPE_OUTPUTS: ${{ toJSON(needs.scope.outputs) }}
           SCOPE_RESULT: ${{ needs.scope.result }}
           BUILD_RESULT: ${{ needs.build.result }}
@@ -344,7 +348,6 @@ jobs:
           TEMPORAL_RESULT: ${{ needs.temporal-go.result }}
         run: |
           set -euo pipefail
-          test "$WORKFLOW_CANCELLED" = false
           test "$SCOPE_RESULT" = success
           test "$BUILD_RESULT" = success
           require_scoped_result() {
