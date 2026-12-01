@@ -5,7 +5,6 @@
  *
  * 口径：
  *   - 账本行由 finalizeRun 在 run 终结时写入（见 evaluation/source-yield-ledger.ts），
- *     历史 run 由 backfill-source-yield-ledger 脚本回填；
  *   - 桶 = computed_at（账本行计算时间）按 UTC 日/ISO 周截断（周桶=周一，与
  *     metric_rollup_weekly 同口径）；
  *   - cost_per_new_qualified_usd = cost_microusd / 1e6 / new_qualified_count；

@@ -4,7 +4,6 @@
  * 写入点：temporal/discovery.activities.ts 的 finalizeRun —— run 终结的同一事务
  * 内、DiscoveryRunCompleted 事件之前调用 writeSourceYieldLedger(tx, …)，只在
  * 「本次调用真正完成了状态迁移」的分支执行（alreadyRecorded 重试路径不再写）。
- * 历史 run 用 apps/api/scripts/backfill-source-yield-ledger.mts 回填（同一段 SQL）。
  *
  * 口径（逐 (run, provider, query) 一行）：
  *   - record_count：discovery_query_operation_attempt.provider_record_count 之和
@@ -21,7 +20,7 @@
  *     「每源每美元新增合格公司」的分母（成本）与分子（唯一公司数）都无重复。
  *
  * 幂等：唯一键 (workspace_id, run_id, provider_key, query_key)，ON CONFLICT DO
- * NOTHING —— finalize 重试、脚本回填重复执行都不会写第二行。
+ * NOTHING —— finalize 重试不会写第二行。
  */
 import { Prisma } from "@prisma/client";
 
@@ -30,7 +29,7 @@ export interface SourceYieldLedgerScope {
   readonly runId: string;
 }
 
-/** 只要有 $executeRaw 就能写：finalizeRun 传事务客户端，回填脚本传 owner 客户端。 */
+/** finalizeRun 传入工作空间事务客户端。 */
 type RawExecutor = Pick<Prisma.TransactionClient, "$executeRaw">;
 
 /**

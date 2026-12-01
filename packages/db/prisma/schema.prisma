@@ -4634,7 +4634,7 @@ model EvaluationLabel {
 
 /// 逐 (run, provider, query) 的边际产出账本（append-only）：记录数、新增合格数、
 /// 实扣成本（microusd）。finalizeRun 在同一事务内写入；历史 run 用
-/// backfill-source-yield-ledger 脚本回填。唯一键保证 finalize 重试幂等。
+/// 唯一键保证 finalize 重试幂等。
 model SourceYieldLedger {
   id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   workspaceId       String   @map("workspace_id") @db.Uuid

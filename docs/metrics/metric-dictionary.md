@@ -195,7 +195,7 @@ week（ISO week，UTC 周一起）
 | 运行与失败（G/诊断） | `discovery_run`、`discovery_company_job`、`run_event`、`tool_budget_operation`（成本） | `metric_observation` / rollup 表 |
 | 触达/回复（T3/T4） | 不在本库；SaaS `outreach_send` / `outreach_reply` / `cost_ledger`（P4 前 DRAFT） | 同上 + `metric_rollup_*` |
 | 召回（T1） | `docs/metrics/frames/frame-registry.v1.json`（19 法域登记，校验器 `scripts/metrics/frame-registry.mjs`）；`scripts/metrics/capture-recapture.mjs`（两源 Chapman + 三源 log-linear） | `frame_registry`/`frame_snapshot` 表 + `cr_estimate`（PR-10/11/13 后续） |
-| 金标（T1-005/006、G-004/005） | `evals/golden-discovery/`（抽样 manifest 模板 + schema）+ `scripts/metrics/golden-sampling.mjs`（确定性分层抽样） | 真实样本、标注 rubric、`golden_*` 四表与 runner（PR-07/08） |
+| 金标（T1-005/006、G-004/005） | 历史评测集已归档到 Git | 真实样本、标注 rubric、`golden_*` 四表与 runner（PR-07/08） |
 
 **计数漂移**：本字典引用的库内计数是 2026-11-08 / 11-09 单时点快照，会随运行漂移；引用前先重跑 `scripts/metrics/funnel-baseline.mjs` 与 `scripts/metrics/risky-inventory.mjs`（只读）。
 
@@ -333,4 +333,4 @@ week（ISO week，UTC 周一起）
 - Wilson score interval：https://en.wikipedia.org/wiki/Wilson_score_interval
 - AAPOR response-rate overview（RR1/RR3 思想来源）：https://aapor.org/wp-content/uploads/2022/12/Response-Rates-Overview-508.pdf
 - 计划正文：《GainOS 深化计划 v3.0》第 1 章（ch01）§1–§7，本地计划目录 `gainos-plan-chapters/01-measurement-and-ground-truth.md`
-- 仓内配套：`docs/metrics/frame-registry.md`、`evals/golden-discovery/README.md`、`scripts/metrics/README.md`
+- 仓内配套：`docs/metrics/frame-registry.md`、`scripts/metrics/README.md`

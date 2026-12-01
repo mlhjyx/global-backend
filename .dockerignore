@@ -1,6 +1,5 @@
 .git
 .codex
-.code-intelligence
 node_modules
 **/node_modules
 

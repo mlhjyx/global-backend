@@ -1,8 +1,6 @@
 # Minimal approval surface for repository governance and high-risk runtime changes.
-/docs/CODEX-NAVIGATION-GUIDE.md @mlhjyx
 /docs/product-scope.md @mlhjyx
 /docs/architecture/ @mlhjyx
-/docs/adr/ @mlhjyx
 
 /packages/contracts/ @mlhjyx
 /packages/db/prisma/ @mlhjyx
@@ -44,13 +42,10 @@
 /apps/api/scripts/generate-build-attestation.mts @mlhjyx
 /apps/api/nest-cli.json @mlhjyx
 /infra/temporal-platform/ @mlhjyx
-/docs/adr/ @mlhjyx
 /docs/product-scope.md @mlhjyx
-/docs/status/ @mlhjyx
 /docs/governance/ @mlhjyx
 /docs/backend/ci-merge-automation.md @mlhjyx
 /docs/backend/provider-registry.md @mlhjyx
-/docs/evidence/runtime/ @mlhjyx
 /docs/security/ @mlhjyx
 /package.json @mlhjyx
 /**/package.json @mlhjyx
@@ -72,4 +67,3 @@
 /scripts/temporal-native-publication*.mjs @mlhjyx
 /scripts/supply-chain-audit*.mjs @mlhjyx
 /scripts/supply-chain-source-policy*.mjs @mlhjyx
-/scripts/worktree-inventory.mjs @mlhjyx

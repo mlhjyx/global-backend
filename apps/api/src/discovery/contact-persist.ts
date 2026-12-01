@@ -375,7 +375,7 @@ async function maybeScheduleContactArticle14(
  * 新建路径（resolve 未命中）：按 contactIdentity 键 upsert。
  * 收口⑥ PR #60 补丁：原文键（`e:<email>` / `c:<companyKey>:<人名>`）含 PII，**盲化**为不可逆 HMAC
  * `bi:v1:<hex>` 后落库——写 where 与 create 同经 blindContactKey，唯一键/幂等在盲值上仍成立，
- * 而 email/人名不再明文泄进 `dedupe_key`（存量经 backfill-pii-encryption.mts 一次性回填）。
+ * 而 email/人名不再明文泄进 `dedupe_key`。
  *
  * 🔴 **待办 2 create 层收尾（#54-D/#54-E / #62-2/#62-3）**：resolve 已返 null（未命中合并）。若不尊重其
  * 拒并，`contactIdentity` 明文键控 upsert 会把新记录并回键相同的旧行，令拒并形同虚设。故用

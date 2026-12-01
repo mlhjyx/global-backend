@@ -40,7 +40,7 @@ function forwardDurableReceipt(
  * 🛡️ SMTP 出网**不自行发起**：一律走注入的 ToolBroker（唯一确定性执行闸门——白名单/预算/限流/
  *    source_policy/幂等/Trace + 工具内 SSRF 护栏）。无 broker = 不做原始出网，诚实降级 RISKY。
  *
- * 🔴 诚实上限（buyer-intelligence-v3.md §10.3，务必守）：
+ * 🔴 状态判定上限：
  *  - Gmail / Microsoft 365 等**反枚举**邮服对任意地址一律返 250 → **永不判 VALID**，只 RISKY。
  *  - **catch-all 域**（对随机地址也接受）同样不可逐一确认 → RISKY。
  *  - 端口 25 出网被封（部分本地/云网络常见）→ SMTP 不可达 → RISKY（不谎报 INVALID）。

@@ -22,14 +22,13 @@
 
 ```bash
 cd /global/backend
-pnpm worktree:inventory
 git ls-remote origin refs/heads/main
 git cat-file -e '<verified-sha>^{commit}'
 git worktree add -b docs/<topic> /global/.agy-worktrees/backend/<topic> <verified-sha>
 git -C /global/.agy-worktrees/backend/<topic> status --short --branch
 ```
 
-在新工作树复核 `HEAD`，按 [README](../../README.md#本地起步) 准备依赖和所需配置。仓内 `pnpm worktree:new` 固定使用 `.claude/worktrees/`，见 `scripts/create-worktree.mjs`；xin 上新任务使用上面的工作区路径。
+在新工作树复核 `HEAD`，按 [README](../../README.md#本地起步) 准备依赖和所需配置。
 
 ### 2.1 规划、审计与实施的新鲜度门
 
@@ -48,12 +47,7 @@ git rev-list --count HEAD..origin/main
 
 远端已经合入且本地同步获授权时，先确认只会快进且入站路径不覆盖本地文件。当前工作区允许的根同步命令为 `git pull --ff-only origin main`。遇到 ahead、分歧、未交付改动或路径冲突时保留现场。
 
-```bash
-cd /global/backend
-node scripts/governance-main-worktree-sync.mjs status
-```
-
-`status` 为只读查询，使用本地已缓存的远端跟踪引用。脚本保留仓内可审计的 `apply` 实现，用于其获授权的运行场合；在 xin 以工作区根同步规则为准。PR/CI/审查的证据另行确认。
+PR、CI 和审查结果分别核对。
 
 ## 3. legacy `/global/wt` 迁移判定
 

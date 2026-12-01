@@ -1,7 +1,4 @@
 import { createHash } from "node:crypto";
-import { canonicalDigest } from "../../model-runtime/context-engine";
-import { validateEvalManifest, type EvalManifest } from "../evals/eval-manifest";
-import { runPackEvals } from "./pack-evals";
 import {
   packManifestDigest,
   validatePackManifest,
@@ -16,18 +13,13 @@ import {
 import { normalizeMarketCode, resolveMarketPack } from "./markets/market-pack-registry";
 
 /**
- * 冷门细分行业 DRAFT 自动合成 + Ops VERIFIED 转正引擎（Wave 3 支柱 6）。
+ * 为冷门细分行业合成运行时草案。
  *
  * 硬边界（fail-closed）：
  *  1) 严禁自然人 PII（邮箱、国际电话、领英个人页 `/in/`、WhatsApp 个人链接）进入任何合成包；
  *  2) 自动继承最接近的父行业包 + 目标国家 Market Pack + 出海打法（Playbook）；
- *  3) 合成的 `DRAFT` 包必须 100% 通过 `validatePackManifest`（Pack v1 industry schema）与
- *     `validateEvalManifest`（>=5 条确定性评测用例）；
- *  4) Ops 转正 `DRAFT -> VERIFIED` 必须先跑通 `runPackEvals`（全部用例通过）+ 二次 schema/PII 校验，
- *     通过后升级语义版本 `0.1.0 -> 1.0.0` 并进入运行时生效池。
+ *  3) 合成的草案必须通过 Pack v1 industry schema。
  */
-
-export type SynthesizedPackLifecycle = "DRAFT" | "VERIFIED";
 
 export interface ColdIndustrySynthesisInput {
   readonly industryName: string;
@@ -43,32 +35,18 @@ export interface ColdIndustrySynthesisInput {
   readonly requestedBy?: string;
 }
 
-export interface PromotionEvalReceipt {
-  readonly passed: boolean;
-  readonly casesTotal: number;
-  readonly casesPassed: number;
-  readonly evalManifestDigest: string;
-  readonly evaluatedAt: string;
-}
-
 export interface SynthesizedIndustryPackRecord {
   readonly packKey: string;
   readonly slug: string;
   readonly industryName: string;
   readonly parentPackKey: string;
-  readonly lifecycle: SynthesizedPackLifecycle;
+  readonly lifecycle: "DRAFT";
   readonly manifest: PackManifest;
   readonly content: string;
   readonly manifestDigest: string;
   readonly contentDigest: string;
-  readonly evals: EvalManifest;
-  readonly evalsDigest: string;
   readonly synthesizedAt: string;
   readonly synthesizedBy: string;
-  readonly promotedAt?: string;
-  readonly promotedBy?: string;
-  readonly promotionReason?: string;
-  readonly promotionEvalReceipt?: PromotionEvalReceipt;
 }
 
 export class ColdIndustrySynthesisError extends Error {
@@ -76,9 +54,7 @@ export class ColdIndustrySynthesisError extends Error {
     readonly code:
       | "COLD_INDUSTRY_INVALID_INPUT"
       | "COLD_INDUSTRY_PII_REJECTED"
-      | "COLD_INDUSTRY_SCHEMA_INVALID"
-      | "COLD_INDUSTRY_PROMOTION_BLOCKED"
-      | "COLD_INDUSTRY_NOT_FOUND",
+      | "COLD_INDUSTRY_SCHEMA_INVALID",
     message: string,
   ) {
     super(`${code}: ${message}`);
@@ -215,87 +191,6 @@ function extractDomainSldTokens(values: readonly string[]): string[] {
     tokens.push(...words);
   }
   return dedupeStrings(tokens, 24, 60);
-}
-
-function buildSynthesizedEvals(slug: string, packKey: string, markets: readonly string[], anchorTerm: string): EvalManifest {
-  const primaryMarket = markets[0] ?? "DE";
-  return {
-    skillName: packKey,
-    evals: [
-      {
-        id: 1,
-        input: { industries: [slug] },
-        assertions: [
-          {
-            kind: "json_schema",
-            path: "descriptor",
-            schema: {
-              type: "object",
-              required: ["packs"],
-              properties: {
-                packs: {
-                  type: "array",
-                  contains: {
-                    type: "object",
-                    required: ["packKey"],
-                    properties: { packKey: { const: packKey } },
-                  },
-                },
-              },
-            },
-          },
-          { kind: "contains", path: "brief", value: `${packKey}@` },
-        ],
-      },
-      {
-        id: 2,
-        input: { industries: [slug] },
-        assertions: [
-          { kind: "regex", path: "rulesDigest", pattern: "^[0-9a-f]{64}$" },
-          { kind: "lte", path: "briefLength", value: 2000 },
-        ],
-      },
-      {
-        id: 3,
-        input: { markets: [primaryMarket] },
-        assertions: [{ kind: "contains", path: "brief", value: anchorTerm }],
-      },
-      {
-        id: 4,
-        input: { industries: ["__unrelated_industry__"], markets: ["ZZ"] },
-        assertions: [
-          {
-            kind: "json_schema",
-            path: "descriptor",
-            schema: {
-              type: "object",
-              required: ["packs"],
-              properties: {
-                packs: {
-                  type: "array",
-                  not: {
-                    contains: {
-                      type: "object",
-                      required: ["packKey"],
-                      properties: { packKey: { const: packKey } },
-                    },
-                  },
-                },
-              },
-            },
-          },
-        ],
-      },
-      {
-        id: 5,
-        input: { industries: [slug] },
-        assertions: [
-          { kind: "no_vendor_marketing", path: "brief" },
-          { kind: "equals", path: "descriptor.skillKey", value: `pack-eval:${packKey}` },
-        ],
-      },
-    ],
-  };
 }
 
 function buildSynthesizedRule(params: {
@@ -458,15 +353,6 @@ export function synthesizeColdIndustryDraftPack(
     .slice(0, 2_000);
   assertZeroPiiText("synthesizedContent", content);
 
-  const evals = buildSynthesizedEvals(slug, packKey, effectiveMarkets, industryName);
-  const evalIssues = validateEvalManifest(evals).filter((issue) => issue.severity === "error");
-  if (evalIssues.length > 0) {
-    throw new ColdIndustrySynthesisError(
-      "COLD_INDUSTRY_SCHEMA_INVALID",
-      `evals invalid: ${evalIssues.map((issue) => issue.code).join(", ")}`,
-    );
-  }
-
   return {
     packKey,
     slug,
@@ -477,86 +363,16 @@ export function synthesizeColdIndustryDraftPack(
     content,
     manifestDigest: packManifestDigest(manifest),
     contentDigest: sha256(content),
-    evals,
-    evalsDigest: canonicalDigest(evals),
     synthesizedAt: new Date().toISOString(),
     synthesizedBy: input.requestedBy?.trim() || "auto-synthesizer",
   };
 }
 
-/**
- * Ops 转正闸门（`DRAFT -> VERIFIED`）：
- * 强制复验零 PII + Pack v1 Schema + 确定性评测全通过（>=5 例），任一失败一律 fail-closed 拒绝转正。
- */
-export async function promoteSynthesizedIndustryPack(
-  draft: SynthesizedIndustryPackRecord,
-  actor: { readonly operatorId: string; readonly reason?: string },
-): Promise<SynthesizedIndustryPackRecord> {
-  assertZeroPiiInObject(draft.manifest, "promotedManifest");
-  assertZeroPiiText("promotedContent", draft.content);
-
-  const promotedManifest: PackManifest = {
-    ...draft.manifest,
-    version: draft.lifecycle === "VERIFIED" ? draft.manifest.version : "1.0.0",
-    title: draft.manifest.title.replace(/\s*\(DRAFT\)\s*$/u, " (VERIFIED)"),
-  };
-  const issues = validatePackManifest(promotedManifest, {
-    packType: "industry",
-    directory: draft.slug,
-  }).filter((issue) => issue.severity === "error");
-  if (issues.length > 0) {
-    throw new ColdIndustrySynthesisError(
-      "COLD_INDUSTRY_PROMOTION_BLOCKED",
-      `schema validation failed: ${issues.map((i) => i.code).join(", ")}`,
-    );
-  }
-
-  const promotedContent = draft.content.replace("（DRAFT", "（VERIFIED");
-  const promotedContentDigest = sha256(promotedContent);
-  const evalResult = await runPackEvals(draft.evals, {
-    packKey: draft.packKey,
-    version: promotedManifest.version,
-    manifest: promotedManifest,
-    content: promotedContent,
-    contentDigest: promotedContentDigest,
-  });
-  const casesPassed = evalResult.cases.filter((item) => item.ok).length;
-  if (!evalResult.passed || evalResult.cases.length < 5) {
-    throw new ColdIndustrySynthesisError(
-      "COLD_INDUSTRY_PROMOTION_BLOCKED",
-      `deterministic eval gate failed (${casesPassed}/${evalResult.cases.length})`,
-    );
-  }
-
-  const now = new Date().toISOString();
-  return {
-    ...draft,
-    lifecycle: "VERIFIED",
-    manifest: promotedManifest,
-    content: promotedContent,
-    manifestDigest: packManifestDigest(promotedManifest),
-    contentDigest: promotedContentDigest,
-    promotedAt: now,
-    promotedBy: actor.operatorId,
-    promotionReason: actor.reason?.trim() || "Ops verified cold-industry pack promotion",
-    promotionEvalReceipt: {
-      passed: true,
-      casesTotal: evalResult.cases.length,
-      casesPassed,
-      evalManifestDigest: draft.evalsDigest,
-      evaluatedAt: now,
-    },
-  };
-}
-
-/** 进程级可注入的冷门行业合成/转正注册表（供 RuntimePackResolver 与 PackStudioService 共享）。 */
 export class SynthesizedIndustryPackStore {
   private readonly records = new Map<string, SynthesizedIndustryPackRecord>();
 
-  list(filter?: { readonly lifecycle?: SynthesizedPackLifecycle }): readonly SynthesizedIndustryPackRecord[] {
-    const all = [...this.records.values()].sort((a, b) => a.packKey.localeCompare(b.packKey));
-    if (!filter?.lifecycle) return all;
-    return all.filter((record) => record.lifecycle === filter.lifecycle);
+  list(): readonly SynthesizedIndustryPackRecord[] {
+    return [...this.records.values()].sort((a, b) => a.packKey.localeCompare(b.packKey));
   }
 
   get(packKeyOrSlug: string): SynthesizedIndustryPackRecord | null {
@@ -566,28 +382,8 @@ export class SynthesizedIndustryPackStore {
 
   upsertDraft(input: ColdIndustrySynthesisInput): SynthesizedIndustryPackRecord {
     const record = synthesizeColdIndustryDraftPack(input);
-    const existing = this.records.get(record.packKey);
-    // 已转正的 VERIFIED 包不被新的自动 DRAFT 静默覆盖。
-    if (existing?.lifecycle === "VERIFIED") return existing;
     this.records.set(record.packKey, record);
     return record;
-  }
-
-  async promote(
-    packKeyOrSlug: string,
-    actor: { readonly operatorId: string; readonly reason?: string },
-  ): Promise<SynthesizedIndustryPackRecord> {
-    const existing = this.get(packKeyOrSlug);
-    if (!existing) {
-      throw new ColdIndustrySynthesisError("COLD_INDUSTRY_NOT_FOUND", `synthesized pack not found: ${packKeyOrSlug}`);
-    }
-    const promoted = await promoteSynthesizedIndustryPack(existing, actor);
-    this.records.set(promoted.packKey, promoted);
-    return promoted;
-  }
-
-  clear(): void {
-    this.records.clear();
   }
 }
 

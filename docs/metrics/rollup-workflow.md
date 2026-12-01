@@ -55,7 +55,4 @@ node --import tsx apps/api/scripts/measurement-rollup.mts --backfill-days 180
 ## 4. 触发与排期
 
 - 工作流已在 worker 注册（`createMeasurementActivities({ ownerDb })`，`customer-workflows` 导出）。
-- **每日 Schedule 暂未注册**：平台级 Schedule 需走平台执行合同与运维窗口（参考
-  `ensure-acquisition-schedule.mts` 的模式与 R4 治理），属后续运维批次；期间用上面的命令
-  手动运行或回填。手工触发可直接在 Temporal UI/客户端以 `measurementRollupWorkflow` +
-  `{ day: 'YYYY-MM-DD' }` 启动。
+- 运维可按上面的命令手动运行汇总。
