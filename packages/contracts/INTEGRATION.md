@@ -31,7 +31,7 @@
 
 ## 2. Site Builder · 当前 as-built 接入顺序
 
-> R0 contract closeout（#126）已在 #121/#123/#124 的行为与安全修复之上，补齐 intake 幂等、`buildId`、稳定错误码、Temporal 启动证据与 code-first OpenAPI。下列形状描述合并后的 as-built；后续目标契约见 `docs/site-builder/07-api-contract-draft.md`。
+> R0 contract closeout（#126）已在 #121/#123/#124 的行为与安全修复之上，补齐 intake 幂等、`buildId`、稳定错误码、Temporal 启动证据与 code-first OpenAPI。下列形状说明当前接入行为，接口定义以代码导出的 [OpenAPI](openapi/openapi.json) 为准。
 
 > **Base URL**：以下路径均包含全局版本前缀 `/api/v1`；客户端应直接使用完整路径，不要省略 `/api/v1`。
 
@@ -46,7 +46,7 @@
 
 ### Site Builder build · R3-B1 契约（2026-07-17）
 
-- **Breaking correction / 迁移动作**：对应 PR 必须带 `breaking-change-approved`。升级方先停止发送 page/section/targetId/pages/非 en 与非法 key，再执行 `pnpm --filter @global/contracts gen` 重新生成客户端；不得继续依赖旧 OpenAPI 中“已声明但运行时静默忽略”的字段。
+- **Breaking correction / 迁移动作**：消费方仍在调用的接口须保留原合同，先安排客户端迁移。升级方先停止发送 page/section/targetId/pages/非 en 与非法 key，再执行 `pnpm --filter @global/contracts gen` 重新生成客户端；不得继续依赖旧 OpenAPI 中“已声明但运行时静默忽略”的字段。
 - 正式客户端 **MUST** 为可重试构建携带 `idempotency-key`（1–128 位：字母、数字、`.`、`_`、`:`、`-`）。同 key + 同一规范化请求返回原 `buildId`；同 key + 异请求（包括换 Site）返回 `409 IDEMPOTENCY_KEY_REUSED`。
 - `201` 只表示后端已把 Temporal `workflowId + firstExecutionRunId` 双 ID 持久化；不表示构建已经完成。`502 BUILD_LAUNCH_UNAVAILABLE` 时，只有携带原 key 的原请求可以安全重放；无 key 时先查询 build/site，不得盲目换 key 重试。
 - 当前机器契约只声明 `scope:"site"`、`stylePreset:"modern-industrial"|"precision-light"` 与单一 `locales:["en"]`。合法 page/section 请求返回 `422 BUILD_SCOPE_UNAVAILABLE`；`options.pages` 或非 `en` locale 返回 `422 BUILD_OPTION_UNAVAILABLE`，不会静默整站重建。

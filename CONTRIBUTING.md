@@ -1,6 +1,6 @@
 # 贡献指南（团队协作流程）
 
-> 面向 Backend 贡献者。仓库执行规则见 [AGENTS.md](AGENTS.md)，多模型协作的职责和默认派工见 [运行模型 §11](docs/ai-development/operating-model.md#11-角色与调度权)。
+> 面向 Backend 贡献者。仓库执行规则见 [AGENTS.md](AGENTS.md)。
 
 ## 分支
 
@@ -17,19 +17,16 @@
 
 ## 本地验证
 
-按 [开发流程 §2B-2](docs/shared/development-process.md#2b-2-本地验证阶梯推送前) 选择适用检查。provider、采集和富集改动的真源验证及授权前提也见该节。
+按 [本地起步](README.md#本地起步) 冻结安装、生成 Prisma Client、构建契约和 API。根据影响范围核对 [数据库 CI 检查](docs/backend/ci-gates.md)、镜像启动和 Temporal Go 编译。契约接入见 [共享契约包](packages/contracts/README.md)。实际 provider、费用和客户数据验证按 AGENTS.md §5 的权限执行。
+
 
 ## Pull Request
 
-1. 取得开 PR 授权后以 `main` 为 base，使用 GitHub CLI 时指定 `gh pr create --base main`。遵守 `/global/AGENTS.md` §1 的中文标题、正文及合并规范。填写 [PR 模板](.github/pull_request_template.md)的三个小节，「改了什么」用业务语言开头。要求见 [运行模型 §3.4](docs/ai-development/operating-model.md#34-合并就绪审查代理与产品负责人说明)。候选未齐时可先开草稿。
+1. 取得开 PR 授权后以 `main` 为 base，使用 GitHub CLI 时指定 `gh pr create --base main`。遵守 `/global/AGENTS.md` §1 的中文标题、正文及合并规范。填写 [PR 模板](.github/pull_request_template.md)的三个小节，「改了什么」用业务语言开头。候选未齐时可先开草稿。
 2. 按 [CI / 审查与合并流程](docs/backend/ci-merge-automation.md) 核对当前 head 的 [必需检查清单](.github/required-contexts.json) 与目标分支生效规则。常规 PR 由作者自查 diff。高风险 PR 由不同模型的非作者审查一轮并留确认评论，作者修复发现的问题，由主控核实。
 3. 合并按 [决策登记 §11](docs/governance/conflict-register.md#11-aidev-gate-1-已批准决策) 的 `DEC-AIDEV-005` 或产品负责人对该 PR 的明确指示执行。按工作区规则复核标题与正文，使用 squash，合并操作不请求删除源分支。发布和部署分别按各自授权办理。
-
-## PR 粒度与风险分级
-
-按 [开发流程 §2B](docs/shared/development-process.md#2b-变更分类pr-触发与验证通道) 组织逻辑批次与验证，专项复核查 [CI 风险分级](docs/backend/ci-merge-automation.md#风险分级决定验证深度不授予自动合并)。Site Builder 热点文件与合并顺序见 [协调页](docs/site-builder/00-decisions-and-coordination.md)。
 
 ## 合规红线（涉数据源/联系人）
 
 数据分级 🟢公司事实(可商用) / 🟡职能邮箱(ePrivacy) / 🔴人名·联系人(默认隔离 + LIA)。
-抓取守 robots/ToS；「法定公开 ≠ 可自由再分发」。详见 [buyer-intelligence-v3.md](docs/research/buyer-intelligence-v3.md)。
+抓取守 robots/ToS；「法定公开 ≠ 可自由再分发」。详见 [产品范围](docs/product-scope.md)。

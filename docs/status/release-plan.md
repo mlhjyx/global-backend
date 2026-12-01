@@ -15,7 +15,7 @@
   - [最终服务验收](#final-service-acceptance)
 - [历史替代索引](#historical-supersession-index)
 
-> 2026-07-10 v2（获客合流定稿）；2026-07-27 模型候选重基线更新；2026-09-04 产品顺序与 currentness 分离更新；2026-11-02 按 [文档目录与维护规则](../documentation-rules.md) 从 `docs/roadmap/` 迁至 `docs/status/`。历史实施日志见 [changelog.md](../roadmap/changelog.md)。
+> 2026-07-10 v2（获客合流定稿）；2026-07-27 模型候选重基线更新；2026-09-04 产品顺序与 currentness 分离更新；2026-11-02 按 [文档目录与维护规则](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/documentation-rules.md) 从 `docs/roadmap/` 迁至 `docs/status/`。历史实施日志见 [changelog.md](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/roadmap/changelog.md)。
 >
 > **2026-10-14 覆盖说明（先读）**：下方「Ordered delivery」的 MVP-0 / MVP-1 / Pilot 3-A / Site 3-B / MVP-2 顺序，以及「Concurrency and authorization boundaries」里 Pilot 3-A 的范围与上限，已被产品负责人 2026-10-10 / 2026-10-11 的决定与 PRD 4.0（L2「能力路线图与 Release 门」，目前在私有目录，入库待 PRD4-D10）的 RL1–RL6 覆盖，只作历史产品序列保留，直到 PRD 4.0 入库后本页收缩。Pilot 3-A 写的「zero model / paid / send」与「named-person collection disabled」**不再是当前约束**：RL1 的发现（含 ICP 资格门的 fit 判定）使用真实模型调用（产品请求由 SaaS 签发的 Budget Grant 授权），评分本身是确定性计算、不调用模型；2026-10-11 产品负责人决定保留个人数据路径（具名个人邮箱与姓名、决策人、SMTP 探测、展会来源），风险自担，改为如实计数（PRD4-D16）。仍然有效的是：RL1 不做任何发送；G0–G7 的定义与下方逐项授权的边界不变。当前 Release 与执行事实只看[当前状态](current.md)。
 >
@@ -179,4 +179,4 @@ The original Buyer Intelligence final-service “封版” acceptance remains a 
 ## Historical supersession index
 
 - **HISTORICAL / SUPERSEDED — 2026-07 R0-R3 Campaign/email-first sequence:** the dated proposal ordered Buyer Intelligence closeout → Campaign control plane → controlled email → Inbox/QGO → Outcome/attribution. [PDR-004](../adr/registry.md) supersedes that scheduling order: MVP-1 establishes durable Opportunity and human QGO first; MVP-2 introduces one approved email provider only after MVP-0/MVP-1 and separate OAuth/send authorization.
-- Dated Site Builder/model/provider execution records, exact commits, manifests, wire/cost observations and former owner/next-step statements are not duplicated in this CURRENT roadmap. Their provenance remains recoverable through Git history, [changelog](../roadmap/changelog.md) and the evidence index; their live interpretation always comes from [current status](current.md).
+- Dated Site Builder/model/provider execution records, exact commits, manifests, wire/cost observations and former owner/next-step statements are not duplicated in this CURRENT roadmap. Their provenance remains recoverable through Git history, [changelog](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/roadmap/changelog.md) and the evidence index; their live interpretation always comes from [current status](current.md).

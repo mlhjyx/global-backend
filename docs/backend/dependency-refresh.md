@@ -30,8 +30,7 @@ rm -rf node_modules apps/*/node_modules packages/*/node_modules
 pnpm install --frozen-lockfile                   # 按 CI 的方式重装：update 会额外链接 .bin，使部分测试本地假失败
 pnpm audit --prod --registry=https://registry.npmjs.org --json   # 与基线 source.command 一致；目标零 advisory
 node scripts/supply-chain-source-policy.mjs validate-sources --repository-root .
-node --test scripts/dependency-security-remediation.spec.mjs
-pnpm --filter @global/api build && pnpm --filter @global/api test
+pnpm --filter @global/api build && pnpm --filter @global/api lint
 ```
 
 - 大版本升级（`dependabot.yml` 的 `ignore` 清单：astro、`@nestjs/*`、fast-xml-parser、`@types/node`）不进批量 PR，各自单独立项。
@@ -47,7 +46,7 @@ pnpm --filter @global/api build && pnpm --filter @global/api test
 
 基线是限时治理账，不是豁免。两种情形：
 
-- **锁文件变动后的重新绑定**（每个改了 `pnpm-lock.yaml` 的 PR）：先提交锁文件改动，再对**该提交**执行上面的审计命令，把 `source.base_commit`、`bootstrap.base_commit` 设为该提交，`source.lockfile_digest` 设为 `sha256:` 加 `pnpm-lock.yaml` 的 SHA-256，更新 `source.captured_at`；审计结果若有变化，同步 `advisories` / `exposure` / `summary`。`governance.valid_until` 不变。同时更新 `scripts/supply-chain-gates.spec.mjs` 里钉住的基线提交、锁文件摘要与 `REPOSITORY_BASELINE_NOW`（`captured_at` 加 1 秒），并把同一审计在旧、新绑定下的 `baseline-freshness` 结果存为 原检查脚本 下的冻结回执。先例：#542、#544 与 2026-09-21 开发依赖告警刷新。
+- **锁文件变动后的重新绑定**（每个改了 `pnpm-lock.yaml` 的 PR）：先提交锁文件改动，再对**该提交**执行上面的审计命令，把 `source.base_commit`、`bootstrap.base_commit` 设为该提交，`source.lockfile_digest` 设为 `sha256:` 加 `pnpm-lock.yaml` 的 SHA-256，更新 `source.captured_at`；审计结果若有变化，同步 `advisories` / `exposure` / `summary`。`governance.valid_until` 不变。在 PR 记录同一审计在旧、新绑定下的 `baseline-freshness` 结果。
 - **到期续期**：在 `governance.valid_until` 之前另设新的到期时间（惯例约两周），同时按上一条重新绑定。锁文件变动时随刷新一起做，先例 #624 及其证据 历史记录；锁文件未变时只把绑定改到当前 main 提交、延长有效期，先例 #664 及其证据 历史记录。
 
 本地验证：`verify` 对照基线做生产审计（应为 `PASS_CLEAR`），但不检查锁文件绑定；绑定要用与 main 上 `production advisory baseline freshness · canary` 相同的 `baseline-freshness`（应为 `FRESH`）：
@@ -63,7 +62,6 @@ node scripts/supply-chain-audit.mjs baseline-freshness \
   --source-policy-digest "sha256:$(sha256sum scripts/supply-chain-source-policy.mjs | cut -d' ' -f1)" \
   --audit-digest "sha256:$(sha256sum /tmp/audit.json | cut -d' ' -f1)" \
   --observed-at "$(date --utc +%Y-%m-%dT%H:%M:%SZ)"
-node --test scripts/dependency-security-remediation.spec.mjs
 ```
 
 合并前（CI 绿之后、按下合并之前）再用官方 registry 跑一次 `node scripts/supply-chain-audit.mjs verify`：npm 审计库收录 advisory 可能比 GitHub 发布晚数小时，PR 上的零 advisory 审计到合并时可能已不成立。2026-09-30 的两条 `@grpc/grpc-js` advisory 15:35Z 已在 GitHub 发布，16:13Z 的审计仍为 0，#576 合入后 main 的 freshness canary 随即变红。

@@ -97,7 +97,7 @@ company_registry 类，data_provider 默认 DISABLED）。A 方案（local_query
 **确定性回执**（producer `registry.query`，operationId 由 runId+queryDigest 派生，resultDigest 为归一
 候选集的规范哈希、可从 `registry_entity` 重算；usage 恒 0 / `not_incurred`）。默认 off = 不声明血缘、
 计划期计 `SOURCE_LINEAGE_UNAVAILABLE`（测试钉死）；关掉开关即回滚。data_provider 是第二道开关。
-实现说明见 `docs/superpowers/plans/2026-11-09-registry-frame-local-lineage.md`。
+
 
 ## 域名校验（离线骨架，T3-13）
 

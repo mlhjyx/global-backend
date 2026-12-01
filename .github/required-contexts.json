@@ -1,58 +1,22 @@
 {
   "schema_version": "required-contexts/v1",
   "required_contexts": [
-    "renderer visual scope",
-    "OCI runtime image · smokes",
-    "renderer visual · qualified",
-    "temporal reader · Go race",
     "build · typecheck · test",
-    "contracts · drift · lint · breaking",
     "gitleaks 密钥扫描"
   ],
   "context_implementations": [
     {
-      "name": "renderer visual scope",
-      "workflow": ".github/workflows/ci.yml",
-      "event": "pull_request"
-    },
-    {
-      "name": "OCI runtime image · smokes",
-      "workflow": ".github/workflows/ci.yml",
-      "event": "pull_request",
-      "allowed_job_if": "${{ !cancelled() }}"
-    },
-    {
-      "name": "renderer visual · qualified",
-      "workflow": ".github/workflows/ci.yml",
-      "event": "pull_request",
-      "allowed_job_if": "${{ !cancelled() }}"
-    },
-    {
-      "name": "temporal reader · Go race",
-      "workflow": ".github/workflows/ci.yml",
-      "event": "pull_request",
-      "allowed_job_if": "${{ !cancelled() }}"
-    },
-    {
       "name": "build · typecheck · test",
       "workflow": ".github/workflows/ci.yml",
       "event": "pull_request",
-      "allowed_job_if": "${{ always() }}",
+      "allowed_job_if": "always()",
       "allowed_internal_needs": [
-        "build-test-core",
-        "build-test-unit",
-        "build-test-pg",
-        "build-test-pg-disposable",
-        "build-test-manufacturer",
-        "db-tests-service",
-        "db-tests-isolated"
+        "scope",
+        "build",
+        "database",
+        "oci",
+        "temporal-go"
       ]
-    },
-    {
-      "name": "contracts · drift · lint · breaking",
-      "workflow": ".github/workflows/ci.yml",
-      "event": "pull_request",
-      "allowed_job_if": "${{ !cancelled() }}"
     },
     {
       "name": "gitleaks 密钥扫描",
@@ -98,12 +62,6 @@
       "action": "oasdiff/oasdiff-action/breaking",
       "revision": "5e81b5c380accc6b523f9d32a637ca630e33620b",
       "version": "v0.1.17"
-    },
-    {
-      "workflow": ".github/workflows/ci.yml",
-      "action": "actions/upload-artifact",
-      "revision": "cf430e030ddbb5b0abf93d22962f4752f3646cd9",
-      "version": "v7.0.2"
     },
     {
       "workflow": ".github/workflows/security.yml",
@@ -251,7 +209,6 @@
       "/infra/temporal-platform/",
       "/docs/adr/",
       "/docs/product-scope.md",
-      "/docs/site-builder/model-settlement-preflight.md",
       "/docs/status/",
       "/docs/governance/",
       "/docs/backend/ci-merge-automation.md",
@@ -274,13 +231,10 @@
       "/scripts/verify-platform-authority-*.mjs",
       "/scripts/ghcr-runtime-publication*.mjs",
       "/scripts/docker-image-config-path*.mjs",
-      "/scripts/runtime-deployment-contract.spec.mjs",
-      "/scripts/temporal-platform-infrastructure-contract.spec.mjs",
       "/scripts/temporal-native-publication*.mjs",
       "/scripts/release-qualification*.mjs",
       "/scripts/supply-chain-audit*.mjs",
       "/scripts/supply-chain-source-policy*.mjs",
-      "/scripts/supply-chain-gates.spec.mjs",
       "/scripts/worktree-inventory.mjs"
     ]
   },

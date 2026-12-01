@@ -15,7 +15,7 @@
 
 ## 2. 前置
 
-1. 数据库已应用迁移 `20261101010000_platform_egress_fence_reopen`，且运行镜像的 `migration_revision` 与库中最新的已完成迁移一致（否则 API 会报 `MIGRATION_REVISION_MISMATCH`）。迁移与换镜像必须在同一窗口，见 [Compose 项目名迁移](compose-project-migration.md) 与工作区 RUNBOOK「换后端运行时镜像」。
+1. 数据库已应用迁移 `20261101010000_platform_egress_fence_reopen`，且运行镜像的 `migration_revision` 与库中最新的已完成迁移一致（否则 API 会报 `MIGRATION_REVISION_MISMATCH`）。迁移与换镜像必须在同一窗口，见 [Compose 项目名迁移](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/backend/compose-project-migration.md) 与工作区 RUNBOOK「换后端运行时镜像」。
 2. 已知要重开的围栏对应的撤销回执：`issuer`、`revocation_jti`、`fence_sequence`，以及当前 `generation`。只读核对（owner 连接）：
 
 ```sql
@@ -97,25 +97,3 @@ SELECT * FROM install_platform_egress_policy_v2(
 ## 6. 回退
 
 迁移 forward-only：没有 down。需要重新关闭时，走控制面签发**更高 `fence_sequence`** 的新撤销（`apply_platform_revocation_fence_v1`），不要改历史审计行。数据库级回退只能恢复迁移前备份，且会丢失其后的重开审计；恢复步骤见工作区 RUNBOOK「恢复数据库」。
-
-## 7. 测试
-
-```bash
-# 零容器迁移契约
-node --test scripts/platform-egress-fence-migration.spec.mjs
-
-# 真库一次性容器（自有 pgvector:pg16，无网络、tmpfs、不发布端口）
-PLATFORM_EGRESS_FENCE_REOPEN_DISPOSABLE_TEST=1 \
-  node --test packages/db/test/platform-egress-fence-reopen.disposable.spec.mjs
-```
-
-## 8. dev 演示（2026-11-01 已执行）
-
-live 演示已于 2026-11-01 在 dev 完成：镜像 `d391a5f5`、真实 Grant 准入、真实撤销、`/health/ready` 503 → 重开 → ready；记录见 live 证据。以下步骤保留为复现说明。运行中的 managed runtime 只有在镜像 `migration_revision` 等于库中最新迁移时才会 ready。演示步骤：
-
-1. 手动启动一次 `acq-sweep`（schedule 保持 paused），取得真实 `PLATFORM_GRANT`；
-2. 用 gain-saas 的 `RevocationIssuer` / `RevocationClient` 投递真实撤销，确认围栏 `DISABLED`、`/health/ready` 503、`platform_budget_authority` 报 `PLATFORM_AUTOMATION_ACQ_SWEEP_BLOCKED`；
-3. 按 §3 调用 `reopen_platform_egress_fence_v1`（配对刚生成的回执）；
-4. 按 §4 验证围栏、审计行与 readiness 恢复；如实记录 `in_flight_attempts`（重开不撤回已进入物理发送的调用）。
-
-不在本页记录分支、镜像 digest、run id 等瞬时状态；现场值以当次只读回读为准。

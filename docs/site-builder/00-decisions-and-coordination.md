@@ -3,7 +3,7 @@
 > 文档 ID：`SITE-DEC-001`
 > 生命周期：`CURRENT`
 > 当前事实来源：当前代码、[状态](../status/current.md)、[路线](../status/release-plan.md) 与 ADR-013~021。
-> **Site Builder 协同事实源**。开工前先读这份，并以代码、[09 施工图](09-m1-implementation-design.md)、[10 选型](10-model-selection-study.md) 和 `docs/adr/registry.md` 交叉核验。
+> **Site Builder 协同事实源**。开工前先读这份，并以代码、[09 施工图](09-m1-implementation-design.md)、[10 选型](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/10-model-selection-study.md) 和 `docs/adr/registry.md` 交叉核验。
 > **2026-07-16 当前基线**：DOC-12 已由 #119/#120 形成并分发，12 v3.2 已归档至 原检查脚本（v3.1 已由 Git 历史 `a1d1e22b` 保留并退出工作树）；#125 已完成项目 truth-sync，#126 已完成 R0 contract closeout。施工真值是代码 + 00–14 + ADR/status/roadmap。
 
 ## 1. 已拍板决策台账（改动需经拍板人，勿单方推翻）
@@ -44,7 +44,7 @@
 
 审查按 `DEC-AIDEV-005`：常规 PR 由作者自查、必需检查全绿即可合并；涉及登录与权限、资金与计费、删除或迁移数据、数据库迁移、CI/门禁/发布、安全的高风险 PR（含热点文件、schema 和合规红线），由一个不同模型独立审查 1 轮，发现的问题由作者修复、主控核实。处置每条 inline 意见后回复并 resolve。
 
-**开发与合并权（2026-11-30 更新）**：接收产品负责人完整任务的顶层会话担任主控（由启动入口与任务账本登记共同确定），负责任务拆分、派工、核验与交付组织；资料调查、方案设计、编码、测试、文档与审查等实质工作默认按任务交 GPT、Gemini 等执行 Agent，不固定岗位，执行方法见 [AI 辅助开发运行模型 §11](../ai-development/operating-model.md#11-角色与调度权)。旧会话及分支/worktree 只作待审计 provenance，独有提交核验前不得删除。合并遵循 `DEC-AIDEV-004`（合并条件经 `DEC-AIDEV-005` 修改）：必需检查全绿，高风险 PR 另有 1 轮独立审查，满足后可 squash 合并；不包括 ruleset/仓库设置/权限变更、部署发布与付费调用。碰热点文件 / schema / 合规红线（如 R0-3 去虚构身份）的 PR，**红线未清不予合并**。
+**开发与合并权（2026-11-30 更新）**：接收产品负责人完整任务的顶层会话担任主控（由启动入口与任务账本登记共同确定），负责任务拆分、派工、核验与交付组织；资料调查、方案设计、编码、测试、文档与审查等实质工作默认按任务交 GPT、Gemini 等执行 Agent，不固定岗位，执行方法见 [AI 辅助开发运行模型 §11](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/ai-development/operating-model.md#11-%E8%A7%92%E8%89%B2%E4%B8%8E%E8%B0%83%E5%BA%A6%E6%9D%83)。旧会话及分支/worktree 只作待审计 provenance，独有提交核验前不得删除。合并遵循 `DEC-AIDEV-004`（合并条件经 `DEC-AIDEV-005` 修改）：必需检查全绿，高风险 PR 另有 1 轮独立审查，满足后可 squash 合并；不包括 ruleset/仓库设置/权限变更、部署发布与付费调用。碰热点文件 / schema / 合规红线（如 R0-3 去虚构身份）的 PR，**红线未清不予合并**。
 
 ## 5. 谁在做什么（滚动状态只查 Git，不固化临时分支）
 

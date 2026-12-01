@@ -118,7 +118,7 @@ ExecutionAuthority
 | `CON-FE-P2-011` | 日常操作者不明确 | `RESOLVED` | `OWN-PRODUCT` | `DEC-FE-P2-002` |
 | `CON-FE-P2-012` | Today 是否拥有对象 | `RESOLVED` IA 原则 | `OWN-PRODUCT` | 只做读模型/深链，不拥有业务对象 |
 | `CON-FE-P2-013` | 常驻 AI 是否能绕过结构化对象/权限 | `RESOLVED` 产品原则 | `OWN-PRODUCT` | `DEC-FE-P4-006` 已批准：Global AI 只表达/解释并落结构化对象，不能绕过权限/批准 |
-| `CON-FE-P2-014` | Workspace 权限与数据范围合同缺失 | `CONTRACT_BLOCKED` | `OWN-SAAS-PLATFORM` | [当前权限规范](../frontend/06-permissions-and-data-visibility.md)已定义模型；服务端合同仍缺 |
+| `CON-FE-P2-014` | Workspace 权限与数据范围合同缺失 | `CONTRACT_BLOCKED` | `OWN-SAAS-PLATFORM` | [当前权限规范](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/06-permissions-and-data-visibility.md)已定义模型；服务端合同仍缺 |
 | `CON-FE-P2-015` | 管理员是否默认读取个人工作数据 | `RESOLVED_WITH_REMEDIATION` | `OWN-DATA-PRIVACY` | `DEC-FE-P4-004` 已批准“不自动可读”；具体政策、告知和审计合同仍缺 |
 | `CON-FE-P2-016` | Buyer Intelligence 冻结但产品地图需保留 | `RESOLVED`；历史裁决已被 `DEC-FE-POSTGATE-001` 取代，且 M1 条件已满足 | `OWN-PRODUCT` | IA 继续保留；恢复任务按当前审计与明确 owner 选择，日常可见性仍由 capability/entitlement 决定 |
 | `CON-FE-P2-017` | Campaign/Conversation/Opportunity SoR 与旧原型冲突 | `RESOLVED` 边界 / `INPUT_BLOCKED` 实现 | `OWN-SAAS-PLATFORM` | 归 SaaS；正式 repo/Owner 仍缺（2026-11-28 注：现役 SaaS 仓已明确为 `gain-saas`，Campaign/Outreach/Opportunity·QGO 源码均在该仓；`OWN-SAAS-PLATFORM` 责任人指派与待验收项仍保留） |
@@ -148,17 +148,17 @@ ExecutionAuthority
 
 | Decision ID | 主题 | 当前状态 | 唯一 Owner | 候选规范 |
 |---|---|---|---|---|
-| `DEC-FE-P4-001` | 统一体验原则 | `APPROVED_AT_GATE_4` | `OWN-PRODUCT` | [体验原则](../frontend/01-product-experience-principles.md) |
-| `DEC-FE-P4-002` | 六项 IA 正式迁入全局规范、事实对象为横切上下文 | `APPROVED_AT_GATE_4` | `OWN-PRODUCT` | [IA](../frontend/02-information-architecture.md) + [Shell](../frontend/05-navigation-and-workspace-shell.md) |
-| `DEC-FE-P4-003` | capability/entitlement/authorization/data scope/Approval/execution auth 分层 | `APPROVED_AT_GATE_4` | `OWN-SAAS-PLATFORM` | [权限](../frontend/06-permissions-and-data-visibility.md) |
-| `DEC-FE-P4-004` | 数据社会属性；管理员不默认读取个人工作数据 | `APPROVED_AT_GATE_4` | `OWN-DATA-PRIVACY` | [权限 §2–3](../frontend/06-permissions-and-data-visibility.md#2-数据社会属性) |
-| `DEC-FE-P4-005` | 全局状态/错误/长任务/恢复模式 | `APPROVED_AT_GATE_4` | `OWN-DESIGN` | [状态与恢复](../frontend/07-state-error-degradation-and-recovery.md) |
-| `DEC-FE-P4-006` | AI/Evidence/Approval/执行授权控制链 | `APPROVED_AT_GATE_4` | `OWN-PRODUCT` | [AI 与人工控制](../frontend/08-ai-approval-evidence-and-human-control.md) |
-| `DEC-FE-P4-007` | Semantic Token、组件合同、设计资产/Copy ID 治理 | `APPROVED_AT_GATE_4` | `OWN-DESIGN` | [设计系统](../frontend/09-design-system-and-content-guidelines.md) + [微文案](../design/content-and-microcopy-catalog.md) |
-| `DEC-FE-P4-008` | WCAG 2.2 AA、响应式/i18n/性能进入发布门 | `APPROVED_AT_GATE_4` | `OWN-DESIGN` | [a11y/性能/i18n](../frontend/10-responsive-accessibility-and-performance.md) |
-| `DEC-FE-P4-009` | analytics 分层、隐私门和反指标 | `APPROVED_AT_GATE_4` | `OWN-DATA-PRIVACY` | [分析/测试](../frontend/12-analytics-testing-and-release-evidence.md) |
-| `DEC-FE-P4-010` | Release Bundle 与发布后学习 | `APPROVED_AT_GATE_4` | `OWN-QA-EVIDENCE` | [发布证据](../frontend/12-analytics-testing-and-release-evidence.md#7-release-bundle-schema) |
-| `DEC-FE-P4-011` | 模块复用全局模式，例外需登记 | `APPROVED_AT_GATE_4` | `OWN-DOC-GOV` | [前端规范使用规则](../frontend/README.md#4-使用规则) |
+| `DEC-FE-P4-001` | 统一体验原则 | `APPROVED_AT_GATE_4` | `OWN-PRODUCT` | [体验原则](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/01-product-experience-principles.md) |
+| `DEC-FE-P4-002` | 六项 IA 正式迁入全局规范、事实对象为横切上下文 | `APPROVED_AT_GATE_4` | `OWN-PRODUCT` | [IA](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/02-information-architecture.md) + [Shell](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/05-navigation-and-workspace-shell.md) |
+| `DEC-FE-P4-003` | capability/entitlement/authorization/data scope/Approval/execution auth 分层 | `APPROVED_AT_GATE_4` | `OWN-SAAS-PLATFORM` | [权限](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/06-permissions-and-data-visibility.md) |
+| `DEC-FE-P4-004` | 数据社会属性；管理员不默认读取个人工作数据 | `APPROVED_AT_GATE_4` | `OWN-DATA-PRIVACY` | [权限 §2–3](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/06-permissions-and-data-visibility.md#2-%E6%95%B0%E6%8D%AE%E7%A4%BE%E4%BC%9A%E5%B1%9E%E6%80%A7) |
+| `DEC-FE-P4-005` | 全局状态/错误/长任务/恢复模式 | `APPROVED_AT_GATE_4` | `OWN-DESIGN` | [状态与恢复](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/07-state-error-degradation-and-recovery.md) |
+| `DEC-FE-P4-006` | AI/Evidence/Approval/执行授权控制链 | `APPROVED_AT_GATE_4` | `OWN-PRODUCT` | [AI 与人工控制](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/08-ai-approval-evidence-and-human-control.md) |
+| `DEC-FE-P4-007` | Semantic Token、组件合同、设计资产/Copy ID 治理 | `APPROVED_AT_GATE_4` | `OWN-DESIGN` | [设计系统](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/09-design-system-and-content-guidelines.md) + [微文案](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/design/content-and-microcopy-catalog.md) |
+| `DEC-FE-P4-008` | WCAG 2.2 AA、响应式/i18n/性能进入发布门 | `APPROVED_AT_GATE_4` | `OWN-DESIGN` | [a11y/性能/i18n](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/10-responsive-accessibility-and-performance.md) |
+| `DEC-FE-P4-009` | analytics 分层、隐私门和反指标 | `APPROVED_AT_GATE_4` | `OWN-DATA-PRIVACY` | [分析/测试](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/12-analytics-testing-and-release-evidence.md) |
+| `DEC-FE-P4-010` | Release Bundle 与发布后学习 | `APPROVED_AT_GATE_4` | `OWN-QA-EVIDENCE` | [发布证据](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/12-analytics-testing-and-release-evidence.md#7-release-bundle-schema) |
+| `DEC-FE-P4-011` | 模块复用全局模式，例外需登记 | `APPROVED_AT_GATE_4` | `OWN-DOC-GOV` | [前端规范使用规则](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/frontend/README.md#4-%E4%BD%BF%E7%94%A8%E8%A7%84%E5%88%99) |
 
 本节保留当前批准结论；完整审批 provenance 由 Git/PR 历史承担。
 
@@ -248,10 +248,10 @@ ExecutionAuthority
 
 | Decision ID | 批准内容 | 状态 | Decision Owner | 唯一回写位置 |
 |---|---|---|---|---|
-| `DEC-AIDEV-001` | 批准 AI 辅助开发运行模型、非技术需求与业务验收、记忆/知识事实优先级和受控工具试点门；默认每个 PR 最终合并仍需产品负责人明确授权，后续精确范围决定可以建立独立审查后自动合并例外 | `APPROVED_AT_GATE_AIDEV_1` | `OWN-PRODUCT` | [AI 辅助开发协作入口](../ai-development/README.md) |
-| `DEC-AIDEV-002` | 批准受控 MCP Memory 第一阶段：固定本机版本、普通会话只读、`memoryctl` 候选/原子晋升/备份/审计与非技术合并决策卡（决策卡部分 2026-09-21 由 `DEC-AIDEV-004` 取代）；不把记忆升级为项目真值，旧写入会话排空前不执行首次晋升 | `APPROVED_AT_GATE_AIDEV_1` | `OWN-PRODUCT` | [记忆、知识与派生认知政策](../ai-development/memory-and-context-policy.md) |
-| `DEC-AIDEV-003` | 批准四 PR 的 AI 记忆与代码智能实施计划：ContractGraph 补动态契约，CodeGraph 仅作受控静态试点，运行证据关闭静态推断；本计划各 PR 在独立只读审查通过、CI 全绿、审查线程清零且基于最新 main 后由 Codex 合并，无需逐 PR 重复授权；不授权生产观测、产品范围变化或把派生图升级为真值 | `APPROVED_AT_GATE_AIDEV_1` | `OWN-PRODUCT` | [代码智能使用与边界](../ai-development/code-intelligence.md) |
-| `DEC-AIDEV-004` | 常规 PR 的常设合并授权：开发代理对每个 PR 做独立审查（发现问题先修复并重验），在必需检查于当前 head 全绿、审查线程清零，且 PR 与最新 main 的组合已在本地复核（`governance:verify`、`docs:verify`；Copy 指纹是 2026-09-21 原要求，2026-11-26 随该门禁退役结束）后可直接合并，无需逐 PR 重复授权；PR 正文以不经机器解析的「给产品负责人的说明」取代非技术合并决策卡。不授权 ruleset/仓库设置/权限变更、部署与发布、付费调用或产品范围变化；产品负责人可随时撤回或对单个 PR 另行指示。**部分条件由 DEC-AIDEV-005 修改。** | `APPROVED` | `OWN-PRODUCT` | [AI 辅助开发运行模型 §3.4](../ai-development/operating-model.md) |
+| `DEC-AIDEV-001` | 批准 AI 辅助开发运行模型、非技术需求与业务验收、记忆/知识事实优先级和受控工具试点门；默认每个 PR 最终合并仍需产品负责人明确授权，后续精确范围决定可以建立独立审查后自动合并例外 | `APPROVED_AT_GATE_AIDEV_1` | `OWN-PRODUCT` | [AI 辅助开发协作入口](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/ai-development/README.md) |
+| `DEC-AIDEV-002` | 批准受控 MCP Memory 第一阶段：固定本机版本、普通会话只读、`memoryctl` 候选/原子晋升/备份/审计与非技术合并决策卡（决策卡部分 2026-09-21 由 `DEC-AIDEV-004` 取代）；不把记忆升级为项目真值，旧写入会话排空前不执行首次晋升 | `APPROVED_AT_GATE_AIDEV_1` | `OWN-PRODUCT` | [记忆、知识与派生认知政策](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/ai-development/memory-and-context-policy.md) |
+| `DEC-AIDEV-003` | 批准四 PR 的 AI 记忆与代码智能实施计划：ContractGraph 补动态契约，CodeGraph 仅作受控静态试点，运行证据关闭静态推断；本计划各 PR 在独立只读审查通过、CI 全绿、审查线程清零且基于最新 main 后由 Codex 合并，无需逐 PR 重复授权；不授权生产观测、产品范围变化或把派生图升级为真值 | `APPROVED_AT_GATE_AIDEV_1` | `OWN-PRODUCT` | [代码智能使用与边界](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/ai-development/code-intelligence.md) |
+| `DEC-AIDEV-004` | 常规 PR 的常设合并授权：开发代理对每个 PR 做独立审查（发现问题先修复并重验），在必需检查于当前 head 全绿、审查线程清零，且 PR 与最新 main 的组合已在本地复核（`governance:verify`、`docs:verify`；Copy 指纹是 2026-09-21 原要求，2026-11-26 随该门禁退役结束）后可直接合并，无需逐 PR 重复授权；PR 正文以不经机器解析的「给产品负责人的说明」取代非技术合并决策卡。不授权 ruleset/仓库设置/权限变更、部署与发布、付费调用或产品范围变化；产品负责人可随时撤回或对单个 PR 另行指示。**部分条件由 DEC-AIDEV-005 修改。** | `APPROVED` | `OWN-PRODUCT` | [AI 辅助开发运行模型 §3.4](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/ai-development/operating-model.md) |
 | `DEC-AIDEV-005` | 2026-12-01 产品负责人批准精简 PR。常规 PR 由作者 Agent 自查 diff，当前 head 的必需检查全绿即可按常设授权合并。规则集 strict 保证候选与最新 main 的组合通过检查，本地检查按改动范围选择。涉及登录与权限、资金与计费、删除或迁移数据、数据库迁移、CI／门禁／发布或安全的高风险 PR，须由一个不同模型的非作者独立审查一轮并在 PR 留确认评论，发现的问题由作者修复、主控核实。PR 正文按「改了什么」「怎么验证的」「风险与没做的」三节填写。规则集、仓库设置与权限、部署发布、付费调用及产品范围变更仍须单独授权。 | `APPROVED` | `OWN-PRODUCT` | [CI / 审查与合并流程](../backend/ci-merge-automation.md) |
 
 ## 11.1 PRD 4.0 待拍板项 PRD4-D1…D19（2026-10-14 登记）

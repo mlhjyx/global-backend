@@ -3,13 +3,8 @@
   "exclude": [
     "node_modules",
     "dist",
-    "test",
-    "**/*.spec.ts",
-    "**/*.test-fixture.ts",
-    "src/temporal/testing",
     "src/site-builder/eval",
     "src/skills/eval",
-    "src/site-builder/site-builder-model-settlement.ts",
-    "src/site-builder/design/m1eb-golden.ts"
+    "src/site-builder/site-builder-model-settlement.ts"
   ]
 }

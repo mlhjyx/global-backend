@@ -3,9 +3,9 @@
 本仓包含两个产品面：
 
 - **买家智能与机会资格后端**：多源发现 → 身份解析 → 证据/权利 → 意向信号 → 决策人与邮箱验证 → 六维评分 → `LeadQualifiedPackage`。边界止于交付包（ADR-001）；身份/Campaign/触达/QGO/归因归外部 SaaS。
-- **Site Builder 独立站建设子系统**：注册引导 → 资料/素材/KB → 有界 AI Task + Temporal 固定 DAG → SiteSpec → Astro 静态站。Site Builder M1 已完成阶段收口；获客侧新增开发冻结已解除。下一项施工必须以当前状态、owner、合规/成本门和验收证据重新选择，不能从历史路线自动继承授权。
+- **Site Builder 独立站建设子系统**：注册引导 → 资料/素材/KB → 有界 AI Task + Temporal 固定 DAG → SiteSpec → Astro 静态站。
 
-先从 [项目文档门户](docs/README.md) 选择任务。源码接线、模型策略和运行开关见 [当前架构](docs/architecture/current.md)，部署与验收证据见 [当前状态](docs/status/current.md)。
+先从 [项目文档门户](docs/README.md) 选择任务。源码接线、模型策略和运行开关见 [当前架构](docs/architecture/current.md)，运行入口见 [当前系统](docs/status/current.md)。
 
 ## 文档入口（单一事实源体系）
 
@@ -14,11 +14,9 @@
 | 产品是什么、边界、决策        | [docs/product-scope.md](docs/product-scope.md)                                                                     |
 | 本仓架构（as-built + 缺口）   | [docs/architecture/current.md](docs/architecture/current.md)                                                       |
 | 架构/产品决策注册表           | [docs/adr/registry.md](docs/adr/registry.md)                                                                       |
-| 当前状态与待拍板              | [docs/status/current.md](docs/status/current.md)                                                                   |
-| 当前门与路线                  | [docs/status/release-plan.md](docs/status/release-plan.md)（历史见 [changelog](docs/roadmap/changelog.md)）      |
-| Site Builder 域文档与历史设计 | [docs/site-builder/](docs/site-builder/) 00–14；当前施工选择仍以 status/release-plan 为准                          |
-| 全平台顶层基底（L0/L1）       | [docs/platform/](docs/platform/) 交付包（待批准评审稿）                                                            |
-| 研究归档                      | [docs/research/](docs/research/)（含冻结期保留的 v3.0 相关研究；两份 v3.0 Word 评审稿=研究综合稿，不再是权威基线） |
+| 本地运行与启动               | [本地起步](#本地起步) |
+| API 和事件接入              | [契约包](packages/contracts/README.md) |
+| Site Builder 接入            | [架构](docs/site-builder/02-architecture.md) · [SiteSpec](docs/site-builder/04-sitespec-contract.md) |
 
 > 跨会话工程上下文与现行规则只读 [AGENTS.md](AGENTS.md)；[CLAUDE.md](CLAUDE.md) 仅为旧 Claude Code 入口兼容。
 
@@ -52,20 +50,18 @@ gctl link-env "$PWD"
 pnpm install --frozen-lockfile
 pnpm --filter @global/db generate
 pnpm --filter @global/contracts build
-pnpm --filter @global/api build          # 部分单测加载编译产物（apps/api/dist），先 build 再测
+pnpm --filter @global/api build          # 包含 TypeScript 类型检查
 ```
 
-### 开发循环三档
+### 开发运行方式
 
 按任务需要的**最小一档**起，不必常驻全部容器：
 
 | 档 | 用途 | 命令 | 需要的容器 |
 | --- | --- | --- | --- |
-| 单测 | 日常 TDD | `APP_DATABASE_URL= pnpm --filter @global/api test` | 无 |
 | 源码热重载 | 开发 API 端点 | `gctl up core` 后 `pnpm api:dev` | postgres · redis · minio · temporal |
 | managed runtime | RuntimeEvidence / UAT / 三方旅程 | `gctl up all` | 全部（依当前运行模式） |
 
-- **单测**：`APP_DATABASE_URL` 一旦可见（含 Prisma 自动加载的 `packages/db/.env`），PostgreSQL JSONB 字节门等少量只读集成用例就会连库；库不在时它们失败而不是跳过。零容器跑时显式置空，`gctl up core` 后直接跑即可多覆盖这部分。计数以本次命令输出为准，不在 README 固化。
 - **源码热重载**：`start:dev` 是 `nest start --watch`，交互门户在 `/api/portal`。源码运行不持有 runtime lease，`/api/v1/health/ready` 为 503、outbox relay 报 admission closed 是设计如此；读写接口可正常调试。
 - **常规 Worker 使用受证制品**（平台目录初始化和调度以[当前运行架构](docs/architecture/current.md#运行模式与开关)及实际启动配置为准）：`apps/api/src/runtime/` 对 `test` 以外的所有模式（含 `development`）强制 `BUILD_ATTESTATION_REQUIRED`，源码 `pnpm --filter @global/api worker` 会停在该门。除已登记的[开发快速通道](docs/backend/dev-fast-lane.md)外，Worker 与 managed API 使用已发布镜像（`infra/backend-runtime.compose.yml`，镜像按 digest 钉住）。
 - Temporal 由容器 `global-temporal-dev` 提供，定义在仓外 `/global/local-config/global/infra.local.yaml`，不在仓库 `docker-compose.yml` 中；旧 `temporal-dev.service` 已 disable 并停止。核心基础设施容器（`postgres`/`redis`/`minio`/`temporal`）与 API/Worker 的 `restart` 策略为 `unless-stopped`，其余按需容器为 `no`；宿主重启后按 `/global/local-config/RUNBOOK.md` §8 顺序核验恢复。
@@ -79,6 +75,5 @@ pnpm --filter @global/api build && (cd apps/api && node scripts/seed-taxonomy.mj
 # 平台目录初始化按部署入口核对，见 apps/api/package.json 的 seed:platform-catalogs
 ```
 
-> 从旧的目录推导项目 `global-backend` 迁移时，先按 [Compose 项目名迁移 runbook](docs/backend/compose-project-migration.md) 核对标签、卷并备份；不要直接 `docker compose down -v`。
 
 Provider/采集/富集类改动交付真实验证证据，调用前核对数据、成本与独立授权（`cd apps/api && node --import tsx scripts/verify-*.mts`，无 sandbox）。团队流程（PR/CI/审查/合并）见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [AGENTS.md §5 / §9](AGENTS.md)。

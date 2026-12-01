@@ -49,7 +49,6 @@ relay into a recoverable, auditable state machine:
 | `state_machine.py` | schema validation, canonical hashing, atomic flock file transactions, pure reducer, ready-action computation, gates, claim/finish leases |
 | `controller.py` | thin CLI, hook adapter (`Stop` / `PostToolUse` probe / optional `UserPromptSubmit`), one-time native-session binding, minimal settings merge installer |
 | `schema-v1.json` | Desensitized Event/State/Receipt/Action contract (documentation; runtime validates with stdlib) |
-| `fixtures/s1-handoff.example.json` | Synthetic S1 handoff replay (fictional ids/digests) reaching exactly one `MERGE_PR` |
 | `test_state_machine.py`, `test_hooks.py`, `test_installation.py` | unittest suites using TemporaryDirectory / synthetic settings only |
 
 ## Run

@@ -107,7 +107,7 @@ task 只引用稳定的 **`modelProfile`**（17 档：`deterministic` / `structu
 
 ## 3. imagePipeline —— 图片管线
 
-- **状态**：M1-c 已于 2026-07-17 在当前交付分支落地并完成开发环境验证；它是确定性 Asset Processor，不新增 AI Task。是否进入 `main` 仍以 PR/CI/合并证据为准，合同与安全边界以 **ADR-018 + [14](14-media-foundation-mf0.md)** 为准。
+- **状态**：M1-c 已于 2026-07-17 在当前交付分支落地并完成开发环境验证；它是确定性 Asset Processor，不新增 AI Task。是否进入 `main` 仍以 PR/CI/合并证据为准，合同与安全边界以 **ADR-018 + [14](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/14-media-foundation-mf0.md)** 为准。
 - **职责/触发**：P2；每张用户图（产品/工厂/团队/证书）→ 安全、可追溯、响应式的站点派生件。
 - **输入 → 输出**：`{assetId, kind, targetUsage(hero/grid/gallery…)}` → `AssetVariant[] + DerivedImageManifest`（AVIF/WebP/fallback，多尺寸，带 recipe/checksum/provenance）。
 - **M1-c 固定序（纯 Sharp）**：MIME/像素/解码炸弹检查 → 自动方向/sRGB → 解码重编码并剥 EXIF/GPS → 模糊/曝光/噪点质量门 → 安全裁切/focal point → 320/640/960/1440/1920 响应式导出 → `AssetVariant`/兼容 manifest 持久化。

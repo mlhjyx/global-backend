@@ -45,7 +45,7 @@
 - **SiteVersion 并发修复（R1-3，M1-e/并行构建前）**：`version = count+1` 在多 run 下撞 `@@unique([siteId,version])`（M0 已埋雷；version-alloc.ts 注释「天然避开并发」不成立，并发/活动重试仍可 P2002）→ `allocateNextSiteVersion` 在**同一事务**先取 `site-version-{siteId}` advisory lock 再读 `max+1`（intake 先例），加 `buildRunId` 索引，若维持「一 run 一版本」则加唯一约束。
 - `SiteBuildRun`：`kind='refurbish'`、`phase='P1_understanding'…'P5_publish'`、`scope/steps/costSummary/temporalRunId` 列全部 M0 已建未写，M1 零迁移直接写。🔴 **R3-4 修（M1-d 前）**：`temporalRunId` 从未写入且 `AlreadyStarted`/ACK 模糊——launcher 须回写 `firstExecutionRunId`，`WorkflowExecutionAlreadyStarted` 对同 `buildRunId` 视为幂等成功，不误标 failed。✅ **R4-6 修（R4-B-min，2026-07-19）**：模型与 ToolBroker physical operation 进入同一持久 spend ledger，reported/calculated/estimated/unknown 分层；终态 reconcile 后把闭合的 `site-builder-cost-summary/v1` 写入 run。成功、失败、unknown、released、模型/工具 calls 与 token usage 都来自账本，不把预算 reservation 或 estimate 冒充真实成本。
 - **`SiteBuildStep` 一等可恢复记录（v3.2 §4.4，1.1 目标态，非 as-built）**：`SiteBuildRun.steps JSON` 只作**读模型**；进度真值改一等记录 `SiteBuildStep(buildRunId,key,itemKey,attempt,status,progress,degraded,errorCode,costCents,artifactRefs,startedAt,finishedAt)`，唯一键 `(buildRunId,key,itemKey,attempt)`。**R3-5 修**：每阶段活动完成后增量落 phase/progress/step/cost（前端轮询看真实进度、故障可定位），不只在 begin/finalize 写整块。
-- **`AssetVariant` 新表（MF-0-thin，v3.2 §20.2，M1-c 前置门 · ADR-018）**：可发布派生 = `assetId、variantType、mime、width/height/duration/bitrate、objectKey、contentHash、pipelineVersion、recipeHash、sourceVariantId、status/error/metadata`，`unique(assetId,recipeHash)` 保幂等；RLS + FORCE RLS（M0 六表先例）。`MediaJob`/`AssetUsage` **不是 M1-c 前置**（无消费者不预建，MF-1 additive 补建，ADR-018）。表结构/删除守卫/derivedKeys 兼容投影完整契约见 [14 号](14-media-foundation-mf0.md)。
+- **`AssetVariant` 新表（MF-0-thin，v3.2 §20.2，M1-c 前置门 · ADR-018）**：可发布派生 = `assetId、variantType、mime、width/height/duration/bitrate、objectKey、contentHash、pipelineVersion、recipeHash、sourceVariantId、status/error/metadata`，`unique(assetId,recipeHash)` 保幂等；RLS + FORCE RLS（M0 六表先例）。`MediaJob`/`AssetUsage` **不是 M1-c 前置**（无消费者不预建，MF-1 additive 补建，ADR-018）。表结构/删除守卫/derivedKeys 兼容投影完整契约见 [14 号](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/14-media-foundation-mf0.md)。
 - KbDocument `status` 中间态（parsing/chunking/embedding）与 `source`（wizard/storefront/web_research）M0 已预留，M1 启用。
 
 ### 2.2 API（apps/api/src/site-builder，07 草案为准）
@@ -89,7 +89,7 @@
 
 > **2026-07-19 路由裁决/首个逐任务晋级 fast-follow（历史）**：本节旧 targetCandidate/“四通道”清单保留为施工历史；2026-07-27 起非运行时候选由[生成候选基线](model-candidate-baseline.md)覆盖，现役唯一认 `task-routes.ts`。final-code 同一 6×2 source bundle 下，BrandProfile 候选 Terra/Responses 12/12、Sonnet/Messages 12/12；完整 legacy DeepSeek Pro→GLM 路由也为 12/12（GLM probe 通过、正文 fallback 0 次）。因此不再用旧 10/12 基线失败作晋级理由，而以三路全过硬门后的 accepted-artifact 成本、原生 transport/provenance、任务失败门与 rollback 保持首个代码级 `promotedRoute`=`gpt-5.6-terra → claude-sonnet-5`。active evidence id=`model1-brand-profile-20260719-v20`；旧失败/诊断报告全部保留。**2026-08-12 Copy 更新**：Copy 已独立经过 Git-reviewed quality、promotion 与 route adoption（#398）；active route 采用 Sonnet/Messages/`medium`/no-fallback，DeepSeek Pro→GLM/`low` 仅留显式 rollback。此处两条代码级 route 都不等于已生产部署或真实流量 canary。
 
-旧“四通道升级位”表已从施工入口撤下，只在 [10 §0](10-model-selection-study.md#0-2026-07-14-dated-结论按任务路由保留为历史实测证据) 保留 dated provenance。下面抄录 `task-routes.ts` 的 active route；新候选只看 `site-builder-model-candidate-baseline/2026-08-07-v3`，两者之间必须逐 task 经过 ADR-016 promotion 门。
+旧“四通道升级位”表已从施工入口撤下，只在 [10 §0](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/10-model-selection-study.md#0-2026-07-14-dated-%E7%BB%93%E8%AE%BA%E6%8C%89%E4%BB%BB%E5%8A%A1%E8%B7%AF%E7%94%B1%E4%BF%9D%E7%95%99%E4%B8%BA%E5%8E%86%E5%8F%B2%E5%AE%9E%E6%B5%8B%E8%AF%81%E6%8D%AE) 保留 dated provenance。下面抄录 `task-routes.ts` 的 active route；新候选只看 `site-builder-model-candidate-baseline/2026-08-07-v3`，两者之间必须逐 task 经过 ADR-016 promotion 门。
 
 | task                          | active primary               | fallback                          | state                                                                                |
 | ----------------------------- | ---------------------------- | --------------------------------- | ------------------------------------------------------------------------------------ |
@@ -333,11 +333,11 @@ M0、M1-a、M1-b 的**架构主干可保留**，但 main 上存在真实问题�
   | —                | 预算耗尽                                                                        | —                                                     | 停发新调用、结算已完成、状态 `resumable`                                      |
   | —                | 取消                                                                            | —                                                     | 停新任务、执行不可取消补偿、不改旧 Release                                    |
 
-### 12.2 媒体地基与图片管线（施工依赖，**完整契约见 [14 号](14-media-foundation-mf0.md)**）
+### 12.2 媒体地基与图片管线（施工依赖，**完整契约见 [14 号](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/14-media-foundation-mf0.md)**）
 
 09 只承载**施工序与前置门**：`AssetVariant` + `SiteSpecAssetReferenceScanner` + 删除 409 已由 **MF0-A/B** 落地，M1-c 前置门已解除；`MediaJob/AssetUsage` = 事件触发的 **MF-1**（生成式/异步媒体或跨 Release 反查出现第一个真实消费者前不预建，ADR-018）；M1-c 图片管线 = 纯 Sharp 确定性固定序（见 §2.4）。`AssetVariant` 表结构、`DerivedImageManifest/ImageVariantSet` TS 形状与双写生命周期、类型处理矩阵、M1-c 合并门清单 = **14 号真值，本文不复述**（PR 依赖与风险分级见 §11）。
 
-### 12.3 确定性动效 token（M1；**地基契约见 [14 号 §7](14-media-foundation-mf0.md)**）
+### 12.3 确定性动效 token（M1；**地基契约见 [14 号 §7](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/14-media-foundation-mf0.md)**）
 
 M1 只做**确定性动效 token**（Ken Burns/轻微视差/数字递增/Marquee 低速版/hover/reveal），全部支持 `prefers-reduced-motion`、不影响正文可见性、不阻塞 LCP、**不以 three.js/GSAP 沉浸叙事作首批组件**；M1 不生成视频。`videoRef` 预留可演进 `kind`，视频 provider/MediaJob 属 M3/MF-1（须先于任何视频 provider adapter 合并 MF-1）——完整视频/动效地基见 14 号。
 
@@ -349,7 +349,7 @@ M1 只做**确定性动效 token**（Ken Burns/轻微视差/数字递增/Marquee
 - **SEO/GEO/结构化数据**（§9.5，对齐 §2.4 seo agent）：每 Release 生成 title/description/canonical/hreflang/OG/sitemap/robots/JSON-LD；`Organization/Product/FAQ/Article` 事实字段**只引用 Claim/Offering snapshot**；**preview 强制 noindex、published 不继承**；SEO Agent 只给 finding，canonical/hreflang/robots/sitemap/schema 合法性由**代码验证**；M2 加可引用事实问答、不堆关键词。
 - **询盘/实验/维护/多站**（§9.6）：`InquiryForm` 配置来自 GrowthMotionPack，提交进 `Inquiry` 表 + Outbox（邮件只是可重试通知通道），保存 release/page/component/UTM/referrer/consentVersion/风险摘要/retention；**实验变体 = 不同 Release/Component variant**（不由前端运行时随机改 HTML，先做 CTA/Hero/表单长度与顺序）；Claim 过期/Offering 更新/Asset 撤权/链接失效/模型或组件弃用创建 `SiteMaintenanceTask`（不静默改已发布页）；数据层保留多站能力，**v1 每 workspace 1 站**，未来多站复用 company core、不复制 KB。⚠️ 询盘公开接收后端属 **M2**，M1 只落最小 inquiry/consent/outbox 合同形状（§0 边界）。
 
-### 12.5 设计领域模型施工承载点（**领域契约真值见 [13 号](13-design-domain-model.md)**）
+### 12.5 设计领域模型施工承载点（**领域契约真值见 [13 号](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/13-design-domain-model.md)**）
 
 09 只承载两处**施工序/DoD 门**：① **R0/Demo 兼容**——旧 `demo-spec` 继续固定 SiteSpec 1.0，不反向读取 M1-e-B Catalog；若后续 DV-0 升级 Demo，仍须把 `BusinessArchetype/TemplateFamily/StylePreset` 拆开。② **M1-e-B DoD 已完成**——首批 **6 个 TemplateFamily**（`precision-industrial/technical-catalog/oem-capability/scientific-trust/natural-origin/premium-innovation`）均具至少 2 首页 + 2 内页 Blueprint、2 Hero、2 StylePreset、1 DemoVisualPack 与 sparse/rich Golden；正式版本 `1.0.0/approved`，Catalog=`m1-e-b/1.0.0`。`global-wholesale` 等扩展 Family 留 M1-g 后；完整领域契约仍以 **13 号**为准。
 
@@ -359,20 +359,20 @@ M1 只做**确定性动效 token**（Ken Burns/轻微视差/数字递增/Marquee
 
 > 这些事项早期文档易被拆散，v3.2 §34 汇成实施检查项（completeness-critic 查漏后补回）。多数在他处有机制家（标指针）；**🔴 标注的是别处无家的独有承重项，必须在施工序里立项**。
 
-1. **变更影响图**：Claim/Offering/Asset/Pack/Family/组件/Renderer/模型下线都能反查受影响 Release 并建维护任务（`SiteMaintenanceTask`，见 [06 §8.3](06-security-abuse.md)）。
-2. 🔴 **人工编辑三方合并**（别处无家）：增量重建比较 base/current/generated；锁定字段不覆盖、未锁定冲突生成建议、**不 last-write-wins**（与 [07](07-api-contract-draft.md) 乐观并发 If-Match 互补，但三方合并语义独有）。
+1. **变更影响图**：Claim/Offering/Asset/Pack/Family/组件/Renderer/模型下线都能反查受影响 Release 并建维护任务（`SiteMaintenanceTask`，见 [06 §8.3](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/06-security-abuse.md)）。
+2. 🔴 **人工编辑三方合并**（别处无家）：增量重建比较 base/current/generated；锁定字段不覆盖、未锁定冲突生成建议、**不 last-write-wins**（与 [07](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/07-api-contract-draft.md) 乐观并发 If-Match 互补，但三方合并语义独有）。
 3. **按可接受产物计成本**：不只 token；统计被拒图片/重做 Shot/schema repair/fallback/最终 accepted artifact 单价。
-4. **区域与供应商策略**：ModelPolicy 解析 data region/DPA/媒体保留/训练选项/workspace policy；能力更强 ≠ 允许出域（ADR-016 / [10](10-model-selection-study.md)）。
+4. **区域与供应商策略**：ModelPolicy 解析 data region/DPA/媒体保留/训练选项/workspace policy；能力更强 ≠ 允许出域（ADR-016 / [10](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/10-model-selection-study.md)）。
 5. 🔴 **Kill switch**（别处无家）：按 provider/profile/task/workspace 禁用**不发版**；图片/视频失败返回原始/静态结果。
 6. **依赖/模型弃用监控**：只告警/建变更单，不自动把 Preview alias 切进生产；Release 保存 snapshot。
-7. 🔴 **灾难恢复**（别处无家）：DB 备份不够；对象存储/manifest/域名绑定/发布指针要定期**恢复演练 + digest 校验**（部署面见 [05](05-deployment-hosting.md)）。
-8. **权利到期与撤回**：stock license/客户 Logo/音乐/人物授权到期能**阻断新发布并定位旧 Release**（[06](06-security-abuse.md)）。
+7. 🔴 **灾难恢复**（别处无家）：DB 备份不够；对象存储/manifest/域名绑定/发布指针要定期**恢复演练 + digest 校验**（部署面见 [05](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/05-deployment-hosting.md)）。
+8. **权利到期与撤回**：stock license/客户 Logo/音乐/人物授权到期能**阻断新发布并定位旧 Release**（[06](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/06-security-abuse.md)）。
 9. 🔴 **搜索上线检查**（别处无家）：preview `noindex` 与 published `indexable` **必须互斥验证**；sitemap/hreflang/canonical/structured data 在域名切换后复扫。
-10. **询盘交付可靠性**：邮件/CRM 失败可重试；Inquiry 表是数据真相；反垃圾不误删原始审计（[06](06-security-abuse.md)）。
+10. **询盘交付可靠性**：邮件/CRM 失败可重试；Inquiry 表是数据真相；反垃圾不误删原始审计（[06](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/06-security-abuse.md)）。
 11. **可访问性持续性**：人工编辑和实验变体也过 a11y，不只初始 AI 生成（[08](08-eval-testing.md)）。
 12. **获客恢复、共享核心仍隔离**：获客冻结已解除且 M1 已完成阶段收口，但旧 backlog、owner 和验证不自动恢复；获客任务不得混入 Site Builder PR。Company/Claim/Offering/Outbox/Usage 共享域继续单一真值、按明确 ownership 修改，不复制/破坏。
 13. **权威与时间漂移**：每 PR 记 asBuilt SHA/决策版本/消费者；设计稿"当前"不覆盖后续合并事实。
-14. **单源设计支配**：规则多源聚合 + 过视觉/结构/代码相似度门；任一 Tier B 来源不主导可识别模板（ADR-019 / [13](13-design-domain-model.md)）。
+14. **单源设计支配**：规则多源聚合 + 过视觉/结构/代码相似度门；任一 Tier B 来源不主导可识别模板（ADR-019 / [13](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/site-builder/13-design-domain-model.md)）。
 15. **训练与运行数据混用**：DesignObservation/生产 DesignRule/训练语料/用户站点数据各有 retention/trainingAllowed；默认不因"可访问"推"可训练"。
 16. **测试分支反向定规**：视觉试验可贡献原创实现 + 证据，但共享合同由主线 ADR/contract PR 决定；选择性提取非整包覆盖。
 17. **只有展示、没有转化**：首次公开发布前必须有最小 inquiry/consent/outbox/anti-abuse；视觉提升不能以丢失询盘闭环为代价。

@@ -283,24 +283,6 @@ week（ISO week，UTC 周一起）
 
 ---
 
-## 4. 现在就能算的基线读数（2026-11-09）
-
-> 复算命令：`node scripts/metrics/funnel-baseline.mjs` 与 `node scripts/metrics/risky-inventory.mjs`（只读）。完整证据见 `docs/evidence/2026-11-09-funnel-baseline.md` 与 历史记录。
-
-| 指标 | 全库 | 主租户 | 备注 |
-| --- | --- | --- | --- |
-| 公司数 | 2,423 | 787 | 12 个 workspace |
-| 有域名 | 1,845（76.1%） | — | |
-| lead fit=match 公司 | 403 | 128 | |
-| match 公司有域名 | 302（74.9%） | — | 目录源 0 域名 |
-| match 公司有邮箱（任意状态） | 73（18.1%） | 9 | T2-001 |
-| match 公司有电话 | 4（1.0%） | 0 | T2-005 |
-| 邮箱 VALID | 0 / 274 | 0 | T2-002 |
-| QUALIFIED lead | 23（全部测试租户） | 0 | 真实租户 0 |
-| `smtp-probe-verdict/v1` | 135 次，reachable=true 135、codes 空 131（4 次有码）、mailFromCode null 131 / 250 4 | — | 只测域名连通/MX，无一次邮箱级 RCPT |
-
----
-
 ## 5. 已知口径限制（必须随报告披露）
 
 1. **VRIC 的 SaaS 侧条件本库不可验**：suppression/OPT_OUT、合法依据路由（DE/IT consent）在 gain-saas 库或执行层；引擎侧只能计算 §1.3 的 1–3/6 条。当前 VALID=0，两种口径结果一致（0）；接线后必须双库联合计算。
@@ -338,15 +320,6 @@ week（ISO week，UTC 周一起）
 6. 本 markdown 与机器字典必须同步修改：口径变更同时改两处并升版本；`metrics:lint` 保证机器侧自洽，人工版负责解释与上下文。
 
 ---
-
-## 8. changelog
-
-| 版本 | 日期 | breaking | 说明 |
-| --- | --- | --- | --- |
-| v1.1 | 2026-11-09 | false | 新增 §1.3.1 VRIC PLUS 口径细则（phone VALID 四条件、通道拆分强制报告、引擎侧上界声明）；§1.4 增加 RR1/RR3 机器实现 `reply-rate.mjs` 与成对声明校验；§6 三源 log-linear 实现落地（8 模型 AIC 选型 + 参数化 bootstrap + 诊断门）；T0-002 增通道拆分。无 breaking。 |
-| v1.2 | 2026-11-09 | false | 机器可读字典落地：`docs/metrics/dictionary/*.json`（44 指标）+ sources 登记 + `metrics-lint.mjs`（字段/来源/版本/changelog 校验）并接入 CI；§7-5 改为已落地说明（JSON 而非 YAML 的理由）。无 breaking。 |
-| v1.3 | 2026-11-09 | false | §6 增补：概率匹配第二段（blocking+固定权重评分+复核队列）、Chao 下界、留一法敏感性已实现于 `capture-recapture.mjs`；金标侧补 rubric-v1 与 golden item/label/run schema（PR-08 机器侧）。无 breaking。 |
-| v1.0 | 2026-11-09 | — | 首次成文：T0–T4 + Guardrail 44 个指标；VRIC STRICT/PLUS 分离；RR1/RR3 成对报告；窗口/分层/CI 规则；基线读数（2026-11-08 审计 + 11-09 只读复核）。来源：ch01 §3.1 全文、§1.4 边界、§2 现状证据。 |
 
 ## 9. 外部基准来源（本版引用）
 

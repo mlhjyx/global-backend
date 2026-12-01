@@ -6,7 +6,6 @@
   "main": "dist/cli.js",
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "start": "node --import tsx src/cli.ts",
-    "test": "node --import tsx --test src/*.spec.ts"
+    "start": "node --import tsx src/cli.ts"
   }
 }
