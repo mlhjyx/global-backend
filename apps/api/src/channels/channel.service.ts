@@ -3,26 +3,10 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
-  Optional,
-  ServiceUnavailableException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { formatChannelRecordListItem } from './channel-records';
 import { parseChannelRecordReview, writeChannelRecordReview, type ChannelRecordReviewInput } from './channel-record-review';
-// 必须是值导入：构造函数参数的类型元数据（design:paramtypes）据此生成 Nest 注入令牌；
-// `import type` 会在编译期被擦除，参数类型退化为 Function，@Optional() 将永远注入 undefined，
-// requestCrawl 在真实进程里恒返回 PLATFORM_TEMPORAL_UNAVAILABLE（单测直接 new 时无法暴露）。
-import { PlatformTemporalClient } from '../temporal/platform-temporal.client';
-import { channelCrawlRequestSha256 } from '../temporal/platform-crawl-grant.client';
-import {
-  CHANNEL_RUN_MAX_PAGES,
-} from './channel-config';
-import { PLATFORM_CHANNEL_CRAWL_ENVELOPE_SHA256 } from '../platform-authority/platform-authority-policy-asset';
-import {
-  CHANNEL_CRAWL_CONTRACT_VERSION,
-  CHANNEL_CRAWL_WORKFLOW_TYPE,
-  type ChannelCrawlWorkflowInput,
-} from '../temporal/platform-channel-crawl';
 import { recordChannelRunInTransaction } from './channel-run-recorder';
 import { PrismaService } from '../prisma/prisma.service';
 import { RequestContext } from '../auth/request-context';
@@ -143,17 +127,11 @@ function channelView(row: ChannelRow & { runs?: Array<Record<string, unknown>> }
 
 /**
  * M1 渠道数据源平台：平台级渠道注册 + 租户启用 + 导入通道端到端 + 运行统计/自动停用。
- *
- * 结算与出网说明：导入通道完全在库内完成（无出网）。抓取通道的执行需要平台级抓取预算权威
- * （新 purpose / 平台自动化），在获批前 `requestCrawl` 明确返回 409（不偷偷绕过 ToolBroker 出网）。
  */
 @Injectable()
 export class ChannelService {
   constructor(
     private readonly prisma: PrismaService,
-    /** P4-P4c：平台抓取运行的启动器（TemporalModule 全局提供；单测缺省）。 */
-    @Optional()
-    private readonly platformTemporal?: PlatformTemporalClient,
     /** v3.0 渠道资源池：密钥引用解析器（只用于「已配置/未配置」状态展示）。 */
     @OptionalDep()
     @Inject(CHANNEL_SECRET_RESOLVER)
@@ -951,78 +929,6 @@ export class ChannelService {
       }
     }
     return counts;
-  }
-
-  async requestCrawl(ctx: RequestContext, channelId: string, kind: 'preview' | 'run') {
-    const channel = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-      tx.sourceChannel.findUnique({
-        where: { id: channelId },
-        select: { id: true, mode: true, status: true },
-      }),
-    );
-    if (!channel) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'channel not found' } });
-    if (channel.mode !== 'crawl') {
-      throw new ConflictException({ error: { code: 'CHANNEL_NOT_CRAWL', message: 'channel is not a crawl channel' } });
-    }
-    if (channel.status !== 'ENABLED') {
-      throw new ConflictException({ error: { code: 'CHANNEL_NOT_APPROVED', message: 'channel must be ENABLED before a trial run' } });
-    }
-    if (!this.platformTemporal) {
-      throw new ServiceUnavailableException({
-        error: {
-          code: 'PLATFORM_TEMPORAL_UNAVAILABLE',
-          message: 'platform crawl execution is not wired in this process',
-        },
-      });
-    }
-    const cap = (process.env.CHANNEL_CRAWL_CAP_PER_RUN_MICROUSD ?? '5000000').trim();
-    if (!/^[1-9][0-9]*$/u.test(cap)) {
-      throw new ServiceUnavailableException({
-        error: {
-          code: 'CHANNEL_CRAWL_CAP_UNAVAILABLE',
-          message: 'channel crawl cap configuration is invalid',
-        },
-      });
-    }
-    const mode = kind === 'preview' ? 'preview' : 'run';
-    const pageCap = mode === 'preview' ? 1 : CHANNEL_RUN_MAX_PAGES;
-    const crawlRunId = randomUUID();
-    const input: ChannelCrawlWorkflowInput = {
-      executionContractVersion: CHANNEL_CRAWL_CONTRACT_VERSION,
-      channelId,
-      crawlRunId,
-      mode,
-      pageCap,
-      requestSha256: channelCrawlRequestSha256(channelId, mode, String(pageCap)),
-      technicalPolicyRevision: PLATFORM_CHANNEL_CRAWL_ENVELOPE_SHA256,
-      capPerRunMicrousd: cap,
-      campaignCapMicrousd: cap,
-    };
-    try {
-      const started = await this.platformTemporal.startWorkflow({
-        workflowType: CHANNEL_CRAWL_WORKFLOW_TYPE,
-        workflowId: `channel-crawl-${crawlRunId}`,
-        args: [input],
-      });
-      return {
-        crawlRunId,
-        workflowId: started.workflowId,
-        runId: started.runId,
-        mode,
-        pageCap,
-        accepted: true,
-      };
-    } catch (error) {
-      if (error instanceof Error && error.message === 'PLATFORM_TEMPORAL_UNAVAILABLE') {
-        throw new ServiceUnavailableException({
-          error: {
-            code: 'PLATFORM_TEMPORAL_UNAVAILABLE',
-            message: 'platform workflow start is unavailable',
-          },
-        });
-      }
-      throw error;
-    }
   }
 
   async listImportedBuyers(ctx: RequestContext, batchId: string) {

@@ -364,11 +364,10 @@ export class IcpController {
     @Ctx() ctx: RequestContext,
     @Param('icpId', ParseUUIDPipe) icpId: string,
     @Body() dto: RejudgeIcpLeadsDto,
-    @ExecutionBudgetGrant() compactJws?: string,
   ): Promise<Enveloped<RejudgeIcpLeadsResponseDto>> {
     return envelope(
       await asExecutionBudgetHttpBoundary(() =>
-        this.rejudge!.requestRejudge(ctx, icpId, dto, compactJws),
+        this.rejudge!.requestRejudge(ctx, icpId, dto),
       ),
     );
   }

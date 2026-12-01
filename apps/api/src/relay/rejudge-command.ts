@@ -1,9 +1,6 @@
 import { WorkflowIdReusePolicy } from "@temporalio/client";
 import type { Duration } from "@temporalio/common";
-import {
-  parseExecutionBudgetBinding,
-  type ExecutionBudgetBinding,
-} from "../execution-budget/execution-budget-binding";
+import { CUSTOMER_COMMAND_VERSION, type CustomerCommand } from "../temporal/customer-command";
 import { ICP_REJUDGE_MAX_COMPANIES_LIMIT } from "../execution-budget/icp-rejudge-budget-request";
 import {
   REJUDGE_EXECUTION_TIMEOUT,
@@ -11,7 +8,7 @@ import {
 } from "../temporal/understanding.constants";
 import { formatTenantWorkflowId } from "../temporal/tenant-workflow-id";
 import { resolveCustomerTaskQueue } from "../temporal/tenant-task-queues";
-import { NonRetryableOutboxCommandError } from "./discovery-run-command";
+import { NonRetryableOutboxCommandError, readCustomerOutboxPayload } from "./discovery-run-command";
 
 const UUID =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -21,12 +18,10 @@ export interface RejudgeWorkflowBatch {
   readonly companyIds: readonly string[];
 }
 
-export interface RejudgeWorkflowInput {
+export interface RejudgeWorkflowInput extends CustomerCommand {
   readonly rejudgeId: string;
   readonly workspaceId: string;
   readonly icpId: string;
-  readonly executionContractVersion: 2;
-  readonly budgetBinding: ExecutionBudgetBinding;
   readonly batches: readonly RejudgeWorkflowBatch[];
   readonly refreshCorroboration: boolean;
   readonly refreshWebsiteProfile: boolean;
@@ -34,7 +29,7 @@ export interface RejudgeWorkflowInput {
 
 function park(): never {
   throw new NonRetryableOutboxCommandError(
-    "EXECUTION_BUDGET_OUTBOX_COMMAND_PARKED",
+    "REJUDGE_OUTBOX_COMMAND_INVALID",
   );
 }
 
@@ -66,45 +61,29 @@ function parseBatches(value: unknown): readonly RejudgeWorkflowBatch[] {
 }
 
 export function parseRejudgeOutboxCommand(ev: {
+  eventId: string;
   schemaVersion: number;
   workspaceId: string;
   aggregateId: string;
   payload: unknown;
 }): RejudgeWorkflowInput {
-  if (ev.schemaVersion !== 2) park();
-  if (!ev.payload || typeof ev.payload !== "object" || Array.isArray(ev.payload)) {
-    park();
-  }
-  const payload = ev.payload as Record<string, unknown>;
+  const payload = readCustomerOutboxPayload(ev);
   if (
     typeof payload.rejudgeId !== "string" ||
     !UUID.test(payload.rejudgeId) ||
     payload.workspaceId !== ev.workspaceId ||
     payload.icpId !== ev.aggregateId ||
-    payload.executionContractVersion !== 2 ||
     typeof payload.refreshCorroboration !== "boolean" ||
     typeof payload.refreshWebsiteProfile !== "boolean"
   ) {
     park();
   }
-  let budgetBinding: ExecutionBudgetBinding;
-  try {
-    budgetBinding = parseExecutionBudgetBinding(payload.budgetBinding, {
-      scopeKey: ev.workspaceId,
-      purpose: "icp.rejudge",
-      subjectType: "icp",
-    });
-  } catch {
-    park();
-  }
-  if (budgetBinding.subjectId !== ev.aggregateId) park();
-
   return {
     rejudgeId: payload.rejudgeId,
     workspaceId: ev.workspaceId,
     icpId: ev.aggregateId,
-    executionContractVersion: 2,
-    budgetBinding,
+    executionContractVersion: CUSTOMER_COMMAND_VERSION,
+    commandId: ev.eventId,
     batches: parseBatches(payload.batches),
     refreshCorroboration: payload.refreshCorroboration,
     refreshWebsiteProfile: payload.refreshWebsiteProfile,
@@ -113,6 +92,7 @@ export function parseRejudgeOutboxCommand(ev: {
 
 export async function dispatchRejudgeCommand(
   ev: {
+    eventId: string;
     schemaVersion: number;
     workspaceId: string;
     aggregateId: string;

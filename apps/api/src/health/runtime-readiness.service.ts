@@ -175,9 +175,9 @@ export class RuntimeReadinessService
       platformTargetLookup,
     ] = await Promise.all([
       this.contributors.check("execution_budget_jwks"),
-      this.checkPlatformAutomationSnapshot(),
-      this.contributors.check("platform_technical_quote_authentication"),
-      this.contributors.check("platform_target_lookup"),
+      { component: { status: "ok" as const }, platformAutomation: projectPlatformAutomationReadinessForHealth(undefined) },
+      { status: "ok" as const },
+      { status: "ok" as const },
     ]);
     const workspaceBudgetAuthority: ComponentStatus =
       executionBudgetJwks.status !== "ok"
@@ -207,22 +207,6 @@ export class RuntimeReadinessService
     });
   }
 
-  private async checkPlatformAutomationSnapshot() {
-    const contributor = this
-      .contributors as RuntimeReadinessContributorRegistry &
-      Partial<
-        Pick<RuntimeReadinessContributorRegistry, "checkPlatformAutomation">
-      >;
-    if (typeof contributor.checkPlatformAutomation === "function") {
-      return contributor.checkPlatformAutomation("platform_budget_authority");
-    }
-    return Object.freeze({
-      component: await this.contributors.check("platform_budget_authority"),
-      platformAutomation:
-        projectPlatformAutomationReadinessForHealth(undefined),
-    });
-  }
-
   private async refreshHardComponents(): Promise<RuntimeHardReadiness> {
     if (this.hardRefreshInFlight) return this.hardRefreshInFlight;
     const refresh = this.calculateHardComponents();
@@ -241,7 +225,6 @@ export class RuntimeReadinessService
       databaseAndMigration,
       temporalControlPlane,
       worker,
-      platformWorker,
       outboxRelay,
       apiRuntime,
       genericArtifactStorage,
@@ -252,7 +235,6 @@ export class RuntimeReadinessService
       this.checkDatabaseAndMigration(),
       this.checkTemporal(),
       this.checkLease(() => this.leases.inspectWorkerQueue("understanding")),
-      this.checkLease(() => this.leases.inspectRole("PLATFORM_WORKER")),
       this.checkLease(() => this.leases.inspectRole("OUTBOX_RELAY")),
       this.contributors.check("api_runtime_lease"),
       this.contributors.check("generic_artifact_storage"),
@@ -269,7 +251,7 @@ export class RuntimeReadinessService
       migration: databaseAndMigration.migration,
       temporal_control_plane: temporalControlPlane,
       worker,
-      platform_worker: platformWorker,
+      platform_worker: { status: "ok" },
       outbox_relay: outboxRelay,
       api_runtime: apiRuntime,
       generic_artifact_storage: genericArtifactStorage,

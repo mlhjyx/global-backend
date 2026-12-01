@@ -6,9 +6,6 @@ import { ExecutionBudgetGrantVerifier } from './execution-budget-grant.verifier'
 import { PlatformExecutionBudgetAuthorityIngestionService } from './platform-authority-ingestion.service';
 import { ExecutionBudgetAuthorityReadinessContributors } from '../runtime/managed-dependency-readiness';
 import { AuthModule } from '../auth/auth.module';
-import { WorkspaceTechnicalBudgetQuoteController } from './workspace-technical-budget-quote.controller';
-import { WorkspaceTechnicalBudgetQuoteService } from './workspace-technical-budget-quote';
-import { resolveWorkspaceTechnicalBudgetEnvelope } from './workspace-technical-budget-envelope';
 import { ExecutionBudgetPlatformWriterDatabaseModule } from './execution-budget-platform-writer.database';
 
 @Module({
@@ -16,9 +13,6 @@ import { ExecutionBudgetPlatformWriterDatabaseModule } from './execution-budget-
     PrismaModule,
     AuthModule,
     ExecutionBudgetPlatformWriterDatabaseModule,
-  ],
-  controllers: [
-    WorkspaceTechnicalBudgetQuoteController,
   ],
   providers: [
     {
@@ -29,18 +23,10 @@ import { ExecutionBudgetPlatformWriterDatabaseModule } from './execution-budget-
     ExecutionBudgetAuthorityService,
     PlatformExecutionBudgetAuthorityIngestionService,
     ExecutionBudgetAuthorityReadinessContributors,
-    {
-      provide: WorkspaceTechnicalBudgetQuoteService,
-      useFactory: () =>
-        new WorkspaceTechnicalBudgetQuoteService({
-          resolveEnvelope: resolveWorkspaceTechnicalBudgetEnvelope,
-        }),
-    },
   ],
   exports: [
     ExecutionBudgetAuthorityService,
     PlatformExecutionBudgetAuthorityIngestionService,
-    WorkspaceTechnicalBudgetQuoteService,
   ],
 })
 export class ExecutionBudgetModule {}

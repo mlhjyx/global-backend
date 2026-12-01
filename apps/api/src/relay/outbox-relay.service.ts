@@ -1,5 +1,5 @@
-import { attestDiscoveryV3OutboxCommand, discoveryManufacturerCommandArguments, NonRetryableOutboxCommandError, resolveDiscoveryStartKnobs, resolveDiscoveryWorkflowType } from './discovery-run-command';
-import { DISCOVERY_V3_WORKFLOW } from '../runtime/discovery-v3-dispatch-contract';
+import { attestDiscoveryOutboxCommand, NonRetryableOutboxCommandError, readCustomerOutboxPayload } from './discovery-run-command';
+import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
 import { dispatchRejudgeCommand } from './rejudge-command';
 import { assertCandidateWorkspaceAllowed, assertRuntimeCandidateOperational, candidateWorkspaceWhere } from '../runtime/development-candidate';
 import { createHmac } from "node:crypto";
@@ -22,7 +22,6 @@ import { DevFastLaneTemporalClient } from "../temporal/dev-fast-lane-temporal.cl
 import { DEV_FAST_LANE_ACQUISITION_COMMANDS } from "../runtime/dev-fast-lane";
 import {
   DELETION_WORKFLOW,
-  DISCOVERY_WORKFLOW,
   QUALIFY_WORKFLOW,
   PERSONAL_ARTIFACT_CLEANUP_WORKFLOW,
   UNDERSTANDING_WORKFLOW,
@@ -47,10 +46,6 @@ import { SANCTIONS_SOURCE_SEEDS } from "../sanctions/sanctions-seed";
 import { BUILTIN_SKILLS } from "../skills/generated/builtin-skill-catalog";
 import { BUILTIN_PACKS } from "../skills/packs/generated/builtin-pack-catalog";
 import { BUILTIN_AGENTS } from "../agents/agent-catalog";
-import {
-  parseExecutionBudgetBinding,
-  type ExecutionBudgetBinding,
-} from "../execution-budget/execution-budget-binding";
 import {
   INTEGRATION_EVENTS,
   INTERNAL_COMMANDS,
@@ -464,10 +459,6 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
       ? {
           workspaceId: lane.workspaceId,
           eventType: { in: [...DEV_FAST_LANE_ACQUISITION_COMMANDS] },
-          OR: [
-            { eventType: { not: "DiscoveryRunRequested" } },
-            { schemaVersion: { not: 3 } },
-          ],
         }
       : undefined;
   }
@@ -773,16 +764,6 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
    * （同 ID 的上一次执行结束后允许再启动）。指定 REJECT_DUPLICATE 时，同 ID 已结束也报
    * WorkflowExecutionAlreadyStartedError，同样按合并处理。
    */
-  /** M0③：Run 2.0 快扫编排的部署开关（默认关；影子验收后由 M0⑥ 切默认）。 */
-  private run2QuickScanEnabled(): boolean {
-    return /^(1|true|on|yes)$/i.test(process.env.DISCOVERY_RUN2_QUICK_SCAN ?? "");
-  }
-
-  /** M0⑥：影子对比开关（默认关；连续两轮召回不降后再开快扫默认）。 */
-  private run2ShadowEnabled(): boolean {
-    return /^(1|true|on|yes)$/i.test(process.env.DISCOVERY_RUN2_SHADOW ?? "");
-  }
-
   private async startDeletionCommand(ev: { aggregateId: string; workspaceId: string; eventType: string; payload: unknown }): Promise<void> {
     const payload = (ev.payload ?? {}) as { subjectType?: string; subjectId?: string };
     if (ev.eventType === "SellerDocumentCleanupRequested" && (payload.subjectType !== "seller_document" || typeof payload.subjectId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(payload.subjectId)))
@@ -834,12 +815,6 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
       this.logger.log(`started ${described}`);
     } catch (err) {
       if ((err as Error)?.name === "WorkflowExecutionAlreadyStartedError") {
-        if (workflowType === DISCOVERY_V3_WORKFLOW) {
-          const existing = await this.temporal.client.workflow.getHandle(options.workflowId).describe();
-          if (existing.type !== workflowType || existing.taskQueue !== options.taskQueue) {
-            throw new NonRetryableOutboxCommandError('DISCOVERY_V3_WORKFLOW_ID_OCCUPIED');
-          }
-        }
         this.logger.log(`${described} already started — merged`);
       } else throw err;
     }
@@ -854,88 +829,35 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
     payload: unknown;
   }): Promise<void> {
     if (ev.eventType === "CompanyProfileCreated") {
-      const payload = (ev.payload ?? {}) as {
-        website?: string;
-        executionBudget?: unknown;
-      };
-      let executionBudget: ExecutionBudgetBinding;
-      try {
-        if (ev.schemaVersion !== 2) throw new Error("legacy command version");
-        executionBudget = parseExecutionBudgetBinding(payload.executionBudget, {
-          scopeKey: ev.workspaceId,
-          purpose: "understanding.run",
-          subjectType: "company",
-        });
-      } catch {
-        throw new NonRetryableOutboxCommandError(
-          "EXECUTION_BUDGET_OUTBOX_COMMAND_PARKED",
-        );
+      const payload = readCustomerOutboxPayload(ev);
+      if (typeof payload.website !== "string" || !payload.website) {
+        throw new NonRetryableOutboxCommandError("UNDERSTANDING_OUTBOX_COMMAND_INVALID");
       }
       await this.startWorkflowIdempotent(
         UNDERSTANDING_WORKFLOW,
         {
           taskQueue: resolveCustomerTaskQueue("interactive"),
-          workflowId: formatTenantWorkflowId(ev.workspaceId, "understanding", ev.aggregateId),
-          args: [{ workspaceId: ev.workspaceId, companyId: ev.aggregateId, website: payload.website ?? "", executionContractVersion: 2, executionBudget }],
+          workflowId: formatTenantWorkflowId(ev.workspaceId, "understanding", ev.eventId),
+          workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
+          args: [{
+            workspaceId: ev.workspaceId, companyId: ev.aggregateId, website: payload.website,
+            executionContractVersion: CUSTOMER_COMMAND_VERSION, commandId: ev.eventId,
+          }],
         },
         `understanding workflow for company ${ev.aggregateId}`,
         ev,
       );
     }
     if (ev.eventType === "DiscoveryRunRequested") {
-      if (ev.schemaVersion === 3) {
-        const command = await attestDiscoveryV3OutboxCommand(() => this.requireDb(), ev);
-        await this.startWorkflowIdempotent(DISCOVERY_V3_WORKFLOW, {
-          taskQueue: command.taskQueue,
-          workflowId: formatTenantWorkflowId(ev.workspaceId, 'discovery', ev.aggregateId),
-          workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
-          workflowExecutionTimeout: DISCOVERY_RUN_EXECUTION_TIMEOUT,
-          args: [command],
-        }, `v3 discovery workflow for run ${ev.aggregateId}`);
-        return;
-      }
-      const payload = (ev.payload ?? {}) as {
-        planId?: string;
-        manufacturerNetworkExecution?: unknown;
-        icpId?: string;
-        executionBudget?: unknown;
-      };
-      let executionBudget: ExecutionBudgetBinding;
-      try {
-        if (ev.schemaVersion !== 2) throw new Error("legacy command version");
-        executionBudget = parseExecutionBudgetBinding(payload.executionBudget, {
-          scopeKey: ev.workspaceId,
-          purpose: "discovery.run",
-          subjectType: "discovery_run",
-        });
-      } catch {
-        throw new NonRetryableOutboxCommandError(
-          "EXECUTION_BUDGET_OUTBOX_COMMAND_PARKED",
-        );
-      }
-      const discoveryWorkflowType = resolveDiscoveryWorkflowType();
-      const manufacturerArgs = discoveryManufacturerCommandArguments(payload.manufacturerNetworkExecution, executionBudget, payload.planId);
+      const command = await attestDiscoveryOutboxCommand(this.requireDb(), ev);
       await this.startWorkflowIdempotent(
-        discoveryWorkflowType,
+        command.workflowType,
         {
           taskQueue: resolveCustomerTaskQueue("batch"),
           workflowId: formatTenantWorkflowId(ev.workspaceId, "discovery", ev.aggregateId),
           workflowIdReusePolicy: WorkflowIdReusePolicy.REJECT_DUPLICATE,
           workflowExecutionTimeout: DISCOVERY_RUN_EXECUTION_TIMEOUT,
-          args: [
-            {
-              workspaceId: ev.workspaceId,
-              runId: ev.aggregateId,
-              planId: payload.planId ?? "",
-              ...manufacturerArgs,
-              icpId: payload.icpId ?? "",
-              executionContractVersion: 2,
-              executionBudget,
-              ...resolveDiscoveryStartKnobs(discoveryWorkflowType, (msg) => this.logger.warn(msg)),
-              ...(this.run2QuickScanEnabled() ? { run2QuickScan: true } : {}),
-              ...(this.run2ShadowEnabled() ? { run2Shadow: true } : {}),
-            },
-          ],
+          args: [command.input],
         },
         `discovery workflow for run ${ev.aggregateId}`,
         ev,

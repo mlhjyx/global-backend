@@ -1680,6 +1680,11 @@ model DiscoveryRun {
   /// Run 2.0（M0）：gain-saas 任务归因 {taskId, taskRunId}；null = 旧 run（保留兼容读取）。
   taskRef                        Json?     @map("task_ref")
   executionContractVersion       Int       @default(2) @map("execution_contract_version")
+  executionAttemptId             String?   @map("execution_attempt_id") @db.Uuid
+  executionRequestSha256         String?   @map("execution_request_sha256") @db.VarChar(64)
+  executionRequestedBy            String?   @map("execution_requested_by") @db.VarChar(256)
+  executionExpiresAt              DateTime? @map("execution_expires_at") @db.Timestamptz(3)
+  executionPlanQueries            Json?     @map("execution_plan_queries")
   v3AttemptId                    String?   @map("v3_attempt_id") @db.Uuid
   v3RequestSha256                String?   @map("v3_request_sha256") @db.VarChar(64)
   v3RequestedBy                  String?   @map("v3_requested_by") @db.VarChar(256)
@@ -1712,6 +1717,7 @@ model DiscoveryRun {
   v3ManufacturerEvidence    DiscoveryV3ManufacturerEvidence[]
 
   @@unique([workspaceId, id], map: "discovery_run_workspace_id_id_key")
+  @@unique([workspaceId, planId, executionAttemptId], map: "discovery_run_execution_attempt_key")
   @@unique([workspaceId, planId, v3AttemptId], map: "discovery_run_v3_attempt_key")
   @@index([workspaceId])
   @@index([planId])

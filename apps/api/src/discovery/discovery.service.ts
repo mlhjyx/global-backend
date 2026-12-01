@@ -1,13 +1,13 @@
 import { prepareDiscoveryExecutionMetadata } from './discovery-execution-metadata';
-import { admitDiscoveryV3, DISCOVERY_V3_RUNTIME, getDiscoveryV3PlanContext, lockLegacyDiscoveryPlan,
-  type DiscoveryV3AdmissionRequest, type DiscoveryV3Runtime } from './discovery-v3-admission';
+import { getDiscoveryV3PlanContext } from './discovery-v3-admission';
+import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
+import { resolveDiscoveryStartKnobs, resolveDiscoveryWorkflowType } from '../relay/discovery-run-command';
 import { cancelDiscoveryRun } from './discovery-run-cancellation';
 import { filterDecisionMakerContacts, loadCanonicalCompanyChannels } from './company-channels';
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
-import { resolveCustomerTaskQueue } from '../temporal/tenant-task-queues';
 import { RequestContext } from '../auth/request-context';
 import { DiscoveryProviderRegistry } from './provider.registry';
 import { persistDiscoveredContacts } from './contact-persist';
@@ -58,13 +58,11 @@ import { collectProductReadPage } from './product-read-pagination';
 import {
   ExecutionBudgetAuthorityService,
   assertFreshExecutionBudgetBinding,
-  type ExecutionBudgetBinding,
 } from '../execution-budget/execution-budget-authority.service';
 import {
   discoverContactsExecutionBudgetRequestScope,
   guessEmailsExecutionBudgetRequestScope,
   verifyContactPointExecutionBudgetRequestScope,
-  workspaceExecutionBudgetRequestScope,
   type GuessEmailsHttpRequestBody,
   type VerifyContactPointHttpRequestBody,
 } from '../execution-budget/execution-budget-request-scope';
@@ -102,19 +100,7 @@ export class DiscoveryService {
     private readonly authority: ExecutionBudgetAuthorityService,
     @Optional() @Inject(TOOL_BUDGET_STORE) private readonly budgetStore?: BudgetStore,
     @Optional() private readonly temporal?: TemporalClient,
-    @Optional() @Inject(DISCOVERY_V3_RUNTIME) private readonly discoveryV3Runtime?: DiscoveryV3Runtime,
   ) {}
-
-  get usesDiscoveryV3(): boolean {
-    return this.discoveryV3Runtime?.legacyAdmissionDisabled === true;
-  }
-
-  executePlanV3(ctx: RequestContext, planId: string, input: DiscoveryV3AdmissionRequest) {
-    return admitDiscoveryV3(this.prisma, ctx, planId, input, {
-      taskQueue: resolveCustomerTaskQueue('batch'),
-      runtime: this.discoveryV3Runtime,
-    });
-  }
 
   getV3PlanContext(ctx: RequestContext, planId: string) {
     return getDiscoveryV3PlanContext(this.prisma, ctx.workspaceId, planId);
@@ -124,82 +110,93 @@ export class DiscoveryService {
     return this.budgetStore ?? new UnavailableBudgetStore('DiscoveryService requires an authoritative BudgetStore');
   }
 
-  /**
-   * 触发执行：READY 计划首跑 → DiscoveryRun + outbox 事件（relay 启动 Temporal workflow）。
-   * P1：EXECUTED 计划凭**新 attemptId** 重跑（同 plan 的新请求哈希/新 Grant/新预算账户）；
-   * 不带 attemptId 对 EXECUTED 计划的调用 fail-closed 报 RERUN_REQUIRES_ATTEMPT。
-   */
+  /** Record the attempt and its command in the same tenant transaction. */
   async executePlan(
     ctx: RequestContext,
     planId: string,
-    compactJws?: string,
     taskRef?: { taskId: string; taskRunId: string },
     attemptId?: string,
     manufacturerNetworkRevision?: 'manufacturer-network/v1' | 'manufacturer-network/v2',
   ) {
-    if (this.usesDiscoveryV3) {
-      throw new ConflictException({ error: { code: 'DISCOVERY_LEGACY_ADMISSION_CLOSED', message: 'legacy discovery admission is closed' } });
-    }
     const { executeBody, executionSnapshot } = prepareDiscoveryExecutionMetadata(planId, attemptId, manufacturerNetworkRevision, taskRef);
-    const verified = await this.authority.verifyWorkspaceGrant({
-      compactJws,
-      identity: ctx,
-      scope: workspaceExecutionBudgetRequestScope({
-        operation: 'POST /query-plans/:planId/execute',
-        planId,
-        ...(executeBody === undefined ? {} : { body: executeBody }),
-      }),
-    });
-    const runId = randomUUID();
+    const attemptKey = attemptId?.toLowerCase() ?? taskRef?.taskRunId.toLowerCase();
+    const requestSha256 = createHash('sha256').update(JSON.stringify([
+      ctx.workspaceId, ctx.userId, planId, attemptKey ?? null,
+      taskRef?.taskId ?? null, taskRef?.taskRunId ?? null, executeBody?.manufacturerNetworkRevision ?? null,
+    ])).digest('hex');
+
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      await lockLegacyDiscoveryPlan(tx, ctx.workspaceId, planId);
-      const binding = await this.authority.consumeVerifiedWorkspaceGrantInTransaction(
-        verified,
-        tx,
-      );
-      assertFreshExecutionBudgetBinding(binding);
-      const plan = await tx.discoveryQueryPlan.findUnique({ where: { id: planId },
+      await tx.$queryRaw`
+        SELECT id FROM public.discovery_query_plan
+        WHERE id = ${planId}::uuid AND workspace_id = ${ctx.workspaceId}::uuid FOR UPDATE
+      `;
+      const plan = await tx.discoveryQueryPlan.findUnique({ where: { id: planId, workspaceId: ctx.workspaceId } });
+      if (!plan) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'query plan not found' } });
+      if (attemptKey) {
+        const existing = await tx.discoveryRun.findFirst({
+          where: { workspaceId: ctx.workspaceId, planId, executionAttemptId: attemptKey },
+        });
+        if (existing) {
+          if (existing.executionRequestSha256 !== requestSha256) {
+            throw new ConflictException({ error: { code: 'DISCOVERY_ATTEMPT_REQUEST_CONFLICT', message: 'attempt already binds a different request' } });
+          }
+          return existing;
+        }
+      }
+      const activeIcp = await tx.icpDefinition.findFirst({
+        where: { id: plan.icpId, workspaceId: ctx.workspaceId, status: 'ACTIVE' },
+        select: { id: true },
       });
-      if (!plan) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'query plan not found' },
-        });
-      if (plan.status !== 'READY' && plan.status !== 'EXECUTED') {
-        throw new ConflictException({
-          error: { code: 'INVALID_STATE', message: `plan is ${plan.status}; confirm it (READY) before executing`,
-          },
-        });
+      if (!activeIcp || !['READY', 'EXECUTED'].includes(plan.status) || !Array.isArray(plan.queries)) {
+        throw new ConflictException({ error: { code: 'INVALID_STATE', message: 'confirm the query plan and activate its ICP before executing' } });
       }
-      if (plan.status === 'EXECUTED' && attemptId === undefined) {
-        throw new ConflictException({
-          error: { code: 'RERUN_REQUIRES_ATTEMPT', message: 'plan is EXECUTED; rerun requires a new attemptId',
-          },
-        });
+      const active = await tx.discoveryRun.findFirst({
+        where: { workspaceId: ctx.workspaceId, planId, status: { notIn: ['DONE', 'PARTIAL', 'FAILED', 'CANCELLED'] } },
+        select: { id: true },
+      });
+      if (active) {
+        throw new ConflictException({ error: { code: 'DISCOVERY_EXECUTION_IN_PROGRESS', message: 'this plan already has an active run' } });
       }
-      const run = await tx.discoveryRun.create({
-        data: {
-          id: runId,
+      if (plan.status === 'EXECUTED' && !attemptKey) {
+        throw new ConflictException({ error: { code: 'RERUN_REQUIRES_ATTEMPT', message: 'rerun requires a new attemptId' } });
+      }
+      const workflowType = resolveDiscoveryWorkflowType();
+      const [clock] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT statement_timestamp() AS now`;
+      const expiresAt = new Date(clock.now.getTime() + 3 * 60 * 60_000);
+      const run = await tx.discoveryRun.create({ data: {
+        workspaceId: ctx.workspaceId,
+        planId,
+        icpId: plan.icpId,
+        materializationContractVersion: DISCOVERY_COMPANY_MATERIALIZATION_CONTRACT_VERSION,
+        executionContractVersion: CUSTOMER_COMMAND_VERSION,
+        executionAttemptId: attemptKey ?? randomUUID(),
+        executionRequestSha256: requestSha256,
+        executionRequestedBy: ctx.userId,
+        executionExpiresAt: expiresAt,
+        executionPlanQueries: plan.queries as Prisma.InputJsonArray,
+        ...(taskRef ? { taskRef } : {}),
+      } });
+      await tx.outboxEvent.create({ data: {
+        workspaceId: ctx.workspaceId,
+        eventType: 'DiscoveryRunRequested',
+        schemaVersion: CUSTOMER_COMMAND_VERSION,
+        aggregateType: 'DiscoveryRun',
+        aggregateId: run.id,
+        payload: {
           workspaceId: ctx.workspaceId,
+          runId: run.id,
           planId,
           icpId: plan.icpId,
-          materializationContractVersion: DISCOVERY_COMPANY_MATERIALIZATION_CONTRACT_VERSION,
-          ...(taskRef ? { taskRef: { taskId: taskRef.taskId, taskRunId: taskRef.taskRunId } } : {}),
+          attemptId: run.executionAttemptId,
+          requestSha256,
+          expiresAt: expiresAt.toISOString(),
+          workflowType,
+          knobs: resolveDiscoveryStartKnobs(workflowType, (message) => console.warn(message)),
+          run2QuickScan: /^(1|true|on|yes)$/i.test(process.env.DISCOVERY_RUN2_QUICK_SCAN ?? ''),
+          run2Shadow: /^(1|true|on|yes)$/i.test(process.env.DISCOVERY_RUN2_SHADOW ?? ''),
+          ...(executionSnapshot ? { manufacturerNetworkExecution: { ...executionSnapshot, body: { ...executionSnapshot.body } } } : {}),
         },
-      });
-      await tx.outboxEvent.create({
-        data: {
-          workspaceId: ctx.workspaceId,
-          eventType: 'DiscoveryRunRequested',
-          schemaVersion: 2,
-          aggregateType: 'DiscoveryRun',
-          aggregateId: run.id,
-          payload: {
-            planId,
-            ...(executionSnapshot ? { manufacturerNetworkExecution: { ...executionSnapshot, body: { ...executionSnapshot.body } } } : {}),
-            icpId: plan.icpId,
-            executionBudget: this.outboxBinding(binding),
-            ...(taskRef ? { taskRef: { taskId: taskRef.taskId, taskRunId: taskRef.taskRunId } } : {}),
-          },
-        },
-      });
+      } });
       return run;
     });
   }
@@ -1031,18 +1028,7 @@ export class DiscoveryService {
     });
   }
 
-  private outboxBinding(binding: ExecutionBudgetBinding) {
-    return {
-      authorityId: binding.authorityId,
-      replay: binding.replay,
-      scopeKey: binding.scopeKey,
-      accountKey: binding.accountKey,
-      purpose: binding.purpose,
-      subjectType: binding.subjectType,
-      subjectId: binding.subjectId,
-      requestSha256: binding.requestSha256,
-    };
-  }
+
 
   // ── Suppression 治理 ──────────────────────────────────────────────────────
 

@@ -37,7 +37,6 @@ The image supports these entrypoints:
 ```text
 <exact-image-reference> api
 <exact-image-reference> customer-worker
-<exact-image-reference> platform-worker
 ```
 
 ## Managed development configuration

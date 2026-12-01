@@ -1,21 +1,12 @@
 import { createHash } from 'node:crypto';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import countries from 'world-countries';
-import type { ExecutionBroker, ToolContext } from '../tools/tool-contract';
+import type { ExecutionBroker } from '../tools/tool-contract';
 import { PLATFORM_WORKSPACE } from '../discovery/provider-contract';
 import { normForMatch } from '../discovery/name-match';
 import { parseOfacXml, type ParsedSanctionsEntity, type ParsedSanctionsList } from '../adapters/ofac-xml';
 import { parseEuFsf } from '../adapters/eu-fsf-xml';
 import type { SanctionsDownloadInput, SanctionsDownloadOutput } from '../tools/source-tools';
-import {
-  ExecutionControlError,
-  isExecutionControlError,
-} from '../execution-budget/execution-control-error';
-import { applyDomainAckConsumerTransaction } from '../durable-results/domain-ack-consumer-bindings';
-import {
-  PLATFORM_SANCTIONS_SCHEDULED_SOURCE_KEYS,
-  PLATFORM_SANCTIONS_SOURCE_MAX,
-} from '../platform-authority/platform-execution-contract';
 
 /**
  * 制裁名单刷新服务（Temporal 每日 Schedule 活动 + verify 脚本用）。owner 连接写平台表（绕 RLS）。
@@ -158,10 +149,8 @@ export interface SanctionsRefreshSummary {
 }
 
 export interface SanctionsRefreshDeps {
-  ownerDb: PrismaClient; // owner 连接（绕 RLS，写平台表）
-  platformWriter?: PrismaClient;
+  db: PrismaClient;
   broker: ExecutionBroker;
-  platformEgress?: ToolContext['platformEgress'];
 }
 
 const CHUNK = 1000;
@@ -174,11 +163,11 @@ export function sanctionsShrinkGuardTripped(parsedEntities: number, existingActi
 }
 
 /**
- * The unreceipted owner path writes one source's whole diff in a single transaction, so a failure
+ * A refresh writes one source's whole diff in a single transaction, so a failure
  * part-way leaves the previous list exactly as it was. A first load or a full re-hash of a ~10k-row
  * list runs one UPDATE per changed row, far past Prisma's 5-second default.
  */
-export const OWNER_PERSIST_TRANSACTION_OPTIONS = Object.freeze({ maxWait: 10_000, timeout: 600_000 });
+export const SANCTIONS_PERSIST_TRANSACTION_OPTIONS = Object.freeze({ maxWait: 10_000, timeout: 600_000 });
 
 function chunks<T>(arr: readonly T[], size: number): T[][] {
   const out: T[][] = [];
@@ -189,57 +178,38 @@ function chunks<T>(arr: readonly T[], size: number): T[][] {
 export class SanctionsRefreshService {
   constructor(private readonly deps: SanctionsRefreshDeps) {}
 
-  /** 刷新全部 ENABLED 源（单源失败 fail-safe）。 */
-  async refreshAll(budgetKey?: string): Promise<SanctionsRefreshSummary[]> {
-    const sources = await this.deps.ownerDb.sanctionsSource.findMany({ where: { status: 'ENABLED' } });
-    return this.refreshSources(sources, budgetKey);
-  }
-
   /**
    * Operator refresh (B0) of the named sources whatever their status: enabling a source stays a
    * separate owner step. Same per-source fail-safe as refreshAll, in key order.
    */
   async refreshSourcesByKey(keys: readonly string[]): Promise<SanctionsRefreshSummary[]> {
-    const sources = await this.deps.ownerDb.sanctionsSource.findMany({
+    const sources = await this.deps.db.sanctionsSource.findMany({
       where: { key: { in: [...keys] } },
       orderBy: { key: 'asc' },
     });
     return this.refreshSources(sources);
   }
 
-  /**
-   * Schedule-only source matrix. The consolidated OFAC seed and its history
-   * remain available to explicit non-schedule callers, but cannot enlarge the
-   * signed two-source execution envelope.
-   */
-  async refreshScheduled(
-    budgetKey?: string,
-  ): Promise<SanctionsRefreshSummary[]> {
-    const sources = await this.deps.ownerDb.sanctionsSource.findMany({
-      where: {
-        status: 'ENABLED',
-        key: { in: [...PLATFORM_SANCTIONS_SCHEDULED_SOURCE_KEYS] },
-      },
+  async refreshEnabledSourcesByKey(keys: readonly string[]): Promise<SanctionsRefreshSummary[]> {
+    const sources = await this.deps.db.sanctionsSource.findMany({
+      where: { status: 'ENABLED', key: { in: [...keys] } },
       orderBy: { key: 'asc' },
-      take: PLATFORM_SANCTIONS_SOURCE_MAX,
     });
-    return this.refreshSources(sources, budgetKey);
+    return this.refreshSources(sources);
   }
 
   private async refreshSources(
     sources: readonly { readonly id: string; readonly key: string }[],
-    budgetKey?: string,
   ): Promise<SanctionsRefreshSummary[]> {
     const out: SanctionsRefreshSummary[] = [];
     for (const src of sources) {
       try {
-        out.push(await this.refreshSource(src.id, budgetKey));
+        out.push(await this.refreshSource(src.id));
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        await this.deps.ownerDb.sanctionsSource
+        await this.deps.db.sanctionsSource
           .update({ where: { id: src.id }, data: { lastRefreshedAt: new Date(), lastFetchStatus: 'FAILED' } })
           .catch(() => undefined);
-        if (isExecutionControlError(err)) throw err;
         out.push({ sourceKey: src.key, status: 'FAILED', total: 0, added: 0, updated: 0, unchanged: 0, withdrawn: 0, publishDate: null, error: msg });
       }
     }
@@ -247,8 +217,8 @@ export class SanctionsRefreshService {
   }
 
   /** 刷新单源：broker 下载 → 解析 → diff → 批量 upsert + 撤下 → 更新审计。 */
-  async refreshSource(sourceId: string, budgetKey?: string): Promise<SanctionsRefreshSummary> {
-    const src = await this.deps.ownerDb.sanctionsSource.findUniqueOrThrow({ where: { id: sourceId } });
+  async refreshSource(sourceId: string): Promise<SanctionsRefreshSummary> {
+    const src = await this.deps.db.sanctionsSource.findUniqueOrThrow({ where: { id: sourceId } });
     const parse = sanctionsParserFor(src.format);
     if (!parse) throw new Error(`unsupported sanctions format: ${src.format}`);
 
@@ -259,15 +229,13 @@ export class SanctionsRefreshService {
       {
         workspaceId: PLATFORM_WORKSPACE,
         purpose: 'sanctions_screening',
-        ...(budgetKey ? { runId: budgetKey } : {}),
-        ...(this.deps.platformEgress ? { platformEgress: this.deps.platformEgress } : {}),
       },
     );
     const parsed = parse(res.data.body);
     const listVersion = sanctionsListVersion(parsed);
     const desired = parsed.entities.map((e) => toDesiredEntity(e, listVersion));
 
-    const existing = await this.deps.ownerDb.sanctionsEntity.findMany({
+    const existing = await this.deps.db.sanctionsEntity.findMany({
       where: { sourceId },
       select: { externalId: true, contentHash: true, withdrawnAt: true },
     });
@@ -275,7 +243,7 @@ export class SanctionsRefreshService {
     // 🔴 C1：空/暴跌解析（坏下载/HTML/截断/schema 漂移——两解析器 fail-safe 返 []）**绝不撤下整表**——
     // 否则索引清空 → screen 全 not_screened → 门 fail-open。判 FAILED、保留上次好数据、上抛（refreshAll 记 FAILED）。
     if (sanctionsShrinkGuardTripped(desired.length, existingActive)) {
-      await this.deps.ownerDb.sanctionsSource.update({
+      await this.deps.db.sanctionsSource.update({
         where: { id: sourceId },
         data: { lastRefreshedAt: new Date(), lastFetchStatus: 'FAILED' },
       });
@@ -335,23 +303,7 @@ export class SanctionsRefreshService {
 
     return summary;
     };
-    if (!res.durableReceipt) {
-      return this.deps.ownerDb.$transaction((tx) => persist(tx), OWNER_PERSIST_TRANSACTION_OPTIONS);
-    }
-    if (!this.deps.platformWriter) {
-      throw new ExecutionControlError('DOMAIN_ACK_PLATFORM_TRANSACTION_UNAVAILABLE');
-    }
-    return this.deps.platformWriter.$transaction(async (tx) => {
-      const applied = await applyDomainAckConsumerTransaction({
-        transaction: tx,
-        producerId: 'sanctions.download',
-        receipt: res.durableReceipt,
-        domainAckKey: sourceId,
-        domainRevision: res.durableReceipt!.resultDigest,
-        apply: persist,
-      });
-      return applied.value ?? summary;
-    });
+    return this.deps.db.$transaction((tx) => persist(tx), SANCTIONS_PERSIST_TRANSACTION_OPTIONS);
   }
 }
 

@@ -2,6 +2,7 @@ import { Prisma, type PrismaClient } from '@prisma/client';
 
 export const OUTBOX_RELAY_DATABASE_ROLE = 'runtime_outbox_relay_worker' as const;
 export const MEMORY_OUTBOX_DATABASE_ROLE = 'runtime_memory_outbox_reader' as const;
+export const SANCTIONS_REFRESH_DATABASE_ROLE = 'runtime_sanctions_refresh' as const;
 export const CUSTOMER_WORKER_OPS_DATABASE_ROLE = 'runtime_customer_worker_ops' as const;
 export const EXECUTION_BUDGET_PLATFORM_WRITER_ROLE =
   'execution_budget_platform_writer' as const;
@@ -10,6 +11,7 @@ export type ScopedRuntimeDatabaseRole =
   | typeof OUTBOX_RELAY_DATABASE_ROLE
   | typeof MEMORY_OUTBOX_DATABASE_ROLE
   | typeof CUSTOMER_WORKER_OPS_DATABASE_ROLE
+  | typeof SANCTIONS_REFRESH_DATABASE_ROLE
   | typeof EXECUTION_BUDGET_PLATFORM_WRITER_ROLE;
 
 export interface ScopedDatabasePrincipalRow {

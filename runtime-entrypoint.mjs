@@ -5,13 +5,12 @@ import { assertRuntimeImageValid } from "./runtime-image-verifier.mjs";
 const targets = Object.freeze({
   api: "/app/apps/api/dist/main.js",
   "customer-worker": "/app/apps/api/dist/temporal/worker.js",
-  "platform-worker": "/app/apps/api/dist/temporal/platform-worker.js",
 });
 
 const command = process.argv[2];
 if (!command || !(command in targets)) {
   throw new Error(
-    "runtime entrypoint must be exactly api, customer-worker or platform-worker",
+    "runtime entrypoint must be exactly api or customer-worker",
   );
 }
 const target = targets[command];

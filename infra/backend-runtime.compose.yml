@@ -102,34 +102,3 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
-
-  platform-worker:
-    <<: *backend-runtime
-    container_name: global-platform-worker
-    env_file:
-      - .secrets/backend-platform-worker-runtime.env
-    environment:
-      NODE_ENV: production
-      APP_ENVIRONMENT: ${APP_ENVIRONMENT:-development}
-      DATABASE_URL: ""
-      RUNTIME_IMAGE_REFERENCE: ${GLOBAL_BACKEND_IMAGE}
-      MACHINE_BOOTSTRAP_CA_FILE: /run/secrets/machine/bootstrap-ca.pem
-      MACHINE_BOOTSTRAP_CERT_FILE: /run/secrets/machine/client-cert.pem
-      MACHINE_BOOTSTRAP_KEY_FILE: /run/secrets/machine/client-key.pem
-      TEMPORAL_TLS_CA_FILE: /run/secrets/machine/temporal-ca.pem
-      PLATFORM_CAPABILITY_CA_FILE: /run/secrets/machine/capability-ca.pem
-      # 平台运行准入 v2：权威方（gain-saas）的平台 Grant 签发端点（mTLS 18448）
-      PLATFORM_GRANT_ENDPOINT: https://172.20.0.1:18448/api/internal/v1/platform-schedule-grants
-    command: ["platform-worker"]
-    volumes:
-      - type: bind
-        source: ${PLATFORM_WORKER_MACHINE_SECRET_DIRECTORY:?set the platform-worker-only machine credential directory}
-        target: /run/secrets/machine
-        read_only: true
-        bind: { create_host_path: false }
-    healthcheck:
-      test: ["CMD", "node", "-e", "const fs=require('node:fs');const ok=fs.readdirSync('/proc').some((p)=>/^[0-9]+$/.test(p)&&Number(p)!==process.pid&&(() => {try{return fs.readFileSync('/proc/'+p+'/comm','utf8').trim()==='node';}catch{return false;}})());process.exit(ok?0:1);"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 30s

@@ -50,7 +50,6 @@ import { createNativeDiscoveryV3Executor } from "./discovery-v3-native-executor"
 import { configureDiscoveryV3GatewayWorker } from "./discovery-v3-gateway-reconciliation";
 import { discoveryRunLeaseReader } from "./discovery-run-lease";
 import { createRawSourceActivities } from "./raw-source.activities";
-import { createToolBudgetReconciliationActivities } from "./tool-budget-reconciliation.activities";
 import { createQualifyActivities } from "./qualify.activities";
 import { createRejudgeActivities } from "./rejudge.activities";
 import { createBacklogActivities } from "./backlog.activities";
@@ -71,6 +70,7 @@ import { createSellerDocumentActivities } from "../seller-knowledge/seller-docum
 import { SellerDocumentClaimsService } from "../seller-knowledge/seller-document-claims.service";
 import { SellerDocumentsStorage } from "../seller-knowledge/seller-documents.storage";
 import { createMeasurementActivities } from "./measurement.activities";
+import { createSanctionsRefreshActivities } from "./sanctions-refresh.activities";
 import { SanctionsScreeningService } from "../sanctions/sanctions-screening.service";
 import { EmbeddingsClient } from "../infra-clients/embeddings.client";
 import { DoclingClient } from "../infra-clients/docling.client";
@@ -540,15 +540,12 @@ async function main(): Promise<void> {
       // RECALL_AUDIT_WORKFLOW_ENABLED 未开时活动一律 fail closed，零调用零落库；不注册任何 schedule）。
       ...createDomainResolutionActivities({ prisma }),
       ...createRecallAuditActivities({ prisma }),
-      // B4（F1）：未结预算操作清收（RESERVED 释放 / RESULT_UNKNOWN 保守结清）。
-      ...createToolBudgetReconciliationActivities({ prisma }),
       // 外部源 intent sweep（TED 招标 + openFDA 510k 清关 → ACTIVE ICP 投影，externalIntentSweepWorkflow 调度）
+      ...createSanctionsRefreshActivities({ sourcePolicy: broker, screening: sanctionsScreening }),
       ...createExternalIntentActivities({
         prisma,
         taxonomy,
         ownerDb: workerOpsDb,
-        broker,
-        budgetStore,
       }),
       // 收口⑥ PR-B 删除编排（GDPR Art.17，on-demand：DeletionService 按 deletion_request 触发 deletionWorkflow）
       ...createDeletionActivities({ prisma }),

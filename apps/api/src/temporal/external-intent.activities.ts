@@ -1,56 +1,18 @@
 import { PrismaClient } from '@prisma/client';
-import { Context as ActivityContext } from '@temporalio/activity';
 import { PrismaService } from '../prisma/prisma.service';
 import { TaxonomyResolver } from '../discovery/taxonomy-resolver';
-import type { ExecutionBroker } from '../tools/tool-contract';
-import { BudgetExceededError, BudgetOperationReplayError, type BudgetStore } from '../tools/budget-store';
 import { resolveIcpToCpv, boundedTargetCountries, collectIndustryTerms, PlanQueryShape } from '../discovery/icp-to-cpv';
 import { resolveIcpToFda } from '../discovery/icp-to-fda';
 import { resolveIcpToNaics } from '../discovery/icp-to-naics';
-import { SignalIngestService, IngestOutcome } from '../signals/signal-ingest.service';
-import { canonicalFdaSpec, canonicalTedSpec, queryFingerprint } from '../signals/signal-query';
 import { TedIntentProjectionService, ProjectTendersResult } from '../intent/ted-intent-projection.service';
 import { OpenFdaIntentProjectionService, ProjectClearancesResult } from '../intent/openfda-intent-projection.service';
 import { SamIntentProjectionService, ProjectSourcesSoughtResult } from '../intent/sam-intent-projection.service';
 import { IntentRecomputeService, ProjectionSurface } from '../signals/intent-recompute.service';
 
-const DEFAULT_MAX_NOTICES = 100; // 单指纹有界样本（绝不 grind 全库）
-const DEFAULT_RECOMPUTE_ROUNDS = 25; // 单 workspace 单 sweep 的复算分页轮上限（25×200=5000 家/轮，防单轮无界 grind）
-const DEFAULT_MAX_RECORDS = 100;
-// SAM 下载一次=全 ICP 共享一份 CSV，切片**在 NAICS 过滤之前**（指纹 NAICS 无关）。故 sweep 摄取须覆盖**整窗口**
-// （非 per-query 的 100/500）——否则稀疏品类的旧公告落在全局 newest-N 截断之外被丢（Codex P2 #4）。取远高于
-// 联邦 120d Sources Sought 真实量、又低于 adapter 内存护栏(MAX_MATCHED_SCAN=20000)的上限；投影层 maxCompanies 限 per-ICP 产出。
-const SAM_SWEEP_MAX_RECORDS = 10_000;
+const DEFAULT_RECOMPUTE_ROUNDS = 25;
 const TED_PROVIDER = 'ted';
 const OPENFDA_PROVIDER = 'openfda';
 const SAMGOV_PROVIDER = 'samgov';
-const SWEEP_BUDGET_KEY = 'sweep:external-intent'; // 平台级 sweep 预算账（收口② reserve-settle）
-
-function collectExternalIntentSpecs(args: {
-  targets: ResolvedIntentTarget[];
-  tedEnabled: boolean;
-  openfdaEnabled: boolean;
-  samgovEnabled: boolean;
-  maxNotices?: number;
-  maxRecords?: number;
-}) {
-  const tedByFp = new Map<string, { cpvCodes: string[]; buyerCountries: string[]; maxRecords?: number }>();
-  const fdaByFp = new Map<string, { productCodes: string[]; maxRecords?: number }>();
-  for (const t of args.targets) {
-    if (args.tedEnabled && t.cpvCodes.length && t.buyerCountries.length) {
-      const params = { cpvCodes: t.cpvCodes, buyerCountries: t.buyerCountries, maxRecords: args.maxNotices ?? DEFAULT_MAX_NOTICES };
-      tedByFp.set(queryFingerprint(canonicalTedSpec(params)), params);
-    }
-    if (args.openfdaEnabled && t.fdaProductCodes.length) {
-      const params = { productCodes: t.fdaProductCodes, maxRecords: args.maxRecords ?? DEFAULT_MAX_RECORDS };
-      fdaByFp.set(queryFingerprint(canonicalFdaSpec(params)), params);
-    }
-  }
-  const samParams = args.samgovEnabled && args.targets.some((t) => t.naicsCodes?.length)
-    ? { maxRecords: SAM_SWEEP_MAX_RECORDS }
-    : null;
-  return { tedByFp, fdaByFp, samParams };
-}
 
 export interface ExternalIntentTarget {
   workspaceId: string;
@@ -64,18 +26,6 @@ export interface ResolvedIntentTarget extends ExternalIntentTarget {
   fdaProductCodes: string[];
   naicsCodes: string[]; // SAM.gov（美国联邦市场，无国别维）
   error?: string;
-}
-
-export interface IngestSweepSummary {
-  tedSpecs: number; // 去重后的唯一 TED 查询指纹数
-  fdaSpecs: number;
-  samSpecs: number; // SAM 每窗口至多 1（NAICS 无关整包下载）
-
-  fetches: number; // 真实出网拉取尝试次数（含失败；账本命中/未出网不计）
-  ledgerHits: number; // ingest-once 命中数（跨 workspace/ICP 共享）
-  signalsUpserted: number;
-  budgetExceeded: boolean;
-  errors: string[];
 }
 
 export interface ExternalIntentIcpResult {
@@ -106,33 +56,12 @@ export interface ExternalIntentRecomputeSummary {
   error?: string;
 }
 
-/**
- * **外部源 intent sweep** 的 Temporal 活动（收口⑤重构：ingest-once + 两层投影）。
- * 旧结构「逐 ICP 各自 broker.invoke 直连 TED/openFDA + 直接 upsert」= 同一外部记录被 N 个 ICP×workspace
- * 重复拉取、原始事实不落任何平台表（as-built 缺口#5）。新结构四段：
- *   ① listExternalIntentTargets：ownerDb 跨租户枚举全部 ACTIVE ICP（受信系统扫描器先例，无静默截断）；
- *   ② resolveExternalIntentTarget：逐 ICP **确定性**解析 CPV/FDA 码（allowLlm:false，零出网零 LLM 成本）；
- *   ③ ingestExternalSignals：按 (provider, queryFingerprint, windowKey) **全局去重后拉取一次** →
- *      source_signal 平台表（零个人数据）；预算 `sweep:external-intent` 开账，BudgetExceeded 停拉不停投影；
- *   ④ projectExternalIntentForIcp：逐 ICP 从 source_signal **只读投影**进本租户 canonical（withWorkspace RLS）。
- * kill-switch：③ 每指纹拉取前 live 重读 data_provider；④ 投影用 workflow 摄取后**单次** liveProviderState 重读的
- *   live 快照门控（中途 ops 关停本轮即生效；快照缺省则活动自读兜底=防御纵深——Codex #56 P1 + fast-follow 单次读优化）；
- *   ② 解析零出网只受捕获标志门。SUSPENDED=停采不停用不入投影（architecture §5）。
- */
+/** 读取共享信号并通过租户事务更新 ACTIVE ICP 的意向投影。 */
 export function createExternalIntentActivities(deps: {
   prisma: PrismaService;
   taxonomy: TaxonomyResolver;
   ownerDb?: PrismaClient;
-  broker?: ExecutionBroker;
-  budgetStore?: BudgetStore;
-  platformWriter?: PrismaClient;
-  activityRunId?: () => string | undefined;
 }) {
-  const ingestSvc = new SignalIngestService({
-    prisma: deps.prisma,
-    broker: deps.broker,
-    platformWriter: deps.platformWriter,
-  });
   const tedProj = new TedIntentProjectionService({ prisma: deps.prisma });
   const openfdaProj = new OpenFdaIntentProjectionService({ prisma: deps.prisma });
   const samProj = new SamIntentProjectionService({ prisma: deps.prisma });
@@ -241,98 +170,7 @@ export function createExternalIntentActivities(deps: {
     },
 
     /**
-     * 平台层摄取（ingest-once 核心）：全部 ICP 的查询面按指纹**全局去重**，每唯一 (provider, 指纹, 时间窗)
-     * 只拉一次 → source_signal。预算账户只能来自外部签名 authority；缺失时保持 non-consuming HOLD，
-     * BudgetExceededError → 停止后续拉取（已落库的信号仍供投影），**显性上报不静默**。
-     */
-    async ingestExternalSignals(args: {
-      targets: ResolvedIntentTarget[];
-      tedEnabled: boolean;
-      openfdaEnabled: boolean;
-      samgovEnabled: boolean;
-      budgetScopeId?: string;
-      maxNotices?: number;
-      maxRecords?: number;
-    }): Promise<IngestSweepSummary> {
-      const summary: IngestSweepSummary = {
-        tedSpecs: 0, fdaSpecs: 0, samSpecs: 0, fetches: 0, ledgerHits: 0, signalsUpserted: 0, budgetExceeded: false, errors: [],
-      };
-      if (!deps.platformWriter) {
-        return summary;
-      }
-
-      // 指纹级全局去重：两个 workspace 的同参 ICP → 同一指纹 → 一次拉取（收口⑤验收）。
-      const { tedByFp, fdaByFp, samParams } = collectExternalIntentSpecs(args);
-      summary.tedSpecs = tedByFp.size;
-      summary.fdaSpecs = fdaByFp.size;
-      summary.samSpecs = samParams ? 1 : 0;
-      if (!tedByFp.size && !fdaByFp.size && !samParams) return summary;
-
-      let activityRunId: string | undefined;
-      try {
-        activityRunId = deps.activityRunId?.() ?? ActivityContext.current().info.workflowExecution?.runId;
-      } catch {
-        activityRunId = undefined;
-      }
-      const replayScopeId = args.budgetScopeId ?? activityRunId;
-      const budgetKey = replayScopeId ? `${SWEEP_BUDGET_KEY}:${replayScopeId}` : SWEEP_BUDGET_KEY;
-      // Pre-cutover HOLD: the external Control Plane has not supplied this
-      // schedule's authority transport, so no Backend-authored account is opened.
-      try {
-        const runOne = async (fetch: () => Promise<IngestOutcome>): Promise<boolean> => {
-          try {
-            const r = await fetch();
-            // fetches=真实出网尝试次数（含失败——外部配额审计口径；复审 LOW）；未出网的
-            // broker_unavailable/empty_query 不计；ledgerHit 命中不出网只计 ledgerHits。
-            if (r.ledgerHit) summary.ledgerHits += 1;
-            else if (r.error !== 'broker_unavailable' && r.error !== 'empty_query') summary.fetches += 1;
-            if (r.error) summary.errors.push(`${r.provider}: ${r.error}`);
-            summary.signalsUpserted += r.signalsUpserted; // ledgerHit 归 0（本轮真实落库数，不跨窗双计）
-            return true;
-          } catch (err) {
-            if (err instanceof BudgetOperationReplayError) throw err;
-            if (err instanceof BudgetExceededError) {
-              summary.budgetExceeded = true; // 显性截断：预算打穿即停拉（绝不静默假完成）
-              summary.errors.push('budget_exceeded');
-              return false;
-            }
-            summary.errors.push(String(err).slice(0, 150));
-            return true; // 单指纹失败 fail-safe 不阻断其余
-          }
-        };
-
-        for (const params of tedByFp.values()) {
-          const live = await liveEnabled(); // 每指纹 live 重读：中途 ops 关停本轮即生效
-          if (!live.ted) break;
-          if (!(await runOne(() => ingestSvc.ingestTed(params, { budgetKey })))) return summary;
-        }
-        for (const params of fdaByFp.values()) {
-          const live = await liveEnabled();
-          if (!live.openfda) break;
-          if (!(await runOne(() => ingestSvc.ingestFda(params, { budgetKey })))) return summary;
-        }
-        if (samParams) {
-          const live = await liveEnabled(); // live 重读：中途 ops 关停本轮即生效
-          if (live.samgov) {
-            if (!(await runOne(() => ingestSvc.ingestSam(samParams, { budgetKey })))) return summary;
-          }
-        }
-        return summary;
-      } finally {
-        // No authority-bound account was opened by this pre-cutover schedule.
-      }
-    },
-
-    /** 状态机 sweep：ACTIVE 且过期 → EXPIRED（投影前跑，过期信号绝不再投）。 */
-    async expireStaleSignals(): Promise<{ expired: number }> {
-      return { expired: await ingestSvc.expireStale() };
-    },
-
-    /**
-     * 过期后 intent **复算收敛**（Codex #56 P2）：`expireStaleSignals` 把过期信号翻 EXPIRED 后，增量投影只**加**
-     * 事件、绝不删——已写进 `canonical.attributes.intent` 的过期事件仍被评分（评分读租户属性而非 source_signal）
-     * 直到自然衰减。故本活动从事实源（ACTIVE source_signal + web_watch）**确定性重建**受影响 workspace 的
-     * intent 投影（`IntentRecomputeService`：无匹配事件 → 清除，全过期即收敛）。
+     * 从有效的 source_signal 和 web_watch 重建租户投影，清除已过期的属性。
      * 投影面 = 本 workspace 全部 ICP 的 surfaces 之并（`resolved` 逐 ICP 的 cpv/国别/FDA 码）——**必须与增量
      * 投影同一过滤面**，否则跨 CPV/跨 ICP 他源信号会被误注入（见 IntentRecomputeService 头注）。
      * 有界：单 workspace 分页复算至多 DEFAULT_RECOMPUTE_ROUNDS 轮（防单轮 grind 全量）；触顶记 truncated，下轮 sweep 续。

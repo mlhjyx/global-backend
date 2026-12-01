@@ -1,17 +1,12 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
 import { RequestContext } from '../auth/request-context';
 import { CreateCompanyDto } from './dto/create-company.dto';
 import { UpdateCompanyDto } from './dto/update-company.dto';
 import { assertPublicHttpUrl } from '../adapters/url-guard';
-import {
-  ExecutionBudgetAuthorityService,
-  assertFreshExecutionBudgetBinding,
-  type ExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-authority.service';
-import { ExecutionBudgetGrantError } from '../execution-budget/execution-budget-authority.types';
+import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
 import { workspaceExecutionBudgetRequestScope } from '../execution-budget/execution-budget-request-scope';
 import {
   buildProfileClaimDraftSpecs,
@@ -21,13 +16,6 @@ import { resolveIndustrySelection } from './industry-selection';
 import { assertSellerWebsiteAllowed, buildCompanySummaryPatch } from './seller-source-allowlist';
 
 type CompanyRow = Prisma.CompanyProfileGetPayload<Record<string, never>>;
-
-type StoredCompanyReplay = Readonly<{
-  schemaVersion: 'company-authority-replay/v1';
-  requestSha256: string;
-  authorityTokenSha256: string;
-  company: CompanyRow & { createdAt: string; updatedAt: string };
-}>;
 
 function restoreCompany(value: unknown): CompanyRow | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -51,19 +39,6 @@ function restoreCompany(value: unknown): CompanyRow | null {
   } as CompanyRow;
 }
 
-function storedReplay(value: unknown): StoredCompanyReplay | null {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-  const record = value as Record<string, unknown>;
-  if (
-    record.schemaVersion !== 'company-authority-replay/v1' ||
-    typeof record.requestSha256 !== 'string' ||
-    typeof record.authorityTokenSha256 !== 'string'
-  ) {
-    return null;
-  }
-  return value as StoredCompanyReplay;
-}
-
 function idempotencyConflict(): ConflictException {
   return new ConflictException({
     error: {
@@ -77,7 +52,6 @@ function idempotencyConflict(): ConflictException {
 export class CompanyService {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly authority: ExecutionBudgetAuthorityService,
   ) {}
 
   /**
@@ -89,7 +63,6 @@ export class CompanyService {
     ctx: RequestContext,
     dto: CreateCompanyDto,
     idempotencyKey?: string,
-    compactJws?: string,
   ): Promise<{
     company: CompanyRow;
     replayed: boolean;
@@ -118,42 +91,6 @@ export class CompanyService {
           : {}),
       },
     });
-    let verified;
-    try {
-      verified = await this.authority.verifyWorkspaceGrant({
-        compactJws,
-        identity: ctx,
-        scope,
-      });
-    } catch (error) {
-      if (
-        error instanceof ExecutionBudgetGrantError &&
-        error.code === 'EXECUTION_BUDGET_GRANT_EXPIRED' &&
-        idempotencyKey &&
-        typeof compactJws === 'string'
-      ) {
-        const prior = await this.readPrior(ctx, idempotencyKey);
-        const stored = storedReplay(prior?.response);
-        const tokenSha256 = createHash('sha256')
-          .update(compactJws)
-          .digest('hex');
-        const company = restoreCompany(prior?.response);
-        if (
-          prior?.requestHash === scope.requestSha256 &&
-          stored?.requestSha256 === scope.requestSha256 &&
-          stored.authorityTokenSha256 === tokenSha256 &&
-          company
-        ) {
-          return {
-            company,
-            replayed: true,
-            understanding: dto.website ? 'started' : 'not_started',
-          };
-        }
-      }
-      throw error;
-    }
-
     if (idempotencyKey) {
       const prior = await this.readPrior(ctx, idempotencyKey);
       if (prior) return this.replay(prior, scope.requestSha256);
@@ -187,17 +124,6 @@ export class CompanyService {
         update: {},
         create: { id: ctx.workspaceId },
       });
-
-      // 无官网即无理解（D17）：不消费 Grant、不发 CompanyProfileCreated——
-      // 档案字段（行业/产品/目标市场/业务邮箱）照常落库，下游 ICP 以它们为输入。
-      let binding: ExecutionBudgetBinding | null = null;
-      if (dto.website) {
-        binding = await this.authority.consumeVerifiedWorkspaceGrantInTransaction(
-          verified,
-          tx,
-        );
-        assertFreshExecutionBudgetBinding(binding);
-      }
 
       const company = await tx.companyProfile.create({
         data: {
@@ -250,17 +176,16 @@ export class CompanyService {
       }
 
       // Transactional outbox (ADR-009): understanding pipeline consumes this.
-      if (binding && dto.website) {
+      if (dto.website) {
         await tx.outboxEvent.create({
           data: {
             workspaceId: ctx.workspaceId,
             eventType: 'CompanyProfileCreated',
-            schemaVersion: 2,
+            schemaVersion: CUSTOMER_COMMAND_VERSION,
             aggregateType: 'CompanyProfile',
             aggregateId: company.id,
             payload: {
               website: dto.website,
-              executionBudget: this.outboxBinding(binding),
             },
           },
         });
@@ -273,12 +198,7 @@ export class CompanyService {
             endpoint: 'POST /companies',
             key: idempotencyKey,
             requestHash: scope.requestSha256,
-            response: {
-              schemaVersion: 'company-authority-replay/v1',
-              requestSha256: scope.requestSha256,
-              authorityTokenSha256: verified.tokenSha256,
-              company,
-            } as unknown as Prisma.InputJsonValue,
+            response: company as unknown as Prisma.InputJsonValue,
           },
         });
       }
@@ -326,18 +246,7 @@ export class CompanyService {
     };
   }
 
-  private outboxBinding(binding: ExecutionBudgetBinding) {
-    return {
-      authorityId: binding.authorityId,
-      replay: binding.replay,
-      scopeKey: binding.scopeKey,
-      accountKey: binding.accountKey,
-      purpose: binding.purpose,
-      subjectType: binding.subjectType,
-      subjectId: binding.subjectId,
-      requestSha256: binding.requestSha256,
-    };
-  }
+
 
   async list(ctx: RequestContext, limit: number, cursor?: string) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
@@ -465,34 +374,17 @@ export class CompanyService {
     });
   }
 
-  /**
-   * 重新驱动一次理解：只允许对「最近一次理解失败、仍为 DRAFT」的档案使用。
-   * 需要调用方带来一份**新的** workspace Execution Budget Grant（原 Grant 在创建时
-   * 已消费，重试不能复用）；事件与创建路径同形（CompanyProfileCreated v2），
-   * outbox relay 以同一个 workflowId 重启工作流——Temporal 默认只允许复用已失败
-   * 的 workflowId，而这里恰好只在失败后开放重试。
-   *
-   * 接受重试即清空 understandingFailedAt/LastError：预览从 failed 变为 queued，
-   * 且 10 分钟内重复点击会命中「已排队」守卫（失败标记存在时该守卫被跳过），
-   * 避免连点重复消费 Grant 与重复写事件。
-   */
+  /** Queue another understanding attempt for a draft with a website. */
   async retryUnderstanding(
     ctx: RequestContext,
     companyId: string,
     attemptId: string,
-    compactJws?: string,
   ): Promise<{ company: CompanyRow }> {
-    const scope = workspaceExecutionBudgetRequestScope({
-      operation: 'POST /companies/:companyId/understanding/retry',
-      companyId,
-      body: { attemptId },
-    });
-    const verified = await this.authority.verifyWorkspaceGrant({
-      compactJws,
-      identity: ctx,
-      scope,
-    });
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await tx.$queryRaw`
+        SELECT id FROM public.company_profile
+        WHERE id = ${companyId}::uuid AND workspace_id = ${ctx.workspaceId}::uuid FOR UPDATE
+      `;
       const company = await tx.companyProfile.findUnique({ where: { id: companyId } });
       if (!company || company.deletedAt) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'company not found' } });
@@ -532,26 +424,21 @@ export class CompanyService {
           });
         }
       }
-      const binding = await this.authority.consumeVerifiedWorkspaceGrantInTransaction(
-        verified,
-        tx,
-      );
-      assertFreshExecutionBudgetBinding(binding);
       await tx.outboxEvent.create({
         data: {
           workspaceId: ctx.workspaceId,
           eventType: 'CompanyProfileCreated',
-          schemaVersion: 2,
+          schemaVersion: CUSTOMER_COMMAND_VERSION,
           aggregateType: 'CompanyProfile',
           aggregateId: company.id,
           payload: {
             website: company.website,
-            executionBudget: this.outboxBinding(binding),
+            attemptId,
           },
         },
       });
       // 重试已被接受：立刻清掉失败标记，让预览从 failed 变成 queued/then running。
-      // 同时恢复 10 分钟重复启动守卫——失败标记在时该守卫本来被跳过，连点会重复消费 Grant。
+      // 同时恢复 10 分钟重复启动守卫——失败标记在时该守卫本来被跳过，连点会重复启动。
       const retried = await tx.companyProfile.update({
         where: { id: company.id },
         data: {
