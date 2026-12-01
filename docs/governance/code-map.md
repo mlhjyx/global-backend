@@ -36,10 +36,10 @@
 | outbox 事件交付 | `LeadQualified` 等事件 → sink | `relay/outbox-relay.service.ts`、`relay/event-registry.ts`、`events/` | `relay/outbox-routing.spec.ts`、`lead/lead-qualified-snapshot.spec.ts` |
 | 租户隔离与 RLS | 所有数据库访问 | `packages/db/prisma/schema.prisma`、`packages/db/prisma/migrations/`、`prisma/prisma.service.ts` | `packages/db/test/*.rls.spec.mjs`（真库） |
 | 模型网关与执行运行时 | 所有 LLM / embedding 调用 | `model-gateway/`、`model-runtime/model-execution-runtime.ts` | `model-gateway/model-router.spec.ts`、`model-gateway/model-transports.spec.ts` |
-| 治理与文档校验 | `pnpm governance:verify`、`pnpm docs:verify` | `scripts/governance-verify.mjs`、`scripts/verify-docs.mjs`、`docs/governance/docs-verification-policy.json` | `scripts/governance-contracts.spec.mjs`、`scripts/governance-document-drift.spec.mjs` |
+| 发布与 Provider 登记 | `pnpm governance:release`、`pnpm governance:providers` | `scripts/governance-verify.mjs` | `scripts/release-qualification.spec.mjs`、`scripts/governance-contracts.spec.mjs` |
 
 ## 4. 维护规则
 
 - 能力新增或入口迁移时更新对应行；测试锚点只列主要 spec，不追求全集。
 - 本页与 [docs/modules/](../modules/) 的分工：模块文档写设计与验收，本页只写「从哪进、去哪找」。
-- 路径变化必须同步本页；`pnpm docs:verify` 会校验链接可解析。
+- 路径变化必须同步本页并核对链接可解析。

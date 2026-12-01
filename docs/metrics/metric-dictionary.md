@@ -285,7 +285,7 @@ week（ISO week，UTC 周一起）
 
 ## 4. 现在就能算的基线读数（2026-11-09）
 
-> 复算命令：`node scripts/metrics/funnel-baseline.mjs` 与 `node scripts/metrics/risky-inventory.mjs`（只读）。完整证据见 `docs/evidence/2026-11-09-funnel-baseline.md` 与 `docs/evidence/2026-11-09-risky-inventory.md`。
+> 复算命令：`node scripts/metrics/funnel-baseline.mjs` 与 `node scripts/metrics/risky-inventory.mjs`（只读）。完整证据见 `docs/evidence/2026-11-09-funnel-baseline.md` 与 历史记录。
 
 | 指标 | 全库 | 主租户 | 备注 |
 | --- | --- | --- | --- |

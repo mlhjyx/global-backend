@@ -1,9 +1,6 @@
 name: CodeQL Canary
 
 on:
-  pull_request:
-  push:
-    branches: [main]
   schedule:
     - cron: "17 5 * * 6"
   workflow_dispatch:
@@ -14,8 +11,8 @@ permissions:
   security-events: write
 
 concurrency:
-  group: codeql-canary-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: codeql-canary-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   analyze:

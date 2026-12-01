@@ -43,7 +43,7 @@
 3. **A3：技能版本钉住的执行语义 = 契约行为字段摘要（不含 model 字符串）。** 摘要覆盖 `id/description/allowedTools/maxCostCents/maxOutputTokens/timeoutMs/retry/concurrency/toolVersion/risk/humanGate/acceptsModelSubstitute/outputSchema`；`model` 属**部署策略**（`MODEL_ACQUISITION_*` env 可换），由快照记录实际生效值。若证伪（模型也必须纳入版本身份）→ 每次 env 变更都会新增技能版本，运维不可接受；备选是把 model 纳入 digest 并在换模型时显式登记新版本。
 4. **A4：快照粒度 v0 = 每 (workspace × skill × descriptor-digest) 一行。** PRD 的「每次任务/运行生成 `ResolvedStrategySnapshot`」在 S1 接入 workflow 级解析时增加 run 维度；v0 的行是不可变的内容寻址记录，足以回答「某 workspace 何时起用哪个技能版本/契约摘要/生效模型」。若审计要求逐 run → S1 加 `run_id` 维度，不改 v0 语义。
 5. **A5：不引新依赖可实现 SKILL.md 解析。** v0 用仓库自带的**严格子集** frontmatter 解析器（只接受块状映射 + 标量 + 一级 `metadata` 映射；拒绝锚点/别名/多行折叠等复杂 YAML），仅用于 dev/CI 生成产物；运行时不解析 YAML（见 §5.4）。锁文件会话释放后可替换为 `yaml` 包，行为兼容。
-6. **A6：执行权威合同不因包装而漂移。** `docs/governance/durable-result-strategies.json` 的 `modelTasks` 以 `taskId + callsitePath` 声明，`execution-authority-policy.mjs` 要求 callsite 文件仍包含 taskId 字符串；包装后 callsite 仍保留 `getTask('<taskId>')` 构造输入，taskId 字符串不消失。受保护文件（`tool-broker.ts`、`router-model-gateway.ts`、`tool-broker.factory.ts`、`model-gateway.module.ts`）不碰。
+6. **A6：执行权威合同不因包装而漂移。** `docs/governance/durable-result-strategies.json` 的 `modelTasks` 以 `taskId + callsitePath` 声明，原检查脚本 要求 callsite 文件仍包含 taskId 字符串；包装后 callsite 仍保留 `getTask('<taskId>')` 构造输入，taskId 字符串不消失。受保护文件（`tool-broker.ts`、`router-model-gateway.ts`、`tool-broker.factory.ts`、`model-gateway.module.ts`）不碰。
 
 ## 3. 触点清单（已核对）
 
@@ -60,7 +60,7 @@
 | `apps/api/src/temporal/worker.ts:560-645`、`dev-fast-lane-worker.ts:277` | 活动工厂装配 | 构造 `createDbSkillResolver({ prisma })` 并传给 5 个活动工厂（understanding/discovery/run2/run2-pipeline/backlog）；两文件保持同名变量与同参文本（既有源级测试守护） | 接线遗漏由源级 spec 拦截 |
 | `apps/api/src/app.module.ts` | 无 skills 控制器 | 注册 `SkillsModule`（ops 端点） | 低 |
 | `docs/governance/app-user-table-privileges.json` | 无技能表 | 新增 4 表授权（package: 表级 `SELECT` + `columns` 映射里的列级 `UPDATE(status,status_reason,status_updated_at,status_updated_by,updated_at)`；version: `SELECT`；enablement: `SELECT,INSERT,UPDATE,DELETE`；snapshot: `SELECT,INSERT`）。列级权限按该文件既有语义只登记在 `columns`，不重复出现在表级 | 治理门 + 真库 ACL 对账 |
-| `docs/governance/durable-result-strategies.json`、`execution-authority-callsites.json` | 已有 3 个模型任务条目 | **不改**（taskId、callsitePath、锚点均保持） | — |
+| `docs/governance/durable-result-strategies.json`、历史记录 | 已有 3 个模型任务条目 | **不改**（taskId、callsitePath、锚点均保持） | — |
 | `apps/api/src/tools/tool-broker.ts`、`model-gateway/router-model-gateway.ts`、`tool-broker.factory.ts`、`model-gateway.module.ts` | 受保护指纹文件 | **不碰** | — |
 | `apps/api/src/model-runtime/structured-task-runtime-bridge.ts`、`apps/api/src/ai-tasks/task-registry.ts` 的现有契约字段 | 现行执行语义 | **不改**（registry 只允许增补导出辅助函数，不动既有契约） | — |
 | `pnpm-lock.yaml` / `package.json` 依赖 | 锁文件他会话独占 | **不动依赖**；只在 root `package.json` 增 `skills:validate`/`skills:generate` 两个 script（不涉及锁文件） | — |

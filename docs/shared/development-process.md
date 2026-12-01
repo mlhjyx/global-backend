@@ -20,7 +20,7 @@
 
 - 文档选址和阶段回写分别见 [文档维护规则](../documentation-rules.md)与 [AGENTS.md §9](../../AGENTS.md#9-文档与交付)。[实现矩阵](../status/implementation-matrix.md)是设计与实现对应关系的唯一矩阵。
 - 每个模块 `technical.md` 必须维护「实现状态与缺口」：as-built 路径、测试、运行证据、缺口、下一步、owner。
-- 文档生命周期与例外见 [文档自动校验](../governance/docs-verification.md)。
+- 文档生命周期与例外见 [文档目录与维护规则](../documentation-rules.md)。
 
 ## 2. 功能开发流程
 
@@ -99,7 +99,7 @@ ADR 的 `ACCEPTED` 只表示决定生效，不等于实现或验收；`docs/evid
 | Prisma schema 变更后 | `pnpm --filter @global/db generate` |
 | API 构建与类型检查 | `pnpm --filter @global/api build` |
 | API 单测 | `pnpm --filter @global/api test` |
-| 文档和治理 | 本地按需运行 `pnpm docs:verify`、`pnpm governance:verify` |
+| 文档 | 核对受影响的路径、链接与正文事实 |
 
 Provider、采集或富集改动附真源验证。从任务工作树的 `apps/api` 目录用 `node --import tsx scripts/<对应的验证文件>.mts` 运行适用的 `verify-*.mts`。真实数据、网络请求和付费执行先核对 [AGENTS.md](../../AGENTS.md) §5、§8 的授权，缺授权时明确记录未运行和受影响的验收。CI 单测离线且不需要容器，登记的真库用例单独使用一次性 PostgreSQL。
 

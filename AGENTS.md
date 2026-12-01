@@ -1,6 +1,6 @@
 # AGENTS.md — `/global/backend` 稳定执行入口
 
-本文件只保留跨会话、低漂移的执行规则。当前提交、在途工作、阻塞和下一决策见 [`docs/status/current.md`](docs/status/current.md)；历史事实见 [`docs/roadmap/changelog.md`](docs/roadmap/changelog.md) 与 [`docs/evidence/README.md`](docs/evidence/README.md)。不要把本文件扩写成日期化实施日志。
+本文件只保留跨会话、低漂移的执行规则。当前提交、在途工作、阻塞和下一决策见 [`docs/status/current.md`](docs/status/current.md)；历史事实见 [`docs/roadmap/changelog.md`](docs/roadmap/changelog.md)。不要把本文件扩写成日期化实施日志。
 
 ## 0. 最小工作循环
 先按 `/global/AGENTS.md` §0 核对 `pwd` 与任务基线，读取工作区启动规则和本文件的适用条款。读 [当前状态](docs/status/current.md) 顶部速查，再按任务从 [文档门户](docs/README.md#3-按任务下钻) 定位对应章节。历史材料只在追溯时查。写入前按 §2、§5 核对产品红线与 owner，实现和收尾分别按 §6、§9。具体命令见 [开发流程](docs/shared/development-process.md)。
@@ -36,7 +36,7 @@
 ## 4. 单一产品运行路径（Production Parity）
 
 - 开发环境是生产实现的低风险运行实例，不是替代实现。凡可能由真实用户、真实数据或真实外部服务触发的能力，development、pilot 与 production 必须共用业务代码、API/Workflow/Task/数据合同、身份与权限语义、Provider 路由、验证、预算结算、持久化、幂等、重试、降级、错误和 readiness 语义，并从同一种不可变制品运行。
-- 环境差异只允许位于信任根、secret、endpoint、网络暴露、资源额度、可观测性和部署拓扑等配置边界；允许项及尚未清理的迁移债务必须逐项登记在 [`environment-parity-policy.json`](docs/governance/environment-parity-policy.json)，由 `pnpm governance:verify` 校验精确源码指纹。未登记分支、失效豁免和恢复旧分支一律失败。
+- 环境差异只允许位于信任根、secret、endpoint、网络暴露、资源额度、可观测性和部署拓扑等配置边界；允许项及尚未清理的迁移债务必须逐项登记在 [`environment-parity-policy.json`](docs/governance/environment-parity-policy.json)。禁止未登记的环境分支、失效豁免和恢复旧分支。
 - 不因一致性复用生产密钥、生产租户或生产数据。开发使用独立凭据、JWKS、端点、数据与较低额度，但不得更换验证器、业务算法、状态模型或失败策略。
 - Stub、Fake、Sandbox、fixture、visual gallery、Dev Token verifier 和 evaluation runner 只可由测试入口或独立测试 workspace 注入；产品 composition root、运行依赖、OCI/Release 制品与用户站点不得包含或自动 fallback 到这些能力。单元测试可与源码相邻，但必须被产品编译与制品排除。
 - compiled development runtime 与 pilot/production 一样必须拥有 exact commit、artifact/image digest、迁移和 Worker 身份；缺依赖可启动诊断，但 readiness 必须失败、API 不接新工作、Worker 不消费，绝不切到合成结果或未钉住身份。「API 不接新工作」按该工作自身的依赖集合判定。唯一例外是登记的 development 快速通道（allowance `development-fast-lane-unattested-worker-trust`，见 [运维说明](docs/backend/dev-fast-lane.md)）：一个源码 customer worker 只服务一个 workspace 在开发用 Temporal 上的专属队列，API 仍须是受证镜像。
@@ -59,14 +59,14 @@
 - 数据库迁移一律前向 Additive，设 `lock_timeout`；新约束先 `NOT VALID` 再单独校验。`SECURITY DEFINER` 函数保持 `SET search_path = pg_catalog, public, pg_temp`，末尾的 `pg_temp` 不可删。
 - 出网只能经 ToolBroker 与 source policy；执行 SSRF/global-unicast、redirect 逐跳重验、凭据剥离、超时、字节上限、预算和幂等门。已登记的例外：robots.txt、DNS、模型网关与 outbox webhook 四类（#51，见 [as-built 架构](docs/architecture/current.md) §8 第 2 项），以及制裁名单运营刷新（`apps/api/scripts/refresh-sanctions-lists.mts`，#629，PRD4-D9）：后者不经 ToolBroker 持有调用与预算回执，仍受 source_policy 与 net-guard 约束。
 - API 唯一真值是 code-first [`packages/contracts/openapi/openapi.json`](packages/contracts/openapi/openapi.json)。文档引用 operationId，不手抄 path/operation 总数。
-- 所有 GitHub Actions 外部 `uses:` 必须锁定已从官方 tag 只读解析的 40 位 commit SHA，并保留人类可读的版本注释。`pnpm governance:verify` 扫描全部 workflow；新增未登记或 moving-tag action 必须失败。治理脚本、机器政策、schema、runtime evidence 与 release 目录必须保持在 CODEOWNERS 最终规则块内。
+- 所有 GitHub Actions 外部 `uses:` 必须锁定已从官方 tag 只读解析的 40 位 commit SHA，并保留人类可读的版本注释。治理脚本、机器政策、schema、runtime evidence 与 release 目录必须保持在 CODEOWNERS 最终规则块内。
 
 ## 7. Provider、追踪、证据与发布
 - Provider 当前机器真值为 [`docs/governance/provider-registry.json`](docs/governance/provider-registry.json)，人类页由 `pnpm governance:providers` 生成；seed key、SourceClass 与默认 enablement 漂移必须使 CI 失败。
 - Capability → Core Object → operationId → code → test → Scenario 的机器链位于 [`docs/governance/delivery-traceability.json`](docs/governance/delivery-traceability.json)。路径存在只证明 anchor 存在，不证明运行通过。
 - RuntimeEvidence 必须满足 [`runtime-evidence.schema.json`](docs/governance/runtime-evidence.schema.json)，包含 commit、environment、verified_at、valid_until、evidence_kind、result 与 artifact_digest。到期证据自动降为 `HISTORICAL`，不能用于晋级。
 - `PILOT`/`GA` 必须同时拥有当前 PASS RuntimeEvidence 与有效 Release Bundle。每条机器追踪链须声明 `required_evidence_kinds`，Release Bundle 的 `traceability_bindings` 必须把同一 chain、capability 与同一 evidence set 精确绑定。Release Bundle 使用 [`release-bundle.schema.json`](docs/governance/release-bundle.schema.json)，并分别记录机器检查、独立 reviewer、用户授权和 merge-method provenance。**晋级 provenance（PRD4-D12，2026-11-11 拍板）**：`external_provenance.status=OWNER_SIGNED`（verifier=`PRODUCT_OWNER_SSH_SIGNATURE`）指向 `docs/releases/authorizations/*.authorization.json` 的**产品负责人 SSH 签名回执**；回执绑定 release bundle 摘要（`external_provenance` 字段除外）、implementation commit、证据集、签名时从 GitHub 回读的必需 check 结论与独立审查记录。验证器离线重算全部绑定并验签（公钥 pin 在 [`release-authority-keys.json`](docs/governance/release-authority-keys.json)），实现见 `scripts/release-authorization.mjs`。`EXTERNAL_UNVERIFIED` 仍阻断 `PILOT`/`GA`，自证的 `VERIFIED`、URL 或模板继续被拒绝；未来的独立外部 readback verifier 另立状态接入，不开放由 bundle 调用者注入"已信任"的旁路。RuntimeEvidence 与 Release Bundle 仍都是晋级条件。
-- CI 运行 `pnpm governance:verify` 与 `pnpm docs:verify`。不得为过 CI 删除历史、改写 evidence 或把文件移出受控范围。
+- 不得为过 CI 删除历史、改写 evidence 或把文件移出受控范围。
 
 ## 8. 模型、评测与费用
 - 当前非运行时候选合同只认 `site-builder-model-candidate-baseline/2026-08-07-v3` 及其[生成页](docs/site-builder/model-candidate-baseline.md)；这个 ID 不是 active route、质量 evidence 或 dispatch 授权。
@@ -78,7 +78,7 @@
 
 ## 9. 文档与交付
 
-- 稳定规则写归属正文，当前事实写 `docs/status/current.md`，原始或冻结证明写 evidence，承重架构决定写 ADR。各类文档的归属见 [文档维护规则](docs/documentation-rules.md)。[Changelog 片段](docs/roadmap/changelog.d/README.md)可选，汇编 PR 负责更新汇总页。提交片段时按 README 格式书写，由 [文档自动校验](docs/governance/docs-verification.md) 检查。
-- 不在多个 current 文档复制同一事实。迁移旧文字时保留 Git provenance，并在 changelog/evidence 索引留下 successor 指针。
+- 稳定规则写归属正文，当前事实写 `docs/status/current.md`，原始或冻结证明写 evidence，承重架构决定写 ADR。各类文档的归属见 [文档维护规则](docs/documentation-rules.md)。
+- 不在多个 current 文档复制同一事实。迁移旧文字时保留 Git provenance，并在 changelog 留下 successor 指针。
 - 按影响范围选择本地验证，并从 CI 取得适用的必需检查结果；同一相关源码、配置、依赖、环境和范围的可信结果可复用，相关变化或新疑点须重验，不按消息或固定时间机械重跑。必需门不得省略；真实 provider/数据库/Temporal 验证只在范围、成本、数据与外部动作均获授权时执行。
 - 可选工具缺失时披露受限范围并采用已授权的替代办法。必需门仍须取得该门的证据。交付按 [运行模型 §9](docs/ai-development/operating-model.md#9-每轮沟通最低标准) 说明结果与未验证项。提交格式见 [贡献指南](CONTRIBUTING.md)，提交前核对 diff 并按[自审清单](docs/shared/development-process.md#3a-自审清单合并前逐条)检查适用项。

@@ -15,10 +15,6 @@
 
 提交标题用 `type(scope): 摘要`，类型如 `feat`、`fix`、`docs`、`refactor`、`test`、`chore`、`perf`。正文说明缘由和验证结果。
 
-## Changelog 片段
-
-Changelog 片段可选。填写与汇编方法见 [片段 README](docs/roadmap/changelog.d/README.md)。
-
 ## 本地验证
 
 按 [开发流程 §2B-2](docs/shared/development-process.md#2b-2-本地验证阶梯推送前) 选择适用检查。provider、采集和富集改动的真源验证及授权前提也见该节。

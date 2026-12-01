@@ -637,9 +637,9 @@ test("dependency graph proof compares exact trusted-base and head, never their m
     );
     assert.match(
       workflow,
-      /git diff --quiet "\$PR_BASE_SHA" "\$PR_HEAD_SHA" --[\s\S]+pnpm-lock\.yaml/,
+      /git diff --quiet "\$BASE_SHA" "\$HEAD_SHA" --[\s\S]+pnpm-lock\.yaml/,
     );
-    assert.doesNotMatch(workflow, /\$PR_BASE_SHA\.\.\.\$PR_HEAD_SHA/);
+    assert.doesNotMatch(workflow, /\$BASE_SHA\.\.\.\$HEAD_SHA/);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
@@ -1062,8 +1062,8 @@ test("dependency graph delta and baseline freshness are pinned, bounded canaries
   ]);
   const requiredContexts = JSON.parse(requiredContextsText);
 
-  assert.match(workflow, /^  pull_request:\s*$/m);
-  assert.match(workflow, /^  push:\s*$/m);
+  assert.doesNotMatch(workflow, /^  pull_request:\s*$/m);
+  assert.doesNotMatch(workflow, /^  push:\s*$/m);
   assert.match(workflow, /^  schedule:\s*$/m);
   assert.match(workflow, /^  workflow_dispatch:\s*$/m);
   assert.match(workflow, /^permissions:\n  contents: read$/m);
@@ -1076,27 +1076,30 @@ test("dependency graph delta and baseline freshness are pinned, bounded canaries
   assert.doesNotMatch(workflow, /continue-on-error:/);
   assert.match(
     workflow,
-    /git diff --no-renames --name-only -z "\$PR_BASE_SHA" "\$PR_HEAD_SHA"/,
+    /git diff --no-renames --name-only -z "\$BASE_SHA" "\$HEAD_SHA"/,
   );
   assert.match(workflow, /^  production-audit-delta:$/m);
   assert.match(workflow, /^    name: production dependency delta · canary$/m);
-  assert.match(workflow, /^    if: github\.event_name == 'pull_request'$/m);
+  assert.match(workflow, /^    if: needs\.comparison\.outputs\.base != needs\.comparison\.outputs\.head$/m);
+  assert.match(workflow, /git rev-list --first-parent -1 --before='7 days ago'/);
+  assert.match(workflow, /base-ref: \$\{\{ needs\.comparison\.outputs\.base \}\}/);
+  assert.match(workflow, /head-ref: \$\{\{ needs\.comparison\.outputs\.head \}\}/);
   assert.match(
     workflow,
-    /^          ref: \$\{\{ github\.event\.pull_request\.head\.sha \}\}$/m,
+    /^          ref: \$\{\{ needs\.comparison\.outputs\.head \}\}$/m,
   );
   assert.match(workflow, /^  baseline-freshness:$/m);
   assert.match(
     workflow,
     /^    name: production advisory baseline freshness · canary$/m,
   );
-  assert.match(workflow, /^    if: github\.event_name != 'pull_request'$/m);
+  assert.match(workflow, /^    if: github\.ref == 'refs\/heads\/main'$/m);
   assert.match(
     workflow,
-    /git diff --quiet "\$PR_BASE_SHA" "\$PR_HEAD_SHA" --[\s\S]+package\.json[\s\S]+pnpm-lock\.yaml[\s\S]+patches\/\*/,
+    /git diff --quiet "\$BASE_SHA" "\$HEAD_SHA" --[\s\S]+package\.json[\s\S]+pnpm-lock\.yaml[\s\S]+patches\/\*/,
   );
-  assert.doesNotMatch(workflow, /\$PR_BASE_SHA\.\.\.\$PR_HEAD_SHA/);
-  assert.match(workflow, /graph-delta[\s\S]+--trusted-base "\$PR_BASE_SHA"/);
+  assert.doesNotMatch(workflow, /\$BASE_SHA\.\.\.\$HEAD_SHA/);
+  assert.match(workflow, /graph-delta[\s\S]+--trusted-base "\$BASE_SHA"/);
   assert.match(
     workflow,
     /baseline-freshness[\s\S]+--baseline "\$BASELINE_PATH"/,
@@ -1136,7 +1139,7 @@ test("dependency graph delta and baseline freshness are pinned, bounded canaries
   assert.match(auditScript, /DEPENDENCY_GRAPH_COMPARABLE_AUDIT_PROTOCOL/);
   assert.match(
     workflow,
-    /git show "\$PR_BASE_SHA:scripts\/supply-chain-audit\.mjs" > "\$TRUSTED_VERIFIER"/,
+    /git show "\$BASE_SHA:scripts\/supply-chain-audit\.mjs" > "\$TRUSTED_VERIFIER"/,
   );
   assert.match(
     workflow,
@@ -1171,7 +1174,7 @@ test("the trusted-base verifier probe reads git show from a file, never through 
     "no step may pipe into a command that can stop reading early",
   );
   const probeStart =
-    '          if git cat-file -e "$PR_BASE_SHA:scripts/supply-chain-audit.mjs" 2>/dev/null; then\n';
+    '          if git cat-file -e "$BASE_SHA:scripts/supply-chain-audit.mjs" 2>/dev/null; then\n';
   const probeEnd = '          if [ "$marker_status" -ne 0 ]; then\n';
   const start = workflow.indexOf(probeStart);
   const end = workflow.indexOf(probeEnd, start);
@@ -1219,7 +1222,7 @@ test("the trusted-base verifier probe reads git show from a file, never through 
         encoding: "utf8",
         env: {
           ...createSafeGitEnvironment(),
-          PR_BASE_SHA: baseSha,
+          BASE_SHA: baseSha,
           TRUSTED_VERIFIER: trustedVerifier,
         },
       },
@@ -1269,7 +1272,7 @@ test("the trusted-base verifier probe reads git show from a file, never through 
   }
 });
 
-test("comparable PR audits materialize both exact subjects before auditing", async () => {
+test("comparable audits materialize both exact subjects before auditing", async () => {
   const workflow = await readRepositoryFile(
     ".github/workflows/supply-chain.yml",
   );
@@ -1597,7 +1600,7 @@ test("trusted source policy rejects direct dependency fetches before install", a
     ".github/workflows/supply-chain.yml",
   );
   const trustedSourcePolicy = workflow.indexOf(
-    'git show "$PR_BASE_SHA:scripts/supply-chain-source-policy.mjs" > "$TRUSTED_SOURCE_POLICY"',
+    'git show "$BASE_SHA:scripts/supply-chain-source-policy.mjs" > "$TRUSTED_SOURCE_POLICY"',
   );
   const headSourceValidation = workflow.indexOf(
     'node "$TRUSTED_SOURCE_POLICY" validate-sources --repository-root "$GITHUB_WORKSPACE"',
@@ -1625,11 +1628,11 @@ test("trusted source policy rejects direct dependency fetches before install", a
   );
   assert.match(
     workflow,
-    /git worktree add --detach "\$TRUSTED_BASE_WORKTREE" "\$PR_BASE_SHA"/,
+    /git worktree add --detach "\$TRUSTED_BASE_WORKTREE" "\$BASE_SHA"/,
   );
   assert.doesNotMatch(
     workflow,
-    /git archive "\$PR_BASE_SHA" \| tar -xf - -C "\$\{\{ runner\.temp \}\}\/trusted-pr-base"/,
+    /git archive "\$BASE_SHA" \| tar -xf - -C "\$\{\{ runner\.temp \}\}\/trusted-pr-base"/,
   );
 });
 
@@ -1771,8 +1774,8 @@ test("CodeQL is a non-required JavaScript and TypeScript canary with minimal per
   ]);
   const requiredContexts = JSON.parse(requiredContextsText);
 
-  assert.match(workflow, /^  pull_request:\s*$/m);
-  assert.match(workflow, /^  push:\s*$/m);
+  assert.doesNotMatch(workflow, /^  pull_request:\s*$/m);
+  assert.doesNotMatch(workflow, /^  push:\s*$/m);
   assert.match(workflow, /^  schedule:\s*$/m);
   assert.match(workflow, /^  workflow_dispatch:\s*$/m);
   assert.match(

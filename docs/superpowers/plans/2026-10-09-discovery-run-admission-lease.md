@@ -106,7 +106,7 @@ COMMIT;
 | 文件 | 改动 |
 | --- | --- |
 | `packages/db/prisma/schema.prisma`（`ExecutionBudgetAuthority`，L172-219） | 加 `admissionLeaseExpiresAt DateTime? @map("admission_lease_expires_at") @db.Timestamptz(3)`，否则本地 `migrate dev` 会生成删列迁移 |
-| `docs/evidence/site-builder/copy-runtime-eligibility.json` | schema.prisma 是 Copy 绑定文件，运行 `node scripts/copy-fixed-source-impact-resign.mjs`。它已在 `drifted_paths` 里，只重签指纹 |
+| 历史记录 | schema.prisma 是 Copy 绑定文件，运行 `node scripts/copy-fixed-source-impact-resign.mjs`。它已在 `drifted_paths` 里，只重签指纹 |
 | `apps/api/src/execution-budget/discovery-run-admission-lease.migration.spec.ts`（新） | 静态迁移合同，见 §6 |
 | `apps/api/src/execution-budget/workspace-authority-lifecycle.spec.ts` | 改为读取 attest 的**最新**定义（最后一个定义它的迁移），不再固定读 `20260822203000` |
 | `apps/api/src/execution-budget/discovery-run-admission-lease.postgres.spec.ts`（新） | 真库合同，见 §6；照 #597 的 `*_DATABASE_TEST=1` 与库名须以 `_test` 结尾的门 |
@@ -122,14 +122,14 @@ COMMIT;
 - **结算与释放不改。** 它们本来就不查时间（A6）。租约内做的预留，租约结束后照样能结算或释放。
 - **存量行为 NULL，沿用旧口径。** 迁移不写 UPDATE；`COALESCE` 让 NULL 行按 `expires_at` 判断。xin 上 43 行全部不变，4 个卡住的 run 不会复活。
 - **RLS 与权限。** 新列在 FORCE RLS 表上，策略按行判断，不用改。app_user 仍无 INSERT/UPDATE，不能自行设置或延长租约，只有 consume（SECURITY DEFINER）在新插入时写入；consume 的重放分支直接返回已有行，不会重写租约。平台分支（`assert_execution_budget_platform_writer_principal`）不动。
-- **受保护文件不涉及。** `durable-result-strategies.json` 的 `protectedFiles` 只有 tool-broker、router-model-gateway 等 4 个 TS 文件，`scripts/execution-authority-policy.mjs` 只校验它们，本设计都不碰，无需栅栏复核或重钉。要处理的指纹只有 Copy（schema.prisma）。
+- **受保护文件不涉及。** `durable-result-strategies.json` 的 `protectedFiles` 只有 tool-broker、router-model-gateway 等 4 个 TS 文件，原检查脚本 只校验它们，本设计都不碰，无需栅栏复核或重钉。要处理的指纹只有 Copy（schema.prisma）。
 - **错误码不变。** 新增码要改 `DATABASE_ERROR_CODES`、HTTP 映射、控制错误分类和 #614 的放行集合。保持 `EXECUTION_BUDGET_GRANT_EXPIRED` 不需要这些改动。
 
 ### 2.4 需要更新的文档
 
 - `docs/architecture/execution-budget-authority-artifact-replay-design.md` L89（300 秒最大 TTL）：补一句「300 秒只约束 Grant 的出示与准入；发现 run 准入后按 authority 的准入租约（3 小时）有效」。L152（reserve 再次验证有效期）：注明有效期为 `COALESCE(租约, expires_at)`。
 - `docs/adr/registry.md` ADR-024（「一次性、短期」Grant）：建议加一段补充，记录 2026-10-09 产品负责人决定与撤销投递缺口。
-- `docs/implementation-records/execution-budget-authority-contract.md` L318（≤300s Grant）：表述仍成立，不改。
+- 历史记录 L318（≤300s Grant）：表述仍成立，不改。
 - `docs/roadmap/changelog.md`：新增 2026-10-09 条目。本文落地后改为 `APPROVED`，合并后改为 `CLOSED`。
 - `local-config/RUNBOOK.md`（工作区文件，不在本仓）：补「租约内停止发现 run」一节（见 §3）。
 

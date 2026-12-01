@@ -40,7 +40,7 @@
 | 执行权已收回 | 收回平台写入者对 v1、`ingest_platform_execution_authority`、`open_authorized_tool_budget_v1`、`open_tool_budget` 的 EXECUTE，只授 v2 | `20260905193000_platform_execution_run_binding` L417、L433；注释：旧入口「cannot create a newly unbound authority or open a platform account without the exact run/workflow/policy comparison」 |
 | 测试已断言 | 平台写入者调用旧入口报 `permission denied` | `packages/db/test/platform-schedule-authority.rls.spec.mjs:518-541` |
 | v2 无调用方 | `PlatformExecutionBudgetAuthorityIngestionService.ingestAndAdmit(compactJws, expected)` → `ingestPlatformAndAdmit` → `ingest_and_admit_platform_execution_budget_run_v2`；服务只在模块里注册 | `execution-budget/platform-authority-ingestion.service.ts:50-68`；`execution-budget/execution-budget-authority.repository.ts:539`；`execution-budget/execution-budget.module.ts:28,40` |
-| 外部缺口 | 「Platform inbound transport」为 `EXTERNAL_OWNED/PARTIAL`；「Platform lifecycle cutover」为 `CUTOVER_BLOCKED` | `docs/implementation-records/execution-budget-authority-contract.md:319,321` |
+| 外部缺口 | 「Platform inbound transport」为 `EXTERNAL_OWNED/PARTIAL`；「Platform lifecycle cutover」为 `CUTOVER_BLOCKED` | `历史记录:319,321` |
 | GrowthOS | `PlatformAuthorityPlatformGrantSigner` 只是签名适配器，没有持久签发方 | growthos-source `patches/0083-platform-quote-grant-kernel-green.patch` 第 18 行 |
 
 ### 1.2 平台写入者的表授权

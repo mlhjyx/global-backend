@@ -59,7 +59,7 @@ node scripts/metrics/report.mjs --kind monthly --snapshot snapshot.json \
 - **UNKNOWN 显式**：国家/行业等维度缺失以 UNKNOWN 展示，不得静默丢弃（字典 §1.6）。
 - **缺失即缺失**：未接线、不可测、缺失观测三种状态分列，不得合并为 0。
 - **对外发布**：任何对外版本先经产品负责人确认；竞品与 PII 明细不得进入报告（PR-14 与法务约束）。
-- **证据落盘**：周报目录含 `report.md`、`report.json` 与生成用 `snapshot.json`（或快照哈希）；目录按周期命名，不覆盖历史。
+- **证据落盘**：周报目录含 `report.md`、历史记录 与生成用 `snapshot.json`（或快照哈希）；目录按周期命名，不覆盖历史。
 
 ## 5. 与后续 PR 的关系
 

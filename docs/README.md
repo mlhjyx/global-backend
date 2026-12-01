@@ -22,10 +22,10 @@
 
 ### 1.1 历史与冻结文档的定位
 
-- 查旧版顶层设计，见[已被取代的 v1](archive/research/platform-top-level-design-v1.md)。QGO 等对象的现行归属见[产品边界](product-scope.md)与 [ADR 注册表](adr/registry.md)。
+- QGO 等对象的现行归属见[产品边界](product-scope.md)与 [ADR 注册表](adr/registry.md)。
 - [Backend 前端规范](frontend/README.md)是目标设计输入（`ACTIVE_INPUT`）。现役 SaaS、GrowthOS 退役与框架待决项由该页链接到各自正文。
 - 查建站专题前，先从[运行模式与开关](architecture/current.md#运行模式与开关)确认现役边界，再查[建站决策入口](site-builder/00-decisions-and-coordination.md)或[发布路线](status/release-plan.md)的冻结说明。
-- 查历史设计和退役计划，见[归档索引](archive/README.md)。追溯已退出工作树的 Phase 1–8 工作包，查 Git 历史和 PR #158（`a57211e6`）。
+- 历史设计、退役计划和过程记录可从清理前的提交 `52a264d619e87927db8a2b696de6129d569fefd0` 查阅。追溯已退出工作树的 Phase 1–8 工作包，查 Git 历史和 PR #158（`a57211e6`）。
 
 ## 2. 模块设计文档（docs/modules/）
 
@@ -54,9 +54,8 @@
 | 查 Provider、来源类别和调用门 | [Provider Registry](backend/provider-registry.md) |
 | 查 OSS 和外部能力的采用决定、许可和退出条件 | [OSS / 外部能力注册表](backend/oss-registry.md) |
 | 开始开发或安排 AI 辅助开发 | [开发流程](shared/development-process.md) · [AI 辅助开发协作入口](ai-development/README.md) · [仓库执行规则](../AGENTS.md) |
-| 核验文档一致性或跨仓链接 | [文档自动校验](governance/docs-verification.md) |
 | 改获客主链（发现、评分、联系人） | [产品红线](../AGENTS.md#2-产品边界与-no-go) · [当前架构](architecture/current.md) · [当前状态](status/current.md) · [待验证台账](status/pending-verification.md) |
-| 做验收、交付或补证据 | [当前状态](status/current.md) · [待验证台账](status/pending-verification.md) · [证据索引](evidence/README.md) |
+| 做验收、交付或补证据 | [当前状态](status/current.md) · [待验证台账](status/pending-verification.md) · [发布记录](releases/) |
 | 查决策理由或仍待裁决的问题 | [ADR 注册表](adr/registry.md) · [冲突与开放决策登记](governance/conflict-register.md) |
 | 查平台调度与客户 Temporal 迁移 | [平台授权模式](runbooks/platform-authority-internal-db-and-slimming.md) · [客户 Temporal](backend/postgres-temporal-customer-migration.md) |
 | 运行开发环境或日常排障 | 工作区 `local-config/RUNBOOK.md` · [Compose 项目说明](backend/compose-project-migration.md) · [后端专题](backend/) |
@@ -94,4 +93,4 @@
 
 ## 7. 维护规则
 
-文档拆分、引用和归档按[文档目录与维护规则](documentation-rules.md)，受控文档的检查与发布证据要求见[文档自动校验](governance/docs-verification.md)。
+文档拆分、引用和归档按[文档目录与维护规则](documentation-rules.md)。

@@ -2,7 +2,7 @@
 
 > 生命周期：`APPROVED`
 > 生命周期依据：产品负责人 2026-11-08 批准 D-a~D-f 按本设计执行（§0.6 任务启动门通过）；主计划 §0.2 步 5 / §3.5b PR-B。漂移核验基于 origin/main `6bd421a0`，实现分支基于 `eacae200`（核验结论不变）。
-> 关联：步 6（Crawl4AI 0.9.5 安全升级 + trafilatura 处置）见 §14；PR-A 设计 `docs/superpowers/plans/2026-11-04-http-first-fetch-pipeline.md`。
+> 关联：步 6（Crawl4AI 0.9.5 安全升级 + trafilatura 处置）见 §14；PR-A 设计 历史记录。
 
 ## 1. 背景与目标
 

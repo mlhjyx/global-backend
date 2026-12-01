@@ -2,7 +2,7 @@
 
 > 文档 ID：`DOC-MODULE-AI-FOUNDATION-PRODUCT-001`
 > 生命周期：`DRAFT`
-> 生命周期依据：产品定位与路线见协调计划 §17（Q35–Q40）与 `docs/superpowers/plans/2026-11-08-skill-runtime-s0.md`；S0 已发车，S1 Pack v1（`docs/superpowers/plans/2026-11-08-s1-pack-v1.md`）已全部入 main、待随发车部署。
+> 生命周期依据：产品定位与路线见协调计划 §17（Q35–Q40）与 `docs/superpowers/plans/2026-11-08-skill-runtime-s0.md`；S0 已发车，S1 Pack v1（历史记录）已全部入 main、待随发车部署。
 > 模块技术方案：[technical.md](technical.md)
 
 ## 定位

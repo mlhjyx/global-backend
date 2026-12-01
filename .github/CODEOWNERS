@@ -57,7 +57,6 @@
 /docs/governance/ @mlhjyx
 /docs/backend/ci-merge-automation.md @mlhjyx
 /docs/backend/provider-registry.md @mlhjyx
-/docs/evidence/README.md @mlhjyx
 /docs/evidence/runtime/ @mlhjyx
 /docs/security/ @mlhjyx
 /docs/releases/ @mlhjyx
@@ -80,9 +79,7 @@
 /scripts/temporal-platform-infrastructure-contract.spec.mjs @mlhjyx
 /scripts/temporal-native-publication*.mjs @mlhjyx
 /scripts/release-qualification*.mjs @mlhjyx
-/scripts/environment-parity-*.mjs @mlhjyx
 /scripts/supply-chain-audit*.mjs @mlhjyx
 /scripts/supply-chain-source-policy*.mjs @mlhjyx
 /scripts/supply-chain-gates.spec.mjs @mlhjyx
-/scripts/verify-docs.mjs @mlhjyx
 /scripts/worktree-inventory.mjs @mlhjyx

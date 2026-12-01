@@ -53,7 +53,7 @@ namespace settings deliberately and requires re-provisioning to reject drift.
 The retained `compose.yml` is the stock-image baseline. Native adoption appends
 `compose.native.yml` and admits the published native artifact as described below;
 the baseline by itself does not install the custom reader authorizer. The
-2026-09-11 [native disposable closeout](../../docs/evidence/temporal-platform-native-disposable-closeout-20260911.md)
+2026-09-11 native disposable closeout
 binds the already-tested implementation, not a retained deployment.
 
 - The only product namespace admitted by this slice is `platform-automation`.
@@ -112,7 +112,7 @@ a separate relay:
   can be published on that bridge, but nothing on it can reach an outside
   address (native dockerd 29.8.1 run: the relay's `1.1.1.1:443` probe was
   blocked while the host reached it; see the
-  [2026-09-22 record](../../docs/evidence/temporal-platform-loopback-ingress-20260922.md)).
+  2026-09-22 record).
 - It publishes only `127.0.0.1:${TEMPORAL_PLATFORM_HOST_PORT:-17233}` to
   container port `7233`. It re-resolves `temporal-platform` through Docker's
   embedded DNS, so recreating the server needs no relay restart. Idle timeouts

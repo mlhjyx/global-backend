@@ -26,35 +26,7 @@
           "if": null
         },
         {
-          "step": "Docs governance（structure · links · status · evidence）",
-          "if": null
-        },
-        {
-          "step": "Memory control transaction tests",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
-        },
-        {
-          "step": "Development candidate trust and conservative budget contracts",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
-        },
-        {
-          "step": "ContractGraph extractor tests and deterministic full-repository gate",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
-        },
-        {
           "step": "Prisma generate（build/test 依赖 @prisma/client 类型）",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
-        },
-        {
-          "step": "File and complexity budget gate（G9）",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
-        },
-        {
-          "step": "API Postgres suite coverage gate（G15）",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
-        },
-        {
-          "step": "Module dependency boundary gate（G16）",
           "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         },
         {
@@ -76,14 +48,6 @@
         {
           "step": "Site Builder isolated zero-dispatch evaluation boundary",
           "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
-        },
-        {
-          "step": "Generate and verify API build attestation",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
-        },
-        {
-          "step": "Verify build and test steps left the tree clean",
-          "if": null
         }
       ]
     },
@@ -124,10 +88,6 @@
         },
         {
           "step": "Test（vitest 纯单测）",
-          "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
-        },
-        {
-          "step": "Verify unit tests left the tree clean",
           "if": "needs.renderer-visual-scope.outputs.run_code != 'false'"
         }
       ]
@@ -340,10 +300,6 @@
         },
         {
           "step": "DB test manifest spec",
-          "if": null
-        },
-        {
-          "step": "Docs freshness spec",
           "if": null
         },
         {

@@ -3,9 +3,9 @@
 > 文档 ID：`DOC-DOCUMENTATION-RULES-001`
 > 生命周期：`GUIDE`
 > 制定日期：2026-10-25
-> 最后核验：2026-11-28（按 `docs-verification-policy.json` 与两仓现行 CI 核对角色表与机检覆盖）。
+> 最后核验：2026-11-28（按 历史记录 与两仓现行 CI 核对角色表与机检覆盖）。
 > 适用范围：整个产品的人类文档放置约定。本仓维护规则正文与引擎/产品总设计文档；现役 SaaS 仓的目录差异与文档校验说明见 [gain-saas 文档维护规则](https://github.com/mlhjyx/gain-saas/blob/main/docs/documentation-rules.md)。
-> 依据：产品负责人在本次讨论中采纳的最简文档组织方案与模块分工方式；现有机器约束见[文档校验规则](governance/docs-verification.md)与[机器政策](governance/docs-verification-policy.json)。
+> 依据：产品负责人在本次讨论中采纳的最简文档组织方案与模块分工方式；现有机器约束见文档校验规则与机器政策。
 
 本文件统一规定文档放在哪里、何时拆分、如何引用与归档。各模块负责人依据本规则迁移和维护内容；总设计与跨模块规则由工作群讨论决定，再由指定维护人回写。
 
@@ -28,11 +28,9 @@ docs/
 │  └─ templates/
 │     ├─ product.md          产品说明模板
 │     └─ technical.md        技术方案模板
-├─ status/
-│  ├─ current.md             当前实现情况、下一步、阻塞
-│  └─ release-plan.md        发布顺序、阶段目标、退出条件
-└─ archive/
-   └─ <原相对路径>           被替代文档、历史研究与实施记录
+└─ status/
+   ├─ current.md             当前实现情况、下一步、阻塞
+   └─ release-plan.md        发布顺序、阶段目标、退出条件
 ```
 
 新目录和文件随实际内容按需建立。现有 ADR、治理登记、证据、发布制品、changelog、生成页面与其他机器绑定材料属于保留区，处理方式见第 6 节；上图只列日常维护结构。
@@ -50,7 +48,7 @@ docs/
 | 当前实现程度、负责人、下一步、阻塞及证据链接 | `docs/status/current.md` |
 | 未来阶段范围、优先顺序与退出条件 | `docs/status/release-plan.md` |
 | 通用产品说明与技术方案模板 | `docs/shared/templates/` |
-| 被替代方案、结束的计划、历史研究和实施记录 | `docs/archive/`；满足第 5 节删除条件时可直接删除 |
+| 被替代方案、结束的计划、历史研究和实施记录 | Git 历史，按第 5 节处理 |
 
 共同规则由总设计或公共文档定义，模块文档链接对应章节，并写清本模块的适用方式与业务差异。当前实现情况集中维护在项目进度中；模块文档注明关键实现差距并链接进度。
 
@@ -80,7 +78,7 @@ docs/
 - 未决问题先写入所属文档的“待决问题”。普通讨论过程保留来源链接，不为每次讨论生成常驻会议稿或计划。
 - 路径使用英文小写 kebab-case，正文标题可以使用中文。
 - 当前文档名不带日期、版本号、`final` 或 `latest`；历史记录、发布制品和机器规定的命名除外。
-- 文档生命周期与标识沿用[现有校验约定](governance/docs-verification.md)，不另建一套状态词表或平行登记表。
+- 文档生命周期与标识沿用现有校验约定，不另建一套状态词表或平行登记表。
 
 ## 5. 引用、维护与归档
 
@@ -95,15 +93,15 @@ docs/
 1. 判断旧文档中哪些结论仍有效，并明确承接文档。
 2. 将有效结论写入正式正文；研究、旧方案与实施记录保留来源关系。
 3. 在旧入口或归档索引注明替代关系，更新相关引用。
-4. 将历史资料移入 `docs/archive/`，保留其原来相对于 `docs/` 的路径。例如 `docs/research/example.md` 对应 `docs/archive/research/example.md`；不另加按月份重复分类的层级。目标路径已存在时先核对来源，另取可追溯名称，不覆盖已有文件。
+4. 在 PR 记下清理前的提交，供从 Git 历史恢复。
 
-结束的计划与实施记录也可以**直接删除**而不迁入 archive，前提是同时满足：不再承担现行规范或决策；独有且仍有效的结论已由正文、代码、测试或 successor 文档承接；仓内（含 CI、脚本、registry 与机器合同）与跨仓引用为零；删除后 `pnpm docs:verify` 与治理检查通过，且 Git 历史可完整恢复（删除 PR 逐文件记录原路径与最后提交）。需要仓库内长期可读的审计、法律或研究材料仍迁入 `docs/archive/`。删除与归档都不得留下悬空链接。
+确认现行规范和决定已有承接、代码和发布流程不再读取原材料后，可以删除结束的计划和实施记录。先核对仓内及跨仓引用，保持现行入口的链接有效。
 
 尚在使用的专项研究可以留在所属模块，明确其参考性质。文档是否适合归档须结合正文、生命周期和实际引用判断，不能只凭所在目录、文件名或日期决定。
 
 ## 6. 保留区与仓库入口
 
-现有 ADR、能力与对象等治理登记、原始证据、发布制品、changelog 及生成页面保留各自的独立职责，由日常入口关联。PR 的 [changelog 片段](roadmap/changelog.d/README.md)可选，提交时按统一格式校验。
+现有 ADR、能力与对象等治理登记、原始证据、发布制品、changelog 及生成页面保留各自的独立职责，由日常入口关联。
 
 涉及测试读取、生成器输出、治理登记来源、CI 路径范围或冻结证据绑定的文件，先核对引用与机器约束，再协调物理迁移。内容负责人负责正文，技术维护人配合处理关联路径与验证；冻结证据保持原有证明内容。
 
@@ -116,27 +114,27 @@ docs/
 1. 产品说明和技术方案有明确入口，专项资料可从主文档到达。
 2. 与总设计及公共规则一致，未决冲突有记录。
 3. 原资料的保留、承接或归档去向清楚，链接有效。
-4. 负责人明确，受影响的文档与治理检查通过。
+4. 负责人明确，受影响的文档引用核对通过。
 
 本规则本身不授权批量迁移、删除历史材料、变更机器合同或调整产品范围。具体迁移仍按各自任务范围与仓库既有执行规则推进。
 
 ## 8. 文档角色表
 
-每类文档只承担一个角色，一类事实只有一个家；其他文档只引用、不复制。下表「机器校验」列按[机器政策](governance/docs-verification-policy.json)与 `scripts/verify-docs.mjs` 实际执行范围记录，不代表已新增校验门；两仓关键入口另可用 `scripts/docs-drift-report.mjs` 做跨仓只读漂移检查（`gain-saas` 的 `docs_only` CI 当前不含 Markdown 链接机检）。
+每类文档只承担一个角色，一类事实只有一个家；其他文档只引用、不复制。
 
-| 角色 | 规范位置 | Owner | 机器校验 |
-| --- | --- | --- | --- |
-| 执行入口 | `AGENTS.md`、`CLAUDE.md` | 文档治理 Owner | 人审（另有 `governance-document-drift.spec.mjs` 定向回归与跨仓漂移提示） |
-| 门户与导航 | `docs/README.md` | 文档治理 Owner | 受控文档：结构、ID、状态、链接、Registry 引用 |
-| 放置规则 | `docs/documentation-rules.md`（本文件） | 文档治理 Owner | 通用链接/围栏/ID 唯一性/敏感模式扫描；语义人审 |
-| 产品总设计 | [docs/product.md](product.md) | 产品负责人 | 通用链接/围栏/ID 唯一性/敏感模式扫描；语义人审（未纳入受控/权威清单） |
-| 术语与事实状态 | `docs/governance/terminology-and-status.md` | 文档治理 Owner | 受控文档：结构、ID、状态、链接、Registry 引用 |
-| 当前状态 | `docs/status/current.md` | 产品负责人 | 权威当前页元数据、结构、链接、时效告警与定向回归 |
-| 待验证台账 | `docs/status/pending-verification.md` | 产品负责人 | `lifecycleRequired`：生命周期 token、链接、通用结构 |
-| 决策 | `docs/adr/registry.md` | 架构 Owner | 权威当前页元数据、结构、链接、时效告警与定向回归 |
-| 证据 | `docs/evidence/` | 对应证据 Owner | 不可变证据：链接与敏感模式；`docs/evidence/runtime/` 另走 RuntimeEvidence schema |
-| 运维专题 | `docs/backend/*.md` | 各专题 Owner | `lifecycleRequired`：生命周期 token、链接（`provider-registry.md` 与 `oss-registry.md` 另属受控检查） |
-| 模块设计 | `docs/modules/<模块>/product.md`、`technical.md` | 模块 Owner | 通用链接/围栏/ID 唯一性/敏感模式扫描；生命周期当前按人工约定维护（未纳入 `lifecycleRequired`） |
-| 历史 | `docs/archive/` | 文档治理 Owner | 通用链接/围栏/敏感模式扫描；历史 banner 机检当前只覆盖政策登记的 Site Builder 历史路径 |
+| 角色 | 规范位置 | Owner |
+| --- | --- | --- |
+| 执行入口 | `AGENTS.md`、`CLAUDE.md` | 文档治理 Owner |
+| 门户与导航 | `docs/README.md` | 文档治理 Owner |
+| 放置规则 | `docs/documentation-rules.md`（本文件） | 文档治理 Owner |
+| 产品总设计 | [docs/product.md](product.md) | 产品负责人 |
+| 术语与事实状态 | `docs/governance/terminology-and-status.md` | 文档治理 Owner |
+| 当前状态 | `docs/status/current.md` | 产品负责人 |
+| 待验证台账 | `docs/status/pending-verification.md` | 产品负责人 |
+| 决策 | `docs/adr/registry.md` | 架构 Owner |
+| 证据 | `docs/evidence/` | 对应证据 Owner |
+| 运维专题 | `docs/backend/*.md` | 各专题 Owner |
+| 模块设计 | `docs/modules/<模块>/product.md`、`technical.md` | 模块 Owner |
+| 历史 | Git 历史 | 文档治理 Owner |
 
 新增角色、改变归属或改变存储位置必须先改本表并走 PR；不得在正文中自行建立平行清单。

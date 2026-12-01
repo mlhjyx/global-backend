@@ -23,7 +23,7 @@
 > **as-built 与运行身份边界**：本文描述源码结构和目标收敛，不复制当前提交、工作区状态、审查数量、端口或运行证据计数；这些时间绑定事实只见[当前状态](../status/current.md)。历史观察保留在 changelog/evidence。Program C 的 Opportunity 主聚合与服务端消费边界不由既有 browser ACK 或 Conversation shell 替代；任何源码合入都不能自动证明 runtime adoption。
 > **结构**：本文 §1–§8 主体描述**获客后端**（C 核心）as-built 架构；独立站建设子系统（Site Builder）的 as-built 快照见 §1A，细节与承重决策见 [../site-builder/02-architecture.md](../site-builder/02-architecture.md)、[../site-builder/09-m1-implementation-design.md](../site-builder/09-m1-implementation-design.md) 和 [../adr/registry.md](../adr/registry.md) ADR-013~021。当前产品主线是获客 RL1（见[当前状态](../status/current.md)），Site Builder 线未推进（PRD4-D1 未拍板）。旧 Word、v3.1/v3.2 和研究稿不是 as-built 权威。
 > **获客解冻与当前门**：用户已解除获客侧新增开发冻结，Site Builder M1 已完成阶段收口。这只移除旧冻结，不改变本文记录的 as-built 能力、产品边界、provider 默认状态或历史验证新鲜度，也不自动授权某项实现；获客首项仍须按当前代码与服务、owner、合规、成本和验收证据另做当前性审计。
-> **Site Builder / Copy 历史横幅（2026-10-14 折叠）**：原头部 2026-08-03 至 2026-08-09 的 20 条 Copy 模型评测、recovery 与 `design_spec` 评测横幅已原文移至[归档](../archive/architecture/current-site-builder-banners-20260809.md)，只作历史 provenance，不代表当前执行计划、能力证据、晋级或路由；仍然有效的是下面两条。
+> **Site Builder / Copy 历史横幅（2026-10-14 折叠）**：原头部 2026-08-03 至 2026-08-09 的 20 条 Copy 模型评测、recovery 与 `design_spec` 评测横幅已原文移至归档，只作历史 provenance，不代表当前执行计划、能力证据、晋级或路由；仍然有效的是下面两条。
 > **2026-08-04 ADR-023 Runtime 覆盖说明**：new-api 仍是唯一模型网络出口；业务调用先经版本化 Task Contract → Context Engine → Prompt/Execution Runtime，再由保留原生 Responses/Messages/Google 能力的 adapter 访问网关。Site Builder 七 ID 中仅 BrandProfile/Copy generative，其余五个任务 deterministic；旧 harness runner/fee-card/fixed-digest 代码退役。精确缓存必须绑定 workspace/build/task/prompt/schema/input/context/model/protocol/reasoning/locale/repair 与 known settlement。Langfuse 只收脱敏 OTel 元数据并 fail-open。原头部的旧 manifest、费用卡与七路路由描述已归档，仅为历史 provenance，不再是执行计划。
 > **2026-08-12 Copy current route（覆盖下方旧 BrandProfile-only 描述）**：Copy 的 Sonnet native capability、6×2 quality、独立 promotion 和 source-level route adoption 均已分别 Git-reviewed；现役代码 route 为 `claude-sonnet-5 → Anthropic Messages (anthropic-messages) → medium → no fallback`。`SITE_BUILDER_MODEL_ROLLBACK_COPY=true` 才走 `deepseek-v4-pro → glm-5.2 → low`。这不产生新模型 dispatch、部署、fresh RuntimeEvidence 或 Release Bundle；MiniMax/Doubao 继续 retired。
 
@@ -217,9 +217,9 @@ scored_at? / queue_basis?（2026-10-14 起的可选字段：评分时刻；接�
 | I2 | 身份只验签，不签发、不存储 | 身份 SoR 在 gain-saas | ADR-011 | JWKS contract tests |
 | I3 | MCP / 外部能力是传输，不是授权 | 一切能力必须经 ProviderAdapter、ToolBroker、预算、来源政策与审计 | AGENTS §2、ADR-005 | provider registry + tool broker specs |
 | I4 | 出网只经 ToolBroker + source policy（例外须登记） | SSRF / 预算 / 审计的唯一闸门 | ADR-005；PRD4-D9 登记例外 | net-guard、tool-broker specs |
-| I5 | development / pilot / production 同构 | 开发不是第二套产品 | ADR-024、`environment-parity-policy.json` | `governance:verify` environment parity |
+| I5 | development / pilot / production 同构 | 开发不是第二套产品 | ADR-024、`environment-parity-policy.json` | 环境差异登记与代码复核 |
 | I6 | API 唯一真值是 code-first OpenAPI JSON | 防止双事实源漂移 | ADR-009 | contracts drift / breaking |
 | I7 | 执行授权一次性 Grant，先消费后开工 | 防重复计费与越权执行 | ADR-024 + 2026-10-09/10 租约补充 | execution-budget specs |
 | I8 | 租户数据只经 `app_user` + FORCE RLS | owner 连接会静默绕过 RLS | ADR-003 | `packages/db/test/*.rls.spec.mjs` |
 | I9 | 平台权威在 gain-saas，schedule 受准入与围栏 | 撤销链与出网围栏是审计边界 | PRD4-D2、RUNBOOK §12 | platform-authority specs |
-| I10 | 源码合入 ≠ 部署 ≠ 验收 | 晋级只认 RuntimeEvidence / Release Bundle | ADR-024、AGENTS §4/§7 | `governance:verify` |
+| I10 | 源码合入 ≠ 部署 ≠ 验收 | 晋级只认 RuntimeEvidence / Release Bundle | ADR-024、AGENTS §4/§7 | 发布资格核验 |

@@ -3,7 +3,7 @@
 > 文档 ID：`DOC-STATUS-PENDING-VERIFICATION-001`
 > 生命周期：`CURRENT`
 > 最后核验：2026-11-28（按 §1 复查过期规则更新 `PV-001..003` 为 `STALE`，并登记 `a5ef77f6` 候选未验收项 `PV-004..006`）
-> 当前事实来源：[当前状态](current.md)、[实现状态矩阵](implementation-matrix.md)、[证据索引](../evidence/README.md)
+> 当前事实来源：[当前状态](current.md)、[实现状态矩阵](implementation-matrix.md)、证据索引
 
 本页只登记**已合入 main、声称已实现、但还没有验收结论的增量变化**。模块级的设计↔实现全景仍以 [实现状态矩阵](implementation-matrix.md) 为唯一矩阵；本页是它的验收行动队列（变更粒度、短期），两者不重复。
 

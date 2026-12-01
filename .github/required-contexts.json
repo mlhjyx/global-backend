@@ -7,8 +7,7 @@
     "temporal reader · Go race",
     "build · typecheck · test",
     "contracts · drift · lint · breaking",
-    "gitleaks 密钥扫描",
-    "governance · traceability · release"
+    "gitleaks 密钥扫描"
   ],
   "context_implementations": [
     {
@@ -59,20 +58,11 @@
       "name": "gitleaks 密钥扫描",
       "workflow": ".github/workflows/security.yml",
       "event": "pull_request"
-    },
-    {
-      "name": "governance · traceability · release",
-      "workflow": ".github/workflows/governance.yml",
-      "event": "pull_request"
     }
   ],
   "workflow_runtime_requirements": [
     {
       "workflow": ".github/workflows/ci.yml",
-      "node_major": 22
-    },
-    {
-      "workflow": ".github/workflows/governance.yml",
       "node_major": 22
     },
     {
@@ -126,24 +116,6 @@
       "action": "gitleaks/gitleaks-action",
       "revision": "e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e",
       "version": "v3"
-    },
-    {
-      "workflow": ".github/workflows/governance.yml",
-      "action": "actions/checkout",
-      "revision": "3d3c42e5aac5ba805825da76410c181273ba90b1",
-      "version": "v7"
-    },
-    {
-      "workflow": ".github/workflows/governance.yml",
-      "action": "pnpm/action-setup",
-      "revision": "ea17c68df8912ef543352723c149a84f56e3d413",
-      "version": "v6.1.0"
-    },
-    {
-      "workflow": ".github/workflows/governance.yml",
-      "action": "actions/setup-node",
-      "revision": "949feb2413d6458794dcd2491c4babbbce0c15c1",
-      "version": "v7.1.0"
     },
     {
       "workflow": ".github/workflows/supply-chain.yml",
@@ -284,7 +256,6 @@
       "/docs/governance/",
       "/docs/backend/ci-merge-automation.md",
       "/docs/backend/provider-registry.md",
-      "/docs/evidence/README.md",
       "/docs/evidence/runtime/",
       "/docs/security/",
       "/docs/releases/",
@@ -307,11 +278,9 @@
       "/scripts/temporal-platform-infrastructure-contract.spec.mjs",
       "/scripts/temporal-native-publication*.mjs",
       "/scripts/release-qualification*.mjs",
-      "/scripts/environment-parity-*.mjs",
       "/scripts/supply-chain-audit*.mjs",
       "/scripts/supply-chain-source-policy*.mjs",
       "/scripts/supply-chain-gates.spec.mjs",
-      "/scripts/verify-docs.mjs",
       "/scripts/worktree-inventory.mjs"
     ]
   },
