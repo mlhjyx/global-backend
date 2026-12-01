@@ -204,15 +204,8 @@ export class PostgresDomainAckRepository implements DomainAckRepository<DomainAc
     record: DomainAckRecord,
     apply: (transaction: DomainAckTransaction) => Promise<T>,
   ): Promise<DomainAckApplyResult<T>> {
-    // The lock function returns void. Selecting it as a column makes Prisma's
-    // $queryRaw fail to deserialize the row after the lock has been taken, so the
-    // call goes in FROM and the statement returns a plain integer instead.
-    await this.transaction.$queryRaw(
-      Prisma.sql`SELECT 1 AS locked FROM public.lock_execution_domain_ack_authority_first_v1(
-        ${record.scopeKey}, ${record.authorityId}::uuid
-      )`,
-    );
-    const locked = parseAckRow(
+    // The legacy SQL function can only replay a stored ACK after ledger retirement.
+    const result = parseAckRow(
       await this.transaction.$queryRaw<PostgresDomainAckRow[]>(
         Prisma.sql`SELECT * FROM apply_execution_domain_ack_v1(
           ${record.scopeKey}, ${record.operationId}::uuid, ${record.consumer},
@@ -222,11 +215,11 @@ export class PostgresDomainAckRepository implements DomainAckRepository<DomainAc
       ),
       record,
     );
-    if (locked.status === 'REPLAYED') {
-      return Object.freeze({ status: 'REPLAYED' as const, ack: locked.ack, value: undefined });
+    if (result.status === 'REPLAYED') {
+      return Object.freeze({ status: 'REPLAYED' as const, ack: result.ack, value: undefined });
     }
     const value = await apply(this.transaction);
-    return Object.freeze({ status: 'APPLIED' as const, ack: locked.ack, value });
+    return Object.freeze({ status: 'APPLIED' as const, ack: result.ack, value });
   }
 }
 

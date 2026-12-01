@@ -1,15 +1,12 @@
 import { S3Client } from "@aws-sdk/client-s3";
 import type { PrismaService } from "../../prisma/prisma.service";
-import type { BudgetStore } from "../../tools/budget-store";
-import type { ArtifactExecutionPort } from "../../tools/artifact-execution-port";
+import type { ArtifactSubjectAdmissionPort } from "../../tools/artifact-execution-port";
 import type { DiscoveryV3ArtifactExecutionPort } from "../../tools/discovery-v3-artifact-execution-port";
 import { ArtifactMaterializerRegistry } from "./artifact-materializer.registry";
+import { ArtifactSubjectAdmission } from "./artifact-subject-admission";
 import { ArtifactSubjectBindingContract } from "./artifact-subject-binding.contract";
 import { DiscoveryV3ArtifactExecution } from "./discovery-v3-artifact.execution";
 import { DiscoveryV3ArtifactRepository } from "./discovery-v3-artifact.repository";
-import { GenericOperationArtifactExecution } from "./generic-operation-artifact.execution";
-import { GenericOperationArtifactRepository } from "./generic-operation-artifact.repository";
-import { GenericOperationArtifactService } from "./generic-operation-artifact.service";
 import {
   genericArtifactStorageConfig,
   type GenericArtifactStorageConfig,
@@ -74,34 +71,20 @@ export function sharedGenericOperationArtifactStore(
   return store;
 }
 
-/**
- * Composes the G3 artifact execution port from the same storage env the
- * `generic_artifact_storage` readiness probe validates. Missing or invalid
- * storage config returns undefined: ToolBroker then keeps every
- * subject-bound call held (fail closed) and readiness reports the gap.
- */
-export function createGenericOperationArtifactExecutionFromEnv(
+/** Keep storage readiness and the pre-wire tenant subject check for workspace tools. */
+export function createArtifactSubjectAdmissionFromEnv(
   prisma: PrismaService,
-  budgetStore: BudgetStore,
   env: NodeJS.ProcessEnv = process.env,
-): ArtifactExecutionPort | undefined {
-  let config;
+): ArtifactSubjectAdmissionPort | undefined {
   try {
-    config = genericArtifactStorageConfig(env);
+    genericArtifactStorageConfig(env);
   } catch {
     return undefined;
   }
-  const store = sharedGenericOperationArtifactStore(config);
-  return new GenericOperationArtifactExecution({
-    withWorkspace: (workspaceId, fn) => prisma.withWorkspace(workspaceId, fn),
-    binding: new ArtifactSubjectBindingContract(),
-    service: new GenericOperationArtifactService(
-      new GenericOperationArtifactRepository(prisma),
-      store,
-      budgetStore,
-    ),
-    materializers: productArtifactMaterializerRegistry(),
-  });
+  return new ArtifactSubjectAdmission(
+    (workspaceId, fn) => prisma.withWorkspace(workspaceId, fn),
+    new ArtifactSubjectBindingContract(),
+  );
 }
 
 export function createDiscoveryV3ArtifactExecutionFromEnv(

@@ -29,7 +29,7 @@ import {
   missingGenericOperationArtifactObject,
 } from './artifact.types';
 import type { DiscoveryV3ArtifactRepository } from './discovery-v3-artifact.repository';
-import { parseDiscoveryV3ArtifactManifest } from './generic-operation-artifact.repository';
+import { parseDiscoveryV3ArtifactManifest } from './artifact-manifest';
 import type { GenericOperationArtifactStore, StoredArtifact } from './generic-operation-artifact.store';
 import {
   bytesOfArtifact,

@@ -9,7 +9,7 @@ import {
   readBoundedArtifactUtf8,
   type ArtifactPayloadContract,
 } from '../artifact-materializer.registry';
-import { parseGenericOperationArtifactManifest } from '../generic-operation-artifact.repository';
+import { parseGenericOperationArtifactManifest } from '../artifact-manifest';
 import {
   GenericOperationArtifactError,
   invalidGenericOperationArtifact,

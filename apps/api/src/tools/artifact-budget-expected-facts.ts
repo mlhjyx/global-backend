@@ -5,7 +5,7 @@ import {
   type GenericOperationArtifactSnapshot,
 } from '../durable-results/artifact/artifact-expected-facts';
 import { invalidGenericOperationArtifact } from '../durable-results/artifact/artifact.types';
-import { parseGenericOperationArtifactSnapshot } from '../durable-results/artifact/generic-operation-artifact.repository';
+import { parseGenericOperationArtifactSnapshot } from '../durable-results/artifact/artifact-manifest';
 
 export type UnknownArtifactRow = {
   expected_manifest: unknown;
