@@ -7,12 +7,9 @@
 
 ## 1. 为什么不让 Dependabot 自动开版本更新 PR
 
-依赖或 GitHub Action 的任何变动都会连带两处 Dependabot 改不了的受控文件（注：历史上的 Copy fixed-source 指纹回执门禁已于 2026-11-26 随 S0-Backend 退役，不再拦截依赖与 schema 更新）：
+生产依赖审计基线的 `source.lockfile_digest` 必须等于当前 `pnpm-lock.yaml` 的摘要。锁文件变更若缺少新绑定，合入后 `production advisory baseline freshness · canary` 会报告 `BASELINE_SOURCE_LOCK_MISMATCH`，直到基线重新绑定。
 
-- **Action pin**：`.github/required-contexts.json` 的 `workflow_action_pins` 逐个记录 action 的精确 commit，升级 action 必须同步。
-- **生产漏洞基线的锁文件绑定**：`docs/security/production-dependency-audit-baseline.json` 的 `source.lockfile_digest` 必须等于当前 `pnpm-lock.yaml` 的摘要。PR 上不会失败（PR 检查读受信 base 的基线），但合入后 main 的 `production advisory baseline freshness · canary` 以 `BASELINE_SOURCE_LOCK_MISMATCH` 变红，直到基线重新绑定。2026-09-19/20 依赖 PR 连续合入后 main 连红 7 次即此原因。
-
-因此版本更新 PR 结构性必挂（截至 2026-09-21，76 个 Dependabot PR 中 56 个未合即关）。`.github/dependabot.yml` 现以 `open-pull-requests-limit: 0` 关闭版本更新，只保留安全更新；常规升级改为下述每月批量 PR。
+`.github/dependabot.yml` 通过 `open-pull-requests-limit: 0` 关闭版本更新并保留安全更新。常规 npm 和 GitHub Actions 升级统一在每月批量 PR 验证。
 
 ## 2. 节奏与硬期限
 
@@ -34,7 +31,7 @@ pnpm --filter @global/api build && pnpm --filter @global/api lint
 ```
 
 - 大版本升级（`dependabot.yml` 的 `ignore` 清单：astro、`@nestjs/*`、fast-xml-parser、`@types/node`）不进批量 PR，各自单独立项。
-- Action 升级：只从官方仓库的 tag 只读解析完整 commit SHA，同时更新 workflow 里的 `uses:` 与 `required-contexts.json` 的 pin，核对两边一致。
+- Action 升级：只从官方仓库的 tag 只读解析完整 commit SHA，更新 workflow 里的 `uses:`，并保留版本注释。
 - **锁文件变了就必须在同一 PR 重新绑定漏洞基线**（见第 4 节），否则合入后 main 变红。
 - 该单测检查安全下限（`SECURITY_FLOORS`）。例行升级、撤掉已被上游范围覆盖的 override 都不用改它；为新 advisory 升级时，把对应下限上调到修复版本，并把被替换的漏洞版本登记进 `VULNERABLE_PREDECESSORS`。root overrides 只能精确钉到正式版本，不能写范围、别名或来源。新依赖带进同名包更旧的版本线时测试会失败：确认那条线已单独审计，再用 `from` 把下限限定到修复所在的版本线，否则就升级它。某个下限包整个离开依赖图时，测试报 `version: null`，删掉该条即可。
 - 同一 spec 还钉住 `@paulirish/trace_engine` 的已审版本：它以 dist-tag `latest` 声明 `third-party-web`、`legacy-javascript`，全新缓存的 `pnpm deploy` 会跟着上游走，所以这两个包必须有等于锁文件版本的精确 override（2026-10-08 legacy-javascript 漂移使 OCI 构建失败，见 #601）。升级 lighthouse 后若报 trace_engine 版本不符：读它新版本的 manifest，让 `TRACE_ENGINE_DIST_TAG_DEPENDENCIES` 恰好列出它的 dist-tag 依赖，逐个补上精确 override、撤掉不再需要的，再更新 `TRACE_ENGINE_REVIEWED_VERSION`；改了 override 就同 PR 重绑漏洞基线。

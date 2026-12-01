@@ -165,4 +165,4 @@ scored_at? / queue_basis?（2026-10-14 起的可选字段：评分时刻；接�
 | I7 | 执行授权一次性 Grant，先消费后开工 | 防重复计费与越权执行 | ADR-024 + 2026-10-09/10 租约补充 | execution-budget specs |
 | I8 | 租户数据只经 `app_user` + FORCE RLS | owner 连接会静默绕过 RLS | ADR-003 | `packages/db/test/*.rls.spec.mjs` |
 | I9 | 平台权威在 gain-saas，schedule 受准入与围栏 | 撤销链与出网围栏是审计边界 | PRD4-D2、RUNBOOK §12 | platform-authority specs |
-| I10 | 源码合入 ≠ 部署 ≠ 验收 | 晋级只认 RuntimeEvidence / Release Bundle | ADR-024、AGENTS §4/§7 | 发布资格核验 |
+| I10 | 源码合入 ≠ 部署 ≠ 验收 | 晋级需当前 RuntimeEvidence 和产品负责人授权 | AGENTS §4/§7 | 目标环境运行核验与产品验收 |

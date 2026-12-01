@@ -1,7 +1,7 @@
 name: CI
 
 # 基础构建和 OpenAPI 每次运行。PR 按路径启用数据库、OCI 和 Temporal 编译。
-# main 推送总是构建 OCI。定时与手动运行执行全部检查，供发布资格核验。
+# main 推送总是构建 OCI。定时与手动运行执行全部检查。
 on:
   pull_request:
     types: [opened, synchronize, reopened]
@@ -58,6 +58,7 @@ jobs:
               esac
               case "$path" in
                 Dockerfile | .dockerignore | runtime-entrypoint.mjs | docker-compose.yml | infra/backend-runtime.compose.yml | \
+                .github/workflows/publish-runtime-image.yml | scripts/smoke-runtime-image.sh | \
                 package.json | */package.json | pnpm-lock.yaml | pnpm-workspace.yaml | .npmrc | */.npmrc | \
                 .pnpmfile.cjs | */.pnpmfile.cjs | patches/*)
                   run_oci=true ;;
@@ -249,9 +250,6 @@ jobs:
             --load \
             "${cache_args[@]}" \
             .
-          test "$(docker image inspect --format '{{.Config.User}}' "${OCI_IMAGE}")" = global
-          test "$(docker image inspect --format '{{json .Config.Entrypoint}}' "${OCI_IMAGE}")" = '["node","/app/runtime-entrypoint.mjs"]'
-          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${OCI_IMAGE}")" = "${BUILD_SHA}"
           ARTIFACT_DIR="$(mktemp -d)"
           CONTAINER_ID="$(docker create "${OCI_IMAGE}" api)"
           cleanup() {
@@ -259,47 +257,10 @@ jobs:
             rm -rf "${ARTIFACT_DIR}"
           }
           trap cleanup EXIT
-          mkdir "${ARTIFACT_DIR}/api-dist"
-          docker cp "${CONTAINER_ID}:/app/apps/api/dist/." "${ARTIFACT_DIR}/api-dist"
+          docker cp "${CONTAINER_ID}:/app/apps/api/dist" "${ARTIFACT_DIR}/api-dist"
           node scripts/verify-runtime-artifact.mjs "${ARTIFACT_DIR}/api-dist"
-          docker run --rm --network none --entrypoint node "${OCI_IMAGE}" \
-            /app/runtime-image-verifier.mjs /app
-
-      - name: Worker fail-closed runtime smoke
-        shell: bash
-        env:
-          OCI_IMAGE: global-backend-ci:${{ github.sha }}
-        run: |
-          set -euo pipefail
-          WORKER_LOG="$(mktemp)"
-          cleanup_worker_smoke() {
-            rm -f "${WORKER_LOG}"
-          }
-          trap cleanup_worker_smoke EXIT
-          LOCAL_IMAGE_DIGEST="$(docker image inspect --format '{{.Id}}' "${OCI_IMAGE}")"
-          RUNTIME_IMAGE_REFERENCE="global-backend-ci@${LOCAL_IMAGE_DIGEST}"
-          set +e
-          timeout --signal=TERM --kill-after=5s 10s \
-            docker run --rm --network none --read-only \
-              --tmpfs /tmp:rw,noexec,nosuid,nodev,size=128m,uid=10001,gid=10001 \
-              --tmpfs /home/global/.cache:rw,noexec,nosuid,nodev,size=64m,uid=10001,gid=10001 \
-              --env NODE_ENV=production \
-              --env APP_ENVIRONMENT=development \
-              --env "RUNTIME_IMAGE_REFERENCE=${RUNTIME_IMAGE_REFERENCE}" \
-              "${OCI_IMAGE}" customer-worker >"${WORKER_LOG}" 2>&1
-          WORKER_STATUS=$?
-          set -e
-          if [[ "${WORKER_STATUS}" -eq 0 ]]; then
-            cat "${WORKER_LOG}"
-            echo "::error::worker diagnostic smoke exited instead of holding fail-closed"
-            exit 1
-          fi
-          grep -F 'Temporal polling remains disabled' "${WORKER_LOG}"
-          if grep -Fq 'understanding worker up' "${WORKER_LOG}"; then
-            cat "${WORKER_LOG}"
-            echo "::error::unready Worker began Temporal polling"
-            exit 1
-          fi
+          LOCAL_IMAGE_ID="$(docker image inspect --format '{{.Id}}' "${OCI_IMAGE}")"
+          bash scripts/smoke-runtime-image.sh "${OCI_IMAGE}" "${BUILD_SHA}" "${LOCAL_IMAGE_ID}"
 
   temporal-go:
     name: Temporal Go build

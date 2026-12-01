@@ -19,7 +19,7 @@
 - 二进制/视觉资产必须自产、公共领域或有可证明许可；Readdy、竞品截图和未知权利素材只可人工参考，不能进入共享 Fixture。
 - Fixture ID 表示可复用数据意图，不表示文件已经落盘。`manifest_status=CATALOG_ONLY` 时，测试不得假设路径存在。
 - 时间、locale、外部依赖、预算和错误注入必须可固定；不得依赖“今天”“随机网络失败”或不可复现模型输出。
-- 生产事件或运行证据必须脱敏并进入独立 Evidence/Release Bundle，不能反向污染标准 Fixture。
+- 生产事件或运行证据必须脱敏并进入独立运行证据，不能反向污染标准 Fixture。
 
 ## 2. 初始 Fixture manifest
 

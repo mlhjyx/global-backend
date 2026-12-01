@@ -23,7 +23,7 @@
 ## Pull Request
 
 1. 取得开 PR 授权后以 `main` 为 base，使用 GitHub CLI 时指定 `gh pr create --base main`。遵守 `/global/AGENTS.md` §1 的中文标题、正文及合并规范。填写 [PR 模板](.github/pull_request_template.md)的三个小节，「改了什么」用业务语言开头。候选未齐时可先开草稿。
-2. 按 [CI / 审查与合并流程](docs/backend/ci-merge-automation.md) 核对当前 head 的 [必需检查清单](.github/required-contexts.json) 与目标分支生效规则。常规 PR 由作者自查 diff。高风险 PR 由不同模型的非作者审查一轮并留确认评论，作者修复发现的问题，由主控核实。
+2. 按 [CI / 审查与合并流程](docs/backend/ci-merge-automation.md) 核对目标分支生效的必需检查及其在当前 head 的结果。常规 PR 由作者自查 diff。高风险 PR 由不同模型的非作者审查一轮并留确认评论，作者修复发现的问题，由主控核实。
 3. 合并按 [决策登记 §11](docs/governance/conflict-register.md#11-aidev-gate-1-已批准决策) 的 `DEC-AIDEV-005` 或产品负责人对该 PR 的明确指示执行。按工作区规则复核标题与正文，使用 squash，合并操作不请求删除源分支。发布和部署分别按各自授权办理。
 
 ## 合规红线（涉数据源/联系人）

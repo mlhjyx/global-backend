@@ -104,7 +104,7 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
-    # action 升级还须同步 .github/required-contexts.json 的精确 pin，随每月批量处理
+    # action 升级随每月批量处理，并保留官方发布对应的完整 commit SHA
     open-pull-requests-limit: 0
     commit-message:
       prefix: "chore(ci)"

@@ -16,12 +16,12 @@ concurrency:
 env:
   IMAGE_NAME: ghcr.io/mlhjyx/global-temporal-platform
   SUBJECT_SHA: ${{ github.sha }}
+  DOCKER_CONTEXT: default
 
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main'
+    if: github.repository == 'mlhjyx/global-backend' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    environment: runtime-image-publication
     timeout-minutes: 60
     outputs:
       image_reference: ${{ steps.publication.outputs.image_reference }}
@@ -87,7 +87,8 @@ jobs:
             timeout 10m docker pull "${EXISTING_REFERENCE}"
             inspected_image="${EXISTING_REFERENCE}"
           else
-            docker build --file infra/temporal-platform/server/Dockerfile \
+            docker buildx build --provenance=false --sbom=false --load \
+              --file infra/temporal-platform/server/Dockerfile \
               --build-arg "BUILD_SHA=${SUBJECT_SHA}" --build-arg "SOURCE_DIGEST=${source_digest}" --tag "$image_tag" .
             inspected_image="$image_tag"
           fi
@@ -98,7 +99,9 @@ jobs:
           docker save --output "$snapshot/image.tar" "$inspected_image"
           config_name=$(tar -xOf "$snapshot/image.tar" manifest.json | node scripts/docker-image-config-path.mjs)
           tar -xOf "$snapshot/image.tar" "$config_name" > "$snapshot/image-config.json"
-          test "sha256:$(sha256sum "$snapshot/image-config.json" | cut -d ' ' -f 1)" = "$image_id"
+          config_digest="sha256:$(sha256sum "$snapshot/image-config.json" | cut -d ' ' -f 1)"
+          config_name_hex="$(basename "$config_name" .json)"
+          test "$config_digest" = "sha256:$config_name_hex"
           container_id=$(docker create --network none --entrypoint /bin/false "$image_id")
           [[ "$container_id" =~ ^[0-9a-f]{64}$ ]]
           trap 'docker rm "$container_id" >/dev/null' EXIT
@@ -119,14 +122,14 @@ jobs:
           docker rm "$container_id" >/dev/null
           trap - EXIT
           if [[ "${EXISTING}" == true ]]; then
-            node scripts/temporal-native-publication.mjs provenance "$EXISTING_REFERENCE" "$SUBJECT_SHA" "$image_id" \
+            node scripts/temporal-native-publication.mjs provenance "$EXISTING_REFERENCE" "$SUBJECT_SHA" "$config_digest" \
               "$snapshot/image-config.json" > "$snapshot/provenance.json"
             registry_attested=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1])).registryAttested' "$snapshot/provenance.json")
           else
             registry_attested=false
           fi
-          printf 'config_path=%s\nimage_id=%s\nregistry_attested=%s\n' \
-            "$snapshot/image-config.json" "$image_id" "$registry_attested" >> "$GITHUB_OUTPUT"
+          printf 'config_path=%s\nconfig_digest=%s\nregistry_attested=%s\n' \
+            "$snapshot/image-config.json" "$config_digest" "$registry_attested" >> "$GITHUB_OUTPUT"
 
       - id: config_attestation
         name: Attest local native image config before any push
@@ -143,7 +146,7 @@ jobs:
           EXISTING: ${{ steps.existing.outputs.exists }}
           EXISTING_REFERENCE: ${{ steps.existing.outputs.image_reference }}
           EXISTING_DIGEST: ${{ steps.existing.outputs.image_digest }}
-          LOCAL_IMAGE_ID: ${{ steps.prepare.outputs.image_id }}
+          LOCAL_CONFIG_DIGEST: ${{ steps.prepare.outputs.config_digest }}
           GHCR_USERNAME: ${{ github.actor }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -166,7 +169,11 @@ jobs:
             reference=$(sed -n 's/^image_reference=//p' "$GITHUB_OUTPUT" | tail -n 1)
             [[ "$reference" =~ ^ghcr\.io/mlhjyx/global-temporal-platform@sha256:[0-9a-f]{64}$ ]]
             timeout 10m docker pull "$reference"
-            test "$(docker image inspect --format '{{.Id}}' "$reference")" = "$LOCAL_IMAGE_ID"
+            pulled_archive="$RUNNER_TEMP/temporal-native-pulled.tar"
+            docker save --output "$pulled_archive" "$reference"
+            config_name="$(tar -xOf "$pulled_archive" manifest.json | node scripts/docker-image-config-path.mjs)"
+            config_sha="$(tar -xOf "$pulled_archive" "$config_name" | sha256sum | cut -d ' ' -f 1)"
+            test "sha256:$config_sha" = "$LOCAL_CONFIG_DIGEST"
           fi
 
       - id: registry_attestation

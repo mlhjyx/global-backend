@@ -9,8 +9,8 @@ deployment, restart, migration, provider call, or production promotion.
 
 ## Build and promotion contract
 
-Build once from an exact clean commit. The build emits the API/Worker `dist`, a
-an artifact manifest, CycloneDX SBOM, and
+Build once from an exact clean commit. The build emits the API/Worker `dist`, an
+artifact manifest, CycloneDX SBOM, and
 `build-attestation.json`. The attestation binds the source tree,
 manifest, SBOM, schema, and migration revision.
 
@@ -26,26 +26,18 @@ docker build \
   .
 ```
 
-The manual `Publish immutable runtime image` workflow publishes current exact
-`main` to GHCR and must return one exact reference shaped as
-`ghcr.io/mlhjyx/global-backend@sha256:<64-lowercase-hex>`. Development,
-pre-production, and production promote that same reference; they do not rebuild
-it. `GLOBAL_BACKEND_IMAGE` is the single configuration source for both the
-container image and runtime identity admission. Do not configure a second digest
-variable.
+The [runtime publication workflow](../../.github/workflows/publish-runtime-image.yml)
+builds and smoke-checks each `main` commit, then pushes the full SHA tag to
+`ghcr.io/mlhjyx/global-backend` and records its exact registry digest.
+Development, pre-production, and production use the same digest reference.
+`GLOBAL_BACKEND_IMAGE` supplies the image and its runtime identity.
 
-The publication job is bound to the protected `runtime-image-publication`
-environment and only admits `main`. A commit SHA tag is publish-once: an existing
-digest is reusable only after the full in-image artifact verifier and GitHub
-artifact-attestation verification bind it to this repository, this workflow,
-`refs/heads/main`, and the exact source commit. A registry tag or image label by
-itself is never publication provenance.
-
-The image requires only two entrypoints:
+The image supports these entrypoints:
 
 ```text
 <exact-image-reference> api
-<exact-image-reference> worker
+<exact-image-reference> customer-worker
+<exact-image-reference> platform-worker
 ```
 
 ## Managed development configuration
@@ -102,14 +94,14 @@ not enter either runtime container, and cleanup credentials enter only Worker.
 
 ## Drain-and-swap
 
-Use the platform's ingress/control-plane drain to pause new BuildRuns, then:
+Use the platform's ingress/control-plane drain to pause new acquisition runs, then:
 
 1. mark the old worker draining and wait for a safe workflow-task boundary;
 2. stop the old worker so one task queue cannot contain two active digests;
 3. start the new worker and wait for its matching READY lease;
 4. start or switch the API only after worker, relay, migration, storage, Redis,
-   Model Gateway and Budget Grant verification are ready;
-5. resume BuildRun admission only after exact readback succeeds.
+   Model Gateway and the acquisition runtime dependencies are ready;
+5. resume acquisition admission only after exact readback succeeds.
 
 The systemd units delegate to the managed Compose profile:
 
@@ -175,9 +167,9 @@ Acceptance requires:
 ## Rollback boundary
 
 Rollback selects the saved N-1 exact image reference; it never rebuilds N-1.
-If the current database revision is incompatible with N-1, keep BuildRun
+If the current database revision is incompatible with N-1, keep acquisition
 admission paused and forward-fix. Do not perform a destructive database rollback.
 
 Source watch remains an editor-feedback process only. It cannot receive user
-BuildRuns, real credentials/data, paid calls, or RuntimeEvidence, and it must not
+acquisition runs, real credentials/data, paid calls, or RuntimeEvidence, and it must not
 share the managed Temporal task queue.

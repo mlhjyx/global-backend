@@ -15,10 +15,6 @@ const FORBIDDEN_FILE =
   /(?:^|[.-])(?:dev-token-verifier|sandbox(?:-discovery)?|stub-model)(?:[.-]|$)/i;
 const TEST_FILE = /\.(?:spec|test(?:-fixture)?)\.[cm]?[jt]sx?$/i;
 const GALLERY_ENTRYPOINT = /(?:^|[.-])gallery(?:[.-]|$)/i;
-const PRODUCT_GALLERY_CATALOG_FILES = new Set([
-  "product-assets/component-catalog-v1/area-gallery-spec.json",
-  "product-assets/component-catalog-v1/photo-gallery-spec.json",
-]);
 const JAVASCRIPT_FILE = /\.[cm]?js$/iu;
 const LEGACY_MODEL_SETTLEMENT_SOURCE =
   /\/api\/log\/token/u;
@@ -34,10 +30,7 @@ function violationCode(path) {
   }
   const basename = segments.at(-1) ?? "";
   if (TEST_FILE.test(basename)) return "PRODUCT_TEST_FILE_PRESENT";
-  if (
-    GALLERY_ENTRYPOINT.test(basename) &&
-    !PRODUCT_GALLERY_CATALOG_FILES.has(path)
-  ) {
+  if (GALLERY_ENTRYPOINT.test(basename)) {
     return "GALLERY_ENTRYPOINT_PRESENT";
   }
   if (FORBIDDEN_FILE.test(basename)) return "SYNTHETIC_PROVIDER_PRESENT";
