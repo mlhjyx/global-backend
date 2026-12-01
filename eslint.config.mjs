@@ -17,7 +17,7 @@ export default tseslint.config(
       '**/*.mjs',
       '**/*.cjs',
       '**/*.d.ts',
-      'apps/api/scripts/**', // 一次性 dev/tsx 脚本，不进 lint 闸
+      'apps/api/scripts/**', // 独立运维 CLI，API lint 检查 src
     ],
   },
   js.configs.recommended,

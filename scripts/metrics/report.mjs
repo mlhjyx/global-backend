@@ -112,7 +112,7 @@ export function buildReport({ observations, skipped = [], kind = "weekly", perio
   // 2. Coverage
   const coverage = [
     "- 召回率 company_recall_vs_frame：未测（frame 抽样依赖 PR-11/12 帧接入）",
-    "- fit precision/recall（金标口径）：未接线（金标集待标注，见 evals/golden-discovery/）",
+    "- fit precision/recall（金标口径）：未接线",
   ];
   sections.push({ title: "2. 覆盖", lines: coverage });
 

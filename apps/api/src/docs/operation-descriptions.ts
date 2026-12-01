@@ -286,52 +286,6 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   'GET /api/v1/deletion-requests/{id}':
     '查询删除请求的状态与擦除回执；COMPLETED 后回执才有值，且只给计数、不含 PII。',
 
-  // ── Skills（AI 底座 · S0）──────────────────────────────────────────────────
-  'GET /api/v1/skills':
-    '列出平台技能目录：技能键、pack_type、启停状态与当前版本；仅运营身份（ops:read）可读，租户调用返回 403。',
-  'GET /api/v1/skills/{skillKey}':
-    '返回单个技能的 manifest、SKILL.md 正文与全部版本历史；未登记返回 404；需要 ops:read。',
-  'GET /api/v1/skills/{skillKey}/workspaces/{workspaceId}':
-    '查看目标 workspace 的技能生效状态：平台状态、覆盖行与合成后的 enabled；需要 ops:read。',
-  'PATCH /api/v1/skills/{skillKey}/status':
-    '平台级启停（kill switch）：DISABLED 后该技能对所有 workspace 停止执行（fail-closed），worker 最迟 30 秒生效；需要 ops:write。',
-  'PUT /api/v1/skills/{skillKey}/workspaces/{workspaceId}':
-    '设置 workspace 级启停覆盖（幂等 upsert）；删除覆盖行则跟随平台默认；需要 ops:write。',
-  'DELETE /api/v1/skills/{skillKey}/workspaces/{workspaceId}':
-    '删除 workspace 启停覆盖，回到跟随平台默认；重复删除幂等返回 removed=false；需要 ops:write。',
-  // ── Packs（AI 底座 · S1 Pack Studio）───────────────────────────────────────
-  'GET /api/v1/packs':
-    '列出 Pack 目录：pack_key、类型、启停状态与当前激活版本；仅运营身份（ops:read）可读。',
-  'GET /api/v1/packs/markets':
-    '查询全球 195 国声明式 Market Pack（Tier 0 基线 + Tier 1 Top-30 出口国语种/法定后缀/公示页/税号/D3 法域规则）；可按 tier 或 country 过滤，需要 ops:read。',
-  'GET /api/v1/packs/industries/synthesized':
-    '列出冷门行业自动合成与已转正的行业包（DRAFT / VERIFIED）及其父行业继承和评测结果；可按 lifecycle 过滤，需要 ops:read。',
-  'POST /api/v1/packs/industries/synthesize':
-    '针对未入库细分行业自动继承父行业、目标市场与玩法规则合成 DRAFT 行业包，强制通过零 PII 与 pack-manifest 校验；需要 ops:write。',
-  'POST /api/v1/packs/industries/{packKey}/promote':
-    '对冷门行业 DRAFT 包执行 5 项确定性评测闸门并升级为 VERIFIED，评测未全绿或存在 PII 时 fail-closed 拦截；需要 ops:write。',
-  'GET /api/v1/packs/{packKey}':
-    '返回单个 Pack 的版本历史、草稿、激活日志与最近评测回执；未登记返回 404；需要 ops:read。',
-  'POST /api/v1/packs/{packKey}/drafts':
-    '新建 Pack 草稿（可从已发布版本派生）；草稿可反复编辑，发布后才生成不可变版本；需要 ops:write。',
-  'PATCH /api/v1/packs/{packKey}/drafts/{draftId}':
-    '编辑草稿的 manifest 或内容正文；编辑会使既有校验/评测失效，需重新 validate 与 eval；需要 ops:write。',
-  'POST /api/v1/packs/{packKey}/drafts/{draftId}/validate':
-    '校验草稿：四类 Schema、平台语义与单包冲突模拟；结果写入草稿的 validation 报告；需要 ops:write。',
-  'POST /api/v1/packs/{packKey}/drafts/{draftId}/dry-run':
-    '零成本试跑：在给定行业/市场/动作选择器下解析策略，返回策略简报与相对当前版本的差异；需要 ops:write。',
-  'POST /api/v1/packs/{packKey}/drafts/{draftId}/eval':
-    '运行确定性 Golden Set 评测（零模型）并写入不可变回执；发布门只认与草稿摘要匹配的回执；需要 ops:write。',
-  'POST /api/v1/packs/{packKey}/drafts/{draftId}/publish':
-    '发布草稿为不可变版本：要求当前摘要已通过校验且存在匹配、未过期（30 天）的通过回执；需要 ops:write。',
-  'POST /api/v1/packs/{packKey}/activate':
-    '激活已发布版本：scope=platform 设为平台默认，scope=workspace 仅对白名单空间灰度；回滚=激活旧版本；需要 ops:write。',
-  'GET /api/v1/packs/{packKey}/workspaces/{workspaceId}':
-    '查看目标 workspace 的 Pack 生效状态（平台状态 + 覆盖行）；需要 ops:read。',
-  'PUT /api/v1/packs/{packKey}/workspaces/{workspaceId}':
-    '设置 workspace 级 Pack 启停覆盖（幂等 upsert）；删除覆盖则跟随平台默认；需要 ops:write。',
-  'DELETE /api/v1/packs/{packKey}/workspaces/{workspaceId}':
-    '删除 workspace 启停覆盖，回到跟随平台默认；重复删除幂等返回 removed=false；需要 ops:write。',
   // ── JudgmentReview（判定质量 · P3 J17）──────────────────────────────────────
   'GET /api/v1/judgment-reviews':
     '人工复核队列：按优先级（P0 高价值 UNKNOWN 24h / P1 72h / P2 随机抽检 5 工作日 / P3 漂移与申诉 7 天）、到期时间升序返回待办任务，含公司名与当时判定；keyset 游标分页，可用 status/priority/limit 过滤。需要 acquisition:review。',

@@ -22,7 +22,6 @@
 
 ### 阶段 0：企业理解（Understand）
 
-> 可用性：官网抓取自 2026-08-24 起被执行授权门扣住，公司会停在 `ENRICHING`、不报错（修复中，当前情况以 `docs/status/current.md` 为准）；修复前用第 5 步手工补事实，再走第 3 步审批——公司状态仍停在 `ENRICHING`，但 ICP 设计只读已审批的 Claim 与 offerings，不受影响。
 
 1. `POST /companies { website, name? }` → 202，后台自动：多页抓取 → 抽取事实/产品/画像/公开联系方式
 2. 轮询 `GET /companies/:id` —— `status`: `DRAFT → ENRICHING → REVIEW → ACTIVE`

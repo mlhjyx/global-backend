@@ -7,8 +7,7 @@ import {
   type StructuredTaskRuntimeOptions,
 } from "../model-runtime/structured-task-runtime-bridge";
 import { BUILTIN_SKILLS } from "./generated/builtin-skill-catalog";
-import type { BuiltinSkillRecord } from "./load-builtin-skills";
-import type { SkillManifest } from "./skill-manifest";
+import type { BuiltinSkillRecord, SkillManifest } from "./skill-manifest";
 
 /**
  * S0 技能运行时 v0：resolver 抽象 + 直通 adapter。

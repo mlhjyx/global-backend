@@ -431,7 +431,7 @@ export class DiscoveryProviderRegistry {
         // 获客 vNext W4：OpenCorporates 聚合注册库。ODbL 1.0 开放数据＋商用 API 付费订阅（ToS 受限）；
         // 三重关闭保持默认不跑：OPENCORPORATES_PROVIDER=off、data_provider DISABLED、合规矩阵未批准
         // （SOURCE_COMPLIANCE_GATE=enforce 时 fail-closed）。adapter 只映射公司字段，不读高管个人数据。
-        { domain: 'api.opencorporates.com', sourceType: 'company_registry', termsStatus: 'REVIEWED_RESTRICTED', personalData: false, notes: 'OpenCorporates v0.4 API（聚合各国官方注册库；ODbL 1.0 开放数据，商用 API 无免费路径、须付费订阅——调研见 docs/research/buyer-intelligence-v3.md）。opencorporates.search 工具治理域；映射层只取公司字段（名称/注册号/状态/地址），绝不取高管。' },
+        { domain: 'api.opencorporates.com', sourceType: 'company_registry', termsStatus: 'REVIEWED_RESTRICTED', personalData: false, notes: 'OpenCorporates v0.4 API（聚合各国官方注册库；ODbL 1.0 开放数据，商用 API 无免费路径、须付费订阅）。opencorporates.search 工具治理域；映射层只取公司字段（名称/注册号/状态/地址），绝不取高管。' },
         // ⚠️ ToS 灰偏红（trade-fair-intelligence.md §0：public key 打 Algolia 撞 RX ToS §4.5(h)）。
         // 本行把既有实践变成显性登记点：termsStatus 如实标 REVIEWED_RESTRICTED，治理裁决=SUSPENDED 即全链停抓。
         { domain: 'algolia.net', sourceType: 'trade_fair', termsStatus: 'REVIEWED_RESTRICTED', personalData: true, notes: 'RX 展会参展商（Algolia 托管搜索，public search-only key）。ToS 灰偏红——风险评估见 trade-fair-intelligence.md §0；参展商记录可内联联系人（🔴 具名隔离）。' },

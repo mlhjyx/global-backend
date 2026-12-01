@@ -1,10 +1,8 @@
 # Global — 出海企业 AI 全球客户开发与增长执行平台（后端）
 
-本仓包含两个产品面：
+本仓是买家智能与机会资格引擎。多源发现 → 身份解析 → 证据/权利 → 意向信号 → 决策人与邮箱验证 → 六维评分 → `LeadQualifiedPackage`。边界止于交付包；身份/Campaign/触达/QGO/归因归外部 SaaS。
 
-- **买家智能与机会资格后端**：多源发现 → 身份解析 → 证据/权利 → 意向信号 → 决策人与邮箱验证 → 六维评分 → `LeadQualifiedPackage`。边界止于交付包（ADR-001）；身份/Campaign/触达/QGO/归因归外部 SaaS。
-
-先从 [项目文档门户](docs/README.md) 选择任务。源码接线、模型策略和运行开关见 [当前架构](docs/architecture/current.md)，运行入口见 [当前系统](docs/status/current.md)。
+先从 [项目文档门户](docs/README.md) 选择任务。源码接线、模型策略和运行开关见 [当前架构](docs/architecture/current.md)。
 
 ## 文档入口（单一事实源体系）
 
@@ -12,7 +10,6 @@
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------ |
 | 产品是什么、边界、决策        | [docs/product-scope.md](docs/product-scope.md)                                                                     |
 | 本仓架构（as-built + 缺口）   | [docs/architecture/current.md](docs/architecture/current.md)                                                       |
-| 架构/产品决策注册表           | [docs/adr/registry.md](docs/adr/registry.md)                                                                       |
 | 本地运行与启动               | [本地起步](#本地起步) |
 | API 和事件接入              | [契约包](packages/contracts/README.md) |
 
@@ -78,4 +75,4 @@ pnpm --filter @global/api build && (cd apps/api && node scripts/seed-taxonomy.mj
 # 平台目录初始化按部署入口核对，见 apps/api/package.json 的 seed:platform-catalogs
 ```
 
-Provider/采集/富集类改动交付真实验证证据，调用前核对数据、成本与独立授权（`cd apps/api && node --import tsx scripts/verify-*.mts`，无 sandbox）。团队流程（PR/CI/审查/合并）见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [AGENTS.md §5 / §9](AGENTS.md)。
+Provider/采集/富集类改动交付真实验证证据，调用前核对数据、成本与独立授权（`cd apps/api && node --import tsx scripts/verify-*.mts`，无 sandbox）。团队流程（PR/CI/审查/合并）见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [AGENTS.md](AGENTS.md)。

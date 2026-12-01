@@ -232,7 +232,7 @@ export async function persistJudgmentRecordInTransaction(
  * 读-改-写当前 attributes，合入 evidence_bundle（其余键原样保留）。
  * 与其它 attributes 写者同一纪律（company-enrichment-commit 先例）：先拿工作区抑制策略锁、
  * 读到的既有属性经过 sanitizer、SUPPRESSED/被抑制的公司绝不写；updateMany 带 status 守卫 +
- * version CAS 并 increment——和 owner 侧回填（backfill-company-normalization 的 version 乐观锁）
+ * version CAS 并 increment——和 owner 侧回填
  * 互相可见，不会互相覆盖。
  */
 async function persistEvidenceBundle(

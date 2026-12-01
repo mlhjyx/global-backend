@@ -1,7 +1,6 @@
 # 开发快速通道：源码 customer worker 只服务一个测试 workspace
 
 > 生命周期：`GUIDE`
-> 生命周期依据：快速通道落地设计 的 as-built 运维说明；ADR-024 的登记例外见 [ADR registry](../adr/registry.md) ADR-024「2026-10-14 开发快速通道补充」
 
 只在 development 用。目的：改了获客的活动代码或 workflow 代码后，不用每次发布、切换后端镜像，就能让**一个**测试 workspace 的卖方入驻理解、发现 run 与资格判定跑在从源码起的 worker 上。其余所有 workspace、所有 HTTP 写入、readiness 与 outbox relay 仍由已发布、已受证（attested）的镜像承担。pilot/production 里任何一个车道变量都会让进程在启动时拒绝运行。
 

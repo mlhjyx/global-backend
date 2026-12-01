@@ -709,7 +709,7 @@
       ],
       "license": {
         "classification": "ODbL-1.0+COMMERCIAL_API",
-        "note": "Open data under ODbL 1.0 (attribution and share-alike obligations); commercial API use has no free path and requires a paid subscription (docs/research/buyer-intelligence-v3.md). The source_compliance_matrix row keeps approved_at NULL until the subscription and compliance review are signed: under SOURCE_COMPLIANCE_GATE=enforce the tool stays denied, which is the intended fail-closed behavior."
+        "note": "Open data under ODbL 1.0 (attribution and share-alike obligations); commercial API use has no free path and requires a paid subscription. The source_compliance_matrix row keeps approved_at NULL until the subscription and compliance review are signed: under SOURCE_COMPLIANCE_GATE=enforce the tool stays denied, which is the intended fail-closed behavior."
       },
       "personal_data_class": "COMPANY_ONLY",
       "default_enablement": "DISABLED",

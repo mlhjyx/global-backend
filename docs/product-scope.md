@@ -1,6 +1,6 @@
 # Backend 产品范围
 
-本页说明引擎的产品边界、个人数据隔离规则和 SaaS 接缝。运行配置见[当前系统](status/current.md)，实现见[当前架构](architecture/current.md)。
+本页说明引擎的产品边界、个人数据隔离规则和 SaaS 接缝。运行与实现见[当前架构](architecture/current.md)。
 
 ## 0. 术语表
 
@@ -15,7 +15,7 @@
 | **Reachability**         | 可达性——有没有可用的联系路径：公司级联系路径（官网联系页 / Impressum / 联系表单 / 供应商页，官网公开、未验证投递、不等于发送许可）或个人联系点，两者取大；联系不上的公司分再高也不进推荐队列 |
 | **Evidence / 证据**      | 每个关键字段都记录「从哪来、什么时候、什么许可、多可信」，可回溯可删除                                                                                           |
 | **DSR**                  | 数据主体请求——欧盟个人依法要求查看/删除其数据，必须能精确执行                                                                                                    |
-| **Budget Grant**         | SaaS Control Plane 对适用执行路径（含 Site Builder BuildRun）签发的一次性、短期、请求绑定费用授权；本仓在 `enforce` 模式下验签并执行 durable reserve/settle/reconcile，不拥有订阅或 Credits 主账（与 `gain-saas` 预付积分钱包及引擎技术安全上限分开管理） |
+| **Budget Grant**         | SaaS Control Plane 对适用执行路径签发的一次性、短期、请求绑定费用授权；引擎保留历史预约、结算与回读账本，不拥有订阅或 Credits 主账（与 `gain-saas` 预付积分钱包及引擎技术安全上限分开管理） |
 
 ## 1. 产品是什么
 
@@ -35,14 +35,14 @@
 - 本仓**不建、任何时候也不在本仓新增**：身份/用户/角色、Campaign、发送/触达、Conversation/Inbox、Opportunity/QGO/SAO、归因。现役 SaaS（`gain-saas`，2026-10-31 起取代已退役的 GrowthOS）消费 `LeadQualified` 事件维护合格线索快照并承载现役 QGO/SAO/Outcome 主状态（未来 QGO 宿主仍按 `PRD4-D4` 待定）；成交结果（QgoCreated/SalesAccepted/CommercialOutcomeVerified/LeadOutcomeRejected）**只回流为质量学习标签**，QGO 主状态不复制回本仓。
 - **存储侧合规必须留在本仓**（个人数据在摄取/富集时已发生处理）：Data Rights、PII 分类、保留期、Suppression、DSR 删除。发送侧合规、Approval、ExecutionAuthorization 由 SaaS/执行系统负责，但**消费本仓的政策结论**。
 - 边界判据一句话：动「人、权、审、发、看」不进本仓；动「挖、并、证、分、存」是本仓。
-- **改边界的唯一途径**：修订 ADR-001 并经 SaaS 平台方（A）/接口层（B）/业务负责人三方书面确认——不存在其他「过流程就能加」的后门。
+- **改边界的唯一途径**：更新本说明并经 SaaS 平台方（A）/接口层（B）/业务负责人三方书面确认——不存在其他「过流程就能加」的后门。
 - **身份归属（已拍板）与两条硬规矩**：身份 SoR 维持在 SaaS 平台方（A，独立库），本仓只 JWKS 验签；为拦住交付包 AR-01/AR-02 风险，锁定：① **SaaS 平台方（A）的库永远不存业务对象**——Company/ICP/Lead/Campaign/Opportunity/QGO 唯一主数据在增长库；② **权限执行点在服务端**（接口层（B）claims→scopes），任何接口不信任前端提交的 role。详见 ADR-011。
 
 > 现役注记（2026-11-28）。上述数据隔离约束按 ADR-011 原文保留。`gain-saas` 当前在同一套 [Prisma schema](https://github.com/mlhjyx/gain-saas/blob/main/apps/server/prisma/schema.prisma) 中维护 Workspace、Qgo、Sao 与 OpportunityOutcome。现役主状态按本节记录，最终 QGO 宿主仍由 `PRD4-D4` 裁决。
 
 ### 个人数据隔离红线
 
-**严禁租户个人数据跨租户去重。** 租户上传、在租户侧发现或补全的联系人、邮箱、电话、个人画像等个人数据（PII）及其派生制品，只能在所属租户内识别和去重，禁止跨工作空间合并、比对或复用。租户对象存储按 `ws/{workspace_id}/` 前缀隔离，禁止跨租户做内容去重。ADR-003 的跨租户共享层（`platform_shared`）只存企业级公开事实。合规例外是全局禁联名单（Suppression，`outreach_global_suppression`），它使用带 pepper 的 HMAC-SHA256 跨租户比对退订、投诉、硬退信与法定禁联邮箱，仅用于阻止联系，不向其他租户提供联系人信息。现有实现差异见 [CON-DATA-001](governance/conflict-register.md#113-当前数据隔离差异)。
+**严禁租户个人数据跨租户去重。** 租户上传、在租户侧发现或补全的联系人、邮箱、电话、个人画像等个人数据（PII）及其派生制品，只能在所属租户内识别和去重，禁止跨工作空间合并、比对或复用。租户对象存储按 `ws/{workspace_id}/` 前缀隔离，禁止跨租户做内容去重。ADR-003 的跨租户共享层（`platform_shared`）只存企业级公开事实。合规例外是全局禁联名单（Suppression，`outreach_global_suppression`），它使用带 pepper 的 HMAC-SHA256 跨租户比对退订、投诉、硬退信与法定禁联邮箱，仅用于阻止联系，不向其他租户提供联系人信息。
 
 允许建立平台公开来源个人数据池，但每个池都必须满足以下约束。
 
@@ -52,7 +52,6 @@
 - **C4** 每个池必须设定保留期，支持按个人擦除，并防止已擦除的数据被重新写入。默认自最后一次观察到该联系人起 180 天清空个人联系字段并保留公司记录，平台采集变更事件保留 90 天，来源期限更短时从其规定，擦除墓碑不设到期。租户为自己的联系人发起 DSR 时联动擦除平台池中同一个人（按规范化邮箱或电话独立匹配，姓名须与规范化公司域名一起匹配）并写入平台墓碑，属于与全局禁联名单同类的例外，墓碑只存带密钥盲索引，仅用于阻止重新写入，任何租户均不可读取或比对。
 - **C5** 平台池写入跨租户共享层的内容同样只能是企业级公开事实，不能确认属于企业的联系方式不得进入共享层。
 
-平台池的现有实现差异与整改见 [CON-DATA-002](governance/conflict-register.md#113-当前数据隔离差异)。
 
 ## 6. 团队 ownership 与四接缝
 

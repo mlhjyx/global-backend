@@ -1,6 +1,6 @@
 import { canonicalDigest } from "../model-runtime/context-engine";
 import { BUILTIN_SKILLS } from "./generated/builtin-skill-catalog";
-import type { BuiltinSkillRecord } from "./load-builtin-skills";
+import type { BuiltinSkillRecord } from "./skill-manifest";
 import type { SkillRegistryStore } from "./skill-registry.store";
 import {
   descriptorFromManifest,

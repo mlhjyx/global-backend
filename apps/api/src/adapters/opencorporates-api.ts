@@ -11,7 +11,7 @@
  *
  * 合规（source_compliance_matrix 行 + source_policy api.opencorporates.com）：
  *  - 开放数据许可 ODbL 1.0（署名+同源共享）；**商用 API 无免费路径**，须付费订阅
- *    （调研见 docs/research/buyer-intelligence-v3.md §OpenCorporates）。provider 默认 off、
+ *    。provider 默认 off、
  *    data_provider 默认 DISABLED，订阅与合规签署前不得上线。
  *  - 公司记录可能内联高管（officers）等个人数据：本客户端**只映射公司字段**，绝不请求或映射
  *    高管/个人字段（源头剥离，非下游过滤）。
