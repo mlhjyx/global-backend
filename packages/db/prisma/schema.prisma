@@ -31,17 +31,6 @@ enum RuntimeProcessState {
   @@map("runtime_process_state")
 }
 
-/// Linearizable platform physical-wire lifecycle. UNKNOWN is terminal for
-/// automatic dispatch; reconciliation may only append facts.
-enum SiteBuildSpendReconciliationStatus {
-  UNRESOLVED
-  RESOLVED
-  CONFLICT
-  EXPIRED
-
-  @@map("site_build_spend_reconciliation_status")
-}
-
 enum ToolBudgetOperationStatus {
   RESERVED
   RESULT_UNKNOWN
@@ -288,7 +277,6 @@ model ExecutionBudgetAuthority {
 
   workspace                Workspace?                           @relation(fields: [workspaceId], references: [id], onDelete: NoAction, onUpdate: NoAction, map: "execution_budget_authority_workspace_fkey")
   accounts                 ToolBudgetAccount[]
-  revocations              ExecutionBudgetAuthorityRevocation[]
   artifacts                GenericOperationArtifact[]
   toolOperationSubjects    ToolOperationSubject[]               @relation("ToolOperationSubjectAuthority")
   governedSubjectRelations GovernedSubjectRelation[]            @relation("GovernedSubjectRelationAuthority")
@@ -299,34 +287,6 @@ model ExecutionBudgetAuthority {
   @@index([workspaceId, purpose, expiresAt], map: "execution_budget_authority_workspace_purpose_expiry_idx")
   @@index([scheduleId, purpose, expiresAt], map: "execution_budget_authority_schedule_purpose_expiry_idx")
   @@map("execution_budget_authority")
-}
-
-/// Durable send-cut state for one platform authority/run/operation key.
-/// Direct table DML is denied; the platform writer uses the functions from the
-/// additive fence migration so revocation and the final CAS share row locks.
-/// Monotonic per-schedule generation shared by authorization and the final
-/// send CAS. A disabled generation cannot be reopened by a process-local flag.
-/// Immutable signed-command fence facts, not raw JWS or an authenticated ACK.
-/// committedAt is the transaction's fact time; expose only after outer commit.
-/// Immutable operator audit of a receipt-paired egress fence reopen. Only
-/// reopen_platform_egress_fence_v1 may insert; never write through Prisma
-/// nested creates or direct DML (policy violation; DB grants deny it anyway).
-/// First committed encrypted ACK is immutable and replayed without re-signing.
-/// Only migration-owned writer functions may read or insert delivery bytes.
-/// Append-only revocation fact. The copied scope participates in both RLS and
-/// a composite FK so a workspace cannot revoke another scope by guessing an id.
-model ExecutionBudgetAuthorityRevocation {
-  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  scopeKey    String   @map("scope_key") @db.VarChar(200)
-  authorityId String   @map("authority_id") @db.Uuid
-  reason      String   @db.VarChar(80)
-  revokedAt   DateTime @default(now()) @map("revoked_at") @db.Timestamptz(3)
-
-  authority ExecutionBudgetAuthority @relation(fields: [scopeKey, authorityId], references: [scopeKey, id], onDelete: NoAction, onUpdate: NoAction, map: "execution_budget_authority_revocation_scope_fkey")
-
-  @@unique([authorityId], map: "execution_budget_authority_revocation_authority_key")
-  @@index([scopeKey, revokedAt], map: "execution_budget_authority_revocation_scope_time_idx")
-  @@map("execution_budget_authority_revocation")
 }
 
 model ToolBudgetOperation {
@@ -3484,9 +3444,6 @@ model SiteBuildRun {
 
   site                     Site                          @relation(fields: [siteId, workspaceId], references: [id, workspaceId], onDelete: Cascade, onUpdate: NoAction)
   stepRecords              SiteBuildStep[]
-  budget                   SiteBuildBudget?
-  budgetGrant              SiteBuildBudgetGrant?
-  spendRecords             SiteBuildSpend[]
   taskAttempts             SiteBuildTaskAttempt[]
   publishableClaimSnapshot SitePublishableClaimSnapshot?
   copyBundles              SiteCopyBundle[]
@@ -3524,59 +3481,6 @@ model SiteBuildStep {
   @@map("site_build_step")
 }
 
-/// Durable per-build hard budget. `chargedMicrousd` is the amount consumed from
-/// the hard cap; reported/calculated/estimated truth remains separated on SiteBuildSpend.
-model SiteBuildBudget {
-  buildRunId       String    @id @map("build_run_id") @db.Uuid
-  workspaceId      String    @map("workspace_id") @db.Uuid
-  siteId           String    @map("site_id") @db.Uuid
-  capMicrousd      BigInt    @map("cap_microusd")
-  reservedMicrousd BigInt    @default(0) @map("reserved_microusd")
-  chargedMicrousd  BigInt    @default(0) @map("charged_microusd")
-  paidCallsEnabled Boolean   @default(true) @map("paid_calls_enabled")
-  disabledReason   String?   @map("disabled_reason")
-  exhaustedAt      DateTime? @map("exhausted_at")
-  createdAt        DateTime  @default(now()) @map("created_at")
-  updatedAt        DateTime  @default(now()) @updatedAt @map("updated_at")
-
-  buildRun SiteBuildRun @relation(fields: [buildRunId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: Cascade, onUpdate: NoAction, map: "site_build_budget_run_scope_fkey")
-
-  @@unique([buildRunId, workspaceId, siteId], map: "site_build_budget_scope_key")
-  @@index([workspaceId, buildRunId], map: "site_build_budget_workspace_run_idx")
-  @@map("site_build_budget")
-}
-
-/// One immutable SaaS spending authority consumed atomically with a BuildRun.
-/// The raw compact JWS is never persisted; tokenSha256 binds safe replays.
-model SiteBuildBudgetGrant {
-  id            String   @id @default(uuid()) @db.Uuid
-  workspaceId   String   @map("workspace_id") @db.Uuid
-  siteId        String   @map("site_id") @db.Uuid
-  buildRunId    String   @unique @map("build_run_id") @db.Uuid
-  issuer        String   @db.VarChar(512)
-  audience      String   @db.VarChar(256)
-  jti           String   @db.Uuid
-  schemaVersion String   @map("schema_version") @db.VarChar(80)
-  purpose       String   @db.VarChar(80)
-  operation     String   @db.VarChar(32)
-  requestSha256 String   @map("request_sha256") @db.VarChar(64)
-  tokenSha256   String   @map("token_sha256") @db.VarChar(64)
-  currency      String   @db.VarChar(3)
-  unit          String   @db.VarChar(16)
-  capMicrousd   BigInt   @map("cap_microusd")
-  issuedAt      DateTime @map("issued_at") @db.Timestamptz(3)
-  notBefore     DateTime @map("not_before") @db.Timestamptz(3)
-  expiresAt     DateTime @map("expires_at") @db.Timestamptz(3)
-  consumedAt    DateTime @default(now()) @map("consumed_at") @db.Timestamptz(3)
-
-  buildRun SiteBuildRun @relation(fields: [buildRunId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: NoAction, onUpdate: NoAction, map: "site_build_budget_grant_run_scope_fkey")
-
-  @@unique([issuer, jti], map: "site_build_budget_grant_issuer_jti_key")
-  @@unique([buildRunId, workspaceId, siteId], map: "site_build_budget_grant_scope_key")
-  @@index([workspaceId, siteId, consumedAt], map: "site_build_budget_grant_workspace_site_consumed_idx")
-  @@map("site_build_budget_grant")
-}
-
 /// One durable logical AI task attempt per build. A new Temporal Activity attempt
 /// must acquire a new fence; prior paid-operation rows remain replay-only.
 model SiteBuildTaskAttempt {
@@ -3597,7 +3501,6 @@ model SiteBuildTaskAttempt {
   updatedAt   DateTime @default(now()) @updatedAt @map("updated_at")
 
   buildRun     SiteBuildRun     @relation(fields: [buildRunId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: Cascade, onUpdate: NoAction, map: "site_build_task_attempt_run_scope_fkey")
-  spendRecords SiteBuildSpend[]
   brandProfile BrandProfile?
   copyBundles  SiteCopyBundle[]
 
@@ -3605,47 +3508,6 @@ model SiteBuildTaskAttempt {
   @@unique([id, workspaceId, siteId], map: "site_build_task_attempt_scope_key")
   @@index([workspaceId, buildRunId], map: "site_build_task_attempt_workspace_run_idx")
   @@map("site_build_task_attempt")
-}
-
-/// Physical model/tool operation ledger. A stable operation key makes every retry,
-/// replay and ambiguous acknowledgement resolve to one row and never spend twice.
-model SiteBuildSpend {
-  id                     String    @id @default(uuid()) @db.Uuid
-  workspaceId            String    @map("workspace_id") @db.Uuid
-  siteId                 String    @map("site_id") @db.Uuid
-  buildRunId             String    @map("build_run_id") @db.Uuid
-  taskAttemptId          String?   @map("task_attempt_id") @db.Uuid
-  operationKey           String    @map("operation_key") @db.VarChar(64)
-  kind                   String
-  taskId                 String    @map("task_id")
-  subject                String
-  status                 String    @default("RESERVED")
-  reservationMicrousd    BigInt    @map("reservation_microusd")
-  budgetChargeMicrousd   BigInt    @default(0) @map("budget_charge_microusd")
-  reportedCostMicrousd   BigInt?   @map("reported_cost_microusd")
-  calculatedCostMicrousd BigInt?   @map("calculated_cost_microusd")
-  estimatedCostMicrousd  BigInt?   @map("estimated_cost_microusd")
-  costBasis              String?   @map("cost_basis")
-  inputTokens            Int?      @map("input_tokens")
-  outputTokens           Int?      @map("output_tokens")
-  callCount              Int?      @map("call_count")
-  resultJson             Json?     @map("result_json")
-  meta                   Json?
-  errorCode              String?   @map("error_code")
-  fenceToken             String?   @map("fence_token") @db.Uuid
-  createdAt              DateTime  @default(now()) @map("created_at")
-  settledAt              DateTime? @map("settled_at")
-
-  buildRun             SiteBuildRun                   @relation(fields: [buildRunId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: Cascade, onUpdate: NoAction, map: "site_build_spend_run_scope_fkey")
-  taskAttempt          SiteBuildTaskAttempt?          @relation(fields: [taskAttemptId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: NoAction, onUpdate: NoAction, map: "site_build_spend_attempt_scope_fkey")
-  reconciliations      SiteBuildSpendReconciliation[]
-  providerWireAttempts SiteBuildProviderWireAttempt[]
-
-  @@unique([buildRunId, operationKey], map: "site_build_spend_run_operation_key")
-  @@unique([id, workspaceId, siteId, buildRunId], map: "site_build_spend_scope_key")
-  @@index([workspaceId, buildRunId, kind, status], map: "site_build_spend_workspace_run_kind_status_idx")
-  @@index([taskAttemptId], map: "site_build_spend_task_attempt_idx")
-  @@map("site_build_spend")
 }
 
 /// One immutable recovery identity and send-cut state per physical paid model
@@ -3688,7 +3550,6 @@ model SiteBuildProviderWireAttempt {
   dispatchStartedAt               DateTime? @map("dispatch_started_at") @db.Timestamptz(3)
   observedAt                      DateTime? @map("observed_at") @db.Timestamptz(3)
 
-  spend   SiteBuildSpend                   @relation(fields: [spendId, workspaceId, siteId, buildRunId], references: [id, workspaceId, siteId, buildRunId], onDelete: NoAction, onUpdate: NoAction, map: "site_build_provider_wire_spend_scope_fkey")
   probes  SiteBuildProviderReadbackProbe[]
   receipt SiteBuildProviderWireReceipt?
 
@@ -3766,34 +3627,6 @@ model SiteBuildProviderReadbackProbeObservation {
   @@unique([probeId, workspaceId, siteId, buildRunId], map: "site_build_provider_probe_observation_scope_key")
   @@index([workspaceId, buildRunId, observedAt], map: "site_build_provider_probe_observation_workspace_run_idx")
   @@map("site_build_provider_readback_probe_observation")
-}
-
-/// Append-only later observations for a conservatively settled physical call.
-model SiteBuildSpendReconciliation {
-  id                String                             @id @default(uuid()) @db.Uuid
-  workspaceId       String                             @map("workspace_id") @db.Uuid
-  siteId            String                             @map("site_id") @db.Uuid
-  buildRunId        String                             @map("build_run_id") @db.Uuid
-  spendId           String                             @map("spend_id") @db.Uuid
-  attemptNo         Int                                @map("attempt_no")
-  status            SiteBuildSpendReconciliationStatus
-  resolverId        String                             @map("resolver_id") @db.VarChar(191)
-  requestId         String?                            @map("request_id") @db.VarChar(191)
-  receiptDigest     String?                            @map("receipt_digest") @db.VarChar(64)
-  costBasis         String?                            @map("cost_basis") @db.VarChar(32)
-  exactCostMicrousd BigInt?                            @map("exact_cost_microusd")
-  inputTokens       Int?                               @map("input_tokens")
-  outputTokens      Int?                               @map("output_tokens")
-  observedAt        DateTime                           @map("observed_at") @db.Timestamptz(3)
-  meta              Json?
-  createdAt         DateTime                           @default(now()) @map("created_at") @db.Timestamptz(3)
-
-  spend SiteBuildSpend @relation(fields: [spendId, workspaceId, siteId, buildRunId], references: [id, workspaceId, siteId, buildRunId], onDelete: NoAction, onUpdate: NoAction, map: "site_build_spend_reconciliation_spend_scope_fkey")
-
-  @@unique([spendId, attemptNo], map: "site_build_spend_reconciliation_attempt_key")
-  @@unique([spendId, receiptDigest], map: "site_build_spend_reconciliation_receipt_key")
-  @@index([workspaceId, buildRunId, status, createdAt], map: "site_build_spend_reconciliation_workspace_run_status_idx")
-  @@map("site_build_spend_reconciliation")
 }
 
 /// 素材：presign→PUT 直传→commit 三步（07 §3）。active object_key 由部分唯一索引守护。

@@ -5,7 +5,7 @@ import type { PrismaService } from "../prisma/prisma.service";
 import type { RuntimeReleaseIdentity } from "./runtime-release-identity";
 
 export type RuntimeProcessRole =
-  "API" | "WORKER" | "PLATFORM_WORKER" | "OUTBOX_RELAY";
+  "API" | "WORKER" | "OUTBOX_RELAY";
 export type RuntimeProcessState = "STARTING" | "READY" | "DRAINING" | "STOPPED";
 
 export interface RuntimeProcessLeaseRecord {
@@ -16,7 +16,7 @@ export interface RuntimeProcessLeaseRecord {
   temporalClusterId: string | null;
   temporalClusterProofDigest: string | null;
   temporalNamespace: string | null;
-  workloadKind: "customer-worker" | "platform-worker" | null;
+  workloadKind: "customer-worker" | null;
   buildSha: string;
   imageDigest: string;
   artifactDigest: string;
@@ -73,31 +73,26 @@ export interface RuntimeProcessLeaseStoreOptions {
 const WRITER_URL_ENV: Readonly<Record<RuntimeProcessRole, string>> = {
   API: "RUNTIME_API_LEASE_DATABASE_URL",
   WORKER: "RUNTIME_WORKER_LEASE_DATABASE_URL",
-  PLATFORM_WORKER: "RUNTIME_PLATFORM_WORKER_LEASE_DATABASE_URL",
   OUTBOX_RELAY: "RUNTIME_OUTBOX_RELAY_LEASE_DATABASE_URL",
 };
 const REGISTER_FUNCTION: Readonly<Record<RuntimeProcessRole, string>> = {
   API: "register_api_runtime_process_lease",
   WORKER: "register_worker_runtime_process_lease_v2",
-  PLATFORM_WORKER: "register_platform_worker_runtime_process_lease_v2",
   OUTBOX_RELAY: "register_outbox_relay_runtime_process_lease",
 };
 const HEARTBEAT_FUNCTION: Readonly<Record<RuntimeProcessRole, string>> = {
   API: "heartbeat_api_runtime_process_lease",
   WORKER: "heartbeat_worker_runtime_process_lease",
-  PLATFORM_WORKER: "heartbeat_platform_worker_runtime_process_lease",
   OUTBOX_RELAY: "heartbeat_outbox_relay_runtime_process_lease",
 };
 const TERMINALIZE_FUNCTION: Readonly<Record<RuntimeProcessRole, string>> = {
   API: "terminalize_api_runtime_process_lease",
   WORKER: "terminalize_worker_runtime_process_lease_v2",
-  PLATFORM_WORKER: "terminalize_platform_worker_runtime_process_lease_v2",
   OUTBOX_RELAY: "terminalize_outbox_relay_runtime_process_lease",
 };
 const DATABASE_ROLE: Readonly<Record<RuntimeProcessRole, string>> = {
   API: "runtime_api",
   WORKER: "runtime_worker",
-  PLATFORM_WORKER: "runtime_platform_worker",
   OUTBOX_RELAY: "runtime_outbox_relay",
 };
 
@@ -315,12 +310,11 @@ const FRESHNESS_MS = 30_000;
 const PROCESS_ROLES: readonly RuntimeProcessRole[] = [
   "API",
   "WORKER",
-  "PLATFORM_WORKER",
   "OUTBOX_RELAY",
 ];
 
 function isWorker(role: RuntimeProcessRole): boolean {
-  return role === "WORKER" || role === "PLATFORM_WORKER";
+  return role === "WORKER";
 }
 
 export interface RuntimeTemporalIdentity {
@@ -379,7 +373,6 @@ export class RuntimeProcessLeaseService {
       instanceId?: string;
       now?: () => Date;
       temporal?: RuntimeTemporalIdentity;
-      workerRole?: "WORKER" | "PLATFORM_WORKER";
     },
   ) {
     const processSeed = options.instanceId ?? randomUUID();
@@ -416,10 +409,8 @@ export class RuntimeProcessLeaseService {
     const identity = this.options.temporal ?? runtimeTemporalIdentity();
     return {
       ...identity,
-      temporalNamespace:
-        role === "PLATFORM_WORKER" ? "platform-automation" : "default",
-      workloadKind:
-        role === "PLATFORM_WORKER" ? "platform-worker" : "customer-worker",
+      temporalNamespace: "default",
+      workloadKind: "customer-worker",
     };
   }
 
@@ -490,7 +481,7 @@ export class RuntimeProcessLeaseService {
     options: { requireReady?: boolean } = {},
   ): Promise<ProcessLeaseInspection> {
     return this.inspect(
-      this.options.workerRole ?? "WORKER",
+      "WORKER",
       taskQueue,
       options.requireReady ?? true,
     );

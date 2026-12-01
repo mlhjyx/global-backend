@@ -203,7 +203,6 @@ export function validateRuntimeCandidate(
       ["RUNTIME_API_LEASE_DATABASE_URL", "runtime_api"],
       ["RUNTIME_WORKER_LEASE_DATABASE_URL", "runtime_worker"],
       ["RUNTIME_OUTBOX_RELAY_LEASE_DATABASE_URL", "runtime_outbox_relay"],
-      ["RUNTIME_PLATFORM_WORKER_LEASE_DATABASE_URL", "runtime_platform_worker"],
     ];
     const present = writers.filter(([key]) => !!env[key!]);
     if (

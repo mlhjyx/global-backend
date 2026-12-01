@@ -36,7 +36,7 @@ const defaultLoopLag = (): Promise<number> =>
   });
 
 export async function startWorkerDependencyHeartbeat(input: {
-  role?: "WORKER" | "PLATFORM_WORKER";
+  role?: "WORKER";
   check: () => Promise<RuntimeComponentStatus>;
   leases: Pick<RuntimeProcessLeaseService, "heartbeat">;
   worker: { shutdown(): void };

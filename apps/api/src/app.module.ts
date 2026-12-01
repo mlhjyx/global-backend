@@ -45,7 +45,6 @@ import { RuntimeModule } from './runtime/runtime.module';
 import { RuntimeClockModule } from './runtime/runtime-clock.module';
 import { RuntimeWorkAdmissionGuard } from './runtime/runtime-work-admission.guard';
 import { ExecutionBudgetModule } from './execution-budget/execution-budget.module';
-import { PlatformAuthorityModule } from './platform-authority/platform-authority.module';
 import { CampaignPlanModule } from './campaign-plan/campaign-plan.module';
 import { WorkspaceModule } from './workspace/workspace.module';
 import { DataExportsModule } from './data-exports/data-exports.module';
@@ -67,7 +66,6 @@ import { OpsModule } from './ops/ops.module';
     AuthModule,
     ModelGatewayModule,
     ExecutionBudgetModule,
-    PlatformAuthorityModule,
     CampaignPlanModule,
     ModelRuntimeModule,
     TemporalModule,

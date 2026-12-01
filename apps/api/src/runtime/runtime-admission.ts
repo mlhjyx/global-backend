@@ -18,7 +18,7 @@ import {
 
 type AdmissionStatus = "ok" | "optional" | "failed";
 export type RuntimeAdmissionRole =
-  "API" | "WORKER" | "PLATFORM_WORKER" | "OUTBOX_RELAY";
+  "API" | "WORKER" | "OUTBOX_RELAY";
 
 interface AdmissionCheck {
   status: AdmissionStatus;
@@ -147,14 +147,6 @@ function inspectDatabase(
     );
     if (workerOpsCheck.status !== "ok") return workerOpsCheck;
   }
-  if (role === "PLATFORM_WORKER") {
-    const platformWriterCheck = inspectScopedDatabase(
-      "EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE_URL",
-      env.EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE_URL,
-      env.APP_DATABASE_URL,
-    );
-    if (platformWriterCheck.status !== "ok") return platformWriterCheck;
-  }
   return { status: "ok" };
 }
 
@@ -228,10 +220,8 @@ function loopback(hostname: string): boolean {
 function inspectGateway(
   settings: RuntimeSettings,
   env: NodeJS.ProcessEnv,
-  role: RuntimeAdmissionRole,
 ): AdmissionCheck {
   if (!managed(settings.mode)) return { status: "optional" };
-  if (role === "PLATFORM_WORKER") return { status: "optional" };
   const dispatchCredential = canonicalGatewayCredential(env.MODEL_GATEWAY_KEY);
   if (!present(env.MODEL_GATEWAY_URL) || !dispatchCredential) {
     return { status: "failed", code: "GATEWAY_CONFIG_INCOMPLETE" };
@@ -303,7 +293,7 @@ export function inspectRuntimeAdmission(
     environment: inspectEnvironment(settings, env),
     database: inspectDatabase(settings, env, role),
     auth: inspectAuth(settings, env),
-    gateway: inspectGateway(settings, env, role),
+    gateway: inspectGateway(settings, env),
     pii: inspectPii(settings, env, role),
   });
   return Object.freeze({

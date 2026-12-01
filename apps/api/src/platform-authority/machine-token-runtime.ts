@@ -35,8 +35,6 @@ export async function readMachineSecretFile(path: string): Promise<Buffer> {
   }
 }
 
-const PLATFORM_CLIENT_PROFILE = "temporal-platform-client" as const;
-
 export async function machineTokenConfiguration(
   profile: RemoteMachineProfile,
   runtimeIdentity: string,
@@ -47,20 +45,8 @@ export async function machineTokenConfiguration(
     if (!value || value !== value.trim()) invalid();
     return value;
   };
-  const prefix =
-    profile === "capability-request"
-      ? "CAPABILITY_MACHINE"
-      : "TEMPORAL_MACHINE";
-  // The platform-client identity carries its own certificate (CN must equal the
-  // platform authorizer's schedule-writer subject) and subject; it deliberately
-  // never falls back to the API process's customer-client bootstrap material.
-  const platformClient = profile === PLATFORM_CLIENT_PROFILE;
   const secretFile = (kind: "CA" | "CERT" | "KEY"): string =>
-    required(
-      platformClient
-        ? `TEMPORAL_PLATFORM_CLIENT_${kind}_FILE`
-        : `MACHINE_BOOTSTRAP_${kind}_FILE`,
-    );
+    required(`MACHINE_BOOTSTRAP_${kind}_FILE`);
   const [ca, certificate, privateKey] = await Promise.all([
     readMachineSecretFile(secretFile("CA")),
     readMachineSecretFile(secretFile("CERT")),
@@ -70,14 +56,10 @@ export async function machineTokenConfiguration(
     profile,
     runtimeIdentity,
     endpoint: required("MACHINE_BOOTSTRAP_ENDPOINT"),
-    jwksUri: required(`${prefix}_JWKS_URI`),
-    issuer: required(`${prefix}_ISSUER`),
-    audience: required(`${prefix}_AUDIENCE`),
-    subject: required(
-      platformClient
-        ? "TEMPORAL_PLATFORM_CLIENT_SUBJECT"
-        : `${prefix}_SUBJECT`,
-    ),
+    jwksUri: required("TEMPORAL_MACHINE_JWKS_URI"),
+    issuer: required("TEMPORAL_MACHINE_ISSUER"),
+    audience: required("TEMPORAL_MACHINE_AUDIENCE"),
+    subject: required("TEMPORAL_MACHINE_SUBJECT"),
     configurationRevision: required("MACHINE_BOOTSTRAP_CONFIGURATION_REVISION"),
     ca,
     certificate,

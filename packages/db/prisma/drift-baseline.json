@@ -266,12 +266,6 @@
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
     },
     {
-      "statement": "ALTER TABLE \"site_build_budget_grant\" ALTER COLUMN \"id\" DROP DEFAULT;",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
       "statement": "ALTER TABLE \"site_build_provider_readback_probe\" ALTER COLUMN \"id\" DROP DEFAULT;",
       "owner": "P5c-BE-30",
       "expiresAt": "2027-01-31",
@@ -291,12 +285,6 @@
     },
     {
       "statement": "ALTER TABLE \"site_build_provider_wire_receipt\" ALTER COLUMN \"id\" DROP DEFAULT;",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"site_build_spend_reconciliation\" ALTER COLUMN \"id\" DROP DEFAULT;",
       "owner": "P5c-BE-30",
       "expiresAt": "2027-01-31",
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"

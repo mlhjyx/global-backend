@@ -102,8 +102,9 @@ function readManifest(commit) {
   );
 }
 
-function assertOnSaasMain(commit) {
+function assertSaasAncestor(commit, descendant) {
   assert.match(commit, shaPattern, "A full SaaS commit SHA is required");
+  assert.ok(descendant === "main" || shaPattern.test(descendant));
   // GitHub only returns changed files and patches on the first comparison page.
   const comparison = JSON.parse(
     readPublicGitHubFile(
@@ -111,14 +112,14 @@ function assertOnSaasMain(commit) {
         repository +
         "/compare/" +
         commit +
-        "...main?per_page=1&page=2",
+        "..." + descendant + "?per_page=1&page=2",
     ),
   );
   assert.ok(
     ["ahead", "identical"].includes(comparison.status) &&
       comparison.base_commit?.sha === commit &&
       comparison.merge_base_commit?.sha === commit,
-    "SaaS pin commit is not reachable from gain-saas main: " + commit,
+    "SaaS pin " + commit + " is not an ancestor of " + descendant,
   );
 }
 
@@ -158,7 +159,7 @@ function git(args) {
   });
 }
 
-function readConsumer(base, merge, candidate) {
+function readConsumer(base, merge) {
   const hasBasePin =
     git(["ls-tree", "-z", "--name-only", base, "--", pinPath]).length > 0;
   const candidateBytes = git(["show", merge + ":" + pinPath]);
@@ -166,24 +167,22 @@ function readConsumer(base, merge, candidate) {
     ? git(["show", base + ":" + pinPath])
     : candidateBytes;
   const pin = readPin(baseBytes);
-  if (!hasBasePin) assertOnSaasMain(pin.commit);
+  if (!hasBasePin) assertSaasAncestor(pin.commit, "main");
   const manifest = verifyManifest(readManifest(pin.commit), pin.sha256);
   if (baseBytes.equals(candidateBytes)) return manifest;
 
   const updated = readPin(candidateBytes);
-  assertOnSaasMain(updated.commit);
-  const updatedManifest = verifyManifest(
+  assertSaasAncestor(updated.commit, "main");
+  if (pin.commit !== updated.commit) {
+    assertSaasAncestor(pin.commit, updated.commit);
+  }
+  // The newer, merged consumer manifest is the compatibility boundary. It can
+  // release operations SaaS has retired, while every operation it still uses
+  // must exist in the candidate and is still covered by the producer diff.
+  return verifyManifest(
     readManifest(updated.commit),
     updated.sha256,
   );
-  for (const { method, path } of updatedManifest) {
-    assert.ok(
-      Object.hasOwn(candidate.paths[path] ?? {}, method.toLowerCase()),
-      "Updated SaaS pin references an operation missing from the candidate: " +
-        key(method, path),
-    );
-  }
-  return manifest;
 }
 
 function prepare(directory) {
@@ -222,7 +221,7 @@ function prepare(directory) {
   );
 
   const candidate = JSON.parse(after);
-  const manifest = readConsumer(base, merge, candidate);
+  const manifest = readConsumer(base, merge);
   const used = new Set();
   for (const { method, path } of manifest) {
     assert.ok(
