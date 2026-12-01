@@ -100,21 +100,14 @@ import {
   type ModelIdentitySubstitutes,
 } from "./model-identity-substitutes";
 import { assertPlatformEgressFenceAvailable } from "../platform-authority/platform-egress-fence";
-import type { LegacyExecutionBudgetMode } from "../execution-budget/legacy-execution-budget-mode";
 import {
-  assertTenantDailyCostAllowed,
   buildCachedStructuredOperationKey,
   executeWorkspaceBypassModelCall,
   traceUsageFields,
   isWorkspaceModelBudgetBypass,
   recordCachedStructuredTrace,
-  recordTenantDailyCostObserved,
   resolveModelTaskTimeoutMs,
 } from "./router-model-gateway-bypass";
-import {
-  TENANT_DAILY_COST_BREAKER,
-  type TenantDailyCostBreaker,
-} from "./tenant-daily-cost-breaker";
 
 /**
  * Only this gateway may admit a substitute identity (D14). A caller that
@@ -220,9 +213,7 @@ export class RouterModelGateway extends ModelGateway {
   budgetStore: BudgetStore;
 
   discoveryV3SettlementReadback?: DiscoveryV3GatewayReadbackRuntime;
-  legacyBudgetMode?: LegacyExecutionBudgetMode;
   maxBypassModelCallsPerAccount?: number;
-  dailyCostBreaker?: TenantDailyCostBreaker;
   private readonly bypassCallCounts = new Map<string, number>();
   /** Deployment-approved substitute identities (D14), read once at startup. */
   readonly #modelIdentitySubstitutes: ModelIdentitySubstitutes;
@@ -231,11 +222,9 @@ export class RouterModelGateway extends ModelGateway {
     private readonly router: ModelRouter,
     @Optional() private readonly trace?: AiTraceSink,
     @Optional() @Inject(TOOL_BUDGET_STORE) budgetStore?: BudgetStore,
-    @Optional() @Inject(TENANT_DAILY_COST_BREAKER) dailyCostBreaker?: TenantDailyCostBreaker,
   ) {
     super();
     this.budgetStore = budgetStore ?? this.unavailableBudgetStore;
-    this.dailyCostBreaker = dailyCostBreaker;
     this.#modelIdentitySubstitutes = parseModelIdentitySubstitutes(
       process.env[MODEL_IDENTITY_SUBSTITUTES_ENV],
     );
@@ -259,7 +248,7 @@ export class RouterModelGateway extends ModelGateway {
       data: cached.data, provider: "llm-cache", model: cached.model,
       usage: { inputTokens: 0, outputTokens: 0 }, callCount: 0,
     };
-    if (isWorkspaceModelBudgetBypass(context, this.legacyBudgetMode)) {
+    if (isWorkspaceModelBudgetBypass(context)) {
       recordCachedStructuredTrace(this.trace, input, context, cached.model);
       return cachedResult;
     }
@@ -655,20 +644,17 @@ export class RouterModelGateway extends ModelGateway {
       input.model,
     );
     const discovery = currentDiscoveryV3OperationScope(ctx);
-    if (!discovery) await assertTenantDailyCostAllowed(this.dailyCostBreaker, ctx, input.task);
     const registeredTask = (await import("../ai-tasks/task-registry")).getTask(input.task);
     if (discovery) {
       return executeDiscoveryV3ModelCall({
-        scope: discovery, context: ctx, task: input.task, signal: input.signal,
-        provider: chain[0]!, registeredTask, call, dailyCostBreaker: this.dailyCostBreaker,
+        scope: discovery, context: ctx, signal: input.signal,
+        provider: chain[0]!, registeredTask, call,
         settlementReadback: this.discoveryV3SettlementReadback,
         authorizeExternalAction: () => this.assertExternalActionAuthorized(ctx),
       });
     }
-    const bypassBudget = isWorkspaceModelBudgetBypass(ctx, this.legacyBudgetMode);
+    const bypassBudget = isWorkspaceModelBudgetBypass(ctx);
     const taskSignal = withTaskTimeoutSignal(input.signal, resolveModelTaskTimeoutMs(registeredTask?.timeoutMs, bypassBudget));
-    const baseCents = input.maxCostCents ?? registeredTask?.maxCostCents ?? DEFAULT_LLM_EST_CENTS;
-    const reserveCents = op === "generateStructured" ? baseCents * MODEL_STRUCTURED_OUTPUT_WIRE_UPPER_BOUND : baseCents;
     const substitutes = registeredTask?.acceptsModelSubstitute === true ? filterJudgeSubstitutes(input.task, deploymentSubstitutes) : [];
     const callCtx: AiContext = substitutes.length > 0 ? { ...ctx, modelIdentitySubstitutes: substitutes } : ctx;
     const accountKey = ctx.runId ?? ctx.workspaceId;
@@ -676,12 +662,13 @@ export class RouterModelGateway extends ModelGateway {
       return executeWorkspaceBypassModelCall({
         op, input, ctx, callCtx, taskMaxOutputTokens: registeredTask?.maxOutputTokens,
         taskSignal, accountKey, provider: chain[0]!, substitutes, call, trace: this.trace,
-        dailyCostBreaker: this.dailyCostBreaker,
         counts: this.bypassCallCounts, maxCalls: this.maxBypassModelCallsPerAccount,
         assertExternalActionAuthorized: (c) => this.assertExternalActionAuthorized(c),
         wrapSubstituteObserver: observingSubstituteAnswers, buildSubstitution: modelSubstitution,
       });
     }
+    const baseCents = input.maxCostCents ?? registeredTask?.maxCostCents ?? DEFAULT_LLM_EST_CENTS;
+    const reserveCents = op === "generateStructured" ? baseCents * MODEL_STRUCTURED_OUTPUT_WIRE_UPPER_BOUND : baseCents;
     const operationKey = modelBudgetOperationKey(op, input, ctx);
     let reservation;
     try {
@@ -858,7 +845,6 @@ export class RouterModelGateway extends ModelGateway {
               ? "RESERVED_SETTLE_FAILED"
               : "SETTLED_NO_RESULT",
       });
-      recordTenantDailyCostObserved(this.dailyCostBreaker, ctx, { model: failedModel ?? input.model, usage: failedUsage }, !controlDenial && definiteFailure === undefined);
       throw err;
     }
 
@@ -1002,7 +988,6 @@ export class RouterModelGateway extends ModelGateway {
       correlationId: ctx.correlationId,
       runId: ctx.runId,
     });
-    recordTenantDailyCostObserved(this.dailyCostBreaker, ctx, result);
     if (returnedResult.durableReceipt) {
       ctx.onDurableReceipt?.(input.task, returnedResult.durableReceipt);
     }

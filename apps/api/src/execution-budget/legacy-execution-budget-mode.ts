@@ -36,11 +36,6 @@ import type { GenericOperationArtifactSnapshot } from '../tools/artifact-budget-
 import type { GenericOperationArtifactSubjectRef } from '../durable-results/artifact/generic-operation-artifact-subject.repository';
 import { assertMicrousd } from '../tools/microusd';
 
-export const LEGACY_EXECUTION_BUDGET_MODE_ENV =
-  'LEGACY_EXECUTION_BUDGET_MODE' as const;
-
-export type LegacyExecutionBudgetMode = 'enforce' | 'bypass';
-
 /**
  * Pure technical sentinel used in bypass mode only to satisfy structural
  * positive-cap checks in downstream callers (never a customer balance or price).
@@ -117,22 +112,9 @@ export class TechnicalTaskLimitExceededError extends Error {
   }
 }
 
-/**
- * Resolves `LEGACY_EXECUTION_BUDGET_MODE` (`enforce` | `bypass`).
- * Defaults to `enforce` and fails closed to `enforce` on any unrecognized value
- * so deployments without wallet cutover remain 100% compatible.
- */
-export function resolveLegacyExecutionBudgetMode(
-  env: NodeJS.ProcessEnv = process.env,
-): LegacyExecutionBudgetMode {
-  const raw = env[LEGACY_EXECUTION_BUDGET_MODE_ENV]?.trim().toLowerCase();
-  return raw === 'bypass' ? 'bypass' : 'enforce';
-}
-
-export function isLegacyExecutionBudgetBypass(
-  env: NodeJS.ProcessEnv = process.env,
-): boolean {
-  return resolveLegacyExecutionBudgetMode(env) === 'bypass';
+// Legacy discovery histories keep their existing bypass route until the ledger cutover.
+export function isLegacyExecutionBudgetBypass(): boolean {
+  return true;
 }
 
 export function bypassTechnicalCapMicrousdForPurpose(
@@ -706,18 +688,7 @@ export class ScopeRoutedBypassBudgetStore implements BudgetStore {
   }
 }
 
-/**
- * Selects the workspace `BudgetStore` according to `LEGACY_EXECUTION_BUDGET_MODE`:
- * - `enforce` (default): `PostgresBudgetStore` (full legacy ledger behavior)
- * - `bypass`: `ScopeRoutedBypassBudgetStore` (`platform` -> `PostgresBudgetStore`,
- *   tenant workspace UUIDs -> `StatelessTechnicalBudgetStore` with zero DB writes)
- */
-export function createWorkspaceBudgetStore(
-  prisma: PrismaService,
-  env: NodeJS.ProcessEnv = process.env,
-): BudgetStore {
-  const durableStore = new PostgresBudgetStore(prisma);
-  return isLegacyExecutionBudgetBypass(env)
-    ? new ScopeRoutedBypassBudgetStore(durableStore)
-    : durableStore;
+/** Keep the platform and market-candidate operation ledgers durable. */
+export function createWorkspaceBudgetStore(prisma: PrismaService): BudgetStore {
+  return new ScopeRoutedBypassBudgetStore(new PostgresBudgetStore(prisma));
 }

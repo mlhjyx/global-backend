@@ -12,12 +12,6 @@ import { validateRedisConnectionUrl } from "../tools/redis-rate-limit-store";
 import { probeJwksDocument } from "../auth/jwks-readiness";
 import { validateJwksTokenVerifierConfiguration } from "../auth/jwks-token-verifier";
 import { ExecutionBudgetAuthorityRepository } from "../execution-budget/execution-budget-authority.repository";
-import {
-  loadExecutionBudgetJwks,
-  validateExecutionBudgetGrantVerifierConfiguration,
-  type ExecutionBudgetJwksFetch,
-} from "../execution-budget/execution-budget-grant.verifier";
-import { isLegacyExecutionBudgetBypass } from "../execution-budget/legacy-execution-budget-mode";
 import { S3GenericOperationArtifactStore } from "../durable-results/artifact/generic-operation-artifact.store";
 import {
   genericArtifactStorageConfig,
@@ -175,25 +169,6 @@ export async function checkAuthJwksReadiness(
       : { status: "failed", code: "AUTH_JWKS_UNAVAILABLE" };
   } catch {
     return { status: "failed", code: "AUTH_JWKS_UNAVAILABLE" };
-  }
-}
-
-export async function checkExecutionBudgetJwksReadiness(
-  env: NodeJS.ProcessEnv,
-  fetcher: ExecutionBudgetJwksFetch = fetch,
-): Promise<RuntimeComponentStatus> {
-  if (isLegacyExecutionBudgetBypass(env)) {
-    return { status: "ok" };
-  }
-  try {
-    const config = validateExecutionBudgetGrantVerifierConfiguration(env);
-    await loadExecutionBudgetJwks(config, fetcher);
-    return { status: "ok" };
-  } catch {
-    return {
-      status: "failed",
-      code: "EXECUTION_BUDGET_VERIFICATION_UNAVAILABLE",
-    };
   }
 }
 
@@ -441,9 +416,8 @@ export class ManagedDependencyReadinessContributors
       this.registry.register("auth_jwks", () =>
         checkAuthJwksReadiness(process.env),
       ),
-      this.registry.register("execution_budget_jwks", () =>
-        checkExecutionBudgetJwksReadiness(process.env),
-      ),
+      // Compatibility with consumers of /health/ready. Tenant execution no longer verifies grants.
+      this.registry.register("execution_budget_jwks", async () => ({ status: "ok" })),
       this.registry.register("generic_artifact_storage", () =>
         checkGenericArtifactStorageReadiness(process.env),
       ),

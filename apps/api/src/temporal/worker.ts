@@ -17,7 +17,6 @@ import { ModelRouter } from "../model-gateway/model-router";
 import { RouterModelGateway } from "../model-gateway/router-model-gateway";
 import { buildGatewayProvider } from "../model-gateway/model-providers.config";
 import { AiTraceSink } from "../model-gateway/ai-trace.sink";
-import { createPrismaTenantDailyCostReader, TenantDailyCostBreaker } from "../model-gateway/tenant-daily-cost-breaker";
 import { attachAuxiliaryCustomerWorkers, resolveCustomerWorkerRuntimeSpec } from "./worker-tenant-runtime";
 import { createWorkspaceBudgetStore } from "../execution-budget/legacy-execution-budget-mode";
 import { createUnderstandingActivities } from "./understanding.activities";
@@ -49,7 +48,7 @@ import { createStreamingDiscoveryActivities } from "./discovery.streaming.activi
 import { createDiscoveryV3WorkerActivities } from "./discovery-v3.worker-activities";
 import { createNativeDiscoveryV3Executor } from "./discovery-v3-native-executor";
 import { configureDiscoveryV3GatewayWorker } from "./discovery-v3-gateway-reconciliation";
-import { prismaDiscoveryRunLeaseReader } from "./discovery-run-lease";
+import { discoveryRunLeaseReader } from "./discovery-run-lease";
 import { createRawSourceActivities } from "./raw-source.activities";
 import { createToolBudgetReconciliationActivities } from "./tool-budget-reconciliation.activities";
 import { createQualifyActivities } from "./qualify.activities";
@@ -375,7 +374,6 @@ async function main(): Promise<void> {
     new AiTraceSink(prisma),
     budgetStore,
   );
-  gateway.dailyCostBreaker = new TenantDailyCostBreaker({ reader: createPrismaTenantDailyCostReader(prisma) });
   // S0 技能运行时：DB 解析器（ops 启停生效；解析结果写不可变快照）。
   const skillResolver = createDbSkillResolver(
     new PrismaSkillRegistryStore(prisma),
@@ -502,7 +500,7 @@ async function main(): Promise<void> {
         broker,
         runtimeTelemetry: runtimeTelemetry.telemetry,
         budgetStore,
-        runLease: prismaDiscoveryRunLeaseReader(prisma),
+        runLease: discoveryRunLeaseReader(),
         sweepDiscoveryV3Gateway: discoveryV3Gateway.sweep,
         skills: skillResolver,
         agentRuntime: { agents: agentResolver, traces: agentTraces },

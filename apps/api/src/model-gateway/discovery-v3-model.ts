@@ -18,10 +18,9 @@ import { boundedModelTokenCount } from './model-usage-boundary';
 import { OpenAICompatibleProvider } from './providers/openai-compatible.provider';
 import { ProviderOutputError, ProviderOutputUnresolvedError, ProviderTransportError } from './providers/provider-output-error';
 import {
-  assertTenantDailyCostAllowed, recordTenantDailyCostObserved, resolveModelTaskTimeoutMs,
+  resolveModelTaskTimeoutMs,
 } from './router-model-gateway-bypass';
 import { withTaskTimeoutSignal } from './task-timeout';
-import type { TenantDailyCostBreaker } from './tenant-daily-cost-breaker';
 import type { AiContext, ModelOp, ModelResult, ModelUsage } from './types';
 
 type NativeScope = NonNullable<ReturnType<typeof currentDiscoveryV3OperationScope>>;
@@ -34,16 +33,14 @@ function knownUsage(usage: ModelUsage | undefined) {
 export async function executeDiscoveryV3ModelCall<T>(options: {
   scope: NativeScope;
   context: AiContext;
-  task: string;
   signal?: AbortSignal;
   provider: ModelProvider;
   registeredTask?: { timeoutMs?: number; maxOutputTokens?: number };
   settlementReadback?: DiscoveryV3GatewayReadbackRuntime;
-  dailyCostBreaker?: TenantDailyCostBreaker;
   authorizeExternalAction: () => Promise<void>;
   call: (provider: ModelProvider, context: AiContext, signal?: AbortSignal) => Promise<ModelResult<T>>;
 }): Promise<ModelResult<T>> {
-  const { context, registeredTask, dailyCostBreaker } = options;
+  const { context, registeredTask } = options;
   if (context.platformEgress) throw new Error('DISCOVERY_V3_MODEL_SCOPE_CONFLICT');
   const timeoutMs = resolveModelTaskTimeoutMs(registeredTask?.timeoutMs, true)!;
   const signal = withTaskTimeoutSignal(options.signal, timeoutMs);
@@ -51,11 +48,7 @@ export async function executeDiscoveryV3ModelCall<T>(options: {
     scope: options.scope, context, provider: options.provider, timeoutMs,
     maxOutputTokens: registeredTask?.maxOutputTokens,
     settlementReadback: options.settlementReadback,
-    authorize: async () => {
-      await assertTenantDailyCostAllowed(dailyCostBreaker, context, options.task);
-      await options.authorizeExternalAction();
-    },
-    observeSpend: (usage) => recordTenantDailyCostObserved(dailyCostBreaker, context, { usage }),
+    authorize: options.authorizeExternalAction,
   });
   return options.call(provider, context, signal);
 }
@@ -68,7 +61,6 @@ export function discoveryV3ModelProvider(input: {
   maxOutputTokens: number | undefined;
   settlementReadback?: DiscoveryV3GatewayReadbackRuntime;
   authorize: () => Promise<void>;
-  observeSpend: (usage: ModelUsage | undefined) => void;
 }): ModelProvider {
   const { scope, context, provider } = input;
   // Assigned once per logical gateway call. The router invokes the decorated
@@ -137,9 +129,6 @@ export function discoveryV3ModelProvider(input: {
       await persistDiscoveryV3WireReceipt(scope, operation, claim, {
         outcome, usage: counts, model: model ?? readbackWire?.binding.alias, result, cost,
       });
-      if (cost.basis === 'PROVIDER_REPORTED' && cost.currency === 'USD') {
-        input.observeSpend({ costUsd: cost.amountMicros / 1_000_000 });
-      }
     };
     let signal: AbortSignal;
     try {

@@ -20,7 +20,6 @@ import {
 } from '../verification/provider-pool';
 import type { EmailVerificationProvider } from '../verification/email-verification-provider';
 import type { ExecutionBroker } from '../../tools/tool-contract';
-import { CapBudget, CompositeBudget, DEFAULT_PER_CONTACT_CAP_MICROUSD, type EnrichmentBudget } from './enrichment-budget';
 import { enrichContactEmail, MAX_FINDER_ATTEMPTS, type EnrichContactResult } from './enrich-contact-email';
 import { loadCompanyEnrichmentMeta, loadKnownCompanyEmailSamples } from './step0-pattern-inference';
 import type { CircuitBreakerStore } from './circuit-breaker';
@@ -36,7 +35,6 @@ import { prioritizeBuyingCommitteeContacts } from '../buying-committee';
  *  - 软截止 10 分钟（HTTP 与 run activity 都传 deadline；到期不再开新联系人）；
  *  - A 档公司（本 ICP 或任一 ICP 的 lead.totalScore ≥0.80，0–1 归一化分制）才追加 Apollo/PDL 尾池。
  *
- * 预算：调用方传预算端口（HTTP = Grant cap；run = run/per-company cap）；每个联系人再叠加
  * 单联系人上限（$0.15）——两者取最紧。未传时默认单请求 $1.50（10 × $0.15）以杜绝无界花费。
  *
  * 合规：联系人/公司抑制由 enrichContactEmail 的前置门拦截；本模块只做路由与预算。
@@ -82,8 +80,6 @@ export interface EnrichCompanyContactsDeps {
   /** 工具型验证器（SMTP 兜底票）的出网闸门；缺省时兜底票不参与（第三方验证器不受影响）。 */
   verificationBroker?: ExecutionBroker;
   circuits?: CircuitBreakerStore;
-  /** 本请求/本轮预算端口；缺省 = CapBudget(maxContacts × $0.15)。 */
-  budget?: EnrichmentBudget;
   clock?: () => Date;
   actorId?: string;
 }
@@ -176,8 +172,6 @@ export async function enrichCompanyContacts(
       : deps.verifiers !== undefined
         ? null
         : await gateConfiguredCatchAllResolver(deps.ownerPrisma, process.env);
-  const budget =
-    deps.budget ?? new CapBudget(maxContacts * DEFAULT_PER_CONTACT_CAP_MICROUSD);
 
   const loaded = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
     const targets = await loadContactEnrichmentTargets(tx, input, maxContacts);
@@ -231,10 +225,6 @@ export async function enrichCompanyContacts(
       results.push({ contactId: contact.id, status: 'skipped_company_cap' });
       continue;
     }
-    const perContactBudget = new CompositeBudget([
-      budget,
-      new CapBudget(DEFAULT_PER_CONTACT_CAP_MICROUSD),
-    ]);
     const result = await enrichContactEmail(
       {
         prisma: deps.prisma,
@@ -243,7 +233,6 @@ export async function enrichCompanyContacts(
         catchAllResolver,
         gate: (finder) => checkProviderGates(deps.ownerPrisma, finder),
         ...(deps.circuits ? { circuits: deps.circuits } : {}),
-        budget: perContactBudget,
         clock: now,
         actorId: deps.actorId ?? 'enrich-company-contacts',
         maxFinderAttempts: Math.min(

@@ -585,7 +585,6 @@ export class DiscoveryService {
           result,
           durableReceipts,
         });
-        if ((await budgets.status({ workspaceId: binding.scopeKey, accountKey })).exhausted) break;
     }
 
     // 短事务②：落库

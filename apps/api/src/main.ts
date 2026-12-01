@@ -16,7 +16,6 @@ import {
   createPrismaLlmResultCache,
 } from './model-runtime/llm-result-cache';
 import { GlobalHttpExceptionFilter } from './common/http-exception.filter';
-import { PLATFORM_TECHNICAL_QUOTE_OPENAPI_SECURITY_SCHEME } from './platform-authority/platform-technical-quote-service-auth';
 import { PLATFORM_AUTHORITY_TARGET_READER_SECURITY_SCHEME } from './platform-authority/platform-target-lookup.openapi';
 import {
   resolveCorsOrigin,
@@ -176,16 +175,6 @@ function buildOpenApi(app: Parameters<typeof SwaggerModule.createDocument>[0]) {
     .addTag('Workspace', '工作空间同步与存储/实体用量全景')
     .addTag('System', '健康探针与身份')
     .addBearerAuth()
-    .addBearerAuth(
-      {
-        type: 'http',
-        scheme: 'bearer',
-        bearerFormat: 'JWT',
-        description:
-          'GrowthOS service token for the Platform Technical Quote reader only.',
-      },
-      PLATFORM_TECHNICAL_QUOTE_OPENAPI_SECURITY_SCHEME,
-    )
     .addBearerAuth(
       { type: 'http', scheme: 'bearer', bearerFormat: 'JWT',
         description: 'Fixed-purpose GrowthOS service identity for exact platform target lookup; not a user or budget token.' },

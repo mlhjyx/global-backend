@@ -13,7 +13,6 @@ import {
   type CompanyWebsiteOverview,
 } from '../discovery/website-profile/company-overview';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
-import { isTenantTechnicalCostCapError } from '../execution-budget/tenant-hard-cost-breaker';
 import type { CrawlSingleflight } from '../discovery/streaming/crawl-singleflight';
 import {
   emitObjectiveProfileToSharedFacts,
@@ -527,7 +526,7 @@ export async function processStreamingL1MicroBatchHelper(
 
   for (const entry of settledExtract) {
     if (entry.status === 'rejected') {
-      if (isExecutionControlError(entry.reason) || isTenantTechnicalCostCapError(entry.reason)) {
+      if (isExecutionControlError(entry.reason)) {
         throw entry.reason;
       }
       failedCount += 1;

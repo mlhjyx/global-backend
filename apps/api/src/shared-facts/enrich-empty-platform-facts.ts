@@ -14,14 +14,12 @@ export const DEFAULT_USD_TO_CNY_RATE = 7.2;
 export const EMPTY_SUMMARY_MIN_CHARS = 80;
 export const DEFAULT_ENRICH_LIMIT = 200;
 export const DEFAULT_ENRICH_CONCURRENCY = 6;
-export const DEFAULT_ENRICH_MAX_COST_CNY = 10;
 
 export interface EnrichEmptyFactsCliOptions {
   readonly mode: 'dry-run' | 'execute';
   readonly limit: number;
   readonly country: string | null;
   readonly concurrency: number;
-  readonly maxCostCny: number;
   readonly usdToCnyRate: number;
   readonly json: boolean;
   readonly help: boolean;
@@ -93,24 +91,20 @@ export interface EnrichEmptyFactsStats {
   readonly skippedWafOrEmptyCount: number;
   readonly skippedRobotsCount: number;
   readonly skippedPiiRejectedCount: number;
-  readonly skippedCostCapCount: number;
   readonly errorCount: number;
   readonly estimatedCostUsd: number;
   readonly estimatedCostCny: number;
-  readonly maxCostCny: number;
-  readonly costCapHit: boolean;
 }
 
 /**
  * Parses CLI flags for `scripts/enrich-empty-platform-facts.mts`.
- * Defaults safely to `--dry-run`, `--limit=200`, `--concurrency=6`, `--max-cost-cny=10`.
+ * Defaults safely to `--dry-run`, `--limit=200`, `--concurrency=6`.
  */
 export function parseEnrichEmptyFactsArgs(argv: readonly string[]): EnrichEmptyFactsCliOptions {
   let mode: 'dry-run' | 'execute' = 'dry-run';
   let limit = DEFAULT_ENRICH_LIMIT;
   let country: string | null = null;
   let concurrency = DEFAULT_ENRICH_CONCURRENCY;
-  let maxCostCny = DEFAULT_ENRICH_MAX_COST_CNY;
   let usdToCnyRate = DEFAULT_USD_TO_CNY_RATE;
   let json = false;
   let help = false;
@@ -129,16 +123,13 @@ export function parseEnrichEmptyFactsArgs(argv: readonly string[]): EnrichEmptyF
     } else if (arg.startsWith('--concurrency=')) {
       const parsed = Number.parseInt(arg.slice('--concurrency='.length), 10);
       if (Number.isInteger(parsed) && parsed > 0) concurrency = Math.min(16, parsed);
-    } else if (arg.startsWith('--max-cost-cny=')) {
-      const parsed = Number(arg.slice('--max-cost-cny='.length));
-      if (Number.isFinite(parsed) && parsed >= 0) maxCostCny = Math.min(1_000, parsed);
     } else if (arg.startsWith('--usd-to-cny=')) {
       const parsed = Number(arg.slice('--usd-to-cny='.length));
       if (Number.isFinite(parsed) && parsed > 0 && parsed <= 100) usdToCnyRate = parsed;
     }
   }
 
-  return { mode, limit, country, concurrency, maxCostCny, usdToCnyRate, json, help };
+  return { mode, limit, country, concurrency, usdToCnyRate, json, help };
 }
 
 /**
@@ -328,7 +319,6 @@ export function formatSafeEnrichErrorReason(err: unknown): string {
  * - `--dry-run` default (0 network fetches, 0 LLM/embedding calls, 0 DB writes);
  * - Pre-flight and in-loop fail-fast on fatal writer/privilege misconfiguration;
  * - Bounded sliding-window concurrency (`options.concurrency`);
- * - Hard CNY spend cap (`options.maxCostCny`);
  * - WAF / cookie-consent stub rejection;
  * - ADR-003 zero-PII sanitization + `assertEntityGraphFactClean` before upsert;
  * - Optional 1024d `text-embedding-3-large` embedding update.
@@ -372,12 +362,9 @@ export async function runEnrichEmptyPlatformFacts(params: {
       skippedWafOrEmptyCount: 0,
       skippedRobotsCount: 0,
       skippedPiiRejectedCount: 0,
-      skippedCostCapCount: 0,
       errorCount: 0,
       estimatedCostUsd: 0,
       estimatedCostCny: 0,
-      maxCostCny: options.maxCostCny,
-      costCapHit: false,
     };
   }
 
@@ -386,23 +373,14 @@ export async function runEnrichEmptyPlatformFacts(params: {
   let skippedWafOrEmptyCount = 0;
   let skippedRobotsCount = 0;
   let skippedPiiRejectedCount = 0;
-  let skippedCostCapCount = 0;
   let errorCount = 0;
   let estimatedCostUsd = 0;
-  let costCapHit = false;
   let fatalError: unknown = null;
   let nextIndex = 0;
-
-  const isOverCostCap = () =>
-    options.maxCostCny >= 0 && estimatedCostUsd * options.usdToCnyRate >= options.maxCostCny;
 
   const workerCount = Math.max(1, Math.min(options.concurrency, rows.length));
   const workers = Array.from({ length: workerCount }, async () => {
     while (!fatalError && nextIndex < rows.length) {
-      if (isOverCostCap()) {
-        costCapHit = true;
-        break;
-      }
       const idx = nextIndex;
       nextIndex += 1;
       const row = rows[idx]!;
@@ -417,12 +395,6 @@ export async function runEnrichEmptyPlatformFacts(params: {
         if (!hasUsableWebsiteContent(fetched)) {
           skippedWafOrEmptyCount += 1;
           continue;
-        }
-
-        if (isOverCostCap()) {
-          costCapHit = true;
-          skippedCostCapCount += 1;
-          break;
         }
 
         const extracted = await extractProfile(row, fetched);
@@ -521,10 +493,6 @@ export async function runEnrichEmptyPlatformFacts(params: {
     throw fatalError;
   }
 
-  if (costCapHit && nextIndex < rows.length) {
-    skippedCostCapCount += rows.length - nextIndex;
-  }
-
   return {
     mode: 'execute',
     country: options.country,
@@ -535,11 +503,8 @@ export async function runEnrichEmptyPlatformFacts(params: {
     skippedWafOrEmptyCount,
     skippedRobotsCount,
     skippedPiiRejectedCount,
-    skippedCostCapCount,
     errorCount,
     estimatedCostUsd: roundCost(estimatedCostUsd),
     estimatedCostCny: roundCost(estimatedCostUsd * options.usdToCnyRate),
-    maxCostCny: options.maxCostCny,
-    costCapHit,
   };
 }

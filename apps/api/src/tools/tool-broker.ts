@@ -5,12 +5,9 @@ import { assertCandidateToolExecutionAllowed } from "../runtime/development-cand
 import { assertPlatformEgressPaidContext, assertPlatformEgressReservation, createPlatformEgressOperation } from "../platform-authority/platform-egress-operation";
 import { createPlatformToolWireDispatcher } from "../platform-authority/platform-tool-wire-dispatcher";
 import { ExecutionControlError } from "../execution-budget/execution-control-error";
-import type { LegacyExecutionBudgetMode } from "../execution-budget/legacy-execution-budget-mode";
 import {
-  assertTenantHardToolCostAllowed,
   enforceBypassToolCallLimit,
   isWorkspaceToolBudgetBypass,
-  recordTenantHardToolCostObserved,
 } from "./tool-broker-bypass";
 import {
   ExecutionBroker,
@@ -143,7 +140,6 @@ export interface BrokerDeps {
   /** G3 subject-bound artifact execution. Absent → subject-bound calls stay held. */
   artifactExecution?: ArtifactExecutionPort;
   discoveryV3ArtifactExecution?: DiscoveryV3ArtifactExecutionPort;
-  legacyBudgetMode?: LegacyExecutionBudgetMode;
   maxBypassToolCallsPerAccount?: number;
 }
 
@@ -367,7 +363,7 @@ export class ToolBroker implements ExecutionBroker {
     }
 
     const runId = ctx.runId ?? ctx.workspaceId;
-    const bypassWorkspaceBudget = isWorkspaceToolBudgetBypass(ctx, this.deps.legacyBudgetMode);
+    const bypassWorkspaceBudget = isWorkspaceToolBudgetBypass(ctx);
     let reservation: BudgetReservation | undefined;
     let budgetOperationKey: string | undefined;
     if (bypassWorkspaceBudget) {
@@ -541,10 +537,6 @@ export class ToolBroker implements ExecutionBroker {
           throw new ToolPolicyDenied(toolId, "suppression_action_gate");
         }
       }
-      await assertTenantHardToolCostAllowed({
-        workspaceId: ctx.workspaceId, toolId: tool.id, estimatedMicrousd: estimatedToolMicrousd(tool.cost),
-        onDenied: async (reason) => { if (reservation) await this.budget.release(reservation); this.trace(ctx, tool, "DENIED", reason, 0, now() - started); },
-      });
       let result: ToolResult<O>;
       let platformWireStarted = false;
       let platformWireFailed = false;
@@ -587,7 +579,6 @@ export class ToolBroker implements ExecutionBroker {
         // A producer may catch a transport error and fabricate a fallback result.
         // It cannot turn an unresolved child send into successful settlement.
         if (platformWireFailed) throw new ExecutionControlError("PLATFORM_EGRESS_PHYSICAL_WIRE_FAILED");
-        recordTenantHardToolCostObserved({ workspaceId: ctx.workspaceId, toolId: tool.id, observedMicrousd: observedToolMicrousd(result) });
       } catch (err) {
         // A later page can be suppressed after an earlier request already ran.
         // That partial execution is unresolved, never a zero-call release.

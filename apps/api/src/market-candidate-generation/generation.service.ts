@@ -63,6 +63,7 @@ import type { GenerationContractFingerprints } from "./generation.repository";
 
 export const GENERATION_CONTRACT_VERSION =
   "market-candidate-generation-contract/v1";
+// Part of the stored model-policy fingerprint and database attempt binding.
 export const GENERATION_LOGICAL_CAP_MICROUSD = 800_000n;
 const SYSTEM =
   "Produce only bounded market-candidate hypotheses from the supplied structured seller material. Approved seller statements are not independently verified market facts. Preserve unknowns, conflicts, conditions and counter-evidence. Never invent named buyers, people, authoritative facts, approvals, ids, user feedback or rankings. Use only the supplied basis keys. A valid empty result is permitted; unsupported or malformed cards must not be silently dropped.";
@@ -76,7 +77,6 @@ function generationTaskInput(
   if (
     !task ||
     !task.inputSchema ||
-    task.maxCostCents !== 40 ||
     task.maxOutputTokens !== 16000 ||
     task.timeoutMs !== 180000 ||
     task.allowedTools?.length !== 0 ||
@@ -561,10 +561,6 @@ export class MarketCandidateGenerationService {
       identity: ctx,
       scope,
     });
-    if (authority.capMicrousd !== GENERATION_LOGICAL_CAP_MICROUSD)
-      throw new ExecutionBudgetGrantError(
-        "EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH",
-      );
     let admitted: Awaited<
       ReturnType<MarketCandidateGenerationService["admit"]>
     >;

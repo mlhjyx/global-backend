@@ -1,7 +1,6 @@
 import { getTask } from '../../ai-tasks/task-registry';
 import { scrubPiiKeepingTaxIds } from '../../common/pii-scrub';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
-import { isTenantTechnicalCostCapError } from '../../execution-budget/tenant-hard-cost-breaker';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
 import {
   withUntrustedWebContentGuard,
@@ -601,7 +600,7 @@ export async function extractObjectiveCompanyProfile(
       llmCalled: true,
     };
   } catch (error) {
-    if (isExecutionControlError(error) || isTenantTechnicalCostCapError(error)) {
+    if (isExecutionControlError(error)) {
       throw error;
     }
     return {

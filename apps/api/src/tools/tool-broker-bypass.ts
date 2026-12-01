@@ -2,70 +2,14 @@ import type { ToolContext } from "./tool-contract";
 import {
   assertStatelessTaskCallBudget,
   resolveBypassTechnicalBudgetCounter,
-  resolveLegacyExecutionBudgetMode,
   TechnicalTaskLimitExceededError,
-  type LegacyExecutionBudgetMode,
 } from "../execution-budget/legacy-execution-budget-mode";
-import {
-  getProcessTenantHardCostBreaker,
-  type TenantHardCostBreaker,
-} from "../execution-budget/tenant-hard-cost-breaker";
-
 const MAX_TRACKED_BYPASS_ACCOUNTS = 2_048;
-
-export async function assertTenantHardToolCostAllowed(params: {
-  readonly workspaceId: string;
-  readonly toolId: string;
-  readonly estimatedMicrousd: bigint;
-  readonly breaker?: TenantHardCostBreaker;
-  readonly onDenied?: (reason: string) => Promise<void> | void;
-}): Promise<void> {
-  if (params.estimatedMicrousd <= 0n) return;
-  if (!params.workspaceId || params.workspaceId === "platform") return;
-  const breaker = params.breaker ?? getProcessTenantHardCostBreaker();
-  try {
-    await breaker.assertAllowed({
-      workspaceId: params.workspaceId,
-      estimatedMicrousd: Number(params.estimatedMicrousd),
-      operation: `tool:${params.toolId}`,
-    });
-  } catch (err) {
-    if (params.onDenied) {
-      await params.onDenied(
-        `technical cost cap exceeded: ${err instanceof Error ? err.message.slice(0, 150) : String(err).slice(0, 150)}`,
-      );
-    }
-    throw err;
-  }
-}
-
-export function recordTenantHardToolCostObserved(params: {
-  readonly workspaceId: string;
-  readonly toolId: string;
-  readonly observedMicrousd: bigint;
-  readonly breaker?: TenantHardCostBreaker;
-}): void {
-  if (params.observedMicrousd <= 0n) return;
-  if (!params.workspaceId || params.workspaceId === "platform") return;
-  const breaker = params.breaker ?? getProcessTenantHardCostBreaker();
-  void breaker
-    .recordSpend({
-      workspaceId: params.workspaceId,
-      observedMicrousd: Number(params.observedMicrousd),
-      operation: `tool:${params.toolId}`,
-    })
-    .catch(() => undefined);
-}
 
 export function isWorkspaceToolBudgetBypass(
   ctx: ToolContext,
-  explicitMode?: LegacyExecutionBudgetMode,
 ): boolean {
-  return (
-    !ctx.platformEgress &&
-    ctx.workspaceId !== "platform" &&
-    (explicitMode ?? resolveLegacyExecutionBudgetMode()) === "bypass"
-  );
+  return !ctx.platformEgress && ctx.workspaceId !== "platform";
 }
 
 export function enforceBypassToolCallLimit(params: {

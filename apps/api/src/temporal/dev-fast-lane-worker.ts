@@ -20,7 +20,7 @@ import { createDbAgentResolver } from "../agents/agent-resolver";
 import { PrismaAgentRegistryStore } from "../agents/agent-registry.store";
 import { PrismaAgentDecisionTraceStore } from "../agents/agent-decision-trace.store";
 import { createDiscoveryActivities } from "./discovery.activities";
-import { prismaDiscoveryRunLeaseReader } from "./discovery-run-lease";
+import { discoveryRunLeaseReader } from "./discovery-run-lease";
 import { createQualifyActivities } from "./qualify.activities";
 import { SanctionsScreeningService } from "../sanctions/sanctions-screening.service";
 import { DiscoveryProviderRegistry } from "../discovery/provider.registry";
@@ -227,7 +227,7 @@ export async function runDevFastLaneWorker(
         broker,
         runtimeTelemetry: runtimeTelemetry.telemetry,
         budgetStore,
-        runLease: prismaDiscoveryRunLeaseReader(prisma),
+        runLease: discoveryRunLeaseReader(),
         skills: skillResolver,
         agentRuntime: { agents: agentResolver, traces: agentTraces },
       }),

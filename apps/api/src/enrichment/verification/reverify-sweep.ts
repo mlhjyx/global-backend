@@ -60,10 +60,6 @@ import {
   eventVerdictFromProviderResult,
   runVerificationWaterfall,
 } from './verification-waterfall';
-import {
-  getProcessTenantHardCostBreaker,
-  type TenantHardCostBreaker,
-} from '../../execution-budget/tenant-hard-cost-breaker';
 
 export interface ReverifyOptions {
   dryRun: boolean;
@@ -74,8 +70,6 @@ export interface ReverifyOptions {
   ignoreSchedule: boolean;
   /** 幂等周期桶（默认 UTC 日期 YYYY-MM-DD）。 */
   requestBucket: string;
-  /** 每轮供应商成本上限（微美元）；达到即停本轮剩余候选（保持 due，下一轮再取）。undefined=不限。 */
-  maxCostMicrousd?: number;
 }
 
 export interface ReverifySummary {
@@ -87,8 +81,6 @@ export interface ReverifySummary {
   errors: number;
   byState: Record<EmailVerificationState, number>;
   costMicrousd: number;
-  /** 本轮因成本上限提前停下时，被跳过的候选数（>0 表示还有 due 未处理）。 */
-  skippedBudget: number;
 }
 
 /** 选点：email 点 + 四态过滤 + 排期过滤（RLS 由 owner 连接绕过——跨租户批处理是预期）。 */
@@ -213,23 +205,6 @@ function verdictFromResolvedState(state: EmailVerificationState): VerificationEv
   return 'unknown';
 }
 
-async function recordReverifyHardSpend(
-  breaker: TenantHardCostBreaker,
-  workspaceId: string,
-  costMicrousd: number,
-): Promise<void> {
-  if (costMicrousd <= 0) return;
-  await breaker.recordSpend({
-    workspaceId,
-    observedMicrousd: costMicrousd,
-    operation: 'verify:reverify-sweep',
-  });
-}
-
-function resolveReverifyHardCostBreaker(custom?: TenantHardCostBreaker): TenantHardCostBreaker {
-  return custom ?? getProcessTenantHardCostBreaker();
-}
-
 /**
  * 再验证主循环（导出供后续 Schedule activity 复用）。
  * 对每个候选：幂等预查 → suppression → 合规门 → 供应商调用（限流）→ 投票裁决 →
@@ -242,7 +217,6 @@ export async function runReverifySweep(input: {
   /** 可选 catch-all 地址级解析器（Truelist）：仅当主验/二次确认判 accept_all/catch_all 且已过门时调用。 */
   catchAllResolver?: EmailVerificationProvider | null;
   /** 单租户硬技术成本熔断阀（默认进程级 Redis/shadow 熔断阀）。 */
-  hardCostBreaker?: TenantHardCostBreaker;
   options: ReverifyOptions;
   states?: EmailVerificationState[];
   now?: () => Date;
@@ -252,7 +226,6 @@ export async function runReverifySweep(input: {
   const { prisma, options } = input;
   const actorId = input.actorId ?? 'reverify-sweep';
   const now = input.now ?? (() => new Date());
-  const hardCostBreaker = resolveReverifyHardCostBreaker(input.hardCostBreaker);
   const states = input.states ?? ['UNKNOWN', 'CATCH_ALL_RISKY'];
   const summary: ReverifySummary = {
     selected: 0,
@@ -263,7 +236,6 @@ export async function runReverifySweep(input: {
     errors: 0,
     byState: { VALID: 0, INVALID: 0, CATCH_ALL_RISKY: 0, UNKNOWN: 0 },
     costMicrousd: 0,
-    skippedBudget: 0,
   };
   if (input.providers.length === 0) return summary;
   const candidates = await selectCandidates(prisma, options, states);
@@ -456,19 +428,9 @@ export async function runReverifySweep(input: {
       continue;
     }
 
-    // 成本护栏：达到本轮上限即停（候选保持 due，下一轮再取；限流/幂等保证不重复计费）。
-    if (options.maxCostMicrousd !== undefined && summary.costMicrousd >= options.maxCostMicrousd) {
-      summary.skippedBudget += 1;
-      break;
-    }
-
     // 验证瀑布：主验 → （主验 VALID 时）二次确认 → （未收敛时）仲裁。
     // 限流在 beforeCall 里做（只统计真实供应商调用）。
     const minInterval = Math.ceil(1000 / options.ratePerSecond);
-    const remainingBudget =
-      options.maxCostMicrousd === undefined
-        ? undefined
-        : Math.max(0, options.maxCostMicrousd - summary.costMicrousd);
     const pendingCatchAllResolver = selectPendingCatchAllResolver(resolverHash, doneKeys);
     const outcome = await runVerificationWaterfall({
       email,
@@ -478,22 +440,13 @@ export async function runReverifySweep(input: {
       workspaceId: point.workspaceId,
       priorVotes,
       maxCalls: 6,
-      maxCostMicrousd: remainingBudget,
-      beforeCall: async (provider) => {
-        await hardCostBreaker.assertAllowed({
-          workspaceId: point.workspaceId,
-          operation: `verify:${provider.key}`,
-        });
+      beforeCall: async () => {
         const wait = lastCallAt + minInterval - Date.now();
         if (wait > 0) await sleep(wait);
         lastCallAt = Date.now();
       },
     });
-    await recordReverifyHardSpend(hardCostBreaker, point.workspaceId, outcome.costMicrousd);
-    if (outcome.steps.length === 0) {
-      summary.skippedBudget += 1;
-      continue;
-    }
+    if (outcome.steps.length === 0) continue;
     summary.providerCalls += outcome.providerCalls;
     summary.costMicrousd += outcome.costMicrousd;
 

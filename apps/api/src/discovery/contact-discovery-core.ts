@@ -13,7 +13,6 @@ import { companyMayUseExternalProcessing } from './company-suppression-gate';
 import { BudgetOperationReplayError, type BudgetStore } from '../tools/budget-store';
 import { isSyntheticDiscoveryProvenance } from './evidence-license';
 import type { ExecutionBudgetBinding } from '../execution-budget/execution-budget-authority.service';
-import type { ContactDiscoveryBudgetGuard } from '../execution-budget/contact-discovery-budget';
 import { ExecutionControlError, isExecutionControlError } from '../execution-budget/execution-control-error';
 import { applyDomainAckConsumerTransactions } from '../durable-results/domain-ack-consumer-bindings';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
@@ -61,12 +60,6 @@ export interface ContactDiscoveryCoreInput {
   /** Already stamped with actor + timestamp by the caller (HTTP path or run activity). */
   lawfulBasis: LawfulBasis;
   binding: ContactDiscoveryCoreBinding;
-  /**
-   * D7: the contact stage's own sub-budget (derived `contact.discovery` account). When the stage
-   * has spent it, no further adapter starts for this company. The HTTP path omits it and stays
-   * bounded by its own grant account alone.
-   */
-  contactBudget?: ContactDiscoveryBudgetGuard;
   /**
    * Q25（2026-11-04）：个人数据访问/物化审计的归因——谁（用户 id 或 discovery-run:<runId>）
    * 在什么用途下访问了这家公司的联系人。
@@ -357,15 +350,8 @@ export async function discoverContactsCore(
       scopeKey: binding.scopeKey,
       accountKey,
     });
-    let budgetTruncated = false;
     let incompleteAttempt = false;
-    for (let i = 0; i < loaded.adapters.length; i += 1) {
-        const adapter = loaded.adapters[i]!;
-        if (input.contactBudget?.exhausted()) {
-          budgetTruncated = true;
-          incompleteAttempt = true;
-          break;
-        }
+    for (const adapter of loaded.adapters) {
         try {
           const authorized = await authorizeExternalAction();
           if (!authorized) {
@@ -433,12 +419,6 @@ export async function discoverContactsCore(
           ) throw err;
           else
             console.warn(`[discoverContacts] adapter ${adapter.key} failed for ${input.companyId}: ${String(err).slice(0, 150)}`);
-        }
-        const runStatus = await budgets.status({ workspaceId: binding.scopeKey, accountKey });
-        input.contactBudget?.observe(runStatus.remainingMicrousd);
-        if (runStatus.exhausted) {
-          if (i < loaded.adapters.length - 1) incompleteAttempt = true;
-          break;
         }
     }
 
@@ -512,7 +492,6 @@ export async function discoverContactsCore(
         });
       }
       if (
-        !budgetTruncated &&
         !incompleteAttempt &&
         perAdapter.length > 0 &&
         typeof (tx.canonicalCompany as { updateMany?: unknown }).updateMany === 'function'
@@ -530,10 +509,5 @@ export async function discoverContactsCore(
         ...(Object.keys(adapterDiagnostics).length ? { diagnostics: adapterDiagnostics } : {}),
       };
     });
-
-    // Only the run path carries a sub-budget; the HTTP response shape stays as it was.
-    return {
-      ...persisted,
-      ...(input.contactBudget ? { budgetTruncated } : {}),
-    };
+    return persisted;
   }
