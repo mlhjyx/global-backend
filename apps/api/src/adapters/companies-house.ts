@@ -58,6 +58,7 @@ export interface CompaniesHouseDeps {
   fetchImpl?: typeof fetch;
   apiKey?: string;
   beforeRequest?: () => Promise<void>;
+  signal?: AbortSignal;
 }
 
 /** 从 `/officers/{OFFICER_ID}/appointments` 抽 officer id（纯函数）。缺/畸形 → undefined。 */
@@ -150,6 +151,34 @@ export async function listOfficers(
   return items.map((it) => mapOfficer(it as Record<string, unknown>)).filter((o): o is ChOfficer => o !== null);
 }
 
+export interface ChCompanyProfile extends ChCompanyHit {
+  sicCodes: string[];
+  previousNames: string[];
+  incorporationDate?: string;
+  lastAccountsType?: string;
+  accountsNextDue?: string;
+  accountsOverdue: boolean;
+}
+
+export async function getCompanyProfile(number: string, deps?: CompaniesHouseDeps): Promise<ChCompanyProfile | null> {
+  if (!/^(?:[A-Z]{2}\d{6}|\d{8})$/u.test(number)) return null;
+  const raw = asObject(await chGet('/company/' + number, {}, deps, 6_000, 0));
+  const hit = mapCompanyHit({ ...raw, title: raw.company_name });
+  if (!hit || hit.companyNumber !== number) return null;
+  const accounts = asObject(raw.accounts);
+  const last = asObject(accounts.last_accounts);
+  const date = (v: unknown) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/u.test(v) ? v : undefined;
+  return { ...hit, sicCodes: Array.isArray(raw.sic_codes) ? raw.sic_codes.filter((v): v is string =>
+    typeof v === 'string' && /^\d{5}$/u.test(v)).slice(0, 5) : [],
+    previousNames: Array.isArray(raw.previous_company_names) ? raw.previous_company_names.flatMap((n) => {
+      const name = asObject(n).name;
+      return typeof name === 'string' && name.length <= 160 ? [name] : [];
+    }).slice(0, 10) : [],
+    incorporationDate: date(raw.date_of_creation), accountsNextDue: date(accounts.next_due),
+    lastAccountsType: typeof last.type === 'string' && /^[a-z][a-z-]{0,48}$/u.test(last.type) ? last.type : undefined,
+    accountsOverdue: accounts.overdue === true || asObject(accounts.next_accounts).overdue === true };
+}
+
 interface ChResponse {
   items?: unknown[];
   total_results?: number;
@@ -166,6 +195,7 @@ async function chGet(
   params: Record<string, string | number>,
   deps?: CompaniesHouseDeps,
   timeoutMs = 20_000,
+  retries = MAX_RETRIES,
 ): Promise<ChResponse> {
   const apiKey = deps?.apiKey ?? process.env.COMPANIES_HOUSE_API_KEY;
   if (!apiKey) throw new Error('COMPANIES_HOUSE_API_KEY not configured');
@@ -176,14 +206,15 @@ async function chGet(
   const auth = companiesHouseAuthHeader(apiKey);
 
   let lastErr: unknown;
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    deps?.signal?.throwIfAborted();
     await beforeRequest?.();
     try {
       const res = await fetchImpl(url, {
         headers: { Authorization: auth, Accept: 'application/json' },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: deps?.signal ? AbortSignal.any([deps.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
       });
-      if ((res.status === 429 || res.status >= 500) && attempt < MAX_RETRIES) {
+      if ((res.status === 429 || res.status >= 500) && attempt < retries) {
         const retryAfter = Number(res.headers.get('retry-after'));
         await sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoff(attempt));
         continue;
@@ -193,7 +224,7 @@ async function chGet(
       return (await res.json()) as ChResponse;
     } catch (err) {
       lastErr = err;
-      if (attempt === MAX_RETRIES) throw err;
+      if (attempt === retries) throw err;
       await sleep(backoff(attempt));
     }
   }

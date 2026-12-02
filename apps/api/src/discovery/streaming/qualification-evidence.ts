@@ -1,3 +1,5 @@
+import { readRegistrationMarks, storedWebsiteIdentity, ukRegistrationNumber, type WebsiteIdentity } from './website-registration';
+export type { WebsiteIdentity } from './website-registration';
 import { normalizeCountryValue } from '../company-normalization';
 import { normalizeCompanyName, normalizeDomain } from '../identity';
 import { normalizeMarketIsos } from '../judgment/gates';
@@ -17,33 +19,24 @@ export function inactiveRegistryStatus(value: unknown): boolean {
 }
 
 export function inactiveRegisteredCompany(attributes: unknown): boolean {
-  return inactiveRegistryStatus(registry(attributes).company_status);
-}
-
-function ukRegistrationNumber(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const number = value.trim().toUpperCase();
-  if (/^\d{6,8}$/u.test(number)) return number.padStart(8, '0');
-  return /^[A-Z]{2}\d{6}$/u.test(number) ? number : null;
+  const ch = registry(attributes);
+  return inactiveRegistryStatus(ch.company_status) || ch.last_accounts_type === 'dormant' || ch.long_overdue_accounts === true;
 }
 
 export function companyRegistration(attributes: unknown): string | null {
   return ukRegistrationNumber(registry(attributes).company_number);
 }
 
-export interface WebsiteIdentity {
-  registrationNumbers: string[];
-  registeredCountries: string[];
+export function hasRegistrationEvidence(attributes: unknown): boolean {
+  const attrs = record(attributes);
+  return Boolean(companyRegistration(attrs) || record(attrs.website_profile).register_key || record(attrs.opencorporates).company_number ||
+    storedWebsiteIdentity(record(attrs.streaming_extraction).websiteIdentity));
 }
 
 export function readWebsiteIdentity(text: string): WebsiteIdentity {
-  const registrationNumbers = new Set<string>();
+  const marks = readRegistrationMarks(text);
   const registeredCountries = new Set<string>();
-  for (const hit of text.matchAll(/\b(?:(?:company|co\.?)\s+(?:(?:registration|reg\.?)\s+)?(?:number|no\.?)|registered\s+(?:company\s+)?(?:number|no\.?))\s*[:#.]?\s*((?:[a-z]{2}\d{6}|\d{6,8}))\b/giu)) {
-    const number = ukRegistrationNumber(hit[1]);
-    if (number) registrationNumbers.add(number);
-  }
-  for (const hit of text.matchAll(/\b(?:registered|incorporated)\s+in\s+(?:the\s+)?([a-z ]{2,42})/giu)) {
+  for (const hit of text.matchAll(/\b(?:registered|incorporated)\s+(?:company\s+)?in\s+(?:the\s+)?([a-z ]{2,42})/giu)) {
     const words = hit[1]!.trim().split(/\s+/u);
     for (let length = Math.min(4, words.length); length > 0; length--) {
       const name = words.slice(0, length).join(' ');
@@ -51,13 +44,23 @@ export function readWebsiteIdentity(text: string): WebsiteIdentity {
       if (iso) { registeredCountries.add(iso); break; }
     }
   }
-  return { registrationNumbers: [...registrationNumbers], registeredCountries: [...registeredCountries] };
+  return { ...marks, registeredCountries: [...registeredCountries] };
 }
 
 export function websiteIdentityConflicts(company: { country: string | null; attributes: unknown }, facts: WebsiteIdentity): boolean {
   const expected = companyRegistration(company.attributes);
   const country = normalizeCountryValue(company.country);
-  return Boolean((expected && facts.registrationNumbers.length && !facts.registrationNumbers.includes(expected)) ||
+  const attrs = record(company.attributes);
+  const previous = storedWebsiteIdentity(record(attrs.streaming_extraction).websiteIdentity);
+  const oc = record(attrs.opencorporates);
+  const ocNumber = typeof oc.company_number === 'string' ? oc.company_number.replace(/\s/gu, '').toUpperCase() : '';
+  const french = oc.jurisdiction_code === 'fr' && /^\d{9}(?:\d{5})?$/u.test(ocNumber) ? [ocNumber.slice(0, 9)] : previous?.sirens;
+  const german = oc.jurisdiction_code === 'de' && /^HR[AB]\d{1,6}[A-Z]{0,2}$/u.test(ocNumber) ? [ocNumber] : previous?.germanRegisters;
+  const profileKey = record(attrs.website_profile).register_key;
+  const keys = typeof profileKey === 'string' ? [profileKey] : previous?.germanRegisterKeys;
+  const disagrees = (a?: string[], b?: string[]) => Boolean(a?.length && b?.length && !a.some((v) => b.includes(v)));
+  return Boolean(disagrees(keys, facts.germanRegisterKeys) || disagrees(german, facts.germanRegisters) ||
+    disagrees(french, facts.sirens) || (expected && facts.registrationNumbers.length && !facts.registrationNumbers.includes(expected)) ||
     (country && facts.registeredCountries.length && !facts.registeredCountries.includes(country)));
 }
 

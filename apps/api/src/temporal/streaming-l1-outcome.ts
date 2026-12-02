@@ -1,3 +1,4 @@
+import { isReboundCode } from '../discovery/streaming/registry-binding';
 import type { Prisma } from '@prisma/client';
 
 export async function reconcileStreamingL1Jobs(
@@ -32,7 +33,8 @@ export async function reconcileStreamingL1Jobs(
     else if (row.verdictDeep === 'weak') weak += count;
     else if (row.verdictDeep === 'mismatch') mismatch += count;
     else if (row.lastErrorCode === 'L1_TIMEOUT') timedOut += count;
-    else if (row.lastErrorCode === 'L1_DUPLICATE_BUYER' || row.lastErrorCode === 'EXTERNAL_PROCESSING_DENIED') excluded += count;
+    else if (isReboundCode(row.lastErrorCode) || row.lastErrorCode === 'L1_DUPLICATE_BUYER' || row.lastErrorCode === 'EXTERNAL_PROCESSING_DENIED' ||
+      row.lastErrorCode === 'L1_IDENTITY_CONFLICT') excluded += count;
     else otherUnjudged += count;
   }
   const evaluated = match + weak + mismatch;

@@ -709,7 +709,10 @@ const chOfficerSchema = objectSchema({
   resignedOn: stringSchema(80), officerId: stringSchema(160),
 }, ['name', 'officerRole']);
 const companiesHouseData = (value: unknown) => mapClosedRecord(
-  value, ['companies', 'officers'], [], {
+  value, ['companies', 'officers', 'profile'], [], {
+    profile: (item) => mapClosedRecord(item, [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'incorporationDate',
+      'lastAccountsType', 'accountsNextDue', 'accountsOverdue'], [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'accountsOverdue'],
+      { sicCodes: mapStringArray, previousNames: mapStringArray }),
     companies: (items) => mapArray(items, (item) => (
       mapClosedRecord(item, CH_COMPANY_KEYS, ['companyNumber', 'title', 'companyStatus'])
     )),
@@ -721,6 +724,10 @@ const companiesHouseData = (value: unknown) => mapClosedRecord(
 const companiesHouseDefinition = definition(
   'companies-house-search/v1',
   objectSchema({
+    profile: objectSchema({ companyNumber: stringSchema(8), title: stringSchema(500), companyStatus: stringSchema(80),
+      sicCodes: arraySchema(5, stringSchema(5)), previousNames: arraySchema(10, stringSchema(160)),
+      incorporationDate: stringSchema(10), lastAccountsType: stringSchema(49), accountsNextDue: stringSchema(10),
+      accountsOverdue: { type: 'boolean' } }, [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'accountsOverdue']),
     companies: arraySchema(5, chCompanySchema), officers: arraySchema(50, chOfficerSchema),
   }, []),
   companiesHouseData,
@@ -941,7 +948,11 @@ const projectGooglePlaces = (value: unknown) => mapClosedRecord(value, ['places'
   places: (items) => mapArray(items, (item) => mapClosedRecord(item, GOOGLE_PLACE_KEYS, ['placeId'])),
 });
 const googlePlacesSearchDefinition = definition('google-places-search/v1', googlePlacesPlacesSchema, projectGooglePlaces);
-const googlePlacesDiscoverDefinition = definition('google-places-discover/v1', googlePlacesPlacesSchema, projectGooglePlaces);
+const googlePlacesDiscoverDefinition = definition('google-places-discover/v1',
+  objectSchema({ places: arraySchema(20, googlePlaceSchema), retailFiltered: { type: 'integer', minimum: 0, maximum: 20 } }, ['places']),
+  value => mapClosedRecord(value, ['places', 'retailFiltered'], ['places'], {
+    places: items => mapArray(items, item => mapClosedRecord(item, GOOGLE_PLACE_KEYS, ['placeId'])),
+  }));
 export const CATALOG_RESULT_PROJECTION_DEFINITIONS = Object.freeze([
   searxDefinition, socialSearchDefinition, socialFetchDefinition, wikidataSparqlDefinition,
   osmDefinition, wikidataEntityDefinition, gleifDefinition, companiesHouseDefinition,

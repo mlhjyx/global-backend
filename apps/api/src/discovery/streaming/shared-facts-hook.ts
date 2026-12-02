@@ -83,7 +83,12 @@ export interface L0DomainAdvisory {
   readonly cooldown: DomainCooldownStatus;
 }
 
+export const EMPTY_L1_PREFETCH: L1PreFetchOutcome = Object.freeze({
+  hit: false, fact: null, syntheticExtraction: null, cooldown: EMPTY_COOLDOWN,
+});
+
 export interface L1PreFetchOutcome {
+  readonly fallbackSummary?: string;
   readonly hit: boolean;
   readonly fact: GreenCompanyFact | null;
   readonly syntheticExtraction: StreamingCompanyExtraction | null;
@@ -418,11 +423,11 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
     category?: string | null;
   }): Promise<L1PreFetchOutcome> {
     if (!this.isEnabled()) {
-      return { hit: false, fact: null, syntheticExtraction: null, cooldown: EMPTY_COOLDOWN };
+      return EMPTY_L1_PREFETCH;
     }
     const domain = normalizeCompanyDomain(input.domain);
     if (!domain) {
-      return { hit: false, fact: null, syntheticExtraction: null, cooldown: EMPTY_COOLDOWN };
+      return EMPTY_L1_PREFETCH;
     }
     const nowMs = input.nowMs ?? Date.now();
     const [loaded, cooldown] = await Promise.all([
@@ -452,6 +457,7 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
         cooldown,
         freshnessTier,
         skipCrawl: false,
+        ...(isNotExpired && isWebsiteFact && green.websiteSummary ? { fallbackSummary: green.websiteSummary.slice(0, 1000) } : {}),
         factVersionHash: entity?.factVersionHash ?? null,
         entityFact: entity,
       };
