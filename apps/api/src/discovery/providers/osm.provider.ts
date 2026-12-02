@@ -1,3 +1,4 @@
+import { productSearchAnchors } from '../product-intent';
 import {
   CompanyDiscoveryAdapter,
   CompanyDiscoveryQuery,
@@ -151,7 +152,8 @@ function mapTags(query: CompanyDiscoveryQuery): { k: string; v?: string }[] {
   // 优先用活动层归一好的 OSM 标签（DB taxonomy）；回退到内置 vocab。
   const resolved = f._osmTags as { k: string; v?: string }[] | undefined;
   if (resolved?.length) return resolved;
-  const terms = [f.industry, f.sub_industry].flat().filter(Boolean).map(String);
+  const anchors = productSearchAnchors(query);
+  const terms = anchors.length ? anchors : [f.industry, f.sub_industry].flat().filter(Boolean).map(String);
   for (const t of terms) {
     const tags = lookupIndustryOsmTags(t);
     if (tags) return tags;

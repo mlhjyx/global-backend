@@ -1,3 +1,4 @@
+import { productTopics, readProductIntent } from '../product-intent';
 import { CUSTOMER_COMMAND_VERSION } from '../../temporal/customer-command';
 /**
  * registry_frame 发现适配器（ch03 T3-09；A 方案 local_query 血缘变体已落地）。
@@ -76,11 +77,14 @@ export class RegistryFrameDiscoveryProvider implements CompanyDiscoveryAdapter {
         : {};
     // 行业 → NACE：显式 nace_prefix 优先；否则用 ISIC 交叉表的确定性命中
     // （industry 自由词 / taxonomy 注入的 _industryCodes，见 registry/industry-map.ts）。
+    const intent = readProductIntent(raw);
+    const productScoped = intent.confirmed_products.length > 0;
     const nacePrefixes = resolveNacePrefixes({
       nacePrefix: raw.nace_prefix,
-      industry: raw.industry,
+      industry: productScoped ? productTopics(intent) : raw.industry,
       industryCodes: raw._industryCodes,
     });
+    if (productScoped && !nacePrefixes.length) return this.emptyResult(ctx);
     // 计划里的 country 可能是展示词（Germany / 德国 / DE）；registry 契约只接受
     // ISO 3166-1 alpha-2。先在边界归一，无法归一即 PARAM_INVALID，不把参数错误
     // 伪装成「源里没有数据」。只取 registry 契约认识的键，其余忽略。

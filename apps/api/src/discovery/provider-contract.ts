@@ -194,6 +194,8 @@ export interface DiscoveryResult {
   lineage?: DiscoveryCompanyResultLineageV1;
   /** Model extractions behind the result, and the ones skipped after a failed call. */
   modelExtractions?: DiscoveryModelExtractions;
+  /** Directory candidates sent for L1 verification with incomplete listing evidence. */
+  directoryPilotCount?: number;
   /** Optional structured outcome (additive; ignored by callers that don't read it). */
   outcome?: DiscoveryOutcome;
   /** Rate-limit deferral accounting (additive; omitted when nothing was deferred). */

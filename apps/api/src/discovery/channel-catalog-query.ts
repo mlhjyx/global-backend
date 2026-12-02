@@ -6,6 +6,7 @@
  */
 import { createHash } from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
+import { hasProductTerm, productSearchAnchors } from './product-intent';
 import { normalizeCompanyNameTypography } from './company-name-format';
 import { normalizeDomain } from './identity';
 import { isIso3166Alpha2 } from '../common/iso3166';
@@ -42,6 +43,7 @@ export interface ChannelCatalogRow {
 export interface ChannelCatalogQueryInput {
   readonly countries: readonly string[];
   readonly terms: readonly string[];
+  readonly productTerms?: readonly string[];
   readonly limit: number;
 }
 
@@ -90,17 +92,28 @@ export function buildChannelCatalogQueryInput(input: {
     .filter((token) => token.length >= 2)
     .slice(0, 12);
 
+  const productTerms = productSearchAnchors(input).slice(0, 12);
   const rawLimit = typeof input.limit === 'number' && Number.isSafeInteger(input.limit)
     ? input.limit
     : CHANNEL_CATALOG_DEFAULT_LIMIT;
   const limit = Math.max(1, Math.min(rawLimit, CHANNEL_CATALOG_MAX_LIMIT));
-  return { countries: [...countrySet], terms: [...new Set(terms)], limit };
+  return {
+    countries: [...countrySet],
+    terms: [...new Set(terms)],
+    ...(productTerms.length ? { productTerms } : {}),
+    limit,
+  };
 }
 
 function rowMatchesFilters(row: ChannelCatalogRow, query: ChannelCatalogQueryInput): boolean {
   if (query.countries.length > 0) {
     const rowCountry = normalizeCountryToIso2(row.country);
     if (!rowCountry || !query.countries.includes(rowCountry)) return false;
+  }
+  const productTerms = query.productTerms;
+  if (productTerms?.length) {
+    return [row.name, ...asStringArray(row.products), ...asStringArray(row.keywords)]
+      .some((text) => hasProductTerm(text, productTerms));
   }
   if (query.terms.length === 0) return true;
   const haystack = [
