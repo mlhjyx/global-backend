@@ -3,11 +3,15 @@ import { PrismaService } from '../prisma/prisma.service';
 import {
   MEMORY_SCOPE_TYPES,
   MEMORY_WORKFLOW_DISCOVERY,
+  MEMORY_WORKFLOW_OUTREACH_FEEDBACK,
   MemoryScopeType,
   MemorySemanticConfig,
+  OUTREACH_OUTCOME_EVENT_TYPES,
   readMemorySemanticConfig,
   wilsonInterval,
 } from './memory.contracts';
+
+const MAX_OUTREACH_EPISODES_PER_RUN = 3;
 
 export interface MemoryScopeRef {
   type: MemoryScopeType;
@@ -93,15 +97,20 @@ export class MemoryQueryService {
     workspaceId: string,
     input: { workflowType?: string; runId: string },
   ): Promise<RunEpisodeView[]> {
+    const workflowType = input.workflowType ?? MEMORY_WORKFLOW_DISCOVERY;
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
       const rows = await tx.memRunEpisode.findMany({
         where: {
-          workflowType: input.workflowType ?? MEMORY_WORKFLOW_DISCOVERY,
+          workspaceId,
+          workflowType,
           runId: input.runId,
         },
-        orderBy: { occurredAt: 'asc' },
+        orderBy: [{ occurredAt: 'desc' }, { sourceEventId: 'desc' }],
+        ...(workflowType === MEMORY_WORKFLOW_OUTREACH_FEEDBACK
+          ? { take: MAX_OUTREACH_EPISODES_PER_RUN }
+          : {}),
       });
-      return rows.map((row) => ({
+      return rows.reverse().map((row) => ({
         id: row.id,
         phase: row.phase,
         occurredAt: row.occurredAt.toISOString(),
@@ -186,70 +195,107 @@ export class MemoryQueryService {
       ),
     );
     const maxChars = maxTokens * 4;
-    const episodes = input.runId
-      ? (await this.getRunEpisodes(workspaceId, {
-          workflowType: input.workflowType,
-          runId: input.runId,
-        })).slice(-3)
-      : [];
+    const workflowType = input.workflowType ?? MEMORY_WORKFLOW_DISCOVERY;
+    const episodes =
+      input.runId && workflowType !== MEMORY_WORKFLOW_OUTREACH_FEEDBACK
+        ? await this.getRunEpisodes(workspaceId, {
+            workflowType,
+            runId: input.runId,
+          })
+        : [];
+    const outreachEpisodes =
+      input.runId &&
+      (workflowType === MEMORY_WORKFLOW_DISCOVERY ||
+        workflowType === MEMORY_WORKFLOW_OUTREACH_FEEDBACK)
+        ? await this.getRunEpisodes(workspaceId, {
+            workflowType: MEMORY_WORKFLOW_OUTREACH_FEEDBACK,
+            runId: input.runId,
+          })
+        : [];
     const stats = input.scopes?.length
-      ? (await this.listKnowledgeStats(
-          workspaceId,
-          { scopes: input.scopes },
-          new Date(),
-        )).slice(0, 10)
+      ? (
+          await this.listKnowledgeStats(
+            workspaceId,
+            { scopes: input.scopes },
+            new Date(),
+          )
+        ).slice(0, 10)
       : [];
 
-    const citations: MemoryBrief['citations'] = [];
-    const lines: string[] = [
-      `Memory brief (workflow=${input.workflowType ?? MEMORY_WORKFLOW_DISCOVERY}${
-        input.runId ? `, run=${input.runId}` : ''
-      }; semantic_enabled=${this.semanticConfig.enabled})`,
-    ];
+    const header = `Memory brief (workflow=${workflowType}${
+      input.runId ? `, run=${input.runId}` : ''
+    }; semantic_enabled=${this.semanticConfig.enabled})`;
+    const lines: Array<{
+      text: string;
+      citation: MemoryBrief['citations'][number];
+    }> = [];
+    const appendEpisode = (
+      episode: RunEpisodeView,
+      label: string,
+      detail: string,
+    ) => {
+      lines.push({
+        text: `- [${label}] ${episode.occurredAt} ${detail} (mem_run_episode:${episode.id}; event=${episode.sourceEventId})`,
+        citation: {
+          table: 'mem_run_episode',
+          id: episode.id,
+          sourceEventId: episode.sourceEventId,
+        },
+      });
+    };
     for (const episode of episodes) {
-      const payload = episode.payload as
-        | { status?: string; cost?: number; scored?: number }
-        | null;
+      const payload = episode.payload as {
+        status?: string;
+        cost?: number;
+        scored?: number;
+      } | null;
       const detail =
         episode.phase === 'run_completed'
           ? `status=${payload?.status ?? 'unknown'} cost=${payload?.cost ?? 0}`
           : `scored=${payload?.scored ?? 0}`;
-      lines.push(
-        `- [${episode.phase}] ${episode.occurredAt} ${detail} (mem_run_episode:${episode.id}; event=${episode.sourceEventId})`,
+      appendEpisode(episode, episode.phase, detail);
+    }
+    // Give discovery phases first use of the brief budget, then newest outreach first.
+    for (const episode of outreachEpisodes.reverse()) {
+      const eventType = (episode.payload as { eventType?: unknown } | null)
+        ?.eventType;
+      const outcome = OUTREACH_OUTCOME_EVENT_TYPES.find(
+        (type) => type === eventType,
       );
-      citations.push({
-        table: 'mem_run_episode',
-        id: episode.id,
-        sourceEventId: episode.sourceEventId,
-      });
+      appendEpisode(
+        episode,
+        MEMORY_WORKFLOW_OUTREACH_FEEDBACK,
+        `outcome=${outcome ?? 'unknown'}`,
+      );
     }
     for (const stat of stats) {
-      lines.push(
-        `- [${stat.usage}] ${stat.scopeType}:${stat.scopeKey} ${stat.statKey}=${stat.rate.toFixed(
+      lines.push({
+        text: `- [${stat.usage}] ${stat.scopeType}:${stat.scopeKey} ${stat.statKey}=${stat.rate.toFixed(
           3,
         )} n=${stat.n} ci95=[${stat.ciLow.toFixed(3)},${stat.ciHigh.toFixed(
           3,
         )}] valid_from=${stat.validFrom} (mem_knowledge_stat:${stat.id})`,
-      );
-      citations.push({
-        table: 'mem_knowledge_stat',
-        id: stat.id,
-        validFrom: stat.validFrom,
+        citation: {
+          table: 'mem_knowledge_stat',
+          id: stat.id,
+          validFrom: stat.validFrom,
+        },
       });
     }
 
-    let text = '';
-    let truncated = false;
+    const citations: MemoryBrief['citations'] = [];
+    let text = header.slice(0, maxChars - 20);
+    let truncated = text.length < header.length;
     for (const line of lines) {
-      const next = text.length === 0 ? line : `${text}\n${line}`;
+      const next = `${text}\n${line.text}`;
       if (next.length > maxChars - 20) {
         truncated = true;
         break;
       }
       text = next;
+      citations.push(line.citation);
     }
     if (truncated) text = `${text}\n…[truncated]`;
-    if (text.length === 0) text = lines[0].slice(0, maxChars);
 
     return {
       text,
