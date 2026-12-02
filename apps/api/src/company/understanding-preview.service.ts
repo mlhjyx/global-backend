@@ -531,7 +531,7 @@ export class UnderstandingPreviewService {
         select: { term: true, code: true },
       }),
       tx.termAlias.findMany({
-        where: { kind: 'country' },
+        where: { kind: 'country', source: 'seed' },
         select: { term: true, code: true },
       }),
       tx.canonicalTaxonomy.findMany({

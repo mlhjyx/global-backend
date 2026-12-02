@@ -2,11 +2,12 @@ import {
   ApplicationFailure,
   CancellationScope,
   TemporalFailure,
+  isCancellation,
   patched,
   proxyActivities,
 } from '@temporalio/workflow';
 import type { UnderstandingActivities } from './understanding.activities';
-import { isOfferingSubpage, isSellerOfferingSubpage } from '../adapters/site-links';
+import { isOfferingSubpage } from '../adapters/site-links';
 import {
   describeUnderstandingFailure,
   type UnderstandingStage,
@@ -47,8 +48,8 @@ const modelActs = proxyActivities<UnderstandingActivities>({
 // The model runtime owns provider fallback. A saturated queue or a slow fallback
 // must not turn an interactive extraction into another round of Temporal retries.
 const guidedModelActs = proxyActivities<UnderstandingActivities>({
-  scheduleToCloseTimeout: '35 seconds',
-  startToCloseTimeout: '33 seconds',
+  scheduleToCloseTimeout: '52 seconds',
+  startToCloseTimeout: '35 seconds',
   retry: { maximumAttempts: 1 },
 });
 
@@ -97,17 +98,18 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
   let stage: UnderstandingStage = 'crawlWebsite';
   try {
     if (patched(GUIDED_WEBSITE_EXTRACTION_PATCH)) {
-      await CancellationScope.withTimeout('58 seconds', async () => {
+      const authority = { workspaceId, companyId, ...command };
+      const workflowScope = CancellationScope.current();
+      const { pages, claimPages, offeringPages, profile } = await CancellationScope.withTimeout('58 seconds', async () => {
         const home = await crawlActs.crawlWebsite({ workspaceId, companyId, website, ...command });
         stage = 'selectSubpages';
-        const authority = { workspaceId, companyId, ...command };
-        const subUrls = await dbActs.selectSubpages({
-          ...authority, markdown: home.text, website, guided: true,
+        const subpages = await dbActs.selectWebsiteSubpages({
+          ...authority, markdown: home.text, website,
         });
         stage = 'crawlPages';
-        const { pages: subPages } = await crawlActs.crawlPages({ ...authority, urls: subUrls, guided: true });
+        const { pages: subPages } = await crawlActs.crawlPages({ ...authority, website, subpages, guided: true });
         const pages = [home, ...subPages];
-        const offeringCandidates = subPages.filter((page) => isSellerOfferingSubpage(page.url));
+        const offeringCandidates = subPages.filter((page) => page.productRole);
         // Keep the initial catalog and its deeper follow-up within one bounded extraction wave.
         const offeringSubpages = offeringCandidates.length > 2
           ? [offeringCandidates[0], offeringCandidates[offeringCandidates.length - 1]]
@@ -134,16 +136,23 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
             (error: unknown) => ({ ok: false as const, error }),
           ),
         ]);
-        stage = 'persistClaims';
-        await dbActs.persistClaims({ ...authority, website, pages: claimPages });
-        stage = 'persistOfferings';
-        await dbActs.persistOfferings({ ...authority, website, pages: offeringPages, guided: true });
-        stage = 'persistPublicContacts';
-        await dbActs.persistPublicContacts({ ...authority, website, pages });
-        stage = 'extractProfile';
-        if (!profile.ok) throw profile.error;
-        await dbActs.persistWebsiteProfile({ ...authority, website, ...profile.value });
+        if (!profile.ok && isCancellation(profile.error)) throw profile.error;
+        return { pages, claimPages, offeringPages, profile };
+      }).catch((error: unknown) => {
+        if (isCancellation(error) && !workflowScope.consideredCancelled) {
+          throw ApplicationFailure.nonRetryable('UNDERSTANDING_TIMEOUT', 'UNDERSTANDING_TIMEOUT');
+        }
+        throw error;
       });
+      stage = 'persistClaims';
+      await dbActs.persistClaims({ ...authority, website, pages: claimPages });
+      stage = 'persistOfferings';
+      await dbActs.persistOfferings({ ...authority, website, pages: offeringPages, guided: true });
+      stage = 'persistPublicContacts';
+      await dbActs.persistPublicContacts({ ...authority, website, pages });
+      stage = 'extractProfile';
+      if (!profile.ok) throw profile.error;
+      await dbActs.persistWebsiteProfile({ ...authority, website, ...profile.value });
     } else {
       const home = await crawlActs.crawlWebsite({ workspaceId, companyId, website, ...command });
       stage = 'selectSubpages';

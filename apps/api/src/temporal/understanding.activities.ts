@@ -16,13 +16,14 @@ import type { Crawl4aiRenderInput, HttpGetInput, HttpGetOutput } from '../tools/
 import type { ExecutionBroker } from '../tools/tool-contract';
 import {
   extractSameSiteLinks,
+  extractSellerWebsiteLinks,
+  isEligibleSellerOfferingUrl,
   hasSellerCatalogProductLinks,
   isOfferingPage,
-  isSellerEquipmentCatalog,
-  isSellerOfferingSubpage,
   selectKeySubpages,
   selectSellerWebsiteFollowups,
   selectSellerWebsiteSubpages,
+  type SellerWebsiteLink,
 } from '../adapters/site-links';
 import { websiteMarketEvidenceSnippets } from '../company/understanding-markets';
 import { withTaskTimeoutSignal } from '../model-gateway/task-timeout';
@@ -115,8 +116,7 @@ interface ExtractedOffering {
   confidence: number;
 }
 
-export interface CrawledPage {
-  url: string;
+export interface CrawledPage extends SellerWebsiteLink {
   text: string;
   durableReceipt?: DurableExecutionReceipt;
 }
@@ -266,6 +266,7 @@ export function createUnderstandingActivities(deps: {
       if (!hasHomepageBody(text) || !hasSellerCatalogProductLinks({ url: page.url, text })) return page;
       return {
         url: page.url,
+        productRole: page.productRole,
         text: compactWorkflowPageText(text, maxChars).text,
         ...(rendered.durableReceipt ? { durableReceipt: rendered.durableReceipt } : {}),
       };
@@ -456,45 +457,56 @@ export function createUnderstandingActivities(deps: {
     },
 
     /** Deterministic: pick key subpages (products/about/certifications/cases/contact…). */
-    async selectSubpages(args: UnderstandingAuthorityInput & { markdown: string; website: string; guided?: true }): Promise<string[]> {
+    async selectSubpages(args: UnderstandingAuthorityInput & { markdown: string; website: string }): Promise<string[]> {
       await requireCommand(args);
-      const links = extractSameSiteLinks(args.markdown, args.website);
-      return args.guided ? selectSellerWebsiteSubpages(links, MAX_GUIDED_SUBPAGES)
-        : selectKeySubpages(links, MAX_UNDERSTANDING_SUBPAGES);
+      return selectKeySubpages(extractSameSiteLinks(args.markdown, args.website), MAX_UNDERSTANDING_SUBPAGES);
+    },
+
+    async selectWebsiteSubpages(
+      args: UnderstandingAuthorityInput & { markdown: string; website: string },
+    ): Promise<SellerWebsiteLink[]> {
+      await requireCommand(args);
+      return selectSellerWebsiteSubpages(extractSellerWebsiteLinks(args.markdown, args.website), MAX_GUIDED_SUBPAGES);
     },
 
     /** Crawl subpages, tolerating individual failures — a broken page must not kill the run. */
     async crawlPages(
-      args: UnderstandingAuthorityInput & { companyId: string; urls: string[]; guided?: true },
+      args: UnderstandingAuthorityInput & { companyId: string } & (
+        { urls: string[]; guided?: never } | { website: string; subpages: SellerWebsiteLink[]; guided: true }
+      ),
     ): Promise<{ pages: CrawledPage[] }> {
       return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, async (accountKey) => {
         const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
-        const crawl = async (urls: string[], captureNavigation: boolean): Promise<CrawledPage[]> => {
-          const settled = await Promise.allSettled(urls.map((url) =>
-            crawlViaBroker(args.workspaceId, args.companyId, url, accountKey, captureNavigation)));
+        const crawl = async (links: SellerWebsiteLink[]): Promise<CrawledPage[]> => {
+          const settled = await Promise.allSettled(links.map(({ url }) =>
+            crawlViaBroker(args.workspaceId, args.companyId, url, accountKey, Boolean(args.guided))));
           return settled.flatMap((result, index) => {
             if (result.status === 'rejected') {
               if (isExecutionControlError(result.reason)) throw result.reason;
-              console.warn(`[understanding] subpage crawl failed ${urls[index]}: ${scrubInlinePiiForWorkflowHistory(String(result.reason)).slice(0, 200)}`);
+              console.warn(`[understanding] subpage crawl failed ${links[index].url}: ${scrubInlinePiiForWorkflowHistory(String(result.reason)).slice(0, 200)}`);
               return [];
             }
             const { url, text, durableReceipt } = result.value;
+            const { productRole } = links[index];
             return text.trim() ? [{
               url,
+              ...(productRole ? { productRole } : {}),
               text: compactWorkflowPageText(text, maxChars).text,
               ...(durableReceipt ? { durableReceipt } : {}),
             }] : [];
           });
         };
 
-        const urls = args.guided ? args.urls.slice(0, MAX_GUIDED_SUBPAGES) : args.urls;
-        const pages = await crawl(urls, Boolean(args.guided));
+        const subpages = args.guided ? args.subpages.slice(0, MAX_GUIDED_SUBPAGES) : args.urls.map((url) => ({ url }));
+        const pages = await crawl(subpages);
         if (args.guided) {
           // A catalog or a contact hub can publish the actual evidence one link deeper.
-          const followups = selectSellerWebsiteFollowups(pages, urls);
-          pages.push(...await crawl(followups, false));
+          const followups = selectSellerWebsiteFollowups(pages, [args.website, ...subpages.map(({ url }) => url)]);
+          pages.push(...await crawl(followups));
+          const hasDetailPage = pages.some((page) => page.productRole === 'detail');
           const catalog = pages.filter((page) =>
-            isSellerEquipmentCatalog(page.url) && !hasSellerCatalogProductLinks(page)).at(-1);
+            (page.productRole === 'catalog' || (page.productRole === 'index' && !hasDetailPage)) &&
+            !hasSellerCatalogProductLinks(page)).at(-1);
           if (catalog) pages[pages.indexOf(catalog)] = await renderWebsiteCatalog(args, catalog, accountKey, maxChars);
         }
         return { pages };
@@ -753,7 +765,7 @@ export function createUnderstandingActivities(deps: {
       await requireCommand(args);
       const merged = new Map<string, ExtractedOffering & { sourceUrl: string }>();
       for (const page of args.pages) {
-        if (!isOfferingPage(page.url, args.website, args.guided ? isSellerOfferingSubpage : undefined)) continue;
+        if (!isOfferingPage(page.url, args.website, args.guided ? isEligibleSellerOfferingUrl : undefined)) continue;
         for (const o of page.offerings) {
           if (!o.name?.trim() || isWebsiteOfferingNoise(o.name, o.evidence)) continue;
           const key = o.name.toLowerCase().replace(/\s+/g, ' ').trim();

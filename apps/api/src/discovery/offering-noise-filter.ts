@@ -58,6 +58,9 @@ const WEBSITE_OFFERING_NOISE = new Set([
 const WEBSITE_EVENT_EVIDENCE =
   /\b(?:exhibit(?:s|ed|ing)\s+at|visit\s+(?:us|our booth)\s+at|employee (?:mental health|wellness))\b|员工(?:心理健康|关怀活动)|(?:将|于|在|参加|亮相).{0,24}(?:展会|展览会|博览会)/iu;
 
+const WEBSITE_EVENT_SHOWCASE =
+  /\bshowcas(?:e[sd]?|ing)\b[^\n.!?]{0,100}\b(?:fair|expo|exhibition|messe|trade\s+show|booth)\b|\b(?:fair|expo|exhibition|messe|trade\s+show|booth)\b[^\n.!?]{0,100}\bshowcas(?:e[sd]?|ing)\b/iu;
+
 const WEBSITE_SLOGAN_EVIDENCE =
   /\b(?:company|brand)\s+(?:slogan|tagline)\b|(?:企业|公司|品牌)(?:宣传语|广告语|口号)/iu;
 
@@ -66,5 +69,5 @@ export function isWebsiteOfferingNoise(name: string, evidence?: string | null): 
   const normalized = name.normalize('NFKC').trim().replace(/[.!。！:：]+$/u, '').replace(/\s+/gu, ' ');
   return isNavigationNoiseOffering(normalized) ||
     WEBSITE_OFFERING_NOISE.has(normalized.toLowerCase()) ||
-    (typeof evidence === 'string' && (WEBSITE_EVENT_EVIDENCE.test(evidence) || WEBSITE_SLOGAN_EVIDENCE.test(evidence)));
+    (typeof evidence === 'string' && (WEBSITE_EVENT_EVIDENCE.test(evidence) || WEBSITE_EVENT_SHOWCASE.test(evidence) || WEBSITE_SLOGAN_EVIDENCE.test(evidence)));
 }

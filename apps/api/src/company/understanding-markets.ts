@@ -18,15 +18,25 @@ const SALES_PATTERNS = [
 const FIELD_SALES_AREAS =
   /\b(?:sales\s+(?:and|&)\s+service\s+(?:areas?|regions?|territor(?:y|ies))|(?:export|sales|distribution)\s+(?:markets?|destinations?|territories)|countries\s+(?:we|we currently)\s+(?:serve|export to))\s*[:：]\s*|(?:销售及服务区域|销售和服务区域|出口目的地|出口国家)\s*[:：]\s*/iu;
 const OFFICE_LABEL =
-  /^(?:[#>*\s-]*)(?:[\p{L}][\p{L}\s.'’-]{1,55}\s+(?:sales\s+)?(?:office|branch)|(?:office|branch)\s+in\s+[\p{L}\s.'’-]{2,55}|[\p{Script=Han}]{2,16}(?:办事处|分公司))(?:\s*[|:：]|$)/iu;
+  /^[#>*\s-]*(?:([\p{L}][\p{L}\s.'’-]{1,55}?)\s+(?:sales\s+)?(?:office|branch)|(?:office|branch)\s+in\s+([\p{L}\s.'’-]{2,55})|([\p{Script=Han}]{2,16})(?:办事处|分公司))(?=\s*(?:[|:：]|$))/iu;
+const ADDRESS_LINE =
+  /\b(?:address|postal code|zip code|p\.?\s*o\.? box|contact person|attn)\b|\b(?:no\.?\s*\d|\d[\w-]*\s+[\p{L}\s.'-]{0,50}\b(?:road|street|avenue|boulevard|lane|drive|suite|unit|building))\b|\b(?:industrial (?:park|estate)|new mexico|new jersey)\b|(?:地址|邮编|联系人|工业园|产业园|开发区|\d+[号栋幢层室])/iu;
 const OFFICE_LOCATION =
   /\b(?:we (?:have|operate)|our)\s+(?:local\s+)?(?:offices?|branches|subsidiaries|dealers|distributors)(?:\s+(?:located|based))?\s+in\b|\b(?:overseas|international|regional|global)\s+(?:offices?|branches|subsidiaries)\s*[:：]|(?:办事处|分公司|经销商)(?:设在|位于|遍布)/iu;
 const MARKET_PAGE =
   /(?:^|[/_-])(?:contact|kontakt|distributors?|dealers?|(?:global|overseas|international|regional)[-_](?:branches|offices|network|presence|sales|customer[-_]centers?))(?=$|[/._-])/iu;
 const OFFICE_NETWORK_LIST =
   /^[^\n@]{0,400}\b(?:local|overseas|global|regional)\s+(?:agents|offices|branches|dealers|distributors)\b[^\n@]{0,250}\n(?:[ \t]*\n)*((?:[ \t]*(?:[-+*]|\d{1,2}\.)[ \t]+[^\n@]{1,75}(?:\n|$)){1,8})/gimu;
-const HOME_OFFICE_BLOCK =
-  /^[#*\t ]*(?:global\s+)?headquarters?(?:\s+office)?[\t ]*[:：]?[\t ]*\n(?:[ \t]*\n)*([^\n@]{1,100})/gimu;
+const HOME_OFFICE_HEADING =
+  /(?:global[ \t]+)?headquarters?(?:[ \t]+office)?|(?:head|main|corporate|registered|domestic|factory)[ \t]+office|(?:公司|全球)?总部(?:办事处)?|总公司|注册办事处|国内办事处/iu;
+const HOME_OFFICE_LABEL = new RegExp(`^[#>*_ \\t-]*(?:${HOME_OFFICE_HEADING.source})[*_ \\t]*[:：]`, 'iu');
+const HOME_OFFICE_ADDRESS = new RegExp(
+  `^[#>*_ \\t-]*(?:${HOME_OFFICE_HEADING.source})[*_ \\t]*(?:[:：][*_ \\t]*|\\n)(?:[ \\t]*\\n)*([^\\n@]{1,300})`, 'gimu',
+);
+const SOURCING =
+  /\b(?:import(?:ed|s|ing)?|sourc(?:ed|ing)|procur(?:ed|ing))\b|\b(?:components?|parts?|bearings?|motors?|air[- ]?ends?|technology|materials?)\s+from\b|进口|采用|原装|选用|采购自|引进|源自/iu;
+const OUTBOUND =
+  /\b(?:export(?:s|ed|ing)?|sell(?:s|ing)?|sold|deliver(?:s|ed|ing)?|distribut(?:e[sd]?|ing))\b|(?:产品)?(?:远销|外销|出口|销往|销至|销售[到至])/iu;
 const NEGATED_SALES =
   /\b(?:do not|does not|no longer|plans? to|intends? to|will begin to) (?:export|sell|distribute|supply)\b|尚未出口|暂不出口|计划出口/iu;
 const DOMESTIC_TRADE = /\bdomestic\s+(?:market|customers?|sales|distribution|branches|operations)\b|国内(?:市场|客户|销售|分销|分公司)/iu;
@@ -113,8 +123,13 @@ function explicitHomeCountries(
 ): Set<string> {
   const home = new Set<string>();
   for (const { text } of texts) {
-    for (const match of text.matchAll(HOME_OFFICE_BLOCK)) {
-      for (const code of countryCodes(match[1], aliases)) home.add(code);
+    for (const match of text.matchAll(HOME_OFFICE_ADDRESS)) {
+      // Prefer the country field over place names earlier in a street address.
+      const addressParts = match[1].split(/[,，|]/u);
+      const firstPart = addressParts[0].trim();
+      const location = /^(?:中国|中华人民共和国)/u.test(firstPart) ? firstPart.match(/^(?:中国|中华人民共和国)/u)![0]
+        : addressParts.at(-1)!;
+      for (const code of countryCodes(location, aliases)) home.add(code);
     }
     for (const sentence of sentences(text)) {
       if (/\b(?:a|the) Chinese (?:manufacturer|company|supplier|producer|brand)\b|(?:是|为)中国(?:的)?(?:企业|制造商|生产商)/iu.test(sentence)) home.add('CN');
@@ -140,21 +155,38 @@ function marketPagePath(sourceUrl: string | null): string {
   try { return new URL(sourceUrl).pathname; } catch { return ''; }
 }
 
-function marketGeography(sentence: string, sourceUrl: string | null): string | null {
+function salesContext(sentence: string): string | null {
+  if (!SOURCING.test(sentence)) return sentence;
+  const outbound = OUTBOUND.exec(sentence);
+  if (!outbound) return null;
+  const geography = sentence.slice(outbound.index);
+  const supplier = SOURCING.exec(geography);
+  if (!supplier) return geography;
+  const beforeSupplier = geography.slice(0, supplier.index);
+  const boundaries = [...beforeSupplier.matchAll(/[,，]|\b(?:and|while|whereas|but)\b|同时|并且|而/giu)];
+  return beforeSupplier.slice(0, boundaries.at(-1)?.index ?? supplier.index);
+}
+
+function marketGeography(sentence: string, sourceUrl: string | null): { text: string; office?: true } | null {
+  if (HOME_OFFICE_LABEL.test(sentence)) return null;
   const label = FIELD_SALES_AREAS.exec(sentence);
-  const context = label ? sentence.slice(label.index) : sentence;
-  if (DOMESTIC_TRADE.test(context) || EVENTS.test(context) || NEGATED_SALES.test(context)) return null;
-  if (label) return context.slice(label[0].length);
-  if (
-    !SALES_PATTERNS.some((pattern) => pattern.test(context)) && !OFFICE_LOCATION.test(context) &&
-    !(MARKET_PAGE.test(marketPagePath(sourceUrl)) && OFFICE_LABEL.test(context))
-  ) return null;
-  // An address or an export origin is not the destination established by this evidence.
-  return context
-    .replace(/\bexport(?:s|ed|ing)?\s+from\s+[^;]+?\s+to\b/giu, 'export to')
-    .replace(DOMESTIC_COUNTRY, (match) =>
-      match.split(/\s+\b(?:and|but|with|which)\b|并|同时|以及/u).slice(1).join(' '),
-    );
+  const sale = salesContext(label ? sentence.slice(label.index) : sentence);
+  if (!sale || DOMESTIC_TRADE.test(sale) || EVENTS.test(sale) || NEGATED_SALES.test(sentence)) return null;
+  if (label && sale.startsWith(label[0])) return { text: sale.slice(label[0].length) };
+  const selling = SALES_PATTERNS.some((pattern) => pattern.test(sale)) || OFFICE_LOCATION.test(sale);
+  if (selling && !ADDRESS_LINE.test(sale)) {
+    return {
+      text: sale.replace(/\bexport(?:s|ed|ing)?\s+from\s+[^;]+?\s+to\b/giu, 'export to')
+        .replace(DOMESTIC_COUNTRY, (match) =>
+          match.split(/\s+\b(?:and|but|with|which)\b|并|同时|以及/u).slice(1).join(' ')),
+    };
+  }
+  if (!MARKET_PAGE.test(marketPagePath(sourceUrl)) || ADDRESS_LINE.test(sentence) ||
+      /,\s*[A-Z]{2}(?:\s+\d{5}(?:-\d{4})?)?\s*(?:[.,|]|$)/u.test(sentence)) return null;
+  const office = OFFICE_LABEL.exec(sentence);
+  // Only the office name can name a market. The rest of the row is an address or contact detail.
+  const officeLocation = office && (office[1] ?? office[2] ?? office[3]);
+  return officeLocation ? { text: officeLocation, office: true } : null;
 }
 
 /** Preserve short, verbatim seller-site evidence before the model can omit a country list. */
@@ -166,14 +198,14 @@ export function websiteMarketEvidenceSnippets(text: string, sourceUrl: string): 
       if (match[0].length <= 400 && markets.size < 4) markets.add(match[0].trim());
     }
   }
-  for (const match of text.matchAll(HOME_OFFICE_BLOCK)) {
+  for (const match of text.matchAll(HOME_OFFICE_ADDRESS)) {
     if (home.size < 4) home.add(match[0].trim());
   }
   for (const sentence of sentences(text)) {
     // Keep the evidence useful as a fact quote and leave public contact details to contact extraction.
     const quote = sentence.split(/\s*\|\s*(?=[^|]*@)|\s+(?:E-?mail|Phone|Tel|Whatsapp)\s*[:：]/iu)[0].trim();
     if (quote.length > 400 || /\S+@\S+/u.test(quote)) continue;
-    const hasHome = /\b(?:headquarters?|headquartered|head office|a Chinese (?:manufacturer|company|brand))\b|总部|中国(?:企业|制造商)/iu.test(quote);
+    const hasHome = HOME_OFFICE_LABEL.test(quote) || /\b(?:headquarters?|headquartered|head office|a Chinese (?:manufacturer|company|brand))\b|总部|中国(?:企业|制造商)/iu.test(quote);
     if (hasHome && home.size < 4) home.add(quote);
     if (markets.size < 12 && marketGeography(quote, sourceUrl)) markets.add(quote);
   }
@@ -196,6 +228,7 @@ export function extractWebsiteMarkets(
         if (match[0].length > 400 || DOMESTIC_TRADE.test(match[0]) ||
             EVENTS.test(match[0]) || NEGATED_SALES.test(match[0])) continue;
         for (const location of match[1].split('\n')) {
+          if (ADDRESS_LINE.test(location)) continue;
           const codes = countryCodes(location, aliases);
           // A location tagged with the seller's home country is a domestic office.
           if (codes.some((code) => home.has(code))) continue;
@@ -209,7 +242,8 @@ export function extractWebsiteMarkets(
       const geography = marketGeography(sentence, sourceUrl);
       if (!geography) continue;
       const evidence = { evidence: sentence.slice(0, 400), sourceUrl };
-      const geographicText = geography.replace(/\]\([^)]*\)|\bhttps?:\/\/\S+/giu, ' ');
+      if (geography.office && countryCodes(sentence, aliases).some((code) => home.has(code))) continue;
+      const geographicText = geography.text.replace(/\]\([^)]*\)|\bhttps?:\/\/\S+/giu, ' ');
       for (const code of countryCodes(geographicText, aliases)) {
         if (!home.has(code) && !countries.has(code)) countries.set(code, evidence);
       }
