@@ -12,7 +12,7 @@ import {
   Optional,
 } from "@nestjs/common";
 import { PrismaClient, type Prisma } from "@prisma/client";
-import { EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE } from "../execution-budget/execution-budget-platform-writer.database";
+import { EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE } from "../prisma/platform-writer.database";
 import { WebsiteWatchRunUpdater } from "../temporal/website-watch-enqueue";
 import { dispatchWebsiteWatchRegisterCommand, WEBSITE_WATCH_REGISTER_EVENT } from "./website-watch-register-command";
 import { WorkflowIdReusePolicy } from "@temporalio/client";

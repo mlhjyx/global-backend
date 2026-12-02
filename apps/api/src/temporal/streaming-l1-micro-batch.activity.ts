@@ -291,7 +291,6 @@ async function extractSingleCompanyForMicroBatch(params: {
   readonly deps: MicroBatchActivityDeps;
   readonly workspaceId: string;
   readonly runId: string;
-  readonly runAccountKey: string;
   readonly company: PreparedCompanyForFit['company'];
   readonly isImportedBuyer: boolean;
   readonly icpIndustries?: readonly string[];
@@ -306,7 +305,6 @@ async function extractSingleCompanyForMicroBatch(params: {
     deps,
     workspaceId,
     runId,
-    runAccountKey,
     company,
     isImportedBuyer,
     timeoutMs,
@@ -333,7 +331,7 @@ async function extractSingleCompanyForMicroBatch(params: {
           prisma: deps.prisma,
           workspaceId,
           companyId: company.id,
-          runAccountKey,
+          runId,
           company,
           isImportedBuyer,
           industries: params.icpIndustries,
@@ -366,7 +364,7 @@ async function extractSingleCompanyForMicroBatch(params: {
                 gateway: deps.gateway,
                 runtimeTelemetry: deps.runtimeTelemetry,
                 workspaceId,
-                runId: runAccountKey,
+                runId,
                 companyId: company.id,
                 domain: effectiveDomain ?? `${company.id}.unknown`,
                 knownName: company.name,
@@ -453,7 +451,6 @@ export async function processStreamingL1MicroBatchHelper(
     readonly workspaceId: string;
     readonly runId: string;
     readonly icpId: string;
-    readonly runAccountKey: string;
     readonly companyIds: readonly string[];
   },
 ): Promise<StreamingL1MicroBatchResult> {
@@ -509,7 +506,6 @@ export async function processStreamingL1MicroBatchHelper(
         deps,
         workspaceId: args.workspaceId,
         runId: args.runId,
-        runAccountKey: args.runAccountKey,
         company,
         isImportedBuyer,
         icpIndustries,
@@ -560,7 +556,7 @@ export async function processStreamingL1MicroBatchHelper(
     gateway: deps.gateway,
     runtimeTelemetry: deps.runtimeTelemetry,
     workspaceId: args.workspaceId,
-    runId: args.runAccountKey,
+    runId: args.runId,
     icp: {
       name: loaded.icp.name,
       targetMarkets: loaded.icp.targetMarkets,

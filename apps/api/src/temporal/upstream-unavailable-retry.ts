@@ -53,8 +53,10 @@ export function withUpstreamUnavailableRetryDelay(
   error: unknown,
   activityAttempt: ActivityAttempt = currentActivityAttempt(),
 ): unknown {
-  if (definiteModelFailureCode(error) === undefined) return error;
+  const failureType = definiteModelFailureCode(error);
+  if (!failureType) return error;
   return ApplicationFailure.fromError(error, {
+    type: failureType,
     nextRetryDelay: upstreamUnavailableRetryDelay(activityAttempt.attempt, activityAttempt.maximumAttempts),
   });
 }

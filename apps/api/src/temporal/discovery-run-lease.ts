@@ -1,6 +1,6 @@
 import type { PrismaService } from '../prisma/prisma.service';
 import { ApplicationFailure } from '@temporalio/activity';
-import type { ExecutionBudgetBinding } from '../execution-budget/execution-budget-binding';
+import type { DiscoveryExecutionContext } from '../execution-limits/discovery-execution-context';
 import { MAX_MODEL_GATEWAY_REQUEST_TIMEOUT_MS } from '../model-gateway/gateway-credential-boundary';
 import { MODEL_STRUCTURED_OUTPUT_WIRE_UPPER_BOUND } from '../model-gateway/model-execution-envelope';
 import {
@@ -52,7 +52,7 @@ export interface DiscoveryRunLease {
 }
 
 /** Milliseconds available to the activity under the run's lease policy. */
-export type DiscoveryRunLeaseReader = (binding: ExecutionBudgetBinding) => Promise<number>;
+export type DiscoveryRunLeaseReader = (context: DiscoveryExecutionContext) => Promise<number>;
 
 /** No lease reader wired: nothing stops early, and the database still refuses work past the lease. */
 export const UNBOUNDED_DISCOVERY_RUN_LEASE: DiscoveryRunLease = Object.freeze({
@@ -72,12 +72,12 @@ export function startDiscoveryRunLease(remainingMs: number, clock: () => number)
 }
 
 export function discoveryRunLeaseReader(prisma: PrismaService): DiscoveryRunLeaseReader {
-  return async (binding) => {
-    const [lease] = await prisma.withWorkspace(binding.scopeKey, (tx) =>
+  return async (context) => {
+    const [lease] = await prisma.withWorkspace(context.workspaceId, (tx) =>
       tx.$queryRaw<Array<{ remaining: number }>>`
         SELECT EXTRACT(epoch FROM execution_expires_at - statement_timestamp())::float8 * 1000 AS remaining
         FROM public.discovery_run
-        WHERE id = ${binding.subjectId}::uuid AND workspace_id = ${binding.scopeKey}::uuid
+        WHERE id = ${context.runId}::uuid AND workspace_id = ${context.workspaceId}::uuid
       `,
     );
     return lease?.remaining ?? 0;

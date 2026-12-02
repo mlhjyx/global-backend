@@ -2,7 +2,7 @@ import type { Logger } from '@nestjs/common';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { canonicalDomain } from '../discovery/canonical-domain';
 import { loadSuspendedSourceDomains } from '../discovery/source-policy-domain';
-import { assertExecutionBudgetPlatformWriterPrincipal } from '../execution-budget/execution-budget-platform-writer.database';
+import { assertExecutionBudgetPlatformWriterPrincipal } from '../prisma/platform-writer.database';
 import {
   MAX_WEBSITE_WATCH_BATCH,
   WEBSITE_WATCH_REGISTER_EVENT,

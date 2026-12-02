@@ -1,3 +1,4 @@
+import { decodeDiscoveryStageStop, type DiscoveryStageStop } from './discovery-result-history';
 import { addFitPass, addWebsiteProfilePass, addEnrichPass, type FitTotals, type WebsiteProfileTotals, type EnrichTotals } from './discovery-workflow-totals';
 import { prefilterProcurementPool, needsDiscoverySearch } from './discovery-run2-search';
 import {
@@ -18,7 +19,7 @@ import {
   describeDiscoveryRunFailure,
   type DiscoveryRunStage,
 } from './discovery.run-failure';
-import { isCustomerCommand, type CustomerCommand } from './customer-command';
+import { decodeCustomerCommand } from './customer-command';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import type { DiscoveryQueryReceipt } from '../discovery/discovery-query-receipt';
 import { DISCOVERY_QUERY_RECEIPT_MODE as QUERY_RECEIPT_MODE } from '../discovery/discovery-query-receipt-contract';
@@ -76,7 +77,8 @@ function summarizeRun2Outcome(input: {
   deepSummary: { failed: number; skipped: number };
   deepTargetCount: number;
   elapsedMinutes: number;
-  discoveryBudgetTruncated: boolean;
+  legacyQueryTruncation: boolean;
+  queryWorkSkipped: boolean;
   prefilterCandidates: number;
 }): { status: DiscoveryRunOutcome['status']; alerts: string[] } {
   const failureRate =
@@ -84,11 +86,12 @@ function summarizeRun2Outcome(input: {
       ? (input.deepSummary.failed + input.deepSummary.skipped + input.quick.failed) / input.deepTargetCount
       : 0;
   const alerts: string[] = [];
-  if (input.discoveryBudgetTruncated) alerts.push('budget_exhausted');
+  if (input.legacyQueryTruncation) alerts.push('legacy_truncation');
   if (failureRate > 0.3) alerts.push('failure_rate_high');
   if (input.elapsedMinutes > 30) alerts.push('duration_exceeded');
   let status: DiscoveryRunOutcome['status'] = 'DONE';
   if (
+    input.queryWorkSkipped ||
     input.quick.failed > 0 ||
     input.quick.skipped > 0 ||
     input.quick.ruleFallback > 0 ||
@@ -161,11 +164,8 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
   const knobs = resolveDiscoveryWorkflowKnobs(input);
   const usesRawGovernance = patched(DISCOVERY_RAW_GOVERNANCE_PATCH);
   const usesQueryReceipts = true;
-  if (!isCustomerCommand(input)) invalidCustomerCommand();
-  const command: CustomerCommand = {
-    executionContractVersion: input.executionContractVersion,
-    commandId: input.commandId,
-  };
+  const command = decodeCustomerCommand(input);
+  if (!command) invalidCustomerCommand();
   const perSource: Record<
     string,
     {
@@ -187,7 +187,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
   // described in stats.failure, not counted here; histories recorded before
   // DISCOVERY_QUERY_FAILURE_STOP_PATCH count such a query too and go on.
   let failures = 0;
-  let discoveryBudgetTruncated = false;
+  let legacyQueryTruncation = false;
   let acceptedRaw = 0;
   let governanceDenied = 0;
   let quarantinedRaw = 0;
@@ -382,8 +382,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
       } else {
         perSource[query.source_class] = { rawCount: r.rawCount, provider: r.provider };
       }
-      // 某源打穿 run 预算 → 记账截断（run 收尾判 PARTIAL，绝不假 DONE）。
-      if (r.budgetTruncated) discoveryBudgetTruncated = true;
+      if (decodeDiscoveryStageStop(r) === 'legacy_truncation') legacyQueryTruncation = true;
       // BI-30：数据源已停用、查询被跳过 → 按原因计数（run 至少 PARTIAL，但不算失败）。
       if (isDiscoveryQuerySkipReason(r.skipReason)) {
         skippedQueries[r.skipReason] = (skippedQueries[r.skipReason] ?? 0) + 1;
@@ -643,7 +642,8 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
         deepSummary,
         deepTargetCount: deepTargets.companyIds.length,
         elapsedMinutes: elapsed.minutes,
-        discoveryBudgetTruncated,
+        legacyQueryTruncation,
+        queryWorkSkipped: Boolean(leaseSkips.queries || unreplayableQueries),
         prefilterCandidates: run2Prefilter?.candidates ?? 0,
       });
       outcome = {
@@ -652,6 +652,8 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
           ...queryStats(),
           ...skipStats(),
           ...extractionStats(),
+          ...leaseStats(),
+          ...(unreplayableQueries ? { unreplayableSkips: { queries: unreplayableQueries } } : {}),
           companies,
           suppressed,
           quickScan: {
@@ -678,8 +680,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
       stage = 'websiteProfile';
       try {
         const profileArgs = { workspaceId, runId, icpId: input.icpId, ...command };
-        // Each activity hands the companies it did not reach to the next one; a spent run budget
-        // ends the stage. A result recorded before the hand-off has no index and ends it too.
+        // Historical results can truncate a stage even if they also return a cursor.
         let profileContinuation: { startIndex: number; previousUnreplayable: boolean } | undefined;
         do {
           const pass = await signalActs.profileWebsitesForRun(
@@ -689,7 +690,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
             profileContinuation === undefined ? pass : addWebsiteProfilePass(websiteProfile, pass);
           countLeaseSkips('websiteProfile', pass.skippedForLease);
           profileContinuation =
-            typeof pass.nextIndex === 'number' && !pass.budgetTruncated
+            typeof pass.nextIndex === 'number' && !decodeDiscoveryStageStop(pass)
               ? { startIndex: pass.nextIndex, previousUnreplayable: pass.previousUnreplayable === true }
               : undefined;
         } while (profileContinuation !== undefined);
@@ -733,8 +734,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
     // 富集（Waterfall 富化段）：只给过了本 run ICP fit 门的高价值公司补 GLEIF 法律身份 + 母子关系（快事实，2 分钟活动）
     stage = 'enrich';
     const enrichArgs = { workspaceId, runId, icpId: input.icpId, ...command };
-    // Like the fit pass, each enrich activity hands the companies it did not reach to the next
-    // one, and a spent run budget ends the stage.
+    // An absent cursor or a recorded truncation ends this stage.
     let enrich: EnrichTotals | undefined;
     let enrichIndex: number | undefined;
     do {
@@ -743,7 +743,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
       );
       enrich = enrich === undefined ? pass : addEnrichPass(enrich, pass);
       countLeaseSkips('enrich', pass.skippedForLease);
-      enrichIndex = typeof pass.nextIndex === 'number' && !pass.budgetTruncated ? pass.nextIndex : undefined;
+      enrichIndex = typeof pass.nextIndex === 'number' && !decodeDiscoveryStageStop(pass) ? pass.nextIndex : undefined;
     } while (enrichIndex !== undefined);
 
     // 信号富集（数字足迹 + 结构化收割）：慢且时变，走独立长活动 + heartbeat；失败不拖垮整个 run
@@ -783,6 +783,8 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
           reason?: string;
           failed?: number;
           budgetTruncated: boolean;
+          stopReason?: DiscoveryStageStop;
+          skippedForDeadline?: number;
           /** Companies left because the admission lease had no room for them. */
           skippedForLease?: number;
           diagnostics?: Record<string, number>;
@@ -855,16 +857,13 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
       /* 专利预热是尽力而为的收口，失败不影响 run 状态 */
     }
 
-    // 预算截断的 run 绝不假 DONE（复审 HIGH）：**任一**预算消耗阶段打穿 run 预算 → PARTIAL——
-    // fit 漏判 / 发现阶段 / 富集 / 信号富集，均共享同一 run 预算账户，各自 wasExhausted 检出并上报，
-    // 编排层聚合（绝不因某阶段被 provider 吞掉 BudgetExceededError 而假 DONE）。截断量进 stats 可观测。
-    const budgetTruncated =
-      (fit.skippedForBudget ?? 0) > 0 ||
-      discoveryBudgetTruncated ||
-      enrich.budgetTruncated ||
-      (signals.budgetTruncated ?? false) ||
-      (contacts?.budgetTruncated ?? false) ||
-      (websiteProfile.budgetTruncated ?? false);
+    const skippedForCountLimit = fit.skippedForCountLimit ?? 0;
+    const contactStop = decodeDiscoveryStageStop(contacts);
+    const legacyTruncation =
+      (fit.skippedForBudget ?? 0) > skippedForCountLimit ||
+      legacyQueryTruncation ||
+      Boolean(decodeDiscoveryStageStop(enrich) || decodeDiscoveryStageStop(signals) || decodeDiscoveryStageStop(websiteProfile)) ||
+      contactStop === 'legacy_truncation';
     // G3 5.5：按公司跳过的被拒主体（tombstone/SUPPRESSED/失效）意味着漏了活儿 → 至少 PARTIAL。
     const skippedSubjects =
       (websiteProfile.skippedSubjects ?? 0) +
@@ -887,7 +886,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
     let status = resolveRunStatus({
       failures,
       totalQueries: queryCount,
-      budgetTruncated,
+      stageTruncated: legacyTruncation || skippedForCountLimit > 0 || contactStop === 'deadline',
       skippedSubjects,
       // Absent in histories recorded before the counter existed: replays keep their status.
       fitUnjudged: fit.unjudged ?? 0,
@@ -935,13 +934,10 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
         companies,
         suppressed,
         fit: fit.verdicts,
-        fitSkippedForBudget: fit.skippedForBudget ?? 0,
         fitUnjudged: fit.unjudged ?? 0,
-        // 预算截断按阶段拆开可观测（哪一路耗预算阶段打穿了 run 预算）+ 聚合总判。
-        discoveryBudgetTruncated,
-        enrichBudgetTruncated: enrich.budgetTruncated,
-        signalsBudgetTruncated: signals.budgetTruncated ?? false,
-        budgetTruncated,
+        ...(skippedForCountLimit ? { skippedForCountLimit: { fit: skippedForCountLimit } } : {}),
+        ...(contacts?.skippedForDeadline ? { skippedForDeadline: { contacts: contacts.skippedForDeadline } } : {}),
+        ...(legacyTruncation ? { legacyTruncation: true } : {}),
         skippedSubjects,
         websiteProfile: {
           profiled: websiteProfile.profiled,
