@@ -186,10 +186,14 @@ async function probe(
       },
     );
   } catch (error) {
-    if (isExecutionControlError(error)) throw error;
-    if (error instanceof ToolPolicyDenied) {
+    if (
+      error instanceof ToolPolicyDenied &&
+      (/^(?:source_policy(?: |$)|purpose not allowed for |domain \S+ is SUSPENDED$|source compliance )/u.test(error.reason) ||
+        !isExecutionControlError(error))
+    ) {
       return commit(deps, args, key, "policy_blocked");
     }
+    if (isExecutionControlError(error)) throw error;
     return commit(deps, args, key, classifyProviderErrorStatus(key, error));
   }
   const conflict =
