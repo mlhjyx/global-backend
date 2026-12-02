@@ -104,6 +104,8 @@ export interface ModelWebSearchDeps {
     task: string;
     messages: readonly ChatMessage[];
     tools: readonly ChatToolDefinition[];
+    /** 'none' on the answer-only round: tools stay defined because the history holds tool calls. */
+    toolChoice?: 'auto' | 'none';
   }): Promise<ModelWebSearchTurn>;
   /** web_search 工具的执行端（生产绑定 ToolBroker searxng.search）。 */
   search(query: string): Promise<readonly WebSearchToolHit[]>;
@@ -343,7 +345,10 @@ export async function runModelWebSearch(
     const turn = await deps.generateChat({
       task: task.id,
       messages: [...messages],
-      tools: answerOnly ? [] : MODEL_WEB_SEARCH_TOOLS,
+      // Keep the tool definitions on the answer-only round: the history already carries tool
+      // calls, and some upstreams reject tool-call history without tool definitions.
+      tools: MODEL_WEB_SEARCH_TOOLS,
+      ...(answerOnly ? { toolChoice: 'none' as const } : {}),
     });
     if (answerOnly && (turn.stopReason === 'tool_use' || turn.toolUses.length > 0)) return null;
     if (turn.stopReason === 'tool_use') {

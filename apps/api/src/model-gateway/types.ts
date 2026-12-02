@@ -183,6 +183,11 @@ export interface GenerateChatWithToolsInput {
   task: string;
   messages: readonly ChatMessage[];
   tools: readonly ChatToolDefinition[];
+  /**
+   * 'none' keeps the tool definitions (needed when the history already holds tool calls)
+   * but asks the model to answer without calling a tool. Defaults to 'auto'.
+   */
+  toolChoice?: 'auto' | 'none';
   model?: string;
   maxTokens?: number;
   /** 单次模型调用的费用上限（cents）；工具环的逐 hop 预算由调用方持有。 */

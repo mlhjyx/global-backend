@@ -285,7 +285,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     return {
       records,
       costCents: 0,
-      ...(Object.keys(deferrals.requeued).length > 0 ? { rateLimitDeferrals: deferrals } : {}),
+      ...(Object.keys(deferrals.requeued).length > 0 || deferrals.dropped > 0 ? { rateLimitDeferrals: deferrals } : {}),
       ...(lineage ? { lineage } : {}),
       modelExtractions: tallyModelExtractions(extractionCalls),
       ...(!records.length && jobs.every(({ result }) => result?.policyBlocked) && !extractionCalls.length
@@ -403,16 +403,20 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     let pageUrl: string | null = listUrl;
     const visited = new Set<string>();
     const extractionBudgetMs = (getTask('discovery.extract_list')?.timeoutMs ?? 0) + QUERY_RECEIPT_RESERVE_MS;
+    // A page only starts when its worst-case fetch still leaves the receipt reserve. The deadline
+    // is enforced here, never by denying an in-flight tool call: a mid-call external-action denial
+    // surfaces as a control error and would fail the whole query.
+    const fetchBudgetMs = DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS + DEFAULT_RATE_LIMIT_ACQUIRE_TIMEOUT_MS
+      + CRAWL4AI_REQUEST_TIMEOUT_MS + QUERY_RECEIPT_RESERVE_MS;
     const retryBudgetMs = DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS + DEFAULT_RATE_LIMIT_ACQUIRE_TIMEOUT_MS
       + CRAWL4AI_REQUEST_TIMEOUT_MS + extractionBudgetMs + RATE_LIMIT_REQUEUE_DELAY_MS;
-    const authorizeExternalAction = remainingQueryMs
-      ? async () => remainingQueryMs() > QUERY_RECEIPT_RESERVE_MS &&
-        (!ctx.authorizeExternalAction || (await ctx.authorizeExternalAction()) === true)
-      : ctx.authorizeExternalAction;
     let retrying = false;
 
     for (let page = 0; page < MAX_DIRECTORY_PAGINATION && pageUrl && !visited.has(pageUrl);) {
-      if (remainingQueryMs && remainingQueryMs() <= QUERY_RECEIPT_RESERVE_MS) break;
+      if (remainingQueryMs && remainingQueryMs() <= fetchBudgetMs) {
+        this.log(`stop ${pageUrl}: query window too short for another page`);
+        break;
+      }
       if (!admitsSource(pageUrl, policyCheck, denied)) {
         policyBlocked = true;
         break;
@@ -420,7 +424,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       const sourceUrl: string = pageUrl;
       if (
         !(await isAllowedByRobots(pageUrl, {
-          authorizeExternalAction,
+          authorizeExternalAction: ctx.authorizeExternalAction,
         }))
       ) {
         this.log(`skip ${pageUrl}: robots disallow`);
@@ -435,7 +439,6 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           // 显式限定为获客用途，供来源策略核对。
           {
             ...this.toolCtx(ctx, 'discovery.extract_list'),
-            authorizeExternalAction,
             purpose: ['discovery', 'enrichment'],
           },
         );
@@ -465,6 +468,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
             continue;
           }
           this.log('skip: crawl rate-limit acquisition timed out');
+          // A first-time timeout with no room to re-queue is still a lost page; a re-queued
+          // page is counted once below when the loop exits while retrying.
+          if (!retrying) deferrals.dropped += 1;
           break;
         }
         // 名录页抓取被主体绑定禁令拒绝时
@@ -484,7 +490,10 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         retrying = false;
       }
       if (textLength < 200) break;
-      if (remainingQueryMs && remainingQueryMs() <= (wasDeferred ? extractionBudgetMs : QUERY_RECEIPT_RESERVE_MS)) break;
+      if (remainingQueryMs && remainingQueryMs() <= extractionBudgetMs) {
+        this.log(`stop ${sourceUrl}: query window too short for list extraction${wasDeferred ? ' (after re-queue)' : ''}`);
+        break;
+      }
       visited.add(sourceUrl);
 
       const extraction = await this.extractList(sourceUrl, text, query, ctx);

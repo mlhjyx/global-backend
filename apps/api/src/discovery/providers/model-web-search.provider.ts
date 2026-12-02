@@ -285,6 +285,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
                 task: input.task,
                 messages: [...input.messages],
                 tools: [...input.tools],
+                ...(input.toolChoice ? { toolChoice: input.toolChoice } : {}),
               },
               this.modelCtx(ctx),
             );
