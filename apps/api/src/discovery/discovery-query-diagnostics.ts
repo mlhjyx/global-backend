@@ -1,3 +1,4 @@
+import { DISCOVERY_PROVIDER_RECORDS_MAX } from "../execution-limits/execution-envelope";
 import type { DiscoveryQueryReceipt } from "./discovery-query-receipt";
 import { DISCOVERY_QUERY_RECEIPT_MAX_ORDINAL } from "./discovery-query-receipt";
 
@@ -187,6 +188,28 @@ function validateReceiptIdentity(receipt: DiscoveryQueryReceipt): void {
   }
 }
 
+/** Keep pilot counts apart from the versioned outcome entries understood by older workers. */
+function mergeDirectoryPilot(
+  stats: Record<string, unknown>,
+  receipt: DiscoveryQueryReceipt,
+  settled: readonly PromiseSettledResult<{ key: string; r: { directoryPilotCount?: number } }>[],
+): Record<string, unknown> {
+  if (!receipt.providers.includes("directory")) return stats;
+  for (const item of settled) {
+    if (item.status !== "fulfilled" || item.value.key !== "directory") continue;
+    const count = item.value.r.directoryPilotCount;
+    if (!boundedInteger(count, DISCOVERY_PROVIDER_RECORDS_MAX) || count === 0) continue;
+    const existing = record(stats.directory_pilot) ?? {};
+    const key = String(receipt.queryOrdinal);
+    if (Object.hasOwn(existing, key)) {
+      if (existing[key] !== count) conflict();
+      return stats;
+    }
+    return { ...stats, directory_pilot: { ...existing, [key]: count } };
+  }
+  return stats;
+}
+
 /**
  * Merges explicit, allowlisted provider outcomes for this query into the run's
  * persisted stats. Returns the input object unchanged when there is nothing to
@@ -196,10 +219,11 @@ function validateReceiptIdentity(receipt: DiscoveryQueryReceipt): void {
 export function mergeDiscoveryQueryDiagnostics(
   stats: unknown,
   receipt: DiscoveryQueryReceipt,
-  settled: readonly PromiseSettledResult<{ key: string; r: { outcome?: unknown } }>[],
+  settled: readonly PromiseSettledResult<{ key: string; r: { outcome?: unknown; directoryPilotCount?: number } }>[],
 ): Record<string, unknown> {
-  const base: Record<string, unknown> = stats == null ? {} : (record(stats) ?? invalid());
   validateReceiptIdentity(receipt);
+  const stored: Record<string, unknown> = stats == null ? {} : (record(stats) ?? invalid());
+  const base = mergeDirectoryPilot(stored, receipt, settled);
   const providers = collectDiagnostics(receipt, settled);
   if (providers.length === 0) return base;
   const entries = storedEntries(base.queryDiagnostics);

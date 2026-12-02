@@ -1,3 +1,4 @@
+import { directProductTerms, readProductIntent, withProductIntent } from '../discovery/product-intent';
 import { randomUUID } from 'node:crypto';
 import { PLANNER_LANGUAGE_NAMES, plannerKeywordLanguage, plannerKeywordsMismatch } from './icp-planner-language';
 import {
@@ -663,6 +664,7 @@ export class IcpService {
         });
       }
     }
+    const intent = readProductIntent(icp.companyAttributes);
     const modelQueries = (out.queries ?? []) as QueryPlanModelOutput['queries'];
     // 血缘闸门：已启用却没有受治理血缘的冷路径源（TED/openFDA）不注入，也按 SOURCE_LINEAGE_UNAVAILABLE 记进移出说明。
     const dropped = countLineageGatedColdPaths(routing.dropped, enabledSources, [
@@ -672,13 +674,15 @@ export class IcpService {
     // G3 5.3：ICP 的贸易角色（分销商/制造商）确定性写进未带角色的 planner 查询，关键词搜索据此构造角色词。
     const planned = withCheapFirstShadowNote(
       withDroppedQueryNote(
-        withIcpTradeRole(routing.queries, icp.companyAttributes),
+        withIcpTradeRole(routing.queries.map((query) => withProductIntent(query, intent)), icp.companyAttributes),
         dropped,
       ),
       routing.cheapFirstShadow,
     );
     // §8.7 稳健：行业词仍从模型给出的全部查询采集（与数据源开关无关，只作冷路径解析的输入）。
-    const industryTerms = collectIndustryTerms(icp.companyAttributes, modelQueries);
+    const industryTerms = intent.confirmed_products.length
+      ? directProductTerms(intent)
+      : collectIndustryTerms(icp.companyAttributes, modelQueries);
     // §2.3/§8.7 冷路径 ICP→CPV：解析 ICP 行业/产品/目标市场 → CPV + buyer-country，确定性注入一条
     // TED 中标发现查询（LLM 绝不臆造 CPV 码）。人工门（DRAFT→READY）可见解析结果 + 覆盖 warning。
     // BI-30：TED 未启用时不解析、不注入（解析本身要花词表归一的模型调用）；血缘闸门：TED 没有受治理血缘时同样不注入。
@@ -709,7 +713,8 @@ export class IcpService {
 
     queries = prepareBuyerScenarioQueries(queries, scenario, icp.targetMarkets);
     queries = normalizePlanQueryCountries(queries);
-    queries = applyAdaptivePostPlanning(queries, adaptiveSignals, banditPlan);
+    queries = applyAdaptivePostPlanning(queries, adaptiveSignals, banditPlan)
+      .map((query) => withProductIntent(query, intent));
 
     const queryPlanId = result.durableReceipt
       ? domainAggregateIdForReceipt(result.durableReceipt, 'discovery.query_plan')
@@ -762,7 +767,7 @@ export class IcpService {
       const taxonomy = new TaxonomyResolver(this.prisma, this.gateway, this.runtimeTelemetry);
       const cpv = await resolveIcpToCpv(
         taxonomy,
-        { industryTerms, product: attrs.product ? String(attrs.product) : undefined, targetCountries },
+        { industryTerms, product: directProductTerms(readProductIntent(attrs)).join(", ") || (attrs.product ? String(attrs.product) : undefined), targetCountries },
         execution,
       );
       return buildTedQuery(cpv, planned) as QueryPlanModelOutput['queries'];
@@ -792,7 +797,7 @@ export class IcpService {
         taxonomy,
         {
           industryTerms,
-          product: attrs.product ? String(attrs.product) : undefined,
+          product: directProductTerms(readProductIntent(attrs)).join(", ") || (attrs.product ? String(attrs.product) : undefined),
           tradeSide: attrs.trade_side ? String(attrs.trade_side) : undefined,
           targetCountries: boundedTargetCountries(icp.targetMarkets), // openFDA 仅美国市场门（非美国目标 → 不注入）
         },

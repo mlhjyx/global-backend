@@ -290,7 +290,8 @@ export async function crawlHtml(
   await authorizeExternalAction?.();
   await beforePhysicalWire?.();
   const crawlerParams = buildCrawlHtmlRunConfigParams(renderOptions);
-  const executePhysicalWire = async () => {
+  const executePhysicalWire = async (signal?: AbortSignal) => {
+    const timeout = AbortSignal.timeout(CRAWL4AI_REQUEST_TIMEOUT_MS);
     const res = await fetch(`${base}/crawl`, {
       method: "POST",
       redirect: "error",
@@ -306,7 +307,7 @@ export async function crawlHtml(
           params: crawlerParams,
         },
       }),
-      signal: AbortSignal.timeout(CRAWL4AI_REQUEST_TIMEOUT_MS),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     const responseBytes = await readFetchResponseBodyBounded(
       res,

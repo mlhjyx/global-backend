@@ -1,0 +1,118 @@
+import { searchLanguageFor, searchableTerms } from './search-localization';
+
+export interface ProductIntent {
+  readonly confirmed_products: readonly string[];
+  readonly direct_product_synonyms: readonly string[];
+  readonly adjacent_applications: readonly string[];
+}
+
+const SOLAR_PRODUCT = /\b(?:solar|photovoltaics?|pv|hjt|topcon)\b|fotovolta|fotowolta|zonnepane|solaranlag|solarteur|güneş\s+enerj|太陽光|태양광|光伏|太阳能|điện mặt trời|โซล่าเซลล์/iu;
+const SOLAR_CHANNEL = /\bepc\b|工程总包/iu;
+const ALIASES = [
+  { pattern: /\b(?:water chillers?|industrial chillers?|laser chillers?)\b|冷水机/iu, terms: ['water chiller', 'industrial chiller', '冷水机'] },
+  { pattern: /\b(?:variable frequency drives?|variable speed drives?|vfds?|vsds?|ac drives?|frequency inverters?)\b|变频器/iu, terms: ['variable frequency drive', 'variable speed drive', 'VFD', 'AC drive', '变频器'] },
+  { pattern: /\b(?:air compressors?|compressed air)\b|空压机|空气压缩机/iu, terms: ['air compressor', 'compressed air equipment', '空压机'] },
+  { pattern: /\bstainless steel pumps?\b|不锈钢泵/iu, terms: ['stainless steel pump', '不锈钢泵'] },
+];
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+export function productTerms(value: unknown): string[] {
+  const items = Array.isArray(value) ? value : [value];
+  const terms = new Map<string, string>();
+  for (const item of items) {
+    if (typeof item !== 'string') continue;
+    const term = item.trim();
+    if (term && term.length <= 200 && !terms.has(term.toLowerCase())) terms.set(term.toLowerCase(), term);
+    if (terms.size >= 20) break;
+  }
+  return [...terms.values()];
+}
+
+export function hasSolarProduct(terms: readonly string[]): boolean {
+  return terms.some((term) => SOLAR_PRODUCT.test(term));
+}
+
+export function readProductIntent(value: unknown): ProductIntent {
+  const input = record(value);
+  const buyer = record(input.buyer_spec);
+  const confirmed = productTerms(input.confirmed_products ?? buyer.confirmed_products ??
+    (input.inputBasis === 'selected_products' ? input.inputProducts : undefined));
+  const solar = hasSolarProduct(confirmed);
+  const adjacent = productTerms([
+    ...productTerms(input.adjacent_applications ?? buyer.adjacent_applications),
+    ...confirmed.map((term) => /\sfor\s+(.+)$/iu.exec(term)?.[1]),
+  ]);
+  const aliases = confirmed.flatMap((product) =>
+    ALIASES.filter(({ pattern }) => pattern.test(product)).flatMap(({ terms }) => terms));
+  return {
+    confirmed_products: confirmed,
+    direct_product_synonyms: productTerms([
+      ...aliases,
+      ...productTerms(input.direct_product_synonyms ?? buyer.direct_product_synonyms),
+    ]).filter((term) => (solar || !SOLAR_PRODUCT.test(term)) &&
+      !adjacent.some((application) => normalizedText(application) === normalizedText(term))),
+    adjacent_applications: adjacent,
+  };
+}
+
+function normalizedText(value: string): string {
+  return value.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+/** Match a complete phrase, tolerating ordinary English singulars and plurals. */
+export function hasProductTerm(text: string, terms: readonly string[]): boolean {
+  const normalized = normalizedText(text);
+  return terms.some((term) => {
+    const phrase = normalizedText(term);
+    if (!phrase) return false;
+    if (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(phrase)) {
+      return normalized.includes(phrase);
+    }
+    return ` ${normalized} `.includes(` ${phrase} `) ||
+      ` ${normalized} `.includes(` ${phrase}s `);
+  });
+}
+
+export function directProductTerms(intent: ProductIntent): string[] {
+  return [...intent.confirmed_products, ...intent.direct_product_synonyms];
+}
+
+export function productSearchAnchors(query: { filters?: Record<string, unknown> }): string[] {
+  const intent = readProductIntent(query.filters);
+  if (!intent.confirmed_products.length) return [];
+  const language = searchLanguageFor(query);
+  const localized = searchableTerms([...intent.direct_product_synonyms, ...intent.confirmed_products], language);
+  return localized.length ? localized : [...intent.confirmed_products];
+}
+
+/** Prefer names for the product itself over full names that include its application. */
+export function productTopics(intent: ProductIntent): string[] {
+  return intent.direct_product_synonyms.length
+    ? [...intent.direct_product_synonyms]
+    : [...intent.confirmed_products];
+}
+
+export function anchorProductSearch(text: string, anchors: readonly string[]): string {
+  return anchors.length && !hasProductTerm(text, anchors) ? `${anchors[0]} ${text}` : text;
+}
+
+/** The plan first receives the intent from the ICP. Providers also apply it at dispatch. */
+export function withProductIntent<Q extends { filters?: Record<string, unknown>; keywords?: readonly string[] }>(
+  query: Q,
+  intent: ProductIntent,
+  providerKey?: string,
+): Q {
+  if (!intent.confirmed_products.length) return query;
+  const filters = { ...query.filters, ...intent, product: directProductTerms(intent) };
+  const anchors = productSearchAnchors({ filters });
+  const places = (providerKey ?? query.filters?.source_hint) === 'google_places';
+  const existing = searchableTerms(productTerms(query.keywords), searchLanguageFor({ filters })).filter((term) =>
+    (!places || hasSolarProduct(intent.confirmed_products) ||
+      (!SOLAR_PRODUCT.test(term) && !SOLAR_CHANNEL.test(term))) &&
+    hasProductTerm(term, anchors));
+  const keywords = productTerms([...existing, ...anchors]).slice(0, 8);
+  return { ...query, filters, keywords };
+}

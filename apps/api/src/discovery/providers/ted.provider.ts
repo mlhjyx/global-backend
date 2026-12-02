@@ -1,3 +1,4 @@
+import { productSearchAnchors, readProductIntent } from '../product-intent';
 import { createHash } from 'node:crypto';
 import {
   CompanyDiscoveryAdapter,
@@ -30,6 +31,13 @@ const TED_ATTRIBUTION = 'Source: TED — © European Union; reused under CC BY 4
 const TED_DURABLE_AWARDS_MAX = 32;
 const DEFAULT_SINCE_DAYS = 30;
 const TED_LICENSE = 'CC BY 4.0'; // §8.5 写入 field_evidence.license（展示/法务 token；SPDX slug 'CC-BY-4.0' 见 attributes.ted.license）
+export function tedProductTerms(query: Pick<CompanyDiscoveryQuery, 'filters'>): string[] {
+  return productSearchAnchors(query)
+    .map((term) => term.normalize('NFKC').replace(/[^\p{Script=Latin}\p{M}\p{N} -]+/gu, ' ').trim())
+    .filter((term) => /\p{Script=Latin}/u.test(term) && term.length <= 120)
+    .slice(0, 3);
+}
+
 const TED_ID_SCHEME = 'ted-natid'; // §8.4 国别税号/注册号命名空间（绝不与 lei 等其它 id 体系串号）
 
 /**
@@ -67,6 +75,11 @@ export class TedDiscoveryProvider implements CompanyDiscoveryAdapter {
     const cpvCodes = readCpvCodes(filters);
     if (!cpvCodes.length) return this.emptyLineage(); // 无 CPV → 不启动（绝不裸拉全库）
 
+    const productTerms = tedProductTerms(query);
+    if (readProductIntent(filters).confirmed_products.length && productTerms.length === 0) {
+      return this.emptyLineage();
+    }
+
     // §8.8 合规门（收口②：Broker 单点判定）：ted.search 是 required 工具——SUSPENDED/未登记/
     // 用途不符/无 reader 一律 fail-closed。无 broker = 不允许直连（生产 registry 两处均注入）。
     if (!this.deps?.broker) {
@@ -89,6 +102,7 @@ export class TedDiscoveryProvider implements CompanyDiscoveryAdapter {
           kind: 'award',
           params: {
             cpvCodes,
+            ...(productTerms.length ? { productTerms } : {}),
             buyerCountries: readBuyerCountries(filters),
             sinceDays: readSinceDays(filters),
             // 持久投影 ted-search/v1 的 awards 上限 32，且整包还要过 120 KiB 聚合门——

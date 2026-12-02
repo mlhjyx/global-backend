@@ -76,6 +76,7 @@ export interface ComplianceMeta {
 
 /** 执行上下文——由 Broker 注入，工具只读取，不自造。 */
 export interface ToolContext {
+  readonly signal?: AbortSignal;
   workspaceId: string;
   runId?: string;
   taskContractId?: string; // 发起此调用的 AI Task（用于 allowedTools 校验与 Trace）
@@ -180,8 +181,9 @@ export function isTerminalExternalActionPolicyDenied(error: unknown): boolean {
 
 /** Reusable fail-closed guard for tools that contain more than one wire. */
 export async function assertToolExternalActionAuthorized(
-  ctx: Pick<ToolContext, "authorizeExternalAction">,
+  ctx: Pick<ToolContext, "authorizeExternalAction" | "signal">,
 ): Promise<void> {
+  ctx.signal?.throwIfAborted();
   if (!ctx.authorizeExternalAction) return;
   try {
     if ((await ctx.authorizeExternalAction()) === true) return;

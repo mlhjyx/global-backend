@@ -1,3 +1,4 @@
+import { directProductTerms, hasProductTerm, type ProductIntent } from './product-intent';
 import {
   classifyFreshnessTier,
   isFactCompleteForSkipCrawl,
@@ -33,6 +34,7 @@ export interface SharedPoolRecallQuery {
   readonly partnerBrands?: readonly string[];
   readonly certifications?: readonly string[];
   readonly productTags?: readonly string[];
+  readonly productIntent?: ProductIntent;
   readonly applicationSegments?: readonly string[];
   readonly keywords?: readonly string[];
   readonly queryEmbedding?: readonly number[] | null;
@@ -156,8 +158,14 @@ export function rankSharedPoolCandidates(input: {
   let cooledDownCount = 0;
   const ranked: SharedPoolRecallCandidate[] = [];
 
+  const requiredTerms = input.query.productIntent ? directProductTerms(input.query.productIntent) : [];
   for (const row of input.rows) {
     const { fact, similarityScore } = row;
+    if (requiredTerms.length && ![
+      ...fact.productCategories,
+      ...fact.techSpecTags,
+      fact.websiteSummary ?? '',
+    ].some((term) => hasProductTerm(term, requiredTerms))) continue;
     const freshnessTier = classifyFreshnessTier(fact.lastVerifiedAt, nowMs);
     const cooldown = input.cooldownByDomain.get(fact.domain) ?? EMPTY_COOLDOWN;
     if (cooldown.cooledDown) cooledDownCount += 1;

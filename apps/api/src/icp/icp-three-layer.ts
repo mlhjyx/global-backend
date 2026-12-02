@@ -1,3 +1,4 @@
+import { directProductTerms, readProductIntent, type ProductIntent } from '../discovery/product-intent';
 import { icpTradeRole } from '../discovery/icp-trade-role';
 import type { BuyerProcurementScenario } from '../discovery/buyer-procurement-scenarios';
 import { targetCountryCodes } from '../discovery/search-localization';
@@ -19,7 +20,7 @@ export interface IcpSellerProfileLayer {
   readonly source_channel: SellerSourceChannel | null;
 }
 
-export interface IcpBuyerSpecLayer {
+export interface IcpBuyerSpecLayer extends ProductIntent {
   readonly target_roles: readonly string[];
   readonly trade_side: string;
   readonly product_categories: readonly string[];
@@ -280,7 +281,8 @@ export function buildThreeLayerIcpAttributes(input: {
       ? existingBuyer.trade_side.trim()
       : resolvedRole ?? (typeof attrs.trade_side === 'string' ? attrs.trade_side : 'distributor'));
 
-  const rawCategories = [
+  const intent = readProductIntent(attrs);
+  const rawCategories = intent.confirmed_products.length ? directProductTerms(intent) : [
     ...asStrings(existingBuyer.product_categories),
     ...asStrings(attrs.product),
     ...asStrings(attrs.keywords),
@@ -317,6 +319,7 @@ export function buildThreeLayerIcpAttributes(input: {
     target_roles: targetRoles.length > 0 ? targetRoles : [tradeSide],
     trade_side: tradeSide,
     product_categories: productCategories,
+    ...intent,
     industries: uniqueStrings([
       ...asStrings(existingBuyer.industries),
       ...asStrings(attrs.industry),
@@ -372,6 +375,7 @@ export function buildThreeLayerIcpAttributes(input: {
 
   return {
     ...attrs,
+    ...(intent.confirmed_products.length ? { product: directProductTerms(intent) } : {}),
     process_required: buyerSpec.process_required,
     ...(scenario ? { procurement_scenario: scenario } : {}),
     seller_profile: sellerProfile,
