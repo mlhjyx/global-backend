@@ -275,7 +275,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     maxCostCents: 40,
     maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 180000,
-    primaryAttemptTimeoutMs: 45_000,
+    primaryAttemptTimeoutMs: 70_000,
     description:
       '基于卖方企业的已确认事实(Claim)，设计理想客户画像(ICP)：目标公司属性、痛点、采购触发信号、排除条件、价值主张、目标市场、买家委员会角色，以及机器可评估的验证规则(qualification_rules)。规则的 field 使用规范属性名：industry/sub_industry/region/country/employee_count/revenue/certifications/keywords/tech/business_model/end_markets。',
     outputSchema: closedObject({
@@ -390,7 +390,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     maxCostCents: 3,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 120000,
-    primaryAttemptTimeoutMs: 20_000,
+    primaryAttemptTimeoutMs: 30_000,
     description:
       '根据一家公司官网首页与 Impressum 的文本，判断它在所给品类上的贸易角色：distributor（分销/经销/代理，含进口商）、wholesaler（批发/B2B 大宗供货）、manufacturer（自有研发制造）、mixed（既制造又分销他牌）、service（安装/维修/工程服务为主）、other（无关或无法判断）。同时列出页面明确出现的在售第三方品牌名（只写品牌，不写人名、邮箱、电话），并判断是否有自有制造。只允许使用给定文本中明确出现的信息，禁止编造；证据片段逐字摘自文本且不得包含人名或联系方式。',
     outputSchema: closedObject({
@@ -519,7 +519,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     maxCostCents: 5,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 180000,
-    primaryAttemptTimeoutMs: 35_000,
+    primaryAttemptTimeoutMs: 60_000,
     description:
       '判断给定网页是否为一个企业名录/列表页（协会会员名录、展会参展商名单、行业目录），若是则抽取其中列出的**多家公司**。只允许使用页面文本中明确出现的公司，禁止编造。若页面只讲一家公司或根本不是名录，is_directory 置 false、companies 置空。每家公司尽量给出官网与所在地（仅当文本出现）。',
     outputSchema: closedObject({
@@ -578,7 +578,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 180000,
-    primaryAttemptTimeoutMs: 35_000,
+    primaryAttemptTimeoutMs: 45_000,
     description:
       '批量粗筛（L1 快扫，provisional）：给定卖方 ICP 与一批候选公司（每家含名称、域名、国家、行业、贸易角色、产品/关键词与简要证据），逐家按两层口径判断是否为该卖方的真实目标买家：\n1) 必过层（决定 match / weak / mismatch）：重点核对① 行业赛道是否一致 ② 商业角色是否匹配目标买家（如分销商、批发商、进口商、EPC、电站/工程开发商、系统集成商、终端采购方；竞品同行代工厂判 mismatch）③ 目标市场是否吻合。\n2) 加分层（卖方细分产品参数/型号/工艺卖点仅作加分参考，绝不作拒判门槛）：候选官网摘要通常只写大类业务，严禁仅因未提及卖方具体技术参数就把真实行业买家降判为 weak 或 mismatch。\n明确无关行业（软件/IT咨询、消费零售、公用垄断/政府监管等）、纯竞品制造商、非目标区域或明显无效页一律直接判 mismatch（不得放进 weak）；仅在行业看似相关但信息过少无法确认买家角色、或属于信息撮合平台时判 weak 交深判复核；其余符合行业与买家角色的判 match。对每个 index 输出 verdict（match | weak | mismatch）与一句中文理由。',
     outputSchema: closedObject({
@@ -635,7 +635,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     maxCostCents: 40,
     maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 180000,
-    primaryAttemptTimeoutMs: 45_000,
+    primaryAttemptTimeoutMs: 70_000,
     // BI-30: the sources the planner may use are listed per request in the prompt
     // (only the ENABLED ones), so this description names none of them.
     description:
