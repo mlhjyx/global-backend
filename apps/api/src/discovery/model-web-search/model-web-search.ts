@@ -15,7 +15,7 @@ import type {
  * 不写业务表；候选是否入库由 provider 层决定。
  *
  * 不变量：
- *  - 工具环有轮数与调用数上限，超限即失败（fail-closed），不无限追问；
+ *  - 工具环有轮数与调用数上限，到达轮数上限仍无答案时结束探索；
  *  - 最终答案必须是严格 JSON，域名与证据 URL 均通过语法校验，缺证据拒收；
  *  - 工具输入（query）由模型给出但执行前再次校验类型与长度——模型输出不可信。
  */
@@ -289,7 +289,7 @@ export function parseModelWebSearchAnswer(text: string): ModelWebSearchCandidate
 
 /**
  * 超出搜索预算的调用：不执行搜索，回填一条明确的结算消息（含错误码），
- * 让模型立即用已有结果作答；轮数上限仍是硬失败（ROUND_BUDGET_EXCEEDED）。
+ * 让模型立即用已有结果作答；轮数上限保持不变。
  */
 function budgetExhaustedToolResultMessage(
   use: ModelWebSearchToolUse,
@@ -316,10 +316,11 @@ function toolResultMessage(use: ModelWebSearchToolUse, hits: readonly WebSearchT
   };
 }
 
+/** Returns null when all rounds completed without a final answer. Wire and receipt errors propagate. */
 export async function runModelWebSearch(
   deps: ModelWebSearchDeps,
   input: ModelWebSearchInput,
-): Promise<{ candidates: ModelWebSearchCandidate[]; rounds: number; toolCalls: number }> {
+): Promise<{ candidates: ModelWebSearchCandidate[]; rounds: number; toolCalls: number } | null> {
   const maxRounds = Math.max(1, deps.maxRounds ?? MODEL_WEB_SEARCH_MAX_ROUNDS);
   const maxToolCalls = Math.max(1, deps.maxToolCalls ?? MODEL_WEB_SEARCH_MAX_TOOL_CALLS);
   const task = getTask('discovery.web_search_candidates');
@@ -377,8 +378,5 @@ export async function runModelWebSearch(
       toolCalls,
     };
   }
-  throw new ModelWebSearchError(
-    'MODEL_WEB_SEARCH_ROUND_BUDGET_EXCEEDED',
-    `工具环超过 ${maxRounds} 轮仍未给出答案`,
-  );
+  return null;
 }

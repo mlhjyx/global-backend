@@ -16,10 +16,17 @@ export class RateLimitStoreUnavailableError extends Error {
 
 export class RateLimitAcquireTimeoutError extends Error {
   readonly code = 'RATE_LIMIT_ACQUIRE_TIMEOUT';
+  // Acquisition ended before dispatch. Keep tool metadata out of the control classifier's error fields.
+  readonly #toolId: string;
 
-  constructor(public readonly toolId: string) {
+  constructor(toolId: string) {
     super(`rate-limit acquisition timed out for ${toolId}`);
     this.name = 'RateLimitAcquireTimeoutError';
+    this.#toolId = toolId;
+  }
+
+  get toolId(): string {
+    return this.#toolId;
   }
 }
 
