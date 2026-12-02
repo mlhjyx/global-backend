@@ -1,5 +1,5 @@
 import type { Prisma } from '@prisma/client';
-import { isStrictRoleEmail, type GreenCompanyFact } from '../shared-facts/green-company-fact';
+import { isStrictRoleEmail, normalizeCompanyDomain, type GreenCompanyFact } from '../shared-facts/green-company-fact';
 import { websiteItemProofKey, type WEBSITE_LIST_FIELDS, type EntityGraphFact } from '../shared-facts/entity-graph-types';
 import type { ObjectiveCompanyProfile } from '../discovery/streaming/shared-pool-recall.port';
 import { companyContactObservation, persistCompanyContactPoints } from '../discovery/company-contact-points';
@@ -47,8 +47,15 @@ export async function projectDeliveryProfile(
   const observedAt = new Date(profile.observedAt);
   if (typeof stream.profileObservedAt === 'string' && Date.parse(stream.profileObservedAt) > observedAt.getTime()) return;
   const tradeRole = describeCompanyRole(profile.tradeRole) ? profile.tradeRole : null;
-  const fields = { homepageUrl: url, tradeRole, tradeRoleConfidence: profile.tradeRoleConfidence ?? null, ownManufacturing: profile.ownManufacturing ?? null, partnerBrands: publicLabels(profile.partnerBrands),
-    mainProducts: publicLabels(profile.mainProducts), profileObservedAt: observedAt.toISOString() };
+  const fields = {
+    homepageUrl: url, tradeRole,
+    tradeRoleConfidence: profile.tradeRoleConfidence ?? null,
+    ownManufacturing: profile.ownManufacturing ?? null,
+    partnerBrands: publicLabels(profile.partnerBrands),
+    mainProducts: publicLabels(profile.mainProducts),
+    profileObservedAt: observedAt.toISOString(),
+  };
+  if (!tradeRole && !fields.partnerBrands.length && !fields.mainProducts.length && fields.ownManufacturing === null) return;
   if (!Object.entries(fields).every(([key, value]) => JSON.stringify(stream[key]) === JSON.stringify(value))) {
     await tx.canonicalCompany.update({ where: { id: company.id }, data: {
       attributes: { ...company.attributes, streaming_extraction: { ...stream, ...fields } } as Prisma.InputJsonValue,
@@ -57,7 +64,7 @@ export async function projectDeliveryProfile(
   }
   const identity = { workspaceId, entityType: 'company', entityId: company.id,
     field: STREAMING_PROFILE_FIELD, sourceUrl: url, fetchedAt: observedAt, providerKey: 'streaming_website' };
-  if (!await tx.fieldEvidence.findFirst({ where: identity, select: { id: true } })) {
+  if (!await tx.fieldEvidence.findFirst({ where: { ...identity, value: { equals: fields } }, select: { id: true } })) {
     await tx.fieldEvidence.create({ data: { ...identity, value: fields, license: 'public', dataClass: 'green', allowedActions: ['display', 'match'] } });
   }
 }
@@ -68,7 +75,8 @@ export async function projectSharedWebsiteFact(
   { green, entity }: SharedWebsiteFact,
 ) {
   const url = companyWebsiteSource(green.homepageUrl, company.domain);
-  if (!url || !fromWebsite(green.sourceKind) || !(Date.parse(green.expiresAt) > Date.now())) return;
+  if (!url || normalizeCompanyDomain(green.domain) !== normalizeCompanyDomain(company.domain) ||
+      !fromWebsite(green.sourceKind) || !(Date.parse(green.expiresAt) > Date.now())) return;
   // Merged entity rows can contain registry or directory fields. Legacy green rows
   // have a single source. Use only allowlisted fields with public website provenance.
   const allowed = (field: string) => !entity || fromWebsite(entity.fieldProvenance[field]?.sourceKind);

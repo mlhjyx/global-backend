@@ -808,9 +808,12 @@ export class LeadService {
             await this.dataRights.logDecision(tx, ctx.workspaceId, rightsCtx, rights, {
               subjectType: 'lead', subjectId: leadId, correlationId: refreshRunId,
             });
+            const revision = await tx.lead.update({
+              where: { id: leadId }, data: { version: { increment: 1 } }, select: { version: true },
+            });
             await tx.outboxEvent.create({ data: {
               ...refreshScope, correlationId: refreshRunId, schemaVersion: 1, privacyClassification: 'RESTRICTED',
-              payload: { lead_id: leadId, canonical_company_id: effectiveCompany.id, qualification_event_id: accepted.eventId, revision: lead.version,
+              payload: { lead_id: leadId, canonical_company_id: effectiveCompany.id, qualification_event_id: accepted.eventId, revision: revision.version,
                 contact_refs: qualifiedContactRefs(effectiveCompany.contacts) },
             } });
           }
