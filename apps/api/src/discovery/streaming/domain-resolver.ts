@@ -1,3 +1,6 @@
+import { isCompanyWebsitePageUrl } from '../impressum/find-legal-pages';
+import { companyRegistration, websiteIdentityConflicts } from './qualification-evidence';
+import type { L1Stages } from './l1-stages';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import type { HttpFirstCachePort } from '../../adapters/http-first-fetch';
 import type { PrismaService } from '../../prisma/prisma.service';
@@ -398,6 +401,8 @@ export async function resolveMissingCompanyDomain(input: {
   };
   industries?: readonly string[];
   authorizeExternalAction?: () => Promise<boolean>;
+  signal?: AbortSignal;
+  deferBinding?: boolean;
 }): Promise<{ domain: string | null; source: MissingDomainResolutionSource }> {
   const packContext: DomainResolverPackContext = {
     country: input.company.country,
@@ -408,6 +413,7 @@ export async function resolveMissingCompanyDomain(input: {
 
   const fromAttrs = extractDomainFromAttributes(input.company.attributes, packContext);
   if (fromAttrs) {
+    if (input.deferBinding) return { domain: fromAttrs, source: 'attributes' };
     const outcome = await persistResolvedDomainSafely(
       input.prisma,
       input.workspaceId,
@@ -435,6 +441,7 @@ export async function resolveMissingCompanyDomain(input: {
       { q: query, categories: ['general'] },
       {
         workspaceId: input.workspaceId,
+        signal: input.signal,
         taskContractId: 'discovery.extract_company',
         correlationId: `${input.runId}:${input.companyId}:l05-domain`,
         purpose: ['discovery'],
@@ -445,9 +452,11 @@ export async function resolveMissingCompanyDomain(input: {
     results = Array.isArray(response.data?.results) ? response.data.results : [];
   } catch (error) {
     if (shouldRethrowBrokerError(error)) throw error;
+    input.signal?.throwIfAborted();
     return { domain: null, source: 'none' };
   }
 
+  input.signal?.throwIfAborted();
   const picked = pickOfficialDomainFromSearchResults(
     results,
     input.company.name,
@@ -455,6 +464,7 @@ export async function resolveMissingCompanyDomain(input: {
     packContext,
   );
   if (!picked) return { domain: null, source: 'none' };
+  if (input.deferBinding) return { domain: picked, source: 'searxng' };
 
   const outcome = await persistResolvedDomainSafely(
     input.prisma,
@@ -483,6 +493,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   isImportedBuyer: boolean;
   industries?: readonly string[];
   deferSharedFactsWriteback?: boolean;
+  stages?: L1Stages;
   urlContentCache?: HttpFirstCachePort;
   singleflight?: CrawlSingleflight;
 }): Promise<{
@@ -500,7 +511,9 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     input.prisma.withWorkspace(input.workspaceId, (tx) =>
       companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId),
     );
-  const resolved = await resolveMissingCompanyDomain({
+  const resolve = (signal?: AbortSignal) => resolveMissingCompanyDomain({
+    signal,
+    deferBinding: true,
     broker: input.broker,
     prisma: input.prisma,
     workspaceId: input.workspaceId,
@@ -510,7 +523,18 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     industries: input.industries,
     authorizeExternalAction,
   });
+  const resolved = input.stages ? await input.stages.run('domain', resolve) : await resolve();
   const effectiveDomain = resolved.domain;
+  const discard = async () => {
+    if (effectiveDomain && resolved.source === 'existing') {
+      await input.prisma.withWorkspace(input.workspaceId, (tx) => tx.canonicalCompany.updateMany({
+        where: { id: input.companyId, domain: input.company.domain, status: { not: 'SUPPRESSED' } },
+        data: { domain: null, version: { increment: 1 } },
+      }));
+    }
+    return { domain: null, domainResolutionSource: 'conflict' as const, extraction: null,
+      sharedFactHit: false, cooldownFlagged: false, cooldownRetryAfterDays: null };
+  };
 
   const preFetch = await input.sharedFacts.lookupL1PreFetch({
     domain: effectiveDomain,
@@ -518,7 +542,8 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   const cooldownFlagged = preFetch.cooldown.cooledDown;
   const cooldownRetryAfterDays = cooldownFlagged ? preFetch.cooldown.retryAfterDays : null;
 
-  if (preFetch.hit && preFetch.syntheticExtraction) {
+  if (preFetch.hit && preFetch.syntheticExtraction && !companyRegistration(input.company.attributes) &&
+    resolved.source === 'existing') {
     const sharedObjectiveProfile = preFetch.entityFact
       ? projectEntityGraphToObjectiveProfile(preFetch.entityFact, {
           cooldownFlagged: preFetch.cooldown.cooledDown,
@@ -541,7 +566,8 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
 
   let extraction: StreamingCompanyExtraction | null = null;
   if (effectiveDomain) {
-    extraction = await extractCompanyWebsiteStreaming({
+    const fetchWebsite = (signal?: AbortSignal) => extractCompanyWebsiteStreaming({
+      signal,
       broker: input.broker,
       workspaceId: input.workspaceId,
       companyId: input.companyId,
@@ -553,6 +579,16 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
         ? { singleflight: input.singleflight, skipSingleflight: input.isImportedBuyer }
         : {}),
     });
+    extraction = input.stages ? await input.stages.run('fetch', fetchWebsite) : await fetchWebsite();
+    if (extraction.pagesFetched.length && !isCompanyWebsitePageUrl(extraction.homepageUrl, effectiveDomain)) return discard();
+    if (extraction.websiteIdentity && websiteIdentityConflicts(input.company, extraction.websiteIdentity)) return discard();
+    if (resolved.source !== 'existing') {
+      if (!extraction.pagesFetched.length) return { domain: null, domainResolutionSource: 'none', extraction: null,
+        sharedFactHit: false, cooldownFlagged, cooldownRetryAfterDays };
+      const outcome = await persistResolvedDomainSafely(input.prisma, input.workspaceId, input.companyId, effectiveDomain);
+      if (outcome !== 'saved') return { domain: null, domainResolutionSource: 'conflict', extraction: null,
+        sharedFactHit: false, cooldownFlagged, cooldownRetryAfterDays };
+    }
     if (extraction.pagesFetched.length > 0 && !input.deferSharedFactsWriteback) {
       await input.sharedFacts.writeBackFromStreamingExtraction({
         domain: effectiveDomain,

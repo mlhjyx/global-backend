@@ -1,3 +1,6 @@
+import { createHash } from 'node:crypto';
+import { TenantConcurrencySemaphore } from '../../runtime/tenant-concurrency-semaphore';
+import { hasTargetMarketEvidence } from './qualification-evidence';
 import { getTask } from '../../ai-tasks/task-registry';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
@@ -38,6 +41,10 @@ import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
  *    verdict, ~15%) escalate to strong tier (`judgeCompanyFitV3` / `discovery.qualify_fit` / `gpt-6.2-sol`).
  */
 
+const strongReviewSlots = new TenantConcurrencySemaphore({
+  name: 'streaming_l1_strong_review', perTenantLimit: 3, globalLimit: 3, acquireTimeoutMs: 0,
+});
+
 export const DEFAULT_MICRO_BATCH_SIZE = 10;
 export const MIN_MICRO_BATCH_CONCURRENCY = 2;
 export const MAX_MICRO_BATCH_CONCURRENCY = 6;
@@ -48,6 +55,7 @@ export interface MicroBatchFitCandidate {
   readonly companyId: string;
   readonly profile: ObjectiveCompanyProfile;
   readonly rawEvidence?: FitV3CompanyEvidence;
+  readonly identityConflict?: boolean;
   readonly authorizeExternalAction?: () => Promise<boolean>;
 }
 
@@ -83,6 +91,7 @@ export interface RunMicroBatchFitInput {
   readonly runId: string;
   readonly icp: FitV3IcpContext;
   readonly candidates: readonly MicroBatchFitCandidate[];
+  readonly signal?: AbortSignal;
   readonly cache?: FitIcpCache;
   readonly batchSize?: number;
   readonly concurrency?: number;
@@ -97,6 +106,7 @@ export interface RunMicroBatchFitOutput {
   readonly icpVersionHash: string;
   readonly results: readonly MicroBatchFitCandidateResult[];
   readonly metrics: MicroBatchFitMetrics;
+  readonly failedCompanyIds: readonly string[];
 }
 
 interface FastBatchJudgmentItem {
@@ -134,11 +144,27 @@ export function buildMicroBatchFitSystemPrompt(icp: FitV3IcpContext): string {
     '你将收到同一租户 ICP 下的多份客观企业档案（最多 20 家，已去 PII）。请逐家严格按两层口径输出客观评分（0-100）、三项布尔硬门标志与 verdict（match | weak | uncertain | mismatch）。',
     '硬边界：',
     '- 绝不因买家档案未提及卖方细分技术参数而降判或判 mismatch；',
-    '- 命中同行/竞争对手/无关行业直接 peer_exclusion_hit=true 且 verdict=mismatch、score<=25；',
+    '- 直接竞争的目标产品制造商标 peer_exclusion_hit；无关行业只标 industry_track_pass=false，纯服务只标 buyer_role_pass=false。兼售目标设备的安装或维修商按转售证据判断；',
     '- 明确高质量买家给 match 且 score>=75；信息模糊/边界给 weak 或 uncertain 且 score 落在 45-74 供强模型复核；',
     '- 每条输出必须携带精确对应的 index 与一句简明中文 reason。',
   ].join('\n');
   return withUntrustedWebContentGuard(`${header}\n\n${buildFitV3RubricBlock(canonicalIcp)}`);
+}
+
+/** Only export the two public commercial claims, never the text or contact information. */
+function resaleSignals(candidate: MicroBatchFitCandidate) {
+  const sentences = (candidate.rawEvidence?.visibleText ?? '').slice(0, 16_000)
+    .split(/[.!?\n]+/u).filter((s) => !/\b(?:not|never|no longer|only service)\b/iu.test(s));
+  return {
+    products_offered_for_sale: sentences.some((s) => /\b(?:equipment|products?|machines?)\s+for sale\b|\bwe (?:sell|stock)\b/iu.test(s)),
+    sources_from_third_party_manufacturers: sentences.some((s) =>
+      /\b(?:sourced?|purchased?|procured?)\s+(?:directly\s+)?from\s+(?:[a-z-]+\s+){0,3}manufacturers?\b/iu.test(s)),
+  };
+}
+
+function fitCacheFactHash(candidate: MicroBatchFitCandidate): string {
+  return createHash('sha256').update(candidate.profile.factVersionHash)
+    .update(JSON.stringify(resaleSignals(candidate))).digest('hex');
 }
 
 /** Per-batch untrusted user payload containing compact objective company profiles only. */
@@ -154,6 +180,7 @@ export function buildMicroBatchFitUserPrompt(
       country: p.country,
       industry: p.industry ?? null,
       trade_role: p.tradeRole,
+      website_resale_signals: resaleSignals(candidate),
       own_manufacturing: p.ownManufacturing ?? null,
       summary: p.summary,
       product_tags: p.productTags.slice(0, 14),
@@ -252,7 +279,7 @@ function toFitV3ResultFromFast(item: FastBatchJudgmentItem): FitV3Result {
 }
 
 function synthesizeEvidenceForEscalation(candidate: MicroBatchFitCandidate): FitV3CompanyEvidence {
-  if (candidate.rawEvidence) return candidate.rawEvidence;
+
   const p = candidate.profile;
   const textParts = [
     p.summary ? `Summary: ${p.summary}` : '',
@@ -263,6 +290,10 @@ function synthesizeEvidenceForEscalation(candidate: MicroBatchFitCandidate): Fit
     p.applicationSegments?.length ? `Segments: ${p.applicationSegments.join(', ')}` : '',
     p.endMarkets?.length ? `End markets: ${p.endMarkets.join(', ')}` : '',
   ].filter(Boolean);
+  if (candidate.rawEvidence) return {
+    ...candidate.rawEvidence,
+    visibleText: [textParts.join('\n'), candidate.rawEvidence.visibleText].join('\n'),
+  };
   return {
     id: candidate.companyId,
     name: p.legalName ?? p.domain,
@@ -274,6 +305,18 @@ function synthesizeEvidenceForEscalation(candidate: MicroBatchFitCandidate): Fit
     visibleText: textParts.join('\n'),
     channelsSummary: `roleEmails=${p.roleEmails.length}, supplierPortal=${Boolean(p.supplierPortalUrl)}, inquiryForm=${Boolean(p.inquiryFormUrl)}`,
   };
+}
+
+export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, candidate: MicroBatchFitCandidate): FitV3Result {
+  if (result.verdict !== 'match') return result;
+  if (candidate.identityConflict) return { ...result, verdict: 'weak', score: Math.min(74, result.score),
+    fitReasons: { ...result.fitReasons, reasons: ['官网与注册主体冲突，须核实身份', ...result.fitReasons.reasons] } };
+  const p = candidate.profile;
+  const company = { name: p.legalName ?? '', domain: p.domain, country: candidate.rawEvidence?.country ?? p.country };
+  if (hasTargetMarketEvidence(icp.targetMarkets, company,
+    [...(p.locations ?? []), ...(p.endMarkets ?? [])], p.switchboardPhones ?? [])) return result;
+  return { ...result, verdict: 'weak', score: Math.min(74, result.score),
+    fitReasons: { ...result.fitReasons, reasons: ['缺少目标国经营或销售证据', ...result.fitReasons.reasons] } };
 }
 
 function peerExclusionVetoResult(): FitV3Result {
@@ -325,6 +368,7 @@ export async function runMicroBatchStreamingFit(
   };
   const escalateBorderline = input.escalateBorderline ?? true;
 
+  const failedCompanyIds: string[] = [];
   const resolvedByIndex = new Array<MicroBatchFitCandidateResult>(input.candidates.length);
   const misses: Array<{ readonly originalIndex: number; readonly candidate: MicroBatchFitCandidate }> = [];
   let ruleVetoHits = 0;
@@ -355,7 +399,7 @@ export async function runMicroBatchStreamingFit(
         workspaceId: input.workspaceId,
         icpVersionHash,
         entityKey,
-        factVersionHash: candidate.profile.factVersionHash,
+        factVersionHash: fitCacheFactHash(candidate),
         summaryRichnessTier: richness.tier,
       });
       if (cached && !(richness.isThinUnclassified && cached.result.verdict === 'mismatch')) {
@@ -363,7 +407,7 @@ export async function runMicroBatchStreamingFit(
         resolvedByIndex[i] = {
           companyId: candidate.companyId,
           domain: candidate.profile.domain,
-          result: cached.result,
+          result: enforceFitMarket(cached.result, input.icp, candidate),
           source: 'cache',
           escalated: cached.tier === 'escalated',
           icpVersionHash,
@@ -395,6 +439,7 @@ export async function runMicroBatchStreamingFit(
           input.gateway,
           {
             task: 'discovery.quick_judge',
+            signal: input.signal,
             system: systemPrompt,
             prompt: buildMicroBatchFitUserPrompt(batchCandidates),
             model: input.fastModelOverride ?? quickContract.model,
@@ -422,11 +467,15 @@ export async function runMicroBatchStreamingFit(
         // Recoverable batch output failure -> escalate individual items to strong tier.
       }
 
-      const batchResolved: MicroBatchFitCandidateResult[] = [];
-      for (let localIdx = 0; localIdx < batchEntries.length; localIdx += 1) {
-        const entry = batchEntries[localIdx]!;
+      const resolveOne = async (entry: (typeof batchEntries)[number], localIdx: number) => {
         const fastItem = byBatchIdx.get(localIdx);
-        const needsEscalation = escalateBorderline && isBorderlineFastJudgment(fastItem, bounds);
+        const p = entry.candidate.profile;
+        // A service/installer label conflicts with independent sales evidence. Let the
+        // strong judge check the actual product, role and market before rejecting it.
+        const mixedSales = fastItem?.industry_track_pass && (!fastItem.buyer_role_pass || fastItem.peer_exclusion_hit) &&
+          !p.ownManufacturing && p.productTags.length > 0 &&
+          /\b(?:supply|supplies|supplying|stockist|distributor|for sale|sales)\b|整机销售|经销/iu.test(p.summary ?? '');
+        const needsEscalation = escalateBorderline && (mixedSales || isBorderlineFastJudgment(fastItem, bounds));
         let finalResult: FitV3Result;
         let source: MicroBatchFitResolutionSource;
         let escalated = false;
@@ -435,7 +484,8 @@ export async function runMicroBatchStreamingFit(
           escalatedCount += 1;
           escalated = true;
           source = 'strong_escalated';
-          finalResult = await judgeCompanyFitV3({
+          finalResult = await strongReviewSlots.withTenantSlot(input.workspaceId, () => judgeCompanyFitV3({
+            signal: input.signal,
             gateway: input.gateway,
             runtimeTelemetry: input.runtimeTelemetry,
             workspaceId: input.workspaceId,
@@ -443,7 +493,7 @@ export async function runMicroBatchStreamingFit(
             authorizeExternalAction: entry.candidate.authorizeExternalAction,
             icp: input.icp,
             company: synthesizeEvidenceForEscalation(entry.candidate),
-          });
+          }), input.signal);
         } else if (fastItem) {
           fastResolved += 1;
           source = 'fast_batch';
@@ -469,15 +519,12 @@ export async function runMicroBatchStreamingFit(
         const resolvedItem: MicroBatchFitCandidateResult = {
           companyId: entry.candidate.companyId,
           domain: entry.candidate.profile.domain,
-          result: finalResult,
+          result: enforceFitMarket(finalResult, input.icp, entry.candidate),
           source,
           escalated,
           icpVersionHash,
           factVersionHash: entry.candidate.profile.factVersionHash,
         };
-        resolvedByIndex[entry.originalIndex] = resolvedItem;
-        batchResolved.push(resolvedItem);
-
         // Never poison the 24h ICP-version cache with synthetic fallback results on batch error/omission
         // or with mismatch verdicts produced from thin/unclassified (<80-char / WAF stub) profiles.
         if (input.cache && (Boolean(fastItem) || escalated)) {
@@ -490,7 +537,7 @@ export async function runMicroBatchStreamingFit(
                 workspaceId: input.workspaceId,
                 icpVersionHash,
                 entityKey,
-                factVersionHash: entry.candidate.profile.factVersionHash,
+                factVersionHash: fitCacheFactHash(entry.candidate),
                 summaryRichnessTier: richness.tier,
               },
               {
@@ -501,6 +548,18 @@ export async function runMicroBatchStreamingFit(
               },
             );
           }
+        }
+        resolvedByIndex[entry.originalIndex] = resolvedItem;
+        return resolvedItem;
+      };
+      const settled = await Promise.allSettled(batchEntries.map(resolveOne));
+      const batchResolved: MicroBatchFitCandidateResult[] = [];
+      for (const [index, outcome] of settled.entries()) {
+        if (outcome.status === 'fulfilled') batchResolved.push(outcome.value);
+        else {
+          input.signal?.throwIfAborted();
+          if (isExecutionControlError(outcome.reason)) throw outcome.reason;
+          failedCompanyIds.push(batchEntries[index]!.candidate.companyId);
         }
       }
 
@@ -516,7 +575,8 @@ export async function runMicroBatchStreamingFit(
 
   return {
     icpVersionHash,
-    results: resolvedByIndex,
+    results: resolvedByIndex.filter(Boolean),
+    failedCompanyIds,
     metrics: {
       total: input.candidates.length,
       ruleVetoHits,

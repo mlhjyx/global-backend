@@ -1,3 +1,4 @@
+import { readWebsiteIdentity, type WebsiteIdentity } from './qualification-evidence';
 import { captureCompanyContactNavigation } from '../../adapters/company-contact-navigation';
 import { COMPANY_NAVIGATION_RECIPE } from '../../adapters/company-navigation';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
@@ -30,6 +31,7 @@ import {
   isSpaShellHtml,
   isThinHtmlPage,
   SPA_THIN_VISIBLE_TEXT_THRESHOLD,
+  websiteLegalText,
   type JsonLdFacts,
 } from './raw-html-parser';
 import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profile/company-overview';
@@ -73,6 +75,7 @@ export interface StreamingCompanyExtraction {
   readonly title: string | null;
   readonly metaDescription: string | null;
   readonly visibleText: string;
+  readonly websiteIdentity?: WebsiteIdentity;
   /** A first-party HTTP capture for the optional company overview. */
   readonly overviewPage?: CompanyOverviewPage;
   readonly jsonLd: JsonLdFacts;
@@ -90,6 +93,7 @@ export interface ExtractCompanyWebsiteStreamingInput {
   readonly runId: string;
   readonly domain: string;
   readonly homepageUrl?: string;
+  readonly signal?: AbortSignal;
   readonly robotsCache?: Map<string, readonly string[]>;
   readonly authorizeExternalAction?: () => Promise<boolean>;
   readonly inspectPassiveDns?: typeof inspectPassiveDns;
@@ -153,7 +157,9 @@ function normalizeHomepageUrl(domain: string, override?: string): string {
 }
 
 function toolCtx(input: ExtractCompanyWebsiteStreamingInput, correlationKey: string): ToolContext {
+  input.signal?.throwIfAborted();
   return {
+    signal: input.signal,
     workspaceId: input.workspaceId,
     taskContractId: 'discovery.classify_trade_role',
     correlationId: `${input.runId}:${input.companyId}:${correlationKey}`,
@@ -193,6 +199,7 @@ async function checkPageRobotsPolicy(
       }
     } catch (error) {
       if (shouldRethrowBrokerError(error)) throw error;
+      input.signal?.throwIfAborted();
       if (error instanceof ToolPolicyDenied) return 'policy_denied';
       if (artifactSubjectSkipReason(error)) return false;
       // Network/TLS errors on robots.txt degrade to allow-homepage-only (same RFC convention).
@@ -231,6 +238,7 @@ async function invokeRawHttpWithWwwRetry(
     return { output: res.data, finalUrl: res.data.finalUrl || url, fetchedAt: rawCaptureTime(res), usedWwwRetry: false, failureReason: null };
   } catch (error) {
     if (shouldRethrowBrokerError(error)) throw error;
+    input.signal?.throwIfAborted();
     const subjectReason = error instanceof ToolPolicyDenied ? 'TOOL_POLICY_DENIED' : artifactSubjectSkipReason(error);
     if (subjectReason) {
       return { output: null, finalUrl: url, usedWwwRetry: false, failureReason: subjectReason };
@@ -249,6 +257,7 @@ async function invokeRawHttpWithWwwRetry(
           };
         } catch (retryError) {
           if (shouldRethrowBrokerError(retryError)) throw retryError;
+          input.signal?.throwIfAborted();
           return {
             output: null,
             finalUrl: wwwUrl,
@@ -350,6 +359,7 @@ async function tryBoundedCrawl4aiRender(
       }
     } catch (error) {
       if (shouldRethrowBrokerError(error)) throw error;
+      input.signal?.throwIfAborted();
       if (error instanceof ToolPolicyDenied) return { kind: 'policy_denied', finalUrl: candidate.url, usedWwwRetry: sawWww };
     }
   }
@@ -476,7 +486,12 @@ async function fetchSinglePageHtml(
     tag,
     raw.usedWwwRetry,
     useSpaMode,
-  );
+  ).catch((error: unknown) => {
+    if (input.signal?.aborted && rawVisibleText && !rawIsWafStub && !shouldRethrowBrokerError(error)) {
+      return { kind: 'empty' as const, usedWwwRetry: raw.usedWwwRetry };
+    }
+    throw error;
+  });
   if (rendered.kind === 'robots_blocked' || rendered.kind === 'policy_denied') {
     return {
       html: '',
@@ -612,6 +627,7 @@ export async function extractCompanyWebsiteStreaming(
 async function extractCompanyWebsiteStreamingDirect(
   input: ExtractCompanyWebsiteStreamingInput,
 ): Promise<StreamingCompanyExtraction> {
+  input.signal?.throwIfAborted();
   const robotsCache = input.robotsCache ?? new Map<string, readonly string[]>();
   const scopedInput: ExtractCompanyWebsiteStreamingInput = { ...input, robotsCache };
   const initialUrl = normalizeHomepageUrl(input.domain, input.homepageUrl);
@@ -623,6 +639,7 @@ async function extractCompanyWebsiteStreamingDirect(
       ? Promise.resolve(null)
       : passiveDnsFn({
           domain: input.domain,
+          signal: input.signal,
           authorizeExternalAction: input.authorizeExternalAction,
         }).catch(() => null),
   ]);
@@ -677,6 +694,7 @@ async function extractCompanyWebsiteStreamingDirect(
     initialUrl,
   );
   const homeText = extractVisibleBodyText(home.html);
+  const identityPages = isCompanyWebsitePageUrl(home.finalUrl, input.domain) ? [websiteLegalText(home.html)] : [];
   const homeJsonLd = extractJsonLdFacts(home.html);
   const homeChannels = extractHtmlChannelsAndLinks(home.html, home.finalUrl, input.domain);
   const pagesFetched = [home.finalUrl];
@@ -693,19 +711,29 @@ async function extractCompanyWebsiteStreamingDirect(
   let usedWwwRetry = home.usedWwwRetry;
   let pdfSkipped = home.pdfSkipped;
 
+  // A deadline on an optional page must preserve the verified homepage for the fit step.
+  const optionalPage = async (url: string, tag: string, render: boolean) => {
+    if (input.signal?.aborted) return null;
+    try {
+      return await fetchSinglePageHtml(scopedInput, url, tag, render);
+    } catch (error) {
+      if (input.signal?.aborted && !shouldRethrowBrokerError(error)) return null;
+      throw error;
+    }
+  };
+
   if (homeChannels.contactPageUrl) {
     const contactIsDisclosure = isStatutoryDisclosurePageUrl(homeChannels.contactPageUrl);
     const needRenderOnContact = !contactIsDisclosure && roleEmails.length === 0 && !hasInquiryForm;
-    const contact = await fetchSinglePageHtml(
-      scopedInput,
+    const contact = await optionalPage(
       homeChannels.contactPageUrl,
       'contact',
       needRenderOnContact,
     );
-    usedCrawl4aiFallback = usedCrawl4aiFallback || contact.usedCrawl4aiFallback;
-    usedWwwRetry = usedWwwRetry || contact.usedWwwRetry;
-    pdfSkipped = pdfSkipped || contact.pdfSkipped;
-    if (contact.html && isCompanyWebsitePageUrl(contact.finalUrl, input.domain) &&
+    usedCrawl4aiFallback = usedCrawl4aiFallback || Boolean(contact?.usedCrawl4aiFallback);
+    usedWwwRetry = usedWwwRetry || Boolean(contact?.usedWwwRetry);
+    pdfSkipped = pdfSkipped || Boolean(contact?.pdfSkipped);
+    if (contact?.html && isCompanyWebsitePageUrl(contact.finalUrl, input.domain) &&
       (!contactIsDisclosure || isStatutoryDisclosurePageUrl(contact.finalUrl))) {
       pagesFetched.push(contact.finalUrl);
       await warmUrlContentCachePage(
@@ -720,6 +748,7 @@ async function extractCompanyWebsiteStreamingDirect(
         extractStatutoryDirectorsFromHtml(contact.html, contact.finalUrl),
       );
       const contactText = extractVisibleBodyText(contact.html);
+      identityPages.push(websiteLegalText(contact.html));
       if (contactText) {
         combinedText = `${combinedText}\n\n[CONTACT_PAGE]\n${contactText}`.slice(0, MAX_COMBINED_TEXT_CHARS);
       }
@@ -752,12 +781,13 @@ async function extractCompanyWebsiteStreamingDirect(
   );
   if (statutoryUrl && !alreadyFetched.has(norm(statutoryUrl)) &&
     isCompanyWebsitePageUrl(statutoryUrl, input.domain)) {
-    const statutory = await fetchSinglePageHtml(scopedInput, statutoryUrl, 'statutory', false);
-    usedWwwRetry = usedWwwRetry || statutory.usedWwwRetry;
-    pdfSkipped = pdfSkipped || statutory.pdfSkipped;
-    if (statutory.html && isCompanyWebsitePageUrl(statutory.finalUrl, input.domain) &&
+    const statutory = await optionalPage(statutoryUrl, 'statutory', false);
+    usedWwwRetry = usedWwwRetry || Boolean(statutory?.usedWwwRetry);
+    pdfSkipped = pdfSkipped || Boolean(statutory?.pdfSkipped);
+    if (statutory?.html && isCompanyWebsitePageUrl(statutory.finalUrl, input.domain) &&
       isStatutoryDisclosurePageUrl(statutory.finalUrl)) {
       pagesFetched.push(statutory.finalUrl);
+      identityPages.push(websiteLegalText(statutory.html));
       statutoryDirectors = mergeUniqueDirectors(
         statutoryDirectors,
         extractStatutoryDirectorsFromHtml(statutory.html, statutory.finalUrl),
@@ -785,6 +815,7 @@ async function extractCompanyWebsiteStreamingDirect(
     title: homeChannels.title,
     metaDescription: homeChannels.metaDescription,
     visibleText: combinedText,
+    websiteIdentity: readWebsiteIdentity(identityPages.join("\n")),
     ...(home.method === 'raw_http' && home.fetchedAt && companyWebsiteSource(home.finalUrl, input.domain)
       ? {
         overviewPage: {

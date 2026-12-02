@@ -20,7 +20,7 @@ import type { FitV3IcpContext, FitV3Result } from './fit-v3';
 export const DEFAULT_FIT_ICP_CACHE_TTL_MS = 24 * 60 * 60 * 1_000;
 const DEFAULT_REDIS_TIMEOUT_MS = 1_500;
 const MAX_MEMORY_ENTRIES = 4_096;
-const CACHE_KEY_PREFIX = 'fit:icp:v1';
+const CACHE_KEY_PREFIX = 'fit:icp:v2';
 
 export type SummaryRichnessTier = 'rich' | 'thin';
 

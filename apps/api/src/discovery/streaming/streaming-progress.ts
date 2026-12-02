@@ -70,6 +70,8 @@ export interface StreamingL1Progress {
   readonly microBatchesCompleted?: number;
   readonly cacheHits?: number;
   readonly escalatedCount?: number;
+  readonly timedOut?: number;
+  readonly otherUnjudged?: number;
   readonly fitMatch: number;
   readonly fitWeak: number;
   readonly fitMismatch: number;

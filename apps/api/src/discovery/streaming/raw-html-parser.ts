@@ -112,6 +112,13 @@ function uniqueCapped(values: Iterable<string>, cap = MAX_ARRAY_ITEMS): string[]
  * Law 1 (#30): DOM-denoised visible body text (strips script/style/noscript/svg/nav/header/footer/aside).
  * Thin-page Crawl4AI fallback MUST use this length (< 200), never Readability length.
  */
+/** Registration disclosures often live in the footer omitted from business-profile text. */
+export function websiteLegalText(html: string): string {
+  return decodeHtmlEntities(html.replace(/<!--[^]*?-->/gu, ' ')
+    .replace(/<(script|style|noscript|template)\b[^>]*>[^]*?<\/\1>/giu, ' ')
+    .replace(/<[^>]+>/gu, ' ')).replace(/\s+/gu, ' ');
+}
+
 export function extractVisibleBodyText(html: string): string {
   if (!html) return '';
   const bodyMatch = html.match(/<body\b[^>]*>([\s\S]*?)<\/body>/iu);
