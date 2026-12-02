@@ -7,7 +7,6 @@ import {
   ConflictException,
   Injectable,
   NotFoundException,
-  Optional,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -42,6 +41,7 @@ import {
 } from '../discovery/buyer-procurement-scenarios';
 import { DiscoveryProviderRegistry } from '../discovery/provider.registry';
 import {
+  applyBanditSourceBudgets,
   countLineageGatedColdPaths,
   hasPlannableSource,
   icpMatchesRegisteredFairs,
@@ -77,7 +77,11 @@ import {
   resolveIcpOfferings,
   sellerIsoMarkets,
 } from './icp-input-guardrails';
-import { IcpFeedbackService } from './icp-feedback.service';
+import {
+  applyQueryFamilyFeedback,
+  loadQueryPlanVerdictFeedback,
+  queryFamilyPlannerNote,
+} from './icp-query-plan-feedback';
 import {
   applyDomainAckConsumerTransaction,
   domainAggregateIdForReceipt,
@@ -135,7 +139,6 @@ export class IcpService {
     private readonly gateway: ModelGateway,
     private readonly runtimeTelemetry: LangfuseRuntimeTelemetryService,
     private readonly providers: DiscoveryProviderRegistry,
-    @Optional() private readonly feedback?: IcpFeedbackService,
   ) {}
 
   /** AI-design an ICP from the seller company's APPROVED claims (PRD 5.4 / 7.5). */
@@ -558,16 +561,25 @@ export class IcpService {
   ) {
     const operationId = attemptId ?? randomUUID();
     // BI-30：规划时刻的数据源开关（data_provider.status）快照：提示词、查询过滤与冷路径注入都按它。
-    const { icp, scenario, enabledSources, trialProviders, adaptiveSignals } =
+    const { icp, scenario, enabledSources, trialProviders, adaptiveSignals, verdictFeedback } =
       await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-        const icp = await tx.icpDefinition.findUnique({ where: { id: icpId }, include: { rules: true } });
+        const icp = await tx.icpDefinition.findUnique({
+          where: { id: icpId },
+          include: { rules: true, company: { select: { website: true } } },
+        });
         const scenario = readBuyerProcurementScenario(icp?.companyAttributes);
         const enabledSources = (await this.providers.enabledCompanyDiscoverySources(tx))
           .filter((source) => buyerScenarioSupportsSource(scenario, source.providerKey));
         const providerKeys = [...new Set(enabledSources.map((source) => source.providerKey))];
         const trialProviders = await trialSourceProviders(tx, ctx.workspaceId, providerKeys);
         const adaptiveSignals = await loadAdaptiveQueryPlanSignals(tx, { workspaceId: ctx.workspaceId, icpId, icp, providerKeys });
-        return { icp, scenario, enabledSources, trialProviders, adaptiveSignals };
+        const verdictFeedback = icp?.status === 'ACTIVE'
+          ? await loadQueryPlanVerdictFeedback(tx, {
+              workspaceId: ctx.workspaceId, icpId,
+              sellerWebsite: icp.company.website, companyAttributes: icp.companyAttributes,
+            })
+          : { acceptedSeeds: [], families: [] };
+        return { icp, scenario, enabledSources, trialProviders, adaptiveSignals, verdictFeedback };
       });
     const targetCountryCount = boundedTargetCountries(icp?.targetMarkets).length;
     const baseSourceBudgets = sourceQueryBudgets(trialProviders, sourceQueryBudgetConfig(), [...new Set(enabledSources.map((s) => s.providerKey))], { targetCountryCount });
@@ -608,9 +620,7 @@ export class IcpService {
       rules: icp.rules.map((r) => ({ kind: r.kind, field: r.field, operator: r.operator, value: r.value })),
     };
     // M2：历史判断反馈（来源接受率 EMA）参与加权——低接受率来源少生成、高接受率多生成。
-    const feedbackNote = this.feedback
-      ? await this.feedback.plannerNote(ctx, icpId).catch(() => null)
-      : null;
+    const feedbackNote = queryFamilyPlannerNote(verdictFeedback.families);
     const scenarioNote = buyerScenarioPlannerNote(scenario);
     const multiMarketNote =
       targetCountryCount > 1
@@ -711,11 +721,16 @@ export class IcpService {
     queries = withSourceCoverage(queries, icp, enabledSources, {
       registryFrameCountries: await loadRegistryFrameCountries(this.prisma),
     });
-    queries = withIcpSniperAndSeedFilters(queries, icp.companyAttributes);
+    queries = withIcpSniperAndSeedFilters(queries, icp.companyAttributes, verdictFeedback.acceptedSeeds);
 
     queries = prepareBuyerScenarioQueries(queries, scenario, icp.targetMarkets);
     queries = normalizePlanQueryCountries(queries);
     queries = planBuyerSegments(applyAdaptivePostPlanning(queries, adaptiveSignals, banditPlan), icp.companyAttributes);
+    queries = applyQueryFamilyFeedback(
+      queries,
+      verdictFeedback.families,
+      applyBanditSourceBudgets(sourceBudgets, banditPlan),
+    );
 
     const queryPlanId = result.durableReceipt
       ? domainAggregateIdForReceipt(result.durableReceipt, 'discovery.query_plan')

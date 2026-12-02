@@ -1,3 +1,4 @@
+import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
 import { readWebsiteIdentity, type WebsiteIdentity } from './qualification-evidence';
 import { captureCompanyContactNavigation } from '../../adapters/company-contact-navigation';
 import { COMPANY_NAVIGATION_RECIPE } from '../../adapters/company-navigation';
@@ -93,6 +94,7 @@ export interface ExtractCompanyWebsiteStreamingInput {
   readonly runId: string;
   readonly domain: string;
   readonly homepageUrl?: string;
+  readonly preferredFetchStrategy?: string | null;
   readonly signal?: AbortSignal;
   readonly robotsCache?: Map<string, readonly string[]>;
   readonly authorizeExternalAction?: () => Promise<boolean>;
@@ -246,6 +248,9 @@ async function invokeRawHttpWithWwwRetry(
     if (isWwwRetryableError(error)) {
       const wwwUrl = buildWwwFallbackUrl(url);
       if (wwwUrl) {
+        if (await checkPageRobotsPolicy(input, wwwUrl) !== true) {
+          return { output: null, finalUrl: wwwUrl, usedWwwRetry: false, failureReason: 'TOOL_POLICY_DENIED' };
+        }
         try {
           const retry = await attempt(wwwUrl, 'www');
           return {
@@ -263,7 +268,7 @@ async function invokeRawHttpWithWwwRetry(
             finalUrl: wwwUrl,
             usedWwwRetry: true,
             failureReason: retryError instanceof ToolPolicyDenied ? 'TOOL_POLICY_DENIED'
-              : retryError instanceof Error ? retryError.message.slice(0, 120) : 'HTTP_WWW_RETRY_FAILED',
+              : 'HTTP_FETCH_FAILED',
           };
         }
       }
@@ -272,7 +277,7 @@ async function invokeRawHttpWithWwwRetry(
       output: null,
       finalUrl: url,
       usedWwwRetry: false,
-      failureReason: error instanceof Error ? error.message.slice(0, 120) : 'HTTP_FETCH_FAILED',
+      failureReason: error instanceof Error && error.message.includes('HTTP_GET_ARTIFACT_UTF8_INVALID') ? 'HTTP_GET_ARTIFACT_UTF8_INVALID' : 'HTTP_FETCH_FAILED',
     };
   }
 }
@@ -342,6 +347,9 @@ async function tryBoundedCrawl4aiRender(
         return { kind: 'robots_blocked', finalUrl: candidate.url, usedWwwRetry: sawWww };
       }
       const html = isCrawl4aiRenderEmptyHtml(rendered.data.html) ? '' : rendered.data.html;
+      if (html && isHardWafOrErrorText(websiteLegalText(html).slice(0, 1500))) {
+        return { kind: 'policy_denied', finalUrl: candidate.url, usedWwwRetry: sawWww };
+      }
       if (html && !isWafStubHtml(html)) {
         const finalUrl = rendered.data.url || candidate.url;
         const visibleLen = extractVisibleBodyText(html).length;
@@ -408,7 +416,7 @@ async function fetchSinglePageHtml(
   }
 
   const raw = await invokeRawHttpWithWwwRetry(input, targetUrl, tag);
-  if (raw.output?.blocked || raw.failureReason === 'TOOL_POLICY_DENIED') {
+  if (raw.output?.blocked || [401, 403, 429].includes(raw.output?.status ?? 0) || raw.failureReason === 'TOOL_POLICY_DENIED') {
     return {
       html: '',
       finalUrl: raw.finalUrl,
@@ -417,7 +425,7 @@ async function fetchSinglePageHtml(
       usedWwwRetry: raw.usedWwwRetry,
       pdfSkipped: false,
       robotsBlocked: false,
-      failureReason: raw.output?.blocked ?? raw.failureReason,
+      failureReason: raw.output?.blocked ?? raw.failureReason ?? 'HTTP_ACCESS_DENIED',
     };
   }
 
@@ -464,7 +472,7 @@ async function fetchSinglePageHtml(
     };
   }
 
-  if (!allowCrawl4aiFallback || isPdfDocumentUrl(raw.finalUrl)) {
+  if (rawIsWafStub || !allowCrawl4aiFallback || isPdfDocumentUrl(raw.finalUrl)) {
     const usableRaw = rawIsWafStub ? '' : rawText;
     return {
       html: usableRaw,
@@ -475,7 +483,7 @@ async function fetchSinglePageHtml(
       usedWwwRetry: raw.usedWwwRetry,
       pdfSkipped: false,
       robotsBlocked: false,
-      failureReason: usableRaw ? null : rawIsWafStub ? 'WAF_BLOCKED' : (raw.failureReason ?? 'HTTP_EMPTY'),
+      failureReason: usableRaw ? null : rawIsWafStub && isHardWafOrErrorText(websiteLegalText(rawText).slice(0, 1500)) ? 'WAF_BLOCKED' : (raw.failureReason ?? 'HTTP_EMPTY'),
     };
   }
 
@@ -529,6 +537,48 @@ async function fetchSinglePageHtml(
     robotsBlocked: false,
     failureReason: usableRaw ? null : rawIsWafStub ? 'WAF_BLOCKED' : (raw.failureReason ?? 'RENDER_EMPTY'),
   };
+}
+
+function emptyPage(url: string, reason: string): PageFetchOutcome {
+  return { html: '', finalUrl: url, method: 'skipped', usedCrawl4aiFallback: false, usedWwwRetry: false,
+    pdfSkipped: false, robotsBlocked: false, failureReason: reason };
+}
+
+async function fetchHomepage(input: ExtractCompanyWebsiteStreamingInput, url: string): Promise<PageFetchOutcome> {
+  const bounded = async (ms: number, work: (scoped: ExtractCompanyWebsiteStreamingInput) => Promise<PageFetchOutcome>) => {
+    try {
+      return await withFetchDeadline(input.signal, ms, (signal) => work({ ...input, signal }));
+    } catch (error) {
+      input.signal?.throwIfAborted();
+      if (!(error instanceof WebsiteDeadline)) throw error;
+      return emptyPage(url, 'FETCH_DEADLINE');
+    }
+  };
+  const raw = (target: string, tag: string, ms: number) => bounded(ms, (scoped) => fetchSinglePageHtml(scoped, target, tag, false));
+  const render = (ms: number) => bounded(ms, async (scoped) => {
+    const allowed = await checkPageRobotsPolicy(scoped, url);
+    if (allowed !== true) return { ...emptyPage(url, allowed === false ? 'ROBOTS_BLOCKED' : 'TOOL_POLICY_DENIED'), robotsBlocked: allowed === false };
+    const result = await tryBoundedCrawl4aiRender(scoped, url, 'home', false, true);
+    if (result.kind === 'ok') return { ...emptyPage(result.finalUrl, ''), html: result.html, method: 'crawl4ai',
+      usedWwwRetry: result.usedWwwRetry, usedCrawl4aiFallback: true, failureReason: null };
+    return { ...emptyPage(url, result.kind === 'empty' ? 'RENDER_EMPTY' : result.kind.toUpperCase()),
+      robotsBlocked: result.kind === 'robots_blocked', usedCrawl4aiFallback: true };
+  });
+  if (isPdfDocumentUrl(url)) return raw(url, 'home', 25_000);
+  const renderFirst = input.preferredFetchStrategy === 'crawl4ai';
+  const terminal = (p: PageFetchOutcome) => p.robotsBlocked || p.pdfSkipped ||
+    Boolean(p.failureReason && !/^(?:HTTP_EMPTY|RENDER_EMPTY|FETCH_DEADLINE|HTTP_FETCH_FAILED)$/u.test(p.failureReason));
+  // All ordinary transport failures use a stable retryable reason, while policy decisions stay terminal.
+  const first = renderFirst ? await render(25_000) : await raw(url, 'home', 25_000);
+  if (terminal(first) || (first.html && !isThinHtmlPage(extractVisibleBodyText(first.html)))) return first;
+  const second = renderFirst ? await raw(url, 'light-home', 12_000) : await render(17_000);
+  if (terminal(second) || (second.html && !isThinHtmlPage(extractVisibleBodyText(second.html)))) return second;
+  for (const path of ['/about', '/contact']) {
+    const page = await raw(new URL(path, url).href, 'light' + path, 5_000);
+    if (terminal(page)) return page;
+    if (page.html && !isThinHtmlPage(extractVisibleBodyText(page.html))) return { ...page, usedCrawl4aiFallback: true };
+  }
+  return second.html ? second : first.html ? first : { ...second, usedCrawl4aiFallback: true };
 }
 
 function mergeUnique(a: readonly string[], b: readonly string[], cap = 20): string[] {
@@ -633,8 +683,9 @@ async function extractCompanyWebsiteStreamingDirect(
   const initialUrl = normalizeHomepageUrl(input.domain, input.homepageUrl);
   const passiveDnsFn = input.inspectPassiveDns ?? inspectPassiveDns;
 
+  const startedAt = performance.now();
   const [home, passiveDns] = await Promise.all([
-    fetchSinglePageHtml(scopedInput, initialUrl, 'home', true),
+    fetchHomepage(scopedInput, initialUrl),
     isPdfDocumentUrl(initialUrl)
       ? Promise.resolve(null)
       : passiveDnsFn({
@@ -715,9 +766,12 @@ async function extractCompanyWebsiteStreamingDirect(
   const optionalPage = async (url: string, tag: string, render: boolean) => {
     if (input.signal?.aborted) return null;
     try {
-      return await fetchSinglePageHtml(scopedInput, url, tag, render);
+      const remaining = 54_000 - (performance.now() - startedAt);
+      if (remaining < 100) return null;
+      return await withFetchDeadline(input.signal, Math.min(6_000, remaining), (signal) =>
+        fetchSinglePageHtml({ ...scopedInput, signal }, url, tag, render));
     } catch (error) {
-      if (input.signal?.aborted && !shouldRethrowBrokerError(error)) return null;
+      if (error instanceof WebsiteDeadline || (input.signal?.aborted && !shouldRethrowBrokerError(error))) return null;
       throw error;
     }
   };
@@ -804,6 +858,28 @@ async function extractCompanyWebsiteStreamingDirect(
     }
   }
 
+  let identity = readWebsiteIdentity(identityPages.join('\n'));
+  if (!identity.registrationNumbers.length && isCompanyWebsitePageUrl(home.finalUrl, input.domain)) {
+    const links = [...home.html.matchAll(/<a\b[^>]*?\shref=["']([^"']+)["']/giu)].slice(0, 1000);
+    const sameSiteTerms = links.map((m) => URL.parse(m[1]!, home.finalUrl)).find((u) =>
+      u && isCompanyWebsitePageUrl(u.href, input.domain) && /\/(?:terms(?:-and-conditions|-of-service)?|legal)(?:\.html?)?\/?$/iu.test(u.pathname));
+    // Only an explicit homepage link from a UK site to the identically named .com brand qualifies.
+    const brandHost = input.domain.replace(/^www\./iu, '').replace(/\.co\.uk$/iu, '.com');
+    const brand = brandHost !== input.domain && links.map((m) => URL.parse(m[1]!, home.finalUrl)).find((u) =>
+      u && u.protocol === 'https:' && isCompanyWebsitePageUrl(u.href, brandHost) && u.pathname === '/' && !u.search);
+    for (const link of [sameSiteTerms, brand]) {
+      if (!link) continue;
+      const page = await optionalPage(link.href, 'identity:' + link.hostname, false);
+      if (!page?.html || !isCompanyWebsitePageUrl(page.finalUrl, link.hostname)) continue;
+      const extra = readWebsiteIdentity(websiteLegalText(page.html));
+      if (!extra.registrationNumbers.length) continue;
+      identity = { ...identity, registrationNumbers: extra.registrationNumbers,
+        registeredCountries: [...new Set([...identity.registeredCountries, ...extra.registeredCountries])],
+        ...(link === brand ? { linkedBrandDomain: brandHost } : {}) };
+      break;
+    }
+  }
+
   return {
     domain: input.domain,
     homepageUrl: home.finalUrl,
@@ -815,7 +891,7 @@ async function extractCompanyWebsiteStreamingDirect(
     title: homeChannels.title,
     metaDescription: homeChannels.metaDescription,
     visibleText: combinedText,
-    websiteIdentity: readWebsiteIdentity(identityPages.join("\n")),
+    websiteIdentity: identity,
     ...(home.method === 'raw_http' && home.fetchedAt && companyWebsiteSource(home.finalUrl, input.domain)
       ? {
         overviewPage: {

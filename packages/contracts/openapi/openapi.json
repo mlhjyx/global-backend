@@ -9399,6 +9399,51 @@
                           "type": "object",
                           "additionalProperties": true,
                           "properties": {
+                            "finderAvailability": {
+                              "type": "object",
+                              "properties": {
+                                "observedAt": {
+                                  "type": "string",
+                                  "format": "date-time"
+                                },
+                                "enabledFinders": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "nullable": true
+                                },
+                                "skippedFinderContacts": {
+                                  "type": "integer",
+                                  "nullable": true
+                                },
+                                "stops": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "provider": {
+                                        "type": "string"
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "enum": [
+                                          "insufficient_credits",
+                                          "temporarily_unavailable",
+                                          "plan_restricted",
+                                          "unknown"
+                                        ]
+                                      },
+                                      "until": {
+                                        "type": "string",
+                                        "format": "date-time",
+                                        "nullable": true
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            },
                             "queryLoss": {
                               "type": "object",
                               "description": "L0 已写入的损失计数；历史运行可缺省。",
@@ -15098,6 +15143,9 @@
                               },
                               "source_type": {
                                 "type": "string"
+                              },
+                              "published_on_official_site_other_domain": {
+                                "type": "boolean"
                               },
                               "source_url": {
                                 "type": "string",

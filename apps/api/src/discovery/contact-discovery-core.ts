@@ -1,3 +1,7 @@
+import { directoryContactRecords } from './directory-mailbox-evidence';
+import { isRecruitmentMailbox, isBusinessRoleMailbox } from './contact-classifier';
+import { listContactEvidencePages } from './contact-page-cache';
+import { companyRegistration, inactiveRegisteredCompany } from './streaming/qualification-evidence';
 import { companyEmailDomain, inferWebsiteMailbox, websiteDomainHasMx } from './providers/website-mailbox';
 import { foldRoleText } from './providers/social-role-lexicon';
 import { isPlaceholderContact } from './providers/contact-quality-filter';
@@ -223,7 +227,7 @@ export async function readAndAuditContactDiscovery(
     lawfulBasisRef: input.lawfulBasis.ref ?? null,
     correlationId: input.audit.correlationId ?? null,
   });
-  return contacts;
+  return contacts.filter(contact => !isPlaceholderContact(contact));
 }
 
 /**
@@ -348,6 +352,9 @@ async function discoverCompanyContacts(
           targetRoles: extractTargetRolesFromIcp(activeIcp),
         };
       }
+      if (company.domain && adapters.some(adapter => adapter.key === 'public_web')) {
+        sellerCtx.cachedPages = await listContactEvidencePages(tx, input.workspaceId, company.id, company.domain);
+      }
       return { company, adapters, suppressedEmails, sellerCtx };
     });
 
@@ -362,6 +369,7 @@ async function discoverCompanyContacts(
         receipt: DurableExecutionReceipt;
       }>;
       diagnostics?: Record<string, number>;
+      directoryEvidence?: Array<{ url: string; text: string }>;
       /** A1：公司级渠道（role 邮箱/总机/表单），落 company_contact_channel。 */
       companyChannels?: CompanyChannelInput[];
     }[] = [];
@@ -391,11 +399,14 @@ async function discoverCompanyContacts(
             }
             durableReceipts.push({ producerId, receipt });
           };
+          if (adapter.key === 'companies_house' && inactiveRegisteredCompany(loaded.company.attributes)) continue;
           const result = await adapter.discoverContacts(
             {
               name: loaded.company.name,
               domain: loaded.company.domain ?? undefined,
               country: loaded.company.country ?? undefined,
+              ...(adapter.key === 'companies_house' && !inactiveRegisteredCompany(loaded.company.attributes)
+                ? { verifiedUkNumber: companyRegistration(loaded.company.attributes) ?? undefined } : {}),
             },
             {
               workspaceId,
@@ -421,6 +432,7 @@ async function discoverCompanyContacts(
             contacts: result.contacts,
             costCents: result.costCents,
             durableReceipts,
+            ...(result.directoryEvidence ? { directoryEvidence: result.directoryEvidence } : {}),
             ...(result.diagnostics ? { diagnostics: result.diagnostics } : {}),
             ...(result.companyChannels?.length ? { companyChannels: result.companyChannels } : {}),
           });
@@ -450,6 +462,9 @@ async function discoverCompanyContacts(
     }
 
     const domain = loaded.company.domain;
+    const directoryPages = perAdapter.flatMap(entry => entry.directoryEvidence ?? []);
+    const websiteSamples: { fullName: string; email: string }[] = [];
+    let directoryDomainHasMx = false;
     if (domain) {
       const published = perAdapter
         .filter(({ key }) => key === 'decision_maker' || key === 'public_web')
@@ -460,9 +475,11 @@ async function discoverCompanyContacts(
         const host = companyEmailDomain(email!, domain);
         return host ? [host] : [];
       }))].slice(0, 5);
+      if (directoryPages.length && !domains.includes(domain)) domains.push(domain);
       if (domains.length && await authorizeExternalAction()) {
         const mx = await Promise.all(domains.map(async (host) => await websiteDomainHasMx(host) ? host : null));
         adapterDiagnostics.websitePublishedEmails = new Set(published.map(({ email }) => email)).size;
+        directoryDomainHasMx = mx.includes(domain);
         adapterDiagnostics.websiteMxDomains = mx.filter(Boolean).length;
         const samples = new Map<string, { fullName: string; email: string }>();
         const namesWithEmail = new Set(perAdapter.flatMap(({ contacts }) =>
@@ -472,10 +489,11 @@ async function discoverCompanyContacts(
           for (const contact of entry.contacts) {
             const { fullName, email, emailSourcePage } = contact;
             if (!email || !emailSourcePage || !isCompanyWebsitePageUrl(emailSourcePage, domain) ||
-                isPlaceholderContact(contact) || loaded.suppressedEmails.has(email)) continue;
+                isPlaceholderContact(contact) || isBusinessRoleMailbox(email) || isRecruitmentMailbox(email) || loaded.suppressedEmails.has(email)) continue;
             samples.set(email, { fullName, email });
           }
         }
+        websiteSamples.push(...samples.values());
         let inferred = 0;
         for (const entry of perAdapter) {
           entry.contacts = entry.contacts.map((contact) => {
@@ -557,6 +575,12 @@ async function discoverCompanyContacts(
           apply: (transaction) => persistAdapter(transaction, pa),
           readback: async () => null,
         });
+      }
+      if (domain && directoryDomainHasMx && directoryPages.length && !incompleteAttempt) {
+        const admitted = await listContactEvidencePages(tx, input.workspaceId, loaded.company.id, domain);
+        const current = directoryPages.filter(page => admitted.directoryPages.includes(page.url));
+        const records = current.length ? await directoryContactRecords(tx, input.workspaceId, { ...loaded.company, domain }, current, websiteSamples) : [];
+        if (records.length) await persistAdapter(tx, { key: 'directory', contacts: records, costCents: 0, durableReceipts: [] });
       }
       if (
         !incompleteAttempt &&

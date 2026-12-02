@@ -225,6 +225,28 @@ export function formatSourceYieldAllocationNote(plan: SourceQuotaAllocationPlan)
 
 type RawQueryExecutor = Pick<Prisma.TransactionClient, '$queryRaw'>;
 
+/** Keep the two materialization paths under the same attribution window and ICP. */
+function sourceAttributionInWindow(workspaceId: string, icpId: string | null, windowDays: number): Prisma.Sql {
+  return Prisma.sql`
+    SELECT source.canonical_company_id, source.provider_key, source.created_at
+    FROM (
+      SELECT workspace_id, run_id, canonical_company_id, provider_key, created_at
+      FROM discovery_company_materialization_outcome
+      WHERE workspace_id = ${workspaceId}::uuid
+        AND outcome = 'CANONICALIZED' AND canonical_company_id IS NOT NULL
+        AND created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
+      UNION ALL
+      SELECT workspace_id, run_id, canonical_company_id, provider_key, created_at
+      FROM discovery_source_company_attribution
+      WHERE workspace_id = ${workspaceId}::uuid
+        AND created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
+    ) source
+    JOIN discovery_run dr ON dr.workspace_id = source.workspace_id AND dr.id = source.run_id
+    WHERE (${icpId}::uuid IS NULL OR dr.icp_id = ${icpId}::uuid)
+  `;
+}
+
+
 /**
  * 从 `source_yield_ledger` 与真实 `lead` 表对齐读取各渠道的最终合格 Lead 产出：
  * 仅将 `queue = 'recommended'` 或已进入 `QUALIFIED`/`CONTACTED`/`CONVERTED` 且非 `REJECTED`/`SUPPRESSED`
@@ -258,15 +280,9 @@ export async function loadFinalLeadAlignedSourceYields(
       GROUP BY provider_key
     ),
     first_source AS (
-      SELECT DISTINCT ON (mo.canonical_company_id)
-        mo.canonical_company_id,
-        mo.provider_key
-      FROM discovery_company_materialization_outcome mo
-      WHERE mo.workspace_id = ${scope.workspaceId}::uuid
-        AND mo.outcome = 'CANONICALIZED'
-        AND mo.canonical_company_id IS NOT NULL
-        AND mo.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
-      ORDER BY mo.canonical_company_id, mo.created_at ASC, mo.provider_key ASC
+      SELECT DISTINCT ON (source.canonical_company_id) source.canonical_company_id, source.provider_key
+      FROM (${sourceAttributionInWindow(scope.workspaceId, scope.icpId ?? null, windowDays)}) source
+      ORDER BY source.canonical_company_id, source.created_at, source.provider_key
     ),
     qualified_agg AS (
       SELECT
@@ -910,6 +926,7 @@ export interface StreamingBanditSqlRow {
   readonly run_id: string | null;
   readonly stats: unknown;
   readonly include_attempts: boolean | null;
+  readonly include_usage?: boolean;
   readonly provider_key: string | null;
   readonly provider_status: string | null;
   readonly circuit_status: string | null;
@@ -963,6 +980,7 @@ function accumulateStreamingPerQueryEntry(
   totals: Map<string, { recalledCandidates: number; costMicrousd: number; totalAttempts: number; failedAttempts: number }>,
   entry: Record<string, unknown>,
   includeAttempts: boolean,
+  includeUsage: boolean,
 ): void {
   const providers = extractStreamingProviderKeys(entry);
   if (providers.length === 0) return;
@@ -977,8 +995,8 @@ function accumulateStreamingPerQueryEntry(
   for (const providerKey of providers) {
     const agg = totals.get(providerKey) ?? { recalledCandidates: 0, costMicrousd: 0, totalAttempts: 0, failedAttempts: 0 };
     totals.set(providerKey, {
-      recalledCandidates: agg.recalledCandidates + recalledEach,
-      costMicrousd: agg.costMicrousd + costEach,
+      recalledCandidates: agg.recalledCandidates + (includeUsage ? recalledEach : 0),
+      costMicrousd: agg.costMicrousd + (includeUsage ? costEach : 0),
       totalAttempts: agg.totalAttempts + (includeAttempts ? 1 : 0),
       failedAttempts: agg.failedAttempts + (includeAttempts && totalRecalled === 0 ? 1 : 0),
     });
@@ -987,7 +1005,7 @@ function accumulateStreamingPerQueryEntry(
 
 /** 从流式寻源 `discovery_run.stats->'perQuery'` 提取各数据源的召回、人民币口径成本基础（microUSD）与尝试/空返统计（fail-open、按 `run_id` 去重）。 */
 export function extractStreamingBanditPerQueryTotals(
-  rows: readonly Pick<StreamingBanditSqlRow, 'row_kind' | 'run_id' | 'stats' | 'include_attempts'>[],
+  rows: readonly Pick<StreamingBanditSqlRow, 'row_kind' | 'run_id' | 'stats' | 'include_attempts' | 'include_usage'>[],
   excludedRunIds: ReadonlySet<string> = new Set<string>(),
 ): Map<string, StreamingBanditPerQueryAggregate> {
   const totals = new Map<string, { recalledCandidates: number; costMicrousd: number; totalAttempts: number; failedAttempts: number }>();
@@ -999,7 +1017,9 @@ export function extractStreamingBanditPerQueryTotals(
     if (entries.length === 0) continue;
     seenRunIds.add(row.run_id);
     const includeAttempts = row.include_attempts !== false;
-    for (const entry of entries) accumulateStreamingPerQueryEntry(totals, entry, includeAttempts);
+    const includeUsage = row.include_usage !== false;
+    if (!includeAttempts && !includeUsage) continue;
+    for (const entry of entries) accumulateStreamingPerQueryEntry(totals, entry, includeAttempts, includeUsage);
   }
   return totals;
 }
@@ -1055,7 +1075,7 @@ function resolveBanditCountryFilters(scope: { readonly country?: string | null; 
 
 /**
  * 从现有账本表聚合来源用量及独有的有证据匹配或已采纳公司：
- * v3 账本 + v2 流式补全（`discovery_run.stats->'perQuery'` + `raw_source_record`/`identity_link`/`lead`/`contact_point`，按 `run_id` 与已归因公司排除 v3 记录零双计）+ `data_provider`。
+ * v3 账本 + v2 流式补全（`discovery_run.stats->'perQuery'` + `raw_source_record`/`identity_link`/`lead`/`contact_point`，已入账的 run 仅补缺少的尝试次数，已归因的公司从旧路径排除）+ `data_provider`。
  */
 export async function loadBanditSourceYieldArms(
   db: RawQueryExecutor,
@@ -1065,21 +1085,26 @@ export async function loadBanditSourceYieldArms(
   const { normalizedCountry, countryFilter, multiCountryFilter } = resolveBanditCountryFilters(scope);
   const industryCode = sanitizeIndustryCode(scope.industryCode);
   const icpFilter = scope.icpId ?? null;
+  const sourceAttribution = sourceAttributionInWindow(scope.workspaceId, icpFilter, windowDays);
+  const matchesCountry = Prisma.sql`
+    ((${countryFilter}::text IS NULL AND ${multiCountryFilter}::text[] IS NULL)
+      OR (${countryFilter}::text IS NOT NULL AND upper(trim(COALESCE(c.country, ''))) = ${countryFilter}::text)
+      OR (${multiCountryFilter}::text[] IS NOT NULL AND (
+        upper(trim(COALESCE(c.country, ''))) = '' OR upper(trim(COALESCE(c.country, ''))) = ANY(${multiCountryFilter}::text[])
+      )))
+  `;
   const rows = await db.$queryRaw<V3BanditSqlRow[]>(Prisma.sql`
     WITH ledger_agg AS (
       SELECT provider_key, COALESCE(SUM(record_count), 0)::bigint AS recalled_candidates, COALESCE(SUM(cost_microusd), 0)::bigint AS cost_microusd
       FROM source_yield_ledger WHERE workspace_id = ${scope.workspaceId}::uuid AND computed_at >= NOW() - (${windowDays}::int * INTERVAL '1 day') GROUP BY provider_key
     ),
     exclusive_source AS (
-      SELECT mo.canonical_company_id, MIN(mo.provider_key) AS provider_key
-      FROM discovery_company_materialization_outcome mo JOIN canonical_company c ON c.workspace_id = ${scope.workspaceId}::uuid AND c.id = mo.canonical_company_id
-      JOIN discovery_run dr ON dr.workspace_id = mo.workspace_id AND dr.id = mo.run_id
-        AND (${icpFilter}::uuid IS NULL OR dr.icp_id = ${icpFilter}::uuid)
-      WHERE mo.workspace_id = ${scope.workspaceId}::uuid AND mo.outcome = 'CANONICALIZED' AND mo.canonical_company_id IS NOT NULL
-        AND mo.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
-        AND ((${countryFilter}::text IS NULL AND ${multiCountryFilter}::text[] IS NULL) OR (${countryFilter}::text IS NOT NULL AND upper(trim(COALESCE(c.country, ''))) = ${countryFilter}::text) OR (${multiCountryFilter}::text[] IS NOT NULL AND (upper(trim(COALESCE(c.country, ''))) = '' OR upper(trim(COALESCE(c.country, ''))) = ANY(${multiCountryFilter}::text[]))))
-      GROUP BY mo.canonical_company_id
-      HAVING COUNT(DISTINCT mo.provider_key) = 1
+      SELECT source.canonical_company_id, MIN(source.provider_key) AS provider_key
+      FROM (${sourceAttribution}) source
+      JOIN canonical_company c ON c.workspace_id = ${scope.workspaceId}::uuid AND c.id = source.canonical_company_id
+      WHERE ${matchesCountry}
+      GROUP BY source.canonical_company_id
+      HAVING COUNT(DISTINCT source.provider_key) = 1
     ),
     matched_agg AS (
       SELECT fs.provider_key, COUNT(DISTINCT l.canonical_company_id)::bigint AS matched_companies
@@ -1100,10 +1125,15 @@ export async function loadBanditSourceYieldArms(
       JOIN contact_point cp ON cp.workspace_id = ${scope.workspaceId}::uuid AND cp.contact_id = cc.id AND cp.type = 'email' AND cp.verification_state = 'VALID' GROUP BY fs.provider_key
     ),
     attempt_agg AS (
-      SELECT provider_key, COUNT(*)::bigint AS total_attempts, COUNT(*) FILTER (WHERE provider_record_count = 0 AND covered_item_count = 0)::bigint AS failed_attempts
-      FROM discovery_query_operation_attempt WHERE workspace_id = ${scope.workspaceId}::uuid AND created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day') GROUP BY provider_key
+      SELECT a.provider_key, COUNT(*)::bigint AS total_attempts,
+        COUNT(*) FILTER (WHERE a.provider_record_count = 0 AND a.covered_item_count = 0)::bigint AS failed_attempts
+      FROM discovery_query_operation_attempt a
+      JOIN discovery_run dr ON dr.workspace_id = a.workspace_id AND dr.id = a.run_id
+      WHERE a.workspace_id = ${scope.workspaceId}::uuid AND a.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
+        AND (${icpFilter}::uuid IS NULL OR dr.icp_id = ${icpFilter}::uuid)
+      GROUP BY a.provider_key
     ),
-    all_keys AS (SELECT provider_key FROM ledger_agg UNION SELECT provider_key FROM matched_agg UNION SELECT provider_key FROM attempt_agg)
+    all_keys AS (SELECT provider_key FROM ledger_agg UNION SELECT provider_key FROM matched_agg UNION SELECT provider_key FROM valid_email_agg UNION SELECT provider_key FROM attempt_agg)
     SELECT k.provider_key, dp.status AS provider_status, dp.config->'circuit'->>'status' AS circuit_status,
       COALESCE(l.recalled_candidates, 0)::bigint AS recalled_candidates, COALESCE(m.matched_companies, 0)::bigint AS matched_companies,
       COALESCE(v.valid_email_contacts, 0)::bigint AS valid_email_contacts, COALESCE(l.cost_microusd, 0)::bigint AS cost_microusd,
@@ -1128,12 +1158,18 @@ export async function loadBanditSourceYieldArms(
   const streamingRows = await db.$queryRaw<StreamingBanditSqlRow[]>(Prisma.sql`
     WITH streaming_runs AS MATERIALIZED (
       SELECT dr.id AS run_id, dr.stats,
-        NOT EXISTS (SELECT 1 FROM discovery_query_operation_attempt a WHERE a.workspace_id = ${scope.workspaceId}::uuid AND a.run_id = dr.id) AS include_attempts
+        NOT EXISTS (
+          SELECT 1 FROM discovery_query_operation_attempt a WHERE a.workspace_id = dr.workspace_id AND a.run_id = dr.id
+            AND a.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
+        ) AS include_attempts,
+        NOT EXISTS (
+          SELECT 1 FROM source_yield_ledger syl WHERE syl.workspace_id = dr.workspace_id AND syl.run_id = dr.id
+            AND syl.computed_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
+        ) AS include_usage
       FROM discovery_run dr
       WHERE dr.workspace_id = ${scope.workspaceId}::uuid AND dr.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
         AND (${icpFilter}::uuid IS NULL OR dr.icp_id = ${icpFilter}::uuid)
         AND jsonb_typeof(dr.stats) = 'object' AND jsonb_typeof(dr.stats->'perQuery') IN ('object', 'array')
-        AND NOT EXISTS (SELECT 1 FROM source_yield_ledger syl WHERE syl.workspace_id = ${scope.workspaceId}::uuid AND syl.run_id = dr.id)
       ORDER BY dr.created_at DESC LIMIT 200
     ),
     matched_companies AS MATERIALIZED (
@@ -1159,14 +1195,15 @@ export async function loadBanditSourceYieldArms(
     filtered_companies AS MATERIALIZED (
       SELECT c.id AS canonical_company_id FROM (SELECT canonical_company_id FROM matched_companies UNION SELECT canonical_company_id FROM valid_email_by_company) rc
       JOIN canonical_company c ON c.workspace_id = ${scope.workspaceId}::uuid AND c.id = rc.canonical_company_id
-      WHERE NOT EXISTS (SELECT 1 FROM discovery_company_materialization_outcome mo WHERE mo.workspace_id = ${scope.workspaceId}::uuid AND mo.outcome = 'CANONICALIZED' AND mo.canonical_company_id = c.id AND mo.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day'))
-        AND ((${countryFilter}::text IS NULL AND ${multiCountryFilter}::text[] IS NULL) OR (${countryFilter}::text IS NOT NULL AND upper(trim(COALESCE(c.country, ''))) = ${countryFilter}::text) OR (${multiCountryFilter}::text[] IS NOT NULL AND (upper(trim(COALESCE(c.country, ''))) = '' OR upper(trim(COALESCE(c.country, ''))) = ANY(${multiCountryFilter}::text[]))))
+      WHERE NOT EXISTS (
+        SELECT 1 FROM (${sourceAttribution}) source WHERE source.canonical_company_id = c.id
+      ) AND ${matchesCountry}
     ),
     streaming_exclusive_source AS (
       SELECT il.canonical_id AS canonical_company_id, MIN(lower(trim(r.provider_key))) AS provider_key
       FROM filtered_companies fc JOIN identity_link il ON il.workspace_id = ${scope.workspaceId}::uuid AND il.canonical_id = fc.canonical_company_id AND il.canonical_type = 'company'
       JOIN raw_source_record r ON r.workspace_id = ${scope.workspaceId}::uuid AND r.id = il.raw_record_id
-      WHERE r.run_id IN (SELECT run_id FROM streaming_runs) AND r.ingest_status = 'ACCEPTED'
+      WHERE r.run_id IN (SELECT run_id FROM streaming_runs WHERE include_usage) AND r.ingest_status = 'ACCEPTED'
       GROUP BY il.canonical_id
       HAVING COUNT(DISTINCT lower(trim(r.provider_key))) = 1
     ),
@@ -1175,10 +1212,10 @@ export async function loadBanditSourceYieldArms(
       FROM streaming_exclusive_source fs LEFT JOIN matched_companies mc ON mc.canonical_company_id = fs.canonical_company_id
       LEFT JOIN valid_email_by_company ve ON ve.canonical_company_id = fs.canonical_company_id GROUP BY fs.provider_key
     )
-    SELECT 'streaming_run'::text AS row_kind, sr.run_id::text AS run_id, sr.stats AS stats, sr.include_attempts AS include_attempts,
+    SELECT 'streaming_run'::text AS row_kind, sr.run_id::text AS run_id, sr.stats AS stats, sr.include_attempts, sr.include_usage,
       NULL::text AS provider_key, NULL::text AS provider_status, NULL::text AS circuit_status, 0::bigint AS matched_companies, 0::bigint AS valid_email_contacts FROM streaming_runs sr
     UNION ALL
-    SELECT 'streaming_outcome'::text AS row_kind, NULL::text AS run_id, NULL::jsonb AS stats, false AS include_attempts,
+    SELECT 'streaming_outcome'::text AS row_kind, NULL::text AS run_id, NULL::jsonb AS stats, false AS include_attempts, false AS include_usage,
       dp.key AS provider_key, dp.status AS provider_status, dp.config->'circuit'->>'status' AS circuit_status,
       COALESCE(o.matched_companies, 0)::bigint AS matched_companies, COALESCE(o.valid_email_contacts, 0)::bigint AS valid_email_contacts
     FROM data_provider dp LEFT JOIN streaming_outcomes o ON o.provider_key = dp.key

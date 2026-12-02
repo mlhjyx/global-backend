@@ -1,4 +1,5 @@
 import { Resolver } from 'node:dns/promises';
+import { isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import { cleanEmail } from '../../acquisition/clean';
 import { extractPublicContacts } from '../../adapters/contact-extractor';
 import { applyLearnedPattern, inferEmailPattern, type KnownEmailSample } from '../email-format-learning';
@@ -41,7 +42,7 @@ export function collectWebsitePersonalEmails(
   const linked = html ? websiteHtmlEmailLinks(html) : [];
   return [...new Set([...visible, ...linked, ...decodeObfuscatedEmails(text)])].flatMap((value) => {
     const email = cleanEmail(value);
-    return email?.kind === 'personal' && companyEmailDomain(email.value, companyDomain)
+    return email?.kind === 'personal' && !isBusinessRoleMailbox(value) && !isRecruitmentMailbox(value) && companyEmailDomain(email.value, companyDomain)
       ? [email.value] : [];
   }).slice(0, 30);
 }
@@ -55,7 +56,7 @@ export function matchWebsiteMailbox(fullName: string, emails: readonly string[])
 export function inferWebsiteMailbox(
   fullName: string, domain: string, observations: readonly KnownEmailSample[],
 ): string | undefined {
-  const samples = observations.filter(({ email }) => email.split('@')[1] === domain);
+  const samples = observations.filter(({ email }) => email.split('@')[1] === domain && !isBusinessRoleMailbox(email) && !isRecruitmentMailbox(email));
   const learned = inferEmailPattern(samples, { requireUnique: true });
   if (!learned || learned.support !== samples.length) return undefined;
   const [candidate, other] = applyLearnedPattern(learned, fullName, domain);

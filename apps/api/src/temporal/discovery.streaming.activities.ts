@@ -1,3 +1,7 @@
+import { industrialRetailFilter, consumerRetailReason } from '../discovery/streaming/retail-prefilter';
+import { registryJobTargets } from '../discovery/streaming/registry-binding';
+import { limitWebsiteFit } from '../discovery/streaming/micro-batch-fit';
+import { writeSourceYieldLedger } from '../evaluation/source-yield-ledger';
 import { reconcileStreamingL1Jobs } from './streaming-l1-outcome';
 import { L1Stages, L1StageTimeout } from '../discovery/streaming/l1-stages';
 import { inactiveRegisteredCompany, samePurchasingCompany } from '../discovery/streaming/qualification-evidence';
@@ -21,7 +25,7 @@ import type { HttpFirstCachePort } from '../adapters/http-first-fetch';
 import type { StreamingCompanyExtraction } from '../discovery/streaming/raw-http-extractor';
 import { createCrawlSingleflightFromEnv, type CrawlSingleflight } from '../discovery/streaming/crawl-singleflight';
 import { createFitIcpCacheFromEnv, type FitIcpCache } from '../discovery/streaming/fit-icp-cache';
-import { resolveL1ExtractionWithSharedFacts } from '../discovery/streaming/domain-resolver';
+import { resolveL1ExtractionWithSharedFacts, l1UnjudgedReason } from '../discovery/streaming/domain-resolver';
 import {
   materializeSharedPoolCandidatesInTx,
   recallSharedPoolCandidatesForL0,
@@ -254,7 +258,7 @@ export function createStreamingDiscoveryActivities(deps: {
       await requireRun(args);
 
       // Step 1 (short read tx): load search-materialized companies & ICP criteria without holding tx across pool/Redis I/O.
-      const { searchCompanies, icp } = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      const { searchCompanies, icp, retailNamesExcluded, screenRetail } = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const rawRecords = await tx.rawSourceRecord.findMany({
           where: { runId: args.runId, ingestStatus: 'ACCEPTED', ingestVersion: 'raw-source/v2' },
           select: { id: true },
@@ -283,13 +287,16 @@ export function createStreamingDiscoveryActivities(deps: {
                 select: { name: true, targetMarkets: true, exclusions: true, companyAttributes: true },
               })
             : null;
+        const screenRetail = industrialRetailFilter(foundIcp?.companyAttributes);
+        let retailNamesExcluded = 0;
         const searchCompanies: typeof foundCompanies = [];
         for (const company of foundCompanies) {
+          if (screenRetail && consumerRetailReason(company.name)) { retailNamesExcluded++; continue; }
           if (inactiveRegisteredCompany(company.attributes) || searchCompanies.some((prior) => samePurchasingCompany(company, prior))) continue;
           searchCompanies.push(company);
           if (searchCompanies.length === MAX_STREAMING_L1_COMPANIES) break;
         }
-        return { searchCompanies, icp: foundIcp };
+        return { searchCompanies, icp: foundIcp, retailNamesExcluded, screenRetail };
       });
 
       // Step 2 (OUTSIDE tx): recall Track A shared-pool candidates so pgReader/Redis never nest inside withWorkspace.
@@ -300,6 +307,7 @@ export function createStreamingDiscoveryActivities(deps: {
         sharedFacts,
       });
 
+      const eligibleRecall = screenRetail ? recalledCandidates.filter(c => !consumerRetailReason(c.profile.legalName ?? '')) : recalledCandidates;
       // Step 3 (bounded tx, 30s timeout, zero nested pool/Redis I/O): suppression-locked materialization + job enqueue.
       const { companies, sharedPoolRecalledCount } = await deps.prisma.withWorkspace(
         args.workspaceId,
@@ -308,7 +316,7 @@ export function createStreamingDiscoveryActivities(deps: {
             tx,
             workspaceId: args.workspaceId,
             existingCompanies: searchCompanies,
-            recalledCandidates,
+            recalledCandidates: eligibleRecall,
             maxTotalCompanies: MAX_STREAMING_L1_COMPANIES,
           });
           const mergedIds = materialized.companies.map((c) => c.id);
@@ -374,7 +382,7 @@ export function createStreamingDiscoveryActivities(deps: {
           await tx.discoveryRun.update({
             where: { id: args.runId },
             data: {
-              stats: nextStats as unknown as Prisma.InputJsonValue,
+              stats: { ...nextStats, l0_consumer_retail_filtered: retailNamesExcluded + recalledCandidates.length - eligibleRecall.length } as Prisma.InputJsonValue,
               phases: { ...phases, l0DoneAt: now, l1StartedAt: now } as unknown as Prisma.InputJsonValue,
             },
           });
@@ -407,23 +415,30 @@ export function createStreamingDiscoveryActivities(deps: {
       try {
         throwIfActivityCancelled();
         const context = await requireRun(args);
+        let companyId = args.companyId;
+        const skipped = (): StreamingL1CompanyResult => ({ companyId, verdict: 'mismatch', score: 0, fetchMethod: 'skipped',
+          usedCrawl4aiFallback: false, usedWwwRetry: false, pdfSkipped: false, channelsCount: 0, sharedFactHit: false, cooldownFlagged: false });
         const loaded = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-          const allowed = await companyMayUseExternalProcessing(tx, args.workspaceId, args.companyId);
-          const company = await tx.canonicalCompany.findUnique({ where: { id: args.companyId } });
+          const [target] = await registryJobTargets(tx, args.runId, [companyId]);
+          if (!target) return null;
+          companyId = target;
+          const allowed = await companyMayUseExternalProcessing(tx, args.workspaceId, companyId);
+          const company = await tx.canonicalCompany.findUnique({ where: { id: companyId } });
           const icp = await tx.icpDefinition.findUnique({ where: { id: args.icpId } });
           const isImportedBuyer = company
-            ? await detectImportedBuyerInTx(tx, args.companyId, company.attributes)
+            ? await detectImportedBuyerInTx(tx, companyId, company.attributes)
             : false;
           await tx.discoveryCompanyJob.updateMany({
-            where: { runId: args.runId, canonicalCompanyId: args.companyId },
+            where: { runId: args.runId, canonicalCompanyId: companyId },
             data: { stage: 'profiling', startedAt: new Date() },
           });
           return { allowed, company, icp, isImportedBuyer };
         });
 
+        if (!loaded) return skipped();
         if (!loaded.company || !loaded.icp || !loaded.allowed) {
           return {
-            companyId: args.companyId,
+            companyId,
             verdict: 'mismatch',
             score: 0,
             fetchMethod: 'skipped',
@@ -449,13 +464,24 @@ export function createStreamingDiscoveryActivities(deps: {
             broker: deps.broker,
             prisma: deps.prisma,
             workspaceId: args.workspaceId,
-            companyId: args.companyId,
+            companyId,
             runId: context.runId,
             company: loaded.company!,
             isImportedBuyer: loaded.isImportedBuyer,
             ...(deps.urlContentCache ? { urlContentCache: deps.urlContentCache } : {}),
             singleflight,
           });
+          if (resolvedExtraction.duplicate) return null;
+          const buyer = resolvedExtraction.boundCompany ?? loaded.company!;
+          companyId = buyer.id;
+          const skipReason = l1UnjudgedReason(resolvedExtraction.evidenceLimit);
+          if (skipReason) {
+            await deps.prisma.withWorkspace(args.workspaceId, tx => tx.discoveryCompanyJob.updateMany({
+              where: { runId: args.runId, canonicalCompanyId: companyId, verdictDeep: null },
+              data: { stage: 'skipped', lastErrorCode: skipReason, finishedAt: new Date() },
+            }));
+            return null;
+          }
           const effectiveDomain = resolvedExtraction.domain;
           const extraction = resolvedExtraction.extraction;
           const { sharedFactHit, cooldownFlagged, cooldownRetryAfterDays } = resolvedExtraction;
@@ -474,7 +500,7 @@ export function createStreamingDiscoveryActivities(deps: {
             runId: context.runId,
             authorizeExternalAction: () =>
               deps.prisma.withWorkspace(args.workspaceId, (tx) =>
-                companyMayUseExternalProcessing(tx, args.workspaceId, args.companyId),
+                companyMayUseExternalProcessing(tx, args.workspaceId, companyId),
               ),
             icp: {
               name: loaded.icp!.name,
@@ -483,14 +509,14 @@ export function createStreamingDiscoveryActivities(deps: {
               companyAttributes: loaded.icp!.companyAttributes,
             },
             company: {
-              id: loaded.company!.id,
-              name: loaded.company!.name,
+              id: buyer.id,
+              name: buyer.name,
               domain: effectiveDomain,
-              country: loaded.company!.country,
-              industry: loaded.company!.industry,
+              country: buyer.country,
+              industry: buyer.industry,
               title: extraction?.title ?? null,
               metaDescription: extraction?.metaDescription ?? null,
-              visibleText: extraction?.visibleText ?? '',
+              visibleText: resolvedExtraction.fallbackText ?? extraction?.visibleText ?? '',
               channelsSummary: buildChannelsSummary(extraction),
               jsonLdSummary: extraction?.jsonLd.descriptions.join(' ') || null,
               overviewPage,
@@ -504,19 +530,21 @@ export function createStreamingDiscoveryActivities(deps: {
             cooldownFlagged,
             cooldownRetryAfterDays,
             overviewPage,
-            fit,
+            buyer, evidenceBasis: resolvedExtraction.evidenceLimit,
+            fit: resolvedExtraction.evidenceLimit ? limitWebsiteFit(fit, resolvedExtraction.evidenceLimit) : fit,
           };
         };
         const raced = await evaluate().catch(async (error: unknown) => {
           if (!(error instanceof L1StageTimeout)) throw error;
           await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
             await tx.discoveryCompanyJob.updateMany({
-              where: { runId: args.runId, canonicalCompanyId: args.companyId },
+              where: { runId: args.runId, canonicalCompanyId: companyId },
               data: { stage: 'skipped', lastErrorCode: 'L1_TIMEOUT', finishedAt: new Date() },
             });
           });
           throw ApplicationFailure.nonRetryable('L1_TIMEOUT', 'L1_TIMEOUT');
         });
+        if (!raced) return skipped();
         const {
           effectiveDomain,
           extraction,
@@ -553,11 +581,11 @@ export function createStreamingDiscoveryActivities(deps: {
 
         await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
           if (extraction && extraction.pagesFetched.length > 0) {
-            await persistStreamingExtractionFacts(tx, args.workspaceId, args.companyId, extraction, overview, { shared: raced.sharedWebsiteFact });
+            await persistStreamingExtractionFacts(tx, args.workspaceId, companyId, extraction, overview, { shared: raced.sharedWebsiteFact });
           }
-          await upsertLeadFit(tx, args.workspaceId, args.icpId, args.companyId, fit);
+          await upsertLeadFit(tx, args.workspaceId, args.icpId, companyId, fit);
           await tx.discoveryCompanyJob.updateMany({
-            where: { runId: args.runId, canonicalCompanyId: args.companyId },
+            where: { runId: args.runId, canonicalCompanyId: companyId },
             data: { stage: 'done', verdictDeep: fit.verdict, lastErrorCode: null, finishedAt: new Date() },
           });
           await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
@@ -585,10 +613,10 @@ export function createStreamingDiscoveryActivities(deps: {
                   },
                 },
                 recentCandidates: upsertStreamingCandidate(current.recentCandidates, {
-                  companyId: loaded.company!.id,
-                  name: loaded.company!.name,
+                  companyId,
+                  name: raced.buyer.name,
                   domain: effectiveDomain,
-                  country: loaded.company!.country,
+                  country: raced.buyer.country,
                   stage: 'l1_scored',
                   fitVerdict: fit.verdict,
                   fitScore: fit.score,
@@ -613,8 +641,8 @@ export function createStreamingDiscoveryActivities(deps: {
             runId: args.runId,
             type: 'company_done',
             payload: {
-              companyId: args.companyId,
-              stage: 'l1_extract_fit',
+              companyId,
+              stage: 'l1_extract_fit', evidenceBasis: raced.evidenceBasis ?? (sharedFactHit ? 'shared_facts' : 'website'),
               verdict: fit.verdict,
               score: fit.score,
               fetchMethod,
@@ -625,7 +653,7 @@ export function createStreamingDiscoveryActivities(deps: {
         });
 
         return {
-          companyId: args.companyId,
+          companyId,
           verdict: fit.verdict,
           score: fit.score,
           fetchMethod,
@@ -1016,6 +1044,7 @@ export function createStreamingDiscoveryActivities(deps: {
           type: 'run_finished',
           payload: { status, pipelineMode: 'streaming', ...args.summary, l1Processed: evaluated, l1Failed: failed, l1TimedOut: timedOut },
         });
+        await writeSourceYieldLedger(tx, { workspaceId: args.workspaceId, runId: args.runId, streaming: true });
         await tx.outboxEvent.create({
           data: {
             workspaceId: args.workspaceId,

@@ -1,7 +1,7 @@
 /**
  * source_yield_ledger 的生产写入（获客 vNext W3 边际产出会计）。
  *
- * 写入点：temporal/discovery.activities.ts 的 finalizeRun —— run 终结的同一事务
+ * 写入点：流式与非流式的 finalize activities —— run 终结的同一事务
  * 内、DiscoveryRunCompleted 事件之前调用 writeSourceYieldLedger(tx, …)，只在
  * 「本次调用真正完成了状态迁移」的分支执行（alreadyRecorded 重试路径不再写）。
  *
@@ -11,9 +11,8 @@
  *   - cost_microusd：优先使用供应商明细。历史查询费用只有在单供应商时
  *     才归属给该供应商，无法归属记 0；
  *   - new_qualified_count：「本 run 新发现且判定合格」的公司数。新发现 =
- *     materialization outcome 为 CANONICALIZED 且 mutation_class=CREATED（公司在本
- *     run 首次进入本 workspace）；合格 = 本 run 的 judgment_record 对该 (workspace,
- *     ICP) 判定 FIT。同一公司出现在多条查询/多个源时，按 (query_ordinal,
+ *     受治理物化的 CREATED 或旧版物化的 created_company（公司在本 run 首次进入
+ *     本 workspace）；合格 = 非流式 judgment_record 的 FIT，或流式本 run 已完成的 L1 match。同一公司出现在多条查询/多个源时，按 (query_ordinal,
  *     record_index, provider) 归给它**最早**的那条产出，避免重复计数——这样
  *     「每源每美元新增合格公司」的分母（成本）与分子（唯一公司数）都无重复。
  *
@@ -25,6 +24,7 @@ import { Prisma } from "@prisma/client";
 export interface SourceYieldLedgerScope {
   readonly workspaceId: string;
   readonly runId: string;
+  readonly streaming?: boolean;
 }
 
 /** finalizeRun 传入工作空间事务客户端。 */
@@ -88,30 +88,31 @@ export async function writeSourceYieldLedger(
           WHERE p.workspace_id = a.workspace_id AND p.query_key = a.query_key AND p.provider_key = a.provider_key
         )
       GROUP BY a.workspace_id, a.run_id, a.provider_key, a.query_key
-    ),
-    new_qualified AS (
+    ), created_company AS (
+      SELECT workspace_id, run_id, canonical_company_id, provider_key, query_key, query_ordinal, record_index
+      FROM discovery_company_materialization_outcome
+      WHERE workspace_id = ${scope.workspaceId}::uuid AND run_id = ${scope.runId}::uuid
+        AND outcome = 'CANONICALIZED' AND mutation_class = 'CREATED' AND canonical_company_id IS NOT NULL
+      UNION ALL
+      SELECT workspace_id, run_id, canonical_company_id, provider_key, query_key, query_ordinal, record_index
+      FROM discovery_source_company_attribution
+      WHERE workspace_id = ${scope.workspaceId}::uuid AND run_id = ${scope.runId}::uuid AND created_company
+    ), qualified_company AS (
+      SELECT DISTINCT ON (c.canonical_company_id) c.provider_key, c.query_key
+      FROM created_company c
+      WHERE CASE WHEN ${scope.streaming === true} THEN EXISTS (
+        SELECT 1 FROM discovery_company_job job
+        WHERE job.workspace_id = c.workspace_id AND job.run_id = c.run_id
+          AND job.canonical_company_id = c.canonical_company_id AND job.stage = 'done' AND job.verdict_deep = 'match'
+      ) ELSE EXISTS (
+        SELECT 1 FROM judgment_record j
+        WHERE j.workspace_id = c.workspace_id AND j.run_id = c.run_id
+          AND j.canonical_company_id = c.canonical_company_id AND j.verdict = 'FIT'
+      ) END
+      ORDER BY c.canonical_company_id, c.query_ordinal, c.record_index, c.provider_key
+    ), new_qualified AS (
       SELECT provider_key, query_key, COUNT(*)::bigint AS n
-      FROM (
-        SELECT DISTINCT ON (mo.canonical_company_id)
-          mo.provider_key,
-          mo.query_key
-        FROM discovery_company_materialization_outcome mo
-        JOIN judgment_record j
-          ON j.workspace_id = mo.workspace_id
-         AND j.run_id = mo.run_id
-         AND j.canonical_company_id = mo.canonical_company_id
-         AND j.verdict = 'FIT'
-        WHERE mo.workspace_id = ${scope.workspaceId}::uuid
-          AND mo.run_id = ${scope.runId}::uuid
-          AND mo.outcome = 'CANONICALIZED'
-          AND mo.mutation_class = 'CREATED'
-          AND mo.canonical_company_id IS NOT NULL
-        ORDER BY
-          mo.canonical_company_id,
-          mo.query_ordinal ASC,
-          mo.record_index ASC,
-          mo.provider_key ASC
-      ) first_seen
+      FROM qualified_company
       GROUP BY provider_key, query_key
     )
     INSERT INTO source_yield_ledger

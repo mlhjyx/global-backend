@@ -189,6 +189,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
   // described in stats.failure, not counted here; histories recorded before
   // DISCOVERY_QUERY_FAILURE_STOP_PATCH count such a query too and go on.
   let failures = 0;
+  let contactRefreshFailures = 0;
   let legacyQueryTruncation = false;
   let acceptedRaw = 0;
   let governanceDenied = 0;
@@ -275,6 +276,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
       icpId: input.icpId,
       status: outcome.status,
       stats: outcome.stats,
+      ...(contactRefreshFailures ? { contactRefreshFailures } : {}),
       ...command,
     });
 
@@ -567,7 +569,6 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
       // 巡检（2026-11-04）：进入深挖后失败记录应写 'deep'；patch 前记录的旧历史重放保持原值。
       if (patched(DISCOVERY_DEEP_STAGE_LABEL_PATCH)) stage = 'deep';
       let deepStopped = false;
-      const deepStages: string[] = [];
       try {
         let cursor = 0;
         const runCompany = async (): Promise<void> => {
@@ -590,7 +591,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
                 },
               ],
             });
-            deepStages.push(result.stage);
+            if (result.contactRefreshFailed) contactRefreshFailures++;
           }
         };
         await Promise.all(

@@ -135,6 +135,7 @@ export async function persistStreamingExtractionFacts(
       ...priorStream,
       extractedAt: observedAt ?? priorStream.extractedAt ?? new Date().toISOString(),
       homepageUrl: priorStream.profileObservedAt ? priorStream.homepageUrl : extraction.homepageUrl,
+      websiteIdentity: extraction.websiteIdentity ?? priorStream.websiteIdentity,
       fetchMethod: extraction.fetchMethod,
       usedCrawl4aiFallback: extraction.usedCrawl4aiFallback,
       usedWwwRetry: extraction.usedWwwRetry,

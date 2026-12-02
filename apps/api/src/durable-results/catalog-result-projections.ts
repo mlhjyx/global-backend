@@ -1,3 +1,4 @@
+import { SEARCH_SUMMARY_TERMS } from '../discovery/streaming/search-summary';
 import { types } from 'node:util';
 import { arraySchema, numberSchema, objectSchema, stringSchema, toolResultSchema, type JsonSchema } from './catalog-result-projection-schema';
 import { socialSearchExaPeopleProjection, socialSearchSerperProjection } from './social-search-result-projection';
@@ -253,7 +254,11 @@ const searxData = (value: unknown) => mapClosedRecord(value, ['results'], ['resu
   results: (results) => mapArray(results, (item) => mapClosedRecord(item, SEARX_RESULT_KEYS, ['url'])),
 });
 const searchResultDefinition = (schema: TypedProjectionSchema) => definition(schema, searxResultsSchema, searxData);
-const searxDefinition = searchResultDefinition('searxng-search/v1');
+const searxDefinition = definition('searxng-search/v1',
+  objectSchema({ results: arraySchema(20, objectSchema({ url: stringSchema(2048), title: stringSchema(2000),
+    businessTerms: arraySchema(SEARCH_SUMMARY_TERMS.length, stringSchema(32, { enum: [...SEARCH_SUMMARY_TERMS] })) }, ['url'])) }, ['results']),
+  value => mapClosedRecord(value, ['results'], ['results'], { results: rows => mapArray(rows, row =>
+    mapClosedRecord(row, [...SEARX_RESULT_KEYS, 'businessTerms'], ['url'], { businessTerms: mapStringArray })) }));
 const socialSearchDefinition = searchResultDefinition('social-search/v1');
 
 /** social.fetch 的持久形态：{url, status, text(≤36k chars)}——PERSONAL_DATA 页面抓取投影。 */
@@ -709,7 +714,10 @@ const chOfficerSchema = objectSchema({
   resignedOn: stringSchema(80), officerId: stringSchema(160),
 }, ['name', 'officerRole']);
 const companiesHouseData = (value: unknown) => mapClosedRecord(
-  value, ['companies', 'officers'], [], {
+  value, ['companies', 'officers', 'profile'], [], {
+    profile: (item) => mapClosedRecord(item, [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'incorporationDate',
+      'lastAccountsType', 'accountsNextDue', 'accountsOverdue'], [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'accountsOverdue'],
+      { sicCodes: mapStringArray, previousNames: mapStringArray }),
     companies: (items) => mapArray(items, (item) => (
       mapClosedRecord(item, CH_COMPANY_KEYS, ['companyNumber', 'title', 'companyStatus'])
     )),
@@ -721,6 +729,10 @@ const companiesHouseData = (value: unknown) => mapClosedRecord(
 const companiesHouseDefinition = definition(
   'companies-house-search/v1',
   objectSchema({
+    profile: objectSchema({ companyNumber: stringSchema(8), title: stringSchema(500), companyStatus: stringSchema(80),
+      sicCodes: arraySchema(5, stringSchema(5)), previousNames: arraySchema(10, stringSchema(160)),
+      incorporationDate: stringSchema(10), lastAccountsType: stringSchema(49), accountsNextDue: stringSchema(10),
+      accountsOverdue: { type: 'boolean' } }, [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'accountsOverdue']),
     companies: arraySchema(5, chCompanySchema), officers: arraySchema(50, chOfficerSchema),
   }, []),
   companiesHouseData,
@@ -941,7 +953,11 @@ const projectGooglePlaces = (value: unknown) => mapClosedRecord(value, ['places'
   places: (items) => mapArray(items, (item) => mapClosedRecord(item, GOOGLE_PLACE_KEYS, ['placeId'])),
 });
 const googlePlacesSearchDefinition = definition('google-places-search/v1', googlePlacesPlacesSchema, projectGooglePlaces);
-const googlePlacesDiscoverDefinition = definition('google-places-discover/v1', googlePlacesPlacesSchema, projectGooglePlaces);
+const googlePlacesDiscoverDefinition = definition('google-places-discover/v1',
+  objectSchema({ places: arraySchema(20, googlePlaceSchema), retailFiltered: { type: 'integer', minimum: 0, maximum: 20 } }, ['places']),
+  value => mapClosedRecord(value, ['places', 'retailFiltered'], ['places'], {
+    places: items => mapArray(items, item => mapClosedRecord(item, GOOGLE_PLACE_KEYS, ['placeId'])),
+  }));
 export const CATALOG_RESULT_PROJECTION_DEFINITIONS = Object.freeze([
   searxDefinition, socialSearchDefinition, socialFetchDefinition, wikidataSparqlDefinition,
   osmDefinition, wikidataEntityDefinition, gleifDefinition, companiesHouseDefinition,

@@ -825,9 +825,9 @@ export function createRun2PipelineActivities(deps: {
      *  - 无已配置凭据或 data_provider 全 DISABLED → 直接跳过（不触碰联系人、不写 attempt 账，
      *    避免 kill switch 期间给每个联系人刷 skipped_compliance 行）；
      *  - 无 lawful basis 配置（decision_maker.config，与联系人发现同一配置面）→ 跳过；
-     *  - 预算 = min(run 预算剩余, $0.50/公司)，形状上限见 execution-envelope.ts。
+     *  - 每公司联系人数、finder 和验证调用次数上限见 execution-envelope.ts。
      */
-    async enrichContactsForCompany(args: CompanyPipelineActivityInput): Promise<{
+    async enrichContactsForCompany(args: CompanyPipelineActivityInput, acceptedOnly = false): Promise<{
       skipped: boolean;
       reason?: string;
       tier?: 'A' | 'B';
@@ -857,6 +857,25 @@ export function createRun2PipelineActivities(deps: {
         new Date().toISOString(),
       );
       await requireRun(args);
+      if (acceptedOnly) {
+        const acceptedLead = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+          const job = await tx.discoveryCompanyJob.findFirst({
+            where: { runId: args.runId, canonicalCompanyId: args.companyId, stage: 'contacts' },
+            select: { id: true },
+          });
+          if (!job) return null;
+          return tx.lead.findFirst({
+            where: {
+              icpId: args.icpId,
+              canonicalCompanyId: args.companyId,
+              status: { in: ['QUALIFIED', 'CONTACTED', 'CONVERTED'] },
+              decisions: { some: { action: 'accept' } },
+            },
+            select: { id: true },
+          });
+        });
+        if (!acceptedLead) return { skipped: true, reason: 'no_accepted_lead' };
+      }
       if (deps.contactEnrichmentSafety) {
         checkpoint('safety_enrich');
         const safety = await executeContactEnrichmentSafetyActivity(deps.contactEnrichmentSafety, {
@@ -894,6 +913,9 @@ export function createRun2PipelineActivities(deps: {
     signalsCompanyOnce: withClassifiedFailure(activities.signalsCompanyOnce),
     contactsCompanyOnce: withClassifiedFailure(activities.contactsCompanyOnce),
     enrichContactsForCompany: withClassifiedFailure(activities.enrichContactsForCompany),
+    // 独立活动名，旧 worker 不会把超出名额的请求按普通找邮执行。
+    enrichAcceptedCompanyContacts: withClassifiedFailure((args: CompanyPipelineActivityInput) =>
+      activities.enrichContactsForCompany(args, true)),
   };
 }
 

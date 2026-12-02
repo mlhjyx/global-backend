@@ -1,3 +1,4 @@
+import { readFinderStops } from './finder-stop-diagnostics';
 import type { PlanQueryShape } from './icp-to-cpv';
 import { readProductIntent, withProductIntent } from './product-intent';
 import { prepareDiscoveryExecutionMetadata } from './discovery-execution-metadata';
@@ -291,10 +292,15 @@ export class DiscoveryService {
     });
   }
 
-  async getRun(ctx: RequestContext, runId: string) {
-    const run = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-      tx.discoveryRun.findUnique({ where: { id: runId } }),
-    );
+  async getRun(ctx: RequestContext, runId: string, includeFinderDiagnostics = false) {
+    const run = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const row = await tx.discoveryRun.findUnique({ where: { id: runId } });
+      if (!row || !includeFinderDiagnostics) return row;
+      const finder = await readFinderStops(tx, runId);
+      if (!finder) return row;
+      const stats = row.stats && typeof row.stats === 'object' && !Array.isArray(row.stats) ? row.stats : {};
+      return { ...row, stats: { ...stats, finderAvailability: finder } };
+    });
     if (!run)
       throw new NotFoundException({
         error: { code: 'NOT_FOUND', message: 'run not found' },
