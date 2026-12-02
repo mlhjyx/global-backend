@@ -226,6 +226,8 @@ export interface HttpGetInput {
   url: string;
   method?: "GET" | "HEAD";
   timeoutMs?: number;
+  /** Homepage fallback only. Check robots and stop at redirects to preserve that decision. */
+  respectRobots?: true;
   /** 附加请求头（结构化端点需要的 UA/Accept 等）。 */
   headers?: Record<string, string>;
 }
@@ -277,7 +279,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
   },
   capabilities: { produces: ["domain"], accepts: ["domain"] },
   idempotencyKey: (i) =>
-    `http.get:${stableKey({ url: i.url, method: i.method ?? "GET" })}`,
+    `http.get:${stableKey({ url: i.url, method: i.method ?? "GET", ...(i.respectRobots ? { respectRobots: true } : {}) })}`,
   durableResultStrategy: {
     kind: "artifact_reference",
     schema: "http-get/v1",
@@ -293,6 +295,13 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
   physicalWireObservation: "before_each_wire",
   execute: async (input, ctx) => {
     try {
+      if (input.respectRobots && !(await isAllowedByRobots(input.url, {
+        authorizeExternalAction: ctx.authorizeExternalAction,
+        beforePhysicalWire: ctx.beforePhysicalWire,
+        dispatchPhysicalWire: sourcePhysicalWire(ctx, "robots.public_http"),
+      }))) {
+        throw new EgressBlockedError("robots_disallowed");
+      }
       const res = await requestPublicHttp(
         input.url,
         {
@@ -300,7 +309,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
           headers: { "User-Agent": HTTP_GET_UA, ...input.headers },
           timeoutMs: input.timeoutMs ?? 15_000,
           maxBytes: MAX_HTTP_GET_ARTIFACT_BYTES,
-          maxRedirects: MAX_REDIRECT_HOPS,
+          maxRedirects: input.respectRobots ? 0 : MAX_REDIRECT_HOPS,
         },
         {
           authorizeExternalAction: ctx.authorizeExternalAction,

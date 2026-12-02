@@ -245,6 +245,7 @@ const profileDefinition: TypedProjectionDefinition<unknown, unknown> = {
       {
         industry: stringSchema(500),
         summary: stringSchema(8000),
+        businessActivity: stringSchema(16, { enum: ["manufacturing", "service", "distribution", "utility", "unknown"] }),
       },
       ["industry", "summary"],
     ),
@@ -252,23 +253,25 @@ const profileDefinition: TypedProjectionDefinition<unknown, unknown> = {
   project(raw) {
     const result = readModelResult(
       raw,
-      ["industry", "summary"],
+      ["industry", "summary", "businessActivity"],
       ["industry", "summary"],
     );
     return projectModelResultEnvelope(result, {
       industry: field(result.data, "industry"),
       summary: field(result.data, "summary"),
+      ...(hasField(result.data, "businessActivity") ? { businessActivity: field(result.data, "businessActivity") } : {}),
     });
   },
   restore(projected) {
     const result = projected as {
-      data: { industry: string; summary: string };
+      data: { industry: string; summary: string; businessActivity?: string };
       provider: string;
       model: string;
     };
     return restoreModelResult(result, {
       industry: result.data.industry,
       summary: result.data.summary,
+      ...(result.data.businessActivity ? { businessActivity: result.data.businessActivity } : {}),
     });
   },
 };
