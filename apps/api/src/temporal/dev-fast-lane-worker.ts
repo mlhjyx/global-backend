@@ -224,7 +224,6 @@ export async function runDevFastLaneWorker(
         taxonomy,
         broker,
         runtimeTelemetry: runtimeTelemetry.telemetry,
-        budgetStore,
         runLease: discoveryRunLeaseReader(prisma),
         skills: skillResolver,
         agentRuntime: { agents: agentResolver, traces: agentTraces },

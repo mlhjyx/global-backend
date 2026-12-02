@@ -11,7 +11,7 @@ import {
   assertExecutionBudgetPlatformWriterPrincipal,
   EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE,
   ScopedDatabasePrincipalError,
-} from '../execution-budget/execution-budget-platform-writer.database';
+} from '../prisma/platform-writer.database';
 import { PrismaService } from '../prisma/prisma.service';
 import { canonicalizeSuppressionValue } from '../discovery/suppression-value';
 import { parseOutreachDncPeppers } from '../compliance/pii-crypto';

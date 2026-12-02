@@ -1,5 +1,7 @@
 import { canonicalDigest } from '../model-runtime/context-engine';
 import { isDeepStrictEqual } from 'node:util';
+import { encodeDiscoveryStageStop, encodeDiscoveryFitLimit, type DiscoveryStageStop } from './discovery-result-history';
+import { TechnicalTaskLimitExceededError } from '../execution-limits/task-limits';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import { CUSTOMER_COMMAND_VERSION, type CustomerCommand } from './customer-command';
 import type { ManufacturerNetworkExecutionSnapshot } from '../discovery/manufacturer-network-execution';
@@ -28,7 +30,7 @@ import {
   MAX_RUN_EMAIL_PROBES_PER_COMPANY,
 } from '../discovery/execution-envelope';
 import { queryTaxonomyTerms, queryableIndustryNodes } from '../discovery/query-taxonomy-terms';
-import { discoverContactsCore } from '../discovery/contact-discovery-core';
+import { discoverRunContactsCore } from '../discovery/contact-discovery-core';
 import { guessEmailsForRunCompany } from '../discovery/contact-stage-email-guess';
 import { parseConfiguredLawfulBasis } from './backlog.activities';
 import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
@@ -66,10 +68,7 @@ import {
 import { enqueuePatentLookup, PATENT_PROVIDER_KEY } from '../adapters/patent-inventor-cache';
 import { isPublicHttpTransportFailure } from '../adapters/guarded-http';
 import {
-  BudgetExceededError,
   BudgetOperationReplayError,
-  type BudgetStore,
-  UnavailableBudgetStore,
 } from '../tools/budget-store';
 import type { ExecutionBroker } from '../tools/tool-contract';
 import { ToolDurableResultProjectionError } from '../tools/tool-broker';
@@ -81,9 +80,7 @@ import {
   commitCompanyEnrichmentResults,
   enrichmentHitSurvivesGovernance,
 } from '../discovery/company-enrichment-commit';
-import {
-  type ExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-binding';
+import type { DiscoveryExecutionContext } from '../execution-limits/discovery-execution-context';
 import {
   ExecutionControlError,
   isExecutionControlError,
@@ -147,9 +144,10 @@ import {
 } from '../discovery/company-contact-points';
 import { targetCountryCodes } from '../discovery/search-localization';
 import { companyMatchesSuppression } from '../discovery/suppression-value';
-import type { DiscoveryQuerySkipReason } from '../discovery/discovery-query-skip';
+import { isDiscoveryQuerySkipReason, type DiscoveryQuerySkipReason } from '../discovery/discovery-query-skip';
 import {
   sumModelExtractions,
+  parseModelExtractions,
   type DiscoveryModelExtractions,
 } from '../discovery/discovery-model-extractions';
 import { settledModelFailureReason } from '../discovery/settled-model-failure';
@@ -228,6 +226,7 @@ interface DiscoveryQueryExecutionResult {
   costCents: number;
   provider: string | null;
   budgetTruncated: boolean;
+  stopReason?: DiscoveryStageStop;
   queryReceipt?: DiscoveryQueryReceipt;
   /** BI-30: the query ran on no provider; the workflow counts the reason in the run's stats. */
   skipReason?: DiscoveryQuerySkipReason;
@@ -263,29 +262,38 @@ interface DiscoveryQueryExecutionResult {
 
 type TaxonomyOutcome = Readonly<{ fallback: boolean; modelSkipped: boolean }>;
 
-function withTaxonomyOutcome(
-  result: DiscoveryQueryExecutionResult,
-  outcome: TaxonomyOutcome,
-): DiscoveryQueryExecutionResult {
-  return {
-    ...result,
-    ...(outcome.fallback ? { taxonomyFallback: true } : {}),
-    ...(outcome.modelSkipped ? { taxonomyModelSkipped: true } : {}),
-  };
+interface QueryCompletion {
+  skippedForLease?: true;
+  skipReason?: DiscoveryQuerySkipReason;
+  unreplayable?: true;
+  taxonomyFallback?: true;
+  taxonomyModelSkipped?: true;
+  modelExtractions?: DiscoveryModelExtractions;
 }
 
-function withModelExtractions(
-  result: DiscoveryQueryExecutionResult,
-  modelExtractions: DiscoveryModelExtractions | undefined,
-): DiscoveryQueryExecutionResult {
-  return modelExtractions ? { ...result, modelExtractions } : result;
-}
-
-function withUnreplayable(
-  result: DiscoveryQueryExecutionResult,
-  unreplayable: boolean,
-): DiscoveryQueryExecutionResult {
-  return unreplayable ? { ...result, unreplayable: true } : result;
+/** Pre-step-2 operations only recorded the receipt. New retries also recover the observed outcome. */
+function readQueryCompletion(resultJson: Prisma.JsonValue): QueryCompletion | undefined {
+  if (!resultJson || typeof resultJson !== 'object' || Array.isArray(resultJson) ||
+      !Object.hasOwn(resultJson, 'completion')) return undefined;
+  const value = resultJson.completion;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) invalidDiscoveryQueryReceiptIdentity();
+  const flags = ['skippedForLease', 'unreplayable', 'taxonomyFallback', 'taxonomyModelSkipped'] as const;
+  const completion: QueryCompletion = {};
+  for (const flag of flags) {
+    if (!Object.hasOwn(value, flag)) continue;
+    if (value[flag] !== true) invalidDiscoveryQueryReceiptIdentity();
+    completion[flag] = true;
+  }
+  if (value.skipReason !== undefined) {
+    if (!isDiscoveryQuerySkipReason(value.skipReason) || completion.skippedForLease) invalidDiscoveryQueryReceiptIdentity();
+    completion.skipReason = value.skipReason;
+  }
+  if (value.modelExtractions !== undefined) {
+    const counts = parseModelExtractions(value.modelExtractions);
+    if (!counts) invalidDiscoveryQueryReceiptIdentity();
+    completion.modelExtractions = counts;
+  }
+  return completion;
 }
 
 type ProviderExecution = {
@@ -402,10 +410,7 @@ async function lockDiscoveryRunReceiptState(
   return row;
 }
 
-function executionResult(
-  receipt: DiscoveryQueryReceipt,
-  budgetTruncated: boolean,
-): DiscoveryQueryExecutionResult {
+function executionResult(receipt: DiscoveryQueryReceipt): DiscoveryQueryExecutionResult {
   return {
     rawCount: receipt.accepted,
     quarantinedCount: receipt.quarantined,
@@ -413,7 +418,7 @@ function executionResult(
     duplicateCount: receipt.duplicate,
     costCents: receipt.costCents,
     provider: receipt.providers.join('+') || null,
-    budgetTruncated,
+    ...encodeDiscoveryStageStop(),
     queryReceipt: receipt,
   };
 }
@@ -794,7 +799,6 @@ export function createDiscoveryActivities(deps: {
   /** IntentProjectionService 的 sitemap 探测出网经此闸门（收口②）。 */
   broker?: ExecutionBroker;
   runtimeTelemetry?: RuntimeTelemetry;
-  budgetStore?: BudgetStore;
   platformWriter?: PrismaClient;
   rawIngestLimits?: RawSourceIngestLimits;
   /** G3 5.4b website profile; defaults to the provider over `gateway` + `broker`. */
@@ -810,12 +814,10 @@ export function createDiscoveryActivities(deps: {
 }) {
   const clock = deps.now ?? Date.now;
   /** Read once per activity, after its attest: the lease never changes once admitted. */
-  const readRunLease = async (binding: ExecutionBudgetBinding): Promise<DiscoveryRunLease> =>
-    deps.runLease ? startDiscoveryRunLease(await deps.runLease(binding), clock) : UNBOUNDED_DISCOVERY_RUN_LEASE;
-  const budgets =
-    deps.budgetStore ?? new UnavailableBudgetStore('discovery activities require an authoritative BudgetStore');
+  const readRunLease = async (context: DiscoveryExecutionContext): Promise<DiscoveryRunLease> =>
+    deps.runLease ? startDiscoveryRunLease(await deps.runLease(context), clock) : UNBOUNDED_DISCOVERY_RUN_LEASE;
   const requireRun = async (input: DiscoveryActivityInput) =>
-    (await loadDiscoveryOperationContext(deps.prisma, input)).binding;
+    (await loadDiscoveryOperationContext(deps.prisma, input)).context;
   const authorizeCompanyExternalAction =
     (workspaceId: string, companyId: string): (() => Promise<boolean>) =>
     () =>
@@ -854,7 +856,7 @@ export function createDiscoveryActivities(deps: {
       if (deps.agentRuntime) {
         await resolveAgentRound(deps.agentRuntime.agents, AGENT_KEYS.sourceScout, args.workspaceId);
       }
-      const { binding, queries } = await loadDiscoveryOperationContext(deps.prisma, args);
+      const { context, queries } = await loadDiscoveryOperationContext(deps.prisma, args);
       const receiptIdentity = parseDiscoveryQueryReceiptIdentity(args);
       if (!receiptIdentity) invalidDiscoveryQueryReceiptIdentity();
       const frozen = (queries as unknown as PlanQuery[]).sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99));
@@ -888,10 +890,10 @@ export function createDiscoveryActivities(deps: {
         const existing = await tx.executionOperation.findFirst({ where: operation });
         if (existing?.state === 'SUCCEEDED') {
           const receipt = readDiscoveryQueryReceipt(run.stats, queryKey);
-          if (!receipt || existing.resultDigest !== canonicalDigest(receipt)) {
+          if (!receipt || existing.requestSha256 !== queryKey || existing.resultDigest !== canonicalDigest(receipt)) {
             throw new ExecutionControlError('DISCOVERY_QUERY_RECEIPT_INTEGRITY_HOLD');
           }
-          return { receipt };
+          return { receipt, completion: readQueryCompletion(existing.resultJson) };
         }
         if (existing) {
           throw ApplicationFailure.nonRetryable('DISCOVERY_QUERY_OPERATION_UNRESOLVED', 'DISCOVERY_QUERY_OPERATION_UNRESOLVED');
@@ -903,7 +905,9 @@ export function createDiscoveryActivities(deps: {
         return { claimId: claim.id };
       });
       if (admission.receipt) {
-        return replayedQueryResult(executionResult(admission.receipt, false), skipReason, () => readRunLease(binding));
+        const result = executionResult(admission.receipt);
+        if (admission.completion) return { ...result, ...admission.completion };
+        return replayedQueryResult(result, skipReason, () => readRunLease(context));
       }
       // 多源 fan-out：该 source_class 下**全部 ENABLED 且声明了受治理公司血缘的适配器**并行召回（蓝图集成点 1；
       // 血缘闸门：没有血缘的源即使 ENABLED 也不路由，否则 run 会卡在物化）。
@@ -912,7 +916,7 @@ export function createDiscoveryActivities(deps: {
       // 里没有 provider 的 source_class）就此跳过：不调词表归一模型、不调 provider，照常落一条零回执
       // （物化准入要求每条计划查询都有回执），并把跳过原因交给工作流按原因计数，run 不因此失败。
       // A query the run's admission lease has no room for ends the same way, counted as a lease stop.
-      const lease = await readRunLease(binding);
+      const lease = await readRunLease(context);
       const leaseStop = !lease.allows(DISCOVERY_LEASE_UNIT_MS.query);
       const sourceClass = args.query.source_class as SourceClass;
       const classAdapters = leaseStop
@@ -923,8 +927,8 @@ export function createDiscoveryActivities(deps: {
       const adapters = narrowBySourceHints(args.query.filters, classAdapters, (adapter) => adapter.key);
       if (adapters.length > MAX_DISCOVERY_PROVIDER_ADAPTERS) {
         throw ApplicationFailure.nonRetryable(
-          'EXECUTION_BUDGET_ENVELOPE_EXCEEDED',
-          'EXECUTION_BUDGET_ENVELOPE_EXCEEDED',
+          'DISCOVERY_PROVIDER_COUNT_LIMIT',
+          'DISCOVERY_PROVIDER_COUNT_LIMIT',
         );
       }
       for (const adapter of adapters) {
@@ -1008,7 +1012,7 @@ export function createDiscoveryActivities(deps: {
       if (taxonomy) {
         const resolveOptions: TaxonomyResolveOptions = {
           workspaceId: args.workspaceId,
-          runId: binding.accountKey,
+          runId: context.runId,
           ...(receiptIdentity && queryKey
             ? { correlationId: `${queryKey}:${receiptIdentity.queryOrdinal}` }
             : {}),
@@ -1081,8 +1085,8 @@ export function createDiscoveryActivities(deps: {
       });
       const ctx: ExecutionContext = {
         workspaceId: args.workspaceId,
-        runId: binding.accountKey,
-        correlationId: binding.accountKey,
+        runId: context.runId,
+        correlationId: context.runId,
         discoveryExecutionVersion: CUSTOMER_COMMAND_VERSION,
         ...(runIcp?.companyId
           ? {
@@ -1172,7 +1176,7 @@ export function createDiscoveryActivities(deps: {
           item.status === 'fulfilled' ? item.value.r.modelExtractions : undefined,
         ),
       );
-      const persisted = await deps.prisma.withWorkspace(args.workspaceId, async (transaction) => {
+      return deps.prisma.withWorkspace(args.workspaceId, async (transaction) => {
         const lockedRun = await lockDiscoveryRunReceiptState(transaction, {
           runId: args.runId,
           planId: receiptIdentity.planId,
@@ -1288,6 +1292,13 @@ export function createDiscoveryActivities(deps: {
             },
           });
         }
+        const completion: QueryCompletion = {
+          ...(leaseStop ? { skippedForLease: true } : receipt.providers.length === 0 ? { skipReason: skipReason() } : {}),
+          ...(unreplayable ? { unreplayable: true } : {}),
+          ...(taxonomyOutcome.fallback ? { taxonomyFallback: true } : {}),
+          ...(taxonomyOutcome.modelSkipped ? { taxonomyModelSkipped: true } : {}),
+          ...(modelExtractions ? { modelExtractions } : {}),
+        };
         const digest = canonicalDigest(receipt);
         const confirmed = await transaction.executionOperation.updateMany({
           where: { ...operation, id: admission.claimId, state: 'IN_FLIGHT' },
@@ -1295,23 +1306,15 @@ export function createDiscoveryActivities(deps: {
             state: 'SUCCEEDED',
             resultSchema: receipt.schemaVersion,
             resultDigest: digest,
-            resultJson: { schema: receipt.schemaVersion, digest, receipt: { ...receipt, providers: [...receipt.providers] } },
+            resultJson: { schema: receipt.schemaVersion, digest, completion: { ...completion }, receipt: { ...receipt, providers: [...receipt.providers] } },
           },
         });
         if (confirmed.count !== 1) throw new ExecutionControlError('DISCOVERY_QUERY_RECEIPT_INTEGRITY_HOLD');
         await transaction.$queryRaw`
           SELECT public.record_discovery_query_operation_ack_v2(${admission.claimId}::uuid)
         `;
-        return executionResult(receipt, false);
+        return { ...executionResult(receipt), ...completion };
       }, DISCOVERY_RAW_INGEST_TX_OPTIONS);
-      if (leaseStop) return { ...persisted, skippedForLease: true };
-      return withTaxonomyOutcome(
-        withUnreplayable(
-          withModelExtractions(withReceiptSkip(persisted, skipReason), modelExtractions),
-          unreplayable,
-        ),
-        taxonomyOutcome,
-      );
     },
 
     /**
@@ -1348,6 +1351,7 @@ export function createDiscoveryActivities(deps: {
       judged: number;
       verdicts: Record<string, number>;
       skippedForBudget: number;
+      skippedForCountLimit: number;
       /** Companies whose judgment failed (an absorbed model failure); they lower the run status. */
       unjudged: number;
       /** The last company this activity reached once its time box ran out; null when none is left. */
@@ -1366,7 +1370,7 @@ export function createDiscoveryActivities(deps: {
       ) {
         invalidContinuation();
       }
-      const binding = await requireRun(args);
+      const context = await requireRun(args);
       // ICP 摘要 + 本 run 待判公司（事务内只读，快）
       const { icpBrief, companies } = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const icpBrief = await loadIcpBrief(tx, args.icpId, args.runId);
@@ -1421,8 +1425,8 @@ export function createDiscoveryActivities(deps: {
       });
       if (companies.length > MAX_DISCOVERY_FIT_COMPANIES) {
         throw ApplicationFailure.nonRetryable(
-          'EXECUTION_BUDGET_ENVELOPE_EXCEEDED',
-          'EXECUTION_BUDGET_ENVELOPE_EXCEEDED',
+          'DISCOVERY_FIT_COMPANY_LIMIT',
+          'DISCOVERY_FIT_COMPANY_LIMIT',
         );
       }
 
@@ -1434,14 +1438,14 @@ export function createDiscoveryActivities(deps: {
       let judged = 0;
       let unjudged = 0;
 
-      let skippedForBudget = 0;
+      let skippedForCountLimit = 0;
       let unreplayable = 0;
       // The company before lost its fit call to a stream the gateway settled as cut short. A second
       // such company in a row (in id order) looks like an outage and stops the activity.
       let previousCallCut = args.previousCallCut ?? false;
       let nextCompanyId: string | null = null;
       let skippedForLease = 0;
-      const lease = await readRunLease(binding);
+      const lease = await readRunLease(context);
 
       // Up to FIT_CONCURRENCY judgments run at once. Each company's verdict is stored as soon as it
       // arrives, so a sibling's failure cannot lose it, and a retry, which lists only unjudged
@@ -1462,7 +1466,7 @@ export function createDiscoveryActivities(deps: {
           }
           const authorizeExternalAction = authorizeCompanyExternalAction(args.workspaceId, c.id);
           const judgment = await judgeFitCompany(deps.gateway, args.workspaceId, icpBrief, c, {
-            runId: binding.accountKey,
+            runId: context.runId,
             runtimeTelemetry: deps.runtimeTelemetry,
             authorizeExternalAction,
             skills: deps.skills,
@@ -1486,7 +1490,7 @@ export function createDiscoveryActivities(deps: {
       // that settled behind a company still in flight may turn out to be that stop, so nothing new
       // starts while one waits to be folded: a fast-failing upstream cannot fill the pool again and
       // again while a slow judgment runs.
-      let stop: { reason: 'failure'; error: unknown } | { reason: 'budget' | 'lease' } | undefined;
+      let stop: { reason: 'failure'; error: unknown } | { reason: 'count_limit' | 'lease' } | undefined;
       let accounted = 0;
       // Failures folded after the stop: one company after another would never have called them.
       const leftOut: string[] = [];
@@ -1527,9 +1531,9 @@ export function createDiscoveryActivities(deps: {
           leftOut.push(err instanceof Error ? err.name : typeof err);
           return;
         }
-        if (err instanceof BudgetExceededError) {
-          // 预算耗尽=余下全部会失败 → 不再开始新的公司，显性计数（复审 HIGH：绝不静默漏判假 DONE）
-          stop = { reason: 'budget' };
+        if (err instanceof TechnicalTaskLimitExceededError) {
+          // Stop scheduling companies when the task's technical limit is reached.
+          stop = { reason: 'count_limit' };
           return;
         }
         // A transport failure usually hits every company, so it stops the activity. A single cut
@@ -1610,10 +1614,10 @@ export function createDiscoveryActivities(deps: {
       const left = companies.length - accounted;
       const stopped = stop as typeof stop;
       if (stopped?.reason === 'failure') throw withUpstreamUnavailableRetryDelay(stopped.error);
-      if (stopped?.reason === 'budget') {
-        skippedForBudget = left;
+      if (stopped?.reason === 'count_limit') {
+        skippedForCountLimit = left;
         console.warn(
-          `[discovery] run ${args.runId} fit 预算耗尽：跳过余下 ${skippedForBudget} 家（进 stats，不会自动补判）`,
+          `[discovery] run ${args.runId} fit 达到技术上限，跳过余下 ${skippedForCountLimit} 家（进 stats，不会自动补判）`,
         );
       } else if (stopped?.reason === 'lease') {
         skippedForLease = left;
@@ -1623,7 +1627,7 @@ export function createDiscoveryActivities(deps: {
       return {
         judged,
         verdicts,
-        skippedForBudget,
+        ...encodeDiscoveryFitLimit(skippedForCountLimit),
         unjudged,
         nextCompanyId,
         previousCallCut,
@@ -1652,6 +1656,7 @@ export function createDiscoveryActivities(deps: {
       matched: number;
       provider: string | null;
       budgetTruncated: boolean;
+      stopReason?: DiscoveryStageStop;
       /** Where the next enrich activity continues once this one's time box ran out; null when none is left. */
       nextIndex: number | null;
       /** Companies left unenriched because the run's admission lease had no room for them; present only then. */
@@ -1660,7 +1665,7 @@ export function createDiscoveryActivities(deps: {
       if (args.startIndex !== undefined && !isContinuationIndex(args.startIndex, ENRICH_LIMIT)) {
         invalidContinuation();
       }
-      const binding = await requireRun(args);
+      const context = await requireRun(args);
       const enrichers = await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
         deps.providers.routeEnrichment(tx as never),
       );
@@ -1669,7 +1674,7 @@ export function createDiscoveryActivities(deps: {
           enriched: 0,
           matched: 0,
           provider: null,
-          budgetTruncated: false,
+          ...encodeDiscoveryStageStop(),
           nextIndex: null,
         };
 
@@ -1725,7 +1730,7 @@ export function createDiscoveryActivities(deps: {
           const existing = ((company.attributes as Record<string, unknown> | null) ?? {}) as Record<string, unknown>;
           return enrichers.some((enricher) => !existing[enricher.key]);
         }).length;
-      const lease = await readRunLease(binding);
+      const lease = await readRunLease(context);
       const startedAt = clock();
       for (let i = startIndex; i < companies.length; i++) {
         // A company the lease has no room for ends the stage (see qualifyFitForRun).
@@ -1751,8 +1756,8 @@ export function createDiscoveryActivities(deps: {
         };
         const ctx: ExecutionContext = {
           workspaceId: args.workspaceId,
-          runId: binding.accountKey,
-          correlationId: binding.accountKey,
+          runId: context.runId,
+          correlationId: context.runId,
           authorizeExternalAction: authorizeCompanyExternalAction(args.workspaceId, c.id),
           onDurableReceipt: captureEnrichmentReceipt,
         };
@@ -1817,13 +1822,11 @@ export function createDiscoveryActivities(deps: {
         matched += 1;
         hits.forEach((h) => providersHit.add(h.key));
       }
-      // 富集阶段与发现共享 run 预算账户：某源在富集中打穿 → wasExhausted 检出，让 run 判 PARTIAL 而非假 DONE
-      // （provider fail-safe 吞了 BudgetExceededError，仍靠 ledger 唯一真相点判——与 executeQuery 一致）。
       return {
         enriched,
         matched,
         provider: providersHit.size ? [...providersHit].join('+') : null,
-        budgetTruncated: (await budgets.status({ workspaceId: binding.scopeKey, accountKey: binding.accountKey })).exhausted,
+        ...encodeDiscoveryStageStop(),
         nextIndex,
         ...(skippedForLease > 0 ? { skippedForLease } : {}),
       };
@@ -1861,6 +1864,7 @@ export function createDiscoveryActivities(deps: {
       matched: number;
       skippedSubjects: number;
       budgetTruncated: boolean;
+      stopReason?: DiscoveryStageStop;
       /** Profiles without a trade role: rules were not decisive and the model gave no verdict. */
       unclassified: number;
       /** Where the next profile activity continues once this one's time box ran out; null when none is left. */
@@ -1886,12 +1890,12 @@ export function createDiscoveryActivities(deps: {
       ) {
         invalidContinuation();
       }
-      const binding = await requireRun(args);
+      const context = await requireRun(args);
       const idle = {
         profiled: 0,
         matched: 0,
         skippedSubjects: 0,
-        budgetTruncated: false,
+        ...encodeDiscoveryStageStop(),
         unclassified: 0,
         nextIndex: null,
         unreplayable: 0,
@@ -1991,7 +1995,7 @@ export function createDiscoveryActivities(deps: {
           .slice(from, setup.runCount)
           .filter((company) => company.domain && !websiteProfileFreshAndCurrent(company.attributes, setup.contactPaths, nowMs))
           .length;
-      const lease = await readRunLease(binding);
+      const lease = await readRunLease(context);
       const startedAt = clock();
       // Two profiles at once: each is two page fetches, a render and one model call, so a batch
       // halves the stage's wall clock. Everything before the fetch (lease, time box, freshness,
@@ -2057,8 +2061,8 @@ export function createDiscoveryActivities(deps: {
                 { domain: entry.company.domain!, homeCountry, icpContext, contactPaths: setup.contactPaths },
                 {
                   workspaceId: args.workspaceId,
-                  runId: binding.accountKey,
-                  correlationId: binding.accountKey,
+                  runId: context.runId,
+                  correlationId: context.runId,
                   authorizeExternalAction: authorizeCompanyExternalAction(args.workspaceId, entry.company.id),
                   onDurableReceipt: (producerId, receipt) => {
                     entry.durableReceipts.push({ producerId, receipt });
@@ -2203,7 +2207,7 @@ export function createDiscoveryActivities(deps: {
         profiled,
         matched,
         skippedSubjects,
-        budgetTruncated: (await budgets.status({ workspaceId: binding.scopeKey, accountKey: binding.accountKey })).exhausted,
+        ...encodeDiscoveryStageStop(),
         unclassified,
         nextIndex,
         unreplayable,
@@ -2229,6 +2233,7 @@ export function createDiscoveryActivities(deps: {
       matched: number;
       provider: string | null;
       budgetTruncated: boolean;
+      stopReason?: DiscoveryStageStop;
       skippedSubjects: number;
       /** Companies skipped because an operation could not be replayed. */
       unreplayable: number;
@@ -2237,7 +2242,7 @@ export function createDiscoveryActivities(deps: {
       /** Companies left unenriched because the run's admission lease had no room for them; present only then. */
       skippedForLease?: number;
     }> {
-      const binding = await requireRun(args);
+      const context = await requireRun(args);
       const enrichers = await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
         deps.providers.routeSignalEnrichment(tx as never),
       );
@@ -2246,7 +2251,7 @@ export function createDiscoveryActivities(deps: {
           enriched: 0,
           matched: 0,
           provider: null,
-          budgetTruncated: false,
+          ...encodeDiscoveryStageStop(),
           skippedSubjects: 0,
           unreplayable: 0,
         };
@@ -2311,7 +2316,7 @@ export function createDiscoveryActivities(deps: {
       // two-in-a-row stop; a remnant is counted like any other skip.
       let previousUnreplayable = false;
       const nowMs = Date.now();
-      const lease = await readRunLease(binding);
+      const lease = await readRunLease(context);
       const signalCompanies = companies.slice(0, SIGNAL_ENRICH_LIMIT);
       // The companies from `from` on that still have a signal source to read (the loop's own TTL
       // and SUSPENDED checks decide each company the same way).
@@ -2344,8 +2349,8 @@ export function createDiscoveryActivities(deps: {
         };
         const ctx: ExecutionContext = {
           workspaceId: args.workspaceId,
-          runId: binding.accountKey,
-          correlationId: binding.accountKey,
+          runId: context.runId,
+          correlationId: context.runId,
           authorizeExternalAction: authorizeCompanyExternalAction(args.workspaceId, c.id),
           // G3 5.5：官网抓取（crawl4ai.render / http.get）的产物挂在这家已建档公司名下。
           artifactSubject: { subjectType: 'company', subjectId: c.id },
@@ -2440,7 +2445,7 @@ export function createDiscoveryActivities(deps: {
         enriched,
         matched,
         provider: providersHit.size ? [...providersHit].join('+') : null,
-        budgetTruncated: (await budgets.status({ workspaceId: binding.scopeKey, accountKey: binding.accountKey })).exhausted,
+        ...encodeDiscoveryStageStop(),
         skippedSubjects,
         unreplayable,
         ...(transportFailed ? { transportFailed } : {}),
@@ -2472,6 +2477,7 @@ export function createDiscoveryActivities(deps: {
       reason?: string;
       failed?: number;
       budgetTruncated: boolean;
+      stopReason?: DiscoveryStageStop;
       /** Companies left because the run's admission lease had no room for them (PARTIAL, not FAILED). */
       skippedForLease?: number;
       /** Adapter diagnostics summed over companies (e.g. social fetch/blocked counters). */
@@ -2489,7 +2495,7 @@ export function createDiscoveryActivities(deps: {
         failed: number;
       };
     }> {
-      const binding = await requireRun(args);
+      const context = await requireRun(args);
       // D5（2026-11-02 重校）：默认覆盖全部 fit=match 公司；25 家只是安全上限，
       // 30 分钟活动窗口由下面的软时限保护。
       const limit = Math.min(
@@ -2509,7 +2515,7 @@ export function createDiscoveryActivities(deps: {
           phones: 0,
           skipped: true,
           reason: 'no_lawful_basis_configured',
-          budgetTruncated: false,
+          ...encodeDiscoveryStageStop(),
         };
       }
       const lawfulBasis = stampLawfulBasis(
@@ -2570,7 +2576,7 @@ export function createDiscoveryActivities(deps: {
       let emails = 0;
       let phones = 0;
       let failed = 0;
-      let budgetTruncated = false;
+      let skippedForDeadline = 0;
       const diagnostics: Record<string, number> = {};
       const emailGuess = {
         emaillessContacts: 0,
@@ -2587,18 +2593,15 @@ export function createDiscoveryActivities(deps: {
       // 30 分钟 startToClose 超时会被判为 control stop
       // 并让整个 run FAILED（fail-closed，discovery.run-failure.ts），所以宁可提前截断（PARTIAL）。
       // 截断语义不变：只停新公司，在飞公司完成收尾，绝不半途丢结果。
-      const stageStartedAt = Date.now();
-      const lease = await readRunLease(binding);
+      const stageStartedAt = clock();
+      const lease = await readRunLease(context);
       let skippedForLease = 0;
       let stop = false;
-      const truncate = (): void => {
-        budgetTruncated = true;
-        stop = true;
-      };
       let nextIndex = 0;
       const processCompany = async (index: number, target: (typeof targets)[number]): Promise<void> => {
-        if (Date.now() - stageStartedAt >= CONTACT_DISCOVERY_SOFT_DEADLINE_MS) {
-          truncate();
+        if (clock() - stageStartedAt >= CONTACT_DISCOVERY_SOFT_DEADLINE_MS) {
+          skippedForDeadline = targets.length - index;
+          stop = true;
           return;
         }
         if (!lease.allows(DISCOVERY_LEASE_UNIT_MS.contact)) {
@@ -2608,19 +2611,15 @@ export function createDiscoveryActivities(deps: {
           stop = true;
           return;
         }
-        let result: Awaited<ReturnType<typeof discoverContactsCore>> | undefined;
+        let result: Awaited<ReturnType<typeof discoverRunContactsCore>> | undefined;
         try {
-          result = await discoverContactsCore(
-            { prisma: deps.prisma, providers: deps.providers, budgetStore: budgets },
+          result = await discoverRunContactsCore(
+            { prisma: deps.prisma, providers: deps.providers },
             {
               workspaceId: args.workspaceId,
               companyId: target.canonicalCompanyId,
               lawfulBasis,
-              binding: {
-                authorityId: binding.authorityId,
-                scopeKey: binding.scopeKey,
-                accountKey: binding.accountKey,
-              },
+              context,
               // Q25：run 内物化个人数据的审计归因（系统主体 + runId）。
               audit: {
                 actorId: `discovery-run:${args.runId}`,
@@ -2657,7 +2656,6 @@ export function createDiscoveryActivities(deps: {
             {
               workspaceId: args.workspaceId,
               runId: args.runId,
-              accountKey: binding.accountKey,
               companyId: target.canonicalCompanyId,
               domain: target.domain,
               contacts: result.contacts.map((contact) => ({
@@ -2726,7 +2724,8 @@ export function createDiscoveryActivities(deps: {
         phones,
         skipped: false,
         failed: failed || undefined,
-        budgetTruncated,
+        ...encodeDiscoveryStageStop(skippedForDeadline ? 'deadline' : undefined),
+        ...(skippedForDeadline ? { skippedForDeadline } : {}),
         skippedForLease: skippedForLease || undefined,
         ...(Object.keys(diagnostics).length ? { diagnostics } : {}),
         ...(emailVerifier ? { emailGuess: { enabled: true as const, ...emailGuess } } : {}),
@@ -2746,7 +2745,7 @@ export function createDiscoveryActivities(deps: {
       /** Companies left unwatched because the run's admission lease had no room for them; present only then. */
       skippedForLease?: number;
     }> {
-      const binding = await requireRun(args);
+      const context = await requireRun(args);
       const companies = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const rawIds = (
           await tx.rawSourceRecord.findMany({
@@ -2805,7 +2804,6 @@ export function createDiscoveryActivities(deps: {
       const intentSvc = new IntentProjectionService({
         prisma: deps.prisma,
         broker: deps.broker,
-        budgetStore: budgets,
         platformWriter: deps.platformWriter,
       });
       let registered = 0;
@@ -2814,7 +2812,7 @@ export function createDiscoveryActivities(deps: {
       // Only a live fault carries the two-in-a-row stop; a remnant is counted like any other skip.
       let previousUnreplayable = false;
       let skippedForLease = 0;
-      const lease = await readRunLease(binding);
+      const lease = await readRunLease(context);
       const watchCompanies = companies.slice(0, WATCH_REGISTER_LIMIT);
       for (const [index, c] of watchCompanies.entries()) {
         // A company the lease has no room for ends the stage (see qualifyFitForRun).
@@ -2831,9 +2829,7 @@ export function createDiscoveryActivities(deps: {
             continue;
           await intentSvc.registerWatch(args.workspaceId, c.id, {
             authorizeExternalAction: authorizeCompanyExternalAction(args.workspaceId, c.id),
-            budgetKey: binding.accountKey,
-            budgetWorkspaceId: binding.scopeKey,
-            executionBudget: binding,
+            context,
           });
           registered += 1;
           previousUnreplayable = false;
@@ -2941,7 +2937,7 @@ export function createDiscoveryActivities(deps: {
       status: 'DONE' | 'PARTIAL' | 'FAILED' | 'CANCELLED';
       stats: Record<string, unknown>;
     }): Promise<void> {
-      await loadDiscoveryOperationContext(deps.prisma, input, true);
+      await loadDiscoveryOperationContext(deps.prisma, input, { allowExpired: true });
       const args = input;
       await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const lockedRun = await lockDiscoveryRunReceiptState(tx, args);

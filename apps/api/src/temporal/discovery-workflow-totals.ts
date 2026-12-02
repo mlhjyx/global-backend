@@ -2,6 +2,7 @@ export interface FitTotals {
   judged?: number;
   verdicts: Record<string, number>;
   skippedForBudget?: number;
+  skippedForCountLimit?: number;
   unjudged?: number;
   unreplayable?: number;
 }
@@ -33,6 +34,7 @@ export function addFitPass(total: FitTotals, pass: FitTotals): FitTotals {
   return {
     judged: (total.judged ?? 0) + (pass.judged ?? 0),
     verdicts,
+    skippedForCountLimit: (total.skippedForCountLimit ?? 0) + (pass.skippedForCountLimit ?? 0),
     skippedForBudget: (total.skippedForBudget ?? 0) + (pass.skippedForBudget ?? 0),
     unjudged: (total.unjudged ?? 0) + (pass.unjudged ?? 0),
     unreplayable: (total.unreplayable ?? 0) + (pass.unreplayable ?? 0),

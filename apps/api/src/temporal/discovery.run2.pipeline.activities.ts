@@ -18,8 +18,6 @@ import type { DiscoveryProviderRegistry } from '../discovery/provider.registry';
 import {
   BudgetExceededError,
   BudgetOperationReplayError,
-  UnavailableBudgetStore,
-  type BudgetStore,
 } from '../tools/budget-store';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
@@ -63,7 +61,7 @@ import {
   evaluateL0Gates,
 } from '../discovery/judgment/gate-chain';
 import type { SkillResolver } from '../skills/skill-runtime';
-import { discoverContactsCore } from '../discovery/contact-discovery-core';
+import { discoverRunContactsCore } from '../discovery/contact-discovery-core';
 import { guessEmailsForRunCompany } from '../discovery/contact-stage-email-guess';
 import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
 import { parseConfiguredLawfulBasis } from './backlog.activities';
@@ -155,18 +153,15 @@ export function createRun2PipelineActivities(deps: {
   gateway: ModelGateway;
   broker?: ExecutionBroker;
   runtimeTelemetry?: RuntimeTelemetry;
-  budgetStore?: BudgetStore;
   websiteProfile?: Pick<WebsiteProfileProvider, 'profile'>;
   /** S0 技能运行时：生产由 worker 注入 DB resolver；缺省为内置目录直通。 */
   skills?: SkillResolver;
   /** Frozen safety lane for contact enrichment; absence keeps the original waterfall lane. */
   contactEnrichmentSafety?: Pick<SafetyResultsPort, 'executeRun'>;
 }) {
-  const budgets =
-    deps.budgetStore ?? new UnavailableBudgetStore('run2 pipeline activities require an authoritative BudgetStore');
 
   const requireRun = async (args: CompanyPipelineActivityInput) =>
-    (await loadDiscoveryOperationContext(deps.prisma, args)).binding;
+    (await loadDiscoveryOperationContext(deps.prisma, args, { requireSnapshotMatch: true })).context;
 
   const mayUse = (workspaceId: string, companyId: string): Promise<boolean> =>
     deps.prisma.withWorkspace(workspaceId, (tx) =>
@@ -311,10 +306,10 @@ export function createRun2PipelineActivities(deps: {
       return withActivityHeartbeat(
         { stage: 'profiling', runId: args.runId, companyId: args.companyId },
         async (_activityCtx, checkpoint) => {
-      const binding = await requireRun(args);
+      const context = await requireRun(args);
       const runCorroboration = async (): Promise<void> => {
         checkpoint('corroborate');
-        await corroborateCompanyBeforeFit(deps, args, binding);
+        await corroborateCompanyBeforeFit(deps, args, context);
       };
       checkpoint('setup');
       const setup = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
@@ -386,8 +381,8 @@ export function createRun2PipelineActivities(deps: {
           },
           {
             workspaceId: args.workspaceId,
-            runId: binding.accountKey,
-            correlationId: binding.accountKey,
+            runId: context.runId,
+            correlationId: context.runId,
             authorizeExternalAction: authorizeCompany(args.workspaceId, args.companyId),
             onDurableReceipt: (producerId, receipt) => durableReceipts.push({ producerId, receipt }),
             artifactSubject: { subjectType: 'company', subjectId: args.companyId },
@@ -512,7 +507,7 @@ export function createRun2PipelineActivities(deps: {
       return withActivityHeartbeat(
         { stage: 'fitting', runId: args.runId, companyId: args.companyId },
         async (_activityCtx, checkpoint) => {
-      const binding = await requireRun(args);
+      const context = await requireRun(args);
       checkpoint('load');
       // P3 J07（W8）：L0 门链与 J03b 的契约模式协同——off 保持旧行为（不评估 L0）；
       // shadow 评估但只记录（v1 产出照旧）；enforce 下 FAIL 在模型调用前拦截（NOT_FIT）。
@@ -585,7 +580,7 @@ export function createRun2PipelineActivities(deps: {
         loaded.icpBrief,
         loaded.company as FitJudgeCompany,
         {
-          runId: binding.accountKey,
+          runId: context.runId,
           runtimeTelemetry: deps.runtimeTelemetry,
           authorizeExternalAction: authorizeCompany(args.workspaceId, args.companyId),
           skills: deps.skills,
@@ -616,7 +611,7 @@ export function createRun2PipelineActivities(deps: {
     }> {
       const hb = startActivityHeartbeat({ stage: 'signals', runId: args.runId, companyId: args.companyId });
       try {
-      const binding = await requireRun(args);
+      const context = await requireRun(args);
       const enrichers = await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
         deps.providers.routeSignalEnrichment(tx as never),
       );
@@ -653,8 +648,8 @@ export function createRun2PipelineActivities(deps: {
       };
       const ctx: ExecutionContext = {
         workspaceId: args.workspaceId,
-        runId: binding.accountKey,
-        correlationId: binding.accountKey,
+        runId: context.runId,
+        correlationId: context.runId,
         authorizeExternalAction: authorizeCompany(args.workspaceId, args.companyId),
         artifactSubject: { subjectType: 'company', subjectId: args.companyId },
       };
@@ -733,7 +728,7 @@ export function createRun2PipelineActivities(deps: {
       return withActivityHeartbeat(
         { stage: 'contacts', runId: args.runId, companyId: args.companyId },
         async (_activityCtx, checkpoint) => {
-      const binding = await requireRun(args);
+      const context = await requireRun(args);
       checkpoint('discover_contacts');
       const providerRow = await deps.prisma.dataProvider.findUnique({
         where: { key: 'decision_maker' },
@@ -748,17 +743,13 @@ export function createRun2PipelineActivities(deps: {
         `discovery-run:${args.runId}`,
         new Date().toISOString(),
       );
-      const result = await discoverContactsCore(
-        { prisma: deps.prisma, providers: deps.providers, budgetStore: budgets },
+      const result = await discoverRunContactsCore(
+        { prisma: deps.prisma, providers: deps.providers },
         {
           workspaceId: args.workspaceId,
           companyId: args.companyId,
           lawfulBasis,
-          binding: {
-            authorityId: binding.authorityId,
-            scopeKey: binding.scopeKey,
-            accountKey: binding.accountKey,
-          },
+          context,
           audit: {
             actorId: `discovery-run:${args.runId}`,
             actorKind: 'system',
@@ -796,7 +787,6 @@ export function createRun2PipelineActivities(deps: {
             {
               workspaceId: args.workspaceId,
               runId: args.runId,
-              accountKey: binding.accountKey,
               companyId: args.companyId,
               domain: company.domain,
               contacts: result.contacts.map((contact) => ({

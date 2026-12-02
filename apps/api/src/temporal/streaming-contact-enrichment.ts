@@ -25,7 +25,7 @@ export function resolveStreamingContactDiscoveryLawfulBasis(
   return parseConfiguredLawfulBasis(nested) ?? parseConfiguredLawfulBasis({ lawfulBasis: nested });
 }
 
-export { withStreamingL2CompanyScope as runWithStreamingL2BypassBudgetScope };
+export { withStreamingL2CompanyScope };
 
 export async function enrichMatchedStreamingCompany(
   deps: {

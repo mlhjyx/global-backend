@@ -1,8 +1,21 @@
 import { isDeepStrictEqual } from 'node:util';
 import { ApplicationFailure } from '@temporalio/activity';
 import type { PrismaService } from '../prisma/prisma.service';
-import type { ExecutionBudgetBinding } from '../execution-budget/execution-budget-binding';
+import type { DiscoveryExecutionContext } from '../execution-limits/discovery-execution-context';
+import { readManufacturerNetworkExecutionSnapshot } from '../discovery/manufacturer-network-execution';
 import { CUSTOMER_COMMAND_VERSION, isCustomerCommand, type CustomerCommand } from './customer-command';
+
+// Only objects created after a successful tenant readback may authorize downstream I/O.
+const admittedDiscoveryContexts = new WeakSet<DiscoveryExecutionContext>();
+
+export function assertActiveDiscoveryContext(context: DiscoveryExecutionContext | undefined, workspaceId: string): asserts context is DiscoveryExecutionContext {
+  if (!context || !admittedDiscoveryContexts.has(context) || context.workspaceId !== workspaceId) {
+    throw ApplicationFailure.nonRetryable('DISCOVERY_EXECUTION_CONTEXT_INVALID', 'DISCOVERY_EXECUTION_CONTEXT_INVALID');
+  }
+  if (context.expiresAtMs <= Date.now()) {
+    throw ApplicationFailure.nonRetryable('DISCOVERY_RUN_LEASE_EXPIRED', 'DISCOVERY_RUN_LEASE_EXPIRED');
+  }
+}
 
 type CommandType = 'DiscoveryRunRequested' | 'CompanyProfileCreated' | 'LeadRejudgeRequested';
 
@@ -21,7 +34,12 @@ function invalid(): never {
   throw ApplicationFailure.nonRetryable('CUSTOMER_COMMAND_BINDING_INVALID', 'CUSTOMER_COMMAND_BINDING_INVALID');
 }
 
-export async function readCustomerCommand(prisma: PrismaService, input: CommandInput, eventType: CommandType) {
+export async function readCustomerCommand(
+  prisma: PrismaService,
+  input: CommandInput,
+  eventType: CommandType,
+  requireSnapshotMatch = false,
+) {
   const workspaceId = input.workspaceId;
   if (!workspaceId || !isCustomerCommand(input)) return invalid();
 
@@ -34,19 +52,34 @@ export async function readCustomerCommand(prisma: PrismaService, input: CommandI
         event.schemaVersion !== CUSTOMER_COMMAND_VERSION || event.payload === null ||
         typeof event.payload !== 'object' || Array.isArray(event.payload)) return invalid();
 
-    if (eventType === 'DiscoveryRunRequested' && input.manufacturerNetworkExecution !== undefined &&
+    if (eventType === 'DiscoveryRunRequested' && (requireSnapshotMatch || input.manufacturerNetworkExecution !== undefined) &&
         !isDeepStrictEqual(input.manufacturerNetworkExecution, event.payload.manufacturerNetworkExecution)) return invalid();
 
     if (eventType === 'DiscoveryRunRequested') {
       const run = await tx.discoveryRun.findFirst({
         where: { id: event.aggregateId, workspaceId, executionContractVersion: CUSTOMER_COMMAND_VERSION },
-        select: { planId: true, icpId: true, executionRequestSha256: true, executionPlanQueries: true, executionExpiresAt: true },
+        select: { planId: true, icpId: true, executionAttemptId: true, executionRequestSha256: true, executionPlanQueries: true, executionExpiresAt: true },
       });
-      if (!run || (input.runId && input.runId !== event.aggregateId) ||
-          (input.planId && input.planId !== run.planId) ||
-          (input.icpId && input.icpId !== run.icpId) || !run.executionRequestSha256 ||
+      if (!run || (input.runId !== undefined && input.runId !== event.aggregateId) ||
+          (input.planId !== undefined && input.planId !== run.planId) ||
+          (input.icpId !== undefined && input.icpId !== run.icpId) || !run.executionRequestSha256 ||
           !run.executionExpiresAt || !Array.isArray(run.executionPlanQueries)) return invalid();
-      return { ...event, payload: event.payload, run };
+      const { payload } = event;
+      if (payload.workspaceId !== workspaceId || payload.runId !== event.aggregateId ||
+          payload.planId !== run.planId || payload.icpId !== run.icpId ||
+          !run.executionAttemptId || payload.attemptId !== run.executionAttemptId ||
+          payload.requestSha256 !== run.executionRequestSha256 ||
+          payload.expiresAt !== run.executionExpiresAt.toISOString()) return invalid();
+      if (input.manufacturerNetworkExecution !== undefined) {
+        try {
+          const snapshot = readManufacturerNetworkExecutionSnapshot(input.manufacturerNetworkExecution);
+          if (snapshot?.planId !== run.planId ||
+              (snapshot.body.attemptId && snapshot.body.attemptId.toLowerCase() !== run.executionAttemptId)) return invalid();
+        } catch {
+          return invalid();
+        }
+      }
+      return { ...event, payload, run };
     } else if (eventType === 'CompanyProfileCreated') {
       if (!input.companyId || input.companyId !== event.aggregateId ||
           typeof event.payload.website !== 'string' ||
@@ -71,29 +104,28 @@ export async function readCustomerCommand(prisma: PrismaService, input: CommandI
   });
 }
 
-
 /** Correlates model and tool calls with the admitted run. */
 export async function loadDiscoveryOperationContext(
   prisma: PrismaService,
   input: CommandInput,
-  allowExpired = false,
+  options: { allowExpired?: boolean; requireSnapshotMatch?: boolean } = {},
 ) {
-  const event = await readCustomerCommand(prisma, input, 'DiscoveryRunRequested');
+  const event = await readCustomerCommand(prisma, input, 'DiscoveryRunRequested', options.requireSnapshotMatch);
   if (!event.run) return invalid();
   const { executionRequestSha256, executionExpiresAt, executionPlanQueries } = event.run;
-  if (!executionRequestSha256 || !executionExpiresAt || !Array.isArray(executionPlanQueries)) return invalid();
-  if (!allowExpired && executionExpiresAt.getTime() <= Date.now()) {
+  if (!event.run.executionAttemptId || !executionRequestSha256 || !executionExpiresAt || !Array.isArray(executionPlanQueries)) return invalid();
+  if (!options.allowExpired && executionExpiresAt.getTime() <= Date.now()) {
     throw ApplicationFailure.nonRetryable('DISCOVERY_RUN_LEASE_EXPIRED', 'DISCOVERY_RUN_LEASE_EXPIRED');
   }
-  const binding: ExecutionBudgetBinding = {
-    authorityId: event.eventId,
-    scopeKey: event.workspaceId,
-    accountKey: event.aggregateId,
-    purpose: 'discovery.run',
-    subjectType: 'discovery_run',
-    subjectId: event.aggregateId,
+  const context: DiscoveryExecutionContext = Object.freeze({
+    commandId: event.eventId,
+    workspaceId: event.workspaceId,
+    runId: event.aggregateId,
+    planId: event.run.planId,
+    attemptId: event.run.executionAttemptId,
     requestSha256: executionRequestSha256,
-    replay: false,
-  };
-  return { binding, queries: executionPlanQueries, expiresAt: executionExpiresAt };
+    expiresAtMs: executionExpiresAt.getTime(),
+  });
+  admittedDiscoveryContexts.add(context);
+  return { context, queries: executionPlanQueries };
 }

@@ -45,6 +45,10 @@ function controlToken(value: unknown): boolean {
   const token = value.toUpperCase();
   return (
     token === 'EXECUTIONCONTROLERROR' ||
+    token === 'DISCOVERY_EXECUTION_CONTEXT_INVALID' ||
+    token === 'DISCOVERY_PROVIDER_COUNT_LIMIT' ||
+    token === 'DISCOVERY_FIT_COMPANY_LIMIT' ||
+    token === 'DISCOVERY_QUERY_RECEIPT_INTEGRITY_HOLD' ||
     token.includes('EXECUTION_BUDGET_') ||
     token.includes('EXECUTIONBUDGET') ||
     token.includes('BUDGET_') ||

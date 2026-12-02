@@ -60,7 +60,7 @@ function count(value: unknown): number | undefined {
  * A query's counts as an activity result carries them, or undefined when they
  * are absent (histories recorded before the counter existed) or malformed.
  */
-function parseModelExtractions(value: unknown): DiscoveryModelExtractions | undefined {
+export function parseModelExtractions(value: unknown): DiscoveryModelExtractions | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const { invoked, failedByReason } = value as Record<string, unknown>;
   const calls = count(invoked);
