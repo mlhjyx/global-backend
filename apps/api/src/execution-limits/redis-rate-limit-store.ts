@@ -14,19 +14,27 @@ export class RateLimitStoreUnavailableError extends Error {
   }
 }
 
+type RateLimitAcquireScope = 'global' | 'workspace' | 'domain' | 'unknown';
+
 export class RateLimitAcquireTimeoutError extends Error {
   readonly code = 'RATE_LIMIT_ACQUIRE_TIMEOUT';
   // Acquisition ended before dispatch. Keep tool metadata out of the control classifier's error fields.
   readonly #toolId: string;
+  readonly #scope: RateLimitAcquireScope;
 
-  constructor(toolId: string) {
+  constructor(toolId: string, scope: RateLimitAcquireScope = 'unknown') {
     super(`rate-limit acquisition timed out for ${toolId}`);
     this.name = 'RateLimitAcquireTimeoutError';
     this.#toolId = toolId;
+    this.#scope = scope;
   }
 
   get toolId(): string {
     return this.#toolId;
+  }
+
+  get scope(): RateLimitAcquireScope {
+    return this.#scope;
   }
 }
 
@@ -35,6 +43,7 @@ const REDIS_PROTOCOL_INVALID_MESSAGE = 'Redis rate-limit protocol response inval
 const MAX_ACQUIRE_WAIT_MS = 1_000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 export const DEFAULT_RATE_LIMIT_LEASE_MS = 60_000;
+export const DEFAULT_RATE_LIMIT_ACQUIRE_TIMEOUT_MS = 30_000;
 export const DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS = 15_000;
 /** Per-tenant concurrency/RPS ceiling share of the global tool bucket (<= 40%, min 1 slot). */
 export const DEFAULT_TENANT_TOOL_SHARE_RATIO = 0.4;
@@ -248,7 +257,7 @@ export class RedisRateLimitStore implements RateLimitStore {
         ? rawRatio
         : DEFAULT_TENANT_TOOL_SHARE_RATIO;
     this.leaseMs = options?.leaseMs ?? DEFAULT_RATE_LIMIT_LEASE_MS;
-    this.acquireTimeoutMs = options?.acquireTimeoutMs ?? 30_000;
+    this.acquireTimeoutMs = options?.acquireTimeoutMs ?? DEFAULT_RATE_LIMIT_ACQUIRE_TIMEOUT_MS;
     this.maxDomainDelayWaitMs =
       options?.maxDomainDelayWaitMs ?? DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS;
     this.sleep = options?.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms))));
@@ -267,6 +276,7 @@ export class RedisRateLimitStore implements RateLimitStore {
     toolId: string,
     spec: RateLimitSpec,
     started: number,
+    scope: 'workspace' | 'global',
   ): Promise<() => Promise<void>> {
     const tag = `{${bucketNamespace}:${toolId}}`;
     const bucketKey = `${tag}:bucket`;
@@ -331,7 +341,7 @@ export class RedisRateLimitStore implements RateLimitStore {
       if (this.now() - started + waitMs > this.acquireTimeoutMs) break;
       await this.sleep(Math.max(1, waitMs));
     }
-    throw new RateLimitAcquireTimeoutError(toolId);
+    throw new RateLimitAcquireTimeoutError(toolId, scope);
   }
 
   async acquire(toolId: string, _nowMs?: number, workspaceId?: string): Promise<() => Promise<void>> {
@@ -343,17 +353,17 @@ export class RedisRateLimitStore implements RateLimitStore {
         ? tenantToolLimitNamespace(workspaceId)
         : null;
     if (!tenantNs) {
-      return this.acquireBucket(this.namespace, toolId, spec, started);
+      return this.acquireBucket(this.namespace, toolId, spec, started, 'global');
     }
     // Two-tier anti-noisy-neighbor acquisition:
     // 1) Acquire per-tenant share slot FIRST (`ws:<workspaceId>:tool-limit:<toolId>`, <= 40%, min 1)
     //    so a busy tenant waits on its own cap without occupying global slots.
     // 2) Acquire global tool slot SECOND (`global:tool-limit:<toolId>`); release tenant slot on failure.
     const tenantSpec = computeTenantToolShare(spec, this.tenantShareRatio);
-    const releaseTenant = await this.acquireBucket(tenantNs, toolId, tenantSpec, started);
+    const releaseTenant = await this.acquireBucket(tenantNs, toolId, tenantSpec, started, 'workspace');
     let releaseGlobal: () => Promise<void>;
     try {
-      releaseGlobal = await this.acquireBucket(this.namespace, toolId, spec, started);
+      releaseGlobal = await this.acquireBucket(this.namespace, toolId, spec, started, 'global');
     } catch (error) {
       await releaseTenant().catch(() => undefined);
       throw error;
@@ -398,7 +408,7 @@ export class RedisRateLimitStore implements RateLimitStore {
     }
     const waitMs = normalizeTimerDelay(wait);
     if (waitMs > this.maxDomainDelayWaitMs) {
-      throw new RateLimitAcquireTimeoutError(`domain:${normalized}`);
+      throw new RateLimitAcquireTimeoutError(`domain:${normalized}`, 'domain');
     }
     if (waitMs > 0) await this.sleep(waitMs);
   }

@@ -1,4 +1,5 @@
 import { prepareDiscoveryExecutionMetadata } from './discovery-execution-metadata';
+import { resolveDiscoveryCrawlProfile } from './discovery-crawl-subject';
 import { getDiscoveryV3PlanContext } from './discovery-v3-admission';
 import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
 import { resolveDiscoveryStartKnobs, resolveDiscoveryWorkflowType } from '../relay/discovery-run-command';
@@ -127,7 +128,7 @@ export class DiscoveryService {
       }
       const activeIcp = await tx.icpDefinition.findFirst({
         where: { id: plan.icpId, workspaceId: ctx.workspaceId, status: 'ACTIVE' },
-        select: { id: true },
+        select: { companyId: true },
       });
       if (!activeIcp || !['READY', 'EXECUTED'].includes(plan.status) || !Array.isArray(plan.queries)) {
         throw new ConflictException({ error: { code: 'INVALID_STATE', message: 'confirm the query plan and activate its ICP before executing' } });
@@ -141,6 +142,13 @@ export class DiscoveryService {
       }
       if (plan.status === 'EXECUTED' && !attemptKey) {
         throw new ConflictException({ error: { code: 'RERUN_REQUIRES_ATTEMPT', message: 'rerun requires a new attemptId' } });
+      }
+      const crawlCompanyProfileId = await resolveDiscoveryCrawlProfile(tx, ctx.workspaceId, activeIcp.companyId);
+      if (!crawlCompanyProfileId) {
+        throw new ConflictException({ error: {
+          code: 'DISCOVERY_CRAWL_SUBJECT_MISSING',
+          message: 'A seller company profile is required before starting discovery',
+        } });
       }
       const workflowType = resolveDiscoveryWorkflowType();
       const [clock] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT statement_timestamp() AS now`;
@@ -169,6 +177,7 @@ export class DiscoveryService {
           runId: run.id,
           planId,
           icpId: plan.icpId,
+          crawlCompanyProfileId,
           attemptId: run.executionAttemptId,
           requestSha256,
           expiresAt: expiresAt.toISOString(),

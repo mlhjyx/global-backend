@@ -4,7 +4,7 @@ import type { PrismaService } from '../prisma/prisma.service';
 import type { DiscoveryExecutionContext } from '../execution-limits/discovery-execution-context';
 import { readManufacturerNetworkExecutionSnapshot } from '../discovery/manufacturer-network-execution';
 import { discoveryControlFailure } from './discovery-control-failure';
-import { CUSTOMER_COMMAND_VERSION, isCustomerCommand, type CustomerCommand } from './customer-command';
+import { CUSTOMER_COMMAND_VERSION, isCommandUuid, isCustomerCommand, type CustomerCommand } from './customer-command';
 
 // Only objects created after a successful tenant readback may authorize downstream I/O.
 const admittedDiscoveryContexts = new WeakSet<DiscoveryExecutionContext>();
@@ -128,5 +128,7 @@ export async function loadDiscoveryOperationContext(
     expiresAtMs: executionExpiresAt.getTime(),
   });
   admittedDiscoveryContexts.add(context);
-  return { context, queries: executionPlanQueries };
+  const crawlCompanyProfileId = event.payload.crawlCompanyProfileId;
+  if (crawlCompanyProfileId !== undefined && !isCommandUuid(crawlCompanyProfileId)) return invalid();
+  return { context, queries: executionPlanQueries, icpId: event.run.icpId, crawlCompanyProfileId };
 }
