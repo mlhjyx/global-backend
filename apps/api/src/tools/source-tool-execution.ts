@@ -22,7 +22,7 @@ const HTTP_GET_NATIVE_HEADERS = new Set(['accept', 'accept-language', 'user-agen
 export async function executeHttpGetNative(input: HttpGetInput, ctx: NativeContext): Promise<ToolResult<HttpGetOutput>> {
   const method = input.method ?? 'GET';
   const timeoutMs = input.timeoutMs ?? 15_000;
-  if ((method !== 'GET' && method !== 'HEAD') || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
+  if (input.respectRobots || (method !== 'GET' && method !== 'HEAD') || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1) {
     throw new Error('HTTP_GET_NATIVE_REQUEST_INVALID');
   }
   const unsafeHeaders = Object.entries(input.headers ?? {}).some(([name, value]) =>

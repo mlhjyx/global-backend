@@ -2,6 +2,10 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { RequestContext } from '../auth/request-context';
+import { isExcludedUnderstandingPage } from '../adapters/site-links';
+import { isWebsiteOfferingNoise } from '../discovery/offering-noise-filter';
+import { isNonManufacturingIndustry, suggestEquipmentIndustry } from './understanding-industry';
+import { compileMarketCountryAliases, extractWebsiteMarkets, type MarketEvidence } from './understanding-markets';
 import {
   classifySellerWebsiteChannel,
   type SellerWebsiteChannel,
@@ -18,8 +22,7 @@ import {
  * - 行业建议：profile.industry（extract_profile 回填的自由文本）→ term_alias 精确/子串归一到
  *   canonical_taxonomy(kind=industry)；归不上就只给原文，由客户从受控词表选。
  * - 产品建议：offering（理解抽取，带来源页 URL 与原文片段）
- * - 市场建议：summary/claim 陈述里确定性识别出的国家名（中英德别名），命中才建议并附原句；
- *   不按「总部国家 + 邻国」编造。
+ * - 市场建议：从官网证据里的出口和销售语境识别国家及大区，附原句并排除总部所在国。
  */
 
 export interface IndustryOption {
@@ -99,6 +102,7 @@ export interface UnderstandingPreview {
     evidence: string;
     sourceUrl: string | null;
   }[];
+  marketRegions: ({ region: string } & MarketEvidence)[];
   documents: UnderstandingPreviewDocumentsSummary;
   updatedAt: string;
 }
@@ -113,27 +117,15 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-/**
- * 别名命中：CJK 用子串；拉丁文要求词边界。industry 额外允许 ≥4 字符的子串
- * （德语复合词 Kreiselpumpen 要命中 pump）；**国家不允许子串**——Romania 里的
- * "oman"、Nigeria 里的 "niger"、Somalia 里的 "mali" 都是系统性误报。
- * 拉丁别名一律要求 ≥4 字符，避免 "contact us"/"can"/"are" 这类 2–3 字母码误报。
- */
-function aliasMention(
-  text: string,
-  alias: string,
-  minLatinLength: number,
-  allowSubstring = false,
-): boolean {
+/** Short Chinese aliases match only a complete segment; Latin ones need word boundaries. */
+function industryAliasMention(text: string, alias: string): boolean {
   if (!alias) return false;
-  if (CJK.test(alias)) return alias.length >= 2 && text.includes(alias);
-  if (alias.length < minLatinLength) return false;
-  const bounded = new RegExp(
-    `(^|[^\\p{L}\\p{N}])${escapeRegExp(alias)}([^\\p{L}\\p{N}]|$)`,
-    'u',
-  );
-  if (bounded.test(text)) return true;
-  return allowSubstring && alias.length >= 4 && text.includes(alias);
+  if (CJK.test(alias)) {
+    if (alias.length >= 4) return text.includes(alias);
+    return text.split(/[\s\p{P}\p{S}]+/u).includes(alias);
+  }
+  if (alias.length < 4) return false;
+  return new RegExp(`(?<![\\p{Script=Latin}\\p{N}])${escapeRegExp(alias)}(?![\\p{Script=Latin}\\p{N}])`, 'u').test(text);
 }
 
 /** 官网 host（去 www）；无法解析返回 null。 */
@@ -219,7 +211,7 @@ export class UnderstandingPreviewService {
         at: number;
         industryNodes: TaxonomyRow[];
         industryAliases: AliasRow[];
-        countryAliases: AliasRow[];
+        countryAliases: ReturnType<typeof compileMarketCountryAliases>;
         countryNodes: TaxonomyRow[];
       }
     | null = null;
@@ -246,15 +238,13 @@ export class UnderstandingPreviewService {
             where: { companyId },
             select: { name: true, source: true, sourceUrl: true, evidence: true },
             orderBy: { createdAt: 'asc' },
-            take: 24,
+            take: 128,
           }),
           tx.claim.findMany({
             // S1a：理解预览只呈现官网同站溯源；文档来源 Claim 显式排除，不伪装官网事实。
             where: { companyId, status: { not: 'REVOKED' }, documentClaimEvidence: { none: {} } },
             select: {
-              type: true,
-              statement: true,
-              evidence: { select: { sourceUrl: true }, take: 1 },
+              evidence: { select: { sourceUrl: true, snippet: true }, take: 4 },
             },
             orderBy: { createdAt: 'asc' },
             take: 200,
@@ -276,19 +266,29 @@ export class UnderstandingPreviewService {
           options,
           industryAliases,
         );
+        // Keep existing catalog entries from older runs while dropping news and known slogans.
         const products = offerings
-          .filter((row) => belongsToSite(row.sourceUrl, host))
+          .filter((row) =>
+            belongsToSite(row.sourceUrl, host) &&
+            (!row.sourceUrl || row.source === 'manual' || row.source === 'onboarding' ||
+              (!isExcludedUnderstandingPage(row.sourceUrl) && !isWebsiteOfferingNoise(row.name, row.evidence))),
+          )
+          .slice(0, 24)
           .map((row) => ({
             name: row.name,
             source: row.source,
             sourceUrl: row.sourceUrl,
             evidence: row.evidence,
           }));
-        const markets = this.suggestMarkets(
+        const { markets, marketRegions } = this.suggestMarkets(
           taxonomy.countryAliases,
           taxonomy.countryNodes,
           company.summary,
-          claims.filter((claim) => belongsToSite(claim.evidence[0]?.sourceUrl, host)),
+          claims.flatMap((claim) => claim.evidence.flatMap(({ sourceUrl, snippet }) =>
+            host && sourceUrl && snippet && belongsToSite(sourceUrl, host) && !isExcludedUnderstandingPage(sourceUrl)
+              ? [{ text: snippet, sourceUrl }]
+              : [],
+          )),
         );
 
         const documents = await this.loadDocumentsSummary(tx, companyId);
@@ -306,6 +306,7 @@ export class UnderstandingPreviewService {
           industry: { raw: company.industry, suggested, options },
           products,
           markets,
+          marketRegions,
           documents,
           updatedAt: company.updatedAt.toISOString(),
         };
@@ -446,10 +447,11 @@ export class UnderstandingPreviewService {
     }
     if (!raw) return empty;
     const term = normalizeTerm(raw);
+    const nonManufacturing = isNonManufacturingIndustry(raw);
 
     const fromAlias = (code: string): IndustrySuggestion | null => {
       const option = options.find((row) => row.code === code);
-      if (!option) return null;
+      if (!option || (nonManufacturing && /^(27|28)\d*$/u.test(code))) return null;
       return {
         raw,
         code: option.code,
@@ -468,14 +470,18 @@ export class UnderstandingPreviewService {
     for (const option of options) {
       const labels = [option.labelEn, ...Object.values(option.labels)].map(normalizeTerm);
       if (labels.includes(term) && term.length > 0) {
-        return { raw, code: option.code, label: option.label, labelEn: option.labelEn, matched: true };
+        const match = fromAlias(option.code);
+        if (match) return match;
       }
     }
+    const equipmentCode = suggestEquipmentIndustry(raw);
+    const equipment = equipmentCode && fromAlias(equipmentCode);
+    if (equipment) return equipment;
+
     let best: { code: string; length: number } | null = null;
     for (const alias of aliases) {
       const aliasTerm = normalizeTerm(alias.term);
-      // 行业允许子串（德语复合词/口语），仍要求拉丁 ≥4 字符。
-      if (!aliasMention(term, aliasTerm, 4, true)) continue;
+      if (!industryAliasMention(term, aliasTerm) || !fromAlias(alias.code)) continue;
       if (!best || aliasTerm.length > best.length) {
         best = { code: alias.code, length: aliasTerm.length };
       }
@@ -483,54 +489,23 @@ export class UnderstandingPreviewService {
     return (best && fromAlias(best.code)) || empty;
   }
 
-  /** summary + claim 陈述里的国家名 → 候选市场；每条附命中原句与来源页。 */
   private suggestMarkets(
-    aliases: AliasRow[],
+    aliases: ReturnType<typeof compileMarketCountryAliases>,
     nodes: TaxonomyRow[],
     summary: string | null,
-    claims: { type: string; statement: string; evidence: { sourceUrl: string | null }[] }[],
-  ): UnderstandingPreview['markets'] {
-    if (aliases.length === 0) return [];
-    const texts: { text: string; sourceUrl: string | null }[] = [
-      ...(summary ? [{ text: summary, sourceUrl: null }] : []),
-      ...claims.map((claim) => ({
-        text: claim.statement,
-        sourceUrl: claim.evidence[0]?.sourceUrl ?? null,
-      })),
-    ];
-    const hits = new Map<string, { evidence: string; sourceUrl: string | null; length: number }>();
-    for (const { text, sourceUrl } of texts) {
-      const normalized = normalizeTerm(text);
-      for (const alias of aliases) {
-        const aliasTerm = normalizeTerm(alias.term);
-        // 国家只认词边界：Romania/Nigeria/Somalia 不能顺带命中 Oman/Niger/Mali。
-        if (!aliasMention(normalized, aliasTerm, 4)) continue;
-        const prior = hits.get(alias.code);
-        if (!prior || aliasTerm.length > prior.length) {
-          hits.set(alias.code, {
-            evidence: text.length > 160 ? `${text.slice(0, 160)}…` : text,
-            sourceUrl: sourceUrl ?? prior?.sourceUrl ?? null,
-            length: aliasTerm.length,
-          });
-        }
-      }
-    }
-    if (hits.size === 0) return [];
-    return [...hits.entries()]
-      .slice(0, 6)
-      .map(([code, hit]) => {
-        const node = nodes.find((row) => row.code === code);
-        const labels = (node?.labels as Record<string, string> | null) ?? {};
-        const labelEn = node?.labelEn ?? code;
-        return {
-          code,
-          name: labels.zh ?? labelEn,
-          labelEn,
-          labels,
-          evidence: hit.evidence,
-          sourceUrl: hit.sourceUrl,
-        };
-      });
+    quotes: { text: string; sourceUrl: string }[],
+  ): Pick<UnderstandingPreview, 'markets' | 'marketRegions'> {
+    const { countries, regions } = extractWebsiteMarkets(quotes, aliases, summary);
+    const nodeByCode = new Map(nodes.map((row) => [row.code, row]));
+    return {
+      markets: [...countries].flatMap(([code, hit]) => {
+        const node = nodeByCode.get(code);
+        if (!node) return [];
+        const labels = (node.labels as Record<string, string> | null) ?? {};
+        return [{ code, name: labels.zh ?? node.labelEn, labelEn: node.labelEn, labels, ...hit }];
+      }).slice(0, 6),
+      marketRegions: [...regions].map(([region, hit]) => ({ region, ...hit })),
+    };
   }
 
   /** 受控词表（行业节点/别名 + 国家节点/别名）的短 TTL 缓存。 */
@@ -568,7 +543,7 @@ export class UnderstandingPreviewService {
       at: now,
       industryNodes,
       industryAliases,
-      countryAliases,
+      countryAliases: compileMarketCountryAliases(countryAliases),
       countryNodes,
     };
     return this.taxonomyCache;

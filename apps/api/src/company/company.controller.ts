@@ -150,7 +150,7 @@ export class CompanyController {
     description:
       '复用一次真实 understanding run 的已落库结果：不新增模型调用、不出网、不消费预算。' +
       'industry 候选由 profile.industry 词面归一到受控词表（canonical_taxonomy kind=industry）；' +
-      'markets 只收官网文本里明确提到的国家并附原句；受控行业词表随响应下发。',
+      'markets 只收有出口或海外销售证据的国家；marketRegions 保留站点明确的大区表述。',
   })
   @ApiEnvelope({
     type: 'object',
@@ -227,6 +227,18 @@ export class CompanyController {
             name: { type: 'string' },
             labelEn: { type: 'string' },
             labels: { type: 'object', additionalProperties: { type: 'string' } },
+            evidence: { type: 'string' },
+            sourceUrl: { type: 'string', nullable: true },
+          },
+        },
+      },
+      marketRegions: {
+        type: 'array',
+        items: {
+          type: 'object',
+          required: ['region', 'evidence', 'sourceUrl'],
+          properties: {
+            region: { type: 'string' },
             evidence: { type: 'string' },
             sourceUrl: { type: 'string', nullable: true },
           },
