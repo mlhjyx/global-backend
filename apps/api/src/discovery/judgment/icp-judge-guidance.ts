@@ -1,3 +1,4 @@
+import { directProductTerms, readProductIntent } from '../product-intent';
 import type { IcpBrief } from '../fit-judge';
 
 const DOWNSTREAM_CHANNEL_RE =
@@ -42,6 +43,15 @@ export function enrichIcpBriefForJudge(brief: IcpBrief): IcpBrief {
     : {};
   if (shouldDisableProcessGate(brief)) {
     attrs.process_required = false;
+  }
+  const intent = readProductIntent(attrs);
+  if (intent.confirmed_products.length) {
+    attrs.buyer_spec = {
+      ...(isPlainRecord(attrs.buyer_spec) ? attrs.buyer_spec : {}),
+      ...intent,
+      product_categories: directProductTerms(intent),
+    };
+    attrs.product = directProductTerms(intent);
   }
   const evaluationGuidance = [
     '核心产品大类一致即可通过 C1_MATERIAL；卖方细分工艺/型号/功率段（如 HJT/0BB/G12 等）仅作加分参考，不得因买家官网未提及卖方细分参数而判 unclear。',

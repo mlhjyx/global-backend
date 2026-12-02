@@ -1,13 +1,17 @@
+import { isContactFreeText } from '../raw-source-provider-normalizer';
+import { hasProductTerm, productSearchAnchors } from '../product-intent';
+import { validGenericExternalId } from '../raw-source-external-id';
 import { normalizeCompanyNameTypography } from '../company-name-format';
 import { selectAssociationDirectories } from '../association-directory-catalog';
 import {
   cleanDirectoryCompanyName,
+  cleanDirectoryListingLocation,
   dedupeDirectoryRecords,
   isDirectoryNoiseEntry,
   normalizeDirectoryWebsiteDomain,
   resolveDirectoryCompanyCountry,
 } from '../directory-record-cleaner';
-import { isStableSafeHttpsUrl } from '../raw-source-provider-normalizer';
+import { stableSourcePageUrl } from '../source-payload-mapping';
 import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
@@ -73,6 +77,8 @@ import {
   searchLanguageFor,
   searchableTerms,
   targetCountryCodes,
+  tradeRoleFor,
+  tradeRoleTerms,
   type SearchLanguage,
 } from '../search-localization';
 
@@ -155,17 +161,30 @@ function policyOutcome(denied: readonly string[]): DiscoveryResult['outcome'] {
   return { errorClass: 'EMPTY_RESULT', reasonCode: issues[0]![0], issues: issues.map(([code, n]) => `${code}:${n}`) };
 }
 
+interface DirectoryMember {
+  name: string;
+  website?: string;
+  location?: string;
+  detail_url?: string;
+  product_evidence?: string;
+  sales_role_evidence?: string;
+  product_mismatch_evidence?: string;
+  sales_role_mismatch_evidence?: string;
+}
+
 interface ExtractedList {
   is_directory: boolean;
   list_kind?: string;
-  companies?: { name: string; website?: string; location?: string; detail_url?: string;
-  }[];
+  companies?: DirectoryMember[];
   has_next_page?: boolean;
 }
 
 type MinedDirectoryRecord = Readonly<{
   record: ProviderCompanyRecord;
-  collector: DiscoveryCompanyReceiptCollector;
+  collector: Readonly<{
+    receipt: DiscoveryCompanyReceiptCollector;
+    directoryPilot: boolean;
+  }>;
 }>;
 
 type MinedDirectoryListing = Readonly<{
@@ -267,13 +286,16 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         minedItems.push(...result.records);
       }
     }
-    const deduped = dedupeDirectoryRecords(minedItems);
+    minedItems.sort((left, right) => Number(left.collector.directoryPilot) - Number(right.collector.directoryPilot));
+    const deduped = dedupeDirectoryRecords(minedItems).slice(0, query.limit);
     const records = deduped.map((item) => item.record);
     const collectorIndexes = new Map<DiscoveryCompanyReceiptCollector, number[]>();
-    deduped.forEach((item, recordIndex) => {
-      const existing = collectorIndexes.get(item.collector);
+    let directoryPilotCount = 0;
+    deduped.forEach(({ collector }, recordIndex) => {
+      if (collector.directoryPilot) directoryPilotCount += 1;
+      const existing = collectorIndexes.get(collector.receipt);
       if (existing) existing.push(recordIndex);
-      else collectorIndexes.set(item.collector, [recordIndex]);
+      else collectorIndexes.set(collector.receipt, [recordIndex]);
     });
     const lineage = buildDiscoveryCompanyResultLineage({
       providerKey: 'directory',
@@ -288,6 +310,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       ...(Object.keys(deferrals.requeued).length > 0 || deferrals.dropped > 0 ? { rateLimitDeferrals: deferrals } : {}),
       ...(lineage ? { lineage } : {}),
       modelExtractions: tallyModelExtractions(extractionCalls),
+      ...(directoryPilotCount > 0 ? { directoryPilotCount } : {}),
       ...(!records.length && jobs.every(({ result }) => result?.policyBlocked) && !extractionCalls.length
         ? { outcome: policyOutcome(denied) } : {}),
     };
@@ -507,33 +530,29 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         break; // 首页就不是名录 → 放弃；翻页中途变样 → 停
       }
       const sourceDomain = normalizeDomain(sourceUrl) ?? '';
-      for (const c of extracted.companies) {
-        const cleanedName = cleanDirectoryCompanyName(c.name);
-        if (!cleanedName) continue;
-        const cleanedDomain = normalizeDirectoryWebsiteDomain(c.website, sourceDomain);
-        if (
-          isDirectoryNoiseEntry({
-            name: cleanedName,
-            domain: cleanedDomain,
-            sourceDirectoryDomain: sourceDomain,
-          })
-        ) {
-          continue;
-        }
+      const cleanMembers = extracted.companies.flatMap((member) => {
+        const name = cleanDirectoryCompanyName(member.name);
+        const domain = normalizeDirectoryWebsiteDomain(member.website, sourceDomain);
+        if (!name || isDirectoryNoiseEntry({ name, domain, sourceDirectoryDomain: sourceDomain })) return [];
+        return [{ ...member, name, website: domain ?? undefined }];
+      });
+      const selection = selectDirectoryListingMembers(cleanMembers, query, text);
+      for (const company of selection.members) {
         const mapped = mapDirectoryCompanyToRecord({
-          company: {
-            ...c,
-            name: cleanedName,
-            website: cleanedDomain ?? undefined,
-          },
+          company,
           listKind: extracted.list_kind,
           pageUrl: sourceUrl,
           sourceClass: query.sourceClass,
         });
-        out.push(Object.freeze({ record: mapped, collector: extraction.collector }));
+        out.push({
+          record: mapped,
+          collector: { receipt: extraction.collector, directoryPilot: selection.pilotMembers.has(company) },
+        });
       }
-      this.log(`✓ ${pageUrl}: +${out.length} cleaned companies (raw ${extracted.companies.length}, page ${page + 1})`);
-      pageUrl = extracted.has_next_page ? nextPageLink(text, sourceUrl, visited) : null;
+      this.log(`✓ ${pageUrl}: +${selection.members.length} companies, directory_pilot=${selection.pilotMembers.size} (raw ${extracted.companies.length}, page ${page + 1})`);
+      pageUrl = extracted.has_next_page && selection.expand && out.length < query.limit
+        ? nextPageLink(text, sourceUrl, visited)
+        : null;
       page += 1;
     }
     if (retrying) deferrals.dropped += 1;
@@ -572,7 +591,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           prompt: `目标画像（仅用于相关性判断，禁止照抄进字段）：${JSON.stringify({
             filters: query.filters,
             keywords: query.keywords,
-          }).slice(0, 800)}\n\n名录页文本（URL: ${url}）：\n${wrapUntrustedWebContent(url, text)}`,
+          }).slice(0, 3200)}\n保持页面成员原顺序，先抽查前八个成员。逐个成员只引用页面中与该公司直接关联的产品、销售角色及所在地。product_evidence 与 sales_role_evidence 都是网页中不含个人姓名或联系方式的公司级原文，缺失就省略。仅当该成员的产品明确不符，或页面明确表明它没有所需销售角色时，才写 product_mismatch_evidence 或 sales_role_mismatch_evidence，并引用该成员的公司级原文。证据缺失、兼营维修或产品译名不确定时省略不符字段。所在地只抽取公开的城市、地区、国家。禁止将协会主题、名录主办方信息或市场过滤值填为成员证据。\n\n名录页文本（URL: ${url}）：\n${wrapUntrustedWebContent(url, text)}`,
           system: withUntrustedWebContentGuard(contract?.description),
           model: contract?.model,
           schema: contract?.outputSchema ?? {
@@ -621,24 +640,6 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
   }
 }
 
-/** 若 detail_url 不满足稳定 URL 契约（含查询串/锚点/端口/电话样路径等），
- *  丢弃该字段而不是拒绝整条记录：detail_url 是可选的富化字段，
- *  名录列表页常给带长数字 ID 的详情链接，会被 CONTACT_LIKE_PHONE 判为电话样文本
- *  （2026-11-07 实测：51 条记录因此整条被 normalize 拒绝）。 */
-function sanitizeDetailUrl(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') return undefined;
-    parsed.search = '';
-    parsed.hash = '';
-    const candidate = parsed.toString();
-    return isStableSafeHttpsUrl(candidate) ? candidate : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 export function mapDirectoryCompanyToRecord(args: {
   company: {
     name: string;
@@ -650,39 +651,95 @@ export function mapDirectoryCompanyToRecord(args: {
   pageUrl: string;
   sourceClass: SourceClass;
 }): ProviderCompanyRecord {
-  const sourceDomain = normalizeDomain(args.pageUrl) ?? '';
+  const sourceUrl = stableSourcePageUrl(args.pageUrl) ?? args.pageUrl;
+  const sourceDomain = normalizeDomain(sourceUrl) ?? '';
   const name =
     cleanDirectoryCompanyName(args.company.name) ??
     normalizeCompanyNameTypography(args.company.name);
   const domain = normalizeDirectoryWebsiteDomain(args.company.website, sourceDomain) ?? undefined;
+  const listingLocation = cleanDirectoryListingLocation(args.company.location);
   const country = resolveDirectoryCompanyCountry({
-    location: args.company.location,
+    location: listingLocation,
     pageUrl: args.pageUrl,
     sourceDirectoryDomain: sourceDomain,
   });
+  const externalId = domain ? `directory:${domain}` : `directory:${sourceDomain}:${slug(name)}`;
+  const detailUrl = stableSourcePageUrl(args.company.detail_url);
   return {
-    externalId: domain
-      ? `directory:${domain}`
-      : `directory:${sourceDomain}:${slug(name)}`,
-    // Match public-web typography rules before unchanged Raw validation (strips ™/®/quotes, collapses dashes).
+    externalId: !domain && !validGenericExternalId(externalId)
+      ? `directory:${sourceDomain}:h${createHash('sha256').update(name).digest('hex')}`
+      : externalId,
     name,
     domain,
     ...(country ? { country } : {}),
     attributes: {
+      // Raw validates the provider shape and keeps the canonical source_kind.
       source_kind: args.listKind ?? 'directory',
       source_directory: sourceDomain,
-      listing_location: args.company.location ?? null,
-      detail_url: sanitizeDetailUrl(args.company.detail_url) ?? null,
+      ...(listingLocation ? { listing_location: listingLocation } : {}),
+      ...(detailUrl ? { detail_url: detailUrl } : {}),
       source_class: args.sourceClass,
     },
     provenance: {
-      sourceUrl: args.pageUrl,
+      sourceUrl,
       fetchedAt: new Date().toISOString(),
       contentHash: createHash('sha256')
         .update(`${args.pageUrl}:${name}`)
         .digest('hex'),
       parserVersion: PARSER_VERSION,
     },
+  };
+}
+
+const DIRECTORY_MEMBER_SAMPLE = 8;
+const DIRECTORY_PILOT_LIMIT = 20;
+
+export function selectDirectoryListingMembers(
+  members: readonly DirectoryMember[],
+  query: Pick<CompanyDiscoveryQuery, 'filters'>,
+  pageText: string,
+): { members: readonly DirectoryMember[]; pilotMembers: ReadonlySet<DirectoryMember>; expand: boolean } {
+  const anchors = productSearchAnchors(query);
+  // ICPs written before product intent existed carry no confirmed product: keep the
+  // previous whole-page behaviour instead of capping every member as a pilot.
+  if (!anchors.length) return { members, pilotMembers: new Set<DirectoryMember>(), expand: true };
+  const countries = targetCountryCodes(query).map((country) => country.toUpperCase());
+  const roles = tradeRoleTerms(tradeRoleFor(query), searchLanguageFor(query));
+  const page = pageText.toLowerCase().replace(/\s+/gu, ' ');
+  const quotesPage = (quote: string | undefined): quote is string =>
+    !!quote?.trim() && isContactFreeText(quote) &&
+    page.includes(quote.toLowerCase().replace(/\s+/gu, ' ').trim());
+
+  const matched: DirectoryMember[] = [];
+  const knownMarketPilot: DirectoryMember[] = [];
+  const unknownMarketPilot: DirectoryMember[] = [];
+  let sampleMatches = 0;
+  for (const [index, member] of members.entries()) {
+    const country = resolveDirectoryCompanyCountry({ location: cleanDirectoryListingLocation(member.location) });
+    if (countries.length && country && !countries.includes(country)) continue;
+    const productMatch = quotesPage(member.product_evidence) && hasProductTerm(member.product_evidence, anchors);
+    const roleMatch = quotesPage(member.sales_role_evidence) && hasProductTerm(member.sales_role_evidence, roles);
+    if (
+      (anchors.length && !productMatch && quotesPage(member.product_mismatch_evidence)) ||
+      (roles.length && !roleMatch && quotesPage(member.sales_role_mismatch_evidence))
+    ) continue;
+
+    const marketMatch = !countries.length || (!!country && quotesPage(member.location));
+    if (productMatch && (!roles.length || roleMatch) && marketMatch) {
+      matched.push(member);
+      if (index < DIRECTORY_MEMBER_SAMPLE) sampleMatches += 1;
+    } else if (country && countries.includes(country)) {
+      knownMarketPilot.push(member);
+    } else {
+      unknownMarketPilot.push(member);
+    }
+  }
+  const pilot = [...knownMarketPilot, ...unknownMarketPilot].slice(0, DIRECTORY_PILOT_LIMIT);
+  return {
+    members: [...matched, ...pilot],
+    pilotMembers: new Set(pilot),
+    // At least two and at least a quarter of the sampled cards need all required evidence.
+    expand: sampleMatches >= 2 && sampleMatches * 4 >= Math.min(members.length, DIRECTORY_MEMBER_SAMPLE),
   };
 }
 
@@ -693,7 +750,7 @@ export function selectApprovedAssociationDirectoryUrls(query: CompanyDiscoveryQu
   const arr = (v: unknown): string[] =>
     Array.isArray(v) ? v.map(String) : v == null ? [] : [String(v)];
   const matched = selectAssociationDirectories({
-    industryTerms: [...arr(f.industry), ...arr(f.sub_industry)],
+    industryTerms: productSearchAnchors(query).length ? [] : [...arr(f.industry), ...arr(f.sub_industry)],
     keywords: query.keywords ?? [],
     countries: targetCountryCodes(query).map((code) => code.toUpperCase()),
     regions: arr(f.region),
@@ -713,6 +770,7 @@ export function buildDirectorySearches(query: CompanyDiscoveryQuery): string[] {
   const f = query.filters ?? {};
   const arr = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : v == null ? [] : [String(v)]);
   const rawIndustries = [...arr(f.industry), ...arr(f.sub_industry)];
+  const anchors = productSearchAnchors(query);
   const rawKeywords = query.keywords ?? [];
   const language = searchLanguageFor(query);
   // 主题词的语言化过滤只对 zh 启用：其它市场规划器可能合法地给拉丁主题词（如 "pumps" 对
@@ -720,7 +778,7 @@ export function buildDirectorySearches(query: CompanyDiscoveryQuery): string[] {
   const topicLanguage = language === 'zh' ? language : undefined;
   const industries = searchableTerms(rawIndustries, topicLanguage).slice(0, 2);
   const keywords = searchableTerms(rawKeywords, topicLanguage).slice(0, 2);
-  if (!industries.length && !keywords.length && (rawIndustries.length || rawKeywords.length)) return [];
+  if (!anchors.length && !industries.length && !keywords.length && (rawIndustries.length || rawKeywords.length)) return [];
   // 地区词：zh 市场保留中文地区/国家词（珠三角、中国）；其它语言维持旧行为
   // （中文地区词让位给可写的拉丁国家词或目标国当地名）。
   const region = (language === 'zh' ? searchableTerms(arr(f.region), 'zh')[0] : searchableTerms(arr(f.region))[0])
@@ -728,7 +786,10 @@ export function buildDirectorySearches(query: CompanyDiscoveryQuery): string[] {
     ?? searchCountryName(query);
   const geographyGiven = [...arr(f.region), ...arr(f.country)].some((value) => value.trim().length > 0);
   if (region === undefined && geographyGiven) return [];
-  const topic = [...new Set([industries[0] ?? keywords[0] ?? 'manufacturing', ...keywords.slice(0, 1)])]
+  const role = tradeRoleTerms(tradeRoleFor(query), language)[0];
+  const topic = [...new Set(anchors.length
+    ? [rawKeywords.find((term) => hasProductTerm(term, anchors)) ?? anchors[0], role]
+    : [industries[0] ?? keywords[0] ?? 'manufacturing', ...keywords.slice(0, 1)])]
     .join(' ')
     .trim();
 
@@ -741,7 +802,7 @@ export function buildDirectorySearches(query: CompanyDiscoveryQuery): string[] {
 
   // 匹配全球 20 个旗舰展会目录（Intersolar / KEY Energy / RE+ / ProPak 等），按目标国优先注入至多 2 条参展商检索
   // 中文国内市场（language === 'zh'）保持纯中文目录意图串，不混入英文展会检索。
-  const catalogFairs = language === 'zh'
+  const catalogFairs = language === 'zh' || anchors.length
     ? []
     : selectCatalogFairs({
         industryTerms: [...industries, ...rawIndustries],
@@ -817,6 +878,7 @@ export function nextPageLink(
 /** 选出与当前查询匹配且已通过合规审核（robots A + license + tosUrl）的展会展商页直抓 URL（至多 2 个）。 */
 export function selectDirectTradeFairUrls(query: CompanyDiscoveryQuery, limit = 2): string[] {
   if (searchLanguageFor(query) === 'zh') return [];
+  if (productSearchAnchors(query).length) return [];
   const f = query.filters ?? {};
   const arr = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : v == null ? [] : [String(v)]);
   const rawIndustries = [...arr(f.industry), ...arr(f.sub_industry)];

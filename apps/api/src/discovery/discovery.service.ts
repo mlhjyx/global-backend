@@ -1,3 +1,5 @@
+import type { PlanQueryShape } from './icp-to-cpv';
+import { readProductIntent, withProductIntent } from './product-intent';
 import { prepareDiscoveryExecutionMetadata } from './discovery-execution-metadata';
 import { resolveDiscoveryCrawlProfile } from './discovery-crawl-subject';
 import { getDiscoveryV3PlanContext } from './discovery-v3-admission';
@@ -128,7 +130,7 @@ export class DiscoveryService {
       }
       const activeIcp = await tx.icpDefinition.findFirst({
         where: { id: plan.icpId, workspaceId: ctx.workspaceId, status: 'ACTIVE' },
-        select: { companyId: true },
+        select: { companyId: true, companyAttributes: true },
       });
       if (!activeIcp || !['READY', 'EXECUTED'].includes(plan.status) || !Array.isArray(plan.queries)) {
         throw new ConflictException({ error: { code: 'INVALID_STATE', message: 'confirm the query plan and activate its ICP before executing' } });
@@ -153,6 +155,11 @@ export class DiscoveryService {
       const workflowType = resolveDiscoveryWorkflowType();
       const [clock] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT statement_timestamp() AS now`;
       const expiresAt = new Date(clock.now.getTime() + 3 * 60 * 60_000);
+      const icpIntent = readProductIntent(activeIcp.companyAttributes);
+      const executionQueries = (plan.queries as unknown as PlanQueryShape[]).map((query) => {
+        const intent = readProductIntent(query.filters);
+        return withProductIntent(query, intent.confirmed_products.length ? intent : icpIntent);
+      });
       const run = await tx.discoveryRun.create({ data: {
         workspaceId: ctx.workspaceId,
         planId,
@@ -163,7 +170,7 @@ export class DiscoveryService {
         executionRequestSha256: requestSha256,
         executionRequestedBy: ctx.userId,
         executionExpiresAt: expiresAt,
-        executionPlanQueries: plan.queries as Prisma.InputJsonArray,
+        executionPlanQueries: executionQueries as unknown as Prisma.InputJsonArray,
         ...(taskRef ? { taskRef } : {}),
       } });
       await tx.outboxEvent.create({ data: {
