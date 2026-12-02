@@ -1,8 +1,6 @@
 import { cleanEmail, cleanName } from '../acquisition/clean';
 import { canonicalDomain } from './canonical-domain';
 
-export const SUPPRESSION_TYPES = ['email', 'domain', 'company_name'] as const;
-export type SuppressionType = (typeof SUPPRESSION_TYPES)[number];
 /** 多通道抑制类型（D3：在原有邮箱/域名/公司名之外覆盖 phone 与 whatsapp E.164 号码抑制）。 */
 export const CHANNEL_SUPPRESSION_TYPES = ['email', 'domain', 'company_name', 'phone', 'whatsapp'] as const;
 export type ChannelSuppressionType = (typeof CHANNEL_SUPPRESSION_TYPES)[number];

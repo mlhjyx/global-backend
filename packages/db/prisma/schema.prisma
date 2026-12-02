@@ -616,7 +616,6 @@ model CompanyProfile {
   icps                      IcpDefinition[]
   sites                     Site[]
   claimBridges              BrandProfileClaimBridge[]
-  publishableClaimSnapshots SitePublishableClaimSnapshot[]
   marketCandidateSets       MarketCandidateSet[]
   marketCandidateGenerations MarketCandidateGeneration[]
   marketCandidateGenerationHeads MarketCandidateGenerationHead[]
@@ -758,7 +757,6 @@ model Claim {
   source                        KnowledgeSource?                   @relation(fields: [sourceId], references: [id], onDelete: SetNull)
   evidence                      Evidence[]
   claimBridges                  BrandProfileClaimBridge[]
-  publishableClaimSnapshotItems SitePublishableClaimSnapshotItem[]
   documentClaimEvidence         ClaimDocumentEvidence[]
 
   @@unique([companyId, originKey], map: "claim_company_origin_key")
@@ -788,7 +786,6 @@ model Evidence {
 
   claim                         Claim                              @relation(fields: [claimId], references: [id], onDelete: Cascade)
   claimBridges                  BrandProfileClaimBridge[]
-  publishableClaimSnapshotItems SitePublishableClaimSnapshotItem[]
   documentClaimEvidence         ClaimDocumentEvidence?
 
   @@unique([claimId, originKey], map: "evidence_claim_origin_key")
@@ -1684,7 +1681,6 @@ model SourceChannel {
   updatedAt           DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   runs         SourceChannelRun[]
-  enablements  SourceChannelEnablement[]
   records      SourceChannelRecord[]
   probes       SourceChannelProbe[]
   healthEvents SourceChannelHealthEvent[]
@@ -1736,21 +1732,6 @@ model SourceChannelHealthEvent {
 
   @@index([channelId, createdAt(sort: Desc)])
   @@map("source_channel_health_event")
-}
-
-/// 租户启用已批准渠道（租户只能启用，不能新建平台渠道）。
-model SourceChannelEnablement {
-  id          String   @id @default(uuid()) @db.Uuid
-  workspaceId String   @map("workspace_id") @db.Uuid
-  channelId   String   @map("channel_id") @db.Uuid
-  enabledBy   String   @map("enabled_by") @db.Uuid
-  createdAt   DateTime @default(now()) @map("created_at")
-
-  channel SourceChannel @relation(fields: [channelId], references: [id], onDelete: Cascade)
-
-  @@unique([workspaceId, channelId])
-  @@index([workspaceId])
-  @@map("source_channel_enablement")
 }
 
 /// 渠道每次试跑/运行的记录：抓取量、产出、失败率与错误码（失败率连续 3 轮 >30% 自动停用）。
@@ -3168,8 +3149,6 @@ model Site {
   brandProfiles             BrandProfile[]
   evidenceSourceSnapshots   SiteEvidenceSourceSnapshot[]
   claimBridges              BrandProfileClaimBridge[]
-  publishableClaimSnapshots SitePublishableClaimSnapshot[]
-  copyBundles               SiteCopyBundle[]
   companyProfile            CompanyProfile?                @relation(fields: [companyProfileId, workspaceId], references: [id, workspaceId], onDelete: NoAction, onUpdate: NoAction, map: "site_company_profile_workspace_fkey")
 
   @@unique([slug])
@@ -3196,7 +3175,6 @@ model SiteVersion {
   site           Site             @relation("SiteVersions", fields: [siteId], references: [id], onDelete: Cascade)
   activeForSites Site[]           @relation("SiteActiveVersion")
   release        SiteRelease?
-  copyBundles    SiteCopyBundle[]
 
   @@unique([siteId, version])
   @@unique([id, workspaceId, siteId], map: "site_version_id_workspace_site_key")
@@ -3264,42 +3242,13 @@ model SiteBuildRun {
   createdAt          DateTime  @default(now()) @map("created_at")
 
   site                     Site                          @relation(fields: [siteId, workspaceId], references: [id, workspaceId], onDelete: Cascade, onUpdate: NoAction)
-  stepRecords              SiteBuildStep[]
   taskAttempts             SiteBuildTaskAttempt[]
-  publishableClaimSnapshot SitePublishableClaimSnapshot?
-  copyBundles              SiteCopyBundle[]
   release                  SiteRelease?
 
   @@unique([id, workspaceId])
   @@unique([id, workspaceId, siteId], map: "site_build_run_id_workspace_site_key")
   @@index([workspaceId, siteId])
   @@map("site_build_run")
-}
-
-/// Build progress source of truth. SiteBuildRun.steps is the bounded public read model.
-model SiteBuildStep {
-  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  workspaceId  String    @map("workspace_id") @db.Uuid
-  buildRunId   String    @map("build_run_id") @db.Uuid
-  key          String
-  itemKey      String    @default("") @map("item_key")
-  attempt      Int       @default(1)
-  status       String // queued | running | done | degraded | failed | skipped | aborted
-  phase        String
-  progress     Float
-  degraded     Boolean   @default(false)
-  errorCode    String?   @map("error_code")
-  artifactRefs Json?     @map("artifact_refs")
-  startedAt    DateTime? @map("started_at")
-  finishedAt   DateTime? @map("finished_at")
-  createdAt    DateTime  @default(now()) @map("created_at")
-  updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at")
-
-  buildRun SiteBuildRun @relation(fields: [buildRunId, workspaceId], references: [id, workspaceId], onDelete: Cascade, onUpdate: NoAction)
-
-  @@unique([buildRunId, key, itemKey, attempt])
-  @@index([workspaceId, buildRunId])
-  @@map("site_build_step")
 }
 
 /// One durable logical AI task attempt per build. A new Temporal Activity attempt
@@ -3323,131 +3272,11 @@ model SiteBuildTaskAttempt {
 
   buildRun     SiteBuildRun     @relation(fields: [buildRunId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: Cascade, onUpdate: NoAction, map: "site_build_task_attempt_run_scope_fkey")
   brandProfile BrandProfile?
-  copyBundles  SiteCopyBundle[]
 
   @@unique([buildRunId, taskId], map: "site_build_task_attempt_run_task_key")
   @@unique([id, workspaceId, siteId], map: "site_build_task_attempt_scope_key")
   @@index([workspaceId, buildRunId], map: "site_build_task_attempt_workspace_run_idx")
   @@map("site_build_task_attempt")
-}
-
-/// One immutable recovery identity and send-cut state per physical paid model
-/// wire. Historical spends are deliberately not backfilled; existence of this
-/// row is the positive discriminator for settlement-readback/v1.
-model SiteBuildProviderWireAttempt {
-  id                              String    @id @default(uuid()) @db.Uuid
-  workspaceId                     String    @map("workspace_id") @db.Uuid
-  siteId                          String    @map("site_id") @db.Uuid
-  buildRunId                      String    @map("build_run_id") @db.Uuid
-  spendId                         String    @map("spend_id") @db.Uuid
-  operationKey                    String    @map("operation_key") @db.VarChar(64)
-  contractVersion                 String    @default("site-build-provider-transport/v1") @map("contract_version") @db.VarChar(64)
-  physicalWireAttempt             Int       @map("physical_wire_attempt")
-  derivationKeyId                 String    @map("derivation_key_id") @db.VarChar(64)
-  settlementRequestId             String    @unique(map: "site_build_provider_wire_request_id_key") @map("settlement_request_id") @db.VarChar(43)
-  settlementNonceSha256           String    @map("settlement_nonce_sha256") @db.VarChar(64)
-  resolverId                      String    @map("resolver_id") @db.VarChar(191)
-  protocol                        String    @db.VarChar(32)
-  requestedAlias                  String    @map("requested_alias") @db.VarChar(120)
-  expectedChannelId               Int       @map("expected_channel_id")
-  promptUtf8Bytes                 Int       @map("prompt_utf8_bytes")
-  maximumWireCalls                Int       @map("maximum_wire_calls")
-  actualMaxOutputTokens           Int       @map("actual_max_output_tokens")
-  catalogMaxOutputTokens          Int       @map("catalog_max_output_tokens")
-  maximumQuotaPoints              BigInt    @map("maximum_quota_points")
-  catalogId                       String    @map("catalog_id") @db.VarChar(191)
-  catalogSha256                   String    @map("catalog_sha256") @db.VarChar(64)
-  pricingSnapshotSha256           String    @map("pricing_snapshot_sha256") @db.VarChar(64)
-  inputPriceMicrounitsPerMillion  BigInt    @map("input_price_microunits_per_million")
-  outputPriceMicrounitsPerMillion BigInt    @map("output_price_microunits_per_million")
-  ledgerMicrousdPerPricingUnit    BigInt    @map("ledger_microusd_per_pricing_unit")
-  state                           String    @default("ALLOCATED") @db.VarChar(32)
-  settlementStatus                String?   @map("settlement_status") @db.VarChar(16)
-  finalPhase                      String?   @map("final_phase") @db.VarChar(64)
-  gatewayIdState                  String?   @map("gateway_id_state") @db.VarChar(32)
-  upstreamIdState                 String?   @map("upstream_id_state") @db.VarChar(32)
-  payloadState                    String?   @map("payload_state") @db.VarChar(32)
-  createdAt                       DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
-  dispatchStartedAt               DateTime? @map("dispatch_started_at") @db.Timestamptz(3)
-  observedAt                      DateTime? @map("observed_at") @db.Timestamptz(3)
-
-  probes  SiteBuildProviderReadbackProbe[]
-  receipt SiteBuildProviderWireReceipt?
-
-  @@unique([spendId, physicalWireAttempt], map: "site_build_provider_wire_spend_attempt_key")
-  @@unique([id, workspaceId, siteId, buildRunId], map: "site_build_provider_wire_scope_key")
-  @@index([workspaceId, buildRunId, state, createdAt], map: "site_build_provider_wire_workspace_run_state_idx")
-  @@map("site_build_provider_wire_attempt")
-}
-
-/// Append-only exact receipt for one physical wire. It may arrive during the
-/// request or later through bounded readback; the original wire state remains
-/// historical and is never rewritten by reconciliation.
-model SiteBuildProviderWireReceipt {
-  id                String   @id @default(uuid()) @db.Uuid
-  workspaceId       String   @map("workspace_id") @db.Uuid
-  siteId            String   @map("site_id") @db.Uuid
-  buildRunId        String   @map("build_run_id") @db.Uuid
-  spendId           String   @map("spend_id") @db.Uuid
-  wireAttemptId     String   @unique(map: "site_build_provider_wire_receipt_wire_key") @map("wire_attempt_id") @db.Uuid
-  receiptDigest     String   @unique(map: "site_build_provider_wire_receipt_digest_key") @map("receipt_digest") @db.VarChar(64)
-  alias             String   @db.VarChar(120)
-  protocol          String   @db.VarChar(32)
-  channelId         Int      @map("channel_id")
-  quota             BigInt
-  inputTokens       Int      @map("input_tokens")
-  outputTokens      Int      @map("output_tokens")
-  exactCostMicrousd BigInt   @map("exact_cost_microusd")
-  upstreamIdState   String   @map("upstream_id_state") @db.VarChar(32)
-  observedAt        DateTime @map("observed_at") @db.Timestamptz(3)
-  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
-
-  wireAttempt SiteBuildProviderWireAttempt @relation(fields: [wireAttemptId, workspaceId, siteId, buildRunId], references: [id, workspaceId, siteId, buildRunId], onDelete: NoAction, onUpdate: NoAction, map: "site_build_provider_wire_receipt_scope_fkey")
-
-  @@unique([wireAttemptId, workspaceId, siteId, buildRunId], map: "site_build_provider_wire_receipt_scope_key")
-  @@index([workspaceId, buildRunId, observedAt], map: "site_build_provider_wire_receipt_workspace_run_idx")
-  @@map("site_build_provider_wire_receipt")
-}
-
-/// Durable claim made before a readback GET. A lost claim ACK consumes the
-/// sequence, preventing another process from sending a third probe.
-model SiteBuildProviderReadbackProbe {
-  id            String   @id @default(uuid()) @db.Uuid
-  workspaceId   String   @map("workspace_id") @db.Uuid
-  siteId        String   @map("site_id") @db.Uuid
-  buildRunId    String   @map("build_run_id") @db.Uuid
-  spendId       String   @map("spend_id") @db.Uuid
-  wireAttemptId String   @map("wire_attempt_id") @db.Uuid
-  sequence      Int
-  claimedAt     DateTime @default(now()) @map("claimed_at") @db.Timestamptz(3)
-
-  wireAttempt SiteBuildProviderWireAttempt               @relation(fields: [wireAttemptId, workspaceId, siteId, buildRunId], references: [id, workspaceId, siteId, buildRunId], onDelete: NoAction, onUpdate: NoAction, map: "site_build_provider_probe_wire_scope_fkey")
-  observation SiteBuildProviderReadbackProbeObservation?
-
-  @@unique([wireAttemptId, sequence], map: "site_build_provider_probe_wire_sequence_key")
-  @@unique([id, workspaceId, siteId, buildRunId], map: "site_build_provider_probe_scope_key")
-  @@index([workspaceId, buildRunId, claimedAt], map: "site_build_provider_probe_workspace_run_idx")
-  @@map("site_build_provider_readback_probe")
-}
-
-/// Append-only closed outcome for one already-claimed readback probe.
-model SiteBuildProviderReadbackProbeObservation {
-  id              String   @id @default(uuid()) @db.Uuid
-  workspaceId     String   @map("workspace_id") @db.Uuid
-  siteId          String   @map("site_id") @db.Uuid
-  buildRunId      String   @map("build_run_id") @db.Uuid
-  spendId         String   @map("spend_id") @db.Uuid
-  probeId         String   @unique(map: "site_build_provider_probe_observation_probe_key") @map("probe_id") @db.Uuid
-  phase           String   @db.VarChar(64)
-  httpStatusClass Int?     @map("http_status_class")
-  observedAt      DateTime @map("observed_at") @db.Timestamptz(3)
-  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
-
-  probe SiteBuildProviderReadbackProbe @relation(fields: [probeId, workspaceId, siteId, buildRunId], references: [id, workspaceId, siteId, buildRunId], onDelete: NoAction, onUpdate: NoAction, map: "site_build_provider_probe_observation_scope_fkey")
-
-  @@unique([probeId, workspaceId, siteId, buildRunId], map: "site_build_provider_probe_observation_scope_key")
-  @@index([workspaceId, buildRunId, observedAt], map: "site_build_provider_probe_observation_workspace_run_idx")
-  @@map("site_build_provider_readback_probe_observation")
 }
 
 /// 素材：presign→PUT 直传→commit 三步（07 §3）。active object_key 由部分唯一索引守护。
@@ -3481,7 +3310,6 @@ model Asset {
   kbDocuments                   KbDocument[]
   variants                      AssetVariant[]
   claimBridges                  BrandProfileClaimBridge[]
-  publishableClaimSnapshotItems SitePublishableClaimSnapshotItem[]
 
   @@unique([id, workspaceId, siteId], map: "asset_id_workspace_id_site_id_key")
   // active object_key 的唯一性由 migration 中 WHERE deleted_at IS NULL 的部分唯一索引保证。
@@ -3597,7 +3425,6 @@ model BrandProfile {
   taskAttempt                   SiteBuildTaskAttempt?              @relation(fields: [taskAttemptId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: NoAction, onUpdate: NoAction, map: "brand_profile_task_attempt_scope_fkey")
   evidenceRefs                  BrandProfileEvidenceRef[]
   claimBridges                  BrandProfileClaimBridge[]
-  publishableClaimSnapshotItems SitePublishableClaimSnapshotItem[]
 
   @@unique([siteId, version])
   @@unique([id, workspaceId, siteId], map: "brand_profile_id_workspace_site_key")
@@ -3627,7 +3454,6 @@ model SiteEvidenceSourceSnapshot {
 
   site                          Site                               @relation(fields: [siteId, workspaceId], references: [id, workspaceId], onDelete: Cascade, onUpdate: NoAction, map: "site_evidence_source_snapshot_site_scope_fkey")
   evidenceRefs                  BrandProfileEvidenceRef[]
-  publishableClaimSnapshotItems SitePublishableClaimSnapshotItem[]
 
   @@unique([siteId, dedupeKey], map: "site_evidence_source_snapshot_site_dedupe_key")
   @@unique([id, workspaceId, siteId, contentHash], map: "site_evidence_source_snapshot_scope_hash_key")
@@ -3655,7 +3481,6 @@ model BrandProfileEvidenceRef {
   brandProfile                  BrandProfile                       @relation(fields: [brandProfileId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: Cascade, onUpdate: NoAction, map: "brand_profile_evidence_ref_profile_scope_fkey")
   sourceSnapshot                SiteEvidenceSourceSnapshot         @relation(fields: [sourceSnapshotId, workspaceId, siteId, sourceContentHash], references: [id, workspaceId, siteId, contentHash], onDelete: NoAction, onUpdate: NoAction, map: "brand_profile_evidence_ref_source_scope_hash_fkey")
   claimBridges                  BrandProfileClaimBridge[]
-  publishableClaimSnapshotItems SitePublishableClaimSnapshotItem[]
 
   @@unique([brandProfileId, factIndex], map: "brand_profile_evidence_ref_profile_fact_key")
   @@unique([id, workspaceId, siteId, brandProfileId], map: "brand_profile_evidence_ref_scope_profile_key")
@@ -3687,7 +3512,6 @@ model BrandProfileClaimBridge {
   claim                         Claim                              @relation(fields: [claimId, workspaceId, companyProfileId], references: [id, workspaceId, companyId], onDelete: Cascade, onUpdate: NoAction, map: "brand_profile_claim_bridge_claim_scope_fkey")
   evidence                      Evidence                           @relation(fields: [evidenceId, workspaceId, claimId], references: [id, workspaceId, claimId], onDelete: Cascade, onUpdate: NoAction, map: "brand_profile_claim_bridge_evidence_scope_fkey")
   certAsset                     Asset?                             @relation(fields: [certAssetId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: NoAction, onUpdate: NoAction, map: "brand_profile_claim_bridge_cert_asset_scope_fkey")
-  publishableClaimSnapshotItems SitePublishableClaimSnapshotItem[]
 
   @@unique([workspaceId, siteId, bridgeKey], map: "brand_profile_claim_bridge_scope_key")
   @@unique([id, workspaceId, siteId], map: "brand_profile_claim_bridge_id_workspace_site_key")
@@ -3695,110 +3519,6 @@ model BrandProfileClaimBridge {
   @@unique([brandProfileId, factIndex], map: "brand_profile_claim_bridge_profile_fact_key")
   @@index([workspaceId, companyProfileId, claimId], map: "brand_profile_claim_bridge_company_claim_idx")
   @@map("brand_profile_claim_bridge")
-}
-
-/// M1-d immutable run-scoped publication input. Empty item sets are valid and
-/// force deterministic neutral copy rather than fabricated facts.
-model SitePublishableClaimSnapshot {
-  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  workspaceId      String   @map("workspace_id") @db.Uuid
-  siteId           String   @map("site_id") @db.Uuid
-  companyProfileId String   @map("company_profile_id") @db.Uuid
-  buildRunId       String   @unique(map: "site_publishable_claim_snapshot_build_run_key") @map("build_run_id") @db.Uuid
-  schemaVersion    String   @map("schema_version")
-  capturedAt       DateTime @map("captured_at")
-  snapshotDigest   String   @map("snapshot_digest") @db.VarChar(64)
-  createdAt        DateTime @default(now()) @map("created_at")
-
-  site           Site                               @relation(fields: [siteId, workspaceId, companyProfileId], references: [id, workspaceId, companyProfileId], onDelete: Cascade, onUpdate: NoAction, map: "site_publishable_claim_snapshot_site_scope_fkey")
-  companyProfile CompanyProfile                     @relation(fields: [companyProfileId, workspaceId], references: [id, workspaceId], onDelete: NoAction, onUpdate: NoAction, map: "site_publishable_claim_snapshot_company_scope_fkey")
-  buildRun       SiteBuildRun                       @relation(fields: [buildRunId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: Cascade, onUpdate: NoAction, map: "site_publishable_claim_snapshot_run_scope_fkey")
-  items          SitePublishableClaimSnapshotItem[]
-  copyBundles    SiteCopyBundle[]
-
-  @@unique([id, workspaceId, siteId], map: "site_publishable_claim_snapshot_id_workspace_site_key")
-  @@unique([id, workspaceId, siteId, companyProfileId], map: "site_publishable_claim_snapshot_scope_key")
-  @@unique([buildRunId, workspaceId, siteId], map: "site_publishable_claim_snapshot_run_scope_key")
-  @@index([workspaceId, siteId, capturedAt], map: "site_publishable_claim_snapshot_workspace_site_captured_idx")
-  @@map("site_publishable_claim_snapshot")
-}
-
-/// Frozen Claim version plus the exact R4-A2 bridge/evidence provenance selected
-/// for one publication snapshot. Current Claim state is revalidated before activation.
-model SitePublishableClaimSnapshotItem {
-  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  workspaceId       String    @map("workspace_id") @db.Uuid
-  siteId            String    @map("site_id") @db.Uuid
-  companyProfileId  String    @map("company_profile_id") @db.Uuid
-  snapshotId        String    @map("snapshot_id") @db.Uuid
-  ordinal           Int
-  claimId           String    @map("claim_id") @db.Uuid
-  claimVersion      Int       @map("claim_version")
-  factKey           String    @map("fact_key")
-  claimType         String    @map("claim_type")
-  statement         String
-  validUntil        DateTime? @map("valid_until")
-  approvedBy        String    @map("approved_by")
-  approvedAt        DateTime  @map("approved_at")
-  bridgeId          String    @map("bridge_id") @db.Uuid
-  brandProfileId    String    @map("brand_profile_id") @db.Uuid
-  evidenceRefId     String    @map("evidence_ref_id") @db.Uuid
-  evidenceId        String    @map("evidence_id") @db.Uuid
-  sourceSnapshotId  String    @map("source_snapshot_id") @db.Uuid
-  sourceContentHash String    @map("source_content_hash") @db.VarChar(64)
-  quote             String
-  quoteStart        Int       @map("quote_start")
-  quoteEnd          Int       @map("quote_end")
-  quotePrefix       String?   @map("quote_prefix")
-  quoteSuffix       String?   @map("quote_suffix")
-  certAssetId       String?   @map("cert_asset_id") @db.Uuid
-  createdAt         DateTime  @default(now()) @map("created_at")
-
-  snapshot       SitePublishableClaimSnapshot @relation(fields: [snapshotId, workspaceId, siteId, companyProfileId], references: [id, workspaceId, siteId, companyProfileId], onDelete: Cascade, onUpdate: NoAction, map: "site_publishable_claim_snapshot_item_snapshot_scope_fkey")
-  claim          Claim                        @relation(fields: [claimId, workspaceId, companyProfileId], references: [id, workspaceId, companyId], onDelete: NoAction, onUpdate: NoAction, map: "site_publishable_claim_snapshot_item_claim_scope_fkey")
-  bridge         BrandProfileClaimBridge      @relation(fields: [bridgeId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: NoAction, onUpdate: NoAction, map: "site_publishable_claim_snapshot_item_bridge_scope_fkey")
-  brandProfile   BrandProfile                 @relation(fields: [brandProfileId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: NoAction, onUpdate: NoAction, map: "site_publishable_claim_snapshot_item_profile_scope_fkey")
-  evidenceRef    BrandProfileEvidenceRef      @relation(fields: [evidenceRefId, workspaceId, siteId, brandProfileId], references: [id, workspaceId, siteId, brandProfileId], onDelete: NoAction, onUpdate: NoAction, map: "site_publishable_claim_snapshot_item_ref_scope_fkey")
-  evidence       Evidence                     @relation(fields: [evidenceId, workspaceId, claimId], references: [id, workspaceId, claimId], onDelete: NoAction, onUpdate: NoAction, map: "site_publishable_claim_snapshot_item_evidence_scope_fkey")
-  sourceSnapshot SiteEvidenceSourceSnapshot   @relation(fields: [sourceSnapshotId, workspaceId, siteId, sourceContentHash], references: [id, workspaceId, siteId, contentHash], onDelete: NoAction, onUpdate: NoAction, map: "site_publishable_claim_snapshot_item_source_scope_fkey")
-  certAsset      Asset?                       @relation(fields: [certAssetId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: NoAction, onUpdate: NoAction, map: "site_publishable_claim_snapshot_item_cert_asset_scope_fkey")
-
-  @@unique([snapshotId, claimId], map: "site_publishable_claim_snapshot_item_claim_key")
-  @@unique([snapshotId, ordinal], map: "site_publishable_claim_snapshot_item_ordinal_key")
-  @@index([workspaceId, siteId, claimId], map: "site_publishable_claim_snapshot_item_workspace_site_claim_idx")
-  @@map("site_publishable_claim_snapshot_item")
-}
-
-/// M1-d authoritative, immutable locale document. SiteSpec keeps a legacy string
-/// projection during one dual-read window, but facts/provenance live here.
-model SiteCopyBundle {
-  id                 String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  workspaceId        String   @map("workspace_id") @db.Uuid
-  siteId             String   @map("site_id") @db.Uuid
-  siteVersionId      String   @map("site_version_id") @db.Uuid
-  buildRunId         String   @map("build_run_id") @db.Uuid
-  claimSnapshotId    String   @map("claim_snapshot_id") @db.Uuid
-  taskAttemptId      String   @map("task_attempt_id") @db.Uuid
-  locale             String
-  sourceLocale       String   @map("source_locale")
-  status             String
-  schemaVersion      String   @map("schema_version")
-  slotCatalogVersion String   @map("slot_catalog_version")
-  inputHash          String   @map("input_hash") @db.VarChar(64)
-  bundleDigest       String   @map("bundle_digest") @db.VarChar(64)
-  document           Json
-  createdAt          DateTime @default(now()) @map("created_at")
-
-  site          Site                         @relation(fields: [siteId, workspaceId], references: [id, workspaceId], onDelete: Cascade, onUpdate: NoAction, map: "site_copy_bundle_site_scope_fkey")
-  siteVersion   SiteVersion                  @relation(fields: [siteVersionId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: Cascade, onUpdate: NoAction, map: "site_copy_bundle_version_scope_fkey")
-  buildRun      SiteBuildRun                 @relation(fields: [buildRunId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: Cascade, onUpdate: NoAction, map: "site_copy_bundle_run_scope_fkey")
-  claimSnapshot SitePublishableClaimSnapshot @relation(fields: [claimSnapshotId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: NoAction, onUpdate: NoAction, map: "site_copy_bundle_snapshot_scope_fkey")
-  taskAttempt   SiteBuildTaskAttempt         @relation(fields: [taskAttemptId, workspaceId, siteId], references: [id, workspaceId, siteId], onDelete: NoAction, onUpdate: NoAction, map: "site_copy_bundle_attempt_scope_fkey")
-
-  @@unique([siteVersionId, locale], map: "site_copy_bundle_version_locale_key")
-  @@index([workspaceId, siteId, locale], map: "site_copy_bundle_workspace_site_locale_idx")
-  @@index([buildRunId], map: "site_copy_bundle_build_run_idx")
-  @@map("site_copy_bundle")
 }
 
 // ---------------------------------------------------------------------------
@@ -4713,31 +4433,6 @@ model ContactEnrichmentExecutionStep {
   @@unique([executionId, slotKey], map: "contact_enrichment_execution_step_execution_slot_key_key")
   @@index([workspaceId, executionId], map: "contact_enrichment_execution_step_workspace_execution_idx")
   @@map("contact_enrichment_execution_step")
-}
-
-/// 异步租户数据导出作业（MT-P1）：单空间隔离 + 24h TTL 过期。
-/// 导出文件落对象存储 ws/{workspace_id}/exports/{export_id}.{ext}，不存公网 URL。
-model DataExportJob {
-  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  workspaceId String    @map("workspace_id") @db.Uuid
-  requestedBy String    @map("requested_by") @db.Uuid
-  scope       String    @db.VarChar(32)
-  format      String    @db.VarChar(16)
-  status      String    @default("pending") @db.VarChar(24)
-  objectKey   String?   @map("object_key") @db.VarChar(256)
-  contentType String?   @map("content_type") @db.VarChar(120)
-  filename    String?   @db.VarChar(255)
-  byteSize    BigInt?   @map("byte_size")
-  rowCount    Int?      @map("row_count")
-  errorCode   String?   @map("error_code") @db.VarChar(120)
-  expiresAt   DateTime? @map("expires_at") @db.Timestamptz(3)
-  completedAt DateTime? @map("completed_at") @db.Timestamptz(3)
-  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(3)
-
-  @@index([workspaceId, createdAt(sort: Desc), id(sort: Desc)], map: "data_export_job_workspace_created_id_idx")
-  @@index([status, expiresAt], map: "data_export_job_status_expires_idx")
-  @@map("data_export_job")
 }
 
 /// 整工作空间物理离网清理回执（MT-P1）：无 FK 指向 workspace，清理完成后仍保留非 PII 审计回执。

@@ -7,16 +7,10 @@
 // （GENERIC_OPERATION_ARTIFACT_SUBJECT_TYPES，2026-10-14 方案 A），它不是 DSR 主体，不在此列。
 export const DELETION_SUBJECT_TYPES = ['contact', 'company'] as const;
 export type DeletionSubjectType = (typeof DELETION_SUBJECT_TYPES)[number];
-/** Internal-only subject for seller document cleanup; never accepted by the public API. */
+/** Deletion workflow subjects include internal seller document cleanup and historical requests. */
 export type DeletionWorkflowSubjectType = DeletionSubjectType | 'seller_document';
 
-export const DELETION_STATUSES = ['RECEIVED', 'FROZEN', 'ERASING', 'COMPLETED', 'FAILED'] as const;
-export type DeletionStatus = (typeof DELETION_STATUSES)[number];
-
-export const DELETION_REASONS = ['erasure', 'objection', 'legal', 'manual'] as const;
-export type DeletionReason = (typeof DELETION_REASONS)[number];
-
-/** 冻结阶段写入的禁联项（对外动作第一道闸；删除期间与删除后都禁止该主体再入库/再触达）。 */
+/** 冻结阶段写入的禁联项，阻止主体重新入库或被触达。 */
 export interface SuppressionEntry {
   // contact_key = person-level 禁联键（盲化 HMAC，email-独立）——被擦除的具名人即便换邮箱/无邮箱
   // 再被发现也命中禁联而不再入库。suppression_record.type 为自由字符串列，新增值零迁移。

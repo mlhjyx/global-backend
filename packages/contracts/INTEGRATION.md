@@ -82,7 +82,7 @@
      - `attributes.wikidata.*` —— 商业事实：`industries`/`products`/`employees`/`inception_year`/`parent_name`/`subsidiary_count`/`lei`/`isin`/`stock_exchange`/`headquarters`/`website`
      - 每字段带 `field_evidence`（`license=public`，`provider_key` 标来源，含 GLEIF/Wikidata 记录 URL）；两源的 `lei` 可交叉验证
 5. 高价值企业按需补联系人：`POST /canonical-companies/:id/discover-contacts`；邮箱验证：`POST /contact-points/:id/verify`
-6. 禁联名单：`POST|GET|DELETE /suppressions`（domain/email/company_name；即时生效）
+6. 公司物化、联系人补强、资格判断及人工采纳均按工作空间的禁联记录拦截。
 
 ### 阶段 3：验证评分（Qualify）
 

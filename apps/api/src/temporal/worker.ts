@@ -78,7 +78,6 @@ import { createManagedContactEnrichmentSafety } from "../enrichment/safety/conta
 import { TaxonomyResolver } from "../discovery/taxonomy-resolver";
 import { UNDERSTANDING_TASK_QUEUE } from "./understanding.constants";
 import { createWorkspacePurgeActivities } from "./workspace-purge.activities";
-import { createDataExportActivities } from "./data-export.activities";
 import { startLangfuseRuntimeTelemetry } from "../model-runtime";
 import { resolveRuntimeSettings } from "../runtime/runtime-environment";
 import { loadRuntimeReleaseIdentity } from "../runtime/runtime-release-identity";
@@ -538,7 +537,7 @@ async function main(): Promise<void> {
         taxonomy,
         ownerDb: workerOpsDb,
       }),
-      // 收口⑥ PR-B 删除编排（GDPR Art.17，on-demand：DeletionService 按 deletion_request 触发 deletionWorkflow）
+      // 收口⑥ PR-B 删除编排（GDPR Art.17，on-demand：按 deletion_request 触发 deletionWorkflow）
       ...createDeletionActivities({ prisma }),
       ...createPersonalArtifactCleanupActivities({
         service: personalArtifactCleanupService,
@@ -554,7 +553,6 @@ async function main(): Promise<void> {
       }),
       ...createMeasurementActivities({ ownerDb: workerOpsDb }),
       ...createWorkspacePurgeActivities({ prisma, personalArtifactCleanupPort: personalArtifactCleanupRuntime.port }),
-      ...createDataExportActivities({ prisma }),
     },
   };
   const worker = await Worker.create({

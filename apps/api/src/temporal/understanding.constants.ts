@@ -43,7 +43,7 @@ export const CONTACT_WEEKLY_REPORT_WORKFLOW = 'contactWeeklyReportWorkflow';
 export const CONTACT_WEEKLY_REPORT_SCHEDULE_ID = 'contact-weekly-report';
 export const RAW_RETENTION_SWEEP_WORKFLOW = 'rawRetentionSweepWorkflow';
 export const RAW_RETENTION_SWEEP_SCHEDULE_ID = 'raw-source-retention';
-// 收口⑥ PR-B：删除编排（on-demand，非 Schedule；DeletionService 按 deletion_request 触发）
+// 收口⑥ PR-B：删除编排（on-demand，非 Schedule；按 deletion_request 触发）
 export const DELETION_WORKFLOW = 'deletionWorkflow';
 /** B3（审计 F2）：stale-run 看门狗——RUNNING 超过租约+余量的 discovery_run 自动收尾。 */
 export const DISCOVERY_STALE_RUN_SWEEP_WORKFLOW = 'staleRunSweepWorkflow';
@@ -55,4 +55,3 @@ export const SELLER_DOCUMENT_PENDING_CLEANUP_WORKFLOW =
 export const SELLER_DOCUMENT_PENDING_CLEANUP_SCHEDULE_ID =
   'seller-document-pending-cleanup';
 export const WORKSPACE_PURGE_WORKFLOW = 'workspacePurgeWorkflow';
-export const DATA_EXPORT_WORKFLOW = 'dataExportWorkflow';

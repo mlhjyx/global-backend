@@ -24,7 +24,9 @@ logins=(
 )
 for login in "${logins[@]}"; do
   if [[ ! "${login}" =~ ^[a-z][a-z0-9_]{2,62}$ ]] ||
-    [[ "${login}" == "app_user" || "${login}" == "global" ]]; then
+    [[ "${login}" == "app_user" || "${login}" == "global" ||
+       "${login}" == "runtime_platform_worker" || "${login}" == "runtime_platform_worker_login" ||
+       "${login}" == "site_build_provider_wire" ]]; then
     echo "runtime lease login names must be distinct bounded service principals" >&2
     exit 1
   fi
@@ -104,15 +106,15 @@ SELECT format(
 ) \gexec
 
 SELECT format(
-  'REVOKE runtime_api, runtime_worker, runtime_platform_worker, runtime_outbox_relay FROM %I',
+  'REVOKE runtime_api, runtime_worker, runtime_outbox_relay FROM %I',
   :'api_login'
 ) \gexec
 SELECT format(
-  'REVOKE runtime_api, runtime_worker, runtime_platform_worker, runtime_outbox_relay FROM %I',
+  'REVOKE runtime_api, runtime_worker, runtime_outbox_relay FROM %I',
   :'worker_login'
 ) \gexec
 SELECT format(
-  'REVOKE runtime_api, runtime_worker, runtime_platform_worker, runtime_outbox_relay FROM %I',
+  'REVOKE runtime_api, runtime_worker, runtime_outbox_relay FROM %I',
   :'relay_login'
 ) \gexec
 

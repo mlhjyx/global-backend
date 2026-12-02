@@ -5,14 +5,11 @@ import {
   NotFoundException,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
 import { formatChannelRecordListItem } from './channel-records';
 import { parseChannelRecordReview, writeChannelRecordReview, type ChannelRecordReviewInput } from './channel-record-review';
 import { recordChannelRunInTransaction } from './channel-run-recorder';
 import { PrismaService } from '../prisma/prisma.service';
 import { RequestContext } from '../auth/request-context';
-import { companyIdentity } from '../discovery/identity';
-import { companyMatchesSuppression } from '../discovery/suppression-value';
 import {
   CHANNEL_CATEGORIES,
   CHANNEL_MODES,
@@ -47,14 +44,6 @@ import {
   type ChannelPolicyViolation,
   type ChannelSourcePolicyDraft,
 } from './channel-source-policy';
-import {
-  buildImportRows,
-  parseCsv,
-  validateImportMapping,
-  ImportCsvError,
-  type ImportMapping,
-} from './channel-import';
-
 type ChannelRow = {
   id: string;
   name: string;
@@ -84,7 +73,7 @@ type ChannelRow = {
 };
 
 function badConfig(error: unknown): never {
-  if (error instanceof ChannelConfigError || error instanceof ImportCsvError) {
+  if (error instanceof ChannelConfigError) {
     throw new BadRequestException({ error: { code: error.code, message: error.message } });
   }
   throw error;
@@ -127,7 +116,7 @@ function channelView(row: ChannelRow & { runs?: Array<Record<string, unknown>> }
 }
 
 /**
- * M1 渠道数据源平台：平台级渠道注册 + 租户启用 + 导入通道端到端 + 运行统计/自动停用。
+ * M1 渠道数据源平台：平台级渠道注册、运行统计和自动停用。
  */
 @Injectable()
 export class ChannelService {
@@ -523,238 +512,6 @@ export class ChannelService {
     return { ...channelView(row), manifest: row.manifest ?? null, auth, sourcePolicy };
   }
 
-  /** 租户可见的已批准渠道（含本 workspace 是否已启用）。 */
-  async listAvailable(ctx: RequestContext) {
-    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      const channels = await tx.sourceChannel.findMany({
-        where: { status: 'ENABLED' },
-        orderBy: { name: 'asc' },
-      });
-      const enablements = await tx.sourceChannelEnablement.findMany({
-        where: { workspaceId: ctx.workspaceId },
-        select: { channelId: true },
-      });
-      const enabled = new Set(enablements.map((row) => row.channelId));
-      return channels.map((channel) => ({
-        ...channelView(channel),
-        config: undefined,
-        enabled: enabled.has(channel.id),
-      }));
-    });
-  }
-
-  async enableChannel(ctx: RequestContext, channelId: string) {
-    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      const channel = await tx.sourceChannel.findUnique({ where: { id: channelId }, select: { id: true, status: true } });
-      if (!channel) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'channel not found' } });
-      if (channel.status !== 'ENABLED') {
-        throw new ConflictException({ error: { code: 'CHANNEL_NOT_APPROVED', message: 'only approved (ENABLED) channels can be enabled' } });
-      }
-      await tx.sourceChannelEnablement.upsert({
-        where: {
-          workspaceId_channelId: { workspaceId: ctx.workspaceId, channelId: channel.id },
-        },
-        update: {},
-        create: { workspaceId: ctx.workspaceId, channelId: channel.id, enabledBy: ctx.userId },
-      });
-      return { channelId: channel.id, enabled: true };
-    });
-  }
-
-  async disableChannel(ctx: RequestContext, channelId: string) {
-    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      await tx.sourceChannelEnablement.deleteMany({
-        where: { workspaceId: ctx.workspaceId, channelId },
-      });
-      return { channelId, enabled: false };
-    });
-  }
-
-  /** 导入预览：解析 + 映射校验 + 去重/抑制命中（不写库）。 */
-  async previewImport(
-    ctx: RequestContext,
-    input: { csv?: unknown; mapping?: unknown },
-  ) {
-    try {
-      const csv = typeof input.csv === 'string' ? input.csv : '';
-      const parsed = parseCsv(csv);
-      const mapping = validateImportMapping(parsed.headers, input.mapping);
-      const built = buildImportRows(parsed.headers, parsed.rows, mapping);
-      const keys = built.rows.map(
-        (row) => companyIdentity({ name: row.name, domain: row.domain, country: row.country }).dedupeKey,
-      );
-      const { existing, suppressed } = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-        const existing = await tx.canonicalCompany.findMany({
-          where: { dedupeKey: { in: [...new Set(keys)] } },
-          select: { dedupeKey: true },
-        });
-        const suppressionRows = await tx.suppressionRecord.findMany({
-          where: { type: { in: ['domain', 'company_name'] } },
-          select: { type: true, value: true },
-        });
-        const suppressed = built.rows.filter((row) =>
-          companyMatchesSuppression(suppressionRows, { name: row.name, domain: row.domain }),
-        ).length;
-        return { existing, suppressed };
-      });
-      const existingKeys = new Set(existing.map((row) => row.dedupeKey));
-      const duplicate = keys.filter((key) => existingKeys.has(key)).length;
-      return {
-        headers: parsed.headers,
-        mapping,
-        totalRows: parsed.rows.length,
-        validRows: built.rows.length,
-        invalid: built.invalid.slice(0, 50),
-        invalidCount: built.invalid.length,
-        preview: { duplicate, suppressed },
-        sample: built.rows.slice(0, 10).map((row) => ({
-          rowNumber: row.rowNumber,
-          name: row.name,
-          domain: row.domain ?? null,
-          country: row.country ?? null,
-          industry: row.industry ?? null,
-        })),
-      };
-    } catch (error) {
-      badConfig(error);
-    }
-  }
-
-  /** 导入提交：写 imported_buyer + 物化 canonical（私有池）+ 渠道 sighting（幂等按 dedupeKey）。 */
-  async importBuyers(
-    ctx: RequestContext,
-    input: { csv?: unknown; mapping?: unknown; channelId?: unknown },
-  ) {
-    let parsed: ReturnType<typeof parseCsv>;
-    let mapping: ImportMapping;
-    let built: ReturnType<typeof buildImportRows>;
-    try {
-      parsed = parseCsv(typeof input.csv === 'string' ? input.csv : '');
-      mapping = validateImportMapping(parsed.headers, input.mapping);
-      built = buildImportRows(parsed.headers, parsed.rows, mapping);
-    } catch (error) {
-      badConfig(error);
-    }
-    const channelId = typeof input.channelId === 'string' ? input.channelId : undefined;
-    const batchId = randomUUID();
-
-    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      if (channelId) {
-        const channel = await tx.sourceChannel.findUnique({ where: { id: channelId }, select: { status: true } });
-        if (!channel || channel.status !== 'ENABLED') {
-          throw new ConflictException({ error: { code: 'CHANNEL_NOT_APPROVED', message: 'channel must be ENABLED to receive imports' } });
-        }
-      }
-      const suppressionRows = await tx.suppressionRecord.findMany({
-        where: { type: { in: ['domain', 'company_name'] } },
-        select: { type: true, value: true },
-      });
-      let materialized = 0;
-      let duplicates = 0;
-      let suppressed = 0;
-      const seenKeys = new Set<string>();
-      for (const row of built.rows) {
-        const identity = companyIdentity({ name: row.name, domain: row.domain, country: row.country });
-        const rawRow = row.raw as never;
-        if (companyMatchesSuppression(suppressionRows, { name: row.name, domain: row.domain })) {
-          suppressed += 1;
-          await tx.importedBuyer.create({
-            data: {
-              workspaceId: ctx.workspaceId,
-              batchId,
-              ...(channelId ? { channelId } : {}),
-              rowNumber: row.rowNumber,
-              rawRow,
-              dedupeKey: identity.dedupeKey,
-              status: 'SUPPRESSED',
-            },
-          });
-          continue;
-        }
-        if (seenKeys.has(identity.dedupeKey)) {
-          duplicates += 1;
-          await tx.importedBuyer.create({
-            data: {
-              workspaceId: ctx.workspaceId,
-              batchId,
-              ...(channelId ? { channelId } : {}),
-              rowNumber: row.rowNumber,
-              rawRow,
-              dedupeKey: identity.dedupeKey,
-              status: 'DUPLICATE',
-            },
-          });
-          continue;
-        }
-        seenKeys.add(identity.dedupeKey);
-        const existing = await tx.canonicalCompany.findUnique({
-          where: { workspaceId_dedupeKey: { workspaceId: ctx.workspaceId, dedupeKey: identity.dedupeKey } },
-          select: { id: true },
-        });
-        if (existing) {
-          duplicates += 1;
-          await tx.importedBuyer.create({
-            data: {
-              workspaceId: ctx.workspaceId,
-              batchId,
-              ...(channelId ? { channelId } : {}),
-              rowNumber: row.rowNumber,
-              rawRow,
-              dedupeKey: identity.dedupeKey,
-              status: 'DUPLICATE',
-              canonicalCompanyId: existing.id,
-            },
-          });
-          continue;
-        }
-        const company = await tx.canonicalCompany.create({
-          data: {
-            workspaceId: ctx.workspaceId,
-            name: row.name,
-            domain: row.domain ?? null,
-            country: row.country ?? null,
-            industry: row.industry ?? null,
-            attributes: {} as never,
-            dedupeKey: identity.dedupeKey,
-            status: 'NEW',
-          },
-          select: { id: true },
-        });
-        await tx.companyChannelSighting.create({
-          data: {
-            workspaceId: ctx.workspaceId,
-            companyId: company.id,
-            ...(channelId ? { channelId } : {}),
-            externalRef: `import:${batchId}:${row.rowNumber}`,
-            seenAt: new Date(),
-          },
-        });
-        await tx.importedBuyer.create({
-          data: {
-            workspaceId: ctx.workspaceId,
-            batchId,
-            ...(channelId ? { channelId } : {}),
-            rowNumber: row.rowNumber,
-            rawRow,
-            dedupeKey: identity.dedupeKey,
-            status: 'MATERIALIZED',
-            canonicalCompanyId: company.id,
-          },
-        });
-        materialized += 1;
-      }
-      return {
-        batchId,
-        totalRows: parsed.rows.length,
-        validRows: built.rows.length,
-        materialized,
-        duplicates,
-        suppressed,
-        invalidCount: built.invalid.length,
-      };
-    });
-  }
-
   /** 渠道运行收尾：落 source_channel_run，失败率 >30% 记 streak，连续 3 轮自动停用。 */
   async recordChannelRun(input: {
     channelId: string;
@@ -930,23 +687,5 @@ export class ChannelService {
       }
     }
     return counts;
-  }
-
-  async listImportedBuyers(ctx: RequestContext, batchId: string) {
-    const rows = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-      tx.importedBuyer.findMany({
-        where: { batchId },
-        orderBy: { rowNumber: 'asc' },
-        take: 2000,
-      }),
-    );
-    return rows.map((row) => ({
-      id: row.id,
-      rowNumber: row.rowNumber,
-      status: row.status,
-      dedupeKey: row.dedupeKey,
-      canonicalCompanyId: row.canonicalCompanyId,
-      rawRow: row.rawRow,
-    }));
   }
 }

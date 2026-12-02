@@ -68,18 +68,6 @@
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
     },
     {
-      "statement": "ALTER TABLE \"pack_draft\" DROP CONSTRAINT \"pack_draft_package_fkey\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"pack_enablement\" DROP CONSTRAINT \"pack_enablement_package_fkey\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
       "statement": "ALTER TABLE \"pack_version\" DROP CONSTRAINT \"pack_version_package_fkey\";",
       "owner": "P5c-BE-30",
       "expiresAt": "2027-01-31",
@@ -153,12 +141,6 @@
     },
     {
       "statement": "ALTER TABLE \"skill_version\" DROP CONSTRAINT \"skill_version_package_workspace_fkey\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"source_channel_enablement\" DROP CONSTRAINT \"source_channel_enablement_channel_fkey\";",
       "owner": "P5c-BE-30",
       "expiresAt": "2027-01-31",
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
@@ -248,36 +230,6 @@
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
     },
     {
-      "statement": "ALTER TABLE \"site_build_provider_readback_probe\" ALTER COLUMN \"id\" DROP DEFAULT;",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"site_build_provider_readback_probe_observation\" RENAME CONSTRAINT \"site_build_provider_probe_observation_pkey\" TO \"site_build_provider_readback_probe_observation_pkey\", ALTER COLUMN \"id\" DROP DEFAULT;",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"site_build_provider_wire_attempt\" ALTER COLUMN \"id\" DROP DEFAULT;",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"site_build_provider_wire_receipt\" ALTER COLUMN \"id\" DROP DEFAULT;",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"source_channel_enablement\" ALTER COLUMN \"created_at\" SET DATA TYPE TIMESTAMP(3);",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
       "statement": "ALTER TABLE \"suppression_decision\" ALTER COLUMN \"id\" DROP DEFAULT;",
       "owner": "P5c-BE-30",
       "expiresAt": "2027-01-31",
@@ -308,12 +260,6 @@
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
     },
     {
-      "statement": "DROP TABLE \"eval_receipt\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
       "statement": "DROP TABLE \"execution_domain_ack\";",
       "owner": "P5c-BE-30",
       "expiresAt": "2027-01-31",
@@ -327,18 +273,6 @@
     },
     {
       "statement": "DROP TABLE \"pack_activation\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "DROP TABLE \"pack_draft\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "DROP TABLE \"pack_enablement\";",
       "owner": "P5c-BE-30",
       "expiresAt": "2027-01-31",
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
@@ -399,12 +333,6 @@
     },
     {
       "statement": "ALTER TABLE \"seller_document_chunk\" ADD CONSTRAINT \"seller_document_chunk_document_id_fkey\" FOREIGN KEY (\"document_id\") REFERENCES \"seller_document\"(\"id\") ON DELETE CASCADE ON UPDATE CASCADE;",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER TABLE \"source_channel_enablement\" ADD CONSTRAINT \"source_channel_enablement_channel_id_fkey\" FOREIGN KEY (\"channel_id\") REFERENCES \"source_channel\"(\"id\") ON DELETE CASCADE ON UPDATE CASCADE;",
       "owner": "P5c-BE-30",
       "expiresAt": "2027-01-31",
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
@@ -489,18 +417,6 @@
     },
     {
       "statement": "ALTER INDEX \"run_shadow_diff_workspace_created_idx\" RENAME TO \"run_shadow_diff_workspace_id_created_at_idx\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER INDEX \"source_channel_enablement_workspace_channel_key\" RENAME TO \"source_channel_enablement_workspace_id_channel_id_key\";",
-      "owner": "P5c-BE-30",
-      "expiresAt": "2027-01-31",
-      "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
-    },
-    {
-      "statement": "ALTER INDEX \"source_channel_enablement_workspace_idx\" RENAME TO \"source_channel_enablement_workspace_id_idx\";",
       "owner": "P5c-BE-30",
       "expiresAt": "2027-01-31",
       "reason": "SQL-only structure pre-dating the drift gate (ch08 \u00a73.1.7)"
