@@ -184,6 +184,46 @@ export function normalizeDirectoryWebsiteDomain(
   return host;
 }
 
+/** Recover a member-name hyperlink even when the extractor omitted the website.
+ * Generic "Visit Website" links need an extractor binding and a host present on the page.
+ * An ambiguous name or an email domain alone is never a website.
+ */
+export function directoryMemberWebsites(markdown: string, sourceDomain: string, memberNames: readonly string[]) {
+  const nameKey = (name: string) => name.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim();
+  const names = new Set(memberNames.map(nameKey));
+  const byName = new Map<string, Set<string>>();
+  const seen = new Set<string>();
+  let card: string | undefined;
+  for (const line of markdown.split('\n')) {
+    const heading = /^#{1,6}\s+(.+)/u.exec(line)?.[1]?.trim();
+    if (heading && !/^(?:website|contact details)$/iu.test(heading)) {
+      const key = nameKey(heading);
+      card = names.has(key) ? key : undefined;
+    }
+    for (const match of line.matchAll(/\[([^\]\n]{1,200})\]\((https?:\/\/[^\s)]+)\)/giu)) {
+      const domain = normalizeDirectoryWebsiteDomain(match[2], sourceDomain);
+      if (!domain) continue;
+      seen.add(domain);
+      const label = nameKey(match[1]!);
+      const key = names.has(label) ? label : /^(?:visit (?:our )?website|website)$/iu.test(label) ? card : undefined;
+      if (!key) continue;
+      const matches = byName.get(key) ?? new Set<string>();
+      matches.add(domain);
+      byName.set(key, matches);
+    }
+    for (const match of line.matchAll(/(?<![\w@./-])(?:https?:\/\/)?((?:[a-z0-9-]+\.)+[a-z]{2,})(?![\w@.-])/giu)) {
+      const domain = normalizeDirectoryWebsiteDomain(match[1], sourceDomain);
+      if (domain) seen.add(domain);
+    }
+  }
+  return (name: string, extracted?: string): string | undefined => {
+    const links = byName.get(nameKey(name));
+    if (links) return links.size === 1 ? [...links][0] : undefined;
+    const domain = normalizeDirectoryWebsiteDomain(extracted, sourceDomain);
+    return domain && seen.has(domain) ? domain : undefined;
+  };
+}
+
 /**
  * 判定名录抽取条目是否为协会自身、赞助商或导航栏/页脚/按钮噪声。
  */

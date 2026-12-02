@@ -9411,6 +9411,19 @@
                                   "type": "integer",
                                   "minimum": 0
                                 },
+                                "querySegments": {
+                                  "type": "object",
+                                  "description": "已完成或放弃的冻结查询序号与买家分段。",
+                                  "additionalProperties": {
+                                    "type": "string",
+                                    "enum": [
+                                      "product_channel",
+                                      "application_channel",
+                                      "oem_integrator",
+                                      "end_user"
+                                    ]
+                                  }
+                                },
                                 "bySource": {
                                   "type": "array",
                                   "items": {

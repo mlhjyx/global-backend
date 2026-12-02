@@ -285,7 +285,7 @@ function localizedBaseCategoryTerms(
   language: SearchLanguage,
 ): string[] {
   const filters = query.filters ?? {};
-  const solarCategories = detectSolarChannelCategories(query);
+  const solarCategories = filters.buyer_segment ? [] : detectSolarChannelCategories(query);
   if (solarCategories.length > 0) {
     const vocab = SOLAR_CATEGORY_TERMS[language] ?? SOLAR_CATEGORY_TERMS.en;
     const anchors = productSearchAnchors(query);

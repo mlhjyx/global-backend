@@ -1,3 +1,4 @@
+import { buyerSegment } from '../discovery/buyer-segments';
 import { directProductTerms, productTopics, readProductIntent, withProductIntent } from '../discovery/product-intent';
 import { canonicalDigest } from '../model-runtime/context-engine';
 import { isDeepStrictEqual } from 'node:util';
@@ -118,7 +119,7 @@ import {
 } from '../discovery/discovery-query-receipt';
 import {
   countLoss, EXHAUSTION_REASONS, queryLossFromStats, recordProviderLoss,
-  recordSkippedQuery, sourceLoss, type ExhaustedQuery,
+  recordQuerySegment, recordSkippedQuery, sourceLoss, type ExhaustedQuery,
 } from '../discovery/discovery-query-loss';
 import { mergeDiscoveryQueryDiagnostics } from '../discovery/discovery-query-diagnostics';
 import { discoveryV3WatchdogReason, finalizeDiscoveryV3 } from '../discovery/discovery-v3-terminal';
@@ -934,6 +935,7 @@ export function createDiscoveryActivities(deps: {
         : await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
             deps.providers.routeCompanyDiscovery(tx as never, sourceClass),
           );
+      const segment = buyerSegment(args.query.filters?.buyer_segment);
       const adapters = narrowBySourceHints(args.query.filters, classAdapters, (adapter) => adapter.key);
       if (adapters.length > MAX_DISCOVERY_PROVIDER_ADAPTERS) {
         throw discoveryControlFailure('DISCOVERY_PROVIDER_COUNT_LIMIT');
@@ -971,6 +973,7 @@ export function createDiscoveryActivities(deps: {
           decisionType: AGENT_DECISION_TYPES.sourceRoute,
           discriminator: traceDiscriminator,
           chosenOption: {
+            ...(segment ? { buyerSegment: segment } : {}),
             sourceClass,
             sources: adapters.map((adapter) => adapter.key),
           },
@@ -1193,6 +1196,7 @@ export function createDiscoveryActivities(deps: {
         });
         if (!liveClaim) throw ApplicationFailure.nonRetryable('DISCOVERY_QUERY_CLAIM_CLOSED', 'DISCOVERY_QUERY_CLAIM_CLOSED');
         const loss = queryLossFromStats(isPlainRecord(lockedRun.stats) ? lockedRun.stats : {});
+        recordQuerySegment(loss, receiptIdentity.queryOrdinal, args.query.filters);
         for (const rejection of routeRejections) {
           countLoss(sourceLoss(loss, sourceClass, rejection.candidateRef), 'skipped', rejection.rejectReason);
         }
@@ -3218,6 +3222,7 @@ export function createDiscoveryActivities(deps: {
           const newlyClosed = new Set(closed.map(row => row.operation_key));
           for (const { ordinal, reason } of exhausted) {
             if (newlyClosed.has(keys[ordinal]!)) {
+              recordQuerySegment(loss, ordinal, plan[ordinal]!.filters);
               countLoss(sourceLoss(loss, plan[ordinal]!.source_class, null), 'abandoned', reason);
               loss.abandonedQueries++;
             }

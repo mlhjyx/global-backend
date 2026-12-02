@@ -31,6 +31,8 @@ import {
   MAX_ENRICH_VERIFICATION_CALLS_PER_ADDRESS,
 } from './execution-envelope';
 import { MAX_FINDER_ATTEMPTS } from '../enrichment/waterfall/enrich-contact-email';
+import { queryDiagnosticsForRead } from './discovery-query-diagnostics';
+import { SEGMENT_EVIDENCE } from './buyer-segments';
 import { LawfulBasisKind } from './provider-contract';
 import {
   ApiExecutionBudgetGrant,
@@ -476,6 +478,8 @@ export class DiscoveryController {
             type: 'object', description: 'L0 已写入的损失计数；历史运行可缺省。',
             required: ['abandonedQueries', 'bySource'], properties: {
               abandonedQueries: LOSS_COUNT,
+              querySegments: { type: 'object', description: '已完成或放弃的冻结查询序号与买家分段。',
+                additionalProperties: { type: 'string', enum: Object.keys(SEGMENT_EVIDENCE) } },
               bySource: { type: 'array', items: {
                 type: 'object', required: ['sourceClass', 'providerKey', 'skipped', 'zeroYield', 'abandoned', 'rateLimitDeferrals'],
                 properties: {
@@ -510,7 +514,7 @@ export class DiscoveryController {
       planId: run.planId,
       icpId: run.icpId,
       status: run.status,
-      stats: run.stats,
+      stats: queryDiagnosticsForRead(run.stats),
       taskRef: run.taskRef ?? null,
       phases: run.phases ?? null,
       mode: run.mode,

@@ -1,5 +1,5 @@
 import { keepControlledTerms } from '../source-payload-mapping';
-import { anchorProductSearch, productSearchAnchors } from '../product-intent';
+import { anchorProductSearch, productSearchAnchors, supplementarySearchAnchors } from '../product-intent';
 import { collectWebsitePersonalEmails } from './website-mailbox';
 import { normalizeCompanyNameTypography as companyName } from '../company-name-format';
 import { readBuyerProcurementScenario } from '../buyer-procurement-scenarios';
@@ -979,6 +979,7 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
     .map((t) => t.trim())
     .filter((t, i, a) => t.length > 0 && a.indexOf(t) === i);
   const roleTerms = tradeRoleTerms(tradeRoleFor(query), language);
+  const sniperAnchors = supplementarySearchAnchors(query);
   const sniperQueries = buildEcosystemSniperQueries({
     competitorBrands: arr(f.competitor_brands),
     ecosystemBrands: arr(f.ecosystem_brands),
@@ -988,12 +989,13 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   })
     .map((q) => q.trim())
     .filter(Boolean)
-    .map((q) => anchorProductSearch(q, anchors))
+    .map((q) => anchorProductSearch(q, sniperAnchors))
     .filter((q, i, a) => q.length > 3 && a.indexOf(q) === i);
   if (!terms.length) return sniperQueries.slice(0, MAX_SEARCHES_PER_QUERY);
 
   const scenario = readBuyerProcurementScenario(f);
   const baseQueries = (
+    f.buyer_segment === 'oem_integrator' || f.buyer_segment === 'end_user' ||
     scenario === 'factory_direct' || scenario === 'equipment_integration'
       ? (keywords.length ? keywords : products).slice(0, 2)
       : roleTerms.length

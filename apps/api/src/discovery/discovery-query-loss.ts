@@ -1,3 +1,4 @@
+import { buyerSegment, type BuyerSegment } from './buyer-segments';
 import type { DiscoveryResult, RateLimitDeferrals } from './provider-contract';
 import type { DiscoveryQuerySkipReason } from './discovery-query-skip';
 
@@ -25,11 +26,17 @@ export interface SourceLoss {
 export interface QueryLoss {
   abandonedQueries: number;
   bySource: SourceLoss[];
+  querySegments?: Record<string, BuyerSegment>;
 }
 
 /** Mutated only inside the transaction that first commits the receipt or abandonment. */
 export function queryLossFromStats(stats: Record<string, unknown>): QueryLoss {
   return (stats.queryLoss as QueryLoss | undefined) ?? { abandonedQueries: 0, bySource: [] };
+}
+
+export function recordQuerySegment(loss: QueryLoss, ordinal: number, filters: Record<string, unknown>): void {
+  const segment = buyerSegment(filters.buyer_segment);
+  if (segment) (loss.querySegments ??= {})[String(ordinal)] = segment;
 }
 
 export function sourceLoss(loss: QueryLoss, sourceClass: string, providerKey: string | null): SourceLoss {

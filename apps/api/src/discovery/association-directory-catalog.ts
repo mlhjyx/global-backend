@@ -1,7 +1,7 @@
 /**
- * 光伏与可再生能源行业协会公开会员名录目录（8 个目标市场 DE/MY/GB/CA/BR/NL/TR/AU + 泛欧 EU）。
+ * 已逐站核实的行业协会公开会员名录。
  *
- * 准入原则（2026-11-27 逐站 curl 实测核验）：
+ * 准入原则（日期与依据见各条目）：
  *  - 仅收录公开无需登录、HTTP 200 可达、robots.txt 允许抓取、ToS/Legal 无禁止抓取或禁商用条款、
  *    且无 Cloudflare/验证码反爬拦截的企业会员名录；
  *  - 逐域登记至 `source_policy`（`sourceType='association'`, `personalData=false`, `allowedPurpose=['discovery']`），
@@ -9,6 +9,7 @@
  *  - 单国名录提供确定性 `countryIso` 供清洗层补齐缺失国别；泛欧名录标为 `'EU'`，绝不猜测单国。
  */
 import { normalizeDomain } from './identity';
+import { hasSolarProduct } from './product-intent';
 
 export type AssociationDirectoryCountryIso =
   | 'DE'
@@ -34,6 +35,8 @@ export interface AssociationDirectoryEntry {
   readonly selfRelatedDomains?: readonly string[];
   readonly countryIso: AssociationDirectoryCountryIso;
   readonly region: string;
+  /** UK-facing directories may also list international members. */
+  readonly internationalMembers?: boolean;
   readonly industryTags: readonly string[];
   readonly robotsStatus: 'ALLOWS';
   readonly termsStatus: 'REVIEWED_OK';
@@ -280,14 +283,88 @@ export const ASSOCIATION_DIRECTORY_CATALOG: readonly AssociationDirectoryEntry[]
     domain: 'gambica.org.uk',
     countryIso: 'GB',
     region: 'Europe',
-    industryTags: [...PV_CORE_TAGS, 'power electronics', 'automation', 'control'],
+    internationalMembers: true,
+    industryTags: [...PV_CORE_TAGS, 'variable frequency drive', 'variable speed drive', 'motor drive', 'AC drive', 'VFD', '变频器', '电机驱动', 'power electronics', 'automation', 'control'],
     robotsStatus: 'ALLOWS',
     termsStatus: 'REVIEWED_OK',
     license: DEFAULT_DIRECTORY_LICENSE,
     tosUrl: 'https://www.gambica.org.uk/cookie-privacy-policy.html',
-    estimatedCompanies: 180,
-    verifiedAt: '2026-11-27',
-    note: '英国自动化与电力电子协会 A-Z 公开会员名录（含电力电子、逆变/控制设备会员），robots 无 Disallow',
+    estimatedCompanies: 205,
+    verifiedAt: '2026-12-03',
+    note: '会员检索含 Variable Speed Drives、Motor Control Systems 分类，首页有会员与官网。robots 允许该目录路径。',
+  },
+
+  {
+    slug: 'bcas-gb',
+    name: 'British Compressed Air Society',
+    aliases: ['BCAS'],
+    directoryUrl: 'https://bcas.org.uk/directory/',
+    domain: 'bcas.org.uk',
+    countryIso: 'GB',
+    region: 'Europe',
+    internationalMembers: true,
+    industryTags: ['air compressor', 'compressed air', 'rotary screw compressor', '空压机', '压缩空气'],
+    robotsStatus: 'ALLOWS',
+    termsStatus: 'REVIEWED_OK',
+    license: DEFAULT_DIRECTORY_LICENSE,
+    tosUrl: 'https://bcas.org.uk/wp-content/uploads/2026/09/2026-Privacy-Policy-Statement.pdf',
+    estimatedCompanies: 20,
+    verifiedAt: '2026-12-03',
+    note: '公开压缩空气供应商名录，首页有会员与企业官网。页脚公布隐私政策，只收公司事实。',
+  },
+  {
+    slug: 'feta-gb',
+    name: 'Federation of Environmental Trade Associations',
+    aliases: ['FETA'],
+    directoryUrl: 'https://feta.co.uk/membership/members-directory',
+    domain: 'feta.co.uk',
+    countryIso: 'GB',
+    region: 'Europe',
+    internationalMembers: true,
+    industryTags: ['water chiller', 'industrial chiller', 'industrial refrigeration', 'laser chiller', '冷水机', '工业制冷'],
+    robotsStatus: 'ALLOWS',
+    termsStatus: 'REVIEWED_OK',
+    license: DEFAULT_DIRECTORY_LICENSE,
+    tosUrl: 'https://feta.co.uk/privacy-policy',
+    estimatedCompanies: 194,
+    verifiedAt: '2026-12-03',
+    note: '会员卡片列出冷水机及制冷供应商和官网。保留来源与版权归属，不转载页面和第三方作品。',
+  },
+  {
+    slug: 'mta-gb',
+    name: 'Manufacturing Technologies Association',
+    aliases: ['MTA'],
+    directoryUrl: 'https://www.mta.org.uk/members/',
+    domain: 'mta.org.uk',
+    countryIso: 'GB',
+    region: 'Europe',
+    internationalMembers: true,
+    industryTags: ['laser equipment', 'laser cutting', 'laser machinery', 'laser processing', '激光切割', '激光加工', '激光设备'],
+    robotsStatus: 'ALLOWS',
+    termsStatus: 'REVIEWED_OK',
+    license: DEFAULT_DIRECTORY_LICENSE,
+    tosUrl: 'https://www.mta.org.uk/privacy-policy/',
+    estimatedCompanies: 234,
+    verifiedAt: '2026-12-03',
+    note: '会员卡片列出激光切割机、服务、地址与企业官网。成员包括英国以外的公司。',
+  },
+  {
+    slug: 'escuk-gb',
+    name: 'Engineering Supply Chain UK',
+    aliases: ['ESCUK'],
+    directoryUrl: 'https://escuk.org/members/',
+    domain: 'escuk.org',
+    countryIso: 'GB',
+    region: 'Europe',
+    internationalMembers: true,
+    industryTags: ['laser equipment', 'laser cutting', 'laser machinery', 'laser processing', '激光切割', '激光加工', '激光设备'],
+    robotsStatus: 'ALLOWS',
+    termsStatus: 'REVIEWED_OK',
+    license: DEFAULT_DIRECTORY_LICENSE,
+    tosUrl: 'https://escuk.org/privacy-policy/',
+    estimatedCompanies: 383,
+    verifiedAt: '2026-12-03',
+    note: '会员页列有激光切割设备、配件供应商与企业官网。与 MTA 存在重叠，保留公司身份去重。',
   },
 
   // ── CA 加拿大（3 个） ────────────────────────────────────────────────────────
@@ -668,6 +745,13 @@ export const ASSOCIATION_DIRECTORY_CATALOG: readonly AssociationDirectoryEntry[]
 export const REJECTED_ASSOCIATION_DIRECTORY_CANDIDATES: readonly RejectedAssociationDirectoryCandidate[] =
   Object.freeze([
     {
+      market: 'GB',
+      name: 'Association of Industrial Laser Users (AILU)',
+      url: 'https://ailu.org.uk/directory-products_ser/',
+      reasonCode: 'TOS_NON_COMMERCIAL_ONLY',
+      reason: '2026-12-03 核实，https://ailu.org.uk/privacy-terms-cookies/ 限制下载为个人非商业使用。',
+    },
+    {
       market: 'DE',
       name: 'DGS (Deutsche Gesellschaft für Sonnenenergie)',
       url: 'https://www.dgs.de/beratung-und-kompetenz/firmenverzeichnis/',
@@ -847,21 +931,31 @@ export function findAssociationDirectoryByUrl(
  */
 export function associationDirectoryCountryIso(urlOrDomain?: string | null): string | undefined {
   const entry = findAssociationDirectoryByDomain(urlOrDomain);
-  if (!entry || entry.countryIso === 'EU') return undefined;
+  if (!entry || entry.internationalMembers || entry.countryIso === 'EU') return undefined;
   return entry.countryIso;
 }
 
 export interface SelectAssociationDirectoriesInput {
+  productTerms?: readonly string[];
   industryTerms?: readonly string[];
   keywords?: readonly string[];
   countries?: readonly string[];
   regions?: readonly string[];
 }
 
-function matchesEntryTags(entry: AssociationDirectoryEntry, needles: readonly string[]): boolean {
-  return entry.industryTags.some((tag) =>
-    needles.some((needle) => needle.includes(tag) || tag.includes(needle)),
-  );
+function tagScore(entry: AssociationDirectoryEntry, needles: readonly string[], industrialProduct: boolean): number {
+  let score = 0;
+  for (const tag of entry.industryTags) {
+    const lower = tag.toLowerCase();
+    // A motor-drive synonym such as "low-voltage inverter drive" is not a PV inverter.
+    if (industrialProduct && lower === 'inverter') continue;
+    for (const needle of needles) {
+      if (needle.includes(lower) || lower.includes(needle)) {
+        score = Math.max(score, Math.min(lower.length, needle.length));
+      }
+    }
+  }
+  return score;
 }
 
 /**
@@ -873,7 +967,8 @@ function matchesEntryTags(entry: AssociationDirectoryEntry, needles: readonly st
 export function selectAssociationDirectories(
   input: SelectAssociationDirectoriesInput,
 ): readonly AssociationDirectoryEntry[] {
-  const needles = [...(input.industryTerms ?? []), ...(input.keywords ?? [])]
+  const products = (input.productTerms ?? []).map(term => term.trim().toLowerCase()).filter(Boolean);
+  const needles = [...products, ...(input.industryTerms ?? []), ...(input.keywords ?? [])]
     .map((term) => term.trim().toLowerCase())
     .filter((term) => term.length >= 2);
   if (needles.length === 0) return [];
@@ -890,8 +985,9 @@ export function selectAssociationDirectories(
     regionSet.has('eu') ||
     regionSet.has('dach');
 
+  const industrialProduct = products.length > 0 && !hasSolarProduct(products);
   const matched = ASSOCIATION_DIRECTORY_CATALOG.filter((entry) => {
-    if (!matchesEntryTags(entry, needles)) return false;
+    if (!tagScore(entry, needles, industrialProduct)) return false;
     if (countrySet.size === 0) return true;
     if (countrySet.has(entry.countryIso)) return true;
     return entry.countryIso === 'EU' && includesEurope;
@@ -903,6 +999,8 @@ export function selectAssociationDirectories(
     if (leftExact !== rightExact) return rightExact - leftExact;
     if (left.countryIso === 'EU' && right.countryIso !== 'EU') return 1;
     if (right.countryIso === 'EU' && left.countryIso !== 'EU') return -1;
+    const productRank = tagScore(right, products, industrialProduct) - tagScore(left, products, industrialProduct);
+    if (productRank) return productRank;
     const leftRegion = regionSet.has(left.region.toLowerCase()) ? 1 : 0;
     const rightRegion = regionSet.has(right.region.toLowerCase()) ? 1 : 0;
     if (leftRegion !== rightRegion) return rightRegion - leftRegion;
@@ -926,7 +1024,7 @@ export interface AssociationSourcePolicySeedInput {
   readonly notes: string;
 }
 
-/** 派生全部已批准光伏协会名录的逐域 source_policy seed 记录（按 domain 去重）。 */
+/** 派生全部已批准行业协会名录的逐域 source_policy seed 记录（按 domain 去重）。 */
 export function associationDirectorySourcePolicyInputs(): readonly AssociationSourcePolicySeedInput[] {
   const seen = new Set<string>();
   const rows: AssociationSourcePolicySeedInput[] = [];

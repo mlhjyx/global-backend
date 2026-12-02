@@ -1,3 +1,4 @@
+import { planBuyerSegments, profileBuyerSegments, SEGMENT_EVIDENCE } from '../discovery/buyer-segments';
 import { directProductTerms, readProductIntent, withProductIntent } from '../discovery/product-intent';
 import { randomUUID } from 'node:crypto';
 import { PLANNER_LANGUAGE_NAMES, plannerKeywordLanguage, plannerKeywordsMismatch } from './icp-planner-language';
@@ -600,6 +601,7 @@ export class IcpService {
     const icpBrief = {
       name: icp.name,
       company_attributes: icp.companyAttributes,
+      buyer_segment_evidence: profileBuyerSegments(icp.companyAttributes).map(segment => SEGMENT_EVIDENCE[segment]),
       target_markets: icp.targetMarkets,
       trigger_signals: icp.triggerSignals,
       exclusions: icp.exclusions,
@@ -635,7 +637,7 @@ export class IcpService {
     const routePlanned = (modelOut: QueryPlanModelOutput) => routePlannerQueries(
       (modelOut.queries ?? []) as QueryPlanModelOutput['queries'],
       {
-        enabled: enabledSources,
+        enabled: plannerSources,
         registered: this.providers.companyDiscoverySources(),
         sourceBudgets,
         ...(banditPlan ? { banditPlan } : {}),
@@ -713,8 +715,7 @@ export class IcpService {
 
     queries = prepareBuyerScenarioQueries(queries, scenario, icp.targetMarkets);
     queries = normalizePlanQueryCountries(queries);
-    queries = applyAdaptivePostPlanning(queries, adaptiveSignals, banditPlan)
-      .map((query) => withProductIntent(query, intent));
+    queries = planBuyerSegments(applyAdaptivePostPlanning(queries, adaptiveSignals, banditPlan), icp.companyAttributes);
 
     const queryPlanId = result.durableReceipt
       ? domainAggregateIdForReceipt(result.durableReceipt, 'discovery.query_plan')

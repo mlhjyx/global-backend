@@ -157,7 +157,7 @@ export function buildMicroBatchFitSystemPrompt(icp: FitV3IcpContext): string {
 function resaleEvidence(candidate: MicroBatchFitCandidate): string[] {
   const text = scrubModelInputText(candidate.rawEvidence?.visibleText ?? '');
   return text.split(/(?<=[.!?])\s+|\n+/u)
-    .filter((sentence) => /\b(?:distribut(?:or|ion)|dealer|stockist|for sale|equipment supply|suppl(?:y|ies|ying)|sourced from|platinum partner)\b|授权经销|整机销售/iu.test(sentence))
+    .filter((sentence) => /\b(?:distribut(?:or|ion)|dealer|stockist|for sale|equipment supply|available (?:as|with)|optional accessory|sold separately|suppl(?:y|ies|ying)|sourced from|platinum partner)\b|授权经销|整机销售|配套销售|选配/iu.test(sentence))
     .slice(0, 3).map((sentence) => sentence.trim().slice(0, 300));
 }
 

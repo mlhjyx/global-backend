@@ -1,5 +1,5 @@
 import { isContactFreeText } from '../raw-source-provider-normalizer';
-import { hasProductTerm, productSearchAnchors } from '../product-intent';
+import { directProductTerms, hasProductTerm, productSearchAnchors, readProductIntent } from '../product-intent';
 import { validGenericExternalId } from '../raw-source-external-id';
 import { normalizeCompanyNameTypography } from '../company-name-format';
 import { selectAssociationDirectories } from '../association-directory-catalog';
@@ -7,6 +7,7 @@ import {
   cleanDirectoryCompanyName,
   cleanDirectoryListingLocation,
   dedupeDirectoryRecords,
+  directoryMemberWebsites,
   isDirectoryNoiseEntry,
   normalizeDirectoryWebsiteDomain,
   resolveDirectoryCompanyCountry,
@@ -530,9 +531,10 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         break; // 首页就不是名录 → 放弃；翻页中途变样 → 停
       }
       const sourceDomain = normalizeDomain(sourceUrl) ?? '';
+      const memberWebsite = directoryMemberWebsites(text, sourceDomain, extracted.companies.map(member => member.name));
       const cleanMembers = extracted.companies.flatMap((member) => {
         const name = cleanDirectoryCompanyName(member.name);
-        const domain = normalizeDirectoryWebsiteDomain(member.website, sourceDomain);
+        const domain = name ? memberWebsite(name, member.website) : undefined;
         if (!name || isDirectoryNoiseEntry({ name, domain, sourceDirectoryDomain: sourceDomain })) return [];
         return [{ ...member, name, website: domain ?? undefined }];
       });
@@ -591,7 +593,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           prompt: `目标画像（仅用于相关性判断，禁止照抄进字段）：${JSON.stringify({
             filters: query.filters,
             keywords: query.keywords,
-          }).slice(0, 3200)}\n保持页面成员原顺序，先抽查前八个成员。逐个成员只引用页面中与该公司直接关联的产品、销售角色及所在地。product_evidence 与 sales_role_evidence 都是网页中不含个人姓名或联系方式的公司级原文，缺失就省略。仅当该成员的产品明确不符，或页面明确表明它没有所需销售角色时，才写 product_mismatch_evidence 或 sales_role_mismatch_evidence，并引用该成员的公司级原文。证据缺失、兼营维修或产品译名不确定时省略不符字段。所在地只抽取公开的城市、地区、国家。禁止将协会主题、名录主办方信息或市场过滤值填为成员证据。\n\n名录页文本（URL: ${url}）：\n${wrapUntrustedWebContent(url, text)}`,
+          }).slice(0, 3200)}\n保持页面成员原顺序，先抽查前八个成员。website 填该成员卡片明确列出的外站官网，包括公司名或 Visit Website 上的链接；站内成员详情仅填 detail_url，无官网就省略 website。逐个成员只引用页面中与该公司直接关联的产品、销售角色及所在地。product_evidence 与 sales_role_evidence 都是网页中不含个人姓名或联系方式的公司级原文，缺失就省略。仅当该成员的产品明确不符，或页面明确表明它没有所需销售角色时，才写 product_mismatch_evidence 或 sales_role_mismatch_evidence，并引用该成员的公司级原文。证据缺失、兼营维修或产品译名不确定时省略不符字段。所在地只抽取公开的城市、地区、国家。禁止将协会主题、名录主办方信息或市场过滤值填为成员证据。\n\n名录页文本（URL: ${url}）：\n${wrapUntrustedWebContent(url, text)}`,
           system: withUntrustedWebContentGuard(contract?.description),
           model: contract?.model,
           schema: contract?.outputSchema ?? {
@@ -750,7 +752,8 @@ export function selectApprovedAssociationDirectoryUrls(query: CompanyDiscoveryQu
   const arr = (v: unknown): string[] =>
     Array.isArray(v) ? v.map(String) : v == null ? [] : [String(v)];
   const matched = selectAssociationDirectories({
-    industryTerms: productSearchAnchors(query).length ? [] : [...arr(f.industry), ...arr(f.sub_industry)],
+    productTerms: directProductTerms(readProductIntent(f)),
+    industryTerms: [...arr(f.industry), ...arr(f.sub_industry), ...arr(f.adjacent_applications)],
     keywords: query.keywords ?? [],
     countries: targetCountryCodes(query).map((code) => code.toUpperCase()),
     regions: arr(f.region),

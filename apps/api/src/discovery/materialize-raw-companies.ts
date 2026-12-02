@@ -225,6 +225,9 @@ export async function materializeRawCompanies(
       ['revenue_usd', rec.revenueUsd],
       ['attributes', currentAttributes],
     ];
+    if (raw.providerKey === 'directory') {
+      fields.push(['directory_website_status', rec.domain ? 'listed' : 'missing']);
+    }
     for (const [field, value] of fields) {
       if (value == null) continue;
       const governedValue = sanitizeStoredCompanyFieldEvidence(field, value);
