@@ -46,6 +46,7 @@ import {
   resolveStreamingContactDiscoveryLawfulBasis,
   withStreamingL2CompanyScope,
 } from './streaming-contact-enrichment';
+import { verifyDirectlyScrapedCompanyEmails } from './streaming-scraped-email-verification';
 import { MAX_STREAMING_L1_COMPANIES } from '../discovery/execution-envelope';
 import {
   detectImportedBuyerInTx,
@@ -837,6 +838,16 @@ export function createStreamingDiscoveryActivities(deps: {
                 },
               );
               contactsCreated = discovered.contacts.length;
+              try {
+                throwIfActivityCancelled();
+                await verifyDirectlyScrapedCompanyEmails(
+                  { prisma: deps.prisma, broker: deps.broker },
+                  { workspaceId: args.workspaceId, runId: args.runId, companyId: args.companyId, lawfulBasis: stamped },
+                );
+              } catch (error) {
+                throwIfActivityCancelled();
+                console.warn('[streaming-l2] scraped-email verify skipped', error instanceof Error ? error.name : 'unknown');
+              }
               try {
                 throwIfActivityCancelled();
                 await enrichMatchedStreamingCompany(
