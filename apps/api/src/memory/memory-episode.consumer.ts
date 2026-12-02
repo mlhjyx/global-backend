@@ -15,6 +15,7 @@ import {
 import {
   buildProvenance,
   MEMORY_EVENT_TYPES,
+  MemoryPayloadError,
   MEMORY_WORKFLOW_DISCOVERY,
   MEMORY_WORKFLOW_OUTREACH_FEEDBACK,
   MemoryConsumerConfig,
@@ -231,28 +232,35 @@ export class MemoryEpisodeConsumer implements OnModuleInit, OnModuleDestroy {
     if (event.eventType === 'LeadsScored') {
       return this.handleLeadsScored(event);
     }
-    if (event.eventType === 'OutreachOutcomeRecorded') {
-      return this.handleOutreachOutcomeRecorded(event);
-    }
     return 0;
   }
 
-  private async handleOutreachOutcomeRecorded(event: OutboxRow): Promise<number> {
+  /** Relay entry point for the internal event, independent of the optional poller. */
+  async handleOutreachOutcomeRecorded(event: OutboxRow): Promise<number> {
     const icpId = event.aggregateId;
-    if (!UUID_RE.test(icpId)) {
-      throw new Error('OutreachOutcomeRecorded aggregateId is not an ICP UUID');
+    if (event.aggregateType !== 'ICP' || !UUID_RE.test(icpId) ||
+        event.schemaVersion !== 1 || event.privacyClassification !== 'INTERNAL') {
+      throw new MemoryPayloadError('invalid outreach outcome event envelope');
     }
     const payload = parseOutreachOutcomePayload(event.payload);
     if (payload.icpId !== icpId) {
-      throw new Error('OutreachOutcomeRecorded payload.icpId does not match aggregateId');
+      throw new MemoryPayloadError('outreach outcome payload ICP does not match aggregate');
     }
     const provenance = buildProvenance(event);
     const windowStart = new Date(
       event.occurredAt.getTime() - this.config.lookbackDays * DAY_MS,
     );
     return this.prisma.withWorkspace(event.workspaceId, async (tx) => {
+      // The producer may already have written the episode in its own transaction.
+      // Its run can differ from the event-time fallback used for historical events.
+      const existing = await tx.memRunEpisode.findFirst({
+        where: { workspaceId: event.workspaceId, sourceEventId: event.eventId },
+        select: { id: true },
+      });
+      if (existing) return 0;
       const runs = await tx.discoveryRun.findMany({
         where: {
+          workspaceId: event.workspaceId,
           icpId,
           completedAt: {
             not: null,
@@ -261,7 +269,7 @@ export class MemoryEpisodeConsumer implements OnModuleInit, OnModuleDestroy {
           },
         },
         select: { id: true },
-        orderBy: { completedAt: 'desc' },
+        orderBy: [{ completedAt: 'desc' }, { id: 'desc' }],
         take: 1,
       });
       const latestRun = runs[0];

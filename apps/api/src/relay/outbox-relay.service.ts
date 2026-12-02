@@ -1,6 +1,8 @@
 import { attestDiscoveryOutboxCommand, NonRetryableOutboxCommandError, readCustomerOutboxPayload } from './discovery-run-command';
 import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
 import { dispatchRejudgeCommand } from './rejudge-command';
+import { MemoryEpisodeConsumer } from '../memory/memory-episode.consumer';
+import { MEMORY_OUTREACH_OUTCOME_EVENT, MemoryPayloadError } from '../memory/memory.contracts';
 import { assertCandidateWorkspaceAllowed, assertRuntimeCandidateOperational, candidateWorkspaceWhere } from '../runtime/development-candidate';
 import { createHmac } from "node:crypto";
 import {
@@ -64,7 +66,7 @@ import { createOptionalOutboxWakeup, type OutboxWakeupController } from "./outbo
 
 /** Transactional Outbox relay (ADR-009): DATABASE_URL owner scans across tenants;
  * dispatched workflow activities reapply tenant scope through withWorkspace.
- * Internal commands dispatch to Temporal; integration events atomically enter outbox_delivery;
+ * Internal events dispatch to engine handlers; integration events atomically enter outbox_delivery;
  * unknown types park. The webhook sink retries with backoff, DLQ and HMAC signatures.
  * GET /events cursor ordering requires one writer for delivery rows. A multi-replica
  * relay needs a PostgreSQL advisory lock before dispatch to maintain that ordering.
@@ -161,6 +163,7 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
     @Optional() private readonly devFastLane?: DevFastLaneTemporalClient,
     @Optional() @Inject(EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE) private readonly platformWriter?: PrismaClient | null,
     @Optional() private readonly watchRunUpdater?: WebsiteWatchRunUpdater,
+    @Optional() private readonly memoryEpisodes?: MemoryEpisodeConsumer,
   ) {
     if (db) {
       this.db = db;
@@ -503,7 +506,7 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
 
   /**
    * 三分支路由（每事件自吞错误：单事件失败不阻断本批其余事件）。
-   * 1. internal command → dispatch Temporal，成功才标 published（行为保持，失败下轮重试）。
+   * 1. internal → 分派引擎内部处理器，成功才标 published（行为保持，失败下轮重试）。
    * 2. integration 事件 → **单事务**建交付行 + 标 published；崩溃在两步间 → 重跑 skipDuplicates 幂等。
    * 3. 未注册类型 → parkedAt 停靠 + error 大声（新增事件类型忘记注册是 bug）。
    */
@@ -820,14 +823,19 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async dispatch(ev: {
-    eventId: string;
-    eventType: string;
-    schemaVersion: number;
-    workspaceId: string;
-    aggregateId: string;
-    payload: unknown;
-  }): Promise<void> {
+  private async dispatch(ev: OutboxEventRecord): Promise<void> {
+    if (ev.eventType === MEMORY_OUTREACH_OUTCOME_EVENT) {
+      if (!this.memoryEpisodes) throw new Error('outreach memory consumer unavailable');
+      try {
+        await this.memoryEpisodes.handleOutreachOutcomeRecorded(ev);
+      } catch (error: unknown) {
+        if (error instanceof MemoryPayloadError) {
+          throw new NonRetryableOutboxCommandError('OUTREACH_OUTCOME_EVENT_INVALID');
+        }
+        throw error;
+      }
+      return;
+    }
     if (ev.eventType === "CompanyProfileCreated") {
       const payload = readCustomerOutboxPayload(ev);
       if (typeof payload.website !== "string" || !payload.website) {

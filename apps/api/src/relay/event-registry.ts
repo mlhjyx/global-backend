@@ -1,14 +1,15 @@
+import { MEMORY_OUTREACH_OUTCOME_EVENT } from '../memory/memory.contracts';
 import { hasVersionedDiscoveryCompletion, matchesDiscoveryCompletionV3 } from '../runtime/discovery-completion-contract';
 
 /**
  * 事件注册表（收口③）：outbox 事件的**穷举式**分流真值。
  *
  * 为什么要显式注册：旧 relay 对无 handler 的事件「也标 publishedAt」→ 静默丢失（P0）。
- * 现在三分支——internal 拉工作流 / integration 进交付账本 / 未注册 park + 大声报错，
+ * 现在三分支——internal 分派内部处理 / integration 进交付账本 / 未注册 park + 大声报错，
  * 新增事件类型忘记登记会立刻在日志（和 parked 停靠位）上暴露，而不是无声蒸发。
  */
 
-/** 内部命令：relay 消费 → 拉起 Temporal 工作流（不对外交付）。 */
+/** 内部事件由 relay 分派到引擎内的处理器。 */
 export const INTERNAL_COMMANDS: ReadonlySet<string> = new Set([
   'CompanyProfileCreated',
   'DiscoveryRunRequested',
@@ -17,6 +18,7 @@ export const INTERNAL_COMMANDS: ReadonlySet<string> = new Set([
   'DeletionRequested', // 收口⑥ PR-B：relay dispatch → 起 deletionWorkflow（Art.17 擦除编排）
   'SellerDocumentCleanupRequested', // S1a 内部文档清理命令（subjectType=seller_document）
   'PersonalArtifactCleanupRequested',
+  MEMORY_OUTREACH_OUTCOME_EVENT,
   'WebsiteWatchRegisterRequested', // Wave 3: customer-worker -> API platformWriter web_watch registration
 ]);
 
