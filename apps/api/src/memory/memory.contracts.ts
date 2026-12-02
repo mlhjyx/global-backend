@@ -15,10 +15,10 @@ import {
 
 export const MEMORY_WORKFLOW_DISCOVERY = 'discovery';
 export const MEMORY_WORKFLOW_OUTREACH_FEEDBACK = 'outreach_feedback';
+export const MEMORY_OUTREACH_OUTCOME_EVENT = 'OutreachOutcomeRecorded';
 export const MEMORY_EVENT_TYPES = [
   'DiscoveryRunCompleted',
   'LeadsScored',
-  'OutreachOutcomeRecorded',
 ] as const;
 export type MemoryEventType = (typeof MEMORY_EVENT_TYPES)[number];
 
