@@ -112,6 +112,8 @@ export interface ProviderCompanyRecord {
 }
 
 export interface DiscoveryOptions {
+  /** Activity-local time available for discovery work. Zero also signals cancellation. */
+  remainingQueryMs?: () => number;
   /** Trusted activity-side raw admission check; never sourced from model filters. */
   sourcePolicyCheck?: (sourceUrl: string) => Readonly<{ allowed: boolean; reasonCode?: string }>;
   /** Source Registry 中被 SUSPENDED 的域名 —— 适配器必须在爬取前跳过（DAT-011）。 */
@@ -169,6 +171,19 @@ export interface DiscoveryOutcome {
   issues?: string[];
 }
 
+/** Limiter scope that held a page past its rate-limit acquire window. */
+export type RateLimitDeferralScope = 'global' | 'workspace' | 'domain' | 'unknown';
+
+/** Per-result accounting for pages deferred after a pre-dispatch rate-limit timeout. */
+export interface RateLimitDeferrals {
+  /** Actual page re-queues, by limiter scope. */
+  requeued: Partial<Record<RateLimitDeferralScope, number>>;
+  /** Pages fetched successfully after at least one re-queue. */
+  recovered: number;
+  /** Pages still unfetched when the query window closed. */
+  dropped: number;
+}
+
 export interface DiscoveryResult {
   records: ProviderCompanyRecord[];
   costCents: number;
@@ -178,6 +193,8 @@ export interface DiscoveryResult {
   modelExtractions?: DiscoveryModelExtractions;
   /** Optional structured outcome (additive; ignored by callers that don't read it). */
   outcome?: DiscoveryOutcome;
+  /** Rate-limit deferral accounting (additive; omitted when nothing was deferred). */
+  rateLimitDeferrals?: RateLimitDeferrals;
 }
 
 export interface ContactDiscoveryResult {

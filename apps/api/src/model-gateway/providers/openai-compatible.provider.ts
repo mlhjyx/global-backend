@@ -563,8 +563,9 @@ export class OpenAICompatibleProvider implements ModelProvider {
         body: JSON.stringify({
           model,
           messages: input.messages.map(chatMessageToWire),
-          tools: input.tools.map(toolDefinitionToWire),
-          tool_choice: "auto",
+          ...(input.tools.length > 0
+            ? { tools: input.tools.map(toolDefinitionToWire), tool_choice: input.toolChoice ?? "auto" }
+            : {}),
           max_tokens: input.maxTokens,
           ...wireTemperatureField(model, undefined, 0.2),
         }),

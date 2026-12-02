@@ -342,6 +342,24 @@ export class DiscoveryController {
   @ApiOperation({ summary: '执行查询计划（READY 首跑；EXECUTED 重跑须携带新 attemptId）：多源发现 → Raw → Canonical（异步，Temporal 编排）',
   })
   @ApiBody({ type: ExecuteQueryPlanDto, required: false })
+  @ApiResponse({
+    status: 409,
+    description: '当前计划或寻源状态不允许受理。画像和当前工作空间均无可用卖方企业档案时返回 DISCOVERY_CRAWL_SUBJECT_MISSING。',
+    schema: {
+      type: 'object',
+      required: ['error'],
+      properties: {
+        error: {
+          type: 'object',
+          required: ['code', 'message'],
+          properties: {
+            code: { type: 'string', example: 'DISCOVERY_CRAWL_SUBJECT_MISSING' },
+            message: { type: 'string' },
+          },
+        },
+      },
+    },
+  })
   @ApiEnvelope(
     {
       type: 'object',
