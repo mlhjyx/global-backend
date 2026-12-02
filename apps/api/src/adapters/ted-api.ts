@@ -59,6 +59,8 @@ export interface AwardQueryParams {
   buyerCountries?: string[];
   /** publication-date>=today(-N)，默认 30。 */
   sinceDays?: number;
+  /** Optional product phrases in addition to the required classification. */
+  productTerms?: readonly string[];
   /** 默认 can-standard（中标公告）；招标用 cn-standard。 */
   noticeType?: string;
 }
@@ -115,6 +117,12 @@ export function buildAwardQuery(p: AwardQueryParams): string {
   const sinceDays = p.sinceDays ?? 30;
   const noticeType = p.noticeType ?? 'can-standard';
   const parts = [clause('classification-cpv', p.cpvCodes)];
+  if (p.productTerms?.length) {
+    if (p.productTerms.length > 3 || p.productTerms.some((term) => !/^[\p{Script=Latin}\p{N}][\p{Script=Latin}\p{M}\p{N} -]{0,119}$/u.test(term))) {
+      throw new Error('TED_PRODUCT_TERMS_INVALID');
+    }
+    parts.push(`(${p.productTerms.map((term) => `FT~"${term}"`).join(' OR ')})`);
+  }
   const countries = (p.buyerCountries ?? []).map((c) => c.toUpperCase()).filter(Boolean);
   if (countries.length) parts.push(clause('buyer-country', countries));
   parts.push(`notice-type=${noticeType}`);

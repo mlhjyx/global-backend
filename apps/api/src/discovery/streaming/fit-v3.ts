@@ -1,3 +1,4 @@
+import { directProductTerms, readProductIntent } from '../product-intent';
 import { getTask } from '../../ai-tasks/task-registry';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
 import {
@@ -158,18 +159,24 @@ export function buildFitV3RubricBlock(icp: FitV3IcpContext): string {
     motions: packMotions,
   });
 
+  const productIntent = readProductIntent(attrs);
   const buyerPayload = {
     icp_name: icp.name,
     target_markets: icp.targetMarkets ?? [],
-    buyer_spec: Object.keys(buyerSpec).length > 0
-      ? buyerSpec
-      : {
-          trade_side: attrs.trade_side ?? null,
-          product_categories: asStrings(attrs.product ?? attrs.keywords),
-          industries: asStrings(attrs.industry ?? attrs.sub_industry),
-          process_required: attrs.process_required ?? false,
-          procurement_scenario: attrs.procurement_scenario ?? null,
-        },
+    buyer_spec: {
+      ...(Object.keys(buyerSpec).length > 0
+        ? buyerSpec
+        : {
+            trade_side: attrs.trade_side ?? null,
+            product_categories: asStrings(attrs.product ?? attrs.keywords),
+            industries: asStrings(attrs.industry ?? attrs.sub_industry),
+            process_required: attrs.process_required ?? false,
+            procurement_scenario: attrs.procurement_scenario ?? null,
+          }),
+      ...(productIntent.confirmed_products.length
+        ? { ...productIntent, product_categories: directProductTerms(productIntent) }
+        : {}),
+    },
     peer_exclusions: Object.keys(peerExclusions).length > 0
       ? peerExclusions
       : {
