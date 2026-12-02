@@ -404,7 +404,14 @@ export class LeadController {
     description: '诊断/回填用：是否包含 fit_verdict 为空的历史未判定线索（默认 false，仅展示已完成 AI 判定的线索）',
     schema: { type: 'boolean', default: false },
   })
-  @ApiPageEnvelope(LEAD_SCHEMA)
+  @ApiPageEnvelope({
+    ...LEAD_SCHEMA,
+    properties: {
+      ...LEAD_SCHEMA.properties,
+      hasCompanyWrittenChannel: { type: 'boolean', nullable: true, description: '至少有一个可交付公司邮箱、明确表单或 WhatsApp。无观测为 null。' },
+      hasNamedContactEmail: { type: 'boolean', nullable: true, description: '有未判无效且未禁联的具名个人邮箱。无观测或无 personal-data:read 为 null。' },
+    },
+  })
   async list(
     @Ctx() ctx: RequestContext,
     @Query('icpId') icpId?: string,

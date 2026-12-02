@@ -1,3 +1,5 @@
+import { readRunEmailCounts } from './streaming/run-email-counts';
+import { readStreamingRunProgress } from './streaming/streaming-progress';
 import { readFinderStops } from './finder-stop-diagnostics';
 import type { PlanQueryShape } from './icp-to-cpv';
 import { readProductIntent, withProductIntent } from './product-intent';
@@ -290,6 +292,16 @@ export class DiscoveryService {
         hasMore: rows.length > opts.limit,
       };
     });
+  }
+
+  async streamingProgress(ctx: RequestContext, runId: string) {
+    return this.prisma.withWorkspace(ctx.workspaceId, async tx => {
+      const run = await tx.discoveryRun.findUnique({ where: { id: runId } });
+      if (!run) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'run not found' } });
+      const progress = readStreamingRunProgress(run);
+      const counts = await readRunEmailCounts(tx, progress, ctx.scopes?.includes('personal-data:read') === true);
+      return { ...progress, stages: { ...progress.stages, l2TopKEnrich: { ...progress.stages.l2TopKEnrich, ...counts } } };
+    }, { isolationLevel: 'RepeatableRead' });
   }
 
   async getRun(ctx: RequestContext, runId: string, includeFinderDiagnostics = false) {

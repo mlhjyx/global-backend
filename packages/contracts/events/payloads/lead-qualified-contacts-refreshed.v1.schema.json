@@ -31,6 +31,12 @@
     "canonical_company_id": {
       "type": "string",
       "format": "uuid"
+    },
+    "company_channels": {
+      "$ref": "lead-qualified.v2.schema.json#/properties/company_channels"
+    },
+    "social_profiles": {
+      "$ref": "lead-qualified.v2.schema.json#/properties/social_profiles"
     }
   }
 }

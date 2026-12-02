@@ -118,3 +118,7 @@ export function classifyContactEmail(email: string): ContactEmailClassification 
   // ④ 判不出（jdoe 这类单段词绝不冒认职能邮箱）→ other（fail-closed red）。
   return classification('other');
 }
+
+export function isCompanyRoleAlias(local: string): boolean {
+  return /^(?:admin|administration|central|commercial|contactus|enquire|general|headquarters|hq|inbox|info|mailroom|office|sales|service|spares|team|trade|tradeorders|websales|zentrale|impressum|datenschutz)$/iu.test(local);
+}

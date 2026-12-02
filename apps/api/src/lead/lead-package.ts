@@ -94,6 +94,7 @@ export interface LeadPackageInput {
   readonly company: LeadPackageCompany;
   readonly contactPoints: readonly LeadPackageContactPoint[];
   readonly companyChannels?: readonly LeadPackageCompanyChannel[];
+  readonly socialProfiles?: readonly LeadPackageSocialProfile[];
   readonly companySignals?: readonly LeadPackageCompanySignal[];
   /** 禁联或未清制裁命中时为 true：隐藏社媒与渠道链接，避免误导运营触达受限主体。 */
   readonly omitSocials?: boolean;
@@ -394,7 +395,7 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
     .map((ch) => Object.freeze({ ...ch }));
   const socialProfiles = input.omitSocials
     ? []
-    : extractCompanySocialProfiles(input.contactPoints, input.company.attributes);
+    : input.socialProfiles ?? extractCompanySocialProfiles(input.contactPoints, input.company.attributes);
   const projectedSignals = leadSignals(attributes, input.companySignals, input.company.name);
   const icebreakerSuggestions = input.omitSocials
     ? Object.freeze([])

@@ -8,10 +8,7 @@ import { ScopesGuard } from '../../auth/scopes.guard';
 import { ApiEnvelope } from '../../common/api-envelope.decorator';
 import { envelope, type Enveloped } from '../../common/envelope';
 import { DiscoveryService } from '../discovery.service';
-import {
-  readStreamingRunProgress,
-  type StreamingRunProgressSnapshot,
-} from './streaming-progress';
+import type { StreamingRunProgressSnapshot } from './streaming-progress';
 
 const STAGE_STATUS_ENUM = ['pending', 'running', 'done', 'skipped', 'failed', 'cancelled'];
 
@@ -93,6 +90,8 @@ export class StreamingProgressController {
               selected: { type: 'integer' },
               enriched: { type: 'integer' },
               contactsFound: { type: 'integer' },
+              validEmailCount: { type: 'integer', minimum: 0, nullable: true, description: '整轮 L2 实际读取的联系人截至阶段结束时的 VALID 邮箱地址去重数，含当时已有存量。回执不齐或状态不可重建为 null。' },
+              validNamedEmailCount: { type: 'integer', minimum: 0, nullable: true, description: '其中归类为 personal 的非占位联系人邮箱地址去重数。无个人数据读取权限或未统计为 null。' },
               watchesRegistered: { type: 'integer' },
               failed: { type: 'integer' },
               startedAt: { type: 'string', format: 'date-time', nullable: true },
@@ -142,7 +141,6 @@ export class StreamingProgressController {
     @Ctx() ctx: RequestContext,
     @Param('runId', ParseUUIDPipe) runId: string,
   ): Promise<Enveloped<StreamingRunProgressSnapshot>> {
-    const run = await this.discovery.getRun(ctx, runId);
-    return envelope(readStreamingRunProgress(run));
+    return envelope(await this.discovery.streamingProgress(ctx, runId));
   }
 }
