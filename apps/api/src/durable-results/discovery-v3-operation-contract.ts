@@ -85,6 +85,8 @@ export type DiscoveryV3OperationErrorCode = 'DISCOVERY_V3_OPERATION_BINDING_MISM
   | 'DISCOVERY_V3_OPERATION_EVIDENCE_CONFLICT';
 
 export class DiscoveryV3OperationError extends Error {
+  readonly type = 'ExecutionControlError';
+
   constructor(readonly code: DiscoveryV3OperationErrorCode) {
     super(code);
     this.name = 'DiscoveryV3OperationError';

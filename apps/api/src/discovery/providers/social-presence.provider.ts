@@ -2,6 +2,7 @@ import { ModelGateway } from '../../model-gateway/model-gateway';
 import { getTask } from '../../ai-tasks/task-registry';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import { isTerminalExternalActionPolicyDenied } from '../../tools/tool-contract';
+import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import {
   ContactDiscoveryAdapter,
   ContactDiscoveryContext,
@@ -101,19 +102,9 @@ const SNAPSHOT_MAX_AGE_YEARS = 3;
 const RAW_HTML_SLICE_CHARS = 300_000;
 
 function rethrowIfTerminal(error: unknown): void {
-  // 抑制门拒绝是终态（对外动作政策否决）；工件存储不可用是平台故障——两者上抛。
-  // 其余 ToolPolicyDenied（域名 SUSPENDED、主体绑定、allowedTools）只跳过本候选，
-  // 绝不让一个域的策略拒绝拖垮整家公司的联系人发现。⚠ isTerminalExternalActionPolicyDenied
-  // 对**任何** ToolPolicyDenied 都返回 true（见 tool-contract.ts），必须按 reason 精确先行判定。
-  if (error && typeof error === 'object' && (error as { name?: unknown }).name === 'ToolPolicyDenied') {
-    const reason = (error as { reason?: unknown }).reason;
-    if (reason === 'suppression_action_gate' || reason === 'GENERIC_OPERATION_ARTIFACT_STORAGE_UNAVAILABLE') {
-      throw error;
-    }
-    return;
-  }
-  if (isTerminalExternalActionPolicyDenied(error)) throw error;
   if (isExecutionControlError(error)) throw error;
+  if (error instanceof ToolPolicyDenied) return;
+  if (isTerminalExternalActionPolicyDenied(error)) throw error;
 }
 
 /** Exa People tool (`social.search_exa_people`) enforces a hard 1..300 character limit. */

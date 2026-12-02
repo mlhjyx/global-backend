@@ -5,6 +5,7 @@ import { encodeDiscoveryStageStop, encodeDiscoveryFitLimit, type DiscoveryStageS
 import { TechnicalTaskLimitExceededError } from '../execution-limits/task-limits';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import { withActivityHeartbeat } from './activity-heartbeat';
+import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import { CUSTOMER_COMMAND_VERSION, type CustomerCommand } from './customer-command';
 import type { ManufacturerNetworkExecutionSnapshot } from '../discovery/manufacturer-network-execution';
 import { createHash } from 'node:crypto';
@@ -1191,8 +1192,16 @@ export function createDiscoveryActivities(deps: {
         const providersObserved: string[] = [];
         const providersHit: string[] = [];
         const providerYields: Array<{ providerKey: string; recordCount: number; costCents: number }> = [];
-        for (const item of settled) {
-          if (item.status !== 'fulfilled') continue;
+        for (const [index, item] of settled.entries()) {
+          if (item.status === 'rejected') {
+            // Control failures have already been rethrown. This source was routed but denied before dispatch.
+            if (item.reason instanceof ToolPolicyDenied) {
+              const providerKey = adapters[index]!.key;
+              providersObserved.push(providerKey);
+              providerYields.push({ providerKey, recordCount: 0, costCents: 0 });
+            }
+            continue;
+          }
           const { key, r } = item.value;
           providersObserved.push(key);
           if (r.records.length > 0) providersHit.push(key);

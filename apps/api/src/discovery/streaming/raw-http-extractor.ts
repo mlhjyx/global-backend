@@ -12,6 +12,7 @@ import { isCrawl4aiRenderEmptyHtml, type CrawlHtmlResult } from '../../adapters/
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import { isHardWafOrErrorText, isWafOrStubWebsiteSummary } from '../../shared-facts';
 import { artifactSubjectSkipReason } from '../../tools/artifact-subject-denial';
+import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/budget-store';
 import type { Crawl4aiRenderInput, HttpGetInput, HttpGetOutput } from '../../tools/source-tools';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
@@ -163,10 +164,10 @@ function toolCtx(input: ExtractCompanyWebsiteStreamingInput, correlationKey: str
   };
 }
 
-async function isPathAllowedByRobotsViaBroker(
+async function checkPageRobotsPolicy(
   input: ExtractCompanyWebsiteStreamingInput,
   targetUrl: string,
-): Promise<boolean> {
+): Promise<boolean | 'policy_denied'> {
   let parsed: URL;
   try {
     parsed = new URL(targetUrl);
@@ -192,6 +193,7 @@ async function isPathAllowedByRobotsViaBroker(
       }
     } catch (error) {
       if (shouldRethrowBrokerError(error)) throw error;
+      if (error instanceof ToolPolicyDenied) return 'policy_denied';
       if (artifactSubjectSkipReason(error)) return false;
       // Network/TLS errors on robots.txt degrade to allow-homepage-only (same RFC convention).
       disallow = [];
@@ -229,7 +231,7 @@ async function invokeRawHttpWithWwwRetry(
     return { output: res.data, finalUrl: res.data.finalUrl || url, fetchedAt: rawCaptureTime(res), usedWwwRetry: false, failureReason: null };
   } catch (error) {
     if (shouldRethrowBrokerError(error)) throw error;
-    const subjectReason = artifactSubjectSkipReason(error);
+    const subjectReason = error instanceof ToolPolicyDenied ? 'TOOL_POLICY_DENIED' : artifactSubjectSkipReason(error);
     if (subjectReason) {
       return { output: null, finalUrl: url, usedWwwRetry: false, failureReason: subjectReason };
     }
@@ -251,7 +253,8 @@ async function invokeRawHttpWithWwwRetry(
             output: null,
             finalUrl: wwwUrl,
             usedWwwRetry: true,
-            failureReason: retryError instanceof Error ? retryError.message.slice(0, 120) : 'HTTP_WWW_RETRY_FAILED',
+            failureReason: retryError instanceof ToolPolicyDenied ? 'TOOL_POLICY_DENIED'
+              : retryError instanceof Error ? retryError.message.slice(0, 120) : 'HTTP_WWW_RETRY_FAILED',
           };
         }
       }
@@ -288,7 +291,7 @@ async function tryBoundedCrawl4aiRender(
   spaMode: boolean,
 ): Promise<
   | { readonly kind: 'ok'; readonly html: string; readonly finalUrl: string; readonly usedWwwRetry: boolean }
-  | { readonly kind: 'robots_blocked'; readonly finalUrl: string }
+  | { readonly kind: 'robots_blocked' | 'policy_denied'; readonly finalUrl: string; readonly usedWwwRetry: boolean }
   | { readonly kind: 'empty'; readonly usedWwwRetry: boolean }
 > {
   const candidates: Array<{ url: string; www: boolean }> = [{ url: primaryUrl, www: usedWwwRetry }];
@@ -309,7 +312,8 @@ async function tryBoundedCrawl4aiRender(
   for (let i = 0; i < candidates.length; i += 1) {
     const candidate = candidates[i]!;
     if (i > 0) {
-      const allowed = await isPathAllowedByRobotsViaBroker(input, candidate.url);
+      const allowed = await checkPageRobotsPolicy(input, candidate.url);
+      if (allowed === 'policy_denied') return { kind: 'policy_denied', finalUrl: candidate.url, usedWwwRetry: true };
       if (!allowed) continue;
       sawWww = true;
     }
@@ -326,7 +330,7 @@ async function tryBoundedCrawl4aiRender(
         toolCtx(input, i === 0 ? `${tag}:render` : `${tag}:render_www`),
       );
       if (rendered.data.robotsBlocked) {
-        return { kind: 'robots_blocked', finalUrl: candidate.url };
+        return { kind: 'robots_blocked', finalUrl: candidate.url, usedWwwRetry: sawWww };
       }
       const html = isCrawl4aiRenderEmptyHtml(rendered.data.html) ? '' : rendered.data.html;
       if (html && !isWafStubHtml(html)) {
@@ -346,6 +350,7 @@ async function tryBoundedCrawl4aiRender(
       }
     } catch (error) {
       if (shouldRethrowBrokerError(error)) throw error;
+      if (error instanceof ToolPolicyDenied) return { kind: 'policy_denied', finalUrl: candidate.url, usedWwwRetry: sawWww };
     }
   }
   if (bestThinFallback) {
@@ -378,8 +383,8 @@ async function fetchSinglePageHtml(
     };
   }
 
-  const allowed = await isPathAllowedByRobotsViaBroker(input, targetUrl);
-  if (!allowed) {
+  const allowed = await checkPageRobotsPolicy(input, targetUrl);
+  if (allowed !== true) {
     return {
       html: '',
       finalUrl: targetUrl,
@@ -387,13 +392,13 @@ async function fetchSinglePageHtml(
       usedCrawl4aiFallback: false,
       usedWwwRetry: false,
       pdfSkipped: false,
-      robotsBlocked: true,
-      failureReason: 'ROBOTS_BLOCKED',
+      robotsBlocked: allowed === false,
+      failureReason: allowed === false ? 'ROBOTS_BLOCKED' : 'TOOL_POLICY_DENIED',
     };
   }
 
   const raw = await invokeRawHttpWithWwwRetry(input, targetUrl, tag);
-  if (raw.output?.blocked) {
+  if (raw.output?.blocked || raw.failureReason === 'TOOL_POLICY_DENIED') {
     return {
       html: '',
       finalUrl: raw.finalUrl,
@@ -402,7 +407,7 @@ async function fetchSinglePageHtml(
       usedWwwRetry: raw.usedWwwRetry,
       pdfSkipped: false,
       robotsBlocked: false,
-      failureReason: raw.output.blocked,
+      failureReason: raw.output?.blocked ?? raw.failureReason,
     };
   }
 
@@ -472,16 +477,16 @@ async function fetchSinglePageHtml(
     raw.usedWwwRetry,
     useSpaMode,
   );
-  if (rendered.kind === 'robots_blocked') {
+  if (rendered.kind === 'robots_blocked' || rendered.kind === 'policy_denied') {
     return {
       html: '',
       finalUrl: rendered.finalUrl,
       method: 'skipped',
       usedCrawl4aiFallback: true,
-      usedWwwRetry: raw.usedWwwRetry,
+      usedWwwRetry: rendered.usedWwwRetry,
       pdfSkipped: false,
-      robotsBlocked: true,
-      failureReason: 'ROBOTS_BLOCKED',
+      robotsBlocked: rendered.kind === 'robots_blocked',
+      failureReason: rendered.kind === 'robots_blocked' ? 'ROBOTS_BLOCKED' : 'TOOL_POLICY_DENIED',
     };
   }
   if (rendered.kind === 'ok') {

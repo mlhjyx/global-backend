@@ -56,6 +56,7 @@ import { isAllowedByRobots } from '../../adapters/robots';
 import { normalizeDomain } from '../identity';
 import { resolveCompanyJurisdiction } from '../jurisdiction-resolver';
 import { sharedSearchEngineHealth } from '../search-engine-health';
+import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import { companyProjectPageUrl } from '../website-profile/project-page-evidence';
 import {
   MAX_GOOGLE_PLACES_SEARCHES_PER_QUERY,
@@ -373,6 +374,7 @@ export class PublicWebDiscoveryProvider
       return Array.isArray(res.data?.results) ? res.data.results.slice(0, 20) : [];
     } catch (error) {
       if (isExecutionControlError(error)) throw error;
+      if (error instanceof ToolPolicyDenied) return [];
       const status = sharedSearchEngineHealth.recordFailure(label);
       this.log(`optional ${label} degraded${status.opened ? ' (cooldown opened)' : ''}: ${String(error).slice(0, 100)}`);
       return [];
@@ -610,6 +612,7 @@ export class PublicWebDiscoveryProvider
           channelPages.push({ url: usedUrl, kind: candidate.kind, html, text });
         } catch (error) {
           if (isExecutionControlError(error)) throw error;
+          if (error instanceof ToolPolicyDenied) continue;
           try {
             const p = await crawl(candidate.url);
             const text = p.data.text.slice(0, 40_000);
