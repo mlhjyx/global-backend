@@ -1,7 +1,6 @@
 import {
   Body,
   Controller,
-  Delete,
   Get,
   HttpCode,
   Param,
@@ -9,12 +8,12 @@ import {
   Post,
   Query,
   UseGuards } from '@nestjs/common';
-import { ApiBearerAuth, ApiBody, ApiOperation, ApiParam, ApiProperty, ApiPropertyOptional, ApiQuery, ApiResponse, ApiTags,
+import { ApiBearerAuth, ApiBody, ApiOperation, ApiProperty, ApiPropertyOptional, ApiQuery, ApiResponse, ApiTags,
 } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsInt, IsOptional, IsString, IsUUID,
   Matches,
-  Max, MaxLength, Min, MinLength, ValidateNested, ValidateIf,
+  Max, MaxLength, Min, ValidateNested, ValidateIf,
 } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import { Ctx } from '../auth/ctx.decorator';
@@ -23,12 +22,7 @@ import { RequestContext } from '../auth/request-context';
 import { ScopesGuard } from '../auth/scopes.guard';
 import { envelope, pageEnvelope } from '../common/envelope';
 import { ApiEnvelope, ApiListEnvelope, ApiPageEnvelope } from '../common/api-envelope.decorator';
-import {
-  DiscoveryService,
-  SUPPRESSION_DECISIONS,
-  SUPPRESSION_DECISION_REASONS,
-  SuppressionDecisionRequest,
-} from './discovery.service';
+import { DiscoveryService } from './discovery.service';
 import { ContactEnrichmentService } from './enrich-contacts.service';
 import { LAWFUL_BASIS_KINDS } from './compliance/email-verification-gate';
 import { DEFAULT_MAX_GUESS_CONTACTS, MAX_EMAIL_PROBE_CANDIDATES } from './email-guess-targets';
@@ -38,7 +32,6 @@ import {
 } from './execution-envelope';
 import { MAX_FINDER_ATTEMPTS } from '../enrichment/waterfall/enrich-contact-email';
 import { LawfulBasisKind } from './provider-contract';
-import { SUPPRESSION_TYPES } from './suppression-value';
 import {
   ApiExecutionBudgetGrant,
   asContactEnrichmentHttpBoundary,
@@ -48,56 +41,6 @@ import {
 
 // eslint-disable-next-line no-control-regex -- boundary contract intentionally rejects ASCII control characters.
 const NO_CONTROL_CHARS = new RegExp('^[^\\u0000-\\u001f\\u007f]*$', 'u');
-
-class CreateSuppressionDto {
-  @ApiProperty({ enum: SUPPRESSION_TYPES })
-  @IsIn(SUPPRESSION_TYPES)
-  type!: string;
-
-  @ApiProperty({ example: 'noreply@example.com', minLength: 1, maxLength: 2048,
-  })
-  @IsString()
-  @MinLength(1)
-  @MaxLength(2048)
-  value!: string;
-
-  @ApiPropertyOptional({ enum: ['unsubscribe', 'bounce', 'complaint', 'manual', 'legal'],
-  })
-  @IsOptional()
-  @IsIn(['unsubscribe', 'bounce', 'complaint', 'manual', 'legal'])
-  reason?: string;
-}
-
-class SuppressionDecisionDto implements SuppressionDecisionRequest {
-  @ApiProperty({ format: 'uuid', description: '调用方生成的幂等请求 ID' })
-  @IsUUID('4')
-  requestId!: string;
-
-  @ApiProperty({ enum: SUPPRESSION_DECISIONS })
-  @IsIn(SUPPRESSION_DECISIONS)
-  decision!: SuppressionDecisionRequest['decision'];
-
-  @ApiProperty({ enum: SUPPRESSION_DECISION_REASONS })
-  @IsIn(SUPPRESSION_DECISION_REASONS)
-  reasonCode!: SuppressionDecisionRequest['reasonCode'];
-}
-
-class SuppressionPageDto {
-  @ApiPropertyOptional({ format: 'uuid', description: '上一页最后一条记录的 id',
-  })
-  @IsOptional()
-  @IsUUID()
-  cursor?: string;
-
-  @ApiPropertyOptional({ type: 'integer', minimum: 1, maximum: 100, default: 50,
-  })
-  @IsOptional()
-  @Type(() => Number)
-  @IsInt()
-  @Min(1)
-  @Max(100)
-  limit?: number;
-}
 
 /**
  * 邮箱验证的合规上下文（可选）。职能邮箱可空；探测**人名邮箱**需给合法性基础或显式开关，
@@ -333,37 +276,6 @@ const CANONICAL_COMPANY_SCHEMA = {
   additionalProperties: true,
   description: 'CanonicalCompany（归一视图 + 联系人 + 字段级 Evidence）',
 };
-
-const suppressionErrorSchema = (codes: readonly string[], includeDecisionId = false) => ({
-  type: 'object',
-  additionalProperties: false,
-  required: ['error'],
-  properties: {
-    error: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['code', 'message'],
-      properties: {
-        code: { type: 'string', enum: [...codes] },
-        message: { type: 'string' },
-        details: { type: 'object', additionalProperties: true },
-        ...(includeDecisionId ? { decisionId: { type: 'string', format: 'uuid' } } : {}),
-      },
-    },
-  },
-});
-
-const SUPPRESSION_CREATE_VALIDATION_ERROR_SCHEMA = suppressionErrorSchema([
-  'VALIDATION_ERROR',
-  'INVALID_SUPPRESSION_VALUE',
-]);
-const SUPPRESSION_PATH_VALIDATION_ERROR_SCHEMA = suppressionErrorSchema(['VALIDATION_ERROR']);
-const SUPPRESSION_DECISION_VALIDATION_ERROR_SCHEMA = suppressionErrorSchema(['VALIDATION_ERROR', 'INVALID_REASON']);
-const SUPPRESSION_NOT_FOUND_SCHEMA = suppressionErrorSchema(['NOT_FOUND']);
-const SUPPRESSION_DECISION_CONFLICT_SCHEMA = suppressionErrorSchema(
-  ['LEGAL_SUPPRESSION_IMMUTABLE', 'IDEMPOTENCY_CONFLICT', 'DECISION_NOT_PERSISTED'],
-  true,
-);
 
 /** M0②（Run 2.0）：gain-saas 任务归因（AcquisitionTask/TaskRun 的引擎侧引用）。 */
 class ExecuteTaskRefDto {
@@ -790,115 +702,6 @@ export class DiscoveryController {
         ),
       ),
     );
-  }
-
-  // ── Suppression ───────────────────────────────────────────────────────────
-
-  @Post('suppressions')
-  @RequireScopes('compliance:manage')
-  @HttpCode(201)
-  @ApiOperation({ summary: '加入禁联名单（email/domain/company_name）；命中的公司立即 SUPPRESSED',
-  })
-  @ApiEnvelope({ type: 'object', additionalProperties: true, description: 'Suppression 记录',
-    }, { status: 201 },
-  )
-  @ApiResponse({ status: 400, description: '请求校验失败或 suppression value 非法', schema: SUPPRESSION_CREATE_VALIDATION_ERROR_SCHEMA,
-  })
-  async addSuppression(@Ctx() ctx: RequestContext, @Body() dto: CreateSuppressionDto) {
-    return envelope(await this.discovery.addSuppression(ctx, dto));
-  }
-
-  @Get('suppressions')
-  @RequireScopes('compliance:manage')
-  @ApiOperation({
-    summary: '本 workspace 的禁联名单（workspace 隔离；租户 admin 可管理自己的禁联记录）',
-    description:
-      '只返回调用方 workspace 的 suppression 记录。展示的是租户自己提交的合规登记，不是引擎采集的招揽联系人；个人数据面（事件流）仍要求 personal-data:read，联系人面走 contact-discovery:read，都不在此端点开放。',
-  })
-  @ApiPageEnvelope({ type: 'object', additionalProperties: true, description: 'Suppression 记录',
-  })
-  @ApiResponse({ status: 400, description: '分页参数校验失败', schema: SUPPRESSION_PATH_VALIDATION_ERROR_SCHEMA,
-  })
-  async listSuppressions(@Ctx() ctx: RequestContext, @Query() page: SuppressionPageDto) {
-    const result = await this.discovery.listSuppressions(ctx, page);
-    return pageEnvelope(result.rows, result);
-  }
-
-  @Post('suppressions/:id/decisions')
-  @RequireScopes('compliance:manage')
-  @HttpCode(201)
-  @ApiOperation({
-    summary: '追加 suppression release/correction 请求；请求本身不解除禁联',
-    description: '法定 suppression 的 release 请求会持久化拒绝审计并返回 409。',
-  })
-  @ApiEnvelope({ type: 'object', additionalProperties: true, description: 'append-only SuppressionDecision',
-    }, { status: 201 },
-  )
-  @ApiParam({ name: 'id', format: 'uuid' })
-  @ApiResponse({ status: 400, description: '路径或请求体校验失败', schema: SUPPRESSION_DECISION_VALIDATION_ERROR_SCHEMA,
-  })
-  @ApiResponse({ status: 404, description: 'suppression 不存在', schema: SUPPRESSION_NOT_FOUND_SCHEMA,
-  })
-  @ApiResponse({
-    status: 409,
-    description: '法定 suppression 不可释放，或幂等 requestId 与首个事实冲突',
-    schema: SUPPRESSION_DECISION_CONFLICT_SCHEMA,
-  })
-  async requestSuppressionDecision(
-    @Ctx() ctx: RequestContext,
-    @Param('id', ParseUUIDPipe) id: string,
-    @Body() dto: SuppressionDecisionDto,
-  ) {
-    return envelope(await this.discovery.requestSuppressionDecision(ctx, id, dto));
-  }
-
-  @Get('suppressions/:id/decisions')
-  @RequireScopes('compliance:manage')
-  @ApiOperation({ summary: '列出 suppression 的 append-only release/correction 决策',
-  })
-  @ApiPageEnvelope({ type: 'object', additionalProperties: true, description: 'SuppressionDecision',
-  })
-  @ApiParam({ name: 'id', format: 'uuid' })
-  @ApiResponse({ status: 400, description: '路径或分页参数校验失败', schema: SUPPRESSION_PATH_VALIDATION_ERROR_SCHEMA,
-  })
-  @ApiResponse({ status: 404, description: 'suppression 不存在', schema: SUPPRESSION_NOT_FOUND_SCHEMA,
-  })
-  async listSuppressionDecisions(
-    @Ctx() ctx: RequestContext,
-    @Param('id', ParseUUIDPipe) id: string,
-    @Query() page: SuppressionPageDto,
-  ) {
-    const result = await this.discovery.listSuppressionDecisions(ctx, id, page);
-    return pageEnvelope(result.rows, result);
-  }
-
-  @Delete('suppressions/:id')
-  @RequireScopes('compliance:manage')
-  @ApiOperation({
-    summary: '已弃用：提交 preference release request，永不物理删除',
-    deprecated: true,
-  })
-  @ApiEnvelope({
-    type: 'object',
-    required: ['deleted', 'releaseRequested', 'decisionId'],
-    properties: {
-      deleted: { type: 'boolean', enum: [false] },
-      releaseRequested: { type: 'boolean', enum: [true] },
-      decisionId: { type: 'string', format: 'uuid' },
-    },
-  })
-  @ApiParam({ name: 'id', format: 'uuid' })
-  @ApiResponse({ status: 400, description: '路径参数校验失败', schema: SUPPRESSION_PATH_VALIDATION_ERROR_SCHEMA,
-  })
-  @ApiResponse({ status: 404, description: 'suppression 不存在', schema: SUPPRESSION_NOT_FOUND_SCHEMA,
-  })
-  @ApiResponse({
-    status: 409,
-    description: '法定 suppression 不可释放；拒绝决策已 append-only 持久化',
-    schema: SUPPRESSION_DECISION_CONFLICT_SCHEMA,
-  })
-  async removeSuppression(@Ctx() ctx: RequestContext, @Param('id', ParseUUIDPipe) id: string) {
-    return envelope(await this.discovery.removeSuppression(ctx, id));
   }
 
   @Get('data-providers')

@@ -89,18 +89,17 @@ ssh xin@100.68.31.20 /global/local-config/bin/api-token
 | Companies | 企业画像：提交官网、看完整度、审批事实后人工确认 |
 | Claims | 企业事实与来源：审批/驳回/撤销，冲突裁决 |
 | ICP | 理想客户画像：规则、回溯测试、查询计划 |
-| Discovery | 查询计划执行、规范化公司、联系人补全、抑制名单、数据源 |
+| Discovery | 查询计划执行、规范化公司、联系人补全、禁联判断、数据源 |
 | Leads | 评分产出与交付：交付包、接受/拒绝、制裁复核 |
 | JudgmentReview | 判定记录与人工复核队列：优先级/SLA、认领、结论回流 |
 | Metrics | 度量字典、观测与日/周汇总、VRIC 成对序列 |
 | Outreach | 联系点可触达性、退信/投诉回写、DNC 抑制（发送门事实源；真实发送在 gain-saas） |
-| Channels | 来源渠道注册与启停、导入模板、抓取运行与记录抽检复核 |
+| Channels | 平台渠道注册与启停、抓取运行及记录抽检复核 |
 | Seller Documents | 卖家资料：上传/检索/下载与重试 |
 | Packs / Skills / Agents | 能力包、技能与运营智能体的注册、激活与按租户授权 |
 | Campaign | 内部 campaign 计划草稿（服务间） |
 | Reports | 周报与反馈 |
 | Events | 事件投递账本与确认回执 |
-| Compliance | 数据主体删除请求（Art.17） |
 | ExecutionBudget | 平台内部执行预算包络（服务间调用） |
 | PlatformAuthority | 平台权威通道：技术报价、目标查询、撤销（服务间调用） |
 | System | 健康探针与身份（\`/whoami\`） |

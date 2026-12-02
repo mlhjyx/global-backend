@@ -1,14 +1,4 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import {
-  CAPPED_DISCOVERY_FIT_COMPANIES,
-  MAX_CONTACT_DISCOVERY_COMPANIES,
-  MAX_DISCOVERY_ENRICH_COMPANIES,
-  MAX_DISCOVERY_PLAN_QUERIES,
-  MAX_DISCOVERY_PROFILE_COMPANIES,
-  MAX_EMAIL_GUESS_CONTACTS,
-  MAX_ENRICH_CONTACTS_PER_REQUEST,
-} from '../discovery/execution-envelope';
 import {
   ExecutionBudgetGrantError,
 } from './execution-budget-authority.types';
@@ -22,7 +12,30 @@ import {
   type BudgetStatus,
   type BudgetStore,
 } from '../tools/budget-store';
+import {
+  assertBoundedPrintable,
+  isScopeUuid,
+  resolveTaskCounter,
+} from '../execution-limits/task-call-scope';
+import {
+  STATELESS_TASK_HARD_LIMITS,
+  TechnicalTaskLimitExceededError,
+} from '../execution-limits/task-limits';
 import { assertMicrousd } from '../tools/microusd';
+
+export {
+  type TaskCallScope as BypassTechnicalBudgetScope,
+  buildStreamingL2CompanyScope as buildStreamingL2CompanyBypassBudgetScope,
+  getActiveTaskCallScope as getActiveBypassTechnicalBudgetScope,
+  resolveTaskCounter as resolveBypassTechnicalBudgetCounter,
+  withTaskCallScope as withBypassTechnicalBudgetScope,
+} from '../execution-limits/task-call-scope';
+export {
+  assertStatelessModelCallLimits,
+  assertTaskCallLimit as assertStatelessTaskCallBudget,
+  STATELESS_TASK_HARD_LIMITS,
+  TechnicalTaskLimitExceededError,
+} from '../execution-limits/task-limits';
 
 /**
  * Pure technical sentinel used in bypass mode only to satisfy structural
@@ -30,276 +43,23 @@ import { assertMicrousd } from '../tools/microusd';
  */
 export const BYPASS_TECHNICAL_CAP_MICROUSD = 10_000_000_000n;
 
-/**
- * Pure stateless single-task technical hard limits enforced in bypass mode.
- * These protect upstream providers and host stability against runaway loops
- * without RS256 grant verification or legacy budget-ledger DB writes.
- */
-export const STATELESS_TASK_HARD_LIMITS = Object.freeze({
-  maxPlanQueries: MAX_DISCOVERY_PLAN_QUERIES,
-  maxDiscoveryCompanies: CAPPED_DISCOVERY_FIT_COMPANIES,
-  maxProfileCompanies: MAX_DISCOVERY_PROFILE_COMPANIES,
-  maxEnrichCompanies: MAX_DISCOVERY_ENRICH_COMPANIES,
-  maxContactsPerRequest: MAX_ENRICH_CONTACTS_PER_REQUEST,
-  maxContactDiscoveryCompanies: MAX_CONTACT_DISCOVERY_COMPANIES,
-  maxEmailGuessContacts: MAX_EMAIL_GUESS_CONTACTS,
-  maxModelOutputTokens: 32_768,
-  defaultModelTimeoutMs: 120_000,
-  defaultToolTimeoutMs: 60_000,
-  maxToolCallsPerTask: 2_000,
-  maxModelCallsPerTask: 1_000,
-  maxOperationsPerAccount: 3_000,
-  /**
-   * Dedicated per-company stateless technical safety valves for Async L2
-   * contact discovery & enrichment (`enrichStreamingTopKCompany`) in bypass mode.
-   * Decoupled from L0+L1 so large 500-company discovery runs can complete 100%
-   * of their matched companies while still tripping immediately on any single-company
-   * runaway loop.
-   */
-  maxStreamingL2ToolCallsPerCompany: 300,
-  maxStreamingL2ModelCallsPerCompany: 100,
-  maxStreamingL2OperationsPerCompany: 500,
-} as const);
-
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const MAX_KEY_LENGTH = 200;
 const MAX_TRACKED_ACCOUNTS = 2_048;
-
-export interface BypassTechnicalBudgetScope {
-  readonly workspaceId: string;
-  readonly accountKey: string;
-  readonly maxToolCalls?: number;
-  readonly maxModelCalls?: number;
-  readonly maxOperations?: number;
-}
-
-const bypassTechnicalBudgetScopeStorage =
-  new AsyncLocalStorage<BypassTechnicalBudgetScope>();
-
-export class TechnicalTaskLimitExceededError extends Error {
-  readonly code = 'TECHNICAL_TASK_LIMIT_EXCEEDED' as const;
-
-  constructor(
-    public readonly limitName: string,
-    public readonly observed: number,
-    public readonly maximum: number,
-  ) {
-    super(
-      `technical task limit exceeded (${limitName}): observed ${observed} > max ${maximum}`,
-    );
-    this.name = 'TechnicalTaskLimitExceededError';
-  }
-}
 
 // Legacy discovery histories keep their existing bypass route until the ledger cutover.
 export function isLegacyExecutionBudgetBypass(): boolean {
   return true;
 }
 
-export function assertStatelessModelCallLimits(input: {
-  readonly taskId: string;
-  readonly maxTokens?: number;
-  readonly taskMaxOutputTokens?: number;
-}): void {
-  const hardMaximum =
-    input.taskMaxOutputTokens !== undefined &&
-    Number.isSafeInteger(input.taskMaxOutputTokens) &&
-    input.taskMaxOutputTokens > 0
-      ? Math.min(
-          input.taskMaxOutputTokens,
-          STATELESS_TASK_HARD_LIMITS.maxModelOutputTokens,
-        )
-      : STATELESS_TASK_HARD_LIMITS.maxModelOutputTokens;
-  if (
-    input.maxTokens !== undefined &&
-    (!Number.isSafeInteger(input.maxTokens) ||
-      input.maxTokens < 1 ||
-      input.maxTokens > hardMaximum)
-  ) {
-    throw new TechnicalTaskLimitExceededError(
-      `model.maxTokens(${input.taskId})`,
-      input.maxTokens,
-      hardMaximum,
-    );
-  }
-}
-
-export function assertStatelessTaskCallBudget(
-  kind: 'tool' | 'model',
-  observedCount: number,
-  maximum?: number,
-): void {
-  const limit =
-    maximum ??
-    (kind === 'tool'
-      ? STATELESS_TASK_HARD_LIMITS.maxToolCallsPerTask
-      : STATELESS_TASK_HARD_LIMITS.maxModelCallsPerTask);
-  if (observedCount > limit) {
-    throw new TechnicalTaskLimitExceededError(
-      `${kind}.callsPerTask`,
-      observedCount,
-      limit,
-    );
-  }
-}
-
-function assertBoundedPrintable(name: string, value: string): void {
-  if (
-    !value ||
-    value.length > MAX_KEY_LENGTH ||
-    [...value].some((character) => character.charCodeAt(0) < 32)
-  ) {
-    throw new TypeError(
-      `${name} must be 1-${MAX_KEY_LENGTH} printable characters`,
-    );
-  }
-}
-
 function assertTechnicalBudgetScope(scopeKey: string): void {
-  if (scopeKey !== 'platform' && !UUID_PATTERN.test(scopeKey)) {
+  if (scopeKey !== 'platform' && !isScopeUuid(scopeKey)) {
     throw new ExecutionBudgetGrantError('EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH');
   }
 }
 
 function assertAuthorityUuid(authorityId: string): void {
-  if (!UUID_PATTERN.test(authorityId)) {
+  if (!isScopeUuid(authorityId)) {
     throw new ExecutionBudgetGrantError('EXECUTION_BUDGET_GRANT_INVALID');
   }
-}
-
-function assertBoundedScopeLimit(
-  name: string,
-  value: number | undefined,
-  ceiling: number,
-): number | undefined {
-  if (value === undefined) return undefined;
-  if (!Number.isSafeInteger(value) || value < 1 || value > ceiling) {
-    throw new RangeError(`${name} must be an integer between 1 and ${ceiling}`);
-  }
-  return value;
-}
-
-/**
- * Builds the isolated stateless technical safety-valve scope for one company
- * inside Async L2 (`enrichStreamingTopKCompany`) in bypass mode.
- *
- * Isolates only in-memory bypass runaway-loop counters from L0+L1 while keeping
- * `binding.accountKey` untouched for `usage_ledger`, `ai_trace`, and
- * `ExecutionBudgetBinding` attribution.
- */
-export function buildStreamingL2CompanyBypassBudgetScope(input: {
-  readonly workspaceId: string;
-  readonly runId: string;
-  readonly companyId: string;
-}): BypassTechnicalBudgetScope {
-  if (!UUID_PATTERN.test(input.workspaceId)) {
-    throw new ExecutionBudgetGrantError('EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH');
-  }
-  assertBoundedPrintable('runId', input.runId);
-  assertBoundedPrintable('companyId', input.companyId);
-  const accountKey = `streaming-l2:${input.runId}:${input.companyId}`;
-  assertBoundedPrintable('accountKey', accountKey);
-  return Object.freeze({
-    workspaceId: input.workspaceId,
-    accountKey,
-    maxToolCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingL2ToolCallsPerCompany,
-    maxModelCalls: STATELESS_TASK_HARD_LIMITS.maxStreamingL2ModelCallsPerCompany,
-    maxOperations: STATELESS_TASK_HARD_LIMITS.maxStreamingL2OperationsPerCompany,
-  });
-}
-
-/**
- * Runs `fn` inside a workspace-bound stateless bypass technical-budget scope.
- * Rejects `platform` / non-UUID scopes and limits above
- * `STATELESS_TASK_HARD_LIMITS` so sub-scopes can never weaken safety bounds or
- * affect `enforce` mode / `platform` schedules.
- */
-export function withBypassTechnicalBudgetScope<T>(
-  scope: BypassTechnicalBudgetScope,
-  fn: () => T,
-): T {
-  if (!UUID_PATTERN.test(scope.workspaceId)) {
-    throw new ExecutionBudgetGrantError('EXECUTION_BUDGET_GRANT_SCOPE_MISMATCH');
-  }
-  assertBoundedPrintable('accountKey', scope.accountKey);
-  const frozenScope: BypassTechnicalBudgetScope = Object.freeze({
-    workspaceId: scope.workspaceId,
-    accountKey: scope.accountKey,
-    ...(scope.maxToolCalls !== undefined
-      ? {
-          maxToolCalls: assertBoundedScopeLimit(
-            'maxToolCalls',
-            scope.maxToolCalls,
-            STATELESS_TASK_HARD_LIMITS.maxToolCallsPerTask,
-          ),
-        }
-      : {}),
-    ...(scope.maxModelCalls !== undefined
-      ? {
-          maxModelCalls: assertBoundedScopeLimit(
-            'maxModelCalls',
-            scope.maxModelCalls,
-            STATELESS_TASK_HARD_LIMITS.maxModelCallsPerTask,
-          ),
-        }
-      : {}),
-    ...(scope.maxOperations !== undefined
-      ? {
-          maxOperations: assertBoundedScopeLimit(
-            'maxOperations',
-            scope.maxOperations,
-            STATELESS_TASK_HARD_LIMITS.maxOperationsPerAccount,
-          ),
-        }
-      : {}),
-  });
-  return bypassTechnicalBudgetScopeStorage.run(frozenScope, fn);
-}
-
-export function getActiveBypassTechnicalBudgetScope():
-  | BypassTechnicalBudgetScope
-  | undefined {
-  return bypassTechnicalBudgetScopeStorage.getStore();
-}
-
-export function resolveBypassTechnicalBudgetCounter(input: {
-  readonly kind: 'tool' | 'model' | 'operation';
-  readonly workspaceId: string;
-  readonly accountKey: string;
-  readonly explicitMaximum?: number;
-}): {
-  readonly accountKey: string;
-  readonly maximum: number;
-} {
-  const defaultLimit =
-    input.kind === 'tool'
-      ? STATELESS_TASK_HARD_LIMITS.maxToolCallsPerTask
-      : input.kind === 'model'
-        ? STATELESS_TASK_HARD_LIMITS.maxModelCallsPerTask
-        : STATELESS_TASK_HARD_LIMITS.maxOperationsPerAccount;
-  const baseMaximum = input.explicitMaximum ?? defaultLimit;
-  const active = bypassTechnicalBudgetScopeStorage.getStore();
-  if (
-    !active ||
-    input.workspaceId === 'platform' ||
-    active.workspaceId !== input.workspaceId
-  ) {
-    return { accountKey: input.accountKey, maximum: baseMaximum };
-  }
-  const scopedMaximum =
-    input.kind === 'tool'
-      ? active.maxToolCalls
-      : input.kind === 'model'
-        ? active.maxModelCalls
-        : active.maxOperations;
-  return {
-    accountKey: active.accountKey,
-    maximum:
-      scopedMaximum !== undefined
-        ? Math.min(baseMaximum, scopedMaximum)
-        : baseMaximum,
-  };
 }
 
 /** Process-local technical limits and platform operation replay protection. */
@@ -322,7 +82,7 @@ export class StatelessTechnicalBudgetStore implements BudgetStore {
 
   private reserveOperation(input: BudgetReservationRequest): string {
     const { workspaceId, accountKey, operationKey } = input;
-    const resolved = resolveBypassTechnicalBudgetCounter({
+    const resolved = resolveTaskCounter({
       kind: 'operation',
       workspaceId,
       accountKey,
@@ -472,7 +232,7 @@ export class StatelessTechnicalBudgetStore implements BudgetStore {
     assertBoundedPrintable('accountKey', input.accountKey);
     // Preserve duplicate protection for as long as the platform account is retained.
     if (input.workspaceId === 'platform') return;
-    const resolved = resolveBypassTechnicalBudgetCounter({
+    const resolved = resolveTaskCounter({
       kind: 'operation',
       workspaceId: input.workspaceId,
       accountKey: input.accountKey,

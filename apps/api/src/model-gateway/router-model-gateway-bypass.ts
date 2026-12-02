@@ -13,11 +13,13 @@ import type {
 import { paidOperationKey } from "../common/paid-cost-ledger-contract";
 import {
   assertStatelessModelCallLimits,
-  assertStatelessTaskCallBudget,
-  resolveBypassTechnicalBudgetCounter,
-  STATELESS_TASK_HARD_LIMITS,
   TechnicalTaskLimitExceededError,
-} from "../execution-budget/legacy-execution-budget-mode";
+} from "../execution-limits/task-limits";
+import { recordModelCall } from "../execution-limits/task-call-counter";
+
+export { recordModelCall as recordBypassModelCall };
+export { resolveModelTaskTimeoutMs } from "../execution-limits/model-timeout";
+
 export function traceUsageFields(
   usage:
     | {
@@ -61,41 +63,8 @@ export function buildCachedStructuredOperationKey(
   ]);
 }
 
-const MAX_TRACKED_BYPASS_ACCOUNTS = 2_048;
 export function isWorkspaceModelBudgetBypass(ctx: AiContext): boolean {
   return !ctx.platformEgress && ctx.workspaceId !== "platform";
-}
-
-export function resolveModelTaskTimeoutMs(
-  registeredTimeoutMs: number | undefined,
-  bypassBudget: boolean,
-): number | undefined {
-  return (
-    registeredTimeoutMs ??
-    (bypassBudget ? STATELESS_TASK_HARD_LIMITS.defaultModelTimeoutMs : undefined)
-  );
-}
-
-export function recordBypassModelCall(
-  counts: Map<string, number>,
-  workspaceId: string,
-  accountKey: string,
-  maxCalls?: number,
-): void {
-  const resolved = resolveBypassTechnicalBudgetCounter({
-    kind: "model",
-    workspaceId,
-    accountKey,
-    explicitMaximum: maxCalls,
-  });
-  const key = `${workspaceId}\0${resolved.accountKey}`;
-  const next = (counts.get(key) ?? 0) + 1;
-  assertStatelessTaskCallBudget("model", next, resolved.maximum);
-  if (!counts.has(key) && counts.size >= MAX_TRACKED_BYPASS_ACCOUNTS) {
-    const oldest = counts.keys().next().value;
-    if (oldest !== undefined) counts.delete(oldest);
-  }
-  counts.set(key, next);
 }
 
 export function recordCachedStructuredTrace(
@@ -162,7 +131,7 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
       maxTokens: input.maxTokens,
       taskMaxOutputTokens: params.taskMaxOutputTokens,
     });
-    recordBypassModelCall(
+    recordModelCall(
       params.counts,
       ctx.workspaceId,
       params.accountKey,
