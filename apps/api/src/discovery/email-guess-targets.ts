@@ -1,3 +1,5 @@
+import { isPlaceholderContact } from './providers/contact-quality-filter';
+import { isBusinessRoleMailbox, isRecruitmentMailbox } from './contact-classifier';
 import { ConflictException } from '@nestjs/common';
 import { KnownEmailSample } from './email-format-learning';
 import {
@@ -24,7 +26,7 @@ export {
 export interface GuessTargetContact {
   id: string;
   fullName: string;
-  contactPoints: { type: string; value: string; status: string }[];
+  contactPoints: { type: string; value: string; status: string; sourceType?: string }[];
 }
 
 /** 从某公司联系人派生的猜测目标。 */
@@ -99,12 +101,15 @@ export function buildGuessTargets(
 ): GuessTargets {
   assertEmailGuessContactBound(maxContacts);
   const dom = domain.toLowerCase();
-  const knownSamples: KnownEmailSample[] = contacts.flatMap((c) =>
+  const people = contacts.filter(c => !isPlaceholderContact(c));
+  const knownSamples: KnownEmailSample[] = people.flatMap((c) =>
     c.contactPoints
-      .filter((p) => p.type === 'email' && p.status !== 'RISKY' && p.value.split('@')[1]?.toLowerCase() === dom)
+      .filter((p) => p.type === 'email' && p.status !== 'RISKY' && p.status !== 'INVALID' &&
+        (p.sourceType !== 'pattern_guess' || p.status === 'VALID') && !isBusinessRoleMailbox(p.value) &&
+        !isRecruitmentMailbox(p.value) && p.value.split('@')[1]?.toLowerCase() === dom)
       .map((p) => ({ fullName: c.fullName, email: p.value })),
   );
-  const emaillessAll = contacts
+  const emaillessAll = people
     .filter((c) => !c.contactPoints.some((p) => p.type === 'email'))
     .map((c) => ({ contactId: c.id, fullName: c.fullName }));
   return { knownSamples, emailless: emaillessAll.slice(0, maxContacts), emaillessTotal: emaillessAll.length };

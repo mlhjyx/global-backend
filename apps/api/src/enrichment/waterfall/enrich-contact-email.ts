@@ -112,7 +112,7 @@ export interface EnrichContactDeps {
   /** 验证瀑布单地址调用上限（计划 ≤6）。 */
   maxVerificationCalls?: number;
   onRateLimited?: () => void;
-  onFinderBlocked?: (provider: EmailEnrichmentAdapter['key'], reason: FinderDispatchBlock) => void;
+  onFinderBlocked?: (provider: EmailEnrichmentAdapter['key'], reason: FinderDispatchBlock, stop?: import('../finders/finder-dispatch').FinderStop) => void;
   dispatchFinder?: FinderDispatch;
   /** 进程内回调：本联系人拿到 VALID 个人邮箱时通知同公司后续联系人复用格式学习（绝不出进程）。 */
   onValidEmail?: (email: string) => void;
@@ -347,13 +347,13 @@ export async function enrichContactEmail(
       ? await deps.dispatchFinder(finder, findInput)
       : { outcome: await finder.findEmail(findInput) };
     if ('blocked' in dispatched) {
-      deps.onFinderBlocked?.(finder.key, dispatched.blocked);
+      deps.onFinderBlocked?.(finder.key, dispatched.blocked, dispatched.stop);
       continue;
     }
     const outcome = dispatched.outcome;
     attempts += 1;
     const errorCode = outcome.status === 'error' ? outcome.errorCode : null;
-    if (errorCode === 'provider_unavailable') deps.onFinderBlocked?.(finder.key, 'provider_unavailable');
+    if (errorCode === 'provider_unavailable') deps.onFinderBlocked?.(finder.key, 'provider_unavailable', dispatched.stop);
     if (errorCode === 'rate_limited') deps.onRateLimited?.();
     costMicrousd += outcome.costMicrousd;
     if (deps.circuits && errorCode !== 'provider_unavailable' &&

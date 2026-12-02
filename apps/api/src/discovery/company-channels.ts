@@ -10,8 +10,9 @@ import {
 } from './suppression-value';
 
 type SuppressionRow = { readonly type: string; readonly value: string };
+import { isRecruitmentMailbox } from './contact-classifier';
 import { isPlaceholderContact } from './providers/contact-quality-filter';
-import { isStrictContactPageUrl } from './impressum/find-legal-pages';
+import { isCompanyWebsitePageUrl, isStrictContactPageUrl } from './impressum/find-legal-pages';
 import {
   prioritizeBuyingCommitteeContacts,
   type ContactEmailPointLike,
@@ -43,6 +44,7 @@ export interface LeadPackageCompanyChannel {
   readonly status: string;
   readonly source_type: string;
   readonly source_url: string | null;
+  readonly published_on_official_site_other_domain?: true;
 }
 
 export type SocialPlatform =
@@ -130,6 +132,7 @@ export function filterReachableCompanyChannels(
     'email',
     suppressions.filter((row) => row.type === 'email').map((row) => row.value),
   );
+  const companyHost = canonicalizeSuppressionValue('domain', company.domain ?? '');
   const seen = new Set<string>();
   const out: LeadPackageCompanyChannel[] = [];
   for (const row of channels) {
@@ -139,7 +142,7 @@ export function filterReachableCompanyChannels(
     if (row.channel === 'email') {
       const email = canonicalizeSuppressionValue('email', value);
       const host = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
-      if (!email || suppressedEmails.has(email) || (host && suppressedDomains.has(host))) continue;
+      if (!email || isRecruitmentMailbox(email) || suppressedEmails.has(email) || (host && suppressedDomains.has(host))) continue;
     } else if (row.channel === 'form_url') {
       if (
         !isHttpsUrl(value) ||
@@ -159,6 +162,11 @@ export function filterReachableCompanyChannels(
         email_type: row.emailType ?? null,
         status: row.status,
         source_type: row.sourceType,
+        ...(row.channel === 'email' && row.sourceType !== 'operator' && companyHost && row.sourceUrl &&
+          isCompanyWebsitePageUrl(row.sourceUrl, companyHost) &&
+          !value.toLowerCase().split('@')[1]?.endsWith(`.${companyHost}`) &&
+          value.toLowerCase().split('@')[1] !== companyHost
+          ? { published_on_official_site_other_domain: true as const } : {}),
         source_url: isHttpsUrl(row.sourceUrl) ? row.sourceUrl : null,
       }),
     );
@@ -424,7 +432,7 @@ export async function loadLeadListChannelSummaries(
     let verifiedEmailCount = safeChannels.filter(
       (c) => c.channel === 'email' && c.status === 'VALID',
     ).length;
-    for (const ct of coContacts) {
+    for (const ct of namedContacts) {
       for (const pt of ct.contactPoints) {
         if (pt.type === 'email' && pt.status === 'VALID') verifiedEmailCount += 1;
       }

@@ -633,6 +633,7 @@ export function parseContactEnrichmentQualityFacts(
 /** Build the complete facts face from the original scoped head, steps and decisions only. */
 export function buildContactEnrichmentQualityFacts(
   record: EnrichmentRuntimeExecutionRecord,
+  placeholders: ReadonlySet<string> = new Set(),
 ): ContactEnrichmentQualityFactsV2 {
   const money = metadataMoney(record);
   const redacted = record.view.status === "REDACTED";
@@ -685,7 +686,11 @@ export function buildContactEnrichmentQualityFacts(
     ? []
     : targets.map((target) => {
         const decision = decisionById.get(target.contactId);
-        const fact = factById.get(target.contactId);
+        const original = factById.get(target.contactId);
+        const fact = original && placeholders.has(target.contactId) ? {
+          ...original, newValidPersonal: false, stockValidPersonal: false,
+          eligible: true, unresolved: !isContactQualitySkipReason(decision?.reasonCode ?? "PENDING"),
+        } : original;
         return {
           contactId: target.contactId,
           reasonCode: decision?.reasonCode ?? "PENDING",

@@ -390,6 +390,7 @@ export function sourceTypeForContactObservation(input: {
   switch (adapterKey) {
     case 'social_presence':
       return 'social';
+    case 'directory':
     case 'companies_house':
     case 'inpi_rne':
     case 'google_patents':
@@ -399,8 +400,7 @@ export function sourceTypeForContactObservation(input: {
     case 'operator':
       return 'operator';
     case 'decision_maker':
-    case 'public_web':
-    case 'directory': {
+    case 'public_web': {
       if (!sourcePage) return 'homepage';
       let pathname: string;
       try {

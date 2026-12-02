@@ -81,6 +81,22 @@ function classification(type: ContactEmailType): ContactEmailClassification {
   return { emailType: type, dataClass: dataClassFor(type) };
 }
 
+export function isRecruitmentMailbox(value: string): boolean {
+  const local = value.toLowerCase().split('@')[0]!.split('+')[0]!;
+  return /(?:^|[._-])(?:hr|jobs?|careers?|recruit(?:ment|ing|er)?|bewerbung(?:en)?|karriere|vacancies|curriculum|cv|resumes?|hiring|personnel|talentacquisition)(?:$|[._-])/u.test(local);
+}
+
+const BUSINESS_MAILBOXES = new Set([
+  'team', 'inquiries', 'orders', 'spares', 'reception', 'salesoffice', 'technical',
+  'technicalsupport', 'technicalenquiries', 'customerservice', 'technicalsales', 'salesdesk',
+]);
+
+export function isBusinessRoleMailbox(value: string): boolean {
+  const kind = classifyContactEmail(value).emailType;
+  const local = value.toLowerCase().split('@')[0]!.split('+')[0]!;
+  return !isRecruitmentMailbox(value) && (BUSINESS_MAILBOXES.has(local) || (kind !== 'other' && kind !== 'personal'));
+}
+
 export function classifyContactEmail(email: string): ContactEmailClassification {
   const match = EMAIL_SHAPE.exec(email.trim().toLowerCase());
   if (!match) return classification('other');

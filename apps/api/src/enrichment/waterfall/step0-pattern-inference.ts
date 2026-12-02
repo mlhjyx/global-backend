@@ -15,7 +15,8 @@ import {
   evaluateEmailGate,
   resolveEmailVerificationPolicy,
 } from '../../discovery/compliance/email-verification-gate';
-import { classifyContactEmail, type ContactEmailType } from '../../discovery/contact-classifier';
+import { isPlaceholderContact } from '../../discovery/providers/contact-quality-filter';
+import { classifyContactEmail, isBusinessRoleMailbox, isRecruitmentMailbox, type ContactEmailType } from '../../discovery/contact-classifier';
 import {
   buildVerificationRequestHash,
   recordContactPointVerificationEvent,
@@ -251,7 +252,7 @@ export async function loadKnownCompanyEmailSamples(
     },
     select: {
       value: true,
-      contact: { select: { fullName: true } },
+      contact: { select: { fullName: true, title: true, company: { select: { domain: true } } } },
     },
     take: 20,
   });
@@ -259,7 +260,9 @@ export async function loadKnownCompanyEmailSamples(
   for (const row of rows) {
     const email = typeof row.value === 'string' ? row.value.trim().toLowerCase() : '';
     const fullName = typeof row.contact?.fullName === 'string' ? row.contact.fullName.trim() : '';
-    if (!email || !fullName) continue;
+    const domain = canonicalizeSuppressionValue('domain', row.contact.company.domain ?? '');
+    if (!email || !fullName || !domain || email.split('@')[1] !== domain || isPlaceholderContact(row.contact) ||
+        isRecruitmentMailbox(email) || isBusinessRoleMailbox(email)) continue;
     const emailType = classifyContactEmail(email).emailType;
     if (emailType !== 'personal' && emailType !== 'other') continue;
     samples.push({ fullName, email });
@@ -275,7 +278,9 @@ export async function tryStep0PatternInference(
   if (deps.verifiers.length === 0 || input.knownCompanyEmailSamples.length === 0) {
     return { outcome: null, costMicrousd: 0 };
   }
-  const learned = inferEmailPattern([...input.knownCompanyEmailSamples]);
+  const domain = canonicalizeSuppressionValue('domain', input.domain);
+  const learned = inferEmailPattern(input.knownCompanyEmailSamples.filter(sample =>
+    sample.email.toLowerCase().split('@')[1] === domain && !isBusinessRoleMailbox(sample.email) && !isRecruitmentMailbox(sample.email)));
   if (!learned) return { outcome: null, costMicrousd: 0 };
 
   const candidates = applyLearnedPattern(learned, input.fullName, input.domain).slice(

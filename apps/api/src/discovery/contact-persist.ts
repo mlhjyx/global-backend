@@ -184,6 +184,10 @@ export async function persistDiscoveredContacts(
       email,
       externalIds: c.externalIds,
     });
+    if (c.expectedContactId && (ambiguous || hit?.contactId !== c.expectedContactId)) {
+      skippedInvalid += 1;
+      continue;
+    }
     const contactId = hit
       ? await mergeIntoContact(tx, args, c, hit)
       : await createContact(tx, args, c, email, ambiguous);
@@ -221,8 +225,9 @@ export async function persistDiscoveredContacts(
           : observationSourceType,
         ...(p.type === 'email'
           ? {
-              emailType: classifyContactEmail(p.value).emailType,
-              verificationMethod: 'provider_reported' as const,
+              emailType: c.expectedContactId && args.adapterKey === 'directory'
+                ? 'personal' : classifyContactEmail(p.value).emailType,
+              verificationMethod: c.expectedContactId && args.adapterKey === 'directory' ? 'import' : 'provider_reported',
               ...(args.lawfulBasis ? { legalBasis: args.lawfulBasis.basis } : {}),
               ...(sourceUrl ? { sourceUrl } : {}),
             }
@@ -297,7 +302,8 @@ export async function persistDiscoveredContacts(
         type: 'email',
         value: inferred,
         sourceType: 'pattern_guess',
-        emailType: classifyContactEmail(inferred).emailType,
+        emailType: c.expectedContactId && args.adapterKey === 'directory'
+          ? 'personal' : classifyContactEmail(inferred).emailType,
         verificationMethod: 'pattern_guess',
         legalBasis: args.lawfulBasis?.basis,
       });

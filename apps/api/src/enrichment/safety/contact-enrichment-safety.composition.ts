@@ -8,6 +8,7 @@ import type { ContactEnrichmentResultsPort } from "./contact-enrichment-results.
 import { listCompanyEnrichmentHeads } from "./enrichment-execution.repository";
 import type { ContactEnrichmentSafetyOptions, ContactEnrichmentSafetyResult } from "./contact-enrichment-safety.service";
 import { buildContactEnrichmentQualityResult, encodeContactEnrichmentResultCursor } from "./contact-enrichment-results.dto";
+import { isPlaceholderContact } from '../../discovery/providers/contact-quality-filter';
 import { buildContactEnrichmentQualityFacts, buildStreamingContactEnrichmentQualityFacts } from "./contact-enrichment-quality-facts.dto";
 import { readStreamingContactEnrichmentResult } from "./streaming-contact-enrichment-results";
 
@@ -50,7 +51,7 @@ async function enrichmentResultsPage(
       if (result) items.push(buildStreaming(result));
     } else {
       const record = await deps.loadById(scope, head.id);
-      if (record) items.push(build(record));
+      if (record) items.push(await build(record));
     }
   }
   const hasMore = heads.length > parsed.limit;
@@ -97,13 +98,25 @@ export async function readContactEnrichmentResult(
     deps.database, { workspaceId: context.workspaceId, companyId }, { operationRef },
   );
 }
+function companyQualityFacts(deps: ContactEnrichmentResultsAdapterDeps, workspaceId: string, companyId: string) {
+  return async (record: import('./enrichment-safety.contract').EnrichmentRuntimeExecutionRecord) => {
+    const ids = record.plan?.targets.map(target => target.contactId) ?? [];
+    if (!ids.length || record.view.status === 'REDACTED') return buildContactEnrichmentQualityFacts(record);
+    const people = await deps.database.withWorkspace(workspaceId, tx => tx.canonicalContact.findMany({
+      where: { workspaceId, companyId, id: { in: ids } }, select: { id: true, fullName: true, title: true },
+    }));
+    const placeholders = new Set(people.filter(isPlaceholderContact).map(p => p.id));
+    return buildContactEnrichmentQualityFacts(record, placeholders);
+  };
+}
+
 export function listContactEnrichmentQualityFacts(
   deps: ContactEnrichmentResultsAdapterDeps,
   context: { workspaceId: string },
   companyId: string,
   parsed: import('./contact-enrichment-results.dto').ContactEnrichmentResultsQuery,
 ) {
-  return enrichmentResultsPage(deps, context, companyId, parsed, buildContactEnrichmentQualityFacts, buildStreamingContactEnrichmentQualityFacts);
+  return enrichmentResultsPage(deps, context, companyId, parsed, companyQualityFacts(deps, context.workspaceId, companyId), buildStreamingContactEnrichmentQualityFacts);
 }
 export async function readContactEnrichmentQualityFacts(
   deps: ContactEnrichmentResultsAdapterDeps,
@@ -111,7 +124,7 @@ export async function readContactEnrichmentQualityFacts(
   companyId: string,
   operationRef: string,
 ) {
-  const existing = await enrichmentResultByRef(deps, context, companyId, operationRef, buildContactEnrichmentQualityFacts);
+  const existing = await enrichmentResultByRef(deps, context, companyId, operationRef, companyQualityFacts(deps, context.workspaceId, companyId));
   if (existing) return existing;
   const streaming = await readStreamingContactEnrichmentResult(
     deps.database, { workspaceId: context.workspaceId, companyId }, { operationRef },
