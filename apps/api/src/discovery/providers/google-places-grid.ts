@@ -238,7 +238,10 @@ export function detectSolarChannelCategories(
     ...stringList(filters.trade_side),
     ...stringList(filters.business_model),
   ].join(' ');
-  if (!hasSolarProduct(readProductIntent(filters).confirmed_products)) return [];
+  const confirmed = readProductIntent(filters).confirmed_products;
+  // ICPs written before product intent existed: only explicit solar wording counts,
+  // never inverter / electrical / storage terms on their own.
+  if (!hasSolarProduct(confirmed.length ? confirmed : [corpus])) return [];
 
   const ordered: SolarChannelCategory[] = [];
   const add = (cat: SolarChannelCategory): void => {

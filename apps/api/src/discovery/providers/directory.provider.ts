@@ -700,6 +700,9 @@ export function selectDirectoryListingMembers(
   pageText: string,
 ): { members: readonly DirectoryMember[]; pilotMembers: ReadonlySet<DirectoryMember>; expand: boolean } {
   const anchors = productSearchAnchors(query);
+  // ICPs written before product intent existed carry no confirmed product: keep the
+  // previous whole-page behaviour instead of capping every member as a pilot.
+  if (!anchors.length) return { members, pilotMembers: new Set<DirectoryMember>(), expand: true };
   const countries = targetCountryCodes(query).map((country) => country.toUpperCase());
   const roles = tradeRoleTerms(tradeRoleFor(query), searchLanguageFor(query));
   const page = pageText.toLowerCase().replace(/\s+/gu, ' ');
