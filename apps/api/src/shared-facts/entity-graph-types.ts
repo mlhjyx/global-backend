@@ -125,6 +125,13 @@ export interface FieldProvenanceEntry {
 export type FieldProvenanceMap = Readonly<Record<string, FieldProvenanceEntry>>;
 
 /** Complete 7-Layer Objective Company Asset persisted in `platform_shared.company_fact`. */
+// Lists are unioned across trust tiers. A field-level origin cannot establish
+// that each member was observed on the company's own website.
+export const WEBSITE_LIST_FIELDS = ['productCategories', 'partnerBrands', 'roleEmails', 'switchboardPhones'] as const;
+export function websiteItemProofKey(field: typeof WEBSITE_LIST_FIELDS[number], value: string): string {
+  return 'websiteItem.' + field + '.' + createHash('sha256').update(value.toLowerCase()).digest('hex');
+}
+
 export interface EntityGraphFact {
   readonly entityId: string;
   readonly schemaVersion: typeof ENTITY_GRAPH_SCHEMA_VERSION;

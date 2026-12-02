@@ -13,6 +13,7 @@ import {
   type ObjectiveTradeRole,
 } from './green-company-fact';
 import {
+  WEBSITE_LIST_FIELDS, websiteItemProofKey,
   ALLOWED_SOURCE_SET,
   bucketAndPrioritizeRoleEmails,
   computeFactVersionHash,
@@ -377,6 +378,11 @@ function buildInitialFieldProvenance(
   const prov: Record<string, FieldProvenanceEntry> = {};
   for (const [field, present] of checks) {
     if (present) prov[field] = entry;
+  }
+  if (entry.sourceKind === 'public_web' || entry.sourceKind === 'public_web_streaming') {
+    for (const field of WEBSITE_LIST_FIELDS) {
+      for (const value of fact[field]) prov[websiteItemProofKey(field, value)] = entry;
+    }
   }
   return prov;
 }

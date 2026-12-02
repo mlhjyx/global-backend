@@ -12,6 +12,7 @@ import {
   STREAMING_L2_PARALLEL_CONCURRENCY,
   STREAMING_L2_PARALLEL_PATCH_ID,
 } from './discovery.streaming-knobs';
+import type { QualifyActivities } from './qualify.activities';
 import type { DiscoveryActivities } from './discovery.activities';
 import type { StreamingDiscoveryActivities } from './discovery.streaming.activities';
 
@@ -33,7 +34,7 @@ export interface StreamingL2EnrichmentInput {
 }
 
 const l2Activities = proxyActivities<
-  Pick<DiscoveryActivities, 'registerWatchesForRun'> &
+  Pick<DiscoveryActivities, 'registerWatchesForRun'> & Pick<QualifyActivities, 'refreshStreamingL2Lead'> &
     Pick<
       StreamingDiscoveryActivities,
       'startStreamingL2Stage' | 'enrichStreamingTopKCompany' | 'completeStreamingL2Stage'
@@ -64,12 +65,23 @@ export async function streamingL2EnrichmentWorkflow(
     commandId: input.commandId,
   };
   const usesParallelPool = patched(STREAMING_L2_PARALLEL_PATCH_ID);
+  const refreshLead = patched('streaming-l2-refresh-qualified-lead-v1');
   const defaultConcurrency = usesParallelPool ? STREAMING_L2_PARALLEL_CONCURRENCY : 2;
   const concurrency = Math.max(
     1,
     Math.min(STREAMING_L2_PARALLEL_CONCURRENCY, Math.trunc(input.l2Concurrency || defaultConcurrency)),
   );
   const topK = input.topK ?? [];
+
+  async function enrich(candidate: StreamingL2CandidateInput, index: number) {
+    const company = { ...authority, runId: input.runId, icpId: input.icpId, companyId: candidate.companyId };
+    const result = await l2Activities.enrichStreamingTopKCompany({
+      ...company,
+      ...(candidate.verdict === 'match' && index < MAX_RUN_ENRICH_COMPANIES ? { enrichmentSlot: index } : {}),
+    });
+    if (refreshLead) await l2Activities.refreshStreamingL2Lead(company);
+    return result;
+  }
 
   let enriched = 0;
   let contactsFound = 0;
@@ -95,15 +107,7 @@ export async function streamingL2EnrichmentWorkflow(
           nextIndex += 1;
           const candidate = topK[idx]!;
           try {
-            const res = await l2Activities.enrichStreamingTopKCompany({
-              ...authority,
-              runId: input.runId,
-              icpId: input.icpId,
-              companyId: candidate.companyId,
-              ...(candidate.verdict === 'match' && idx < MAX_RUN_ENRICH_COMPANIES
-                ? { enrichmentSlot: idx }
-                : {}),
-            });
+            const res = await enrich(candidate, idx);
             enriched += 1;
             contactsFound += res.contactsCreated;
           } catch (err) {
@@ -121,17 +125,7 @@ export async function streamingL2EnrichmentWorkflow(
       for (let i = 0; i < topK.length; i += concurrency) {
         const batch = topK.slice(i, i + concurrency);
         const settled = await Promise.allSettled(
-          batch.map((candidate, offset) =>
-            l2Activities.enrichStreamingTopKCompany({
-              ...authority,
-              runId: input.runId,
-              icpId: input.icpId,
-              companyId: candidate.companyId,
-              ...(candidate.verdict === 'match' && i + offset < MAX_RUN_ENRICH_COMPANIES
-                ? { enrichmentSlot: i + offset }
-                : {}),
-            }),
-          ),
+          batch.map((candidate, offset) => enrich(candidate, i + offset)),
         );
         for (const item of settled) {
           if (item.status === 'fulfilled') {

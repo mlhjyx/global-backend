@@ -1,0 +1,36 @@
+{
+  "$id": "https://contracts.global/events/payloads/lead-qualified-contacts-refreshed.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LeadQualifiedContactsRefreshed v1",
+  "description": "Replaces contact references on exactly one prior LeadQualified projection. Largest lead revision wins. The original decision and event remain immutable.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "lead_id",
+    "qualification_event_id",
+    "revision",
+    "contact_refs",
+    "canonical_company_id"
+  ],
+  "properties": {
+    "lead_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "qualification_event_id": {
+      "type": "string",
+      "format": "uuid"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "contact_refs": {
+      "$ref": "lead-qualified.v2.schema.json#/properties/contact_refs"
+    },
+    "canonical_company_id": {
+      "type": "string",
+      "format": "uuid"
+    }
+  }
+}

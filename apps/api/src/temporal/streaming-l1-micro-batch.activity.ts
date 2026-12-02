@@ -1,3 +1,4 @@
+import { freshDeliveryProfile, type DeliveryProfile, type SharedWebsiteFact } from './streaming-delivery-facts';
 import { samePurchasingCompany } from '../discovery/streaming/qualification-evidence';
 import { L1Stages, L1StageTimeout } from '../discovery/streaming/l1-stages';
 import type { Prisma } from '@prisma/client';
@@ -258,6 +259,7 @@ export interface MicroBatchActivityDeps {
     companyId: string,
     extraction: StreamingCompanyExtraction,
     companyOverview?: CompanyWebsiteOverview,
+    delivery?: { shared?: SharedWebsiteFact; fresh?: DeliveryProfile },
   ) => Promise<void>;
   readonly cancellation?: AbortSignal;
   readonly throwIfCancelled: () => void;
@@ -286,6 +288,7 @@ interface PreparedCompanyForFit {
   readonly extraction: StreamingCompanyExtraction | null;
   readonly overviewPage?: CompanyOverviewPage;
   readonly sharedFactHit: boolean;
+  readonly sharedWebsiteFact?: SharedWebsiteFact;
   readonly cooldownFlagged: boolean;
   readonly cooldownRetryAfterDays: number | null;
   readonly candidate: MicroBatchFitCandidate;
@@ -393,7 +396,8 @@ async function extractSingleCompanyForMicroBatch(params: {
     };
     const prepared: PreparedCompanyForFit = {
       company, isImportedBuyer, effectiveDomain, extraction, overviewPage, stages,
-      sharedFactHit: resolved.sharedFactHit, cooldownFlagged: resolved.cooldownFlagged,
+      sharedFactHit: resolved.sharedFactHit, sharedWebsiteFact: resolved.sharedWebsiteFact,
+      cooldownFlagged: resolved.cooldownFlagged,
       cooldownRetryAfterDays: resolved.cooldownRetryAfterDays, candidate,
     };
     if (shouldEmitObjectiveWriteback(prepared)) {
@@ -596,7 +600,10 @@ export async function processStreamingL1MicroBatchHelper(
 
     const committed = await prep.stages.measure('writeback', () => deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
       if (extraction && extraction.pagesFetched.length > 0) {
-        await deps.persistExtractionFacts(tx, args.workspaceId, prep.company.id, extraction, overview);
+        await deps.persistExtractionFacts(tx, args.workspaceId, prep.company.id, extraction, overview, {
+          shared: prep.sharedWebsiteFact,
+          fresh: !prep.sharedFactHit ? freshDeliveryProfile(prep.candidate.profile, extraction.homepageUrl, extraction.overviewPage?.fetchedAt ?? new Date().toISOString()) : undefined,
+        });
       }
       const claim = await tx.discoveryCompanyJob.updateMany({
         where: { runId: args.runId, canonicalCompanyId: prep.company.id, stage: 'profiling', verdictDeep: null },

@@ -595,6 +595,72 @@
         "type": "string",
         "pattern": "^[A-Z][A-Z0-9_]*$"
       }
+    },
+    "company_overview": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "additionalProperties": false,
+      "required": [
+        "description",
+        "main_business",
+        "official_website",
+        "sources"
+      ],
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "main_business": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "official_website": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "field",
+              "source_url",
+              "fetched_at"
+            ],
+            "properties": {
+              "field": {
+                "enum": [
+                  "description",
+                  "main_business",
+                  "location",
+                  "website"
+                ]
+              },
+              "source_url": {
+                "type": "string",
+                "format": "uri"
+              },
+              "fetched_at": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "date-time"
+              }
+            }
+          }
+        }
+      }
     }
   }
 }
