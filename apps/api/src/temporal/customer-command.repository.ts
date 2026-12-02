@@ -3,6 +3,7 @@ import { ApplicationFailure } from '@temporalio/activity';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { DiscoveryExecutionContext } from '../execution-limits/discovery-execution-context';
 import { readManufacturerNetworkExecutionSnapshot } from '../discovery/manufacturer-network-execution';
+import { discoveryControlFailure } from './discovery-control-failure';
 import { CUSTOMER_COMMAND_VERSION, isCustomerCommand, type CustomerCommand } from './customer-command';
 
 // Only objects created after a successful tenant readback may authorize downstream I/O.
@@ -10,7 +11,7 @@ const admittedDiscoveryContexts = new WeakSet<DiscoveryExecutionContext>();
 
 export function assertActiveDiscoveryContext(context: DiscoveryExecutionContext | undefined, workspaceId: string): asserts context is DiscoveryExecutionContext {
   if (!context || !admittedDiscoveryContexts.has(context) || context.workspaceId !== workspaceId) {
-    throw ApplicationFailure.nonRetryable('DISCOVERY_EXECUTION_CONTEXT_INVALID', 'DISCOVERY_EXECUTION_CONTEXT_INVALID');
+    throw discoveryControlFailure('DISCOVERY_EXECUTION_CONTEXT_INVALID');
   }
   if (context.expiresAtMs <= Date.now()) {
     throw ApplicationFailure.nonRetryable('DISCOVERY_RUN_LEASE_EXPIRED', 'DISCOVERY_RUN_LEASE_EXPIRED');

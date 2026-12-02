@@ -1,5 +1,6 @@
 import { canonicalDigest } from '../model-runtime/context-engine';
 import { isDeepStrictEqual } from 'node:util';
+import { discoveryControlFailure } from './discovery-control-failure';
 import { encodeDiscoveryStageStop, encodeDiscoveryFitLimit, type DiscoveryStageStop } from './discovery-result-history';
 import { TechnicalTaskLimitExceededError } from '../execution-limits/task-limits';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
@@ -926,10 +927,7 @@ export function createDiscoveryActivities(deps: {
           );
       const adapters = narrowBySourceHints(args.query.filters, classAdapters, (adapter) => adapter.key);
       if (adapters.length > MAX_DISCOVERY_PROVIDER_ADAPTERS) {
-        throw ApplicationFailure.nonRetryable(
-          'DISCOVERY_PROVIDER_COUNT_LIMIT',
-          'DISCOVERY_PROVIDER_COUNT_LIMIT',
-        );
+        throw discoveryControlFailure('DISCOVERY_PROVIDER_COUNT_LIMIT');
       }
       for (const adapter of adapters) {
         assertProductDiscoveryProvenance({ providerKey: adapter.key });
@@ -1424,10 +1422,7 @@ export function createDiscoveryActivities(deps: {
         return { icpBrief, companies };
       });
       if (companies.length > MAX_DISCOVERY_FIT_COMPANIES) {
-        throw ApplicationFailure.nonRetryable(
-          'DISCOVERY_FIT_COMPANY_LIMIT',
-          'DISCOVERY_FIT_COMPANY_LIMIT',
-        );
+        throw discoveryControlFailure('DISCOVERY_FIT_COMPANY_LIMIT');
       }
 
       const verdicts: Record<string, number> = {
