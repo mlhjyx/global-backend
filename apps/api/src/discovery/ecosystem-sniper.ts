@@ -9,6 +9,7 @@
  *  3. 客户种子 CSV 导入（parseCustomerSeedCsv）：零依赖 RFC-4180 安全解析 + CWE-1236 公式中和，
  *     为 Exa `findSimilar` Lookalike 扩展与已有客户去重提供确定性种子列表。
  */
+import { canonicalDomain } from './canonical-domain';
 import { normalizeDomain } from './identity';
 import type { PlanQueryShape } from './icp-to-cpv';
 import { lookupCountryIso } from './vocab';
@@ -221,22 +222,23 @@ function readSeedDomains(raw: unknown, max = 10): string[] {
 
 /**
  * Propagates ICP-level `competitor_brands`, `ecosystem_brands`, and `seed_domains`
- * (`lookalike_urls`) onto `public_web` queries when those queries did not already set them.
+ * (`lookalike_urls`) onto `public_web` queries. When accepted seeds contribute to a query,
+ * freeze the merged domains and their origin, with explicitly configured domains first.
  */
 export function withIcpSniperAndSeedFilters<Q extends PlanQueryShape>(
   queries: readonly Q[],
   companyAttributes: unknown,
+  acceptedSeeds: readonly string[] = [],
 ): Q[] {
-  if (!companyAttributes || typeof companyAttributes !== 'object' || Array.isArray(companyAttributes)) {
-    return [...queries];
-  }
-  const attrs = companyAttributes as Record<string, unknown>;
+  const attrs = companyAttributes && typeof companyAttributes === 'object' && !Array.isArray(companyAttributes)
+    ? companyAttributes as Record<string, unknown>
+    : {};
   const competitorBrands = readTermList(attrs.competitor_brands ?? attrs.competitorBrands);
   const ecosystemBrands = readTermList(attrs.ecosystem_brands ?? attrs.ecosystemBrands);
   const seedDomains = readSeedDomains(
     attrs.seed_domains ?? attrs.seedDomains ?? attrs.lookalike_urls ?? attrs.lookalikeUrls,
   );
-  if (!competitorBrands.length && !ecosystemBrands.length && !seedDomains.length) {
+  if (!competitorBrands.length && !ecosystemBrands.length && !seedDomains.length && !acceptedSeeds.length) {
     return [...queries];
   }
   return queries.map((query) => {
@@ -257,6 +259,23 @@ export function withIcpSniperAndSeedFilters<Q extends PlanQueryShape>(
     if (seedDomains.length && nextFilters.seed_domains == null && nextFilters.lookalike_urls == null) {
       nextFilters.seed_domains = seedDomains;
       changed = true;
+    }
+    if (acceptedSeeds.length) {
+      const seedSources = new Map<string, 'manual' | 'query' | 'accepted'>();
+      const addSeeds = (domains: readonly string[], source: 'manual' | 'query' | 'accepted') => {
+        for (const value of domains) {
+          const domain = canonicalDomain(value);
+          if (domain && !seedSources.has(domain)) seedSources.set(domain, source);
+        }
+      };
+      addSeeds(seedDomains, 'manual');
+      addSeeds(readSeedDomains(filters.seed_domains ?? filters.lookalike_urls), 'query');
+      addSeeds(acceptedSeeds, 'accepted');
+      if ([...seedSources.values()].includes('accepted')) {
+        nextFilters.seed_domains = [...seedSources.keys()];
+        nextFilters.seed_domain_sources = [...seedSources].map(([domain, source]) => ({ domain, source }));
+        changed = true;
+      }
     }
     return changed ? { ...query, filters: nextFilters } : query;
   });
