@@ -129,6 +129,12 @@ function sourcePhysicalWire(ctx: ToolContext, wireId: string): DispatchPhysicalW
   if (ctx.workspaceId === "platform" && typeof dispatch !== "function") {
     throw new ExecutionControlError("PLATFORM_EGRESS_PHYSICAL_WIRE_UNAVAILABLE");
   }
+  if (ctx.signal) {
+    const signal = ctx.signal;
+    return (execute) => dispatch
+      ? dispatch(wireId, () => execute(signal))
+      : execute(signal);
+  }
   return dispatch ? (execute) => dispatch(wireId, execute) : undefined;
 }
 
@@ -198,6 +204,7 @@ export const crawl4aiRenderTool: Tool<Crawl4aiRenderInput, CrawlHtmlResult & { r
         ? await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId, undefined, { spaMode: input.spaMode, waitUntil: input.waitUntil, removeOverlayElements: input.removeOverlayElements, removeConsentPopups: input.removeConsentPopups, delayBeforeReturnHtmlSeconds: input.delayBeforeReturnHtmlSeconds })
         : await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId);
     } catch (error) {
+      ctx.signal?.throwIfAborted();
       if (isWorkspaceRenderTimeout(error, ctx)) return { data: { url: input.url, html: CRAWL4AI_RENDER_EMPTY_HTML, headers: {} }, costCents: 0, degraded: true };
       throw error;
     }
@@ -307,6 +314,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
         {
           authorizeExternalAction: ctx.authorizeExternalAction,
           beforePhysicalWire: ctx.beforePhysicalWire,
+          ...(ctx.signal ? { dispatchPhysicalWire: (send) => send(ctx.signal) } : {}),
         },
       );
       return httpGetResult(res, input.method);

@@ -1,3 +1,8 @@
+import { structuredToken } from '../raw-source-provider-schema';
+import { normalizeCompanyNameTypography } from '../company-name-format';
+import { productTopics, readProductIntent } from '../product-intent';
+import { validGenericExternalId } from '../raw-source-external-id';
+import { keepControlledTerms, stableSourcePageUrl } from '../source-payload-mapping';
 import { createHash } from 'node:crypto';
 import {
   CompanyDiscoveryAdapter,
@@ -68,9 +73,12 @@ export class TradeFairDiscoveryProvider implements CompanyDiscoveryAdapter {
 
     const f = query.filters ?? {};
     const industryTerms = [f.industry, f.sub_industry].flat().filter(Boolean).map(String);
+    const intent = readProductIntent(f);
     const fairs = selectFairs({
-      industryTerms,
-      keywords: query.keywords,
+      industryTerms: intent.confirmed_products.length ? [] : industryTerms,
+      keywords: intent.confirmed_products.length
+        ? productTopics(intent)
+        : query.keywords,
       region: String(f.region ?? ''),
     });
     if (!fairs.length) {
@@ -212,31 +220,27 @@ export function mapTradeFairExhibitorToRecord(args: {
   fetchedAt: string;
 }): ProviderCompanyRecord {
   const { fair, exhibitor } = args;
+  const sourceId = `${fair.slug}:${exhibitor.externalId}`;
+  const contentHash = createHash('sha256').update(sourceId).digest('hex');
+  const country = exhibitor.country?.trim().toUpperCase();
+  const products = keepControlledTerms(exhibitor.products);
+  const stand = exhibitor.stand?.normalize('NFKC').trim();
   return {
-    externalId: `${fair.slug}:${exhibitor.externalId}`,
-    name: exhibitor.companyName,
-    domain: exhibitor.website
-      ? (normalizeDomain(exhibitor.website) ?? undefined)
-      : undefined,
-    country: exhibitor.country,
+    externalId: validGenericExternalId(sourceId) ? sourceId : `${fair.slug}:h${contentHash}`,
+    name: normalizeCompanyNameTypography(exhibitor.companyName),
+    domain: normalizeDomain(exhibitor.website) ?? undefined,
+    ...(country && /^[A-Z]{2}$/u.test(country) ? { country } : {}),
     attributes: {
-      // 展会公示的公开商务联系点（非个人数据）——adapter 输出保持不变；Raw boundary 另做公司事实净化。
-      public_email: exhibitor.email ?? null,
-      public_phone: exhibitor.phone ?? null,
-      stand: exhibitor.stand ?? null,
-      products: exhibitor.products,
-      description: exhibitor.description ?? null,
+      ...(products.length ? { products } : {}),
+      ...(structuredToken(stand, 40) ? { stand } : {}),
       hiring_signal: exhibitor.hiring ?? false,
       source_fair: fair.slug,
-      source_fair_name: fair.name,
       source_class: args.sourceClass,
     },
     provenance: {
-      sourceUrl: fair.exhibitorUrl,
+      sourceUrl: stableSourcePageUrl(fair.exhibitorUrl) ?? fair.exhibitorUrl,
       fetchedAt: args.fetchedAt,
-      contentHash: createHash('sha256')
-        .update(`${fair.slug}:${exhibitor.externalId}`)
-        .digest('hex'),
+      contentHash,
       parserVersion: PARSER_VERSION,
     },
   };

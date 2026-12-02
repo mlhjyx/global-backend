@@ -88,12 +88,14 @@ export async function searxSearch(
   timeoutMs = 30_000,
   workspaceId?: string,
   semaphore: TenantConcurrencySemaphore = getSearxngTenantSemaphore(),
+  signal?: AbortSignal,
 ): Promise<SearxResponse> {
   const params = searchParams(query);
 
   return semaphore.withTenantSlot(workspaceId, async () => {
+    const timeout = AbortSignal.timeout(timeoutMs);
     const res = await fetch(`${baseUrl()}/search?${params.toString()}`, {
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       headers: { Accept: 'application/json' },
     });
     if (!res.ok) {
@@ -108,7 +110,7 @@ export async function searxSearch(
       infoboxes: json.infoboxes ?? [],
       numberOfResults: json.numberOfResults ?? (json.results?.length ?? 0),
     };
-  });
+  }, signal);
 }
 
 export const SEARXNG_NATIVE_TIMEOUT_MS = 30_000;
@@ -171,14 +173,16 @@ export async function searxSearchPaged(
   pages = 1,
   timeoutMs = 30_000,
   workspaceId?: string,
+  signal?: AbortSignal,
 ): Promise<SearxResult[]> {
   const out: SearxResult[] = [];
   const seen = new Set<string>();
   for (let p = 1; p <= pages; p++) {
     let resp: SearxResponse;
     try {
-      resp = await searxSearch({ ...query, pageno: p }, timeoutMs, workspaceId);
+      resp = await searxSearch({ ...query, pageno: p }, timeoutMs, workspaceId, undefined, signal);
     } catch (error) {
+      signal?.throwIfAborted();
       if (p === 1 && out.length === 0 && classifySearxngCooldownReason(error) !== null) {
         throw error;
       }

@@ -1,3 +1,4 @@
+import { directProductTerms, productTopics, readProductIntent, withProductIntent } from '../discovery/product-intent';
 import { canonicalDigest } from '../model-runtime/context-engine';
 import { isDeepStrictEqual } from 'node:util';
 import { discoveryControlFailure } from './discovery-control-failure';
@@ -608,6 +609,8 @@ function isLostTaxonomyNormalization(error: unknown): boolean {
 
 /** ICP 品类上下文（只供模型判断相关品类，不进输出）。 */
 export function icpProductContext(companyAttributes: unknown): string {
+  const intent = readProductIntent(companyAttributes);
+  if (intent.confirmed_products.length) return directProductTerms(intent).join(', ').slice(0, 600);
   const attributes = (companyAttributes ?? {}) as Record<string, unknown>;
   return [attributes.industry, attributes.sub_industry, attributes.product]
     .flat()
@@ -978,9 +981,9 @@ export function createDiscoveryActivities(deps: {
       // 词表归一（docs/backend/vocab-taxonomy.md）：把 filters 里的行业/国家自由词（中/英/德）
       // 归一到规范节点，注入 resolved 码供会读它们的源精确路由。未接 resolver 或未命中时，
       // provider 回退到内置 vocab.ts。
-      const enriched: Record<string, unknown> = {
-        ...(args.query.filters ?? {}),
-      };
+      const productIntent = readProductIntent(args.query.filters);
+      const providerQuery = withProductIntent(args.query, productIntent);
+      const enriched: Record<string, unknown> = { ...providerQuery.filters };
       // A provider whose operation cannot be replayed (settled or in flight without a durable
       // result, the way a retry finds the call a broken attempt left behind) answers this query
       // with nothing instead of failing it: the query still ends with its receipt, which the
@@ -1008,7 +1011,9 @@ export function createDiscoveryActivities(deps: {
       // lost call falls back to the providers' vocabularies (isLostTaxonomyNormalization).
       const taxonomyConsumed = adapters.some((adapter) => adapter.consumesResolvedTaxonomy === true);
       // Bounded per query: each unresolved term costs one taxonomy.normalize call.
-      const { industryTerms, countryTerms } = queryTaxonomyTerms(enriched);
+      const { industryTerms, countryTerms } = queryTaxonomyTerms(productIntent.confirmed_products.length
+        ? { ...enriched, industry: productTopics(productIntent), sub_industry: undefined }
+        : enriched);
       const taxonomy = adapters.length > 0 ? deps.taxonomy : undefined;
       let taxonomyFallback = false;
       if (taxonomy) {
@@ -1052,7 +1057,7 @@ export function createDiscoveryActivities(deps: {
       const q: CompanyDiscoveryQuery = {
         sourceClass,
         filters: enriched,
-        keywords: args.query.keywords ?? [],
+        keywords: providerQuery.keywords ?? [],
         limit: PER_SOURCE_LIMIT,
       };
       // Source Registry（DAT-011）：SUSPENDED 的域名列入黑名单，适配器抓取前跳过。

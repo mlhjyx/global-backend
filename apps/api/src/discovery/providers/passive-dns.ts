@@ -1,4 +1,4 @@
-import { resolveMx, resolveTxt } from 'node:dns/promises';
+import { Resolver, resolveMx, resolveTxt } from 'node:dns/promises';
 import { externalActionAuthorized, type ExecutionContext } from '../provider-contract';
 
 /** Observations from DNS configuration. They do not attest ownership, use, or deliverability. */
@@ -13,6 +13,7 @@ export interface PassiveDnsSummary {
 }
 
 export interface InspectPassiveDnsInput {
+  readonly signal?: AbortSignal;
   readonly domain: string;
   readonly authorizeExternalAction?: ExecutionContext['authorizeExternalAction'];
   readonly resolveMxImpl?: (domain: string) => Promise<Array<{ exchange: string; priority?: number }>>;
@@ -172,15 +173,22 @@ export async function inspectPassiveDns(
     return null;
   }
 
-  const mxFn = input.resolveMxImpl ?? resolveMx;
-  const txtFn = input.resolveTxtImpl ?? resolveTxt;
+  input.signal?.throwIfAborted();
   const timeoutMs = Math.max(100, input.timeoutMs ?? DEFAULT_DNS_TIMEOUT_MS);
 
+  const resolver = input.signal ? new Resolver({ timeout: timeoutMs, tries: 1 }) : undefined;
+  const cancel = () => resolver?.cancel();
+  input.signal?.addEventListener('abort', cancel, { once: true });
+  const mxFn = input.resolveMxImpl ?? (resolver ? resolver.resolveMx.bind(resolver) : resolveMx);
+  const txtFn = input.resolveTxtImpl ?? (resolver ? resolver.resolveTxt.bind(resolver) : resolveTxt);
   const [mxRes, txtRes, dmarcRes] = await Promise.allSettled([
     withBoundedTimeout(Promise.resolve().then(() => mxFn(domain)), timeoutMs),
     withBoundedTimeout(Promise.resolve().then(() => txtFn(domain)), timeoutMs),
     withBoundedTimeout(Promise.resolve().then(() => txtFn(`_dmarc.${domain}`)), timeoutMs),
-  ]);
+  ]).finally(() => {
+    input.signal?.removeEventListener('abort', cancel);
+    resolver?.cancel();
+  });
 
   const mxHosts =
     mxRes.status === 'fulfilled'

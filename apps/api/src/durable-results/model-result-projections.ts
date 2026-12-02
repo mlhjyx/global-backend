@@ -1,3 +1,5 @@
+import { cleanDirectoryListingLocation } from '../discovery/directory-record-cleaner';
+import { isContactFreeText } from '../discovery/raw-source-provider-normalizer';
 import { projectionInvalid, ownDataRecord, denseArray, field, hasField, readModelResult, stringSchema, numberSchema, arraySchema, objectSchema, optionalObjectSchema, modelResultSchema, restoreModelResult, projectModelResultEnvelope, type JsonSchema, type UnknownRecord } from "./model-result-projection-helpers";
 import { marketCandidateGenerationProjection } from "./market-candidate-generation.projection";
 import { MAX_CONTACTS_PER_DISCOVERY_ADAPTER } from "../discovery/execution-envelope";
@@ -44,6 +46,8 @@ export const MODEL_RESULT_PROJECTION_SCHEMAS = Object.freeze({
   "market.candidates.generate": "market-candidates-generation/v1",
 } satisfies Readonly<Record<ModelResultTaskId, TypedProjectionSchema>>);
 const ICP_ATTRIBUTE_KEYS = [
+  "direct_product_synonyms",
+  "adjacent_applications",
   "industry",
   "sub_industry",
   "region",
@@ -879,6 +883,10 @@ const listDefinition: TypedProjectionDefinition<unknown, unknown> = {
               website: stringSchema(2048),
               location: stringSchema(500),
               detailUrl: stringSchema(2048),
+              productEvidence: stringSchema(300),
+              salesRoleEvidence: stringSchema(300),
+              productMismatchEvidence: stringSchema(300),
+              salesRoleMismatchEvidence: stringSchema(300),
             },
             ["name"],
           ),
@@ -902,17 +910,27 @@ const listDefinition: TypedProjectionDefinition<unknown, unknown> = {
       companies: denseArray(field(result.data, "companies")).map((company) => {
         const source = ownDataRecord(
           company,
-          ["name", "website", "location", "detail_url"],
+          [
+            "name", "website", "location", "detail_url", "product_evidence", "sales_role_evidence",
+            "product_mismatch_evidence", "sales_role_mismatch_evidence",
+          ],
           ["name"],
         );
+        const productEvidence = field(source, "product_evidence");
+        const salesRoleEvidence = field(source, "sales_role_evidence");
+        const productMismatchEvidence = field(source, "product_mismatch_evidence");
+        const salesRoleMismatchEvidence = field(source, "sales_role_mismatch_evidence");
+        const location = cleanDirectoryListingLocation(field(source, "location"));
         return {
           name: field(source, "name"),
+          ...(isContactFreeText(productEvidence) ? { productEvidence } : {}),
+          ...(isContactFreeText(salesRoleEvidence) ? { salesRoleEvidence } : {}),
+          ...(isContactFreeText(productMismatchEvidence) ? { productMismatchEvidence } : {}),
+          ...(isContactFreeText(salesRoleMismatchEvidence) ? { salesRoleMismatchEvidence } : {}),
           ...(hasField(source, "website")
             ? { website: field(source, "website") }
             : {}),
-          ...(hasField(source, "location")
-            ? { location: field(source, "location") }
-            : {}),
+          ...(location ? { location } : {}),
           ...(hasField(source, "detail_url")
             ? { detailUrl: field(source, "detail_url") }
             : {}),
@@ -936,6 +954,10 @@ const listDefinition: TypedProjectionDefinition<unknown, unknown> = {
         : {}),
       companies: result.data.companies.map((company) => ({
         name: company.name,
+        ...(hasField(company, "productEvidence") ? { product_evidence: company.productEvidence } : {}),
+        ...(hasField(company, "salesRoleEvidence") ? { sales_role_evidence: company.salesRoleEvidence } : {}),
+        ...(hasField(company, "productMismatchEvidence") ? { product_mismatch_evidence: company.productMismatchEvidence } : {}),
+        ...(hasField(company, "salesRoleMismatchEvidence") ? { sales_role_mismatch_evidence: company.salesRoleMismatchEvidence } : {}),
         ...(hasField(company, "website") ? { website: company.website } : {}),
         ...(hasField(company, "location")
           ? { location: company.location }

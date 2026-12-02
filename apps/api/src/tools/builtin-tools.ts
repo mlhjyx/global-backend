@@ -224,6 +224,7 @@ export const searxngSearchTool: Tool<
         input.pages ?? 1,
         30_000,
         ctx?.workspaceId,
+        ctx?.signal,
       );
       return { data: { results: durableSearxResults(results) }, costCents: 0 };
     } catch (error) {

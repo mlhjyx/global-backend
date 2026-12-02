@@ -1,3 +1,4 @@
+import { directProductTerms, readProductIntent } from '../product-intent';
 import type { Prisma } from '@prisma/client';
 import { companyIdentity } from '../identity';
 import { lockWorkspaceSuppressionPolicy } from '../suppression-policy-lock';
@@ -146,7 +147,8 @@ export function buildSharedPoolRecallQueryFromIcp(
   ];
   const tradeRoles = extractTradeRoles(rawRoles);
 
-  const productTags = [
+  const productIntent = readProductIntent(attrs);
+  const productTags = productIntent.confirmed_products.length ? directProductTerms(productIntent).slice(0, 16) : [
     ...asStringList(buyerSpec.products, 16),
     ...asStringList(buyerSpec.product_categories, 16),
     ...asStringList(buyerSpec.product_tags, 16),
@@ -163,12 +165,13 @@ export function buildSharedPoolRecallQueryFromIcp(
     ...asStringList(attrs.partner_brands, 16),
   ].slice(0, 16);
 
-  const keywords = asStringList(buyerSpec.keywords, 16).slice(0, 16);
+  const keywords = productIntent.confirmed_products.length ? [] : asStringList(buyerSpec.keywords, 16);
 
   return {
     ...(countries.length > 0 ? { countries } : {}),
     ...(tradeRoles.length > 0 ? { tradeRoles } : {}),
     ...(productTags.length > 0 ? { productTags } : {}),
+    ...(productIntent.confirmed_products.length ? { productIntent } : {}),
     ...(certifications.length > 0 ? { certifications } : {}),
     ...(partnerBrands.length > 0 ? { partnerBrands } : {}),
     ...(keywords.length > 0 ? { keywords } : {}),

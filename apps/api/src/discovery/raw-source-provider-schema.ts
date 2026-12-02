@@ -177,7 +177,7 @@ function ordinalCompare(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
-function structuredToken(value: unknown, maximumBytes = 80): value is string {
+export function structuredToken(value: unknown, maximumBytes = 80): value is string {
   if (typeof value !== "string") return false;
   const trimmed = value.normalize("NFKC").trim();
   return (
