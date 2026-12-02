@@ -4,6 +4,10 @@ import { canonicalizeSuppressionValue } from '../discovery/suppression-value';
 import { isStableSafeHttpsUrl } from '../discovery/raw-source-provider-normalizer';
 import type { LeadPackageCompanyChannel, LeadPackageSocialProfile } from '../discovery/company-channels';
 
+export function companyChannelEventsEnabled(): boolean {
+  return (process.env.LEAD_COMPANY_CHANNEL_EVENTS ?? '').trim().toLowerCase() !== 'off';
+}
+
 export const DELIVERY_CHANNEL_STATUSES = ['UNVERIFIED', 'VALID', 'RISKY'] as const;
 export type DeliveryCompanyChannel = {
   channel: 'email' | 'phone' | 'form' | 'whatsapp';
@@ -52,7 +56,7 @@ export function whatsappUrl(raw: string): string | null {
 
 export function isCompanyProfile(platform: string, raw: string): boolean {
   if (platform === 'whatsapp') return whatsappUrl(raw) === raw;
-  if (!isStableSafeHttpsUrl(raw)) return false;
+  if (!raw.startsWith('https://') || !isStableSafeHttpsUrl(raw)) return false;
   const { hostname, pathname } = new URL(raw);
   const host = hostname.replace(/^www\./u, '');
   switch (platform) {
@@ -78,7 +82,7 @@ export function isCompanyProfile(platform: string, raw: string): boolean {
 }
 
 export function isCompanyChannelUrl(value: unknown): value is string {
-  return isStableSafeHttpsUrl(value) && isSafePublicHttpsUrl(value) && !/linkedin\.com\/in\//iu.test(value);
+  return typeof value === 'string' && value.startsWith('https://') && isStableSafeHttpsUrl(value) && isSafePublicHttpsUrl(value) && !/linkedin\.com\/in\//iu.test(value);
 }
 
 export function validCompanyChannelValue(channel: unknown, value: unknown, sourceUrl?: unknown): boolean {

@@ -10,7 +10,7 @@
 import { createHash } from 'node:crypto';
 import { clamp01 } from './scoring';
 import { leadQueueBasis, type LeadQueueBasis } from './lead-queue-basis';
-import { companyChannelDelivery } from './company-channel-delivery';
+import { companyChannelDelivery, companyChannelEventsEnabled } from './company-channel-delivery';
 import type { LeadPackage } from './lead-package';
 
 /**
@@ -417,7 +417,7 @@ export function buildLeadQualifiedSnapshot(input: LeadQualifiedSnapshotInput): L
     queue_basis: leadQueueBasis(lead, input.humanRejected === true),
     ...(input.delivery
       ? {
-          ...companyChannelDelivery(input.delivery),
+          ...(companyChannelEventsEnabled() ? companyChannelDelivery(input.delivery) : {}),
           company_overview: input.delivery.company_overview,
           company_profile: {
             trade_role: input.delivery.company_profile.trade_role,

@@ -116,10 +116,9 @@ export async function loadLeadChannelViews(
   );
   const blockedDomains = suppressed('domain');
   const allEmails = channels.filter((c) => c.channel === 'email').map((c) => c.value);
-  if (canReadPersonal)
-    for (const contact of contacts) {
-      for (const p of contact.contactPoints) if (p.type === 'email') allEmails.push(p.value);
-    }
+  for (const contact of contacts) {
+    for (const p of contact.contactPoints) if (p.type === 'email') allEmails.push(p.value);
+  }
   const blockedEmails = await globalSuppressedEmails(tx, [...canonicalizeSuppressionValues('email', allEmails)]);
   for (const email of suppressed('email')) blockedEmails.add(email);
   function permitsEmail(value: string) {
@@ -155,7 +154,7 @@ export async function loadLeadChannelViews(
       for (const c of persons)
         for (const p of c.contactPoints) {
           if (p.type === 'phone') excludedNumbers.add(canonicalizeSuppressionValue('phone', p.value) ?? p.value);
-          if (p.type === 'email' && p.emailType === 'personal') personalEmails.add(p.value.trim().toLowerCase());
+          if (p.type === 'email') personalEmails.add(p.value.trim().toLowerCase());
         }
       function permitsNumber(value: string) {
         const n = canonicalizeSuppressionValue('phone', value);

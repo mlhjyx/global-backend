@@ -19,6 +19,7 @@ import {
 } from './lead-qualified-snapshot';
 import { buildLeadPackage, packageSanctionsStatus, type LeadPackage } from './lead-package';
 import { loadCompanyOverviewPublication } from '../discovery/website-profile/company-overview';
+import { companyChannelEventsEnabled } from './company-channel-delivery';
 import { loadLeadChannelViews } from './lead-channel-views';
 import { loadCompanySignalsForLead } from '../signals/enrichment-signal-projection';
 import { isOutcomeReasonCode, isRejectReasonCode, REJECT_REASON_CODES } from './reason-codes';
@@ -800,7 +801,9 @@ export class LeadService {
             where: { ...refreshScope, correlationId: refreshRunId }, select: { id: true },
           });
           if (!priorRefresh) {
-            const views = await loadLeadChannelViews(tx, ctx.workspaceId, [company], false, { suppressions: suppressionRows, contacts: company.contacts });
+            const channels = companyChannelEventsEnabled()
+              ? (await loadLeadChannelViews(tx, ctx.workspaceId, [company], false, { suppressions: suppressionRows, contacts: company.contacts })).get(company.id)!.projection
+              : {};
             await this.dataRights.logDecision(tx, ctx.workspaceId, rightsCtx, rights, {
               subjectType: 'lead', subjectId: leadId, correlationId: refreshRunId,
             });
@@ -810,7 +813,7 @@ export class LeadService {
             await tx.outboxEvent.create({ data: {
               ...refreshScope, correlationId: refreshRunId, schemaVersion: 1, privacyClassification: 'RESTRICTED',
               payload: { lead_id: leadId, canonical_company_id: effectiveCompany.id, qualification_event_id: accepted.eventId, revision: revision.version,
-                contact_refs: qualifiedContactRefs(effectiveCompany.contacts), ...views.get(company.id)!.projection },
+                contact_refs: qualifiedContactRefs(effectiveCompany.contacts), ...channels },
             } });
           }
           return withQueueBasis(lead, false);
