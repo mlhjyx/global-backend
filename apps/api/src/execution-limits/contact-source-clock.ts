@@ -1,3 +1,4 @@
+import { L2_CONTACT_RENDER_BUDGET_MS } from './execution-envelope';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { RateLimitAcquireTimeoutError } from './redis-rate-limit-store';
 
@@ -14,6 +15,24 @@ export class ContactSourceClock {
   private readonly controller = new AbortController();
   readonly signal: AbortSignal;
   rateLimitTimeouts = 0;
+  renderTimedOut = false;
+  private renderRemainingMs: number = L2_CONTACT_RENDER_BUDGET_MS;
+
+  async render<T>(signal: AbortSignal, work: (bounded: AbortSignal) => Promise<T>): Promise<T> {
+    signal.throwIfAborted();
+    if (this.renderRemainingMs <= 0) {
+      this.renderTimedOut = true;
+      throw new DOMException('Optional contact render budget exhausted', 'TimeoutError');
+    }
+    const start = performance.now();
+    const limit = AbortSignal.timeout(Math.ceil(this.renderRemainingMs));
+    try {
+      return await work(AbortSignal.any([signal, limit]));
+    } finally {
+      this.renderRemainingMs -= performance.now() - start;
+      if (limit.aborted) this.renderTimedOut = true;
+    }
+  }
 
   constructor(private readonly budgetMs: number, wallMs: number) {
     this.signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(wallMs)]);
@@ -76,4 +95,13 @@ export function waitForContactSourceSlot<T>(acquire: () => Promise<T>): Promise<
 export function isContactSourceTimeout(error: unknown, signal?: AbortSignal): boolean {
   return signal?.aborted === true && signal.reason instanceof DOMException && signal.reason.name === 'TimeoutError' &&
     (error === signal.reason || (error instanceof Error && error.cause === signal.reason));
+}
+
+/** Bound only the renderer after cache and raw HTTP have had their chance. Remaining
+ * pages can still use raw HTTP after the renderer's queue or wire times out. */
+export function withContactRenderBudget<T>(
+  signal: AbortSignal | undefined, work: (signal?: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const clock = current.getStore();
+  return clock && signal ? clock.render(signal, work) : work(signal);
 }

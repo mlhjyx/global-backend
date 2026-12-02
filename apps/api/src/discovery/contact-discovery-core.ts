@@ -455,14 +455,14 @@ async function discoverCompanyContacts(
         if (!l2) console.warn(`[discoverContacts] adapter ${adapter.key} ${outcome} for ${input.companyId}`);
       } finally {
         if (clock) {
-          if (clock.signal.aborted) {
+          if (clock.signal.aborted || clock.renderTimedOut) {
             incompleteAttempt = true;
             outcome = hasResults ? 'partial_timeout' : clock.rateLimitTimeouts ? 'rate_limit_timeout' : 'source_timeout';
           }
           if (outcome === 'completed' && clock.rateLimitTimeouts) outcome = 'rate_limit_recovered';
           timings[index] = {
             source: adapter.key, startedAt, endedAt: new Date().toISOString(),
-            ...clock.finish(), rateLimitTimeouts: clock.rateLimitTimeouts, resultCount, timedOut: clock.signal.aborted, outcome,
+            ...clock.finish(), rateLimitTimeouts: clock.rateLimitTimeouts, resultCount, timedOut: clock.signal.aborted || clock.renderTimedOut, outcome,
           };
         }
       }

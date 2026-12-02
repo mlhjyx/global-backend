@@ -43,6 +43,7 @@ import {
 import { isPdfDocumentUrl } from "../adapters/pdf-url-guard";
 import {
   fetchPageHttpFirst,
+  freshCachedPage,
   HTTP_FIRST_TIMEOUT_MS,
   httpFirstParserVersion,
   isHttpFirstFatalError,
@@ -465,7 +466,7 @@ export interface Crawl4aiFetchToolDependencies {
   urlContentCache?: HttpFirstCachePort;
 }
 
-type Crawl4aiFetchInput = { url: string; contactCacheOnly?: true; maxChars?: number; exactHtml?: true; profileTextRevision?: "manufacturer-profile/v1"; sellerHomepage?: true };
+type Crawl4aiFetchInput = { url: string; contactCacheOnly?: true | 'fresh'; maxChars?: number; exactHtml?: true; profileTextRevision?: "manufacturer-profile/v1"; sellerHomepage?: true };
 type Crawl4aiFetchOutput = { url: string; text: string; contentHash: string };
 
 function emptyCrawl4aiFetchResult(url: string, degraded = false): ToolResult<Crawl4aiFetchOutput> {
@@ -564,7 +565,7 @@ export function createCrawl4aiFetchTool(
       accepts: ["domain"],
     },
     idempotencyKey: (i) =>
-      `crawl4ai.fetch:${hash(i.url)}:${Math.min(i.maxChars ?? 40_000, 100_000)}${i.exactHtml === true ? ":exact-html" : ""}${manufacturerProfileCaptureKey(i)}${i.sellerHomepage ? ":seller-homepage-v2" : ""}${i.contactCacheOnly ? ":contact-cache-only" : ""}`,
+      `crawl4ai.fetch:${hash(i.url)}:${Math.min(i.maxChars ?? 40_000, 100_000)}${i.exactHtml === true ? ":exact-html" : ""}${manufacturerProfileCaptureKey(i)}${i.sellerHomepage ? ":seller-homepage-v2" : ""}${i.contactCacheOnly === "fresh" ? ":contact-fresh-only" : i.contactCacheOnly ? ":contact-cache-only" : ""}`,
     durableResultStrategy: {
       kind: "artifact_reference",
       schema: "crawl4ai-fetch/v1",
@@ -618,6 +619,29 @@ export function createCrawl4aiFetchTool(
       });
       return page ? httpFirstCrawlResult(input, page, false) : empty;
     },
+    readCached: async (input, ctx, beforeRobotsWire) => {
+      // Exact provenance, manufacturer and seller recipes retain their own execution path.
+      if (input.exactHtml || input.profileTextRevision || input.sellerHomepage || (!input.contactCacheOnly && isPdfDocumentUrl(input.url))) return undefined;
+      const only = Boolean(input.contactCacheOnly);
+      if (only && ctx.taskContractId !== 'contact.find_decision_makers') return emptyCrawl4aiFetchResult(input.url);
+      if (!dependencies.urlContentCache || !urlContentCacheEnabled() || (!only && !httpFirstEnabled())) {
+        return only ? emptyCrawl4aiFetchResult(input.url) : undefined;
+      }
+      if (!(await dependencies.isAllowedByRobots(input.url, { authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
+        dispatchPhysicalWire: async send => {
+          await beforeRobotsWire();
+          await assertToolExternalActionAuthorized(ctx);
+          return send(ctx.signal);
+        }, }))) {
+        return emptyCrawl4aiFetchResult(input.url);
+      }
+      const row = await dependencies.urlContentCache.get(ctx.workspaceId, input.url, COMPANY_NAVIGATION_RECIPE).catch(() => null);
+      const fresh = freshCachedPage(row, {}, COMPANY_NAVIGATION_RECIPE);
+      if (!row || (input.contactCacheOnly !== true && !fresh)) return only ? emptyCrawl4aiFetchResult(input.url) : undefined;
+      if (!only && fresh) return httpFirstCrawlResult(input, fresh, true);
+      const text = row.markdown.slice(0, boundedCrawl4aiFetchChars(input.maxChars));
+      return { data: { url: input.url, text, contentHash: hash(text) }, costCents: 0 };
+    },
     execute: async (input, ctx) => {
       manufacturerProfileCaptureKey(input);
       if (input.sellerHomepage && (ctx.taskContractId !== 'company_understanding.extract_claims' ||
@@ -638,7 +662,7 @@ export function createCrawl4aiFetchTool(
           return emptyCrawl4aiFetchResult(input.url);
         }
         const cached = await dependencies.urlContentCache.get(ctx.workspaceId, input.url, COMPANY_NAVIGATION_RECIPE);
-        if (!cached) return emptyCrawl4aiFetchResult(input.url);
+        if (!cached || (input.contactCacheOnly === "fresh" && !freshCachedPage(cached, {}, COMPANY_NAVIGATION_RECIPE))) return emptyCrawl4aiFetchResult(input.url);
         const text = cached.markdown.slice(0, boundedCrawl4aiFetchChars(input.maxChars));
         return { data: { url: input.url, text, contentHash: hash(text) }, costCents: 0 };
       }

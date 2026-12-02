@@ -18,6 +18,7 @@ import {
   ToolContext,
   ToolResult,
   extractToolGovernableDomain,
+  assertToolExternalActionAuthorized,
 } from "./tool-contract";
 import { ToolRegistry } from "./tool-registry";
 import { isTransientResultScope, type TransientResultScope } from "./transient-result-scope";
@@ -480,22 +481,26 @@ export class ToolBroker implements ExecutionBroker {
 
     // 4) 限流（先排每域延迟，再拿全局并发槽，避免域延迟排队期间白占并发租约）
     const domain = extractToolGovernableDomain(input);
-    const domainDelayMs = tool.rateLimit.perDomainCrawlDelayMs;
-    if (domain && domainDelayMs) {
-      try {
-        await waitForContactSourceSlot(() => this.limiter.respectDomainDelay(
-          domain,
-          domainDelayMs,
-          now(), ctx.signal,
-        ));
-      } catch (error) {
-        if (reservation) await this.budget.release(reservation);
-        throw error;
-      }
+    const contactHttp = toolId === 'http.get' && ctx.taskContractId === 'contact.find_decision_makers';
+    const domainDelayMs = contactHttp
+      ? Math.max(tool.rateLimit.perDomainCrawlDelayMs ?? 0, this.registry.get('crawl4ai.fetch')?.rateLimit.perDomainCrawlDelayMs ?? 0)
+      : tool.rateLimit.perDomainCrawlDelayMs;
+    const waitDomain = async (target = domain): Promise<void> => {
+      if (target && domainDelayMs) await waitForContactSourceSlot(() =>
+        this.limiter.respectDomainDelay(target!, domainDelayMs, now(), ctx.signal));
+    };
+    let cached: ToolResult<O> | undefined;
+    if (bypassWorkspaceBudget && artifactSubject && tool.readCached) {
+      await this.admitArtifactSubjectOrDeny(tool, ctx, artifactSubject, started);
+      await assertToolExternalActionAuthorized(ctx);
+      cached = await tool.readCached(input, ctx, waitDomain);
     }
     let release: (() => void | Promise<void>) | undefined;
     try {
-      release = await waitForContactSourceSlot(() => this.limiter.acquire(toolId, now(), ctx.workspaceId, ctx.signal));
+      if (!cached) {
+        await waitDomain();
+        release = await waitForContactSourceSlot(() => this.limiter.acquire(toolId, now(), ctx.workspaceId, ctx.signal));
+      }
     } catch (error) {
       if (reservation) await this.budget.release(reservation);
       throw error;
@@ -573,8 +578,19 @@ export class ToolBroker implements ExecutionBroker {
             await callerBeforePhysicalWire?.();
           } };
         }
+        if (toolId === 'http.get') {
+          const admitContactRedirect = contactHttp && bypassWorkspaceBudget && artifactSubject && ctx.signal
+            ? async (url: string) => {
+                await this.assertSourceAdmission(tool, { ...input, url }, ctx, now, started);
+                await waitDomain(extractToolGovernableDomain({ url }));
+                await this.admitArtifactSubjectOrDeny(tool, ctx, artifactSubject, started);
+                await assertToolExternalActionAuthorized(ctx);
+              }
+            : undefined;
+          executionContext = { ...executionContext, admitContactRedirect };
+        }
         ctx.signal?.throwIfAborted();
-        result = await tool.execute(input, executionContext);
+        result = cached ?? await tool.execute(input, executionContext);
         // A producer may catch a transport error and fabricate a fallback result.
         // It cannot turn an unresolved child send into successful settlement.
         if (platformWireFailed) throw new ExecutionControlError("PLATFORM_EGRESS_PHYSICAL_WIRE_FAILED");

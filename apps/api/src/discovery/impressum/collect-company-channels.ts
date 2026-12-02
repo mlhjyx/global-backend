@@ -139,7 +139,7 @@ function collectHtmlPageChannels(
   page: ImpressumPage,
   domain: string,
   pushEmail: (page: ImpressumPage, raw: string, footer?: boolean) => void,
-  pushPhone: (page: ImpressumPage, raw: string) => void,
+  pushPhone: (page: ImpressumPage, raw: string, publishedTelLink?: boolean) => void,
 ): void {
   if (!page.html) return;
   const html = decodeHtmlEntities(page.html);
@@ -152,7 +152,7 @@ function collectHtmlPageChannels(
     if (decoded) pushEmail(page, decoded);
   }
   for (const match of html.matchAll(TEL_HREF_RE)) {
-    pushPhone(page, decodingPercent(match[1] ?? ''));
+    pushPhone(page, decodingPercent(match[1] ?? ''), true);
   }
   for (const block of html.matchAll(/<footer\b[^>]*>([\s\S]*?)<\/footer>/giu)) {
     const text = block[1]!;
@@ -235,8 +235,13 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
     });
   };
 
-  const pushPhone = (page: ImpressumPage, raw: string): void => {
-    const value = normalizePhone(raw, dial);
+  const pushPhone = (page: ImpressumPage, raw: string, publishedTelLink = false): void => {
+    // A UK official site can publish its switchboard in national format. Require a
+    // real tel: link and an explicit UK company, and exclude mobile/short numbers.
+    const digits = raw.trim().replace(/[ ().-]/gu, '');
+    const ukLandline = publishedTelLink && page.confirmedOfficialPage && /^(?:GB|UK|GBR|United Kingdom)$/iu.test(args.country ?? '') &&
+      /^0[1238]\d{9}$/u.test(digits);
+    const value = normalizePhone(ukLandline ? '+44' + digits.slice(1) : raw, dial);
     // 与写入器/DB 同源：归一后只应是「+ 数字」且 ≤32 字符。
     if (!value || value.length > 32 || !/^\+?[0-9]+$/u.test(value)) return;
     const key = `phone:${value}`;

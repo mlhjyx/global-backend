@@ -1,3 +1,5 @@
+import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
+import { HTTP_FIRST_UA } from '../adapters/http-first-fetch';
 import { createHash } from "node:crypto";
 import { ExecutionControlError } from "../execution-budget/execution-control-error";
 import { CATALOG_RESULT_PROJECTION_SCHEMAS } from "../durable-results/catalog-result-projections";
@@ -296,24 +298,32 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
   physicalWireObservation: "before_each_wire",
   execute: async (input, ctx) => {
     try {
-      if (input.respectRobots && !(await isAllowedByRobots(input.url, {
-        signal: ctx.signal,
-        authorizeExternalAction: ctx.authorizeExternalAction,
-        beforePhysicalWire: ctx.beforePhysicalWire,
-        dispatchPhysicalWire: sourcePhysicalWire(ctx, "robots.public_http"),
-      }))) {
-        throw new EgressBlockedError("robots_disallowed");
-      }
+      const checkRobots = async (url: string) => {
+        if (!(await isAllowedByRobots(url, {
+          signal: ctx.signal, authorizeExternalAction: ctx.authorizeExternalAction,
+          beforePhysicalWire: ctx.beforePhysicalWire, dispatchPhysicalWire: sourcePhysicalWire(ctx, "robots.public_http"),
+        }))) throw new EgressBlockedError("robots_disallowed");
+      };
+      if (input.respectRobots) await checkRobots(input.url);
+      const admit = ctx.admitContactRedirect;
+      const beforeRedirect = input.respectRobots && admit ? async (url: string) => {
+        if (!isCompanyWebsitePageUrl(url, new URL(input.url).hostname) || new URL(url).protocol !== 'https:') {
+          throw new EgressBlockedError('contact_redirect_outside_website');
+        }
+        await admit(url);
+        await checkRobots(url);
+      } : undefined;
       const res = await requestPublicHttp(
         input.url,
         {
           method: input.method ?? "GET",
-          headers: { "User-Agent": HTTP_GET_UA, ...input.headers },
+          headers: { "User-Agent": ctx.taskContractId === 'contact.find_decision_makers' && input.respectRobots ? HTTP_FIRST_UA : HTTP_GET_UA, ...input.headers },
           timeoutMs: input.timeoutMs ?? 15_000,
           maxBytes: MAX_HTTP_GET_ARTIFACT_BYTES,
-          maxRedirects: input.respectRobots ? 0 : MAX_REDIRECT_HOPS,
+          maxRedirects: input.respectRobots && !beforeRedirect ? 0 : MAX_REDIRECT_HOPS,
         },
         {
+          beforeRedirect,
           signal: ctx.signal,
           authorizeExternalAction: ctx.authorizeExternalAction,
           beforePhysicalWire: ctx.beforePhysicalWire,

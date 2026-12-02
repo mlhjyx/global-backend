@@ -76,6 +76,8 @@ export interface ComplianceMeta {
 
 /** 执行上下文——由 Broker 注入，工具只读取，不自造。 */
 export interface ToolContext {
+  /** Broker-owned source-policy and pacing check for an L2 official-page redirect. */
+  admitContactRedirect?: (url: string) => Promise<void>;
   readonly signal?: AbortSignal;
   workspaceId: string;
   runId?: string;
@@ -276,6 +278,9 @@ export interface Tool<I = unknown, O = unknown> {
   /** 探测后端可用性/延迟（Registry 健康路由与熔断依据）。 */
   healthCheck(): Promise<{ healthy: boolean; detail?: string }>;
   /** 唯一执行实现。权限/预算/合规不在此判断——Broker 已在调用前强制。 */
+  /** Broker may serve an authorized tenant cache hit without acquiring a provider slot.
+   * A miss returns undefined. This hook must never fetch the target page. */
+  readCached?(input: I, ctx: ToolContext, beforeRobotsWire: () => Promise<void>): Promise<ToolResult<O> | undefined>;
   execute(input: I, ctx: ToolContext): Promise<ToolResult<O>>;
   /** 同能力降级链。 */
   fallbackToolIds?: string[];

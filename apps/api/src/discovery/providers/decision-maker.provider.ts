@@ -1,4 +1,4 @@
-import { isContactSourceTimeout } from '../../execution-limits/contact-source-clock';
+import { isContactSourceTimeout, withContactRenderBudget } from '../../execution-limits/contact-source-clock';
 import { collectWebsitePersonalEmails, matchWebsiteMailbox } from './website-mailbox';
 import { createHash } from 'node:crypto';
 import { ModelGateway } from '../../model-gateway/model-gateway';
@@ -38,6 +38,7 @@ import {
   fixedPathsForCompany,
   probeGuessedPeoplePageHttpFirst,
   probeSitemapPeopleUrls,
+  stripHtmlToVisibleText,
   toggleWwwHost,
 } from './decision-maker-paths';
 
@@ -377,7 +378,7 @@ export class DecisionMakerProvider {
     ctx: ToolContext,
   ): Promise<{ html: string; url: string } | null> {
     try {
-      const { data } = await this.deps.broker!.invoke<{ url: string }, HttpGetOutput>('http.get', { url }, ctx);
+      const { data } = await this.deps.broker!.invoke<{ url: string }, HttpGetOutput>('http.get', { url, ...(ctx.signal ? { respectRobots: true } : {}) }, ctx);
       if (!data.ok || data.blocked || !data.text || !data.finalUrl ||
         !isCompanyWebsitePageUrl(data.finalUrl, domain)) return null;
       const final = rankLegalPageLinks([data.finalUrl], { includePrivacy: true })[0];
@@ -389,22 +390,30 @@ export class DecisionMakerProvider {
     }
   }
 
+  private async cachedContactText(url: string, toolCtx: ToolContext): Promise<string> {
+    const { data } = await this.deps.broker!.invoke<{ url: string; contactCacheOnly: 'fresh' }, CrawlResult>(
+      'crawl4ai.fetch', { url, contactCacheOnly: 'fresh' }, toolCtx,
+    );
+    return data.text.slice(0, 30_000);
+  }
+
   private async fetchPeoplePageText(
     page: { url: string; guessed: boolean },
     ctx: ExecutionContext,
     toolCtx: ToolContext,
   ): Promise<string | null> {
-    if (page.guessed && ctx.artifactSubject) {
-      const probe = await probeGuessedPeoplePageHttpFirst(this.deps.broker!, page.url, toolCtx);
+    if (ctx.signal && ctx.artifactSubject) {
+      const cached = await this.cachedContactText(page.url, toolCtx);
+      if (hasPeopleText(cached)) return cached;
+    }
+    if ((page.guessed || ctx.signal) && ctx.artifactSubject) {
+      const probe = await probeGuessedPeoplePageHttpFirst(this.deps.broker!, page.url, toolCtx, !page.guessed);
       if (probe.kind === 'skip_not_found') return null;
       if (probe.kind === 'text') return probe.text;
     }
     try {
-      const crawled = await this.deps.broker!.invoke<{ url: string }, CrawlResult>(
-        'crawl4ai.fetch',
-        { url: page.url },
-        toolCtx,
-      );
+      const crawled = await withContactRenderBudget(ctx.signal, signal =>
+        this.deps.broker!.invoke<{ url: string }, CrawlResult>('crawl4ai.fetch', { url: page.url }, { ...toolCtx, signal }));
       return isCompanyWebsitePageUrl(crawled.data.url, new URL(page.url).hostname)
         ? crawled.data.text.slice(0, 30_000) : null;
     } catch (err) {
@@ -426,11 +435,8 @@ export class DecisionMakerProvider {
         continue;
       }
       try {
-        const home = await this.deps.broker!.invoke<{ url: string }, CrawlResult>(
-          'crawl4ai.fetch',
-          { url: candidate },
-          toolCtx,
-        );
+        const home = await withContactRenderBudget(ctx.signal, signal =>
+          this.deps.broker!.invoke<{ url: string }, CrawlResult>('crawl4ai.fetch', { url: candidate }, { ...toolCtx, signal }));
         return { text: home.data.text ?? null, url: candidate };
       } catch (err) {
         if (isExecutionControlError(err)) throw err;
@@ -452,7 +458,8 @@ export class DecisionMakerProvider {
         continue;
       }
       try {
-        const raw = await this.deps.broker!.invoke<{ url: string }, HttpGetOutput>('http.get', { url: candidate }, toolCtx);
+        const raw = await this.deps.broker!.invoke<{ url: string }, HttpGetOutput>('http.get', { url: candidate, ...(ctx.signal ? { respectRobots: true } : {}) }, toolCtx);
+        if (ctx.signal && (!raw.data.ok || !raw.data.finalUrl || !isCompanyWebsitePageUrl(raw.data.finalUrl, new URL(anchorBase).hostname))) continue;
         return { raw: raw.data, usedBase: candidate };
       } catch (err) {
         if (!isPublicHttpTransportFailure(err) && isExecutionControlError(err)) throw err;
@@ -487,7 +494,21 @@ export class DecisionMakerProvider {
       purpose: ['discovery', 'enrichment'],
     };
     const altBase = `https://${toggleWwwHost(new URL(base).host)}/`;
-    const homeFetched = await this.fetchHomeMarkdown(base, altBase, ctx, toolCtx);
+    let rawHome: Awaited<ReturnType<DecisionMakerProvider['fetchHomeRawHtml']>> | undefined;
+    let homeFetched: { text: string | null; url: string } | undefined;
+    if (ctx.signal && ctx.artifactSubject) {
+      for (const url of new Set([base, altBase])) {
+        const text = await this.cachedContactText(url, toolCtx);
+        if (text) { homeFetched = { text, url }; break; }
+      }
+      const first = homeFetched?.url ?? base;
+      rawHome = await this.fetchHomeRawHtml(first, first === base ? altBase : base, ctx, toolCtx);
+      if (!homeFetched && rawHome?.raw.text) {
+        const text = stripHtmlToVisibleText(rawHome.raw.text.slice(0, MAX_STATUTORY_HTML_CHARS));
+        if (hasPeopleText(text)) homeFetched = { text, url: rawHome.usedBase };
+      }
+    }
+    homeFetched ??= await this.fetchHomeMarkdown(base, altBase, ctx, toolCtx);
     const homeText = homeFetched.text;
     let fixedHost = new URL(homeFetched.url).host;
     let anchorBase = homeFetched.url;
@@ -501,7 +522,7 @@ export class DecisionMakerProvider {
     }
     // 无论 markdown 给没给链接都用原始 HTML 补抽人物页锚点；裸域 TLS 证书仅覆盖 www. 时自动回退 altBase。
     if (ctx.artifactSubject) {
-      const htmlFetched = await this.fetchHomeRawHtml(anchorBase, altBase, ctx, toolCtx);
+      const htmlFetched = rawHome === undefined ? await this.fetchHomeRawHtml(anchorBase, altBase, ctx, toolCtx) : rawHome;
       if (htmlFetched) {
         anchorBase = htmlFetched.usedBase;
         fixedHost = new URL(htmlFetched.usedBase).host;

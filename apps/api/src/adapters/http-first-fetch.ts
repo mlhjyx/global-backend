@@ -471,7 +471,7 @@ async function extractFetchedResponse(
   }
 }
 
-function freshCachedPage(
+export function freshCachedPage(
   cached: HttpFirstCachedPage | null,
   options: HttpFirstOptions,
   cacheRecipe?: CompanyNavigationRecipe,

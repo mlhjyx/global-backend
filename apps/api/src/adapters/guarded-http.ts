@@ -81,6 +81,7 @@ export type PinnedHttpExecutor = (
 ) => Promise<PinnedHttpResult>;
 
 export interface PublicHttpDependencies {
+  beforeRedirect?: (nextUrl: string) => Promise<void>;
   signal?: AbortSignal;
   resolver?: PublicUrlResolver;
   executePinned?: PinnedHttpExecutor;
@@ -456,6 +457,7 @@ export async function requestPublicHttp(
     } catch {
       throw new EgressBlockedError('invalid_redirect');
     }
+    await dependencies.beforeRedirect?.(current);
   }
 
   throw new EgressBlockedError('too_many_redirects');
