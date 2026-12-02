@@ -3,11 +3,7 @@ import { MAX_RUN_ENRICH_COMPANIES } from '../discovery/execution-envelope';
 import type { LawfulBasis } from '../discovery/provider-contract';
 import { runBypassStreamingContactEnrichment } from '../enrichment/safety/streaming-contact-enrichment-results';
 import type { SafetyResultsPort } from '../enrichment/safety/contact-enrichment-safety.composition';
-import {
-  buildStreamingL2CompanyBypassBudgetScope,
-  getActiveBypassTechnicalBudgetScope,
-  withBypassTechnicalBudgetScope,
-} from '../execution-budget/legacy-execution-budget-mode';
+import { withStreamingL2CompanyScope } from '../execution-limits/task-call-scope';
 import type { PrismaService } from '../prisma/prisma.service';
 import { parseConfiguredLawfulBasis } from './backlog.activities';
 import { executeContactEnrichmentSafetyActivity } from './contact-enrichment-safety.activity';
@@ -29,26 +25,7 @@ export function resolveStreamingContactDiscoveryLawfulBasis(
   return parseConfiguredLawfulBasis(nested) ?? parseConfiguredLawfulBasis({ lawfulBasis: nested });
 }
 
-/**
- * Runs one streaming L2 company's contact discovery/enrichment inside its own
- * per-company stateless technical-budget scope for tenant execution.
- * Idempotent when nested inside an already-matching scope.
- */
-export function runWithStreamingL2BypassBudgetScope<T>(
-  scope: { readonly workspaceId: string; readonly runId: string; readonly companyId: string },
-  fn: () => Promise<T>,
-): Promise<T> {
-  const budgetScope = buildStreamingL2CompanyBypassBudgetScope(scope);
-  const active = getActiveBypassTechnicalBudgetScope();
-  if (
-    active &&
-    active.workspaceId === budgetScope.workspaceId &&
-    active.accountKey === budgetScope.accountKey
-  ) {
-    return fn();
-  }
-  return withBypassTechnicalBudgetScope(budgetScope, fn);
-}
+export { withStreamingL2CompanyScope as runWithStreamingL2BypassBudgetScope };
 
 export async function enrichMatchedStreamingCompany(
   deps: {
@@ -85,7 +62,7 @@ export async function enrichMatchedStreamingCompany(
     const lawfulBasis = stampLawfulBasis(configured, `discovery-run:${runId}`, new Date().toISOString());
     return executeContactEnrichmentSafetyActivity(safety, { ...scope, lawfulBasis });
   };
-  await runWithStreamingL2BypassBudgetScope(scope, () =>
+  await withStreamingL2CompanyScope(scope, () =>
     runBypassStreamingContactEnrichment(prisma, scope, execute),
   );
 }
