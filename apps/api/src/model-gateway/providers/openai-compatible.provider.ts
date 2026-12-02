@@ -112,6 +112,15 @@ export function stripJsonFence(content: string): string {
   return fenced ? fenced[1].trim() : trimmed;
 }
 
+function isJsonText(content: string): boolean {
+  try {
+    JSON.parse(stripJsonFence(content));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * `substitutes` are the identities the gateway admitted for this one call
  * (D14). A reported name that resolves to one of them makes the result that
@@ -1843,10 +1852,18 @@ export class OpenAICompatibleProvider implements ModelProvider {
         `${this.id} ${opts.model}: maxTokens is required for anthropic-messages transport`,
       );
     }
-    const system = messages
+    const controls = buildAnthropicMessagesControlFields(opts);
+    const autoToolChoice = controls.tool_choice?.type === "auto";
+    const systemInstructions = messages
       .filter((message) => message.role === "system")
       .map((message) => message.content)
-      .join("\n");
+      .filter(Boolean);
+    if (autoToolChoice) {
+      systemInstructions.push(
+        "You must call the json tool exactly once to return the result. Put the entire result in the tool input.",
+      );
+    }
+    const system = systemInstructions.join("\n");
     const conversation = messages
       .filter((message) => message.role !== "system")
       .map((message) => ({
@@ -1866,7 +1883,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
           ...(system ? { system } : {}),
           messages: conversation,
           max_tokens: opts.maxTokens,
-          ...buildAnthropicMessagesControlFields(opts),
+          ...controls,
         }),
       },
       ctx,
@@ -1930,11 +1947,27 @@ export class OpenAICompatibleProvider implements ModelProvider {
         ),
       });
     }
-    const toolOutput = (json.content ?? [])
+    const blocks = json.content ?? [];
+    const toolOutput = blocks
       .filter((item) => item.type === "tool_use" && item.name === "json")
       .map((item) => JSON.stringify(item.input))
       .join("");
-    if (opts.outputSchema && !toolOutput) {
+    const content =
+      toolOutput ||
+      blocks
+        .filter((item) => item.type === "text" && typeof item.text === "string")
+        .map((item) => item.text ?? "")
+        .join("");
+    const allowsTextOutput =
+      autoToolChoice &&
+      json.stop_reason !== "tool_use" &&
+      !blocks.some((item) => item.type === "tool_use");
+    // Keep the missing-tool error for non-JSON text. Schema validation remains with the caller.
+    if (
+      opts.outputSchema &&
+      !toolOutput &&
+      !(allowsTextOutput && isJsonText(content))
+    ) {
       throw new ProviderOutputError(
         `${this.id} ${opts.model}: Anthropic structured response missing JSON tool output`,
         usage,
@@ -1951,14 +1984,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       );
     }
     return {
-      content:
-        toolOutput ||
-        (json.content ?? [])
-          .filter(
-            (item) => item.type === "text" && typeof item.text === "string",
-          )
-          .map((item) => item.text ?? "")
-          .join(""),
+      content,
       usage,
       finishReason:
         json.stop_reason === "end_turn" || json.stop_reason === "tool_use"
