@@ -19,13 +19,13 @@ export function isOfferingSubpage(url: string): boolean {
   return path !== null && !EXCLUDE_PATTERN.test(path) && PRODUCT_PATH.test(path);
 }
 
-export function isOfferingPage(url: string, homepage: string): boolean {
+export function isOfferingPage(url: string, homepage: string, classify = isOfferingSubpage): boolean {
   try {
     const page = new URL(url);
     const home = new URL(homepage);
     if (page.hostname.replace(/^www\./u, '') !== home.hostname.replace(/^www\./u, '')) return false;
     return page.pathname.replace(/\/$/u, '') === home.pathname.replace(/\/$/u, '') ||
-      isOfferingSubpage(url);
+      classify(url);
   } catch {
     return false;
   }
@@ -119,4 +119,146 @@ export function selectKeySubpages(links: string[], max = 6): string[] {
     if (!picked.includes(s.link)) picked.push(s.link);
   }
   return picked;
+}
+
+
+// Keep the legacy classifier stable for Temporal replay. Guided selection also uses
+// a site's actual product menu and the labels in the catalog it discovers.
+const PRODUCT_UTILITY_PATH =
+  /(?:^|[/_-])(?:product[-_](?:query|inquir(?:y|ies)|authentication|verification|substitution|selection|brochure)|downloads?|faqs?|training|video[-_]center|list[-_]\d+|filter[-_][\p{L}\p{N}-]+)(?=$|[/._-])/iu;
+const CASE_OR_SOLUTION_PATH = /(?:^|[/_-])(?:cases?|case[-_]studies|customer[-_]stories|solutions?)(?=$|[/._-])/iu;
+const PRODUCT_INDEX_PATH =
+  /(?:^|\/)(?:products?|product[-_]?(?:center|list)|catalog(?:ue)?s?)(?:\.[a-z]+)?\/?$/iu;
+const OFFICE_NETWORK_PATH =
+  /(?:^|[/_-])(?:(?:overseas|global|international|regional)[-_](?:offices?|branches|sales|presence|network|partners|distributors?|customer[-_]centers?)|sales[-_]network|where[-_]to[-_]buy)(?=$|[/._-])/iu;
+const CONTACT_PATH = /\/(?:contact(?:[-_]us)?|kontakt)(?=$|[/.])/iu;
+const DEALER_PATH = /\/(?:distributors?|dealers?|partners)(?=$|[/.])/iu;
+const ABOUT_VARIANT_PATH = /\/about[-_][\p{L}\p{N}]+(?:[-_][\p{L}\p{N}]+)*(?=$|[/.])/iu;
+
+export type SellerProductRole = 'index' | 'catalog' | 'detail';
+export interface SellerWebsiteLink {
+  url: string;
+  productRole?: SellerProductRole;
+}
+
+export function sellerWebsiteUrlKey(url: string): string {
+  const parsed = new URL(url);
+  return parsed.host.replace(/^www\./u, '') + parsed.pathname.replace(/\/+$/u, '');
+}
+
+export function isEligibleSellerOfferingUrl(url: string): boolean {
+  const path = pagePath(url);
+  return path !== null && !EXCLUDE_PATTERN.test(path) && !PRODUCT_UTILITY_PATH.test(path) &&
+    !CASE_OR_SOLUTION_PATH.test(path) && !CONTACT_PATH.test(path) &&
+    !ABOUT_PATH.test(path) && !ABOUT_VARIANT_PATH.test(path) && !OFFICE_NETWORK_PATH.test(path) &&
+    !DEALER_PATH.test(path);
+}
+
+export function isSellerProductIndex(url: string): boolean {
+  return PRODUCT_INDEX_PATH.test(pagePath(url) ?? '');
+}
+
+export function sellerProductRole(url: string, inProductMenu = false): SellerProductRole | undefined {
+  if (!isEligibleSellerOfferingUrl(url)) return undefined;
+  const path = pagePath(url) ?? '';
+  if (isSellerProductIndex(url)) return 'index';
+  if (!inProductMenu && !PRODUCT_PATH.test(path)) return undefined;
+  return /\/(?:product|product-detail)\/[^/]+\/?$/iu.test(path) ||
+    /(?:\d|series|model)[^/]*\/?$|\.(?:html?|aspx?)$/iu.test(path)
+    ? 'detail' : 'catalog';
+}
+
+/** Product roles travel with the public anchor so a menu category can have any URL slug. */
+export function extractSellerWebsiteLinks(markdown: string, baseUrl: string): SellerWebsiteLink[] {
+  const roles = new Map<string, SellerProductRole>();
+  for (const match of markdown.matchAll(/\]\(<([^<>\n]+)> "seller-product-(index|catalog|detail)"\)/gu)) {
+    const [url] = extractSameSiteLinks(match[0], baseUrl);
+    if (url && isEligibleSellerOfferingUrl(url)) roles.set(sellerWebsiteUrlKey(url), match[2] as SellerProductRole);
+  }
+  const home = sellerWebsiteUrlKey(baseUrl);
+  const seen = new Set([home]);
+  return extractSameSiteLinks(markdown, baseUrl).flatMap((url) => {
+    const key = sellerWebsiteUrlKey(url);
+    if (seen.has(key)) return [];
+    seen.add(key);
+    const productRole = roles.get(key) ?? sellerProductRole(url);
+    return [{ url, ...(productRole ? { productRole } : {}) }];
+  });
+}
+
+function sellerPagePriority({ url, productRole }: SellerWebsiteLink): number {
+  const path = pagePath(url)?.replace(/\/+$/u, '');
+  if (!path || EXCLUDE_PATTERN.test(path) || PRODUCT_UTILITY_PATH.test(path)) return 0;
+  if (OFFICE_NETWORK_PATH.test(path) || (CONTACT_PATH.test(path) && !/\/(?:contact(?:[-_]us)?|kontakt)$/iu.test(path))) return 5;
+  if (productRole === 'detail') return 6;
+  if (productRole === 'catalog') return 7;
+  if (productRole === 'index') return 4;
+  if (CONTACT_PATH.test(path)) return 3;
+  if (ABOUT_PATH.test(path) || ABOUT_VARIANT_PATH.test(path)) return 2;
+  if (DEALER_PATH.test(path)) return 1;
+  return 0;
+}
+
+/** Reserve slots for a catalog, a product detail, overseas evidence and the seller profile. */
+export function selectSellerWebsiteSubpages<T extends SellerWebsiteLink>(links: readonly T[], max: number): T[] {
+  const ranked = links
+    .map((link) => ({ link, priority: sellerPagePriority(link), depth: pagePath(link.url)?.split('/').filter(Boolean).length ?? 0 }))
+    .filter(({ priority, depth }) => priority > 0 && depth <= 4)
+    .sort((a, b) => b.priority - a.priority || a.depth - b.depth);
+  const selected = new Set<T>();
+  for (const group of [[7, 4], [6], [5, 3, 1], [2]]) {
+    const entry = ranked.find(({ priority }) => group.includes(priority));
+    if (entry && selected.size < max) selected.add(entry.link);
+  }
+  for (const { link } of ranked) {
+    if (selected.size >= max) break;
+    selected.add(link);
+  }
+  return [...selected];
+}
+
+const GENERIC_PATH_WORDS = new Set(['product', 'catalog', 'catalogue', 'index', 'info', 'html', 'detail', 'series']);
+function productPathWords(url: string): Set<string> {
+  const slug = pagePath(url)?.split('/').filter(Boolean).at(-1) ?? '';
+  return new Set((slug.toLowerCase().match(/[\p{L}]{3,}/gu) ?? [])
+    .map((word) => word.replace(/s$/u, ''))
+    .filter((word) => !GENERIC_PATH_WORDS.has(word)));
+}
+
+export function sharesProductPath(source: string, link: string): boolean {
+  const sourceWords = productPathWords(source);
+  return [...productPathWords(link)].some((word) => sourceWords.has(word));
+}
+
+export function hasSellerCatalogProductLinks(page: SellerWebsiteLink & { text: string }): boolean {
+  return extractSellerWebsiteLinks(page.text, page.url).some(({ productRole }) => productRole === 'detail');
+}
+
+/** Follow at most one product link and one office link from the already selected pages. */
+export function selectSellerWebsiteFollowups(
+  pages: readonly (SellerWebsiteLink & { text: string })[],
+  scheduledUrls: readonly string[],
+): SellerWebsiteLink[] {
+  const scheduled = new Set(scheduledUrls.map(sellerWebsiteUrlKey));
+  const followups = new Map<'product' | 'market', { link: SellerWebsiteLink; score: number }>();
+  for (const page of pages) {
+    const path = pagePath(page.url);
+    if (!path) continue;
+    const group = page.productRole !== undefined && page.productRole !== 'detail' ? 'product'
+      : CONTACT_PATH.test(path) || OFFICE_NETWORK_PATH.test(path) || DEALER_PATH.test(path) ? 'market'
+      : null;
+    if (!group) continue;
+    for (const link of extractSellerWebsiteLinks(page.text, page.url)) {
+      if (scheduled.has(sellerWebsiteUrlKey(link.url))) continue;
+      const priority = sellerPagePriority(link);
+      const related = group === 'product' && sharesProductPath(page.url, link.url);
+      if (group === 'market' ? priority !== 5 : !link.productRole && !(related && isEligibleSellerOfferingUrl(link.url))) continue;
+      const score = priority + (related ? 8 : 0);
+      if (score > (followups.get(group)?.score ?? 0)) {
+        const candidate = group === 'product' && !link.productRole ? { ...link, productRole: 'catalog' as const } : link;
+        followups.set(group, { link: candidate, score });
+      }
+    }
+  }
+  return [...followups.values()].map(({ link }) => link);
 }

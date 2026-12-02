@@ -2,6 +2,7 @@ import {
   ApplicationFailure,
   CancellationScope,
   TemporalFailure,
+  isCancellation,
   patched,
   proxyActivities,
 } from '@temporalio/workflow';
@@ -44,6 +45,14 @@ const modelActs = proxyActivities<UnderstandingActivities>({
   },
 });
 
+// The model runtime owns provider fallback. A saturated queue or a slow fallback
+// must not turn an interactive extraction into another round of Temporal retries.
+const guidedModelActs = proxyActivities<UnderstandingActivities>({
+  scheduleToCloseTimeout: '52 seconds',
+  startToCloseTimeout: '35 seconds',
+  retry: { maximumAttempts: 1 },
+});
+
 // DB writes are fast and idempotent enough for quick retries.
 const dbActs = proxyActivities<UnderstandingActivities>({
   startToCloseTimeout: '1 minute',
@@ -58,6 +67,7 @@ export interface UnderstandingWorkflowInput extends CustomerCommand {
 
 /** A stage failure returns the profile to DRAFT with the failure recorded before the workflow fails. */
 export const UNDERSTANDING_FAILURE_RECORD_PATCH = 'understanding-failure-record-v1';
+const GUIDED_WEBSITE_EXTRACTION_PATCH = 'understanding-guided-catalogs-parallel-profile-v1';
 
 function invalidCustomerCommand(): never {
   throw ApplicationFailure.nonRetryable(
@@ -87,54 +97,112 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
 
   let stage: UnderstandingStage = 'crawlWebsite';
   try {
-    const home = await crawlActs.crawlWebsite({ workspaceId, companyId, website, ...command });
-    stage = 'selectSubpages';
-    const subUrls = await dbActs.selectSubpages({
-      markdown: home.text,
-      website,
-      workspaceId,
-      companyId,
-      ...command,
-    });
-    stage = 'crawlPages';
-    const { pages: subPages } = await crawlActs.crawlPages({ workspaceId, companyId, urls: subUrls, ...command });
-    const pages = [home, ...subPages];
-    const useWebsiteSources = patched('understanding-offering-source-pages-v1');
-    const offeringSourcePages = useWebsiteSources
-      ? [home, ...subPages.filter((page) => isOfferingSubpage(page.url))]
-      : pages;
+    if (patched(GUIDED_WEBSITE_EXTRACTION_PATCH)) {
+      const authority = { workspaceId, companyId, ...command };
+      const workflowScope = CancellationScope.current();
+      const { pages, claimPages, offeringPages, profile } = await CancellationScope.withTimeout('58 seconds', async () => {
+        const home = await crawlActs.crawlWebsite({ workspaceId, companyId, website, ...command });
+        stage = 'selectSubpages';
+        const subpages = await dbActs.selectWebsiteSubpages({
+          ...authority, markdown: home.text, website,
+        });
+        stage = 'crawlPages';
+        const { pages: subPages } = await crawlActs.crawlPages({ ...authority, website, subpages, guided: true });
+        const pages = [home, ...subPages];
+        const offeringCandidates = subPages.filter((page) => page.productRole);
+        // Keep the initial catalog and its deeper follow-up within one bounded extraction wave.
+        const offeringSubpages = offeringCandidates.length > 2
+          ? [offeringCandidates[0], offeringCandidates[offeringCandidates.length - 1]]
+          : offeringCandidates;
 
-    // Per-page extraction so every Evidence row points at the page it came from.
-    // Claims and offerings extract concurrently across pages.
-    stage = 'extract';
-    const [claimPages, offeringPages] = await Promise.all([
-      Promise.all(
-        pages.map(async (p) => ({
-          url: p.url,
-          ...(p.durableReceipt ? { crawlDurableReceipt: p.durableReceipt } : {}),
-          ...await modelActs.extractClaims({ workspaceId, companyId, text: p.text, ...command }),
-        })),
-      ),
-      Promise.all(
-        offeringSourcePages.map(async (p) => ({
-          url: p.url,
-          ...(p.durableReceipt ? { crawlDurableReceipt: p.durableReceipt } : {}),
-          ...await modelActs.extractOfferings({ workspaceId, companyId, text: p.text, ...command }),
-        })),
-      ),
-    ]);
+        stage = 'extract';
+        const [claimPages, offeringPages, profile] = await Promise.all([
+          Promise.all(pages.map(async (page) => ({
+            url: page.url,
+            ...(page.durableReceipt ? { crawlDurableReceipt: page.durableReceipt } : {}),
+            ...await guidedModelActs.extractClaims({ ...authority, text: page.text, sourceUrl: page.url }),
+          }))),
+          Promise.all([home, ...offeringSubpages].map(async (page) => ({
+            url: page.url,
+            ...(page.durableReceipt ? { crawlDurableReceipt: page.durableReceipt } : {}),
+            ...await guidedModelActs.extractOfferings({ ...authority, text: page.text, guided: true }),
+          }))),
+          guidedModelActs.extractWebsiteProfile({
+            ...authority,
+            website,
+            text: [home.text, ...offeringSubpages.slice(0, 2).map((page) => page.text.slice(0, 4_000))].join('\n\n'),
+          }).then(
+            (value) => ({ ok: true as const, value }),
+            (error: unknown) => ({ ok: false as const, error }),
+          ),
+        ]);
+        if (!profile.ok && isCancellation(profile.error)) throw profile.error;
+        return { pages, claimPages, offeringPages, profile };
+      }).catch((error: unknown) => {
+        if (isCancellation(error) && !workflowScope.consideredCancelled) {
+          throw ApplicationFailure.nonRetryable('UNDERSTANDING_TIMEOUT', 'UNDERSTANDING_TIMEOUT');
+        }
+        throw error;
+      });
+      stage = 'persistClaims';
+      await dbActs.persistClaims({ ...authority, website, pages: claimPages });
+      stage = 'persistOfferings';
+      await dbActs.persistOfferings({ ...authority, website, pages: offeringPages, guided: true });
+      stage = 'persistPublicContacts';
+      await dbActs.persistPublicContacts({ ...authority, website, pages });
+      stage = 'extractProfile';
+      if (!profile.ok) throw profile.error;
+      await dbActs.persistWebsiteProfile({ ...authority, website, ...profile.value });
+    } else {
+      const home = await crawlActs.crawlWebsite({ workspaceId, companyId, website, ...command });
+      stage = 'selectSubpages';
+      const subUrls = await dbActs.selectSubpages({
+        markdown: home.text,
+        website,
+        workspaceId,
+        companyId,
+        ...command,
+      });
+      stage = 'crawlPages';
+      const { pages: subPages } = await crawlActs.crawlPages({ workspaceId, companyId, urls: subUrls, ...command });
+      const pages = [home, ...subPages];
+      const useWebsiteSources = patched('understanding-offering-source-pages-v1');
+      const offeringSourcePages = useWebsiteSources
+        ? [home, ...subPages.filter((page) => isOfferingSubpage(page.url))]
+        : pages;
 
-    stage = 'persistClaims';
-    await dbActs.persistClaims({ workspaceId, companyId, website, pages: claimPages, ...command });
-    stage = 'persistOfferings';
-    await dbActs.persistOfferings({ workspaceId, companyId, website, pages: offeringPages, ...command });
-    stage = 'persistPublicContacts';
-    await dbActs.persistPublicContacts({ workspaceId, companyId, website, pages, ...command });
-    stage = 'extractProfile';
-    const profileText = useWebsiteSources && offeringSourcePages.length > 1
-      ? [home.text, ...offeringSourcePages.slice(1, 3).map((page) => page.text.slice(0, 4_000))].join('\n\n')
-      : home.text;
-    await modelActs.extractAndPersistProfile({ workspaceId, companyId, website, text: profileText, ...command });
+      // Per-page extraction so every Evidence row points at the page it came from.
+      // Claims and offerings extract concurrently across pages.
+      stage = 'extract';
+      const [claimPages, offeringPages] = await Promise.all([
+        Promise.all(
+          pages.map(async (p) => ({
+            url: p.url,
+            ...(p.durableReceipt ? { crawlDurableReceipt: p.durableReceipt } : {}),
+            ...await modelActs.extractClaims({ workspaceId, companyId, text: p.text, ...command }),
+          })),
+        ),
+        Promise.all(
+          offeringSourcePages.map(async (p) => ({
+            url: p.url,
+            ...(p.durableReceipt ? { crawlDurableReceipt: p.durableReceipt } : {}),
+            ...await modelActs.extractOfferings({ workspaceId, companyId, text: p.text, ...command }),
+          })),
+        ),
+      ]);
+
+      stage = 'persistClaims';
+      await dbActs.persistClaims({ workspaceId, companyId, website, pages: claimPages, ...command });
+      stage = 'persistOfferings';
+      await dbActs.persistOfferings({ workspaceId, companyId, website, pages: offeringPages, ...command });
+      stage = 'persistPublicContacts';
+      await dbActs.persistPublicContacts({ workspaceId, companyId, website, pages, ...command });
+      stage = 'extractProfile';
+      const profileText = useWebsiteSources && offeringSourcePages.length > 1
+        ? [home.text, ...offeringSourcePages.slice(1, 3).map((page) => page.text.slice(0, 4_000))].join('\n\n')
+        : home.text;
+      await modelActs.extractAndPersistProfile({ workspaceId, companyId, website, text: profileText, ...command });
+    }
   } catch (error) {
     // 阶段失败（重试用尽、控制错误、超时或取消）不能让画像永远停在 ENRICHING：先把「阶段:错误类型」
     // 回写到 company_profile（状态回 DRAFT）再抛原错误，工作流照旧失败、控制错误照旧可见。只处理
