@@ -276,19 +276,4 @@ export class IcpFeedbackService {
       suggestions: suggestions.slice(0, 20),
     };
   }
-
-  /** 查询计划生成时的加权说明（无历史反馈时返回 null）。 */
-  async plannerNote(ctx: RequestContext, icpId: string): Promise<string | null> {
-    const families = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
-      tx.icpQueryPerformance.findMany({ where: { icpId, samples: { gte: SUGGESTION_MIN_SAMPLES } } }),
-    );
-    if (families.length === 0) return null;
-    const lines = families
-      .sort((a, b) => b.qualityEma - a.qualityEma)
-      .map((row) => `- ${row.queryFamily}：接受率 ${(row.qualityEma * 100).toFixed(0)}%（样本 ${row.samples}）`);
-    return [
-      '历史判断反馈（按接受率加权；接受率低的来源少生成、高的多生成）：',
-      ...lines,
-    ].join('\n');
-  }
 }
