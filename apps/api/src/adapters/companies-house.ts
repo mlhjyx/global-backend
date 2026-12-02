@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 /**
  * UK Companies House（`api.company-information.service.gov.uk`）—— 英国官方公司注册处 REST 客户端。
  * 待办 3 第一个身份源：active director（具名经济买家 + 稳定 officer_id）→ Tier 0 externalId 精确并。
@@ -216,7 +217,7 @@ async function chGet(
       });
       if ((res.status === 429 || res.status >= 500) && attempt < retries) {
         const retryAfter = Number(res.headers.get('retry-after'));
-        await sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoff(attempt));
+        await delay(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoff(attempt), undefined, { signal: deps?.signal });
         continue;
       }
       if (res.status === 404) return {}; // 无此公司/无高管 → 空（不抛）
@@ -225,7 +226,8 @@ async function chGet(
     } catch (err) {
       lastErr = err;
       if (attempt === retries) throw err;
-      await sleep(backoff(attempt));
+      deps?.signal?.throwIfAborted();
+      await delay(backoff(attempt), undefined, { signal: deps?.signal });
     }
   }
   throw lastErr;
@@ -240,7 +242,4 @@ function str(v: unknown): string | undefined {
 }
 function backoff(attempt: number): number {
   return THROTTLE_MS * 2 ** attempt;
-}
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
 }

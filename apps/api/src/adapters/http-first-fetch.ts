@@ -179,6 +179,7 @@ export interface HttpFirstOptions {
   nowMs?: () => number;
   /** 与 ToolContext / guarded-http 同签名：出网授权与逐跳物理出口观测。 */
   hooks?: {
+    signal?: AbortSignal;
     authorizeExternalAction?: () => Promise<boolean>;
     beforePhysicalWire?: () => Promise<void>;
     dispatchDiscoveryV3Wire?: DiscoverySourceDispatch;
@@ -239,6 +240,7 @@ function defaultFetchHtml(
       },
       hooks
         ? {
+            signal: hooks.signal,
             authorizeExternalAction: hooks.authorizeExternalAction,
             beforePhysicalWire: hooks.beforePhysicalWire,
             ...(hooks.dispatchDiscoveryV3Wire ? { dispatchPhysicalWire: hooks.dispatchDiscoveryV3Wire } : {}),
@@ -451,6 +453,7 @@ async function extractFetchedResponse(
     const targetUrl = fetched.finalUrl ?? url;
     const filename = pdfFilenameFromUrl(targetUrl);
     const markdown = await options.extractPdf({
+      signal: options.hooks?.signal,
       url: targetUrl,
       filename,
       bytes: fetched.body,

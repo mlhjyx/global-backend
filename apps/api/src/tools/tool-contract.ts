@@ -190,6 +190,7 @@ export async function assertToolExternalActionAuthorized(
   } catch (cause) {
     throw new ExternalToolActionDeniedError({ cause });
   }
+  ctx.signal?.throwIfAborted();
   throw new ExternalToolActionDeniedError();
 }
 

@@ -783,6 +783,7 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
     const extractor = this.extractor();
     if (extractor) {
       for (const candidate of [...seen.values()].slice(0, MAX_SOCIAL_PROFILE_FETCHES)) {
+        if (ctx.signal?.aborted) break;
         const enriched = await this.enrichCandidateProfile(candidate, company, ctx, sellerCtx, extractor, bump);
         if (enriched) seen.set(candidate.externalId, enriched);
       }

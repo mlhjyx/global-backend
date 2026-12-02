@@ -81,6 +81,7 @@ export type PinnedHttpExecutor = (
 ) => Promise<PinnedHttpResult>;
 
 export interface PublicHttpDependencies {
+  signal?: AbortSignal;
   resolver?: PublicUrlResolver;
   executePinned?: PinnedHttpExecutor;
   /** Acquisition suppression admission, rechecked before DNS and every wire hop. */
@@ -404,11 +405,14 @@ export async function requestPublicHttp(
     if (hopTimeoutMs <= 0) {
       throw new Error('public_http_timeout');
     }
+    dependencies.signal?.throwIfAborted();
     await assertExternalHttpActionAuthorized(dependencies.authorizeExternalAction);
     const target = await resolver(current);
     await assertExternalHttpActionAuthorized(dependencies.authorizeExternalAction);
     await assertPhysicalWireAuthorized(dependencies.beforePhysicalWire);
-    const executePhysicalWire = (signal?: AbortSignal) => {
+    const executePhysicalWire = (wireSignal?: AbortSignal) => {
+      const signal = wireSignal && dependencies.signal
+        ? AbortSignal.any([wireSignal, dependencies.signal]) : wireSignal ?? dependencies.signal;
       signal?.throwIfAborted();
       return execute(target, {
         ...effective,

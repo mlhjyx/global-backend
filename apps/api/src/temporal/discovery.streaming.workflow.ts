@@ -19,6 +19,8 @@ import {
   resolveStreamingWorkflowKnobs,
   STREAMING_L2_PARALLEL_CONCURRENCY,
   STREAMING_L2_PARALLEL_PATCH_ID,
+  STREAMING_L2_PRIORITY_PATCH,
+  STREAMING_L2_PRIORITY_CONCURRENCY,
   type StreamingWorkflowKnobsInput,
 } from './discovery.streaming-knobs';
 import type { DiscoveryActivities, DiscoveryRunInput } from './discovery.activities';
@@ -164,6 +166,7 @@ async function runStreamingL2Stage(params: {
   readonly topKCap: number;
   readonly l2Concurrency: number;
   readonly explicitL2Concurrency?: number;
+  readonly priorityPool: boolean;
   readonly setStage: (stage: DiscoveryRunStage) => void;
 }): Promise<{
   readonly usesAsyncL2: boolean;
@@ -182,10 +185,12 @@ async function runStreamingL2Stage(params: {
 
   if (usesAsyncL2) {
     const usesParallelL2 = patched(STREAMING_L2_PARALLEL_PATCH_ID);
-    const childL2Concurrency =
-      usesParallelL2 && params.explicitL2Concurrency === undefined
-        ? STREAMING_L2_PARALLEL_CONCURRENCY
-        : params.l2Concurrency;
+    const limit = params.priorityPool ? STREAMING_L2_PRIORITY_CONCURRENCY : STREAMING_L2_PARALLEL_CONCURRENCY;
+    const supplied = params.explicitL2Concurrency;
+    let childL2Concurrency = usesParallelL2 && supplied === undefined ? limit : params.l2Concurrency;
+    if (params.priorityPool && typeof supplied === 'number' && Number.isFinite(supplied) && supplied >= 1) {
+      childL2Concurrency = Math.min(Math.trunc(supplied), limit);
+    }
     if (params.topK.length > 0) {
       params.setStage('contacts');
       l2WorkflowId = `streaming-l2-${params.runId}`;
@@ -430,9 +435,20 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
 
     // ── Stage L2: decoupled async child workflow (patched) or legacy inline L2 replay path ──
     const l2MatchOnly = patched('streaming-l2-match-only-v1');
-    const topK = selectTopKStreamingCompanies(l1Results, topKCap, {
+    const priorityPool = patched(STREAMING_L2_PRIORITY_PATCH);
+    const eligible = selectTopKStreamingCompanies(l1Results, priorityPool ? l1Results.length : topKCap, {
       includeWeak: !l2MatchOnly,
     });
+    // An accepted company below the ordinary score cut must also reach the child.
+    const accepted = priorityPool && eligible.length > topKCap
+      ? new Set(await streamingActivities.readAcceptedL2Companies({
+          ...authority, runId: input.runId, icpId: input.icpId, companyIds: eligible.map(item => item.companyId),
+        }))
+      : new Set<string>();
+    const acceptedCount = eligible.filter(item => accepted.has(item.companyId)).length;
+    const ordinary = eligible.filter(item => !accepted.has(item.companyId)).slice(0, Math.max(0, topKCap - acceptedCount));
+    const selected = new Set([...accepted, ...ordinary.map(item => item.companyId)]);
+    const topK = eligible.filter(item => selected.has(item.companyId)).slice(0, topKCap);
     l2Selected = topK.length;
     const l2Outcome = await runStreamingL2Stage({
       authority,
@@ -442,6 +458,7 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
       topKCap,
       l2Concurrency,
       explicitL2Concurrency: input.streamingL2Concurrency,
+      priorityPool,
       setStage: (stage) => {
         currentStage = stage;
       },

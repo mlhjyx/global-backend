@@ -203,7 +203,7 @@ export class DecisionMakerProvider {
       this.log('skip: broker unavailable (fail-closed, no raw egress)');
       return [];
     }
-    const robotDeps = { authorizeExternalAction: ctx.authorizeExternalAction };
+    const robotDeps = { authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal };
     let base = `https://${company.domain}/`;
     if (!(await isAllowedByRobots(base, robotDeps))) {
       // 裸域 robots.txt 的坏跳转会连累整站：Apache 少写斜杠时 Location 变成不存在的
@@ -231,6 +231,7 @@ export class DecisionMakerProvider {
       purpose: ['discovery', 'enrichment'],
     };
     for (const page of selection.pages.slice(0, MAX_DECISION_MAKER_PAGES)) {
+      if (ctx.signal?.aborted) break;
       if (!(await isAllowedByRobots(page.url, robotDeps))) continue;
       if (isStatutoryDisclosurePageUrl(page.url)) {
         if (ctx.artifactSubject && isCompanyWebsitePageUrl(page.url, company.domain)) {
@@ -413,7 +414,7 @@ export class DecisionMakerProvider {
     const candidates = altBase === base ? [base] : [base, altBase];
     for (let i = 0; i < candidates.length; i += 1) {
       const candidate = candidates[i]!;
-      if (i > 0 && !(await isAllowedByRobots(candidate, { authorizeExternalAction: ctx.authorizeExternalAction }))) {
+      if (i > 0 && !(await isAllowedByRobots(candidate, { authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal }))) {
         continue;
       }
       try {
@@ -439,7 +440,7 @@ export class DecisionMakerProvider {
     const candidates = altBase === anchorBase ? [anchorBase] : [anchorBase, altBase];
     for (let i = 0; i < candidates.length; i += 1) {
       const candidate = candidates[i]!;
-      if (i > 0 && !(await isAllowedByRobots(candidate, { authorizeExternalAction: ctx.authorizeExternalAction }))) {
+      if (i > 0 && !(await isAllowedByRobots(candidate, { authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal }))) {
         continue;
       }
       try {
@@ -581,7 +582,7 @@ export class DecisionMakerProvider {
       );
     } catch (err) {
       if (isExecutionControlError(err)) throw err;
-      this.log(`extract failed ${url}: ${String(err).slice(0, 80)}`);
+      this.log('people extraction failed');
       return [];
     }
   }

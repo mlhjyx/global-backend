@@ -1,3 +1,5 @@
+import { L2_CONTACT_SOURCE_TIMEOUT_MS } from '../execution-limits/execution-envelope';
+import { appendRunEvent } from './run2/run-events';
 import { directoryContactRecords } from './directory-mailbox-evidence';
 import { isRecruitmentMailbox, isBusinessRoleMailbox } from './contact-classifier';
 import { listContactEvidencePages } from './contact-page-cache';
@@ -76,6 +78,21 @@ export interface ContactDiscoveryCoreInput {
    * 在什么用途下访问了这家公司的联系人。
    */
   audit: ContactDiscoveryAudit;
+}
+
+export interface L2ContactAttempt {
+  attempt: number;
+  cancellation?: AbortSignal;
+}
+
+interface ContactSourceTiming {
+  source: string;
+  startedAt: string;
+  endedAt: string;
+  elapsedMs: number;
+  resultCount: number;
+  timedOut: boolean;
+  outcome: 'completed' | 'source_timeout' | 'suppressed' | 'inactive' | 'failed' | 'remnant';
 }
 
 export interface ContactDiscoveryAudit {
@@ -280,10 +297,10 @@ export async function discoverContactsCore(
 
 export function discoverRunContactsCore(
   deps: Omit<ContactDiscoveryCoreDeps, 'budgetStore'>,
-  input: Omit<ContactDiscoveryCoreInput, 'binding'> & { context: DiscoveryExecutionContext },
+  input: Omit<ContactDiscoveryCoreInput, 'binding'> & { context: DiscoveryExecutionContext; l2?: L2ContactAttempt },
 ) {
   return discoverCompanyContacts(deps, input, input.workspaceId, input.context.runId, () =>
-    assertActiveDiscoveryContext(input.context, input.workspaceId));
+    assertActiveDiscoveryContext(input.context, input.workspaceId), input.l2);
 }
 
 async function discoverCompanyContacts(
@@ -292,6 +309,7 @@ async function discoverCompanyContacts(
   workspaceId: string,
   operationId: string,
   attest: () => unknown,
+  l2?: L2ContactAttempt,
 ) {
     const loaded = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
       const company = await tx.canonicalCompany.findUnique({
@@ -360,98 +378,108 @@ async function discoverCompanyContacts(
 
     // 事务外 fan-out：遍历全部 enabled 的联系人 adapter（decision_maker/public_web/companies_house…）。
     // 🔴 单 adapter 失败/闸门拒绝不阻断其余（fail-safe）；各自保留自己的 adapterKey。
-    const perAdapter: {
+    type AdapterResult = Awaited<ReturnType<(typeof loaded.adapters)[number]['discoverContacts']>> & {
       key: string;
-      contacts: ProviderContactRecord[];
-      costCents: number;
-      durableReceipts: Array<{
-        producerId: ContactDiscoveryReceiptProducer;
-        receipt: DurableExecutionReceipt;
-      }>;
-      diagnostics?: Record<string, number>;
-      directoryEvidence?: Array<{ url: string; text: string }>;
-      /** A1：公司级渠道（role 邮箱/总机/表单），落 company_contact_channel。 */
-      companyChannels?: CompanyChannelInput[];
-    }[] = [];
+      durableReceipts: Array<{ producerId: ContactDiscoveryReceiptProducer; receipt: DurableExecutionReceipt }>;
+    };
+    const perAdapter: AdapterResult[] = [];
     const authorizeExternalAction = () =>
       deps.prisma.withWorkspace(input.workspaceId, (tx) =>
         companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId),
       );
     await attest();
     let incompleteAttempt = false;
-    for (const adapter of loaded.adapters) {
-        try {
-          const authorized = await authorizeExternalAction();
-          if (!authorized) {
-            incompleteAttempt = true;
-            break;
-          }
-          const durableReceipts: Array<{
-            producerId: ContactDiscoveryReceiptProducer;
-            receipt: DurableExecutionReceipt;
-          }> = [];
-          const captureContactReceipt = (
-            producerId: string,
-            receipt: DurableExecutionReceipt,
-          ): void => {
-            if (!contactReceiptProducer(producerId)) {
-              throw new ExecutionControlError('DOMAIN_ACK_CONSUMER_BINDING_MISSING');
-            }
-            durableReceipts.push({ producerId, receipt });
-          };
-          if (adapter.key === 'companies_house' && inactiveRegisteredCompany(loaded.company.attributes)) continue;
-          const result = await adapter.discoverContacts(
-            {
-              name: loaded.company.name,
-              domain: loaded.company.domain ?? undefined,
-              country: loaded.company.country ?? undefined,
-              ...(adapter.key === 'companies_house' && !inactiveRegisteredCompany(loaded.company.attributes)
-                ? { verifiedUkNumber: companyRegistration(loaded.company.attributes) ?? undefined } : {}),
-            },
-            {
-              workspaceId,
-              runId: operationId,
-              // 跨 attempt 用同一 correlationId：重试**重放**已结算的 model 操作（不重跑、
-              // 不重复计费），残留（RESERVED 无结果）由下方 catch 按 remnant 吸收。此前按
-              // attempt 隔离键会让重试产生新回执，与重放的工具回执在持久化批次里混合成
-              // APPLIED/REPLAYED 并触发 DOMAIN_ACK_MIXED_REPLAY_STATE（2026-11-02 验收 run 4fe3e874）。
-              correlationId: input.companyId,
-              lawfulBasis: input.lawfulBasis,
-              authorizeExternalAction,
-              onDurableReceipt: captureContactReceipt,
-              // G3 5.5：crawl4ai.fetch / http.get 等 PERSONAL_DATA 工件工具是 subject-bound——
-              // 没有 company 主体就被 Broker 持有（_BINDING_HOLD），decision_maker/社媒的抓取
-              // 会在真实 Broker 下静默失败。联系人发现的主体就是正在被补全的公司。
-              artifactSubject: { subjectType: 'company', subjectId: input.companyId },
-            },
-            loaded.sellerCtx,
-          );
-          assertContactDiscoveryResultBound(result.contacts.length);
-          perAdapter.push({
-            key: adapter.key,
-            contacts: result.contacts,
-            costCents: result.costCents,
-            durableReceipts,
-            ...(result.directoryEvidence ? { directoryEvidence: result.directoryEvidence } : {}),
-            ...(result.diagnostics ? { diagnostics: result.diagnostics } : {}),
-            ...(result.companyChannels?.length ? { companyChannels: result.companyChannels } : {}),
-          });
-        } catch (err) {
-          // #684 残留吸收：`remnant` 表示先前的尝试留下了未结算的账本行、对上游没有断言——
-          // Temporal 重试（或同 attempt 内的瞬时重试）撞上它时按「该适配器本轮跳过」吸收，
-          // 绝不让一行残影把整家公司（乃至整个 run）打挂。`live` 仍是活故障，照旧上抛。
-          if (err instanceof BudgetOperationReplayError && err.origin === 'remnant') {
-            console.warn(
-              `[discoverContacts] adapter ${adapter.key} absorbed a remnant replay row for ${input.companyId}; skipping the adapter for this attempt`,
-            );
-          } else if (
-            isExecutionControlError(err) ||
-            err instanceof Error &&
-              err.message === 'DOMAIN_ACK_CONSUMER_BINDING_MISSING'
-          ) throw err;
-          else
-            console.warn(`[discoverContacts] adapter ${adapter.key} failed for ${input.companyId}: ${String(err).slice(0, 150)}`);
+    let suppressed = false;
+    const timings: ContactSourceTiming[] = [];
+    const group = new AbortController();
+    const collect = async (adapter: (typeof loaded.adapters)[number], index: number): Promise<AdapterResult | undefined> => {
+      const startedAt = new Date().toISOString();
+      const start = performance.now();
+      const deadline = l2 ? AbortSignal.timeout(L2_CONTACT_SOURCE_TIMEOUT_MS) : undefined;
+      const signal = deadline && AbortSignal.any([deadline, group.signal, ...(l2?.cancellation ? [l2.cancellation] : [])]);
+      let outcome: ContactSourceTiming['outcome'] = 'completed';
+      let resultCount = 0;
+      try {
+        const allowed = await authorizeExternalAction();
+        if (!allowed) {
+          outcome = 'suppressed';
+          suppressed = true;
+          incompleteAttempt = true;
+          return;
         }
+        if (adapter.key === 'companies_house' && inactiveRegisteredCompany(loaded.company.attributes)) {
+          outcome = 'inactive';
+          return;
+        }
+        signal?.throwIfAborted();
+        const durableReceipts: AdapterResult['durableReceipts'] = [];
+        const result = await adapter.discoverContacts(
+          {
+            name: loaded.company.name,
+            domain: loaded.company.domain ?? undefined,
+            country: loaded.company.country ?? undefined,
+            ...(adapter.key === 'companies_house'
+              ? { verifiedUkNumber: companyRegistration(loaded.company.attributes) ?? undefined } : {}),
+          },
+          {
+            workspaceId, runId: operationId, correlationId: input.companyId, lawfulBasis: input.lawfulBasis,
+            signal,
+            authorizeExternalAction: signal
+              ? async () => !signal.aborted && await authorizeExternalAction() && !signal.aborted
+              : authorizeExternalAction,
+            onDurableReceipt: (producerId, receipt) => {
+              if (!contactReceiptProducer(producerId)) throw new ExecutionControlError('DOMAIN_ACK_CONSUMER_BINDING_MISSING');
+              durableReceipts.push({ producerId, receipt });
+            },
+            artifactSubject: { subjectType: 'company', subjectId: input.companyId },
+          },
+          loaded.sellerCtx,
+        );
+        assertContactDiscoveryResultBound(result.contacts.length);
+        resultCount = result.contacts.length;
+        return { ...result, key: adapter.key, durableReceipts };
+      } catch (error) {
+        outcome = 'failed';
+        if (error instanceof BudgetOperationReplayError && error.origin === 'remnant') {
+          outcome = 'remnant';
+        } else if (isExecutionControlError(error) || error instanceof Error && error.message === 'DOMAIN_ACK_CONSUMER_BINDING_MISSING') {
+          if (!group.signal.aborted) group.abort(error);
+          throw error;
+        }
+        if (!l2) console.warn(`[discoverContacts] adapter ${adapter.key} ${outcome} for ${input.companyId}`);
+      } finally {
+        if (l2) {
+          if (deadline?.aborted) {
+            incompleteAttempt = true;
+            outcome = 'source_timeout';
+          }
+          timings[index] = {
+            source: adapter.key, startedAt, endedAt: new Date().toISOString(),
+            elapsedMs: Math.round(performance.now() - start), resultCount, timedOut: deadline?.aborted ?? false, outcome,
+          };
+        }
+      }
+    };
+    if (l2) {
+      // All registered discovery adapters consume the same immutable company/context.
+      // Drain every source (including lease release and settlement) before persistence.
+      const settled = await Promise.allSettled(loaded.adapters.map(collect));
+      await deps.prisma.withWorkspace(input.workspaceId, tx => appendRunEvent(tx as never, {
+        workspaceId: input.workspaceId, runId: operationId, type: 'company_enrichment_observed',
+        payload: { stage: 'contact_sources', companyId: input.companyId, attempt: l2.attempt, sources: timings },
+      }));
+      l2.cancellation?.throwIfAborted();
+      group.signal.throwIfAborted();
+      for (const item of settled) {
+        if (item.status === 'rejected') throw item.reason;
+        if (item.value) perAdapter.push(item.value);
+      }
+    } else {
+      for (const [index, adapter] of loaded.adapters.entries()) {
+        const result = await collect(adapter, index);
+        if (result) perAdapter.push(result);
+        if (incompleteAttempt) break;
+      }
     }
 
     const adapterDiagnostics: Record<string, number> = {};
@@ -576,7 +604,7 @@ async function discoverCompanyContacts(
           readback: async () => null,
         });
       }
-      if (domain && directoryDomainHasMx && directoryPages.length && !incompleteAttempt) {
+      if (domain && directoryDomainHasMx && directoryPages.length && !suppressed) {
         const admitted = await listContactEvidencePages(tx, input.workspaceId, loaded.company.id, domain);
         const current = directoryPages.filter(page => admitted.directoryPages.includes(page.url));
         const records = current.length ? await directoryContactRecords(tx, input.workspaceId, { ...loaded.company, domain }, current, websiteSamples) : [];

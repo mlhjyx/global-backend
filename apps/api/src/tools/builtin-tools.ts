@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { snippetBusinessTerms } from '../discovery/streaming/search-summary';
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 import { captureCompanyContactNavigation } from '../adapters/company-contact-navigation';
@@ -112,9 +113,6 @@ function render429RetryDelayMs(env: NodeJS.ProcessEnv = process.env): number {
   const parsed = Number(env.CRAWLER_429_RETRY_DELAY_MS ?? "");
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : 1_000;
 }
-
-const sleep = (ms: number): Promise<void> =>
-  new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
 
 function boundedCrawl4aiFetchChars(value: number | undefined): number {
   if (!Number.isSafeInteger(value) || value === undefined || value < 0) {
@@ -326,6 +324,7 @@ export const socialFetchTool: Tool<
           maxRedirects: 5,
         },
         {
+          signal: ctx.signal,
           authorizeExternalAction: ctx.authorizeExternalAction,
           beforePhysicalWire: ctx.beforePhysicalWire,
         },
@@ -401,7 +400,7 @@ export const socialSearchTool: Tool<
       { q: input.q, language: input.language },
       input.pages ?? 1,
       30_000,
-      ctx?.workspaceId,
+      ctx?.workspaceId, ctx.signal,
     );
     return { data: { results: personProfileSearxResults(results) }, costCents: 0 };
   },
@@ -496,12 +495,13 @@ async function executePdfDocumentFetch(
       extractPdf: dependencies.extractPdf ?? extractPdfMarkdownWithDocling,
       checkRedirectAllowed: (finalUrl) =>
         dependencies.isAllowedByRobots(finalUrl, {
-          authorizeExternalAction: ctx.authorizeExternalAction,
+          authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
         }),
       onRobotsRedirectBlocked: (finalUrl) => {
         throw new RobotsRedirectBlockedError(finalUrl);
       },
       hooks: {
+        signal: ctx.signal,
         authorizeExternalAction: ctx.authorizeExternalAction,
         beforePhysicalWire: ctx.beforePhysicalWire,
       },
@@ -627,7 +627,7 @@ export function createCrawl4aiFetchTool(
 
       if (
         !(await dependencies.isAllowedByRobots(input.url, {
-          authorizeExternalAction: ctx.authorizeExternalAction,
+          authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
         }))
       ) {
         // robots 禁抓 → 合规放弃（不换 UA）。返回空文本，不计失败。
@@ -684,9 +684,10 @@ export function createCrawl4aiFetchTool(
           } : {}),
           checkRedirectAllowed: (finalUrl) =>
             dependencies.isAllowedByRobots(finalUrl, {
-              authorizeExternalAction: ctx.authorizeExternalAction,
+              authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
             }),
           hooks: {
+            signal: ctx.signal,
             authorizeExternalAction: exact
               ? async () => (await observeGate(ctx.authorizeExternalAction)) ?? true
               : ctx.authorizeExternalAction,
@@ -722,7 +723,7 @@ export function createCrawl4aiFetchTool(
           undefined,
           undefined,
           undefined,
-          ctx.workspaceId,
+          ctx.workspaceId, undefined, ctx.signal,
         );
       let r: Awaited<ReturnType<typeof invokeRender>>;
       try {
@@ -735,7 +736,7 @@ export function createCrawl4aiFetchTool(
         if (!/\b429\b|too many requests/i.test(String((error as Error)?.message ?? error))) {
           throw error;
         }
-        await sleep(render429RetryDelayMs());
+        await delay(render429RetryDelayMs(), undefined, { signal: ctx.signal });
         try {
           r = await invokeRender();
         } catch (retryError) {

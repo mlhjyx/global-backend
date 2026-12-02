@@ -10,7 +10,9 @@ export const STREAMING_TOP_K_CAP_DEFAULT = 20;
 export const STREAMING_QUERY_BATCH_SIZE_DEFAULT = 2;
 export const STREAMING_L2_CONCURRENCY_DEFAULT = 2;
 export const STREAMING_L2_PARALLEL_PATCH_ID = 'streaming-l2-parallel-and-watch-v1';
-export const STREAMING_L2_PARALLEL_CONCURRENCY = 4;
+export const STREAMING_L2_PARALLEL_CONCURRENCY = 4; // frozen for v1 histories
+export const STREAMING_L2_PRIORITY_PATCH = 'streaming-l2-priority-pool-v2';
+export const STREAMING_L2_PRIORITY_CONCURRENCY = 6;
 export const STREAMING_L1_MICRO_BATCH_SIZE_DEFAULT = 10;
 export const STREAMING_L1_MICRO_BATCH_CONCURRENCY_DEFAULT = 4;
 
@@ -21,14 +23,14 @@ export const STREAMING_L1_MICRO_BATCH_CONCURRENCY_DEFAULT = 4;
 export const STREAMING_RELAY_KNOB_DEFAULTS = Object.freeze({
   streamingL1Concurrency: 8,
   streamingTopKCap: 50,
-  streamingL2Concurrency: 4,
+  streamingL2Concurrency: STREAMING_L2_PRIORITY_CONCURRENCY,
 });
 
 /** Relay 注入时的合法区间，与 resolveStreamingWorkflowKnobs 的录制上界一致。 */
 export const STREAMING_RELAY_KNOB_BOUNDS = Object.freeze({
   streamingL1Concurrency: Object.freeze({ min: 1, max: 8 }),
   streamingTopKCap: Object.freeze({ min: 1, max: 50 }),
-  streamingL2Concurrency: Object.freeze({ min: 1, max: 4 }),
+  streamingL2Concurrency: Object.freeze({ min: 1, max: STREAMING_L2_PRIORITY_CONCURRENCY }),
 });
 
 /** Relay 注入用的 env 名（部署侧调参入口）。 */

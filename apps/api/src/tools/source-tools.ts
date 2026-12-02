@@ -202,8 +202,8 @@ export const crawl4aiRenderTool: Tool<Crawl4aiRenderInput, CrawlHtmlResult & { r
     const hasRenderOpts = input.spaMode !== undefined || input.waitUntil !== undefined || input.removeOverlayElements !== undefined || input.removeConsentPopups !== undefined || input.delayBeforeReturnHtmlSeconds !== undefined;
     try {
       r = hasRenderOpts
-        ? await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId, undefined, { spaMode: input.spaMode, waitUntil: input.waitUntil, removeOverlayElements: input.removeOverlayElements, removeConsentPopups: input.removeConsentPopups, delayBeforeReturnHtmlSeconds: input.delayBeforeReturnHtmlSeconds })
-        : await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId);
+        ? await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId, undefined, { spaMode: input.spaMode, waitUntil: input.waitUntil, removeOverlayElements: input.removeOverlayElements, removeConsentPopups: input.removeConsentPopups, delayBeforeReturnHtmlSeconds: input.delayBeforeReturnHtmlSeconds }, ctx.signal)
+        : await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId, undefined, undefined, ctx.signal);
     } catch (error) {
       ctx.signal?.throwIfAborted();
       if (isWorkspaceRenderTimeout(error, ctx)) return { data: { url: input.url, html: CRAWL4AI_RENDER_EMPTY_HTML, headers: {} }, costCents: 0, degraded: true };
@@ -721,7 +721,7 @@ export const companiesHouseSearchTool: Tool<
       return {
         data: {
           companies: await searchCompanies(input.query, input.limit, {
-            beforeRequest,
+            beforeRequest, signal: ctx.signal,
           }),
         },
         costCents: 0,
@@ -730,7 +730,7 @@ export const companiesHouseSearchTool: Tool<
     return {
       data: {
         officers: await listOfficers(input.companyNumber, input.limit, {
-          beforeRequest,
+          beforeRequest, signal: ctx.signal,
         }),
       },
       costCents: 0,
@@ -776,6 +776,7 @@ export const inpiRneSearchTool: Tool<InpiRneInput, InpiRneOutput> = {
   execute: async (input, ctx) => ({
     data: {
       companies: await searchCompaniesWithDirigeants(input.query, input.limit, {
+        signal: ctx.signal,
         beforeRequest: beforeExternalRequest(ctx),
       }),
     },

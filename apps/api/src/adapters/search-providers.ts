@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 /**
  * 实时付费搜索与地点适配器：Serper (Google SERP) / Exa (神经语义 & Lookalike) / Google Places (New API)。
  *
@@ -28,6 +29,7 @@ const GOOGLE_PLACES_FIELD_MASK =
   'places.id,places.displayName,places.websiteUri,places.addressComponents';
 
 export interface SearchProviderDeps {
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   apiKey?: string;
   beforeRequest?: () => Promise<void>;
@@ -135,14 +137,17 @@ async function postJson(args: {
     }
     return readFetchResponseBodyBounded(response, MAX_SEARCH_RESPONSE_BYTES, `${args.prefix}_RESPONSE_TOO_LARGE`);
   }
-  const sleep = args.deps.sleep ?? sleepDefault;
+  const sleep = args.deps.sleep ?? (args.deps.signal
+    ? (ms: number) => delay(ms, undefined, { signal: args.deps.signal }) : sleepDefault);
   let lastError: unknown;
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
     await args.deps.beforeRequest?.();
     let response: Response;
     try {
-      response = await request(AbortSignal.timeout(REQUEST_TIMEOUT_MS));
+      const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+      response = await request(args.deps.signal ? AbortSignal.any([timeout, args.deps.signal]) : timeout);
     } catch (error) {
+      args.deps.signal?.throwIfAborted();
       lastError = error;
       if (attempt === MAX_RETRIES) {
         throw new Error(`${args.prefix}_NETWORK_ERROR`, { cause: error });

@@ -307,6 +307,7 @@ export class ToolBroker implements ExecutionBroker {
     input: I,
     ctx: ToolContext,
   ): Promise<ToolResult<O>> {
+    ctx.signal?.throwIfAborted();
     assertNoCallerDiscoveryV3WireFence(toolId, ctx);
     assertPlatformEgressPaidContext(ctx);
     assertPlatformEgressFenceAvailable(ctx);
@@ -483,7 +484,7 @@ export class ToolBroker implements ExecutionBroker {
         await this.limiter.respectDomainDelay(
           domain,
           tool.rateLimit.perDomainCrawlDelayMs,
-          now(),
+          now(), ctx.signal,
         );
       } catch (error) {
         if (reservation) await this.budget.release(reservation);
@@ -492,7 +493,7 @@ export class ToolBroker implements ExecutionBroker {
     }
     let release: (() => void | Promise<void>) | undefined;
     try {
-      release = await this.limiter.acquire(toolId, now(), ctx.workspaceId);
+      release = await this.limiter.acquire(toolId, now(), ctx.workspaceId, ctx.signal);
     } catch (error) {
       if (reservation) await this.budget.release(reservation);
       throw error;
@@ -520,6 +521,7 @@ export class ToolBroker implements ExecutionBroker {
           if (reservation) {
             await this.budget.release(reservation);
           }
+          ctx.signal?.throwIfAborted();
           this.trace(
             ctx,
             tool,

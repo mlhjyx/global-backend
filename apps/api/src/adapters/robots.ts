@@ -44,6 +44,7 @@ function writeRobotsCache(origin: string, rule: RobotsRule): void {
 }
 
 export interface RobotsDependencies {
+  signal?: AbortSignal;
   request?: typeof requestPublicHttp;
   resolve?: PublicUrlResolver;
   authorizeExternalAction?: () => Promise<boolean>;
@@ -147,12 +148,13 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
     : undefined;
   const request = (raw: string, options: Parameters<typeof requestPublicHttp>[1]) =>
     (dependencies.request ?? requestPublicHttp)(raw, options, {
+      signal: dependencies.signal,
       authorizeExternalAction: dependencies.authorizeExternalAction,
       beforePhysicalWire: dependencies.beforePhysicalWire,
       dispatchPhysicalWire,
       ...(dependencies.resolve ? { resolver: dependencies.resolve } : {}),
     });
-  const rule = await loadRobots(u.origin, request, () => physicalWireFailed);
+  const rule = await loadRobots(u.origin, request, () => physicalWireFailed || dependencies.signal?.aborted === true);
   const path = u.pathname || '/';
   if (rule.homepageOnly && path !== '/') return false;
   // 任一 Disallow 前缀命中路径 → 禁止。Disallow: / 表示全站禁抓。
