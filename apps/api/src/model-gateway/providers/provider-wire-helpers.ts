@@ -14,6 +14,10 @@ const DEFAULT_429_MAX_DELAY_MS = 10_000;
 const TEMPERATURE_DEPRECATED_MODEL_RE =
   /^claude-(?:haiku-5-5|sonnet-5-5|fable-5-\d+)(?:$|[-@:])/iu;
 
+// Sonnet 5.5 and Fable 5.1/5.2 reject forced tool choice on the Messages API.
+const FORCED_TOOL_CHOICE_UNSUPPORTED_MODEL_RE =
+  /^claude-(?:sonnet-5-5|fable-5-[12])(?:$|[-@:])/iu;
+
 export function modelDeprecatesTemperature(model: string): boolean {
   return TEMPERATURE_DEPRECATED_MODEL_RE.test(model.trim());
 }
@@ -32,10 +36,12 @@ export function buildAnthropicMessagesControlFields(opts: {
   temperature?: number;
   reasoningEffort?: 'low' | 'medium' | 'high';
   outputSchema?: Record<string, unknown>;
-}): Record<string, unknown> {
+}) {
   // Anthropic forbids non-default temperature when thinking is enabled or on 5.5/fable models.
   const enableThinking = Boolean(opts.reasoningEffort);
   const omitTemp = enableThinking || modelDeprecatesTemperature(opts.model);
+  const useAutoToolChoice =
+    enableThinking || FORCED_TOOL_CHOICE_UNSUPPORTED_MODEL_RE.test(opts.model.trim());
   return {
     ...(omitTemp ? {} : { temperature: opts.temperature ?? 0.2 }),
     ...(enableThinking
@@ -53,7 +59,9 @@ export function buildAnthropicMessagesControlFields(opts: {
               input_schema: opts.outputSchema,
             },
           ],
-          tool_choice: { type: 'any', disable_parallel_tool_use: true },
+          tool_choice: useAutoToolChoice
+            ? { type: 'auto' as const }
+            : { type: 'any' as const, disable_parallel_tool_use: true },
         }
       : {}),
   };
