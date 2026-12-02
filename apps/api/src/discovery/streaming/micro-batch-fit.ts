@@ -68,7 +68,7 @@ export interface MicroBatchFitCandidate {
   readonly hotHomepage?: readonly WebsiteSalesEvidence[];
   readonly currentEvidence?: readonly WebsiteSalesEvidence[];
   readonly historicalEvidence?: readonly WebsiteSalesEvidence[];
-  readonly searchSales?: () => Promise<SalesSearchOutcome>;
+  readonly searchSales?: (usedUrls: readonly string[]) => Promise<SalesSearchOutcome>;
   readonly confirmSalesPage?: (proof: WebsiteSalesEvidence) => Promise<boolean>;
   readonly identityConflict?: boolean;
   readonly evidenceLimit?: EvidenceLimit;
@@ -191,7 +191,7 @@ function fitCacheFactHash(candidate: MicroBatchFitCandidate): string {
   // Exclude collection time and generated run/company IDs, which do not affect the verdict.
   const raw = candidate.rawEvidence;
   return createHash('sha256').update(JSON.stringify(canonicalizeForHash({
-    version: 'fit-evidence-v2', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
+    version: 'fit-evidence-v3', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
     fast: buildMicroBatchFitUserPrompt([{ ...candidate, currentEvidence: [], historicalEvidence: [] }]),
     strong: raw && { ...raw, id: undefined, overviewPage: raw.overviewPage && {
       url: raw.overviewPage.url, text: raw.overviewPage.text,
@@ -559,7 +559,11 @@ export async function runMicroBatchStreamingFit(
         const citations = citationsFor(entry.candidate);
         let search: SalesSearchOutcome | undefined;
         if (needsEscalation && unclear && !entry.candidate.identityConflict && entry.candidate.searchSales) {
-          search = await entry.candidate.searchSales();
+          const usedUrls = citations.map(c => c.url);
+          if (entry.candidate.page) usedUrls.push(entry.candidate.page.url);
+          if (p.homepageUrl) usedUrls.push(p.homepageUrl);
+          if (entry.candidate.rawEvidence?.overviewPage) usedUrls.push(entry.candidate.rawEvidence.overviewPage.url);
+          search = await entry.candidate.searchSales(usedUrls);
           citations.push(...search.evidence.map(e => ({ ...e, source: 'targeted_search' as const, tenantOnly: true as const })));
         }
         if (needsEscalation) {
@@ -600,9 +604,8 @@ export async function runMicroBatchStreamingFit(
 
         const unresolvedGate = [finalResult.fitReasons.role, finalResult.fitReasons.business_model]
           .some(gate => /^(?:unclear|unknown|不清楚|不明确)/iu.test(gate.trim()));
-        const searched = search?.status === 'verified' || search?.status === 'no_evidence';
-        if (finalResult.verdict === 'match' && (unresolvedGate || (unclear && searched && !relevantSalesEvidence(citations, terms).length))) {
-          const reason = unresolvedGate ? '规则降为弱匹配：买方角色或商业模式仍不明确。' : '规则降为弱匹配：补搜后仍缺与目标产品相关的可核实引文。';
+        if (finalResult.verdict === 'match' && unresolvedGate) {
+          const reason = '规则降为弱匹配：买方角色或商业模式仍不明确。';
           finalResult = { ...finalResult, verdict: 'weak', score: Math.min(74, finalResult.score),
             fitReasons: { ...finalResult.fitReasons, reasons: [reason, ...finalResult.fitReasons.reasons] } };
         }

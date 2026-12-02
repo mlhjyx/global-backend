@@ -619,7 +619,7 @@ export async function processStreamingL1MicroBatchHelper(
       const mayMatchUrl = (url: string) => deps.prisma.withWorkspace(args.workspaceId, tx => companyWebsiteMatchAllowed(tx, url));
       const reserve = () => deps.prisma.withWorkspace(args.workspaceId,
         tx => reserveSalesSearch(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain));
-      return { ...candidate, searchSales: () => searchSalesEvidence(scope, candidate.profile, icp, reserve, mayMatchUrl),
+      return { ...candidate, searchSales: usedUrls => searchSalesEvidence(scope, candidate.profile, icp, reserve, mayMatchUrl, usedUrls),
         confirmSalesPage: async proof => {
           const releaseFetch = await fetchGate.acquire();
           try { return await confirmSalesPage(scope, proof, mayMatchUrl); } finally { releaseFetch(); }

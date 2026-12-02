@@ -84,8 +84,15 @@ export async function confirmSalesPage(input: ExtractCompanyWebsiteStreamingInpu
   }
 }
 
+/** Compare same-site page paths across www aliases and customary trailing slashes. */
+function salesHitPath(url: string, domain: string): string | null {
+  if (!companyWebsiteSource(url, domain)) return null;
+  return decodeURIComponent(new URL(url).pathname).replace(/\/+$/u, '');
+}
+
 export async function searchSalesEvidence(input: ExtractCompanyWebsiteStreamingInput, p: ObjectiveCompanyProfile,
-  icp: FitV3IcpContext, reserve: () => Promise<boolean>, mayMatchUrl: (url: string) => Promise<boolean>): Promise<SalesSearchOutcome> {
+  icp: FitV3IcpContext, reserve: () => Promise<boolean>, mayMatchUrl: (url: string) => Promise<boolean>,
+  usedUrls: readonly string[] = []): Promise<SalesSearchOutcome> {
   const terms = fitProductTerms(icp);
   const eligible = terms.filter(term => term.trim() && term.length <= 80 && isContactFreeText(term));
   const localized = eligible.filter(term => /^[a-z0-9][a-z0-9 -]+$/iu.test(term));
@@ -102,12 +109,18 @@ export async function searchSalesEvidence(input: ExtractCompanyWebsiteStreamingI
           taskContractId: 'discovery.extract_company', purpose: 'discovery', signal,
           artifactSubject: { subjectType: 'company', subjectId: input.companyId }, authorizeExternalAction: input.authorizeExternalAction,
         });
-      const hit = response.data.results.find(r => companyWebsiteSource(r.url, p.domain) &&
-        !/\b(?:people|staff|team|author|profile|contact)\b/iu.test(new URL(r.url).pathname));
+      const used = new Set(usedUrls.map(url => salesHitPath(url, p.domain)));
+      const newSalesPage = (url: string) => {
+        const path = salesHitPath(url, p.domain);
+        return Boolean(path && !used.has(path) && !/(?:^|\/)index(?:\.[^/]*)?$/iu.test(path) &&
+          !/\b(?:people|staff|team|authors?|profiles?|contacts?|contactus)\b/iu.test(path.replace(/_/gu, '-')));
+      };
+      const hit = response.data.results.find(result => newSalesPage(result.url));
       if (!hit) return { status: 'no_evidence', query, evidence: [] };
       hitUrl = hit.url;
-      if (!await mayMatchUrl(hit.url)) return { status: 'unavailable', query, evidence: [] };
-      const page = await fetchSalesEvidencePage({ ...input, signal }, hit.url, mayMatchUrl);
+      const allowed = async (url: string) => newSalesPage(url) && await mayMatchUrl(url);
+      if (!await allowed(hit.url)) return { status: 'unavailable', query, evidence: [] };
+      const page = await fetchSalesEvidencePage({ ...input, signal }, hit.url, allowed);
       if (!page) return { status: 'unavailable', query, hitUrl, evidence: [] };
       const evidence = relevantSalesEvidence(captureSalesEvidence(page, p.domain, salesVocabulary(p), p.productTags), terms);
       const tenantEvidence = tenantSalesStatements(page, p.domain, terms)
