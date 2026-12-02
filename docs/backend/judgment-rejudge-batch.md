@@ -29,9 +29,9 @@ pnpm --filter @global/api exec tsx scripts/judgment/rejudge-batch.mts --workspac
 ## 3. 发车后的线上灰度与全量步骤
 
 1. 确认部署迁移（`20261126120000_icp_rejudge_purpose_enum` + `20261126120100_icp_rejudge_purpose_use`）已生效、`/health/ready` 与 Worker 就绪门通过，且 `JUDGE_CONTRACT_MODE=enforce`。
-2. 先对 5 家定向公司做小批灰度：调用 `POST /api/v1/icps/:icpId/rejudge`，传入 `companyIds`，开启 `refreshWebsiteProfile: true` 与 `refreshCorroboration: true`。
+2. 先对 5 家定向公司做小批灰度：调用 `POST /api/v1/icps/:icpId/rejudge`，传入必填的 `attemptId` 与 `companyIds`，开启 `refreshWebsiteProfile: true` 与 `refreshCorroboration: true`。
 3. 核查结果：确认 `judgment_record.run_id IS NULL`、VIES T1 证据无街道地址泄露、既有人工 `QUALIFIED` / `CONTACTED` 线索状态零误改。
-4. 扩展至 `maxCompanies: 100`（每批 `batchSize: 25`）推进存量重判，对已收敛的批次用相同条件复调，核对返回 `409 NO_REJUDGE_CANDIDATES`。
+4. 扩展至 `maxCompanies: 100`（每批 `batchSize: 25`）推进存量重判，对已收敛的批次用新 `attemptId`、相同条件复调，核对返回 `409 NO_REJUDGE_CANDIDATES`。
 
 ## 4. 回滚
 
