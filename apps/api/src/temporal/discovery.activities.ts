@@ -5,6 +5,7 @@ import { encodeDiscoveryStageStop, encodeDiscoveryFitLimit, type DiscoveryStageS
 import { TechnicalTaskLimitExceededError } from '../execution-limits/task-limits';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import { withActivityHeartbeat } from './activity-heartbeat';
+import { resolveDiscoveryCrawlProfile } from '../discovery/discovery-crawl-subject';
 import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import { CUSTOMER_COMMAND_VERSION, type CustomerCommand } from './customer-command';
 import type { ManufacturerNetworkExecutionSnapshot } from '../discovery/manufacturer-network-execution';
@@ -848,7 +849,8 @@ export function createDiscoveryActivities(deps: {
       query: PlanQuery;
       /** The query before this one lost a provider to an unreplayable operation (workflow hand-off). */
       previousQueryUnreplayable?: boolean;
-    }): Promise<DiscoveryQueryExecutionResult> {
+    }, activity: Context | null): Promise<DiscoveryQueryExecutionResult> {
+      const queryDeadlineMs = clock() + (activity?.info.startToCloseTimeoutMs ?? DISCOVERY_LEASE_UNIT_MS.query);
       if (
         args.previousQueryUnreplayable !== undefined &&
         typeof args.previousQueryUnreplayable !== 'boolean'
@@ -859,7 +861,7 @@ export function createDiscoveryActivities(deps: {
       if (deps.agentRuntime) {
         await resolveAgentRound(deps.agentRuntime.agents, AGENT_KEYS.sourceScout, args.workspaceId);
       }
-      const { context, queries } = await loadDiscoveryOperationContext(deps.prisma, args);
+      const { context, queries, icpId, crawlCompanyProfileId } = await loadDiscoveryOperationContext(deps.prisma, args);
       const receiptIdentity = parseDiscoveryQueryReceiptIdentity(args);
       if (!receiptIdentity) invalidDiscoveryQueryReceiptIdentity();
       const frozen = (queries as unknown as PlanQuery[]).sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99));
@@ -1067,32 +1069,24 @@ export function createDiscoveryActivities(deps: {
       });
       // ── 事务外：各源真实发现（可能耗时数十秒），单源失败不影响其余 ──
       // 收口②：ExecutionContext 贯穿到 provider——LLM/工具出网按真租户/run 归属（灭伪 workspace）。
-      // G3 5.5：发现阶段的页面抓取发生在找到任何公司之前，没有 company 主体可挂——
-      // ArtifactSubjectRef 明确允许把产物挂在卖家的 company_profile 名下（富集阶段绑 company）。
-      // 不挂主体时 crawl4ai-fetch/render 的每次抓取都会被主体绑定闸门拒绝（2026-11-06 真实
-      // ICP run：directory 的 10 条查询因抓取全被拒而零产出）。
-      const runIcp = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-        const run = await tx.discoveryRun.findUnique({
-          where: { id: args.runId },
-          select: { icpId: true },
+      // 新 run 使用受理时选定的主体。旧命令无该字段时按同一规则回读。
+      const subjectId = crawlCompanyProfileId ?? await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+        const icp = await tx.icpDefinition.findUnique({
+          where: { id: icpId, workspaceId: args.workspaceId },
+          select: { companyId: true },
         });
-        return run?.icpId
-          ? tx.icpDefinition.findUnique({
-              where: { id: run.icpId },
-              select: { companyId: true },
-            })
-          : null;
+        return resolveDiscoveryCrawlProfile(tx, args.workspaceId, icp?.companyId);
       });
       const ctx: ExecutionContext = {
         workspaceId: args.workspaceId,
         runId: context.runId,
         correlationId: context.runId,
         discoveryExecutionVersion: CUSTOMER_COMMAND_VERSION,
-        ...(runIcp?.companyId
+        ...(subjectId
           ? {
               artifactSubject: {
                 subjectType: 'company_profile' as const,
-                subjectId: runIcp.companyId,
+                subjectId,
               },
             }
           : {}),
@@ -1139,6 +1133,9 @@ export function createDiscoveryActivities(deps: {
             blockedDomains,
             knownExternalIds,
             sourcePolicyCheck: directorySourcePolicyCheck(sourcePolicies),
+            remainingQueryMs: () => activity?.cancellationSignal.aborted
+              ? 0
+              : Math.min(queryDeadlineMs - clock(), lease.slackMs()),
           });
           return { key: a.key, r, durableReceipts };
         }),
@@ -3156,7 +3153,7 @@ export function createDiscoveryActivities(deps: {
     executeQuery: (args: Parameters<typeof executeQuery>[0]) =>
       withActivityHeartbeat(
         { stage: 'discovery.executeQuery', queryOrdinal: args.queryOrdinal },
-        () => executeQuery(args),
+        (activity) => executeQuery(args, activity),
       ),
     async canonicalizeRun(args: DiscoveryActivityInput & {
       workspaceId: string;

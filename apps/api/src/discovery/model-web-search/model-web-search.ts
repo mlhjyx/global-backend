@@ -177,7 +177,7 @@ export function buildModelWebSearchMessages(
         '只允许报告搜索结果中出现过的公司；每家公司必须给出至少 1 个来自搜索结果的证据 URL。',
         '不要臆造域名；无法从结果确认的公司直接略过。',
         `最多输出 ${maxCandidates} 家公司。`,
-        '检索 2–3 轮、证据足够时就立即给出最终 JSON；不要为追求完美无限检索（工具环有硬上限，超限整次检索作废）。',
+        '检索 2–3 轮、证据足够时就立即给出最终 JSON；工具用尽时用已有证据作答。',
         '最终答案只输出 JSON：{"candidates":[{"companyName":"","domain":"","countryCode":"DE"|null,"evidenceUrls":["https://…"],"query":"使用的检索词"}]}',
       ].join('\n'),
     },
@@ -289,7 +289,7 @@ export function parseModelWebSearchAnswer(text: string): ModelWebSearchCandidate
 
 /**
  * 超出搜索预算的调用：不执行搜索，回填一条明确的结算消息（含错误码），
- * 让模型立即用已有结果作答；轮数上限保持不变。
+ * 说明该次请求没有新结果，供最后的作答轮次读取。
  */
 function budgetExhaustedToolResultMessage(
   use: ModelWebSearchToolUse,
@@ -333,11 +333,19 @@ export async function runModelWebSearch(
   const messages: ChatMessage[] = buildModelWebSearchMessages(input);
   let toolCalls = 0;
   for (let round = 1; round <= maxRounds; round += 1) {
+    const answerOnly = round === maxRounds || toolCalls >= maxToolCalls;
+    if (answerOnly) {
+      messages.push({
+        role: 'user',
+        content: '搜索已结束。请仅根据已有搜索结果立即输出最终 JSON。没有可核实证据的候选请略过。',
+      });
+    }
     const turn = await deps.generateChat({
       task: task.id,
       messages: [...messages],
-      tools: MODEL_WEB_SEARCH_TOOLS,
+      tools: answerOnly ? [] : MODEL_WEB_SEARCH_TOOLS,
     });
+    if (answerOnly && (turn.stopReason === 'tool_use' || turn.toolUses.length > 0)) return null;
     if (turn.stopReason === 'tool_use') {
       if (turn.toolUses.length === 0) {
         throw new ModelWebSearchError(
@@ -347,7 +355,6 @@ export async function runModelWebSearch(
       }
       messages.push({ role: 'assistant', content: turn.text, toolUses: turn.toolUses });
       for (const use of turn.toolUses) {
-        toolCalls += 1;
         if (use.name !== 'web_search') {
           throw new ModelWebSearchError(
             'MODEL_WEB_SEARCH_UNKNOWN_TOOL',
@@ -356,11 +363,12 @@ export async function runModelWebSearch(
         }
         // 超预算的调用不再执行，回填一条结算消息让模型立即基于已有结果作答——
         // 硬上限不变（成本与搜索次数仍被钳制），但一次越限不再让整次检索作废。
-        if (toolCalls > maxToolCalls) {
+        if (toolCalls >= maxToolCalls) {
           messages.push(budgetExhaustedToolResultMessage(use, maxToolCalls));
           continue;
         }
         const query = parseToolQuery(use.input);
+        toolCalls += 1;
         const hits = await deps.search(query);
         messages.push(toolResultMessage(use, hits));
       }

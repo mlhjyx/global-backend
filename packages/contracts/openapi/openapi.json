@@ -8984,6 +8984,9 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "当前计划或寻源状态不允许受理。画像和当前工作空间均无可用卖方企业档案时返回 DISCOVERY_CRAWL_SUBJECT_MISSING。"
           }
         },
         "security": [

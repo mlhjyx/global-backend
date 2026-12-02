@@ -312,7 +312,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
         },
       );
       if (loop === null) {
-        console.warn('[model_web_search] explore ended: MODEL_WEB_SEARCH_ROUND_BUDGET_EXCEEDED');
+        console.warn('[model_web_search] explore ended: MODEL_WEB_SEARCH_FINAL_ANSWER_MISSING');
         return this.emptyLineage();
       }
       explored = loop.candidates;

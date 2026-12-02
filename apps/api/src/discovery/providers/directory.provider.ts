@@ -9,6 +9,7 @@ import {
 } from '../directory-record-cleaner';
 import { isStableSafeHttpsUrl } from '../raw-source-provider-normalizer';
 import { createHash } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import {
   CompanyDiscoveryAdapter,
   CompanyDiscoveryQuery,
@@ -16,6 +17,8 @@ import {
   DiscoveryResult,
   ExecutionContext,
   ProviderCompanyRecord,
+  type RateLimitDeferrals,
+  type RateLimitDeferralScope,
   SourceClass,
 } from '../provider-contract';
 import { ModelGateway } from '../../model-gateway/model-gateway';
@@ -34,7 +37,7 @@ import {
   isTradeFairDirectlyCrawlable,
   selectCatalogFairs,
 } from '../trade-fair-catalog';
-import type { CrawlResult } from '../../adapters/web-crawler';
+import { CRAWL4AI_REQUEST_TIMEOUT_MS, type CrawlResult } from '../../adapters/web-crawler';
 import { isAllowedByRobots } from '../../adapters/robots';
 import { normalizeDomain } from '../identity';
 import {
@@ -44,6 +47,11 @@ import {
 import type { RuntimeTelemetry } from '../../model-runtime/types';
 import { artifactSubjectSkipReason } from '../../tools/artifact-subject-denial';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import {
+  DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS,
+  DEFAULT_RATE_LIMIT_ACQUIRE_TIMEOUT_MS,
+  RateLimitAcquireTimeoutError,
+} from '../../execution-limits/redis-rate-limit-store';
 import { ProviderOutputUnresolvedError } from '../../model-gateway/providers/provider-output-error';
 import { MODEL_CALL_FAILED, tallyModelExtractions } from '../discovery-model-extractions';
 import { settledModelFailureReason } from '../settled-model-failure';
@@ -123,6 +131,8 @@ export function isDirectoryListingShaped(url: string, title: string): boolean {
 }
 
 const CRAWL_CONCURRENCY = 4;
+const RATE_LIMIT_REQUEUE_DELAY_MS = 1_000;
+const QUERY_RECEIPT_RESERVE_MS = 15_000;
 type PolicyCheck = NonNullable<DiscoveryOptions['sourcePolicyCheck']>;
 const POLICY_REASONS = new Set([
   'SOURCE_POLICY_MISSING', 'SOURCE_POLICY_SUSPENDED', 'SOURCE_POLICY_PURPOSE_NOT_ALLOWED',
@@ -226,22 +236,35 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const minedItems: MinedDirectoryRecord[] = [];
     const collectors: DiscoveryCompanyReceiptCollector[] = [];
     const extractionCalls: Array<Readonly<{ failureReason?: string }>> = [];
-    let allListingsPolicyBlocked = true;
-    for (let i = 0; i < urls.length; i += CRAWL_CONCURRENCY) {
-      const batch = urls.slice(i, i + CRAWL_CONCURRENCY);
-      const settled = await Promise.allSettled(batch.map((u) => this.mineListing(u, query, ctx, policyCheck, denied)));
-      for (const s of settled) {
+    const deferrals: RateLimitDeferrals = { requeued: {}, recovered: 0, dropped: 0 };
+    const jobs = urls.map((url) => ({
+      pages: this.mineListing(url, query, ctx, policyCheck, denied, deferrals, opts?.remainingQueryMs),
+      result: undefined as MinedDirectoryListing | undefined,
+    }));
+    const pending = [...jobs];
+    while (pending.length > 0) {
+      const batch = pending.splice(0, CRAWL_CONCURRENCY);
+      const settled = await Promise.allSettled(batch.map(({ pages }) => pages.next()));
+      for (const [index, s] of settled.entries()) {
         if (s.status === 'rejected' && isExecutionControlError(s.reason)) throw s.reason;
         if (s.status === 'rejected' && isDiscoveryCompanyReceiptForwardingFailure(s.reason)) throw s.reason;
         if (s.status === 'rejected' && isDiscoveryCompanyLineageInvalid(s.reason)) throw s.reason;
-        if (s.status !== 'fulfilled') {
-          allListingsPolicyBlocked = false;
-          continue;
+        if (s.status !== 'fulfilled') continue;
+        const job = batch[index]!;
+        if (s.value.done) {
+          job.result = s.value.value;
+        } else {
+          const scope = s.value.value;
+          deferrals.requeued[scope] = (deferrals.requeued[scope] ?? 0) + 1;
+          pending.push(job);
         }
-        if (!s.value.policyBlocked) allListingsPolicyBlocked = false;
-        collectors.push(...s.value.collectors);
-        extractionCalls.push(...s.value.extractionCalls);
-        minedItems.push(...s.value.records);
+      }
+    }
+    for (const { result } of jobs) {
+      if (result) {
+        collectors.push(...result.collectors);
+        extractionCalls.push(...result.extractionCalls);
+        minedItems.push(...result.records);
       }
     }
     const deduped = dedupeDirectoryRecords(minedItems);
@@ -262,9 +285,10 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     return {
       records,
       costCents: 0,
+      ...(Object.keys(deferrals.requeued).length > 0 ? { rateLimitDeferrals: deferrals } : {}),
       ...(lineage ? { lineage } : {}),
       modelExtractions: tallyModelExtractions(extractionCalls),
-      ...(!records.length && allListingsPolicyBlocked && !extractionCalls.length
+      ...(!records.length && jobs.every(({ result }) => result?.policyBlocked) && !extractionCalls.length
         ? { outcome: policyOutcome(denied) } : {}),
     };
   }
@@ -363,30 +387,40 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
   }
 
   /** 抓一个名录页（含有限翻页）→ 列表抽取 → 该页所有公司记录。 */
-  private async mineListing(
+  private async *mineListing(
     listUrl: string,
     query: CompanyDiscoveryQuery,
     ctx: ExecutionContext,
     policyCheck: PolicyCheck,
     denied: string[],
-  ): Promise<MinedDirectoryListing> {
+    deferrals: RateLimitDeferrals,
+    remainingQueryMs?: () => number,
+  ): AsyncGenerator<RateLimitDeferralScope, MinedDirectoryListing> {
     const out: MinedDirectoryRecord[] = [];
     const collectors: DiscoveryCompanyReceiptCollector[] = [];
     const extractionCalls: Array<Readonly<{ failureReason?: string }>> = [];
     let policyBlocked = false;
     let pageUrl: string | null = listUrl;
     const visited = new Set<string>();
+    const extractionBudgetMs = (getTask('discovery.extract_list')?.timeoutMs ?? 0) + QUERY_RECEIPT_RESERVE_MS;
+    const retryBudgetMs = DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS + DEFAULT_RATE_LIMIT_ACQUIRE_TIMEOUT_MS
+      + CRAWL4AI_REQUEST_TIMEOUT_MS + extractionBudgetMs + RATE_LIMIT_REQUEUE_DELAY_MS;
+    const authorizeExternalAction = remainingQueryMs
+      ? async () => remainingQueryMs() > QUERY_RECEIPT_RESERVE_MS &&
+        (!ctx.authorizeExternalAction || (await ctx.authorizeExternalAction()) === true)
+      : ctx.authorizeExternalAction;
+    let retrying = false;
 
-    for (let page = 0; page < MAX_DIRECTORY_PAGINATION && pageUrl && !visited.has(pageUrl); page++) {
+    for (let page = 0; page < MAX_DIRECTORY_PAGINATION && pageUrl && !visited.has(pageUrl);) {
+      if (remainingQueryMs && remainingQueryMs() <= QUERY_RECEIPT_RESERVE_MS) break;
       if (!admitsSource(pageUrl, policyCheck, denied)) {
         policyBlocked = true;
         break;
       }
       const sourceUrl: string = pageUrl;
-      visited.add(pageUrl);
       if (
         !(await isAllowedByRobots(pageUrl, {
-          authorizeExternalAction: ctx.authorizeExternalAction,
+          authorizeExternalAction,
         }))
       ) {
         this.log(`skip ${pageUrl}: robots disallow`);
@@ -401,6 +435,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           // 显式限定为获客用途，供来源策略核对。
           {
             ...this.toolCtx(ctx, 'discovery.extract_list'),
+            authorizeExternalAction,
             purpose: ['discovery', 'enrichment'],
           },
         );
@@ -418,7 +453,21 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         }
         text = crawled.data.text.slice(0, 60_000);
       } catch (err) {
-        // G3（2026-09-24）：名录页在建档前没有真实主体，抓取被主体绑定禁令拒绝时
+        if (err instanceof RateLimitAcquireTimeoutError) {
+          if (remainingQueryMs && remainingQueryMs() > retryBudgetMs) {
+            const retryAfter = Date.now() + RATE_LIMIT_REQUEUE_DELAY_MS;
+            retrying = true;
+            yield err.scope; // Keep pagination state while other listings go first.
+            if (remainingQueryMs() <= retryBudgetMs) break;
+            const delay = retryAfter - Date.now();
+            if (delay > 0) await sleep(delay);
+            if (remainingQueryMs() <= retryBudgetMs) break;
+            continue;
+          }
+          this.log('skip: crawl rate-limit acquisition timed out');
+          break;
+        }
+        // 名录页抓取被主体绑定禁令拒绝时
         // 只跳过这一页（请求未发出、预算已释放），不让整个发现 run 失败。
         if (artifactSubjectSkipReason(err)) {
           this.log(`skip ${pageUrl}: artifact subject binding held`);
@@ -428,7 +477,15 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         this.log(`skip ${pageUrl}: crawl failed (${String(err).slice(0, 80)})`);
         break;
       }
-      if (text.trim().length < 200) break;
+      const textLength = text.trim().length;
+      const wasDeferred = retrying;
+      if (retrying && textLength > 0) {
+        deferrals.recovered += 1;
+        retrying = false;
+      }
+      if (textLength < 200) break;
+      if (remainingQueryMs && remainingQueryMs() <= (wasDeferred ? extractionBudgetMs : QUERY_RECEIPT_RESERVE_MS)) break;
+      visited.add(sourceUrl);
 
       const extraction = await this.extractList(sourceUrl, text, query, ctx);
       collectors.push(extraction.collector);
@@ -468,7 +525,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       }
       this.log(`✓ ${pageUrl}: +${out.length} cleaned companies (raw ${extracted.companies.length}, page ${page + 1})`);
       pageUrl = extracted.has_next_page ? nextPageLink(text, sourceUrl, visited) : null;
+      page += 1;
     }
+    if (retrying) deferrals.dropped += 1;
     return Object.freeze({
       records: Object.freeze(out),
       collectors: Object.freeze(collectors),
