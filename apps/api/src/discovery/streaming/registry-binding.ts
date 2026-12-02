@@ -77,7 +77,8 @@ export async function reconcileWebsiteRegistry(input: {
   return input.prisma.withWorkspace(input.workspaceId, async tx => {
     if (!await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId)) return { outcome: 'conflict' };
     const previous = await tx.canonicalCompany.findUniqueOrThrow({ where: { id: input.companyId } });
-    if (previous.domain !== input.company.domain || companyRegistration(previous.attributes) !== original) return { outcome: 'unverified' };
+    if ((previous.domain !== input.company.domain && previous.domain !== input.domain) ||
+      companyRegistration(previous.attributes) !== original) return { outcome: 'unverified' };
     if (inactive && number !== original) return { outcome: 'conflict' };
     const dedupeKey = rebinding ? companyIdentity({ name: profile.title, identifier: { scheme: 'ch-company-number', value: number } }).dedupeKey : previous.dedupeKey;
     const state = await loadMaterializableCompanyState(tx, input.workspaceId, dedupeKey, { name: profile.title, domain: input.domain });

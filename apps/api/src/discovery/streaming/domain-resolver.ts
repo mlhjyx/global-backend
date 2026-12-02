@@ -375,13 +375,15 @@ async function persistResolvedDomainSafely(
   domain: string,
 ): Promise<'saved' | 'conflict' | 'skipped'> {
   try {
-    const updated = await prisma.withWorkspace(workspaceId, (tx) =>
-      tx.canonicalCompany.updateMany({
+    return await prisma.withWorkspace(workspaceId, async (tx) => {
+      const updated = await tx.canonicalCompany.updateMany({
         where: { id: companyId, domain: null, status: { not: 'SUPPRESSED' } },
         data: { domain, version: { increment: 1 } },
-      }),
-    );
-    return updated.count === 1 ? 'saved' : 'skipped';
+      });
+      if (updated.count) return 'saved';
+      const current = await tx.canonicalCompany.findUnique({ where: { id: companyId }, select: { domain: true, status: true } });
+      return current?.status !== 'SUPPRESSED' && current?.domain === domain ? 'saved' : 'skipped';
+    });
   } catch (error) {
     if (isUniqueConstraintError(error)) return 'conflict';
     throw error;
@@ -628,7 +630,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       extraction.visibleText.trim().length >= 200 || extraction.jsonLd.products.length > 0 ||
       extraction.jsonLd.descriptions.some(description => description.trim().length >= 80)
     );
-    if (!usable) {
+    if (!extraction || !usable) {
       const summary = preFetch.fallbackSummary ?? preFetch.fact?.websiteSummary;
       if (resolved.source === 'existing' && summary) return { ...empty, domain: effectiveDomain, domainResolutionSource: resolved.source,
         evidenceLimit: 'SHARED_FACTS_FALLBACK', fallbackText: summary, boundCompany, sharedFactHit: true };
