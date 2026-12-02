@@ -494,7 +494,6 @@ async function main(): Promise<void> {
         taxonomy,
         broker,
         runtimeTelemetry: runtimeTelemetry.telemetry,
-        budgetStore,
         runLease: discoveryRunLeaseReader(prisma),
         sweepDiscoveryV3Gateway: discoveryV3Gateway.sweep,
         skills: skillResolver,
@@ -509,8 +508,8 @@ async function main(): Promise<void> {
         agentRuntime: { agents: agentResolver, traces: agentTraces },
       }),
       // Run 2.0（M0④）：深挖单公司活动（画像/精判/信号/联系人 + job 状态写回）；Phase 2 方案 B 流式三段漏斗。
-      ...createRun2PipelineActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, budgetStore, skills: skillResolver, contactEnrichmentSafety: safetyComposition.service }),
-      ...createStreamingDiscoveryActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, budgetStore, sharedFactsHook: streamingSharedFacts, contactEnrichmentSafety: safetyComposition.service, urlContentCache: createPrismaUrlContentCache(prisma as unknown as UrlContentCacheDb) }),
+      ...createRun2PipelineActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, skills: skillResolver, contactEnrichmentSafety: safetyComposition.service }),
+      ...createStreamingDiscoveryActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, sharedFactsHook: streamingSharedFacts, contactEnrichmentSafety: safetyComposition.service, urlContentCache: createPrismaUrlContentCache(prisma as unknown as UrlContentCacheDb) }),
       ...createRawSourceActivities({ prisma }),
       ...createQualifyActivities({ prisma, sanctionsScreening }),
       ...createRejudgeActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, skills: skillResolver }),

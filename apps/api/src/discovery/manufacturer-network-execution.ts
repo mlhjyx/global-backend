@@ -102,7 +102,7 @@ export function manufacturerNetworkExecutionSnapshot(
   });
 }
 
-/** Reading a frozen history marker is structure validation, never a substitute for Grant hash validation. */
+/** Reading a frozen history marker is structure validation, the activity separately verifies the snapshot against the admitted run and outbox. */
 export function readManufacturerNetworkExecutionSnapshot(
   value: unknown,
 ): ManufacturerNetworkExecutionSnapshot | undefined {

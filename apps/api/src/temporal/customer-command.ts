@@ -15,3 +15,9 @@ export function isCommandUuid(value: unknown): value is string {
 export function isCustomerCommand<T extends Partial<CustomerCommand>>(value: T): value is T & CustomerCommand {
   return value.executionContractVersion === CUSTOMER_COMMAND_VERSION && isCommandUuid(value.commandId);
 }
+
+/** Only the v4 reference is passed across activities. Physical identity is read from the database. */
+export function decodeCustomerCommand(input: Partial<CustomerCommand>): CustomerCommand | undefined {
+  if (!isCustomerCommand(input)) return undefined;
+  return { executionContractVersion: input.executionContractVersion, commandId: input.commandId };
+}

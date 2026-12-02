@@ -1,5 +1,5 @@
 import type { Prisma } from "@prisma/client";
-import { assertManufacturerNetworkAuthority } from "../manufacturer-network-authority";
+import type { DiscoveryExecutionContext } from "../../execution-limits/discovery-execution-context";
 import type { ManufacturerNetworkExecutionSnapshot } from "../manufacturer-network-execution";
 import type { PrismaService } from "../../prisma/prisma.service";
 import type { ExecutionBudgetBinding } from "../../execution-budget/execution-budget-binding";
@@ -161,7 +161,7 @@ async function commit(
 async function probe(
   deps: CorroborationDependencies,
   args: CorroborationCoreArgs,
-  binding: ExecutionBudgetBinding,
+  operationId: string,
   company: CorroborationCompany,
   provider: CompanyEnrichmentAdapter,
 ): Promise<CorroborationOutcome> {
@@ -178,8 +178,8 @@ async function probe(
       },
       {
         workspaceId: args.workspaceId,
-        runId: binding.accountKey,
-        correlationId: args.correlationId ?? binding.accountKey,
+        runId: operationId,
+        correlationId: args.correlationId ?? operationId,
         artifactSubject: { subjectType: "company", subjectId: args.companyId },
         authorizeExternalAction: () =>
           permitted(deps, args.workspaceId, args.companyId),
@@ -215,7 +215,7 @@ async function probe(
 export async function corroborateCompanyWithProviders(
   deps: CorroborationDependencies,
   args: CorroborationCoreArgs,
-  binding: ExecutionBudgetBinding,
+  operationId: string,
   company: CorroborationCompany,
   providers: readonly CompanyEnrichmentAdapter[],
 ): Promise<CorroborationOutcome[]> {
@@ -236,7 +236,7 @@ export async function corroborateCompanyWithProviders(
     if (!(await permitted(deps, args.workspaceId, args.companyId))) {
       return outcomes;
     }
-    outcomes.push(await probe(deps, args, binding, company, provider));
+    outcomes.push(await probe(deps, args, operationId, company, provider));
   }
   return outcomes;
 }
@@ -245,12 +245,8 @@ export async function corroborateCompanyWithProviders(
 export async function corroborateCompanyBeforeFit(
   deps: CorroborationDependencies,
   args: Input,
-  binding: ExecutionBudgetBinding,
+  context: DiscoveryExecutionContext,
 ): Promise<void> {
-  assertManufacturerNetworkAuthority(
-    args.manufacturerNetworkExecution,
-    binding,
-  );
   if (!withinQuota(args.enrichmentSlot)) return;
   const setup = await deps.prisma.withWorkspace(
     args.workspaceId,
@@ -266,9 +262,7 @@ export async function corroborateCompanyBeforeFit(
             workspaceId: args.workspaceId,
             id: args.runId,
             icpId: args.icpId,
-            ...(args.manufacturerNetworkExecution
-              ? { planId: args.manufacturerNetworkExecution.planId }
-              : {}),
+            planId: context.planId,
           },
         },
         select: { canonicalCompanyId: true },
@@ -338,7 +332,7 @@ export async function corroborateCompanyBeforeFit(
         });
       },
     },
-    binding,
+    context.runId,
     setup.company,
     setup.providers,
   );
@@ -466,7 +460,7 @@ export async function corroborateCompanyForRejudge(
       correlationId: args.correlationId,
       skipProvider: async (providerKey) => providerKey === "vies" && skipVies,
     },
-    binding,
+    binding.accountKey,
     setup.company,
     setup.providers,
   );

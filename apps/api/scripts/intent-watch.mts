@@ -6,7 +6,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { PrismaService } from '../src/prisma/prisma.service';
-import { createExecutionBudgetPlatformWriterClient } from '../src/execution-budget/execution-budget-platform-writer.database';
+import { createExecutionBudgetPlatformWriterClient } from '../src/prisma/platform-writer.database';
 import { IntentProjectionService } from '../src/intent/intent-projection.service';
 import { classifyPageKind } from '../src/intent/page-signals';
 import { buildToolBroker, sourcePolicyReaderFrom } from '../src/tools/tool-broker.factory';

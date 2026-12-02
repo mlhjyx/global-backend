@@ -54,7 +54,6 @@ export interface RunContactEmailGuessInput {
   workspaceId: string;
   runId: string;
   /** The run's ledger account (ToolBroker attributes every physical SMTP probe to it). */
-  accountKey: string;
   /** Q25 审计归因：本批联系人所属的 canonical 公司。 */
   companyId: string;
   domain: string;
@@ -138,7 +137,7 @@ export async function guessEmailsForRunCompany(
         {
           workspaceId: input.workspaceId,
           // ToolBroker 的预算/Trace 归属：run 的账本账户（联系人子账户按窗口差值隔离计量）。
-          runId: input.accountKey,
+          runId: input.runId,
           lawfulBasis: input.lawfulBasis,
           actor: `discovery-run:${input.runId}`,
           // 自动路径不传 allowPersonalWithoutBasis（红线）。

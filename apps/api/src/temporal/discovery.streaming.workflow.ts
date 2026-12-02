@@ -8,11 +8,11 @@ import {
   proxyActivities,
   startChild,
 } from '@temporalio/workflow';
-import { isCustomerCommand, type CustomerCommand } from './customer-command';
+import { decodeCustomerCommand, type CustomerCommand } from './customer-command';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import { DISCOVERY_QUERY_RECEIPT_MODE } from '../discovery/discovery-query-receipt-contract';
 import { MAX_RUN_ENRICH_COMPANIES } from '../discovery/execution-envelope';
-import { describeDiscoveryRunFailure, type DiscoveryRunStage } from './discovery.run-failure';
+import { describeDiscoveryRunFailure, describeRunFailure, type DiscoveryRunStage } from './discovery.run-failure';
 import {
   resolveStreamingWorkflowKnobs,
   STREAMING_L2_PARALLEL_CONCURRENCY,
@@ -285,13 +285,13 @@ async function runStreamingL2Stage(params: {
  * - CancellationScope.nonCancellable finalization: preserves partial counts, marks CANCELLED, always triggers QualifyRequested.
  */
 export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput): Promise<void> {
-  if (!isCustomerCommand(input)) {
+  const command = decodeCustomerCommand(input);
+  if (!command) {
     throw ApplicationFailure.nonRetryable('CUSTOMER_COMMAND_BINDING_INVALID', 'CUSTOMER_COMMAND_BINDING_INVALID');
   }
   const authority = {
     workspaceId: input.workspaceId,
-    executionContractVersion: input.executionContractVersion,
-    commandId: input.commandId,
+    ...command,
     ...(input.manufacturerNetworkExecution
       ? { manufacturerNetworkExecution: input.manufacturerNetworkExecution }
       : {}),
@@ -310,6 +310,14 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
   let queriesTotal = 0;
   let queriesCompleted = 0;
   let queriesFailed = 0;
+  let queriesSkippedForLease = 0;
+  let queriesUnreplayable = 0;
+  let queriesUpstreamUnavailable = 0;
+  const queryStops = () => ({
+    ...(queriesSkippedForLease ? { queriesSkippedForLease } : {}),
+    ...(queriesUnreplayable ? { queriesUnreplayable } : {}),
+    ...(queriesUpstreamUnavailable ? { queriesUpstreamUnavailable } : {}),
+  });
   let rawCount = 0;
   let canonicalCount = 0;
   const l1Results: StreamingL1CompanyResult[] = [];
@@ -355,7 +363,15 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
         if (item.status === 'fulfilled') {
           queriesCompleted += 1;
           rawCount += item.value.rawCount;
+          if (item.value.skippedForLease) queriesSkippedForLease += 1;
+          if (item.value.unreplayable) queriesUnreplayable += 1;
         } else {
+          const { errorType } = describeRunFailure(item.reason);
+          if (errorType === 'DISCOVERY_QUERY_OPERATION_UNRESOLVED') queriesUnreplayable += 1;
+          if (errorType === 'DISCOVERY_RUN_LEASE_EXPIRED') queriesSkippedForLease += 1;
+          if (errorType === 'MODEL_PROVIDER_HTTP_UNAVAILABLE' || errorType === 'MODEL_PROVIDER_CONNECTION_NOT_ESTABLISHED') {
+            queriesUpstreamUnavailable += 1;
+          }
           if (isCancellation(item.reason) || isExecutionControlError(item.reason)) {
             throw item.reason;
           }
@@ -421,7 +437,7 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
     watchesRegistered = l2Outcome.watchesRegistered;
 
     const status = resolveStreamingOutcome({
-      l0QueriesFailed: queriesFailed,
+      l0QueriesFailed: queriesFailed + queriesSkippedForLease + queriesUnreplayable,
       l1Total: l0Summary.companyIds.length,
       l1Processed: l1Results.length,
       l1Failed,
@@ -439,6 +455,7 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
           ? { l2AsyncDispatched: true, l2WorkflowId }
           : {}),
         summary: {
+          ...queryStops(),
           queriesTotal,
           queriesCompleted,
           queriesFailed,
@@ -466,6 +483,7 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
         status: cancelled ? 'CANCELLED' : 'FAILED',
         ...(failure ? { failure } : {}),
         summary: {
+          ...queryStops(),
           queriesTotal,
           queriesCompleted,
           queriesFailed,

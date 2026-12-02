@@ -389,7 +389,7 @@ export async function resolveMissingCompanyDomain(input: {
   prisma: PrismaService;
   workspaceId: string;
   companyId: string;
-  runAccountKey: string;
+  runId: string;
   company: {
     name: string;
     domain: string | null;
@@ -436,9 +436,9 @@ export async function resolveMissingCompanyDomain(input: {
       {
         workspaceId: input.workspaceId,
         taskContractId: 'discovery.extract_company',
-        correlationId: `${input.runAccountKey}:${input.companyId}:l05-domain`,
+        correlationId: `${input.runId}:${input.companyId}:l05-domain`,
         purpose: ['discovery'],
-        runId: input.runAccountKey,
+        runId: input.runId,
         ...(input.authorizeExternalAction ? { authorizeExternalAction: input.authorizeExternalAction } : {}),
       },
     );
@@ -473,7 +473,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   prisma: PrismaService;
   workspaceId: string;
   companyId: string;
-  runAccountKey: string;
+  runId: string;
   company: {
     name: string;
     domain: string | null;
@@ -505,7 +505,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     prisma: input.prisma,
     workspaceId: input.workspaceId,
     companyId: input.companyId,
-    runAccountKey: input.runAccountKey,
+    runId: input.runId,
     company: input.company,
     industries: input.industries,
     authorizeExternalAction,
@@ -545,7 +545,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       broker: input.broker,
       workspaceId: input.workspaceId,
       companyId: input.companyId,
-      runId: input.runAccountKey,
+      runId: input.runId,
       domain: effectiveDomain,
       authorizeExternalAction,
       ...(input.urlContentCache ? { urlContentCache: input.urlContentCache } : {}),

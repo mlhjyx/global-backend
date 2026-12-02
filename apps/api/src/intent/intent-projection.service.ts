@@ -8,11 +8,8 @@ import { fetchSitemapUrls, HttpGetFn } from '../discovery/providers/structured-h
 import { isTerminalExternalActionPolicyDenied } from '../tools/tool-contract';
 import type { HttpGetInput, HttpGetOutput } from '../tools/source-tools';
 import type { ExecutionBroker } from '../tools/tool-contract';
-import { type BudgetStore, UnavailableBudgetStore } from '../tools/budget-store';
-import {
-  parseExecutionBudgetBinding,
-  type ExecutionBudgetBinding,
-} from '../execution-budget/execution-budget-binding';
+import { assertActiveDiscoveryContext } from '../temporal/customer-command.repository';
+import type { DiscoveryExecutionContext } from '../execution-limits/discovery-execution-context';
 import { PageKind, classifyPageKind } from './page-signals';
 import { parseWatchPages, safeWebsiteEvidence, WEB_WATCH_KEY } from './website-watch.service';
 import { loadMaterializableCompanyState } from '../discovery/company-suppression-gate';
@@ -63,7 +60,6 @@ export class IntentProjectionService {
   constructor(private readonly deps: {
     prisma: PrismaService;
     broker?: ExecutionBroker;
-    budgetStore?: BudgetStore;
     platformWriter?: PrismaClient;
   }) {}
 
@@ -72,9 +68,7 @@ export class IntentProjectionService {
     canonicalCompanyId: string,
     opts?: { pages?: { url: string; kind?: PageKind }[]; cadenceMs?: number;
       authorizeExternalAction?: () => Promise<boolean>;
-      budgetKey?: string;
-      budgetWorkspaceId?: string;
-      executionBudget?: ExecutionBudgetBinding;
+      context?: DiscoveryExecutionContext;
     },
   ): Promise<RegisterWatchResult> {
     const { prisma } = this.deps;
@@ -102,7 +96,7 @@ export class IntentProjectionService {
     const discoveredPages = (
       opts?.pages?.length
         ? opts.pages
-        : await this.discoverPagesWithBudget(workspaceId, company.id, domain, opts, durableReceipts)
+        : await this.discoverPagesForRun(workspaceId, company.id, domain, opts, durableReceipts)
     ).slice(0, 12);
     const pages = opts?.pages?.length
       ? parseWatchPages(discoveredPages, domain, true)
@@ -296,48 +290,25 @@ export class IntentProjectionService {
    * 无租户 → PLATFORM_WORKSPACE 哨兵（只入工具 Trace/预算，绝不流入任何 AiContext）。
    * 无 broker = 不允许原始出网 → undefined（discoverWatchPages 跳过 sitemap/探测，退既有兜底页集）。
    */
-  private async discoverPagesWithBudget(
+  private async discoverPagesForRun(
     workspaceId: string,
     companyId: string,
     domain: string,
     opts?: {
       authorizeExternalAction?: () => Promise<boolean>;
-      budgetKey?: string;
-      budgetWorkspaceId?: string;
-      executionBudget?: ExecutionBudgetBinding;
+      context?: DiscoveryExecutionContext;
     },
     durableReceipts: DurableExecutionReceipt[] = [],
   ): Promise<{ url: string; kind: PageKind }[]> {
     if (!this.deps.broker) return discoverWatchPages(domain);
-    if (!opts?.budgetKey) throw new Error('registerWatch requires budgetKey before sitemap discovery');
-    if (!opts.executionBudget) {
-      throw new ExecutionControlError('EXECUTION_BUDGET_BINDING_REQUIRED');
-    }
-    const budgetWorkspaceId = opts.budgetWorkspaceId ?? workspaceId;
-    if (budgetWorkspaceId !== workspaceId) {
-      throw new ExecutionControlError('EXECUTION_BUDGET_BINDING_INVALID');
-    }
-    const budgets = this.deps.budgetStore
-      ?? new UnavailableBudgetStore('IntentProjectionService requires an authoritative BudgetStore');
-    const binding = parseExecutionBudgetBinding(opts.executionBudget, {
-      scopeKey: workspaceId,
-      purpose: 'discovery.run',
-      subjectType: 'discovery_run',
-    });
-    if (opts.budgetKey !== binding.accountKey) {
-      throw new ExecutionControlError('EXECUTION_BUDGET_BINDING_INVALID');
-    }
-    await budgets.attestAuthorized({
-      authorityId: binding.authorityId,
-      scopeKey: binding.scopeKey,
-      accountKey: binding.accountKey,
-    });
+    const context = opts?.context;
+    assertActiveDiscoveryContext(context, workspaceId);
     return this.discoverWatchPages(
       domain,
-      binding.scopeKey,
-      binding.accountKey,
+      workspaceId,
+      context.runId,
       companyId,
-      opts.authorizeExternalAction,
+      opts?.authorizeExternalAction,
       durableReceipts,
     );
   }
@@ -345,33 +316,33 @@ export class IntentProjectionService {
   private async discoverWatchPages(
     domain: string,
     workspaceId: string,
-    budgetKey: string,
+    runId: string,
     companyId: string,
     authorizeExternalAction?: () => Promise<boolean>,
     durableReceipts: DurableExecutionReceipt[] = [],
   ): Promise<{ url: string; kind: PageKind }[]> {
-    let budgetError: unknown;
+    let controlError: unknown;
     const pages = await discoverWatchPages(
       domain,
       this.sitemapHttpGet(
         workspaceId,
-        budgetKey,
+        runId,
         companyId,
         authorizeExternalAction,
-        (error) => { budgetError = error; },
+        (error) => { controlError = error; },
         durableReceipts,
       ),
     );
-    if (budgetError) throw budgetError;
+    if (controlError) throw controlError;
     return pages;
   }
 
   private sitemapHttpGet(
     workspaceId: string,
-    budgetKey: string,
+    runId: string,
     companyId: string,
     authorizeExternalAction?: () => Promise<boolean>,
-    onBudgetError?: (error: unknown) => void,
+    onControlError?: (error: unknown) => void,
     durableReceipts: DurableExecutionReceipt[] = [],
   ): HttpGetFn | undefined {
     const broker = this.deps.broker;
@@ -383,8 +354,8 @@ export class IntentProjectionService {
       try {
         const result = await broker.invoke<HttpGetInput, HttpGetOutput>('http.get', input, {
           workspaceId,
-          runId: budgetKey,
-          correlationId: budgetKey,
+          runId: runId,
+          correlationId: runId,
           authorizeExternalAction,
           // G3 5.5：sitemap 读取的产物挂在被监控的这家已建档公司名下。
           artifactSubject: { subjectType: 'company', subjectId: companyId },
@@ -392,7 +363,7 @@ export class IntentProjectionService {
         if (result.durableReceipt) durableReceipts.push(result.durableReceipt);
         return result.data;
       } catch (error) {
-        if (isExecutionControlError(error)) onBudgetError?.(error);
+        if (isExecutionControlError(error)) onControlError?.(error);
         throw error;
       }
     };

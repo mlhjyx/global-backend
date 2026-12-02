@@ -122,7 +122,7 @@ export function createRun2Activities(deps: {
   domainStatusFor?: (companyId: string) => Promise<'ALIVE' | 'DEAD' | 'UNKNOWN' | null>;
 }) {
   const requireRun = async (args: Run2ActivityInput) =>
-    (await loadDiscoveryOperationContext(deps.prisma, args)).binding;
+    (await loadDiscoveryOperationContext(deps.prisma, args)).context;
 
   const mayUseExternalProcessing = (workspaceId: string, companyId: string): Promise<boolean> =>
     deps.prisma.withWorkspace(workspaceId, (tx) =>
@@ -240,7 +240,7 @@ export function createRun2Activities(deps: {
       /** P3 J07/J08：被 L0 门链拦下（G5 进补数队列 / enforce 下 FAIL）未送模型的公司数。 */
       gated: number;
     }> {
-      const binding = await requireRun(args);
+      const context = await requireRun(args);
       // P3 J02 W4：池子最多 500 家 × 8 家/批，活动远超 15 分钟 startToClose（2026-11-08 审计
       // 实测 27.8 分钟）。每批后 heartbeat()，配合 proxyActivities 的 heartbeatTimeout 续命；
       // 每批前检查取消，父工作流 RequestCancel 时不再把整池判完。
@@ -336,7 +336,7 @@ export function createRun2Activities(deps: {
         company: (typeof companies)[number],
       ): Promise<QuickVerdict | null> => {
         const judgment = await judgeFitCompany(deps.gateway, args.workspaceId, icpBrief, company as FitJudgeCompany, {
-          runId: binding.accountKey,
+          runId: context.runId,
           runtimeTelemetry: deps.runtimeTelemetry,
           authorizeExternalAction: () => mayUseExternalProcessing(args.workspaceId, company.id),
           skills: deps.skills,
@@ -517,7 +517,7 @@ export function createRun2Activities(deps: {
                 },
                 {
                   workspaceId: args.workspaceId,
-                  runId: binding.accountKey,
+                  runId: context.runId,
                   // 批量协议暂无 durable 投影（逐家降级路径才带 fit-judgment/v1 回执）：
                   // 批量结果在活动内立即落库；活动崩溃重试至多重打一次这一批（≤8 家）的模型费用。
                   // ch08 §3.1.5：wire-time 逐家重校验（预检与 wire 之间新增的禁联/DSR 撤权不得送模型）。

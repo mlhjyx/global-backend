@@ -6,11 +6,10 @@ import type { PrismaService } from '../prisma/prisma.service';
 import type { ModelGateway } from '../model-gateway/model-gateway';
 import type { RuntimeTelemetry } from '../model-runtime/types';
 import type { ExecutionBroker } from '../tools/tool-contract';
-import { UnavailableBudgetStore, type BudgetStore } from '../tools/budget-store';
 import type { DiscoveryProviderRegistry } from '../discovery/provider.registry';
 import type { SafetyResultsPort } from '../enrichment/safety/contact-enrichment-safety.composition';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
-import { discoverContactsCore } from '../discovery/contact-discovery-core';
+import { discoverRunContactsCore } from '../discovery/contact-discovery-core';
 import { stampLawfulBasis } from '../discovery/compliance/email-verification-gate';
 import { upsertLeadFit } from '../discovery/fit-judge';
 import { companyWebsiteDisplayAllowed } from '../discovery/website-profile/company-overview';
@@ -45,7 +44,7 @@ import { startActivityHeartbeat } from './activity-heartbeat';
 import {
   enrichMatchedStreamingCompany,
   resolveStreamingContactDiscoveryLawfulBasis,
-  runWithStreamingL2BypassBudgetScope,
+  withStreamingL2CompanyScope,
 } from './streaming-contact-enrichment';
 import { verifyDirectlyScrapedCompanyEmails } from './streaming-scraped-email-verification';
 import { MAX_STREAMING_L1_COMPANIES } from '../discovery/execution-envelope';
@@ -80,6 +79,9 @@ export interface StreamingFinalizeSummary {
   readonly queriesTotal: number;
   readonly queriesCompleted: number;
   readonly queriesFailed: number;
+  readonly queriesSkippedForLease?: number;
+  readonly queriesUnreplayable?: number;
+  readonly queriesUpstreamUnavailable?: number;
   readonly rawCount: number;
   readonly canonicalCount: number;
   readonly l1Processed: number;
@@ -186,22 +188,18 @@ export function createStreamingDiscoveryActivities(deps: {
   gateway: ModelGateway;
   broker: ExecutionBroker;
   runtimeTelemetry?: RuntimeTelemetry;
-  budgetStore?: BudgetStore;
   sharedFactsHook?: SharedFactsStreamingHook;
   contactEnrichmentSafety?: Pick<SafetyResultsPort, 'executeRun'>;
   urlContentCache?: HttpFirstCachePort;
   singleflight?: CrawlSingleflight;
   fitCache?: FitIcpCache;
 }) {
-  const budgets =
-    deps.budgetStore ??
-    new UnavailableBudgetStore('streaming discovery activities require an authoritative BudgetStore');
   const sharedFacts = deps.sharedFactsHook ?? createSharedFactsHookFromEnv(process.env);
   const singleflight = deps.singleflight ?? createCrawlSingleflightFromEnv(process.env);
   const fitCache = deps.fitCache ?? createFitIcpCacheFromEnv(process.env);
 
   const requireRun = async (args: StreamingAuthorityInput) =>
-    (await loadDiscoveryOperationContext(deps.prisma, args)).binding;
+    (await loadDiscoveryOperationContext(deps.prisma, args)).context;
 
   const activities = {
     async initStreamingRun(
@@ -401,7 +399,7 @@ export function createStreamingDiscoveryActivities(deps: {
       const heartbeat = startActivityHeartbeat({ stage: 'l1', companyId: args.companyId }, 15_000);
       try {
         throwIfActivityCancelled();
-        const binding = await requireRun(args);
+        const context = await requireRun(args);
         const loaded = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
           const allowed = await companyMayUseExternalProcessing(tx, args.workspaceId, args.companyId);
           const company = await tx.canonicalCompany.findUnique({ where: { id: args.companyId } });
@@ -443,7 +441,7 @@ export function createStreamingDiscoveryActivities(deps: {
             prisma: deps.prisma,
             workspaceId: args.workspaceId,
             companyId: args.companyId,
-            runAccountKey: binding.accountKey,
+            runId: context.runId,
             company: loaded.company!,
             isImportedBuyer: loaded.isImportedBuyer,
             ...(deps.urlContentCache ? { urlContentCache: deps.urlContentCache } : {}),
@@ -463,7 +461,7 @@ export function createStreamingDiscoveryActivities(deps: {
             gateway: deps.gateway,
             runtimeTelemetry: deps.runtimeTelemetry,
             workspaceId: args.workspaceId,
-            runId: binding.accountKey,
+            runId: context.runId,
             authorizeExternalAction: () =>
               deps.prisma.withWorkspace(args.workspaceId, (tx) =>
                 companyMayUseExternalProcessing(tx, args.workspaceId, args.companyId),
@@ -664,7 +662,7 @@ export function createStreamingDiscoveryActivities(deps: {
       const heartbeat = startActivityHeartbeat({ stage: 'l1_micro_batch', count: args.companyIds.length }, 15_000);
       try {
         throwIfActivityCancelled();
-        const binding = await requireRun(args);
+        const context = await requireRun(args);
         return await processStreamingL1MicroBatchHelper(
           {
             prisma: deps.prisma,
@@ -681,9 +679,8 @@ export function createStreamingDiscoveryActivities(deps: {
           },
           {
             workspaceId: args.workspaceId,
-            runId: args.runId,
+            runId: context.runId,
             icpId: args.icpId,
-            runAccountKey: binding.accountKey,
             companyIds: args.companyIds,
           },
         );
@@ -797,7 +794,7 @@ export function createStreamingDiscoveryActivities(deps: {
       const heartbeat = startActivityHeartbeat({ stage: 'l2', companyId: args.companyId }, 15_000);
       try {
         throwIfActivityCancelled();
-        const binding = await requireRun(args);
+        const context = await requireRun(args);
         const jobScope = { workspaceId: args.workspaceId, runId: args.runId, canonicalCompanyId: args.companyId };
         const completedContacts = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
           const job = await tx.discoveryCompanyJob.findUnique({
@@ -821,17 +818,17 @@ export function createStreamingDiscoveryActivities(deps: {
           process.env.CONTACT_DISCOVERY_RUN_LAWFUL_BASIS, policy?.config,
         );
         if (lawfulBasis) {
-          await runWithStreamingL2BypassBudgetScope(
+          await withStreamingL2CompanyScope(
             { workspaceId: args.workspaceId, runId: args.runId, companyId: args.companyId },
             async () => {
               const stamped = stampLawfulBasis(lawfulBasis, 'streaming-worker', new Date().toISOString());
-              const discovered = await discoverContactsCore(
-                { prisma: deps.prisma, providers: deps.providers, budgetStore: budgets },
+              const discovered = await discoverRunContactsCore(
+                { prisma: deps.prisma, providers: deps.providers },
                 {
                   workspaceId: args.workspaceId,
                   companyId: args.companyId,
                   lawfulBasis: stamped,
-                  binding,
+                  context,
                   audit: {
                     actorId: 'streaming-worker',
                     actorKind: 'system',
@@ -926,6 +923,7 @@ export function createStreamingDiscoveryActivities(deps: {
         summary: StreamingFinalizeSummary;
       },
     ): Promise<void> {
+      await loadDiscoveryOperationContext(deps.prisma, args, { allowExpired: true });
       await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const nowDate = new Date();
         const nowIso = nowDate.toISOString();
@@ -1011,6 +1009,9 @@ export function createStreamingDiscoveryActivities(deps: {
           pipelineMode: 'streaming',
           queriesTotal: args.summary.queriesTotal,
           queriesSucceeded: args.summary.queriesCompleted,
+          ...(args.summary.queriesSkippedForLease ? { skippedForLease: { queries: args.summary.queriesSkippedForLease } } : {}),
+          ...(args.summary.queriesUpstreamUnavailable ? { upstreamUnavailable: { queries: args.summary.queriesUpstreamUnavailable } } : {}),
+          ...(args.summary.queriesUnreplayable ? { unreplayableSkips: { queries: args.summary.queriesUnreplayable } } : {}),
           queriesFailed: args.summary.queriesFailed,
           rawCount: args.summary.rawCount,
           canonicalCount: args.summary.canonicalCount,

@@ -12,6 +12,8 @@ import { backfillCompanyCountryFromChannels } from './jurisdiction-resolver';
 import { companyMayUseExternalProcessing } from './company-suppression-gate';
 import { BudgetOperationReplayError, type BudgetStore } from '../tools/budget-store';
 import { isSyntheticDiscoveryProvenance } from './evidence-license';
+import { assertActiveDiscoveryContext } from '../temporal/customer-command.repository';
+import type { DiscoveryExecutionContext } from '../execution-limits/discovery-execution-context';
 import type { ExecutionBudgetBinding } from '../execution-budget/execution-budget-authority.service';
 import { ExecutionControlError, isExecutionControlError } from '../execution-budget/execution-control-error';
 import { applyDomainAckConsumerTransactions } from '../durable-results/domain-ack-consumer-bindings';
@@ -262,7 +264,26 @@ export async function discoverContactsCore(
   deps: ContactDiscoveryCoreDeps,
   input: ContactDiscoveryCoreInput,
 ) {
-  const binding = input.binding;
+  const { authorityId, scopeKey, accountKey } = input.binding;
+  return discoverCompanyContacts(deps, input, scopeKey, accountKey, () =>
+    deps.budgetStore.attestAuthorized({ authorityId, scopeKey, accountKey }));
+}
+
+export function discoverRunContactsCore(
+  deps: Omit<ContactDiscoveryCoreDeps, 'budgetStore'>,
+  input: Omit<ContactDiscoveryCoreInput, 'binding'> & { context: DiscoveryExecutionContext },
+) {
+  return discoverCompanyContacts(deps, input, input.workspaceId, input.context.runId, () =>
+    assertActiveDiscoveryContext(input.context, input.workspaceId));
+}
+
+async function discoverCompanyContacts(
+  deps: Omit<ContactDiscoveryCoreDeps, 'budgetStore'>,
+  input: Omit<ContactDiscoveryCoreInput, 'binding'>,
+  workspaceId: string,
+  operationId: string,
+  attest: () => unknown,
+) {
     const loaded = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
       const company = await tx.canonicalCompany.findUnique({
         where: { id: input.companyId },
@@ -343,13 +364,7 @@ export async function discoverContactsCore(
       deps.prisma.withWorkspace(input.workspaceId, (tx) =>
         companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId),
       );
-    const accountKey = binding.accountKey;
-    const budgets = deps.budgetStore;
-    await budgets.attestAuthorized({
-      authorityId: binding.authorityId,
-      scopeKey: binding.scopeKey,
-      accountKey,
-    });
+    await attest();
     let incompleteAttempt = false;
     for (const adapter of loaded.adapters) {
         try {
@@ -378,8 +393,8 @@ export async function discoverContactsCore(
               country: loaded.company.country ?? undefined,
             },
             {
-              workspaceId: binding.scopeKey,
-              runId: accountKey,
+              workspaceId,
+              runId: operationId,
               // 跨 attempt 用同一 correlationId：重试**重放**已结算的 model 操作（不重跑、
               // 不重复计费），残留（RESERVED 无结果）由下方 catch 按 remnant 吸收。此前按
               // attempt 隔离键会让重试产生新回执，与重放的工具回执在持久化批次里混合成

@@ -1,5 +1,5 @@
 import { Module } from '@nestjs/common';
-import { ExecutionBudgetPlatformWriterDatabaseModule } from '../execution-budget/execution-budget-platform-writer.database';
+import { ExecutionBudgetPlatformWriterDatabaseModule } from '../prisma/platform-writer.database';
 import { OutreachDncServiceTokenGuard } from './outreach-dnc-service-token.guard';
 import { OutreachDncController } from './outreach-dnc.controller';
 import { OutreachDncService } from './outreach-dnc.service';
