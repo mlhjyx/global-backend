@@ -9343,7 +9343,107 @@
                         },
                         "stats": {
                           "type": "object",
-                          "additionalProperties": true
+                          "additionalProperties": true,
+                          "properties": {
+                            "queryLoss": {
+                              "type": "object",
+                              "description": "L0 已写入的损失计数；历史运行可缺省。",
+                              "required": [
+                                "abandonedQueries",
+                                "bySource"
+                              ],
+                              "properties": {
+                                "abandonedQueries": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "bySource": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "required": [
+                                      "sourceClass",
+                                      "providerKey",
+                                      "skipped",
+                                      "zeroYield",
+                                      "abandoned",
+                                      "rateLimitDeferrals"
+                                    ],
+                                    "properties": {
+                                      "sourceClass": {
+                                        "type": "string"
+                                      },
+                                      "providerKey": {
+                                        "type": "string",
+                                        "nullable": true,
+                                        "description": "查询级计数为 null。"
+                                      },
+                                      "skipped": {
+                                        "type": "object",
+                                        "additionalProperties": {
+                                          "type": "integer",
+                                          "minimum": 0
+                                        }
+                                      },
+                                      "zeroYield": {
+                                        "type": "object",
+                                        "additionalProperties": {
+                                          "type": "integer",
+                                          "minimum": 0
+                                        }
+                                      },
+                                      "abandoned": {
+                                        "type": "object",
+                                        "additionalProperties": {
+                                          "type": "integer",
+                                          "minimum": 0
+                                        }
+                                      },
+                                      "rateLimitDeferrals": {
+                                        "type": "object",
+                                        "required": [
+                                          "requeued",
+                                          "recovered",
+                                          "dropped"
+                                        ],
+                                        "properties": {
+                                          "requeued": {
+                                            "type": "object",
+                                            "properties": {
+                                              "global": {
+                                                "type": "integer",
+                                                "minimum": 0
+                                              },
+                                              "workspace": {
+                                                "type": "integer",
+                                                "minimum": 0
+                                              },
+                                              "domain": {
+                                                "type": "integer",
+                                                "minimum": 0
+                                              },
+                                              "unknown": {
+                                                "type": "integer",
+                                                "minimum": 0
+                                              }
+                                            }
+                                          },
+                                          "recovered": {
+                                            "type": "integer",
+                                            "minimum": 0
+                                          },
+                                          "dropped": {
+                                            "type": "integer",
+                                            "minimum": 0
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
                         },
                         "taskRef": {
                           "type": "object",

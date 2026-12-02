@@ -169,6 +169,19 @@ export interface DiscoveryOutcome {
   issues?: string[];
 }
 
+/** Limiter scope that held a page past its rate-limit acquire window. */
+export type RateLimitDeferralScope = 'global' | 'workspace' | 'domain' | 'unknown';
+
+/** Per-result accounting for pages deferred after a pre-dispatch rate-limit timeout. */
+export interface RateLimitDeferrals {
+  /** Actual page re-queues, by limiter scope. */
+  requeued: Partial<Record<RateLimitDeferralScope, number>>;
+  /** Pages fetched successfully after at least one re-queue. */
+  recovered: number;
+  /** Pages still unfetched when the query window closed. */
+  dropped: number;
+}
+
 export interface DiscoveryResult {
   records: ProviderCompanyRecord[];
   costCents: number;
@@ -178,6 +191,8 @@ export interface DiscoveryResult {
   modelExtractions?: DiscoveryModelExtractions;
   /** Optional structured outcome (additive; ignored by callers that don't read it). */
   outcome?: DiscoveryOutcome;
+  /** Rate-limit deferral accounting (additive; omitted when nothing was deferred). */
+  rateLimitDeferrals?: RateLimitDeferrals;
 }
 
 export interface ContactDiscoveryResult {

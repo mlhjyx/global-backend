@@ -114,6 +114,10 @@ import {
   readDiscoveryQueryReceipt,
   type DiscoveryQueryReceipt,
 } from '../discovery/discovery-query-receipt';
+import {
+  countLoss, EXHAUSTION_REASONS, queryLossFromStats, recordProviderLoss,
+  recordSkippedQuery, sourceLoss, type ExhaustedQuery,
+} from '../discovery/discovery-query-loss';
 import { mergeDiscoveryQueryDiagnostics } from '../discovery/discovery-query-diagnostics';
 import { discoveryV3WatchdogReason, finalizeDiscoveryV3 } from '../discovery/discovery-v3-terminal';
 import {
@@ -936,8 +940,13 @@ export function createDiscoveryActivities(deps: {
       }
       // M2 步 9b：源侦察员回合的选源决策（chosen=路由到的源；rejected=未路由源及原因）。
       // 与既有回执同源 at-least-once：同一 discriminator 重放不翻行（store 侧 ON CONFLICT）。
+      const routeRejections = sourceRouteRejections({
+        registered: deps.providers.companyDiscoverySources(), sourceClass,
+        routedKeys: new Set(adapters.map(adapter => adapter.key)),
+        enabledKeys: new Set(classAdapters.map(adapter => adapter.key)),
+        hintsInvalid: planQuerySourceHints(args.query.filters) === null, leaseStop,
+      });
       if (deps.agentRuntime) {
-        const hints = planQuerySourceHints(args.query.filters);
         const traceDiscriminator =
           queryKey ??
           `legacy:${createHash('sha256')
@@ -963,14 +972,7 @@ export function createDiscoveryActivities(deps: {
             sources: adapters.map((adapter) => adapter.key),
           },
           reasonCode: leaseStop ? 'LEASE_STOP' : adapters.length === 0 ? skipReason() : null,
-          rejectedCandidates: sourceRouteRejections({
-            registered: deps.providers.companyDiscoverySources(),
-            sourceClass,
-            routedKeys: new Set(adapters.map((adapter) => adapter.key)),
-            enabledKeys: new Set(classAdapters.map((adapter) => adapter.key)),
-            hintsInvalid: hints === null,
-            leaseStop,
-          }),
+          rejectedCandidates: routeRejections,
         });
       }
       // 词表归一（docs/backend/vocab-taxonomy.md）：把 filters 里的行业/国家自由词（中/英/德）
@@ -1184,6 +1186,17 @@ export function createDiscoveryActivities(deps: {
         if (lockedRun.status !== 'RUNNING') {
           throw ApplicationFailure.nonRetryable('DISCOVERY_RUN_NOT_ACTIVE', 'DISCOVERY_RUN_NOT_ACTIVE');
         }
+        // All query writers and abandonment take the run lock first.
+        const liveClaim = await transaction.executionOperation.findFirst({
+          where: { ...operation, id: admission.claimId, state: 'IN_FLIGHT', requestSha256: queryKey },
+          select: { id: true },
+        });
+        if (!liveClaim) throw ApplicationFailure.nonRetryable('DISCOVERY_QUERY_CLAIM_CLOSED', 'DISCOVERY_QUERY_CLAIM_CLOSED');
+        const loss = queryLossFromStats(isPlainRecord(lockedRun.stats) ? lockedRun.stats : {});
+        for (const rejection of routeRejections) {
+          countLoss(sourceLoss(loss, sourceClass, rejection.candidateRef), 'skipped', rejection.rejectReason);
+        }
+        if (adapters.length === 0) recordSkippedQuery(loss, sourceClass, leaseStop ? 'LEASE_STOP' : skipReason());
         let totalCost = 0;
         let duplicateCount = 0;
         let acceptedCount = 0;
@@ -1193,7 +1206,9 @@ export function createDiscoveryActivities(deps: {
         const providersHit: string[] = [];
         const providerYields: Array<{ providerKey: string; recordCount: number; costCents: number }> = [];
         for (const [index, item] of settled.entries()) {
+          const row = sourceLoss(loss, sourceClass, adapters[index]!.key);
           if (item.status === 'rejected') {
+            countLoss(row, 'skipped', item.reason instanceof ToolPolicyDenied ? 'TOOL_POLICY_DENIED' : 'PROVIDER_FAILED');
             // Control failures have already been rethrown. This source was routed but denied before dispatch.
             if (item.reason instanceof ToolPolicyDenied) {
               const providerKey = adapters[index]!.key;
@@ -1203,6 +1218,8 @@ export function createDiscoveryActivities(deps: {
             continue;
           }
           const { key, r } = item.value;
+          if (lostProviders.includes(index)) countLoss(row, 'skipped', 'PROVIDER_UNREPLAYABLE');
+          else recordProviderLoss(row, r);
           providersObserved.push(key);
           if (r.records.length > 0) providersHit.push(key);
           const prepared = prepareRawSourceBatch({
@@ -1273,7 +1290,7 @@ export function createDiscoveryActivities(deps: {
         );
         await transaction.discoveryRun.update({
           where: { id: args.runId },
-          data: { stats: stats as Prisma.InputJsonValue },
+          data: { stats: { ...stats, queryLoss: loss } as unknown as Prisma.InputJsonValue },
         });
         if (providerYields.length > 0) {
           await transaction.usageLedger.create({
@@ -3161,17 +3178,64 @@ export function createDiscoveryActivities(deps: {
     async canonicalizeRun(args: DiscoveryActivityInput & {
       workspaceId: string;
       runId: string;
-    }): Promise<{ companies: number; suppressed: number; poolCap?: { cap: number; skipped: number } }> {
-      await requireRun(args);
-      const proof = await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
-        tx.$queryRaw<Array<{ covered: boolean }>>`
-          SELECT public.attest_customer_discovery_query_coverage_v1(${args.workspaceId}::uuid, ${args.runId}::uuid) AS covered
-        `,
-      );
-      if (proof[0]?.covered !== true) {
+      exhaustedQueries?: ExhaustedQuery[];
+    }): Promise<{ companies: number; suppressed: number; poolCap?: { cap: number; skipped: number }; recoveredQueries?: DiscoveryQueryExecutionResult[] }> {
+      const { context, queries } = await loadDiscoveryOperationContext(deps.prisma, args);
+      const plan = (queries as unknown as PlanQuery[]).sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99));
+      const keys = plan.map((query, queryOrdinal) => discoveryQueryKey({ runId: args.runId, planId: context.planId, queryOrdinal, query }));
+      const exhausted = args.exhaustedQueries ?? [];
+      if (!Array.isArray(exhausted) || exhausted.length > plan.length ||
+          exhausted.some(q => !q || !Number.isInteger(q.ordinal) || !plan[q.ordinal] || !EXHAUSTION_REASONS.includes(q.reason)) ||
+          new Set(exhausted.map(q => q.ordinal)).size !== exhausted.length) {
+        invalidDiscoveryQueryReceiptIdentity();
+      }
+      const percent = process.env.DISCOVERY_MAX_ABANDONED_QUERY_PERCENT ?? '30';
+      if (!/^(?:0|[1-9][0-9]?|100)$/u.test(percent)) throw new Error('DISCOVERY_MAX_ABANDONED_QUERY_PERCENT_INVALID');
+      const proof = await deps.prisma.withWorkspace(args.workspaceId, async tx => {
+        const run = await lockDiscoveryRunReceiptState(tx, { runId: args.runId, planId: context.planId });
+        if (run.status !== 'RUNNING') throw ApplicationFailure.nonRetryable('DISCOVERY_RUN_NOT_ACTIVE', 'DISCOVERY_RUN_NOT_ACTIVE');
+        const stats = isPlainRecord(run.stats) ? run.stats : {};
+        const loss = queryLossFromStats(stats);
+        for (const { ordinal, reason } of exhausted) {
+          const key = keys[ordinal]!;
+          const closed = await tx.executionOperation.updateMany({
+            where: { workspaceId: args.workspaceId, subjectId: args.runId, attemptId: args.runId,
+              producer: 'discovery.execute_query', operationKey: key, requestSha256: key, state: 'IN_FLIGHT' },
+            data: { state: 'ABANDONED' },
+          });
+          if (closed.count === 1) {
+            countLoss(sourceLoss(loss, plan[ordinal]!.source_class, null), 'abandoned', reason);
+            loss.abandonedQueries++;
+          }
+        }
+        // Commit the loss even if the coverage limit below rejects this run.
+        await tx.discoveryRun.update({ where: { id: args.runId },
+          data: { stats: { ...stats, queryLoss: loss } as unknown as Prisma.InputJsonValue } });
+        const rows = await tx.$queryRaw<{ ordinal: number; outcome: string; digest: string | null; result: Prisma.JsonValue }[]>`
+          SELECT * FROM public.read_customer_discovery_query_coverage_v2(
+            ${args.workspaceId}::uuid, ${args.runId}::uuid, ${keys}::text[])
+        `;
+        const recovered: DiscoveryQueryExecutionResult[] = [];
+        const failedOrdinals = new Set(exhausted.map(q => q.ordinal));
+        let acked = 0;
+        let abandoned = 0;
+        for (const row of rows) {
+          if (row.outcome === 'ABANDONED' && failedOrdinals.has(row.ordinal)) abandoned++;
+          if (row.outcome !== 'ACKED') continue;
+          const receipt = parseDiscoveryQueryReceipt(isPlainRecord(row.result) ? row.result.receipt : null);
+          if (receipt.sourceClass !== plan[row.ordinal]!.source_class || canonicalDigest(receipt) !== row.digest) {
+            throw new ExecutionControlError('DISCOVERY_QUERY_RECEIPT_INTEGRITY_HOLD');
+          }
+          acked++;
+          if (failedOrdinals.has(row.ordinal)) recovered.push({ ...executionResult(receipt), ...readQueryCompletion(row.result) });
+        }
+        return { covered: acked > 0 && acked + abandoned === plan.length && abandoned * 100 <= plan.length * Number(percent), recovered };
+      }, DISCOVERY_RAW_INGEST_TX_OPTIONS);
+      if (!proof.covered) {
         throw ApplicationFailure.nonRetryable('DISCOVERY_QUERY_COVERAGE_INCOMPLETE', 'DISCOVERY_QUERY_COVERAGE_INCOMPLETE');
       }
-      return canonicalizeLegacyDiscoveryRun(args);
+      const result = await canonicalizeLegacyDiscoveryRun(args);
+      return proof.recovered.length ? { ...result, recoveredQueries: proof.recovered } : result;
     },
   };
 }
