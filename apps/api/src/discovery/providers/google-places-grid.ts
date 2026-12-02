@@ -1,3 +1,4 @@
+import { anchorProductSearch, hasSolarProduct, productSearchAnchors, productTerms, readProductIntent, withProductIntent, type ProductIntent } from '../product-intent';
 /**
  * Google Maps Places API「目标国重点城市 × 行业类目」多语种网格规划器（纯函数，无 I/O）。
  *
@@ -169,10 +170,6 @@ const NON_COMPANY_DOMAINS: ReadonlySet<string> = new Set([
   'glassdoor.com', 'indeed.com', 'stepstone.de', 'kununu.com',
 ]);
 
-const SOLAR_SIGNAL_RE =
-  /solar|photovolta|fotovolta|zonnepanel|zonne-energ|fotowolta|pv[\s-]|hjt|topcon|bess|inverter|wechs?elrichter|solaranlag|solarteur|energie\s+solaire|güneş\s+enerj|太陽光|태양광|光伏|太阳能|逆变器|储能|组件/iu;
-const ELECTRICAL_SIGNAL_RE =
-  /electr|elektro|elettric|eléctric|électri|elektrycz|switchgear|电气|电工|配电|低压/iu;
 const INSTALLER_SIGNAL_RE =
   /installat|install|montag|solarteur|施工|安装|설치|lắp\s+đặt|ติดตั้ง|kurulum/iu;
 const EPC_SIGNAL_RE = /\bepc\b|工程总包|总包|turnkey|projektentwickl|contratista|wykonawc/iu;
@@ -228,7 +225,7 @@ export function selectGooglePlacesKeyCities(
   return picked;
 }
 
-/** 识别查询是否命中光伏/电气渠道场景，并按意图排序三类核心渠道词。 */
+/** 光伏渠道词由确认产品触发，行业和搜索词只用于排列角色。 */
 export function detectSolarChannelCategories(
   query: Pick<CompanyDiscoveryQuery, 'keywords' | 'filters'>,
 ): SolarChannelCategory[] {
@@ -241,9 +238,7 @@ export function detectSolarChannelCategories(
     ...stringList(filters.trade_side),
     ...stringList(filters.business_model),
   ].join(' ');
-  const isSolar = SOLAR_SIGNAL_RE.test(corpus);
-  const isElectrical = ELECTRICAL_SIGNAL_RE.test(corpus);
-  if (!isSolar && !isElectrical) return [];
+  if (!hasSolarProduct(readProductIntent(filters).confirmed_products)) return [];
 
   const ordered: SolarChannelCategory[] = [];
   const add = (cat: SolarChannelCategory): void => {
@@ -252,15 +247,9 @@ export function detectSolarChannelCategories(
   if (DISTRIBUTOR_SIGNAL_RE.test(corpus)) add('electrical_distributor');
   if (EPC_SIGNAL_RE.test(corpus)) add('solar_epc');
   if (INSTALLER_SIGNAL_RE.test(corpus)) add('pv_installer');
-  if (isSolar) {
-    add('pv_installer');
-    add('solar_epc');
-    add('electrical_distributor');
-  } else {
-    add('electrical_distributor');
-    add('solar_epc');
-    add('pv_installer');
-  }
+  add('pv_installer');
+  add('solar_epc');
+  add('electrical_distributor');
   return ordered;
 }
 
@@ -273,25 +262,19 @@ export function resolveGooglePlacesCoverageFill(input: {
   readonly industry: string | undefined;
   readonly tradeSide: string | null;
   readonly borrowedKeywords: readonly string[];
+  readonly productIntent: ProductIntent;
 }): Readonly<{ cities: readonly string[]; keywords: readonly string[] }> {
   const iso = input.countryIso2?.trim().toUpperCase();
   const cities = selectGooglePlacesKeyCities(iso, {}, MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_PER_QUERY);
-  const language = searchLanguageFor({ filters: iso ? { country: iso } : {} });
-  const categories = detectSolarChannelCategories({
+  const query = withProductIntent({
     keywords: [...input.borrowedKeywords],
     filters: {
+      ...(iso ? { country: iso } : {}),
       ...(input.industry ? { industry: input.industry } : {}),
       ...(input.tradeSide ? { trade_side: input.tradeSide } : {}),
     },
-  });
-  if (categories.length > 0) {
-    const vocab = SOLAR_CATEGORY_TERMS[language] ?? SOLAR_CATEGORY_TERMS.en;
-    return {
-      cities,
-      keywords: categories.map((category) => vocab[category]),
-    };
-  }
-  return { cities, keywords: [...input.borrowedKeywords] };
+  }, input.productIntent, 'google_places');
+  return { cities, keywords: localizedBaseCategoryTerms(query, searchLanguageFor(query)) };
 }
 
 function localizedBaseCategoryTerms(
@@ -302,17 +285,19 @@ function localizedBaseCategoryTerms(
   const solarCategories = detectSolarChannelCategories(query);
   if (solarCategories.length > 0) {
     const vocab = SOLAR_CATEGORY_TERMS[language] ?? SOLAR_CATEGORY_TERMS.en;
-    return solarCategories.map((category) => vocab[category]);
+    const anchors = productSearchAnchors(query);
+    return solarCategories.map((category) => anchorProductSearch(vocab[category], anchors));
   }
-  const usable = searchableTerms(
-    [
-      ...(query.keywords ?? []),
-      ...stringList(filters.industry),
-      ...stringList(filters.sub_industry),
-      ...stringList(filters.product),
-    ],
-    language,
-  );
+  const anchors = productSearchAnchors(query);
+  const legacyTerms = [
+    ...(query.keywords ?? []),
+    ...stringList(filters.industry),
+    ...stringList(filters.sub_industry),
+    ...stringList(filters.product),
+  ].filter((term) => !hasSolarProduct([term]) && !EPC_SIGNAL_RE.test(term));
+  const usable = anchors.length
+    ? productTerms([...(query.keywords ?? []), ...anchors])
+    : searchableTerms(legacyTerms, language);
   const roleTerm = tradeRoleTerms(tradeRoleFor(query), language)[0];
   const deduped: string[] = [];
   for (const raw of usable) {
@@ -348,7 +333,9 @@ export function buildGooglePlacesDiscoveryQueries(
   const filters = query.filters ?? {};
   const language = searchLanguageFor(query);
   const countryIso = targetCountryCodes(query)[0]?.toUpperCase();
-  const categories = localizedBaseCategoryTerms(query, language);
+  const categories = localizedBaseCategoryTerms(
+    withProductIntent(query, readProductIntent(filters), 'google_places'), language,
+  );
   if (categories.length === 0) return [];
 
   const cities = selectGooglePlacesKeyCities(countryIso, filters, cap);

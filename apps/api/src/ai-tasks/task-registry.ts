@@ -289,6 +289,12 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
         business_model: MODEL_FACT_VALUE,
         end_markets: MODEL_FACT_VALUE,
         product: MODEL_FACT_VALUE,
+        direct_product_synonyms: boundedArray(12, boundedString(200, {
+          description: '已确认产品的直接同义词或目标市场译名。同一种商品的叫法，禁止写其应用设备、配件、上位行业或买家角色。',
+        })),
+        adjacent_applications: boundedArray(12, boundedString(200, {
+          description: '相邻设备和配套应用，单列作机会线索。例如冷水机的应用是激光设备。',
+        })),
         trade_side: MODEL_FACT_VALUE,
       }, [], { description: '目标公司属性：行业/规模/地区/技术等' }),
       pain_points: boundedArray(8, boundedString(2000)),
@@ -525,6 +531,8 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
           website: boundedString(2048, { description: '官网 URL 或域名（仅当页面出现）' }),
           location: boundedString(500, { description: '城市/国家（仅当页面出现）' }),
           detail_url: boundedString(2048, { description: '该公司在名录内的详情页链接（仅当页面出现）' }),
+          product_evidence: boundedString(300, { description: '该成员在售或经营产品的原文短句' }),
+          sales_role_evidence: boundedString(300, { description: '该成员销售或经营角色的原文短句' }),
         }, ['name'])),
         description: '页面中列出的公司（去重）',
       },
@@ -659,7 +667,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
         }),
         keywords: {
           ...boundedArray(32, boundedString(200)),
-          description: '检索关键词：用目标市场的语言书写，可给多个本地同义词，不要用中文',
+          description: '检索关键词：用目标市场的语言书写，每个关键词保留 confirmed_products 或其直接同义词，禁止把相邻应用当成产品。',
         },
         rationale: boundedString(4000, { description: '为什么选这个源、这些条件' }),
         priority: {

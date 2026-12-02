@@ -1,3 +1,5 @@
+import { hasProductTerm, productSearchAnchors } from '../product-intent';
+import { validGenericExternalId } from '../raw-source-external-id';
 import { normalizeCompanyNameTypography } from '../company-name-format';
 import { selectAssociationDirectories } from '../association-directory-catalog';
 import {
@@ -7,7 +9,7 @@ import {
   normalizeDirectoryWebsiteDomain,
   resolveDirectoryCompanyCountry,
 } from '../directory-record-cleaner';
-import { isStableSafeHttpsUrl } from '../raw-source-provider-normalizer';
+import { stableSourcePageUrl } from '../source-payload-mapping';
 import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import {
@@ -73,6 +75,8 @@ import {
   searchLanguageFor,
   searchableTerms,
   targetCountryCodes,
+  tradeRoleFor,
+  tradeRoleTerms,
   type SearchLanguage,
 } from '../search-localization';
 
@@ -155,11 +159,19 @@ function policyOutcome(denied: readonly string[]): DiscoveryResult['outcome'] {
   return { errorClass: 'EMPTY_RESULT', reasonCode: issues[0]![0], issues: issues.map(([code, n]) => `${code}:${n}`) };
 }
 
+interface DirectoryMember {
+  name: string;
+  website?: string;
+  location?: string;
+  detail_url?: string;
+  product_evidence?: string;
+  sales_role_evidence?: string;
+}
+
 interface ExtractedList {
   is_directory: boolean;
   list_kind?: string;
-  companies?: { name: string; website?: string; location?: string; detail_url?: string;
-  }[];
+  companies?: DirectoryMember[];
   has_next_page?: boolean;
 }
 
@@ -267,7 +279,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         minedItems.push(...result.records);
       }
     }
-    const deduped = dedupeDirectoryRecords(minedItems);
+    const deduped = dedupeDirectoryRecords(minedItems).slice(0, query.limit);
     const records = deduped.map((item) => item.record);
     const collectorIndexes = new Map<DiscoveryCompanyReceiptCollector, number[]>();
     deduped.forEach((item, recordIndex) => {
@@ -506,8 +518,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         if (page === 0) this.log(`${pageUrl}: not a directory (llm)`);
         break; // 首页就不是名录 → 放弃；翻页中途变样 → 停
       }
+      const selection = selectDirectoryListingMembers(extracted.companies, query, sourceUrl, text);
       const sourceDomain = normalizeDomain(sourceUrl) ?? '';
-      for (const c of extracted.companies) {
+      for (const c of selection.members) {
         const cleanedName = cleanDirectoryCompanyName(c.name);
         if (!cleanedName) continue;
         const cleanedDomain = normalizeDirectoryWebsiteDomain(c.website, sourceDomain);
@@ -526,14 +539,15 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
             name: cleanedName,
             website: cleanedDomain ?? undefined,
           },
-          listKind: extracted.list_kind,
           pageUrl: sourceUrl,
           sourceClass: query.sourceClass,
         });
         out.push(Object.freeze({ record: mapped, collector: extraction.collector }));
       }
       this.log(`✓ ${pageUrl}: +${out.length} cleaned companies (raw ${extracted.companies.length}, page ${page + 1})`);
-      pageUrl = extracted.has_next_page ? nextPageLink(text, sourceUrl, visited) : null;
+      pageUrl = extracted.has_next_page && selection.expand && out.length < query.limit
+        ? nextPageLink(text, sourceUrl, visited)
+        : null;
       page += 1;
     }
     if (retrying) deferrals.dropped += 1;
@@ -572,7 +586,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           prompt: `目标画像（仅用于相关性判断，禁止照抄进字段）：${JSON.stringify({
             filters: query.filters,
             keywords: query.keywords,
-          }).slice(0, 800)}\n\n名录页文本（URL: ${url}）：\n${wrapUntrustedWebContent(url, text)}`,
+          }).slice(0, 3200)}\n保持页面成员原顺序，先抽查前八个成员。逐个成员只引用页面中与该公司直接关联的产品、销售角色及所在地。product_evidence 与 sales_role_evidence 都是网页中不含个人姓名或联系方式的公司级原文，缺失就省略。禁止将协会主题、名录主办方信息或市场过滤值填为成员证据。\n\n名录页文本（URL: ${url}）：\n${wrapUntrustedWebContent(url, text)}`,
           system: withUntrustedWebContentGuard(contract?.description),
           model: contract?.model,
           schema: contract?.outputSchema ?? {
@@ -621,24 +635,6 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
   }
 }
 
-/** 若 detail_url 不满足稳定 URL 契约（含查询串/锚点/端口/电话样路径等），
- *  丢弃该字段而不是拒绝整条记录：detail_url 是可选的富化字段，
- *  名录列表页常给带长数字 ID 的详情链接，会被 CONTACT_LIKE_PHONE 判为电话样文本
- *  （2026-11-07 实测：51 条记录因此整条被 normalize 拒绝）。 */
-function sanitizeDetailUrl(raw: string | undefined): string | undefined {
-  if (!raw) return undefined;
-  try {
-    const parsed = new URL(raw);
-    if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') return undefined;
-    parsed.search = '';
-    parsed.hash = '';
-    const candidate = parsed.toString();
-    return isStableSafeHttpsUrl(candidate) ? candidate : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 export function mapDirectoryCompanyToRecord(args: {
   company: {
     name: string;
@@ -646,11 +642,11 @@ export function mapDirectoryCompanyToRecord(args: {
     location?: string;
     detail_url?: string;
   };
-  listKind?: string;
   pageUrl: string;
   sourceClass: SourceClass;
 }): ProviderCompanyRecord {
-  const sourceDomain = normalizeDomain(args.pageUrl) ?? '';
+  const sourceUrl = stableSourcePageUrl(args.pageUrl) ?? args.pageUrl;
+  const sourceDomain = normalizeDomain(sourceUrl) ?? '';
   const name =
     cleanDirectoryCompanyName(args.company.name) ??
     normalizeCompanyNameTypography(args.company.name);
@@ -660,23 +656,23 @@ export function mapDirectoryCompanyToRecord(args: {
     pageUrl: args.pageUrl,
     sourceDirectoryDomain: sourceDomain,
   });
+  const externalId = domain ? `directory:${domain}` : `directory:${sourceDomain}:${slug(name)}`;
+  const detailUrl = stableSourcePageUrl(args.company.detail_url);
   return {
-    externalId: domain
-      ? `directory:${domain}`
-      : `directory:${sourceDomain}:${slug(name)}`,
-    // Match public-web typography rules before unchanged Raw validation (strips ™/®/quotes, collapses dashes).
+    externalId: !domain && !validGenericExternalId(externalId)
+      ? `directory:${sourceDomain}:h${createHash('sha256').update(name).digest('hex')}`
+      : externalId,
     name,
     domain,
     ...(country ? { country } : {}),
     attributes: {
-      source_kind: args.listKind ?? 'directory',
+      source_kind: 'directory',
       source_directory: sourceDomain,
-      listing_location: args.company.location ?? null,
-      detail_url: sanitizeDetailUrl(args.company.detail_url) ?? null,
+      ...(detailUrl ? { detail_url: detailUrl } : {}),
       source_class: args.sourceClass,
     },
     provenance: {
-      sourceUrl: args.pageUrl,
+      sourceUrl,
       fetchedAt: new Date().toISOString(),
       contentHash: createHash('sha256')
         .update(`${args.pageUrl}:${name}`)
@@ -686,6 +682,49 @@ export function mapDirectoryCompanyToRecord(args: {
   };
 }
 
+const DIRECTORY_MEMBER_SAMPLE = 8;
+const SCOPED_DIRECTORY_PILOT_LIMIT = 20;
+
+/** Assess a bounded sample before admitting the rest of the page or following pagination. */
+export function selectDirectoryListingMembers(
+  members: readonly DirectoryMember[],
+  query: Pick<CompanyDiscoveryQuery, 'filters'>,
+  sourceUrl: string,
+  pageText: string,
+): { members: readonly DirectoryMember[]; expand: boolean } {
+  const anchors = productSearchAnchors(query);
+  if (!anchors.length) return { members, expand: true };
+  const countries = targetCountryCodes(query).map((country) => country.toUpperCase());
+  const roles = tradeRoleTerms(tradeRoleFor(query), searchLanguageFor(query));
+  const page = pageText.toLowerCase().replace(/\s+/gu, ' ');
+  const quotesPage = (quote: string | undefined): quote is string =>
+    !!quote?.trim() && page.includes(quote.toLowerCase().replace(/\s+/gu, ' ').trim());
+  const matches = (member: DirectoryMember): boolean => {
+    const country = resolveDirectoryCompanyCountry({ location: member.location });
+    return quotesPage(member.product_evidence) && hasProductTerm(member.product_evidence, anchors) &&
+      (!roles.length || (quotesPage(member.sales_role_evidence) && hasProductTerm(member.sales_role_evidence, roles))) &&
+      (!countries.length || (quotesPage(member.location) && !!country && countries.includes(country)));
+  };
+  const found = members.slice(0, DIRECTORY_MEMBER_SAMPLE).filter(matches);
+  if (found.length >= 2) return { members: members.filter(matches), expand: true };
+
+  // BCAS is a product-specific UK directory. Its member cards omit trading
+  // role details, so retain a bounded group for downstream verification.
+  const source = stableSourcePageUrl(sourceUrl);
+  if ((source === 'https://bcas.org.uk/directory/' || source === 'https://www.bcas.org.uk/directory/') &&
+      countries.length === 1 && countries[0] === 'GB' &&
+      anchors.some((term) => /air compressor|compressed air|空压机/iu.test(term))) {
+    return {
+      members: members.filter((member) => {
+        const country = resolveDirectoryCompanyCountry({ location: member.location });
+        return !country || country === 'GB';
+      }).slice(0, SCOPED_DIRECTORY_PILOT_LIMIT),
+      expand: false,
+    };
+  }
+  return { members: found, expand: false };
+}
+
 /** 按目标市场与行业词挑选已批准的行业协会会员名录入口 URL（供 findListings 优先直通准入）。 */
 export function selectApprovedAssociationDirectoryUrls(query: CompanyDiscoveryQuery): string[] {
   if (searchLanguageFor(query) === 'zh') return [];
@@ -693,7 +732,7 @@ export function selectApprovedAssociationDirectoryUrls(query: CompanyDiscoveryQu
   const arr = (v: unknown): string[] =>
     Array.isArray(v) ? v.map(String) : v == null ? [] : [String(v)];
   const matched = selectAssociationDirectories({
-    industryTerms: [...arr(f.industry), ...arr(f.sub_industry)],
+    industryTerms: productSearchAnchors(query).length ? [] : [...arr(f.industry), ...arr(f.sub_industry)],
     keywords: query.keywords ?? [],
     countries: targetCountryCodes(query).map((code) => code.toUpperCase()),
     regions: arr(f.region),
@@ -713,6 +752,7 @@ export function buildDirectorySearches(query: CompanyDiscoveryQuery): string[] {
   const f = query.filters ?? {};
   const arr = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : v == null ? [] : [String(v)]);
   const rawIndustries = [...arr(f.industry), ...arr(f.sub_industry)];
+  const anchors = productSearchAnchors(query);
   const rawKeywords = query.keywords ?? [];
   const language = searchLanguageFor(query);
   // 主题词的语言化过滤只对 zh 启用：其它市场规划器可能合法地给拉丁主题词（如 "pumps" 对
@@ -720,7 +760,7 @@ export function buildDirectorySearches(query: CompanyDiscoveryQuery): string[] {
   const topicLanguage = language === 'zh' ? language : undefined;
   const industries = searchableTerms(rawIndustries, topicLanguage).slice(0, 2);
   const keywords = searchableTerms(rawKeywords, topicLanguage).slice(0, 2);
-  if (!industries.length && !keywords.length && (rawIndustries.length || rawKeywords.length)) return [];
+  if (!anchors.length && !industries.length && !keywords.length && (rawIndustries.length || rawKeywords.length)) return [];
   // 地区词：zh 市场保留中文地区/国家词（珠三角、中国）；其它语言维持旧行为
   // （中文地区词让位给可写的拉丁国家词或目标国当地名）。
   const region = (language === 'zh' ? searchableTerms(arr(f.region), 'zh')[0] : searchableTerms(arr(f.region))[0])
@@ -728,7 +768,10 @@ export function buildDirectorySearches(query: CompanyDiscoveryQuery): string[] {
     ?? searchCountryName(query);
   const geographyGiven = [...arr(f.region), ...arr(f.country)].some((value) => value.trim().length > 0);
   if (region === undefined && geographyGiven) return [];
-  const topic = [...new Set([industries[0] ?? keywords[0] ?? 'manufacturing', ...keywords.slice(0, 1)])]
+  const role = tradeRoleTerms(tradeRoleFor(query), language)[0];
+  const topic = [...new Set(anchors.length
+    ? [rawKeywords.find((term) => hasProductTerm(term, anchors)) ?? anchors[0], role]
+    : [industries[0] ?? keywords[0] ?? 'manufacturing', ...keywords.slice(0, 1)])]
     .join(' ')
     .trim();
 
@@ -741,7 +784,7 @@ export function buildDirectorySearches(query: CompanyDiscoveryQuery): string[] {
 
   // 匹配全球 20 个旗舰展会目录（Intersolar / KEY Energy / RE+ / ProPak 等），按目标国优先注入至多 2 条参展商检索
   // 中文国内市场（language === 'zh'）保持纯中文目录意图串，不混入英文展会检索。
-  const catalogFairs = language === 'zh'
+  const catalogFairs = language === 'zh' || anchors.length
     ? []
     : selectCatalogFairs({
         industryTerms: [...industries, ...rawIndustries],
@@ -817,6 +860,7 @@ export function nextPageLink(
 /** 选出与当前查询匹配且已通过合规审核（robots A + license + tosUrl）的展会展商页直抓 URL（至多 2 个）。 */
 export function selectDirectTradeFairUrls(query: CompanyDiscoveryQuery, limit = 2): string[] {
   if (searchLanguageFor(query) === 'zh') return [];
+  if (productSearchAnchors(query).length) return [];
   const f = query.filters ?? {};
   const arr = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : v == null ? [] : [String(v)]);
   const rawIndustries = [...arr(f.industry), ...arr(f.sub_industry)];

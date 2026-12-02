@@ -1,3 +1,5 @@
+import { keepControlledTerms } from '../source-payload-mapping';
+import { anchorProductSearch, productSearchAnchors } from '../product-intent';
 import { normalizeCompanyNameTypography as companyName } from '../company-name-format';
 import { readBuyerProcurementScenario } from '../buyer-procurement-scenarios';
 import { createHash } from 'node:crypto';
@@ -63,7 +65,7 @@ import {
   MAX_PUBLIC_WEB_CONTACT_LINKED_PAGES,
   MAX_PUBLIC_WEB_DOMAINS_PER_QUERY,
 } from '../execution-envelope';
-import { isContactFreeText, isControlledBusinessTerm, isStableSafeHttpsUrl } from '../raw-source-provider-normalizer';
+import { isContactFreeText, isStableSafeHttpsUrl } from '../raw-source-provider-normalizer';
 import { COUNTRY_ISO, lookupCountryIso } from '../vocab';
 import { sanitizeEvidenceUrl } from '../../common/evidence-ref';
 import {
@@ -118,8 +120,6 @@ const MAX_HITS_PER_DOMAIN = 3;
 const MAX_DOCUMENT_HITS_PER_DOMAIN = 20;
 const MAX_DOCUMENT_TITLE_CHARS = 160;
 const MAX_SEARCH_EVIDENCE_CHARS = 4_000;
-/** Raw governance stores at most 20 products and 20 keywords (TypeScript boundary and database writer alike). */
-const MAX_RAW_TERMS = 20;
 
 export type PublicWebSearchHit = Readonly<{ url: string; title: string; document?: true }>;
 
@@ -738,26 +738,6 @@ function countryIso(country: string | undefined): string | undefined {
 }
 
 /**
- * Products or keywords as Raw stores them. Raw only accepts terms made entirely of its controlled business
- * vocabulary (`isControlledBusinessTerm`, a data-minimisation control that is not widened here) and rejects
- * the whole record for one other term, so the rest (German product names, "submersible") is dropped here.
- * Words are rejoined with single spaces: "centrifugal-pumps" becomes "centrifugal pumps", and a stray
- * leading or trailing "-" or "_", which the database writer's term check reads as an empty word, goes.
- * Case-insensitive duplicates are dropped; at most 20 terms are kept.
- */
-function keepControlledTerms(terms: readonly unknown[] | undefined): string[] {
-  const kept = new Map<string, string>();
-  for (const term of terms ?? []) {
-    if (kept.size === MAX_RAW_TERMS) break;
-    if (typeof term !== 'string') continue;
-    const words = term.normalize('NFKC').split(/[\s_-]+/u).filter(Boolean).join(' ');
-    const key = words.toLowerCase();
-    if (!kept.has(key) && isControlledBusinessTerm(words)) kept.set(key, words);
-  }
-  return [...kept.values()];
-}
-
-/**
  * Preserve the original safe URL of an actual same-company detail page. The
  * canonical company domain is a separate identity; the sole host alias here
  * is one leading www, matching Raw source-policy site normalization.
@@ -1015,9 +995,10 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   const arr = (v: unknown): string[] => (Array.isArray(v) ? v.map(String) : v == null ? [] : [String(v)]);
   const language = searchLanguageFor(query);
   const industries = searchableTerms([...arr(f.industry), ...arr(f.sub_industry)], language).slice(0, 2);
-  const products = searchableTerms(arr(f.product), language).slice(0, 2);
+  const anchors = productSearchAnchors(query);
+  const products = anchors.length > 0 ? anchors.slice(0, 2) : searchableTerms(arr(f.product), language).slice(0, 2);
   const keywords = searchableTerms(query.keywords ?? [], language).slice(0, 3);
-  const terms = [...keywords, ...products, ...industries]
+  const terms = [...keywords, ...products, ...(anchors.length ? [] : industries)]
     .map((t) => t.trim())
     .filter((t, i, a) => t.length > 0 && a.indexOf(t) === i);
   const roleTerms = tradeRoleTerms(tradeRoleFor(query), language);
@@ -1029,18 +1010,22 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
     maxQueries: MAX_SEARCHES_PER_QUERY,
   })
     .map((q) => q.trim())
+    .filter(Boolean)
+    .map((q) => anchorProductSearch(q, anchors))
     .filter((q, i, a) => q.length > 3 && a.indexOf(q) === i);
   if (!terms.length) return sniperQueries.slice(0, MAX_SEARCHES_PER_QUERY);
 
   const scenario = readBuyerProcurementScenario(f);
   const baseQueries = (
     scenario === 'factory_direct' || scenario === 'equipment_integration'
-      ? keywords.slice(0, 2)
+      ? (keywords.length ? keywords : products).slice(0, 2)
       : roleTerms.length
         ? roleTerms.map((role, i) => `${terms[i % terms.length]} ${role}`)
         : [terms.slice(0, 2).join(' '), terms[2] ?? '']
   )
     .map((q) => q.trim())
+    .filter(Boolean)
+    .map((q) => anchorProductSearch(q, anchors))
     .filter((q, i, a) => q.length > 3 && a.indexOf(q) === i);
 
   if (sniperQueries.length === 0) return baseQueries.slice(0, MAX_SEARCHES_PER_QUERY);
