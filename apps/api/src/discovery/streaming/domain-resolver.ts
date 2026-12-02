@@ -14,7 +14,7 @@ import {
   type StreamingCompanyExtraction,
 } from './raw-http-extractor';
 import {
-  projectEntityGraphToObjectiveProfile,
+  projectEntityGraphToObjectiveProfile, isWafOrStubWebsiteSummary,
   type EntityGraphFact,
   type FreshnessTier,
 } from '../../shared-facts';
@@ -64,6 +64,7 @@ export type MissingDomainResolutionSource = 'existing' | 'attributes' | 'searxng
 export interface SearchResultCandidate {
   readonly url: string;
   readonly title?: string;
+  readonly businessTerms?: readonly string[];
 }
 
 export interface DomainResolverPackContext {
@@ -634,16 +635,17 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     );
     if (!extraction || !usable) {
       const summary = preFetch.fallbackSummary ?? preFetch.fact?.websiteSummary;
-      if (resolved.source === 'existing' && summary) return { ...empty, domain: effectiveDomain, domainResolutionSource: resolved.source,
+      if (resolved.source === 'existing' && summary && !isWafOrStubWebsiteSummary(summary)) return { ...empty, domain: effectiveDomain, domainResolutionSource: resolved.source,
         evidenceLimit: 'SHARED_FACTS_FALLBACK', fallbackText: summary, boundCompany, sharedFactHit: true };
       let text = '';
       try {
         const result = await withFetchDeadline(input.stages?.cancellation, withinWebsiteBudget(4_000), (signal) => input.broker.invoke<
-          { q: string }, { results: SearchResultCandidate[] }>('searxng.search', { q: 'site:' + effectiveDomain + ' ' + input.company.name.slice(0, 160) },
+          { q: string; summaryDomain: string }, { results: SearchResultCandidate[] }>('searxng.search', { summaryDomain: effectiveDomain, q: 'site:' + effectiveDomain + ' ' + input.company.name.slice(0, 160) },
           { workspaceId: input.workspaceId, runId: input.runId, correlationId: input.companyId + ':l1-summary',
             taskContractId: 'discovery.extract_company', purpose: 'discovery', authorizeExternalAction, signal }));
         text = (result.data.results ?? []).filter(r => isCompanyWebsitePageUrl(r.url, effectiveDomain)).slice(0, 3)
-          .map(r => r.title?.slice(0, 200)).filter(Boolean).join(' | ');
+          .map(r => [r.title?.slice(0, 200), ...(r.businessTerms ?? [])].filter(Boolean).join(' · '))
+          .filter(t => t && !isWafOrStubWebsiteSummary(t)).join(' | ');
       } catch (err) {
         input.stages?.cancellation?.throwIfAborted();
         if (shouldRethrowBrokerError(err)) throw err;

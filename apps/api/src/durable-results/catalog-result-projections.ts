@@ -1,3 +1,4 @@
+import { SEARCH_SUMMARY_TERMS } from '../discovery/streaming/search-summary';
 import { types } from 'node:util';
 import { arraySchema, numberSchema, objectSchema, stringSchema, toolResultSchema, type JsonSchema } from './catalog-result-projection-schema';
 import { socialSearchExaPeopleProjection, socialSearchSerperProjection } from './social-search-result-projection';
@@ -253,7 +254,11 @@ const searxData = (value: unknown) => mapClosedRecord(value, ['results'], ['resu
   results: (results) => mapArray(results, (item) => mapClosedRecord(item, SEARX_RESULT_KEYS, ['url'])),
 });
 const searchResultDefinition = (schema: TypedProjectionSchema) => definition(schema, searxResultsSchema, searxData);
-const searxDefinition = searchResultDefinition('searxng-search/v1');
+const searxDefinition = definition('searxng-search/v1',
+  objectSchema({ results: arraySchema(20, objectSchema({ url: stringSchema(2048), title: stringSchema(2000),
+    businessTerms: arraySchema(SEARCH_SUMMARY_TERMS.length, stringSchema(32, { enum: [...SEARCH_SUMMARY_TERMS] })) }, ['url'])) }, ['results']),
+  value => mapClosedRecord(value, ['results'], ['results'], { results: rows => mapArray(rows, row =>
+    mapClosedRecord(row, [...SEARX_RESULT_KEYS, 'businessTerms'], ['url'], { businessTerms: mapStringArray })) }));
 const socialSearchDefinition = searchResultDefinition('social-search/v1');
 
 /** social.fetch 的持久形态：{url, status, text(≤36k chars)}——PERSONAL_DATA 页面抓取投影。 */
