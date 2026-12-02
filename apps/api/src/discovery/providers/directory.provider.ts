@@ -1,9 +1,11 @@
+import { isContactFreeText } from '../raw-source-provider-normalizer';
 import { hasProductTerm, productSearchAnchors } from '../product-intent';
 import { validGenericExternalId } from '../raw-source-external-id';
 import { normalizeCompanyNameTypography } from '../company-name-format';
 import { selectAssociationDirectories } from '../association-directory-catalog';
 import {
   cleanDirectoryCompanyName,
+  cleanDirectoryListingLocation,
   dedupeDirectoryRecords,
   isDirectoryNoiseEntry,
   normalizeDirectoryWebsiteDomain,
@@ -166,6 +168,8 @@ interface DirectoryMember {
   detail_url?: string;
   product_evidence?: string;
   sales_role_evidence?: string;
+  product_mismatch_evidence?: string;
+  sales_role_mismatch_evidence?: string;
 }
 
 interface ExtractedList {
@@ -177,7 +181,10 @@ interface ExtractedList {
 
 type MinedDirectoryRecord = Readonly<{
   record: ProviderCompanyRecord;
-  collector: DiscoveryCompanyReceiptCollector;
+  collector: Readonly<{
+    receipt: DiscoveryCompanyReceiptCollector;
+    directoryPilot: boolean;
+  }>;
 }>;
 
 type MinedDirectoryListing = Readonly<{
@@ -279,13 +286,16 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         minedItems.push(...result.records);
       }
     }
+    minedItems.sort((left, right) => Number(left.collector.directoryPilot) - Number(right.collector.directoryPilot));
     const deduped = dedupeDirectoryRecords(minedItems).slice(0, query.limit);
     const records = deduped.map((item) => item.record);
     const collectorIndexes = new Map<DiscoveryCompanyReceiptCollector, number[]>();
-    deduped.forEach((item, recordIndex) => {
-      const existing = collectorIndexes.get(item.collector);
+    let directoryPilotCount = 0;
+    deduped.forEach(({ collector }, recordIndex) => {
+      if (collector.directoryPilot) directoryPilotCount += 1;
+      const existing = collectorIndexes.get(collector.receipt);
       if (existing) existing.push(recordIndex);
-      else collectorIndexes.set(item.collector, [recordIndex]);
+      else collectorIndexes.set(collector.receipt, [recordIndex]);
     });
     const lineage = buildDiscoveryCompanyResultLineage({
       providerKey: 'directory',
@@ -300,6 +310,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       ...(Object.keys(deferrals.requeued).length > 0 || deferrals.dropped > 0 ? { rateLimitDeferrals: deferrals } : {}),
       ...(lineage ? { lineage } : {}),
       modelExtractions: tallyModelExtractions(extractionCalls),
+      ...(directoryPilotCount > 0 ? { directoryPilotCount } : {}),
       ...(!records.length && jobs.every(({ result }) => result?.policyBlocked) && !extractionCalls.length
         ? { outcome: policyOutcome(denied) } : {}),
     };
@@ -518,33 +529,27 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         if (page === 0) this.log(`${pageUrl}: not a directory (llm)`);
         break; // 首页就不是名录 → 放弃；翻页中途变样 → 停
       }
-      const selection = selectDirectoryListingMembers(extracted.companies, query, sourceUrl, text);
       const sourceDomain = normalizeDomain(sourceUrl) ?? '';
-      for (const c of selection.members) {
-        const cleanedName = cleanDirectoryCompanyName(c.name);
-        if (!cleanedName) continue;
-        const cleanedDomain = normalizeDirectoryWebsiteDomain(c.website, sourceDomain);
-        if (
-          isDirectoryNoiseEntry({
-            name: cleanedName,
-            domain: cleanedDomain,
-            sourceDirectoryDomain: sourceDomain,
-          })
-        ) {
-          continue;
-        }
+      const cleanMembers = extracted.companies.flatMap((member) => {
+        const name = cleanDirectoryCompanyName(member.name);
+        const domain = normalizeDirectoryWebsiteDomain(member.website, sourceDomain);
+        if (!name || isDirectoryNoiseEntry({ name, domain, sourceDirectoryDomain: sourceDomain })) return [];
+        return [{ ...member, name, website: domain ?? undefined }];
+      });
+      const selection = selectDirectoryListingMembers(cleanMembers, query, text);
+      for (const company of selection.members) {
         const mapped = mapDirectoryCompanyToRecord({
-          company: {
-            ...c,
-            name: cleanedName,
-            website: cleanedDomain ?? undefined,
-          },
+          company,
+          listKind: extracted.list_kind,
           pageUrl: sourceUrl,
           sourceClass: query.sourceClass,
         });
-        out.push(Object.freeze({ record: mapped, collector: extraction.collector }));
+        out.push({
+          record: mapped,
+          collector: { receipt: extraction.collector, directoryPilot: selection.pilotMembers.has(company) },
+        });
       }
-      this.log(`✓ ${pageUrl}: +${out.length} cleaned companies (raw ${extracted.companies.length}, page ${page + 1})`);
+      this.log(`✓ ${pageUrl}: +${selection.members.length} companies, directory_pilot=${selection.pilotMembers.size} (raw ${extracted.companies.length}, page ${page + 1})`);
       pageUrl = extracted.has_next_page && selection.expand && out.length < query.limit
         ? nextPageLink(text, sourceUrl, visited)
         : null;
@@ -586,7 +591,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           prompt: `目标画像（仅用于相关性判断，禁止照抄进字段）：${JSON.stringify({
             filters: query.filters,
             keywords: query.keywords,
-          }).slice(0, 3200)}\n保持页面成员原顺序，先抽查前八个成员。逐个成员只引用页面中与该公司直接关联的产品、销售角色及所在地。product_evidence 与 sales_role_evidence 都是网页中不含个人姓名或联系方式的公司级原文，缺失就省略。禁止将协会主题、名录主办方信息或市场过滤值填为成员证据。\n\n名录页文本（URL: ${url}）：\n${wrapUntrustedWebContent(url, text)}`,
+          }).slice(0, 3200)}\n保持页面成员原顺序，先抽查前八个成员。逐个成员只引用页面中与该公司直接关联的产品、销售角色及所在地。product_evidence 与 sales_role_evidence 都是网页中不含个人姓名或联系方式的公司级原文，缺失就省略。仅当该成员的产品明确不符，或页面明确表明它没有所需销售角色时，才写 product_mismatch_evidence 或 sales_role_mismatch_evidence，并引用该成员的公司级原文。证据缺失、兼营维修或产品译名不确定时省略不符字段。所在地只抽取公开的城市、地区、国家。禁止将协会主题、名录主办方信息或市场过滤值填为成员证据。\n\n名录页文本（URL: ${url}）：\n${wrapUntrustedWebContent(url, text)}`,
           system: withUntrustedWebContentGuard(contract?.description),
           model: contract?.model,
           schema: contract?.outputSchema ?? {
@@ -642,6 +647,7 @@ export function mapDirectoryCompanyToRecord(args: {
     location?: string;
     detail_url?: string;
   };
+  listKind?: string;
   pageUrl: string;
   sourceClass: SourceClass;
 }): ProviderCompanyRecord {
@@ -651,8 +657,9 @@ export function mapDirectoryCompanyToRecord(args: {
     cleanDirectoryCompanyName(args.company.name) ??
     normalizeCompanyNameTypography(args.company.name);
   const domain = normalizeDirectoryWebsiteDomain(args.company.website, sourceDomain) ?? undefined;
+  const listingLocation = cleanDirectoryListingLocation(args.company.location);
   const country = resolveDirectoryCompanyCountry({
-    location: args.company.location,
+    location: listingLocation,
     pageUrl: args.pageUrl,
     sourceDirectoryDomain: sourceDomain,
   });
@@ -666,8 +673,10 @@ export function mapDirectoryCompanyToRecord(args: {
     domain,
     ...(country ? { country } : {}),
     attributes: {
-      source_kind: 'directory',
+      // Raw validates the provider shape and keeps the canonical source_kind.
+      source_kind: args.listKind ?? 'directory',
       source_directory: sourceDomain,
+      ...(listingLocation ? { listing_location: listingLocation } : {}),
       ...(detailUrl ? { detail_url: detailUrl } : {}),
       source_class: args.sourceClass,
     },
@@ -683,46 +692,52 @@ export function mapDirectoryCompanyToRecord(args: {
 }
 
 const DIRECTORY_MEMBER_SAMPLE = 8;
-const SCOPED_DIRECTORY_PILOT_LIMIT = 20;
+const DIRECTORY_PILOT_LIMIT = 20;
 
-/** Assess a bounded sample before admitting the rest of the page or following pagination. */
 export function selectDirectoryListingMembers(
   members: readonly DirectoryMember[],
   query: Pick<CompanyDiscoveryQuery, 'filters'>,
-  sourceUrl: string,
   pageText: string,
-): { members: readonly DirectoryMember[]; expand: boolean } {
+): { members: readonly DirectoryMember[]; pilotMembers: ReadonlySet<DirectoryMember>; expand: boolean } {
   const anchors = productSearchAnchors(query);
-  if (!anchors.length) return { members, expand: true };
   const countries = targetCountryCodes(query).map((country) => country.toUpperCase());
   const roles = tradeRoleTerms(tradeRoleFor(query), searchLanguageFor(query));
   const page = pageText.toLowerCase().replace(/\s+/gu, ' ');
   const quotesPage = (quote: string | undefined): quote is string =>
-    !!quote?.trim() && page.includes(quote.toLowerCase().replace(/\s+/gu, ' ').trim());
-  const matches = (member: DirectoryMember): boolean => {
-    const country = resolveDirectoryCompanyCountry({ location: member.location });
-    return quotesPage(member.product_evidence) && hasProductTerm(member.product_evidence, anchors) &&
-      (!roles.length || (quotesPage(member.sales_role_evidence) && hasProductTerm(member.sales_role_evidence, roles))) &&
-      (!countries.length || (quotesPage(member.location) && !!country && countries.includes(country)));
-  };
-  const found = members.slice(0, DIRECTORY_MEMBER_SAMPLE).filter(matches);
-  if (found.length >= 2) return { members: members.filter(matches), expand: true };
+    !!quote?.trim() && isContactFreeText(quote) &&
+    page.includes(quote.toLowerCase().replace(/\s+/gu, ' ').trim());
 
-  // BCAS is a product-specific UK directory. Its member cards omit trading
-  // role details, so retain a bounded group for downstream verification.
-  const source = stableSourcePageUrl(sourceUrl);
-  if ((source === 'https://bcas.org.uk/directory/' || source === 'https://www.bcas.org.uk/directory/') &&
-      countries.length === 1 && countries[0] === 'GB' &&
-      anchors.some((term) => /air compressor|compressed air|空压机/iu.test(term))) {
-    return {
-      members: members.filter((member) => {
-        const country = resolveDirectoryCompanyCountry({ location: member.location });
-        return !country || country === 'GB';
-      }).slice(0, SCOPED_DIRECTORY_PILOT_LIMIT),
-      expand: false,
-    };
+  const matched: DirectoryMember[] = [];
+  const knownMarketPilot: DirectoryMember[] = [];
+  const unknownMarketPilot: DirectoryMember[] = [];
+  let sampleMatches = 0;
+  for (const [index, member] of members.entries()) {
+    const country = resolveDirectoryCompanyCountry({ location: cleanDirectoryListingLocation(member.location) });
+    if (countries.length && country && !countries.includes(country)) continue;
+    const productMatch = quotesPage(member.product_evidence) && hasProductTerm(member.product_evidence, anchors);
+    const roleMatch = quotesPage(member.sales_role_evidence) && hasProductTerm(member.sales_role_evidence, roles);
+    if (
+      (anchors.length && !productMatch && quotesPage(member.product_mismatch_evidence)) ||
+      (roles.length && !roleMatch && quotesPage(member.sales_role_mismatch_evidence))
+    ) continue;
+
+    const marketMatch = !countries.length || (!!country && quotesPage(member.location));
+    if (productMatch && (!roles.length || roleMatch) && marketMatch) {
+      matched.push(member);
+      if (index < DIRECTORY_MEMBER_SAMPLE) sampleMatches += 1;
+    } else if (country && countries.includes(country)) {
+      knownMarketPilot.push(member);
+    } else {
+      unknownMarketPilot.push(member);
+    }
   }
-  return { members: found, expand: false };
+  const pilot = [...knownMarketPilot, ...unknownMarketPilot].slice(0, DIRECTORY_PILOT_LIMIT);
+  return {
+    members: [...matched, ...pilot],
+    pilotMembers: new Set(pilot),
+    // At least two and at least a quarter of the sampled cards need all required evidence.
+    expand: sampleMatches >= 2 && sampleMatches * 4 >= Math.min(members.length, DIRECTORY_MEMBER_SAMPLE),
+  };
 }
 
 /** 按目标市场与行业词挑选已批准的行业协会会员名录入口 URL（供 findListings 优先直通准入）。 */

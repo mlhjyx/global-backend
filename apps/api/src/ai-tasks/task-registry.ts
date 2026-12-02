@@ -533,6 +533,8 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
           detail_url: boundedString(2048, { description: '该公司在名录内的详情页链接（仅当页面出现）' }),
           product_evidence: boundedString(300, { description: '该成员在售或经营产品的原文短句' }),
           sales_role_evidence: boundedString(300, { description: '该成员销售或经营角色的原文短句' }),
+          product_mismatch_evidence: boundedString(300, { description: '该成员经营产品明确不符的公司级原文，不能从缺失信息推断' }),
+          sales_role_mismatch_evidence: boundedString(300, { description: '该成员明确不具备目标销售角色的公司级原文，不能从缺失信息推断' }),
         }, ['name'])),
         description: '页面中列出的公司（去重）',
       },
