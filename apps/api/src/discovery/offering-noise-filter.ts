@@ -49,19 +49,22 @@ export function filterOfferingNames(names: readonly string[]): string[] {
 }
 
 const WEBSITE_OFFERING_NOISE = new Set([
-  'solutions', 'online selection', 'online product selection', 'service support', 'sales consulting',
+  'solutions', 'consultation', 'consulting services', 'free inquiry', 'free enquiry', 'request a free quote', 'online selection', 'online product selection', 'service support', 'sales consulting',
   'service assistance', 'customized service', 'customised service', 'free consultation', 'customized technical services', 'customised technical services',
   'employee mental health services', 'employee mental health service',
   '在线选型', '免费咨询', '售前咨询', '定制化技术服务', '定制技术服务', '员工心理健康服务',
 ]);
 
 const WEBSITE_EVENT_EVIDENCE =
-  /\b(?:showcas(?:e[sd]?|ing)\s+(?:its|our|their)|exhibit(?:s|ed|ing)\s+at|visit\s+(?:us|our booth)\s+at|employee (?:mental health|wellness))\b|员工(?:心理健康|关怀活动)|(?:将|于|在|参加|亮相).{0,24}(?:展会|展览会|博览会)/iu;
+  /\b(?:exhibit(?:s|ed|ing)\s+at|visit\s+(?:us|our booth)\s+at|employee (?:mental health|wellness))\b|员工(?:心理健康|关怀活动)|(?:将|于|在|参加|亮相).{0,24}(?:展会|展览会|博览会)/iu;
+
+const WEBSITE_SLOGAN_EVIDENCE =
+  /\b(?:company|brand)\s+(?:slogan|tagline)\b|(?:企业|公司|品牌)(?:宣传语|广告语|口号)/iu;
 
 /** Extra copy and calls to action specific to automated seller website understanding. */
 export function isWebsiteOfferingNoise(name: string, evidence?: string | null): boolean {
   const normalized = name.normalize('NFKC').trim().replace(/[.!。！:：]+$/u, '').replace(/\s+/gu, ' ');
   return isNavigationNoiseOffering(normalized) ||
     WEBSITE_OFFERING_NOISE.has(normalized.toLowerCase()) ||
-    (typeof evidence === 'string' && WEBSITE_EVENT_EVIDENCE.test(evidence));
+    (typeof evidence === 'string' && (WEBSITE_EVENT_EVIDENCE.test(evidence) || WEBSITE_SLOGAN_EVIDENCE.test(evidence)));
 }

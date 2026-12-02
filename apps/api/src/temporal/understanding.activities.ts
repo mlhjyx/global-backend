@@ -14,7 +14,18 @@ import { extractHomepageMarkdown, hasHomepageBody } from '../company/understandi
 import { describeWebsiteIndustry } from '../company/understanding-industry';
 import type { Crawl4aiRenderInput, HttpGetInput, HttpGetOutput } from '../tools/source-tools';
 import type { ExecutionBroker } from '../tools/tool-contract';
-import { extractSameSiteLinks, isOfferingPage, selectKeySubpages } from '../adapters/site-links';
+import {
+  extractSameSiteLinks,
+  hasSellerCatalogProductLinks,
+  isOfferingPage,
+  isSellerEquipmentCatalog,
+  isSellerOfferingSubpage,
+  selectKeySubpages,
+  selectSellerWebsiteFollowups,
+  selectSellerWebsiteSubpages,
+} from '../adapters/site-links';
+import { websiteMarketEvidenceSnippets } from '../company/understanding-markets';
+import { withTaskTimeoutSignal } from '../model-gateway/task-timeout';
 import { extractPublicContacts } from '../adapters/contact-extractor';
 import { executeStructuredTaskWithRuntime } from '../model-runtime/structured-task-runtime-bridge';
 import type { RuntimeTelemetry } from '../model-runtime/types';
@@ -91,6 +102,11 @@ export interface UnderstandingInput extends UnderstandingAuthorityInput {
   website: string;
 }
 
+interface WebsiteProfileExtraction {
+  profile: { industry?: string; summary?: string; businessActivity?: string };
+  durableReceipt?: DurableExecutionReceipt;
+}
+
 interface ExtractedOffering {
   name: string;
   description?: string;
@@ -120,6 +136,9 @@ function crawlProducer(receipt: DurableExecutionReceipt): string {
 
 /** Keep Temporal payloads bounded — a page beyond this adds noise, not facts. */
 const MAX_PAGE_CHARS = 40_000;
+const WEBSITE_MODEL_TOTAL_MS = 32_000;
+const WEBSITE_CATALOG_RENDER_MS = 8_000;
+const MAX_GUIDED_SUBPAGES = MAX_UNDERSTANDING_SUBPAGES - 2;
 
 /** A failure type is one closed token: the shared run-failure classifier reads nothing else. */
 const CLOSED_FAILURE_TYPE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/u;
@@ -204,6 +223,7 @@ export function createUnderstandingActivities(deps: {
     workspaceId: string,
     companyId: string,
     accountKey: string,
+    signal = activityCancellationSignal(),
   ) => {
     if (!deps.broker) throw new Error('understanding: broker unavailable (fail-closed, no raw egress)');
     const attemptId = attemptCorrelationId();
@@ -214,18 +234,45 @@ export function createUnderstandingActivities(deps: {
       purpose: ['discovery', 'enrichment'],
       runId: accountKey,
       artifactSubject: sellerSubject(companyId),
+      signal,
     }).catch((error: unknown) => {
       throw policyDenialFailure(error) ?? error;
     });
   };
 
   const crawlViaBroker = async (
-    workspaceId: string, companyId: string, url: string, accountKey: string,
+    workspaceId: string, companyId: string, url: string, accountKey: string, captureNavigation: boolean,
   ): Promise<CrawledPage> => {
-    const result = await invokeCrawl<{ url: string }, CrawlResult>(
-      'crawl4ai.fetch', { url }, workspaceId, companyId, accountKey,
+    const result = await invokeCrawl<{ url: string; sellerHomepage?: true }, CrawlResult>(
+      'crawl4ai.fetch', { url, ...(captureNavigation ? { sellerHomepage: true } : {}) }, workspaceId, companyId, accountKey,
     );
     return { url, text: result.data.text, durableReceipt: result.durableReceipt };
+  };
+
+  const renderWebsiteCatalog = async (
+    args: UnderstandingAuthorityInput,
+    page: CrawledPage,
+    accountKey: string,
+    maxChars: number,
+  ): Promise<CrawledPage> => {
+    const signal = withTaskTimeoutSignal(activityCancellationSignal(), WEBSITE_CATALOG_RENDER_MS);
+    try {
+      const rendered = await invokeCrawl<Crawl4aiRenderInput, CrawlHtmlResult & { robotsBlocked?: boolean }>(
+        'crawl4ai.render', { url: page.url, spaMode: true, waitUntil: 'domcontentloaded', delayBeforeReturnHtmlSeconds: 1 },
+        args.workspaceId, args.companyId, accountKey, signal,
+      );
+      if (rendered.data.robotsBlocked) return page;
+      const text = extractHomepageMarkdown(rendered.data.html, page.url);
+      if (!hasHomepageBody(text) || !hasSellerCatalogProductLinks({ url: page.url, text })) return page;
+      return {
+        url: page.url,
+        text: compactWorkflowPageText(text, maxChars).text,
+        ...(rendered.durableReceipt ? { durableReceipt: rendered.durableReceipt } : {}),
+      };
+    } catch (error) {
+      if (isExecutionControlError(error) || isHttpFirstFatalError(error) || activityCancellationSignal()?.aborted) throw error;
+      return page;
+    }
   };
 
   const fetchHomepage = async (
@@ -282,6 +329,62 @@ export function createUnderstandingActivities(deps: {
         domainAckKey: companyId,
         domainRevision: durableReceipt?.resultDigest ?? 'noop',
         apply: async () => undefined,
+      });
+    });
+  };
+
+  const extractWebsiteProfile = async (
+    args: UnderstandingInput & { text: string },
+    accountKey: string,
+    bounded: boolean,
+  ): Promise<WebsiteProfileExtraction> => {
+    const contract = getTask('company_understanding.extract_profile');
+    const result = await executeStructuredTaskWithRuntime(
+      deps.gateway,
+      {
+        task: contract?.id ?? 'company_understanding.extract_profile',
+        prompt: wrapUntrustedWebContent(args.website || 'company-homepage', args.text),
+        system: withUntrustedWebContentGuard(contract?.description),
+        model: contract?.model,
+        signal: websiteModelSignal(bounded),
+        schema: contract?.outputSchema ?? { required: ['industry', 'summary'] },
+      },
+      {
+        workspaceId: args.workspaceId,
+        runId: accountKey,
+        correlationId: attemptCorrelationId(),
+        durableResultSchema: 'understanding-profile/v1',
+      },
+      { telemetry: deps.runtimeTelemetry },
+    );
+    return {
+      profile: result.data as WebsiteProfileExtraction['profile'],
+      ...(result.durableReceipt ? { durableReceipt: result.durableReceipt } : {}),
+    };
+  };
+
+  const persistWebsiteProfile = async (
+    args: UnderstandingInput & WebsiteProfileExtraction,
+  ): Promise<void> => {
+    const { profile, durableReceipt } = args;
+    if (!profile?.industry && !profile?.summary) {
+      await acknowledgeProfileNoop(args.workspaceId, args.companyId, durableReceipt);
+      return;
+    }
+    await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      await applyDomainAckConsumerTransaction({
+        transaction: tx,
+        producerId: 'company_understanding.extract_profile',
+        receipt: durableReceipt,
+        domainAckKey: args.companyId,
+        domainRevision: durableReceipt?.resultDigest ?? '1',
+        apply: (transaction) => transaction.companyProfile.update({
+          where: { id: args.companyId },
+          data: {
+            ...(profile.industry ? { industry: describeWebsiteIndustry(profile.industry, profile.businessActivity) } : {}),
+            ...(profile.summary ? { summary: profile.summary } : {}),
+          },
+        }),
       });
     });
   };
@@ -353,41 +456,52 @@ export function createUnderstandingActivities(deps: {
     },
 
     /** Deterministic: pick key subpages (products/about/certifications/cases/contact…). */
-    async selectSubpages(args: UnderstandingAuthorityInput & { markdown: string; website: string }): Promise<string[]> {
+    async selectSubpages(args: UnderstandingAuthorityInput & { markdown: string; website: string; guided?: true }): Promise<string[]> {
       await requireCommand(args);
       const links = extractSameSiteLinks(args.markdown, args.website);
-      return selectKeySubpages(links, MAX_UNDERSTANDING_SUBPAGES);
+      return args.guided ? selectSellerWebsiteSubpages(links, MAX_GUIDED_SUBPAGES)
+        : selectKeySubpages(links, MAX_UNDERSTANDING_SUBPAGES);
     },
 
     /** Crawl subpages, tolerating individual failures — a broken page must not kill the run. */
     async crawlPages(
-      args: UnderstandingAuthorityInput & { companyId: string; urls: string[] },
+      args: UnderstandingAuthorityInput & { companyId: string; urls: string[]; guided?: true },
     ): Promise<{ pages: CrawledPage[] }> {
       return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, async (accountKey) => {
-        const settled = await Promise.allSettled(
-          args.urls.map((u) => crawlViaBroker(args.workspaceId, args.companyId, u, accountKey)),
-        );
         const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
-        const pages: CrawledPage[] = [];
-        settled.forEach((s, i) => {
-          if (s.status === 'fulfilled' && s.value.text.trim()) {
-            pages.push({
-              url: args.urls[i],
-              text: compactWorkflowPageText(s.value.text, maxChars).text,
-              ...(s.value.durableReceipt
-                ? { durableReceipt: s.value.durableReceipt }
-                : {}),
-            });
-          } else if (s.status === 'rejected') {
-            if (isExecutionControlError(s.reason)) throw s.reason;
-            console.warn(`[understanding] subpage crawl failed ${args.urls[i]}: ${scrubInlinePiiForWorkflowHistory(String(s.reason)).slice(0, 200)}`);
-          }
-        });
+        const crawl = async (urls: string[], captureNavigation: boolean): Promise<CrawledPage[]> => {
+          const settled = await Promise.allSettled(urls.map((url) =>
+            crawlViaBroker(args.workspaceId, args.companyId, url, accountKey, captureNavigation)));
+          return settled.flatMap((result, index) => {
+            if (result.status === 'rejected') {
+              if (isExecutionControlError(result.reason)) throw result.reason;
+              console.warn(`[understanding] subpage crawl failed ${urls[index]}: ${scrubInlinePiiForWorkflowHistory(String(result.reason)).slice(0, 200)}`);
+              return [];
+            }
+            const { url, text, durableReceipt } = result.value;
+            return text.trim() ? [{
+              url,
+              text: compactWorkflowPageText(text, maxChars).text,
+              ...(durableReceipt ? { durableReceipt } : {}),
+            }] : [];
+          });
+        };
+
+        const urls = args.guided ? args.urls.slice(0, MAX_GUIDED_SUBPAGES) : args.urls;
+        const pages = await crawl(urls, Boolean(args.guided));
+        if (args.guided) {
+          // A catalog or a contact hub can publish the actual evidence one link deeper.
+          const followups = selectSellerWebsiteFollowups(pages, urls);
+          pages.push(...await crawl(followups, false));
+          const catalog = pages.filter((page) =>
+            isSellerEquipmentCatalog(page.url) && !hasSellerCatalogProductLinks(page)).at(-1);
+          if (catalog) pages[pages.indexOf(catalog)] = await renderWebsiteCatalog(args, catalog, accountKey, maxChars);
+        }
         return { pages };
       }));
     },
 
-    async extractClaims(args: UnderstandingAuthorityInput & { text: string }): Promise<{
+    async extractClaims(args: UnderstandingAuthorityInput & { text: string; sourceUrl?: string }): Promise<{
       claims: ExtractedWebsiteClaim[];
       durableReceipt?: DurableExecutionReceipt;
     }> {
@@ -399,11 +513,11 @@ export function createUnderstandingActivities(deps: {
           'company.understanding.extract',
           {
             task: contract?.id ?? 'company_understanding.extract_claims',
-            prompt: wrapUntrustedWebContent('company-website', args.text),
+            prompt: wrapUntrustedWebContent('company-website', websiteModelText(args.text, Boolean(args.sourceUrl))),
             system: withUntrustedWebContentGuard(contract?.description),
             model: contract?.model, // 中转站解析该 model 名（DeepSeek 等）
             // B5：活动取消/超时传播到网关的 HTTP 请求（AbortSignal 贯通）。
-            signal: activityCancellationSignal(),
+            signal: websiteModelSignal(Boolean(args.sourceUrl)),
             schema: contract?.outputSchema ?? { required: ['claims'] },
           },
           {
@@ -416,65 +530,46 @@ export function createUnderstandingActivities(deps: {
         ).catch(skillDenialFailure);
         const fromModel = (result.data as { claims?: ExtractedWebsiteClaim[] })?.claims;
         if (!Array.isArray(fromModel)) throw new Error('UNDERSTANDING_CLAIMS_INVALID');
+        const claims = fromModel.filter((claim) => hasReviewableWebsiteEvidence(claim, args.text));
+        if (args.sourceUrl) {
+          const evidence = websiteMarketEvidenceSnippets(args.text, args.sourceUrl);
+          const seen = new Set(claims.map((claim) => claim.evidence));
+          for (const [type, snippets] of [['market', evidence.markets], ['company_fact', evidence.home]] as const) {
+            for (const snippet of snippets) {
+              if (seen.has(snippet)) continue;
+              const claim = { type, statement: snippet, evidence: snippet, confidence: 1 };
+              if (hasReviewableWebsiteEvidence(claim, args.text)) {
+                claims.push(claim);
+                seen.add(snippet);
+              }
+            }
+          }
+        }
         return {
-          claims: fromModel.filter((claim) => hasReviewableWebsiteEvidence(claim, args.text)),
+          claims,
           ...(result.durableReceipt ? { durableReceipt: result.durableReceipt } : {}),
         };
       }));
     },
 
-    /** 画像回填（KNW-002/5.2.3）：从首页与可用产品页提取行业和简介，只调用一次。 */
+    /** Keep the original combined activity available to historical workflows. */
     async extractAndPersistProfile(args: UnderstandingInput & { text: string }): Promise<void> {
       return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, async (accountKey) => {
-        const contract = getTask('company_understanding.extract_profile');
-        const result = await executeStructuredTaskWithRuntime(
-          deps.gateway,
-          {
-            task: contract?.id ?? 'company_understanding.extract_profile',
-            prompt: wrapUntrustedWebContent(args.website || 'company-homepage', args.text),
-            system: withUntrustedWebContentGuard(contract?.description),
-            model: contract?.model,
-            // B5：活动取消/超时传播到网关的 HTTP 请求（AbortSignal 贯通）。
-            signal: activityCancellationSignal(),
-            schema: contract?.outputSchema ?? { required: ['industry', 'summary'] },
-          },
-          {
-            workspaceId: args.workspaceId,
-            runId: accountKey,
-            correlationId: attemptCorrelationId(),
-            durableResultSchema: 'understanding-profile/v1',
-          },
-          { telemetry: deps.runtimeTelemetry },
-        );
-        const out = result.data as { industry?: string; summary?: string; businessActivity?: string };
-        if (!out?.industry && !out?.summary) {
-          await acknowledgeProfileNoop(
-            args.workspaceId,
-            args.companyId,
-            result.durableReceipt,
-          );
-          return;
-        }
-        await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-          await applyDomainAckConsumerTransaction({
-            transaction: tx,
-            producerId: 'company_understanding.extract_profile',
-            receipt: result.durableReceipt,
-            domainAckKey: args.companyId,
-            domainRevision: result.durableReceipt?.resultDigest ?? '1',
-            apply: (transaction) => transaction.companyProfile.update({
-            where: { id: args.companyId },
-            data: {
-              ...(out.industry ? { industry: describeWebsiteIndustry(out.industry, out.businessActivity) } : {}),
-              ...(out.summary ? { summary: out.summary } : {}),
-            },
-          }),
-          });
-        });
+        await persistWebsiteProfile({ ...args, ...await extractWebsiteProfile(args, accountKey, false) });
       }));
     },
 
-    async extractOfferings(args: UnderstandingAuthorityInput & { text: string }): Promise<{
+    async extractWebsiteProfile(args: UnderstandingInput & { text: string }): Promise<WebsiteProfileExtraction> {
+      return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, (accountKey) =>
+        extractWebsiteProfile({ ...args, text: websiteModelText(args.text, true) }, accountKey, true)));
+    },
+
+    async persistWebsiteProfile(args: UnderstandingInput & WebsiteProfileExtraction): Promise<void> {
+      await requireCommand(args);
+      await persistWebsiteProfile(args);
+    },
+
+    async extractOfferings(args: UnderstandingAuthorityInput & { text: string; guided?: true }): Promise<{
       offerings: ExtractedOffering[];
       durableReceipt?: DurableExecutionReceipt;
     }> {
@@ -486,11 +581,13 @@ export function createUnderstandingActivities(deps: {
           'company.understanding.extract_offerings',
           {
             task: contract?.id ?? 'company_understanding.extract_offerings',
-            prompt: wrapUntrustedWebContent('company-website', args.text),
-            system: withUntrustedWebContentGuard(contract?.description),
+            prompt: wrapUntrustedWebContent('company-website', websiteModelText(args.text, Boolean(args.guided))),
+            system: withUntrustedWebContentGuard(args.guided
+              ? `${contract?.description ?? ''} 真实的产品类别和型号系列均应收录。目录页逐条保留有原文支持的系列名称，如实引用包含名称或系列型号的产品文字，优先产品标题，忽略宣传标题和选择框中的推荐搜索词。`
+              : contract?.description),
             model: contract?.model,
             // B5：活动取消/超时传播到网关的 HTTP 请求（AbortSignal 贯通）。
-            signal: activityCancellationSignal(),
+            signal: websiteModelSignal(Boolean(args.guided)),
             schema: contract?.outputSchema ?? { required: ['offerings'] },
           },
           {
@@ -646,7 +743,7 @@ export function createUnderstandingActivities(deps: {
 
     /** Merge per-page offerings by name and upsert (idempotent on re-runs). */
     async persistOfferings(
-      args: UnderstandingInput & { pages: {
+      args: UnderstandingInput & { guided?: true; pages: {
         url: string;
         offerings: ExtractedOffering[];
         durableReceipt?: DurableExecutionReceipt;
@@ -656,7 +753,7 @@ export function createUnderstandingActivities(deps: {
       await requireCommand(args);
       const merged = new Map<string, ExtractedOffering & { sourceUrl: string }>();
       for (const page of args.pages) {
-        if (!isOfferingPage(page.url, args.website)) continue;
+        if (!isOfferingPage(page.url, args.website, args.guided ? isSellerOfferingSubpage : undefined)) continue;
         for (const o of page.offerings) {
           if (!o.name?.trim() || isWebsiteOfferingNoise(o.name, o.evidence)) continue;
           const key = o.name.toLowerCase().replace(/\s+/g, ' ').trim();
@@ -787,6 +884,15 @@ function jaccard(a: string, b: string): number {
   let inter = 0;
   for (const w of wa) if (wb.has(w)) inter += 1;
   return inter / (wa.size + wb.size - inter);
+}
+
+function websiteModelText(text: string, bounded: boolean): string {
+  return bounded ? compactWorkflowPageText(text, 12_000).text : text;
+}
+
+function websiteModelSignal(bounded: boolean): AbortSignal | undefined {
+  const signal = activityCancellationSignal();
+  return bounded ? withTaskTimeoutSignal(signal, WEBSITE_MODEL_TOTAL_MS) : signal;
 }
 
 /** B5：活动取消信号（单元测试/非活动环境下返回 undefined）。 */

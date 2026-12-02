@@ -15,6 +15,18 @@ const SALES_PATTERNS = [
   /\b(?:serv(?:e[sd]?|ing)|customers?|clients?|distributors?|dealers?|sales|distribution|market presence)\s+(?:(?:customers?|clients?)\s+)?(?:in|to|from|across|throughout|network)\b|销售网络|分销网络|经销商遍布|客户遍布/iu,
   /\b(?:(?:customers?|clients?|subsidiaries)\s+(?:worldwide|globally)|(?:local service|support)\s+in\s+\d+\+?\s+overseas\s+countries)\b/iu,
 ];
+const FIELD_SALES_AREAS =
+  /\b(?:sales\s+(?:and|&)\s+service\s+(?:areas?|regions?|territor(?:y|ies))|(?:export|sales|distribution)\s+(?:markets?|destinations?|territories)|countries\s+(?:we|we currently)\s+(?:serve|export to))\s*[:：]\s*|(?:销售及服务区域|销售和服务区域|出口目的地|出口国家)\s*[:：]\s*/iu;
+const OFFICE_LABEL =
+  /^(?:[#>*\s-]*)(?:[\p{L}][\p{L}\s.'’-]{1,55}\s+(?:sales\s+)?(?:office|branch)|(?:office|branch)\s+in\s+[\p{L}\s.'’-]{2,55}|[\p{Script=Han}]{2,16}(?:办事处|分公司))(?:\s*[|:：]|$)/iu;
+const OFFICE_LOCATION =
+  /\b(?:we (?:have|operate)|our)\s+(?:local\s+)?(?:offices?|branches|subsidiaries|dealers|distributors)(?:\s+(?:located|based))?\s+in\b|\b(?:overseas|international|regional|global)\s+(?:offices?|branches|subsidiaries)\s*[:：]|(?:办事处|分公司|经销商)(?:设在|位于|遍布)/iu;
+const MARKET_PAGE =
+  /(?:^|[/_-])(?:contact|kontakt|distributors?|dealers?|(?:global|overseas|international|regional)[-_](?:branches|offices|network|presence|sales|customer[-_]centers?))(?=$|[/._-])/iu;
+const OFFICE_NETWORK_LIST =
+  /^[^\n@]{0,400}\b(?:local|overseas|global|regional)\s+(?:agents|offices|branches|dealers|distributors)\b[^\n@]{0,250}\n(?:[ \t]*\n)*((?:[ \t]*(?:[-+*]|\d{1,2}\.)[ \t]+[^\n@]{1,75}(?:\n|$)){1,8})/gimu;
+const HOME_OFFICE_BLOCK =
+  /^[#*\t ]*(?:global\s+)?headquarters?(?:\s+office)?[\t ]*[:：]?[\t ]*\n(?:[ \t]*\n)*([^\n@]{1,100})/gimu;
 const NEGATED_SALES =
   /\b(?:do not|does not|no longer|plans? to|intends? to|will begin to) (?:export|sell|distribute|supply)\b|尚未出口|暂不出口|计划出口/iu;
 const DOMESTIC_TRADE = /\bdomestic\s+(?:market|customers?|sales|distribution|branches|operations)\b|国内(?:市场|客户|销售|分销|分公司)/iu;
@@ -101,8 +113,11 @@ function explicitHomeCountries(
 ): Set<string> {
   const home = new Set<string>();
   for (const { text } of texts) {
+    for (const match of text.matchAll(HOME_OFFICE_BLOCK)) {
+      for (const code of countryCodes(match[1], aliases)) home.add(code);
+    }
     for (const sentence of sentences(text)) {
-      if (/\b(?:a|the) Chinese (?:manufacturer|company|supplier|producer)\b|(?:是|为)中国(?:的)?(?:企业|制造商|生产商)/iu.test(sentence)) home.add('CN');
+      if (/\b(?:a|the) Chinese (?:manufacturer|company|supplier|producer|brand)\b|(?:是|为)中国(?:的)?(?:企业|制造商|生产商)/iu.test(sentence)) home.add('CN');
       // Also recognize location evidence such as "In China, the domestic customer center …".
       for (const match of sentence.matchAll(/(?:^in\s+([^,]{1,80}),\s*(?:the\s+)?domestic\b|(?:是|为)(?:一家)?位于([^\s，。的]{1,48})的)/giu)) {
         for (const code of countryCodes(match[1] ?? match[2], aliases)) home.add(code);
@@ -120,6 +135,51 @@ function explicitHomeCountries(
   return home;
 }
 
+function marketPagePath(sourceUrl: string | null): string {
+  if (!sourceUrl) return '';
+  try { return new URL(sourceUrl).pathname; } catch { return ''; }
+}
+
+function marketGeography(sentence: string, sourceUrl: string | null): string | null {
+  const label = FIELD_SALES_AREAS.exec(sentence);
+  const context = label ? sentence.slice(label.index) : sentence;
+  if (DOMESTIC_TRADE.test(context) || EVENTS.test(context) || NEGATED_SALES.test(context)) return null;
+  if (label) return context.slice(label[0].length);
+  if (
+    !SALES_PATTERNS.some((pattern) => pattern.test(context)) && !OFFICE_LOCATION.test(context) &&
+    !(MARKET_PAGE.test(marketPagePath(sourceUrl)) && OFFICE_LABEL.test(context))
+  ) return null;
+  // An address or an export origin is not the destination established by this evidence.
+  return context
+    .replace(/\bexport(?:s|ed|ing)?\s+from\s+[^;]+?\s+to\b/giu, 'export to')
+    .replace(DOMESTIC_COUNTRY, (match) =>
+      match.split(/\s+\b(?:and|but|with|which)\b|并|同时|以及/u).slice(1).join(' '),
+    );
+}
+
+/** Preserve short, verbatim seller-site evidence before the model can omit a country list. */
+export function websiteMarketEvidenceSnippets(text: string, sourceUrl: string): { markets: string[]; home: string[] } {
+  const markets = new Set<string>();
+  const home = new Set<string>();
+  if (MARKET_PAGE.test(marketPagePath(sourceUrl))) {
+    for (const match of text.matchAll(OFFICE_NETWORK_LIST)) {
+      if (match[0].length <= 400 && markets.size < 4) markets.add(match[0].trim());
+    }
+  }
+  for (const match of text.matchAll(HOME_OFFICE_BLOCK)) {
+    if (home.size < 4) home.add(match[0].trim());
+  }
+  for (const sentence of sentences(text)) {
+    // Keep the evidence useful as a fact quote and leave public contact details to contact extraction.
+    const quote = sentence.split(/\s*\|\s*(?=[^|]*@)|\s+(?:E-?mail|Phone|Tel|Whatsapp)\s*[:：]/iu)[0].trim();
+    if (quote.length > 400 || /\S+@\S+/u.test(quote)) continue;
+    const hasHome = /\b(?:headquarters?|headquartered|head office|a Chinese (?:manufacturer|company|brand))\b|总部|中国(?:企业|制造商)/iu.test(quote);
+    if (hasHome && home.size < 4) home.add(quote);
+    if (markets.size < 12 && marketGeography(quote, sourceUrl)) markets.add(quote);
+  }
+  return { markets: [...markets], home: [...home] };
+}
+
 export function extractWebsiteMarkets(
   texts: readonly WebsiteText[],
   aliases: ReturnType<typeof compileMarketCountryAliases>,
@@ -131,15 +191,25 @@ export function extractWebsiteMarkets(
   const countries = new Map<string, MarketEvidence>();
   const regions = new Map<string, MarketEvidence>();
   for (const { text, sourceUrl } of texts) {
+    if (MARKET_PAGE.test(marketPagePath(sourceUrl))) {
+      for (const match of text.matchAll(OFFICE_NETWORK_LIST)) {
+        if (match[0].length > 400 || DOMESTIC_TRADE.test(match[0]) ||
+            EVENTS.test(match[0]) || NEGATED_SALES.test(match[0])) continue;
+        for (const location of match[1].split('\n')) {
+          const codes = countryCodes(location, aliases);
+          // A location tagged with the seller's home country is a domestic office.
+          if (codes.some((code) => home.has(code))) continue;
+          for (const code of codes) {
+            if (!countries.has(code)) countries.set(code, { evidence: match[0].trim(), sourceUrl });
+          }
+        }
+      }
+    }
     for (const sentence of sentences(text)) {
-      if (!SALES_PATTERNS.some((pattern) => pattern.test(sentence)) ||
-          DOMESTIC_TRADE.test(sentence) || EVENTS.test(sentence) || NEGATED_SALES.test(sentence)) continue;
+      const geography = marketGeography(sentence, sourceUrl);
+      if (!geography) continue;
       const evidence = { evidence: sentence.slice(0, 400), sourceUrl };
-      const geographicText = sentence
-        .replace(/\]\([^)]*\)|\bhttps?:\/\/\S+/giu, ' ')
-        .replace(DOMESTIC_COUNTRY, (match) =>
-          match.split(/\s+\b(?:and|but|with|which)\b|并|同时|以及/u).slice(1).join(' '),
-        );
+      const geographicText = geography.replace(/\]\([^)]*\)|\bhttps?:\/\/\S+/giu, ' ');
       for (const code of countryCodes(geographicText, aliases)) {
         if (!home.has(code) && !countries.has(code)) countries.set(code, evidence);
       }
