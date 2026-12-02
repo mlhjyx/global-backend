@@ -1,4 +1,5 @@
 import { MEMORY_OUTREACH_OUTCOME_EVENT } from '../memory/memory.contracts';
+import { DELIVERY_CHANNEL_STATUSES, isCompanyChannelUrl, isCompanyProfile, validCompanyChannelValue } from '../lead/company-channel-delivery';
 import { hasVersionedDiscoveryCompletion, matchesDiscoveryCompletionV3 } from '../runtime/discovery-completion-contract';
 
 /**
@@ -148,6 +149,21 @@ function hasRequiredKeys(
   return keys.every((key) => Object.prototype.hasOwnProperty.call(payload, key));
 }
 
+function matchesDeliveryChannels(p: Record<string, unknown>): boolean {
+  return (p.company_channels === undefined || (Array.isArray(p.company_channels) && p.company_channels.every(item => {
+    const c = record(item);
+    return c !== null && Object.keys(c).length === 4 && validCompanyChannelValue(c.channel, c.value, c.source_url) &&
+      DELIVERY_CHANNEL_STATUSES.some(status => status === c.status) && (c.source_url === null || isCompanyChannelUrl(c.source_url));
+  }))) && (p.social_profiles === undefined || (Array.isArray(p.social_profiles) && p.social_profiles.every(item => {
+    const profile = record(item);
+    return profile !== null && Object.keys(profile).length === 3 && typeof profile.platform === 'string' &&
+      typeof profile.url === 'string' && isCompanyProfile(profile.platform, profile.url) &&
+      (profile.source === 'contact_point' || profile.source === 'structured_org');
+  })));
+}
+
+const refreshKeys = new Set(['lead_id', 'canonical_company_id', 'qualification_event_id', 'revision', 'contact_refs', 'company_channels', 'social_profiles']);
+
 /** LeadQualified v1/v2 的最小 fail-closed 结构门（完整 schema 见 contracts/events/payloads）。 */
 export function matchesLeadQualifiedPayload(ev: PayloadEvent): boolean {
   if (ev.eventType !== "LeadQualified") return true;
@@ -166,6 +182,7 @@ export function matchesLeadQualifiedPayload(ev: PayloadEvent): boolean {
       companyRef &&
       typeof companyRef.canonical_company_id === "string" &&
       UUID.test(companyRef.canonical_company_id) &&
+      matchesDeliveryChannels(payload) &&
       Array.isArray(payload.contact_refs) &&
       record(payload.scores) &&
       record(payload.evidence_refs) &&
@@ -175,7 +192,7 @@ export function matchesLeadQualifiedPayload(ev: PayloadEvent): boolean {
 
 function matchesContactRefresh(ev: PayloadEvent): boolean {
   const p = payloadRecord(ev);
-  return !!p && ev.schemaVersion === 1 && ev.aggregateType === 'Lead' && Object.keys(p).length === 5 &&
+  return !!p && ev.schemaVersion === 1 && ev.aggregateType === 'Lead' && Object.keys(p).every(k => refreshKeys.has(k)) && matchesDeliveryChannels(p) &&
     typeof p.canonical_company_id === 'string' && UUID.test(p.canonical_company_id) &&
     p.lead_id === ev.aggregateId && UUID.test(ev.aggregateId) &&
     typeof p.qualification_event_id === 'string' && UUID.test(p.qualification_event_id) &&

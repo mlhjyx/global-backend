@@ -1,6 +1,6 @@
 import { extractPublicContacts } from '../../adapters/contact-extractor';
 import { extractFooterContactsFromHtml } from '../../adapters/footer-contact-capture';
-import { classifyContactEmail, isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
+import { classifyContactEmail, isCompanyRoleAlias, isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import type { CompanyChannelInput, CompanyChannelSourceType } from '../company-contact-channel';
 import {
   decodeCfEmail,
@@ -71,10 +71,6 @@ export function safePageUrl(raw: string): string | undefined {
 
 /** 判定为 other 但明确是职能词的短 local（<4 字母）。 */
 const SHORT_FUNCTION_LOCALS = new Set(['dpo', 'it', 'pr', 'qs', 'ek', 'gf']);
-
-function isCompanyRoleAlias(local: string): boolean {
-  return /^(?:admin|administration|central|commercial|contactus|enquire|general|headquarters|hq|inbox|info|mailroom|office|sales|service|spares|team|trade|tradeorders|websales|zentrale|impressum|datenschutz)$/iu.test(local);
-}
 
 export function hasBusinessEmailLabel(text: string): boolean {
   return /\b(?:contact (?:us|our (?:sales|service|customer support) team)|(?:our|general|sales) (?:enquiries|inquiries|email)|our sales email)\s*(?:at|via|by email|email)?[\s:=-]*$/iu.test(text);

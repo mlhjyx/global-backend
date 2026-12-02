@@ -107,10 +107,12 @@ function normalizeSocialUrl(raw: unknown): string | null {
     if (parsed.username || parsed.password) return null;
     parsed.protocol = 'https:';
     parsed.hash = '';
-    // WhatsApp 去掉预填文本 query，其它社媒去掉追踪参数
-    if (parsed.hostname.toLowerCase().replace(/^www\./u, '') !== 'api.whatsapp.com') {
-      parsed.search = '';
-    }
+    // Keep only the addressee on WhatsApp's send route, never the prefilled message.
+    const host = parsed.hostname.toLowerCase().replace(/^www\./u, '');
+    const phone = ['whatsapp.com', 'api.whatsapp.com'].includes(host) && /^\/send\/?$/u.test(parsed.pathname)
+      ? parsed.searchParams.get('phone') : null;
+    parsed.search = '';
+    if (phone) parsed.searchParams.set('phone', phone);
     return parsed.toString().replace(/\/+$/u, '');
   } catch {
     return null;
@@ -237,6 +239,7 @@ export function extractCompanySocialProfiles(
 export async function loadCompanyContactChannels(
   tx: Prisma.TransactionClient,
   companyIds: readonly string[],
+  includeInvalid = false,
 ): Promise<StoredCompanyContactChannel[]> {
   if (companyIds.length === 0) return [];
   const delegate = (tx as unknown as {
@@ -246,7 +249,7 @@ export async function loadCompanyContactChannels(
   }).companyContactChannel;
   if (typeof delegate?.findMany !== 'function') return [];
   return delegate.findMany({
-    where: { companyId: { in: [...companyIds] }, status: { not: 'INVALID' } },
+    where: { companyId: { in: [...companyIds] }, ...(includeInvalid ? {} : { status: { not: 'INVALID' } }) },
     select: {
       companyId: true,
       channel: true,
@@ -287,167 +290,6 @@ export function reachableChannelsForCompany(
     suppressions,
     company,
   ).map((ch) => ({ channel: ch.channel, status: ch.status }));
-}
-
-interface SummaryCompanyRow {
-  id: string;
-  name: string;
-  domain: string | null;
-  status?: string;
-  attributes?: unknown;
-}
-
-/** 批量构建线索列表卡片的渠道与决策人摘要（供 `GET /leads`）。 */
-export async function loadLeadListChannelSummaries(
-  tx: Prisma.TransactionClient,
-  companies: readonly SummaryCompanyRow[],
-): Promise<Map<string, LeadChannelSummary>> {
-  const summaries = new Map<string, LeadChannelSummary>();
-  if (companies.length === 0) return summaries;
-
-  const rawTx = tx as unknown as {
-    companyContactChannel?: { findMany?: unknown };
-    companyContactPoint?: { findMany?: unknown };
-    canonicalContact?: { findMany?: unknown };
-  };
-  // 最小单测 stub 未挂载渠道表时返回空 Map，保持列表旧契约；真实 Prisma tx 恒有这些 delegate。
-  if (
-    typeof rawTx.companyContactChannel?.findMany !== 'function' &&
-    typeof rawTx.companyContactPoint?.findMany !== 'function' &&
-    typeof rawTx.canonicalContact?.findMany !== 'function'
-  ) {
-    return summaries;
-  }
-
-  const companyIds = companies.map((c) => c.id);
-  const channels = await loadCompanyContactChannels(tx, companyIds);
-
-  const pointDelegate = (tx as unknown as {
-    companyContactPoint?: { findMany?: (args: unknown) => Promise<Array<{ companyId: string; kind: string; value: string; status: string }>> };
-  }).companyContactPoint;
-  const contactPoints =
-    typeof pointDelegate?.findMany === 'function'
-      ? await pointDelegate.findMany({
-          where: { companyId: { in: companyIds }, status: { not: 'INVALID' } },
-          select: { companyId: true, kind: true, value: true, status: true },
-        })
-      : [];
-
-  const contactDelegate = (tx as unknown as {
-    canonicalContact?: {
-      findMany?: (args: unknown) => Promise<Array<{
-        companyId: string;
-        fullName: string;
-        title: string | null;
-        contactPoints: Array<{ type: string; value: string; status: string }>;
-      }>>;
-    };
-  }).canonicalContact;
-  const contacts =
-    typeof contactDelegate?.findMany === 'function'
-      ? await contactDelegate.findMany({
-          where: { companyId: { in: companyIds } },
-          select: {
-            companyId: true,
-            fullName: true,
-            title: true,
-            contactPoints: { select: { type: true, value: true, status: true } },
-          },
-        })
-      : [];
-
-  const supDelegate = (tx as unknown as {
-    suppressionRecord?: { findMany?: (args: unknown) => Promise<SuppressionRow[]> };
-  }).suppressionRecord;
-  const suppressions =
-    typeof supDelegate?.findMany === 'function'
-      ? await supDelegate.findMany({
-          where: { type: { in: ['domain', 'company_name', 'email'] } },
-          select: { type: true, value: true },
-        })
-      : [];
-
-  const channelsByCo = new Map<string, StoredCompanyContactChannel[]>();
-  for (const ch of channels) {
-    if (!ch.companyId) continue;
-    const list = channelsByCo.get(ch.companyId) ?? [];
-    list.push(ch);
-    channelsByCo.set(ch.companyId, list);
-  }
-  const pointsByCo = new Map<string, Array<{ kind: string; value: string; status: string }>>();
-  for (const pt of contactPoints) {
-    const list = pointsByCo.get(pt.companyId) ?? [];
-    list.push(pt);
-    pointsByCo.set(pt.companyId, list);
-  }
-  const contactsByCo = new Map<string, typeof contacts>();
-  for (const ct of contacts) {
-    const list = contactsByCo.get(ct.companyId) ?? [];
-    list.push(ct);
-    contactsByCo.set(ct.companyId, list);
-  }
-
-  for (const company of companies) {
-    if (company.status === 'SUPPRESSED') {
-      summaries.set(company.id, {
-        emails: [],
-        phones: [],
-        forms: [],
-        socials: [],
-        decisionMakerCount: 0,
-        verifiedEmailCount: 0,
-      });
-      continue;
-    }
-    const safeChannels = filterReachableCompanyChannels(
-      channelsByCo.get(company.id) ?? [],
-      suppressions,
-      company,
-    );
-    const safePoints = reachableCompanyContactPoints(
-      pointsByCo.get(company.id) ?? [],
-      suppressions,
-      company,
-    );
-    const socials = extractCompanySocialProfiles(
-      safePoints,
-      company.attributes,
-      suppressions,
-      company,
-    );
-    const coContacts = contactsByCo.get(company.id) ?? [];
-    const namedContacts = coContacts.filter((ct) => !isPlaceholderContact(ct));
-    const emails = new Set<string>(
-      safeChannels.filter((c) => c.channel === 'email').map((c) => c.value),
-    );
-    const phones = new Set<string>(
-      safeChannels.filter((c) => c.channel === 'phone').map((c) => c.value),
-    );
-    const forms = new Set<string>([
-      ...safeChannels.filter((c) => c.channel === 'form_url').map((c) => c.value),
-      ...safePoints
-        .filter((p) => p.kind === 'contact_form' || p.kind === 'supplier_page' || p.kind === 'contact_page')
-        .map((p) => p.value),
-    ]);
-    let verifiedEmailCount = safeChannels.filter(
-      (c) => c.channel === 'email' && c.status === 'VALID',
-    ).length;
-    for (const ct of namedContacts) {
-      for (const pt of ct.contactPoints) {
-        if (pt.type === 'email' && pt.status === 'VALID') verifiedEmailCount += 1;
-      }
-    }
-    summaries.set(company.id, {
-      emails: [...emails].slice(0, 3),
-      phones: [...phones].slice(0, 2),
-      forms: [...forms].slice(0, 2),
-      socials: socials.slice(0, 6).map(({ platform, url }) => ({ platform, url })),
-      decisionMakerCount: namedContacts.length,
-      verifiedEmailCount,
-    });
-  }
-
-  return summaries;
 }
 
 /** 过滤历史总机/非具名邮箱占位行，并按邮箱质量与决策委员会优先级排序（供 `GET /canonical-companies/:id` 复用）。 */
