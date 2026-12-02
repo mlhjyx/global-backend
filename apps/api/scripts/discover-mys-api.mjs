@@ -2,7 +2,7 @@
 /**
  * MapYourShow 数据接口发现器：给一个 MYS 参展商画廊 URL，用 crawl4ai 抓网络请求，
  * 打印所有指向 mapyourshow.com 的 XHR/fetch（ajax/cfm/json/api），含方法/post_data/响应片段，
- * 以便定位其无鉴权参展商 JSON 端点（内化到 MapYourShowSourceAdapter）。
+ * 以便定位其无鉴权参展商 JSON 端点。
  *   node scripts/discover-mys-api.mjs "https://<show>.mapyourshow.com/8_0/explore/exhibitor-gallery.cfm"
  */
 import { readFileSync } from 'node:fs';

@@ -8,7 +8,7 @@ import type { ToolContext } from '../tools/tool-contract';
  * 这是 source-config 驱动的可重复采集（支持增量监控）。
  *
  * 出网规则（收口②）：adapter 不得自行 HTTP——需要出网的实现经构造函数注入
- * ExecutionBroker（buildSourceAdapterRegistry 传入），fetch 内 broker.invoke 对应
+ * ExecutionBroker，fetch 内 broker.invoke 对应
  * L0 工具（required 治理域，source_policy fail-closed）；未注入 broker 即 throw。
  */
 export interface MonitoredSourceAdapter {

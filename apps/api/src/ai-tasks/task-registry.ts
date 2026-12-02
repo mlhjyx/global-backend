@@ -705,7 +705,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
   },
 
   // S2 触达技能二——回信意图分类（只读建议）。闭集 7 枚举；低置信（<0.6）必须
-  // NEEDS_HUMAN；自动回复≠POSITIVE。确定性后置守卫见 skills/guardrails/reply-classify.ts。
+  // NEEDS_HUMAN；自动回复≠POSITIVE。
   'engage.reply_classify': {
     id: 'engage.reply_classify',
     allowedTools: [],

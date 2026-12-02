@@ -191,8 +191,8 @@ week（ISO week，UTC 周一起）
 | 账户/漏斗（T0/T1 部分、T2 覆盖率） | `canonical_company`、`lead`（status/queue/fit_verdict/icp_id）、`canonical_contact`、`contact_point`、`company_contact_channel`、`company_contact_point`、`company_channel_sighting` | — |
 | 来源归因（T1 源指标） | `raw_source_record`（`provider_key`、`source_class`、`ingest_status`、`disposition_code`）、`identity_link`（company ↔ raw，当前每条公司恰 1 个 provider） | `frame_registry` / `frame_snapshot`（frame 族） |
 | 判定质量（T1-005/006、G-004） | `lead.fit_verdict` / `fit_reasons`、`icp_backtest`、`run_shadow_diff`、`lead_decision`、`lead_outcome`、`icp_feedback` | `golden_*` 四表、金标数据集 |
-| 验证（T2） | `contact_point.status/verified_at/verification_method/catch_all`、`tool_budget_operation`（`result_schema='smtp-probe-verdict/v1'`） | `contact_point_verification_event` |
-| 运行与失败（G/诊断） | `discovery_run`、`discovery_company_job`、`run_event`、`tool_budget_operation`（成本） | `metric_observation` / rollup 表 |
+| 验证（T2） | `contact_point.status/verified_at/verification_method/catch_all` | `contact_point_verification_event` |
+| 运行与失败（G/诊断） | `discovery_run`、`discovery_company_job`、`run_event` | `metric_observation` / rollup 表 |
 | 触达/回复（T3/T4） | 不在本库；SaaS `outreach_send` / `outreach_reply` / `cost_ledger`（P4 前 DRAFT） | 同上 + `metric_rollup_*` |
 | 召回（T1） | `docs/metrics/frames/frame-registry.v1.json`（19 法域登记，校验器 `scripts/metrics/frame-registry.mjs`）；`scripts/metrics/capture-recapture.mjs`（两源 Chapman + 三源 log-linear） | `frame_registry`/`frame_snapshot` 表 + `cr_estimate`（PR-10/11/13 后续） |
 | 金标（T1-005/006、G-004/005） | 历史评测集已归档到 Git | 真实样本、标注 rubric、`golden_*` 四表与 runner（PR-07/08） |
@@ -240,7 +240,7 @@ week（ISO week，UTC 周一起）
 | T2-007 | `contact_role_coverage` | ratio | 有决策人角色（seniority ∈ c_level/vp/director/manager 或 title 命中）的 match 账户 | match 账户 | 角色未知不算 | 周 | 默认 | ACTIVE | ≥60% |
 | T2-008 | `contacts_per_matched_account` | ratio | 联系人总数（去重） | match 账户 | 去重 | 周 | 默认 | ACTIVE | ≥2.0 |
 | T2-009 | `verification_freshness_ratio` | ratio | 90/180 天内验证的已验证点 | 已验证点 | — | 周 | 默认+channel | ACTIVE | ≥90% |
-| T2-010 | `cost_per_valid_contact` | usd | 富化+验证+人工成本（`tool_budget_operation` 实扣口径） | VALID 联系人数 | 含失败成本 | 月 | 默认 | DRAFT | 报告；目标 ≤$0.80 |
+| T2-010 | `cost_per_valid_contact` | usd | 富化+验证+人工成本 | VALID 联系人数 | 含失败成本 | 月 | 默认 | DRAFT | 报告；目标 ≤$0.80 |
 
 ### 3.4 T3 互动（触达后；P4 前全部 DRAFT）
 
