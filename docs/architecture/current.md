@@ -107,7 +107,7 @@ scored_at? / queue_basis?（2026-10-14 起的可选字段：评分时刻；接�
 
 ## 7. API ownership
 
-- 保留：`/companies` `/icps` `/query-plans` `/discovery-runs` `/canonical-companies` `/leads` `/suppressions`（+补 `/events` 拉取、`/evidence` 查询、`/deletion-requests`）。
+- 获客和集成接口包括 `/companies` `/icps` `/query-plans` `/discovery-runs` `/canonical-companies` `/leads`、`/events` 拉取和`/evidence` 查询。禁联判断用于获客和投递；内部删除工作流处理卖方资料清理和历史请求。
 - `/campaigns` `/outreach` `/qgos` `/opportunities` **不属于本仓，任何时候不在本仓新增**；调整边界需按 [产品范围](../product-scope.md) 取得书面确认。
 - 服务间端点（`x-service-token`、mTLS/JWS、平台 JWKS）不进入用户 OpenAPI 的 `securitySchemes`；它们按控制面/平台接口管理，守卫与清单见 controller 注释与对应 guard。
 - 统一返回信封 **✅ 收口④已定稿（PR #48）**：2xx 一律 `{data}`；分页 `{data, page:{next_cursor, has_more}}`；错误 `{error:{code,message,details?}}`；`/health*` 探针例外。协议键 snake_case、资源字段 camelCase；运行时与 swagger 声明同源（`common/envelope.ts` + `common/api-envelope.decorator.ts`）。契约唯一真值=code-first 导出的 `packages/contracts/openapi/openapi.json`；端点与 operationId 数量只从机器合同即时计算，不在权威文档手抄。CI 重导出 OpenAPI 核对一致性，并比对 SaaS 已使用操作的兼容性。Evidence/Quality/Rights/Freshness/Cost/Partial 等信封扩展字段待收口⑤⑥随一等 Signal/权利词表补充。

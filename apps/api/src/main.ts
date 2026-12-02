@@ -154,10 +154,10 @@ function buildOpenApi(app: Parameters<typeof SwaggerModule.createDocument>[0]) {
     .addTag('Market Candidate Generations', '明确意图、受控市场候选生成、持久结果与零重发恢复；不证明市场或买家有效性')
     .addTag('Claims', '企业事实与来源：审批 / 驳回 / 撤销、冲突裁决')
     .addTag('ICP', '理想客户画像：规则、回溯测试、查询计划')
-    .addTag('Discovery', '查询计划执行、规范化公司、联系人补全、抑制名单')
+    .addTag('Discovery', '查询计划执行、规范化公司、联系人补全与禁联判断')
     .addTag('Leads', '评分产出与交付：交付包、接受 / 拒绝、制裁复核')
     .addTag('JudgmentReview', '判定质量：人工复核队列（认领 / 裁决 / 结论回流）与判定明细')
-    .addTag('Channels', '渠道数据源：平台渠道注册/治理/试跑（运营身份 ops:*），租户启用与私有导入')
+    .addTag('Channels', '渠道数据源：平台渠道注册、治理与试跑（运营身份 ops:*）')
     .addTag('Skills', 'AI 底座：技能目录、版本与运营启停（ops:read / ops:write）')
     .addTag('Packs', 'AI 底座：规则/内容包（Pack）草稿、校验、试跑、评测、发布、激活与灰度')
     .addTag('Agents', 'AI 底座：agent 注册表与运营启停（ops:read / ops:write）')
@@ -165,8 +165,6 @@ function buildOpenApi(app: Parameters<typeof SwaggerModule.createDocument>[0]) {
     .addTag('Metrics', '度量：指标字典目录、观测与日/周聚合（只读，ch01）')
     .addTag('Outreach', '受控邮件触达：DNC 预检、平台级抑制与联系人可触达性查询（含服务令牌端点）')
     .addTag('Events', '事件投递账本与确认回执')
-    .addTag('Compliance', '数据主体删除请求（Art.17）')
-    .addTag('DataExports', '异步租户数据导出：按域或全量打包 CSV / JSONL / ZIP 并流式下载')
     .addTag('ExecutionBudget', '平台内部执行预算包络（服务间调用，普通前端不调用）')
     .addTag('Campaign', 'Campaign 控制面内部入口（服务间调用，普通前端不调用）')
     .addTag('PlatformAuthority', '平台权威通道（服务间调用，普通前端不调用）')
@@ -190,7 +188,7 @@ function buildOpenApi(app: Parameters<typeof SwaggerModule.createDocument>[0]) {
   Object.assign(document, {
     'x-tagGroups': [
       { name: '获客主链路', tags: ['Companies', 'Claims', 'Market Candidates', 'ICP', 'Discovery', 'Leads'] },
-      { name: '运营与合规', tags: ['Reports', 'Metrics', 'Events', 'Compliance', 'DataExports', 'Skills', 'Packs', 'Agents'] },
+      { name: '运营与合规', tags: ['Reports', 'Metrics', 'Events', 'Skills', 'Packs', 'Agents'] },
       { name: '平台间通道', tags: ['ExecutionBudget', 'PlatformAuthority', 'Campaign'] },
       { name: '系统', tags: ['Workspace', 'System'] },
     ],

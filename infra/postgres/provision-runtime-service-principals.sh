@@ -37,7 +37,10 @@ const forbidden = new Set([
   "runtime_api",
   "runtime_worker",
   "runtime_outbox_relay",
+  // Reserved retired names must not be provisioned as active service logins.
   "runtime_platform_worker",
+  "runtime_platform_worker_login",
+  "site_build_provider_wire",
   "execution_budget_platform_writer",
   "runtime_outbox_relay_worker",
   "runtime_memory_outbox_reader",
