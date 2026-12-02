@@ -79,6 +79,7 @@ export interface StreamingCompanyExtraction {
   readonly websiteIdentity?: WebsiteIdentity;
   /** A first-party HTTP capture for the optional company overview. */
   readonly overviewPage?: CompanyOverviewPage;
+  readonly salesPage?: CompanyOverviewPage;
   readonly jsonLd: JsonLdFacts;
   readonly channels: StreamingExtractionChannels;
   readonly pagesFetched: readonly string[];
@@ -539,6 +540,18 @@ async function fetchSinglePageHtml(
   };
 }
 
+/** Fetch exactly the first-party search hit, without exploring other pages or rendering it. */
+export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreamingInput, url: string): Promise<CompanyOverviewPage | null> {
+  if (!companyWebsiteSource(url, input.domain)) return null;
+  const response = await input.broker.invoke<HttpGetInput, HttpGetOutput>('http.get',
+    { url, respectRobots: true, timeoutMs: 10_000 }, toolCtx(input, 'l1-sales'));
+  const fetchedAt = rawCaptureTime(response);
+  const { finalUrl, text, ok, blocked } = response.data;
+  if (!ok || blocked || !text || !fetchedAt || !finalUrl || !companyWebsiteSource(finalUrl, input.domain) ||
+      isPdfBodyContent(text) || isWafStubHtml(text)) return null;
+  return { url: finalUrl, text: extractVisibleBodyText(text), fetchedAt };
+}
+
 function emptyPage(url: string, reason: string): PageFetchOutcome {
   return { html: '', finalUrl: url, method: 'skipped', usedCrawl4aiFallback: false, usedWwwRetry: false,
     pdfSkipped: false, robotsBlocked: false, failureReason: reason };
@@ -892,6 +905,8 @@ async function extractCompanyWebsiteStreamingDirect(
     metaDescription: homeChannels.metaDescription,
     visibleText: combinedText,
     websiteIdentity: identity,
+    ...(home.method === 'raw_http' && home.fetchedAt && companyWebsiteSource(home.finalUrl, input.domain)
+      ? { salesPage: { url: home.finalUrl, fetchedAt: home.fetchedAt, text: homeText } } : {}),
     ...(home.method === 'raw_http' && home.fetchedAt && companyWebsiteSource(home.finalUrl, input.domain)
       ? {
         overviewPage: {

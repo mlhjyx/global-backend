@@ -1,3 +1,4 @@
+import type { WebsiteSalesEvidence, SalesProofField } from '../../shared-facts/website-sales-evidence';
 import { PrismaClient } from '@prisma/client';
 import Redis, { type RedisOptions } from 'ioredis';
 import {
@@ -610,6 +611,12 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
       await this.entityGraphRepo.upsertEntityGraphFact(sanitized.fact, { nowMs: now.getTime() }).catch(() => undefined);
     }
     return outcome;
+  }
+
+  async saveSalesEvidence(domain: string, isImportedBuyer: boolean, field: SalesProofField,
+    evidence: readonly WebsiteSalesEvidence[]): Promise<void> {
+    if (!this.canWrite() || isImportedBuyer || !evidence.length) return;
+    await this.entityGraphRepo.saveSalesEvidence(domain, field, evidence).catch(() => undefined);
   }
 
   async recordDeadDomainSignal(input: {

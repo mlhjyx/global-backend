@@ -57,6 +57,23 @@ function approvedPaths(value: Prisma.JsonValue | null): string[] | null {
   return value as string[];
 }
 
+/** Internal fit processing uses advisory public-web policy. Explicit path and terms restrictions still apply. */
+export async function companyWebsiteMatchAllowed(db: Pick<Prisma.TransactionClient, 'sourcePolicy'>, url: string): Promise<boolean> {
+  if (!isStableSafeHttpsUrl(url)) return false;
+  const site = new URL(url);
+  const apex = site.hostname.replace(/^www\./u, '');
+  const rows = await db.sourcePolicy.findMany({ where: { domain: { in: [apex, 'www.' + apex] } },
+    select: { reviewStatus: true, termsStatus: true, allowedPurpose: true, allowedPaths: true, disallowedPaths: true } });
+  return rows.every(policy => {
+    const allow = approvedPaths(policy.allowedPaths);
+    const deny = approvedPaths(policy.disallowedPaths);
+    return policy.reviewStatus !== 'SUSPENDED' && policy.termsStatus !== 'REVIEWED_RESTRICTED' &&
+      (policy.allowedPurpose === null || (Array.isArray(policy.allowedPurpose) && policy.allowedPurpose.includes('discovery'))) &&
+      allow !== null && deny !== null && (!allow.length || allow.some(prefix => site.pathname.startsWith(prefix))) &&
+      !deny.some(prefix => site.pathname.startsWith(prefix));
+  });
+}
+
 /** Advisory fetch permission alone does not authorize re-display of the website's prose. */
 export async function companyWebsiteDisplayAllowed(
   db: Pick<Prisma.TransactionClient, 'sourcePolicy'>,

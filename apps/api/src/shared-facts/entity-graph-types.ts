@@ -117,6 +117,7 @@ export interface MailSecurityMetadata {
 }
 
 export interface FieldProvenanceEntry {
+  readonly salesEvidence?: readonly import('./website-sales-evidence').WebsiteSalesEvidence[];
   readonly tier: SourceTrustTier;
   readonly sourceKind: GreenFactSourceKind;
   readonly observedAt: string;
