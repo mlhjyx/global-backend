@@ -137,7 +137,7 @@
 
 | 模块 | 为什么没有接口 | 数据从哪来 |
 | --- | --- | --- |
-| `intent/` `signals/` | 意图信号是发现与评分流程的内部产物（`signal-ingest` / `intent-recompute` 由 worker 跑，`signal-query` 是内部读服务） | 信号随交付包一起给：`GET /leads/{id}/package` 的 `signals`；发现过程的中间状态看 `GET /discovery-runs/{id}` |
+| `intent/` `signals/` | 意图信号是发现与评分流程的内部产物 | 信号随交付包一起给：`GET /leads/{id}/package` 的 `signals`；发现过程的中间状态看 `GET /discovery-runs/{id}` |
 | `sanctions/` | 名单刷新是后台工作流；复核在 Lead 流程里 | 命中与复核走 `POST /leads/{id}/sanctions-review`；数据源状态看 `GET /data-providers` |
 | `acquisition/` | 执行/投影内部层（source adapter、租户投影、执行包络），被工作流调用 | 结果落库后经 Discovery / Leads 接口读出 |
 | `ai-tasks/` `model-runtime/` `model-gateway/` | 模型路由是部署配置（env：`MODEL_ACQUISITION_*`），不是运行时 API | 运营侧改 env 后重建容器，见 RUNBOOK |

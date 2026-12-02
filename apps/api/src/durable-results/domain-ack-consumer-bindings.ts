@@ -85,14 +85,11 @@ const DISCOVERY_GOVERNED_COMPANY_ACK_BINDINGS = Object.freeze([
   { producerId: 'tradefair.algolia', consumer: 'TradeFairDiscoveryProvider', domainAggregateType: 'RawSourceRecord', identity: 'run-provider-operation-result-digest', resultStrategy: 'typed_projection', resultSchema: 'tradefair-algolia/v1' },
   { producerId: 'discovery.extract_company', consumer: 'PublicWebDiscoveryProvider.mineDomain', domainAggregateType: 'RawSourceRecord', identity: 'run-provider-operation-result-digest', resultStrategy: 'typed_projection', resultSchema: 'discovery-extract-company/v1' },
   { producerId: 'discovery.extract_list', consumer: 'DirectoryDiscoveryProvider.extractList', domainAggregateType: 'RawSourceRecord', identity: 'run-provider-operation-result-digest', resultStrategy: 'typed_projection', resultSchema: 'discovery-extract-list/v1' },
-  // 结构化直连源（lineage v3）：consumer/resultSchema 必须与 discovery-query-governed-lineage.ts
-  // 的 PROVIDER_CONTRACT 一致；回执来自 ToolBroker 结算（typed_projection）。
+  // 结构化直连源（lineage v3）的回执来自 ToolBroker 持久投影（typed_projection）。
   { producerId: 'wikidata.sparql', consumer: 'WikidataDiscoveryProvider', domainAggregateType: 'RawSourceRecord', identity: 'run-provider-operation-result-digest', resultStrategy: 'typed_projection', resultSchema: 'wikidata-sparql/v1' },
   { producerId: 'osm.overpass', consumer: 'OsmDiscoveryProvider', domainAggregateType: 'RawSourceRecord', identity: 'run-provider-operation-result-digest', resultStrategy: 'typed_projection', resultSchema: 'osm-overpass/v1' },
   { producerId: 'ted.search', consumer: 'TedDiscoveryProvider', domainAggregateType: 'RawSourceRecord', identity: 'run-provider-operation-result-digest', resultStrategy: 'typed_projection', resultSchema: 'ted-search/v1' },
   { producerId: 'openfda.search', consumer: 'OpenFdaDiscoveryProvider', domainAggregateType: 'RawSourceRecord', identity: 'run-provider-operation-result-digest', resultStrategy: 'typed_projection', resultSchema: 'openfda-search/v1' },
-  // 获客 vNext W4：consumer/resultSchema 必须与 discovery-query-governed-lineage.ts 的
-  // PROVIDER_CONTRACT 一致；回执来自 ToolBroker 结算（typed_projection）。
   { producerId: 'opencorporates.search', consumer: 'OpenCorporatesDiscoveryProvider', domainAggregateType: 'RawSourceRecord', identity: 'run-provider-operation-result-digest', resultStrategy: 'typed_projection', resultSchema: 'opencorporates-search/v1' },
   // 获客 vNext W4 第二源：Companies House 公司注册发现（与联系人向 companies_house.search 的
   // 产品侧绑定（CanonicalCompany）并存：发现 run 内的公司回执走本 RawSourceRecord 分区）。
@@ -102,7 +99,6 @@ const DISCOVERY_GOVERNED_COMPANY_ACK_BINDINGS = Object.freeze([
   // Batch 1.4-B（local_query）：本地已审渠道库 `source_channel_record` 零出网回执。
   { producerId: 'channel_catalog.query', consumer: 'ChannelCatalogDiscoveryProvider', domainAggregateType: 'RawSourceRecord', identity: 'run-provider-operation-result-digest', resultStrategy: 'typed_projection', resultSchema: 'channel-catalog-query/v1' },
   // WEB-1：模型联网搜索的公司回执来自结构确认任务的持久投影（任务 id 即 producer）。
-  // consumer 必须与 discovery-query-governed-lineage.ts 的 PROVIDER_CONTRACT 一致。
   { producerId: 'discovery.web_search_candidates', consumer: 'ModelWebSearchDiscoveryProvider', domainAggregateType: 'RawSourceRecord', identity: 'run-provider-operation-result-digest', resultStrategy: 'typed_projection', resultSchema: 'discovery-web-search-candidates/v1' },
   // Google Places 独立发现源：回执来自 google_places.discover 工具结算（与 public_web 辅助调用 google_places.search 分区隔离）。
   { producerId: 'google_places.discover', consumer: 'GooglePlacesDiscoveryProvider', domainAggregateType: 'RawSourceRecord', identity: 'run-provider-operation-result-digest', resultStrategy: 'typed_projection', resultSchema: 'google-places-discover/v1' },
