@@ -1,3 +1,4 @@
+import { isContactFreeText } from './raw-source-provider-normalizer';
 /**
  * 名录抽取结果数据清洗与跨名录去重模块（directory → raw_source_record → canonical_company）。
  *
@@ -216,6 +217,17 @@ export function isDirectoryNoiseEntry(input: {
     }
   }
   return false;
+}
+
+/** Keep the listing's public location segments and discard any contact-bearing segment. */
+export function cleanDirectoryListingLocation(raw: unknown): string | undefined {
+  if (typeof raw !== 'string' || raw.length > 500) return undefined;
+  const parts = raw.normalize('NFKC').replace(/\p{Cf}/gu, '')
+    .split(/[,;|\n]+/u)
+    .map((part) => part.trim().replace(/\s+/gu, ' '))
+    .filter((part) => part && isContactFreeText(part) && !/https?:|www\./iu.test(part));
+  const location = parts.join(', ');
+  return location && location.length <= 500 ? location : undefined;
 }
 
 /**

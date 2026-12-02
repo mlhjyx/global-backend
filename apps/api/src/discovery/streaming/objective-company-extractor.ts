@@ -145,6 +145,8 @@ interface MergedObjectiveModelOutput {
 }
 
 export interface ExtractObjectiveCompanyInput {
+  readonly signal?: AbortSignal;
+  readonly rulesOnly?: boolean;
   readonly gateway: ModelGateway;
   readonly runtimeTelemetry?: RuntimeTelemetry;
   readonly workspaceId: string;
@@ -303,7 +305,7 @@ function findLinkedinCompanyUrl(socialLinks: readonly string[] | undefined): str
   return null;
 }
 
-function scrubModelInputText(text: string): string {
+export function scrubModelInputText(text: string): string {
   const kept: string[] = [];
   for (const line of text.split('\n')) {
     const trimmed = line.trim();
@@ -329,6 +331,7 @@ export function buildObjectiveExtractionSystemPrompt(): string {
       'Rules:',
       '1. NEVER output personal names, personal emails, personal phone numbers, or personal LinkedIn (/in/) URLs.',
       '2. Extract ONLY facts explicitly supported by the supplied text; never fabricate certifications, brands, or capabilities.',
+      'Describe third-party whole equipment sales, stocked products, brands and new-equipment quotations separately from installation, repair or hire. A business doing both can be a distributor. A serviced brand alone does not establish resale.',
       '3. Classify `trade_role` strictly from the closed enum: distributor | wholesaler | importer | installer_epc | system_integrator | retailer | manufacturer | oem | service_provider | unknown.',
       '4. List concrete `product_tags` (products, specs, categories), `certifications` (ISO/CE/TÜV/UL/MCS/CEC/VDE/INMETRO/etc.), `partner_brands` (third-party distributed/carried brands), `application_segments`, and `end_markets`.',
       '5. Keep `company_summary` factual, concise (<= 350 chars), and free of marketing hype or PII.',
@@ -512,7 +515,7 @@ export async function extractObjectiveCompanyProfile(
     ext.fetchMethod !== 'skipped' &&
     combinedSourceText.trim().length >= MIN_TEXT_FOR_MODEL_EXTRACTION;
 
-  if (!canInvokeModel) {
+  if (!canInvokeModel || input.rulesOnly) {
     return {
       profile: buildProfileFromParts({
         input,
@@ -549,6 +552,7 @@ export async function extractObjectiveCompanyProfile(
       input.gateway,
       {
         task: 'discovery.classify_trade_role',
+        signal: input.signal,
         prompt,
         system,
         model: input.modelOverride ?? contract.model,
@@ -600,9 +604,8 @@ export async function extractObjectiveCompanyProfile(
       llmCalled: true,
     };
   } catch (error) {
-    if (isExecutionControlError(error)) {
-      throw error;
-    }
+    if (isExecutionControlError(error)) throw error;
+    input.signal?.throwIfAborted();
     return {
       profile: buildProfileFromParts({
         input,

@@ -6,6 +6,7 @@ import {
   proxyActivities,
 } from '@temporalio/workflow';
 import type { UnderstandingActivities } from './understanding.activities';
+import { isOfferingSubpage } from '../adapters/site-links';
 import {
   describeUnderstandingFailure,
   type UnderstandingStage,
@@ -98,6 +99,10 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
     stage = 'crawlPages';
     const { pages: subPages } = await crawlActs.crawlPages({ workspaceId, companyId, urls: subUrls, ...command });
     const pages = [home, ...subPages];
+    const useWebsiteSources = patched('understanding-offering-source-pages-v1');
+    const offeringSourcePages = useWebsiteSources
+      ? [home, ...subPages.filter((page) => isOfferingSubpage(page.url))]
+      : pages;
 
     // Per-page extraction so every Evidence row points at the page it came from.
     // Claims and offerings extract concurrently across pages.
@@ -111,7 +116,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
         })),
       ),
       Promise.all(
-        pages.map(async (p) => ({
+        offeringSourcePages.map(async (p) => ({
           url: p.url,
           ...(p.durableReceipt ? { crawlDurableReceipt: p.durableReceipt } : {}),
           ...await modelActs.extractOfferings({ workspaceId, companyId, text: p.text, ...command }),
@@ -126,7 +131,10 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
     stage = 'persistPublicContacts';
     await dbActs.persistPublicContacts({ workspaceId, companyId, website, pages, ...command });
     stage = 'extractProfile';
-    await modelActs.extractAndPersistProfile({ workspaceId, companyId, website, text: home.text, ...command });
+    const profileText = useWebsiteSources && offeringSourcePages.length > 1
+      ? [home.text, ...offeringSourcePages.slice(1, 3).map((page) => page.text.slice(0, 4_000))].join('\n\n')
+      : home.text;
+    await modelActs.extractAndPersistProfile({ workspaceId, companyId, website, text: profileText, ...command });
   } catch (error) {
     // 阶段失败（重试用尽、控制错误、超时或取消）不能让画像永远停在 ENRICHING：先把「阶段:错误类型」
     // 回写到 company_profile（状态回 DRAFT）再抛原错误，工作流照旧失败、控制错误照旧可见。只处理

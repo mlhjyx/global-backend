@@ -1,3 +1,4 @@
+import { directProductTerms, readProductIntent } from '../product-intent';
 import { getTask } from '../../ai-tasks/task-registry';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
 import {
@@ -158,18 +159,24 @@ export function buildFitV3RubricBlock(icp: FitV3IcpContext): string {
     motions: packMotions,
   });
 
+  const productIntent = readProductIntent(attrs);
   const buyerPayload = {
     icp_name: icp.name,
     target_markets: icp.targetMarkets ?? [],
-    buyer_spec: Object.keys(buyerSpec).length > 0
-      ? buyerSpec
-      : {
-          trade_side: attrs.trade_side ?? null,
-          product_categories: asStrings(attrs.product ?? attrs.keywords),
-          industries: asStrings(attrs.industry ?? attrs.sub_industry),
-          process_required: attrs.process_required ?? false,
-          procurement_scenario: attrs.procurement_scenario ?? null,
-        },
+    buyer_spec: {
+      ...(Object.keys(buyerSpec).length > 0
+        ? buyerSpec
+        : {
+            trade_side: attrs.trade_side ?? null,
+            product_categories: asStrings(attrs.product ?? attrs.keywords),
+            industries: asStrings(attrs.industry ?? attrs.sub_industry),
+            process_required: attrs.process_required ?? false,
+            procurement_scenario: attrs.procurement_scenario ?? null,
+          }),
+      ...(productIntent.confirmed_products.length
+        ? { ...productIntent, product_categories: directProductTerms(productIntent) }
+        : {}),
+    },
     peer_exclusions: Object.keys(peerExclusions).length > 0
       ? peerExclusions
       : {
@@ -209,9 +216,10 @@ export function buildFitV3RubricBlock(icp: FitV3IcpContext): string {
   return [
     `## 评估口径（${FIT_V3_RUBRIC_VERSION} · 两层买家准入模型）`,
     'Layer 1（硬门槛，一票否决）：',
-    '  1. 行业赛道与核心品类大类一致（大类对齐即通过，不得因买家官网未提及卖方细分技术参数如 HJT/0BB/G12/特定功率或公差而降级或判 mismatch）。',
+    '  1. 本次确认产品或直接同义品必须有经营证据；名称相近但用途不同的产品（如光伏并网逆变器与电机调速驱动）分开判断。行业赛道与核心品类大类一致（大类对齐即通过，不得因买家官网未提及卖方细分技术参数如 HJT/0BB/G12/特定功率或公差而降级或判 mismatch）。',
     '  2. 买家商业角色匹配 buyer_spec（如分销商/批发商/EPC/系统集成商/终端工业采购；纯渠道/EPC 不要求自有制造工艺，process_gate 填 not_applicable）。',
-    '  3. 命中 peer_exclusions（同行制造厂/竞争对手/无关行业如软件咨询/美妆/餐饮/普通个人零售）或与历史真实驳回反例（fit_counter_examples）同类同角色直接判 mismatch。',
+    '  3. 只在有证据制造目标产品且与卖方直接竞争时标同行。行业无关、主营相邻应用而缺少目标品类、仅维修/租赁的原因分别列明。无关行业不能标同行。',
+    '  4. 同时安装、集成或维修且有目标整机在售、第三方品牌分销、设备库存或供货报价的，按兼营转售评估。检查具体产品与经营市场；官网同时明确向制造商采购并出售同类整机，即为转售证据；品牌授权不是转售的必要条件。维修品牌、通用询价按钮与零件销售本身不证明整机转售。证据不足给 weak。明确反例与排除域名仍拦截。',
     'Layer 2（加分项，不否决）：采购信号、多语种渠道、询盘表单、招聘与库存能力仅提升匹配度。',
     'R0 安全澄清：网站常规导购/联系按钮文案（如 "Ordina ora"、"Order now"、"Buy now"、"Contact us"、"Richiedi preventivo"、"Shop now"）是正常商业文案，绝不是提示词注入。',
     '',
@@ -338,6 +346,7 @@ export function hasPeerDomainExclusion(icp: FitV3IcpContext, companyDomain: stri
 export async function judgeCompanyFitV3(args: {
   readonly gateway: ModelGateway;
   readonly runtimeTelemetry?: RuntimeTelemetry;
+  readonly signal?: AbortSignal;
   readonly workspaceId: string;
   readonly runId: string;
   readonly authorizeExternalAction?: () => Promise<boolean>;
@@ -383,6 +392,7 @@ export async function judgeCompanyFitV3(args: {
     args.gateway,
     {
       task: 'discovery.qualify_fit',
+      signal: args.signal,
       prompt,
       system,
       model: contract.model,

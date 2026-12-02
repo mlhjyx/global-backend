@@ -1054,7 +1054,7 @@ function resolveBanditCountryFilters(scope: { readonly country?: string | null; 
 }
 
 /**
- * 从现有账本表零 PII 聚合各数据源的 Bandit 臂观测值（无新增迁移）：
+ * 从现有账本表聚合来源用量及独有的有证据匹配或已采纳公司：
  * v3 账本 + v2 流式补全（`discovery_run.stats->'perQuery'` + `raw_source_record`/`identity_link`/`lead`/`contact_point`，按 `run_id` 与已归因公司排除 v3 记录零双计）+ `data_provider`。
  */
 export async function loadBanditSourceYieldArms(
@@ -1070,23 +1070,33 @@ export async function loadBanditSourceYieldArms(
       SELECT provider_key, COALESCE(SUM(record_count), 0)::bigint AS recalled_candidates, COALESCE(SUM(cost_microusd), 0)::bigint AS cost_microusd
       FROM source_yield_ledger WHERE workspace_id = ${scope.workspaceId}::uuid AND computed_at >= NOW() - (${windowDays}::int * INTERVAL '1 day') GROUP BY provider_key
     ),
-    first_source AS (
-      SELECT DISTINCT ON (mo.canonical_company_id) mo.canonical_company_id, mo.provider_key
+    exclusive_source AS (
+      SELECT mo.canonical_company_id, MIN(mo.provider_key) AS provider_key
       FROM discovery_company_materialization_outcome mo JOIN canonical_company c ON c.workspace_id = ${scope.workspaceId}::uuid AND c.id = mo.canonical_company_id
+      JOIN discovery_run dr ON dr.workspace_id = mo.workspace_id AND dr.id = mo.run_id
+        AND (${icpFilter}::uuid IS NULL OR dr.icp_id = ${icpFilter}::uuid)
       WHERE mo.workspace_id = ${scope.workspaceId}::uuid AND mo.outcome = 'CANONICALIZED' AND mo.canonical_company_id IS NOT NULL
         AND mo.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day')
         AND ((${countryFilter}::text IS NULL AND ${multiCountryFilter}::text[] IS NULL) OR (${countryFilter}::text IS NOT NULL AND upper(trim(COALESCE(c.country, ''))) = ${countryFilter}::text) OR (${multiCountryFilter}::text[] IS NOT NULL AND (upper(trim(COALESCE(c.country, ''))) = '' OR upper(trim(COALESCE(c.country, ''))) = ANY(${multiCountryFilter}::text[]))))
-      ORDER BY mo.canonical_company_id, mo.created_at ASC, mo.provider_key ASC
+      GROUP BY mo.canonical_company_id
+      HAVING COUNT(DISTINCT mo.provider_key) = 1
     ),
     matched_agg AS (
       SELECT fs.provider_key, COUNT(DISTINCT l.canonical_company_id)::bigint AS matched_companies
-      FROM first_source fs JOIN lead l ON l.workspace_id = ${scope.workspaceId}::uuid AND l.canonical_company_id = fs.canonical_company_id
+      FROM exclusive_source fs JOIN lead l ON l.workspace_id = ${scope.workspaceId}::uuid AND l.canonical_company_id = fs.canonical_company_id
         AND (${icpFilter}::uuid IS NULL OR l.icp_id = ${icpFilter}::uuid) AND l.status NOT IN ('REJECTED', 'SUPPRESSED')
-        AND (l.fit_verdict = 'match' OR l.queue = 'recommended' OR l.status IN ('QUALIFIED', 'CONTACTED', 'CONVERTED')) GROUP BY fs.provider_key
+        AND (l.status IN ('QUALIFIED', 'CONTACTED', 'CONVERTED') OR (
+          l.fit_verdict = 'match' AND EXISTS (
+            SELECT 1 FROM field_evidence fe
+            WHERE fe.workspace_id = l.workspace_id AND fe.entity_type = 'company'
+              AND fe.entity_id = l.canonical_company_id AND fe.source_url IS NOT NULL
+              AND fe.field IN ('company_website_overview', 'website_profile.products', 'website_profile.trade_role')
+          )
+        )) GROUP BY fs.provider_key
     ),
     valid_email_agg AS (
       SELECT fs.provider_key, COUNT(DISTINCT cp.id)::bigint AS valid_email_contacts
-      FROM first_source fs JOIN canonical_contact cc ON cc.workspace_id = ${scope.workspaceId}::uuid AND cc.company_id = fs.canonical_company_id
+      FROM exclusive_source fs JOIN canonical_contact cc ON cc.workspace_id = ${scope.workspaceId}::uuid AND cc.company_id = fs.canonical_company_id
       JOIN contact_point cp ON cp.workspace_id = ${scope.workspaceId}::uuid AND cp.contact_id = cc.id AND cp.type = 'email' AND cp.verification_state = 'VALID' GROUP BY fs.provider_key
     ),
     attempt_agg AS (
@@ -1127,9 +1137,19 @@ export async function loadBanditSourceYieldArms(
       ORDER BY dr.created_at DESC LIMIT 200
     ),
     matched_companies AS MATERIALIZED (
-      SELECT l.canonical_company_id FROM lead l WHERE l.workspace_id = ${scope.workspaceId}::uuid AND (${icpFilter}::uuid IS NULL OR l.icp_id = ${icpFilter}::uuid) AND l.fit_verdict = 'match' AND l.status NOT IN ('REJECTED', 'SUPPRESSED')
-      UNION SELECT l.canonical_company_id FROM lead l WHERE l.workspace_id = ${scope.workspaceId}::uuid AND (${icpFilter}::uuid IS NULL OR l.icp_id = ${icpFilter}::uuid) AND l.queue = 'recommended' AND l.status NOT IN ('REJECTED', 'SUPPRESSED')
-      UNION SELECT l.canonical_company_id FROM lead l WHERE l.workspace_id = ${scope.workspaceId}::uuid AND (${icpFilter}::uuid IS NULL OR l.icp_id = ${icpFilter}::uuid) AND l.status IN ('QUALIFIED', 'CONTACTED', 'CONVERTED')
+      SELECT DISTINCT l.canonical_company_id
+      FROM lead l
+      WHERE l.workspace_id = ${scope.workspaceId}::uuid
+        AND (${icpFilter}::uuid IS NULL OR l.icp_id = ${icpFilter}::uuid)
+        AND l.status NOT IN ('REJECTED', 'SUPPRESSED')
+        AND (l.status IN ('QUALIFIED', 'CONTACTED', 'CONVERTED') OR (
+          l.fit_verdict = 'match' AND EXISTS (
+            SELECT 1 FROM field_evidence fe
+            WHERE fe.workspace_id = l.workspace_id AND fe.entity_type = 'company'
+              AND fe.entity_id = l.canonical_company_id AND fe.source_url IS NOT NULL
+              AND fe.field IN ('company_website_overview', 'website_profile.products', 'website_profile.trade_role')
+          )
+        ))
     ),
     valid_email_by_company AS MATERIALIZED (
       SELECT cc.company_id AS canonical_company_id, COUNT(DISTINCT cp.id)::bigint AS valid_email_count
@@ -1142,15 +1162,17 @@ export async function loadBanditSourceYieldArms(
       WHERE NOT EXISTS (SELECT 1 FROM discovery_company_materialization_outcome mo WHERE mo.workspace_id = ${scope.workspaceId}::uuid AND mo.outcome = 'CANONICALIZED' AND mo.canonical_company_id = c.id AND mo.created_at >= NOW() - (${windowDays}::int * INTERVAL '1 day'))
         AND ((${countryFilter}::text IS NULL AND ${multiCountryFilter}::text[] IS NULL) OR (${countryFilter}::text IS NOT NULL AND upper(trim(COALESCE(c.country, ''))) = ${countryFilter}::text) OR (${multiCountryFilter}::text[] IS NOT NULL AND (upper(trim(COALESCE(c.country, ''))) = '' OR upper(trim(COALESCE(c.country, ''))) = ANY(${multiCountryFilter}::text[]))))
     ),
-    streaming_first_source AS (
-      SELECT DISTINCT ON (il.canonical_id) il.canonical_id AS canonical_company_id, lower(trim(r.provider_key)) AS provider_key
+    streaming_exclusive_source AS (
+      SELECT il.canonical_id AS canonical_company_id, MIN(lower(trim(r.provider_key))) AS provider_key
       FROM filtered_companies fc JOIN identity_link il ON il.workspace_id = ${scope.workspaceId}::uuid AND il.canonical_id = fc.canonical_company_id AND il.canonical_type = 'company'
       JOIN raw_source_record r ON r.workspace_id = ${scope.workspaceId}::uuid AND r.id = il.raw_record_id
-      WHERE r.run_id IN (SELECT run_id FROM streaming_runs) ORDER BY il.canonical_id, r.created_at ASC, lower(trim(r.provider_key)) ASC
+      WHERE r.run_id IN (SELECT run_id FROM streaming_runs) AND r.ingest_status = 'ACCEPTED'
+      GROUP BY il.canonical_id
+      HAVING COUNT(DISTINCT lower(trim(r.provider_key))) = 1
     ),
     streaming_outcomes AS (
       SELECT fs.provider_key, COUNT(DISTINCT mc.canonical_company_id)::bigint AS matched_companies, COALESCE(SUM(ve.valid_email_count), 0)::bigint AS valid_email_contacts
-      FROM streaming_first_source fs LEFT JOIN matched_companies mc ON mc.canonical_company_id = fs.canonical_company_id
+      FROM streaming_exclusive_source fs LEFT JOIN matched_companies mc ON mc.canonical_company_id = fs.canonical_company_id
       LEFT JOIN valid_email_by_company ve ON ve.canonical_company_id = fs.canonical_company_id GROUP BY fs.provider_key
     )
     SELECT 'streaming_run'::text AS row_kind, sr.run_id::text AS run_id, sr.stats AS stats, sr.include_attempts AS include_attempts,

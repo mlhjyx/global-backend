@@ -13,6 +13,8 @@ import { isValidEuVat } from "./website-profile/eu-vat";
 import { isRegisteredAddressText } from "./website-profile/impressum";
 import { readCompanyWebsiteOverview } from "./website-profile/company-overview";
 
+import { sanitizeStreamingExtractionNamespace } from './streaming/stored-extraction';
+
 const RETAINED_TOP_LEVEL_KEYS = new Set([
   "manufacturer_network",
   "company_website_overview",
@@ -49,6 +51,7 @@ const RETAINED_TOP_LEVEL_KEYS = new Set([
   "source_fair",
   "source_kind",
   "stand",
+  "streaming_extraction",
   "structured_harvest",
   "ted",
   "ted_buyer",
@@ -589,7 +592,7 @@ export function sanitizeCanonicalCompanyAttributes(
   return Object.fromEntries(
     Object.entries(value as Record<string, unknown>).flatMap(([key, item]) => {
       if (!RETAINED_TOP_LEVEL_KEYS.has(key)) return [];
-      const sanitized = key === 'manufacturer_network'
+      const sanitized = key === 'streaming_extraction' ? sanitizeStreamingExtractionNamespace(item) : key === 'manufacturer_network'
         ? sanitizeManufacturerNamespace(item)
         : key === 'company_website_overview'
           ? readCompanyWebsiteOverview(item)

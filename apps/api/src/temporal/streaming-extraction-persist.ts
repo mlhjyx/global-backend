@@ -1,3 +1,6 @@
+import { sanitizeStreamingExtractionNamespace } from '../discovery/streaming/stored-extraction';
+import { canonicalCompanyAttributesEqual } from '../discovery/canonical-company-attributes';
+import { projectDeliveryProfile, projectSharedWebsiteFact, type DeliveryProfile, type SharedWebsiteFact } from './streaming-delivery-facts';
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import {
@@ -110,6 +113,7 @@ export async function persistStreamingExtractionFacts(
   companyId: string,
   extraction: StreamingCompanyExtraction,
   companyOverview?: CompanyWebsiteOverview,
+  delivery?: { shared?: SharedWebsiteFact; fresh?: DeliveryProfile },
 ): Promise<void> {
   await lockWorkspaceSuppressionPolicy(tx, workspaceId);
   await tx.$queryRaw`
@@ -119,17 +123,21 @@ export async function persistStreamingExtractionFacts(
   `;
   const company = await loadCompanyForSuppressionSafeWrite(tx, workspaceId, companyId);
   if (!company) return;
+  if (delivery?.shared) return projectSharedWebsiteFact(tx, workspaceId, company, delivery.shared);
   const currentAttrs = isPlainRecord(company.attributes) ? { ...company.attributes } : {};
+  const priorStream = sanitizeStreamingExtractionNamespace(currentAttrs.streaming_extraction) ?? {};
+  // The profile and its evidence share a source and a timestamp. A crawl without
+  // a newer profile may update crawl observations only.
+  const observedAt = extraction.overviewPage?.fetchedAt ?? delivery?.fresh?.observedAt;
   const nextAttrs: Record<string, unknown> = {
     ...currentAttrs,
-    streaming_extraction: {
-      extractedAt: new Date().toISOString(),
-      homepageUrl: extraction.homepageUrl,
+    streaming_extraction: sanitizeStreamingExtractionNamespace({
+      ...priorStream,
+      extractedAt: observedAt ?? priorStream.extractedAt ?? new Date().toISOString(),
+      homepageUrl: priorStream.profileObservedAt ? priorStream.homepageUrl : extraction.homepageUrl,
       fetchMethod: extraction.fetchMethod,
       usedCrawl4aiFallback: extraction.usedCrawl4aiFallback,
       usedWwwRetry: extraction.usedWwwRetry,
-      title: extraction.title,
-      metaDescription: extraction.metaDescription,
       roleEmailCount: extraction.channels.roleEmails.length,
       phoneCount: extraction.channels.phones.length,
       hasInquiryForm: extraction.channels.hasInquiryForm,
@@ -140,8 +148,7 @@ export async function persistStreamingExtractionFacts(
       statutoryDirectorCount: extraction.statutoryDirectors?.length ?? 0,
       careersPageUrl: extraction.channels.careersPageUrl,
       socialLinks: extraction.channels.socialLinks.slice(0, 6),
-      ...(extraction.passiveDns ? { passiveDns: extraction.passiveDns } : {}),
-    },
+    }),
   };
   const candidateOverview = nextCompanyWebsiteOverview(
     currentAttrs.company_website_overview,
@@ -153,11 +160,14 @@ export async function persistStreamingExtractionFacts(
       ? candidateOverview
       : undefined;
   if (nextOverview) nextAttrs.company_website_overview = nextOverview;
-  const updated = await tx.canonicalCompany.updateMany({
-    where: { id: companyId, status: { not: 'SUPPRESSED' } },
-    data: { attributes: nextAttrs as Prisma.InputJsonValue, version: { increment: 1 } },
-  });
-  if (updated.count !== 1) return;
+  if (!canonicalCompanyAttributesEqual(currentAttrs, nextAttrs)) {
+    const updated = await tx.canonicalCompany.updateMany({
+      where: { id: companyId, status: { not: 'SUPPRESSED' } },
+      data: { attributes: nextAttrs as Prisma.InputJsonValue, version: { increment: 1 } },
+    });
+    if (updated.count !== 1) return;
+  }
+  if (delivery?.fresh) await projectDeliveryProfile(tx, workspaceId, { ...company, attributes: nextAttrs }, delivery.fresh);
   if (nextOverview) {
     await tx.fieldEvidence.create({
       data: {

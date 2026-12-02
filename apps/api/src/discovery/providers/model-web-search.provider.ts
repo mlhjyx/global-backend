@@ -1,3 +1,4 @@
+import { anchorProductSearch, productSearchAnchors } from '../product-intent';
 import { createHash } from 'node:crypto';
 import { getTask } from '../../ai-tasks/task-registry';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
@@ -275,6 +276,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
 
     // ── 1. 探索环：模型规划检索词，经 ToolBroker 执行搜索（回执为 auxiliary）──
     const hits: WebSearchToolHit[] = [];
+    const anchors = productSearchAnchors(query);
     let explored: readonly ModelWebSearchCandidate[];
     try {
       const loop = await runModelWebSearch(
@@ -301,7 +303,8 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
             };
           },
           search: async (q) => {
-            const rows = await this.searcher(ctx)(q);
+            const search = anchorProductSearch(q, anchors).slice(0, 300);
+            const rows = await this.searcher(ctx)(search);
             hits.push(...rows);
             return rows;
           },

@@ -48,6 +48,8 @@ import { createStreamingDiscoveryActivities } from "./discovery.streaming.activi
 import { configureDiscoveryV3GatewayWorker } from "./discovery-v3-gateway-reconciliation";
 import { discoveryRunLeaseReader } from "./discovery-run-lease";
 import { createRawSourceActivities } from "./raw-source.activities";
+import { DataRightsService } from "../compliance/data-rights.service";
+import { LeadService } from "../lead/lead.service";
 import { createQualifyActivities } from "./qualify.activities";
 import { createRejudgeActivities } from "./rejudge.activities";
 import { createBacklogActivities } from "./backlog.activities";
@@ -392,6 +394,8 @@ async function main(): Promise<void> {
   ); // discovery + external-intent sweep 共享一实例
   // 第五门制裁筛查引擎（worker 侧）：qualify 活动 screen 公司名 + 刷新活动重建索引。手工构造（非 Nest DI）；
   // 平台表无 RLS、app_user 只读 → prisma 读即可。DISABLED（Phase 1 默认）→ 空索引 → not_screened，no-op。
+  const rights = new DataRightsService(prisma);
+  await rights.onModuleInit();
   const sanctionsScreening = new SanctionsScreeningService(prisma);
   try {
     await sanctionsScreening.rebuildIndex();
@@ -511,7 +515,7 @@ async function main(): Promise<void> {
       ...createRun2PipelineActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, skills: skillResolver, contactEnrichmentSafety: safetyComposition.service }),
       ...createStreamingDiscoveryActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, sharedFactsHook: streamingSharedFacts, contactEnrichmentSafety: safetyComposition.service, urlContentCache: createPrismaUrlContentCache(prisma as unknown as UrlContentCacheDb) }),
       ...createRawSourceActivities({ prisma }),
-      ...createQualifyActivities({ prisma, sanctionsScreening }),
+      ...createQualifyActivities({ prisma, sanctionsScreening, leadService: new LeadService(prisma, rights, sanctionsScreening) }),
       ...createRejudgeActivities({ prisma, providers, gateway, broker, runtimeTelemetry: runtimeTelemetry.telemetry, skills: skillResolver }),
       ...createBacklogActivities({
         prisma,

@@ -355,13 +355,13 @@ export const piiExtension = Prisma.defineExtension({
     async withWorkspace<T>(
       workspaceId: string,
       fn: (tx: Prisma.TransactionClient) => Promise<T>,
-      options?: { maxWait?: number; timeout?: number },
+      options?: { maxWait?: number; timeout?: number; isolationLevel?: Prisma.TransactionIsolationLevel },
     ): Promise<T> {
       assertCandidateTenantAccess(workspaceId);
       const ctx = Prisma.getExtensionContext(this) as unknown as {
         $transaction: (
           cb: (tx: Prisma.TransactionClient) => Promise<T>,
-          options?: { maxWait?: number; timeout?: number },
+          options?: { maxWait?: number; timeout?: number; isolationLevel?: Prisma.TransactionIsolationLevel },
         ) => Promise<T>;
       };
       return ctx.$transaction(async (tx) => {

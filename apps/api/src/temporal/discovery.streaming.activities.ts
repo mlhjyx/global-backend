@@ -1,3 +1,6 @@
+import { reconcileStreamingL1Jobs } from './streaming-l1-outcome';
+import { L1Stages, L1StageTimeout } from '../discovery/streaming/l1-stages';
+import { inactiveRegisteredCompany, samePurchasingCompany } from '../discovery/streaming/qualification-evidence';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import type { CustomerCommand } from './customer-command';
 import { ApplicationFailure, Context } from '@temporalio/activity';
@@ -263,15 +266,13 @@ export function createStreamingDiscoveryActivities(deps: {
                 select: { canonicalId: true },
               })
             : [];
-        const uniqueIds = [...new Set(links.map((l) => l.canonicalId))].slice(
-          0,
-          MAX_STREAMING_L1_COMPANIES,
-        );
+        const uniqueIds = [...new Set(links.map((l) => l.canonicalId))].slice(0, MAX_STREAMING_L1_COMPANIES);
         const foundCompanies =
           uniqueIds.length > 0
             ? await tx.canonicalCompany.findMany({
                 where: { id: { in: uniqueIds }, status: { not: 'SUPPRESSED' } },
-                select: { id: true, name: true, domain: true, country: true },
+                select: { id: true, name: true, domain: true, country: true, attributes: true },
+                orderBy: { id: 'asc' },
               })
             : [];
         const icpModel = (tx as { icpDefinition?: { findUnique?: unknown } }).icpDefinition;
@@ -282,7 +283,13 @@ export function createStreamingDiscoveryActivities(deps: {
                 select: { name: true, targetMarkets: true, exclusions: true, companyAttributes: true },
               })
             : null;
-        return { searchCompanies: foundCompanies, icp: foundIcp };
+        const searchCompanies: typeof foundCompanies = [];
+        for (const company of foundCompanies) {
+          if (inactiveRegisteredCompany(company.attributes) || searchCompanies.some((prior) => samePurchasingCompany(company, prior))) continue;
+          searchCompanies.push(company);
+          if (searchCompanies.length === MAX_STREAMING_L1_COMPANIES) break;
+        }
+        return { searchCompanies, icp: foundIcp };
       });
 
       // Step 2 (OUTSIDE tx): recall Track A shared-pool candidates so pgReader/Redis never nest inside withWorkspace.
@@ -433,9 +440,11 @@ export function createStreamingDiscoveryActivities(deps: {
         const rawTimeoutMs = Number.parseInt(process.env.STREAMING_L1_COMPANY_TIMEOUT_MS ?? '', 10);
         const l1CompanyTimeoutMs =
           Number.isFinite(rawTimeoutMs) && rawTimeoutMs >= 5_000 ? rawTimeoutMs : 90_000;
-        let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-        const l1Work = (async () => {
+        const cancellation = Context.current().cancellationSignal;
+        const stages = new L1Stages(l1CompanyTimeoutMs, cancellation);
+        const evaluate = async () => {
           const resolvedExtraction = await resolveL1ExtractionWithSharedFacts({
+            stages,
             sharedFacts,
             broker: deps.broker,
             prisma: deps.prisma,
@@ -447,7 +456,7 @@ export function createStreamingDiscoveryActivities(deps: {
             ...(deps.urlContentCache ? { urlContentCache: deps.urlContentCache } : {}),
             singleflight,
           });
-          const effectiveDomain = resolvedExtraction.domain ?? loaded.company!.domain;
+          const effectiveDomain = resolvedExtraction.domain;
           const extraction = resolvedExtraction.extraction;
           const { sharedFactHit, cooldownFlagged, cooldownRetryAfterDays } = resolvedExtraction;
 
@@ -457,7 +466,8 @@ export function createStreamingDiscoveryActivities(deps: {
           ) ? candidatePage : undefined;
 
           throwIfActivityCancelled();
-          const fit = await judgeCompanyFitV3({
+          const fit = await stages.run('extract', (signal) => judgeCompanyFitV3({
+            signal,
             gateway: deps.gateway,
             runtimeTelemetry: deps.runtimeTelemetry,
             workspaceId: args.workspaceId,
@@ -485,9 +495,9 @@ export function createStreamingDiscoveryActivities(deps: {
               jsonLdSummary: extraction?.jsonLd.descriptions.join(' ') || null,
               overviewPage,
             },
-          });
+          }), false);
           return {
-            timedOut: false as const,
+            sharedWebsiteFact: resolvedExtraction.sharedWebsiteFact,
             effectiveDomain,
             extraction,
             sharedFactHit,
@@ -496,38 +506,17 @@ export function createStreamingDiscoveryActivities(deps: {
             overviewPage,
             fit,
           };
-        })();
-        const raced = await Promise.race([
-          l1Work,
-          new Promise<{ timedOut: true }>((resolve) => {
-            timeoutHandle = setTimeout(() => resolve({ timedOut: true }), l1CompanyTimeoutMs);
-            timeoutHandle.unref?.();
-          }),
-        ]).finally(() => {
-          if (timeoutHandle) clearTimeout(timeoutHandle);
-        });
-        if (raced.timedOut) {
-          // 防止单家公司长挂 profiling 拖死整轮寻源：硬截止到点即干净收尾为 skipped。
-          void l1Work.catch(() => undefined);
+        };
+        const raced = await evaluate().catch(async (error: unknown) => {
+          if (!(error instanceof L1StageTimeout)) throw error;
           await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
             await tx.discoveryCompanyJob.updateMany({
               where: { runId: args.runId, canonicalCompanyId: args.companyId },
-              data: { stage: 'skipped', finishedAt: new Date() },
+              data: { stage: 'skipped', lastErrorCode: 'L1_TIMEOUT', finishedAt: new Date() },
             });
           });
-          return {
-            companyId: args.companyId,
-            verdict: 'mismatch',
-            score: 0,
-            fetchMethod: 'skipped',
-            usedCrawl4aiFallback: false,
-            usedWwwRetry: false,
-            pdfSkipped: false,
-            channelsCount: 0,
-            sharedFactHit: false,
-            cooldownFlagged: false,
-          };
-        }
+          throw ApplicationFailure.nonRetryable('L1_TIMEOUT', 'L1_TIMEOUT');
+        });
         const {
           effectiveDomain,
           extraction,
@@ -564,12 +553,12 @@ export function createStreamingDiscoveryActivities(deps: {
 
         await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
           if (extraction && extraction.pagesFetched.length > 0) {
-            await persistStreamingExtractionFacts(tx, args.workspaceId, args.companyId, extraction, overview);
+            await persistStreamingExtractionFacts(tx, args.workspaceId, args.companyId, extraction, overview, { shared: raced.sharedWebsiteFact });
           }
           await upsertLeadFit(tx, args.workspaceId, args.icpId, args.companyId, fit);
           await tx.discoveryCompanyJob.updateMany({
             where: { runId: args.runId, canonicalCompanyId: args.companyId },
-            data: { stage: 'done', verdictDeep: fit.verdict, finishedAt: new Date() },
+            data: { stage: 'done', verdictDeep: fit.verdict, lastErrorCode: null, finishedAt: new Date() },
           });
           await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
           const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
@@ -676,6 +665,7 @@ export function createStreamingDiscoveryActivities(deps: {
             detectImportedBuyer: detectImportedBuyerInTx,
             persistExtractionFacts: persistStreamingExtractionFacts,
             throwIfCancelled: throwIfActivityCancelled,
+            cancellation: Context.current().cancellationSignal,
           },
           {
             workspaceId: args.workspaceId,
@@ -927,27 +917,23 @@ export function createStreamingDiscoveryActivities(deps: {
       await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const nowDate = new Date();
         const nowIso = nowDate.toISOString();
-        if (args.status === 'CANCELLED') {
-          await tx.discoveryCompanyJob.updateMany({
-            where: {
-              runId: args.runId,
-              stage: { in: ['queued', 'profiling', 'fitting', 'signals', 'contacts'] },
-            },
-            data: { stage: 'skipped', lastErrorCode: 'STREAMING_STOPPED', finishedAt: nowDate },
-          });
-        }
+        const current = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { status: true } });
+        if (current?.status !== 'RUNNING') return;
+        const { match, weak, mismatch, evaluated, timedOut, otherUnjudged, excluded, failed, status } =
+          await reconcileStreamingL1Jobs(tx, { workspaceId: args.workspaceId, runId: args.runId },
+            args.status, args.summary.l1Failed, nowDate);
         await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
         const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
         // A completed write and its outbox event commit together. A retry keeps that event's ID.
         if (!run || run.status !== 'RUNNING') return;
         const stageOutcome =
-          args.status === 'CANCELLED' ? 'cancelled' : args.status === 'FAILED' ? 'failed' : 'done';
+          status === 'CANCELLED' ? 'cancelled' : status === 'FAILED' ? 'failed' : 'done';
         // When every activity finished, the workflow summary also corrects overcounts from workers
         // without per-company results. Interrupted runs can have committed work without an acknowledgement.
-        const completed = args.status === 'DONE';
+        const completed = status === 'DONE';
         const { nextStats } = mergeStreamingProgress(run.stats, run, (current) => ({
           ...current,
-          runStatus: args.status,
+          runStatus: status,
           currentStage: stageOutcome,
           updatedAt: nowIso,
           stages: {
@@ -964,8 +950,8 @@ export function createStreamingDiscoveryActivities(deps: {
               ...current.stages.l1ExtractFit,
               status:
                 current.stages.l1ExtractFit.status === 'running' ? stageOutcome : current.stages.l1ExtractFit.status,
-              processed: Math.max(current.stages.l1ExtractFit.processed, args.summary.l1Processed),
-              failed: args.summary.l1Failed,
+              processed: evaluated, fitMatch: match, fitWeak: weak, fitMismatch: mismatch, timedOut, otherUnjudged,
+              failed,
               completedAt: current.stages.l1ExtractFit.completedAt ?? nowIso,
             },
             l2TopKEnrich: {
@@ -988,22 +974,6 @@ export function createStreamingDiscoveryActivities(deps: {
             },
           },
         }));
-        // A retry can increment progress again or move a judged job back to profiling.
-        // Count each persisted company verdict once, regardless of its current job stage.
-        const fitCounts = await tx.discoveryCompanyJob.groupBy({
-          by: ['verdictDeep'],
-          where: {
-            workspaceId: args.workspaceId,
-            runId: args.runId,
-            verdictDeep: { in: ['match', 'weak', 'mismatch'] },
-          },
-          _count: { _all: true },
-        });
-        const countVerdict = (verdict: string): number =>
-          fitCounts.find((row) => row.verdictDeep === verdict)?._count._all ?? 0;
-        const match = countVerdict('match');
-        const weak = countVerdict('weak');
-        const mismatch = countVerdict('mismatch');
         const finalStats: Record<string, unknown> = {
           ...nextStats,
           pipelineMode: 'streaming',
@@ -1015,9 +985,10 @@ export function createStreamingDiscoveryActivities(deps: {
           queriesFailed: args.summary.queriesFailed,
           rawCount: args.summary.rawCount,
           canonicalCount: args.summary.canonicalCount,
-          fitEvaluated: args.summary.l1Processed,
-          fitFailed: args.summary.l1Failed,
-          fit: { evaluated: match + weak + mismatch, match, weak, mismatch },
+          fitEvaluated: evaluated,
+          fitFailed: failed,
+          fitTimedOut: timedOut, fitOtherUnjudged: otherUnjudged, fitExcluded: excluded,
+          fit: { evaluated, match, weak, mismatch },
           contactsEnriched: args.summary.l2Enriched,
           contactsCreated: args.summary.l2ContactsFound,
           watchesRegistered: args.summary.watchesRegistered,
@@ -1027,13 +998,13 @@ export function createStreamingDiscoveryActivities(deps: {
         await tx.discoveryRun.update({
           where: { id: args.runId },
           data: {
-            status: args.status,
+            status,
             completedAt: nowDate,
             stats: finalStats as unknown as Prisma.InputJsonValue,
             phases: { ...phases, l2DoneAt: nowIso } as unknown as Prisma.InputJsonValue,
           },
         });
-        if (args.status === 'DONE' || args.status === 'PARTIAL') {
+        if (status === 'DONE' || status === 'PARTIAL') {
           await tx.discoveryQueryPlan.updateMany({
             where: { id: args.planId, status: 'READY' },
             data: { status: 'EXECUTED', version: { increment: 1 } },
@@ -1043,7 +1014,7 @@ export function createStreamingDiscoveryActivities(deps: {
           workspaceId: args.workspaceId,
           runId: args.runId,
           type: 'run_finished',
-          payload: { status: args.status, pipelineMode: 'streaming', ...args.summary },
+          payload: { status, pipelineMode: 'streaming', ...args.summary, l1Processed: evaluated, l1Failed: failed, l1TimedOut: timedOut },
         });
         await tx.outboxEvent.create({
           data: {
@@ -1053,13 +1024,13 @@ export function createStreamingDiscoveryActivities(deps: {
             aggregateId: args.runId,
             payload: {
               planId: args.planId,
-              status: args.status,
+              status,
               stats: projectDiscoveryCompletedStats(finalStats),
               ...(run.taskRef ? { taskRef: run.taskRef } : {}),
             } as Prisma.InputJsonValue,
           },
         });
-        if (args.summary.l1Processed > 0) {
+        if (evaluated > 0) {
           await tx.outboxEvent.create({
             data: {
               workspaceId: args.workspaceId,

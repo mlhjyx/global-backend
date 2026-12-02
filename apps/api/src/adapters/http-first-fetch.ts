@@ -163,6 +163,7 @@ export interface HttpFirstOptions {
   captureProfileText?: (html: string, minChars: number) => string | undefined;
   /** Fixed server Tool producer only, never selected by Tool input/context. */
   captureNavigation?: CompanyNavigationCapture;
+  navigationRecipe?: CompanyNavigationRecipe;
   /** Optional Docling PDF extractor when a non-exact HTTP response serves `application/pdf`. */
   extractPdf?: PdfMarkdownExtractor;
   /** Optional workspace scope passed to Docling concurrency/audit headers. */
@@ -345,7 +346,8 @@ function extractionSettings(options: HttpFirstOptions) {
         options.exactUrl === true &&
         typeof options.captureProfileText === "function"),
     minChars: options.minChars ?? defaultMinChars(),
-    cacheRecipe: !options.exactUrl && typeof options.captureNavigation === "function" ? COMPANY_NAVIGATION_RECIPE : undefined,
+    cacheRecipe: !options.exactUrl && typeof options.captureNavigation === "function"
+      ? options.navigationRecipe ?? COMPANY_NAVIGATION_RECIPE : undefined,
   };
 }
 function extractResponsePage(

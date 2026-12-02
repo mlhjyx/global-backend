@@ -1,3 +1,4 @@
+import { productTopics, readProductIntent, withProductIntent, type ProductIntent } from './product-intent';
 import type { Prisma } from '@prisma/client';
 import {
   MAX_QUERY_PLANNER_QUERIES,
@@ -451,10 +452,11 @@ export function icpMatchesRegisteredFairs(attributes: unknown): boolean {
     (Array.isArray(value) ? value : [value]).filter(
       (item): item is string => typeof item === 'string' && item.length > 0,
     );
+  const intent = readProductIntent(record);
   return (
     selectFairs({
-      industryTerms: [...strings(record.industry), ...strings(record.sub_industry)],
-      keywords: strings(record.keywords),
+      industryTerms: intent.confirmed_products.length ? [] : [...strings(record.industry), ...strings(record.sub_industry)],
+      keywords: intent.confirmed_products.length ? productTopics(intent) : strings(record.keywords),
       region: '',
     }).length > 0
   );
@@ -860,6 +862,7 @@ interface CoverageFillContext {
   /** ICP 的结构化贸易角色：兜底查询不得丢失它（否则 `trade_side` 只在模型查询里存在）。 */
   readonly tradeSide: string | null;
   readonly keywords: readonly string[];
+  readonly productIntent: ProductIntent;
   readonly priority: number;
   readonly registryFrameCountries: ReadonlySet<string> | null | undefined;
 }
@@ -931,17 +934,18 @@ function coverageFillQuery(
       industry: context.industry,
       tradeSide: context.tradeSide,
       borrowedKeywords: context.keywords,
+      productIntent: context.productIntent,
     });
     if (fill.cities.length > 0) filters.cities = [...fill.cities];
     if (fill.keywords.length > 0) keywords = [...fill.keywords];
   }
-  return {
+  return withProductIntent({
     source_class: source.sourceClass,
     filters,
     keywords,
     rationale,
     priority: context.priority,
-  };
+  }, context.productIntent);
 }
 
 /**
@@ -986,6 +990,7 @@ export function withSourceCoverage(
     industry: firstTermText(attributes.industry) ?? firstTermText(attributes.sub_industry),
     tradeSide: icpTradeRole(attributes),
     keywords: borrowedMarketKeywords(queries, firstTarget),
+    productIntent: readProductIntent(attributes),
     priority: queries.reduce((max, query) => Math.max(max, planPriority(query.priority)), 0) + 1,
     registryFrameCountries: deps.registryFrameCountries,
   };

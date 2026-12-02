@@ -1,3 +1,4 @@
+import { productSearchAnchors } from '../product-intent';
 import {
   CompanyDiscoveryAdapter,
   CompanyDiscoveryQuery,
@@ -206,6 +207,8 @@ function mapIndustries(query: CompanyDiscoveryQuery): string[] {
   if (Array.isArray(f._industryQids)) {
     return (f._industryQids as unknown[]).filter((q): q is string => typeof q === 'string' && !!q);
   }
+  const anchors = productSearchAnchors(query);
+  if (anchors.length) return mapIndustryToQids(anchors);
   const raw = [f.industry, f.sub_industry].flat().filter(Boolean).map(String);
   const kw = (query.keywords ?? []).map(String);
   return mapIndustryToQids([...raw, ...kw]);

@@ -179,13 +179,13 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
   'company_understanding.extract_claims': {
     id: 'company_understanding.extract_claims',
     // 理解管线的页面抓取以本契约身份经 Broker（understanding.activities）——白名单收口②填实。
-    allowedTools: ['crawl4ai.fetch'],
+    allowedTools: ['crawl4ai.fetch', 'crawl4ai.render', 'http.get'],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 180000,
     primaryAttemptTimeoutMs: 35_000,
     description:
-      '从企业官网/文档文本中抽取带类型与置信度的企业事实（Claim）。覆盖 KNW-002 全范围：能力、认证、案例、参数、MOQ、交期、市场、企业基本面；发现营销性/绝对化表述时输出 forbidden_expression_candidate 供品牌审核。只抽文本中明确存在的信息。',
+      '从企业官网/文档文本中抽取带类型与置信度的企业事实（Claim）。覆盖 KNW-002 全范围：能力、认证、案例、参数、MOQ、交期、市场、企业基本面；发现营销性/绝对化表述时输出 forbidden_expression_candidate 供品牌审核。只抽文本中明确存在的信息。市场事实保留原文点名的国家、大区或全球销售覆盖及其出口、客户、分销、销售或海外服务上下文；总部国家可独立写成 company_fact；总部地址和仅参展地点不能写作销售市场。',
     outputSchema: closedObject({
       claims: boundedArray(64, closedObject({
         type: boundedString(80, {
@@ -215,11 +215,15 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     timeoutMs: 120000,
     primaryAttemptTimeoutMs: 35_000,
     description:
-      '从企业官网首页文本提炼企业画像：行业归类与一段话简介（中文，仅基于给定文本，不得编造规模/年份等未出现的信息）。',
+      '从企业官网首页与可用产品页提炼主营行业、经营性质和一段中文简介。忽略新闻活动和宣传口号。自有设备制造与替客户做加工、安装、维修或供应公用事业要区分。以卖方实际主营业务命名行业，避免把产品应用行业当成卖方行业。只依据文本，无法确认时留空或标 unknown。简介保留文本明确的总部国家与出口销售，但不得推测国家。',
     outputSchema: closedObject({
-      industry: boundedString(500, { description: '主行业，如「精密金属加工设备制造」' }),
+      industry: boundedString(500, { description: '主行业，如「激光切割设备制造」或「激光切割加工服务」' }),
+      businessActivity: boundedString(16, {
+        enum: ['manufacturing', 'service', 'distribution', 'utility', 'unknown'],
+        description: '按卖方主营业务判断经营性质',
+      }),
       summary: boundedString(8000, { description: '80-150 字中文简介' }),
-    }, ['industry', 'summary']),
+    }, ['industry', 'summary', 'businessActivity']),
     model: acquisitionModel('company_understanding.extract_profile', ACQUISITION_FLASH_TIER_MODEL),
     acceptsModelSubstitute: true,
     risk: 'low',
@@ -235,7 +239,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     timeoutMs: 180000,
     primaryAttemptTimeoutMs: 35_000,
     description:
-      '从企业官网页面文本中抽取结构化的产品/服务（Offering）：名称、简述、关键属性（MOQ/交期/参数/认证/材料等，仅当文本中明确出现时才填），并附来源原文片段。禁止编造文本中不存在的属性。',
+      '从企业官网页面文本中抽取结构化的产品/服务（Offering）：名称、简述、关键属性（MOQ/交期/参数/认证/材料等，仅当文本中明确出现时才填），并附来源原文片段。禁止编造文本中不存在的属性。只收企业实际对外提供的具体产品或收费业务，排除公司新闻、活动、员工福利、导航入口、宣传口号、售前咨询与泛化服务支持。',
     outputSchema: closedObject({
       offerings: boundedArray(128, closedObject({
         name: boundedString(500, { description: '产品/服务名（保留原文语言）' }),
@@ -293,6 +297,12 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
         business_model: MODEL_FACT_VALUE,
         end_markets: MODEL_FACT_VALUE,
         product: MODEL_FACT_VALUE,
+        direct_product_synonyms: boundedArray(12, boundedString(200, {
+          description: '已确认产品的直接同义词或目标市场译名。同一种商品的叫法，禁止写其应用设备、配件、上位行业或买家角色。',
+        })),
+        adjacent_applications: boundedArray(12, boundedString(200, {
+          description: '相邻设备和配套应用，单列作机会线索。例如冷水机的应用是激光设备。',
+        })),
         trade_side: MODEL_FACT_VALUE,
       }, [], { description: '目标公司属性：行业/规模/地区/技术等' }),
       pain_points: boundedArray(8, boundedString(2000)),
@@ -534,6 +544,10 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
           website: boundedString(2048, { description: '官网 URL 或域名（仅当页面出现）' }),
           location: boundedString(500, { description: '城市/国家（仅当页面出现）' }),
           detail_url: boundedString(2048, { description: '该公司在名录内的详情页链接（仅当页面出现）' }),
+          product_evidence: boundedString(300, { description: '该成员在售或经营产品的原文短句' }),
+          sales_role_evidence: boundedString(300, { description: '该成员销售或经营角色的原文短句' }),
+          product_mismatch_evidence: boundedString(300, { description: '该成员经营产品明确不符的公司级原文，不能从缺失信息推断' }),
+          sales_role_mismatch_evidence: boundedString(300, { description: '该成员明确不具备目标销售角色的公司级原文，不能从缺失信息推断' }),
         }, ['name'])),
         description: '页面中列出的公司（去重）',
       },
@@ -671,7 +685,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
         }),
         keywords: {
           ...boundedArray(32, boundedString(200)),
-          description: '检索关键词：用目标市场的语言书写，可给多个本地同义词，不要用中文',
+          description: '检索关键词：用目标市场的语言书写，每个关键词保留 confirmed_products 或其直接同义词，禁止把相邻应用当成产品。',
         },
         rationale: boundedString(4000, { description: '为什么选这个源、这些条件' }),
         priority: {

@@ -59,7 +59,7 @@ export function finalizeDiscoveryRunStats(
   // The locked row is the only authority for the diagnostics namespace: keep it
   // when committed (even if it cannot be re-parsed), and never adopt a
   // workflow-injected field of the same name.
-  for (const key of ['queryDiagnostics', 'queryLoss']) {
+  for (const key of ['queryDiagnostics', 'queryLoss', 'directory_pilot']) {
     if (Object.hasOwn(stored, key)) {
       finalStats = { ...finalStats, [key]: stored[key] };
     } else if (Object.hasOwn(finalStats, key)) {
@@ -77,6 +77,6 @@ export function finalizeDiscoveryRunStats(
 export function projectDiscoveryCompletedStats(
   stats: Record<string, unknown>,
 ): Record<string, unknown> {
-  const { queryDiagnostics: _diagnostics, queryLoss: _loss, ...rest } = stats;
+  const { queryDiagnostics: _diagnostics, queryLoss: _loss, directory_pilot: _directoryPilot, ...rest } = stats;
   return rest;
 }
