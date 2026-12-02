@@ -23,6 +23,7 @@ export const INTERNAL_COMMANDS: ReadonlySet<string> = new Set([
 /** 外部集成事件：路由进 outbox_delivery，SaaS 经 GET /events 拉取或 webhook 推送。 */
 export const INTEGRATION_EVENTS: ReadonlySet<string> = new Set([
   'LeadQualified',
+  'LeadQualifiedContactsRefreshed',
   'LeadsScored',
   'CandidateBatchCompleted', // M2 步 10：qualify 每批一条（候选 vs 线索分离；运营归因消费）
   'DiscoveryRunCompleted',
@@ -170,6 +171,21 @@ export function matchesLeadQualifiedPayload(ev: PayloadEvent): boolean {
   );
 }
 
+function matchesContactRefresh(ev: PayloadEvent): boolean {
+  const p = payloadRecord(ev);
+  return !!p && ev.schemaVersion === 1 && ev.aggregateType === 'Lead' && Object.keys(p).length === 5 &&
+    typeof p.canonical_company_id === 'string' && UUID.test(p.canonical_company_id) &&
+    p.lead_id === ev.aggregateId && UUID.test(ev.aggregateId) &&
+    typeof p.qualification_event_id === 'string' && UUID.test(p.qualification_event_id) &&
+    typeof p.revision === 'number' && Number.isSafeInteger(p.revision) && p.revision > 0 &&
+    Array.isArray(p.contact_refs) && p.contact_refs.every((item) => {
+      const ref = record(item);
+      return !!ref && Object.keys(ref).length === 6 && typeof ref.contact_id === 'string' && UUID.test(ref.contact_id) &&
+        ref.personal_data === true && typeof ref.has_verified_contact_point === 'boolean' &&
+        ['title', 'seniority', 'department'].every((k) => ref[k] === null || typeof ref[k] === 'string');
+    });
+}
+
 /** CandidateBatchCompleted/v1 的最小结构门。 */
 export function matchesCandidateBatchCompletedPayload(
   ev: PayloadEvent,
@@ -312,6 +328,7 @@ const INTEGRATION_PAYLOAD_VALIDATORS: Readonly<
   Record<string, (ev: PayloadEvent) => boolean>
 > = {
   LeadQualified: matchesLeadQualifiedPayload,
+  LeadQualifiedContactsRefreshed: matchesContactRefresh,
   CandidateBatchCompleted: matchesCandidateBatchCompletedPayload,
   DiscoveryRunCompleted: matchesDiscoveryRunCompletedDelivery,
   DeletionCompleted: matchesDeletionCompletedPayload,

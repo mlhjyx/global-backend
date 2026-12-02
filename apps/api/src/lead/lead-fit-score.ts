@@ -5,6 +5,7 @@
  *  1) 历史 `AUTHORITATIVE_FIT_SCORE` 把所有 `weak` 一刀切为 `0.45`，导致 `C1=8,C2=10,C4=10` 的真买家与全 `unclear`/无关行业同分；
  *  2) `company_contact_channel`（电话/职能邮箱/表单）未计入可达性，且已做过官网画像（`website_profile.trade_role`）的真实买家因缺 `industry` 字段在 `dataQuality` 上反输给维基数据无关公司。
  */
+import { storedCompanyProfile } from './company-profile';
 import { REACHABLE_COMPANY_CONTACT_KINDS } from './scoring';
 
 const REACHABLE_STATUSES = new Set(['VALID', 'UNVERIFIED']);
@@ -135,7 +136,7 @@ export function effectiveIndustryForDataQuality(
   attrs: Record<string, unknown>,
 ): string | null {
   if (industry) return industry;
-  const profile = attrs.website_profile;
+  const profile = storedCompanyProfile(attrs);
   if (profile && typeof profile === 'object' && !Array.isArray(profile)) {
     const tradeRole = (profile as Record<string, unknown>).trade_role;
     if (typeof tradeRole === 'string' && tradeRole.trim().length > 0 && tradeRole.trim() !== 'unknown') {

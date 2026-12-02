@@ -43,6 +43,8 @@ export interface AiTaskContract {
   maxOutputTokens: number;
   /** Per-invocation timeout for the model call. */
   timeoutMs?: number;
+  /** Earlier deadline for the primary structured attempt when a fallback is available. */
+  primaryAttemptTimeoutMs?: number;
   /** Retry budget for transient failures (broker/activity level). */
   retry?: number;
   /** Max concurrent tool invocations this task may hold. */

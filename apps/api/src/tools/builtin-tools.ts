@@ -1,4 +1,6 @@
 import { captureCompanyContactNavigation } from '../adapters/company-contact-navigation';
+import { SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
+import { captureSellerWebsiteNavigation } from '../adapters/seller-website-navigation';
 import { captureManufacturerProfileText } from "./manufacturer-profile-capture";
 import { manufacturerProfileCaptureKey } from "../adapters/manufacturer-profile-text";
 import { createHash } from "node:crypto";
@@ -222,6 +224,7 @@ export const searxngSearchTool: Tool<
         input.pages ?? 1,
         30_000,
         ctx?.workspaceId,
+        ctx?.signal,
       );
       return { data: { results: durableSearxResults(results) }, costCents: 0 };
     } catch (error) {
@@ -458,7 +461,7 @@ export interface Crawl4aiFetchToolDependencies {
   urlContentCache?: HttpFirstCachePort;
 }
 
-type Crawl4aiFetchInput = { url: string; maxChars?: number; exactHtml?: true; profileTextRevision?: "manufacturer-profile/v1" };
+type Crawl4aiFetchInput = { url: string; maxChars?: number; exactHtml?: true; profileTextRevision?: "manufacturer-profile/v1"; sellerHomepage?: true };
 type Crawl4aiFetchOutput = { url: string; text: string; contentHash: string };
 
 function emptyCrawl4aiFetchResult(url: string, degraded = false): ToolResult<Crawl4aiFetchOutput> {
@@ -556,7 +559,7 @@ export function createCrawl4aiFetchTool(
       accepts: ["domain"],
     },
     idempotencyKey: (i) =>
-      `crawl4ai.fetch:${hash(i.url)}:${Math.min(i.maxChars ?? 40_000, 100_000)}${i.exactHtml === true ? ":exact-html" : ""}${manufacturerProfileCaptureKey(i)}`,
+      `crawl4ai.fetch:${hash(i.url)}:${Math.min(i.maxChars ?? 40_000, 100_000)}${i.exactHtml === true ? ":exact-html" : ""}${manufacturerProfileCaptureKey(i)}${i.sellerHomepage ? ":seller-homepage-v1" : ""}`,
     durableResultStrategy: {
       kind: "artifact_reference",
       schema: "crawl4ai-fetch/v1",
@@ -590,6 +593,7 @@ export function createCrawl4aiFetchTool(
     healthCheck: async () => ({ healthy: true, detail: "crawl4ai" }),
     discoveryV3SingleWireTimeoutMs: HTTP_FIRST_TIMEOUT_MS,
     executeDiscoveryV3: async (input, ctx) => {
+      if (input.sellerHomepage) throw new Error('SELLER_HOMEPAGE_CRAWL_CONTEXT_INVALID');
       manufacturerProfileCaptureKey(input);
       const empty = { data: { url: input.url, text: "", contentHash: "" }, costCents: 0, degraded: true };
       if (!ctx.checkDiscoveryV3Robots) throw new Error("DISCOVERY_V3_ROBOTS_FENCE_UNAVAILABLE");
@@ -611,6 +615,10 @@ export function createCrawl4aiFetchTool(
     },
     execute: async (input, ctx) => {
       manufacturerProfileCaptureKey(input);
+      if (input.sellerHomepage && (ctx.taskContractId !== 'company_understanding.extract_claims' ||
+          input.exactHtml || input.profileTextRevision)) {
+        throw new Error('SELLER_HOMEPAGE_CRAWL_CONTEXT_INVALID');
+      }
 
       if (
         !(await dependencies.isAllowedByRobots(input.url, {
@@ -644,7 +652,10 @@ export function createCrawl4aiFetchTool(
         let robotsRedirectBlocked = false;
         let pdfNotRenderable = false;
         const page = await httpFirst(input.url, {
-          captureNavigation: captureCompanyContactNavigation,
+          ...(input.sellerHomepage ? {
+            captureNavigation: captureSellerWebsiteNavigation,
+            navigationRecipe: SELLER_WEBSITE_NAVIGATION_RECIPE,
+          } : { captureNavigation: captureCompanyContactNavigation }),
           ...(exact ? { exactUrl: true } : {}),
           ...(!exact && !input.profileTextRevision
             ? {

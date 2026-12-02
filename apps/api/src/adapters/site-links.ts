@@ -5,10 +5,44 @@
  */
 
 /** Path keywords that mark high-value pages for company understanding, by priority. */
+const PRODUCT_PATH = /(?:^|[/_-])(?:product(?:s|list|info|detail)?|produkte?|produkts?|catalog(?:ue|o)?s?|solutions?|soluciones|lösungen|产品(?:中心|展示|系列)?|解决方案)(?=$|[/._-]|\d)/iu;
+const ABOUT_PATH = /\/(?:about(?:[-_]us)?|company[-_]profile|corporate[-_]introduction|who[-_]we[-_]are|unternehmen)(?=$|[/.])/iu;
+
+export function isExcludedUnderstandingPage(url: string): boolean {
+  const path = pagePath(url);
+  return path === null || EXCLUDE_PATTERN.test(path);
+}
+
+/** Match only page paths that can describe the seller's own offerings. */
+export function isOfferingSubpage(url: string): boolean {
+  const path = pagePath(url);
+  return path !== null && !EXCLUDE_PATTERN.test(path) && PRODUCT_PATH.test(path);
+}
+
+export function isOfferingPage(url: string, homepage: string): boolean {
+  try {
+    const page = new URL(url);
+    const home = new URL(homepage);
+    if (page.hostname.replace(/^www\./u, '') !== home.hostname.replace(/^www\./u, '')) return false;
+    return page.pathname.replace(/\/$/u, '') === home.pathname.replace(/\/$/u, '') ||
+      isOfferingSubpage(url);
+  } catch {
+    return false;
+  }
+}
+
+function pagePath(url: string): string | null {
+  try {
+    return decodeURIComponent(new URL(url).pathname);
+  } catch {
+    return null;
+  }
+}
+
 const KEY_PATH_PATTERNS: { pattern: RegExp; weight: number }[] = [
-  { pattern: /product|produkt|catalog/i, weight: 100 },
+  { pattern: PRODUCT_PATH, weight: 100 },
   { pattern: /service|solution|capabilit|technolog/i, weight: 90 },
-  { pattern: /about|company|profile|who-we-are|unternehmen/i, weight: 80 },
+  { pattern: ABOUT_PATH, weight: 80 },
   { pattern: /certificat|quality|compliance|zertifi/i, weight: 75 },
   { pattern: /case|customer|client|reference|success|project/i, weight: 70 },
   { pattern: /contact|kontakt|impressum|imprint/i, weight: 65 },
@@ -17,7 +51,7 @@ const KEY_PATH_PATTERNS: { pattern: RegExp; weight: number }[] = [
 
 /** Paths that never help understanding — skip regardless of other matches. */
 const EXCLUDE_PATTERN =
-  /\.(pdf|jpg|jpeg|png|gif|svg|webp|zip|mp4|css|js)([?#]|$)|\/(login|signin|signup|register|cart|checkout|privacy|cookie|terms|legal|blog\/|news\/|search|tag\/|category\/|wp-|feed|rss|sitemap)/i;
+  /\.(?:pdf|jpe?g|png|gif|svg|webp|zip|mp4|css|js)$|(?:^|[/_-])(?:login|signin|signup|register|cart|checkout|privacy|cookies?|terms|legal|blogs?|news(?:room)?|press|media|events?|csr|investors?|careers?|jobs?|404|search|tags?|categor(?:y|ies)|feed|rss|sitemap|新闻|新闻中心|招聘)(?=$|[/._-])|\/wp-/iu;
 
 /** Extract absolute same-host links from Crawl4AI markdown output. */
 export function extractSameSiteLinks(markdown: string, baseUrl: string): string[] {
@@ -31,6 +65,8 @@ export function extractSameSiteLinks(markdown: string, baseUrl: string): string[
     if (raw.startsWith('mailto:') || raw.startsWith('tel:') || raw.startsWith('javascript:')) continue;
     try {
       const url = new URL(raw, base);
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') continue;
+      if (url.username || url.password) continue;
       if (url.hostname.replace(/^www\./, '') !== base.hostname.replace(/^www\./, '')) continue;
       url.hash = '';
       url.search = '';
@@ -58,20 +94,13 @@ export function extractSameSiteLinks(markdown: string, baseUrl: string): string[
  * beats /products/x/y/z detail pages).
  */
 export function selectKeySubpages(links: string[], max = 6): string[] {
-  const scored = links
-    .filter((l) => !EXCLUDE_PATTERN.test(l))
-    .map((link) => {
-      const path = new URL(link).pathname;
-      const depth = path.split('/').filter(Boolean).length;
-      let weight = 0;
-      for (const { pattern, weight: w } of KEY_PATH_PATTERNS) {
-        if (pattern.test(path)) {
-          weight = Math.max(weight, w);
-        }
-      }
-      return { link, weight, depth };
-    })
-    .filter((s) => s.weight > 0 && s.depth <= 3);
+  const scored = links.flatMap((link) => {
+    const path = pagePath(link);
+    if (!path || EXCLUDE_PATTERN.test(path)) return [];
+    const depth = path.split('/').filter(Boolean).length;
+    const weight = KEY_PATH_PATTERNS.find(({ pattern }) => pattern.test(path))?.weight ?? 0;
+    return weight > 0 && depth <= 3 ? [{ link, weight, depth }] : [];
+  });
 
   scored.sort((a, b) => b.weight - a.weight || a.depth - b.depth || a.link.localeCompare(b.link));
 

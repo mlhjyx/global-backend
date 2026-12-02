@@ -76,6 +76,15 @@ function normalizeDomainKey(domain: string): string {
     .replace(/\/.*$/u, '');
 }
 
+function waitForLeader<T>(leader: Promise<T>, signal: AbortSignal): Promise<T> {
+  signal.throwIfAborted();
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    leader.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
 export class CrawlSingleflight {
   private readonly redis: SingleflightRedisLike | null;
   private readonly lockTtlMs: number;
@@ -99,10 +108,12 @@ export class CrawlSingleflight {
   async run<T>(
     domain: string,
     work: () => Promise<T>,
-    opts: { readonly skip?: boolean; readonly isValidResult?: (value: unknown) => value is T } = {},
+    opts: { readonly skip?: boolean; readonly signal?: AbortSignal; readonly workspaceId?: string; readonly isValidResult?: (value: unknown) => value is T } = {},
   ): Promise<SingleflightRunOutcome<T>> {
-    const key = normalizeDomainKey(domain);
-    if (!key || opts.skip) {
+    const host = normalizeDomainKey(domain);
+    const key = opts.workspaceId ? `${opts.workspaceId}:${host}` : host;
+    opts.signal?.throwIfAborted();
+    if (!host || opts.skip) {
       return { value: await work(), coalesced: false, leader: true, fallbackReason: 'skipped' };
     }
 
@@ -110,9 +121,12 @@ export class CrawlSingleflight {
     const existingLocal = this.inFlight.get(key);
     if (existingLocal) {
       try {
-        const value = (await existingLocal) as T;
+        const value = opts.signal
+          ? await waitForLeader(existingLocal as Promise<T>, opts.signal)
+          : await existingLocal as T;
         return { value, coalesced: true, leader: false, fallbackReason: null };
       } catch {
+        opts.signal?.throwIfAborted();
         // Leader in-process failed -> fall through and let this caller try fresh.
       }
     }
@@ -121,7 +135,7 @@ export class CrawlSingleflight {
       if (!this.redis) {
         return { value: await work(), coalesced: false, leader: true, fallbackReason: 'redis_unavailable' };
       }
-      return this.runDistributed(key, work, opts.isValidResult);
+      return this.runDistributed(key, work, opts.isValidResult, opts.signal);
     };
 
     const promise = execute();
@@ -141,6 +155,7 @@ export class CrawlSingleflight {
     domainKey: string,
     work: () => Promise<T>,
     isValidResult?: (value: unknown) => value is T,
+    signal?: AbortSignal,
   ): Promise<SingleflightRunOutcome<T>> {
     const redis = this.redis!;
     const lockKey = `${KEY_PREFIX}:lock:${domainKey}`;
@@ -194,7 +209,9 @@ export class CrawlSingleflight {
     // Follower path: wait bounded time for leader to publish resultKey or release lock.
     const deadline = this.now() + this.waitTimeoutMs;
     while (this.now() < deadline) {
+      signal?.throwIfAborted();
       await this.sleep(this.pollIntervalMs);
+      signal?.throwIfAborted();
       try {
         const cached = await readCached();
         if (cached !== null) {

@@ -92,7 +92,7 @@ export class PrismaService extends PrismaClient implements OnModuleInit, OnModul
   async withWorkspace<T>(
     workspaceId: string,
     fn: (tx: Prisma.TransactionClient) => Promise<T>,
-    options?: { maxWait?: number; timeout?: number },
+    options?: { maxWait?: number; timeout?: number; isolationLevel?: Prisma.TransactionIsolationLevel },
   ): Promise<T> {
     assertCandidateTenantAccess(workspaceId);
     return this.$transaction(async (tx) => {

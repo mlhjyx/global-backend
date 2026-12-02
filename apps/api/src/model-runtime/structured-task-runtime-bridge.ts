@@ -1,10 +1,14 @@
+import { Logger } from "@nestjs/common";
 import type { ModelGateway } from "../model-gateway/model-gateway";
 import { hasNativeDiscoveryModelScope } from "../model-gateway/discovery-v3-model-scope";
 import { definiteModelFailureCode } from "../model-gateway/definite-model-failure";
+import { resolveCrossChannelFallbackModels } from "../model-gateway/model-fallback";
 import {
-  isCrossChannelTimeoutFallbackEnabled,
-  resolveCrossChannelFallbackModels,
-} from "../model-gateway/model-fallback";
+  isRecoverableModelFailure,
+  ProviderHttpError,
+  ProviderOutputUnresolvedError,
+} from "../model-gateway/providers/provider-output-error";
+import { isWorkspaceModelBudgetBypass } from "../model-gateway/router-model-gateway-bypass";
 import { checkAgainstSchema } from "../model-gateway/schema-validate";
 import { withOptionalSignal, withTaskTimeoutSignal } from "../model-gateway/task-timeout";
 import type {
@@ -35,50 +39,62 @@ import {
 
 const STRUCTURED_CONTEXT_WINDOW = 128_000;
 const MAX_PROVIDER_OUTPUT_TOKENS = 16_000;
-const BYPASS_PRIMARY_FALLBACK_TIMEOUT_MS = 100_000;
+const logger = new Logger("StructuredTaskRuntime");
 
 function isModelTimeoutError(error: unknown): boolean {
-  if (typeof DOMException !== "undefined" && error instanceof DOMException) {
-    return error.name === "TimeoutError";
-  }
   return error instanceof Error && error.name === "TimeoutError";
 }
 
-function buildAttemptInput<T extends GenerateStructuredInput>(
-  boundedInput: T,
-  idx: number,
-  candidateModel: string | undefined,
-  bypassTimeoutFallback: boolean,
-  taskTimeoutMs: number | undefined,
-): T {
-  if (idx === 0) {
-    if (
-      !bypassTimeoutFallback ||
-      taskTimeoutMs === undefined ||
-      taskTimeoutMs <= BYPASS_PRIMARY_FALLBACK_TIMEOUT_MS
-    ) {
-      return boundedInput;
-    }
-    return withOptionalSignal(
-      boundedInput,
-      withTaskTimeoutSignal(boundedInput.signal, BYPASS_PRIMARY_FALLBACK_TIMEOUT_MS),
-    );
-  }
-  return candidateModel === undefined
-    ? boundedInput
-    : { ...boundedInput, model: candidateModel };
+function protocolRejectionCode(error: unknown): string | undefined {
+  return error instanceof ProviderHttpError && (error.status === 400 || error.status === 422)
+    ? "GATEWAY_HTTP_" + error.status
+    : undefined;
 }
 
-function shouldRetryCrossChannel(
-  unwrapped: unknown,
-  hasMore: boolean,
-  canCrossChannelFallback: boolean,
-  bypassTimeoutFallback: boolean,
-  callerAborted: boolean,
-): boolean {
-  if (!hasMore || !canCrossChannelFallback) return false;
-  if (definiteModelFailureCode(unwrapped) !== undefined) return true;
-  return bypassTimeoutFallback && !callerAborted && isModelTimeoutError(unwrapped);
+const STRUCTURED_ANSWER_REJECTIONS: ReadonlySet<string> = new Set([
+  "ANTHROPIC_TOOL_OUTPUT_MISSING",
+  "STRUCTURED_OUTPUT_EMPTY",
+  "STRUCTURED_OUTPUT_EMPTY_TRUNCATED",
+  "STRUCTURED_OUTPUT_NOT_JSON",
+  "STRUCTURED_OUTPUT_SCHEMA_INVALID_AFTER_REPAIR",
+  "STRUCTURED_OUTPUT_TRUNCATED",
+  "TASK_OUTPUT_REJECTED",
+]);
+
+function crossChannelRetryReason(
+  error: unknown,
+  isFallbackAttempt: boolean,
+  workspaceBypass: boolean,
+  primaryAttemptSignal: AbortSignal | undefined,
+): string | undefined {
+  const definiteFailure = definiteModelFailureCode(error);
+  if (definiteFailure) return definiteFailure;
+  if (isModelTimeoutError(error)) return "MODEL_ATTEMPT_TIMEOUT";
+  if (!workspaceBypass) return undefined;
+  if (
+    error instanceof ProviderOutputUnresolvedError &&
+    error.reasonCode === "STRUCTURED_OUTPUT_REPAIR_CALL_FAILED"
+  ) {
+    // The router preserves the first reply's usage in this wrapper. Only
+    // recognise our own deadline or an explicit protocol rejection of the repair.
+    if (
+      primaryAttemptSignal?.aborted &&
+      error.cause === primaryAttemptSignal.reason &&
+      isModelTimeoutError(error.cause)
+    ) {
+      return "MODEL_ATTEMPT_TIMEOUT";
+    }
+    return isFallbackAttempt ? protocolRejectionCode(error.cause) : undefined;
+  }
+  if (!isFallbackAttempt) return undefined;
+  const protocolRejection = protocolRejectionCode(error);
+  if (protocolRejection !== undefined) return protocolRejection;
+  if (!isRecoverableModelFailure(error)) return undefined;
+  // A recoverable repair error carries the actual answer rejection in its cause.
+  const answerError = error.reasonCode === "STRUCTURED_OUTPUT_REPAIR_CALL_FAILED" ? error.cause : error;
+  return isRecoverableModelFailure(answerError) && STRUCTURED_ANSWER_REJECTIONS.has(answerError.reasonCode)
+    ? answerError.reasonCode
+    : undefined;
 }
 
 export interface StructuredTaskRuntimeMetadata {
@@ -235,6 +251,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
   context: AiContext,
   options: StructuredTaskRuntimeOptions = {},
 ): Promise<RuntimeStructuredModelResult<Output>> {
+  input.signal?.throwIfAborted();
   const { registeredTask, boundedInput, contractVersion, protocol, requestedAlias,
     effort, requestMaterial, refs, envelope } = prepareStructuredTaskRuntimeInput(input, context, options);
   const taskInput = requestMaterial;
@@ -261,6 +278,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
     const hit = await llmCache
       .get(context.workspaceId, llmCacheKey)
       .catch(() => null);
+    boundedInput.signal?.throwIfAborted();
     if (hit && cachedResultIsValid(input.schema, hit.result, input.validateOutput)) {
       // 缓存短路必须留下与真实调用同构的 durable 收据：discovery lineage 把
       // 「invoked 但无收据」视为未知结果并整条作废。优先由网关落账（0 成本）。
@@ -276,6 +294,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
           data: hit.result as Output,
           model: registeredModel,
         });
+        boundedInput.signal?.throwIfAborted();
         console.log(`[llm-cache] task=${input.task} hit=true`);
         return {
           ...settled,
@@ -374,8 +393,10 @@ export async function executeStructuredTaskWithRuntime<Output>(
     ? resolveCrossChannelFallbackModels(primaryModel, boundedInput.task)
     : [];
   const attemptModels: Array<string | undefined> = [boundedInput.model, ...fallbackModels];
-  const bypassTimeoutFallback =
-    isCrossChannelTimeoutFallbackEnabled() && fallbackModels.length > 0;
+  const primaryAttemptSignal = fallbackModels.length > 0
+    ? withTaskTimeoutSignal(boundedInput.signal, registeredTask?.primaryAttemptTimeoutMs)
+    : boundedInput.signal;
+  const workspaceBypass = isWorkspaceModelBudgetBypass(context);
 
   let activeResolvedAlias = requestedAlias;
   let activeAttemptInput = boundedInput;
@@ -405,15 +426,12 @@ export async function executeStructuredTaskWithRuntime<Output>(
   });
   let result: Awaited<ReturnType<typeof runtime.execute>> | undefined;
   for (let idx = 0; idx < attemptModels.length; idx += 1) {
+    boundedInput.signal?.throwIfAborted();
     const candidateModel = attemptModels[idx];
     activeResolvedAlias = idx === 0 || !candidateModel ? requestedAlias : candidateModel;
-    activeAttemptInput = buildAttemptInput(
-      boundedInput,
-      idx,
-      candidateModel,
-      bypassTimeoutFallback,
-      registeredTask?.timeoutMs,
-    );
+    activeAttemptInput = idx === 0
+      ? withOptionalSignal(boundedInput, primaryAttemptSignal)
+      : { ...boundedInput, model: candidateModel };
     activeAttemptCtx =
       idx === 0 || !candidateModel
         ? context
@@ -447,21 +465,21 @@ export async function executeStructuredTaskWithRuntime<Output>(
       });
       break;
     } catch (error) {
+      boundedInput.signal?.throwIfAborted();
       const unwrapped = unwrapModelExecutionError(error);
-      const hasMore = idx + 1 < attemptModels.length;
-      if (
-        !shouldRetryCrossChannel(
-          unwrapped,
-          hasMore,
-          canCrossChannelFallback,
-          bypassTimeoutFallback,
-          boundedInput.signal?.aborted === true,
-        )
-      ) {
-        throw unwrapped;
-      }
+      const nextModel = attemptModels[idx + 1];
+      if (nextModel === undefined) throw unwrapped;
+      const reasonCode = crossChannelRetryReason(
+        unwrapped,
+        idx > 0,
+        workspaceBypass,
+        idx === 0 ? primaryAttemptSignal : undefined,
+      );
+      if (reasonCode === undefined) throw unwrapped;
+      logger.warn({ task: boundedInput.task, attempt: idx + 1, reasonCode, nextModel });
     }
   }
+  boundedInput.signal?.throwIfAborted();
   if (!result || !gatewayResult)
     throw new Error("model runtime completed without a gateway observation");
   if (llmCache && llmCacheKey) {

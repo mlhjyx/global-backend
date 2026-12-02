@@ -8,9 +8,13 @@ import {
   wrapUntrustedWebContent,
 } from '../model-gateway/untrusted-content';
 import { getTask } from '../ai-tasks/task-registry';
-import type { CrawlResult } from '../adapters/web-crawler';
+import type { CrawlHtmlResult, CrawlResult } from '../adapters/web-crawler';
+import { isHttpFirstFatalError } from '../adapters/http-first-fetch';
+import { extractHomepageMarkdown, hasHomepageBody } from '../company/understanding-homepage';
+import { describeWebsiteIndustry } from '../company/understanding-industry';
+import type { Crawl4aiRenderInput, HttpGetInput, HttpGetOutput } from '../tools/source-tools';
 import type { ExecutionBroker } from '../tools/tool-contract';
-import { extractSameSiteLinks, selectKeySubpages } from '../adapters/site-links';
+import { extractSameSiteLinks, isOfferingPage, selectKeySubpages } from '../adapters/site-links';
 import { extractPublicContacts } from '../adapters/contact-extractor';
 import { executeStructuredTaskWithRuntime } from '../model-runtime/structured-task-runtime-bridge';
 import type { RuntimeTelemetry } from '../model-runtime/types';
@@ -30,7 +34,7 @@ import {
   hasReviewableWebsiteEvidence,
   type ExtractedWebsiteClaim,
 } from '../company/website-claim-evidence';
-import { isNavigationNoiseOffering } from '../discovery/offering-noise-filter';
+import { isWebsiteOfferingNoise } from '../discovery/offering-noise-filter';
 import {
   applyDomainAckConsumerTransaction,
   applyDomainAckConsumerTransactions,
@@ -99,6 +103,19 @@ export interface CrawledPage {
   url: string;
   text: string;
   durableReceipt?: DurableExecutionReceipt;
+}
+
+const CRAWL_PRODUCERS = {
+  'crawl4ai-fetch/v1': 'crawl4ai.fetch',
+  'crawl4ai-render/v1': 'crawl4ai.render',
+  'http-get/v1': 'http.get',
+} as const;
+
+function crawlProducer(receipt: DurableExecutionReceipt): string {
+  if (!Object.hasOwn(CRAWL_PRODUCERS, receipt.resultSchema)) {
+    throw new Error('DURABLE_EXECUTION_RECEIPT_INVALID');
+  }
+  return CRAWL_PRODUCERS[receipt.resultSchema as keyof typeof CRAWL_PRODUCERS];
 }
 
 /** Keep Temporal payloads bounded — a page beyond this adds noise, not facts. */
@@ -181,34 +198,75 @@ export function createUnderstandingActivities(deps: {
     return execute(event.eventId);
   };
 
-  const crawlViaBroker = async (
+  const invokeCrawl = async <Input, Output>(
+    toolId: string,
+    input: Input & { url: string },
     workspaceId: string,
     companyId: string,
-    url: string,
     accountKey: string,
-  ): Promise<{ text: string; durableReceipt?: DurableExecutionReceipt }> => {
+  ) => {
     if (!deps.broker) throw new Error('understanding: broker unavailable (fail-closed, no raw egress)');
-    const r = await deps.broker
-      .invoke<{ url: string }, CrawlResult>(
-        'crawl4ai.fetch',
-        { url },
-        {
-          workspaceId,
-          taskContractId: 'company_understanding.extract_claims',
-          correlationId: attemptCorrelationId() ? `${url}#${attemptCorrelationId()}` : url,
-          purpose: ['discovery', 'enrichment'],
-          runId: accountKey,
-          // G3 5.1：产物挂在正被理解的卖方 company_profile 名下（见 sellerSubject）。
-          artifactSubject: sellerSubject(companyId),
-        },
-      )
-      .catch((error: unknown) => {
-        throw policyDenialFailure(error) ?? error;
-      });
-    return {
-      text: r.data.text,
-      ...(r.durableReceipt ? { durableReceipt: r.durableReceipt } : {}),
-    };
+    const attemptId = attemptCorrelationId();
+    return deps.broker.invoke<Input, Output>(toolId, input, {
+      workspaceId,
+      taskContractId: 'company_understanding.extract_claims',
+      correlationId: attemptId ? `${input.url}#${attemptId}` : input.url,
+      purpose: ['discovery', 'enrichment'],
+      runId: accountKey,
+      artifactSubject: sellerSubject(companyId),
+    }).catch((error: unknown) => {
+      throw policyDenialFailure(error) ?? error;
+    });
+  };
+
+  const crawlViaBroker = async (
+    workspaceId: string, companyId: string, url: string, accountKey: string,
+  ): Promise<CrawledPage> => {
+    const result = await invokeCrawl<{ url: string }, CrawlResult>(
+      'crawl4ai.fetch', { url }, workspaceId, companyId, accountKey,
+    );
+    return { url, text: result.data.text, durableReceipt: result.durableReceipt };
+  };
+
+  const fetchHomepage = async (
+    { workspaceId, companyId, website }: UnderstandingInput,
+    accountKey: string,
+  ): Promise<CrawledPage> => {
+    const fetched = await invokeCrawl<{ url: string; sellerHomepage: true }, CrawlResult>(
+      'crawl4ai.fetch', { url: website, sellerHomepage: true }, workspaceId, companyId, accountKey,
+    );
+    const primary = { url: website, text: fetched.data.text, durableReceipt: fetched.durableReceipt };
+    if (hasHomepageBody(primary.text)) return primary;
+
+    try {
+      const rendered = await invokeCrawl<Crawl4aiRenderInput, CrawlHtmlResult & { robotsBlocked?: boolean }>(
+        'crawl4ai.render', { url: website, spaMode: true }, workspaceId, companyId, accountKey,
+      );
+      if (rendered.data.robotsBlocked) {
+        throw ApplicationFailure.nonRetryable('Homepage disallowed by robots.txt', 'ROBOTS_DISALLOWED');
+      }
+      const text = extractHomepageMarkdown(rendered.data.html, website);
+      if (hasHomepageBody(text)) return { url: website, text, durableReceipt: rendered.durableReceipt };
+    } catch (error) {
+      if (error instanceof ApplicationFailure || isExecutionControlError(error) ||
+          isHttpFirstFatalError(error) || activityCancellationSignal()?.aborted) throw error;
+      // Renderer transport failure can still leave an ordinary HTML page available.
+    }
+
+    const raw = await invokeCrawl<HttpGetInput, HttpGetOutput>(
+      'http.get', { url: website, respectRobots: true }, workspaceId, companyId, accountKey,
+    );
+    if (raw.data.blocked === 'robots_disallowed') {
+      throw ApplicationFailure.nonRetryable('Homepage disallowed by robots.txt', 'ROBOTS_DISALLOWED');
+    }
+    const text = raw.data.ok ? extractHomepageMarkdown(raw.data.text, website) : '';
+    if (!hasHomepageBody(text)) {
+      throw ApplicationFailure.nonRetryable(
+        'The homepage has no readable content after fetching, rendering and reading raw HTML',
+        'EMPTY_HOMEPAGE_CONTENT',
+      );
+    }
+    return { url: website, text, durableReceipt: raw.durableReceipt };
   };
 
   const acknowledgeProfileNoop = async (
@@ -282,7 +340,7 @@ export function createUnderstandingActivities(deps: {
       args: UnderstandingAuthorityInput & { companyId: string; website: string },
     ): Promise<CrawledPage> {
       return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, async (accountKey) => {
-        const crawled = await crawlViaBroker(args.workspaceId, args.companyId, args.website, accountKey);
+        const crawled = await fetchHomepage(args, accountKey);
         const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
         return {
           url: args.website,
@@ -365,7 +423,7 @@ export function createUnderstandingActivities(deps: {
       }));
     },
 
-    /** 画像回填（KNW-002/5.2.3）：行业 + 简介，只在首页文本上跑一次。 */
+    /** 画像回填（KNW-002/5.2.3）：从首页与可用产品页提取行业和简介，只调用一次。 */
     async extractAndPersistProfile(args: UnderstandingInput & { text: string }): Promise<void> {
       return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, async (accountKey) => {
         const contract = getTask('company_understanding.extract_profile');
@@ -388,7 +446,7 @@ export function createUnderstandingActivities(deps: {
           },
           { telemetry: deps.runtimeTelemetry },
         );
-        const out = result.data as { industry?: string; summary?: string };
+        const out = result.data as { industry?: string; summary?: string; businessActivity?: string };
         if (!out?.industry && !out?.summary) {
           await acknowledgeProfileNoop(
             args.workspaceId,
@@ -407,7 +465,7 @@ export function createUnderstandingActivities(deps: {
             apply: (transaction) => transaction.companyProfile.update({
             where: { id: args.companyId },
             data: {
-              ...(out.industry ? { industry: out.industry } : {}),
+              ...(out.industry ? { industry: describeWebsiteIndustry(out.industry, out.businessActivity) } : {}),
               ...(out.summary ? { summary: out.summary } : {}),
             },
           }),
@@ -445,8 +503,12 @@ export function createUnderstandingActivities(deps: {
         ).catch(skillDenialFailure);
         const fromModel = (result.data as { offerings?: ExtractedOffering[] })?.offerings;
         if (!Array.isArray(fromModel)) throw new Error('UNDERSTANDING_OFFERINGS_INVALID');
+        const normalizedText = args.text.replace(/\s+/gu, ' ');
         return {
-          offerings: fromModel,
+          offerings: fromModel.filter((offering) => {
+            const quote = offering.evidence?.trim().replace(/\s+/gu, ' ');
+            return !!quote && normalizedText.includes(quote) && !isWebsiteOfferingNoise(offering.name, quote);
+          }),
           ...(result.durableReceipt ? { durableReceipt: result.durableReceipt } : {}),
         };
       }));
@@ -481,7 +543,7 @@ export function createUnderstandingActivities(deps: {
               domainRevision: page.durableReceipt.resultDigest,
             }] : []),
             ...(page.crawlDurableReceipt ? [{
-              producerId: 'crawl4ai.fetch',
+              producerId: crawlProducer(page.crawlDurableReceipt),
               receipt: page.crawlDurableReceipt,
               domainAckKey: `${args.companyId}:${page.url}:crawl`,
               domainRevision: page.crawlDurableReceipt.resultDigest,
@@ -594,8 +656,9 @@ export function createUnderstandingActivities(deps: {
       await requireCommand(args);
       const merged = new Map<string, ExtractedOffering & { sourceUrl: string }>();
       for (const page of args.pages) {
+        if (!isOfferingPage(page.url, args.website)) continue;
         for (const o of page.offerings) {
-          if (!o.name?.trim() || isNavigationNoiseOffering(o.name)) continue;
+          if (!o.name?.trim() || isWebsiteOfferingNoise(o.name, o.evidence)) continue;
           const key = o.name.toLowerCase().replace(/\s+/g, ' ').trim();
           const existing = merged.get(key);
           if (!existing || (o.confidence ?? 0) > (existing.confidence ?? 0)) {
@@ -678,7 +741,7 @@ export function createUnderstandingActivities(deps: {
           transaction: tx,
           acknowledgements: args.pages.flatMap((page) =>
             page.durableReceipt ? [{
-              producerId: 'crawl4ai.fetch',
+              producerId: crawlProducer(page.durableReceipt),
               receipt: page.durableReceipt,
               domainAckKey: `${args.companyId}:${page.url}:public-contacts`,
               domainRevision: page.durableReceipt.resultDigest,

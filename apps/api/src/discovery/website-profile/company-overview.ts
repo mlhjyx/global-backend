@@ -1,3 +1,5 @@
+import { streamingWebsiteUrl } from '../streaming/stored-extraction';
+import { STREAMING_PROFILE_FIELD } from '../../lead/company-profile';
 import type { Prisma } from '@prisma/client';
 
 import { scrubPii } from '../../common/pii-scrub';
@@ -180,5 +182,15 @@ export async function loadCompanyOverviewPublication(
       select: { field: true, sourceUrl: true, fetchedAt: true, allowedActions: true },
     })
     : null;
-  return { allowedUrls, proof };
+  const stream = record(attributes?.streaming_extraction);
+  const streamUrl = streamingWebsiteUrl(stream?.homepageUrl, company.domain);
+  const streamProof = streamUrl && validTimestamp(stream?.profileObservedAt)
+    ? await tx.fieldEvidence.findFirst({
+        where: { workspaceId, entityType: 'company', entityId: company.id, field: STREAMING_PROFILE_FIELD,
+          providerKey: 'streaming_website', sourceUrl: streamUrl, fetchedAt: new Date(stream.profileObservedAt),
+          dataClass: 'green', allowedActions: { array_contains: ['display'] } },
+        select: { field: true, sourceUrl: true, fetchedAt: true, allowedActions: true },
+      })
+    : null;
+  return { allowedUrls, proofs: [proof, streamProof].filter((row) => row !== null) };
 }
