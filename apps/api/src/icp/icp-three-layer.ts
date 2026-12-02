@@ -1,3 +1,4 @@
+import { segmentsForSelectedRoles, type BuyerSegment } from '../discovery/buyer-segments';
 import { directProductTerms, readProductIntent, type ProductIntent } from '../discovery/product-intent';
 import { icpTradeRole } from '../discovery/icp-trade-role';
 import type { BuyerProcurementScenario } from '../discovery/buyer-procurement-scenarios';
@@ -21,6 +22,8 @@ export interface IcpSellerProfileLayer {
 }
 
 export interface IcpBuyerSpecLayer extends ProductIntent {
+  readonly selected_roles: readonly string[];
+  readonly buyer_segments: readonly BuyerSegment[];
   readonly target_roles: readonly string[];
   readonly trade_side: string;
   readonly product_categories: readonly string[];
@@ -316,7 +319,9 @@ export function buildThreeLayerIcpAttributes(input: {
       : null);
 
   const buyerSpec: IcpBuyerSpecLayer = {
-    target_roles: targetRoles.length > 0 ? targetRoles : [tradeSide],
+    selected_roles: overrideRoles,
+    buyer_segments: segmentsForSelectedRoles(overrideRoles),
+    target_roles: overrideRoles.length ? overrideRoles : targetRoles.length ? targetRoles : [tradeSide],
     trade_side: tradeSide,
     product_categories: productCategories,
     ...intent,

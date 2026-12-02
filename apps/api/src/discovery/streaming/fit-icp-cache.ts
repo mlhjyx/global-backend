@@ -1,3 +1,4 @@
+import { profileBuyerSegments, SEGMENT_EVIDENCE } from '../buyer-segments';
 import { createHash } from 'node:crypto';
 import Redis, { type RedisOptions } from 'ioredis';
 import {
@@ -109,7 +110,9 @@ export function canonicalizeForHash(value: unknown): unknown {
  * fit_counter_examples, or seller context produces a new hash and invalidates old entries.
  */
 export function computeIcpVersionHash(icp: FitV3IcpContext): string {
+  const segments = profileBuyerSegments(icp.companyAttributes);
   const canonical = canonicalizeForHash({
+    ...(segments.length ? { segmentEvidence: segments.map(segment => SEGMENT_EVIDENCE[segment]) } : {}),
     name: icp.name,
     targetMarkets: icp.targetMarkets ?? [],
     exclusions: icp.exclusions ?? [],

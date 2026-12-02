@@ -1,3 +1,4 @@
+import { buyerSegment } from './buyer-segments';
 import { DISCOVERY_PROVIDER_RECORDS_MAX } from "../execution-limits/execution-envelope";
 import type { DiscoveryQueryReceipt } from "./discovery-query-receipt";
 import { DISCOVERY_QUERY_RECEIPT_MAX_ORDINAL } from "./discovery-query-receipt";
@@ -252,4 +253,18 @@ export function mergeDiscoveryQueryDiagnostics(
   const namespace = { version: DISCOVERY_QUERY_DIAGNOSTICS_VERSION, entries: next };
   if (Buffer.byteLength(JSON.stringify(namespace), "utf8") > MAX_NAMESPACE_BYTES) limit();
   return { ...base, queryDiagnostics: namespace };
+}
+
+/** Join the HTTP view by frozen ordinal. The strict v1 storage and receipt identity stay replayable. */
+export function queryDiagnosticsForRead(stats: unknown): unknown {
+  const root = record(stats);
+  const segments = record(record(root?.queryLoss)?.querySegments);
+  const diagnostics = record(root?.queryDiagnostics);
+  if (!segments || !diagnostics || !Array.isArray(diagnostics.entries)) return stats;
+  const entries = diagnostics.entries.map(entry => {
+    const row = record(entry);
+    const segment = row ? buyerSegment(segments[String(row.queryOrdinal)]) : undefined;
+    return segment ? { ...row, buyerSegment: segment } : entry;
+  });
+  return { ...root, queryDiagnostics: { ...diagnostics, entries } };
 }

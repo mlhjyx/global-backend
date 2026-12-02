@@ -301,7 +301,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
           description: '已确认产品的直接同义词或目标市场译名。同一种商品的叫法，禁止写其应用设备、配件、上位行业或买家角色。',
         })),
         adjacent_applications: boundedArray(12, boundedString(200, {
-          description: '相邻设备和配套应用，单列作机会线索。例如冷水机的应用是激光设备。',
+          description: '相邻设备和配套应用，用目标市场语言写出，例如英国冷水机的应用写 laser equipment。用于寻找配售产品的设备商。',
         })),
         trade_side: MODEL_FACT_VALUE,
       }, [], { description: '目标公司属性：行业/规模/地区/技术等' }),

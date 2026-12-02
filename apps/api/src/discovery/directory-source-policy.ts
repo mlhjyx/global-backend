@@ -1,5 +1,14 @@
+import { REJECTED_ASSOCIATION_DIRECTORY_CANDIDATES } from './association-directory-catalog';
+import { TRADE_FAIRS } from './trade-fairs';
+import { normalizeDomain } from './identity';
 import { governingPolicy, type RawSourcePolicySnapshot, type RawSourceDispositionCode } from './raw-source-ingestion';
 import { sourcePolicyAllowsDiscovery } from './source-policy-scope';
+
+// Search results and pagination can rediscover a listing excluded from the seed catalog.
+const prohibitedListingHosts = [
+  ...REJECTED_ASSOCIATION_DIRECTORY_CANDIDATES.filter(entry => entry.reasonCode === 'TOS_NON_COMMERCIAL_ONLY' || entry.reasonCode === 'TOS_PROHIBITS_SCRAPING').map(entry => entry.url),
+  ...TRADE_FAIRS.filter(fair => fair.discoveryReview.status === 'rejected').map(fair => fair.exhibitorUrl),
+].map(url => normalizeDomain(url)!);
 
 /** Read-only raw admission before directory crawling; never grants a source exception. */
 export function directorySourcePolicyDecision(
@@ -16,6 +25,9 @@ export function directorySourcePolicyDecision(
     return { allowed: false, reasonCode: 'INVALID_PROVENANCE' };
   }
   const host = url.hostname.replace(/^www\./u, '');
+  if (prohibitedListingHosts.some(domain => host === domain || host.endsWith(`.${domain}`))) {
+    return { allowed: false, reasonCode: 'SOURCE_POLICY_PURPOSE_NOT_ALLOWED' };
+  }
   const policy = governingPolicy({ host, hostname: host }, 'directory', undefined, policies);
   if (!policy) return { allowed: false, reasonCode: 'SOURCE_POLICY_MISSING' };
   if (policy.reviewStatus !== 'APPROVED') return { allowed: false, reasonCode: 'SOURCE_POLICY_SUSPENDED' };

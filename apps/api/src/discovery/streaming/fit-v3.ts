@@ -1,3 +1,4 @@
+import { profileBuyerSegments, SEGMENT_EVIDENCE } from '../buyer-segments';
 import { directProductTerms, readProductIntent } from '../product-intent';
 import { getTask } from '../../ai-tasks/task-registry';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
@@ -173,6 +174,7 @@ export function buildFitV3RubricBlock(icp: FitV3IcpContext): string {
             process_required: attrs.process_required ?? false,
             procurement_scenario: attrs.procurement_scenario ?? null,
           }),
+      segment_evidence: profileBuyerSegments(attrs).map(segment => SEGMENT_EVIDENCE[segment]),
       ...(productIntent.confirmed_products.length
         ? { ...productIntent, product_categories: directProductTerms(productIntent) }
         : {}),

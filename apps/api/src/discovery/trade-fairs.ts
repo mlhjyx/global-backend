@@ -13,6 +13,6 @@ export function selectFairs(params: {
     .map((s) => s.toLowerCase());
   if (!hay.length) return [];
   return TRADE_FAIRS.filter((fair) =>
-    fair.topics.some((t) => hay.some((h) => h.includes(t) || t.includes(h))),
+    fair.discoveryReview.status === 'approved' && fair.topics.some((t) => hay.some((h) => h.includes(t) || t.includes(h))),
   );
 }

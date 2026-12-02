@@ -710,6 +710,9 @@ export function sanitizeStoredCompanyFieldEvidence(
       ? value
       : undefined;
   }
+  if (field === "directory_website_status") {
+    return value === "listed" || value === "missing" ? value : undefined;
+  }
   if (field === "domain") return safeStoredDomain(value) ? value : undefined;
   if (["country", "industry", "region"].includes(field)) {
     return safeStoredText(value, 160) ? value : undefined;

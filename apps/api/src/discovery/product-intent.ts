@@ -47,13 +47,19 @@ export function readProductIntent(value: unknown): ProductIntent {
   ]);
   const aliases = confirmed.flatMap((product) =>
     ALIASES.filter(({ pattern }) => pattern.test(product)).flatMap(({ terms }) => terms));
+  // These names describe the saleable cooling component only when the selected product
+  // itself establishes the laser use. Never make "laser equipment" a product alias.
+  if (confirmed.some(term => /laser|激光/iu.test(term) && /chiller|冷水机/iu.test(term))) {
+    aliases.push('laser chiller', 'laser cooling unit');
+  }
   return {
     confirmed_products: confirmed,
     direct_product_synonyms: productTerms([
       ...aliases,
       ...productTerms(input.direct_product_synonyms ?? buyer.direct_product_synonyms),
     ]).filter((term) => (solar || !SOLAR_PRODUCT.test(term)) &&
-      !adjacent.some((application) => normalizedText(application) === normalizedText(term))),
+      !adjacent.some((application) => normalizedText(application) === normalizedText(term)) &&
+      (!hasProductTerm(term, adjacent) || hasProductTerm(term, [...aliases, ...confirmed]))),
     adjacent_applications: adjacent,
   };
 }
@@ -99,7 +105,21 @@ export function anchorProductSearch(text: string, anchors: readonly string[]): s
   return anchors.length && !hasProductTerm(text, anchors) ? `${anchors[0]} ${text}` : text;
 }
 
-/** The plan first receives the intent from the ICP. Providers also apply it at dispatch. */
+/** Brand and model-generated searches also need the relationship named in their frozen slot. */
+export function supplementarySearchAnchors(query: { filters?: Record<string, unknown>; keywords?: readonly string[] }): string[] {
+  const anchors = productSearchAnchors(query);
+  if (['application_channel', 'oem_integrator', 'end_user'].includes(String(query.filters?.buyer_segment))) {
+    const scoped = productTerms(query.keywords).filter(term => hasProductTerm(term, anchors));
+    if (scoped.length) return scoped;
+  }
+  return anchors;
+}
+
+/**
+ * The confirmed product is what is sold. An application describes where to find buyers.
+ * A laser equipment dealer can sell water chillers; "laser equipment" alone cannot
+ * replace the product. Keep qualified searches intact when providers replay a plan.
+ * The plan first receives the intent from the ICP. Providers also apply it at dispatch. */
 export function withProductIntent<Q extends { filters?: Record<string, unknown>; keywords?: readonly string[] }>(
   query: Q,
   intent: ProductIntent,
@@ -113,6 +133,7 @@ export function withProductIntent<Q extends { filters?: Record<string, unknown>;
     (!places || hasSolarProduct(intent.confirmed_products) ||
       (!SOLAR_PRODUCT.test(term) && !SOLAR_CHANNEL.test(term))) &&
     hasProductTerm(term, anchors));
-  const keywords = productTerms([...existing, ...anchors]).slice(0, 8);
+  const segmented = ['application_channel', 'oem_integrator', 'end_user'].includes(String(query.filters?.buyer_segment));
+  const keywords = segmented && existing.length ? existing.slice(0, 8) : productTerms([...existing, ...anchors]).slice(0, 8);
   return { ...query, filters, keywords };
 }

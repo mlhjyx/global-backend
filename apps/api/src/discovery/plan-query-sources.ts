@@ -465,8 +465,7 @@ export function icpMatchesRegisteredFairs(attributes: unknown): boolean {
 /**
  * The enabled sources the planner prompt may list for this ICP: trade_fair is
  * left out when no registered fair matches (see icpMatchesRegisteredFairs).
- * The full enabled list still routes the model's queries, so a trade_fair query
- * the model writes anyway is not dropped as SOURCE_DISABLED — it just runs empty.
+ * Use the same list for routing so an unreviewed fair never receives a model slot.
  */
 export function plannerVisibleSources(
   enabled: readonly CompanyDiscoverySource[],

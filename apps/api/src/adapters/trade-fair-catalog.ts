@@ -12,6 +12,7 @@ export interface TradeFairTemplate {
   /** 参展商目录页（provenance + 刷新配置的入口） */
   exhibitorUrl: string;
   algolia: AlgoliaFairConfig;
+  discoveryReview: { status: 'approved' | 'rejected'; reviewedAt: string; termsUrl: string };
   /** 行业主题词（小写），用于按 ICP 行业/关键词选展会 */
   topics: string[];
   /** 展会举办地/覆盖区域（可选，用于地域偏好） */
@@ -23,6 +24,11 @@ export const TRADE_FAIRS: TradeFairTemplate[] = [
     slug: 'euroblech-2026',
     name: 'EuroBLECH 2026 (International Sheet Metal Working Technology Exhibition)',
     platform: 'rx_algolia',
+    discoveryReview: {
+      status: 'rejected',
+      reviewedAt: '2026-12-03',
+      termsUrl: 'https://legal.rxglobal.com/en-gb/WebsiteTC.html',
+    },
     exhibitorUrl: 'https://www.euroblech.com/en-gb/exhibitor-directory.html',
     algolia: {
       appId: 'XD0U5M6Y4R',
