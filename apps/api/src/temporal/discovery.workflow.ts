@@ -1,3 +1,5 @@
+import type { ExhaustedQuery } from '../discovery/discovery-query-loss';
+import { exhaustedQuery, QUERY_ABANDONMENT_PATCH } from './discovery-query-exhaustion';
 import { decodeDiscoveryStageStop, type DiscoveryStageStop } from './discovery-result-history';
 import { addFitPass, addWebsiteProfilePass, addEnrichPass, type FitTotals, type WebsiteProfileTotals, type EnrichTotals } from './discovery-workflow-totals';
 import { prefilterProcurementPool, needsDiscoverySearch } from './discovery-run2-search';
@@ -149,8 +151,8 @@ const signalActs = proxyActivities<DiscoveryActivities>({
 /**
  * Discover 编排（PRD 5.5 / 7.4.8 Waterfall 的发现段）：
  * READY 计划 → 按 priority 逐源执行（查询的某个源在重试时遇到无法重放的操作 → 零回执、计失败、
- * 计划继续，run 判 PARTIAL；查询活动因普通错误用尽重试 → 没有回执，run 停在查询阶段判 FAILED，
- * 后面的查询不再执行；数据源已停用的查询跳过，stats.skippedQueries 按原因计数，run 至少
+ * 计划继续，run 判 PARTIAL；用尽重试的查询由归一化准入核对认领、回执和放弃比例。
+ * 数据源已停用的查询跳过，stats.skippedQueries 按原因计数，run 至少
  * PARTIAL，BI-30）→
  * 归一 + 身份解析 + Suppression → 收尾（计划 EXECUTED + DiscoveryRunCompleted 事件）。
  * 任一阶段失败（重试用尽，或控制错误）时先把 run 记为 FAILED，stats.failure 写明阶段与错误类型、
@@ -194,6 +196,8 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
   let rejectedRaw = 0;
   let duplicateRaw = 0;
   let queryCount = 0;
+  const exhaustedQueries: ExhaustedQuery[] = [];
+  let abandonedQueries = 0;
   // Queries counted as failed because their retries met an operation they cannot replay.
   let unreplayableQueries = 0;
   // Queries and companies the stages left because the admission lease had no room for them, by
@@ -403,15 +407,15 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
       return lost;
     };
     /** Counts a failed query, or stops the run under the failure-stop patch. Never returns a result. */
-    const accountQueryFailure = (query: QueryPlanEntry, err: unknown): void => {
+    const accountQueryFailure = (query: QueryPlanEntry, ordinal: number, err: unknown): void => {
+      const exhausted = usesQueryReceipts ? exhaustedQuery(err, ordinal) : undefined;
+      if (exhausted && patched(QUERY_ABANDONMENT_PATCH)) {
+        exhaustedQueries.push(exhausted);
+        failures++;
+        return;
+      }
       if (isExecutionControlError(err)) throw err;
-      // The activity failed on an ordinary error after its retries, so the query left no
-      // receipt and no execution outcome. The materialization admission requires one of each
-      // per plan query, so going on would only hold the run at canonicalize, after the other
-      // queries' time and model spend. Stop here: the outer catch records the run FAILED at
-      // this stage with the error type, and the plan stays READY. Histories recorded before
-      // the patch keep counting the query and going on; so do runs without query receipts,
-      // whose materialization is not admitted by receipts, and they never ask for the patch.
+      // Preserve the historical stop for failures without an eligible exhaustion marker.
       if (usesQueryReceipts && patched(DISCOVERY_QUERY_FAILURE_STOP_PATCH)) throw err;
       failures += 1;
       if (!usesQueryReceipts) {
@@ -456,7 +460,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
         }
         for (const [offset, [, query]] of batch.entries()) {
           const outcome = settled[offset]!;
-          if (outcome.status !== 'fulfilled') accountQueryFailure(query, outcome.reason);
+          if (outcome.status !== 'fulfilled') accountQueryFailure(query, start + offset, outcome.reason);
         }
         previousQueryUnreplayable = everyQueryLost;
       }
@@ -474,12 +478,20 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
           );
         } catch (err) {
           previousQueryUnreplayable = false;
-          accountQueryFailure(query, err);
+          accountQueryFailure(query, queryOrdinal, err);
         }
       }
     }
     stage = 'canonicalize';
-    const canonical = await acts.canonicalizeRun({ workspaceId, runId, ...command });
+    const canonical = await acts.canonicalizeRun({ workspaceId, runId, ...command,
+      ...(exhaustedQueries.length ? { exhaustedQueries } : {}),
+    });
+    for (const result of canonical.recoveredQueries ?? []) {
+      // The receipt won the race against abandonment but Temporal missed the completion.
+      failures--;
+      accountQueryResult(queries[result.queryReceipt!.queryOrdinal]!, result);
+    }
+    abandonedQueries = exhaustedQueries.length - (canonical.recoveredQueries?.length ?? 0);
     companies = canonical.companies;
     suppressed = canonical.suppressed;
     poolCapSummary = canonical.poolCap;
@@ -643,7 +655,7 @@ export async function discoveryWorkflow(input: DiscoveryRunInput): Promise<void>
         deepTargetCount: deepTargets.companyIds.length,
         elapsedMinutes: elapsed.minutes,
         legacyQueryTruncation,
-        queryWorkSkipped: Boolean(leaseSkips.queries || unreplayableQueries),
+        queryWorkSkipped: Boolean(leaseSkips.queries || unreplayableQueries || abandonedQueries),
         prefilterCandidates: run2Prefilter?.candidates ?? 0,
       });
       outcome = {

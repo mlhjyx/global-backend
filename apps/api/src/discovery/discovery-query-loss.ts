@@ -1,0 +1,79 @@
+import type { DiscoveryResult, RateLimitDeferrals } from './provider-contract';
+import type { DiscoveryQuerySkipReason } from './discovery-query-skip';
+
+export const EXHAUSTION_REASONS = ['QUERY_OPERATION_UNRESOLVED', 'QUERY_TIMEOUT', 'QUERY_RETRIES_EXHAUSTED'] as const;
+export type ExhaustedQuery = { ordinal: number; reason: typeof EXHAUSTION_REASONS[number] };
+
+export const DEFERRAL_SCOPES = ['global', 'workspace', 'domain', 'unknown'] as const;
+const OUTCOME_REASONS = new Set([
+  'COUNTRY_INVALID', 'COUNTRY_UNRESOLVED', 'FILTERS_INVALID', 'NO_ROWS',
+  'REGISTRY_QUERY_UNAVAILABLE', 'INDUSTRY_QID_TOO_BROAD',
+  'SOURCE_POLICY_MISSING', 'SOURCE_POLICY_SUSPENDED', 'SOURCE_POLICY_PURPOSE_NOT_ALLOWED',
+  'INVALID_PROVENANCE', 'SOURCE_POLICY_CONTEXT_MISSING',
+]);
+
+type ReasonCounts = Record<string, number>;
+type LossKind = 'skipped' | 'zeroYield' | 'abandoned';
+export interface SourceLoss {
+  sourceClass: string;
+  providerKey: string | null;
+  skipped: ReasonCounts;
+  zeroYield: ReasonCounts;
+  abandoned: ReasonCounts;
+  rateLimitDeferrals: RateLimitDeferrals;
+}
+export interface QueryLoss {
+  abandonedQueries: number;
+  bySource: SourceLoss[];
+}
+
+/** Mutated only inside the transaction that first commits the receipt or abandonment. */
+export function queryLossFromStats(stats: Record<string, unknown>): QueryLoss {
+  return (stats.queryLoss as QueryLoss | undefined) ?? { abandonedQueries: 0, bySource: [] };
+}
+
+export function sourceLoss(loss: QueryLoss, sourceClass: string, providerKey: string | null): SourceLoss {
+  const existing = loss.bySource.find(row => row.sourceClass === sourceClass && row.providerKey === providerKey);
+  if (existing) return existing;
+  const row: SourceLoss = {
+    sourceClass, providerKey, skipped: {}, zeroYield: {}, abandoned: {},
+    rateLimitDeferrals: { requeued: {}, recovered: 0, dropped: 0 },
+  };
+  loss.bySource.push(row);
+  return row;
+}
+
+export function countLoss(row: SourceLoss, kind: LossKind, reason: string, count = 1): void {
+  row[kind][reason] = (row[kind][reason] ?? 0) + count;
+}
+
+function addDeferrals(row: SourceLoss, reported: RateLimitDeferrals): void {
+  const target = row.rateLimitDeferrals;
+  for (const scope of DEFERRAL_SCOPES) {
+    const n = reported.requeued[scope] ?? 0;
+    if (Number.isSafeInteger(n) && n > 0) target.requeued[scope] = (target.requeued[scope] ?? 0) + n;
+  }
+  if (Number.isSafeInteger(reported.recovered) && reported.recovered > 0) target.recovered += reported.recovered;
+  if (Number.isSafeInteger(reported.dropped) && reported.dropped > 0) {
+    target.dropped += reported.dropped;
+    countLoss(row, 'skipped', 'RATE_LIMIT_DROPPED', reported.dropped);
+  }
+}
+
+export function recordProviderLoss(row: SourceLoss, result: DiscoveryResult): void {
+  if (result.rateLimitDeferrals) addDeferrals(row, result.rateLimitDeferrals);
+  if (result.records.length > 0) return;
+  // Directory reports a bounded histogram as CODE:count. Never retain the issue text.
+  if (row.providerKey === 'directory') {
+    for (const issue of result.outcome?.issues ?? []) {
+      const match = /^(SOURCE_POLICY_MISSING|SOURCE_POLICY_SUSPENDED|SOURCE_POLICY_PURPOSE_NOT_ALLOWED|INVALID_PROVENANCE|SOURCE_POLICY_CONTEXT_MISSING):([1-9][0-9]{0,8})$/u.exec(issue);
+      if (match) countLoss(row, 'skipped', match[1]!, Number(match[2]));
+    }
+  }
+  const reason = result.outcome?.reasonCode;
+  countLoss(row, 'zeroYield', reason && OUTCOME_REASONS.has(reason) ? reason : 'NO_ROWS');
+}
+
+export function recordSkippedQuery(loss: QueryLoss, sourceClass: string, reason: DiscoveryQuerySkipReason | 'LEASE_STOP'): void {
+  countLoss(sourceLoss(loss, sourceClass, null), 'skipped', reason);
+}

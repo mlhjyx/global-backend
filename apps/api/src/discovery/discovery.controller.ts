@@ -41,6 +41,9 @@ import {
 
 // eslint-disable-next-line no-control-regex -- boundary contract intentionally rejects ASCII control characters.
 const NO_CONTROL_CHARS = new RegExp('^[^\\u0000-\\u001f\\u007f]*$', 'u');
+const LOSS_COUNT = { type: 'integer', minimum: 0 } as const;
+const REASON_COUNTS = { type: 'object', additionalProperties: LOSS_COUNT } as const;
+
 
 /**
  * 邮箱验证的合规上下文（可选）。职能邮箱可空；探测**人名邮箱**需给合法性基础或显式开关，
@@ -467,7 +470,32 @@ export class DiscoveryController {
       planId: { type: 'string', format: 'uuid' },
       icpId: { type: 'string', format: 'uuid' },
       status: { type: 'string' },
-      stats: { type: 'object', additionalProperties: true },
+      stats: {
+        type: 'object', additionalProperties: true, properties: {
+          queryLoss: {
+            type: 'object', description: 'L0 已写入的损失计数；历史运行可缺省。',
+            required: ['abandonedQueries', 'bySource'], properties: {
+              abandonedQueries: LOSS_COUNT,
+              bySource: { type: 'array', items: {
+                type: 'object', required: ['sourceClass', 'providerKey', 'skipped', 'zeroYield', 'abandoned', 'rateLimitDeferrals'],
+                properties: {
+                  sourceClass: { type: 'string' },
+                  providerKey: { type: 'string', nullable: true, description: '查询级计数为 null。' },
+                  skipped: REASON_COUNTS, zeroYield: REASON_COUNTS, abandoned: REASON_COUNTS,
+                  rateLimitDeferrals: {
+                    type: 'object', required: ['requeued', 'recovered', 'dropped'], properties: {
+                      requeued: { type: 'object', properties: {
+                        global: LOSS_COUNT, workspace: LOSS_COUNT, domain: LOSS_COUNT, unknown: LOSS_COUNT,
+                      } },
+                      recovered: LOSS_COUNT, dropped: LOSS_COUNT,
+                    },
+                  },
+                },
+              } },
+            },
+          },
+        },
+      },
       taskRef: { type: 'object', additionalProperties: true, nullable: true },
       phases: { type: 'object', additionalProperties: true, nullable: true },
       mode: { type: 'string' },

@@ -1,3 +1,5 @@
+import type { ExhaustedQuery } from '../discovery/discovery-query-loss';
+import { exhaustedQuery, QUERY_ABANDONMENT_PATCH } from './discovery-query-exhaustion';
 import {
   ApplicationFailure,
   CancellationScope,
@@ -311,6 +313,7 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
   let queriesCompleted = 0;
   let queriesFailed = 0;
   let queriesSkippedForLease = 0;
+  const exhaustedQueries: ExhaustedQuery[] = [];
   let queriesUnreplayable = 0;
   let queriesUpstreamUnavailable = 0;
   const queryStops = () => ({
@@ -359,13 +362,19 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
           }),
         ),
       );
-      for (const item of settled) {
+      for (const [offset, item] of settled.entries()) {
         if (item.status === 'fulfilled') {
           queriesCompleted += 1;
           rawCount += item.value.rawCount;
           if (item.value.skippedForLease) queriesSkippedForLease += 1;
           if (item.value.unreplayable) queriesUnreplayable += 1;
         } else {
+          const exhausted = exhaustedQuery(item.reason, i + offset);
+          if (exhausted && patched(QUERY_ABANDONMENT_PATCH)) {
+            exhaustedQueries.push(exhausted);
+            queriesFailed++;
+            continue;
+          }
           const { errorType } = describeRunFailure(item.reason);
           if (errorType === 'DISCOVERY_QUERY_OPERATION_UNRESOLVED') queriesUnreplayable += 1;
           if (errorType === 'DISCOVERY_RUN_LEASE_EXPIRED') queriesSkippedForLease += 1;
@@ -384,7 +393,15 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
     const canonicalized = await streamingActivities.canonicalizeRun({
       ...authority,
       runId: input.runId,
+      ...(exhaustedQueries.length ? { exhaustedQueries } : {}),
     });
+    for (const result of canonicalized.recoveredQueries ?? []) {
+      queriesFailed--;
+      queriesCompleted++;
+      rawCount += result.rawCount;
+      if (result.skippedForLease) queriesSkippedForLease++;
+      if (result.unreplayable) queriesUnreplayable++;
+    }
     canonicalCount = canonicalized.companies;
 
     const l0Summary = await streamingActivities.recordStreamingL0Complete({
