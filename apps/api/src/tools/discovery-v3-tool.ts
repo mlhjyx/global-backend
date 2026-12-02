@@ -159,7 +159,7 @@ export async function executeDiscoveryV3Tool<I, O>(input: {
           await authorize();
           const authorizationStarted = performance.now();
           const remaining = await scope.store.authorizeSend(scope.command, operation, claim, workerAttempt);
-          const signal = discoveryV3WireSignal(scope.signal, remaining, authorizationStarted);
+          const signal = discoveryV3WireSignal(scope.signal, remaining, authorizationStarted, context.signal);
           signal.throwIfAborted();
           wireStarted = true;
           return await send(signal);

@@ -1,3 +1,4 @@
+import { inactiveRegistryStatus } from '../streaming/qualification-evidence';
 import { createHash } from 'node:crypto';
 import {
   CompanyDiscoveryAdapter,
@@ -175,6 +176,7 @@ export function mapCompanyHitToRecord(
   const companyNumber = company.companyNumber.trim().toUpperCase();
   if (!name || !companyNumber) return null;
   const status = company.companyStatus?.trim() || undefined;
+  if (inactiveRegistryStatus(status)) return null;
   return {
     externalId: `companies_house_registry:${companyNumber}`,
     name,
