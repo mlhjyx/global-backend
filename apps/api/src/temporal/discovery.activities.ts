@@ -4,6 +4,7 @@ import { discoveryControlFailure } from './discovery-control-failure';
 import { encodeDiscoveryStageStop, encodeDiscoveryFitLimit, type DiscoveryStageStop } from './discovery-result-history';
 import { TechnicalTaskLimitExceededError } from '../execution-limits/task-limits';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
+import { withActivityHeartbeat } from './activity-heartbeat';
 import { CUSTOMER_COMMAND_VERSION, type CustomerCommand } from './customer-command';
 import type { ManufacturerNetworkExecutionSnapshot } from '../discovery/manufacturer-network-execution';
 import { createHash } from 'node:crypto';
@@ -3140,9 +3141,14 @@ export function createDiscoveryActivities(deps: {
       });
     },
   };
-  const { canonicalizeLegacyDiscoveryRun, ...publicActivities } = activities;
+  const { canonicalizeLegacyDiscoveryRun, executeQuery, ...publicActivities } = activities;
   return {
     ...publicActivities,
+    executeQuery: (args: Parameters<typeof executeQuery>[0]) =>
+      withActivityHeartbeat(
+        { stage: 'discovery.executeQuery', queryOrdinal: args.queryOrdinal },
+        () => executeQuery(args),
+      ),
     async canonicalizeRun(args: DiscoveryActivityInput & {
       workspaceId: string;
       runId: string;

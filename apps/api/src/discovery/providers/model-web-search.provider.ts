@@ -311,6 +311,10 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
           maxCandidates,
         },
       );
+      if (loop === null) {
+        console.warn('[model_web_search] explore ended: MODEL_WEB_SEARCH_ROUND_BUDGET_EXCEEDED');
+        return this.emptyLineage();
+      }
       explored = loop.candidates;
       console.log(
         `[model_web_search] explore: hits=${hits.length} candidates=${explored.length}`,
