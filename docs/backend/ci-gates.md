@@ -1,37 +1,43 @@
-# 数据库 CI 检查
+# 数据库与安全静态检查
 
-> 生命周期：`GUIDE`
-> 生命周期依据：ch08 §3.4（《GainOS 深化计划 v3.0》第 8 章「CI 门 G1–G14」）；G17 由 2026-11-12 审计补入。
+[CI 工作流](../../.github/workflows/ci.yml) 用四道基线检查守住数据库结构、租户隔离和原始 SQL 安全。其中数据库三道检查在改动 `packages/db/`、`infra/postgres/`、`apps/api/src/prisma/`、`schema.prisma` 或迁移目录时触发，在临时 pgvector 实例上重放全部前向迁移；Raw SQL 静态检查在每次 PR 的 `API build and contracts` 任务中都会运行。
 
-原则：每道门先基线化（`docs/governance/ci-baselines/<gate>.json`），门只对**新增**问题失败；基线只许缩小（条目不再适用即红，必须先删）。门的失败信息带修复指引；例外必须写 owner 与到期日。
-
-| 门 | 位置 | 阻断条件 | 基线 | owner |
-|---|---|---|---|---|
-| G1 Prisma schema⇄migrations 漂移 | `Database checks` · `Prisma drift gate` | datamodel 与迁移链有任何未登记差异 | `packages/db/prisma/drift-baseline.json`（见 [prisma-schema-drift.md](prisma-schema-drift.md)） | P5c-BE-30/31 |
-| G2 迁移命名与 checksum | `Database checks` · `Migration integrity gate` | 目录名不合规 / 新增时间戳撞车 / `_prisma_migrations.checksum` ≠ 文件 sha256 / 存在失败或回滚行 | `docs/governance/ci-baselines/g2-migration-integrity.json`（历史撞车组） | P6-CI-01 |
-| G5 RLS/租户目录 | `Database checks` · `RLS catalog gate` | 带 `workspace_id` 的表缺 ENABLE+FORCE RLS 或策略；无 `workspace_id` 的表未在目录登记；`app_user` 默认表权限不是只读 | `docs/governance/ci-baselines/g5-rls-catalog.json`（platform_table / owner_only / rls_enforced 三类目录） | P6-CI-07 |
-| G17 Raw SQL 安全约束 | `API build and contracts` · `Unsafe raw SQL gate（G17）` | 生产代码 `$queryRawUnsafe`/`$executeRawUnsafe` 超过每文件基线且无 `unsafe-reason:` 注释；基线文件消失未清条目 | `docs/governance/ci-baselines/g17-unsafe-raw-sql.json` | P6-CI-01 |
+| 检查 | 所在 CI 任务 | 失败条件 | 基线文件 |
+| --- | --- | --- | --- |
+| Prisma 漂移检查 | `Database checks` | 迁移重放后的表结构与 [schema.prisma](../../packages/db/prisma/schema.prisma) 存在未登记、已消失或过期的差异 | [drift-baseline.json](../../packages/db/prisma/drift-baseline.json) |
+| 迁移完整性检查（G2） | `Database checks` | 迁移目录命名或顺序不合规、已应用历史迁移被修改、`_prisma_migrations` checksum 不一致，或存在失败/回滚行 | [g2-migration-integrity.json](../governance/ci-baselines/g2-migration-integrity.json) |
+| RLS 目录与权限检查（G5） | `Database checks` | 带 `workspace_id` 的表缺 `ENABLE + FORCE RLS` 或策略、无 `workspace_id` 的表未在目录登记，或 `app_user` 权限超出清单 | [g5-rls-catalog.json](../governance/ci-baselines/g5-rls-catalog.json)、[app-user-table-privileges.json](../governance/app-user-table-privileges.json) |
+| Raw SQL 安全检查（G17） | `API build and contracts` | 生产代码新增 `$queryRawUnsafe` / `$executeRawUnsafe` 超出文件基线且缺 `unsafe-reason:` 说明，或基线条目已失效未删 | [g17-unsafe-raw-sql.json](../governance/ci-baselines/g17-unsafe-raw-sql.json) |
 
 ## 本地复现
 
+### 静态检查（无需数据库）
+
 ```bash
-# G1（一次性库；见 prisma-schema-drift.md）
-node packages/db/scripts/prisma-drift-gate.mjs
-
-# G2 / G5：同一口径——先设置 DATABASE_URL 再生成客户端
-pnpm --filter @global/db generate
-node packages/db/scripts/migration-integrity-gate.mjs
-node packages/db/scripts/rls-catalog-gate.mjs
-
-# G17（静态扫描）
 node scripts/governance-unsafe-raw-sql.mjs verify
 ```
 
-执行前设置 `DATABASE_URL` 指向带 pgvector 的一次性库。G2/G5 都会向目标库执行 `migrate deploy`，脚本只接受一次性库名（`*_test` / `*_scratch` / `prisma_drift_*`）。
+### 数据库三道检查（使用一次性 pgvector 库）
 
-## 基线怎么改
+三个数据库脚本都会对目标库执行 `prisma migrate deploy`，因此脚本强制要求库名以 `_test` 或 `_scratch` 结尾，或以 `prisma_drift_` 开头，绝不触碰 `global_dev` 等业务库。
 
-- **新增例外**：先评估能否直接修（拆分文件、补 RLS、换迁移时间戳）。确实不能，才在 PR 里向对应基线 JSON 加条目，写明 `owner` 与 `expiresAt`，并在 PR 描述说明原因。
-- **条目不再适用**（文件已拆分/表已删/撞车已修/函数已降复杂度）：必须删除条目，否则门红（ratchet）。
-- **到期**：`expiresAt` 早于当天即红；续期要在 PR 里说明为什么还不能修。
-- 基线重生成：G2/G5 `--write-baseline`（只用于首次落地或批量变更，评审后提交）。
+准备好带 pgvector 扩展的一次性数据库后，把属主连接串设为 `DATABASE_URL`（如需单独指定连接，Prisma 漂移脚本优先读 `PRISMA_DRIFT_FROM_URL`，G2/G5 优先读 `PRISMA_CIGATE_FROM_URL`），再从工作树根目录运行：
+
+```bash
+pnpm --filter @global/db generate
+node packages/db/scripts/prisma-drift-gate.mjs
+node packages/db/scripts/migration-integrity-gate.mjs
+node packages/db/scripts/rls-catalog-gate.mjs
+```
+
+说明：Prisma 漂移脚本故意先 `migrate deploy` 再与 `schema.prisma` 做 `migrate diff`，而不用 `--from-migrations` 影子重放，因为历史权限迁移依赖 `_prisma_migrations` 表本身以及真实部署时的扩展和角色环境。
+
+## 基线维护原则（只许收紧）
+
+所有基线 JSON 都采用棘轮（ratchet）机制，只对新增问题报错，并防止旧例外长期滞留：
+
+- **改动表结构时同步更新 `schema.prisma`**：新增或修改业务表、列、索引时，在同一 PR 同时改迁移 SQL 与 `schema.prisma`（仅由 Raw SQL 访问的表可用 `@@ignore` 标注）。已合入的历史迁移保持原样，修复一律通过新增前向迁移完成。
+- **实在需要登记例外**：只有 Prisma 语法无法表达的 SQL-only 结构（如复合列 `ON DELETE SET NULL`、部分权限与函数）才登记进基线，每条必须写明 `owner`、`expiresAt` 与 `reason`，并在 PR 说明原因。
+- **已解决的条目必须删掉**：表已删、结构已补进 `schema.prisma` 或 unsafe Raw SQL 已清除后，对应基线条目若不删除，检查会直接报错。
+- **到期即红**：`expiresAt` 早于当天即失败，需要修复或在 PR 中说明续期理由。
+- **批量重生成基线**：G1 / G2 / G5 脚本支持 `--write-baseline`，仅在批量调整并经人工评审时使用。

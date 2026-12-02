@@ -3,10 +3,9 @@
 > 文档 ID：`METRICS-SOURCE-SCORECARD-001`
 > 版本：`v1.0`（2026-11-09）
 > 生命周期：`GUIDE`
-> 生命周期依据：ch01 PR-06（源记分卡日任务）在 PR-03 接线前的离线实现说明。
 > 状态：`GUIDE`
 
-`scripts/metrics/source-scorecard.mjs` 从引擎库只读计算每个 provider 的产出与质量问题，输出 `source-scorecard-daily/v1` 行（字段对齐 ch01 §3.6.3 的 `source_scorecard_daily` 表），供 PR-03 的日任务与看板接线复用；接线前的基线读数见 [证据](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/evidence/2026-11-09-source-scorecard.md)。
+`scripts/metrics/source-scorecard.mjs` 从引擎库只读计算每个 provider 的产出与质量问题，输出 `source-scorecard-daily/v1` 离线报告；历史基线读数见 [证据](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/evidence/2026-11-09-source-scorecard.md)。
 
 ## 1. 字段与口径
 
@@ -19,7 +18,7 @@
 | `companiesCreated` | 该 provider 归因到 canonical 公司数 | `identity_link`（全量累计） |
 | `uniqueContribution` | 仅该 provider 见过的公司数 | 同上；当前每公司恰 1 个 provider，≈公司数 |
 | `domainResolved` | 归因公司中有域名的数 | `canonical_company.domain` |
-| `costCents` | 窗口内 `cost_cents` 求和 | `raw_source_record`（工具预算映射待接线） |
+| `costCents` | 窗口内 `cost_cents` 求和 | `raw_source_record` |
 | `costPerValidContact` | 成本 ÷ VALID 联系人数 | 当前 VALID=0 → null（不伪造） |
 | `freshnessDays` | asOf − 最近 `fetched_at` | — |
 | `contentHash` | 行内容 SHA-256 | 供日任务幂等（主键 `(day, provider_key)`） |

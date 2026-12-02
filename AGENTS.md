@@ -1,21 +1,57 @@
-# Backend 执行规则
+# Backend 开发规则
 
-## 0. 开工与权限
+本仓是 GainOS 的获客引擎，负责根据卖方资料生成客户画像、规划并执行多源寻源、做资格判断和联系人补强，并在人工采纳后产出不可变的 `LeadQualifiedPackage`。用户账号、页面、邮件触达和商机管理在 `gain-saas`。两仓通过三处接缝协作：代码导出的 OpenAPI 合同、SaaS 的 `packages/engine-client/used-operations.json`（由本仓 [gain-saas.json](packages/contracts/consumers/gain-saas.json) 锁定提交和摘要），以及基于 Outbox 的集成事件。
 
-- 按 `/global/AGENTS.md` 核对 `pwd`、目标提交、分支和权限。用独立任务 worktree，确认一个文件只有一个写入者，保留他人的改动、未跟踪文件和独有提交。操作见 [worktree 手册](docs/backend/worktree-management.md)。
-- 以代码、迁移和机器合同为准。查 [产品范围](docs/product-scope.md)、[架构](docs/architecture/current.md) 与 [文档入口](docs/README.md) 确定边界。主线、服务和部署状态以现场回读为准。
-- 推送、PR、合并、发布、部署、费用、数据或凭据变更按具体授权执行。宿主操作先读工作区 RUNBOOK，开发仅监听 loopback；密钥只经环境或 secret store。
+## 目录地图
 
-## 1. 产品与安全
+- [apps/api](apps/api/)：NestJS API、客户 Temporal Worker、获客业务模块、数据源适配器与运维脚本。
+- [packages/db](packages/db/)：Prisma schema、前向 SQL 迁移和数据库检查脚本。
+- [packages/contracts](packages/contracts/)：代码导出的 OpenAPI 文档、SaaS 消费固定文件和事件 JSON Schema。
+- [infra](infra/)：运行时 Compose、MinIO 初始化、SearXNG、Langfuse 观测与原生 Temporal 配置。
+- [scripts](scripts/)：OpenAPI 消费兼容性检查、Raw SQL 检查、镜像验证、供应链审计、Frame 与度量脚本。
+- [docs](docs/)：产品边界、当前架构、运维操作说明、治理基线和指标字典。
 
-- 引擎交付不可变的 `LeadQualifiedPackage`。用户身份、Campaign/触达与商机主状态归 SaaS。引擎验证 SaaS 签发的 JWKS token，服务端执行权限。
-- 禁止跨租户去重或复用个人数据。以 `app_user`、事务内 `app.current_workspace_id` 和 FORCE RLS 访问租户数据。权限较高的连接只用于明确授权的平台操作。
-- 系统边界校验外部数据、身份和权限，SQL 参数化，日志记录有界错误并隐藏密钥及个人数据。出网遵守 ToolBroker 和来源政策，保持 SSRF 防护、逐跳校验、超时、字节上限和幂等。例外见 [架构](docs/architecture/current.md#出网约束)。
-- 开发、试点、生产共用产品实现，只通过配置隔离身份、端点和资源；保持发布制品身份及就绪门。测试替身限于隔离验证。快速通道按[运维手册](docs/backend/dev-fast-lane.md)。
-- 新增迁移采用前向 SQL，设置 `lock_timeout`，保持历史迁移完整性。新约束先 `NOT VALID` 再校验；`SECURITY DEFINER` 使用 `SET search_path = pg_catalog, public, pg_temp`。
-- 产品费用授权、供应商实际成本和 SaaS 钱包分别核对。真实外部调用由任务明确授权，保留技术上限、停用开关和持久回执。
+## 开发与检查
 
-## 2. 验证与交付
+开工前先读 `/global/AGENTS.md` 核对目标提交和权限。根 checkout（`/global/backend`）只做 `git pull --ff-only origin main`，日常开发一律在 `/global/.agy-worktrees/backend/<任务>` 下建独立分支和工作树，合入后再清理自己的工作树和本地分支，不动别人的目录。
 
-- OpenAPI 由代码导出。按影响验证构建、类型、lint、接口一致性、迁移及数据库权限。保留密钥扫描和 GitHub Actions 的 40 位 SHA 固定。见 [CI 与发布](docs/backend/ci-merge-automation.md)、[数据库检查](docs/backend/ci-gates.md)。
-- 保护分支、审查、中文 PR 格式和 squash 合并按 [贡献指南](CONTRIBUTING.md) 与 `/global/AGENTS.md`。交付分清本地验证、CI、运行部署和真实业务验收。
+在工作树根目录常用命令（本地准备配置和启动方式见 [README.md](README.md#本地起步)）：
+
+```bash
+pnpm install --frozen-lockfile
+pnpm --filter @global/contracts build
+pnpm --filter @global/db generate
+pnpm --filter @global/api build          # 含 TypeScript 类型检查
+pnpm --filter @global/api lint
+node scripts/governance-unsafe-raw-sql.mjs verify
+```
+
+改动接口后重导出并核对 OpenAPI 一致性：
+
+```bash
+NODE_ENV=test APP_ENVIRONMENT=test API_BIND_HOST=127.0.0.1 DATA_PROCESSOR_JURISDICTION=EU \
+  node apps/api/dist/main.js --export-openapi
+git diff --exit-code HEAD -- packages/contracts/openapi/openapi.json
+```
+
+改动数据库迁移或 schema 后，按 [数据库检查说明](docs/backend/ci-gates.md) 在带 pgvector 的一次性库中核对 Prisma 漂移、迁移完整性和 RLS 目录。
+
+CI 只做基础检查（构建、类型检查、lint、G17、OpenAPI 一致性与 SaaS 消费兼容、密钥扫描，以及按路径触发的数据库、OCI 镜像和 Temporal Go 编译检查），详见 [CI 与镜像发布](docs/backend/ci-merge-automation.md)。仓库不放测试代码。
+
+## 不能破坏的约束
+
+- **获客主链与触达避让**：保持「建档 → 画像 → 计划 → 寻源 → 资格判断 → 联系人补强 → 人工采纳 → 合格线索」完整可用；发信前对禁联、退订和退信的判断与回写必须继续生效。
+- **租户隔离与行级权限**：用 SaaS 签发的 JWKS 校验用户身份并在服务端执行权限。租户表一律走 `app_user`、事务内 `app.current_workspace_id` 和 FORCE RLS；租户个人数据绝不跨租户去重或复用，全局禁联只用带密钥盲索引阻止联系。
+- **数据库迁移安全**：新增迁移只写前向 SQL，不改已应用的历史迁移，注意锁超时与约束安全。删表、删列、删角色属于高风险改动，按高风险 PR 流程处理。
+- **合同兼容顺序**：删除或破坏性修改 SaaS 在用的接口时，必须先让 `gain-saas` 停止调用并上线，再在本仓更新 [gain-saas.json](packages/contracts/consumers/gain-saas.json) 并合并，最后才能在引擎删改接口。事件演进见 [事件合同](packages/contracts/events/)。
+- **Temporal 工作流确定性**：Workflow 代码必须可确定性重放，所有网络、数据库等 I/O 留在 Activity 中；影响历史重放的改动要先用 `patched()` 做版本演进或等在途工作流排空。
+- **出网与技术限额**：外部抓取与调用遵守 ToolBroker、来源政策和 SSRF 防护，执行次数、并发与超时限额由 [execution-limits](apps/api/src/execution-limits/) 统一控制。
+- **公开仓库与密钥边界**：本仓公开，密钥只从受控环境或密钥存储注入，不读取、不打印、不提交密钥，保留提交与推送时的密钥扫描 hook。
+
+## 合并与 PR
+
+PR 标题格式、三节中文正文、审查级别、squash 合并与自动合并规则以 `/global/AGENTS.md` §1 为准，正文使用 [PR 模板](.github/pull_request_template.md)，不在此重复抄写。
+
+## 文档入口
+
+仓内全部文档的分类索引见 [docs/README.md](docs/README.md)。

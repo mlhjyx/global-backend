@@ -2,7 +2,7 @@
 
 > 文档 ID：`METRICS-ALERTS-001`
 > 生命周期：`GUIDE`
-> 生命周期依据：GainOS 深化计划 v3.0 第 1 章 PR-05（看板告警）；规则文件与评估器是唯一实现。
+> 规则文件与评估器为唯一实现：`docs/metrics/alerts/rules.v1.json` 与 `apps/api/src/measurement/alerts.ts`
 > 状态：`GUIDE`
 
 告警分两类，都只读现有度量表、只由引擎侧评估：

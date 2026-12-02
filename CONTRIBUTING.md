@@ -1,32 +1,23 @@
-# 贡献指南（团队协作流程）
+# 贡献指南
 
-> 面向 Backend 贡献者。仓库执行规则见 [AGENTS.md](AGENTS.md)。
+动手前先读 `/global/AGENTS.md` 和本仓 [AGENTS.md](AGENTS.md)。
 
-## 分支
+## 分支与工作树
 
-- `main` 受保护，仓内改动通过 PR 合入。开工和写入检查按 [AGENTS.md](AGENTS.md) §0，分支基线与独立任务工作树按 [worktree 手册](docs/backend/worktree-management.md) 建立。
-- 任务 PR 合入后，按 [清理门](docs/backend/worktree-management.md#4-删除与清理门) 核对本任务的 worktree 与本地分支再清理。保留常驻的 `local-development`。根 checkout 同步独立核对授权，操作见 [根 main 受控跟随](docs/backend/worktree-management.md#22-根-main-受控跟随)。
+- `main` 受保护，所有改动通过基于 `main` 的 PR 合入，不做叠加 PR（Stacked PR）。
+- `/global/backend` 根 checkout 只用于 `git pull --ff-only origin main`，不要在里面改文件或跑构建。
+- 每次任务在 `/global/.agy-worktrees/backend/<任务>` 下新建独立工作树和分支，确认同一文件只有一个写入者，不动别人的工作树和未提交改动。
+- 自己的 PR 合入 `main` 且工作树确认干净、没有独有提交后，及时清理本任务的工作树和本地分支。
 
-## 异常恢复审计（先取证，后重做）
+## 提交与本地检查
 
-重启、目录失联或修改似乎丢失时，冻结原工作树，按 [恢复手册](docs/backend/worktree-management.md#5-异常恢复与取证) 取证并在隔离候选上重放。若任务 UI 仍能展示 diff，按手册追查持久来源。完成三方对账与相关验证后交回恢复结果，checkpoint 提交或推送依任务授权。恢复候选同样适用清理门。
+- 提交标题用 Conventional Commits（如 `feat`、`fix`、`docs`、`refactor`、`chore`），摘要写清楚改了什么。
+- 本地按 [AGENTS.md](AGENTS.md#开发与检查) 跑构建、lint、Raw SQL 检查和 OpenAPI 导出核对；动了数据库迁移或 schema 时，再按 [数据库检查说明](docs/backend/ci-gates.md) 在一次性 pgvector 库里跑漂移、迁移完整性和 RLS 检查。
+- 提交和推送时保留密钥扫描 hook，不要绕过检查，也不要提交任何密钥或真实个人联系方式。
 
-## 提交信息（Conventional Commits）
+## Pull Request 与合并
 
-提交标题用 `type(scope): 摘要`，类型如 `feat`、`fix`、`docs`、`refactor`、`test`、`chore`、`perf`。正文说明缘由和验证结果。
-
-## 本地验证
-
-按 [本地起步](README.md#本地起步) 冻结安装、生成 Prisma Client、构建契约和 API。根据影响范围核对 [数据库 CI 检查](docs/backend/ci-gates.md)、镜像启动和 Temporal Go 编译。契约接入见 [共享契约包](packages/contracts/README.md)。实际 provider、费用和客户数据验证按 AGENTS.md §0 的权限执行。
-
-
-## Pull Request
-
-1. 取得开 PR 授权后以 `main` 为 base，使用 GitHub CLI 时指定 `gh pr create --base main`。遵守 `/global/AGENTS.md` §1 的中文标题、正文及合并规范。填写 [PR 模板](.github/pull_request_template.md)的三个小节，「改了什么」用业务语言开头。候选未齐时可先开草稿。
-2. 按 [CI / 审查与合并流程](docs/backend/ci-merge-automation.md) 核对目标分支生效的必需检查及其在当前 head 的结果。常规 PR 由作者自查 diff。高风险 PR 由不同模型的非作者审查一轮并留确认评论，作者修复发现的问题，由主控核实。
-3. 合并依 `/global/AGENTS.md` §1 及产品负责人对该 PR 的授权执行。按工作区规则复核标题与正文，使用 squash，合并操作不请求删除源分支。发布和部署分别按各自授权办理。
-
-## 合规红线（涉数据源/联系人）
-
-数据分级 🟢公司事实(可商用) / 🟡职能邮箱(ePrivacy) / 🔴人名·联系人(默认隔离 + LIA)。
-抓取守 robots/ToS；「法定公开 ≠ 可自由再分发」。详见 [产品范围](docs/product-scope.md)。
+- PR 必须以 `main` 为 base，标题用 Conventional Commits 加中文业务摘要，正文按 [PR 模板](.github/pull_request_template.md) 如实填写三节内容。
+- 常规 PR 作者自查 diff 且当前 head 必需检查全绿即可；涉及权限、删表/迁移、CI/发布、安全的高风险 PR 按 `/global/AGENTS.md` §1 做一轮独立审查。
+- 必需检查、自动出镜像与宿主核验见 [CI 与镜像发布](docs/backend/ci-merge-automation.md)；squash 合并（不传 `--delete-branch`）、自动合并与流程类改动集中合并窗口见 `/global/AGENTS.md` §1。
+- 涉及数据源和联系人时，遵守 [产品范围](docs/product-scope.md#个人数据隔离红线) 的数据分级与合规边界。
