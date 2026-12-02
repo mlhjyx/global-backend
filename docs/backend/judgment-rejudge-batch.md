@@ -1,38 +1,61 @@
-# 存量重判批次（J21）操作手册
+# 资格判定开关与存量重判
 
-> 生命周期：`DRAFT`
-> 生命周期依据：规划器（`rejudge-plan.ts`）、审计合规 HTTP 入口（`POST /api/v1/icps/:icpId/rejudge`）与 Temporal 编排（`rejudgeWorkflow`）已就绪；真实环境发车与灰度验收待部署后执行（2026-11-26）。
+本页说明资格判定 v2 的运行开关、本地演练与回滚步骤，以及存量公司重判的只读规划和线上入口。相关实现位于 [fit-judge-v2.ts](../../apps/api/src/discovery/fit-judge-v2.ts)、[grayscale.ts](../../apps/api/src/discovery/judgment/grayscale.ts)、[icp-rejudge.service.ts](../../apps/api/src/icp/icp-rejudge.service.ts) 与 `rejudgeWorkflow`。
 
-## 1. 两种入口与定位
+## 1. 判定运行开关
 
-1. **只读离线规划器** `apps/api/scripts/judgment/rejudge-batch.mts`：从 ACTIVE ICP 与 `canonical_company` 中按规划器规则切批估算成本；**严禁**开放 `--execute` 跳过执行授权直接调模型。
-2. **审计合规线上入口** `POST /api/v1/icps/:icpId/rejudge`（scope `acquisition:write`，`202 Accepted`）：
-   - 租户事务写入 Outbox `LeadRejudgeRequested`，由 Temporal `rejudgeWorkflow` 执行，末段发 `QualifyRequested`（不带 `runId`）重算评分。
-   - **前置硬门**：要求 `JUDGE_CONTRACT_MODE=enforce` 且 ICP 状态为 `ACTIVE`（否则 `409 INVALID_STATE`）。
-   - **三条件精准收敛**：默认 `includeFresh=false` 时，仅纳入满足以下任一条件的非 `SUPPRESSED` 公司：
-     1. `needsWebsiteV2`：`refreshWebsiteProfile=true`、有域名、尚未写 `_parser_version: 'website-profile/v3'` 且 `vat_id == null`；
-     2. `needsViesBackfill`：`refreshCorroboration=true`、拥有非德国等公开匿名国别的合法 EU `vat_id`、尚无 `attributes.vies` 且 `_vies_attempted` 未命中当前税号的分段哈希令牌；
-     3. `needsDigestRejudge`：按当前 `loadIcpBrief` + 公司快照算出的 `(inputDigest, promptHash, rubricVersion, judgeLevel=2)` 在 `judgment_record` 中尚不存在。
-     - 同一参数二次调用时若全部已收敛，直接返回 `409 NO_REJUDGE_CANDIDATES`。
-   - **人工决策保护**：重判写入 `judgment_record`（`run_id = NULL`）后，`upsertLeadFit` 仅更新 `fitVerdict`、`fitReasons` 与 `version`，L0 门拦截与末段 `qualifyWorkflow` 均保护人工已决定的 `QUALIFIED` / `CONTACTED` / `CONVERTED` 状态与队列。
+| 环境变量 | 可选值与默认 | 作用 |
+| --- | --- | --- |
+| `JUDGE_CONTRACT_MODE` | `off`（默认）/ `shadow` / `enforce` | `off` 走旧 v1 四门判定；`shadow` 双跑（Lead 仍由 v1 决定，v2 容错写 `judgment_record`）；`enforce` 改用 v2 聚合结果驱动 Lead |
+| `JUDGE_PANEL_MODE` | `off`（默认）/ `shadow` / `enforce` | 仅在 v2 路径且结果为 borderline `UNKNOWN`（非证据门/注入/拒答）时触发三模型面板；`shadow` 只记录观察，`enforce` 用多数票定结论 |
+| `JUDGE_CORROBORATION_MODE` | `enforce`（默认）/ `shadow` / `off` | v2 跨源佐证门：结论类判定需至少两层独立证据支撑，不足时在 `enforce` 下自动降级为 `weak` / `UNKNOWN` |
 
-## 2. 只读 CLI 规划
+`JUDGE_CONTRACT_MODE` 与 `JUDGE_PANEL_MODE` 填了非法值时，运行时会安全回落到 `off`，避免拼写错误改变线上判定。
+
+### 只读演练（检查当前开关与组合效果）
 
 ```bash
-pnpm --filter @global/api exec tsx scripts/judgment/rejudge-batch.mts --workspace <uuid> \
-  --max-companies 100 --batch-size 25 --cost-cap-usd 5 [--json plan.json]
+pnpm --filter @global/api exec tsx scripts/judgment/mode-drill.mts
+JUDGE_CONTRACT_MODE=enforce JUDGE_PANEL_MODE=shadow pnpm --filter @global/api exec tsx scripts/judgment/mode-drill.mts
 ```
 
-- **超帽拒绝规划**（`REJUDGE_COST_CAP_EXCEEDED`），不静默截断——截断会让「完成率」变成假指标。要少判就显式调低 `--max-companies`。
-- `--execute` 保持**显式拒绝**（退出码 3），执行走审计合规的 HTTP 入口。
+该命令只读环境变量、不调模型、不写库，输出当前生效路径与回滚步骤；若存在非法值或 `contract=off` 却开了 `panel`，退出码为 `1`。
 
-## 3. 发车后的线上灰度与全量步骤
+值班排障重点关注 `judgment_record` 写入速率与 `failure_code` 分布、`hard_gate_result` 拦截分布，以及 `/api/v1/judgments/stats` 的人工推翻率。注意 `shadow` 模式下 `judgment_record` 与 v1 Lead 结果出现分歧属于正常观察信号。
 
-1. 确认部署迁移（`20261126120000_icp_rejudge_purpose_enum` + `20261126120100_icp_rejudge_purpose_use`）已生效、`/health/ready` 与 Worker 就绪门通过，且 `JUDGE_CONTRACT_MODE=enforce`。
-2. 先对 5 家定向公司做小批灰度：调用 `POST /api/v1/icps/:icpId/rejudge`，传入必填的 `attemptId` 与 `companyIds`，开启 `refreshWebsiteProfile: true` 与 `refreshCorroboration: true`。
-3. 核查结果：确认 `judgment_record.run_id IS NULL`、VIES T1 证据无街道地址泄露、既有人工 `QUALIFIED` / `CONTACTED` 线索状态零误改。
-4. 扩展至 `maxCompanies: 100`（每批 `batchSize: 25`）推进存量重判，对已收敛的批次用新 `attemptId`、相同条件复调，核对返回 `409 NO_REJUDGE_CANDIDATES`。
+## 2. 存量重判入口
 
-## 4. 回滚
+### 只读离线规划 CLI
 
-重判只**追加** `judgment_record` 与刷新 Lead `fitVerdict` 投影；回滚 = 把 `JUDGE_CONTRACT_MODE` 置回 `off` 并重启 API/Worker（新重判入口立即返回 `409 INVALID_STATE`），历史记录完整保留可审计。
+规划脚本 [rejudge-batch.mts](../../apps/api/scripts/judgment/rejudge-batch.mts) 只做查询和分批估算，不调模型、不写库，传入 `--execute` 会显式拒绝（退出码 `3`）：
+
+```bash
+pnpm --filter @global/api exec tsx scripts/judgment/rejudge-batch.mts \
+  --workspace <uuid> --max-companies 100 --batch-size 25 --cost-cap-usd 5 [--json plan.json]
+```
+
+候选超出上限时返回 `REJUDGE_COST_CAP_EXCEEDED` 拒绝静默截断，需要缩小范围时显式调低 `--max-companies`。
+
+### 线上执行入口（`POST /api/v1/icps/:icpId/rejudge`）
+
+需要 `acquisition:write` 权限，返回 `202 Accepted`：
+
+- **前置条件**：必须处于 `JUDGE_CONTRACT_MODE=enforce` 且目标 ICP 为 `ACTIVE`，否则返回 `409 INVALID_STATE`。
+- **请求限制**：单次 `maxCompanies` 上限 100、`batchSize` 范围 1–25（默认 25），超出直接 `400` 不静默夹取；必填幂等键 `attemptId`；支持通过 `companyIds` 做定向小批验证，`includeFresh: true` 仅允许与 `companyIds` 联用。
+- **三条件收敛**：默认 `includeFresh=false` 时，只纳入非 `SUPPRESSED` 且满足以下任一条件的公司：
+  1. 开启 `refreshWebsiteProfile`、有域名、尚未写入最新解析版本且缺 `vat_id`；
+  2. 开启 `refreshCorroboration`、有非匿名国别的有效欧盟 `vat_id`、尚无 VIES 核验且未命中当前税号尝试标记；
+  3. 按当前 ICP 与公司快照算出的 `(inputDigest, promptHash, rubricVersion, judgeLevel=2)` 在 `judgment_record` 中尚不存在。
+
+  全部收敛后再次以相同条件触发会直接返回 `409 NO_REJUDGE_CANDIDATES`。
+- **人工决策保护**：请求写入 Outbox `LeadRejudgeRequested` 并由 `rejudgeWorkflow` 分批执行，末段发 `QualifyRequested` 重算评分。重判只追加 `judgment_record` 并刷新 `fitVerdict` 投影，L0 门和末段评分均保护人工已决定的 `QUALIFIED` / `CONTACTED` / `CONVERTED` 状态。
+
+建议先传 5 家左右的 `companyIds` 小批核对结果（确认 `judgment_record.run_id` 为空、VIES 核验无街道地址泄露、人工既有线索状态未改动），再放量执行。
+
+## 3. 回滚
+
+1. 在运行环境中将 `JUDGE_CONTRACT_MODE` 和 `JUDGE_PANEL_MODE` 置为 `off`（或删除对应键）。
+2. 按 `/global/local-config/RUNBOOK.md` 重建托管 API 与客户 Worker 容器（env 文件只在容器创建时生效，必须重建两者而不能只重启 API）。
+3. 核对 `gctl health` 就绪、`/api/v1/health/build` 与 `mode-drill` 输出，确认 `POST /api/v1/icps/:icpId/rejudge` 立即返回 `409 INVALID_STATE` 且新寻源不再写入 `judgment_record`。
+
+`judgment_record` 和 `hard_gate_result` 都是只追加表，回滚不破坏历史记录，Lead 投影会在后续判定中自然按 v1 刷新。

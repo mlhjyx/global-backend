@@ -3,10 +3,9 @@
 > 文档 ID：`METRICS-ROLLUP-001`
 > 版本：`v1.0`（2026-11-09）
 > 生命周期：`GUIDE`
-> 生命周期依据：ch01 §3.6.4「日聚合工作流与回填」在 PR-02 四表之上的首个实现切片。
 > 状态：`GUIDE`
 
-`measurementRollupWorkflow`（`apps/api/src/temporal/measurement.workflow.ts`）按 UTC 日运行：
+`measurementRollupWorkflow`（`apps/api/src/temporal/measurement.workflow.ts`）按传入的 UTC 日窗口处理：
 采集首批核心指标 → 写 `metric_observation`（append-only、`computation_hash` 幂等）→ 刷新
 `metric_rollup_daily` / `metric_rollup_weekly`（按主键 upsert）。活动实现只有一处
 （`apps/api/src/measurement/run.ts`），工作流与本地命令共用，保证「回填与实时一致」。
@@ -48,11 +47,10 @@ node --import tsx apps/api/scripts/measurement-rollup.mts --day 2026-11-08
 node --import tsx apps/api/scripts/measurement-rollup.mts --backfill-days 180
 ```
 
-连接用 owner（`DATABASE_URL`）：度量作业是平台级服务写者（ch01 §3.6.9），平台行
-（`workspace_id IS NULL`）只有 owner 能写；租户侧对 `metric_observation`/rollup 只读
-（RLS 只放行自己的行，见 PR-02 的权限负向测试）。
+连接用 owner（`DATABASE_URL`）：度量作业是平台级服务写者，平台行
+（`workspace_id IS NULL`）只有 owner 能写；租户侧对 `metric_observation`/rollup 只读（RLS 只放行自己的行）。
 
 ## 4. 触发与排期
 
-- 工作流已在 worker 注册（`createMeasurementActivities({ ownerDb })`，`customer-workflows` 导出）。
-- 运维可按上面的命令手动运行汇总。
+- 工作流已在客户 Worker 注册（`createMeasurementActivities({ ownerDb })`，`customer-workflows.ts` 导出），但未加入 `SweepSchedulerService` 自动定时调度。
+- 运维按需使用上面的本地命令手动运行汇总或回填。
