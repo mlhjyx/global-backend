@@ -711,11 +711,10 @@ export function reconcileRawSourceBatch(
   prepared: readonly PreparedRawSourceRow[],
   existing: readonly ExistingRawSourceReceipt[],
 ): {
-  rows: PreparedRawSourceRow[];
-  acceptedCount: number;
-  quarantinedCount: number;
-  rejectedCount: number;
-  duplicateCount: number;
+  decisions: Array<
+    | { row: PreparedRawSourceRow }
+    | { duplicate: ExistingRawSourceReceipt }
+  >;
 } {
   const byKey = new Map(
     existing.flatMap((row) =>
@@ -727,8 +726,7 @@ export function reconcileRawSourceBatch(
       row.externalId ? [[row.externalId, row] as const] : [],
     ),
   );
-  const rows: PreparedRawSourceRow[] = [];
-  let duplicateCount = 0;
+  const decisions: ReturnType<typeof reconcileRawSourceBatch>["decisions"] = [];
 
   for (const candidate of prepared) {
     const prior =
@@ -737,7 +735,7 @@ export function reconcileRawSourceBatch(
         ? byExternalId.get(candidate.externalId)
         : undefined);
     if (!prior) {
-      rows.push(candidate);
+      decisions.push({ row: candidate });
       const pending: ExistingRawSourceReceipt = {
         id: "pending",
         externalId: candidate.externalId,
@@ -750,7 +748,7 @@ export function reconcileRawSourceBatch(
       continue;
     }
     if (receiptHash(prior) === candidate.payloadHash) {
-      duplicateCount += 1;
+      decisions.push({ duplicate: prior });
       continue;
     }
     const conflictWithRawId =
@@ -768,8 +766,9 @@ export function reconcileRawSourceBatch(
     );
     const driftPayloadHash = rawPayloadHash(driftPayload);
     const driftKey = ingestKeyFor(driftPayload, driftPayloadHash);
-    if (byKey.has(driftKey)) {
-      duplicateCount += 1;
+    const priorDrift = byKey.get(driftKey);
+    if (priorDrift) {
+      decisions.push({ duplicate: priorDrift });
       continue;
     }
     const drift: PreparedRawSourceRow = {
@@ -782,7 +781,7 @@ export function reconcileRawSourceBatch(
       payloadHash: driftPayloadHash,
       payloadBytes: Buffer.byteLength(canonicalJson(driftPayload), "utf8"),
     };
-    rows.push(drift);
+    decisions.push({ row: drift });
     byKey.set(driftKey, {
       id: "pending",
       externalId: null,
@@ -792,12 +791,5 @@ export function reconcileRawSourceBatch(
     });
   }
 
-  return {
-    rows,
-    acceptedCount: rows.filter((row) => row.ingestStatus === "ACCEPTED").length,
-    quarantinedCount: rows.filter((row) => row.ingestStatus === "QUARANTINED")
-      .length,
-    rejectedCount: rows.filter((row) => row.ingestStatus === "REJECTED").length,
-    duplicateCount,
-  };
+  return { decisions };
 }

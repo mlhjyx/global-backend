@@ -1,6 +1,7 @@
 import { industrialRetailFilter, consumerRetailReason } from '../discovery/streaming/retail-prefilter';
 import { registryJobTargets } from '../discovery/streaming/registry-binding';
 import { limitWebsiteFit } from '../discovery/streaming/micro-batch-fit';
+import { writeSourceYieldLedger } from '../evaluation/source-yield-ledger';
 import { reconcileStreamingL1Jobs } from './streaming-l1-outcome';
 import { L1Stages, L1StageTimeout } from '../discovery/streaming/l1-stages';
 import { inactiveRegisteredCompany, samePurchasingCompany } from '../discovery/streaming/qualification-evidence';
@@ -1043,6 +1044,7 @@ export function createStreamingDiscoveryActivities(deps: {
           type: 'run_finished',
           payload: { status, pipelineMode: 'streaming', ...args.summary, l1Processed: evaluated, l1Failed: failed, l1TimedOut: timedOut },
         });
+        await writeSourceYieldLedger(tx, { workspaceId: args.workspaceId, runId: args.runId, streaming: true });
         await tx.outboxEvent.create({
           data: {
             workspaceId: args.workspaceId,

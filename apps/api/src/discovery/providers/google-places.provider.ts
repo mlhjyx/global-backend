@@ -1,4 +1,5 @@
 import { industrialRetailFilter } from '../streaming/retail-prefilter';
+import type { DiscoveryProviderResultItem } from '../provider-contract';
 import { createHash } from 'node:crypto';
 import type { GooglePlaceHit } from '../../adapters/search-providers';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
@@ -197,8 +198,14 @@ export class GooglePlacesDiscoveryProvider implements CompanyDiscoveryAdapter {
     let totalCostCents = 0;
     let retailFiltered = 0;
 
-    for (const item of grid) {
-      if (dedup.size >= recordCap) break;
+    const observed: DiscoveryProviderResultItem[] = [];
+    let observedResponse = false;
+    let partialCapture = false;
+    for (const [requestIndex, item] of grid.entries()) {
+      if (dedup.size >= recordCap) {
+        partialCapture = true;
+        break;
+      }
       const collector = createDiscoveryCompanyReceiptCollector({
         providerKey: 'google_places',
         producerId: 'google_places.discover',
@@ -221,6 +228,7 @@ export class GooglePlacesDiscoveryProvider implements CompanyDiscoveryAdapter {
         );
         places = res.data?.places ?? [];
         retailFiltered += res.data?.retailFiltered ?? 0;
+        observedResponse ||= Array.isArray(res.data?.places) && (res.degraded !== true || places.length > 0);
         totalCostCents += Number.isSafeInteger(res.costCents) && res.costCents > 0 ? res.costCents : 0;
         degraded = res.degraded === true;
       } catch (err) {
@@ -235,6 +243,7 @@ export class GooglePlacesDiscoveryProvider implements CompanyDiscoveryAdapter {
         if (err instanceof ToolDurableResultProjectionError || err instanceof Error) {
           collector.markInvocationFailed();
         }
+        partialCapture = true;
         const message = String(err);
         console.warn(`[google_places] discover failed: ${message.slice(0, 150)}`);
         observations.push(collector.finish([]));
@@ -244,14 +253,39 @@ export class GooglePlacesDiscoveryProvider implements CompanyDiscoveryAdapter {
 
       const fetchedAt = new Date().toISOString();
       const recordIndexes: number[] = [];
-      for (const place of places) {
-        if (dedup.size >= recordCap) break;
+      for (const [index, place] of places.entries()) {
+        const observation: DiscoveryProviderResultItem = {
+          requestOrdinal: requestIndex + 1, requestRank: index + 1,
+        };
+        if (opts?.captureProviderResults) {
+          observation.domain = place.websiteUri ? normalizeDomain(place.websiteUri) : null;
+          if (observation.domain && !isGooglePlacesNonCompanyDomain(observation.domain)) {
+            observation.name = place.name;
+            observation.country = place.countryCode;
+          }
+          observed.push(observation);
+        }
+        if (dedup.size >= recordCap) {
+          if (!opts?.captureProviderResults) break;
+          observation.ruleCode = 'PLACES_RECORD_LIMIT';
+          continue;
+        }
         const rec = mapGooglePlaceHitToRecord(place, {
           fetchedAt,
           fallbackCountry,
           sourceClass: query.sourceClass,
         });
-        if (!rec || (rec.domain && blocked.has(rec.domain))) continue;
+        if (!rec) {
+          observation.ruleCode = !GOOGLE_PLACE_ID_RE.test(place.placeId.trim())
+            ? 'PLACES_INVALID_PLACE_ID'
+            : !observation.domain || isGooglePlacesNonCompanyDomain(observation.domain)
+              ? 'PLACES_NO_COMPANY_DOMAIN' : 'PLACES_INVALID_COMPANY_NAME';
+          continue;
+        }
+        if (rec.domain && blocked.has(rec.domain)) {
+          observation.ruleCode = 'SOURCE_POLICY_SUSPENDED';
+          continue;
+        }
         const dedupeKey = companyIdentity({
           name: rec.name,
           domain: rec.domain,
@@ -260,11 +294,17 @@ export class GooglePlacesDiscoveryProvider implements CompanyDiscoveryAdapter {
         }).dedupeKey;
         if (!dedup.has(dedupeKey)) {
           recordIndexes.push(dedup.size);
+          observation.recordIndex = dedup.size;
           dedup.set(dedupeKey, rec);
+        } else {
+          observation.ruleCode = 'PLACES_DUPLICATE_COMPANY';
         }
       }
       observations.push(collector.finish(recordIndexes));
-      if (degraded) break;
+      if (degraded) {
+        partialCapture = true;
+        break;
+      }
     }
 
     const records = [...dedup.values()];
@@ -278,6 +318,9 @@ export class GooglePlacesDiscoveryProvider implements CompanyDiscoveryAdapter {
       costCents: totalCostCents,
       ...(retailFiltered ? { retailFiltered } : {}),
       ...(lineage ? { lineage } : {}),
+      ...(opts?.captureProviderResults && observedResponse ? {
+        resultCapture: { stage: partialCapture ? 'PLACES_PARTIAL' : 'PLACES_PROJECTED', items: observed },
+      } : {}),
     };
   }
 }

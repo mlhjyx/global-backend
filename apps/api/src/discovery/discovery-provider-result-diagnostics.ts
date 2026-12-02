@@ -1,0 +1,159 @@
+import type { Prisma } from '@prisma/client';
+import type { PrismaService } from '../prisma/prisma.service';
+import { canonicalDomain } from './canonical-domain';
+import type { DiscoveryProviderResultItem, DiscoveryResult } from './provider-contract';
+import { isProviderCompanyName } from './raw-source-provider-normalizer';
+
+const DAY_MS = 86_400_000;
+const MAX_CAPTURE_ITEMS = 2000;
+
+export interface RawResultDisposition {
+  readonly rawRecordId: string | null;
+  readonly rawInserted: boolean;
+  readonly ruleCode: string | null;
+  readonly expiresAt?: Date;
+}
+
+interface ProviderCaptureInput {
+  providerKey: string;
+  result: DiscoveryResult;
+  dispositions: readonly RawResultDisposition[];
+}
+
+/** Store domains and company fields only. Never copy unstructured titles or URL paths. */
+function storedCompanyName(name: string | undefined): string | null {
+  if (!name || name.length > 160 || /[\p{Cc}\p{Cf}]/u.test(name) || !isProviderCompanyName(name)) return null;
+  // A bare personal name cannot be distinguished safely from an unincorporated brand.
+  return /\b(?:ltd|limited|llc|inc|corp|corporation|company|group|gmbh|ag|kg|plc|sas|sarl|bv|oy|pvt|pty|systems|industries|industrial|equipment|engineering|manufacturing|machinery|tech|technology|technologies|distribution|trading|supplies|solutions)\b|(?:有限公司|集团|株式会社|有限会社|公司)/iu.test(name)
+    ? name : null;
+}
+
+export async function persistDiscoveryProviderResults(
+  prisma: Pick<PrismaService, 'withWorkspace'>,
+  query: { workspaceId: string; runId: string; queryOrdinal: number; sourceClass: string },
+  providers: readonly ProviderCaptureInput[],
+): Promise<void> {
+  if (providers.length === 0) return;
+  let itemCount = 0;
+  try {
+    await prisma.withWorkspace(query.workspaceId, async (tx) => {
+      const capturedAt = new Date();
+      for (const { providerKey, result, dispositions } of providers) {
+        // These adapters emit a projection only after observing a response.
+        if (!result.resultCapture && (providerKey === 'public_web' || providerKey === 'google_places')) continue;
+        const observations: readonly DiscoveryProviderResultItem[] = result.resultCapture?.items ??
+          result.records.map((_, recordIndex) => ({ requestOrdinal: 1, requestRank: recordIndex + 1, recordIndex }));
+        const supplementalDomains = new Set<string>();
+        const supplementalRecordIndexes = new Set<number>();
+        for (const item of observations) {
+          if (item.requestSource !== 'supplementary') continue;
+          const domain = canonicalDomain(item.domain);
+          if (domain) supplementalDomains.add(domain);
+          if (item.recordIndex !== undefined) supplementalRecordIndexes.add(item.recordIndex);
+        }
+        itemCount += observations.length;
+        if (observations.length > MAX_CAPTURE_ITEMS) {
+          console.warn(`[discovery-provider-results] capture limit query=${query.queryOrdinal} items=${observations.length}`);
+        }
+        const scope = { workspaceId: query.workspaceId, runId: query.runId, queryOrdinal: query.queryOrdinal, providerKey };
+        const expiry = capturedAt.getTime() + (providerKey === 'google_places' ? 1 : 14) * DAY_MS;
+        const parent = await tx.discoveryProviderResultCapture.createMany({
+          data: {
+            ...scope,
+            sourceClass: query.sourceClass,
+            captureStage: result.resultCapture?.stage ?? 'ADAPTER_RECORDS',
+            itemCount: observations.length,
+            capturedAt,
+            // The governed Places source already has a one-day upper bound.
+            expiresAt: new Date(expiry),
+          },
+          skipDuplicates: true,
+        });
+        if (!parent.count || !observations.length) continue;
+        const items: Prisma.DiscoveryProviderResultItemCreateManyInput[] = observations.slice(0, MAX_CAPTURE_ITEMS).map((item, index) => {
+          const record = item.recordIndex === undefined ? undefined : result.records[item.recordIndex];
+          const disposition = item.recordIndex === undefined ? undefined : dispositions[item.recordIndex];
+          const domain = canonicalDomain(item.domain ?? record?.domain);
+          const sourceDomain = canonicalDomain(record?.provenance?.sourceUrl);
+          const country = (record?.country ?? item.country)?.trim().toUpperCase();
+          // Retain the search-engine ranking without copying a name inferred from mixed evidence.
+          const mixedName = item.requestSource !== 'supplementary' &&
+            ((domain !== null && supplementalDomains.has(domain)) ||
+              (item.recordIndex !== undefined && supplementalRecordIndexes.has(item.recordIndex)));
+          return {
+            ...scope,
+            itemRank: index + 1,
+            requestOrdinal: item.requestOrdinal,
+            requestRank: item.requestRank,
+            requestSource: item.requestSource ?? null,
+            companyName: mixedName ? null : storedCompanyName(record?.name ?? item.name),
+            domain,
+            sourceOrigin: !domain && sourceDomain ? `https://${sourceDomain}` : null,
+            country: country && /^[A-Z]{2}$/u.test(country) ? country : null,
+            ruleCode: item.ruleCode ?? disposition?.ruleCode ?? null,
+            rawRecordId: disposition?.rawRecordId ?? null,
+            rawInserted: disposition?.rawInserted ?? false,
+            // Supplemental public-web results can derive from Google Places.
+            expiresAt: new Date(Math.min(
+              expiry,
+              item.requestSource === 'supplementary' ? capturedAt.getTime() + DAY_MS : expiry,
+              disposition?.expiresAt?.getTime() ?? expiry,
+            )),
+          };
+        });
+        await tx.discoveryProviderResultItem.createMany({ data: items });
+      }
+    }, { maxWait: 1000, timeout: 5000 });
+  } catch {
+    // Never log database error arguments or provider data. This is a separate transaction.
+    console.warn(`[discovery-provider-results] capture failed query=${query.queryOrdinal} providers=${providers.length} items=${itemCount}`);
+  }
+}
+
+export async function readDiscoveryProviderResults(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  runId: string,
+  domain: string,
+) {
+  const now = new Date();
+  const run = await tx.discoveryRun.findUniqueOrThrow({
+    where: { workspaceId_id: { workspaceId, id: runId } },
+    select: { planId: true, status: true, executionPlanQueries: true },
+  });
+  const captures = await tx.discoveryProviderResultCapture.findMany({
+    where: { workspaceId, runId, expiresAt: { gt: now } },
+    select: {
+      queryOrdinal: true, providerKey: true, sourceClass: true, captureStage: true, itemCount: true, expiresAt: true,
+      _count: { select: { items: { where: { expiresAt: { gt: now } } } } },
+    },
+    orderBy: [{ queryOrdinal: 'asc' }, { providerKey: 'asc' }],
+  });
+  const matches = await tx.discoveryProviderResultItem.findMany({
+    where: {
+      workspaceId, runId, expiresAt: { gt: now },
+      capture: { expiresAt: { gt: now } },
+      OR: [{ domain }, { sourceOrigin: `https://${domain}` }],
+    },
+    select: {
+      queryOrdinal: true, providerKey: true, itemRank: true, requestOrdinal: true, requestRank: true, requestSource: true,
+      companyName: true, domain: true, sourceOrigin: true, country: true,
+      ruleCode: true, rawRecordId: true, rawInserted: true,
+    },
+    orderBy: [{ queryOrdinal: 'asc' }, { providerKey: 'asc' }, { itemRank: 'asc' }],
+  });
+  // Mirror loadPlanQueries' stable priority sort. Emit only the plan positions
+  // and source classes: filters/keywords may carry customer-specific strings.
+  const queries = Array.isArray(run.executionPlanQueries) ? run.executionPlanQueries : [];
+  const planned = queries.map((query): Prisma.JsonObject =>
+    query && typeof query === 'object' && !Array.isArray(query) ? query : {},
+  ).sort((a, b) =>
+    (typeof a.priority === 'number' ? a.priority : 99) - (typeof b.priority === 'number' ? b.priority : 99),
+  ).map((query, queryOrdinal) => ({
+    queryOrdinal, sourceClass: typeof query.source_class === 'string' ? query.source_class : null,
+  }));
+  return {
+    planId: run.planId, status: run.status, domain, planned, matches,
+    captures: captures.map(({ _count, ...capture }) => ({ ...capture, retainedItemCount: _count.items })),
+  };
+}

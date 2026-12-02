@@ -112,6 +112,8 @@ export interface ProviderCompanyRecord {
 }
 
 export interface DiscoveryOptions {
+  /** Request prefilter diagnostics for a governed L0 plan query. */
+  captureProviderResults?: boolean;
   /** Activity-local time available for discovery work. Zero also signals cancellation. */
   remainingQueryMs?: () => number;
   /** Trusted activity-side raw admission check; never sourced from model filters. */
@@ -189,9 +191,25 @@ export interface RateLimitDeferrals {
   dropped: number;
 }
 
+/** Activity-local observations only. Indices refer to this adapter's returned record array. */
+export interface DiscoveryProviderResultItem {
+  requestOrdinal: number;
+  requestRank: number;
+  requestSource?: 'searxng' | 'serper' | 'brave' | 'exa' | 'supplementary';
+  domain?: string | null;
+  name?: string;
+  country?: string;
+  recordIndex?: number;
+  ruleCode?: string;
+}
+
 export interface DiscoveryResult {
   records: ProviderCompanyRecord[];
   costCents: number;
+  resultCapture?: {
+    stage: 'PUBLIC_WEB_SEARCH' | 'PLACES_PROJECTED' | 'PLACES_PARTIAL';
+    items: readonly DiscoveryProviderResultItem[];
+  };
   /** Optional closed lineage for providers that advertise the v1 capability. */
   lineage?: DiscoveryCompanyResultLineageV1;
   /** Model extractions behind the result, and the ones skipped after a failed call. */

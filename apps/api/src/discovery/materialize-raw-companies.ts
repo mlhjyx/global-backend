@@ -1,4 +1,5 @@
 import { Prisma } from '@prisma/client';
+import { recordLegacySourceAttribution } from '../evaluation/discovery-source-attribution';
 import { ApplicationFailure } from '@temporalio/activity';
 import { companyIdentity } from './identity';
 import { resolveDirectoryCompanyCountry } from './directory-record-cleaner';
@@ -64,6 +65,8 @@ export async function materializeRawCompanies(
   const suppressions = await tx.suppressionRecord.findMany({
     where: { type: { in: ['domain', 'company_name'] } },
   });
+  const linkedCompanies = new Set<string>();
+  const createdCompanies = new Set<string>();
   let companies = 0;
   let suppressed = 0;
   for (const raw of raws) {
@@ -192,6 +195,8 @@ export async function materializeRawCompanies(
         })
       : { id: prior!.id };
     if (canonicalChanged) companies += 1;
+    linkedCompanies.add(canonical.id);
+    if (!prior) createdCompanies.add(canonical.id);
 
     try {
       await tx.identityLink.create({
@@ -247,5 +252,6 @@ export async function materializeRawCompanies(
       });
     }
   }
+  await recordLegacySourceAttribution(tx, args, [...linkedCompanies], [...createdCompanies]);
   return { companies, suppressed };
 }

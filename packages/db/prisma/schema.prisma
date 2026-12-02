@@ -1368,6 +1368,8 @@ model DiscoveryRun {
   memEpisodes               MemRunEpisode[]
   judgmentRecords           JudgmentRecord[]
   sourceYieldLedger         SourceYieldLedger[]
+  providerResultCaptures    DiscoveryProviderResultCapture[]
+  sourceCompanyAttributions DiscoverySourceCompanyAttribution[]
   v3Operations              DiscoveryV3Operation[]
   v3ManufacturerEvidence    DiscoveryV3ManufacturerEvidence[]
 
@@ -2295,6 +2297,7 @@ model CanonicalCompany {
   companyContactChannels  CompanyContactChannel[]
   channelSightings        CompanyChannelSighting[]
   leads                   Lead[]
+  sourceAttributions      DiscoverySourceCompanyAttribution[]
   materializationOutcomes DiscoveryCompanyMaterializationOutcome[]
   judgmentRecords         JudgmentRecord[]
   domainResolutions       CompanyDomainResolution[]
@@ -4171,6 +4174,71 @@ model EvaluationLabel {
   @@index([workspaceId, setId], map: "evaluation_label_workspace_set_idx")
   @@index([workspaceId, canonicalCompanyId], map: "evaluation_label_company_idx")
   @@map("evaluation_label")
+}
+
+model DiscoveryProviderResultCapture {
+  workspaceId   String   @map("workspace_id") @db.Uuid
+  runId         String   @map("run_id") @db.Uuid
+  queryOrdinal  Int      @map("query_ordinal")
+  providerKey   String   @map("provider_key") @db.VarChar(128)
+  sourceClass   String   @map("source_class") @db.VarChar(128)
+  captureStage  String   @map("capture_stage") @db.VarChar(32)
+  itemCount     Int      @map("item_count")
+  capturedAt    DateTime @default(now()) @map("captured_at") @db.Timestamptz(3)
+  expiresAt     DateTime @map("expires_at") @db.Timestamptz(3)
+
+  run   DiscoveryRun                  @relation(fields: [workspaceId, runId], references: [workspaceId, id], onDelete: Cascade, onUpdate: Restrict, map: "discovery_provider_result_capture_run_fkey")
+  items DiscoveryProviderResultItem[]
+
+  @@id([workspaceId, runId, queryOrdinal, providerKey], map: "discovery_provider_result_capture_pkey")
+  @@index([expiresAt], map: "discovery_provider_result_capture_expires_idx")
+  @@map("discovery_provider_result_capture")
+}
+
+model DiscoveryProviderResultItem {
+  workspaceId    String  @map("workspace_id") @db.Uuid
+  runId          String  @map("run_id") @db.Uuid
+  queryOrdinal   Int     @map("query_ordinal")
+  providerKey    String  @map("provider_key") @db.VarChar(128)
+  itemRank       Int     @map("item_rank")
+  requestOrdinal Int     @map("request_ordinal")
+  requestRank    Int     @map("request_rank")
+  requestSource  String? @map("request_source") @db.VarChar(32)
+  companyName    String? @map("company_name") @db.VarChar(160)
+  domain         String? @db.VarChar(253)
+  sourceOrigin   String? @map("source_origin") @db.VarChar(270)
+  country        String? @db.Char(2)
+  ruleCode       String? @map("rule_code") @db.VarChar(128)
+  rawRecordId    String? @map("raw_record_id") @db.Uuid
+  rawInserted    Boolean @map("raw_inserted")
+  expiresAt      DateTime @map("expires_at") @db.Timestamptz(3)
+
+  capture DiscoveryProviderResultCapture @relation(fields: [workspaceId, runId, queryOrdinal, providerKey], references: [workspaceId, runId, queryOrdinal, providerKey], onDelete: Cascade, onUpdate: Restrict, map: "discovery_provider_result_item_capture_fkey")
+
+  @@id([workspaceId, runId, queryOrdinal, providerKey, itemRank], map: "discovery_provider_result_item_pkey")
+  @@index([workspaceId, runId, domain], map: "discovery_provider_result_item_domain_idx")
+  @@index([workspaceId, runId, sourceOrigin], map: "discovery_provider_result_item_origin_idx")
+  @@index([expiresAt], map: "discovery_provider_result_item_expires_idx")
+  @@map("discovery_provider_result_item")
+}
+
+model DiscoverySourceCompanyAttribution {
+  workspaceId        String   @map("workspace_id") @db.Uuid
+  runId              String   @map("run_id") @db.Uuid
+  canonicalCompanyId String   @map("canonical_company_id") @db.Uuid
+  providerKey        String   @map("provider_key") @db.VarChar(128)
+  queryKey           String   @map("query_key") @db.Char(64)
+  queryOrdinal       Int      @map("query_ordinal")
+  recordIndex        Int      @map("record_index")
+  createdCompany     Boolean  @map("created_company")
+  createdAt          DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  run     DiscoveryRun     @relation(fields: [workspaceId, runId], references: [workspaceId, id], onDelete: Cascade, onUpdate: Restrict, map: "discovery_source_company_attribution_run_fkey")
+  company CanonicalCompany @relation(fields: [workspaceId, canonicalCompanyId], references: [workspaceId, id], onDelete: Cascade, onUpdate: Restrict, map: "discovery_source_company_attribution_company_fkey")
+
+  @@id([workspaceId, runId, canonicalCompanyId], map: "discovery_source_company_attribution_pkey")
+  @@index([workspaceId, canonicalCompanyId, createdAt], map: "discovery_source_company_attribution_company_idx")
+  @@map("discovery_source_company_attribution")
 }
 
 /// 逐 (run, provider, query) 的边际产出账本（append-only）：记录数、新增合格数、
