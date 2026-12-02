@@ -1,3 +1,4 @@
+import { industrialRetailFilter } from '../streaming/retail-prefilter';
 import { createHash } from 'node:crypto';
 import type { GooglePlaceHit } from '../../adapters/search-providers';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
@@ -194,6 +195,7 @@ export class GooglePlacesDiscoveryProvider implements CompanyDiscoveryAdapter {
     const dedup = new Map<string, ProviderCompanyRecord>();
     const observations: DiscoveryCompanyReceiptObservation[] = [];
     let totalCostCents = 0;
+    let retailFiltered = 0;
 
     for (const item of grid) {
       if (dedup.size >= recordCap) break;
@@ -210,6 +212,7 @@ export class GooglePlacesDiscoveryProvider implements CompanyDiscoveryAdapter {
           broker,
           {
             textQuery: item.textQuery,
+            ...(industrialRetailFilter(query.filters) ? { excludeConsumerRetail: true } : {}),
             maxResultCount: perCallLimit,
             ...(item.regionCode ? { regionCode: item.regionCode } : {}),
             languageCode: item.languageCode,
@@ -217,6 +220,7 @@ export class GooglePlacesDiscoveryProvider implements CompanyDiscoveryAdapter {
           { ...ctx, onDurableReceipt: collector.onDurableReceipt, purpose: 'discovery' },
         );
         places = res.data?.places ?? [];
+        retailFiltered += res.data?.retailFiltered ?? 0;
         totalCostCents += Number.isSafeInteger(res.costCents) && res.costCents > 0 ? res.costCents : 0;
         degraded = res.degraded === true;
       } catch (err) {
@@ -272,6 +276,7 @@ export class GooglePlacesDiscoveryProvider implements CompanyDiscoveryAdapter {
     return {
       records,
       costCents: totalCostCents,
+      ...(retailFiltered ? { retailFiltered } : {}),
       ...(lineage ? { lineage } : {}),
     };
   }

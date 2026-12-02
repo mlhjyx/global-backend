@@ -48,6 +48,7 @@ import {
   CH_COMPANY_SEARCH_NATIVE_TIMEOUT_MS,
   searchCompanies,
   listOfficers,
+  getCompanyProfile, type ChCompanyProfile,
   ChCompanyHit,
   ChOfficer,
 } from "../adapters/companies-house";
@@ -666,9 +667,11 @@ export const openFdaSearchTool: Tool<OpenFdaSearchInput, OpenFdaSearchOutput> =
 
 export type CompaniesHouseInput =
   | { op: "search"; query: string; limit?: number }
+  | { op: "profile"; companyNumber: string }
   | { op: "officers"; companyNumber: string; limit?: number };
 export interface CompaniesHouseOutput {
   companies?: ChCompanyHit[];
+  profile?: ChCompanyProfile;
   officers?: ChOfficer[];
 }
 
@@ -710,6 +713,10 @@ export const companiesHouseSearchTool: Tool<
   executeDiscoveryV3: executeCompaniesHouseNative,
   execute: async (input, ctx) => {
     const beforeRequest = beforeExternalRequest(ctx);
+    if (input.op === "profile") {
+      const profile = await getCompanyProfile(input.companyNumber, { beforeRequest, signal: ctx.signal });
+      return { data: profile ? { profile } : {}, costCents: 0 };
+    }
     if (input.op === "search") {
       return {
         data: {

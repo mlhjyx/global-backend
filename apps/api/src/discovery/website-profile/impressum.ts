@@ -87,7 +87,7 @@ function slug(value: string): string {
     .replace(/^-+|-+$/gu, '');
 }
 
-function parseRegister(text: string): ImpressumRegister | null {
+export function parseRegister(text: string): ImpressumRegister | null {
   const match = REGISTER_RE.exec(text);
   if (!match) return null;
   const type = `HR${match[1]}` as 'HRA' | 'HRB';

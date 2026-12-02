@@ -1,3 +1,4 @@
+import { consumerRetailReason } from '../discovery/streaming/retail-prefilter';
 /**
  * serper.search / exa.search / google_places.search —— L0 实时多引擎搜索 ToolBroker 工具。
  *
@@ -94,6 +95,7 @@ export interface SocialExaPeopleToolInput {
 }
 
 export interface GooglePlacesToolInput {
+  excludeConsumerRetail?: boolean;
   textQuery: string;
   maxResultCount?: number;
   regionCode?: string;
@@ -101,6 +103,7 @@ export interface GooglePlacesToolInput {
 }
 
 export type GooglePlacesToolOutput = {
+  retailFiltered?: number;
   places: Array<{
     placeId: string;
     name?: string;
@@ -485,7 +488,7 @@ export function createGooglePlacesDiscoverTool(
     },
     // Google Maps Terms §3.2.3：持久回放仅保留 placeId，绝不长期缓存名称/网址/地址等 Places 内容。
     durableReplayResult: (result) => ({
-      data: { places: result.data.places.map((item) => ({ placeId: item.placeId })) },
+      data: { places: result.data.places.map((item) => ({ placeId: item.placeId })), ...(result.data.retailFiltered ? { retailFiltered: result.data.retailFiltered } : {}) },
       costCents: result.costCents,
       ...(result.degraded === undefined ? {} : { degraded: result.degraded }),
     }),
@@ -507,7 +510,7 @@ export function createGooglePlacesDiscoverTool(
       const quota = await dailyQuota.consume();
       if (!quota.allowed) throw new DailyCallQuotaExceededError('GOOGLE_PLACES_DAILY_LIMIT_EXCEEDED', quota);
       const response = await dependencies.googlePlacesSearchText(
-        { textQuery, maxResultCount, regionCode: input.regionCode, languageCode: input.languageCode },
+        { textQuery, maxResultCount, includeTypes: input.excludeConsumerRetail === true, regionCode: input.regionCode, languageCode: input.languageCode },
         {
           apiKey,
           ...(ctx.dispatchDiscoveryV3Wire ? { dispatchDiscoveryV3Wire: ctx.dispatchDiscoveryV3Wire } : {}),
@@ -517,8 +520,11 @@ export function createGooglePlacesDiscoverTool(
           },
         },
       );
+      const kept = input.excludeConsumerRetail === true
+        ? response.places.filter(p => !consumerRetailReason(p.name ?? '', p.types)) : response.places;
+      const retailFiltered = response.places.length - kept.length;
       return {
-        data: { places: durablePlaceHits(response.places) },
+        data: { places: durablePlaceHits(kept), ...(retailFiltered ? { retailFiltered } : {}) },
         costCents: response.billed ? GOOGLE_PLACES_REQUEST_COST_CENTS : 0,
       };
     },

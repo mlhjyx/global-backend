@@ -1,3 +1,5 @@
+import { profileRegistryAttributes } from '../streaming/registry-binding';
+import { inactiveRegisteredCompany } from '../streaming/qualification-evidence';
 import type { ExecutionBroker } from '../../tools/tool-contract';
 import type { CompaniesHouseInput, CompaniesHouseOutput } from '../../tools/source-tools';
 import { COMPANIES_HOUSE_LICENSE, ChCompanyHit, ChOfficer } from '../../adapters/companies-house';
@@ -84,7 +86,7 @@ export class CompaniesHouseContactProvider implements ContactDiscoveryAdapter {
   }
 
   async discoverContacts(
-    company: { name: string; domain?: string; country?: string },
+    company: { name: string; domain?: string; country?: string; verifiedUkNumber?: string },
     ctx: ExecutionContext,
     _sellerCtx?: ContactDiscoveryContext,
   ): Promise<ContactDiscoveryResult> {
@@ -101,23 +103,36 @@ export class CompaniesHouseContactProvider implements ContactDiscoveryAdapter {
     };
     try {
       // 1) 公司对齐：搜名 → 只留 active → 高置信 + margin（歧义/低置信即弃，绝不挂错公司）。
-      const searchRes = await this.deps.broker.invoke<CompaniesHouseInput, CompaniesHouseOutput>(
-        'companies_house.search',
-        { op: 'search', query: company.name, limit: 5 },
-        purposeCtx,
-      );
-      const active = (searchRes.data.companies ?? []).filter((c) => c.companyStatus === 'active');
-      const best = pickBestByName(company.name, active, (c) => c.title);
-      if (!best || best.score < ALIGN_MIN_SCORE || best.margin < ALIGN_MIN_MARGIN) {
-        return { contacts: [], costCents: 0 };
+      let matched: ChCompanyHit;
+      if (company.verifiedUkNumber) {
+        matched = { companyNumber: company.verifiedUkNumber, companyStatus: 'active', title: company.name };
+      } else {
+        const searchRes = await this.deps.broker.invoke<CompaniesHouseInput, CompaniesHouseOutput>(
+          'companies_house.search',
+          { op: 'search', query: company.name, limit: 5 },
+          purposeCtx,
+        );
+        const active = (searchRes.data.companies ?? []).filter((c) => c.companyStatus === 'active');
+        const best = pickBestByName(company.name, active, (c) => c.title);
+        if (!best || best.score < ALIGN_MIN_SCORE || best.margin < ALIGN_MIN_MARGIN) {
+          return { contacts: [], costCents: 0 };
+        }
+
+        matched = best.item;
       }
 
+      const checked = await this.deps.broker.invoke<CompaniesHouseInput, CompaniesHouseOutput>(
+        'companies_house.search', { op: 'profile', companyNumber: matched.companyNumber }, purposeCtx,
+      );
+      const profile = checked.data.profile;
+      if (!profile || profile.companyNumber !== matched.companyNumber || profile.companyStatus !== 'active' ||
+        inactiveRegisteredCompany({ ch_registry: profileRegistryAttributes(profile) })) return { contacts: [], costCents: 0 };
       // 2) 取 active director（officer_role='director' 且未卸任）→ ProviderContactRecord。
       const officersRes = await this.deps.broker.invoke<CompaniesHouseInput, CompaniesHouseOutput>(
         'companies_house.search',
         {
           op: 'officers',
-          companyNumber: best.item.companyNumber,
+          companyNumber: matched.companyNumber,
           limit: MAX_CONTACTS_PER_DISCOVERY_ADAPTER,
         },
         purposeCtx,
@@ -125,9 +140,9 @@ export class CompaniesHouseContactProvider implements ContactDiscoveryAdapter {
       const directors = (officersRes.data.officers ?? []).filter((o) => o.officerRole === 'director' && !o.resignedOn);
       const contacts = directors
         .slice(0, MAX_CONTACTS_PER_DISCOVERY_ADAPTER)
-        .map((o) => toContactRecord(o, best.item));
+        .map((o) => toContactRecord(o, matched));
       this.log(
-        `✓ ${company.name} → ${best.item.companyNumber} (${best.score.toFixed(2)}): ${contacts.length} active directors`,
+        `✓ ${company.name} → ${matched.companyNumber}: ${contacts.length} active directors`,
       );
       return { contacts, costCents: 0 };
     } catch (err) {

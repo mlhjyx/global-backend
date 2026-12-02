@@ -220,11 +220,18 @@ function mergeDirectoryPilot(
 export function mergeDiscoveryQueryDiagnostics(
   stats: unknown,
   receipt: DiscoveryQueryReceipt,
-  settled: readonly PromiseSettledResult<{ key: string; r: { outcome?: unknown; directoryPilotCount?: number } }>[],
+  settled: readonly PromiseSettledResult<{ key: string; r: { outcome?: unknown; directoryPilotCount?: number; retailFiltered?: number } }>[],
 ): Record<string, unknown> {
   validateReceiptIdentity(receipt);
   const stored: Record<string, unknown> = stats == null ? {} : (record(stats) ?? invalid());
-  const base = mergeDirectoryPilot(stored, receipt, settled);
+  let base = mergeDirectoryPilot(stored, receipt, settled);
+  for (const item of settled) {
+    if (item.status !== 'fulfilled' || item.value.key !== 'google_places' || !receipt.providers.includes('google_places')) continue;
+    const count = item.value.r.retailFiltered;
+    if (boundedInteger(count, DISCOVERY_PROVIDER_RECORDS_MAX) && count > 0) {
+      base = { ...base, places_consumer_retail_filtered: { ...record(base.places_consumer_retail_filtered), [receipt.queryOrdinal]: count } };
+    }
+  }
   const providers = collectDiagnostics(receipt, settled);
   if (providers.length === 0) return base;
   const entries = storedEntries(base.queryDiagnostics);

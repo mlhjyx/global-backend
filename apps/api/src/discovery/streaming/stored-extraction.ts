@@ -1,3 +1,4 @@
+import { storedWebsiteIdentity } from './website-registration';
 import { isSafePublicHttpsUrl } from '../../channels/connector/channel-manifest-drivers';
 import { normalizeCompanyDomain, OBJECTIVE_TRADE_ROLES } from '../../shared-facts/green-company-fact';
 import { isBlockedNonCompanyDomain } from '../../shared-facts/entity-graph-types';
@@ -32,7 +33,11 @@ export function sanitizeStreamingExtractionNamespace(value: unknown): Record<str
   const clean: Record<string, unknown> = {};
   const homepage = streamingWebsiteUrl(raw.homepageUrl);
   const domain = homepage ? new URL(homepage).hostname : null;
-  if (homepage) clean.homepageUrl = homepage;
+  if (homepage) {
+    clean.homepageUrl = homepage;
+    const identity = storedWebsiteIdentity(raw.websiteIdentity);
+    if (identity) clean.websiteIdentity = identity;
+  }
   for (const key of ['contactPageUrl', 'contactFormUrl', 'statutoryDisclosureUrl', 'careersPageUrl']) {
     const url = streamingWebsiteUrl(raw[key], domain);
     if (raw[key] === null || url) clean[key] = url;

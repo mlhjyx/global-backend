@@ -1,6 +1,7 @@
 import { directoryContactRecords } from './directory-mailbox-evidence';
 import { isRecruitmentMailbox, isBusinessRoleMailbox } from './contact-classifier';
 import { listContactEvidencePages } from './contact-page-cache';
+import { companyRegistration, inactiveRegisteredCompany } from './streaming/qualification-evidence';
 import { companyEmailDomain, inferWebsiteMailbox, websiteDomainHasMx } from './providers/website-mailbox';
 import { foldRoleText } from './providers/social-role-lexicon';
 import { isPlaceholderContact } from './providers/contact-quality-filter';
@@ -398,11 +399,14 @@ async function discoverCompanyContacts(
             }
             durableReceipts.push({ producerId, receipt });
           };
+          if (adapter.key === 'companies_house' && inactiveRegisteredCompany(loaded.company.attributes)) continue;
           const result = await adapter.discoverContacts(
             {
               name: loaded.company.name,
               domain: loaded.company.domain ?? undefined,
               country: loaded.company.country ?? undefined,
+              ...(adapter.key === 'companies_house' && !inactiveRegisteredCompany(loaded.company.attributes)
+                ? { verifiedUkNumber: companyRegistration(loaded.company.attributes) ?? undefined } : {}),
             },
             {
               workspaceId,

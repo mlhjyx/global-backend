@@ -21,7 +21,7 @@ export class L1Stages {
   readonly retries = { domain: 0, fetch: 0, extract: 0 };
   private budgetStartedAt: number | undefined;
 
-  constructor(private readonly timeoutMs: number, private readonly cancellation?: AbortSignal) {}
+  constructor(private readonly timeoutMs: number, readonly cancellation?: AbortSignal) {}
 
   private remainingBudgetMs(): number {
     this.budgetStartedAt ??= performance.now();
