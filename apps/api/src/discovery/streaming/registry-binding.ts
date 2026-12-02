@@ -1,0 +1,120 @@
+import type { Prisma } from '@prisma/client';
+import { COMPANIES_HOUSE_ATTRIBUTION, type ChCompanyProfile } from '../../adapters/companies-house';
+import type { PrismaService } from '../../prisma/prisma.service';
+import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
+import type { CompaniesHouseInput, CompaniesHouseOutput } from '../../tools/source-tools';
+import { companyIdentity, normalizeCompanyName } from '../identity';
+import { companyMayUseExternalProcessing, loadMaterializableCompanyState } from '../company-suppression-gate';
+import { canonicalCompanyAttributesEqual, sanitizeCanonicalCompanyAttributes } from '../canonical-company-attributes';
+import { normalizeCountryValue } from '../company-normalization';
+import { companyRegistration, inactiveRegisteredCompany, websiteIdentityConflicts } from './qualification-evidence';
+import type { WebsiteIdentity } from './website-registration';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
+import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/budget-store';
+import { withFetchDeadline } from './fetch-deadline';
+
+type Company = { name: string; country: string | null; domain: string | null; attributes: unknown };
+export type BoundCompany = Company & { id: string; industry: string | null };
+const REBOUND = 'L1_REGISTRY_REBOUND:';
+export const isReboundCode = (value: string | null) => value?.startsWith(REBOUND) === true;
+
+/** After an activity retry, only the input that originally acquired the new job follows the redirect. */
+export async function registryJobTargets(tx: Prisma.TransactionClient, runId: string, ids: readonly string[]) {
+  const rows = await tx.discoveryCompanyJob.findMany({ where: { runId, canonicalCompanyId: { in: [...ids] },
+    OR: [{ lastErrorCode: { startsWith: REBOUND } }, { lastErrorCode: 'L1_DUPLICATE_BUYER' }] },
+    select: { canonicalCompanyId: true, lastErrorCode: true } });
+  const redirects = new Map(rows.map(r => [r.canonicalCompanyId, r.lastErrorCode]));
+  return [...new Set(ids.flatMap(id => {
+    const code = redirects.get(id);
+    return code === 'L1_DUPLICATE_BUYER' ? [] : [code?.startsWith(REBOUND) ? code.slice(REBOUND.length) : id];
+  }))];
+}
+
+export function profileRegistryAttributes(p: ChCompanyProfile, now = Date.now()) {
+  // Overdue for a full year beyond the registry's own filing deadline. New companies
+  // with no accounts yet and firms with an approved extension remain eligible.
+  const overdue = p.accountsOverdue && !!p.accountsNextDue && now - Date.parse(p.accountsNextDue) >= 365 * 86_400_000;
+  return { company_number: p.companyNumber, company_status: p.companyStatus,
+    sic_codes: p.sicCodes, incorporation_date: p.incorporationDate, last_accounts_type: p.lastAccountsType,
+    accounts_next_due: p.accountsNextDue, long_overdue_accounts: overdue, attribution: COMPANIES_HOUSE_ATTRIBUTION };
+}
+
+export async function reconcileWebsiteRegistry(input: {
+  company: Company; companyId: string; domain: string | null; facts?: WebsiteIdentity;
+  workspaceId: string; runId: string; prisma: PrismaService; broker: ExecutionBroker;
+  authorizeExternalAction: () => Promise<boolean>; signal?: AbortSignal; deadlineMs: number;
+}): Promise<{ outcome: 'allow' | 'conflict' | 'unverified' | 'duplicate'; company?: BoundCompany }> {
+  const original = companyRegistration(input.company.attributes);
+  const numbers = input.facts?.registrationNumbers ?? [];
+  const otherConflict = input.facts && websiteIdentityConflicts(input.company, { ...input.facts, registrationNumbers: [] });
+  if (otherConflict || numbers.length > 1) return { outcome: 'conflict' };
+  const country = normalizeCountryValue(input.company.country);
+  if (!original && country !== 'GB' && !(input.facts?.registeredCountries.includes('GB') || (!country && input.domain?.endsWith('.uk')))) {
+    return { outcome: 'allow' };
+  }
+  const number = numbers[0] ?? original;
+  if (!number) return { outcome: 'allow' };
+  const ctx: ToolContext = { workspaceId: input.workspaceId, runId: input.runId, purpose: 'discovery',
+    correlationId: input.runId + ':' + input.companyId + ':uk-profile',
+    artifactSubject: { subjectType: 'company', subjectId: input.companyId }, authorizeExternalAction: input.authorizeExternalAction };
+  const lookup = async (companyNumber: string) => {
+    const allowance = Math.min(8_000, input.deadlineMs - performance.now());
+    if (allowance < 100) return undefined;
+    try {
+      const result = await withFetchDeadline(input.signal, allowance, signal =>
+        input.broker.invoke<CompaniesHouseInput, CompaniesHouseOutput>('companies_house.search',
+          { op: 'profile', companyNumber }, { ...ctx, signal }));
+      const p = result.data.profile;
+      return p?.companyNumber === companyNumber ? p : undefined;
+    } catch (error) {
+      input.signal?.throwIfAborted();
+      if (isExecutionControlError(error) || error instanceof BudgetExceededError || error instanceof BudgetOperationReplayError) throw error;
+      return undefined;
+    }
+  };
+  const profile = await lookup(number);
+  if (!profile) return { outcome: 'unverified' };
+  const ch = profileRegistryAttributes(profile);
+  const inactive = profile.companyStatus !== 'active' || inactiveRegisteredCompany({ ch_registry: ch });
+  const rebinding = Boolean(original && original !== number);
+  if (input.facts?.linkedBrandDomain && ![profile.title, ...profile.previousNames].some(n =>
+    normalizeCompanyName(n) === normalizeCompanyName(input.company.name))) return { outcome: 'conflict' };
+
+  const oldProfile = !inactive && rebinding && original ? await lookup(original) : undefined;
+  return input.prisma.withWorkspace(input.workspaceId, async tx => {
+    if (!await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId)) return { outcome: 'conflict' };
+    const previous = await tx.canonicalCompany.findUniqueOrThrow({ where: { id: input.companyId } });
+    if ((previous.domain !== input.company.domain && previous.domain !== input.domain) ||
+      companyRegistration(previous.attributes) !== original) return { outcome: 'unverified' };
+    if (inactive && number !== original) return { outcome: 'conflict' };
+    const dedupeKey = rebinding ? companyIdentity({ name: profile.title, identifier: { scheme: 'ch-company-number', value: number } }).dedupeKey : previous.dedupeKey;
+    const state = await loadMaterializableCompanyState(tx, input.workspaceId, dedupeKey, { name: profile.title, domain: input.domain });
+    if (!state.allowed) return { outcome: 'conflict' };
+    const attributes = sanitizeCanonicalCompanyAttributes({ ...state.prior?.attributes, ch_registry: ch }) as Prisma.InputJsonObject;
+    if (inactive) {
+      await tx.canonicalCompany.update({ where: { id: previous.id }, data: { attributes, domain: null, version: { increment: 1 } } });
+      return { outcome: 'conflict' };
+    }
+    if (!rebinding) {
+      if (canonicalCompanyAttributesEqual(previous.attributes, attributes)) return { outcome: 'allow', company: previous };
+      const company = await tx.canonicalCompany.update({ where: { id: previous.id }, data: { attributes, version: { increment: 1 } } });
+      return { outcome: 'allow', company };
+    }
+    if (!input.domain || !numbers.length) return { outcome: 'conflict' };
+    // The old register-keyed company owns its historical contacts, raw records and evidence.
+    // Attach the website and new job to the exact register-keyed company in the same transaction.
+    const target = await tx.canonicalCompany.upsert({ where: { workspaceId_dedupeKey: { workspaceId: input.workspaceId, dedupeKey } },
+      create: { workspaceId: input.workspaceId, dedupeKey, name: profile.title, country: 'GB', domain: input.domain, attributes },
+      update: { name: profile.title, domain: input.domain, attributes, version: { increment: 1 } } });
+    const oldAttributes = oldProfile ? sanitizeCanonicalCompanyAttributes({
+      ...sanitizeCanonicalCompanyAttributes(previous.attributes), ch_registry: profileRegistryAttributes(oldProfile),
+    }) as Prisma.InputJsonObject : undefined;
+    await tx.canonicalCompany.update({ where: { id: previous.id },
+      data: { domain: null, ...(oldAttributes ? { attributes: oldAttributes } : {}), version: { increment: 1 } } });
+    const claimed = await tx.discoveryCompanyJob.createMany({ data: [{ workspaceId: input.workspaceId, runId: input.runId,
+      canonicalCompanyId: target.id, stage: 'profiling', startedAt: new Date() }], skipDuplicates: true });
+    await tx.discoveryCompanyJob.updateMany({ where: { runId: input.runId, canonicalCompanyId: previous.id, verdictDeep: null },
+      data: { stage: 'skipped', lastErrorCode: claimed.count ? REBOUND + target.id : 'L1_DUPLICATE_BUYER', finishedAt: new Date() } });
+    return claimed.count ? { outcome: 'allow', company: target } : { outcome: 'duplicate' };
+  });
+}

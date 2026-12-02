@@ -1,6 +1,6 @@
 import { extractPublicContacts } from '../../adapters/contact-extractor';
 import { extractFooterContactsFromHtml } from '../../adapters/footer-contact-capture';
-import { classifyContactEmail } from '../contact-classifier';
+import { classifyContactEmail, isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import type { CompanyChannelInput, CompanyChannelSourceType } from '../company-contact-channel';
 import {
   decodeCfEmail,
@@ -10,12 +10,12 @@ import {
   normalizePhone,
 } from './impressum-extract';
 import { hasContactForm } from '../website-profile/contact-paths';
-import { isStrictContactPageUrl, type LegalPageKind } from './find-legal-pages';
+import { isCompanyWebsitePageUrl, isStrictContactPageUrl, type LegalPageKind } from './find-legal-pages';
 
 /**
  * A1（2026-11-08）：把已抓取的 Impressum/联系页装配成**公司级**联系方式（A4 写入器的输入）。
  * 纯函数（页面内容由调用方经 ToolBroker 抓取）：
- *  - 只收本站域（含子域）邮箱——公开的公司联系方式；站外个人邮箱（gmail 等）丢弃；
+ *  - 收公司域邮箱；官网联系页、页脚及条款页可为别域职能邮箱提供来源证据；
  *  - `classifyContactEmail` 判 personal 的**不进公司层**（具名人只走联系人层，A4 的闸门）；
  *  - 电话经 `normalizePhone` 归一（幂等唯一键）；非 DE/AT/CH 国别只收带 `+` 的号码；
  *  - 每条渠道携带来源类型/来源页/robots 留痕；邮箱记 legitimate_interest（ePrivacy 职能邮箱）。
@@ -24,6 +24,10 @@ import { isStrictContactPageUrl, type LegalPageKind } from './find-legal-pages';
 export interface ImpressumPage {
   url: string;
   kind: LegalPageKind;
+  /** URL confirmed by the HTTP response, or by the publisher's explicit footer. */
+  confirmedOfficialPage?: boolean;
+  businessEmailLinks?: string[];
+  document?: boolean;
   /** 渲染后的原始 HTML（crawl4ai.render 可得）。缺失时仅用 text。 */
   html?: string;
   /** markdown/纯文本（crawl4ai.fetch）。 */
@@ -31,10 +35,11 @@ export interface ImpressumPage {
 }
 
 export interface CollectCompanyChannelsArgs {
-  /** 公司主域（小写、无 www）。邮箱必须落在该域或子域上。 */
+  /** 公司主域，用于核对来源、公司邮箱及官网另行公布的业务联系域。 */
   domain: string;
   /** ISO 国家码；仅 DE/AT/CH 启用无 `+` 号码的国别补全。 */
   country?: string;
+  companyName?: string;
   pages: ImpressumPage[];
   /** 渠道总上限（默认 8）。 */
   cap?: number;
@@ -65,7 +70,15 @@ export function safePageUrl(raw: string): string | undefined {
 }
 
 /** 判定为 other 但明确是职能词的短 local（<4 字母）。 */
-const SHORT_FUNCTION_LOCALS = new Set(['hr', 'dpo', 'it', 'pr', 'qs', 'ek', 'gf']);
+const SHORT_FUNCTION_LOCALS = new Set(['dpo', 'it', 'pr', 'qs', 'ek', 'gf']);
+
+function isCompanyRoleAlias(local: string): boolean {
+  return /^(?:admin|administration|central|commercial|contactus|enquire|general|headquarters|hq|inbox|info|mailroom|office|sales|service|spares|team|trade|tradeorders|websales|zentrale|impressum|datenschutz)$/iu.test(local);
+}
+
+export function hasBusinessEmailLabel(text: string): boolean {
+  return /\b(?:contact (?:us|our (?:sales|service|customer support) team)|(?:our|general|sales) (?:enquiries|inquiries|email)|our sales email)\s*(?:at|via|by email|email)?[\s:=-]*$/iu.test(text);
+}
 
 const MAILTO_RE = /mailto:([^"'>\s]+)/giu;
 const TEL_HREF_RE = /href=["']tel:([^"']+)["']/giu;
@@ -125,7 +138,7 @@ function isCompanyDomain(email: string, domain: string): boolean {
 function collectHtmlPageChannels(
   page: ImpressumPage,
   domain: string,
-  pushEmail: (page: ImpressumPage, raw: string) => void,
+  pushEmail: (page: ImpressumPage, raw: string, footer?: boolean) => void,
   pushPhone: (page: ImpressumPage, raw: string) => void,
 ): void {
   if (!page.html) return;
@@ -140,6 +153,10 @@ function collectHtmlPageChannels(
   }
   for (const match of html.matchAll(TEL_HREF_RE)) {
     pushPhone(page, decodingPercent(match[1] ?? ''));
+  }
+  for (const block of html.matchAll(/<footer\b[^>]*>([\s\S]*?)<\/footer>/giu)) {
+    const text = block[1]!;
+    for (const match of text.matchAll(/(?:mailto:)?([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/giu)) pushEmail(page, match[1]!, true);
   }
   const jsonld = extractJsonLdContacts(html);
   for (const email of jsonld.emails) pushEmail(page, email);
@@ -156,17 +173,50 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
   const out: CompanyChannelInput[] = [];
   const seen = new Set<string>(); // type:value
 
-  const pushEmail = (page: ImpressumPage, raw: string): void => {
+  const pushEmail = (page: ImpressumPage, raw: string, footer = false): void => {
     const value = raw.trim().toLowerCase();
-    if (!value || value.length > 512 || !isCompanyDomain(value, domain)) return;
-    const { emailType } = classifyContactEmail(value);
+    if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/u.test(value) ||
+        value.length > 512 || isRecruitmentMailbox(value)) return;
+    const host = value.split('@')[1]!;
+    const sameDomain = host === domain || host.endsWith(`.${domain}`);
+    const local = value.slice(0, value.lastIndexOf('@')).split('+')[0]!;
+    const locationPage = /\/(?:regional-centres|locations|branches)\/?$/iu.test(new URL(page.url).pathname);
+    const officeAddress = locationPage && /^[a-z]{4,}$/u.test(local) &&
+      page.text.toLowerCase().split(value).slice(0, -1).some(prefix => {
+        const nearby = prefix.slice(-230);
+        return nearby.split(/[^a-z]+/u).includes(local) && /\b(?:unit|road|street|park|postcode)\b/iu.test(nearby);
+      });
+    if (!sameDomain) {
+      if (!page.confirmedOfficialPage || page.document || !isCompanyWebsitePageUrl(page.url, domain) ||
+          (!isBusinessRoleMailbox(value) && !officeAddress) || host.startsWith(`${domain}.`) || host.includes(`.${domain}.`)) return;
+      const path = new URL(page.url).pathname;
+      if (!footer && !/(?:^|[/_-])(?:contact|kontakt|terms|conditions|agb|impressum)(?:[/. _-]|$)/iu.test(path)) return;
+      // Match a distinctive company-name word on both hosts. Unrelated web agencies and other footer credits stay out.
+      const companyWords = args.companyName?.toLowerCase().match(/[a-z0-9]{3,}/gu) ?? [];
+      const explicitBusinessContact = page.businessEmailLinks?.includes(value) ||
+        page.text.toLowerCase().split(value).slice(0, -1).some(hasBusinessEmailLabel);
+      if (/^(?:gmail|googlemail|outlook|hotmail|yahoo|icloud|aol)\./u.test(host)) return;
+      if (!explicitBusinessContact && !isCompanyDomain(value, domain) && !companyWords.some((word) =>
+        !GENERIC_DOMAIN_TOKENS.has(word) && domain.split('.')[0]!.startsWith(word) && host.split('.')[0]!.startsWith(word))) return;
+    }
+    const classified = classifyContactEmail(value).emailType;
+    const emailType = classified === 'other' && (isBusinessRoleMailbox(value) || officeAddress) ? 'role' : classified;
     if (emailType === 'personal') return; // 具名人只进联系人层
     // 判不出的单段 local（ds@/mm@/pg@ 这类德国 Impressum 常见的缩写）不冒认公司渠道；
     // 词形态（impressum@/datenschutz@）保留。联系人层对同地址仍按 red 保守处理。
     if (emailType === 'other') {
-      const local = value.slice(0, value.lastIndexOf('@')).split('+')[0] ?? '';
       // 明确的短职能词（hr@/dpo@/it@/pr@…）保留；其余短 local（ds@/mm@ 缩写）不冒认。
-      if (!SHORT_FUNCTION_LOCALS.has(local) && !/^[a-z]{4,}$/u.test(local)) return;
+      if (!SHORT_FUNCTION_LOCALS.has(local)) {
+        if (!/^[a-z]{4,}$/u.test(local)) return;
+        const text = page.text.toLowerCase();
+        const occurrences = text.split(value);
+        const businessContext = occurrences.slice(0, -1).some(prefix => {
+          const nearby = prefix.slice(-180);
+          return /(?:contact our team|(?:general|sales|order|email|business) enquir(?:y|ies))[^@]{0,120}$/iu.test(nearby) ||
+            (nearby.includes(local) && /(?:office|unit|road|street|park|postcode)/iu.test(nearby));
+        });
+        if (!businessContext && !isCompanyRoleAlias(local)) return;
+      }
     }
     const key = `email:${value}`;
     if (seen.has(key) || out.length >= cap) return;
@@ -205,6 +255,8 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
 
   for (const page of args.pages) {
     if (out.length >= cap) break;
+    if (!isCompanyWebsitePageUrl(page.url, domain) ||
+        /(?:^|[/_-])(?:jobs?|careers?|recruitment|vacancies|karriere)(?:[/._-]|$)/iu.test(new URL(page.url).pathname)) continue;
     // HTML 面：mailto / cfemail / JSON-LD / Pre-Readability 页脚（markdown 里看不到的形态）。
     collectHtmlPageChannels(page, domain, pushEmail, pushPhone);
     // 文本面：确定性正则（邮箱/电话/混淆形态）。

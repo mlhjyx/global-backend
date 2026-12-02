@@ -178,6 +178,7 @@ const LEAD_PACKAGE_SCHEMA = {
           email_type: { type: 'string', nullable: true },
           status: { type: 'string' },
           source_type: { type: 'string' },
+          published_on_official_site_other_domain: { type: 'boolean' },
           source_url: { type: 'string', nullable: true },
         },
       },

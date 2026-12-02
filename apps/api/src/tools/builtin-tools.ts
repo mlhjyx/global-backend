@@ -1,5 +1,7 @@
+import { snippetBusinessTerms } from '../discovery/streaming/search-summary';
+import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 import { captureCompanyContactNavigation } from '../adapters/company-contact-navigation';
-import { SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
+import { COMPANY_NAVIGATION_RECIPE, SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
 import { captureSellerWebsiteNavigation } from '../adapters/seller-website-navigation';
 import { captureManufacturerProfileText } from "./manufacturer-profile-capture";
 import { manufacturerProfileCaptureKey } from "../adapters/manufacturer-profile-text";
@@ -142,13 +144,14 @@ function publicOrigin(rawUrl: string | undefined): string | null {
 }
 
 /** One searxng.search result: exactly what the durable contract searxng-search/v1 keeps. */
-export type SearxngSearchResult = { url: string; title?: string };
+export type SearxngSearchResult = { url: string; title?: string; businessTerms?: string[] };
 export type SearxngSearchOutput = { results: SearxngSearchResult[] };
 
 /** searxng.search —— 元搜索发现候选域名（自托管，无需 source_policy）。 */
 export const searxngSearchTool: Tool<
   {
     q: string;
+    summaryDomain?: string;
     categories?: SearxCategory[];
     engines?: string[];
     language?: string;
@@ -203,7 +206,7 @@ export const searxngSearchTool: Tool<
     await assertToolExternalActionAuthorized(ctx);
     try {
       const results = await searxSearchPageNative({ ...input, pageno: input.page }, ctx.workspaceId, ctx.dispatchDiscoveryV3Wire);
-      return { data: { results: durableSearxResults(results.filter((result) => publicOrigin(result.url))) }, costCents: 0 };
+      return { data: { results: durableSearxResults(results.filter((result) => publicOrigin(result.url)), input.summaryDomain) }, costCents: 0 };
     } catch (error) {
       if (error instanceof Error && error.message.startsWith("SEARXNG HTTP ")) recordSearxngCooldownError(error);
       throw error;
@@ -226,7 +229,7 @@ export const searxngSearchTool: Tool<
         ctx?.workspaceId,
         ctx?.signal,
       );
-      return { data: { results: durableSearxResults(results) }, costCents: 0 };
+      return { data: { results: durableSearxResults(results, input.summaryDomain) }, costCents: 0 };
     } catch (error) {
       recordSearxngCooldownError(error);
       throw error;
@@ -406,14 +409,14 @@ export const socialSearchTool: Tool<
 const SEARX_DURABLE_URL_CHARS = 2048;
 
 /**
- * Only what the durable contract keeps leaves this tool: url and title, as text the
- * typed projection accepts, so on the generic budget path a replay restores exactly
+ * URL, title and optional closed business terms for the requested company domain
+ * pass the typed projection, so on the generic budget path a replay restores exactly
  * the live result (the paid path replays origins only, see durableReplayResult).
  * Snippets and engine metadata are raw provider output that may name people, and a
  * personal profile page names one in its URL and title; neither leaves this tool,
  * which declares personalData: false.
  */
-function durableSearxResults(results: readonly SearxResult[]): SearxngSearchResult[] {
+function durableSearxResults(results: readonly SearxResult[], summaryDomain?: string): SearxngSearchResult[] {
   return results
     .flatMap((result): SearxngSearchResult[] => {
       const url: unknown = result.url;
@@ -424,7 +427,9 @@ function durableSearxResults(results: readonly SearxResult[]): SearxngSearchResu
         return [];
       }
       const title = typeof result.title === "string" ? durableTitle(result.title) : null;
-      return [title === null ? { url } : { url, title }];
+      if (summaryDomain && !isCompanyWebsitePageUrl(url, summaryDomain)) return [];
+      const terms = summaryDomain ? snippetBusinessTerms(result.content) : [];
+      return [{ url, ...(title === null ? {} : { title }), ...(terms.length ? { businessTerms: terms } : {}) }];
     })
     .slice(0, SEARX_DURABLE_RESULT_LIMIT);
 }
@@ -461,7 +466,7 @@ export interface Crawl4aiFetchToolDependencies {
   urlContentCache?: HttpFirstCachePort;
 }
 
-type Crawl4aiFetchInput = { url: string; maxChars?: number; exactHtml?: true; profileTextRevision?: "manufacturer-profile/v1"; sellerHomepage?: true };
+type Crawl4aiFetchInput = { url: string; contactCacheOnly?: true; maxChars?: number; exactHtml?: true; profileTextRevision?: "manufacturer-profile/v1"; sellerHomepage?: true };
 type Crawl4aiFetchOutput = { url: string; text: string; contentHash: string };
 
 function emptyCrawl4aiFetchResult(url: string, degraded = false): ToolResult<Crawl4aiFetchOutput> {
@@ -559,7 +564,7 @@ export function createCrawl4aiFetchTool(
       accepts: ["domain"],
     },
     idempotencyKey: (i) =>
-      `crawl4ai.fetch:${hash(i.url)}:${Math.min(i.maxChars ?? 40_000, 100_000)}${i.exactHtml === true ? ":exact-html" : ""}${manufacturerProfileCaptureKey(i)}${i.sellerHomepage ? ":seller-homepage-v1" : ""}`,
+      `crawl4ai.fetch:${hash(i.url)}:${Math.min(i.maxChars ?? 40_000, 100_000)}${i.exactHtml === true ? ":exact-html" : ""}${manufacturerProfileCaptureKey(i)}${i.sellerHomepage ? ":seller-homepage-v1" : ""}${i.contactCacheOnly ? ":contact-cache-only" : ""}`,
     durableResultStrategy: {
       kind: "artifact_reference",
       schema: "crawl4ai-fetch/v1",
@@ -627,6 +632,15 @@ export function createCrawl4aiFetchTool(
       ) {
         // robots 禁抓 → 合规放弃（不换 UA）。返回空文本，不计失败。
         return emptyCrawl4aiFetchResult(input.url);
+      }
+      if (input.contactCacheOnly) {
+        if (ctx.taskContractId !== 'contact.find_decision_makers' || !dependencies.urlContentCache || !urlContentCacheEnabled()) {
+          return emptyCrawl4aiFetchResult(input.url);
+        }
+        const cached = await dependencies.urlContentCache.get(ctx.workspaceId, input.url, COMPANY_NAVIGATION_RECIPE);
+        if (!cached) return emptyCrawl4aiFetchResult(input.url);
+        const text = cached.markdown.slice(0, boundedCrawl4aiFetchChars(input.maxChars));
+        return { data: { url: input.url, text, contentHash: hash(text) }, costCents: 0 };
       }
       if (isPdfDocumentUrl(input.url)) {
         return executePdfDocumentFetch(input, ctx, dependencies);

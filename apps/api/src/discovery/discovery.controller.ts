@@ -474,6 +474,19 @@ export class DiscoveryController {
       status: { type: 'string' },
       stats: {
         type: 'object', additionalProperties: true, properties: {
+          finderAvailability: {
+            type: 'object',
+            properties: {
+              observedAt: { type: 'string', format: 'date-time' },
+              enabledFinders: { type: 'array', items: { type: 'string' }, nullable: true },
+              skippedFinderContacts: { type: 'integer', nullable: true },
+              stops: { type: 'array', items: { type: 'object', properties: {
+                provider: { type: 'string' },
+                reason: { type: 'string', enum: ['insufficient_credits', 'temporarily_unavailable', 'plan_restricted', 'unknown'] },
+                until: { type: 'string', format: 'date-time', nullable: true },
+              } } },
+            },
+          },
           queryLoss: {
             type: 'object', description: 'L0 已写入的损失计数；历史运行可缺省。',
             required: ['abandonedQueries', 'bySource'], properties: {
@@ -508,7 +521,7 @@ export class DiscoveryController {
     },
   })
   async getRun(@Ctx() ctx: RequestContext, @Param('runId', ParseUUIDPipe) runId: string) {
-    const run = await this.discovery.getRun(ctx, runId);
+    const run = await this.discovery.getRun(ctx, runId, true);
     return envelope({
       id: run.id,
       planId: run.planId,

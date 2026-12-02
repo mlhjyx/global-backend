@@ -53,6 +53,7 @@ export interface GooglePlaceHit {
   name?: string;
   websiteUri?: string;
   countryCode?: string;
+  types?: string[];
 }
 
 export interface GooglePlacesResponse {
@@ -573,6 +574,7 @@ export async function exaFindSimilar(
 }
 
 export interface GooglePlacesSearchInput {
+  includeTypes?: boolean;
   textQuery: string;
   maxResultCount?: number;
   regionCode?: string;
@@ -625,7 +627,7 @@ export async function googlePlacesSearchText(
     url: `${base}/v1/places:searchText`,
     headers: {
       'X-Goog-Api-Key': apiKey,
-      'X-Goog-FieldMask': GOOGLE_PLACES_FIELD_MASK,
+      'X-Goog-FieldMask': input.includeTypes ? GOOGLE_PLACES_FIELD_MASK + ',places.types' : GOOGLE_PLACES_FIELD_MASK,
     },
     body,
     prefix: 'GOOGLE_PLACES',
@@ -644,6 +646,7 @@ export async function googlePlacesSearchText(
       displayName?: { text?: unknown };
       websiteUri?: unknown;
       addressComponents?: unknown;
+      types?: unknown;
     };
     const placeId = typeof record.id === 'string' ? record.id.trim() : '';
     if (!placeId || placeId.length > 256) continue;
@@ -655,6 +658,8 @@ export async function googlePlacesSearchText(
       ...(rawName ? { name: rawName.slice(0, 500) } : {}),
       ...(websiteUri ? { websiteUri } : {}),
       ...(countryCode ? { countryCode } : {}),
+      ...(Array.isArray(record.types) ? { types: record.types.filter((v): v is string =>
+        typeof v === 'string' && /^[a-z_]{1,64}$/u.test(v)).slice(0, 32) } : {}),
     });
   }
   return { places, billed: true };

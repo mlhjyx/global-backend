@@ -1,3 +1,4 @@
+import type { EvidenceLimit } from './domain-resolver';
 import { scrubModelInputText } from './objective-company-extractor';
 import { createHash } from 'node:crypto';
 import { TenantConcurrencySemaphore } from '../../runtime/tenant-concurrency-semaphore';
@@ -57,6 +58,7 @@ export interface MicroBatchFitCandidate {
   readonly profile: ObjectiveCompanyProfile;
   readonly rawEvidence?: FitV3CompanyEvidence;
   readonly identityConflict?: boolean;
+  readonly evidenceLimit?: EvidenceLimit;
   readonly authorizeExternalAction?: () => Promise<boolean>;
 }
 
@@ -163,7 +165,8 @@ function resaleEvidence(candidate: MicroBatchFitCandidate): string[] {
 
 function fitCacheFactHash(candidate: MicroBatchFitCandidate): string {
   return createHash('sha256').update(candidate.profile.factVersionHash)
-    .update(JSON.stringify(resaleEvidence(candidate))).digest('hex');
+    .update(JSON.stringify(resaleEvidence(candidate)))
+    .update(candidate.evidenceLimit ? candidate.evidenceLimit + (candidate.rawEvidence?.visibleText ?? '') : '').digest('hex');
 }
 
 /** Per-batch untrusted user payload containing compact objective company profiles only. */
@@ -179,7 +182,9 @@ export function buildMicroBatchFitUserPrompt(
       country: p.country,
       industry: p.industry ?? null,
       extracted_trade_role: p.tradeRole,
-      website_sales_excerpts: resaleEvidence(candidate),
+      website_sales_excerpts: candidate.evidenceLimit ? [] : resaleEvidence(candidate),
+      ...(candidate.evidenceLimit ? { evidence_source: candidate.evidenceLimit,
+        fallback_evidence: scrubModelInputText(candidate.rawEvidence?.visibleText ?? '').slice(0, 1000) } : {}),
       own_manufacturing: p.ownManufacturing ?? null,
       summary: p.summary,
       product_tags: p.productTags.slice(0, 14),
@@ -306,7 +311,20 @@ function synthesizeEvidenceForEscalation(candidate: MicroBatchFitCandidate): Fit
   };
 }
 
+export function limitWebsiteFit(result: FitV3Result, basis: EvidenceLimit): FitV3Result {
+  const reasons: Record<EvidenceLimit, string> = {
+    DOMAIN_UNRESOLVED: '未解析到独立公司官网', SHARED_FACTS_FALLBACK: '官网抓取失败，仅参考共享池公司事实',
+    SEARCH_SUMMARY: '官网抓取失败，仅参考同域搜索结果摘要', WEBSITE_UNAVAILABLE: '未取得可判定的官网或替代证据',
+    REGISTRY_UNVERIFIED: '未能按官网或已有注册号核实经营主体', IDENTITY_CONFLICT: '官网与登记主体冲突或主体未经营',
+  };
+  const conflict = basis === 'IDENTITY_CONFLICT';
+  return { ...result, verdict: conflict ? 'mismatch' : result.verdict === 'match' ? 'weak' : result.verdict,
+    score: Math.min(conflict ? 0 : 74, result.score),
+    fitReasons: { ...result.fitReasons, reasons: [reasons[basis], ...result.fitReasons.reasons].slice(0, 6) } };
+}
+
 export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, candidate: MicroBatchFitCandidate): FitV3Result {
+  if (candidate.evidenceLimit) return limitWebsiteFit(result, candidate.evidenceLimit);
   if (result.verdict !== 'match') return result;
   if (candidate.identityConflict) return { ...result, verdict: 'weak', score: Math.min(74, result.score),
     fitReasons: { ...result.fitReasons, reasons: ['官网与注册主体冲突，须核实身份', ...result.fitReasons.reasons] } };
@@ -477,7 +495,7 @@ export async function runMicroBatchStreamingFit(
         const mixedSales = fastItem?.industry_track_pass && (!fastItem.buyer_role_pass || fastItem.peer_exclusion_hit) &&
           !p.ownManufacturing && p.productTags.length > 0 &&
           /\b(?:supply|supplies|supplying|stockist|distributor|for sale|sales)\b|整机销售|经销/iu.test(p.summary ?? '');
-        const needsEscalation = escalateBorderline && (mixedSales || isBorderlineFastJudgment(fastItem, bounds));
+        const needsEscalation = !entry.candidate.evidenceLimit && escalateBorderline && (mixedSales || isBorderlineFastJudgment(fastItem, bounds));
         let finalResult: FitV3Result;
         let source: MicroBatchFitResolutionSource;
         let escalated = false;

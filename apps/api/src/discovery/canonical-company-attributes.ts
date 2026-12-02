@@ -504,6 +504,23 @@ function sanitizeSpecialPath(
   return null;
 }
 
+/** Only public registry facts and the provider attribution may survive cleanup. */
+function sanitizeChRegistry(value: unknown): Record<string, unknown> | undefined {
+  const raw = record(value);
+  if (!raw || typeof raw.company_number !== 'string' || !/^[A-Z0-9]{1,12}$/u.test(raw.company_number)) return undefined;
+  const result: Record<string, unknown> = { company_number: raw.company_number };
+  for (const key of ['company_status', 'last_accounts_type']) {
+    if (typeof raw[key] === 'string' && /^[a-z][a-z-]{0,48}$/u.test(raw[key])) result[key] = raw[key];
+  }
+  if (typeof raw.attribution === 'string' && isContactFreeText(raw.attribution) && raw.attribution.length <= 200) result.attribution = raw.attribution;
+  if (Array.isArray(raw.sic_codes)) result.sic_codes = raw.sic_codes.slice(0, 5).filter(v => typeof v === 'string' && /^\d{5}$/u.test(v));
+  for (const key of ['incorporation_date', 'accounts_next_due']) {
+    if (typeof raw[key] === 'string' && ISO_DATE_VALUE.test(raw[key])) result[key] = raw[key];
+  }
+  if (typeof raw.long_overdue_accounts === 'boolean') result.long_overdue_accounts = raw.long_overdue_accounts;
+  return result;
+}
+
 function sanitizeValue(
   key: string,
   value: unknown,
@@ -592,7 +609,7 @@ export function sanitizeCanonicalCompanyAttributes(
   return Object.fromEntries(
     Object.entries(value as Record<string, unknown>).flatMap(([key, item]) => {
       if (!RETAINED_TOP_LEVEL_KEYS.has(key)) return [];
-      const sanitized = key === 'streaming_extraction' ? sanitizeStreamingExtractionNamespace(item) : key === 'manufacturer_network'
+      const sanitized = key === 'ch_registry' ? sanitizeChRegistry(item) : key === 'streaming_extraction' ? sanitizeStreamingExtractionNamespace(item) : key === 'manufacturer_network'
         ? sanitizeManufacturerNamespace(item)
         : key === 'company_website_overview'
           ? readCompanyWebsiteOverview(item)

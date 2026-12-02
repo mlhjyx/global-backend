@@ -141,6 +141,8 @@ export interface ProviderContactRecord {
   emailSourcePage?: string;
   /** Website-derived candidate. Never enters identity resolution or counts as verified. */
   inferredEmail?: string;
+  /** A directory observation can only attach to this existing roster member. */
+  expectedContactId?: string;
   phone?: string;
   linkedin?: string;
   /** 买家委员会角色分类（decision_maker/economic_buyer/technical_buyer/influencer/…），仅决策人源提供。 */
@@ -196,6 +198,7 @@ export interface DiscoveryResult {
   modelExtractions?: DiscoveryModelExtractions;
   /** Directory candidates sent for L1 verification with incomplete listing evidence. */
   directoryPilotCount?: number;
+  retailFiltered?: number;
   /** Optional structured outcome (additive; ignored by callers that don't read it). */
   outcome?: DiscoveryOutcome;
   /** Rate-limit deferral accounting (additive; omitted when nothing was deferred). */
@@ -207,6 +210,7 @@ export interface ContactDiscoveryResult {
   costCents: number;
   /** Adapter-internal diagnostics (e.g. social fetch/blocked counters) — summed into run stats. */
   diagnostics?: Record<string, number>;
+  directoryEvidence?: Array<{ url: string; text: string }>;
   /**
    * A1（2026-11-08）：公司级联系方式（Impressum 法定公开的 role 邮箱/总机/联系表单）。
    * 由 contact-discovery-core 在同一事务内经 suppression 过滤后写入 company_contact_channel
@@ -217,6 +221,7 @@ export interface ContactDiscoveryResult {
 
 /** 联系人发现的卖方上下文（用于买家角色分类；可选，缺省则通用分类）。 */
 export interface ContactDiscoveryContext {
+  cachedPages?: { companyPages: string[]; directoryPages: string[] };
   seller?: string;
   targetRoles?: string[];
   offering?: string;
@@ -269,6 +274,7 @@ export interface ContactDiscoveryAdapter {
   key: string;
   discoverContacts(
     company: {
+      verifiedUkNumber?: string;
       name: string;
       domain?: string;
       country?: string;
