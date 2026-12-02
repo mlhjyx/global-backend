@@ -45,7 +45,6 @@ import { RuntimeWorkAdmissionGuard } from './runtime/runtime-work-admission.guar
 import { ExecutionBudgetModule } from './execution-budget/execution-budget.module';
 import { CampaignPlanModule } from './campaign-plan/campaign-plan.module';
 import { WorkspaceModule } from './workspace/workspace.module';
-import { DataExportsModule } from './data-exports/data-exports.module';
 import { OpsModule } from './ops/ops.module';
 
 /**
@@ -89,7 +88,6 @@ import { OpsModule } from './ops/ops.module';
     MarketCandidateGenerationModule,
     AgentsModule,
     WorkspaceModule,
-    DataExportsModule,
     OpsModule,
   ],
   controllers: [HealthController, WhoamiController],

@@ -175,11 +175,6 @@
       "INSERT",
       "SELECT"
     ],
-    "data_export_job": [
-      "INSERT",
-      "SELECT",
-      "UPDATE"
-    ],
     "data_provider": [
       "SELECT"
     ],
@@ -264,10 +259,6 @@
       "INSERT",
       "SELECT",
       "UPDATE"
-    ],
-    "eval_receipt": [
-      "INSERT",
-      "SELECT"
     ],
     "evaluation_label": [
       "INSERT",
@@ -516,18 +507,6 @@
       "INSERT",
       "SELECT"
     ],
-    "pack_draft": [
-      "DELETE",
-      "INSERT",
-      "SELECT",
-      "UPDATE"
-    ],
-    "pack_enablement": [
-      "DELETE",
-      "INSERT",
-      "SELECT",
-      "UPDATE"
-    ],
     "pack_package": [
       "SELECT"
     ],
@@ -646,39 +625,7 @@
       "SELECT",
       "UPDATE"
     ],
-    "site_build_budget": [
-      "SELECT"
-    ],
-    "site_build_budget_grant": [
-      "INSERT",
-      "SELECT"
-    ],
-    "site_build_provider_readback_probe": [
-      "SELECT"
-    ],
-    "site_build_provider_readback_probe_observation": [
-      "SELECT"
-    ],
-    "site_build_provider_wire_attempt": [
-      "SELECT"
-    ],
-    "site_build_provider_wire_receipt": [
-      "SELECT"
-    ],
     "site_build_run": [
-      "DELETE",
-      "INSERT",
-      "SELECT",
-      "UPDATE"
-    ],
-    "site_build_spend": [
-      "SELECT"
-    ],
-    "site_build_spend_reconciliation": [
-      "INSERT",
-      "SELECT"
-    ],
-    "site_build_step": [
       "DELETE",
       "INSERT",
       "SELECT",
@@ -689,19 +636,7 @@
       "SELECT",
       "UPDATE"
     ],
-    "site_copy_bundle": [
-      "INSERT",
-      "SELECT"
-    ],
     "site_evidence_source_snapshot": [
-      "INSERT",
-      "SELECT"
-    ],
-    "site_publishable_claim_snapshot": [
-      "INSERT",
-      "SELECT"
-    ],
-    "site_publishable_claim_snapshot_item": [
       "INSERT",
       "SELECT"
     ],
@@ -733,11 +668,6 @@
       "SELECT"
     ],
     "source_channel": [
-      "SELECT"
-    ],
-    "source_channel_enablement": [
-      "DELETE",
-      "INSERT",
       "SELECT"
     ],
     "source_channel_health_event": [

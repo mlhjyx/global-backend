@@ -188,11 +188,7 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   'GET /api/v1/discovery-runs/{runId}/jobs':
     'run 的公司级队列（快扫名单 + 深挖逐家状态：stage/粗判/精判/失败码/耗时），游标分页。',
   'GET /api/v1/source-channels':
-    '渠道列表（状态/模式/类别/最近运行与失败率）。平台级渠道注册表，运营台读取（ops:read）；租户侧只看 /available。',
-  'GET /api/v1/source-channels/available':
-    '租户可用的已批准渠道（status=ENABLED），并标注本工作空间是否已启用。',
-  'GET /api/v1/source-channels/import-template':
-    '导入通道的示例 CSV（10 行，列：company/website/country/industry），附 columns 与建议 mapping；预览/提交缺少或错配 mapping 时，错误信息会列出可用列并给出示例。',
+    '渠道列表（状态/模式/类别/最近运行与失败率）。平台级渠道注册表，运营台读取（ops:read）。',
   'POST /api/v1/source-channels':
     '新建平台渠道（默认停用 DISABLED）。仅运营身份（ops:write）；配置按形态校验：crawl 需 https 列表页与选择器；api 需适配器名；import 直接可用。启用前必须登记许可、条款与 robots 结论。',
   'PATCH /api/v1/source-channels/{channelId}':
@@ -201,10 +197,6 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
     '渠道详情：manifest 全量、健康摘要（熔断/连续失败/最近成功/停用原因）与认证密钥「已配置/未配置」状态——密钥值永不返回。仅运营身份（ops:read）。',
   'POST /api/v1/source-channels/{channelId}/test':
     '保存即测试（probe）：按已保存 manifest 试跑 1 页，落 source_channel_probe 与健康事件；产出 >0 且无错误才解除 probe_required。仅运营身份（ops:write）。平台出网围栏绑定未接入本进程时 fail-closed 503 CHANNEL_TEST_EGRESS_UNAVAILABLE。',
-  'POST /api/v1/source-channels/{channelId}/enable':
-    '租户启用一个已批准（ENABLED）渠道；只能启用，不能新建平台渠道。',
-  'DELETE /api/v1/source-channels/{channelId}/enable':
-    '租户停用渠道（平台渠道本身不受影响）。',
   'POST /api/v1/source-channels/{channelId}/preview':
     '试跑抓取通道（抓 1 页/前 20 条）。仅运营身份（ops:write）。抓取出网需要平台级抓取预算权威（platform.channel_crawl purpose），授权链落地前该端点 fail-closed 返回 409 CHANNEL_CRAWL_REQUIRES_PLATFORM_AUTHORITY。',
   'POST /api/v1/source-channels/{channelId}/run':
@@ -213,12 +205,6 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
     '渠道最近物化的抓取记录（默认最近 50 条，limit 1–100，可按 reviewStatus=PENDING/APPROVED/REJECTED 过滤），包含公司、联系人、观察名单状态、计数和用于版本审核的 contentHash。仅运营身份（ops:read）。同一公司按渠道和去重键合并，相同内容重跑保留审核，已批准记录换版需重审。',
   'POST /api/v1/source-channels/{channelId}/records/review':
     '观察名单抽检（CH-7）：提交 recordIds 和 verdict 批量审查本渠道的 1–200 条记录并记录审核人和时间。可选 expectedContentHashes 是按记录 ID 对应 GET 返回的 contentHash 的对象，提交时须覆盖整批。任一版本不匹配返回 409 CHANNEL_RECORD_VERSION_CONFLICT，整批不变。仅有版本证明的 APPROVED 才可投影共享事实。仅提交 recordIds 和 verdict 仍会登记审核。已抽检 ≥20 条且 REJECTED 率 >20% 时渠道自动回 DISABLED（原因 RECORD_REJECTION_RATE，写健康事件）。仅运营身份（ops:write）。',
-  'POST /api/v1/imported-buyers/preview':
-    '导入预览：解析 CSV、校验列映射（至少公司名列）、给出前 10 行样例与去重/抑制命中计数，不写库。',
-  'POST /api/v1/imported-buyers':
-    '导入提交：原始行落 imported_buyer，按域名/名称+国家去重并过抑制门后物化进本租户的公司池（私有），并写渠道 sighting。',
-  'GET /api/v1/imported-buyers/{batchId}':
-    '导入批次明细（每行状态 MATERIALIZED/DUPLICATE/SUPPRESSED 与去重键）。',
   'GET /api/v1/discovery-runs/{runId}':
     '发现运行的状态与统计（每源计数、归一、suppression）。completedAt 为空表示仍在跑。',
   'GET /api/v1/canonical-companies':
@@ -227,14 +213,6 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
     '公司详情：canonical 视图 + 联系人 + 字段级 Evidence（每个字段值来自哪一页、哪段原文）。需要 contact-discovery:read（只覆盖联系人数据面，不等于 personal-data:read）。',
   'POST /api/v1/canonical-companies/{id}/discover-contacts':
     '按需发现联系人（Waterfall 第 5 步，只对高价值企业调用）：先过 suppression，再抽取联系人。必须带 lawfulBasis；缺 body 会在消耗预算前以 CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED 拒绝。需要 contact-discovery:read 与 compliance:manage。',
-  'POST /api/v1/suppressions':
-    '加入禁联名单（email / domain / company_name）；命中的公司立即转 SUPPRESSED。需要 compliance:manage。',
-  'GET /api/v1/suppressions':
-    '本 workspace 的禁联名单，游标分页。需要 compliance:manage（workspace 隔离，租户 admin 可管理自己的禁联记录）。',
-  'GET /api/v1/suppressions/{id}/decisions':
-    '列出该条禁联的 append-only 解除/更正决策记录（请求本身不解除禁联）。',
-  'DELETE /api/v1/suppressions/{id}':
-    '已弃用：不会物理删除，而是提交一条解除请求（append-only 决策）。法定禁联不可解除，返回 409。',
   'GET /api/v1/data-providers':
     '平台级数据源注册表（状态与成本）。DISABLED 相当于该数据源的 Kill Switch。需要 ops:read。',
 
@@ -278,14 +256,6 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
   'POST /api/v1/events/ack':
     'ACK 已消费的事件（pull sink 的消费真值）。幂等：重复 ACK 计 0。',
 
-  // ── Compliance ────────────────────────────────────────────────────────────
-  'GET /api/v1/deletion-requests':
-    '游标分页列出本 workspace 的数据主体删除请求（仅 contact/company，严格排除内部 seller_document 清理单）：支持 ?limit=（默认 20，最大 100）、?cursor=（UUID）与 ?status= 过滤，返回 { data, page: { next_cursor, has_more } }；非法 cursor/status 返回 400 VALIDATION_ERROR。需要 compliance:manage。',
-  'POST /api/v1/deletion-requests':
-    '受理数据主体删除请求（GDPR Art.17），异步编排，返回 202 与请求 id。需要 compliance:manage。',
-  'GET /api/v1/deletion-requests/{id}':
-    '查询删除请求的状态与擦除回执；COMPLETED 后回执才有值，且只给计数、不含 PII。',
-
   // ── JudgmentReview（判定质量 · P3 J17）──────────────────────────────────────
   'GET /api/v1/judgment-reviews':
     '人工复核队列：按优先级（P0 高价值 UNKNOWN 24h / P1 72h / P2 随机抽检 5 工作日 / P3 漂移与申诉 7 天）、到期时间升序返回待办任务，含公司名与当时判定；keyset 游标分页，可用 status/priority/limit 过滤。需要 acquisition:review。',
@@ -306,16 +276,6 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
     '服务身份触发整工作空间物理离网清理（x-service-token 鉴权，无 loopback 限制）：经 begin_workspace_purge_v1 落非 PII 回执并幂等启动 Temporal workspacePurgeWorkflow，依次取消运行中工作流、物理清理 ~145 张租户表及 3 个私有 MinIO 桶与 Redis 限流键。',
   'GET /api/v1/internal/workspaces/{id}/purge':
     '服务身份查询整工作空间物理清理回执状态（x-service-token 鉴权，withWorkspace RLS）：返回 PENDING / RUNNING / COMPLETED / FAILED 非 PII 审计计数与错误码；未触发返回 404。',
-
-  // ── DataExports ───────────────────────────────────────────────────────────
-  'POST /api/v1/data-exports':
-    '提交异步租户数据导出任务（leads / companies / contacts / outreach / full_archive × csv / jsonl）：受每空间最多 2 个活跃任务（409 DATA_EXPORT_IN_PROGRESS）与 24 小时最多 10 次（429 DATA_EXPORT_RATE_LIMITED）限制，返回 202 与任务 ID。需要 acquisition:read 与 acquisition:export。',
-  'GET /api/v1/data-exports':
-    '游标分页列出当前工作空间的异步数据导出任务：支持 ?limit=（1–100，默认 20）、?cursor=（UUID）与 ?status= 过滤，按创建时间倒序返回。需要 acquisition:read 与 acquisition:export。',
-  'GET /api/v1/data-exports/{exportId}':
-    '查询单个异步数据导出任务状态、文件名、字节数、行数与过期时间；跨租户不可见（RLS）。需要 acquisition:read 与 acquisition:export。',
-  'GET /api/v1/data-exports/{exportId}/download':
-    '经服务端鉴权代理流式下载已就绪的数据导出文件（CSV / JSONL / ZIP）：未就绪返回 409 DATA_EXPORT_NOT_READY，已过期返回 410 DATA_EXPORT_EXPIRED，绝不暴露内网对象存储签名 URL。需要 acquisition:read 与 acquisition:export。',
 
   // ── Agents（AI 底座 · M2 步 9b）───────────────────────────────────────────
   'GET /api/v1/ops-agents':

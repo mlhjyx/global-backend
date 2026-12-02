@@ -2,7 +2,6 @@ import { Logger } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import type { S3PersonalArtifactCleanupAdapter } from '../durable-results/artifact/personal-artifact-cleanup.store';
 import type { PrismaService } from '../prisma/prisma.service';
-import { DataExportStorage } from '../data-exports/data-exports.storage';
 import { SellerDocumentsStorage } from '../seller-knowledge/seller-documents.storage';
 import { LegacyWorkspaceObjectStorage } from './workspace-purge-legacy-storage';
 import { purgeWorkspaceRedisKeys } from '../workspace/workspace-purge-redis';
@@ -25,10 +24,6 @@ export interface WorkspacePurgeActivityDeps {
   personalArtifactCleanupPort: Pick<S3PersonalArtifactCleanupAdapter, 'eraseWorkspaceObject'>;
   sellerDocumentsStorage?: Pick<SellerDocumentsStorage, 'deletePrefix'> & {
     readonly bucket?: string;
-  };
-  dataExportStorage?: Pick<DataExportStorage, 'delete'> & {
-    readonly bucket?: string;
-    readonly deletePrefix?: (prefix: string, signal?: AbortSignal) => Promise<number>;
   };
   temporal?: Pick<TemporalClient, 'client' | 'reconnect'>;
   redisPurger?: (workspaceId: string) => Promise<number>;
@@ -150,10 +145,14 @@ function mapReceiptRow(row: CompletePurgeRow): WorkspacePurgeReceiptRecord {
 export function createWorkspacePurgeActivities(deps: WorkspacePurgeActivityDeps) {
   const log = new Logger('WorkspacePurgeActivities');
   const sellerDocuments = deps.sellerDocumentsStorage ?? new SellerDocumentsStorage();
-  const dataExportStorage = deps.dataExportStorage ?? new DataExportStorage();
   const sellerBucket =
     sellerDocuments.bucket ??
     (process.env.SELLER_DOCUMENTS_S3_BUCKET?.trim() || 'global-seller-documents');
+  // Legacy exports use the workspace prefix in either the seller bucket or a separately configured bucket.
+  const exportBucket = process.env.DATA_EXPORT_S3_BUCKET?.trim();
+  const legacyExportStorage = exportBucket && exportBucket !== sellerBucket
+    ? new SellerDocumentsStorage({ ...process.env, SELLER_DOCUMENTS_S3_BUCKET: exportBucket })
+    : undefined;
   const purgeRedis = deps.redisPurger ?? ((workspaceId: string) => purgeWorkspaceRedisKeys(workspaceId));
 
   const legacyStorage = process.env.S3_ACCESS_KEY || process.env.S3_SECRET_KEY
@@ -315,23 +314,8 @@ export function createWorkspacePurgeActivities(deps: WorkspacePurgeActivityDeps)
       const workspacePrefix = `ws/${input.workspaceId}/`;
       let sellerDocumentsDeleted = await sellerDocuments.deletePrefix(workspacePrefix);
 
-      const separateExportBucket = dataExportStorage.bucket !== sellerBucket;
-      if (separateExportBucket && typeof dataExportStorage.deletePrefix === 'function') {
-        sellerDocumentsDeleted += await dataExportStorage.deletePrefix(workspacePrefix);
-      }
-      const seenExportKeys = new Set<string>();
-      for (const rawKey of input.exportObjectKeys ?? []) {
-        const key = rawKey.trim();
-        if (!key || key.includes('..') || seenExportKeys.has(key)) continue;
-        seenExportKeys.add(key);
-        const coveredBySellerPrefix = !separateExportBucket && key.startsWith(workspacePrefix);
-        const coveredByExportPrefix =
-          separateExportBucket &&
-          typeof dataExportStorage.deletePrefix === 'function' &&
-          key.startsWith(workspacePrefix);
-        if (coveredBySellerPrefix || coveredByExportPrefix) continue;
-        await dataExportStorage.delete(key);
-        sellerDocumentsDeleted += 1;
+      if (legacyExportStorage) {
+        sellerDocumentsDeleted += await legacyExportStorage.deletePrefix(workspacePrefix);
       }
 
       const siteBuilderPrefixes = new Set<string>([`ws/${input.workspaceId}/`]);
