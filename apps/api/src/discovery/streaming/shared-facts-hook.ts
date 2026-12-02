@@ -1,3 +1,4 @@
+import type { SalesHomepage } from '../../shared-facts/website-sales-evidence';
 import { PrismaClient } from '@prisma/client';
 import Redis, { type RedisOptions } from 'ioredis';
 import {
@@ -610,6 +611,15 @@ export class SharedFactsStreamingHook implements SharedPoolRecallPort {
       await this.entityGraphRepo.upsertEntityGraphFact(sanitized.fact, { nowMs: now.getTime() }).catch(() => undefined);
     }
     return outcome;
+  }
+
+  async saveHomepageSalesEvidence(rawDomain: string, isImportedBuyer: boolean,
+    page: SalesHomepage): Promise<void> {
+    if (!this.canWrite() || isImportedBuyer) return;
+    const domain = normalizeCompanyDomain(rawDomain);
+    if (domain && !await this.entityGraphRepo.saveHomepageSalesEvidence(domain, page).catch(() => false)) {
+      console.warn('[streaming-l1] homepage evidence write skipped');
+    }
   }
 
   async recordDeadDomainSignal(input: {

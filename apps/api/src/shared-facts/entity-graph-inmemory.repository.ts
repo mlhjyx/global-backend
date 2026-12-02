@@ -1,3 +1,4 @@
+import { salesProvenance, type SalesHomepage } from './website-sales-evidence';
 import {
   assertEntityGraphFactClean,
   classifyFreshnessTier,
@@ -180,6 +181,14 @@ export class InMemoryEntityGraphRepository implements EntityGraphRepository {
       changedFields: ['*'],
       preservedStrongerFields: [],
     };
+  }
+
+  async saveHomepageSalesEvidence(domain: string, page: SalesHomepage): Promise<boolean> {
+    const current = this.entries.get(domain);
+    const entry = salesProvenance(current ?? null, page);
+    if (!entry || !current || (current.fieldProvenance['sales.home']?.observedAt ?? '') > entry.observedAt) return false;
+    this.entries.set(domain, { ...current, fieldProvenance: { ...current.fieldProvenance, 'sales.home': entry } });
+    return true;
   }
 
   async recordHealthSignal(

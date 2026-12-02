@@ -677,6 +677,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     domainResolutionSource: resolved.source,
     extraction,
     boundCompany,
+    entityFact: preFetch.entityFact,
     sharedFactHit: false,
     cooldownFlagged,
     cooldownRetryAfterDays,

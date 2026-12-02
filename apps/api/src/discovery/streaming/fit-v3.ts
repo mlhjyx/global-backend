@@ -54,6 +54,7 @@ export interface FitV3CompanyEvidence {
   readonly metaDescription: string | null;
   readonly visibleText: string;
   readonly channelsSummary: string;
+  readonly salesCitations?: readonly import('./fit-evidence').FitCitation[];
   readonly jsonLdSummary?: string | null;
   readonly manufacturerEvidence?: ManufacturerNetworkEvidence;
   readonly overviewPage?: CompanyOverviewPage;
@@ -80,6 +81,12 @@ interface LegacyQualifyFitOutput {
 
 export interface FitV3Result extends FitJudgment {
   readonly rubricVersion: typeof FIT_V3_RUBRIC_VERSION;
+  readonly evidenceAudit?: {
+    readonly basis: import('./fit-evidence').FitEvidenceSource;
+    readonly page?: Pick<import('../../shared-facts/website-sales-evidence').WebsiteSalesEvidence, 'url' | 'pageHash' | 'observedAt'>;
+    readonly citations: readonly import('./fit-evidence').FitCitation[];
+    readonly search?: Omit<import('./fit-evidence').SalesSearchOutcome, 'evidence'>;
+  };
   readonly score: number;
   readonly companyOverview?: CompanyWebsiteOverview;
 }
@@ -266,6 +273,7 @@ export function buildFitV3UserPrompt(company: FitV3CompanyEvidence): string {
             },
           }
         : {}),
+      sales_citations: company.salesCitations?.map(({ source, url, quote, products }) => ({ source, url, quote, products })),
       website_visible_text: safeBody,
     },
     null,

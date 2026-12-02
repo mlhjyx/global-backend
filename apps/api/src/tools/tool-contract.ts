@@ -76,7 +76,9 @@ export interface ComplianceMeta {
 
 /** 执行上下文——由 Broker 注入，工具只读取，不自造。 */
 export interface ToolContext {
-  /** Broker-owned source-policy and pacing check for an L2 official-page redirect. */
+  /** Optional additional URL restriction for evidence gathered in a workspace. */
+  allowSalesRedirect?: (url: string) => Promise<boolean>;
+  /** Broker-owned source and pacing admission for a same-site redirect. */
   admitContactRedirect?: (url: string) => Promise<void>;
   readonly signal?: AbortSignal;
   workspaceId: string;
