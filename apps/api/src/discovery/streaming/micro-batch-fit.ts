@@ -1,3 +1,4 @@
+import { scrubModelInputText } from './objective-company-extractor';
 import { createHash } from 'node:crypto';
 import { TenantConcurrencySemaphore } from '../../runtime/tenant-concurrency-semaphore';
 import { hasTargetMarketEvidence } from './qualification-evidence';
@@ -91,6 +92,7 @@ export interface RunMicroBatchFitInput {
   readonly runId: string;
   readonly icp: FitV3IcpContext;
   readonly candidates: readonly MicroBatchFitCandidate[];
+  readonly authorizeCompanies?: (ids: readonly string[]) => Promise<boolean>;
   readonly signal?: AbortSignal;
   readonly cache?: FitIcpCache;
   readonly batchSize?: number;
@@ -151,20 +153,17 @@ export function buildMicroBatchFitSystemPrompt(icp: FitV3IcpContext): string {
   return withUntrustedWebContentGuard(`${header}\n\n${buildFitV3RubricBlock(canonicalIcp)}`);
 }
 
-/** Only export the two public commercial claims, never the text or contact information. */
-function resaleSignals(candidate: MicroBatchFitCandidate) {
-  const sentences = (candidate.rawEvidence?.visibleText ?? '').slice(0, 16_000)
-    .split(/[.!?\n]+/u).filter((s) => !/\b(?:not|never|no longer|only service)\b/iu.test(s));
-  return {
-    products_offered_for_sale: sentences.some((s) => /\b(?:equipment|products?|machines?)\s+for sale\b|\bwe (?:sell|stock)\b/iu.test(s)),
-    sources_from_third_party_manufacturers: sentences.some((s) =>
-      /\b(?:sourced?|purchased?|procured?)\s+(?:directly\s+)?from\s+(?:[a-z-]+\s+){0,3}manufacturers?\b/iu.test(s)),
-  };
+/** Supply the short first-party sales statements omitted by a single trade-role label. */
+function resaleEvidence(candidate: MicroBatchFitCandidate): string[] {
+  const text = scrubModelInputText(candidate.rawEvidence?.visibleText ?? '');
+  return text.split(/(?<=[.!?])\s+|\n+/u)
+    .filter((sentence) => /\b(?:distribut(?:or|ion)|dealer|stockist|for sale|equipment supply|suppl(?:y|ies|ying)|sourced from|platinum partner)\b|授权经销|整机销售/iu.test(sentence))
+    .slice(0, 3).map((sentence) => sentence.trim().slice(0, 300));
 }
 
 function fitCacheFactHash(candidate: MicroBatchFitCandidate): string {
   return createHash('sha256').update(candidate.profile.factVersionHash)
-    .update(JSON.stringify(resaleSignals(candidate))).digest('hex');
+    .update(JSON.stringify(resaleEvidence(candidate))).digest('hex');
 }
 
 /** Per-batch untrusted user payload containing compact objective company profiles only. */
@@ -179,8 +178,8 @@ export function buildMicroBatchFitUserPrompt(
       legal_name: p.legalName,
       country: p.country,
       industry: p.industry ?? null,
-      trade_role: p.tradeRole,
-      website_resale_signals: resaleSignals(candidate),
+      extracted_trade_role: p.tradeRole,
+      website_sales_excerpts: resaleEvidence(candidate),
       own_manufacturing: p.ownManufacturing ?? null,
       summary: p.summary,
       product_tags: p.productTags.slice(0, 14),
@@ -283,7 +282,7 @@ function synthesizeEvidenceForEscalation(candidate: MicroBatchFitCandidate): Fit
   const p = candidate.profile;
   const textParts = [
     p.summary ? `Summary: ${p.summary}` : '',
-    p.tradeRole ? `Trade role: ${p.tradeRole}` : '',
+    p.tradeRole ? `Previously extracted role (may be incomplete): ${p.tradeRole}` : '',
     p.productTags.length > 0 ? `Products: ${p.productTags.join(', ')}` : '',
     p.certifications.length > 0 ? `Certifications: ${p.certifications.join(', ')}` : '',
     p.partnerBrands.length > 0 ? `Partner brands: ${p.partnerBrands.join(', ')}` : '',
@@ -449,6 +448,9 @@ export async function runMicroBatchStreamingFit(
             workspaceId: input.workspaceId,
             runId: input.runId,
             correlationId: `${input.runId}:micro-batch-fit:${batchIndex}`,
+            ...(input.authorizeCompanies ? {
+              authorizeExternalAction: () => input.authorizeCompanies!(batchCandidates.map((entry) => entry.companyId)),
+            } : {}),
           },
           {
             contractVersion: 'micro-batch-fit-v1',

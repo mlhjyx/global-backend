@@ -617,7 +617,7 @@ export async function extractCompanyWebsiteStreaming(
     const outcome = await input.singleflight.run(
       input.domain,
       () => extractCompanyWebsiteStreamingDirect(input),
-      { isValidResult: isValidStreamingExtractionResult },
+      { isValidResult: isValidStreamingExtractionResult, workspaceId: input.workspaceId, signal: input.signal },
     );
     return outcome.value;
   }

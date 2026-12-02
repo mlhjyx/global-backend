@@ -6,7 +6,7 @@ import type { ModelGateway } from '../model-gateway/model-gateway';
 import type { RuntimeTelemetry } from '../model-runtime/types';
 import type { ExecutionBroker } from '../tools/tool-contract';
 import type { HttpFirstCachePort } from '../adapters/http-first-fetch';
-import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
+import { companyMayUseExternalProcessing, companyMayUseExternalProcessingMany } from '../discovery/company-suppression-gate';
 import { upsertLeadFit } from '../discovery/fit-judge';
 import { appendRunEvent } from '../discovery/run2/run-events';
 import {
@@ -550,6 +550,8 @@ export async function processStreamingL1MicroBatchHelper(
       companyAttributes: loaded.icp.companyAttributes,
     },
     signal: deps.cancellation,
+    authorizeCompanies: (ids) => deps.prisma.withWorkspace(args.workspaceId, async (tx) =>
+      (await companyMayUseExternalProcessingMany(tx, args.workspaceId, ids)).size === ids.length),
     candidates: prepared.map((p) => p.candidate),
     cache: deps.fitCache,
     batchSize: prepared.length,

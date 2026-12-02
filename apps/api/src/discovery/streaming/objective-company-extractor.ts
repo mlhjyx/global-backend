@@ -305,7 +305,7 @@ function findLinkedinCompanyUrl(socialLinks: readonly string[] | undefined): str
   return null;
 }
 
-function scrubModelInputText(text: string): string {
+export function scrubModelInputText(text: string): string {
   const kept: string[] = [];
   for (const line of text.split('\n')) {
     const trimmed = line.trim();
