@@ -167,7 +167,7 @@ export class ApolloProvider implements EmailEnrichmentAdapter {
       const planBlocked = response.status === 403 && errBody?.error_code === 'API_INACCESSIBLE';
       return {
         status: 'error',
-        errorCode: planBlocked ? 'plan_inaccessible' : 'unauthorized',
+        errorCode: planBlocked ? 'provider_unavailable' : 'unauthorized',
         retryable: false,
         costMicrousd: 0,
         latencyMs,

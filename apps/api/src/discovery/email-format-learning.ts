@@ -73,7 +73,9 @@ function matchingPatterns(fullName: string, localPart: string): string[] {
  * 多样本投票：出现在最多样本里的模式胜出；平票取先验更高者（更普遍的命名法）。
  * @returns null 表示无法确定（无有效样本或全不吻合）。
  */
-export function inferEmailPattern(samples: KnownEmailSample[]): LearnedFormat | null {
+export function inferEmailPattern(
+  samples: KnownEmailSample[], options: { requireUnique?: boolean } = {},
+): LearnedFormat | null {
   const priorOf = new Map(KNOWN_PATTERNS.map((p) => [p.label, p.prior]));
   const votes = new Map<string, number>();
   let valid = 0;
@@ -99,6 +101,8 @@ export function inferEmailPattern(samples: KnownEmailSample[]): LearnedFormat | 
     }
   }
   if (!best) return null;
+  const support = best.count;
+  if (options.requireUnique && [...votes.values()].filter((count) => count === support).length !== 1) return null;
   // 置信度：单一致样本给 0.6 基线，多样本一致线性抬升，封顶 0.95。
   const confidence = Math.min(0.95, 0.6 + (best.count - 1) * 0.15);
   return { pattern: best.label, support: best.count, samples: valid, confidence };

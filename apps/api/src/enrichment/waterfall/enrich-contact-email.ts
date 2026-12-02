@@ -1,3 +1,4 @@
+import type { FinderDispatch, FinderDispatchBlock } from '../finders/finder-dispatch';
 import type { Prisma } from '@prisma/client';
 import { classifyContactEmail, type ContactEmailType } from '../../discovery/contact-classifier';
 import type { KnownEmailSample } from '../../discovery/email-format-learning';
@@ -58,7 +59,7 @@ import {
  *  0) 合规前置（`contactMayUseExternalProcessing`，短事务线性化点）：联系人/公司被抑制 →
  *     不调任何 finder，返回 skipped_compliance。
  *  1) 依序 finder（Hunter → Findymail → Prospeo…）：每家先过 data_provider/source_policy 门
- *     （跳过的记 skipped_compliance 尝试行）与熔断器（OPEN → circuit_open 错误行，不调用）。
+ *     未过门的直接跳过。熔断器 OPEN 时不调用。
  *  2) 本地复用（attempt 账，§2.3.4.5）：同输入版本 90 天 hit / 24h miss-error；同联系人同
  *     provider 90 天 hit——命中即复用，不发请求、不计费。
  *  3) hit → 验证瀑布（双正规则）→ 同事务：upsert 邮箱点（sourceType=provider）+ 每步事件账
@@ -111,6 +112,8 @@ export interface EnrichContactDeps {
   /** 验证瀑布单地址调用上限（计划 ≤6）。 */
   maxVerificationCalls?: number;
   onRateLimited?: () => void;
+  onFinderBlocked?: (provider: EmailEnrichmentAdapter['key'], reason: FinderDispatchBlock) => void;
+  dispatchFinder?: FinderDispatch;
   /** 进程内回调：本联系人拿到 VALID 个人邮箱时通知同公司后续联系人复用格式学习（绝不出进程）。 */
   onValidEmail?: (email: string) => void;
 }
@@ -293,25 +296,8 @@ export async function enrichContactEmail(
     const attemptedAt = now();
     const requestHash = finder.requestHash(findInput);
 
-    // data_provider / source_policy 门（跳过的也记账——审计完整率 100%）。
-    const gate = await deps.gate(finder);
-    if (!gate.ok) {
-      await deps.prisma.withWorkspace(input.workspaceId, (tx) =>
-        recordEnrichmentAttempt(tx, {
-          workspaceId: input.workspaceId,
-          contactId: input.contactId,
-          providerKey: finder.key,
-          requestHash,
-          outcome: 'skipped_compliance',
-          errorCode: 'provider_gate_closed',
-          evidence: { reason: gate.reason ?? null },
-          runId: input.runId ?? null,
-          accountKey: input.accountKey,
-          attemptedAt,
-        }),
-      );
-      continue;
-    }
+    // Recheck the kill switch after preflight without creating a provider attempt.
+    if (!(await deps.gate(finder)).ok) continue;
 
     // 熔断器（OPEN 且未到期 → 不调用；不计入 finder 尝试数）。
     const circuit = deps.circuits ? await deps.circuits.load(finder.key) : emptyCircuitState();
@@ -357,12 +343,21 @@ export async function enrichContactEmail(
       continue;
     }
 
+    const dispatched = deps.dispatchFinder
+      ? await deps.dispatchFinder(finder, findInput)
+      : { outcome: await finder.findEmail(findInput) };
+    if ('blocked' in dispatched) {
+      deps.onFinderBlocked?.(finder.key, dispatched.blocked);
+      continue;
+    }
+    const outcome = dispatched.outcome;
     attempts += 1;
-    const outcome = await finder.findEmail(findInput);
     const errorCode = outcome.status === 'error' ? outcome.errorCode : null;
+    if (errorCode === 'provider_unavailable') deps.onFinderBlocked?.(finder.key, 'provider_unavailable');
     if (errorCode === 'rate_limited') deps.onRateLimited?.();
     costMicrousd += outcome.costMicrousd;
-    if (deps.circuits && (!errorCode || !CIRCUIT_IGNORED_ERROR_CODES.has(errorCode))) {
+    if (deps.circuits && errorCode !== 'provider_unavailable' &&
+        (!errorCode || !CIRCUIT_IGNORED_ERROR_CODES.has(errorCode))) {
       const nextCircuit = applyCircuitOutcome(
         circuit,
         outcome.status === 'error' ? 'failure' : 'success',

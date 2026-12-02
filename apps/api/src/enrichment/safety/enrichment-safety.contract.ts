@@ -68,6 +68,7 @@ export function invalidPlan(): never {
 export function closedSafetyRecord(
   value: unknown,
   keys: readonly string[],
+  optionalKeys: readonly string[] = [],
 ): Record<string, unknown> {
   if (
     !value ||
@@ -81,12 +82,11 @@ export function closedSafetyRecord(
   const ownKeys = Reflect.ownKeys(value);
   const descriptors = Object.getOwnPropertyDescriptors(value);
   if (
-    ownKeys.length !== keys.length ||
-    ownKeys.some((key) => typeof key !== "string" || !keys.includes(key))
+    ownKeys.some((key) => typeof key !== "string" || (!keys.includes(key) && !optionalKeys.includes(key)))
   )
     return invalidPlan();
-  for (const key of keys) {
-    const descriptor = descriptors[key];
+  for (const key of [...keys, ...optionalKeys.filter((key) => ownKeys.includes(key))]) {
+    const descriptor = Object.hasOwn(descriptors, key) ? descriptors[key] : undefined;
     if (!descriptor?.enumerable || !Object.hasOwn(descriptor, "value"))
       return invalidPlan();
   }

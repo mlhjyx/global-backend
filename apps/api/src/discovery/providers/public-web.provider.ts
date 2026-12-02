@@ -1,3 +1,4 @@
+import { collectWebsitePersonalEmails } from './website-mailbox';
 import { normalizeCompanyNameTypography as companyName } from '../company-name-format';
 import { readBuyerProcurementScenario } from '../buyer-procurement-scenarios';
 import { createHash } from 'node:crypto';
@@ -14,7 +15,6 @@ import {
   EmailVerifyContext,
   ExecutionContext,
   externalActionAuthorized,
-  GENERIC_CONTACT_TITLE,
   ProviderCompanyRecord,
   ProviderContactRecord,
   SourceClass,
@@ -46,7 +46,7 @@ import {
 } from '../../adapters/web-crawler';
 import { isPdfDocumentUrl } from '../../adapters/pdf-url-guard';
 import { extractSameSiteLinks } from '../../adapters/site-links';
-import { extractPublicContacts, type PublicContact } from '../../adapters/contact-extractor';
+import type { PublicContact } from '../../adapters/contact-extractor';
 import { legalPageCandidates } from '../impressum/find-legal-pages';
 import { collectCompanyChannels, type ImpressumPage } from '../impressum/collect-company-channels';
 import { stripHtml } from '../impressum/impressum-extract';
@@ -561,7 +561,7 @@ export class PublicWebDiscoveryProvider
           purpose: ['discovery', 'enrichment'],
         },
       );
-    const pages: { url: string; text: string }[] = [];
+    const pages: { url: string; text: string; html?: string }[] = [];
     const channelPages: ImpressumPage[] = [];
     try {
       const home = await crawl(base);
@@ -629,17 +629,22 @@ export class PublicWebDiscoveryProvider
       return { contacts: [], costCents: 0 };
     }
 
-    const found = extractPublicContacts(pages);
-    const emails = found.filter((c) => c.type === 'email');
-    const phones = found.filter((c) => c.type === 'phone');
+    const emails = new Map<string, Pick<PublicContact, 'value' | 'sourceUrl'>>();
+    for (const page of [...channelPages, ...pages]) {
+      for (const value of collectWebsitePersonalEmails(
+        company.domain, page.url, page.text, page.html,
+      )) {
+        if (!emails.has(value)) emails.set(value, { value, sourceUrl: page.url });
+      }
+    }
     // A1：公司级渠道（role 邮箱/总机/表单）——A4 company_contact_channel 的输入；personal 已在装配层剔除。
     const companyChannels = collectCompanyChannels({
       domain: company.domain,
       country: company.country,
-      pages: channelPages,
+      pages: [...channelPages, { ...pages[0]!, kind: 'about' }],
     });
     return {
-      contacts: buildPublicContacts(company.domain, emails, phones[0]?.value),
+      contacts: buildPublicContacts(company.domain, [...emails.values()]),
       costCents: 0,
       ...(companyChannels.length ? { companyChannels } : {}),
     };
@@ -803,57 +808,29 @@ function isStorableSourceUrl(url: string): boolean {
     !/(?:^|[^a-z0-9])sk-[a-z0-9_-]{6,}/iu.test(url) && isContactFreeText(url.replace(/_/gu, ' '));
 }
 
-/**
- * 从公开邮箱构造联系人记录（纯函数，可测）。只有职能邮箱白名单（`cleanEmail`，与采集清洗、合规门同一份）
- * 里的本地部分（info@、vertrieb@、sales2@ …）算公司联系点：非个人数据，不标 personalData，给通用占位
- * title/department。其余一律按**个人数据**处理（GDPR Art.4）：first.last@ 与 max@、mueller@、mm@ 这类
- * 单名或缩写都可能指向具体的人 → `personalData=true` + `sourcePage`（persistDiscoveredContacts 据此写
- * person.profile 侧写证据）。只有 first.last@ 形反推姓名；其余个人邮箱推不出「名 + 姓」，给占位名
- * 「个人邮箱 (max@)」，否则 email-format-learning 会把邮箱自身反推出的单名学成 `first` 命名法。
- *
- * 只留公司域名或其子域上的邮箱：建站公司、外部数据保护官、gmail 等其他域名的地址不属于这家公司，
- * 直接丢弃、不存。`sourcePage` 是该邮箱实际被抓到的页（常是 Impressum，GDPR Art.14 的来源说明），
- * 按公司来源同一规则去掉账号口令、查询串与片段；说不出来源页的个人邮箱不存。
- * 只首个联系点带电话（与原行为一致）。最多 5 个。
- */
+/** 公开个人邮箱保留来源，职能邮箱与总机由公司渠道装配器单独处理。 */
 export function buildPublicContacts(
   domain: string,
   emails: ReadonlyArray<Pick<PublicContact, 'value' | 'sourceUrl'>>,
-  firstPhone: string | undefined,
 ): ProviderContactRecord[] {
   const companyDomain = canonicalizeSuppressionValue('domain', domain);
   if (!companyDomain) return [];
-  // 先筛后取前 5 个：丢弃的地址不占名额，电话给第一个真正留下的联系点。
-  const kept = emails.flatMap((e) => {
-    if (!onCompanyDomain(e.value, companyDomain)) return [];
-    // 白名单外一律个人：未知的本地部分可能就是人名（max@），保守判 personal。
-    const personal = cleanEmail(e.value)?.kind !== 'role';
-    const sourcePage = provenanceUrl(e.sourceUrl) ?? undefined;
-    // 个人数据要说得出来源页（GDPR Art.14），说不出就不存。
-    return personal && !sourcePage ? [] : [{ value: e.value, personal, sourcePage }];
-  });
-  return kept.slice(0, 5).map(({ value, personal, sourcePage }, i) => {
-    const local = value.split('@')[0];
-    const nameShaped = /^[a-z]+[._-][a-z]+$/i.test(local);
-    const fullName = !personal
-      ? `公开联系点 (${local}@)`
-      : nameShaped
-        ? local
-            .split(/[._-]/)
-            .map((w) => w[0].toUpperCase() + w.slice(1))
-            .join(' ')
-        : `个人邮箱 (${local}@)`;
-    return {
-      externalId: `${domain}:${value}`,
+  return emails.flatMap((entry) => {
+    const email = cleanEmail(entry.value);
+    const sourcePage = provenanceUrl(entry.sourceUrl);
+    if (!email || email.kind !== 'personal' || !sourcePage || !onCompanyDomain(email.value, companyDomain)) return [];
+    const local = email.value.split('@')[0]!;
+    const fullName = /^[a-z]+[._-][a-z]+$/iu.test(local)
+      ? local.split(/[._-]/u).map((part) => part[0]!.toUpperCase() + part.slice(1)).join(' ')
+      : `个人邮箱 (${local}@)`;
+    return [{
+      externalId: `${companyDomain}:${email.value}`,
       fullName,
-      title: personal ? undefined : GENERIC_CONTACT_TITLE,
-      department: personal ? undefined : 'general',
-      email: value,
-      phone: i === 0 ? firstPhone : undefined,
-      // 🔴 具名个人邮箱 = 个人数据（GDPR Art.4）：标记 → 持久化写 person.profile 证据（此前漏标，#58 P2）。
-      ...(personal ? { personalData: true, sourcePage } : {}),
-    };
-  });
+      email: email.value,
+      personalData: true,
+      sourcePage,
+    }];
+  }).slice(0, 5);
 }
 
 /**

@@ -13286,6 +13286,59 @@
                                 "skippedByReason"
                               ]
                             }
+                          },
+                          "streamingAttempts": {
+                            "type": "array",
+                            "maxItems": 10,
+                            "description": "流式操作可归因的尝试，未捕获冻结目标或完整质量事实。",
+                            "items": {
+                              "type": "object",
+                              "additionalProperties": false,
+                              "required": [
+                                "contactId",
+                                "reasonCode",
+                                "attemptRefs"
+                              ],
+                              "properties": {
+                                "contactId": {
+                                  "type": "string",
+                                  "format": "uuid",
+                                  "maxLength": 36
+                                },
+                                "reasonCode": {
+                                  "type": "string",
+                                  "enum": [
+                                    "PENDING",
+                                    "GOVERNANCE_PENDING",
+                                    "RESULT_UNKNOWN",
+                                    "INPUT_CONFLICT",
+                                    "SAVE_PENDING",
+                                    "NO_MATCH",
+                                    "STORED",
+                                    "REUSED",
+                                    "REDACTED",
+                                    "NO_DOMAIN",
+                                    "NO_CONTACTS",
+                                    "SUPPRESSED",
+                                    "INVALID_ALL",
+                                    "UNAVAILABLE",
+                                    "DEADLINE",
+                                    "BUDGET_CAP"
+                                  ],
+                                  "maxLength": 32
+                                },
+                                "attemptRefs": {
+                                  "type": "array",
+                                  "maxItems": 3,
+                                  "uniqueItems": true,
+                                  "items": {
+                                    "type": "string",
+                                    "format": "uuid",
+                                    "maxLength": 36
+                                  }
+                                }
+                              }
+                            }
                           }
                         }
                       }
@@ -13803,6 +13856,59 @@
                               "unresolvedUniqueContacts",
                               "skippedByReason"
                             ]
+                          }
+                        },
+                        "streamingAttempts": {
+                          "type": "array",
+                          "maxItems": 10,
+                          "description": "流式操作可归因的尝试，未捕获冻结目标或完整质量事实。",
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "contactId",
+                              "reasonCode",
+                              "attemptRefs"
+                            ],
+                            "properties": {
+                              "contactId": {
+                                "type": "string",
+                                "format": "uuid",
+                                "maxLength": 36
+                              },
+                              "reasonCode": {
+                                "type": "string",
+                                "enum": [
+                                  "PENDING",
+                                  "GOVERNANCE_PENDING",
+                                  "RESULT_UNKNOWN",
+                                  "INPUT_CONFLICT",
+                                  "SAVE_PENDING",
+                                  "NO_MATCH",
+                                  "STORED",
+                                  "REUSED",
+                                  "REDACTED",
+                                  "NO_DOMAIN",
+                                  "NO_CONTACTS",
+                                  "SUPPRESSED",
+                                  "INVALID_ALL",
+                                  "UNAVAILABLE",
+                                  "DEADLINE",
+                                  "BUDGET_CAP"
+                                ],
+                                "maxLength": 32
+                              },
+                              "attemptRefs": {
+                                "type": "array",
+                                "maxItems": 3,
+                                "uniqueItems": true,
+                                "items": {
+                                  "type": "string",
+                                  "format": "uuid",
+                                  "maxLength": 36
+                                }
+                              }
+                            }
                           }
                         }
                       }

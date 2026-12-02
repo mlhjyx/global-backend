@@ -126,8 +126,7 @@ export interface DiscoveryOptions {
 }
 
 /**
- * public_web 兜底生成的**非具名**"公开联系点"（总机 info@/switchboard）的占位 title——用于把它与具名/权威
- * 联系人区分：backlog 联系人**完成条件**只认具名/权威联系人，generic 公开联系点绝不永久挡住后续决策人发现（#58 P2）。
+ * 历史公开总机占位头衔。读回及联系人资格判断仍用它识别已有记录，现行公司渠道有独立的存储。
  */
 export const GENERIC_CONTACT_TITLE = 'switchboard';
 
@@ -138,6 +137,10 @@ export interface ProviderContactRecord {
   seniority?: string;
   department?: string;
   email?: string;
+  /** Actual source of a published email when the contact identity came from another page. */
+  emailSourcePage?: string;
+  /** Website-derived candidate. Never enters identity resolution or counts as verified. */
+  inferredEmail?: string;
   phone?: string;
   linkedin?: string;
   /** 买家委员会角色分类（decision_maker/economic_buyer/technical_buyer/influencer/…），仅决策人源提供。 */

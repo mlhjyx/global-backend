@@ -152,7 +152,7 @@ export async function readStreamingContactEnrichmentResult(
     entrypoint: 'discovery_run',
     businessRunId: head.run_id,
     createdAt: head.started_at.toISOString(),
-    status: head.company_suppressed ? 'REDACTED' : head.result_status === 'COMPLETED' ? 'COMPLETED' : 'APPLY_PENDING',
+    status: head.company_suppressed ? 'REDACTED' : head.result_status === 'RATE_LIMITED' ? 'FAILED' : head.result_status,
     resultRevision: head.result_status === 'APPLY_PENDING' ? 1 : 2,
     qualityCoverage: 'PREREQUISITE_ONLY',
     summary: {
