@@ -40,6 +40,9 @@ export interface QualifyRunInput {
   discoveryRunId?: string;
 }
 
+type CompanyRefreshInput = CustomerCommand & { workspaceId: string; runId: string; icpId: string; companyId: string };
+type CompanyRefreshMarker = 'streamingL2RunId' | 'companyPipelineRunId';
+
 /** 只有本 workspace 可见的 DiscoveryRun 才接受 run 级评分留痕（外键不能拖垮整批评分）。 */
 async function visibleDiscoveryRunId(
   tx: Prisma.TransactionClient,
@@ -114,10 +117,13 @@ async function scoreBatchTransaction<T>(prisma: PrismaService, workspaceId: stri
  */
 export function createQualifyActivities(deps: { prisma: PrismaService; sanctionsScreening?: SanctionsScreeningService; leadService?: LeadService }) {
   const scoring = {
-    async scoreCandidates(args: QualifyRunInput & { batchSize?: number }, companyId?: string): Promise<{
+    async scoreCandidates(args: QualifyRunInput & { batchSize?: number }, target?: {
+      companyId: string; marker: CompanyRefreshMarker;
+    }): Promise<{
       scored: number;
       queues: Record<string, number>;
     }> {
+      const companyId = target?.companyId;
       const batchSize = args.batchSize ?? 100;
       // ICP 载入单独短事务；批循环**每批一个事务**——全量千余家塞单个交互事务会撞
       // Prisma 默认 5s 事务超时（P2028），且长事务持连接。批间用 id>cursor 续扫。
@@ -279,8 +285,8 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
             // Run 2.0 预筛淘汰、快扫/深判 mismatch、L0 门控拦截或 NOT_FIT 判定未建 Lead 的公司，
             // 评分阶段绝不得把它们复活进 needs_review。
             if (existing === null && (companyId || eliminatedCompanyIds.has(c.id))) continue;
-            if (companyId && existing?.scoreDetail && typeof existing.scoreDetail === 'object' &&
-                !Array.isArray(existing.scoreDetail) && existing.scoreDetail.streamingL2RunId === args.discoveryRunId) continue;
+            if (target && existing?.scoreDetail && typeof existing.scoreDetail === 'object' &&
+                !Array.isArray(existing.scoreDetail) && existing.scoreDetail[target.marker] === args.discoveryRunId) continue;
             const authoritativeFit = (existing?.fitVerdict ?? null) as 'match' | 'weak' | 'mismatch' | null;
 
             // 第五门：这次命中且未被人工清 → sanctionsHold（queue 强制 sanctions_hold）。这次没有命中时，
@@ -338,7 +344,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
               ...result.detail,
               fitVerdict: authoritativeFit,
               ruleVersion: QUALIFICATION_RULE_VERSION,
-              ...(companyId ? { streamingL2RunId: args.discoveryRunId } : {}),
+              ...(target ? { [target.marker]: args.discoveryRunId } : {}),
               candidateBatchRef: companyId ? leadCandidateBatchRef(existing?.scoreDetail) : batchRef,
               // ch08 §3.1.12：名单新鲜度审计痕迹（仅筛查门启用时记录）。
               ...(freshness?.active
@@ -494,26 +500,30 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
       return { scored, queues };
     },
   };
+  async function refreshCompanyLead(args: CompanyRefreshInput, marker: CompanyRefreshMarker) {
+    const streaming = marker === 'streamingL2RunId';
+    await loadDiscoveryOperationContext(deps.prisma, args, { requireSnapshotMatch: !streaming });
+    const lead = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      const job = await tx.discoveryCompanyJob.findFirst({
+        where: {
+          runId: args.runId, canonicalCompanyId: args.companyId,
+          ...(streaming ? { streamingL2ContactsCreated: { not: null } } : { stage: 'contacts' }),
+        },
+        select: { id: true },
+      });
+      return job ? tx.lead.findFirst({
+        where: { icpId: args.icpId, canonicalCompanyId: args.companyId }, select: { id: true },
+      }) : null;
+    });
+    if (!lead) return;
+    await scoring.scoreCandidates({ ...args, discoveryRunId: args.runId }, { companyId: args.companyId, marker });
+    if (!deps.leadService) throw new Error('L2_LEAD_SERVICE_REQUIRED');
+    await deps.leadService.refreshAcceptedContacts(args.workspaceId, lead.id, args.runId);
+  }
   return {
     scoreCandidates: (args: QualifyRunInput & { batchSize?: number }) => scoring.scoreCandidates(args),
-    async refreshStreamingL2Lead(args: CustomerCommand & {
-      workspaceId: string; runId: string; icpId: string; companyId: string;
-    }) {
-      await loadDiscoveryOperationContext(deps.prisma, args);
-      const lead = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-        const job = await tx.discoveryCompanyJob.findFirst({
-          where: { runId: args.runId, canonicalCompanyId: args.companyId, streamingL2ContactsCreated: { not: null } },
-          select: { id: true },
-        });
-        return job ? tx.lead.findFirst({
-          where: { icpId: args.icpId, canonicalCompanyId: args.companyId }, select: { id: true },
-        }) : null;
-      });
-      if (!lead) return;
-      await scoring.scoreCandidates({ ...args, discoveryRunId: args.runId }, args.companyId);
-      if (!deps.leadService) throw new Error('L2_LEAD_SERVICE_REQUIRED');
-      await deps.leadService.refreshAcceptedContacts(args.workspaceId, lead.id, args.runId);
-    },
+    refreshStreamingL2Lead: (args: CompanyRefreshInput) => refreshCompanyLead(args, 'streamingL2RunId'),
+    refreshCompanyPipelineLead: (args: CompanyRefreshInput) => refreshCompanyLead(args, 'companyPipelineRunId'),
   };
 }
 
