@@ -14,7 +14,7 @@ export const captureSellerWebsiteNavigation: CompanyNavigationCapture = (documen
       const target = new URL(node.getAttribute('href') ?? '', new URL(base || responseUrl, responseUrl));
       target.search = '';
       target.hash = '';
-      const label = (node.textContent ?? '').replace(/[\[\]<>]/gu, '').replace(/\s+/gu, ' ').trim().slice(0, 160);
+      const label = (node.textContent ?? '').replace(/[[\]<>]/gu, '').replace(/\s+/gu, ' ').trim().slice(0, 160);
       if (label && !labels.has(target.href)) labels.set(target.href, label);
     } catch {
       // Invalid anchors (or an invalid document base) do not affect page extraction.
