@@ -488,6 +488,7 @@ export function createStreamingDiscoveryActivities(deps: {
           });
           return {
             timedOut: false as const,
+            sharedWebsiteFact: resolvedExtraction.sharedWebsiteFact,
             effectiveDomain,
             extraction,
             sharedFactHit,
@@ -564,7 +565,7 @@ export function createStreamingDiscoveryActivities(deps: {
 
         await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
           if (extraction && extraction.pagesFetched.length > 0) {
-            await persistStreamingExtractionFacts(tx, args.workspaceId, args.companyId, extraction, overview);
+            await persistStreamingExtractionFacts(tx, args.workspaceId, args.companyId, extraction, overview, { shared: raced.sharedWebsiteFact });
           }
           await upsertLeadFit(tx, args.workspaceId, args.icpId, args.companyId, fit);
           await tx.discoveryCompanyJob.updateMany({

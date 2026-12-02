@@ -1,3 +1,4 @@
+import { freshDeliveryProfile, type DeliveryProfile, type SharedWebsiteFact } from './streaming-delivery-facts';
 import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { ModelGateway } from '../model-gateway/model-gateway';
@@ -256,6 +257,7 @@ export interface MicroBatchActivityDeps {
     companyId: string,
     extraction: StreamingCompanyExtraction,
     companyOverview?: CompanyWebsiteOverview,
+    delivery?: { shared?: SharedWebsiteFact; fresh?: DeliveryProfile },
   ) => Promise<void>;
   readonly throwIfCancelled: () => void;
   /** Optional bounded concurrency gate for L1 website HTTP/Crawl4AI fetches (defaults to shared worker gate of 8). */
@@ -282,6 +284,7 @@ interface PreparedCompanyForFit {
   readonly extraction: StreamingCompanyExtraction | null;
   readonly overviewPage?: CompanyOverviewPage;
   readonly sharedFactHit: boolean;
+  readonly sharedWebsiteFact?: SharedWebsiteFact;
   readonly cooldownFlagged: boolean;
   readonly cooldownRetryAfterDays: number | null;
   readonly candidate: MicroBatchFitCandidate;
@@ -404,6 +407,7 @@ async function extractSingleCompanyForMicroBatch(params: {
           extraction,
           overviewPage,
           sharedFactHit: resolved.sharedFactHit,
+          sharedWebsiteFact: resolved.sharedWebsiteFact,
           cooldownFlagged: resolved.cooldownFlagged,
           cooldownRetryAfterDays: resolved.cooldownRetryAfterDays,
           candidate,
@@ -608,7 +612,10 @@ export async function processStreamingL1MicroBatchHelper(
 
     await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
       if (extraction && extraction.pagesFetched.length > 0) {
-        await deps.persistExtractionFacts(tx, args.workspaceId, prep.company.id, extraction, overview);
+        await deps.persistExtractionFacts(tx, args.workspaceId, prep.company.id, extraction, overview, {
+          shared: prep.sharedWebsiteFact,
+          fresh: !prep.sharedFactHit ? freshDeliveryProfile(prep.candidate.profile, extraction.homepageUrl, extraction.overviewPage?.fetchedAt ?? new Date().toISOString()) : undefined,
+        });
       }
       await upsertLeadFit(tx, args.workspaceId, args.icpId, prep.company.id, fit);
       await tx.discoveryCompanyJob.updateMany({

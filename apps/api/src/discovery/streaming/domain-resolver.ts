@@ -13,6 +13,7 @@ import {
   type EntityGraphFact,
   type FreshnessTier,
 } from '../../shared-facts';
+import type { GreenCompanyFact } from '../../shared-facts/green-company-fact';
 import type { CrawlSingleflight } from './crawl-singleflight';
 import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
 import {
@@ -491,6 +492,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   extraction: StreamingCompanyExtraction | null;
   sharedFactHit: boolean;
   sharedObjectiveProfile?: ObjectiveCompanyProfile | null;
+  sharedWebsiteFact?: { green: GreenCompanyFact; entity?: EntityGraphFact | null };
   entityFact?: EntityGraphFact | null;
   freshnessTier?: FreshnessTier | null;
   cooldownFlagged: boolean;
@@ -532,6 +534,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       extraction: preFetch.syntheticExtraction,
       sharedFactHit: true,
       sharedObjectiveProfile,
+      sharedWebsiteFact: preFetch.fact ? { green: preFetch.fact, entity: preFetch.entityFact } : undefined,
       entityFact: preFetch.entityFact ?? null,
       freshnessTier: preFetch.freshnessTier ?? 'hot',
       cooldownFlagged,

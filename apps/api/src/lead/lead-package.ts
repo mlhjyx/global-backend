@@ -11,6 +11,7 @@ import { isStableSafeHttpsUrl } from '../discovery/raw-source-provider-normalize
 import {
   COMPANY_OVERVIEW_EVIDENCE_FIELD, companyWebsiteSource, readCompanyWebsiteOverview,
 } from '../discovery/website-profile/company-overview';
+import { describeCompanyRole, storedCompanyProfile, STREAMING_PROFILE_FIELD } from './company-profile';
 import { clamp01 } from './scoring';
 import { deriveFitReasonCodes } from './reason-codes';
 import { extractIdentifiers, isoOrNull } from './lead-qualified-snapshot';
@@ -214,7 +215,7 @@ function contactKindRank(kind: string): number {
 }
 
 function companyProfile(attributes: Record<string, unknown>) {
-  const profile = record(attributes.website_profile);
+  const profile = storedCompanyProfile(attributes);
   const carried = Array.isArray(profile.carried_brands) ? profile.carried_brands : [];
   const brands = carried
     .map((entry) => record(entry))
@@ -256,10 +257,26 @@ function leadCompanyOverview(
   const legacyProof = legacyUrl && input.allowedCompanyWebsiteUrls?.includes(legacyUrl) ? displayEvidence.find((row) =>
     row.field === 'website_profile.source_url' && row.sourceUrl === legacyUrl,
   ) : undefined;
-  const websiteUrl = overview?.source_url ?? (legacyProof ? legacyUrl : null);
+  const stream = record(attributes.streaming_extraction);
+  const streamUrl = companyWebsiteSource(stream.homepageUrl, domain);
+  const proof = streamUrl ? displayEvidence.find((row) => row.field === STREAMING_PROFILE_FIELD &&
+    row.sourceUrl === streamUrl && isoInstant(row.fetchedAt) === stream.profileObservedAt) : undefined;
+  const generated = proof ? describeCompanyRole(stream.tradeRole) : null;
+  const products = proof && Array.isArray(stream.mainProducts)
+    ? stream.mainProducts.filter((item): item is string => typeof item === 'string').slice(0, 6) : [];
+  const factualDescription = products.length
+    ? [generated, `Products include ${products.slice(0, 2).join(', ')}.`].filter(Boolean).join(' ')
+    : generated;
+  const description = overview?.description ?? factualDescription;
+  const mainBusiness = overview?.main_business.length ? overview.main_business : products;
+  const websiteUrl = overview?.source_url ?? (legacyProof ? legacyUrl : null) ?? (proof ? streamUrl : null);
   const sources: OverviewSource[] = [];
   if (overview?.description) {
     sources.push({ field: 'description', source_url: overview.source_url, fetched_at: overview.fetched_at });
+  }
+  if (proof && streamUrl) {
+    if (!overview?.description && factualDescription) sources.push({ field: 'description', source_url: streamUrl, fetched_at: isoInstant(proof.fetchedAt) });
+    if (!overview?.main_business.length && products.length) sources.push({ field: 'main_business', source_url: streamUrl, fetched_at: isoInstant(proof.fetchedAt) });
   }
   if (overview && overview.main_business.length > 0) {
     sources.push({ field: 'main_business', source_url: overview.source_url, fetched_at: overview.fetched_at });
@@ -268,7 +285,7 @@ function leadCompanyOverview(
     sources.push({
       field: 'website',
       source_url: websiteUrl,
-      fetched_at: overview?.fetched_at ?? isoInstant(legacyProof?.fetchedAt),
+      fetched_at: overview?.fetched_at ?? isoInstant(legacyProof?.fetchedAt ?? proof?.fetchedAt),
     });
   }
   const locationCitations = new Set<string>();
@@ -281,8 +298,8 @@ function leadCompanyOverview(
   }
   if (sources.length === 0) return null;
   return {
-    description: overview?.description ?? null,
-    main_business: overview?.main_business ?? [],
+    description,
+    main_business: mainBusiness,
     official_website: websiteUrl ? new URL('/', websiteUrl).href : null,
     sources,
   };

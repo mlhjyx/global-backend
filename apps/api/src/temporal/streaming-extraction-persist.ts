@@ -1,3 +1,4 @@
+import { projectDeliveryProfile, projectSharedWebsiteFact, type DeliveryProfile, type SharedWebsiteFact } from './streaming-delivery-facts';
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import {
@@ -110,6 +111,7 @@ export async function persistStreamingExtractionFacts(
   companyId: string,
   extraction: StreamingCompanyExtraction,
   companyOverview?: CompanyWebsiteOverview,
+  delivery?: { shared?: SharedWebsiteFact; fresh?: DeliveryProfile },
 ): Promise<void> {
   await lockWorkspaceSuppressionPolicy(tx, workspaceId);
   await tx.$queryRaw`
@@ -119,6 +121,7 @@ export async function persistStreamingExtractionFacts(
   `;
   const company = await loadCompanyForSuppressionSafeWrite(tx, workspaceId, companyId);
   if (!company) return;
+  if (delivery?.shared) return projectSharedWebsiteFact(tx, workspaceId, company, delivery.shared);
   const currentAttrs = isPlainRecord(company.attributes) ? { ...company.attributes } : {};
   const nextAttrs: Record<string, unknown> = {
     ...currentAttrs,
@@ -158,6 +161,7 @@ export async function persistStreamingExtractionFacts(
     data: { attributes: nextAttrs as Prisma.InputJsonValue, version: { increment: 1 } },
   });
   if (updated.count !== 1) return;
+  if (delivery?.fresh) await projectDeliveryProfile(tx, workspaceId, { ...company, attributes: nextAttrs }, delivery.fresh);
   if (nextOverview) {
     await tx.fieldEvidence.create({
       data: {

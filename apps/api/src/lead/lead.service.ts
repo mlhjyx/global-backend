@@ -12,6 +12,7 @@ import { RequestContext } from '../auth/request-context';
 import {
   buildLeadQualifiedSnapshot,
   classifyLeadQualified,
+  qualifiedContactRefs,
   computeValidUntil,
   LEAD_QUALIFIED_SCHEMA_VERSION,
   leadCandidateBatchRef,
@@ -342,7 +343,7 @@ export class LeadService {
         select: { type: true, value: true },
       });
       const facts = await this.loadDeliveryFacts(tx, company, suppressions);
-      const { allowedUrls, proof: overviewProof } = await loadCompanyOverviewPublication(tx, ctx.workspaceId, company);
+      const { allowedUrls, proofs } = await loadCompanyOverviewPublication(tx, ctx.workspaceId, company);
       // L1：有效期按「每个字段取最新、字段之间取最早」——每 (entityId, field, dataClass) 取最新抓取，
       // 字段数有界（一家公司几十个字段），比旧的「每分级一行」略多但仍是小结果集。
       const freshness = await tx.fieldEvidence.groupBy({
@@ -371,7 +372,7 @@ export class LeadService {
         companySignals: facts.companySignals,
         omitSocials: undeliverable,
         allowedCompanyWebsiteUrls: allowedUrls,
-        evidence: overviewProof ? [overviewProof, ...facts.evidence] : facts.evidence,
+        evidence: [...proofs, ...facts.evidence],
         sanctions: {
           status: sanctionsStatus,
           screened_at: screening?.screenedAt.toISOString() ?? null,
@@ -464,6 +465,19 @@ export class LeadService {
     reason?: string,
     reasonCodeInput?: string | null,
   ) {
+    return this.applyDecision(ctx, leadId, action, reason, reasonCodeInput);
+  }
+
+  /** An L2 refresh can only target a previously emitted human acceptance. */
+  async refreshAcceptedContacts(workspaceId: string, leadId: string, runId: string) {
+    await this.applyDecision({ workspaceId, userId: null }, leadId, 'accept', undefined, undefined, runId);
+  }
+
+  private async applyDecision(
+    ctx: { workspaceId: string; userId: string | null },
+    leadId: string, action: 'accept' | 'reject', reason?: string,
+    reasonCodeInput?: string | null, refreshRunId?: string,
+  ) {
     // A JSON null from an unset optional field means "absent", not an invalid value.
     const reasonCode = reasonCodeInput ?? undefined;
     if (action === 'reject') {
@@ -492,11 +506,16 @@ export class LeadService {
       });
     }
     const result = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      if (refreshRunId) {
+        await lockWorkspaceSuppressionPolicy(tx, ctx.workspaceId);
+        await tx.$queryRaw`SELECT id FROM lead WHERE id = ${leadId}::uuid FOR UPDATE`;
+      }
       const lead = await tx.lead.findUnique({ where: { id: leadId } });
       if (!lead)
         throw new NotFoundException({
           error: { code: 'NOT_FOUND', message: 'lead not found' },
         });
+      if (refreshRunId && !['QUALIFIED', 'CONTACTED', 'CONVERTED'].includes(lead.status)) return withQueueBasis(lead, false);
       if (lead.status === 'SUPPRESSED') {
         throw new ConflictException({
           error: {
@@ -505,7 +524,7 @@ export class LeadService {
           },
         });
       }
-      if (['CONTACTED', 'CONVERTED'].includes(lead.status)) {
+      if (!refreshRunId && ['CONTACTED', 'CONVERTED'].includes(lead.status)) {
         throw new ConflictException({
           error: {
             code: 'INVALID_STATE',
@@ -529,6 +548,7 @@ export class LeadService {
         return withQueueBasis(lead, true);
       }
       const persistDecision = async (): Promise<void> => {
+        if (!ctx.userId) throw new Error('HUMAN_DECISION_ACTOR_REQUIRED');
         // CAS 乐观锁（C）：accept 必须先通过 sanctions/DataRights 预检；DENY 不得留下业务状态变化。
         const cas = await tx.lead.updateMany({
           where: { id: leadId, version: lead.version },
@@ -597,7 +617,7 @@ export class LeadService {
             field: true,
             fetchedAt: true,
             rawRecordId: true,
-            sourceUrl: true,
+            sourceUrl: true, allowedActions: true,
           },
         });
         if (evidenceRows.some(isSyntheticDiscoveryProvenance)) {
@@ -774,6 +794,28 @@ export class LeadService {
               ? screen.listVersions
               : ((prior?.listVersions as Record<string, string> | null) ?? {}),
         };
+        if (refreshRunId) {
+          const scope = { workspaceId: ctx.workspaceId, aggregateType: 'Lead', aggregateId: leadId };
+          const accepted = await tx.outboxEvent.findFirst({
+            where: { ...scope, eventType: 'LeadQualified' }, orderBy: { id: 'desc' }, select: { eventId: true },
+          });
+          if (!accepted) return withQueueBasis(lead, false);
+          const refreshScope = { ...scope, eventType: 'LeadQualifiedContactsRefreshed', causationId: accepted.eventId };
+          const priorRefresh = await tx.outboxEvent.findFirst({
+            where: { ...refreshScope, correlationId: refreshRunId }, select: { id: true },
+          });
+          if (!priorRefresh) {
+            await this.dataRights.logDecision(tx, ctx.workspaceId, rightsCtx, rights, {
+              subjectType: 'lead', subjectId: leadId, correlationId: refreshRunId,
+            });
+            await tx.outboxEvent.create({ data: {
+              ...refreshScope, correlationId: refreshRunId, schemaVersion: 1, privacyClassification: 'RESTRICTED',
+              payload: { lead_id: leadId, canonical_company_id: effectiveCompany.id, qualification_event_id: accepted.eventId, revision: lead.version,
+                contact_refs: qualifiedContactRefs(effectiveCompany.contacts) },
+            } });
+          }
+          return withQueueBasis(lead, false);
+        }
         // accept 重试已完成所有当前安全复核；保持原 event/decision 幂等，不产生第二份交棒事实。
         if (alreadyAtTarget) return withQueueBasis(lead, false);
         const icp = await tx.icpDefinition.findUnique({
@@ -825,12 +867,14 @@ export class LeadService {
           suppressionRows,
           evidenceRows,
         );
+        const { allowedUrls, proofs } = await loadCompanyOverviewPublication(tx, ctx.workspaceId, effectiveCompany);
         const delivery = buildLeadPackage({
           lead,
           company: effectiveCompany,
           contactPoints: deliveryContactPoints,
           companySignals: deliverySignals,
-          evidence: deliveryEvidence,
+          allowedCompanyWebsiteUrls: allowedUrls,
+          evidence: [...proofs, ...deliveryEvidence],
           sanctions: {
             status: sanctionsScreening.status,
             screened_at: sanctionsScreening.screenedAt,

@@ -1,3 +1,4 @@
+import { WEBSITE_LIST_FIELDS, websiteItemProofKey } from './entity-graph-types';
 import {
   bucketAndPrioritizeRoleEmails,
   computeFactVersionHash,
@@ -481,6 +482,19 @@ export function mergeEntityGraphFacts(
     embedModel: incoming.embedding ? incoming.embedModel : existing.embedModel,
     embedVersion: incoming.embedding ? incoming.embedVersion : existing.embedVersion,
   };
+
+  for (const key of Object.keys(provenance)) {
+    if (key.startsWith('websiteItem.')) delete provenance[key];
+  }
+  for (const field of WEBSITE_LIST_FIELDS) {
+    for (const value of mergedBase[field]) {
+      const key = websiteItemProofKey(field, value);
+      const a = existing.fieldProvenance[key];
+      const b = incoming.fieldProvenance[key];
+      const entry = a && b ? (isNewerOrEqual(a.observedAt, b.observedAt) ? a : b) : a ?? b;
+      if (entry) provenance[key] = entry;
+    }
+  }
 
   return {
     merged: {

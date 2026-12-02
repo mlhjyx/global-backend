@@ -1,7 +1,11 @@
+import type { CustomerCommand } from './customer-command';
+import { loadDiscoveryOperationContext } from './customer-command.repository';
+import type { LeadService } from '../lead/lead.service';
+import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { scoreLead } from '../lead/scoring';
-import { QUALIFICATION_RULE_VERSION } from '../lead/lead-qualified-snapshot';
+import { leadCandidateBatchRef, QUALIFICATION_RULE_VERSION } from '../lead/lead-qualified-snapshot';
 import { RuleLike } from '../icp/rule-engine';
 import {
   SanctionsScreeningService,
@@ -92,9 +96,9 @@ async function recordScoredBatch(
  * Qualify 处理链（PRD 5.6）：canonical 候选 → 确定性评分 → Lead + 四队列。
  * 幂等：lead 按 (workspace, icp, company) upsert，重跑刷新分数不重复建。
  */
-export function createQualifyActivities(deps: { prisma: PrismaService; sanctionsScreening?: SanctionsScreeningService }) {
-  return {
-    async scoreCandidates(args: QualifyRunInput & { batchSize?: number }): Promise<{
+export function createQualifyActivities(deps: { prisma: PrismaService; sanctionsScreening?: SanctionsScreeningService; leadService?: LeadService }) {
+  const scoring = {
+    async scoreCandidates(args: QualifyRunInput & { batchSize?: number }, companyId?: string): Promise<{
       scored: number;
       queues: Record<string, number>;
     }> {
@@ -133,7 +137,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
 
       // 第五门：每 qualify run 重建一次制裁索引（worker 长驻进程与每日名单刷新间保持新鲜；
       // DISABLED 时空索引→screen 恒 not_screened→no-op，不阻断）。
-      await deps.sanctionsScreening?.rebuildIndex().catch(() => undefined);
+      if (!companyId) await deps.sanctionsScreening?.rebuildIndex().catch(() => undefined);
 
       // ch08 §3.1.12 制裁陈旧门：名单年龄超阈值时不得自动放行。
       //  - stale（>SANCTIONS_LIST_MAX_AGE_DAYS 或任一源 FAILED）：不产 recommended（降 needs_review）；
@@ -150,9 +154,11 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
       const queues: Record<string, number> = { recommended: 0, needs_review: 0, rejected: 0, suppressed: 0, sanctions_hold: 0 };
       for (;;) {
         const done = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+          // Score from one coherent set of contact facts while L2 and human decisions may race.
+          await lockWorkspaceSuppressionPolicy(tx, args.workspaceId);
           const companies = await tx.canonicalCompany.findMany({
             take: batchSize,
-            ...(cursor ? { where: { id: { gt: cursor } } } : {}),
+            ...(companyId ? { where: { id: companyId } } : cursor ? { where: { id: { gt: cursor } } } : {}),
             orderBy: { id: 'asc' },
             include: {
               contacts: { include: { contactPoints: true } },
@@ -251,12 +257,15 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
                 status: true,
                 fitVerdict: true,
                 fitReasons: true,
+                scoreDetail: true,
                 decisions: { where: { action: 'reject' }, select: { id: true }, take: 1 },
               },
             });
             // Run 2.0 预筛淘汰、快扫/深判 mismatch、L0 门控拦截或 NOT_FIT 判定未建 Lead 的公司，
             // 评分阶段绝不得把它们复活进 needs_review。
-            if (existing === null && eliminatedCompanyIds.has(c.id)) continue;
+            if (existing === null && (companyId || eliminatedCompanyIds.has(c.id))) continue;
+            if (companyId && existing?.scoreDetail && typeof existing.scoreDetail === 'object' &&
+                !Array.isArray(existing.scoreDetail) && existing.scoreDetail.streamingL2RunId === args.discoveryRunId) continue;
             const authoritativeFit = (existing?.fitVerdict ?? null) as 'match' | 'weak' | 'mismatch' | null;
 
             // 第五门：这次命中且未被人工清 → sanctionsHold（queue 强制 sanctions_hold）。这次没有命中时，
@@ -314,7 +323,8 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
               ...result.detail,
               fitVerdict: authoritativeFit,
               ruleVersion: QUALIFICATION_RULE_VERSION,
-              candidateBatchRef: batchRef,
+              ...(companyId ? { streamingL2RunId: args.discoveryRunId } : {}),
+              candidateBatchRef: companyId ? leadCandidateBatchRef(existing?.scoreDetail) : batchRef,
               // ch08 §3.1.12：名单新鲜度审计痕迹（仅筛查门启用时记录）。
               ...(freshness?.active
                 ? {
@@ -406,6 +416,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
               scoredAt: scoredAt.toISOString(),
             });
           }
+          if (companyId) return true;
           // 每 run 每批一条（设计 2026-11-08 QGO §4.2）：批次产出与判定分布进 outbox，
           // 与 lead upsert 同事务（at-least-once 由事件幂等消费吸收）。载荷无个人数据。
           await tx.outboxEvent.create({
@@ -440,6 +451,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
         });
         if (done) break;
       }
+      if (companyId) return { scored, queues };
       await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         await tx.outboxEvent.create({
           data: {
@@ -473,6 +485,27 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
         }
       });
       return { scored, queues };
+    },
+  };
+  return {
+    scoreCandidates: (args: QualifyRunInput & { batchSize?: number }) => scoring.scoreCandidates(args),
+    async refreshStreamingL2Lead(args: CustomerCommand & {
+      workspaceId: string; runId: string; icpId: string; companyId: string;
+    }) {
+      await loadDiscoveryOperationContext(deps.prisma, args);
+      const lead = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+        const job = await tx.discoveryCompanyJob.findFirst({
+          where: { runId: args.runId, canonicalCompanyId: args.companyId, streamingL2ContactsCreated: { not: null } },
+          select: { id: true },
+        });
+        return job ? tx.lead.findFirst({
+          where: { icpId: args.icpId, canonicalCompanyId: args.companyId }, select: { id: true },
+        }) : null;
+      });
+      if (!lead) return;
+      await scoring.scoreCandidates({ ...args, discoveryRunId: args.runId }, args.companyId);
+      if (!deps.leadService) throw new Error('L2_LEAD_SERVICE_REQUIRED');
+      await deps.leadService.refreshAcceptedContacts(args.workspaceId, lead.id, args.runId);
     },
   };
 }
