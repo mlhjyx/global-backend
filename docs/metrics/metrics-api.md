@@ -43,3 +43,21 @@ node --import tsx apps/api/scripts/measurement-sync-definitions.mts
 ## 4. OpenAPI
 
 [OpenAPI](../../packages/contracts/openapi/openapi.json) 从代码导出。PR 会检验导出一致性和 SaaS 消费面的兼容性。
+
+## L0 返回诊断与人工采纳
+
+`discovery_provider_result_capture` 记录每条 L0 计划查询的来源覆盖，含零条返回及原始捕获条数。`discovery_provider_result_item` 每个条目一行，记录请求和返回排名、域名或来源站点、能安全识别的公司名和国家、过滤规则码、是否新写入 raw 及关联 ID。站点只留域名和来源 origin。公司名来自结构化公司字段，需要通过联系信息检查及企业名称标记；标题、URL 路径、查询词和响应正文均不入表。raw 关联 ID 记录当时的写入结果，raw 到期后诊断仍可在自身有效期内读取。
+
+运行环境已注入 `app_user` 连接后，可在引擎仓根目录使用内部只读命令。参数是工作空间 UUID、run UUID 和公司域名。
+
+```bash
+pnpm --filter @global/api exec tsx scripts/discovery-provider-results.mts <workspace-uuid> <run-uuid> <company-domain>
+```
+
+输出含冻结计划位置（从 0 开始）、来源捕获阶段、捕获和仍留存条数、以及匹配条目的请求内排名（从 1 开始）。公开网页记录各搜索工具投影以及补充召回合并后的条目，独立 Places 记录各网格请求的工具投影，其他来源记录适配器给 L0 的公司结果。原始搜索页、工具投影前的内容和未发出的请求不在覆盖范围。没有匹配时应先看捕获阶段和条数，再看计划是否发出、来源是否成功返回。单来源单查询超出 2,000 条时保留前 2,000 条，输出仍显示原捕获条数。缺少捕获、条目已过期、投影只有 ID 或条目缺域名时，仍无法判断该主体是否被外部返回。
+
+留存最长 14 天，独立 Places 与可能来自 Places 的网页补充结果最长 1 天。同一域名混入补充结果时，常规搜索引擎的诊断行保留排名，但省略混源推断的公司名。原始来源策略有更短期限时从其期限。Worker 启动时及每小时分批删除过期数据，只读命令在条目到期后立即停止返回它。
+
+`source_yield_ledger` 继续按 run、provider、query 记录返回、成本和新增合格数。两种模式都在 run 终结事务里写账本并发送事件。现行公司物化在同一事务写入 `discovery_source_company_attribution`，按冻结查询序号、适配器记录顺序和 provider 给每公司选择首个来源，并标记公司是否由该 run 创建。非流式新增合格按同 run 的 `judgment_record.FIT`，流式按同 run 已完成的 L1 `match`。无来源血缘的共享池公司不归给 L0 供应商。
+
+`discovery_source_adopted_yield` 在同一账本维度提供 `adopted_count`。人工采纳有持久裁决且线索仍为已合格、已联系或已转化时，按该 ICP 第一次采纳前最早的可归属 run 记到一个来源。视图读取两种公司物化路径的归属。仓内未记录归属的历史 run 延续原账本，视图中的零值无法补齐历史采纳归因。查询视图时使用 `app_user` 及目标工作空间，按 `provider_key` 汇总 `adopted_count` 即可比较来源。

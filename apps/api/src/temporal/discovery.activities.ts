@@ -122,6 +122,9 @@ import {
   recordQuerySegment, recordSkippedQuery, sourceLoss, type ExhaustedQuery,
 } from '../discovery/discovery-query-loss';
 import { mergeDiscoveryQueryDiagnostics } from '../discovery/discovery-query-diagnostics';
+import {
+  persistDiscoveryProviderResults, type RawResultDisposition,
+} from '../discovery/discovery-provider-result-diagnostics';
 import { discoveryV3WatchdogReason, finalizeDiscoveryV3 } from '../discovery/discovery-v3-terminal';
 import {
   finalizeDiscoveryRunStats,
@@ -1138,6 +1141,7 @@ export function createDiscoveryActivities(deps: {
               durableReceipts.push({ producerId, receipt });
             },
           }, {
+            captureProviderResults: true,
             blockedDomains,
             knownExternalIds,
             sourcePolicyCheck: directorySourcePolicyCheck(sourcePolicies),
@@ -1181,7 +1185,8 @@ export function createDiscoveryActivities(deps: {
           item.status === 'fulfilled' ? item.value.r.modelExtractions : undefined,
         ),
       );
-      return deps.prisma.withWorkspace(args.workspaceId, async (transaction) => {
+      const captures: Parameters<typeof persistDiscoveryProviderResults>[2][number][] = [];
+      const executionResultWithReceipt = await deps.prisma.withWorkspace(args.workspaceId, async (transaction) => {
         const lockedRun = await lockDiscoveryRunReceiptState(transaction, {
           runId: args.runId,
           planId: receiptIdentity.planId,
@@ -1208,7 +1213,10 @@ export function createDiscoveryActivities(deps: {
         let rejectedCount = 0;
         const providersObserved: string[] = [];
         const providersHit: string[] = [];
-        const providerYields: Array<{ providerKey: string; recordCount: number; costCents: number }> = [];
+        const providerYields: Array<{
+          providerKey: string; recordCount: number; costCents: number;
+          acceptedRawRecordIds?: Array<string | null>;
+        }> = [];
         for (const [index, item] of settled.entries()) {
           const row = sourceLoss(loss, sourceClass, adapters[index]!.key);
           if (item.status === 'rejected') {
@@ -1244,8 +1252,19 @@ export function createDiscoveryActivities(deps: {
             select: { id: true, externalId: true, ingestKey: true, payloadHash: true, payload: true },
           });
           const reconciled = reconcileRawSourceBatch(prepared.rows, existing);
-          duplicateCount += reconciled.duplicateCount;
-          for (const row of reconciled.rows) {
+          const rawIdsByIngestKey = new Map<string, string>();
+          const dispositions: RawResultDisposition[] = [];
+          const acceptedRawRecordIds: Array<string | null> = [];
+          for (const decision of reconciled.decisions) {
+            if ('duplicate' in decision) {
+              duplicateCount += 1;
+              const prior = decision.duplicate;
+              const id = prior.id === 'pending' ? rawIdsByIngestKey.get(prior.ingestKey ?? '') : prior.id;
+              dispositions.push({ rawRecordId: id ?? null, rawInserted: false, ruleCode: 'RAW_DUPLICATE' });
+              acceptedRawRecordIds.push(null);
+              continue;
+            }
+            const { row } = decision;
             const receipt = await persistPreparedRawSourceRecord(
               transaction,
               {
@@ -1258,6 +1277,14 @@ export function createDiscoveryActivities(deps: {
                 costCents: 0,
               },
             );
+            rawIdsByIngestKey.set(row.ingestKey, receipt.id);
+            dispositions.push({
+              rawRecordId: receipt.id,
+              rawInserted: receipt.inserted,
+              ruleCode: row.dispositionCode ?? (receipt.inserted ? null : 'RAW_DUPLICATE'),
+              expiresAt: row.expiresAt,
+            });
+            acceptedRawRecordIds.push(receipt.inserted && row.ingestStatus === 'ACCEPTED' ? receipt.id : null);
             if (!receipt.inserted) {
               duplicateCount += 1;
               continue;
@@ -1271,7 +1298,8 @@ export function createDiscoveryActivities(deps: {
             }
           }
           totalCost += r.costCents;
-          providerYields.push({ providerKey: key, recordCount: r.records.length, costCents: r.costCents });
+          providerYields.push({ providerKey: key, recordCount: r.records.length, costCents: r.costCents, acceptedRawRecordIds });
+          if (!lostProviders.includes(index)) captures.push({ providerKey: key, result: r, dispositions });
         }
         const receipt = parseDiscoveryQueryReceipt({
           schemaVersion: 'discovery-query-receipt/v1',
@@ -1344,6 +1372,10 @@ export function createDiscoveryActivities(deps: {
         `;
         return { ...executionResult(receipt), ...completion };
       }, DISCOVERY_RAW_INGEST_TX_OPTIONS);
+      await persistDiscoveryProviderResults(deps.prisma, {
+        workspaceId: args.workspaceId, runId: args.runId, queryOrdinal: receiptIdentity.queryOrdinal, sourceClass,
+      }, captures);
+      return executionResultWithReceipt;
     },
 
     /**
@@ -3137,6 +3169,7 @@ export function createDiscoveryActivities(deps: {
         await writeSourceYieldLedger(tx, {
           workspaceId: row.workspaceId,
           runId: row.runId,
+          streaming: isPlainRecord(storedStats.streaming) && storedStats.streaming.pipelineMode === 'streaming',
         });
         await appendRunEvent(tx as never, {
           workspaceId: row.workspaceId,

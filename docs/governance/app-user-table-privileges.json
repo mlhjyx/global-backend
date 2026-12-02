@@ -210,6 +210,14 @@
       "SELECT"
     ],
     "discovery_company_materialization_tx_fence": [],
+    "discovery_provider_result_capture": [
+      "INSERT",
+      "SELECT"
+    ],
+    "discovery_provider_result_item": [
+      "INSERT",
+      "SELECT"
+    ],
     "discovery_query_attempt_item": [
       "SELECT"
     ],
@@ -233,6 +241,13 @@
       "INSERT",
       "SELECT",
       "UPDATE"
+    ],
+    "discovery_source_adopted_yield": [
+      "SELECT"
+    ],
+    "discovery_source_company_attribution": [
+      "INSERT",
+      "SELECT"
     ],
     "discovery_v3_artifact_promotion": [],
     "discovery_v3_cost_revision": [

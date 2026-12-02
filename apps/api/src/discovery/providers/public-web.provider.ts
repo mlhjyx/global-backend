@@ -1,3 +1,4 @@
+import type { DiscoveryProviderResultItem } from '../provider-contract';
 import { keepControlledTerms } from '../source-payload-mapping';
 import { anchorProductSearch, productSearchAnchors, supplementarySearchAnchors } from '../product-intent';
 import { collectWebsitePersonalEmails } from './website-mailbox';
@@ -244,10 +245,18 @@ export class PublicWebDiscoveryProvider
     const language = searchLanguageFor(query);
     const countryIso = resolveTargetCountryIso(query);
     const perQuery: SearxngSearchResult[][] = [];
-    for (const q of searches) perQuery.push(await this.search(q, language, ctx, countryIso));
+    const engineResults: SearchSourceBucket[][] = [];
+    for (const q of searches) {
+      const buckets = await this.search(q, language, ctx, countryIso);
+      engineResults.push(buckets);
+      perQuery.push(fuseSearchEngineHits(buckets));
+    }
     const extraHits = await this.supplementaryDiscoveryHits(query, searches, language, countryIso, ctx);
     if (extraHits.length > 0) perQuery.push(extraHits);
-    const candidates = collectPublicWebCandidateHits(perQuery, query, opts);
+    const observed: DiscoveryProviderResultItem[] | undefined =
+      opts?.captureProviderResults && (engineResults.length > 0 || extraHits.length > 0) ? [] : undefined;
+    const candidates = collectPublicWebCandidateHits(perQuery, query, opts, observed);
+    const domainOutcomes = new Map<string, { recordIndex?: number; ruleCode?: string }>();
     const domains = [...candidates.keys()];
     const dedup = new Map<string, ProviderCompanyRecord>();
     const observations: DiscoveryCompanyReceiptObservation[] = [];
@@ -259,18 +268,27 @@ export class PublicWebDiscoveryProvider
       const settled = await Promise.allSettled(
         batch.map((d) => this.mineDomain(d, candidates.get(d) ?? [], query, ctx)),
       );
-      for (const s of settled) {
+      for (const [index, s] of settled.entries()) {
+        const domain = batch[index]!;
         if (s.status === 'rejected' && isExecutionControlError(s.reason)) throw s.reason;
         if (s.status === 'rejected' && isDiscoveryCompanyReceiptForwardingFailure(s.reason)) throw s.reason;
         if (s.status === 'rejected' && isDiscoveryCompanyLineageInvalid(s.reason)) throw s.reason;
-        if (s.status !== 'fulfilled') continue;
+        if (s.status !== 'fulfilled') {
+          domainOutcomes.set(domain, { ruleCode: 'PUBLIC_WEB_EXTRACTION_FAILED' });
+          continue;
+        }
         const recordIndexes: number[] = [];
         if (s.value.record) {
           const key = s.value.record.domain ?? s.value.record.externalId;
           if (!dedup.has(key)) {
             recordIndexes.push(dedup.size);
+            domainOutcomes.set(domain, { recordIndex: dedup.size });
             dedup.set(key, s.value.record);
+          } else {
+            domainOutcomes.set(domain, { ruleCode: 'PUBLIC_WEB_DUPLICATE_COMPANY' });
           }
+        } else {
+          domainOutcomes.set(domain, { ruleCode: s.value.ruleCode ?? 'PUBLIC_WEB_EXTRACTION_FAILED' });
         }
         if (s.value.collector) {
           observations.push(s.value.collector.finish(recordIndexes));
@@ -291,6 +309,11 @@ export class PublicWebDiscoveryProvider
       costCents: 0,
       ...(lineage ? { lineage } : {}),
       modelExtractions: tallyModelExtractions(extractionCalls),
+      ...(observed ? { resultCapture: {
+        stage: 'PUBLIC_WEB_SEARCH' as const,
+        items: expandPublicWebResultCapture(engineResults, perQuery, observed).map((item) =>
+          item.ruleCode || !item.domain ? item : { ...item, ...domainOutcomes.get(item.domain) }),
+      } } : {}),
     };
   }
 
@@ -300,7 +323,7 @@ export class PublicWebDiscoveryProvider
     language: string,
     ctx: ExecutionContext,
     countryIso?: string,
-  ): Promise<SearxngSearchResult[]> {
+  ): Promise<SearchSourceBucket[]> {
     const toolCtx = this.toolCtx(ctx, 'discovery.extract_company');
     const res = await this.deps.broker!.invoke<{ q: string; language?: string }, SearxngSearchOutput>(
       'searxng.search',
@@ -360,7 +383,7 @@ export class PublicWebDiscoveryProvider
       );
       if (exaHits.length > 0) buckets.push({ source: 'exa', hits: exaHits });
     }
-    return fuseSearchEngineHits(buckets);
+    return buckets;
   }
 
   private async invokeOptionalSearch(
@@ -462,6 +485,7 @@ export class PublicWebDiscoveryProvider
     ctx: ExecutionContext,
   ): Promise<Readonly<{
     record: ProviderCompanyRecord | null;
+    ruleCode?: string;
     /** Present when the model was called for this domain. */
     collector?: DiscoveryCompanyReceiptCollector;
     /** Why the call failed and the domain was skipped. */
@@ -470,7 +494,7 @@ export class PublicWebDiscoveryProvider
     const text = searchEvidenceText(hits);
     if (!text) {
       this.log(`skip ${domain}: no usable search text`);
-      return Object.freeze({ record: null });
+      return Object.freeze({ record: null, ruleCode: 'PUBLIC_WEB_NO_SEARCH_EVIDENCE' });
     }
 
     const collector = createDiscoveryCompanyReceiptCollector({
@@ -517,7 +541,7 @@ export class PublicWebDiscoveryProvider
     const name = out?.name ? companyName(out.name) : '';
     if (!out?.is_company_site || !name) {
       this.log(`skip ${domain}: not a company site (llm)`);
-      return Object.freeze({ record: null, collector });
+      return Object.freeze({ record: null, collector, ruleCode: !out?.is_company_site ? 'PUBLIC_WEB_NOT_COMPANY' : 'PUBLIC_WEB_NO_COMPANY_NAME' });
     }
     this.log(`✓ ${domain}: ${name}`);
 
@@ -898,11 +922,46 @@ function provenanceUrl(raw: string | undefined): string | null {
   return url.toString();
 }
 
+/** Retain each engine's own ranking as seen at the ToolBroker boundary. */
+function expandPublicWebResultCapture(
+  engineResults: readonly (readonly SearchSourceBucket[])[],
+  fused: readonly (readonly SearxngSearchResult[])[],
+  outcomes: readonly DiscoveryProviderResultItem[],
+): DiscoveryProviderResultItem[] {
+  const byRequest = new Map<number, Map<string, DiscoveryProviderResultItem>>();
+  for (const item of outcomes) {
+    const hit = fused[item.requestOrdinal - 1]?.[item.requestRank - 1];
+    if (!hit) continue;
+    const request = byRequest.get(item.requestOrdinal) ?? new Map<string, DiscoveryProviderResultItem>();
+    request.set(hit.url, item);
+    byRequest.set(item.requestOrdinal, request);
+  }
+  const fromEngines = engineResults.flatMap((buckets, index) => buckets.flatMap((bucket) =>
+    bucket.hits.map((hit, rank): DiscoveryProviderResultItem => {
+      const outcome = byRequest.get(index + 1)?.get(hit.url);
+      const source = bucket.source;
+      return {
+        requestOrdinal: index + 1,
+        requestRank: rank + 1,
+        ...(source === 'searxng' || source === 'serper' || source === 'brave' || source === 'exa'
+          ? { requestSource: source } : {}),
+        domain: outcome?.domain ?? normalizeDomain(hit.url),
+        ruleCode: outcome ? outcome.ruleCode : 'PUBLIC_WEB_FUSION_FILTERED',
+      };
+    }),
+  ));
+  // Supplementary discovery blends several requests; retain rank after that blend.
+  const supplemental = outcomes.filter((item) => item.requestOrdinal > engineResults.length)
+    .map((item) => ({ ...item, requestSource: 'supplementary' as const }));
+  return [...fromEngines, ...supplemental];
+}
+
 /** Shared by the provider and frozen search replays; no network or company writes. */
 export function collectPublicWebCandidateHits(
   perQuery: readonly (readonly Pick<SearxngSearchResult, 'url' | 'title'>[])[],
   query: CompanyDiscoveryQuery,
   opts?: DiscoveryOptions,
+  observed?: DiscoveryProviderResultItem[],
 ): Map<string, PublicWebSearchHit[]> {
   const blocked = new Set((opts?.blockedDomains ?? []).map((d) => d.toLowerCase()));
   // Domains this run already accepted: search overlap across a plan's queries is heavy, and
@@ -916,17 +975,24 @@ export function collectPublicWebCandidateHits(
 
   // Round-robin across queries so each role query contributes candidates
   // before the per-query domain cap applies.
-  const interleaved: SearxngSearchResult[] = [];
+  const interleaved: Array<{ hit: Pick<SearxngSearchResult, 'url' | 'title'>; requestOrdinal: number; requestRank: number }> = [];
   for (let i = 0; perQuery.some((results) => i < results.length); i += 1) {
-    for (const results of perQuery) if (results[i]) interleaved.push(results[i]!);
+    perQuery.forEach((results, index) => {
+      if (results[i]) interleaved.push({ hit: results[i]!, requestOrdinal: index + 1, requestRank: i + 1 });
+    });
   }
-  for (const r of interleaved) {
+  const byHit = new Map<PublicWebSearchHit, DiscoveryProviderResultItem>();
+  for (const { hit: r, requestOrdinal, requestRank } of interleaved) {
     const domain = normalizeDomain(r.url);
-    if (!domain) continue;
-    if (NOISE_DOMAINS.some((n) => domain === n || domain.endsWith(`.${n}`))) continue;
-    if (blocked.has(domain)) continue;
-    if (known.has(domain)) continue;
-    if (isForeignCountryDomain(domain, targetTlds)) continue;
+    const item: DiscoveryProviderResultItem = { requestOrdinal, requestRank, domain };
+    observed?.push(item);
+    if (!domain) { item.ruleCode = 'PUBLIC_WEB_INVALID_DOMAIN'; continue; }
+    if (NOISE_DOMAINS.some((n) => domain === n || domain.endsWith(`.${n}`))) {
+      item.ruleCode = 'PUBLIC_WEB_NOISE_DOMAIN'; continue;
+    }
+    if (blocked.has(domain)) { item.ruleCode = 'SOURCE_POLICY_SUSPENDED'; continue; }
+    if (known.has(domain)) { item.ruleCode = 'PUBLIC_WEB_KNOWN_DOMAIN'; continue; }
+    if (isForeignCountryDomain(domain, targetTlds)) { item.ruleCode = 'PUBLIC_WEB_FOREIGN_DOMAIN'; continue; }
     const hits = candidates.get(domain) ?? [];
     // A tender portal can host many unrelated projects. Keep bounded per-file
     // candidates without turning the portal into a company or adding model calls.
@@ -943,7 +1009,13 @@ export function collectPublicWebCandidateHits(
           // Prefer an actual unfiltered result when it was returned. Keep the
           // original URL otherwise; never invent an unsearched evidence page.
           if (!catalog.filtered && engineeringCatalogVariant(prior.url)?.filtered) {
-            hits[priorIndex] = { url, title: r.title ?? '' };
+            const replacement = { url, title: r.title ?? '' };
+            hits[priorIndex] = replacement;
+            const previous = byHit.get(prior);
+            if (previous) previous.ruleCode = 'PUBLIC_WEB_CATALOG_VARIANT';
+            if (observed) byHit.set(replacement, item);
+          } else {
+            item.ruleCode = 'PUBLIC_WEB_CATALOG_VARIANT';
           }
           continue;
         }
@@ -952,12 +1024,20 @@ export function collectPublicWebCandidateHits(
     const bucketSize = hits.filter((hit) => Boolean(hit.document) === Boolean(documentUrl)).length;
     const limit = documentUrl ? MAX_DOCUMENT_HITS_PER_DOMAIN : MAX_HITS_PER_DOMAIN;
     if (bucketSize < limit && !hits.some((h) => h.url === url)) {
-      hits.push({ url, title: r.title ?? '', ...(documentUrl ? { document: true } : {}) });
+      const hit: PublicWebSearchHit = { url, title: r.title ?? '', ...(documentUrl ? { document: true } : {}) };
+      hits.push(hit);
+      if (observed) byHit.set(hit, item);
+    } else {
+      item.ruleCode = bucketSize >= limit ? 'PUBLIC_WEB_HIT_LIMIT' : 'PUBLIC_WEB_DUPLICATE_URL';
     }
     candidates.set(domain, hits);
   }
 
-  return new Map([...candidates.entries()].slice(0, MAX_PUBLIC_WEB_DOMAINS_PER_QUERY));
+  const selected = new Map([...candidates.entries()].slice(0, MAX_PUBLIC_WEB_DOMAINS_PER_QUERY));
+  for (const item of observed ?? []) {
+    if (!item.ruleCode && item.domain && !selected.has(item.domain)) item.ruleCode = 'PUBLIC_WEB_DOMAIN_LIMIT';
+  }
+  return selected;
 }
 
 /**

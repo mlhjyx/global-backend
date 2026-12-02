@@ -107,6 +107,7 @@ import {
   waitForWorkerDependencyAdmission,
 } from "../runtime/worker-dependency-admission";
 import { startWorkerDependencyHeartbeat } from "../runtime/worker-dependency-heartbeat";
+import { startDiscoveryProviderResultRetention } from "../discovery/discovery-provider-result-retention";
 import { startHttpCacheMaintenance } from "../runtime/http-cache-maintenance";
 import {
   configureLlmResultCache,
@@ -632,6 +633,7 @@ async function main(): Promise<void> {
   machine.client.currentToken();
   const runPromise = worker.run();
   workerShutdown.markRunning();
+  const stopProviderResultRetention = startDiscoveryProviderResultRetention(prisma);
   try {
     await runPromise;
   } finally {
@@ -640,6 +642,7 @@ async function main(): Promise<void> {
     // gates instead of leaving a drained container alive (2026-11-05).
     const exitDeadline = armWorkerExitDeadline(undefined, undefined, exitCodeAfterDrain);
     leaseLostExitDeadline?.clear();
+    stopProviderResultRetention();
     await controlledSignals.stop();
     stopCredentialBinding();
     machine.client.close();
