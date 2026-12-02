@@ -1,6 +1,7 @@
 import type { ManufacturerNetworkExecutionSnapshot } from '../discovery/manufacturer-network-execution';
-import { ApplicationFailure, CancellationScope, isCancellation, patched, proxyActivities } from '@temporalio/workflow';
+import { ApplicationFailure, CancellationScope, isCancellation, log, patched, proxyActivities } from '@temporalio/workflow';
 import type { Run2PipelineActivities } from './discovery.run2.pipeline.activities';
+import type { QualifyActivities } from './qualify.activities';
 import { isCustomerCommand, type CustomerCommand } from './customer-command';
 import type { FailureCode, FailureStage } from '../discovery/judgment/failure-codes';
 import { MAX_RUN_ENRICH_COMPANIES } from '../discovery/execution-envelope';
@@ -8,6 +9,7 @@ import { classifyPipelineFailure } from './pipeline-failure-taxonomy';
 
 /** P1-10b：contacts 阶段后的付费富集步骤（版本化闸：旧历史 replay 不新增命令）。 */
 export const COMPANY_CONTACT_ENRICHMENT_PATCH = 'company-contact-enrichment-v1';
+const COMPANY_CONTACT_REFRESH_PATCH = 'nonstream-company-contact-refresh-v1';
 /** Batch 1.6：画像软失败/阻断后提前收工、weak 线索跳过重度联系人抓取（版本化闸保证旧历史回放安全）。 */
 export const COMPANY_PIPELINE_QUALITY_GATE_PATCH = 'company-pipeline-quality-gate-v1';
 /** Phase 1：weak 线索在 signals 之前短路（仅 match 进入 signals + contacts + enrich；新 patch 保护旧历史回放）。 */
@@ -36,7 +38,7 @@ const signalActs = proxyActivities<Run2PipelineActivities>({
   heartbeatTimeout: '5 minutes',
   retry: { maximumAttempts: 2 },
 });
-const bookkeeping = proxyActivities<Run2PipelineActivities>({
+const bookkeeping = proxyActivities<Run2PipelineActivities & Pick<QualifyActivities, 'refreshCompanyPipelineLead'>>({
   startToCloseTimeout: '2 minutes',
   retry: { maximumAttempts: 3 },
 });
@@ -49,15 +51,14 @@ export interface CompanyPipelineWorkflowInput extends CustomerCommand {
   companyId: string;
   /**
    * P1-10b：本公司在 run 深挖批次里的序号（父工作流按 cursor 传入）。
-   * 只有前 MAX_RUN_ENRICH_COMPANIES 家（0..24）触发付费富集；缺省按 0 处理
-   * （新历史总带此字段；旧历史由 patched() 闸挡住）。
+   * 前 MAX_RUN_ENRICH_COMPANIES 家按原规则找邮，之后只对当前 ICP 已人工采纳的公司找邮。
    */
   enrichmentSlot?: number;
 }
 
 export async function companyPipelineWorkflow(
   input: CompanyPipelineWorkflowInput,
-): Promise<{ stage: 'done' | 'failed' | 'stopped' }> {
+): Promise<{ stage: 'done' | 'failed' | 'stopped'; contactRefreshFailed?: true }> {
   if (!isCustomerCommand(input)) {
     throw ApplicationFailure.nonRetryable('CUSTOMER_COMMAND_BINDING_INVALID', 'CUSTOMER_COMMAND_BINDING_INVALID');
   }
@@ -109,17 +110,30 @@ export async function companyPipelineWorkflow(
     }
     await mark('contacts');
     await signalActs.contactsCompanyOnce(input);
-    // P1-10b：contacts 之后对 match 公司补邮箱（付费 finder 瀑布；run 内限额由父工作流序号控制）。
-    // 富集是可选增强：失败只留在该活动历史里，不把已完成的联系人发现打成 failed。
-    if (
-      patched(COMPANY_CONTACT_ENRICHMENT_PATCH) &&
-      fit.verdict === 'match' &&
-      (input.enrichmentSlot ?? 0) < MAX_RUN_ENRICH_COMPANIES
-    ) {
-      await signalActs.enrichContactsForCompany(input).catch(() => undefined);
+    const enrichContacts = patched(COMPANY_CONTACT_ENRICHMENT_PATCH);
+    const refreshLead = patched(COMPANY_CONTACT_REFRESH_PATCH);
+    if (enrichContacts && fit.verdict === 'match') {
+      if ((input.enrichmentSlot ?? 0) < MAX_RUN_ENRICH_COMPANIES) {
+        await signalActs.enrichContactsForCompany(input).catch(() => undefined);
+      } else if (refreshLead) {
+        await signalActs.enrichAcceptedCompanyContacts(input).catch((error) => {
+          if (isCancellation(error)) throw error;
+          log.warn('Accepted company email enrichment failed', { runId: input.runId, companyId: input.companyId });
+        });
+      }
+    }
+    let contactRefreshFailed = false;
+    if (refreshLead) {
+      try {
+        await bookkeeping.refreshCompanyPipelineLead(input);
+      } catch (error) {
+        if (isCancellation(error)) throw error;
+        contactRefreshFailed = true;
+        log.warn('Company lead contact refresh failed', { runId: input.runId, companyId: input.companyId });
+      }
     }
     await mark('done', fit.verdict ? { verdictDeep: fit.verdict } : {});
-    return { stage: 'done' };
+    return { stage: 'done', ...(contactRefreshFailed ? { contactRefreshFailed: true } : {}) };
   } catch (error) {
     if (isCancellation(error)) {
       await CancellationScope.nonCancellable(async () => {

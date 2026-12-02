@@ -176,5 +176,5 @@ export const MAX_ENRICH_CONTACTS_PER_REQUEST = 10 as const;
 export const ENRICH_COMPANY_CONCURRENCY = 2 as const;
 /** 每公司软截止 10 分钟（计划 §2.3.4.7）：到期不再开新联系人，在飞的可收尾。 */
 export const ENRICH_SOFT_DEADLINE_MS = 600_000 as const;
-/** run 内最多对 25 家公司触发富集（计划 §2.3.4.7）。 */
+/** 流式和非流式的常规找邮名额；非流式额外允许本 ICP 已人工采纳的匹配公司。 */
 export const MAX_RUN_ENRICH_COMPANIES = 25 as const;

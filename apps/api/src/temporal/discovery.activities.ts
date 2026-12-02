@@ -2962,6 +2962,7 @@ export function createDiscoveryActivities(deps: {
       icpId?: string;
       status: 'DONE' | 'PARTIAL' | 'FAILED' | 'CANCELLED';
       stats: Record<string, unknown>;
+      contactRefreshFailures?: number;
     }): Promise<void> {
       await loadDiscoveryOperationContext(deps.prisma, input, { allowExpired: true });
       const args = input;
@@ -2993,7 +2994,11 @@ export function createDiscoveryActivities(deps: {
           where: { id: args.runId },
           data: {
             status: args.status,
-            stats: finalStats as Prisma.InputJsonValue,
+            // 公司刷新失败数只留在 run 诊断，不进入 DiscoveryRunCompleted 的载荷。
+            stats: {
+              ...finalStats,
+              ...(input.contactRefreshFailures ? { contactRefreshFailures: input.contactRefreshFailures } : {}),
+            } as Prisma.InputJsonValue,
             completedAt: new Date(),
           },
         });
