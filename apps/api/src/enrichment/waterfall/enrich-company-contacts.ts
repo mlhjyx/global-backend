@@ -1,4 +1,4 @@
-import type { FinderDispatch } from '../finders/finder-dispatch';
+import type { FinderDispatch, FinderStop } from '../finders/finder-dispatch';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { GENERIC_CONTACT_TITLE, type LawfulBasis } from '../../discovery/provider-contract';
 import { isGenericSwitchboardContact } from '../../discovery/providers/contact-quality-filter';
@@ -97,7 +97,8 @@ export interface EnrichCompanyContactsResult {
   deadlineHit: boolean;
   /** A finder or verifier reported a rate limit during this execution. */
   rateLimited?: boolean;
-  unavailableProviders?: EmailEnrichmentAdapter['key'][];
+  finderStops?: Array<FinderStop & { provider: EmailEnrichmentAdapter['key'] }>;
+  skippedFinderContacts?: number;
   results: Array<{ contactId: string; status: EnrichCompanyContactsStatus }>;
 }
 
@@ -207,7 +208,8 @@ export async function enrichCompanyContacts(
   let deadlineHit = false;
   let rateLimited = false;
   const blockedFinders = new Set<EmailEnrichmentAdapter['key']>();
-  const unavailableProviders = new Set<EmailEnrichmentAdapter['key']>();
+  const unavailable = new Map<EmailEnrichmentAdapter['key'], FinderStop>();
+  let skippedFinderContacts = 0;
 
   for (const contact of prioritizedContacts) {
     if (now().getTime() >= deadlineAtMs) {
@@ -236,9 +238,9 @@ export async function enrichCompanyContacts(
         maxVerificationCalls: input.maxVerificationCalls,
         onRateLimited: () => { rateLimited = true; },
         dispatchFinder: deps.dispatchFinder,
-        onFinderBlocked: (provider, reason) => {
+        onFinderBlocked: (provider, reason, stop) => {
           blockedFinders.add(provider);
-          if (reason === 'provider_unavailable') unavailableProviders.add(provider);
+          if (reason === 'provider_unavailable') unavailable.set(provider, stop ?? { reason: 'unknown', until: null });
           if (reason === 'rate_limited') rateLimited = true;
         },
         onValidEmail: (email) => {
@@ -261,6 +263,10 @@ export async function enrichCompanyContacts(
         ...(input.lawfulBasis ? { lawfulBasis: input.lawfulBasis.basis } : {}),
       },
     );
+    if (finders.length && finders.every(finder => unavailable.has(finder.key)) &&
+        (result.status === 'no_finders' || (result.status === 'not_found' && result.finderAttempts === 0))) {
+      skippedFinderContacts += 1;
+    }
     attempted += 1;
     costMicrousd += 'costMicrousd' in result ? result.costMicrousd : 0;
     if (result.status !== 'skipped_compliance' && result.status !== 'no_finders') {
@@ -276,7 +282,10 @@ export async function enrichCompanyContacts(
     costMicrousd,
     deadlineHit,
     ...(rateLimited ? { rateLimited } : {}),
-    ...(unavailableProviders.size ? { unavailableProviders: [...unavailableProviders] } : {}),
+    ...(unavailable.size ? {
+      finderStops: [...unavailable].map(([provider, stop]) => ({ provider, ...stop })),
+      skippedFinderContacts,
+    } : {}),
     results,
   };
 }

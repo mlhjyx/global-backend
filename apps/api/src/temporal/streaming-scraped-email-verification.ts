@@ -1,3 +1,5 @@
+import { loadKnownCompanyEmailSamples } from '../enrichment/waterfall/step0-pattern-inference';
+import { prioritizeVerificationEmails } from './streaming-email-priority';
 import type { PrismaClient } from '@prisma/client';
 import { cleanEmail } from '../acquisition/clean';
 import {
@@ -268,63 +270,6 @@ export async function verifyDirectlyScrapedCompanyEmails(
   });
   if (providers.length === 0) return summary;
 
-  const { candidates, suppressionRows } = await deps.prisma.withWorkspace(
-    input.workspaceId,
-    async (tx) => {
-      if (typeof tx.contactPoint?.findMany !== 'function') {
-        return { candidates: [], suppressionRows: [] as SuppressionRow[] };
-      }
-      const points = await tx.contactPoint.findMany({
-        where: {
-          workspaceId: input.workspaceId,
-          type: 'email',
-          verificationState: 'UNKNOWN',
-          sourceType: { in: [...OFFICIAL_SCRAPED_EMAIL_SOURCES] },
-          contact: { companyId: input.companyId },
-        },
-        select: {
-          id: true,
-          type: true,
-          value: true,
-          sourceType: true,
-          verificationState: true,
-          validSince: true,
-          nextReverifyAt: true,
-          legalBasis: true,
-          contact: {
-            select: {
-              fullName: true,
-              company: {
-                select: { name: true, domain: true, status: true, dedupeKey: true },
-              },
-            },
-          },
-        },
-        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-        take: maxEmails,
-      });
-      if (points.length === 0) {
-        return { candidates: points, suppressionRows: [] as SuppressionRow[] };
-      }
-      const rows = await tx.suppressionRecord.findMany({
-        where: {
-          workspaceId: input.workspaceId,
-          type: { in: ['email', 'domain', 'company_name', 'contact_key'] },
-        },
-        select: { type: true, value: true },
-      });
-      return { candidates: points, suppressionRows: rows };
-    },
-  );
-
-  summary.selected = candidates.length;
-  if (candidates.length === 0) return summary;
-
-  const gatePolicy = resolveEmailVerificationPolicy();
-  const requestBucket = now().toISOString().slice(0, 10);
-  const requestHashFor = (pointId: string, providerKey: string, value: string) =>
-    buildVerificationRequestHash(pointId, providerKey, `${value}|${requestBucket}`);
-
   const resolveMaybeEncryptedPii = (
     raw: string,
     purpose: string,
@@ -339,24 +284,83 @@ export async function verifyDirectlyScrapedCompanyEmails(
       : raw;
   };
 
+  const { candidates, suppressionRows } = await deps.prisma.withWorkspace(
+    input.workspaceId,
+    async (tx) => {
+      if (typeof tx.contactPoint?.findMany !== 'function') {
+        return { candidates: [], suppressionRows: [] as SuppressionRow[] };
+      }
+      const points = await tx.contactPoint.findMany({
+        where: {
+          workspaceId: input.workspaceId,
+          type: 'email',
+          verificationState: 'UNKNOWN',
+          OR: [
+            { sourceType: { in: [...OFFICIAL_SCRAPED_EMAIL_SOURCES, 'pattern_guess'] } },
+            { sourceType: 'directory', verificationMethod: 'import', emailType: 'personal', sourceUrl: { not: null } },
+          ],
+          contact: { companyId: input.companyId },
+        },
+        select: {
+          id: true,
+          type: true,
+          value: true,
+          sourceType: true,
+          contactId: true,
+          emailType: true,
+          confidence: true,
+          verificationState: true,
+          validSince: true,
+          nextReverifyAt: true,
+          legalBasis: true,
+          contact: {
+            select: {
+              fullName: true,
+              title: true,
+              company: {
+                select: { name: true, domain: true, status: true, dedupeKey: true },
+              },
+            },
+          },
+        },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      });
+      if (points.length === 0) {
+        return { candidates: points, suppressionRows: [] as SuppressionRow[] };
+      }
+      const rows = await tx.suppressionRecord.findMany({
+        where: {
+          workspaceId: input.workspaceId,
+          type: { in: ['email', 'domain', 'company_name', 'contact_key'] },
+        },
+        select: { type: true, value: true },
+      });
+      const readable = points.flatMap(point => {
+        try {
+          return [{ ...point, value: resolveMaybeEncryptedPii(point.value, PII_PURPOSE.CONTACT_POINT_VALUE),
+            contact: { ...point.contact, fullName: resolveMaybeEncryptedPii(point.contact.fullName, PII_PURPOSE.CANONICAL_CONTACT_FULL_NAME) } }];
+        } catch (error) {
+          console.warn('[streaming-l2-verify] pii decrypt failed; skipping contact point', error instanceof Error ? error.name : 'unknown');
+          return [];
+        }
+      });
+      const samples = readable.some(p => p.sourceType === 'pattern_guess')
+        ? await loadKnownCompanyEmailSamples(tx, input.companyId) : [];
+      return { candidates: prioritizeVerificationEmails(readable, maxEmails, samples), suppressionRows: rows };
+    },
+  );
+
+  summary.selected = candidates.length;
+  if (candidates.length === 0) return summary;
+
+  const gatePolicy = resolveEmailVerificationPolicy();
+  const requestBucket = now().toISOString().slice(0, 10);
+  const requestHashFor = (pointId: string, providerKey: string, value: string) =>
+    buildVerificationRequestHash(pointId, providerKey, `${value}|${requestBucket}`);
+
   for (const point of candidates) {
-
-    let email: string;
-    let contactFullName: string;
-    try {
-      email = resolveMaybeEncryptedPii(point.value, PII_PURPOSE.CONTACT_POINT_VALUE);
-      contactFullName = resolveMaybeEncryptedPii(
-        point.contact.fullName,
-        PII_PURPOSE.CANONICAL_CONTACT_FULL_NAME,
-      );
-    } catch (error) {
-      console.warn(
-        '[streaming-l2-verify] pii decrypt failed; skipping contact point',
-        error instanceof Error ? error.name : 'unknown',
-      );
-      continue;
-    }
-
+    const email = point.value;
+    const contactFullName = point.contact.fullName;
     const canonicalEmail = canonicalizeSuppressionValue('email', email);
     const hashValueSeed = canonicalEmail ?? email.trim().toLowerCase();
 

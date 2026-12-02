@@ -49,12 +49,15 @@ import {
 import { isPdfDocumentUrl } from '../../adapters/pdf-url-guard';
 import { extractSameSiteLinks } from '../../adapters/site-links';
 import type { PublicContact } from '../../adapters/contact-extractor';
-import { legalPageCandidates } from '../impressum/find-legal-pages';
+import type { HttpGetInput, HttpGetOutput } from '../../tools/source-tools';
+import type { ContactDiscoveryContext } from '../provider-contract';
+import { linkedCompanyPdfs, officialContactPage } from './official-contact-page';
+import { isCompanyWebsitePageUrl, rankLegalPageLinks, legalPageCandidates } from '../impressum/find-legal-pages';
 import { collectCompanyChannels, type ImpressumPage } from '../impressum/collect-company-channels';
 import { stripHtml } from '../impressum/impressum-extract';
+import { isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import { cleanEmail } from '../../acquisition/clean';
 import { canonicalizeSuppressionValue } from '../suppression-value';
-import { isAllowedByRobots } from '../../adapters/robots';
 import { normalizeDomain } from '../identity';
 import { resolveCompanyJurisdiction } from '../jurisdiction-resolver';
 import { sharedSearchEngineHealth } from '../search-engine-health';
@@ -538,15 +541,13 @@ export class PublicWebDiscoveryProvider
   async discoverContacts(
     company: { name: string; domain?: string; country?: string },
     ctx: ExecutionContext,
+    context?: ContactDiscoveryContext,
   ): Promise<ContactDiscoveryResult> {
     if (!company.domain) return { contacts: [], costCents: 0 };
     if (!this.deps.broker) return { contacts: [], costCents: 0 }; // fail-closed：无闸门不出网
     const base = `https://${company.domain}/`;
-    if (!(await isAllowedByRobots(base, {
-        authorizeExternalAction: ctx.authorizeExternalAction,
-      }))) return { contacts: [], costCents: 0 };
-    const crawl = (url: string) =>
-      this.deps.broker!.invoke<{ url: string }, CrawlResult>('crawl4ai.fetch', { url }, {
+    const crawl = (url: string, contactCacheOnly?: true) =>
+      this.deps.broker!.invoke<{ url: string; contactCacheOnly?: true }, CrawlResult>('crawl4ai.fetch', { url, contactCacheOnly }, {
         // 显式限定为获客用途，供来源策略核对。
         ...this.toolCtx(ctx, 'contact.find_decision_makers'),
         purpose: ['discovery', 'enrichment'],
@@ -563,15 +564,66 @@ export class PublicWebDiscoveryProvider
       );
     const pages: { url: string; text: string; html?: string }[] = [];
     const channelPages: ImpressumPage[] = [];
+    const directoryEvidence: Array<{ url: string; text: string }> = [];
+    const observedLinks = new Set<string>();
+    const cached = context?.cachedPages;
+    for (const url of (cached?.companyPages ?? []).slice(0, 16)) {
+      const kind = rankLegalPageLinks([url])[0]?.kind ?? 'about';
+      try {
+        const result = await crawl(url, true);
+        if (result.data.text) channelPages.push({ url, kind, text: result.data.text });
+      } catch (error) {
+        if (isExecutionControlError(error)) throw error;
+      }
+    }
+    for (const url of (cached?.directoryPages ?? []).slice(0, 4)) {
+      try {
+        const result = await crawl(url, true);
+        if (result.data.text) directoryEvidence.push({ url, text: result.data.text });
+      } catch (error) {
+        if (isExecutionControlError(error)) throw error;
+      }
+    }
+    const readOfficial = async (url: string) => {
+      try {
+        const { data } = await this.deps.broker!.invoke<HttpGetInput, HttpGetOutput>('http.get',
+          { url, respectRobots: true }, { ...this.toolCtx(ctx, 'contact.find_decision_makers'), purpose: ['discovery', 'enrichment'] });
+        if (data.ok && !data.blocked && data.finalUrl && isCompanyWebsitePageUrl(data.finalUrl, company.domain!) &&
+            /<(?:html|body|head|!doctype)\b/iu.test(data.text)) {
+          const page = officialContactPage(data.text, data.finalUrl, company.domain!);
+          for (const link of page.links) observedLinks.add(link);
+          return page;
+        }
+      } catch (error) {
+        if (isExecutionControlError(error)) throw error;
+      }
+      return null;
+    };
     try {
-      const home = await crawl(base);
+      const homeUrl = cached?.companyPages.find(url => isCompanyWebsitePageUrl(url, company.domain!) && new URL(url).pathname === '/') ?? base;
+      const home = await crawl(homeUrl);
       const homeText = home.data.text.slice(0, 40_000);
-      pages.push({ url: base, text: homeText });
-      const candidates = legalPageCandidates(base, extractSameSiteLinks(homeText, base), {
+      pages.push({ url: homeUrl, text: homeText });
+      const homePage = await readOfficial(homeUrl);
+      if (homePage) channelPages.push({ ...homePage, kind: 'about' });
+      for (const link of extractSameSiteLinks(homeText, homeUrl)) observedLinks.add(link);
+      const legal = legalPageCandidates(homeUrl, [...observedLinks], {
         maxPages: MAX_PUBLIC_WEB_CONTACT_LINKED_PAGES,
       }).filter((candidate) => !isPdfDocumentUrl(candidate.url));
+      const supplemental = [...observedLinks].filter(url => {
+        const path = new URL(url).pathname;
+        return /\/(?:contact-[a-z]+(?:\/regional-centres)?|(?:[a-z-]+-)?terms-and-conditions)\/?$/iu.test(path);
+      }).map(url => ({ url, kind: /terms-and-conditions/iu.test(url) ? 'impressum' as const : 'contact' as const }));
+      const candidates = [...new Map([...legal.filter(page => observedLinks.has(page.url)), ...supplemental, ...legal]
+        .map(page => [page.url, page])).values()].slice(0, MAX_PUBLIC_WEB_CONTACT_LINKED_PAGES);
       for (const candidate of candidates) {
         try {
+          const official = await readOfficial(candidate.url);
+          if (official && official.text.trim().length >= 300) {
+            pages.push({ url: official.url, text: official.text });
+            channelPages.push({ ...official, kind: candidate.kind });
+            continue;
+          }
           const rendered = await render(candidate.url);
           if (rendered.data.robotsBlocked || isCrawl4aiRenderEmptyHtml(rendered.data.html)) {
             throw new Error('render unavailable');
@@ -608,7 +660,7 @@ export class PublicWebDiscoveryProvider
               if (isExecutionControlError(altError)) throw altError;
             }
           }
-          pages.push({ url: usedUrl, text });
+          pages.push({ url: usedUrl, text, html });
           channelPages.push({ url: usedUrl, kind: candidate.kind, html, text });
         } catch (error) {
           if (isExecutionControlError(error)) throw error;
@@ -626,24 +678,33 @@ export class PublicWebDiscoveryProvider
       }
     } catch (error) {
       if (isExecutionControlError(error)) throw error;
-      return { contacts: [], costCents: 0 };
+    }
+    for (const url of linkedCompanyPdfs([...observedLinks], company.domain)) {
+      try {
+        const result = await crawl(url);
+        if (result.data.text) channelPages.push({ url, text: result.data.text, kind: 'about', document: true });
+      } catch (error) {
+        if (isExecutionControlError(error)) throw error;
+      }
     }
 
-    const emails = new Map<string, Pick<PublicContact, 'value' | 'sourceUrl'>>();
-    for (const page of [...channelPages, ...pages]) {
+    const emails = new Map<string, { value: string; sourceUrl: string; visibleText: string }>();
+    for (const page of pages) {
       for (const value of collectWebsitePersonalEmails(
         company.domain, page.url, page.text, page.html,
       )) {
-        if (!emails.has(value)) emails.set(value, { value, sourceUrl: page.url });
+        if (!emails.has(value)) emails.set(value, { value, sourceUrl: page.url, visibleText: page.text });
       }
     }
     // A1：公司级渠道（role 邮箱/总机/表单）——A4 company_contact_channel 的输入；personal 已在装配层剔除。
     const companyChannels = collectCompanyChannels({
       domain: company.domain,
       country: company.country,
-      pages: [...channelPages, { ...pages[0]!, kind: 'about' }],
+      companyName: company.name,
+      pages: [...channelPages, ...(pages[0] ? [{ ...pages[0], kind: 'about' as const }] : [])],
     });
     return {
+      directoryEvidence,
       contacts: buildPublicContacts(company.domain, [...emails.values()]),
       costCents: 0,
       ...(companyChannels.length ? { companyChannels } : {}),
@@ -791,7 +852,7 @@ function isStorableSourceUrl(url: string): boolean {
 /** 公开个人邮箱保留来源，职能邮箱与总机由公司渠道装配器单独处理。 */
 export function buildPublicContacts(
   domain: string,
-  emails: ReadonlyArray<Pick<PublicContact, 'value' | 'sourceUrl'>>,
+  emails: ReadonlyArray<Pick<PublicContact, 'value' | 'sourceUrl'> & { visibleText: string }>,
 ): ProviderContactRecord[] {
   const companyDomain = canonicalizeSuppressionValue('domain', domain);
   if (!companyDomain) return [];
@@ -799,10 +860,13 @@ export function buildPublicContacts(
     const email = cleanEmail(entry.value);
     const sourcePage = provenanceUrl(entry.sourceUrl);
     if (!email || email.kind !== 'personal' || !sourcePage || !onCompanyDomain(email.value, companyDomain)) return [];
+    if (isBusinessRoleMailbox(email.value) || isRecruitmentMailbox(email.value)) return [];
     const local = email.value.split('@')[0]!;
-    const fullName = /^[a-z]+[._-][a-z]+$/iu.test(local)
-      ? local.split(/[._-]/u).map((part) => part[0]!.toUpperCase() + part.slice(1)).join(' ')
-      : `个人邮箱 (${local}@)`;
+    if (!/^[a-z]+[._-][a-z]+$/iu.test(local)) return [];
+    const fullName = local.split(/[._-]/u).map((part) => part[0]!.toUpperCase() + part.slice(1)).join(' ');
+    // A mailbox cannot provide its own independent name evidence.
+    const visible = entry.visibleText.replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/giu, ' ').toLowerCase();
+    if (!visible.includes(fullName.toLowerCase())) return [];
     return [{
       externalId: `${companyDomain}:${email.value}`,
       fullName,

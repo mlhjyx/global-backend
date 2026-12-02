@@ -192,7 +192,16 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
       tail.length > 0,
     );
     const reachable = reachableContactEnrichmentFinders(primary, tail, tier);
+    const observeEnabled = async (enabledFinders: string[]) => {
+      const runId = params.runId;
+      if (!runId) return;
+      await deps.prisma.withWorkspace(params.workspaceId, tx => appendRunEvent(tx as never, {
+        workspaceId: params.workspaceId, runId, type: 'company_enrichment_observed', level: 'info',
+        payload: { companyId: params.companyId, status: 'finder_availability', enabledFinders },
+      }));
+    };
     if (reachable.length === 0) {
+      await observeEnabled([]);
       return notAdmitted(params.companyId, tier, "NO_CONFIGURED_FINDER");
     }
     const enabled: typeof reachable = [];
@@ -200,6 +209,7 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
       if ((await checkProviderGates(deps.prisma, finder)).ok) enabled.push(finder);
     }
     if (enabled.length === 0) {
+      await observeEnabled([]);
       return notAdmitted(params.companyId, tier, "NO_ENABLED_FINDER");
     }
     const verifiers = await gateConfiguredVerificationProviders(
@@ -210,7 +220,7 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
       deps.prisma,
       env,
     );
-    const { unavailableProviders = [], ...result } = await runWaterfall(
+    const { finderStops = [], skippedFinderContacts = 0, ...result } = await runWaterfall(
       {
         prisma: deps.prisma,
         ownerPrisma: deps.prisma,
@@ -239,15 +249,19 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
       },
     );
     const runId = params.runId;
-    if (runId && unavailableProviders.length) {
+    if (runId && !finderStops.length) await observeEnabled(enabled.map(finder => finder.key));
+    if (runId && finderStops.length) {
       await deps.prisma.withWorkspace(params.workspaceId, async (tx) => {
-        for (const provider of unavailableProviders) {
+        for (const stop of finderStops) {
           await appendRunEvent(tx as never, {
             workspaceId: params.workspaceId,
             runId,
             type: 'company_enrichment_observed',
             level: 'warn',
-            payload: { companyId: params.companyId, provider, status: 'provider_unavailable' },
+            payload: {
+              companyId: params.companyId, ...stop, status: 'provider_unavailable',
+              enabledFinders: enabled.map(finder => finder.key), skippedFinderContacts,
+            },
           });
         }
       });

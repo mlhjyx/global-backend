@@ -198,6 +198,7 @@ function qualityPointFlags(
   };
 }
 export function buildContactQualityFact(input: {
+  readonly placeholder?: boolean;
   readonly contactId: string;
   readonly points: readonly ContactQualityPoint[];
   readonly decision: ContactQualityDecision;
@@ -210,13 +211,14 @@ export function buildContactQualityFact(input: {
   const beforeStates = sortedStates(
     email.map((point) => point.verificationState as EmailVerificationState),
   );
-  const flags = qualityPointFlags(email, newPoint);
+  const flags = { ...qualityPointFlags(email, newPoint) };
+  if (input.placeholder) flags.stockValidPersonal = false;
   const newCandidate = refs.length > 0;
   const afterStates = newPoint
     ? sortedStates([...beforeStates, newPoint.state as EmailVerificationState])
     : beforeStates;
   const newValidPersonal =
-    newCandidate &&
+    !input.placeholder && newCandidate &&
     newPoint!.emailType === "personal" &&
     newPoint!.state === "VALID" &&
     !flags.stockValidPersonal;

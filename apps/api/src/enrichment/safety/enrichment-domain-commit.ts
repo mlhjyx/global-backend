@@ -22,6 +22,7 @@ import { contactTargetBeforeDigest } from "./enrichment-target-snapshot";
 import { assertSupportedEnrichmentSlot } from "./enrichment-call-plan";
 import { isActiveOriginalEnrichmentFact } from "./enrichment-safety-policy";
 import { canonicalSafetyJson, deepFreezeSafety, denseSafetyArray, parseEnrichmentCandidateRef } from "./enrichment-safety.contract";
+import { isPlaceholderContact } from '../../discovery/providers/contact-quality-filter';
 import { buildContactQualityFact, type ContactQualityFact, type ContactQualityNewPoint, type ContactQualityPoint } from "./enrichment-quality-facts";
 import type { Prisma } from "@prisma/client";
 import type { LawfulBasis } from "../../discovery/provider-contract";
@@ -256,7 +257,7 @@ export class EnrichmentDomainCommitter {
     if (!state.qualityPoints) return null;
     const inputVersion = enrichmentInputVersion(state.currentInput);
     if (inputVersion !== state.target.inputVersion || contactTargetBeforeDigest({ inputVersion, points: state.currentPoints }) !== state.target.beforeDigest) return null;
-    return buildContactQualityFact({ contactId: state.contactId, points: state.qualityPoints, decision, newPoint });
+    return buildContactQualityFact({ contactId: state.contactId, points: state.qualityPoints, placeholder: isPlaceholderContact(state.currentInput), decision, newPoint });
   }
   private hold(): never { throw new EnrichmentSafetyError("HOLD"); }
   private replay(value: EnrichmentContactApplyDecision): EnrichmentContactApplyDecision { return deepFreezeSafety({ ...value, status: value.status === "REDACTED" ? "REDACTED" : "REPLAYED", newCandidatePoints: 0 }); }

@@ -1,5 +1,5 @@
 import { captureCompanyContactNavigation } from '../adapters/company-contact-navigation';
-import { SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
+import { COMPANY_NAVIGATION_RECIPE, SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
 import { captureSellerWebsiteNavigation } from '../adapters/seller-website-navigation';
 import { captureManufacturerProfileText } from "./manufacturer-profile-capture";
 import { manufacturerProfileCaptureKey } from "../adapters/manufacturer-profile-text";
@@ -461,7 +461,7 @@ export interface Crawl4aiFetchToolDependencies {
   urlContentCache?: HttpFirstCachePort;
 }
 
-type Crawl4aiFetchInput = { url: string; maxChars?: number; exactHtml?: true; profileTextRevision?: "manufacturer-profile/v1"; sellerHomepage?: true };
+type Crawl4aiFetchInput = { url: string; contactCacheOnly?: true; maxChars?: number; exactHtml?: true; profileTextRevision?: "manufacturer-profile/v1"; sellerHomepage?: true };
 type Crawl4aiFetchOutput = { url: string; text: string; contentHash: string };
 
 function emptyCrawl4aiFetchResult(url: string, degraded = false): ToolResult<Crawl4aiFetchOutput> {
@@ -559,7 +559,7 @@ export function createCrawl4aiFetchTool(
       accepts: ["domain"],
     },
     idempotencyKey: (i) =>
-      `crawl4ai.fetch:${hash(i.url)}:${Math.min(i.maxChars ?? 40_000, 100_000)}${i.exactHtml === true ? ":exact-html" : ""}${manufacturerProfileCaptureKey(i)}${i.sellerHomepage ? ":seller-homepage-v1" : ""}`,
+      `crawl4ai.fetch:${hash(i.url)}:${Math.min(i.maxChars ?? 40_000, 100_000)}${i.exactHtml === true ? ":exact-html" : ""}${manufacturerProfileCaptureKey(i)}${i.sellerHomepage ? ":seller-homepage-v1" : ""}${i.contactCacheOnly ? ":contact-cache-only" : ""}`,
     durableResultStrategy: {
       kind: "artifact_reference",
       schema: "crawl4ai-fetch/v1",
@@ -627,6 +627,15 @@ export function createCrawl4aiFetchTool(
       ) {
         // robots 禁抓 → 合规放弃（不换 UA）。返回空文本，不计失败。
         return emptyCrawl4aiFetchResult(input.url);
+      }
+      if (input.contactCacheOnly) {
+        if (ctx.taskContractId !== 'contact.find_decision_makers' || !dependencies.urlContentCache || !urlContentCacheEnabled()) {
+          return emptyCrawl4aiFetchResult(input.url);
+        }
+        const cached = await dependencies.urlContentCache.get(ctx.workspaceId, input.url, COMPANY_NAVIGATION_RECIPE);
+        if (!cached) return emptyCrawl4aiFetchResult(input.url);
+        const text = cached.markdown.slice(0, boundedCrawl4aiFetchChars(input.maxChars));
+        return { data: { url: input.url, text, contentHash: hash(text) }, costCents: 0 };
       }
       if (isPdfDocumentUrl(input.url)) {
         return executePdfDocumentFetch(input, ctx, dependencies);
