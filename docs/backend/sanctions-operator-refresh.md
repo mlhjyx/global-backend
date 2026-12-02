@@ -1,16 +1,13 @@
 # 制裁名单运营刷新 runbook
 
-> 生命周期：`GUIDE`
-> 生命周期依据：[平台 schedule 准入设计](https://github.com/mlhjyx/global-backend/blob/c96815c768d8ea469f465acfc16abc1693d4923f/docs/superpowers/plans/2026-10-10-platform-schedule-admission-and-writer-grants.md) §2 方案 B0（PR #625，产品负责人 2026-10-10 拍板）引入的运营命令
+运营者通过现存刷新命令拉取三份官方名单。名单刷新和启用筛查为两个操作。
 
-R4 冻结期间平台 schedule 保持暂停，`sanctionsRefreshWorkflow` 不运行。三份官方制裁名单改由运营者用一条命令刷新；打开制裁门是之后单独的 owner 步骤（§4）。
-
-## 1. 做什么，不做什么
+## 1. 刷新行为
 
 - 用数据库属主连接（`DATABASE_URL`）下载 OFAC SDN、OFAC Consolidated、EU FSF 三份官方名单，经 `SanctionsRefreshService` 的无回执分支写入 `sanctions_entity`。归一、内容摘要、撤下与版本逻辑都是服务原有的，没有另写一份。
 - 每个源一次写入在同一个属主事务里完成，中途失败整体回滚，库里仍是上一版名单。
 - 更新 `sanctions_source` 的 `record_count`、`publish_date`、`last_refreshed_at`、`last_fetch_status`，与服务原有写法相同。**不改 `status`**：三个源保持原状态。
-- 不经平台 schedule，不产生预算回执。下载不经 ToolBroker（它对平台调用扣住 `sanctions-download/v1`），但 source_policy 判定用的是 ToolBroker 自己的 `checkSourcePolicy`：未登记、SUSPENDED、用途不含 `sanctions_screening` 都拒绝。
+- 由运营下载入口执行，仍经 `checkSourcePolicy` 校验。未登记、SUSPENDED 或用途不含 `sanctions_screening` 时拒绝。
 - 名单里的个人、船舶、飞机只计数、不入库：OFAC 只留 `sdnType = Entity`，EU 只留 `subjectType = enterprise`。OFAC Consolidated 与 SDN 同一 XML 结构，共用 OFAC 解析器。
 
 ## 2. 安全边界
@@ -22,8 +19,6 @@ R4 冻结期间平台 schedule 保持暂停，`sanctionsRefreshWorkflow` 不运�
 - **输出不含敏感内容**：只打印计数、日期与主机名，不打印 URL、预签名查询串、连接串或名单里的名字。
 
 ## 3. 运行
-
-在合入本命令之后的 main 上建一个 worktree（根 checkout 不装 `node_modules`），装依赖并链接 `.env`：
 
 按 [worktree 手册](worktree-management.md#2-创建新-worktree) 进入 `/global/.agy-worktrees/backend/sanctions-refresh`。真实拉取和写入按独立授权执行。
 
@@ -54,7 +49,7 @@ node --import tsx scripts/refresh-sanctions-lists.mts --source=ofac_sdn --timeou
 
 ## 4. 打开制裁门（单独的 owner 步骤）
 
-写入成功、核对行数与发布日期之后，经产品负责人按 D9 批准，以属主连接执行：
+写入成功、核对行数与发布日期之后，经产品负责人批准，以属主连接执行：
 
 ```sql
 BEGIN;
@@ -77,7 +72,7 @@ UPDATE sanctions_source SET status = 'DISABLED', updated_at = now()
  WHERE key IN ('ofac_sdn', 'ofac_consolidated', 'eu_fsf');
 ```
 
-关掉只停止**新的**筛查：库里已有、未被人工清白的命中（open / confirmed_true_hit）照样拦，accept、周报导出与 qualify 的 sanctions_hold 队列都按它判断（`storedScreeningBlocks`，#665）。要放行这些公司，须在复核端点逐家清白。
+关掉只停止**新的**筛查：库里已有、未被人工清白的命中（open / confirmed_true_hit）照样拦，accept 与 qualify 的 sanctions_hold 队列都按它判断（`storedScreeningBlocks`，#665）。要放行这些公司，须在复核端点逐家清白。
 
 ## 5. 新名单何时生效
 
@@ -89,9 +84,8 @@ UPDATE sanctions_source SET status = 'DISABLED', updated_at = now()
 ## 6. 证据与代码
 
 - 命令：`apps/api/scripts/refresh-sanctions-lists.mts`；编排 `apps/api/src/sanctions/sanctions-operator-refresh.ts`；下载 `apps/api/src/sanctions/sanctions-operator-download.ts`。
-- 真库测试：`apps/api/src/sanctions/sanctions-operator-refresh.postgres.spec.ts`（CI 步骤「Sanctions operator refresh on PostgreSQL」），覆盖：拒绝 `app_user`、dry run 不写、只入实体、元数据更新且 `status` 不变、重跑不变、新版本的增改撤、写入中途失败整体回滚、SUSPENDED 拒绝下载、本节的打开语句与索引生效。
 
-## 5. 陈旚门（2026-11-09 起，ch08 §3.1.12）
+## 7. 名单新鲜度
 
 自查询结果记录名单新鲜度后，引擎在 **qualify 与 accept（decide）前**都会检查 `sanctions_source.last_refreshed_at`：
 
@@ -103,9 +97,9 @@ UPDATE sanctions_source SET status = 'DISABLED', updated_at = now()
 
 处置顺序是「**先门后刷**」：不要为了跑通 qualify/accept 去调大阈值；按 §3 刷新名单后门自动恢复（`list_stale=false`、`sanctions_age_days<=1`）。刷新失败（如 `eu_fsf`）必须在 24 小时内重试并记录原因。阈值 env 见 `sanctions-freshness.ts`（`SANCTIONS_LIST_MAX_AGE_DAYS` / `SANCTIONS_LIST_BLOCK_AGE_DAYS`）。
 
-## 7. L0 门链的新鲜度与告警（P3 J07/W8，2026-11-09 起）
+## 8. L0 判定的新鲜度与告警
 
-§5 的三档是 ch08 的口径（env 阈值，qualify/accept 既有行为）。P3 起判定链最前面还有一层 L0 硬门（`apps/api/src/discovery/judgment/gates.ts`，G1 制裁 → … → G5 域名），它用**同一份 `sanctions_source` 数据、不同的四态口径**（常量，不走 env）：
+§7 的三档用于 qualify 和 accept。判定链另有一层 L0 硬门（`apps/api/src/discovery/judgment/gates.ts`，G1 制裁 → … → G5 域名），它用**同一份 `sanctions_source` 数据、不同的四态口径**（常量，不走 env）：
 
 | 状态 | 条件（`gates.ts` 常量） | L0 行为 |
 |---|---|---|

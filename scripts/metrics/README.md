@@ -1,6 +1,6 @@
-# scripts/metrics — 只读度量脚手架（P0 第一、二波）
+# 度量脚本
 
-配套文档：`docs/metrics/metric-dictionary.md`（指标口径唯一来源）、`docs/metrics/frame-registry.md`（19 法域 frame 矩阵）。
+配套文档为 [指标字典](../../docs/metrics/metric-dictionary.md) 和 [Frame 登记](../../docs/metrics/frame-registry.md)。
 
 | 脚本 | 用途 | 依赖 |
 | --- | --- | --- |
@@ -9,7 +9,7 @@
 | `capture-recapture.mjs` | 两 frame：确定性键匹配 + Chapman；三 frame：键簇捕获矩阵 + 8 个 log-linear 模型（G²+AIC）+ 参数化 bootstrap + Chao 下界 + 留一法敏感性 + 可选概率匹配（`--probabilistic`，blocking+固定权重评分+人工复核队列） | 纯 Node 内置（无网络/无数据库） |
 | `frame-registry.mjs` | 校验 `docs/metrics/frames/frame-registry.v1.json`：唯一键、许可、枚举、ACTIVE 需 license | 纯 Node 内置 |
 | `metrics-lint.mjs` | 校验 `docs/metrics/dictionary/*.json`：`metric-definition/v1` 字段/词表、ID 唯一、tier 前缀一致、来源必须登记（ACTIVE 只许 existing 源）、changelog 1..version 连续 | 纯 Node 内置 |
-| `metrics-snapshot.mjs` | 从引擎库只读计算第一批指标（T0-001/002、T1-008/009、T2-001/005/007/008），输出 `metric-observation/v1` 行（含 computationHash，供 PR-03 落表）；无裁决分母的指标显式 SKIPPED | Node 内置 + psql 只读 |
+| `metrics-snapshot.mjs` | 从引擎库只读计算第一批指标（T0-001/002、T1-008/009、T2-001/005/007/008），输出 `metric-observation/v1` 行（含 computationHash）；无裁决分母的指标显式 SKIPPED | Node 内置 + psql 只读 |
 | `report.mjs` | 由快照渲染固定周报/月报模板（北极星→覆盖→可触达→质量门→源→风险）；未接线/不可测/缺失三种状态显式留白，禁止手写数字；`--kind weekly|monthly` | 纯 Node 内置 |
 | `source-scorecard.mjs` | 源记分卡离线只读版：每 provider 的 raw/接受/拒收/原因码拆分（对照 reject-reasons 字典，未登记码报漂移）/唯一贡献/新鲜度/成本；输出 `source-scorecard-daily/v1`（含幂等 contentHash） | Node 内置 + psql 只读 |
 | `reply-rate.mjs` | RR1/RR3 成对计算与声明校验（`unknown>0` 无 `ê` 拒绝出数；`--check` 拒绝单口径） | 纯 Node 内置 |
@@ -32,7 +32,7 @@ node scripts/metrics/reply-rate.mjs --input counts.json [--json]
 node scripts/metrics/reply-rate.mjs --check statement.txt
 ```
 
-`capture-recapture` 的 CSV 需表头，可用列：`name`、`country`、`domain`、`registry_id`（至少一列）。匹配是 ch01 §3.4.3 Splink 流水线的确定性第一段；两 frame 用 Chapman（`m11 < 5` 不出 N̂），三 frame 用 log-linear（两两交集 < 5 阻断、< 25 警告、模型跨度 > 30% 只报范围）。
+`capture-recapture` 的 CSV 需表头，可用列：`name`、`country`、`domain`、`registry_id`（至少一列）。默认使用确定性匹配；两 frame 用 Chapman（`m11 < 5` 不出 N̂），三 frame 用 log-linear（两两交集 < 5 阻断、< 25 警告、模型跨度 > 30% 只报范围）。
 
 ## 纪律
 

@@ -1,7 +1,7 @@
 # Worktree 管理 runbook
 
 > 生命周期：`GUIDE`
-> 生命周期依据：worktree 布局与 governor 同步的现行规程
+> 生命周期依据：工作区独立工作树规程
 
 > 适用于 Ubuntu 当前开发环境。目标是让 `main`、正式施工、历史取证与工具临时状态在路径和生命周期上相互隔离。
 
@@ -80,7 +80,7 @@ git worktree move \
 3. untracked 文件逐项确认已提交、迁移、归档或可丢弃；
 4. 没有独有 commit、reflog、stash、Codex/Claude 任务补丁或附件证据待核；
 5. 没有活跃工具任务持有该路径；
-6. 该 worktree 属于本任务（本会话/本 writer）。「PR 合入即删」是工作区与 `CONTRIBUTING.md` 的常设规则，满足条件 1–5 即可删除，不需要逐次用户授权；其他会话或他人的 worktree 只由其 owner 处置，或由用户明确点名后清理。
+6. 该 worktree 属于本任务（本会话/本 writer）。按工作区授权检查远端源分支状态，只有本任务的路径和分支进入清理。其他会话的工作树由其 owner 处置。
 
 未同时满足时只能保留或继续审计。禁止使用 `rm -rf`、`git worktree remove --force`、`git branch -D` 或把 `git worktree prune` 当作绕过审计的清理工具。
 
@@ -95,7 +95,7 @@ git worktree move \
 
 ## 6. 父工作区危险命令
 
-项目内 worktree 对父 `/global/backend` 是 ignored 子树。以下操作可能越过 Git 保护直接破坏多个施工目录，因此禁止：
+父仓目录下旧工具工作树可能由 Git 忽略。检查和清理按单个已确认的 worktree 执行，以下操作会越过 Git 的保护：
 
 ```text
 git clean -fdx

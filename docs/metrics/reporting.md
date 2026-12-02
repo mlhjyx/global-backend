@@ -10,9 +10,9 @@ node scripts/metrics/metrics-snapshot.mjs --out snapshot.json
 
 # 2) 周报（默认 ISO 周标签；--period 可覆盖）
 node scripts/metrics/report.mjs --kind weekly --snapshot snapshot.json \
-  --out docs/evidence/2026-W46-weekly/report.md --out-json docs/evidence/2026-W46-weekly/report.json
+  --out ./weekly-report.md --out-json ./weekly-report.json
 
 # 3) 月报
 node scripts/metrics/report.mjs --kind monthly --snapshot snapshot.json \
-  --out docs/evidence/2026-11-monthly/report.md --out-json docs/evidence/2026-11-monthly/report.json
+  --out ./monthly-report.md --out-json ./monthly-report.json
 ```

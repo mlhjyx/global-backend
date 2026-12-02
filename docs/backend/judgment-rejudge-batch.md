@@ -1,7 +1,6 @@
-# 存量重判批次（J21）操作手册
+# 存量重判批次
 
-> 生命周期：`DRAFT`
-> 生命周期依据：规划器（`rejudge-plan.ts`）、审计合规 HTTP 入口（`POST /api/v1/icps/:icpId/rejudge`）与 Temporal 编排（`rejudgeWorkflow`）已就绪；真实环境发车与灰度验收待部署后执行（2026-11-26）。
+可先用只读 CLI 估算样本，再按授权从 API 执行。
 
 ## 1. 两种入口与定位
 
@@ -26,7 +25,7 @@ pnpm --filter @global/api exec tsx scripts/judgment/rejudge-batch.mts --workspac
 - **超帽拒绝规划**（`REJUDGE_COST_CAP_EXCEEDED`），不静默截断——截断会让「完成率」变成假指标。要少判就显式调低 `--max-companies`。
 - `--execute` 保持**显式拒绝**（退出码 3），执行走审计合规的 HTTP 入口。
 
-## 3. 发车后的线上灰度与全量步骤
+## 3. 执行前核对与分批运行
 
 1. 确认部署迁移（`20261126120000_icp_rejudge_purpose_enum` + `20261126120100_icp_rejudge_purpose_use`）已生效、`/health/ready` 与 Worker 就绪门通过，且 `JUDGE_CONTRACT_MODE=enforce`。
 2. 先对 5 家定向公司做小批灰度：调用 `POST /api/v1/icps/:icpId/rejudge`，传入必填的 `attemptId` 与 `companyIds`，开启 `refreshWebsiteProfile: true` 与 `refreshCorroboration: true`。
@@ -35,4 +34,4 @@ pnpm --filter @global/api exec tsx scripts/judgment/rejudge-batch.mts --workspac
 
 ## 4. 回滚
 
-重判只**追加** `judgment_record` 与刷新 Lead `fitVerdict` 投影；回滚 = 把 `JUDGE_CONTRACT_MODE` 置回 `off` 并重启 API/Worker（新重判入口立即返回 `409 INVALID_STATE`），历史记录完整保留可审计。
+重判只**追加** `judgment_record` 与刷新 Lead `fitVerdict` 投影；停止发起新批次后，按 [判定灰度手册](judgment-grayscale-runbook.md)切回 `off`，历史记录完整保留可审计。

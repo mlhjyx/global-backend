@@ -1,70 +1,37 @@
-# @global/contracts — 前后端接口契约（code-first 单一真值）
+# @global/contracts
 
-接口/事件变更 = 改代码装饰器 → 重导出 → CI 校验（OpenAPI 一致性和 SaaS 消费兼容性，见下）。
+[OpenAPI](openapi/openapi.json) 由引擎控制器和 DTO 导出。[事件合同](events/)保存事件信封和各事件版本的 JSON Schema。SaaS 调用顺序见 [接口接入](INTEGRATION.md)。
 
-## 结构
+## 使用
 
+- 运行中的 API 从 `/api/portal` 查看 Scalar 接口门户，从 `/api/docs` 查看 Swagger UI。
+- 仓库根目录可用 `pnpm contracts:docs` 生成离线接口文档，用 `pnpm contracts:gen` 更新 TypeScript 类型（输出到 `src/generated/api.ts`）。
+- 用户接口使用 `Authorization: Bearer <token>`，由 SaaS 签发并由引擎验签和执行权限。
+
+## 信封
+
+- 成功资源或小集合返回 `{ data }`。游标分页附 `page: { next_cursor, has_more }`。
+- 错误返回 `{ error: { code, message, details? } }`。按操作的状态码和结构处理。
+- `/health*` 探针使用自己的结构。事件信封字段见 [JSON Schema](events/envelope.schema.json)。
+
+## 变更检查
+
+在装完依赖、构建契约及生成 Prisma Client 后执行：
+
+```bash
+pnpm --filter @global/api build
+NODE_ENV=test APP_ENVIRONMENT=test API_BIND_HOST=127.0.0.1 DATA_PROCESSOR_JURISDICTION=EU \
+  node apps/api/dist/main.js --export-openapi
+git diff --exit-code HEAD -- packages/contracts/openapi/openapi.json
 ```
-packages/contracts/
-  openapi/openapi.json     REST 契约（生成物，勿手改；CI 校验与代码一致）
-  events/                  事件契约（按 ADR-009 手写 JSON Schema）
-    envelope.schema.json     事件信封
-    payloads/                各 event_type 的 payload schema（lead-qualified.v1 等）
-    WEBHOOK.md               webhook 推送验签契约（HMAC）
-  src/generated/api.ts     从 openapi.json 生成的 TS 类型（pnpm contracts:gen）
-```
 
-## 前端怎么用
-
-| 交付 | 用途 | 命令 |
-|---|---|---|
-| **接口门户** | 在线浏览/调试全部接口 | 运行中 API 的 `/api/portal`（Scalar）或 `/api/docs`（Swagger UI）；离线版 `pnpm contracts:docs` |
-| **生成 TS 类型** | 前端 `import` 类型、按接口调用 | `pnpm contracts:gen` |
-| **版本 + 破坏性变更预警** | 稳定对接 | CI 自动比较 SaaS 已使用的接口 |
-
-## 约定（所有接口通用）
-
-- **Base path / 版本**：`/api/v1`。破坏性变更升 `v2`，旧版并存过渡。
-- **鉴权**：`Authorization: Bearer <token>`。token 由**外部 SaaS 平台签发**（身份系统不在我方）；我方后端只**校验并解出** workspace 与角色（不做登录/用户管理），据此定位租户(RLS)与权限。前端对接方式不变。
-- **统一响应信封**（2026-07-10 定稿，收口④）：
-  - 单资源/命令结果：`{ "data": <resource> }`
-  - 列表（游标分页 `?limit=&cursor=`）：`{ "data": [...], "page": { "next_cursor": "...", "has_more": true } }`（`next_cursor: null` = 到底）
-  - 无分页小集合：`{ "data": [...] }`（无 `page` 键）
-  - 错误：`{ "error": { "code", "message", "details?" } }`（见下）
-  - 协议键（`data`/`page`/`error` 及 `page` 内键）snake_case；资源字段 camelCase（DTO 层）。事件 envelope 字段全 snake_case（ADR-009）。
-  - 例外：`/health*` 不套信封（基础设施探针）。
-- **ID**：`uuid`。**时间**：UTC ISO-8601（如 `2026-07-06T03:00:00Z`）。**金额**：`{ "currency": "USD", "amount": "1234.56" }`（历史 PRD 11.14 的兼容约定；以生成 OpenAPI 为准）。
-- **并发**：可变资源带 `version`，冲突返回 `409 CONFLICT`/`VERSION_CONFLICT` + 当前版本。
-
-## 错误模型（稳定机器码约定）
-
-统一响应体：`{ "error": { "code": "MACHINE_CODE", "message": "...", "details": {} } }`。机器码稳定、前端据此分支处理：
-
-| HTTP | code 示例 | 含义 / 前端动作 |
-|---|---|---|
-| 400 | `INVALID_SCHEMA` | 字段校验失败 → 提示修正 |
-| 401 | `TOKEN_EXPIRED` | 重新鉴权 |
-| 403 | `ACTION_DENIED` | 策略拒绝 → 申请权限/改范围 |
-| 402 | `BUDGET_EXCEEDED` | 预算不足 → 增预算/缩范围 |
-| 409 | `VERSION_CONFLICT` | 版本冲突 → 合并/新建 Revision |
-| 422 | `AUTHORIZATION_REQUIRED` | 需审批 → 走审批流 |
-| 423 | `LICENSE_RESTRICTED` | 数据权利限制 → 换来源 |
-| 502 | `MODEL_UPSTREAM_UNUSABLE` | 模型网关结算了调用但没有可用答案（`details.reasonCode` 为网关原因码；网关回 429/5xx 时为 `GATEWAY_HTTP_<状态码>`）→ 取新授权后重试 |
-| 503 | `PROVIDER_UNAVAILABLE` | 供应商暂不可用 → 稍后/替代 |
-
-## 变更策略与 CI 门
-
-- CI 每次构建 API 后重导出 OpenAPI，并核对导出与仓中已提交的 `openapi/openapi.json` 一致。
-- 本地重导出命令为 `pnpm --filter @global/api build && node apps/api/dist/main.js --export-openapi`。
-- HTTP header 名大小写不敏感。为避免在 OpenAPI 重复声明，同一 header 的 `@ApiHeader` 和 `@Headers` 名称应完全相同。
+改了合同就审查生成的 diff，随实现提交 OpenAPI。CI 重导出并比对已提交文件。HTTP header 名大小写不敏感，同一个 header 在 `@ApiHeader` 和 `@Headers` 中使用相同拼写。
 
 ### SaaS 实际调用兼容性
 
-每个 Backend PR 从事件 base 读取 [SaaS 消费 pin](consumers/gain-saas.json)，按完整提交号从公开 SaaS 仓取回清单，并校验原始字节 SHA-256。GitHub PR 合并提交上的 API 导出必须与候选的已提交合同一致。
+每个引擎 PR 按 base 提交中的 [SaaS 消费固定](consumers/gain-saas.json) 取回 `packages/engine-client/used-operations.json`，核对清单提交和原始字节 SHA-256。CI 以该清单裁剪两份 OpenAPI，通过固定版本的 `oasdiff` 检查消费操作的兼容性。
 
-固定版本的 `oasdiff` 比对两边合同中 SaaS 已使用的 HTTP 方法和路径。移除消费方仍调用的操作或破坏兼容性会令检查失败。变更客户端仍使用的操作时，先保留原接口并协调 SaaS 迁移。
-
-单独开 PR 更新 pin，等 pin 合入后再提交相关合同改动。CI 验证新提交可从 SaaS `main` 到达、清单摘要相符，而且候选合同包含新清单中的全部操作。更新 pin 的 PR 仍按事件 base 的清单执行兼容检查。
+移除 SaaS 使用的操作时，先让 SaaS 停止调用并上线。用已进入 SaaS `main` 的提交更新固定，合入固定后从引擎删除接口。更新固定的 PR 仍按 base 清单执行兼容检查。
 
 ```bash
 node scripts/governance-consumer-contract.mjs update-pin <SaaS-40位commit-SHA>

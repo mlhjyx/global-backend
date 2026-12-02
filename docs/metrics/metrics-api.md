@@ -20,8 +20,8 @@
 ## 1. 数据可见性
 
 - `metric_observation`：租户只见 `workspace_id = 当前 workspace` 的行；平台级行（NULL）对租户不可见。
-- rollup 两表没有 workspace 列，租户过滤走 `stratum->>'workspace_id'`（PR-02 的 RLS/权限负向测试覆盖）。
-- 写入只属度量工作流（PR-03，owner 连接）；本 API 全部只读。
+- rollup 两表没有 workspace 列，租户过滤走 `stratum->>'workspace_id'`。
+- 写入由度量作业和同步命令使用属主连接执行；本 API 全部只读。
 
 ## 2. 字典同步（让 catalog 有数据）
 
@@ -31,7 +31,7 @@ node --import tsx apps/api/scripts/measurement-sync-definitions.mts --dry-run
 node --import tsx apps/api/scripts/measurement-sync-definitions.mts
 ```
 
-数据源是 `docs/metrics/dictionary/*.json`（44 指标）；`metrics:lint` 保证其自洽。
+数据源是 `docs/metrics/dictionary/*.json`（44 指标）；`node scripts/metrics/metrics-lint.mjs` 校验字典。
 未同步时 catalog 返回空数组（`has_more=false`）而不是 404——数据未就绪与路由不存在是两件事。
 
 ## 3. 分页游标

@@ -23,7 +23,7 @@
 - 不拿机器令牌，不连原生 Temporal；
 - 无需注册工作区擦除活动；
 - 迁移版本取自源码树最新的迁移目录名，schema 摘要取自源码的 `packages/db/prisma/schema.prisma`；
-- 网关、ToolBroker、分类器、制裁筛查与三组活动的构造与 `worker.ts` 逐字相同，由 `worker-dev-fast-lane.source.spec.ts` 守住。
+- 网关、ToolBroker、分类器、制裁筛查与三组活动的构造与 `worker.ts` 逐字相同。
 
 ## 2. 变量
 
@@ -34,7 +34,7 @@
 | `RUNTIME_DEV_FAST_LANE_SCHEMA_DIGEST` | 车道 worker | 管理态 API `/health/build` 返回的 `schema_digest`，原样复制 |
 
 - 三个变量都只经 `resolveDevFastLane`（`apps/api/src/runtime/dev-fast-lane.ts`）读取。test、pilot、production 里任何一个非空，进程启动即失败（`DEV_FAST_LANE_FORBIDDEN_OUTSIDE_DEVELOPMENT`）；development 里只设后两个、不设 workspace，也失败（`DEV_FAST_LANE_CONFIGURATION_INVALID`）。
-- compose 只把前两个转发给 `api` 服务，默认空；worker、platform-worker 与共享锚点都没有。
+- compose 只把前两个转发给 `api` 服务，默认空；客户 worker 与共享锚点都没有。
 - 车道 worker 进程必须显式 `APP_ENVIRONMENT=development`、`NODE_ENV=production`。
 
 ## 3. 车道保证什么，不保证什么
@@ -46,22 +46,22 @@
   - outbox 命令的 payload（API 写入，例如 `company.service.ts`、`discovery.service.ts`）；
   - 事件注册表（`relay/event-registry.ts`）：车道代码发出的命令或事件如果不在旧镜像的注册表里，或不合合同，会被 park；
   - API 进程内同步执行的获客操作：ICP 设计、查询计划、回测、discover-contacts、guess-emails、verify。
-- **understanding 只能由新建公司触发**：`CompanyProfileCreated` 只在 `POST /companies` 时写入，每次还要用掉一张 GrowthOS grant。
+- **understanding 路由**：以 [relay 的命令分派](../../apps/api/src/relay/outbox-relay.service.ts)及 [公司接口](../../apps/api/src/company/company.controller.ts)为准。
 - **擦除**：`DeletionRequested`、`PersonalArtifactCleanupRequested` 留在管理态。车道分支不得改 durable-result、artifact、raw 的持久化格式和对象版本语义，否则旧代码可能擦不干净；做不到就只用不含真实个人数据的 workspace 跑车道。删除流程发出的重评分 `QualifyRequested` 也会进车道，车道 worker 停着时它会在 30 分钟后超时作废。车道 workflow 的历史（输入与活动结果）存在开发用 Temporal 自己的本地库里，保留期按它的配置；擦除流程不清理 Temporal 历史，这一点与原生 Temporal 相同。
 - **隔离**：relay 的主循环每 2 秒一轮，先写 `OUTBOX_RELAY` 心跳，再投递其余命令；它只发起车道 pass，不等它结束。车道 pass 同一时刻只跑一个。连接开发用 Temporal 每次最多 5 秒，启动 workflow 每次最多 5 秒（含 gRPC 重试）。连不上时（连接失败、启动超时或 `UNAVAILABLE`），车道关掉这条连接、冷却 30 秒，并结束本轮 pass。冷却期间不查询、也不投递车道命令。所以开发用 Temporal 停掉或地址写错时，每 30 秒最多一次有界尝试、一行错误日志；心跳、readiness 和其他 workspace 的投递节奏都不受影响。车道命令留在 outbox 里，恢复后照常投递。API 关闭时会中止在途的车道启动，不拖住 relay 的排空。
 - **readiness**：车道开启时 `/health/ready` 多一个 `capabilities.dev_fast_lane = {status: not_proven, code: DEV_FAST_LANE_UNATTESTED_ROUTING}`。它永远不会 ok，也不参与整体状态和客户写入准入。巡检工具把它列为非 ok 能力属预期。`/health/build` 报告的仍是 API 自己的受证构建，不代表车道 worker。
-- **证据**：车道时段的观察不能作为 RuntimeEvidence PASS 依据，不能用于 PILOT/GA 晋级。要记录时 `evidence_kind` 以 `dev-fast-lane-` 开头、`environment=development`，正文写明「worker 为源码 unattested，API 为受证镜像」；验证器会拒绝非 development 的车道证据，也拒绝把车道 kind 写进 release chain 的 `required_evidence_kinds`。
+- **证据**：记录工作流来自开发快车道、源码 Worker 和受证 API 的身份以及可观察结果。正式部署要另行验证。
 
 ## 4. 前置
 
 1. 运行中的镜像必须已经包含本功能（含 `DevFastLaneTemporalClient` 的 relay）。首次落地要发布一次镜像并换上；如果主线在那之前带了迁移，按带迁移的换镜像流程走。
 2. 开发用 Temporal 在 loopback 上可达，namespace `default` 存在。
 3. 车道 worktree 从**运行镜像的源提交**创建（`/health/build` 的 `build_sha`），再叠加要测的提交，不要从最新 main 创建：main 若已多出迁移或 schema 改动，车道 worker 会停在 `MIGRATION_REVISION_MISMATCH` 或 `SCHEMA_DIGEST_MISMATCH`。
-4. 在 worktree 里：安装依赖 → `pnpm --filter @global/db generate` → `pnpm --filter @global/api build`。不要往 `apps/api/dist` 放任何 `build-attestation.json`，也不要设 `RUNTIME_IMAGE_REFERENCE`：有回执却不匹配会得到 `BUILD_ATTESTATION_INVALID`，进程按管理态规则停住。
+4. 在 worktree 里：按 [本地起步](../../README.md#本地起步)安装依赖、构建合同、生成 Prisma Client 和构建 API。不要往 `apps/api/dist` 放任何 `build-attestation.json`，也不要设 `RUNTIME_IMAGE_REFERENCE`：有回执却不匹配会得到 `BUILD_ATTESTATION_INVALID`，进程按管理态规则停住。
 
 ## 5. 起车道 worker（先于打开路由）
 
-先起 worker 再开路由：poll 一条空队列没有副作用；反过来，路由开着而 worker 没起，入驻的 understanding 每步都要核验 5 分钟有效的 workspace grant，约 6 分钟后就会因 `EXECUTION_BUDGET_GRANT_EXPIRED` 失败。
+先启动专用 Worker，看到成功取活的日志后再打开路由，避免工作流在无人取活的队列中过期。
 
 1. 环境文件（0600，不进仓库）：取管理态 customer worker 的同一套配置（`backend-runtime.env`、`backend-worker-runtime.env` 与 compose 锚点里的路径变量，容器内路径换成宿主路径），然后：
    - **删掉** `DATABASE_URL`、`RUNTIME_WORKER_LEASE_DATABASE_URL`、`MACHINE_BOOTSTRAP_*`、`TEMPORAL_MACHINE_*`、`TEMPORAL_ADDRESS`、`TEMPORAL_TLS_*`、`GENERIC_OPERATION_ARTIFACT_CLEANUP_S3_*`、`RUNTIME_IMAGE_REFERENCE`；
@@ -104,7 +104,7 @@
      --query "TaskQueue='understanding-dev-fast-lane-<ws>' AND ExecutionStatus='Running'"
    ```
 
-2. 在管理态 runtime 的 compose 插值环境里设 `RUNTIME_DEV_FAST_LANE_WORKSPACE_ID` 与 `RUNTIME_DEV_FAST_LANE_TEMPORAL_ADDRESS`，**只重建 api 服务**（环境变了要重建，不是重启）；worker、platform-worker 不动。两个变量必须一起设、取值合法：API 对不合法的车道配置拒绝启动（进入重启循环，期间所有写入不可用），回退就是删掉这两个变量再重建 api。
+2. 在管理态 runtime 的 compose 插值环境里设 `RUNTIME_DEV_FAST_LANE_WORKSPACE_ID` 与 `RUNTIME_DEV_FAST_LANE_TEMPORAL_ADDRESS`，**只重建 api 服务**（需要重新加载 Compose 环境）。两个变量必须一起设、取值合法：API 对不合法的车道配置拒绝启动（进入重启循环，期间所有写入不可用），回退就是删掉这两个变量再重建 api。
 3. 核验：`/health/build` 仍 `attested: true`；`/health/ready` 仍 `ready`，并出现 `capabilities.dev_fast_lane`；与开关前的快照相比只允许 `ts` 与这个键不同。API 启动日志有一行 `[api] DEV FAST LANE: …`。
 
 ## 7. 验收（有界样本）
@@ -122,13 +122,12 @@
 1. 等测试 workspace 的在途车道 workflow 结束，第 6 节第 1 步的排空检查三项都为 0 才继续。
 2. 从 compose 插值环境里删掉两个变量，只重建 api；核验 `/health/ready` 不再有 `capabilities.dev_fast_lane`。
 3. 按 PID 停车道 worker。不要按命令行 pkill：宿主网络下，管理态容器的 node 进程在宿主进程表里同样可见。
-4. 清理孤儿：车道队列上没人 poll 的 workflow 会在执行超时后结束（发现 run 215 分钟：3 小时准入租约、上游不可用时重试前最长 30 分钟的等待与 5 分钟收尾余量；理解与资格判定 30 分钟），也可以在开发用 Temporal 上直接 terminate。超时或 terminate 都不跑收尾：
+4. 清理孤儿：车道队列上没人 poll 的 workflow 会在执行超时后结束（发现 run 215 分钟：包含上游等待和收尾时间；理解与资格判定 30 分钟），也可以在开发用 Temporal 上直接 terminate。超时或 terminate 都不跑收尾：
    - 对应的 discovery run 会一直是 `RUNNING`。确认没有在跑的 workflow 后，由运维用属主连接把它标为 `FAILED`。不要留着它：换镜像的前置检查会因 `RUNNING` 的 discovery run 拒绝切换。
    - 被丢下的资格判定，关掉车道后用 `POST /icps/:icpId/qualify` 重新触发，它会走管理态。
-   - 被丢下的入驻理解没法补跑：understanding 只在新建公司时触发。
+   - 入驻理解超时后，先读公司状态，再按 OpenAPI 的 understanding retry 接口处理。
 
 ## 10. 与其他操作的关系
 
 - **换后端镜像前先关车道**：换镜像工具会比较切换前后的 readiness，只容忍时间戳不同；切换期间车道状态不同就会在核验一步失败。
-- 车道开着时不要跑不带 workspaceId 的 backlog、external-intent sweep：它们遍历所有 ACTIVE ICP，会在 `understanding` 上用旧代码处理测试 workspace。恢复平台 schedule 前先关车道。
-- 车道 worker 不取机器令牌，不占用 GrowthOS 的机器令牌签发配额；workspace grant 的核验与预留与管理态相同。
+- 运行其他批量入口前核对是否会处理车道工作空间。车道只接收上述三种 Relay 命令。

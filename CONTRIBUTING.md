@@ -1,32 +1,7 @@
-# 贡献指南（团队协作流程）
+# 贡献指南
 
-> 面向 Backend 贡献者。仓库执行规则见 [AGENTS.md](AGENTS.md)。
+先读 [AGENTS.md](AGENTS.md) 和 `/global/AGENTS.md`。按 [工作树手册](docs/backend/worktree-management.md) 核对远端基线、选独立目录并保留他人的工作。改动后按影响执行 [仓内检查](AGENTS.md#开发与检查)。
 
-## 分支
+PR 以 `main` 为 base。标题使用 Conventional Commits 和中文业务摘要，正文使用 [模板](.github/pull_request_template.md)。按 [CI 与发布说明](docs/backend/ci-merge-automation.md) 核对当前提交上的必过检查。合并、审查等级和每日流程类改动合并窗口见 `/global/AGENTS.md` §1。
 
-- `main` 受保护，仓内改动通过 PR 合入。开工和写入检查按 [AGENTS.md](AGENTS.md) §0，分支基线与独立任务工作树按 [worktree 手册](docs/backend/worktree-management.md) 建立。
-- 任务 PR 合入后，按 [清理门](docs/backend/worktree-management.md#4-删除与清理门) 核对本任务的 worktree 与本地分支再清理。保留常驻的 `local-development`。根 checkout 同步独立核对授权，操作见 [根 main 受控跟随](docs/backend/worktree-management.md#22-根-main-受控跟随)。
-
-## 异常恢复审计（先取证，后重做）
-
-重启、目录失联或修改似乎丢失时，冻结原工作树，按 [恢复手册](docs/backend/worktree-management.md#5-异常恢复与取证) 取证并在隔离候选上重放。若任务 UI 仍能展示 diff，按手册追查持久来源。完成三方对账与相关验证后交回恢复结果，checkpoint 提交或推送依任务授权。恢复候选同样适用清理门。
-
-## 提交信息（Conventional Commits）
-
-提交标题用 `type(scope): 摘要`，类型如 `feat`、`fix`、`docs`、`refactor`、`test`、`chore`、`perf`。正文说明缘由和验证结果。
-
-## 本地验证
-
-按 [本地起步](README.md#本地起步) 冻结安装、生成 Prisma Client、构建契约和 API。根据影响范围核对 [数据库 CI 检查](docs/backend/ci-gates.md)、镜像启动和 Temporal Go 编译。契约接入见 [共享契约包](packages/contracts/README.md)。实际 provider、费用和客户数据验证按 AGENTS.md §0 的权限执行。
-
-
-## Pull Request
-
-1. 取得开 PR 授权后以 `main` 为 base，使用 GitHub CLI 时指定 `gh pr create --base main`。遵守 `/global/AGENTS.md` §1 的中文标题、正文及合并规范。填写 [PR 模板](.github/pull_request_template.md)的三个小节，「改了什么」用业务语言开头。候选未齐时可先开草稿。
-2. 按 [CI / 审查与合并流程](docs/backend/ci-merge-automation.md) 核对目标分支生效的必需检查及其在当前 head 的结果。常规 PR 由作者自查 diff。高风险 PR 由不同模型的非作者审查一轮并留确认评论，作者修复发现的问题，由主控核实。
-3. 合并依 `/global/AGENTS.md` §1 及产品负责人对该 PR 的授权执行。按工作区规则复核标题与正文，使用 squash，合并操作不请求删除源分支。发布和部署分别按各自授权办理。
-
-## 合规红线（涉数据源/联系人）
-
-数据分级 🟢公司事实(可商用) / 🟡职能邮箱(ePrivacy) / 🔴人名·联系人(默认隔离 + LIA)。
-抓取守 robots/ToS；「法定公开 ≠ 可自由再分发」。详见 [产品范围](docs/product-scope.md)。
+合入后按 [清理条件](docs/backend/worktree-management.md#4-删除与清理门) 处理本任务 worktree 和分支。发现路径失联或内容疑似丢失时，先按 [取证步骤](docs/backend/worktree-management.md#5-异常恢复与取证) 保全现场。

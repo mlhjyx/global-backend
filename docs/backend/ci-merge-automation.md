@@ -1,6 +1,6 @@
 # CI、合并与镜像发布
 
-PR 的必过检查为 `build · typecheck · test` 与 `gitleaks 密钥扫描`，实际规则由目标分支的 `protect-main` 执行。
+PR 的必过检查为 `build · typecheck · test` 与 `gitleaks 密钥扫描`，实际规则由目标分支的 `protect-main` 执行。`build · typecheck · test` 是 GitHub 规则引用的汇总检查名，仓库 CI 不执行测试套件。
 
 基础 API 构建、lint、G17、OpenAPI 导出一致性和 SaaS 消费面兼容检查每个 PR 都跑。数据库、运行镜像和 Temporal Go 编译按改动路径执行。汇总检查要求基础任务成功，并要求每个条件任务与路径开关一致。推送到 `main` 总是构建运行镜像并刷新 OCI 缓存，手动和定时 CI 执行全部检查。
 
@@ -21,6 +21,12 @@ PR 的必过检查为 `build · typecheck · test` 与 `gitleaks 密钥扫描`�
 ## 镜像发布
 
 - [引擎发布工作流](../../.github/workflows/publish-runtime-image.yml) 在每次 `main` 更新后构建并离线冒烟，通过后将同一镜像按完整提交 SHA 推送到 GHCR；可从 `main` 手动重跑。已存在的 SHA 标签通过镜像和启动检查后复用。
-- [Temporal 平台镜像工作流](../../.github/workflows/publish-temporal-platform-image.yml) 仅从 `main` 手动触发，保留平台部署准入所需的 registry provenance。详见 [Temporal 运维手册](../../infra/temporal-platform/runbook.md#native-publication-and-retained-overlay)。
+- [Temporal 平台镜像工作流](../../.github/workflows/publish-temporal-platform-image.yml) 仅从 `main` 手动触发，保留平台部署准入所需的 registry provenance。详见 [客户 Temporal 运维手册](../../infra/temporal-platform/runbook.md#native-publication-and-retained-overlay)。
 - 工作流摘要记录固定 digest。部署由运维用 `gctl switch-backend ghcr.io/mlhjyx/global-backend:<完整SHA> --note "<原因>"` 决定，命令解析标签并按 digest 钉住部署。
-- 镜像发布移除了发布包、SSH 签名、发布资格演练和人工环境审批。生产部署、Pilot/GA 晋级和实际业务验收各有独立授权。
+- 生产部署和实际业务验收各有独立授权。
+
+## 宿主核验
+
+换镜像前确认发布运行成功、源提交和 registry digest 对得上。带迁移操作时使用镜像源提交的工作树，备份并前向应用迁移，命令参数按工作区 RUNBOOK。切换后核对 API 与客户 Worker 的相同镜像摘要、`/api/v1/health/build` 和 `/api/v1/health/ready`。确认旧 Worker 已停止取活，避免两个制品同时处理同一队列。
+
+回退使用上一个已发布的固定镜像。若数据库前向迁移已使其不兼容，保持暂停并按授权选择前向修复或从备份恢复。

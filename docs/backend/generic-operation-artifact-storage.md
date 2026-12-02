@@ -2,7 +2,7 @@
 
 > 生命周期：`GUIDE`
 
-受管工具的大结果（页面抓取、渲染、HTTP 响应、制裁名单下载）不进数据库，而是作为**产物对象**写进专用 S3 桶（本机是 MinIO，桶 `GENERIC_OPERATION_ARTIFACT_S3_BUCKET`），数据库只存小清单（`generic_operation_artifact`）和闭合引用。本页说明对象怎样寻址、复用时发生什么、两套保留期如何对齐、擦除怎样找到每一个版本，以及哪些失败会留下什么痕迹。代码在 `apps/api/src/durable-results/artifact/`。
+受管工具的大结果（页面抓取、渲染、HTTP 响应、制裁名单下载）不进数据库，而是作为**产物对象**写进专用 S3 桶（本机是 MinIO，桶 `GENERIC_OPERATION_ARTIFACT_S3_BUCKET`），数据库只存小清单（`generic_operation_artifact`）和闭合引用。本页说明对象怎样寻址、复用时发生什么、两套保留期如何对齐、擦除怎样找到每一个版本，以及哪些失败会留下什么痕迹。实现见 [产物存储](../../apps/api/src/durable-results/artifact/)。
 
 ## 1. 寻址与复用
 
@@ -33,7 +33,7 @@ MinIO 的实际删除时刻是 `LastModified + (Days + 1) 天` 向下取整到 U
 复制之后再 HEAD 一次，要求新版本与现有对象的合同**全等**（字节摘要、大小、隐私类、`ContentType`、结果 schema，`sameObjectContract`），任何一项漂移都按 `GENERIC_OPERATION_ARTIFACT_INVALID` 拒绝。返回的 `versionId` 是复制响应里的那个版本（而不是重新 HEAD 看到的当前版本），两次复用并发复制时，每次返回各自创建的版本。
 
 - 复制失败（传输错误、权限）**不让这次操作失败**：对象本身已经校验过，`promote` 返回现有版本，并以固定码 `GENERIC_OPERATION_ARTIFACT_RETENTION_REFRESH_FAILED` 记一条告警（不含端点、key、凭据）。代价是这一行清单可能比对象多活最多一个生命周期日，重放时会按下面第 4 节的 `OBJECT_MISSING` 收口。
-- 不传 `retainUntil` 的调用（只有测试和恢复路径）保持原有「纯复用」语义。
+- 不传 `retainUntil` 的调用（如恢复路径）保持原有「纯复用」语义。
 - 运行账号直连制品桶，可访问各租户的 v2 正式和暂存键、平台公开企业正式键及平台暂存键，以及固定 readiness 前缀。IAM 对正式键要求对应的 `artifact-privacy`，续期复制同样受约束。业务路径的删除和分片中止限于暂存键。运行账号在存储层覆盖所有租户，租户隔离由应用层基于 authority 生成并校验键，以及 SQL 约束和 RLS 共同保证。
 
 ## 3. 擦除对象的所有版本

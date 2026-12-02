@@ -1,125 +1,21 @@
-# AI observability development profile
+# 模型运行观测
 
-> 生命周期：`GUIDE`
-> 生命周期依据：Langfuse 可观测性开发 profile 的使用说明（#302 起）
+Langfuse 是可选的开发观测服务。[Compose profile](../../infra/ai-observability.compose.yml) 使用独立的数据库、Redis、ClickHouse、MinIO 和卷。开发机 UI 绑定 `127.0.0.1:3002`，MinIO 接口和控制台分别绑定 `127.0.0.1:9092` 与 `127.0.0.1:9093`。
 
-Langfuse is an optional, fail-open observer for the Model Execution Runtime. It
-does not provide prompts to production, choose routes, proxy model traffic, or
-participate in BuildRun success. Git remains authoritative for task contracts,
-schemas, prompts, and routes.
+## 本地启停
 
-## Capacity decision
-
-The Ubuntu development host was checked before adding the profile: 60 GiB RAM
-(50 GiB available), 8 GiB swap, and more than 700 GiB free on the system disk.
-That clears Langfuse's published minimums for a single development stack. The
-profile remains opt-in because the web, worker, PostgreSQL, Redis, ClickHouse,
-and MinIO minimums total substantial CPU and memory.
-
-The profile uses independent containers, credentials, volumes, PostgreSQL
-database/user, Redis instance, ClickHouse, and MinIO buckets. It does not reuse
-the business database, Redis data, or Site Builder object bucket. Every exposed
-port is loopback-only:
-
-- Langfuse UI/API: `127.0.0.1:3002`
-- Langfuse MinIO S3 endpoint: `127.0.0.1:9092`
-- Langfuse MinIO console: `127.0.0.1:9093`
-
-## Start and stop
-
-Create the untracked secret file, replacing every placeholder:
+经授权后，在工作树依据 [环境模板](../../infra/ai-observability.env.example) 准备受限权限的 `.secrets/ai-observability.env`，使用项目脚本校验和启停：
 
 ```bash
-mkdir -p .secrets
-cp infra/ai-observability.env.example .secrets/ai-observability.env
-chmod 600 .secrets/ai-observability.env
+DOCKER_CONTEXT=default pnpm infra:ai-observability:config
+DOCKER_CONTEXT=default pnpm infra:ai-observability:up
+DOCKER_CONTEXT=default pnpm infra:ai-observability:stop
 ```
 
-Use URL-safe hexadecimal for the PostgreSQL password because it is interpolated
-into `DATABASE_URL`. Langfuse project credentials must keep their required
-prefixes. Generate independent values locally, for example:
+Compose 插值和应用进程环境分别配置。对需要观测的 API 与客户 Worker，由运行配置注入同一项目的 Langfuse 地址、项目凭据和导出开关。停服务时保留观测卷。
 
-```bash
-openssl rand -hex 32                              # PostgreSQL password
-openssl rand -hex 32                              # encryption key
-pk-lf-$(openssl rand -hex 16)                     # project public key
-sk-lf-$(openssl rand -hex 16)                     # project secret key
-```
+## 导出与保留
 
-Put the generated `pk-lf-...` and `sk-lf-...` values in `LANGFUSE_PUBLIC_KEY`
-and `LANGFUSE_SECRET_KEY`. Compose uses that same pair for headless project
-initialization, so there is no second key pair to drift. Then validate and start
-the profile:
+[模型运行代码](../../apps/api/src/model-runtime/)仅导出允许的 `model.runtime.state` 观测内容。默认记录任务与合同版本、摘要、模型、协议、缓存、用量、校验和有界错误等元数据。受限上下文和原始租户内容须留在业务边界内。
 
-```bash
-docker compose --env-file .secrets/ai-observability.env -p global \
-  -f docker-compose.yml -f infra/ai-observability.compose.yml \
-  --profile ai-observability config --quiet
-docker compose --env-file .secrets/ai-observability.env -p global \
-  -f docker-compose.yml -f infra/ai-observability.compose.yml \
-  --profile ai-observability up -d
-```
-
-Load the same file separately into both application processes. `--env-file`
-configures Compose interpolation only; it does not modify the host API or
-Temporal worker environment. In the API shell:
-
-```bash
-set -a
-. .secrets/ai-observability.env
-set +a
-pnpm --filter @global/api start:dev
-```
-
-Repeat the same three environment-loading lines in a separate worker shell,
-then run `pnpm --filter @global/api worker`. For systemd-managed processes,
-configure the equivalent absolute `EnvironmentFile=` on both the API and worker
-units and restart them instead of sourcing the file in a shell. Confirm both
-processes can reach `LANGFUSE_BASE_URL=http://127.0.0.1:3002` before expecting
-runtime spans.
-
-Stop without deleting volumes:
-
-```bash
-docker compose --env-file .secrets/ai-observability.env -p global \
-  -f docker-compose.yml -f infra/ai-observability.compose.yml \
-  --profile ai-observability stop
-```
-
-Do not use `down -v`; the volumes contain the observability history.
-
-## Data boundary and retention
-
-Runtime export is metadata-first. Prompt and output bodies are disabled by
-default; traces carry task/contract versions, digests, lengths, resolved model,
-protocol, reasoning, cache outcome, hashed request/workspace/execution IDs, usage, validation, repair,
-fallback, and settlement status. Restricted ContextEnvelope segments and raw
-workspace content are never exported.
-
-Only `model.runtime.state` spans are eligible for export. The collector URL is
-loopback-only by default; remote export requires the explicit
-`LANGFUSE_ALLOW_REMOTE_EXPORT=true` policy switch and a separate review.
-
-Headless project initialization requests a 30-day retention period. Langfuse's
-self-hosted retention automation is an Enterprise feature; without that license
-the operator must treat 30 days as a policy target and use a reviewed deletion
-runbook rather than silently assuming data expires. Do not configure generic S3
-lifecycle deletion for the media bucket because it can break Langfuse object
-references.
-
-The application exporter must use a bounded queue and drop with a local warning
-when Langfuse is unavailable. It must never block or fail a model operation.
-
-All Langfuse containers attach only to the internal `ai-observability` network;
-they do not join the business Compose default network. The web process keeps
-the server-side media endpoint at `http://langfuse-minio:9000`. Browser/SDK
-media uploads are outside this metadata-only profile and require a separately
-reviewed externally resolvable MinIO endpoint; do not replace the container's
-internal endpoint with host `localhost`.
-
-## Version provenance
-
-The profile pins Langfuse `4.3.1`, released 2026-08-03. Its ClickHouse version
-matches the official v4 Compose baseline (`25.12`). Before any non-development
-deployment, re-check the current Langfuse release notes and official Compose
-file, then review migrations and resource sizing independently.
+导出器使用有界队列，观测端不可用时丢弃记录并告警，模型业务继续执行。采集地址默认限制回环，远程导出需要 `LANGFUSE_ALLOW_REMOTE_EXPORT` 和单独的权限审批。实际保留期按部署能力核对，媒体桶由 Langfuse 管理对象引用。
