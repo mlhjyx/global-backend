@@ -27,8 +27,8 @@
 
 `GET /discovery-runs/{runId}` 的 `data.stats.queryLoss` 可缺省。旧运行或尚未写入查询统计的运行显示“暂无统计”。新统计只包含计数、来源标识和固定原因码。
 
-- `abandonedQueries` 是已有认领、重试结束且没有成功回执的查询数。冻结计划的全部查询均须有匹配 ACK 或已放弃，至少有一条成功，且放弃比例不超过 Worker 配置 `DISCOVERY_MAX_ABANDONED_QUERY_PERCENT`（0–100 的整数，默认 30）才能归一化。
-- `bySource[]` 按 `sourceClass` 和 `providerKey` 分组。查询级跳过、放弃使用 `providerKey: null`。每行的 `skipped`、`zeroYield`、`abandoned` 是原因码到次数的映射。零产出计一次已返回空结果的提供方调用。跳过按原因分别计查询、提供方调用或页面，不能跨口径相加当作查询数。
+- `abandonedQueries` 是重试结束、缺少成功回执且认领已封存的查询数。冻结计划的全部查询均须有匹配 ACK 或已放弃，至少有一条成功，且放弃比例不超过 Worker 配置 `DISCOVERY_MAX_ABANDONED_QUERY_PERCENT`（0–100 的整数，默认 30）才能归一化。
+- `bySource[]` 按 `sourceClass` 和 `providerKey` 分组。查询级跳过、放弃使用 `providerKey: null`。每行的 `skipped`、`zeroYield`、`abandoned` 是原因码到次数的映射。零产出计一次已返回空结果的提供方调用。跳过按原因分别计查询、提供方调用或页面，不能跨口径相加当作查询数。SaaS 展示时单列路由原因（如 `SOURCE_HINT_EXCLUDED`、`SOURCE_DISABLED`），避免把计划有意排除的来源计入丢失量。
 - `rateLimitDeferrals.requeued` 按 `global / workspace / domain / unknown` 计实际重新排队次数，`recovered`、`dropped` 分别计延后后取回和窗口结束仍未取回的页面数。后者同时出现在 `skipped.RATE_LIMIT_DROPPED`，只算一次。缺失的限流层级计数为零。
 
 ## 事件消费与确认

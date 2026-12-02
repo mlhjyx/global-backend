@@ -391,6 +391,10 @@ function parseDiscoveryQueryReceiptIdentity(args: {
   return { planId: args.planId, queryOrdinal: Number(args.queryOrdinal) };
 }
 
+function discoveryQueryOperation(workspaceId: string, runId: string, operationKey: string) {
+  return { workspaceId, producer: 'discovery.execute_query', subjectId: runId, attemptId: runId, operationKey };
+}
+
 interface LockedDiscoveryRunReceiptState {
   id: string;
   plan_id: string;
@@ -885,13 +889,7 @@ export function createDiscoveryActivities(deps: {
         queryOrdinal: receiptIdentity.queryOrdinal,
         query: normalizedLineageQuery,
       });
-      const operation = {
-        workspaceId: args.workspaceId,
-        producer: 'discovery.execute_query',
-        subjectId: args.runId,
-        attemptId: args.runId,
-        operationKey: queryKey,
-      };
+      const operation = discoveryQueryOperation(args.workspaceId, args.runId, queryKey);
       const admission = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const run = await lockDiscoveryRunReceiptState(tx, { runId: args.runId, planId: receiptIdentity.planId });
         const existing = await tx.executionOperation.findFirst({ where: operation });
@@ -3197,9 +3195,16 @@ export function createDiscoveryActivities(deps: {
         const stats = isPlainRecord(run.stats) ? run.stats : {};
         const loss = queryLossFromStats(stats);
         if (exhausted.length) {
-          // Fence the reported claims in a single statement. RETURNING contains only first
-          // transitions, so an activity retry cannot increment any loss a second time.
           const failedKeys = exhausted.map(q => keys[q.ordinal]!);
+          // A timeout can precede admission. Install the same unique claim while holding
+          // the run lock, so a late first attempt cannot dispatch after this transaction.
+          await tx.executionOperation.createMany({
+            data: failedKeys.map(key => ({
+              ...discoveryQueryOperation(args.workspaceId, args.runId, key), requestSha256: key,
+            })),
+            skipDuplicates: true,
+          });
+          // RETURNING contains only first transitions; retries cannot count a loss twice.
           const closed = await tx.$queryRaw<{ operation_key: string }[]>`
             UPDATE public.execution_operation SET state = 'ABANDONED'
             WHERE workspace_id = ${args.workspaceId}::uuid AND subject_id = ${args.runId}::uuid
