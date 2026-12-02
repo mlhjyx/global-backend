@@ -11,6 +11,7 @@ import { MAX_RUN_ENRICH_COMPANIES } from '../discovery/execution-envelope';
 import {
   STREAMING_L2_PARALLEL_CONCURRENCY,
   STREAMING_L2_PARALLEL_PATCH_ID,
+  STREAMING_L2_PRIORITY_PATCH,
 } from './discovery.streaming-knobs';
 import type { QualifyActivities } from './qualify.activities';
 import type { DiscoveryActivities } from './discovery.activities';
@@ -37,7 +38,7 @@ const l2Activities = proxyActivities<
   Pick<DiscoveryActivities, 'registerWatchesForRun'> & Pick<QualifyActivities, 'refreshStreamingL2Lead'> &
     Pick<
       StreamingDiscoveryActivities,
-      'startStreamingL2Stage' | 'enrichStreamingTopKCompany' | 'completeStreamingL2Stage'
+      'readAcceptedL2Companies' | 'startStreamingL2Stage' | 'enrichStreamingTopKCompany' | 'completeStreamingL2Stage'
     >
 >({
   startToCloseTimeout: '15 minutes',
@@ -66,6 +67,7 @@ export async function streamingL2EnrichmentWorkflow(
   };
   const usesParallelPool = patched(STREAMING_L2_PARALLEL_PATCH_ID);
   const refreshLead = patched('streaming-l2-refresh-qualified-lead-v1');
+  const priorityPool = patched(STREAMING_L2_PRIORITY_PATCH);
   const defaultConcurrency = usesParallelPool ? STREAMING_L2_PARALLEL_CONCURRENCY : 2;
   const concurrency = Math.max(
     1,
@@ -97,7 +99,37 @@ export async function streamingL2EnrichmentWorkflow(
       selectedCount: topK.length,
     });
 
-    if (usesParallelPool) {
+    if (priorityPool) {
+      // Keep the original score/verdict order and paid-slot allocation. Only move a
+      // newly accepted company ahead of other pending work at the next free slot.
+      const pending = topK.map((candidate, index) => ({ candidate, index }));
+      const running = new Set<Promise<void>>();
+      let fatal: { error: unknown } | undefined;
+      try {
+        while (pending.length && !fatal) {
+          const accepted = new Set(await l2Activities.readAcceptedL2Companies({
+            ...authority, runId: input.runId, icpId: input.icpId,
+            companyIds: pending.map(item => item.candidate.companyId),
+          }));
+          while (pending.length && running.size < concurrency && !fatal) {
+            const firstAccepted = pending.findIndex(item => accepted.has(item.candidate.companyId));
+            const [{ candidate, index }] = pending.splice(Math.max(firstAccepted, 0), 1);
+            const job = enrich(candidate, index).then(result => {
+              enriched++;
+              contactsFound += result.contactsCreated;
+            }, error => {
+              if (isCancellation(error) || isExecutionControlError(error)) fatal ??= { error };
+              else failed++;
+            }).finally(() => running.delete(job));
+            running.add(job);
+          }
+          if (running.size) await Promise.race(running);
+        }
+      } finally {
+        await Promise.all(running);
+      }
+      if (fatal) throw fatal.error;
+    } else if (usesParallelPool) {
       let nextIndex = 0;
       let fatalError: unknown = null;
       const workerCount = Math.min(concurrency, topK.length);

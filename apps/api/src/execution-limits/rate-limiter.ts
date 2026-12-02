@@ -18,8 +18,8 @@ export interface RateLimitSpec {
 
 export interface RateLimitStore {
   configure(toolId: string, rps: number, concurrency: number): void | Promise<void>;
-  acquire(toolId: string, nowMs?: number, workspaceId?: string): Promise<() => void | Promise<void>>;
-  respectDomainDelay(domain: string, delayMs: number, nowMs?: number): Promise<void>;
+  acquire(toolId: string, nowMs?: number, workspaceId?: string, signal?: AbortSignal): Promise<() => void | Promise<void>>;
+  respectDomainDelay(domain: string, delayMs: number, nowMs?: number, signal?: AbortSignal): Promise<void>;
 }
 
 /** Process-local implementation for explicit unit-test injection only. */

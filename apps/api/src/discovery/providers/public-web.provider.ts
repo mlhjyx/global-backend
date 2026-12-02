@@ -1,3 +1,6 @@
+import { withContactRenderBudget } from '../../execution-limits/contact-source-clock';
+import { hasContactForm } from '../website-profile/contact-paths';
+import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import type { DiscoveryProviderResultItem } from '../provider-contract';
 import { keepControlledTerms } from '../source-payload-mapping';
 import { anchorProductSearch, productSearchAnchors, supplementarySearchAnchors } from '../product-intent';
@@ -53,7 +56,7 @@ import type { PublicContact } from '../../adapters/contact-extractor';
 import type { HttpGetInput, HttpGetOutput } from '../../tools/source-tools';
 import type { ContactDiscoveryContext } from '../provider-contract';
 import { linkedCompanyPdfs, officialContactPage } from './official-contact-page';
-import { isCompanyWebsitePageUrl, rankLegalPageLinks, legalPageCandidates } from '../impressum/find-legal-pages';
+import { isCompanyWebsitePageUrl, isStrictContactPageUrl, rankLegalPageLinks, legalPageCandidates } from '../impressum/find-legal-pages';
 import { collectCompanyChannels, type ImpressumPage } from '../impressum/collect-company-channels';
 import { stripHtml } from '../impressum/impressum-extract';
 import { isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
@@ -570,28 +573,22 @@ export class PublicWebDiscoveryProvider
     if (!company.domain) return { contacts: [], costCents: 0 };
     if (!this.deps.broker) return { contacts: [], costCents: 0 }; // fail-closed：无闸门不出网
     const base = `https://${company.domain}/`;
-    const crawl = (url: string, contactCacheOnly?: true) =>
-      this.deps.broker!.invoke<{ url: string; contactCacheOnly?: true }, CrawlResult>('crawl4ai.fetch', { url, contactCacheOnly }, {
-        // 显式限定为获客用途，供来源策略核对。
-        ...this.toolCtx(ctx, 'contact.find_decision_makers'),
-        purpose: ['discovery', 'enrichment'],
-      },
-      );
-    // A1：Impressum/联系页取**渲染后 HTML**（JSON-LD contactPoint、cfemail 只在 HTML 面；
-    // crawl4ai.render 内置 robots 强制）。渲染失败回退 markdown fetch。
-    const render = (url: string) =>
+    const toolCtx = { ...this.toolCtx(ctx, 'contact.find_decision_makers'), purpose: ['discovery', 'enrichment'] };
+    const crawl = (url: string, contactCacheOnly?: true) => {
+      const invoke = (signal?: AbortSignal) => this.deps.broker!.invoke<{ url: string; contactCacheOnly?: true }, CrawlResult>(
+        'crawl4ai.fetch', { url, contactCacheOnly }, { ...toolCtx, signal });
+      return contactCacheOnly ? invoke(ctx.signal) : withContactRenderBudget(ctx.signal, invoke);
+    };
+    const render = (url: string) => withContactRenderBudget(ctx.signal, signal =>
       this.deps.broker!.invoke<{ url: string }, { url: string; html: string; robotsBlocked?: boolean }>(
-        'crawl4ai.render', { url }, {
-          ...this.toolCtx(ctx, 'contact.find_decision_makers'),
-          purpose: ['discovery', 'enrichment'],
-        },
-      );
+        'crawl4ai.render', { url }, { ...toolCtx, signal }));
     const pages: { url: string; text: string; html?: string }[] = [];
     const channelPages: ImpressumPage[] = [];
     const directoryEvidence: Array<{ url: string; text: string }> = [];
     const observedLinks = new Set<string>();
     const cached = context?.cachedPages;
     for (const url of (cached?.companyPages ?? []).slice(0, 16)) {
+      if (ctx.signal?.aborted) break;
       const kind = rankLegalPageLinks([url])[0]?.kind ?? 'about';
       try {
         const result = await crawl(url, true);
@@ -601,6 +598,7 @@ export class PublicWebDiscoveryProvider
       }
     }
     for (const url of (cached?.directoryPages ?? []).slice(0, 4)) {
+      if (ctx.signal?.aborted) break;
       try {
         const result = await crawl(url, true);
         if (result.data.text) directoryEvidence.push({ url, text: result.data.text });
@@ -608,10 +606,12 @@ export class PublicWebDiscoveryProvider
         if (isExecutionControlError(error)) throw error;
       }
     }
+    const missing = new Set<string>();
     const readOfficial = async (url: string) => {
       try {
         const { data } = await this.deps.broker!.invoke<HttpGetInput, HttpGetOutput>('http.get',
           { url, respectRobots: true }, { ...this.toolCtx(ctx, 'contact.find_decision_makers'), purpose: ['discovery', 'enrichment'] });
+        if (data.blocked || data.status === 404 || data.status === 410) missing.add(url);
         if (data.ok && !data.blocked && data.finalUrl && isCompanyWebsitePageUrl(data.finalUrl, company.domain!) &&
             /<(?:html|body|head|!doctype)\b/iu.test(data.text)) {
           const page = officialContactPage(data.text, data.finalUrl, company.domain!);
@@ -619,35 +619,61 @@ export class PublicWebDiscoveryProvider
           return page;
         }
       } catch (error) {
-        if (isExecutionControlError(error)) throw error;
+        if (!isPublicHttpTransportFailure(error) && isExecutionControlError(error)) throw error;
       }
       return null;
     };
     try {
       const homeUrl = cached?.companyPages.find(url => isCompanyWebsitePageUrl(url, company.domain!) && new URL(url).pathname === '/') ?? base;
-      const home = await crawl(homeUrl);
-      const homeText = home.data.text.slice(0, 40_000);
-      pages.push({ url: homeUrl, text: homeText });
-      const homePage = await readOfficial(homeUrl);
-      if (homePage) channelPages.push({ ...homePage, kind: 'about' });
+      const cachedHome = channelPages.find(page => page.url === homeUrl);
+      let homeText = ctx.signal ? cachedHome?.text ?? '' : (await crawl(homeUrl)).data.text;
+      let homePage = await readOfficial(homeUrl);
+      if (ctx.signal && !homePage && !missing.has(homeUrl)) {
+        const alt = new URL(homeUrl);
+        alt.hostname = alt.hostname.startsWith('www.') ? alt.hostname.slice(4) : 'www.' + alt.hostname;
+        homePage = await readOfficial(alt.href);
+      }
+      if (homePage) {
+        channelPages.push({ ...homePage, kind: 'about' });
+        pages.push(homePage);
+        if (!homeText) homeText = homePage.text;
+      }
+      pages.push({ url: homeUrl, text: homeText.slice(0, 40_000) });
       for (const link of extractSameSiteLinks(homeText, homeUrl)) observedLinks.add(link);
-      const legal = legalPageCandidates(homeUrl, [...observedLinks], {
+      const legal = legalPageCandidates(homePage?.url ?? homeUrl, [...observedLinks], {
         maxPages: MAX_PUBLIC_WEB_CONTACT_LINKED_PAGES,
       }).filter((candidate) => !isPdfDocumentUrl(candidate.url));
       const supplemental = [...observedLinks].filter(url => {
         const path = new URL(url).pathname;
         return /\/(?:contact-[a-z]+(?:\/regional-centres)?|(?:[a-z-]+-)?terms-and-conditions)\/?$/iu.test(path);
       }).map(url => ({ url, kind: /terms-and-conditions/iu.test(url) ? 'impressum' as const : 'contact' as const }));
-      const candidates = [...new Map([...legal.filter(page => observedLinks.has(page.url)), ...supplemental, ...legal]
+      // Probe published and previously observed contact pages before generic legal paths.
+      // Cached Markdown can identify a contact page but only HTML can attest its form.
+      const contactLinks = [...observedLinks, ...(cached?.companyPages ?? [])]
+        .filter(url => isCompanyWebsitePageUrl(url, company.domain!) && isStrictContactPageUrl(url))
+        .map(url => ({ url, kind: 'contact' as const }));
+      const candidates = [...new Map([...contactLinks, ...legal.filter(page => observedLinks.has(page.url)), ...supplemental, ...legal]
         .map(page => [page.url, page])).values()].slice(0, MAX_PUBLIC_WEB_CONTACT_LINKED_PAGES);
+      const needsRender: Array<Pick<(typeof candidates)[number], 'url' | 'kind'>> = [];
       for (const candidate of candidates) {
+        if (ctx.signal?.aborted) break;
+        const official = await readOfficial(candidate.url);
+        if (official) {
+          pages.push(official);
+          channelPages.push({ ...official, kind: candidate.kind });
+          if (official.text.trim().length >= 300 && (candidate.kind !== 'contact' || hasContactForm(official.html))) continue;
+        }
+        if (!missing.has(candidate.url)) needsRender.push(candidate);
+      }
+      if (ctx.signal && !homeText.trim() && !missing.has(homeUrl)) needsRender.push({ url: homeUrl, kind: 'about' });
+      // Published links and verified cached paths take precedence over guessed paths.
+      const known = new Set([...observedLinks, ...(cached?.companyPages ?? []), homeUrl]);
+      const hasPublishedContact = channelPages.some(page => page.kind === 'contact' && page.html && hasContactForm(page.html));
+      // Capture the other contact pages before waiting for an optional JS render.
+      for (const candidate of needsRender) {
+        if (ctx.signal?.aborted) break;
+        if (ctx.signal && hasPublishedContact && !known.has(candidate.url)) continue;
         try {
-          const official = await readOfficial(candidate.url);
-          if (official && official.text.trim().length >= 300) {
-            pages.push({ url: official.url, text: official.text });
-            channelPages.push({ ...official, kind: candidate.kind });
-            continue;
-          }
           const rendered = await render(candidate.url);
           if (rendered.data.robotsBlocked || isCrawl4aiRenderEmptyHtml(rendered.data.html)) {
             throw new Error('render unavailable');
@@ -704,6 +730,7 @@ export class PublicWebDiscoveryProvider
       if (isExecutionControlError(error)) throw error;
     }
     for (const url of linkedCompanyPdfs([...observedLinks], company.domain)) {
+      if (ctx.signal?.aborted) break;
       try {
         const result = await crawl(url);
         if (result.data.text) channelPages.push({ url, text: result.data.text, kind: 'about', document: true });

@@ -1,3 +1,5 @@
+import { captureCompanyContactNavigation } from '../../adapters/company-contact-navigation';
+import { extractHttpFirstPageFromHtml } from '../../adapters/http-first-fetch';
 /**
  * 决策人抓页多语种固定路径与 HTTP-first 快速探测辅助（Batch 1.4-D）。
  *
@@ -104,7 +106,7 @@ export async function probeSitemapPeopleUrls(
     const res = await broker.invoke<
       { url: string },
       { status?: number; ok?: boolean; text?: string }
-    >('http.get', { url: `https://${host}/sitemap.xml` }, toolCtx);
+    >('http.get', { url: `https://${host}/sitemap.xml`, ...(toolCtx.signal ? { respectRobots: true } : {}) }, toolCtx);
     const status = res.data?.status ?? 0;
     if (status < 200 || status >= 300 || !res.data?.text) return [];
     return extractPeopleUrlsFromSitemapXml(res.data.text, host, scoreUrl);
@@ -124,12 +126,13 @@ export async function probeGuessedPeoplePageHttpFirst(
   broker: ExecutionBroker,
   url: string,
   toolCtx: ToolContext,
+  useNavigationRecipe = false,
 ): Promise<GuessedPageProbeResult> {
   try {
     const res = await broker.invoke<
       { url: string },
       { status?: number; ok?: boolean; text?: string; finalUrl?: string }
-    >('http.get', { url }, toolCtx);
+    >('http.get', { url, ...(toolCtx.signal ? { respectRobots: true } : {}) }, toolCtx);
     const status = res.data?.status ?? 0;
     if (status === 400 || status === 404 || status === 410) {
       return { kind: 'skip_not_found' };
@@ -139,6 +142,10 @@ export async function probeGuessedPeoplePageHttpFirst(
         return { kind: 'fallback_browser' };
       }
       const html = (res.data.text ?? '').slice(0, 300_000);
+      if (useNavigationRecipe) {
+        const page = extractHttpFirstPageFromHtml(html, res.data.finalUrl, { captureNavigation: captureCompanyContactNavigation });
+        if (page) return { kind: 'text', text: page.markdown.slice(0, 30_000) };
+      }
       const visible = stripHtmlToVisibleText(html);
       if (visible.length >= httpFirstMinChars()) {
         const mailto = websiteHtmlEmailLinks(html).join('\n');

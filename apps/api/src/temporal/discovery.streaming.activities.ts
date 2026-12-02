@@ -733,6 +733,22 @@ export function createStreamingDiscoveryActivities(deps: {
       });
     },
 
+    async readAcceptedL2Companies(args: StreamingAuthorityInput & {
+      runId: string; icpId: string; companyIds: string[];
+    }): Promise<string[]> {
+      await requireRun(args);
+      if (args.companyIds.length > MAX_STREAMING_L1_COMPANIES) throw new Error('L2_CANDIDATE_LIMIT');
+      const leads = await deps.prisma.withWorkspace(args.workspaceId, tx => tx.lead.findMany({
+        where: {
+          workspaceId: args.workspaceId, icpId: args.icpId, canonicalCompanyId: { in: args.companyIds },
+          status: { in: ['QUALIFIED', 'CONTACTED', 'CONVERTED'] },
+          decisions: { some: { action: 'accept', workspaceId: args.workspaceId } },
+        },
+        select: { canonicalCompanyId: true },
+      }));
+      return leads.map(lead => lead.canonicalCompanyId);
+    },
+
     async startStreamingL2Stage(
       args: StreamingAuthorityInput & {
         runId: string;
@@ -847,6 +863,7 @@ export function createStreamingDiscoveryActivities(deps: {
                   companyId: args.companyId,
                   lawfulBasis: stamped,
                   context,
+                  l2: { attempt: heartbeat.context?.info.attempt ?? 1, cancellation: heartbeat.context?.cancellationSignal },
                   audit: {
                     actorId: 'streaming-worker',
                     actorKind: 'system',

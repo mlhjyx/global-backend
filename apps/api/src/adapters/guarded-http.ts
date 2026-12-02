@@ -81,6 +81,8 @@ export type PinnedHttpExecutor = (
 ) => Promise<PinnedHttpResult>;
 
 export interface PublicHttpDependencies {
+  beforeRedirect?: (nextUrl: string) => Promise<void>;
+  signal?: AbortSignal;
   resolver?: PublicUrlResolver;
   executePinned?: PinnedHttpExecutor;
   /** Acquisition suppression admission, rechecked before DNS and every wire hop. */
@@ -117,11 +119,15 @@ export function isExternalHttpPhysicalWireDeniedError(
   );
 }
 
-async function assertExternalHttpActionAuthorized(authorizeExternalAction?: () => Promise<boolean>): Promise<void> {
+async function assertExternalHttpActionAuthorized(authorizeExternalAction?: () => Promise<boolean>, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   if (!authorizeExternalAction) return;
   try {
-    if ((await authorizeExternalAction()) === true) return;
+    const allowed = await authorizeExternalAction();
+    signal?.throwIfAborted();
+    if (allowed === true) return;
   } catch (cause) {
+    signal?.throwIfAborted();
     throw new ExternalHttpActionDeniedError({ cause });
   }
   throw new ExternalHttpActionDeniedError();
@@ -404,11 +410,14 @@ export async function requestPublicHttp(
     if (hopTimeoutMs <= 0) {
       throw new Error('public_http_timeout');
     }
-    await assertExternalHttpActionAuthorized(dependencies.authorizeExternalAction);
+    dependencies.signal?.throwIfAborted();
+    await assertExternalHttpActionAuthorized(dependencies.authorizeExternalAction, dependencies.signal);
     const target = await resolver(current);
-    await assertExternalHttpActionAuthorized(dependencies.authorizeExternalAction);
+    await assertExternalHttpActionAuthorized(dependencies.authorizeExternalAction, dependencies.signal);
     await assertPhysicalWireAuthorized(dependencies.beforePhysicalWire);
-    const executePhysicalWire = (signal?: AbortSignal) => {
+    const executePhysicalWire = (wireSignal?: AbortSignal) => {
+      const signal = wireSignal && dependencies.signal
+        ? AbortSignal.any([wireSignal, dependencies.signal]) : wireSignal ?? dependencies.signal;
       signal?.throwIfAborted();
       return execute(target, {
         ...effective,
@@ -448,6 +457,7 @@ export async function requestPublicHttp(
     } catch {
       throw new EgressBlockedError('invalid_redirect');
     }
+    await dependencies.beforeRedirect?.(current);
   }
 
   throw new EgressBlockedError('too_many_redirects');

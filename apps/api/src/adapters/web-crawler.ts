@@ -146,6 +146,7 @@ export async function crawlUrl(
   dispatchPhysicalWire?: DispatchPhysicalWire,
   workspaceId?: string,
   semaphore: TenantConcurrencySemaphore = getCrawl4aiTenantSemaphore(),
+  signal?: AbortSignal,
 ): Promise<CrawlResult> {
   await authorizeExternalAction?.();
   const target = await resolveUrl(url);
@@ -153,7 +154,8 @@ export async function crawlUrl(
   const token = process.env.CRAWLER_TOKEN ?? "";
   await authorizeExternalAction?.();
   await beforePhysicalWire?.();
-  const executePhysicalWire = async () => {
+  const executePhysicalWire = async (wireSignal?: AbortSignal) => {
+    const timeout = AbortSignal.timeout(CRAWL4AI_REQUEST_TIMEOUT_MS);
     const res = await fetch(`${base}/md`, {
       method: "POST",
       redirect: "error",
@@ -165,7 +167,7 @@ export async function crawlUrl(
         url: target.url.toString(),
         f: CRAWL4AI_MD_FILTER_MODE,
       }),
-      signal: AbortSignal.timeout(CRAWL4AI_REQUEST_TIMEOUT_MS),
+      signal: AbortSignal.any([timeout, ...(signal ? [signal] : []), ...(wireSignal ? [wireSignal] : [])]),
     });
     const responseBytes = await readFetchResponseBodyBounded(
       res,
@@ -180,6 +182,7 @@ export async function crawlUrl(
       dispatchPhysicalWire
         ? dispatchPhysicalWire(executePhysicalWire)
         : executePhysicalWire(),
+    signal,
   );
   if (!res.ok) throw new Error(`crawler ${res.status}`);
   const json = decodeJsonBytes<{ markdown?: string; success?: boolean }>(
@@ -282,6 +285,7 @@ export async function crawlHtml(
   workspaceId?: string,
   semaphore: TenantConcurrencySemaphore = getCrawl4aiTenantSemaphore(),
   renderOptions?: CrawlHtmlRenderOptions,
+  signal?: AbortSignal,
 ): Promise<CrawlHtmlResult> {
   await authorizeExternalAction?.();
   const target = await resolveUrl(url);
@@ -322,6 +326,7 @@ export async function crawlHtml(
       dispatchPhysicalWire
         ? dispatchPhysicalWire(executePhysicalWire)
         : executePhysicalWire(),
+    signal,
   );
   if (!res.ok) throw new Error(`crawler ${res.status}`);
   const data = decodeJsonBytes<{

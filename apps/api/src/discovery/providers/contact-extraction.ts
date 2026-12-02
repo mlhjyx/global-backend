@@ -1,3 +1,5 @@
+import { TenantConcurrencySemaphore } from '../../runtime/tenant-concurrency-semaphore';
+import { L2_CONTACT_MODEL_CONCURRENCY } from '../../execution-limits/execution-envelope';
 import { ModelGateway } from '../../model-gateway/model-gateway';
 import {
   withUntrustedWebContentGuard,
@@ -13,6 +15,13 @@ import { stripAcademicTitles } from '../person-name';
  * 社媒工共用）。prompt 骨架、durable schema 与失败语义只有这一份——两处调用方各自从
  * task registry 取契约并传进来，页面类型由 label 区分（"企业页面文本"/"社媒公开个人页文本"）。
  */
+
+// Before source fan-out a four-company L2 pool could have four models on the wire.
+// Keep that per-worker ceiling across decision-maker and social calls, including fallback.
+const l2ModelSlots = new TenantConcurrencySemaphore({
+  name: 'l2-contact-model', perTenantLimit: L2_CONTACT_MODEL_CONCURRENCY,
+  globalLimit: L2_CONTACT_MODEL_CONCURRENCY, acquireTimeoutMs: 0,
+});
 
 interface ExtractedPeople {
   people?: {
@@ -116,9 +125,10 @@ export async function extractPeopleFromPage(
           ...(page.companyDomain ? { domain: page.companyDomain } : {}),
         })}\n`
       : '';
-  const result = await executeStructuredTaskWithRuntime<ExtractedPeople>(
+  const extract = () => executeStructuredTaskWithRuntime<ExtractedPeople>(
     gateway,
     {
+      signal: ctx.signal,
       task: contract?.id ?? 'contact.find_decision_makers',
       prompt:
         `${targetCompanyLine}` +
@@ -134,6 +144,7 @@ export async function extractPeopleFromPage(
     { ...ctx, durableResultSchema: 'contact-decision-makers/v1' },
     { telemetry },
   );
+  const result = ctx.signal ? await l2ModelSlots.withTenantSlot(ctx.workspaceId, extract, ctx.signal) : await extract();
   const people: ExtractedPerson[] = [];
   for (const person of result.data?.people ?? []) {
     const name = cleanPersonName(person.full_name ?? '');

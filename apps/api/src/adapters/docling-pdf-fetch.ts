@@ -26,6 +26,7 @@ const PDF_FETCH_UA =
   'Mozilla/5.0 (compatible; GlobalBot/1.0; +https://global-backend.example/bot)';
 
 export interface PdfExtractionInput {
+  readonly signal?: AbortSignal;
   readonly url: string;
   readonly filename: string;
   readonly bytes: Buffer;
@@ -129,7 +130,7 @@ export async function extractPdfMarkdownWithDocling(
         redirect: 'error',
         headers,
         body,
-        signal: AbortSignal.timeout(DOCLING_PDF_TIMEOUT_MS),
+        signal: input.signal ? AbortSignal.any([input.signal, AbortSignal.timeout(DOCLING_PDF_TIMEOUT_MS)]) : AbortSignal.timeout(DOCLING_PDF_TIMEOUT_MS),
       });
       if (!res.ok) return null;
       const responseBytes = await readFetchResponseBodyBounded(
@@ -145,7 +146,7 @@ export async function extractPdfMarkdownWithDocling(
         ? parsed.document.md_content.trim()
         : '';
       return markdown.length > 0 ? markdown : null;
-    });
+    }, input.signal);
   } catch {
     return null;
   }
@@ -166,6 +167,7 @@ export interface FetchPdfViaDoclingOptions {
   readonly checkRedirectAllowed?: (finalUrl: string) => Promise<boolean>;
   readonly onRobotsRedirectBlocked?: (finalUrl: string) => never;
   readonly hooks?: {
+    signal?: AbortSignal;
     authorizeExternalAction?: () => Promise<boolean>;
     beforePhysicalWire?: () => Promise<void>;
   };
@@ -203,6 +205,7 @@ export async function fetchPdfViaDocling(
     },
     options.hooks
       ? {
+          signal: options.hooks.signal,
           authorizeExternalAction: options.hooks.authorizeExternalAction,
           beforePhysicalWire: options.hooks.beforePhysicalWire,
         }
@@ -225,6 +228,7 @@ export async function fetchPdfViaDocling(
     url: res.finalUrl || url,
     filename,
     bytes: res.body,
+    signal: options.hooks?.signal,
     workspaceId: options.workspaceId,
   });
   return markdown ? buildPdfMarkdownPage(markdown, filename) : null;

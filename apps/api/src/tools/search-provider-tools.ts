@@ -688,7 +688,7 @@ export function createSocialSerperSearchTool(
       const response = await dependencies.serperSearch(
         { query, num, gl: input.gl, hl: input.hl, includeSnippet: true },
         {
-          apiKey,
+          apiKey, signal: ctx.signal,
           beforeRequest: async () => {
             await assertToolExternalActionAuthorized(ctx);
             await ctx.beforePhysicalWire?.();
@@ -756,7 +756,7 @@ export function createSocialExaPeopleTool(
       const response = await dependencies.exaSearch(
         { query, numResults, includeDomains: input.includeDomains, category: 'people' },
         {
-          apiKey,
+          apiKey, signal: ctx.signal,
           beforeRequest: async () => {
             await assertToolExternalActionAuthorized(ctx);
             await ctx.beforePhysicalWire?.();

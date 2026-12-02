@@ -1,3 +1,4 @@
+import { isContactSourceTimeout, withContactRenderBudget } from '../../execution-limits/contact-source-clock';
 import { collectWebsitePersonalEmails, matchWebsiteMailbox } from './website-mailbox';
 import { createHash } from 'node:crypto';
 import { ModelGateway } from '../../model-gateway/model-gateway';
@@ -37,6 +38,7 @@ import {
   fixedPathsForCompany,
   probeGuessedPeoplePageHttpFirst,
   probeSitemapPeopleUrls,
+  stripHtmlToVisibleText,
   toggleWwwHost,
 } from './decision-maker-paths';
 
@@ -50,20 +52,13 @@ function hasPeopleText(text: string | null): text is string {
 }
 
 /** 人物页优先级（Impressum/法律声明最高；然后管理层/团队/关于/联系，兼容德/意/西/法/葡/荷/英/日/韩）。 */
-const PEOPLE_PATTERNS: { re: RegExp; w: number }[] = [
-  {
-    re: /management|leadership|vorstand|gesch(ae|ä)ftsf(ue|ü)hr|gesch(ae|ä)ftsleitung|executive|board|direktion|direzione|dirigenza|direccion/i,
-    w: 95,
-  },
-  {
-    re: /team|ansprechpartner|mitarbeiter|our-?people|\/people|\/staff|equipo|equipe|persone/i,
-    w: 85,
-  },
-  {
-    re: /(ueber|über)-?uns|about-?us|\/about|unternehmen|chi-siamo|azienda|quienes-somos|a-propos|over-ons|\/sobre|empresa/i,
-    w: 70,
-  },
-  { re: /kontakt|\/contact|contatti|contacto|contato/i, w: 60 },
+// Score complete navigation labels or path segments. Product slugs such as
+// "condensate-management" describe equipment even when the host is a buyer.
+const PEOPLE_PATTERNS = [
+  { re: /^(?:(?:our |senior |executive |corporate )?(?:management|leadership)(?: team| board)?|(?:our )?executives?|board(?: of directors)?|vorstand|geschäftsführ(?:er|ung)|geschaeftsfuehr(?:er|ung)|geschäftsleitung|geschaeftsleitung|direktion|direzione|dirigenza|dirección|direccion)$/iu, w: 95 },
+  { re: /^(?:(?:our |meet (?:the |our )?)?(?:team|people|staff)|ansprechpartner|mitarbeiter|equipo|équipe|equipe|persone)$/iu, w: 85 },
+  { re: /^(?:about(?: us)?|who we are|our company|branches|company profile|über uns|ueber uns|unternehmen|chi siamo|azienda|quienes somos|a propos|à propos|over ons|sobre(?: nós)?|empresa)$/iu, w: 70 },
+  { re: /^(?:kontakt|contact(?: us)?|contatti|contacto|contato)$/iu, w: 60 },
 ];
 
 /**
@@ -76,9 +71,9 @@ const PEOPLE_PATTERNS: { re: RegExp; w: number }[] = [
  */
 const MAX_ANCHOR_HTML_CHARS = 1_000_000;
 
-export function extractAnchorsFromHtml(html: string, baseUrl: string): string[] {
+function peopleNavigation(html: string, baseUrl: string) {
   const base = new URL(baseUrl);
-  const anchorsByKey = new Map<string, string>();
+  const anchorsByKey = new Map<string, { url: string; w: number }>();
   // 线性扫描：逐标签找 `<a` → 最近的 `>`，属性正则在单个标签内跑。
   // 正则 `[^>]*` 在未闭合/恶意的 3MB 页面上是 O(n²)（实测 384KB 即 ~66s），
   // 会把事件循环卡死——不可信的抓取结果不能走回溯正则。
@@ -111,14 +106,19 @@ export function extractAnchorsFromHtml(html: string, baseUrl: string): string[] 
       if (!key || key === baseUrl.replace(/\/$/, '')) continue;
       // 同一页的两种写法都出现时优先带尾斜杠的形态（Map 保持首次出现的顺序）。
       const existing = anchorsByKey.get(key);
-      if (existing === undefined || (href.endsWith('/') && !existing.endsWith('/'))) {
-        anchorsByKey.set(key, href);
-      }
+      const label = bounded.slice(end + 1, end + 321).split(/<\/a\s*>|<a\s/iu, 1)[0]!.replace(/<[^>]*>/gu, ' ');
+      const w = scorePeoplePageUrl(href, label);
+      const preferred = existing && (!href.endsWith('/') || existing.url.endsWith('/')) ? existing.url : href;
+      anchorsByKey.set(key, { url: preferred, w: Math.max(existing?.w ?? 0, w) });
     } catch {
       // unparseable href — ignore
     }
   }
   return [...anchorsByKey.values()];
+}
+
+export function extractAnchorsFromHtml(html: string, baseUrl: string): string[] {
+  return peopleNavigation(html, baseUrl).map(item => item.url);
 }
 
 /** 两个主机是否同一可注册域（末两段，忽略 www 大小写）：停车页/过期域名的跨站
@@ -130,11 +130,16 @@ export function sameRegistrableHost(a: string, b: string): boolean {
 }
 
 /** 人物页优先级打分（纯函数，可测）：Impressum > 管理层 > 团队 > 关于 > 联系。0 = 非人物页。 */
-export function scorePeoplePageUrl(url: string): number {
+export function scorePeoplePageUrl(url: string, label = ''): number {
   if (isStatutoryDisclosurePageUrl(url)) return 100;
-  let w = 0;
-  for (const { re, w: pw } of PEOPLE_PATTERNS) if (re.test(url)) w = Math.max(w, pw);
-  return w;
+  let segments: string[];
+  try {
+    segments = new URL(url, 'https://company.invalid').pathname.split('/').filter(Boolean).map(segment =>
+      decodeURIComponent(segment).replace(/\.(?:html?|php|aspx?)$/iu, '').replace(/[-_]+/gu, ' ').toLowerCase());
+  } catch { return 0; }
+  if (segments.some(segment => /^(?:products?|product categor(?:y|ies)|catalog(?:ue)?|collections?|shop|services?|industries|careers?|privacy)$/u.test(segment))) return 0;
+  const texts = [segments.at(-1) ?? '', label.replace(/\s+/gu, ' ').trim()];
+  return PEOPLE_PATTERNS.find(({ re }) => texts.some(text => re.test(text)))?.w ?? 0;
 }
 
 
@@ -203,7 +208,7 @@ export class DecisionMakerProvider {
       this.log('skip: broker unavailable (fail-closed, no raw egress)');
       return [];
     }
-    const robotDeps = { authorizeExternalAction: ctx.authorizeExternalAction };
+    const robotDeps = { authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal };
     let base = `https://${company.domain}/`;
     if (!(await isAllowedByRobots(base, robotDeps))) {
       // 裸域 robots.txt 的坏跳转会连累整站：Apache 少写斜杠时 Location 变成不存在的
@@ -230,39 +235,44 @@ export class DecisionMakerProvider {
       ...this.toolCtx(ctx, 'contact.find_decision_makers'),
       purpose: ['discovery', 'enrichment'],
     };
-    for (const page of selection.pages.slice(0, MAX_DECISION_MAKER_PAGES)) {
-      if (!(await isAllowedByRobots(page.url, robotDeps))) continue;
-      if (isStatutoryDisclosurePageUrl(page.url)) {
-        if (ctx.artifactSubject && isCompanyWebsitePageUrl(page.url, company.domain)) {
-          const disclosure = await this.fetchStatutoryPage(page.url, company.domain, peopleToolCtx);
-          if (disclosure) {
-            const statutory = extractStatutoryDirectorsFromHtml(disclosure.html, disclosure.url)
-              .map((entry) => {
-                const roleCls = classifyContactBuyingRole(entry.role, { statutoryExecutive: true });
-                return {
-                  full_name: entry.name,
-                  title: entry.role,
-                  seniority: roleCls.seniority,
-                  buying_role: roleCls.buyingRole,
-                  is_target_role: roleCls.isTargetRole,
-                };
-              });
-            this.mergePeople(dedup, statutory, disclosure.url, disclosure.html, company, STATUTORY_PARSER_VERSION);
+    try {
+      for (const page of selection.pages.slice(0, MAX_DECISION_MAKER_PAGES)) {
+        if (ctx.signal?.aborted) break;
+        if (!(await isAllowedByRobots(page.url, robotDeps))) continue;
+        if (isStatutoryDisclosurePageUrl(page.url)) {
+          if (ctx.artifactSubject && isCompanyWebsitePageUrl(page.url, company.domain)) {
+            const disclosure = await this.fetchStatutoryPage(page.url, company.domain, peopleToolCtx);
+            if (disclosure) {
+              const statutory = extractStatutoryDirectorsFromHtml(disclosure.html, disclosure.url)
+                .map((entry) => {
+                  const roleCls = classifyContactBuyingRole(entry.role, { statutoryExecutive: true });
+                  return {
+                    full_name: entry.name,
+                    title: entry.role,
+                    seniority: roleCls.seniority,
+                    buying_role: roleCls.buyingRole,
+                    is_target_role: roleCls.isTargetRole,
+                  };
+                });
+              this.mergePeople(dedup, statutory, disclosure.url, disclosure.html, company, STATUTORY_PARSER_VERSION);
+            }
           }
+          continue;
         }
-        continue;
-      }
-      const text = await this.fetchPeoplePageText(page, ctx, peopleToolCtx);
-      if (!hasPeopleText(text)) continue;
+        const text = await this.fetchPeoplePageText(page, ctx, peopleToolCtx);
+        if (!hasPeopleText(text)) continue;
 
-      const people = await this.extract(page.url, text, ctx, sellerContext, company);
-      this.mergePeople(dedup, people, page.url, text, company);
+        const people = await this.extract(page.url, text, ctx, sellerContext, company);
+        this.mergePeople(dedup, people, page.url, text, company);
+      }
+    } catch (error) {
+      if (!isContactSourceTimeout(error, ctx.signal)) throw error;
     }
     // 2b) 兜底：小站把团队/决策人直接铺在首页（M5：jaeckel-ohg.de 的 geschäftsführende
     // Gesellschafter 只在首页团队区块出现，Impressum 反倒没有具名人）。选定的人物页
     // 一个人都没抽到时，抽取已抓到的首页文本本身。
     const homeText = selection.homeText;
-    if (dedup.size === 0 && hasPeopleText(homeText)) {
+    if (!ctx.signal?.aborted && dedup.size === 0 && hasPeopleText(homeText)) {
       const pageText = homeText.slice(0, 30_000);
       const people = await this.extract(selection.homeUrl, pageText, ctx, sellerContext, company);
       this.mergePeople(dedup, people, selection.homeUrl, pageText, company);
@@ -368,7 +378,7 @@ export class DecisionMakerProvider {
     ctx: ToolContext,
   ): Promise<{ html: string; url: string } | null> {
     try {
-      const { data } = await this.deps.broker!.invoke<{ url: string }, HttpGetOutput>('http.get', { url }, ctx);
+      const { data } = await this.deps.broker!.invoke<{ url: string }, HttpGetOutput>('http.get', { url, ...(ctx.signal ? { respectRobots: true } : {}) }, ctx);
       if (!data.ok || data.blocked || !data.text || !data.finalUrl ||
         !isCompanyWebsitePageUrl(data.finalUrl, domain)) return null;
       const final = rankLegalPageLinks([data.finalUrl], { includePrivacy: true })[0];
@@ -380,22 +390,30 @@ export class DecisionMakerProvider {
     }
   }
 
+  private async cachedContactText(url: string, toolCtx: ToolContext): Promise<string> {
+    const { data } = await this.deps.broker!.invoke<{ url: string; contactCacheOnly: 'fresh' }, CrawlResult>(
+      'crawl4ai.fetch', { url, contactCacheOnly: 'fresh' }, toolCtx,
+    );
+    return data.text.slice(0, 30_000);
+  }
+
   private async fetchPeoplePageText(
     page: { url: string; guessed: boolean },
     ctx: ExecutionContext,
     toolCtx: ToolContext,
   ): Promise<string | null> {
-    if (page.guessed && ctx.artifactSubject) {
-      const probe = await probeGuessedPeoplePageHttpFirst(this.deps.broker!, page.url, toolCtx);
+    if (ctx.signal && ctx.artifactSubject) {
+      const cached = await this.cachedContactText(page.url, toolCtx);
+      if (hasPeopleText(cached)) return cached;
+    }
+    if ((page.guessed || ctx.signal) && ctx.artifactSubject) {
+      const probe = await probeGuessedPeoplePageHttpFirst(this.deps.broker!, page.url, toolCtx, !page.guessed);
       if (probe.kind === 'skip_not_found') return null;
       if (probe.kind === 'text') return probe.text;
     }
     try {
-      const crawled = await this.deps.broker!.invoke<{ url: string }, CrawlResult>(
-        'crawl4ai.fetch',
-        { url: page.url },
-        toolCtx,
-      );
+      const crawled = await withContactRenderBudget(ctx.signal, signal =>
+        this.deps.broker!.invoke<{ url: string }, CrawlResult>('crawl4ai.fetch', { url: page.url }, { ...toolCtx, signal }));
       return isCompanyWebsitePageUrl(crawled.data.url, new URL(page.url).hostname)
         ? crawled.data.text.slice(0, 30_000) : null;
     } catch (err) {
@@ -413,15 +431,12 @@ export class DecisionMakerProvider {
     const candidates = altBase === base ? [base] : [base, altBase];
     for (let i = 0; i < candidates.length; i += 1) {
       const candidate = candidates[i]!;
-      if (i > 0 && !(await isAllowedByRobots(candidate, { authorizeExternalAction: ctx.authorizeExternalAction }))) {
+      if (i > 0 && !(await isAllowedByRobots(candidate, { authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal }))) {
         continue;
       }
       try {
-        const home = await this.deps.broker!.invoke<{ url: string }, CrawlResult>(
-          'crawl4ai.fetch',
-          { url: candidate },
-          toolCtx,
-        );
+        const home = await withContactRenderBudget(ctx.signal, signal =>
+          this.deps.broker!.invoke<{ url: string }, CrawlResult>('crawl4ai.fetch', { url: candidate }, { ...toolCtx, signal }));
         return { text: home.data.text ?? null, url: candidate };
       } catch (err) {
         if (isExecutionControlError(err)) throw err;
@@ -439,11 +454,12 @@ export class DecisionMakerProvider {
     const candidates = altBase === anchorBase ? [anchorBase] : [anchorBase, altBase];
     for (let i = 0; i < candidates.length; i += 1) {
       const candidate = candidates[i]!;
-      if (i > 0 && !(await isAllowedByRobots(candidate, { authorizeExternalAction: ctx.authorizeExternalAction }))) {
+      if (i > 0 && !(await isAllowedByRobots(candidate, { authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal }))) {
         continue;
       }
       try {
-        const raw = await this.deps.broker!.invoke<{ url: string }, HttpGetOutput>('http.get', { url: candidate }, toolCtx);
+        const raw = await this.deps.broker!.invoke<{ url: string }, HttpGetOutput>('http.get', { url: candidate, ...(ctx.signal ? { respectRobots: true } : {}) }, toolCtx);
+        if (ctx.signal && (!raw.data.ok || !raw.data.finalUrl || !isCompanyWebsitePageUrl(raw.data.finalUrl, new URL(anchorBase).hostname))) continue;
         return { raw: raw.data, usedBase: candidate };
       } catch (err) {
         if (!isPublicHttpTransportFailure(err) && isExecutionControlError(err)) throw err;
@@ -459,21 +475,40 @@ export class DecisionMakerProvider {
     country?: string,
   ): Promise<{ pages: { url: string; guessed: boolean }[]; homeUrl: string; homeText: string | null }> {
     const picked: { url: string; w: number; guessed: boolean }[] = [];
-    const pickedKeys = new Set<string>();
+    const pickedKeys = new Map<string, (typeof picked)[number]>();
     const addPicked = (url: string, w: number, guessed = false): void => {
       // www / 大小写 / 尾斜杠不敏感：markdown（按裸域解析）与原始 HTML（按 finalUrl
       // 解析）常给出同一页的两种 host 形态，去重避免占用预抓名额。
       const key = url.toLowerCase().replace(/^https?:\/\/(www\.)?/, '').replace(/\/$/, '');
-      if (pickedKeys.has(key)) return;
-      pickedKeys.add(key);
-      picked.push({ url, w, guessed });
+      if (pickedKeys.has(key)) {
+        const prior = pickedKeys.get(key)!;
+        prior.w = Math.max(prior.w, w);
+        return;
+      }
+      const page = { url, w, guessed };
+      pickedKeys.set(key, page);
+      picked.push(page);
     };
     const toolCtx: ToolContext = {
       ...this.toolCtx(ctx, 'contact.find_decision_makers'),
       purpose: ['discovery', 'enrichment'],
     };
     const altBase = `https://${toggleWwwHost(new URL(base).host)}/`;
-    const homeFetched = await this.fetchHomeMarkdown(base, altBase, ctx, toolCtx);
+    let rawHome: Awaited<ReturnType<DecisionMakerProvider['fetchHomeRawHtml']>> | undefined;
+    let homeFetched: { text: string | null; url: string } | undefined;
+    if (ctx.signal && ctx.artifactSubject) {
+      for (const url of new Set([base, altBase])) {
+        const text = await this.cachedContactText(url, toolCtx);
+        if (text) { homeFetched = { text, url }; break; }
+      }
+      const first = homeFetched?.url ?? base;
+      rawHome = await this.fetchHomeRawHtml(first, first === base ? altBase : base, ctx, toolCtx);
+      if (!homeFetched && rawHome?.raw.text) {
+        const text = stripHtmlToVisibleText(rawHome.raw.text.slice(0, MAX_STATUTORY_HTML_CHARS));
+        if (hasPeopleText(text)) homeFetched = { text, url: rawHome.usedBase };
+      }
+    }
+    homeFetched ??= await this.fetchHomeMarkdown(base, altBase, ctx, toolCtx);
     const homeText = homeFetched.text;
     let fixedHost = new URL(homeFetched.url).host;
     let anchorBase = homeFetched.url;
@@ -487,7 +522,7 @@ export class DecisionMakerProvider {
     }
     // 无论 markdown 给没给链接都用原始 HTML 补抽人物页锚点；裸域 TLS 证书仅覆盖 www. 时自动回退 altBase。
     if (ctx.artifactSubject) {
-      const htmlFetched = await this.fetchHomeRawHtml(anchorBase, altBase, ctx, toolCtx);
+      const htmlFetched = rawHome === undefined ? await this.fetchHomeRawHtml(anchorBase, altBase, ctx, toolCtx) : rawHome;
       if (htmlFetched) {
         anchorBase = htmlFetched.usedBase;
         fixedHost = new URL(htmlFetched.usedBase).host;
@@ -502,10 +537,8 @@ export class DecisionMakerProvider {
             /* keep resolved host */
           }
         }
-        for (const s of extractAnchorsFromHtml(htmlFetched.raw.text ?? '', anchorBase)
-          .map((l) => ({ l, w: scorePeoplePageUrl(l) }))
-          .filter((s) => s.w > 0)) {
-          addPicked(s.l, s.w, false);
+        for (const page of peopleNavigation(htmlFetched.raw.text ?? '', anchorBase)) {
+          if (page.w > 0) addPicked(page.url, page.w);
         }
       }
       // 首页未找到高优先级人物页（Impressum/管理层/团队）时，轻量探一次 /sitemap.xml，
@@ -581,7 +614,7 @@ export class DecisionMakerProvider {
       );
     } catch (err) {
       if (isExecutionControlError(err)) throw err;
-      this.log(`extract failed ${url}: ${String(err).slice(0, 80)}`);
+      this.log('people extraction failed');
       return [];
     }
   }

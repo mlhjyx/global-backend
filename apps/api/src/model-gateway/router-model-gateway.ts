@@ -448,7 +448,7 @@ export class RouterModelGateway extends ModelGateway {
       // 修复重试：schema 或任务硬门只共享这唯一一次调用，绝不形成开放循环。
       let repair: ModelResult<T>;
       if (runCtx.authorizeExternalAction) {
-        await this.assertExternalActionAuthorized(runCtx, first.usage, {
+        await this.assertExternalActionAuthorized(runCtx, signal, first.usage, {
           callCount: 1,
           provider: first.provider,
           model: first.model,
@@ -650,7 +650,7 @@ export class RouterModelGateway extends ModelGateway {
         scope: discovery, context: ctx, signal: input.signal,
         provider: chain[0]!, registeredTask, call,
         settlementReadback: this.discoveryV3SettlementReadback,
-        authorizeExternalAction: () => this.assertExternalActionAuthorized(ctx),
+        authorizeExternalAction: () => this.assertExternalActionAuthorized(ctx, input.signal),
       });
     }
     const bypassBudget = isWorkspaceModelBudgetBypass(ctx);
@@ -663,7 +663,7 @@ export class RouterModelGateway extends ModelGateway {
         op, input, ctx, callCtx, taskMaxOutputTokens: registeredTask?.maxOutputTokens,
         taskSignal, accountKey, provider: chain[0]!, substitutes, call, trace: this.trace,
         counts: this.bypassCallCounts, maxCalls: this.maxBypassModelCallsPerAccount,
-        assertExternalActionAuthorized: (c) => this.assertExternalActionAuthorized(c),
+        assertExternalActionAuthorized: (c) => this.assertExternalActionAuthorized(c, taskSignal),
         wrapSubstituteObserver: observingSubstituteAnswers, buildSubstitution: modelSubstitution,
       });
     }
@@ -740,7 +740,7 @@ export class RouterModelGateway extends ModelGateway {
     let result: ModelResult<T>;
     try {
       if (ctx.authorizeExternalAction) {
-        await this.assertExternalActionAuthorized(ctx);
+        await this.assertExternalActionAuthorized(ctx, taskSignal);
       }
       const fenceOperationKey = paidOperationKey([
         ctx.runId ?? ctx.workspaceId,
@@ -1028,6 +1028,7 @@ export class RouterModelGateway extends ModelGateway {
 
   private async assertExternalActionAuthorized(
     ctx: AiContext,
+    signal?: AbortSignal,
     usage?: ModelUsage,
     provenance?: {
       callCount?: number;
@@ -1037,11 +1038,15 @@ export class RouterModelGateway extends ModelGateway {
       modelResolutionSource?: ModelResult<unknown>["modelResolutionSource"];
     },
   ): Promise<void> {
+    signal?.throwIfAborted();
     // Stable acquisition compliance decision: suppression_action_gate.
     if (!ctx.authorizeExternalAction) return;
     try {
-      if ((await ctx.authorizeExternalAction()) === true) return;
+      const allowed = await ctx.authorizeExternalAction();
+      signal?.throwIfAborted();
+      if (allowed === true) return;
     } catch (cause) {
+      signal?.throwIfAborted();
       throw new ExternalActionDeniedError(usage, { ...provenance, cause });
     }
     throw new ExternalActionDeniedError(usage, provenance);

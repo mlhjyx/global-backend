@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import type { RateLimitSpec, RateLimitStore } from './rate-limiter';
 
@@ -231,7 +232,7 @@ export class RedisRateLimitStore implements RateLimitStore {
   private readonly leaseMs: number;
   private readonly acquireTimeoutMs: number;
   private readonly maxDomainDelayWaitMs: number;
-  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly now: () => number;
 
   constructor(
@@ -260,7 +261,7 @@ export class RedisRateLimitStore implements RateLimitStore {
     this.acquireTimeoutMs = options?.acquireTimeoutMs ?? DEFAULT_RATE_LIMIT_ACQUIRE_TIMEOUT_MS;
     this.maxDomainDelayWaitMs =
       options?.maxDomainDelayWaitMs ?? DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS;
-    this.sleep = options?.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms))));
+    this.sleep = options?.sleep ?? ((ms, signal) => delay(ms, undefined, { signal }));
     this.now = options?.now ?? Date.now;
   }
 
@@ -277,11 +278,13 @@ export class RedisRateLimitStore implements RateLimitStore {
     spec: RateLimitSpec,
     started: number,
     scope: 'workspace' | 'global',
+    signal?: AbortSignal,
   ): Promise<() => Promise<void>> {
     const tag = `{${bucketNamespace}:${toolId}}`;
     const bucketKey = `${tag}:bucket`;
     const leasesKey = `${tag}:leases`;
     while (this.now() - started <= this.acquireTimeoutMs) {
+      signal?.throwIfAborted();
       const leaseId = randomUUID();
       let response: unknown;
       try {
@@ -339,12 +342,12 @@ export class RedisRateLimitStore implements RateLimitStore {
         };
       }
       if (this.now() - started + waitMs > this.acquireTimeoutMs) break;
-      await this.sleep(Math.max(1, waitMs));
+      await this.sleep(Math.max(1, waitMs), signal);
     }
     throw new RateLimitAcquireTimeoutError(toolId, scope);
   }
 
-  async acquire(toolId: string, _nowMs?: number, workspaceId?: string): Promise<() => Promise<void>> {
+  async acquire(toolId: string, _nowMs?: number, workspaceId?: string, signal?: AbortSignal): Promise<() => Promise<void>> {
     const spec = this.specs.get(toolId);
     if (!spec) throw new RateLimitStoreUnavailableError(`rate-limit configuration missing for ${toolId}`);
     const started = this.now();
@@ -353,17 +356,22 @@ export class RedisRateLimitStore implements RateLimitStore {
         ? tenantToolLimitNamespace(workspaceId)
         : null;
     if (!tenantNs) {
-      return this.acquireBucket(this.namespace, toolId, spec, started, 'global');
+      return this.acquireBucket(this.namespace, toolId, spec, started, 'global', signal);
     }
     // Two-tier anti-noisy-neighbor acquisition:
     // 1) Acquire per-tenant share slot FIRST (`ws:<workspaceId>:tool-limit:<toolId>`, <= 40%, min 1)
     //    so a busy tenant waits on its own cap without occupying global slots.
     // 2) Acquire global tool slot SECOND (`global:tool-limit:<toolId>`); release tenant slot on failure.
     const tenantSpec = computeTenantToolShare(spec, this.tenantShareRatio);
-    const releaseTenant = await this.acquireBucket(tenantNs, toolId, tenantSpec, started, 'workspace');
+    // The CH key stays under the existing shared 2 RPS / 2-slot bucket. One
+    // workspace may overlap two slow reads without raising its request rate.
+    if (toolId === 'companies_house.search' && this.tenantShareRatio === DEFAULT_TENANT_TOOL_SHARE_RATIO) {
+      tenantSpec.concurrency = Math.min(2, spec.concurrency);
+    }
+    const releaseTenant = await this.acquireBucket(tenantNs, toolId, tenantSpec, started, 'workspace', signal);
     let releaseGlobal: () => Promise<void>;
     try {
-      releaseGlobal = await this.acquireBucket(this.namespace, toolId, spec, started, 'global');
+      releaseGlobal = await this.acquireBucket(this.namespace, toolId, spec, started, 'global', signal);
     } catch (error) {
       await releaseTenant().catch(() => undefined);
       throw error;
@@ -387,7 +395,7 @@ export class RedisRateLimitStore implements RateLimitStore {
     };
   }
 
-  async respectDomainDelay(domain: string, delayMs: number): Promise<void> {
+  async respectDomainDelay(domain: string, delayMs: number, _nowMs?: number, signal?: AbortSignal): Promise<void> {
     if (!delayMs) return;
     if (!Number.isSafeInteger(delayMs) || delayMs < 0) throw new TypeError('delayMs must be a non-negative integer');
     const normalized = domain.trim().toLowerCase();
@@ -410,6 +418,6 @@ export class RedisRateLimitStore implements RateLimitStore {
     if (waitMs > this.maxDomainDelayWaitMs) {
       throw new RateLimitAcquireTimeoutError(`domain:${normalized}`, 'domain');
     }
-    if (waitMs > 0) await this.sleep(waitMs);
+    if (waitMs > 0) await this.sleep(waitMs, signal);
   }
 }

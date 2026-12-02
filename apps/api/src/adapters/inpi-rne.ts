@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 /**
  * INPI RNE dirigeants —— 法国公司注册处法定负责人，经**开放政务网关** API Recherche d'entreprises
  * (`recherche-entreprises.api.gouv.fr`，DINUM 维护；数据源 = **INPI RNE + INSEE Sirene**)。
@@ -54,6 +55,7 @@ export interface FrCompanyHit {
 
 /** 注入点（测试用假 fetch；生产走全局 fetch，无 key）。 */
 export interface InpiRneDeps {
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   beforeRequest?: () => Promise<void>;
 }
@@ -137,11 +139,11 @@ async function rneGet(
     try {
       const res = await fetchImpl(url, {
         headers: { Accept: 'application/json' },
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: deps?.signal ? AbortSignal.any([deps.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
       });
       if ((res.status === 429 || res.status >= 500) && attempt < MAX_RETRIES) {
         const retryAfter = Number(res.headers.get('retry-after'));
-        await sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoff(attempt));
+        await delay(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoff(attempt), undefined, { signal: deps?.signal });
         continue;
       }
       if (res.status === 404) return {}; // 无命中 → 空（不抛）
@@ -150,7 +152,8 @@ async function rneGet(
     } catch (err) {
       lastErr = err;
       if (attempt === MAX_RETRIES) throw err;
-      await sleep(backoff(attempt));
+      deps?.signal?.throwIfAborted();
+      await delay(backoff(attempt), undefined, { signal: deps?.signal });
     }
   }
   throw lastErr;
@@ -162,7 +165,4 @@ function str(v: unknown): string | undefined {
 }
 function backoff(attempt: number): number {
   return THROTTLE_MS * 2 ** attempt;
-}
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
 }

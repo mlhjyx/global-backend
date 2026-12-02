@@ -35,6 +35,7 @@ export interface CompanyDiscoveryQuery {
  * 平台级无租户的执行（采集 sweep 等）用 PLATFORM_WORKSPACE 哨兵，且**绝不**流入 AiContext。
  */
 export interface ExecutionContext {
+  readonly signal?: AbortSignal;
   /** Trusted Run2 callback: freeze each company's one manufacturer lookup/fetch operation identity before dispatch. */
   admitManufacturerProbe?: (phase: 'lookup' | 'fetch', identitySha256: string) => Promise<boolean>;
   manufacturerNetworkRevision?: 'manufacturer-network/v1' | 'manufacturer-network/v2';

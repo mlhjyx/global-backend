@@ -143,6 +143,12 @@ export const MAX_DIGITAL_FOOTPRINT_RENDERS = 1 as const;
 // Seller understanding (POST /companies): homepage plus selected subpages.
 export const MAX_UNDERSTANDING_SUBPAGES = 6 as const;
 
+// Execution excludes rate-limit and semaphore waits. Total elapsed time still bounds each source.
+export const L2_CONTACT_SOURCE_TIMEOUT_MS = 90_000;
+// One Redis admission window for optional rendering, shared across a source’s pages.
+export const L2_CONTACT_RENDER_BUDGET_MS = 30_000;
+export const L2_CONTACT_SOURCE_WALL_MS = 180_000;
+export const L2_CONTACT_MODEL_CONCURRENCY = 4;
 export const MAX_CONTACT_DISCOVERY_ADAPTERS = 6 as const;
 export const MAX_CONTACTS_PER_DISCOVERY_ADAPTER = 25 as const;
 export const MAX_DECISION_MAKER_PAGES = 4 as const;
