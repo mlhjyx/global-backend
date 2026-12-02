@@ -6,7 +6,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { createHash, createHmac } from 'node:crypto';
-import type { PrismaClient } from '@prisma/client';
+import type { Prisma, PrismaClient } from '@prisma/client';
 import {
   assertExecutionBudgetPlatformWriterPrincipal,
   EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE,
@@ -48,6 +48,40 @@ function pepperUnavailable(): never {
   });
 }
 
+function requirePeppers(): { activePepper: Buffer; retiredPeppers: Buffer[] } {
+  try {
+    return parseOutreachDncPeppers(
+      process.env.OUTREACH_DNC_HMAC_PEPPER,
+      process.env.OUTREACH_DNC_HMAC_RETIRED_PEPPERS,
+    );
+  } catch {
+    pepperUnavailable();
+  }
+}
+
+function storageEmailHash(email: string, pepper?: Buffer): string {
+  const key = pepper ?? requirePeppers().activePepper;
+  return createHmac('sha256', key)
+    .update(DNC_HMAC_DOMAIN_TAG)
+    .update(email, 'utf8')
+    .digest('hex');
+}
+
+/** Batch global DNC lookup inside the caller's transaction. Plaintext never enters the global table. */
+export async function globalSuppressedEmails(tx: Prisma.TransactionClient, emails: readonly string[]): Promise<Set<string>> {
+  const candidates = [...new Set(emails)];
+  if (!candidates.length) return new Set();
+  const { activePepper, retiredPeppers } = requirePeppers();
+  const byHash = new Map<string, string>();
+  for (const email of candidates) {
+    for (const pepper of [activePepper, ...retiredPeppers]) byHash.set(storageEmailHash(email, pepper), email);
+  }
+  const rows = await tx.outreachGlobalSuppression.findMany({
+    where: { emailHash: { in: [...byHash.keys()] } }, select: { emailHash: true },
+  });
+  return new Set(rows.map(row => byHash.get(row.emailHash)!));
+}
+
 /**
  * DNC 检查（M2 步 11-1；MT-P2 加固为带 pepper HMAC）：发送前同时检查
  *   1) 本 workspace 的 suppression_record（email 类型，RLS 隔离）；
@@ -64,17 +98,6 @@ export class OutreachDncService {
     @Inject(EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE)
     private readonly platformWriter?: PrismaClient | null,
   ) {}
-
-  private requirePeppers(): { activePepper: Buffer; retiredPeppers: Buffer[] } {
-    try {
-      return parseOutreachDncPeppers(
-        process.env.OUTREACH_DNC_HMAC_PEPPER,
-        process.env.OUTREACH_DNC_HMAC_RETIRED_PEPPERS,
-      );
-    } catch {
-      pepperUnavailable();
-    }
-  }
 
   canonicalEmail(raw: unknown): string {
     if (typeof raw !== 'string') {
@@ -94,16 +117,12 @@ export class OutreachDncService {
 
   /** Peppered storage digest persisted in `outreach_global_suppression.email_hash`. */
   storageEmailHash(email: string, pepper?: Buffer): string {
-    const key = pepper ?? this.requirePeppers().activePepper;
-    return createHmac('sha256', key)
-      .update(DNC_HMAC_DOMAIN_TAG)
-      .update(email, 'utf8')
-      .digest('hex');
+    return storageEmailHash(email, pepper);
   }
 
   /** Storage digest candidates across `[activePepper, ...retiredPeppers]` for zero-downtime rotation. */
   storageEmailHashCandidates(email: string): string[] {
-    const { activePepper, retiredPeppers } = this.requirePeppers();
+    const { activePepper, retiredPeppers } = requirePeppers();
     const candidates = [this.storageEmailHash(email, activePepper)];
     for (const retired of retiredPeppers) {
       const digest = this.storageEmailHash(email, retired);
@@ -127,7 +146,7 @@ export class OutreachDncService {
     }
     const canonical = [...new Set(emails.map((email) => this.canonicalEmail(email)))];
     if (canonical.length === 0) return [];
-    const { activePepper, retiredPeppers } = this.requirePeppers();
+    const { activePepper, retiredPeppers } = requirePeppers();
     const allPeppers = [activePepper, ...retiredPeppers];
     const storageHashesByEmail = new Map<string, string[]>();
     const allStorageHashes: string[] = [];

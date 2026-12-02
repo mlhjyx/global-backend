@@ -81,6 +81,8 @@ export interface StreamingL1Progress {
 }
 
 export interface StreamingL2Progress {
+  readonly validEmailCount?: number | null;
+  readonly validNamedEmailCount?: number | null;
   readonly status: StreamingStageStatus;
   readonly topKCap: number;
   readonly selected: number;

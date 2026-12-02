@@ -19,10 +19,9 @@ import {
 } from './lead-qualified-snapshot';
 import { buildLeadPackage, packageSanctionsStatus, type LeadPackage } from './lead-package';
 import { loadCompanyOverviewPublication } from '../discovery/website-profile/company-overview';
-import { filterReachableCompanyChannels, loadCompanyContactChannels, loadLeadListChannelSummaries } from '../discovery/company-channels';
+import { loadLeadChannelViews } from './lead-channel-views';
 import { loadCompanySignalsForLead } from '../signals/enrichment-signal-projection';
 import { isOutcomeReasonCode, isRejectReasonCode, REJECT_REASON_CODES } from './reason-codes';
-import { reachableCompanyContactPoints } from '../discovery/company-contact-points';
 import { DataRightsService } from '../compliance/data-rights.service';
 import { IcpFeedbackService } from '../icp/icp-feedback.service';
 import {
@@ -183,9 +182,9 @@ export class LeadService {
           // 附公司摘要（跨表查询而非 include：lead 与 canonical 无 Prisma relation）
           const companies = await tx.canonicalCompany.findMany({
             where: { id: { in: visible.map((lead) => lead.canonicalCompanyId) } },
-            select: { id: true, name: true, domain: true, country: true, industry: true, employeeCount: true, status: true, attributes: true },
+            select: { id: true, name: true, domain: true, country: true, industry: true, employeeCount: true, status: true, attributes: true, dedupeKey: true, contactDiscoveryAttemptedAt: true },
           });
-          const channelSummaries = await loadLeadListChannelSummaries(tx, companies);
+          const views = await loadLeadChannelViews(tx, ctx.workspaceId, companies, ctx.scopes?.includes('personal-data:read') === true);
           const evidenceRows = companies.length
             ? await tx.fieldEvidence.findMany({
                 where: { entityType: 'company', entityId: { in: companies.map((company) => company.id) } },
@@ -193,11 +192,11 @@ export class LeadService {
               })
             : [];
           const quarantinedCompanyIds = new Set(evidenceRows.filter(isSyntheticDiscoveryProvenance).map((e) => e.entityId));
-          const byId = new Map(companies.map(({ status: _s, attributes: _a, ...summary }) => [summary.id, summary]));
+          const byId = new Map(companies.map(({ status: _s, attributes: _a, dedupeKey: _key, contactDiscoveryAttemptedAt: _at, ...summary }) => [summary.id, summary]));
           return visible
             .filter((lead) => !quarantinedCompanyIds.has(lead.canonicalCompanyId))
             .map(({ decisions, ...lead }) => {
-              const channelSummary = channelSummaries.get(lead.canonicalCompanyId);
+              const view = views.get(lead.canonicalCompanyId);
               return {
                 cursor: lead.id,
                 value: {
@@ -205,13 +204,15 @@ export class LeadService {
                   scored: isLeadScored(lead),
                   queueBasis: leadQueueBasis(lead, Array.isArray(decisions) && decisions.length > 0),
                   company: byId.get(lead.canonicalCompanyId) ?? null,
-                  ...(channelSummary ? { channelSummary } : {}),
+                  hasCompanyWrittenChannel: view?.hasCompanyWrittenChannel ?? null,
+                  hasNamedContactEmail: view?.hasNamedContactEmail ?? null,
+                  ...(view ? { channelSummary: view.summary } : {}),
                 },
               };
             });
         },
       });
-    });
+    }, { isolationLevel: 'RepeatableRead' });
   }
 
   async get(ctx: RequestContext, leadId: string) {
@@ -256,14 +257,13 @@ export class LeadService {
   }
 
   /**
-   * 交付事实（accept 快照与 GET /leads/:id/package 共用）：公司级联系路径（应用抑制规则）与
+   * 交付事实（accept 快照与 GET /leads/:id/package 共用）：公司信号与
    * 最近 100 条证据（附 raw_source_record 的来源 URL）。调用方已在事务里读过公司证据时可传入，
    * 避免同一事务里再扫一遍。
    */
   private async loadDeliveryFacts(
     tx: Prisma.TransactionClient,
     company: { id: string; name: string; domain: string | null },
-    suppressions: ReadonlyArray<{ type: string; value: string }>,
     companyEvidence?: ReadonlyArray<{
       entityId: string;
       field: string;
@@ -273,12 +273,6 @@ export class LeadService {
       allowedActions?: unknown;
     }>,
   ) {
-    const contactPoints = await tx.companyContactPoint.findMany({
-      where: { companyId: company.id },
-      select: { kind: true, value: true, status: true },
-      orderBy: [{ kind: 'asc' }, { value: 'asc' }],
-    });
-    const rawChannels = await loadCompanyContactChannels(tx, [company.id]);
     const companySignals = await loadCompanySignalsForLead(tx, company.id);
     const evidenceRows =
       companyEvidence ??
@@ -306,8 +300,6 @@ export class LeadService {
       : [];
     const sourceById = new Map(rawSources.map((row) => [row.id, row.sourceUrl]));
     return {
-      contactPoints: reachableCompanyContactPoints(contactPoints, suppressions, company),
-      companyChannels: filterReachableCompanyChannels(rawChannels, suppressions, company),
       companySignals,
       evidence: newest.map((row) => ({
         field: row.field,
@@ -324,7 +316,7 @@ export class LeadService {
    */
   async leadPackage(ctx: RequestContext, leadId: string): Promise<LeadPackage> {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      // 联系人只取 id：valid_until 与 accept 快照一样要算上联系人证据的鲜度，但不读取任何个人字段。
+      // 鲜度按联系人 ID 查证据；公司渠道与人员联系点重合时，交付前另作排除。
       const lead = await tx.lead.findUnique({
         where: { id: leadId },
         include: { canonicalCompany: { include: { contacts: { select: { id: true } } } } },
@@ -338,11 +330,9 @@ export class LeadService {
       // 与 get()/decide() 同一条规则：联系人的证据行也算在内（valid_until 同样用它们）。
       const contactIds = contacts.map((contact) => contact.id);
       await this.assertProductProvenance(tx, [company.id, ...contactIds]);
-      const suppressions = await tx.suppressionRecord.findMany({
-        where: { type: { in: ['domain', 'company_name', 'email'] } },
-        select: { type: true, value: true },
-      });
-      const facts = await this.loadDeliveryFacts(tx, company, suppressions);
+      const views = await loadLeadChannelViews(tx, ctx.workspaceId, [company], false);
+      const channels = views.get(company.id)!;
+      const facts = await this.loadDeliveryFacts(tx, company);
       const { allowedUrls, proofs } = await loadCompanyOverviewPublication(tx, ctx.workspaceId, company);
       // L1：有效期按「每个字段取最新、字段之间取最早」——每 (entityId, field, dataClass) 取最新抓取，
       // 字段数有界（一家公司几十个字段），比旧的「每分级一行」略多但仍是小结果集。
@@ -367,8 +357,9 @@ export class LeadService {
       return buildLeadPackage({
         lead: leadFields,
         company,
-        contactPoints: undeliverable ? [] : facts.contactPoints,
-        companyChannels: undeliverable ? [] : facts.companyChannels,
+        contactPoints: undeliverable ? [] : channels.contactPoints,
+        companyChannels: undeliverable ? [] : channels.companyChannels,
+        socialProfiles: channels.socialProfiles,
         companySignals: facts.companySignals,
         omitSocials: undeliverable,
         allowedCompanyWebsiteUrls: allowedUrls,
@@ -384,7 +375,7 @@ export class LeadService {
           company.attributes, manufacturerProofExpiresAt,
         ),
       });
-    });
+    }, { isolationLevel: 'RepeatableRead' });
   }
 
   /**
@@ -630,7 +621,7 @@ export class LeadService {
         }
         const suppressionRows = await tx.suppressionRecord.findMany({
           where: {
-            type: { in: ['domain', 'company_name', 'email', 'contact_key'] },
+            type: { in: ['domain', 'company_name', 'email', 'contact_key', 'phone', 'whatsapp'] },
           },
           select: { type: true, value: true },
         });
@@ -809,6 +800,7 @@ export class LeadService {
             where: { ...refreshScope, correlationId: refreshRunId }, select: { id: true },
           });
           if (!priorRefresh) {
+            const views = await loadLeadChannelViews(tx, ctx.workspaceId, [company], false, { suppressions: suppressionRows, contacts: company.contacts });
             await this.dataRights.logDecision(tx, ctx.workspaceId, rightsCtx, rights, {
               subjectType: 'lead', subjectId: leadId, correlationId: refreshRunId,
             });
@@ -818,7 +810,7 @@ export class LeadService {
             await tx.outboxEvent.create({ data: {
               ...refreshScope, correlationId: refreshRunId, schemaVersion: 1, privacyClassification: 'RESTRICTED',
               payload: { lead_id: leadId, canonical_company_id: effectiveCompany.id, qualification_event_id: accepted.eventId, revision: revision.version,
-                contact_refs: qualifiedContactRefs(effectiveCompany.contacts) },
+                contact_refs: qualifiedContactRefs(effectiveCompany.contacts), ...views.get(company.id)!.projection },
             } });
           }
           return withQueueBasis(lead, false);
@@ -866,19 +858,21 @@ export class LeadService {
           lead.status === 'REJECTED' &&
           (await tx.leadDecision.findFirst({ where: { leadId, action: 'reject' }, select: { id: true } })) !== null;
         // BI-19/BI-21/BI-15（设计 §2/§3）：同一事务里组装交付读模型；快照只取其公司级字段。
-        // 读取全部有界（单公司 ≤100 条证据 + 至多 6 条联系路径），不含 canonical_contact；
-        // 证据行复用上面那次读取，公司行锁里不再额外扫表。
-        const { contactPoints: deliveryContactPoints, companySignals: deliverySignals, evidence: deliveryEvidence } = await this.loadDeliveryFacts(
+        // 复用已获取的证据与禁联记录，个人联系点仅用于排除公司渠道里的同值。
+        const views = await loadLeadChannelViews(tx, ctx.workspaceId, [company], false, { suppressions: suppressionRows, contacts: company.contacts });
+        const channels = views.get(company.id)!;
+        const { companySignals: deliverySignals, evidence: deliveryEvidence } = await this.loadDeliveryFacts(
           tx,
           effectiveCompany,
-          suppressionRows,
           evidenceRows,
         );
         const { allowedUrls, proofs } = await loadCompanyOverviewPublication(tx, ctx.workspaceId, effectiveCompany);
         const delivery = buildLeadPackage({
           lead,
           company: effectiveCompany,
-          contactPoints: deliveryContactPoints,
+          contactPoints: channels.contactPoints,
+          companyChannels: channels.companyChannels,
+          socialProfiles: channels.socialProfiles,
           companySignals: deliverySignals,
           allowedCompanyWebsiteUrls: allowedUrls,
           evidence: [...proofs, ...deliveryEvidence],

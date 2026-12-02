@@ -10835,6 +10835,18 @@
                                 "contactsFound": {
                                   "type": "integer"
                                 },
+                                "validEmailCount": {
+                                  "type": "integer",
+                                  "minimum": 0,
+                                  "nullable": true,
+                                  "description": "整轮 L2 实际读取的联系人截至阶段结束时的 VALID 邮箱地址去重数，含当时已有存量。回执不齐或状态不可重建为 null。"
+                                },
+                                "validNamedEmailCount": {
+                                  "type": "integer",
+                                  "minimum": 0,
+                                  "nullable": true,
+                                  "description": "其中归类为 personal 的非占位联系人邮箱地址去重数。无个人数据读取权限或未统计为 null。"
+                                },
                                 "watchesRegistered": {
                                   "type": "integer"
                                 },
@@ -14514,6 +14526,16 @@
                               "human_reject"
                             ],
                             "description": "队列依据：fit_gate_preset = fit 门按 verdict 预置、评分从未跑过；score = 评分阶段算出；human_accept / human_reject = 人工裁决"
+                          },
+                          "hasCompanyWrittenChannel": {
+                            "type": "boolean",
+                            "nullable": true,
+                            "description": "至少有一个可交付公司邮箱、明确表单或 WhatsApp。无观测为 null。"
+                          },
+                          "hasNamedContactEmail": {
+                            "type": "boolean",
+                            "nullable": true,
+                            "description": "有未判无效且未禁联的具名个人邮箱。无观测或无 personal-data:read 为 null。"
                           }
                         }
                       }

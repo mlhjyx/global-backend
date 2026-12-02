@@ -661,6 +661,152 @@
           }
         }
       }
+    },
+    "company_channels": {
+      "description": "Eligible company-level channels at this revision. Ordinary contact pages and personal contact points are excluded. Absence means an earlier producer, an empty array means no channels.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "channel",
+          "value",
+          "status",
+          "source_url"
+        ],
+        "properties": {
+          "channel": {
+            "enum": [
+              "email",
+              "phone",
+              "form",
+              "whatsapp"
+            ]
+          },
+          "value": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "status": {
+            "enum": [
+              "UNVERIFIED",
+              "VALID",
+              "RISKY"
+            ]
+          },
+          "source_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uri",
+            "pattern": "^https://"
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "channel": {
+                  "const": "email"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "value": {
+                  "format": "email"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "channel": {
+                  "const": "phone"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "value": {
+                  "pattern": "^\\+[1-9][0-9]{6,14}$"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "channel": {
+                  "const": "form"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "value": {
+                  "format": "uri",
+                  "pattern": "^https://"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "channel": {
+                  "const": "whatsapp"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "value": {
+                  "pattern": "^https://wa\\.me/[1-9][0-9]{6,14}$"
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    "social_profiles": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "platform",
+          "url",
+          "source"
+        ],
+        "properties": {
+          "platform": {
+            "enum": [
+              "linkedin",
+              "facebook",
+              "instagram",
+              "x",
+              "youtube",
+              "whatsapp"
+            ]
+          },
+          "url": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https://"
+          },
+          "source": {
+            "enum": [
+              "contact_point",
+              "structured_org"
+            ]
+          }
+        }
+      }
     }
   }
 }
