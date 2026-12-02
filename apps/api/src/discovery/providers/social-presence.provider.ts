@@ -1,3 +1,4 @@
+import { isContactSourceTimeout } from '../../execution-limits/contact-source-clock';
 import { ModelGateway } from '../../model-gateway/model-gateway';
 import { getTask } from '../../ai-tasks/task-registry';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
@@ -648,7 +649,7 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
           country: company.country,
         })
       : '';
-    if (MAX_SOCIAL_EXA_PEOPLE_QUERIES > 0 && exaPeopleQuery) {
+    if (!ctx.signal?.aborted && MAX_SOCIAL_EXA_PEOPLE_QUERIES > 0 && exaPeopleQuery) {
       try {
         const output = await broker.invoke<
           { query: string; numResults?: number },
@@ -664,7 +665,7 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
 
     let serperSucceeded = false;
     for (const query of plan.serperXrayQueries.slice(0, MAX_SOCIAL_SERPER_QUERIES)) {
-      if (seen.size >= 8 || seen.size >= MAX_CONTACTS_PER_DISCOVERY_ADAPTER) break;
+      if (ctx.signal?.aborted || seen.size >= 8 || seen.size >= MAX_CONTACTS_PER_DISCOVERY_ADAPTER) break;
       try {
         const output = await broker.invoke<
           { query: string; num?: number; gl?: string },
@@ -681,7 +682,7 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
     if ((!exaSucceeded && !serperSucceeded) || seen.size < 3) {
       const queries = buildSocialDorks(company, sellerCtx?.targetRoles ?? []);
       for (const q of queries) {
-        if (seen.size >= MAX_CONTACTS_PER_DISCOVERY_ADAPTER) break;
+        if (ctx.signal?.aborted || seen.size >= MAX_CONTACTS_PER_DISCOVERY_ADAPTER) break;
         try {
           const output = await broker.invoke<
             { q: string; pages?: number },
@@ -784,8 +785,13 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
     if (extractor) {
       for (const candidate of [...seen.values()].slice(0, MAX_SOCIAL_PROFILE_FETCHES)) {
         if (ctx.signal?.aborted) break;
-        const enriched = await this.enrichCandidateProfile(candidate, company, ctx, sellerCtx, extractor, bump);
-        if (enriched) seen.set(candidate.externalId, enriched);
+        try {
+          const enriched = await this.enrichCandidateProfile(candidate, company, ctx, sellerCtx, extractor, bump);
+          if (enriched) seen.set(candidate.externalId, enriched);
+        } catch (error) {
+          if (!isContactSourceTimeout(error, ctx.signal)) throw error;
+          break;
+        }
       }
     }
 

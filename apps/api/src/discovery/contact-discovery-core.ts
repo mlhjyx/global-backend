@@ -1,4 +1,6 @@
-import { L2_CONTACT_SOURCE_TIMEOUT_MS } from '../execution-limits/execution-envelope';
+import { ContactSourceClock } from '../execution-limits/contact-source-clock';
+import { isActivityCancelledError } from '../temporal/activity-heartbeat';
+import { L2_CONTACT_SOURCE_TIMEOUT_MS, L2_CONTACT_SOURCE_WALL_MS } from '../execution-limits/execution-envelope';
 import { appendRunEvent } from './run2/run-events';
 import { directoryContactRecords } from './directory-mailbox-evidence';
 import { isRecruitmentMailbox, isBusinessRoleMailbox } from './contact-classifier';
@@ -90,9 +92,12 @@ interface ContactSourceTiming {
   startedAt: string;
   endedAt: string;
   elapsedMs: number;
+  queueWaitMs: number;
+  execMs: number;
+  rateLimitTimeouts: number;
   resultCount: number;
   timedOut: boolean;
-  outcome: 'completed' | 'source_timeout' | 'suppressed' | 'inactive' | 'failed' | 'remnant';
+  outcome: 'completed' | 'rate_limit_recovered' | 'partial_timeout' | 'rate_limit_timeout' | 'source_timeout' | 'suppressed' | 'inactive' | 'failed' | 'remnant';
 }
 
 export interface ContactDiscoveryAudit {
@@ -394,11 +399,12 @@ async function discoverCompanyContacts(
     const group = new AbortController();
     const collect = async (adapter: (typeof loaded.adapters)[number], index: number): Promise<AdapterResult | undefined> => {
       const startedAt = new Date().toISOString();
-      const start = performance.now();
-      const deadline = l2 ? AbortSignal.timeout(L2_CONTACT_SOURCE_TIMEOUT_MS) : undefined;
+      const clock = l2 ? new ContactSourceClock(L2_CONTACT_SOURCE_TIMEOUT_MS, L2_CONTACT_SOURCE_WALL_MS) : undefined;
+      const deadline = clock?.signal;
       const signal = deadline && AbortSignal.any([deadline, group.signal, ...(l2?.cancellation ? [l2.cancellation] : [])]);
       let outcome: ContactSourceTiming['outcome'] = 'completed';
       let resultCount = 0;
+      let hasResults = false;
       try {
         const allowed = await authorizeExternalAction();
         if (!allowed) {
@@ -413,7 +419,7 @@ async function discoverCompanyContacts(
         }
         signal?.throwIfAborted();
         const durableReceipts: AdapterResult['durableReceipts'] = [];
-        const result = await adapter.discoverContacts(
+        const discover = () => adapter.discoverContacts(
           {
             name: loaded.company.name,
             domain: loaded.company.domain ?? undefined,
@@ -424,9 +430,7 @@ async function discoverCompanyContacts(
           {
             workspaceId, runId: operationId, correlationId: input.companyId, lawfulBasis: input.lawfulBasis,
             signal,
-            authorizeExternalAction: signal
-              ? async () => !signal.aborted && await authorizeExternalAction() && !signal.aborted
-              : authorizeExternalAction,
+            authorizeExternalAction,
             onDurableReceipt: (producerId, receipt) => {
               if (!contactReceiptProducer(producerId)) throw new ExecutionControlError('DOMAIN_ACK_CONSUMER_BINDING_MISSING');
               durableReceipts.push({ producerId, receipt });
@@ -435,8 +439,10 @@ async function discoverCompanyContacts(
           },
           loaded.sellerCtx,
         );
+        const result = await (clock ? clock.run(discover) : discover());
         assertContactDiscoveryResultBound(result.contacts.length);
         resultCount = result.contacts.length;
+        hasResults = Boolean(resultCount || result.companyChannels?.length || result.directoryEvidence?.length);
         return { ...result, key: adapter.key, durableReceipts };
       } catch (error) {
         outcome = 'failed';
@@ -448,14 +454,15 @@ async function discoverCompanyContacts(
         }
         if (!l2) console.warn(`[discoverContacts] adapter ${adapter.key} ${outcome} for ${input.companyId}`);
       } finally {
-        if (l2) {
-          if (deadline?.aborted) {
+        if (clock) {
+          if (clock.signal.aborted) {
             incompleteAttempt = true;
-            outcome = 'source_timeout';
+            outcome = hasResults ? 'partial_timeout' : clock.rateLimitTimeouts ? 'rate_limit_timeout' : 'source_timeout';
           }
+          if (outcome === 'completed' && clock.rateLimitTimeouts) outcome = 'rate_limit_recovered';
           timings[index] = {
             source: adapter.key, startedAt, endedAt: new Date().toISOString(),
-            elapsedMs: Math.round(performance.now() - start), resultCount, timedOut: deadline?.aborted ?? false, outcome,
+            ...clock.finish(), rateLimitTimeouts: clock.rateLimitTimeouts, resultCount, timedOut: clock.signal.aborted, outcome,
           };
         }
       }
@@ -464,10 +471,16 @@ async function discoverCompanyContacts(
       // All registered discovery adapters consume the same immutable company/context.
       // Drain every source (including lease release and settlement) before persistence.
       const settled = await Promise.allSettled(loaded.adapters.map(collect));
-      await deps.prisma.withWorkspace(input.workspaceId, tx => appendRunEvent(tx as never, {
-        workspaceId: input.workspaceId, runId: operationId, type: 'company_enrichment_observed',
-        payload: { stage: 'contact_sources', companyId: input.companyId, attempt: l2.attempt, sources: timings },
-      }));
+      try {
+        await deps.prisma.withWorkspace(input.workspaceId, tx => appendRunEvent(tx as never, {
+          workspaceId: input.workspaceId, runId: operationId, type: 'company_enrichment_observed',
+          payload: { stage: 'contact_sources', companyId: input.companyId, attempt: l2.attempt, sources: timings },
+        }));
+      } catch (error) {
+        l2.cancellation?.throwIfAborted();
+        if (isActivityCancelledError(error)) throw error;
+        console.warn('[discoverContacts] contact source timings could not be recorded');
+      }
       l2.cancellation?.throwIfAborted();
       group.signal.throwIfAborted();
       for (const item of settled) {

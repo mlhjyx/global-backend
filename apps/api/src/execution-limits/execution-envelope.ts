@@ -143,9 +143,9 @@ export const MAX_DIGITAL_FOOTPRINT_RENDERS = 1 as const;
 // Seller understanding (POST /companies): homepage plus selected subpages.
 export const MAX_UNDERSTANDING_SUBPAGES = 6 as const;
 
-// Includes admission waits, page collection and extraction. Leaves time for the
-// dependent email and writeback steps in the streaming company's 120s target.
+// Execution excludes rate-limit and semaphore waits. Total elapsed time still bounds each source.
 export const L2_CONTACT_SOURCE_TIMEOUT_MS = 90_000;
+export const L2_CONTACT_SOURCE_WALL_MS = 180_000;
 export const L2_CONTACT_MODEL_CONCURRENCY = 4;
 export const MAX_CONTACT_DISCOVERY_ADAPTERS = 6 as const;
 export const MAX_CONTACTS_PER_DISCOVERY_ADAPTER = 25 as const;

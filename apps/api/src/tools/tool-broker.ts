@@ -1,3 +1,4 @@
+import { waitForContactSourceSlot } from '../execution-limits/contact-source-clock';
 import { paidOperationKey } from "../common/paid-cost-ledger-contract";
 import { estimatedToolMicrousd, observedToolMicrousd, noNewMicroToolReplayCost } from "./tool-cost-microusd";
 import { registerContactEmailVerificationProjections } from "../durable-results/contact-email-verification-projections";
@@ -479,13 +480,14 @@ export class ToolBroker implements ExecutionBroker {
 
     // 4) 限流（先排每域延迟，再拿全局并发槽，避免域延迟排队期间白占并发租约）
     const domain = extractToolGovernableDomain(input);
-    if (domain && tool.rateLimit.perDomainCrawlDelayMs) {
+    const domainDelayMs = tool.rateLimit.perDomainCrawlDelayMs;
+    if (domain && domainDelayMs) {
       try {
-        await this.limiter.respectDomainDelay(
+        await waitForContactSourceSlot(() => this.limiter.respectDomainDelay(
           domain,
-          tool.rateLimit.perDomainCrawlDelayMs,
+          domainDelayMs,
           now(), ctx.signal,
-        );
+        ));
       } catch (error) {
         if (reservation) await this.budget.release(reservation);
         throw error;
@@ -493,7 +495,7 @@ export class ToolBroker implements ExecutionBroker {
     }
     let release: (() => void | Promise<void>) | undefined;
     try {
-      release = await this.limiter.acquire(toolId, now(), ctx.workspaceId, ctx.signal);
+      release = await waitForContactSourceSlot(() => this.limiter.acquire(toolId, now(), ctx.workspaceId, ctx.signal));
     } catch (error) {
       if (reservation) await this.budget.release(reservation);
       throw error;
@@ -571,6 +573,7 @@ export class ToolBroker implements ExecutionBroker {
             await callerBeforePhysicalWire?.();
           } };
         }
+        ctx.signal?.throwIfAborted();
         result = await tool.execute(input, executionContext);
         // A producer may catch a transport error and fabricate a fallback result.
         // It cannot turn an unresolved child send into successful settlement.

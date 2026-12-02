@@ -118,11 +118,15 @@ export function isExternalHttpPhysicalWireDeniedError(
   );
 }
 
-async function assertExternalHttpActionAuthorized(authorizeExternalAction?: () => Promise<boolean>): Promise<void> {
+async function assertExternalHttpActionAuthorized(authorizeExternalAction?: () => Promise<boolean>, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   if (!authorizeExternalAction) return;
   try {
-    if ((await authorizeExternalAction()) === true) return;
+    const allowed = await authorizeExternalAction();
+    signal?.throwIfAborted();
+    if (allowed === true) return;
   } catch (cause) {
+    signal?.throwIfAborted();
     throw new ExternalHttpActionDeniedError({ cause });
   }
   throw new ExternalHttpActionDeniedError();
@@ -406,9 +410,9 @@ export async function requestPublicHttp(
       throw new Error('public_http_timeout');
     }
     dependencies.signal?.throwIfAborted();
-    await assertExternalHttpActionAuthorized(dependencies.authorizeExternalAction);
+    await assertExternalHttpActionAuthorized(dependencies.authorizeExternalAction, dependencies.signal);
     const target = await resolver(current);
-    await assertExternalHttpActionAuthorized(dependencies.authorizeExternalAction);
+    await assertExternalHttpActionAuthorized(dependencies.authorizeExternalAction, dependencies.signal);
     await assertPhysicalWireAuthorized(dependencies.beforePhysicalWire);
     const executePhysicalWire = (wireSignal?: AbortSignal) => {
       const signal = wireSignal && dependencies.signal

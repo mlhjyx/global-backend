@@ -6,7 +6,7 @@ import { discoveryControlFailure } from './discovery-control-failure';
 import { encodeDiscoveryStageStop, encodeDiscoveryFitLimit, type DiscoveryStageStop } from './discovery-result-history';
 import { TechnicalTaskLimitExceededError } from '../execution-limits/task-limits';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
-import { currentActivityContext, withActivityHeartbeat } from './activity-heartbeat';
+import { withActivityHeartbeat } from './activity-heartbeat';
 import { resolveDiscoveryCrawlProfile } from '../discovery/discovery-crawl-subject';
 import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import { CUSTOMER_COMMAND_VERSION, type CustomerCommand } from './customer-command';
@@ -2651,7 +2651,6 @@ export function createDiscoveryActivities(deps: {
       // 30 分钟 startToClose 超时会被判为 control stop
       // 并让整个 run FAILED（fail-closed，discovery.run-failure.ts），所以宁可提前截断（PARTIAL）。
       // 截断语义不变：只停新公司，在飞公司完成收尾，绝不半途丢结果。
-      const activity = currentActivityContext();
       const stageStartedAt = clock();
       const lease = await readRunLease(context);
       let skippedForLease = 0;
@@ -2679,7 +2678,6 @@ export function createDiscoveryActivities(deps: {
               companyId: target.canonicalCompanyId,
               lawfulBasis,
               context,
-              l2: { attempt: activity?.info.attempt ?? 1, cancellation: activity?.cancellationSignal },
               // Q25：run 内物化个人数据的审计归因（系统主体 + runId）。
               audit: {
                 actorId: `discovery-run:${args.runId}`,

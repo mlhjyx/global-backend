@@ -20,7 +20,6 @@ import {
   STREAMING_L2_PARALLEL_CONCURRENCY,
   STREAMING_L2_PARALLEL_PATCH_ID,
   STREAMING_L2_PRIORITY_PATCH,
-  STREAMING_L2_PRIORITY_CONCURRENCY,
   type StreamingWorkflowKnobsInput,
 } from './discovery.streaming-knobs';
 import type { DiscoveryActivities, DiscoveryRunInput } from './discovery.activities';
@@ -166,7 +165,6 @@ async function runStreamingL2Stage(params: {
   readonly topKCap: number;
   readonly l2Concurrency: number;
   readonly explicitL2Concurrency?: number;
-  readonly priorityPool: boolean;
   readonly setStage: (stage: DiscoveryRunStage) => void;
 }): Promise<{
   readonly usesAsyncL2: boolean;
@@ -185,12 +183,10 @@ async function runStreamingL2Stage(params: {
 
   if (usesAsyncL2) {
     const usesParallelL2 = patched(STREAMING_L2_PARALLEL_PATCH_ID);
-    const limit = params.priorityPool ? STREAMING_L2_PRIORITY_CONCURRENCY : STREAMING_L2_PARALLEL_CONCURRENCY;
-    const supplied = params.explicitL2Concurrency;
-    let childL2Concurrency = usesParallelL2 && supplied === undefined ? limit : params.l2Concurrency;
-    if (params.priorityPool && typeof supplied === 'number' && Number.isFinite(supplied) && supplied >= 1) {
-      childL2Concurrency = Math.min(Math.trunc(supplied), limit);
-    }
+    const childL2Concurrency =
+      usesParallelL2 && params.explicitL2Concurrency === undefined
+        ? STREAMING_L2_PARALLEL_CONCURRENCY
+        : params.l2Concurrency;
     if (params.topK.length > 0) {
       params.setStage('contacts');
       l2WorkflowId = `streaming-l2-${params.runId}`;
@@ -458,7 +454,6 @@ export async function discoveryStreamingWorkflow(input: DiscoveryStreamingInput)
       topKCap,
       l2Concurrency,
       explicitL2Concurrency: input.streamingL2Concurrency,
-      priorityPool,
       setStage: (stage) => {
         currentStage = stage;
       },

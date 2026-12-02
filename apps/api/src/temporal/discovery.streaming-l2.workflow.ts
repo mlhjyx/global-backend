@@ -12,7 +12,6 @@ import {
   STREAMING_L2_PARALLEL_CONCURRENCY,
   STREAMING_L2_PARALLEL_PATCH_ID,
   STREAMING_L2_PRIORITY_PATCH,
-  STREAMING_L2_PRIORITY_CONCURRENCY,
 } from './discovery.streaming-knobs';
 import type { QualifyActivities } from './qualify.activities';
 import type { DiscoveryActivities } from './discovery.activities';
@@ -69,11 +68,10 @@ export async function streamingL2EnrichmentWorkflow(
   const usesParallelPool = patched(STREAMING_L2_PARALLEL_PATCH_ID);
   const refreshLead = patched('streaming-l2-refresh-qualified-lead-v1');
   const priorityPool = patched(STREAMING_L2_PRIORITY_PATCH);
-  const maxConcurrency = priorityPool ? STREAMING_L2_PRIORITY_CONCURRENCY : STREAMING_L2_PARALLEL_CONCURRENCY;
-  const defaultConcurrency = usesParallelPool ? maxConcurrency : 2;
+  const defaultConcurrency = usesParallelPool ? STREAMING_L2_PARALLEL_CONCURRENCY : 2;
   const concurrency = Math.max(
     1,
-    Math.min(maxConcurrency, Math.trunc(input.l2Concurrency || defaultConcurrency)),
+    Math.min(STREAMING_L2_PARALLEL_CONCURRENCY, Math.trunc(input.l2Concurrency || defaultConcurrency)),
   );
   const topK = input.topK ?? [];
 

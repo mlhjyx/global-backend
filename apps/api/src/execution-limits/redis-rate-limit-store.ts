@@ -363,6 +363,11 @@ export class RedisRateLimitStore implements RateLimitStore {
     //    so a busy tenant waits on its own cap without occupying global slots.
     // 2) Acquire global tool slot SECOND (`global:tool-limit:<toolId>`); release tenant slot on failure.
     const tenantSpec = computeTenantToolShare(spec, this.tenantShareRatio);
+    // The CH key stays under the existing shared 2 RPS / 2-slot bucket. One
+    // workspace may overlap two slow reads without raising its request rate.
+    if (toolId === 'companies_house.search' && this.tenantShareRatio === DEFAULT_TENANT_TOOL_SHARE_RATIO) {
+      tenantSpec.concurrency = Math.min(2, spec.concurrency);
+    }
     const releaseTenant = await this.acquireBucket(tenantNs, toolId, tenantSpec, started, 'workspace', signal);
     let releaseGlobal: () => Promise<void>;
     try {

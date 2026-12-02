@@ -297,6 +297,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
   execute: async (input, ctx) => {
     try {
       if (input.respectRobots && !(await isAllowedByRobots(input.url, {
+        signal: ctx.signal,
         authorizeExternalAction: ctx.authorizeExternalAction,
         beforePhysicalWire: ctx.beforePhysicalWire,
         dispatchPhysicalWire: sourcePhysicalWire(ctx, "robots.public_http"),
@@ -313,9 +314,9 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
           maxRedirects: input.respectRobots ? 0 : MAX_REDIRECT_HOPS,
         },
         {
+          signal: ctx.signal,
           authorizeExternalAction: ctx.authorizeExternalAction,
           beforePhysicalWire: ctx.beforePhysicalWire,
-          ...(ctx.signal ? { dispatchPhysicalWire: (send) => send(ctx.signal) } : {}),
         },
       );
       return httpGetResult(res, input.method);

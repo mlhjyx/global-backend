@@ -1,3 +1,4 @@
+import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import type { DiscoveryProviderResultItem } from '../provider-contract';
 import { keepControlledTerms } from '../source-payload-mapping';
 import { anchorProductSearch, productSearchAnchors, supplementarySearchAnchors } from '../product-intent';
@@ -592,6 +593,7 @@ export class PublicWebDiscoveryProvider
     const observedLinks = new Set<string>();
     const cached = context?.cachedPages;
     for (const url of (cached?.companyPages ?? []).slice(0, 16)) {
+      if (ctx.signal?.aborted) break;
       const kind = rankLegalPageLinks([url])[0]?.kind ?? 'about';
       try {
         const result = await crawl(url, true);
@@ -601,6 +603,7 @@ export class PublicWebDiscoveryProvider
       }
     }
     for (const url of (cached?.directoryPages ?? []).slice(0, 4)) {
+      if (ctx.signal?.aborted) break;
       try {
         const result = await crawl(url, true);
         if (result.data.text) directoryEvidence.push({ url, text: result.data.text });
@@ -619,7 +622,7 @@ export class PublicWebDiscoveryProvider
           return page;
         }
       } catch (error) {
-        if (isExecutionControlError(error)) throw error;
+        if (!isPublicHttpTransportFailure(error) && isExecutionControlError(error)) throw error;
       }
       return null;
     };
@@ -641,6 +644,7 @@ export class PublicWebDiscoveryProvider
       const candidates = [...new Map([...legal.filter(page => observedLinks.has(page.url)), ...supplemental, ...legal]
         .map(page => [page.url, page])).values()].slice(0, MAX_PUBLIC_WEB_CONTACT_LINKED_PAGES);
       for (const candidate of candidates) {
+        if (ctx.signal?.aborted) break;
         try {
           const official = await readOfficial(candidate.url);
           if (official && official.text.trim().length >= 300) {
@@ -704,6 +708,7 @@ export class PublicWebDiscoveryProvider
       if (isExecutionControlError(error)) throw error;
     }
     for (const url of linkedCompanyPdfs([...observedLinks], company.domain)) {
+      if (ctx.signal?.aborted) break;
       try {
         const result = await crawl(url);
         if (result.data.text) channelPages.push({ url, text: result.data.text, kind: 'about', document: true });

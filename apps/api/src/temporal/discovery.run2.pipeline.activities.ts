@@ -727,7 +727,7 @@ export function createRun2PipelineActivities(deps: {
     }> {
       return withActivityHeartbeat(
         { stage: 'contacts', runId: args.runId, companyId: args.companyId },
-        async (activityCtx, checkpoint) => {
+        async (_activityCtx, checkpoint) => {
       const context = await requireRun(args);
       checkpoint('discover_contacts');
       const providerRow = await deps.prisma.dataProvider.findUnique({
@@ -750,7 +750,6 @@ export function createRun2PipelineActivities(deps: {
           companyId: args.companyId,
           lawfulBasis,
           context,
-          l2: { attempt: activityCtx?.info.attempt ?? 1, cancellation: activityCtx?.cancellationSignal },
           audit: {
             actorId: `discovery-run:${args.runId}`,
             actorKind: 'system',

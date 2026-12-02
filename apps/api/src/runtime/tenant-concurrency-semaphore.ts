@@ -1,3 +1,4 @@
+import { waitForContactSourceSlot } from '../execution-limits/contact-source-clock';
 /**
  * FIFO-fair per-tenant (+ optional global) concurrency semaphore used to prevent
  * noisy-neighbor exhaustion on shared internal services (`crawl4ai`, `docling`,
@@ -115,6 +116,8 @@ export class TenantConcurrencySemaphore {
         if (waiter.settled) return;
         waiter.settled = true;
         waiter.cleanup();
+        const idx = this.waiters.indexOf(waiter);
+        if (idx >= 0) this.waiters.splice(idx, 1);
         reject(
           signal?.reason instanceof Error
             ? signal.reason
@@ -153,7 +156,7 @@ export class TenantConcurrencySemaphore {
     fn: () => Promise<T>,
     signal?: AbortSignal,
   ): Promise<T> {
-    const release = await this.acquire(workspaceId, signal);
+    const release = await waitForContactSourceSlot(() => this.acquire(workspaceId, signal));
     try {
       return await fn();
     } finally {
