@@ -4,7 +4,6 @@ import {
   type ContactEnrichmentSafetyToolDeps,
 } from "./contact-enrichment-safety-tools";
 import { PrismaClient } from "@prisma/client";
-import Redis from "ioredis";
 import { ToolRegistry } from "./tool-registry";
 import { registerBuiltinTools, urlContentCacheEnabled } from "./builtin-tools";
 import {
@@ -20,11 +19,7 @@ import type { RateLimitStore } from "./rate-limiter";
 import type { ArtifactSubjectAdmissionPort } from "./artifact-execution-port";
 import type { DiscoveryV3ArtifactExecutionPort } from "./discovery-v3-artifact-execution-port";
 import { createDiscoveryV3ArtifactExecutionFromEnv, createArtifactSubjectAdmissionFromEnv } from "../durable-results/artifact/generic-operation-artifact.runtime";
-import {
-  RedisRateLimitStore,
-  UnavailableRateLimitStore,
-  validateRedisConnectionUrl,
-} from "./redis-rate-limit-store";
+import { rateLimitStoreFromEnvironment } from "../execution-limits/rate-limit-runtime";
 
 /** source_policy 表的最小客户端面（PrismaClient 或事务客户端皆可）。 */
 type SourcePolicyDb = { sourcePolicy: PrismaClient["sourcePolicy"] };
@@ -55,36 +50,6 @@ export function sourceComplianceReaderFrom(
     if (!row) return null;
     return { approved: row.approvedAt !== null };
   };
-}
-
-let processRedis: Redis | undefined;
-let processRateLimitStore: RateLimitStore | undefined;
-
-function rateLimitStoreFromEnvironment(): RateLimitStore {
-  if (processRateLimitStore) return processRateLimitStore;
-  const url = process.env.TOOL_RATE_LIMIT_REDIS_URL ?? process.env.REDIS_URL;
-  if (!url?.trim()) {
-    return new UnavailableRateLimitStore(
-      "TOOL_RATE_LIMIT_REDIS_URL/REDIS_URL is not configured",
-    );
-  }
-  let configured: string;
-  try {
-    configured = validateRedisConnectionUrl(url);
-  } catch {
-    return new UnavailableRateLimitStore(
-      "Redis rate-limit configuration invalid",
-    );
-  }
-  processRedis ??= new Redis(configured, {
-    lazyConnect: true,
-    maxRetriesPerRequest: 1,
-    connectTimeout: 3_000,
-    commandTimeout: 5_000,
-  });
-  const store = new RedisRateLimitStore(processRedis);
-  processRateLimitStore = store;
-  return store;
 }
 
 /**

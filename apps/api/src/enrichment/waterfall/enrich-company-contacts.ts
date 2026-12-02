@@ -1,3 +1,4 @@
+import type { FinderDispatch } from '../finders/finder-dispatch';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { GENERIC_CONTACT_TITLE, type LawfulBasis } from '../../discovery/provider-contract';
 import { isGenericSwitchboardContact } from '../../discovery/providers/contact-quality-filter';
@@ -16,10 +17,8 @@ import {
 import {
   gateConfiguredCatchAllResolver,
   resolveConfiguredVerificationProviders,
-  withSmtpProbeFallback,
 } from '../verification/provider-pool';
 import type { EmailVerificationProvider } from '../verification/email-verification-provider';
-import type { ExecutionBroker } from '../../tools/tool-contract';
 import { enrichContactEmail, MAX_FINDER_ATTEMPTS, type EnrichContactResult } from './enrich-contact-email';
 import { loadCompanyEnrichmentMeta, loadKnownCompanyEmailSamples } from './step0-pattern-inference';
 import type { CircuitBreakerStore } from './circuit-breaker';
@@ -77,9 +76,8 @@ export interface EnrichCompanyContactsDeps {
   verifiers?: EmailVerificationProvider[];
   /** 可选 catch-all 解析器（Truelist）；缺省时按 TRUELIST_API_KEY + data_provider.truelist=ENABLED 门控解析。 */
   catchAllResolver?: EmailVerificationProvider | null;
-  /** 工具型验证器（SMTP 兜底票）的出网闸门；缺省时兜底票不参与（第三方验证器不受影响）。 */
-  verificationBroker?: ExecutionBroker;
   circuits?: CircuitBreakerStore;
+  dispatchFinder?: FinderDispatch;
   clock?: () => Date;
   actorId?: string;
 }
@@ -99,17 +97,16 @@ export interface EnrichCompanyContactsResult {
   deadlineHit: boolean;
   /** A finder or verifier reported a rate limit during this execution. */
   rateLimited?: boolean;
+  unavailableProviders?: EmailEnrichmentAdapter['key'][];
   results: Array<{ contactId: string; status: EnrichCompanyContactsStatus }>;
 }
 
 /**
  * 逐家解析已配置的验证器并过 data_provider + source_policy 门（未过门的不进瀑布）。
- * 门后可用票数 <2 且有 broker 时追加 SMTP 探测兜底票（第二票，零成本）。
  */
 export async function gateConfiguredVerificationProviders(
   ownerPrisma: PrismaClient,
   env: NodeJS.ProcessEnv = process.env,
-  broker?: ExecutionBroker,
 ): Promise<EmailVerificationProvider[]> {
   const configured = resolveConfiguredVerificationProviders(env);
   const gated: EmailVerificationProvider[] = [];
@@ -117,12 +114,7 @@ export async function gateConfiguredVerificationProviders(
     const gate = await checkProviderGates(ownerPrisma, provider);
     if (gate.ok) gated.push(provider);
   }
-  const { providers } = await withSmtpProbeFallback(gated, {
-    prisma: ownerPrisma,
-    ...(broker ? { broker } : {}),
-    env,
-  });
-  return providers;
+  return gated;
 }
 
 export async function loadCompanyContactEnrichmentTier(
@@ -165,7 +157,7 @@ export async function enrichCompanyContacts(
   const finders = reachableContactEnrichmentFinders(deps.finders, deps.tailFinders, tier);
   const verifiers =
     deps.verifiers ??
-    (await gateConfiguredVerificationProviders(deps.ownerPrisma, process.env, deps.verificationBroker));
+    (await gateConfiguredVerificationProviders(deps.ownerPrisma));
   const catchAllResolver =
     deps.catchAllResolver !== undefined
       ? deps.catchAllResolver
@@ -214,6 +206,8 @@ export async function enrichCompanyContacts(
   let attempted = 0;
   let deadlineHit = false;
   let rateLimited = false;
+  const blockedFinders = new Set<EmailEnrichmentAdapter['key']>();
+  const unavailableProviders = new Set<EmailEnrichmentAdapter['key']>();
 
   for (const contact of prioritizedContacts) {
     if (now().getTime() >= deadlineAtMs) {
@@ -228,7 +222,7 @@ export async function enrichCompanyContacts(
     const result = await enrichContactEmail(
       {
         prisma: deps.prisma,
-        finders,
+        finders: finders.filter((finder) => !blockedFinders.has(finder.key)),
         verifiers,
         catchAllResolver,
         gate: (finder) => checkProviderGates(deps.ownerPrisma, finder),
@@ -241,6 +235,12 @@ export async function enrichCompanyContacts(
         ),
         maxVerificationCalls: input.maxVerificationCalls,
         onRateLimited: () => { rateLimited = true; },
+        dispatchFinder: deps.dispatchFinder,
+        onFinderBlocked: (provider, reason) => {
+          blockedFinders.add(provider);
+          if (reason === 'provider_unavailable') unavailableProviders.add(provider);
+          if (reason === 'rate_limited') rateLimited = true;
+        },
         onValidEmail: (email) => {
           knownSamples.push({ fullName: contact.fullName, email });
         },
@@ -276,6 +276,7 @@ export async function enrichCompanyContacts(
     costMicrousd,
     deadlineHit,
     ...(rateLimited ? { rateLimited } : {}),
+    ...(unavailableProviders.size ? { unavailableProviders: [...unavailableProviders] } : {}),
     results,
   };
 }
@@ -338,10 +339,13 @@ export async function loadContactEnrichmentTargets(
         { title: null },
         { NOT: { title: { equals: GENERIC_CONTACT_TITLE, mode: 'insensitive' } } },
       ],
-      // 默认只补缺 email 点；显式开启 includeUnverifiedEmails 时扩展至仅有 CATCH_ALL_RISKY/UNKNOWN 而无 VALID 邮箱的联系人。
+      // 未验证的官网格式候选不占用 finder 资格。显式扩展模式支持所有未验证来源。
       contactPoints: input.includeUnverifiedEmails
         ? { none: { type: 'email', verificationState: 'VALID' } }
-        : { none: { type: 'email' } },
+        : { none: {
+            type: 'email',
+            OR: [{ sourceType: { not: 'pattern_guess' } }, { verificationState: 'VALID' }],
+          } },
     },
     select: { id: true, fullName: true, title: true },
     orderBy: { createdAt: 'asc' },

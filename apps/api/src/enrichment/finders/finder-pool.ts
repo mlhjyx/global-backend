@@ -21,7 +21,7 @@ export function resolveConfiguredFinderProviders(
   return [
     new HunterProvider(resolveHunterConfig(env)),
     new FindymailProvider(resolveFindymailConfig(env)),
-    new ProspeoProvider(resolveProspeoConfig(env)),
+    new ProspeoProvider({ ...resolveProspeoConfig(env), minIntervalMs: 0, max429Retries: 0 }),
   ].filter((provider) => provider.isConfigured());
 }
 

@@ -1,7 +1,8 @@
+import { cleanDiscoveredContactTitle } from './providers/team-context-title';
 import { Prisma } from '@prisma/client';
 import { contactIdentity, contactSuppressionKeys, declinedContactIdentity } from './identity';
 import { resolvePersonIdentity, PersonResolveHit } from './person-identity';
-import { LawfulBasis, ProviderContactRecord } from './provider-contract';
+import { GENERIC_CONTACT_TITLE, type LawfulBasis, type ProviderContactRecord } from './provider-contract';
 import {
   encryptPii,
   blindContactKey,
@@ -139,7 +140,13 @@ export async function persistDiscoveredContacts(
     currentSuppressions.filter((row) => row.type === 'domain').map((row) => row.value),
   );
 
-  for (const c of args.contacts) {
+  for (const candidate of args.contacts) {
+    const title = cleanDiscoveredContactTitle(candidate.title, candidate.fullName);
+    if (title?.toLowerCase() === GENERIC_CONTACT_TITLE) {
+      skippedInvalid += 1;
+      continue;
+    }
+    const c = { ...candidate, title };
     const email = c.email ? (canonicalizeSuppressionValue('email', c.email) ?? undefined) : undefined;
     // An adapter-provided email is a system-boundary input. If it is present but cannot be
     // canonicalized, fail closed for the whole candidate rather than materializing the named
@@ -194,7 +201,7 @@ export async function persistDiscoveredContacts(
         value: `${e.scheme}:${e.value}`,
       })),
     ];
-    const sourceUrl = safeSourceUrl(c.sourcePage);
+    const sourceUrl = safeSourceUrl(c.emailSourcePage ?? c.sourcePage);
     // P1：source_type 按 adapter/来源页映射（不再一刀切 provider）；source_type 自迁移
     // 20261109120000 起 NOT NULL，所有 point 类型都必须携带。
     const observationSourceType = sourceTypeForContactObservation({
@@ -209,7 +216,9 @@ export async function persistDiscoveredContacts(
         contactId,
         type: p.type,
         value: p.value,
-        sourceType: observationSourceType,
+        sourceType: p.type === 'email' && c.emailSourcePage
+          ? sourceTypeForContactObservation({ adapterKey: args.adapterKey, sourcePage: c.emailSourcePage })
+          : observationSourceType,
         ...(p.type === 'email'
           ? {
               emailType: classifyContactEmail(p.value).emailType,
@@ -275,6 +284,25 @@ export async function persistDiscoveredContacts(
         },
       });
     }
+    const inferred = !email && !ambiguous && c.inferredEmail && args.lawfulBasis
+      ? canonicalizeSuppressionValue('email', c.inferredEmail) : null;
+    const inferredDomain = inferred ? canonicalizeSuppressionValue('domain', inferred.split('@')[1]) : null;
+    let storedInference: string | undefined;
+    if (inferred && inferredDomain && !effectiveSuppressedEmails.has(inferred) &&
+        !suppressedDomains.has(inferredDomain) &&
+        !await tx.contactPoint.findFirst({ where: { contactId, type: 'email' }, select: { id: true } })) {
+      await upsertObservedContactPoint(tx, {
+        workspaceId: args.workspaceId,
+        contactId,
+        type: 'email',
+        value: inferred,
+        sourceType: 'pattern_guess',
+        emailType: classifyContactEmail(inferred).emailType,
+        verificationMethod: 'pattern_guess',
+        legalBasis: args.lawfulBasis?.basis,
+      });
+      storedInference = inferred;
+    }
     await maybeScheduleContactArticle14(tx, {
       workspaceId: args.workspaceId,
       companyId: args.company.id,
@@ -284,7 +312,7 @@ export async function persistDiscoveredContacts(
       domain: locked[0].domain,
       attributes: locked[0].attributes,
       adapterKey: args.adapterKey,
-      email,
+      email: email ?? storedInference,
       personalData: c.personalData,
     });
     if (hit) merged += 1;
@@ -492,7 +520,9 @@ async function mergeIntoContact(
     select: { title: true, seniority: true, department: true },
   });
   const patch: Prisma.CanonicalContactUpdateInput = {};
-  if (c.title && !existing?.title) patch.title = c.title;
+  const existingTitle = cleanDiscoveredContactTitle(existing?.title, c.fullName);
+  if (existing?.title && existingTitle !== existing.title) patch.title = existingTitle ?? c.title ?? null;
+  else if (c.title && !existing?.title) patch.title = c.title;
   if (c.seniority && !existing?.seniority) patch.seniority = c.seniority;
   if (c.department && !existing?.department) patch.department = c.department;
   if (Object.keys(patch).length > 0) {

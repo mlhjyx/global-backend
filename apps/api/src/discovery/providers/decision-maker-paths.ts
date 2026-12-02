@@ -15,6 +15,8 @@ import { isExecutionControlError } from '../../execution-budget/execution-contro
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import { resolveRuntimePacks } from '../pack-runtime-bridge';
 import { extractStructuredTeamPageText } from './team-context-title';
+import { websiteHtmlEmailLinks } from './website-mailbox';
+import { isCompanyWebsitePageUrl } from '../impressum/find-legal-pages';
 
 /**
  * 按公司国别或明确 ccTLD 从声明式 Market Pack（Tier 1 30 国 + Tier 0 195 国基线）解析法定公示与团队页路径
@@ -126,16 +128,22 @@ export async function probeGuessedPeoplePageHttpFirst(
   try {
     const res = await broker.invoke<
       { url: string },
-      { status?: number; ok?: boolean; text?: string }
+      { status?: number; ok?: boolean; text?: string; finalUrl?: string }
     >('http.get', { url }, toolCtx);
     const status = res.data?.status ?? 0;
     if (status === 400 || status === 404 || status === 410) {
       return { kind: 'skip_not_found' };
     }
     if (status >= 200 && status < 300) {
-      const visible = stripHtmlToVisibleText((res.data?.text ?? '').slice(0, 300_000));
+      if (!res.data.finalUrl || !isCompanyWebsitePageUrl(res.data.finalUrl, new URL(url).hostname)) {
+        return { kind: 'fallback_browser' };
+      }
+      const html = (res.data.text ?? '').slice(0, 300_000);
+      const visible = stripHtmlToVisibleText(html);
       if (visible.length >= httpFirstMinChars()) {
-        return { kind: 'text', text: visible.slice(0, 30_000) };
+        const mailto = websiteHtmlEmailLinks(html).join('\n');
+        const text = mailto ? `${visible.slice(0, 28_000)}\n\n${mailto}` : visible.slice(0, 30_000);
+        return { kind: 'text', text };
       }
     }
     return { kind: 'fallback_browser' };

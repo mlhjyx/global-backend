@@ -122,11 +122,13 @@ function nullableBoolean(value: unknown): boolean | null {
 function nullableCount(value: unknown, considered: number): number | null {
   return value === null ? null : safetyInteger(value, 0, considered);
 }
-const exactObject = (properties: Record<string, unknown>) => ({
+const exactObject = (
+  properties: Record<string, unknown>, optional: Record<string, unknown> = {},
+) => ({
   type: "object",
   additionalProperties: false,
   required: Object.keys(properties),
-  properties,
+  properties: { ...properties, ...optional },
 });
 const countSchema = { type: "integer", minimum: 0, maximum: 10 };
 const nullableCountSchema = { ...countSchema, nullable: true };
@@ -252,6 +254,17 @@ export const CONTACT_ENRICHMENT_QUALITY_FACTS_SCHEMA = deepFreezeSafety(
       uniqueItems: true,
       items: { type: "string", enum: [...NULLABLE_METRICS] },
     },
+  }, {
+    streamingAttempts: {
+      type: "array",
+      maxItems: 10,
+      description: "流式操作可归因的尝试，未捕获冻结目标或完整质量事实。",
+      items: exactObject({
+        contactId: uuidSchema,
+        reasonCode: reasonSchema,
+        attemptRefs: { type: "array", maxItems: 3, uniqueItems: true, items: uuidSchema },
+      }),
+    },
   }),
 );
 export interface ContactEnrichmentQualityFactsV2 {
@@ -306,6 +319,11 @@ export interface ContactEnrichmentQualityFactsV2 {
   }>[];
   readonly spend: ContactEnrichmentQualityResultV1["spend"];
   readonly unavailableMetrics: readonly QualityMetric[];
+  readonly streamingAttempts?: readonly Readonly<{
+    contactId: string;
+    reasonCode: (typeof CONTACT_ENRICHMENT_RESULT_REASONS)[number];
+    attemptRefs: readonly string[];
+  }>[];
 }
 type QualityRow = ContactEnrichmentQualityFactsV2["perContact"][number];
 function parseRow(value: unknown): QualityRow {
@@ -481,7 +499,8 @@ export function parseContactEnrichmentQualityFacts(
 ): ContactEnrichmentQualityFactsV2 {
   const row = closedSafetyRecord(
     value,
-    Object.keys(CONTACT_ENRICHMENT_QUALITY_FACTS_SCHEMA.properties),
+    CONTACT_ENRICHMENT_QUALITY_FACTS_SCHEMA.required,
+    ["streamingAttempts"],
   );
   if (row.version !== 2 || row.protocolVersion !== 1) return invalid();
   const entrypoint = choice(row.entrypoint, ["http", "discovery_run"] as const);
@@ -557,6 +576,23 @@ export function parseContactEnrichmentQualityFacts(
     )
       return invalid();
   }
+  const streamingAttempts = Object.hasOwn(row, "streamingAttempts")
+    ? denseSafetyArray(row.streamingAttempts, 10).map((entry) => {
+        const attempt = closedSafetyRecord(entry, ["contactId", "reasonCode", "attemptRefs"]);
+        return {
+          contactId: uuidValue(attempt.contactId),
+          reasonCode: choice(attempt.reasonCode, CONTACT_ENRICHMENT_RESULT_REASONS),
+          attemptRefs: ids(attempt.attemptRefs, 3),
+        };
+      })
+    : undefined;
+  if (streamingAttempts && (
+    entrypoint !== "discovery_run" || perContact.length !== 0 || summary.consideredUniqueContacts !== 0 ||
+    (redacted && streamingAttempts.length !== 0) ||
+    new Set(streamingAttempts.map((entry) => entry.contactId)).size !== streamingAttempts.length ||
+    new Set(streamingAttempts.flatMap((entry) => entry.attemptRefs)).size !==
+      streamingAttempts.reduce((count, entry) => count + entry.attemptRefs.length, 0)
+  )) return invalid();
   const newCandidates = perContact.filter((entry) => entry.newCandidate === true).length;
   if (
     summary.newCandidatePoints < newCandidates ||
@@ -591,6 +627,7 @@ export function parseContactEnrichmentQualityFacts(
     perContact,
     spend: parseSpend(row.spend),
     unavailableMetrics,
+    ...(streamingAttempts === undefined ? {} : { streamingAttempts }),
   });
 }
 /** Build the complete facts face from the original scoped head, steps and decisions only. */
@@ -716,5 +753,37 @@ export function buildContactEnrichmentQualityFacts(
     perContact: rows,
     spend: money.spend,
     unavailableMetrics,
+  });
+}
+
+/** Streaming keeps attempt references but has no frozen target or per-contact quality facts. */
+export function buildStreamingContactEnrichmentQualityFacts(
+  result: ContactEnrichmentQualityResultV1,
+): ContactEnrichmentQualityFactsV2 {
+  const summary = nullQualitySummary(0, 0);
+  return parseContactEnrichmentQualityFacts({
+    version: 2,
+    protocolVersion: result.protocolVersion,
+    operationRef: result.operationRef,
+    companyId: result.companyId,
+    entrypoint: result.entrypoint,
+    businessRunId: result.businessRunId,
+    createdAt: result.createdAt,
+    status: result.status,
+    resultRevision: result.resultRevision,
+    qualityCoverage: 'PREREQUISITE_ONLY',
+    basis: {
+      consideredScope: 'FROZEN_EXECUTION_TARGETS',
+      attributionBasis: 'CANONICAL_COMPANY_CONTACT_SCOPE',
+      validityBasis: 'ORIGINAL_VERIFICATION_RULES',
+      sendability: 'NOT_IMPLIED',
+    },
+    summary,
+    perContact: [],
+    streamingAttempts: result.perContact.map(({ contactId, reasonCode, attemptRefs }) => ({
+      contactId, reasonCode, attemptRefs,
+    })),
+    spend: result.spend,
+    unavailableMetrics: NULLABLE_METRICS,
   });
 }

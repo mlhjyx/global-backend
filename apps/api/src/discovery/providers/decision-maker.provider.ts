@@ -1,3 +1,4 @@
+import { collectWebsitePersonalEmails, matchWebsiteMailbox } from './website-mailbox';
 import { createHash } from 'node:crypto';
 import { ModelGateway } from '../../model-gateway/model-gateway';
 import { getTask } from '../../ai-tasks/task-registry';
@@ -13,7 +14,7 @@ import {
   isJunkContactCandidate,
   isThirdPartyCompanyAttribution,
 } from './contact-quality-filter';
-import { inferTitleFromPageContext } from './team-context-title';
+import { cleanDiscoveredContactTitle, inferTitleFromPageContext } from './team-context-title';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import type { CrawlResult } from '../../adapters/web-crawler';
 import type { HttpGetOutput } from '../../tools/source-tools';
@@ -141,6 +142,7 @@ export interface DecisionMakerContact {
   fullName: string;
   title?: string;
   email?: string;
+  emailSourcePage?: string;
   phone?: string;
   department?: string;
   seniority?: string;
@@ -282,10 +284,20 @@ export class DecisionMakerProvider {
     parserVersion = PARSER_VERSION,
   ): void {
     const contentHash = createHash('sha256').update(text).digest('hex');
-    for (const p of people) {
+    const addresses = collectWebsitePersonalEmails(company.domain, sourcePage, text);
+    const claims = people.map((person) => {
+      const published = person.email?.trim().toLowerCase();
+      return published && addresses.includes(published)
+        ? published
+        : matchWebsiteMailbox(person.full_name ?? '', addresses);
+    });
+    for (const [index, p] of people.entries()) {
       const name = p.full_name?.trim();
       if (!name) continue;
-      const explicitTitle = p.title?.trim() || undefined;
+      const candidateEmail = claims[index];
+      const email = candidateEmail && claims.indexOf(candidateEmail) === claims.lastIndexOf(candidateEmail)
+        ? candidateEmail : undefined;
+      const explicitTitle = cleanDiscoveredContactTitle(p.title, name);
       const contextTitle =
         !explicitTitle && parserVersion !== STATUTORY_PARSER_VERSION
           ? inferTitleFromPageContext(name, text, company)
@@ -294,7 +306,7 @@ export class DecisionMakerProvider {
       if (isJunkContactCandidate({
         fullName: name,
         title: rawTitle,
-        email: p.email,
+        email,
         phone: p.phone,
         requireSignalOrTitle: true,
       })) continue;
@@ -320,7 +332,10 @@ export class DecisionMakerProvider {
       const key = name.toLowerCase().replace(/\s+/g, ' ');
       if (dedup.has(key)) {
         const ex = dedup.get(key)!;
-        if (!ex.email && p.email) ex.email = p.email;
+        if (!ex.email && email) {
+          ex.email = email;
+          ex.emailSourcePage = sourcePage;
+        }
         if (!ex.phone && p.phone) ex.phone = p.phone;
         if (!ex.title && cleanedTitle) ex.title = cleanedTitle;
         if (!ex.department && effectiveDepartment) ex.department = effectiveDepartment;
@@ -332,7 +347,8 @@ export class DecisionMakerProvider {
       dedup.set(key, {
         fullName: name,
         title: cleanedTitle,
-        email: p.email?.trim() || undefined,
+        email,
+        ...(email ? { emailSourcePage: sourcePage } : {}),
         phone: p.phone?.trim() || undefined,
         department: effectiveDepartment,
         seniority: effectiveSeniority,
@@ -380,7 +396,8 @@ export class DecisionMakerProvider {
         { url: page.url },
         toolCtx,
       );
-      return crawled.data.text.slice(0, 30_000);
+      return isCompanyWebsitePageUrl(crawled.data.url, new URL(page.url).hostname)
+        ? crawled.data.text.slice(0, 30_000) : null;
     } catch (err) {
       if (isExecutionControlError(err)) throw err;
       return null;
@@ -525,6 +542,7 @@ export class DecisionMakerProvider {
       seniority: p.seniority,
       department: p.department,
       email: p.email,
+      emailSourcePage: p.emailSourcePage,
       phone: p.phone,
       buyingRole: p.buyingRole,
       isTargetRole: p.isTargetRole,

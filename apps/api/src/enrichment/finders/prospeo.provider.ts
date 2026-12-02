@@ -83,6 +83,9 @@ export function parseProspeoResponse(raw: unknown): ProspeoParse {
   const body = raw as Record<string, unknown>;
   if (body.error === true) {
     const errorCode = typeof body.error_code === 'string' ? body.error_code : 'unknown_error';
+    if (errorCode.toLowerCase() === 'insufficient_credits') {
+      return { ok: false, errorCode: 'provider_unavailable', retryable: false, detail: 'prospeo_insufficient_credits' };
+    }
     if (PROSPEO_MISS_CODES.has(errorCode)) {
       return { ok: true, email: null, confidence: null, extra: { provider: 'prospeo', error_code: errorCode } };
     }
@@ -265,7 +268,7 @@ export class ProspeoProvider implements EmailEnrichmentAdapter {
         if (PROSPEO_QUOTA_ERROR_RE.test(serialized429)) {
           return {
             status: 'error',
-            errorCode: 'quota_exhausted',
+            errorCode: 'provider_unavailable',
             retryable: false,
             costMicrousd: 0,
             latencyMs: Date.now() - startedAt,

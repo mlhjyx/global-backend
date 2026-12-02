@@ -1,3 +1,5 @@
+import { appendRunEvent } from '../../discovery/run2/run-events';
+import { createFinderDispatch } from '../finders/finder-dispatch';
 import { types } from "node:util";
 import { ForbiddenException } from "@nestjs/common";
 import { isCanonicalArtifactUuid } from "../../durable-results/artifact/artifact.types";
@@ -142,13 +144,11 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
   readonly runWaterfall?: typeof enrichCompanyContacts;
 }): SafetyResultsPort {
   const env = deps.env ?? process.env;
-  const effectiveEnv: NodeJS.ProcessEnv =
-    env.PROSPEO_MIN_INTERVAL_MS === undefined
-      ? { ...env, PROSPEO_MIN_INTERVAL_MS: "600" }
-      : env;
   const runWaterfall = deps.runWaterfall ?? enrichCompanyContacts;
-  const sharedPrimaryFinders = resolveConfiguredFinderProviders(effectiveEnv);
-  const sharedTailFinders = resolveConfiguredTailFinderProviders(effectiveEnv);
+  const interval = Number(env.PROSPEO_MIN_INTERVAL_MS);
+  const dispatchFinder = createFinderDispatch(Number.isSafeInteger(interval) && interval >= 600 ? interval : 600);
+  const sharedPrimaryFinders = resolveConfiguredFinderProviders(env);
+  const sharedTailFinders = resolveConfiguredTailFinderProviders(env);
   const sharedCircuits = new PrismaCircuitBreakerStore(deps.prisma);
   const query = new EnrichmentExecutionQueryRepository(deps.prisma);
   const resultsAdapters: ContactEnrichmentResultsAdapterDeps = {
@@ -195,31 +195,29 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
     if (reachable.length === 0) {
       return notAdmitted(params.companyId, tier, "NO_CONFIGURED_FINDER");
     }
-    let enabledCount = 0;
+    const enabled: typeof reachable = [];
     for (const finder of reachable) {
-      if ((await checkProviderGates(deps.prisma, finder)).ok) enabledCount += 1;
+      if ((await checkProviderGates(deps.prisma, finder)).ok) enabled.push(finder);
     }
-    if (enabledCount === 0) {
+    if (enabled.length === 0) {
       return notAdmitted(params.companyId, tier, "NO_ENABLED_FINDER");
     }
     const verifiers = await gateConfiguredVerificationProviders(
       deps.prisma,
-      effectiveEnv,
-      deps.broker,
+      env,
     );
     const catchAllResolver = await gateConfiguredCatchAllResolver(
       deps.prisma,
-      effectiveEnv,
+      env,
     );
-    const result = await runWaterfall(
+    const { unavailableProviders = [], ...result } = await runWaterfall(
       {
         prisma: deps.prisma,
         ownerPrisma: deps.prisma,
-        finders: primary,
-        ...(tail.length > 0 ? { tailFinders: tail } : {}),
+        finders: enabled,
+        dispatchFinder,
         verifiers,
         catchAllResolver,
-        verificationBroker: deps.broker,
         circuits: sharedCircuits,
         actorId: params.actorId,
       },
@@ -240,9 +238,24 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
           : { maxVerificationCalls: params.maxProbe }),
       },
     );
+    const runId = params.runId;
+    if (runId && unavailableProviders.length) {
+      await deps.prisma.withWorkspace(params.workspaceId, async (tx) => {
+        for (const provider of unavailableProviders) {
+          await appendRunEvent(tx as never, {
+            workspaceId: params.workspaceId,
+            runId,
+            type: 'company_enrichment_observed',
+            level: 'warn',
+            payload: { companyId: params.companyId, provider, status: 'provider_unavailable' },
+          });
+        }
+      });
+    }
     if (result.skipped === "no_domain") {
       return {
         ...result,
+        tier,
         admission: "NOT_ADMITTED",
         reasonCode: "NO_DOMAIN",
         qualityCoverage: "PREREQUISITE_ONLY",
@@ -251,6 +264,7 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
     if (result.skipped === "no_contacts") {
       return {
         ...result,
+        tier,
         admission: "NOT_ADMITTED",
         reasonCode: "NO_CONTACTS",
         qualityCoverage: "PREREQUISITE_ONLY",
@@ -258,6 +272,7 @@ export function createBypassContactEnrichmentSafetyExecutor(deps: {
     }
     return {
       ...result,
+      tier,
       admission: "ADMITTED",
       qualityCoverage: "PREREQUISITE_ONLY",
     };

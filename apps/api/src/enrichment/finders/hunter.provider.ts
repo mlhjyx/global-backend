@@ -290,31 +290,23 @@ export class HunterProvider implements EmailEnrichmentAdapter {
     }
 
     const latencyMs = Date.now() - startedAt;
+    // Hunter REST v2 uses 429 for account usage exhaustion and 403 for request pacing.
     if (response.status === 429) {
-      const json429: unknown = await response.json?.().catch(() => null);
-      const serialized429 = json429 && typeof json429 === 'object' ? JSON.stringify(json429) : '';
-      const isQuotaExhausted =
-        /(?:quota|credit|usage_limit|monthly_limit|plan_limit|out_of_credits|exceeded\s+your\s+(?:monthly|plan|free))/iu.test(
-          serialized429,
-        );
       return {
-        status: 'error',
-        errorCode: isQuotaExhausted ? 'quota_exhausted' : 'rate_limited',
-        retryable: !isQuotaExhausted,
-        costMicrousd: 0,
-        latencyMs,
-        detail: isQuotaExhausted ? 'hunter_http_429_quota_exhausted' : 'hunter_http_429',
+        status: 'error', errorCode: 'provider_unavailable', retryable: false,
+        costMicrousd: 0, latencyMs, detail: 'hunter_http_429_usage_limit',
       };
     }
-    if (response.status === 401 || response.status === 403) {
-      // 凭据失效/欠费：立即熔断该 provider（编排层按 non-retryable 处理）。
+    if (response.status === 403) {
       return {
-        status: 'error',
-        errorCode: 'unauthorized',
-        retryable: false,
-        costMicrousd: 0,
-        latencyMs,
-        detail: `hunter_http_${response.status}`,
+        status: 'error', errorCode: 'rate_limited', retryable: true,
+        costMicrousd: 0, latencyMs, detail: 'hunter_http_403_rate_limit',
+      };
+    }
+    if (response.status === 401) {
+      return {
+        status: 'error', errorCode: 'unauthorized', retryable: false,
+        costMicrousd: 0, latencyMs, detail: 'hunter_http_401',
       };
     }
     if (HUNTER_DETERMINISTIC_4XX.has(response.status)) {
@@ -330,7 +322,7 @@ export class HunterProvider implements EmailEnrichmentAdapter {
       }
       return {
         status: 'error',
-        errorCode: parsed4xx.errorCode,
+        errorCode: parsed4xx.errorCode === 'quota_exceeded' ? 'provider_unavailable' : parsed4xx.errorCode,
         retryable: false,
         costMicrousd: 0,
         latencyMs,

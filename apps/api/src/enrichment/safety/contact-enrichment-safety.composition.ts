@@ -8,7 +8,7 @@ import type { ContactEnrichmentResultsPort } from "./contact-enrichment-results.
 import { listCompanyEnrichmentHeads } from "./enrichment-execution.repository";
 import type { ContactEnrichmentSafetyOptions, ContactEnrichmentSafetyResult } from "./contact-enrichment-safety.service";
 import { buildContactEnrichmentQualityResult, encodeContactEnrichmentResultCursor } from "./contact-enrichment-results.dto";
-import { buildContactEnrichmentQualityFacts } from "./contact-enrichment-quality-facts.dto";
+import { buildContactEnrichmentQualityFacts, buildStreamingContactEnrichmentQualityFacts } from "./contact-enrichment-quality-facts.dto";
 import { readStreamingContactEnrichmentResult } from "./streaming-contact-enrichment-results";
 
 /** Scoped adapter dependencies; exported so the real list/read page behaviour is directly testable. */
@@ -31,14 +31,14 @@ async function enrichmentResultsPage(
   build: (
     record: import('./enrichment-safety.contract').EnrichmentRuntimeExecutionRecord,
   ) => unknown,
-  includeStreaming = false,
+  buildStreaming: (result: import('./contact-enrichment-results.dto').ContactEnrichmentQualityResultV1) => unknown,
 ) {
   const scope = { workspaceId: context.workspaceId, companyId };
   const heads = await listCompanyEnrichmentHeads(deps.database, scope, {
     limit: parsed.limit,
     cursor: parsed.cursor,
     businessRunId: parsed.businessRunId,
-    includeStreaming,
+    includeStreaming: true,
   });
   // Unknown/foreign/soft-deleted company: no legitimate empty page exists.
   if (heads === null) return null;
@@ -47,7 +47,7 @@ async function enrichmentResultsPage(
   for (const head of page) {
     if (head.streaming) {
       const result = await readStreamingContactEnrichmentResult(deps.database, scope, { id: head.id });
-      if (result) items.push(result);
+      if (result) items.push(buildStreaming(result));
     } else {
       const record = await deps.loadById(scope, head.id);
       if (record) items.push(build(record));
@@ -84,7 +84,7 @@ export function listContactEnrichmentResults(
   companyId: string,
   parsed: import('./contact-enrichment-results.dto').ContactEnrichmentResultsQuery,
 ) {
-  return enrichmentResultsPage(deps, context, companyId, parsed, buildContactEnrichmentQualityResult, true);
+  return enrichmentResultsPage(deps, context, companyId, parsed, buildContactEnrichmentQualityResult, (result) => result);
 }
 export async function readContactEnrichmentResult(
   deps: ContactEnrichmentResultsAdapterDeps,
@@ -103,15 +103,20 @@ export function listContactEnrichmentQualityFacts(
   companyId: string,
   parsed: import('./contact-enrichment-results.dto').ContactEnrichmentResultsQuery,
 ) {
-  return enrichmentResultsPage(deps, context, companyId, parsed, buildContactEnrichmentQualityFacts);
+  return enrichmentResultsPage(deps, context, companyId, parsed, buildContactEnrichmentQualityFacts, buildStreamingContactEnrichmentQualityFacts);
 }
-export function readContactEnrichmentQualityFacts(
+export async function readContactEnrichmentQualityFacts(
   deps: ContactEnrichmentResultsAdapterDeps,
   context: { workspaceId: string },
   companyId: string,
   operationRef: string,
 ) {
-  return enrichmentResultByRef(deps, context, companyId, operationRef, buildContactEnrichmentQualityFacts);
+  const existing = await enrichmentResultByRef(deps, context, companyId, operationRef, buildContactEnrichmentQualityFacts);
+  if (existing) return existing;
+  const streaming = await readStreamingContactEnrichmentResult(
+    deps.database, { workspaceId: context.workspaceId, companyId }, { operationRef },
+  );
+  return streaming ? buildStreamingContactEnrichmentQualityFacts(streaming) : null;
 }
 export interface ManagedContactEnrichmentSafety {
   readonly broker: ExecutionBroker;

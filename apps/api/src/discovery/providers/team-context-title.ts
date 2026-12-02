@@ -413,7 +413,7 @@ function cleanLinkedInRoleCandidate(
   options: { readonly requireRoleSignal: boolean },
 ): string | undefined {
   let text = trimEdgeChars(
-    raw.trim().replace(TRAILING_DATE_RANGE_RE, '').trim(),
+    trimContactTitleMarkup(raw).replace(TRAILING_DATE_RANGE_RE, '').trim(),
     '•·|–—-:,;("\'',
     '•·|–—-:,;)"\'',
   )
@@ -453,20 +453,38 @@ function cleanLinkedInRoleCandidate(
 }
 
 function stripLeadingPersonName(clause: string, personNames: readonly string[]): string {
-  const trimmed = clause.trim();
-  for (const name of personNames) {
-    if (!name) continue;
-    const foldedClause = foldRoleText(trimmed);
-    const foldedName = foldRoleText(name);
-    if (foldedName && foldedClause.startsWith(foldedName)) {
-      const rest = trimmed
-        .slice(name.length)
-        .replace(/^[\s–—\-|·:,]+/u, '')
-        .trim();
-      if (rest) return rest;
-    }
+  const trimmed = trimContactTitleMarkup(clause);
+  const words = Array.from(trimmed.matchAll(/[\p{L}\p{M}\p{N}]+/gu));
+  const foldedWords = words.map(([word]) => foldRoleText(word));
+  const names = personNames.map(foldRoleText).filter(Boolean).sort((a, b) => b.length - a.length);
+  for (const name of names) {
+    const parts = name.split(' ');
+    if (!parts.every((part, i) => part === foldedWords[i])) continue;
+    const last = words[parts.length - 1]!;
+    const remainder = trimContactTitleMarkup(trimmed.slice(last.index + last[0].length));
+    if (remainder && hasRoleEvidence(remainder, '', { name: '' })) return remainder;
   }
+  // Earlier writers could leave a lowercase suffix of the person's name in front of the role.
+  const legacy = /^([a-z]{1,3})\s+(?=\p{Lu})(.+)$/u.exec(trimmed);
+  if (legacy && names.some((name) => name.split(' ').some((part) =>
+    part.length > legacy[1].length && part.endsWith(legacy[1]),
+  )) && hasRoleEvidence(legacy[2], '', { name: '' })) return legacy[2];
   return trimmed;
+}
+
+function trimContactTitleMarkup(raw: string): string {
+  return trimEdgeChars(raw, '•·|–—-:,;("#*_>', '•·|–—-:,;)"#*_>')
+    .replace(/^(?:experience|berufserfahrung|current|aktuell|role|title|position|funktion)(?:\s*[:：]\s*|\s+#+\s*)/iu, '')
+    .replace(/#+/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .trim();
+}
+
+export function cleanDiscoveredContactTitle(
+  raw: string | null | undefined,
+  fullName: string,
+): string | undefined {
+  return raw ? stripLeadingPersonName(raw, [fullName]) || undefined : undefined;
 }
 
 /**

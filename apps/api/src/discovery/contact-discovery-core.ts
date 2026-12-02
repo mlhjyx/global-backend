@@ -1,3 +1,8 @@
+import { companyEmailDomain, inferWebsiteMailbox, websiteDomainHasMx } from './providers/website-mailbox';
+import { foldRoleText } from './providers/social-role-lexicon';
+import { isPlaceholderContact } from './providers/contact-quality-filter';
+import { personNameParts } from '../enrichment/finders/email-enrichment-provider';
+import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
 import type { CanonicalCompany, Prisma } from '@prisma/client';
 import { ConflictException, NotFoundException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
@@ -441,6 +446,53 @@ async function discoverCompanyContacts(
     for (const entry of perAdapter) {
       for (const [name, count] of Object.entries(entry.diagnostics ?? {})) {
         adapterDiagnostics[name] = (adapterDiagnostics[name] ?? 0) + count;
+      }
+    }
+
+    const domain = loaded.company.domain;
+    if (domain) {
+      const published = perAdapter
+        .filter(({ key }) => key === 'decision_maker' || key === 'public_web')
+        .flatMap(({ contacts }) => contacts)
+        .filter((contact) => contact.email && contact.sourcePage &&
+          isCompanyWebsitePageUrl(contact.emailSourcePage ?? contact.sourcePage, domain));
+      const domains = [...new Set(published.flatMap(({ email }) => {
+        const host = companyEmailDomain(email!, domain);
+        return host ? [host] : [];
+      }))].slice(0, 5);
+      if (domains.length && await authorizeExternalAction()) {
+        const mx = await Promise.all(domains.map(async (host) => await websiteDomainHasMx(host) ? host : null));
+        adapterDiagnostics.websitePublishedEmails = new Set(published.map(({ email }) => email)).size;
+        adapterDiagnostics.websiteMxDomains = mx.filter(Boolean).length;
+        const samples = new Map<string, { fullName: string; email: string }>();
+        const namesWithEmail = new Set(perAdapter.flatMap(({ contacts }) =>
+          contacts.filter(({ email }) => email).map(({ fullName }) => foldRoleText(fullName)),
+        ));
+        for (const entry of perAdapter.filter(({ key }) => key === 'decision_maker')) {
+          for (const contact of entry.contacts) {
+            const { fullName, email, emailSourcePage } = contact;
+            if (!email || !emailSourcePage || !isCompanyWebsitePageUrl(emailSourcePage, domain) ||
+                isPlaceholderContact(contact) || loaded.suppressedEmails.has(email)) continue;
+            samples.set(email, { fullName, email });
+          }
+        }
+        let inferred = 0;
+        for (const entry of perAdapter) {
+          entry.contacts = entry.contacts.map((contact) => {
+            const name = foldRoleText(contact.fullName);
+            if (namesWithEmail.has(name) || isPlaceholderContact(contact) ||
+                !personNameParts(contact.fullName)) return contact;
+            const guesses = mx.flatMap((host) => {
+              const email = host && inferWebsiteMailbox(contact.fullName, host, [...samples.values()]);
+              return email && !loaded.suppressedEmails.has(email) ? [email] : [];
+            });
+            if (guesses.length !== 1) return contact;
+            namesWithEmail.add(name);
+            inferred += 1;
+            return { ...contact, inferredEmail: guesses[0] };
+          });
+        }
+        adapterDiagnostics.websiteInferredEmails = inferred;
       }
     }
 
