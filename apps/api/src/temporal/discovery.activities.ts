@@ -3196,21 +3196,33 @@ export function createDiscoveryActivities(deps: {
         if (run.status !== 'RUNNING') throw ApplicationFailure.nonRetryable('DISCOVERY_RUN_NOT_ACTIVE', 'DISCOVERY_RUN_NOT_ACTIVE');
         const stats = isPlainRecord(run.stats) ? run.stats : {};
         const loss = queryLossFromStats(stats);
-        for (const { ordinal, reason } of exhausted) {
-          const key = keys[ordinal]!;
-          const closed = await tx.executionOperation.updateMany({
-            where: { workspaceId: args.workspaceId, subjectId: args.runId, attemptId: args.runId,
-              producer: 'discovery.execute_query', operationKey: key, requestSha256: key, state: 'IN_FLIGHT' },
-            data: { state: 'ABANDONED' },
-          });
-          if (closed.count === 1) {
-            countLoss(sourceLoss(loss, plan[ordinal]!.source_class, null), 'abandoned', reason);
-            loss.abandonedQueries++;
+        if (exhausted.length) {
+          // Fence the reported claims in a single statement. RETURNING contains only first
+          // transitions, so an activity retry cannot increment any loss a second time.
+          const failedKeys = exhausted.map(q => keys[q.ordinal]!);
+          const closed = await tx.$queryRaw<{ operation_key: string }[]>`
+            UPDATE public.execution_operation SET state = 'ABANDONED'
+            WHERE workspace_id = ${args.workspaceId}::uuid AND subject_id = ${args.runId}::uuid
+              AND attempt_id = ${args.runId}::uuid AND producer = 'discovery.execute_query'
+              AND state = 'IN_FLIGHT' AND request_sha256 = operation_key
+              AND operation_key = ANY(${failedKeys}::text[])
+            RETURNING operation_key
+          `;
+          const newlyClosed = new Set(closed.map(row => row.operation_key));
+          for (const { ordinal, reason } of exhausted) {
+            if (newlyClosed.has(keys[ordinal]!)) {
+              countLoss(sourceLoss(loss, plan[ordinal]!.source_class, null), 'abandoned', reason);
+              loss.abandonedQueries++;
+            }
           }
         }
-        // Commit the loss even if the coverage limit below rejects this run.
-        await tx.discoveryRun.update({ where: { id: args.runId },
-          data: { stats: { ...stats, queryLoss: loss } as unknown as Prisma.InputJsonValue } });
+        // Commit observed loss even when the limit rejects this run.
+        if (exhausted.length || !Object.hasOwn(stats, 'queryLoss')) {
+          await tx.discoveryRun.update({
+            where: { id: args.runId },
+            data: { stats: { ...stats, queryLoss: loss } as unknown as Prisma.InputJsonValue },
+          });
+        }
         const rows = await tx.$queryRaw<{ ordinal: number; outcome: string; digest: string | null; result: Prisma.JsonValue }[]>`
           SELECT * FROM public.read_customer_discovery_query_coverage_v2(
             ${args.workspaceId}::uuid, ${args.runId}::uuid, ${keys}::text[])
