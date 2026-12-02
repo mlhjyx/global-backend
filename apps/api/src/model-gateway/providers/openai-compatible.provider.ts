@@ -393,7 +393,12 @@ export class OpenAICompatibleProvider implements ModelProvider {
         signal: input.signal,
       },
       ctx,
-    );
+    ).catch((error: unknown) => {
+      // Body readers classify a cancelled fetch as a transport read failure.
+      // Preserve the caller's reason so the runtime can distinguish a deadline from cancellation.
+      if (error instanceof ProviderTransportError) input.signal?.throwIfAborted();
+      throw error;
+    });
     const provenance = resolutionProvenance(
       model,
       resolvedModel,

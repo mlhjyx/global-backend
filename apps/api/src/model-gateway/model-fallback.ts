@@ -1,9 +1,7 @@
 /**
  * 跨通道模型自动降级链（Batch 1.4-A）：
  *
- * 仅在非平台出网围栏路径、且 D13 确定未计费上游故障
- * （`definiteModelFailureCode(err) !== undefined`，如中转池 HTTP 429/500-503 或建连失败、
- * 原预算预留已 RELEASED）时启用，避免单条中转线路临时抖动直接打断客户任务。
+ * 结构化任务运行时负责按失败类型判断是否继续本链，平台出网围栏不使用本链。
  *
  * 治理护栏：
  *  - 默认关闭，需部署显式开启 `MODEL_CROSS_CHANNEL_FALLBACK_ENABLED=on` 或配置
@@ -58,13 +56,6 @@ export function isCrossChannelFallbackEnabled(
   if (flag === 'on' || flag === 'true' || flag === '1') return true;
   if (flag === 'off' || flag === 'false' || flag === '0') return false;
   return Boolean((env[MODEL_CROSS_CHANNEL_FALLBACKS_JSON_ENV] ?? '').trim());
-}
-
-/** 仅在旧执行预算旁路模式下允许主模型单跳超时自动切换备用通道，保持 enforce 模式 D13 fail-closed 不变。 */
-export function isCrossChannelTimeoutFallbackEnabled(
-  env: NodeJS.ProcessEnv = process.env,
-): boolean {
-  return isCrossChannelFallbackEnabled(env);
 }
 
 /** 解析给定主模型与任务的跨渠道备选模型列表（最多 2 个；终判任务严格遵守 JUDGE_MODEL_ALLOWLIST）。 */
