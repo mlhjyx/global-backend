@@ -39,12 +39,12 @@ pnpm contracts:gen     # 从 openapi/openapi.json 生成 src/generated/api.ts
 | HTTP | 常见 `code` | 说明 |
 | --- | --- | --- |
 | 400 | `VALIDATION_ERROR` | 请求参数或游标格式不合法 |
-| 401 | `UNAUTHORIZED` / `TOKEN_EXPIRED` | 未携带有效令牌或令牌已过期 |
-| 403 | `FORBIDDEN` / `ACTION_DENIED` | 缺少所需权限范围或被策略拒绝 |
+| 401 | `UNAUTHORIZED` | 未携带有效令牌、令牌过期或校验失败 |
+| 403 | `FORBIDDEN` | 缺少所需权限范围或被策略拒绝 |
 | 404 | `NOT_FOUND` | 资源不存在或不属于当前工作空间 |
 | 409 | `INVALID_STATE` / `VERSION_CONFLICT` / `SUPPRESSED` | 状态不满足前置条件、版本冲突或对象已禁联 |
 | 502 | `MODEL_UPSTREAM_UNUSABLE` | 模型上游返回不可用结果（截断、过滤、上游 429/5xx 等），原因码见 `details.reasonCode` |
-| 503 | `PROVIDER_UNAVAILABLE` | 外部数据源或依赖服务暂不可用 |
+| 503 | 各功能的 `*_UNAVAILABLE`（如 `OUTREACH_DNC_WRITER_UNAVAILABLE`）、`RUNTIME_ADMISSION_CLOSED` | 依赖服务或运行准入暂不可用，稍后重试 |
 
 ## 变更与兼容性检查
 
