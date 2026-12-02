@@ -188,9 +188,8 @@ async function probe(
   } catch (error) {
     if (
       error instanceof ToolPolicyDenied &&
-      /^(?:source_policy(?: |$)|purpose not allowed for |domain \S+ is SUSPENDED$|source compliance )/u.test(
-        error.reason,
-      )
+      (/^(?:source_policy(?: |$)|purpose not allowed for |domain \S+ is SUSPENDED$|source compliance )/u.test(error.reason) ||
+        !isExecutionControlError(error))
     ) {
       return commit(deps, args, key, "policy_blocked");
     }
