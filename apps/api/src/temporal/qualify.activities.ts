@@ -1,7 +1,6 @@
 import type { CustomerCommand } from './customer-command';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import type { LeadService } from '../lead/lead.service';
-import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { scoreLead } from '../lead/scoring';
@@ -92,6 +91,23 @@ async function recordScoredBatch(
   });
 }
 
+// A concurrent lead update invalidates a PostgreSQL REPEATABLE READ writer.
+// Retry the whole uncommitted batch so both contact facts and the human decision
+// are read again. Publish counts and advance the cursor only after commit.
+async function scoreBatchTransaction<T>(prisma: PrismaService, workspaceId: string,
+  score: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await prisma.withWorkspace(workspaceId, score, {
+        isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: 10_000, timeout: 60_000,
+      });
+    } catch (error) {
+      if (!(error instanceof Prisma.PrismaClientKnownRequestError) ||
+          !['P2034', 'P2002', 'P2025'].includes(error.code) || attempt >= 3) throw error;
+    }
+  }
+}
+
 /**
  * Qualify 处理链（PRD 5.6）：canonical 候选 → 确定性评分 → Lead + 四队列。
  * 幂等：lead 按 (workspace, icp, company) upsert，重跑刷新分数不重复建。
@@ -153,9 +169,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
       let batchNo = 0;
       const queues: Record<string, number> = { recommended: 0, needs_review: 0, rejected: 0, suppressed: 0, sanctions_hold: 0 };
       for (;;) {
-        const done = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
-          // Score from one coherent set of contact facts while L2 and human decisions may race.
-          await lockWorkspaceSuppressionPolicy(tx, args.workspaceId);
+        const page = await scoreBatchTransaction(deps.prisma, args.workspaceId, async (tx) => {
           const companies = await tx.canonicalCompany.findMany({
             take: batchSize,
             ...(companyId ? { where: { id: companyId } } : cursor ? { where: { id: { gt: cursor } } } : {}),
@@ -170,7 +184,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
               },
             },
           });
-          if (!companies.length) return true;
+          if (!companies.length) return null;
           // QGO 步 10：本批的候选批次引用与候选清单（CandidateBatchCompleted 事件载荷 +
           // 写进每条 lead 的 score_detail.candidateBatchRef，供提升 QGO 时回溯证据批次）。
           const batchRef = `qualify:${args.runRef ?? 'direct'}:${batchNo}`;
@@ -255,6 +269,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
               select: {
                 id: true,
                 status: true,
+                version: true,
                 fitVerdict: true,
                 fitReasons: true,
                 scoreDetail: true,
@@ -344,34 +359,23 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
             // LeadQualified 快照的 scored_at 读它。
             const scoredAt = new Date();
             // 评分只写 scores/queue/status —— **绝不覆盖 fitVerdict/fitReasons**（那是资格门① 的产物）。
-            const upsertedLead = await tx.lead.upsert({
-              where: {
-                workspaceId_icpId_canonicalCompanyId: {
-                  workspaceId: args.workspaceId,
-                  icpId: args.icpId,
-                  canonicalCompanyId: c.id,
-                },
-              },
-              update: {
-                totalScore: result.totalScore,
-                scores: result.scores as unknown as Prisma.InputJsonValue,
-                scoreDetail: scoreDetail as unknown as Prisma.InputJsonValue,
-                scoredAt,
-                ...(humanFinal ? {} : { status: status as never, queue }),
-                version: { increment: 1 },
-              },
-              create: {
-                workspaceId: args.workspaceId,
-                icpId: args.icpId,
-                canonicalCompanyId: c.id,
-                status: status as never,
-                queue,
-                totalScore: result.totalScore,
-                scores: result.scores as unknown as Prisma.InputJsonValue,
-                scoreDetail: scoreDetail as unknown as Prisma.InputJsonValue,
-                scoredAt,
-              },
-            });
+            const scoreFields = {
+              totalScore: result.totalScore,
+              scores: result.scores as unknown as Prisma.InputJsonValue,
+              scoreDetail: scoreDetail as unknown as Prisma.InputJsonValue,
+              scoredAt,
+            };
+            const scoredLead = existing
+              ? await tx.lead.update({
+                  where: { id: existing.id, version: existing.version },
+                  data: { ...scoreFields, ...(humanFinal ? {} : { status, queue }), version: { increment: 1 } },
+                  select: { id: true },
+                })
+              : await tx.lead.create({
+                  data: { workspaceId: args.workspaceId, icpId: args.icpId, canonicalCompanyId: c.id,
+                    ...scoreFields, status, queue },
+                  select: { id: true },
+                });
             // 记/更制裁审计件（命中时）：名单/条目 ref/版本/分数/复核态——🔴 非个人传记（只公司名 + 名单条目引用）。
             if (screenMatches.length) {
               const data = {
@@ -394,11 +398,9 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
                 create: { workspaceId: args.workspaceId, canonicalCompanyId: c.id, ...data },
               });
             }
-            queues[queue] = (queues[queue] ?? 0) + 1;
             batchQueues[queue] = (batchQueues[queue] ?? 0) + 1;
-            scored += 1;
             batchCandidates.push({
-              lead_id: (upsertedLead as { id?: string } | null)?.id ?? null,
+              lead_id: scoredLead.id,
               canonical_company_id: c.id,
               queue,
               fit_verdict: authoritativeFit,
@@ -416,7 +418,9 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
               scoredAt: scoredAt.toISOString(),
             });
           }
-          if (companyId) return true;
+          const pageResult = { lastId: companies[companies.length - 1].id, final: Boolean(companyId) || companies.length < batchSize,
+            count: batchCandidates.length, queues: batchQueues };
+          if (companyId) return pageResult;
           // 每 run 每批一条（设计 2026-11-08 QGO §4.2）：批次产出与判定分布进 outbox，
           // 与 lead upsert 同事务（at-least-once 由事件幂等消费吸收）。载荷无个人数据。
           await tx.outboxEvent.create({
@@ -445,11 +449,14 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
             batchRef,
             items: batchScoredItems,
           });
-          batchNo += 1;
-          cursor = companies[companies.length - 1].id;
-          return companies.length < batchSize;
+          return pageResult;
         });
-        if (done) break;
+        if (!page) break;
+        scored += page.count;
+        for (const [queue, count] of Object.entries(page.queues)) queues[queue] += count;
+        if (page.final) break;
+        batchNo += 1;
+        cursor = page.lastId;
       }
       if (companyId) return { scored, queues };
       await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {

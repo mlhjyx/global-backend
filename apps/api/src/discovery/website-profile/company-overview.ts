@@ -1,3 +1,4 @@
+import { streamingWebsiteUrl } from '../streaming/stored-extraction';
 import { STREAMING_PROFILE_FIELD } from '../../lead/company-profile';
 import type { Prisma } from '@prisma/client';
 
@@ -182,7 +183,7 @@ export async function loadCompanyOverviewPublication(
     })
     : null;
   const stream = record(attributes?.streaming_extraction);
-  const streamUrl = companyWebsiteSource(stream?.homepageUrl, company.domain);
+  const streamUrl = streamingWebsiteUrl(stream?.homepageUrl, company.domain);
   const streamProof = streamUrl && validTimestamp(stream?.profileObservedAt)
     ? await tx.fieldEvidence.findFirst({
         where: { workspaceId, entityType: 'company', entityId: company.id, field: STREAMING_PROFILE_FIELD,

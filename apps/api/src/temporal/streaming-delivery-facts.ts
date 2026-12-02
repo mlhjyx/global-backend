@@ -3,8 +3,7 @@ import { isStrictRoleEmail, normalizeCompanyDomain, type GreenCompanyFact } from
 import { websiteItemProofKey, type WEBSITE_LIST_FIELDS, type EntityGraphFact } from '../shared-facts/entity-graph-types';
 import type { ObjectiveCompanyProfile } from '../discovery/streaming/shared-pool-recall.port';
 import { companyContactObservation, persistCompanyContactPoints } from '../discovery/company-contact-points';
-import { companyWebsiteSource } from '../discovery/website-profile/company-overview';
-import { isContactFreeText } from '../discovery/raw-source-provider-normalizer';
+import { deliveryLabels, streamingWebsiteUrl } from '../discovery/streaming/stored-extraction';
 import { emailOrDomainMatchesSuppression } from '../discovery/suppression-value';
 import { describeCompanyRole, STREAMING_PROFILE_FIELD } from '../lead/company-profile';
 
@@ -29,17 +28,13 @@ export function freshDeliveryProfile(profile: ObjectiveCompanyProfile, homepageU
   return { homepageUrl, observedAt, tradeRole: profile.tradeRole, tradeRoleConfidence: profile.tradeRoleConfidence, ownManufacturing: profile.ownManufacturing, partnerBrands: profile.partnerBrands, mainProducts: profile.productTags };
 }
 
-function publicLabels(values: readonly string[]) {
-  return values.filter((value) => value.length <= 100 && isContactFreeText(value) && !/[<>\p{Cc}]/u.test(value)).slice(0, 50);
-}
-
 /** Caller holds the company row and workspace suppression locks. No direct cross-tenant reads. */
 export async function projectDeliveryProfile(
   tx: Prisma.TransactionClient, workspaceId: string,
   company: { id: string; domain: string | null; attributes: Record<string, unknown> },
   profile: DeliveryProfile,
 ) {
-  const url = companyWebsiteSource(profile.homepageUrl, company.domain);
+  const url = streamingWebsiteUrl(profile.homepageUrl, company.domain);
   if (!url || !Number.isFinite(Date.parse(profile.observedAt))) return;
   const previous = company.attributes.streaming_extraction;
   const stream = previous && typeof previous === 'object' && !Array.isArray(previous)
@@ -51,8 +46,8 @@ export async function projectDeliveryProfile(
     homepageUrl: url, tradeRole,
     tradeRoleConfidence: profile.tradeRoleConfidence ?? null,
     ownManufacturing: profile.ownManufacturing ?? null,
-    partnerBrands: publicLabels(profile.partnerBrands),
-    mainProducts: publicLabels(profile.mainProducts),
+    partnerBrands: deliveryLabels(profile.partnerBrands),
+    mainProducts: deliveryLabels(profile.mainProducts),
     profileObservedAt: observedAt.toISOString(),
   };
   if (!tradeRole && !fields.partnerBrands.length && !fields.mainProducts.length && fields.ownManufacturing === null) return;
@@ -74,7 +69,7 @@ export async function projectSharedWebsiteFact(
   company: { id: string; domain: string | null; attributes: Record<string, unknown> },
   { green, entity }: SharedWebsiteFact,
 ) {
-  const url = companyWebsiteSource(green.homepageUrl, company.domain);
+  const url = streamingWebsiteUrl(green.homepageUrl, company.domain);
   if (!url || normalizeCompanyDomain(green.domain) !== normalizeCompanyDomain(company.domain) ||
       !fromWebsite(green.sourceKind) || !(Date.parse(green.expiresAt) > Date.now())) return;
   // Merged entity rows can contain registry or directory fields. Legacy green rows

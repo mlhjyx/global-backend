@@ -171,7 +171,7 @@ export async function companyMayUseExternalProcessing(
   if (!companyMatchesSuppression(suppressions, company)) {
     const attributes = jsonObject(company.attributes);
     const sanitized = sanitizeCanonicalCompanyAttributes(attributes);
-    if (JSON.stringify(sanitized) !== JSON.stringify(attributes)) {
+    if (!canonicalCompanyAttributesEqual(sanitized, attributes)) {
       await tx.canonicalCompany.updateMany({
         where: { id: company.id, status: { not: 'SUPPRESSED' } },
         data: {
@@ -220,7 +220,7 @@ export async function companyMayUseExternalProcessingMany(
     if (!companyMatchesSuppression(suppressions, company)) {
       const attributes = jsonObject(company.attributes);
       const sanitized = sanitizeCanonicalCompanyAttributes(attributes);
-      if (JSON.stringify(sanitized) !== JSON.stringify(attributes)) {
+      if (!canonicalCompanyAttributesEqual(sanitized, attributes)) {
         await tx.canonicalCompany.updateMany({
           where: { id: company.id, status: { not: 'SUPPRESSED' } },
           data: {

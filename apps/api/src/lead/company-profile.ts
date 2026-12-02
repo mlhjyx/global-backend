@@ -7,16 +7,20 @@ function record(value: unknown): Record<string, unknown> {
 export function storedCompanyProfile(attributes: Record<string, unknown>) {
   const legacy = record(attributes.website_profile);
   const stream = record(attributes.streaming_extraction);
-  const role = legacy.trade_role === 'unknown' ? null : legacy.trade_role;
+  const streamingRole = stream.tradeRole ?? stream.trade_role;
+  const useLegacyRole = typeof legacy.trade_role === 'string' && legacy.trade_role.trim().length > 0 &&
+    (legacy.trade_role !== 'unknown' || !streamingRole);
+  const confidence = streamingRole ? stream.tradeRoleConfidence ?? stream.trade_role_confidence : null;
+  const streamBrands = Array.isArray(stream.carried_brands) && stream.carried_brands.length ? stream.carried_brands :
+    (Array.isArray(stream.partnerBrands) ? stream.partnerBrands.map((name) => ({ name })) : []);
   return {
     ...legacy,
-    trade_role: role ?? stream.tradeRole ?? stream.trade_role ?? legacy.trade_role,
-    trade_role_confidence: legacy.trade_role_confidence ?? stream.tradeRoleConfidence,
+    trade_role: useLegacyRole ? legacy.trade_role : streamingRole,
+    trade_role_confidence: useLegacyRole ? legacy.trade_role_confidence : confidence,
     own_manufacturing: legacy.own_manufacturing ?? stream.ownManufacturing,
     carries_chinese_brand: legacy.carries_chinese_brand ?? stream.carries_chinese_brand,
     carries_foreign_brand: legacy.carries_foreign_brand ?? stream.carries_foreign_brand,
-    carried_brands: legacy.carried_brands ?? stream.carried_brands ??
-      (Array.isArray(stream.partnerBrands) ? stream.partnerBrands.map((name) => ({ name })) : []),
+    carried_brands: Array.isArray(legacy.carried_brands) && legacy.carried_brands.length ? legacy.carried_brands : streamBrands,
   };
 }
 

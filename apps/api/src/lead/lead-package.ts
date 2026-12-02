@@ -11,6 +11,7 @@ import { isStableSafeHttpsUrl } from '../discovery/raw-source-provider-normalize
 import {
   COMPANY_OVERVIEW_EVIDENCE_FIELD, companyWebsiteSource, readCompanyWebsiteOverview,
 } from '../discovery/website-profile/company-overview';
+import { streamingWebsiteUrl } from '../discovery/streaming/stored-extraction';
 import { describeCompanyRole, storedCompanyProfile, STREAMING_PROFILE_FIELD } from './company-profile';
 import { clamp01 } from './scoring';
 import { deriveFitReasonCodes } from './reason-codes';
@@ -258,7 +259,7 @@ function leadCompanyOverview(
     row.field === 'website_profile.source_url' && row.sourceUrl === legacyUrl,
   ) : undefined;
   const stream = record(attributes.streaming_extraction);
-  const streamUrl = companyWebsiteSource(stream.homepageUrl, domain);
+  const streamUrl = streamingWebsiteUrl(stream.homepageUrl, domain);
   const proof = streamUrl ? displayEvidence.find((row) => row.field === STREAMING_PROFILE_FIELD &&
     row.sourceUrl === streamUrl && isoInstant(row.fetchedAt) === stream.profileObservedAt) : undefined;
   const generated = proof ? describeCompanyRole(stream.tradeRole) : null;

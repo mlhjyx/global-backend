@@ -684,6 +684,7 @@ export class LeadService {
           ),
         );
         if (!matchedSuppression && suppressedContactIds.size > 0 && !hasDeliverableReachability) {
+          if (refreshRunId) return withQueueBasis(lead, false);
           throw new ConflictException({
             error: {
               code: 'SUPPRESSED_CONTACT_UNREACHABLE',
@@ -711,6 +712,7 @@ export class LeadService {
             subjectId: leadId,
             actorId: ctx.userId,
           });
+          if (refreshRunId) return withQueueBasis(lead, false);
           return {
             storageRightsDenied: true as const,
             effect: rights.effect,
@@ -725,6 +727,7 @@ export class LeadService {
             ? await this.sanctions.listFreshness()
             : undefined;
         if (listFreshness?.active && listFreshness.stale) {
+          if (refreshRunId) return withQueueBasis(lead, false);
           throw new ConflictException({
             error: {
               code: 'SANCTIONS_LIST_STALE',
@@ -772,6 +775,7 @@ export class LeadService {
           liveBlocking = reviewState !== 'cleared_false_positive';
         }
         if (priorBlocking || liveBlocking) {
+          if (refreshRunId) return withQueueBasis(lead, false);
           throw new ConflictException({
             error: {
               code: 'SANCTIONS_HOLD_UNRESOLVED',
