@@ -24,7 +24,9 @@ export function inactiveRegisteredCompany(attributes: unknown): boolean {
 }
 
 export function companyRegistration(attributes: unknown): string | null {
-  return ukRegistrationNumber(registry(attributes).company_number);
+  const oc = record(record(attributes).opencorporates);
+  return ukRegistrationNumber(registry(attributes).company_number) ??
+    (oc.jurisdiction_code === 'gb' ? ukRegistrationNumber(oc.company_number) : null);
 }
 
 export function hasRegistrationEvidence(attributes: unknown): boolean {

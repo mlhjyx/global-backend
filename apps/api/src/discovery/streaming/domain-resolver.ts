@@ -553,8 +553,10 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     if (effectiveDomain && resolved.source === 'existing') {
       await input.prisma.withWorkspace(input.workspaceId, (tx) => tx.canonicalCompany.updateMany({
         where: { id: input.companyId, domain: input.company.domain, status: { not: 'SUPPRESSED' },
-          ...(companyRegistration(input.company.attributes) ? { attributes: { path: ['ch_registry', 'company_number'],
-            equals: companyRegistration(input.company.attributes)! } } : {}) },
+          ...(companyRegistration(input.company.attributes) ? { OR: [
+            { attributes: { path: ['ch_registry', 'company_number'], equals: companyRegistration(input.company.attributes)! } },
+            { attributes: { path: ['opencorporates', 'company_number'], equals: companyRegistration(input.company.attributes)! } },
+          ] } : {}) },
         data: { domain: null, version: { increment: 1 } },
       }));
     }
@@ -617,7 +619,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     });
     if (extraction?.pagesFetched.length && !isCompanyWebsitePageUrl(extraction.homepageUrl, effectiveDomain)) return discard();
     const registration = await reconcileWebsiteRegistry({ ...input, domain: effectiveDomain,
-      facts: extraction?.websiteIdentity, authorizeExternalAction, signal: input.stages?.cancellation });
+      facts: extraction?.websiteIdentity, authorizeExternalAction, deadlineMs: fetchStarted + 59_500, signal: input.stages?.cancellation });
     if (registration.outcome === 'duplicate') return { ...empty, duplicate: true, domain: null, domainResolutionSource: 'conflict' };
     if (registration.outcome === 'conflict') return discard();
     if (registration.outcome === 'unverified') {

@@ -5,7 +5,7 @@ import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import type { CompaniesHouseInput, CompaniesHouseOutput } from '../../tools/source-tools';
 import { companyIdentity, normalizeCompanyName } from '../identity';
 import { companyMayUseExternalProcessing, loadMaterializableCompanyState } from '../company-suppression-gate';
-import { sanitizeCanonicalCompanyAttributes } from '../canonical-company-attributes';
+import { canonicalCompanyAttributesEqual, sanitizeCanonicalCompanyAttributes } from '../canonical-company-attributes';
 import { normalizeCountryValue } from '../company-normalization';
 import { companyRegistration, inactiveRegisteredCompany, websiteIdentityConflicts } from './qualification-evidence';
 import type { WebsiteIdentity } from './website-registration';
@@ -42,7 +42,7 @@ export function profileRegistryAttributes(p: ChCompanyProfile, now = Date.now())
 export async function reconcileWebsiteRegistry(input: {
   company: Company; companyId: string; domain: string | null; facts?: WebsiteIdentity;
   workspaceId: string; runId: string; prisma: PrismaService; broker: ExecutionBroker;
-  authorizeExternalAction: () => Promise<boolean>; signal?: AbortSignal;
+  authorizeExternalAction: () => Promise<boolean>; signal?: AbortSignal; deadlineMs: number;
 }): Promise<{ outcome: 'allow' | 'conflict' | 'unverified' | 'duplicate'; company?: BoundCompany }> {
   const original = companyRegistration(input.company.attributes);
   const numbers = input.facts?.registrationNumbers ?? [];
@@ -57,23 +57,30 @@ export async function reconcileWebsiteRegistry(input: {
   const ctx: ToolContext = { workspaceId: input.workspaceId, runId: input.runId, purpose: 'discovery',
     correlationId: input.runId + ':' + input.companyId + ':uk-profile',
     artifactSubject: { subjectType: 'company', subjectId: input.companyId }, authorizeExternalAction: input.authorizeExternalAction };
-  let profile: ChCompanyProfile | undefined;
-  try {
-    const result = await withFetchDeadline(input.signal, 8_000, signal =>
-      input.broker.invoke<CompaniesHouseInput, CompaniesHouseOutput>('companies_house.search',
-        { op: 'profile', companyNumber: number }, { ...ctx, signal }));
-    profile = result.data.profile;
-  } catch (error) {
-    input.signal?.throwIfAborted();
-    if (isExecutionControlError(error) || error instanceof BudgetExceededError || error instanceof BudgetOperationReplayError) throw error;
-  }
-  if (!profile || profile.companyNumber !== number) return { outcome: 'unverified' };
+  const lookup = async (companyNumber: string) => {
+    const allowance = Math.min(8_000, input.deadlineMs - performance.now());
+    if (allowance < 100) return undefined;
+    try {
+      const result = await withFetchDeadline(input.signal, allowance, signal =>
+        input.broker.invoke<CompaniesHouseInput, CompaniesHouseOutput>('companies_house.search',
+          { op: 'profile', companyNumber }, { ...ctx, signal }));
+      const p = result.data.profile;
+      return p?.companyNumber === companyNumber ? p : undefined;
+    } catch (error) {
+      input.signal?.throwIfAborted();
+      if (isExecutionControlError(error) || error instanceof BudgetExceededError || error instanceof BudgetOperationReplayError) throw error;
+      return undefined;
+    }
+  };
+  const profile = await lookup(number);
+  if (!profile) return { outcome: 'unverified' };
   const ch = profileRegistryAttributes(profile);
   const inactive = profile.companyStatus !== 'active' || inactiveRegisteredCompany({ ch_registry: ch });
   const rebinding = Boolean(original && original !== number);
   if (input.facts?.linkedBrandDomain && ![profile.title, ...profile.previousNames].some(n =>
     normalizeCompanyName(n) === normalizeCompanyName(input.company.name))) return { outcome: 'conflict' };
 
+  const oldProfile = !inactive && rebinding && original ? await lookup(original) : undefined;
   return input.prisma.withWorkspace(input.workspaceId, async tx => {
     if (!await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId)) return { outcome: 'conflict' };
     const previous = await tx.canonicalCompany.findUniqueOrThrow({ where: { id: input.companyId } });
@@ -89,6 +96,7 @@ export async function reconcileWebsiteRegistry(input: {
       return { outcome: 'conflict' };
     }
     if (!rebinding) {
+      if (canonicalCompanyAttributesEqual(previous.attributes, attributes)) return { outcome: 'allow', company: previous };
       const company = await tx.canonicalCompany.update({ where: { id: previous.id }, data: { attributes, version: { increment: 1 } } });
       return { outcome: 'allow', company };
     }
@@ -98,7 +106,11 @@ export async function reconcileWebsiteRegistry(input: {
     const target = await tx.canonicalCompany.upsert({ where: { workspaceId_dedupeKey: { workspaceId: input.workspaceId, dedupeKey } },
       create: { workspaceId: input.workspaceId, dedupeKey, name: profile.title, country: 'GB', domain: input.domain, attributes },
       update: { name: profile.title, domain: input.domain, attributes, version: { increment: 1 } } });
-    await tx.canonicalCompany.update({ where: { id: previous.id }, data: { domain: null, version: { increment: 1 } } });
+    const oldAttributes = oldProfile ? sanitizeCanonicalCompanyAttributes({
+      ...sanitizeCanonicalCompanyAttributes(previous.attributes), ch_registry: profileRegistryAttributes(oldProfile),
+    }) as Prisma.InputJsonObject : undefined;
+    await tx.canonicalCompany.update({ where: { id: previous.id },
+      data: { domain: null, ...(oldAttributes ? { attributes: oldAttributes } : {}), version: { increment: 1 } } });
     const claimed = await tx.discoveryCompanyJob.createMany({ data: [{ workspaceId: input.workspaceId, runId: input.runId,
       canonicalCompanyId: target.id, stage: 'profiling', startedAt: new Date() }], skipDuplicates: true });
     await tx.discoveryCompanyJob.updateMany({ where: { runId: input.runId, canonicalCompanyId: previous.id, verdictDeep: null },
