@@ -2,10 +2,10 @@
 
 > 文档 ID：`METRICS-FRAME-REGISTRY-001`
 > 版本：`v1.0`（2026-11-09）
-> 生命周期：`DRAFT`（尚无任何 frame 快照接入；PR-11/PR-12 之前全部 DRAFT）
+> 生命周期：`DRAFT`（市场分母候选登记，各源当前状态以机器登记文件为准）
 > 状态：`DRAFT`
 > 机器真值：`docs/metrics/frames/frame-registry.v1.json`；校验器 `scripts/metrics/frame-registry.mjs`（`node scripts/metrics/frame-registry.mjs`）
-> 依据：ch01 §3.3（分母定义、frame 登记字段、19 法域总表与逐国登记）；本页是矩阵视图，逐国细节（限流、坑、许可原文）见 ch01 §3.3.3，接入前必须重核官网与法务。
+> 说明：本页为 19 法域登记总览，接入前必须复核各官方站点条款与法务许可。
 
 **frame 的定义（ch01 §3.3.1）**：一份「可枚举的实体名单 + 明确的纳入/排除规则 + 快照时间 + 许可」。没有这些，名单只是数据，不是分母。`canonical_company` 不是 frame；frame 是市场的分母候选，用于召回抽样（`company_recall_vs_frame`）与 capture-recapture。
 
@@ -46,7 +46,7 @@
 ## 3. 登记与接入规则（机器校验已覆盖部分）
 
 1. **准入条件**：`status=ACTIVE` 必须同时具备 `licenseId` 与 `licenseUrl`（校验器 `ACTIVE_WITHOUT_LICENSE`）；`frame_key` 全局唯一；`sourceUrl` 必须 https；每个 frame 至少登记一条 `pitfalls`。
-2. **快照**：每次拉取写 `frame_snapshot`（source_url、fetched_at、raw_object_uri、row_count、content_hash、parser_version）；原始文件落对象存储 `frame/<frame_key>/<as_of>/raw.*`，DB 只存元数据与实体引用。状态机 `FETCHING → PARSING → VALIDATING → READY | QUARANTINED | FAILED`，只有 READY 进入抽样与 CR。
+2. **快照**：已装载的登记册数据记在 `registry_frame` 与 `registry_snapshot` 表，召回审计只使用 `PARSED` 快照；清洗、装载与导出步骤见 [Frame 脚本手册](../../scripts/frames/README.md)。
 3. **抽样核验**：每个 frame 首次接入必须做 200 条人工抽样（字段完整率、名称/地址/注册号正确率、状态正确率），低于 95% 不准入。
 4. **对账**：接入必须写「与官方统计口径的差异解释」；注册库 ≠ 市场总体（英国 IDBR 约 270 万 enterprises vs BPE 约 550 万 businesses；德国 Kleingewerbe 不在 Handelsregister）。
 5. **许可与合规**：逐源登记 license/ToS；FR `diffusionCommerciale=false`、BE「个人数据不得直接营销」、DE/IT 邮件事先同意是硬门；抓取前过 robots/ToS 审查；单源 kill switch（`status=PAUSED`）。
@@ -54,4 +54,4 @@
 
 ## 5. 变更流程
 
-frame 新增/状态变更 = 改 JSON 并在 PR 中说明来源与许可；校验器必须在 CI/本地通过（`node scripts/metrics/frame-registry.mjs`）。删除 frame 用 `status=RETIRED`，不删行。
+frame 新增/状态变更 = 改 JSON 并在 PR 中说明来源与许可；改动后在本地运行校验器确认通过（`node scripts/metrics/frame-registry.mjs`）。删除 frame 用 `status=RETIRED`，不删行。

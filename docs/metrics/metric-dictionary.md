@@ -1,13 +1,12 @@
 # GainOS 指标字典 v1
 
 > 文档 ID：`METRICS-DICTIONARY-001`
-> 版本：`v1.3`（2026-11-09；v1.0–v1.2 同日发布，changelog 见 §8）
+> 版本：`v1.3`（2026-11-09；v1.0–v1.2 同日发布）
 > 生命周期：`DRAFT`（人工权威版；机器可读版见 `docs/metrics/dictionary/` + `scripts/metrics/metrics-lint.mjs`）
 > 状态：`DRAFT`
-> 依据：《GainOS 深化计划 v3.0》第 1 章 §3.1（指标树、VRIC 口径、RR1/RR3、分层、窗口、置信区间）与 §3.1.5 指标主表
-> 外部基准：逐条标注 URL；未能当日核实的数字标「待核」（沿用 ch01 §7.4）
+> 外部基准：逐条标注 URL；未能当日核实的数字标「待核」
 
-本字典是 GainOS 全部效果指标的**唯一口径来源**。任何周报、看板、对外汇报引用的指标必须能在这里找到唯一 ID、版本、分子、分母、排除项、观察窗口与分层方式；口径变更必须升版本并记录 changelog（§8）。实现代码、SQL、看板必须引用 `指标 ID + 版本`，禁止裸字符串。
+本字典是 GainOS 全部效果指标的**唯一口径来源**。任何周报、看板、对外汇报引用的指标必须能在这里找到唯一 ID、版本、分子、分母、排除项、观察窗口与分层方式；口径变更必须升版本并记录机器字典中的 changelog。实现代码、SQL、看板必须引用 `指标 ID + 版本`，禁止裸字符串。
 
 本版为**只读基线版**：定义与现状读数均来自对 `global_dev` 的只读查询（2026-11-08 审计 + 2026-11-09 复核），不改变任何主链行为。
 
@@ -19,7 +18,7 @@
 | --- | --- |
 | 要报数/写周报的人 | §1 通用规则（含 §1.8 报告格式） |
 | 要实现指标查询的人 | §2 数据来源映射 → §3 指标全集 |
-| 要改口径的人 | §7 版本与变更流程 → §8 changelog |
+| 要改口径的人 | §7 版本与变更流程 → 机器字典 changelog |
 | 要对照行业基准的人 | 各指标行的「目标/基准」列（含 URL） |
 
 Owner 均为责任角色而非个人：`data-eng`（数据工程）、`backend`（引擎后端）、`gtm-ops`（运营）、`product`（产品负责人）。
@@ -33,7 +32,7 @@ Owner 均为责任角色而非个人：`data-eng`（数据工程）、`backend`�
 - **workspace 作用域**：所有租户口径指标必须显式带 `workspace_id`；跨租户聚合仅在平台级指标（frame、CR、源记分卡）中使用，且对外展示时去掉 `workspace_id` 维度。
 - **公司级去重**：一律按 `canonical_company.id` 去重——同一公司多条 lead（多 ICP）只算 1 个账户，除非指标显式声明按 lead 计。
 - **人级去重**：按 `canonical_contact.dedupe_key` 去重；同一人多条邮箱只算 1 人。
-- **测试租户识别**：当前库内 12 个 workspace 中仅 `c3584cf9-1a6b-4e7e-9b0c-c1bdcc8258e5`（主租户）为真实业务租户，其余为 E2E/验收/夹具租户。任何面向业务的读数必须**同时**报全库值与主租户值；测试租户的数据不得计入「真实租户」结论（2026-11-08 审计：23 条 QUALIFIED 全部落在测试 workspace）。
+- **测试租户识别**：按当前环境核对真实业务租户范围。面向业务的读数必须**同时**报全库值与业务租户值，验收和夹具租户数据不得计入真实业务结论。
 
 ### 1.2 邮箱四态（一切「可触达」指标的前提）
 
@@ -186,16 +185,16 @@ week（ISO week，UTC 周一起）
 
 ## 2. 数据来源映射（口径 ↔ 现有表）
 
-| 指标族 | 现有可查表（2026-11-09 实证） | 尚缺（ch01 拟定新增） |
+| 指标族 | 现有可查表 | 尚缺或待补齐 |
 | --- | --- | --- |
 | 账户/漏斗（T0/T1 部分、T2 覆盖率） | `canonical_company`、`lead`（status/queue/fit_verdict/icp_id）、`canonical_contact`、`contact_point`、`company_contact_channel`、`company_contact_point`、`company_channel_sighting` | — |
-| 来源归因（T1 源指标） | `raw_source_record`（`provider_key`、`source_class`、`ingest_status`、`disposition_code`）、`identity_link`（company ↔ raw，当前每条公司恰 1 个 provider） | `frame_registry` / `frame_snapshot`（frame 族） |
-| 判定质量（T1-005/006、G-004） | `lead.fit_verdict` / `fit_reasons`、`icp_backtest`、`run_shadow_diff`、`lead_decision`、`lead_outcome`、`icp_feedback` | `golden_*` 四表、金标数据集 |
+| 来源归因（T1 源指标） | `raw_source_record`（`provider_key`、`source_class`、`ingest_status`、`disposition_code`）、`identity_link`（company ↔ raw，当前每条公司恰 1 个 provider）、`registry_frame`、`registry_snapshot` | 按法域补充外部登记册冻结快照 |
+| 判定质量（T1-005/006、G-004） | `lead.fit_verdict` / `fit_reasons`、`icp_backtest`、`judgment_record`、`judgment_review_task`、`lead_decision`、`lead_outcome`、`icp_feedback` | 独立人工标注样本 |
 | 验证（T2） | `contact_point.status/verified_at/verification_method/catch_all` | `contact_point_verification_event` |
-| 运行与失败（G/诊断） | `discovery_run`、`discovery_company_job`、`run_event` | `metric_observation` / rollup 表 |
-| 触达/回复（T3/T4） | 不在本库；SaaS `outreach_send` / `outreach_reply` / `cost_ledger`（P4 前 DRAFT） | 同上 + `metric_rollup_*` |
-| 召回（T1） | `docs/metrics/frames/frame-registry.v1.json`（19 法域登记，校验器 `scripts/metrics/frame-registry.mjs`）；`scripts/metrics/capture-recapture.mjs`（两源 Chapman + 三源 log-linear） | `frame_registry`/`frame_snapshot` 表 + `cr_estimate`（PR-10/11/13 后续） |
-| 金标（T1-005/006、G-004/005） | 历史评测集已归档到 Git | 真实样本、标注 rubric、`golden_*` 四表与 runner（PR-07/08） |
+| 运行与度量（G/诊断） | `discovery_run`、`discovery_company_job`、`run_event`、`metric_definition`、`metric_observation`、`metric_rollup_daily`、`metric_rollup_weekly` | — |
+| 触达/回复（T3/T4） | 不在本库；来自 SaaS 侧触达、回复与商机记录 | 跨库接入按当前报表口径推进 |
+| 召回（T1） | `docs/metrics/frames/frame-registry.v1.json`（19 法域登记，校验器 `scripts/metrics/frame-registry.mjs`）；`scripts/metrics/capture-recapture.mjs`（两源 Chapman + 三源 log-linear）；`registry_frame` / `registry_snapshot` | 按已装载来源核对覆盖并补充 CR 估计落表 |
+| 金标（T1-005/006、G-004/005） | 以现存人工复核记录为准 | 独立人工标注样本 |
 
 **计数漂移**：本字典引用的库内计数是 2026-11-08 / 11-09 单时点快照，会随运行漂移；引用前先重跑 `scripts/metrics/funnel-baseline.mjs` 与 `scripts/metrics/risky-inventory.mjs`（只读）。
 
@@ -306,18 +305,17 @@ week（ISO week，UTC 周一起）
   - **第二段概率匹配（v1.3 起）**：`--probabilistic` 启用 Splink 式两段式的简化第二段——blocking（姓名首 token+国家 / 邮编前缀+国家）→ 固定权重 Fellegi–Sunter 形状评分（domain/registry 硬键 ±6、name Jaro–Winkler 0–5、国家/城市/邮编 ±），阈值 auto ≥8 / review 4–8 / reject <4；已由确定性硬键合并的对不重复评分；review 队列供人工复核并计 match precision（ch01 要求 ≥95%）。阈值经 `probabilisticThresholds` 可调，EM 训练属后续。
   - **Chao 下界与留一法敏感性（v1.3 起）**：`N̂_chao = D + f1²/(2·f2)` 作异质性保守下界；三 frame 自动输出留一法表（剔除每个 frame 后的 N̂，k=2 子集用 Chapman），跨度 >40% 降置信（ch01 §3.4.7）。
   - 局限：固定权重非 EM；k>3 与 LCMCR 未实现；bootstrap 未覆盖模型选择不确定性——报告必须携带这些限制。
-- 单测：`scripts/metrics/capture-recapture.test.mjs`（合成数据已知 N 的回收测试、AIC 选型、门限、确定性 bootstrap）。
 
 ---
 
 ## 7. 版本与变更流程
 
 1. 指标是一等公民：唯一 ID 不复用；删除指标用 `status: RETIRED`，不删行。
-2. 任何口径变更（分子/分母/排除项/窗口/分层）必须升 `version` 并在 §8 changelog 记录 `breaking: true|false`；breaking 变更须附新旧口径 ≥30 天重叠对比。
-3. 变更流程：提出 → 数据工程评审 → 产品例会确认 → 合入；紧急修复可先合入，48 小时内补评审记录。
-4. 「为提升指标而放宽验证口径」一律按 breaking 变更处理并强制重跑金标；未走流程的口径修改视为缺陷。
-5. **机器化（v1.2 起已落地，ch01 PR-01）**：`docs/metrics/dictionary/*.json`（`metric-definition/v1`，按 tier 分文件）+ `docs/metrics/schemas/metric-definition.v1.schema.json` + `docs/metrics/schemas/sources.v1.json`；校验器 `node scripts/metrics/metrics-lint.mjs`（未知字段拒绝、ID/名称唯一、tier 与 ID 前缀一致、来源必须登记、ACTIVE 只能引用 existing 源、分子/分母/窗口/分层/CI 词表、changelog 1..version 连续且末条等于 version、`exprStatus` 必填），并随 `scripts/governance-contracts.spec.mjs` 进 CI。选 JSON 而非 YAML 的原因：仓库无可直接引用的 YAML 依赖，引依赖会动锁文件与 Copy 绑定指纹；JSON 让 lint 保持零依赖。`exprStatus`：全部指标当前 `PENDING`（ch01 允许的显式标注）；与只读副本对账的 `EXPLAIN` 校验需要数据库（CI 不连库），通过后逐条升 `CHECKED`。
-6. 本 markdown 与机器字典必须同步修改：口径变更同时改两处并升版本；`metrics:lint` 保证机器侧自洽，人工版负责解释与上下文。
+2. 任何口径变更（分子/分母/排除项/窗口/分层）必须升 `version` 并在机器字典 changelog 记录 `breaking: true|false`；breaking 变更须附新旧口径 ≥30 天重叠对比。
+3. 变更流程：提出 → 数据工程评审 → 产品确认 → 按工作区规则合入。
+4. 「为提升指标而放宽验证口径」一律按 breaking 变更处理并用人工裁决样本复核；未走流程的口径修改视为缺陷。
+5. **机器化**：`docs/metrics/dictionary/*.json`（`metric-definition/v1`，按 tier 分文件）+ `docs/metrics/schemas/metric-definition.v1.schema.json` + `docs/metrics/schemas/sources.v1.json`；本地校验命令为 `node scripts/metrics/metrics-lint.mjs`（检查字段词表、ID/名称唯一、tier 与 ID 前缀一致、来源登记、changelog 连续性以及 `docs/metrics/alerts/rules.v1.json`）。查询表达式检查状态以 `exprStatus` 字段为准。
+6. 本 markdown 与机器字典必须同步修改：口径变更同时改两处并升版本；`node scripts/metrics/metrics-lint.mjs` 保证机器侧自洽，人工版负责解释与上下文。
 
 ---
 
@@ -332,5 +330,4 @@ week（ISO week，UTC 周一起）
 - Bridge Group 2025 SDR report：https://blog.bridgegroupinc.com/hubfs/resources/TBG%202025%20Sales%20Development%20Report.pdf
 - Wilson score interval：https://en.wikipedia.org/wiki/Wilson_score_interval
 - AAPOR response-rate overview（RR1/RR3 思想来源）：https://aapor.org/wp-content/uploads/2022/12/Response-Rates-Overview-508.pdf
-- 计划正文：《GainOS 深化计划 v3.0》第 1 章（ch01）§1–§7，本地计划目录 `gainos-plan-chapters/01-measurement-and-ground-truth.md`
-- 仓内配套：`docs/metrics/frame-registry.md`、`scripts/metrics/README.md`
+- 仓内配套：[frame-registry.md](frame-registry.md)、[scripts/metrics/README.md](../../scripts/metrics/README.md)
