@@ -85,7 +85,7 @@ export interface FitV3Result extends FitJudgment {
     readonly basis: import('./fit-evidence').FitEvidenceSource;
     readonly page?: Pick<import('../../shared-facts/website-sales-evidence').WebsiteSalesEvidence, 'url' | 'pageHash' | 'observedAt'>;
     readonly citations: readonly import('./fit-evidence').FitCitation[];
-    readonly search?: Omit<import('./fit-evidence').SalesSearchOutcome, 'evidence' | 'tenantEvidence'>;
+    readonly search?: Omit<import('./fit-evidence').SalesSearchOutcome, 'evidence'>;
   };
   readonly score: number;
   readonly companyOverview?: CompanyWebsiteOverview;

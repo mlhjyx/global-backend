@@ -119,14 +119,44 @@ export function websiteLegalText(html: string): string {
     .replace(/<[^>]+>/gu, ' ')).replace(/\s+/gu, ' ');
 }
 
-export function extractVisibleBodyText(html: string): string {
+function cleanedBodyHtml(html: string): string {
   if (!html) return '';
   const bodyMatch = html.match(/<body\b[^>]*>([\s\S]*?)<\/body>/iu);
   const source = stripCookieConsentOverlays(bodyMatch ? bodyMatch[1]! : html);
-  const cleaned = source
+  return source
     .replace(/<!--[\s\S]*?-->/gu, ' ')
-    .replace(/<(script|style|noscript|svg|template|nav|header|footer|aside)\b[^>]*>[\s\S]*?<\/\1>/giu, ' ')
-    .replace(/<[^>]+>/gu, ' ');
+    .replace(/<(script|style|noscript|svg|template|nav|header|footer|aside)\b[^>]*>[\s\S]*?<\/\1>/giu, ' ');
+}
+
+export function extractSalesPageText(html: string): string {
+  const body = cleanedBodyHtml(html);
+  const flat = visibleTextFromBody(body);
+  const blocks = body.split(/<\/?(?:h[1-6]|p|li|div|br|tr|td|section|article)\b[^>]*>/giu);
+  // Replace spaces in the canonical text only. Boilerplate removal, inline tags,
+  // punctuation and the length cutoff therefore give both views the same hash.
+  const words = flat.split(' ');
+  const output: string[] = [];
+  let cursor = 0;
+  for (const block of blocks) {
+    if (cursor >= words.length) break;
+    let separator = '\n';
+    for (const word of decodeHtmlEntities(block.replace(/<[^>]+>/gu, ' ')).trim().split(/\s+/u)) {
+      if (word !== words[cursor]) continue;
+      output.push(cursor ? separator : '', word);
+      separator = ' ';
+      cursor++;
+    }
+  }
+  if (cursor < words.length) output.push(cursor ? ' ' : '', words.slice(cursor).join(' '));
+  return output.join('');
+}
+
+export function extractVisibleBodyText(html: string): string {
+  return visibleTextFromBody(cleanedBodyHtml(html));
+}
+
+function visibleTextFromBody(body: string): string {
+  const cleaned = body.replace(/<[^>]+>/gu, ' ');
   return stripCookieBoilerplateText(decodeHtmlEntities(cleaned))
     .replace(/\s+/gu, ' ')
     .trim()

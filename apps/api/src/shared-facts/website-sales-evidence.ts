@@ -1,8 +1,12 @@
 import { createHash } from 'node:crypto';
-import { isContactFreeText, isControlledBusinessTerm, isStableSafeHttpsUrl } from '../discovery/raw-source-provider-normalizer';
+import { isContactFreeText, isStableSafeHttpsUrl } from '../discovery/raw-source-provider-normalizer';
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 
-export type SalesProofField = 'sales.home' | 'sales.search';
+export interface SalesHomepage {
+  url: string;
+  text: string;
+  fetchedAt: string;
+}
 
 export interface WebsiteSalesEvidence {
   url: string;
@@ -21,15 +25,15 @@ const BUSINESS_WORDS = new Set(('a an the of for by to from with and or as in at
   'not no longer only also both which that all across including range full new used leading premium official registered ' +
   'authorised authorized independent exclusive approved certified appointed platinum specialist local national worldwide ' +
   'distributors distributor dealer dealers distribution stockist stockists reseller resellers suppliers supplier supply supplies ' +
-  'supplying sell sells sales for sale products product market two the way in reliable we re servicing repairs brand brands brand manufacturers manufacturer equipment industrial machinery ' +
-  'air compressed compressor compressors systems system rotary screw laser chillers cooling drives units services sales installation ' +
-  'and maintenance repair parts accessories genuine uk united kingdom england british available offer offers proud to act ' +
-  'quality high pressure low variable frequency speed water electrical control also offer machines solutions ltd limited').split(' '));
+  'supplying sell sells sales for sale products product market two the way in reliable we re servicing repairs brand brands manufacturers manufacturer equipment industrial machinery ' +
+  'systems system units services sales installation ' +
+  'and maintenance repair parts accessories genuine available offer offers proud to act ' +
+  'quality high low control also offer machines solutions ltd limited').split(' '));
 
 const BUSINESS_PATH = new Set(('home index en gb uk us about company products product services service brand brands sale sales installations ' +
-  'installation and our compressed air compressors compressor industrial equipment machines dealer dealers distributor distributors ' +
-  'suppliers supplier catalogue catalog shop solutions business distribution authorised authorized partnerships partners cooling ' +
-  'chillers pumps drives systems news articles html htm php').split(' '));
+  'installation and our industrial equipment machines dealer dealers distributor distributors ' +
+  'suppliers supplier catalogue catalog shop solutions business distribution authorised authorized partnerships partners ' +
+  'systems news articles html htm php').split(' '));
 
 export function salesEvidenceUrl(value: unknown, domain: string, vocabulary: readonly string[] = []): value is string {
   if (!isStableSafeHttpsUrl(value) || !isCompanyWebsitePageUrl(value, domain)) return false;
@@ -37,32 +41,40 @@ export function salesEvidenceUrl(value: unknown, domain: string, vocabulary: rea
   // Links can themselves contain personal names. Only retain company/business paths.
   const terms = new Set(vocabulary.flatMap(term => term.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []));
   return !path.includes('%') && (path.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
-    .every(token => BUSINESS_PATH.has(token) || terms.has(token) || isControlledBusinessTerm(token));
+    .every(token => BUSINESS_PATH.has(token) || terms.has(token));
 }
 
 export function salesPageHash(text: string): string {
   return createHash('sha256').update(text.normalize('NFKC').replace(/\s+/gu, ' ').trim()).digest('hex');
 }
 
-function businessStatement(text: string, vocabulary: readonly string[]): boolean {
+function businessStatement(text: string, vocabulary: readonly string[], productTags: readonly string[]): boolean {
   if (text.length < 12 || text.length > 260 || !SALES.test(text) || !isContactFreeText(text) ||
     /[^\p{L}\p{N} &,.()/'’-]/u.test(text)) return false;
   const words = (s: string) => s.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
   // A single brand (or an explicit list of single brands) immediately qualifying
   // equipment may be missing from the earlier objective profile. Never admit a
   // standalone personal name or an arbitrary multi-word phrase through this path.
-  const brandedEquipment = /\b(?:[Ss]uppliers?|[Dd]istributors?|[Dd]ealers?) of ([A-Z][A-Za-z0-9]{1,24}(?: and [A-Z][A-Za-z0-9]{1,24})?) (?:[Aa]ir |[Ii]ndustrial )?(?:[Cc]ompressors?|[Cc]hillers?|[Dd]rives?|[Pp]umps?|[Ee]quipment|[Ss]ystems?)\b/gu;
-  const brands = [...text.matchAll(brandedEquipment)].flatMap(match => match[1]!.split(' and '));
+  const singular = (word: string) => word.replace(/s$/u, '');
+  const tagWords = productTags.map(tag => words(tag).map(singular));
+  const productWords = new Set(tagWords.flat());
+  const brandedProduct = /\b(?:[Ss]uppliers?|[Dd]istributors?|[Dd]ealers?) of ([A-Z][A-Za-z0-9]{1,24}(?: and [A-Z][A-Za-z0-9]{1,24})?) /gu;
+  const brands = [...text.matchAll(brandedProduct)].flatMap(match => {
+    const following = words(text.slice(match.index + match[0].length)).map(singular);
+    const productFollows = tagWords.some(tag => tag.some((_, i) =>
+      tag.slice(i).every((word, j) => following[j] === word)));
+    return productFollows ? match[1]!.split(' and ') : [];
+  });
   const allowed = new Set([...vocabulary, ...brands].flatMap(words));
-  return words(text).every(word => BUSINESS_WORDS.has(word) || allowed.has(word) || isControlledBusinessTerm(word));
+  return words(text).every(word => BUSINESS_WORDS.has(word) || allowed.has(word) || productWords.has(singular(word)));
 }
 
-export function captureSalesEvidence(page: { url: string; text: string; fetchedAt: string }, domain: string,
+export function captureSalesEvidence(page: SalesHomepage, domain: string,
   vocabulary: readonly string[], productTags: readonly string[] = []): WebsiteSalesEvidence[] {
   if (!salesEvidenceUrl(page.url, domain, vocabulary) || !Number.isFinite(Date.parse(page.fetchedAt))) return [];
   const pageHash = salesPageHash(page.text);
   return page.text.split(/(?<=[.!?])\s+|[\r\n]+/u).map(line => line.trim().replace(/[.!?]$/u, ''))
-    .filter(line => businessStatement(line, vocabulary)).slice(0, 3)
+    .filter(line => businessStatement(line, vocabulary, productTags)).slice(0, 3)
     .map(quote => ({
       url: page.url, quote, observedAt: page.fetchedAt, pageHash,
       products: productTags.filter(tag => tag.length >= 3 && tag.length <= 80 && isContactFreeText(tag) &&
@@ -70,15 +82,15 @@ export function captureSalesEvidence(page: { url: string; text: string; fetchedA
     }));
 }
 
-export function validSalesEvidence(items: unknown, domain: string, now: number, vocabulary: readonly string[]): WebsiteSalesEvidence[] {
+export function validSalesEvidence(items: unknown, domain: string, now: number, vocabulary: readonly string[], productTags: readonly string[]): WebsiteSalesEvidence[] {
   if (!Array.isArray(items)) return [];
   const seen = new Set<string>();
   return items.filter((item): item is WebsiteSalesEvidence => {
     if (!item || !salesEvidenceUrl(item.url, domain, vocabulary) || typeof item.quote !== 'string' ||
-      !businessStatement(item.quote, vocabulary) || typeof item.pageHash !== 'string' || !/^[0-9a-f]{64}$/u.test(item.pageHash) ||
+      !businessStatement(item.quote, vocabulary, productTags) || typeof item.pageHash !== 'string' || !/^[0-9a-f]{64}$/u.test(item.pageHash) ||
       typeof item.observedAt !== 'string') return false;
     const age = now - Date.parse(item.observedAt);
-    return age >= 0 && age < MAX_AGE_MS && new Date(item.observedAt).toISOString() === item.observedAt;
+    return age >= -5 * 60_000 && age < MAX_AGE_MS && new Date(item.observedAt).toISOString() === item.observedAt;
   }).sort((a, b) => b.observedAt.localeCompare(a.observedAt)).filter(item => {
     const key = item.url + '\n' + item.quote;
     if (seen.has(key)) return false;
@@ -91,12 +103,12 @@ export function validSalesEvidence(items: unknown, domain: string, now: number, 
 }
 
 /** Authoritative projection for both persistence adapters, rebuilt from the public company row. */
-export function salesProvenance(fact: import('./entity-graph-types').EntityGraphFact | null, field: SalesProofField,
-  evidence: readonly WebsiteSalesEvidence[], now = Date.now()): import('./entity-graph-types').FieldProvenanceEntry | null {
-  if (!fact || fact.healthStatus !== 'live' || Date.parse(fact.expiresAt) <= now ||
-      (field !== 'sales.home' && field !== 'sales.search')) return null;
-  const items = validSalesEvidence(evidence, fact.domain, now,
-    [...fact.productCategories, ...fact.partnerBrands, ...(fact.legalName ? [fact.legalName] : [])]);
+export function salesProvenance(fact: import('./entity-graph-types').EntityGraphFact | null,
+  page: SalesHomepage, now = Date.now()): import('./entity-graph-types').FieldProvenanceEntry | null {
+  if (!fact || fact.healthStatus !== 'live' || Date.parse(fact.expiresAt) <= now) return null;
+  const vocabulary = [...fact.productCategories, ...fact.partnerBrands, ...(fact.legalName ? [fact.legalName] : [])];
+  const captured = captureSalesEvidence(page, fact.domain, vocabulary, fact.productCategories);
+  const items = validSalesEvidence(captured, fact.domain, now, vocabulary, fact.productCategories);
   if (!items.length) return null;
   return { tier: 2, sourceKind: 'public_web_streaming', observedAt: items[0]!.observedAt, salesEvidence: items };
 }

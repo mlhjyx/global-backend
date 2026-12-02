@@ -45,6 +45,10 @@ import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
  *    verdict, ~15%) escalate to strong tier (`judgeCompanyFitV3` / `discovery.qualify_fit` / `gpt-6.2-sol`).
  */
 
+const salesConfirmationSlots = new TenantConcurrencySemaphore({
+  name: 'streaming_l1_sales_confirmation', perTenantLimit: 4, globalLimit: 4, acquireTimeoutMs: 0,
+});
+
 const strongReviewSlots = new TenantConcurrencySemaphore({
   name: 'streaming_l1_strong_review', perTenantLimit: 3, globalLimit: 3, acquireTimeoutMs: 0,
 });
@@ -61,6 +65,7 @@ export interface MicroBatchFitCandidate {
   readonly rawEvidence?: FitV3CompanyEvidence;
   readonly basis?: 'current_page' | 'shared_profile';
   readonly page?: Pick<WebsiteSalesEvidence, 'url' | 'pageHash' | 'observedAt'>;
+  readonly hotHomepage?: readonly WebsiteSalesEvidence[];
   readonly currentEvidence?: readonly WebsiteSalesEvidence[];
   readonly historicalEvidence?: readonly WebsiteSalesEvidence[];
   readonly searchSales?: () => Promise<SalesSearchOutcome>;
@@ -181,18 +186,18 @@ function citationsFor(candidate: MicroBatchFitCandidate): FitCitation[] {
   ];
 }
 
-function fitCacheFactHash(candidate: MicroBatchFitCandidate, extra: readonly WebsiteSalesEvidence[] = []): string {
+function fitCacheFactHash(candidate: MicroBatchFitCandidate): string {
   // Cover all fast/strong inputs, including evidence outside the first sales statements.
   // Exclude collection time and generated run/company IDs, which do not affect the verdict.
   const raw = candidate.rawEvidence;
   return createHash('sha256').update(JSON.stringify(canonicalizeForHash({
-    version: 'fit-evidence-v1', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
+    version: 'fit-evidence-v2', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
     fast: buildMicroBatchFitUserPrompt([{ ...candidate, currentEvidence: [], historicalEvidence: [] }]),
     strong: raw && { ...raw, id: undefined, overviewPage: raw.overviewPage && {
       url: raw.overviewPage.url, text: raw.overviewPage.text,
     } }, page: candidate.page && [candidate.page.url, candidate.page.pageHash],
     basis: candidate.basis, identityConflict: Boolean(candidate.identityConflict), limit: candidate.evidenceLimit,
-    citations: [...new Set([...candidate.currentEvidence ?? [], ...candidate.historicalEvidence ?? [], ...extra]
+    citations: [...new Set([...candidate.currentEvidence ?? [], ...candidate.historicalEvidence ?? []]
       .map(e => [e.url, e.pageHash, e.quote, ...(e.products ?? [])].join('|')))].sort(),
   }))).digest('hex');
 }
@@ -423,8 +428,7 @@ export async function runMicroBatchStreamingFit(
   let escalatedCount = 0;
 
   const terms = fitProductTerms(input.icp);
-  for (let i = 0; i < input.candidates.length; i += 1) {
-    const base = input.candidates[i]!;
+  await runBoundedPool(input.candidates.map((base, i) => async () => {
     const candidate = { ...base, historicalEvidence: relevantSalesEvidence(base.historicalEvidence ?? [], terms) };
     const factHash = fitCacheFactHash(candidate);
     const entityKey = candidate.profile.entityId || candidate.profile.domain || candidate.companyId;
@@ -439,7 +443,7 @@ export async function runMicroBatchStreamingFit(
         icpVersionHash,
         factVersionHash: factHash,
       };
-      continue;
+      return;
     }
     if (input.cache) {
       const richness = classifyProfileSummaryRichness(candidate.profile);
@@ -450,23 +454,22 @@ export async function runMicroBatchStreamingFit(
         factVersionHash: factHash,
         summaryRichnessTier: richness.tier,
       });
-      // A supplemental page can change independently of the homepage. An alias under
-      // the original inputs can only save a model call after its actual page is checked.
-      const prior = cached?.result.evidenceAudit?.citations ?? [];
-      const searched = prior.filter(e => e.source === 'targeted_search');
-      const unconfirmed = new Map<string, WebsiteSalesEvidence>();
-      for (const proof of prior) {
-        if (proof.source === 'current_page' || candidate.page?.pageHash === proof.pageHash && candidate.page.url === proof.url ||
-            candidate.currentEvidence?.some(e => e.url === proof.url && e.pageHash === proof.pageHash)) continue;
-        unconfirmed.set(proof.url, proof);
+      const pending = new Map<string, WebsiteSalesEvidence>();
+      let consistent = true;
+      const hashes = new Map<string, string>();
+      for (const proof of cached?.result.evidenceAudit?.citations ?? []) {
+        const other = hashes.get(proof.url);
+        if (other && other !== proof.pageHash) { consistent = false; break; }
+        hashes.set(proof.url, proof.pageHash);
+        if (proof.source === 'current_page' ||
+            (candidate.page?.url === proof.url && candidate.page.pageHash === proof.pageHash) ||
+            [...candidate.currentEvidence ?? [], ...candidate.hotHomepage ?? []].some(
+              item => item.url === proof.url && item.pageHash === proof.pageHash)) continue;
+        pending.set(proof.url, proof);
       }
-      let verified = true;
-      for (const proof of unconfirmed.values()) {
-        if (!await candidate.confirmSalesPage?.(proof)) {
-          verified = false;
-          break;
-        }
-      }
+      const verified = consistent && (await Promise.all([...pending.values()].map(proof =>
+        salesConfirmationSlots.withTenantSlot(input.workspaceId, async () =>
+          Boolean(await candidate.confirmSalesPage?.(proof)), input.signal)))).every(Boolean);
       if (cached && verified &&
           !(richness.isThinUnclassified && cached.result.verdict === 'mismatch')) {
         cacheHits += 1;
@@ -477,13 +480,14 @@ export async function runMicroBatchStreamingFit(
           source: 'cache',
           escalated: cached.tier === 'escalated',
           icpVersionHash,
-          factVersionHash: searched.length ? fitCacheFactHash(candidate, searched) : factHash,
+          factVersionHash: factHash,
         };
-        continue;
+        return;
       }
     }
     misses.push({ originalIndex: i, candidate, factHash });
-  }
+  }), 4);
+  misses.sort((a, b) => a.originalIndex - b.originalIndex);
 
   if (misses.length > 0) {
     const quickContract = getTask('discovery.quick_judge')!;
@@ -556,8 +560,7 @@ export async function runMicroBatchStreamingFit(
         let search: SalesSearchOutcome | undefined;
         if (needsEscalation && unclear && !entry.candidate.identityConflict && entry.candidate.searchSales) {
           search = await entry.candidate.searchSales();
-          citations.push(...search.evidence.map(e => ({ ...e, source: 'targeted_search' as const })),
-            ...(search.tenantEvidence ?? []).map(e => ({ ...e, source: 'targeted_search' as const, tenantOnly: true as const })));
+          citations.push(...search.evidence.map(e => ({ ...e, source: 'targeted_search' as const, tenantOnly: true as const })));
         }
         if (needsEscalation) {
           escalatedCount += 1;
@@ -597,17 +600,18 @@ export async function runMicroBatchStreamingFit(
 
         const unresolvedGate = [finalResult.fitReasons.role, finalResult.fitReasons.business_model]
           .some(gate => /^(?:unclear|unknown|不清楚|不明确)/iu.test(gate.trim()));
-        if (finalResult.verdict === 'match' && (unresolvedGate || (unclear && search &&
-            !relevantSalesEvidence(citations, terms).length))) {
-          finalResult = { ...finalResult, verdict: 'weak', score: Math.min(74, finalResult.score) };
+        const searched = search?.status === 'verified' || search?.status === 'no_evidence';
+        if (finalResult.verdict === 'match' && (unresolvedGate || (unclear && searched && !relevantSalesEvidence(citations, terms).length))) {
+          const reason = unresolvedGate ? '规则降为弱匹配：买方角色或商业模式仍不明确。' : '规则降为弱匹配：补搜后仍缺与目标产品相关的可核实引文。';
+          finalResult = { ...finalResult, verdict: 'weak', score: Math.min(74, finalResult.score),
+            fitReasons: { ...finalResult.fitReasons, reasons: [reason, ...finalResult.fitReasons.reasons] } };
         }
         finalResult = { ...finalResult, evidenceAudit: {
           basis: entry.candidate.basis ?? 'current_page', citations, ...(entry.candidate.page ? { page: entry.candidate.page } : {}),
           ...(search ? { search: { status: search.status, ...(search.query ? { query: search.query } : {}),
             ...(search.hitUrl ? { hitUrl: search.hitUrl } : {}) } } : {}),
         } };
-        const searched = citations.filter(e => e.source === 'targeted_search');
-        const factHash = searched.length ? fitCacheFactHash(entry.candidate, searched) : entry.factHash;
+        const factHash = entry.factHash;
         const resolvedItem: MicroBatchFitCandidateResult = {
           companyId: entry.candidate.companyId,
           domain: entry.candidate.profile.domain,
@@ -631,9 +635,6 @@ export async function runMicroBatchStreamingFit(
               tier: escalated ? 'escalated' as const : 'fast' as const,
               summaryRichnessTier: richness.tier, thinUnclassified: richness.isThinUnclassified };
             await input.cache.set(key, value);
-            if (searched.length && entry.factHash !== factHash) {
-              await input.cache.set({ ...key, factVersionHash: entry.factHash }, value);
-            }
           }
         }
         resolvedByIndex[entry.originalIndex] = resolvedItem;

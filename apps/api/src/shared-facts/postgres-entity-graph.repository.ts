@@ -1,4 +1,4 @@
-import { salesProvenance, type SalesProofField, type WebsiteSalesEvidence } from './website-sales-evidence';
+import { salesProvenance, type SalesHomepage } from './website-sales-evidence';
 import {
   assertEntityGraphFactClean,
   bucketAndPrioritizeRoleEmails,
@@ -78,7 +78,7 @@ export interface EntityGraphRecallRow {
 }
 
 export interface EntityGraphRepository {
-  saveSalesEvidence(domain: string, field: SalesProofField, evidence: readonly WebsiteSalesEvidence[]): Promise<void>;
+  saveHomepageSalesEvidence(domain: string, page: SalesHomepage): Promise<boolean>;
   getByDomain(normalizedDomain: string, opts?: EntityGraphGetOptions): Promise<EntityGraphFact | null>;
   upsertEntityGraphFact(
     incoming: EntityGraphFact,
@@ -492,9 +492,8 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
         sanctions_screened_at = EXCLUDED.sanctions_screened_at,
         source_kind = EXCLUDED.source_kind,
         source_trust_tier = LEAST(company_fact.source_trust_tier, EXCLUDED.source_trust_tier),
-        field_provenance = (EXCLUDED.field_provenance - 'sales.home' - 'sales.search') ||
-          jsonb_strip_nulls(jsonb_build_object('sales.home', company_fact.field_provenance->'sales.home',
-            'sales.search', company_fact.field_provenance->'sales.search')),
+        field_provenance = (EXCLUDED.field_provenance - 'sales.home') ||
+          jsonb_strip_nulls(jsonb_build_object('sales.home', company_fact.field_provenance->'sales.home')),
         observed_at = GREATEST(company_fact.observed_at, EXCLUDED.observed_at),
         last_verified_at = GREATEST(company_fact.last_verified_at, EXCLUDED.last_verified_at),
         expires_at = GREATEST(company_fact.expires_at, EXCLUDED.expires_at),
@@ -514,16 +513,19 @@ export class PostgresEntityGraphRepository implements EntityGraphRepository {
     };
   }
 
-  async saveSalesEvidence(domain: string, field: SalesProofField, evidence: readonly WebsiteSalesEvidence[]): Promise<void> {
-    const entry = salesProvenance(await this.getByDomain(domain), field, evidence);
-    if (!entry) return;
+  async saveHomepageSalesEvidence(domain: string, page: SalesHomepage): Promise<boolean> {
+    const fact = await this.getByDomain(domain);
+    if (!fact) return false;
+    const entry = salesProvenance(fact, page);
+    if (!entry) return true;
     // This update cannot refresh the age, health or other facts of the company.
-    await this.requireWriter().$executeRaw`
+    const updated = await this.requireWriter().$executeRaw`
       UPDATE platform_shared.company_fact
-      SET field_provenance = jsonb_set(field_provenance, ARRAY[${field}]::text[], ${JSON.stringify(entry)}::jsonb)
+      SET field_provenance = jsonb_set(field_provenance, '{sales.home}', ${JSON.stringify(entry)}::jsonb)
       WHERE domain = ${domain} AND health_status = 'live' AND expires_at > now()
-        AND COALESCE(field_provenance -> ${field} ->> 'observedAt', '') <= ${entry.observedAt}
+        AND COALESCE(field_provenance -> 'sales.home' ->> 'observedAt', '') <= ${entry.observedAt}
     `;
+    return updated > 0;
   }
 
   async recordHealthSignal(

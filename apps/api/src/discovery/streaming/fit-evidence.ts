@@ -24,7 +24,6 @@ export interface SalesSearchOutcome {
   query?: string;
   hitUrl?: string;
   evidence: WebsiteSalesEvidence[];
-  tenantEvidence?: WebsiteSalesEvidence[];
 }
 
 export function salesVocabulary(p: ObjectiveCompanyProfile): string[] {
@@ -43,7 +42,7 @@ export function relevantSalesEvidence(evidence: readonly WebsiteSalesEvidence[],
 /** Same-tenant model input only. Retain the whole sourced statement, including qualifiers and negation. */
 export function tenantSalesStatements(page: CompanyOverviewPage, domain: string, terms: readonly string[]): WebsiteSalesEvidence[] {
   if (!companyWebsiteSource(page.url, domain)) return [];
-  const commercial = /\b(?:distribut(?:ors?|ion)|dealers?|stockists?|authorized|authorised|suppliers?|suppl(?:y|ies|ying)|sell(?:s|ing)?|sales?|buy|add to (?:cart|basket)|in stock)\b|经销|代理|在售/iu;
+  const commercial = /\b(?:distribut(?:ors?|ion)|dealers?|stockists?|authorized|authorised|suppliers?|suppl(?:y|ies|ying)|sell(?:s|ing)?|sales?|buy|add to (?:cart|basket)|in stock|händler|vertrieb|verkauf|distributeurs?|revendeurs?|vente|distribuidores?|distribuidor(?:a|es)?|distribuidores? oficiales?|venta|ventas|distributori|distributore|rivenditor[ei]|vendita|distribuidores? oficiais|venda|vendas|verkoop|wederverkopers?)\b|经销|代理|在售/iu;
   const pageHash = salesPageHash(page.text);
   const sentences = page.text.split(/(?<=[.!?])\s+|[\r\n]+/u);
   const statements = [...sentences];
@@ -60,12 +59,13 @@ export function tenantSalesStatements(page: CompanyOverviewPage, domain: string,
   for (const match of page.text.matchAll(/(?:^|add to (?:cart|basket)\s+)([^£$€<>]{6,150}?[£$€]\s*\d[\d,.]*(?:(?!add to (?:cart|basket))[^<>]){0,70}?add to (?:cart|basket))/giu)) {
     statements.push(match[1]!.trim());
   }
+  const verificationPage = { ...page, text: page.text.normalize('NFKC').replace(/\s+/gu, ' ').trim() };
   return statements.flatMap(statement => {
     const quote = statement.trim();
     if (quote.length > 360 || !commercial.test(quote) || !hasProductTerm(quote, terms) ||
         scrubModelInputText(quote) !== quote) return [];
     // Same publication-text filter as the company overview and an exact original span.
-    const verified = extractCompanyWebsiteOverview({ description: quote }, page);
+    const verified = extractCompanyWebsiteOverview({ description: quote }, verificationPage);
     return verified?.description ? [{ url: page.url, quote: verified.description, pageHash, observedAt: page.fetchedAt }] : [];
   }).slice(0, 3);
 }
@@ -75,7 +75,7 @@ export async function confirmSalesPage(input: ExtractCompanyWebsiteStreamingInpu
   if (!await mayMatchUrl(proof.url)) return false;
   try {
     const page = await withFetchDeadline(input.signal, 12_000,
-      signal => fetchSalesEvidencePage({ ...input, signal }, proof.url));
+      signal => fetchSalesEvidencePage({ ...input, signal }, proof.url, mayMatchUrl));
     return Boolean(page && page.url === proof.url && salesPageHash(page.text) === proof.pageHash);
   } catch (error) {
     input.signal?.throwIfAborted();
@@ -87,11 +87,11 @@ export async function confirmSalesPage(input: ExtractCompanyWebsiteStreamingInpu
 export async function searchSalesEvidence(input: ExtractCompanyWebsiteStreamingInput, p: ObjectiveCompanyProfile,
   icp: FitV3IcpContext, reserve: () => Promise<boolean>, mayMatchUrl: (url: string) => Promise<boolean>): Promise<SalesSearchOutcome> {
   const terms = fitProductTerms(icp);
-  const product = terms.find(t => /^[a-z][a-z -]{2,45}$/iu.test(t)) ?? terms[0];
-  if (!product || !isContactFreeText(product)) return { status: 'no_product', evidence: [] };
-  const name = p.legalName && isContactFreeText(p.legalName) ? p.legalName.slice(0, 100) : p.domain;
-  const brand = p.partnerBrands.find(b => isContactFreeText(b) && b.length <= 50);
-  const query = [name, brand, product, '(distributor OR dealer OR authorised)', 'site:' + p.domain].filter(Boolean).join(' ');
+  const eligible = terms.filter(term => term.trim() && term.length <= 80 && isContactFreeText(term));
+  const localized = eligible.filter(term => /^[a-z0-9][a-z0-9 -]+$/iu.test(term));
+  const product = (localized.length ? localized : eligible).sort((a, b) => a.length - b.length)[0];
+  if (!product) return { status: 'no_product', evidence: [] };
+  const query = `site:${p.domain} ${product} (distributor OR dealer OR authorised OR supplier)`;
   if (!await reserve()) return { status: 'limit', evidence: [] };
   let hitUrl: string | undefined;
   try {
@@ -107,12 +107,12 @@ export async function searchSalesEvidence(input: ExtractCompanyWebsiteStreamingI
       if (!hit) return { status: 'no_evidence', query, evidence: [] };
       hitUrl = hit.url;
       if (!await mayMatchUrl(hit.url)) return { status: 'unavailable', query, evidence: [] };
-      const page = await fetchSalesEvidencePage({ ...input, signal }, hit.url);
+      const page = await fetchSalesEvidencePage({ ...input, signal }, hit.url, mayMatchUrl);
       if (!page) return { status: 'unavailable', query, hitUrl, evidence: [] };
       const evidence = relevantSalesEvidence(captureSalesEvidence(page, p.domain, salesVocabulary(p), p.productTags), terms);
       const tenantEvidence = tenantSalesStatements(page, p.domain, terms)
         .filter(item => !evidence.some(shared => shared.quote === item.quote));
-      return { status: evidence.length || tenantEvidence.length ? 'verified' : 'no_evidence', query, hitUrl, evidence, tenantEvidence };
+      return { status: evidence.length || tenantEvidence.length ? 'verified' : 'no_evidence', query, hitUrl: page.url, evidence: [...evidence, ...tenantEvidence] };
     });
   } catch (error) {
     input.signal?.throwIfAborted();

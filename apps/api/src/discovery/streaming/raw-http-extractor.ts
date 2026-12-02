@@ -27,7 +27,7 @@ import { inspectPassiveDns, type PassiveDnsSummary } from '../providers/passive-
 import {
   extractHtmlChannelsAndLinks,
   extractJsonLdFacts,
-  extractVisibleBodyText,
+  extractVisibleBodyText, extractSalesPageText,
   isPdfBodyContent,
   isSpaShellHtml,
   isThinHtmlPage,
@@ -41,7 +41,7 @@ import type { CrawlSingleflight } from './crawl-singleflight';
 export {
   extractHtmlChannelsAndLinks,
   extractJsonLdFacts,
-  extractVisibleBodyText,
+  extractVisibleBodyText, extractSalesPageText,
   isPdfBodyContent,
   isThinHtmlPage,
   THIN_VISIBLE_TEXT_THRESHOLD,
@@ -106,6 +106,7 @@ export interface ExtractCompanyWebsiteStreamingInput {
 }
 
 interface PageFetchOutcome {
+  readonly secondaryPage?: boolean;
   readonly html: string;
   readonly finalUrl: string;
   readonly fetchedAt?: string;
@@ -541,15 +542,16 @@ async function fetchSinglePageHtml(
 }
 
 /** Fetch exactly the first-party search hit, without exploring other pages or rendering it. */
-export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreamingInput, url: string): Promise<CompanyOverviewPage | null> {
+export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreamingInput, url: string,
+  mayMatchUrl: (url: string) => Promise<boolean>): Promise<CompanyOverviewPage | null> {
   if (!companyWebsiteSource(url, input.domain)) return null;
   const response = await input.broker.invoke<HttpGetInput, HttpGetOutput>('http.get',
-    { url, respectRobots: true, timeoutMs: 10_000 }, toolCtx(input, 'l1-sales'));
+    { url, respectRobots: true, timeoutMs: 10_000 }, { ...toolCtx(input, 'l1-sales'), allowSalesRedirect: mayMatchUrl });
   const fetchedAt = rawCaptureTime(response);
   const { finalUrl, text, ok, blocked } = response.data;
-  if (!ok || blocked || !text || !fetchedAt || !finalUrl || !companyWebsiteSource(finalUrl, input.domain) ||
+  if (!ok || blocked || !text || !fetchedAt || !finalUrl || !companyWebsiteSource(finalUrl, input.domain) || !await mayMatchUrl(finalUrl) ||
       isPdfBodyContent(text) || isWafStubHtml(text)) return null;
-  return { url: finalUrl, text: extractVisibleBodyText(text), fetchedAt };
+  return { url: finalUrl, text: extractSalesPageText(text), fetchedAt };
 }
 
 function emptyPage(url: string, reason: string): PageFetchOutcome {
@@ -589,7 +591,7 @@ async function fetchHomepage(input: ExtractCompanyWebsiteStreamingInput, url: st
   for (const path of ['/about', '/contact']) {
     const page = await raw(new URL(path, url).href, 'light' + path, 5_000);
     if (terminal(page)) return page;
-    if (page.html && !isThinHtmlPage(extractVisibleBodyText(page.html))) return { ...page, usedCrawl4aiFallback: true };
+    if (page.html && !isThinHtmlPage(extractVisibleBodyText(page.html))) return { ...page, secondaryPage: true, usedCrawl4aiFallback: true };
   }
   return second.html ? second : first.html ? first : { ...second, usedCrawl4aiFallback: true };
 }
@@ -905,8 +907,8 @@ async function extractCompanyWebsiteStreamingDirect(
     metaDescription: homeChannels.metaDescription,
     visibleText: combinedText,
     websiteIdentity: identity,
-    ...(home.method === 'raw_http' && home.fetchedAt && companyWebsiteSource(home.finalUrl, input.domain)
-      ? { salesPage: { url: home.finalUrl, fetchedAt: home.fetchedAt, text: homeText } } : {}),
+    ...(!home.secondaryPage && home.method === 'raw_http' && home.fetchedAt && companyWebsiteSource(home.finalUrl, input.domain)
+      ? { salesPage: { url: home.finalUrl, fetchedAt: home.fetchedAt, text: extractSalesPageText(home.html) } } : {}),
     ...(home.method === 'raw_http' && home.fetchedAt && companyWebsiteSource(home.finalUrl, input.domain)
       ? {
         overviewPage: {

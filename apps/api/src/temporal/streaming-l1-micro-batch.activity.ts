@@ -417,22 +417,22 @@ async function extractSingleCompanyForMicroBatch(params: {
     const currentEvidence = salesPage
       ? captureSalesEvidence(salesPage, objectiveProfile.domain, vocabulary, objectiveProfile.productTags) : [];
     const provenance = resolved.entityFact?.fieldProvenance;
-    const prior = ['sales.home', 'sales.search'].flatMap(key => {
-      const origin = provenance?.[key];
-      return origin?.tier === 2 && origin.sourceKind === 'public_web_streaming' ? origin.salesEvidence ?? [] : [];
-    });
+    const origin = provenance?.['sales.home'];
+    const prior = origin?.tier === 2 && origin.sourceKind === 'public_web_streaming' ? origin.salesEvidence ?? [] : [];
     const mayUseHistory = !isImportedBuyer && !resolved.evidenceLimit && effectiveDomain &&
       prior.length > 0 && (await deps.broker.checkSourcePolicy('http.get', effectiveDomain, 'discovery')).allowed;
-    const historicalEvidence = mayUseHistory ? validSalesEvidence(prior, effectiveDomain, Date.now(), vocabulary)
+    const historicalEvidence = mayUseHistory ? validSalesEvidence(prior, effectiveDomain, Date.now(), vocabulary, objectiveProfile.productTags)
       .filter(e => !currentEvidence.some(current => current.url === e.url &&
         current.pageHash === e.pageHash && current.quote === e.quote)) : [];
     const approvedHistory = new Set<string>();
     for (const url of new Set(historicalEvidence.map(e => e.url))) {
       if (await deps.prisma.withWorkspace(workspaceId, tx => companyWebsiteMatchAllowed(tx, url))) approvedHistory.add(url);
     }
+    const approvedEvidence = historicalEvidence.filter(e => approvedHistory.has(e.url));
     const candidate: MicroBatchFitCandidate = {
       ...(salesPage ? { page: { url: salesPage.url, pageHash: salesPageHash(salesPage.text), observedAt: salesPage.fetchedAt } } : {}),
-      currentEvidence, historicalEvidence: historicalEvidence.filter(e => approvedHistory.has(e.url)), basis: resolved.sharedFactHit ? 'shared_profile' : 'current_page',
+      currentEvidence, historicalEvidence: approvedEvidence, basis: resolved.sharedFactHit ? 'shared_profile' : 'current_page',
+      hotHomepage: resolved.sharedFactHit && resolved.freshnessTier === 'hot' ? approvedEvidence : undefined,
       companyId: company.id,
       profile: objectiveProfile,
       identityConflict: resolved.domainResolutionSource === 'conflict',
@@ -620,7 +620,10 @@ export async function processStreamingL1MicroBatchHelper(
       const reserve = () => deps.prisma.withWorkspace(args.workspaceId,
         tx => reserveSalesSearch(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain));
       return { ...candidate, searchSales: () => searchSalesEvidence(scope, candidate.profile, icp, reserve, mayMatchUrl),
-        confirmSalesPage: proof => confirmSalesPage(scope, proof, mayMatchUrl) };
+        confirmSalesPage: async proof => {
+          const releaseFetch = await fetchGate.acquire();
+          try { return await confirmSalesPage(scope, proof, mayMatchUrl); } finally { releaseFetch(); }
+        } };
     }),
     cache: deps.fitCache,
     batchSize: prepared.length,
@@ -806,20 +809,16 @@ export async function processStreamingL1MicroBatchHelper(
   }
 
   await drainPendingSharedFactsWritebacks(pendingWritebacks, writebackDrainTimeoutMs);
-  for (const item of fitRun.results) {
-    const prep = preparedById.get(item.companyId);
-    if (!prep?.effectiveDomain || prep.isImportedBuyer || !deps.sharedFacts.canWrite()) continue;
-    const home = prep.candidate.currentEvidence ?? [];
-    const search = item.source === 'cache' ? [] : item.result.evidenceAudit?.citations.filter(e => e.source === 'targeted_search' && !e.tenantOnly) ?? [];
-    if (!home.length && !search.length) continue;
+  for (const prep of prepared) {
+    const home = prep.extraction?.salesPage;
+    if (!home || !prep.candidate.page || !prep.effectiveDomain || prep.isImportedBuyer || !deps.sharedFacts.canWrite()) continue;
     const canShare = await deps.prisma.withWorkspace(args.workspaceId, async tx => {
       if (!await companyMayUseExternalProcessing(tx, args.workspaceId, prep.company.id)) return false;
       const company = await tx.canonicalCompany.findUnique({ where: { id: prep.company.id }, select: { attributes: true, domain: true } });
       return Boolean(company && company.domain === prep.effectiveDomain && !await deps.detectImportedBuyer(tx, prep.company.id, company.attributes));
     });
     if (!canShare) continue;
-    await deps.sharedFacts.saveSalesEvidence(prep.effectiveDomain, prep.isImportedBuyer, 'sales.home', home);
-    await deps.sharedFacts.saveSalesEvidence(prep.effectiveDomain, prep.isImportedBuyer, 'sales.search', search);
+    await deps.sharedFacts.saveHomepageSalesEvidence(prep.effectiveDomain, prep.isImportedBuyer, home);
   }
 
   return {

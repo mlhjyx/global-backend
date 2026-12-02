@@ -579,8 +579,10 @@ export class ToolBroker implements ExecutionBroker {
           } };
         }
         if (toolId === 'http.get') {
-          const admitContactRedirect = contactHttp && bypassWorkspaceBudget && artifactSubject && ctx.signal
+          const salesHttp = ctx.taskContractId === 'discovery.classify_trade_role' && ctx.allowSalesRedirect !== undefined;
+          const admitContactRedirect = (contactHttp || salesHttp) && bypassWorkspaceBudget && artifactSubject && ctx.signal
             ? async (url: string) => {
+                if (salesHttp && !await ctx.allowSalesRedirect!(url)) throw new ToolPolicyDenied(toolId, `purpose not allowed for ${new URL(url).hostname}`);
                 await this.assertSourceAdmission(tool, { ...input, url }, ctx, now, started);
                 await waitDomain(extractToolGovernableDomain({ url }));
                 await this.admitArtifactSubjectOrDeny(tool, ctx, artifactSubject, started);
