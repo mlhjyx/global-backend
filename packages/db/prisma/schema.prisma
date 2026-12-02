@@ -58,6 +58,7 @@ model Workspace {
   marketCandidateSets                           MarketCandidateSet[]
   marketCandidateGenerations                    MarketCandidateGeneration[]
   contactEnrichmentExecutions                   ContactEnrichmentExecution[]
+  memRunEpisodes                                MemRunEpisode[]
 
   @@map("workspace")
   executionOperations ExecutionOperation[]
@@ -1516,13 +1517,14 @@ model DiscoveryV3RawLink {
 }
 
 /// D-MA-7 记忆层 v0（episodic）：append-only 的 run 事件记忆。
-/// 同一 (workspace, workflow, run, phase) 恰一行；phase = run_completed | results_backfilled。
+/// 外联结果每个 (workspace, source event) 一行，事件发生时没有已完成 run 可关联时 runId 为空。
+/// 其他工作流每个 (workspace, workflow, run, phase) 一行，runId 必填。两个部分唯一索引由迁移维护。
 /// 设计见 docs/superpowers/plans/2026-11-08-memory-layer-v0.md（APPROVED）。
 model MemRunEpisode {
   id                    String   @id @default(uuid()) @db.Uuid
   workspaceId           String   @map("workspace_id") @db.Uuid
   workflowType          String   @map("workflow_type") @db.VarChar(32)
-  runId                 String   @map("run_id") @db.Uuid
+  runId                 String?  @map("run_id") @db.Uuid
   phase                 String   @db.VarChar(32)
   occurredAt            DateTime @map("occurred_at") @db.Timestamp(3)
   sourceEventId         String   @map("source_event_id") @db.Uuid
@@ -1531,9 +1533,9 @@ model MemRunEpisode {
   privacyClassification String   @map("privacy_classification") @db.VarChar(32)
   createdAt             DateTime @default(now()) @map("created_at") @db.Timestamp(3)
 
-  run DiscoveryRun @relation(fields: [workspaceId, runId], references: [workspaceId, id], onDelete: Cascade, onUpdate: Restrict, map: "mem_run_episode_run_fkey")
+  workspace Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade, onUpdate: Restrict, map: "mem_run_episode_workspace_fkey")
+  run DiscoveryRun? @relation(fields: [workspaceId, runId], references: [workspaceId, id], onDelete: Cascade, onUpdate: Restrict, map: "mem_run_episode_run_fkey")
 
-  @@unique([workspaceId, workflowType, runId, phase], map: "mem_run_episode_key")
   @@index([workspaceId, workflowType, runId, occurredAt], map: "mem_run_episode_lookup_idx")
   @@index([sourceEventId], map: "mem_run_episode_event_idx")
   @@map("mem_run_episode")

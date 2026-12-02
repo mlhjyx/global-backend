@@ -245,7 +245,7 @@ export class FeedbackLearningService {
    * Wave 4 Pillar 5.3：接收来自 gain-saas 外联正向回复、商机推进或硬退信信号，
    * 按 eventId 幂等落库 `lead_outcome`、校准 ICP 打分权重（`outreach_outcome_calibration` +
    * `fit_positive_examples` + `icp_query_performance` EMA），并写入零 PII `OutreachOutcomeRecorded`
-   * outbox 事件与 `mem_run_episode` 记忆回写（零新迁移、严守 RLS 租户隔离）。
+   * outbox 事件。能关联已完成 run 时同步写入 `mem_run_episode`，否则由 relay 补写。
    */
   async recordOutreachOutcome(
     ctx: RequestContext,
@@ -565,64 +565,53 @@ export class FeedbackLearningService {
       scoreDeltaApplied: params.scoreDeltaApplied,
     };
 
-    let outboxEventId: string | null = null;
-    if (typeof tx.outboxEvent?.create === 'function') {
-      const ev = await tx.outboxEvent.create({
-        data: {
-          workspaceId: params.workspaceId,
-          eventType: 'OutreachOutcomeRecorded',
-          aggregateType: 'ICP',
-          aggregateId: params.icpId,
-          schemaVersion: 1,
-          privacyClassification: 'INTERNAL',
-          occurredAt: params.occurredDate,
-          payload: memoryPayload as unknown as Prisma.InputJsonValue,
-        },
-        select: { eventId: true },
-      });
-      outboxEventId = ev.eventId;
-    }
+    const { eventId: outboxEventId } = await tx.outboxEvent.create({
+      data: {
+        workspaceId: params.workspaceId,
+        eventType: 'OutreachOutcomeRecorded',
+        aggregateType: 'ICP',
+        aggregateId: params.icpId,
+        schemaVersion: 1,
+        privacyClassification: 'INTERNAL',
+        occurredAt: params.occurredDate,
+        payload: memoryPayload,
+      },
+      select: { eventId: true },
+    });
+    const latestRun = await tx.discoveryRun.findFirst({
+      where: {
+        workspaceId: params.workspaceId,
+        icpId: params.icpId,
+        completedAt: { lte: params.occurredDate },
+      },
+      select: { id: true },
+      orderBy: [{ completedAt: 'desc' }, { id: 'desc' }],
+    });
+    if (!latestRun) return false;
 
-    let memoryRecorded = Boolean(outboxEventId);
-    if (
-      outboxEventId &&
-      typeof tx.discoveryRun?.findFirst === 'function' &&
-      typeof tx.memRunEpisode?.createMany === 'function'
-    ) {
-      const latestRun = await tx.discoveryRun.findFirst({
-        where: { icpId: params.icpId, completedAt: { not: null } },
-        select: { id: true },
-        orderBy: { completedAt: 'desc' },
-      });
-      if (latestRun) {
-        const ep = await tx.memRunEpisode.createMany({
-          data: [
-            {
-              workspaceId: params.workspaceId,
-              // Matches MEMORY_WORKFLOW_OUTREACH_FEEDBACK without adding an icp -> memory G16 edge.
-              workflowType: 'outreach_feedback',
-              runId: latestRun.id,
-              phase: 'results_backfilled',
-              occurredAt: params.occurredDate,
-              sourceEventId: outboxEventId,
-              payload: memoryPayload as unknown as Prisma.InputJsonValue,
-              provenance: {
-                eventType: 'OutreachOutcomeRecorded',
-                schemaVersion: 1,
-                producer: 'global-backend',
-                eventId: outboxEventId,
-                correlationId: null,
-                causationId: null,
-              } as unknown as Prisma.InputJsonValue,
-              privacyClassification: 'INTERNAL',
-            },
-          ],
-          skipDuplicates: true,
-        });
-        memoryRecorded = ep.count > 0 || memoryRecorded;
-      }
-    }
-    return memoryRecorded;
+    const episode = await tx.memRunEpisode.createMany({
+      data: {
+        workspaceId: params.workspaceId,
+        // Matches MEMORY_WORKFLOW_OUTREACH_FEEDBACK without adding an icp -> memory G16 edge.
+        workflowType: 'outreach_feedback',
+        runId: latestRun.id,
+        phase: 'results_backfilled',
+        occurredAt: params.occurredDate,
+        sourceEventId: outboxEventId,
+        payload: memoryPayload,
+        provenance: {
+          eventType: 'OutreachOutcomeRecorded',
+          schemaVersion: 1,
+          producer: 'global-backend',
+          eventId: outboxEventId,
+          correlationId: null,
+          causationId: null,
+        },
+        privacyClassification: 'INTERNAL',
+      },
+      skipDuplicates: true,
+    });
+    return episode.count > 0;
   }
 }
 

@@ -67,7 +67,8 @@ export interface MemoryConsumerRuntimeStatus {
  * for DiscoveryRunCompleted and LeadsScored, then writes mem_run_episode through
  * app_user + withWorkspace so RLS and the append-only grants apply. Disabled by
  * default (`MEMORY_LAYER_V0_ENABLED`); repeated scans are no-ops thanks to the
- * (workspace, workflow, run, phase) unique key.
+ * (workspace, workflow, run, phase) unique index. Outreach events arrive
+ * through the relay and are deduplicated by (workspace, source event).
  */
 @Injectable()
 export class MemoryEpisodeConsumer implements OnModuleInit, OnModuleDestroy {
@@ -247,47 +248,39 @@ export class MemoryEpisodeConsumer implements OnModuleInit, OnModuleDestroy {
       throw new MemoryPayloadError('outreach outcome payload ICP does not match aggregate');
     }
     const provenance = buildProvenance(event);
-    const windowStart = new Date(
-      event.occurredAt.getTime() - this.config.lookbackDays * DAY_MS,
-    );
     return this.prisma.withWorkspace(event.workspaceId, async (tx) => {
-      // The producer may already have written the episode in its own transaction.
-      // Its run can differ from the event-time fallback used for historical events.
+      // Skip the run lookup when the producer or an earlier delivery has already
+      // written this event. The unique index also covers concurrent deliveries.
       const existing = await tx.memRunEpisode.findFirst({
-        where: { workspaceId: event.workspaceId, sourceEventId: event.eventId },
+        where: {
+          workspaceId: event.workspaceId,
+          workflowType: MEMORY_WORKFLOW_OUTREACH_FEEDBACK,
+          sourceEventId: event.eventId,
+        },
         select: { id: true },
       });
       if (existing) return 0;
-      const runs = await tx.discoveryRun.findMany({
+      const latestRun = await tx.discoveryRun.findFirst({
         where: {
           workspaceId: event.workspaceId,
           icpId,
-          completedAt: {
-            not: null,
-            lte: event.occurredAt,
-            gte: windowStart,
-          },
+          completedAt: { lte: event.occurredAt },
         },
         select: { id: true },
         orderBy: [{ completedAt: 'desc' }, { id: 'desc' }],
-        take: 1,
       });
-      const latestRun = runs[0];
-      if (!latestRun) return 0;
       const result = await tx.memRunEpisode.createMany({
-        data: [
-          {
-            workspaceId: event.workspaceId,
-            workflowType: MEMORY_WORKFLOW_OUTREACH_FEEDBACK,
-            runId: latestRun.id,
-            phase: 'results_backfilled',
-            occurredAt: event.occurredAt,
-            sourceEventId: event.eventId,
-            payload: payload as unknown as Prisma.InputJsonValue,
-            provenance: provenance as unknown as Prisma.InputJsonValue,
-            privacyClassification: event.privacyClassification,
-          },
-        ],
+        data: {
+          workspaceId: event.workspaceId,
+          workflowType: MEMORY_WORKFLOW_OUTREACH_FEEDBACK,
+          runId: latestRun?.id ?? null,
+          phase: 'results_backfilled',
+          occurredAt: event.occurredAt,
+          sourceEventId: event.eventId,
+          payload: payload as unknown as Prisma.InputJsonValue,
+          provenance: provenance as unknown as Prisma.InputJsonValue,
+          privacyClassification: event.privacyClassification,
+        },
         skipDuplicates: true,
       });
       return result.count;
