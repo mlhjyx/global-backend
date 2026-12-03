@@ -53,6 +53,13 @@ const guidedModelActs = proxyActivities<UnderstandingActivities>({
   retry: { maximumAttempts: 1 },
 });
 
+const interactiveActs = proxyActivities<UnderstandingActivities>({
+  scheduleToCloseTimeout: '48 seconds',
+  startToCloseTimeout: '42 seconds',
+  heartbeatTimeout: '8 seconds',
+  retry: { maximumAttempts: 1 },
+});
+
 // DB writes are fast and idempotent enough for quick retries.
 const dbActs = proxyActivities<UnderstandingActivities>({
   startToCloseTimeout: '1 minute',
@@ -68,6 +75,9 @@ export interface UnderstandingWorkflowInput extends CustomerCommand {
 /** A stage failure returns the profile to DRAFT with the failure recorded before the workflow fails. */
 export const UNDERSTANDING_FAILURE_RECORD_PATCH = 'understanding-failure-record-v1';
 const GUIDED_WEBSITE_EXTRACTION_PATCH = 'understanding-guided-catalogs-parallel-profile-v1';
+const INTERACTIVE_EXTRACTION_DEADLINE_PATCH = 'understanding-interactive-extraction-deadline-v1';
+// Leave time for result/failure writes and the next preview poll.
+const INTERACTIVE_EXTRACTION_MS = 48_000;
 
 function invalidCustomerCommand(): never {
   throw ApplicationFailure.nonRetryable(
@@ -93,6 +103,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
     executionContractVersion: input.executionContractVersion,
     commandId: input.commandId,
   };
+  const startedAt = Date.now();
   await dbActs.setStatus({ companyId, workspaceId, ...command, status: 'ENRICHING' });
 
   let stage: UnderstandingStage = 'crawlWebsite';
@@ -100,44 +111,71 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
     if (patched(GUIDED_WEBSITE_EXTRACTION_PATCH)) {
       const authority = { workspaceId, companyId, ...command };
       const workflowScope = CancellationScope.current();
-      const { pages, claimPages, offeringPages, profile } = await CancellationScope.withTimeout('58 seconds', async () => {
-        const home = await crawlActs.crawlWebsite({ workspaceId, companyId, website, ...command });
-        stage = 'selectSubpages';
-        const subpages = await dbActs.selectWebsiteSubpages({
-          ...authority, markdown: home.text, website,
+      const interactive = patched(INTERACTIVE_EXTRACTION_DEADLINE_PATCH);
+      const deadlineAt = startedAt + INTERACTIVE_EXTRACTION_MS;
+      const remaining = deadlineAt - Date.now();
+      if (interactive && remaining <= 0) {
+        throw ApplicationFailure.nonRetryable('UNDERSTANDING_TIMEOUT', 'UNDERSTANDING_TIMEOUT');
+      }
+      const timeout = interactive ? remaining : '58 seconds';
+      const extractions = interactive ? interactiveActs : guidedModelActs;
+      const crawls = interactive ? interactiveActs : crawlActs;
+      const timing = interactive ? { deadlineAt } : {};
+      const { pages, claimPages, offeringPages, profile } = await CancellationScope.withTimeout(timeout, async () => {
+        const home = await crawls.crawlWebsite({ workspaceId, companyId, website, ...command, ...timing });
+        const extractionScope = CancellationScope.current();
+        const extractClaims = async (page: typeof home) => ({
+          url: page.url,
+          ...(page.durableReceipt ? { crawlDurableReceipt: page.durableReceipt } : {}),
+          ...await extractions.extractClaims({ ...authority, ...timing, text: page.text, sourceUrl: page.url }),
         });
-        stage = 'crawlPages';
-        const { pages: subPages } = await crawlActs.crawlPages({ ...authority, website, subpages, guided: true });
-        const pages = [home, ...subPages];
-        const offeringCandidates = subPages.filter((page) => page.productRole);
-        // Keep the initial catalog and its deeper follow-up within one bounded extraction wave.
-        const offeringSubpages = offeringCandidates.length > 2
-          ? [offeringCandidates[0], offeringCandidates[offeringCandidates.length - 1]]
-          : offeringCandidates;
+        const extractOfferings = async (page: typeof home) => ({
+          url: page.url,
+          ...(page.durableReceipt ? { crawlDurableReceipt: page.durableReceipt } : {}),
+          ...await extractions.extractOfferings({ ...authority, ...timing, text: page.text, guided: true }),
+        });
+        const homeClaims = interactive ? extractClaims(home) : undefined;
+        const homeOfferings = interactive ? extractOfferings(home) : undefined;
+        // The aggregate below still propagates early extraction errors.
+        void homeClaims?.catch(() => undefined);
+        void homeOfferings?.catch(() => undefined);
 
-        stage = 'extract';
-        const [claimPages, offeringPages, profile] = await Promise.all([
-          Promise.all(pages.map(async (page) => ({
-            url: page.url,
-            ...(page.durableReceipt ? { crawlDurableReceipt: page.durableReceipt } : {}),
-            ...await guidedModelActs.extractClaims({ ...authority, text: page.text, sourceUrl: page.url }),
-          }))),
-          Promise.all([home, ...offeringSubpages].map(async (page) => ({
-            url: page.url,
-            ...(page.durableReceipt ? { crawlDurableReceipt: page.durableReceipt } : {}),
-            ...await guidedModelActs.extractOfferings({ ...authority, text: page.text, guided: true }),
-          }))),
-          guidedModelActs.extractWebsiteProfile({
-            ...authority,
-            website,
-            text: [home.text, ...offeringSubpages.slice(0, 2).map((page) => page.text.slice(0, 4_000))].join('\n\n'),
-          }).then(
-            (value) => ({ ok: true as const, value }),
-            (error: unknown) => ({ ok: false as const, error }),
-          ),
-        ]);
-        if (!profile.ok && isCancellation(profile.error)) throw profile.error;
-        return { pages, claimPages, offeringPages, profile };
+        try {
+          stage = 'selectSubpages';
+          const subpages = await dbActs.selectWebsiteSubpages({
+            ...authority, markdown: home.text, website,
+          });
+          stage = 'crawlPages';
+          const { pages: subPages } = await crawls.crawlPages({
+            ...authority, ...timing, website, subpages, guided: true,
+          });
+          const pages = [home, ...subPages];
+          const offeringCandidates = subPages.filter((page) => page.productRole);
+          // Keep the initial catalog and its deeper follow-up within one bounded extraction wave.
+          const offeringSubpages = offeringCandidates.length > 2
+            ? [offeringCandidates[0], offeringCandidates[offeringCandidates.length - 1]]
+            : offeringCandidates;
+
+          stage = 'extract';
+          const [claimPages, offeringPages, profile] = await Promise.all([
+            Promise.all([homeClaims ?? extractClaims(home), ...subPages.map(extractClaims)]),
+            Promise.all([homeOfferings ?? extractOfferings(home), ...offeringSubpages.map(extractOfferings)]),
+            extractions.extractWebsiteProfile({
+              ...authority,
+              ...timing,
+              website,
+              text: [home.text, ...offeringSubpages.slice(0, 2).map((page) => page.text.slice(0, 4_000))].join('\n\n'),
+            }).then(
+              (value) => ({ ok: true as const, value }),
+              (error: unknown) => ({ ok: false as const, error }),
+            ),
+          ]);
+          if (!profile.ok && isCancellation(profile.error)) throw profile.error;
+          return { pages, claimPages, offeringPages, profile };
+        } catch (error) {
+          if (interactive) extractionScope.cancel();
+          throw error;
+        }
       }).catch((error: unknown) => {
         if (isCancellation(error) && !workflowScope.consideredCancelled) {
           throw ApplicationFailure.nonRetryable('UNDERSTANDING_TIMEOUT', 'UNDERSTANDING_TIMEOUT');
