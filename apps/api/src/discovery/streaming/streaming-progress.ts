@@ -57,6 +57,32 @@ export interface StreamingL0Progress {
   readonly completedAt: string | null;
 }
 
+/** Query settlement is durable before the workflow observes the activity result. */
+export function streamingL0QueryCounts(
+  stage: StreamingL0Progress, settled: number, reportedTotal = stage.queriesTotal,
+): Pick<StreamingL0Progress, 'queriesTotal' | 'queriesCompleted'> {
+  const queriesTotal = Math.max(stage.queriesTotal, reportedTotal);
+  return { queriesTotal, queriesCompleted: Math.min(queriesTotal, Math.max(stage.queriesCompleted, settled)) };
+}
+
+export function recordStreamingL0QuerySettlement(
+  stats: Record<string, unknown>, settled: number, updatedAt: string,
+): Record<string, unknown> {
+  const progress = stats.streaming as StreamingRunProgressSnapshot | undefined;
+  const l0 = progress?.stages?.l0Recall;
+  if (progress?.pipelineMode !== 'streaming' || l0?.status !== 'running') return stats;
+  const counts = streamingL0QueryCounts(l0, settled);
+  if (counts.queriesCompleted === l0.queriesCompleted) return stats;
+  return {
+    ...stats,
+    streaming: {
+      ...progress,
+      updatedAt,
+      stages: { ...progress.stages, l0Recall: { ...l0, ...counts } },
+    },
+  };
+}
+
 export interface StreamingL1EvidenceInsufficient {
   readonly total: number;
   readonly reasons: Record<

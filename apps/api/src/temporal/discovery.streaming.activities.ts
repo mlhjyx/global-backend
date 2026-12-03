@@ -1,5 +1,5 @@
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
-import { admitL0SourceCompanies, hasOnlyLowYieldSources, readL0AdmissionSnapshot, type L0AdmissionSnapshot } from '../discovery/streaming/l0-source-admission';
+import { hasOnlyLowYieldSources, readL0AdmissionSnapshot, type L0AdmissionSnapshot } from '../discovery/streaming/l0-source-admission';
 import { industrialRetailFilter, consumerRetailReason } from '../discovery/streaming/retail-prefilter';
 import { registryJobTargets } from '../discovery/streaming/registry-binding';
 import { limitWebsiteFit } from '../discovery/streaming/micro-batch-fit';
@@ -42,6 +42,7 @@ import { judgeCompanyFitV3 } from '../discovery/streaming/fit-v3';
 import {
   createInitialStreamingProgress,
   readStreamingRunProgress,
+  streamingL0QueryCounts,
   upsertStreamingCandidate,
   type StreamingCandidateSnapshot,
   type StreamingRunProgressSnapshot,
@@ -221,8 +222,9 @@ export function createStreamingDiscoveryActivities(deps: {
       await requireRun(args);
       const now = new Date().toISOString();
       await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+        await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
         const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
-        if (!run) return;
+        if (!run || run.status !== 'RUNNING' || readStreamingRunProgress(run).pipelineMode === 'streaming') return;
         const baseStats = isPlainRecord(run.stats) ? { ...run.stats } : {};
         const initial = createInitialStreamingProgress(args.runId, {
           queriesTotal: args.queriesTotal,
@@ -314,25 +316,16 @@ export function createStreamingDiscoveryActivities(deps: {
           if (inactiveRegisteredCompany(company.attributes) || searchCompanies.some(prior => samePurchasingCompany(company, prior))) continue;
           searchCompanies.push(company);
         }
-        return { searchCompanies, sources, lowerPriority, icp, retailNamesExcluded, screenRetail } as const;
+        return { searchCompanies, lowerPriority, icp, retailNamesExcluded, screenRetail } as const;
       });
 
       let queue: Awaited<ReturnType<typeof loadQueued>>;
       if (setup.completed) {
         queue = setup.completed;
       } else {
-        const admission = await admitL0SourceCompanies({
-          companies: setup.searchCompanies,
-          sources: setup.sources,
-          prisma: deps.prisma,
-          broker: deps.broker,
-          workspaceId: args.workspaceId,
-          runId: args.runId,
-          signal: Context.current().cancellationSignal,
-        });
         const recalled = await recallSharedPoolCandidatesForL0({
           icp: setup.icp,
-          existingCompanies: admission.companies,
+          existingCompanies: setup.searchCompanies,
           maxTotalCompanies: MAX_STREAMING_L1_COMPANIES,
           sharedFacts,
         });
@@ -349,7 +342,7 @@ export function createStreamingDiscoveryActivities(deps: {
           const materialized = await materializeSharedPoolCandidatesInTx({
             tx,
             workspaceId: args.workspaceId,
-            existingCompanies: admission.companies,
+            existingCompanies: setup.searchCompanies,
             recalledCandidates: eligibleRecall,
             maxTotalCompanies: MAX_STREAMING_L1_COMPANIES,
           });
@@ -373,7 +366,6 @@ export function createStreamingDiscoveryActivities(deps: {
             where: { id: args.runId },
             data: { stats: {
               ...stats,
-              l0_source_admission: admission.stats,
               l0_admission_snapshot: snapshot,
             } as unknown as Prisma.InputJsonValue },
           });
@@ -403,8 +395,7 @@ export function createStreamingDiscoveryActivities(deps: {
               l0Recall: {
                 ...current.stages.l0Recall,
                 status: 'done',
-                queriesTotal: args.queriesTotal,
-                queriesCompleted: args.queriesCompleted,
+                ...streamingL0QueryCounts(current.stages.l0Recall, args.queriesCompleted, args.queriesTotal),
                 candidatesRecalled: args.candidatesRecalled + sharedPoolRecalledCount,
                 ...(sharedPoolRecalledCount > 0 ? { sharedPoolRecalledCount } : {}),
                 canonicalUpserted: companyIds.length,
@@ -1030,8 +1021,7 @@ export function createStreamingDiscoveryActivities(deps: {
             l0Recall: {
               ...current.stages.l0Recall,
               status: current.stages.l0Recall.status === 'running' ? stageOutcome : current.stages.l0Recall.status,
-              queriesTotal: args.summary.queriesTotal,
-              queriesCompleted: args.summary.queriesCompleted,
+              ...streamingL0QueryCounts(current.stages.l0Recall, args.summary.queriesCompleted, args.summary.queriesTotal),
               candidatesRecalled: args.summary.rawCount,
               canonicalUpserted: args.summary.canonicalCount,
               completedAt: current.stages.l0Recall.completedAt ?? nowIso,

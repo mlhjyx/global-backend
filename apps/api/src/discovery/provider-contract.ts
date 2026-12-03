@@ -217,6 +217,8 @@ export interface DiscoveryResult {
   modelExtractions?: DiscoveryModelExtractions;
   /** Directory candidates sent for L1 verification with incomplete listing evidence. */
   directoryPilotCount?: number;
+  /** Bounded listing search and crawl losses, including partial directory results. */
+  directorySkips?: Partial<Record<import('./execution-envelope').DirectorySkipCode, number>>;
   retailFiltered?: number;
   /** Optional structured outcome (additive; ignored by callers that don't read it). */
   outcome?: DiscoveryOutcome;
