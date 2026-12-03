@@ -125,6 +125,8 @@ export interface StructuredTaskRuntimeOptions {
   contractVersion?: string;
   protocol?: ModelProtocol;
   telemetry?: RuntimeTelemetry;
+  /** Budget the primary attempt against a caller-owned end-to-end deadline. */
+  primaryAttemptTimeoutMs?: number;
 }
 
 function reasoning(input: GenerateStructuredInput): ReasoningLevel {
@@ -259,7 +261,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
   const promptDigest = canonicalDigest(prompt);
   const promptVersion = `${contractVersion}/prompt-v1`;
   const schemaDigest = canonicalDigest(input.schema);
-  const registeredModel = registeredTask?.model ?? requestedAlias;
+  const registeredModel = boundedInput.model ?? registeredTask?.model ?? requestedAlias;
   const nativeDiscovery = hasNativeDiscoveryModelScope(context);
   const llmCache = registeredTask?.cacheable === true && !nativeDiscovery ? activeLlmResultCache() : null;
   const llmCacheKey = llmCache
@@ -394,7 +396,10 @@ export async function executeStructuredTaskWithRuntime<Output>(
     : [];
   const attemptModels: Array<string | undefined> = [boundedInput.model, ...fallbackModels];
   const primaryAttemptSignal = fallbackModels.length > 0
-    ? withTaskTimeoutSignal(boundedInput.signal, registeredTask?.primaryAttemptTimeoutMs)
+    ? withTaskTimeoutSignal(
+        boundedInput.signal,
+        options.primaryAttemptTimeoutMs ?? registeredTask?.primaryAttemptTimeoutMs,
+      )
     : boundedInput.signal;
   const workspaceBypass = isWorkspaceModelBudgetBypass(context);
 
