@@ -14,8 +14,18 @@ import type { ControlLink } from './buyer-group';
 
 type BuyerSourceStatus = 'verified' | 'no_evidence' | 'unavailable' | 'deadline' | 'limit';
 
+export type BuyerSourceStep = 'queue' | 'retainedPage' | 'home' | 'secondaryPage' |
+  'registryReservation' | 'registryName' | 'pscFirst' | 'pscSecond' | 'resolve';
+
+export interface BuyerSourceStepTiming {
+  readonly ms: number;
+  readonly state: 'completed' | 'deadline' | 'unavailable';
+}
+
 export interface BuyerSourceEvidence {
   readonly status: BuyerSourceStatus;
+  readonly stopReason?: 'budget' | 'queue' | 'reading' | 'join';
+  readonly timings?: Partial<Record<BuyerSourceStep, BuyerSourceStepTiming>>;
   readonly locations?: readonly CompanyLocationEvidence[];
   readonly purchasingGroup?: PurchasingGroupEvidence;
   readonly independentPurchasing?: boolean;

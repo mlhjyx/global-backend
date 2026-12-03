@@ -10,8 +10,10 @@ import {
 } from '../discovery/streaming/buyer-qualification';
 import { normalizeCompanyName } from '../discovery/identity';
 import { groupCheckHints } from '../discovery/streaming/buyer-group';
+import { hasPeerDomainExclusion } from '../discovery/streaming/fit-v3';
 import { recordBuyerBranches } from './streaming-buyer-branches';
 import { checkBuyerSources } from '../discovery/streaming/buyer-source-check';
+import { createBuyerSourceReview } from '../discovery/streaming/buyer-source-review';
 import { L1Stages, L1StageTimeout } from '../discovery/streaming/l1-stages';
 import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -155,7 +157,8 @@ async function lockRunRow(
 }
 
 async function reserveL1Verification(tx: Prisma.TransactionClient, workspaceId: string, runId: string,
-  companyId: string, domain: string, stage: 'l1_sales_search' | 'l1_buyer_source'): Promise<boolean> {
+  companyId: string, domain: string, stage: 'l1_sales_search' | 'l1_buyer_source' | 'l1_buyer_prefetch',
+  priority = false): Promise<boolean> {
   if (!await companyMayUseExternalProcessing(tx, workspaceId, companyId)) return false;
   await lockRunRow(tx, workspaceId, runId);
   if (!(await tx.discoveryRun.count({ where: { id: runId, workspaceId, status: 'RUNNING' } }))) return false;
@@ -164,10 +167,16 @@ async function reserveL1Verification(tx: Prisma.TransactionClient, workspaceId: 
     where: { workspaceId, runId, type: 'company_entered_stage', payload: { path: ['stage'], equals: stage } },
     select: { payload: true }, take: limit,
   });
-  if (reservations.length >= limit ||
+  const sharedProfileLimit = stage === 'l1_buyer_prefetch' && !priority
+    ? reservations.filter(({ payload }) => isPlainRecord(payload) && payload.operation === 'shared_profile').length >= limit / 2
+    : false;
+  if (reservations.length >= limit || sharedProfileLimit ||
     reservations.some(({ payload }) => isPlainRecord(payload) && (payload.companyId === companyId || payload.domain === domain))) return false;
   await appendRunEvent(tx as never, { workspaceId, runId, type: 'company_entered_stage',
-    payload: { stage, companyId, domain, ...(stage === 'l1_buyer_source' ? { operation: 'corporate_control' } : {}) } });
+    payload: { stage, companyId, domain,
+      ...(stage === 'l1_buyer_source' ? { operation: 'corporate_control' } : {}),
+      ...(stage === 'l1_buyer_prefetch' ? { operation: priority ? 'priority' : 'shared_profile' } : {}),
+    } });
   return true;
 }
 
@@ -849,6 +858,8 @@ export async function processStreamingL1MicroBatchHelper(
     const { candidate, company, extraction, isImportedBuyer, effectiveDomain, stages } = prep;
     stages.ms.ready += Math.round(performance.now() - prep.readyAt);
     let fitCandidate = candidate;
+    let buyerSourceReview: ReturnType<typeof createBuyerSourceReview> | undefined;
+    let prefetch: Promise<void> | undefined;
     if (effectiveDomain && !isImportedBuyer && !candidate.evidenceLimit) {
       const scope = { domain: effectiveDomain, workspaceId: args.workspaceId, companyId: candidate.companyId,
         runId: args.runId, broker, signal: deps.cancellation, authorizeExternalAction: candidate.authorizeExternalAction };
@@ -866,63 +877,91 @@ export async function processStreamingL1MicroBatchHelper(
       const authorizeBuyerRead = () => deps.prisma.withWorkspace(args.workspaceId, async tx =>
         Boolean(await tx.discoveryRun.count({ where: { id: args.runId, workspaceId: args.workspaceId, status: 'RUNNING' } })) &&
         await companyMayUseExternalProcessing(tx, args.workspaceId, candidate.companyId));
+      if (distributorIcp && !candidate.identityConflict && !hasPeerDomainExclusion(icp, candidate.profile.domain)) {
+        const review = createBuyerSourceReview({
+          workspaceId: args.workspaceId, signal: deps.cancellation,
+          remainingCompanyBudgetMs: () => stages.remainingBudgetMs(),
+          read: (signal, onProgress, early) => stages.measure('buyerEvidence', () => checkBuyerSources({
+            source: { ...scope, signal, authorizeExternalAction: authorizeBuyerRead,
+              homepageUrl: candidate.profile.homepageUrl ?? undefined },
+            ...buyer, number: companyRegistration(company.attributes), page: candidate.buyerPage ?? candidate.rawEvidence?.overviewPage,
+            verifyGroup: hints.priority, fetchCompanyPages: hints.priority || !candidate.page,
+            reserveRegistry: () => deps.prisma.withWorkspace(args.workspaceId, tx =>
+              reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_buyer_source')),
+            terms: qualificationTerms ?? [], mayMatchUrl, early, onProgress,
+          })),
+        });
+        buyerSourceReview = review;
+        const sharedWithoutLocalEvidence = prep.sharedFactHit && !candidate.verifiedRegistryCountry &&
+          !candidate.locationEvidence?.length && ['distributor', 'wholesaler', 'retailer'].includes(candidate.profile.tradeRole);
+        if (hints.priority || sharedWithoutLocalEvidence) {
+          prefetch = deps.prisma.withWorkspace(args.workspaceId, tx =>
+            reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain,
+              'l1_buyer_prefetch', hints.priority)).then(allowed => {
+            if (allowed && !admission.aborted) review.startEarly();
+          }).catch((error: unknown) => { stopOnControlError(error); });
+        }
+      }
       fitCandidate = {
         ...candidate,
         checkWeakBranch: distributorIcp && hints.possibleBranch,
         searchSales: (usedUrls, productGap) =>
           stages.measure('sales', () => searchSalesEvidence(scope, candidate.profile, icp, reserve, mayMatchUrl, usedUrls,
             navigation, productGap, qualificationTerms)),
-        ...(distributorIcp ? { remainingCompanyBudgetMs: () => stages.remainingBudgetMs(),
-          verifyBuyerSource: signal => stages.measure('buyerEvidence', () =>
-          checkBuyerSources({ source: { ...scope, signal, authorizeExternalAction: authorizeBuyerRead,
-              homepageUrl: candidate.profile.homepageUrl ?? undefined },
-            ...buyer, number: companyRegistration(company.attributes), page: candidate.buyerPage ?? candidate.rawEvidence?.overviewPage,
-            verifyGroup: hints.priority, fetchCompanyPages: hints.priority || !candidate.page,
-            reserveRegistry: () => deps.prisma.withWorkspace(args.workspaceId, tx =>
-              reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_buyer_source')),
-            terms: qualificationTerms ?? [], mayMatchUrl })) } : {}),
+        ...(buyerSourceReview ? { buyerSourceReview } : {}),
         confirmSalesPage: async proof => {
           const releaseFetch = await fetchGate.acquire();
           try { return await confirmSalesPage(scope, proof, mayMatchUrl); } finally { releaseFetch(); }
         },
       };
     }
-    const fitRun = await runMicroBatchStreamingFit({
-      gateway: deps.gateway,
-      runtimeTelemetry: deps.runtimeTelemetry,
-      workspaceId: args.workspaceId,
-      runId: args.runId,
-      icp,
-      signal: deps.cancellation,
-      authorizeCompanies: async (ids) => {
-        const allowed = await deps.prisma.withWorkspace(args.workspaceId, async (tx) =>
-          (await companyMayUseExternalProcessingMany(tx, args.workspaceId, ids)).size === ids.length);
-        admission.throwIfAborted();
-        return allowed;
-      },
-      candidates: [fitCandidate],
-      cache: deps.fitCache,
-      streaming: {
-        sequence: company.id,
-        quickQueue,
-        onTiming: (_id, stage, ms) => { stages.ms[stage] += Math.round(ms); },
-        onCompanyResolved: result => scheduleWrite(() => commitCompany(result, prep)),
-        onCompanyFailed: (id, timedOut) => {
-          scheduleWrite(async () => {
-            const code = timedOut ? 'L1_TIMEOUT' : 'L1_FIT_FAILED';
-            await deps.prisma.withWorkspace(args.workspaceId, tx => tx.discoveryCompanyJob.updateMany({
-              where: { runId: args.runId, canonicalCompanyId: id, verdictDeep: null },
-              data: { stage: timedOut ? 'skipped' : 'failed', lastErrorCode: code, finishedAt: new Date() },
-            }));
-            console.info('[streaming-l1] fit failed', { companyId: id, reason: code, ms: stages.ms });
-          });
+    try {
+      const fitRun = await runMicroBatchStreamingFit({
+        gateway: deps.gateway,
+        runtimeTelemetry: deps.runtimeTelemetry,
+        workspaceId: args.workspaceId,
+        runId: args.runId,
+        icp,
+        signal: deps.cancellation,
+        authorizeCompanies: async (ids) => {
+          const allowed = await deps.prisma.withWorkspace(args.workspaceId, async (tx) =>
+            (await companyMayUseExternalProcessingMany(tx, args.workspaceId, ids)).size === ids.length);
+          admission.throwIfAborted();
+          return allowed;
         },
-      },
-      concurrency: 2,
-    });
-    cacheHits += fitRun.metrics.cacheHits;
-    escalatedCount += fitRun.metrics.escalatedCount;
-    failedCount += fitRun.failedCompanyIds.length;
+        candidates: [fitCandidate],
+        cache: deps.fitCache,
+        streaming: {
+          sequence: company.id,
+          quickQueue,
+          onTiming: (_id, stage, ms) => { stages.ms[stage] += Math.round(ms); },
+          onCompanyResolved: result => {
+            const writeQueuedAt = performance.now();
+            scheduleWrite(() => {
+              stages.ms.writebackQueue += Math.round(performance.now() - writeQueuedAt);
+              return commitCompany(result, prep);
+            });
+          },
+          onCompanyFailed: (id, timedOut) => {
+            scheduleWrite(async () => {
+              const code = timedOut ? 'L1_TIMEOUT' : 'L1_FIT_FAILED';
+              await deps.prisma.withWorkspace(args.workspaceId, tx => tx.discoveryCompanyJob.updateMany({
+                where: { runId: args.runId, canonicalCompanyId: id, verdictDeep: null },
+                data: { stage: timedOut ? 'skipped' : 'failed', lastErrorCode: code, finishedAt: new Date() },
+              }));
+              console.info('[streaming-l1] fit failed', { companyId: id, reason: code, ms: stages.ms });
+            });
+          },
+        },
+        concurrency: 2,
+      });
+      cacheHits += fitRun.metrics.cacheHits;
+      escalatedCount += fitRun.metrics.escalatedCount;
+      failedCount += fitRun.failedCompanyIds.length;
+    } finally {
+      buyerSourceReview?.cancel();
+      await prefetch;
+    }
   };
 
   const settled = await Promise.allSettled(loaded.allowedEntries.map(async ({ company, isImportedBuyer }) => {

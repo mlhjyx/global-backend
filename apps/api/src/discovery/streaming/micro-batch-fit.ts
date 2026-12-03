@@ -10,12 +10,12 @@ import type { WebsiteSalesEvidence } from '../../shared-facts/website-sales-evid
 import type { EvidenceLimit } from './domain-resolver';
 import { scrubModelInputText } from './objective-company-extractor';
 import { createHash } from 'node:crypto';
-import { TenantConcurrencySemaphore, TenantConcurrencyTimeoutError } from '../../runtime/tenant-concurrency-semaphore';
+import { TenantConcurrencySemaphore } from '../../runtime/tenant-concurrency-semaphore';
 import { hasProductTerm, readProductIntent } from '../product-intent';
 import { companyWebsiteSource } from '../website-profile/company-overview';
 import { hasTargetMarketEvidence, targetCountryCodes, type CompanyLocationEvidence } from './qualification-evidence';
 import { channelWeak, hasOwnBrandSignal, INSTALLATION_REVIEW_ROLES, isCompanyBrand, riskyChannelRole, statesOwnBrandOnly,
-  supportsIndependentTargetSale, supportsTargetSale, targetsDistributors, type BuyerSourceEvidence } from './buyer-qualification';
+  supportsIndependentTargetSale, supportsTargetSale, targetsDistributors } from './buyer-qualification';
 import { installationChannelEnabled } from '../buyer-segments';
 import { getTask } from '../../ai-tasks/task-registry';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
@@ -43,6 +43,7 @@ import {
   type FitIcpCache,
 } from './fit-icp-cache';
 import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
+import { createBuyerSourceReview, type ReadBuyerSource } from './buyer-source-review';
 
 /**
  * Micro-Batched High-Speed Streaming AI Fit + Borderline Escalation + ICP-Version Cache (Wave 2 Track B).
@@ -87,7 +88,8 @@ export interface MicroBatchFitCandidate {
   readonly authorizeExternalAction?: () => Promise<boolean>;
   readonly locationEvidence?: readonly CompanyLocationEvidence[];
   readonly verifiedRegistryCountry?: string;
-  readonly verifyBuyerSource?: (signal: AbortSignal) => Promise<BuyerSourceEvidence>;
+  readonly verifyBuyerSource?: ReadBuyerSource;
+  readonly buyerSourceReview?: Pick<ReturnType<typeof createBuyerSourceReview>, 'finish' | 'completed'>;
   readonly remainingCompanyBudgetMs?: () => number;
   readonly buyerPage?: import('../website-profile/company-overview').CompanyOverviewPage;
   readonly checkWeakBranch?: boolean;
@@ -406,29 +408,6 @@ export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, cand
   return channelWeak(result, '缺少目标国家的注册或经营证据。');
 }
 
-const BUYER_SOURCE_CHECK_MS = 6_000;
-const MIN_BUYER_SOURCE_CHECK_MS = 100;
-const buyerSourceSlots = new TenantConcurrencySemaphore({
-  name: 'streaming_l1_buyer_source', perTenantLimit: 4, globalLimit: 4, acquireTimeoutMs: BUYER_SOURCE_CHECK_MS,
-});
-
-/** Queue and wire share one deadline. Release the permit even when a transport is slow to acknowledge abort. */
-async function readBuyerSource(workspaceId: string, signal: AbortSignal | undefined, budgetMs: number,
-  check: NonNullable<MicroBatchFitCandidate['verifyBuyerSource']>): Promise<BuyerSourceEvidence> {
-  signal?.throwIfAborted();
-  if (budgetMs < MIN_BUYER_SOURCE_CHECK_MS) return { status: 'deadline' };
-  const deadline = performance.now() + budgetMs;
-  const release = await withFetchDeadline(signal, budgetMs, liveSignal => buyerSourceSlots.acquire(workspaceId, liveSignal));
-  try {
-    const remaining = deadline - performance.now();
-    if (remaining < MIN_BUYER_SOURCE_CHECK_MS) return { status: 'deadline' };
-    const source = await withFetchDeadline(signal, remaining, check);
-    return performance.now() < deadline ? source : { status: 'deadline' };
-  } finally {
-    release();
-  }
-}
-
 export async function verifyMatch(result: FitV3Result, icp: FitV3IcpContext, candidate: MicroBatchFitCandidate,
   workspaceId: string, signal: AbortSignal | undefined, remainingStageMs: number, escalated: boolean): Promise<FitV3Result> {
   if (result.verdict === 'match' && targetsDistributors(icp) && !result.evidenceAudit?.independentSupplyCheck) {
@@ -438,18 +417,15 @@ export async function verifyMatch(result: FitV3Result, icp: FitV3IcpContext, can
     } };
   }
   const initial = enforceFitMarket(result, icp, candidate);
-  if ((result.verdict !== 'match' && !(result.verdict === 'weak' && candidate.checkWeakBranch)) ||
-      candidate.evidenceLimit || candidate.identityConflict || !candidate.verifyBuyerSource) return initial;
-  const budgetMs = Math.min(BUYER_SOURCE_CHECK_MS, remainingStageMs, candidate.remainingCompanyBudgetMs?.() ?? BUYER_SOURCE_CHECK_MS);
-  let buyerSource: BuyerSourceEvidence;
-  try {
-    buyerSource = await readBuyerSource(workspaceId, signal, budgetMs, candidate.verifyBuyerSource);
-  } catch (error) {
-    signal?.throwIfAborted();
-    const deadline = error instanceof WebsiteDeadline || error instanceof TenantConcurrencyTimeoutError;
-    if (!deadline && isExecutionControlError(error)) throw error;
-    buyerSource = { status: deadline ? 'deadline' : 'unavailable' };
-  }
+  if (result.verdict === 'mismatch' || candidate.evidenceLimit || candidate.identityConflict) return initial;
+  const review = candidate.buyerSourceReview ?? (candidate.verifyBuyerSource && createBuyerSourceReview({
+    workspaceId, signal, remainingCompanyBudgetMs: candidate.remainingCompanyBudgetMs, read: candidate.verifyBuyerSource,
+  }));
+  if (!review) return initial;
+  const buyerSource = result.verdict === 'match' || candidate.checkWeakBranch
+    ? await review.finish(remainingStageMs)
+    : review.completed();
+  if (!buyerSource) return initial;
   const revised = enforceFitMarket(result, icp, {
     ...candidate, locationEvidence: [...candidate.locationEvidence ?? [], ...buyerSource.locations ?? []],
   });
