@@ -1,5 +1,5 @@
 import type { PrismaService } from '../../prisma/prisma.service';
-import type { ExecutionBroker } from '../../tools/tool-contract';
+import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import { companyMayUseExternalProcessing } from '../company-suppression-gate';
 import { inactiveDomainLookupCompany } from './registry-binding';
@@ -34,10 +34,15 @@ export interface L0SourceAdmissionStats {
   readonly attempted: number;
   readonly proposed: number;
   readonly unresolved: number;
+  readonly inactive: number;
   readonly timedOut: number;
   readonly failed: number;
   readonly notAttempted: number;
+  readonly admittedAfterTimeout: number;
+  readonly admittedAfterFailure: number;
+  readonly admittedNotAttempted: number;
   readonly excluded: number;
+  readonly excludedCompanyIds: readonly string[];
   readonly durationMs: number;
 }
 export interface L0AdmissionSnapshot {
@@ -76,9 +81,11 @@ export async function admitL0SourceCompanies<T extends AdmissionCompany>(input: 
   }
   const domainless = lowYield.filter(company => !normalizeCompanyDomain(company.domain));
   const attempts = domainless.slice(0, L0_DOMAIN_ADMISSION_LIMITS.maxCompanies);
-  const proposals = new Set<string>();
+  const excluded = new Set<string>();
+  let proposed = 0;
   let attempted = 0;
   let unresolved = 0;
+  let inactive = 0;
   let timedOut = 0;
   let failed = 0;
   let stopping = false;
@@ -90,15 +97,27 @@ export async function admitL0SourceCompanies<T extends AdmissionCompany>(input: 
       if (remainingMs <= 0) return;
       const company = attempts[attempted++]!;
       if (inactiveDomainLookupCompany(company.attributes)) {
-        unresolved++;
+        inactive++;
+        excluded.add(company.id);
         continue;
       }
+      let searchCompleted = false;
+      const broker: ExecutionBroker = {
+        checkSourcePolicy: (...args) => input.broker.checkSourcePolicy(...args),
+        async invoke<I, O>(toolId: string, payload: I, ctx: ToolContext) {
+          const result = await input.broker.invoke<unknown, O>(toolId,
+            toolId === 'searxng.search' ? { ...payload, requireComplete: true } : payload, ctx);
+          searchCompleted = toolId === 'searxng.search' && result.degraded !== true &&
+            Array.isArray((result.data as { results?: unknown } | null)?.results);
+          return result;
+        },
+      };
       try {
         const result = await withFetchDeadline(input.signal,
           Math.min(remainingMs, L0_DOMAIN_ADMISSION_LIMITS.perCompanyMs),
           signal => resolveMissingCompanyDomain({
             signal,
-            broker: input.broker,
+            broker,
             prisma: input.prisma,
             workspaceId: input.workspaceId,
             runId: input.runId,
@@ -109,8 +128,11 @@ export async function admitL0SourceCompanies<T extends AdmissionCompany>(input: 
             authorizeExternalAction: () => input.prisma.withWorkspace(input.workspaceId, tx =>
               companyMayUseExternalProcessing(tx, input.workspaceId, company.id)),
           }));
-        if (result.domain) proposals.add(company.id);
-        else unresolved++;
+        if (result.domain) proposed++;
+        else if (searchCompleted) {
+          unresolved++;
+          excluded.add(company.id);
+        } else failed++;
       } catch (error) {
         input.signal?.throwIfAborted();
         if (isExecutionControlError(error)) {
@@ -128,19 +150,24 @@ export async function admitL0SourceCompanies<T extends AdmissionCompany>(input: 
     { length: Math.min(attempts.length, L0_DOMAIN_ADMISSION_LIMITS.concurrency) }, () => probe()));
   for (const worker of workers) if (worker.status === 'rejected') throw worker.reason;
 
+  const notAttempted = domainless.length - attempted;
   return {
-    companies: [...regular, ...lowYield.filter(company =>
-      normalizeCompanyDomain(company.domain) || proposals.has(company.id))],
+    companies: [...regular, ...lowYield.filter(company => !excluded.has(company.id))],
     stats: {
       lowYieldCompanies: lowYield.length,
       domainless: domainless.length,
       attempted,
-      proposed: proposals.size,
+      proposed,
       unresolved,
+      inactive,
       timedOut,
       failed,
-      notAttempted: domainless.length - attempted,
-      excluded: domainless.length - proposals.size,
+      notAttempted,
+      admittedAfterTimeout: timedOut,
+      admittedAfterFailure: failed,
+      admittedNotAttempted: notAttempted,
+      excluded: excluded.size,
+      excludedCompanyIds: [...excluded].sort(),
       durationMs: Math.round(performance.now() - startedAt),
     },
   };
