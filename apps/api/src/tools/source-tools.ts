@@ -9,6 +9,7 @@ import { ToolRegistry } from "./tool-registry";
 import { registerViesTools } from "./vies-tools";
 import { crawlHtml, CrawlHtmlResult, type CrawlHtmlRenderOptions } from "../adapters/web-crawler";
 import { isAllowedByRobots } from "../adapters/robots";
+import { resolvePublicHttpUrl } from "../adapters/url-guard";
 import {
   EgressBlockedError,
   PUBLIC_HTTP_TIMEOUT_MAX_MS,
@@ -230,10 +231,8 @@ export interface HttpGetInput {
   url: string;
   method?: "GET" | "HEAD";
   timeoutMs?: number;
-  /** Homepage fallback only. Check robots and stop at redirects to preserve that decision. */
+  /** Require robots approval for the initial page and each admitted redirect. */
   respectRobots?: true;
-  /** An authorized page read can opt in to a single redirect. */
-  maxRedirects?: 1;
   /** 附加请求头（结构化端点需要的 UA/Accept 等）。 */
   headers?: Record<string, string>;
 }
@@ -285,8 +284,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
   },
   capabilities: { produces: ["domain"], accepts: ["domain"] },
   idempotencyKey: (i) =>
-    `http.get:${stableKey({ url: i.url, method: i.method ?? "GET", ...(i.respectRobots ? { respectRobots: true } : {}),
-      ...(i.maxRedirects === 1 ? { maxRedirects: 1 } : {}) })}`,
+    `http.get:${stableKey({ url: i.url, method: i.method ?? "GET", ...(i.respectRobots ? { respectRobots: true } : {}) })}`,
   durableResultStrategy: {
     kind: "artifact_reference",
     schema: "http-get/v1",
@@ -302,8 +300,11 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
   physicalWireObservation: "before_each_wire",
   execute: async (input, ctx) => {
     try {
+      const resolve = ctx.buyerWebsiteDohCache ? (url: string) =>
+        resolvePublicHttpUrl(url, { dohCache: ctx.buyerWebsiteDohCache, signal: ctx.signal }) : undefined;
       const checkRobots = async (url: string) => {
         if (!(await isAllowedByRobots(url, {
+          resolve,
           signal: ctx.signal, authorizeExternalAction: ctx.authorizeExternalAction,
           beforePhysicalWire: ctx.beforePhysicalWire, dispatchPhysicalWire: sourcePhysicalWire(ctx, "robots.public_http"),
         }))) throw new EgressBlockedError("robots_disallowed");
@@ -315,7 +316,9 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
           throw new EgressBlockedError('contact_redirect_outside_website');
         }
         await admit(url);
+        const robotsStartedAt = Date.now();
         await checkRobots(url);
+        if (resolve) return { robotsWaitMs: Date.now() - robotsStartedAt };
       } : undefined;
       const res = await requestPublicHttp(
         input.url,
@@ -324,10 +327,11 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
           headers: { "User-Agent": ctx.taskContractId === 'contact.find_decision_makers' && input.respectRobots ? HTTP_FIRST_UA : HTTP_GET_UA, ...input.headers },
           timeoutMs: input.timeoutMs ?? 15_000,
           maxBytes: MAX_HTTP_GET_ARTIFACT_BYTES,
-          maxRedirects: input.respectRobots && !beforeRedirect ? 0 : input.maxRedirects === 1 ? 1 : MAX_REDIRECT_HOPS,
+          maxRedirects: input.respectRobots && !beforeRedirect ? 0 : MAX_REDIRECT_HOPS,
         },
         {
           beforeRedirect,
+          resolver: resolve,
           signal: ctx.signal,
           authorizeExternalAction: ctx.authorizeExternalAction,
           beforePhysicalWire: ctx.beforePhysicalWire,

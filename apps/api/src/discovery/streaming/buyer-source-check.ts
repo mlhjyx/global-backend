@@ -5,9 +5,10 @@ import { companyWebsiteSource } from '../website-profile/company-overview';
 import { rankLegalPageLinks } from '../impressum/find-legal-pages';
 import { findContactPaths } from '../website-profile/contact-paths';
 import type { CompaniesHouseInput, CompaniesHouseOutput } from '../../tools/source-tools';
+import type { DohAnswerCache } from '../../adapters/net-guard';
 import { websiteBuyerLocations, websitePurchasingEvidence, type BuyerSourceEvidence, type BuyerWebsitePage,
   type BuyerSourceStep, type BuyerSourceStepTiming } from './buyer-qualification';
-import { controlledBrand, websiteGroupMaker, type BuyerGroupInput, type ControlLink } from './buyer-group';
+import { controlledBrand, websiteGroupMaker, websiteGroupBrandForReview, type BuyerGroupInput, type ControlLink } from './buyer-group';
 import { ukLegalNameKey } from './registry-binding';
 import { fetchSalesEvidencePage, type ExtractCompanyWebsiteStreamingInput } from './raw-http-extractor';
 import { ukRegistrationNumber } from './website-registration';
@@ -15,12 +16,14 @@ import { isBuyerTermsPage } from './sales-page-links';
 import { websiteBuyerOperator } from './buyer-operator';
 import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
 import { isExecutionControlError } from '../../execution-limits/execution-control-error';
-import { STREAMING_L1_BUYER_PAGE_MS, STREAMING_L1_BUYER_PAGE_REDIRECTS,
-  STREAMING_L1_BUYER_REVIEW_MS, STREAMING_L1_BUYER_SITE_MS } from '../../execution-limits/streaming-l1-limits';
+import { STREAMING_L1_BUYER_PAGE_MS,
+  STREAMING_L1_BUYER_PSC_MAX_HOPS, STREAMING_L1_BUYER_REVIEW_MS, STREAMING_L1_BUYER_SITE_MS } from '../../execution-limits/streaming-l1-limits';
 
 const ABOUT_PAGE = /(?:^|\/)(?:about(?:-us)?|company(?:-profile)?)(?:[./_-]|$)/iu;
-const BUYER_PAGE_LIMITS = { timeoutMs: STREAMING_L1_BUYER_PAGE_MS, maxRedirects: STREAMING_L1_BUYER_PAGE_REDIRECTS } as const;
-const CONTROL_CHAIN_TIMEOUT_MS = 4_500;
+const CONTROL_CHAIN_TIMEOUT_MS = 14_000;
+const REGISTRY_NAME_TIMEOUT_MS = 4_500;
+// PSC phases need separate diagnostics and share the lookup's absolute deadline.
+const PSC_PHASES = ['pscFirst', 'pscSecond', 'pscThird'] as const;
 // A name lookup includes Broker admission and queue time before the registry responds.
 const EARLY_REGISTRY_NAME_TIMEOUT_MS = 4_000;
 
@@ -61,20 +64,22 @@ async function registryChain(input: BuyerSourceCheck, signal: AbortSignal, chain
   if (!number) {
     if (!name || name.length > 160 || !isContactFreeText(name)) return 'identity_unverified';
     const result = await measure('registryName', () => withFetchDeadline(signal,
-      input.early ? EARLY_REGISTRY_NAME_TIMEOUT_MS : CONTROL_CHAIN_TIMEOUT_MS,
+      input.early ? EARLY_REGISTRY_NAME_TIMEOUT_MS : REGISTRY_NAME_TIMEOUT_MS,
       lookupSignal => invoke({ op: 'search', query: name, limit: 5,
         ...(input.early ? { boundedRegistryDiscovery: true } : {}) }, lookupSignal)));
     signal.throwIfAborted();
-    const matches = result.data.companies?.filter(c => c.companyStatus === 'active' && ukLegalNameKey(c.title) === ukLegalNameKey(name));
+    const legalName = ukLegalNameKey(name);
+    // A parent or similarly named holding company cannot stand in for the operator.
+    const matches = result.data.companies?.filter(c => c.companyStatus === 'active' && ukLegalNameKey(c.title) === legalName);
     if (matches?.length !== 1) return 'identity_unverified';
     number = ukRegistrationNumber(matches[0]!.companyNumber);
   }
   if (!number) return 'identity_unverified';
   const visited = new Set<string>();
-  while (number && !visited.has(number) && chain.length < 2) {
+  while (number && !visited.has(number) && chain.length < STREAMING_L1_BUYER_PSC_MAX_HOPS) {
     visited.add(number);
     const subjectNumber = number;
-    const result = await measure(chain.length ? 'pscSecond' : 'pscFirst',
+    const result = await measure(PSC_PHASES[chain.length]!,
       () => invoke({ op: 'corporate_controllers', companyNumber: subjectNumber }));
     signal.throwIfAborted();
     const owners = result.data.corporateControllers;
@@ -134,12 +139,13 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     const purchasingGroup = independentPurchasing ? undefined : branchFacts.find(fact => fact.purchasingGroup)?.purchasingGroup;
     const groupManufacturing = pages.map(page => websiteGroupMaker(page, buyer, input.terms, purchasingGroup, pages)).find(Boolean);
     const brand = controlledBrand(buyer, chain, input.terms);
+    const groupBrandForReview = pages.map(page => websiteGroupBrandForReview(page, buyer, input.terms)).find(Boolean);
     const operator = websiteBuyerOperator(pages, source.domain, input.name, input.displayName);
     return {
       status: websiteCheck === 'deadline' || registry === 'deadline' ? 'deadline'
-        : locations.length || purchasingGroup || groupManufacturing || chain.length || operator ? 'verified'
+        : locations.length || purchasingGroup || groupManufacturing || groupBrandForReview || chain.length || operator ? 'verified'
         : !pages.length || groupCheckUnavailable ? 'unavailable' : 'no_evidence',
-      locations, purchasingGroup, independentPurchasing, groupManufacturing, groupCheckUnavailable,
+      locations, purchasingGroup, independentPurchasing, groupManufacturing, groupBrandForReview, groupCheckUnavailable,
       websitePages: pages.map(page => ({ url: page.url, observedAt: page.fetchedAt })), websiteCheck, controllerCheck: registry,
       ...(operator ? { operator } : {}),
       ...(chain.length ? { controlChain: [...chain] } : {}), ...(brand ? { controlledBrand: brand } : {}),
@@ -153,9 +159,9 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
 
   input.onProgress?.(snapshot);
   const site = withFetchDeadline(source.signal, STREAMING_L1_BUYER_SITE_MS, async signal => {
+    const dohCache: DohAnswerCache = new Map();
     const readPage = (url: string, tag: 'home' | 'about') =>
-      withFetchDeadline(signal, STREAMING_L1_BUYER_PAGE_MS, pageSignal =>
-        fetchSalesEvidencePage({ ...source, signal: pageSignal }, url, mayMatchUrl, tag, BUYER_PAGE_LIMITS));
+      fetchSalesEvidencePage({ ...source, signal }, url, mayMatchUrl, tag, { timeoutMs: STREAMING_L1_BUYER_PAGE_MS, dohCache });
     const homeUrl = companyWebsiteSource(source.homepageUrl, source.domain) ?? 'https://' + source.domain + '/';
     const retained = await measure('retainedPage', async () => {
       const seen = new Set<string>();
@@ -165,7 +171,9 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
         seen.add(page.url);
         pages.push(page);
       }
-      if (pages.length || !source.urlContentCache || !await mayMatchUrl(homeUrl)) return pages[0];
+      const retainedHome = pages.find(page => page.links !== undefined) ??
+        pages.find(page => page.url === input.page?.url || page.url === homeUrl);
+      if (retainedHome || !source.urlContentCache || !await mayMatchUrl(homeUrl)) return retainedHome;
       const cached = await source.urlContentCache.get(source.workspaceId, homeUrl);
       signal.throwIfAborted();
       if (!cached?.fetchedAt || !cached.markdown) return undefined;
@@ -180,7 +188,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     if (input.fetchCompanyPages === false && retained && !input.verifyLegal) return;
 
     let home = retained;
-    if (!home?.links?.length && !pages.some(page => page.url === homeUrl)) {
+    if (!home) {
       try {
         home = await measure('home', () => readPage(homeUrl, 'home')) ?? retained;
         signal.throwIfAborted();
@@ -201,7 +209,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     const legal = rankLegalPageLinks(urls);
     const disclosure = legal.find(page => page.kind === 'impressum')?.url ?? urls.find(isBuyerTermsPage) ?? legal[0]?.url;
     const next = (input.verifyGroup ? about ?? disclosure : disclosure ?? about) ??
-      'https://' + source.domain + (input.verifyGroup ? '/about-us/' : '/contact-us');
+      new URL(input.verifyGroup ? '/about-us/' : '/contact-us', home?.url ?? homeUrl).href;
     if (seen.has(next)) return;
     const page = await measure('secondaryPage', () => readPage(next, 'about'));
     signal.throwIfAborted();
@@ -211,7 +219,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     throw error;
   });
 
-  const registry = withFetchDeadline(source.signal, input.early ? 8_500 : CONTROL_CHAIN_TIMEOUT_MS, async signal => {
+  const registry = withFetchDeadline(source.signal, CONTROL_CHAIN_TIMEOUT_MS, async signal => {
     if (controllerCheck === 'not_requested') return;
     if (input.reserveRegistry && !await measure('registryReservation', input.reserveRegistry)) {
       controllerCheck = 'limit';

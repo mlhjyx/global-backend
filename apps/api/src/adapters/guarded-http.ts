@@ -81,7 +81,7 @@ export type PinnedHttpExecutor = (
 ) => Promise<PinnedHttpResult>;
 
 export interface PublicHttpDependencies {
-  beforeRedirect?: (nextUrl: string) => Promise<void>;
+  beforeRedirect?: (nextUrl: string) => Promise<void | { robotsWaitMs: number }>;
   signal?: AbortSignal;
   resolver?: PublicUrlResolver;
   executePinned?: PinnedHttpExecutor;
@@ -404,7 +404,7 @@ export async function requestPublicHttp(
   let current = raw;
   let currentHeaders = effective.headers;
 
-  const overallDeadlineAt = Date.now() + effective.timeoutMs;
+  let overallDeadlineAt = Date.now() + effective.timeoutMs;
   for (let hop = 0; hop <= effective.maxRedirects; hop++) {
     const hopTimeoutMs = hop === 0 ? effective.timeoutMs : overallDeadlineAt - Date.now();
     if (hopTimeoutMs <= 0) {
@@ -457,7 +457,12 @@ export async function requestPublicHttp(
     } catch {
       throw new EgressBlockedError('invalid_redirect');
     }
-    await dependencies.beforeRedirect?.(current);
+    const redirectCheckStartedAt = Date.now();
+    const timing = await dependencies.beforeRedirect?.(current);
+    if (timing && Number.isFinite(timing.robotsWaitMs) && timing.robotsWaitMs > 0) {
+      // The caller still enforces a wall-clock deadline for robots plus page reads.
+      overallDeadlineAt += Math.min(timing.robotsWaitMs, Math.max(0, Date.now() - redirectCheckStartedAt));
+    }
   }
 
   throw new EgressBlockedError('too_many_redirects');

@@ -177,7 +177,7 @@ export interface ChCorporateController {
 export async function listCorporateControllers(number: string, deps?: CompaniesHouseDeps): Promise<ChCorporateController[]> {
   if (!isCompaniesHouseCompanyNumber(number)) return [];
   const response = await chGet('/company/' + number + '/persons-with-significant-control',
-    { items_per_page: 25, start_index: 0, register_view: 'true' }, deps, 3_000, 0);
+    { items_per_page: 25, start_index: 0 }, deps, 3_000, 0);
   if (!Array.isArray(response.items)) return [];
   return response.items.slice(0, 25).flatMap((item) => {
     const psc = asObject(item);

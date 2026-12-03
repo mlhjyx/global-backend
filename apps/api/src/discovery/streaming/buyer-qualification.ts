@@ -15,7 +15,7 @@ import type { ControlLink } from './buyer-group';
 type BuyerSourceStatus = 'verified' | 'no_evidence' | 'unavailable' | 'deadline' | 'limit';
 
 export type BuyerSourceStep = 'queue' | 'retainedPage' | 'home' | 'secondaryPage' |
-  'registryReservation' | 'registryName' | 'pscFirst' | 'pscSecond' | 'resolve';
+  'registryReservation' | 'registryName' | 'pscFirst' | 'pscSecond' | 'pscThird' | 'resolve';
 
 export interface BuyerSourceStepTiming {
   readonly ms: number;
@@ -37,6 +37,7 @@ export interface BuyerSourceEvidence {
   readonly controlChain?: readonly ControlLink[];
   readonly controlledBrand?: { readonly controller: ControlLink; readonly basis: 'partner_brand' | 'rebranded_site';
     readonly brand: string; readonly product: string };
+  readonly groupBrandForReview?: SourcedCompanyFact;
   readonly groupManufacturing?: {
     readonly relationship: SourcedCompanyFact;
     readonly manufacturing: SourcedCompanyFact;
@@ -258,6 +259,7 @@ function firstCountry(words: string): string | null {
 }
 
 export interface BuyerWebsitePage extends CompanyOverviewPage {
+  readonly title?: string;
   readonly legalText?: string;
   readonly links?: readonly import('./sales-page-links').SalesPageLink[];
 }

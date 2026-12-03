@@ -4,7 +4,7 @@ import { isBlockedNonCompanyDomain } from '../../shared-facts/entity-graph-types
 import { normalizeCompanyName } from '../identity';
 import { companyWebsiteSource } from '../website-profile/company-overview';
 import type { BuyerWebsitePage } from './buyer-qualification';
-import { companyRegistration, companyRegistryCountry, readWebsiteIdentity } from './qualification-evidence';
+import { companyRegistration, readWebsiteIdentity } from './qualification-evidence';
 import { ukRegistrationNumber } from './website-registration';
 
 interface OperatorRegistration {
@@ -93,14 +93,26 @@ export function websiteBuyerOperator(pages: readonly BuyerWebsitePage[], domain:
 interface BuyerSide {
   readonly domain: string | null;
   readonly attributes?: unknown;
-  readonly independentPurchasing?: boolean;
   readonly operator?: BuyerOperatorEvidence;
+  readonly mergedRegistrations?: readonly OperatorRegistration[];
 }
 
 export interface RegistrableBuyerMatch {
   readonly domain: string;
-  readonly registration: OperatorRegistration;
-  readonly sources: readonly { host: string; url: string }[];
+  readonly registration?: OperatorRegistration;
+  readonly sources: readonly { host: string; url?: string; registration?: OperatorRegistration }[];
+}
+
+export function readMergedBuyerRegistrations(value: unknown, domain: string): OperatorRegistration[] {
+  const match = record(value);
+  if (match.domain !== domain || !Array.isArray(match.sources)) return [];
+  return match.sources.slice(0, 2).flatMap(value => {
+    const source = record(value);
+    if (typeof source.host !== 'string' || buyerRegistrableDomain(source.host) !== domain) return [];
+    const key = record(source.registration);
+    const registered = registration(key.scheme, key.number);
+    return registered ? [registered] : [];
+  });
 }
 
 function registryUrl(key: OperatorRegistration): string {
@@ -109,29 +121,27 @@ function registryUrl(key: OperatorRegistration): string {
     : 'https://annuaire-entreprises.data.gouv.fr/entreprise/' + key.number;
 }
 
-export function sameRegistrableBuyer(left: BuyerSide, right: BuyerSide): RegistrableBuyerMatch | undefined {
-  if (left.independentPurchasing || right.independentPurchasing || !left.domain || !right.domain ||
-      left.domain === right.domain) return undefined;
+export function registrableBuyerRelation(left: BuyerSide, right: BuyerSide):
+  { match: RegistrableBuyerMatch } | { distinct: true } | undefined {
+  if (!left.domain || !right.domain || left.domain === right.domain) return undefined;
   const domain = buyerRegistrableDomain(left.domain);
-  if (!domain || domain !== buyerRegistrableDomain(right.domain) || (!left.operator && !right.operator)) return undefined;
-  const a = boundRegistration(left.attributes);
-  const b = boundRegistration(right.attributes);
-  if ((a && left.operator && !sameRegistration(a, left.operator)) ||
-      (b && right.operator && !sameRegistration(b, right.operator))) return undefined;
-  const leftOperator = a ?? left.operator;
-  const rightOperator = b ?? right.operator;
-  if (!leftOperator || !rightOperator || !sameRegistration(leftOperator, rightOperator)) return undefined;
-  const country = leftOperator.scheme === 'ch' ? 'GB' : 'FR';
-  const contradictoryRegistration = [left, right].some(side => {
-    const countryOfRegistration = companyRegistryCountry(side.attributes);
-    return countryOfRegistration && countryOfRegistration !== country;
+  if (!domain || domain !== buyerRegistrableDomain(right.domain)) return undefined;
+
+  const a = boundRegistration(left.attributes) ?? left.operator;
+  const rightRegistration = boundRegistration(right.attributes) ?? right.operator;
+  const mergedRegistration = right.mergedRegistrations?.find(key => key.scheme === a?.scheme);
+  const b = rightRegistration?.scheme === a?.scheme ? rightRegistration : mergedRegistration ?? rightRegistration;
+  // Different identifiers in the same register prove different legal entities.
+  // Identifiers from different schemes can also be issued to the same entity.
+  if (a && b && a.scheme === b.scheme && !sameRegistration(a, b)) return { distinct: true };
+
+  const evidence = (host: string, operator: BuyerOperatorEvidence | undefined, key?: OperatorRegistration) => ({ host,
+    ...(key ? { registration: { scheme: key.scheme, number: key.number },
+      url: operator && sameRegistration(key, operator) ? operator.url : registryUrl(key) } : {}),
   });
-  if (contradictoryRegistration) return undefined;
-  return {
-    domain, registration: { scheme: leftOperator.scheme, number: leftOperator.number },
-    sources: [
-      { host: left.domain, url: left.operator?.url ?? registryUrl(leftOperator) },
-      { host: right.domain, url: right.operator?.url ?? registryUrl(rightOperator) },
-    ],
-  };
+  return { match: {
+    domain,
+    ...(a && b && sameRegistration(a, b) ? { registration: { scheme: a.scheme, number: a.number } } : {}),
+    sources: [evidence(left.domain, left.operator, a), evidence(right.domain, right.operator, rightRegistration)],
+  } };
 }

@@ -2,7 +2,7 @@ import { normalizeCompanyName } from '../identity';
 import { hasProductTerm } from '../product-intent';
 import { isContactFreeText } from '../raw-source-provider-normalizer';
 import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profile/company-overview';
-import type { BuyerSourceEvidence } from './buyer-qualification';
+import type { BuyerSourceEvidence, BuyerWebsitePage } from './buyer-qualification';
 import type { PurchasingGroupEvidence } from './qualification-evidence';
 
 export interface BuyerGroupInput {
@@ -71,6 +71,27 @@ export function controlledBrand(buyer: BuyerGroupInput, chain: readonly ControlL
       brand, product: products[0]! };
   }
   return undefined;
+}
+
+/** Treat a same-site title that corroborates an explicit rebrand as review evidence. */
+export function websiteGroupBrandForReview(page: BuyerWebsitePage, buyer: BuyerGroupInput,
+  terms: readonly string[]): BuyerSourceEvidence['groupBrandForReview'] {
+  const title = page.title?.trim();
+  if (!title || title.length > 160 || !isContactFreeText(title) || !companyWebsiteSource(page.url, buyer.domain)) return undefined;
+  const changedName = buyer.displayName?.split(/\bformerly\b/iu);
+  if (changedName?.length !== 2) return undefined;
+  const legalName = normalizeCompanyName(buyer.name);
+  const formerBrand = legalName.split(' ')[0] ?? '';
+  const previousNames = [legalName, formerBrand].filter(name => name.length >= 4);
+  const currentWords = normalizeCompanyName(changedName[0]!).split(' ');
+  const brand = currentWords.slice(0, 2).join(' ');
+  if (currentWords.length < 2 || hasBrand(buyer.name, brand)) return undefined;
+
+  const titleWords = normalizeCompanyName(title);
+  const namesBoth = (titleWords + ' ').startsWith(brand + ' ') && previousNames.some(name =>
+    hasBrand(changedName[1]!, name) && hasBrand(title, name));
+  const suppliesTarget = buyer.products?.some(product => hasProductTerm(product, terms)) || hasProductTerm(page.text, terms);
+  return namesBoth && suppliesTarget ? { url: page.url, quote: title, observedAt: page.fetchedAt } : undefined;
 }
 
 /** First-party about page speaks as the named manufacturing group and identifies the local sales team. */

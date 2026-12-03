@@ -453,9 +453,11 @@ export async function verifyMatch(result: FitV3Result, icp: FitV3IcpContext, can
   const revised = enforceFitMarket(result, icp, {
     ...candidate, locationEvidence: [...candidate.locationEvidence ?? [], ...buyerSource.locations ?? []],
   });
-  const fit = buyerSource.groupManufacturing || buyerSource.controlledBrand
-    ? channelWeak(revised, buyerSource.controlledBrand ? '公司型控股方与候选在售目标品类的品牌一致。' : '候选官网表明其为同品类制造集团的销售主体。')
-    : revised;
+  const groupReason = buyerSource.controlledBrand ? '公司型控股方与候选在售目标品类的品牌一致。'
+    : buyerSource.groupManufacturing ? '候选官网表明其为同品类制造集团的销售主体。'
+    : buyerSource.groupBrandForReview ? '候选官网同时采用集团品牌和原经营名称，需核实销售主体归属。'
+    : undefined;
+  const fit = groupReason ? channelWeak(revised, groupReason) : revised;
   return { ...fit, evidenceAudit: {
     basis: fit.evidenceAudit?.basis ?? candidate.basis ?? 'current_page',
     citations: fit.evidenceAudit?.citations ?? [],

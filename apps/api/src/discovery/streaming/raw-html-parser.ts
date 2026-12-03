@@ -267,7 +267,7 @@ export function extractJsonLdFacts(html: string): JsonLdFacts {
   };
 }
 
-function extractTitle(html: string): string | null {
+export function extractTitle(html: string): string | null {
   const m = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/iu);
   if (!m) return null;
   const text = decodeHtmlEntities(m[1]!).replace(/\s+/gu, ' ').trim();

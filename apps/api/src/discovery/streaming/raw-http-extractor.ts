@@ -3,6 +3,7 @@ import { readWebsiteIdentity, type WebsiteIdentity } from './qualification-evide
 import { captureCompanyContactNavigation } from '../../adapters/company-contact-navigation';
 import { COMPANY_NAVIGATION_RECIPE } from '../../adapters/company-navigation';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
+import type { DohAnswerCache } from '../../adapters/net-guard';
 import {
   DEFAULT_HTTP_FIRST_CACHE_MAX_CHARS,
   extractHttpFirstPageFromHtml,
@@ -29,6 +30,7 @@ import {
   extractHtmlChannelsAndLinks,
   extractJsonLdFacts,
   extractVisibleBodyText, extractSalesPageText, extractCompanyAboutText,
+  extractTitle,
   isPdfBodyContent,
   isSpaShellHtml,
   isThinHtmlPage,
@@ -568,16 +570,19 @@ async function fetchSinglePageHtml(
 /** Fetch exactly the first-party search hit, without exploring other pages or rendering it. */
 export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreamingInput, url: string,
   mayMatchUrl: (url: string) => Promise<boolean>, companyPage?: 'home' | 'about',
-  limits?: Pick<HttpGetInput, 'timeoutMs' | 'maxRedirects'>): Promise<(CompanyOverviewPage & {
+  buyerWebsite?: { timeoutMs: number; dohCache: DohAnswerCache }): Promise<(CompanyOverviewPage & {
     links: readonly SalesPageLink[];
     legalText: string;
+    title?: string;
   }) | null> {
   const allowed = (page: string) => companyWebsiteSource(page, input.domain) ? mayMatchUrl(page) : Promise.resolve(false);
   if (!await allowed(url)) return null;
   const response = await input.broker.invoke<HttpGetInput, HttpGetOutput>('http.get',
-    { url, respectRobots: true, timeoutMs: 10_000, ...limits }, { ...toolCtx(input, 'l1-sales'), allowSalesRedirect: allowed })
+    { url, respectRobots: true, timeoutMs: buyerWebsite?.timeoutMs ?? 10_000 },
+    { ...toolCtx(input, 'l1-sales'), allowSalesRedirect: allowed, buyerWebsiteDohCache: buyerWebsite?.dohCache })
     .catch((error: unknown) => {
       input.signal?.throwIfAborted();
+      if (buyerWebsite && error instanceof Error && error.message === 'public_http_timeout') throw new WebsiteDeadline();
       // Only socket failures marked by the public HTTP transport are unavailability.
       // Admission, cancellation and execution-control failures still cross this boundary.
       if (isPublicHttpTransportFailure(error)) return null;
@@ -592,6 +597,7 @@ export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreami
     url: finalUrl, text: companyPage === 'about' ? extractCompanyAboutText(text) : extractSalesPageText(text), fetchedAt,
     links: readSalesPageLinks(text, finalUrl, companyPage === 'home'),
     legalText: websiteLegalText(text),
+    title: extractTitle(text) ?? undefined,
   };
 }
 
@@ -821,6 +827,7 @@ async function extractCompanyWebsiteStreamingDirect(
     if (page.method !== 'raw_http' || !page.fetchedAt || !companyWebsiteSource(page.finalUrl, input.domain)) return;
     buyerPages.push({
       url: page.finalUrl, fetchedAt: page.fetchedAt, text: extractSalesPageText(page.html),
+      title: extractTitle(page.html) ?? undefined,
       legalText: legalText.length > 32_000 ? legalText.slice(0, 16_000) + ' ' + legalText.slice(-16_000) : legalText,
       ...(isHome ? { links: readSalesPageLinks(page.html, page.finalUrl, true) } : {}),
     });
