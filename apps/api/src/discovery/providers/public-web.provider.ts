@@ -59,6 +59,7 @@ import { linkedCompanyPdfs, officialContactPage } from './official-contact-page'
 import { isCompanyWebsitePageUrl, isStrictContactPageUrl, rankLegalPageLinks, legalPageCandidates } from '../impressum/find-legal-pages';
 import { collectCompanyChannels, type ImpressumPage } from '../impressum/collect-company-channels';
 import { countCfObfuscatedEmails, stripHtml } from '../impressum/impressum-extract';
+import { cfRenderEmailGuard, hasEmailAddressToken } from '../impressum/cf-render-email-guard';
 import { isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import { cleanEmail } from '../../acquisition/clean';
 import { canonicalizeSuppressionValue } from '../suppression-value';
@@ -611,6 +612,19 @@ export class PublicWebDiscoveryProvider
     const missing = new Set<string>();
     // Cloudflare-obfuscated addresses are not decoded (product decision 2026-12-03); count markers for the log only.
     let cfObfuscatedEmails = 0;
+    // C1b: the renderer runs Cloudflare's own decoder. Rendered pages keep only addresses the raw
+    // page (same URL, plain HTTP) already showed in plain form; the rest are withheld and counted.
+    const rawHtmlByUrl = new Map<string, string>();
+    const withheldRenderedEmails = new Set<string>();
+    let renderedWithoutRawBaseline = 0;
+    const guardRendered = (baselineUrl: string, html: string): string => {
+      const raw = rawHtmlByUrl.get(baselineUrl);
+      if (raw === undefined) {
+        if (hasEmailAddressToken(html)) renderedWithoutRawBaseline += 1;
+        return html;
+      }
+      return cfRenderEmailGuard(raw)?.apply(html, withheldRenderedEmails) ?? html;
+    };
     const readOfficial = async (url: string) => {
       try {
         const { data } = await this.deps.broker!.invoke<HttpGetInput, HttpGetOutput>('http.get',
@@ -619,6 +633,8 @@ export class PublicWebDiscoveryProvider
         if (data.ok && !data.blocked && data.finalUrl && isCompanyWebsitePageUrl(data.finalUrl, company.domain!) &&
             /<(?:html|body|head|!doctype)\b/iu.test(data.text)) {
           cfObfuscatedEmails += countCfObfuscatedEmails(data.text);
+          rawHtmlByUrl.set(url, data.text);
+          if (!rawHtmlByUrl.has(data.finalUrl)) rawHtmlByUrl.set(data.finalUrl, data.text);
           const page = officialContactPage(data.text, data.finalUrl, company.domain!);
           for (const link of page.links) observedLinks.add(link);
           return page;
@@ -683,8 +699,9 @@ export class PublicWebDiscoveryProvider
           if (rendered.data.robotsBlocked || isCrawl4aiRenderEmptyHtml(rendered.data.html)) {
             throw new Error('render unavailable');
           }
-          let html = rendered.data.html.slice(0, 300_000);
-          let text = stripHtml(rendered.data.html).slice(0, 40_000);
+          const renderedHtml = guardRendered(candidate.url, rendered.data.html);
+          let html = renderedHtml.slice(0, 300_000);
+          let text = stripHtml(renderedHtml).slice(0, 40_000);
           let usedUrl = candidate.url;
           // 渲染文本过小（JS/同意墙页面）→ 再试 markdown 端点取更长文本；HTML 面仍用渲染结果。
           if (text.trim().length < 300) {
@@ -704,10 +721,11 @@ export class PublicWebDiscoveryProvider
             try {
               const alt = await render(toggled);
               if (!alt.data.robotsBlocked && !isCrawl4aiRenderEmptyHtml(alt.data.html)) {
-                const altText = stripHtml(alt.data.html).slice(0, 40_000);
-                if (altText.length > text.length) {
-                  text = altText;
-                  html = alt.data.html.slice(0, 300_000);
+                if (stripHtml(alt.data.html).slice(0, 40_000).length > text.length) {
+                  // The slash variant is the same page; its raw baseline is the candidate's.
+                  const altHtml = guardRendered(rawHtmlByUrl.has(toggled) ? toggled : candidate.url, alt.data.html);
+                  text = stripHtml(altHtml).slice(0, 40_000);
+                  html = altHtml.slice(0, 300_000);
                   usedUrl = toggled;
                 }
               }
@@ -760,8 +778,10 @@ export class PublicWebDiscoveryProvider
       companyName: company.name,
       pages: [...channelPages, ...(pages[0] ? [{ ...pages[0], kind: 'about' as const }] : [])],
     });
-    if (cfObfuscatedEmails) {
-      this.log(`${company.domain}: ${cfObfuscatedEmails} Cloudflare-obfuscated email marker(s) left undecoded`);
+    if (cfObfuscatedEmails || withheldRenderedEmails.size || renderedWithoutRawBaseline) {
+      this.log(`${company.domain}: ${cfObfuscatedEmails} Cloudflare-obfuscated email marker(s) left undecoded; ` +
+        `${withheldRenderedEmails.size} rendered-only address(es) withheld; ` +
+        `${renderedWithoutRawBaseline} rendered page(s) with addresses but no raw baseline`);
     }
     return {
       directoryEvidence,

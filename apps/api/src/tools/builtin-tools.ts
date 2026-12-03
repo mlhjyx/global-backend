@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { snippetBusinessTerms } from '../discovery/streaming/search-summary';
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
+import { cfRenderEmailGuard } from '../discovery/impressum/cf-render-email-guard';
 import { captureCompanyContactNavigation } from '../adapters/company-contact-navigation';
 import { COMPANY_NAVIGATION_RECIPE, SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
 import { captureSellerWebsiteNavigation } from '../adapters/seller-website-navigation';
@@ -540,6 +541,15 @@ function httpFirstCrawlResult(input: Crawl4aiFetchInput, page: HttpFirstPage, ca
   };
 }
 
+/** Host only: crawl logs never carry paths, queries or page content. */
+function hostForLog(url: string): string {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return "invalid-url";
+  }
+}
+
 export function createCrawl4aiFetchTool(
   dependencies: Crawl4aiFetchToolDependencies = { crawlUrl, isAllowedByRobots },
 ): Tool<Crawl4aiFetchInput, Crawl4aiFetchOutput> {
@@ -673,6 +683,9 @@ export function createCrawl4aiFetchTool(
       // HTTP-first（主计划 §3.5b PR-A）：先走受治理的普通 HTTP + readability 抽取；
       // 薄页/失败/关闭开关时回落浏览器渲染（fail-safe 方向 = 渲染）。
       const exact = input.exactHtml === true;
+      // C1b: the raw HTML seen by HTTP-first is the baseline for Cloudflare-obfuscated addresses
+      // that the browser fallback would otherwise surface in plain form.
+      let rawHtmlBaseline: string | undefined;
       if (httpFirstEnabled()) {
         const httpFirst = dependencies.fetchHttpFirst ?? fetchPageHttpFirst;
         const cache =
@@ -722,6 +735,7 @@ export function createCrawl4aiFetchTool(
             },
           },
           ...(cache ? { cache } : {}),
+          onRawHtml: (html: string) => { rawHtmlBaseline = html; },
         }).catch((error) => {
           if (error instanceof RobotsRedirectBlockedError) {
             robotsRedirectBlocked = true;
@@ -771,7 +785,13 @@ export function createCrawl4aiFetchTool(
           throw retryError;
         }
       }
-      const text = r.text.slice(0, boundedCrawl4aiFetchChars(input.maxChars));
+      const guard = cfRenderEmailGuard(rawHtmlBaseline);
+      const withheld = new Set<string>();
+      const rendered = guard ? guard.apply(r.text, withheld) : r.text;
+      if (withheld.size) {
+        console.log(`[crawl4ai.fetch] ${hostForLog(input.url)}: ${withheld.size} rendered-only address(es) withheld (Cloudflare-obfuscated on the raw page)`);
+      }
+      const text = rendered.slice(0, boundedCrawl4aiFetchChars(input.maxChars));
       if (Buffer.byteLength(text, "utf8") > MAX_CRAWL4AI_FETCH_ARTIFACT_BYTES) {
         throw new Error("CRAWL4AI_FETCH_RESULT_TOO_LARGE");
       }

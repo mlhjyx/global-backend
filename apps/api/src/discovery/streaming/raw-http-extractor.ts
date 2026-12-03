@@ -19,6 +19,7 @@ import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/bud
 import type { Crawl4aiRenderInput, HttpGetInput, HttpGetOutput } from '../../tools/source-tools';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import { isCompanyWebsitePageUrl, isStatutoryDisclosurePageUrl } from '../impressum/find-legal-pages';
+import { cfRenderEmailGuard, hasEmailAddressToken } from '../impressum/cf-render-email-guard';
 import {
   extractStatutoryDirectorsFromHtml,
   type StatutoryDirector,
@@ -301,6 +302,26 @@ function isWafStubHtml(html: string): boolean {
   return isWafOrStubWebsiteSummary(visible);
 }
 
+/**
+ * C1b: the renderer runs Cloudflare's own email decoder, so a rendered page keeps only the addresses
+ * its raw HTML (same page, plain HTTP) already showed in plain form. Runs before channel extraction
+ * and cache warming. An empty baseline means the raw page could not be read.
+ */
+function guardRenderedHtml(input: ExtractCompanyWebsiteStreamingInput, html: string, rawBaseline: string): string {
+  if (!rawBaseline) {
+    if (hasEmailAddressToken(html)) {
+      console.log(`[streaming-l1] ${input.domain}: rendered page with addresses but no raw baseline`);
+    }
+    return html;
+  }
+  const withheld = new Set<string>();
+  const guarded = cfRenderEmailGuard(rawBaseline)?.apply(html, withheld) ?? html;
+  if (withheld.size) {
+    console.log(`[streaming-l1] ${input.domain}: ${withheld.size} rendered-only address(es) withheld (Cloudflare-obfuscated on the raw page)`);
+  }
+  return guarded;
+}
+
 async function tryBoundedCrawl4aiRender(
   input: ExtractCompanyWebsiteStreamingInput,
   primaryUrl: string,
@@ -518,7 +539,7 @@ async function fetchSinglePageHtml(
   }
   if (rendered.kind === 'ok') {
     return {
-      html: rendered.html,
+      html: guardRenderedHtml(input, rendered.html, rawIsWafStub ? '' : rawText),
       finalUrl: rendered.finalUrl,
       method: 'crawl4ai',
       usedCrawl4aiFallback: true,
@@ -597,21 +618,35 @@ async function fetchHomepage(input: ExtractCompanyWebsiteStreamingInput, url: st
     return { ...emptyPage(url, result.kind === 'empty' ? 'RENDER_EMPTY' : result.kind.toUpperCase()),
       robotsBlocked: result.kind === 'robots_blocked', usedCrawl4aiFallback: true };
   });
+  // C1b: a rendered homepage is compared with the raw homepage. `null` = not fetched yet: a
+  // render-first page that shows addresses gets one bounded raw read as its baseline.
+  const guardRender = async (p: PageFetchOutcome, baseline: string | null): Promise<PageFetchOutcome> => {
+    if (p.method !== 'crawl4ai' || !p.html) return p;
+    let rawBaseline = baseline ?? '';
+    if (baseline === null && hasEmailAddressToken(p.html)) {
+      const fetched = await raw(url, 'home-baseline', 5_000);
+      rawBaseline = fetched.method === 'raw_http' ? fetched.html : '';
+    }
+    return { ...p, html: guardRenderedHtml(input, p.html, rawBaseline) };
+  };
   if (isPdfDocumentUrl(url)) return raw(url, 'home', 25_000);
   const renderFirst = input.preferredFetchStrategy === 'crawl4ai';
   const terminal = (p: PageFetchOutcome) => p.robotsBlocked || p.pdfSkipped ||
     Boolean(p.failureReason && !/^(?:HTTP_EMPTY|RENDER_EMPTY|FETCH_DEADLINE|HTTP_FETCH_FAILED)$/u.test(p.failureReason));
   // All ordinary transport failures use a stable retryable reason, while policy decisions stay terminal.
   const first = renderFirst ? await render(25_000) : await raw(url, 'home', 25_000);
-  if (terminal(first) || (first.html && !isThinHtmlPage(extractVisibleBodyText(first.html)))) return first;
+  if (terminal(first) || (first.html && !isThinHtmlPage(extractVisibleBodyText(first.html)))) return guardRender(first, null);
   const second = renderFirst ? await raw(url, 'light-home', 12_000) : await render(17_000);
-  if (terminal(second) || (second.html && !isThinHtmlPage(extractVisibleBodyText(second.html)))) return second;
+  // Exactly one of first/second is the raw read; its HTML ('' when unreadable) is the render's baseline.
+  const rawHome = renderFirst ? second : first;
+  const baseline = rawHome.method === 'raw_http' ? rawHome.html : '';
+  if (terminal(second) || (second.html && !isThinHtmlPage(extractVisibleBodyText(second.html)))) return guardRender(second, baseline);
   for (const path of ['/about', '/contact']) {
     const page = await raw(new URL(path, url).href, 'light' + path, 5_000);
     if (terminal(page)) return page;
     if (page.html && !isThinHtmlPage(extractVisibleBodyText(page.html))) return { ...page, secondaryPage: true, usedCrawl4aiFallback: true };
   }
-  return second.html ? second : first.html ? first : { ...second, usedCrawl4aiFallback: true };
+  return second.html ? guardRender(second, baseline) : first.html ? guardRender(first, baseline) : { ...second, usedCrawl4aiFallback: true };
 }
 
 function mergeUnique(a: readonly string[], b: readonly string[], cap = 20): string[] {
