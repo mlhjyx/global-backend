@@ -9,6 +9,11 @@ export interface SalesPageLink {
   label: string;
 }
 
+export function isBuyerTermsPage(url: string): boolean {
+  return /\/(?:terms(?:[-_](?:and[-_]conditions|of[-_](?:use|sale|business|service)))?|site[-_]usage|(?:membership|user)[-_]agreement)(?:\.html?)?\/?$/iu
+    .test(new URL(url).pathname);
+}
+
 export function readSalesPageLinks(html: string, base: string, includeCompanyPages = false): SalesPageLink[] {
   const observed = new Map<string, SalesPageLink>();
   const markup = html.replace(/<!--[\s\S]*?-->|<(script|style|template|noscript)\b[^>]*>[\s\S]*?<\/\1>/giu, '');
@@ -19,7 +24,7 @@ export function readSalesPageLinks(html: string, base: string, includeCompanyPag
     if (!isStableSafeHttpsUrl(url.href) || observed.has(url.href)) continue;
     const label = decodeHtmlEntities(link[2]!.replace(/<[^>]*>/gu, ' ')).replace(/\s+/gu, ' ').trim().slice(0, 160);
     const candidate = { url: url.href, label };
-    const companyPage = includeCompanyPages && /(?:^|\/)(?:about(?:-us)?|company(?:-profile)?|contact(?:-us)?|impressum)(?:[./_-]|$)/iu.test(url.pathname);
+    const companyPage = includeCompanyPages && (isBuyerTermsPage(url.href) || /(?:^|\/)(?:about(?:-us)?|company(?:-profile)?|contact(?:-us)?|impressum|legal(?:-notice)?)(?:[./_-]|$)/iu.test(url.pathname));
     if (!isContactFreeText(label) || (!companyPage && !isShopLink(candidate) && !STORE_PAGE.test(url.pathname))) continue;
     observed.set(url.href, candidate);
     if (observed.size >= 500) break;

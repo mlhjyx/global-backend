@@ -4,7 +4,7 @@ import { captureSalesEvidence, salesPageHash, validSalesEvidence } from '../shar
 import { confirmSalesPage, qualificationProductTerms, salesVocabulary, searchSalesEvidence } from '../discovery/streaming/fit-evidence';
 import { registryJobTargets } from '../discovery/streaming/registry-binding';
 import { freshDeliveryProfile, type DeliveryProfile, type SharedWebsiteFact } from './streaming-delivery-facts';
-import { companyRegistration, companyRegistryCountry } from '../discovery/streaming/qualification-evidence';
+import { companyCountryEvidence, companyRegistration, companyRegistryCountry } from '../discovery/streaming/qualification-evidence';
 import {
   preferredCompanyCountry, registryManufacturingCodes, targetsDistributors, websiteLocationEvidence, websiteProductFacts,
 } from '../discovery/streaming/buyer-qualification';
@@ -485,6 +485,7 @@ async function extractSingleCompanyForMicroBatch(params: {
       evidenceLimit: resolved.evidenceLimit,
       authorizeExternalAction,
       verifiedRegistryCountry: companyRegistryCountry(company.attributes),
+      buyerCountryEvidence: companyCountryEvidence(company.attributes),
       locationEvidence: salesPage ? websiteLocationEvidence(salesPage, objectiveProfile.domain, company.name) : [],
       rawEvidence: {
         id: company.id,
@@ -665,7 +666,8 @@ export async function processStreamingL1MicroBatchHelper(
         });
         displayCountry = lockedCompany?.country ?? displayCountry;
         const hasVerifiedLegalLink = lockedCompany && await tx.companyLegalLink.findFirst({
-          where: { workspaceId: args.workspaceId, companyId: prep.company.id, matchMethod: 'deterministic', status: 'auto' },
+          where: { workspaceId: args.workspaceId, companyId: prep.company.id, matchMethod: 'deterministic', status: 'auto',
+            legalEntity: { scheme: { not: 'vat' } } },
           select: { id: true },
         });
         if (lockedCompany && lockedCompany.domain === prep.effectiveDomain && lockedCompany.country !== country.country &&
@@ -784,6 +786,7 @@ export async function processStreamingL1MicroBatchHelper(
                 observedAt: fit.evidenceAudit.installationEvidence.observedAt },
             } : {}),
             ...(buyerSource ? { buyerSource } : {}),
+            ...(fit.evidenceAudit.buyerCountries?.length ? { buyerCountries: fit.evidenceAudit.buyerCountries } : {}),
           } : {}),
           escalated: item.escalated,
           ...(prep.objectiveModel ? { l1ObjectiveModel: prep.objectiveModel } : {}),
@@ -878,23 +881,26 @@ export async function processStreamingL1MicroBatchHelper(
         Boolean(await tx.discoveryRun.count({ where: { id: args.runId, workspaceId: args.workspaceId, status: 'RUNNING' } })) &&
         await companyMayUseExternalProcessing(tx, args.workspaceId, candidate.companyId));
       if (distributorIcp && !candidate.identityConflict && !hasPeerDomainExclusion(icp, candidate.profile.domain)) {
+        const sharedWithoutLocalEvidence = prep.sharedFactHit && !candidate.verifiedRegistryCountry &&
+          !candidate.locationEvidence?.length && ['distributor', 'wholesaler', 'retailer'].includes(candidate.profile.tradeRole);
+        const verifyLegal = sharedWithoutLocalEvidence ||
+          Boolean(candidate.buyerCountryEvidence?.some(fact => fact.kind === 'tax'));
         const review = createBuyerSourceReview({
           workspaceId: args.workspaceId, signal: deps.cancellation,
           remainingCompanyBudgetMs: () => stages.remainingBudgetMs(),
           read: (signal, onProgress, early) => stages.measure('buyerEvidence', () => checkBuyerSources({
             source: { ...scope, signal, authorizeExternalAction: authorizeBuyerRead,
-              homepageUrl: candidate.profile.homepageUrl ?? undefined },
+              homepageUrl: candidate.profile.homepageUrl ?? undefined, urlContentCache: deps.urlContentCache },
             ...buyer, number: companyRegistration(company.attributes), page: candidate.buyerPage ?? candidate.rawEvidence?.overviewPage,
             verifyGroup: hints.priority, fetchCompanyPages: hints.priority || !candidate.page,
+            retainedPages: extraction?.buyerPages, verifyLegal,
             reserveRegistry: () => deps.prisma.withWorkspace(args.workspaceId, tx =>
               reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_buyer_source')),
             terms: qualificationTerms ?? [], mayMatchUrl, early, onProgress,
           })),
         });
         buyerSourceReview = review;
-        const sharedWithoutLocalEvidence = prep.sharedFactHit && !candidate.verifiedRegistryCountry &&
-          !candidate.locationEvidence?.length && ['distributor', 'wholesaler', 'retailer'].includes(candidate.profile.tradeRole);
-        if (hints.priority || sharedWithoutLocalEvidence) {
+        if (hints.priority || verifyLegal) {
           prefetch = deps.prisma.withWorkspace(args.workspaceId, tx =>
             reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain,
               'l1_buyer_prefetch', hints.priority)).then(allowed => {

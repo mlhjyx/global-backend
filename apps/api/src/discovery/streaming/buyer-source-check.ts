@@ -1,14 +1,17 @@
 import { normalizeCountryValue } from '../company-normalization';
 import { hasProductTerm } from '../product-intent';
 import { isContactFreeText } from '../raw-source-provider-normalizer';
-import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profile/company-overview';
+import { companyWebsiteSource } from '../website-profile/company-overview';
+import { rankLegalPageLinks } from '../impressum/find-legal-pages';
+import { findContactPaths } from '../website-profile/contact-paths';
 import type { CompaniesHouseInput, CompaniesHouseOutput } from '../../tools/source-tools';
-import { websiteLocationEvidence, websitePurchasingEvidence, type BuyerSourceEvidence,
+import { websiteBuyerLocations, websitePurchasingEvidence, type BuyerSourceEvidence, type BuyerWebsitePage,
   type BuyerSourceStep, type BuyerSourceStepTiming } from './buyer-qualification';
 import { controlledBrand, websiteGroupMaker, type BuyerGroupInput, type ControlLink } from './buyer-group';
 import { ukLegalNameKey } from './registry-binding';
 import { fetchSalesEvidencePage, type ExtractCompanyWebsiteStreamingInput } from './raw-http-extractor';
 import { ukRegistrationNumber } from './website-registration';
+import { isBuyerTermsPage } from './sales-page-links';
 import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
 import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 
@@ -22,7 +25,9 @@ export interface BuyerSourceCheck {
   readonly name: string;
   readonly country: string | null;
   readonly number: string | null;
-  readonly page?: CompanyOverviewPage;
+  readonly page?: BuyerWebsitePage;
+  readonly retainedPages?: readonly BuyerWebsitePage[];
+  readonly verifyLegal?: boolean;
   readonly verifyGroup: boolean;
   readonly fetchCompanyPages?: boolean;
   readonly early?: boolean;
@@ -84,7 +89,7 @@ async function registryChain(input: BuyerSourceCheck, signal: AbortSignal, chain
 /** At most two first-party page requests. Completed observations survive a deadline in either source. */
 export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerSourceEvidence> {
   const { source, mayMatchUrl } = input;
-  const pages: CompanyOverviewPage[] = [];
+  const pages: BuyerWebsitePage[] = [];
   const chain: ControlLink[] = [];
   const timings: Partial<Record<BuyerSourceStep, BuyerSourceStepTiming>> = {};
   const running = new Map<BuyerSourceStep, number>();
@@ -118,7 +123,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     const buyer: BuyerGroupInput = { ...input, domain: source.domain,
       products: [...input.products ?? [], ...input.terms.filter(term => pages.some(page => hasProductTerm(page.text, [term])))],
     };
-    const locations = pages.flatMap(page => websiteLocationEvidence(page, source.domain, input.name));
+    const locations = pages.flatMap(page => websiteBuyerLocations(page, source.domain, input.name)).slice(0, 16);
     const branchFacts = pages.map(page => websitePurchasingEvidence(page, buyer));
     const independentPurchasing = branchFacts.some(fact => fact.independentPurchasing);
     const purchasingGroup = independentPurchasing ? undefined : branchFacts.find(fact => fact.purchasingGroup)?.purchasingGroup;
@@ -141,25 +146,59 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
 
   input.onProgress?.(snapshot);
   const site = withFetchDeadline(source.signal, input.early ? 8_000 : COMPANY_PAGES_TIMEOUT_MS, async signal => {
-    const retained = input.page;
-    if (retained && companyWebsiteSource(retained.url, source.domain) &&
-        await measure('retainedPage', () => mayMatchUrl(retained.url))) {
-      signal.throwIfAborted();
-      pages.push(retained);
-    }
-    if (input.fetchCompanyPages === false && pages.length) return;
     const scoped = { ...source, signal };
     const homeUrl = companyWebsiteSource(source.homepageUrl, source.domain) ?? 'https://' + source.domain + '/';
-    const home = await measure('home', () => fetchSalesEvidencePage(scoped, homeUrl, mayMatchUrl, 'home'));
+    const retained = await measure('retainedPage', async () => {
+      const seen = new Set<string>();
+      for (const page of [...input.retainedPages ?? [], ...(input.page ? [input.page] : [])].slice(0, 4)) {
+        if (seen.has(page.url) || !companyWebsiteSource(page.url, source.domain) || !await mayMatchUrl(page.url)) continue;
+        signal.throwIfAborted();
+        seen.add(page.url);
+        pages.push(page);
+      }
+      if (pages.length || !source.urlContentCache || !await mayMatchUrl(homeUrl)) return pages[0];
+      const cached = await source.urlContentCache.get(source.workspaceId, homeUrl);
+      signal.throwIfAborted();
+      if (!cached?.fetchedAt || !cached.markdown) return undefined;
+      const links = Object.values(findContactPaths(cached.markdown, source.domain))
+        .filter((url): url is string => typeof url === 'string').map(url => ({ url, label: '' }));
+      const page: BuyerWebsitePage = {
+        url: homeUrl, fetchedAt: cached.fetchedAt.toISOString(), text: cached.markdown.slice(0, 16_000), links,
+      };
+      pages.push(page);
+      return page;
+    });
+    if (input.fetchCompanyPages === false && retained && !input.verifyLegal) return;
+
+    let home = retained;
+    if (!home?.links?.length && !pages.some(page => page.url === homeUrl)) {
+      try {
+        home = await measure('home', () => withFetchDeadline(signal, input.early ? 4_000 : COMPANY_PAGES_TIMEOUT_MS,
+          homeSignal => fetchSalesEvidencePage({ ...scoped, signal: homeSignal }, homeUrl, mayMatchUrl, 'home'))) ?? retained;
+        signal.throwIfAborted();
+        if (home && home !== retained) { pages.push(home); fetched = true; }
+      } catch (error) {
+        if (!(error instanceof WebsiteDeadline) || signal.aborted) throw error;
+        siteState = 'deadline';
+      }
+    }
+    if (!input.verifyGroup && !input.verifyLegal && home) return;
+    const hasRegistration = pages.some(page => websiteBuyerLocations(page, source.domain, input.name)
+      .some(fact => fact.kind === 'registration'));
+    if (!input.verifyGroup && hasRegistration) return;
+    const seen = new Set(pages.map(page => page.url));
+    const urls = (home?.links ?? []).map(link => link.url)
+      .filter(url => !seen.has(url) && companyWebsiteSource(url, source.domain));
+    const about = urls.find(url => ABOUT_PAGE.test(new URL(url).pathname));
+    const legal = rankLegalPageLinks(urls);
+    const disclosure = legal.find(page => page.kind === 'impressum')?.url ?? urls.find(isBuyerTermsPage) ?? legal[0]?.url;
+    const next = (input.verifyGroup ? about ?? disclosure : disclosure ?? about) ??
+      'https://' + source.domain + (input.verifyGroup ? '/about-us/' : '/contact-us');
+    if (seen.has(next)) return;
+    const page = await measure('secondaryPage', () => fetchSalesEvidencePage(scoped, next, mayMatchUrl, 'about'));
     signal.throwIfAborted();
-    if (home) { pages.push(home); fetched = true; }
-    if (!input.verifyGroup && home) return;
-    const aboutUrl = home?.links.find(link => companyWebsiteSource(link.url, source.domain) &&
-      ABOUT_PAGE.test(new URL(link.url).pathname))?.url ?? 'https://' + source.domain + '/about-us/';
-    const about = await measure('secondaryPage', () => fetchSalesEvidencePage(scoped, aboutUrl, mayMatchUrl, 'about'));
-    signal.throwIfAborted();
-    if (about) { pages.push(about); fetched = true; }
-  }).then(() => { siteState = 'completed'; }, (error: unknown) => {
+    if (page) { pages.push(page); fetched = true; }
+  }).then(() => { if (siteState === 'pending') siteState = 'completed'; }, (error: unknown) => {
     siteState = error instanceof WebsiteDeadline ? 'deadline' : 'unavailable';
     throw error;
   });

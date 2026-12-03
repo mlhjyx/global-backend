@@ -82,6 +82,7 @@ export interface StreamingCompanyExtraction {
   /** A first-party HTTP capture for the optional company overview. */
   readonly overviewPage?: CompanyOverviewPage;
   readonly salesPage?: CompanyOverviewPage;
+  readonly buyerPages?: readonly import('./buyer-qualification').BuyerWebsitePage[];
   readonly salesLinks?: readonly SalesPageLink[];
   readonly jsonLd: JsonLdFacts;
   readonly channels: StreamingExtractionChannels;
@@ -814,6 +815,16 @@ async function extractCompanyWebsiteStreamingDirect(
   );
   const homeText = extractVisibleBodyText(home.html);
   const identityPages = isCompanyWebsitePageUrl(home.finalUrl, input.domain) ? [websiteLegalText(home.html)] : [];
+  const buyerPages: import('./buyer-qualification').BuyerWebsitePage[] = [];
+  const keepBuyerPage = (page: PageFetchOutcome, legalText: string, isHome = false) => {
+    if (page.method !== 'raw_http' || !page.fetchedAt || !companyWebsiteSource(page.finalUrl, input.domain)) return;
+    buyerPages.push({
+      url: page.finalUrl, fetchedAt: page.fetchedAt, text: extractSalesPageText(page.html),
+      legalText: legalText.length > 32_000 ? legalText.slice(0, 16_000) + ' ' + legalText.slice(-16_000) : legalText,
+      ...(isHome ? { links: readSalesPageLinks(page.html, page.finalUrl, true) } : {}),
+    });
+  };
+  if (identityPages[0]) keepBuyerPage(home, identityPages[0], true);
   const homeJsonLd = extractJsonLdFacts(home.html);
   const homeChannels = extractHtmlChannelsAndLinks(home.html, home.finalUrl, input.domain);
   const pagesFetched = [home.finalUrl];
@@ -870,7 +881,9 @@ async function extractCompanyWebsiteStreamingDirect(
         extractStatutoryDirectorsFromHtml(contact.html, contact.finalUrl),
       );
       const contactText = extractVisibleBodyText(contact.html);
-      identityPages.push(websiteLegalText(contact.html));
+      const legalText = websiteLegalText(contact.html);
+      identityPages.push(legalText);
+      keepBuyerPage(contact, legalText);
       if (contactText) {
         combinedText = `${combinedText}\n\n[CONTACT_PAGE]\n${contactText}`.slice(0, MAX_COMBINED_TEXT_CHARS);
       }
@@ -909,7 +922,9 @@ async function extractCompanyWebsiteStreamingDirect(
     if (statutory?.html && isCompanyWebsitePageUrl(statutory.finalUrl, input.domain) &&
       isStatutoryDisclosurePageUrl(statutory.finalUrl)) {
       pagesFetched.push(statutory.finalUrl);
-      identityPages.push(websiteLegalText(statutory.html));
+      const legalText = websiteLegalText(statutory.html);
+      identityPages.push(legalText);
+      keepBuyerPage(statutory, legalText);
       statutoryDirectors = mergeUniqueDirectors(
         statutoryDirectors,
         extractStatutoryDirectorsFromHtml(statutory.html, statutory.finalUrl),
@@ -939,7 +954,9 @@ async function extractCompanyWebsiteStreamingDirect(
       if (!link) continue;
       const page = await optionalPage(link.href, 'identity:' + link.hostname, false);
       if (!page?.html || !isCompanyWebsitePageUrl(page.finalUrl, link.hostname)) continue;
-      const extra = readWebsiteIdentity(websiteLegalText(page.html));
+      const legalText = websiteLegalText(page.html);
+      if (link === sameSiteTerms) keepBuyerPage(page, legalText);
+      const extra = readWebsiteIdentity(legalText);
       if (!extra.registrationNumbers.length) continue;
       identity = { ...identity, registrationNumbers: extra.registrationNumbers,
         registeredCountries: [...new Set([...identity.registeredCountries, ...extra.registeredCountries])],
@@ -960,6 +977,7 @@ async function extractCompanyWebsiteStreamingDirect(
     metaDescription: homeChannels.metaDescription,
     visibleText: combinedText,
     websiteIdentity: identity,
+    ...(buyerPages.length ? { buyerPages } : {}),
     ...(!home.secondaryPage && home.method === 'raw_http' && home.fetchedAt && companyWebsiteSource(home.finalUrl, input.domain)
       ? {
         salesPage: { url: home.finalUrl, fetchedAt: home.fetchedAt, text: extractSalesPageText(home.html) },

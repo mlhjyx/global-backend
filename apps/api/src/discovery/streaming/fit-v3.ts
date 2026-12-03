@@ -114,6 +114,7 @@ export interface FitV3Result extends FitJudgment {
     readonly productFacts?: readonly WebsiteProductFact[];
     readonly independentTargetSupply?: IndependentSupplyStatus;
     readonly modelIndependentTargetSupply?: IndependentSupplyStatus;
+    readonly buyerCountries?: readonly import('./qualification-evidence').BuyerCountryEvidence[];
     readonly independentSupplyCheck?: IndependentSupplyCheck | 'not_run';
     readonly independentSupplyCheckReason?: 'fast_match' | 'strong_without_verified_claim';
     readonly independentSupplyEvidence?: FitCitation;
