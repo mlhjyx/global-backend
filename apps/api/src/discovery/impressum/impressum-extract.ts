@@ -3,7 +3,8 @@
  * 每个抽出的邮箱/电话都能在源页上原样（或经公开算法可逆地）找到，无幻觉面。
  *
  * 覆盖形态：
- * - Cloudflare 邮箱混淆（data-cfemail：首字节 XOR key）；
+ * - Cloudflare 邮箱混淆（data-cfemail / email-protection）**不还原**：2026-12-03 产品决定，
+ *   只计数（{@link countCfObfuscatedEmails}），不解码、不入库；
  * - schema.org JSON-LD（Organization/contactPoint 的 email/telephone；Person 子树整体跳过——
  *   具名个人的联系方式只走联系人层，公司层闸门与 A4 一致）；
  * - 文本混淆（[at]/(at)/{at}/at + [dot] 等常见形态）；
@@ -14,18 +15,18 @@ const EMAIL_SHAPE = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/u;
 
 export { decodeHtmlEntities, stripHtml } from '../../adapters/html-visible-text';
 
-/** Cloudflare cfemail（`data-cfemail`/`__cf_email__`）：首字节为 XOR key，其余为密文。 */
-export function decodeCfEmail(encoded: string): string | null {
-  const hex = encoded.trim().toLowerCase();
-  if (hex.length < 4 || hex.length % 2 !== 0 || !/^[0-9a-f]+$/u.test(hex)) return null;
-  const bytes = (hex.match(/../g) ?? []).map((pair) => Number.parseInt(pair, 16));
-  const key = bytes[0];
-  if (key === undefined) return null;
-  // 分块解码：整段 fromCharCode(...spread) 在超长 hex（≥15 万字符）会抛 RangeError。
-  let decoded = '';
-  for (const byte of bytes.slice(1)) decoded += String.fromCharCode(byte ^ key);
-  const value = decoded.toLowerCase();
-  return EMAIL_SHAPE.test(value) ? value : null;
+// Cloudflare Email Obfuscation 的两种标记：`data-cfemail="<hex>"` 与 `/cdn-cgi/l/email-protection#<hex>`。
+const CF_EMAIL_MARKER_RE = /(?:\bdata-cfemail\s*=\s*["']|\/cdn-cgi\/l\/email-protection#)([0-9a-f]{4,512})/giu;
+
+/**
+ * 2026-12-03 产品决定：网站用 Cloudflare Email Obfuscation 混淆的邮箱一律不还原、不入库。
+ * 这里只数页面上有几个混淆标记（按密文去重；同一地址的链接和文字可能各算一个），供日志统计。
+ * 不解码，也不返回或保存密文。
+ */
+export function countCfObfuscatedEmails(html: string): number {
+  const markers = new Set<string>();
+  for (const match of html.slice(0, 3_000_000).matchAll(CF_EMAIL_MARKER_RE)) markers.add(match[1]!.toLowerCase());
+  return markers.size;
 }
 
 export interface JsonLdContacts {
