@@ -1149,21 +1149,24 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   const category = language === 'en' || language === 'zh'
     ? productCategorySearchTerms(readProductIntent(f), language)[0]
     : undefined;
-  const applicationSearch = f.buyer_segment === 'application_channel' && anchors.length > 0;
-  const channelSearch = applicationSearch || (category && f.buyer_segment === 'product_channel');
-  const productNames = new Set(anchors.map((term) => term.toLowerCase()));
-  const keywords = searchableTerms(query.keywords ?? [], language)
-    .filter((term) => !channelSearch || term.split(/\s+/u).length <= 6)
-    .filter((term) => !applicationSearch || productNames.has(term.toLowerCase()))
-    .slice(0, 3);
-  const terms = [category ?? '', ...keywords, ...products, ...(anchors.length ? [] : industries)]
-    .map((t) => t.trim())
-    .filter((t, i, a) => t.length > 0 && a.indexOf(t) === i);
   const role = tradeRoleFor(query);
   const roleTerms = tradeRoleTerms(role, language);
   const existingRoles = language === 'en' && role === 'distributor'
     ? [...roleTerms, 'stockist', 'supplier', 'reseller', 'importer']
     : roleTerms;
+  const applicationSearch = f.buyer_segment === 'application_channel' && anchors.length > 0;
+  const channelSearch = applicationSearch || (category && f.buyer_segment === 'product_channel');
+  const productNames = new Set(anchors.map((term) => term.toLowerCase()));
+  const keywords = searchableTerms(query.keywords ?? [], language)
+    .filter((term) => !channelSearch || (
+      term.split(/\s+/u).length <= 6 &&
+      existingRoles.filter((roleTerm) => hasProductTerm(term, [roleTerm])).length <= 1
+    ))
+    .filter((term) => !applicationSearch || productNames.has(term.toLowerCase()))
+    .slice(0, 3);
+  const terms = [category ?? '', ...keywords, ...products, ...(anchors.length ? [] : industries)]
+    .map((t) => t.trim())
+    .filter((t, i, a) => t.length > 0 && a.indexOf(t) === i);
   const sniperAnchors = supplementarySearchAnchors(query);
   const sniperQueries = buildEcosystemSniperQueries({
     competitorBrands: arr(f.competitor_brands),
