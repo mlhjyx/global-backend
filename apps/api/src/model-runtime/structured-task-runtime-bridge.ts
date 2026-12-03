@@ -138,6 +138,8 @@ export interface StructuredTaskRuntimeOptions {
   useRegisteredHedge?: boolean;
   /** A bounded streaming judge can move a known-invalid first answer to its next approved model. */
   fallbackOnInvalidPrimary?: boolean;
+  /** A caller-owned end-to-end budget can reject a fallback before it incurs a wire. */
+  beforeFallback?: () => void;
 }
 
 function reasoning(input: GenerateStructuredInput): ReasoningLevel {
@@ -420,6 +422,13 @@ export async function executeStructuredTaskWithRuntime<Output>(
     },
   };
   const primarySignal = fallbackModels.length ? withTaskTimeoutSignal(boundedInput.signal, primaryLimit) : boundedInput.signal;
+  // A provider may wrap a repair rejected at dispatch. Keep the caller's original timeout classification.
+  let fallbackRefusal: { error: unknown } | undefined;
+  const checkFallback = options.beforeFallback;
+  const checkFallbackWire = checkFallback && (() => {
+    try { checkFallback(); }
+    catch (error) { fallbackRefusal = { error }; throw error; }
+  });
   const executeAttempt = async (idx: number, signal: AbortSignal | undefined,
     onBeforeStructuredRepair?: GenerateStructuredInput["onBeforeStructuredRepair"]) => {
     signal?.throwIfAborted();
@@ -430,8 +439,11 @@ export async function executeStructuredTaskWithRuntime<Output>(
       ...(idx > 0 && candidateModel ? { model: candidateModel } : {}),
       ...(onBeforeStructuredRepair ? { onBeforeStructuredRepair } : {}),
     }, signal);
+    const beforeFallback = idx > 0 ? checkFallbackWire : undefined;
+    beforeFallback?.();
     const attemptContext = idx === 0 || !candidateModel ? context : {
       ...context,
+      ...(beforeFallback ? { beforeModelWire: () => { context.beforeModelWire?.(); beforeFallback(); } } : {}),
       correlationId: context.correlationId ? `${context.correlationId}:fb:${candidateModel}` : `fb:${candidateModel}`,
     };
     // Concurrent arms must never overwrite one another's gateway observation or execution identity.
@@ -479,7 +491,6 @@ export async function executeStructuredTaskWithRuntime<Output>(
       locale: "und",
       prompt,
     });
-    if (hedge || skipPrimaryRepair) signal?.throwIfAborted();
     if (!gatewayResult) throw new Error("model runtime completed without a gateway observation");
     return { result, gatewayResult, resolvedAlias };
   };
@@ -520,12 +531,15 @@ export async function executeStructuredTaskWithRuntime<Output>(
         idx === 0 && skipPrimaryRepair ? () => "use-fallback" : undefined);
     } catch (error) {
       boundedInput.signal?.throwIfAborted();
+      if (fallbackRefusal) throw fallbackRefusal.error;
       const nextModel = attemptModels[idx + 1];
       const reasonCode = retryReason(idx, error);
       if (!nextModel || !reasonCode) throw unwrapModelExecutionError(error);
+      checkFallbackWire?.();
       logger.warn({ task: boundedInput.task, attempt: idx + 1, reasonCode, nextModel });
     }
   }
+  // The hedge has discarded late losers. Only the caller's total deadline can discard the validated winner.
   boundedInput.signal?.throwIfAborted();
   if (!chosen) throw new Error("model runtime completed without a gateway observation");
   const { result, gatewayResult, resolvedAlias } = chosen;

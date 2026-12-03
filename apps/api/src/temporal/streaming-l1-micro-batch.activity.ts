@@ -339,6 +339,7 @@ async function extractSingleCompanyForMicroBatch(params: {
   readonly icpIndustries?: readonly string[];
   readonly timeoutMs: number;
   readonly fetchGate: ConcurrencyGate;
+  readonly admissionSignal: AbortSignal;
   readonly onWritebackReady: (task: SharedFactsObjectiveWritebackTask) => void;
 }): Promise<PreparedCompanyForFit | null> {
   const {
@@ -352,10 +353,12 @@ async function extractSingleCompanyForMicroBatch(params: {
   } = params;
   let { company, isImportedBuyer } = params;
   deps.throwIfCancelled();
-  const authorizeExternalAction = () =>
-    deps.prisma.withWorkspace(workspaceId, (tx) =>
-      companyMayUseExternalProcessing(tx, workspaceId, company.id),
-    );
+  const authorizeExternalAction = async () => {
+    const allowed = await deps.prisma.withWorkspace(workspaceId, (tx) =>
+      companyMayUseExternalProcessing(tx, workspaceId, company.id));
+    params.admissionSignal.throwIfAborted();
+    return allowed;
+  };
 
   const stages = new L1Stages(timeoutMs, deps.cancellation);
   const releaseFetch = await stages.measure('permit', () => fetchGate.acquire());
@@ -804,26 +807,46 @@ export async function processStreamingL1MicroBatchHelper(
 
   let cacheHits = 0;
   let escalatedCount = 0;
+  // Close admission on a sibling control error. Only the parent cancels work already on the wire.
+  const stopSending = new AbortController();
+  const admission = deps.cancellation ? AbortSignal.any([deps.cancellation, stopSending.signal]) : stopSending.signal;
+  const stopOnControlError = (error: unknown) => {
+    if (isExecutionControlError(error)) stopSending.abort(error);
+  };
+  const broker: ExecutionBroker = {
+    checkSourcePolicy: (...args) => deps.broker.checkSourcePolicy(...args),
+    invoke: (tool, input, ctx) => {
+      admission.throwIfAborted();
+      const authorize = ctx.authorizeExternalAction;
+      return deps.broker.invoke(tool, input, authorize ? { ...ctx, authorizeExternalAction: async () => {
+        const allowed = await authorize();
+        admission.throwIfAborted();
+        return allowed;
+      } } : ctx);
+    },
+  };
+  const preparationDeps = { ...deps, broker, throwIfCancelled: () => {
+    deps.throwIfCancelled();
+    admission.throwIfAborted();
+  } };
   let writeChain = Promise.resolve();
   const writeErrors: unknown[] = [];
   const scheduleWrite = (write: () => Promise<void>) => {
-    writeChain = writeChain.then(write).catch((error: unknown) => { writeErrors.push(error); });
+    writeChain = writeChain.then(write).catch((error: unknown) => { stopOnControlError(error); writeErrors.push(error); });
   };
   const icp = loaded.icp;
   const distributorIcp = targetsDistributors(icp);
   const qualificationTerms = distributorIcp ? qualificationProductTerms(icp) : undefined;
-  const stopFitting = new AbortController();
-  const fitSignal = deps.cancellation ? AbortSignal.any([deps.cancellation, stopFitting.signal]) : stopFitting.signal;
-  const quickQueue = new StreamingQuickJudgeQueue(args.workspaceId, fitSignal);
+  const quickQueue = new StreamingQuickJudgeQueue(args.workspaceId, deps.cancellation, undefined, admission);
   const fitCompany = async (prep: PreparedCompanyForFit) => {
     deps.throwIfCancelled();
-    fitSignal.throwIfAborted();
+    admission.throwIfAborted();
     const { candidate, company, extraction, isImportedBuyer, effectiveDomain, stages } = prep;
     stages.ms.ready += Math.round(performance.now() - prep.readyAt);
     let fitCandidate = candidate;
     if (effectiveDomain && !isImportedBuyer && !candidate.evidenceLimit) {
       const scope = { domain: effectiveDomain, workspaceId: args.workspaceId, companyId: candidate.companyId,
-        runId: args.runId, broker: deps.broker, signal: fitSignal, authorizeExternalAction: candidate.authorizeExternalAction };
+        runId: args.runId, broker, signal: deps.cancellation, authorizeExternalAction: candidate.authorizeExternalAction };
       const mayMatchUrl = (url: string) => deps.prisma.withWorkspace(args.workspaceId, async tx =>
         await companyWebsiteMatchAllowed(tx, url) && (Boolean(companyWebsiteSource(url, effectiveDomain)) ||
           await companyMayBeMaterialized(tx, args.workspaceId, { name: company.name, domain: new URL(url).hostname })));
@@ -865,9 +888,13 @@ export async function processStreamingL1MicroBatchHelper(
       workspaceId: args.workspaceId,
       runId: args.runId,
       icp,
-      signal: fitSignal,
-      authorizeCompanies: (ids) => deps.prisma.withWorkspace(args.workspaceId, async (tx) =>
-        (await companyMayUseExternalProcessingMany(tx, args.workspaceId, ids)).size === ids.length),
+      signal: deps.cancellation,
+      authorizeCompanies: async (ids) => {
+        const allowed = await deps.prisma.withWorkspace(args.workspaceId, async (tx) =>
+          (await companyMayUseExternalProcessingMany(tx, args.workspaceId, ids)).size === ids.length);
+        admission.throwIfAborted();
+        return allowed;
+      },
       candidates: [fitCandidate],
       cache: deps.fitCache,
       streaming: {
@@ -897,7 +924,7 @@ export async function processStreamingL1MicroBatchHelper(
     let prep: PreparedCompanyForFit | null;
     try {
       prep = await extractSingleCompanyForMicroBatch({
-        deps, workspaceId: args.workspaceId, runId: args.runId, company, isImportedBuyer,
+        deps: preparationDeps, admissionSignal: admission, workspaceId: args.workspaceId, runId: args.runId, company, isImportedBuyer,
         icpIndustries, timeoutMs, fetchGate,
         onWritebackReady: task => {
           pendingWritebacks.push(scheduleNonBlockingSharedFactsWriteback(deps.sharedFacts, writebackGate, task));
@@ -906,7 +933,7 @@ export async function processStreamingL1MicroBatchHelper(
     } catch (error) {
       const timedOut = error instanceof L1StageTimeout;
       if (!timedOut && isExecutionControlError(error)) {
-        stopFitting.abort(error);
+        stopSending.abort(error);
         throw error;
       }
       deps.throwIfCancelled();
@@ -927,14 +954,15 @@ export async function processStreamingL1MicroBatchHelper(
     try {
       await fitCompany(prep);
     } catch (error) {
-      if (isExecutionControlError(error)) stopFitting.abort(error);
+      stopOnControlError(error);
       throw error;
     }
   }));
   await writeChain;
+  deps.throwIfCancelled();
+  stopSending.signal.throwIfAborted();
   for (const entry of settled) if (entry.status === 'rejected') throw entry.reason;
   if (writeErrors.length) throw writeErrors[0];
-  deps.throwIfCancelled();
 
   await drainPendingSharedFactsWritebacks(pendingWritebacks, writebackDrainTimeoutMs);
   for (const prep of prepared) {

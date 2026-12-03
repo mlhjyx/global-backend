@@ -1,3 +1,5 @@
+import { STREAMING_L1_STRONG_MIN_FALLBACK_MS } from '../../execution-limits/streaming-l1-limits';
+import { WebsiteDeadline } from './fetch-deadline';
 import { INSTALLATION_CHANNEL_EVIDENCE, installationChannelEnabled, profileBuyerSegments, SEGMENT_EVIDENCE } from '../buyer-segments';
 import { directProductTerms, hasProductTerm, readProductIntent } from '../product-intent';
 import { getTask } from '../../ai-tasks/task-registry';
@@ -644,6 +646,8 @@ export async function judgeCompanyFitV3(args: {
   readonly gateway: ModelGateway;
   readonly runtimeTelemetry?: RuntimeTelemetry;
   readonly primaryAttemptTimeoutMs?: number;
+  /** Absolute monotonic deadline starting at the streaming strong permit grant. */
+  readonly strongDeadlineAt?: number;
   readonly signal?: AbortSignal;
   readonly workspaceId: string;
   readonly runId: string;
@@ -726,6 +730,7 @@ export async function judgeCompanyFitV3(args: {
       required: [...asStrings(contract.outputSchema.required), ...requiredExtra],
     } : {}),
   } : contract.outputSchema;
+  const { strongDeadlineAt } = args;
   const result = await executeStructuredTaskWithRuntime<LegacyQualifyFitOutput>(
     args.gateway,
     {
@@ -746,6 +751,9 @@ export async function judgeCompanyFitV3(args: {
     {
       telemetry: args.runtimeTelemetry, primaryAttemptTimeoutMs: args.primaryAttemptTimeoutMs,
       fallbackOnInvalidPrimary: args.primaryAttemptTimeoutMs !== undefined,
+      ...(strongDeadlineAt === undefined ? {} : { beforeFallback: () => {
+        if (strongDeadlineAt - performance.now() < STREAMING_L1_STRONG_MIN_FALLBACK_MS) throw new WebsiteDeadline();
+      } }),
     },
   );
 

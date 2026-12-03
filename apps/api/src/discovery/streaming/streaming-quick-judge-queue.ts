@@ -32,12 +32,13 @@ export class StreamingQuickJudgeQueue {
     private readonly workspaceId: string,
     private readonly signal?: AbortSignal,
     private readonly batchSize = STREAMING_L1_READY_GROUP_SIZE,
+    private readonly admissionSignal = signal,
   ) {
     if (!Number.isSafeInteger(batchSize) || batchSize < 1) throw new RangeError('Invalid quick judge batch size');
   }
 
   submit(candidate: MicroBatchFitCandidate, judge: Judge, onTiming: OnTiming): Promise<FastBatchJudgmentItem | undefined> {
-    this.signal?.throwIfAborted();
+    this.admissionSignal?.throwIfAborted();
     return new Promise((resolve, reject) => {
       this.pending.push({ candidate, queuedAt: performance.now(), judge, onTiming, resolve, reject });
       if (!this.acquiring) void this.dispatch();
@@ -48,7 +49,11 @@ export class StreamingQuickJudgeQueue {
     this.acquiring = true;
     try {
       while (this.pending.length) {
-        const release = await waitForContactSourceSlot(() => slots.acquire(this.workspaceId, this.signal));
+        const release = await waitForContactSourceSlot(() => slots.acquire(this.workspaceId, this.admissionSignal));
+        if (this.admissionSignal?.aborted) {
+          release();
+          throw this.admissionSignal.reason;
+        }
         // Keep just one waiter per Activity. Peers arriving while it waits can share this call.
         const group = this.pending.splice(0, this.batchSize);
         void this.runGroup(group, release);

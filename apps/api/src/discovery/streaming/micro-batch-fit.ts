@@ -764,8 +764,8 @@ export async function runMicroBatchStreamingFit(
           escalated = true;
           source = 'strong_escalated';
           const started = performance.now();
-          const strong = (signal?: AbortSignal) => judgeCompanyFitV3({
-            signal,
+          const strong = (signal?: AbortSignal, strongDeadlineAt?: number) => judgeCompanyFitV3({
+            signal, strongDeadlineAt,
             primaryAttemptTimeoutMs: input.streaming ? STREAMING_L1_STRONG_PRIMARY_MS : undefined,
             gateway: input.gateway,
             runtimeTelemetry: input.runtimeTelemetry,
@@ -784,7 +784,8 @@ export async function runMicroBatchStreamingFit(
           finalResult = await strongReviewSlots.withTenantSlot(input.workspaceId, () => {
             const wire = performance.now();
             input.streaming?.onTiming(entry.candidate.companyId, 'strongPermit', wire - started);
-            return (input.streaming ? withFetchDeadline(input.signal, STREAMING_L1_STRONG_TOTAL_MS, strong) : strong(input.signal))
+            return (input.streaming ? withFetchDeadline(input.signal, STREAMING_L1_STRONG_TOTAL_MS,
+              signal => strong(signal, wire + STREAMING_L1_STRONG_TOTAL_MS)) : strong(input.signal))
               .finally(() => input.streaming?.onTiming(entry.candidate.companyId, 'strong', performance.now() - wire));
           }, input.signal);
         } else if (fastItem) {

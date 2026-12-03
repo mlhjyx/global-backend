@@ -1,3 +1,7 @@
+import { isExecutionControlError } from '../execution-limits/execution-control-error';
+import { HedgeLoserCancelled } from '../model-gateway/task-timeout';
+import { unwrapModelExecutionError } from './model-execution-runtime';
+
 /** Each arm owns its transport signal. Only a validated result can settle the pair. */
 export function runHedgedModelPair<T>(
   afterMs: number,
@@ -13,6 +17,7 @@ export function runHedgedModelPair<T>(
     let alternateStarted = false;
     let failures = 0;
     let alternateError: unknown;
+    let terminalFailure: { error: unknown; control: boolean } | undefined;
     const timer = setTimeout(startAlternate, afterMs);
     timer.unref();
 
@@ -21,7 +26,8 @@ export function runHedgedModelPair<T>(
       clearTimeout(timer);
       parent?.removeEventListener('abort', onAbort);
       controllers.forEach((controller, index) => {
-        if (index !== winner) controller.abort(parent?.reason);
+        if (parent?.aborted) controller.abort(parent.reason);
+        else if (winner !== undefined && index !== winner) controller.abort(new HedgeLoserCancelled());
       });
     }
     function onAbort() {
@@ -48,17 +54,18 @@ export function runHedgedModelPair<T>(
         cleanup();
         if (done) return;
         if (parent?.aborted) return onAbort();
-        if (!mayRetry(index, error)) {
-          finish();
-          reject(error);
-          return;
+        const retryable = mayRetry(index, error);
+        if (!retryable) {
+          const control = isExecutionControlError(unwrapModelExecutionError(error));
+          if (!terminalFailure || (control && !terminalFailure.control)) terminalFailure = { error, control };
         }
         if (index === 1) alternateError = error;
         failures++;
         if (failures === 2) {
           finish();
-          resolve({ won: false, error: alternateError });
-        } else if (index === 0) {
+          if (terminalFailure) reject(terminalFailure.error);
+          else resolve({ won: false, error: alternateError });
+        } else if (index === 0 && retryable) {
           startAlternate();
         }
       }
