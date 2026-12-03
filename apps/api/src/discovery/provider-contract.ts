@@ -130,6 +130,15 @@ export interface DiscoveryOptions {
    * 判站与抽取的模型调用因此重复。适配器在搜索之后、调用模型之前跳过这些候选（2026-10-28 提速）。
    */
   knownExternalIds?: string[];
+  /**
+   * 本次 run 所有来源已接受记录的规范化域名集合（跨来源去重）：
+   * 供后跑的 public_web 和 model_web_search 跳过已知域名，不占抽取或输出名额。
+   */
+  knownDomains?: string[];
+  /** 计划已包含独立 google_places 源时，public_web 跳过补充 Places 调用（避免同轮重复付费）。 */
+  skipSupplementaryGooglePlaces?: boolean;
+  /** 本次查询由同 run 计划配额挪用后允许的 google_places.discover 最大搜索次数（总付费次数不超过改前）。 */
+  maxGooglePlacesDiscoverQueries?: number;
 }
 
 /**

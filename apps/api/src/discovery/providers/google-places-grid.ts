@@ -5,7 +5,11 @@ import { anchorProductSearch, hasProductTerm, hasSolarProduct, productCategorySe
  * 重点覆盖光伏安装商（PV installer）、光伏 EPC 工程商、电气/光伏分销批发商三类核心通道，
  * 同时兼容非光伏通用行业 ICP（回退到目标国重点城市 × 本地化关键词/行业词）。
  */
-import { MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_PER_QUERY } from '../execution-envelope';
+import {
+  MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_PER_QUERY,
+  MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_WITH_TRANSFER,
+  MAX_GOOGLE_PLACES_SEARCHES_PER_QUERY,
+} from '../execution-envelope';
 import type { CompanyDiscoveryQuery } from '../provider-contract';
 import {
   searchLanguageFor,
@@ -33,29 +37,29 @@ export const GOOGLE_PLACES_KEY_CITIES: Readonly<Record<string, readonly string[]
   ES: Object.freeze(['Madrid', 'Barcelona', 'Valencia', 'Sevilla', 'Bilbao', 'Zaragoza']),
   FR: Object.freeze(['Lyon', 'Paris', 'Toulouse', 'Marseille', 'Nantes', 'Bordeaux']),
   NL: Object.freeze(['Rotterdam', 'Eindhoven', 'Amsterdam', 'Utrecht', 'Tilburg']),
-  BE: Object.freeze(['Antwerpen', 'Brussel', 'Gent', 'Leuven']),
-  AT: Object.freeze(['Wien', 'Graz', 'Linz', 'Salzburg']),
-  CH: Object.freeze(['Zürich', 'Basel', 'Bern', 'Genève']),
+  BE: Object.freeze(['Antwerpen', 'Brussel', 'Gent', 'Leuven', 'Liège']),
+  AT: Object.freeze(['Wien', 'Graz', 'Linz', 'Salzburg', 'Innsbruck']),
+  CH: Object.freeze(['Zürich', 'Basel', 'Bern', 'Genève', 'Winterthur']),
   PL: Object.freeze(['Warszawa', 'Kraków', 'Wrocław', 'Poznań', 'Gdańsk']),
-  GB: Object.freeze(['Birmingham', 'London', 'Manchester', 'Bristol', 'Leeds']),
+  GB: Object.freeze(['Birmingham', 'London', 'Manchester', 'Glasgow', 'Bristol', 'Leeds']),
   PT: Object.freeze(['Lisboa', 'Porto', 'Braga', 'Coimbra']),
   CZ: Object.freeze(['Praha', 'Brno', 'Ostrava']),
   GR: Object.freeze(['Athens', 'Thessaloniki', 'Patras']),
   RO: Object.freeze(['București', 'Cluj-Napoca', 'Timișoara']),
-  SE: Object.freeze(['Stockholm', 'Göteborg', 'Malmö']),
+  SE: Object.freeze(['Stockholm', 'Göteborg', 'Malmö', 'Uppsala']),
   DK: Object.freeze(['København', 'Aarhus', 'Odense']),
   US: Object.freeze(['Houston', 'Los Angeles', 'Phoenix', 'Dallas', 'Miami', 'Austin']),
-  CA: Object.freeze(['Toronto', 'Calgary', 'Vancouver', 'Montréal']),
+  CA: Object.freeze(['Toronto', 'Calgary', 'Vancouver', 'Montréal', 'Edmonton']),
   AU: Object.freeze(['Sydney', 'Melbourne', 'Brisbane', 'Perth', 'Adelaide']),
   BR: Object.freeze(['São Paulo', 'Campinas', 'Curitiba', 'Belo Horizonte', 'Recife']),
-  MX: Object.freeze(['Monterrey', 'Ciudad de México', 'Guadalajara', 'Querétaro']),
+  MX: Object.freeze(['Monterrey', 'Ciudad de México', 'Guadalajara', 'Querétaro', 'Puebla']),
   CL: Object.freeze(['Santiago', 'Antofagasta', 'Concepción']),
   AE: Object.freeze(['Dubai', 'Abu Dhabi', 'Sharjah']),
   SA: Object.freeze(['Riyadh', 'Jeddah', 'Dammam']),
   ZA: Object.freeze(['Johannesburg', 'Cape Town', 'Durban']),
-  TR: Object.freeze(['İstanbul', 'İzmir', 'Ankara', 'Bursa']),
-  JP: Object.freeze(['Tokyo', 'Osaka', 'Nagoya', 'Fukuoka']),
-  KR: Object.freeze(['Seoul', 'Busan', 'Daegu', 'Incheon']),
+  TR: Object.freeze(['İstanbul', 'İzmir', 'Ankara', 'Bursa', 'Kocaeli']),
+  JP: Object.freeze(['Tokyo', 'Osaka', 'Nagoya', 'Fukuoka', 'Yokohama']),
+  KR: Object.freeze(['Seoul', 'Busan', 'Daegu', 'Incheon', 'Ulsan']),
   IN: Object.freeze(['Mumbai', 'Bengaluru', 'Ahmedabad', 'Pune', 'Hyderabad']),
   MY: Object.freeze(['Kuala Lumpur', 'Penang', 'Johor Bahru']),
   ID: Object.freeze(['Jakarta', 'Surabaya', 'Bandung']),
@@ -333,19 +337,77 @@ function localizedBaseCategoryTerms(
   return deduped;
 }
 
+export interface GooglePlacesPlanBudget {
+  readonly skipSupplementaryGooglePlaces: boolean;
+  readonly maxDiscoverQueries: number;
+}
+
+/**
+ * 同一 run 计划内的 Google Places 配额重分配（纯函数，整轮付费次数严格不超过改前）：
+ * - 计划已有会路由到独立 `google_places` 源的查询时，`public_web` 跳过补充 Places 调用，
+ *   把省下的 `public_web` Places 额度按序转给独立 `google_places` 源（单组上限 6）；
+ * - 计划无 `google_places` 源时，`public_web` 保持既有补充调用不变。
+ */
+export function resolveGooglePlacesPlanBudget(input: {
+  readonly frozenQueries: ReadonlyArray<{
+    readonly source_class: string;
+    readonly filters?: Record<string, unknown>;
+    readonly keywords?: string[];
+  }>;
+  readonly queryOrdinal: number;
+  readonly routedProvidersFor: (sourceClass: string, filters?: Record<string, unknown>) => readonly string[];
+  readonly supplementaryPlacesCount: (ordinal: number) => number;
+  readonly baseDiscoverCap?: number;
+}): GooglePlacesPlanBudget {
+  const baseCap = Math.min(
+    MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_PER_QUERY,
+    Math.max(1, Math.trunc(input.baseDiscoverCap ?? MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_PER_QUERY)),
+  );
+  const gpOrdinals: number[] = [];
+  let transferredTotal = 0;
+  for (let ordinal = 0; ordinal < input.frozenQueries.length; ordinal += 1) {
+    const q = input.frozenQueries[ordinal]!;
+    const providers = input.routedProvidersFor(q.source_class, q.filters);
+    if (providers.includes('google_places')) gpOrdinals.push(ordinal);
+    if (providers.includes('public_web')) {
+      transferredTotal += Math.min(MAX_GOOGLE_PLACES_SEARCHES_PER_QUERY, input.supplementaryPlacesCount(ordinal));
+    }
+  }
+  if (gpOrdinals.length === 0) {
+    return { skipSupplementaryGooglePlaces: false, maxDiscoverQueries: baseCap };
+  }
+  const gpIndex = gpOrdinals.indexOf(input.queryOrdinal);
+  if (gpIndex < 0) {
+    return { skipSupplementaryGooglePlaces: true, maxDiscoverQueries: baseCap };
+  }
+  const query = input.frozenQueries[input.queryOrdinal]!;
+  const discoverQuery = withProductIntent(
+    { keywords: query.keywords ?? [], filters: query.filters ?? {} },
+    readProductIntent(query.filters),
+  );
+  const baseQueries = buildGooglePlacesDiscoveryQueries(discoverQuery, baseCap).length;
+  const share = Math.floor(transferredTotal / gpOrdinals.length)
+    + (gpIndex < transferredTotal % gpOrdinals.length ? 1 : 0);
+  return {
+    skipSupplementaryGooglePlaces: true,
+    maxDiscoverQueries: Math.min(MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_WITH_TRANSFER, baseQueries + share),
+  };
+}
+
 /**
  * 构建有界的「重点城市 × 行业类目」Places 文本查询网格，单次查询严格不超过 maxQueries 条。
  *
- * 配对策略（最大化覆盖不同城市与不同类目）：
- *   第 i 条查询配 `(cities[i % cities.length], categories[i % categories.length])`，
- *   当只有 1 城多类目或 1 类目多城时自动展开不同组合；无城市映射时保留类目词并带 regionCode。
+ * 配对策略：
+ *  - 通用行业（品类词按由宽到窄排序）：先用最宽的品类词覆盖各重点及次级工业城市，
+ *    剩余次数按城市顺序（大城优先）用第二宽的品类词补扫；
+ *  - 光伏多角色通道（安装商/EPC/电气分销）：保持首轮对角线配对，确保 3 条预算覆盖三类角色。
  */
 export function buildGooglePlacesDiscoveryQueries(
   query: Pick<CompanyDiscoveryQuery, 'keywords' | 'filters'>,
   maxQueries: number = MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_PER_QUERY,
 ): GooglePlacesGridQuery[] {
   const cap = Math.min(
-    MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_PER_QUERY,
+    MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_WITH_TRANSFER,
     Math.max(0, Math.trunc(maxQueries)),
   );
   if (cap < 1) return [];
@@ -353,9 +415,9 @@ export function buildGooglePlacesDiscoveryQueries(
   const filters = query.filters ?? {};
   const language = searchLanguageFor(query);
   const countryIso = targetCountryCodes(query)[0]?.toUpperCase();
-  const categories = localizedBaseCategoryTerms(
-    withProductIntent(query, readProductIntent(filters), 'google_places'), language,
-  );
+  const intentQuery = withProductIntent(query, readProductIntent(filters), 'google_places');
+  const solarChannelGrid = !filters.buyer_segment && detectSolarChannelCategories(intentQuery).length > 0;
+  const categories = localizedBaseCategoryTerms(intentQuery, language);
   if (categories.length === 0) return [];
 
   const cities = selectGooglePlacesKeyCities(countryIso, filters, cap);
@@ -388,17 +450,28 @@ export function buildGooglePlacesDiscoveryQueries(
     return out;
   }
 
-  // 第一轮按对角线配对，让单次 3 条预算同时覆盖 3 个重点城市 + 3 个行业类目（如安装商/EPC/电气分销）。
-  const diagonalCount = Math.max(cities.length, categories.length);
-  for (let i = 0; i < diagonalCount && out.length < cap; i += 1) {
-    pushQuery(categories[i % categories.length]!, cities[i % cities.length]!);
-  }
-  // 仍有余量时补充笛卡尔积其余组合。
-  for (const city of cities) {
+  if (solarChannelGrid) {
+    // 光伏三类角色并重：首轮按对角线配对确保覆盖安装商/EPC/电气分销，再补笛卡尔积。
+    const diagonalCount = Math.max(cities.length, categories.length);
+    for (let i = 0; i < diagonalCount && out.length < cap; i += 1) {
+      pushQuery(categories[i % categories.length]!, cities[i % cities.length]!);
+    }
     for (const category of categories) {
+      for (const city of cities) {
+        if (out.length >= cap) break;
+        pushQuery(category, city);
+      }
+    }
+    return out;
+  }
+
+  // 通用行业：先用最宽品类词覆盖各重点/次级工业城市，剩余次数在大城用次宽品类词补扫。
+  for (const category of categories) {
+    for (const city of cities) {
       if (out.length >= cap) break;
       pushQuery(category, city);
     }
+    if (out.length >= cap) break;
   }
   return out;
 }

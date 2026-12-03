@@ -255,7 +255,7 @@ export class PublicWebDiscoveryProvider
       engineResults.push(buckets);
       perQuery.push(fuseSearchEngineHits(buckets));
     }
-    const extraHits = await this.supplementaryDiscoveryHits(query, searches, language, countryIso, ctx);
+    const extraHits = await this.supplementaryDiscoveryHits(query, searches, language, countryIso, ctx, opts);
     if (extraHits.length > 0) perQuery.push(extraHits);
     const observed: DiscoveryProviderResultItem[] | undefined =
       opts?.captureProviderResults && (engineResults.length > 0 || extraHits.length > 0) ? [] : undefined;
@@ -418,6 +418,7 @@ export class PublicWebDiscoveryProvider
     language: string,
     countryIso: string | undefined,
     ctx: ExecutionContext,
+    opts?: DiscoveryOptions,
   ): Promise<SearxngSearchResult[]> {
     const toolCtx = this.toolCtx(ctx, 'discovery.extract_company');
     const out: SearxngSearchResult[] = [];
@@ -446,7 +447,7 @@ export class PublicWebDiscoveryProvider
       }
     }
 
-    if (resolveGoogleMapsApiKey() && searches[0]) {
+    if (!opts?.skipSupplementaryGooglePlaces && resolveGoogleMapsApiKey() && searches[0]) {
       const placeQueries = buildGooglePlacesGridQueries(
         searches[0],
         filters.cities,
@@ -992,9 +993,13 @@ export function collectPublicWebCandidateHits(
   observed?: DiscoveryProviderResultItem[],
 ): Map<string, PublicWebSearchHit[]> {
   const blocked = new Set((opts?.blockedDomains ?? []).map((d) => d.toLowerCase()));
-  // Domains this run already accepted: search overlap across a plan's queries is heavy, and
-  // judging one again only spends model calls to produce a record ingestion would discard.
-  const known = new Set((opts?.knownExternalIds ?? []).map((d) => d.toLowerCase()));
+  // Domains this run already accepted (across all sources): search overlap across a plan's
+  // queries is heavy, and judging one again only spends model calls to produce a duplicate record.
+  const known = new Set<string>();
+  for (const entry of [...(opts?.knownExternalIds ?? []), ...(opts?.knownDomains ?? [])]) {
+    const normalized = normalizeDomain(entry) ?? entry.trim().toLowerCase();
+    if (normalized) known.add(normalized);
+  }
   const targetTlds = targetCountryTlds(query);
   const scene = readBuyerProcurementScenario(query.filters);
   const retainDocuments = scene === 'factory_direct' || scene === 'equipment_integration';

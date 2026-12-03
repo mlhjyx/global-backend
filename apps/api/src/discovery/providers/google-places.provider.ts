@@ -14,7 +14,10 @@ import {
   isDiscoveryCompanyLineageInvalid,
   type DiscoveryCompanyReceiptObservation,
 } from '../company-discovery-lineage';
-import { MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_PER_QUERY } from '../execution-envelope';
+import {
+  MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_PER_QUERY,
+  MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_WITH_TRANSFER,
+} from '../execution-envelope';
 import { companyIdentity, normalizeDomain } from '../identity';
 import {
   CompanyDiscoveryAdapter,
@@ -185,7 +188,14 @@ export class GooglePlacesDiscoveryProvider implements CompanyDiscoveryAdapter {
       return this.emptyLineage();
     }
 
-    const grid = buildGooglePlacesDiscoveryQueries(query, this.maxQueriesPerQuery);
+    const maxQueries =
+      opts?.maxGooglePlacesDiscoverQueries !== undefined
+        ? Math.min(
+            MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_WITH_TRANSFER,
+            Math.max(0, Math.trunc(opts.maxGooglePlacesDiscoverQueries)),
+          )
+        : this.maxQueriesPerQuery;
+    const grid = buildGooglePlacesDiscoveryQueries(query, maxQueries);
     if (grid.length === 0) return this.emptyLineage();
 
     const blocked = new Set((opts?.blockedDomains ?? []).map((domain) => domain.toLowerCase()));
