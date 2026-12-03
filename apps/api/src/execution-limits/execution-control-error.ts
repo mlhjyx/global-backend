@@ -65,6 +65,8 @@ function controlToken(value: unknown): boolean {
     token.includes('GENERICOPERATIONARTIFACT') ||
     token.includes('ARTIFACTSTORAGEERROR') ||
     /PLATFORM_EGRESS_|TENANT_TECHNICAL_COST_CAP_/u.test(token) ||
+    (token.startsWith('VENDOR_WEB_SEARCH_') &&
+      token !== 'VENDOR_WEB_SEARCH_NOT_EXECUTED') ||
     token.includes('DURABLE_REPLAY_') ||
     token.includes('_REPLAY_')
   );

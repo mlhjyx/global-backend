@@ -3,11 +3,12 @@ import { Prisma, type DiscoveryV3Operation } from '@prisma/client';
 import type { PrismaService } from '../prisma/prisma.service';
 import type { DiscoveryV3Dispatch } from '../runtime/discovery-v3-dispatch-contract';
 import {
-  DISCOVERY_V3_ROBOTS_PROOF, DiscoveryV3OperationError, discoveryV3Digest,
+  DISCOVERY_V3_REPAIR_DRAFT_SCHEMA, DISCOVERY_V3_ROBOTS_PROOF, DiscoveryV3OperationError, discoveryV3Digest,
   type DiscoveryV3ClaimedOperation, type DiscoveryV3Cost, type DiscoveryV3OperationClaim,
   type DiscoveryV3OperationErrorCode, type DiscoveryV3OperationInput, type DiscoveryV3ReadbackProbeResult,
   type DiscoveryV3WireReceipt, type DiscoveryV3WireStore, type DiscoveryV3WireUsage,
 } from '../durable-results/discovery-v3-operation-contract';
+import { boundWebSearchProvenance } from '../model-gateway/vendor-web-search';
 import type { DiscoveryV3ResultLink } from '../durable-results/discovery-v3-operation-scope';
 import { isTypedProjectionSchema } from '../durable-results/durable-result-strategy';
 import { parseGenericOperationProjection, projectGenericOperationResult, type GenericOperationProjection } from '../tools/generic-operation-projection';
@@ -84,8 +85,13 @@ function validateCost(cost: DiscoveryV3Cost): void {
 }
 
 function validateUsage(usage: DiscoveryV3WireUsage | undefined): void {
-  for (const count of [usage?.inputTokens, usage?.outputTokens]) {
+  for (const count of [usage?.inputTokens, usage?.outputTokens, usage?.cachedInputTokens]) {
     if (count !== undefined && (!Number.isInteger(count) || count < 0 || count > 2_147_483_647)) {
+      reject('DISCOVERY_V3_OPERATION_INVALID');
+    }
+  }
+  for (const searchCount of [usage?.webSearchRequests, usage?.webSearchActionRequests]) {
+    if (searchCount !== undefined && (!Number.isInteger(searchCount) || searchCount < 0 || searchCount > 100)) {
       reject('DISCOVERY_V3_OPERATION_INVALID');
     }
   }
@@ -220,6 +226,8 @@ function costObservation(cost: DiscoveryV3Cost, usage: DiscoveryV3WireUsage | nu
   return { cost: { ...cost }, usage: {
     inputTokens: usage?.inputTokens ?? null,
     outputTokens: usage?.outputTokens ?? null,
+    ...(usage?.webSearchRequests !== undefined ? { webSearchRequests: usage.webSearchRequests } : {}),
+    ...(usage?.webSearchActionRequests !== undefined ? { webSearchActionRequests: usage.webSearchActionRequests } : {}),
   } };
 }
 
@@ -241,13 +249,23 @@ async function readOperation(
   return row;
 }
 
-function nativeResultSchemaAllowed(projection: GenericOperationProjection, operationId: string, operation: Pick<DiscoveryV3OperationInput, 'action' | 'method'>): boolean {
+function nativeResultSchemaAllowed(
+  projection: GenericOperationProjection,
+  operationId: string,
+  operation: Pick<DiscoveryV3OperationInput, 'action' | 'method' | 'ordinal'>,
+): boolean {
   const { action, method } = operation;
   if (projection.schema === DISCOVERY_V3_ROBOTS_PROOF || method === 'robots') {
     const data = projection.data as { allowed?: unknown } | null;
     return projection.kind === 'tool' && action === 'crawl4ai.fetch' && method === 'robots' &&
       projection.schema === DISCOVERY_V3_ROBOTS_PROOF && data !== null && typeof data.allowed === 'boolean' &&
       Object.keys(data).length === 1;
+  }
+  if (projection.schema === DISCOVERY_V3_REPAIR_DRAFT_SCHEMA) {
+    const data = projection.data as { draftJson?: unknown; provider?: unknown; model?: unknown } | null;
+    return projection.kind === 'model' && method === 'generateStructured' && operation.ordinal === 1 &&
+      data !== null && typeof data.draftJson === 'string' && data.draftJson.length <= 32_768 &&
+      typeof data.provider === 'string' && typeof data.model === 'string';
   }
   if (projection.schema === DISCOVERY_V3_LOCAL_COMPANY_QUERY) {
     return projection.kind === 'tool' && action === CHANNEL_CATALOG_LOCAL_PRODUCER && method === 'local-query';
@@ -289,12 +307,49 @@ async function bookUsage(
     executionContractVersion: 3, runId: row.runId, operationId: row.id, costSource,
     ...(cost.basis !== 'UNKNOWN' ? { amountMicros: cost.amountMicros, currency: cost.currency } : {}),
   };
+  const boundedWebSearch =
+    receipt.webSearch !== undefined ? boundWebSearchProvenance(receipt.webSearch) : undefined;
+  const effectiveWebSearchRequests = boundedWebSearch?.webSearchRequests ?? usage?.webSearchRequests;
+  const effectiveSearchActionRequests =
+    boundedWebSearch?.searchActionRequests ?? usage?.webSearchActionRequests;
+  const webSearchUsageFacts = {
+    ...(typeof effectiveWebSearchRequests === 'number'
+      ? { webSearchRequests: effectiveWebSearchRequests }
+      : {}),
+    ...(typeof effectiveSearchActionRequests === 'number'
+      ? { searchActionRequests: effectiveSearchActionRequests }
+      : {}),
+    ...(boundedWebSearch?.exceededMaxSearches
+      ? {
+          exceededMaxSearches: true,
+          ...(boundedWebSearch.configuredMaxSearches !== undefined
+            ? { configuredMaxSearches: boundedWebSearch.configuredMaxSearches }
+            : {}),
+        }
+      : {}),
+  };
   if (isModel) {
     const fields = {
       model: receipt.model ?? row.model ?? 'unknown',
       status: receipt.outcome === 'SUCCEEDED' ? 'OK' : 'ERROR',
       costUsd, inputTokens: usage?.inputTokens ?? null, outputTokens: usage?.outputTokens ?? null,
-      meta: machineFacts,
+      meta: {
+        ...machineFacts,
+        ...webSearchUsageFacts,
+        ...(boundedWebSearch !== undefined
+          ? { webSearch: boundedWebSearch }
+          : typeof effectiveWebSearchRequests === 'number'
+            ? {
+                webSearch: {
+                  evidenceRole: 'clue_only',
+                  webSearchRequests: effectiveWebSearchRequests,
+                  searchActionRequests: effectiveSearchActionRequests ?? effectiveWebSearchRequests,
+                  citations: [],
+                  sources: [],
+                },
+              }
+            : {}),
+      } as unknown as Prisma.InputJsonObject,
     };
     await tx.aiTrace.upsert({
       where: { id: row.id },
@@ -312,8 +367,13 @@ async function bookUsage(
     costUsd,
     meta: {
       ...machineFacts, provider: row.provider, action: row.action,
-      usageKnown: toolWireObserved || usage?.inputTokens !== undefined || usage?.outputTokens !== undefined,
+      usageKnown:
+        toolWireObserved ||
+        usage?.inputTokens !== undefined ||
+        usage?.outputTokens !== undefined ||
+        typeof effectiveWebSearchRequests === 'number',
       outcome: receipt.outcome,
+      ...webSearchUsageFacts,
     },
   };
   await tx.usageLedger.upsert({
@@ -346,11 +406,19 @@ async function persistReceipt(
   const keepCost = recovering && (label === 'PROVIDER_REPORTED' || label === 'CONFIRMED_ZERO' ||
     (label === 'ESTIMATED' && receipt.cost.basis === 'UNKNOWN'));
   const effectiveCost = keepCost ? previousCost! : receipt.cost;
-  const effectiveUsage = {
+  const effectiveWebSearchRequests = (keepCost
+    ? previousUsage?.webSearchRequests ?? receipt.usage?.webSearchRequests
+    : receipt.usage?.webSearchRequests ?? previousUsage?.webSearchRequests) ?? undefined;
+  const effectiveWebSearchActionRequests = (keepCost
+    ? previousUsage?.webSearchActionRequests ?? receipt.usage?.webSearchActionRequests
+    : receipt.usage?.webSearchActionRequests ?? previousUsage?.webSearchActionRequests) ?? undefined;
+  const effectiveUsage: DiscoveryV3WireUsage = {
     inputTokens: (keepCost ? previousUsage?.inputTokens ?? receipt.usage?.inputTokens
       : receipt.usage?.inputTokens ?? previousUsage?.inputTokens) ?? undefined,
     outputTokens: (keepCost ? previousUsage?.outputTokens ?? receipt.usage?.outputTokens
       : receipt.usage?.outputTokens ?? previousUsage?.outputTokens) ?? undefined,
+    ...(effectiveWebSearchRequests !== undefined ? { webSearchRequests: effectiveWebSearchRequests } : {}),
+    ...(effectiveWebSearchActionRequests !== undefined ? { webSearchActionRequests: effectiveWebSearchActionRequests } : {}),
   };
   const effectiveObservation = costObservation(effectiveCost, effectiveUsage);
   const digest = discoveryV3Digest(effectiveObservation);

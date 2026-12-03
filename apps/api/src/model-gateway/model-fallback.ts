@@ -14,6 +14,7 @@ import {
   isJudgeModelAllowlisted,
   judgeAllowsFlash,
 } from '../ai-tasks/judge-model-routing';
+import { isVerifiedVendorWebSearchModel } from './model-transports';
 
 export const MODEL_CROSS_CHANNEL_FALLBACK_ENABLED_ENV = 'MODEL_CROSS_CHANNEL_FALLBACK_ENABLED';
 export const MODEL_CROSS_CHANNEL_FALLBACKS_JSON_ENV = 'MODEL_CROSS_CHANNEL_FALLBACKS_JSON';
@@ -58,11 +59,12 @@ export function isCrossChannelFallbackEnabled(
   return Boolean((env[MODEL_CROSS_CHANNEL_FALLBACKS_JSON_ENV] ?? '').trim());
 }
 
-/** 解析给定主模型与任务的跨渠道备选模型列表（最多 2 个；终判任务严格遵守 JUDGE_MODEL_ALLOWLIST）。 */
+/** 解析给定主模型与任务的跨渠道备选模型列表（最多 2 个；终判任务严格遵守 JUDGE_MODEL_ALLOWLIST；联网调用仅保留已核实的联网模型）。 */
 export function resolveCrossChannelFallbackModels(
   requestedModel: string | undefined,
   taskId: string,
   env: { readonly [key: string]: string | undefined } = process.env,
+  options?: { readonly requireVendorWebSearch?: boolean },
 ): readonly string[] {
   const primary = (requestedModel ?? '').trim();
   if (!primary || !isCrossChannelFallbackEnabled(env)) return [];
@@ -72,10 +74,12 @@ export function resolveCrossChannelFallbackModels(
   if (rawList.length === 0) return [];
 
   const enforceJudgeAllowlist = isJudgeFinalVerdictTask(taskId) && !judgeAllowsFlash(env);
+  const requireWebSearch = options?.requireVendorWebSearch === true;
   const out: string[] = [];
   for (const candidate of rawList) {
     if (candidate === primary || out.includes(candidate)) continue;
     if (enforceJudgeAllowlist && !isJudgeModelAllowlisted(candidate)) continue;
+    if (requireWebSearch && !isVerifiedVendorWebSearchModel(candidate)) continue;
     out.push(candidate);
     if (out.length >= MAX_FALLBACK_CANDIDATES) break;
   }

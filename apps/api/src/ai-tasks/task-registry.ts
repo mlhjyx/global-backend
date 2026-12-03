@@ -4,6 +4,7 @@ import { GENERATION_OUTPUT_SCHEMA } from '../market-candidate-generation/generat
 import { SELLER_DOCUMENT_ANALYZE_DESCRIPTION, SELLER_DOCUMENT_ANALYZE_OUTPUT_SCHEMA } from './seller-document-analyze-schema';
 import { boundedString, boundedNumber, boundedArray, closedObject, type OutputSchema } from './task-schema-bounds';
 import { AiTaskContract } from './task-contract';
+import { validateVendorWebSearchTaskContract } from '../model-gateway/vendor-web-search';
 import {
   assertJudgeModelRouting,
   isJudgeFinalVerdictTask,
@@ -842,6 +843,10 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
 export function getTask(id: string): AiTaskContract | undefined {
   return AI_TASKS[id];
+}
+
+for (const contract of Object.values(AI_TASKS)) {
+  validateVendorWebSearchTaskContract(contract);
 }
 
 /**

@@ -3,12 +3,16 @@ import type { ModelGateway } from "../model-gateway/model-gateway";
 import { hasNativeDiscoveryModelScope } from "../model-gateway/discovery-v3-model-scope";
 import { definiteModelFailureCode } from "../model-gateway/definite-model-failure";
 import { resolveCrossChannelFallbackModels } from "../model-gateway/model-fallback";
+import { isVerifiedVendorWebSearchModel } from "../model-gateway/model-transports";
+import { boundedWebSearchCount } from "../model-gateway/model-usage-boundary";
 import {
   isRecoverableModelFailure,
   ProviderHttpError,
+  ProviderOutputError,
   ProviderOutputUnresolvedError,
 } from "../model-gateway/providers/provider-output-error";
 import { isWorkspaceModelBudgetBypass } from "../model-gateway/router-model-gateway-bypass";
+import { serializeVendorWebSearchIdentity } from "../model-gateway/model-budget-operation-identity";
 import { checkAgainstSchema } from "../model-gateway/schema-validate";
 import { withOptionalSignal, withTaskTimeoutSignal } from "../model-gateway/task-timeout";
 import type {
@@ -63,11 +67,27 @@ const STRUCTURED_ANSWER_REJECTIONS: ReadonlySet<string> = new Set([
   "TASK_OUTPUT_REJECTED",
 ]);
 
+const WEB_SEARCH_EXTRA_ANSWER_REJECTIONS: ReadonlySet<string> = new Set([
+  "ANTHROPIC_PAUSE_TURN",
+  "VENDOR_WEB_SEARCH_NOT_EXECUTED",
+]);
+
+function isAllowedAnswerRejection(
+  reasonCode: string,
+  vendorWebSearchActive: boolean,
+): boolean {
+  return (
+    STRUCTURED_ANSWER_REJECTIONS.has(reasonCode) ||
+    (vendorWebSearchActive && WEB_SEARCH_EXTRA_ANSWER_REJECTIONS.has(reasonCode))
+  );
+}
+
 function crossChannelRetryReason(
   error: unknown,
   isFallbackAttempt: boolean,
   workspaceBypass: boolean,
   primaryAttemptSignal: AbortSignal | undefined,
+  vendorWebSearchActive = false,
 ): string | undefined {
   const definiteFailure = definiteModelFailureCode(error);
   if (definiteFailure) return definiteFailure;
@@ -88,13 +108,26 @@ function crossChannelRetryReason(
     }
     return isFallbackAttempt ? protocolRejectionCode(error.cause) : undefined;
   }
+  if (vendorWebSearchActive && isRecoverableModelFailure(error)) {
+    const answerError =
+      error.reasonCode === "STRUCTURED_OUTPUT_REPAIR_CALL_FAILED"
+        ? error.cause
+        : error;
+    if (
+      isRecoverableModelFailure(answerError) &&
+      WEB_SEARCH_EXTRA_ANSWER_REJECTIONS.has(answerError.reasonCode)
+    ) {
+      return answerError.reasonCode;
+    }
+  }
   if (!isFallbackAttempt) return undefined;
   const protocolRejection = protocolRejectionCode(error);
   if (protocolRejection !== undefined) return protocolRejection;
   if (!isRecoverableModelFailure(error)) return undefined;
   // A recoverable repair error carries the actual answer rejection in its cause.
   const answerError = error.reasonCode === "STRUCTURED_OUTPUT_REPAIR_CALL_FAILED" ? error.cause : error;
-  return isRecoverableModelFailure(answerError) && STRUCTURED_ANSWER_REJECTIONS.has(answerError.reasonCode)
+  return isRecoverableModelFailure(answerError) &&
+    isAllowedAnswerRejection(answerError.reasonCode, vendorWebSearchActive)
     ? answerError.reasonCode
     : undefined;
 }
@@ -207,6 +240,9 @@ function structuredTaskRequestMaterial(input: GenerateStructuredInput, maxOutput
     prompt: input.prompt,
     ...(input.system === undefined ? {} : { system: input.system }),
     ...(input.model === undefined ? {} : { model: input.model }),
+    ...(input.vendorWebSearch === undefined
+      ? {}
+      : { vendorWebSearch: serializeVendorWebSearchIdentity(input.vendorWebSearch) }),
     maxOutputTokens,
   };
 }
@@ -276,19 +312,47 @@ export async function executeStructuredTaskWithRuntime<Output>(
   const schemaDigest = canonicalDigest(input.schema);
   const registeredModel = boundedInput.model ?? registeredTask?.model ?? requestedAlias;
   const nativeDiscovery = hasNativeDiscoveryModelScope(context);
+  const vendorWebSearchActive = boundedInput.vendorWebSearch !== undefined;
   const primaryModel = boundedInput.model ?? registeredTask?.model;
   const fallbackModels = allowsCrossChannelFallback(context, nativeDiscovery)
-    ? resolveCrossChannelFallbackModels(primaryModel, boundedInput.task) : [];
-  const attemptModels = [boundedInput.model, ...fallbackModels];
+    ? resolveCrossChannelFallbackModels(
+        primaryModel,
+        boundedInput.task,
+        process.env,
+        vendorWebSearchActive ? { requireVendorWebSearch: true } : undefined,
+      )
+    : [];
+  const attemptModels =
+    vendorWebSearchActive &&
+    boundedInput.model === undefined &&
+    !isVerifiedVendorWebSearchModel(primaryModel) &&
+    fallbackModels.length > 0
+      ? [...fallbackModels]
+      : [
+          vendorWebSearchActive ? primaryModel : boundedInput.model,
+          ...fallbackModels,
+        ];
   const workspaceBypass = isWorkspaceModelBudgetBypass(context);
   const plainWorkspace = workspaceBypass && !nativeDiscovery &&
     context.durableResultSchema === undefined && context.onDurableReceipt === undefined;
   const configuredHedge = options.useRegisteredHedge ? registeredTask?.hedgedFallback : undefined;
-  const hedge = plainWorkspace && configuredHedge && boundedInput.model === configuredHedge.primary &&
-    fallbackModels[0] === configuredHedge.alternate ? configuredHedge : undefined;
+  // R3: Never race concurrent hedged arms when vendorWebSearch is enabled (prevents concurrent double-search).
+  const hedge =
+    !vendorWebSearchActive &&
+    plainWorkspace &&
+    configuredHedge &&
+    boundedInput.model === configuredHedge.primary &&
+    fallbackModels[0] === configuredHedge.alternate
+      ? configuredHedge
+      : undefined;
   const skipPrimaryRepair = plainWorkspace && options.fallbackOnInvalidPrimary && fallbackModels.length > 0;
   const primaryLimit = options.primaryAttemptTimeoutMs ?? registeredTask?.primaryAttemptTimeoutMs;
-  const llmCache = registeredTask?.cacheable === true && !nativeDiscovery ? activeLlmResultCache() : null;
+  const llmCache =
+    registeredTask?.cacheable === true &&
+    !nativeDiscovery &&
+    input.vendorWebSearch === undefined
+      ? activeLlmResultCache()
+      : null;
   const llmCacheKey = llmCache
     ? llmResultCacheKey({
         workspaceId: context.workspaceId,
@@ -429,14 +493,27 @@ export async function executeStructuredTaskWithRuntime<Output>(
     try { checkFallback(); }
     catch (error) { fallbackRefusal = { error }; throw error; }
   });
+  const attemptWebSearchObservations = new Map<
+    number,
+    {
+      webSearchRequests: number;
+      webSearchActionRequests: number;
+      physicalCalls: number;
+    }
+  >();
   const executeAttempt = async (idx: number, signal: AbortSignal | undefined,
     onBeforeStructuredRepair?: GenerateStructuredInput["onBeforeStructuredRepair"]) => {
     signal?.throwIfAborted();
     const candidateModel = attemptModels[idx];
-    const resolvedAlias = idx === 0 || !candidateModel ? requestedAlias : candidateModel;
+    const resolvedAlias =
+      idx === 0 && !vendorWebSearchActive
+        ? requestedAlias
+        : (candidateModel ?? requestedAlias);
     const attemptInput = withOptionalSignal({
       ...boundedInput,
-      ...(idx > 0 && candidateModel ? { model: candidateModel } : {}),
+      ...((idx > 0 || vendorWebSearchActive) && candidateModel
+        ? { model: candidateModel }
+        : {}),
       ...(onBeforeStructuredRepair ? { onBeforeStructuredRepair } : {}),
     }, signal);
     const beforeFallback = idx > 0 ? checkFallbackWire : undefined;
@@ -456,6 +533,21 @@ export async function executeStructuredTaskWithRuntime<Output>(
             attemptInput,
             attemptContext,
           );
+          if (vendorWebSearchActive) {
+            const reqs =
+              gatewayResult.webSearch?.webSearchRequests ??
+              gatewayResult.usage?.webSearchRequests ??
+              0;
+            const actionReqs =
+              gatewayResult.webSearch?.searchActionRequests ??
+              gatewayResult.usage?.webSearchActionRequests ??
+              reqs;
+            attemptWebSearchObservations.set(idx, {
+              webSearchRequests: reqs,
+              webSearchActionRequests: actionReqs,
+              physicalCalls: gatewayResult.callCount ?? 1,
+            });
+          }
           return {
             output: gatewayResult.data,
             requestedAlias,
@@ -492,16 +584,27 @@ export async function executeStructuredTaskWithRuntime<Output>(
       prompt,
     });
     if (!gatewayResult) throw new Error("model runtime completed without a gateway observation");
-    return { result, gatewayResult, resolvedAlias };
+    return { result, gatewayResult, resolvedAlias, attemptIndex: idx };
   };
 
   const retryReason = (idx: number, raw: unknown) => {
     const error = unwrapModelExecutionError(raw);
-    const reason = crossChannelRetryReason(error, idx > 0, workspaceBypass, idx === 0 ? primarySignal : undefined);
+    const reason = crossChannelRetryReason(
+      error,
+      idx > 0,
+      workspaceBypass,
+      idx === 0 ? primarySignal : undefined,
+      vendorWebSearchActive,
+    );
     if (reason) return reason;
     if ((hedge && idx <= 1) || (skipPrimaryRepair && idx === 0)) {
       if (error instanceof InvalidRuntimeAnswer) return "STRUCTURED_OUTPUT_REJECTED_FOR_FALLBACK";
-      if (isRecoverableModelFailure(error) && STRUCTURED_ANSWER_REJECTIONS.has(error.reasonCode)) return error.reasonCode;
+      if (
+        isRecoverableModelFailure(error) &&
+        isAllowedAnswerRejection(error.reasonCode, vendorWebSearchActive)
+      ) {
+        return error.reasonCode;
+      }
     }
     return undefined;
   };
@@ -531,6 +634,24 @@ export async function executeStructuredTaskWithRuntime<Output>(
         idx === 0 && skipPrimaryRepair ? () => "use-fallback" : undefined);
     } catch (error) {
       boundedInput.signal?.throwIfAborted();
+      if (vendorWebSearchActive && !attemptWebSearchObservations.has(idx)) {
+        const unwrapped = unwrapModelExecutionError(error);
+        if (unwrapped instanceof ProviderOutputError) {
+          const reqs =
+            unwrapped.webSearch?.webSearchRequests ??
+            unwrapped.usage?.webSearchRequests ??
+            0;
+          const actionReqs =
+            unwrapped.webSearch?.searchActionRequests ??
+            unwrapped.usage?.webSearchActionRequests ??
+            reqs;
+          attemptWebSearchObservations.set(idx, {
+            webSearchRequests: reqs,
+            webSearchActionRequests: actionReqs,
+            physicalCalls: unwrapped.callCount ?? 1,
+          });
+        }
+      }
       if (fallbackRefusal) throw fallbackRefusal.error;
       const nextModel = attemptModels[idx + 1];
       const reasonCode = retryReason(idx, error);
@@ -542,7 +663,67 @@ export async function executeStructuredTaskWithRuntime<Output>(
   // The hedge has discarded late losers. Only the caller's total deadline can discard the validated winner.
   boundedInput.signal?.throwIfAborted();
   if (!chosen) throw new Error("model runtime completed without a gateway observation");
-  const { result, gatewayResult, resolvedAlias } = chosen;
+  const { result, gatewayResult: rawGatewayResult, resolvedAlias, attemptIndex } = chosen;
+  let gatewayResult = rawGatewayResult;
+  if (vendorWebSearchActive && attemptIndex > 0) {
+    let priorSearchRequests = 0;
+    let priorSearchActionRequests = 0;
+    let priorPhysicalCalls = 0;
+    for (let priorIdx = 0; priorIdx < attemptIndex; priorIdx += 1) {
+      const obs = attemptWebSearchObservations.get(priorIdx);
+      if (!obs) continue;
+      priorSearchRequests += obs.webSearchRequests;
+      priorSearchActionRequests += obs.webSearchActionRequests;
+      priorPhysicalCalls += obs.physicalCalls;
+    }
+    if (priorSearchRequests > 0 || priorPhysicalCalls > 0) {
+      const winnerSearchReqs =
+        gatewayResult.webSearch?.webSearchRequests ??
+        gatewayResult.usage?.webSearchRequests ??
+        0;
+      const winnerActionReqs =
+        gatewayResult.webSearch?.searchActionRequests ??
+        gatewayResult.usage?.webSearchActionRequests ??
+        winnerSearchReqs;
+      const totalSearchReqs =
+        boundedWebSearchCount(priorSearchRequests + winnerSearchReqs) ?? 0;
+      const totalActionReqs =
+        boundedWebSearchCount(priorSearchActionRequests + winnerActionReqs) ?? 0;
+      const configuredMaxSearches =
+        gatewayResult.webSearch?.configuredMaxSearches ??
+        boundedInput.vendorWebSearch?.maxSearches;
+      const exceededMaxSearches =
+        gatewayResult.webSearch?.exceededMaxSearches === true ||
+        (configuredMaxSearches !== undefined &&
+          totalSearchReqs > configuredMaxSearches);
+      gatewayResult = {
+        ...gatewayResult,
+        callCount: (gatewayResult.callCount ?? 1) + priorPhysicalCalls,
+        usage: {
+          ...gatewayResult.usage,
+          webSearchRequests: totalSearchReqs,
+          webSearchActionRequests: totalActionReqs,
+        },
+        ...(gatewayResult.webSearch !== undefined
+          ? {
+              webSearch: {
+                ...gatewayResult.webSearch,
+                webSearchRequests: totalSearchReqs,
+                searchActionRequests: totalActionReqs,
+                ...(exceededMaxSearches
+                  ? {
+                      ...(configuredMaxSearches !== undefined
+                        ? { configuredMaxSearches }
+                        : {}),
+                      exceededMaxSearches: true as const,
+                    }
+                  : {}),
+              },
+            }
+          : {}),
+      };
+    }
+  }
   if (llmCache && llmCacheKey) {
     try {
       await llmCache.put(

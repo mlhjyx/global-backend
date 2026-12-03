@@ -6,6 +6,15 @@
  * budget, compliance and rate limits at the call site (9.11). Adding an agent =
  * adding a contract here.
  */
+export interface TaskVendorWebSearchPolicy {
+  /** Explicit task-level admission (WP1). Omitted = vendor built-in web search is forbidden. */
+  readonly enabled: true;
+  /** Per-request cap on server-side search executions (1..10); defaults to MODEL_VENDOR_WEB_SEARCH_DEFAULT_MAX_CALLS (3). */
+  readonly maxSearches?: number;
+  /** Default tool choice when caller omits it ('auto' | 'required'). */
+  readonly defaultToolChoice?: 'auto' | 'required';
+}
+
 export interface AiTaskContract {
   id: string; // e.g. 'company_understanding.extract_claims'
   description: string;
@@ -37,6 +46,12 @@ export interface AiTaskContract {
    * tool access. This is what makes "bounded tools" enforced in code, not prose.
    */
   allowedTools?: string[];
+  /**
+   * Vendor built-in web search allowlist (WP1): default omitted (forbidden).
+   * Tasks handling seller private documents or personal contact data must never enable it;
+   * tasks that enable it must size `maxCostCents` to cover `tokens + maxSearches * unitPrice`.
+   */
+  vendorWebSearch?: TaskVendorWebSearchPolicy;
   /** Hard budget ceiling for one task invocation (reserve-then-settle in the broker). */
   maxCostCents?: number;
   /** Hard provider-wire output token ceiling for every invocation. */
