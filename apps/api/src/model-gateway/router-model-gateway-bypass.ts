@@ -29,6 +29,7 @@ export function traceUsageFields(
         readonly outputTokens?: number;
         readonly cachedInputTokens?: number;
         readonly webSearchRequests?: number;
+        readonly webSearchActionRequests?: number;
         readonly costUsd?: number;
       }
     | undefined,
@@ -37,6 +38,7 @@ export function traceUsageFields(
   outputTokens?: number;
   cachedInputTokens?: number;
   webSearchRequests?: number;
+  webSearchActionRequests?: number;
   costUsd?: number;
 } {
   return {
@@ -47,6 +49,9 @@ export function traceUsageFields(
       : {}),
     ...(usage?.webSearchRequests !== undefined
       ? { webSearchRequests: usage.webSearchRequests }
+      : {}),
+    ...(usage?.webSearchActionRequests !== undefined
+      ? { webSearchActionRequests: usage.webSearchActionRequests }
       : {}),
     costUsd: usage?.costUsd,
   };
@@ -213,6 +218,8 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
     const cancelledHedge = wireDispatched && params.taskSignal?.reason instanceof HedgeLoserCancelled;
     const failedUsage =
       err instanceof ProviderOutputError ? err.usage : undefined;
+    const failedWebSearch =
+      err instanceof ProviderOutputError ? err.webSearch : undefined;
     const failedModel =
       err instanceof ProviderOutputError ? err.model : undefined;
     const failedSubstitution = params.buildSubstitution(
@@ -241,6 +248,7 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
               : "model call failed",
       latencyMs: Date.now() - started,
       ...traceUsageFields(failedUsage),
+      ...(failedWebSearch !== undefined ? { webSearch: failedWebSearch } : {}),
       correlationId: ctx.correlationId,
       runId: ctx.runId,
     });

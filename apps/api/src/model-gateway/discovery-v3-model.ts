@@ -1,7 +1,8 @@
 import type { Prisma } from '@prisma/client';
 import { projectModelResultForReplay, restoreModelResultFromReplay } from '../durable-results/model-result-replay';
-import type { GenericOperationProjection } from '../tools/generic-operation-projection';
+import { projectGenericOperationResult, type GenericOperationProjection } from '../tools/generic-operation-projection';
 import {
+  DISCOVERY_V3_REPAIR_DRAFT_SCHEMA,
   DiscoveryV3OperationError, discoveryV3Digest, type DiscoveryV3Cost, type DiscoveryV3OperationInput,
 } from '../durable-results/discovery-v3-operation-contract';
 import { currentDiscoveryV3OperationScope, discoveryV3WireSignal, persistDiscoveryV3WireReceipt } from '../durable-results/discovery-v3-operation-scope';
@@ -21,8 +22,20 @@ import {
   resolveModelTaskTimeoutMs,
 } from './router-model-gateway-bypass';
 import { withTaskTimeoutSignal } from './task-timeout';
-import type { AiContext, ModelOp, ModelResult, ModelUsage, VendorWebSearchConfig } from './types';
-import { resolveDefaultVendorWebSearchMaxCalls } from './vendor-web-search';
+import type {
+  AiContext,
+  ModelOp,
+  ModelResolutionSource,
+  ModelResult,
+  ModelUsage,
+  ModelWebSearchProvenance,
+  VendorWebSearchConfig,
+} from './types';
+import {
+  boundWebSearchProvenance,
+  redactCitedSnippet,
+  VendorWebSearchError,
+} from './vendor-web-search';
 
 type NativeScope = NonNullable<ReturnType<typeof currentDiscoveryV3OperationScope>>;
 type WireInput = {
@@ -39,6 +52,7 @@ function knownUsage(
     outputTokens?: number;
     cachedInputTokens?: number;
     webSearchRequests?: number;
+    webSearchActionRequests?: number;
   } | undefined,
   fallbackUsage?: ModelUsage,
 ) {
@@ -48,11 +62,105 @@ function knownUsage(
   const webSearchRequests = boundedWebSearchCount(
     primary?.webSearchRequests ?? fallbackUsage?.webSearchRequests,
   );
+  const webSearchActionRequests = boundedWebSearchCount(
+    primary?.webSearchActionRequests ?? fallbackUsage?.webSearchActionRequests,
+  );
   return {
     inputTokens: boundedModelTokenCount(primary?.inputTokens ?? fallbackUsage?.inputTokens),
     outputTokens: boundedModelTokenCount(primary?.outputTokens ?? fallbackUsage?.outputTokens),
     ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
     ...(webSearchRequests !== undefined ? { webSearchRequests } : {}),
+    ...(webSearchActionRequests !== undefined ? { webSearchActionRequests } : {}),
+  };
+}
+
+const MAX_REPAIR_DRAFT_JSON_CHARS = 16_384;
+
+function sanitizeDraftStrings(value: unknown, depth = 0): unknown {
+  if (depth > 16 || value === null || typeof value === 'boolean' || typeof value === 'number') {
+    return value;
+  }
+  if (typeof value === 'string') {
+    return redactCitedSnippet(value) ?? '';
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 64).map((item) => sanitizeDraftStrings(item, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>).slice(0, 64)) {
+      out[k] = sanitizeDraftStrings(v, depth + 1);
+    }
+    return out;
+  }
+  return null;
+}
+
+function projectDiscoveryV3RepairDraft<T>(
+  result: ModelResult<T>,
+  sanitizeWebSearchContent: boolean,
+): GenericOperationProjection {
+  const sanitizedData = sanitizeWebSearchContent
+    ? sanitizeDraftStrings(result.data)
+    : result.data;
+  const serialized = JSON.stringify(sanitizedData ?? null);
+  const draftJson =
+    serialized.length <= MAX_REPAIR_DRAFT_JSON_CHARS
+      ? serialized
+      : JSON.stringify({
+          truncatedDraft: serialized.slice(0, MAX_REPAIR_DRAFT_JSON_CHARS - 128),
+        });
+  const usage = knownUsage(undefined, result.usage);
+  const webSearch =
+    result.webSearch !== undefined
+      ? boundWebSearchProvenance(result.webSearch)
+      : undefined;
+  return projectGenericOperationResult({
+    kind: 'model',
+    schema: DISCOVERY_V3_REPAIR_DRAFT_SCHEMA,
+    data: {
+      draftJson,
+      provider: result.provider,
+      model: result.model,
+      ...(result.reportedModel !== undefined
+        ? { reportedModel: result.reportedModel }
+        : {}),
+      ...(result.modelResolutionSource !== undefined
+        ? { modelResolutionSource: result.modelResolutionSource }
+        : {}),
+      usage,
+      callCount: result.callCount ?? 1,
+      ...(webSearch !== undefined ? { webSearch } : {}),
+    },
+  });
+}
+
+function restoreDiscoveryV3RepairDraft<T>(
+  projection: GenericOperationProjection,
+): ModelResult<T> {
+  const raw = projection.data as {
+    draftJson: string;
+    provider: string;
+    model: string;
+    reportedModel?: string;
+    modelResolutionSource?: ModelResolutionSource;
+    usage?: ModelUsage;
+    callCount?: number;
+    webSearch?: ModelWebSearchProvenance;
+  };
+  return {
+    data: JSON.parse(raw.draftJson) as T,
+    provider: raw.provider,
+    model: raw.model,
+    ...(raw.reportedModel !== undefined ? { reportedModel: raw.reportedModel } : {}),
+    ...(raw.modelResolutionSource !== undefined
+      ? { modelResolutionSource: raw.modelResolutionSource }
+      : {}),
+    ...(raw.usage !== undefined ? { usage: raw.usage } : {}),
+    ...(raw.callCount !== undefined ? { callCount: raw.callCount } : {}),
+    ...(raw.webSearch !== undefined
+      ? { webSearch: boundWebSearchProvenance(raw.webSearch) }
+      : {}),
   };
 }
 
@@ -113,12 +221,16 @@ export function discoveryV3ModelProvider(input: {
     const workerAttempt = scope.workerAttempt ?? 1;
     const claim = await scope.store.claim(scope.command, operation, workerAttempt);
     if (claim.status === 'REPLAY' && claim.result && claim.resultSha256 && context.durableResultSchema) {
-      const result = restoreModelResultFromReplay(context.durableResultSchema, claim.result) as ModelResult<T>;
+      const result = claim.result.schema === DISCOVERY_V3_REPAIR_DRAFT_SCHEMA
+        ? restoreDiscoveryV3RepairDraft<T>(claim.result)
+        : (restoreModelResultFromReplay(context.durableResultSchema, claim.result) as ModelResult<T>);
       scope.onResult?.({ operation, operationId: claim.operationId, resultSha256: claim.resultSha256 });
       return result;
     }
     if (claim.status !== 'CLAIMED') throw new DiscoveryV3OperationError('DISCOVERY_V3_OPERATION_UNRESOLVED');
-    const readbackRuntime = input.settlementReadback;
+    // Existing gateway token reconciliation skips vendorWebSearch calls cleanly without error or blocking.
+    const skipGatewayReadback = outbound.vendorWebSearch !== undefined;
+    const readbackRuntime = skipGatewayReadback ? undefined : input.settlementReadback;
     const target = { command: scope.command, operation, operationId: claim.operationId };
     let readbackWire: ReturnType<typeof prepareDiscoveryV3GatewayWire> | undefined;
     const readEvidence = (usage: ModelUsage | undefined) => readbackRuntime && readbackWire?.dispatched
@@ -128,11 +240,12 @@ export function discoveryV3ModelProvider(input: {
     const settle = async (
       outcome: 'SUCCEEDED' | 'FAILED' | 'UNKNOWN', usage?: ModelUsage, model?: string,
       result?: GenericOperationProjection, notBilled = false, evidence?: DiscoveryV3GatewayEvidence,
+      webSearch?: ModelWebSearchProvenance,
     ) => {
       const counts = knownUsage(evidence, usage);
       const reportedUsd = readbackWire ? undefined : usage?.costUsd;
       const reportedMicros = typeof reportedUsd === 'number' && reportedUsd >= 0 ? Math.round(reportedUsd * 1_000_000) : NaN;
-      const estimatedMicros = microusdFromTokens(counts, { model: model ?? readbackWire?.binding.alias });
+      const estimatedMicros = microusdFromTokens(counts, { model: model ?? readbackWire?.binding.alias ?? outbound.model });
       const gatewayCost = evidence && discoveryV3GatewayReportedCost(evidence);
       let cost: DiscoveryV3Cost;
       if (gatewayCost) {
@@ -153,30 +266,17 @@ export function discoveryV3ModelProvider(input: {
         cost = { basis: 'UNKNOWN' };
       }
       await persistDiscoveryV3WireReceipt(scope, operation, claim, {
-        outcome, usage: counts, model: model ?? readbackWire?.binding.alias, result, cost,
+        outcome, usage: counts, ...(webSearch !== undefined ? { webSearch } : {}),
+        model: model ?? readbackWire?.binding.alias ?? outbound.model, result, cost,
       });
     };
     let signal: AbortSignal;
     try {
       await input.authorize();
       if (readbackRuntime && provider instanceof OpenAICompatibleProvider) {
-        readbackWire = prepareDiscoveryV3GatewayWire(readbackRuntime, target, (fingerprintCredential) => {
-          const route = provider.discoveryV3GatewayRoute(
-            callContext,
-            outbound.model,
-            maxTokens,
-            fingerprintCredential,
-            outbound.vendorWebSearch !== undefined,
-          );
-          return outbound.vendorWebSearch
-            ? {
-                ...route,
-                maxWebSearchRequests:
-                  outbound.vendorWebSearch.maxSearches ??
-                  resolveDefaultVendorWebSearchMaxCalls(),
-              }
-            : route;
-        });
+        readbackWire = prepareDiscoveryV3GatewayWire(readbackRuntime, target, (fingerprintCredential) =>
+          provider.discoveryV3GatewayRoute(callContext, outbound.model, maxTokens, fingerprintCredential),
+        );
       }
       const authorizationStarted = performance.now();
       const remaining = await scope.store.authorizeSend(scope.command, operation, claim, workerAttempt, readbackWire?.binding);
@@ -198,28 +298,46 @@ export function discoveryV3ModelProvider(input: {
       const knownReply = error instanceof ProviderOutputError &&
         !(error instanceof ProviderOutputUnresolvedError) && !(error instanceof ProviderTransportError);
       const definite = definiteModelFailureCode(error);
+      const preWireWebSearchDenial = error instanceof VendorWebSearchError;
       const usage = error instanceof ProviderOutputError ? error.usage : undefined;
-      const notBilled = (readbackWire && !readbackWire.dispatched) || definite === 'MODEL_PROVIDER_CONNECTION_NOT_ESTABLISHED';
+      const failedWebSearch = error instanceof ProviderOutputError ? error.webSearch : undefined;
+      const notBilled =
+        preWireWebSearchDenial ||
+        (readbackWire && !readbackWire.dispatched) ||
+        definite === 'MODEL_PROVIDER_CONNECTION_NOT_ESTABLISHED';
       const evidence = notBilled ? undefined : await readEvidence(usage);
       await settle(knownReply || definite || notBilled ? 'FAILED' : 'UNKNOWN', usage,
         error instanceof ProviderOutputError ? error.model ?? outbound.model : outbound.model, undefined,
-        notBilled, evidence);
+        notBilled, evidence, failedWebSearch);
       throw error;
     }
     const evidence = await readEvidence(result.usage);
     let projection: GenericOperationProjection | undefined;
+    let returnedResult = result;
     if (context.durableResultSchema) {
       try {
         projection = projectModelResultForReplay(context.durableResultSchema, result);
       } catch {
-        // A repair must be reproducible from the original bounded answer.
-        await settle('FAILED', result.usage, result.model, undefined, false, evidence);
-        throw new DiscoveryV3OperationError('DISCOVERY_V3_OPERATION_INVALID');
+        // R3: On ordinal=1 of generateStructured, persist a bounded repair draft so RouterModelGateway
+        // can run its single bounded schema/task-gate repair (ordinal=2) instead of aborting early.
+        if (method === 'generateStructured' && operation.ordinal === 1) {
+          try {
+            projection = projectDiscoveryV3RepairDraft(result, outbound.vendorWebSearch !== undefined);
+            returnedResult = restoreDiscoveryV3RepairDraft<T>(projection);
+          } catch {
+            await settle('FAILED', result.usage, result.model, undefined, false, evidence, result.webSearch);
+            throw new DiscoveryV3OperationError('DISCOVERY_V3_OPERATION_INVALID');
+          }
+        } else {
+          // A repair must be reproducible from the original bounded answer.
+          await settle('FAILED', result.usage, result.model, undefined, false, evidence, result.webSearch);
+          throw new DiscoveryV3OperationError('DISCOVERY_V3_OPERATION_INVALID');
+        }
       }
     }
-    await settle('SUCCEEDED', result.usage, result.model, projection, false, evidence);
+    await settle('SUCCEEDED', returnedResult.usage, returnedResult.model, projection, false, evidence, returnedResult.webSearch);
     if (projection) scope.onResult?.({ operation, operationId: claim.operationId, resultSha256: projection.digest });
-    return result;
+    return returnedResult;
   }
 
   return {

@@ -4,8 +4,7 @@ import { DiscoveryV3OperationError, type DiscoveryV3OperationInput, type Discove
 import type { DiscoveryV3Dispatch } from '../runtime/discovery-v3-dispatch-contract';
 import type { DiscoveryV3GatewayCredentialFingerprint, DiscoveryV3GatewayEvidence, DiscoveryV3GatewayReadbackBinding, DiscoveryV3GatewayRoute } from './discovery-v3-gateway-contract';
 import { canonicalGatewayCredential, gatewayCredentialsAreDistinct } from './gateway-credential-boundary';
-import { expectedGatewayQuotaBounds } from './model-token-cost';
-import { boundedModelTokenCount, boundedWebSearchCount } from './model-usage-boundary';
+import { boundedModelTokenCount } from './model-usage-boundary';
 import {
   NEW_API_REQUEST_BOUND_RESOLVER_ID,
   type NewApiRequestBoundSettlementReceipt,
@@ -55,7 +54,6 @@ function operationKey(target: ReadbackTarget, route: DiscoveryV3GatewayRoute): s
   return createHash('sha256').update(JSON.stringify([
     'discovery-v3-gateway-wire/v1', ...operationBindingFields(target),
     route.gatewayOrigin, route.alias, route.protocol, route.maxOutputTokens, route.credentialSha256,
-    ...(route.maxWebSearchRequests !== undefined ? [route.maxWebSearchRequests] : []),
   ])).digest('hex');
 }
 
@@ -131,7 +129,6 @@ function gatewayEvidence(
   return {
     requestId: receipt.requestId, alias: binding.alias, protocol: binding.protocol, channelId: receipt.channelId,
     quotaPoints: receipt.quota, inputTokens: receipt.inputTokens, outputTokens: receipt.outputTokens,
-    ...(receipt.webSearchRequests !== undefined ? { webSearchRequests: receipt.webSearchRequests } : {}),
     upstreamIdState: receipt.upstreamIdState, receiptSha256: receipt.receiptDigest,
     ...(receipt.actualCharge ? { actualCharge: receipt.actualCharge } : {}),
   };
@@ -151,31 +148,11 @@ export async function readDiscoveryV3GatewayEvidence(input: ReadbackTarget & {
   const identity = restoreSettlementWireIdentity(runtime.keyring, operationKey(input, binding), binding.identity);
   if (!identity) return undefined;
   try {
-    const knownInputTokens = boundedModelTokenCount(input.usage?.inputTokens);
-    const knownOutputTokens = boundedModelTokenCount(input.usage?.outputTokens);
-    const knownWebSearchRequests = boundedWebSearchCount(input.usage?.webSearchRequests);
-    const quotaBounds = binding.maxWebSearchRequests !== undefined
-      ? expectedGatewayQuotaBounds({
-          model: binding.alias,
-          inputTokens: knownInputTokens,
-          outputTokens: knownOutputTokens,
-          webSearchRequests: knownWebSearchRequests,
-          maxWebSearchRequests: binding.maxWebSearchRequests,
-          maxOutputTokens: binding.maxOutputTokens,
-        })
-      : undefined;
     const readback = await runtime.resolver.resolve({
       profile: 'discovery-v3', requestId: identity.requestId, nonce: identity.nonce,
       alias: binding.alias, protocol: binding.protocol,
-      usage: {
-        inputTokens: knownInputTokens,
-        outputTokens: knownOutputTokens,
-        ...(knownWebSearchRequests !== undefined ? { webSearchRequests: knownWebSearchRequests } : {}),
-      },
-      maxOutputTokens: binding.maxOutputTokens,
-      ...(quotaBounds ? { minimumQuotaPoints: quotaBounds.minimumQuotaPoints } : {}),
-      maximumQuotaPoints: quotaBounds ? Math.max(1, quotaBounds.maximumQuotaPoints) : 1_000_000_000,
-      maximumProbeCount: 1,
+      usage: { inputTokens: boundedModelTokenCount(input.usage?.inputTokens), outputTokens: boundedModelTokenCount(input.usage?.outputTokens) },
+      maxOutputTokens: binding.maxOutputTokens, maximumQuotaPoints: 1_000_000_000, maximumProbeCount: 1,
       signal: input.signal,
       probeAuthority: {
         claim: () => store.claimModelReadbackProbe(command, operation, operationId, binding, input.probeSequence),

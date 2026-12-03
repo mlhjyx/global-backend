@@ -16,10 +16,7 @@ export function boundedWebSearchCount(value: unknown): number | undefined {
 export interface OpenAICompatUsage {
   prompt_tokens?: number;
   completion_tokens?: number;
-  input_tokens?: number;
-  output_tokens?: number;
   prompt_tokens_details?: { cached_tokens?: number };
-  input_tokens_details?: { cached_tokens?: number };
   prompt_cache_hit_tokens?: number;
   cache_read_input_tokens?: number;
 }
@@ -30,7 +27,6 @@ export function extractCachedInputTokens(
   if (!usage) return undefined;
   return boundedModelTokenCount(
     usage.prompt_tokens_details?.cached_tokens ??
-      usage.input_tokens_details?.cached_tokens ??
       usage.prompt_cache_hit_tokens ??
       usage.cache_read_input_tokens,
   );
@@ -41,15 +37,18 @@ export function boundedModelUsage(usage: ModelUsage): ModelUsage {
   const {
     cachedInputTokens: rawCachedInputTokens,
     webSearchRequests: rawWebSearchRequests,
+    webSearchActionRequests: rawWebSearchActionRequests,
     ...rest
   } = usage;
   const cachedInputTokens = boundedModelTokenCount(rawCachedInputTokens);
   const webSearchRequests = boundedWebSearchCount(rawWebSearchRequests);
+  const webSearchActionRequests = boundedWebSearchCount(rawWebSearchActionRequests);
   return {
     ...rest,
     inputTokens: boundedModelTokenCount(usage.inputTokens),
     outputTokens: boundedModelTokenCount(usage.outputTokens),
     ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
     ...(webSearchRequests !== undefined ? { webSearchRequests } : {}),
+    ...(webSearchActionRequests !== undefined ? { webSearchActionRequests } : {}),
   };
 }

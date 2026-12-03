@@ -56,6 +56,7 @@ import {
 } from "./provider-wire-helpers";
 import {
   assertVendorWebSearchPromptSafe,
+  assertVendorWebSearchTextSafe,
   buildAnthropicMessagesWebSearchTool,
   buildOpenAIResponsesWebSearchFields,
   parseAnthropicMessagesWebSearch,
@@ -65,8 +66,8 @@ import {
   VendorWebSearchError,
   type ResolvedVendorWebSearchConfig,
   type ResolvedVendorWebSearchDomainFilters,
-  type VendorWebSearchTransport,
 } from "../vendor-web-search";
+import type { VerifiedVendorWebSearchModelSpec } from "../model-transports";
 
 /**
  * The application still has one gateway credential and one logical model name.
@@ -111,8 +112,8 @@ export interface OpenAICompatConfig {
   embedModel?: string;
   /** Optional, explicit protocol override for models that have passed a protocol probe. */
   modelTransports?: Readonly<Record<string, GatewayModelTransport>>;
-  /** Explicit protocol map for calls opting into vendor built-in web search (WP1). */
-  webSearchModelTransports?: Readonly<Record<string, VendorWebSearchTransport>>;
+  /** Live-verified model capability map for calls opting into vendor built-in web search (WP1). */
+  webSearchModels?: Readonly<Record<string, VerifiedVendorWebSearchModelSpec>>;
   /**
    * Stream chat-completions calls (SSE) and reassemble the result.
    * Long non-streamed generations are cut by proxies with ~100 s idle limits.
@@ -308,10 +309,10 @@ export class OpenAICompatibleProvider implements ModelProvider {
       ...(cfg.modelTransports
         ? { modelTransports: Object.freeze({ ...cfg.modelTransports }) }
         : {}),
-      ...(cfg.webSearchModelTransports
+      ...(cfg.webSearchModels
         ? {
-            webSearchModelTransports: Object.freeze({
-              ...cfg.webSearchModelTransports,
+            webSearchModels: Object.freeze({
+              ...cfg.webSearchModels,
             }),
           }
         : {}),
@@ -344,12 +345,11 @@ export class OpenAICompatibleProvider implements ModelProvider {
   discoveryV3GatewayRoute(
     context: AiContext, requestedModel: string | undefined, maxOutputTokens: number,
     fingerprintCredential: DiscoveryV3GatewayCredentialFingerprint,
-    vendorWebSearch = false,
   ): DiscoveryV3GatewayRoute {
     const alias = requestedModel ?? this.cfg.model;
     const credential = resolveTenantGatewayApiKey(this.cfg.apiKey, this.cfg.tenantApiKeys, context.workspaceId);
     return {
-      alias, protocol: this.transportFor(alias, vendorWebSearch), maxOutputTokens, gatewayOrigin: new URL(this.cfg.baseUrl).origin,
+      alias, protocol: this.transportFor(alias), maxOutputTokens, gatewayOrigin: new URL(this.cfg.baseUrl).origin,
       credentialSha256: fingerprintCredential(credential),
     };
   }
@@ -406,7 +406,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
     const hasWebSearch = input.vendorWebSearch !== undefined;
     const transport = this.transportFor(model, hasWebSearch);
     if (hasWebSearch) {
-      assertVendorWebSearchPromptSafe(input.system, input.prompt);
+      assertVendorWebSearchPromptSafe(input.system, input.prompt, input.schema);
     }
     const system =
       transport === "anthropic-messages"
@@ -457,7 +457,11 @@ export class OpenAICompatibleProvider implements ModelProvider {
           ? "STRUCTURED_OUTPUT_EMPTY_TRUNCATED"
           : "STRUCTURED_OUTPUT_EMPTY",
         usage,
-        { provider: this.id, ...provenance },
+        {
+          provider: this.id,
+          ...provenance,
+          ...(webSearch !== undefined ? { webSearch } : {}),
+        },
       );
     }
     // 剥 markdown 围栏（真机实证：glm-5.2 在 json_object 模式下仍偶发 ```json…``` 包裹）。
@@ -477,6 +481,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
         throw new ProviderOutputError("STRUCTURED_OUTPUT_TRUNCATED", usage, {
           provider: this.id,
           ...provenance,
+          ...(webSearch !== undefined ? { webSearch } : {}),
         });
       }
       // ② 非截断的解析失败（模型返回非 JSON 文本）。原始文本和
@@ -484,7 +489,12 @@ export class OpenAICompatibleProvider implements ModelProvider {
       throw new ProviderOutputError(
         `${this.id} ${model}: structured output is not valid JSON`,
         usage,
-        { provider: this.id, ...provenance, reasonCode: "STRUCTURED_OUTPUT_NOT_JSON" },
+        {
+          provider: this.id,
+          ...provenance,
+          reasonCode: "STRUCTURED_OUTPUT_NOT_JSON",
+          ...(webSearch !== undefined ? { webSearch } : {}),
+        },
       );
     }
   }
@@ -895,29 +905,37 @@ export class OpenAICompatibleProvider implements ModelProvider {
     hasVendorWebSearch = false,
   ): GatewayModelTransport {
     if (hasVendorWebSearch) {
-      const searchTransport = this.cfg.webSearchModelTransports?.[model];
-      if (!searchTransport) {
+      const spec = this.cfg.webSearchModels?.[model];
+      if (!spec) {
         throw new VendorWebSearchError(
           "VENDOR_WEB_SEARCH_MODEL_UNSUPPORTED_INVALID",
           model,
         );
       }
-      return searchTransport;
+      return spec.transport;
     }
     return this.cfg.modelTransports?.[model] ?? "openai-chat-completions";
   }
 
   private prepareVendorWebSearch(
+    model: string,
     config: VendorWebSearchConfig | undefined,
-    transport: VendorWebSearchTransport,
     ctx: AiContext | undefined,
   ):
     | {
+        readonly spec: VerifiedVendorWebSearchModelSpec;
         readonly resolved: ResolvedVendorWebSearchConfig;
         readonly filters: ResolvedVendorWebSearchDomainFilters;
       }
     | undefined {
     if (!config) return undefined;
+    const spec = this.cfg.webSearchModels?.[model];
+    if (!spec) {
+      throw new VendorWebSearchError(
+        "VENDOR_WEB_SEARCH_MODEL_UNSUPPORTED_INVALID",
+        model,
+      );
+    }
     const maxSearches =
       config.maxSearches ?? resolveDefaultVendorWebSearchMaxCalls();
     if (
@@ -931,7 +949,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
         "vendorWebSearch.maxSearches must be an integer between 1 and 10",
       );
     }
-    const toolChoice = config.toolChoice ?? "auto";
+    const toolChoice = config.toolChoice ?? "required";
     if (toolChoice !== "auto" && toolChoice !== "required") {
       throw new VendorWebSearchError(
         "VENDOR_WEB_SEARCH_CONFIG_INVALID",
@@ -941,9 +959,10 @@ export class OpenAICompatibleProvider implements ModelProvider {
     const filters = resolveVendorWebSearchDomainFilters(
       config,
       ctx?.vendorWebSearchSuspendedDomains ?? [],
-      transport,
+      spec.transport,
     );
     return {
+      spec,
       resolved: {
         maxSearches,
         toolChoice,
@@ -1858,34 +1877,40 @@ export class OpenAICompatibleProvider implements ModelProvider {
     model?: string;
   }> {
     const webSearchPrep = this.prepareVendorWebSearch(
+      opts.model,
       opts.vendorWebSearch,
-      "openai-responses",
       ctx,
     );
     const webSearchWire = webSearchPrep
       ? buildOpenAIResponsesWebSearchFields(
           webSearchPrep.resolved,
           webSearchPrep.filters,
+          webSearchPrep.spec.supportsForcedToolChoice,
         )
       : undefined;
+    const requestBody = JSON.stringify({
+      model: opts.model,
+      // New API transparently forwards the standard Responses message form.
+      input: messages,
+      max_output_tokens: opts.maxTokens,
+      ...wireTemperatureField(opts.model, opts.temperature, 0.2),
+      ...(opts.json ? { text: { format: { type: "json_object" } } } : {}),
+      ...(opts.reasoningEffort
+        ? { reasoning: { effort: opts.reasoningEffort } }
+        : {}),
+      ...(webSearchWire ?? {}),
+    });
+    if (webSearchPrep) {
+      // B6: scan the exact final outbound wire payload (including JSON Schema in messages).
+      assertVendorWebSearchTextSafe(requestBody);
+    }
     const res = await this.fetchCompletion(
       `${this.cfg.baseUrl}/responses`,
       {
         method: "POST",
         headers: this.headers(ctx),
         signal: this.requestSignal(opts.signal),
-        body: JSON.stringify({
-          model: opts.model,
-          // New API transparently forwards the standard Responses message form.
-          input: messages,
-          max_output_tokens: opts.maxTokens,
-          ...wireTemperatureField(opts.model, opts.temperature, 0.2),
-          ...(opts.json ? { text: { format: { type: "json_object" } } } : {}),
-          ...(opts.reasoningEffort
-            ? { reasoning: { effort: opts.reasoningEffort } }
-            : {}),
-          ...(webSearchWire ?? {}),
-        }),
+        body: requestBody,
       },
       ctx,
       opts.model,
@@ -1902,7 +1927,11 @@ export class OpenAICompatibleProvider implements ModelProvider {
       }[];
       output_text?: string;
       status?: string;
-      usage?: OpenAICompatUsage;
+      usage?: {
+        input_tokens?: number;
+        output_tokens?: number;
+        input_tokens_details?: { cached_tokens?: number };
+      };
       model?: string;
     }>(res, opts.model);
     const nestedContent = (json.output ?? [])
@@ -1915,16 +1944,23 @@ export class OpenAICompatibleProvider implements ModelProvider {
     const webSearch = webSearchPrep
       ? parseOpenAIResponsesWebSearch(
           json.output,
-          webSearchPrep.filters.effectiveBlockedDomains,
+          webSearchPrep.filters.responseDomainPolicy,
+          webSearchPrep.resolved.maxSearches,
         )
       : undefined;
-    const cachedInputTokens = extractCachedInputTokens(json.usage);
+    // B7: keep ordinary non-web-search Responses usage identical to baseline 7c8d8bef.
+    const cachedInputTokens = webSearchPrep
+      ? boundedModelTokenCount(json.usage?.input_tokens_details?.cached_tokens)
+      : undefined;
     const bodyUsage: ModelUsage = {
       inputTokens: json.usage?.input_tokens,
       outputTokens: json.usage?.output_tokens,
       ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
       ...(webSearch !== undefined
-        ? { webSearchRequests: webSearch.webSearchRequests }
+        ? {
+            webSearchRequests: webSearch.webSearchRequests,
+            webSearchActionRequests: webSearch.searchActionRequests,
+          }
         : {}),
     };
     const usage = boundedModelUsage(bodyUsage);
@@ -1938,25 +1974,37 @@ export class OpenAICompatibleProvider implements ModelProvider {
       undefined,
       substitutes,
     );
+    const provenance = {
+      provider: this.id,
+      ...resolutionProvenance(
+        opts.model,
+        reportedModel,
+        "openai-responses",
+        substitutes,
+      ),
+    };
     if (json.status !== "completed") {
-      const provenance = {
-        provider: this.id,
-        ...resolutionProvenance(
-          opts.model,
-          reportedModel,
-          "openai-responses",
-          substitutes,
-        ),
-      };
       // `incomplete` is about this answer (output limit, content filter);
       // `failed`, `cancelled` and anything else are the upstream failing.
       if (json.status === "incomplete") {
         throw new ProviderOutputError("RESPONSES_STATUS_INVALID", usage, {
           ...provenance,
           reasonCode: "RESPONSES_INCOMPLETE",
+          ...(webSearch !== undefined ? { webSearch } : {}),
         });
       }
-      throw new ProviderTransportError("RESPONSES_STATUS_INVALID", usage, provenance);
+      throw new ProviderTransportError("RESPONSES_STATUS_INVALID", usage, {
+        ...provenance,
+        ...(webSearch !== undefined ? { webSearch } : {}),
+      });
+    }
+    // B1: when vendor web search was requested, a response with zero completed search executions fails closed.
+    if (webSearch !== undefined && webSearch.webSearchRequests < 1) {
+      throw new ProviderOutputError("VENDOR_WEB_SEARCH_NOT_EXECUTED", usage, {
+        ...provenance,
+        reasonCode: "VENDOR_WEB_SEARCH_NOT_EXECUTED",
+        webSearch,
+      });
     }
     return {
       content: nestedContent || json.output_text || "",
@@ -2000,8 +2048,8 @@ export class OpenAICompatibleProvider implements ModelProvider {
       );
     }
     const webSearchPrep = this.prepareVendorWebSearch(
+      opts.model,
       opts.vendorWebSearch,
-      "anthropic-messages",
       ctx,
     );
     const webSearchTool = webSearchPrep
@@ -2012,19 +2060,25 @@ export class OpenAICompatibleProvider implements ModelProvider {
       : undefined;
     const controls = buildAnthropicMessagesControlFields({
       ...opts,
-      ...(webSearchTool ? { webSearchTool } : {}),
+      ...(webSearchTool
+        ? {
+            webSearchTool,
+            webSearchSupportsForcedToolChoice:
+              webSearchPrep?.spec.supportsForcedToolChoice,
+          }
+        : {}),
     });
     const autoToolChoice = controls.tool_choice?.type === "auto";
     const systemInstructions = messages
       .filter((message) => message.role === "system")
       .map((message) => message.content)
       .filter(Boolean);
-    if (webSearchPrep?.resolved.toolChoice === "required") {
+    if (webSearchPrep) {
       systemInstructions.push(
-        "You must use the web_search tool before producing your final answer.",
+        "You must use the web_search tool at least once before producing your final answer.",
       );
     }
-    if (autoToolChoice) {
+    if (opts.outputSchema && (autoToolChoice || webSearchPrep)) {
       systemInstructions.push(
         "You must call the json tool exactly once to return the result. Put the entire result in the tool input.",
       );
@@ -2038,19 +2092,24 @@ export class OpenAICompatibleProvider implements ModelProvider {
         role: message.role === "assistant" ? "assistant" : "user",
         content: message.content,
       }));
+    const requestBody = JSON.stringify({
+      model: opts.model,
+      ...(system ? { system } : {}),
+      messages: conversation,
+      max_tokens: opts.maxTokens,
+      ...controls,
+    });
+    if (webSearchPrep) {
+      // B6: scan the exact final outbound wire payload (including Anthropic tools & input_schema).
+      assertVendorWebSearchTextSafe(requestBody);
+    }
     const res = await this.fetchCompletion(
       `${this.cfg.baseUrl}/messages`,
       {
         method: "POST",
         headers: this.headers(ctx, "x-api-key", { "anthropic-version": "2023-06-01" }),
         signal: this.requestSignal(opts.signal),
-        body: JSON.stringify({
-          model: opts.model,
-          ...(system ? { system } : {}),
-          messages: conversation,
-          max_tokens: opts.maxTokens,
-          ...controls,
-        }),
+        body: requestBody,
       },
       ctx,
       opts.model,
@@ -2076,14 +2135,18 @@ export class OpenAICompatibleProvider implements ModelProvider {
       ? parseAnthropicMessagesWebSearch(
           blocks,
           json.usage?.server_tool_use,
-          webSearchPrep.filters.effectiveBlockedDomains,
+          webSearchPrep.filters.responseDomainPolicy,
+          webSearchPrep.resolved.maxSearches,
         )
       : undefined;
     const bodyUsage: ModelUsage = {
       inputTokens: ctx && currentDiscoveryV3OperationScope(ctx) ? anthropicInputTokens(json.usage) : json.usage?.input_tokens,
       outputTokens: json.usage?.output_tokens,
       ...(webSearch !== undefined
-        ? { webSearchRequests: webSearch.webSearchRequests }
+        ? {
+            webSearchRequests: webSearch.webSearchRequests,
+            webSearchActionRequests: webSearch.searchActionRequests,
+          }
         : {}),
     };
     const usage = boundedModelUsage(bodyUsage);
@@ -2097,30 +2160,31 @@ export class OpenAICompatibleProvider implements ModelProvider {
       undefined,
       substitutes,
     );
+    const provenance = {
+      provider: this.id,
+      ...resolutionProvenance(
+        opts.model,
+        reportedModel,
+        "anthropic-messages",
+        substitutes,
+      ),
+    };
     if (
       json.stop_reason === "max_tokens" ||
       json.stop_reason === "model_context_window_exceeded"
     ) {
       throw new ProviderOutputError("ANTHROPIC_OUTPUT_TRUNCATED", usage, {
-        provider: this.id,
-        ...resolutionProvenance(
-          opts.model,
-          reportedModel,
-          "anthropic-messages",
-          substitutes,
-        ),
+        ...provenance,
+        ...(webSearch !== undefined ? { webSearch } : {}),
       });
     }
-    if (json.stop_reason === "pause_turn") {
+    // B7: only classify `pause_turn` as `ANTHROPIC_PAUSE_TURN` on the web-search branch;
+    // ordinary non-web-search calls retain baseline `ANTHROPIC_STOP_REASON_INVALID`.
+    if (webSearchPrep && json.stop_reason === "pause_turn") {
       throw new ProviderOutputError("ANTHROPIC_PAUSE_TURN", usage, {
         reasonCode: "ANTHROPIC_PAUSE_TURN",
-        provider: this.id,
-        ...resolutionProvenance(
-          opts.model,
-          reportedModel,
-          "anthropic-messages",
-          substitutes,
-        ),
+        ...provenance,
+        ...(webSearch !== undefined ? { webSearch } : {}),
       });
     }
     if (
@@ -2129,13 +2193,16 @@ export class OpenAICompatibleProvider implements ModelProvider {
       !(opts.outputSchema && json.stop_reason === "tool_use")
     ) {
       throw new ProviderOutputError("ANTHROPIC_STOP_REASON_INVALID", usage, {
-        provider: this.id,
-        ...resolutionProvenance(
-          opts.model,
-          reportedModel,
-          "anthropic-messages",
-          substitutes,
-        ),
+        ...provenance,
+        ...(webSearch !== undefined ? { webSearch } : {}),
+      });
+    }
+    // B1: when vendor web search was requested, a response without confirmed executed searches fails closed.
+    if (webSearch !== undefined && webSearch.webSearchRequests < 1) {
+      throw new ProviderOutputError("VENDOR_WEB_SEARCH_NOT_EXECUTED", usage, {
+        reasonCode: "VENDOR_WEB_SEARCH_NOT_EXECUTED",
+        ...provenance,
+        webSearch,
       });
     }
     const toolOutput = blocks
@@ -2149,7 +2216,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
         .map((item) => item.text ?? "")
         .join("");
     const allowsTextOutput =
-      autoToolChoice &&
+      (autoToolChoice || Boolean(webSearchPrep)) &&
       json.stop_reason !== "tool_use" &&
       !blocks.some((item) => item.type === "tool_use");
     // Keep the missing-tool error for non-JSON text. Schema validation remains with the caller.
@@ -2163,13 +2230,8 @@ export class OpenAICompatibleProvider implements ModelProvider {
         usage,
         {
           reasonCode: "ANTHROPIC_TOOL_OUTPUT_MISSING",
-          provider: this.id,
-          ...resolutionProvenance(
-            opts.model,
-            reportedModel,
-            "anthropic-messages",
-            substitutes,
-          ),
+          ...provenance,
+          ...(webSearch !== undefined ? { webSearch } : {}),
         },
       );
     }

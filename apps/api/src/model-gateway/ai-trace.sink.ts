@@ -3,6 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { microusdFromTokens } from './model-token-cost';
 import type { ModelWebSearchProvenance } from './types';
+import { boundWebSearchProvenance } from './vendor-web-search';
 
 export interface TraceEntry {
   workspaceId: string;
@@ -19,9 +20,11 @@ export interface TraceEntry {
   outputTokens?: number;
   /** Prompt Cache 命中的输入 token 数（记入 ai_trace.meta 供缓存命中率观测）。 */
   cachedInputTokens?: number;
-  /** 厂商内置联网搜索实发次数（用于按次计费结算与核账）。 */
+  /** 厂商内置联网搜索实发完成次数（用于成本估算统计与审计）。 */
   webSearchRequests?: number;
-  /** 厂商内置联网搜索返回的引用与候选来源 URL（不含网页正文）。 */
+  /** 厂商内置联网搜索中 action=search 的完成次数（区别于 open_page / find_in_page）。 */
+  webSearchActionRequests?: number;
+  /** 厂商内置联网搜索返回的引用与候选来源线索 URL（不含网页正文）。 */
   webSearch?: ModelWebSearchProvenance;
   costUsd?: number;
   correlationId?: string;
@@ -155,21 +158,35 @@ export class AiTraceSink {
       entry.cachedInputTokens > 0
         ? { cachedInputTokens: entry.cachedInputTokens }
         : undefined;
-    const effectiveWebSearchRequests =
-      entry.webSearch?.webSearchRequests ?? entry.webSearchRequests;
-    const webSearchMeta =
-      entry.webSearch !== undefined ||
-      (typeof effectiveWebSearchRequests === 'number' &&
-        Number.isSafeInteger(effectiveWebSearchRequests) &&
-        effectiveWebSearchRequests >= 0)
-        ? {
-            webSearch: {
-              webSearchRequests: effectiveWebSearchRequests ?? 0,
-              citations: entry.webSearch?.citations ?? [],
-              sources: entry.webSearch?.sources ?? [],
-            },
-          }
+    const boundedWebSearch =
+      entry.webSearch !== undefined
+        ? boundWebSearchProvenance(entry.webSearch)
         : undefined;
+    const effectiveWebSearchRequests =
+      boundedWebSearch?.webSearchRequests ?? entry.webSearchRequests;
+    const effectiveSearchActionRequests =
+      boundedWebSearch?.searchActionRequests ?? entry.webSearchActionRequests;
+    const webSearchMeta =
+      boundedWebSearch !== undefined
+        ? { webSearch: boundedWebSearch }
+        : typeof effectiveWebSearchRequests === 'number' &&
+            Number.isSafeInteger(effectiveWebSearchRequests) &&
+            effectiveWebSearchRequests >= 0
+          ? {
+              webSearch: {
+                evidenceRole: 'clue_only' as const,
+                webSearchRequests: effectiveWebSearchRequests,
+                searchActionRequests:
+                  typeof effectiveSearchActionRequests === 'number' &&
+                  Number.isSafeInteger(effectiveSearchActionRequests) &&
+                  effectiveSearchActionRequests >= 0
+                    ? effectiveSearchActionRequests
+                    : effectiveWebSearchRequests,
+                citations: [],
+                sources: [],
+              },
+            }
+          : undefined;
     void this.prisma
       .withWorkspace(entry.workspaceId, async (tx) => {
         const settled = settledCost(entry);
@@ -220,6 +237,20 @@ export class AiTraceSink {
                 ...(settled.costSource ? { costSource: settled.costSource } : {}),
                 ...(typeof effectiveWebSearchRequests === 'number'
                   ? { webSearchRequests: effectiveWebSearchRequests }
+                  : {}),
+                ...(typeof effectiveSearchActionRequests === 'number'
+                  ? { searchActionRequests: effectiveSearchActionRequests }
+                  : {}),
+                ...(boundedWebSearch?.exceededMaxSearches
+                  ? {
+                      exceededMaxSearches: true,
+                      ...(boundedWebSearch.configuredMaxSearches !== undefined
+                        ? {
+                            configuredMaxSearches:
+                              boundedWebSearch.configuredMaxSearches,
+                          }
+                        : {}),
+                    }
                   : {}),
                 ...(entry.runId ? { runId: entry.runId } : {}),
                 ...(entry.status !== 'OK' ? { status: entry.status } : {}),
