@@ -128,6 +128,14 @@ function cleanedBodyHtml(html: string): string {
     .replace(/<(script|style|noscript|svg|template|nav|header|footer|aside)\b[^>]*>[\s\S]*?<\/\1>/giu, ' ');
 }
 
+export function extractCompanyAboutText(html: string): string {
+  const blocks = cleanedBodyHtml(html).match(/<(h[1-6]|p)\b[^>]*>[\s\S]*?<\/\1>/giu) ?? [];
+  const text = blocks.map(block => decodeHtmlEntities(block.replace(/<[^>]+>/gu, ' ')).replace(/\s+/gu, ' ').trim())
+    .filter(Boolean).join('\n').slice(0, MAX_VISIBLE_TEXT_CHARS);
+  // Keep the ordinary view too: some sites publish their narrative in divs instead of paragraphs.
+  return [text, extractSalesPageText(html)].filter(Boolean).join('\n');
+}
+
 export function extractSalesPageText(html: string): string {
   const body = cleanedBodyHtml(html);
   const flat = visibleTextFromBody(body);

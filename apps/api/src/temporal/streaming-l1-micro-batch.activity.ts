@@ -6,11 +6,13 @@ import { captureSalesEvidence, salesPageHash, validSalesEvidence } from '../shar
 import { confirmSalesPage, qualificationProductTerms, salesVocabulary, searchSalesEvidence } from '../discovery/streaming/fit-evidence';
 import { registryJobTargets } from '../discovery/streaming/registry-binding';
 import { freshDeliveryProfile, type DeliveryProfile, type SharedWebsiteFact } from './streaming-delivery-facts';
-import { companyRegistration, companyRegistryCountry, samePurchasingCompany,
-  type PurchasingGroupEvidence } from '../discovery/streaming/qualification-evidence';
+import { companyRegistration, companyRegistryCountry } from '../discovery/streaming/qualification-evidence';
 import {
   preferredCompanyCountry, registryManufacturingCodes, targetsDistributors, websiteLocationEvidence, websiteProductFacts,
 } from '../discovery/streaming/buyer-qualification';
+import { normalizeCompanyName } from '../discovery/identity';
+import { groupCheckHints } from '../discovery/streaming/buyer-group';
+import { recordBuyerBranches } from './streaming-buyer-branches';
 import { checkBuyerSources } from '../discovery/streaming/buyer-source-check';
 import { L1Stages, L1StageTimeout } from '../discovery/streaming/l1-stages';
 import type { Prisma } from '@prisma/client';
@@ -167,15 +169,8 @@ async function reserveL1Verification(tx: Prisma.TransactionClient, workspaceId: 
   if (reservations.length >= limit ||
     reservations.some(({ payload }) => isPlainRecord(payload) && (payload.companyId === companyId || payload.domain === domain))) return false;
   await appendRunEvent(tx as never, { workspaceId, runId, type: 'company_entered_stage',
-    payload: { stage, companyId, domain } });
+    payload: { stage, companyId, domain, ...(stage === 'l1_buyer_source' ? { operation: 'corporate_control' } : {}) } });
   return true;
-}
-
-function storedPurchasingGroup(value: unknown): PurchasingGroupEvidence | undefined {
-  if (!isPlainRecord(value) || typeof value.name !== 'string' || typeof value.country !== 'string' ||
-      typeof value.url !== 'string' || typeof value.quote !== 'string' || typeof value.observedAt !== 'string') return undefined;
-  return { name: value.name, country: value.country, url: value.url, quote: value.quote, observedAt: value.observedAt,
-    ...(typeof value.registrationNumber === 'string' ? { registrationNumber: value.registrationNumber } : {}) };
 }
 
 function resolveCompanyTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
@@ -459,6 +454,7 @@ async function extractSingleCompanyForMicroBatch(params: {
     }
     const approvedEvidence = historicalEvidence.filter(e => approvedHistory.has(e.url));
     const candidate: MicroBatchFitCandidate = {
+      buyerPage: salesPage,
       ...(salesPage ? { page: { url: salesPage.url, pageHash: salesPageHash(salesPage.text), observedAt: salesPage.fetchedAt } } : {}),
       currentEvidence, historicalEvidence: approvedEvidence, basis: resolved.sharedFactHit ? 'shared_profile' : 'current_page',
       hotHomepage: resolved.sharedFactHit && resolved.freshnessTier === 'hot' ? approvedEvidence : undefined,
@@ -569,7 +565,15 @@ export async function processStreamingL1MicroBatchHelper(
       const isImportedBuyer = await deps.detectImportedBuyer(tx, companyId, company.attributes);
       allowedEntries.push({ company, isImportedBuyer });
     }
-    return { icp, allowedEntries, previous: [...previous.values()] };
+    const runNames = new Set<string>();
+    if (icp && targetsDistributors(icp) && allowedEntries.length) {
+      const jobs = await tx.discoveryCompanyJob.findMany({ where: { workspaceId: args.workspaceId, runId: args.runId },
+        select: { canonicalCompanyId: true } });
+      const names = await tx.canonicalCompany.findMany({ where: { workspaceId: args.workspaceId,
+        id: { in: jobs.map(job => job.canonicalCompanyId) } }, select: { name: true } });
+      for (const c of names) runNames.add(normalizeCompanyName(c.name));
+    }
+    return { icp, allowedEntries, runNames, previous: [...previous.values()] };
   });
 
   if (!loaded.icp) throw new Error('STREAMING_L1_ICP_MISSING');
@@ -659,52 +663,19 @@ export async function processStreamingL1MicroBatchHelper(
           }
         }
       }
-      if (prep.effectiveDomain && fit.verdict === 'match') {
-        // Read previous matches under the run lock. A branch can finish before the
-        // company it identifies as its parent, including in a different micro-batch.
-        const matched = await tx.discoveryCompanyJob.findMany({
-          where: { workspaceId: args.workspaceId, runId: args.runId, verdictDeep: 'match',
-            canonicalCompanyId: { not: prep.company.id } },
-          select: { canonicalCompanyId: true },
-        });
-        const matchedIds = matched.map(job => job.canonicalCompanyId);
-        const siblings = await tx.canonicalCompany.findMany({
-          where: { workspaceId: args.workspaceId, id: { in: matchedIds } },
-          select: { id: true, name: true, domain: true, country: true, attributes: true },
-        });
-        const recorded = siblings.length ? await tx.runEvent.findMany({
-          where: { workspaceId: args.workspaceId, runId: args.runId, type: 'company_done',
-            AND: [{ payload: { path: ['stage'], equals: 'l1_extract_fit' } }, { payload: { path: ['verdict'], equals: 'match' } }] },
-          select: { payload: true },
-        }) : [];
-        const buyerSources = new Map(recorded.flatMap(({ payload }) =>
-          isPlainRecord(payload) && typeof payload.companyId === 'string' && isPlainRecord(payload.buyerSource)
-            ? [[payload.companyId, payload.buyerSource] as const] : []));
-        const duplicate = siblings.find(other => {
-          const previous = buyerSources.get(other.id);
-          return samePurchasingCompany({
-            ...prep.company, domain: prep.effectiveDomain, country: displayCountry,
-            purchasingGroup: buyerSource?.purchasingGroup, independentPurchasing: buyerSource?.independentPurchasing,
-          }, {
-            ...other, purchasingGroup: storedPurchasingGroup(previous?.purchasingGroup),
-            independentPurchasing: previous?.independentPurchasing === true,
-          });
-        });
-        if (duplicate) {
-          await tx.discoveryCompanyJob.updateMany({
-            where: { runId: args.runId, canonicalCompanyId: prep.company.id, verdictDeep: null },
-            data: { stage: 'skipped', lastErrorCode: 'L1_DUPLICATE_BUYER', finishedAt: new Date() },
-          });
-          await appendRunEvent(tx as never, { workspaceId: args.workspaceId, runId: args.runId, type: 'company_entered_stage',
-            payload: { stage: 'l1_duplicate_buyer', companyId: prep.company.id, matchedCompanyId: duplicate.id,
-              ...(buyerSource ? { buyerSource } : {}) } });
-          return false;
-        }
+      const duplicate = prep.effectiveDomain && (fit.verdict === 'match' || (distributorIcp && buyerSource && fit.verdict === 'weak')) ?
+        await recordBuyerBranches(tx, args.workspaceId, args.runId, {
+          ...prep.company, domain: prep.effectiveDomain, country: displayCountry,
+        }, buyerSource, fit.verdict, distributorIcp) : undefined;
+      if (duplicate && fit.verdict === 'match') {
+        await tx.discoveryCompanyJob.updateMany({ where: { runId: args.runId, canonicalCompanyId: prep.company.id, verdictDeep: null },
+          data: { stage: 'skipped', lastErrorCode: 'L1_DUPLICATE_BUYER', finishedAt: new Date() } });
+        return false;
       }
       await upsertLeadFit(tx, args.workspaceId, args.icpId, prep.company.id, fit);
       await tx.discoveryCompanyJob.updateMany({
         where: { runId: args.runId, canonicalCompanyId: prep.company.id },
-        data: { stage: 'done', verdictDeep: fit.verdict, lastErrorCode: null, finishedAt: new Date() },
+        data: { stage: 'done', verdictDeep: fit.verdict, lastErrorCode: duplicate ? 'L1_DUPLICATE_BUYER' : null, finishedAt: new Date() },
       });
       const nextStats = mergeProgressSnapshot(run.stats, run, (current, now) => {
         const l1 = current.stages.l1ExtractFit;
@@ -778,6 +749,7 @@ export async function processStreamingL1MicroBatchHelper(
             ...(fit.evidenceAudit.independentTargetSupply ? { independentTargetSupply: fit.evidenceAudit.independentTargetSupply } : {}),
             ...(fit.evidenceAudit.modelIndependentTargetSupply ? { modelIndependentTargetSupply: fit.evidenceAudit.modelIndependentTargetSupply } : {}),
             ...(fit.evidenceAudit.independentSupplyCheck ? { independentSupplyCheck: fit.evidenceAudit.independentSupplyCheck } : {}),
+            ...(fit.evidenceAudit.independentSupplyCheckReason ? { independentSupplyCheckReason: fit.evidenceAudit.independentSupplyCheckReason } : {}),
             ...(independentSupplyEvidence ? {
               independentSupplyEvidence: { url: independentSupplyEvidence.url, quoteHash: salesPageHash(independentSupplyEvidence.quote),
                 pageHash: independentSupplyEvidence.pageHash, observedAt: independentSupplyEvidence.observedAt },
@@ -851,20 +823,21 @@ export async function processStreamingL1MicroBatchHelper(
           registrationNumber: companyRegistration(company.attributes) } };
         const reserve = () => deps.prisma.withWorkspace(args.workspaceId,
           tx => reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_sales_search'));
-        const verifyGroup = /\b(?:uk|group|holding(?:s)?)\b/iu.test(candidate.profile.legalName ?? company.name) ||
-          /\b(?:subsidiary|group company|group member|sales division|local division)\b|子公司|集团成员/iu.test(candidate.profile.summary ?? '');
-        return { ...candidate, searchSales: (usedUrls, productGap) =>
+        const buyer = { name: candidate.profile.legalName ?? company.name, displayName: company.name,
+          country: company.country, domain: effectiveDomain, products: candidate.profile.productTags,
+          partnerBrands: candidate.profile.partnerBrands, summary: candidate.profile.summary };
+        const hints = groupCheckHints(buyer, loaded.runNames);
+        return { ...candidate, checkWeakBranch: distributorIcp && hints.possibleBranch,
+          searchSales: (usedUrls, productGap) =>
             stages.measure('sales', () => searchSalesEvidence(scope, candidate.profile, icp, reserve, mayMatchUrl, usedUrls,
               navigation, productGap, qualificationTerms)),
-          ...(distributorIcp ? { verifyBuyerSource: signal => stages.measure('buyerEvidence', async () => {
-            const reserved = await deps.prisma.withWorkspace(args.workspaceId,
-              tx => reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_buyer_source'));
-            signal.throwIfAborted();
-            if (!reserved) return { status: 'limit' };
-            return checkBuyerSources({ source: { ...scope, signal, homepageUrl: candidate.profile.homepageUrl ?? undefined },
-              name: candidate.profile.legalName ?? company.name, country: company.country, number: companyRegistration(company.attributes),
-              page: candidate.rawEvidence?.overviewPage, verifyGroup, terms: qualificationTerms ?? [], mayMatchUrl });
-          }) } : {}),
+          ...(distributorIcp ? { verifyBuyerSource: signal => stages.measure('buyerEvidence', () =>
+            checkBuyerSources({ source: { ...scope, signal, homepageUrl: candidate.profile.homepageUrl ?? undefined },
+              ...buyer, number: companyRegistration(company.attributes), page: candidate.buyerPage ?? candidate.rawEvidence?.overviewPage,
+              verifyGroup: hints.priority, fetchCompanyPages: hints.priority || !candidate.page,
+              reserveRegistry: () => deps.prisma.withWorkspace(args.workspaceId, tx =>
+                reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_buyer_source')),
+              terms: qualificationTerms ?? [], mayMatchUrl })) } : {}),
           confirmSalesPage: async proof => {
             const releaseFetch = await fetchGate.acquire();
             try { return await confirmSalesPage(scope, proof, mayMatchUrl); } finally { releaseFetch(); }

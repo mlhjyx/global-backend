@@ -724,7 +724,7 @@ const companiesHouseData = (value: unknown) => mapClosedRecord(
     officers: (items) => mapArray(items, (item) => (
       mapClosedRecord(item, CH_OFFICER_KEYS, ['name', 'officerRole'])
     )),
-    corporateControllers: (items) => mapArray(items, item => mapClosedRecord(item, ['name'], ['name'])),
+    corporateControllers: (items) => mapArray(items, item => mapClosedRecord(item, ['name', 'registrationNumber'], ['name'])),
   },
 );
 const companiesHouseDefinition = definition(
@@ -735,7 +735,7 @@ const companiesHouseDefinition = definition(
       incorporationDate: stringSchema(10), lastAccountsType: stringSchema(49), accountsNextDue: stringSchema(10),
       accountsOverdue: { type: 'boolean' } }, [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'accountsOverdue']),
     companies: arraySchema(5, chCompanySchema), officers: arraySchema(50, chOfficerSchema),
-    corporateControllers: arraySchema(25, objectSchema({ name: stringSchema(160) }, ['name'])),
+    corporateControllers: arraySchema(25, objectSchema({ name: stringSchema(160), registrationNumber: stringSchema(8) }, ['name'])),
   }, []),
   companiesHouseData,
 );

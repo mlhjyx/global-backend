@@ -91,6 +91,8 @@ export interface MicroBatchFitCandidate {
   readonly locationEvidence?: readonly CompanyLocationEvidence[];
   readonly verifiedRegistryCountry?: string;
   readonly verifyBuyerSource?: (signal: AbortSignal) => Promise<BuyerSourceEvidence>;
+  readonly buyerPage?: import('../website-profile/company-overview').CompanyOverviewPage;
+  readonly checkWeakBranch?: boolean;
 }
 
 export type MicroBatchFitResolutionSource =
@@ -215,7 +217,7 @@ function fitCacheFactHash(candidate: MicroBatchFitCandidate): string {
   // Exclude collection time and generated run/company IDs, which do not affect the verdict.
   const raw = candidate.rawEvidence;
   return createHash('sha256').update(JSON.stringify(canonicalizeForHash({
-    version: 'fit-evidence-v10', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
+    version: 'fit-evidence-v11-group-control', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
     fast: buildMicroBatchFitUserPrompt([{ ...candidate, currentEvidence: [], historicalEvidence: [] }]),
     strong: raw && { ...raw, id: undefined, overviewPage: raw.overviewPage && {
       url: raw.overviewPage.url, text: raw.overviewPage.text,
@@ -405,26 +407,42 @@ export function enforceFitMarket(result: FitV3Result, icp: FitV3IcpContext, cand
 }
 
 const BUYER_SOURCE_CHECK_MS = 6_000;
+const buyerSourceSlots = new TenantConcurrencySemaphore({
+  name: 'streaming_l1_buyer_source', perTenantLimit: 4, globalLimit: 4, acquireTimeoutMs: 0,
+});
 
-async function verifyMatch(result: FitV3Result, icp: FitV3IcpContext, candidate: MicroBatchFitCandidate,
-  workspaceId: string, signal: AbortSignal | undefined, remainingMs: number): Promise<FitV3Result> {
+export async function verifyMatch(result: FitV3Result, icp: FitV3IcpContext, candidate: MicroBatchFitCandidate,
+  workspaceId: string, signal: AbortSignal | undefined, remainingMs: number, escalated: boolean): Promise<FitV3Result> {
+  if (result.verdict === 'match' && targetsDistributors(icp) && !result.evidenceAudit?.independentSupplyCheck) {
+    result = { ...result, evidenceAudit: {
+      basis: candidate.basis ?? 'current_page', citations: [], ...result.evidenceAudit,
+      independentSupplyCheck: 'not_run', independentSupplyCheckReason: escalated ? 'strong_without_verified_claim' : 'fast_match',
+    } };
+  }
   const initial = enforceFitMarket(result, icp, candidate);
-  if (result.verdict !== 'match' || candidate.evidenceLimit || candidate.identityConflict || !candidate.verifyBuyerSource) return initial;
+  if ((result.verdict !== 'match' && !(result.verdict === 'weak' && candidate.checkWeakBranch)) ||
+      candidate.evidenceLimit || candidate.identityConflict || !candidate.verifyBuyerSource) return initial;
   const timeoutMs = Math.min(BUYER_SOURCE_CHECK_MS, remainingMs);
   let buyerSource: BuyerSourceEvidence;
   try {
-    buyerSource = timeoutMs < 100 ? { status: 'deadline' } :
-      await withFetchDeadline(signal, timeoutMs, liveSignal =>
-        salesConfirmationSlots.withTenantSlot(workspaceId, () => candidate.verifyBuyerSource!(liveSignal), liveSignal));
+    const check = (liveSignal: AbortSignal) => candidate.verifyBuyerSource!(liveSignal);
+    if (result.verdict === 'match' && !escalated && !candidate.page) {
+      // Start the wire deadline after admission so earlier companies cannot exhaust a page-less fast match's attempt.
+      buyerSource = await buyerSourceSlots.withTenantSlot(workspaceId, () => withFetchDeadline(signal, BUYER_SOURCE_CHECK_MS, check), signal);
+    } else {
+      buyerSource = timeoutMs < 100 ? { status: 'deadline' } : await withFetchDeadline(signal, timeoutMs, liveSignal =>
+        buyerSourceSlots.withTenantSlot(workspaceId, () => check(liveSignal), liveSignal));
+    }
   } catch (error) {
     signal?.throwIfAborted();
+    if (isExecutionControlError(error)) throw error;
     buyerSource = { status: error instanceof WebsiteDeadline ? 'deadline' : 'unavailable' };
   }
   const revised = enforceFitMarket(result, icp, {
     ...candidate, locationEvidence: [...candidate.locationEvidence ?? [], ...buyerSource.locations ?? []],
   });
-  const fit = buyerSource.groupManufacturing
-    ? channelWeak(revised, '已核实候选为同品类制造集团的销售主体。')
+  const fit = buyerSource.groupManufacturing || buyerSource.controlledBrand
+    ? channelWeak(revised, buyerSource.controlledBrand ? '公司型控股方与候选在售目标品类的品牌一致。' : '候选官网表明其为同品类制造集团的销售主体。')
     : revised;
   return { ...fit, evidenceAudit: {
     basis: fit.evidenceAudit?.basis ?? candidate.basis ?? 'current_page',
@@ -548,7 +566,8 @@ export async function runMicroBatchStreamingFit(
         resolvedByIndex[i] = {
           companyId: candidate.companyId,
           domain: candidate.profile.domain,
-          result: await verifyMatch(cached.result, input.icp, candidate, input.workspaceId, input.signal, BUYER_SOURCE_CHECK_MS),
+          result: await verifyMatch(cached.result, input.icp, candidate, input.workspaceId, input.signal, BUYER_SOURCE_CHECK_MS,
+            cached.tier === 'escalated'),
           source: 'cache',
           escalated: cached.tier === 'escalated',
           icpVersionHash,
@@ -797,7 +816,7 @@ export async function runMicroBatchStreamingFit(
           companyId: entry.candidate.companyId,
           domain: entry.candidate.profile.domain,
           result: await verifyMatch(finalResult, input.icp, entry.candidate, input.workspaceId, input.signal,
-            STREAMING_L1_STRONG_TOTAL_MS - (performance.now() - verificationStartedAt)),
+            STREAMING_L1_STRONG_TOTAL_MS - (performance.now() - verificationStartedAt), escalated),
           source,
           escalated,
           icpVersionHash,
