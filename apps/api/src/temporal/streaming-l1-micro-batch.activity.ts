@@ -827,12 +827,16 @@ export async function processStreamingL1MicroBatchHelper(
           country: company.country, domain: effectiveDomain, products: candidate.profile.productTags,
           partnerBrands: candidate.profile.partnerBrands, summary: candidate.profile.summary };
         const hints = groupCheckHints(buyer, loaded.runNames);
+        const authorizeBuyerRead = () => deps.prisma.withWorkspace(args.workspaceId, async tx =>
+          Boolean(await tx.discoveryRun.count({ where: { id: args.runId, workspaceId: args.workspaceId, status: 'RUNNING' } })) &&
+          await companyMayUseExternalProcessing(tx, args.workspaceId, candidate.companyId));
         return { ...candidate, checkWeakBranch: distributorIcp && hints.possibleBranch,
           searchSales: (usedUrls, productGap) =>
             stages.measure('sales', () => searchSalesEvidence(scope, candidate.profile, icp, reserve, mayMatchUrl, usedUrls,
               navigation, productGap, qualificationTerms)),
           ...(distributorIcp ? { verifyBuyerSource: signal => stages.measure('buyerEvidence', () =>
-            checkBuyerSources({ source: { ...scope, signal, homepageUrl: candidate.profile.homepageUrl ?? undefined },
+            checkBuyerSources({ source: { ...scope, signal, authorizeExternalAction: authorizeBuyerRead,
+                homepageUrl: candidate.profile.homepageUrl ?? undefined },
               ...buyer, number: companyRegistration(company.attributes), page: candidate.buyerPage ?? candidate.rawEvidence?.overviewPage,
               verifyGroup: hints.priority, fetchCompanyPages: hints.priority || !candidate.page,
               reserveRegistry: () => deps.prisma.withWorkspace(args.workspaceId, tx =>
