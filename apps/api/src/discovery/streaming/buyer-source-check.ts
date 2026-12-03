@@ -1,18 +1,20 @@
 import { normalizeCountryValue } from '../company-normalization';
-import { normalizeCompanyName, normalizeDomain } from '../identity';
+import { hasProductTerm } from '../product-intent';
 import { isContactFreeText } from '../raw-source-provider-normalizer';
 import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profile/company-overview';
-import type { SearxngSearchOutput } from '../../tools/builtin-tools';
 import type { CompaniesHouseInput, CompaniesHouseOutput } from '../../tools/source-tools';
-import {
-  companyGroupManufacturing, websiteLocationEvidence, websitePurchasingEvidence, websiteRegistrationNumber,
-  type BuyerSourceEvidence,
-} from './buyer-qualification';
+import { websiteLocationEvidence, websitePurchasingEvidence, type BuyerSourceEvidence } from './buyer-qualification';
+import { controlledBrand, websiteGroupMaker, type BuyerGroupInput, type ControlLink } from './buyer-group';
+import { ukLegalNameKey } from './registry-binding';
 import { fetchSalesEvidencePage, type ExtractCompanyWebsiteStreamingInput } from './raw-http-extractor';
 import { ukRegistrationNumber } from './website-registration';
+import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
+import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 
 const ABOUT_PAGE = /(?:^|\/)(?:about(?:-us)?|company(?:-profile)?)(?:[./_-]|$)/iu;
-const GROUP_PAGE = /(?:about|history|company-profile|our-company|group)/iu;
+// Leave time to return partial results before the caller's six-second deadline.
+const COMPANY_PAGES_TIMEOUT_MS = 5_800;
+const CONTROL_CHAIN_TIMEOUT_MS = 4_500;
 
 interface BuyerSourceCheck {
   readonly source: ExtractCompanyWebsiteStreamingInput;
@@ -21,86 +23,105 @@ interface BuyerSourceCheck {
   readonly number: string | null;
   readonly page?: CompanyOverviewPage;
   readonly verifyGroup: boolean;
+  readonly fetchCompanyPages?: boolean;
+  readonly reserveRegistry?: () => Promise<boolean>;
   readonly terms: readonly string[];
+  readonly displayName?: string;
+  readonly partnerBrands?: readonly string[];
+  readonly products?: readonly string[];
+  readonly summary?: string | null;
   readonly mayMatchUrl: (url: string) => Promise<boolean>;
 }
 
-function context(source: ExtractCompanyWebsiteStreamingInput, operation: string) {
-  return { workspaceId: source.workspaceId, runId: source.runId,
-    correlationId: source.runId + ':' + source.companyId + ':buyer-' + operation,
-    purpose: 'discovery' as const, signal: source.signal, authorizeExternalAction: source.authorizeExternalAction,
-    artifactSubject: { subjectType: 'company' as const, subjectId: source.companyId } };
-}
-
-async function registryController(input: BuyerSourceCheck): Promise<{ name: string; url: string } | undefined> {
+async function registryChain(input: BuyerSourceCheck, signal: AbortSignal, chain: ControlLink[]):
+  Promise<'identity_unverified' | 'no_unique_majority' | 'checked'> {
   const { source, name } = input;
-  let number = input.number ?? websiteRegistrationNumber(input.page ? [input.page] : []);
+  const invoke = (args: CompaniesHouseInput) => source.broker.invoke<CompaniesHouseInput, CompaniesHouseOutput>(
+    'companies_house.search', args, { workspaceId: source.workspaceId, runId: source.runId,
+      correlationId: [source.runId, source.companyId, 'buyer', args.op,
+        'companyNumber' in args ? args.companyNumber : 'name'].join(':'),
+      purpose: 'discovery', signal, authorizeExternalAction: source.authorizeExternalAction,
+      artifactSubject: { subjectType: 'company', subjectId: source.companyId } });
+  let number = ukRegistrationNumber(input.number);
   if (!number) {
-    const result = await source.broker.invoke<CompaniesHouseInput, CompaniesHouseOutput>(
-      'companies_house.search', { op: 'search', query: name, limit: 5 }, context(source, 'register'));
-    const matches = (result.data.companies ?? []).filter(company => company.companyStatus === 'active' &&
-      normalizeCompanyName(company.title) === normalizeCompanyName(name));
-    if (matches.length !== 1) return undefined;
-    number = ukRegistrationNumber(matches[0]!.companyNumber) ?? undefined;
+    if (!name || name.length > 160 || !isContactFreeText(name)) return 'identity_unverified';
+    const result = await invoke({ op: 'search', query: name, limit: 5 });
+    const matches = result.data.companies?.filter(c => c.companyStatus === 'active' && ukLegalNameKey(c.title) === ukLegalNameKey(name));
+    if (matches?.length !== 1) return 'identity_unverified';
+    number = ukRegistrationNumber(matches[0]!.companyNumber);
   }
-  if (!number) return undefined;
-  const result = await source.broker.invoke<CompaniesHouseInput, CompaniesHouseOutput>(
-    'companies_house.search', { op: 'corporate_controllers', companyNumber: number }, context(source, 'controller'));
-  const controller = result.data.corporateControllers?.[0];
-  return controller && isContactFreeText(controller.name) ? { name: controller.name,
-    url: 'https://find-and-update.company-information.service.gov.uk/company/' + number + '/persons-with-significant-control' } : undefined;
+  if (!number) return 'identity_unverified';
+  const visited = new Set<string>();
+  while (number && !visited.has(number) && chain.length < 2) {
+    visited.add(number);
+    const result = await invoke({ op: 'corporate_controllers', companyNumber: number });
+    const owners = result.data.corporateControllers;
+    if (owners?.length !== 1 || !isContactFreeText(owners[0]!.name)) break;
+    const owner = owners[0]!;
+    const registrationNumber = ukRegistrationNumber(owner.registrationNumber);
+    if (registrationNumber && visited.has(registrationNumber)) break;
+    chain.push({ name: owner.name, quote: owner.name, country: 'GB', subjectNumber: number,
+      ...(registrationNumber ? { registrationNumber } : {}),
+      url: 'https://find-and-update.company-information.service.gov.uk/company/' + number + '/persons-with-significant-control',
+      observedAt: result.provenance?.fetchedAt ?? new Date().toISOString() });
+    number = registrationNumber;
+  }
+  return chain.length ? 'checked' : 'no_unique_majority';
 }
 
-async function lookupManufacturerGroup(input: BuyerSourceCheck): Promise<BuyerSourceEvidence['groupManufacturing']> {
-  const { source, name, terms, mayMatchUrl } = input;
-  if (!input.verifyGroup || !terms.length || name.length > 160 || !isContactFreeText(name)) return undefined;
-  const controller = normalizeCountryValue(input.country) === 'GB' ? await registryController(input) : undefined;
-  const words = normalizeCompanyName(controller?.name ?? name).split(' ').filter(word => word.length >= 3);
-  if (!words.length) return undefined;
-  const q = '"' + words[0] + '" ' + words.slice(1, 4).join(' ') + ' (manufacturer OR subsidiary OR "company profile")';
-  const result = await source.broker.invoke<{ q: string; pages: number }, SearxngSearchOutput>(
-    'searxng.search', { q, pages: 1 }, context(source, 'manufacturer-group'));
-  const hit = result.data.results.find(({ url, title }) => {
-    const parsed = URL.parse(url);
-    const host = normalizeDomain(parsed?.hostname);
-    return parsed?.protocol === 'https:' && host && host !== source.domain &&
-      GROUP_PAGE.test(parsed.pathname) && (title ? normalizeCompanyName(title).split(' ') : [])
-        .some(word => words.some(nameWord => word === nameWord)) &&
-      words.some(word => host.split(/[.-]/u).some(part => part.startsWith(word)));
-  });
-  if (!hit) return undefined;
-  const groupDomain = normalizeDomain(hit.url)!;
-  const page = await fetchSalesEvidencePage({ ...source, domain: groupDomain }, hit.url, mayMatchUrl);
-  if (!page) return undefined;
-  return companyGroupManufacturing(page, name, terms, controller && {
-    name: controller.name, relationship: { url: controller.url, quote: controller.name, observedAt: page.fetchedAt },
-  }) ?? companyGroupManufacturing(page, name, terms);
-}
-
-/** Fetch company-level pages through the existing authorised broker, under the caller's deadline. */
+/** At most two first-party pages. Keep observations for audit when the optional check expires. */
 export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerSourceEvidence> {
   const { source, mayMatchUrl } = input;
-  const company = { name: input.name, domain: source.domain, country: input.country };
-  const homepageUrl = companyWebsiteSource(source.homepageUrl, source.domain) ?? 'https://' + source.domain + '/';
-  const homepage = await fetchSalesEvidencePage(source, homepageUrl, mayMatchUrl, true);
-  const aboutUrl = homepage?.links.find(link => companyWebsiteSource(link.url, source.domain) &&
-    ABOUT_PAGE.test(new URL(link.url).pathname))?.url ?? 'https://' + source.domain + '/about-us/';
-  const [aboutResult, groupResult] = await Promise.allSettled([
-    fetchSalesEvidencePage(source, aboutUrl, mayMatchUrl),
-    lookupManufacturerGroup({ ...input, page: homepage ?? input.page }),
+  const pages: CompanyOverviewPage[] = input.page && companyWebsiteSource(input.page.url, source.domain) &&
+    await mayMatchUrl(input.page.url) ? [input.page] : [];
+  const chain: ControlLink[] = [];
+  let fetched = false;
+  let controllerCheck: BuyerSourceEvidence['controllerCheck'] = 'not_requested';
+  const [site, registry] = await Promise.allSettled([
+    withFetchDeadline(source.signal, COMPANY_PAGES_TIMEOUT_MS, async signal => {
+      if (input.fetchCompanyPages === false && pages.length) return;
+      const scoped = { ...source, signal };
+      const homeUrl = companyWebsiteSource(source.homepageUrl, source.domain) ?? 'https://' + source.domain + '/';
+      const home = await fetchSalesEvidencePage(scoped, homeUrl, mayMatchUrl, 'home');
+      if (home) { pages.push(home); fetched = true; }
+      if (!input.verifyGroup && home) return;
+      const aboutUrl = home?.links.find(link => companyWebsiteSource(link.url, source.domain) &&
+        ABOUT_PAGE.test(new URL(link.url).pathname))?.url ?? 'https://' + source.domain + '/about-us/';
+      const about = await fetchSalesEvidencePage(scoped, aboutUrl, mayMatchUrl, 'about');
+      if (about) { pages.push(about); fetched = true; }
+    }),
+    withFetchDeadline(source.signal, CONTROL_CHAIN_TIMEOUT_MS, async signal => {
+      if (!input.verifyGroup || normalizeCountryValue(input.country) !== 'GB') return;
+      if (input.reserveRegistry && !await input.reserveRegistry()) { controllerCheck = 'limit'; return; }
+      signal.throwIfAborted();
+      controllerCheck = await registryChain(input, signal, chain);
+    }),
   ]);
   source.signal?.throwIfAborted();
-  const groupManufacturing = groupResult.status === 'fulfilled' ? groupResult.value : undefined;
-  const groupCheckUnavailable = input.verifyGroup && groupResult.status === 'rejected';
-  const pages = [homepage, aboutResult.status === 'fulfilled' ? aboutResult.value : null, input.page]
-    .filter((page): page is CompanyOverviewPage => Boolean(page));
+  for (const result of [site, registry]) {
+    if (result.status === 'rejected' && isExecutionControlError(result.reason)) throw result.reason;
+  }
+  const siteExpired = site.status === 'rejected' && site.reason instanceof WebsiteDeadline;
+  const registryExpired = registry.status === 'rejected' && registry.reason instanceof WebsiteDeadline;
+  const audit: Pick<BuyerSourceEvidence, 'websitePages' | 'websiteCheck' | 'controllerCheck'> = {
+    websitePages: pages.map(page => ({ url: page.url, observedAt: page.fetchedAt })),
+    websiteCheck: siteExpired ? 'deadline' : fetched ? 'fetched' : pages.length ? 'retained' : 'unavailable',
+    controllerCheck: registryExpired ? 'deadline' : registry.status === 'rejected' ? 'unavailable' : controllerCheck,
+  };
+  if (siteExpired || registryExpired) return { status: 'deadline', ...audit };
+  const groupCheckUnavailable = input.verifyGroup && (registry.status === 'rejected' || site.status === 'rejected');
+  const buyer: BuyerGroupInput = { ...input, domain: source.domain,
+    products: [...input.products ?? [], ...input.terms.filter(term => pages.some(page => hasProductTerm(page.text, [term])))],
+  };
   const locations = pages.flatMap(page => websiteLocationEvidence(page, source.domain, input.name));
-  const branchFacts = pages.map(page => websitePurchasingEvidence(page, company));
+  const branchFacts = pages.map(page => websitePurchasingEvidence(page, buyer));
   const independentPurchasing = branchFacts.some(fact => fact.independentPurchasing);
   const purchasingGroup = independentPurchasing ? undefined : branchFacts.find(fact => fact.purchasingGroup)?.purchasingGroup;
-  return {
-    status: locations.length || purchasingGroup || groupManufacturing ? 'verified'
+  const groupManufacturing = pages.map(page => websiteGroupMaker(page, buyer, input.terms, purchasingGroup, pages)).find(Boolean);
+  const brand = controlledBrand(buyer, chain, input.terms);
+  return { status: locations.length || purchasingGroup || groupManufacturing || chain.length ? 'verified'
       : !pages.length || groupCheckUnavailable ? 'unavailable' : 'no_evidence',
     locations, purchasingGroup, independentPurchasing, groupManufacturing, groupCheckUnavailable,
-  };
+    ...audit,
+    ...(chain.length ? { controlChain: [...chain] } : {}), ...(brand ? { controlledBrand: brand } : {}) };
 }

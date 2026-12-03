@@ -25,7 +25,7 @@ export class L1Stages {
 
   constructor(private readonly timeoutMs: number, readonly cancellation?: AbortSignal) {}
 
-  private remainingBudgetMs(): number {
+  remainingBudgetMs(): number {
     this.budgetStartedAt ??= performance.now();
     return this.timeoutMs * COMPANY_BUDGET_MULTIPLIER - (performance.now() - this.budgetStartedAt);
   }

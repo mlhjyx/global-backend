@@ -170,6 +170,7 @@ export function isCompaniesHouseCompanyNumber(value: string): boolean {
 
 export interface ChCorporateController {
   name: string;
+  registrationNumber?: string;
 }
 
 /** Only active corporate majority controllers. Natural-person PSCs never leave this adapter. */
@@ -183,9 +184,15 @@ export async function listCorporateControllers(number: string, deps?: CompaniesH
     if (psc.kind !== 'corporate-entity-person-with-significant-control' || psc.ceased_on || psc.ceased === true) return [];
     const controls = psc.natures_of_control;
     if (!Array.isArray(controls) || !controls.some(control => typeof control === 'string' &&
-        /^(?:ownership-of-shares|voting-rights)-(?:50-to-75|75-to-100)-percent(?:$|-)/u.test(control))) return [];
+        /^(?:ownership-of-shares|voting-rights)-(?:50-to-75|75-to-100)-percent$/u.test(control))) return [];
     const name = str(psc.name)?.trim();
-    return name && name.length <= 160 ? [{ name }] : [];
+    if (!name || name.length > 160) return [];
+    const id = asObject(psc.identification);
+    const jurisdiction = str(id.country_registered) ?? str(id.place_registered) ?? '';
+    const registrationNumber = str(id.registration_number)?.trim().toUpperCase();
+    const domestic = /^(?:united kingdom|uk|great britain|england(?: and wales)?|scotland|northern ireland|wales)$/iu.test(jurisdiction);
+    return [{ name, ...(domestic && registrationNumber && isCompaniesHouseCompanyNumber(registrationNumber)
+      ? { registrationNumber } : {}) }];
   });
 }
 

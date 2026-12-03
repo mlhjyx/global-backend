@@ -47,7 +47,7 @@ export function inactiveDomainLookupCompany(attributes: unknown): boolean {
     (typeof oc?.status === 'string' && /^(?:inactive|dormant)$/iu.test(oc.status.trim())));
 }
 
-function ukLegalNameKey(name: string): string {
+export function ukLegalNameKey(name: string): string {
   return name.normalize('NFKC').toLowerCase().replace(/&/gu, ' and ')
     .replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+(?:ltd|limited)$/u, '');
 }

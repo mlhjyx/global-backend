@@ -27,7 +27,7 @@ import { inspectPassiveDns, type PassiveDnsSummary } from '../providers/passive-
 import {
   extractHtmlChannelsAndLinks,
   extractJsonLdFacts,
-  extractVisibleBodyText, extractSalesPageText,
+  extractVisibleBodyText, extractSalesPageText, extractCompanyAboutText,
   isPdfBodyContent,
   isSpaShellHtml,
   isThinHtmlPage,
@@ -545,7 +545,7 @@ async function fetchSinglePageHtml(
 
 /** Fetch exactly the first-party search hit, without exploring other pages or rendering it. */
 export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreamingInput, url: string,
-  mayMatchUrl: (url: string) => Promise<boolean>, includeCompanyPages = false): Promise<(CompanyOverviewPage & {
+  mayMatchUrl: (url: string) => Promise<boolean>, companyPage?: 'home' | 'about'): Promise<(CompanyOverviewPage & {
     links: readonly SalesPageLink[];
     legalText: string;
   }) | null> {
@@ -566,8 +566,8 @@ export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreami
   if (!ok || blocked || !text || !fetchedAt || !finalUrl || !await allowed(finalUrl) ||
       isPdfBodyContent(text) || isWafStubHtml(text)) return null;
   return {
-    url: finalUrl, text: extractSalesPageText(text), fetchedAt,
-    links: readSalesPageLinks(text, finalUrl, includeCompanyPages),
+    url: finalUrl, text: companyPage === 'about' ? extractCompanyAboutText(text) : extractSalesPageText(text), fetchedAt,
+    links: readSalesPageLinks(text, finalUrl, companyPage === 'home'),
     legalText: websiteLegalText(text),
   };
 }
