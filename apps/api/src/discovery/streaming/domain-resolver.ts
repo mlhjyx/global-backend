@@ -1,5 +1,6 @@
+import { STREAMING_L1_REGISTRY_DOMAIN_LOOKUP_MS, STREAMING_L1_REGISTRY_PROFILE_MS } from '../../execution-limits/streaming-l1-limits';
 import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
-import { inactiveDomainLookupCompany, reconcileWebsiteRegistry, type BoundCompany } from './registry-binding';
+import { inactiveDomainLookupCompany, reconcileWebsiteRegistry, type BoundCompany, type RegistryUnverifiedReason } from './registry-binding';
 import { isCompanyWebsitePageUrl } from '../impressum/find-legal-pages';
 import { isContactFreeText } from '../raw-source-provider-normalizer';
 import { companyRegistration, hasRegistrationEvidence } from './qualification-evidence';
@@ -538,6 +539,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   boundCompany?: BoundCompany;
   duplicate?: boolean;
   evidenceLimit?: EvidenceLimit;
+  registryReason?: RegistryUnverifiedReason;
   fallbackText?: string;
   extraction: StreamingCompanyExtraction | null;
   sharedFactHit: boolean;
@@ -578,7 +580,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     industries: input.industries,
     authorizeExternalAction,
   });
-  const timedResolve = (signal?: AbortSignal) => withFetchDeadline(signal, 7_000, resolve);
+  const timedResolve = (signal?: AbortSignal) => withFetchDeadline(signal, verifyProposedDomain ? STREAMING_L1_REGISTRY_DOMAIN_LOOKUP_MS : 7_000, resolve);
   const resolved = await (input.stages ? input.stages.run('domain', timedResolve, false) : timedResolve()).catch((err: unknown) => {
     if (err instanceof L1StageTimeout) throw err;
     if (err instanceof WebsiteDeadline) {
@@ -670,9 +672,10 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     if (verifyProposedDomain && !usable) {
       return { ...empty, domain: null, domainResolutionSource: resolved.source, evidenceLimit: 'WEBSITE_UNAVAILABLE' };
     }
-    const registration = await reconcileWebsiteRegistry({ ...input, domain: effectiveDomain, verifyProposedDomain,
+    const verifyRegistry = () => reconcileWebsiteRegistry({ ...input, domain: effectiveDomain, verifyProposedDomain,
       facts: extraction?.websiteIdentity, authorizeExternalAction: authorizeWebsite,
-      deadlineMs: fetchStarted + 59_500, signal: input.stages?.cancellation });
+      deadlineMs: Math.max(fetchStarted + 59_500, performance.now() + STREAMING_L1_REGISTRY_PROFILE_MS), signal: input.stages?.cancellation });
+    const registration = await (input.stages ? input.stages.measure('registry', verifyRegistry) : verifyRegistry());
     if (registration.outcome === 'inactive') {
       return { ...empty, domain: null, domainResolutionSource: resolved.source, evidenceLimit: 'REGISTRY_INACTIVE' };
     }
@@ -681,7 +684,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     if (registration.outcome === 'unverified') {
       if (companyRegistration(input.company.attributes) && extraction?.websiteIdentity?.registrationNumbers.length &&
         !extraction.websiteIdentity.registrationNumbers.includes(companyRegistration(input.company.attributes)!)) return discard();
-      return { ...empty, domain: null, domainResolutionSource: resolved.source, evidenceLimit: 'REGISTRY_UNVERIFIED' };
+      return { ...empty, domain: null, domainResolutionSource: resolved.source, evidenceLimit: 'REGISTRY_UNVERIFIED', registryReason: registration.reason };
     }
     boundCompany = registration.company;
     if (!extraction || !usable) {

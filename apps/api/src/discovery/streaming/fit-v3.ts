@@ -359,6 +359,7 @@ export function hasPeerDomainExclusion(icp: FitV3IcpContext, companyDomain: stri
 export async function judgeCompanyFitV3(args: {
   readonly gateway: ModelGateway;
   readonly runtimeTelemetry?: RuntimeTelemetry;
+  readonly primaryAttemptTimeoutMs?: number;
   readonly signal?: AbortSignal;
   readonly workspaceId: string;
   readonly runId: string;
@@ -418,7 +419,7 @@ export async function judgeCompanyFitV3(args: {
       ...(args.authorizeExternalAction ? { authorizeExternalAction: args.authorizeExternalAction } : {}),
       ...(currentDiscoveryV3OperationScope(args) ? { durableResultSchema: 'fit-judgment/v1' as const } : {}),
     },
-    { telemetry: args.runtimeTelemetry },
+    { telemetry: args.runtimeTelemetry, primaryAttemptTimeoutMs: args.primaryAttemptTimeoutMs },
   );
 
   const out = result.data;
