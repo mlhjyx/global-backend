@@ -27,12 +27,26 @@ export function readSalesPageLinks(html: string, base: string): SalesPageLink[] 
 }
 
 const STORE_LINK = /\b(?:stores?|shops?|parts|spares|consumables|accessor(?:y|ies))\b/iu;
-const STORE_PAGE = /\/(?:p|product(?:s|-detail)?|shop|collections?|catalog(?:ue)?s?)\/[^/]/iu;
+const STORE_PAGE = /\/(?:c|p|product(?:s|-detail)?|shop|collections?|catalog(?:ue)?s?)\/[^/]/iu;
 
 export function isShopLink(link: SalesPageLink): boolean {
   const page = new URL(link.url);
   return STORE_LINK.test(link.label) || STORE_LINK.test(page.pathname) ||
     /(?:shop|store|parts)(?:\.|-)/iu.test(page.hostname);
+}
+
+export function salesCatalogPriority(link: SalesPageLink): number {
+  const path = new URL(link.url).pathname;
+  if (/\/(?:c|categories?|collections?)\/[^/]+\/?$/iu.test(path) &&
+      /\b(?:accessor(?:y|ies)|consumables)\b/iu.test(link.label + ' ' + path)) return 2;
+  return /\/(?:shop|store|catalog(?:ue)?)\/?$/iu.test(path) ? 1 : 0;
+}
+
+export function productCatalogNouns(terms: readonly string[]): string[] {
+  return [...new Set(terms.flatMap(term => {
+    const noun = term.split(/\s+for\s+/iu)[0]?.match(/[a-z]{4,}$/iu)?.[0]?.replace(/s$/iu, '');
+    return noun ? [noun] : [];
+  }))];
 }
 
 export function productPageScore(link: SalesPageLink, terms: readonly string[], catalog = false): number {
@@ -43,10 +57,7 @@ export function productPageScore(link: SalesPageLink, terms: readonly string[], 
   if (hasProductTerm(text, terms)) return detail ? 3 : 1;
   // A category can omit the product qualifier (e.g. "Chillers"). This
   // ranks navigation only. The fetched text must substantiate the exact product.
-  return catalog && detail && terms.some(term => {
-    const noun = term.split(/\s+for\s+/iu)[0]?.match(/[a-z]{4,}$/iu)?.[0]?.replace(/s$/iu, '');
-    return noun ? hasProductTerm(text, [noun]) : false;
-  }) ? 2 : 0;
+  return catalog && detail && hasProductTerm(text, productCatalogNouns(terms)) ? 2 : 0;
 }
 
 export function sameCompanyShop(

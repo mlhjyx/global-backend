@@ -9,10 +9,10 @@ import { scrubModelInputText } from './objective-company-extractor';
 import { hasProductTerm } from '../product-intent';
 import { isContactFreeText } from '../raw-source-provider-normalizer';
 import { fetchSalesEvidencePage, type ExtractCompanyWebsiteStreamingInput } from './raw-http-extractor';
-import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
+import { withFetchDeadline } from './fetch-deadline';
 import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
 import type { FitV3IcpContext } from './fit-v3';
-import { firstPartySalesLink, isShopLink, productPageScore, sameCompanyShop, type SalesPageLink } from './sales-page-links';
+import { firstPartySalesLink, isShopLink, productCatalogNouns, productPageScore, salesCatalogPriority, sameCompanyShop, type SalesPageLink } from './sales-page-links';
 import { buildSharedPoolRecallQueryFromIcp } from './streaming-l0-shared-recall';
 
 export type FitEvidenceSource = 'current_page' | 'shared_profile' | 'historical_verified' | 'targeted_search' | 'verified_shop';
@@ -48,6 +48,9 @@ export function tenantSalesStatements(page: CompanyOverviewPage, domain: string,
   const pageHash = salesPageHash(page.text);
   const sentences = page.text.split(/(?<=[.!?])\s+|[\r\n]+/u);
   const statements = [...sentences];
+  const catalogTerms = productPageScore({ url: page.url, label: '' }, terms, true) >= 2 &&
+    hasProductTerm(page.text, terms) ? productCatalogNouns(terms) : [];
+  const cardTerms = [...terms, ...catalogTerms];
   // A supplier often names the activity and identifies the product in the next
   // sentence. Keep both complete adjacent sentences so the judge sees their context.
   for (let i = 1; i < sentences.length; i++) {
@@ -62,17 +65,17 @@ export function tenantSalesStatements(page: CompanyOverviewPage, domain: string,
     statements.push(match[1]!.trim());
   }
   for (const [index, title] of sentences.entries()) {
-    if (!hasProductTerm(title, terms) || title.length > 120) continue;
+    if (!hasProductTerm(title, cardTerms) || title.length > 120) continue;
     const card = sentences.slice(index, index + 5).join(' ').trim();
     if (/[£$€]\s*\d/u.test(card) && /\b(?:add to (?:cart|basket)|buy now|view product|sold out|in stock)\b/iu.test(card) &&
-        !hasProductTerm(sentences.slice(index + 1, index + 5).join(' '), terms)) {
+        !hasProductTerm(sentences.slice(index + 1, index + 5).join(' '), cardTerms)) {
       statements.push(card);
     }
   }
   const verificationPage = { ...page, text: page.text.normalize('NFKC').replace(/\s+/gu, ' ').trim() };
   return statements.flatMap(statement => {
     const quote = statement.trim();
-    if (quote.length > 360 || !commercial.test(quote) || !hasProductTerm(quote, terms) ||
+    if (quote.length > 360 || !commercial.test(quote) || !hasProductTerm(quote, cardTerms) ||
         scrubModelInputText(quote) !== quote) return [];
     // Same publication-text filter as the company overview and an exact original span.
     const verified = extractCompanyWebsiteOverview({ description: quote }, verificationPage);
@@ -149,66 +152,96 @@ export async function searchSalesEvidence(input: ExtractCompanyWebsiteStreamingI
     : `site:${p.domain} ${product} (distributor OR dealer OR authorised OR supplier)`;
   if (!await reserve()) return { status: 'limit', evidence: [] };
   let hitUrl: string | undefined;
+  let confirmed: SalesSearchOutcome | undefined;
+  const used = new Set(usedUrls.map(url => salesHitPath(url, p.domain)));
+  const newSalesPage = (url: string) => {
+    const path = salesHitPath(url, p.domain);
+    return Boolean(path && !used.has(path) && !/\.pdf$/iu.test(path) && !/(?:^|\/)index(?:\.[^/]*)?$/iu.test(path) &&
+      !/\b(?:people|staff|team|authors?|profiles?|contacts?|contactus)\b/iu.test(path.replace(/_/gu, '-')));
+  };
+  const scopePageAllowed = (url: string) => newSalesPage(url) ? mayMatchUrl(url) : Promise.resolve(false);
+  const confirm = (page: CompanyOverviewPage, domain: string, verifiedShop?: true) => {
+    const evidence = relevantSalesEvidence(captureSalesEvidence(page, domain, salesVocabulary(p), p.productTags), terms);
+    const tenantEvidence = tenantSalesStatements(page, domain, terms)
+      .filter(item => !evidence.some(shared => shared.quote === item.quote));
+    if (evidence.length || tenantEvidence.length) {
+      confirmed ??= { status: 'verified', query, hitUrl: page.url, evidence: [...tenantEvidence, ...evidence],
+        ...(verifiedShop ? { verifiedShop } : {}) };
+    }
+  };
+  const recover = (error: unknown) => {
+    input.signal?.throwIfAborted();
+    if (isExecutionControlError(error) || error instanceof BudgetExceededError || error instanceof BudgetOperationReplayError) throw error;
+    return false;
+  };
   try {
     return await withFetchDeadline(input.signal, 16_000, async signal => {
       const scope = { ...input, signal };
-      const used = new Set(usedUrls.map(url => salesHitPath(url, p.domain)));
-      const newSalesPage = (url: string) => {
-        const path = salesHitPath(url, p.domain);
-        return Boolean(path && !used.has(path) && !/(?:^|\/)index(?:\.[^/]*)?$/iu.test(path) &&
-          !/\b(?:people|staff|team|authors?|profiles?|contacts?|contactus)\b/iu.test(path.replace(/_/gu, '-')));
-      };
-      const references = (page: CompanyOverviewPage, domain: string) => {
-        const evidence = relevantSalesEvidence(captureSalesEvidence(page, domain, salesVocabulary(p), p.productTags), terms);
-        const tenantEvidence = tenantSalesStatements(page, domain, terms)
-          .filter(item => !evidence.some(shared => shared.quote === item.quote));
-        return [...evidence, ...tenantEvidence];
-      };
-      const scopePageAllowed = (url: string) => newSalesPage(url) ? mayMatchUrl(url) : Promise.resolve(false);
-      const response = await input.broker.invoke<{ q: string; summaryDomain: string; pages: number }, SearxngSearchOutput>(
-        'searxng.search', { q: query, summaryDomain: p.domain, pages: 1 }, {
-          workspaceId: input.workspaceId, runId: input.runId, correlationId: input.runId + ':' + input.companyId + ':fit-role-search',
-          taskContractId: 'discovery.extract_company', purpose: 'discovery', signal,
-          artifactSubject: { subjectType: 'company', subjectId: input.companyId }, authorizeExternalAction: input.authorizeExternalAction,
-        });
-      const hits = response.data.results.filter(result => newSalesPage(result.url));
-      if (productGap) hits.sort((a, b) =>
-        productPageScore({ url: b.url, label: b.title ?? '' }, terms) -
-        productPageScore({ url: a.url, label: a.title ?? '' }, terms));
-      let unavailable = false;
-      const hit = hits[0];
-      if (hit) {
-        hitUrl = hit.url;
-        const page = await fetchSalesEvidencePage(scope, hit.url, scopePageAllowed);
-        unavailable = !page;
-        if (page) {
-          hitUrl = page.url;
-          const evidence = references(page, p.domain);
-          if (evidence.length) return { status: 'verified', query, hitUrl, evidence };
+      const lookup = async () => {
+        const response = await input.broker.invoke<{ q: string; summaryDomain: string; pages: number }, SearxngSearchOutput>(
+          'searxng.search', { q: query, summaryDomain: p.domain, pages: 1 }, {
+            workspaceId: input.workspaceId, runId: input.runId, correlationId: input.runId + ':' + input.companyId + ':fit-role-search',
+            taskContractId: 'discovery.extract_company', purpose: 'discovery', signal,
+            artifactSubject: { subjectType: 'company', subjectId: input.companyId }, authorizeExternalAction: input.authorizeExternalAction,
+          });
+        const hits = response.data.results.filter(result => newSalesPage(result.url))
+          .map(result => ({ url: result.url, score: productPageScore({ url: result.url, label: result.title ?? '' }, terms) }));
+        if (productGap) hits.sort((a, b) => b.score - a.score);
+        let usable = hits.length === 0;
+        for (const hit of hits.slice(0, productGap ? 3 : 1)) {
+          if (confirmed) break;
+          hitUrl = hit.url;
+          const page = await fetchSalesEvidencePage(scope, hit.url, scopePageAllowed);
+          if (!page) continue;
+          usable = true;
+          confirm(page, p.domain);
         }
-      }
-      if (productGap && navigation) {
+        return usable;
+      };
+      const followNavigation = async () => {
+        if (!productGap || !navigation) return true;
         const links = navigation.links ?? (await fetchSalesEvidencePage(scope, `https://${p.domain}/`, mayMatchUrl))?.links ?? [];
-        const direct = links.filter(link => newSalesPage(link.url))
-          .map(link => ({ link, score: productPageScore(link, terms) }))
-          .filter(item => item.score > 1).sort((a, b) => b.score - a.score)[0]?.link;
-        if (direct && direct.url !== hitUrl) {
-          const page = await fetchSalesEvidencePage(scope, direct.url, scopePageAllowed);
-          const evidence = page ? references(page, p.domain) : [];
-          if (page && evidence.length) return { status: 'verified', query, hitUrl: page.url, evidence };
+        if (confirmed) return true;
+        const tried = new Set<string>();
+        const openShop = async () => {
+          const linked = await followShopLink(scope, links, navigation.buyer, terms, mayMatchUrl);
+          if (linked) confirm(linked.page, linked.domain, true);
+        };
+        const observedShop = links.some(link => !firstPartySalesLink(link, p.domain) && isShopLink(link));
+        if (observedShop) await openShop();
+        if (confirmed) return true;
+
+        const products = async (available: readonly SalesPageLink[]) => {
+          const ranked = available.filter(link => link.url !== hitUrl && !tried.has(link.url) && newSalesPage(link.url))
+            .map(link => ({ link, score: productPageScore(link, terms, true) }))
+            .filter(item => item.score > 1).sort((a, b) => b.score - a.score).slice(0, 2);
+          await Promise.all(ranked.map(async ({ link }) => {
+            tried.add(link.url);
+            const page = await fetchSalesEvidencePage(scope, link.url, scopePageAllowed);
+            if (page) confirm(page, p.domain);
+          }));
+        };
+        await products(links);
+        if (confirmed) return true;
+
+        const catalog = links.filter(link => !tried.has(link.url) && newSalesPage(link.url))
+          .map(link => ({ link, score: salesCatalogPriority(link) }))
+          .filter(item => item.score > 0).sort((a, b) => b.score - a.score)[0]?.link;
+        if (catalog) {
+          const page = await fetchSalesEvidencePage(scope, catalog.url, scopePageAllowed);
+          if (page) {
+            await products(page.links.filter(link => link.url !== page.url));
+            if (!confirmed) confirm(page, p.domain);
+          }
         }
-        const linked = await followShopLink(scope, links, navigation.buyer, terms, mayMatchUrl);
-        if (linked) {
-          const evidence = references(linked.page, linked.domain);
-          if (evidence.length) return { status: 'verified', query, hitUrl: linked.page.url, evidence, verifiedShop: true };
-        }
-      }
-      return { status: unavailable ? 'unavailable' : 'no_evidence', query, hitUrl, evidence: [] };
+        if (!confirmed && !observedShop) await openShop();
+        return true;
+      };
+      const availability = await Promise.all([lookup().catch(recover), followNavigation().catch(recover)]);
+      return confirmed ?? { status: availability.every(Boolean) ? 'no_evidence' : 'unavailable', query, hitUrl, evidence: [] };
     });
   } catch (error) {
-    input.signal?.throwIfAborted();
-    if (!(error instanceof WebsiteDeadline) && (isExecutionControlError(error) ||
-      error instanceof BudgetExceededError || error instanceof BudgetOperationReplayError)) throw error;
-    return { status: 'unavailable', query, hitUrl, evidence: [] };
+    recover(error);
+    return confirmed ?? { status: 'unavailable', query, hitUrl, evidence: [] };
   }
 }

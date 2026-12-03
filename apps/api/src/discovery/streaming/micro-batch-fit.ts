@@ -496,6 +496,10 @@ export async function runMicroBatchStreamingFit(
   }), 4);
   misses.sort((a, b) => a.originalIndex - b.originalIndex);
 
+  const searchTargets = (candidate: MicroBatchFitCandidate, citations = citationsFor(candidate)) =>
+    [...citations.map(c => c.url), candidate.page?.url, candidate.profile.homepageUrl, candidate.rawEvidence?.overviewPage?.url]
+      .filter((url): url is string => Boolean(url));
+
   if (misses.length > 0) {
     const quickContract = getTask('discovery.quick_judge')!;
     const systemPrompt = buildMicroBatchFitSystemPrompt(input.icp);
@@ -509,6 +513,22 @@ export async function runMicroBatchStreamingFit(
       batchEntries: typeof misses,
     ): Promise<MicroBatchFitCandidateResult[]> => {
       const batchCandidates = batchEntries.map((entry) => entry.candidate);
+      const earlyProductSearches = new Map<string, Promise<
+        { outcome: SalesSearchOutcome } | { error: unknown }
+      >>();
+      if (escalateBorderline && terms.length) {
+        for (const { candidate } of batchEntries) {
+          const profile = candidate.profile;
+          const text = [profile.summary, ...profile.productTags].filter(Boolean).join(' ');
+          if (!candidate.searchSales || candidate.evidenceLimit || candidate.identityConflict ||
+              !['distributor', 'wholesaler', 'retailer'].includes(profile.tradeRole) ||
+              !hasProductTerm(text, [...terms, ...applicationTerms]) ||
+              relevantSalesEvidence(citationsFor(candidate), terms).length) continue;
+          const search = candidate.searchSales(searchTargets(candidate), true)
+            .then(outcome => ({ outcome }), (error: unknown) => ({ error }));
+          earlyProductSearches.set(candidate.companyId, search);
+        }
+      }
       const byBatchIdx = new Map<number, FastBatchJudgmentItem>();
       try {
         fastBatchCalls += 1;
@@ -561,8 +581,9 @@ export async function runMicroBatchStreamingFit(
         const evidenceEligible = !entry.candidate.evidenceLimit && !entry.candidate.identityConflict && escalateBorderline;
         const described = [p.summary, ...p.productTags, entry.candidate.rawEvidence?.visibleText].filter(Boolean).join(' ');
         const citations = citationsFor(entry.candidate);
+        const fastVerdict = fastItem && toFitV3ResultFromFast(fastItem).verdict;
         const productGap = evidenceEligible && fastItem && !fastItem.peer_exclusion_hit &&
-          toFitV3ResultFromFast(fastItem).verdict !== 'match' &&
+          fastVerdict !== 'match' &&
           (fastItem.buyer_role_pass || fastItem.industry_track_pass || hasProductTerm(described, applicationTerms)) &&
           relevantSalesEvidence(citations, terms).length === 0;
         let needsEscalation = !entry.candidate.evidenceLimit && escalateBorderline &&
@@ -572,13 +593,16 @@ export async function runMicroBatchStreamingFit(
         let escalated = false;
 
         let search: SalesSearchOutcome | undefined;
-        if (evidenceEligible && (unclear || productGap) && entry.candidate.searchSales) {
-          const usedUrls = citations.map(c => c.url);
-          if (entry.candidate.page) usedUrls.push(entry.candidate.page.url);
-          if (p.homepageUrl) usedUrls.push(p.homepageUrl);
-          if (entry.candidate.rawEvidence?.overviewPage) usedUrls.push(entry.candidate.rawEvidence.overviewPage.url);
-          search = await entry.candidate.searchSales(usedUrls, Boolean(productGap));
-          needsEscalation ||= search.status === 'verified';
+        const early = await earlyProductSearches.get(entry.candidate.companyId);
+        if (early && 'error' in early) throw early.error;
+        if (evidenceEligible && !fastItem?.peer_exclusion_hit) {
+          search = early?.outcome;
+          if (!search && (unclear || productGap) && entry.candidate.searchSales) {
+            search = await entry.candidate.searchSales(searchTargets(entry.candidate, citations), Boolean(productGap));
+          }
+        }
+        if (search) {
+          needsEscalation ||= search.status === 'verified' && fastVerdict !== 'match';
           const source = search.verifiedShop ? 'verified_shop' : 'targeted_search';
           citations.push(...search.evidence.map((e): FitCitation => ({ ...e, source, tenantOnly: true })));
         }
