@@ -315,7 +315,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
           icp: [
             this.icpText(query),
             ...(categories.length ? [
-              `用短检索词。第一组用常见品类加买家角色（品类：${categories.join('、')}），后续可按实际产品细分。`,
+              `每条检索用一个短产品词和一种买家角色。第一组用常见品类加买家角色（品类：${categories.join('、')}），后续可按实际产品细分。`,
             ] : []),
           ].join('；'),
           ...(this.marketHint(query) ? { market: this.marketHint(query) } : {}),

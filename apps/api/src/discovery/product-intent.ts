@@ -8,6 +8,8 @@ export interface ProductIntent {
 
 const SOLAR_PRODUCT = /\b(?:solar|photovoltaics?|pv|hjt|topcon)\b|fotovolta|fotowolta|zonnepane|solaranlag|solarteur|güneş\s+enerj|太陽光|태양광|光伏|太阳能|điện mặt trời|โซล่าเซลล์/iu;
 const SOLAR_CHANNEL = /\bepc\b|工程总包/iu;
+const OIL_ROTARY_SCREW_COMPRESSOR =
+  /^(?:industrial )?oil (?:injected|flooded|lubricated) rotary screw(?: air)? compressors?$/u;
 interface ProductAlias {
   pattern: RegExp;
   terms: readonly string[];
@@ -25,7 +27,7 @@ const ALIASES: readonly ProductAlias[] = [
   {
     pattern: /\b(?:air compressors?|compressed air)\b|空压机|空气压缩机/iu,
     terms: ['air compressor', 'compressed air equipment', '空压机'],
-    searchPattern: /^(?:industrial )?oil[ -](?:injected|flooded|lubricated) rotary screw compressors?$/iu,
+    searchPattern: OIL_ROTARY_SCREW_COMPRESSOR,
   },
   { pattern: /\bstainless steel pumps?\b|不锈钢泵/iu, terms: ['stainless steel pump', '不锈钢泵'] },
 ];
@@ -105,7 +107,7 @@ export function directProductTerms(intent: ProductIntent): string[] {
 export function productCategorySearchTerms(intent: ProductIntent, language: SearchLanguage): string[] {
   const categories = ALIASES
     .filter(({ pattern, searchPattern }) => intent.confirmed_products.some((term) => {
-      const product = term.normalize('NFKC').replace(/[‐‑–—]/gu, '-').replace(/\s+/gu, ' ');
+      const product = normalizedText(term);
       return pattern.test(product) || searchPattern?.test(product);
     }))
     .flatMap(({ terms, searchTerms }) => searchTerms ?? terms);
@@ -141,6 +143,10 @@ export function supplementarySearchAnchors(query: { filters?: Record<string, unk
   if (['oem_integrator', 'end_user'].includes(String(query.filters?.buyer_segment))) {
     const scoped = productTerms(query.keywords).filter(term => hasProductTerm(term, anchors));
     if (scoped.length) return scoped;
+  }
+  const confirmed = readProductIntent(query.filters).confirmed_products;
+  if (searchLanguageFor(query) === 'en' && confirmed.some((term) => OIL_ROTARY_SCREW_COMPRESSOR.test(normalizedText(term)))) {
+    return [...anchors, 'rotary screw compressor', 'rotary screw air compressor'];
   }
   return anchors;
 }
