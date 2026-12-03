@@ -567,14 +567,15 @@ async function fetchSinglePageHtml(
 
 /** Fetch exactly the first-party search hit, without exploring other pages or rendering it. */
 export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreamingInput, url: string,
-  mayMatchUrl: (url: string) => Promise<boolean>, companyPage?: 'home' | 'about'): Promise<(CompanyOverviewPage & {
+  mayMatchUrl: (url: string) => Promise<boolean>, companyPage?: 'home' | 'about',
+  limits?: Pick<HttpGetInput, 'timeoutMs' | 'maxRedirects'>): Promise<(CompanyOverviewPage & {
     links: readonly SalesPageLink[];
     legalText: string;
   }) | null> {
   const allowed = (page: string) => companyWebsiteSource(page, input.domain) ? mayMatchUrl(page) : Promise.resolve(false);
   if (!await allowed(url)) return null;
   const response = await input.broker.invoke<HttpGetInput, HttpGetOutput>('http.get',
-    { url, respectRobots: true, timeoutMs: 10_000 }, { ...toolCtx(input, 'l1-sales'), allowSalesRedirect: allowed })
+    { url, respectRobots: true, timeoutMs: 10_000, ...limits }, { ...toolCtx(input, 'l1-sales'), allowSalesRedirect: allowed })
     .catch((error: unknown) => {
       input.signal?.throwIfAborted();
       // Only socket failures marked by the public HTTP transport are unavailability.

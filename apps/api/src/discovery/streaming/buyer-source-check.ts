@@ -15,10 +15,11 @@ import { isBuyerTermsPage } from './sales-page-links';
 import { websiteBuyerOperator } from './buyer-operator';
 import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
 import { isExecutionControlError } from '../../execution-limits/execution-control-error';
+import { STREAMING_L1_BUYER_PAGE_MS, STREAMING_L1_BUYER_PAGE_REDIRECTS,
+  STREAMING_L1_BUYER_REVIEW_MS, STREAMING_L1_BUYER_SITE_MS } from '../../execution-limits/streaming-l1-limits';
 
 const ABOUT_PAGE = /(?:^|\/)(?:about(?:-us)?|company(?:-profile)?)(?:[./_-]|$)/iu;
-// Leave time to return partial results before the caller's six-second deadline.
-const COMPANY_PAGES_TIMEOUT_MS = 5_800;
+const BUYER_PAGE_LIMITS = { timeoutMs: STREAMING_L1_BUYER_PAGE_MS, maxRedirects: STREAMING_L1_BUYER_PAGE_REDIRECTS } as const;
 const CONTROL_CHAIN_TIMEOUT_MS = 4_500;
 // A name lookup includes Broker admission and queue time before the registry responds.
 const EARLY_REGISTRY_NAME_TIMEOUT_MS = 4_000;
@@ -97,7 +98,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
   const chain: ControlLink[] = [];
   const timings: Partial<Record<BuyerSourceStep, BuyerSourceStepTiming>> = {};
   const running = new Map<BuyerSourceStep, number>();
-  const elapsed = (started: number) => Math.min(10_000, Math.round(performance.now() - started));
+  const elapsed = (started: number) => Math.min(STREAMING_L1_BUYER_REVIEW_MS, Math.round(performance.now() - started));
   const measure: MeasureStep = async (step, read) => {
     const started = performance.now();
     running.set(step, started);
@@ -151,8 +152,10 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
   }
 
   input.onProgress?.(snapshot);
-  const site = withFetchDeadline(source.signal, input.early ? 8_000 : COMPANY_PAGES_TIMEOUT_MS, async signal => {
-    const scoped = { ...source, signal };
+  const site = withFetchDeadline(source.signal, STREAMING_L1_BUYER_SITE_MS, async signal => {
+    const readPage = (url: string, tag: 'home' | 'about') =>
+      withFetchDeadline(signal, STREAMING_L1_BUYER_PAGE_MS, pageSignal =>
+        fetchSalesEvidencePage({ ...source, signal: pageSignal }, url, mayMatchUrl, tag, BUYER_PAGE_LIMITS));
     const homeUrl = companyWebsiteSource(source.homepageUrl, source.domain) ?? 'https://' + source.domain + '/';
     const retained = await measure('retainedPage', async () => {
       const seen = new Set<string>();
@@ -179,8 +182,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     let home = retained;
     if (!home?.links?.length && !pages.some(page => page.url === homeUrl)) {
       try {
-        home = await measure('home', () => withFetchDeadline(signal, input.early ? 4_000 : COMPANY_PAGES_TIMEOUT_MS,
-          homeSignal => fetchSalesEvidencePage({ ...scoped, signal: homeSignal }, homeUrl, mayMatchUrl, 'home'))) ?? retained;
+        home = await measure('home', () => readPage(homeUrl, 'home')) ?? retained;
         signal.throwIfAborted();
         if (home && home !== retained) { pages.push(home); fetched = true; }
       } catch (error) {
@@ -201,7 +203,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     const next = (input.verifyGroup ? about ?? disclosure : disclosure ?? about) ??
       'https://' + source.domain + (input.verifyGroup ? '/about-us/' : '/contact-us');
     if (seen.has(next)) return;
-    const page = await measure('secondaryPage', () => fetchSalesEvidencePage(scoped, next, mayMatchUrl, 'about'));
+    const page = await measure('secondaryPage', () => readPage(next, 'about'));
     signal.throwIfAborted();
     if (page) { pages.push(page); fetched = true; }
   }).then(() => { if (siteState === 'pending') siteState = 'completed'; }, (error: unknown) => {

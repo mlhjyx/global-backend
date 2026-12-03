@@ -232,6 +232,8 @@ export interface HttpGetInput {
   timeoutMs?: number;
   /** Homepage fallback only. Check robots and stop at redirects to preserve that decision. */
   respectRobots?: true;
+  /** An authorized page read can opt in to a single redirect. */
+  maxRedirects?: 1;
   /** 附加请求头（结构化端点需要的 UA/Accept 等）。 */
   headers?: Record<string, string>;
 }
@@ -283,7 +285,8 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
   },
   capabilities: { produces: ["domain"], accepts: ["domain"] },
   idempotencyKey: (i) =>
-    `http.get:${stableKey({ url: i.url, method: i.method ?? "GET", ...(i.respectRobots ? { respectRobots: true } : {}) })}`,
+    `http.get:${stableKey({ url: i.url, method: i.method ?? "GET", ...(i.respectRobots ? { respectRobots: true } : {}),
+      ...(i.maxRedirects === 1 ? { maxRedirects: 1 } : {}) })}`,
   durableResultStrategy: {
     kind: "artifact_reference",
     schema: "http-get/v1",
@@ -321,7 +324,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
           headers: { "User-Agent": ctx.taskContractId === 'contact.find_decision_makers' && input.respectRobots ? HTTP_FIRST_UA : HTTP_GET_UA, ...input.headers },
           timeoutMs: input.timeoutMs ?? 15_000,
           maxBytes: MAX_HTTP_GET_ARTIFACT_BYTES,
-          maxRedirects: input.respectRobots && !beforeRedirect ? 0 : MAX_REDIRECT_HOPS,
+          maxRedirects: input.respectRobots && !beforeRedirect ? 0 : input.maxRedirects === 1 ? 1 : MAX_REDIRECT_HOPS,
         },
         {
           beforeRedirect,

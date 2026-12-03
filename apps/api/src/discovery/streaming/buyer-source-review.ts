@@ -1,14 +1,12 @@
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { STREAMING_L1_BUYER_REVIEW_MS } from '../../execution-limits/streaming-l1-limits';
 import { TenantConcurrencySemaphore, TenantConcurrencyTimeoutError } from '../../runtime/tenant-concurrency-semaphore';
 import type { BuyerSourceEvidence, BuyerSourceStepTiming } from './buyer-qualification';
 import { WebsiteDeadline, withFetchDeadline } from './fetch-deadline';
 
-const CHECK_MS = 6_000;
-const EARLY_CHECK_MS = 10_000;
-const MAX_JOIN_MS = 4_000;
 const MIN_CHECK_MS = 100;
 const slots = new TenantConcurrencySemaphore({
-  name: 'streaming_l1_buyer_source', perTenantLimit: 4, globalLimit: 4, acquireTimeoutMs: EARLY_CHECK_MS,
+  name: 'streaming_l1_buyer_source', perTenantLimit: 4, globalLimit: 4, acquireTimeoutMs: STREAMING_L1_BUYER_REVIEW_MS,
 });
 
 export type ReadBuyerSource = (signal: AbortSignal, observe: (snapshot: () => BuyerSourceEvidence) => void,
@@ -29,14 +27,14 @@ export function createBuyerSourceReview(options: BuyerSourceReviewOptions) {
   let queueTiming: BuyerSourceStepTiming | undefined;
   let partial: (() => BuyerSourceEvidence) | undefined;
   let completed: BuyerSourceEvidence | undefined;
-  const remaining = () => options.remainingCompanyBudgetMs?.() ?? EARLY_CHECK_MS;
+  const remaining = () => options.remainingCompanyBudgetMs?.() ?? STREAMING_L1_BUYER_REVIEW_MS;
   const attach = (evidence: BuyerSourceEvidence): BuyerSourceEvidence => ({
     ...evidence,
     ...(queueTiming ? { timings: { ...evidence.timings, queue: queueTiming } } : {}),
   });
   const expired = (reason: NonNullable<BuyerSourceEvidence['stopReason']>): BuyerSourceEvidence => {
     if (!queueTiming && queueStartedAt !== undefined) queueTiming = {
-      ms: Math.min(EARLY_CHECK_MS, Math.round(performance.now() - queueStartedAt)), state: 'deadline',
+      ms: Math.min(STREAMING_L1_BUYER_REVIEW_MS, Math.round(performance.now() - queueStartedAt)), state: 'deadline',
     };
     const snapshot = partial?.() ?? { status: 'deadline' as const };
     return attach({ ...snapshot, status: 'deadline', stopReason: reason });
@@ -51,7 +49,7 @@ export function createBuyerSourceReview(options: BuyerSourceReviewOptions) {
       queueStartedAt = queuedAt;
       try {
         const release = await withFetchDeadline(signal, budgetMs, live => slots.acquire(options.workspaceId, live));
-        queueTiming = { ms: Math.min(EARLY_CHECK_MS, Math.round(performance.now() - queuedAt)), state: 'completed' };
+        queueTiming = { ms: Math.min(STREAMING_L1_BUYER_REVIEW_MS, Math.round(performance.now() - queuedAt)), state: 'completed' };
         try {
           const wireMs = Math.min(deadline - performance.now(), remaining());
           if (wireMs < MIN_CHECK_MS) return expired('budget');
@@ -68,7 +66,7 @@ export function createBuyerSourceReview(options: BuyerSourceReviewOptions) {
         const isDeadline = error instanceof WebsiteDeadline || error instanceof TenantConcurrencyTimeoutError;
         if (!isDeadline && isExecutionControlError(error)) throw error;
         if (!queueTiming) queueTiming = {
-          ms: Math.min(EARLY_CHECK_MS, Math.round(performance.now() - queuedAt)), state: isDeadline ? 'deadline' : 'unavailable',
+          ms: Math.min(STREAMING_L1_BUYER_REVIEW_MS, Math.round(performance.now() - queuedAt)), state: isDeadline ? 'deadline' : 'unavailable',
         };
         return isDeadline ? expired(partial ? 'reading' : 'queue')
           : attach({ ...partial?.(), status: 'unavailable' });
@@ -81,22 +79,16 @@ export function createBuyerSourceReview(options: BuyerSourceReviewOptions) {
 
   return {
     startEarly() {
-      if (!pending && !signal.aborted) launch(Math.min(EARLY_CHECK_MS, remaining()), true);
+      if (!pending && !signal.aborted) launch(Math.min(STREAMING_L1_BUYER_REVIEW_MS, remaining()), true);
     },
     completed: () => completed,
-    async finish(remainingStageMs: number): Promise<BuyerSourceEvidence> {
+    finish(remainingStageMs: number): Promise<BuyerSourceEvidence> {
       options.signal?.throwIfAborted();
-      const started = pending;
-      if (!started) return launch(Math.min(CHECK_MS, remainingStageMs, remaining()), false);
-      try {
-        return await withFetchDeadline(options.signal, Math.max(0, Math.min(MAX_JOIN_MS, remaining())), () => started);
-      } catch (error) {
-        options.signal?.throwIfAborted();
-        if (!(error instanceof WebsiteDeadline)) throw error;
-        const result = expired('join');
-        cancel.abort(error);
-        return result;
-      }
+      if (pending) return pending;
+      // The model's stage deadline must not cut short a source read with its own
+      // deadline. Callers without a company clock still supply a stage allowance.
+      const available = options.remainingCompanyBudgetMs?.() ?? remainingStageMs;
+      return launch(Math.min(STREAMING_L1_BUYER_REVIEW_MS, available), false);
     },
     cancel() {
       cancel.abort(new WebsiteDeadline());
