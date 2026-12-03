@@ -170,6 +170,13 @@ export interface ObjectiveExtractionOutcome {
   readonly profile: ObjectiveCompanyProfile;
   readonly source: 'merged_llm' | 'deterministic_rules';
   readonly llmCalled: boolean;
+  readonly modelSource?: {
+    readonly winner: string;
+    readonly gatewayModel: string;
+    readonly reportedModel?: string;
+    readonly cacheHit: boolean;
+    readonly alternateStarted: boolean;
+  };
 }
 
 function sanitizeTextZeroPii(raw: string | null | undefined, maxLen: number): string | null {
@@ -568,6 +575,7 @@ export async function extractObjectiveCompanyProfile(
       },
       {
         contractVersion: OBJECTIVE_EXTRACTION_SCHEMA_VERSION,
+        useRegisteredHedge: true,
         telemetry: input.runtimeTelemetry,
       },
     );
@@ -602,6 +610,15 @@ export async function extractObjectiveCompanyProfile(
       }),
       source: 'merged_llm',
       llmCalled: true,
+      ...(result.runtimeExecution.hedgeAlternateStarted !== undefined ? {
+        modelSource: {
+          winner: result.runtimeExecution.runtimeResolvedAlias,
+          gatewayModel: result.runtimeExecution.gatewayResolvedModel,
+          ...(result.reportedModel ? { reportedModel: result.reportedModel } : {}),
+          cacheHit: result.runtimeExecution.cacheHit === true,
+          alternateStarted: result.runtimeExecution.hedgeAlternateStarted,
+        },
+      } : {}),
     };
   } catch (error) {
     if (isExecutionControlError(error)) throw error;

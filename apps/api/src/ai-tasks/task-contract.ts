@@ -45,6 +45,8 @@ export interface AiTaskContract {
   timeoutMs?: number;
   /** Earlier deadline for the primary structured attempt when a fallback is available. */
   primaryAttemptTimeoutMs?: number;
+  /** Optional race for a caller using this task's registered primary and first fallback. */
+  hedgedFallback?: { primary: string; alternate: string; afterMs: number };
   /** Retry budget for transient failures (broker/activity level). */
   retry?: number;
   /** Max concurrent tool invocations this task may hold. */

@@ -445,6 +445,13 @@ export class RouterModelGateway extends ModelGateway {
           },
         );
       }
+      if (input.onBeforeStructuredRepair?.() === 'use-fallback') {
+        throw new ProviderOutputError('structured output rejected before cross-model fallback', first.usage, {
+          reasonCode: 'STRUCTURED_OUTPUT_REJECTED_FOR_FALLBACK', callCount: first.callCount ?? 1,
+          provider: first.provider, model: first.model, reportedModel: first.reportedModel,
+          modelResolutionSource: first.modelResolutionSource,
+        });
+      }
       // 修复重试：schema 或任务硬门只共享这唯一一次调用，绝不形成开放循环。
       let repair: ModelResult<T>;
       if (runCtx.authorizeExternalAction) {

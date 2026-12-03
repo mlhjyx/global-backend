@@ -42,7 +42,7 @@ import {
   runMicroBatchStreamingFit,
   type MicroBatchFitCandidate, type MicroBatchFitCandidateResult,
 } from '../discovery/streaming/micro-batch-fit';
-import { extractObjectiveCompanyProfile } from '../discovery/streaming/objective-company-extractor';
+import { extractObjectiveCompanyProfile, type ObjectiveExtractionOutcome } from '../discovery/streaming/objective-company-extractor';
 import type { StreamingCompanyExtraction } from '../discovery/streaming/raw-http-extractor';
 import type { SharedFactsStreamingHook } from '../discovery/streaming/shared-facts-hook';
 import {
@@ -307,6 +307,7 @@ export interface MicroBatchActivityDeps {
 }
 
 interface PreparedCompanyForFit {
+  readonly objectiveModel?: ObjectiveExtractionOutcome['modelSource'];
   readonly stages: L1Stages;
   readonly readyAt: number;
   readonly sourceCompanyId: string;
@@ -423,14 +424,19 @@ async function extractSingleCompanyForMicroBatch(params: {
       extraction, authorizeExternalAction, freshnessTier: 'hot' as const,
       cooldownFlagged: resolved.cooldownFlagged, retryAfterDays: resolved.cooldownRetryAfterDays,
     };
-    const objectiveProfile = resolved.sharedObjectiveProfile ?? (await stages.run('extract', (signal) =>
-      extractObjectiveCompanyProfile({ ...objectiveInput, signal }), false).catch((error: unknown) => {
-        if (!(error instanceof L1StageTimeout)) throw error;
-        // Keep the captured page. Rebuild just the objective profile from that evidence
-        // without repeating a model request whose provider may already have charged it.
-        stages.retries.extract++;
-        return extractObjectiveCompanyProfile({ ...objectiveInput, rulesOnly: true });
-      })).profile;
+    let objectiveProfile = resolved.sharedObjectiveProfile;
+    let objectiveModel: ObjectiveExtractionOutcome['modelSource'];
+    if (!objectiveProfile) {
+      const outcome = await stages.run('extract', (signal) =>
+        extractObjectiveCompanyProfile({ ...objectiveInput, signal }), false).catch((error: unknown) => {
+          if (!(error instanceof L1StageTimeout)) throw error;
+          // Reuse the captured page without repeating a possibly billed model call.
+          stages.retries.extract++;
+          return extractObjectiveCompanyProfile({ ...objectiveInput, rulesOnly: true });
+        });
+      objectiveProfile = outcome.profile;
+      objectiveModel = outcome.modelSource;
+    }
 
     const vocabulary = salesVocabulary(objectiveProfile);
     const captured = extraction?.salesPage;
@@ -483,7 +489,7 @@ async function extractSingleCompanyForMicroBatch(params: {
       company, isImportedBuyer, effectiveDomain, extraction, overviewPage, stages,
       sharedFactHit: resolved.sharedFactHit, sharedWebsiteFact: resolved.sharedWebsiteFact,
       cooldownFlagged: resolved.cooldownFlagged,
-      cooldownRetryAfterDays: resolved.cooldownRetryAfterDays, candidate, readyAt: performance.now(), sourceCompanyId: params.company.id,
+      objectiveModel, cooldownRetryAfterDays: resolved.cooldownRetryAfterDays, candidate, readyAt: performance.now(), sourceCompanyId: params.company.id,
     };
     if (shouldEmitObjectiveWriteback(prepared)) {
       onWritebackReady({
@@ -763,6 +769,7 @@ export async function processStreamingL1MicroBatchHelper(
             ...(buyerSource ? { buyerSource } : {}),
           } : {}),
           escalated: item.escalated,
+          ...(prep.objectiveModel ? { l1ObjectiveModel: prep.objectiveModel } : {}),
           l1TimingsMs: { ...prep.stages.ms, writeback: Math.round(performance.now() - writebackStarted) },
           sharedFactHit: prep.sharedFactHit,
           cooldownFlagged: prep.cooldownFlagged,

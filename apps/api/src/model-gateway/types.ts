@@ -95,6 +95,8 @@ export interface GenerateStructuredInput {
    * artifact remains an observable, billable failed attempt.
    */
   validateOutput?: (data: unknown) => void;
+  /** Called after a known-settlement invalid response, before the router's single repair. */
+  onBeforeStructuredRepair?: () => 'use-fallback' | void;
   /**
    * Permit the router's single structured-output repair call to correct a
    * schema-valid artifact rejected by the deterministic task gate. The repair

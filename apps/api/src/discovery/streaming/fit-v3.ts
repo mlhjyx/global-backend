@@ -743,7 +743,10 @@ export async function judgeCompanyFitV3(args: {
       ...(args.authorizeExternalAction ? { authorizeExternalAction: args.authorizeExternalAction } : {}),
       ...(currentDiscoveryV3OperationScope(args) ? { durableResultSchema: 'fit-judgment/v1' as const } : {}),
     },
-    { telemetry: args.runtimeTelemetry, primaryAttemptTimeoutMs: args.primaryAttemptTimeoutMs },
+    {
+      telemetry: args.runtimeTelemetry, primaryAttemptTimeoutMs: args.primaryAttemptTimeoutMs,
+      fallbackOnInvalidPrimary: args.primaryAttemptTimeoutMs !== undefined,
+    },
   );
 
   const out = result.data;
