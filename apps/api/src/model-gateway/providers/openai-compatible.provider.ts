@@ -856,7 +856,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       const headers = discoveryV3GatewayRequestHeaders(ctx, url, init, model) ?? init.headers;
       return fetch(url, { ...init, headers, redirect: "error" });
     }
-    return fetchWith429Backoff(url, init);
+    return fetchWith429Backoff(url, init, { beforeSend: ctx?.beforeModelWire });
   }
 
   private async parseChatCompletionStream(

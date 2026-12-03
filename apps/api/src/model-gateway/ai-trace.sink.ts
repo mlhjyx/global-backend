@@ -11,6 +11,8 @@ export interface TraceEntry {
   model: string;
   status: 'OK' | 'ERROR';
   errorMessage?: string;
+  /** A dispatched hedged request was cancelled after another arm won. Its exact charge may arrive later. */
+  hedgeLoserAfterDispatch?: true;
   latencyMs: number;
   inputTokens?: number;
   outputTokens?: number;
@@ -128,6 +130,8 @@ export class AiTraceSink {
 
   record(entry: TraceEntry): void {
     const identity = modelIdentityMeta(entry);
+    const hedge = entry.hedgeLoserAfterDispatch
+      ? { wireOutcome: 'HEDGE_LOSER_CANCELLED_AFTER_DISPATCH', chargeStatus: 'POSSIBLY_BILLED' } : undefined;
     const budget =
       entry.budgetOperationId !== undefined && entry.budgetDisposition !== undefined
         ? {
@@ -159,11 +163,12 @@ export class AiTraceSink {
             costUsd: settled.costUsd,
             correlationId: entry.correlationId ?? null,
             meta:
-              identity || budget || cacheMeta
+              identity || budget || cacheMeta || hedge
                 ? ({
                     ...identity,
                     ...budget,
                     ...cacheMeta,
+                    ...hedge,
                   } as unknown as Prisma.InputJsonObject)
                 : undefined,
           },
@@ -172,7 +177,7 @@ export class AiTraceSink {
         // Charged failed calls get a ledger row too (settled.costUsd set): without
         // it the run cost aggregation can never see their spend. Released
         // operations and token-less errors keep the original no-row behavior.
-        if (settled.costUsd !== null || (entry.status === 'OK' && tokens > 0)) {
+        if (hedge || settled.costUsd !== null || (entry.status === 'OK' && tokens > 0)) {
           await tx.usageLedger.create({
             data: {
               workspaceId: entry.workspaceId,
@@ -185,6 +190,7 @@ export class AiTraceSink {
                 task: entry.task,
                 model: entry.model,
                 ...identity,
+                ...hedge,
                 ...(settled.costSource ? { costSource: settled.costSource } : {}),
                 ...(entry.runId ? { runId: entry.runId } : {}),
                 ...(entry.status !== 'OK' ? { status: entry.status } : {}),

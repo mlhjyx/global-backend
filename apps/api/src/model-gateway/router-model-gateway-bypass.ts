@@ -1,3 +1,4 @@
+import { HedgeLoserCancelled } from "./task-timeout";
 import type { AiTraceSink } from "./ai-trace.sink";
 import type { ModelProvider } from "./model-provider";
 import {
@@ -162,13 +163,18 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
         )
       : provider;
   const started = Date.now();
+  let wireDispatched = false;
+  const dispatchContext = input.task === "discovery.classify_trade_role" ? {
+    ...callCtx,
+    beforeModelWire: () => { callCtx.beforeModelWire?.(); wireDispatched = true; },
+  } : callCtx;
   try {
     if (ctx.authorizeExternalAction) {
       await params.assertExternalActionAuthorized(ctx);
     }
     const result = await params.call(
       dispatchProvider,
-      callCtx,
+      dispatchContext,
       params.taskSignal,
     );
     const substitution = params.buildSubstitution(
@@ -199,6 +205,7 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
     });
     return result;
   } catch (err) {
+    const cancelledHedge = wireDispatched && params.taskSignal?.reason instanceof HedgeLoserCancelled;
     const failedUsage =
       err instanceof ProviderOutputError ? err.usage : undefined;
     const failedModel =
@@ -218,7 +225,8 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
           : (input.model ?? "unknown"),
       ...(failedSubstitution ? { modelSubstitution: failedSubstitution } : {}),
       status: "ERROR",
-      errorMessage:
+      ...(cancelledHedge ? { hedgeLoserAfterDispatch: true as const } : {}),
+      errorMessage: cancelledHedge ? "HedgeLoserCancelled: dispatched, possibly billed" :
         err instanceof ProviderOutputError
           ? `${err.name}:${err.reasonCode}`
           : err instanceof ProviderHttpError

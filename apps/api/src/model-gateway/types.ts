@@ -5,6 +5,8 @@ import type { GatewaySettlementObservation } from './paid-model-settlement';
 
 /** Context threaded into every model call — for routing, tenancy, cost, trace. */
 export interface AiContext {
+  /** Internal preflight, immediately before a physical model request (including provider repairs). */
+  beforeModelWire?: () => void;
   /** 必须是真实 workspace uuid（ai_trace/usage_ledger @db.Uuid 列；伪值=记账静默失败）。 */
   workspaceId: string;
   userId?: string;
@@ -95,6 +97,8 @@ export interface GenerateStructuredInput {
    * artifact remains an observable, billable failed attempt.
    */
   validateOutput?: (data: unknown) => void;
+  /** Called after a known-settlement invalid response, before the router's single repair. */
+  onBeforeStructuredRepair?: () => 'use-fallback' | void;
   /**
    * Permit the router's single structured-output repair call to correct a
    * schema-valid artifact rejected by the deterministic task gate. The repair

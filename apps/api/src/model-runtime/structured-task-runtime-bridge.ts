@@ -31,6 +31,7 @@ import type {
   TaskModelContract,
 } from "./types";
 import { getTask } from "../ai-tasks/task-registry";
+import { readHedgedCacheEntry, runHedgedModelPair } from "./hedged-model-pair";
 import {
   activeLlmResultCache,
   llmResultCacheKey,
@@ -57,6 +58,7 @@ const STRUCTURED_ANSWER_REJECTIONS: ReadonlySet<string> = new Set([
   "STRUCTURED_OUTPUT_EMPTY_TRUNCATED",
   "STRUCTURED_OUTPUT_NOT_JSON",
   "STRUCTURED_OUTPUT_SCHEMA_INVALID_AFTER_REPAIR",
+  "STRUCTURED_OUTPUT_REJECTED_FOR_FALLBACK",
   "STRUCTURED_OUTPUT_TRUNCATED",
   "TASK_OUTPUT_REJECTED",
 ]);
@@ -97,6 +99,8 @@ function crossChannelRetryReason(
     : undefined;
 }
 
+class InvalidRuntimeAnswer extends Error {}
+
 export interface StructuredTaskRuntimeMetadata {
   contractVersion: string;
   protocol: ModelProtocol;
@@ -105,6 +109,7 @@ export interface StructuredTaskRuntimeMetadata {
   states: readonly ModelExecutionState[];
   transportAttempts: number;
   repairAttempts: number;
+  /** Physical calls reported by the returned gateway observation. Each other arm has its own gateway trace/settlement. */
   physicalCalls: number;
   gatewayRepairCalls: number;
   requestedAlias: string;
@@ -115,6 +120,8 @@ export interface StructuredTaskRuntimeMetadata {
   modelResolutionSource?: ModelResolutionSource;
   /** PR-B：本次结果来自 llm_extraction_cache（未发生网关调用、未结算）。 */
   cacheHit?: boolean;
+  /** Present under the first-valid policy. A cache hit dispatches neither arm. */
+  hedgeAlternateStarted?: boolean;
 }
 
 export type RuntimeStructuredModelResult<Output> = ModelResult<Output> & {
@@ -127,6 +134,12 @@ export interface StructuredTaskRuntimeOptions {
   telemetry?: RuntimeTelemetry;
   /** Budget the primary attempt against a caller-owned end-to-end deadline. */
   primaryAttemptTimeoutMs?: number;
+  /** Only a caller using the task's registered hedged policy can race two attempts. */
+  useRegisteredHedge?: boolean;
+  /** A bounded streaming judge can move a known-invalid first answer to its next approved model. */
+  fallbackOnInvalidPrimary?: boolean;
+  /** A caller-owned end-to-end budget can reject a fallback before it incurs a wire. */
+  beforeFallback?: () => void;
 }
 
 function reasoning(input: GenerateStructuredInput): ReasoningLevel {
@@ -263,13 +276,26 @@ export async function executeStructuredTaskWithRuntime<Output>(
   const schemaDigest = canonicalDigest(input.schema);
   const registeredModel = boundedInput.model ?? registeredTask?.model ?? requestedAlias;
   const nativeDiscovery = hasNativeDiscoveryModelScope(context);
+  const primaryModel = boundedInput.model ?? registeredTask?.model;
+  const fallbackModels = allowsCrossChannelFallback(context, nativeDiscovery)
+    ? resolveCrossChannelFallbackModels(primaryModel, boundedInput.task) : [];
+  const attemptModels = [boundedInput.model, ...fallbackModels];
+  const workspaceBypass = isWorkspaceModelBudgetBypass(context);
+  const plainWorkspace = workspaceBypass && !nativeDiscovery &&
+    context.durableResultSchema === undefined && context.onDurableReceipt === undefined;
+  const configuredHedge = options.useRegisteredHedge ? registeredTask?.hedgedFallback : undefined;
+  const hedge = plainWorkspace && configuredHedge && boundedInput.model === configuredHedge.primary &&
+    fallbackModels[0] === configuredHedge.alternate ? configuredHedge : undefined;
+  const skipPrimaryRepair = plainWorkspace && options.fallbackOnInvalidPrimary && fallbackModels.length > 0;
+  const primaryLimit = options.primaryAttemptTimeoutMs ?? registeredTask?.primaryAttemptTimeoutMs;
   const llmCache = registeredTask?.cacheable === true && !nativeDiscovery ? activeLlmResultCache() : null;
   const llmCacheKey = llmCache
     ? llmResultCacheKey({
         workspaceId: context.workspaceId,
         task: input.task,
         contractVersion,
-        promptVersion,
+        // Only the same ordered route and timing policy may reuse an arbitrated result.
+        promptVersion: hedge ? `${promptVersion}/first-valid-v1:${hedge.afterMs}:${primaryLimit}:${attemptModels.join(",")}` : promptVersion,
         model: registeredModel,
         requestDigest: canonicalDigest(requestMaterial),
         schemaDigest,
@@ -281,7 +307,10 @@ export async function executeStructuredTaskWithRuntime<Output>(
       .get(context.workspaceId, llmCacheKey)
       .catch(() => null);
     boundedInput.signal?.throwIfAborted();
-    if (hit && cachedResultIsValid(input.schema, hit.result, input.validateOutput)) {
+    const provenance = hedge ? readHedgedCacheEntry(hit?.result, attemptModels) : undefined;
+    const cachedData = hedge ? provenance?.data : hit?.result;
+    const cachedModel = provenance?.gatewayModel ?? registeredModel;
+    if (hit && (!hedge || provenance) && cachedResultIsValid(input.schema, cachedData, input.validateOutput)) {
       // 缓存短路必须留下与真实调用同构的 durable 收据：discovery lineage 把
       // 「invoked 但无收据」视为未知结果并整条作废。优先由网关落账（0 成本）。
       const settleCached = gateway.settleCachedStructured?.bind(gateway);
@@ -293,8 +322,8 @@ export async function executeStructuredTaskWithRuntime<Output>(
         context.platformEgress === undefined;
       if (canSettleCached) {
         const settled = await settleCached(input, context, {
-          data: hit.result as Output,
-          model: registeredModel,
+          data: cachedData as Output,
+          model: cachedModel,
         });
         boundedInput.signal?.throwIfAborted();
         console.log(`[llm-cache] task=${input.task} hit=true`);
@@ -311,7 +340,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
             physicalCalls: 0,
             gatewayRepairCalls: 0,
             requestedAlias,
-            runtimeResolvedAlias: requestedAlias,
+            runtimeResolvedAlias: provenance?.winner ?? requestedAlias,
             gatewayResolvedModel: settled.model ?? registeredModel,
             provider: settled.provider,
             ...(settled.reportedModel ? { reportedModel: settled.reportedModel } : {}),
@@ -329,9 +358,10 @@ export async function executeStructuredTaskWithRuntime<Output>(
       if (!receiptRequired) {
         console.log(`[llm-cache] task=${input.task} hit=true`);
         return {
-          data: hit.result as Output,
+          data: cachedData as Output,
           provider: "llm-cache",
-          model: registeredModel,
+          model: cachedModel,
+          ...(provenance?.reportedModel ? { reportedModel: provenance.reportedModel } : {}),
           callCount: 0,
           runtimeExecution: {
             contractVersion,
@@ -344,8 +374,10 @@ export async function executeStructuredTaskWithRuntime<Output>(
             physicalCalls: 0,
             gatewayRepairCalls: 0,
             requestedAlias,
-            runtimeResolvedAlias: requestedAlias,
-            gatewayResolvedModel: registeredModel,
+            runtimeResolvedAlias: provenance?.winner ?? requestedAlias,
+            gatewayResolvedModel: cachedModel,
+            ...(provenance?.reportedModel ? { reportedModel: provenance.reportedModel } : {}),
+            ...(hedge ? { hedgeAlternateStarted: false } : {}),
             provider: "llm-cache",
             cacheHit: true,
           },
@@ -356,7 +388,6 @@ export async function executeStructuredTaskWithRuntime<Output>(
       console.log(`[llm-cache] task=${input.task} hit=true unreceipted-fallthrough`);
     }
   }
-  let gatewayResult: ModelResult<Output> | undefined;
   const contract: TaskModelContract<typeof taskInput, Output> = {
     taskId: input.task,
     version: contractVersion,
@@ -382,118 +413,146 @@ export async function executeStructuredTaskWithRuntime<Output>(
     retryPolicy: { transportMaxAttempts: 1, contentRepairMaxAttempts: 0 },
     validateOutput: (_taskInput, output) => {
       const validation = checkAgainstSchema(input.schema, output);
-      if (!validation.valid)
-        throw new Error(
-          `output invalid: ${(validation.errors ?? []).join("; ")}`,
-        );
+      if (!validation.valid) {
+        const message = `output invalid: ${(validation.errors ?? []).join("; ")}`;
+        if (hedge || skipPrimaryRepair) throw new InvalidRuntimeAnswer(message);
+        throw new Error(message);
+      }
       input.validateOutput?.(output);
     },
   };
-  const primaryModel = boundedInput.model ?? registeredTask?.model;
-  const canCrossChannelFallback = allowsCrossChannelFallback(context, nativeDiscovery);
-  const fallbackModels = canCrossChannelFallback
-    ? resolveCrossChannelFallbackModels(primaryModel, boundedInput.task)
-    : [];
-  const attemptModels: Array<string | undefined> = [boundedInput.model, ...fallbackModels];
-  const primaryAttemptSignal = fallbackModels.length > 0
-    ? withTaskTimeoutSignal(
-        boundedInput.signal,
-        options.primaryAttemptTimeoutMs ?? registeredTask?.primaryAttemptTimeoutMs,
-      )
-    : boundedInput.signal;
-  const workspaceBypass = isWorkspaceModelBudgetBypass(context);
-
-  let activeResolvedAlias = requestedAlias;
-  let activeAttemptInput = boundedInput;
-  let activeAttemptCtx = context;
-  const runtime = new ModelExecutionRuntime<typeof taskInput, Output>({
-    telemetry: options.telemetry,
-    transport: {
-      dispatch: async () => {
-        gatewayResult = await gateway.generateStructured<Output>(
-          activeAttemptInput,
-          activeAttemptCtx,
-        );
-        return {
-          output: gatewayResult.data,
-          requestedAlias,
-          resolvedAlias: activeResolvedAlias,
-          reportedModel: gatewayResult.reportedModel,
-          protocol,
-          usage: {
-            inputTokens: gatewayResult.usage?.inputTokens ?? 0,
-            outputTokens: gatewayResult.usage?.outputTokens ?? 0,
-          },
-          settlement: "known",
-        };
-      },
-    },
+  const primarySignal = fallbackModels.length ? withTaskTimeoutSignal(boundedInput.signal, primaryLimit) : boundedInput.signal;
+  // A provider may wrap a repair rejected at dispatch. Keep the caller's original timeout classification.
+  let fallbackRefusal: { error: unknown } | undefined;
+  const checkFallback = options.beforeFallback;
+  const checkFallbackWire = checkFallback && (() => {
+    try { checkFallback(); }
+    catch (error) { fallbackRefusal = { error }; throw error; }
   });
-  let result: Awaited<ReturnType<typeof runtime.execute>> | undefined;
-  for (let idx = 0; idx < attemptModels.length; idx += 1) {
-    boundedInput.signal?.throwIfAborted();
+  const executeAttempt = async (idx: number, signal: AbortSignal | undefined,
+    onBeforeStructuredRepair?: GenerateStructuredInput["onBeforeStructuredRepair"]) => {
+    signal?.throwIfAborted();
     const candidateModel = attemptModels[idx];
-    activeResolvedAlias = idx === 0 || !candidateModel ? requestedAlias : candidateModel;
-    activeAttemptInput = idx === 0
-      ? withOptionalSignal(boundedInput, primaryAttemptSignal)
-      : { ...boundedInput, model: candidateModel };
-    activeAttemptCtx =
-      idx === 0 || !candidateModel
-        ? context
-        : {
-            ...context,
-            correlationId: context.correlationId
-              ? `${context.correlationId}:fb:${candidateModel}`
-              : `fb:${candidateModel}`,
+    const resolvedAlias = idx === 0 || !candidateModel ? requestedAlias : candidateModel;
+    const attemptInput = withOptionalSignal({
+      ...boundedInput,
+      ...(idx > 0 && candidateModel ? { model: candidateModel } : {}),
+      ...(onBeforeStructuredRepair ? { onBeforeStructuredRepair } : {}),
+    }, signal);
+    const beforeFallback = idx > 0 ? checkFallbackWire : undefined;
+    beforeFallback?.();
+    const attemptContext = idx === 0 || !candidateModel ? context : {
+      ...context,
+      ...(beforeFallback ? { beforeModelWire: () => { context.beforeModelWire?.(); beforeFallback(); } } : {}),
+      correlationId: context.correlationId ? `${context.correlationId}:fb:${candidateModel}` : `fb:${candidateModel}`,
+    };
+    // Concurrent arms must never overwrite one another's gateway observation or execution identity.
+    let gatewayResult: ModelResult<Output> | undefined;
+    const runtime = new ModelExecutionRuntime<typeof taskInput, Output>({
+      telemetry: options.telemetry,
+      transport: {
+        dispatch: async () => {
+          gatewayResult = await gateway.generateStructured<Output>(
+            attemptInput,
+            attemptContext,
+          );
+          return {
+            output: gatewayResult.data,
+            requestedAlias,
+            resolvedAlias,
+            reportedModel: gatewayResult.reportedModel,
+            protocol,
+            usage: {
+              inputTokens: gatewayResult.usage?.inputTokens ?? 0,
+              outputTokens: gatewayResult.usage?.outputTokens ?? 0,
+            },
+            settlement: "known",
           };
-    gatewayResult = undefined;
+        },
+      },
+    });
+    const result = await runtime.execute({
+      executionId: `structured:${context.runId ?? context.correlationId ?? context.workspaceId}:${input.task}:${canonicalDigest(requestMaterial).slice(0, 16)}${idx === 0 ? "" : `:fb${idx}`}`,
+      fallbackIndex: idx,
+      workspaceId: context.workspaceId,
+      buildRunId: context.runId ?? context.correlationId ?? context.workspaceId,
+      contract,
+      input: taskInput,
+      inputDigest: canonicalDigest(taskInput),
+      context: envelope,
+      contextDigest: envelope.digest,
+      promptVersion,
+      schemaDigest,
+      requestedAlias,
+      resolvedAlias,
+      protocol,
+      reasoning: effort,
+      sampling: {},
+      locale: "und",
+      prompt,
+    });
+    if (!gatewayResult) throw new Error("model runtime completed without a gateway observation");
+    return { result, gatewayResult, resolvedAlias };
+  };
+
+  const retryReason = (idx: number, raw: unknown) => {
+    const error = unwrapModelExecutionError(raw);
+    const reason = crossChannelRetryReason(error, idx > 0, workspaceBypass, idx === 0 ? primarySignal : undefined);
+    if (reason) return reason;
+    if ((hedge && idx <= 1) || (skipPrimaryRepair && idx === 0)) {
+      if (error instanceof InvalidRuntimeAnswer) return "STRUCTURED_OUTPUT_REJECTED_FOR_FALLBACK";
+      if (isRecoverableModelFailure(error) && STRUCTURED_ANSWER_REJECTIONS.has(error.reasonCode)) return error.reasonCode;
+    }
+    return undefined;
+  };
+
+  let chosen: Awaited<ReturnType<typeof executeAttempt>> | undefined;
+  let nextIndex = 0;
+  let hedgeAlternateStarted = false;
+  if (hedge) {
+    const pair = await runHedgedModelPair(
+      hedge.afterMs, boundedInput.signal, primarySignal,
+      (idx, signal, startAlternate) => executeAttempt(idx, signal, idx === 0 ? startAlternate : undefined),
+      (idx, error) => retryReason(idx, error) !== undefined,
+    ).catch((error: unknown) => { throw unwrapModelExecutionError(error); });
+    if (pair.won) {
+      chosen = pair.value;
+      hedgeAlternateStarted = pair.alternateStarted;
+    } else {
+      if (attemptModels.length <= 2) throw unwrapModelExecutionError(pair.error);
+      nextIndex = 2;
+      hedgeAlternateStarted = true;
+    }
+  }
+  for (let idx = nextIndex; !chosen && idx < attemptModels.length; idx++) {
+    boundedInput.signal?.throwIfAborted();
     try {
-      result = await runtime.execute({
-        executionId: `structured:${context.runId ?? context.correlationId ?? context.workspaceId}:${input.task}:${canonicalDigest(requestMaterial).slice(0, 16)}${idx === 0 ? "" : `:fb${idx}`}`,
-        fallbackIndex: idx,
-        workspaceId: context.workspaceId,
-        buildRunId: context.runId ?? context.correlationId ?? context.workspaceId,
-        contract,
-        input: taskInput,
-        inputDigest: canonicalDigest(taskInput),
-        context: envelope,
-        contextDigest: envelope.digest,
-        promptVersion,
-        schemaDigest,
-        requestedAlias,
-        resolvedAlias: activeResolvedAlias,
-        protocol,
-        reasoning: effort,
-        sampling: {},
-        locale: "und",
-        prompt,
-      });
-      break;
+      chosen = await executeAttempt(idx, idx === 0 ? primarySignal : boundedInput.signal,
+        idx === 0 && skipPrimaryRepair ? () => "use-fallback" : undefined);
     } catch (error) {
       boundedInput.signal?.throwIfAborted();
-      const unwrapped = unwrapModelExecutionError(error);
+      if (fallbackRefusal) throw fallbackRefusal.error;
       const nextModel = attemptModels[idx + 1];
-      if (nextModel === undefined) throw unwrapped;
-      const reasonCode = crossChannelRetryReason(
-        unwrapped,
-        idx > 0,
-        workspaceBypass,
-        idx === 0 ? primaryAttemptSignal : undefined,
-      );
-      if (reasonCode === undefined) throw unwrapped;
+      const reasonCode = retryReason(idx, error);
+      if (!nextModel || !reasonCode) throw unwrapModelExecutionError(error);
+      checkFallbackWire?.();
       logger.warn({ task: boundedInput.task, attempt: idx + 1, reasonCode, nextModel });
     }
   }
+  // The hedge has discarded late losers. Only the caller's total deadline can discard the validated winner.
   boundedInput.signal?.throwIfAborted();
-  if (!result || !gatewayResult)
-    throw new Error("model runtime completed without a gateway observation");
+  if (!chosen) throw new Error("model runtime completed without a gateway observation");
+  const { result, gatewayResult, resolvedAlias } = chosen;
   if (llmCache && llmCacheKey) {
     try {
       await llmCache.put(
         context.workspaceId,
         llmCacheKey,
         input.task,
-        gatewayResult.data,
+        hedge ? {
+          policy: "first-valid/v1", winner: resolvedAlias, gatewayModel: gatewayResult.model, data: gatewayResult.data,
+          ...(gatewayResult.reportedModel ? { reportedModel: gatewayResult.reportedModel } : {}),
+        } : gatewayResult.data,
         llmResultCacheTtlHours(),
       );
     } catch (error) {
@@ -516,7 +575,8 @@ export async function executeStructuredTaskWithRuntime<Output>(
       physicalCalls: gatewayResult.callCount ?? 1,
       gatewayRepairCalls: Math.max(0, (gatewayResult.callCount ?? 1) - 1),
       requestedAlias,
-      runtimeResolvedAlias: activeResolvedAlias,
+      runtimeResolvedAlias: resolvedAlias,
+      ...(hedge ? { hedgeAlternateStarted } : {}),
       gatewayResolvedModel: gatewayResult.model,
       provider: gatewayResult.provider,
       ...(gatewayResult.reportedModel

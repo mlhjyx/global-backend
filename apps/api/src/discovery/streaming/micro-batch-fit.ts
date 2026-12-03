@@ -1,8 +1,9 @@
 import {
-  STREAMING_L1_QUICK_SLOTS, STREAMING_L1_QUICK_PRIMARY_MS, STREAMING_L1_QUICK_TOTAL_MS,
+  STREAMING_L1_QUICK_PRIMARY_MS,
   STREAMING_L1_STRONG_PRIMARY_MS, STREAMING_L1_STRONG_TOTAL_MS,
 } from '../../execution-limits/streaming-l1-limits';
 import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
+import { StreamingQuickJudgeQueue } from './streaming-quick-judge-queue';
 import { fitProductTerms, hasDistributorCatalogue, qualificationProductTerms, relevantSalesEvidence, tenantSalesStatements,
   type FitCitation, type SalesSearchOutcome } from './fit-evidence';
 import type { WebsiteSalesEvidence } from '../../shared-facts/website-sales-evidence';
@@ -58,11 +59,6 @@ import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
 
 const salesConfirmationSlots = new TenantConcurrencySemaphore({
   name: 'streaming_l1_sales_confirmation', perTenantLimit: 4, globalLimit: 4, acquireTimeoutMs: 0,
-});
-
-const streamingQuickSlots = new TenantConcurrencySemaphore({
-  name: 'streaming_l1_quick_judge', perTenantLimit: STREAMING_L1_QUICK_SLOTS,
-  globalLimit: STREAMING_L1_QUICK_SLOTS, acquireTimeoutMs: 0,
 });
 
 const strongReviewSlots = new TenantConcurrencySemaphore({
@@ -140,6 +136,7 @@ export interface RunMicroBatchFitInput {
   readonly fastModelOverride?: string;
   readonly streaming?: {
     readonly sequence: string;
+    readonly quickQueue?: StreamingQuickJudgeQueue;
     readonly onTiming: (companyId: string, stage: 'quickPermit' | 'quick' | 'strong' | 'strongPermit', ms: number) => void;
     readonly onCompanyResolved: (result: MicroBatchFitCandidateResult) => void;
     readonly onCompanyFailed: (companyId: string, timedOut: boolean) => void;
@@ -154,7 +151,7 @@ export interface RunMicroBatchFitOutput {
   readonly failedCompanyIds: readonly string[];
 }
 
-interface FastBatchJudgmentItem {
+export interface FastBatchJudgmentItem {
   readonly index: number;
   readonly verdict: string;
   readonly score: number;
@@ -634,47 +631,47 @@ export async function runMicroBatchStreamingFit(
       }
       const byBatchIdx = new Map<number, FastBatchJudgmentItem>();
       try {
-        fastBatchCalls += 1;
-        const quick = (signal?: AbortSignal) => executeStructuredTaskWithRuntime<FastBatchModelOutput>(
-          input.gateway,
-          {
-            task: 'discovery.quick_judge',
-            signal,
-            system: systemPrompt,
-            prompt: buildMicroBatchFitUserPrompt(batchCandidates),
-            model: input.fastModelOverride ?? quickContract.model,
-            schema: buildFastBatchSchema(batchCandidates.length),
-          },
-          {
-            workspaceId: input.workspaceId,
-            runId: input.runId,
-            correlationId: `${input.runId}:micro-batch-fit:${input.streaming ? input.streaming.sequence + ':' : ''}${batchIndex}`,
-            ...(input.authorizeCompanies ? {
-              authorizeExternalAction: () => input.authorizeCompanies!(batchCandidates.map((entry) => entry.companyId)),
-            } : {}),
-          },
-          {
-            contractVersion: 'micro-batch-fit-v2',
-            telemetry: input.runtimeTelemetry,
-            primaryAttemptTimeoutMs: input.streaming ? STREAMING_L1_QUICK_PRIMARY_MS : undefined,
-          },
-        );
-        const started = performance.now();
-        const fastResponse = await (input.streaming
-          ? streamingQuickSlots.withTenantSlot(input.workspaceId, () => {
-              const wire = performance.now();
-              for (const candidate of batchCandidates) input.streaming?.onTiming(candidate.companyId, 'quickPermit', wire - started);
-              return withFetchDeadline(input.signal, STREAMING_L1_QUICK_TOTAL_MS, quick).finally(() => {
-                for (const candidate of batchCandidates) input.streaming?.onTiming(candidate.companyId, 'quick', performance.now() - wire);
-              });
-            }, input.signal)
-          : quick(input.signal));
-        for (const item of fastResponse.data.judgments ?? []) {
-          if (Number.isInteger(item.index) && item.index >= 0 && item.index < batchCandidates.length) {
-            byBatchIdx.set(item.index, item);
+        const quick = async (members: readonly MicroBatchFitCandidate[], signal?: AbortSignal) => {
+          fastBatchCalls += 1;
+          const response = await executeStructuredTaskWithRuntime<FastBatchModelOutput>(
+            input.gateway,
+            {
+              task: 'discovery.quick_judge',
+              signal,
+              system: systemPrompt,
+              prompt: buildMicroBatchFitUserPrompt(members),
+              model: input.fastModelOverride ?? quickContract.model,
+              schema: buildFastBatchSchema(members.length),
+            },
+            {
+              workspaceId: input.workspaceId,
+              runId: input.runId,
+              correlationId: `${input.runId}:micro-batch-fit:${input.streaming ? input.streaming.sequence + ':' : ''}${batchIndex}`,
+              ...(input.authorizeCompanies ? {
+                authorizeExternalAction: () => input.authorizeCompanies!(members.map((entry) => entry.companyId)),
+              } : {}),
+            },
+            {
+              contractVersion: 'micro-batch-fit-v2',
+              telemetry: input.runtimeTelemetry,
+              primaryAttemptTimeoutMs: input.streaming ? STREAMING_L1_QUICK_PRIMARY_MS : undefined,
+            },
+          );
+          return response.data.judgments ?? [];
+        };
+        if (input.streaming) {
+          const { quickQueue = new StreamingQuickJudgeQueue(input.workspaceId, input.signal, batchSize), onTiming } = input.streaming;
+          const judgments = await Promise.all(batchCandidates.map(candidate => quickQueue.submit(candidate, quick, onTiming)));
+          judgments.forEach((item, index) => { if (item) byBatchIdx.set(index, item); });
+        } else {
+          for (const item of await quick(batchCandidates, input.signal)) {
+            if (Number.isInteger(item.index) && item.index >= 0 && item.index < batchCandidates.length) {
+              byBatchIdx.set(item.index, item);
+            }
           }
         }
       } catch (error) {
+        input.signal?.throwIfAborted();
         if (isExecutionControlError(error)) {
           throw error;
         }
@@ -767,8 +764,8 @@ export async function runMicroBatchStreamingFit(
           escalated = true;
           source = 'strong_escalated';
           const started = performance.now();
-          const strong = (signal?: AbortSignal) => judgeCompanyFitV3({
-            signal,
+          const strong = (signal?: AbortSignal, strongDeadlineAt?: number) => judgeCompanyFitV3({
+            signal, strongDeadlineAt,
             primaryAttemptTimeoutMs: input.streaming ? STREAMING_L1_STRONG_PRIMARY_MS : undefined,
             gateway: input.gateway,
             runtimeTelemetry: input.runtimeTelemetry,
@@ -787,7 +784,8 @@ export async function runMicroBatchStreamingFit(
           finalResult = await strongReviewSlots.withTenantSlot(input.workspaceId, () => {
             const wire = performance.now();
             input.streaming?.onTiming(entry.candidate.companyId, 'strongPermit', wire - started);
-            return (input.streaming ? withFetchDeadline(input.signal, STREAMING_L1_STRONG_TOTAL_MS, strong) : strong(input.signal))
+            return (input.streaming ? withFetchDeadline(input.signal, STREAMING_L1_STRONG_TOTAL_MS,
+              signal => strong(signal, wire + STREAMING_L1_STRONG_TOTAL_MS)) : strong(input.signal))
               .finally(() => input.streaming?.onTiming(entry.candidate.companyId, 'strong', performance.now() - wire));
           }, input.signal);
         } else if (fastItem) {
