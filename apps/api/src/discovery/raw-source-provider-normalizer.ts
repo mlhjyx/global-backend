@@ -515,12 +515,12 @@ function normalizeChannelCatalogAttributes(input: RawJsonRecord): RawJsonRecord 
 }
 
 function normalizeCompaniesHouseRegistryAttributes(input: RawJsonRecord): RawJsonRecord | null {
-  // 只落公司字段（注册号/状态）；OGL 署名与许可留在 provider 载荷（field_evidence.license 承载许可）。
+  // 只落公司字段（注册号/状态/SIC）；OGL 署名与许可留在 provider 载荷。
   if (!exactKeys(input, ["ch_registry"])) return null;
   const ch = record(input.ch_registry);
   if (
     !ch ||
-    !keysWithin(ch, ["attribution", "company_number", "company_status"])
+    !keysWithin(ch, ["attribution", "company_number", "company_status", "sic_codes"])
   )
     return null;
   return {
@@ -528,6 +528,7 @@ function normalizeCompaniesHouseRegistryAttributes(input: RawJsonRecord): RawJso
       [
         ["company_number", ch.company_number],
         ["company_status", ch.company_status],
+        ["sic_codes", ch.sic_codes],
       ].flatMap(([key, item]) => (item == null ? [] : [[key, item]])),
     ),
   };

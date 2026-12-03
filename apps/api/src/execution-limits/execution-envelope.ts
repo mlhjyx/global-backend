@@ -42,6 +42,12 @@ function safetyBound(
 
 // 12→13（google_places 独立公司发现源注册面，2026-11-27）：报价上界的适配器因子随之 +1。
 export const MAX_COMPANY_DISCOVERY_ADAPTERS = 13 as const;
+export const MAX_COMPANIES_HOUSE_REGISTRY_PHRASES = 4;
+export const MAX_COMPANIES_HOUSE_REGISTRY_RECORDS = 25;
+export const COMPANIES_HOUSE_REGISTRY_QUERY_TIMEOUT_MS = 20_000;
+export const MAX_COMPANIES_HOUSE_REGISTRY_PROFILES_PER_RUN = 25;
+export const COMPANIES_HOUSE_REGISTRY_PROFILE_CONCURRENCY = 2;
+export const COMPANIES_HOUSE_REGISTRY_PROFILE_WINDOW_MS = 12_000;
 /** `discovery.query_plan` output schema bound. */
 export const MAX_QUERY_PLANNER_QUERIES = 64 as const;
 /** Deterministic cold-path queries added after planning: TED and openFDA, at most one each. */

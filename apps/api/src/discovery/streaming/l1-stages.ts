@@ -1,4 +1,5 @@
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import type { DomainLookupTiming } from '../../runtime/domain-lookup-timing';
 
 type TimedStage = 'domain' | 'fetch' | 'extract';
 
@@ -17,6 +18,7 @@ const COMPANY_BUDGET_MULTIPLIER = 2.5;
  * starts at the first timed step, so the queue wait for a fetch permit does not consume it.
  */
 export class L1Stages {
+  domainLookup?: DomainLookupTiming;
   readonly ms = { permit: 0, domain: 0, fetch: 0, registry: 0, extract: 0, ready: 0, quickPermit: 0, quick: 0, sales: 0, strongPermit: 0, strong: 0, writeback: 0 };
   readonly retries = { domain: 0, fetch: 0, extract: 0 };
   private budgetStartedAt: number | undefined;

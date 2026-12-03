@@ -695,14 +695,17 @@ function validGooglePlacesAttributes(value: JsonRecord): boolean {
 function validCompaniesHouseRegistryAttributes(value: JsonRecord): boolean {
   if (!exactKeys(value, ["ch_registry"])) return false;
   const ch = record(value.ch_registry);
-  if (!ch || !keysWithin(ch, ["company_number", "company_status"])) return false;
+  if (!ch || !keysWithin(ch, ["company_number", "company_status", "sic_codes"])) return false;
   return (
     typeof ch.company_number === "string" &&
     /^[A-Z0-9]{1,12}$/u.test(ch.company_number) &&
     (ch.company_status === undefined ||
       (typeof ch.company_status === "string" &&
         ch.company_status.length <= 64 &&
-        isSecretFreeText(ch.company_status)))
+        isSecretFreeText(ch.company_status))) &&
+    (ch.sic_codes === undefined || (Array.isArray(ch.sic_codes) &&
+      ch.sic_codes.length > 0 && ch.sic_codes.length <= 5 &&
+      ch.sic_codes.every((code) => typeof code === 'string' && /^\d{5}$/u.test(code))))
   );
 }
 

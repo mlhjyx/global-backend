@@ -1,6 +1,54 @@
 import { isReboundCode } from '../discovery/streaming/registry-binding';
+import { appendRunEvent, COMPANY_DOMAIN_LOOKUP_EVENT } from '../discovery/run2/run-events';
 import type { StreamingL1EvidenceInsufficient } from '../discovery/streaming/streaming-progress';
+import type { PrismaService } from '../prisma/prisma.service';
+import {
+  L1_DOMAIN_LOOKUP_TIMEOUT, L1_DOMAIN_LOOKUP_UNAVAILABLE, type DomainLookupTiming,
+} from '../runtime/domain-lookup-timing';
 import type { Prisma } from '@prisma/client';
+
+export async function recordL1DomainLookup(
+  prisma: PrismaService,
+  ids: { workspaceId: string; runId: string; companyId: string },
+  timing: DomainLookupTiming | undefined,
+): Promise<void> {
+  if (!timing) return;
+  await prisma.withWorkspace(ids.workspaceId, (tx) => appendRunEvent(tx as never, {
+    workspaceId: ids.workspaceId, runId: ids.runId,
+    type: COMPANY_DOMAIN_LOOKUP_EVENT, payload: { companyId: ids.companyId, ...timing },
+  }));
+}
+
+async function summarizeLookupTimeoutQueue(
+  tx: Prisma.TransactionClient, jobs: { workspaceId: string; runId: string },
+) {
+  const timedOutJobs = await tx.discoveryCompanyJob.findMany({
+    where: { ...jobs, verdictDeep: null, lastErrorCode: L1_DOMAIN_LOOKUP_TIMEOUT },
+    select: { canonicalCompanyId: true },
+  });
+  const jobIds = new Set(timedOutJobs.map(({ canonicalCompanyId }) => canonicalCompanyId));
+  const events = await tx.runEvent.findMany({
+    where: { ...jobs, type: COMPANY_DOMAIN_LOOKUP_EVENT },
+    select: { payload: true }, orderBy: { seq: 'desc' },
+  });
+  const seen = new Set<string>();
+  let timeoutTimingSamples = 0, timeoutQueueMs = 0, timeoutLookupMs = 0;
+  for (const { payload } of events) {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)
+      || typeof payload.companyId !== 'string' || !jobIds.has(payload.companyId) || seen.has(payload.companyId)) continue;
+    seen.add(payload.companyId);
+    const ms = payload.ms;
+    if (payload.outcome !== 'deadline' || !ms || typeof ms !== 'object' || Array.isArray(ms)) continue;
+    const { local, brokerQueue, adapterQueue, searxng, scoring } = ms;
+    if (typeof local !== 'number' || typeof brokerQueue !== 'number' || typeof adapterQueue !== 'number'
+      || typeof searxng !== 'number' || typeof scoring !== 'number') continue;
+    timeoutTimingSamples++;
+    timeoutQueueMs += brokerQueue + adapterQueue;
+    timeoutLookupMs += local + brokerQueue + adapterQueue + searxng + scoring;
+  }
+  return { timeoutTimingSamples, timeoutQueueMs, timeoutLookupMs,
+    timeoutQueueTimeShare: timeoutLookupMs > 0 ? timeoutQueueMs / timeoutLookupMs : null };
+}
 
 export async function reconcileStreamingL1Jobs(
   tx: Prisma.TransactionClient,
@@ -27,9 +75,10 @@ export async function reconcileStreamingL1Jobs(
   const rows = await tx.discoveryCompanyJob.groupBy({
     by: ['verdictDeep', 'lastErrorCode'], where: jobs, _count: { _all: true },
   });
-  let match = 0, weak = 0, mismatch = 0, timedOut = 0, otherUnjudged = 0, excluded = 0;
+  let match = 0, weak = 0, mismatch = 0, timedOut = 0, otherUnjudged = 0, excluded = 0, lookupUnavailable = 0;
   const reasons: StreamingL1EvidenceInsufficient['reasons'] = {
     L1_DOMAIN_UNRESOLVED: 0,
+    [L1_DOMAIN_LOOKUP_TIMEOUT]: 0,
     L1_WEBSITE_UNAVAILABLE: 0,
     L1_REGISTRY_UNVERIFIED: 0,
     L1_REGISTRY_INACTIVE: 0,
@@ -53,6 +102,7 @@ export async function reconcileStreamingL1Jobs(
           reasons[code] += count;
           break;
         case 'L1_DOMAIN_UNRESOLVED':
+        case L1_DOMAIN_LOOKUP_TIMEOUT:
         case 'L1_WEBSITE_UNAVAILABLE':
         case 'L1_REGISTRY_UNVERIFIED':
         case 'L1_REGISTRY_INACTIVE':
@@ -60,6 +110,10 @@ export async function reconcileStreamingL1Jobs(
           break;
         case 'EXTERNAL_PROCESSING_DENIED':
           excluded += count;
+          break;
+        case L1_DOMAIN_LOOKUP_UNAVAILABLE:
+          lookupUnavailable += count;
+          otherUnjudged += count;
           break;
         default:
           otherUnjudged += count;
@@ -70,10 +124,18 @@ export async function reconcileStreamingL1Jobs(
   const evidenceInsufficient = { total: Object.values(reasons).reduce((sum, count) => sum + count, 0), reasons };
   // Preserve the timeout denominator: omit duplicate, rebound, conflicted and policy-excluded rows.
   const unjudged = timedOut + otherUnjudged + reasons.L1_DOMAIN_UNRESOLVED +
-    reasons.L1_WEBSITE_UNAVAILABLE + reasons.L1_REGISTRY_UNVERIFIED + reasons.L1_REGISTRY_INACTIVE;
+    reasons.L1_DOMAIN_LOOKUP_TIMEOUT + reasons.L1_WEBSITE_UNAVAILABLE + reasons.L1_REGISTRY_UNVERIFIED + reasons.L1_REGISTRY_INACTIVE;
   const eligible = evaluated + unjudged;
   const failed = Math.max(timedOut + otherUnjudged, reportedFailed);
   const excessiveLoss = timedOut * 20 > eligible || otherUnjudged > 0 || reportedFailed > 0;
   const status = reportedStatus === 'DONE' && excessiveLoss ? (evaluated ? 'PARTIAL' : 'FAILED') : reportedStatus;
-  return { match, weak, mismatch, evaluated, timedOut, otherUnjudged, excluded, evidenceInsufficient, unjudged, failed, status };
+  const lookupTimedOut = reasons.L1_DOMAIN_LOOKUP_TIMEOUT;
+  const failurePool = reasons.L1_DOMAIN_UNRESOLVED + lookupTimedOut;
+  const domainLookupDegraded = lookupUnavailable > 0 || (lookupTimedOut >= 3 && lookupTimedOut * 4 >= failurePool);
+  const domainLookup = { timedOut: lookupTimedOut, failurePool, unavailable: lookupUnavailable,
+    ...(lookupTimedOut ? await summarizeLookupTimeoutQueue(tx, jobs) : {
+      timeoutTimingSamples: 0, timeoutQueueMs: 0, timeoutLookupMs: 0, timeoutQueueTimeShare: null,
+    }) };
+  return { match, weak, mismatch, evaluated, timedOut, otherUnjudged, excluded, evidenceInsufficient, unjudged, failed, status,
+    domainLookup, domainLookupDegraded };
 }

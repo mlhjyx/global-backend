@@ -4,7 +4,7 @@ import { industrialRetailFilter, consumerRetailReason } from '../discovery/strea
 import { registryJobTargets } from '../discovery/streaming/registry-binding';
 import { limitWebsiteFit } from '../discovery/streaming/micro-batch-fit';
 import { writeSourceYieldLedger } from '../evaluation/source-yield-ledger';
-import { reconcileStreamingL1Jobs } from './streaming-l1-outcome';
+import { reconcileStreamingL1Jobs, recordL1DomainLookup } from './streaming-l1-outcome';
 import { L1Stages, L1StageTimeout } from '../discovery/streaming/l1-stages';
 import { inactiveRegisteredCompany, samePurchasingCompany } from '../discovery/streaming/qualification-evidence';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
@@ -24,6 +24,8 @@ import { upsertLeadFit } from '../discovery/fit-judge';
 import { companyWebsiteDisplayAllowed } from '../discovery/website-profile/company-overview';
 import { appendRunEvent } from '../discovery/run2/run-events';
 import type { HttpFirstCachePort } from '../adapters/http-first-fetch';
+import { SearxngLookupUnavailable } from '../adapters/searxng';
+import { L1_DOMAIN_LOOKUP_UNAVAILABLE } from '../runtime/domain-lookup-timing';
 import type { StreamingCompanyExtraction } from '../discovery/streaming/raw-http-extractor';
 import { createCrawlSingleflightFromEnv, type CrawlSingleflight } from '../discovery/streaming/crawl-singleflight';
 import { createFitIcpCacheFromEnv, type FitIcpCache } from '../discovery/streaming/fit-icp-cache';
@@ -506,11 +508,12 @@ export function createStreamingDiscoveryActivities(deps: {
             isImportedBuyer: loaded.isImportedBuyer,
             ...(deps.urlContentCache ? { urlContentCache: deps.urlContentCache } : {}),
             singleflight,
-          });
+          }).finally(() => recordL1DomainLookup(deps.prisma,
+            { workspaceId: args.workspaceId, runId: args.runId, companyId }, stages.domainLookup));
           if (resolvedExtraction.duplicate) return null;
           const buyer = resolvedExtraction.boundCompany ?? loaded.company!;
           companyId = buyer.id;
-          const skipReason = l1UnjudgedReason(resolvedExtraction.evidenceLimit);
+          const skipReason = l1UnjudgedReason(resolvedExtraction.evidenceLimit, resolvedExtraction.domainLookupTimedOut);
           if (skipReason) {
             await deps.prisma.withWorkspace(args.workspaceId, tx => tx.discoveryCompanyJob.updateMany({
               where: { runId: args.runId, canonicalCompanyId: companyId, verdictDeep: null },
@@ -571,11 +574,14 @@ export function createStreamingDiscoveryActivities(deps: {
           };
         };
         const raced = await evaluate().catch(async (error: unknown) => {
-          if (!(error instanceof L1StageTimeout)) throw error;
+          const unavailable = error instanceof SearxngLookupUnavailable;
+          if (!(error instanceof L1StageTimeout) && !unavailable) throw error;
+          throwIfActivityCancelled();
           await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
             await tx.discoveryCompanyJob.updateMany({
-              where: { runId: args.runId, canonicalCompanyId: companyId },
-              data: { stage: 'skipped', lastErrorCode: 'L1_TIMEOUT', finishedAt: new Date() },
+              where: { runId: args.runId, canonicalCompanyId: companyId, verdictDeep: null },
+              data: { stage: unavailable ? 'failed' : 'skipped',
+                lastErrorCode: unavailable ? L1_DOMAIN_LOOKUP_UNAVAILABLE : 'L1_TIMEOUT', finishedAt: new Date() },
             });
           });
           return null;
@@ -1000,7 +1006,8 @@ export function createStreamingDiscoveryActivities(deps: {
         const nowIso = nowDate.toISOString();
         const current = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { status: true } });
         if (current?.status !== 'RUNNING') return;
-        const { match, weak, mismatch, evaluated, timedOut, otherUnjudged, excluded, evidenceInsufficient, unjudged, failed, status } =
+        const { match, weak, mismatch, evaluated, timedOut, otherUnjudged, excluded, evidenceInsufficient, unjudged, failed, status,
+          domainLookup, domainLookupDegraded } =
           await reconcileStreamingL1Jobs(tx, { workspaceId: args.workspaceId, runId: args.runId },
             args.status, args.summary.l1Failed, nowDate);
         await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
@@ -1070,6 +1077,7 @@ export function createStreamingDiscoveryActivities(deps: {
           fitUnjudged: unjudged,
           fitEvidenceInsufficient: evidenceInsufficient,
           fitTimedOut: timedOut, fitOtherUnjudged: otherUnjudged, fitExcluded: excluded,
+          domainLookup, domainLookupDegraded,
           fit: { evaluated, match, weak, mismatch },
           contactsEnriched: args.summary.l2Enriched,
           contactsCreated: args.summary.l2ContactsFound,

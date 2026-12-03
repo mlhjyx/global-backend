@@ -23,6 +23,7 @@ import { ProviderHttpError } from '../model-gateway/providers/provider-output-er
 import { DiscoveryProviderRegistry } from '../discovery/provider.registry';
 import {
   MAX_COMPANY_DISCOVERY_ADAPTERS,
+  MAX_COMPANIES_HOUSE_REGISTRY_PROFILES_PER_RUN,
   CONTACT_DISCOVERY_COMPANY_CONCURRENCY,
   CONTACT_DISCOVERY_SOFT_DEADLINE_MS,
   MAX_CONTACT_DISCOVERY_COMPANIES,
@@ -172,7 +173,7 @@ import {
   type CompanyDiscoverySource,
 } from '../discovery/plan-query-sources';
 import type { DiscoveryRunStage } from './discovery.run-failure';
-import { appendRunEvent } from '../discovery/run2/run-events';
+import { appendRunEvent, REGISTRY_PROFILE_RESERVED_EVENT } from '../discovery/run2/run-events';
 import { withUpstreamUnavailableRetryDelay } from './upstream-unavailable-retry';
 import {
   DISCOVERY_LEASE_UNIT_MS,
@@ -426,6 +427,23 @@ async function lockDiscoveryRunReceiptState(
     throw new Error('DISCOVERY_QUERY_RECEIPT_RUN_BINDING_INVALID');
   }
   return row;
+}
+
+/** The run lock serializes claims across queries, workers and activity retries. */
+export async function reserveCompaniesHouseRegistryProfile(
+  tx: Prisma.TransactionClient, scope: { workspaceId: string; runId: string; planId: string }, companyNumber: string,
+): Promise<'reserved' | 'duplicate' | 'limit' | 'closed'> {
+  const run = await lockDiscoveryRunReceiptState(tx, scope);
+  if (run.status !== 'RUNNING') return 'closed';
+  const { workspaceId, runId } = scope;
+  const claims = await tx.runEvent.findMany({
+    where: { workspaceId, runId, type: REGISTRY_PROFILE_RESERVED_EVENT },
+    select: { payload: true }, take: MAX_COMPANIES_HOUSE_REGISTRY_PROFILES_PER_RUN,
+  });
+  if (claims.some(({ payload }) => isPlainRecord(payload) && payload.companyNumber === companyNumber)) return 'duplicate';
+  if (claims.length >= MAX_COMPANIES_HOUSE_REGISTRY_PROFILES_PER_RUN) return 'limit';
+  await appendRunEvent(tx as never, { workspaceId, runId, type: REGISTRY_PROFILE_RESERVED_EVENT, payload: { companyNumber } });
+  return 'reserved';
 }
 
 function executionResult(receipt: DiscoveryQueryReceipt): DiscoveryQueryExecutionResult {
@@ -1135,7 +1153,7 @@ export function createDiscoveryActivities(deps: {
           }> = [];
           const r = await a.discoverCompanies(q, {
             ...ctx,
-            ...(a.key === 'directory' && activity ? { signal: activity.cancellationSignal } : {}),
+            ...((a.key === 'directory' || a.key === 'companies_house_registry') && activity ? { signal: activity.cancellationSignal } : {}),
             onDurableReceipt: (producerId, receipt) => {
               if (!DISCOVERY_DOMAIN_ACK_PRODUCERS.has(producerId)) {
                 throw new ExecutionControlError('DOMAIN_ACK_CONSUMER_BINDING_MISSING');
@@ -1150,6 +1168,9 @@ export function createDiscoveryActivities(deps: {
             remainingQueryMs: () => activity?.cancellationSignal.aborted
               ? 0
               : Math.min(queryDeadlineMs - clock(), lease.slackMs()),
+            ...(a.key === 'companies_house_registry' ? { reserveRegistryProfile: (companyNumber: string) =>
+              deps.prisma.withWorkspace(args.workspaceId, (tx) => reserveCompaniesHouseRegistryProfile(tx,
+                { workspaceId: args.workspaceId, runId: args.runId, planId: receiptIdentity.planId }, companyNumber)) } : {}),
           });
           return { key: a.key, r, durableReceipts };
         }),

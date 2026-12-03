@@ -499,7 +499,9 @@ export class ToolBroker implements ExecutionBroker {
     try {
       if (!cached) {
         await waitDomain();
+        if (toolId === 'searxng.search') ctx.onDomainLookupPhase?.('brokerQueue');
         release = await waitForContactSourceSlot(() => this.limiter.acquire(toolId, now(), ctx.workspaceId, ctx.signal));
+        if (toolId === 'searxng.search' && !ctx.signal?.aborted) ctx.onDomainLookupPhase?.('local');
       }
     } catch (error) {
       if (reservation) await this.budget.release(reservation);

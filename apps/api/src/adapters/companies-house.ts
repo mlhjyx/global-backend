@@ -25,6 +25,7 @@ const MAX_RETRIES = 2; // 429/5xx/网络抖动退避
 const DEFAULT_SEARCH_LIMIT = 5;
 const DEFAULT_OFFICER_LIMIT = 50;
 export const CH_COMPANY_SEARCH_NATIVE_TIMEOUT_MS = 20_000;
+export const CH_COMPANY_SEARCH_URL = OFFICIAL_BASE_URL + '/search/companies';
 
 // OGL v3.0：公共部门信息，可商用、**署名是 license 义务**（展示/证据须附）。
 export const COMPANIES_HOUSE_LICENSE = 'OGL-UK-3.0';
@@ -60,6 +61,7 @@ export interface CompaniesHouseDeps {
   apiKey?: string;
   beforeRequest?: () => Promise<void>;
   signal?: AbortSignal;
+  boundedRegistryDiscovery?: boolean;
 }
 
 /** 从 `/officers/{OFFICER_ID}/appointments` 抽 officer id（纯函数）。缺/畸形 → undefined。 */
@@ -105,7 +107,8 @@ export async function searchCompanies(
 ): Promise<ChCompanyHit[]> {
   const q = query.trim();
   if (!q) return [];
-  const json = await chGet('/search/companies', { q, items_per_page: limit }, deps);
+  const json = await chGet('/search/companies', { q, items_per_page: limit }, deps,
+    CH_COMPANY_SEARCH_NATIVE_TIMEOUT_MS, deps?.boundedRegistryDiscovery ? 0 : MAX_RETRIES);
   return mapCompanyItems(json);
 }
 
@@ -161,16 +164,23 @@ export interface ChCompanyProfile extends ChCompanyHit {
   accountsOverdue: boolean;
 }
 
+export function isCompaniesHouseCompanyNumber(value: string): boolean {
+  return /^(?:[A-Z]{2}\d{6}|\d{8})$/u.test(value);
+}
+
 export async function getCompanyProfile(number: string, deps?: CompaniesHouseDeps): Promise<ChCompanyProfile | null> {
-  if (!/^(?:[A-Z]{2}\d{6}|\d{8})$/u.test(number)) return null;
+  if (!isCompaniesHouseCompanyNumber(number)) return null;
   const raw = asObject(await chGet('/company/' + number, {}, deps, 6_000, 0));
   const hit = mapCompanyHit({ ...raw, title: raw.company_name });
   if (!hit || hit.companyNumber !== number) return null;
   const accounts = asObject(raw.accounts);
   const last = asObject(accounts.last_accounts);
   const date = (v: unknown) => typeof v === 'string' && /^\d{4}-\d{2}-\d{2}$/u.test(v) ? v : undefined;
-  return { ...hit, sicCodes: Array.isArray(raw.sic_codes) ? raw.sic_codes.filter((v): v is string =>
-    typeof v === 'string' && /^\d{5}$/u.test(v)).slice(0, 5) : [],
+  const sicCodes = Array.isArray(raw.sic_codes) ? raw.sic_codes.filter((v): v is string =>
+    typeof v === 'string' && /^\d{5}$/u.test(v)).slice(0, 5) : [];
+  // A partial/malformed list cannot support excluding a candidate.
+  const completeSic = Array.isArray(raw.sic_codes) && raw.sic_codes.length === sicCodes.length;
+  return { ...hit, sicCodes: deps?.boundedRegistryDiscovery && !completeSic ? [] : sicCodes,
     previousNames: Array.isArray(raw.previous_company_names) ? raw.previous_company_names.flatMap((n) => {
       const name = asObject(n).name;
       return typeof name === 'string' && name.length <= 160 ? [name] : [];
@@ -184,6 +194,8 @@ interface ChResponse {
   items?: unknown[];
   total_results?: number;
 }
+
+class CompaniesHouseRegistryRequestFailed extends Error {}
 
 function companiesHouseAuthHeader(apiKey: string): string {
   // Companies House uses the key as user name and an empty password.
@@ -221,10 +233,21 @@ async function chGet(
         continue;
       }
       if (res.status === 404) return {}; // 无此公司/无高管 → 空（不抛）
+      if (!res.ok && deps?.boundedRegistryDiscovery) {
+        void res.body?.cancel().catch(() => undefined);
+        throw new CompaniesHouseRegistryRequestFailed(`CH_REGISTRY_HTTP_${res.status}`);
+      }
       if (!res.ok) throw new Error(`companies-house ${res.status}: ${(await res.text()).slice(0, 200)}`);
       return (await res.json()) as ChResponse;
     } catch (err) {
       lastErr = err;
+      if (deps?.boundedRegistryDiscovery) {
+        deps?.signal?.throwIfAborted();
+        if (err instanceof CompaniesHouseRegistryRequestFailed) throw err;
+        if (err instanceof DOMException && err.name === 'TimeoutError') throw err;
+        // Only expose the failure class. Transport/response details may carry request data.
+        throw new CompaniesHouseRegistryRequestFailed('CH_REGISTRY_REQUEST_FAILED');
+      }
       if (attempt === retries) throw err;
       deps?.signal?.throwIfAborted();
       await delay(backoff(attempt), undefined, { signal: deps?.signal });

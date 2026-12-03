@@ -9,6 +9,7 @@
 import { lookup } from 'node:dns/promises';
 import { requestDiscoverySourceJson, type DiscoverySourceDispatch } from './discovery-v3-source-http';
 import type { ResolvedAddress } from './net-guard';
+import type { ObserveDomainLookupPhase } from '../runtime/domain-lookup-timing';
 
 export type SearxCategory =
   | 'general'
@@ -50,6 +51,8 @@ export interface SearxResponse {
   numberOfResults: number;
 }
 
+export class SearxngLookupUnavailable extends Error {}
+
 import {
   positiveIntEnv,
   TenantConcurrencySemaphore,
@@ -89,19 +92,36 @@ export async function searxSearch(
   workspaceId?: string,
   semaphore: TenantConcurrencySemaphore = getSearxngTenantSemaphore(),
   signal?: AbortSignal,
+  observeLookup?: ObserveDomainLookupPhase,
 ): Promise<SearxResponse> {
   const params = searchParams(query);
 
+  observeLookup?.('adapterQueue');
   return semaphore.withTenantSlot(workspaceId, async () => {
-    const timeout = AbortSignal.timeout(timeoutMs);
-    const res = await fetch(`${baseUrl()}/search?${params.toString()}`, {
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-      headers: { Accept: 'application/json' },
-    });
-    if (!res.ok) {
-      throw new Error(`searxng ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    signal?.throwIfAborted();
+    observeLookup?.('searxng');
+    let json: Partial<SearxResponse>;
+    try {
+      const timeout = AbortSignal.timeout(timeoutMs);
+      const res = await fetch(`${baseUrl()}/search?${params.toString()}`, {
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) {
+        if (observeLookup) {
+          void res.body?.cancel().catch(() => undefined);
+          throw new SearxngLookupUnavailable(`searxng ${res.status}`);
+        }
+        throw new Error(`searxng ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      }
+      json = await res.json() as Partial<SearxResponse>;
+      if (observeLookup && !Array.isArray(json?.results)) throw new SearxngLookupUnavailable('searxng invalid response');
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!observeLookup || error instanceof SearxngLookupUnavailable) throw error;
+      throw new SearxngLookupUnavailable('searxng transport or response failed');
     }
-    const json = (await res.json()) as Partial<SearxResponse>;
+    if (!signal?.aborted) observeLookup?.('local');
     return {
       results: json.results ?? [],
       suggestions: json.suggestions ?? [],
@@ -172,21 +192,23 @@ export async function searxSearchPaged(
   timeoutMs = 30_000,
   workspaceId?: string,
   signal?: AbortSignal,
+  observeLookup?: ObserveDomainLookupPhase,
 ): Promise<SearxResult[]> {
   const out: SearxResult[] = [];
   const seen = new Set<string>();
   for (let p = 1; p <= pages; p++) {
     let resp: SearxResponse;
     try {
-      resp = await searxSearch({ ...query, pageno: p }, timeoutMs, workspaceId, undefined, signal);
+      resp = await searxSearch({ ...query, pageno: p }, timeoutMs, workspaceId, undefined, signal, observeLookup);
     } catch (error) {
       signal?.throwIfAborted();
-      if (p === 1 && out.length === 0 && classifySearxngCooldownReason(error) !== null) {
+      if (p === 1 && out.length === 0 && (observeLookup || classifySearxngCooldownReason(error) !== null)) {
         throw error;
       }
       break; // 某页失败则停止翻页，返回已得
     }
     for (const r of resp.results) {
+      if (observeLookup && typeof r?.url !== 'string') continue;
       if (!seen.has(r.url)) {
         seen.add(r.url);
         out.push(r);
