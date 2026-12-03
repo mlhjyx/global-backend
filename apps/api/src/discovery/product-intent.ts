@@ -105,7 +105,7 @@ export function directProductTerms(intent: ProductIntent): string[] {
 export function productCategorySearchTerms(intent: ProductIntent, language: SearchLanguage): string[] {
   const categories = ALIASES
     .filter(({ pattern, searchPattern }) => intent.confirmed_products.some((term) => {
-      const product = term.normalize('NFKC').replace(/[‐‑–—]/gu, '-');
+      const product = term.normalize('NFKC').replace(/[‐‑–—]/gu, '-').replace(/\s+/gu, ' ');
       return pattern.test(product) || searchPattern?.test(product);
     }))
     .flatMap(({ terms, searchTerms }) => searchTerms ?? terms);

@@ -79,6 +79,7 @@ import {
   MAX_SEARCHES_PER_QUERY,
   isForeignCountryDomain,
   partitionSearchTerms,
+  searchCountryName,
   searchLanguageFor,
   searchableTerms,
   targetCountryTlds,
@@ -1170,6 +1171,8 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   if (!terms.length) return sniperQueries.slice(0, MAX_SEARCHES_PER_QUERY);
 
   const scenario = readBuyerProcurementScenario(f);
+  const country = category ? searchCountryName(query) : undefined;
+  const countryTerm = country === 'United Kingdom' ? 'UK' : country;
   const baseQueries = (
     f.buyer_segment === 'oem_integrator' || f.buyer_segment === 'end_user' ||
     scenario === 'factory_direct' || scenario === 'equipment_integration'
@@ -1184,6 +1187,7 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
     .map((q) => q.trim())
     .filter(Boolean)
     .map((q) => anchorProductSearch(q, anchors))
+    .map((q) => country && countryTerm && !hasProductTerm(q, [countryTerm, country]) ? `${q} ${countryTerm}` : q)
     .filter((q, i, a) => q.length > 3 && a.indexOf(q) === i);
 
   if (sniperQueries.length === 0) return baseQueries.slice(0, MAX_SEARCHES_PER_QUERY);
