@@ -192,7 +192,7 @@ export class GooglePlacesDiscoveryProvider implements CompanyDiscoveryAdapter {
       opts?.maxGooglePlacesDiscoverQueries !== undefined
         ? Math.min(
             MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_WITH_TRANSFER,
-            Math.max(1, Math.trunc(opts.maxGooglePlacesDiscoverQueries)),
+            Math.max(0, Math.trunc(opts.maxGooglePlacesDiscoverQueries)),
           )
         : this.maxQueriesPerQuery;
     const grid = buildGooglePlacesDiscoveryQueries(query, maxQueries);

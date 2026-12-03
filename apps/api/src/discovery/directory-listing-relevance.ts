@@ -3,18 +3,12 @@ import { buyerSegment, type BuyerSegment } from './buyer-segments';
 import { normalizeDomain } from './identity';
 import { hasProductTerm, productSearchAnchors, productTerms, readProductIntent } from './product-intent';
 import type { CompanyDiscoveryQuery } from './provider-contract';
-import {
-  isForeignCountryDomain,
-  targetCountryCodes,
-  targetCountryMentionTerms,
-  targetCountryTlds,
-  tradeRoleFor,
-} from './search-localization';
+import { isForeignCountryDomain, targetCountryTlds, tradeRoleFor } from './search-localization';
 import { TRADE_FAIR_CATALOG } from './trade-fair-catalog';
 
 const CHANNEL = /\b(?:distributors?|suppliers?|stockists?|wholesalers?|resellers?|dealers?|importers?|großhändler|distributeurs?|distribuidores?)\b|分销|经销|代理商|供应商|批发/iu;
-const RESALE_CHANNEL = /\b(?:distributors?|stockists?|wholesalers?|resellers?|dealers?|importers?|großhändler|distributeurs?|distribuidores?)\b|分销|经销|代理商|批发/iu;
-const BUYERS_GUIDE = /\bbuyers?(?:'s|’s)?\s+guide\b|采购指南/iu;
+const RESALE_CHANNEL = /\b(?:distributors?|stockists?|wholesalers?|resellers?|dealers?|importers?|(?:gro(?:ß|ss)|fach)?h(?:ä|ae)ndler(?:verzeichnis)?|gro(?:ß|ss)handel|fachhandel|vertriebspartner|distributeurs?|grossistes?|revendeurs?|distribuidores?|mayoristas?)\b|分销|经销|代理商|批发/iu;
+const BUYERS_GUIDE = /\b(?:buyers?(?:['’]s?)?[\s-]+guide|guide\s+d['’]achat|gu[ií]a\s+de\s+compras?|einkaufsf[üu]hrer|einkaufsleitfaden)\b|采购指南/iu;
 const OEM = /\b(?:oems?|integrators?|manufacturers?|producers?|fabricators?|hersteller|fabricants?|fabricantes?)\b|整机厂|制造商|集成商/iu;
 const END_USER = /\b(?:users?|operators?|buyers?|procurement|utilities|plants?|factories)\b|终端|采购|工厂|运营商/iu;
 
@@ -27,9 +21,9 @@ function roleAllows(
   applicationOnly: boolean,
   curated: boolean,
 ): boolean {
-  const channel = CHANNEL.test(text);
-  const resaleChannel = RESALE_CHANNEL.test(text);
-  const buyersGuide = BUYERS_GUIDE.test(text);
+  const resaleChannel = !curated && RESALE_CHANNEL.test(text);
+  const channel = resaleChannel || CHANNEL.test(text);
+  const buyersGuide = !curated && BUYERS_GUIDE.test(text);
   const oem = OEM.test(text);
   const endUser = END_USER.test(text);
   switch (segment) {
@@ -51,24 +45,6 @@ function roleAllows(
   }
 }
 
-function uncuratedMarketAllows(
-  host: string,
-  text: string,
-  targetCodes: readonly string[],
-  targetTlds: ReadonlySet<string>,
-  countryMentions: readonly string[],
-): boolean {
-  if (targetTlds.size === 0) return true;
-  if (isForeignCountryDomain(host, targetTlds)) return false;
-  const tld = host.toLowerCase().split('.').pop() ?? '';
-  if (targetTlds.has(tld)) return true;
-  // US targets routinely use generic .com/.org/.net domains without explicit country text.
-  if (targetCodes.includes('us')) return true;
-  // Non-US targets on generic TLDs (.com/.org/.net) must explicitly signal the target market
-  // in their title, host, or path so global/US trade-magazine directories are not crawled.
-  return countryMentions.length > 0 && hasProductTerm(text, countryMentions);
-}
-
 export function directoryListingRelevance(query: CompanyDiscoveryQuery) {
   const filters = query.filters ?? {};
   const intent = readProductIntent(filters);
@@ -80,15 +56,16 @@ export function directoryListingRelevance(query: CompanyDiscoveryQuery) {
       : legacyRole === 'distributor' || query.keywords?.some(term => CHANNEL.test(term)) ? 'product_channel' : undefined);
   const useApplication = segment === 'oem_integrator' || segment === 'end_user';
   const matchTerms = anchors.length > 0 ? anchors : industries.length > 0 ? industries : productTerms(query.keywords);
-  const targetCodes = targetCountryCodes(query);
   const targetTlds = targetCountryTlds(query);
-  const countryMentions = targetCountryMentionTerms(query);
   return (url: string, title: string): boolean => {
     const host = normalizeDomain(url);
     if (!host) return false;
     const association = CATALOG_BY_DOMAIN.get(host);
     const fair = FAIR_BY_LISTING_URL.get(url);
     const curated = Boolean(association || fair);
+    // A generic suffix leaves the market unknown. The listing's member selection
+    // checks country evidence separately from the listing's product and sales role.
+    if (!curated && isForeignCountryDomain(host, targetTlds)) return false;
     const tags = association?.industryTags ?? fair?.topics ?? [];
 
     let path: string;
@@ -97,9 +74,6 @@ export function directoryListingRelevance(query: CompanyDiscoveryQuery) {
     const text = curated
       ? [association?.name ?? fair?.name, fair?.industry, ...tags].join(' ; ')
       : [title, host, path].join(' ; ');
-    if (!curated && !uncuratedMarketAllows(host, text, targetCodes, targetTlds, countryMentions)) {
-      return false;
-    }
     const specificCatalogTags = tags.filter(tag => /\s|[\p{Script=Han}]/u.test(tag));
     // A curated category can be shorter than the seller's full specification,
     // e.g. rotary screw compressor within oil-injected rotary screw compressors.

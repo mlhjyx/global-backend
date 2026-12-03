@@ -161,6 +161,11 @@ import { targetCountryCodes } from '../discovery/search-localization';
 import { normalizeDomain } from '../discovery/identity';
 import { resolveGooglePlacesPlanBudget } from '../discovery/providers/google-places-grid';
 import { resolveMaxGooglePlacesDiscoverQueries } from '../discovery/providers/google-places.provider';
+import {
+  buildGooglePlacesGridQueries,
+  buildSearchQueries,
+  resolveTargetCountryIso,
+} from '../discovery/providers/public-web.provider';
 import { companyMatchesSuppression } from '../discovery/suppression-value';
 import { isDiscoveryQuerySkipReason, type DiscoveryQuerySkipReason } from '../discovery/discovery-query-skip';
 import {
@@ -1185,6 +1190,20 @@ export function createDiscoveryActivities(deps: {
                   byClass.get(sc as SourceClass) ?? [],
                   (adapter) => adapter.key,
                 ).map((adapter) => adapter.key),
+              supplementaryPlacesCount: (ordinal) => {
+                const planned = frozen[ordinal]!;
+                const webQuery = withProductIntent({
+                  sourceClass: planned.source_class as SourceClass,
+                  filters: planned.filters ?? {},
+                  keywords: planned.keywords ?? [],
+                  limit: PER_SOURCE_LIMIT,
+                }, readProductIntent(planned.filters));
+                return buildGooglePlacesGridQueries(
+                  buildSearchQueries(webQuery)[0] ?? '',
+                  webQuery.filters.cities,
+                  resolveTargetCountryIso(webQuery),
+                ).length;
+              },
               baseDiscoverCap: resolveMaxGooglePlacesDiscoverQueries(),
             });
           })

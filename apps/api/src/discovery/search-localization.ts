@@ -317,51 +317,6 @@ export function targetCountryCodes(query: { filters?: Record<string, unknown> })
   return targetCountries(query.filters ?? {}).map((c) => c.iso2);
 }
 
-/** Extra country/region mention aliases used when validating uncurated global-TLD directories. */
-const COUNTRY_EXTRA_MENTIONS: Readonly<Record<string, readonly string[]>> = Object.freeze({
-  gb: Object.freeze(['british', 'britain', 'england', 'scotland', 'wales', 'northern ireland']),
-  de: Object.freeze(['german', 'bavaria', 'bayern', 'nrw']),
-  fr: Object.freeze(['french']),
-  it: Object.freeze(['italian']),
-  es: Object.freeze(['spanish']),
-  nl: Object.freeze(['dutch']),
-  be: Object.freeze(['belgian']),
-  at: Object.freeze(['austrian']),
-  ch: Object.freeze(['swiss']),
-  pl: Object.freeze(['polish']),
-  se: Object.freeze(['swedish']),
-  dk: Object.freeze(['danish']),
-  no: Object.freeze(['norwegian']),
-  fi: Object.freeze(['finnish']),
-  ie: Object.freeze(['irish']),
-  pt: Object.freeze(['portuguese']),
-  ca: Object.freeze(['canadian']),
-  au: Object.freeze(['australian']),
-  nz: Object.freeze(['new zealander']),
-  jp: Object.freeze(['japanese']),
-  kr: Object.freeze(['korean']),
-  cn: Object.freeze(['chinese']),
-  in: Object.freeze(['indian']),
-  br: Object.freeze(['brazilian']),
-  mx: Object.freeze(['mexican']),
-  tr: Object.freeze(['turkish']),
-});
-
-/** Target-country text mentions (names, codes, demonyms) for market checks on generic-TLD sources. */
-export function targetCountryMentionTerms(query: { filters?: Record<string, unknown> }): readonly string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const country of targetCountries(query.filters ?? {})) {
-    for (const term of [country.name, ...country.aliases, ...(COUNTRY_EXTRA_MENTIONS[country.iso2] ?? [])]) {
-      const normalized = term.trim().toLowerCase();
-      if (!normalized || seen.has(normalized)) continue;
-      seen.add(normalized);
-      out.push(normalized);
-    }
-  }
-  return out;
-}
-
 /** Target-country ccTLDs; empty when the target country is unknown. */
 export function targetCountryTlds(query: { filters?: Record<string, unknown> }): ReadonlySet<string> {
   return new Set(targetCountries(query.filters ?? {}).map((c) => c.iso2 === 'gb' ? 'uk' : c.iso2));

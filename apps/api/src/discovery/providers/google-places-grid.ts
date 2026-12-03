@@ -48,7 +48,6 @@ export const GOOGLE_PLACES_KEY_CITIES: Readonly<Record<string, readonly string[]
   RO: Object.freeze(['București', 'Cluj-Napoca', 'Timișoara']),
   SE: Object.freeze(['Stockholm', 'Göteborg', 'Malmö', 'Uppsala']),
   DK: Object.freeze(['København', 'Aarhus', 'Odense']),
-  NO: Object.freeze(['Oslo', 'Bergen', 'Trondheim', 'Stavanger']),
   US: Object.freeze(['Houston', 'Los Angeles', 'Phoenix', 'Dallas', 'Miami', 'Austin']),
   CA: Object.freeze(['Toronto', 'Calgary', 'Vancouver', 'Montréal', 'Edmonton']),
   AU: Object.freeze(['Sydney', 'Melbourne', 'Brisbane', 'Perth', 'Adelaide']),
@@ -353,9 +352,11 @@ export function resolveGooglePlacesPlanBudget(input: {
   readonly frozenQueries: ReadonlyArray<{
     readonly source_class: string;
     readonly filters?: Record<string, unknown>;
+    readonly keywords?: string[];
   }>;
   readonly queryOrdinal: number;
   readonly routedProvidersFor: (sourceClass: string, filters?: Record<string, unknown>) => readonly string[];
+  readonly supplementaryPlacesCount: (ordinal: number) => number;
   readonly baseDiscoverCap?: number;
 }): GooglePlacesPlanBudget {
   const baseCap = Math.min(
@@ -363,12 +364,14 @@ export function resolveGooglePlacesPlanBudget(input: {
     Math.max(1, Math.trunc(input.baseDiscoverCap ?? MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_PER_QUERY)),
   );
   const gpOrdinals: number[] = [];
-  let pwCount = 0;
+  let transferredTotal = 0;
   for (let ordinal = 0; ordinal < input.frozenQueries.length; ordinal += 1) {
     const q = input.frozenQueries[ordinal]!;
     const providers = input.routedProvidersFor(q.source_class, q.filters);
     if (providers.includes('google_places')) gpOrdinals.push(ordinal);
-    if (providers.includes('public_web')) pwCount += 1;
+    if (providers.includes('public_web')) {
+      transferredTotal += Math.min(MAX_GOOGLE_PLACES_SEARCHES_PER_QUERY, input.supplementaryPlacesCount(ordinal));
+    }
   }
   if (gpOrdinals.length === 0) {
     return { skipSupplementaryGooglePlaces: false, maxDiscoverQueries: baseCap };
@@ -377,12 +380,17 @@ export function resolveGooglePlacesPlanBudget(input: {
   if (gpIndex < 0) {
     return { skipSupplementaryGooglePlaces: true, maxDiscoverQueries: baseCap };
   }
-  const transferredTotal = pwCount * MAX_GOOGLE_PLACES_SEARCHES_PER_QUERY;
+  const query = input.frozenQueries[input.queryOrdinal]!;
+  const discoverQuery = withProductIntent(
+    { keywords: query.keywords ?? [], filters: query.filters ?? {} },
+    readProductIntent(query.filters),
+  );
+  const baseQueries = buildGooglePlacesDiscoveryQueries(discoverQuery, baseCap).length;
   const share = Math.floor(transferredTotal / gpOrdinals.length)
     + (gpIndex < transferredTotal % gpOrdinals.length ? 1 : 0);
   return {
     skipSupplementaryGooglePlaces: true,
-    maxDiscoverQueries: Math.min(MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_WITH_TRANSFER, baseCap + share),
+    maxDiscoverQueries: Math.min(MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_WITH_TRANSFER, baseQueries + share),
   };
 }
 
