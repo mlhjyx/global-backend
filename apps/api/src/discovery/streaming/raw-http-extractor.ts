@@ -552,7 +552,15 @@ export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreami
   const allowed = (page: string) => companyWebsiteSource(page, input.domain) ? mayMatchUrl(page) : Promise.resolve(false);
   if (!await allowed(url)) return null;
   const response = await input.broker.invoke<HttpGetInput, HttpGetOutput>('http.get',
-    { url, respectRobots: true, timeoutMs: 10_000 }, { ...toolCtx(input, 'l1-sales'), allowSalesRedirect: allowed });
+    { url, respectRobots: true, timeoutMs: 10_000 }, { ...toolCtx(input, 'l1-sales'), allowSalesRedirect: allowed })
+    .catch((error: unknown) => {
+      input.signal?.throwIfAborted();
+      // Only socket failures marked by the public HTTP transport are unavailability.
+      // Admission, cancellation and execution-control failures still cross this boundary.
+      if (isPublicHttpTransportFailure(error)) return null;
+      throw error;
+    });
+  if (!response) return null;
   const fetchedAt = rawCaptureTime(response);
   const { finalUrl, text, ok, blocked } = response.data;
   if (!ok || blocked || !text || !fetchedAt || !finalUrl || !await allowed(finalUrl) ||

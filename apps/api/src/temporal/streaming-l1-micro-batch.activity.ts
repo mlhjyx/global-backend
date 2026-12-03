@@ -1,3 +1,6 @@
+import {
+  STREAMING_L1_EARLY_GROUPS, STREAMING_L1_READY_GROUP_SIZE, STREAMING_L1_READY_WAIT_MS,
+} from '../execution-limits/streaming-l1-limits';
 import { L1_SALES_SEARCHES_PER_RUN } from '../execution-limits/rejudge-limits';
 import { captureSalesEvidence, salesPageHash, validSalesEvidence } from '../shared-facts/website-sales-evidence';
 import { confirmSalesPage, salesVocabulary, searchSalesEvidence } from '../discovery/streaming/fit-evidence';
@@ -29,7 +32,7 @@ import { extractIndustriesFromIcpAttributes } from '../discovery/pack-runtime-br
 import type { FitIcpCache } from '../discovery/streaming/fit-icp-cache';
 import {
   runMicroBatchStreamingFit,
-  type MicroBatchFitCandidate,
+  type MicroBatchFitCandidate, type MicroBatchFitCandidateResult,
 } from '../discovery/streaming/micro-batch-fit';
 import { extractObjectiveCompanyProfile } from '../discovery/streaming/objective-company-extractor';
 import type { StreamingCompanyExtraction } from '../discovery/streaming/raw-http-extractor';
@@ -295,6 +298,8 @@ export interface MicroBatchActivityDeps {
 
 interface PreparedCompanyForFit {
   readonly stages: L1Stages;
+  readonly readyAt: number;
+  readonly sourceCompanyId: string;
   readonly company: {
     id: string;
     name: string;
@@ -345,6 +350,10 @@ async function extractSingleCompanyForMicroBatch(params: {
   const releaseFetch = await stages.measure('permit', () => fetchGate.acquire());
   try {
     deps.throwIfCancelled();
+    await deps.prisma.withWorkspace(workspaceId, tx => tx.discoveryCompanyJob.updateMany({
+      where: { runId, canonicalCompanyId: company.id, verdictDeep: null },
+      data: { stage: 'profiling', startedAt: new Date() },
+    }));
     let resolved: Awaited<ReturnType<typeof resolveL1ExtractionWithSharedFacts>>;
     try {
       resolved = await resolveL1ExtractionWithSharedFacts({
@@ -381,6 +390,8 @@ async function extractSingleCompanyForMicroBatch(params: {
         where: { runId, canonicalCompanyId: company.id, verdictDeep: null },
         data: { stage: 'skipped', lastErrorCode: skipReason, finishedAt: new Date() },
       }));
+      console.info('[streaming-l1] company skipped', { companyId: company.id, reason: skipReason,
+        registryReason: resolved.registryReason, ms: stages.ms });
       return null;
     }
     const effectiveDomain = resolved.domain;
@@ -456,7 +467,7 @@ async function extractSingleCompanyForMicroBatch(params: {
       company, isImportedBuyer, effectiveDomain, extraction, overviewPage, stages,
       sharedFactHit: resolved.sharedFactHit, sharedWebsiteFact: resolved.sharedWebsiteFact,
       cooldownFlagged: resolved.cooldownFlagged,
-      cooldownRetryAfterDays: resolved.cooldownRetryAfterDays, candidate,
+      cooldownRetryAfterDays: resolved.cooldownRetryAfterDays, candidate, readyAt: performance.now(), sourceCompanyId: params.company.id,
     };
     if (shouldEmitObjectiveWriteback(prepared)) {
       onWritebackReady({
@@ -536,10 +547,6 @@ export async function processStreamingL1MicroBatchHelper(
       const isImportedBuyer = await deps.detectImportedBuyer(tx, companyId, company.attributes);
       allowedEntries.push({ company, isImportedBuyer });
     }
-    await tx.discoveryCompanyJob.updateMany({
-      where: { runId: args.runId, canonicalCompanyId: { in: allowedEntries.map((e) => e.company.id) }, verdictDeep: null },
-      data: { stage: 'profiling', startedAt: new Date() },
-    });
     return { icp, allowedEntries, previous: [...previous.values()] };
   });
 
@@ -559,93 +566,7 @@ export async function processStreamingL1MicroBatchHelper(
 
   const icpIndustries = extractIndustriesFromIcpAttributes(loaded.icp.companyAttributes);
 
-  // Phase 1: Bounded-concurrency website extraction (with Redis Singleflight dedup) + merged 1-call objective extraction.
-  const settledExtract = await Promise.allSettled(
-    loaded.allowedEntries.map(({ company, isImportedBuyer }) =>
-      extractSingleCompanyForMicroBatch({
-        deps,
-        workspaceId: args.workspaceId,
-        runId: args.runId,
-        company,
-        isImportedBuyer,
-        icpIndustries,
-        timeoutMs,
-        fetchGate,
-        onWritebackReady: (task) => {
-          pendingWritebacks.push(
-            scheduleNonBlockingSharedFactsWriteback(deps.sharedFacts, writebackGate, task),
-          );
-        },
-      }),
-    ),
-  );
-
-  deps.throwIfCancelled();
-  for (const [index, entry] of settledExtract.entries()) {
-    if (entry.status === 'fulfilled') {
-      if (entry.value) prepared.push(entry.value);
-      continue;
-    }
-    const timedOut = entry.reason instanceof L1StageTimeout;
-    if (!timedOut && isExecutionControlError(entry.reason)) throw entry.reason;
-    if (!timedOut) failedCount++;
-    await deps.prisma.withWorkspace(args.workspaceId, async tx => {
-      const targets = await registryJobTargets(tx, args.runId, [loaded.allowedEntries[index]!.company.id]);
-      await tx.discoveryCompanyJob.updateMany({ where: { runId: args.runId, canonicalCompanyId: { in: targets }, verdictDeep: null },
-        data: { stage: timedOut ? 'skipped' : 'failed', lastErrorCode: timedOut ? 'L1_TIMEOUT' : 'L1_EXTRACTION_FAILED', finishedAt: new Date() } });
-    });
-  }
-
-  if (prepared.length === 0) {
-    return { results, failedCount, cacheHits: 0, escalatedCount: 0 };
-  }
-
-  deps.throwIfCancelled();
-  // Phase 2: Micro-batched fast-tier subjective ICP fit + ICP-version cache + borderline strong escalation.
-  const icp = loaded.icp;
-  const fitRun = await runMicroBatchStreamingFit({
-    gateway: deps.gateway,
-    runtimeTelemetry: deps.runtimeTelemetry,
-    workspaceId: args.workspaceId,
-    runId: args.runId,
-    icp,
-    signal: deps.cancellation,
-    authorizeCompanies: (ids) => deps.prisma.withWorkspace(args.workspaceId, async (tx) =>
-      (await companyMayUseExternalProcessingMany(tx, args.workspaceId, ids)).size === ids.length),
-    candidates: prepared.map(({ candidate, company, extraction, isImportedBuyer, effectiveDomain }) => {
-      if (!effectiveDomain || isImportedBuyer || candidate.evidenceLimit) return candidate;
-      const scope = { domain: effectiveDomain, workspaceId: args.workspaceId, companyId: candidate.companyId,
-        runId: args.runId, broker: deps.broker, signal: deps.cancellation, authorizeExternalAction: candidate.authorizeExternalAction };
-      const mayMatchUrl = (url: string) => deps.prisma.withWorkspace(args.workspaceId, async tx =>
-        await companyWebsiteMatchAllowed(tx, url) && (Boolean(companyWebsiteSource(url, effectiveDomain)) ||
-          await companyMayBeMaterialized(tx, args.workspaceId, { name: company.name, domain: new URL(url).hostname })));
-      const navigation = { links: extraction?.salesLinks, buyer: { name: company.name,
-        registrationNumber: companyRegistration(company.attributes) } };
-      const reserve = () => deps.prisma.withWorkspace(args.workspaceId,
-        tx => reserveSalesSearch(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain));
-      return { ...candidate, searchSales: (usedUrls, productGap) =>
-          searchSalesEvidence(scope, candidate.profile, icp, reserve, mayMatchUrl, usedUrls, navigation, productGap),
-        confirmSalesPage: async proof => {
-          const releaseFetch = await fetchGate.acquire();
-          try { return await confirmSalesPage(scope, proof, mayMatchUrl); } finally { releaseFetch(); }
-        } };
-    }),
-    cache: deps.fitCache,
-    batchSize: prepared.length,
-    concurrency: 2,
-  });
-
-  if (fitRun.failedCompanyIds.length) {
-    failedCount += fitRun.failedCompanyIds.length;
-    await deps.prisma.withWorkspace(args.workspaceId, (tx) => tx.discoveryCompanyJob.updateMany({
-      where: { runId: args.runId, canonicalCompanyId: { in: [...fitRun.failedCompanyIds] }, verdictDeep: null },
-      data: { stage: 'failed', lastErrorCode: 'L1_FIT_FAILED', finishedAt: new Date() },
-    }));
-  }
-  const preparedById = new Map(prepared.map((p) => [p.company.id, p]));
-  for (const item of fitRun.results) {
-    const prep = preparedById.get(item.companyId);
-    if (!prep) continue;
+  const commitCompany = async (item: MicroBatchFitCandidateResult, prep: PreparedCompanyForFit) => {
     const fit = item.result;
     const extraction = prep.extraction;
     const overview =
@@ -671,6 +592,7 @@ export async function processStreamingL1MicroBatchHelper(
       channelsFound.emails + channelsFound.phones + channelsFound.forms + channelsFound.socials;
     const fetchMethod = extraction?.fetchMethod ?? 'skipped';
 
+    const writebackStarted = performance.now();
     const committed = await prep.stages.measure('writeback', () => deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
       if (extraction && extraction.pagesFetched.length > 0) {
         await deps.persistExtractionFacts(tx, args.workspaceId, prep.company.id, extraction, overview, {
@@ -782,13 +704,14 @@ export async function processStreamingL1MicroBatchHelper(
             fitSearch: fit.evidenceAudit.search ?? null,
           } : {}),
           escalated: item.escalated,
+          l1TimingsMs: { ...prep.stages.ms, writeback: Math.round(performance.now() - writebackStarted) },
           sharedFactHit: prep.sharedFactHit,
           cooldownFlagged: prep.cooldownFlagged,
         },
       });
       return true;
     }));
-    if (!committed) continue;
+    if (!committed) return;
     if (prep.effectiveDomain && (fit.verdict === 'match' || fit.verdict === 'weak')) {
       await deps.sharedFacts.recordQualifiedTouch({
         domain: prep.effectiveDomain,
@@ -811,7 +734,127 @@ export async function processStreamingL1MicroBatchHelper(
       sharedFactHit: prep.sharedFactHit,
       cooldownFlagged: prep.cooldownFlagged,
     });
-  }
+  };
+
+  let cacheHits = 0;
+  let escalatedCount = 0;
+  let writeChain = Promise.resolve();
+  const writeErrors: unknown[] = [];
+  const scheduleWrite = (write: () => Promise<void>) => {
+    writeChain = writeChain.then(write).catch((error: unknown) => { writeErrors.push(error); });
+  };
+  const icp = loaded.icp;
+  const fitGroup = async (group: PreparedCompanyForFit[]) => {
+    deps.throwIfCancelled();
+    const byId = new Map(group.map(prep => [prep.company.id, prep]));
+    for (const prep of group) prep.stages.ms.ready += Math.round(performance.now() - prep.readyAt);
+    const fitRun = await runMicroBatchStreamingFit({
+      gateway: deps.gateway,
+      runtimeTelemetry: deps.runtimeTelemetry,
+      workspaceId: args.workspaceId,
+      runId: args.runId,
+      icp,
+      signal: deps.cancellation,
+      authorizeCompanies: (ids) => deps.prisma.withWorkspace(args.workspaceId, async (tx) =>
+        (await companyMayUseExternalProcessingMany(tx, args.workspaceId, ids)).size === ids.length),
+      candidates: group.map(({ candidate, company, extraction, isImportedBuyer, effectiveDomain, stages }) => {
+        if (!effectiveDomain || isImportedBuyer || candidate.evidenceLimit) return candidate;
+        const scope = { domain: effectiveDomain, workspaceId: args.workspaceId, companyId: candidate.companyId,
+          runId: args.runId, broker: deps.broker, signal: deps.cancellation, authorizeExternalAction: candidate.authorizeExternalAction };
+        const mayMatchUrl = (url: string) => deps.prisma.withWorkspace(args.workspaceId, async tx =>
+          await companyWebsiteMatchAllowed(tx, url) && (Boolean(companyWebsiteSource(url, effectiveDomain)) ||
+            await companyMayBeMaterialized(tx, args.workspaceId, { name: company.name, domain: new URL(url).hostname })));
+        const navigation = { links: extraction?.salesLinks, buyer: { name: company.name,
+          registrationNumber: companyRegistration(company.attributes) } };
+        const reserve = () => deps.prisma.withWorkspace(args.workspaceId,
+          tx => reserveSalesSearch(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain));
+        return { ...candidate, searchSales: (usedUrls, productGap) =>
+            stages.measure('sales', () => searchSalesEvidence(scope, candidate.profile, icp, reserve, mayMatchUrl, usedUrls, navigation, productGap)),
+          confirmSalesPage: async proof => {
+            const releaseFetch = await fetchGate.acquire();
+            try { return await confirmSalesPage(scope, proof, mayMatchUrl); } finally { releaseFetch(); }
+          } };
+      }),
+      cache: deps.fitCache,
+      batchSize: group.length,
+      streaming: {
+        sequence: group[0]!.company.id,
+        onTiming: (id, stage, ms) => {
+          const item = byId.get(id);
+          if (item) item.stages.ms[stage] += Math.round(ms);
+        },
+        onCompanyResolved: result => {
+          const prep = byId.get(result.companyId);
+          if (!prep) return;
+          scheduleWrite(() => commitCompany(result, prep));
+        },
+        onCompanyFailed: (id, timedOut) => {
+          scheduleWrite(async () => {
+            const code = timedOut ? 'L1_TIMEOUT' : 'L1_FIT_FAILED';
+            await deps.prisma.withWorkspace(args.workspaceId, tx => tx.discoveryCompanyJob.updateMany({
+              where: { runId: args.runId, canonicalCompanyId: id, verdictDeep: null },
+              data: { stage: timedOut ? 'skipped' : 'failed', lastErrorCode: code, finishedAt: new Date() },
+            }));
+            console.info('[streaming-l1] fit failed', { companyId: id, reason: code, ms: byId.get(id)?.stages.ms });
+          });
+        },
+      },
+      concurrency: 2,
+    });
+    cacheHits += fitRun.metrics.cacheHits;
+    escalatedCount += fitRun.metrics.escalatedCount;
+    failedCount += fitRun.failedCompanyIds.length;
+  };
+
+  // Admit at most two early groups plus the final remainder. The first ready companies
+  // can be judged while their slower siblings still crawl or extract.
+  const ready: PreparedCompanyForFit[] = [];
+  const fitting: Promise<void>[] = [];
+  const fitErrors: unknown[] = [];
+  let flushTimer: ReturnType<typeof setTimeout> | undefined;
+  const flush = () => {
+    clearTimeout(flushTimer);
+    flushTimer = undefined;
+    if (ready.length) fitting.push(fitGroup(ready.splice(0)).catch((error: unknown) => { fitErrors.push(error); }));
+  };
+  const preparations = await Promise.allSettled(loaded.allowedEntries.map(async ({ company, isImportedBuyer }) => {
+    try {
+      const prep = await extractSingleCompanyForMicroBatch({
+        deps, workspaceId: args.workspaceId, runId: args.runId, company, isImportedBuyer,
+        icpIndustries, timeoutMs, fetchGate,
+        onWritebackReady: task => {
+          pendingWritebacks.push(scheduleNonBlockingSharedFactsWriteback(deps.sharedFacts, writebackGate, task));
+        },
+      });
+      if (!prep) return;
+      prepared.push(prep);
+      ready.push(prep);
+      if (fitting.length < STREAMING_L1_EARLY_GROUPS) {
+        if (ready.length >= STREAMING_L1_READY_GROUP_SIZE) flush();
+        else flushTimer ??= setTimeout(flush, STREAMING_L1_READY_WAIT_MS);
+      }
+    } catch (error) {
+      const timedOut = error instanceof L1StageTimeout;
+      if (!timedOut && isExecutionControlError(error)) throw error;
+      deps.throwIfCancelled();
+      if (!timedOut) failedCount++;
+      await deps.prisma.withWorkspace(args.workspaceId, async tx => {
+        const targets = await registryJobTargets(tx, args.runId, [company.id]);
+        await tx.discoveryCompanyJob.updateMany({
+          where: { runId: args.runId, canonicalCompanyId: { in: targets }, verdictDeep: null },
+          data: { stage: timedOut ? 'skipped' : 'failed', lastErrorCode: timedOut ? 'L1_TIMEOUT' : 'L1_EXTRACTION_FAILED', finishedAt: new Date() },
+        });
+      });
+    }
+  }));
+  if (preparations.every(entry => entry.status === 'fulfilled')) flush();
+  else clearTimeout(flushTimer);
+  await Promise.all(fitting);
+  await writeChain;
+  for (const entry of preparations) if (entry.status === 'rejected') throw entry.reason;
+  if (fitErrors.length) throw fitErrors[0];
+  if (writeErrors.length) throw writeErrors[0];
+  deps.throwIfCancelled();
 
   await drainPendingSharedFactsWritebacks(pendingWritebacks, writebackDrainTimeoutMs);
   for (const prep of prepared) {
@@ -826,11 +869,18 @@ export async function processStreamingL1MicroBatchHelper(
     await deps.sharedFacts.saveHomepageSalesEvidence(prep.effectiveDomain, prep.isImportedBuyer, home);
   }
 
+  const inputOrder = new Map(args.companyIds.map((id, index) => [id, index]));
+  for (const prep of prepared) {
+    const position = inputOrder.get(prep.sourceCompanyId);
+    if (position !== undefined) inputOrder.set(prep.company.id, position);
+  }
+  results.sort((left, right) =>
+    (inputOrder.get(left.companyId) ?? Infinity) - (inputOrder.get(right.companyId) ?? Infinity));
   return {
     results,
     failedCount,
-    cacheHits: fitRun.metrics.cacheHits,
-    escalatedCount: fitRun.metrics.escalatedCount,
+    cacheHits,
+    escalatedCount,
   };
 }
 

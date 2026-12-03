@@ -1,3 +1,4 @@
+import { STREAMING_L1_REGISTRY_PROFILE_MS } from '../../execution-limits/streaming-l1-limits';
 import type { Prisma } from '@prisma/client';
 import { COMPANIES_HOUSE_ATTRIBUTION, type ChCompanyProfile } from '../../adapters/companies-house';
 import type { PrismaService } from '../../prisma/prisma.service';
@@ -11,7 +12,7 @@ import { companyRegistration, inactiveRegisteredCompany, inactiveRegistryStatus,
 import type { WebsiteIdentity } from './website-registration';
 import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/budget-store';
-import { withFetchDeadline } from './fetch-deadline';
+import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
 
 type Company = { name: string; country: string | null; domain: string | null; attributes: unknown };
 export type BoundCompany = Company & { id: string; industry: string | null };
@@ -61,17 +62,22 @@ export function verifyProposedUkDomain(company: Pick<Company, 'country' | 'attri
   return facts.registrationNumbers[0]!;
 }
 
+export type RegistryUnverifiedReason =
+  | 'website_identity_missing' | 'profile_deadline' | 'profile_absent_or_wrong_number'
+  | 'profile_rate_limited' | 'profile_access_denied' | 'profile_request_failed'
+  | 'company_changed';
+
 export async function reconcileWebsiteRegistry(input: {
   company: Company; companyId: string; domain: string | null; facts?: WebsiteIdentity;
   workspaceId: string; runId: string; prisma: PrismaService; broker: ExecutionBroker;
   authorizeExternalAction: () => Promise<boolean>; signal?: AbortSignal; deadlineMs: number; verifyProposedDomain?: boolean;
-}): Promise<{ outcome: 'allow' | 'conflict' | 'unverified' | 'duplicate' | 'inactive'; company?: BoundCompany }> {
+}): Promise<{ outcome: 'allow' | 'conflict' | 'unverified' | 'duplicate' | 'inactive'; company?: BoundCompany; reason?: RegistryUnverifiedReason }> {
   const original = companyRegistration(input.company.attributes);
   const numbers = input.facts?.registrationNumbers ?? [];
   const otherConflict = input.facts && websiteIdentityConflicts(input.company, { ...input.facts, registrationNumbers: [] });
   if (otherConflict || numbers.length > 1) return { outcome: 'conflict' };
   const proposedNumber = input.verifyProposedDomain ? verifyProposedUkDomain(input.company, input.facts, input.domain) : null;
-  if (input.verifyProposedDomain && !proposedNumber) return { outcome: 'unverified' };
+  if (input.verifyProposedDomain && !proposedNumber) return { outcome: 'unverified', reason: 'website_identity_missing' };
   const country = normalizeCountryValue(input.company.country);
   if (!original && country !== 'GB' && !(input.facts?.registeredCountries.includes('GB') || (!country && input.domain?.endsWith('.uk')))) {
     return { outcome: 'allow' };
@@ -81,9 +87,10 @@ export async function reconcileWebsiteRegistry(input: {
   const ctx: ToolContext = { workspaceId: input.workspaceId, runId: input.runId, purpose: 'discovery',
     correlationId: input.runId + ':' + input.companyId + ':uk-profile',
     artifactSubject: { subjectType: 'company', subjectId: input.companyId }, authorizeExternalAction: input.authorizeExternalAction };
+  let lookupFailure: RegistryUnverifiedReason = 'profile_absent_or_wrong_number';
   const lookup = async (companyNumber: string) => {
-    const allowance = Math.min(8_000, input.deadlineMs - performance.now());
-    if (allowance < 100) return undefined;
+    const allowance = Math.min(STREAMING_L1_REGISTRY_PROFILE_MS, input.deadlineMs - performance.now());
+    if (allowance < 100) { lookupFailure = 'profile_deadline'; return undefined; }
     try {
       const result = await withFetchDeadline(input.signal, allowance, signal =>
         input.broker.invoke<CompaniesHouseInput, CompaniesHouseOutput>('companies_house.search',
@@ -93,11 +100,16 @@ export async function reconcileWebsiteRegistry(input: {
     } catch (error) {
       input.signal?.throwIfAborted();
       if (isExecutionControlError(error) || error instanceof BudgetExceededError || error instanceof BudgetOperationReplayError) throw error;
+      const message = error instanceof Error ? error.message : '';
+      const status = /^companies-house (\d{3}):/u.exec(message)?.[1];
+      lookupFailure = error instanceof WebsiteDeadline || (error instanceof Error && error.name === 'TimeoutError')
+        ? 'profile_deadline' : status === '429' ? 'profile_rate_limited'
+          : status === '401' || status === '403' ? 'profile_access_denied' : 'profile_request_failed';
       return undefined;
     }
   };
   const profile = await lookup(number);
-  if (!profile) return { outcome: 'unverified' };
+  if (!profile) return { outcome: 'unverified', reason: lookupFailure };
   const ch = profileRegistryAttributes(profile);
   const inactive = profile.companyStatus !== 'active' || inactiveRegisteredCompany({ ch_registry: ch });
   const rebinding = Boolean(original && original !== number);
@@ -113,7 +125,7 @@ export async function reconcileWebsiteRegistry(input: {
     if (!await companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId)) return { outcome: 'conflict' };
     const previous = await tx.canonicalCompany.findUniqueOrThrow({ where: { id: input.companyId } });
     if ((previous.domain !== input.company.domain && previous.domain !== input.domain) ||
-      companyRegistration(previous.attributes) !== original) return { outcome: 'unverified' };
+      companyRegistration(previous.attributes) !== original) return { outcome: 'unverified', reason: 'company_changed' };
     if (input.verifyProposedDomain && inactiveDomainLookupCompany(previous.attributes)) return { outcome: 'inactive' };
     if (input.verifyProposedDomain && (previous.name !== input.company.name ||
       previous.country !== input.company.country)) return { outcome: 'conflict' };
@@ -127,7 +139,7 @@ export async function reconcileWebsiteRegistry(input: {
       return { outcome: 'conflict' };
     }
     if (input.verifyProposedDomain) {
-      if (!input.domain) return { outcome: 'unverified' };
+      if (!input.domain) return { outcome: 'unverified', reason: 'company_changed' };
       const owner = await tx.canonicalCompany.findFirst({ where: { workspaceId: input.workspaceId,
         domain: input.domain, id: { not: previous.id } }, select: { id: true } });
       if (owner) return { outcome: 'conflict' };
@@ -135,7 +147,7 @@ export async function reconcileWebsiteRegistry(input: {
         where: { id: previous.id, version: previous.version },
         data: { attributes, domain: input.domain, version: { increment: 1 } },
       });
-      if (!count) return { outcome: 'unverified' };
+      if (!count) return { outcome: 'unverified', reason: 'company_changed' };
       const company = await tx.canonicalCompany.findUniqueOrThrow({ where: { id: previous.id } });
       return { outcome: 'allow', company };
     }
