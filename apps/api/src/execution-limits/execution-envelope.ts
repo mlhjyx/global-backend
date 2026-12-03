@@ -100,6 +100,8 @@ export const MAX_PUBLIC_WEB_SEARCHES_PER_QUERY = 3 as const;
 export const MAX_PUBLIC_WEB_DOMAINS_PER_QUERY = 14 as const;
 export const MAX_GOOGLE_PLACES_SEARCHES_PER_QUERY = 3 as const;
 export const MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_PER_QUERY = 3 as const;
+/** 计划已有独立 google_places 源时，将 public_web 省下的 Places 配额转入 google_places 的单查询硬上限。 */
+export const MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_WITH_TRANSFER = 6 as const;
 export const MAX_DIRECTORY_SEARCHES_PER_QUERY = 4 as const;
 export const MAX_DIRECTORY_LISTING_PAGES = 8 as const;
 export const MAX_DIRECTORY_PAGINATION = 3 as const;

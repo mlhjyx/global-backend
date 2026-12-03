@@ -158,6 +158,14 @@ import {
   type ContactPathAttempt,
 } from '../discovery/company-contact-points';
 import { targetCountryCodes } from '../discovery/search-localization';
+import { normalizeDomain } from '../discovery/identity';
+import { resolveGooglePlacesPlanBudget } from '../discovery/providers/google-places-grid';
+import { resolveMaxGooglePlacesDiscoverQueries } from '../discovery/providers/google-places.provider';
+import {
+  buildGooglePlacesGridQueries,
+  buildSearchQueries,
+  resolveTargetCountryIso,
+} from '../discovery/providers/public-web.provider';
 import { companyMatchesSuppression } from '../discovery/suppression-value';
 import { isDiscoveryQuerySkipReason, type DiscoveryQuerySkipReason } from '../discovery/discovery-query-skip';
 import {
@@ -1124,27 +1132,82 @@ export function createDiscoveryActivities(deps: {
       const blockedDomains = sourcePolicies
         .filter((policy) => policy.reviewStatus === 'SUSPENDED')
         .map((policy) => policy.domain);
-      // Search overlap between a plan's queries is heavy: a site found by query 3 often shows up
-      // again for query 7, and judging it twice spends a model call to produce a record ingestion
-      // would discard. Hand the adapters what this run already accepted so they can skip those
-      // candidates before any model call (2026-10-28, run 7d70d81d: 32% of records were such
-      // duplicates).
-      const knownExternalIds = (
-        await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
-          tx.rawSourceRecord.findMany({
-            where: {
-              runId: args.runId,
-              ingestStatus: 'ACCEPTED',
-              providerKey: { in: adapters.map((a) => a.key) },
-              externalId: { not: null },
-            },
-            select: { externalId: true },
-            distinct: ['externalId'],
-          }),
-        )
-      )
-        .map((row) => row.externalId)
-        .filter((id): id is string => typeof id === 'string' && id.length > 0);
+      // Search overlap between a plan's queries is heavy: a site found by an earlier source
+      // (e.g. google_places) often shows up again in public_web or model_web_search, wasting
+      // extraction/output slots on duplicates. Hand the adapters both same-provider externalIds
+      // and cross-provider normalized domains already ACCEPTED in this run.
+      const acceptedRecords = await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
+        tx.rawSourceRecord.findMany({
+          where: {
+            runId: args.runId,
+            ingestStatus: 'ACCEPTED',
+          },
+          select: { providerKey: true, externalId: true, payload: true },
+        }),
+      );
+      const adapterKeys = new Set(adapters.map((a) => a.key));
+      const knownExternalIds = [
+        ...new Set(
+          acceptedRecords
+            .filter(
+              (row) =>
+                adapterKeys.has(row.providerKey) &&
+                typeof row.externalId === 'string' &&
+                row.externalId.length > 0,
+            )
+            .map((row) => row.externalId as string),
+        ),
+      ];
+      const knownDomains = [
+        ...new Set(
+          acceptedRecords
+            .map((row) => {
+              const payload = row.payload;
+              if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+              const rawDomain = (payload as Record<string, unknown>).domain;
+              return typeof rawDomain === 'string' ? normalizeDomain(rawDomain) : null;
+            })
+            .filter((domain): domain is string => Boolean(domain)),
+        ),
+      ].sort();
+      const needsPlacesBudget =
+        !leaseStop && (adapterKeys.has('public_web') || adapterKeys.has('google_places'));
+      const placesBudget = needsPlacesBudget
+        ? await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+            const byClass = new Map<SourceClass, readonly { key: string }[]>();
+            byClass.set(sourceClass, classAdapters);
+            for (const sc of ['industry_data', 'public_intelligence'] as const) {
+              if (!byClass.has(sc)) {
+                byClass.set(sc, await deps.providers.routeCompanyDiscovery(tx as never, sc));
+              }
+            }
+            return resolveGooglePlacesPlanBudget({
+              frozenQueries: frozen,
+              queryOrdinal: receiptIdentity.queryOrdinal,
+              routedProvidersFor: (sc, filters) =>
+                narrowBySourceHints(
+                  filters,
+                  byClass.get(sc as SourceClass) ?? [],
+                  (adapter) => adapter.key,
+                ).map((adapter) => adapter.key),
+              supplementaryPlacesCount: (ordinal) => {
+                const planned = frozen[ordinal]!;
+                const webQuery = withProductIntent({
+                  sourceClass: planned.source_class as SourceClass,
+                  filters: planned.filters ?? {},
+                  keywords: planned.keywords ?? [],
+                  limit: PER_SOURCE_LIMIT,
+                }, readProductIntent(planned.filters));
+                return buildGooglePlacesGridQueries(
+                  buildSearchQueries(webQuery)[0] ?? '',
+                  webQuery.filters.cities,
+                  resolveTargetCountryIso(webQuery),
+                ).length;
+              },
+              baseDiscoverCap: resolveMaxGooglePlacesDiscoverQueries(),
+            });
+          })
+        : undefined;
       const dispatched: PromiseSettledResult<ProviderExecution>[] = await Promise.allSettled(
         adapters.map(async (a) => {
           const companiesHouse = a.key === 'companies_house_registry';
@@ -1170,6 +1233,13 @@ export function createDiscoveryActivities(deps: {
             captureProviderResults: true,
             blockedDomains,
             knownExternalIds,
+            knownDomains,
+            ...(placesBudget && a.key === 'public_web'
+              ? { skipSupplementaryGooglePlaces: placesBudget.skipSupplementaryGooglePlaces }
+              : {}),
+            ...(placesBudget && a.key === 'google_places'
+              ? { maxGooglePlacesDiscoverQueries: placesBudget.maxDiscoverQueries }
+              : {}),
             sourcePolicyCheck: directorySourcePolicyCheck(sourcePolicies),
             remainingQueryMs: () => activity?.cancellationSignal.aborted
               ? 0
