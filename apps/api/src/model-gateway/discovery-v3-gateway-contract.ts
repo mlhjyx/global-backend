@@ -12,6 +12,7 @@ export interface DiscoveryV3GatewayRoute {
   readonly alias: string;
   readonly protocol: PaidModelProtocol;
   readonly maxOutputTokens: number;
+  readonly maxWebSearchRequests?: number;
 }
 
 /** Redacted context persisted with the original send fence. */
@@ -27,6 +28,7 @@ export interface DiscoveryV3GatewayEvidence {
   readonly quotaPoints: number;
   readonly inputTokens: number;
   readonly outputTokens: number;
+  readonly webSearchRequests?: number;
   readonly upstreamIdState: 'observed' | 'absent';
   readonly receiptSha256: string;
   readonly actualCharge?: Readonly<NewApiReportedMonetaryCharge>;

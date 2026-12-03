@@ -36,6 +36,7 @@ const MAXIMUM_RESPONSE_BYTES = 16 * 1024;
 const MAXIMUM_PROBE_DURATION_MS = 30_000;
 const MAXIMUM_SIGNED_64 = 9_223_372_036_854_775_807n;
 const MAXIMUM_DURABLE_MODEL_NUMBER = 1_000_000_000;
+const MAXIMUM_WEB_SEARCH_REQUESTS = 100;
 const SECOND_PROBE_DELAY_MS = 50;
 const PROTOCOLS = new Set([
   "openai-chat-completions",
@@ -64,6 +65,7 @@ interface ReadbackReceipt {
   cache_read_tokens: unknown;
   upstream_id_state: unknown;
   actual_charge?: unknown;
+  web_search_requests?: unknown;
 }
 
 const RECEIPT_KEYS = [
@@ -379,6 +381,7 @@ type ReceiptValidation =
       quota: number;
       inputTokens: number;
       outputTokens: number;
+      webSearchRequests?: number;
       upstreamIdState: "observed" | "absent";
       actualCharge?: NewApiReportedMonetaryCharge;
     }
@@ -400,14 +403,22 @@ function parseActualCharge(value: unknown): NewApiReportedMonetaryCharge | null 
 
 function hasReceiptShape(value: unknown, discovery: boolean): value is ReadbackReceipt {
   if (!plainRecord(value)) return false;
-  const keys = discovery && Object.hasOwn(value, "actual_charge")
-    ? [...RECEIPT_KEYS, "actual_charge"]
-    : RECEIPT_KEYS;
+  const keys: string[] = [...RECEIPT_KEYS];
+  if (discovery && Object.hasOwn(value, "actual_charge")) {
+    keys.push("actual_charge");
+  }
+  if (Object.hasOwn(value, "web_search_requests")) {
+    keys.push("web_search_requests");
+  }
   return exactKeys(value, keys);
 }
 
 function boundedReceiptTokenCount(value: unknown): value is number {
   return safeInteger(value, 0) && value <= MAXIMUM_DURABLE_MODEL_NUMBER;
+}
+
+function boundedReceiptWebSearchCount(value: unknown): value is number {
+  return safeInteger(value, 0) && value <= MAXIMUM_WEB_SEARCH_REQUESTS;
 }
 
 function validateReceipt(
@@ -447,6 +458,13 @@ function validateReceipt(
   }
   const actualCharge = parseActualCharge(receipt.actual_charge);
   if (actualCharge === null) return { status: "invalid", reason: "log_invalid" };
+  let reportedWebSearchRequests: number | undefined;
+  if (receipt.web_search_requests !== undefined) {
+    if (!boundedReceiptWebSearchCount(receipt.web_search_requests)) {
+      return { status: "invalid", reason: "log_invalid" };
+    }
+    reportedWebSearchRequests = receipt.web_search_requests;
+  }
   const anthropic = input.protocol === "anthropic-messages";
   if (receipt.usage_semantic !== (anthropic ? "anthropic" : "openai")) {
     return { status: "invalid", reason: "log_invalid" };
@@ -457,15 +475,20 @@ function validateReceipt(
       receipt.cache_read_tokens
     : receipt.prompt_tokens;
   const quota = BigInt(receipt.quota);
+  const minimumQuota = BigInt(input.minimumQuotaPoints ?? 0);
   if (
     !safeInteger(inputTokens, discovery ? 0 : 1) ||
     inputTokens > MAXIMUM_DURABLE_MODEL_NUMBER ||
+    quota < minimumQuota ||
     quota > BigInt(input.maximumQuotaPoints) ||
     receipt.completion_tokens > input.maxOutputTokens ||
     (input.usage?.inputTokens !== undefined &&
       input.usage.inputTokens !== inputTokens) ||
     (input.usage?.outputTokens !== undefined &&
-      input.usage.outputTokens !== receipt.completion_tokens)
+      input.usage.outputTokens !== receipt.completion_tokens) ||
+    (reportedWebSearchRequests !== undefined &&
+      input.usage?.webSearchRequests !== undefined &&
+      reportedWebSearchRequests !== input.usage.webSearchRequests)
   ) {
     return { status: "invalid", reason: "log_invalid" };
   }
@@ -475,6 +498,9 @@ function validateReceipt(
     quota: Number(quota),
     inputTokens,
     outputTokens: receipt.completion_tokens,
+    ...(reportedWebSearchRequests !== undefined
+      ? { webSearchRequests: reportedWebSearchRequests }
+      : {}),
     upstreamIdState: receipt.upstream_id_state,
     ...(actualCharge ? { actualCharge } : {}),
   };
@@ -490,6 +516,9 @@ function validInput(input: NewApiRequestBoundSettlementInput): boolean {
     input.maxOutputTokens <= MAXIMUM_DURABLE_MODEL_NUMBER &&
     safeInteger(input.maximumQuotaPoints, 1) &&
     input.maximumQuotaPoints <= 1_000_000_000 &&
+    (input.minimumQuotaPoints === undefined ||
+      (safeInteger(input.minimumQuotaPoints, 0) &&
+        input.minimumQuotaPoints <= input.maximumQuotaPoints)) &&
     (input.maximumProbeCount === 1 || input.maximumProbeCount === 2) &&
     input.probeAuthority !== null &&
     typeof input.probeAuthority === "object" &&
@@ -500,7 +529,9 @@ function validInput(input: NewApiRequestBoundSettlementInput): boolean {
         input.usage.inputTokens <= MAXIMUM_DURABLE_MODEL_NUMBER)) &&
     (input.usage?.outputTokens === undefined ||
       (safeInteger(input.usage.outputTokens, 0) &&
-        input.usage.outputTokens <= MAXIMUM_DURABLE_MODEL_NUMBER))
+        input.usage.outputTokens <= MAXIMUM_DURABLE_MODEL_NUMBER)) &&
+    (input.usage?.webSearchRequests === undefined ||
+      boundedReceiptWebSearchCount(input.usage.webSearchRequests))
   );
 }
 
@@ -838,6 +869,9 @@ export class NewApiRequestBoundSettlementResolver {
       quota: validated.quota,
       inputTokens: validated.inputTokens,
       outputTokens: validated.outputTokens,
+      ...(validated.webSearchRequests !== undefined
+        ? { webSearchRequests: validated.webSearchRequests }
+        : {}),
       upstreamIdState: validated.upstreamIdState,
       ...(validated.actualCharge ? { actualCharge: validated.actualCharge } : {}),
     });

@@ -9,6 +9,7 @@ import {
   ProviderOutputUnresolvedError,
 } from "../model-gateway/providers/provider-output-error";
 import { isWorkspaceModelBudgetBypass } from "../model-gateway/router-model-gateway-bypass";
+import { serializeVendorWebSearchIdentity } from "../model-gateway/model-budget-operation-identity";
 import { checkAgainstSchema } from "../model-gateway/schema-validate";
 import { withOptionalSignal, withTaskTimeoutSignal } from "../model-gateway/task-timeout";
 import type {
@@ -53,6 +54,7 @@ function protocolRejectionCode(error: unknown): string | undefined {
 }
 
 const STRUCTURED_ANSWER_REJECTIONS: ReadonlySet<string> = new Set([
+  "ANTHROPIC_PAUSE_TURN",
   "ANTHROPIC_TOOL_OUTPUT_MISSING",
   "STRUCTURED_OUTPUT_EMPTY",
   "STRUCTURED_OUTPUT_EMPTY_TRUNCATED",
@@ -207,6 +209,9 @@ function structuredTaskRequestMaterial(input: GenerateStructuredInput, maxOutput
     prompt: input.prompt,
     ...(input.system === undefined ? {} : { system: input.system }),
     ...(input.model === undefined ? {} : { model: input.model }),
+    ...(input.vendorWebSearch === undefined
+      ? {}
+      : { vendorWebSearch: serializeVendorWebSearchIdentity(input.vendorWebSearch) }),
     maxOutputTokens,
   };
 }
@@ -288,7 +293,12 @@ export async function executeStructuredTaskWithRuntime<Output>(
     fallbackModels[0] === configuredHedge.alternate ? configuredHedge : undefined;
   const skipPrimaryRepair = plainWorkspace && options.fallbackOnInvalidPrimary && fallbackModels.length > 0;
   const primaryLimit = options.primaryAttemptTimeoutMs ?? registeredTask?.primaryAttemptTimeoutMs;
-  const llmCache = registeredTask?.cacheable === true && !nativeDiscovery ? activeLlmResultCache() : null;
+  const llmCache =
+    registeredTask?.cacheable === true &&
+    !nativeDiscovery &&
+    input.vendorWebSearch === undefined
+      ? activeLlmResultCache()
+      : null;
   const llmCacheKey = llmCache
     ? llmResultCacheKey({
         workspaceId: context.workspaceId,

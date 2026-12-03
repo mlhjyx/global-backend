@@ -14,20 +14,46 @@ import {
 } from './discovery-v3-gateway-readback';
 import type { ModelProvider } from './model-provider';
 import { microusdFromTokens } from './model-token-cost';
-import { boundedModelTokenCount } from './model-usage-boundary';
+import { boundedModelTokenCount, boundedWebSearchCount } from './model-usage-boundary';
 import { OpenAICompatibleProvider } from './providers/openai-compatible.provider';
 import { ProviderOutputError, ProviderOutputUnresolvedError, ProviderTransportError } from './providers/provider-output-error';
 import {
   resolveModelTaskTimeoutMs,
 } from './router-model-gateway-bypass';
 import { withTaskTimeoutSignal } from './task-timeout';
-import type { AiContext, ModelOp, ModelResult, ModelUsage } from './types';
+import type { AiContext, ModelOp, ModelResult, ModelUsage, VendorWebSearchConfig } from './types';
+import { resolveDefaultVendorWebSearchMaxCalls } from './vendor-web-search';
 
 type NativeScope = NonNullable<ReturnType<typeof currentDiscoveryV3OperationScope>>;
-type WireInput = { task: string; model?: string; maxTokens?: number; signal?: AbortSignal };
+type WireInput = {
+  task: string;
+  model?: string;
+  maxTokens?: number;
+  vendorWebSearch?: VendorWebSearchConfig;
+  signal?: AbortSignal;
+};
 
-function knownUsage(usage: ModelUsage | undefined) {
-  return { inputTokens: boundedModelTokenCount(usage?.inputTokens), outputTokens: boundedModelTokenCount(usage?.outputTokens) };
+function knownUsage(
+  primary: {
+    inputTokens?: number;
+    outputTokens?: number;
+    cachedInputTokens?: number;
+    webSearchRequests?: number;
+  } | undefined,
+  fallbackUsage?: ModelUsage,
+) {
+  const cachedInputTokens = boundedModelTokenCount(
+    primary?.cachedInputTokens ?? fallbackUsage?.cachedInputTokens,
+  );
+  const webSearchRequests = boundedWebSearchCount(
+    primary?.webSearchRequests ?? fallbackUsage?.webSearchRequests,
+  );
+  return {
+    inputTokens: boundedModelTokenCount(primary?.inputTokens ?? fallbackUsage?.inputTokens),
+    outputTokens: boundedModelTokenCount(primary?.outputTokens ?? fallbackUsage?.outputTokens),
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(webSearchRequests !== undefined ? { webSearchRequests } : {}),
+  };
 }
 
 export async function executeDiscoveryV3ModelCall<T>(options: {
@@ -103,7 +129,7 @@ export function discoveryV3ModelProvider(input: {
       outcome: 'SUCCEEDED' | 'FAILED' | 'UNKNOWN', usage?: ModelUsage, model?: string,
       result?: GenericOperationProjection, notBilled = false, evidence?: DiscoveryV3GatewayEvidence,
     ) => {
-      const counts = knownUsage(evidence ?? usage);
+      const counts = knownUsage(evidence, usage);
       const reportedUsd = readbackWire ? undefined : usage?.costUsd;
       const reportedMicros = typeof reportedUsd === 'number' && reportedUsd >= 0 ? Math.round(reportedUsd * 1_000_000) : NaN;
       const estimatedMicros = microusdFromTokens(counts, { model: model ?? readbackWire?.binding.alias });
@@ -134,8 +160,23 @@ export function discoveryV3ModelProvider(input: {
     try {
       await input.authorize();
       if (readbackRuntime && provider instanceof OpenAICompatibleProvider) {
-        readbackWire = prepareDiscoveryV3GatewayWire(readbackRuntime, target, (fingerprintCredential) =>
-          provider.discoveryV3GatewayRoute(callContext, outbound.model, maxTokens, fingerprintCredential));
+        readbackWire = prepareDiscoveryV3GatewayWire(readbackRuntime, target, (fingerprintCredential) => {
+          const route = provider.discoveryV3GatewayRoute(
+            callContext,
+            outbound.model,
+            maxTokens,
+            fingerprintCredential,
+            outbound.vendorWebSearch !== undefined,
+          );
+          return outbound.vendorWebSearch
+            ? {
+                ...route,
+                maxWebSearchRequests:
+                  outbound.vendorWebSearch.maxSearches ??
+                  resolveDefaultVendorWebSearchMaxCalls(),
+              }
+            : route;
+        });
       }
       const authorizationStarted = performance.now();
       const remaining = await scope.store.authorizeSend(scope.command, operation, claim, workerAttempt, readbackWire?.binding);

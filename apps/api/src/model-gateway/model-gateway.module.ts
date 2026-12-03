@@ -7,6 +7,11 @@ import { buildGatewayProvider } from './model-providers.config';
 import { AiTraceSink } from './ai-trace.sink';
 import { TOOL_BUDGET_STORE } from '../tools/budget-store';
 import { createWorkspaceBudgetStore } from '../execution-budget/legacy-execution-budget-mode';
+import { PrismaService } from '../prisma/prisma.service';
+import {
+  createSuspendedSourceDomainsReader,
+  SUSPENDED_SOURCE_DOMAINS_READER,
+} from './vendor-web-search';
 
 /**
  * Exposes the single ModelGateway. All vendors live behind the 中转站 (new-api);
@@ -22,6 +27,12 @@ import { createWorkspaceBudgetStore } from '../execution-budget/legacy-execution
     {
       provide: TOOL_BUDGET_STORE,
       useFactory: createWorkspaceBudgetStore,
+    },
+    {
+      provide: SUSPENDED_SOURCE_DOMAINS_READER,
+      useFactory: (prisma: PrismaService) =>
+        createSuspendedSourceDomainsReader(prisma),
+      inject: [PrismaService],
     },
     { provide: ModelGateway, useClass: RouterModelGateway },
   ],

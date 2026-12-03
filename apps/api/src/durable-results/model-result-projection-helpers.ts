@@ -10,6 +10,7 @@ const MODEL_RESULT_KEYS = [
   "modelResolutionSource",
   "usage",
   "callCount",
+  "webSearch",
 ] as const;
 
 export function projectionInvalid(): never {
@@ -127,21 +128,73 @@ export function readModelResult(
     ...(hasField(result, "modelResolutionSource")
       ? { modelResolutionSource: field(result, "modelResolutionSource") }
       : {}),
-    ...(hasField(result, "usage")
+    ...(hasField(result, "usage") && field(result, "usage") !== undefined
       ? { usage: readModelUsage(field(result, "usage")) }
       : {}),
-    ...(hasField(result, "callCount")
+    ...(hasField(result, "callCount") && field(result, "callCount") !== undefined
       ? { callCount: field(result, "callCount") }
+      : {}),
+    ...(hasField(result, "webSearch") && field(result, "webSearch") !== undefined
+      ? { webSearch: readModelWebSearch(field(result, "webSearch")) }
       : {}),
   };
 }
 
 export function readModelUsage(value: unknown): UnknownRecord {
-  return ownDataRecord(
+  const raw = ownDataRecord(
     value,
-    ["inputTokens", "outputTokens", "costUsd", "gatewaySettlements"],
+    [
+      "inputTokens",
+      "outputTokens",
+      "cachedInputTokens",
+      "webSearchRequests",
+      "costUsd",
+      "gatewaySettlements",
+    ],
     [],
   );
+  const cleaned: UnknownRecord = {};
+  for (const key of Object.keys(raw)) {
+    const val = field(raw, key);
+    if (val !== undefined) cleaned[key] = val;
+  }
+  return cleaned;
+}
+
+function readModelWebCitation(value: unknown): UnknownRecord {
+  const rec = ownDataRecord(value, ["url", "title", "citedText"], ["url"]);
+  return {
+    url: field(rec, "url"),
+    ...(hasField(rec, "title") && field(rec, "title") !== undefined
+      ? { title: field(rec, "title") }
+      : {}),
+    ...(hasField(rec, "citedText") && field(rec, "citedText") !== undefined
+      ? { citedText: field(rec, "citedText") }
+      : {}),
+  };
+}
+
+function readModelWebSource(value: unknown): UnknownRecord {
+  const rec = ownDataRecord(value, ["url", "title"], ["url"]);
+  return {
+    url: field(rec, "url"),
+    ...(hasField(rec, "title") && field(rec, "title") !== undefined
+      ? { title: field(rec, "title") }
+      : {}),
+  };
+}
+
+export function readModelWebSearch(value: unknown): UnknownRecord {
+  const rec = ownDataRecord(
+    value,
+    ["webSearchRequests", "citations", "sources"],
+    ["webSearchRequests", "citations", "sources"],
+  );
+  return {
+    webSearchRequests: field(rec, "webSearchRequests"),
+    citations: denseArray(field(rec, "citations")).map(readModelWebCitation),
+    sources: denseArray(field(rec, "sources")).map(readModelWebSource),
+  };
 }
 
 export const stringSchema = (maxLength: number, extra?: JsonSchema): JsonSchema => ({
@@ -307,6 +360,30 @@ const gatewaySettlementSchema: JsonSchema = {
   ],
 };
 
+const modelWebCitationSchema = objectSchema(
+  {
+    url: stringSchema(2048),
+    title: stringSchema(500),
+    citedText: stringSchema(600),
+  },
+  ["url"],
+);
+const modelWebSourceSchema = objectSchema(
+  {
+    url: stringSchema(2048),
+    title: stringSchema(500),
+  },
+  ["url"],
+);
+const modelWebSearchSchema = objectSchema(
+  {
+    webSearchRequests: numberSchema(0, 100, true),
+    citations: arraySchema(64, modelWebCitationSchema),
+    sources: arraySchema(128, modelWebSourceSchema),
+  },
+  ["webSearchRequests", "citations", "sources"],
+);
+
 export function modelResultSchema(data: JsonSchema): JsonSchema {
   return objectSchema(
     {
@@ -320,14 +397,60 @@ export function modelResultSchema(data: JsonSchema): JsonSchema {
       usage: optionalObjectSchema({
         inputTokens: numberSchema(0, 1_000_000_000, true),
         outputTokens: numberSchema(0, 1_000_000_000, true),
+        cachedInputTokens: numberSchema(0, 1_000_000_000, true),
+        webSearchRequests: numberSchema(0, 100, true),
         costUsd: numberSchema(0, 1_000_000_000),
         gatewaySettlements: arraySchema(2, gatewaySettlementSchema),
       }),
       callCount: numberSchema(0, 100, true),
+      webSearch: modelWebSearchSchema,
     },
     ["data", "provider", "model"],
   );
 }
+
+function restorePlainUsage(raw: unknown): ModelResult<unknown>["usage"] {
+  const rec = raw as UnknownRecord;
+  return {
+    ...(hasField(rec, "inputTokens") ? { inputTokens: rec.inputTokens as number } : {}),
+    ...(hasField(rec, "outputTokens") ? { outputTokens: rec.outputTokens as number } : {}),
+    ...(hasField(rec, "cachedInputTokens")
+      ? { cachedInputTokens: rec.cachedInputTokens as number }
+      : {}),
+    ...(hasField(rec, "webSearchRequests")
+      ? { webSearchRequests: rec.webSearchRequests as number }
+      : {}),
+    ...(hasField(rec, "costUsd") ? { costUsd: rec.costUsd as number } : {}),
+    ...(hasField(rec, "gatewaySettlements")
+      ? {
+          gatewaySettlements: JSON.parse(
+            JSON.stringify(rec.gatewaySettlements),
+          ) as NonNullable<ModelResult<unknown>["usage"]>["gatewaySettlements"],
+        }
+      : {}),
+  };
+}
+
+function restorePlainWebSearch(raw: unknown): ModelResult<unknown>["webSearch"] {
+  const rec = raw as UnknownRecord & {
+    readonly webSearchRequests: number;
+    readonly citations: readonly UnknownRecord[];
+    readonly sources: readonly UnknownRecord[];
+  };
+  return {
+    webSearchRequests: rec.webSearchRequests,
+    citations: rec.citations.map((item) => ({
+      url: item.url as string,
+      ...(hasField(item, "title") ? { title: item.title as string } : {}),
+      ...(hasField(item, "citedText") ? { citedText: item.citedText as string } : {}),
+    })),
+    sources: rec.sources.map((item) => ({
+      url: item.url as string,
+      ...(hasField(item, "title") ? { title: item.title as string } : {}),
+    })),
+  };
+}
+
 export function restoreModelResult(
   projected: UnknownRecord & {
     readonly provider: string;
@@ -349,10 +472,13 @@ export function restoreModelResult(
         }
       : {}),
     ...(hasField(projected, "usage")
-      ? { usage: projected.usage as ModelResult<unknown>["usage"] }
+      ? { usage: restorePlainUsage(projected.usage) }
       : {}),
     ...(hasField(projected, "callCount")
       ? { callCount: projected.callCount as number }
+      : {}),
+    ...(hasField(projected, "webSearch")
+      ? { webSearch: restorePlainWebSearch(projected.webSearch) }
       : {}),
   };
 }
@@ -376,5 +502,6 @@ export function projectModelResultEnvelope(
       : {}),
     ...(hasField(result, "usage") ? { usage: result.usage } : {}),
     ...(hasField(result, "callCount") ? { callCount: result.callCount } : {}),
+    ...(hasField(result, "webSearch") ? { webSearch: result.webSearch } : {}),
   };
 }

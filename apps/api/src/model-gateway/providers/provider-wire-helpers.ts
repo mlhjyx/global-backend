@@ -36,12 +36,28 @@ export function buildAnthropicMessagesControlFields(opts: {
   temperature?: number;
   reasoningEffort?: 'low' | 'medium' | 'high';
   outputSchema?: Record<string, unknown>;
+  webSearchTool?: Record<string, unknown>;
 }) {
   // Anthropic forbids non-default temperature when thinking is enabled or on 5.5/fable models.
   const enableThinking = Boolean(opts.reasoningEffort);
   const omitTemp = enableThinking || modelDeprecatesTemperature(opts.model);
+  // When server-side web_search is combined with the JSON output tool, forced `any`
+  // would let a single tool call satisfy `any` prematurely; keep `auto` and instruct in system.
   const useAutoToolChoice =
-    enableThinking || FORCED_TOOL_CHOICE_UNSUPPORTED_MODEL_RE.test(opts.model.trim());
+    enableThinking ||
+    Boolean(opts.webSearchTool) ||
+    FORCED_TOOL_CHOICE_UNSUPPORTED_MODEL_RE.test(opts.model.trim());
+  const tools: Record<string, unknown>[] = [];
+  if (opts.webSearchTool) {
+    tools.push(opts.webSearchTool);
+  }
+  if (opts.outputSchema) {
+    tools.push({
+      name: 'json',
+      description: 'Respond with a JSON object.',
+      input_schema: opts.outputSchema,
+    });
+  }
   return {
     ...(omitTemp ? {} : { temperature: opts.temperature ?? 0.2 }),
     ...(enableThinking
@@ -50,15 +66,9 @@ export function buildAnthropicMessagesControlFields(opts: {
           output_config: { effort: opts.reasoningEffort },
         }
       : {}),
+    ...(tools.length > 0 ? { tools } : {}),
     ...(opts.outputSchema
       ? {
-          tools: [
-            {
-              name: 'json',
-              description: 'Respond with a JSON object.',
-              input_schema: opts.outputSchema,
-            },
-          ],
           tool_choice: useAutoToolChoice
             ? { type: 'auto' as const }
             : { type: 'any' as const, disable_parallel_tool_use: true },

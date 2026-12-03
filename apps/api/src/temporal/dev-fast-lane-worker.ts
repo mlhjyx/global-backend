@@ -11,6 +11,7 @@ import {
 import { ModelProviderRegistry } from "../model-gateway/model-provider.registry";
 import { ModelRouter } from "../model-gateway/model-router";
 import { RouterModelGateway } from "../model-gateway/router-model-gateway";
+import { createSuspendedSourceDomainsReader } from "../model-gateway/vendor-web-search";
 import { buildGatewayProvider } from "../model-gateway/model-providers.config";
 import { AiTraceSink } from "../model-gateway/ai-trace.sink";
 import { createUnderstandingActivities } from "./understanding.activities";
@@ -163,6 +164,7 @@ export async function runDevFastLaneWorker(
     new ModelRouter(registry),
     new AiTraceSink(prisma),
     budgetStore,
+    createSuspendedSourceDomainsReader(prisma),
   );
   // S0 技能运行时：与 managed worker 同款 DB 解析器（目录由 managed worker/relay 启动期 seed）。
   const skillResolver = createDbSkillResolver(

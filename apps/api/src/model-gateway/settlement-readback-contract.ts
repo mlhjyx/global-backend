@@ -43,8 +43,13 @@ interface NewApiRequestBoundSettlementRequest {
   nonce: string | null;
   alias: string;
   protocol: string;
-  usage?: { inputTokens?: number; outputTokens?: number };
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    webSearchRequests?: number;
+  };
   maxOutputTokens: number;
+  minimumQuotaPoints?: number;
   maximumQuotaPoints: number;
   maximumProbeCount: 1 | 2;
   probeAuthority: {
@@ -96,6 +101,7 @@ export interface NewApiRequestBoundSettlementReceipt extends SettlementBase {
   quota: number;
   inputTokens: number;
   outputTokens: number;
+  webSearchRequests?: number;
   upstreamIdState: "observed" | "absent";
   receiptDigest: string;
   actualCharge?: NewApiReportedMonetaryCharge;

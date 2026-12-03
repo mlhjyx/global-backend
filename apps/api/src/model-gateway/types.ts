@@ -41,12 +41,53 @@ export interface AiContext {
     producerId: string,
     receipt: DurableExecutionReceipt,
   ) => void;
+  /**
+   * Suspended domains loaded by RouterModelGateway from `source_policy` (`reviewStatus='SUSPENDED'`)
+   * for a vendor built-in web search call. Never supplied directly by business callers.
+   */
+  vendorWebSearchSuspendedDomains?: readonly string[];
+}
+
+export type VendorWebSearchToolChoice = 'auto' | 'required';
+
+export interface VendorWebSearchConfig {
+  /** Per-request cap on server-side search executions (1..10); defaults to MODEL_VENDOR_WEB_SEARCH_DEFAULT_MAX_CALLS (3). */
+  readonly maxSearches?: number;
+  /** 'required' forces at least one search (needed for gpt-6-luna); defaults to task defaultToolChoice ?? 'auto'. */
+  readonly toolChoice?: VendorWebSearchToolChoice;
+  /** Optional bare-domain allowlist (max 100). Mutually exclusive with blockedDomains. */
+  readonly allowedDomains?: readonly string[];
+  /** Optional bare-domain blocklist (max 100), merged with suspended source_policy domains. */
+  readonly blockedDomains?: readonly string[];
+}
+
+export interface ModelWebCitation {
+  readonly url: string;
+  readonly title?: string;
+  /** Bounded cited snippet / span (<= 600 chars; never full vendor webpage body). */
+  readonly citedText?: string;
+}
+
+export interface ModelWebSource {
+  readonly url: string;
+  readonly title?: string;
+}
+
+export interface ModelWebSearchProvenance {
+  /** Number of server-side web search executions observed on this model call. */
+  readonly webSearchRequests: number;
+  /** Inline URL citations attached to the model's answer. */
+  readonly citations: readonly ModelWebCitation[];
+  /** Candidate/consulted URLs returned by the vendor search action (no webpage body). */
+  readonly sources: readonly ModelWebSource[];
 }
 
 export interface ModelUsage {
   inputTokens?: number;
   outputTokens?: number;
   cachedInputTokens?: number;
+  /** Server-side vendor web search executions incurred by this call. */
+  webSearchRequests?: number;
   costUsd?: number;
   /** Retained for validating and replaying stored model results. */
   gatewaySettlements?: readonly GatewaySettlementObservation[];
@@ -66,6 +107,8 @@ export interface ModelResult<T> {
   /** 本次结果实际发生的模型调用数（generateStructured 校验-修复重试=2；缺省视为 1）——
    *  供**无 usage 上报**时按调用数结算预算，防修复调用被少记（否则退还预留的另一半，硬上界形同虚设）。 */
   callCount?: number;
+  /** Citations, consulted source URLs, and search count when vendor built-in web search ran. */
+  webSearch?: ModelWebSearchProvenance;
   /** Ledger-authored durable receipt returned by authoritative settlement, when available. */
   durableReceipt?: DurableExecutionReceipt;
 }
@@ -81,6 +124,8 @@ export interface GenerateTextInput {
   reasoningEffort?: 'low' | 'medium' | 'high';
   /** Per-call ceiling from the resolved task policy; takes precedence over legacy registry defaults. */
   maxCostCents?: number;
+  /** Opt-in vendor built-in web search (requires task contract allowlist). */
+  vendorWebSearch?: VendorWebSearchConfig;
   /** 调用方超时/取消信号，透传到底层 fetch——超时即真 abort，不留后台弃单继续烧钱。 */
   signal?: AbortSignal;
 }
@@ -109,6 +154,8 @@ export interface GenerateStructuredInput {
   reasoningEffort?: 'low' | 'medium' | 'high';
   /** Per-call ceiling from the resolved task policy; takes precedence over legacy registry defaults. */
   maxCostCents?: number;
+  /** Opt-in vendor built-in web search (requires task contract allowlist). */
+  vendorWebSearch?: VendorWebSearchConfig;
   /** 调用方超时/取消信号，透传到底层 fetch（含网关内修复重试的两次调用）。 */
   signal?: AbortSignal;
 }

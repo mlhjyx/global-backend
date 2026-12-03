@@ -1,5 +1,6 @@
 import type { GatewayModelTransport } from './providers/openai-compatible.provider';
 import type { GatewayVisionTransport } from './providers/openai-compatible.provider';
+import type { VendorWebSearchTransport } from './vendor-web-search';
 
 /**
  * Model-to-wire-protocol bindings proven through the current New API gateway.
@@ -19,6 +20,30 @@ export const VERIFIED_GATEWAY_MODEL_TRANSPORTS: Readonly<Record<string, GatewayM
   'claude-sonnet-4-6': 'anthropic-messages',
   'claude-fable-5': 'anthropic-messages',
   'claude-fable-5-1': 'anthropic-messages',
+  'claude-opus-5-5': 'anthropic-messages',
+});
+
+/**
+ * Explicit wire-protocol bindings for calls opting into vendor built-in web search (WP1).
+ * - GPT models route to `/v1/responses` (`tools: [{ type: 'web_search' }]`) when `vendorWebSearch`
+ *   is enabled, while keeping `/v1/chat/completions` for ordinary non-search calls.
+ * - Claude models route to `/v1/messages` (`tools: [{ type: 'web_search_20250305', name: 'web_search' }]`).
+ * - DeepSeek built-in search (`deepseek_web_search`) is rejected upstream (HTTP 400 on 4router) and is omitted.
+ */
+export const VERIFIED_GATEWAY_WEB_SEARCH_TRANSPORTS: Readonly<Record<string, VendorWebSearchTransport>> = Object.freeze({
+  'gpt-6-luna': 'openai-responses',
+  'gpt-6.2-sol': 'openai-responses',
+  'gpt-6.2-astra': 'openai-responses',
+  'gpt-5.6-terra': 'openai-responses',
+  'gpt-5.6-sol': 'openai-responses',
+  'gpt-4o': 'openai-responses',
+  'gpt-4o-mini': 'openai-responses',
+  'claude-sonnet-5': 'anthropic-messages',
+  'claude-sonnet-5-5': 'anthropic-messages',
+  'claude-sonnet-4-6': 'anthropic-messages',
+  'claude-fable-5': 'anthropic-messages',
+  'claude-fable-5-1': 'anthropic-messages',
+  'claude-opus-5-5': 'anthropic-messages',
 });
 
 /**

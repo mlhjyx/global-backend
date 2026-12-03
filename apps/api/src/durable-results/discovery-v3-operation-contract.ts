@@ -25,7 +25,12 @@ export type DiscoveryV3Cost =
   | { readonly basis: 'PROVIDER_REPORTED' | 'CONFIRMED_ZERO'; readonly amountMicros: number;
       readonly currency: string; readonly evidenceSha256: string };
 
-export type DiscoveryV3WireUsage = { readonly inputTokens?: number; readonly outputTokens?: number };
+export type DiscoveryV3WireUsage = {
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly cachedInputTokens?: number;
+  readonly webSearchRequests?: number;
+};
 
 export interface DiscoveryV3WireReceipt {
   readonly outcome: 'SUCCEEDED' | 'FAILED' | 'UNKNOWN';
