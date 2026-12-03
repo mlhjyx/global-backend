@@ -36,6 +36,18 @@ export function fitProductTerms(icp: FitV3IcpContext): readonly string[] {
   return buildSharedPoolRecallQueryFromIcp(icp, 1).productTags ?? [];
 }
 
+/** An approved product phrase can include a specification absent from a genuine reseller's catalogue. */
+export function qualificationProductTerms(icp: FitV3IcpContext): readonly string[] {
+  const direct = fitProductTerms(icp);
+  const families = direct.flatMap(term => {
+    const parts = term.match(/[a-z]+(?:-[a-z]+)*/giu);
+    if (!parts || parts.length < 3 || !/^[a-z][a-z -]+$/iu.test(term)) return [];
+    const tail = parts.slice(parts.length >= 5 ? -3 : -2).join(' ');
+    return [tail, term.replace(/^[a-z]+(?:-[a-z]+)+\s+/iu, '')];
+  });
+  return [...new Set([...direct, ...families])];
+}
+
 export function relevantSalesEvidence(evidence: readonly WebsiteSalesEvidence[], terms: readonly string[]): WebsiteSalesEvidence[] {
   return evidence.filter(item => hasProductTerm(item.quote, terms) ||
     item.products?.some(product => hasProductTerm(product, terms)));
@@ -142,8 +154,8 @@ async function followShopLink(
 
 export async function searchSalesEvidence(input: ExtractCompanyWebsiteStreamingInput, p: ObjectiveCompanyProfile,
   icp: FitV3IcpContext, reserve: () => Promise<boolean>, mayMatchUrl: (url: string) => Promise<boolean>,
-  usedUrls: readonly string[] = [], navigation?: SalesNavigation, productGap = false): Promise<SalesSearchOutcome> {
-  const terms = fitProductTerms(icp);
+  usedUrls: readonly string[] = [], navigation?: SalesNavigation, productGap = false,
+  terms = fitProductTerms(icp)): Promise<SalesSearchOutcome> {
   const eligible = terms.filter(term => term.trim() && term.length <= 80 && isContactFreeText(term));
   const localized = eligible.filter(term => /^[a-z0-9][a-z0-9 -]+$/iu.test(term));
   const product = (localized.length ? localized : eligible).sort((a, b) => a.length - b.length)[0];

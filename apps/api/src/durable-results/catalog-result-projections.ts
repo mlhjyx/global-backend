@@ -714,7 +714,7 @@ const chOfficerSchema = objectSchema({
   resignedOn: stringSchema(80), officerId: stringSchema(160),
 }, ['name', 'officerRole']);
 const companiesHouseData = (value: unknown) => mapClosedRecord(
-  value, ['companies', 'officers', 'profile'], [], {
+  value, ['companies', 'officers', 'profile', 'corporateControllers'], [], {
     profile: (item) => mapClosedRecord(item, [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'incorporationDate',
       'lastAccountsType', 'accountsNextDue', 'accountsOverdue'], [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'accountsOverdue'],
       { sicCodes: mapStringArray, previousNames: mapStringArray }),
@@ -724,6 +724,7 @@ const companiesHouseData = (value: unknown) => mapClosedRecord(
     officers: (items) => mapArray(items, (item) => (
       mapClosedRecord(item, CH_OFFICER_KEYS, ['name', 'officerRole'])
     )),
+    corporateControllers: (items) => mapArray(items, item => mapClosedRecord(item, ['name'], ['name'])),
   },
 );
 const companiesHouseDefinition = definition(
@@ -734,6 +735,7 @@ const companiesHouseDefinition = definition(
       incorporationDate: stringSchema(10), lastAccountsType: stringSchema(49), accountsNextDue: stringSchema(10),
       accountsOverdue: { type: 'boolean' } }, [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'accountsOverdue']),
     companies: arraySchema(5, chCompanySchema), officers: arraySchema(50, chOfficerSchema),
+    corporateControllers: arraySchema(25, objectSchema({ name: stringSchema(160) }, ['name'])),
   }, []),
   companiesHouseData,
 );

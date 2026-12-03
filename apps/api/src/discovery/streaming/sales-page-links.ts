@@ -9,7 +9,7 @@ export interface SalesPageLink {
   label: string;
 }
 
-export function readSalesPageLinks(html: string, base: string): SalesPageLink[] {
+export function readSalesPageLinks(html: string, base: string, includeCompanyPages = false): SalesPageLink[] {
   const observed = new Map<string, SalesPageLink>();
   const markup = html.replace(/<!--[\s\S]*?-->|<(script|style|template|noscript)\b[^>]*>[\s\S]*?<\/\1>/giu, '');
   for (const link of markup.matchAll(/<a\b[^>]*\shref\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/giu)) {
@@ -19,7 +19,8 @@ export function readSalesPageLinks(html: string, base: string): SalesPageLink[] 
     if (!isStableSafeHttpsUrl(url.href) || observed.has(url.href)) continue;
     const label = decodeHtmlEntities(link[2]!.replace(/<[^>]*>/gu, ' ')).replace(/\s+/gu, ' ').trim().slice(0, 160);
     const candidate = { url: url.href, label };
-    if (!isContactFreeText(label) || (!isShopLink(candidate) && !STORE_PAGE.test(url.pathname))) continue;
+    const companyPage = includeCompanyPages && /(?:^|\/)(?:about(?:-us)?|company(?:-profile)?|contact(?:-us)?|impressum)(?:[./_-]|$)/iu.test(url.pathname);
+    if (!isContactFreeText(label) || (!companyPage && !isShopLink(candidate) && !STORE_PAGE.test(url.pathname))) continue;
     observed.set(url.href, candidate);
     if (observed.size >= 500) break;
   }

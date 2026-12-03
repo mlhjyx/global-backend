@@ -1,0 +1,202 @@
+import { mapUkSicToNace } from '../../registry/industry-map';
+import { normalizeCountryValue } from '../company-normalization';
+import { normalizeCompanyName, normalizeDomain } from '../identity';
+import { hasProductTerm } from '../product-intent';
+import { isContactFreeText } from '../raw-source-provider-normalizer';
+import { targetCountryCodes as searchCountryCodes } from '../search-localization';
+import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profile/company-overview';
+import type { FitCitation } from './fit-evidence';
+import type { FitV3IcpContext, FitV3Result } from './fit-v3';
+import { readWebsiteIdentity, type CompanyLocationEvidence, type PurchasingGroupEvidence, type SourcedCompanyFact } from './qualification-evidence';
+import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
+import type { EntityGraphFact } from '../../shared-facts/entity-graph-types';
+
+type BuyerSourceStatus = 'verified' | 'no_evidence' | 'unavailable' | 'deadline' | 'limit';
+
+export interface BuyerSourceEvidence {
+  readonly status: BuyerSourceStatus;
+  readonly locations?: readonly CompanyLocationEvidence[];
+  readonly purchasingGroup?: PurchasingGroupEvidence;
+  readonly independentPurchasing?: boolean;
+  readonly groupCheckUnavailable?: boolean;
+  readonly groupManufacturing?: {
+    readonly relationship: SourcedCompanyFact;
+    readonly manufacturing: SourcedCompanyFact;
+  };
+}
+
+export interface WebsiteProductFact {
+  readonly product: string;
+  readonly url: string;
+  readonly observedAt: string;
+}
+
+export function websiteProductFacts(profile: ObjectiveCompanyProfile, page?: CompanyOverviewPage,
+  shared?: EntityGraphFact | null): WebsiteProductFact[] {
+  if (!['distributor', 'wholesaler', 'retailer'].includes(profile.tradeRole)) return [];
+  const provenance = shared?.fieldProvenance.productCategories;
+  const sharedWebsiteProducts = provenance?.tier === 2 &&
+    (provenance.sourceKind === 'public_web_streaming' || provenance.sourceKind === 'public_web');
+  const url = companyWebsiteSource(page?.url ?? (sharedWebsiteProducts ? shared?.homepageUrl : null), profile.domain);
+  const observedAt = page?.fetchedAt ?? (sharedWebsiteProducts ? provenance.observedAt : undefined);
+  if (!url || !observedAt) return [];
+  const products = page ? profile.productTags.filter(product => hasProductTerm(page.text, [product])) : shared?.productCategories ?? [];
+  return products.slice(0, 16).filter(product => product.length <= 150 && isContactFreeText(product))
+    .map(product => ({ product, url, observedAt }));
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+export function targetsDistributors(icp: FitV3IcpContext): boolean {
+  const attrs = record(icp.companyAttributes);
+  const spec = record(attrs.buyer_spec);
+  return [attrs.trade_side, attrs.icp_trade_role, spec.trade_side, spec.target_roles, spec.selected_roles]
+    .flat().some(role => typeof role === 'string' &&
+      /^(?:distribut(?:or|ion)|wholesal(?:er|e)|reseller|dealer|importer|分销商?|经销商?|批发商?)$/iu.test(role.trim()));
+}
+
+export function registryManufacturingCodes(attributes: unknown): string[] {
+  const codes = record(record(attributes).ch_registry).sic_codes;
+  if (!Array.isArray(codes)) return [];
+  const validCodes = codes.filter((code): code is string => typeof code === 'string' && mapUkSicToNace(code) !== null);
+  return validCodes.filter(code => {
+    const division = Number(code.slice(0, 2));
+    return division >= 10 && division <= 33;
+  });
+}
+
+const RISKY_CHANNEL_ROLES = new Set(['service_provider', 'manufacturer', 'oem', 'system_integrator']);
+const SALE_SIGNAL = /\b(?:for sale|add to (?:cart|basket)|buy now|(?:in|out of) stock|price|order(?:able)?|resell(?:s|ing)?|distribut(?:or|ors|ion)|dealers?|stockists?|(?:authori[sz]ed|approved) (?:partner|supplier)|(?:we|our company) (?:sell|stock|supply))\b|[£€$]\s*\d|经销|代理|独立供货|可单独订购|在售/iu;
+const SERVICE_OR_COMPONENT = /\b(?:repair|service kits?|maintenance kits?|spares?|replacement parts?|control panels?|including .* capability|integrated .* (?:drives?|inverters?))\b|备件|配件|仅供维修/iu;
+const DIRECT_OFFER = /\b(?:add to (?:cart|basket)|buy now|in stock|for sale|order(?:able)?|unit price|stand[\s-]?alone|supply only|we sell|we distribute)\b|[£€$]\s*\d|单独供货|可单独订购/iu;
+const NEGATED_SALE = /\b(?:do(?:es)? not|no longer|only (?:service|repair)|not (?:for sale|available for purchase))\b|仅维保|不销售/iu;
+
+export function riskyChannelRole(profile: ObjectiveCompanyProfile, manufacturingCodes: readonly string[] = []): boolean {
+  return RISKY_CHANNEL_ROLES.has(profile.tradeRole) || profile.ownManufacturing === true || manufacturingCodes.length > 0;
+}
+
+export function isCompanyBrand(brand: string, company: { legalName: string | null; domain: string }): boolean {
+  const key = normalizeCompanyName(brand);
+  if (key.length < 3) return false;
+  const name = normalizeCompanyName(company.legalName ?? '');
+  const siteName = normalizeDomain(company.domain)?.split('.')[0] ?? '';
+  return (name + ' ').startsWith(key + ' ') || siteName.startsWith(key.replace(/\s+/gu, ''));
+}
+
+export function hasOwnBrandSignal(profile: ObjectiveCompanyProfile, terms: readonly string[], sourceText = ''): boolean {
+  const mentions = (profile.summary ?? '') + '\n' + sourceText;
+  return mentions.split(/(?<=[.!?])\s+|\n/u).some(sentence =>
+    /\b(?:our (?:own )?brand|(?:own|house) brand(?:ed)?)\b|自有品牌/iu.test(sentence) && hasProductTerm(sentence, terms));
+}
+
+export function supportsTargetSale(citation: FitCitation, terms: readonly string[], directOfferRequired: boolean): boolean {
+  if (!terms.length || NEGATED_SALE.test(citation.quote) || !hasProductTerm(citation.quote, terms) ||
+      !SALE_SIGNAL.test(citation.quote)) return false;
+  return !directOfferRequired || !SERVICE_OR_COMPONENT.test(citation.quote) || DIRECT_OFFER.test(citation.quote);
+}
+
+export function channelWeak(result: FitV3Result, reason: string): FitV3Result {
+  if (result.verdict !== 'match') return result;
+  return { ...result, verdict: 'weak', score: Math.min(74, result.score),
+    fitReasons: { ...result.fitReasons, reasons: [reason, ...result.fitReasons.reasons].slice(0, 6) } };
+}
+
+function firstCountry(words: string): string | null {
+  const parts = words.trim().split(/\s+/u);
+  for (let length = Math.min(4, parts.length); length > 0; length--) {
+    const term = parts.slice(0, length).join(' ');
+    if (/^(?:england|wales|scotland|northern ireland)$/iu.test(term)) return 'GB';
+    if (term.length === 2 && term !== term.toUpperCase()) continue;
+    const country = normalizeCountryValue(term);
+    if (country) return country;
+    const known = searchCountryCodes({ filters: { country: term } });
+    if (known.length === 1) return known[0]!.toUpperCase();
+  }
+  return null;
+}
+
+const REGISTRATION = /\b(?:registered|incorporated) in (?:the )?([a-z][a-z ]{1,55})/giu;
+const OPERATIONS = /\b(?:(?:operat(?:es?|ing)|based) (?:in|from)|(?:offices?|warehouses?|premises|branches|factory|facilities|trade counter|distribution cent(?:er|re)s?) (?:in|located in|based in)) (?:the )?([a-z][a-z ,]{1,62})/giu;
+const FOREIGN_CLAIM_CONTEXT = /\b(?:not|neither|no|customers?|suppliers?|brands?|vendors?|other companies|manufacturers?)\s*$/iu;
+
+function proof(page: CompanyOverviewPage, quote: string): SourcedCompanyFact | undefined {
+  if (!quote || quote.length > 300 || !isContactFreeText(quote)) return undefined;
+  return { url: page.url, quote, observedAt: page.fetchedAt };
+}
+
+export function websiteLocationEvidence(page: CompanyOverviewPage, domain: string): CompanyLocationEvidence[] {
+  if (!companyWebsiteSource(page.url, domain)) return [];
+  const text = page.text.normalize('NFKC').replace(/\s+/gu, ' ');
+  const locations = new Map<string, CompanyLocationEvidence>();
+  for (const [kind, pattern] of [['registration', REGISTRATION], ['operations', OPERATIONS]] as const) {
+    for (const hit of text.matchAll(pattern)) {
+      if (FOREIGN_CLAIM_CONTEXT.test(text.slice(Math.max(0, hit.index - 38), hit.index))) continue;
+      const country = hit[1]!.split(',').slice(0, 2).map(firstCountry).find(Boolean);
+      if (!country) continue;
+      const siteProof = proof(page, hit[0].trim());
+      if (siteProof) locations.set(kind + ':' + country, { ...siteProof, kind, country });
+    }
+  }
+  return [...locations.values()];
+}
+
+export function preferredCompanyCountry(locations: readonly CompanyLocationEvidence[]): CompanyLocationEvidence | undefined {
+  const registered = locations.filter(fact => fact.kind === 'registration');
+  const preferred = registered.length ? registered : locations;
+  return new Set(preferred.map(fact => fact.country)).size === 1 ? preferred[0] : undefined;
+}
+
+const EXPLICIT_BRANCH = /(?:^|[.!?]\s+)([\p{Lu}][\p{L}\d&' -]{2,75}?) (?:was (?:established|founded)|started|opened|has (?:grown|expanded)|expanded)\b[^.!?]{0,220}?\b(?:with|and (?:now )?(?:has|operates)) (?:its |our )?(?:own )?branches? (?:in|across|at)\b[^.!?]{2,80}/gu;
+const OPERATES_BRANCH = /\b(?:we are|is|operates as) (?:a |an |the )?(?:local |regional |operating )?branch of ([\p{Lu}][\p{L}\d&' .-]{2,75}?)(?=[,.;]|\s(?:which|and|with|based|in)\b|$)/gu;
+const INDEPENDENT_PURCHASING = /\b(?:our|this|the) (?:branch|subsidiary|company) (?:manages|handles|conducts|runs) (?:its|our) own (?:independent )?(?:purchasing|procurement)\b|\b(?:independent|separate) (?:purchasing|procurement) (?:team|function|decisions)\b/iu;
+
+export function websitePurchasingEvidence(page: CompanyOverviewPage, company: {
+  name: string; domain: string; country: string | null;
+}): Pick<BuyerSourceEvidence, 'purchasingGroup' | 'independentPurchasing'> {
+  const country = normalizeCountryValue(company.country);
+  if (!country || !companyWebsiteSource(page.url, company.domain)) return {};
+  const text = page.text.normalize('NFKC').replace(/\s+/gu, ' ');
+  if (INDEPENDENT_PURCHASING.test(text)) return { independentPurchasing: true };
+  const name = normalizeCompanyName(company.name);
+  for (const hit of [...text.matchAll(OPERATES_BRANCH), ...text.matchAll(EXPLICIT_BRANCH)]) {
+    const groupName = hit[1]!.trim();
+    const groupKey = normalizeCompanyName(groupName);
+    if (!groupKey.includes(' ') || groupKey === name || !name.startsWith(groupKey + ' ')) continue;
+    const siteProof = proof(page, hit[0].replace(/^[.!?]\s+/u, '').trim());
+    if (siteProof) return { purchasingGroup: { ...siteProof, name: groupName, country } };
+  }
+  return {};
+}
+
+function identityWords(name: string): string {
+  return normalizeCompanyName(name).split(' ').sort().join(' ');
+}
+
+/** A published group history can confirm a named subsidiary even when its direct parent is overseas. */
+export function companyGroupManufacturing(page: CompanyOverviewPage, companyName: string, terms: readonly string[],
+  controller?: { name: string; relationship: SourcedCompanyFact }): BuyerSourceEvidence['groupManufacturing'] {
+  const text = page.text.normalize('NFKC').replace(/\s+/gu, ' ');
+  const sentences = text.split(/(?<=[.!?])\s+/u);
+  const candidateWords = identityWords(companyName);
+  const subsidiary = sentences.find(sentence => !/\b(?:not|never|formerly|unaffiliated|independent)\b/iu.test(sentence) &&
+    /\b(?:subsidiar(?:y|ies)|sales (?:arm|office)|(?:were|was) founded|part of (?:the|our)|wholly owned)\b/iu.test(sentence) &&
+    [...sentence.matchAll(/\b[\p{L}\d]+(?:\s+[\p{L}\d]+){1,7}\b/gu)].some(match => {
+      const words = normalizeCompanyName(match[0]).split(' ');
+      const size = candidateWords.split(' ').length;
+      return words.some((_, index) => words.slice(index, index + size).sort().join(' ') === candidateWords);
+    }));
+  const manufacturing = sentences.find(sentence => /\b(?:manufactur(?:er|es?|ing)|produces?|production)\b/iu.test(sentence) &&
+    hasProductTerm(sentence, terms));
+  if (!manufacturing || (!subsidiary && !controller)) return undefined;
+  if (controller && !normalizeCompanyName(text.slice(0, 3500)).includes(normalizeCompanyName(controller.name))) return undefined;
+  const relationship = controller?.relationship ?? proof(page, subsidiary!);
+  const makerProof = proof(page, manufacturing);
+  return relationship && makerProof ? { relationship, manufacturing: makerProof } : undefined;
+}
+
+export function websiteRegistrationNumber(pages: readonly CompanyOverviewPage[]): string | undefined {
+  const numbers = new Set(pages.flatMap(page => readWebsiteIdentity(page.text).registrationNumbers));
+  return numbers.size === 1 ? [...numbers][0] : undefined;
+}
