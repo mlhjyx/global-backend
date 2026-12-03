@@ -1,6 +1,6 @@
 import { readRegistrationMarks, storedWebsiteIdentity, ukRegistrationNumber, type WebsiteIdentity } from './website-registration';
 export type { WebsiteIdentity } from './website-registration';
-import { inferCountryFromAttributes, normalizeCountryValue } from '../company-normalization';
+import { iso2FromVat, normalizeCountryValue } from '../company-normalization';
 import { normalizeCompanyName, normalizeDomain } from '../identity';
 import { normalizeMarketIsos } from '../judgment/gates';
 import { inferPrefilterCountry } from '../prefilter-country';
@@ -29,14 +29,56 @@ export function companyRegistration(attributes: unknown): string | null {
     (oc.jurisdiction_code === 'gb' ? ukRegistrationNumber(oc.company_number) : null);
 }
 
-export function companyRegistryCountry(attributes: unknown): string | undefined {
-  if (companyRegistration(attributes)) return 'GB';
-  const oc = record(record(attributes).opencorporates);
-  if (typeof oc.company_number === 'string' && typeof oc.jurisdiction_code === 'string') {
-    const country = normalizeCountryValue(oc.jurisdiction_code.split('_')[0]);
-    if (country) return country;
+export interface BuyerCountryEvidence {
+  readonly kind: 'registration' | 'operations' | 'tax';
+  readonly country: string;
+  readonly source: 'companies_house' | 'opencorporates' | 'gleif' | 'website' | 'vies' | 'vat_prefix';
+  readonly url?: string;
+  readonly observedAt?: string;
+}
+
+export function companyCountryEvidence(attributes: unknown): BuyerCountryEvidence[] {
+  const root = record(attributes);
+  const ch = registry(root);
+  const number = ukRegistrationNumber(ch.company_number);
+  const evidence: BuyerCountryEvidence[] = [];
+  if (number && !/^(?:FC|SF|NF|OE)/u.test(number)) {
+    const isBranch = number.startsWith('BR');
+    if (!isBranch || ch.company_status === 'active') evidence.push({
+      kind: isBranch ? 'operations' : 'registration', country: 'GB', source: 'companies_house',
+      url: 'https://find-and-update.company-information.service.gov.uk/company/' + number,
+    });
   }
-  return inferCountryFromAttributes(attributes)?.iso;
+  const oc = record(root.opencorporates);
+  const ocCountry = typeof oc.jurisdiction_code === 'string' ? normalizeCountryValue(oc.jurisdiction_code.split('_')[0]) : null;
+  if (ocCountry && typeof oc.company_number === 'string' && /^[a-z0-9][a-z0-9_. -]{0,38}$/iu.test(oc.company_number)) {
+    const foreignUkNumber = ocCountry === 'GB' && /^(?:BR|FC|SF|NF|OE)/iu.test(oc.company_number);
+    if (!foreignUkNumber) evidence.push({
+      kind: 'registration', country: ocCountry, source: 'opencorporates',
+      ...(typeof oc.jurisdiction_code === 'string' && /^[a-z0-9_]+$/u.test(oc.jurisdiction_code) ? {
+        url: 'https://opencorporates.com/companies/' + oc.jurisdiction_code + '/' + encodeURIComponent(oc.company_number),
+      } : {}),
+    });
+  }
+  const gleif = record(root.gleif);
+  const gleifCountry = normalizeCountryValue(gleif.registered_country);
+  if (gleifCountry && typeof gleif.lei === 'string' && /^[A-Z0-9]{20}$/u.test(gleif.lei)) evidence.push({
+    kind: 'registration', country: gleifCountry, source: 'gleif', url: 'https://api.gleif.org/api/v1/lei-records/' + gleif.lei,
+  });
+  const vies = record(root.vies);
+  const viesCountry = normalizeCountryValue(vies.registered_country);
+  if (viesCountry) evidence.push({ kind: 'tax', country: viesCountry, source: 'vies' });
+  for (const vat of [vies.vat_id, record(root.website_profile).vat_id]) {
+    const iso = typeof vat === 'string' ? iso2FromVat(vat) : null;
+    if (iso && !evidence.some(fact => fact.kind === 'tax' && fact.country === iso)) {
+      evidence.push({ kind: 'tax', country: iso, source: 'vat_prefix' });
+    }
+  }
+  return evidence;
+}
+
+export function companyRegistryCountry(attributes: unknown): string | undefined {
+  return companyCountryEvidence(attributes).find(fact => fact.kind === 'registration')?.country;
 }
 
 export function hasRegistrationEvidence(attributes: unknown): boolean {
@@ -49,6 +91,8 @@ export function readWebsiteIdentity(text: string): WebsiteIdentity {
   const marks = readRegistrationMarks(text);
   const registeredCountries = new Set<string>();
   for (const hit of text.matchAll(/\b(?:registered|incorporated)\s+(?:company\s+)?in\s+(?:the\s+)?([a-z ]{2,42})/giu)) {
+    const before = text.slice(Math.max(0, hit.index - 54), hit.index);
+    if (/\b(?:branch|establishment|representative office)\s+(?:(?:is|was)\s+)?$/iu.test(before)) continue;
     const words = hit[1]!.trim().split(/\s+/u);
     for (let length = Math.min(4, words.length); length > 0; length--) {
       const name = words.slice(0, length).join(' ');
@@ -61,7 +105,7 @@ export function readWebsiteIdentity(text: string): WebsiteIdentity {
 
 export function websiteIdentityConflicts(company: { country: string | null; attributes: unknown }, facts: WebsiteIdentity): boolean {
   const expected = companyRegistration(company.attributes);
-  const country = normalizeCountryValue(company.country);
+  const country = companyRegistryCountry(company.attributes);
   const attrs = record(company.attributes);
   const previous = storedWebsiteIdentity(record(attrs.streaming_extraction).websiteIdentity);
   const oc = record(attrs.opencorporates);

@@ -80,6 +80,8 @@ export interface ToolContext {
   onDomainLookupPhase?: import('../runtime/domain-lookup-timing').ObserveDomainLookupPhase;
   /** Optional additional URL restriction for evidence gathered in a workspace. */
   allowSalesRedirect?: (url: string) => Promise<boolean>;
+  /** DoH answers scoped to one buyer website check, with its own wall-clock deadline. */
+  buyerWebsiteDohCache?: import('../adapters/net-guard').DohAnswerCache;
   /** Broker-owned source and pacing admission for a same-site redirect. */
   admitContactRedirect?: (url: string) => Promise<void>;
   readonly signal?: AbortSignal;

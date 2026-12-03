@@ -3,6 +3,7 @@ import { readWebsiteIdentity, type WebsiteIdentity } from './qualification-evide
 import { captureCompanyContactNavigation } from '../../adapters/company-contact-navigation';
 import { COMPANY_NAVIGATION_RECIPE } from '../../adapters/company-navigation';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
+import type { DohAnswerCache } from '../../adapters/net-guard';
 import {
   DEFAULT_HTTP_FIRST_CACHE_MAX_CHARS,
   extractHttpFirstPageFromHtml,
@@ -28,16 +29,19 @@ import { inspectPassiveDns, type PassiveDnsSummary } from '../providers/passive-
 import {
   extractHtmlChannelsAndLinks,
   extractJsonLdFacts,
-  extractVisibleBodyText, extractSalesPageText, extractCompanyAboutText,
+  extractVisibleBodyText, extractSalesPageText, extractCompanyAboutText, extractCompanyGroupNarrative,
+  extractTitle,
   isPdfBodyContent,
   isSpaShellHtml,
   isThinHtmlPage,
+  MAX_VISIBLE_TEXT_CHARS,
   SPA_THIN_VISIBLE_TEXT_THRESHOLD,
   websiteLegalText,
   type JsonLdFacts,
 } from './raw-html-parser';
 import { readSalesPageLinks, type SalesPageLink } from './sales-page-links';
 import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profile/company-overview';
+import type { BuyerWebsitePage } from './buyer-qualification';
 import type { CrawlSingleflight } from './crawl-singleflight';
 
 export {
@@ -53,6 +57,7 @@ const WWW_RETRY_CODE_RE =
   /ERR_TLS_CERT_ALTNAME_INVALID|UND_ERR_SOCKET|ERR_TLS_CERT_ALTNAME|CERT_COMMON_NAME_INVALID|HOSTNAME_MISMATCH|ECONNRESET|EPROTO/iu;
 
 const MAX_COMBINED_TEXT_CHARS = 12_000;
+const BUYER_LEGAL_TEXT_EDGE_CHARS = 16_000;
 
 export interface StreamingExtractionChannels {
   readonly roleEmails: readonly string[];
@@ -82,6 +87,7 @@ export interface StreamingCompanyExtraction {
   /** A first-party HTTP capture for the optional company overview. */
   readonly overviewPage?: CompanyOverviewPage;
   readonly salesPage?: CompanyOverviewPage;
+  readonly buyerPages?: readonly import('./buyer-qualification').BuyerWebsitePage[];
   readonly salesLinks?: readonly SalesPageLink[];
   readonly jsonLd: JsonLdFacts;
   readonly channels: StreamingExtractionChannels;
@@ -564,18 +570,39 @@ async function fetchSinglePageHtml(
   };
 }
 
+function boundBuyerLegalText(text: string): string {
+  return text.length > BUYER_LEGAL_TEXT_EDGE_CHARS * 2
+    ? text.slice(0, BUYER_LEGAL_TEXT_EDGE_CHARS) + ' ' + text.slice(-BUYER_LEGAL_TEXT_EDGE_CHARS)
+    : text;
+}
+
+function lazyGroupNarrative(html: string): () => string {
+  let source = html;
+  let narrative: string | undefined;
+  return () => {
+    if (narrative === undefined) {
+      narrative = extractCompanyGroupNarrative(source);
+      source = '';
+    }
+    return narrative;
+  };
+}
+
 /** Fetch exactly the first-party search hit, without exploring other pages or rendering it. */
 export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreamingInput, url: string,
-  mayMatchUrl: (url: string) => Promise<boolean>, companyPage?: 'home' | 'about'): Promise<(CompanyOverviewPage & {
+  mayMatchUrl: (url: string) => Promise<boolean>, companyPage?: 'home' | 'about',
+  buyerWebsite?: { timeoutMs: number; dohCache: DohAnswerCache }): Promise<(BuyerWebsitePage & {
     links: readonly SalesPageLink[];
     legalText: string;
   }) | null> {
   const allowed = (page: string) => companyWebsiteSource(page, input.domain) ? mayMatchUrl(page) : Promise.resolve(false);
   if (!await allowed(url)) return null;
   const response = await input.broker.invoke<HttpGetInput, HttpGetOutput>('http.get',
-    { url, respectRobots: true, timeoutMs: 10_000 }, { ...toolCtx(input, 'l1-sales'), allowSalesRedirect: allowed })
+    { url, respectRobots: true, timeoutMs: buyerWebsite?.timeoutMs ?? 10_000 },
+    { ...toolCtx(input, 'l1-sales'), allowSalesRedirect: allowed, buyerWebsiteDohCache: buyerWebsite?.dohCache })
     .catch((error: unknown) => {
       input.signal?.throwIfAborted();
+      if (buyerWebsite && error instanceof Error && error.message === 'public_http_timeout') throw new WebsiteDeadline();
       // Only socket failures marked by the public HTTP transport are unavailability.
       // Admission, cancellation and execution-control failures still cross this boundary.
       if (isPublicHttpTransportFailure(error)) return null;
@@ -586,10 +613,14 @@ export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreami
   const { finalUrl, text, ok, blocked } = response.data;
   if (!ok || blocked || !text || !fetchedAt || !finalUrl || !await allowed(finalUrl) ||
       isPdfBodyContent(text) || isWafStubHtml(text)) return null;
+  const excerpt = companyPage === 'about' ? extractCompanyAboutText(text) : extractSalesPageText(text);
   return {
-    url: finalUrl, text: companyPage === 'about' ? extractCompanyAboutText(text) : extractSalesPageText(text), fetchedAt,
+    url: finalUrl, text: excerpt, fetchedAt,
     links: readSalesPageLinks(text, finalUrl, companyPage === 'home'),
-    legalText: websiteLegalText(text),
+    legalText: boundBuyerLegalText(websiteLegalText(text)),
+    title: extractTitle(text) ?? undefined,
+    ...(buyerWebsite && companyPage === 'about' && excerpt.length >= MAX_VISIBLE_TEXT_CHARS
+      ? { readGroupNarrative: lazyGroupNarrative(text) } : {}),
   };
 }
 
@@ -814,6 +845,17 @@ async function extractCompanyWebsiteStreamingDirect(
   );
   const homeText = extractVisibleBodyText(home.html);
   const identityPages = isCompanyWebsitePageUrl(home.finalUrl, input.domain) ? [websiteLegalText(home.html)] : [];
+  const buyerPages: import('./buyer-qualification').BuyerWebsitePage[] = [];
+  const keepBuyerPage = (page: PageFetchOutcome, legalText: string, isHome = false) => {
+    if (page.method !== 'raw_http' || !page.fetchedAt || !companyWebsiteSource(page.finalUrl, input.domain)) return;
+    buyerPages.push({
+      url: page.finalUrl, fetchedAt: page.fetchedAt, text: extractSalesPageText(page.html),
+      title: extractTitle(page.html) ?? undefined,
+      legalText: boundBuyerLegalText(legalText),
+      ...(isHome ? { links: readSalesPageLinks(page.html, page.finalUrl, true) } : {}),
+    });
+  };
+  if (identityPages[0]) keepBuyerPage(home, identityPages[0], true);
   const homeJsonLd = extractJsonLdFacts(home.html);
   const homeChannels = extractHtmlChannelsAndLinks(home.html, home.finalUrl, input.domain);
   const pagesFetched = [home.finalUrl];
@@ -870,7 +912,9 @@ async function extractCompanyWebsiteStreamingDirect(
         extractStatutoryDirectorsFromHtml(contact.html, contact.finalUrl),
       );
       const contactText = extractVisibleBodyText(contact.html);
-      identityPages.push(websiteLegalText(contact.html));
+      const legalText = websiteLegalText(contact.html);
+      identityPages.push(legalText);
+      keepBuyerPage(contact, legalText);
       if (contactText) {
         combinedText = `${combinedText}\n\n[CONTACT_PAGE]\n${contactText}`.slice(0, MAX_COMBINED_TEXT_CHARS);
       }
@@ -909,7 +953,9 @@ async function extractCompanyWebsiteStreamingDirect(
     if (statutory?.html && isCompanyWebsitePageUrl(statutory.finalUrl, input.domain) &&
       isStatutoryDisclosurePageUrl(statutory.finalUrl)) {
       pagesFetched.push(statutory.finalUrl);
-      identityPages.push(websiteLegalText(statutory.html));
+      const legalText = websiteLegalText(statutory.html);
+      identityPages.push(legalText);
+      keepBuyerPage(statutory, legalText);
       statutoryDirectors = mergeUniqueDirectors(
         statutoryDirectors,
         extractStatutoryDirectorsFromHtml(statutory.html, statutory.finalUrl),
@@ -939,7 +985,9 @@ async function extractCompanyWebsiteStreamingDirect(
       if (!link) continue;
       const page = await optionalPage(link.href, 'identity:' + link.hostname, false);
       if (!page?.html || !isCompanyWebsitePageUrl(page.finalUrl, link.hostname)) continue;
-      const extra = readWebsiteIdentity(websiteLegalText(page.html));
+      const legalText = websiteLegalText(page.html);
+      if (link === sameSiteTerms) keepBuyerPage(page, legalText);
+      const extra = readWebsiteIdentity(legalText);
       if (!extra.registrationNumbers.length) continue;
       identity = { ...identity, registrationNumbers: extra.registrationNumbers,
         registeredCountries: [...new Set([...identity.registeredCountries, ...extra.registeredCountries])],
@@ -960,6 +1008,7 @@ async function extractCompanyWebsiteStreamingDirect(
     metaDescription: homeChannels.metaDescription,
     visibleText: combinedText,
     websiteIdentity: identity,
+    ...(buyerPages.length ? { buyerPages } : {}),
     ...(!home.secondaryPage && home.method === 'raw_http' && home.fetchedAt && companyWebsiteSource(home.finalUrl, input.domain)
       ? {
         salesPage: { url: home.finalUrl, fetchedAt: home.fetchedAt, text: extractSalesPageText(home.html) },

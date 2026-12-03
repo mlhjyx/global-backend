@@ -1,16 +1,12 @@
 import { BadRequestException } from '@nestjs/common';
+import { EgressBlockedError } from './egress-blocked-error';
 import {
   resolvePublicIp,
   type ResolvedAddress,
   type ResolvePublicIpOptions,
 } from './net-guard';
 
-export class EgressBlockedError extends Error {
-  constructor(public readonly code: string) {
-    super('URL blocked');
-    this.name = 'EgressBlockedError';
-  }
-}
+export { EgressBlockedError };
 
 export interface PinnedPublicUrl {
   url: URL;

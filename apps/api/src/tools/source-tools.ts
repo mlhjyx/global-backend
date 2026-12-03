@@ -9,6 +9,7 @@ import { ToolRegistry } from "./tool-registry";
 import { registerViesTools } from "./vies-tools";
 import { crawlHtml, CrawlHtmlResult, type CrawlHtmlRenderOptions } from "../adapters/web-crawler";
 import { isAllowedByRobots } from "../adapters/robots";
+import { resolvePublicHttpUrl } from "../adapters/url-guard";
 import {
   EgressBlockedError,
   PUBLIC_HTTP_TIMEOUT_MAX_MS,
@@ -50,7 +51,7 @@ import {
   CH_COMPANY_SEARCH_NATIVE_TIMEOUT_MS,
   searchCompanies,
   listOfficers,
-  listCorporateControllers, type ChCorporateController,
+  readSignificantControl, type ChPscSummary,
   getCompanyProfile, type ChCompanyProfile,
   ChCompanyHit,
   ChOfficer,
@@ -230,7 +231,7 @@ export interface HttpGetInput {
   url: string;
   method?: "GET" | "HEAD";
   timeoutMs?: number;
-  /** Homepage fallback only. Check robots and stop at redirects to preserve that decision. */
+  /** Require robots approval for the initial page and each admitted redirect. */
   respectRobots?: true;
   /** 附加请求头（结构化端点需要的 UA/Accept 等）。 */
   headers?: Record<string, string>;
@@ -299,8 +300,11 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
   physicalWireObservation: "before_each_wire",
   execute: async (input, ctx) => {
     try {
+      const resolve = ctx.buyerWebsiteDohCache ? (url: string) =>
+        resolvePublicHttpUrl(url, { dohCache: ctx.buyerWebsiteDohCache, signal: ctx.signal }) : undefined;
       const checkRobots = async (url: string) => {
         if (!(await isAllowedByRobots(url, {
+          resolve,
           signal: ctx.signal, authorizeExternalAction: ctx.authorizeExternalAction,
           beforePhysicalWire: ctx.beforePhysicalWire, dispatchPhysicalWire: sourcePhysicalWire(ctx, "robots.public_http"),
         }))) throw new EgressBlockedError("robots_disallowed");
@@ -312,7 +316,9 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
           throw new EgressBlockedError('contact_redirect_outside_website');
         }
         await admit(url);
+        const robotsStartedAt = Date.now();
         await checkRobots(url);
+        if (resolve) return { robotsWaitMs: Date.now() - robotsStartedAt };
       } : undefined;
       const res = await requestPublicHttp(
         input.url,
@@ -325,6 +331,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
         },
         {
           beforeRedirect,
+          resolver: resolve,
           signal: ctx.signal,
           authorizeExternalAction: ctx.authorizeExternalAction,
           beforePhysicalWire: ctx.beforePhysicalWire,
@@ -682,11 +689,10 @@ export type CompaniesHouseInput =
   | { op: "profile"; companyNumber: string; boundedRegistryDiscovery?: true }
   | { op: "corporate_controllers"; companyNumber: string }
   | { op: "officers"; companyNumber: string; limit?: number };
-export interface CompaniesHouseOutput {
+export interface CompaniesHouseOutput extends Partial<ChPscSummary> {
   companies?: ChCompanyHit[];
   profile?: ChCompanyProfile;
   officers?: ChOfficer[];
-  corporateControllers?: ChCorporateController[];
 }
 
 /**
@@ -734,8 +740,8 @@ export const companiesHouseSearchTool: Tool<
       return { data: profile ? { profile } : {}, costCents: 0 };
     }
     if (input.op === "corporate_controllers") {
-      const corporateControllers = await listCorporateControllers(input.companyNumber, { beforeRequest, signal: ctx.signal });
-      return { data: { corporateControllers }, costCents: 0 };
+      const summary = await readSignificantControl(input.companyNumber, { beforeRequest, signal: ctx.signal });
+      return { data: summary ?? {}, costCents: 0 };
     }
     if (input.op === "search") {
       return {

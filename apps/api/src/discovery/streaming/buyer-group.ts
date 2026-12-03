@@ -2,7 +2,7 @@ import { normalizeCompanyName } from '../identity';
 import { hasProductTerm } from '../product-intent';
 import { isContactFreeText } from '../raw-source-provider-normalizer';
 import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profile/company-overview';
-import type { BuyerSourceEvidence } from './buyer-qualification';
+import type { BuyerSourceEvidence, BuyerWebsitePage } from './buyer-qualification';
 import type { PurchasingGroupEvidence } from './qualification-evidence';
 
 export interface BuyerGroupInput {
@@ -69,6 +69,65 @@ export function controlledBrand(buyer: BuyerGroupInput, chain: readonly ControlL
       hasBrand(currentName[0]!, brand) && !hasBrand(buyer.name, brand) && hasBrand(buyer.summary ?? '', brand);
     if (partner || rebrand) return { controller: owner, basis: partner ? 'partner_brand' : 'rebranded_site',
       brand, product: products[0]! };
+  }
+  return undefined;
+}
+
+/** Treat a same-site title that corroborates an explicit rebrand as review evidence. */
+export function websiteGroupBrandForReview(page: BuyerWebsitePage, buyer: BuyerGroupInput,
+  terms: readonly string[]): BuyerSourceEvidence['groupBrandForReview'] {
+  const title = page.title?.trim();
+  if (!title || title.length > 160 || !isContactFreeText(title) || !companyWebsiteSource(page.url, buyer.domain)) return undefined;
+  const changedName = buyer.displayName?.split(/\bformerly\b/iu);
+  if (changedName?.length !== 2) return undefined;
+  const legalName = normalizeCompanyName(buyer.name);
+  const formerBrand = legalName.split(' ')[0] ?? '';
+  const previousNames = [legalName, formerBrand].filter(name => name.length >= 4);
+  const currentWords = normalizeCompanyName(changedName[0]!).split(' ');
+  const brand = currentWords.slice(0, 2).join(' ');
+  if (currentWords.length < 2 || hasBrand(buyer.name, brand)) return undefined;
+
+  const titleWords = normalizeCompanyName(title);
+  const namesBoth = (titleWords + ' ').startsWith(brand + ' ') && previousNames.some(name =>
+    hasBrand(changedName[1]!, name) && hasBrand(title, name));
+  const suppliesTarget = buyer.products?.some(product => hasProductTerm(product, terms)) || hasProductTerm(page.text, terms);
+  return namesBoth && suppliesTarget ? { url: page.url, quote: title, observedAt: page.fetchedAt } : undefined;
+}
+
+/** Corroborate group affiliation with the candidate's own published wording. */
+export function websiteGroupAffiliation(pages: readonly BuyerWebsitePage[], buyer: BuyerGroupInput,
+  declaredParent?: PurchasingGroupEvidence): BuyerSourceEvidence['websiteGroupAffiliation'] {
+  const ownName = brandKey(buyer.name);
+  const namesOwnGroup = (name: string) => {
+    const brand = brandKey(name);
+    return brand.length >= 3 && (ownName === brand || ownName.startsWith(brand + ' '));
+  };
+  if (declaredParent && namesOwnGroup(declaredParent.name)) return declaredParent;
+
+  for (const page of pages) {
+    if (!companyWebsiteSource(page.url, buyer.domain)) continue;
+    const quote = websiteGroupQuote(page.text, namesOwnGroup) ??
+      (page.readGroupNarrative ? websiteGroupQuote(page.readGroupNarrative(), namesOwnGroup) : undefined);
+    if (quote) return { url: page.url, observedAt: page.fetchedAt, quote };
+  }
+  return undefined;
+}
+
+function websiteGroupQuote(text: string, namesOwnGroup: (name: string) => boolean): string | undefined {
+  const ownBrands = /\bwe (?:sell|supply|offer|distribute)\b[^.!?\n]{0,110}?\bour group(?:['’]s)? (?:own )?brands?\b/iu.exec(text)?.[0];
+  if (ownBrands && isContactFreeText(ownBrands) && !/\b(?:rather than|instead of|except)\b/iu.test(ownBrands)) {
+    return ownBrands;
+  }
+
+  for (const mention of text.matchAll(/\b(?:the|our) ([\p{L}\d][\p{L}\d &'-]{1,50}?) group\b/giu)) {
+    if (!namesOwnGroup(mention[1]!) || !isContactFreeText(mention[0])) continue;
+    const before = text.slice(Math.max(0, mention.index - 100), mention.index);
+    const after = text.slice(mention.index + mention[0].length, mention.index + mention[0].length + 300);
+    if (/\b(?:(?:dealer|reseller|distributor|supplier|customer|partner) (?:of|for|to)|independent of|not (?:part|a member) of)\s*$/iu.test(before)) continue;
+    const heading = /(?:^|\n)[ \t]*$/u.test(before) && /^[ \t]*(?:\n|$)/u.test(after);
+    const membership = /\bwe (?:belong to|are (?:part|a member|a division|a subsidiary) of)\s*$/iu.test(before);
+    const narrative = /\b(?:we|our)\b/iu.test(after) && /\b(?:manufactur(?:e|es|ed|er|ing)|built|builds?)\b/iu.test(after);
+    if (heading || membership || narrative) return mention[0];
   }
   return undefined;
 }

@@ -12,10 +12,22 @@ import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
 import type { EntityGraphFact } from '../../shared-facts/entity-graph-types';
 import type { ControlLink } from './buyer-group';
 
-type BuyerSourceStatus = 'verified' | 'no_evidence' | 'unavailable' | 'deadline' | 'limit';
+type BuyerSourceStatus = 'verified' | 'foreign_control_without_website_group' | 'checked_no_majority' |
+  'no_evidence' | 'unavailable' | 'deadline' | 'limit';
+
+export type BuyerSourceStep = 'queue' | 'retainedPage' | 'home' | 'secondaryPage' |
+  'registryReservation' | 'registryName' | 'pscFirst' | 'pscSecond' | 'pscThird' | 'resolve';
+
+export interface BuyerSourceStepTiming {
+  readonly ms: number;
+  readonly state: 'completed' | 'deadline' | 'unavailable';
+}
 
 export interface BuyerSourceEvidence {
   readonly status: BuyerSourceStatus;
+  readonly operator?: import('./buyer-operator').BuyerOperatorEvidence;
+  readonly stopReason?: 'budget' | 'queue' | 'reading' | 'join';
+  readonly timings?: Partial<Record<BuyerSourceStep, BuyerSourceStepTiming>>;
   readonly locations?: readonly CompanyLocationEvidence[];
   readonly purchasingGroup?: PurchasingGroupEvidence;
   readonly independentPurchasing?: boolean;
@@ -24,8 +36,11 @@ export interface BuyerSourceEvidence {
   readonly websitePages?: readonly { url: string; observedAt: string }[];
   readonly controllerCheck?: 'not_requested' | 'limit' | 'identity_unverified' | 'no_unique_majority' | 'checked' | 'unavailable' | 'deadline';
   readonly controlChain?: readonly ControlLink[];
+  readonly foreignSignificantControl?: { readonly subjectNumber: string; readonly url: string; readonly observedAt: string };
+  readonly websiteGroupAffiliation?: SourcedCompanyFact;
   readonly controlledBrand?: { readonly controller: ControlLink; readonly basis: 'partner_brand' | 'rebranded_site';
     readonly brand: string; readonly product: string };
+  readonly groupBrandForReview?: SourcedCompanyFact;
   readonly groupManufacturing?: {
     readonly relationship: SourcedCompanyFact;
     readonly manufacturing: SourcedCompanyFact;
@@ -246,6 +261,14 @@ function firstCountry(words: string): string | null {
   return null;
 }
 
+export interface BuyerWebsitePage extends CompanyOverviewPage {
+  readonly title?: string;
+  readonly legalText?: string;
+  readonly links?: readonly import('./sales-page-links').SalesPageLink[];
+  /** Optional in-memory fallback for freshly read about pages. Only group verification calls it. */
+  readonly readGroupNarrative?: () => string;
+}
+
 const REGISTRATION = /\b(?:registered|incorporated) in (?:the )?([a-z][a-z ]{1,55})/giu;
 const OWN_LOCATIONS = 'offices?|warehouses?|premises|branches|factory|facilities|trade counter|distribution cent(?:er|re)s?';
 const OPERATIONS = new RegExp(
@@ -274,7 +297,8 @@ export function websiteLocationEvidence(page: CompanyOverviewPage, domain: strin
         const firstPerson = /\b(?:we|the company|our company)\s+(?:is|are|was|were)\s*$/iu.test(before);
         const companySubject = companyKey.length >= 4 && (' ' + normalizeCompanyName(before) + ' ').includes(' ' + companyKey + ' ') &&
           !/\b(?:subsidiar(?:y|ies)|parent|supplier|customer|affiliate|manufactur(?:ers?|ing partner))\b/iu.test(before.slice(-95));
-        if (!startsStatement && !firstPerson && !companySubject) continue;
+        if (/\b(?:branch|establishment|representative office)\s+(?:(?:is|was)\s+)?$/iu.test(before) ||
+            (!startsStatement && !firstPerson && !companySubject)) continue;
       }
       const siteProof = proof(page, hit[0].trim());
       if (!siteProof) continue;
@@ -287,6 +311,31 @@ export function websiteLocationEvidence(page: CompanyOverviewPage, domain: strin
     }
   }
   return [...locations.values()];
+}
+
+/** Registered address blocks are useful when explicitly attached to the candidate's legal identity. */
+export function websiteBuyerLocations(page: BuyerWebsitePage, domain: string, legalName: string): CompanyLocationEvidence[] {
+  const narrative = websiteLocationEvidence(page, domain, legalName);
+  if (!page.legalText || !companyWebsiteSource(page.url, domain)) return narrative;
+  const company = normalizeCompanyName(legalName);
+  if (company.length < 4) return narrative;
+  const text = page.legalText.normalize('NFKC').replace(/\s+/gu, ' ');
+  const registrations = new Map<string, CompanyLocationEvidence>();
+  for (const hit of text.matchAll(/\b(?:registered (?:office(?: address)?|business address|address)|si[eè]ge social|sede legal[e]?|satzungssitz)\s*:\s*/giu)) {
+    const start = hit.index + hit[0].length;
+    const context = text.slice(Math.max(0, hit.index - 240), hit.index);
+    const nearby = ' ' + normalizeCompanyName(context) + ' ';
+    const subject = ' ' + company + ' ';
+    const at = nearby.lastIndexOf(subject);
+    if (at < 0 || /\b(?:branch|establishment|parent|supplier|customer|affiliate)\b/iu.test(nearby.slice(at + subject.length))) continue;
+    const address = text.slice(start, start + 180).split(/\b(?:vat|tax|bulstat|company registration|registration authority|contact|tel|phone|email)\b/iu)[0]!.trim();
+    const tail = address.split(',').at(-1)?.trim() ?? '';
+    const country = firstCountry(tail.replace(/[.!].*$/u, ''));
+    if (!country || registrations.has(country)) continue;
+    const siteProof = proof(page, hit[0].trim() + ' … ' + country);
+    if (siteProof) registrations.set(country, { ...siteProof, kind: 'registration', country });
+  }
+  return [...narrative, ...registrations.values()];
 }
 
 export function preferredCompanyCountry(locations: readonly CompanyLocationEvidence[]): CompanyLocationEvidence | undefined {

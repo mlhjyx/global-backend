@@ -4,7 +4,7 @@ import {
   inflateRawSync,
   inflateSync,
 } from "node:zlib";
-import { EgressBlockedError } from "./url-guard";
+import { EgressBlockedError } from "./egress-blocked-error";
 
 const MAX_CONTENT_ENCODING_LAYERS = 2;
 

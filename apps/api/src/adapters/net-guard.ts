@@ -1,6 +1,7 @@
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import ipaddr from 'ipaddr.js';
+import { decodeJsonBytes, readFetchResponseBodyBounded } from './bounded-fetch-response';
 
 /**
  * SSRF 出网护栏（平台级共享）。规则不是“列几个私网段”，而是只允许 ipaddr.js
@@ -23,9 +24,13 @@ export interface ResolvedAddress {
 
 export type HostResolver = (host: string) => Promise<ResolvedAddress[]>;
 
+export type DohAnswerCache = Map<string, { expiresAt: number; addresses: ResolvedAddress[] }>;
+
 export interface ResolvePublicIpOptions {
   systemLookup?: HostResolver;
   dohLookup?: HostResolver;
+  dohCache?: DohAnswerCache;
+  signal?: AbortSignal;
 }
 
 export interface PublicIpResolution {
@@ -43,6 +48,7 @@ export const DEFAULT_DOH_ENDPOINTS: readonly string[] = Object.freeze([
   'https://dns.google/resolve',
 ]);
 const DNS_TIMEOUT_MS = 5_000;
+const MAX_DOH_RESPONSE_BYTES = 65_536;
 
 /**
  * 解析 `NET_GUARD_DOH_ENDPOINTS`：逗号分隔，只保留合法的 https 绝对 URL，按序去重。
@@ -107,46 +113,77 @@ const systemLookup: HostResolver = async (host) => {
 interface DnsJsonAnswer {
   type?: number;
   data?: string;
+  TTL?: number;
 }
 
 interface DnsJsonResponse {
   Status?: number;
   Answer?: DnsJsonAnswer[];
+  Authority?: DnsJsonAnswer[];
+}
+
+function dohCacheTtl(body: DnsJsonResponse, hasAddresses: boolean): number {
+  if (hasAddresses) {
+    // A CNAME can expire before the address it points to.
+    return Math.min(...(body.Answer ?? []).map(record => record.TTL ?? 0));
+  }
+  const soa = body.Authority?.find(record => record.type === 6);
+  if (!soa?.data) return 0;
+  return Math.min(soa.TTL ?? 0, Number(soa.data.trim().split(/\s+/u).at(-1)));
 }
 
 async function queryDoh(
   host: string,
   type: 'A' | 'AAAA',
   endpoint: string,
+  { dohCache, signal }: ResolvePublicIpOptions,
 ): Promise<ResolvedAddress[]> {
   const url = new URL(endpoint);
   url.searchParams.set('name', host);
   url.searchParams.set('type', type);
+  signal?.throwIfAborted();
+  const startedAt = Date.now();
+  const cached = dohCache?.get(url.href);
+  if (cached && cached.expiresAt > startedAt) return cached.addresses;
+  const timeout = AbortSignal.timeout(DNS_TIMEOUT_MS);
   const response = await fetch(url, {
     headers: { Accept: 'application/dns-json' },
-    signal: AbortSignal.timeout(DNS_TIMEOUT_MS),
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (!response.ok) throw new Error('doh_lookup_failed');
-  const body = (await response.json()) as DnsJsonResponse;
+  const bytes = await readFetchResponseBodyBounded(response, MAX_DOH_RESPONSE_BYTES, 'doh_response_too_large')
+    .catch((error: unknown) => {
+      void response.body?.cancel().catch(() => undefined);
+      throw error;
+    });
+  const body = decodeJsonBytes<DnsJsonResponse>(bytes, 'doh_lookup_failed');
   if (body.Status !== 0 && body.Status !== 3) throw new Error('doh_lookup_failed');
   const wantedType = type === 'A' ? 1 : 28;
-  return (body.Answer ?? [])
+  const addresses = (body.Answer ?? [])
     .filter((answer) => answer.type === wantedType && typeof answer.data === 'string')
-    .flatMap((answer) => {
+    .flatMap<ResolvedAddress>((answer) => {
       const family = isIP(answer.data as string);
       return family === 4 || family === 6
         ? [{ address: answer.data as string, family }]
         : [];
     });
+  if (dohCache && addresses.every(answer => !isPrivateIp(answer.address))) {
+    const ttl = dohCacheTtl(body, addresses.length > 0);
+    if (Number.isFinite(ttl) && ttl > 0) {
+      dohCache.set(url.href, { expiresAt: startedAt + ttl * 1_000, addresses });
+    }
+  }
+  return addresses;
 }
 
-const dohLookup: HostResolver = async (host) => {
+async function dohLookup(host: string, options: ResolvePublicIpOptions): Promise<ResolvedAddress[]> {
   const endpoints = parseDohEndpoints(process.env.NET_GUARD_DOH_ENDPOINTS);
   for (const endpoint of endpoints) {
+    options.signal?.throwIfAborted();
     try {
       const [v4, v6] = await Promise.all([
-        queryDoh(host, 'A', endpoint),
-        queryDoh(host, 'AAAA', endpoint),
+        queryDoh(host, 'A', endpoint, options),
+        queryDoh(host, 'AAAA', endpoint, options),
       ]);
       const answers = [...v4, ...v6];
       if (answers.length) return answers;
@@ -155,7 +192,7 @@ const dohLookup: HostResolver = async (host) => {
     }
   }
   throw new Error('dns_lookup_failed');
-};
+}
 
 /**
  * 解析主机名并拒绝任一非全局答案；返回的 IP 必须由调用方直接用于连接，不能再解析 host。
@@ -174,19 +211,21 @@ export async function resolvePublicIp(
   }
 
   const resolveSystem = options.systemLookup ?? systemLookup;
-  const resolveDoh = options.dohLookup ?? dohLookup;
+  const resolveDoh = options.dohLookup ?? ((name: string) => dohLookup(name, options));
   let answers: ResolvedAddress[];
   try {
     answers = await resolveSystem(normalizedHost);
   } catch {
     return { safe: false, reason: 'dns_lookup_failed' };
   }
+  options.signal?.throwIfAborted();
   if (!answers.length) return { safe: false, reason: 'no_address' };
 
   if (answers.every((answer) => isMihomoFakeIp(answer.address))) {
     try {
       answers = await resolveDoh(normalizedHost);
     } catch {
+      options.signal?.throwIfAborted();
       return { safe: false, reason: 'dns_lookup_failed' };
     }
   }

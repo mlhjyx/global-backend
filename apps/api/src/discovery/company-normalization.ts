@@ -136,14 +136,14 @@ function jsonObject(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-function iso2FromVat(raw: string): string | null {
+export function iso2FromVat(raw: string): string | null {
   const compact = raw.replace(/[\s.-]/gu, '').toUpperCase();
   const prefix = compact.slice(0, 2);
   const iso = VAT_PREFIXES[prefix];
   return iso ?? null;
 }
 
-/** 仅用确定性证据推断 NULL 国家（gleif/vies 注册国优先于 VAT 前缀，均为登记事实）。 */
+/** 仅用确定性证据推断 NULL 国家（兼容粗略国别推断，VIES 与 VAT 提供税务线索）。 */
 export function inferCountryFromAttributes(attributes: unknown): CountryInference | null {
   const root = jsonObject(attributes);
   if (!root) return null;
