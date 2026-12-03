@@ -51,7 +51,7 @@ import {
   CH_COMPANY_SEARCH_NATIVE_TIMEOUT_MS,
   searchCompanies,
   listOfficers,
-  listCorporateControllers, type ChCorporateController,
+  readSignificantControl, type ChPscSummary,
   getCompanyProfile, type ChCompanyProfile,
   ChCompanyHit,
   ChOfficer,
@@ -689,11 +689,10 @@ export type CompaniesHouseInput =
   | { op: "profile"; companyNumber: string; boundedRegistryDiscovery?: true }
   | { op: "corporate_controllers"; companyNumber: string }
   | { op: "officers"; companyNumber: string; limit?: number };
-export interface CompaniesHouseOutput {
+export interface CompaniesHouseOutput extends Partial<ChPscSummary> {
   companies?: ChCompanyHit[];
   profile?: ChCompanyProfile;
   officers?: ChOfficer[];
-  corporateControllers?: ChCorporateController[];
 }
 
 /**
@@ -741,8 +740,8 @@ export const companiesHouseSearchTool: Tool<
       return { data: profile ? { profile } : {}, costCents: 0 };
     }
     if (input.op === "corporate_controllers") {
-      const corporateControllers = await listCorporateControllers(input.companyNumber, { beforeRequest, signal: ctx.signal });
-      return { data: { corporateControllers }, costCents: 0 };
+      const summary = await readSignificantControl(input.companyNumber, { beforeRequest, signal: ctx.signal });
+      return { data: summary ?? {}, costCents: 0 };
     }
     if (input.op === "search") {
       return {

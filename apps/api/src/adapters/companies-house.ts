@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import countries from 'world-countries';
 /**
  * UK Companies House（`api.company-information.service.gov.uk`）—— 英国官方公司注册处 REST 客户端。
  * 待办 3 第一个身份源：active director（具名经济买家 + 稳定 officer_id）→ Tier 0 externalId 精确并。
@@ -173,27 +174,56 @@ export interface ChCorporateController {
   registrationNumber?: string;
 }
 
-/** Only active corporate majority controllers. Natural-person PSCs never leave this adapter. */
-export async function listCorporateControllers(number: string, deps?: CompaniesHouseDeps): Promise<ChCorporateController[]> {
-  if (!isCompaniesHouseCompanyNumber(number)) return [];
+export interface ChPscSummary {
+  corporateControllers: ChCorporateController[];
+  foreignSignificantControl?: true;
+}
+
+const UK_JURISDICTION = /^(?:united kingdom|uk|great britain|england(?: and wales)?|scotland|northern ireland|wales)$/iu;
+const FOREIGN_COUNTRIES = new Set(countries.filter(c => c.cca2 !== 'GB')
+  .flatMap(c => [c.cca2, c.cca3, c.name.common, c.name.official]).map(value => value.toLowerCase()));
+const FOREIGN_NATIONALITIES = new Set(countries.filter(c => c.cca2 !== 'GB')
+  .flatMap(c => Object.values(c.demonyms?.eng ?? {})).map(value => value.toLowerCase()));
+const SHARES_OR_VOTES = /^(?:ownership-of-shares|voting-rights)-(25-to-50|50-to-75|75-to-100)-percent$/u;
+
+/** Summarize one bounded PSC response. Individual records and personal fields stay in this adapter. */
+export async function readSignificantControl(number: string, deps?: CompaniesHouseDeps): Promise<ChPscSummary | undefined> {
+  if (!isCompaniesHouseCompanyNumber(number)) return undefined;
   const response = await chGet('/company/' + number + '/persons-with-significant-control',
     { items_per_page: 25, start_index: 0 }, deps, 3_000, 0);
-  if (!Array.isArray(response.items)) return [];
-  return response.items.slice(0, 25).flatMap((item) => {
+  if (!Array.isArray(response.items)) return response.total_results === 0 ? { corporateControllers: [] } : undefined;
+  const summary: ChPscSummary = { corporateControllers: [] };
+  for (const item of response.items.slice(0, 25)) {
     const psc = asObject(item);
-    if (psc.kind !== 'corporate-entity-person-with-significant-control' || psc.ceased_on || psc.ceased === true) return [];
-    const controls = psc.natures_of_control;
-    if (!Array.isArray(controls) || !controls.some(control => typeof control === 'string' &&
-        /^(?:ownership-of-shares|voting-rights)-(?:50-to-75|75-to-100)-percent$/u.test(control))) return [];
-    const name = str(psc.name)?.trim();
-    if (!name || name.length > 160) return [];
+    if (psc.ceased_on || psc.ceased === true || !Array.isArray(psc.natures_of_control)) continue;
+    const bands = psc.natures_of_control.flatMap(control =>
+      typeof control === 'string' ? SHARES_OR_VOTES.exec(control)?.slice(1) ?? [] : []);
+    if (!bands.length) continue;
+    const residency = str(psc.country_of_residence)?.trim().toLowerCase() ?? '';
+    if (psc.kind === 'individual-person-with-significant-control') {
+      const nationality = str(psc.nationality)?.trim().toLowerCase() ?? '';
+      if (FOREIGN_COUNTRIES.has(residency) || FOREIGN_NATIONALITIES.has(nationality) ||
+          nationality.split(/[,;/]|\s+(?:and|&)\s+/u).some(value => FOREIGN_NATIONALITIES.has(value.trim()))) {
+        summary.foreignSignificantControl = true;
+      }
+      continue;
+    }
+    const corporate = psc.kind === 'corporate-entity-person-with-significant-control';
+    if (!corporate && psc.kind !== 'legal-person-person-with-significant-control') continue;
     const id = asObject(psc.identification);
-    const jurisdiction = str(id.country_registered) ?? str(id.place_registered) ?? '';
+    const jurisdiction = str(id.country_registered)?.trim() || str(id.place_registered)?.trim() || '';
+    if (FOREIGN_COUNTRIES.has(residency) || FOREIGN_COUNTRIES.has(jurisdiction.toLowerCase())) {
+      summary.foreignSignificantControl = true;
+    }
+    if (!corporate || !bands.some(band => band !== '25-to-50')) continue;
+    const name = str(psc.name)?.trim();
+    if (!name || name.length > 160) continue;
     const registrationNumber = str(id.registration_number)?.trim().toUpperCase();
-    const domestic = /^(?:united kingdom|uk|great britain|england(?: and wales)?|scotland|northern ireland|wales)$/iu.test(jurisdiction);
-    return [{ name, ...(domestic && registrationNumber && isCompaniesHouseCompanyNumber(registrationNumber)
-      ? { registrationNumber } : {}) }];
-  });
+    summary.corporateControllers.push({ name,
+      ...(UK_JURISDICTION.test(jurisdiction) && registrationNumber && isCompaniesHouseCompanyNumber(registrationNumber)
+        ? { registrationNumber } : {}) });
+  }
+  return summary;
 }
 
 export async function getCompanyProfile(number: string, deps?: CompaniesHouseDeps): Promise<ChCompanyProfile | null> {

@@ -94,6 +94,38 @@ export function websiteGroupBrandForReview(page: BuyerWebsitePage, buyer: BuyerG
   return namesBoth && suppliesTarget ? { url: page.url, quote: title, observedAt: page.fetchedAt } : undefined;
 }
 
+/** Corroborate group affiliation with the candidate's own published wording. */
+export function websiteGroupAffiliation(pages: readonly BuyerWebsitePage[], buyer: BuyerGroupInput,
+  declaredParent?: PurchasingGroupEvidence): BuyerSourceEvidence['websiteGroupAffiliation'] {
+  const ownName = brandKey(buyer.name);
+  const namesOwnGroup = (name: string) => {
+    const brand = brandKey(name);
+    return brand.length >= 3 && (ownName === brand || ownName.startsWith(brand + ' '));
+  };
+  if (declaredParent && namesOwnGroup(declaredParent.name)) return declaredParent;
+
+  for (const page of pages) {
+    if (!companyWebsiteSource(page.url, buyer.domain)) continue;
+    const source = { url: page.url, observedAt: page.fetchedAt };
+    const ownBrands = /\bwe (?:sell|supply|offer|distribute)\b[^.!?\n]{0,110}?\bour group(?:['’]s)? (?:own )?brands?\b/iu.exec(page.text)?.[0];
+    if (ownBrands && isContactFreeText(ownBrands) && !/\b(?:rather than|instead of|except)\b/iu.test(ownBrands)) {
+      return { ...source, quote: ownBrands };
+    }
+
+    for (const mention of page.text.matchAll(/\b(?:the|our) ([\p{L}\d][\p{L}\d &'-]{1,50}?) group\b/giu)) {
+      if (!namesOwnGroup(mention[1]!) || !isContactFreeText(mention[0])) continue;
+      const before = page.text.slice(Math.max(0, mention.index - 100), mention.index);
+      const after = page.text.slice(mention.index + mention[0].length, mention.index + mention[0].length + 300);
+      if (/\b(?:(?:dealer|reseller|distributor|supplier|customer|partner) (?:of|for|to)|independent of|not (?:part|a member) of)\s*$/iu.test(before)) continue;
+      const heading = /(?:^|\n)[ \t]*$/u.test(before) && /^[ \t]*(?:\n|$)/u.test(after);
+      const membership = /\bwe (?:belong to|are (?:part|a member|a division|a subsidiary) of)\s*$/iu.test(before);
+      const narrative = /\b(?:we|our)\b/iu.test(after) && /\b(?:manufactur(?:e|es|ed|er|ing)|built|builds?)\b/iu.test(after);
+      if (heading || membership || narrative) return { ...source, quote: mention[0] };
+    }
+  }
+  return undefined;
+}
+
 /** First-party about page speaks as the named manufacturing group and identifies the local sales team. */
 export function websiteGroupMaker(page: CompanyOverviewPage, buyer: BuyerGroupInput, terms: readonly string[],
   declaredParent?: PurchasingGroupEvidence, productPages: readonly CompanyOverviewPage[] = [page]):

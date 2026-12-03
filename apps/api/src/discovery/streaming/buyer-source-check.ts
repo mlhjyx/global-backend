@@ -8,7 +8,8 @@ import type { CompaniesHouseInput, CompaniesHouseOutput } from '../../tools/sour
 import type { DohAnswerCache } from '../../adapters/net-guard';
 import { websiteBuyerLocations, websitePurchasingEvidence, type BuyerSourceEvidence, type BuyerWebsitePage,
   type BuyerSourceStep, type BuyerSourceStepTiming } from './buyer-qualification';
-import { controlledBrand, websiteGroupMaker, websiteGroupBrandForReview, type BuyerGroupInput, type ControlLink } from './buyer-group';
+import { controlledBrand, websiteGroupAffiliation, websiteGroupMaker, websiteGroupBrandForReview,
+  type BuyerGroupInput, type ControlLink } from './buyer-group';
 import { ukLegalNameKey } from './registry-binding';
 import { fetchSalesEvidencePage, type ExtractCompanyWebsiteStreamingInput } from './raw-http-extractor';
 import { ukRegistrationNumber } from './website-registration';
@@ -50,10 +51,15 @@ export interface BuyerSourceCheck {
 
 type MeasureStep = <T>(step: BuyerSourceStep, read: () => Promise<T>) => Promise<T>;
 type ControllerCheck = NonNullable<BuyerSourceEvidence['controllerCheck']>;
+type RegistryEvidence = {
+  chain: ControlLink[];
+  foreignSignificantControl?: BuyerSourceEvidence['foreignSignificantControl'];
+};
 
-async function registryChain(input: BuyerSourceCheck, signal: AbortSignal, chain: ControlLink[], measure: MeasureStep):
-  Promise<'identity_unverified' | 'no_unique_majority' | 'checked'> {
+async function registryChain(input: BuyerSourceCheck, signal: AbortSignal, evidence: RegistryEvidence, measure: MeasureStep):
+  Promise<'identity_unverified' | 'no_unique_majority' | 'checked' | 'unavailable'> {
   const { source, name } = input;
+  const { chain } = evidence;
   const invoke = (args: CompaniesHouseInput, requestSignal = signal) => source.broker.invoke<CompaniesHouseInput, CompaniesHouseOutput>(
     'companies_house.search', args, { workspaceId: source.workspaceId, runId: source.runId,
       correlationId: [source.runId, source.companyId, 'buyer', args.op,
@@ -83,14 +89,19 @@ async function registryChain(input: BuyerSourceCheck, signal: AbortSignal, chain
       () => invoke({ op: 'corporate_controllers', companyNumber: subjectNumber }));
     signal.throwIfAborted();
     const owners = result.data.corporateControllers;
-    if (owners?.length !== 1 || !isContactFreeText(owners[0]!.name)) break;
+    if (!owners) return 'unavailable';
+    const sourceFact = {
+      subjectNumber,
+      url: 'https://find-and-update.company-information.service.gov.uk/company/' + subjectNumber + '/persons-with-significant-control',
+      observedAt: result.provenance?.fetchedAt ?? new Date().toISOString(),
+    };
+    if (!chain.length && result.data.foreignSignificantControl === true) evidence.foreignSignificantControl = sourceFact;
+    if (owners.length !== 1 || !isContactFreeText(owners[0]!.name)) break;
     const owner = owners[0]!;
     const registrationNumber = ukRegistrationNumber(owner.registrationNumber);
     if (registrationNumber && visited.has(registrationNumber)) break;
-    chain.push({ name: owner.name, quote: owner.name, country: 'GB', subjectNumber: number,
-      ...(registrationNumber ? { registrationNumber } : {}),
-      url: 'https://find-and-update.company-information.service.gov.uk/company/' + number + '/persons-with-significant-control',
-      observedAt: result.provenance?.fetchedAt ?? new Date().toISOString() });
+    chain.push({ ...sourceFact, name: owner.name, quote: owner.name, country: 'GB',
+      ...(registrationNumber ? { registrationNumber } : {}) });
     number = registrationNumber;
   }
   return chain.length ? 'checked' : 'no_unique_majority';
@@ -100,7 +111,8 @@ async function registryChain(input: BuyerSourceCheck, signal: AbortSignal, chain
 export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerSourceEvidence> {
   const { source, mayMatchUrl } = input;
   const pages: BuyerWebsitePage[] = [];
-  const chain: ControlLink[] = [];
+  const registryEvidence: RegistryEvidence = { chain: [] };
+  const { chain } = registryEvidence;
   const timings: Partial<Record<BuyerSourceStep, BuyerSourceStepTiming>> = {};
   const running = new Map<BuyerSourceStep, number>();
   const elapsed = (started: number) => Math.min(STREAMING_L1_BUYER_REVIEW_MS, Math.round(performance.now() - started));
@@ -140,13 +152,20 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     const groupManufacturing = pages.map(page => websiteGroupMaker(page, buyer, input.terms, purchasingGroup, pages)).find(Boolean);
     const brand = controlledBrand(buyer, chain, input.terms);
     const groupBrandForReview = pages.map(page => websiteGroupBrandForReview(page, buyer, input.terms)).find(Boolean);
+    const { foreignSignificantControl } = registryEvidence;
+    const groupAffiliation = foreignSignificantControl ? websiteGroupAffiliation(pages, buyer, purchasingGroup) : undefined;
     const operator = websiteBuyerOperator(pages, source.domain, input.name, input.displayName);
+    const hasEvidence = locations.length || purchasingGroup || groupManufacturing || groupBrandForReview ||
+      chain.length || operator || foreignSignificantControl;
     return {
       status: websiteCheck === 'deadline' || registry === 'deadline' ? 'deadline'
-        : locations.length || purchasingGroup || groupManufacturing || groupBrandForReview || chain.length || operator ? 'verified'
+        : hasEvidence ? 'verified'
+        : registry === 'no_unique_majority' ? 'checked_no_majority'
         : !pages.length || groupCheckUnavailable ? 'unavailable' : 'no_evidence',
       locations, purchasingGroup, independentPurchasing, groupManufacturing, groupBrandForReview, groupCheckUnavailable,
       websitePages: pages.map(page => ({ url: page.url, observedAt: page.fetchedAt })), websiteCheck, controllerCheck: registry,
+      ...(foreignSignificantControl ? { foreignSignificantControl } : {}),
+      ...(groupAffiliation ? { websiteGroupAffiliation: groupAffiliation } : {}),
       ...(operator ? { operator } : {}),
       ...(chain.length ? { controlChain: [...chain] } : {}), ...(brand ? { controlledBrand: brand } : {}),
       timings: {
@@ -226,7 +245,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
       return;
     }
     signal.throwIfAborted();
-    controllerCheck = await registryChain(input, signal, chain, measure);
+    controllerCheck = await registryChain(input, signal, registryEvidence, measure);
   }).catch((error: unknown) => {
     controllerCheck = error instanceof WebsiteDeadline ? 'deadline' : 'unavailable';
     throw error;

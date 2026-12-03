@@ -12,7 +12,7 @@ import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
 import type { EntityGraphFact } from '../../shared-facts/entity-graph-types';
 import type { ControlLink } from './buyer-group';
 
-type BuyerSourceStatus = 'verified' | 'no_evidence' | 'unavailable' | 'deadline' | 'limit';
+type BuyerSourceStatus = 'verified' | 'checked_no_majority' | 'no_evidence' | 'unavailable' | 'deadline' | 'limit';
 
 export type BuyerSourceStep = 'queue' | 'retainedPage' | 'home' | 'secondaryPage' |
   'registryReservation' | 'registryName' | 'pscFirst' | 'pscSecond' | 'pscThird' | 'resolve';
@@ -35,6 +35,8 @@ export interface BuyerSourceEvidence {
   readonly websitePages?: readonly { url: string; observedAt: string }[];
   readonly controllerCheck?: 'not_requested' | 'limit' | 'identity_unverified' | 'no_unique_majority' | 'checked' | 'unavailable' | 'deadline';
   readonly controlChain?: readonly ControlLink[];
+  readonly foreignSignificantControl?: { readonly subjectNumber: string; readonly url: string; readonly observedAt: string };
+  readonly websiteGroupAffiliation?: SourcedCompanyFact;
   readonly controlledBrand?: { readonly controller: ControlLink; readonly basis: 'partner_brand' | 'rebranded_site';
     readonly brand: string; readonly product: string };
   readonly groupBrandForReview?: SourcedCompanyFact;

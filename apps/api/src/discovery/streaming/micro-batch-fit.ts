@@ -453,7 +453,9 @@ export async function verifyMatch(result: FitV3Result, icp: FitV3IcpContext, can
   const revised = enforceFitMarket(result, icp, {
     ...candidate, locationEvidence: [...candidate.locationEvidence ?? [], ...buyerSource.locations ?? []],
   });
-  const groupReason = buyerSource.controlledBrand ? '公司型控股方与候选在售目标品类的品牌一致。'
+  const groupReason = buyerSource.foreignSignificantControl && buyerSource.websiteGroupAffiliation
+    ? '工商记录有外国重大持股或表决权，官网亦自述集团归属或销售集团自有品牌，需核实英国主体的独立采购身份。'
+    : buyerSource.controlledBrand ? '公司型控股方与候选在售目标品类的品牌一致。'
     : buyerSource.groupManufacturing ? '候选官网表明其为同品类制造集团的销售主体。'
     : buyerSource.groupBrandForReview ? '候选官网同时采用集团品牌和原经营名称，需核实销售主体归属。'
     : undefined;
