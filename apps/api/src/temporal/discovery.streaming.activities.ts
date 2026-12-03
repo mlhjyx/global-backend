@@ -1,3 +1,5 @@
+import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
+import { admitL0SourceCompanies, hasOnlyLowYieldSources, readL0AdmissionSnapshot, type L0AdmissionSnapshot } from '../discovery/streaming/l0-source-admission';
 import { industrialRetailFilter, consumerRetailReason } from '../discovery/streaming/retail-prefilter';
 import { registryJobTargets } from '../discovery/streaming/registry-binding';
 import { limitWebsiteFit } from '../discovery/streaming/micro-batch-fit';
@@ -29,7 +31,6 @@ import { resolveL1ExtractionWithSharedFacts, l1UnjudgedReason } from '../discove
 import {
   materializeSharedPoolCandidatesInTx,
   recallSharedPoolCandidatesForL0,
-  type L0IcpRecallDescriptor,
 } from '../discovery/streaming/streaming-l0-shared-recall';
 import {
   createSharedFactsHookFromEnv,
@@ -257,85 +258,129 @@ export function createStreamingDiscoveryActivities(deps: {
     ): Promise<{ companyIds: string[] }> {
       await requireRun(args);
 
-      // Step 1 (short read tx): load search-materialized companies & ICP criteria without holding tx across pool/Redis I/O.
-      const { searchCompanies, icp, retailNamesExcluded, screenRetail } = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      const companySelect = { id: true, name: true, domain: true, country: true } as const;
+      const loadQueued = async (tx: Prisma.TransactionClient, snapshot: L0AdmissionSnapshot) => {
+        const companies = await tx.canonicalCompany.findMany({
+          where: { id: { in: snapshot.companyIds } }, select: companySelect,
+        });
+        const byId = new Map(companies.map(company => [company.id, company]));
+        return { ...snapshot, companies: snapshot.companyIds.flatMap(id => byId.get(id) ?? []) };
+      };
+
+      // Keep source identity across merges, so a company also found by another source keeps normal admission.
+      const setup = await deps.prisma.withWorkspace(args.workspaceId, async tx => {
+        const run = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { stats: true } });
+        const snapshot = readL0AdmissionSnapshot(run?.stats);
+        if (snapshot) return { completed: await loadQueued(tx, snapshot) } as const;
+
         const rawRecords = await tx.rawSourceRecord.findMany({
           where: { runId: args.runId, ingestStatus: 'ACCEPTED', ingestVersion: 'raw-source/v2' },
-          select: { id: true },
+          select: { id: true, providerKey: true },
         });
-        const links =
-          rawRecords.length > 0
-            ? await tx.identityLink.findMany({
-                where: { rawRecordId: { in: rawRecords.map((r) => r.id) }, canonicalType: 'company' },
-                select: { canonicalId: true },
-              })
-            : [];
-        const uniqueIds = [...new Set(links.map((l) => l.canonicalId))].slice(0, MAX_STREAMING_L1_COMPANIES);
-        const foundCompanies =
-          uniqueIds.length > 0
-            ? await tx.canonicalCompany.findMany({
-                where: { id: { in: uniqueIds }, status: { not: 'SUPPRESSED' } },
-                select: { id: true, name: true, domain: true, country: true, attributes: true },
-                orderBy: { id: 'asc' },
-              })
-            : [];
-        const icpModel = (tx as { icpDefinition?: { findUnique?: unknown } }).icpDefinition;
-        const foundIcp: L0IcpRecallDescriptor | null =
-          typeof icpModel?.findUnique === 'function'
-            ? await tx.icpDefinition.findUnique({
-                where: { id: args.icpId },
-                select: { name: true, targetMarkets: true, exclusions: true, companyAttributes: true },
-              })
-            : null;
-        const screenRetail = industrialRetailFilter(foundIcp?.companyAttributes);
+        const links = rawRecords.length
+          ? await tx.identityLink.findMany({
+              where: { rawRecordId: { in: rawRecords.map(record => record.id) }, canonicalType: 'company' },
+              select: { rawRecordId: true, canonicalId: true },
+            })
+          : [];
+        const providerByRecord = new Map(rawRecords.map(record => [record.id, record.providerKey]));
+        const sources = new Map<string, Set<string>>();
+        for (const link of links) {
+          const companySources = sources.get(link.canonicalId) ?? new Set<string>();
+          const source = providerByRecord.get(link.rawRecordId);
+          if (source) companySources.add(source);
+          sources.set(link.canonicalId, companySources);
+        }
+        const lowerPriority = (id: string) => Number(hasOnlyLowYieldSources(sources.get(id)));
+        const uniqueIds = [...sources.keys()].sort((a, b) => lowerPriority(a) - lowerPriority(b))
+          .slice(0, MAX_STREAMING_L1_COMPANIES);
+        const foundCompanies = uniqueIds.length
+          ? await tx.canonicalCompany.findMany({
+              where: { id: { in: uniqueIds }, status: { not: 'SUPPRESSED' } },
+              select: { ...companySelect, attributes: true },
+              orderBy: { id: 'asc' },
+            })
+          : [];
+        const icp = await tx.icpDefinition.findUnique({
+          where: { id: args.icpId },
+          select: { name: true, targetMarkets: true, exclusions: true, companyAttributes: true },
+        });
+        const screenRetail = industrialRetailFilter(icp?.companyAttributes);
         let retailNamesExcluded = 0;
         const searchCompanies: typeof foundCompanies = [];
+        foundCompanies.sort((a, b) => lowerPriority(a.id) - lowerPriority(b.id));
         for (const company of foundCompanies) {
           if (screenRetail && consumerRetailReason(company.name)) { retailNamesExcluded++; continue; }
-          if (inactiveRegisteredCompany(company.attributes) || searchCompanies.some((prior) => samePurchasingCompany(company, prior))) continue;
+          if (inactiveRegisteredCompany(company.attributes) || searchCompanies.some(prior => samePurchasingCompany(company, prior))) continue;
           searchCompanies.push(company);
-          if (searchCompanies.length === MAX_STREAMING_L1_COMPANIES) break;
         }
-        return { searchCompanies, icp: foundIcp, retailNamesExcluded, screenRetail };
+        return { searchCompanies, sources, lowerPriority, icp, retailNamesExcluded, screenRetail } as const;
       });
 
-      // Step 2 (OUTSIDE tx): recall Track A shared-pool candidates so pgReader/Redis never nest inside withWorkspace.
-      const recalledCandidates = await recallSharedPoolCandidatesForL0({
-        icp,
-        existingCompanies: searchCompanies,
-        maxTotalCompanies: MAX_STREAMING_L1_COMPANIES,
-        sharedFacts,
-      });
+      let queue: Awaited<ReturnType<typeof loadQueued>>;
+      if (setup.completed) {
+        queue = setup.completed;
+      } else {
+        const admission = await admitL0SourceCompanies({
+          companies: setup.searchCompanies,
+          sources: setup.sources,
+          prisma: deps.prisma,
+          broker: deps.broker,
+          workspaceId: args.workspaceId,
+          runId: args.runId,
+          signal: Context.current().cancellationSignal,
+        });
+        const recalled = await recallSharedPoolCandidatesForL0({
+          icp: setup.icp,
+          existingCompanies: admission.companies,
+          maxTotalCompanies: MAX_STREAMING_L1_COMPANIES,
+          sharedFacts,
+        });
+        const eligibleRecall = setup.screenRetail
+          ? recalled.filter(candidate => !consumerRetailReason(candidate.profile.legalName ?? ''))
+          : recalled;
 
-      const eligibleRecall = screenRetail ? recalledCandidates.filter(c => !consumerRetailReason(c.profile.legalName ?? '')) : recalledCandidates;
-      // Step 3 (bounded tx, 30s timeout, zero nested pool/Redis I/O): suppression-locked materialization + job enqueue.
-      const { companies, sharedPoolRecalledCount } = await deps.prisma.withWorkspace(
-        args.workspaceId,
-        async (tx) => {
+        queue = await deps.prisma.withWorkspace(args.workspaceId, async tx => {
+          if (eligibleRecall.length) await lockWorkspaceSuppressionPolicy(tx, args.workspaceId);
+          await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
+          const run = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { stats: true } });
+          const cached = readL0AdmissionSnapshot(run?.stats);
+          if (cached) return loadQueued(tx, cached);
           const materialized = await materializeSharedPoolCandidatesInTx({
             tx,
             workspaceId: args.workspaceId,
-            existingCompanies: searchCompanies,
+            existingCompanies: admission.companies,
             recalledCandidates: eligibleRecall,
             maxTotalCompanies: MAX_STREAMING_L1_COMPANIES,
           });
-          const mergedIds = materialized.companies.map((c) => c.id);
-          if (mergedIds.length > 0) {
+          const companies = [...materialized.companies].sort((a, b) =>
+            setup.lowerPriority(a.id) - setup.lowerPriority(b.id));
+          const snapshot: L0AdmissionSnapshot = {
+            companyIds: companies.map(company => company.id),
+            sharedPoolRecalledCount: materialized.sharedPoolRecalledCount,
+            retailNamesExcluded: setup.retailNamesExcluded + recalled.length - eligibleRecall.length,
+          };
+          if (snapshot.companyIds.length) {
             await tx.discoveryCompanyJob.createMany({
-              data: mergedIds.map((companyId) => ({
-                workspaceId: args.workspaceId,
-                runId: args.runId,
-                canonicalCompanyId: companyId,
-                stage: 'queued',
+              data: snapshot.companyIds.map(companyId => ({
+                workspaceId: args.workspaceId, runId: args.runId, canonicalCompanyId: companyId, stage: 'queued',
               })),
               skipDuplicates: true,
             });
           }
-          return materialized;
-        },
-        { timeout: 30_000 },
-      );
-      const companyIds = companies.map((c) => c.id);
+          const stats = isPlainRecord(run?.stats) ? run.stats : {};
+          await tx.discoveryRun.update({
+            where: { id: args.runId },
+            data: { stats: {
+              ...stats,
+              l0_source_admission: admission.stats,
+              l0_admission_snapshot: snapshot,
+            } as unknown as Prisma.InputJsonValue },
+          });
+          return { ...snapshot, companies };
+        }, { timeout: 30_000 });
+      }
+      const { companies, companyIds, sharedPoolRecalledCount, retailNamesExcluded } = queue;
 
       // Step 4 (OUTSIDE tx): inspect L0 cooldown/shared-fact advisories via pgReader/Redis without holding a tx.
       const l0Advisories =
@@ -382,7 +427,7 @@ export function createStreamingDiscoveryActivities(deps: {
           await tx.discoveryRun.update({
             where: { id: args.runId },
             data: {
-              stats: { ...nextStats, l0_consumer_retail_filtered: retailNamesExcluded + recalledCandidates.length - eligibleRecall.length } as Prisma.InputJsonValue,
+              stats: { ...nextStats, l0_consumer_retail_filtered: retailNamesExcluded } as Prisma.InputJsonValue,
               phases: { ...phases, l0DoneAt: now, l1StartedAt: now } as unknown as Prisma.InputJsonValue,
             },
           });

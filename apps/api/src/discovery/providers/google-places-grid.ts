@@ -1,4 +1,4 @@
-import { anchorProductSearch, hasProductTerm, hasSolarProduct, productSearchAnchors, productTerms, readProductIntent, withProductIntent, type ProductIntent } from '../product-intent';
+import { anchorProductSearch, hasProductTerm, hasSolarProduct, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent, type ProductIntent } from '../product-intent';
 /**
  * Google Maps Places API「目标国重点城市 × 行业类目」多语种网格规划器（纯函数，无 I/O）。
  *
@@ -280,6 +280,14 @@ export function resolveGooglePlacesCoverageFill(input: {
   return { cities, keywords: localizedBaseCategoryTerms(query, searchLanguageFor(query)) };
 }
 
+function broadPlacesCategories(query: Pick<CompanyDiscoveryQuery, 'filters'>): string[] {
+  const words = (term: string) => term.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  const modifiers = new Set(readProductIntent(query.filters).confirmed_products.flatMap(term => words(term).slice(0, -1)));
+  // The validated category sharing fewer modifiers with the confirmed SKU is usually broader.
+  const specificity = (term: string) => words(term).slice(0, -1).filter(word => modifiers.has(word)).length;
+  return productCategorySearchTerms(query).sort((a, b) => specificity(a) - specificity(b));
+}
+
 function localizedBaseCategoryTerms(
   query: Pick<CompanyDiscoveryQuery, 'keywords' | 'filters'>,
   language: SearchLanguage,
@@ -298,19 +306,23 @@ function localizedBaseCategoryTerms(
     ...stringList(filters.sub_industry),
     ...stringList(filters.product),
   ].filter((term) => !hasSolarProduct([term]) && !EPC_SIGNAL_RE.test(term));
-  const buyerRoles = tradeRoleTerms(tradeRoleFor(query), language);
+  const tradeRole = tradeRoleFor(query);
+  const buyerRoles = tradeRoleTerms(tradeRole, language);
   const roleTerm = buyerRoles[0];
   const scoped = filters.buyer_segment === 'oem_integrator' || filters.buyer_segment === 'end_user';
+  const englishDistribution = language === 'en' && tradeRole === 'distributor' && !scoped;
+  const preferredCategories = englishDistribution ? broadPlacesCategories(query) : [];
   const keywords = (query.keywords ?? []).filter((term) => term.split(/\s+/u).length <= 6);
   const usable = !anchors.length
     ? searchableTerms(legacyTerms, language)
     : scoped || (language !== 'en' && filters.buyer_segment !== 'application_channel')
       ? productTerms([...keywords, ...anchors])
-      : productTerms([...anchors, ...keywords]);
+      : productTerms([...preferredCategories, ...anchors, ...keywords]);
   const deduped: string[] = [];
   for (const raw of usable) {
-    const candidate =
-      roleTerm && !hasProductTerm(raw, buyerRoles)
+    const candidate = englishDistribution
+      ? `${raw.replace(/(?:\s+(?:supplier|distributor|wholesaler|dealer|importer|reseller|stockist)s?)+$/iu, '')} supplier distributor`
+      : roleTerm && !hasProductTerm(raw, buyerRoles)
         ? `${raw} ${roleTerm}`
         : raw;
     if (!deduped.some((existing) => existing.toLowerCase() === candidate.toLowerCase())) {
