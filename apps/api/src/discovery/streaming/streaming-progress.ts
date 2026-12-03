@@ -87,6 +87,7 @@ export interface StreamingL1EvidenceInsufficient {
   readonly total: number;
   readonly reasons: Record<
     | 'L1_DOMAIN_UNRESOLVED'
+    | 'L1_DOMAIN_LOOKUP_TIMEOUT'
     | 'L1_WEBSITE_UNAVAILABLE'
     | 'L1_REGISTRY_UNVERIFIED'
     | 'L1_REGISTRY_INACTIVE'

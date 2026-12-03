@@ -1,5 +1,5 @@
 import { buyerSegment, type BuyerSegment } from './buyer-segments';
-import type { DiscoveryResult, RateLimitDeferrals } from './provider-contract';
+import type { DiscoveryResult, RateLimitDeferrals, RegistryProfileStatus } from './provider-contract';
 import type { DiscoveryQuerySkipReason } from './discovery-query-skip';
 import { DIRECTORY_SKIP_CODES } from './execution-envelope';
 
@@ -23,6 +23,7 @@ export interface SourceLoss {
   zeroYield: ReasonCounts;
   abandoned: ReasonCounts;
   rateLimitDeferrals: RateLimitDeferrals;
+  registryProfiles?: Partial<Record<RegistryProfileStatus, number>>;
 }
 export interface QueryLoss {
   abandonedQueries: number;
@@ -70,6 +71,13 @@ function addDeferrals(row: SourceLoss, reported: RateLimitDeferrals): void {
 
 export function recordProviderLoss(row: SourceLoss, result: DiscoveryResult): void {
   if (result.rateLimitDeferrals) addDeferrals(row, result.rateLimitDeferrals);
+  if (row.providerKey === 'companies_house_registry' && result.resultCapture?.stage === 'REGISTRY_SIC_REVIEW') {
+    const counts = row.registryProfiles ??= {};
+    for (const item of result.resultCapture.items) {
+      const status = item.registryProfile?.status;
+      if (status) counts[status] = (counts[status] ?? 0) + 1;
+    }
+  }
   if (row.providerKey === 'directory') {
     for (const code of DIRECTORY_SKIP_CODES) {
       const count = result.directorySkips?.[code] ?? 0;

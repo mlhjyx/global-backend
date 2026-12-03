@@ -117,6 +117,10 @@ export interface DiscoveryOptions {
   captureProviderResults?: boolean;
   /** Activity-local time available for discovery work. Zero also signals cancellation. */
   remainingQueryMs?: () => number;
+  /** Tenant Activity atomically claims one optional Companies House profile for this run. */
+  reserveRegistryProfile?: (companyNumber: string) => Promise<'reserved' | 'duplicate' | 'limit' | 'closed'>;
+  /** Controlled seller classification from the run's company profile. */
+  sellerIndustryCode?: string | null;
   /** Trusted activity-side raw admission check; never sourced from model filters. */
   sourcePolicyCheck?: (sourceUrl: string) => Readonly<{ allowed: boolean; reasonCode?: string }>;
   /** Source Registry 中被 SUSPENDED 的域名 —— 适配器必须在爬取前跳过（DAT-011）。 */
@@ -202,13 +206,24 @@ export interface DiscoveryProviderResultItem {
   country?: string;
   recordIndex?: number;
   ruleCode?: string;
+  registryProfile?: {
+    companyNumber: string;
+    sicCodes: readonly string[];
+    status: RegistryProfileStatus;
+  };
 }
+
+export type RegistryProfileStatus =
+  | 'REGISTRY_SIC_IRRELEVANT' | 'REGISTRY_SIC_KEPT' | 'REGISTRY_SIC_MISSING' | 'REGISTRY_SIC_MIXED'
+  | 'REGISTRY_PROFILE_FAILED' | 'REGISTRY_PROFILE_TIMEOUT' | 'REGISTRY_PROFILE_WINDOW_EXPIRED'
+  | 'REGISTRY_PROFILE_RUN_LIMIT' | 'REGISTRY_PROFILE_ALREADY_ATTEMPTED' | 'REGISTRY_PROFILE_NOT_RESERVED'
+  | 'REGISTRY_PROFILE_NUMBER_UNSUPPORTED' | 'REGISTRY_SIC_NOT_APPLICABLE';
 
 export interface DiscoveryResult {
   records: ProviderCompanyRecord[];
   costCents: number;
   resultCapture?: {
-    stage: 'PUBLIC_WEB_SEARCH' | 'PLACES_PROJECTED' | 'PLACES_PARTIAL';
+    stage: 'PUBLIC_WEB_SEARCH' | 'PLACES_PROJECTED' | 'PLACES_PARTIAL' | 'REGISTRY_SIC_REVIEW';
     items: readonly DiscoveryProviderResultItem[];
   };
   /** Optional closed lineage for providers that advertise the v1 capability. */

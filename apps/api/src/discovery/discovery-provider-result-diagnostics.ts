@@ -3,6 +3,7 @@ import type { PrismaService } from '../prisma/prisma.service';
 import { canonicalDomain } from './canonical-domain';
 import type { DiscoveryProviderResultItem, DiscoveryResult } from './provider-contract';
 import { isProviderCompanyName } from './raw-source-provider-normalizer';
+import { CH_COMPANY_SEARCH_URL } from '../adapters/companies-house';
 
 const DAY_MS = 86_400_000;
 const MAX_CAPTURE_ITEMS = 2000;
@@ -74,8 +75,16 @@ export async function persistDiscoveryProviderResults(
           const record = item.recordIndex === undefined ? undefined : result.records[item.recordIndex];
           const disposition = item.recordIndex === undefined ? undefined : dispositions[item.recordIndex];
           const domain = canonicalDomain(item.domain ?? record?.domain);
-          const sourceDomain = canonicalDomain(record?.provenance?.sourceUrl);
+          const registry = providerKey === 'companies_house_registry' ? item.registryProfile : undefined;
+          const sourceDomain = canonicalDomain(record?.provenance?.sourceUrl ?? (registry ? CH_COMPANY_SEARCH_URL : undefined));
           const country = (record?.country ?? item.country)?.trim().toUpperCase();
+          const rule = item.ruleCode ?? disposition?.ruleCode ?? registry?.status ?? null;
+          // Capture rows have no JSON column. Keep the rule first, then the
+          // public registration number and SICs in the same expiring row.
+          const registryRule = registry && rule && /^[A-Z][A-Z0-9_]{0,63}$/u.test(rule)
+            && /^[A-Z0-9]{1,12}$/u.test(registry.companyNumber)
+            ? `${rule}:${registry.companyNumber}:${registry.sicCodes.filter(code => /^\d{5}$/u.test(code)).slice(0, 5).join(',')}`
+            : rule;
           // Retain the search-engine ranking without copying a name inferred from mixed evidence.
           const mixedName = item.requestSource !== 'supplementary' &&
             ((domain !== null && supplementalDomains.has(domain)) ||
@@ -90,7 +99,7 @@ export async function persistDiscoveryProviderResults(
             domain,
             sourceOrigin: !domain && sourceDomain ? `https://${sourceDomain}` : null,
             country: country && /^[A-Z]{2}$/u.test(country) ? country : null,
-            ruleCode: item.ruleCode ?? disposition?.ruleCode ?? null,
+            ruleCode: registryRule,
             rawRecordId: disposition?.rawRecordId ?? null,
             rawInserted: disposition?.rawInserted ?? false,
             // Supplemental public-web results can derive from Google Places.

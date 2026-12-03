@@ -677,8 +677,8 @@ export const openFdaSearchTool: Tool<OpenFdaSearchInput, OpenFdaSearchOutput> =
   };
 
 export type CompaniesHouseInput =
-  | { op: "search"; query: string; limit?: number }
-  | { op: "profile"; companyNumber: string }
+  | { op: "search"; query: string; limit?: number; boundedRegistryDiscovery?: true }
+  | { op: "profile"; companyNumber: string; boundedRegistryDiscovery?: true }
   | { op: "officers"; companyNumber: string; limit?: number };
 export interface CompaniesHouseOutput {
   companies?: ChCompanyHit[];
@@ -725,14 +725,16 @@ export const companiesHouseSearchTool: Tool<
   execute: async (input, ctx) => {
     const beforeRequest = beforeExternalRequest(ctx);
     if (input.op === "profile") {
-      const profile = await getCompanyProfile(input.companyNumber, { beforeRequest, signal: ctx.signal });
+      const profile = await getCompanyProfile(input.companyNumber, {
+        beforeRequest, signal: ctx.signal, boundedRegistryDiscovery: input.boundedRegistryDiscovery,
+      });
       return { data: profile ? { profile } : {}, costCents: 0 };
     }
     if (input.op === "search") {
       return {
         data: {
           companies: await searchCompanies(input.query, input.limit, {
-            beforeRequest, signal: ctx.signal,
+            beforeRequest, signal: ctx.signal, boundedRegistryDiscovery: input.boundedRegistryDiscovery,
           }),
         },
         costCents: 0,

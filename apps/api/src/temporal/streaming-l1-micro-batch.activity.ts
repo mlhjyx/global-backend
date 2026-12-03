@@ -14,6 +14,9 @@ import type { ModelGateway } from '../model-gateway/model-gateway';
 import type { RuntimeTelemetry } from '../model-runtime/types';
 import type { ExecutionBroker } from '../tools/tool-contract';
 import type { HttpFirstCachePort } from '../adapters/http-first-fetch';
+import { SearxngLookupUnavailable } from '../adapters/searxng';
+import { L1_DOMAIN_LOOKUP_UNAVAILABLE } from '../runtime/domain-lookup-timing';
+import { recordL1DomainLookup } from './streaming-l1-outcome';
 import { companyMayBeMaterialized, companyMayUseExternalProcessing, companyMayUseExternalProcessingMany } from '../discovery/company-suppression-gate';
 import { upsertLeadFit } from '../discovery/fit-judge';
 import { appendRunEvent } from '../discovery/run2/run-events';
@@ -375,6 +378,7 @@ async function extractSingleCompanyForMicroBatch(params: {
       // Release the HTTP fetch slot as soon as website extraction completes so LLM calls
       // do not hold network concurrency slots.
       releaseFetch();
+      await recordL1DomainLookup(deps.prisma, { workspaceId, runId, companyId: company.id }, stages.domainLookup);
     }
 
     if (resolved.duplicate) return null;
@@ -384,7 +388,7 @@ async function extractSingleCompanyForMicroBatch(params: {
         isImportedBuyer = isImportedBuyer || await deps.prisma.withWorkspace(workspaceId, tx => deps.detectImportedBuyer(tx, company.id, company.attributes));
       }
     }
-    const skipReason = l1UnjudgedReason(resolved.evidenceLimit);
+    const skipReason = l1UnjudgedReason(resolved.evidenceLimit, resolved.domainLookupTimedOut);
     if (skipReason) {
       await deps.prisma.withWorkspace(workspaceId, tx => tx.discoveryCompanyJob.updateMany({
         where: { runId, canonicalCompanyId: company.id, verdictDeep: null },
@@ -838,11 +842,13 @@ export async function processStreamingL1MicroBatchHelper(
       if (!timedOut && isExecutionControlError(error)) throw error;
       deps.throwIfCancelled();
       if (!timedOut) failedCount++;
+      const code = timedOut ? 'L1_TIMEOUT'
+        : error instanceof SearxngLookupUnavailable ? L1_DOMAIN_LOOKUP_UNAVAILABLE : 'L1_EXTRACTION_FAILED';
       await deps.prisma.withWorkspace(args.workspaceId, async tx => {
         const targets = await registryJobTargets(tx, args.runId, [company.id]);
         await tx.discoveryCompanyJob.updateMany({
           where: { runId: args.runId, canonicalCompanyId: { in: targets }, verdictDeep: null },
-          data: { stage: timedOut ? 'skipped' : 'failed', lastErrorCode: timedOut ? 'L1_TIMEOUT' : 'L1_EXTRACTION_FAILED', finishedAt: new Date() },
+          data: { stage: timedOut ? 'skipped' : 'failed', lastErrorCode: code, finishedAt: new Date() },
         });
       });
     }

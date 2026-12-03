@@ -227,6 +227,7 @@ export const searxngSearchTool: Tool<
         30_000,
         ctx?.workspaceId,
         ctx?.signal,
+        ctx?.onDomainLookupPhase,
       );
       return { data: { results: durableSearxResults(results, input.summaryDomain) }, costCents: 0 };
     } catch (error) {
