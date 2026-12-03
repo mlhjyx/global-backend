@@ -69,7 +69,7 @@ async function registryChain(input: BuyerSourceCheck, signal: AbortSignal, chain
   return chain.length ? 'checked' : 'no_unique_majority';
 }
 
-/** At most two first-party pages. A missing/slow second source cannot erase a completed check. */
+/** At most two first-party pages. Keep observations for audit when the optional check expires. */
 export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerSourceEvidence> {
   const { source, mayMatchUrl } = input;
   const pages: CompanyOverviewPage[] = input.page && companyWebsiteSource(input.page.url, source.domain) &&
@@ -101,6 +101,14 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
   for (const result of [site, registry]) {
     if (result.status === 'rejected' && isExecutionControlError(result.reason)) throw result.reason;
   }
+  const siteExpired = site.status === 'rejected' && site.reason instanceof WebsiteDeadline;
+  const registryExpired = registry.status === 'rejected' && registry.reason instanceof WebsiteDeadline;
+  const audit: Pick<BuyerSourceEvidence, 'websitePages' | 'websiteCheck' | 'controllerCheck'> = {
+    websitePages: pages.map(page => ({ url: page.url, observedAt: page.fetchedAt })),
+    websiteCheck: siteExpired ? 'deadline' : fetched ? 'fetched' : pages.length ? 'retained' : 'unavailable',
+    controllerCheck: registryExpired ? 'deadline' : registry.status === 'rejected' ? 'unavailable' : controllerCheck,
+  };
+  if (siteExpired || registryExpired) return { status: 'deadline', ...audit };
   const groupCheckUnavailable = input.verifyGroup && (registry.status === 'rejected' || site.status === 'rejected');
   const buyer: BuyerGroupInput = { ...input, domain: source.domain,
     products: [...input.products ?? [], ...input.terms.filter(term => pages.some(page => hasProductTerm(page.text, [term])))],
@@ -114,9 +122,6 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
   return { status: locations.length || purchasingGroup || groupManufacturing || chain.length ? 'verified'
       : !pages.length || groupCheckUnavailable ? 'unavailable' : 'no_evidence',
     locations, purchasingGroup, independentPurchasing, groupManufacturing, groupCheckUnavailable,
-    websiteCheck: fetched ? 'fetched' : site.status === 'rejected' && site.reason instanceof WebsiteDeadline ? 'deadline'
-      : pages.length ? 'retained' : 'unavailable',
-    websitePages: pages.map(page => ({ url: page.url, observedAt: page.fetchedAt })),
-    controllerCheck: registry.status === 'rejected' ? 'unavailable' : controllerCheck,
+    ...audit,
     ...(chain.length ? { controlChain: [...chain] } : {}), ...(brand ? { controlledBrand: brand } : {}) };
 }

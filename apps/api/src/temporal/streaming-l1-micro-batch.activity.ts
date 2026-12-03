@@ -834,7 +834,8 @@ export async function processStreamingL1MicroBatchHelper(
           searchSales: (usedUrls, productGap) =>
             stages.measure('sales', () => searchSalesEvidence(scope, candidate.profile, icp, reserve, mayMatchUrl, usedUrls,
               navigation, productGap, qualificationTerms)),
-          ...(distributorIcp ? { verifyBuyerSource: signal => stages.measure('buyerEvidence', () =>
+          ...(distributorIcp ? { remainingCompanyBudgetMs: () => stages.remainingBudgetMs(),
+            verifyBuyerSource: signal => stages.measure('buyerEvidence', () =>
             checkBuyerSources({ source: { ...scope, signal, authorizeExternalAction: authorizeBuyerRead,
                 homepageUrl: candidate.profile.homepageUrl ?? undefined },
               ...buyer, number: companyRegistration(company.attributes), page: candidate.buyerPage ?? candidate.rawEvidence?.overviewPage,

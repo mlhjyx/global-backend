@@ -22,7 +22,7 @@ export interface BuyerSourceEvidence {
   readonly groupCheckUnavailable?: boolean;
   readonly websiteCheck?: 'retained' | 'fetched' | 'unavailable' | 'deadline';
   readonly websitePages?: readonly { url: string; observedAt: string }[];
-  readonly controllerCheck?: 'not_requested' | 'limit' | 'identity_unverified' | 'no_unique_majority' | 'checked' | 'unavailable';
+  readonly controllerCheck?: 'not_requested' | 'limit' | 'identity_unverified' | 'no_unique_majority' | 'checked' | 'unavailable' | 'deadline';
   readonly controlChain?: readonly ControlLink[];
   readonly controlledBrand?: { readonly controller: ControlLink; readonly basis: 'partner_brand' | 'rebranded_site';
     readonly brand: string; readonly product: string };
