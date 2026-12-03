@@ -305,6 +305,10 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
           description: '相邻设备和配套应用，用目标市场语言写出，例如英国冷水机的应用写 laser equipment。用于寻找配售产品的设备商。',
         })),
         trade_side: MODEL_FACT_VALUE,
+        installation_delivery: boundedString(40, {
+          enum: ['site_installed_unit', 'component_or_plug_in', 'unknown'],
+          description: '已确认产品的交付方式。site_installed_unit：独立运行的整机，惯例由供货方或其渠道在客户现场安装、接驳水电气管路或建筑系统并调试后交付，例如锅炉、冷却塔、发电机组。component_or_plug_in：装进其他设备、电柜或系统里的部件，或买回插电即用的设备，例如传感器、阀门、控制模块、手持工具。判断不了填 unknown。填 site_installed_unit 时，不要把供货并安装该类整机的工程安装公司写进排除项。',
+        }),
       }, [], { description: '目标公司属性：行业/规模/地区/技术等' }),
       pain_points: boundedArray(8, boundedString(2000)),
       trigger_signals: boundedArray(8, boundedString(2000),),

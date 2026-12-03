@@ -62,6 +62,7 @@ const ICP_ATTRIBUTE_KEYS = [
   "end_markets",
   "product",
   "trade_side",
+  "installation_delivery",
 ] as const;
 const QUERY_FILTER_KEYS = [
   "industry",

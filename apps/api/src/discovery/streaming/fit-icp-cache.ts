@@ -1,4 +1,4 @@
-import { profileBuyerSegments, SEGMENT_EVIDENCE } from '../buyer-segments';
+import { INSTALLATION_CHANNEL_EVIDENCE, installationChannelEnabled, profileBuyerSegments, SEGMENT_EVIDENCE } from '../buyer-segments';
 import { createHash } from 'node:crypto';
 import Redis, { type RedisOptions } from 'ioredis';
 import {
@@ -113,6 +113,7 @@ export function computeIcpVersionHash(icp: FitV3IcpContext): string {
   const segments = profileBuyerSegments(icp.companyAttributes);
   const canonical = canonicalizeForHash({
     ...(segments.length ? { segmentEvidence: segments.map(segment => SEGMENT_EVIDENCE[segment]) } : {}),
+    ...(installationChannelEnabled(icp.companyAttributes) ? { installationEvidence: INSTALLATION_CHANNEL_EVIDENCE } : {}),
     name: icp.name,
     targetMarkets: icp.targetMarkets ?? [],
     exclusions: icp.exclusions ?? [],

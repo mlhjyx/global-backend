@@ -1,5 +1,5 @@
 import type { PlanQueryShape } from './icp-to-cpv';
-import { productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent } from './product-intent';
+import { hasSolarProduct, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent } from './product-intent';
 import { searchableTerms, searchLanguageFor, type SearchLanguage } from './search-localization';
 
 export const SEGMENT_EVIDENCE = {
@@ -34,6 +34,24 @@ export function profileBuyerSegments(attributes: unknown): BuyerSegment[] {
   if (Array.isArray(buyer.selected_roles)) return segmentsForSelectedRoles(productTerms(buyer.selected_roles));
   // Older ICPs merged inferred roles into target_roles. Only recover their primary channel role.
   return segmentsForSelectedRoles(productTerms(buyer.trade_side)).filter(s => s === 'product_channel' || s === 'application_channel');
+}
+
+/**
+ * Installation companies are a channel of the product-channel segment, not a fifth segment: the segment
+ * key is an API enum. `icp.design` marks a standalone unit installed and commissioned on site; a buyer
+ * may also select installer or EPC beside a distributor role. Solar keeps its own installer and EPC path.
+ */
+export const INSTALLATION_CHANNEL_EVIDENCE = '工程安装渠道：本画像的目标产品需要现场安装。官网用第一方原文明确写明供货并安装（或销售）目标品类整机的工程安装公司，属于目标渠道，不要求列出第三方品牌、库存或报价。只写安装、没写供货或销售的，只做维修、保养、升级、应急抢修的，给 weak。以租赁为主、或者目标品类只卖自有品牌整机的，不是目标买家。安装对象必须是确认产品或其直接同义品，用途要一致：同名设备的楼宇暖通或民用版本与工业版本分开判断。本口径优先于画像排除项里对承包商的笼统表述。直接制造同类整机的同行仍按同行排除。';
+
+const INSTALLER_ROLE = /\b(?:installers?|installation|epc|contractors?)\b|安装|工程总包/iu;
+
+export function installationChannelEnabled(attributes: unknown): boolean {
+  const attrs = (attributes ?? {}) as Record<string, unknown>;
+  const products = readProductIntent(attrs).confirmed_products;
+  if (!products.length || hasSolarProduct(products) || !profileBuyerSegments(attrs).includes('product_channel')) return false;
+  if (attrs.installation_delivery === 'site_installed_unit') return true;
+  const buyer = attrs.buyer_spec as { selected_roles?: unknown } | undefined;
+  return productTerms(buyer?.selected_roles).some(role => INSTALLER_ROLE.test(role.replace(/[_-]/gu, ' ')));
 }
 
 const SEGMENT_TRADE_SIDE: Record<BuyerSegment, string> = {

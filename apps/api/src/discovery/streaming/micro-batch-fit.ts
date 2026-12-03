@@ -13,8 +13,9 @@ import { TenantConcurrencySemaphore } from '../../runtime/tenant-concurrency-sem
 import { hasProductTerm, readProductIntent } from '../product-intent';
 import { companyWebsiteSource } from '../website-profile/company-overview';
 import { hasTargetMarketEvidence, targetCountryCodes, type CompanyLocationEvidence } from './qualification-evidence';
-import { channelWeak, hasOwnBrandSignal, isCompanyBrand, riskyChannelRole, statesOwnBrandOnly,
+import { channelWeak, hasOwnBrandSignal, INSTALLATION_REVIEW_ROLES, isCompanyBrand, riskyChannelRole, statesOwnBrandOnly,
   supportsIndependentTargetSale, supportsTargetSale, targetsDistributors, type BuyerSourceEvidence } from './buyer-qualification';
+import { installationChannelEnabled } from '../buyer-segments';
 import { getTask } from '../../ai-tasks/task-registry';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
@@ -187,7 +188,9 @@ export function buildMicroBatchFitSystemPrompt(icp: FitV3IcpContext): string {
     '你将收到同一租户 ICP 下的多份客观企业档案（最多 20 家，已去 PII）。请逐家严格按两层口径输出客观评分（0-100）、三项布尔硬门标志与 verdict（match | weak | uncertain | mismatch）。',
     '硬边界：',
     '- 绝不因买家档案未提及卖方细分技术参数而降判或判 mismatch；',
-    '- 直接竞争的目标产品制造商标 peer_exclusion_hit；无关行业只标 industry_track_pass=false，纯服务只标 buyer_role_pass=false。兼售目标设备的安装或维修商按转售证据判断；',
+    installationChannelEnabled(icp.companyAttributes)
+      ? '- 直接竞争的目标产品制造商标 peer_exclusion_hit；无关行业只标 industry_track_pass=false。本画像含工程安装渠道：供货并安装目标整机的安装公司按渠道买家判断；只安装、只维修保养目标整机的给 weak，buyer_role_pass=true 且 role_status=unclear；以租赁为主或目标品类只卖自有品牌整机的给 mismatch 且 role_status=fail；'
+      : '- 直接竞争的目标产品制造商标 peer_exclusion_hit；无关行业只标 industry_track_pass=false，纯服务只标 buyer_role_pass=false。兼售目标设备的安装或维修商按转售证据判断；',
     '- 明确高质量买家给 match 且 score>=75；信息模糊/边界给 weak 或 uncertain 且 score 落在 45-74 供强模型复核；',
     '- role_status 与 business_model_status 分别填 pass / fail / unclear。明确反证才填 fail；仅维修或品牌列表无法证实整机转售时填 unclear。明确制造同行、错行业仍按硬门排除。历史引文仅作补充，当前材料有矛盾时不能依靠旧说法通过。材料须证明本画像目标产品与买方关系，品牌并列不是分销证明。',
     '- 每条输出必须携带精确对应的 index 与一句简明中文 reason。',
@@ -494,6 +497,8 @@ export async function runMicroBatchStreamingFit(
 
   const terms = fitProductTerms(input.icp);
   const distributionTerms = qualificationProductTerms(input.icp);
+  const installationIcp = distributionTerms.length > 0 && targetsDistributors(input.icp) &&
+    installationChannelEnabled(input.icp.companyAttributes);
   const applications = readProductIntent(input.icp.companyAttributes).adjacent_applications;
   const applicationTerms = applications.flatMap(application => {
     const qualifier = application.match(/^[a-z]{5,}(?=\s)/iu)?.[0];
@@ -706,12 +711,23 @@ export async function runMicroBatchStreamingFit(
         const evidenceRequired = roleConflict || ungroundedMatch;
         const catalogue = hasDistributorCatalogue([...salesPages, ...(search?.page ? [search.page] : [])], p.domain, distributionTerms);
         const confirmedSupply = catalogue || citations.some(citation => supportsTargetSale(citation, distributionTerms, roleConflict));
-        const verifyIndependentSupply = evidenceEligible && roleConflict && p.tradeRole === 'service_provider' &&
+        // Installation-channel ICPs let the strong judge decide how an installer or service company that names the
+        // unit deals in it, unless resale is already proven. This replaces the service-provider supply check for them.
+        const installationReview = installationIcp && evidenceEligible && INSTALLATION_REVIEW_ROLES.has(p.tradeRole) &&
+          hasProductTerm(described, distributionTerms) && !catalogue &&
+          !citations.some(citation => supportsIndependentTargetSale(citation, distributionTerms));
+        const verifyIndependentSupply = !installationReview && evidenceEligible && roleConflict && p.tradeRole === 'service_provider' &&
           !catalogue && !citations.some(citation => supportsIndependentTargetSale(citation, distributionTerms));
         if (evidenceEligible && fastVerdict === 'match' && evidenceRequired &&
             (verifyIndependentSupply || !confirmedSupply || ownBrand || p.ownManufacturing || manufacturingCodes.length > 0)) {
           needsEscalation = true;
         }
+        if (installationReview && (!fastItem || (fastItem.industry_track_pass && !fastItem.peer_exclusion_hit))) {
+          needsEscalation = true;
+        }
+        const ownBrandEvidence = installationReview && (ownBrand ||
+          salesPages.some(page => statesOwnBrandOnly(page.text, distributionTerms)) ||
+          ((p.ownManufacturing === true || manufacturingCodes.length > 0) && hasProductTerm(described, distributionTerms)));
         if (needsEscalation) {
           escalatedCount += 1;
           escalated = true;
@@ -731,7 +747,8 @@ export async function runMicroBatchStreamingFit(
               salesPages: [...(search?.page ? [search.page] : []), ...(entry.candidate.rawEvidence?.salesPages ?? [])],
               partnerBrands: p.partnerBrands,
             },
-            ...(channelIcp ? { distributionReview: { terms: distributionTerms, roleConflict, verifyIndependentSupply } } : {}),
+            ...(channelIcp ? { distributionReview: { terms: distributionTerms, roleConflict, verifyIndependentSupply,
+              ...(installationReview ? { installationReview: { ownBrandEvidence } } : {}) } } : {}),
           });
           finalResult = await strongReviewSlots.withTenantSlot(input.workspaceId, () => {
             const wire = performance.now();
@@ -788,6 +805,9 @@ export async function runMicroBatchStreamingFit(
           ...(finalResult.modelIndependentTargetSupply ? { modelIndependentTargetSupply: finalResult.modelIndependentTargetSupply } : {}),
           ...(finalResult.independentSupplyCheck ? { independentSupplyCheck: finalResult.independentSupplyCheck } : {}),
           ...(finalResult.independentSupplyEvidence ? { independentSupplyEvidence: finalResult.independentSupplyEvidence } : {}),
+          ...(finalResult.installerBusiness ? { installerBusiness: finalResult.installerBusiness } : {}),
+          ...(finalResult.installationCheck ? { installationCheck: finalResult.installationCheck } : {}),
+          ...(finalResult.installationEvidence ? { installationEvidence: finalResult.installationEvidence } : {}),
           ...(entry.candidate.page ? { page: entry.candidate.page } : {}),
           ...(search ? { search: { status: search.status, ...(search.query ? { query: search.query } : {}),
             ...(search.hitUrl ? { hitUrl: search.hitUrl } : {}) } } : {}),
