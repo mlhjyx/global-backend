@@ -1149,13 +1149,21 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   const category = language === 'en' || language === 'zh'
     ? productCategorySearchTerms(readProductIntent(f), language)[0]
     : undefined;
+  const applicationSearch = f.buyer_segment === 'application_channel' && anchors.length > 0;
+  const channelSearch = applicationSearch || (category && f.buyer_segment === 'product_channel');
+  const productNames = new Set(anchors.map((term) => term.toLowerCase()));
   const keywords = searchableTerms(query.keywords ?? [], language)
-    .filter((term) => f.buyer_segment !== 'application_channel' || term.split(/\s+/u).length <= 6)
+    .filter((term) => !channelSearch || term.split(/\s+/u).length <= 6)
+    .filter((term) => !applicationSearch || productNames.has(term.toLowerCase()))
     .slice(0, 3);
   const terms = [category ?? '', ...keywords, ...products, ...(anchors.length ? [] : industries)]
     .map((t) => t.trim())
     .filter((t, i, a) => t.length > 0 && a.indexOf(t) === i);
-  const roleTerms = tradeRoleTerms(tradeRoleFor(query), language);
+  const role = tradeRoleFor(query);
+  const roleTerms = tradeRoleTerms(role, language);
+  const existingRoles = language === 'en' && role === 'distributor'
+    ? [...roleTerms, 'stockist', 'supplier', 'reseller', 'importer']
+    : roleTerms;
   const sniperAnchors = supplementarySearchAnchors(query);
   const sniperQueries = buildEcosystemSniperQueries({
     competitorBrands: arr(f.competitor_brands),
@@ -1180,7 +1188,7 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
       : roleTerms.length
         ? roleTerms.map((role, i) => {
           const term = terms[i % terms.length]!;
-          return hasProductTerm(term, roleTerms) ? term : `${term} ${role}`;
+          return hasProductTerm(term, existingRoles) ? term : `${term} ${role}`;
         })
         : anchors.length ? terms.slice(0, 2) : [terms.slice(0, 2).join(' '), terms[2] ?? '']
   )

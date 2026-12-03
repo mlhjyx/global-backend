@@ -1,5 +1,5 @@
 import type { PlanQueryShape } from './icp-to-cpv';
-import { hasProductTerm, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent } from './product-intent';
+import { productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent } from './product-intent';
 import { searchableTerms, searchLanguageFor, type SearchLanguage } from './search-localization';
 
 export const SEGMENT_EVIDENCE = {
@@ -79,9 +79,7 @@ function segmentKeywords(query: PlanQueryShape, segment: BuyerSegment, applicati
   // The segment still governs the required evidence, even if the search engine gets a short query.
   const categoryNames = new Set(categories.map(term => term.toLowerCase()));
   const specific = anchors.find(term => !categoryNames.has(term.toLowerCase()));
-  const scoped = query.keywords.find(term =>
-    term.split(/\s+/u).length <= 6 && hasProductTerm(term, applications) && hasProductTerm(term, anchors));
-  return productTerms([scoped, specific, ...categories, ...anchors]).slice(0, 8);
+  return productTerms([specific, ...categories, ...anchors]).slice(0, 8);
 }
 
 /** Allocate the already routed slots; never add a query or change its market, source or budget. */
