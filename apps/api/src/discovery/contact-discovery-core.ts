@@ -28,7 +28,6 @@ import { isSyntheticDiscoveryProvenance } from './evidence-license';
 import { assertActiveDiscoveryContext } from '../temporal/customer-command.repository';
 import type { DiscoveryExecutionContext } from '../execution-limits/discovery-execution-context';
 import type { ExecutionBudgetBinding } from '../execution-budget/execution-budget-authority.service';
-import { SearxngLookupUnavailable } from '../adapters/searxng';
 import { ExecutionControlError, isExecutionControlError } from '../execution-budget/execution-control-error';
 import { applyDomainAckConsumerTransactions } from '../durable-results/domain-ack-consumer-bindings';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
@@ -406,7 +405,6 @@ async function discoverCompanyContacts(
       let outcome: ContactSourceTiming['outcome'] = 'completed';
       let resultCount = 0;
       let hasResults = false;
-      const durableReceipts: AdapterResult['durableReceipts'] = [];
       try {
         const allowed = await authorizeExternalAction();
         if (!allowed) {
@@ -420,6 +418,7 @@ async function discoverCompanyContacts(
           return;
         }
         signal?.throwIfAborted();
+        const durableReceipts: AdapterResult['durableReceipts'] = [];
         const discover = () => adapter.discoverContacts(
           {
             name: loaded.company.name,
@@ -446,13 +445,6 @@ async function discoverCompanyContacts(
         hasResults = Boolean(resultCount || result.companyChannels?.length || result.directoryEvidence?.length);
         return { ...result, key: adapter.key, durableReceipts };
       } catch (error) {
-        if (error instanceof SearxngLookupUnavailable) {
-          outcome = 'completed';
-          console.warn(
-            `[discoverContacts] adapter ${adapter.key} searxng upstream unavailable (kind=${error.kind}, reason=${(error.upstreamReason ?? error.message).slice(0, 120)}) for ${input.companyId}`,
-          );
-          return { contacts: [], costCents: 0, key: adapter.key, durableReceipts };
-        }
         outcome = 'failed';
         if (error instanceof BudgetOperationReplayError && error.origin === 'remnant') {
           outcome = 'remnant';
