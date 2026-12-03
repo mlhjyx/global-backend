@@ -622,7 +622,7 @@ export class IcpService {
     const primaryLanguage = languages[0];
     const categoryLanguages: readonly SearchLanguage[] = languages.length ? languages : ['en'];
     const categoryPrompt = intent.confirmed_products.length
-      ? `\n额外输出 search_product_categories。为每个检索语言（${categoryLanguages.join('、')}）给 1–4 个当地买家或经销商实际会搜的简短通用品类名。在 confirmedProduct 中逐字引用下方 confirmed_products 的其中一项作为依据，在 reason 中同时引用该产品和品类名，解释从属关系。去掉品牌、型号、规格和角色词。相邻设备、应用行业和无关品类不能入选。`
+      ? `\n额外输出 search_product_categories。为每个检索语言（${categoryLanguages.join('、')}）给 1–4 个当地买家或经销商实际会搜的简短通用品类名。在 confirmedProduct 中逐字引用下方 confirmed_products 的其中一项作为依据，在 reason 中同时引用该产品和品类名，解释从属关系。去掉品牌、型号、规格和角色词。相邻设备、应用行业和无关品类不能入选。公开网页查询优先使用两个不同的常用品类名，另保留一个合适的细分产品名。`
       : '';
     const icpBrief = {
       name: icp.name,

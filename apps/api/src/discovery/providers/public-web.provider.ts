@@ -3,7 +3,7 @@ import { hasContactForm } from '../website-profile/contact-paths';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import type { DiscoveryProviderResultItem } from '../provider-contract';
 import { keepControlledTerms } from '../source-payload-mapping';
-import { anchorProductSearch, hasProductTerm, productCategorySearchTerms, productSearchAnchors, supplementarySearchAnchors } from '../product-intent';
+import { anchorProductSearch, hasProductTerm, productCategorySearchTerms, productSearchAnchors, readProductIntent, supplementarySearchAnchors } from '../product-intent';
 import { collectWebsitePersonalEmails } from './website-mailbox';
 import { normalizeCompanyNameTypography as companyName } from '../company-name-format';
 import { readBuyerProcurementScenario } from '../buyer-procurement-scenarios';
@@ -1146,9 +1146,10 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   const industries = searchableTerms([...arr(f.industry), ...arr(f.sub_industry)], language).slice(0, 2);
   const anchors = productSearchAnchors(query);
   const products = anchors.length > 0 ? anchors.slice(0, 2) : searchableTerms(arr(f.product), language).slice(0, 2);
-  const category = f.search_product_language === language || language === 'en' || language === 'zh'
-    ? productCategorySearchTerms(query)[0]
-    : undefined;
+  const categories = f.search_product_language === language || language === 'en' || language === 'zh'
+    ? productCategorySearchTerms(query)
+    : [];
+  const category = categories[0];
   const role = tradeRoleFor(query);
   const roleTerms = tradeRoleTerms(role, language);
   const existingRoles = language === 'en' && role === 'distributor'
@@ -1184,9 +1185,27 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   const scenario = readBuyerProcurementScenario(f);
   const country = category ? searchCountryName(query) : undefined;
   const countryTerm = country === 'United Kingdom' ? 'UK' : country;
+  const scopedScenario = f.buyer_segment === 'oem_integrator' || f.buyer_segment === 'end_user' ||
+    scenario === 'factory_direct' || scenario === 'equipment_integration';
+  const categoryKey = (term: string) => term.normalize('NFKC').toLowerCase().replace(/s$/u, '');
+  const categorySet = new Set(categories.map(categoryKey));
+  const confirmedNames = searchableTerms(readProductIntent(f).confirmed_products, language);
+  const detailTerms = applicationSearch
+    ? [...keywords, ...anchors, ...confirmedNames]
+    : [...confirmedNames, ...keywords, ...anchors];
+  const specific = detailTerms.find(term =>
+    term.split(/\s+/u).length <= 6 && !categorySet.has(categoryKey(term)));
+  const variedTerms = !scopedScenario && categories.length >= 2
+    ? [...categories.slice(0, 2), ...(specific ? [specific] : [])]
+    : [];
   const baseQueries = (
-    f.buyer_segment === 'oem_integrator' || f.buyer_segment === 'end_user' ||
-    scenario === 'factory_direct' || scenario === 'equipment_integration'
+    variedTerms.length
+      ? variedTerms.map((term, index) => {
+          // Adjacent and direct channels share product names but need different searches.
+          const roleTerm = roleTerms[(index + Number(applicationSearch)) % roleTerms.length];
+          return roleTerm && !hasProductTerm(term, existingRoles) ? `${term} ${roleTerm}` : term;
+        })
+      : scopedScenario
       ? (keywords.length ? keywords : products).slice(0, 2)
       : roleTerms.length
         ? roleTerms.map((role, i) => {
@@ -1204,8 +1223,9 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   if (sniperQueries.length === 0) return baseQueries.slice(0, MAX_SEARCHES_PER_QUERY);
   if (baseQueries.length === 0) return sniperQueries.slice(0, MAX_SEARCHES_PER_QUERY);
 
-  const reservedSniperSlots = Math.min(sniperQueries.length, Math.max(1, MAX_SEARCHES_PER_QUERY - 1));
-  const baseSlots = Math.max(1, MAX_SEARCHES_PER_QUERY - reservedSniperSlots);
+  const minimumBaseSlots = Math.max(1, Math.min(variedTerms.length, baseQueries.length));
+  const reservedSniperSlots = Math.min(sniperQueries.length, MAX_SEARCHES_PER_QUERY - minimumBaseSlots);
+  const baseSlots = MAX_SEARCHES_PER_QUERY - reservedSniperSlots;
   const combined = [...baseQueries.slice(0, baseSlots), ...sniperQueries.slice(0, reservedSniperSlots)];
   for (const q of [...baseQueries.slice(baseSlots), ...sniperQueries.slice(reservedSniperSlots)]) {
     if (combined.length >= MAX_SEARCHES_PER_QUERY) break;
