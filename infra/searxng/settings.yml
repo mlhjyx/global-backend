@@ -2,13 +2,15 @@
 # JSON format enabled for the PublicWebDiscoveryProvider; limiter off for
 # server-to-server use inside the private network (DO NOT expose publicly).
 #
-# ⚠️ 本机/网络出口对多数消费级搜索引擎做 SNI 过滤（duckduckgo/brave/google/
-# startpage/qwant/wikipedia 的 TLS 握手被重置）。故只启用**放行侧**引擎，并显式
-# 禁用被阻的默认引擎，避免整轮搜索因它们 timeout 而空转。生产换到正常出口后可再放开。
+# ⚠️ 本机/共享透明代理出口对多数消费级搜索引擎做 SNI/反爬拦截（duckduckgo/brave/google/
+# startpage/qwant/wikipedia 的握手或请求被拒，google cse 报 429 异常流量，mojeek 报 403，
+# marginalia 需额外 API key 且默认 inactive）。故通用分类只保留稳定可达的 bing 与 yandex，
+# 并显式禁用被拦截的默认引擎（参见 apps/api/src/adapters/searxng.ts SEARXNG_REQUIRED_GENERAL_ENGINES）。
+# 生产换到独立清洁出口后可再评估放开。
 use_default_settings: true
 
+# server.secret_key 由宿主机本机配置文件或 SEARXNG_SECRET 环境变量注入，仓库模板不放密钥值。
 server:
-  secret_key: "global-dev-searxng-secret-change-in-prod"
   limiter: false
   image_proxy: false
 
@@ -18,22 +20,25 @@ search:
     - json
   safe_search: 0
 
-# 放行侧引擎里有慢的（mojeek），把出站超时抬高，避免误判为 unresponsive。
 outgoing:
-  request_timeout: 8.0
-  max_request_timeout: 12.0
+  request_timeout: 3.5
+  max_request_timeout: 6.0
 
 engines:
   # ── 放行侧（可达）：作为主力 ──
   - name: bing
     disabled: false
-  - name: mojeek
-    disabled: false
-  - name: marginalia
-    disabled: false
   - name: yandex
     disabled: false
-  # ── 被 SNI 阻断：显式禁用，否则每次搜索都等它们 timeout ──
+  # ── 共享代理出口被拦截或未激活：显式禁用，避免每轮搜索重复撞墙或空等超时 ──
+  - name: google cse
+    disabled: true
+  - name: google cse images
+    disabled: true
+  - name: mojeek
+    disabled: true
+  - name: marginalia
+    disabled: true
   - name: duckduckgo
     disabled: true
   - name: brave

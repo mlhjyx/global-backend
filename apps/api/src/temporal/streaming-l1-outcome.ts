@@ -3,7 +3,10 @@ import { appendRunEvent, COMPANY_DOMAIN_LOOKUP_EVENT } from '../discovery/run2/r
 import type { StreamingL1EvidenceInsufficient } from '../discovery/streaming/streaming-progress';
 import type { PrismaService } from '../prisma/prisma.service';
 import {
-  L1_DOMAIN_LOOKUP_TIMEOUT, L1_DOMAIN_LOOKUP_UNAVAILABLE, type DomainLookupTiming,
+  L1_DOMAIN_LOOKUP_TIMEOUT,
+  L1_DOMAIN_LOOKUP_UNAVAILABLE,
+  type DomainLookupTiming,
+  type SearchSummaryUnavailableDiagnostic,
 } from '../runtime/domain-lookup-timing';
 import type { Prisma } from '@prisma/client';
 
@@ -11,12 +14,34 @@ export async function recordL1DomainLookup(
   prisma: PrismaService,
   ids: { workspaceId: string; runId: string; companyId: string },
   timing: DomainLookupTiming | undefined,
+  summaryUnavailable?: SearchSummaryUnavailableDiagnostic,
 ): Promise<void> {
-  if (!timing) return;
-  await prisma.withWorkspace(ids.workspaceId, (tx) => appendRunEvent(tx as never, {
-    workspaceId: ids.workspaceId, runId: ids.runId,
-    type: COMPANY_DOMAIN_LOOKUP_EVENT, payload: { companyId: ids.companyId, ...timing },
-  }));
+  if (!timing && !summaryUnavailable) return;
+  await prisma.withWorkspace(ids.workspaceId, async (tx) => {
+    if (timing) {
+      await appendRunEvent(tx as never, {
+        workspaceId: ids.workspaceId,
+        runId: ids.runId,
+        type: COMPANY_DOMAIN_LOOKUP_EVENT,
+        payload: { companyId: ids.companyId, ...timing },
+      });
+    }
+    if (summaryUnavailable) {
+      await appendRunEvent(tx as never, {
+        workspaceId: ids.workspaceId,
+        runId: ids.runId,
+        type: 'company_enrichment_observed',
+        level: 'warn',
+        payload: {
+          companyId: ids.companyId,
+          stage: 'l1_search_summary',
+          status: 'search_summary_unavailable',
+          kind: summaryUnavailable.kind,
+          reason: summaryUnavailable.reason,
+        },
+      });
+    }
+  });
 }
 
 async function summarizeLookupTimeoutQueue(
@@ -32,7 +57,7 @@ async function summarizeLookupTimeoutQueue(
     select: { payload: true }, orderBy: { seq: 'desc' },
   });
   const seen = new Set<string>();
-  let timeoutTimingSamples = 0, timeoutQueueMs = 0, timeoutLookupMs = 0;
+  let timeoutTimingSamples = 0, timeoutQueueMs = 0, timeoutLookupMs = 0, timeoutUpstreamTransientSamples = 0;
   for (const { payload } of events) {
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)
       || typeof payload.companyId !== 'string' || !jobIds.has(payload.companyId) || seen.has(payload.companyId)) continue;
@@ -43,11 +68,17 @@ async function summarizeLookupTimeoutQueue(
     if (typeof local !== 'number' || typeof brokerQueue !== 'number' || typeof adapterQueue !== 'number'
       || typeof searxng !== 'number' || typeof scoring !== 'number') continue;
     timeoutTimingSamples++;
+    if (payload.upstreamTransient === true) timeoutUpstreamTransientSamples++;
     timeoutQueueMs += brokerQueue + adapterQueue;
     timeoutLookupMs += local + brokerQueue + adapterQueue + searxng + scoring;
   }
-  return { timeoutTimingSamples, timeoutQueueMs, timeoutLookupMs,
-    timeoutQueueTimeShare: timeoutLookupMs > 0 ? timeoutQueueMs / timeoutLookupMs : null };
+  return {
+    timeoutTimingSamples,
+    timeoutUpstreamTransientSamples,
+    timeoutQueueMs,
+    timeoutLookupMs,
+    timeoutQueueTimeShare: timeoutLookupMs > 0 ? timeoutQueueMs / timeoutLookupMs : null,
+  };
 }
 
 export async function reconcileStreamingL1Jobs(
@@ -129,12 +160,27 @@ export async function reconcileStreamingL1Jobs(
   const failed = Math.max(timedOut + otherUnjudged, reportedFailed);
   const excessiveLoss = timedOut * 20 > eligible || otherUnjudged > 0 || reportedFailed > 0;
   const status = reportedStatus === 'DONE' && excessiveLoss ? (evaluated ? 'PARTIAL' : 'FAILED') : reportedStatus;
+  const summaryUnavailableEvents = await tx.runEvent.findMany({
+    where: {
+      ...jobs,
+      type: 'company_enrichment_observed',
+      payload: { path: ['status'], equals: 'search_summary_unavailable' },
+    },
+    select: { payload: true },
+  });
+  const summaryUnavailableCompanies = new Set<string>();
+  for (const { payload } of summaryUnavailableEvents) {
+    if (payload && typeof payload === 'object' && !Array.isArray(payload) && typeof payload.companyId === 'string') {
+      summaryUnavailableCompanies.add(payload.companyId);
+    }
+  }
+  const summaryUnavailable = summaryUnavailableCompanies.size;
   const lookupTimedOut = reasons.L1_DOMAIN_LOOKUP_TIMEOUT;
   const failurePool = reasons.L1_DOMAIN_UNRESOLVED + lookupTimedOut;
   const domainLookupDegraded = lookupUnavailable > 0 || (lookupTimedOut >= 3 && lookupTimedOut * 4 >= failurePool);
-  const domainLookup = { timedOut: lookupTimedOut, failurePool, unavailable: lookupUnavailable,
+  const domainLookup = { timedOut: lookupTimedOut, failurePool, unavailable: lookupUnavailable, summaryUnavailable,
     ...(lookupTimedOut ? await summarizeLookupTimeoutQueue(tx, jobs) : {
-      timeoutTimingSamples: 0, timeoutQueueMs: 0, timeoutLookupMs: 0, timeoutQueueTimeShare: null,
+      timeoutTimingSamples: 0, timeoutUpstreamTransientSamples: 0, timeoutQueueMs: 0, timeoutLookupMs: 0, timeoutQueueTimeShare: null,
     }) };
   return { match, weak, mismatch, evaluated, timedOut, otherUnjudged, excluded, evidenceInsufficient, unjudged, failed, status,
     domainLookup, domainLookupDegraded };

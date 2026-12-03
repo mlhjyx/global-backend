@@ -9,6 +9,13 @@ export interface DomainLookupTiming {
   outcome: DomainLookupOutcome;
   lastPhase: DomainLookupPhase;
   ms: Record<DomainLookupPhase, number>;
+  upstreamTransient?: true;
+  upstreamReason?: string;
+}
+
+export interface SearchSummaryUnavailableDiagnostic {
+  readonly kind: 'suspended' | 'transient' | 'timeout' | 'unavailable';
+  readonly reason: string;
 }
 
 /** Keep the active phase so a deadline records even a slot or wire that never returned. */
@@ -17,6 +24,7 @@ export class DomainLookupTimer {
   private startedAt = performance.now();
   private readonly ms = { local: 0, brokerQueue: 0, adapterQueue: 0, searxng: 0, scoring: 0 };
   private finished = false;
+  private upstreamTransientReason: string | undefined;
 
   readonly observe: ObserveDomainLookupPhase = (phase) => {
     if (this.finished || this.phase === phase) return;
@@ -25,13 +33,33 @@ export class DomainLookupTimer {
   };
 
   get inSearchWait(): boolean {
-    return this.phase === 'brokerQueue' || this.phase === 'adapterQueue' || this.phase === 'searxng';
+    return (
+      this.phase === 'brokerQueue' ||
+      this.phase === 'adapterQueue' ||
+      this.phase === 'searxng' ||
+      Boolean(this.upstreamTransientReason)
+    );
+  }
+
+  markUpstreamTransient(reason: string | undefined): void {
+    this.upstreamTransientReason = (reason?.trim() || 'searxng_upstream_transient').slice(0, 160);
+  }
+
+  clearUpstreamTransient(): void {
+    this.upstreamTransientReason = undefined;
   }
 
   finish(outcome: DomainLookupOutcome): DomainLookupTiming {
     this.tick();
     this.finished = true;
-    return { outcome, lastPhase: this.phase, ms: this.ms };
+    return {
+      outcome,
+      lastPhase: this.phase,
+      ms: this.ms,
+      ...(this.upstreamTransientReason
+        ? { upstreamTransient: true, upstreamReason: this.upstreamTransientReason }
+        : {}),
+    };
   }
 
   private tick(): void {

@@ -508,8 +508,12 @@ export function createStreamingDiscoveryActivities(deps: {
             isImportedBuyer: loaded.isImportedBuyer,
             ...(deps.urlContentCache ? { urlContentCache: deps.urlContentCache } : {}),
             singleflight,
-          }).finally(() => recordL1DomainLookup(deps.prisma,
-            { workspaceId: args.workspaceId, runId: args.runId, companyId }, stages.domainLookup));
+          }).finally(() => recordL1DomainLookup(
+            deps.prisma,
+            { workspaceId: args.workspaceId, runId: args.runId, companyId },
+            stages.domainLookup,
+            stages.summarySearchUnavailable,
+          ));
           if (resolvedExtraction.duplicate) return null;
           const buyer = resolvedExtraction.boundCompany ?? loaded.company!;
           companyId = buyer.id;

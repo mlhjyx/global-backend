@@ -34,6 +34,7 @@ import {
 import { getTask } from '../../ai-tasks/task-registry';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import type { SearxngSearchOutput, SearxngSearchResult } from '../../tools/builtin-tools';
+import { SearxngLookupUnavailable } from '../../adapters/searxng';
 import type {
   GooglePlacesToolOutput,
   SearchProviderOutput,
@@ -330,14 +331,24 @@ export class PublicWebDiscoveryProvider
     countryIso?: string,
   ): Promise<SearchSourceBucket[]> {
     const toolCtx = this.toolCtx(ctx, 'discovery.extract_company');
-    const res = await this.deps.broker!.invoke<{ q: string; language?: string }, SearxngSearchOutput>(
-      'searxng.search',
-      { q, language },
-      toolCtx,
-    );
-    const buckets: SearchSourceBucket[] = [
-      { source: 'searxng', hits: res.data.results.slice(0, 20) },
-    ];
+    const buckets: SearchSourceBucket[] = [];
+    try {
+      const res = await this.deps.broker!.invoke<{ q: string; language?: string }, SearxngSearchOutput>(
+        'searxng.search',
+        { q, language },
+        toolCtx,
+      );
+      buckets.push({ source: 'searxng', hits: res.data.results.slice(0, 20) });
+    } catch (error) {
+      if (isExecutionControlError(error)) throw error;
+      if (error instanceof SearxngLookupUnavailable) {
+        this.log(
+          `searxng.search upstream unavailable (kind=${error.kind}, reason=${(error.upstreamReason ?? error.message).slice(0, 120)})`,
+        );
+      } else if (!(error instanceof ToolPolicyDenied)) {
+        throw error;
+      }
+    }
     if (resolveSerperApiKey()) {
       const serperHits = await this.invokeOptionalSearch(
         () =>

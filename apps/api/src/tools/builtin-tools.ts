@@ -28,6 +28,7 @@ import {
 } from "./durable-text";
 import {
   SEARXNG_NATIVE_TIMEOUT_MS,
+  SearxngLookupUnavailable,
   searxSearchPageNative,
   searxSearchPaged,
   SearxResult,
@@ -158,6 +159,7 @@ export const searxngSearchTool: Tool<
     timeRange?: "day" | "week" | "month" | "year";
     pages?: number;
     page?: number;
+    timeoutLimitSec?: number;
   },
   SearxngSearchOutput
 > = {
@@ -166,7 +168,7 @@ export const searxngSearchTool: Tool<
   category: "search",
   sourceClass: "public_intelligence",
   cost: { unit: "request", estimatedCents: 0, external: false },
-  rateLimit: { rps: 3, concurrency: 3 },
+  rateLimit: { rps: 3, concurrency: 6 },
   compliance: {
     sourcePolicy: "none",
     respectsRobots: false,
@@ -208,7 +210,12 @@ export const searxngSearchTool: Tool<
       const results = await searxSearchPageNative({ ...input, pageno: input.page }, ctx.workspaceId, ctx.dispatchDiscoveryV3Wire);
       return { data: { results: durableSearxResults(results.filter((result) => publicOrigin(result.url)), input.summaryDomain) }, costCents: 0 };
     } catch (error) {
-      if (error instanceof Error && error.message.startsWith("SEARXNG HTTP ")) recordSearxngCooldownError(error);
+      if (
+        error instanceof SearxngLookupUnavailable ||
+        (error instanceof Error && error.message.startsWith("SEARXNG HTTP "))
+      ) {
+        recordSearxngCooldownError(error);
+      }
       throw error;
     }
   },
@@ -223,6 +230,7 @@ export const searxngSearchTool: Tool<
           engines: input.engines,
           language: input.language,
           timeRange: input.timeRange,
+          ...(input.timeoutLimitSec !== undefined ? { timeoutLimitSec: input.timeoutLimitSec } : {}),
         },
         input.pages ?? 1,
         30_000,
