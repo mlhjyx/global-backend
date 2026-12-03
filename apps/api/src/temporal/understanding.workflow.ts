@@ -81,6 +81,14 @@ const INTERACTIVE_EXTRACTION_DEADLINE_PATCH = 'understanding-interactive-extract
 // Leave time for result/failure writes and the next preview poll.
 const INTERACTIVE_EXTRACTION_MS = 48_000;
 
+/** An activity stopped by its own timeout or by the interactive deadline. */
+function isInteractiveTimeout(error: unknown): boolean {
+  return error instanceof ActivityFailure && (
+    error.cause instanceof TimeoutFailure ||
+    (error.cause instanceof ApplicationFailure &&
+      (error.cause.type === 'TimeoutError' || error.cause.type === 'UNDERSTANDING_TIMEOUT')));
+}
+
 function invalidCustomerCommand(): never {
   throw ApplicationFailure.nonRetryable(
     'CUSTOMER_COMMAND_BINDING_INVALID',
@@ -169,7 +177,12 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
               text: [home.text, ...offeringSubpages.slice(0, 2).map((page) => page.text.slice(0, 4_000))].join('\n\n'),
             }).then(
               (value) => ({ ok: true as const, value }),
-              (error: unknown) => ({ ok: false as const, error }),
+              (error: unknown) => {
+                // Interactive: a timed-out profile ends the whole extraction now,
+                // before any partial result is persisted.
+                if (interactive && (isCancellation(error) || isInteractiveTimeout(error))) throw error;
+                return { ok: false as const, error };
+              },
             ),
           ]);
           if (!profile.ok && isCancellation(profile.error)) throw profile.error;
@@ -179,9 +192,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
           throw error;
         }
       }).catch((error: unknown) => {
-        const activityTimedOut = interactive && error instanceof ActivityFailure &&
-          (error.cause instanceof TimeoutFailure ||
-            (error.cause instanceof ApplicationFailure && error.cause.type === 'TimeoutError'));
+        const activityTimedOut = interactive && isInteractiveTimeout(error);
         if ((isCancellation(error) || activityTimedOut) && !workflowScope.consideredCancelled) {
           throw ApplicationFailure.nonRetryable('UNDERSTANDING_TIMEOUT', 'UNDERSTANDING_TIMEOUT');
         }

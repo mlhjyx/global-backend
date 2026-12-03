@@ -49,8 +49,28 @@ export async function readCustomerCommand(
     readCustomerCommandInWorkspace(tx, input, eventType, requireSnapshotMatch));
 }
 
-/** Validate the command on an existing PrismaService.withWorkspace transaction. */
-export async function readCustomerCommandInWorkspace(
+/**
+ * Validate the command and run `write` on the same tenant transaction. The
+ * shape check happens before a connection is taken; the transaction is always
+ * opened here, bound to the command's own workspace.
+ */
+export async function withCustomerCommand<T>(
+  prisma: PrismaService,
+  input: CommandInput,
+  eventType: CommandType,
+  write: (tx: Prisma.TransactionClient) => Promise<T>,
+): Promise<T> {
+  const workspaceId = input.workspaceId;
+  if (!workspaceId || !isCustomerCommand(input)) return invalid();
+
+  return prisma.withWorkspace(workspaceId, async (tx) => {
+    await readCustomerCommandInWorkspace(tx, input, eventType);
+    return write(tx);
+  });
+}
+
+/** Validate the command on a transaction opened by this module's withWorkspace callers. */
+async function readCustomerCommandInWorkspace(
   tx: Prisma.TransactionClient,
   input: CommandInput,
   eventType: CommandType,
