@@ -20,6 +20,8 @@ const ABOUT_PAGE = /(?:^|\/)(?:about(?:-us)?|company(?:-profile)?)(?:[./_-]|$)/i
 // Leave time to return partial results before the caller's six-second deadline.
 const COMPANY_PAGES_TIMEOUT_MS = 5_800;
 const CONTROL_CHAIN_TIMEOUT_MS = 4_500;
+// A name lookup includes Broker admission and queue time before the registry responds.
+const EARLY_REGISTRY_NAME_TIMEOUT_MS = 4_000;
 
 export interface BuyerSourceCheck {
   readonly source: ExtractCompanyWebsiteStreamingInput;
@@ -57,7 +59,8 @@ async function registryChain(input: BuyerSourceCheck, signal: AbortSignal, chain
   let number = ukRegistrationNumber(input.number);
   if (!number) {
     if (!name || name.length > 160 || !isContactFreeText(name)) return 'identity_unverified';
-    const result = await measure('registryName', () => withFetchDeadline(signal, input.early ? 2_000 : CONTROL_CHAIN_TIMEOUT_MS,
+    const result = await measure('registryName', () => withFetchDeadline(signal,
+      input.early ? EARLY_REGISTRY_NAME_TIMEOUT_MS : CONTROL_CHAIN_TIMEOUT_MS,
       lookupSignal => invoke({ op: 'search', query: name, limit: 5,
         ...(input.early ? { boundedRegistryDiscovery: true } : {}) }, lookupSignal)));
     signal.throwIfAborted();
