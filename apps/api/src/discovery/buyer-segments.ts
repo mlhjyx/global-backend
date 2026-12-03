@@ -1,5 +1,5 @@
 import type { PlanQueryShape } from './icp-to-cpv';
-import { productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent } from './product-intent';
+import { hasProductTerm, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent } from './product-intent';
 import { searchableTerms, searchLanguageFor, type SearchLanguage } from './search-localization';
 
 export const SEGMENT_EVIDENCE = {
@@ -73,13 +73,15 @@ function segmentKeywords(query: PlanQueryShape, segment: BuyerSegment, applicati
   if (segment === 'end_user') return productTerms([`${product} ${procurement}`, ...categories]);
   if (segment === 'oem_integrator') {
     const contexts = applications.length ? applications : [equipment];
-    return productTerms([...contexts.map(app => `${app} OEM ${product}`), ...categories]).slice(0, 8);
+    return productTerms([...contexts.slice(0, 4).map(app => `${app} OEM ${product}`), ...categories]).slice(0, 8);
   }
   // Use a product name that buyers actually sell in the application, such as “laser chiller”.
   // The segment still governs the required evidence, even if the search engine gets a short query.
   const categoryNames = new Set(categories.map(term => term.toLowerCase()));
   const specific = anchors.find(term => !categoryNames.has(term.toLowerCase()));
-  return productTerms([specific, ...categories, ...anchors]).slice(0, 8);
+  const scoped = query.keywords.find(term =>
+    term.split(/\s+/u).length <= 6 && hasProductTerm(term, applications) && hasProductTerm(term, anchors));
+  return productTerms([scoped, specific, ...categories, ...anchors]).slice(0, 8);
 }
 
 /** Allocate the already routed slots; never add a query or change its market, source or budget. */

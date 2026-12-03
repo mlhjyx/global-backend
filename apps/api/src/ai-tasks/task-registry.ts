@@ -685,7 +685,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
         }),
         keywords: {
           ...boundedArray(32, boundedString(200)),
-          description: '检索关键词：用目标市场的语言书写，每个关键词保留 confirmed_products 或其直接同义词，禁止把相邻应用当成产品。',
+          description: '检索关键词：用目标市场的语言书写，每个关键词保留已确认产品、直接同义词或提供的 search_product_categories 品类名。禁止把相邻应用当成产品。',
         },
         rationale: boundedString(4000, { description: '为什么选这个源、这些条件' }),
         priority: {

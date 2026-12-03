@@ -1179,7 +1179,7 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
           const term = terms[i % terms.length]!;
           return hasProductTerm(term, roleTerms) ? term : `${term} ${role}`;
         })
-        : [terms.slice(0, 2).join(' '), terms[2] ?? '']
+        : anchors.length ? terms.slice(0, 2) : [terms.slice(0, 2).join(' '), terms[2] ?? '']
   )
     .map((q) => q.trim())
     .filter(Boolean)

@@ -1,5 +1,5 @@
 import { planBuyerSegments, profileBuyerSegments, SEGMENT_EVIDENCE } from '../discovery/buyer-segments';
-import { directProductTerms, readProductIntent, withProductIntent } from '../discovery/product-intent';
+import { directProductTerms, productCategorySearchTerms, readProductIntent, withProductIntent } from '../discovery/product-intent';
 import { randomUUID } from 'node:crypto';
 import { PLANNER_LANGUAGE_NAMES, plannerKeywordLanguage, plannerKeywordsMismatch } from './icp-planner-language';
 import {
@@ -64,7 +64,7 @@ import {
   resolveAdaptiveBanditPlan,
 } from './icp-query-plan-adaptive';
 import { trialSourceProviders } from '../discovery/source-trial';
-import { searchLanguagesForMarkets, type SearchLanguage } from '../discovery/search-localization';
+import { searchLanguagesForMarkets } from '../discovery/search-localization';
 import { executeStructuredTaskWithRuntime } from '../model-runtime/structured-task-runtime-bridge';
 import { LangfuseRuntimeTelemetryService } from '../model-runtime';
 import { filterUnmatchableIcpRules, sanitizeIcpAttributesInPlace, sanitizeIcpExclusions } from './icp-output-sanitizer';
@@ -610,9 +610,19 @@ export class IcpService {
     }
 
     const contract = getTask('discovery.query_plan')!;
+    const intent = readProductIntent(icp.companyAttributes);
+    const marketList = (value: unknown): unknown[] => (Array.isArray(value) ? value : value == null ? [] : [value]);
+    const languages = searchLanguagesForMarkets([
+      ...marketList(icp.targetMarkets),
+      ...marketList((icp.companyAttributes as { country?: unknown } | null)?.country),
+    ]);
+    const primaryLanguage = languages[0];
+    const searchCategories = [...new Set((languages.length ? languages : ['en' as const])
+      .flatMap(language => productCategorySearchTerms(intent, language)))];
     const icpBrief = {
       name: icp.name,
       company_attributes: icp.companyAttributes,
+      ...(searchCategories.length ? { search_product_categories: searchCategories } : {}),
       buyer_segment_evidence: profileBuyerSegments(icp.companyAttributes).map(segment => SEGMENT_EVIDENCE[segment]),
       target_markets: icp.targetMarkets,
       trigger_signals: icp.triggerSignals,
@@ -639,11 +649,6 @@ export class IcpService {
       { workspaceId: ctx.workspaceId, userId: ctx.userId, runId: operationId, durableResultSchema: 'icp-query-plan/v1' },
       { telemetry: this.runtimeTelemetry },
     );
-    const marketList = (value: unknown): unknown[] => (Array.isArray(value) ? value : value == null ? [] : [value]);
-    const primaryLanguage = searchLanguagesForMarkets([
-      ...marketList(icp.targetMarkets),
-      ...marketList((icp.companyAttributes as { country?: unknown } | null)?.country),
-    ])[0] as SearchLanguage | undefined;
     const routePlanned = (modelOut: QueryPlanModelOutput) => routePlannerQueries(
       (modelOut.queries ?? []) as QueryPlanModelOutput['queries'],
       {
@@ -676,7 +681,6 @@ export class IcpService {
         });
       }
     }
-    const intent = readProductIntent(icp.companyAttributes);
     const modelQueries = (out.queries ?? []) as QueryPlanModelOutput['queries'];
     // 血缘闸门：已启用却没有受治理血缘的冷路径源（TED/openFDA）不注入，也按 SOURCE_LINEAGE_UNAVAILABLE 记进移出说明。
     const dropped = countLineageGatedColdPaths(routing.dropped, enabledSources, [
