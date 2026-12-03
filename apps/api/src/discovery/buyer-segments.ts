@@ -45,6 +45,18 @@ export const INSTALLATION_CHANNEL_EVIDENCE = '工程安装渠道：本画像的�
 
 const INSTALLER_ROLE = /\b(?:installers?|installation|epc|contractors?)\b|安装|工程总包/iu;
 
+// Places role word for installers of the confirmed unit. Only languages with an established trade phrase;
+// other markets keep their current Places terms.
+const INSTALLER_SEARCH_TERMS: Partial<Record<SearchLanguage, string>> = {
+  en: 'installers', de: 'Fachbetrieb', fr: 'installateur', es: 'instaladores', it: 'installatori', nl: 'installateur', zh: '安装公司',
+};
+
+function installerSearchTerm(query: PlanQueryShape): string | undefined {
+  const role = INSTALLER_SEARCH_TERMS[searchLanguageFor(query)];
+  const product = productSearchAnchors(query)[0];
+  return role && product ? `${product} ${role}` : undefined;
+}
+
 export function installationChannelEnabled(attributes: unknown): boolean {
   const attrs = (attributes ?? {}) as Record<string, unknown>;
   const products = readProductIntent(attrs).confirmed_products;
@@ -138,14 +150,25 @@ export function planBuyerSegments(queries: PlanQueryShape[], attributes: unknown
   }
   const totals = Object.fromEntries(segments.map(segment =>
     [segment, slots.filter(slot => slot.segment === segment).length]));
-  return slots.map(({ query, segment, applications, textSource }, index) => {
+  const installation = installationChannelEnabled(attributes);
+  const installerSearchMarkets = new Set<string>();
+  return slots.map(({ query, segment, applications, textSource, market }, index) => {
+    const channel = installation && (segment === 'product_channel' || segment === 'application_channel');
     const filters = {
       ...query.filters,
       buyer_segment: segment,
       ...(index === 0 ? { buyer_segment_counts: totals } : {}),
       ...(textSource || query.filters.trade_side ? { trade_side: SEGMENT_TRADE_SIDE[segment] } : {}),
+      ...(channel ? { installation_channel: true } : {}),
     };
     const routed = withProductIntent({ ...query, filters }, intent);
-    return textSource ? { ...routed, keywords: segmentKeywords(routed, segment, applications) } : routed;
+    if (!textSource) return routed;
+    const keyworded = { ...routed, keywords: segmentKeywords(routed, segment, applications) };
+    // One Places search per market names installers. It takes a search inside the slot, not a slot.
+    if (!channel || query.filters.source_hint !== 'google_places' || installerSearchMarkets.has(market)) return keyworded;
+    const installerSearch = installerSearchTerm(keyworded);
+    if (!installerSearch) return keyworded;
+    installerSearchMarkets.add(market);
+    return { ...keyworded, filters: { ...keyworded.filters, installation_search: installerSearch } };
   });
 }
