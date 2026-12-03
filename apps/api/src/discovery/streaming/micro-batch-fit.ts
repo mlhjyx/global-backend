@@ -215,7 +215,7 @@ function fitCacheFactHash(candidate: MicroBatchFitCandidate): string {
   // Exclude collection time and generated run/company IDs, which do not affect the verdict.
   const raw = candidate.rawEvidence;
   return createHash('sha256').update(JSON.stringify(canonicalizeForHash({
-    version: 'fit-evidence-v8', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
+    version: 'fit-evidence-v9', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
     fast: buildMicroBatchFitUserPrompt([{ ...candidate, currentEvidence: [], historicalEvidence: [] }]),
     strong: raw && { ...raw, id: undefined, overviewPage: raw.overviewPage && {
       url: raw.overviewPage.url, text: raw.overviewPage.text,
@@ -783,6 +783,8 @@ export async function runMicroBatchStreamingFit(
           basis: entry.candidate.basis ?? 'current_page', citations: finalResult.supportedSales?.citations ?? citations,
           ...(finalResult.supportedSales?.productFacts.length ? { productFacts: finalResult.supportedSales.productFacts } : {}),
           ...(finalResult.independentTargetSupply ? { independentTargetSupply: finalResult.independentTargetSupply } : {}),
+          ...(finalResult.modelIndependentTargetSupply ? { modelIndependentTargetSupply: finalResult.modelIndependentTargetSupply } : {}),
+          ...(finalResult.independentSupplyEvidence ? { independentSupplyEvidence: finalResult.independentSupplyEvidence } : {}),
           ...(entry.candidate.page ? { page: entry.candidate.page } : {}),
           ...(search ? { search: { status: search.status, ...(search.query ? { query: search.query } : {}),
             ...(search.hitUrl ? { hitUrl: search.hitUrl } : {}) } } : {}),

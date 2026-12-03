@@ -631,6 +631,7 @@ export async function processStreamingL1MicroBatchHelper(
       const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
       if (!run || run.status !== 'RUNNING') return false;
       const buyerSource = fit.evidenceAudit?.buyerSource;
+      const independentSupplyEvidence = fit.evidenceAudit?.independentSupplyEvidence;
       const country = preferredCompanyCountry([...prep.candidate.locationEvidence ?? [], ...buyerSource?.locations ?? []]);
       let displayCountry = prep.company.country;
       if (country && country.country !== displayCountry && companyWebsiteSource(country.url, prep.effectiveDomain)) {
@@ -775,6 +776,11 @@ export async function processStreamingL1MicroBatchHelper(
             fitSearch: fit.evidenceAudit.search ?? null,
             ...(fit.evidenceAudit.productFacts ? { fitProductFacts: fit.evidenceAudit.productFacts } : {}),
             ...(fit.evidenceAudit.independentTargetSupply ? { independentTargetSupply: fit.evidenceAudit.independentTargetSupply } : {}),
+            ...(fit.evidenceAudit.modelIndependentTargetSupply ? { modelIndependentTargetSupply: fit.evidenceAudit.modelIndependentTargetSupply } : {}),
+            ...(independentSupplyEvidence ? {
+              independentSupplyEvidence: { url: independentSupplyEvidence.url, quoteHash: salesPageHash(independentSupplyEvidence.quote),
+                pageHash: independentSupplyEvidence.pageHash, observedAt: independentSupplyEvidence.observedAt },
+            } : {}),
             ...(buyerSource ? { buyerSource } : {}),
           } : {}),
           escalated: item.escalated,

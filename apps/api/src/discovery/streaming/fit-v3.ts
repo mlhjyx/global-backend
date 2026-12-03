@@ -100,10 +100,14 @@ export interface FitV3Result extends FitJudgment {
     readonly buyerSource?: BuyerSourceEvidence;
     readonly productFacts?: readonly WebsiteProductFact[];
     readonly independentTargetSupply?: IndependentSupplyStatus;
+    readonly modelIndependentTargetSupply?: IndependentSupplyStatus;
+    readonly independentSupplyEvidence?: FitCitation;
   };
   readonly score: number;
   readonly companyOverview?: CompanyWebsiteOverview;
   readonly independentTargetSupply?: IndependentSupplyStatus;
+  readonly modelIndependentTargetSupply?: IndependentSupplyStatus;
+  readonly independentSupplyEvidence?: FitCitation;
   readonly supportedSales?: {
     readonly citations: readonly import('./fit-evidence').FitCitation[];
     readonly productFacts: readonly WebsiteProductFact[];
@@ -338,6 +342,39 @@ function prepareSalesProofPages(company: FitV3CompanyEvidence): SalesProofPage[]
   return [...distinct.values()];
 }
 
+const COMPANY_OFFER = /\b(?:we|our company) (?:(?:also|currently|directly|can|only) )?(?:sell|supply|stock|distribute|offer|provide) ([^\n!?;.]{6,200})/giu;
+const COMPONENT_OR_SERVICE = /\b(?:compatible with|fitted with|with (?:built[- ]in|integrated)|capabilit(?:y|ies)|as part of|repair(?:s|ing)?|maintenance|training|commissioning|installation|services?|spare parts?|accessor(?:y|ies))\b/iu;
+const SALES_SECTION = /\b(?:most popular|for sale|catalog(?:ue)?|product range|shop|in stock)\b/iu;
+const PRODUCT_ACTION = /\b(?:view product|add to (?:cart|basket)|buy now)\b/iu;
+const NAMED_ITEM = /\b(?:sku|model)\b|\b[a-z]{1,10}[- ]?\d{2,}[a-z]{0,8}\b/iu;
+
+/** The offer and the claimed product must be linked in the actual text supplied to the judge. */
+function independentSupplyProof(pages: readonly SalesProofPage[], terms: readonly string[]): FitCitation | undefined {
+  for (const page of pages) {
+    const lines = page.text.split('\n');
+    const offers = [...page.text.matchAll(COMPANY_OFFER)].flatMap(hit => {
+      const product = hit[1]!.split(COMPONENT_OR_SERVICE)[0]!;
+      return hasProductTerm(product, terms) ? [hit[0]] : [];
+    });
+    const cards = lines.flatMap((line, index) => {
+      if (!SALES_SECTION.test(line) || !hasProductTerm(line, terms)) return [];
+      const nearby = lines.slice(index + 1, index + 5);
+      const model = nearby.findIndex(value => NAMED_ITEM.test(value));
+      if (model < 0) return [];
+      const item = nearby.slice(model, model + 2).join(' ');
+      return PRODUCT_ACTION.test(item) && !COMPONENT_OR_SERVICE.test(item) ? [item] : [];
+    });
+    const source = { ...page, text: canonicalSalesText(page.text) };
+    for (const excerpt of [...offers, ...cards]) {
+      const validated = extractCompanyWebsiteOverview({ description: excerpt, main_business: [excerpt] }, source);
+      const quote = validated?.description ?? validated?.main_business[0];
+      if (quote) return { source: 'targeted_search', tenantOnly: true, url: page.url, observedAt: page.fetchedAt,
+        quote, pageHash: page.originalHash };
+    }
+  }
+  return undefined;
+}
+
 function sameSalesPhrase(text: string, term: string): boolean {
   const phrase = canonicalSalesText(term);
   return phrase.length > 1 && canonicalSalesText(text).toLowerCase().includes(phrase.toLowerCase());
@@ -563,11 +600,15 @@ export async function judgeCompanyFitV3(args: {
   if (!args.distributionReview) return fit;
   const supportedSales = groundSalesFacts(args.company, fit.fitReasons, args.distributionReview.terms, salesPages);
   if (!verifyIndependentSupply) return { ...fit, supportedSales };
-  const independentTargetSupply: IndependentSupplyStatus =
+  const modelIndependentTargetSupply: IndependentSupplyStatus =
     out.independent_target_supply === 'verified' || out.independent_target_supply === 'not_offered'
       ? out.independent_target_supply : 'unverified';
+  const independentSupplyEvidence = modelIndependentTargetSupply === 'verified' && fit.verdict === 'match'
+    ? independentSupplyProof(salesPages, args.distributionReview.terms) : undefined;
+  const independentTargetSupply = fit.verdict === 'match' && modelIndependentTargetSupply === 'verified' && !independentSupplyEvidence
+    ? 'unverified' : modelIndependentTargetSupply;
   const resolved = independentTargetSupply === 'verified' ? fit
     : channelWeak(fit, independentTargetSupply === 'not_offered'
       ? '强判确认候选未独立供应目标品类商品。' : '强判尚未核实候选独立供应目标品类商品。');
-  return { ...resolved, independentTargetSupply, supportedSales };
+  return { ...resolved, independentTargetSupply, modelIndependentTargetSupply, independentSupplyEvidence, supportedSales };
 }
