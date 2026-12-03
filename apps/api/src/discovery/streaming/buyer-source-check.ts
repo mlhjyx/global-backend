@@ -94,7 +94,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
   const groupCheckUnavailable = input.verifyGroup && groupResult.status === 'rejected';
   const pages = [homepage, aboutResult.status === 'fulfilled' ? aboutResult.value : null, input.page]
     .filter((page): page is CompanyOverviewPage => Boolean(page));
-  const locations = pages.flatMap(page => websiteLocationEvidence(page, source.domain));
+  const locations = pages.flatMap(page => websiteLocationEvidence(page, source.domain, input.name));
   const branchFacts = pages.map(page => websitePurchasingEvidence(page, company));
   const independentPurchasing = branchFacts.some(fact => fact.independentPurchasing);
   const purchasingGroup = independentPurchasing ? undefined : branchFacts.find(fact => fact.purchasingGroup)?.purchasingGroup;

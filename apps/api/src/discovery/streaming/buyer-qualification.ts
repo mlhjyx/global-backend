@@ -61,16 +61,16 @@ export function registryManufacturingCodes(attributes: unknown): string[] {
   const codes = record(record(attributes).ch_registry).sic_codes;
   if (!Array.isArray(codes)) return [];
   const validCodes = codes.filter((code): code is string => typeof code === 'string' && mapUkSicToNace(code) !== null);
-  return validCodes.filter(code => {
+  return validCodes.every(code => {
     const division = Number(code.slice(0, 2));
-    return division >= 10 && division <= 33;
-  });
+    return division >= 10 && division <= 32;
+  }) ? validCodes : [];
 }
 
 const RISKY_CHANNEL_ROLES = new Set(['service_provider', 'manufacturer', 'oem', 'system_integrator']);
-const SALE_SIGNAL = /\b(?:for sale|add to (?:cart|basket)|buy now|(?:in|out of) stock|price|order(?:able)?|resell(?:s|ing)?|distribut(?:or|ors|ion)|dealers?|stockists?|(?:authori[sz]ed|approved) (?:partner|supplier)|(?:we|our company) (?:sell|stock|supply))\b|[£€$]\s*\d|经销|代理|独立供货|可单独订购|在售/iu;
-const SERVICE_OR_COMPONENT = /\b(?:repair|service kits?|maintenance kits?|spares?|replacement parts?|control panels?|including .* capability|integrated .* (?:drives?|inverters?))\b|备件|配件|仅供维修/iu;
-const DIRECT_OFFER = /\b(?:add to (?:cart|basket)|buy now|in stock|for sale|order(?:able)?|unit price|stand[\s-]?alone|supply only|we sell|we distribute)\b|[£€$]\s*\d|单独供货|可单独订购/iu;
+const SALE_SIGNAL = /\b(?:for sale|add to (?:cart|basket)|buy now|(?:in|out of) stock|price|order(?:able)?|resell(?:s|ing)?|distribut(?:ors?|ion|es?|ing)|dealers?|stockists?|supply|supplies|sell(?:s|ing)?|sales?|(?:authori[sz]ed|approved) (?:partner|supplier))\b|[£€$]\s*\d|经销|代理|独立供货|可单独订购|在售/iu;
+const SERVICE_OR_COMPONENT = /\b(?:repair(?:s|ing)?|service kits?|maintenance kits?|spares?|replacement parts?|control panels?|including .* capability|integrated .* (?:drives?|inverters?))\b|备件|配件|仅供维修/iu;
+const DIRECT_OFFER = /\b(?:add to (?:cart|basket)|buy now|in stock|for sale|order(?:able)?|unit price|stand[\s-]?alone|supply only|we sell|we distribute|(?:authori[sz]ed|approved) (?:dealer|distributor))\b|[£€$]\s*\d|单独供货|可单独订购/iu;
 const NEGATED_SALE = /\b(?:do(?:es)? not|no longer|only (?:service|repair)|not (?:for sale|available for purchase))\b|仅维保|不销售/iu;
 
 export function riskyChannelRole(profile: ObjectiveCompanyProfile, manufacturingCodes: readonly string[] = []): boolean {
@@ -92,9 +92,18 @@ export function hasOwnBrandSignal(profile: ObjectiveCompanyProfile, terms: reado
 }
 
 export function supportsTargetSale(citation: FitCitation, terms: readonly string[], directOfferRequired: boolean): boolean {
-  if (!terms.length || NEGATED_SALE.test(citation.quote) || !hasProductTerm(citation.quote, terms) ||
+  const category = citation.catalogueCategory;
+  const hasProduct = hasProductTerm(citation.quote, terms) || Boolean(category &&
+    hasProductTerm(category.definition, terms) && hasProductTerm(citation.quote, [category.noun]));
+  if (!terms.length || NEGATED_SALE.test(citation.quote) || !hasProduct ||
       !SALE_SIGNAL.test(citation.quote)) return false;
   return !directOfferRequired || !SERVICE_OR_COMPONENT.test(citation.quote) || DIRECT_OFFER.test(citation.quote);
+}
+
+export function statesOwnBrandOnly(text: string, terms: readonly string[]): boolean {
+  return text.split(/(?<=[.!?])\s+|\n/u).some(sentence =>
+    /\b(?:only|exclusively) (?:sell|sells|supply|supplies|offers?) (?:products? under )?(?:our|its) own brand\b|\b(?:sell|supply|offer) (?:only|exclusively) (?:our|its) own brand\b|仅销售自有品牌/iu.test(sentence) &&
+    hasProductTerm(sentence, terms));
 }
 
 export function channelWeak(result: FitV3Result, reason: string): FitV3Result {
@@ -118,21 +127,35 @@ function firstCountry(words: string): string | null {
 }
 
 const REGISTRATION = /\b(?:registered|incorporated) in (?:the )?([a-z][a-z ]{1,55})/giu;
-const OPERATIONS = /\b(?:(?:operat(?:es?|ing)|based) (?:in|from)|(?:offices?|warehouses?|premises|branches|factory|facilities|trade counter|distribution cent(?:er|re)s?) (?:in|located in|based in)) (?:the )?([a-z][a-z ,]{1,62})/giu;
-const FOREIGN_CLAIM_CONTEXT = /\b(?:not|neither|no|customers?|suppliers?|brands?|vendors?|other companies|manufacturers?)\s*$/iu;
+const OWN_LOCATIONS = 'offices?|warehouses?|premises|branches|factory|facilities|trade counter|distribution cent(?:er|re)s?';
+const OPERATIONS = new RegExp(
+  '\\b(?:we (?:operate(?: (?:a|an|the|our) (?:' + OWN_LOCATIONS + '))? (?:in|from)|are based in)|' +
+  '(?:our|its own) (?:(?:own|local|registered|main) )?(?:' + OWN_LOCATIONS + ') (?:in|(?:is |are )?(?:located|based) in)) (?:the )?([a-z][a-z ,]{1,62})',
+  'giu',
+);
+const FOREIGN_CLAIM_CONTEXT = /\b(?:not|neither|no|customers?|suppliers?|brands?|vendors?|other companies|manufacturers?|parent company|parent group|trade fair|exhibition)\s*$/iu;
 
 function proof(page: CompanyOverviewPage, quote: string): SourcedCompanyFact | undefined {
   if (!quote || quote.length > 300 || !isContactFreeText(quote)) return undefined;
   return { url: page.url, quote, observedAt: page.fetchedAt };
 }
 
-export function websiteLocationEvidence(page: CompanyOverviewPage, domain: string): CompanyLocationEvidence[] {
+export function websiteLocationEvidence(page: CompanyOverviewPage, domain: string, legalName?: string | null): CompanyLocationEvidence[] {
   if (!companyWebsiteSource(page.url, domain)) return [];
   const text = page.text.normalize('NFKC').replace(/\s+/gu, ' ');
   const locations = new Map<string, CompanyLocationEvidence>();
   for (const [kind, pattern] of [['registration', REGISTRATION], ['operations', OPERATIONS]] as const) {
     for (const hit of text.matchAll(pattern)) {
       if (FOREIGN_CLAIM_CONTEXT.test(text.slice(Math.max(0, hit.index - 38), hit.index))) continue;
+      if (kind === 'registration') {
+        const before = text.slice(Math.max(0, hit.index - 170), hit.index);
+        const companyKey = normalizeCompanyName(legalName ?? '');
+        const startsStatement = /^\s*$/u.test(before) || /[.!?]\s*$/u.test(before);
+        const firstPerson = /\b(?:we|the company|our company)\s+(?:is|are|was|were)\s*$/iu.test(before);
+        const companySubject = companyKey.length >= 4 && (' ' + normalizeCompanyName(before) + ' ').includes(' ' + companyKey + ' ') &&
+          !/\b(?:subsidiar(?:y|ies)|parent|supplier|customer|affiliate|manufactur(?:ers?|ing partner))\b/iu.test(before.slice(-95));
+        if (!startsStatement && !firstPerson && !companySubject) continue;
+      }
       const country = hit[1]!.split(',').slice(0, 2).map(firstCountry).find(Boolean);
       if (!country) continue;
       const siteProof = proof(page, hit[0].trim());

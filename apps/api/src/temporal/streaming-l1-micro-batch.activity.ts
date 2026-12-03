@@ -468,7 +468,7 @@ async function extractSingleCompanyForMicroBatch(params: {
       evidenceLimit: resolved.evidenceLimit,
       authorizeExternalAction,
       verifiedRegistryCountry: companyRegistryCountry(company.attributes),
-      locationEvidence: salesPage ? websiteLocationEvidence(salesPage, objectiveProfile.domain) : [],
+      locationEvidence: salesPage ? websiteLocationEvidence(salesPage, objectiveProfile.domain, company.name) : [],
       rawEvidence: {
         id: company.id,
         name: company.name,
@@ -768,8 +768,9 @@ export async function processStreamingL1MicroBatchHelper(
           icpVersionHash: item.icpVersionHash, factVersionHash: item.factVersionHash,
           ...(fit.evidenceAudit ? {
             fitEvidenceBasis: fit.evidenceAudit.basis, fitPage: fit.evidenceAudit.page ?? null,
-            fitEvidence: fit.evidenceAudit.citations.map(({ source, url, quote, pageHash, observedAt }) => ({
+            fitEvidence: fit.evidenceAudit.citations.map(({ source, url, quote, pageHash, observedAt, catalogueCategory }) => ({
               source, url, pageHash, quoteHash: salesPageHash(quote), observedAt,
+              ...(catalogueCategory ? { categoryDefinitionHash: salesPageHash(catalogueCategory.definition) } : {}),
             })),
             fitSearch: fit.evidenceAudit.search ?? null,
             ...(fit.evidenceAudit.productFacts ? { fitProductFacts: fit.evidenceAudit.productFacts } : {}),

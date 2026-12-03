@@ -28,7 +28,7 @@ export function readSalesPageLinks(html: string, base: string, includeCompanyPag
 }
 
 const STORE_LINK = /\b(?:stores?|shops?|parts|spares|consumables|accessor(?:y|ies))\b/iu;
-const STORE_PAGE = /\/(?:c|p|product(?:s|-detail)?|shop|collections?|catalog(?:ue)?s?)\/[^/]/iu;
+const STORE_PAGE = /\/(?:c|p|product(?:s|-detail|-category)?|shop|collections?|catalog(?:ue)?s?)\/[^/]/iu;
 
 export function isShopLink(link: SalesPageLink): boolean {
   const page = new URL(link.url);

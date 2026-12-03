@@ -6,7 +6,7 @@ import { isExecutionControlError } from '../../execution-budget/execution-contro
 import { companyWebsiteSource, extractCompanyWebsiteOverview, type CompanyOverviewPage } from '../website-profile/company-overview';
 import { salesPageHash } from '../../shared-facts/website-sales-evidence';
 import { scrubModelInputText } from './objective-company-extractor';
-import { hasProductTerm } from '../product-intent';
+import { hasProductTerm, productTerms } from '../product-intent';
 import { isContactFreeText } from '../raw-source-provider-normalizer';
 import { fetchSalesEvidencePage, type ExtractCompanyWebsiteStreamingInput } from './raw-http-extractor';
 import { withFetchDeadline } from './fetch-deadline';
@@ -16,7 +16,11 @@ import { firstPartySalesLink, isShopLink, productCatalogNouns, productPageScore,
 import { buildSharedPoolRecallQueryFromIcp } from './streaming-l0-shared-recall';
 
 export type FitEvidenceSource = 'current_page' | 'shared_profile' | 'historical_verified' | 'targeted_search' | 'verified_shop';
-export interface FitCitation extends WebsiteSalesEvidence {
+interface TenantSalesEvidence extends WebsiteSalesEvidence {
+  readonly catalogueCategory?: { readonly noun: string; readonly definition: string };
+}
+
+export interface FitCitation extends TenantSalesEvidence {
   source: FitEvidenceSource;
   tenantOnly?: true;
 }
@@ -24,7 +28,8 @@ export interface SalesSearchOutcome {
   status: 'verified' | 'no_evidence' | 'unavailable' | 'limit' | 'no_product';
   query?: string;
   hitUrl?: string;
-  evidence: WebsiteSalesEvidence[];
+  evidence: TenantSalesEvidence[];
+  page?: CompanyOverviewPage;
   verifiedShop?: true;
 }
 
@@ -39,13 +44,22 @@ export function fitProductTerms(icp: FitV3IcpContext): readonly string[] {
 /** An approved product phrase can include a specification absent from a genuine reseller's catalogue. */
 export function qualificationProductTerms(icp: FitV3IcpContext): readonly string[] {
   const direct = fitProductTerms(icp);
+  const englishWords = (text: string) => text.match(/[a-z]+(?:-[a-z]+)*/giu) ?? [];
+  const singular = (text: string) => text.replace(/([a-z]{3}[^s])s$/iu, '$1');
+  const nouns = new Set(direct.map(term => singular(englishWords(term).at(-1) ?? '').toLowerCase()));
   const families = direct.flatMap(term => {
-    const parts = term.match(/[a-z]+(?:-[a-z]+)*/giu);
-    if (!parts || parts.length < 3 || !/^[a-z][a-z -]+$/iu.test(term)) return [];
+    const parts = englishWords(term);
+    if (parts.length < 3 || !/^[a-z][a-z -]+$/iu.test(term)) return [];
     const tail = parts.slice(parts.length >= 5 ? -3 : -2).join(' ');
     return [tail, term.replace(/^[a-z]+(?:-[a-z]+)+\s+/iu, '')];
   });
-  return [...new Set([...direct, ...families])];
+  const attributes = icp.companyAttributes as { keywords?: unknown } | null;
+  const supplied = productTerms(attributes?.keywords).filter(term => {
+    const words = englishWords(term);
+    return words.length >= 2 && nouns.has(singular(words.at(-1)!).toLowerCase());
+  });
+  const terms = [...direct, ...families, ...supplied];
+  return [...new Set([...terms, ...terms.map(singular)])];
 }
 
 export function relevantSalesEvidence(evidence: readonly WebsiteSalesEvidence[], terms: readonly string[]): WebsiteSalesEvidence[] {
@@ -53,13 +67,51 @@ export function relevantSalesEvidence(evidence: readonly WebsiteSalesEvidence[],
     item.products?.some(product => hasProductTerm(product, terms)));
 }
 
+const ORDER_ITEM = /\b(?:add to (?:cart|basket)|buy now|order online)\b/iu;
+const ITEM_PRICE = /(?:[£$€]|&(?:pound|euro|dollar);)\s*\d/iu;
+const DEALER_DECLARATION = /\b(?:authori[sz]ed|appointed) (?:(?:value|channel|trade) )?(?:provider|distributor|dealer|reseller)\b/iu;
+const CATALOGUE_PATH = /\/(?:product(?:s|-category)?|shop|collections?|catalog(?:ue)?s?)(?:\/|$)/iu;
+const CATALOGUE_ACTION = /\b(?:view (?:all )?products?|get a quote|request a quote|buy now|add to (?:cart|basket))\b/iu;
+
+export function hasDistributorCatalogue(pages: readonly CompanyOverviewPage[], domain: string,
+  terms: readonly string[]): boolean {
+  const official = pages.filter(page => companyWebsiteSource(page.url, domain));
+  return official.some(page => DEALER_DECLARATION.test(page.text)) &&
+    official.some(page => CATALOGUE_PATH.test(new URL(page.url).pathname) &&
+      hasProductTerm(page.text, terms) && CATALOGUE_ACTION.test(page.text));
+}
+
 /** Same-tenant model input only. Retain the whole sourced statement, including qualifiers and negation. */
-export function tenantSalesStatements(page: CompanyOverviewPage, domain: string, terms: readonly string[]): WebsiteSalesEvidence[] {
+export function tenantSalesStatements(page: CompanyOverviewPage, domain: string, terms: readonly string[]): TenantSalesEvidence[] {
   if (!companyWebsiteSource(page.url, domain)) return [];
   const commercial = /\b(?:distribut(?:ors?|ion)|dealers?|stockists?|authorized|authorised|suppliers?|(?:in|out of) stock|suppl(?:y|ies|ying)|sell(?:s|ing)?|sales?|buy|view product|sold out|add to (?:cart|basket)|in stock|händler|vertrieb|verkauf|distributeurs?|revendeurs?|vente|distribuidores?|distribuidor(?:a|es)?|distribuidores? oficiales?|venta|ventas|distributori|distributore|rivenditor[ei]|vendita|distribuidores? oficiais|venda|vendas|verkoop|wederverkopers?)\b|经销|代理|在售/iu;
   const pageHash = salesPageHash(page.text);
   const sentences = page.text.split(/(?<=[.!?])\s+|[\r\n]+/u);
   const statements = [...sentences];
+  const cards: TenantSalesEvidence[] = [];
+  const verificationPage = { ...page, text: page.text.normalize('NFKC').replace(/\s+/gu, ' ').trim() };
+  const definition = sentences.flatMap(sentence => {
+    const match = /\b(?:type|kind) of (?:a |an |the )?([a-z -]{5,60}?) (?:is|are) (.*)$/iu.exec(sentence.trim());
+    if (!match || !hasProductTerm(match[2]!, terms) || sentence.length > 240 ||
+        scrubModelInputText(sentence) !== sentence) return [];
+    const noun = match[1]!.trim().split(/\s+/u).at(-1);
+    return noun && noun.length >= 6 ? [{ noun, definition: sentence.trim() }] : [];
+  })[0];
+  for (const [i, sentence] of sentences.entries()) {
+    if (!ORDER_ITEM.test(sentence)) continue;
+    for (let width = Math.min(i + 1, 5); width >= 2; width--) {
+      const quote = sentences.slice(i - width + 1, i + 1).join(' ').trim();
+      if (quote.length > 360 || !ITEM_PRICE.test(quote) || scrubModelInputText(quote) !== quote) continue;
+      const category = hasProductTerm(quote, terms) ? undefined : definition;
+      if (category ? !hasProductTerm(quote, [category.noun]) : !hasProductTerm(quote, terms)) continue;
+      const verified = extractCompanyWebsiteOverview({ description: quote }, verificationPage);
+      if (!verified?.description) continue;
+      cards.push({ url: page.url, quote: verified.description, pageHash, observedAt: page.fetchedAt,
+        ...(category ? { catalogueCategory: category } : {}) });
+      break;
+    }
+    if (cards.length >= 3) break;
+  }
   const catalogTerms = productPageScore({ url: page.url, label: '' }, terms, true) >= 2 &&
     hasProductTerm(page.text, terms) ? productCatalogNouns(terms) : [];
   const cardTerms = [...terms, ...catalogTerms];
@@ -84,15 +136,15 @@ export function tenantSalesStatements(page: CompanyOverviewPage, domain: string,
       statements.push(card);
     }
   }
-  const verificationPage = { ...page, text: page.text.normalize('NFKC').replace(/\s+/gu, ' ').trim() };
-  return statements.flatMap(statement => {
+  const prose = statements.flatMap(statement => {
     const quote = statement.trim();
     if (quote.length > 360 || !commercial.test(quote) || !hasProductTerm(quote, cardTerms) ||
         scrubModelInputText(quote) !== quote) return [];
     // Same publication-text filter as the company overview and an exact original span.
     const verified = extractCompanyWebsiteOverview({ description: quote }, verificationPage);
     return verified?.description ? [{ url: page.url, quote: verified.description, pageHash, observedAt: page.fetchedAt }] : [];
-  }).slice(0, 3);
+  });
+  return [...new Map([...cards, ...prose].map(item => [item.quote, item])).values()].slice(0, 3);
 }
 
 export async function confirmSalesPage(input: ExtractCompanyWebsiteStreamingInput, proof: WebsiteSalesEvidence,
@@ -176,8 +228,8 @@ export async function searchSalesEvidence(input: ExtractCompanyWebsiteStreamingI
     const evidence = relevantSalesEvidence(captureSalesEvidence(page, domain, salesVocabulary(p), p.productTags), terms);
     const tenantEvidence = tenantSalesStatements(page, domain, terms)
       .filter(item => !evidence.some(shared => shared.quote === item.quote));
-    if (evidence.length || tenantEvidence.length) {
-      confirmed ??= { status: 'verified', query, hitUrl: page.url, evidence: [...tenantEvidence, ...evidence],
+    if (evidence.length || tenantEvidence.length || hasProductTerm(page.text, terms)) {
+      confirmed ??= { status: 'verified', query, hitUrl: page.url, evidence: [...tenantEvidence, ...evidence], page,
         ...(verifiedShop ? { verifiedShop } : {}) };
     }
   };
