@@ -234,6 +234,13 @@ export function hasSellerCatalogProductLinks(page: SellerWebsiteLink & { text: s
   return extractSellerWebsiteLinks(page.text, page.url).some(({ productRole }) => productRole === 'detail');
 }
 
+export function sellerWebsiteFollowupGroup(page: SellerWebsiteLink): 'product' | 'market' | null {
+  const path = pagePath(page.url);
+  if (!path) return null;
+  if (page.productRole !== undefined && page.productRole !== 'detail') return 'product';
+  return CONTACT_PATH.test(path) || OFFICE_NETWORK_PATH.test(path) || DEALER_PATH.test(path) ? 'market' : null;
+}
+
 /** Follow at most one product link and one office link from the already selected pages. */
 export function selectSellerWebsiteFollowups(
   pages: readonly (SellerWebsiteLink & { text: string })[],
@@ -242,11 +249,7 @@ export function selectSellerWebsiteFollowups(
   const scheduled = new Set(scheduledUrls.map(sellerWebsiteUrlKey));
   const followups = new Map<'product' | 'market', { link: SellerWebsiteLink; score: number }>();
   for (const page of pages) {
-    const path = pagePath(page.url);
-    if (!path) continue;
-    const group = page.productRole !== undefined && page.productRole !== 'detail' ? 'product'
-      : CONTACT_PATH.test(path) || OFFICE_NETWORK_PATH.test(path) || DEALER_PATH.test(path) ? 'market'
-      : null;
+    const group = sellerWebsiteFollowupGroup(page);
     if (!group) continue;
     for (const link of extractSellerWebsiteLinks(page.text, page.url)) {
       if (scheduled.has(sellerWebsiteUrlKey(link.url))) continue;

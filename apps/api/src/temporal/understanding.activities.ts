@@ -1,4 +1,4 @@
-import { readCustomerCommand } from './customer-command.repository';
+import { readCustomerCommand, withCustomerCommand } from './customer-command.repository';
 import type { CustomerCommand } from './customer-command';
 import { ApplicationFailure, Context } from '@temporalio/activity';
 import { PrismaService } from '../prisma/prisma.service';
@@ -20,15 +20,19 @@ import {
   isEligibleSellerOfferingUrl,
   hasSellerCatalogProductLinks,
   isOfferingPage,
+  sellerWebsiteFollowupGroup,
   selectKeySubpages,
   selectSellerWebsiteFollowups,
   selectSellerWebsiteSubpages,
+  sellerWebsiteUrlKey,
   type SellerWebsiteLink,
 } from '../adapters/site-links';
 import { websiteMarketEvidenceSnippets } from '../company/understanding-markets';
 import { withTaskTimeoutSignal } from '../model-gateway/task-timeout';
+import { resolveCrossChannelFallbackModels } from '../model-gateway/model-fallback';
 import { extractPublicContacts } from '../adapters/contact-extractor';
-import { executeStructuredTaskWithRuntime } from '../model-runtime/structured-task-runtime-bridge';
+import { executeStructuredTaskWithRuntime, type StructuredTaskRuntimeOptions } from '../model-runtime/structured-task-runtime-bridge';
+import type { AiTaskContract } from '../ai-tasks/task-contract';
 import type { RuntimeTelemetry } from '../model-runtime/types';
 import {
   executeSkillWithRuntime,
@@ -99,6 +103,8 @@ type UnderstandingAuthorityInput = Readonly<Partial<CustomerCommand> & {
   companyId: string;
 }>;
 
+type InteractiveExtractionTiming = { deadlineAt?: number };
+
 export interface UnderstandingInput extends UnderstandingAuthorityInput {
   website: string;
 }
@@ -137,6 +143,13 @@ function crawlProducer(receipt: DurableExecutionReceipt): string {
 /** Keep Temporal payloads bounded — a page beyond this adds noise, not facts. */
 const MAX_PAGE_CHARS = 40_000;
 const WEBSITE_MODEL_TOTAL_MS = 32_000;
+const INTERACTIVE_MODEL_TOTAL_MS = 44_000;
+const INTERACTIVE_MODEL_HEARTBEAT_MS = 2_000;
+// A real fallback took over 11s after the primary timed out. Reserve room
+// for gateway latency and the bounded repair before choosing the primary.
+const WEBSITE_MODEL_FALLBACK_RESERVE_MS = 14_000;
+const LUNA_WEBSITE_EXTRACTION_ATTEMPT_MS = 29_000;
+const LUNA_WEBSITE_PROFILE_ATTEMPT_MS = 22_000;
 const WEBSITE_CATALOG_RENDER_MS = 8_000;
 const MAX_GUIDED_SUBPAGES = MAX_UNDERSTANDING_SUBPAGES - 2;
 
@@ -242,9 +255,11 @@ export function createUnderstandingActivities(deps: {
 
   const crawlViaBroker = async (
     workspaceId: string, companyId: string, url: string, accountKey: string, captureNavigation: boolean,
+    signal?: AbortSignal,
   ): Promise<CrawledPage> => {
     const result = await invokeCrawl<{ url: string; sellerHomepage?: true }, CrawlResult>(
-      'crawl4ai.fetch', { url, ...(captureNavigation ? { sellerHomepage: true } : {}) }, workspaceId, companyId, accountKey,
+      'crawl4ai.fetch', { url, ...(captureNavigation ? { sellerHomepage: true } : {}) },
+      workspaceId, companyId, accountKey, signal,
     );
     return { url, text: result.data.text, durableReceipt: result.durableReceipt };
   };
@@ -254,8 +269,9 @@ export function createUnderstandingActivities(deps: {
     page: CrawledPage,
     accountKey: string,
     maxChars: number,
+    crawlSignal = activityCancellationSignal(),
   ): Promise<CrawledPage> => {
-    const signal = withTaskTimeoutSignal(activityCancellationSignal(), WEBSITE_CATALOG_RENDER_MS);
+    const signal = withTaskTimeoutSignal(crawlSignal, WEBSITE_CATALOG_RENDER_MS);
     try {
       const rendered = await invokeCrawl<Crawl4aiRenderInput, CrawlHtmlResult & { robotsBlocked?: boolean }>(
         'crawl4ai.render', { url: page.url, spaMode: true, waitUntil: 'domcontentloaded', delayBeforeReturnHtmlSeconds: 1 },
@@ -271,7 +287,7 @@ export function createUnderstandingActivities(deps: {
         ...(rendered.durableReceipt ? { durableReceipt: rendered.durableReceipt } : {}),
       };
     } catch (error) {
-      if (isExecutionControlError(error) || isHttpFirstFatalError(error) || activityCancellationSignal()?.aborted) throw error;
+      if (isExecutionControlError(error) || isHttpFirstFatalError(error) || crawlSignal?.aborted) throw error;
       return page;
     }
   };
@@ -279,16 +295,19 @@ export function createUnderstandingActivities(deps: {
   const fetchHomepage = async (
     { workspaceId, companyId, website }: UnderstandingInput,
     accountKey: string,
+    signal = activityCancellationSignal(),
   ): Promise<CrawledPage> => {
     const fetched = await invokeCrawl<{ url: string; sellerHomepage: true }, CrawlResult>(
-      'crawl4ai.fetch', { url: website, sellerHomepage: true }, workspaceId, companyId, accountKey,
+      'crawl4ai.fetch', { url: website, sellerHomepage: true }, workspaceId, companyId, accountKey, signal,
     );
     const primary = { url: website, text: fetched.data.text, durableReceipt: fetched.durableReceipt };
     if (hasHomepageBody(primary.text)) return primary;
+    // A timed-out fetch degrades to empty text; do not spend another broker call.
+    signal?.throwIfAborted();
 
     try {
       const rendered = await invokeCrawl<Crawl4aiRenderInput, CrawlHtmlResult & { robotsBlocked?: boolean }>(
-        'crawl4ai.render', { url: website, spaMode: true }, workspaceId, companyId, accountKey,
+        'crawl4ai.render', { url: website, spaMode: true }, workspaceId, companyId, accountKey, signal,
       );
       if (rendered.data.robotsBlocked) {
         throw ApplicationFailure.nonRetryable('Homepage disallowed by robots.txt', 'ROBOTS_DISALLOWED');
@@ -297,12 +316,12 @@ export function createUnderstandingActivities(deps: {
       if (hasHomepageBody(text)) return { url: website, text, durableReceipt: rendered.durableReceipt };
     } catch (error) {
       if (error instanceof ApplicationFailure || isExecutionControlError(error) ||
-          isHttpFirstFatalError(error) || activityCancellationSignal()?.aborted) throw error;
+          isHttpFirstFatalError(error) || signal?.aborted) throw error;
       // Renderer transport failure can still leave an ordinary HTML page available.
     }
 
     const raw = await invokeCrawl<HttpGetInput, HttpGetOutput>(
-      'http.get', { url: website, respectRobots: true }, workspaceId, companyId, accountKey,
+      'http.get', { url: website, respectRobots: true }, workspaceId, companyId, accountKey, signal,
     );
     if (raw.data.blocked === 'robots_disallowed') {
       throw ApplicationFailure.nonRetryable('Homepage disallowed by robots.txt', 'ROBOTS_DISALLOWED');
@@ -335,19 +354,20 @@ export function createUnderstandingActivities(deps: {
   };
 
   const extractWebsiteProfile = async (
-    args: UnderstandingInput & { text: string },
+    args: UnderstandingInput & InteractiveExtractionTiming & { text: string },
     accountKey: string,
     bounded: boolean,
   ): Promise<WebsiteProfileExtraction> => {
     const contract = getTask('company_understanding.extract_profile');
+    const { model, signal, runtimeOptions } = websiteModelAttempt(contract, bounded, args.deadlineAt);
     const result = await executeStructuredTaskWithRuntime(
       deps.gateway,
       {
         task: contract?.id ?? 'company_understanding.extract_profile',
         prompt: wrapUntrustedWebContent(args.website || 'company-homepage', args.text),
         system: withUntrustedWebContentGuard(contract?.description),
-        model: contract?.model,
-        signal: websiteModelSignal(bounded),
+        model,
+        signal,
         schema: contract?.outputSchema ?? { required: ['industry', 'summary'] },
       },
       {
@@ -356,8 +376,8 @@ export function createUnderstandingActivities(deps: {
         correlationId: attemptCorrelationId(),
         durableResultSchema: 'understanding-profile/v1',
       },
-      { telemetry: deps.runtimeTelemetry },
-    );
+      { ...runtimeOptions, telemetry: deps.runtimeTelemetry },
+    ).catch((error: unknown) => websiteModelFailure(error, signal, args.deadlineAt));
     return {
       profile: result.data as WebsiteProfileExtraction['profile'],
       ...(result.durableReceipt ? { durableReceipt: result.durableReceipt } : {}),
@@ -420,7 +440,6 @@ export function createUnderstandingActivities(deps: {
       companyId: string;
       failure: UnderstandingFailure;
     }): Promise<void> {
-      await requireCommand(args);
       const label = understandingFailureLabel(args.failure);
       if (label === null) {
         throw ApplicationFailure.nonRetryable(
@@ -428,23 +447,26 @@ export function createUnderstandingActivities(deps: {
           'UNDERSTANDING_FAILURE_INVALID',
         );
       }
-      await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
-        tx.companyProfile.update({
+      // Reserve one connection for both authorization and the status write.
+      await withCustomerCommand(deps.prisma, args, 'CompanyProfileCreated', async (tx) => {
+        await tx.companyProfile.update({
           where: { id: args.companyId },
           data: {
             status: 'DRAFT',
             understandingFailedAt: new Date(),
             understandingLastError: label,
           },
-        }),
-      );
+        });
+      });
     },
 
     async crawlWebsite(
-      args: UnderstandingAuthorityInput & { companyId: string; website: string },
+      args: UnderstandingInput & InteractiveExtractionTiming,
     ): Promise<CrawledPage> {
-      return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, async (accountKey) => {
-        const crawled = await fetchHomepage(args, accountKey);
+      return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
+        const signal = websiteDeadlineSignal(args.deadlineAt);
+        const crawled = await fetchHomepage(args, accountKey, signal)
+          .catch((error: unknown) => websiteDeadlineFailure(error, signal, args.deadlineAt));
         const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
         return {
           url: args.website,
@@ -472,53 +494,88 @@ export function createUnderstandingActivities(deps: {
     /** Crawl subpages, tolerating individual failures — a broken page must not kill the run. */
     async crawlPages(
       args: UnderstandingAuthorityInput & { companyId: string } & (
-        { urls: string[]; guided?: never } | { website: string; subpages: SellerWebsiteLink[]; guided: true }
+        { urls: string[]; guided?: never; deadlineAt?: never } |
+        (InteractiveExtractionTiming & { website: string; subpages: SellerWebsiteLink[]; guided: true })
       ),
     ): Promise<{ pages: CrawledPage[] }> {
-      return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, async (accountKey) => {
+      return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
         const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
-        const crawl = async (links: SellerWebsiteLink[]): Promise<CrawledPage[]> => {
-          const settled = await Promise.allSettled(links.map(({ url }) =>
-            crawlViaBroker(args.workspaceId, args.companyId, url, accountKey, Boolean(args.guided))));
-          return settled.flatMap((result, index) => {
-            if (result.status === 'rejected') {
-              if (isExecutionControlError(result.reason)) throw result.reason;
-              console.warn(`[understanding] subpage crawl failed ${links[index].url}: ${scrubInlinePiiForWorkflowHistory(String(result.reason)).slice(0, 200)}`);
-              return [];
-            }
-            const { url, text, durableReceipt } = result.value;
-            const { productRole } = links[index];
-            return text.trim() ? [{
-              url,
-              ...(productRole ? { productRole } : {}),
-              text: compactWorkflowPageText(text, maxChars).text,
-              ...(durableReceipt ? { durableReceipt } : {}),
-            }] : [];
-          });
-        };
+        const signal = websiteDeadlineSignal(args.deadlineAt);
+        try {
+          const crawl = async (links: SellerWebsiteLink[]): Promise<CrawledPage[]> => {
+            const settled = await Promise.allSettled(links.map(({ url }) =>
+              crawlViaBroker(args.workspaceId, args.companyId, url, accountKey, Boolean(args.guided), signal)));
+            if (args.deadlineAt !== undefined) signal?.throwIfAborted();
+            return settled.flatMap((result, index) => {
+              if (result.status === 'rejected') {
+                if (isExecutionControlError(result.reason)) throw result.reason;
+                console.warn(`[understanding] subpage crawl failed ${links[index].url}: ${scrubInlinePiiForWorkflowHistory(String(result.reason)).slice(0, 200)}`);
+                return [];
+              }
+              const { url, text, durableReceipt } = result.value;
+              const { productRole } = links[index];
+              return text.trim() ? [{
+                url,
+                ...(productRole ? { productRole } : {}),
+                text: compactWorkflowPageText(text, maxChars).text,
+                ...(durableReceipt ? { durableReceipt } : {}),
+              }] : [];
+            });
+          };
 
-        const subpages = args.guided ? args.subpages.slice(0, MAX_GUIDED_SUBPAGES) : args.urls.map((url) => ({ url }));
-        const pages = await crawl(subpages);
-        if (args.guided) {
-          // A catalog or a contact hub can publish the actual evidence one link deeper.
-          const followups = selectSellerWebsiteFollowups(pages, [args.website, ...subpages.map(({ url }) => url)]);
-          pages.push(...await crawl(followups));
-          const hasDetailPage = pages.some((page) => page.productRole === 'detail');
-          const catalog = pages.filter((page) =>
-            (page.productRole === 'catalog' || (page.productRole === 'index' && !hasDetailPage)) &&
-            !hasSellerCatalogProductLinks(page)).at(-1);
-          if (catalog) pages[pages.indexOf(catalog)] = await renderWebsiteCatalog(args, catalog, accountKey, maxChars);
+          const subpages = args.guided ? args.subpages.slice(0, MAX_GUIDED_SUBPAGES) : args.urls.map((url) => ({ url }));
+          const scheduledUrls = args.guided ? [args.website, ...subpages.map(({ url }) => url)] : [];
+          let pages: CrawledPage[];
+          if (args.deadlineAt === undefined) {
+            pages = await crawl(subpages);
+            if (args.guided) pages.push(...await crawl(selectSellerWebsiteFollowups(pages, scheduledUrls)));
+          } else {
+            // An overseas-office page can be fetched as soon as its parent is
+            // ready, even while an unrelated product page is rendering.
+            const initial = subpages.map((link) => ({ link, result: crawl([link]) }));
+            const followups = new Map<string, Promise<CrawledPage[]>>();
+            const follow = async (group: 'product' | 'market') => {
+              const sources = await Promise.all(initial
+                .filter(({ link }) => sellerWebsiteFollowupGroup(link) === group)
+                .map(({ result }) => result));
+              const [link] = selectSellerWebsiteFollowups(sources.flat(), scheduledUrls);
+              if (!link) return [];
+              const key = sellerWebsiteUrlKey(link.url);
+              const pending = followups.get(key);
+              if (pending) return pending;
+              const result = crawl([link]);
+              followups.set(key, result);
+              return result;
+            };
+            const [first, product, market] = await Promise.all([
+              Promise.all(initial.map(({ result }) => result)),
+              follow('product'),
+              follow('market'),
+            ]);
+            const followed = [...new Map([...product, ...market].map((page) => [sellerWebsiteUrlKey(page.url), page])).values()];
+            pages = [...first.flat(), ...followed];
+          }
+          if (args.guided) {
+            const hasDetailPage = pages.some((page) => page.productRole === 'detail');
+            const catalog = pages.filter((page) =>
+              (page.productRole === 'catalog' || (page.productRole === 'index' && !hasDetailPage)) &&
+              !hasSellerCatalogProductLinks(page)).at(-1);
+            if (catalog) pages[pages.indexOf(catalog)] = await renderWebsiteCatalog(args, catalog, accountKey, maxChars, signal);
+          }
+          return { pages };
+        } catch (error) {
+          return websiteDeadlineFailure(error, signal, args.deadlineAt);
         }
-        return { pages };
       }));
     },
 
-    async extractClaims(args: UnderstandingAuthorityInput & { text: string; sourceUrl?: string }): Promise<{
+    async extractClaims(args: UnderstandingAuthorityInput & InteractiveExtractionTiming & { text: string; sourceUrl?: string }): Promise<{
       claims: ExtractedWebsiteClaim[];
       durableReceipt?: DurableExecutionReceipt;
     }> {
-      return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, async (accountKey) => {
+      return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
         const contract = getTask('company_understanding.extract_claims');
+        const { model, signal, runtimeOptions } = websiteModelAttempt(contract, Boolean(args.sourceUrl), args.deadlineAt);
         const result = await executeSkillWithRuntime(
           deps.skills ?? STATIC_SKILL_RESOLVER,
           deps.gateway,
@@ -527,9 +584,8 @@ export function createUnderstandingActivities(deps: {
             task: contract?.id ?? 'company_understanding.extract_claims',
             prompt: wrapUntrustedWebContent('company-website', websiteModelText(args.text, Boolean(args.sourceUrl))),
             system: withUntrustedWebContentGuard(contract?.description),
-            model: contract?.model, // 中转站解析该 model 名（DeepSeek 等）
-            // B5：活动取消/超时传播到网关的 HTTP 请求（AbortSignal 贯通）。
-            signal: websiteModelSignal(Boolean(args.sourceUrl)),
+            model,
+            signal,
             schema: contract?.outputSchema ?? { required: ['claims'] },
           },
           {
@@ -538,8 +594,8 @@ export function createUnderstandingActivities(deps: {
             correlationId: attemptCorrelationId(),
             durableResultSchema: 'understanding-claims/v1',
           },
-          { telemetry: deps.runtimeTelemetry },
-        ).catch(skillDenialFailure);
+          { ...runtimeOptions, telemetry: deps.runtimeTelemetry },
+        ).catch((error: unknown) => websiteModelFailure(error, signal, args.deadlineAt));
         const fromModel = (result.data as { claims?: ExtractedWebsiteClaim[] })?.claims;
         if (!Array.isArray(fromModel)) throw new Error('UNDERSTANDING_CLAIMS_INVALID');
         const claims = fromModel.filter((claim) => hasReviewableWebsiteEvidence(claim, args.text));
@@ -571,8 +627,8 @@ export function createUnderstandingActivities(deps: {
       }));
     },
 
-    async extractWebsiteProfile(args: UnderstandingInput & { text: string }): Promise<WebsiteProfileExtraction> {
-      return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, (accountKey) =>
+    async extractWebsiteProfile(args: UnderstandingInput & InteractiveExtractionTiming & { text: string }): Promise<WebsiteProfileExtraction> {
+      return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, (accountKey) =>
         extractWebsiteProfile({ ...args, text: websiteModelText(args.text, true) }, accountKey, true)));
     },
 
@@ -581,12 +637,13 @@ export function createUnderstandingActivities(deps: {
       await persistWebsiteProfile(args);
     },
 
-    async extractOfferings(args: UnderstandingAuthorityInput & { text: string; guided?: true }): Promise<{
+    async extractOfferings(args: UnderstandingAuthorityInput & InteractiveExtractionTiming & { text: string; guided?: true }): Promise<{
       offerings: ExtractedOffering[];
       durableReceipt?: DurableExecutionReceipt;
     }> {
-      return withActivityHeartbeat(30_000, () => withCompanyAttempt(args, async (accountKey) => {
+      return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
         const contract = getTask('company_understanding.extract_offerings');
+        const { model, signal, runtimeOptions } = websiteModelAttempt(contract, Boolean(args.guided), args.deadlineAt);
         const result = await executeSkillWithRuntime(
           deps.skills ?? STATIC_SKILL_RESOLVER,
           deps.gateway,
@@ -597,9 +654,8 @@ export function createUnderstandingActivities(deps: {
             system: withUntrustedWebContentGuard(args.guided
               ? `${contract?.description ?? ''} 真实的产品类别和型号系列均应收录。目录页逐条保留有原文支持的系列名称，如实引用包含名称或系列型号的产品文字，优先产品标题，忽略宣传标题和选择框中的推荐搜索词。`
               : contract?.description),
-            model: contract?.model,
-            // B5：活动取消/超时传播到网关的 HTTP 请求（AbortSignal 贯通）。
-            signal: websiteModelSignal(Boolean(args.guided)),
+            model,
+            signal,
             schema: contract?.outputSchema ?? { required: ['offerings'] },
           },
           {
@@ -608,8 +664,8 @@ export function createUnderstandingActivities(deps: {
             correlationId: attemptCorrelationId(),
             durableResultSchema: 'understanding-offerings/v1',
           },
-          { telemetry: deps.runtimeTelemetry },
-        ).catch(skillDenialFailure);
+          { ...runtimeOptions, telemetry: deps.runtimeTelemetry },
+        ).catch((error: unknown) => websiteModelFailure(error, signal, args.deadlineAt));
         const fromModel = (result.data as { offerings?: ExtractedOffering[] })?.offerings;
         if (!Array.isArray(fromModel)) throw new Error('UNDERSTANDING_OFFERINGS_INVALID');
         const normalizedText = args.text.replace(/\s+/gu, ' ');
@@ -902,9 +958,70 @@ function websiteModelText(text: string, bounded: boolean): string {
   return bounded ? compactWorkflowPageText(text, 12_000).text : text;
 }
 
-function websiteModelSignal(bounded: boolean): AbortSignal | undefined {
+function websiteActivityHeartbeat({ deadlineAt }: InteractiveExtractionTiming): number {
+  return deadlineAt === undefined ? 30_000 : INTERACTIVE_MODEL_HEARTBEAT_MS;
+}
+
+function websiteModelFailure(error: unknown, signal: AbortSignal | undefined, deadlineAt: number | undefined): never {
+  // The outer attempt's own timeout can arrive as a DOMException. The
+  // earlier primary-attempt timeout still belongs to cross-channel fallback.
+  if (deadlineAt !== undefined && signal?.aborted && signal.reason === error &&
+      error instanceof Error && error.name === 'TimeoutError') {
+    throw ApplicationFailure.nonRetryable('UNDERSTANDING_TIMEOUT', 'UNDERSTANDING_TIMEOUT');
+  }
+  return skillDenialFailure(error);
+}
+
+/**
+ * A crawl stopped by the interactive deadline reports the user-facing timeout.
+ * The worker's failure converter would otherwise rename the DOMException to a
+ * bare `Error`. Already classified failures (robots, control) keep their type.
+ */
+function websiteDeadlineFailure(error: unknown, signal: AbortSignal | undefined, deadlineAt: number | undefined): never {
+  if (deadlineAt !== undefined && !(error instanceof ApplicationFailure) && !isExecutionControlError(error) &&
+      signal?.aborted && signal.reason instanceof Error && signal.reason.name === 'TimeoutError') {
+    throw ApplicationFailure.nonRetryable('UNDERSTANDING_TIMEOUT', 'UNDERSTANDING_TIMEOUT');
+  }
+  throw error;
+}
+
+function websiteRemainingMs(deadlineAt: number): number {
+  const remaining = deadlineAt - Date.now();
+  if (remaining <= 0) {
+    throw ApplicationFailure.nonRetryable('UNDERSTANDING_TIMEOUT', 'UNDERSTANDING_TIMEOUT');
+  }
+  return remaining;
+}
+
+function websiteDeadlineSignal(deadlineAt: number | undefined): AbortSignal | undefined {
   const signal = activityCancellationSignal();
-  return bounded ? withTaskTimeoutSignal(signal, WEBSITE_MODEL_TOTAL_MS) : signal;
+  return deadlineAt === undefined ? signal : withTaskTimeoutSignal(signal, websiteRemainingMs(deadlineAt));
+}
+
+function websiteModelAttempt(
+  contract: AiTaskContract | undefined,
+  bounded: boolean,
+  deadlineAt: number | undefined,
+): { model: string | undefined; signal: AbortSignal | undefined; runtimeOptions?: StructuredTaskRuntimeOptions } {
+  const cancellation = activityCancellationSignal();
+  const model = contract?.model;
+  if (deadlineAt === undefined) {
+    return { model, signal: bounded ? withTaskTimeoutSignal(cancellation, WEBSITE_MODEL_TOTAL_MS) : cancellation };
+  }
+  const remaining = Math.min(INTERACTIVE_MODEL_TOTAL_MS, websiteRemainingMs(deadlineAt));
+  const signal = withTaskTimeoutSignal(cancellation, remaining);
+  if (model !== 'gpt-6-luna' || !contract) return { model, signal };
+
+  // Only skip to the known fast model when the operator already admitted it
+  // as this task's first fallback. Other deployments keep their chosen route.
+  const [fallback] = resolveCrossChannelFallbackModels(model, contract.id);
+  if (fallback !== 'deepseek-flash') return { model, signal };
+  const primaryAttemptTimeoutMs = contract.id === 'company_understanding.extract_profile'
+    ? LUNA_WEBSITE_PROFILE_ATTEMPT_MS
+    : LUNA_WEBSITE_EXTRACTION_ATTEMPT_MS;
+  return remaining < primaryAttemptTimeoutMs + WEBSITE_MODEL_FALLBACK_RESERVE_MS
+    ? { model: fallback, signal }
+    : { model, signal, runtimeOptions: { primaryAttemptTimeoutMs } };
 }
 
 /** B5：活动取消信号（单元测试/非活动环境下返回 undefined）。 */
