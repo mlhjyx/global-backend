@@ -177,6 +177,11 @@ export interface HttpFirstOptions {
   freshCacheTtlMs?: number;
   /** 可注入时钟（供单测验证新鲜期判断）。 */
   nowMs?: () => number;
+  /**
+   * 拿到 HTML 响应正文后回调一次（含薄页、随后返回 null 的情况）。C1b：浏览器回落时用它当原始对照，
+   * 判断页面上有没有 Cloudflare 混淆邮箱。只供服务端工具组合使用。
+   */
+  onRawHtml?: (html: string) => void;
   /** 与 ToolContext / guarded-http 同签名：出网授权与逐跳物理出口观测。 */
   hooks?: {
     signal?: AbortSignal;
@@ -465,6 +470,7 @@ async function extractFetchedResponse(
   if (!acceptsHtml(fetched.contentType, options.exactUrl)) return null;
   try {
     const html = decodeHtml(fetched.body, fetched.contentType);
+    options.onRawHtml?.(html);
     return extractResponsePage(html, options, minChars, responseContext(url, fetched));
   } catch {
     return null;
