@@ -1,4 +1,4 @@
-import { planBuyerSegments, profileBuyerSegments, SEGMENT_EVIDENCE } from '../discovery/buyer-segments';
+import { installationDeliveryLineage, planBuyerSegments, profileBuyerSegments, SEGMENT_EVIDENCE } from '../discovery/buyer-segments';
 import { directProductTerms, readProductIntent, withProductIntent } from '../discovery/product-intent';
 import { randomUUID } from 'node:crypto';
 import { PLANNER_LANGUAGE_NAMES, plannerKeywordLanguage, plannerKeywordsMismatch } from './icp-planner-language';
@@ -215,6 +215,7 @@ export class IcpService {
       company, offerings: focusedOfferings, exclusions: sanitizedExclusions, targetMarkets: targetMarketsForIcp, overrides,
       companyAttributes: sanitizeIcpAttributesInPlace(icpInputLineage({ modelCompanyAttributes: out.company_attributes, offeringBasis, confirmedMarkets, guardrailsEnabled, offerings: focusedOfferings, modelMarkets })),
     });
+    Object.assign(companyAttributesForIcp, installationDeliveryLineage(companyAttributesForIcp));
     addConfirmedBuyerScenarioDrafts(companyAttributesForIcp, offeringBasis, focusedOfferings, confirmedMarkets);
     if (documentDependencies.length > 0) {
       Object.assign(companyAttributesForIcp as unknown as Record<string, unknown>, {

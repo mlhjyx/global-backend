@@ -57,6 +57,47 @@ function installerSearchTerm(query: PlanQueryShape): string | undefined {
   return role && product ? `${product} ${role}` : undefined;
 }
 
+/**
+ * Generic names of whole units that are normally installed, piped or wired in, and commissioned on site.
+ * A class goes in only when all of these hold: it names a whole machine sold as such, never a part,
+ * consumable, brand, model or seller; its usual delivery needs installation and commissioning at the
+ * customer's site; and its English and Chinese names are added together. Plug-in qualifiers name sizes of
+ * the same class that are bought and plugged in.
+ */
+export const SITE_INSTALLED_UNIT_CLASSES = {
+  en: ['compressor', 'chiller', 'boiler', 'cooling tower', 'generator set', 'genset'],
+  zh: ['压缩机', '空压机', '冷水机', '冷水机组', '锅炉', '冷却塔', '发电机组'],
+  plugIn: ['portable', 'mini', 'handheld', 'hand-held', 'desktop', 'benchtop', 'tabletop', '便携', '迷你', '手持', '台式'],
+} as const;
+
+const escapeTerm = (term: string) => term.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+const UNIT_HEAD = new RegExp(`(?:\\b(?:${SITE_INSTALLED_UNIT_CLASSES.en.map(escapeTerm).join('|')})s?|${SITE_INSTALLED_UNIT_CLASSES.zh.join('|')})$`, 'iu');
+const PLUG_IN = new RegExp(`\\b(?:${SITE_INSTALLED_UNIT_CLASSES.plugIn.filter(t => /^[a-z-]+$/u.test(t)).join('|')})\\b|${
+  SITE_INSTALLED_UNIT_CLASSES.plugIn.filter(t => !/^[a-z-]+$/u.test(t)).join('|')}`, 'iu');
+
+/** The unit class when it is the product's head noun, read before any "for ..." use or bracketed note. */
+function siteInstalledUnitClass(product: string): string | undefined {
+  const head = product.replace(/\s+for\s+.*$/iu, '').replace(/\s*[(（][^)）]*[)）]\s*$/u, '').trim();
+  return PLUG_IN.test(head) ? undefined : UNIT_HEAD.exec(head)?.[0].toLowerCase();
+}
+
+/**
+ * Delivery mode as stored on the ICP, with where it came from. An explicit `icp.design` answer stands.
+ * A missing or `unknown` answer becomes `site_installed_unit` only when every confirmed product is one of
+ * the classes above; the matched class names are kept so each inference can be audited or rolled back.
+ */
+export function installationDeliveryLineage(attributes: Record<string, unknown>): Record<string, unknown> {
+  const model = attributes.installation_delivery;
+  if (model === 'site_installed_unit' || model === 'component_or_plug_in') return { installation_delivery_source: 'model' };
+  const products = readProductIntent(attributes).confirmed_products;
+  const classes = products.map(siteInstalledUnitClass);
+  if (products.length && classes.every(Boolean)) {
+    return { installation_delivery: 'site_installed_unit', installation_delivery_source: 'product_name',
+      installation_delivery_terms: [...new Set(classes)] };
+  }
+  return model === 'unknown' ? { installation_delivery_source: 'model' } : {};
+}
+
 export function installationChannelEnabled(attributes: unknown): boolean {
   const attrs = (attributes ?? {}) as Record<string, unknown>;
   const products = readProductIntent(attrs).confirmed_products;
