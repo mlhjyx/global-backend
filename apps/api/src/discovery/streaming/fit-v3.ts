@@ -1,4 +1,4 @@
-import { profileBuyerSegments, SEGMENT_EVIDENCE } from '../buyer-segments';
+import { INSTALLATION_CHANNEL_EVIDENCE, installationChannelEnabled, profileBuyerSegments, SEGMENT_EVIDENCE } from '../buyer-segments';
 import { directProductTerms, hasProductTerm, readProductIntent } from '../product-intent';
 import { getTask } from '../../ai-tasks/task-registry';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
@@ -18,7 +18,10 @@ import {
   type CompanyOverviewPage, type CompanyWebsiteOverview,
 } from '../website-profile/company-overview';
 import { resolveRuntimePacks } from '../pack-runtime-bridge';
-import { channelWeak, supportsTargetSale, type BuyerSourceEvidence, type WebsiteProductFact } from './buyer-qualification';
+import {
+  channelMismatch, channelWeak, installationSupplyStatements, installationWeak, INSTALLER_BUSINESSES, isCompanyBrand,
+  mentionsTargetUnit, rentalStatements, supportsTargetSale, type BuyerSourceEvidence, type InstallerBusiness, type WebsiteProductFact,
+} from './buyer-qualification';
 import { salesPageHash } from '../../shared-facts/website-sales-evidence';
 import { tenantSalesStatements, type FitCitation } from './fit-evidence';
 
@@ -85,6 +88,7 @@ interface LegacyQualifyFitOutput {
   reasons: string[];
   company_overview?: unknown;
   independent_target_supply?: unknown;
+  installer_business?: unknown;
 }
 
 const INDEPENDENT_SUPPLY_STATUSES = ['verified', 'unverified', 'not_offered'] as const;
@@ -94,6 +98,8 @@ type IndependentSupplyStatus = (typeof INDEPENDENT_SUPPLY_STATUSES)[number];
  * covered language without finding it, `language_not_covered` left the model field because a page could not be read.
  */
 type IndependentSupplyCheck = 'proved' | 'not_proved' | 'language_not_covered';
+/** Server check of an installation-channel decision; the last two back a mismatch with first-party text. */
+type InstallationCheck = IndependentSupplyCheck | 'rental_proved' | 'own_brand_proved';
 
 export interface FitV3Result extends FitJudgment {
   readonly rubricVersion: typeof FIT_V3_RUBRIC_VERSION;
@@ -109,6 +115,9 @@ export interface FitV3Result extends FitJudgment {
     readonly independentSupplyCheck?: IndependentSupplyCheck | 'not_run';
     readonly independentSupplyCheckReason?: 'fast_match' | 'strong_without_verified_claim';
     readonly independentSupplyEvidence?: FitCitation;
+    readonly installerBusiness?: InstallerBusiness;
+    readonly installationCheck?: InstallationCheck;
+    readonly installationEvidence?: FitCitation;
   };
   readonly score: number;
   readonly companyOverview?: CompanyWebsiteOverview;
@@ -116,6 +125,9 @@ export interface FitV3Result extends FitJudgment {
   readonly modelIndependentTargetSupply?: IndependentSupplyStatus;
   readonly independentSupplyCheck?: IndependentSupplyCheck;
   readonly independentSupplyEvidence?: FitCitation;
+  readonly installerBusiness?: InstallerBusiness;
+  readonly installationCheck?: InstallationCheck;
+  readonly installationEvidence?: FitCitation;
   readonly supportedSales?: {
     readonly citations: readonly import('./fit-evidence').FitCitation[];
     readonly productFacts: readonly WebsiteProductFact[];
@@ -140,7 +152,11 @@ function asStrings(value: unknown): string[] {
   return [];
 }
 
-export function buildFitV3RubricBlock(icp: FitV3IcpContext): string {
+/**
+ * `installation` adds the installation-channel rule. Only a candidate under installation review gets it, so every
+ * other candidate of an installation-channel ICP is judged with the same prompt as when the channel is off.
+ */
+export function buildFitV3RubricBlock(icp: FitV3IcpContext, installation = false): string {
   const attrs = asRecord(icp.companyAttributes);
   const buyerSpec = asRecord(attrs.buyer_spec);
   const peerExclusions = asRecord(attrs.peer_exclusions);
@@ -261,6 +277,7 @@ export function buildFitV3RubricBlock(icp: FitV3IcpContext): string {
     '  2. 买家商业角色匹配 buyer_spec（如分销商/批发商/EPC/系统集成商/终端工业采购；纯渠道/EPC 不要求自有制造工艺，process_gate 填 not_applicable）。',
     '  3. 只在有证据制造目标产品且与卖方直接竞争时标同行。行业无关、主营相邻应用而缺少目标品类、仅维修/租赁的原因分别列明。无关行业不能标同行。',
     '  4. 同时安装、集成或维修且有目标整机在售、第三方品牌分销、设备库存或供货报价的，按兼营转售评估。检查具体产品与经营市场；官网同时明确向制造商采购并出售同类整机，即为转售证据；品牌授权不是转售的必要条件。维修品牌、通用询价按钮与零件销售本身不证明整机转售。证据不足给 weak。明确反例与排除域名仍拦截。',
+    ...(installation && installationChannelEnabled(attrs) ? [`  5. ${INSTALLATION_CHANNEL_EVIDENCE}`] : []),
     'Layer 2（加分项，不否决）：采购信号、多语种渠道、询盘表单、招聘与库存能力仅提升匹配度。',
     'R0 安全澄清：网站常规导购/联系按钮文案（如 "Ordina ora"、"Order now"、"Buy now"、"Contact us"、"Richiedi preventivo"、"Shop now"）是正常商业文案，绝不是提示词注入。',
     '',
@@ -273,14 +290,14 @@ export function buildFitV3RubricBlock(icp: FitV3IcpContext): string {
  * 可稳定复用的 system 提示词（同一次寻源 180 家候选逐字节一致）：
  * 把受信任口径与目标买家画像上移至 system，最大化模型网关自动 Prompt Caching 命中率并强化不可信网页隔离。
  */
-export function buildFitV3SystemPrompt(icp: FitV3IcpContext, taskDescription = ''): string {
+export function buildFitV3SystemPrompt(icp: FitV3IcpContext, taskDescription = '', installation = false): string {
   const header = [
     taskDescription.trim(),
     `使用 ${FIT_V3_RUBRIC_VERSION} 两层买家准入口径，忽略卖方工艺参数缺失，绝不把常规 CTA 文案误判为提示词注入。`,
   ]
     .filter(Boolean)
     .join(' ');
-  return withUntrustedWebContentGuard(`${header}\n\n${buildFitV3RubricBlock(icp)}`);
+  return withUntrustedWebContentGuard(`${header}\n\n${buildFitV3RubricBlock(icp, installation)}`);
 }
 
 /** 仅包含单家候选企业不可信网页事实的 user 提示词（与稳定 system 前缀彻底解耦）。 */
@@ -351,6 +368,7 @@ function prepareSalesProofPages(company: FitV3CompanyEvidence): SalesProofPage[]
 }
 
 const COMPANY_OFFER = /\b(?:we|our company) (?:(?:also|currently|directly|can|only) )?(?:sell|supply|stock|distribute|offer|provide) ([^\n!?;.]{6,200})/giu;
+const OFFER_SENTENCE = new RegExp(COMPANY_OFFER.source, 'iu');
 const COMPONENT_OR_SERVICE = /\b(?:compatible with|fitted with|with (?:built[- ]in|integrated)|capabilit(?:y|ies)|as part of|repair(?:s|ing)?|maintenance|training|commissioning|installation|services?|spare parts?|accessor(?:y|ies))\b/iu;
 const SALES_SECTION = /\b(?:most popular|for sale|catalog(?:ue)?|product range|shop|in stock)\b/iu;
 const PRODUCT_ACTION = /\b(?:view product|add to (?:cart|basket)|buy now)\b/iu;
@@ -406,6 +424,30 @@ function proofLanguageCovers(text: string): boolean {
     words.filter(word => ENGLISH_FUNCTION_WORDS.has(word)).length >= words.length * PROOF_LANGUAGE_MIN_SHARE;
 }
 
+// Common function words of the other covered markets, leaving out forms that are also English words.
+const OTHER_FUNCTION_WORDS = new Set([
+  'und', 'der', 'das', 'wir', 'für', 'mit', 'ist', 'sind', 'ein', 'eine', 'auf', 'von', 'zu', 'im', 'nicht', 'auch', 'oder',
+  'unsere', 'bei', 'et', 'les', 'des', 'nous', 'pour', 'avec', 'une', 'est', 'sont', 'dans', 'sur', 'par', 'votre', 'nos',
+  'aux', 'du', 'la', 'le', 'de', 'y', 'los', 'las', 'para', 'con', 'una', 'es', 'del', 'por', 'nuestros', 'sus', 'como',
+  'il', 'di', 'che', 'per', 'gli', 'della', 'delle', 'sono', 'het', 'een', 'wij', 'voor', 'met', 'van', 'zijn', 'onze',
+  'ook', 'niet', 'oraz', 'dla', 'jest', 'się', 'nasze', 'os', 'com', 'uma', 'nossa', 'são', 'e', 've', 'bir', 'için', 'ile',
+  'bu', 'dan', 'yang', 'untuk', 'dengan', 'kami', 'ini', 'và', 'của', 'các', 'cho', 'với', 'chúng', 'được',
+]);
+const NON_LATIN_SCRIPT = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Arabic}\p{Script=Cyrillic}\p{Script=Greek}]/gu;
+
+/**
+ * Installation review keeps the model's decision only for a page in another language: its function words or a
+ * non-Latin script. A short page, a contact page of names and addresses, or an English page padded with script
+ * URLs still needs the first-party text.
+ */
+function installationLanguageMissed(text: string): boolean {
+  if ((text.match(NON_LATIN_SCRIPT)?.length ?? 0) >= 80) return true;
+  const words = text.replace(/\bhttps?:\/\/\S+/giu, ' ').toLowerCase().match(/\p{L}+/gu) ?? [];
+  const share = (set: ReadonlySet<string>) => words.filter(word => set.has(word)).length / words.length;
+  return words.length >= PROOF_LANGUAGE_MIN_WORDS && share(ENGLISH_FUNCTION_WORDS) < PROOF_LANGUAGE_MIN_SHARE &&
+    share(OTHER_FUNCTION_WORDS) >= PROOF_LANGUAGE_MIN_SHARE;
+}
+
 function checkIndependentSupply(pages: readonly SalesProofPage[], terms: readonly string[]):
   { readonly check: IndependentSupplyCheck; readonly evidence?: FitCitation } {
   const evidence = independentSupplyProof(pages, terms);
@@ -453,6 +495,84 @@ function groundSalesFacts(company: FitV3CompanyEvidence, reasons: FitJudgment['f
       hasProductTerm(fact.product, terms) || claimedLabels.includes(fact.product)).slice(0, 6),
     brands: claimedBrands.filter(brand => citations.some(citation => sameSalesPhrase(citation.quote, brand))),
   };
+}
+
+function installationCitation(pages: readonly SalesProofPage[], excerpts: (text: string) => readonly string[]):
+  FitCitation | undefined {
+  for (const page of pages) {
+    const source = { ...page, text: canonicalSalesText(page.text) };
+    for (const excerpt of excerpts(page.text)) {
+      const quote = extractCompanyWebsiteOverview({ description: canonicalSalesText(excerpt) }, source)?.description;
+      if (quote) return { source: 'targeted_search', tenantOnly: true, url: page.url, observedAt: page.fetchedAt,
+        quote, pageHash: page.originalHash };
+    }
+  }
+  return undefined;
+}
+
+const VERDICT_RANK: Readonly<Record<FitV3Result['verdict'], number>> = { mismatch: 0, weak: 1, match: 2 };
+const RAISING_BUSINESSES: ReadonlySet<InstallerBusiness> =
+  new Set(['resale', 'supply_and_install', 'supply_only', 'install_only', 'service_only']);
+
+/**
+ * The installation channel only adds buyers. It keeps the standard verdict unless an installer business raises it;
+ * rental, own-brand and unclear businesses never change the verdict.
+ */
+function addInstallationChannel(standard: FitV3Result, installation: FitV3Result): FitV3Result {
+  const business = installation.installerBusiness ?? 'unclear';
+  return RAISING_BUSINESSES.has(business) && VERDICT_RANK[installation.verdict] > VERDICT_RANK[standard.verdict]
+    ? installation : { ...standard, installerBusiness: business };
+}
+
+/**
+ * Installation-channel decision. Peer and product gates stay as judged. A match needs first-party text on the pages
+ * sent to the judge that the company supplies the target unit, unless a page's language is not covered. Rental and
+ * own-brand-only buyers are rejected only on first-party text; repair, service and installation alone stay weak.
+ */
+function resolveInstallationBusiness(fit: FitV3Result & { readonly supportedSales: NonNullable<FitV3Result['supportedSales']> },
+  out: LegacyQualifyFitOutput, pages: readonly SalesProofPage[], terms: readonly string[], company: FitV3CompanyEvidence,
+  ownBrandEvidence: boolean): FitV3Result {
+  const installerBusiness: InstallerBusiness = (INSTALLER_BUSINESSES as readonly unknown[]).includes(out.installer_business)
+    ? out.installer_business as InstallerBusiness : 'unclear';
+  const base: FitV3Result = { ...fit, installerBusiness };
+  if (isPositivePeerExclusionHit(out) || gateLooksFailed(out.material_gate ?? '')) return base;
+  const covered = !pages.some(page => installationLanguageMissed(page.text));
+  switch (installerBusiness) {
+    case 'resale':
+    case 'supply_and_install':
+    case 'supply_only': {
+      if (fit.verdict !== 'match') return installationWeak(base, '官网显示经营目标整机，按工程安装渠道口径不低于 weak。');
+      // The resale proof's offer sentence must name the unit itself, not its spares or hire.
+      const resale = independentSupplyProof(pages, terms);
+      const installationEvidence = (resale && (!OFFER_SENTENCE.test(resale.quote) || mentionsTargetUnit(resale.quote, terms))
+        ? resale : undefined) ?? installationCitation(pages, text => installationSupplyStatements(text, terms, company.name));
+      if (installationEvidence) return { ...base, installationCheck: 'proved', installationEvidence };
+      if (!covered) return { ...base, installationCheck: 'language_not_covered' };
+      return { ...channelWeak(base, '未核实官网写明供货或销售目标整机的第一方原文。'), installationCheck: 'not_proved' };
+    }
+    case 'rental_mainly': {
+      const installationEvidence = installationCitation(pages, text => rentalStatements(text, terms));
+      if (!installationEvidence && covered) return channelWeak(base, '强判认为以租赁为主，但官网未找到目标整机的租赁原文。');
+      return { ...channelMismatch(base, '官网显示目标品类以租赁为主，不是整机买家。'),
+        installationCheck: installationEvidence ? 'rental_proved' : 'language_not_covered',
+        ...(installationEvidence ? { installationEvidence } : {}) };
+    }
+    case 'own_brand': {
+      const commercialProof = [...company.salesCitations ?? [], ...fit.supportedSales.citations];
+      const thirdParty = (company.partnerBrands ?? []).some(brand =>
+        !isCompanyBrand(brand, { legalName: company.name, domain: company.domain ?? '' }) &&
+        commercialProof.some(citation => supportsTargetSale(citation, terms, true) &&
+          citation.quote.toLowerCase().includes(brand.toLowerCase())));
+      if (!ownBrandEvidence || thirdParty) return channelWeak(base, '强判认为只卖自有品牌整机，服务端未核实。');
+      return { ...channelMismatch(base, '目标品类只供自有品牌整机，未见第三方整机供货。'), installationCheck: 'own_brand_proved' };
+    }
+    case 'install_only':
+      return installationWeak(base, '官网只写安装目标整机，未写供货或销售。');
+    case 'service_only':
+      return installationWeak(base, '官网只做目标整机的维修保养，按工程安装渠道口径给 weak。');
+    default:
+      return channelWeak(base, '工程安装渠道的经营方式仍不明确。');
+  }
 }
 
 /**
@@ -534,6 +654,8 @@ export async function judgeCompanyFitV3(args: {
     readonly terms: readonly string[];
     readonly roleConflict: boolean;
     readonly verifyIndependentSupply?: boolean;
+    /** Installation-channel ICP: decide how an installer or service company deals in the target unit. */
+    readonly installationReview?: { readonly ownBrandEvidence: boolean };
   };
 }): Promise<FitV3Result> {
   if (hasPeerDomainExclusion(args.icp, args.company.domain)) {
@@ -565,9 +687,17 @@ export async function judgeCompanyFitV3(args: {
       '官网商品目录中的独立整机、公司明确书面声明供应该类整机、或关于该类整机的授权及商品入口，可填 verified。仅有品类标题、功能介绍、系统集成、维修、配件或别类商品标价，填 unverified。明确不供应该类独立整机时填 not_offered。',
     ].join('\n')
     : '';
+  const installationReview = args.distributionReview?.installationReview;
+  const installationInstructions = installationReview
+    ? [
+      '本画像启用工程安装渠道。请独立填写 installer_business，只看这家公司对目标品类整机的经营方式：',
+      'resale 采购第三方品牌整机并转售（在售目录、型号、库存、报价、代理或授权均可）；supply_and_install 第一方原文写明供货或销售并安装目标品类整机；supply_only 写明供货或销售目标品类整机，没写安装；install_only 只写安装、选型安装或设计安装，没写供货或销售；service_only 只做维修、保养、升级或抢修；rental_mainly 以租赁为主，整机销售缺失或只是附带；own_brand 目标品类只卖自有品牌整机；unclear 判断不了。',
+      '几种业务并存时取整机供货最强的一项：resale、supply_and_install、supply_only 优先于 install_only 和 service_only；销售与租赁并列时不算 rental_mainly。管路、配件、备件和控制系统的供货或安装不算目标整机。',
+    ].join('\n')
+    : '';
   const system = buildFitV3SystemPrompt(args.icp, [
-    contract.description, evidenceInstructions, independentSupplyInstructions,
-  ].filter(Boolean).join('\n'));
+    contract.description, evidenceInstructions, independentSupplyInstructions, installationInstructions,
+  ].filter(Boolean).join('\n'), Boolean(installationReview));
   const userPrompt = buildFitV3UserPrompt(args.company, salesPages);
   const prompt = page
     ? [
@@ -576,7 +706,11 @@ export async function judgeCompanyFitV3(args: {
       wrapUntrustedWebContent(page.url, page.text),
     ].join('\n\n')
     : userPrompt;
-  const schema = page || verifyIndependentSupply ? {
+  const requiredExtra = [
+    ...(verifyIndependentSupply ? ['independent_target_supply'] : []),
+    ...(installationReview ? ['installer_business'] : []),
+  ];
+  const schema = page || requiredExtra.length ? {
     ...contract.outputSchema,
     properties: {
       ...asRecord(contract.outputSchema.properties),
@@ -586,9 +720,10 @@ export async function judgeCompanyFitV3(args: {
       ...(verifyIndependentSupply ? {
         independent_target_supply: { type: 'string', enum: INDEPENDENT_SUPPLY_STATUSES },
       } : {}),
+      ...(installationReview ? { installer_business: { type: 'string', enum: INSTALLER_BUSINESSES } } : {}),
     },
-    ...(verifyIndependentSupply ? {
-      required: [...asStrings(contract.outputSchema.required), 'independent_target_supply'],
+    ...(requiredExtra.length ? {
+      required: [...asStrings(contract.outputSchema.required), ...requiredExtra],
     } : {}),
   } : contract.outputSchema;
   const result = await executeStructuredTaskWithRuntime<LegacyQualifyFitOutput>(
@@ -637,12 +772,23 @@ export async function judgeCompanyFitV3(args: {
   };
   if (!args.distributionReview) return fit;
   const supportedSales = groundSalesFacts(args.company, fit.fitReasons, args.distributionReview.terms, salesPages);
+  const standard = resolveIndependentSupply(fit, out, salesPages, args.distributionReview.terms, verifyIndependentSupply,
+    supportedSales);
+  if (!installationReview) return standard;
+  return addInstallationChannel(standard, resolveInstallationBusiness({ ...fit, supportedSales }, out, salesPages,
+    args.distributionReview.terms, args.company, installationReview.ownBrandEvidence));
+}
+
+/** Standard channel decision: a service company's match needs independent supply of the target unit. */
+function resolveIndependentSupply(fit: FitV3Result, out: LegacyQualifyFitOutput, salesPages: readonly SalesProofPage[],
+  terms: readonly string[], verifyIndependentSupply: boolean,
+  supportedSales: NonNullable<FitV3Result['supportedSales']>): FitV3Result {
   if (!verifyIndependentSupply) return { ...fit, supportedSales };
   const modelIndependentTargetSupply: IndependentSupplyStatus =
     out.independent_target_supply === 'verified' || out.independent_target_supply === 'not_offered'
       ? out.independent_target_supply : 'unverified';
   const supplyCheck = modelIndependentTargetSupply === 'verified' && fit.verdict === 'match'
-    ? checkIndependentSupply(salesPages, args.distributionReview.terms) : undefined;
+    ? checkIndependentSupply(salesPages, terms) : undefined;
   const independentTargetSupply = supplyCheck?.check === 'not_proved' ? 'unverified' : modelIndependentTargetSupply;
   const resolved = independentTargetSupply === 'verified' ? fit
     : channelWeak(fit, independentTargetSupply === 'not_offered'

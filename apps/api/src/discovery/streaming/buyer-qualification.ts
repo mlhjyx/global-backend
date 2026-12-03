@@ -123,6 +123,115 @@ export function channelWeak(result: FitV3Result, reason: string): FitV3Result {
     fitReasons: { ...result.fitReasons, reasons: [reason, ...result.fitReasons.reasons].slice(0, 6) } };
 }
 
+export function channelMismatch(result: FitV3Result, reason: string): FitV3Result {
+  return { ...result, verdict: 'mismatch', score: Math.min(30, result.score),
+    fitReasons: { ...result.fitReasons, reasons: [reason, ...result.fitReasons.reasons].slice(0, 6) } };
+}
+
+/** A weak installation buyer: caps a match, and lifts a mismatch whose product gate passed. */
+export function installationWeak(result: FitV3Result, reason: string): FitV3Result {
+  if (result.verdict !== 'mismatch') return channelWeak(result, reason);
+  return { ...result, verdict: 'weak', score: 55,
+    fitReasons: { ...result.fitReasons, reasons: [reason, ...result.fitReasons.reasons].slice(0, 6) } };
+}
+
+/** Objective roles whose target-unit business the installation channel review decides. */
+export const INSTALLATION_REVIEW_ROLES: ReadonlySet<string> = new Set(['installer_epc', 'service_provider', 'system_integrator']);
+
+export const INSTALLER_BUSINESSES = [
+  'resale', 'supply_and_install', 'supply_only', 'install_only', 'service_only', 'rental_mainly', 'own_brand', 'unclear',
+] as const;
+export type InstallerBusiness = (typeof INSTALLER_BUSINESSES)[number];
+
+const SUPPLY_WORD = 'suppl(?:y|ies|ied|ying)|sell(?:s|ing)?|sales?|provid(?:e|es|ing)|deliver(?:s|ing)?';
+const INSTALL_WORD = 'install(?:s|ed|ing|ation|ations)?|commission(?:s|ed|ing)?';
+const OTHER_WORK = 'design(?:s|ing)?|hire|rental|servic(?:e|es|ing)|maint(?:ain|ains|aining|enance)|repair(?:s|ing)?';
+const JOIN = '\\s*(?:,|&|\\+|/|\\band\\b)\\s*(?:\\band\\b\\s*)?';
+const SUPPLY_AND_INSTALL = new RegExp(
+  `\\b(?:${SUPPLY_WORD})${JOIN}(?:(?:${OTHER_WORK})${JOIN})*(?:${INSTALL_WORD})\\b|` +
+  `\\b(?:${INSTALL_WORD})${JOIN}(?:(?:${OTHER_WORK})${JOIN})*(?:${SUPPLY_WORD})\\b`, 'giu');
+const FIRST_PARTY_SUPPLY = /\b(supply|supplies|sell|sells|distribute|distributes|provide|provides)\s+/giu;
+const WORK_ONLY = /\b(?:repair(?:s|ing)?|servic(?:e|es|ing)|maint(?:ain|ains|aining|enance)|breakdowns?|spares?|hire|rental)\b/iu;
+const RENTAL = /\b(?:hire|rental|rent|leasing|lease|temporary cooling)\b/giu;
+// A product name followed by these words is a part, a service or a hire offer, not the unit.
+const NOT_THE_UNIT = /^(?:spares?|spare parts?|parts?|components?|pipework|piping|controls?|controllers?|accessor(?:y|ies)|filters?|consumables?|refrigerants?|servic(?:e|es|ing)|repairs?|maintenance|breakdowns?)\b|^(?:\S+\s+){0,2}(?:hire|rental|rent|lease|leasing)\b/iu;
+
+const SERVES_THE_UNIT = /\s(?:for|to|on|serving|around|with)\s$/u;
+
+function plainWords(text: string): string {
+  return text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+}
+
+/** The text names the target unit itself, in English, not its parts, service or hire. */
+export function mentionsTargetUnit(text: string, terms: readonly string[]): boolean {
+  const words = ` ${plainWords(text)} `;
+  return terms.some(term => {
+    const phrase = plainWords(term);
+    if (!phrase || !/^[a-z0-9 ]+$/u.test(phrase)) return false;
+    for (const form of [` ${phrase} `, ` ${phrase}s `]) {
+      for (let at = words.indexOf(form); at >= 0; at = words.indexOf(form, at + 1)) {
+        // "pipework for industrial chillers" offers something serving the unit.
+        if (!NOT_THE_UNIT.test(words.slice(at + form.length)) && !SERVES_THE_UNIT.test(words.slice(0, at + 1))) return true;
+      }
+    }
+    return false;
+  });
+}
+
+function sentencesOf(text: string): string[] {
+  return text.normalize('NFKC').split(/(?<=[.!?])\s+|\n+/u).map(sentence => sentence.trim()).filter(Boolean);
+}
+
+/**
+ * First-party text that the company supplies the target unit: a supply-and-install phrase with the unit in the
+ * same or the next sentence ("Supply, Hire & Install … Whether you need industrial chillers"), or the company,
+ * "we" or "our" supplying the unit ("Evolution Cooling supply engineered industrial chillers"). Each excerpt is a
+ * substring of the text, at most 340 characters, for the caller to validate as a citation.
+ */
+export function installationSupplyStatements(text: string, terms: readonly string[], companyName: string): string[] {
+  const sentences = sentencesOf(text);
+  const name = normalizeCompanyName(companyName);
+  const found: string[] = [];
+  for (const [index, sentence] of sentences.entries()) {
+    if (NEGATED_SALE.test(sentence)) continue;
+    for (const hit of sentence.matchAll(SUPPLY_AND_INSTALL)) {
+      const end = hit.index + hit[0].length;
+      const around = sentence.slice(Math.max(0, hit.index - 120), end + 200);
+      if (mentionsTargetUnit(around, terms)) found.push(around.trim());
+      // A heading such as "Supply, Hire & Install" names the unit in the sentence that follows it.
+      const next = sentences[index + 1];
+      if (next && sentence.length - end <= 250 && !WORK_ONLY.test(next) && !NEGATED_SALE.test(next) &&
+          mentionsTargetUnit(next, terms)) {
+        found.push(`${sentence.slice(hit.index)} ${next}`.slice(0, 340).trim());
+      }
+    }
+    for (const hit of sentence.matchAll(FIRST_PARTY_SUPPLY)) {
+      const end = hit.index + hit[0].length;
+      const before = sentence.slice(Math.max(0, hit.index - 80), hit.index);
+      const firstParty = /\b(?:we|our)\b/iu.test(before) ||
+        (name.length >= 4 && ` ${normalizeCompanyName(before)} `.includes(` ${name} `));
+      const offered = sentence.slice(end, end + 80);
+      if (firstParty && !/^(?:spares?|parts?|replacement|hire|rental|servic)/iu.test(offered) &&
+          mentionsTargetUnit(offered, terms)) {
+        found.push(sentence.slice(Math.max(0, hit.index - 120), end + 200).trim());
+      }
+    }
+  }
+  return [...new Set(found)];
+}
+
+/** First-party text that the target unit is offered for hire or rental. */
+export function rentalStatements(text: string, terms: readonly string[]): string[] {
+  const found: string[] = [];
+  for (const sentence of sentencesOf(text)) {
+    for (const hit of sentence.matchAll(RENTAL)) {
+      const around = sentence.slice(Math.max(0, hit.index - 80), hit.index + hit[0].length + 80);
+      if (hasProductTerm(around, terms)) found.push(around.trim());
+    }
+  }
+  return [...new Set(found)];
+}
+
 function firstCountry(words: string): string | null {
   const parts = words.trim().split(/\s+/u);
   for (let length = Math.min(4, parts.length); length > 0; length--) {

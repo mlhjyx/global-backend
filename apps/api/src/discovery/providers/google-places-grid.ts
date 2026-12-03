@@ -423,6 +423,22 @@ export function buildGooglePlacesDiscoveryQueries(
   const cities = selectGooglePlacesKeyCities(countryIso, filters, cap);
   const out: GooglePlacesGridQuery[] = [];
   const seenText = new Set<string>();
+  // Installation-channel ICPs (planBuyerSegments sets installation_search) name installers only in the
+  // sixth search of a full slot, in that search's city. The first five searches are never displaced,
+  // and a slot with fewer searches keeps its terms unchanged.
+  const installerSearch = !solarChannelGrid && typeof filters.installation_search === 'string' &&
+    filters.installation_search.trim().length <= 80 &&
+    hasProductTerm(filters.installation_search, productSearchAnchors(intentQuery))
+    ? filters.installation_search.trim()
+    : '';
+  const withInstallerSearch = (): GooglePlacesGridQuery[] => {
+    if (!installerSearch || out.length < MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_WITH_TRANSFER) return out;
+    const displaced = out.pop()!;
+    const before = out.length;
+    pushQuery(installerSearch, displaced.city);
+    if (out.length === before) out.push(displaced);
+    return out;
+  };
 
   const pushQuery = (category: string, city?: string): void => {
     if (out.length >= cap) return;
@@ -447,7 +463,7 @@ export function buildGooglePlacesDiscoveryQueries(
 
   if (cities.length === 0) {
     for (const category of categories) pushQuery(category);
-    return out;
+    return withInstallerSearch();
   }
 
   if (solarChannelGrid) {
@@ -473,5 +489,5 @@ export function buildGooglePlacesDiscoveryQueries(
     }
     if (out.length >= cap) break;
   }
-  return out;
+  return withInstallerSearch();
 }

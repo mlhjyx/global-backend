@@ -204,7 +204,8 @@ export function applyQueryFamilyFeedback(
           if (count >= (sourceBudgets[provider] ?? Infinity)) continue;
           const keywords = alternativeKeywords(template, donor, rows.filter(row => providerKey(row) === provider));
           if (!keywords) continue;
-          const { buyer_segment_counts: _counts, ...filters } = template.filters;
+          // The market's one installer Places search stays on the original slot.
+          const { buyer_segment_counts: _counts, installation_search: _installerSearch, ...filters } = template.filters;
           next[index] = {
             ...template, filters, keywords, priority: donor.priority,
             rationale: '依据本画像历史裁决增加该查询族的检索名额。',
