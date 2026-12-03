@@ -270,11 +270,15 @@ export function createUnderstandingActivities(deps: {
     accountKey: string,
     maxChars: number,
     crawlSignal = activityCancellationSignal(),
+    honorCallerDeadline = false,
   ): Promise<CrawledPage> => {
     const signal = withTaskTimeoutSignal(crawlSignal, WEBSITE_CATALOG_RENDER_MS);
     try {
       const rendered = await invokeCrawl<Crawl4aiRenderInput, CrawlHtmlResult & { robotsBlocked?: boolean }>(
-        'crawl4ai.render', { url: page.url, spaMode: true, waitUntil: 'domcontentloaded', delayBeforeReturnHtmlSeconds: 1 },
+        'crawl4ai.render', {
+          url: page.url, spaMode: true, waitUntil: 'domcontentloaded', delayBeforeReturnHtmlSeconds: 1,
+          ...(honorCallerDeadline ? { honorCallerDeadline: true } : {}),
+        },
         args.workspaceId, args.companyId, accountKey, signal,
       );
       if (rendered.data.robotsBlocked) return page;
@@ -296,6 +300,7 @@ export function createUnderstandingActivities(deps: {
     { workspaceId, companyId, website }: UnderstandingInput,
     accountKey: string,
     signal = activityCancellationSignal(),
+    honorCallerDeadline = false,
   ): Promise<CrawledPage> => {
     const fetched = await invokeCrawl<{ url: string; sellerHomepage: true }, CrawlResult>(
       'crawl4ai.fetch', { url: website, sellerHomepage: true }, workspaceId, companyId, accountKey, signal,
@@ -307,7 +312,8 @@ export function createUnderstandingActivities(deps: {
 
     try {
       const rendered = await invokeCrawl<Crawl4aiRenderInput, CrawlHtmlResult & { robotsBlocked?: boolean }>(
-        'crawl4ai.render', { url: website, spaMode: true }, workspaceId, companyId, accountKey, signal,
+        'crawl4ai.render', { url: website, spaMode: true, ...(honorCallerDeadline ? { honorCallerDeadline: true } : {}) },
+        workspaceId, companyId, accountKey, signal,
       );
       if (rendered.data.robotsBlocked) {
         throw ApplicationFailure.nonRetryable('Homepage disallowed by robots.txt', 'ROBOTS_DISALLOWED');
@@ -415,6 +421,7 @@ export function createUnderstandingActivities(deps: {
       companyId: string;
       workspaceId: string;
       status: 'ENRICHING' | 'REVIEW' | 'ACTIVE';
+      partial?: boolean;
     }): Promise<void> {
       await requireCommand(args);
       await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
@@ -422,9 +429,12 @@ export function createUnderstandingActivities(deps: {
           where: { id: args.companyId },
           data: {
             status: args.status,
+            ...(args.status === 'REVIEW' && args.partial !== undefined
+              ? { understandingPartial: args.partial }
+              : {}),
             // A new attempt supersedes the failure recorded for the previous one.
             ...(args.status === 'ENRICHING'
-              ? { understandingFailedAt: null, understandingLastError: null }
+              ? { understandingFailedAt: null, understandingLastError: null, understandingPartial: false }
               : {}),
           },
         }),
@@ -461,11 +471,11 @@ export function createUnderstandingActivities(deps: {
     },
 
     async crawlWebsite(
-      args: UnderstandingInput & InteractiveExtractionTiming,
+      args: UnderstandingInput & InteractiveExtractionTiming & { honorRenderDeadline?: true },
     ): Promise<CrawledPage> {
       return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
         const signal = websiteDeadlineSignal(args.deadlineAt);
-        const crawled = await fetchHomepage(args, accountKey, signal)
+        const crawled = await fetchHomepage(args, accountKey, signal, args.honorRenderDeadline)
           .catch((error: unknown) => websiteDeadlineFailure(error, signal, args.deadlineAt));
         const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
         return {
@@ -489,6 +499,44 @@ export function createUnderstandingActivities(deps: {
     ): Promise<SellerWebsiteLink[]> {
       await requireCommand(args);
       return selectSellerWebsiteSubpages(extractSellerWebsiteLinks(args.markdown, args.website), MAX_GUIDED_SUBPAGES);
+    },
+
+    async crawlWebsitePage(
+      args: UnderstandingInput & { link: SellerWebsiteLink; deadlineAt: number },
+    ): Promise<CrawledPage | null> {
+      return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
+        const signal = websiteDeadlineSignal(args.deadlineAt);
+        try {
+          const { url, text, durableReceipt } = await crawlViaBroker(
+            args.workspaceId, args.companyId, args.link.url, accountKey, true, signal,
+          );
+          if (!text.trim()) return null;
+          const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
+          return {
+            url,
+            text: compactWorkflowPageText(text, maxChars).text,
+            ...(args.link.productRole ? { productRole: args.link.productRole } : {}),
+            ...(durableReceipt ? { durableReceipt } : {}),
+          };
+        } catch (error) {
+          return websiteDeadlineFailure(error, signal, args.deadlineAt);
+        }
+      }));
+    },
+
+    async renderInteractiveWebsiteCatalog(
+      args: UnderstandingInput & { page: CrawledPage; deadlineAt: number },
+    ): Promise<CrawledPage | null> {
+      return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
+        const signal = websiteDeadlineSignal(args.deadlineAt);
+        const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
+        try {
+          const rendered = await renderWebsiteCatalog(args, args.page, accountKey, maxChars, signal, true);
+          return rendered === args.page ? null : rendered;
+        } catch (error) {
+          return websiteDeadlineFailure(error, signal, args.deadlineAt);
+        }
+      }));
     },
 
     /** Crawl subpages, tolerating individual failures — a broken page must not kill the run. */

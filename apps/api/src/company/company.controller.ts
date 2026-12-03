@@ -176,6 +176,7 @@ export class CompanyController {
         properties: { stage: { type: 'string' }, code: { type: 'string' } },
       },
       pagesAnalyzed: { type: 'integer' },
+      partial: { type: 'boolean', description: '已保存可审阅的结果，部分官网页面未分析。' },
       industry: {
         type: 'object',
         properties: {
