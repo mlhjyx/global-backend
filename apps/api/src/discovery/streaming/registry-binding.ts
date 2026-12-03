@@ -7,7 +7,7 @@ import { companyIdentity, normalizeCompanyName } from '../identity';
 import { companyMayUseExternalProcessing, loadMaterializableCompanyState } from '../company-suppression-gate';
 import { canonicalCompanyAttributesEqual, sanitizeCanonicalCompanyAttributes } from '../canonical-company-attributes';
 import { normalizeCountryValue } from '../company-normalization';
-import { companyRegistration, inactiveRegisteredCompany, websiteIdentityConflicts } from './qualification-evidence';
+import { companyRegistration, inactiveRegisteredCompany, inactiveRegistryStatus, websiteIdentityConflicts } from './qualification-evidence';
 import type { WebsiteIdentity } from './website-registration';
 import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/budget-store';
@@ -39,20 +39,44 @@ export function profileRegistryAttributes(p: ChCompanyProfile, now = Date.now())
     accounts_next_due: p.accountsNextDue, long_overdue_accounts: overdue, attribution: COMPANIES_HOUSE_ATTRIBUTION };
 }
 
+export function inactiveDomainLookupCompany(attributes: unknown): boolean {
+  if (inactiveRegisteredCompany(attributes)) return true;
+  const oc = (attributes as { opencorporates?: { status?: string; dissolution_date?: string } } | null)?.opencorporates;
+  return Boolean(oc?.dissolution_date || inactiveRegistryStatus(oc?.status) ||
+    (typeof oc?.status === 'string' && /^(?:inactive|dormant)$/iu.test(oc.status.trim())));
+}
+
+function ukLegalNameKey(name: string): string {
+  return name.normalize('NFKC').toLowerCase().replace(/&/gu, ' and ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+(?:ltd|limited)$/u, '');
+}
+
+export function verifyProposedUkDomain(company: Pick<Company, 'country' | 'attributes'>, facts?: WebsiteIdentity): string | null {
+  if (!facts || facts.linkedBrandDomain || facts.registrationNumbers.length !== 1 ||
+      inactiveDomainLookupCompany(company.attributes) || websiteIdentityConflicts(company, facts)) return null;
+  const original = companyRegistration(company.attributes);
+  const country = normalizeCountryValue(company.country);
+  if (country && country !== 'GB') return null;
+  if (!original && country !== 'GB' && !facts.registeredCountries.includes('GB')) return null;
+  return facts.registrationNumbers[0]!;
+}
+
 export async function reconcileWebsiteRegistry(input: {
   company: Company; companyId: string; domain: string | null; facts?: WebsiteIdentity;
   workspaceId: string; runId: string; prisma: PrismaService; broker: ExecutionBroker;
-  authorizeExternalAction: () => Promise<boolean>; signal?: AbortSignal; deadlineMs: number;
-}): Promise<{ outcome: 'allow' | 'conflict' | 'unverified' | 'duplicate'; company?: BoundCompany }> {
+  authorizeExternalAction: () => Promise<boolean>; signal?: AbortSignal; deadlineMs: number; verifyProposedDomain?: boolean;
+}): Promise<{ outcome: 'allow' | 'conflict' | 'unverified' | 'duplicate' | 'inactive'; company?: BoundCompany }> {
   const original = companyRegistration(input.company.attributes);
   const numbers = input.facts?.registrationNumbers ?? [];
   const otherConflict = input.facts && websiteIdentityConflicts(input.company, { ...input.facts, registrationNumbers: [] });
   if (otherConflict || numbers.length > 1) return { outcome: 'conflict' };
+  const proposedNumber = input.verifyProposedDomain ? verifyProposedUkDomain(input.company, input.facts) : null;
+  if (input.verifyProposedDomain && !proposedNumber) return { outcome: 'unverified' };
   const country = normalizeCountryValue(input.company.country);
   if (!original && country !== 'GB' && !(input.facts?.registeredCountries.includes('GB') || (!country && input.domain?.endsWith('.uk')))) {
     return { outcome: 'allow' };
   }
-  const number = numbers[0] ?? original;
+  const number = proposedNumber ?? numbers[0] ?? original;
   if (!number) return { outcome: 'allow' };
   const ctx: ToolContext = { workspaceId: input.workspaceId, runId: input.runId, purpose: 'discovery',
     correlationId: input.runId + ':' + input.companyId + ':uk-profile',
@@ -77,6 +101,10 @@ export async function reconcileWebsiteRegistry(input: {
   const ch = profileRegistryAttributes(profile);
   const inactive = profile.companyStatus !== 'active' || inactiveRegisteredCompany({ ch_registry: ch });
   const rebinding = Boolean(original && original !== number);
+  if (input.verifyProposedDomain && inactive) return { outcome: 'inactive' };
+  if (input.verifyProposedDomain && ukLegalNameKey(profile.title) !== ukLegalNameKey(input.company.name)) {
+    return { outcome: 'conflict' };
+  }
   if (input.facts?.linkedBrandDomain && ![profile.title, ...profile.previousNames].some(n =>
     normalizeCompanyName(n) === normalizeCompanyName(input.company.name))) return { outcome: 'conflict' };
 
@@ -86,6 +114,9 @@ export async function reconcileWebsiteRegistry(input: {
     const previous = await tx.canonicalCompany.findUniqueOrThrow({ where: { id: input.companyId } });
     if ((previous.domain !== input.company.domain && previous.domain !== input.domain) ||
       companyRegistration(previous.attributes) !== original) return { outcome: 'unverified' };
+    if (input.verifyProposedDomain && inactiveDomainLookupCompany(previous.attributes)) return { outcome: 'inactive' };
+    if (input.verifyProposedDomain && (previous.name !== input.company.name ||
+      previous.country !== input.company.country)) return { outcome: 'conflict' };
     if (inactive && number !== original) return { outcome: 'conflict' };
     const dedupeKey = rebinding ? companyIdentity({ name: profile.title, identifier: { scheme: 'ch-company-number', value: number } }).dedupeKey : previous.dedupeKey;
     const state = await loadMaterializableCompanyState(tx, input.workspaceId, dedupeKey, { name: profile.title, domain: input.domain });
@@ -94,6 +125,19 @@ export async function reconcileWebsiteRegistry(input: {
     if (inactive) {
       await tx.canonicalCompany.update({ where: { id: previous.id }, data: { attributes, domain: null, version: { increment: 1 } } });
       return { outcome: 'conflict' };
+    }
+    if (input.verifyProposedDomain) {
+      if (!input.domain) return { outcome: 'unverified' };
+      const owner = await tx.canonicalCompany.findFirst({ where: { workspaceId: input.workspaceId,
+        domain: input.domain, id: { not: previous.id } }, select: { id: true } });
+      if (owner) return { outcome: 'conflict' };
+      const { count } = await tx.canonicalCompany.updateMany({
+        where: { id: previous.id, version: previous.version },
+        data: { attributes, domain: input.domain, version: { increment: 1 } },
+      });
+      if (!count) return { outcome: 'unverified' };
+      const company = await tx.canonicalCompany.findUniqueOrThrow({ where: { id: previous.id } });
+      return { outcome: 'allow', company };
     }
     if (!rebinding) {
       if (canonicalCompanyAttributesEqual(previous.attributes, attributes)) return { outcome: 'allow', company: previous };

@@ -273,7 +273,10 @@ export function buildFitV3UserPrompt(company: FitV3CompanyEvidence): string {
             },
           }
         : {}),
-      sales_citations: company.salesCitations?.map(({ source, url, quote, products }) => ({ source, url, quote, products })),
+      sales_citations: company.salesCitations?.map(({ source, url, quote, products }) => ({
+        source, url, quote, products,
+        ...(source === 'verified_shop' ? { attribution: '经公司主站链接及经营主体核实的同公司商城' } : {}),
+      })),
       website_visible_text: safeBody,
     },
     null,

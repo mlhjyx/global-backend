@@ -11,11 +11,11 @@ import type { ModelGateway } from '../model-gateway/model-gateway';
 import type { RuntimeTelemetry } from '../model-runtime/types';
 import type { ExecutionBroker } from '../tools/tool-contract';
 import type { HttpFirstCachePort } from '../adapters/http-first-fetch';
-import { companyMayUseExternalProcessing, companyMayUseExternalProcessingMany } from '../discovery/company-suppression-gate';
+import { companyMayBeMaterialized, companyMayUseExternalProcessing, companyMayUseExternalProcessingMany } from '../discovery/company-suppression-gate';
 import { upsertLeadFit } from '../discovery/fit-judge';
 import { appendRunEvent } from '../discovery/run2/run-events';
 import {
-  companyWebsiteDisplayAllowed, companyWebsiteMatchAllowed,
+  companyWebsiteDisplayAllowed, companyWebsiteMatchAllowed, companyWebsiteSource,
   type CompanyOverviewPage,
   type CompanyWebsiteOverview,
 } from '../discovery/website-profile/company-overview';
@@ -612,14 +612,19 @@ export async function processStreamingL1MicroBatchHelper(
     signal: deps.cancellation,
     authorizeCompanies: (ids) => deps.prisma.withWorkspace(args.workspaceId, async (tx) =>
       (await companyMayUseExternalProcessingMany(tx, args.workspaceId, ids)).size === ids.length),
-    candidates: prepared.map(({ candidate, isImportedBuyer, effectiveDomain }) => {
+    candidates: prepared.map(({ candidate, company, extraction, isImportedBuyer, effectiveDomain }) => {
       if (!effectiveDomain || isImportedBuyer || candidate.evidenceLimit) return candidate;
       const scope = { domain: effectiveDomain, workspaceId: args.workspaceId, companyId: candidate.companyId,
         runId: args.runId, broker: deps.broker, signal: deps.cancellation, authorizeExternalAction: candidate.authorizeExternalAction };
-      const mayMatchUrl = (url: string) => deps.prisma.withWorkspace(args.workspaceId, tx => companyWebsiteMatchAllowed(tx, url));
+      const mayMatchUrl = (url: string) => deps.prisma.withWorkspace(args.workspaceId, async tx =>
+        await companyWebsiteMatchAllowed(tx, url) && (Boolean(companyWebsiteSource(url, effectiveDomain)) ||
+          await companyMayBeMaterialized(tx, args.workspaceId, { name: company.name, domain: new URL(url).hostname })));
+      const navigation = { links: extraction?.salesLinks, buyer: { name: company.name,
+        registrationNumber: companyRegistration(company.attributes) } };
       const reserve = () => deps.prisma.withWorkspace(args.workspaceId,
         tx => reserveSalesSearch(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain));
-      return { ...candidate, searchSales: usedUrls => searchSalesEvidence(scope, candidate.profile, icp, reserve, mayMatchUrl, usedUrls),
+      return { ...candidate, searchSales: (usedUrls, productGap) =>
+          searchSalesEvidence(scope, candidate.profile, icp, reserve, mayMatchUrl, usedUrls, navigation, productGap),
         confirmSalesPage: async proof => {
           const releaseFetch = await fetchGate.acquire();
           try { return await confirmSalesPage(scope, proof, mayMatchUrl); } finally { releaseFetch(); }

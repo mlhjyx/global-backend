@@ -35,6 +35,7 @@ import {
   websiteLegalText,
   type JsonLdFacts,
 } from './raw-html-parser';
+import { readSalesPageLinks, type SalesPageLink } from './sales-page-links';
 import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profile/company-overview';
 import type { CrawlSingleflight } from './crawl-singleflight';
 
@@ -80,6 +81,7 @@ export interface StreamingCompanyExtraction {
   /** A first-party HTTP capture for the optional company overview. */
   readonly overviewPage?: CompanyOverviewPage;
   readonly salesPage?: CompanyOverviewPage;
+  readonly salesLinks?: readonly SalesPageLink[];
   readonly jsonLd: JsonLdFacts;
   readonly channels: StreamingExtractionChannels;
   readonly pagesFetched: readonly string[];
@@ -543,15 +545,23 @@ async function fetchSinglePageHtml(
 
 /** Fetch exactly the first-party search hit, without exploring other pages or rendering it. */
 export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreamingInput, url: string,
-  mayMatchUrl: (url: string) => Promise<boolean>): Promise<CompanyOverviewPage | null> {
-  if (!companyWebsiteSource(url, input.domain)) return null;
+  mayMatchUrl: (url: string) => Promise<boolean>): Promise<(CompanyOverviewPage & {
+    links: readonly SalesPageLink[];
+    legalText: string;
+  }) | null> {
+  const allowed = (page: string) => companyWebsiteSource(page, input.domain) ? mayMatchUrl(page) : Promise.resolve(false);
+  if (!await allowed(url)) return null;
   const response = await input.broker.invoke<HttpGetInput, HttpGetOutput>('http.get',
-    { url, respectRobots: true, timeoutMs: 10_000 }, { ...toolCtx(input, 'l1-sales'), allowSalesRedirect: mayMatchUrl });
+    { url, respectRobots: true, timeoutMs: 10_000 }, { ...toolCtx(input, 'l1-sales'), allowSalesRedirect: allowed });
   const fetchedAt = rawCaptureTime(response);
   const { finalUrl, text, ok, blocked } = response.data;
-  if (!ok || blocked || !text || !fetchedAt || !finalUrl || !companyWebsiteSource(finalUrl, input.domain) || !await mayMatchUrl(finalUrl) ||
+  if (!ok || blocked || !text || !fetchedAt || !finalUrl || !await allowed(finalUrl) ||
       isPdfBodyContent(text) || isWafStubHtml(text)) return null;
-  return { url: finalUrl, text: extractSalesPageText(text), fetchedAt };
+  return {
+    url: finalUrl, text: extractSalesPageText(text), fetchedAt,
+    links: readSalesPageLinks(text, finalUrl),
+    legalText: websiteLegalText(text),
+  };
 }
 
 function emptyPage(url: string, reason: string): PageFetchOutcome {
@@ -908,7 +918,10 @@ async function extractCompanyWebsiteStreamingDirect(
     visibleText: combinedText,
     websiteIdentity: identity,
     ...(!home.secondaryPage && home.method === 'raw_http' && home.fetchedAt && companyWebsiteSource(home.finalUrl, input.domain)
-      ? { salesPage: { url: home.finalUrl, fetchedAt: home.fetchedAt, text: extractSalesPageText(home.html) } } : {}),
+      ? {
+        salesPage: { url: home.finalUrl, fetchedAt: home.fetchedAt, text: extractSalesPageText(home.html) },
+        salesLinks: readSalesPageLinks(home.html, home.finalUrl),
+      } : {}),
     ...(home.method === 'raw_http' && home.fetchedAt && companyWebsiteSource(home.finalUrl, input.domain)
       ? {
         overviewPage: {
