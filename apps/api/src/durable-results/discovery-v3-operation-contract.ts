@@ -5,8 +5,10 @@ import type { NewApiSettlementReadbackProbe } from '../model-gateway/settlement-
 import type { DiscoveryV3Dispatch } from '../runtime/discovery-v3-dispatch-contract';
 import { canonicalJson } from './canonical-json';
 import type { GenericOperationProjection } from '../tools/generic-operation-projection';
+import type { ModelWebSearchProvenance } from '../model-gateway/types';
 
 export const DISCOVERY_V3_ROBOTS_PROOF = 'discovery-v3-robots/v1';
+export const DISCOVERY_V3_REPAIR_DRAFT_SCHEMA = 'discovery-v3-repair-draft/v1';
 
 export interface DiscoveryV3OperationInput {
   readonly step: string;
@@ -25,13 +27,20 @@ export type DiscoveryV3Cost =
   | { readonly basis: 'PROVIDER_REPORTED' | 'CONFIRMED_ZERO'; readonly amountMicros: number;
       readonly currency: string; readonly evidenceSha256: string };
 
-export type DiscoveryV3WireUsage = { readonly inputTokens?: number; readonly outputTokens?: number };
+export type DiscoveryV3WireUsage = {
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly cachedInputTokens?: number;
+  readonly webSearchRequests?: number;
+  readonly webSearchActionRequests?: number;
+};
 
 export interface DiscoveryV3WireReceipt {
   readonly outcome: 'SUCCEEDED' | 'FAILED' | 'UNKNOWN';
   // A registered projection or artifact reference supplied by the domain.
   readonly result?: GenericOperationProjection;
   readonly usage?: DiscoveryV3WireUsage;
+  readonly webSearch?: ModelWebSearchProvenance;
   readonly model?: string;
   readonly cost: DiscoveryV3Cost;
 }

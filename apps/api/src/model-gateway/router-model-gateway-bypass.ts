@@ -12,6 +12,7 @@ import type {
   ModelResult,
 } from "./types";
 import { paidOperationKey } from "../common/paid-cost-ledger-contract";
+import { serializeVendorWebSearchIdentity } from "./model-budget-operation-identity";
 import {
   assertStatelessModelCallLimits,
   TechnicalTaskLimitExceededError,
@@ -27,6 +28,8 @@ export function traceUsageFields(
         readonly inputTokens?: number;
         readonly outputTokens?: number;
         readonly cachedInputTokens?: number;
+        readonly webSearchRequests?: number;
+        readonly webSearchActionRequests?: number;
         readonly costUsd?: number;
       }
     | undefined,
@@ -34,6 +37,8 @@ export function traceUsageFields(
   inputTokens?: number;
   outputTokens?: number;
   cachedInputTokens?: number;
+  webSearchRequests?: number;
+  webSearchActionRequests?: number;
   costUsd?: number;
 } {
   return {
@@ -41,6 +46,12 @@ export function traceUsageFields(
     outputTokens: usage?.outputTokens,
     ...(usage?.cachedInputTokens !== undefined
       ? { cachedInputTokens: usage.cachedInputTokens }
+      : {}),
+    ...(usage?.webSearchRequests !== undefined
+      ? { webSearchRequests: usage.webSearchRequests }
+      : {}),
+    ...(usage?.webSearchActionRequests !== undefined
+      ? { webSearchActionRequests: usage.webSearchActionRequests }
       : {}),
     costUsd: usage?.costUsd,
   };
@@ -61,6 +72,9 @@ export function buildCachedStructuredOperationKey(
     input.prompt ?? "",
     input.system ?? "",
     input.schema ? JSON.stringify(input.schema) : "",
+    ...(input.vendorWebSearch !== undefined
+      ? [serializeVendorWebSearchIdentity(input.vendorWebSearch)]
+      : []),
   ]);
 }
 
@@ -194,12 +208,8 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
         : {}),
       status: "OK",
       latencyMs: Date.now() - started,
-      inputTokens: result.usage?.inputTokens,
-      outputTokens: result.usage?.outputTokens,
-      ...(result.usage?.cachedInputTokens !== undefined
-        ? { cachedInputTokens: result.usage.cachedInputTokens }
-        : {}),
-      costUsd: result.usage?.costUsd,
+      ...traceUsageFields(result.usage),
+      ...(result.webSearch !== undefined ? { webSearch: result.webSearch } : {}),
       correlationId: ctx.correlationId,
       runId: ctx.runId,
     });
@@ -208,6 +218,8 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
     const cancelledHedge = wireDispatched && params.taskSignal?.reason instanceof HedgeLoserCancelled;
     const failedUsage =
       err instanceof ProviderOutputError ? err.usage : undefined;
+    const failedWebSearch =
+      err instanceof ProviderOutputError ? err.webSearch : undefined;
     const failedModel =
       err instanceof ProviderOutputError ? err.model : undefined;
     const failedSubstitution = params.buildSubstitution(
@@ -235,12 +247,8 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
               ? err.name
               : "model call failed",
       latencyMs: Date.now() - started,
-      inputTokens: failedUsage?.inputTokens,
-      outputTokens: failedUsage?.outputTokens,
-      ...(failedUsage?.cachedInputTokens !== undefined
-        ? { cachedInputTokens: failedUsage.cachedInputTokens }
-        : {}),
-      costUsd: failedUsage?.costUsd,
+      ...traceUsageFields(failedUsage),
+      ...(failedWebSearch !== undefined ? { webSearch: failedWebSearch } : {}),
       correlationId: ctx.correlationId,
       runId: ctx.runId,
     });

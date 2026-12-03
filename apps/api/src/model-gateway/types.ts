@@ -41,12 +41,82 @@ export interface AiContext {
     producerId: string,
     receipt: DurableExecutionReceipt,
   ) => void;
+  /**
+   * Suspended domains loaded by RouterModelGateway from `source_policy` (`reviewStatus='SUSPENDED'`)
+   * for a vendor built-in web search call. Never supplied directly by business callers.
+   */
+  vendorWebSearchSuspendedDomains?: readonly string[];
+}
+
+export type VendorWebSearchToolChoice = 'auto' | 'required';
+
+export type VendorWebSearchCitationTextKind =
+  | 'model_answer_span'
+  | 'vendor_cited_excerpt';
+
+export type VendorWebSearchCountAnomaly =
+  | 'usage_missing'
+  | 'usage_invalid'
+  | 'usage_block_mismatch';
+
+export interface VendorWebSearchConfig {
+  /** Per-request cap on server-side search executions (1..10); defaults to MODEL_VENDOR_WEB_SEARCH_DEFAULT_MAX_CALLS (3). */
+  readonly maxSearches?: number;
+  /** Defaults to 'required'; models without forced tool choice send 'auto' on wire and rely on B1 post-response verification. */
+  readonly toolChoice?: VendorWebSearchToolChoice;
+  /** Optional bare-domain allowlist (1..100). Mutually exclusive with blockedDomains; empty array is rejected. */
+  readonly allowedDomains?: readonly string[];
+  /** Optional bare-domain blocklist (max 100), merged with suspended source_policy domains. */
+  readonly blockedDomains?: readonly string[];
+}
+
+export interface ModelWebCitation {
+  readonly url: string;
+  readonly title?: string;
+  /** Bounded sanitized snippet (<= 600 chars; clue only, never verified webpage text). */
+  readonly citedText?: string;
+  /** Distinguishes OpenAI's model output_text slice from Anthropic's citation excerpt (S1). */
+  readonly citedTextKind?: VendorWebSearchCitationTextKind;
+  /** Explicit provenance marker: vendor search citations are clues only, never ground-truth evidence (S1). */
+  readonly clueOnly: true;
+}
+
+export interface ModelWebSource {
+  readonly url: string;
+  readonly title?: string;
+  /** Explicit provenance marker: consulted URL clue only, requires ToolBroker fetch for verification (S1). */
+  readonly clueOnly: true;
+}
+
+export interface ModelWebSearchProvenance {
+  /** Explicit provenance marker: all vendor web search items are clues only (S1). */
+  readonly evidenceRole: 'clue_only';
+  /** Billed server-side web search call count (all completed web_search_call items on OpenAI; usage on Anthropic). */
+  readonly webSearchRequests: number;
+  /** Completed 'search'-action count (distinguished from open_page / find_in_page on OpenAI Responses; U3). */
+  readonly searchActionRequests: number;
+  /** Non-completed (in_progress / searching) call items observed in the response, if any (R1). */
+  readonly inProgressRequests?: number;
+  /** Configured per-request maxSearches cap when exceeded by upstream (R1). */
+  readonly configuredMaxSearches?: number;
+  /** True when upstream executed more searches than configuredMaxSearches (e.g. gpt-6.1-sol; R1). */
+  readonly exceededMaxSearches?: true;
+  /** Explicit marker when Anthropic usage.server_tool_use is missing, invalid, or contradicts content blocks (R1). */
+  readonly countAnomaly?: VendorWebSearchCountAnomaly;
+  /** Inline URL citations attached to the model's answer (deduplicated & UTF-8 byte-bounded). */
+  readonly citations: readonly ModelWebCitation[];
+  /** Candidate/consulted URLs returned by the vendor search action (deduplicated & UTF-8 byte-bounded, no webpage body). */
+  readonly sources: readonly ModelWebSource[];
 }
 
 export interface ModelUsage {
   inputTokens?: number;
   outputTokens?: number;
   cachedInputTokens?: number;
+  /** Billed server-side vendor web search executions incurred by this call. */
+  webSearchRequests?: number;
+  /** Completed 'search'-action subset of webSearchRequests (OpenAI Responses U3). */
+  webSearchActionRequests?: number;
   costUsd?: number;
   /** Retained for validating and replaying stored model results. */
   gatewaySettlements?: readonly GatewaySettlementObservation[];
@@ -66,6 +136,8 @@ export interface ModelResult<T> {
   /** 本次结果实际发生的模型调用数（generateStructured 校验-修复重试=2；缺省视为 1）——
    *  供**无 usage 上报**时按调用数结算预算，防修复调用被少记（否则退还预留的另一半，硬上界形同虚设）。 */
   callCount?: number;
+  /** Citations, consulted source URLs, and search count when vendor built-in web search ran. */
+  webSearch?: ModelWebSearchProvenance;
   /** Ledger-authored durable receipt returned by authoritative settlement, when available. */
   durableReceipt?: DurableExecutionReceipt;
 }
@@ -81,6 +153,8 @@ export interface GenerateTextInput {
   reasoningEffort?: 'low' | 'medium' | 'high';
   /** Per-call ceiling from the resolved task policy; takes precedence over legacy registry defaults. */
   maxCostCents?: number;
+  /** Opt-in vendor built-in web search (requires task contract allowlist). */
+  vendorWebSearch?: VendorWebSearchConfig;
   /** 调用方超时/取消信号，透传到底层 fetch——超时即真 abort，不留后台弃单继续烧钱。 */
   signal?: AbortSignal;
 }
@@ -109,6 +183,8 @@ export interface GenerateStructuredInput {
   reasoningEffort?: 'low' | 'medium' | 'high';
   /** Per-call ceiling from the resolved task policy; takes precedence over legacy registry defaults. */
   maxCostCents?: number;
+  /** Opt-in vendor built-in web search (requires task contract allowlist). */
+  vendorWebSearch?: VendorWebSearchConfig;
   /** 调用方超时/取消信号，透传到底层 fetch（含网关内修复重试的两次调用）。 */
   signal?: AbortSignal;
 }

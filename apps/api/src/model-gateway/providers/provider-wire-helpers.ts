@@ -12,11 +12,11 @@ const DEFAULT_429_BASE_DELAY_MS = 500;
 const DEFAULT_429_MAX_DELAY_MS = 10_000;
 
 const TEMPERATURE_DEPRECATED_MODEL_RE =
-  /^claude-(?:haiku-5-5|sonnet-5-5|fable-5-\d+)(?:$|[-@:])/iu;
+  /^claude-(?:haiku-5-5|sonnet-5-5|opus-5-5|fable-5-\d+)(?:$|[-@:])/iu;
 
-// Sonnet 5.5 and Fable 5.1/5.2 reject forced tool choice on the Messages API.
+// Sonnet 5.5, Opus 5.5, and Fable 5.1/5.2 reject forced tool choice on the Messages API.
 const FORCED_TOOL_CHOICE_UNSUPPORTED_MODEL_RE =
-  /^claude-(?:sonnet-5-5|fable-5-[12])(?:$|[-@:])/iu;
+  /^claude-(?:sonnet-5-5|opus-5-5|fable-5-[12])(?:$|[-@:])/iu;
 
 export function modelDeprecatesTemperature(model: string): boolean {
   return TEMPERATURE_DEPRECATED_MODEL_RE.test(model.trim());
@@ -36,10 +36,39 @@ export function buildAnthropicMessagesControlFields(opts: {
   temperature?: number;
   reasoningEffort?: 'low' | 'medium' | 'high';
   outputSchema?: Record<string, unknown>;
+  webSearchTool?: Record<string, unknown>;
+  webSearchSupportsForcedToolChoice?: boolean;
 }) {
   // Anthropic forbids non-default temperature when thinking is enabled or on 5.5/fable models.
   const enableThinking = Boolean(opts.reasoningEffort);
   const omitTemp = enableThinking || modelDeprecatesTemperature(opts.model);
+  if (opts.webSearchTool) {
+    const tools: Record<string, unknown>[] = [opts.webSearchTool];
+    if (opts.outputSchema) {
+      tools.push({
+        name: 'json',
+        description: 'Respond with a JSON object.',
+        input_schema: opts.outputSchema,
+      });
+    }
+    const forceAny =
+      opts.webSearchSupportsForcedToolChoice === true &&
+      !enableThinking &&
+      !FORCED_TOOL_CHOICE_UNSUPPORTED_MODEL_RE.test(opts.model.trim());
+    return {
+      ...(omitTemp ? {} : { temperature: opts.temperature ?? 0.2 }),
+      ...(enableThinking
+        ? {
+            thinking: { type: 'adaptive' },
+            output_config: { effort: opts.reasoningEffort },
+          }
+        : {}),
+      tools,
+      tool_choice: forceAny
+        ? { type: 'any' as const }
+        : { type: 'auto' as const },
+    };
+  }
   const useAutoToolChoice =
     enableThinking || FORCED_TOOL_CHOICE_UNSUPPORTED_MODEL_RE.test(opts.model.trim());
   return {

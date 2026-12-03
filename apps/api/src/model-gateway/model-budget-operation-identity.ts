@@ -1,4 +1,4 @@
-import type { AiContext } from "./types";
+import type { AiContext, VendorWebSearchConfig } from "./types";
 import { paidOperationKey } from "../common/paid-cost-ledger-contract";
 
 export interface ModelBudgetOperationIdentityInput {
@@ -9,8 +9,20 @@ export interface ModelBudgetOperationIdentityInput {
   readonly schema?: Readonly<Record<string, unknown>>;
   readonly messages?: readonly unknown[];
   readonly tools?: readonly unknown[];
+  readonly vendorWebSearch?: VendorWebSearchConfig;
   readonly maxTokens?: number;
   readonly maxCostCents?: number;
+}
+
+export function serializeVendorWebSearchIdentity(
+  config: VendorWebSearchConfig,
+): string {
+  return JSON.stringify({
+    maxSearches: config.maxSearches ?? null,
+    toolChoice: config.toolChoice ?? null,
+    allowedDomains: config.allowedDomains ? [...config.allowedDomains].sort() : null,
+    blockedDomains: config.blockedDomains ? [...config.blockedDomains].sort() : null,
+  });
 }
 
 /** Exact ordinary-workspace key sequence; paid, vision and platform fence paths remain separate. */
@@ -32,5 +44,8 @@ export function modelBudgetOperationKey(
     input.schema ? JSON.stringify(input.schema) : "",
     input.messages ? JSON.stringify(input.messages) : "",
     input.tools ? JSON.stringify(input.tools) : "",
+    ...(input.vendorWebSearch !== undefined
+      ? [serializeVendorWebSearchIdentity(input.vendorWebSearch)]
+      : []),
   ]);
 }

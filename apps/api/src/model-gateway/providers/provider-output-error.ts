@@ -20,6 +20,7 @@ function providerOutputReasonCode(explicit: string | undefined, message: string)
  */
 export class ProviderOutputError extends Error {
   readonly usage?: ModelUsage;
+  readonly webSearch?: ModelWebSearchProvenance;
   /** Why the answer was unusable, safe to persist: it never carries model text. */
   readonly reasonCode: string;
   /** Number of provider requests represented by this error (schema repair may be two). */
@@ -44,6 +45,7 @@ export class ProviderOutputError extends Error {
     this.name = "ProviderOutputError";
     this.reasonCode = providerOutputReasonCode(opts?.reasonCode, message);
     this.usage = usage;
+    if (opts?.webSearch !== undefined) this.webSearch = opts.webSearch;
     this.callCount = opts?.callCount ?? 1;
     this.provider = opts?.provider;
     this.model = opts?.model;
@@ -198,7 +200,11 @@ export class ProviderHttpError extends Error {
     }
   }
 }
-import type { ModelResolutionSource, ModelUsage } from "../types";
+import type {
+  ModelResolutionSource,
+  ModelUsage,
+  ModelWebSearchProvenance,
+} from "../types";
 import {
   isExecutionControlError,
   registerRecoverableModelFailureClass,
@@ -218,6 +224,8 @@ export type ProviderOutputErrorOptions = {
   reasonCode?: string;
   /** See ProviderOutputError.outputStarted; omit when the parser cannot tell. */
   outputStarted?: boolean;
+  /** Preserved vendor web search metadata (counts / anomaly markers) when a search call failed. */
+  webSearch?: ModelWebSearchProvenance;
 } & ProviderErrorProvenance;
 
 // One unusable answer (bad JSON, schema miss, task-gate rejection) is not a

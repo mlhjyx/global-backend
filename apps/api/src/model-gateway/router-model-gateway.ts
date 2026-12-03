@@ -38,7 +38,20 @@ import {
 import { modelExecutionReceiptFacts } from "../durable-results/execution-receipt-facts";
 import { parseDurableExecutionReceiptFacts } from "../durable-results/durable-execution-receipt";
 import { centsToMicrousd, usdToMicrousdCeil } from "../tools/microusd";
-import { microusdFromTokens } from "./model-token-cost";
+import {
+  estimateVendorWebSearchReservationMicrousd,
+  microusdFromTokens,
+} from "./model-token-cost";
+import {
+  assertVendorWebSearchPromptSafe,
+  formatWebSearchCluesForRepair,
+  mergeWebSearchProvenance,
+  resolveTaskVendorWebSearchConfig,
+  resolveVendorWebSearchDomainFilters,
+  SUSPENDED_SOURCE_DOMAINS_READER,
+  VendorWebSearchError,
+  type SuspendedSourceDomainsReader,
+} from "./vendor-web-search";
 import { buildStructuredRepairPrompt } from "./repair-prompt";
 import { withOptionalSignal, withTaskTimeoutSignal } from "./task-timeout";
 import { currentDiscoveryV3OperationScope } from "../durable-results/discovery-v3-operation-scope";
@@ -66,10 +79,22 @@ function mergeStructuredUsage(a?: ModelUsage, b?: ModelUsage): ModelUsage {
   const bothReported = Number.isFinite(a?.costUsd) && Number.isFinite(b?.costUsd);
   const gatewaySettlements = [...(a?.gatewaySettlements ?? []), ...(b?.gatewaySettlements ?? [])];
   const hasCached = a?.cachedInputTokens !== undefined || b?.cachedInputTokens !== undefined;
+  const hasWebSearch = a?.webSearchRequests !== undefined || b?.webSearchRequests !== undefined;
+  const hasWebSearchActions =
+    a?.webSearchActionRequests !== undefined ||
+    b?.webSearchActionRequests !== undefined;
   return {
     inputTokens: (a?.inputTokens ?? 0) + (b?.inputTokens ?? 0),
     outputTokens: (a?.outputTokens ?? 0) + (b?.outputTokens ?? 0),
     ...(hasCached ? { cachedInputTokens: (a?.cachedInputTokens ?? 0) + (b?.cachedInputTokens ?? 0) } : {}),
+    ...(hasWebSearch ? { webSearchRequests: (a?.webSearchRequests ?? 0) + (b?.webSearchRequests ?? 0) } : {}),
+    ...(hasWebSearchActions
+      ? {
+          webSearchActionRequests:
+            (a?.webSearchActionRequests ?? 0) +
+            (b?.webSearchActionRequests ?? 0),
+        }
+      : {}),
     ...(bothReported ? { costUsd: a!.costUsd! + b!.costUsd! } : {}),
     ...(a?.gatewaySettlements || b?.gatewaySettlements ? { gatewaySettlements } : {}),
   };
@@ -86,14 +111,20 @@ import {
   ModelOp,
   ModelResult,
   ModelUsage,
+  ModelWebSearchProvenance,
   ReviewVisionInput,
+  VendorWebSearchConfig,
 } from "./types";
 import { MODEL_STRUCTURED_OUTPUT_WIRE_UPPER_BOUND } from "./model-execution-envelope";
 import { snapshotVisionReviewInput } from "./vision-review-input";
 import {
   hasTrustedModelIdentity,
 } from "./model-identity";
-import { CANDIDATE_GATEWAY_VISION_TRANSPORTS } from "./model-transports";
+import {
+  CANDIDATE_GATEWAY_VISION_TRANSPORTS,
+  getVerifiedVendorWebSearchModelSpec,
+  isVerifiedVendorWebSearchModel,
+} from "./model-transports";
 import {
   MODEL_IDENTITY_SUBSTITUTES_ENV,
   parseModelIdentitySubstitutes,
@@ -116,6 +147,11 @@ import {
 function assertNoCallerModelIdentitySubstitutes(ctx: AiContext): void {
   if ("modelIdentitySubstitutes" in ctx) {
     throw new Error("MODEL_IDENTITY_SUBSTITUTES_CALLER_SUPPLIED");
+  }
+  if ("vendorWebSearchSuspendedDomains" in ctx) {
+    throw new VendorWebSearchError(
+      "VENDOR_WEB_SEARCH_CONTEXT_CALLER_SUPPLIED_INVALID",
+    );
   }
 }
 
@@ -222,6 +258,9 @@ export class RouterModelGateway extends ModelGateway {
     private readonly router: ModelRouter,
     @Optional() private readonly trace?: AiTraceSink,
     @Optional() @Inject(TOOL_BUDGET_STORE) budgetStore?: BudgetStore,
+    @Optional()
+    @Inject(SUSPENDED_SOURCE_DOMAINS_READER)
+    private readonly suspendedDomainsReader?: SuspendedSourceDomainsReader,
   ) {
     super();
     this.budgetStore = budgetStore ?? this.unavailableBudgetStore;
@@ -348,11 +387,24 @@ export class RouterModelGateway extends ModelGateway {
     input: GenerateTextInput,
     ctx: AiContext,
   ): Promise<ModelResult<string>> {
-    return this.run("generateText", input, ctx, async (p, runCtx, signal) =>
-      p.generateText(
-        signal ? { ...input, signal } : input,
-        runCtx,
-      ),
+    return this.run(
+      "generateText",
+      input,
+      ctx,
+      async (p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel) =>
+        p.generateText(
+          {
+            ...input,
+            ...(effectiveWebSearchModel !== undefined
+              ? { model: effectiveWebSearchModel }
+              : {}),
+            ...(signal ? { signal } : {}),
+            ...(resolvedWebSearch !== undefined
+              ? { vendorWebSearch: resolvedWebSearch }
+              : {}),
+          },
+          runCtx,
+        ),
     );
   }
 
@@ -380,8 +432,23 @@ export class RouterModelGateway extends ModelGateway {
     input: GenerateStructuredInput,
     ctx: AiContext,
   ): Promise<ModelResult<T>> {
-    return this.run("generateStructured", input, ctx, async (p, runCtx, signal) => {
-      const scopedInput = withOptionalSignal(input, signal);
+    return this.run(
+      "generateStructured",
+      input,
+      ctx,
+      async (p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel) => {
+        const scopedInput = withOptionalSignal(
+          resolvedWebSearch !== undefined
+            ? {
+                ...input,
+                ...(effectiveWebSearchModel !== undefined
+                  ? { model: effectiveWebSearchModel }
+                  : {}),
+                vendorWebSearch: resolvedWebSearch,
+              }
+            : input,
+          signal,
+        );
       const validateTaskOutput = (result: ModelResult<T>): ModelResult<T> => {
         try {
           input.validateOutput?.(result.data);
@@ -397,6 +464,9 @@ export class RouterModelGateway extends ModelGateway {
               model: result.model,
               reportedModel: result.reportedModel,
               modelResolutionSource: result.modelResolutionSource,
+              ...(result.webSearch !== undefined
+                ? { webSearch: result.webSearch }
+                : {}),
             },
           );
         }
@@ -442,6 +512,9 @@ export class RouterModelGateway extends ModelGateway {
             model: first.model,
             reportedModel: first.reportedModel,
             modelResolutionSource: first.modelResolutionSource,
+            ...(first.webSearch !== undefined
+              ? { webSearch: first.webSearch }
+              : {}),
           },
         );
       }
@@ -450,6 +523,7 @@ export class RouterModelGateway extends ModelGateway {
           reasonCode: 'STRUCTURED_OUTPUT_REJECTED_FOR_FALLBACK', callCount: first.callCount ?? 1,
           provider: first.provider, model: first.model, reportedModel: first.reportedModel,
           modelResolutionSource: first.modelResolutionSource,
+          ...(first.webSearch !== undefined ? { webSearch: first.webSearch } : {}),
         });
       }
       // 修复重试：schema 或任务硬门只共享这唯一一次调用，绝不形成开放循环。
@@ -461,14 +535,21 @@ export class RouterModelGateway extends ModelGateway {
           model: first.model,
           reportedModel: first.reportedModel,
           modelResolutionSource: first.modelResolutionSource,
+          ...(first.webSearch !== undefined
+            ? { webSearch: first.webSearch }
+            : {}),
         });
       }
       try {
+        // R3: Do not re-run vendor web search on JSON repair; inject sanitized clues from first.webSearch instead.
+        const { vendorWebSearch: _omitRepairWebSearch, ...repairBaseInput } =
+          scopedInput;
+        const repairPromptWithClues = `${input.prompt}${formatWebSearchCluesForRepair(first.webSearch)}`;
         repair = await p.generateStructured<T>(
           {
-            ...scopedInput,
+            ...repairBaseInput,
             prompt: buildStructuredRepairPrompt(
-              input.prompt,
+              repairPromptWithClues,
               first.data,
               repairKind,
               repairReason,
@@ -483,6 +564,10 @@ export class RouterModelGateway extends ModelGateway {
         const RepairFailure = isRecoverableModelFailure(err)
           ? ProviderOutputError
           : ProviderOutputUnresolvedError;
+        const mergedFailedWebSearch = mergeWebSearchProvenance(
+          first.webSearch,
+          err instanceof ProviderOutputError ? err.webSearch : undefined,
+        );
         // FIX 1：修复调用抛错也要带上首调已消耗的 token（否则网关 catch 只结算修复那次、漏首调，少记绕硬顶）。
         throw new RepairFailure(
           `repair call failed: ${String(err)}`,
@@ -511,10 +596,17 @@ export class RouterModelGateway extends ModelGateway {
               err instanceof ProviderOutputError
                 ? (err.modelResolutionSource ?? first.modelResolutionSource)
                 : first.modelResolutionSource,
+            ...(mergedFailedWebSearch !== undefined
+              ? { webSearch: mergedFailedWebSearch }
+              : {}),
           },
         );
       }
       const recheck = checkAgainstSchema(input.schema, repair.data);
+      const mergedWebSearch = mergeWebSearchProvenance(
+        first.webSearch,
+        repair.webSearch,
+      );
       if (!recheck.valid) {
         // FIX 1：修复后仍不过 schema → 抛 ProviderOutputError 携首调+修复合并 usage（原为裸 Error →
         // 网关 catch 记 0¢，两次调用白烧、绕过硬预算上界）。
@@ -528,6 +620,9 @@ export class RouterModelGateway extends ModelGateway {
             model: repair.model,
             reportedModel: repair.reportedModel,
             modelResolutionSource: repair.modelResolutionSource,
+            ...(mergedWebSearch !== undefined
+              ? { webSearch: mergedWebSearch }
+              : {}),
           },
         );
       }
@@ -536,6 +631,9 @@ export class RouterModelGateway extends ModelGateway {
       return validateTaskOutput({
         ...repair,
         usage: mergeStructuredUsage(first.usage, repair.usage),
+        ...(mergedWebSearch !== undefined
+          ? { webSearch: mergedWebSearch }
+          : {}),
         callCount: 2,
       });
     });
@@ -632,9 +730,16 @@ export class RouterModelGateway extends ModelGateway {
       /** WEB-1：工具环的对话内容与工具定义参与预算幂等键（重放不撞不同对话）。 */
       messages?: readonly ChatMessage[];
       tools?: readonly ChatToolDefinition[];
+      vendorWebSearch?: VendorWebSearchConfig;
     },
     ctx: AiContext,
-    call: (p: ModelProvider, runCtx: AiContext, signal?: AbortSignal) => Promise<ModelResult<T>>,
+    call: (
+      p: ModelProvider,
+      runCtx: AiContext,
+      signal?: AbortSignal,
+      resolvedWebSearch?: VendorWebSearchConfig,
+      effectiveWebSearchModel?: string,
+    ) => Promise<ModelResult<T>>,
   ): Promise<ModelResult<T>> {
     assertCandidatePhysicalExecutionAllowed();
     assertNoCallerModelIdentitySubstitutes(ctx);
@@ -646,44 +751,137 @@ export class RouterModelGateway extends ModelGateway {
     }
     const chain = this.router.route(op, input.task);
     if (chain.length === 0) throw new Error(`no model provider for ${op}/${input.task}`);
-    const deploymentSubstitutes = this.deploymentModelIdentitySubstitutes(
-      op,
-      input.model,
-    );
     const discovery = currentDiscoveryV3OperationScope(ctx);
     const registeredTask = (await import("../ai-tasks/task-registry")).getTask(input.task);
+    let resolvedWebSearch: ReturnType<typeof resolveTaskVendorWebSearchConfig> | undefined;
+    let effectiveWebSearchModel: string | undefined;
+    let suspendedDomains: readonly string[] | undefined;
+    if (input.vendorWebSearch !== undefined) {
+      if (op !== "generateText" && op !== "generateStructured") {
+        throw new VendorWebSearchError(
+          "VENDOR_WEB_SEARCH_CONFIG_INVALID",
+          `vendorWebSearch unsupported on ${op}`,
+        );
+      }
+      resolvedWebSearch = resolveTaskVendorWebSearchConfig(
+        registeredTask,
+        input.task,
+        input.vendorWebSearch,
+      );
+      effectiveWebSearchModel = input.model ?? registeredTask?.model;
+      const webSearchModelSpec = getVerifiedVendorWebSearchModelSpec(
+        effectiveWebSearchModel,
+      );
+      if (!webSearchModelSpec) {
+        throw new VendorWebSearchError(
+          "VENDOR_WEB_SEARCH_MODEL_UNSUPPORTED_INVALID",
+          effectiveWebSearchModel ?? "unspecified",
+        );
+      }
+      assertVendorWebSearchPromptSafe(input.system, input.prompt, input.schema);
+      if (!this.suspendedDomainsReader) {
+        throw new VendorWebSearchError(
+          "VENDOR_WEB_SEARCH_SOURCE_POLICY_UNAVAILABLE",
+          "suspended domains reader not configured",
+        );
+      }
+      suspendedDomains = await this.suspendedDomainsReader();
+      resolveVendorWebSearchDomainFilters(
+        resolvedWebSearch,
+        suspendedDomains,
+        webSearchModelSpec.transport,
+      );
+    }
+    const effectiveModelForRouting = effectiveWebSearchModel ?? input.model;
+    const deploymentSubstitutes = this.deploymentModelIdentitySubstitutes(
+      op,
+      effectiveModelForRouting,
+    );
+    const baseRunCtx: AiContext =
+      suspendedDomains !== undefined
+        ? { ...ctx, vendorWebSearchSuspendedDomains: suspendedDomains }
+        : ctx;
+    const invokeProvider = (
+      p: ModelProvider,
+      runCtx: AiContext,
+      signal?: AbortSignal,
+    ) => call(p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel);
     if (discovery) {
       return executeDiscoveryV3ModelCall({
-        scope: discovery, context: ctx, signal: input.signal,
-        provider: chain[0]!, registeredTask, call,
+        scope: discovery, context: baseRunCtx, signal: input.signal,
+        provider: chain[0]!, registeredTask, call: invokeProvider,
         settlementReadback: this.discoveryV3SettlementReadback,
         authorizeExternalAction: () => this.assertExternalActionAuthorized(ctx, input.signal),
       });
     }
     const bypassBudget = isWorkspaceModelBudgetBypass(ctx);
-    const taskSignal = withTaskTimeoutSignal(input.signal, resolveModelTaskTimeoutMs(registeredTask?.timeoutMs, bypassBudget));
-    const substitutes = registeredTask?.acceptsModelSubstitute === true ? filterJudgeSubstitutes(input.task, deploymentSubstitutes) : [];
-    const callCtx: AiContext = substitutes.length > 0 ? { ...ctx, modelIdentitySubstitutes: substitutes } : ctx;
+    const taskSignal = withTaskTimeoutSignal(
+      input.signal,
+      resolveModelTaskTimeoutMs(registeredTask?.timeoutMs, bypassBudget),
+    );
+    const rawSubstitutes =
+      registeredTask?.acceptsModelSubstitute === true
+        ? filterJudgeSubstitutes(input.task, deploymentSubstitutes)
+        : [];
+    const substitutes =
+      resolvedWebSearch !== undefined
+        ? rawSubstitutes.filter((candidate) =>
+            isVerifiedVendorWebSearchModel(candidate),
+          )
+        : rawSubstitutes;
+    const callCtx: AiContext = substitutes.length > 0 ? { ...baseRunCtx, modelIdentitySubstitutes: substitutes } : baseRunCtx;
     const accountKey = ctx.runId ?? ctx.workspaceId;
+    const identityInput =
+      resolvedWebSearch !== undefined
+        ? {
+            ...input,
+            ...(effectiveWebSearchModel !== undefined
+              ? { model: effectiveWebSearchModel }
+              : {}),
+            vendorWebSearch: resolvedWebSearch,
+          }
+        : input;
     if (bypassBudget) {
       return executeWorkspaceBypassModelCall({
-        op, input, ctx, callCtx, taskMaxOutputTokens: registeredTask?.maxOutputTokens,
-        taskSignal, accountKey, provider: chain[0]!, substitutes, call, trace: this.trace,
+        op, input: identityInput, ctx, callCtx, taskMaxOutputTokens: registeredTask?.maxOutputTokens,
+        taskSignal, accountKey, provider: chain[0]!, substitutes, call: invokeProvider, trace: this.trace,
         counts: this.bypassCallCounts, maxCalls: this.maxBypassModelCallsPerAccount,
         assertExternalActionAuthorized: (c) => this.assertExternalActionAuthorized(c, taskSignal),
         wrapSubstituteObserver: observingSubstituteAnswers, buildSubstitution: modelSubstitution,
       });
     }
     const baseCents = input.maxCostCents ?? registeredTask?.maxCostCents ?? DEFAULT_LLM_EST_CENTS;
-    const reserveCents = op === "generateStructured" ? baseCents * MODEL_STRUCTURED_OUTPUT_WIRE_UPPER_BOUND : baseCents;
-    const operationKey = modelBudgetOperationKey(op, input, ctx);
+    const wireUpperBound = op === "generateStructured" ? MODEL_STRUCTURED_OUTPUT_WIRE_UPPER_BOUND : 1;
+    const reserveCents = baseCents * wireUpperBound;
+    const estimatedMicrousd =
+      resolvedWebSearch !== undefined
+        ? estimateVendorWebSearchReservationMicrousd({
+            model: effectiveWebSearchModel,
+            estimatedInputTokens: Math.max(
+              256,
+              Math.ceil(
+                Buffer.byteLength(
+                  `${input.system ?? ""}\n${input.prompt ?? ""}`,
+                  "utf8",
+                ) / 3,
+              ) +
+                resolvedWebSearch.maxSearches * 4_000,
+            ),
+            maxOutputTokens:
+              input.maxTokens ?? registeredTask?.maxOutputTokens ?? 4_096,
+            maxSearches: resolvedWebSearch.maxSearches,
+            wireUpperBound,
+            taskReserveMicrousd: centsToMicrousd(reserveCents),
+          })
+        : centsToMicrousd(reserveCents);
+    const operationKey = modelBudgetOperationKey(op, identityInput, ctx);
     let reservation;
     try {
       reservation = await this.budgetStore.reserve({
         workspaceId: ctx.workspaceId,
         accountKey,
         operationKey,
-        estimatedMicrousd: centsToMicrousd(reserveCents),
+        estimatedMicrousd,
       });
       if (ctx.platformEgress) assertPlatformEgressReservation(reservation, ctx.workspaceId, accountKey);
       if (reservation.replay) {
@@ -766,16 +964,18 @@ export class RouterModelGateway extends ModelGateway {
               reservation, workspaceId: ctx.workspaceId, accountKey,
               execution: { kind: "model", modelOp: platformModelOp, taskId: input.task, providerId: provider.id,
                 ...(input.model !== undefined ? { requestedModel: input.model } : {}) } }),
-            () => call(dispatchProvider, callCtx, taskSignal),
+            () => invokeProvider(dispatchProvider, callCtx, taskSignal),
           )
-        : await call(dispatchProvider, callCtx, taskSignal);
+        : await invokeProvider(dispatchProvider, callCtx, taskSignal);
     } catch (err) {
       const failedUsage =
         err instanceof ProviderOutputError ? err.usage : undefined;
+      const failedWebSearch =
+        err instanceof ProviderOutputError ? err.webSearch : undefined;
       const failedModel =
         err instanceof ProviderOutputError ? err.model : undefined;
       const failedSubstitution = modelSubstitution(
-        input.model,
+        effectiveModelForRouting,
         substituteAnswers,
       );
       // D13: a definite failure the gateway did not bill (HTTP 429/5xx other
@@ -786,11 +986,12 @@ export class RouterModelGateway extends ModelGateway {
         err instanceof ExternalActionDeniedError &&
         err.callCount === 0 &&
         !err.usage;
+      const preWireWebSearchDenial = err instanceof VendorWebSearchError;
       const definiteFailure = ctx.platformEgress
         ? undefined
         : definiteModelFailureCode(err);
       let settleFailed = false;
-      if (controlDenial || definiteFailure !== undefined) {
+      if (controlDenial || preWireWebSearchDenial || definiteFailure !== undefined) {
         await this.budgetStore.release(reservation);
       } else {
         // Once a provider may have been called, an unusable output or unknown ACK is
@@ -798,7 +999,7 @@ export class RouterModelGateway extends ModelGateway {
         // second physical model request.
         const observedMicrousd =
           err instanceof ProviderOutputError
-            ? tokenOrFallbackMicrousd(err.usage, baseCents * err.callCount, failedModel ?? input.model)
+            ? tokenOrFallbackMicrousd(err.usage, baseCents * err.callCount, failedModel ?? effectiveModelForRouting)
             : centsToMicrousd(reserveCents);
         try {
           await this.budgetStore.settle(reservation, observedMicrousd);
@@ -823,7 +1024,7 @@ export class RouterModelGateway extends ModelGateway {
         model:
           failedModel !== undefined && substitutes.includes(failedModel)
             ? failedModel
-            : (input.model ?? "unknown"),
+            : (effectiveModelForRouting ?? "unknown"),
         ...(failedSubstitution
           ? { modelSubstitution: failedSubstitution }
           : {}),
@@ -840,17 +1041,19 @@ export class RouterModelGateway extends ModelGateway {
                 : "model call failed",
         latencyMs: Date.now() - started,
         ...traceUsageFields(failedUsage),
+        ...(failedWebSearch !== undefined ? { webSearch: failedWebSearch } : {}),
         correlationId: ctx.correlationId,
         runId: ctx.runId,
         // Durable link from this failure to its ledger row and what became of it.
         budgetOperationId: reservation.operationId,
-        budgetDisposition: controlDenial
-          ? "RELEASED_CONTROL_DENIAL"
-          : definiteFailure !== undefined
-            ? "RELEASED_DEFINITE_FAILURE"
-            : settleFailed
-              ? "RESERVED_SETTLE_FAILED"
-              : "SETTLED_NO_RESULT",
+        budgetDisposition:
+          controlDenial || preWireWebSearchDenial
+            ? "RELEASED_CONTROL_DENIAL"
+            : definiteFailure !== undefined
+              ? "RELEASED_DEFINITE_FAILURE"
+              : settleFailed
+                ? "RESERVED_SETTLE_FAILED"
+                : "SETTLED_NO_RESULT",
       });
       throw err;
     }
@@ -879,12 +1082,12 @@ export class RouterModelGateway extends ModelGateway {
         task: input.task,
         op,
         provider: provider.id,
-        model: input.model ?? "unknown",
+        model: result.model ?? effectiveModelForRouting ?? "unknown",
         status: "ERROR" as const,
         errorMessage,
         latencyMs: Date.now() - started,
-        inputTokens: result.usage?.inputTokens,
-        outputTokens: result.usage?.outputTokens,
+        ...traceUsageFields(result.usage),
+        ...(result.webSearch !== undefined ? { webSearch: result.webSearch } : {}),
         correlationId: ctx.correlationId,
         runId: ctx.runId,
         budgetOperationId: reservation.operationId,
@@ -988,10 +1191,8 @@ export class RouterModelGateway extends ModelGateway {
         : {}),
       status: "OK",
       latencyMs: Date.now() - started,
-      inputTokens: result.usage?.inputTokens,
-      outputTokens: result.usage?.outputTokens,
-      ...(result.usage?.cachedInputTokens !== undefined ? { cachedInputTokens: result.usage.cachedInputTokens } : {}),
-      costUsd: result.usage?.costUsd,
+      ...traceUsageFields(result.usage),
+      ...(result.webSearch !== undefined ? { webSearch: result.webSearch } : {}),
       correlationId: ctx.correlationId,
       runId: ctx.runId,
     });
@@ -1043,6 +1244,7 @@ export class RouterModelGateway extends ModelGateway {
       model?: string;
       reportedModel?: string;
       modelResolutionSource?: ModelResult<unknown>["modelResolutionSource"];
+      webSearch?: ModelWebSearchProvenance;
     },
   ): Promise<void> {
     signal?.throwIfAborted();

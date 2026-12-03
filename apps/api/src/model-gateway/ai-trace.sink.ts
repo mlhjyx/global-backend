@@ -2,6 +2,8 @@ import { Injectable, Logger } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { microusdFromTokens } from './model-token-cost';
+import type { ModelWebSearchProvenance } from './types';
+import { boundWebSearchProvenance } from './vendor-web-search';
 
 export interface TraceEntry {
   workspaceId: string;
@@ -18,6 +20,12 @@ export interface TraceEntry {
   outputTokens?: number;
   /** Prompt Cache 命中的输入 token 数（记入 ai_trace.meta 供缓存命中率观测）。 */
   cachedInputTokens?: number;
+  /** 厂商内置联网搜索实发完成次数（用于成本估算统计与审计）。 */
+  webSearchRequests?: number;
+  /** 厂商内置联网搜索中 action=search 的完成次数（区别于 open_page / find_in_page）。 */
+  webSearchActionRequests?: number;
+  /** 厂商内置联网搜索返回的引用与候选来源线索 URL（不含网页正文）。 */
+  webSearch?: ModelWebSearchProvenance;
   costUsd?: number;
   correlationId?: string;
   /** Execution run this call belongs to (discovery run cost attribution, 1b). */
@@ -78,12 +86,17 @@ function settledCost(
   // and DO carry tokens — their estimate must reach the ledger, or failed-call
   // spend stays invisible to the workspace cap.
   if (entry.budgetDisposition?.startsWith('RELEASED')) return { costUsd: null };
+  const webSearchCount =
+    entry.webSearchRequests ?? entry.webSearch?.webSearchRequests;
   const microusd = microusdFromTokens(
     {
       inputTokens: entry.inputTokens ?? 0,
       outputTokens: entry.outputTokens ?? 0,
       ...(entry.cachedInputTokens !== undefined
         ? { cachedInputTokens: entry.cachedInputTokens }
+        : {}),
+      ...(webSearchCount !== undefined
+        ? { webSearchRequests: webSearchCount }
         : {}),
     },
     { model: entry.model },
@@ -145,6 +158,35 @@ export class AiTraceSink {
       entry.cachedInputTokens > 0
         ? { cachedInputTokens: entry.cachedInputTokens }
         : undefined;
+    const boundedWebSearch =
+      entry.webSearch !== undefined
+        ? boundWebSearchProvenance(entry.webSearch)
+        : undefined;
+    const effectiveWebSearchRequests =
+      boundedWebSearch?.webSearchRequests ?? entry.webSearchRequests;
+    const effectiveSearchActionRequests =
+      boundedWebSearch?.searchActionRequests ?? entry.webSearchActionRequests;
+    const webSearchMeta =
+      boundedWebSearch !== undefined
+        ? { webSearch: boundedWebSearch }
+        : typeof effectiveWebSearchRequests === 'number' &&
+            Number.isSafeInteger(effectiveWebSearchRequests) &&
+            effectiveWebSearchRequests >= 0
+          ? {
+              webSearch: {
+                evidenceRole: 'clue_only' as const,
+                webSearchRequests: effectiveWebSearchRequests,
+                searchActionRequests:
+                  typeof effectiveSearchActionRequests === 'number' &&
+                  Number.isSafeInteger(effectiveSearchActionRequests) &&
+                  effectiveSearchActionRequests >= 0
+                    ? effectiveSearchActionRequests
+                    : effectiveWebSearchRequests,
+                citations: [],
+                sources: [],
+              },
+            }
+          : undefined;
     void this.prisma
       .withWorkspace(entry.workspaceId, async (tx) => {
         const settled = settledCost(entry);
@@ -163,12 +205,13 @@ export class AiTraceSink {
             costUsd: settled.costUsd,
             correlationId: entry.correlationId ?? null,
             meta:
-              identity || budget || cacheMeta || hedge
+              identity || budget || cacheMeta || hedge || webSearchMeta
                 ? ({
                     ...identity,
                     ...budget,
                     ...cacheMeta,
                     ...hedge,
+                    ...webSearchMeta,
                   } as unknown as Prisma.InputJsonObject)
                 : undefined,
           },
@@ -192,6 +235,23 @@ export class AiTraceSink {
                 ...identity,
                 ...hedge,
                 ...(settled.costSource ? { costSource: settled.costSource } : {}),
+                ...(typeof effectiveWebSearchRequests === 'number'
+                  ? { webSearchRequests: effectiveWebSearchRequests }
+                  : {}),
+                ...(typeof effectiveSearchActionRequests === 'number'
+                  ? { searchActionRequests: effectiveSearchActionRequests }
+                  : {}),
+                ...(boundedWebSearch?.exceededMaxSearches
+                  ? {
+                      exceededMaxSearches: true,
+                      ...(boundedWebSearch.configuredMaxSearches !== undefined
+                        ? {
+                            configuredMaxSearches:
+                              boundedWebSearch.configuredMaxSearches,
+                          }
+                        : {}),
+                    }
+                  : {}),
                 ...(entry.runId ? { runId: entry.runId } : {}),
                 ...(entry.status !== 'OK' ? { status: entry.status } : {}),
               },

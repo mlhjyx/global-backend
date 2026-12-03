@@ -15,6 +15,7 @@ import { PrismaService } from "../prisma/prisma.service";
 import { ModelProviderRegistry } from "../model-gateway/model-provider.registry";
 import { ModelRouter } from "../model-gateway/model-router";
 import { RouterModelGateway } from "../model-gateway/router-model-gateway";
+import { createSuspendedSourceDomainsReader } from "../model-gateway/vendor-web-search";
 import { buildGatewayProvider } from "../model-gateway/model-providers.config";
 import { AiTraceSink } from "../model-gateway/ai-trace.sink";
 import { attachAuxiliaryCustomerWorkers, resolveCustomerWorkerRuntimeSpec } from "./worker-tenant-runtime";
@@ -373,6 +374,7 @@ async function main(): Promise<void> {
     new ModelRouter(registry),
     new AiTraceSink(prisma),
     budgetStore,
+    createSuspendedSourceDomainsReader(prisma),
   );
   // S0 技能运行时：DB 解析器（ops 启停生效；解析结果写不可变快照）。
   const skillResolver = createDbSkillResolver(

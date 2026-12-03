@@ -9,13 +9,17 @@
  *     (× optional `LLM_GATEWAY_COST_MULTIPLIER`);
  *  5) Conservative fallback `100¢/M` ($1.00/M blended, × optional `LLM_GATEWAY_COST_MULTIPLIER`) for unknown/unrecognized models.
  *
- * Shared by `ai-trace.sink`, `router-model-gateway`, `router-model-gateway-bypass`, `discovery-v3-model`,
- * and `TenantHardCostBreaker` so traces, ledger, and cost breakers agree on real gateway spend.
+ * Vendor web search per-call estimation (`resolveModelWebSearchUsdPerCall`, R6) is resolved independently
+ * so token-only overrides never clobber `MODEL_WEB_SEARCH_USD_PER_CALL`, and ordinary calls without
+ * `webSearchRequests` execute the exact baseline pricing path (B7).
  */
 
 const MICROUSD_PER_CENT = 10_000;
+const MICROUSD_PER_USD = 1_000_000;
 const FALLBACK_CENTS_PER_MTOK = 100;
 const MAX_RATE_USD_PER_MTOK = 10_000;
+const MAX_WEB_SEARCH_USD_PER_CALL = 10;
+const DEFAULT_WEB_SEARCH_USD_PER_CALL = 0.01;
 const MAX_COST_MULTIPLIER = 100;
 
 export interface ModelTokenCostRate {
@@ -31,6 +35,7 @@ export interface TokenUsageLike {
   readonly inputTokens?: number;
   readonly outputTokens?: number;
   readonly cachedInputTokens?: number;
+  readonly webSearchRequests?: number;
   readonly model?: string;
 }
 
@@ -41,7 +46,7 @@ export interface ModelTokenCostOptions {
 
 /**
  * Calibrated gateway default rates (USD per 1M tokens) matching real discounted `new-api` / `4router`
- * spend observed in production pilots (eliminating the ~25x inflation from flat $1/Mtok pricing).
+ * spend observed in production pilots (kept identical to baseline 7c8d8bef per B7).
  */
 export const CALIBRATED_GATEWAY_MODEL_RATES: Readonly<Record<string, ModelTokenCostRate>> =
   Object.freeze({
@@ -68,6 +73,15 @@ function isValidRateNumber(value: unknown): value is number {
   );
 }
 
+function isValidWebSearchRate(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    value >= 0 &&
+    value <= MAX_WEB_SEARCH_USD_PER_CALL
+  );
+}
+
 function parseSingleOverrideRate(raw: unknown): ModelTokenCostRate | null {
   if (isValidRateNumber(raw)) {
     return {
@@ -90,8 +104,18 @@ function parseSingleOverrideRate(raw: unknown): ModelTokenCostRate | null {
   };
 }
 
+function parseExplicitWebSearchOverride(raw: unknown): number | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const webSearchRaw = rec.webSearchUsdPerCall ?? rec.webSearch;
+  if (webSearchRaw === undefined) return null;
+  return isValidWebSearchRate(webSearchRaw) ? webSearchRaw : null;
+}
+
 let cachedOverrideJson: string | undefined;
 let cachedOverrideMap: ReadonlyMap<string, ModelTokenCostRate> = new Map();
+let cachedWebSearchOverrideJson: string | undefined;
+let cachedWebSearchOverrideMap: ReadonlyMap<string, number> = new Map();
 
 /**
  * Strictly parses and validates `MODEL_TOKEN_COST_OVERRIDES_JSON`.
@@ -119,6 +143,28 @@ export function parseModelTokenCostOverrides(
   return out;
 }
 
+function parseWebSearchCostOverrides(
+  rawJson: string | undefined,
+): ReadonlyMap<string, number> {
+  if (!rawJson || !rawJson.trim()) return new Map();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return new Map();
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return new Map();
+
+  const out = new Map<string, number>();
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    const normalizedKey = key.trim().toLowerCase();
+    if (!normalizedKey) continue;
+    const explicitSearch = parseExplicitWebSearchOverride(value);
+    if (explicitSearch !== null) out.set(normalizedKey, explicitSearch);
+  }
+  return out;
+}
+
 function getEnvOverrides(env: NodeJS.ProcessEnv): ReadonlyMap<string, ModelTokenCostRate> {
   const raw = env.MODEL_TOKEN_COST_OVERRIDES_JSON;
   if (env === process.env) {
@@ -129,6 +175,18 @@ function getEnvOverrides(env: NodeJS.ProcessEnv): ReadonlyMap<string, ModelToken
     return cachedOverrideMap;
   }
   return parseModelTokenCostOverrides(raw);
+}
+
+function getWebSearchEnvOverrides(env: NodeJS.ProcessEnv): ReadonlyMap<string, number> {
+  const raw = env.MODEL_TOKEN_COST_OVERRIDES_JSON;
+  if (env === process.env) {
+    if (raw !== cachedWebSearchOverrideJson) {
+      cachedWebSearchOverrideJson = raw;
+      cachedWebSearchOverrideMap = parseWebSearchCostOverrides(raw);
+    }
+    return cachedWebSearchOverrideMap;
+  }
+  return parseWebSearchCostOverrides(raw);
 }
 
 function resolveGatewayMultiplier(env: NodeJS.ProcessEnv): number {
@@ -213,9 +271,37 @@ export function resolveModelTokenCostRate(
 }
 
 /**
- * MicroUSD token cost estimate — eliminates both the 1-cent ($0.01) floor and
- * the 25x static $1/Mtok inflation on calibrated gateway models.
- * Note: `1 USD / 1,000,000 tokens === 1 µUSD / token`, so `tokens * usdPerMtok` is exact in µUSD.
+ * Resolves the per-search USD price independently of token-only overrides (R6):
+ *  1) `MODEL_TOKEN_COST_OVERRIDES_JSON[model].webSearchUsdPerCall` (when explicitly provided);
+ *  2) `MODEL_TOKEN_COST_OVERRIDES_JSON["*"].webSearchUsdPerCall` (when explicitly provided);
+ *  3) Explicit `MODEL_WEB_SEARCH_USD_PER_CALL` (× `LLM_GATEWAY_COST_MULTIPLIER`);
+ *  4) Built-in `$0.01` (`DEFAULT_WEB_SEARCH_USD_PER_CALL`, × `LLM_GATEWAY_COST_MULTIPLIER`).
+ */
+export function resolveModelWebSearchUsdPerCall(
+  model?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const { exact, basename } = lookupRateKey(model);
+  const searchOverrides = getWebSearchEnvOverrides(env);
+  if (exact) {
+    const exactSearch = searchOverrides.get(exact) ?? searchOverrides.get(basename);
+    if (exactSearch !== undefined) return exactSearch;
+  }
+  const wildcardSearch = searchOverrides.get('*');
+  if (wildcardSearch !== undefined) return wildcardSearch;
+
+  const multiplier = resolveGatewayMultiplier(env);
+  const rawEnv = env.MODEL_WEB_SEARCH_USD_PER_CALL?.trim();
+  if (rawEnv) {
+    const parsed = Number(rawEnv);
+    if (isValidWebSearchRate(parsed)) return parsed * multiplier;
+  }
+  return DEFAULT_WEB_SEARCH_USD_PER_CALL * multiplier;
+}
+
+/**
+ * MicroUSD token (+ optional vendor web search) cost estimate.
+ * When `usage.webSearchRequests` is absent, executes the exact baseline 7c8d8bef formula.
  */
 export function microusdFromTokens(
   usage?: TokenUsageLike,
@@ -223,20 +309,74 @@ export function microusdFromTokens(
 ): number | null {
   const inputTokens = Math.max(0, usage?.inputTokens ?? 0);
   const outputTokens = Math.max(0, usage?.outputTokens ?? 0);
+  const hasWebSearch = usage?.webSearchRequests !== undefined;
+  const webSearchRequests = hasWebSearch
+    ? Math.max(0, Math.trunc(usage.webSearchRequests ?? 0))
+    : 0;
   const rawTokens = inputTokens + outputTokens;
-  if (rawTokens <= 0) return null;
+  if (rawTokens <= 0 && webSearchRequests <= 0) return null;
 
   const cached = Math.max(0, Math.min(inputTokens, usage?.cachedInputTokens ?? 0));
   const uncachedInput = inputTokens - cached;
-  const rate = resolveModelTokenCostRate(options?.model ?? usage?.model, options?.env);
+  const effectiveModel = options?.model ?? usage?.model;
+  const rate = resolveModelTokenCostRate(effectiveModel, options?.env);
+  const searchMicrousd =
+    webSearchRequests > 0
+      ? webSearchRequests *
+        resolveModelWebSearchUsdPerCall(effectiveModel, options?.env) *
+        MICROUSD_PER_USD
+      : 0;
 
   const exactMicrousd =
     uncachedInput * rate.inputUsdPerMtok +
     cached * rate.cachedInputUsdPerMtok +
-    outputTokens * rate.outputUsdPerMtok;
+    outputTokens * rate.outputUsdPerMtok +
+    searchMicrousd;
 
   if (!Number.isFinite(exactMicrousd) || exactMicrousd <= 0) return 0;
   return Math.max(1, Math.ceil(exactMicrousd - 1e-9));
+}
+
+export function microusdFromWebSearchCalls(
+  searchCount: number,
+  options?: ModelTokenCostOptions,
+): number {
+  const count = Math.max(0, Math.trunc(searchCount));
+  if (count <= 0) return 0;
+  const searchUsd = resolveModelWebSearchUsdPerCall(options?.model, options?.env);
+  const exact = count * searchUsd * MICROUSD_PER_USD;
+  if (!Number.isFinite(exact) || exact <= 0) return 0;
+  return Math.ceil(exact - 1e-9);
+}
+
+/**
+ * Estimated reservation formula for calls with vendor built-in web search:
+ * `max(taskReserveMicrousd, wireUpperBound * tokenEstimateMicrousd + maxSearches * webSearchMicrousdPerCall)`.
+ */
+export function estimateVendorWebSearchReservationMicrousd(params: {
+  readonly model?: string;
+  readonly estimatedInputTokens: number;
+  readonly maxOutputTokens: number;
+  readonly maxSearches: number;
+  readonly wireUpperBound?: number;
+  readonly taskReserveMicrousd: bigint;
+  readonly env?: NodeJS.ProcessEnv;
+}): bigint {
+  const wireUpperBound = Math.max(1, Math.trunc(params.wireUpperBound ?? 1));
+  const tokenEstimate =
+    microusdFromTokens(
+      {
+        inputTokens: Math.max(1, Math.trunc(params.estimatedInputTokens)),
+        outputTokens: Math.max(1, Math.trunc(params.maxOutputTokens)),
+      },
+      { model: params.model, env: params.env },
+    ) ?? 0;
+  const searchUpper = microusdFromWebSearchCalls(params.maxSearches, {
+    model: params.model,
+    env: params.env,
+  });
+  const computed = BigInt(wireUpperBound * tokenEstimate + searchUpper);
+  return computed > params.taskReserveMicrousd ? computed : params.taskReserveMicrousd;
 }
 
 /**
