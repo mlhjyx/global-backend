@@ -127,6 +127,11 @@ export interface CrawledPage extends SellerWebsiteLink {
   durableReceipt?: DurableExecutionReceipt;
 }
 
+interface CatalogRenderResult {
+  page: CrawledPage | null;
+  incomplete: boolean;
+}
+
 const CRAWL_PRODUCERS = {
   'crawl4ai-fetch/v1': 'crawl4ai.fetch',
   'crawl4ai-render/v1': 'crawl4ai.render',
@@ -270,25 +275,31 @@ export function createUnderstandingActivities(deps: {
     accountKey: string,
     maxChars: number,
     crawlSignal = activityCancellationSignal(),
-  ): Promise<CrawledPage> => {
+  ): Promise<CatalogRenderResult> => {
     const signal = withTaskTimeoutSignal(crawlSignal, WEBSITE_CATALOG_RENDER_MS);
     try {
       const rendered = await invokeCrawl<Crawl4aiRenderInput, CrawlHtmlResult & { robotsBlocked?: boolean }>(
         'crawl4ai.render', { url: page.url, spaMode: true, waitUntil: 'domcontentloaded', delayBeforeReturnHtmlSeconds: 1 },
         args.workspaceId, args.companyId, accountKey, signal,
       );
-      if (rendered.data.robotsBlocked) return page;
+      if (rendered.data.robotsBlocked) return { page: null, incomplete: true };
       const text = extractHomepageMarkdown(rendered.data.html, page.url);
-      if (!hasHomepageBody(text) || !hasSellerCatalogProductLinks({ url: page.url, text })) return page;
+      if (!hasHomepageBody(text)) return { page: null, incomplete: true };
+      if (!hasSellerCatalogProductLinks({ url: page.url, text })) {
+        return { page: null, incomplete: false };
+      }
       return {
-        url: page.url,
-        productRole: page.productRole,
-        text: compactWorkflowPageText(text, maxChars).text,
-        ...(rendered.durableReceipt ? { durableReceipt: rendered.durableReceipt } : {}),
+        page: {
+          url: page.url,
+          productRole: page.productRole,
+          text: compactWorkflowPageText(text, maxChars).text,
+          ...(rendered.durableReceipt ? { durableReceipt: rendered.durableReceipt } : {}),
+        },
+        incomplete: false,
       };
     } catch (error) {
       if (isExecutionControlError(error) || isHttpFirstFatalError(error) || crawlSignal?.aborted) throw error;
-      return page;
+      return { page: null, incomplete: true };
     }
   };
 
@@ -411,20 +422,21 @@ export function createUnderstandingActivities(deps: {
   };
 
   return {
-    async setStatus(args: {
-      companyId: string;
-      workspaceId: string;
+    async setStatus(args: UnderstandingAuthorityInput & {
       status: 'ENRICHING' | 'REVIEW' | 'ACTIVE';
+      partial?: boolean;
     }): Promise<void> {
-      await requireCommand(args);
-      await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
+      await withCustomerCommand(deps.prisma, args, 'CompanyProfileCreated', (tx) =>
         tx.companyProfile.update({
           where: { id: args.companyId },
           data: {
             status: args.status,
+            ...(args.status === 'REVIEW' && args.partial !== undefined
+              ? { understandingPartial: args.partial }
+              : {}),
             // A new attempt supersedes the failure recorded for the previous one.
             ...(args.status === 'ENRICHING'
-              ? { understandingFailedAt: null, understandingLastError: null }
+              ? { understandingFailedAt: null, understandingLastError: null, understandingPartial: false }
               : {}),
           },
         }),
@@ -455,6 +467,7 @@ export function createUnderstandingActivities(deps: {
             status: 'DRAFT',
             understandingFailedAt: new Date(),
             understandingLastError: label,
+            understandingPartial: false,
           },
         });
       });
@@ -489,6 +502,43 @@ export function createUnderstandingActivities(deps: {
     ): Promise<SellerWebsiteLink[]> {
       await requireCommand(args);
       return selectSellerWebsiteSubpages(extractSellerWebsiteLinks(args.markdown, args.website), MAX_GUIDED_SUBPAGES);
+    },
+
+    async crawlWebsitePage(
+      args: UnderstandingInput & { link: SellerWebsiteLink; deadlineAt: number },
+    ): Promise<CrawledPage | null> {
+      return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
+        const signal = websiteDeadlineSignal(args.deadlineAt);
+        try {
+          const { url, text, durableReceipt } = await crawlViaBroker(
+            args.workspaceId, args.companyId, args.link.url, accountKey, true, signal,
+          );
+          if (!text.trim()) return null;
+          const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
+          return {
+            url,
+            text: compactWorkflowPageText(text, maxChars).text,
+            ...(args.link.productRole ? { productRole: args.link.productRole } : {}),
+            ...(durableReceipt ? { durableReceipt } : {}),
+          };
+        } catch (error) {
+          return websiteDeadlineFailure(error, signal, args.deadlineAt);
+        }
+      }));
+    },
+
+    async renderInteractiveWebsiteCatalog(
+      args: UnderstandingInput & { page: CrawledPage; deadlineAt: number },
+    ): Promise<CatalogRenderResult> {
+      return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
+        const signal = websiteDeadlineSignal(args.deadlineAt);
+        const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
+        try {
+          return await renderWebsiteCatalog(args, args.page, accountKey, maxChars, signal);
+        } catch (error) {
+          return websiteDeadlineFailure(error, signal, args.deadlineAt);
+        }
+      }));
     },
 
     /** Crawl subpages, tolerating individual failures — a broken page must not kill the run. */
@@ -560,7 +610,10 @@ export function createUnderstandingActivities(deps: {
             const catalog = pages.filter((page) =>
               (page.productRole === 'catalog' || (page.productRole === 'index' && !hasDetailPage)) &&
               !hasSellerCatalogProductLinks(page)).at(-1);
-            if (catalog) pages[pages.indexOf(catalog)] = await renderWebsiteCatalog(args, catalog, accountKey, maxChars, signal);
+            if (catalog) {
+              const rendered = await renderWebsiteCatalog(args, catalog, accountKey, maxChars, signal);
+              pages[pages.indexOf(catalog)] = rendered.page ?? catalog;
+            }
           }
           return { pages };
         } catch (error) {

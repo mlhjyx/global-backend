@@ -91,6 +91,7 @@ export interface UnderstandingPreview {
   status: string;
   state: 'not_started' | 'queued' | 'running' | 'ready' | 'failed';
   failure: { stage: string; code: string } | null;
+  partial?: true;
   pagesAnalyzed: number;
   industry: { raw: string | null; suggested: IndustrySuggestion; options: IndustryOption[] };
   products: { name: string; source: string | null; sourceUrl: string | null; evidence: string | null }[];
@@ -292,6 +293,7 @@ export class UnderstandingPreviewService {
         );
 
         const documents = await this.loadDocumentsSummary(tx, companyId);
+        const state = stateOf(company);
 
         return {
           companyId: company.id,
@@ -300,8 +302,9 @@ export class UnderstandingPreviewService {
           websiteChannel: classifySellerWebsiteChannel(company.website),
           summary: company.summary ?? null,
           status: company.status,
-          state: stateOf(company),
+          state,
           failure: parseFailure(company.understandingLastError),
+          ...(state === 'ready' && company.understandingPartial ? { partial: true } : {}),
           pagesAnalyzed,
           industry: { raw: company.industry, suggested, options },
           products,

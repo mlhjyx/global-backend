@@ -15,6 +15,7 @@ import {
   type UnderstandingStage,
 } from './understanding.run-failure';
 import { isCustomerCommand, type CustomerCommand } from './customer-command';
+import { extractWebsitePages } from './understanding-page-extraction';
 
 // Crawling can be slow (headless browser per page) — generous timeout, few retries.
 // B5：抓取（含首页：robots 10s + HTTP 15s + 渲染 75s + 429 重试 ≈ 176s）与并发多页
@@ -78,6 +79,7 @@ export interface UnderstandingWorkflowInput extends CustomerCommand {
 export const UNDERSTANDING_FAILURE_RECORD_PATCH = 'understanding-failure-record-v1';
 const GUIDED_WEBSITE_EXTRACTION_PATCH = 'understanding-guided-catalogs-parallel-profile-v1';
 const INTERACTIVE_EXTRACTION_DEADLINE_PATCH = 'understanding-interactive-extraction-deadline-v1';
+const PARTIAL_WEBSITE_PAGE_EXTRACTION_PATCH = 'understanding-partial-page-extraction-v1';
 // Leave time for result/failure writes and the next preview poll.
 const INTERACTIVE_EXTRACTION_MS = 48_000;
 
@@ -117,8 +119,29 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
   await dbActs.setStatus({ companyId, workspaceId, ...command, status: 'ENRICHING' });
 
   let stage: UnderstandingStage = 'crawlWebsite';
+  let partial: boolean | undefined;
   try {
-    if (patched(GUIDED_WEBSITE_EXTRACTION_PATCH)) {
+    if (patched(PARTIAL_WEBSITE_PAGE_EXTRACTION_PATCH)) {
+      const authority = { workspaceId, companyId, website, ...command };
+      const result = await extractWebsitePages({
+        website: authority,
+        deadlineAt: startedAt + INTERACTIVE_EXTRACTION_MS,
+        activities: interactiveActs,
+        selectSubpages: interactiveActs.selectWebsiteSubpages,
+        setStage: (current) => { stage = current; },
+      });
+      partial = result.partial;
+      stage = 'persistClaims';
+      await dbActs.persistClaims({ ...authority, pages: result.claims });
+      stage = 'persistOfferings';
+      await dbActs.persistOfferings({ ...authority, pages: result.offerings, guided: true });
+      stage = 'persistPublicContacts';
+      await dbActs.persistPublicContacts({ ...authority, pages: result.pages });
+      if (result.profile) {
+        stage = 'extractProfile';
+        await dbActs.persistWebsiteProfile({ ...authority, ...result.profile });
+      }
+    } else if (patched(GUIDED_WEBSITE_EXTRACTION_PATCH)) {
       const authority = { workspaceId, companyId, ...command };
       const workflowScope = CancellationScope.current();
       const interactive = patched(INTERACTIVE_EXTRACTION_DEADLINE_PATCH);
@@ -284,5 +307,8 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
   }
 
   // 5.2.7：理解完成 ≠ 可用。落 REVIEW，等待人工审批（Claim 审批达阈值或显式 confirm）→ ACTIVE。
-  await dbActs.setStatus({ companyId, workspaceId, ...command, status: 'REVIEW' });
+  await dbActs.setStatus({
+    companyId, workspaceId, ...command, status: 'REVIEW',
+    ...(partial === undefined ? {} : { partial }),
+  });
 }
