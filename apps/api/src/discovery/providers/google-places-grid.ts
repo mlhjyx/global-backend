@@ -423,25 +423,25 @@ export function buildGooglePlacesDiscoveryQueries(
   const cities = selectGooglePlacesKeyCities(countryIso, filters, cap);
   const out: GooglePlacesGridQuery[] = [];
   const seenText = new Set<string>();
-  // Installation-channel ICPs name installers in one search of this slot (set by planBuyerSegments).
-  const installerSearch = !solarChannelGrid && cap >= 2 && typeof filters.installation_search === 'string' &&
+  // Installation-channel ICPs (planBuyerSegments sets installation_search) name installers only in the
+  // sixth search of a full slot, in that search's city. The first five searches are never displaced,
+  // and a slot with fewer searches keeps its terms unchanged.
+  const installerSearch = !solarChannelGrid && typeof filters.installation_search === 'string' &&
     filters.installation_search.trim().length <= 80 &&
     hasProductTerm(filters.installation_search, productSearchAnchors(intentQuery))
     ? filters.installation_search.trim()
     : '';
-  let limit = installerSearch ? cap - 1 : cap;
   const withInstallerSearch = (): GooglePlacesGridQuery[] => {
-    if (!installerSearch) return out;
-    limit = cap;
+    if (!installerSearch || out.length < MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_WITH_TRANSFER) return out;
+    const displaced = out.pop()!;
     const before = out.length;
-    pushQuery(installerSearch, cities[0]);
-    // Run it second: a capped source stops once its record limit is met.
-    if (out.length > before && before > 1) out.splice(1, 0, out.pop()!);
+    pushQuery(installerSearch, displaced.city);
+    if (out.length === before) out.push(displaced);
     return out;
   };
 
   const pushQuery = (category: string, city?: string): void => {
-    if (out.length >= limit) return;
+    if (out.length >= cap) return;
     const textQuery = (
       city && !category.toLowerCase().includes(city.toLowerCase())
         ? `${category} ${city}`
@@ -484,10 +484,10 @@ export function buildGooglePlacesDiscoveryQueries(
   // 通用行业：先用最宽品类词覆盖各重点/次级工业城市，剩余次数在大城用次宽品类词补扫。
   for (const category of categories) {
     for (const city of cities) {
-      if (out.length >= limit) break;
+      if (out.length >= cap) break;
       pushQuery(category, city);
     }
-    if (out.length >= limit) break;
+    if (out.length >= cap) break;
   }
   return withInstallerSearch();
 }
