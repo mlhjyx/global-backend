@@ -488,7 +488,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
     const error = unwrapModelExecutionError(raw);
     const reason = crossChannelRetryReason(error, idx > 0, workspaceBypass, idx === 0 ? primarySignal : undefined);
     if (reason) return reason;
-    if (idx === 0 && (hedge || skipPrimaryRepair)) {
+    if ((hedge && idx <= 1) || (skipPrimaryRepair && idx === 0)) {
       if (error instanceof InvalidRuntimeAnswer) return "STRUCTURED_OUTPUT_REJECTED_FOR_FALLBACK";
       if (isRecoverableModelFailure(error) && STRUCTURED_ANSWER_REJECTIONS.has(error.reasonCode)) return error.reasonCode;
     }
