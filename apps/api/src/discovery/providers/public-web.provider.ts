@@ -332,6 +332,7 @@ export class PublicWebDiscoveryProvider
   ): Promise<SearchSourceBucket[]> {
     const toolCtx = this.toolCtx(ctx, 'discovery.extract_company');
     const buckets: SearchSourceBucket[] = [];
+    let searxngUnavailable: SearxngLookupUnavailable | undefined;
     try {
       const res = await this.deps.broker!.invoke<{ q: string; language?: string }, SearxngSearchOutput>(
         'searxng.search',
@@ -340,14 +341,8 @@ export class PublicWebDiscoveryProvider
       );
       buckets.push({ source: 'searxng', hits: res.data.results.slice(0, 20) });
     } catch (error) {
-      if (isExecutionControlError(error)) throw error;
-      if (error instanceof SearxngLookupUnavailable) {
-        this.log(
-          `searxng.search upstream unavailable (kind=${error.kind}, reason=${(error.upstreamReason ?? error.message).slice(0, 120)})`,
-        );
-      } else if (!(error instanceof ToolPolicyDenied)) {
-        throw error;
-      }
+      if (!(error instanceof SearxngLookupUnavailable)) throw error;
+      searxngUnavailable = error;
     }
     if (resolveSerperApiKey()) {
       const serperHits = await this.invokeOptionalSearch(
@@ -398,6 +393,12 @@ export class PublicWebDiscoveryProvider
         'exa.search',
       );
       if (exaHits.length > 0) buckets.push({ source: 'exa', hits: exaHits });
+    }
+    if (searxngUnavailable) {
+      if (buckets.length === 0) throw searxngUnavailable;
+      this.log(
+        `searxng.search upstream unavailable (kind=${searxngUnavailable.kind}, reason=${(searxngUnavailable.upstreamReason ?? searxngUnavailable.message).slice(0, 120)}); continuing with ${buckets.length} fallback bucket(s)`,
+      );
     }
     return buckets;
   }

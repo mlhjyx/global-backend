@@ -5,7 +5,7 @@ import {
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import type { SearxQuery, SearxResponse } from '../adapters/searxng';
+import { SearxngLookupUnavailable, type SearxQuery, type SearxResponse } from '../adapters/searxng';
 import type { RequestContext } from '../auth/request-context';
 import { PrismaService } from '../prisma/prisma.service';
 import type { ToolBroker } from '../tools/tool-broker';
@@ -138,38 +138,51 @@ export function brokerBackedSearxSearch(
   broker: Pick<ToolBroker, 'invoke'>,
 ): SearxngSearchFn {
   return async (query, context) => {
-    const result = await broker.invoke<
-      {
-        q: string;
-        categories?: SearxQuery['categories'];
-        engines?: string[];
-        language?: string;
-        timeRange?: SearxQuery['timeRange'];
-      },
-      { results: { url: string; title?: string }[] }
-    >(
-      'searxng.search',
-      {
-        q: query.q,
-        ...(query.categories ? { categories: query.categories } : {}),
-        ...(query.engines ? { engines: query.engines } : {}),
-        ...(query.language ? { language: query.language } : {}),
-        ...(query.timeRange ? { timeRange: query.timeRange } : {}),
-      },
-      {
-        workspaceId: context.workspaceId,
-        ...(context.correlationId ? { correlationId: context.correlationId } : {}),
-      },
-    );
-    const rows = Array.isArray(result.data?.results) ? result.data.results : [];
-    return {
-      results: rows
-        .filter((row) => typeof row?.url === 'string' && row.url.length > 0)
-        .map((row) => ({ url: row.url, title: row.title ?? '' })),
-      suggestions: [],
-      infoboxes: [],
-      numberOfResults: rows.length,
-    };
+    try {
+      const result = await broker.invoke<
+        {
+          q: string;
+          categories?: SearxQuery['categories'];
+          engines?: string[];
+          language?: string;
+          timeRange?: SearxQuery['timeRange'];
+        },
+        { results: { url: string; title?: string }[] }
+      >(
+        'searxng.search',
+        {
+          q: query.q,
+          ...(query.categories ? { categories: query.categories } : {}),
+          ...(query.engines ? { engines: query.engines } : {}),
+          ...(query.language ? { language: query.language } : {}),
+          ...(query.timeRange ? { timeRange: query.timeRange } : {}),
+        },
+        {
+          workspaceId: context.workspaceId,
+          ...(context.correlationId ? { correlationId: context.correlationId } : {}),
+        },
+      );
+      const rows = Array.isArray(result.data?.results) ? result.data.results : [];
+      return {
+        results: rows
+          .filter((row) => typeof row?.url === 'string' && row.url.length > 0)
+          .map((row) => ({ url: row.url, title: row.title ?? '' })),
+        suggestions: [],
+        infoboxes: [],
+        numberOfResults: rows.length,
+      };
+    } catch (error) {
+      if (error instanceof SearxngLookupUnavailable) {
+        console.warn('[website-candidates] searxng upstream unavailable', {
+          workspaceId: context.workspaceId,
+          correlationId: context.correlationId,
+          kind: error.kind,
+          reason: (error.upstreamReason ?? error.message).slice(0, 120),
+        });
+        return { results: [], suggestions: [], infoboxes: [], numberOfResults: 0 };
+      }
+      throw error;
+    }
   };
 }
 

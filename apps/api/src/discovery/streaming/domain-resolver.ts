@@ -471,14 +471,21 @@ export async function resolveMissingCompanyDomain(input: {
   }
 
   let results: SearchResultCandidate[] = [];
+  let retryTimeoutLimitSec: number | undefined;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const response = await input.broker.invoke<
-        { q: string; categories?: string[] },
+        { q: string; categories?: string[]; timeoutLimitSec?: number },
         { results?: SearchResultCandidate[] }
       >(
         'searxng.search',
-        { q: query, categories: ['general'] },
+        {
+          q: query,
+          categories: ['general'],
+          ...(attempt > 0 && retryTimeoutLimitSec !== undefined
+            ? { timeoutLimitSec: retryTimeoutLimitSec }
+            : {}),
+        },
         {
           workspaceId: input.workspaceId,
           signal: input.signal,
@@ -496,11 +503,20 @@ export async function resolveMissingCompanyDomain(input: {
       if (shouldRethrowBrokerError(error)) throw error;
       input.signal?.throwIfAborted();
       if (error instanceof SearxngLookupUnavailable) {
+        if (error.kind === 'unavailable') {
+          if (input.verifyProposedDomain) throw error;
+          return { domain: null, source: 'none' };
+        }
+        const remainingMs = input.remainingLookupMs?.();
         const canRetry =
           error.kind === 'transient' &&
           attempt === 0 &&
-          (input.remainingLookupMs === undefined || input.remainingLookupMs() >= 1_500);
+          (remainingMs === undefined || remainingMs >= 4_000);
         if (canRetry) {
+          retryTimeoutLimitSec =
+            remainingMs !== undefined
+              ? Number(Math.min(3.5, (remainingMs - 500) / 1_000).toFixed(2))
+              : 3.5;
           input.onTransientRetry?.(error.upstreamReason ?? error.message);
           input.observeLookup?.('local');
           await delay(500, undefined, { signal: input.signal });
@@ -639,19 +655,27 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
         return { ...empty, domain: null, domainResolutionSource: 'none',
           evidenceLimit: 'DOMAIN_UNRESOLVED', domainLookupTimedOut: true };
       }
-      lookupTimer?.clearUpstreamTransient();
-      lookupOutcome = 'unavailable';
-      emitLookupTiming = true;
-      throw error;
+      if (!verifyProposedDomain && error.kind === 'unavailable') {
+        lookupTimer?.clearUpstreamTransient();
+        lookupOutcome = 'unresolved';
+        resolved = { domain: null, source: 'none' };
+      } else {
+        lookupTimer?.clearUpstreamTransient();
+        lookupOutcome = 'unavailable';
+        emitLookupTiming = true;
+        throw error;
+      }
+    } else {
+      if (!(error instanceof WebsiteDeadline)) throw error;
+      if (lookupTimer && (verifyProposedDomain || lookupTimer.hasUpstreamTransient)) {
+        if (!lookupTimer.inSearchWait) throw new L1StageTimeout('domain');
+        lookupOutcome = 'deadline';
+        emitLookupTiming = true;
+        return { ...empty, domain: null, domainResolutionSource: 'none',
+          evidenceLimit: 'DOMAIN_UNRESOLVED', domainLookupTimedOut: true };
+      }
+      resolved = { domain: null, source: 'none' };
     }
-    if (!(error instanceof WebsiteDeadline)) throw error;
-    if (verifyProposedDomain && lookupTimer) {
-      if (!lookupTimer.inSearchWait) throw new L1StageTimeout('domain');
-      lookupOutcome = 'deadline';
-      return { ...empty, domain: null, domainResolutionSource: 'none',
-        evidenceLimit: 'DOMAIN_UNRESOLVED', domainLookupTimedOut: true };
-    }
-    resolved = { domain: null, source: 'none' };
   } finally {
     const timing = lookupTimer?.finish(lookupOutcome);
     if (input.stages && emitLookupTiming) input.stages.domainLookup = timing;

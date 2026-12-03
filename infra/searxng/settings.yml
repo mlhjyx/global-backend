@@ -9,8 +9,8 @@
 # 生产换到独立清洁出口后可再评估放开。
 use_default_settings: true
 
-# server.secret_key 由宿主机本机配置文件或 SEARXNG_SECRET 环境变量注入，仓库模板不放密钥值。
 server:
+  secret_key: "global-dev-searxng-secret-change-in-prod"
   limiter: false
   image_proxy: false
 

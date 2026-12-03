@@ -41,6 +41,10 @@ export class DomainLookupTimer {
     );
   }
 
+  get hasUpstreamTransient(): boolean {
+    return Boolean(this.upstreamTransientReason);
+  }
+
   markUpstreamTransient(reason: string | undefined): void {
     this.upstreamTransientReason = (reason?.trim() || 'searxng_upstream_transient').slice(0, 160);
   }

@@ -179,7 +179,8 @@ export const searxngSearchTool: Tool<
     risk: "low",
   },
   capabilities: { produces: ["domain"], accepts: ["keywords"] },
-  idempotencyKey: (i) => `searxng.search:${stableKey(i)}`,
+  idempotencyKey: ({ timeoutLimitSec: _timeoutLimitSec, ...queryKey }) =>
+    `searxng.search:${stableKey(queryKey)}`,
   durableResultStrategy: {
     kind: "typed_projection",
     schema: CATALOG_RESULT_PROJECTION_SCHEMAS["searxng.search"],
