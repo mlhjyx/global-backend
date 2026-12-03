@@ -901,6 +901,7 @@ export async function processStreamingL1MicroBatchHelper(
         const review = createBuyerSourceReview({
           workspaceId: args.workspaceId, signal: deps.cancellation,
           remainingCompanyBudgetMs: () => stages.remainingBudgetMs(),
+          onControlError: stopOnControlError,
           read: (signal, onProgress, early) => stages.measure('buyerEvidence', () => checkBuyerSources({
             source: { ...scope, signal, authorizeExternalAction: authorizeBuyerRead,
               homepageUrl: candidate.profile.homepageUrl ?? undefined, urlContentCache: deps.urlContentCache },

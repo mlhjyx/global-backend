@@ -17,6 +17,7 @@ import countries from 'world-countries';
  *  - CH 免费数据 = OGL v3.0（Crown copyright），可商用但**署名是 license 义务**（见 COMPANIES_HOUSE_ATTRIBUTION）。
  */
 
+import { normalizeCountryValue } from '../discovery/company-normalization';
 import { requestDiscoverySourceJson, type DiscoverySourceDispatch } from './discovery-v3-source-http';
 
 const OFFICIAL_BASE_URL = 'https://api.company-information.service.gov.uk';
@@ -179,12 +180,22 @@ export interface ChPscSummary {
   foreignSignificantControl?: true;
 }
 
-const UK_JURISDICTION = /^(?:united kingdom|uk|great britain|england(?: and wales)?|scotland|northern ireland|wales)$/iu;
+const UK_JURISDICTION =
+  /^(?:united kingdom(?: of great britain and northern ireland)?|u\.?k\.?|(?:great )?britain|england(?: (?:and|&) wales)?|scotland|northern ireland|wales)$/iu;
 const FOREIGN_COUNTRIES = new Set(countries.filter(c => c.cca2 !== 'GB')
-  .flatMap(c => [c.cca2, c.cca3, c.name.common, c.name.official]).map(value => value.toLowerCase()));
+  .flatMap(c => [c.cca2, c.cca3, c.name.common, c.name.official, ...(c.altSpellings ?? [])])
+  .map(value => value.normalize('NFKC').trim().toLowerCase()));
 const FOREIGN_NATIONALITIES = new Set(countries.filter(c => c.cca2 !== 'GB')
   .flatMap(c => Object.values(c.demonyms?.eng ?? {})).map(value => value.toLowerCase()));
 const SHARES_OR_VOTES = /^(?:ownership-of-shares|voting-rights)-(25-to-50|50-to-75|75-to-100)-percent$/u;
+
+function pscJurisdiction(raw: unknown): 'uk' | 'foreign' | undefined {
+  const label = str(raw)?.normalize('NFKC').trim();
+  if (!label) return undefined;
+  const iso = normalizeCountryValue(label);
+  if (iso === 'GB' || UK_JURISDICTION.test(label)) return 'uk';
+  return iso || FOREIGN_COUNTRIES.has(label.toLowerCase()) ? 'foreign' : undefined;
+}
 
 /** Summarize one bounded PSC response. Individual records and personal fields stay in this adapter. */
 export async function readSignificantControl(number: string, deps?: CompaniesHouseDeps): Promise<ChPscSummary | undefined> {
@@ -199,10 +210,10 @@ export async function readSignificantControl(number: string, deps?: CompaniesHou
     const bands = psc.natures_of_control.flatMap(control =>
       typeof control === 'string' ? SHARES_OR_VOTES.exec(control)?.slice(1) ?? [] : []);
     if (!bands.length) continue;
-    const residency = str(psc.country_of_residence)?.trim().toLowerCase() ?? '';
+    const foreignResidence = pscJurisdiction(psc.country_of_residence) === 'foreign';
     if (psc.kind === 'individual-person-with-significant-control') {
       const nationality = str(psc.nationality)?.trim().toLowerCase() ?? '';
-      if (FOREIGN_COUNTRIES.has(residency) || FOREIGN_NATIONALITIES.has(nationality) ||
+      if (foreignResidence || FOREIGN_NATIONALITIES.has(nationality) ||
           nationality.split(/[,;/]|\s+(?:and|&)\s+/u).some(value => FOREIGN_NATIONALITIES.has(value.trim()))) {
         summary.foreignSignificantControl = true;
       }
@@ -211,8 +222,9 @@ export async function readSignificantControl(number: string, deps?: CompaniesHou
     const corporate = psc.kind === 'corporate-entity-person-with-significant-control';
     if (!corporate && psc.kind !== 'legal-person-person-with-significant-control') continue;
     const id = asObject(psc.identification);
-    const jurisdiction = str(id.country_registered)?.trim() || str(id.place_registered)?.trim() || '';
-    if (FOREIGN_COUNTRIES.has(residency) || FOREIGN_COUNTRIES.has(jurisdiction.toLowerCase())) {
+    const registrationJurisdictions = [pscJurisdiction(id.country_registered), pscJurisdiction(id.place_registered)];
+    const foreignRegistration = registrationJurisdictions.includes('foreign');
+    if (foreignResidence || foreignRegistration) {
       summary.foreignSignificantControl = true;
     }
     if (!corporate || !bands.some(band => band !== '25-to-50')) continue;
@@ -220,7 +232,8 @@ export async function readSignificantControl(number: string, deps?: CompaniesHou
     if (!name || name.length > 160) continue;
     const registrationNumber = str(id.registration_number)?.trim().toUpperCase();
     summary.corporateControllers.push({ name,
-      ...(UK_JURISDICTION.test(jurisdiction) && registrationNumber && isCompaniesHouseCompanyNumber(registrationNumber)
+      ...(!foreignRegistration && registrationJurisdictions.includes('uk') && registrationNumber &&
+          isCompaniesHouseCompanyNumber(registrationNumber)
         ? { registrationNumber } : {}) });
   }
   return summary;

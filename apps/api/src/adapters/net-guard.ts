@@ -1,6 +1,7 @@
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import ipaddr from 'ipaddr.js';
+import { decodeJsonBytes, readFetchResponseBodyBounded } from './bounded-fetch-response';
 
 /**
  * SSRF 出网护栏（平台级共享）。规则不是“列几个私网段”，而是只允许 ipaddr.js
@@ -47,6 +48,7 @@ export const DEFAULT_DOH_ENDPOINTS: readonly string[] = Object.freeze([
   'https://dns.google/resolve',
 ]);
 const DNS_TIMEOUT_MS = 5_000;
+const MAX_DOH_RESPONSE_BYTES = 65_536;
 
 /**
  * 解析 `NET_GUARD_DOH_ENDPOINTS`：逗号分隔，只保留合法的 https 绝对 URL，按序去重。
@@ -149,7 +151,12 @@ async function queryDoh(
     signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
   if (!response.ok) throw new Error('doh_lookup_failed');
-  const body = (await response.json()) as DnsJsonResponse;
+  const bytes = await readFetchResponseBodyBounded(response, MAX_DOH_RESPONSE_BYTES, 'doh_response_too_large')
+    .catch((error: unknown) => {
+      void response.body?.cancel().catch(() => undefined);
+      throw error;
+    });
+  const body = decodeJsonBytes<DnsJsonResponse>(bytes, 'doh_lookup_failed');
   if (body.Status !== 0 && body.Status !== 3) throw new Error('doh_lookup_failed');
   const wantedType = type === 'A' ? 1 : 28;
   const addresses = (body.Answer ?? [])

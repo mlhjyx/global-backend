@@ -18,13 +18,19 @@ export interface BuyerOperatorEvidence extends OperatorRegistration {
   readonly statement: 'trading_name' | 'site_operator';
 }
 
+// Additional hosted tenant roots used only by the same-domain seat rule.
+const HOSTED_BUYER_PLATFORM_DOMAINS = new Set([
+  'mybigcommerce.com', 'bigcommerce.com', 'odoo.com', 'company.site',
+  'squarespace.com', 'weebly.com', 'jimdosite.com', 'blogspot.co.uk',
+]);
+
 export function buyerRegistrableDomain(domain?: string | null): string | null {
   if (!domain) return null;
   const host = domainToASCII(domain.trim().toLowerCase().replace(/\.$/u, ''));
   if (!host || isBlockedNonCompanyDomain(host)) return null;
   const suffix = parse(host, { allowPrivateDomains: true });
   return suffix.domain && suffix.isIcann && !suffix.isPrivate && !suffix.isIp &&
-    !isBlockedNonCompanyDomain(suffix.domain) ? suffix.domain : null;
+    !HOSTED_BUYER_PLATFORM_DOMAINS.has(suffix.domain) && !isBlockedNonCompanyDomain(suffix.domain) ? suffix.domain : null;
 }
 
 function sameRegistration(left: OperatorRegistration, right: OperatorRegistration): boolean {

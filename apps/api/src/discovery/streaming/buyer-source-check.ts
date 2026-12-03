@@ -95,7 +95,9 @@ async function registryChain(input: BuyerSourceCheck, signal: AbortSignal, evide
       url: 'https://find-and-update.company-information.service.gov.uk/company/' + subjectNumber + '/persons-with-significant-control',
       observedAt: result.provenance?.fetchedAt ?? new Date().toISOString(),
     };
-    if (!chain.length && result.data.foreignSignificantControl === true) evidence.foreignSignificantControl = sourceFact;
+    if (!evidence.foreignSignificantControl && result.data.foreignSignificantControl === true) {
+      evidence.foreignSignificantControl = sourceFact;
+    }
     if (owners.length !== 1 || !isContactFreeText(owners[0]!.name)) break;
     const owner = owners[0]!;
     const registrationNumber = ukRegistrationNumber(owner.registrationNumber);

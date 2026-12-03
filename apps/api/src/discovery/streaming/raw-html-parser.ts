@@ -16,6 +16,7 @@ export {
 
 export const THIN_VISIBLE_TEXT_THRESHOLD = 200;
 export const MAX_VISIBLE_TEXT_CHARS = 12_000;
+const MAX_GROUP_NARRATIVE_HTML_CHARS = 512_000;
 const MAX_ARRAY_ITEMS = 25;
 
 const ROLE_EMAIL_LOCAL_RE =
@@ -140,8 +141,13 @@ export function extractCompanyAboutText(html: string): string {
 /** Bounded first-party narrative for group checks when the ordinary about excerpt was clipped. */
 export function extractCompanyGroupNarrative(html: string): string {
   try {
-    const { document } = parseHTML(html);
-    const body = document.querySelector('body') ?? document;
+    const rawBody = html.match(/<body(?=[\s>])[^<>]*>([\s\S]*?)(?:<\/body\s*>|$)/iu)?.[1] ?? html;
+    const bounded = rawBody.replace(
+      /<!--[\s\S]*?(?:-->|$)|<(script|style|noscript|svg|template)(?=[\s/>])[^<>]*?(?:\/>|>[\s\S]*?(?:<\/\1\s*>|$))/giu,
+      ' ',
+    ).slice(0, MAX_GROUP_NARRATIVE_HTML_CHARS);
+    const { document } = parseHTML('<html><body>' + bounded + '</body></html>');
+    const body = document.body;
     for (const node of body.querySelectorAll(
       'script, style, noscript, svg, template, nav, header, footer, aside, [role="navigation"], [role="menu"], [hidden], [aria-hidden="true"]',
     )) node.remove();

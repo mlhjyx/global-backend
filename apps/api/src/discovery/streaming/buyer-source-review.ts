@@ -16,6 +16,7 @@ interface BuyerSourceReviewOptions {
   workspaceId: string;
   signal?: AbortSignal;
   remainingCompanyBudgetMs?: () => number;
+  onControlError?: (error: unknown) => void;
   read: ReadBuyerSource;
 }
 
@@ -64,7 +65,10 @@ export function createBuyerSourceReview(options: BuyerSourceReviewOptions) {
       } catch (error) {
         options.signal?.throwIfAborted();
         const isDeadline = error instanceof WebsiteDeadline || error instanceof TenantConcurrencyTimeoutError;
-        if (!isDeadline && isExecutionControlError(error)) throw error;
+        if (!isDeadline && isExecutionControlError(error)) {
+          if (early && !signal.aborted) options.onControlError?.(error);
+          throw error;
+        }
         if (!queueTiming) queueTiming = {
           ms: Math.min(STREAMING_L1_BUYER_REVIEW_MS, Math.round(performance.now() - queuedAt)), state: isDeadline ? 'deadline' : 'unavailable',
         };
@@ -72,7 +76,7 @@ export function createBuyerSourceReview(options: BuyerSourceReviewOptions) {
           : attach({ ...partial?.(), status: 'unavailable' });
       }
     })();
-    // Prefetch may finish before the model decides whether it needs evidence.
+    // The model may finish without joining the prefetch promise.
     void pending.catch(() => undefined);
     return pending;
   };

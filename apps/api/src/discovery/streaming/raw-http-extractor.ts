@@ -57,6 +57,7 @@ const WWW_RETRY_CODE_RE =
   /ERR_TLS_CERT_ALTNAME_INVALID|UND_ERR_SOCKET|ERR_TLS_CERT_ALTNAME|CERT_COMMON_NAME_INVALID|HOSTNAME_MISMATCH|ECONNRESET|EPROTO/iu;
 
 const MAX_COMBINED_TEXT_CHARS = 12_000;
+const BUYER_LEGAL_TEXT_EDGE_CHARS = 16_000;
 
 export interface StreamingExtractionChannels {
   readonly roleEmails: readonly string[];
@@ -569,6 +570,24 @@ async function fetchSinglePageHtml(
   };
 }
 
+function boundBuyerLegalText(text: string): string {
+  return text.length > BUYER_LEGAL_TEXT_EDGE_CHARS * 2
+    ? text.slice(0, BUYER_LEGAL_TEXT_EDGE_CHARS) + ' ' + text.slice(-BUYER_LEGAL_TEXT_EDGE_CHARS)
+    : text;
+}
+
+function lazyGroupNarrative(html: string): () => string {
+  let source = html;
+  let narrative: string | undefined;
+  return () => {
+    if (narrative === undefined) {
+      narrative = extractCompanyGroupNarrative(source);
+      source = '';
+    }
+    return narrative;
+  };
+}
+
 /** Fetch exactly the first-party search hit, without exploring other pages or rendering it. */
 export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreamingInput, url: string,
   mayMatchUrl: (url: string) => Promise<boolean>, companyPage?: 'home' | 'about',
@@ -598,10 +617,10 @@ export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreami
   return {
     url: finalUrl, text: excerpt, fetchedAt,
     links: readSalesPageLinks(text, finalUrl, companyPage === 'home'),
-    legalText: websiteLegalText(text),
+    legalText: boundBuyerLegalText(websiteLegalText(text)),
     title: extractTitle(text) ?? undefined,
     ...(buyerWebsite && companyPage === 'about' && excerpt.length >= MAX_VISIBLE_TEXT_CHARS
-      ? { readGroupNarrative: () => extractCompanyGroupNarrative(text) } : {}),
+      ? { readGroupNarrative: lazyGroupNarrative(text) } : {}),
   };
 }
 
@@ -832,7 +851,7 @@ async function extractCompanyWebsiteStreamingDirect(
     buyerPages.push({
       url: page.finalUrl, fetchedAt: page.fetchedAt, text: extractSalesPageText(page.html),
       title: extractTitle(page.html) ?? undefined,
-      legalText: legalText.length > 32_000 ? legalText.slice(0, 16_000) + ' ' + legalText.slice(-16_000) : legalText,
+      legalText: boundBuyerLegalText(legalText),
       ...(isHome ? { links: readSalesPageLinks(page.html, page.finalUrl, true) } : {}),
     });
   };
