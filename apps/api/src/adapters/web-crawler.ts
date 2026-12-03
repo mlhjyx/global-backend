@@ -214,8 +214,6 @@ export interface CrawlHtmlRenderOptions {
   readonly removeOverlayElements?: boolean;
   readonly removeConsentPopups?: boolean;
   readonly delayBeforeReturnHtmlSeconds?: number;
-  /** Opt in to forwarding the caller deadline past the renderer's queue. */
-  readonly honorCallerDeadline?: true;
 }
 
 const ALLOWED_WAIT_UNTIL = new Set<CrawlHtmlWaitUntil>(["domcontentloaded", "load", "networkidle"]);
@@ -296,7 +294,7 @@ export async function crawlHtml(
   await authorizeExternalAction?.();
   await beforePhysicalWire?.();
   const crawlerParams = buildCrawlHtmlRunConfigParams(renderOptions);
-  const executePhysicalWire = async (wireSignal?: AbortSignal) => {
+  const executePhysicalWire = async (signal?: AbortSignal) => {
     const timeout = AbortSignal.timeout(CRAWL4AI_REQUEST_TIMEOUT_MS);
     const res = await fetch(`${base}/crawl`, {
       method: "POST",
@@ -313,11 +311,7 @@ export async function crawlHtml(
           params: crawlerParams,
         },
       }),
-      signal: AbortSignal.any([
-        timeout,
-        ...(signal && renderOptions?.honorCallerDeadline ? [signal] : []),
-        ...(wireSignal ? [wireSignal] : []),
-      ]),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     const responseBytes = await readFetchResponseBodyBounded(
       res,

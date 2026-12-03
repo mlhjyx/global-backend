@@ -186,8 +186,6 @@ export const crawl4aiRenderTool: Tool<Crawl4aiRenderInput, CrawlHtmlResult & { r
   // robots fetch and renderer dispatch both take ctx.beforePhysicalWire (D13).
   physicalWireObservation: "before_each_wire",
   execute: async (input, ctx) => {
-    const honorCallerDeadline = input.honorCallerDeadline === true &&
-      ctx.taskContractId === "company_understanding.extract_claims";
     // PDF 护栏：严禁把 .pdf 送给 Chromium 无头渲染（易触发 Crawl4AI 502 并锁死 30s 限流槽位）；以 $0 合规空 HTML 降级结算。
     if (isPdfRenderUrl(input.url)) {
       return { data: { url: input.url, html: CRAWL4AI_RENDER_EMPTY_HTML, headers: {} }, costCents: 0, degraded: true };
@@ -197,17 +195,16 @@ export const crawl4aiRenderTool: Tool<Crawl4aiRenderInput, CrawlHtmlResult & { r
         authorizeExternalAction: ctx.authorizeExternalAction,
         beforePhysicalWire: ctx.beforePhysicalWire,
         dispatchPhysicalWire: sourcePhysicalWire(ctx, "robots.public_http"),
-        ...(honorCallerDeadline ? { signal: ctx.signal } : {}),
       }))
     ) {
       // robots 禁抓 → 合规放弃（不换 UA）。空 HTML 返回，不计费。
       return { data: { url: input.url, html: "", headers: {}, robotsBlocked: true }, costCents: 0 };
     }
     let r: CrawlHtmlResult;
-    const hasRenderOpts = honorCallerDeadline || input.spaMode !== undefined || input.waitUntil !== undefined || input.removeOverlayElements !== undefined || input.removeConsentPopups !== undefined || input.delayBeforeReturnHtmlSeconds !== undefined;
+    const hasRenderOpts = input.spaMode !== undefined || input.waitUntil !== undefined || input.removeOverlayElements !== undefined || input.removeConsentPopups !== undefined || input.delayBeforeReturnHtmlSeconds !== undefined;
     try {
       r = hasRenderOpts
-        ? await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId, undefined, { spaMode: input.spaMode, waitUntil: input.waitUntil, removeOverlayElements: input.removeOverlayElements, removeConsentPopups: input.removeConsentPopups, delayBeforeReturnHtmlSeconds: input.delayBeforeReturnHtmlSeconds, ...(honorCallerDeadline ? { honorCallerDeadline: true } : {}) }, ctx.signal)
+        ? await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId, undefined, { spaMode: input.spaMode, waitUntil: input.waitUntil, removeOverlayElements: input.removeOverlayElements, removeConsentPopups: input.removeConsentPopups, delayBeforeReturnHtmlSeconds: input.delayBeforeReturnHtmlSeconds }, ctx.signal)
         : await crawlHtml(input.url, () => assertToolExternalActionAuthorized(ctx), undefined, ctx.beforePhysicalWire, sourcePhysicalWire(ctx, "crawl4ai.render.dispatch"), ctx.workspaceId, undefined, undefined, ctx.signal);
     } catch (error) {
       ctx.signal?.throwIfAborted();

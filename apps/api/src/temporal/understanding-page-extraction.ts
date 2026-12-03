@@ -133,7 +133,7 @@ export async function extractWebsitePages(input: {
 
   const collect = async () => {
     // Homepage failure, including robots denial, is always handled by the caller.
-    const page = await activities.crawlWebsite({ ...authority, deadlineAt, honorRenderDeadline: true });
+    const page = await activities.crawlWebsite({ ...authority, deadlineAt });
     setStage('extract');
     const homepage = analyze(home, page, false);
     const profileWork = capture('extractProfile', () => activities.extractWebsiteProfile({

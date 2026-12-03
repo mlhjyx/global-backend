@@ -270,15 +270,11 @@ export function createUnderstandingActivities(deps: {
     accountKey: string,
     maxChars: number,
     crawlSignal = activityCancellationSignal(),
-    honorCallerDeadline = false,
   ): Promise<CrawledPage> => {
     const signal = withTaskTimeoutSignal(crawlSignal, WEBSITE_CATALOG_RENDER_MS);
     try {
       const rendered = await invokeCrawl<Crawl4aiRenderInput, CrawlHtmlResult & { robotsBlocked?: boolean }>(
-        'crawl4ai.render', {
-          url: page.url, spaMode: true, waitUntil: 'domcontentloaded', delayBeforeReturnHtmlSeconds: 1,
-          ...(honorCallerDeadline ? { honorCallerDeadline: true } : {}),
-        },
+        'crawl4ai.render', { url: page.url, spaMode: true, waitUntil: 'domcontentloaded', delayBeforeReturnHtmlSeconds: 1 },
         args.workspaceId, args.companyId, accountKey, signal,
       );
       if (rendered.data.robotsBlocked) return page;
@@ -300,7 +296,6 @@ export function createUnderstandingActivities(deps: {
     { workspaceId, companyId, website }: UnderstandingInput,
     accountKey: string,
     signal = activityCancellationSignal(),
-    honorCallerDeadline = false,
   ): Promise<CrawledPage> => {
     const fetched = await invokeCrawl<{ url: string; sellerHomepage: true }, CrawlResult>(
       'crawl4ai.fetch', { url: website, sellerHomepage: true }, workspaceId, companyId, accountKey, signal,
@@ -312,8 +307,7 @@ export function createUnderstandingActivities(deps: {
 
     try {
       const rendered = await invokeCrawl<Crawl4aiRenderInput, CrawlHtmlResult & { robotsBlocked?: boolean }>(
-        'crawl4ai.render', { url: website, spaMode: true, ...(honorCallerDeadline ? { honorCallerDeadline: true } : {}) },
-        workspaceId, companyId, accountKey, signal,
+        'crawl4ai.render', { url: website, spaMode: true }, workspaceId, companyId, accountKey, signal,
       );
       if (rendered.data.robotsBlocked) {
         throw ApplicationFailure.nonRetryable('Homepage disallowed by robots.txt', 'ROBOTS_DISALLOWED');
@@ -471,11 +465,11 @@ export function createUnderstandingActivities(deps: {
     },
 
     async crawlWebsite(
-      args: UnderstandingInput & InteractiveExtractionTiming & { honorRenderDeadline?: true },
+      args: UnderstandingInput & InteractiveExtractionTiming,
     ): Promise<CrawledPage> {
       return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
         const signal = websiteDeadlineSignal(args.deadlineAt);
-        const crawled = await fetchHomepage(args, accountKey, signal, args.honorRenderDeadline)
+        const crawled = await fetchHomepage(args, accountKey, signal)
           .catch((error: unknown) => websiteDeadlineFailure(error, signal, args.deadlineAt));
         const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
         return {
@@ -531,7 +525,7 @@ export function createUnderstandingActivities(deps: {
         const signal = websiteDeadlineSignal(args.deadlineAt);
         const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
         try {
-          const rendered = await renderWebsiteCatalog(args, args.page, accountKey, maxChars, signal, true);
+          const rendered = await renderWebsiteCatalog(args, args.page, accountKey, maxChars, signal);
           return rendered === args.page ? null : rendered;
         } catch (error) {
           return websiteDeadlineFailure(error, signal, args.deadlineAt);
