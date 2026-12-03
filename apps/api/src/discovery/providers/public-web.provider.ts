@@ -1187,17 +1187,22 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   const countryTerm = country === 'United Kingdom' ? 'UK' : country;
   const scopedScenario = f.buyer_segment === 'oem_integrator' || f.buyer_segment === 'end_user' ||
     scenario === 'factory_direct' || scenario === 'equipment_integration';
-  const categorySet = new Set(categories.map(term => term.toLowerCase()));
+  const categoryKey = (term: string) => term.normalize('NFKC').toLowerCase().replace(/s$/u, '');
+  const categorySet = new Set(categories.map(categoryKey));
   const confirmedNames = searchableTerms(readProductIntent(f).confirmed_products, language);
-  const specific = [...confirmedNames, ...keywords, ...anchors].find(term =>
-    term.split(/\s+/u).length <= 6 && !categorySet.has(term.toLowerCase()));
+  const detailTerms = applicationSearch
+    ? [...keywords, ...anchors, ...confirmedNames]
+    : [...confirmedNames, ...keywords, ...anchors];
+  const specific = detailTerms.find(term =>
+    term.split(/\s+/u).length <= 6 && !categorySet.has(categoryKey(term)));
   const variedTerms = !scopedScenario && categories.length >= 2
     ? [...categories.slice(0, 2), ...(specific ? [specific] : [])]
     : [];
   const baseQueries = (
     variedTerms.length
       ? variedTerms.map((term, index) => {
-          const roleTerm = roleTerms[index % roleTerms.length];
+          // Adjacent and direct channels share product names but need different searches.
+          const roleTerm = roleTerms[(index + Number(applicationSearch)) % roleTerms.length];
           return roleTerm && !hasProductTerm(term, existingRoles) ? `${term} ${roleTerm}` : term;
         })
       : scopedScenario
