@@ -99,6 +99,7 @@ interface BuyerIdentity {
   country: string | null;
   attributes?: unknown;
   purchasingGroup?: PurchasingGroupEvidence;
+  controlChain?: readonly import('./buyer-group').ControlLink[];
   independentPurchasing?: boolean;
 }
 
@@ -114,6 +115,13 @@ export function samePurchasingCompany(left: BuyerIdentity, right: BuyerIdentity)
 
   const country = normalizeCountryValue(left.country);
   if (!country || country !== normalizeCountryValue(right.country)) return false;
+  if (country === 'GB' && (left.controlChain?.length || right.controlChain?.length)) {
+    const numbers = (buyer: BuyerIdentity, own: string | null) => [
+      own, ...(buyer.controlChain ?? []).flatMap(link => [link.subjectNumber, link.registrationNumber]),
+    ].filter((n): n is string => Boolean(n));
+    const registered = new Set(numbers(left, a));
+    if (numbers(right, b).some(number => registered.has(number))) return true;
+  }
   const rightName = normalizeCompanyName(right.name);
   const leftGroup = left.purchasingGroup?.country === country ? left.purchasingGroup : undefined;
   const rightGroup = right.purchasingGroup?.country === country ? right.purchasingGroup : undefined;

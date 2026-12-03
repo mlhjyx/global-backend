@@ -7,9 +7,10 @@ import { targetCountryCodes as searchCountryCodes } from '../search-localization
 import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profile/company-overview';
 import type { FitCitation } from './fit-evidence';
 import type { FitV3IcpContext, FitV3Result } from './fit-v3';
-import { readWebsiteIdentity, type CompanyLocationEvidence, type PurchasingGroupEvidence, type SourcedCompanyFact } from './qualification-evidence';
+import { type CompanyLocationEvidence, type PurchasingGroupEvidence, type SourcedCompanyFact } from './qualification-evidence';
 import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
 import type { EntityGraphFact } from '../../shared-facts/entity-graph-types';
+import type { ControlLink } from './buyer-group';
 
 type BuyerSourceStatus = 'verified' | 'no_evidence' | 'unavailable' | 'deadline' | 'limit';
 
@@ -19,6 +20,12 @@ export interface BuyerSourceEvidence {
   readonly purchasingGroup?: PurchasingGroupEvidence;
   readonly independentPurchasing?: boolean;
   readonly groupCheckUnavailable?: boolean;
+  readonly websiteCheck?: 'retained' | 'fetched' | 'unavailable' | 'deadline';
+  readonly websitePages?: readonly { url: string; observedAt: string }[];
+  readonly controllerCheck?: 'not_requested' | 'limit' | 'identity_unverified' | 'no_unique_majority' | 'checked' | 'unavailable' | 'deadline';
+  readonly controlChain?: readonly ControlLink[];
+  readonly controlledBrand?: { readonly controller: ControlLink; readonly basis: 'partner_brand' | 'rebranded_site';
+    readonly brand: string; readonly product: string };
   readonly groupManufacturing?: {
     readonly relationship: SourcedCompanyFact;
     readonly manufacturing: SourcedCompanyFact;
@@ -191,6 +198,14 @@ export function websitePurchasingEvidence(page: CompanyOverviewPage, company: {
   const text = page.text.normalize('NFKC').replace(/\s+/gu, ' ');
   if (INDEPENDENT_PURCHASING.test(text)) return { independentPurchasing: true };
   const name = normalizeCompanyName(company.name);
+  const owned = /(?:^|[.!?]\s+)(we are|[\p{Lu}][\p{L}\d &'()-]{2,76}? is) (?:a (?:wholly[- ]owned )?subsidiary of|part of) (?:the )?([\p{Lu}\d][\p{L}\d &'-]{1,65}?)(?: [Gg]roup)\b(?=[,.]|\s+(?:and|along|which)|$)/giu;
+  const statements = page.text.normalize('NFKC').replace(/[^\S\n]+/gu, ' ').replace(/\n+/gu, '. ');
+  for (const hit of statements.matchAll(owned)) {
+    if (hit[1]!.toLowerCase() !== 'we are' && normalizeCompanyName(hit[1]!.slice(0, -3)) !== name) continue;
+    const groupName = hit[2]!.trim();
+    const fact = proof(page, hit[0].replace(/^[.!?]\s+/u, '').trim());
+    if (fact && normalizeCompanyName(groupName).length >= 3) return { purchasingGroup: { ...fact, name: groupName, country } };
+  }
   for (const hit of [...text.matchAll(OPERATES_BRANCH), ...text.matchAll(EXPLICIT_BRANCH)]) {
     const groupName = hit[1]!.trim();
     const groupKey = normalizeCompanyName(groupName);
@@ -199,35 +214,4 @@ export function websitePurchasingEvidence(page: CompanyOverviewPage, company: {
     if (siteProof) return { purchasingGroup: { ...siteProof, name: groupName, country } };
   }
   return {};
-}
-
-function identityWords(name: string): string {
-  return normalizeCompanyName(name).split(' ').sort().join(' ');
-}
-
-/** A published group history can confirm a named subsidiary even when its direct parent is overseas. */
-export function companyGroupManufacturing(page: CompanyOverviewPage, companyName: string, terms: readonly string[],
-  controller?: { name: string; relationship: SourcedCompanyFact }): BuyerSourceEvidence['groupManufacturing'] {
-  const text = page.text.normalize('NFKC').replace(/\s+/gu, ' ');
-  const sentences = text.split(/(?<=[.!?])\s+/u);
-  const candidateWords = identityWords(companyName);
-  const subsidiary = sentences.find(sentence => !/\b(?:not|never|formerly|unaffiliated|independent)\b/iu.test(sentence) &&
-    /\b(?:subsidiar(?:y|ies)|sales (?:arm|office)|(?:were|was) founded|part of (?:the|our)|wholly owned)\b/iu.test(sentence) &&
-    [...sentence.matchAll(/\b[\p{L}\d]+(?:\s+[\p{L}\d]+){1,7}\b/gu)].some(match => {
-      const words = normalizeCompanyName(match[0]).split(' ');
-      const size = candidateWords.split(' ').length;
-      return words.some((_, index) => words.slice(index, index + size).sort().join(' ') === candidateWords);
-    }));
-  const manufacturing = sentences.find(sentence => /\b(?:manufactur(?:er|es?|ing)|produces?|production)\b/iu.test(sentence) &&
-    hasProductTerm(sentence, terms));
-  if (!manufacturing || (!subsidiary && !controller)) return undefined;
-  if (controller && !normalizeCompanyName(text.slice(0, 3500)).includes(normalizeCompanyName(controller.name))) return undefined;
-  const relationship = controller?.relationship ?? proof(page, subsidiary!);
-  const makerProof = proof(page, manufacturing);
-  return relationship && makerProof ? { relationship, manufacturing: makerProof } : undefined;
-}
-
-export function websiteRegistrationNumber(pages: readonly CompanyOverviewPage[]): string | undefined {
-  const numbers = new Set(pages.flatMap(page => readWebsiteIdentity(page.text).registrationNumbers));
-  return numbers.size === 1 ? [...numbers][0] : undefined;
 }
