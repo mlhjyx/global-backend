@@ -89,6 +89,11 @@ interface LegacyQualifyFitOutput {
 
 const INDEPENDENT_SUPPLY_STATUSES = ['verified', 'unverified', 'not_offered'] as const;
 type IndependentSupplyStatus = (typeof INDEPENDENT_SUPPLY_STATUSES)[number];
+/**
+ * Server check of a model `verified` on a match: `proved` found the supply text, `not_proved` read every page in a
+ * covered language without finding it, `language_not_covered` left the model field because a page could not be read.
+ */
+type IndependentSupplyCheck = 'proved' | 'not_proved' | 'language_not_covered';
 
 export interface FitV3Result extends FitJudgment {
   readonly rubricVersion: typeof FIT_V3_RUBRIC_VERSION;
@@ -101,12 +106,14 @@ export interface FitV3Result extends FitJudgment {
     readonly productFacts?: readonly WebsiteProductFact[];
     readonly independentTargetSupply?: IndependentSupplyStatus;
     readonly modelIndependentTargetSupply?: IndependentSupplyStatus;
+    readonly independentSupplyCheck?: IndependentSupplyCheck;
     readonly independentSupplyEvidence?: FitCitation;
   };
   readonly score: number;
   readonly companyOverview?: CompanyWebsiteOverview;
   readonly independentTargetSupply?: IndependentSupplyStatus;
   readonly modelIndependentTargetSupply?: IndependentSupplyStatus;
+  readonly independentSupplyCheck?: IndependentSupplyCheck;
   readonly independentSupplyEvidence?: FitCitation;
   readonly supportedSales?: {
     readonly citations: readonly import('./fit-evidence').FitCitation[];
@@ -375,6 +382,36 @@ function independentSupplyProof(pages: readonly SalesProofPage[], terms: readonl
   return undefined;
 }
 
+/**
+ * The proof patterns read English only, so a missing proof overrules the model only when every page is English.
+ * The word list leaves out forms that are also common words elsewhere in Europe (a, an, in, of, to, is, we, for, at,
+ * die, was, will, be, most). English sales copy usually scores 8–18% on it; German, French, Spanish, Italian, Dutch,
+ * Polish, Portuguese, Nordic and Romanian sales copy scores 0–2.5% even with an English cookie notice or product
+ * names. 5% splits the two. Under 40 words cannot show the language. Pages that fail, including English listings
+ * with little prose, keep the model field. With no page at all the proof stays missing, as before.
+ */
+const ENGLISH_FUNCTION_WORDS = new Set([
+  'the', 'and', 'with', 'our', 'you', 'your', 'this', 'that', 'from', 'which', 'their', 'they', 'these', 'those',
+  'been', 'were', 'would', 'should', 'could', 'about', 'into', 'than', 'what', 'when', 'where', 'there', 'other',
+  'such', 'only', 'each', 'both', 'its', 'not', 'can', 'how', 'who', 'more', 'them', 'then', 'some', 'many', 'very',
+  'here', 'after', 'before', 'while',
+]);
+const PROOF_LANGUAGE_MIN_WORDS = 40;
+const PROOF_LANGUAGE_MIN_SHARE = 0.05;
+
+function proofLanguageCovers(text: string): boolean {
+  const words = text.toLowerCase().match(/\p{L}+/gu) ?? [];
+  return words.length >= PROOF_LANGUAGE_MIN_WORDS &&
+    words.filter(word => ENGLISH_FUNCTION_WORDS.has(word)).length >= words.length * PROOF_LANGUAGE_MIN_SHARE;
+}
+
+function checkIndependentSupply(pages: readonly SalesProofPage[], terms: readonly string[]):
+  { readonly check: IndependentSupplyCheck; readonly evidence?: FitCitation } {
+  const evidence = independentSupplyProof(pages, terms);
+  if (evidence) return { check: 'proved', evidence };
+  return { check: pages.every(page => proofLanguageCovers(page.text)) ? 'not_proved' : 'language_not_covered' };
+}
+
 function sameSalesPhrase(text: string, term: string): boolean {
   const phrase = canonicalSalesText(term);
   return phrase.length > 1 && canonicalSalesText(text).toLowerCase().includes(phrase.toLowerCase());
@@ -603,12 +640,13 @@ export async function judgeCompanyFitV3(args: {
   const modelIndependentTargetSupply: IndependentSupplyStatus =
     out.independent_target_supply === 'verified' || out.independent_target_supply === 'not_offered'
       ? out.independent_target_supply : 'unverified';
-  const independentSupplyEvidence = modelIndependentTargetSupply === 'verified' && fit.verdict === 'match'
-    ? independentSupplyProof(salesPages, args.distributionReview.terms) : undefined;
-  const independentTargetSupply = fit.verdict === 'match' && modelIndependentTargetSupply === 'verified' && !independentSupplyEvidence
-    ? 'unverified' : modelIndependentTargetSupply;
+  const supplyCheck = modelIndependentTargetSupply === 'verified' && fit.verdict === 'match'
+    ? checkIndependentSupply(salesPages, args.distributionReview.terms) : undefined;
+  const independentTargetSupply = supplyCheck?.check === 'not_proved' ? 'unverified' : modelIndependentTargetSupply;
   const resolved = independentTargetSupply === 'verified' ? fit
     : channelWeak(fit, independentTargetSupply === 'not_offered'
       ? '强判确认候选未独立供应目标品类商品。' : '强判尚未核实候选独立供应目标品类商品。');
-  return { ...resolved, independentTargetSupply, modelIndependentTargetSupply, independentSupplyEvidence, supportedSales };
+  return { ...resolved, independentTargetSupply, modelIndependentTargetSupply,
+    ...(supplyCheck ? { independentSupplyCheck: supplyCheck.check } : {}),
+    independentSupplyEvidence: supplyCheck?.evidence, supportedSales };
 }

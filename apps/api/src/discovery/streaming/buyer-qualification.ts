@@ -160,10 +160,14 @@ export function websiteLocationEvidence(page: CompanyOverviewPage, domain: strin
           !/\b(?:subsidiar(?:y|ies)|parent|supplier|customer|affiliate|manufactur(?:ers?|ing partner))\b/iu.test(before.slice(-95));
         if (!startsStatement && !firstPerson && !companySubject) continue;
       }
-      const country = hit[1]!.split(',').slice(0, 2).map(firstCountry).find(Boolean);
-      if (!country) continue;
       const siteProof = proof(page, hit[0].trim());
-      if (siteProof) locations.set(kind + ':' + country, { ...siteProof, kind, country });
+      if (!siteProof) continue;
+      // Keep every country of a listed set ("Germany, the UK and Ireland"), not only the first one. Each comma
+      // part is also read whole first, so names such as "Bosnia and Herzegovina" still match.
+      const parts = hit[1]!.split(',').flatMap(part => [part, ...part.split(/\s(?:and|&)\s/u).slice(1)]);
+      for (const country of new Set(parts.map(part => firstCountry(part.replace(/^\s*the\s+/iu, ''))))) {
+        if (country) locations.set(kind + ':' + country, { ...siteProof, kind, country });
+      }
     }
   }
   return [...locations.values()];

@@ -215,11 +215,13 @@ function fitCacheFactHash(candidate: MicroBatchFitCandidate): string {
   // Exclude collection time and generated run/company IDs, which do not affect the verdict.
   const raw = candidate.rawEvidence;
   return createHash('sha256').update(JSON.stringify(canonicalizeForHash({
-    version: 'fit-evidence-v9', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
+    version: 'fit-evidence-v10', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
     fast: buildMicroBatchFitUserPrompt([{ ...candidate, currentEvidence: [], historicalEvidence: [] }]),
     strong: raw && { ...raw, id: undefined, overviewPage: raw.overviewPage && {
       url: raw.overviewPage.url, text: raw.overviewPage.text,
-    } }, page: candidate.page && [candidate.page.url, candidate.page.pageHash],
+    }, salesPages: raw.salesPages?.map(({ url, text }) => ({ url, text })),
+    websiteProductFacts: raw.websiteProductFacts?.map(({ product, url }) => ({ product, url })) },
+    page: candidate.page && [candidate.page.url, candidate.page.pageHash],
     basis: candidate.basis, identityConflict: Boolean(candidate.identityConflict), limit: candidate.evidenceLimit,
     registeredCountry: candidate.verifiedRegistryCountry,
     locations: candidate.locationEvidence?.map(({ kind, country, url, quote }) => [kind, country, url, quote]),
@@ -784,6 +786,7 @@ export async function runMicroBatchStreamingFit(
           ...(finalResult.supportedSales?.productFacts.length ? { productFacts: finalResult.supportedSales.productFacts } : {}),
           ...(finalResult.independentTargetSupply ? { independentTargetSupply: finalResult.independentTargetSupply } : {}),
           ...(finalResult.modelIndependentTargetSupply ? { modelIndependentTargetSupply: finalResult.modelIndependentTargetSupply } : {}),
+          ...(finalResult.independentSupplyCheck ? { independentSupplyCheck: finalResult.independentSupplyCheck } : {}),
           ...(finalResult.independentSupplyEvidence ? { independentSupplyEvidence: finalResult.independentSupplyEvidence } : {}),
           ...(entry.candidate.page ? { page: entry.candidate.page } : {}),
           ...(search ? { search: { status: search.status, ...(search.query ? { query: search.query } : {}),
