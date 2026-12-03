@@ -1,3 +1,4 @@
+import { queryPlanSearchCategoriesSchema } from './query-plan-search-categories.schema';
 import { GENERATION_INPUT_SCHEMA } from '../market-candidate-generation/generation-basis';
 import { GENERATION_OUTPUT_SCHEMA } from '../market-candidate-generation/generation-output';
 import { SELLER_DOCUMENT_ANALYZE_DESCRIPTION, SELLER_DOCUMENT_ANALYZE_OUTPUT_SCHEMA } from './seller-document-analyze-schema';
@@ -653,7 +654,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     // BI-30: the sources the planner may use are listed per request in the prompt
     // (only the ENABLED ones), so this description names none of them.
     description:
-      '把 ICP 翻译成多数据源可执行的查询计划（LED-005）：按 ICP 行业与市场特征挑选最相关的数据源，生成有序查询，发现类在前（contact/email 验证属后续补全，不出现在此）。\n只能使用提示中「可用数据源」清单列出的源：每条查询都要写 filters.source_hint，它和 source_class 都取自清单同一行；不要为清单之外的数据源或 source_class 出查询，系统会丢弃，也不会执行。\n结构化源需要规范的 filters：industry（行业词，中/英均可，如「金属加工」/"metal fabrication"）、country 或 region（如「德国」/"Germany"/"Baden-Württemberg"）。这些词会经规范词表映射到 Wikidata QID / OSM 标签。keywords 用于关键词搜索，必须用目标市场的语言书写（如德国、奥地利、瑞士用德语），不要用中文。',
+      '把 ICP 翻译成多数据源可执行的查询计划（LED-005）：按 ICP 行业与市场特征挑选最相关的数据源，生成有序查询，发现类在前（contact/email 验证属后续补全，不出现在此）。\n只能使用提示中「可用数据源」清单列出的源：每条查询都要写 filters.source_hint，它和 source_class 都取自清单同一行；不要为清单之外的数据源或 source_class 出查询，系统会丢弃，也不会执行。\n结构化源需要规范的 filters：industry（行业词，中/英均可，如「金属加工」/"metal fabrication"）、country 或 region（如「德国」/"Germany"/"Baden-Württemberg"）。这些词会经规范词表映射到 Wikidata QID / OSM 标签。keywords 用于关键词搜索，必须用目标市场的语言书写（如德国、奥地利、瑞士用德语）。',
     outputSchema: closedObject({
       queries: boundedArray(MAX_QUERY_PLANNER_QUERIES, closedObject({
         source_class: boundedString(80, {
@@ -685,7 +686,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
         }),
         keywords: {
           ...boundedArray(32, boundedString(200)),
-          description: '检索关键词：用目标市场的语言书写，每个关键词保留 confirmed_products 或其直接同义词，禁止把相邻应用当成产品。',
+          description: '检索关键词：用目标市场的语言书写，每个关键词保留已确认产品、直接同义词或提供的 search_product_categories 品类名。禁止把相邻应用当成产品。',
         },
         rationale: boundedString(4000, { description: '为什么选这个源、这些条件' }),
         priority: {
@@ -693,6 +694,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
           description: '执行顺序，1 最先（低成本源在前，PRD 7.4.8）',
         },
       }, ['source_class', 'filters', 'keywords', 'rationale', 'priority'])),
+      search_product_categories: queryPlanSearchCategoriesSchema,
       estimated_volume: {
         ...boundedNumber(0, 1_000_000_000, true), description: '预计候选公司量级',
       },

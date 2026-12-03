@@ -3,7 +3,7 @@ import { hasContactForm } from '../website-profile/contact-paths';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import type { DiscoveryProviderResultItem } from '../provider-contract';
 import { keepControlledTerms } from '../source-payload-mapping';
-import { anchorProductSearch, productSearchAnchors, supplementarySearchAnchors } from '../product-intent';
+import { anchorProductSearch, hasProductTerm, productCategorySearchTerms, productSearchAnchors, supplementarySearchAnchors } from '../product-intent';
 import { collectWebsitePersonalEmails } from './website-mailbox';
 import { normalizeCompanyNameTypography as companyName } from '../company-name-format';
 import { readBuyerProcurementScenario } from '../buyer-procurement-scenarios';
@@ -79,6 +79,7 @@ import {
   MAX_SEARCHES_PER_QUERY,
   isForeignCountryDomain,
   partitionSearchTerms,
+  searchCountryName,
   searchLanguageFor,
   searchableTerms,
   targetCountryTlds,
@@ -1145,11 +1146,27 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   const industries = searchableTerms([...arr(f.industry), ...arr(f.sub_industry)], language).slice(0, 2);
   const anchors = productSearchAnchors(query);
   const products = anchors.length > 0 ? anchors.slice(0, 2) : searchableTerms(arr(f.product), language).slice(0, 2);
-  const keywords = searchableTerms(query.keywords ?? [], language).slice(0, 3);
-  const terms = [...keywords, ...products, ...(anchors.length ? [] : industries)]
+  const category = f.search_product_language === language || language === 'en' || language === 'zh'
+    ? productCategorySearchTerms(query)[0]
+    : undefined;
+  const role = tradeRoleFor(query);
+  const roleTerms = tradeRoleTerms(role, language);
+  const existingRoles = language === 'en' && role === 'distributor'
+    ? [...roleTerms, 'stockist', 'supplier', 'reseller', 'importer']
+    : roleTerms;
+  const applicationSearch = f.buyer_segment === 'application_channel' && anchors.length > 0;
+  const channelSearch = applicationSearch || (category && f.buyer_segment === 'product_channel');
+  const productNames = new Set(anchors.map((term) => term.toLowerCase()));
+  const keywords = searchableTerms(query.keywords ?? [], language)
+    .filter((term) => !channelSearch || (
+      term.split(/\s+/u).length <= 6 &&
+      existingRoles.filter((roleTerm) => hasProductTerm(term, [roleTerm])).length <= 1
+    ))
+    .filter((term) => !applicationSearch || productNames.has(term.toLowerCase()))
+    .slice(0, 3);
+  const terms = [category ?? '', ...keywords, ...products, ...(anchors.length ? [] : industries)]
     .map((t) => t.trim())
     .filter((t, i, a) => t.length > 0 && a.indexOf(t) === i);
-  const roleTerms = tradeRoleTerms(tradeRoleFor(query), language);
   const sniperAnchors = supplementarySearchAnchors(query);
   const sniperQueries = buildEcosystemSniperQueries({
     competitorBrands: arr(f.competitor_brands),
@@ -1165,17 +1182,23 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   if (!terms.length) return sniperQueries.slice(0, MAX_SEARCHES_PER_QUERY);
 
   const scenario = readBuyerProcurementScenario(f);
+  const country = category ? searchCountryName(query) : undefined;
+  const countryTerm = country === 'United Kingdom' ? 'UK' : country;
   const baseQueries = (
     f.buyer_segment === 'oem_integrator' || f.buyer_segment === 'end_user' ||
     scenario === 'factory_direct' || scenario === 'equipment_integration'
       ? (keywords.length ? keywords : products).slice(0, 2)
       : roleTerms.length
-        ? roleTerms.map((role, i) => `${terms[i % terms.length]} ${role}`)
-        : [terms.slice(0, 2).join(' '), terms[2] ?? '']
+        ? roleTerms.map((role, i) => {
+          const term = terms[i % terms.length]!;
+          return hasProductTerm(term, existingRoles) ? term : `${term} ${role}`;
+        })
+        : anchors.length ? terms.slice(0, 2) : [terms.slice(0, 2).join(' '), terms[2] ?? '']
   )
     .map((q) => q.trim())
     .filter(Boolean)
     .map((q) => anchorProductSearch(q, anchors))
+    .map((q) => country && countryTerm && !hasProductTerm(q, [countryTerm, country]) ? `${q} ${countryTerm}` : q)
     .filter((q, i, a) => q.length > 3 && a.indexOf(q) === i);
 
   if (sniperQueries.length === 0) return baseQueries.slice(0, MAX_SEARCHES_PER_QUERY);

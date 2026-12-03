@@ -3,7 +3,7 @@ import { buyerSegment } from '../discovery/buyer-segments';
 import { canonicalDomain } from '../discovery/canonical-domain';
 import type { PlanQueryShape } from '../discovery/icp-to-cpv';
 import { SYSTEM_PLANNED_SOURCE_KEYS } from '../discovery/plan-query-sources';
-import { hasProductTerm, productSearchAnchors, productTerms } from '../discovery/product-intent';
+import { hasProductTerm, productSearchAnchors, productTerms, readProductIntent, withProductIntent } from '../discovery/product-intent';
 import { searchLanguageFor, searchableTerms } from '../discovery/search-localization';
 import { inactiveRegisteredCompany } from '../discovery/streaming/qualification-evidence';
 import { companyMatchesSuppression } from '../discovery/suppression-value';
@@ -148,7 +148,11 @@ function alternativeKeywords(template: PlanQueryShape, donor: PlanQueryShape, us
   const terms = searchableTerms([...template.keywords, ...donor.keywords], language);
   const next = terms.find(term => !firstTerms.has(term.toLowerCase()) &&
     (anchors.length === 0 || hasProductTerm(term, anchors)));
-  return next ? [next, ...terms.filter(term => term !== next)].slice(0, 8) : undefined;
+  if (!next) return undefined;
+  const keywords = [next, ...terms.filter(term => term !== next)].slice(0, 8);
+  return Array.isArray(template.filters.search_product_categories)
+    ? withProductIntent({ ...template, keywords }, readProductIntent(template.filters)).keywords
+    : keywords;
 }
 
 /** Move at most one slot per market and buyer segment, retaining exploration and source limits. */
