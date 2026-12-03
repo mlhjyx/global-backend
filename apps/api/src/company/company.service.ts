@@ -14,6 +14,7 @@ import {
 } from '../claim/profile-claim-drafts';
 import { resolveIndustrySelection } from './industry-selection';
 import { assertSellerWebsiteAllowed, buildCompanySummaryPatch } from './seller-source-allowlist';
+import { lockCompanyProfile } from './understanding-state';
 
 type CompanyRow = Prisma.CompanyProfileGetPayload<Record<string, never>>;
 
@@ -381,10 +382,7 @@ export class CompanyService {
     attemptId: string,
   ): Promise<{ company: CompanyRow }> {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      await tx.$queryRaw`
-        SELECT id FROM public.company_profile
-        WHERE id = ${companyId}::uuid AND workspace_id = ${ctx.workspaceId}::uuid FOR UPDATE
-      `;
+      await lockCompanyProfile(tx, ctx.workspaceId, companyId);
       const company = await tx.companyProfile.findUnique({ where: { id: companyId } });
       if (!company || company.deletedAt) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'company not found' } });

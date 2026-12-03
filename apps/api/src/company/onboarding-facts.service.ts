@@ -14,6 +14,7 @@ import {
 import { OnboardingFactsDto } from './dto/onboarding-facts.dto';
 import { resolveIndustrySelection } from './industry-selection';
 import { withSelectionMarker } from './offering-selection';
+import { lockCompanyProfile, readUnderstandingState } from './understanding-state';
 
 type CompanyRow = Prisma.CompanyProfileGetPayload<Record<string, never>>;
 
@@ -22,8 +23,8 @@ type CompanyRow = Prisma.CompanyProfileGetPayload<Record<string, never>>;
  * **同一份档案**（预览启动时就已创建的 DRAFT/REVIEW 草稿），并把卖家事实转成
  * 可审批的 Claim 草稿。零模型调用、不出网、不消费 Grant。
  *
- * 状态门：DRAFT（无官网/理解失败后手填）与 REVIEW（预览就绪）可写；ENRICHING
- * 拒绝——理解回填（extract_profile 写 industry）还在路上，先写会被稍后覆盖。
+ * 状态门：DRAFT（尚未发起理解或理解失败后手填）与 REVIEW（预览就绪）可写。
+ * 理解排队或运行时拒绝，避免回填覆盖客户选择。
  */
 @Injectable()
 export class OnboardingFactsService {
@@ -45,6 +46,8 @@ export class OnboardingFactsService {
     return this.prisma.withWorkspace(
       ctx.workspaceId,
       async (tx) => {
+      // 与理解重试在同一企业行上串行，先锁住再检查档案和出箱。
+      await lockCompanyProfile(tx, ctx.workspaceId, companyId);
       const company = await tx.companyProfile.findUnique({ where: { id: companyId } });
       if (!company || company.deletedAt) {
         throw new NotFoundException({
@@ -59,9 +62,7 @@ export class OnboardingFactsService {
           },
         });
       }
-      // DRAFT + 官网 + 无失败标记 = 理解已排队/刚被接受还没置 ENRICHING：
-      // extract_profile 稍后可能改写 industry，与客户选的 industryCode 不同源，拒绝。
-      if (company.status === 'DRAFT' && company.website && company.understandingFailedAt === null) {
+      if ((await readUnderstandingState(tx, company)) === 'queued') {
         throw new ConflictException({
           error: {
             code: 'ONBOARDING_FACTS_NOT_ALLOWED',
@@ -87,8 +88,6 @@ export class OnboardingFactsService {
       if (dto.businessEmail !== undefined) data.businessEmail = dto.businessEmail.trim();
       if (dto.productDescription !== undefined) data.summary = dto.productDescription.trim();
 
-      // withWorkspace 是交互式事务，行锁由随后的 update 持有；理解回填路径在本状态门
-      // 之外（ENRICHING 才会写 industry），REVIEW/DRAFT 没有并发写者。
       const updated = await tx.companyProfile.update({ where: { id: companyId }, data });
 
       let offeringNames: string[];

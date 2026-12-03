@@ -10,14 +10,15 @@ import {
   classifySellerWebsiteChannel,
   type SellerWebsiteChannel,
 } from './seller-source-allowlist';
+import { readUnderstandingState, type UnderstandingState } from './understanding-state';
 
 /**
- * 理解预览（注册即建档第 1 步，2026-11-10）：把一次真实 understanding run 的
- * 已落库结果读成客户可勾选的候选。**只读**：不新增 AI Task、不出网、不消费预算，
+ * 理解预览（注册即建档第 1 步，2026-11-10）：读取理解状态和已落库的候选。
+ * **只读**：不新增 AI Task、不出网、不消费预算，
  * 因此不触 execution-authority 的封闭清单。
  *
  * 数据来源：
- * - 状态/失败：company_profile.status + understanding_failed_at/last_error
+ * - 状态/失败：档案状态、失败标记和已受理的出箱命令
  * - 已分析页数：knowledge_source(type=website) 行数（有内容并被解析的页）
  * - 行业建议：profile.industry（extract_profile 回填的自由文本）→ term_alias 精确/子串归一到
  *   canonical_taxonomy(kind=industry)；归不上就只给原文，由客户从受控词表选。
@@ -89,7 +90,7 @@ export interface UnderstandingPreview {
   websiteChannel: SellerWebsiteChannel | null;
   summary: string | null;
   status: string;
-  state: 'not_started' | 'queued' | 'running' | 'ready' | 'failed';
+  state: UnderstandingState;
   failure: { stage: string; code: string } | null;
   partial?: true;
   pagesAnalyzed: number;
@@ -144,17 +145,6 @@ function belongsToSite(sourceUrl: string | null | undefined, host: string | null
   if (!host) return true;
   if (!sourceUrl) return true;
   return siteHost(sourceUrl) === host;
-}
-
-function stateOf(company: {
-  status: string;
-  website: string | null;
-  understandingFailedAt: Date | null;
-}): UnderstandingPreview['state'] {
-  if (company.status === 'ENRICHING') return 'running';
-  if (company.status === 'REVIEW' || company.status === 'ACTIVE') return 'ready';
-  if (company.understandingFailedAt) return 'failed';
-  return company.website ? 'queued' : 'not_started';
 }
 
 function parseFailure(lastError: string | null): { stage: string; code: string } | null {
@@ -228,7 +218,8 @@ export class UnderstandingPreviewService {
           });
         }
 
-        const [pageRows, taxonomy, offerings, claims] = await Promise.all([
+        const [state, pageRows, taxonomy, offerings, claims] = await Promise.all([
+          readUnderstandingState(tx, company),
           tx.knowledgeSource.findMany({
             where: { companyId, type: 'website' },
             select: { uri: true },
@@ -293,7 +284,6 @@ export class UnderstandingPreviewService {
         );
 
         const documents = await this.loadDocumentsSummary(tx, companyId);
-        const state = stateOf(company);
 
         return {
           companyId: company.id,
