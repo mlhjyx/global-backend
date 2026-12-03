@@ -97,6 +97,16 @@ export const MAX_GOOGLE_PLACES_DISCOVER_SEARCHES_PER_QUERY = 3 as const;
 export const MAX_DIRECTORY_SEARCHES_PER_QUERY = 4 as const;
 export const MAX_DIRECTORY_LISTING_PAGES = 8 as const;
 export const MAX_DIRECTORY_PAGINATION = 3 as const;
+export const DIRECTORY_GROUP_TIMEOUT_MS = 45_000;
+export const DIRECTORY_SEARCH_TIMEOUT_MS = 10_000;
+export const DIRECTORY_PAGE_TIMEOUT_MS = 15_000;
+export const DIRECTORY_SKIP_CODES = [
+  'DIRECTORY_LISTING_IRRELEVANT',
+  'DIRECTORY_SEARCH_TIMEOUT',
+  'DIRECTORY_PAGE_TIMEOUT',
+  'DIRECTORY_GROUP_TIMEOUT',
+] as const;
+export type DirectorySkipCode = typeof DIRECTORY_SKIP_CODES[number];
 /** wikidata, osm, ted and openfda issue one search wire per query. */
 export const MAX_SINGLE_SEARCH_WIRES_PER_QUERY = 1 as const;
 

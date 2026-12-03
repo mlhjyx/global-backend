@@ -3,6 +3,7 @@ import { directProductTerms, hasProductTerm, productSearchAnchors, readProductIn
 import { validGenericExternalId } from '../raw-source-external-id';
 import { normalizeCompanyNameTypography } from '../company-name-format';
 import { selectAssociationDirectories } from '../association-directory-catalog';
+import { directoryListingRelevance } from '../directory-listing-relevance';
 import {
   cleanDirectoryCompanyName,
   cleanDirectoryListingLocation,
@@ -36,13 +37,13 @@ import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import type { SearxngSearchOutput } from '../../tools/builtin-tools';
 import type { SearchProviderOutput } from '../../tools/search-provider-tools';
 import { resolveBraveSearchApiKey, resolveSerperApiKey } from '../../adapters/search-providers';
-import { fuseSearchEngineHits, type SearchSourceBucket } from '../cross-source-fusion';
+import { fuseSearchEngineHits, type RankedSearchHit, type SearchSourceBucket } from '../cross-source-fusion';
 import {
   buildTradeFairSearchQueries,
   isTradeFairDirectlyCrawlable,
   selectCatalogFairs,
 } from '../trade-fair-catalog';
-import { CRAWL4AI_REQUEST_TIMEOUT_MS, type CrawlResult } from '../../adapters/web-crawler';
+import type { CrawlResult } from '../../adapters/web-crawler';
 import { isAllowedByRobots } from '../../adapters/robots';
 import { normalizeDomain } from '../identity';
 import {
@@ -52,11 +53,7 @@ import {
 import type { RuntimeTelemetry } from '../../model-runtime/types';
 import { artifactSubjectSkipReason } from '../../tools/artifact-subject-denial';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
-import {
-  DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS,
-  DEFAULT_RATE_LIMIT_ACQUIRE_TIMEOUT_MS,
-  RateLimitAcquireTimeoutError,
-} from '../../execution-limits/redis-rate-limit-store';
+import { RateLimitAcquireTimeoutError } from '../../execution-limits/redis-rate-limit-store';
 import { ProviderOutputUnresolvedError } from '../../model-gateway/providers/provider-output-error';
 import { MODEL_CALL_FAILED, tallyModelExtractions } from '../discovery-model-extractions';
 import { settledModelFailureReason } from '../settled-model-failure';
@@ -69,9 +66,13 @@ import {
   type DiscoveryCompanyReceiptCollector,
 } from '../company-discovery-lineage';
 import {
+  DIRECTORY_GROUP_TIMEOUT_MS,
+  DIRECTORY_PAGE_TIMEOUT_MS,
+  DIRECTORY_SEARCH_TIMEOUT_MS,
   MAX_DIRECTORY_LISTING_PAGES,
   MAX_DIRECTORY_PAGINATION,
   MAX_DIRECTORY_SEARCHES_PER_QUERY,
+  type DirectorySkipCode,
 } from '../execution-envelope';
 import {
   searchCountryName,
@@ -140,11 +141,49 @@ export function isDirectoryListingShaped(url: string, title: string): boolean {
 const CRAWL_CONCURRENCY = 4;
 const RATE_LIMIT_REQUEUE_DELAY_MS = 1_000;
 const QUERY_RECEIPT_RESERVE_MS = 15_000;
+const MIN_EXTRACTION_WINDOW_MS = 10_000;
+type DirectorySkips = NonNullable<DiscoveryResult['directorySkips']>;
+type DeadlineCode = Exclude<DirectorySkipCode, 'DIRECTORY_LISTING_IRRELEVANT'>;
+type GroupWindow = { signal: AbortSignal; remainingMs: () => number };
 type PolicyCheck = NonNullable<DiscoveryOptions['sourcePolicyCheck']>;
 const POLICY_REASONS = new Set([
   'SOURCE_POLICY_MISSING', 'SOURCE_POLICY_SUSPENDED', 'SOURCE_POLICY_PURPOSE_NOT_ALLOWED',
   'INVALID_PROVENANCE', 'SOURCE_POLICY_CONTEXT_MISSING',
 ]);
+
+class DirectoryDeadline extends Error {
+  constructor(readonly code: DeadlineCode) { super(code); }
+}
+
+function directoryDeadline(ms: number, code: DeadlineCode, parent?: AbortSignal) {
+  const controller = new AbortController();
+  const stop = () => controller.abort(new DirectoryDeadline(code));
+  const handle = ms > 0 ? setTimeout(stop, ms) : undefined;
+  handle?.unref();
+  if (handle === undefined) stop();
+  return {
+    signal: parent ? AbortSignal.any([parent, controller.signal]) : controller.signal,
+    close: () => clearTimeout(handle),
+  };
+}
+
+async function awaitDirectoryIo<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  let onAbort: () => void = () => {};
+  try {
+    const abort = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
+    return await Promise.race([work(), abort]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
+function countDirectorySkip(skips: DirectorySkips, reason: DirectorySkipCode): void {
+  skips[reason] = (skips[reason] ?? 0) + 1;
+}
 
 function admitsSource(url: string, check: PolicyCheck, denied: string[]): boolean {
   const decision = check(url);
@@ -245,11 +284,30 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     }
     const policyCheck = opts?.sourcePolicyCheck;
     if (!policyCheck) return this.emptyResult(['SOURCE_POLICY_CONTEXT_MISSING']);
+    const budgetMs = Math.max(0, Math.min(DIRECTORY_GROUP_TIMEOUT_MS,
+      (opts?.remainingQueryMs?.() ?? Infinity) - QUERY_RECEIPT_RESERVE_MS));
+    const end = Date.now() + budgetMs;
+    const deadline = directoryDeadline(budgetMs, 'DIRECTORY_GROUP_TIMEOUT', ctx.signal);
+    try {
+      return await this.discoverWithinWindow(query, { ...ctx, signal: deadline.signal }, policyCheck, {
+        signal: deadline.signal,
+        remainingMs: () => Math.max(0, end - Date.now()),
+      }, opts);
+    } finally {
+      deadline.close();
+    }
+  }
+
+  private async discoverWithinWindow(
+    query: CompanyDiscoveryQuery, ctx: ExecutionContext, policyCheck: PolicyCheck,
+    window: GroupWindow, opts?: DiscoveryOptions,
+  ): Promise<DiscoveryResult> {
     const denied: string[] = [];
+    const skips: DirectorySkips = {};
     const blocked = new Set((opts?.blockedDomains ?? []).map((d) => d.toLowerCase()));
-    const urls = await this.findListings(query, ctx, blocked, policyCheck, denied);
+    const urls = await this.findListings(query, ctx, blocked, policyCheck, denied, skips, window);
     if (!urls.length) {
-      return this.emptyResult(denied);
+      return { ...this.emptyResult(denied), directorySkips: skips };
     }
 
     // 2) 抓每个名录页 + 列表抽取（有限并发），跨名录按规范域名与公司名去重
@@ -258,7 +316,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const extractionCalls: Array<Readonly<{ failureReason?: string }>> = [];
     const deferrals: RateLimitDeferrals = { requeued: {}, recovered: 0, dropped: 0 };
     const jobs = urls.map((url) => ({
-      pages: this.mineListing(url, query, ctx, policyCheck, denied, deferrals, opts?.remainingQueryMs),
+      pages: this.mineListing(url, query, ctx, policyCheck, denied, deferrals, skips, window),
       result: undefined as MinedDirectoryListing | undefined,
     }));
     const pending = [...jobs];
@@ -269,6 +327,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         if (s.status === 'rejected' && isExecutionControlError(s.reason)) throw s.reason;
         if (s.status === 'rejected' && isDiscoveryCompanyReceiptForwardingFailure(s.reason)) throw s.reason;
         if (s.status === 'rejected' && isDiscoveryCompanyLineageInvalid(s.reason)) throw s.reason;
+        if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) window.signal.throwIfAborted();
         if (s.status !== 'fulfilled') continue;
         const job = batch[index]!;
         if (s.value.done) {
@@ -311,6 +370,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       ...(Object.keys(deferrals.requeued).length > 0 || deferrals.dropped > 0 ? { rateLimitDeferrals: deferrals } : {}),
       ...(lineage ? { lineage } : {}),
       modelExtractions: tallyModelExtractions(extractionCalls),
+      directorySkips: skips,
       ...(directoryPilotCount > 0 ? { directoryPilotCount } : {}),
       ...(!records.length && jobs.every(({ result }) => result?.policyBlocked) && !extractionCalls.length
         ? { outcome: policyOutcome(denied) } : {}),
@@ -327,17 +387,24 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
 
   private async findListings(
     query: CompanyDiscoveryQuery, ctx: ExecutionContext, blocked: ReadonlySet<string>,
-    policyCheck: PolicyCheck, denied: string[],
+    policyCheck: PolicyCheck, denied: string[], skips: DirectorySkips, window: GroupWindow,
   ): Promise<string[]> {
     const listingUrls = new Set<string>();
-    const seen = new Set<string>();
+    const policyDenied = new Set<string>();
+    const irrelevant = new Set<string>();
+    const relevant = directoryListingRelevance(query);
     const tryAdd = (url: string, requireShaped: boolean, title = ''): void => {
       const domain = normalizeDomain(url);
-      if (!domain || blocked.has(domain)) return;
+      if (!domain || blocked.has(domain) || listingUrls.has(url) || policyDenied.has(url)) return;
       if (NOISE_DOMAINS.some((n) => domain === n || domain.endsWith(`.${n}`))) return;
-      if ((requireShaped && !isDirectoryListingShaped(url, title)) || seen.has(url)) return;
-      seen.add(url);
+      if (requireShaped && !isDirectoryListingShaped(url, title)) return;
+      if (!relevant(url, title)) {
+        irrelevant.add(url);
+        return;
+      }
+      irrelevant.delete(url);
       if (admitsSource(url, policyCheck, denied)) listingUrls.add(url);
+      else policyDenied.add(url);
     };
     // 1) 合规已启用的垂直展会目录直达（至多 2 个）：无需逐站手写 CSS 选择器，直接走通用 crawl4ai.fetch + 翻页 + extract_list。
     for (const fairUrl of selectDirectTradeFairUrls(query)) {
@@ -351,12 +418,22 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       }
     }
     // 3) 搜索引擎补齐剩余名录页配额（含 blocked 展会的 L0 搜索引擎间接召回）。
-    for (const q of buildDirectorySearches(query)) {
-      const hits = await this.search(q, ctx, searchLanguageFor(query));
-      for (const h of hits) {
-        tryAdd(h.url, true, h.title);
+    const searches = buildDirectorySearches(query);
+    if (searches.length > 0) {
+      const searchDeadline = directoryDeadline(Math.min(DIRECTORY_SEARCH_TIMEOUT_MS, window.remainingMs()),
+        'DIRECTORY_SEARCH_TIMEOUT', window.signal);
+      try {
+        const language = searchLanguageFor(query);
+        const results = await Promise.allSettled(searches.map(q => this.search(q, ctx, language, searchDeadline.signal, skips)));
+        for (const result of results) {
+          if (result.status === 'rejected') throw result.reason;
+          for (const hit of result.value) tryAdd(hit.url, true, hit.title);
+        }
+      } finally {
+        searchDeadline.close();
       }
     }
+    if (irrelevant.size) skips.DIRECTORY_LISTING_IRRELEVANT = irrelevant.size;
     // Denied results must not displace approved sources from the existing page cap.
     return [...listingUrls].slice(0, MAX_DIRECTORY_LISTING_PAGES);
   }
@@ -369,45 +446,51 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     q: string,
     ctx: ExecutionContext,
     language: SearchLanguage,
-  ): Promise<{ url: string; title: string }[]> {
-    const toolCtx = this.toolCtx(ctx, 'discovery.extract_list');
-    const res = await this.deps.broker!.invoke<{ q: string; language?: string }, SearxngSearchOutput>(
-      'searxng.search',
-      { q, language },
-      toolCtx,
-    );
-    const buckets: SearchSourceBucket[] = [
-      { source: 'searxng', hits: res.data.results.slice(0, 20) },
-    ];
+    signal: AbortSignal,
+    skips: DirectorySkips,
+  ): Promise<RankedSearchHit[]> {
+    const toolCtx = { ...this.toolCtx(ctx, 'discovery.extract_list'), signal };
+    const broker = this.deps.broker!;
+    const searches: Array<{ source: string; invoke: () => Promise<readonly RankedSearchHit[]> }> = [{
+      source: 'searxng',
+      invoke: async () => {
+        const result = await broker.invoke<{ q: string; language?: string }, SearxngSearchOutput>(
+          'searxng.search', { q, language }, toolCtx,
+        );
+        return result.data.results.slice(0, 20);
+      },
+    }];
     if (resolveSerperApiKey()) {
-      try {
-        const serper = await this.deps.broker!.invoke<
-          { query: string; num?: number; hl?: string },
-          SearchProviderOutput
-        >('serper.search', { query: q, num: 10, hl: language }, toolCtx);
-        if (serper.data?.results?.length) {
-          buckets.push({ source: 'serper', hits: serper.data.results });
-        }
-      } catch (error) {
-        if (isExecutionControlError(error)) throw error;
-        this.log(`optional serper.search degraded: ${String(error).slice(0, 80)}`);
-      }
+      searches.push({
+        source: 'serper',
+        invoke: async () => (await broker.invoke<{ query: string; num: number; hl: string }, SearchProviderOutput>(
+          'serper.search', { query: q, num: 10, hl: language }, toolCtx,
+        )).data.results,
+      });
     }
     if (resolveBraveSearchApiKey()) {
-      try {
-        const brave = await this.deps.broker!.invoke<
-          { query: string; count?: number; searchLang?: string },
-          SearchProviderOutput
-        >('brave.search', { query: q, count: 10, searchLang: language }, toolCtx);
-        if (brave.data?.results?.length) {
-          buckets.push({ source: 'brave', hits: brave.data.results });
-        }
-      } catch (error) {
-        if (isExecutionControlError(error)) throw error;
-        this.log(`optional brave.search degraded: ${String(error).slice(0, 80)}`);
+      searches.push({
+        source: 'brave',
+        invoke: async () => (await broker.invoke<{ query: string; count: number; searchLang: string }, SearchProviderOutput>(
+          'brave.search', { query: q, count: 10, searchLang: language }, toolCtx,
+        )).data.results,
+      });
+    }
+    const settled = await Promise.allSettled(searches.map(({ invoke }) => awaitDirectoryIo(signal, invoke)));
+    const buckets: SearchSourceBucket[] = [];
+    for (const [index, result] of settled.entries()) {
+      const source = searches[index]!.source;
+      if (result.status === 'fulfilled') {
+        buckets.push({ source, hits: result.value });
+      } else if (result.reason instanceof DirectoryDeadline) {
+        countDirectorySkip(skips, result.reason.code);
+      } else if (signal.aborted || isExecutionControlError(result.reason)) {
+        throw result.reason;
+      } else {
+        this.log(`${source}.search unavailable`);
       }
     }
-    return fuseSearchEngineHits(buckets).map((item) => ({ url: item.url, title: item.title ?? '' }));
+    return fuseSearchEngineHits(buckets);
   }
 
   /** 抓一个名录页（含有限翻页）→ 列表抽取 → 该页所有公司记录。 */
@@ -418,7 +501,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     policyCheck: PolicyCheck,
     denied: string[],
     deferrals: RateLimitDeferrals,
-    remainingQueryMs?: () => number,
+    skips: DirectorySkips,
+    window: GroupWindow,
   ): AsyncGenerator<RateLimitDeferralScope, MinedDirectoryListing> {
     const out: MinedDirectoryRecord[] = [];
     const collectors: DiscoveryCompanyReceiptCollector[] = [];
@@ -426,19 +510,13 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     let policyBlocked = false;
     let pageUrl: string | null = listUrl;
     const visited = new Set<string>();
-    const extractionBudgetMs = (getTask('discovery.extract_list')?.timeoutMs ?? 0) + QUERY_RECEIPT_RESERVE_MS;
-    // A page only starts when its worst-case fetch still leaves the receipt reserve. The deadline
-    // is enforced here, never by denying an in-flight tool call: a mid-call external-action denial
-    // surfaces as a control error and would fail the whole query.
-    const fetchBudgetMs = DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS + DEFAULT_RATE_LIMIT_ACQUIRE_TIMEOUT_MS
-      + CRAWL4AI_REQUEST_TIMEOUT_MS + QUERY_RECEIPT_RESERVE_MS;
-    const retryBudgetMs = DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS + DEFAULT_RATE_LIMIT_ACQUIRE_TIMEOUT_MS
-      + CRAWL4AI_REQUEST_TIMEOUT_MS + extractionBudgetMs + RATE_LIMIT_REQUEUE_DELAY_MS;
+    const retryBudgetMs = DIRECTORY_PAGE_TIMEOUT_MS + MIN_EXTRACTION_WINDOW_MS + RATE_LIMIT_REQUEUE_DELAY_MS;
     let retrying = false;
 
     for (let page = 0; page < MAX_DIRECTORY_PAGINATION && pageUrl && !visited.has(pageUrl);) {
-      if (remainingQueryMs && remainingQueryMs() <= fetchBudgetMs) {
-        this.log(`stop ${pageUrl}: query window too short for another page`);
+      if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) window.signal.throwIfAborted();
+      if (window.remainingMs() <= MIN_EXTRACTION_WINDOW_MS || window.signal.aborted) {
+        countDirectorySkip(skips, 'DIRECTORY_GROUP_TIMEOUT');
         break;
       }
       if (!admitsSource(pageUrl, policyCheck, denied)) {
@@ -446,26 +524,26 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         break;
       }
       const sourceUrl: string = pageUrl;
-      if (
-        !(await isAllowedByRobots(pageUrl, {
-          authorizeExternalAction: ctx.authorizeExternalAction,
-        }))
-      ) {
-        this.log(`skip ${pageUrl}: robots disallow`);
-        break;
-      }
+      const pageDeadline = directoryDeadline(Math.min(DIRECTORY_PAGE_TIMEOUT_MS, window.remainingMs()),
+        'DIRECTORY_PAGE_TIMEOUT', window.signal);
       let text: string;
       try {
-        const crawled = await this.deps.broker!.invoke<{ url: string; maxChars?: number }, CrawlResult>(
+        const allowed = await awaitDirectoryIo(pageDeadline.signal, () => isAllowedByRobots(sourceUrl, {
+          authorizeExternalAction: ctx.authorizeExternalAction,
+          signal: pageDeadline.signal,
+        }));
+        if (!allowed) break;
+        const crawled = await awaitDirectoryIo(pageDeadline.signal, () => this.deps.broker!.invoke<{ url: string; maxChars?: number }, CrawlResult>(
           'crawl4ai.fetch',
           // maxChars=60k：名录列表页单页数百家公司，工具默认 40k 会静默砍掉尾部 1/3 条目（复审 medium）
-          { url: pageUrl, maxChars: 60_000 },
+          { url: sourceUrl, maxChars: 60_000 },
           // 显式限定为获客用途，供来源策略核对。
           {
             ...this.toolCtx(ctx, 'discovery.extract_list'),
             purpose: ['discovery', 'enrichment'],
+            signal: pageDeadline.signal,
           },
-        );
+        ));
         const reportedUrl: string = crawled.data.url ?? sourceUrl;
         if (!admitsSource(reportedUrl, policyCheck, denied)) {
           policyBlocked = true;
@@ -480,15 +558,21 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         }
         text = crawled.data.text.slice(0, 60_000);
       } catch (err) {
+        if (err instanceof DirectoryDeadline) {
+          countDirectorySkip(skips, err.code);
+          break;
+        }
+        if (window.signal.aborted) throw err;
         if (err instanceof RateLimitAcquireTimeoutError) {
-          if (remainingQueryMs && remainingQueryMs() > retryBudgetMs) {
+          if (window.remainingMs() > retryBudgetMs) {
+            pageDeadline.close();
             const retryAfter = Date.now() + RATE_LIMIT_REQUEUE_DELAY_MS;
             retrying = true;
             yield err.scope; // Keep pagination state while other listings go first.
-            if (remainingQueryMs() <= retryBudgetMs) break;
+            if (window.remainingMs() <= retryBudgetMs) break;
             const delay = retryAfter - Date.now();
             if (delay > 0) await sleep(delay);
-            if (remainingQueryMs() <= retryBudgetMs) break;
+            if (window.remainingMs() <= retryBudgetMs) break;
             continue;
           }
           this.log('skip: crawl rate-limit acquisition timed out');
@@ -506,22 +590,28 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         if (isExecutionControlError(err)) throw err;
         this.log(`skip ${pageUrl}: crawl failed (${String(err).slice(0, 80)})`);
         break;
+      } finally {
+        pageDeadline.close();
       }
       const textLength = text.trim().length;
-      const wasDeferred = retrying;
       if (retrying && textLength > 0) {
         deferrals.recovered += 1;
         retrying = false;
       }
       if (textLength < 200) break;
-      if (remainingQueryMs && remainingQueryMs() <= extractionBudgetMs) {
-        this.log(`stop ${sourceUrl}: query window too short for list extraction${wasDeferred ? ' (after re-queue)' : ''}`);
+      if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) window.signal.throwIfAborted();
+      if (window.remainingMs() <= MIN_EXTRACTION_WINDOW_MS || window.signal.aborted) {
+        countDirectorySkip(skips, 'DIRECTORY_GROUP_TIMEOUT');
         break;
       }
       visited.add(sourceUrl);
 
       const extraction = await this.extractList(sourceUrl, text, query, ctx);
       collectors.push(extraction.collector);
+      if (extraction.failureReason === 'DIRECTORY_GROUP_TIMEOUT') {
+        countDirectorySkip(skips, 'DIRECTORY_GROUP_TIMEOUT');
+        break;
+      }
       extractionCalls.push(
         extraction.failureReason === undefined ? {} : { failureReason: extraction.failureReason },
       );
@@ -596,6 +686,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           }).slice(0, 3200)}\n保持页面成员原顺序，先抽查前八个成员。website 填该成员卡片明确列出的外站官网，包括公司名或 Visit Website 上的链接；站内成员详情仅填 detail_url，无官网就省略 website。逐个成员只引用页面中与该公司直接关联的产品、销售角色及所在地。product_evidence 与 sales_role_evidence 都是网页中不含个人姓名或联系方式的公司级原文，缺失就省略。仅当该成员的产品明确不符，或页面明确表明它没有所需销售角色时，才写 product_mismatch_evidence 或 sales_role_mismatch_evidence，并引用该成员的公司级原文。证据缺失、兼营维修或产品译名不确定时省略不符字段。所在地只抽取公开的城市、地区、国家。禁止将协会主题、名录主办方信息或市场过滤值填为成员证据。\n\n名录页文本（URL: ${url}）：\n${wrapUntrustedWebContent(url, text)}`,
           system: withUntrustedWebContentGuard(contract?.description),
           model: contract?.model,
+          signal: ctx.signal,
           schema: contract?.outputSchema ?? {
             required: ['is_directory', 'companies'],
           },
@@ -610,6 +701,13 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       );
       return Object.freeze({ data: result.data, collector });
     } catch (err) {
+      if (err instanceof DirectoryDeadline && err === ctx.signal?.reason) {
+        // The model call has unwound under our stop signal. Keep any already
+        // forwarded receipt as attempt-only and attest no records from this page.
+        collector.markInvocationFailed();
+        return Object.freeze({ data: null, collector, failureReason: err.code });
+      }
+      if (ctx.signal?.aborted) throw err;
       const settledReason = settledModelFailureReason(err);
       const directoryPageUnresolvedReason =
         err instanceof ProviderOutputUnresolvedError &&

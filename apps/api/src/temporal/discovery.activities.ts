@@ -122,6 +122,7 @@ import {
   recordQuerySegment, recordSkippedQuery, sourceLoss, type ExhaustedQuery,
 } from '../discovery/discovery-query-loss';
 import { mergeDiscoveryQueryDiagnostics } from '../discovery/discovery-query-diagnostics';
+import { recordStreamingL0QuerySettlement } from '../discovery/streaming/streaming-progress';
 import {
   persistDiscoveryProviderResults, type RawResultDisposition,
 } from '../discovery/discovery-provider-result-diagnostics';
@@ -1134,6 +1135,7 @@ export function createDiscoveryActivities(deps: {
           }> = [];
           const r = await a.discoverCompanies(q, {
             ...ctx,
+            ...(a.key === 'directory' && activity ? { signal: activity.cancellationSignal } : {}),
             onDurableReceipt: (producerId, receipt) => {
               if (!DISCOVERY_DOMAIN_ACK_PRODUCERS.has(producerId)) {
                 throw new ExecutionControlError('DOMAIN_ACK_CONSUMER_BINDING_MISSING');
@@ -1320,9 +1322,13 @@ export function createDiscoveryActivities(deps: {
           receipt,
           settled,
         );
+        // mergeDiscoveryQueryReceipt enforces exactly one entry per frozen ordinal.
+        const progressStats = recordStreamingL0QuerySettlement(
+          stats, Object.keys(stats.perQuery as Record<string, unknown>).length, new Date().toISOString(),
+        );
         await transaction.discoveryRun.update({
           where: { id: args.runId },
-          data: { stats: { ...stats, queryLoss: loss } as unknown as Prisma.InputJsonValue },
+          data: { stats: { ...progressStats, queryLoss: loss } as unknown as Prisma.InputJsonValue },
         });
         if (providerYields.length > 0) {
           await transaction.usageLedger.create({
@@ -3266,13 +3272,6 @@ export function createDiscoveryActivities(deps: {
             }
           }
         }
-        // Commit observed loss even when the limit rejects this run.
-        if (exhausted.length || !Object.hasOwn(stats, 'queryLoss')) {
-          await tx.discoveryRun.update({
-            where: { id: args.runId },
-            data: { stats: { ...stats, queryLoss: loss } as unknown as Prisma.InputJsonValue },
-          });
-        }
         const rows = await tx.$queryRaw<{ ordinal: number; outcome: string; digest: string | null; result: Prisma.JsonValue }[]>`
           SELECT * FROM public.read_customer_discovery_query_coverage_v2(
             ${args.workspaceId}::uuid, ${args.runId}::uuid, ${keys}::text[])
@@ -3290,6 +3289,14 @@ export function createDiscoveryActivities(deps: {
           }
           acked++;
           if (failedOrdinals.has(row.ordinal)) recovered.push({ ...executionResult(receipt), ...readQueryCompletion(row.result) });
+        }
+        const progressStats = recordStreamingL0QuerySettlement(stats, acked + abandoned, new Date().toISOString());
+        // Commit the settled count and observed loss even when the coverage limit rejects this run.
+        if (progressStats !== stats || exhausted.length || !Object.hasOwn(stats, 'queryLoss')) {
+          await tx.discoveryRun.update({
+            where: { id: args.runId },
+            data: { stats: { ...progressStats, queryLoss: loss } as unknown as Prisma.InputJsonValue },
+          });
         }
         return { covered: acked > 0 && acked + abandoned === plan.length && abandoned * 100 <= plan.length * Number(percent), recovered };
       }, DISCOVERY_RAW_INGEST_TX_OPTIONS);

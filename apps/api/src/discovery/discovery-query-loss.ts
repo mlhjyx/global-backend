@@ -1,6 +1,7 @@
 import { buyerSegment, type BuyerSegment } from './buyer-segments';
 import type { DiscoveryResult, RateLimitDeferrals } from './provider-contract';
 import type { DiscoveryQuerySkipReason } from './discovery-query-skip';
+import { DIRECTORY_SKIP_CODES } from './execution-envelope';
 
 export const EXHAUSTION_REASONS = ['QUERY_OPERATION_UNRESOLVED', 'QUERY_TIMEOUT', 'QUERY_RETRIES_EXHAUSTED'] as const;
 export type ExhaustedQuery = { ordinal: number; reason: typeof EXHAUSTION_REASONS[number] };
@@ -69,6 +70,12 @@ function addDeferrals(row: SourceLoss, reported: RateLimitDeferrals): void {
 
 export function recordProviderLoss(row: SourceLoss, result: DiscoveryResult): void {
   if (result.rateLimitDeferrals) addDeferrals(row, result.rateLimitDeferrals);
+  if (row.providerKey === 'directory') {
+    for (const code of DIRECTORY_SKIP_CODES) {
+      const count = result.directorySkips?.[code] ?? 0;
+      if (Number.isSafeInteger(count) && count > 0) countLoss(row, 'skipped', code, count);
+    }
+  }
   if (result.records.length > 0) return;
   // Directory reports a bounded histogram as CODE:count. Never retain the issue text.
   if (row.providerKey === 'directory') {

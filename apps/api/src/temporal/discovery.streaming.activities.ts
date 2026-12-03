@@ -42,6 +42,7 @@ import { judgeCompanyFitV3 } from '../discovery/streaming/fit-v3';
 import {
   createInitialStreamingProgress,
   readStreamingRunProgress,
+  streamingL0QueryCounts,
   upsertStreamingCandidate,
   type StreamingCandidateSnapshot,
   type StreamingRunProgressSnapshot,
@@ -221,8 +222,9 @@ export function createStreamingDiscoveryActivities(deps: {
       await requireRun(args);
       const now = new Date().toISOString();
       await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+        await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
         const run = await tx.discoveryRun.findUnique({ where: { id: args.runId } });
-        if (!run) return;
+        if (!run || run.status !== 'RUNNING' || readStreamingRunProgress(run).pipelineMode === 'streaming') return;
         const baseStats = isPlainRecord(run.stats) ? { ...run.stats } : {};
         const initial = createInitialStreamingProgress(args.runId, {
           queriesTotal: args.queriesTotal,
@@ -403,8 +405,7 @@ export function createStreamingDiscoveryActivities(deps: {
               l0Recall: {
                 ...current.stages.l0Recall,
                 status: 'done',
-                queriesTotal: args.queriesTotal,
-                queriesCompleted: args.queriesCompleted,
+                ...streamingL0QueryCounts(current.stages.l0Recall, args.queriesCompleted, args.queriesTotal),
                 candidatesRecalled: args.candidatesRecalled + sharedPoolRecalledCount,
                 ...(sharedPoolRecalledCount > 0 ? { sharedPoolRecalledCount } : {}),
                 canonicalUpserted: companyIds.length,
@@ -1030,8 +1031,7 @@ export function createStreamingDiscoveryActivities(deps: {
             l0Recall: {
               ...current.stages.l0Recall,
               status: current.stages.l0Recall.status === 'running' ? stageOutcome : current.stages.l0Recall.status,
-              queriesTotal: args.summary.queriesTotal,
-              queriesCompleted: args.summary.queriesCompleted,
+              ...streamingL0QueryCounts(current.stages.l0Recall, args.summary.queriesCompleted, args.summary.queriesTotal),
               candidatesRecalled: args.summary.rawCount,
               canonicalUpserted: args.summary.canonicalCount,
               completedAt: current.stages.l0Recall.completedAt ?? nowIso,
