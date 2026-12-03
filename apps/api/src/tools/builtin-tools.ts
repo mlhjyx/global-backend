@@ -157,7 +157,6 @@ export const searxngSearchTool: Tool<
     timeRange?: "day" | "week" | "month" | "year";
     pages?: number;
     page?: number;
-    requireComplete?: boolean;
   },
   SearxngSearchOutput
 > = {
@@ -223,7 +222,6 @@ export const searxngSearchTool: Tool<
           engines: input.engines,
           language: input.language,
           timeRange: input.timeRange,
-          requireComplete: input.requireComplete,
         },
         input.pages ?? 1,
         30_000,

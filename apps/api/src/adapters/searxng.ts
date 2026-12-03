@@ -29,8 +29,6 @@ export interface SearxQuery {
   timeRange?: 'day' | 'week' | 'month' | 'year'; // 新闻信号常用
   pageno?: number;
   safesearch?: 0 | 1 | 2;
-  /** Surface incomplete responses for callers making a negative admission decision. */
-  requireComplete?: boolean;
 }
 
 export interface SearxResult {
@@ -51,16 +49,6 @@ export interface SearxResponse {
   infoboxes: unknown[];
   numberOfResults: number;
 }
-
-type SearxJson = Partial<SearxResponse> & { unresponsive_engines?: unknown };
-
-function assertCompleteSearch(json: SearxJson): void {
-  if (!Array.isArray(json?.results) ||
-    (Array.isArray(json.unresponsive_engines) && json.unresponsive_engines.length > 0)) {
-    throw new Error('SEARXNG_SEARCH_RESULT_UNAVAILABLE');
-  }
-}
-
 
 import {
   positiveIntEnv,
@@ -113,8 +101,7 @@ export async function searxSearch(
     if (!res.ok) {
       throw new Error(`searxng ${res.status}: ${(await res.text()).slice(0, 200)}`);
     }
-    const json = (await res.json()) as SearxJson;
-    if (query.requireComplete) assertCompleteSearch(json);
+    const json = (await res.json()) as Partial<SearxResponse>;
     return {
       results: json.results ?? [],
       suggestions: json.suggestions ?? [],
@@ -144,7 +131,7 @@ export async function searxSearchPageNative(
   endpoint.pathname = `${endpoint.pathname.replace(/\/$/u, '')}/search`;
   endpoint.search = searchParams(query).toString();
   return getSearxngTenantSemaphore().withTenantSlot(workspaceId, async () => {
-    const json = await requestDiscoverySourceJson<SearxJson>(endpoint, {
+    const json = await requestDiscoverySourceJson<Partial<SearxResponse>>(endpoint, {
       source: 'SEARXNG', timeoutMs: SEARXNG_NATIVE_TIMEOUT_MS, headers: { Accept: 'application/json' },
     }, dispatch, async (url) => {
       // The private endpoint is deployment configuration. Query input contributes only URL parameters.
@@ -156,7 +143,6 @@ export async function searxSearchPageNative(
       if (!pin) throw new Error('SEARXNG_NATIVE_ENDPOINT_UNRESOLVED');
       return { url: endpoint, addresses, ip: pin.address, family: pin.family };
     });
-    if (query.requireComplete) assertCompleteSearch(json);
     if (!Array.isArray(json.results)) throw new Error('SEARXNG_NATIVE_RESPONSE_INVALID');
     const seen = new Set<string>();
     return json.results.filter((result) => {
@@ -195,7 +181,7 @@ export async function searxSearchPaged(
       resp = await searxSearch({ ...query, pageno: p }, timeoutMs, workspaceId, undefined, signal);
     } catch (error) {
       signal?.throwIfAborted();
-      if (query.requireComplete || (p === 1 && out.length === 0 && classifySearxngCooldownReason(error) !== null)) {
+      if (p === 1 && out.length === 0 && classifySearxngCooldownReason(error) !== null) {
         throw error;
       }
       break; // 某页失败则停止翻页，返回已得
