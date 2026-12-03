@@ -12,7 +12,8 @@ import type { ObjectiveCompanyProfile } from './shared-pool-recall.port';
 import type { EntityGraphFact } from '../../shared-facts/entity-graph-types';
 import type { ControlLink } from './buyer-group';
 
-type BuyerSourceStatus = 'verified' | 'checked_no_majority' | 'no_evidence' | 'unavailable' | 'deadline' | 'limit';
+type BuyerSourceStatus = 'verified' | 'foreign_control_without_website_group' | 'checked_no_majority' |
+  'no_evidence' | 'unavailable' | 'deadline' | 'limit';
 
 export type BuyerSourceStep = 'queue' | 'retainedPage' | 'home' | 'secondaryPage' |
   'registryReservation' | 'registryName' | 'pscFirst' | 'pscSecond' | 'pscThird' | 'resolve';
@@ -264,6 +265,8 @@ export interface BuyerWebsitePage extends CompanyOverviewPage {
   readonly title?: string;
   readonly legalText?: string;
   readonly links?: readonly import('./sales-page-links').SalesPageLink[];
+  /** Optional in-memory fallback for freshly read about pages. Only group verification calls it. */
+  readonly readGroupNarrative?: () => string;
 }
 
 const REGISTRATION = /\b(?:registered|incorporated) in (?:the )?([a-z][a-z ]{1,55})/giu;

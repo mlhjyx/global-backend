@@ -29,17 +29,19 @@ import { inspectPassiveDns, type PassiveDnsSummary } from '../providers/passive-
 import {
   extractHtmlChannelsAndLinks,
   extractJsonLdFacts,
-  extractVisibleBodyText, extractSalesPageText, extractCompanyAboutText,
+  extractVisibleBodyText, extractSalesPageText, extractCompanyAboutText, extractCompanyGroupNarrative,
   extractTitle,
   isPdfBodyContent,
   isSpaShellHtml,
   isThinHtmlPage,
+  MAX_VISIBLE_TEXT_CHARS,
   SPA_THIN_VISIBLE_TEXT_THRESHOLD,
   websiteLegalText,
   type JsonLdFacts,
 } from './raw-html-parser';
 import { readSalesPageLinks, type SalesPageLink } from './sales-page-links';
 import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profile/company-overview';
+import type { BuyerWebsitePage } from './buyer-qualification';
 import type { CrawlSingleflight } from './crawl-singleflight';
 
 export {
@@ -570,10 +572,9 @@ async function fetchSinglePageHtml(
 /** Fetch exactly the first-party search hit, without exploring other pages or rendering it. */
 export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreamingInput, url: string,
   mayMatchUrl: (url: string) => Promise<boolean>, companyPage?: 'home' | 'about',
-  buyerWebsite?: { timeoutMs: number; dohCache: DohAnswerCache }): Promise<(CompanyOverviewPage & {
+  buyerWebsite?: { timeoutMs: number; dohCache: DohAnswerCache }): Promise<(BuyerWebsitePage & {
     links: readonly SalesPageLink[];
     legalText: string;
-    title?: string;
   }) | null> {
   const allowed = (page: string) => companyWebsiteSource(page, input.domain) ? mayMatchUrl(page) : Promise.resolve(false);
   if (!await allowed(url)) return null;
@@ -593,11 +594,14 @@ export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreami
   const { finalUrl, text, ok, blocked } = response.data;
   if (!ok || blocked || !text || !fetchedAt || !finalUrl || !await allowed(finalUrl) ||
       isPdfBodyContent(text) || isWafStubHtml(text)) return null;
+  const excerpt = companyPage === 'about' ? extractCompanyAboutText(text) : extractSalesPageText(text);
   return {
-    url: finalUrl, text: companyPage === 'about' ? extractCompanyAboutText(text) : extractSalesPageText(text), fetchedAt,
+    url: finalUrl, text: excerpt, fetchedAt,
     links: readSalesPageLinks(text, finalUrl, companyPage === 'home'),
     legalText: websiteLegalText(text),
     title: extractTitle(text) ?? undefined,
+    ...(buyerWebsite && companyPage === 'about' && excerpt.length >= MAX_VISIBLE_TEXT_CHARS
+      ? { readGroupNarrative: () => extractCompanyGroupNarrative(text) } : {}),
   };
 }
 

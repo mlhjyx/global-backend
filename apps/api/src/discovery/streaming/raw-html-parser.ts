@@ -1,3 +1,4 @@
+import { parseHTML } from 'linkedom';
 import { isPdfDocumentUrl } from '../../adapters/pdf-url-guard';
 import { extractPublicContacts } from '../../adapters/contact-extractor';
 import {
@@ -14,7 +15,7 @@ export {
 } from '../../shared-facts';
 
 export const THIN_VISIBLE_TEXT_THRESHOLD = 200;
-const MAX_VISIBLE_TEXT_CHARS = 12_000;
+export const MAX_VISIBLE_TEXT_CHARS = 12_000;
 const MAX_ARRAY_ITEMS = 25;
 
 const ROLE_EMAIL_LOCAL_RE =
@@ -134,6 +135,31 @@ export function extractCompanyAboutText(html: string): string {
     .filter(Boolean).join('\n').slice(0, MAX_VISIBLE_TEXT_CHARS);
   // Keep the ordinary view too: some sites publish their narrative in divs instead of paragraphs.
   return [text, extractSalesPageText(html)].filter(Boolean).join('\n');
+}
+
+/** Bounded first-party narrative for group checks when the ordinary about excerpt was clipped. */
+export function extractCompanyGroupNarrative(html: string): string {
+  try {
+    const { document } = parseHTML(html);
+    const body = document.querySelector('body') ?? document;
+    for (const node of body.querySelectorAll(
+      'script, style, noscript, svg, template, nav, header, footer, aside, [role="navigation"], [role="menu"], [hidden], [aria-hidden="true"]',
+    )) node.remove();
+    const main = body.querySelector('main, [role="main"]') ?? body;
+    const blocks: string[] = [];
+    let remaining = MAX_VISIBLE_TEXT_CHARS;
+    for (const node of main.querySelectorAll('h1, h2, h3, h4, h5, h6, p')) {
+      const text = stripCookieBoilerplateText(node.textContent ?? '');
+      if (!text) continue;
+      blocks.push(text.slice(0, remaining));
+      remaining -= text.length + 1;
+      if (remaining <= 0) break;
+    }
+    return blocks.join('\n');
+  } catch {
+    // A malformed page can still provide the original excerpt and registry evidence.
+    return '';
+  }
 }
 
 export function extractSalesPageText(html: string): string {

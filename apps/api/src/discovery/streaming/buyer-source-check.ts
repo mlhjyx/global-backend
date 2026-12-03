@@ -154,11 +154,13 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     const groupBrandForReview = pages.map(page => websiteGroupBrandForReview(page, buyer, input.terms)).find(Boolean);
     const { foreignSignificantControl } = registryEvidence;
     const groupAffiliation = foreignSignificantControl ? websiteGroupAffiliation(pages, buyer, purchasingGroup) : undefined;
+    const websiteGroupEvidence = groupAffiliation || purchasingGroup || groupManufacturing || groupBrandForReview;
     const operator = websiteBuyerOperator(pages, source.domain, input.name, input.displayName);
     const hasEvidence = locations.length || purchasingGroup || groupManufacturing || groupBrandForReview ||
       chain.length || operator || foreignSignificantControl;
     return {
       status: websiteCheck === 'deadline' || registry === 'deadline' ? 'deadline'
+        : foreignSignificantControl && !websiteGroupEvidence ? 'foreign_control_without_website_group'
         : hasEvidence ? 'verified'
         : registry === 'no_unique_majority' ? 'checked_no_majority'
         : !pages.length || groupCheckUnavailable ? 'unavailable' : 'no_evidence',
