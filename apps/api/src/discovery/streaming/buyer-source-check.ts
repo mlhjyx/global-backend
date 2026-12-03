@@ -12,6 +12,7 @@ import { ukLegalNameKey } from './registry-binding';
 import { fetchSalesEvidencePage, type ExtractCompanyWebsiteStreamingInput } from './raw-http-extractor';
 import { ukRegistrationNumber } from './website-registration';
 import { isBuyerTermsPage } from './sales-page-links';
+import { websiteBuyerOperator } from './buyer-operator';
 import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
 import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 
@@ -129,12 +130,14 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
     const purchasingGroup = independentPurchasing ? undefined : branchFacts.find(fact => fact.purchasingGroup)?.purchasingGroup;
     const groupManufacturing = pages.map(page => websiteGroupMaker(page, buyer, input.terms, purchasingGroup, pages)).find(Boolean);
     const brand = controlledBrand(buyer, chain, input.terms);
+    const operator = websiteBuyerOperator(pages, source.domain, input.name, input.displayName);
     return {
       status: websiteCheck === 'deadline' || registry === 'deadline' ? 'deadline'
-        : locations.length || purchasingGroup || groupManufacturing || chain.length ? 'verified'
+        : locations.length || purchasingGroup || groupManufacturing || chain.length || operator ? 'verified'
         : !pages.length || groupCheckUnavailable ? 'unavailable' : 'no_evidence',
       locations, purchasingGroup, independentPurchasing, groupManufacturing, groupCheckUnavailable,
       websitePages: pages.map(page => ({ url: page.url, observedAt: page.fetchedAt })), websiteCheck, controllerCheck: registry,
+      ...(operator ? { operator } : {}),
       ...(chain.length ? { controlChain: [...chain] } : {}), ...(brand ? { controlledBrand: brand } : {}),
       timings: {
         ...timings,

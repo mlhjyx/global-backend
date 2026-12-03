@@ -14,6 +14,7 @@ import { hasPeerDomainExclusion } from '../discovery/streaming/fit-v3';
 import { recordBuyerBranches } from './streaming-buyer-branches';
 import { checkBuyerSources } from '../discovery/streaming/buyer-source-check';
 import { createBuyerSourceReview } from '../discovery/streaming/buyer-source-review';
+import { buyerRegistrableDomain } from '../discovery/streaming/buyer-operator';
 import { L1Stages, L1StageTimeout } from '../discovery/streaming/l1-stages';
 import type { Prisma } from '@prisma/client';
 import type { PrismaService } from '../prisma/prisma.service';
@@ -588,14 +589,22 @@ export async function processStreamingL1MicroBatchHelper(
       allowedEntries.push({ company, isImportedBuyer });
     }
     const runNames = new Set<string>();
+    const runDomains = new Map<string, Set<string>>();
     if (icp && targetsDistributors(icp) && allowedEntries.length) {
       const jobs = await tx.discoveryCompanyJob.findMany({ where: { workspaceId: args.workspaceId, runId: args.runId },
         select: { canonicalCompanyId: true } });
       const names = await tx.canonicalCompany.findMany({ where: { workspaceId: args.workspaceId,
-        id: { in: jobs.map(job => job.canonicalCompanyId) } }, select: { name: true } });
-      for (const c of names) runNames.add(normalizeCompanyName(c.name));
+        id: { in: jobs.map(job => job.canonicalCompanyId) } }, select: { name: true, domain: true } });
+      for (const c of names) {
+        runNames.add(normalizeCompanyName(c.name));
+        const root = buyerRegistrableDomain(c.domain);
+        if (!root || !c.domain) continue;
+        const hosts = runDomains.get(root) ?? new Set<string>();
+        hosts.add(c.domain);
+        runDomains.set(root, hosts);
+      }
     }
-    return { icp, allowedEntries, runNames, previous: [...previous.values()] };
+    return { icp, allowedEntries, runNames, runDomains, previous: [...previous.values()] };
   });
 
   if (!loaded.icp) throw new Error('STREAMING_L1_ICP_MISSING');
@@ -877,13 +886,17 @@ export async function processStreamingL1MicroBatchHelper(
         country: company.country, domain: effectiveDomain, products: candidate.profile.productTags,
         partnerBrands: candidate.profile.partnerBrands, summary: candidate.profile.summary };
       const hints = groupCheckHints(buyer, loaded.runNames);
+      const root = buyerRegistrableDomain(effectiveDomain);
+      const sameDomainBranch = root !== null &&
+        [...loaded.runDomains.get(root) ?? []].some(host => host !== effectiveDomain);
+      const priority = hints.priority || sameDomainBranch;
       const authorizeBuyerRead = () => deps.prisma.withWorkspace(args.workspaceId, async tx =>
         Boolean(await tx.discoveryRun.count({ where: { id: args.runId, workspaceId: args.workspaceId, status: 'RUNNING' } })) &&
         await companyMayUseExternalProcessing(tx, args.workspaceId, candidate.companyId));
       if (distributorIcp && !candidate.identityConflict && !hasPeerDomainExclusion(icp, candidate.profile.domain)) {
         const sharedWithoutLocalEvidence = prep.sharedFactHit && !candidate.verifiedRegistryCountry &&
           !candidate.locationEvidence?.length && ['distributor', 'wholesaler', 'retailer'].includes(candidate.profile.tradeRole);
-        const verifyLegal = sharedWithoutLocalEvidence ||
+        const verifyLegal = sameDomainBranch || sharedWithoutLocalEvidence ||
           Boolean(candidate.buyerCountryEvidence?.some(fact => fact.kind === 'tax'));
         const review = createBuyerSourceReview({
           workspaceId: args.workspaceId, signal: deps.cancellation,
@@ -892,7 +905,7 @@ export async function processStreamingL1MicroBatchHelper(
             source: { ...scope, signal, authorizeExternalAction: authorizeBuyerRead,
               homepageUrl: candidate.profile.homepageUrl ?? undefined, urlContentCache: deps.urlContentCache },
             ...buyer, number: companyRegistration(company.attributes), page: candidate.buyerPage ?? candidate.rawEvidence?.overviewPage,
-            verifyGroup: hints.priority, fetchCompanyPages: hints.priority || !candidate.page,
+            verifyGroup: hints.priority, fetchCompanyPages: priority || !candidate.page,
             retainedPages: extraction?.buyerPages, verifyLegal,
             reserveRegistry: () => deps.prisma.withWorkspace(args.workspaceId, tx =>
               reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_buyer_source')),
@@ -900,17 +913,17 @@ export async function processStreamingL1MicroBatchHelper(
           })),
         });
         buyerSourceReview = review;
-        if (hints.priority || verifyLegal) {
+        if (priority || verifyLegal) {
           prefetch = deps.prisma.withWorkspace(args.workspaceId, tx =>
             reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain,
-              'l1_buyer_prefetch', hints.priority)).then(allowed => {
+              'l1_buyer_prefetch', priority)).then(allowed => {
             if (allowed && !admission.aborted) review.startEarly();
           }).catch((error: unknown) => { stopOnControlError(error); });
         }
       }
       fitCandidate = {
         ...candidate,
-        checkWeakBranch: distributorIcp && hints.possibleBranch,
+        checkWeakBranch: distributorIcp && (hints.possibleBranch || sameDomainBranch),
         searchSales: (usedUrls, productGap) =>
           stages.measure('sales', () => searchSalesEvidence(scope, candidate.profile, icp, reserve, mayMatchUrl, usedUrls,
             navigation, productGap, qualificationTerms)),

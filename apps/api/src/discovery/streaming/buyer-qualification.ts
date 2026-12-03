@@ -24,6 +24,7 @@ export interface BuyerSourceStepTiming {
 
 export interface BuyerSourceEvidence {
   readonly status: BuyerSourceStatus;
+  readonly operator?: import('./buyer-operator').BuyerOperatorEvidence;
   readonly stopReason?: 'budget' | 'queue' | 'reading' | 'join';
   readonly timings?: Partial<Record<BuyerSourceStep, BuyerSourceStepTiming>>;
   readonly locations?: readonly CompanyLocationEvidence[];

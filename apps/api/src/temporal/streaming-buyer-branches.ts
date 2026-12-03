@@ -2,6 +2,7 @@ import type { Prisma } from '@prisma/client';
 import type { BuyerSourceEvidence } from '../discovery/streaming/buyer-qualification';
 import type { ControlLink } from '../discovery/streaming/buyer-group';
 import { samePurchasingCompany, type PurchasingGroupEvidence } from '../discovery/streaming/qualification-evidence';
+import { readBuyerOperator, sameRegistrableBuyer, type RegistrableBuyerMatch } from '../discovery/streaming/buyer-operator';
 import { appendRunEvent } from '../discovery/run2/run-events';
 
 interface Company { id: string; name: string; country: string | null; domain: string | null; attributes: unknown }
@@ -26,7 +27,7 @@ function identity(company: Company, source: unknown) {
     return stored && typeof subjectNumber === 'string' ? [{ ...stored, subjectNumber }] : [];
   }) : [];
   return { ...company, independentPurchasing: s.independentPurchasing === true,
-    purchasingGroup: storedGroup(s.purchasingGroup), controlChain };
+    purchasingGroup: storedGroup(s.purchasingGroup), controlChain, operator: readBuyerOperator(s.operator, company.domain) };
 }
 
 /** Called with the workspace/run row locked. The first match keeps its seat. A weak branch may arrive on either side. */
@@ -47,19 +48,27 @@ export async function recordBuyerBranches(tx: Prisma.TransactionClient, workspac
   const sources = new Map(events.map(e => record(e.payload)).filter(p => typeof p.companyId === 'string')
     .map(p => [String(p.companyId), p.buyerSource]));
   const candidate = identity(company, source);
-  const related = siblings.filter(other => samePurchasingCompany(candidate, identity(other, sources.get(other.id))));
-  const winner = related.find(other => verdicts.get(other.id) === 'match');
-  const link = (branch: Company, matchedCompanyId: string, evidence: unknown) => appendRunEvent(tx as never, {
-    workspaceId, runId, type: 'company_entered_stage', payload: { stage: 'l1_duplicate_buyer', companyId: branch.id,
-      matchedCompanyId, branchDomain: branch.domain, ...(evidence ? { buyerSource: evidence } : {}) },
-  });
-  if (winner) await link(company, winner.id, source);
+  const related = siblings.map(other => {
+    const subject = identity(other, sources.get(other.id));
+    const registration = sameRegistrableBuyer(candidate, subject);
+    return { other, registration, same: Boolean(registration) || samePurchasingCompany(candidate, subject) };
+  }).filter(relation => relation.same);
+  const winner = related.find(({ other }) => verdicts.get(other.id) === 'match');
+  const link = (branch: Company, matchedCompanyId: string, evidence: unknown, registration?: RegistrableBuyerMatch) =>
+    appendRunEvent(tx as never, {
+      workspaceId, runId, type: 'company_entered_stage', payload: { stage: 'l1_duplicate_buyer', companyId: branch.id,
+        matchedCompanyId, branchDomain: branch.domain,
+        ...(registration ? { sameRegistrableBuyer: registration } : {}),
+        ...(evidence ? { buyerSource: evidence } : {}),
+      },
+    });
+  if (winner) await link(company, winner.other.id, source, winner.registration);
   if (verdict === 'match') {
-    for (const branch of related.filter(other => verdicts.get(other.id) === 'weak')) {
+    for (const { other: branch, registration } of related.filter(({ other }) => verdicts.get(other.id) === 'weak')) {
       const result = await tx.discoveryCompanyJob.updateMany({ where: { workspaceId, runId,
         canonicalCompanyId: branch.id, verdictDeep: 'weak', lastErrorCode: null }, data: { lastErrorCode: 'L1_DUPLICATE_BUYER' } });
-      if (result.count) await link(branch, winner?.id ?? company.id, sources.get(branch.id));
+      if (result.count) await link(branch, winner?.other.id ?? company.id, sources.get(branch.id), winner ? undefined : registration);
     }
   }
-  return winner?.id;
+  return winner?.other.id;
 }
