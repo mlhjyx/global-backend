@@ -18,7 +18,7 @@ import {
   type CompanyOverviewPage, type CompanyWebsiteOverview,
 } from '../website-profile/company-overview';
 import { resolveRuntimePacks } from '../pack-runtime-bridge';
-import { supportsTargetSale, type BuyerSourceEvidence, type WebsiteProductFact } from './buyer-qualification';
+import { channelWeak, supportsTargetSale, type BuyerSourceEvidence, type WebsiteProductFact } from './buyer-qualification';
 import { salesPageHash } from '../../shared-facts/website-sales-evidence';
 import { tenantSalesStatements, type FitCitation } from './fit-evidence';
 
@@ -84,7 +84,11 @@ interface LegacyQualifyFitOutput {
   business_model_gate: string;
   reasons: string[];
   company_overview?: unknown;
+  independent_target_supply?: unknown;
 }
+
+const INDEPENDENT_SUPPLY_STATUSES = ['verified', 'unverified', 'not_offered'] as const;
+type IndependentSupplyStatus = (typeof INDEPENDENT_SUPPLY_STATUSES)[number];
 
 export interface FitV3Result extends FitJudgment {
   readonly rubricVersion: typeof FIT_V3_RUBRIC_VERSION;
@@ -95,9 +99,11 @@ export interface FitV3Result extends FitJudgment {
     readonly search?: Omit<import('./fit-evidence').SalesSearchOutcome, 'evidence' | 'page'>;
     readonly buyerSource?: BuyerSourceEvidence;
     readonly productFacts?: readonly WebsiteProductFact[];
+    readonly independentTargetSupply?: IndependentSupplyStatus;
   };
   readonly score: number;
   readonly companyOverview?: CompanyWebsiteOverview;
+  readonly independentTargetSupply?: IndependentSupplyStatus;
   readonly supportedSales?: {
     readonly citations: readonly import('./fit-evidence').FitCitation[];
     readonly productFacts: readonly WebsiteProductFact[];
@@ -449,7 +455,11 @@ export async function judgeCompanyFitV3(args: {
   readonly authorizeExternalAction?: () => Promise<boolean>;
   readonly icp: FitV3IcpContext;
   readonly company: FitV3CompanyEvidence;
-  readonly distributionReview?: { readonly terms: readonly string[]; readonly roleConflict: boolean };
+  readonly distributionReview?: {
+    readonly terms: readonly string[];
+    readonly roleConflict: boolean;
+    readonly verifyIndependentSupply?: boolean;
+  };
 }): Promise<FitV3Result> {
   if (hasPeerDomainExclusion(args.icp, args.company.domain)) {
     return {
@@ -469,10 +479,16 @@ export async function judgeCompanyFitV3(args: {
   const contract = getTask('discovery.qualify_fit')!;
   const page = prepareCompanyOverviewPage(args.company.overviewPage, args.company.domain);
   const salesPages = args.distributionReview ? prepareSalesProofPages(args.company) : [];
+  const verifyIndependentSupply = args.distributionReview?.verifyIndependentSupply === true;
   const evidenceInstructions = args.distributionReview?.roleConflict
     ? '这家公司有服务、制造或自有品牌的业务线索，核实目标品类是否作为独立商品供货。型号、在售目录、库存、报价或明确代理目标品类均可。应用案例、配件、仅维修和只嵌入其他产品的功能本身不证明独立供货。已有的销售和服务两种业务可以并存。请在理由中指出实际存在的产品、品牌与供货事实。'
     : '';
-  const system = buildFitV3SystemPrompt(args.icp, [contract.description, evidenceInstructions].filter(Boolean).join('\n'));
+  const independentSupplyInstructions = verifyIndependentSupply
+    ? '请独立填写 independent_target_supply。若同品类的实际商品目录、有明确对象的独立供货说明或授权可核实，填 verified。只有宽泛类目标题、设备功能、集成工程、维修或其他品类的商品售价时填 unverified。明确声明没有独立供货时填 not_offered。未核实时，本次分销商判定最高是 weak。'
+    : '';
+  const system = buildFitV3SystemPrompt(args.icp, [
+    contract.description, evidenceInstructions, independentSupplyInstructions,
+  ].filter(Boolean).join('\n'));
   const userPrompt = buildFitV3UserPrompt(args.company, salesPages);
   const prompt = page
     ? [
@@ -481,14 +497,20 @@ export async function judgeCompanyFitV3(args: {
       wrapUntrustedWebContent(page.url, page.text),
     ].join('\n\n')
     : userPrompt;
-  const schema = page ? {
+  const schema = page || verifyIndependentSupply ? {
     ...contract.outputSchema,
     properties: {
       ...asRecord(contract.outputSchema.properties),
       // Overview extraction is advisory. A malformed optional value must not enter the FIT
       // repair loop or consume an additional model request for an otherwise valid judgment.
-      company_overview: {},
+      ...(page ? { company_overview: {} } : {}),
+      ...(verifyIndependentSupply ? {
+        independent_target_supply: { type: 'string', enum: INDEPENDENT_SUPPLY_STATUSES },
+      } : {}),
     },
+    ...(verifyIndependentSupply ? {
+      required: [...asStrings(contract.outputSchema.required), 'independent_target_supply'],
+    } : {}),
   } : contract.outputSchema;
   const result = await executeStructuredTaskWithRuntime<LegacyQualifyFitOutput>(
     args.gateway,
@@ -534,7 +556,14 @@ export async function judgeCompanyFitV3(args: {
     ...(companyOverview ? { companyOverview } : {}),
     ...(result.durableReceipt ? { durableReceipt: result.durableReceipt as DurableExecutionReceipt } : {}),
   };
-  return args.distributionReview
-    ? { ...fit, supportedSales: groundSalesFacts(args.company, fit.fitReasons, args.distributionReview.terms, salesPages) }
-    : fit;
+  if (!args.distributionReview) return fit;
+  const supportedSales = groundSalesFacts(args.company, fit.fitReasons, args.distributionReview.terms, salesPages);
+  if (!verifyIndependentSupply) return { ...fit, supportedSales };
+  const independentTargetSupply: IndependentSupplyStatus =
+    out.independent_target_supply === 'verified' || out.independent_target_supply === 'not_offered'
+      ? out.independent_target_supply : 'unverified';
+  const resolved = independentTargetSupply === 'verified' ? fit
+    : channelWeak(fit, independentTargetSupply === 'not_offered'
+      ? '强判确认候选未独立供应目标品类商品。' : '强判尚未核实候选独立供应目标品类商品。');
+  return { ...resolved, independentTargetSupply, supportedSales };
 }

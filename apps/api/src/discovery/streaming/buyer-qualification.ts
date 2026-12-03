@@ -100,6 +100,10 @@ export function supportsTargetSale(citation: FitCitation, terms: readonly string
   return !directOfferRequired || !SERVICE_OR_COMPONENT.test(citation.quote) || DIRECT_OFFER.test(citation.quote);
 }
 
+export function supportsIndependentTargetSale(citation: FitCitation, terms: readonly string[]): boolean {
+  return DIRECT_OFFER.test(citation.quote) && supportsTargetSale(citation, terms, true);
+}
+
 export function statesOwnBrandOnly(text: string, terms: readonly string[]): boolean {
   return text.split(/(?<=[.!?])\s+|\n/u).some(sentence =>
     /\b(?:only|exclusively) (?:sell|sells|supply|supplies|offers?) (?:products? under )?(?:our|its) own brand\b|\b(?:sell|supply|offer) (?:only|exclusively) (?:our|its) own brand\b|仅销售自有品牌/iu.test(sentence) &&

@@ -14,7 +14,7 @@ import { hasProductTerm, readProductIntent } from '../product-intent';
 import { companyWebsiteSource } from '../website-profile/company-overview';
 import { hasTargetMarketEvidence, targetCountryCodes, type CompanyLocationEvidence } from './qualification-evidence';
 import { channelWeak, hasOwnBrandSignal, isCompanyBrand, riskyChannelRole, statesOwnBrandOnly,
-  supportsTargetSale, targetsDistributors, type BuyerSourceEvidence } from './buyer-qualification';
+  supportsIndependentTargetSale, supportsTargetSale, targetsDistributors, type BuyerSourceEvidence } from './buyer-qualification';
 import { getTask } from '../../ai-tasks/task-registry';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
@@ -215,7 +215,7 @@ function fitCacheFactHash(candidate: MicroBatchFitCandidate): string {
   // Exclude collection time and generated run/company IDs, which do not affect the verdict.
   const raw = candidate.rawEvidence;
   return createHash('sha256').update(JSON.stringify(canonicalizeForHash({
-    version: 'fit-evidence-v7', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
+    version: 'fit-evidence-v8', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
     fast: buildMicroBatchFitUserPrompt([{ ...candidate, currentEvidence: [], historicalEvidence: [] }]),
     strong: raw && { ...raw, id: undefined, overviewPage: raw.overviewPage && {
       url: raw.overviewPage.url, text: raw.overviewPage.text,
@@ -702,10 +702,12 @@ export async function runMicroBatchStreamingFit(
           citations.push(...search.evidence.map((e): FitCitation => ({ ...e, source, tenantOnly: true })));
         }
         const evidenceRequired = roleConflict || ungroundedMatch;
-        const confirmedSupply = citations.some(citation => supportsTargetSale(citation, distributionTerms, roleConflict)) ||
-          hasDistributorCatalogue([...salesPages, ...(search?.page ? [search.page] : [])], p.domain, distributionTerms);
+        const catalogue = hasDistributorCatalogue([...salesPages, ...(search?.page ? [search.page] : [])], p.domain, distributionTerms);
+        const confirmedSupply = catalogue || citations.some(citation => supportsTargetSale(citation, distributionTerms, roleConflict));
+        const verifyIndependentSupply = evidenceEligible && roleConflict && p.tradeRole === 'service_provider' &&
+          !catalogue && !citations.some(citation => supportsIndependentTargetSale(citation, distributionTerms));
         if (evidenceEligible && fastVerdict === 'match' && evidenceRequired &&
-            (!confirmedSupply || ownBrand || p.ownManufacturing || manufacturingCodes.length > 0)) {
+            (verifyIndependentSupply || !confirmedSupply || ownBrand || p.ownManufacturing || manufacturingCodes.length > 0)) {
           needsEscalation = true;
         }
         if (needsEscalation) {
@@ -727,7 +729,7 @@ export async function runMicroBatchStreamingFit(
               salesPages: [...(search?.page ? [search.page] : []), ...(entry.candidate.rawEvidence?.salesPages ?? [])],
               partnerBrands: p.partnerBrands,
             },
-            ...(channelIcp ? { distributionReview: { terms: distributionTerms, roleConflict } } : {}),
+            ...(channelIcp ? { distributionReview: { terms: distributionTerms, roleConflict, verifyIndependentSupply } } : {}),
           });
           finalResult = await strongReviewSlots.withTenantSlot(input.workspaceId, () => {
             const wire = performance.now();
@@ -780,6 +782,7 @@ export async function runMicroBatchStreamingFit(
         finalResult = { ...finalResult, evidenceAudit: {
           basis: entry.candidate.basis ?? 'current_page', citations: finalResult.supportedSales?.citations ?? citations,
           ...(finalResult.supportedSales?.productFacts.length ? { productFacts: finalResult.supportedSales.productFacts } : {}),
+          ...(finalResult.independentTargetSupply ? { independentTargetSupply: finalResult.independentTargetSupply } : {}),
           ...(entry.candidate.page ? { page: entry.candidate.page } : {}),
           ...(search ? { search: { status: search.status, ...(search.query ? { query: search.query } : {}),
             ...(search.hitUrl ? { hitUrl: search.hitUrl } : {}) } } : {}),

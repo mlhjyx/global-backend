@@ -774,6 +774,7 @@ export async function processStreamingL1MicroBatchHelper(
             })),
             fitSearch: fit.evidenceAudit.search ?? null,
             ...(fit.evidenceAudit.productFacts ? { fitProductFacts: fit.evidenceAudit.productFacts } : {}),
+            ...(fit.evidenceAudit.independentTargetSupply ? { independentTargetSupply: fit.evidenceAudit.independentTargetSupply } : {}),
             ...(buyerSource ? { buyerSource } : {}),
           } : {}),
           escalated: item.escalated,
