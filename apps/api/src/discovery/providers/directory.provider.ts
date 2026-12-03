@@ -683,7 +683,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           prompt: `目标画像（仅用于相关性判断，禁止照抄进字段）：${JSON.stringify({
             filters: query.filters,
             keywords: query.keywords,
-          }).slice(0, 3200)}\n保持页面成员原顺序，先抽查前八个成员。website 填该成员卡片明确列出的外站官网，包括公司名或 Visit Website 上的链接；站内成员详情仅填 detail_url，无官网就省略 website。逐个成员只引用页面中与该公司直接关联的产品、销售角色及所在地。product_evidence 与 sales_role_evidence 都是网页中不含个人姓名或联系方式的公司级原文，缺失就省略。仅当该成员的产品明确不符，或页面明确表明它没有所需销售角色时，才写 product_mismatch_evidence 或 sales_role_mismatch_evidence，并引用该成员的公司级原文。证据缺失、兼营维修或产品译名不确定时省略不符字段。所在地只抽取公开的城市、地区、国家。禁止将协会主题、名录主办方信息或市场过滤值填为成员证据。\n\n名录页文本（URL: ${url}）：\n${wrapUntrustedWebContent(url, text)}`,
+          }).slice(0, 3200)}\n保持页面成员原顺序，完整抽取当前页列出的所有公司成员，不要只抽前几家或提前截断。website 填该成员卡片明确列出的外站官网，包括公司名或 Visit Website 上的链接；站内成员详情仅填 detail_url，无官网就省略 website。逐个成员只引用页面中与该公司直接关联的产品、销售角色及所在地。product_evidence 与 sales_role_evidence 都是网页中不含个人姓名或联系方式的公司级原文，缺失就省略。仅当该成员的产品明确不符，或页面明确表明它没有所需销售角色时，才写 product_mismatch_evidence 或 sales_role_mismatch_evidence，并引用该成员的公司级原文。证据缺失、兼营维修或产品译名不确定时省略不符字段。所在地只抽取公开的城市、地区、国家。禁止将协会主题、名录主办方信息或市场过滤值填为成员证据。\n\n名录页文本（URL: ${url}）：\n${wrapUntrustedWebContent(url, text)}`,
           system: withUntrustedWebContentGuard(contract?.description),
           model: contract?.model,
           signal: ctx.signal,

@@ -233,31 +233,45 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     query: CompanyDiscoveryQuery,
     explored: readonly ModelWebSearchCandidate[],
     hits: readonly WebSearchToolHit[],
+    knownDomains: ReadonlySet<string>,
   ): string {
     const market = this.marketHint(query);
+    const freshExplored = explored.filter((c) => {
+      const dom = normalizeDomain(c.domain);
+      return !dom || !knownDomains.has(dom);
+    });
     const evidence = hits
-      .filter((hit) => /^https:\/\//u.test(hit.url))
-      .slice(0, 80)
+      .filter((hit) => {
+        if (!/^https:\/\//u.test(hit.url)) return false;
+        const host = hostOf(hit.url);
+        return !host || !knownDomains.has(host);
+      })
+      .slice(0, 120)
       .map((hit) => `- ${hit.url}${hit.title ? ` — ${hit.title.slice(0, 120)}` : ''}`)
       .join('\n');
+    const knownList = [...knownDomains].slice(0, 80);
     return [
       `目标客户画像：${this.icpText(query)}`,
       market ? `目标市场：${market}` : '',
+      knownList.length > 0
+        ? `前序来源已接收域名（请勿重复输出）：${knownList.join(', ')}${knownDomains.size > knownList.length ? ' 等' : ''}`
+        : '',
       '',
-      '探索阶段候选（仅供参考，逐条核对后决定去留）：',
+      '探索阶段候选（仅供参考，逐条核对后决定去留，保留 query 字段）：',
       JSON.stringify(
-        explored.map((c) => ({
+        freshExplored.map((c) => ({
           companyName: c.companyName,
           domain: c.domain,
           countryCode: c.countryCode,
           evidenceUrls: c.evidenceUrls,
+          query: c.query,
         })),
-      ).slice(0, 4000),
+      ).slice(0, 10_000),
       '',
       '实际检索结果证据（只允许报告出现在这里、或出现在探索候选证据里的公司）：',
       wrapUntrustedWebContent('web-search-hits', evidence),
       '',
-      '只输出满足任务契约的 JSON；无法从上述证据确认的公司直接略过。',
+      '只输出满足任务契约的 JSON；无法从上述证据确认或已在前序来源中存在的公司直接略过。',
     ]
       .filter((line) => line !== '')
       .join('\n');
@@ -273,6 +287,16 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     }
     const gateway = this.deps.gateway;
     const maxCandidates = Math.min(50, Math.max(1, Math.trunc(query.limit ?? 20)));
+    const known = new Set<string>();
+    for (const domain of opts?.knownDomains ?? []) {
+      const normalized = normalizeDomain(domain);
+      if (normalized) known.add(normalized);
+    }
+    for (const extId of opts?.knownExternalIds ?? []) {
+      const stripped = extId.startsWith(`${PROVIDER_KEY}:`) ? extId.slice(PROVIDER_KEY.length + 1) : extId;
+      const normalized = normalizeDomain(stripped);
+      if (normalized) known.add(normalized);
+    }
 
     // ── 1. 探索环：模型规划检索词，经 ToolBroker 执行搜索（回执为 auxiliary）──
     const hits: WebSearchToolHit[] = [];
@@ -314,11 +338,12 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
           icp: [
             this.icpText(query),
             ...(categories.length ? [
-              `每条检索用一个短产品词和一种买家角色。第一组用常见品类加买家角色（品类：${categories.join('、')}），后续可按实际产品细分。`,
+              `每条检索用一个短产品词和一种买家角色。第一组用常见品类加买家角色（品类：${categories.join('、')}），后续可按目标国次级地区、细分品类或授权经销词补充检索。`,
             ] : []),
           ].join('；'),
           ...(this.marketHint(query) ? { market: this.marketHint(query) } : {}),
           maxCandidates,
+          ...(known.size > 0 ? { knownDomains: [...known] } : {}),
         },
       );
       if (loop === null) {
@@ -327,7 +352,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       }
       explored = loop.candidates;
       console.log(
-        `[model_web_search] explore: hits=${hits.length} candidates=${explored.length}`,
+        `[model_web_search] explore: hits=${hits.length} candidates=${explored.length} known=${known.size}`,
       );
     } catch (error) {
       if (isExecutionControlError(error)) throw error;
@@ -352,7 +377,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
         gateway,
         {
           task: SEARCH_TASK,
-          prompt: this.confirmationPrompt(query, explored, hits),
+          prompt: this.confirmationPrompt(query, explored, hits, known),
           system: withUntrustedWebContentGuard(contract?.description),
           ...(contract?.model ? { model: contract.model } : {}),
           schema: contract?.outputSchema ?? { required: ['candidates'] },
@@ -429,11 +454,13 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     const records: ProviderCompanyRecord[] = [];
     const seen = new Set<string>();
     // 逐阶段丢弃计数（2026-11-11 run 7968cccd：confirm 有候选而入库 0，缺观测无法定位环节）。
-    const dropped = { domain: 0, blockedOrSeen: 0, name: 0, noEvidence: 0 };
+    const dropped = { domain: 0, blockedOrSeen: 0, known: 0, name: 0, noEvidence: 0 };
     for (const candidate of confirmed) {
+      if (records.length >= maxCandidates) break;
       const candidateDomain = normalizeDomain(candidate?.domain);
       // 结构输出只受长度约束，域名形态在这里再做一次落地校验（法域名 + 非空公司名）。
       if (!candidateDomain || !DOMAIN_RE.test(candidateDomain)) { dropped.domain += 1; continue; }
+      if (known.has(candidateDomain)) { dropped.known += 1; continue; }
       if (seen.has(candidateDomain) || blocked.has(candidateDomain)) { dropped.blockedOrSeen += 1; continue; }
       const name = typeof candidate.companyName === 'string' ? candidate.companyName.trim() : '';
       if (!name) { dropped.name += 1; continue; }
@@ -444,6 +471,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       const primaryHost = hostOf(evidenceUrls[0]);
       if (!primaryHost || !DOMAIN_RE.test(primaryHost)) { dropped.noEvidence += 1; continue; }
       const domain = primaryHost;
+      if (known.has(domain)) { dropped.known += 1; continue; }
       if (seen.has(domain) || blocked.has(domain)) { dropped.blockedOrSeen += 1; continue; }
       seen.add(domain);
       seen.add(candidateDomain);
