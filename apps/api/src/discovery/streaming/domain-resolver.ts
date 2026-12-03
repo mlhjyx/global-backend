@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { STREAMING_L1_REGISTRY_DOMAIN_LOOKUP_MS, STREAMING_L1_REGISTRY_PROFILE_MS } from '../../execution-limits/streaming-l1-limits';
 import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
 import { inactiveDomainLookupCompany, reconcileWebsiteRegistry, type BoundCompany, type RegistryUnverifiedReason } from './registry-binding';
@@ -9,7 +10,11 @@ import { isExecutionControlError } from '../../execution-budget/execution-contro
 import type { HttpFirstCachePort } from '../../adapters/http-first-fetch';
 import { SearxngLookupUnavailable } from '../../adapters/searxng';
 import {
-  DomainLookupTimer, L1_DOMAIN_LOOKUP_TIMEOUT, type DomainLookupOutcome, type ObserveDomainLookupPhase,
+  DomainLookupTimer,
+  L1_DOMAIN_LOOKUP_TIMEOUT,
+  type DomainLookupOutcome,
+  type ObserveDomainLookupPhase,
+  type SearchSummaryUnavailableDiagnostic,
 } from '../../runtime/domain-lookup-timing';
 import type { PrismaService } from '../../prisma/prisma.service';
 import type { ExecutionBroker } from '../../tools/tool-contract';
@@ -416,6 +421,8 @@ export async function resolveMissingCompanyDomain(input: {
   deferBinding?: boolean;
   verifyProposedDomain?: boolean;
   observeLookup?: ObserveDomainLookupPhase;
+  remainingLookupMs?: () => number;
+  onTransientRetry?: (reason: string | undefined) => void;
 }): Promise<{ domain: string | null; source: MissingDomainResolutionSource }> {
   const packContext: DomainResolverPackContext = {
     country: input.company.country,
@@ -463,31 +470,63 @@ export async function resolveMissingCompanyDomain(input: {
     return { domain: null, source: 'none' };
   }
 
-  let results: SearchResultCandidate[];
-  try {
-    const response = await input.broker.invoke<
-      { q: string; categories?: string[] },
-      { results?: SearchResultCandidate[] }
-    >(
-      'searxng.search',
-      { q: query, categories: ['general'] },
-      {
-        workspaceId: input.workspaceId,
-        signal: input.signal,
-        taskContractId: 'discovery.extract_company',
-        correlationId: `${input.runId}:${input.companyId}:l05-domain`,
-        purpose: ['discovery'],
-        runId: input.runId,
-        ...(input.observeLookup ? { onDomainLookupPhase: input.observeLookup } : {}),
-        ...(input.authorizeExternalAction ? { authorizeExternalAction: input.authorizeExternalAction } : {}),
-      },
-    );
-    results = Array.isArray(response.data?.results) ? response.data.results : [];
-  } catch (error) {
-    if (shouldRethrowBrokerError(error)) throw error;
-    input.signal?.throwIfAborted();
-    if (input.verifyProposedDomain && !(error instanceof ToolPolicyDenied)) throw error;
-    return { domain: null, source: 'none' };
+  let results: SearchResultCandidate[] = [];
+  let retryTimeoutLimitSec: number | undefined;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const response = await input.broker.invoke<
+        { q: string; categories?: string[]; timeoutLimitSec?: number },
+        { results?: SearchResultCandidate[] }
+      >(
+        'searxng.search',
+        {
+          q: query,
+          categories: ['general'],
+          ...(attempt > 0 && retryTimeoutLimitSec !== undefined
+            ? { timeoutLimitSec: retryTimeoutLimitSec }
+            : {}),
+        },
+        {
+          workspaceId: input.workspaceId,
+          signal: input.signal,
+          taskContractId: 'discovery.extract_company',
+          correlationId: `${input.runId}:${input.companyId}:l05-domain${attempt > 0 ? ':retry1' : ''}`,
+          purpose: ['discovery'],
+          runId: input.runId,
+          ...(input.observeLookup ? { onDomainLookupPhase: input.observeLookup } : {}),
+          ...(input.authorizeExternalAction ? { authorizeExternalAction: input.authorizeExternalAction } : {}),
+        },
+      );
+      results = Array.isArray(response.data?.results) ? response.data.results : [];
+      break;
+    } catch (error) {
+      if (shouldRethrowBrokerError(error)) throw error;
+      input.signal?.throwIfAborted();
+      if (error instanceof SearxngLookupUnavailable) {
+        if (error.kind === 'unavailable') {
+          if (input.verifyProposedDomain) throw error;
+          return { domain: null, source: 'none' };
+        }
+        const remainingMs = input.remainingLookupMs?.();
+        const canRetry =
+          error.kind === 'transient' &&
+          attempt === 0 &&
+          (remainingMs === undefined || remainingMs >= 4_000);
+        if (canRetry) {
+          retryTimeoutLimitSec =
+            remainingMs !== undefined
+              ? Number(Math.min(3.5, (remainingMs - 500) / 1_000).toFixed(2))
+              : 3.5;
+          input.onTransientRetry?.(error.upstreamReason ?? error.message);
+          input.observeLookup?.('local');
+          await delay(500, undefined, { signal: input.signal });
+          continue;
+        }
+        throw error;
+      }
+      if (input.verifyProposedDomain && !(error instanceof ToolPolicyDenied)) throw error;
+      return { domain: null, source: 'none' };
+    }
   }
 
   input.signal?.throwIfAborted();
@@ -576,40 +615,70 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     input.prisma.withWorkspace(input.workspaceId, (tx) =>
       companyMayUseExternalProcessing(tx, input.workspaceId, input.companyId),
     );
-  const lookupTimer = verifyProposedDomain ? new DomainLookupTimer() : undefined;
-  const resolve = (signal?: AbortSignal) => resolveMissingCompanyDomain({
-    signal,
-    deferBinding: true,
-    verifyProposedDomain,
-    broker: input.broker,
-    prisma: input.prisma,
-    workspaceId: input.workspaceId,
-    companyId: input.companyId,
-    runId: input.runId,
-    company: input.company,
-    industries: input.industries,
-    authorizeExternalAction,
-    observeLookup: lookupTimer?.observe,
-  });
-  const timedResolve = (signal?: AbortSignal) => withFetchDeadline(signal, verifyProposedDomain ? STREAMING_L1_REGISTRY_DOMAIN_LOOKUP_MS : 7_000, resolve);
+  const needsDomainLookup = !normalizeCompanyDomain(input.company.domain);
+  const lookupBudgetMs = verifyProposedDomain ? STREAMING_L1_REGISTRY_DOMAIN_LOOKUP_MS : 7_000;
+  const lookupTimer = verifyProposedDomain || needsDomainLookup ? new DomainLookupTimer() : undefined;
+  let emitLookupTiming = verifyProposedDomain;
+  const timedResolve = (signal?: AbortSignal) => {
+    const attemptStarted = performance.now();
+    return withFetchDeadline(signal, lookupBudgetMs, (innerSignal) =>
+      resolveMissingCompanyDomain({
+        signal: innerSignal,
+        deferBinding: true,
+        verifyProposedDomain,
+        broker: input.broker,
+        prisma: input.prisma,
+        workspaceId: input.workspaceId,
+        companyId: input.companyId,
+        runId: input.runId,
+        company: input.company,
+        industries: input.industries,
+        authorizeExternalAction,
+        observeLookup: lookupTimer?.observe,
+        remainingLookupMs: () => lookupBudgetMs - (performance.now() - attemptStarted),
+        onTransientRetry: (reason) => lookupTimer?.markUpstreamTransient(reason),
+      }),
+    );
+  };
   let resolved: Awaited<ReturnType<typeof resolveMissingCompanyDomain>>;
   let lookupOutcome: DomainLookupOutcome = 'failed';
   try {
     resolved = await (input.stages ? input.stages.run('domain', timedResolve, false) : timedResolve());
+    lookupTimer?.clearUpstreamTransient();
     lookupOutcome = resolved.domain ? 'resolved' : 'unresolved';
   } catch (error) {
-    if (error instanceof SearxngLookupUnavailable) lookupOutcome = 'unavailable';
-    if (!(error instanceof WebsiteDeadline)) throw error;
-    if (lookupTimer) {
-      if (!lookupTimer.inSearchWait) throw new L1StageTimeout('domain');
-      lookupOutcome = 'deadline';
-      return { ...empty, domain: null, domainResolutionSource: 'none',
-        evidenceLimit: 'DOMAIN_UNRESOLVED', domainLookupTimedOut: true };
+    if (error instanceof SearxngLookupUnavailable) {
+      if (error.kind === 'transient') {
+        lookupOutcome = 'deadline';
+        lookupTimer?.markUpstreamTransient(error.upstreamReason ?? error.message);
+        emitLookupTiming = true;
+        return { ...empty, domain: null, domainResolutionSource: 'none',
+          evidenceLimit: 'DOMAIN_UNRESOLVED', domainLookupTimedOut: true };
+      }
+      if (!verifyProposedDomain && error.kind === 'unavailable') {
+        lookupTimer?.clearUpstreamTransient();
+        lookupOutcome = 'unresolved';
+        resolved = { domain: null, source: 'none' };
+      } else {
+        lookupTimer?.clearUpstreamTransient();
+        lookupOutcome = 'unavailable';
+        emitLookupTiming = true;
+        throw error;
+      }
+    } else {
+      if (!(error instanceof WebsiteDeadline)) throw error;
+      if (lookupTimer && (verifyProposedDomain || lookupTimer.hasUpstreamTransient)) {
+        if (!lookupTimer.inSearchWait) throw new L1StageTimeout('domain');
+        lookupOutcome = 'deadline';
+        emitLookupTiming = true;
+        return { ...empty, domain: null, domainResolutionSource: 'none',
+          evidenceLimit: 'DOMAIN_UNRESOLVED', domainLookupTimedOut: true };
+      }
+      resolved = { domain: null, source: 'none' };
     }
-    resolved = { domain: null, source: 'none' };
   } finally {
     const timing = lookupTimer?.finish(lookupOutcome);
-    if (input.stages) input.stages.domainLookup = timing;
+    if (input.stages && emitLookupTiming) input.stages.domainLookup = timing;
   }
   const effectiveDomain = resolved.domain;
   if (!effectiveDomain) return { ...empty, domain: null, domainResolutionSource: resolved.source, evidenceLimit: 'DOMAIN_UNRESOLVED' };
@@ -715,8 +784,12 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
         evidenceLimit: 'SHARED_FACTS_FALLBACK', fallbackText: summary, boundCompany, sharedFactHit: true };
       let text = '';
       try {
-        const result = await withFetchDeadline(input.stages?.cancellation, withinWebsiteBudget(4_000), (signal) => input.broker.invoke<
-          { q: string; summaryDomain: string }, { results: SearchResultCandidate[] }>('searxng.search', { summaryDomain: effectiveDomain, q: 'site:' + effectiveDomain + ' ' + input.company.name.slice(0, 160) },
+        const summaryBudgetMs = withinWebsiteBudget(4_000);
+        const timeoutLimitSec = Number(Math.min(3.5, Math.max(0.5, summaryBudgetMs / 1_000)).toFixed(2));
+        const result = await withFetchDeadline(input.stages?.cancellation, summaryBudgetMs, (signal) => input.broker.invoke<
+          { q: string; summaryDomain: string; timeoutLimitSec: number }, { results: SearchResultCandidate[] }>(
+          'searxng.search',
+          { summaryDomain: effectiveDomain, q: 'site:' + effectiveDomain + ' ' + input.company.name.slice(0, 160), timeoutLimitSec },
           { workspaceId: input.workspaceId, runId: input.runId, correlationId: input.companyId + ':l1-summary',
             taskContractId: 'discovery.extract_company', purpose: 'discovery', authorizeExternalAction, signal }));
         text = (result.data.results ?? []).filter(r => isCompanyWebsitePageUrl(r.url, effectiveDomain)).slice(0, 3)
@@ -725,6 +798,26 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       } catch (err) {
         input.stages?.cancellation?.throwIfAborted();
         if (shouldRethrowBrokerError(err)) throw err;
+        const diagnostic: SearchSummaryUnavailableDiagnostic = {
+          kind: err instanceof SearxngLookupUnavailable
+            ? err.kind
+            : err instanceof WebsiteDeadline
+              ? 'timeout'
+              : 'unavailable',
+          reason: (err instanceof SearxngLookupUnavailable
+            ? (err.upstreamReason ?? err.message)
+            : err instanceof Error
+              ? err.message
+              : String(err)
+          ).slice(0, 160),
+        };
+        if (input.stages) input.stages.summarySearchUnavailable = diagnostic;
+        console.warn('[streaming-l1] search summary fallback unavailable', {
+          runId: input.runId,
+          companyId: input.companyId,
+          kind: diagnostic.kind,
+          reason: diagnostic.reason,
+        });
       }
       return { ...empty, domain: resolved.source === 'existing' ? effectiveDomain : null, domainResolutionSource: resolved.source,
         boundCompany, evidenceLimit: text ? 'SEARCH_SUMMARY' : 'WEBSITE_UNAVAILABLE', fallbackText: text };

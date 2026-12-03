@@ -1,5 +1,5 @@
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
-import type { DomainLookupTiming } from '../../runtime/domain-lookup-timing';
+import type { DomainLookupTiming, SearchSummaryUnavailableDiagnostic } from '../../runtime/domain-lookup-timing';
 
 type TimedStage = 'domain' | 'fetch' | 'extract';
 
@@ -19,6 +19,7 @@ const COMPANY_BUDGET_MULTIPLIER = 2.5;
  */
 export class L1Stages {
   domainLookup?: DomainLookupTiming;
+  summarySearchUnavailable?: SearchSummaryUnavailableDiagnostic;
   readonly ms = { permit: 0, domain: 0, fetch: 0, registry: 0, extract: 0, ready: 0, quickPermit: 0, quick: 0, sales: 0, buyerEvidence: 0, strongPermit: 0, strong: 0, writeback: 0 };
   readonly retries = { domain: 0, fetch: 0, extract: 0 };
   private budgetStartedAt: number | undefined;

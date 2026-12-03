@@ -1,6 +1,8 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import type { WebsiteSalesEvidence } from '../../shared-facts/website-sales-evidence';
 import { captureSalesEvidence } from '../../shared-facts/website-sales-evidence';
 import type { SearxngSearchOutput } from '../../tools/builtin-tools';
+import { SearxngLookupUnavailable } from '../../adapters/searxng';
 import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/budget-store';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import { companyWebsiteSource, extractCompanyWebsiteOverview, type CompanyOverviewPage } from '../website-profile/company-overview';
@@ -239,15 +241,32 @@ export async function searchSalesEvidence(input: ExtractCompanyWebsiteStreamingI
     return false;
   };
   try {
-    return await withFetchDeadline(input.signal, 16_000, async signal => {
+    const salesDeadlineMs = 16_000;
+    const salesStartedAt = performance.now();
+    return await withFetchDeadline(input.signal, salesDeadlineMs, async signal => {
       const scope = { ...input, signal };
       const lookup = async () => {
-        const response = await input.broker.invoke<{ q: string; summaryDomain: string; pages: number }, SearxngSearchOutput>(
-          'searxng.search', { q: query, summaryDomain: p.domain, pages: 1 }, {
-            workspaceId: input.workspaceId, runId: input.runId, correlationId: input.runId + ':' + input.companyId + ':fit-role-search',
-            taskContractId: 'discovery.extract_company', purpose: 'discovery', signal,
-            artifactSubject: { subjectType: 'company', subjectId: input.companyId }, authorizeExternalAction: input.authorizeExternalAction,
-          });
+        let response: { data: SearxngSearchOutput };
+        for (let attempt = 0; ; attempt += 1) {
+          try {
+            response = await input.broker.invoke<{ q: string; summaryDomain: string; pages: number }, SearxngSearchOutput>(
+              'searxng.search', { q: query, summaryDomain: p.domain, pages: 1 }, {
+                workspaceId: input.workspaceId, runId: input.runId,
+                correlationId: input.runId + ':' + input.companyId + ':fit-role-search' + (attempt > 0 ? ':retry1' : ''),
+                taskContractId: 'discovery.extract_company', purpose: 'discovery', signal,
+                artifactSubject: { subjectType: 'company', subjectId: input.companyId }, authorizeExternalAction: input.authorizeExternalAction,
+              });
+            break;
+          } catch (error) {
+            signal.throwIfAborted();
+            const remainingMs = salesDeadlineMs - (performance.now() - salesStartedAt);
+            if (error instanceof SearxngLookupUnavailable && error.kind === 'transient' && attempt === 0 && remainingMs >= 5_000) {
+              await delay(500, undefined, { signal });
+              continue;
+            }
+            throw error;
+          }
+        }
         const hits = response.data.results.filter(result => newSalesPage(result.url))
           .map(result => ({ url: result.url, score: productPageScore({ url: result.url, label: result.title ?? '' }, terms) }));
         if (productGap) hits.sort((a, b) => b.score - a.score);

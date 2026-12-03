@@ -35,6 +35,7 @@ import {
 import { getTask } from '../../ai-tasks/task-registry';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import type { SearxngSearchOutput } from '../../tools/builtin-tools';
+import { SearxngLookupUnavailable } from '../../adapters/searxng';
 import type { SearchProviderOutput } from '../../tools/search-provider-tools';
 import { resolveBraveSearchApiKey, resolveSerperApiKey } from '../../adapters/search-providers';
 import { fuseSearchEngineHits, type RankedSearchHit, type SearchSourceBucket } from '../cross-source-fusion';
@@ -486,6 +487,10 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         countDirectorySkip(skips, result.reason.code);
       } else if (signal.aborted || isExecutionControlError(result.reason)) {
         throw result.reason;
+      } else if (result.reason instanceof SearxngLookupUnavailable) {
+        this.log(
+          `${source}.search upstream unavailable (kind=${result.reason.kind}, reason=${(result.reason.upstreamReason ?? result.reason.message).slice(0, 120)})`,
+        );
       } else {
         this.log(`${source}.search unavailable`);
       }

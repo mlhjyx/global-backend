@@ -389,7 +389,12 @@ async function extractSingleCompanyForMicroBatch(params: {
       // Release the HTTP fetch slot as soon as website extraction completes so LLM calls
       // do not hold network concurrency slots.
       releaseFetch();
-      await recordL1DomainLookup(deps.prisma, { workspaceId, runId, companyId: company.id }, stages.domainLookup);
+      await recordL1DomainLookup(
+        deps.prisma,
+        { workspaceId, runId, companyId: company.id },
+        stages.domainLookup,
+        stages.summarySearchUnavailable,
+      );
     }
 
     if (resolved.duplicate) return null;

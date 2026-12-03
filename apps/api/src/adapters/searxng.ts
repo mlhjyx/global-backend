@@ -30,6 +30,8 @@ export interface SearxQuery {
   timeRange?: 'day' | 'week' | 'month' | 'year'; // 新闻信号常用
   pageno?: number;
   safesearch?: 0 | 1 | 2;
+  /** 可选：向 SearXNG 传递单次查询秒级上限（`?timeout_limit=`），避免客户端取消后容器阻塞线程空等。 */
+  timeoutLimitSec?: number;
 }
 
 export interface SearxResult {
@@ -44,14 +46,119 @@ export interface SearxResult {
   longitude?: number;
 }
 
+export type SearxUnresponsiveEngine = readonly [engine: string, reason: string];
+
 export interface SearxResponse {
   results: SearxResult[];
   suggestions: string[];
   infoboxes: unknown[];
   numberOfResults: number;
+  unresponsiveEngines?: SearxUnresponsiveEngine[];
 }
 
-export class SearxngLookupUnavailable extends Error {}
+/**
+ * 默认通用搜索必须在线的主力网页引擎，须与仓库模板 `infra/searxng/settings.yml`
+ * 中启用的主力通用网页引擎保持一致；调用方显式传 `query.engines` 时以传入列表为准。
+ */
+export const SEARXNG_REQUIRED_GENERAL_ENGINES: readonly string[] = Object.freeze(['bing']);
+
+export type SearxngUnavailableKind = 'suspended' | 'transient' | 'unavailable';
+
+export class SearxngLookupUnavailable extends Error {
+  readonly code: 'SEARXNG_UPSTREAM_SUSPENDED' | 'SEARXNG_UPSTREAM_TRANSIENT' | 'SEARXNG_UNAVAILABLE';
+  // Keep metadata in private slots so execution-control-error's plain-failure classifier accepts this Error.
+  readonly #kind: SearxngUnavailableKind;
+  readonly #upstreamReason?: string;
+  readonly #unresponsiveEngines?: readonly SearxUnresponsiveEngine[];
+
+  constructor(
+    message: string,
+    options: {
+      kind?: SearxngUnavailableKind;
+      upstreamReason?: string;
+      unresponsiveEngines?: readonly SearxUnresponsiveEngine[];
+    } = {},
+  ) {
+    super(message);
+    this.name = 'SearxngLookupUnavailable';
+    const kind = options.kind ?? 'unavailable';
+    this.#kind = kind;
+    this.#upstreamReason = options.upstreamReason;
+    this.#unresponsiveEngines = options.unresponsiveEngines;
+    this.code =
+      kind === 'suspended'
+        ? 'SEARXNG_UPSTREAM_SUSPENDED'
+        : kind === 'transient'
+          ? 'SEARXNG_UPSTREAM_TRANSIENT'
+          : 'SEARXNG_UNAVAILABLE';
+  }
+
+  get kind(): SearxngUnavailableKind {
+    return this.#kind;
+  }
+
+  get upstreamReason(): string | undefined {
+    return this.#upstreamReason;
+  }
+
+  get unresponsiveEngines(): readonly SearxUnresponsiveEngine[] | undefined {
+    return this.#unresponsiveEngines;
+  }
+}
+
+const SUSPENDED_UPSTREAM_REASON_RE =
+  /too many requests|access denied|captcha|suspended|forbidden|\b(?:403|429)\b/iu;
+
+export function parseSearxUnresponsiveEngines(raw: unknown): SearxUnresponsiveEngine[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SearxUnresponsiveEngine[] = [];
+  for (const entry of raw) {
+    if (!Array.isArray(entry) || entry.length < 2) continue;
+    const [eng, reason] = entry;
+    if (typeof eng !== 'string' || !eng.trim()) continue;
+    out.push([eng.trim().toLowerCase(), typeof reason === 'string' ? reason.trim() : 'unresponsive']);
+  }
+  return out;
+}
+
+export function evaluateSearxRequiredEngines(
+  query: Pick<SearxQuery, 'engines' | 'categories'>,
+  resultCount: number,
+  unresponsiveEngines: readonly SearxUnresponsiveEngine[],
+): void {
+  if (unresponsiveEngines.length === 0) return;
+  const required = query.engines?.length
+    ? query.engines.map((e) => e.trim().toLowerCase()).filter(Boolean)
+    : SEARXNG_REQUIRED_GENERAL_ENGINES;
+  if (required.length === 0) return;
+  const byEngine = new Map<string, string>();
+  for (const [eng, reason] of unresponsiveEngines) {
+    if (!byEngine.has(eng)) byEngine.set(eng, reason);
+  }
+  const hitRequired = required
+    .filter((eng) => byEngine.has(eng))
+    .map((eng): SearxUnresponsiveEngine => [eng, byEngine.get(eng)!]);
+  if (hitRequired.length === 0) return;
+
+  if (resultCount > 0) {
+    console.warn('[searxng] required engine unresponsive with non-empty results', {
+      requiredUnresponsive: hitRequired.map(([eng, reason]) => `${eng}:${reason}`),
+      resultCount,
+      categories: query.categories ?? ['general'],
+    });
+    return;
+  }
+
+  if (hitRequired.length < required.length) return;
+  const isSuspended = hitRequired.some(([, reason]) => SUSPENDED_UPSTREAM_REASON_RE.test(reason));
+  const kind: SearxngUnavailableKind = isSuspended ? 'suspended' : 'transient';
+  const reasonSummary = hitRequired.map(([eng, reason]) => `${eng}: ${reason || 'unresponsive'}`).join('; ');
+  throw new SearxngLookupUnavailable(`searxng upstream ${kind} (${reasonSummary})`, {
+    kind,
+    upstreamReason: reasonSummary,
+    unresponsiveEngines,
+  });
+}
 
 import {
   positiveIntEnv,
@@ -82,6 +189,13 @@ function searchParams(query: SearxQuery): URLSearchParams {
   if (query.timeRange) params.set('time_range', query.timeRange);
   if (query.pageno && query.pageno > 1) params.set('pageno', String(query.pageno));
   params.set('safesearch', String(query.safesearch ?? 0));
+  if (
+    typeof query.timeoutLimitSec === 'number' &&
+    Number.isFinite(query.timeoutLimitSec) &&
+    query.timeoutLimitSec > 0
+  ) {
+    params.set('timeout_limit', String(query.timeoutLimitSec));
+  }
   return params;
 }
 
@@ -100,33 +214,58 @@ export async function searxSearch(
   return semaphore.withTenantSlot(workspaceId, async () => {
     signal?.throwIfAborted();
     observeLookup?.('searxng');
-    let json: Partial<SearxResponse>;
+    let json: Partial<SearxResponse> & { unresponsive_engines?: unknown };
+    const timeout = AbortSignal.timeout(timeoutMs);
     try {
-      const timeout = AbortSignal.timeout(timeoutMs);
       const res = await fetch(`${baseUrl()}/search?${params.toString()}`, {
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         headers: { Accept: 'application/json' },
       });
       if (!res.ok) {
+        if (res.status === 403 || res.status === 429) {
+          void res.body?.cancel().catch(() => undefined);
+          throw new SearxngLookupUnavailable(`searxng ${res.status}`, {
+            kind: 'suspended',
+            upstreamReason: `http_${res.status}`,
+          });
+        }
+        if (res.status === 502 || res.status === 503 || res.status === 504) {
+          void res.body?.cancel().catch(() => undefined);
+          throw new SearxngLookupUnavailable(`searxng ${res.status}`, {
+            kind: 'transient',
+            upstreamReason: `http_${res.status}`,
+          });
+        }
         if (observeLookup) {
           void res.body?.cancel().catch(() => undefined);
           throw new SearxngLookupUnavailable(`searxng ${res.status}`);
         }
         throw new Error(`searxng ${res.status}: ${(await res.text()).slice(0, 200)}`);
       }
-      json = await res.json() as Partial<SearxResponse>;
+      json = await res.json() as Partial<SearxResponse> & { unresponsive_engines?: unknown };
       if (observeLookup && !Array.isArray(json?.results)) throw new SearxngLookupUnavailable('searxng invalid response');
     } catch (error) {
       signal?.throwIfAborted();
-      if (!observeLookup || error instanceof SearxngLookupUnavailable) throw error;
+      if (error instanceof SearxngLookupUnavailable) throw error;
+      if (timeout.aborted) {
+        throw new SearxngLookupUnavailable('searxng request timeout', {
+          kind: 'transient',
+          upstreamReason: 'request_timeout',
+        });
+      }
+      if (!observeLookup) throw error;
       throw new SearxngLookupUnavailable('searxng transport or response failed');
     }
+    const results = Array.isArray(json.results) ? json.results : [];
+    const unresponsiveEngines = parseSearxUnresponsiveEngines(json.unresponsive_engines);
+    evaluateSearxRequiredEngines(query, results.length, unresponsiveEngines);
     if (!signal?.aborted) observeLookup?.('local');
     return {
-      results: json.results ?? [],
+      results,
       suggestions: json.suggestions ?? [],
       infoboxes: json.infoboxes ?? [],
-      numberOfResults: json.numberOfResults ?? (json.results?.length ?? 0),
+      numberOfResults: json.numberOfResults ?? results.length,
+      ...(unresponsiveEngines.length ? { unresponsiveEngines } : {}),
     };
   }, signal);
 }
@@ -151,7 +290,7 @@ export async function searxSearchPageNative(
   endpoint.pathname = `${endpoint.pathname.replace(/\/$/u, '')}/search`;
   endpoint.search = searchParams(query).toString();
   return getSearxngTenantSemaphore().withTenantSlot(workspaceId, async () => {
-    const json = await requestDiscoverySourceJson<Partial<SearxResponse>>(endpoint, {
+    const json = await requestDiscoverySourceJson<Partial<SearxResponse> & { unresponsive_engines?: unknown }>(endpoint, {
       source: 'SEARXNG', timeoutMs: SEARXNG_NATIVE_TIMEOUT_MS, headers: { Accept: 'application/json' },
     }, dispatch, async (url) => {
       // The private endpoint is deployment configuration. Query input contributes only URL parameters.
@@ -165,11 +304,14 @@ export async function searxSearchPageNative(
     });
     if (!Array.isArray(json.results)) throw new Error('SEARXNG_NATIVE_RESPONSE_INVALID');
     const seen = new Set<string>();
-    return json.results.filter((result) => {
+    const deduped = json.results.filter((result) => {
       if (typeof result?.url !== 'string' || seen.has(result.url)) return false;
       seen.add(result.url);
       return true;
     });
+    const unresponsiveEngines = parseSearxUnresponsiveEngines(json.unresponsive_engines);
+    evaluateSearxRequiredEngines(query, deduped.length, unresponsiveEngines);
+    return deduped;
   });
 }
 
@@ -202,7 +344,11 @@ export async function searxSearchPaged(
       resp = await searxSearch({ ...query, pageno: p }, timeoutMs, workspaceId, undefined, signal, observeLookup);
     } catch (error) {
       signal?.throwIfAborted();
-      if (p === 1 && out.length === 0 && (observeLookup || classifySearxngCooldownReason(error) !== null)) {
+      if (
+        p === 1 &&
+        out.length === 0 &&
+        (observeLookup || error instanceof SearxngLookupUnavailable || classifySearxngCooldownReason(error) !== null)
+      ) {
         throw error;
       }
       break; // 某页失败则停止翻页，返回已得

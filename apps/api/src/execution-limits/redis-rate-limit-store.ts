@@ -43,6 +43,8 @@ const REDIS_CONFIG_INVALID_MESSAGE = 'Redis rate-limit configuration invalid';
 const REDIS_PROTOCOL_INVALID_MESSAGE = 'Redis rate-limit protocol response invalid';
 const MAX_ACQUIRE_WAIT_MS = 1_000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+export const DEFAULT_CONCURRENCY_POLL_MS = 100;
+export const MAX_CONCURRENCY_POLL_JITTER_MS = 25;
 export const DEFAULT_RATE_LIMIT_LEASE_MS = 60_000;
 export const DEFAULT_RATE_LIMIT_ACQUIRE_TIMEOUT_MS = 30_000;
 export const DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS = 15_000;
@@ -153,10 +155,13 @@ if tokens >= 1 and running < concurrency then
 end
 redis.call('HSET', KEYS[1], 'tokens', tokens, 'last_refill', now_ms)
 local token_wait = math.ceil((1 - math.min(tokens, 1)) * 1000 / rps)
-local lease_wait = 50
+local lease_wait = 0
 if running >= concurrency then
+  lease_wait = 100
   local first = redis.call('ZRANGE', KEYS[2], 0, 0, 'WITHSCORES')
-  if first[2] then lease_wait = math.max(1, tonumber(first[2]) - now_ms) end
+  if first[2] then
+    lease_wait = math.min(100, math.max(1, math.ceil(tonumber(first[2]) - now_ms)))
+  end
 end
 return {0, '', math.max(1, math.min(1000, math.max(token_wait, lease_wait)))}
 `;
@@ -234,6 +239,7 @@ export class RedisRateLimitStore implements RateLimitStore {
   private readonly maxDomainDelayWaitMs: number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly now: () => number;
+  private readonly random: () => number;
 
   constructor(
     private readonly client: RedisScriptClient,
@@ -245,6 +251,7 @@ export class RedisRateLimitStore implements RateLimitStore {
       maxDomainDelayWaitMs?: number;
       sleep?: (ms: number) => Promise<void>;
       now?: () => number;
+      random?: () => number;
     },
   ) {
     this.namespace = options?.namespace ?? 'global:tool-limit';
@@ -263,6 +270,7 @@ export class RedisRateLimitStore implements RateLimitStore {
       options?.maxDomainDelayWaitMs ?? DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS;
     this.sleep = options?.sleep ?? ((ms, signal) => delay(ms, undefined, { signal }));
     this.now = options?.now ?? Date.now;
+    this.random = options?.random ?? Math.random;
   }
 
   configure(toolId: string, rps: number, concurrency: number): void {
@@ -341,8 +349,14 @@ export class RedisRateLimitStore implements RateLimitStore {
           if (renewalError) throw renewalError;
         };
       }
-      if (this.now() - started + waitMs > this.acquireTimeoutMs) break;
-      await this.sleep(Math.max(1, waitMs), signal);
+      const remainingAcquireMs = this.acquireTimeoutMs - (this.now() - started);
+      if (waitMs > remainingAcquireMs) break;
+      const jitterMs =
+        waitMs >= DEFAULT_CONCURRENCY_POLL_MS
+          ? Math.floor(this.random() * (MAX_CONCURRENCY_POLL_JITTER_MS + 1))
+          : 0;
+      const sleepMs = Math.max(1, Math.min(MAX_ACQUIRE_WAIT_MS, remainingAcquireMs, waitMs + jitterMs));
+      await this.sleep(sleepMs, signal);
     }
     throw new RateLimitAcquireTimeoutError(toolId, scope);
   }
@@ -367,6 +381,13 @@ export class RedisRateLimitStore implements RateLimitStore {
     // workspace may overlap two slow reads without raising its request rate.
     if (toolId === 'companies_house.search' && this.tenantShareRatio === DEFAULT_TENANT_TOOL_SHARE_RATIO) {
       tenantSpec.concurrency = Math.min(2, spec.concurrency);
+    }
+    // Self-hosted SearXNG caps outbound rate at the global 3 RPS bucket; allow
+    // one workspace up to 3 slots / 3 RPS so one slow query cannot head-of-line
+    // block 4s summary or 12s domain lookups.
+    if (toolId === 'searxng.search' && this.tenantShareRatio === DEFAULT_TENANT_TOOL_SHARE_RATIO) {
+      tenantSpec.rps = Math.min(3, spec.rps);
+      tenantSpec.concurrency = Math.min(3, spec.concurrency);
     }
     const releaseTenant = await this.acquireBucket(tenantNs, toolId, tenantSpec, started, 'workspace', signal);
     let releaseGlobal: () => Promise<void>;

@@ -205,6 +205,7 @@ services:
       - ./infra/searxng:/etc/searxng:rw
     environment:
       - SEARXNG_BASE_URL=http://localhost:8081/
+      - GRANIAN_BLOCKING_THREADS=12
 
 volumes:
   pgdata:

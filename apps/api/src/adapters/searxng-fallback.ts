@@ -135,6 +135,9 @@ export function resolveSearxngCooldownMs(
  * HTTP 403 / 429 / 502 / 503 / 504 or upstream suspension/rate-limit signals.
  */
 export function classifySearxngCooldownReason(error: unknown): string | null {
+  const code = error && typeof error === "object" ? (error as { code?: unknown }).code : undefined;
+  if (code === "SEARXNG_UPSTREAM_SUSPENDED") return "searxng_upstream_blocked";
+  if (code === "SEARXNG_UPSTREAM_TRANSIENT") return null;
   const message =
     error instanceof Error ? error.message : String(error ?? "");
   if (/\b403\b|forbidden|access denied/iu.test(message)) return "searxng_http_403";

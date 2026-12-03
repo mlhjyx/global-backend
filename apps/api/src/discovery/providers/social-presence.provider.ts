@@ -18,6 +18,7 @@ import {
   MAX_SOCIAL_SERPER_QUERIES,
 } from '../execution-envelope';
 import type { RuntimeTelemetry } from '../../model-runtime/types';
+import { SearxngLookupUnavailable } from '../../adapters/searxng';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import { normalizePersonName } from '../person-name';
 import { cleanEmail, cleanPhone } from '../../acquisition/clean';
@@ -691,6 +692,14 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
           costCents += typeof output.costCents === 'number' ? output.costCents : 0;
           this.ingestSocialHits(output.data?.results ?? [], company, seen, bump);
         } catch (err) {
+          if (err instanceof SearxngLookupUnavailable) {
+            bump('social_searxng_unavailable');
+            console.warn(
+              `[social_presence] social.search upstream unavailable (kind=${err.kind}, reason=${(err.upstreamReason ?? err.message).slice(0, 120)})`,
+            );
+            if (err.kind === 'suspended') break;
+            continue;
+          }
           rethrowIfTerminal(err);
         }
       }

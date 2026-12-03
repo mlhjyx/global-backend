@@ -37,6 +37,7 @@ import {
   SourceClass,
 } from '../provider-contract';
 import type { SearxngSearchOutput } from '../../tools/builtin-tools';
+import { SearxngLookupUnavailable } from '../../adapters/searxng';
 import type { SearchProviderOutput } from '../../tools/search-provider-tools';
 import { resolveDeepSeekApiKey } from '../../adapters/deepseek-tools';
 import {
@@ -356,6 +357,12 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       );
     } catch (error) {
       if (isExecutionControlError(error)) throw error;
+      if (error instanceof SearxngLookupUnavailable) {
+        console.warn(
+          `[model_web_search] explore failed: searxng upstream unavailable (kind=${error.kind}, reason=${(error.upstreamReason ?? error.message).slice(0, 120)})`,
+        );
+        return this.emptyLineage();
+      }
       // 探索失败、尚未发生血缘调用：诚实空结果 + 有效空血缘（单源失败不阻断其余源）。
       console.warn(`[model_web_search] explore failed: ${String(error).slice(0, 150)}`);
       return this.emptyLineage();

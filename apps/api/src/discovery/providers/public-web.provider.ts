@@ -34,6 +34,7 @@ import {
 import { getTask } from '../../ai-tasks/task-registry';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import type { SearxngSearchOutput, SearxngSearchResult } from '../../tools/builtin-tools';
+import { SearxngLookupUnavailable } from '../../adapters/searxng';
 import type {
   GooglePlacesToolOutput,
   SearchProviderOutput,
@@ -330,14 +331,19 @@ export class PublicWebDiscoveryProvider
     countryIso?: string,
   ): Promise<SearchSourceBucket[]> {
     const toolCtx = this.toolCtx(ctx, 'discovery.extract_company');
-    const res = await this.deps.broker!.invoke<{ q: string; language?: string }, SearxngSearchOutput>(
-      'searxng.search',
-      { q, language },
-      toolCtx,
-    );
-    const buckets: SearchSourceBucket[] = [
-      { source: 'searxng', hits: res.data.results.slice(0, 20) },
-    ];
+    const buckets: SearchSourceBucket[] = [];
+    let searxngUnavailable: SearxngLookupUnavailable | undefined;
+    try {
+      const res = await this.deps.broker!.invoke<{ q: string; language?: string }, SearxngSearchOutput>(
+        'searxng.search',
+        { q, language },
+        toolCtx,
+      );
+      buckets.push({ source: 'searxng', hits: res.data.results.slice(0, 20) });
+    } catch (error) {
+      if (!(error instanceof SearxngLookupUnavailable)) throw error;
+      searxngUnavailable = error;
+    }
     if (resolveSerperApiKey()) {
       const serperHits = await this.invokeOptionalSearch(
         () =>
@@ -387,6 +393,12 @@ export class PublicWebDiscoveryProvider
         'exa.search',
       );
       if (exaHits.length > 0) buckets.push({ source: 'exa', hits: exaHits });
+    }
+    if (searxngUnavailable) {
+      if (buckets.length === 0) throw searxngUnavailable;
+      this.log(
+        `searxng.search upstream unavailable (kind=${searxngUnavailable.kind}, reason=${(searxngUnavailable.upstreamReason ?? searxngUnavailable.message).slice(0, 120)}); continuing with ${buckets.length} fallback bucket(s)`,
+      );
     }
     return buckets;
   }
