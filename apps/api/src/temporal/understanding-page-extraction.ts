@@ -51,6 +51,13 @@ function deadlineExhausted(error: unknown): boolean {
     (cause.type === 'UNDERSTANDING_TIMEOUT' || cause.type === 'TimeoutError'));
 }
 
+function skillUnavailable(error: unknown): boolean {
+  // The activity serializes SkillUnavailableError into a non-retryable type.
+  const cause = error instanceof ActivityFailure ? error.cause : error;
+  return cause instanceof ApplicationFailure && cause.nonRetryable === true &&
+    cause.type?.startsWith('SKILL_') === true;
+}
+
 export async function extractWebsitePages(input: {
   website: UnderstandingWorkflowInput;
   deadlineAt: number;
@@ -82,7 +89,8 @@ export async function extractWebsitePages(input: {
       return await execute();
     } catch (error) {
       const incomplete = isCancellation(error) || deadlineExhausted(error);
-      if (workflowScope.consideredCancelled || (!incomplete && isExecutionControlError(error))) {
+      if (workflowScope.consideredCancelled ||
+          (!incomplete && (skillUnavailable(error) || isExecutionControlError(error)))) {
         setStage(stage);
         throw error;
       }
@@ -110,11 +118,10 @@ export async function extractWebsitePages(input: {
           const rendered = await capture('crawlPages', () => activities.renderInteractiveWebsiteCatalog({
             ...authority, page, deadlineAt: deadlineAt - EXTRACTION_RESERVE_MS,
           }));
-          if (rendered) {
-            result.rendered = rendered;
-            source = rendered;
-          } else {
-            partial = true;
+          if (!rendered || rendered.incomplete) partial = true;
+          if (rendered?.page) {
+            result.rendered = rendered.page;
+            source = rendered.page;
           }
         } else {
           partial = true;
@@ -205,13 +212,14 @@ export async function extractWebsitePages(input: {
   }
 
   const websiteProfile = profile?.profile;
-  const hasHomepageResult = Boolean(home.claims?.claims.length || home.offerings?.offerings.length ||
+  const pages = [...progress.values()];
+  const hasUsableResult = Boolean(pages.some(({ claims, offerings }) =>
+    claims?.claims.length || offerings?.offerings.length) ||
     websiteProfile?.industry?.trim() || websiteProfile?.summary?.trim());
-  if (!hasHomepageResult && partial) {
+  if (!hasUsableResult && partial) {
     setStage(home.page ? 'extract' : 'crawlWebsite');
     throw firstHomeFailure ?? understandingTimeout();
   }
-  const pages = [...progress.values()];
   return {
     partial,
     profile,
