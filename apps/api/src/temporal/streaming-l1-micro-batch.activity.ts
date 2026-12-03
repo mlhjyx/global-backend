@@ -1,6 +1,4 @@
-import {
-  STREAMING_L1_EARLY_GROUPS, STREAMING_L1_READY_GROUP_SIZE, STREAMING_L1_READY_WAIT_MS,
-} from '../execution-limits/streaming-l1-limits';
+import { StreamingQuickJudgeQueue } from '../discovery/streaming/streaming-quick-judge-queue';
 import { L1_SALES_SEARCHES_PER_RUN } from '../execution-limits/rejudge-limits';
 import { captureSalesEvidence, salesPageHash, validSalesEvidence } from '../shared-facts/website-sales-evidence';
 import { confirmSalesPage, qualificationProductTerms, salesVocabulary, searchSalesEvidence } from '../discovery/streaming/fit-evidence';
@@ -807,68 +805,69 @@ export async function processStreamingL1MicroBatchHelper(
   const icp = loaded.icp;
   const distributorIcp = targetsDistributors(icp);
   const qualificationTerms = distributorIcp ? qualificationProductTerms(icp) : undefined;
-  const fitGroup = async (group: PreparedCompanyForFit[]) => {
+  const stopFitting = new AbortController();
+  const fitSignal = deps.cancellation ? AbortSignal.any([deps.cancellation, stopFitting.signal]) : stopFitting.signal;
+  const quickQueue = new StreamingQuickJudgeQueue(args.workspaceId, fitSignal);
+  const fitCompany = async (prep: PreparedCompanyForFit) => {
     deps.throwIfCancelled();
-    const byId = new Map(group.map(prep => [prep.company.id, prep]));
-    for (const prep of group) prep.stages.ms.ready += Math.round(performance.now() - prep.readyAt);
+    fitSignal.throwIfAborted();
+    const { candidate, company, extraction, isImportedBuyer, effectiveDomain, stages } = prep;
+    stages.ms.ready += Math.round(performance.now() - prep.readyAt);
+    let fitCandidate = candidate;
+    if (effectiveDomain && !isImportedBuyer && !candidate.evidenceLimit) {
+      const scope = { domain: effectiveDomain, workspaceId: args.workspaceId, companyId: candidate.companyId,
+        runId: args.runId, broker: deps.broker, signal: fitSignal, authorizeExternalAction: candidate.authorizeExternalAction };
+      const mayMatchUrl = (url: string) => deps.prisma.withWorkspace(args.workspaceId, async tx =>
+        await companyWebsiteMatchAllowed(tx, url) && (Boolean(companyWebsiteSource(url, effectiveDomain)) ||
+          await companyMayBeMaterialized(tx, args.workspaceId, { name: company.name, domain: new URL(url).hostname })));
+      const navigation = { links: extraction?.salesLinks, buyer: { name: company.name,
+        registrationNumber: companyRegistration(company.attributes) } };
+      const reserve = () => deps.prisma.withWorkspace(args.workspaceId,
+        tx => reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_sales_search'));
+      const buyer = { name: candidate.profile.legalName ?? company.name, displayName: company.name,
+        country: company.country, domain: effectiveDomain, products: candidate.profile.productTags,
+        partnerBrands: candidate.profile.partnerBrands, summary: candidate.profile.summary };
+      const hints = groupCheckHints(buyer, loaded.runNames);
+      const authorizeBuyerRead = () => deps.prisma.withWorkspace(args.workspaceId, async tx =>
+        Boolean(await tx.discoveryRun.count({ where: { id: args.runId, workspaceId: args.workspaceId, status: 'RUNNING' } })) &&
+        await companyMayUseExternalProcessing(tx, args.workspaceId, candidate.companyId));
+      fitCandidate = {
+        ...candidate,
+        checkWeakBranch: distributorIcp && hints.possibleBranch,
+        searchSales: (usedUrls, productGap) =>
+          stages.measure('sales', () => searchSalesEvidence(scope, candidate.profile, icp, reserve, mayMatchUrl, usedUrls,
+            navigation, productGap, qualificationTerms)),
+        ...(distributorIcp ? { remainingCompanyBudgetMs: () => stages.remainingBudgetMs(),
+          verifyBuyerSource: signal => stages.measure('buyerEvidence', () =>
+          checkBuyerSources({ source: { ...scope, signal, authorizeExternalAction: authorizeBuyerRead,
+              homepageUrl: candidate.profile.homepageUrl ?? undefined },
+            ...buyer, number: companyRegistration(company.attributes), page: candidate.buyerPage ?? candidate.rawEvidence?.overviewPage,
+            verifyGroup: hints.priority, fetchCompanyPages: hints.priority || !candidate.page,
+            reserveRegistry: () => deps.prisma.withWorkspace(args.workspaceId, tx =>
+              reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_buyer_source')),
+            terms: qualificationTerms ?? [], mayMatchUrl })) } : {}),
+        confirmSalesPage: async proof => {
+          const releaseFetch = await fetchGate.acquire();
+          try { return await confirmSalesPage(scope, proof, mayMatchUrl); } finally { releaseFetch(); }
+        },
+      };
+    }
     const fitRun = await runMicroBatchStreamingFit({
       gateway: deps.gateway,
       runtimeTelemetry: deps.runtimeTelemetry,
       workspaceId: args.workspaceId,
       runId: args.runId,
       icp,
-      signal: deps.cancellation,
+      signal: fitSignal,
       authorizeCompanies: (ids) => deps.prisma.withWorkspace(args.workspaceId, async (tx) =>
         (await companyMayUseExternalProcessingMany(tx, args.workspaceId, ids)).size === ids.length),
-      candidates: group.map(({ candidate, company, extraction, isImportedBuyer, effectiveDomain, stages }) => {
-        if (!effectiveDomain || isImportedBuyer || candidate.evidenceLimit) return candidate;
-        const scope = { domain: effectiveDomain, workspaceId: args.workspaceId, companyId: candidate.companyId,
-          runId: args.runId, broker: deps.broker, signal: deps.cancellation, authorizeExternalAction: candidate.authorizeExternalAction };
-        const mayMatchUrl = (url: string) => deps.prisma.withWorkspace(args.workspaceId, async tx =>
-          await companyWebsiteMatchAllowed(tx, url) && (Boolean(companyWebsiteSource(url, effectiveDomain)) ||
-            await companyMayBeMaterialized(tx, args.workspaceId, { name: company.name, domain: new URL(url).hostname })));
-        const navigation = { links: extraction?.salesLinks, buyer: { name: company.name,
-          registrationNumber: companyRegistration(company.attributes) } };
-        const reserve = () => deps.prisma.withWorkspace(args.workspaceId,
-          tx => reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_sales_search'));
-        const buyer = { name: candidate.profile.legalName ?? company.name, displayName: company.name,
-          country: company.country, domain: effectiveDomain, products: candidate.profile.productTags,
-          partnerBrands: candidate.profile.partnerBrands, summary: candidate.profile.summary };
-        const hints = groupCheckHints(buyer, loaded.runNames);
-        const authorizeBuyerRead = () => deps.prisma.withWorkspace(args.workspaceId, async tx =>
-          Boolean(await tx.discoveryRun.count({ where: { id: args.runId, workspaceId: args.workspaceId, status: 'RUNNING' } })) &&
-          await companyMayUseExternalProcessing(tx, args.workspaceId, candidate.companyId));
-        return { ...candidate, checkWeakBranch: distributorIcp && hints.possibleBranch,
-          searchSales: (usedUrls, productGap) =>
-            stages.measure('sales', () => searchSalesEvidence(scope, candidate.profile, icp, reserve, mayMatchUrl, usedUrls,
-              navigation, productGap, qualificationTerms)),
-          ...(distributorIcp ? { remainingCompanyBudgetMs: () => stages.remainingBudgetMs(),
-            verifyBuyerSource: signal => stages.measure('buyerEvidence', () =>
-            checkBuyerSources({ source: { ...scope, signal, authorizeExternalAction: authorizeBuyerRead,
-                homepageUrl: candidate.profile.homepageUrl ?? undefined },
-              ...buyer, number: companyRegistration(company.attributes), page: candidate.buyerPage ?? candidate.rawEvidence?.overviewPage,
-              verifyGroup: hints.priority, fetchCompanyPages: hints.priority || !candidate.page,
-              reserveRegistry: () => deps.prisma.withWorkspace(args.workspaceId, tx =>
-                reserveL1Verification(tx, args.workspaceId, args.runId, candidate.companyId, effectiveDomain, 'l1_buyer_source')),
-              terms: qualificationTerms ?? [], mayMatchUrl })) } : {}),
-          confirmSalesPage: async proof => {
-            const releaseFetch = await fetchGate.acquire();
-            try { return await confirmSalesPage(scope, proof, mayMatchUrl); } finally { releaseFetch(); }
-          } };
-      }),
+      candidates: [fitCandidate],
       cache: deps.fitCache,
-      batchSize: group.length,
       streaming: {
-        sequence: group[0]!.company.id,
-        onTiming: (id, stage, ms) => {
-          const item = byId.get(id);
-          if (item) item.stages.ms[stage] += Math.round(ms);
-        },
-        onCompanyResolved: result => {
-          const prep = byId.get(result.companyId);
-          if (!prep) return;
-          scheduleWrite(() => commitCompany(result, prep));
-        },
+        sequence: company.id,
+        quickQueue,
+        onTiming: (_id, stage, ms) => { stages.ms[stage] += Math.round(ms); },
+        onCompanyResolved: result => scheduleWrite(() => commitCompany(result, prep)),
         onCompanyFailed: (id, timedOut) => {
           scheduleWrite(async () => {
             const code = timedOut ? 'L1_TIMEOUT' : 'L1_FIT_FAILED';
@@ -876,7 +875,7 @@ export async function processStreamingL1MicroBatchHelper(
               where: { runId: args.runId, canonicalCompanyId: id, verdictDeep: null },
               data: { stage: timedOut ? 'skipped' : 'failed', lastErrorCode: code, finishedAt: new Date() },
             }));
-            console.info('[streaming-l1] fit failed', { companyId: id, reason: code, ms: byId.get(id)?.stages.ms });
+            console.info('[streaming-l1] fit failed', { companyId: id, reason: code, ms: stages.ms });
           });
         },
       },
@@ -887,36 +886,22 @@ export async function processStreamingL1MicroBatchHelper(
     failedCount += fitRun.failedCompanyIds.length;
   };
 
-  // Admit at most two early groups plus the final remainder. The first ready companies
-  // can be judged while their slower siblings still crawl or extract.
-  const ready: PreparedCompanyForFit[] = [];
-  const fitting: Promise<void>[] = [];
-  const fitErrors: unknown[] = [];
-  let flushTimer: ReturnType<typeof setTimeout> | undefined;
-  const flush = () => {
-    clearTimeout(flushTimer);
-    flushTimer = undefined;
-    if (ready.length) fitting.push(fitGroup(ready.splice(0)).catch((error: unknown) => { fitErrors.push(error); }));
-  };
-  const preparations = await Promise.allSettled(loaded.allowedEntries.map(async ({ company, isImportedBuyer }) => {
+  const settled = await Promise.allSettled(loaded.allowedEntries.map(async ({ company, isImportedBuyer }) => {
+    let prep: PreparedCompanyForFit | null;
     try {
-      const prep = await extractSingleCompanyForMicroBatch({
+      prep = await extractSingleCompanyForMicroBatch({
         deps, workspaceId: args.workspaceId, runId: args.runId, company, isImportedBuyer,
         icpIndustries, timeoutMs, fetchGate,
         onWritebackReady: task => {
           pendingWritebacks.push(scheduleNonBlockingSharedFactsWriteback(deps.sharedFacts, writebackGate, task));
         },
       });
-      if (!prep) return;
-      prepared.push(prep);
-      ready.push(prep);
-      if (fitting.length < STREAMING_L1_EARLY_GROUPS) {
-        if (ready.length >= STREAMING_L1_READY_GROUP_SIZE) flush();
-        else flushTimer ??= setTimeout(flush, STREAMING_L1_READY_WAIT_MS);
-      }
     } catch (error) {
       const timedOut = error instanceof L1StageTimeout;
-      if (!timedOut && isExecutionControlError(error)) throw error;
+      if (!timedOut && isExecutionControlError(error)) {
+        stopFitting.abort(error);
+        throw error;
+      }
       deps.throwIfCancelled();
       if (!timedOut) failedCount++;
       const code = timedOut ? 'L1_TIMEOUT'
@@ -928,14 +913,19 @@ export async function processStreamingL1MicroBatchHelper(
           data: { stage: timedOut ? 'skipped' : 'failed', lastErrorCode: code, finishedAt: new Date() },
         });
       });
+      return;
+    }
+    if (!prep) return;
+    prepared.push(prep);
+    try {
+      await fitCompany(prep);
+    } catch (error) {
+      if (isExecutionControlError(error)) stopFitting.abort(error);
+      throw error;
     }
   }));
-  if (preparations.every(entry => entry.status === 'fulfilled')) flush();
-  else clearTimeout(flushTimer);
-  await Promise.all(fitting);
   await writeChain;
-  for (const entry of preparations) if (entry.status === 'rejected') throw entry.reason;
-  if (fitErrors.length) throw fitErrors[0];
+  for (const entry of settled) if (entry.status === 'rejected') throw entry.reason;
   if (writeErrors.length) throw writeErrors[0];
   deps.throwIfCancelled();
 

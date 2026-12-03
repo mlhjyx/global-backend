@@ -1,8 +1,4 @@
-// Two early groups per Activity bound the extra quick-judge requests, and the
-// worker-wide cap keeps the default four-Activity wave's model concurrency.
-export const STREAMING_L1_EARLY_GROUPS = 2;
 export const STREAMING_L1_READY_GROUP_SIZE = 4;
-export const STREAMING_L1_READY_WAIT_MS = 1_000;
 export const STREAMING_L1_QUICK_SLOTS = 4;
 export const STREAMING_L1_QUICK_PRIMARY_MS = 18_000;
 export const STREAMING_L1_QUICK_TOTAL_MS = 34_000;
