@@ -57,7 +57,7 @@ const guidedModelActs = proxyActivities<UnderstandingActivities>({
 
 const interactiveActs = proxyActivities<UnderstandingActivities>({
   scheduleToCloseTimeout: '48 seconds',
-  startToCloseTimeout: '42 seconds',
+  startToCloseTimeout: '46 seconds',
   heartbeatTimeout: '8 seconds',
   retry: { maximumAttempts: 1 },
 });

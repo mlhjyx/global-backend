@@ -142,9 +142,11 @@ function crawlProducer(receipt: DurableExecutionReceipt): string {
 /** Keep Temporal payloads bounded — a page beyond this adds noise, not facts. */
 const MAX_PAGE_CHARS = 40_000;
 const WEBSITE_MODEL_TOTAL_MS = 32_000;
-const INTERACTIVE_MODEL_TOTAL_MS = 40_000;
+const INTERACTIVE_MODEL_TOTAL_MS = 44_000;
 const INTERACTIVE_MODEL_HEARTBEAT_MS = 2_000;
-const WEBSITE_MODEL_FALLBACK_RESERVE_MS = 8_000;
+// A real fallback took over 11s after the primary timed out. Reserve room
+// for gateway latency and the bounded repair before choosing the primary.
+const WEBSITE_MODEL_FALLBACK_RESERVE_MS = 14_000;
 const LUNA_WEBSITE_EXTRACTION_ATTEMPT_MS = 29_000;
 const LUNA_WEBSITE_PROFILE_ATTEMPT_MS = 22_000;
 const WEBSITE_CATALOG_RENDER_MS = 8_000;
@@ -372,7 +374,7 @@ export function createUnderstandingActivities(deps: {
         durableResultSchema: 'understanding-profile/v1',
       },
       { ...runtimeOptions, telemetry: deps.runtimeTelemetry },
-    );
+    ).catch((error: unknown) => websiteModelFailure(error, signal, args.deadlineAt));
     return {
       profile: result.data as WebsiteProfileExtraction['profile'],
       ...(result.durableReceipt ? { durableReceipt: result.durableReceipt } : {}),
@@ -584,7 +586,7 @@ export function createUnderstandingActivities(deps: {
             durableResultSchema: 'understanding-claims/v1',
           },
           { ...runtimeOptions, telemetry: deps.runtimeTelemetry },
-        ).catch(skillDenialFailure);
+        ).catch((error: unknown) => websiteModelFailure(error, signal, args.deadlineAt));
         const fromModel = (result.data as { claims?: ExtractedWebsiteClaim[] })?.claims;
         if (!Array.isArray(fromModel)) throw new Error('UNDERSTANDING_CLAIMS_INVALID');
         const claims = fromModel.filter((claim) => hasReviewableWebsiteEvidence(claim, args.text));
@@ -654,7 +656,7 @@ export function createUnderstandingActivities(deps: {
             durableResultSchema: 'understanding-offerings/v1',
           },
           { ...runtimeOptions, telemetry: deps.runtimeTelemetry },
-        ).catch(skillDenialFailure);
+        ).catch((error: unknown) => websiteModelFailure(error, signal, args.deadlineAt));
         const fromModel = (result.data as { offerings?: ExtractedOffering[] })?.offerings;
         if (!Array.isArray(fromModel)) throw new Error('UNDERSTANDING_OFFERINGS_INVALID');
         const normalizedText = args.text.replace(/\s+/gu, ' ');
@@ -949,6 +951,16 @@ function websiteModelText(text: string, bounded: boolean): string {
 
 function websiteActivityHeartbeat({ deadlineAt }: InteractiveExtractionTiming): number {
   return deadlineAt === undefined ? 30_000 : INTERACTIVE_MODEL_HEARTBEAT_MS;
+}
+
+function websiteModelFailure(error: unknown, signal: AbortSignal | undefined, deadlineAt: number | undefined): never {
+  // The outer attempt's own timeout can arrive as a DOMException. The
+  // earlier primary-attempt timeout still belongs to cross-channel fallback.
+  if (deadlineAt !== undefined && signal?.aborted && signal.reason === error &&
+      error instanceof Error && error.name === 'TimeoutError') {
+    throw ApplicationFailure.nonRetryable('UNDERSTANDING_TIMEOUT', 'UNDERSTANDING_TIMEOUT');
+  }
+  return skillDenialFailure(error);
 }
 
 function websiteRemainingMs(deadlineAt: number): number {
