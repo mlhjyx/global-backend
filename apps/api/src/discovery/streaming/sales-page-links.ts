@@ -1,6 +1,6 @@
 import { decodeHtmlEntities } from '../../adapters/html-visible-text';
 import { hasProductTerm } from '../product-intent';
-import { isStableSafeHttpsUrl } from '../raw-source-provider-normalizer';
+import { isContactFreeText, isStableSafeHttpsUrl } from '../raw-source-provider-normalizer';
 import { companyWebsiteSource } from '../website-profile/company-overview';
 import { readWebsiteIdentity } from './qualification-evidence';
 
@@ -18,7 +18,9 @@ export function readSalesPageLinks(html: string, base: string): SalesPageLink[] 
     url.hash = '';
     if (!isStableSafeHttpsUrl(url.href) || observed.has(url.href)) continue;
     const label = decodeHtmlEntities(link[2]!.replace(/<[^>]*>/gu, ' ')).replace(/\s+/gu, ' ').trim().slice(0, 160);
-    observed.set(url.href, { url: url.href, label });
+    const candidate = { url: url.href, label };
+    if (!isContactFreeText(label) || (!isShopLink(candidate) && !STORE_PAGE.test(url.pathname))) continue;
+    observed.set(url.href, candidate);
     if (observed.size >= 500) break;
   }
   return [...observed.values()];
@@ -29,7 +31,8 @@ const STORE_PAGE = /\/(?:p|product(?:s|-detail)?|shop|collections?|catalog(?:ue)
 
 export function isShopLink(link: SalesPageLink): boolean {
   const page = new URL(link.url);
-  return STORE_LINK.test(link.label) || STORE_LINK.test(page.pathname);
+  return STORE_LINK.test(link.label) || STORE_LINK.test(page.pathname) ||
+    /(?:shop|store|parts)(?:\.|-)/iu.test(page.hostname);
 }
 
 export function productPageScore(link: SalesPageLink, terms: readonly string[], catalog = false): number {
@@ -56,7 +59,7 @@ export function sameCompanyShop(
   if (!/\b(?:ltd|limited|plc|llp|llc|inc|gmbh)$/u.test(fullName)) return false;
   const legalName = fullName.replace(/\blimited$/u, 'ltd');
   const text = legalText.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').replace(/\blimited\b/gu, 'ltd');
-  for (const declaration of text.matchAll(/\b(?:trading (?:name|style) of|owned and operated by|operated by)\s+/gu)) {
+  for (const declaration of text.matchAll(/\b(?:is (?:a|the) trading (?:name|style) of|is owned and operated by)\s+/gu)) {
     if ((text.slice(declaration.index! + declaration[0].length) + ' ').startsWith(legalName + ' ')) return true;
   }
   return false;

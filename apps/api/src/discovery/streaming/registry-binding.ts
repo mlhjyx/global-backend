@@ -51,13 +51,13 @@ function ukLegalNameKey(name: string): string {
     .replace(/[^\p{L}\p{N}]+/gu, ' ').trim().replace(/\s+(?:ltd|limited)$/u, '');
 }
 
-export function verifyProposedUkDomain(company: Pick<Company, 'country' | 'attributes'>, facts?: WebsiteIdentity): string | null {
+export function verifyProposedUkDomain(company: Pick<Company, 'country' | 'attributes'>, facts?: WebsiteIdentity, domain?: string | null): string | null {
   if (!facts || facts.linkedBrandDomain || facts.registrationNumbers.length !== 1 ||
       inactiveDomainLookupCompany(company.attributes) || websiteIdentityConflicts(company, facts)) return null;
   const original = companyRegistration(company.attributes);
   const country = normalizeCountryValue(company.country);
   if (country && country !== 'GB') return null;
-  if (!original && country !== 'GB' && !facts.registeredCountries.includes('GB')) return null;
+  if (!original && country !== 'GB' && !facts.registeredCountries.includes('GB') && !domain?.endsWith('.uk')) return null;
   return facts.registrationNumbers[0]!;
 }
 
@@ -70,7 +70,7 @@ export async function reconcileWebsiteRegistry(input: {
   const numbers = input.facts?.registrationNumbers ?? [];
   const otherConflict = input.facts && websiteIdentityConflicts(input.company, { ...input.facts, registrationNumbers: [] });
   if (otherConflict || numbers.length > 1) return { outcome: 'conflict' };
-  const proposedNumber = input.verifyProposedDomain ? verifyProposedUkDomain(input.company, input.facts) : null;
+  const proposedNumber = input.verifyProposedDomain ? verifyProposedUkDomain(input.company, input.facts, input.domain) : null;
   if (input.verifyProposedDomain && !proposedNumber) return { outcome: 'unverified' };
   const country = normalizeCountryValue(input.company.country);
   if (!original && country !== 'GB' && !(input.facts?.registeredCountries.includes('GB') || (!country && input.domain?.endsWith('.uk')))) {

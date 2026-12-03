@@ -445,7 +445,13 @@ export async function resolveMissingCompanyDomain(input: {
   const attrs = isPlainRecord(input.company.attributes) ? input.company.attributes : {};
   const region = input.company.region ?? (typeof attrs.listing_location === 'string' && isContactFreeText(attrs.listing_location)
     ? attrs.listing_location : undefined);
-  const query = buildDomainLookupQuery(input.company.name, input.company.country, input.verifyProposedDomain ? region : undefined);
+  // Registry search is a recall step. Trading sites often omit the legal suffix
+  // and words like "official website"; the fetch/registry check provides proof.
+  const searchName = input.verifyProposedDomain
+    ? input.company.name.replace(/\s+(?:ltd\.?|limited|llp|plc)$/iu, '').trim()
+    : input.company.name;
+  const standardQuery = buildDomainLookupQuery(searchName, input.company.country, input.verifyProposedDomain ? region : undefined);
+  const query = input.verifyProposedDomain ? standardQuery.replace(/\s+official website$/u, '') : standardQuery;
   if (!query) return { domain: null, source: 'none' };
   if (input.authorizeExternalAction && !(await input.authorizeExternalAction())) {
     return { domain: null, source: 'none' };

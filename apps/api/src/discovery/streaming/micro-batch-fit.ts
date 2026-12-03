@@ -580,7 +580,7 @@ export async function runMicroBatchStreamingFit(
           search = await entry.candidate.searchSales(usedUrls, Boolean(productGap));
           needsEscalation ||= search.status === 'verified';
           const source = search.verifiedShop ? 'verified_shop' : 'targeted_search';
-          citations.push(...search.evidence.map(e => ({ ...e, source, tenantOnly: true as const })));
+          citations.push(...search.evidence.map((e): FitCitation => ({ ...e, source, tenantOnly: true })));
         }
         if (needsEscalation) {
           escalatedCount += 1;
