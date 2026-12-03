@@ -12,6 +12,9 @@ import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
 import { isExecutionControlError } from '../../execution-limits/execution-control-error';
 
 const ABOUT_PAGE = /(?:^|\/)(?:about(?:-us)?|company(?:-profile)?)(?:[./_-]|$)/iu;
+// Leave time to return partial results before the caller's six-second deadline.
+const COMPANY_PAGES_TIMEOUT_MS = 5_800;
+const CONTROL_CHAIN_TIMEOUT_MS = 4_500;
 
 interface BuyerSourceCheck {
   readonly source: ExtractCompanyWebsiteStreamingInput;
@@ -75,7 +78,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
   let fetched = false;
   let controllerCheck: BuyerSourceEvidence['controllerCheck'] = 'not_requested';
   const [site, registry] = await Promise.allSettled([
-    withFetchDeadline(source.signal, 4500, async signal => {
+    withFetchDeadline(source.signal, COMPANY_PAGES_TIMEOUT_MS, async signal => {
       if (input.fetchCompanyPages === false && pages.length) return;
       const scoped = { ...source, signal };
       const homeUrl = companyWebsiteSource(source.homepageUrl, source.domain) ?? 'https://' + source.domain + '/';
@@ -87,7 +90,7 @@ export async function checkBuyerSources(input: BuyerSourceCheck): Promise<BuyerS
       const about = await fetchSalesEvidencePage(scoped, aboutUrl, mayMatchUrl, 'about');
       if (about) { pages.push(about); fetched = true; }
     }),
-    withFetchDeadline(source.signal, 4500, async signal => {
+    withFetchDeadline(source.signal, CONTROL_CHAIN_TIMEOUT_MS, async signal => {
       if (!input.verifyGroup || normalizeCountryValue(input.country) !== 'GB') return;
       if (input.reserveRegistry && !await input.reserveRegistry()) { controllerCheck = 'limit'; return; }
       signal.throwIfAborted();
