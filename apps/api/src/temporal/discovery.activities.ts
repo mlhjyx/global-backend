@@ -1147,13 +1147,19 @@ export function createDiscoveryActivities(deps: {
         .filter((id): id is string => typeof id === 'string' && id.length > 0);
       const dispatched: PromiseSettledResult<ProviderExecution>[] = await Promise.allSettled(
         adapters.map(async (a) => {
+          const companiesHouse = a.key === 'companies_house_registry';
+          const seller = companiesHouse && subjectId ? await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
+            tx.companyProfile.findFirst({
+              where: { id: subjectId, workspaceId: args.workspaceId, deletedAt: null },
+              select: { industryCode: true },
+            })) : null;
           const durableReceipts: Array<{
             producerId: string;
             receipt: DurableExecutionReceipt;
           }> = [];
           const r = await a.discoverCompanies(q, {
             ...ctx,
-            ...((a.key === 'directory' || a.key === 'companies_house_registry') && activity ? { signal: activity.cancellationSignal } : {}),
+            ...((a.key === 'directory' || companiesHouse) && activity ? { signal: activity.cancellationSignal } : {}),
             onDurableReceipt: (producerId, receipt) => {
               if (!DISCOVERY_DOMAIN_ACK_PRODUCERS.has(producerId)) {
                 throw new ExecutionControlError('DOMAIN_ACK_CONSUMER_BINDING_MISSING');
@@ -1168,9 +1174,12 @@ export function createDiscoveryActivities(deps: {
             remainingQueryMs: () => activity?.cancellationSignal.aborted
               ? 0
               : Math.min(queryDeadlineMs - clock(), lease.slackMs()),
-            ...(a.key === 'companies_house_registry' ? { reserveRegistryProfile: (companyNumber: string) =>
-              deps.prisma.withWorkspace(args.workspaceId, (tx) => reserveCompaniesHouseRegistryProfile(tx,
-                { workspaceId: args.workspaceId, runId: args.runId, planId: receiptIdentity.planId }, companyNumber)) } : {}),
+            ...(companiesHouse ? {
+              sellerIndustryCode: seller?.industryCode,
+              reserveRegistryProfile: (companyNumber: string) =>
+                deps.prisma.withWorkspace(args.workspaceId, (tx) => reserveCompaniesHouseRegistryProfile(tx,
+                  { workspaceId: args.workspaceId, runId: args.runId, planId: receiptIdentity.planId }, companyNumber)),
+            } : {}),
           });
           return { key: a.key, r, durableReceipts };
         }),

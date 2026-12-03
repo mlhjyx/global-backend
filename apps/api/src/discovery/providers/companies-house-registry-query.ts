@@ -1,4 +1,5 @@
 import { MAX_COMPANIES_HOUSE_REGISTRY_PHRASES } from '../../execution-limits/execution-envelope';
+import { canonicalNace, nacePrefixesForIsicCodes } from '../../registry/industry-map';
 import { readBuyerProcurementScenario } from '../buyer-procurement-scenarios';
 import { productCategorySearchTerms, productTerms } from '../product-intent';
 import type { CompanyDiscoveryQuery } from '../provider-contract';
@@ -29,7 +30,18 @@ export function readRegistrySearchPhrases(query: RegistryQuery): string[] {
   return [...phrases.values()];
 }
 
-const INDUSTRIAL_EQUIPMENT = /\b(?:industrial (?:machinery|equipment|automation)|electrical equipment|air compressors?|rotary screw compressors?|variable (?:speed|frequency) drives?|(?:ac|inverter) drives?)\b|工业设备|工业电气|工业自动化|工业机械|空压机|变频器/iu;
+const SELLER_EXEMPT_NACE_DIVISIONS = new Set(['41', '42', '43', '81']);
+
+function sellerInConstructionOrBuildingServices(industryCode: string | null | undefined): boolean {
+  const code = industryCode?.trim().toUpperCase();
+  if (!code) return false;
+  if (code === 'F') return true;
+  const prefixes = nacePrefixesForIsicCodes([code]);
+  if (prefixes.length) return prefixes.some(prefix => SELLER_EXEMPT_NACE_DIVISIONS.has(prefix.slice(0, 2)));
+  // ISIC and NACE share these divisions, including classes absent from the crosswalk.
+  const division = canonicalNace(code.replace(/^(?:F(?=4[123])|N(?=81))/u, ''))?.slice(0, 2);
+  return division !== undefined && SELLER_EXEMPT_NACE_DIVISIONS.has(division);
+}
 
 // Companies House condensed UK SIC. Broad specialised and installation codes
 // (e.g. 43290 / 43999) can describe relevant equipment businesses.
@@ -39,19 +51,13 @@ const UNRELATED_SIC = new Map([
   ['81300', 'landscaping'],
 ]);
 
-export function registrySicFilterApplies(query: RegistryQuery): boolean {
+export function registrySicFilterApplies(query: RegistryQuery, sellerIndustryCode?: string | null): boolean {
   const { filters } = query;
   const scenario = readBuyerProcurementScenario(filters);
   const role = tradeRoleFor(query);
   const distributor = scenario ? scenario === 'distribution'
     : role ? role === 'distributor' : filters.buyer_segment === 'product_channel';
-  return distributor && [
-    ...productCategorySearchTerms(query),
-    ...productTerms(filters.confirmed_products),
-    ...productTerms(filters.product),
-    ...productTerms(filters.industry),
-    ...productTerms(filters.sub_industry),
-  ].some((term) => INDUSTRIAL_EQUIPMENT.test(term));
+  return distributor && !sellerInConstructionOrBuildingServices(sellerIndustryCode);
 }
 
 export function hasUnrelatedRegistrySic(sicCodes: readonly string[] | undefined): boolean {

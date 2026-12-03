@@ -218,7 +218,7 @@ export class CompaniesHouseRegistryDiscoveryProvider implements CompanyDiscovery
       }
     }
     const candidates = [...companies.values()];
-    const profiles = registrySicFilterApplies(query)
+    const profiles = registrySicFilterApplies(query, opts?.sellerIndustryCode)
       ? await assessRegistryProfiles(broker, ctx, opts, candidates)
       : candidates.map((): ProfileAssessment => ({ status: 'REGISTRY_SIC_NOT_APPLICABLE', sicCodes: [] }));
     ctx.signal?.throwIfAborted();
