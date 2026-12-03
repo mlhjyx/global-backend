@@ -1,7 +1,5 @@
-import { withFetchDeadline, WebsiteDeadline } from '../discovery/streaming/fetch-deadline';
 import {
   STREAMING_L1_EARLY_GROUPS, STREAMING_L1_READY_GROUP_SIZE, STREAMING_L1_READY_WAIT_MS,
-  STREAMING_L1_OBJECTIVE_PRIMARY_MS, STREAMING_L1_OBJECTIVE_TOTAL_MS,
 } from '../execution-limits/streaming-l1-limits';
 import { L1_SALES_SEARCHES_PER_RUN } from '../execution-limits/rejudge-limits';
 import { captureSalesEvidence, salesPageHash, validSalesEvidence } from '../shared-facts/website-sales-evidence';
@@ -415,10 +413,8 @@ async function extractSingleCompanyForMicroBatch(params: {
       cooldownFlagged: resolved.cooldownFlagged, retryAfterDays: resolved.cooldownRetryAfterDays,
     };
     const objectiveProfile = resolved.sharedObjectiveProfile ?? (await stages.run('extract', (signal) =>
-      withFetchDeadline(signal, STREAMING_L1_OBJECTIVE_TOTAL_MS, objectiveSignal =>
-        extractObjectiveCompanyProfile({ ...objectiveInput, signal: objectiveSignal,
-          primaryAttemptTimeoutMs: STREAMING_L1_OBJECTIVE_PRIMARY_MS })), false).catch((error: unknown) => {
-        if (!(error instanceof L1StageTimeout || error instanceof WebsiteDeadline)) throw error;
+      extractObjectiveCompanyProfile({ ...objectiveInput, signal }), false).catch((error: unknown) => {
+        if (!(error instanceof L1StageTimeout)) throw error;
         // Keep the captured page. Rebuild just the objective profile from that evidence
         // without repeating a model request whose provider may already have charged it.
         stages.retries.extract++;
@@ -810,7 +806,7 @@ export async function processStreamingL1MicroBatchHelper(
     failedCount += fitRun.failedCompanyIds.length;
   };
 
-  // Admit up to three early groups plus the final remainder. The first ready companies
+  // Admit at most two early groups plus the final remainder. The first ready companies
   // can be judged while their slower siblings still crawl or extract.
   const ready: PreparedCompanyForFit[] = [];
   const fitting: Promise<void>[] = [];

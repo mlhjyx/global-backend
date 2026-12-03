@@ -146,7 +146,6 @@ interface MergedObjectiveModelOutput {
 
 export interface ExtractObjectiveCompanyInput {
   readonly signal?: AbortSignal;
-  readonly primaryAttemptTimeoutMs?: number;
   readonly rulesOnly?: boolean;
   readonly gateway: ModelGateway;
   readonly runtimeTelemetry?: RuntimeTelemetry;
@@ -569,7 +568,7 @@ export async function extractObjectiveCompanyProfile(
       },
       {
         contractVersion: OBJECTIVE_EXTRACTION_SCHEMA_VERSION,
-        telemetry: input.runtimeTelemetry, primaryAttemptTimeoutMs: input.primaryAttemptTimeoutMs,
+        telemetry: input.runtimeTelemetry,
       },
     );
 
