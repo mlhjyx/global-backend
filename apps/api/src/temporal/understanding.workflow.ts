@@ -1,7 +1,9 @@
 import {
+  ActivityFailure,
   ApplicationFailure,
   CancellationScope,
   TemporalFailure,
+  TimeoutFailure,
   isCancellation,
   patched,
   proxyActivities,
@@ -177,7 +179,10 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
           throw error;
         }
       }).catch((error: unknown) => {
-        if (isCancellation(error) && !workflowScope.consideredCancelled) {
+        const activityTimedOut = interactive && error instanceof ActivityFailure &&
+          (error.cause instanceof TimeoutFailure ||
+            (error.cause instanceof ApplicationFailure && error.cause.type === 'TimeoutError'));
+        if ((isCancellation(error) || activityTimedOut) && !workflowScope.consideredCancelled) {
           throw ApplicationFailure.nonRetryable('UNDERSTANDING_TIMEOUT', 'UNDERSTANDING_TIMEOUT');
         }
         throw error;
