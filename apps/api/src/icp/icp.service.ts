@@ -27,6 +27,7 @@ import {
   boundedTargetCountries,
   collectIndustryTerms,
   TED_QUERY_SOURCE,
+  type PlanQueryShape,
 } from '../discovery/icp-to-cpv';
 import { resolveIcpToFda, buildFdaQuery, FDA_QUERY_SOURCE } from '../discovery/icp-to-fda';
 import { withIcpTradeRole } from '../discovery/icp-trade-role';
