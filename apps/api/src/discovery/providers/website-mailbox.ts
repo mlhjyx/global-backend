@@ -4,7 +4,7 @@ import { cleanEmail } from '../../acquisition/clean';
 import { extractPublicContacts } from '../../adapters/contact-extractor';
 import { applyLearnedPattern, inferEmailPattern, type KnownEmailSample } from '../email-format-learning';
 import { isCompanyWebsitePageUrl } from '../impressum/find-legal-pages';
-import { decodeCfEmail, decodeHtmlEntities, decodeObfuscatedEmails } from '../impressum/impressum-extract';
+import { decodeHtmlEntities, decodeObfuscatedEmails } from '../impressum/impressum-extract';
 import { canonicalizeSuppressionValue } from '../suppression-value';
 
 export function companyEmailDomain(email: string, companyDomain: string): string | null {
@@ -13,7 +13,10 @@ export function companyEmailDomain(email: string, companyDomain: string): string
   return host && company && (host === company || host.endsWith(`.${company}`)) ? host : null;
 }
 
-/** Read explicit mailto and Cloudflare email attributes, without treating HTML/script text as evidence. */
+/**
+ * Read explicit mailto links, without treating HTML/script text as evidence. Cloudflare-obfuscated
+ * addresses (data-cfemail) are deliberately not decoded (product decision 2026-12-03).
+ */
 export function websiteHtmlEmailLinks(html: string): string[] {
   const values = new Set<string>();
   const bounded = html.slice(0, 300_000);
@@ -24,11 +27,6 @@ export function websiteHtmlEmailLinks(html: string): string[] {
       // Malformed percent encodings are not addresses.
     }
     if (values.size >= 30) break;
-  }
-  for (const match of bounded.matchAll(/\bdata-cfemail=["']([0-9a-f]{4,512})["']/giu)) {
-    if (values.size >= 30) break;
-    const email = decodeCfEmail(match[1]!);
-    if (email) values.add(email);
   }
   return [...values].flatMap((value) => cleanEmail(value)?.value ?? []);
 }

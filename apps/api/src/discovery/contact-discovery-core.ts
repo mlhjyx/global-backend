@@ -40,7 +40,7 @@ import {
 
 const CONTACT_DISCOVERY_RECEIPT_PRODUCERS = Object.freeze([
   'crawl4ai.fetch',
-  // A1：Impressum 页的渲染后 HTML（JSON-LD/cfemail 取数面）同样产生持久回执。
+  // A1：Impressum 页的渲染后 HTML（JSON-LD 取数面）同样产生持久回执。
   'crawl4ai.render',
   'companies_house.search',
   'inpi_rne.search',

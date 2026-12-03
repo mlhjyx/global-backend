@@ -3,7 +3,6 @@ import { extractFooterContactsFromHtml } from '../../adapters/footer-contact-cap
 import { classifyContactEmail, isCompanyRoleAlias, isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import type { CompanyChannelInput, CompanyChannelSourceType } from '../company-contact-channel';
 import {
-  decodeCfEmail,
   decodeHtmlEntities,
   decodeObfuscatedEmails,
   extractJsonLdContacts,
@@ -78,7 +77,6 @@ export function hasBusinessEmailLabel(text: string): boolean {
 
 const MAILTO_RE = /mailto:([^"'>\s]+)/giu;
 const TEL_HREF_RE = /href=["']tel:([^"']+)["']/giu;
-const CFEMAIL_RE = /data-cfemail=["']([0-9a-f]+)["']/giu;
 
 function dialOf(country: string | undefined): 'DE' | 'AT' | 'CH' | undefined {
   const iso = (country ?? '').trim().toUpperCase();
@@ -142,10 +140,6 @@ function collectHtmlPageChannels(
   for (const match of html.matchAll(MAILTO_RE)) {
     const addr = decodingPercent(match[1] ?? '').split('?')[0] ?? '';
     pushEmail(page, addr);
-  }
-  for (const match of html.matchAll(CFEMAIL_RE)) {
-    const decoded = decodeCfEmail(match[1] ?? '');
-    if (decoded) pushEmail(page, decoded);
   }
   for (const match of html.matchAll(TEL_HREF_RE)) {
     pushPhone(page, decodingPercent(match[1] ?? ''), true);
@@ -258,7 +252,8 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
     if (out.length >= cap) break;
     if (!isCompanyWebsitePageUrl(page.url, domain) ||
         /(?:^|[/_-])(?:jobs?|careers?|recruitment|vacancies|karriere)(?:[/._-]|$)/iu.test(new URL(page.url).pathname)) continue;
-    // HTML 面：mailto / cfemail / JSON-LD / Pre-Readability 页脚（markdown 里看不到的形态）。
+    // HTML 面：mailto / JSON-LD / Pre-Readability 页脚（markdown 里看不到的形态）。
+    // Cloudflare 混淆邮箱（data-cfemail）按 2026-12-03 产品决定不还原、不入库。
     collectHtmlPageChannels(page, domain, pushEmail, pushPhone);
     // 文本面：确定性正则（邮箱/电话/混淆形态）。
     const textFound = extractPublicContacts([{ url: page.url, text: page.text }]);

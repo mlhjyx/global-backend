@@ -58,7 +58,7 @@ import type { ContactDiscoveryContext } from '../provider-contract';
 import { linkedCompanyPdfs, officialContactPage } from './official-contact-page';
 import { isCompanyWebsitePageUrl, isStrictContactPageUrl, rankLegalPageLinks, legalPageCandidates } from '../impressum/find-legal-pages';
 import { collectCompanyChannels, type ImpressumPage } from '../impressum/collect-company-channels';
-import { stripHtml } from '../impressum/impressum-extract';
+import { countCfObfuscatedEmails, stripHtml } from '../impressum/impressum-extract';
 import { isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import { cleanEmail } from '../../acquisition/clean';
 import { canonicalizeSuppressionValue } from '../suppression-value';
@@ -609,6 +609,8 @@ export class PublicWebDiscoveryProvider
       }
     }
     const missing = new Set<string>();
+    // Cloudflare-obfuscated addresses are not decoded (product decision 2026-12-03); count markers for the log only.
+    let cfObfuscatedEmails = 0;
     const readOfficial = async (url: string) => {
       try {
         const { data } = await this.deps.broker!.invoke<HttpGetInput, HttpGetOutput>('http.get',
@@ -616,6 +618,7 @@ export class PublicWebDiscoveryProvider
         if (data.blocked || data.status === 404 || data.status === 410) missing.add(url);
         if (data.ok && !data.blocked && data.finalUrl && isCompanyWebsitePageUrl(data.finalUrl, company.domain!) &&
             /<(?:html|body|head|!doctype)\b/iu.test(data.text)) {
+          cfObfuscatedEmails += countCfObfuscatedEmails(data.text);
           const page = officialContactPage(data.text, data.finalUrl, company.domain!);
           for (const link of page.links) observedLinks.add(link);
           return page;
@@ -712,6 +715,7 @@ export class PublicWebDiscoveryProvider
               if (isExecutionControlError(altError)) throw altError;
             }
           }
+          cfObfuscatedEmails += countCfObfuscatedEmails(html);
           pages.push({ url: usedUrl, text, html });
           channelPages.push({ url: usedUrl, kind: candidate.kind, html, text });
         } catch (error) {
@@ -756,6 +760,9 @@ export class PublicWebDiscoveryProvider
       companyName: company.name,
       pages: [...channelPages, ...(pages[0] ? [{ ...pages[0], kind: 'about' as const }] : [])],
     });
+    if (cfObfuscatedEmails) {
+      this.log(`${company.domain}: ${cfObfuscatedEmails} Cloudflare-obfuscated email marker(s) left undecoded`);
+    }
     return {
       directoryEvidence,
       contacts: buildPublicContacts(company.domain, [...emails.values()]),
