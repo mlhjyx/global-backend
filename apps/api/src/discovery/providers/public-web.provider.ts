@@ -3,7 +3,7 @@ import { hasContactForm } from '../website-profile/contact-paths';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import type { DiscoveryProviderResultItem } from '../provider-contract';
 import { keepControlledTerms } from '../source-payload-mapping';
-import { anchorProductSearch, hasProductTerm, productCategorySearchTerms, productSearchAnchors, readProductIntent, supplementarySearchAnchors } from '../product-intent';
+import { anchorProductSearch, hasProductTerm, productCategorySearchTerms, productSearchAnchors, supplementarySearchAnchors } from '../product-intent';
 import { collectWebsitePersonalEmails } from './website-mailbox';
 import { normalizeCompanyNameTypography as companyName } from '../company-name-format';
 import { readBuyerProcurementScenario } from '../buyer-procurement-scenarios';
@@ -1146,8 +1146,8 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   const industries = searchableTerms([...arr(f.industry), ...arr(f.sub_industry)], language).slice(0, 2);
   const anchors = productSearchAnchors(query);
   const products = anchors.length > 0 ? anchors.slice(0, 2) : searchableTerms(arr(f.product), language).slice(0, 2);
-  const category = language === 'en' || language === 'zh'
-    ? productCategorySearchTerms(readProductIntent(f), language)[0]
+  const category = f.search_product_language === language || language === 'en' || language === 'zh'
+    ? productCategorySearchTerms(query)[0]
     : undefined;
   const role = tradeRoleFor(query);
   const roleTerms = tradeRoleTerms(role, language);

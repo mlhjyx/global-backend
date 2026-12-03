@@ -1,3 +1,4 @@
+import { queryPlanSearchCategoriesSchema } from '../ai-tasks/query-plan-search-categories.schema';
 import { cleanDirectoryListingLocation } from '../discovery/directory-record-cleaner';
 import { isContactFreeText } from '../discovery/raw-source-provider-normalizer';
 import { projectionInvalid, ownDataRecord, denseArray, field, hasField, readModelResult, stringSchema, numberSchema, arraySchema, objectSchema, optionalObjectSchema, modelResultSchema, restoreModelResult, projectModelResultEnvelope, type JsonSchema, type UnknownRecord } from "./model-result-projection-helpers";
@@ -583,6 +584,7 @@ const queryPlanDefinition: TypedProjectionDefinition<unknown, unknown> = {
             ],
           ),
         ),
+        searchProductCategories: queryPlanSearchCategoriesSchema,
         estimatedVolume: numberSchema(0, 1_000_000_000, true),
       },
       ["queries", "estimatedVolume"],
@@ -591,7 +593,7 @@ const queryPlanDefinition: TypedProjectionDefinition<unknown, unknown> = {
   project(raw) {
     const result = readModelResult(
       raw,
-      ["queries", "estimated_volume"],
+      ["queries", "estimated_volume", "search_product_categories"],
       ["queries", "estimated_volume"],
     );
     return projectModelResultEnvelope(result, {
@@ -613,11 +615,21 @@ const queryPlanDefinition: TypedProjectionDefinition<unknown, unknown> = {
         };
       }),
       estimatedVolume: field(result.data, "estimated_volume"),
+      ...(hasField(result.data, "search_product_categories") ? {
+        searchProductCategories: denseArray(field(result.data, "search_product_categories")).map((entry) => {
+          const group = ownDataRecord(entry, ["language", "terms"], ["language", "terms"]);
+          const keys = ["term", "confirmedProduct", "reason"];
+          return {
+            language: field(group, "language"),
+            terms: denseArray(field(group, "terms")).map((term) => ownDataRecord(term, keys, keys)),
+          };
+        }),
+      } : {}),
     });
   },
   restore(projected) {
     const result = projected as {
-      data: { queries: readonly UnknownRecord[]; estimatedVolume: number };
+      data: { queries: readonly UnknownRecord[]; estimatedVolume: number; searchProductCategories?: unknown };
       provider: string;
       model: string;
     };
@@ -630,6 +642,9 @@ const queryPlanDefinition: TypedProjectionDefinition<unknown, unknown> = {
         priority: query.priority,
       })),
       estimated_volume: result.data.estimatedVolume,
+      ...(hasField(result.data, "searchProductCategories") ? {
+        search_product_categories: result.data.searchProductCategories,
+      } : {}),
     });
   },
 };

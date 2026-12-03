@@ -1,4 +1,4 @@
-import { searchLanguageFor, searchableTerms, type SearchLanguage } from './search-localization';
+import { searchLanguageFor, searchableTerms } from './search-localization';
 
 export interface ProductIntent {
   readonly confirmed_products: readonly string[];
@@ -8,12 +8,9 @@ export interface ProductIntent {
 
 const SOLAR_PRODUCT = /\b(?:solar|photovoltaics?|pv|hjt|topcon)\b|fotovolta|fotowolta|zonnepane|solaranlag|solarteur|güneş\s+enerj|太陽光|태양광|光伏|太阳能|điện mặt trời|โซล่าเซลล์/iu;
 const SOLAR_CHANNEL = /\bepc\b|工程总包/iu;
-const OIL_ROTARY_SCREW_COMPRESSOR =
-  /^(?:industrial )?oil (?:injected|flooded|lubricated) rotary screw(?: air)? compressors?$/u;
 interface ProductAlias {
   pattern: RegExp;
   terms: readonly string[];
-  searchPattern?: RegExp;
   searchTerms?: readonly string[];
 }
 
@@ -27,7 +24,6 @@ const ALIASES: readonly ProductAlias[] = [
   {
     pattern: /\b(?:air compressors?|compressed air)\b|空压机|空气压缩机/iu,
     terms: ['air compressor', 'compressed air equipment', '空压机'],
-    searchPattern: OIL_ROTARY_SCREW_COMPRESSOR,
   },
   { pattern: /\bstainless steel pumps?\b|不锈钢泵/iu, terms: ['stainless steel pump', '不锈钢泵'] },
 ];
@@ -104,23 +100,27 @@ export function directProductTerms(intent: ProductIntent): string[] {
 }
 
 /** Broader recall terms are search vocabulary. Keep qualification on the original product intent. */
-export function productCategorySearchTerms(intent: ProductIntent, language: SearchLanguage): string[] {
-  const categories = ALIASES
-    .filter(({ pattern, searchPattern }) => intent.confirmed_products.some((term) => {
-      const product = normalizedText(term);
-      return pattern.test(product) || searchPattern?.test(product);
-    }))
+export function productCategorySearchTerms(query: { filters?: Record<string, unknown> }): string[] {
+  const intent = readProductIntent(query.filters);
+  if (!intent.confirmed_products.length) return [];
+  const language = searchLanguageFor(query);
+  const accepted = query.filters?.search_product_language === language
+    ? searchableTerms(productTerms(query.filters.search_product_categories), language).slice(0, 4)
+    : [];
+  if (accepted.length) return accepted;
+  const fallback = ALIASES
+    .filter(({ pattern }) => intent.confirmed_products.some((term) => pattern.test(normalizedText(term))))
     .flatMap(({ terms, searchTerms }) => searchTerms ?? terms);
-  return productTerms(searchableTerms(categories, language));
+  return productTerms(searchableTerms(fallback, language)).slice(0, 4);
 }
 
 export function productSearchAnchors(query: { filters?: Record<string, unknown> }): string[] {
   const intent = readProductIntent(query.filters);
   if (!intent.confirmed_products.length) return [];
   const language = searchLanguageFor(query);
-  const categories = productCategorySearchTerms(intent, language);
+  const categories = productCategorySearchTerms(query);
   const names = searchableTerms([...intent.direct_product_synonyms, ...intent.confirmed_products], language);
-  const localized = productTerms(language === 'en' || language === 'zh'
+  const localized = productTerms(query.filters?.search_product_language === language || language === 'en' || language === 'zh'
     ? [...categories, ...names]
     : [...names, ...categories]);
   return localized.length ? localized : [...intent.confirmed_products];
@@ -144,10 +144,6 @@ export function supplementarySearchAnchors(query: { filters?: Record<string, unk
     const scoped = productTerms(query.keywords).filter(term => hasProductTerm(term, anchors));
     if (scoped.length) return scoped;
   }
-  const confirmed = readProductIntent(query.filters).confirmed_products;
-  if (searchLanguageFor(query) === 'en' && confirmed.some((term) => OIL_ROTARY_SCREW_COMPRESSOR.test(normalizedText(term)))) {
-    return [...anchors, 'rotary screw compressor', 'rotary screw air compressor'];
-  }
   return anchors;
 }
 
@@ -166,7 +162,7 @@ export function withProductIntent<Q extends { filters?: Record<string, unknown>;
   const anchors = productSearchAnchors({ filters });
   const places = (providerKey ?? query.filters?.source_hint) === 'google_places';
   const language = searchLanguageFor({ filters });
-  const categories = productCategorySearchTerms(intent, language);
+  const categories = productCategorySearchTerms({ filters });
   const existing = searchableTerms(productTerms(query.keywords), language).filter((term) =>
     (!places || hasSolarProduct(intent.confirmed_products) ||
       (!SOLAR_PRODUCT.test(term) && !SOLAR_CHANNEL.test(term))) &&

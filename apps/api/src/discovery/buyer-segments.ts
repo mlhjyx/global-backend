@@ -69,7 +69,7 @@ function segmentKeywords(query: PlanQueryShape, segment: BuyerSegment, applicati
   const anchors = productSearchAnchors(query);
   const product = anchors[0];
   if (!product || segment === 'product_channel') return query.keywords;
-  const categories = productCategorySearchTerms(readProductIntent(query.filters), language);
+  const categories = productCategorySearchTerms(query);
   if (segment === 'end_user') return productTerms([`${product} ${procurement}`, ...categories]);
   if (segment === 'oem_integrator') {
     const contexts = applications.length ? applications : [equipment];

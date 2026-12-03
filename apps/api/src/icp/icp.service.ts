@@ -1,5 +1,5 @@
 import { planBuyerSegments, profileBuyerSegments, SEGMENT_EVIDENCE } from '../discovery/buyer-segments';
-import { directProductTerms, productCategorySearchTerms, readProductIntent, withProductIntent } from '../discovery/product-intent';
+import { directProductTerms, readProductIntent, withProductIntent } from '../discovery/product-intent';
 import { randomUUID } from 'node:crypto';
 import { PLANNER_LANGUAGE_NAMES, plannerKeywordLanguage, plannerKeywordsMismatch } from './icp-planner-language';
 import {
@@ -64,7 +64,8 @@ import {
   resolveAdaptiveBanditPlan,
 } from './icp-query-plan-adaptive';
 import { trialSourceProviders } from '../discovery/source-trial';
-import { searchLanguagesForMarkets } from '../discovery/search-localization';
+import { validatePlanSearchCategories } from './icp-query-plan-categories';
+import { searchLanguageFor, searchLanguagesForMarkets, type SearchLanguage } from '../discovery/search-localization';
 import { executeStructuredTaskWithRuntime } from '../model-runtime/structured-task-runtime-bridge';
 import { LangfuseRuntimeTelemetryService } from '../model-runtime';
 import { filterUnmatchableIcpRules, sanitizeIcpAttributesInPlace, sanitizeIcpExclusions } from './icp-output-sanitizer';
@@ -123,6 +124,7 @@ interface QueryPlanModelOutput {
     priority: number;
   }[];
   estimated_volume: number;
+  search_product_categories?: unknown;
 }
 
 const RULE_KINDS = ['MUST_HAVE', 'NICE_TO_HAVE', 'EXCLUSION'] as const;
@@ -617,12 +619,14 @@ export class IcpService {
       ...marketList((icp.companyAttributes as { country?: unknown } | null)?.country),
     ]);
     const primaryLanguage = languages[0];
-    const searchCategories = [...new Set((languages.length ? languages : ['en' as const])
-      .flatMap(language => productCategorySearchTerms(intent, language)))];
+    const categoryLanguages: readonly SearchLanguage[] = languages.length ? languages : ['en'];
+    const categoryPrompt = intent.confirmed_products.length
+      ? `\n额外输出 search_product_categories。为每个检索语言（${categoryLanguages.join('、')}）给 1–4 个当地买家或经销商实际会搜的简短通用品类名。在 confirmedProduct 中逐字引用下方 confirmed_products 的其中一项作为依据，在 reason 中同时引用该产品和品类名，解释从属关系。去掉品牌、型号、规格和角色词。相邻设备、应用行业和无关品类不能入选。`
+      : '';
     const icpBrief = {
       name: icp.name,
       company_attributes: icp.companyAttributes,
-      ...(searchCategories.length ? { search_product_categories: searchCategories } : {}),
+      confirmed_products: intent.confirmed_products,
       buyer_segment_evidence: profileBuyerSegments(icp.companyAttributes).map(segment => SEGMENT_EVIDENCE[segment]),
       target_markets: icp.targetMarkets,
       trigger_signals: icp.triggerSignals,
@@ -636,7 +640,7 @@ export class IcpService {
       targetCountryCount > 1
         ? `\n多国目标市场要求：ICP 指定了 ${targetCountryCount} 个目标市场，请按目标市场分散规划查询（每个目标市场至少覆盖 1 组以上核心源查询），不要全部集中在第一个国家；filters.country 请统一写两位 ISO 国家码（如 DE、GB、NL）。`
         : '\nfilters.country 请优先写两位 ISO 国家码（如 DE、GB、NL）。';
-    const queryPlanPrompt = `ICP 定义：\n${JSON.stringify(icpBrief, null, 2)}\n\n请生成多源查询计划，输出中文 rationale。\n${plannerSourcePrompt(plannerSources)}\n${plannerKeywordLanguage(icp.targetMarkets, icp.companyAttributes)}${multiMarketNote}${feedbackNote ? `\n\n${feedbackNote}` : ''}${adaptivePromptNotes}${scenarioNote}`;
+    const queryPlanPrompt = `ICP 定义：\n${JSON.stringify(icpBrief, null, 2)}\n\n请生成多源查询计划，输出中文 rationale。\n${plannerSourcePrompt(plannerSources)}\n${plannerKeywordLanguage(icp.targetMarkets, icp.companyAttributes)}${multiMarketNote}${categoryPrompt}${feedbackNote ? `\n\n${feedbackNote}` : ''}${adaptivePromptNotes}${scenarioNote}`;
     const runPlanner = (prompt: string) => executeStructuredTaskWithRuntime<QueryPlanModelOutput>(
       this.gateway,
       {
@@ -668,7 +672,7 @@ export class IcpService {
     if (plannerKeywordsMismatch(routing.queries, primaryLanguage)) {
       const languageName = primaryLanguage ? PLANNER_LANGUAGE_NAMES[primaryLanguage] : undefined;
       result = await runPlanner(
-        `${queryPlanPrompt}\n\n上一次输出的 keywords 语言与目标市场不符：所有 keywords 必须用${languageName ?? '目标市场语言'}书写（不得出现中文）。请重写整个查询计划。`,
+        `${queryPlanPrompt}\n\n上一次输出的 keywords 语言与目标市场不符：所有 keywords 必须用${languageName ?? '目标市场语言'}书写。请重写整个查询计划。`,
       );
       out = result.data;
       routing = routePlanned(out);
@@ -681,6 +685,15 @@ export class IcpService {
         });
       }
     }
+    const categories = validatePlanSearchCategories(out.search_product_categories, intent, categoryLanguages, icp.companyAttributes);
+    const attachSearchCategories = (query: PlanQueryShape): PlanQueryShape => {
+      const language = searchLanguageFor(query);
+      const terms = categories.get(language);
+      if (!terms?.length) return query;
+      return { ...query, filters: {
+        ...query.filters, search_product_categories: terms, search_product_language: language,
+      } };
+    };
     const modelQueries = (out.queries ?? []) as QueryPlanModelOutput['queries'];
     // 血缘闸门：已启用却没有受治理血缘的冷路径源（TED/openFDA）不注入，也按 SOURCE_LINEAGE_UNAVAILABLE 记进移出说明。
     const dropped = countLineageGatedColdPaths(routing.dropped, enabledSources, [
@@ -690,7 +703,7 @@ export class IcpService {
     // G3 5.3：ICP 的贸易角色（分销商/制造商）确定性写进未带角色的 planner 查询，关键词搜索据此构造角色词。
     const planned = withCheapFirstShadowNote(
       withDroppedQueryNote(
-        withIcpTradeRole(routing.queries.map((query) => withProductIntent(query, intent)), icp.companyAttributes),
+        withIcpTradeRole(routing.queries.map((query) => withProductIntent(attachSearchCategories(query), intent)), icp.companyAttributes),
         dropped,
       ),
       routing.cheapFirstShadow,
@@ -728,7 +741,7 @@ export class IcpService {
     queries = withIcpSniperAndSeedFilters(queries, icp.companyAttributes, verdictFeedback.acceptedSeeds);
 
     queries = prepareBuyerScenarioQueries(queries, scenario, icp.targetMarkets);
-    queries = normalizePlanQueryCountries(queries);
+    queries = normalizePlanQueryCountries(queries).map(attachSearchCategories);
     queries = planBuyerSegments(applyAdaptivePostPlanning(queries, adaptiveSignals, banditPlan), icp.companyAttributes);
     queries = applyQueryFamilyFeedback(
       queries,

@@ -78,7 +78,7 @@ export function plannerKeywordLanguage(targetMarkets: unknown, companyAttributes
     : `keywords 必须全部用${names[0] ?? '目标市场的当地语言'}书写`;
   const fallback = names.length ? '' : '无法确定时用英语。';
   const packNote = resolvedPacks.queryPlanHints.promptNote ? `\n${resolvedPacks.queryPlanHints.promptNote}` : '';
-  return `keywords 会直接交给目标市场的搜索引擎。${rule}，使用当地行业的常用说法与同义词，不得出现中文。${fallback}filters 里的 industry、country 仍可用中文，供规范词表映射。${packNote}`;
+  return `keywords 会直接交给目标市场的搜索引擎。${rule}，使用当地行业的常用说法与同义词。${fallback}filters 里的 industry、country 仍可用中文，供规范词表映射。${packNote}`;
 }
 
 /** P2 §2.3：关键词存在却全部不能用于目标语言的检索 → 规划器语言不符（触发一次重写）。 */
