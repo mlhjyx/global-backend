@@ -1,6 +1,6 @@
 import { readRegistrationMarks, storedWebsiteIdentity, ukRegistrationNumber, type WebsiteIdentity } from './website-registration';
 export type { WebsiteIdentity } from './website-registration';
-import { normalizeCountryValue } from '../company-normalization';
+import { inferCountryFromAttributes, normalizeCountryValue } from '../company-normalization';
 import { normalizeCompanyName, normalizeDomain } from '../identity';
 import { normalizeMarketIsos } from '../judgment/gates';
 import { inferPrefilterCountry } from '../prefilter-country';
@@ -27,6 +27,16 @@ export function companyRegistration(attributes: unknown): string | null {
   const oc = record(record(attributes).opencorporates);
   return ukRegistrationNumber(registry(attributes).company_number) ??
     (oc.jurisdiction_code === 'gb' ? ukRegistrationNumber(oc.company_number) : null);
+}
+
+export function companyRegistryCountry(attributes: unknown): string | undefined {
+  if (companyRegistration(attributes)) return 'GB';
+  const oc = record(record(attributes).opencorporates);
+  if (typeof oc.company_number === 'string' && typeof oc.jurisdiction_code === 'string') {
+    const country = normalizeCountryValue(oc.jurisdiction_code.split('_')[0]);
+    if (country) return country;
+  }
+  return inferCountryFromAttributes(attributes)?.iso;
 }
 
 export function hasRegistrationEvidence(attributes: unknown): boolean {
@@ -66,26 +76,69 @@ export function websiteIdentityConflicts(company: { country: string | null; attr
     (country && facts.registeredCountries.length && !facts.registeredCountries.includes(country)));
 }
 
-interface BuyerIdentity { name: string; domain: string | null; country: string | null; attributes?: unknown }
+export interface SourcedCompanyFact {
+  readonly url: string;
+  readonly quote: string;
+  readonly observedAt: string;
+}
+
+export interface CompanyLocationEvidence extends SourcedCompanyFact {
+  readonly kind: 'registration' | 'operations';
+  readonly country: string;
+}
+
+export interface PurchasingGroupEvidence extends SourcedCompanyFact {
+  readonly name: string;
+  readonly country: string;
+  readonly registrationNumber?: string;
+}
+
+interface BuyerIdentity {
+  name: string;
+  domain: string | null;
+  country: string | null;
+  attributes?: unknown;
+  purchasingGroup?: PurchasingGroupEvidence;
+  independentPurchasing?: boolean;
+}
 
 export function samePurchasingCompany(left: BuyerIdentity, right: BuyerIdentity): boolean {
   const a = companyRegistration(left.attributes);
   const b = companyRegistration(right.attributes);
-  if (a && b) return a === b;
+  if (a && b && a === b) return true;
   const domain = normalizeDomain(left.domain);
   const name = normalizeCompanyName(left.name);
-  return Boolean(domain && name && domain === normalizeDomain(right.domain) && name === normalizeCompanyName(right.name) &&
-    (!left.country || !right.country || left.country === right.country));
+  if ((!a || !b) && domain && name && domain === normalizeDomain(right.domain) &&
+      name === normalizeCompanyName(right.name) && (!left.country || !right.country || left.country === right.country)) return true;
+  if (left.independentPurchasing || right.independentPurchasing) return false;
+
+  const country = normalizeCountryValue(left.country);
+  if (!country || country !== normalizeCountryValue(right.country)) return false;
+  const rightName = normalizeCompanyName(right.name);
+  const leftGroup = left.purchasingGroup?.country === country ? left.purchasingGroup : undefined;
+  const rightGroup = right.purchasingGroup?.country === country ? right.purchasingGroup : undefined;
+  const parentMatches = (group: PurchasingGroupEvidence | undefined, otherName: string, otherNumber: string | null) => {
+    if (!group) return false;
+    if (group.registrationNumber && otherNumber) return group.registrationNumber === otherNumber;
+    const groupName = normalizeCompanyName(group.name);
+    return Boolean(groupName && groupName === otherName);
+  };
+  return parentMatches(leftGroup, rightName, b) || parentMatches(rightGroup, name, a) ||
+    Boolean(leftGroup && rightGroup && parentMatches(leftGroup, normalizeCompanyName(rightGroup.name), rightGroup.registrationNumber ?? null));
 }
 
-export function hasTargetMarketEvidence(markets: unknown, company: BuyerIdentity, served: readonly string[], phones: readonly string[]): boolean {
+export function targetCountryCodes(markets: unknown): string[] {
   const terms = Array.isArray(markets) ? markets.flatMap((item) => {
     const obj = record(item);
     const term = typeof item === 'string' ? item : obj.code ?? obj.iso ?? obj.country ?? obj.name;
     return typeof term === 'string' ? [term] : [];
   }) : [];
-  const targets = normalizeMarketIsos(terms);
+  return normalizeMarketIsos(terms);
+}
+
+export function hasTargetMarketEvidence(markets: unknown, company: BuyerIdentity, locations: readonly string[], phones: readonly string[]): boolean {
+  const targets = targetCountryCodes(markets);
   if (!targets.length) return true;
   const local = inferPrefilterCountry({ ...company, phones });
-  return Boolean(local && targets.includes(local.iso)) || normalizeMarketIsos(served).some((iso) => targets.includes(iso));
+  return Boolean(local && targets.includes(local.iso)) || normalizeMarketIsos(locations).some((iso) => targets.includes(iso));
 }

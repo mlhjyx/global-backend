@@ -168,6 +168,27 @@ export function isCompaniesHouseCompanyNumber(value: string): boolean {
   return /^(?:[A-Z]{2}\d{6}|\d{8})$/u.test(value);
 }
 
+export interface ChCorporateController {
+  name: string;
+}
+
+/** Only active corporate majority controllers. Natural-person PSCs never leave this adapter. */
+export async function listCorporateControllers(number: string, deps?: CompaniesHouseDeps): Promise<ChCorporateController[]> {
+  if (!isCompaniesHouseCompanyNumber(number)) return [];
+  const response = await chGet('/company/' + number + '/persons-with-significant-control',
+    { items_per_page: 25, start_index: 0, register_view: 'true' }, deps, 3_000, 0);
+  if (!Array.isArray(response.items)) return [];
+  return response.items.slice(0, 25).flatMap((item) => {
+    const psc = asObject(item);
+    if (psc.kind !== 'corporate-entity-person-with-significant-control' || psc.ceased_on || psc.ceased === true) return [];
+    const controls = psc.natures_of_control;
+    if (!Array.isArray(controls) || !controls.some(control => typeof control === 'string' &&
+        /^(?:ownership-of-shares|voting-rights)-(?:50-to-75|75-to-100)-percent(?:$|-)/u.test(control))) return [];
+    const name = str(psc.name)?.trim();
+    return name && name.length <= 160 ? [{ name }] : [];
+  });
+}
+
 export async function getCompanyProfile(number: string, deps?: CompaniesHouseDeps): Promise<ChCompanyProfile | null> {
   if (!isCompaniesHouseCompanyNumber(number)) return null;
   const raw = asObject(await chGet('/company/' + number, {}, deps, 6_000, 0));

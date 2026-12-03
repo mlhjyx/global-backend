@@ -1,5 +1,5 @@
 import { profileBuyerSegments, SEGMENT_EVIDENCE } from '../buyer-segments';
-import { directProductTerms, readProductIntent } from '../product-intent';
+import { directProductTerms, hasProductTerm, readProductIntent } from '../product-intent';
 import { getTask } from '../../ai-tasks/task-registry';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
 import {
@@ -14,10 +14,13 @@ import type { FitJudgment } from '../fit-judge';
 import { currentDiscoveryV3OperationScope } from '../discovery-v3-operation-scope';
 import type { ManufacturerNetworkEvidence } from '../manufacturer-network-evidence';
 import {
-  extractCompanyWebsiteOverview, prepareCompanyOverviewPage,
+  companyWebsiteSource, extractCompanyWebsiteOverview, prepareCompanyOverviewPage,
   type CompanyOverviewPage, type CompanyWebsiteOverview,
 } from '../website-profile/company-overview';
 import { resolveRuntimePacks } from '../pack-runtime-bridge';
+import { channelWeak, supportsTargetSale, type BuyerSourceEvidence, type WebsiteProductFact } from './buyer-qualification';
+import { salesPageHash } from '../../shared-facts/website-sales-evidence';
+import { tenantSalesStatements, type FitCitation } from './fit-evidence';
 
 export const FIT_V3_RUBRIC_VERSION = 'fit-v3' as const;
 
@@ -58,6 +61,10 @@ export interface FitV3CompanyEvidence {
   readonly jsonLdSummary?: string | null;
   readonly manufacturerEvidence?: ManufacturerNetworkEvidence;
   readonly overviewPage?: CompanyOverviewPage;
+  readonly registryManufacturingCodes?: readonly string[];
+  readonly websiteProductFacts?: readonly WebsiteProductFact[];
+  readonly salesPages?: readonly CompanyOverviewPage[];
+  readonly partnerBrands?: readonly string[];
 }
 
 export interface FitV3DecisionFlags {
@@ -77,7 +84,16 @@ interface LegacyQualifyFitOutput {
   business_model_gate: string;
   reasons: string[];
   company_overview?: unknown;
+  independent_target_supply?: unknown;
 }
+
+const INDEPENDENT_SUPPLY_STATUSES = ['verified', 'unverified', 'not_offered'] as const;
+type IndependentSupplyStatus = (typeof INDEPENDENT_SUPPLY_STATUSES)[number];
+/**
+ * Server check of a model `verified` on a match: `proved` found the supply text, `not_proved` read every page in a
+ * covered language without finding it, `language_not_covered` left the model field because a page could not be read.
+ */
+type IndependentSupplyCheck = 'proved' | 'not_proved' | 'language_not_covered';
 
 export interface FitV3Result extends FitJudgment {
   readonly rubricVersion: typeof FIT_V3_RUBRIC_VERSION;
@@ -85,10 +101,25 @@ export interface FitV3Result extends FitJudgment {
     readonly basis: import('./fit-evidence').FitEvidenceSource;
     readonly page?: Pick<import('../../shared-facts/website-sales-evidence').WebsiteSalesEvidence, 'url' | 'pageHash' | 'observedAt'>;
     readonly citations: readonly import('./fit-evidence').FitCitation[];
-    readonly search?: Omit<import('./fit-evidence').SalesSearchOutcome, 'evidence'>;
+    readonly search?: Omit<import('./fit-evidence').SalesSearchOutcome, 'evidence' | 'page'>;
+    readonly buyerSource?: BuyerSourceEvidence;
+    readonly productFacts?: readonly WebsiteProductFact[];
+    readonly independentTargetSupply?: IndependentSupplyStatus;
+    readonly modelIndependentTargetSupply?: IndependentSupplyStatus;
+    readonly independentSupplyCheck?: IndependentSupplyCheck;
+    readonly independentSupplyEvidence?: FitCitation;
   };
   readonly score: number;
   readonly companyOverview?: CompanyWebsiteOverview;
+  readonly independentTargetSupply?: IndependentSupplyStatus;
+  readonly modelIndependentTargetSupply?: IndependentSupplyStatus;
+  readonly independentSupplyCheck?: IndependentSupplyCheck;
+  readonly independentSupplyEvidence?: FitCitation;
+  readonly supportedSales?: {
+    readonly citations: readonly import('./fit-evidence').FitCitation[];
+    readonly productFacts: readonly WebsiteProductFact[];
+    readonly brands: readonly string[];
+  };
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -252,7 +283,7 @@ export function buildFitV3SystemPrompt(icp: FitV3IcpContext, taskDescription = '
 }
 
 /** 仅包含单家候选企业不可信网页事实的 user 提示词（与稳定 system 前缀彻底解耦）。 */
-export function buildFitV3UserPrompt(company: FitV3CompanyEvidence): string {
+export function buildFitV3UserPrompt(company: FitV3CompanyEvidence, salesPages: readonly SalesProofPage[] = []): string {
   const safeBody = scrubPiiKeepingTaxIds(company.visibleText).slice(0, 8_000);
   const untrustedPayload = JSON.stringify(
     {
@@ -273,10 +304,13 @@ export function buildFitV3UserPrompt(company: FitV3CompanyEvidence): string {
             },
           }
         : {}),
-      sales_citations: company.salesCitations?.map(({ source, url, quote, products }) => ({
-        source, url, quote, products,
+      registered_manufacturing_sic: company.registryManufacturingCodes?.length ? company.registryManufacturingCodes : undefined,
+      sales_citations: company.salesCitations?.map(({ source, url, quote, products, catalogueCategory }) => ({
+        source, url, quote, products, ...(catalogueCategory ? { category_definition: catalogueCategory.definition } : {}),
         ...(source === 'verified_shop' ? { attribution: '经公司主站链接及经营主体核实的同公司商城' } : {}),
       })),
+      sourced_product_facts: company.websiteProductFacts?.map(({ product, url }) => ({ product, url })),
+      ...(salesPages.length ? { sales_source_pages: salesPages.map(({ url, text }) => ({ url, text })) } : {}),
       website_visible_text: safeBody,
     },
     null,
@@ -289,6 +323,135 @@ export function buildFitV3UserPrompt(company: FitV3CompanyEvidence): string {
     '',
     '请严格按 schema 输出 verdict（match | weak | mismatch）、四门说明与简明中文 reasons。',
   ].join('\n');
+}
+
+interface SalesProofPage extends CompanyOverviewPage {
+  readonly originalHash: string;
+}
+
+function canonicalSalesText(text: string): string {
+  return text.normalize('NFKC').replace(/\s+/gu, ' ').trim();
+}
+
+function prepareSalesProofPages(company: FitV3CompanyEvidence): SalesProofPage[] {
+  const pages = [...(company.salesPages ?? []), ...(company.overviewPage ? [company.overviewPage] : [])];
+  const distinct = new Map<string, SalesProofPage>();
+  for (const page of pages) {
+    if (distinct.has(page.url) || !companyWebsiteSource(page.url, company.domain) ||
+        !Number.isFinite(Date.parse(page.fetchedAt))) continue;
+    const text = scrubPiiKeepingTaxIds(page.text).normalize('NFKC').split(/[\r\n]+/u)
+      .map(canonicalSalesText).filter(Boolean).join('\n').slice(0, 8_000);
+    if (text.length < 20) continue;
+    distinct.set(page.url, { url: page.url, text, fetchedAt: page.fetchedAt,
+      originalHash: salesPageHash(page.text) });
+    if (distinct.size >= 2) break;
+  }
+  return [...distinct.values()];
+}
+
+const COMPANY_OFFER = /\b(?:we|our company) (?:(?:also|currently|directly|can|only) )?(?:sell|supply|stock|distribute|offer|provide) ([^\n!?;.]{6,200})/giu;
+const COMPONENT_OR_SERVICE = /\b(?:compatible with|fitted with|with (?:built[- ]in|integrated)|capabilit(?:y|ies)|as part of|repair(?:s|ing)?|maintenance|training|commissioning|installation|services?|spare parts?|accessor(?:y|ies))\b/iu;
+const SALES_SECTION = /\b(?:most popular|for sale|catalog(?:ue)?|product range|shop|in stock)\b/iu;
+const PRODUCT_ACTION = /\b(?:view product|add to (?:cart|basket)|buy now)\b/iu;
+const NAMED_ITEM = /\b(?:sku|model)\b|\b[a-z]{1,10}[- ]?\d{2,}[a-z]{0,8}\b/iu;
+
+/** The offer and the claimed product must be linked in the actual text supplied to the judge. */
+function independentSupplyProof(pages: readonly SalesProofPage[], terms: readonly string[]): FitCitation | undefined {
+  for (const page of pages) {
+    const lines = page.text.split('\n');
+    const offers = [...page.text.matchAll(COMPANY_OFFER)].flatMap(hit => {
+      const product = hit[1]!.split(COMPONENT_OR_SERVICE)[0]!;
+      return hasProductTerm(product, terms) ? [hit[0]] : [];
+    });
+    const cards = lines.flatMap((line, index) => {
+      if (!SALES_SECTION.test(line) || !hasProductTerm(line, terms)) return [];
+      const nearby = lines.slice(index + 1, index + 5);
+      const model = nearby.findIndex(value => NAMED_ITEM.test(value));
+      if (model < 0) return [];
+      const item = nearby.slice(model, model + 2).join(' ');
+      return PRODUCT_ACTION.test(item) && !COMPONENT_OR_SERVICE.test(item) ? [item] : [];
+    });
+    const source = { ...page, text: canonicalSalesText(page.text) };
+    for (const excerpt of [...offers, ...cards]) {
+      const validated = extractCompanyWebsiteOverview({ description: excerpt, main_business: [excerpt] }, source);
+      const quote = validated?.description ?? validated?.main_business[0];
+      if (quote) return { source: 'targeted_search', tenantOnly: true, url: page.url, observedAt: page.fetchedAt,
+        quote, pageHash: page.originalHash };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The proof patterns read English only, so a missing proof overrules the model only when every page is English.
+ * The word list leaves out forms that are also common words elsewhere in Europe (a, an, in, of, to, is, we, for, at,
+ * die, was, will, be, most). English sales copy usually scores 8–18% on it; German, French, Spanish, Italian, Dutch,
+ * Polish, Portuguese, Nordic and Romanian sales copy scores 0–2.5% even with an English cookie notice or product
+ * names. 5% splits the two. Under 40 words cannot show the language. Pages that fail, including English listings
+ * with little prose, keep the model field. With no page at all the proof stays missing, as before.
+ */
+const ENGLISH_FUNCTION_WORDS = new Set([
+  'the', 'and', 'with', 'our', 'you', 'your', 'this', 'that', 'from', 'which', 'their', 'they', 'these', 'those',
+  'been', 'were', 'would', 'should', 'could', 'about', 'into', 'than', 'what', 'when', 'where', 'there', 'other',
+  'such', 'only', 'each', 'both', 'its', 'not', 'can', 'how', 'who', 'more', 'them', 'then', 'some', 'many', 'very',
+  'here', 'after', 'before', 'while',
+]);
+const PROOF_LANGUAGE_MIN_WORDS = 40;
+const PROOF_LANGUAGE_MIN_SHARE = 0.05;
+
+function proofLanguageCovers(text: string): boolean {
+  const words = text.toLowerCase().match(/\p{L}+/gu) ?? [];
+  return words.length >= PROOF_LANGUAGE_MIN_WORDS &&
+    words.filter(word => ENGLISH_FUNCTION_WORDS.has(word)).length >= words.length * PROOF_LANGUAGE_MIN_SHARE;
+}
+
+function checkIndependentSupply(pages: readonly SalesProofPage[], terms: readonly string[]):
+  { readonly check: IndependentSupplyCheck; readonly evidence?: FitCitation } {
+  const evidence = independentSupplyProof(pages, terms);
+  if (evidence) return { check: 'proved', evidence };
+  return { check: pages.every(page => proofLanguageCovers(page.text)) ? 'not_proved' : 'language_not_covered' };
+}
+
+function sameSalesPhrase(text: string, term: string): boolean {
+  const phrase = canonicalSalesText(term);
+  return phrase.length > 1 && canonicalSalesText(text).toLowerCase().includes(phrase.toLowerCase());
+}
+
+function groundSalesFacts(company: FitV3CompanyEvidence, reasons: FitJudgment['fitReasons'],
+  terms: readonly string[], pages: readonly SalesProofPage[]): NonNullable<FitV3Result['supportedSales']> {
+  const claims = [reasons.role, reasons.business_model, ...reasons.reasons].join(' ');
+  const labels = company.websiteProductFacts?.map(({ product }) => product) ?? [];
+  const claimedLabels = labels.filter(label => sameSalesPhrase(claims, label));
+  const claimTerms = [...new Set([...terms, ...claimedLabels])];
+  const claimedBrands = (company.partnerBrands ?? []).filter(brand => sameSalesPhrase(claims, brand));
+  const offeredCitations: FitCitation[] = [...company.salesCitations ?? []];
+  for (const page of pages) {
+    const source = { ...page, text: canonicalSalesText(page.text) };
+    const properties = { source: 'targeted_search' as const, tenantOnly: true as const, url: page.url,
+      pageHash: page.originalHash, observedAt: page.fetchedAt };
+    const offers = tenantSalesStatements(page, company.domain ?? '', claimTerms);
+    offeredCitations.push(...offers.map(offer => ({ ...offer, ...properties })));
+    for (const sentence of page.text.split(/(?<=[.!?])\s+|[\r\n]+/u)) {
+      if (!hasProductTerm(sentence, claimTerms) && !claimedBrands.some(brand => sameSalesPhrase(sentence, brand))) continue;
+      const quote = extractCompanyWebsiteOverview({ description: sentence }, source)?.description;
+      if (quote) offeredCitations.push({ ...properties, quote });
+    }
+  }
+  const score = (citation: FitCitation) => {
+    const product = hasProductTerm(citation.quote, claimTerms) ||
+      (citation.catalogueCategory && hasProductTerm(citation.catalogueCategory.definition, claimTerms));
+    const brands = claimedBrands.filter(brand => sameSalesPhrase(citation.quote, brand)).length;
+    return (product ? 2 : 0) + brands + (supportsTargetSale(citation, claimTerms, false) ? 2 : 0);
+  };
+  const citations = [...new Map(offeredCitations.map(item => [item.url + '\n' + item.quote, item])).values()]
+    .map(citation => ({ citation, relevance: score(citation) })).filter(item => item.relevance > 0)
+    .sort((a, b) => b.relevance - a.relevance).slice(0, 4).map(item => item.citation);
+  return {
+    citations,
+    productFacts: (company.websiteProductFacts ?? []).filter(fact =>
+      hasProductTerm(fact.product, terms) || claimedLabels.includes(fact.product)).slice(0, 6),
+    brands: claimedBrands.filter(brand => citations.some(citation => sameSalesPhrase(citation.quote, brand))),
+  };
 }
 
 /**
@@ -366,6 +529,11 @@ export async function judgeCompanyFitV3(args: {
   readonly authorizeExternalAction?: () => Promise<boolean>;
   readonly icp: FitV3IcpContext;
   readonly company: FitV3CompanyEvidence;
+  readonly distributionReview?: {
+    readonly terms: readonly string[];
+    readonly roleConflict: boolean;
+    readonly verifyIndependentSupply?: boolean;
+  };
 }): Promise<FitV3Result> {
   if (hasPeerDomainExclusion(args.icp, args.company.domain)) {
     return {
@@ -384,8 +552,22 @@ export async function judgeCompanyFitV3(args: {
 
   const contract = getTask('discovery.qualify_fit')!;
   const page = prepareCompanyOverviewPage(args.company.overviewPage, args.company.domain);
-  const system = buildFitV3SystemPrompt(args.icp, contract.description);
-  const userPrompt = buildFitV3UserPrompt(args.company);
+  const salesPages = args.distributionReview ? prepareSalesProofPages(args.company) : [];
+  const verifyIndependentSupply = args.distributionReview?.verifyIndependentSupply === true;
+  const evidenceInstructions = args.distributionReview?.roleConflict
+    ? '这家公司有服务、制造或自有品牌的业务线索，核实目标品类是否作为独立商品供货。型号、在售目录、库存、报价或明确代理目标品类均可。应用案例、配件、仅维修和只嵌入其他产品的功能本身不证明独立供货。已有的销售和服务两种业务可以并存。请在理由中指出实际存在的产品、品牌与供货事实。'
+    : '';
+  const independentSupplyInstructions = verifyIndependentSupply
+    ? [
+      '请独立填写 independent_target_supply，只判断候选是否供货卖方所属产品大类的第三方整机。此字段核验独立供货，不复核产品技术适配。',
+      '同一大类内，各种工作原理、润滑方式、功率或其他细分规格的整机均可作为供货证据。缺卖方型号、细分规格、价格或实时库存不影响此字段。技术适配仍按常规四门判断。',
+      '官网商品目录中的独立整机、公司明确书面声明供应该类整机、或关于该类整机的授权及商品入口，可填 verified。仅有品类标题、功能介绍、系统集成、维修、配件或别类商品标价，填 unverified。明确不供应该类独立整机时填 not_offered。',
+    ].join('\n')
+    : '';
+  const system = buildFitV3SystemPrompt(args.icp, [
+    contract.description, evidenceInstructions, independentSupplyInstructions,
+  ].filter(Boolean).join('\n'));
+  const userPrompt = buildFitV3UserPrompt(args.company, salesPages);
   const prompt = page
     ? [
       userPrompt,
@@ -393,14 +575,20 @@ export async function judgeCompanyFitV3(args: {
       wrapUntrustedWebContent(page.url, page.text),
     ].join('\n\n')
     : userPrompt;
-  const schema = page ? {
+  const schema = page || verifyIndependentSupply ? {
     ...contract.outputSchema,
     properties: {
       ...asRecord(contract.outputSchema.properties),
       // Overview extraction is advisory. A malformed optional value must not enter the FIT
       // repair loop or consume an additional model request for an otherwise valid judgment.
-      company_overview: {},
+      ...(page ? { company_overview: {} } : {}),
+      ...(verifyIndependentSupply ? {
+        independent_target_supply: { type: 'string', enum: INDEPENDENT_SUPPLY_STATUSES },
+      } : {}),
     },
+    ...(verifyIndependentSupply ? {
+      required: [...asStrings(contract.outputSchema.required), 'independent_target_supply'],
+    } : {}),
   } : contract.outputSchema;
   const result = await executeStructuredTaskWithRuntime<LegacyQualifyFitOutput>(
     args.gateway,
@@ -432,7 +620,7 @@ export async function judgeCompanyFitV3(args: {
   const score = computeFitV3Score(verdict, out);
   const companyOverview = extractCompanyWebsiteOverview(out.company_overview, page);
 
-  return {
+  const fit: FitV3Result = {
     rubricVersion: FIT_V3_RUBRIC_VERSION,
     verdict,
     score,
@@ -446,4 +634,19 @@ export async function judgeCompanyFitV3(args: {
     ...(companyOverview ? { companyOverview } : {}),
     ...(result.durableReceipt ? { durableReceipt: result.durableReceipt as DurableExecutionReceipt } : {}),
   };
+  if (!args.distributionReview) return fit;
+  const supportedSales = groundSalesFacts(args.company, fit.fitReasons, args.distributionReview.terms, salesPages);
+  if (!verifyIndependentSupply) return { ...fit, supportedSales };
+  const modelIndependentTargetSupply: IndependentSupplyStatus =
+    out.independent_target_supply === 'verified' || out.independent_target_supply === 'not_offered'
+      ? out.independent_target_supply : 'unverified';
+  const supplyCheck = modelIndependentTargetSupply === 'verified' && fit.verdict === 'match'
+    ? checkIndependentSupply(salesPages, args.distributionReview.terms) : undefined;
+  const independentTargetSupply = supplyCheck?.check === 'not_proved' ? 'unverified' : modelIndependentTargetSupply;
+  const resolved = independentTargetSupply === 'verified' ? fit
+    : channelWeak(fit, independentTargetSupply === 'not_offered'
+      ? '强判确认候选未独立供应目标品类商品。' : '强判尚未核实候选独立供应目标品类商品。');
+  return { ...resolved, independentTargetSupply, modelIndependentTargetSupply,
+    ...(supplyCheck ? { independentSupplyCheck: supplyCheck.check } : {}),
+    independentSupplyEvidence: supplyCheck?.evidence, supportedSales };
 }

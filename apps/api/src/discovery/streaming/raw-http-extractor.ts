@@ -545,7 +545,7 @@ async function fetchSinglePageHtml(
 
 /** Fetch exactly the first-party search hit, without exploring other pages or rendering it. */
 export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreamingInput, url: string,
-  mayMatchUrl: (url: string) => Promise<boolean>): Promise<(CompanyOverviewPage & {
+  mayMatchUrl: (url: string) => Promise<boolean>, includeCompanyPages = false): Promise<(CompanyOverviewPage & {
     links: readonly SalesPageLink[];
     legalText: string;
   }) | null> {
@@ -567,7 +567,7 @@ export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreami
       isPdfBodyContent(text) || isWafStubHtml(text)) return null;
   return {
     url: finalUrl, text: extractSalesPageText(text), fetchedAt,
-    links: readSalesPageLinks(text, finalUrl),
+    links: readSalesPageLinks(text, finalUrl, includeCompanyPages),
     legalText: websiteLegalText(text),
   };
 }

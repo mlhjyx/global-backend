@@ -19,7 +19,7 @@ const COMPANY_BUDGET_MULTIPLIER = 2.5;
  */
 export class L1Stages {
   domainLookup?: DomainLookupTiming;
-  readonly ms = { permit: 0, domain: 0, fetch: 0, registry: 0, extract: 0, ready: 0, quickPermit: 0, quick: 0, sales: 0, strongPermit: 0, strong: 0, writeback: 0 };
+  readonly ms = { permit: 0, domain: 0, fetch: 0, registry: 0, extract: 0, ready: 0, quickPermit: 0, quick: 0, sales: 0, buyerEvidence: 0, strongPermit: 0, strong: 0, writeback: 0 };
   readonly retries = { domain: 0, fetch: 0, extract: 0 };
   private budgetStartedAt: number | undefined;
 

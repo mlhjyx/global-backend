@@ -50,6 +50,7 @@ import {
   CH_COMPANY_SEARCH_NATIVE_TIMEOUT_MS,
   searchCompanies,
   listOfficers,
+  listCorporateControllers, type ChCorporateController,
   getCompanyProfile, type ChCompanyProfile,
   ChCompanyHit,
   ChOfficer,
@@ -679,11 +680,13 @@ export const openFdaSearchTool: Tool<OpenFdaSearchInput, OpenFdaSearchOutput> =
 export type CompaniesHouseInput =
   | { op: "search"; query: string; limit?: number; boundedRegistryDiscovery?: true }
   | { op: "profile"; companyNumber: string; boundedRegistryDiscovery?: true }
+  | { op: "corporate_controllers"; companyNumber: string }
   | { op: "officers"; companyNumber: string; limit?: number };
 export interface CompaniesHouseOutput {
   companies?: ChCompanyHit[];
   profile?: ChCompanyProfile;
   officers?: ChOfficer[];
+  corporateControllers?: ChCorporateController[];
 }
 
 /**
@@ -729,6 +732,10 @@ export const companiesHouseSearchTool: Tool<
         beforeRequest, signal: ctx.signal, boundedRegistryDiscovery: input.boundedRegistryDiscovery,
       });
       return { data: profile ? { profile } : {}, costCents: 0 };
+    }
+    if (input.op === "corporate_controllers") {
+      const corporateControllers = await listCorporateControllers(input.companyNumber, { beforeRequest, signal: ctx.signal });
+      return { data: { corporateControllers }, costCents: 0 };
     }
     if (input.op === "search") {
       return {
