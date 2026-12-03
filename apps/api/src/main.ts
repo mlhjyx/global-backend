@@ -200,6 +200,9 @@ function buildOpenApi(app: Parameters<typeof SwaggerModule.createDocument>[0]) {
 }
 
 async function bootstrap(): Promise<void> {
+  if (Object.hasOwn(process.env, 'DISCOVERY_STREAMING_WORKFLOW')) {
+    console.warn('[api] DISCOVERY_STREAMING_WORKFLOW is deprecated and ignored. New discovery runs always use streaming.');
+  }
   const runtimeSettings = resolveRuntimeSettings(process.env);
   // 终判 judge 只能解析到白名单 pro 档模型（P3 J03）：受控模式（pilot/production）
   // 下配置漂移在这里 fail-closed，不允许带着 flash 终判上线；development/test 只告警。

@@ -22,15 +22,6 @@ import {
   DISCOVERY_WORKFLOW,
 } from "../temporal/understanding.constants";
 
-/** Plan B rollout switch: DISCOVERY_STREAMING_WORKFLOW=on routes new runs to discoveryStreamingWorkflow. */
-export function resolveDiscoveryWorkflowType(
-  env: Readonly<Record<string, string | undefined>> = process.env,
-): string {
-  return /^(1|true|on|yes)$/i.test(env.DISCOVERY_STREAMING_WORKFLOW ?? "")
-    ? DISCOVERY_STREAMING_WORKFLOW
-    : DISCOVERY_WORKFLOW;
-}
-
 /**
  * B1（L01）：把参与工作流控制流的可调常量显式写进启动输入（随 run 记录进历史）。
  * 流式专属旋钮仅在启动 discoveryStreamingWorkflow 时注入，保持旧 discoveryWorkflow 契约不变。
