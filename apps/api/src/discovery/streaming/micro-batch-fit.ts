@@ -4,6 +4,8 @@ import type { EvidenceLimit } from './domain-resolver';
 import { scrubModelInputText } from './objective-company-extractor';
 import { createHash } from 'node:crypto';
 import { TenantConcurrencySemaphore } from '../../runtime/tenant-concurrency-semaphore';
+import { hasProductTerm, readProductIntent } from '../product-intent';
+import { companyWebsiteSource } from '../website-profile/company-overview';
 import { hasTargetMarketEvidence } from './qualification-evidence';
 import { getTask } from '../../ai-tasks/task-registry';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
@@ -68,7 +70,7 @@ export interface MicroBatchFitCandidate {
   readonly hotHomepage?: readonly WebsiteSalesEvidence[];
   readonly currentEvidence?: readonly WebsiteSalesEvidence[];
   readonly historicalEvidence?: readonly WebsiteSalesEvidence[];
-  readonly searchSales?: (usedUrls: readonly string[]) => Promise<SalesSearchOutcome>;
+  readonly searchSales?: (usedUrls: readonly string[], productGap: boolean) => Promise<SalesSearchOutcome>;
   readonly confirmSalesPage?: (proof: WebsiteSalesEvidence) => Promise<boolean>;
   readonly identityConflict?: boolean;
   readonly evidenceLimit?: EvidenceLimit;
@@ -191,7 +193,7 @@ function fitCacheFactHash(candidate: MicroBatchFitCandidate): string {
   // Exclude collection time and generated run/company IDs, which do not affect the verdict.
   const raw = candidate.rawEvidence;
   return createHash('sha256').update(JSON.stringify(canonicalizeForHash({
-    version: 'fit-evidence-v3', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
+    version: 'fit-evidence-v4', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
     fast: buildMicroBatchFitUserPrompt([{ ...candidate, currentEvidence: [], historicalEvidence: [] }]),
     strong: raw && { ...raw, id: undefined, overviewPage: raw.overviewPage && {
       url: raw.overviewPage.url, text: raw.overviewPage.text,
@@ -348,7 +350,7 @@ export function limitWebsiteFit(result: FitV3Result, basis: EvidenceLimit): FitV
   const reasons: Record<EvidenceLimit, string> = {
     DOMAIN_UNRESOLVED: '未解析到独立公司官网', SHARED_FACTS_FALLBACK: '官网抓取失败，仅参考共享池公司事实',
     SEARCH_SUMMARY: '官网抓取失败，仅参考同域搜索结果摘要', WEBSITE_UNAVAILABLE: '未取得可判定的官网或替代证据',
-    REGISTRY_UNVERIFIED: '未能按官网或已有注册号核实经营主体', IDENTITY_CONFLICT: '官网与登记主体冲突或主体未经营',
+    REGISTRY_INACTIVE: '工商主体已休眠、注销或停止经营', REGISTRY_UNVERIFIED: '未能按官网或已有注册号核实经营主体', IDENTITY_CONFLICT: '官网与登记主体冲突或主体未经营',
   };
   const conflict = basis === 'IDENTITY_CONFLICT';
   return { ...result, verdict: conflict ? 'mismatch' : result.verdict === 'match' ? 'weak' : result.verdict,
@@ -428,6 +430,11 @@ export async function runMicroBatchStreamingFit(
   let escalatedCount = 0;
 
   const terms = fitProductTerms(input.icp);
+  const applications = readProductIntent(input.icp.companyAttributes).adjacent_applications;
+  const applicationTerms = applications.flatMap(application => {
+    const qualifier = application.match(/^[a-z]{5,}(?=\s)/iu)?.[0];
+    return qualifier ? [application, qualifier] : [application];
+  });
   await runBoundedPool(input.candidates.map((base, i) => async () => {
     const candidate = { ...base, historicalEvidence: relevantSalesEvidence(base.historicalEvidence ?? [], terms) };
     const factHash = fitCacheFactHash(candidate);
@@ -489,6 +496,10 @@ export async function runMicroBatchStreamingFit(
   }), 4);
   misses.sort((a, b) => a.originalIndex - b.originalIndex);
 
+  const searchTargets = (candidate: MicroBatchFitCandidate, citations = citationsFor(candidate)) =>
+    [...citations.map(c => c.url), candidate.page?.url, candidate.profile.homepageUrl, candidate.rawEvidence?.overviewPage?.url]
+      .filter((url): url is string => Boolean(url));
+
   if (misses.length > 0) {
     const quickContract = getTask('discovery.quick_judge')!;
     const systemPrompt = buildMicroBatchFitSystemPrompt(input.icp);
@@ -502,6 +513,22 @@ export async function runMicroBatchStreamingFit(
       batchEntries: typeof misses,
     ): Promise<MicroBatchFitCandidateResult[]> => {
       const batchCandidates = batchEntries.map((entry) => entry.candidate);
+      const earlyProductSearches = new Map<string, Promise<
+        { outcome: SalesSearchOutcome } | { error: unknown }
+      >>();
+      if (escalateBorderline && terms.length) {
+        for (const { candidate } of batchEntries) {
+          const profile = candidate.profile;
+          const text = [profile.summary, ...profile.productTags].filter(Boolean).join(' ');
+          if (!candidate.searchSales || candidate.evidenceLimit || candidate.identityConflict ||
+              !['distributor', 'wholesaler', 'retailer'].includes(profile.tradeRole) ||
+              !hasProductTerm(text, [...terms, ...applicationTerms]) ||
+              relevantSalesEvidence(citationsFor(candidate), terms).length) continue;
+          const search = candidate.searchSales(searchTargets(candidate), true)
+            .then(outcome => ({ outcome }), (error: unknown) => ({ error }));
+          earlyProductSearches.set(candidate.companyId, search);
+        }
+      }
       const byBatchIdx = new Map<number, FastBatchJudgmentItem>();
       try {
         fastBatchCalls += 1;
@@ -551,20 +578,33 @@ export async function runMicroBatchStreamingFit(
         const unclear = fastItem && fastItem.industry_track_pass && !fastItem.peer_exclusion_hit &&
           fastItem.role_status !== 'fail' && fastItem.business_model_status !== 'fail' &&
           (fastItem.role_status === 'unclear' || fastItem.business_model_status === 'unclear');
-        const needsEscalation = !entry.candidate.evidenceLimit && escalateBorderline && (unclear || mixedSales || isBorderlineFastJudgment(fastItem, bounds));
+        const evidenceEligible = !entry.candidate.evidenceLimit && !entry.candidate.identityConflict && escalateBorderline;
+        const described = [p.summary, ...p.productTags, entry.candidate.rawEvidence?.visibleText].filter(Boolean).join(' ');
+        const citations = citationsFor(entry.candidate);
+        const fastVerdict = fastItem && toFitV3ResultFromFast(fastItem).verdict;
+        const productGap = evidenceEligible && fastItem && !fastItem.peer_exclusion_hit &&
+          fastVerdict !== 'match' &&
+          (fastItem.buyer_role_pass || fastItem.industry_track_pass || hasProductTerm(described, applicationTerms)) &&
+          relevantSalesEvidence(citations, terms).length === 0;
+        let needsEscalation = !entry.candidate.evidenceLimit && escalateBorderline &&
+          (unclear || mixedSales || isBorderlineFastJudgment(fastItem, bounds));
         let finalResult: FitV3Result;
         let source: MicroBatchFitResolutionSource;
         let escalated = false;
 
-        const citations = citationsFor(entry.candidate);
         let search: SalesSearchOutcome | undefined;
-        if (needsEscalation && unclear && !entry.candidate.identityConflict && entry.candidate.searchSales) {
-          const usedUrls = citations.map(c => c.url);
-          if (entry.candidate.page) usedUrls.push(entry.candidate.page.url);
-          if (p.homepageUrl) usedUrls.push(p.homepageUrl);
-          if (entry.candidate.rawEvidence?.overviewPage) usedUrls.push(entry.candidate.rawEvidence.overviewPage.url);
-          search = await entry.candidate.searchSales(usedUrls);
-          citations.push(...search.evidence.map(e => ({ ...e, source: 'targeted_search' as const, tenantOnly: true as const })));
+        const early = await earlyProductSearches.get(entry.candidate.companyId);
+        if (early && 'error' in early) throw early.error;
+        if (evidenceEligible && !fastItem?.peer_exclusion_hit) {
+          search = early?.outcome;
+          if (!search && (unclear || productGap) && entry.candidate.searchSales) {
+            search = await entry.candidate.searchSales(searchTargets(entry.candidate, citations), Boolean(productGap));
+          }
+        }
+        if (search) {
+          needsEscalation ||= search.status === 'verified' && fastVerdict !== 'match';
+          const source = search.verifiedShop ? 'verified_shop' : 'targeted_search';
+          citations.push(...search.evidence.map((e): FitCitation => ({ ...e, source, tenantOnly: true })));
         }
         if (needsEscalation) {
           escalatedCount += 1;
@@ -627,7 +667,8 @@ export async function runMicroBatchStreamingFit(
         // Never poison the 24h ICP-version cache with synthetic fallback results on batch error/omission
         // or with mismatch verdicts produced from thin/unclassified (<80-char / WAF stub) profiles.
         if (input.cache && (Boolean(fastItem) || escalated) &&
-            (!search || search.status === 'verified' || search.status === 'no_evidence') && !entry.candidate.evidenceLimit) {
+            (!search || search.status === 'verified' || (!productGap && search.status === 'no_evidence')) &&
+            !entry.candidate.evidenceLimit && citations.every(citation => companyWebsiteSource(citation.url, p.domain))) {
           const richness = classifyProfileSummaryRichness(entry.candidate.profile);
           if (!(richness.isThinUnclassified && finalResult.verdict === 'mismatch')) {
             const entityKey =

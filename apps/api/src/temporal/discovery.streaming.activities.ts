@@ -542,7 +542,7 @@ export function createStreamingDiscoveryActivities(deps: {
               data: { stage: 'skipped', lastErrorCode: 'L1_TIMEOUT', finishedAt: new Date() },
             });
           });
-          throw ApplicationFailure.nonRetryable('L1_TIMEOUT', 'L1_TIMEOUT');
+          return null;
         });
         if (!raced) return skipped();
         const {
@@ -964,7 +964,7 @@ export function createStreamingDiscoveryActivities(deps: {
         const nowIso = nowDate.toISOString();
         const current = await tx.discoveryRun.findUnique({ where: { id: args.runId }, select: { status: true } });
         if (current?.status !== 'RUNNING') return;
-        const { match, weak, mismatch, evaluated, timedOut, otherUnjudged, excluded, failed, status } =
+        const { match, weak, mismatch, evaluated, timedOut, otherUnjudged, excluded, evidenceInsufficient, unjudged, failed, status } =
           await reconcileStreamingL1Jobs(tx, { workspaceId: args.workspaceId, runId: args.runId },
             args.status, args.summary.l1Failed, nowDate);
         await lockDiscoveryRunRow(tx, args.workspaceId, args.runId);
@@ -995,7 +995,7 @@ export function createStreamingDiscoveryActivities(deps: {
               ...current.stages.l1ExtractFit,
               status:
                 current.stages.l1ExtractFit.status === 'running' ? stageOutcome : current.stages.l1ExtractFit.status,
-              processed: evaluated, fitMatch: match, fitWeak: weak, fitMismatch: mismatch, timedOut, otherUnjudged,
+              processed: evaluated, fitMatch: match, fitWeak: weak, fitMismatch: mismatch, timedOut, otherUnjudged, evidenceInsufficient,
               failed,
               completedAt: current.stages.l1ExtractFit.completedAt ?? nowIso,
             },
@@ -1032,6 +1032,8 @@ export function createStreamingDiscoveryActivities(deps: {
           canonicalCount: args.summary.canonicalCount,
           fitEvaluated: evaluated,
           fitFailed: failed,
+          fitUnjudged: unjudged,
+          fitEvidenceInsufficient: evidenceInsufficient,
           fitTimedOut: timedOut, fitOtherUnjudged: otherUnjudged, fitExcluded: excluded,
           fit: { evaluated, match, weak, mismatch },
           contactsEnriched: args.summary.l2Enriched,

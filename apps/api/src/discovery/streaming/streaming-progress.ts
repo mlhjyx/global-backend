@@ -57,6 +57,20 @@ export interface StreamingL0Progress {
   readonly completedAt: string | null;
 }
 
+export interface StreamingL1EvidenceInsufficient {
+  readonly total: number;
+  readonly reasons: Record<
+    | 'L1_DOMAIN_UNRESOLVED'
+    | 'L1_WEBSITE_UNAVAILABLE'
+    | 'L1_REGISTRY_UNVERIFIED'
+    | 'L1_REGISTRY_INACTIVE'
+    | 'L1_IDENTITY_CONFLICT'
+    | 'L1_DUPLICATE_BUYER'
+    | 'L1_REGISTRY_REBOUND',
+    number
+  >;
+}
+
 export interface StreamingL1Progress {
   readonly status: StreamingStageStatus;
   readonly total: number;
@@ -72,6 +86,7 @@ export interface StreamingL1Progress {
   readonly escalatedCount?: number;
   readonly timedOut?: number;
   readonly otherUnjudged?: number;
+  readonly evidenceInsufficient?: StreamingL1EvidenceInsufficient;
   readonly fitMatch: number;
   readonly fitWeak: number;
   readonly fitMismatch: number;
