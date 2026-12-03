@@ -1,4 +1,4 @@
-import { searchLanguageFor, searchableTerms } from './search-localization';
+import { searchLanguageFor, searchableTerms, type SearchLanguage } from './search-localization';
 
 export interface ProductIntent {
   readonly confirmed_products: readonly string[];
@@ -8,10 +8,25 @@ export interface ProductIntent {
 
 const SOLAR_PRODUCT = /\b(?:solar|photovoltaics?|pv|hjt|topcon)\b|fotovolta|fotowolta|zonnepane|solaranlag|solarteur|güneş\s+enerj|太陽光|태양광|光伏|太阳能|điện mặt trời|โซล่าเซลล์/iu;
 const SOLAR_CHANNEL = /\bepc\b|工程总包/iu;
-const ALIASES = [
+interface ProductAlias {
+  pattern: RegExp;
+  terms: readonly string[];
+  searchPattern?: RegExp;
+  searchTerms?: readonly string[];
+}
+
+const ALIASES: readonly ProductAlias[] = [
   { pattern: /\b(?:water chillers?|industrial chillers?|laser chillers?)\b|冷水机/iu, terms: ['water chiller', 'industrial chiller', '冷水机'] },
-  { pattern: /\b(?:variable frequency drives?|variable speed drives?|vfds?|vsds?|ac drives?|frequency inverters?)\b|变频器/iu, terms: ['variable frequency drive', 'variable speed drive', 'VFD', 'AC drive', '变频器'] },
-  { pattern: /\b(?:air compressors?|compressed air)\b|空压机|空气压缩机/iu, terms: ['air compressor', 'compressed air equipment', '空压机'] },
+  {
+    pattern: /\b(?:variable frequency drives?|variable speed drives?|vfds?|vsds?|ac drives?|frequency inverters?)\b|变频器/iu,
+    terms: ['variable frequency drive', 'variable speed drive', 'VFD', 'AC drive', '变频器'],
+    searchTerms: ['variable frequency drive', 'frequency inverter', '变频器'],
+  },
+  {
+    pattern: /\b(?:air compressors?|compressed air)\b|空压机|空气压缩机/iu,
+    terms: ['air compressor', 'compressed air equipment', '空压机'],
+    searchPattern: /^(?:industrial )?oil[ -](?:injected|flooded|lubricated) rotary screw compressors?$/iu,
+  },
   { pattern: /\bstainless steel pumps?\b|不锈钢泵/iu, terms: ['stainless steel pump', '不锈钢泵'] },
 ];
 
@@ -86,11 +101,26 @@ export function directProductTerms(intent: ProductIntent): string[] {
   return [...intent.confirmed_products, ...intent.direct_product_synonyms];
 }
 
+/** Broader recall terms are search vocabulary. Keep qualification on the original product intent. */
+export function productCategorySearchTerms(intent: ProductIntent, language: SearchLanguage): string[] {
+  const categories = ALIASES
+    .filter(({ pattern, searchPattern }) => intent.confirmed_products.some((term) => {
+      const product = term.normalize('NFKC').replace(/[‐‑–—]/gu, '-');
+      return pattern.test(product) || searchPattern?.test(product);
+    }))
+    .flatMap(({ terms, searchTerms }) => searchTerms ?? terms);
+  return productTerms(searchableTerms(categories, language));
+}
+
 export function productSearchAnchors(query: { filters?: Record<string, unknown> }): string[] {
   const intent = readProductIntent(query.filters);
   if (!intent.confirmed_products.length) return [];
   const language = searchLanguageFor(query);
-  const localized = searchableTerms([...intent.direct_product_synonyms, ...intent.confirmed_products], language);
+  const categories = productCategorySearchTerms(intent, language);
+  const names = searchableTerms([...intent.direct_product_synonyms, ...intent.confirmed_products], language);
+  const localized = productTerms(language === 'en' || language === 'zh'
+    ? [...categories, ...names]
+    : [...names, ...categories]);
   return localized.length ? localized : [...intent.confirmed_products];
 }
 
@@ -108,7 +138,7 @@ export function anchorProductSearch(text: string, anchors: readonly string[]): s
 /** Brand and model-generated searches also need the relationship named in their frozen slot. */
 export function supplementarySearchAnchors(query: { filters?: Record<string, unknown>; keywords?: readonly string[] }): string[] {
   const anchors = productSearchAnchors(query);
-  if (['application_channel', 'oem_integrator', 'end_user'].includes(String(query.filters?.buyer_segment))) {
+  if (['oem_integrator', 'end_user'].includes(String(query.filters?.buyer_segment))) {
     const scoped = productTerms(query.keywords).filter(term => hasProductTerm(term, anchors));
     if (scoped.length) return scoped;
   }
@@ -129,11 +159,15 @@ export function withProductIntent<Q extends { filters?: Record<string, unknown>;
   const filters = { ...query.filters, ...intent, product: directProductTerms(intent) };
   const anchors = productSearchAnchors({ filters });
   const places = (providerKey ?? query.filters?.source_hint) === 'google_places';
-  const existing = searchableTerms(productTerms(query.keywords), searchLanguageFor({ filters })).filter((term) =>
+  const language = searchLanguageFor({ filters });
+  const categories = productCategorySearchTerms(intent, language);
+  const existing = searchableTerms(productTerms(query.keywords), language).filter((term) =>
     (!places || hasSolarProduct(intent.confirmed_products) ||
       (!SOLAR_PRODUCT.test(term) && !SOLAR_CHANNEL.test(term))) &&
     hasProductTerm(term, anchors));
   const segmented = ['application_channel', 'oem_integrator', 'end_user'].includes(String(query.filters?.buyer_segment));
-  const keywords = segmented && existing.length ? existing.slice(0, 8) : productTerms([...existing, ...anchors]).slice(0, 8);
+  const reserved = categories.slice(0, 4);
+  const retained = existing.slice(0, 8 - reserved.length);
+  const keywords = productTerms([...retained, ...reserved, ...(segmented && existing.length ? [] : anchors)]).slice(0, 8);
   return { ...query, filters, keywords };
 }

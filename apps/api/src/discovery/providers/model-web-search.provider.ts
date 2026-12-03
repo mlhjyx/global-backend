@@ -1,4 +1,5 @@
-import { anchorProductSearch, supplementarySearchAnchors } from '../product-intent';
+import { anchorProductSearch, productCategorySearchTerms, readProductIntent, supplementarySearchAnchors } from '../product-intent';
+import { searchLanguageFor } from '../search-localization';
 import { createHash } from 'node:crypto';
 import { getTask } from '../../ai-tasks/task-registry';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
@@ -277,6 +278,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     // ── 1. 探索环：模型规划检索词，经 ToolBroker 执行搜索（回执为 auxiliary）──
     const hits: WebSearchToolHit[] = [];
     const anchors = supplementarySearchAnchors(query);
+    const categories = productCategorySearchTerms(readProductIntent(query.filters), searchLanguageFor(query));
     let explored: readonly ModelWebSearchCandidate[];
     try {
       const loop = await runModelWebSearch(
@@ -310,7 +312,12 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
           },
         },
         {
-          icp: this.icpText(query),
+          icp: [
+            this.icpText(query),
+            ...(categories.length ? [
+              `用短检索词。第一组用常见品类加买家角色（品类：${categories.join('、')}），后续可按实际产品细分。`,
+            ] : []),
+          ].join('；'),
           ...(this.marketHint(query) ? { market: this.marketHint(query) } : {}),
           maxCandidates,
         },

@@ -1,4 +1,4 @@
-import { anchorProductSearch, hasSolarProduct, productSearchAnchors, productTerms, readProductIntent, withProductIntent, type ProductIntent } from '../product-intent';
+import { anchorProductSearch, hasProductTerm, hasSolarProduct, productSearchAnchors, productTerms, readProductIntent, withProductIntent, type ProductIntent } from '../product-intent';
 /**
  * Google Maps Places API「目标国重点城市 × 行业类目」多语种网格规划器（纯函数，无 I/O）。
  *
@@ -298,14 +298,19 @@ function localizedBaseCategoryTerms(
     ...stringList(filters.sub_industry),
     ...stringList(filters.product),
   ].filter((term) => !hasSolarProduct([term]) && !EPC_SIGNAL_RE.test(term));
-  const usable = anchors.length
-    ? productTerms([...(query.keywords ?? []), ...anchors])
-    : searchableTerms(legacyTerms, language);
-  const roleTerm = tradeRoleTerms(tradeRoleFor(query), language)[0];
+  const buyerRoles = tradeRoleTerms(tradeRoleFor(query), language);
+  const roleTerm = buyerRoles[0];
+  const scoped = filters.buyer_segment === 'oem_integrator' || filters.buyer_segment === 'end_user';
+  const keywords = (query.keywords ?? []).filter((term) => term.split(/\s+/u).length <= 6);
+  const usable = !anchors.length
+    ? searchableTerms(legacyTerms, language)
+    : scoped || (language !== 'en' && filters.buyer_segment !== 'application_channel')
+      ? productTerms([...keywords, ...anchors])
+      : productTerms([...anchors, ...keywords]);
   const deduped: string[] = [];
   for (const raw of usable) {
     const candidate =
-      roleTerm && !raw.toLowerCase().includes(roleTerm.toLowerCase())
+      roleTerm && !hasProductTerm(raw, buyerRoles)
         ? `${raw} ${roleTerm}`
         : raw;
     if (!deduped.some((existing) => existing.toLowerCase() === candidate.toLowerCase())) {

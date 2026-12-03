@@ -261,7 +261,7 @@ export function applyBanditSourceBudgets(
 /** What the planner model is told about each source it may write queries for. */
 export const PLANNER_SOURCE_GUIDE: Readonly<Record<string, string>> = Object.freeze({
   public_web:
-    '关键词搜索企业官网（SearXNG），按 keywords 检索，filters.industry 与 country 补充检索词',
+    '关键词搜索企业官网（SearXNG）。keywords 优先写当地买家常用的品类大词和短产品名，检索串会加角色词',
   directory:
     '名录页抽取，按 filters.industry、keywords 与 country/region 检索行业名录、协会会员与展会参展商列表页',
   wikidata: 'Wikidata 公司库，按 filters.industry + country 零爬取查公司、官网与员工数',
@@ -278,9 +278,9 @@ export const PLANNER_SOURCE_GUIDE: Readonly<Record<string, string>> = Object.fre
   trade_fair:
     '展会参展商名录，按 filters.industry、keywords 与 region 匹配已登记的展会，取结构化参展商列表',
   google_places:
-    'Google Maps Places API 企业地点发现：按 filters.country（与可选 filters.cities）重点城市 × 多语种行业类目（如光伏安装商、EPC、电气分销商）发现带官网的商家实体，只留存 place_id 并将官网交下游核验，严禁查个人或评论',
+    'Google Maps Places API 企业地点发现：按 filters.country（与可选 filters.cities）重点城市 × 多语种行业类目（如空压机经销商、光伏安装商）发现带官网的商家实体，keywords 写简短品类名，只留存 place_id 并将官网交下游核验，严禁查个人或评论',
   model_web_search:
-    '模型联网搜索：模型自行规划检索词经受治理搜索工具（SearXNG/DeepSeek）检索公开网页，只保留搜索结果中出现且带 https 证据 URL 的公司；按 keywords 与 country 描述目标画像',
+    '模型联网搜索：模型自行规划检索词经受治理搜索工具（SearXNG/DeepSeek）检索公开网页，只保留搜索结果中出现且带 https 证据 URL 的公司；按 keywords 与 country 描述目标画像，给常用品类大词，也可附简短细分产品词',
 });
 
 function filtersRecord(filters: unknown): Readonly<Record<string, unknown>> {

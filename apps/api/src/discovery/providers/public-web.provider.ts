@@ -3,7 +3,7 @@ import { hasContactForm } from '../website-profile/contact-paths';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import type { DiscoveryProviderResultItem } from '../provider-contract';
 import { keepControlledTerms } from '../source-payload-mapping';
-import { anchorProductSearch, productSearchAnchors, supplementarySearchAnchors } from '../product-intent';
+import { anchorProductSearch, hasProductTerm, productCategorySearchTerms, productSearchAnchors, readProductIntent, supplementarySearchAnchors } from '../product-intent';
 import { collectWebsitePersonalEmails } from './website-mailbox';
 import { normalizeCompanyNameTypography as companyName } from '../company-name-format';
 import { readBuyerProcurementScenario } from '../buyer-procurement-scenarios';
@@ -1145,8 +1145,13 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
   const industries = searchableTerms([...arr(f.industry), ...arr(f.sub_industry)], language).slice(0, 2);
   const anchors = productSearchAnchors(query);
   const products = anchors.length > 0 ? anchors.slice(0, 2) : searchableTerms(arr(f.product), language).slice(0, 2);
-  const keywords = searchableTerms(query.keywords ?? [], language).slice(0, 3);
-  const terms = [...keywords, ...products, ...(anchors.length ? [] : industries)]
+  const category = language === 'en' || language === 'zh'
+    ? productCategorySearchTerms(readProductIntent(f), language)[0]
+    : undefined;
+  const keywords = searchableTerms(query.keywords ?? [], language)
+    .filter((term) => f.buyer_segment !== 'application_channel' || term.split(/\s+/u).length <= 6)
+    .slice(0, 3);
+  const terms = [category ?? '', ...keywords, ...products, ...(anchors.length ? [] : industries)]
     .map((t) => t.trim())
     .filter((t, i, a) => t.length > 0 && a.indexOf(t) === i);
   const roleTerms = tradeRoleTerms(tradeRoleFor(query), language);
@@ -1170,7 +1175,10 @@ export function buildSearchQueries(query: CompanyDiscoveryQuery): string[] {
     scenario === 'factory_direct' || scenario === 'equipment_integration'
       ? (keywords.length ? keywords : products).slice(0, 2)
       : roleTerms.length
-        ? roleTerms.map((role, i) => `${terms[i % terms.length]} ${role}`)
+        ? roleTerms.map((role, i) => {
+          const term = terms[i % terms.length]!;
+          return hasProductTerm(term, roleTerms) ? term : `${term} ${role}`;
+        })
         : [terms.slice(0, 2).join(' '), terms[2] ?? '']
   )
     .map((q) => q.trim())

@@ -1,6 +1,6 @@
 import type { PlanQueryShape } from './icp-to-cpv';
-import { hasProductTerm, productSearchAnchors, productTerms, readProductIntent, withProductIntent } from './product-intent';
-import { searchableTerms, searchLanguageFor, tradeRoleTerms, type SearchLanguage } from './search-localization';
+import { productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, withProductIntent } from './product-intent';
+import { searchableTerms, searchLanguageFor, type SearchLanguage } from './search-localization';
 
 export const SEGMENT_EVIDENCE = {
   product_channel: '同品类渠道：官网显示经销、批发或代理目标产品。',
@@ -43,46 +43,43 @@ const SEGMENT_TRADE_SIDE: Record<BuyerSegment, string> = {
 const TEXT_SOURCES = new Set(['google_places', 'public_web', 'model_web_search']);
 
 // Words describe the purchasing relationship; product names always come from the selected ICP.
-const RELATION_TERMS: Record<SearchLanguage, readonly [string, string, string, string]> = {
-  en: ['equipment', 'with', 'optional', 'industrial procurement'],
-  de: ['Anlagen', 'Zubehör', 'Optionen', 'Industrieeinkauf'],
-  es: ['equipos', 'accesorios', 'opciones', 'compras industriales'],
-  fr: ['équipements', 'accessoires', 'options', 'achats industriels'],
-  it: ['macchinari', 'accessori', 'opzioni', 'acquisti industriali'],
-  nl: ['machines', 'accessoires', 'opties', 'industriële inkoop'],
-  pl: ['maszyny', 'akcesoria', 'opcje', 'zakupy przemysłowe'],
-  zh: ['设备', '配套', '选配', '工业采购'],
-  ms: ['peralatan', 'aksesori', 'pilihan', 'perolehan industri'],
-  id: ['peralatan', 'aksesori', 'opsi', 'pengadaan industri'],
-  vi: ['thiết bị', 'phụ kiện', 'tùy chọn', 'mua sắm công nghiệp'],
-  th: ['อุปกรณ์', 'อุปกรณ์เสริม', 'ตัวเลือก', 'จัดซื้ออุตสาหกรรม'],
-  ja: ['設備', '付属品', 'オプション', '産業調達'],
-  ko: ['설비', '부속품', '옵션', '산업 구매'],
-  pt: ['equipamentos', 'acessórios', 'opções', 'compras industriais'],
-  tr: ['ekipman', 'aksesuar', 'seçenekler', 'endüstriyel satın alma'],
-  ar: ['معدات', 'ملحقات', 'خيارات', 'مشتريات صناعية'],
+const RELATION_TERMS: Record<SearchLanguage, readonly [string, string]> = {
+  en: ['equipment', 'industrial procurement'],
+  de: ['Anlagen', 'Industrieeinkauf'],
+  es: ['equipos', 'compras industriales'],
+  fr: ['équipements', 'achats industriels'],
+  it: ['macchinari', 'acquisti industriali'],
+  nl: ['machines', 'industriële inkoop'],
+  pl: ['maszyny', 'zakupy przemysłowe'],
+  zh: ['设备', '工业采购'],
+  ms: ['peralatan', 'perolehan industri'],
+  id: ['peralatan', 'pengadaan industri'],
+  vi: ['thiết bị', 'mua sắm công nghiệp'],
+  th: ['อุปกรณ์', 'จัดซื้ออุตสาหกรรม'],
+  ja: ['設備', '産業調達'],
+  ko: ['설비', '산업 구매'],
+  pt: ['equipamentos', 'compras industriais'],
+  tr: ['ekipman', 'endüstriyel satın alma'],
+  ar: ['معدات', 'مشتريات صناعية'],
 };
 
 function segmentKeywords(query: PlanQueryShape, segment: BuyerSegment, applications: string[]): string[] {
   const language = searchLanguageFor(query);
-  const [equipment, bundled, optional, procurement] = RELATION_TERMS[language];
+  const [equipment, procurement] = RELATION_TERMS[language];
   const anchors = productSearchAnchors(query);
   const product = anchors[0];
   if (!product || segment === 'product_channel') return query.keywords;
-  if (segment === 'end_user') return [`${product} ${procurement}`];
-  const contexts = applications.length ? applications : [equipment];
-  if (segment === 'oem_integrator') return contexts.map(app => `${app} OEM ${product}`);
-  const contextWords = applications.flatMap(app => app.split(/\s+/u)).filter(word => word.length >= 4);
-  const applicationProductNames = anchors.filter(anchor => hasProductTerm(anchor, contextWords));
-  const anchorNames = new Set(anchors.map(anchor => anchor.toLowerCase()));
-  const retained = query.keywords.filter(term => !anchorNames.has(term.toLowerCase()) &&
-    hasProductTerm(term, anchors) && hasProductTerm(term, [...applications, ...applicationProductNames]));
-  return productTerms([
-    `${contexts[0]} ${bundled} ${product}`,
-    ...retained,
-    ...contexts.map(app => `${app} ${optional} ${product}`),
-    ...contexts.map(app => `${app} ${product} ${tradeRoleTerms('distributor', language)[0]}`),
-  ]).slice(0, 8);
+  const categories = productCategorySearchTerms(readProductIntent(query.filters), language);
+  if (segment === 'end_user') return productTerms([`${product} ${procurement}`, ...categories]);
+  if (segment === 'oem_integrator') {
+    const contexts = applications.length ? applications : [equipment];
+    return productTerms([...contexts.map(app => `${app} OEM ${product}`), ...categories]).slice(0, 8);
+  }
+  // Use a product name that buyers actually sell in the application, such as “laser chiller”.
+  // The segment still governs the required evidence, even if the search engine gets a short query.
+  const categoryNames = new Set(categories.map(term => term.toLowerCase()));
+  const specific = anchors.find(term => !categoryNames.has(term.toLowerCase()));
+  return productTerms([specific, ...categories, ...anchors]).slice(0, 8);
 }
 
 /** Allocate the already routed slots; never add a query or change its market, source or budget. */
