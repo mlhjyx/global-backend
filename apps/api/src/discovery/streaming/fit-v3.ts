@@ -484,7 +484,11 @@ export async function judgeCompanyFitV3(args: {
     ? '这家公司有服务、制造或自有品牌的业务线索，核实目标品类是否作为独立商品供货。型号、在售目录、库存、报价或明确代理目标品类均可。应用案例、配件、仅维修和只嵌入其他产品的功能本身不证明独立供货。已有的销售和服务两种业务可以并存。请在理由中指出实际存在的产品、品牌与供货事实。'
     : '';
   const independentSupplyInstructions = verifyIndependentSupply
-    ? '请独立填写 independent_target_supply。若同品类的实际商品目录、有明确对象的独立供货说明或授权可核实，填 verified。只有宽泛类目标题、设备功能、集成工程、维修或其他品类的商品售价时填 unverified。明确声明没有独立供货时填 not_offered。未核实时，本次分销商判定最高是 weak。'
+    ? [
+      '请独立填写 independent_target_supply，只判断候选是否供货卖方所属产品大类的第三方整机。此字段核验独立供货，不复核产品技术适配。',
+      '同一大类内，各种工作原理、润滑方式、功率或其他细分规格的整机均可作为供货证据。缺卖方型号、细分规格、价格或实时库存不影响此字段。技术适配仍按常规四门判断。',
+      '官网商品目录中的独立整机、公司明确书面声明供应该类整机、或关于该类整机的授权及商品入口，可填 verified。仅有品类标题、功能介绍、系统集成、维修、配件或别类商品标价，填 unverified。明确不供应该类独立整机时填 not_offered。',
+    ].join('\n')
     : '';
   const system = buildFitV3SystemPrompt(args.icp, [
     contract.description, evidenceInstructions, independentSupplyInstructions,
