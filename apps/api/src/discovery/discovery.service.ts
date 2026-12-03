@@ -7,7 +7,7 @@ import { prepareDiscoveryExecutionMetadata } from './discovery-execution-metadat
 import { resolveDiscoveryCrawlProfile } from './discovery-crawl-subject';
 import { getDiscoveryV3PlanContext } from './discovery-v3-admission';
 import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
-import { resolveDiscoveryStartKnobs, resolveDiscoveryWorkflowType } from '../relay/discovery-run-command';
+import { resolveDiscoveryStartKnobs } from '../relay/discovery-run-command';
 import { cancelDiscoveryRun } from './discovery-run-cancellation';
 import { filterDecisionMakerContacts, loadCanonicalCompanyChannels } from './company-channels';
 import { ConflictException, ForbiddenException, Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
@@ -55,6 +55,7 @@ import { setEmailPointState } from './contact-point-writer';
 import { companyMayUseExternalProcessing, contactMayUseExternalProcessing } from './company-suppression-gate';
 import { recordPersonalDataAccess } from '../compliance/personal-data-access-audit';
 import { TemporalClient } from '../temporal/temporal.client';
+import { DISCOVERY_STREAMING_WORKFLOW } from '../temporal/understanding.constants';
 import { type BudgetStore, TOOL_BUDGET_STORE, UnavailableBudgetStore } from '../tools/budget-store';
 import {
   assertProductDiscoveryProvenance,
@@ -155,7 +156,7 @@ export class DiscoveryService {
           message: 'A seller company profile is required before starting discovery',
         } });
       }
-      const workflowType = resolveDiscoveryWorkflowType();
+      const workflowType = DISCOVERY_STREAMING_WORKFLOW;
       const [clock] = await tx.$queryRaw<Array<{ now: Date }>>`SELECT statement_timestamp() AS now`;
       const expiresAt = new Date(clock.now.getTime() + 3 * 60 * 60_000);
       const icpIntent = readProductIntent(activeIcp.companyAttributes);
