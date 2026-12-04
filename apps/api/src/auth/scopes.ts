@@ -1,6 +1,7 @@
 import type { RuntimeMode } from '../runtime/runtime-environment';
+import { OUTREACH_OUTCOME_ROLE, OUTREACH_OUTCOME_SCOPE } from './outreach-outcome-identity';
 
-export const AUTHORIZATION_SCOPES = Object.freeze([
+export const GENERAL_AUTHORIZATION_SCOPES = Object.freeze([
   'acquisition:read',
   'acquisition:write',
   'acquisition:review',
@@ -19,6 +20,11 @@ export const AUTHORIZATION_SCOPES = Object.freeze([
   // 平台渠道治理（数据源归属 P3）：平台级渠道注册/治理/启停/试跑只属于运营身份（saas-ops），
   // 租户的 acquisition:write 不再隐含平台写权限。详见 implementation-records P3。
   'ops:write',
+] as const);
+
+export const AUTHORIZATION_SCOPES = Object.freeze([
+  ...GENERAL_AUTHORIZATION_SCOPES,
+  OUTREACH_OUTCOME_SCOPE,
 ] as const);
 
 export type AuthorizationScope = (typeof AUTHORIZATION_SCOPES)[number];
@@ -92,6 +98,9 @@ function parseConfiguredMap(raw: string): RoleScopeMap {
         throw new Error(
           `AUTH_ROLE_SCOPE_MAP_JSON contains unknown authorization scope for role: ${role}`,
         );
+      }
+      if ((scope === OUTREACH_OUTCOME_SCOPE) !== (role === OUTREACH_OUTCOME_ROLE)) {
+        throw new Error('outreach:outcome:write and saas-outcome-writer are exclusive to each other');
       }
       unique.add(scope as AuthorizationScope);
     }

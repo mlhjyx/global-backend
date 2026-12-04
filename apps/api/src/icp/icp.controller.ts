@@ -12,10 +12,11 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiBody, ApiConflictResponse, ApiOperation, ApiPropertyOptional, ApiQuery, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiBody, ApiConflictResponse, ApiOperation, ApiPropertyOptional, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { ArrayMaxSize, IsArray, IsBoolean, IsIn, IsOptional, IsString, IsUUID, Length, Matches } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import { Ctx } from '../auth/ctx.decorator';
+import { OUTREACH_OUTCOME_SCOPE } from '../auth/outreach-outcome-identity';
 import { RequireScopes } from '../auth/require-scopes.decorator';
 import { RequestContext } from '../auth/request-context';
 import { ScopesGuard } from '../auth/scopes.guard';
@@ -24,6 +25,11 @@ import { ApiEnvelope, ApiListEnvelope } from '../common/api-envelope.decorator';
 import { IcpService } from './icp.service';
 import { IcpFeedbackService } from './icp-feedback.service';
 import { FeedbackLearningService } from './feedback-learning.service';
+import { OutreachOutcomeReceiptService } from './outreach-outcome-receipt.service';
+import {
+  OUTREACH_OUTCOME_V2_REQUEST_SCHEMA,
+  OUTREACH_OUTCOME_V2_RESPONSE_SCHEMA,
+} from './dto/outreach-outcome-v2.dto';
 import {
   FEEDBACK_SUMMARY_SCHEMA,
   RECORD_FEEDBACK_RESPONSE_SCHEMA,
@@ -143,6 +149,7 @@ export class IcpController {
   constructor(
     private readonly icps: IcpService,
     private readonly feedback: IcpFeedbackService,
+    private readonly outcomeReceipts: OutreachOutcomeReceiptService,
     @Optional() private readonly feedbackLearning?: FeedbackLearningService,
     @Optional() private readonly rejudge?: IcpRejudgeService,
   ) {}
@@ -436,6 +443,27 @@ export class IcpController {
     @Body() dto: RecordOutreachOutcomeDto,
   ) {
     return envelope(await this.feedbackLearning!.recordOutreachOutcome(ctx, dto));
+  }
+
+  @Post('icps/outcomes/outreach/v2')
+  @RequireScopes(OUTREACH_OUTCOME_SCOPE)
+  @HttpCode(200)
+  @ApiOperation({
+    operationId: 'recordOutreachOutcomeV2',
+    summary: '持久签收外联业务事实',
+  })
+  @ApiBody({ schema: OUTREACH_OUTCOME_V2_REQUEST_SCHEMA })
+  @ApiEnvelope(OUTREACH_OUTCOME_V2_RESPONSE_SCHEMA)
+  @ApiResponse({ status: 400, description: '事实类型、日期、证据或其他字段不符合合同' })
+  @ApiResponse({ status: 401, description: '服务令牌缺失或无效' })
+  @ApiResponse({ status: 403, description: '服务 scope 或工作空间不匹配' })
+  @ApiResponse({ status: 404, description: '当前工作空间没有指定业务引用' })
+  @ApiResponse({ status: 409, description: '事件异文、关联冲突或等待前件' })
+  @ApiResponse({ status: 410, description: '事件或关联主体已擦除，或空间已进入清理' })
+  @ApiResponse({ status: 429, description: '请求频率超限，可用同一事件重试' })
+  @ApiResponse({ status: 503, description: '暂时无法收件' })
+  async recordOutreachOutcomeV2(@Ctx() ctx: RequestContext, @Body() body: unknown) {
+    return envelope(await this.outcomeReceipts.record(ctx, body));
   }
 
   @Get('icps/:icpId/query-plans')

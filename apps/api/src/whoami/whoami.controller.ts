@@ -5,7 +5,7 @@ import { Ctx } from '../auth/ctx.decorator';
 import { RequireScopes } from '../auth/require-scopes.decorator';
 import { RequestContext } from '../auth/request-context';
 import { ScopesGuard } from '../auth/scopes.guard';
-import { AUTHORIZATION_SCOPES } from '../auth/scopes';
+import { GENERAL_AUTHORIZATION_SCOPES } from '../auth/scopes';
 import { Enveloped, envelope } from '../common/envelope';
 import { ApiEnvelope } from '../common/api-envelope.decorator';
 
@@ -31,7 +31,7 @@ export class WhoamiController {
           type: 'string',
           // Open on purpose: a closed `enum` makes every new scope a breaking response change
           // (oasdiff response-property-enum-value-added). The known values are still listed.
-          'x-extensible-enum': [...AUTHORIZATION_SCOPES],
+          'x-extensible-enum': [...GENERAL_AUTHORIZATION_SCOPES],
         },
       },
     },

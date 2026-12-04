@@ -515,6 +515,13 @@
       "SELECT",
       "UPDATE"
     ],
+    "outreach_outcome_receipt": [
+      "INSERT",
+      "SELECT"
+    ],
+    "outreach_erased_subject_ref": [
+      "SELECT"
+    ],
     "outreach_global_suppression": [
       "SELECT"
     ],

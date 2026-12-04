@@ -59,6 +59,8 @@ model Workspace {
   marketCandidateGenerations                    MarketCandidateGeneration[]
   contactEnrichmentExecutions                   ContactEnrichmentExecution[]
   memRunEpisodes                                MemRunEpisode[]
+  outreachOutcomeReceipts                       OutreachOutcomeReceipt[]
+  outreachErasedSubjectRefs                     OutreachErasedSubjectRef[]
 
   @@map("workspace")
   executionOperations ExecutionOperation[]
@@ -4552,3 +4554,68 @@ model WorkspacePurgeTxFence {
   @@map("workspace_purge_tx_fence")
 }
 
+
+
+/// Formally received SaaS outreach facts. Erasure retains only the receipt/event
+/// identifiers, tenant and erasure time. No online learning is applied here.
+model OutreachOutcomeReceipt {
+  id                   String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  workspaceId          String    @map("workspace_id") @db.Uuid
+  eventId              String    @map("event_id") @db.Uuid
+  eventType            String?   @map("event_type")
+  sourceCategory       String?   @map("source_category")
+  actorKind            String?   @map("actor_kind")
+  workspaceClassVersion Int?     @map("workspace_class_version")
+  producerCode         String?   @map("producer_code")
+  occurredAt           DateTime? @map("occurred_at") @db.Timestamptz(6)
+  recordedAt           DateTime? @map("recorded_at") @db.Timestamptz(6)
+  receivedAt           DateTime? @default(dbgenerated("clock_timestamp()")) @map("received_at") @db.Timestamptz(3)
+  sourceDigest         Bytes?    @map("source_digest")
+  context              Json?
+  evidenceRefs         Json?     @map("evidence_refs")
+  details              Json?
+  changeKind           String?   @map("change_kind")
+  correctionReason     String?   @map("correction_reason")
+  correctsEventId      String?   @map("corrects_event_id") @db.Uuid
+  causalEventId        String?   @map("causal_event_id") @db.Uuid
+  learningState        String?   @map("learning_state")
+  leadId               String?   @map("lead_id") @db.Uuid
+  icpId                String?   @map("icp_id") @db.Uuid
+  buyerCompanyId       String?   @map("buyer_company_id") @db.Uuid
+  contactId            String?   @map("contact_id") @db.Uuid
+  contactPointId       String?   @map("contact_point_id") @db.Uuid
+  companyChannelRef    String?   @map("company_channel_ref") @db.Uuid
+  qualificationEventId String?   @map("qualification_event_id") @db.Uuid
+  erasedAt             DateTime? @map("erased_at") @db.Timestamptz(3)
+
+  workspace   Workspace                @relation(fields: [workspaceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  corrects    OutreachOutcomeReceipt?  @relation("OutcomeCorrections", fields: [workspaceId, correctsEventId], references: [workspaceId, eventId], onDelete: NoAction, onUpdate: NoAction, map: "outreach_outcome_receipt_corrects_fkey")
+  corrections OutreachOutcomeReceipt[] @relation("OutcomeCorrections") // SQL partial index limits this to one successor.
+  cause       OutreachOutcomeReceipt?  @relation("OutcomeCauses", fields: [workspaceId, causalEventId], references: [workspaceId, eventId], onDelete: NoAction, onUpdate: NoAction, map: "outreach_outcome_receipt_causal_fkey")
+  effects     OutreachOutcomeReceipt[] @relation("OutcomeCauses")
+
+  @@unique([workspaceId, id])
+  @@unique([workspaceId, eventId])
+  @@index([workspaceId, learningState, receivedAt, id], map: "outreach_outcome_receipt_learning_idx")
+  @@index([workspaceId, leadId, occurredAt], map: "outreach_outcome_receipt_lead_idx")
+  @@index([workspaceId, icpId], map: "outreach_outcome_receipt_icp_idx")
+  @@index([workspaceId, buyerCompanyId], map: "outreach_outcome_receipt_buyer_idx")
+  @@index([workspaceId, contactId], map: "outreach_outcome_receipt_contact_idx")
+  @@index([workspaceId, contactPointId], map: "outreach_outcome_receipt_contact_point_idx")
+  @@index([workspaceId, qualificationEventId], map: "outreach_outcome_receipt_qualification_idx")
+  @@index([workspaceId, causalEventId], map: "outreach_outcome_receipt_causal_idx")
+  @@index([evidenceRefs(ops: JsonbPathOps)], type: Gin, map: "outreach_outcome_receipt_evidence_idx")
+  @@map("outreach_outcome_receipt")
+}
+
+
+/// Minimal, workspace-scoped digest used to reject references after a hard delete.
+model OutreachErasedSubjectRef {
+  workspaceId   String    @map("workspace_id") @db.Uuid
+  subjectKind   String    @map("subject_kind")
+  subjectDigest Bytes     @map("subject_digest")
+  workspace     Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([workspaceId, subjectKind, subjectDigest])
+  @@map("outreach_erased_subject_ref")
+}

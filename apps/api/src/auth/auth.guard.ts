@@ -8,6 +8,8 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { TokenVerifier } from './token-verifier';
+import { OUTREACH_OUTCOME_SCOPE } from './outreach-outcome-identity';
+import { REQUIRED_SCOPES_METADATA } from './require-scopes.decorator';
 import { DISCOVERY_TASK_CLAIM_ROUTE } from './discovery-task-claim.decorator';
 import {
   ROLES_TO_SCOPES_POLICY,
@@ -47,6 +49,11 @@ export class AuthGuard implements CanActivate {
         (req.method !== 'POST' || Reflect.getMetadata(DISCOVERY_TASK_CLAIM_ROUTE, context.getHandler()) !== true)) {
       throw new ForbiddenException({ error: { code: 'TOKEN_SCOPE_INVALID', message: 'token is scoped to discovery execution' } });
     }
+    if (verified.outreachOutcomeService &&
+        (req.method !== 'POST' ||
+          !Reflect.getMetadata(REQUIRED_SCOPES_METADATA, context.getHandler())?.includes(OUTREACH_OUTCOME_SCOPE))) {
+      throw new ForbiddenException({ error: { code: 'TOKEN_SCOPE_INVALID', message: 'token is scoped to outreach outcome intake' } });
+    }
     if (!candidateWorkspaceAllowed(verified.workspaceId)) {
       throw new ForbiddenException({ error: { code: 'WORKSPACE_NOT_ADMITTED', message: 'workspace is not admitted by this runtime' } });
     }
@@ -56,6 +63,7 @@ export class AuthGuard implements CanActivate {
       workspaceId: verified.workspaceId,
       roles,
       scopes: this.rolesToScopes.resolve(roles),
+      ...(verified.outreachOutcomeService ? { outreachOutcomeService: true } : {}),
       ...(verified.discoveryV3Task ? { discoveryV3Task: verified.discoveryV3Task } : {}),
     });
     return true;

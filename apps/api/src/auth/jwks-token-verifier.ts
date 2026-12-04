@@ -3,6 +3,7 @@ import { createRemoteJWKSet, customFetch, jwtVerify, JWTPayload } from 'jose';
 import { TokenVerifier } from './token-verifier';
 import { DISCOVERY_V3_JWT_CLAIM, parseDiscoveryV3TaskClaim } from './discovery-v3-admission-contract';
 import { RequestContext } from './request-context';
+import { isOutreachOutcomeServiceToken, OUTREACH_OUTCOME_ROLE } from './outreach-outcome-identity';
 import { normalizeTokenRoles } from './scopes';
 import {
   normalizeSubjectClaim,
@@ -152,6 +153,13 @@ export class JwksTokenVerifier extends TokenVerifier {
       const workspaceId = normalizeWorkspaceClaim(payload[this.wsClaim]);
       const roles = normalizeTokenRoles(payload[this.rolesClaim]);
       const claim = payload[DISCOVERY_V3_JWT_CLAIM];
+      if (roles.includes(OUTREACH_OUTCOME_ROLE)) {
+        if (roles.length !== 1 || claim !== undefined ||
+            !isOutreachOutcomeServiceToken(payload, this.clockSkewS)) {
+          throw new Error('invalid outreach outcome service identity');
+        }
+        return { userId, workspaceId, roles, outreachOutcomeService: true };
+      }
       if (claim === undefined) return { userId, workspaceId, roles };
       const binding = parseDiscoveryV3TaskClaim(claim);
       if (signingAlgorithm !== 'RS256' || roles.length !== 1 ||
