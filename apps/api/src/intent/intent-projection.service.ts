@@ -11,7 +11,12 @@ import type { ExecutionBroker } from '../tools/tool-contract';
 import { assertActiveDiscoveryContext } from '../temporal/customer-command.repository';
 import type { DiscoveryExecutionContext } from '../execution-limits/discovery-execution-context';
 import { PageKind, classifyPageKind } from './page-signals';
-import { parseWatchPages, safeWebsiteEvidence, WEB_WATCH_KEY } from './website-watch.service';
+import {
+  parseWatchPages,
+  safeWebsiteEvidence,
+  WEB_WATCH_KEY,
+  WEBSITE_WATCH_REGISTRATION_ENABLED,
+} from './website-watch.service';
 import { loadMaterializableCompanyState } from '../discovery/company-suppression-gate';
 import {
   assertProductDiscoveryProvenance,
@@ -71,6 +76,9 @@ export class IntentProjectionService {
       context?: DiscoveryExecutionContext;
     },
   ): Promise<RegisterWatchResult> {
+    if (!WEBSITE_WATCH_REGISTRATION_ENABLED) {
+      throw new Error('官网监测已停运，未登记');
+    }
     const { prisma } = this.deps;
     const company = await prisma.withWorkspace(workspaceId, async (tx) => {
       const candidate = await tx.canonicalCompany.findUnique({

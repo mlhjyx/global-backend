@@ -20,6 +20,8 @@ import { loadSuspendedSourceDomains } from '../discovery/source-policy-domain';
 
 const PARSER_VERSION = 'web-watch/company-v2';
 const WEB_WATCH_KEY = 'web_watch';
+// intent-sweep 已退役。恢复消费前暂停所有官网监测登记。
+export const WEBSITE_WATCH_REGISTRATION_ENABLED = false;
 type WebsiteWatchWriteDb = Pick<
   PrismaClient,
   'sourceEntity' | 'sourceEntityChange' | 'sourceFetch' | 'monitoredSource' | 'sourcePolicy' | '$queryRaw'

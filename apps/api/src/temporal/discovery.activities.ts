@@ -68,6 +68,7 @@ import {
 } from '../discovery/evidence-license';
 import { TaxonomyResolver, type TaxonomyResolveOptions } from '../discovery/taxonomy-resolver';
 import { IntentProjectionService } from '../intent/intent-projection.service';
+import { WEBSITE_WATCH_REGISTRATION_ENABLED } from '../intent/website-watch.service';
 import {
   enqueueWebsiteWatchesViaOutbox,
   type WatchCompanyRow,
@@ -2910,6 +2911,10 @@ export function createDiscoveryActivities(deps: {
       skippedForLease?: number;
     }> {
       const context = await requireRun(args);
+      if (!WEBSITE_WATCH_REGISTRATION_ENABLED) {
+        console.log(`[discovery] run ${args.runId} 官网监测已停运，未登记`);
+        return { candidates: 0, registered: 0, skippedSubjects: 0, unreplayable: 0 };
+      }
       const companies = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         const rawIds = (
           await tx.rawSourceRecord.findMany({
