@@ -60,13 +60,14 @@ jobs:
             bash scripts/smoke-runtime-image.sh "$EXISTING_REFERENCE" "$BUILD_SHA" "$EXISTING_DIGEST"
           else
             image_tag="$IMAGE_NAME:$BUILD_SHA"
-            # Fixed digest from the main buildcache job for #1216 (job 142879240480).
-            cache_ref="$IMAGE_NAME-buildcache:runtime-image-main@sha256:2d3f3c0ab807db8713d4eef9acfa8dc518152265e20420b41092c870ec0848d8"
+            cache_ref="$IMAGE_NAME-buildcache:runtime-image-main"
             docker buildx create --name publish-oci --driver docker-container --use >/dev/null
             docker buildx build --provenance=false --sbom=false --load \
               --build-arg "BUILD_SHA=$BUILD_SHA" \
               --build-arg "BUILT_AT=$(date -u +'%Y-%m-%dT%H:%M:%S.000Z')" \
-              --cache-from "type=registry,ref=$cache_ref" --tag "$image_tag" .
+              --cache-from "type=registry,ref=$cache_ref" \
+              --cache-to "type=registry,ref=$cache_ref,mode=max,ignore-error=true" \
+              --tag "$image_tag" .
             local_image_id="$(docker image inspect --format '{{.Id}}' "$image_tag")"
             bash scripts/smoke-runtime-image.sh "$image_tag" "$BUILD_SHA" "$local_image_id"
           fi

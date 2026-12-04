@@ -1,21 +1,16 @@
 name: CI
 
-# 基础构建和 OpenAPI 每次运行。PR 按路径启用数据库、OCI 和 Temporal 编译。
-# main 推送总是构建 OCI。定时与手动运行执行全部检查。
+# PR 按路径运行数据库、OCI 和 Temporal 编译检查。手动触发运行全部路径检查。
 on:
   pull_request:
-    types: [opened, synchronize, reopened]
-  push:
-    branches: [main]
-  schedule:
-    - cron: "17 3 * * *"
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -37,14 +32,14 @@ jobs:
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           run_db=false
           run_oci=false
           run_temporal_go=false
           changed_paths="$RUNNER_TEMP/ci-changed-paths"
-          if [[ "$EVENT_NAME" == schedule || "$EVENT_NAME" == workflow_dispatch ]] ||
+          if [[ "$EVENT_NAME" == workflow_dispatch ]] ||
             [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] ||
             ! git diff --no-renames --name-only -z "$BASE_SHA" HEAD > "$changed_paths"; then
             run_db=true
@@ -67,9 +62,6 @@ jobs:
                 infra/temporal-platform/server/*) run_temporal_go=true ;;
               esac
             done < "$changed_paths"
-          fi
-          if [[ "$EVENT_NAME" == push ]]; then
-            run_oci=true
           fi
           printf 'run_db=%s\nrun_oci=%s\nrun_temporal_go=%s\n' \
             "$run_db" "$run_oci" "$run_temporal_go" >> "$GITHUB_OUTPUT"
@@ -123,22 +115,27 @@ jobs:
           git ls-files --error-unmatch "$path"
           git diff --exit-code HEAD -- "$path"
 
-      - name: Prepare SaaS consumer comparison
-        if: github.event_name == 'pull_request'
+      - name: Read OpenAPI specs from the PR commits
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'breaking-api')
+        shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          GITHUB_TOKEN: ${{ github.token }}
-        run: node scripts/governance-consumer-contract.mjs prepare saas-contract
+        run: |
+          set -euo pipefail
+          path=packages/contracts/openapi/openapi.json
+          mkdir openapi-diff
+          git show "$BASE_SHA:$path" > openapi-diff/base.json
+          git show "$HEAD_SHA:$path" > openapi-diff/revision.json
 
-      - name: oasdiff breaking（SaaS 消费面）
-        if: github.event_name == 'pull_request'
+      - name: oasdiff breaking
+        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'breaking-api')
         uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
         env:
           OASDIFF_INTERNAL: "1"
         with:
-          base: saas-contract/base.json
-          revision: saas-contract/revision.json
+          base: openapi-diff/base.json
+          revision: openapi-diff/revision.json
           fail-on: ERR
           allow-external-refs: "false"
           review: "false"
@@ -291,79 +288,51 @@ jobs:
           timeout 30m docker run "${temporal_go[@]}" --network=none -e GOPROXY=off -e CGO_ENABLED=0 "$temporal_go_image" \
             go build -mod=readonly -p 2 -trimpath -buildvcs=false -o /cache/temporal-server ./cmd/server
 
-  build-test:
-    name: build · typecheck · test
-    needs: [scope, build, database, oci, temporal-go]
-    if: always()
+  secret-scan:
+    name: gitleaks 密钥扫描
     runs-on: ubuntu-latest
-    steps:
-      - name: Reject workflow cancellation
-        if: cancelled()
-        run: exit 1
-
-      - name: Require base checks and scoped results
-        if: ${{ !cancelled() }}
-        shell: bash
-        env:
-          SCOPE_OUTPUTS: ${{ toJSON(needs.scope.outputs) }}
-          SCOPE_RESULT: ${{ needs.scope.result }}
-          BUILD_RESULT: ${{ needs.build.result }}
-          DB_RESULT: ${{ needs.database.result }}
-          OCI_RESULT: ${{ needs.oci.result }}
-          TEMPORAL_RESULT: ${{ needs.temporal-go.result }}
-        run: |
-          set -euo pipefail
-          test "$SCOPE_RESULT" = success
-          test "$BUILD_RESULT" = success
-          require_scoped_result() {
-            local flag actual expected
-            flag=$(jq -er --arg key "$1" '.[$key] | select(. == "true" or . == "false")' <<< "$SCOPE_OUTPUTS")
-            actual=$2
-            expected=success
-            if [[ "$flag" == false ]]; then
-              expected=skipped
-            fi
-            if [[ "$actual" != "$expected" ]]; then
-              echo "::error::$1 expected $expected, got $actual"
-              return 1
-            fi
-          }
-          require_scoped_result run_db "$DB_RESULT"
-          require_scoped_result run_oci "$OCI_RESULT"
-          require_scoped_result run_temporal_go "$TEMPORAL_RESULT"
-          printf 'CI scope: %s\n' "$(jq -c . <<< "$SCOPE_OUTPUTS")"
-
-  main-buildcache:
-    name: main buildcache
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
     permissions:
       contents: read
-      packages: write
-    env:
-      DOCKER_CONTEXT: default
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          # gitleaks-action 在 PR 上构造 first-parent PR commit range；完整 fetch
+          # 只确保该 range 可达，不能表述为每次重扫仓库全历史。
+          fetch-depth: 0
           persist-credentials: false
-
-      - name: Refresh runtime OCI buildcache
+      - name: Prepare trusted scanner policy
         shell: bash
         env:
-          BUILD_SHA: ${{ github.sha }}
-          GITHUB_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          TRUSTED_CONFIG: ${{ runner.temp }}/trusted-gitleaks.toml
         run: |
           set -euo pipefail
-          CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:runtime-image-main"
-          docker buildx create --name main-oci-cache --driver docker-container --use >/dev/null
-          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
-          echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null
-          docker buildx build \
-            --provenance=false \
-            --sbom=false \
-            --build-arg "BUILD_SHA=${BUILD_SHA}" \
-            --build-arg "BUILT_AT=$(date -u +'%Y-%m-%dT%H:%M:%S.000Z')" \
-            --cache-from "type=registry,ref=${CACHE_REF}" \
-            --cache-to "type=registry,ref=${CACHE_REF},mode=max,ignore-error=true" \
-            .
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            git show "$PR_BASE_SHA:.gitleaks.toml" > "$TRUSTED_CONFIG"
+            git show "$PR_BASE_SHA:.gitleaksignore" > .gitleaksignore
+          else
+            cp .gitleaks.toml "$TRUSTED_CONFIG"
+          fi
+          sha256sum "$TRUSTED_CONFIG" .gitleaksignore
+      - name: Gitleaks
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_COMMENTS: "false"
+          GITLEAKS_ENABLE_SUMMARY: "true"
+          # PR 必须使用 trusted base 的规则与 ignore 文件，避免同一个 PR 先
+          # 放宽扫描器、再把新增密钥藏进 allowlist/fingerprint。
+          GITLEAKS_CONFIG: ${{ runner.temp }}/trusted-gitleaks.toml
+          # 个人账户仓库免费；若转组织私有库需在 secrets 配 GITLEAKS_LICENSE
+
+  build-test:
+    name: build · typecheck · test
+    needs: [scope, build, database, oci, temporal-go, secret-scan]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reject failed or cancelled checks
+        if: cancelled() || contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

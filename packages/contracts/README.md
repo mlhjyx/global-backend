@@ -5,7 +5,6 @@
 ## 目录内容
 
 - `openapi/openapi.json`：由 NestJS 控制器和 DTO 自动导出的 REST 契约，不要手工编辑。
-- `consumers/gain-saas.json`：锁定 `gain-saas` 仓 `packages/engine-client/used-operations.json` 的精确提交 SHA 与 SHA-256 摘要，供 CI 做破坏性变更检查。
 - `events/envelope.schema.json`：对外领域事件的统一信封 Schema（字段全 snake_case）。
 - `events/payloads/`：各事件类型的 payload Schema（如 `lead-qualified.v2.schema.json` 与兼容保留的 `lead-qualified.v1.schema.json`）。
 - `events/WEBHOOK.md`：可选 Webhook 推送的 HMAC 验签与重试规范。
@@ -63,15 +62,6 @@ git diff --exit-code HEAD -- packages/contracts/openapi/openapi.json
 
 ### SaaS 消费兼容顺序
 
-每个 PR 的 CI 都会按 base 提交中的 [consumers/gain-saas.json](consumers/gain-saas.json) 拉取 `gain-saas` 仓的 `packages/engine-client/used-operations.json`，核对提交号与原始字节 SHA-256，再用固定版本 `oasdiff` 检查 SaaS 正在调用的所有方法与路径是否出现破坏性变更。
+PR 的 CI 使用固定版本 `oasdiff` 对比 base 与 head 的 OpenAPI 文件，发现 `ERR` 级别的破坏性变更时失败。确需破坏性变更时，给引擎 PR 加 `breaking-api` 标签跳过此项。
 
-因此，下线或破坏性修改 SaaS 在用的接口必须按三步顺序推进：
-
-1. 在 `gain-saas` 停止调用该接口、更新 `used-operations.json`，并合入部署上线。
-2. 在本仓单独开 PR 更新消费固定文件并合入 `main`（该 PR 仍会按 base 固定清单做兼容检查）：
-
-```bash
-node scripts/governance-consumer-contract.mjs update-pin <gain-saas-40位commit-SHA>
-```
-
-3. 消费固定更新合入后，再在本仓开 PR 删除或破坏性修改对应接口。
+下线或破坏性修改 SaaS 在用的接口时，先在 `gain-saas` 停止调用该接口、更新 `used-operations.json`，并合入部署上线。然后再开引擎 PR 删除或修改对应接口，并加上 `breaking-api` 标签。

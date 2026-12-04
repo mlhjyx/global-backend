@@ -1,11 +1,10 @@
 # 生产依赖安全审计与基线更新
 
-[production-dependency-audit-baseline.json](production-dependency-audit-baseline.json) 记录当前受审提交、锁文件摘要、基线有效期和已知生产漏洞清单。任何新增生产 advisory、严重度上升、critical 漏洞、无法解析的审计输出或基线过期都会让检查失败；只有零 advisory 时才给出 `PASS_CLEAR`。
+[production-dependency-audit-baseline.json](production-dependency-audit-baseline.json) 记录当前受审提交、锁文件摘要、基线有效期和已知生产漏洞清单。本地审计遇到新增生产 advisory、严重度上升、critical 漏洞、无法解析的审计输出或基线过期时会失败。只有零 advisory 时才给出 `PASS_CLEAR`。
 
-## 自动巡检与 Dependabot
+## Dependabot
 
-- **每周巡检**：[supply-chain.yml](../../.github/workflows/supply-chain.yml) 每周六在 `main` 上定时运行（也支持手动 `workflow_dispatch`），执行三项 canary 检查：GitHub `dependency-review`、7 天依赖图增量审计（`production dependency delta · canary`）和当前主线基线新鲜度校验（`production advisory baseline freshness · canary`）。它不在普通 PR 上阻断合并。
-- **Dependabot 策略**：[.github/dependabot.yml](../../.github/dependabot.yml) 通过 `open-pull-requests-limit: 0` 关闭常规版本升级 PR，只保留安全更新 PR。常规 npm 依赖与 GitHub Actions 升级（Action 必须固定 40 位官方发布 commit SHA）按需批量开 PR 处理，避免无基线重绑的自动 PR 导致主线周巡检变红。
+`open-pull-requests-limit: 0` 关闭常规版本升级 PR，只保留安全更新 PR。常规 npm 依赖与 GitHub Actions 升级按需批量开 PR 处理，Action 必须固定 40 位官方发布 commit SHA。见 [.github/dependabot.yml](../../.github/dependabot.yml)。
 
 ## 本地验证命令
 
@@ -16,7 +15,7 @@ node scripts/supply-chain-source-policy.mjs validate-sources --repository-root .
 node scripts/supply-chain-audit.mjs verify
 ```
 
-`verify` 检查当前生产依赖是否满足基线，但不校对锁文件绑定。改动 `pnpm-lock.yaml` 或更新基线后，必须再跑一遍与周巡检一致的 `baseline-freshness`（预期返回 `FRESH`）：
+`verify` 检查当前生产依赖是否满足基线，但不校对锁文件绑定。改动 `pnpm-lock.yaml` 或更新基线后，必须在本地再跑一遍 `baseline-freshness`（预期返回 `FRESH`）：
 
 ```bash
 pnpm audit --prod --registry=https://registry.npmjs.org --json > /tmp/audit.json

@@ -1,7 +1,0 @@
-{
-  "repository": "mlhjyx/gain-saas",
-  "commit": "97a9fdb19571716e52eb84a7534739a8f36922ba",
-  "manifest": "packages/engine-client/used-operations.json",
-  "sha256": "5afa09ba4d71312e33fe994d096fd27e10edf395f885983e315ccd9e8d820400",
-  "retrievedAt": "2026-12-02T14:00:17.336Z"
-}

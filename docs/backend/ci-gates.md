@@ -1,6 +1,6 @@
 # 数据库与安全静态检查
 
-[CI 工作流](../../.github/workflows/ci.yml) 用四道基线检查守住数据库结构、租户隔离和原始 SQL 安全。其中数据库三道检查在改动 `packages/db/`、`infra/postgres/`、`apps/api/src/prisma/`、`schema.prisma` 或迁移目录时触发，在临时 pgvector 实例上重放全部前向迁移；Raw SQL 静态检查在每次 PR 的 `API build and contracts` 任务中都会运行。
+[CI 工作流](../../.github/workflows/ci.yml) 用四道基线检查守住数据库结构、租户隔离和原始 SQL 安全。PR 改动 `packages/db/`、`infra/postgres/`、`apps/api/src/prisma/`、`schema.prisma` 或迁移目录，或手动触发 CI 时，数据库三道检查会在临时 pgvector 实例上重放全部前向迁移。Raw SQL 静态检查在每次 CI 的 `API build and contracts` 任务中都会运行。
 
 | 检查 | 所在 CI 任务 | 失败条件 | 基线文件 |
 | --- | --- | --- | --- |
