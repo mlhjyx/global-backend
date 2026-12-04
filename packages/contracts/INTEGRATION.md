@@ -44,4 +44,4 @@
 
 - **技术限额**：单次寻源查询数、公司处理量、调用速率和超时上限由 [execution-limits](../../apps/api/src/execution-limits/) 控制；超限或上游异常按 `error.code` 处理。
 - **模型上游不可用**：模型返回截断、过滤或网关 429/5xx 时，接口可返回 `502 MODEL_UPSTREAM_UNUSABLE` 并在 `details.reasonCode` 中给出原因码；重试前先读回当前资源状态，避免重复创建。
-- **契约演进**：SaaS 客户端使用的操作登记在 `gain-saas` 仓的 `packages/engine-client/used-operations.json`，由本仓 [consumers/gain-saas.json](consumers/gain-saas.json) 锁定。下线或变更接口的顺序见 [契约包说明](README.md#变更与兼容性检查)。
+- **契约演进**：SaaS 客户端使用的操作登记在 `gain-saas` 仓的 `packages/engine-client/used-operations.json`。下线或变更接口的顺序见 [契约包说明](README.md#变更与兼容性检查)。

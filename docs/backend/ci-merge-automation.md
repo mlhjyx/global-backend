@@ -6,22 +6,21 @@
 
 目标分支 `main` 由 GitHub `protect-main` ruleset 保护，必过检查为：
 
-- **`build · typecheck · test`**（来自 [ci.yml](../../.github/workflows/ci.yml) 的汇总任务名；仓库已不含测试代码，该汇总任务核对基础检查与按路径触发的条件检查全部达标）
-- **`gitleaks 密钥扫描`**（来自 [security.yml](../../.github/workflows/security.yml)）
+- **`build · typecheck · test`**。上游任务有失败或取消时汇总失败，按路径跳过的任务视为通过。
+- **`gitleaks 密钥扫描`**。PR 的扫描规则与忽略清单取自 base 提交。
 
-[ci.yml](../../.github/workflows/ci.yml) 的执行范围如下：
+[ci.yml](../../.github/workflows/ci.yml) 仅在 PR 打开、更新、重新打开、添加或移除标签时运行。
 
-- **每个 PR 必跑**（`API build and contracts`）：冻结安装、构建 `@global/contracts`、生成 Prisma Client、构建 `@global/api`（含 TypeScript 类型检查）、ESLint、Raw SQL 检查（G17）、重导出 OpenAPI 零漂移校验、基于 [gain-saas.json](../../packages/contracts/consumers/gain-saas.json) 的 `oasdiff` 破坏性变更检查。
-- **按改动路径触发**：
-  - 改动数据库与迁移路径 → 运行 `Database checks`（见 [数据库与安全静态检查](ci-gates.md)）；
-  - 改动 Dockerfile、运行编排、依赖锁文件或启动脚本 → 运行 `Runtime image build and startup`（构建不可变 OCI 镜像并离线冒烟）；
-  - 改动 `infra/temporal-platform/server/` → 运行 `Temporal Go build`。
-- **推送到 `main`**：除上述范围检查外，总是构建运行镜像并刷新 GHCR 的 OCI 构建缓存。
-- **定时与手动触发**：执行全部检查。
+- **每次运行**都会扫描密钥，并在 `API build and contracts` 中冻结安装、构建 `@global/contracts`、生成 Prisma Client、构建 `@global/api`（含 TypeScript 类型检查）、运行 ESLint 与 Raw SQL 检查（G17）、重导出 OpenAPI 并校验零漂移。
+- **PR 接口兼容检查**用 `oasdiff` 对比 PR 合并提交的第一父提交与合并结果中的 OpenAPI 文件，发现 `ERR` 级别的破坏性变更时失败。带 `breaking-api` 标签的 PR 跳过此项。
+- **PR 按改动路径触发以下检查**。
+  - 改动数据库与迁移路径时，运行 `Database checks`。见 [数据库与安全静态检查](ci-gates.md)。
+  - 改动 Dockerfile、运行编排、运行镜像发布工作流、依赖锁文件或启动脚本时，运行 `Runtime image build and startup`，构建不可变 OCI 镜像并离线冒烟。
+  - 改动 `infra/temporal-platform/server/` 时，运行 `Temporal Go build`。
 
 ## 镜像发布
 
-- **引擎运行镜像**：[publish-runtime-image.yml](../../.github/workflows/publish-runtime-image.yml) 在每次 `main` 更新后自动运行（也可从 `main` 手动重跑）。工作流从该精确提交构建包含 `api` 和 `customer-worker` 两个入口的不可变 OCI 镜像，执行离线冒烟检查，通过后按完整 40 位提交 SHA 推送到 `ghcr.io/mlhjyx/global-backend:<完整SHA>`，并在运行摘要里输出确切的镜像 digest（`ghcr.io/mlhjyx/global-backend@sha256:...`）。若该 SHA 标签已存在且通过冒烟，则直接复用。
+- **引擎运行镜像**：[publish-runtime-image.yml](../../.github/workflows/publish-runtime-image.yml) 在每次 `main` 更新后自动运行（也可从 `main` 手动重跑）。工作流从该精确提交构建包含 `api` 和 `customer-worker` 两个入口的不可变 OCI 镜像，执行离线冒烟检查，通过后按完整 40 位提交 SHA 推送到 `ghcr.io/mlhjyx/global-backend:<完整SHA>`，并在运行摘要里输出确切的镜像 digest（`ghcr.io/mlhjyx/global-backend@sha256:...`）。若该 SHA 标签已存在且通过冒烟，则直接复用。构建时从 GHCR 的 `runtime-image-main` 标签读取并尝试更新缓存，缓存导出失败时仍继续发布。
 - **客户 Temporal 平台镜像**：[publish-temporal-platform-image.yml](../../.github/workflows/publish-temporal-platform-image.yml) 仅从 `main` 手动触发，发布到 `ghcr.io/mlhjyx/global-temporal-platform` 并保留部署准入所需的 registry provenance，详见 [客户 Temporal 运维](../../infra/temporal-platform/runbook.md#原生镜像发布与部署)。
 
 ## 宿主切换、核验与回退

@@ -10,9 +10,9 @@
 
 - `apps/api/`：NestJS API、客户 Temporal Worker、业务模块、数据源适配器与维护脚本
 - `packages/db/`：Prisma schema、前向 SQL 迁移与数据库门禁脚本
-- `packages/contracts/`：代码导出的 OpenAPI、SaaS 消费固定清单与事件 JSON Schema
+- `packages/contracts/`：代码导出的 OpenAPI 与事件 JSON Schema
 - `infra/`：运行时镜像 Compose、MinIO 初始化、SearXNG、Langfuse 观测与原生 Temporal 配置
-- `scripts/`：接口兼容检查、Raw SQL 扫描、镜像验证、供应链审计、Frame 与度量脚本
+- `scripts/`：Raw SQL 扫描、镜像验证、供应链审计、Frame 与度量脚本
 - `docs/`：产品范围、系统架构、运维手册与指标字典
 
 ## 本地起步
