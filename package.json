@@ -25,7 +25,11 @@
       "brace-expansion@>=4.0.0 <5.0.12": "5.0.12",
       "qs@>=6.7.0 <6.16.1": "6.16.1",
       "effect": "3.22.1",
-      "astro": "7.4.7"
+      "astro": "7.4.7",
+      "cross-spawn@>=7.0.0 <7.1.0": "7.1.0",
+      "@nestjs/cli>glob": "14.0.6",
+      "minimatch@>=7.0.0 <11.0.8": "11.0.8",
+      "terser@>=5.0.0 <5.51.3": "5.51.4"
     },
     "supportedArchitectures": {
       "libc": [
