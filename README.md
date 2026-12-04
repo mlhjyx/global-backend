@@ -38,6 +38,6 @@ pnpm --filter @global/api build
 
 ## 镜像发布与文档
 
-- 每次合入 `main` 后，GitHub Actions 会自动构建并冒烟验证引擎镜像，推送到 `ghcr.io/mlhjyx/global-backend:<完整SHA>`；本机换版本由运维执行 `gctl switch-backend`，详见 [CI 与镜像发布](docs/backend/ci-merge-automation.md#镜像发布)。
+- 运维用 `gctl build-backend` 按 `main` 上的完整提交号在本机构建并冒烟引擎镜像，再用 `gctl switch-backend` 换版。操作步骤见工作区 `/global/local-config/RUNBOOK.md` §2，验收要求见 [CI 与镜像发布](docs/backend/ci-merge-automation.md#镜像发布)。
 - 全部文档按用途整理在 [docs/README.md](docs/README.md)；产品边界看 [docs/product-scope.md](docs/product-scope.md)，系统架构看 [docs/architecture/current.md](docs/architecture/current.md)，SaaS 接入看 [packages/contracts/INTEGRATION.md](packages/contracts/INTEGRATION.md)。
 - 协作与提交规范见 [AGENTS.md](AGENTS.md) 与 [CONTRIBUTING.md](CONTRIBUTING.md)。
