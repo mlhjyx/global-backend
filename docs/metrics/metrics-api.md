@@ -42,7 +42,7 @@ node --import tsx apps/api/scripts/measurement-sync-definitions.mts
 
 ## 4. OpenAPI
 
-[OpenAPI](../../packages/contracts/openapi/openapi.json) 从代码导出。PR 会检验导出一致性，并对比 base 和 head 的 OpenAPI 文件检查破坏性变更。
+[OpenAPI](../../packages/contracts/openapi/openapi.json) 从代码导出。PR 会检验导出一致性，并对比合并前后的 OpenAPI 文件检查破坏性变更。
 
 ## L0 返回诊断与人工采纳
 

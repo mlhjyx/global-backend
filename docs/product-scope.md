@@ -43,7 +43,7 @@
 ## 与 SaaS 的接口协作
 
 - **认证与权限**：SaaS 签发短时 JWT，引擎用 JWKS 验签解出用户、工作空间和角色，在服务端映射权限范围。
-- **REST 契约**：[OpenAPI](../packages/contracts/openapi/openapi.json) 由引擎代码自动导出，PR 的 CI 根据 base 和 head 的 OpenAPI 文件检查破坏性变更。
+- **REST 契约**：[OpenAPI](../packages/contracts/openapi/openapi.json) 由引擎代码自动导出，PR 的 CI 根据合并前后的 OpenAPI 文件检查破坏性变更。
 - **事件出口**：合格线索和其他领域事件通过 Transactional Outbox 交付，SaaS 拉取后幂等确认（ACK）。
 
 具体接口调用顺序见 [SaaS 接入指南](../packages/contracts/INTEGRATION.md)。

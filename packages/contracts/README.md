@@ -62,6 +62,6 @@ git diff --exit-code HEAD -- packages/contracts/openapi/openapi.json
 
 ### SaaS 消费兼容顺序
 
-PR 的 CI 使用固定版本 `oasdiff` 对比 base 与 head 的 OpenAPI 文件，发现 `ERR` 级别的破坏性变更时失败。确需破坏性变更时，给引擎 PR 加 `breaking-api` 标签跳过此项。
+PR 的 CI 使用固定版本 `oasdiff` 对比 PR 合并提交的第一父提交与合并结果中的 OpenAPI 文件，发现 `ERR` 级别的破坏性变更时失败。确需破坏性变更时，给引擎 PR 加 `breaking-api` 标签跳过此项。
 
 下线或破坏性修改 SaaS 在用的接口时，先在 `gain-saas` 停止调用该接口、更新 `used-operations.json`，并合入部署上线。然后再开引擎 PR 删除或修改对应接口，并加上 `breaking-api` 标签。

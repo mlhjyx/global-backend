@@ -1,17 +1,16 @@
 name: CI
 
-# PR 按路径运行数据库、OCI 和 Temporal 编译检查。手动触发运行全部路径检查。
+# PR 同时进行基础检查和密钥扫描，并按路径运行数据库、镜像与 Temporal 编译检查。
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
-  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   scope:
@@ -31,7 +30,6 @@ jobs:
         id: scope
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
@@ -39,8 +37,7 @@ jobs:
           run_oci=false
           run_temporal_go=false
           changed_paths="$RUNNER_TEMP/ci-changed-paths"
-          if [[ "$EVENT_NAME" == workflow_dispatch ]] ||
-            [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] ||
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] ||
             ! git diff --no-renames --name-only -z "$BASE_SHA" HEAD > "$changed_paths"; then
             run_db=true
             run_oci=true
@@ -115,27 +112,26 @@ jobs:
           git ls-files --error-unmatch "$path"
           git diff --exit-code HEAD -- "$path"
 
-      - name: Read OpenAPI specs from the PR commits
-        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'breaking-api')
+      - name: Read base OpenAPI from the PR merge commit
+        if: ${{ !contains(github.event.pull_request.labels.*.name, 'breaking-api') }}
         shell: bash
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          path=packages/contracts/openapi/openapi.json
+          if [[ $(git show -s --format=%P HEAD | wc -w) -ne 2 ]]; then
+            echo "::error::OpenAPI comparison requires a PR merge commit with two parents."
+            exit 1
+          fi
           mkdir openapi-diff
-          git show "$BASE_SHA:$path" > openapi-diff/base.json
-          git show "$HEAD_SHA:$path" > openapi-diff/revision.json
+          git show HEAD^1:packages/contracts/openapi/openapi.json > openapi-diff/base.json
 
       - name: oasdiff breaking
-        if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'breaking-api')
+        if: ${{ !contains(github.event.pull_request.labels.*.name, 'breaking-api') }}
         uses: oasdiff/oasdiff-action/breaking@5e81b5c380accc6b523f9d32a637ca630e33620b # v0.1.17
         env:
           OASDIFF_INTERNAL: "1"
         with:
           base: openapi-diff/base.json
-          revision: openapi-diff/revision.json
+          revision: packages/contracts/openapi/openapi.json
           fail-on: ERR
           allow-external-refs: "false"
           review: "false"
@@ -237,7 +233,7 @@ jobs:
           CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:runtime-image-main"
           docker buildx create --name ci-oci --driver docker-container --use >/dev/null
           cache_args=()
-          if [[ "${GITHUB_EVENT_NAME}" != "pull_request" || "${PR_IS_FORK}" == "false" ]]; then
+          if [[ "$PR_IS_FORK" == "false" ]]; then
             echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null
             cache_args+=(--cache-from "type=registry,ref=${CACHE_REF}")
           fi
@@ -304,17 +300,13 @@ jobs:
       - name: Prepare trusted scanner policy
         shell: bash
         env:
-          EVENT_NAME: ${{ github.event_name }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           TRUSTED_CONFIG: ${{ runner.temp }}/trusted-gitleaks.toml
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "pull_request" ]]; then
-            git show "$PR_BASE_SHA:.gitleaks.toml" > "$TRUSTED_CONFIG"
-            git show "$PR_BASE_SHA:.gitleaksignore" > .gitleaksignore
-          else
-            cp .gitleaks.toml "$TRUSTED_CONFIG"
-          fi
+          git show "$PR_BASE_SHA:.gitleaks.toml" > "$TRUSTED_CONFIG"
+          rm -f -- .gitleaksignore
+          git show "$PR_BASE_SHA:.gitleaksignore" > .gitleaksignore
           sha256sum "$TRUSTED_CONFIG" .gitleaksignore
       - name: Gitleaks
         uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3
