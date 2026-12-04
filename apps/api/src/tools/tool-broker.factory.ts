@@ -19,6 +19,7 @@ import type { RateLimitStore } from "./rate-limiter";
 import type { ArtifactSubjectAdmissionPort } from "./artifact-execution-port";
 import type { DiscoveryV3ArtifactExecutionPort } from "./discovery-v3-artifact-execution-port";
 import { createDiscoveryV3ArtifactExecutionFromEnv, createArtifactSubjectAdmissionFromEnv } from "../durable-results/artifact/generic-operation-artifact.runtime";
+import { sourcePolicyDomainSuffixes } from "../discovery/source-policy-domain";
 import { rateLimitStoreFromEnvironment } from "../execution-limits/rate-limit-runtime";
 
 /** source_policy 表的最小客户端面（PrismaClient 或事务客户端皆可）。 */
@@ -59,10 +60,23 @@ export function sourceComplianceReaderFrom(
  */
 export function sourcePolicyReaderFrom(db: SourcePolicyDb): SourcePolicyReader {
   return async (domain: string) => {
-    const p = await db.sourcePolicy.findUnique({
-      where: { domain },
-      select: { reviewStatus: true, allowedPurpose: true },
+    const suffixes = sourcePolicyDomainSuffixes(domain);
+    const policies = await db.sourcePolicy.findMany({
+      where: {
+        OR: [
+          { domain },
+          {
+            reviewStatus: "SUSPENDED",
+            domain: { in: suffixes.flatMap((host) => [host, `www.${host}`]), mode: "insensitive" },
+          },
+        ],
+      },
+      select: { domain: true, reviewStatus: true, allowedPurpose: true },
     });
+    // A suspended parent covers all subdomains, even one with its own approval.
+    // Positive permissions still come only from the exact host's policy.
+    const p = policies.find((policy) => policy.reviewStatus === "SUSPENDED") ??
+      policies.find((policy) => policy.domain === domain);
     if (!p) return null;
     return {
       suspended: p.reviewStatus === "SUSPENDED",

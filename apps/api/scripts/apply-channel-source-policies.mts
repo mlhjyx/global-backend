@@ -8,6 +8,7 @@
  *
  * 幂等：新建行写全量（reviewStatus=APPROVED，官方开放数据域 termsStatus=REVIEWED_OK）；
  * 已存在的行只更新派生字段，**不覆盖**人工结论（termsStatus / reviewStatus / robotsStatus）。
+ * 已暂停或条款受限的行保留治理人员写入的用途和备注。
  *
  * 用法（owner 连接串，例如 DATABASE_URL 指向 global 账号）：
  *   CHANNEL_POLICY_OWNER_DATABASE_URL=postgresql://… pnpm --filter @global/api \
@@ -70,6 +71,10 @@ try {
       where: { domain: draft.domain },
       select: { termsStatus: true, reviewStatus: true, robotsStatus: true },
     });
+    if (existing?.reviewStatus === 'SUSPENDED' || existing?.termsStatus === 'REVIEWED_RESTRICTED') {
+      console.log(`[apply-channel-source-policies] skipped restricted host ${draft.domain}`);
+      continue;
+    }
     if (dryRun) {
       console.log(
         `[dry-run] ${existing ? 'update' : 'create'} ${draft.domain} (${draft.sourceType}, ${draft.accessMode}, ` +
@@ -78,33 +83,53 @@ try {
       continue;
     }
     const input = sourcePolicyUpsertInput(draft);
-    await db.sourcePolicy.upsert({
-      where: { domain: draft.domain },
-      create: {
-        id: randomUUID(),
-        domain: draft.domain,
-        sourceType: input.create.sourceType,
-        accessMode: input.create.accessMode,
-        robotsStatus: input.create.robotsStatus,
-        termsStatus: input.create.termsStatus,
-        personalData: input.create.personalData,
-        allowedPurpose: (input.create.allowedPurpose ?? undefined) as never,
-        crawlDelayMs: input.create.crawlDelayMs,
-        retentionDays: input.create.retentionDays,
-        reviewStatus: input.create.reviewStatus,
-        owner: 'channel-derivation',
-        notes: input.create.notes,
-      },
-      update: {
-        sourceType: input.update.sourceType,
-        accessMode: input.update.accessMode,
-        personalData: input.update.personalData,
-        allowedPurpose: (input.update.allowedPurpose ?? undefined) as never,
-        crawlDelayMs: input.update.crawlDelayMs,
-        retentionDays: input.update.retentionDays,
-        notes: input.update.notes,
-      },
-    });
+    if (existing) {
+      // Test the governance fields in the write itself so a concurrent suspension
+      // cannot lose its notes or purposes between the initial read and this update.
+      const result = await db.sourcePolicy.updateMany({
+        where: {
+          domain: draft.domain,
+          reviewStatus: { not: 'SUSPENDED' },
+          termsStatus: { not: 'REVIEWED_RESTRICTED' },
+        },
+        data: {
+          sourceType: input.update.sourceType,
+          accessMode: input.update.accessMode,
+          personalData: input.update.personalData,
+          allowedPurpose: (input.update.allowedPurpose ?? undefined) as never,
+          crawlDelayMs: input.update.crawlDelayMs,
+          retentionDays: input.update.retentionDays,
+          notes: input.update.notes,
+        },
+      });
+      if (result.count === 0) {
+        console.log(`[apply-channel-source-policies] skipped changed host ${draft.domain}`);
+        continue;
+      }
+    } else {
+      const result = await db.sourcePolicy.createMany({
+        data: {
+          id: randomUUID(),
+          domain: draft.domain,
+          sourceType: input.create.sourceType,
+          accessMode: input.create.accessMode,
+          robotsStatus: input.create.robotsStatus,
+          termsStatus: input.create.termsStatus,
+          personalData: input.create.personalData,
+          allowedPurpose: (input.create.allowedPurpose ?? undefined) as never,
+          crawlDelayMs: input.create.crawlDelayMs,
+          retentionDays: input.create.retentionDays,
+          reviewStatus: input.create.reviewStatus,
+          owner: 'channel-derivation',
+          notes: input.create.notes,
+        },
+        skipDuplicates: true,
+      });
+      if (result.count === 0) {
+        console.log(`[apply-channel-source-policies] skipped concurrently created host ${draft.domain}`);
+        continue;
+      }
+    }
     console.log(
       `${existing ? 'updated' : 'created'} ${draft.domain} ` +
         `(terms ${existing?.termsStatus ?? draft.termsStatus}, review ${existing?.reviewStatus ?? draft.reviewStatus})`,

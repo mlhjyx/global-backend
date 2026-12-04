@@ -20,7 +20,7 @@ import type { ProviderCompanyRecord } from './provider-contract';
 
 /** 名录里绝非目标公司官网的社媒/电商/建站/CDN/分析噪声域。 */
 export const DIRECTORY_WEBSITE_NOISE_DOMAINS: readonly string[] = Object.freeze([
-  'wikipedia.org', 'youtube.com', 'youtu.be', 'facebook.com', 'fb.com',
+  'propakasia.com', 'wikipedia.org', 'youtube.com', 'youtu.be', 'facebook.com', 'fb.com',
   'linkedin.com', 'instagram.com', 'x.com', 'twitter.com', 'xing.com',
   'tiktok.com', 'bsky.app', 'threads.net', 'pinterest.com', 'vimeo.com',
   'amazon.com', 'ebay.com', 'alibaba.com', 'aliexpress.com', 'made-in-china.com',
