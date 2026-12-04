@@ -40,9 +40,11 @@ import {
   prepareBuyerScenarioQueries,
   readBuyerProcurementScenario,
 } from '../discovery/buyer-procurement-scenarios';
+import { loadChannelCatalogCountries } from '../discovery/channel-catalog-query';
 import { DiscoveryProviderRegistry } from '../discovery/provider.registry';
 import {
   applyBanditSourceBudgets,
+  channelCatalogCoversQuery,
   countLineageGatedColdPaths,
   hasPlannableSource,
   icpMatchesRegisteredFairs,
@@ -595,12 +597,14 @@ export class IcpService {
       });
     }
     assertSupportedBuyerScenario(icp.companyAttributes, icp.targetMarkets, scenario);
-    // 展会源只能跑注册表里已登记的展会（selectFairs 用 ICP 行业词/关键词匹配模板 topics）：
-    // 无命中时 provider 静默返回零记录（2026-11-02 run 3212f6f3 的 8 条 trade_fair 查询全空），
-    // 规划时不向模型列出这个注定空跑的源；路由校验仍用完整 enabledSources。
+    const channelCatalogCountries = enabledSources.some((source) =>
+      source.providerKey === 'channel_catalog' && source.hasCompanyLineage)
+      ? await loadChannelCatalogCountries(this.prisma, boundedTargetCountries(icp.targetMarkets), icp.companyAttributes)
+      : new Set<string>();
     const plannerSources = plannerVisibleSources(
       enabledSources,
       icpMatchesRegisteredFairs(icp.companyAttributes),
+      channelCatalogCountries,
     );
     // 没有任何可规划的已启用数据源时，计划只会是空的：在调用模型之前拒绝，不花钱。
     // ted / openfda 只承载冷路径确定性生成的查询，单独启用它们不足以规划。
@@ -642,7 +646,10 @@ export class IcpService {
       targetCountryCount > 1
         ? `\n多国目标市场要求：ICP 指定了 ${targetCountryCount} 个目标市场，请按目标市场分散规划查询（每个目标市场至少覆盖 1 组以上核心源查询），不要全部集中在第一个国家；filters.country 请统一写两位 ISO 国家码（如 DE、GB、NL）。`
         : '\nfilters.country 请优先写两位 ISO 国家码（如 DE、GB、NL）。';
-    const queryPlanPrompt = `ICP 定义：\n${JSON.stringify(icpBrief, null, 2)}\n\n请生成多源查询计划，输出中文 rationale。\n${plannerSourcePrompt(plannerSources)}\n${plannerKeywordLanguage(icp.targetMarkets, icp.companyAttributes)}${multiMarketNote}${categoryPrompt}${feedbackNote ? `\n\n${feedbackNote}` : ''}${adaptivePromptNotes}${scenarioNote}`;
+    const channelCatalogNote = channelCatalogCountries.size
+      ? `\nchannel_catalog 只允许下列市场：${[...channelCatalogCountries].join('、')}。请填写 filters.country。`
+      : '';
+    const queryPlanPrompt = `ICP 定义：\n${JSON.stringify(icpBrief, null, 2)}\n\n请生成多源查询计划，输出中文 rationale。\n${plannerSourcePrompt(plannerSources)}${channelCatalogNote}\n${plannerKeywordLanguage(icp.targetMarkets, icp.companyAttributes)}${multiMarketNote}${categoryPrompt}${feedbackNote ? `\n\n${feedbackNote}` : ''}${adaptivePromptNotes}${scenarioNote}`;
     const runPlanner = (prompt: string) => executeStructuredTaskWithRuntime<QueryPlanModelOutput>(
       this.gateway,
       {
@@ -660,6 +667,7 @@ export class IcpService {
       {
         enabled: plannerSources,
         registered: this.providers.companyDiscoverySources(),
+        channelCatalogCountries,
         sourceBudgets,
         ...(banditPlan ? { banditPlan } : {}),
       },
@@ -725,25 +733,23 @@ export class IcpService {
     queries = isSourceRunnable(enabledSources, FDA_QUERY_SOURCE)
       ? await this.injectFdaQuery(icp, queries, industryTerms, { workspaceId: ctx.workspaceId, runId: operationId })
       : queries;
-    if (queries.length === 0) {
-      // 模型给出的查询全落在不可用的数据源上，冷路径也没有注入：不存一份执行不了的计划。
-      throw new ConflictException({
-        error: {
-          code: 'NO_RUNNABLE_QUERIES',
-          message: 'the query plan has no query for an ENABLED discovery data source',
-        },
-      });
-    }
     // 规划查询一条不剩、只有冷路径注入的查询时，移出说明记在计划的首条查询上。
     if (planned.length === 0) queries = withDroppedQueryNote(queries, dropped);
     // vNext W4 覆盖补齐：已启用、有血缘、可规划却无查询的源按 ICP 主画像补确定性兜底查询。
-    queries = withSourceCoverage(queries, icp, enabledSources, {
-      registryFrameCountries: await loadRegistryFrameCountries(this.prisma),
-    });
+    if (queries.length > 0) {
+      queries = withSourceCoverage(queries, icp, enabledSources, {
+        registryFrameCountries: await loadRegistryFrameCountries(this.prisma),
+        channelCatalogCountries,
+      });
+    }
     queries = withIcpSniperAndSeedFilters(queries, icp.companyAttributes, verdictFeedback.acceptedSeeds);
 
     queries = prepareBuyerScenarioQueries(queries, scenario, icp.targetMarkets);
-    queries = normalizePlanQueryCountries(queries).map(attachSearchCategories);
+    // 场景处理可能重写国家。入计划前再次核对渠道目录的国家覆盖。
+    queries = normalizePlanQueryCountries(queries)
+      .filter((query) => query.filters.source_hint !== 'channel_catalog' ||
+        channelCatalogCoversQuery(query, channelCatalogCountries))
+      .map(attachSearchCategories);
     queries = planBuyerSegments(applyAdaptivePostPlanning(queries, adaptiveSignals, banditPlan), icp.companyAttributes);
     queries = applyQueryFamilyFeedback(
       queries,
@@ -751,6 +757,10 @@ export class IcpService {
       applyBanditSourceBudgets(sourceBudgets, banditPlan),
     );
 
+    queries = withSourceCoverage(queries, icp, enabledSources, {
+      registryFrameCountries: await loadRegistryFrameCountries(this.prisma),
+      channelCatalogCountries,
+    });
     const queryPlanId = result.durableReceipt
       ? domainAggregateIdForReceipt(result.durableReceipt, 'discovery.query_plan')
       : undefined;
