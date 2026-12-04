@@ -6,7 +6,7 @@
  */
 import { createHash } from 'node:crypto';
 import type { Prisma, PrismaClient } from '@prisma/client';
-import { hasProductTerm, productSearchAnchors } from './product-intent';
+import { hasProductTerm, productSearchAnchors, productTerms as readProductTerms, readProductIntent } from './product-intent';
 import { normalizeCompanyNameTypography } from './company-name-format';
 import { normalizeDomain } from './identity';
 import { isIso3166Alpha2 } from '../common/iso3166';
@@ -44,6 +44,7 @@ export interface ChannelCatalogQueryInput {
   readonly countries: readonly string[];
   readonly terms: readonly string[];
   readonly productTerms?: readonly string[];
+  readonly industryTerms?: readonly string[];
   readonly limit: number;
 }
 
@@ -66,6 +67,15 @@ function normalizeCountryToIso2(raw: string | null | undefined): string | undefi
   return codes.length === 1 ? codes[0]!.toUpperCase() : undefined;
 }
 
+export function channelCatalogTargetCountries(filters: Record<string, unknown>): string[] {
+  const countries = new Set(targetCountryCodes({ filters }).map((code) => code.toUpperCase()));
+  for (const raw of [...asStringArray(filters.country), ...asStringArray(filters._countryCode)]) {
+    const iso = normalizeCountryToIso2(raw);
+    if (iso) countries.add(iso);
+  }
+  return [...countries];
+}
+
 /** 从发现查询提取受控过滤条件（国家 ISO2 列表 + 行业/关键词小写词元）。 */
 export function buildChannelCatalogQueryInput(input: {
   filters?: Record<string, unknown>;
@@ -73,17 +83,13 @@ export function buildChannelCatalogQueryInput(input: {
   limit?: number;
 }): ChannelCatalogQueryInput {
   const filters = input.filters ?? {};
-  const countrySet = new Set<string>();
-  for (const code of targetCountryCodes({ filters })) {
-    countrySet.add(code.toUpperCase());
-  }
-  for (const raw of [...asStringArray(filters.country), ...asStringArray(filters._countryCode)]) {
-    const iso = normalizeCountryToIso2(raw);
-    if (iso) countrySet.add(iso);
-  }
+  const industryTerms = [...asStringArray(filters.industry), ...asStringArray(filters.sub_industry)]
+    .flatMap((text) => text.split(/[,/;、，；]+/u))
+    .map((text) => text.trim())
+    .filter((text) => text.length >= 2)
+    .slice(0, 12);
   const terms = [
-    ...asStringArray(filters.industry),
-    ...asStringArray(filters.sub_industry),
+    ...industryTerms,
     ...asStringArray(filters.product),
     ...(input.keywords ?? []),
   ]
@@ -98,34 +104,103 @@ export function buildChannelCatalogQueryInput(input: {
     : CHANNEL_CATALOG_DEFAULT_LIMIT;
   const limit = Math.max(1, Math.min(rawLimit, CHANNEL_CATALOG_MAX_LIMIT));
   return {
-    countries: [...countrySet],
+    countries: channelCatalogTargetCountries(filters),
     terms: [...new Set(terms)],
     ...(productTerms.length ? { productTerms } : {}),
+    ...(industryTerms.length ? { industryTerms } : {}),
     limit,
   };
 }
 
-function rowMatchesFilters(row: ChannelCatalogRow, query: ChannelCatalogQueryInput): boolean {
+type ChannelMatchRow = Pick<ChannelCatalogRow, 'country' | 'name' | 'industry' | 'products' | 'keywords'> & {
+  readonly channel?: { name: string } | null;
+};
+
+function rowMatchesFilters(row: ChannelMatchRow, query: ChannelCatalogQueryInput): boolean {
   if (query.countries.length > 0) {
     const rowCountry = normalizeCountryToIso2(row.country);
     if (!rowCountry || !query.countries.includes(rowCountry)) return false;
   }
+  const products = asStringArray(row.products);
+  const industry = row.industry?.trim() ?? '';
+  const channelName = row.channel?.name ?? '';
+  const fields = [row.name, industry, ...products, ...asStringArray(row.keywords), channelName];
   const productTerms = query.productTerms;
   if (productTerms?.length) {
-    return [row.name, ...asStringArray(row.products), ...asStringArray(row.keywords)]
-      .some((text) => hasProductTerm(text, productTerms));
+    if (fields.some((text) => hasProductTerm(text, productTerms))) return true;
+    if (products.length > 0) return false;
+    // Match industry phrases rather than isolated words such as "industrial".
+    // Incomplete catalog records are leads. The company website verifies the product.
+    const industryTerms = query.industryTerms ?? [];
+    return hasProductTerm(industry || channelName, industryTerms) ||
+      (industry !== '' && industryTerms.some((term) => hasProductTerm(term, [industry])));
   }
   if (query.terms.length === 0) return true;
-  const haystack = [
-    row.name,
-    row.industry ?? '',
-    ...asStringArray(row.products),
-    ...asStringArray(row.keywords),
-    row.channel?.name ?? '',
-  ]
-    .join(' ')
-    .toLowerCase();
+  const haystack = fields.join(' ').toLowerCase();
   return query.terms.some((term) => haystack.includes(term));
+}
+
+/** Load the target markets with eligible rows for this ICP, in target-market order. */
+export async function loadChannelCatalogCountries(
+  db: Pick<Prisma.TransactionClient, 'sourceChannelRecord'>,
+  targetMarkets: readonly string[],
+  companyAttributes: unknown,
+): Promise<ReadonlySet<string>> {
+  const attributes = companyAttributes as Record<string, unknown> | null;
+  const intent = readProductIntent(companyAttributes);
+  const countries = channelCatalogTargetCountries({ country: targetMarkets });
+  const remaining = new Map(countries.map((country) => {
+    const input = buildChannelCatalogQueryInput({
+      filters: {
+        country,
+        industry: attributes?.industry,
+        sub_industry: attributes?.sub_industry,
+        product: attributes?.product,
+        ...intent,
+      },
+    });
+    // Legacy ICPs may only have an industry or a product field. Keep whole
+    // phrases for coverage so a word such as "industrial" cannot admit a sector.
+    const anchors = input.productTerms ?? readProductTerms(attributes?.product);
+    return [country, {
+      ...input,
+      productTerms: anchors.length ? anchors : input.industryTerms,
+    }] as const;
+  }));
+  const matched = new Set<string>();
+  let after: string | undefined;
+  try {
+    while (remaining.size > 0) {
+      const page = await db.sourceChannelRecord.findMany({
+        where: {
+          channel: { status: 'ENABLED' },
+          reviewStatus: { in: [...REVIEWED_FIRST] },
+          country: { not: null },
+          ...(after === undefined ? {} : { id: { gt: after } }),
+        },
+        select: {
+          id: true, country: true, name: true, industry: true, products: true, keywords: true,
+          channel: { select: { name: true } },
+        },
+        orderBy: { id: 'asc' },
+        take: CHANNEL_ROW_PAGE_SIZE,
+      });
+      for (const row of page) {
+        const country = normalizeCountryToIso2(row.country);
+        if (!country) continue;
+        const input = remaining.get(country);
+        if (!input || !rowMatchesFilters(row, input)) continue;
+        matched.add(country);
+        remaining.delete(country);
+      }
+      if (page.length < CHANNEL_ROW_PAGE_SIZE) break;
+      after = page[page.length - 1]!.id;
+    }
+    return new Set(countries.filter((country) => matched.has(country)));
+  } catch {
+    // An unreadable inventory cannot justify a query plan slot.
+    return new Set();
+  }
 }
 
 function safeProvenanceUrl(raw: string): string | undefined {

@@ -1,3 +1,4 @@
+import { channelCatalogTargetCountries } from './channel-catalog-query';
 import { productTopics, readProductIntent, withProductIntent, type ProductIntent } from './product-intent';
 import type { Prisma } from '@prisma/client';
 import {
@@ -463,17 +464,26 @@ export function icpMatchesRegisteredFairs(attributes: unknown): boolean {
 }
 
 /**
- * The enabled sources the planner prompt may list for this ICP: trade_fair is
- * left out when no registered fair matches (see icpMatchesRegisteredFairs).
- * Use the same list for routing so an unreviewed fair never receives a model slot.
+ * Offer trade fairs and local catalog sources only when they cover this ICP.
+ * Use the same list for the prompt and routing.
  */
 export function plannerVisibleSources(
   enabled: readonly CompanyDiscoverySource[],
   tradeFairMatches: boolean,
+  channelCatalogCountries: ReadonlySet<string>,
 ): CompanyDiscoverySource[] {
-  return tradeFairMatches
-    ? [...enabled]
-    : enabled.filter((source) => source.providerKey !== 'trade_fair');
+  return enabled.filter((source) =>
+    (source.providerKey !== 'trade_fair' || tradeFairMatches) &&
+    (source.providerKey !== 'channel_catalog' || channelCatalogCountries.size > 0));
+}
+
+export function channelCatalogCoversQuery(
+  query: PlanQueryRouting,
+  countries: ReadonlySet<string> | undefined,
+): boolean {
+  if (!countries?.size) return false;
+  const targets = channelCatalogTargetCountries(filtersRecord(query.filters));
+  return targets.length > 0 && targets.every((country) => countries.has(country));
 }
 
 /** Why the planner left a model query (or, for PLAN_QUERY_CAP, a source copy of one) out of the plan. */
@@ -548,6 +558,7 @@ export function routePlannerQueries<Q extends PlanQueryShape>(
   sources: Readonly<{
     enabled: readonly CompanyDiscoverySource[];
     registered: readonly CompanyDiscoverySource[];
+    channelCatalogCountries?: ReadonlySet<string>;
     /** Q33②：每源每轮查询预算（provider 键 → 预算条数；public_web 不在表内=不设预算）。 */
     sourceBudgets?: Readonly<Record<string, number | undefined>>;
     /** Wave 4 Pillar 5.1：Thompson Sampling Bandit 源收益分配计划（自适应调整预算与排序）。 */
@@ -563,7 +574,8 @@ export function routePlannerQueries<Q extends PlanQueryShape>(
   };
   const copies: Array<Readonly<{ origin: number; query: Q }>> = [];
   queries.forEach((query, origin) => {
-    const routes = planQueryRoutes(query, enabled);
+    const routes = planQueryRoutes(query, enabled).filter((source) =>
+      source.providerKey !== 'channel_catalog' || channelCatalogCoversQuery(query, sources.channelCatalogCountries));
     if (routes.length === 0) {
       count(
         unroutedReason(planQueryRoutes(query, registered)) ??
@@ -794,6 +806,8 @@ export interface SourceCoverageDeps {
    * 让计划 review 看见这次补齐可能空跑。
    */
   readonly registryFrameCountries?: ReadonlySet<string> | null;
+  /** Markets with matching records from enabled channels, in ICP target order. */
+  readonly channelCatalogCountries?: ReadonlySet<string>;
 }
 
 /** 覆盖补齐只读取 ICP 的这两个字段。 */
@@ -864,6 +878,8 @@ interface CoverageFillContext {
   readonly productIntent: ProductIntent;
   readonly priority: number;
   readonly registryFrameCountries: ReadonlySet<string> | null | undefined;
+  readonly channelCatalogCountries: ReadonlySet<string> | undefined;
+  readonly attributes: Record<string, unknown>;
 }
 
 const MAX_COVERAGE_BORROWED_KEYWORDS = 3;
@@ -919,6 +935,15 @@ function coverageFillQuery(
     // 装载状态未知：仍补，但在 rationale 留 warning 让计划 review 看见可能空跑。
     if (!context.registryFrameCountries) rationale += REGISTRY_FRAME_UNKNOWN_NOTE;
   }
+  if (source.providerKey === 'channel_catalog') {
+    const country = context.channelCatalogCountries?.values().next().value;
+    if (!country) return null;
+    filters.country = country;
+    for (const key of ['industry', 'sub_industry', 'product']) {
+      const value = context.attributes[key];
+      if (value != null) filters[key] = value;
+    }
+  }
   if (
     source.providerKey === 'companies_house_registry' &&
     context.firstTargetIso2 &&
@@ -957,6 +982,7 @@ function coverageFillQuery(
  *  - SYSTEM_PLANNED_SOURCE_KEYS（ted/openfda）：冷路径注入负责，不在可规划集合内；
  *  - trade_fair：无匹配展会时盲补只会空跑（COVERAGE_EXCLUDED_SOURCE_KEYS）；
  *  - registry_frame：仅当首个目标国已有装载的注册库时补，判定见 SourceCoverageDeps。
+ *  - channel_catalog：只补有对口渠道记录的首个目标国。
  *
  * 约束：
  *  - keywords 借用本轮已规划查询里市场语言可用的词（至多 3 个），借用不到才留空；
@@ -992,6 +1018,8 @@ export function withSourceCoverage(
     productIntent: readProductIntent(attributes),
     priority: queries.reduce((max, query) => Math.max(max, planPriority(query.priority)), 0) + 1,
     registryFrameCountries: deps.registryFrameCountries,
+    channelCatalogCountries: deps.channelCatalogCountries,
+    attributes,
   };
   const additions: PlanQueryShape[] = [];
   // 按源路由优先级（结构化源优先、public_web 最后）补，封口时留下的正是更便宜的结构化源。
