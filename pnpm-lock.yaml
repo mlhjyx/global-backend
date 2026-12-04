@@ -29,6 +29,11 @@ overrides:
   minimatch@>=7.0.0 <11.0.8: 11.0.8
   terser@>=5.0.0 <5.51.3: 5.51.4
 
+patchedDependencies:
+  glob@14.0.6:
+    hash: fheye6gsfpczmj4duyy4vjmnzy
+    path: patches/glob@14.0.6.patch
+
 importers:
 
   .:
@@ -4881,7 +4886,7 @@ snapshots:
       cli-table3: 0.6.5
       commander: 4.1.1
       fork-ts-checker-webpack-plugin: 9.1.0(typescript@5.9.3)(webpack@5.106.2(@swc/core@1.16.13))
-      glob: 14.0.6
+      glob: 14.0.6(patch_hash=fheye6gsfpczmj4duyy4vjmnzy)
       node-emoji: 1.11.0
       ora: 5.4.1
       tsconfig-paths: 4.2.0
@@ -6613,7 +6618,7 @@ snapshots:
 
   glob-to-regexp@0.4.1: {}
 
-  glob@14.0.6:
+  glob@14.0.6(patch_hash=fheye6gsfpczmj4duyy4vjmnzy):
     dependencies:
       minimatch: 11.0.8
       minipass: 7.1.3
