@@ -27,12 +27,9 @@
       "effect": "3.22.1",
       "astro": "7.4.7",
       "cross-spawn@>=7.0.0 <7.1.0": "7.1.0",
-      "@nestjs/cli>glob": "14.0.6",
+      "glob@>=9.0.0 <=14.0.5": "14.0.6",
       "minimatch@>=7.0.0 <11.0.8": "11.0.8",
       "terser@>=5.0.0 <5.51.3": "5.51.4"
-    },
-    "patchedDependencies": {
-      "glob@14.0.6": "patches/glob@14.0.6.patch"
     },
     "supportedArchitectures": {
       "libc": [
