@@ -17,7 +17,7 @@
 - [Claude Code 入口](../CLAUDE.md)：简短的规则与文档跳转入口。
 - [贡献指南](../CONTRIBUTING.md)：分支与工作树习惯、提交流程和 PR 规范。
 - [PR 模板](../.github/pull_request_template.md)：中文 PR 正文三节模板。
-- [CI 与镜像发布](backend/ci-merge-automation.md)：说明 PR 必过检查、主线自动出镜像、宿主切换核验、回退边界与应急流程。
+- [CI 与镜像发布](backend/ci-merge-automation.md)：说明 PR 必过检查、本机构建引擎镜像、宿主切换核验、回退边界与应急流程。
 - [数据库与安全静态检查](backend/ci-gates.md)：说明 Prisma 漂移、迁移完整性（G2）、RLS 目录（G5）与 Raw SQL（G17）检查及基线维护。
 - [生产依赖安全审计与基线更新](security/README.md)：说明本地审计命令，以及锁文件变更后的基线重绑与续期。
 - [开发快速通道](backend/dev-fast-lane.md)：说明开发环境下如何让单个测试工作空间临时路由到源码 Worker。

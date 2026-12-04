@@ -19,5 +19,5 @@
 
 - PR 必须以 `main` 为 base，标题用 Conventional Commits 加中文业务摘要，正文按 [PR 模板](.github/pull_request_template.md) 如实填写三节内容。
 - 常规 PR 作者自查 diff 且当前 head 必需检查全绿即可；涉及权限、删表/迁移、CI/发布、安全的高风险 PR 按 `/global/AGENTS.md` §1 做一轮独立审查。
-- 必需检查、自动出镜像与宿主核验见 [CI 与镜像发布](docs/backend/ci-merge-automation.md)；squash 合并（不传 `--delete-branch`）、自动合并与流程类改动集中合并窗口见 `/global/AGENTS.md` §1。
+- 必需检查、本机构建镜像与宿主核验见 [CI 与镜像发布](docs/backend/ci-merge-automation.md)；squash 合并（不传 `--delete-branch`）、自动合并与流程类改动集中合并窗口见 `/global/AGENTS.md` §1。
 - 涉及数据源和联系人时，遵守 [产品范围](docs/product-scope.md#个人数据隔离红线) 的数据分级与合规边界。

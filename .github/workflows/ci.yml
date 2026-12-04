@@ -50,7 +50,7 @@ jobs:
               esac
               case "$path" in
                 Dockerfile | .dockerignore | runtime-entrypoint.mjs | docker-compose.yml | infra/backend-runtime.compose.yml | \
-                .github/workflows/publish-runtime-image.yml | scripts/smoke-runtime-image.sh | \
+                scripts/smoke-runtime-image.sh | \
                 package.json | */package.json | pnpm-lock.yaml | pnpm-workspace.yaml | .npmrc | */.npmrc | \
                 .pnpmfile.cjs | */.pnpmfile.cjs | patches/*)
                   run_oci=true ;;
@@ -196,9 +196,6 @@ jobs:
     if: needs.scope.outputs.run_oci == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
-    permissions:
-      contents: read
-      packages: read
     env:
       DOCKER_CONTEXT: default
     steps:
@@ -216,33 +213,16 @@ jobs:
         env:
           BUILD_SHA: ${{ github.sha }}
           OCI_IMAGE: global-backend-ci:${{ github.sha }}
-          PR_IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
-          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           BUILT_AT="$(date -u +'%Y-%m-%dT%H:%M:%S.000Z')"
           export BUILT_AT
-          # Layer cache lives as a manifest in GHCR (type=registry), not the
-          # Actions cache service: type=gha degraded silently to no-op on the
-          # hosted runners (2026-11-05: zero buildx cache entries and no
-          # import/export in the build log), while a registry manifest needs no
-          # service token and has no branch scoping. Repeat builds reuse the
-          # runtime-base (Debian packages) and build layers without
-          # touching the Debian archive. Fork PRs receive read-only tokens, so
-          # they skip the cache entirely.
-          CACHE_REF="ghcr.io/${GITHUB_REPOSITORY}-buildcache:runtime-image-main"
           docker buildx create --name ci-oci --driver docker-container --use >/dev/null
-          cache_args=()
-          if [[ "$PR_IS_FORK" == "false" ]]; then
-            echo "${GITHUB_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin >/dev/null
-            cache_args+=(--cache-from "type=registry,ref=${CACHE_REF}")
-          fi
           docker buildx build \
             --build-arg "BUILD_SHA=${BUILD_SHA}" \
             --build-arg "BUILT_AT=${BUILT_AT}" \
             --tag "${OCI_IMAGE}" \
             --load \
-            "${cache_args[@]}" \
             .
           ARTIFACT_DIR="$(mktemp -d)"
           CONTAINER_ID="$(docker create "${OCI_IMAGE}" api)"

@@ -38,6 +38,8 @@ git diff --exit-code HEAD -- packages/contracts/openapi/openapi.json
 
 CI 只做基础检查（构建、类型检查、lint、G17、OpenAPI 一致性与 PR 破坏性变更检查、密钥扫描，以及按路径触发的数据库、OCI 镜像和 Temporal Go 编译检查），详见 [CI 与镜像发布](docs/backend/ci-merge-automation.md)。仓库不放测试代码。
 
+引擎运行镜像由运维按 `main` 上的完整提交号在本机构建并冒烟，发布与回退见工作区 `/global/local-config/RUNBOOK.md` §2。
+
 ## 不能破坏的约束
 
 - **获客主链与触达避让**：保持「建档 → 画像 → 计划 → 寻源 → 资格判断 → 联系人补强 → 人工采纳 → 合格线索」完整可用；发信前对禁联、退订和退信的判断与回写必须继续生效。
