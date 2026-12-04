@@ -7,5 +7,6 @@ export interface RequestContext {
   workspaceId: string;
   roles: string[];
   scopes?: readonly AuthorizationScope[];
+  outreachOutcomeService?: true;
   discoveryV3Task?: DiscoveryV3TaskClaim;
 }
