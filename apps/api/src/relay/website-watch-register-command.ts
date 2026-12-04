@@ -2,6 +2,7 @@ import type { Logger } from '@nestjs/common';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { canonicalDomain } from '../discovery/canonical-domain';
 import { loadSuspendedSourceDomains } from '../discovery/source-policy-domain';
+import { WEBSITE_WATCH_REGISTRATION_ENABLED } from '../intent/website-watch.service';
 import { assertExecutionBudgetPlatformWriterPrincipal } from '../prisma/platform-writer.database';
 import {
   MAX_WEBSITE_WATCH_BATCH,
@@ -144,6 +145,11 @@ export async function dispatchWebsiteWatchRegisterCommand(
   },
 ): Promise<WebsiteWatchRegisterDispatchResult> {
   const command = parseWebsiteWatchRegisterCommand(ev);
+
+  if (!WEBSITE_WATCH_REGISTRATION_ENABLED) {
+    deps.logger?.log(`官网监测已停运，未登记（run ${command.runId}）`);
+    return { totalWatched: 0, created: 0, alreadyActive: 0, skipped: command.companies.length };
+  }
 
   if (!deps.platformWriter) {
     deps.logger?.warn(
