@@ -1,3 +1,4 @@
+import { observationDomain, observeAcquisitionCall } from '../runtime/acquisition-call-observation';
 import {
   request as httpRequest,
   type ClientRequest,
@@ -419,11 +420,16 @@ export async function requestPublicHttp(
       const signal = wireSignal && dependencies.signal
         ? AbortSignal.any([wireSignal, dependencies.signal]) : wireSignal ?? dependencies.signal;
       signal?.throwIfAborted();
-      return execute(target, {
+      return observeAcquisitionCall('fetch', 'guarded_http', () => execute(target, {
         ...effective,
         timeoutMs: hop === 0 ? effective.timeoutMs : Math.max(1, overallDeadlineAt - Date.now()),
         headers: currentHeaders,
         ...(signal ? { signal } : {}),
+      }), {
+        domain: observationDomain(target.url.hostname),
+        signal,
+        status: result => result.status,
+        outcome: result => result.status >= 400 ? 'error' : 'ok',
       });
     };
     const response = dependencies.dispatchPhysicalWire

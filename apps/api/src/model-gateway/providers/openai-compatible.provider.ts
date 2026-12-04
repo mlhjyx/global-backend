@@ -1,3 +1,4 @@
+import { observeAcquisitionCall } from "../../runtime/acquisition-call-observation";
 import { createHash } from "node:crypto";
 import { currentDiscoveryV3OperationScope } from "../../durable-results/discovery-v3-operation-scope";
 import { ModelProvider } from "../model-provider";
@@ -526,7 +527,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
   async embed(input: EmbedInput, ctx?: AiContext): Promise<ModelResult<number[][]>> {
     if (!this.cfg.embedModel)
       throw new Error(`${this.id}: embeddings not configured`);
-    const res = await fetch(`${this.cfg.baseUrl}/embeddings`, {
+    const res = await this.observeFetch(`${this.cfg.baseUrl}/embeddings`, {
       method: "POST",
       headers: this.headers(ctx),
       signal: this.requestSignal(input.signal),
@@ -973,6 +974,14 @@ export class OpenAICompatibleProvider implements ModelProvider {
     };
   }
 
+  private observeFetch(url: string, init: RequestInit): Promise<Response> {
+    return observeAcquisitionCall('model_wire', this.id, () => fetch(url, init), {
+      signal: init.signal,
+      status: response => response.status,
+      outcome: response => response.ok ? 'ok' : response.status === 504 || response.status === 524 ? 'timeout' : 'error',
+    });
+  }
+
   private async fetchCompletion(
     url: string,
     init: RequestInit,
@@ -981,9 +990,12 @@ export class OpenAICompatibleProvider implements ModelProvider {
   ): Promise<Response> {
     if (ctx && currentDiscoveryV3OperationScope(ctx)) {
       const headers = discoveryV3GatewayRequestHeaders(ctx, url, init, model) ?? init.headers;
-      return fetch(url, { ...init, headers, redirect: "error" });
+      return this.observeFetch(url, { ...init, headers, redirect: "error" });
     }
-    return fetchWith429Backoff(url, init, { beforeSend: ctx?.beforeModelWire });
+    return fetchWith429Backoff(url, init, {
+      beforeSend: ctx?.beforeModelWire,
+      fetchAttempt: () => this.observeFetch(url, init),
+    });
   }
 
   private async parseChatCompletionStream(
@@ -1726,7 +1738,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       });
     }
     const gatewayRoot = this.cfg.baseUrl.replace(/\/v1\/?$/, "");
-    const res = await fetch(
+    const res = await this.observeFetch(
       `${gatewayRoot}/v1beta/models/${encodeURIComponent(input.model)}:generateContent`,
       {
         method: "POST",

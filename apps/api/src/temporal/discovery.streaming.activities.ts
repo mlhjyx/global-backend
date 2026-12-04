@@ -1,3 +1,4 @@
+import { observeDiscoveryActivity } from './discovery-call-observations';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import { hasOnlyLowYieldSources, readL0AdmissionSnapshot, type L0AdmissionSnapshot } from '../discovery/streaming/l0-source-admission';
 import { industrialRetailFilter, consumerRetailReason } from '../discovery/streaming/retail-prefilter';
@@ -1140,7 +1141,24 @@ export function createStreamingDiscoveryActivities(deps: {
     },
   };
 
-  return activities;
+  return {
+    ...activities,
+    processStreamingL1Company: (args: Parameters<typeof activities.processStreamingL1Company>[0]) =>
+      observeDiscoveryActivity(deps.prisma, {
+        workspaceId: args.workspaceId, runId: args.runId, phase: 'l1', companyId: args.companyId,
+        attempt: Context.current().info.attempt, activityId: Context.current().info.activityId,
+      }, () => activities.processStreamingL1Company(args)),
+    processStreamingL1MicroBatch: (args: Parameters<typeof activities.processStreamingL1MicroBatch>[0]) =>
+      observeDiscoveryActivity(deps.prisma, {
+        workspaceId: args.workspaceId, runId: args.runId, phase: 'l1',
+        attempt: Context.current().info.attempt, activityId: Context.current().info.activityId,
+      }, () => activities.processStreamingL1MicroBatch(args)),
+    enrichStreamingTopKCompany: (args: Parameters<typeof activities.enrichStreamingTopKCompany>[0]) =>
+      observeDiscoveryActivity(deps.prisma, {
+        workspaceId: args.workspaceId, runId: args.runId, phase: 'contacts', companyId: args.companyId,
+        attempt: Context.current().info.attempt, activityId: Context.current().info.activityId,
+      }, () => activities.enrichStreamingTopKCompany(args)),
+  };
 }
 
 export type StreamingDiscoveryActivities = ReturnType<typeof createStreamingDiscoveryActivities>;

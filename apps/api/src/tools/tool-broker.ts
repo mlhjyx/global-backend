@@ -1,3 +1,4 @@
+import { observationDomain, observeAcquisitionCall } from '../runtime/acquisition-call-observation';
 import { waitForContactSourceSlot } from '../execution-limits/contact-source-clock';
 import { paidOperationKey } from "../common/paid-cost-ledger-contract";
 import { estimatedToolMicrousd, observedToolMicrousd, noNewMicroToolReplayCost } from "./tool-cost-microusd";
@@ -486,8 +487,11 @@ export class ToolBroker implements ExecutionBroker {
       ? Math.max(tool.rateLimit.perDomainCrawlDelayMs ?? 0, this.registry.get('crawl4ai.fetch')?.rateLimit.perDomainCrawlDelayMs ?? 0)
       : tool.rateLimit.perDomainCrawlDelayMs;
     const waitDomain = async (target = domain): Promise<void> => {
-      if (target && domainDelayMs) await waitForContactSourceSlot(() =>
-        this.limiter.respectDomainDelay(target!, domainDelayMs, now(), ctx.signal));
+      if (target && domainDelayMs) await observeAcquisitionCall(
+        'queue', `${toolId}:domain`,
+        () => waitForContactSourceSlot(() => this.limiter.respectDomainDelay(target, domainDelayMs, now(), ctx.signal)),
+        { signal: ctx.signal, domain: observationDomain(target) },
+      );
     };
     let cached: ToolResult<O> | undefined;
     if (bypassWorkspaceBudget && artifactSubject && tool.readCached) {
@@ -500,7 +504,11 @@ export class ToolBroker implements ExecutionBroker {
       if (!cached) {
         await waitDomain();
         if (toolId === 'searxng.search') ctx.onDomainLookupPhase?.('brokerQueue');
-        release = await waitForContactSourceSlot(() => this.limiter.acquire(toolId, now(), ctx.workspaceId, ctx.signal));
+        release = await observeAcquisitionCall(
+          'queue', toolId,
+          () => waitForContactSourceSlot(() => this.limiter.acquire(toolId, now(), ctx.workspaceId, ctx.signal)),
+          { signal: ctx.signal, domain: observationDomain(domain) },
+        );
         if (toolId === 'searxng.search' && !ctx.signal?.aborted) ctx.onDomainLookupPhase?.('local');
       }
     } catch (error) {

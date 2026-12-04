@@ -1,3 +1,4 @@
+import { withAcquisitionTarget } from '../../runtime/acquisition-call-observation';
 import { setTimeout as delay } from 'node:timers/promises';
 import { STREAMING_L1_REGISTRY_DOMAIN_LOOKUP_MS, STREAMING_L1_REGISTRY_PROFILE_MS } from '../../execution-limits/streaming-l1-limits';
 import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
@@ -618,27 +619,27 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
   const needsDomainLookup = !normalizeCompanyDomain(input.company.domain);
   const lookupBudgetMs = verifyProposedDomain ? STREAMING_L1_REGISTRY_DOMAIN_LOOKUP_MS : 7_000;
   const lookupTimer = verifyProposedDomain || needsDomainLookup ? new DomainLookupTimer() : undefined;
-  let emitLookupTiming = verifyProposedDomain;
   const timedResolve = (signal?: AbortSignal) => {
     const attemptStarted = performance.now();
-    return withFetchDeadline(signal, lookupBudgetMs, (innerSignal) =>
-      resolveMissingCompanyDomain({
-        signal: innerSignal,
-        deferBinding: true,
-        verifyProposedDomain,
-        broker: input.broker,
-        prisma: input.prisma,
-        workspaceId: input.workspaceId,
-        companyId: input.companyId,
-        runId: input.runId,
-        company: input.company,
-        industries: input.industries,
-        authorizeExternalAction,
-        observeLookup: lookupTimer?.observe,
-        remainingLookupMs: () => lookupBudgetMs - (performance.now() - attemptStarted),
-        onTransientRetry: (reason) => lookupTimer?.markUpstreamTransient(reason),
-      }),
-    );
+    return withAcquisitionTarget({ phase: 'domain_lookup' }, () => withFetchDeadline(
+      signal, lookupBudgetMs, (innerSignal) =>
+        resolveMissingCompanyDomain({
+          signal: innerSignal,
+          deferBinding: true,
+          verifyProposedDomain,
+          broker: input.broker,
+          prisma: input.prisma,
+          workspaceId: input.workspaceId,
+          companyId: input.companyId,
+          runId: input.runId,
+          company: input.company,
+          industries: input.industries,
+          authorizeExternalAction,
+          observeLookup: lookupTimer?.observe,
+          remainingLookupMs: () => lookupBudgetMs - (performance.now() - attemptStarted),
+          onTransientRetry: (reason) => lookupTimer?.markUpstreamTransient(reason),
+        }),
+    ));
   };
   let resolved: Awaited<ReturnType<typeof resolveMissingCompanyDomain>>;
   let lookupOutcome: DomainLookupOutcome = 'failed';
@@ -651,7 +652,6 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       if (error.kind === 'transient') {
         lookupOutcome = 'deadline';
         lookupTimer?.markUpstreamTransient(error.upstreamReason ?? error.message);
-        emitLookupTiming = true;
         return { ...empty, domain: null, domainResolutionSource: 'none',
           evidenceLimit: 'DOMAIN_UNRESOLVED', domainLookupTimedOut: true };
       }
@@ -662,15 +662,13 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       } else {
         lookupTimer?.clearUpstreamTransient();
         lookupOutcome = 'unavailable';
-        emitLookupTiming = true;
         throw error;
       }
     } else {
       if (!(error instanceof WebsiteDeadline)) throw error;
+      lookupOutcome = 'deadline';
       if (lookupTimer && (verifyProposedDomain || lookupTimer.hasUpstreamTransient)) {
         if (!lookupTimer.inSearchWait) throw new L1StageTimeout('domain');
-        lookupOutcome = 'deadline';
-        emitLookupTiming = true;
         return { ...empty, domain: null, domainResolutionSource: 'none',
           evidenceLimit: 'DOMAIN_UNRESOLVED', domainLookupTimedOut: true };
       }
@@ -678,7 +676,7 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
     }
   } finally {
     const timing = lookupTimer?.finish(lookupOutcome);
-    if (input.stages && emitLookupTiming) input.stages.domainLookup = timing;
+    if (input.stages && timing) input.stages.domainLookup = timing;
   }
   const effectiveDomain = resolved.domain;
   if (!effectiveDomain) return { ...empty, domain: null, domainResolutionSource: resolved.source, evidenceLimit: 'DOMAIN_UNRESOLVED' };

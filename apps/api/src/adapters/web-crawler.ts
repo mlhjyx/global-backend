@@ -9,6 +9,7 @@
  * every answer is a mihomo fake IP (198.18/15, or fdfe:dcba:9876::/64 with IPv6 on); the
  * broad allow-internal switch is forbidden.
  */
+import { acquisitionFailure, observationDomain, startAcquisitionCall } from "../runtime/acquisition-call-observation";
 import type { DispatchPhysicalWire } from "./guarded-http";
 import { resolvePublicHttpUrl, type PublicUrlResolver } from "./url-guard";
 import {
@@ -133,6 +134,10 @@ export function pageTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
  */
 export const CRAWL4AI_MD_FILTER_MODE = "raw" as const;
 
+function renderServiceTimedOut(message: unknown): boolean {
+  return typeof message === "string" && /(?:timeout|timed out)/iu.test(message.slice(0, 512));
+}
+
 export interface CrawlResult {
   url: string;
   text: string;
@@ -154,27 +159,35 @@ export async function crawlUrl(
   const token = process.env.CRAWLER_TOKEN ?? "";
   await authorizeExternalAction?.();
   await beforePhysicalWire?.();
+  let finish: ReturnType<typeof startAcquisitionCall>;
   const executePhysicalWire = async (wireSignal?: AbortSignal) => {
     const timeout = AbortSignal.timeout(CRAWL4AI_REQUEST_TIMEOUT_MS);
-    const res = await fetch(`${base}/md`, {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        "Content-Type": "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify({
-        url: target.url.toString(),
-        f: CRAWL4AI_MD_FILTER_MODE,
-      }),
-      signal: AbortSignal.any([timeout, ...(signal ? [signal] : []), ...(wireSignal ? [wireSignal] : [])]),
-    });
-    const responseBytes = await readFetchResponseBodyBounded(
-      res,
-      PLATFORM_JSON_TRANSPORT_RESPONSE_MAX_BYTES,
-      "CRAWL4AI_RESPONSE_TOO_LARGE",
-    );
-    return { res, responseBytes };
+    finish = startAcquisitionCall('render', 'crawl4ai/md', observationDomain(target.url.hostname));
+    try {
+      const res = await fetch(`${base}/md`, {
+        method: "POST",
+        redirect: "error",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          url: target.url.toString(),
+          f: CRAWL4AI_MD_FILTER_MODE,
+        }),
+        signal: AbortSignal.any([timeout, ...(signal ? [signal] : []), ...(wireSignal ? [wireSignal] : [])]),
+      });
+      const responseBytes = await readFetchResponseBodyBounded(
+        res,
+        PLATFORM_JSON_TRANSPORT_RESPONSE_MAX_BYTES,
+        "CRAWL4AI_RESPONSE_TOO_LARGE",
+      );
+      return { res, responseBytes };
+    } catch (error) {
+      finish?.(acquisitionFailure(error, timeout.aborted ? timeout : signal?.aborted ? signal : wireSignal));
+      finish = undefined;
+      throw error;
+    }
   };
   const { res, responseBytes } = await semaphore.withTenantSlot(
     workspaceId,
@@ -184,12 +197,18 @@ export async function crawlUrl(
         : executePhysicalWire(),
     signal,
   );
-  if (!res.ok) throw new Error(`crawler ${res.status}`);
-  const json = decodeJsonBytes<{ markdown?: string; success?: boolean }>(
-    responseBytes,
-    "CRAWL4AI_RESPONSE_INVALID",
-  );
-  return { url: target.url.toString(), text: json.markdown ?? "" };
+  try {
+    if (!res.ok) throw new Error(`crawler ${res.status}`);
+    const json = decodeJsonBytes<{ markdown?: string; success?: boolean; error_message?: unknown }>(
+      responseBytes,
+      "CRAWL4AI_RESPONSE_INVALID",
+    );
+    finish?.(renderServiceTimedOut(json.error_message) ? 'timeout' : json.markdown ? 'ok' : 'empty', res.status);
+    return { url: target.url.toString(), text: json.markdown ?? "" };
+  } catch (error) {
+    finish?.(res.status === 504 || res.status === 524 ? 'timeout' : 'error', res.status);
+    throw error;
+  }
 }
 
 /**
@@ -294,31 +313,39 @@ export async function crawlHtml(
   await authorizeExternalAction?.();
   await beforePhysicalWire?.();
   const crawlerParams = buildCrawlHtmlRunConfigParams(renderOptions);
+  let finish: ReturnType<typeof startAcquisitionCall>;
   const executePhysicalWire = async (signal?: AbortSignal) => {
     const timeout = AbortSignal.timeout(CRAWL4AI_REQUEST_TIMEOUT_MS);
-    const res = await fetch(`${base}/crawl`, {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        "Content-Type": "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify({
-        urls: [target.url.toString()],
-        browser_config: { type: "BrowserConfig", params: { headless: true } },
-        crawler_config: {
-          type: "CrawlerRunConfig",
-          params: crawlerParams,
+    finish = startAcquisitionCall('render', 'crawl4ai/crawl', observationDomain(target.url.hostname));
+    try {
+      const res = await fetch(`${base}/crawl`, {
+        method: "POST",
+        redirect: "error",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-      }),
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    });
-    const responseBytes = await readFetchResponseBodyBounded(
-      res,
-      PLATFORM_JSON_TRANSPORT_RESPONSE_MAX_BYTES,
-      "CRAWL4AI_RESPONSE_TOO_LARGE",
-    );
-    return { res, responseBytes };
+        body: JSON.stringify({
+          urls: [target.url.toString()],
+          browser_config: { type: "BrowserConfig", params: { headless: true } },
+          crawler_config: {
+            type: "CrawlerRunConfig",
+            params: crawlerParams,
+          },
+        }),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+      const responseBytes = await readFetchResponseBodyBounded(
+        res,
+        PLATFORM_JSON_TRANSPORT_RESPONSE_MAX_BYTES,
+        "CRAWL4AI_RESPONSE_TOO_LARGE",
+      );
+      return { res, responseBytes };
+    } catch (error) {
+      finish?.(acquisitionFailure(error, timeout.aborted ? timeout : signal));
+      finish = undefined;
+      throw error;
+    }
   };
   const { res, responseBytes } = await semaphore.withTenantSlot(
     workspaceId,
@@ -328,26 +355,32 @@ export async function crawlHtml(
         : executePhysicalWire(),
     signal,
   );
-  if (!res.ok) throw new Error(`crawler ${res.status}`);
-  const data = decodeJsonBytes<{
-    results?: { html?: string; response_headers?: Record<string, string> }[];
-    detail?: unknown;
-  }>(responseBytes, "CRAWL4AI_RESPONSE_INVALID");
-  if (Array.isArray(data.results) && data.results.length > 1) {
-    throw new Error("CRAWL4AI_RESPONSE_ITEM_BOUND_EXCEEDED");
+  try {
+    if (!res.ok) throw new Error(`crawler ${res.status}`);
+    const data = decodeJsonBytes<{
+      results?: { html?: string; error_message?: unknown; response_headers?: Record<string, string> }[];
+      detail?: unknown;
+    }>(responseBytes, "CRAWL4AI_RESPONSE_INVALID");
+    if (Array.isArray(data.results) && data.results.length > 1) {
+      throw new Error("CRAWL4AI_RESPONSE_ITEM_BOUND_EXCEEDED");
+    }
+    const r = Array.isArray(data.results) ? data.results[0] : undefined;
+    if (!r)
+      throw new Error(
+        `crawler /crawl: ${JSON.stringify(data.detail ?? data).slice(0, 160)}`,
+      );
+    const html = r.html ?? "";
+    if (Buffer.byteLength(html, "utf8") > MAX_CRAWL4AI_RENDER_ARTIFACT_BYTES) {
+      throw new Error("CRAWL4AI_RENDER_RESULT_TOO_LARGE");
+    }
+    finish?.(renderServiceTimedOut(r.error_message) ? 'timeout' : html ? 'ok' : 'empty', res.status);
+    return {
+      url: target.url.toString(),
+      html,
+      headers: r.response_headers ?? {},
+    };
+  } catch (error) {
+    finish?.(res.status === 504 || res.status === 524 ? 'timeout' : 'error', res.status);
+    throw error;
   }
-  const r = Array.isArray(data.results) ? data.results[0] : undefined;
-  if (!r)
-    throw new Error(
-      `crawler /crawl: ${JSON.stringify(data.detail ?? data).slice(0, 160)}`,
-    );
-  const html = r.html ?? "";
-  if (Buffer.byteLength(html, "utf8") > MAX_CRAWL4AI_RENDER_ARTIFACT_BYTES) {
-    throw new Error("CRAWL4AI_RENDER_RESULT_TOO_LARGE");
-  }
-  return {
-    url: target.url.toString(),
-    html,
-    headers: r.response_headers ?? {},
-  };
 }

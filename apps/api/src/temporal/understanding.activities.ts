@@ -1,3 +1,4 @@
+import { collectAcquisitionCalls, observationDomain, recordAcquisitionDeadline } from '../runtime/acquisition-call-observation';
 import { readCustomerCommand, withCustomerCommand } from './customer-command.repository';
 import type { CustomerCommand } from './customer-command';
 import { ApplicationFailure, Context } from '@temporalio/activity';
@@ -232,7 +233,13 @@ export function createUnderstandingActivities(deps: {
     execute: (attemptId: string) => Promise<T>,
   ): Promise<T> => {
     const event = await requireCommand(args);
-    return execute(event.eventId);
+    return collectAcquisitionCalls(
+      { phase: 'onboarding', companyId: args.companyId, domain: observationDomain(args.website) },
+      () => execute(event.eventId),
+      batch => console.info('[acquisition-calls]', JSON.stringify({
+        version: 1, phase: 'onboarding', runId: event.eventId, attemptId: attemptCorrelationId(), ...batch,
+      })),
+    );
   };
 
   const invokeCrawl = async <Input, Output>(
@@ -1020,6 +1027,7 @@ function websiteModelFailure(error: unknown, signal: AbortSignal | undefined, de
   // earlier primary-attempt timeout still belongs to cross-channel fallback.
   if (deadlineAt !== undefined && signal?.aborted && signal.reason === error &&
       error instanceof Error && error.name === 'TimeoutError') {
+    recordAcquisitionDeadline('onboarding');
     throw ApplicationFailure.nonRetryable('UNDERSTANDING_TIMEOUT', 'UNDERSTANDING_TIMEOUT');
   }
   return skillDenialFailure(error);
@@ -1033,6 +1041,7 @@ function websiteModelFailure(error: unknown, signal: AbortSignal | undefined, de
 function websiteDeadlineFailure(error: unknown, signal: AbortSignal | undefined, deadlineAt: number | undefined): never {
   if (deadlineAt !== undefined && !(error instanceof ApplicationFailure) && !isExecutionControlError(error) &&
       signal?.aborted && signal.reason instanceof Error && signal.reason.name === 'TimeoutError') {
+    recordAcquisitionDeadline('onboarding');
     throw ApplicationFailure.nonRetryable('UNDERSTANDING_TIMEOUT', 'UNDERSTANDING_TIMEOUT');
   }
   throw error;
@@ -1041,6 +1050,7 @@ function websiteDeadlineFailure(error: unknown, signal: AbortSignal | undefined,
 function websiteRemainingMs(deadlineAt: number): number {
   const remaining = deadlineAt - Date.now();
   if (remaining <= 0) {
+    recordAcquisitionDeadline('onboarding');
     throw ApplicationFailure.nonRetryable('UNDERSTANDING_TIMEOUT', 'UNDERSTANDING_TIMEOUT');
   }
   return remaining;

@@ -1,3 +1,4 @@
+import { acquisitionFailure, startAcquisitionCall } from "../runtime/acquisition-call-observation";
 import { setTimeout as delay } from 'node:timers/promises';
 /**
  * 实时付费搜索与地点适配器：Serper (Google SERP) / Exa (神经语义 & Lookalike) / Google Places (New API)。
@@ -113,6 +114,43 @@ function statusError(prefix: string, status: number): Error {
   return new Error(`${prefix}_HTTP_${status}`);
 }
 
+const searchProviderName: Readonly<Record<string, string>> = {
+  SERPER_SEARCH: 'serper',
+  BRAVE_SEARCH: 'brave',
+  EXA_SEARCH: 'exa',
+  GOOGLE_PLACES: 'google_places',
+};
+
+function searchResponseOutcome(prefix: string, bytes: Buffer): 'results' | 'empty' | 'error' {
+  try {
+    const body = JSON.parse(bytes.toString('utf8')) as {
+      organic?: unknown; web?: { results?: unknown }; results?: unknown; places?: unknown;
+    } | null;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return 'error';
+    const rows = prefix === 'SERPER_SEARCH' ? body.organic
+      : prefix === 'BRAVE_SEARCH' ? body.web?.results
+      : prefix === 'GOOGLE_PLACES' ? body.places : body.results;
+    return Array.isArray(rows) && rows.length ? 'results' : 'empty';
+  } catch {
+    return 'error';
+  }
+}
+
+async function readObservedSearchBody(
+  prefix: string,
+  response: Response,
+  finish: ReturnType<typeof startAcquisitionCall>,
+): Promise<Buffer> {
+  try {
+    const bytes = await readFetchResponseBodyBounded(response, MAX_SEARCH_RESPONSE_BYTES, `${prefix}_RESPONSE_TOO_LARGE`);
+    if (finish) finish(searchResponseOutcome(prefix, bytes), response.status);
+    return bytes;
+  } catch (error) {
+    finish?.(acquisitionFailure(error), response.status);
+    throw error;
+  }
+}
+
 async function postJson(args: {
   url: string;
   headers: Record<string, string>;
@@ -130,12 +168,23 @@ async function postJson(args: {
   });
   if (args.deps.dispatchDiscoveryV3Wire) {
     await args.deps.beforeRequest?.();
-    const response = await args.deps.dispatchDiscoveryV3Wire(request);
+    let finish: ReturnType<typeof startAcquisitionCall>;
+    let response: Response;
+    try {
+      response = await args.deps.dispatchDiscoveryV3Wire(signal => {
+        finish = startAcquisitionCall('search', searchProviderName[args.prefix]!);
+        return request(signal);
+      });
+    } catch (error) {
+      finish?.(acquisitionFailure(error, args.deps.signal));
+      throw error;
+    }
     if (!response.ok) {
+      finish?.(response.status === 504 ? 'timeout' : 'error', response.status);
       await response.body?.cancel().catch(() => undefined);
       throw statusError(args.prefix, response.status);
     }
-    return readFetchResponseBodyBounded(response, MAX_SEARCH_RESPONSE_BYTES, `${args.prefix}_RESPONSE_TOO_LARGE`);
+    return readObservedSearchBody(args.prefix, response, finish);
   }
   const sleep = args.deps.sleep ?? (args.deps.signal
     ? (ms: number) => delay(ms, undefined, { signal: args.deps.signal }) : sleepDefault);
@@ -143,10 +192,12 @@ async function postJson(args: {
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
     await args.deps.beforeRequest?.();
     let response: Response;
+    const finish = startAcquisitionCall('search', searchProviderName[args.prefix]!);
     try {
       const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
       response = await request(args.deps.signal ? AbortSignal.any([timeout, args.deps.signal]) : timeout);
     } catch (error) {
+      finish?.(acquisitionFailure(error, args.deps.signal));
       args.deps.signal?.throwIfAborted();
       lastError = error;
       if (attempt === MAX_RETRIES) {
@@ -155,17 +206,14 @@ async function postJson(args: {
       await sleep(retryDelayMs(undefined, attempt));
       continue;
     }
+    if (!response.ok) finish?.(response.status === 504 ? 'timeout' : 'error', response.status);
     if (retryable(response.status) && attempt < MAX_RETRIES) {
       await response.body?.cancel().catch(() => undefined);
       await sleep(retryDelayMs(response, attempt));
       continue;
     }
     if (!response.ok) throw statusError(args.prefix, response.status);
-    return readFetchResponseBodyBounded(
-      response,
-      MAX_SEARCH_RESPONSE_BYTES,
-      `${args.prefix}_RESPONSE_TOO_LARGE`,
-    );
+    return readObservedSearchBody(args.prefix, response, finish);
   }
   throw new Error(`${args.prefix}_NETWORK_ERROR`, { cause: lastError });
 }
@@ -182,6 +230,7 @@ async function getJson(args: {
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
     await args.deps.beforeRequest?.();
     let response: Response;
+    const finish = startAcquisitionCall('search', searchProviderName[args.prefix]!);
     try {
       response = await fetchImpl(args.url, {
         method: 'GET',
@@ -193,6 +242,7 @@ async function getJson(args: {
         signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
     } catch (error) {
+      finish?.(acquisitionFailure(error, args.deps.signal));
       lastError = error;
       if (attempt === MAX_RETRIES) {
         throw new Error(`${args.prefix}_NETWORK_ERROR`, { cause: error });
@@ -200,17 +250,14 @@ async function getJson(args: {
       await sleep(retryDelayMs(undefined, attempt));
       continue;
     }
+    if (!response.ok) finish?.(response.status === 504 ? 'timeout' : 'error', response.status);
     if (retryable(response.status) && attempt < MAX_RETRIES) {
       await response.body?.cancel().catch(() => undefined);
       await sleep(retryDelayMs(response, attempt));
       continue;
     }
     if (!response.ok) throw statusError(args.prefix, response.status);
-    return readFetchResponseBodyBounded(
-      response,
-      MAX_SEARCH_RESPONSE_BYTES,
-      `${args.prefix}_RESPONSE_TOO_LARGE`,
-    );
+    return readObservedSearchBody(args.prefix, response, finish);
   }
   throw new Error(`${args.prefix}_NETWORK_ERROR`, { cause: lastError });
 }

@@ -9,6 +9,7 @@ import type { CompanyNavigationRecipe } from './company-navigation';
  *
  * 表由迁移手写 SQL 建立（同仓已有「仅手写 SQL」表先例）；此处不依赖 Prisma model。
  */
+import { observationDomain, observeAcquisitionCall } from '../runtime/acquisition-call-observation';
 import { createHash } from "node:crypto";
 import type {
   HttpFirstCachePort,
@@ -68,7 +69,8 @@ export function createPrismaUrlContentCache(
     async get(workspaceId: string, url: string, recipe?: CompanyNavigationRecipe): Promise<HttpFirstCachedPage | null> {
       if (!isTenantWorkspaceId(workspaceId)) return null;
       const urlHash = urlContentCacheKey(url, recipe);
-      const rows = await db.withWorkspace(workspaceId, async (tx) =>
+      const rows = await observeAcquisitionCall('cache', 'url_content_cache', () =>
+        db.withWorkspace(workspaceId, async (tx) =>
         tx.$queryRaw<UrlContentCacheRow[]>`
           SELECT markdown, content_hash, etag, last_modified, fetched_at
           FROM url_content_cache
@@ -77,6 +79,7 @@ export function createPrismaUrlContentCache(
             AND expires_at > statement_timestamp()
           LIMIT 1
         `,
+        ), { domain: observationDomain(url), outcome: rows => rows.length ? 'hit' : 'miss' },
       );
       const row = rows[0];
       if (!row) return null;

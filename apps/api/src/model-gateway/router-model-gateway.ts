@@ -1,3 +1,4 @@
+import { observeAcquisitionCall, startAcquisitionCall } from '../runtime/acquisition-call-observation';
 import { paidOperationKey } from "../common/paid-cost-ledger-contract";
 import { modelBudgetOperationKey } from "./model-budget-operation-identity";
 import { assertPlatformEgressPaidContext, assertPlatformEgressReservation, createPlatformEgressOperation } from "../platform-authority/platform-egress-operation";
@@ -805,7 +806,14 @@ export class RouterModelGateway extends ModelGateway {
       p: ModelProvider,
       runCtx: AiContext,
       signal?: AbortSignal,
-    ) => call(p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel);
+    ) => observeAcquisitionCall('model', p.id, async () => {
+      const result = await call(p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel);
+      const searches = result.webSearch?.searchActionRequests ?? result.usage?.webSearchActionRequests;
+      if (searches && Number.isSafeInteger(searches) && searches > 0) {
+        startAcquisitionCall('vendor_search', p.id)?.('unknown', undefined, undefined, searches);
+      }
+      return result;
+    }, { signal });
     if (discovery) {
       return executeDiscoveryV3ModelCall({
         scope: discovery, context: baseRunCtx, signal: input.signal,

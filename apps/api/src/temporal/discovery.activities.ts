@@ -1,3 +1,5 @@
+import { recordAcquisitionDeadline, withAcquisitionTarget } from '../runtime/acquisition-call-observation';
+import { observeDiscoveryActivity } from './discovery-call-observations';
 import { buyerSegment } from '../discovery/buyer-segments';
 import { directProductTerms, productTopics, readProductIntent, withProductIntent } from '../discovery/product-intent';
 import { canonicalDigest } from '../model-runtime/context-engine';
@@ -964,6 +966,7 @@ export function createDiscoveryActivities(deps: {
       // A query the run's admission lease has no room for ends the same way, counted as a lease stop.
       const lease = await readRunLease(context);
       const leaseStop = !lease.allows(DISCOVERY_LEASE_UNIT_MS.query);
+      if (leaseStop) recordAcquisitionDeadline('l0_lease');
       const sourceClass = args.query.source_class as SourceClass;
       const classAdapters = leaseStop
         ? []
@@ -1214,7 +1217,7 @@ export function createDiscoveryActivities(deps: {
           })
         : undefined;
       const dispatched: PromiseSettledResult<ProviderExecution>[] = await Promise.allSettled(
-        adapters.map(async (a) => {
+        adapters.map(a => withAcquisitionTarget({ source: a.key }, async () => {
           const companiesHouse = a.key === 'companies_house_registry';
           const seller = companiesHouse && subjectId ? await deps.prisma.withWorkspace(args.workspaceId, (tx) =>
             tx.companyProfile.findFirst({
@@ -1257,7 +1260,7 @@ export function createDiscoveryActivities(deps: {
             } : {}),
           });
           return { key: a.key, r, durableReceipts };
-        }),
+        })),
       );
       // Every provider has finished by now, so nothing is sent after a lost operation is seen.
       const lostProviders = dispatched.flatMap((result, index) =>
@@ -3334,7 +3337,10 @@ export function createDiscoveryActivities(deps: {
     executeQuery: (args: Parameters<typeof executeQuery>[0]) =>
       withActivityHeartbeat(
         { stage: 'discovery.executeQuery', queryOrdinal: args.queryOrdinal },
-        (activity) => executeQuery(args, activity),
+        (activity) => observeDiscoveryActivity(deps.prisma, {
+          workspaceId: args.workspaceId, runId: args.runId, phase: 'l0',
+          queryOrdinal: args.queryOrdinal, attempt: activity?.info.attempt, activityId: activity?.info.activityId,
+        }, () => executeQuery(args, activity)),
       ),
     async canonicalizeRun(args: DiscoveryActivityInput & {
       workspaceId: string;

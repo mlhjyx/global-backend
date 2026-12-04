@@ -1,3 +1,4 @@
+import { observationDomain, observeAcquisitionCall, recordAcquisitionDeadline, withAcquisitionTarget } from '../runtime/acquisition-call-observation';
 import { StreamingQuickJudgeQueue } from '../discovery/streaming/streaming-quick-judge-queue';
 import { L1_SALES_SEARCHES_PER_RUN } from '../execution-limits/rejudge-limits';
 import { captureSalesEvidence, salesPageHash, validSalesEvidence } from '../shared-facts/website-sales-evidence';
@@ -371,7 +372,8 @@ async function extractSingleCompanyForMicroBatch(params: {
   };
 
   const stages = new L1Stages(timeoutMs, deps.cancellation);
-  const releaseFetch = await stages.measure('permit', () => fetchGate.acquire());
+  const releaseFetch = await stages.measure('permit', () =>
+    observeAcquisitionCall('queue', 'l1_fetch_slot', () => fetchGate.acquire()));
   try {
     deps.throwIfCancelled();
     await deps.prisma.withWorkspace(workspaceId, tx => tx.discoveryCompanyJob.updateMany({
@@ -963,6 +965,7 @@ export async function processStreamingL1MicroBatchHelper(
             });
           },
           onCompanyFailed: (id, timedOut) => {
+            if (timedOut) recordAcquisitionDeadline('l1_fit');
             scheduleWrite(async () => {
               const code = timedOut ? 'L1_TIMEOUT' : 'L1_FIT_FAILED';
               await deps.prisma.withWorkspace(args.workspaceId, tx => tx.discoveryCompanyJob.updateMany({
@@ -984,7 +987,7 @@ export async function processStreamingL1MicroBatchHelper(
     }
   };
 
-  const settled = await Promise.allSettled(loaded.allowedEntries.map(async ({ company, isImportedBuyer }) => {
+  const processCompany = async ({ company, isImportedBuyer }: (typeof loaded.allowedEntries)[number]) => {
     let prep: PreparedCompanyForFit | null;
     try {
       prep = await extractSingleCompanyForMicroBatch({
@@ -1016,12 +1019,19 @@ export async function processStreamingL1MicroBatchHelper(
     if (!prep) return;
     prepared.push(prep);
     try {
-      await fitCompany(prep);
+      await withAcquisitionTarget(
+        { companyId: prep.company.id, domain: observationDomain(prep.effectiveDomain ?? undefined) },
+        () => fitCompany(prep),
+      );
     } catch (error) {
       stopOnControlError(error);
       throw error;
     }
-  }));
+  };
+  const settled = await Promise.allSettled(loaded.allowedEntries.map(entry =>
+    withAcquisitionTarget({ companyId: entry.company.id, domain: observationDomain(entry.company.domain) },
+      () => processCompany(entry)),
+  ));
   await writeChain;
   deps.throwIfCancelled();
   stopSending.signal.throwIfAborted();

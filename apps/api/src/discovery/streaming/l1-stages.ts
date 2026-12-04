@@ -1,3 +1,4 @@
+import { recordAcquisitionDeadline } from '../../runtime/acquisition-call-observation';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import type { DomainLookupTiming, SearchSummaryUnavailableDiagnostic } from '../../runtime/domain-lookup-timing';
 
@@ -45,10 +46,16 @@ export class L1Stages {
       for (let attempt = 0; ; attempt++) {
         this.cancellation?.throwIfAborted();
         const remainingMs = this.remainingBudgetMs();
-        if (remainingMs <= 0) throw new L1StageTimeout(stage);
+        if (remainingMs <= 0) {
+          recordAcquisitionDeadline('l1_company');
+          throw new L1StageTimeout(stage);
+        }
         const controller = new AbortController();
         const deadline = new DOMException(`L1 timeout at ${stage}`, 'TimeoutError');
-        const timer = setTimeout(() => controller.abort(deadline), Math.min(this.timeoutMs, remainingMs));
+        const timer = setTimeout(() => {
+          recordAcquisitionDeadline(remainingMs <= this.timeoutMs ? 'l1_company' : `l1_${stage}`);
+          controller.abort(deadline);
+        }, Math.min(this.timeoutMs, remainingMs));
         timer.unref();
         const signal = this.cancellation
           ? AbortSignal.any([this.cancellation, controller.signal])

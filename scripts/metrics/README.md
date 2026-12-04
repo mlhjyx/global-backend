@@ -11,6 +11,7 @@
 | `metrics-lint.mjs` | 校验 [docs/metrics/dictionary/](../../docs/metrics/dictionary/) 指标定义与 [rules.v1.json](../../docs/metrics/alerts/rules.v1.json) 告警规则 | 纯 Node 内置 |
 | `metrics-snapshot.mjs` | 从引擎库只读计算首批指标（T0-001/002、T1-008/009、T2-001/005/007/008），输出带 `computationHash` 的 `metric-observation/v1`；无裁决分母的指标显式记为 `SKIPPED` | Node 内置 + psql 只读 |
 | `report.mjs` | 由快照渲染固定周报或月报模板（`--kind weekly\|monthly`）；未接线、不可测、缺失显式留白，不手填数字 | 纯 Node 内置 |
+| [`discovery-run-calls.mjs`](discovery-run-calls.mjs) | 按 run 查看物理搜索商、引擎、URL 缓存、排队、渲染、抓取、模型等待、超时及合格公司查询归因 | Node 内置 + psql 只读 |
 | `source-scorecard.mjs` | 离线只读计算各数据源的 raw、接受/拒收、拒收原因分布（对照 `reject-reasons.v1.json`，未登记码报漂移）、唯一贡献、新鲜度与成本，输出 `source-scorecard-daily/v1` | Node 内置 + psql 只读 |
 | `reply-rate.mjs` | 成对计算 RR1 / RR3 并校验回复率声明（`unknown > 0` 缺 `ê` 拒绝出数；`--check` 拒绝单口径） | 纯 Node 内置 |
 | `lib/psql.mjs` | 只读 psql 执行封装（强制 `PGOPTIONS=-c default_transaction_read_only=on`）与 Wilson/比率计算工具 | Node 内置 |
@@ -27,6 +28,7 @@ node scripts/metrics/frame-registry.mjs [--json]
 node scripts/metrics/metrics-lint.mjs [--json] [--dir docs/metrics/dictionary]
 node scripts/metrics/metrics-snapshot.mjs [--json] [--workspace <uuid>] [--out observations.json]
 node scripts/metrics/report.mjs --kind weekly|monthly --snapshot observations.json [--period <label>] [--out report.md] [--out-json report.json]
+DOCKER_CONTEXT=default node scripts/metrics/discovery-run-calls.mjs --run-id <uuid> [--show-sql]
 node scripts/metrics/source-scorecard.mjs [--days 30] [--json] [--out scorecard.json]
 node scripts/metrics/reply-rate.mjs --input counts.json [--json]
 node scripts/metrics/reply-rate.mjs --check statement.txt
