@@ -73,7 +73,11 @@ import {
   enqueueWebsiteWatchesViaOutbox,
   type WatchCompanyRow,
 } from './website-watch-enqueue';
-import { enqueuePatentLookup, PATENT_PROVIDER_KEY } from '../adapters/patent-inventor-cache';
+import {
+  enqueuePatentLookup,
+  PATENT_LOOKUP_QUEUE_ENABLED,
+  PATENT_PROVIDER_KEY,
+} from '../adapters/patent-inventor-cache';
 import { isPublicHttpTransportFailure } from '../adapters/guarded-http';
 import {
   BudgetOperationReplayError,
@@ -3042,6 +3046,10 @@ export function createDiscoveryActivities(deps: {
       icpId: string;
     }): Promise<{ candidates: number; enqueued: number }> {
       await requireRun(args);
+      if (!PATENT_LOOKUP_QUEUE_ENABLED) {
+        console.log(`[patent-enqueue] run ${args.runId} 专利查询队列已停运，未登记`);
+        return { candidates: 0, enqueued: 0 };
+      }
       // 🔴 P1-1 kill-switch（Codex PR #93）：google_patents 非 ENABLED（seed=DISABLED，未签 LIA/DPIA）→ 不 enqueue。
       // PII 物化的真正闸在 refreshPatentCache（DISABLED 时不扫）；此处止住队列积压——「DISABLED=不物化」不变式
       // 的前哨（也免翻 ENABLED 瞬间冷启动把历史积压一次性全扫）。data_provider 平台表无 RLS，app_user 有 SELECT。
