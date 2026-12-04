@@ -1,6 +1,20 @@
 import type { Prisma } from '@prisma/client';
 import { canonicalDomain } from './canonical-domain';
 
+/** Match only at DNS label boundaries, from the host through its parent domains. */
+export function sourcePolicyDomainSuffixes(domain?: string | null): string[] {
+  const host = canonicalDomain(domain);
+  if (!host) return [];
+  const labels = host.split('.');
+  return labels.slice(0, -1).map((_, i) => labels.slice(i).join('.'));
+}
+
+export function sourceDomainBlocklist(domains: readonly string[] = []) {
+  const blocked = new Set(domains.map(canonicalDomain));
+  return (domain?: string | null): boolean =>
+    sourcePolicyDomainSuffixes(domain).some((suffix) => blocked.has(suffix));
+}
+
 /** Match legacy policy spellings without changing the stored policy identities. */
 export function matchSourcePolicyDomains<T extends { domain: string }>(
   policies: readonly T[],

@@ -1,7 +1,7 @@
 /**
- * 全球垂直展会目录种子（L0 召回种子库 + 合规直抓名录，共 20 个真实展会）：
- *  - 恢复自归档 `global_dev_source_channels.json` 的 16 个全球多行业真实展会
- *    （排除 E2E smoke 测试项）；
+ * 全球垂直展会目录种子（L0 召回种子库 + 合规直抓名录，共 19 个真实展会）：
+ *  - 恢复自归档 `global_dev_source_channels.json` 的 15 个全球多行业真实展会
+ *    （排除 E2E smoke 测试项、条款禁止商用的 ProPak Asia）；
  *  - 新增 4 个光伏/储能旗舰展（Intersolar Europe / KEY Energy Rimini / RE+ / Intersolar South America），
  *    支撑 Gate 1 试点（琏升科技 HJT 电池与组件）及全球新能源获客。
  *
@@ -143,7 +143,7 @@ export const TRADE_FAIR_CATALOG: readonly TradeFairCatalogEntry[] = Object.freez
     note: '拉美最大光伏展（圣保罗，The smarter E Frontend 通用渲染抽取）；robots 允许 /exhibitorlist，Legal Notice 无禁爬条款',
   },
 
-  // ── 16 个归档全球多行业真实展会（恢复自 phase0-pre-20261124） ───────────
+  // ── 15 个归档全球多行业真实展会（恢复自 phase0-pre-20261124） ───────────
   {
     slug: 'autopromotec-bologna',
     name: 'Autopromotec Bologna',
@@ -358,24 +358,6 @@ export const TRADE_FAIR_CATALOG: readonly TradeFairCatalogEntry[] = Object.freez
     platform: 'rx-japan',
     estimatedExhibitors: 382,
     note: 'RX Global WebsiteTC §8 明确禁止爬虫/自动抓取与系统性目录采集（实测 382 家但不违规直抓，仅保留 L0 搜索引擎公开索引）',
-  },
-  {
-    slug: 'propak-asia-2026',
-    name: 'ProPak Asia 2026',
-    exhibitorUrl: 'https://www.propakasia.com/ppka/2026/en/list_participants.asp',
-    region: 'Asia',
-    country: 'Thailand',
-    countryIso: 'TH',
-    industry: '食品/饮料/制药加工包装',
-    organizer: 'Informa',
-    topics: ['packaging', 'food processing', 'beverage', 'pharma processing', '加工包装'],
-    status: 'enabled',
-    robotsPolicy: 'A',
-    license: 'Informa Markets public exhibitor directory — facts reuse, no bulk republication',
-    tosUrl: 'https://www.informamarkets.com/terms-of-use',
-    platform: 'informa-asp',
-    estimatedExhibitors: 1500,
-    note: '经典 .asp 服务端渲染；条目 div.ex-body（公司名 .company），约 1500+ 家',
   },
   {
     slug: 'sicur-madrid',

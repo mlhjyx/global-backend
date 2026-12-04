@@ -64,6 +64,7 @@ import { cfRenderEmailGuard, hasEmailAddressToken } from '../impressum/cf-render
 import { isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import { cleanEmail } from '../../acquisition/clean';
 import { canonicalizeSuppressionValue } from '../suppression-value';
+import { sourceDomainBlocklist } from '../source-policy-domain';
 import { normalizeDomain } from '../identity';
 import { resolveCompanyJurisdiction } from '../jurisdiction-resolver';
 import { sharedSearchEngineHealth } from '../search-engine-health';
@@ -1031,7 +1032,7 @@ export function collectPublicWebCandidateHits(
   opts?: DiscoveryOptions,
   observed?: DiscoveryProviderResultItem[],
 ): Map<string, PublicWebSearchHit[]> {
-  const blocked = new Set((opts?.blockedDomains ?? []).map((d) => d.toLowerCase()));
+  const isBlockedDomain = sourceDomainBlocklist(opts?.blockedDomains);
   // Domains this run already accepted (across all sources): search overlap across a plan's
   // queries is heavy, and judging one again only spends model calls to produce a duplicate record.
   const known = new Set<string>();
@@ -1062,7 +1063,7 @@ export function collectPublicWebCandidateHits(
     if (NOISE_DOMAINS.some((n) => domain === n || domain.endsWith(`.${n}`))) {
       item.ruleCode = 'PUBLIC_WEB_NOISE_DOMAIN'; continue;
     }
-    if (blocked.has(domain)) { item.ruleCode = 'SOURCE_POLICY_SUSPENDED'; continue; }
+    if (isBlockedDomain(domain)) { item.ruleCode = 'SOURCE_POLICY_SUSPENDED'; continue; }
     if (known.has(domain)) { item.ruleCode = 'PUBLIC_WEB_KNOWN_DOMAIN'; continue; }
     if (isForeignCountryDomain(domain, targetTlds)) { item.ruleCode = 'PUBLIC_WEB_FOREIGN_DOMAIN'; continue; }
     const hits = candidates.get(domain) ?? [];

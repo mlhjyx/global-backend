@@ -17,6 +17,7 @@ import {
   type ModelWebSearchTurn,
   type WebSearchToolHit,
 } from '../model-web-search/model-web-search';
+import { sourceDomainBlocklist } from '../source-policy-domain';
 import { normalizeDomain } from '../identity';
 import { resolveCompanyJurisdiction } from '../jurisdiction-resolver';
 import { isStableSafeHttpsUrl } from '../raw-source-provider-normalizer';
@@ -235,17 +236,18 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     explored: readonly ModelWebSearchCandidate[],
     hits: readonly WebSearchToolHit[],
     knownDomains: ReadonlySet<string>,
+    isBlockedDomain: ReturnType<typeof sourceDomainBlocklist>,
   ): string {
     const market = this.marketHint(query);
     const freshExplored = explored.filter((c) => {
       const dom = normalizeDomain(c.domain);
-      return !dom || !knownDomains.has(dom);
+      return !isBlockedDomain(dom) && (!dom || !knownDomains.has(dom));
     });
     const evidence = hits
       .filter((hit) => {
         if (!/^https:\/\//u.test(hit.url)) return false;
         const host = hostOf(hit.url);
-        return !host || !knownDomains.has(host);
+        return !isBlockedDomain(host) && (!host || !knownDomains.has(host));
       })
       .slice(0, 120)
       .map((hit) => `- ${hit.url}${hit.title ? ` — ${hit.title.slice(0, 120)}` : ''}`)
@@ -264,7 +266,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
           companyName: c.companyName,
           domain: c.domain,
           countryCode: c.countryCode,
-          evidenceUrls: c.evidenceUrls,
+          evidenceUrls: c.evidenceUrls.filter((url) => !isBlockedDomain(hostOf(url))),
           query: c.query,
         })),
       ).slice(0, 10_000),
@@ -288,6 +290,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     }
     const gateway = this.deps.gateway;
     const maxCandidates = Math.min(50, Math.max(1, Math.trunc(query.limit ?? 20)));
+    const isBlockedDomain = sourceDomainBlocklist(opts?.blockedDomains);
     const known = new Set<string>();
     for (const domain of opts?.knownDomains ?? []) {
       const normalized = normalizeDomain(domain);
@@ -330,7 +333,8 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
           },
           search: async (q) => {
             const search = anchorProductSearch(q, anchors).slice(0, 300);
-            const rows = await this.searcher(ctx)(search);
+            const rows = (await this.searcher(ctx)(search))
+              .filter((hit) => !isBlockedDomain(hostOf(hit.url)));
             hits.push(...rows);
             return rows;
           },
@@ -384,7 +388,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
         gateway,
         {
           task: SEARCH_TASK,
-          prompt: this.confirmationPrompt(query, explored, hits, known),
+          prompt: this.confirmationPrompt(query, explored, hits, known, isBlockedDomain),
           system: withUntrustedWebContentGuard(contract?.description),
           ...(contract?.model ? { model: contract.model } : {}),
           schema: contract?.outputSchema ?? { required: ['candidates'] },
@@ -423,7 +427,6 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     }
 
     // ── 3. 证据落地：只保留能在检索结果中按主机名找到出处的候选 ──
-    const blocked = new Set((opts?.blockedDomains ?? []).map((d) => d.toLowerCase()));
     const hitUrlsByHost = new Map<string, string[]>();
     for (const hit of hits) {
       if (!/^https:\/\//u.test(hit.url)) continue;
@@ -468,7 +471,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       // 结构输出只受长度约束，域名形态在这里再做一次落地校验（法域名 + 非空公司名）。
       if (!candidateDomain || !DOMAIN_RE.test(candidateDomain)) { dropped.domain += 1; continue; }
       if (known.has(candidateDomain)) { dropped.known += 1; continue; }
-      if (seen.has(candidateDomain) || blocked.has(candidateDomain)) { dropped.blockedOrSeen += 1; continue; }
+      if (seen.has(candidateDomain) || isBlockedDomain(candidateDomain)) { dropped.blockedOrSeen += 1; continue; }
       const name = typeof candidate.companyName === 'string' ? candidate.companyName.trim() : '';
       if (!name) { dropped.name += 1; continue; }
       const evidenceUrls = groundEvidence(candidateDomain);
@@ -479,7 +482,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       if (!primaryHost || !DOMAIN_RE.test(primaryHost)) { dropped.noEvidence += 1; continue; }
       const domain = primaryHost;
       if (known.has(domain)) { dropped.known += 1; continue; }
-      if (seen.has(domain) || blocked.has(domain)) { dropped.blockedOrSeen += 1; continue; }
+      if (seen.has(domain) || isBlockedDomain(domain)) { dropped.blockedOrSeen += 1; continue; }
       seen.add(domain);
       seen.add(candidateDomain);
       const country =

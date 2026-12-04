@@ -46,6 +46,7 @@ import {
 } from '../trade-fair-catalog';
 import type { CrawlResult } from '../../adapters/web-crawler';
 import { isAllowedByRobots } from '../../adapters/robots';
+import { sourceDomainBlocklist } from '../source-policy-domain';
 import { normalizeDomain } from '../identity';
 import {
   executeStructuredTaskWithRuntime,
@@ -147,6 +148,8 @@ type DirectorySkips = NonNullable<DiscoveryResult['directorySkips']>;
 type DeadlineCode = Exclude<DirectorySkipCode, 'DIRECTORY_LISTING_IRRELEVANT'>;
 type GroupWindow = { signal: AbortSignal; remainingMs: () => number };
 type PolicyCheck = NonNullable<DiscoveryOptions['sourcePolicyCheck']>;
+type IsBlockedDomain = ReturnType<typeof sourceDomainBlocklist>;
+const isProPakDomain = sourceDomainBlocklist(['propakasia.com']);
 const POLICY_REASONS = new Set([
   'SOURCE_POLICY_MISSING', 'SOURCE_POLICY_SUSPENDED', 'SOURCE_POLICY_PURPOSE_NOT_ALLOWED',
   'INVALID_PROVENANCE', 'SOURCE_POLICY_CONTEXT_MISSING',
@@ -186,7 +189,13 @@ function countDirectorySkip(skips: DirectorySkips, reason: DirectorySkipCode): v
   skips[reason] = (skips[reason] ?? 0) + 1;
 }
 
-function admitsSource(url: string, check: PolicyCheck, denied: string[]): boolean {
+function admitsSource(
+  url: string, check: PolicyCheck, denied: string[], isBlockedDomain: IsBlockedDomain,
+): boolean {
+  if (isBlockedDomain(normalizeDomain(url))) {
+    denied.push('SOURCE_POLICY_SUSPENDED');
+    return false;
+  }
   const decision = check(url);
   if (decision.allowed === true) return true;
   const code = decision.reasonCode ?? 'SOURCE_POLICY_CONTEXT_MISSING';
@@ -305,8 +314,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
   ): Promise<DiscoveryResult> {
     const denied: string[] = [];
     const skips: DirectorySkips = {};
-    const blocked = new Set((opts?.blockedDomains ?? []).map((d) => d.toLowerCase()));
-    const urls = await this.findListings(query, ctx, blocked, policyCheck, denied, skips, window);
+    const isBlockedDomain = sourceDomainBlocklist(['propakasia.com', ...(opts?.blockedDomains ?? [])]);
+    const urls = await this.findListings(query, ctx, isBlockedDomain, policyCheck, denied, skips, window);
     if (!urls.length) {
       return { ...this.emptyResult(denied), directorySkips: skips };
     }
@@ -317,7 +326,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const extractionCalls: Array<Readonly<{ failureReason?: string }>> = [];
     const deferrals: RateLimitDeferrals = { requeued: {}, recovered: 0, dropped: 0 };
     const jobs = urls.map((url) => ({
-      pages: this.mineListing(url, query, ctx, policyCheck, denied, deferrals, skips, window),
+      pages: this.mineListing(url, query, ctx, policyCheck, denied, deferrals, skips, window, isBlockedDomain),
       result: undefined as MinedDirectoryListing | undefined,
     }));
     const pending = [...jobs];
@@ -387,7 +396,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
   }
 
   private async findListings(
-    query: CompanyDiscoveryQuery, ctx: ExecutionContext, blocked: ReadonlySet<string>,
+    query: CompanyDiscoveryQuery, ctx: ExecutionContext, isBlockedDomain: IsBlockedDomain,
     policyCheck: PolicyCheck, denied: string[], skips: DirectorySkips, window: GroupWindow,
   ): Promise<string[]> {
     const listingUrls = new Set<string>();
@@ -396,7 +405,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const relevant = directoryListingRelevance(query);
     const tryAdd = (url: string, requireShaped: boolean, title = ''): void => {
       const domain = normalizeDomain(url);
-      if (!domain || blocked.has(domain) || listingUrls.has(url) || policyDenied.has(url)) return;
+      if (!domain || listingUrls.has(url) || policyDenied.has(url)) return;
       if (NOISE_DOMAINS.some((n) => domain === n || domain.endsWith(`.${n}`))) return;
       if (requireShaped && !isDirectoryListingShaped(url, title)) return;
       if (!relevant(url, title)) {
@@ -404,7 +413,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         return;
       }
       irrelevant.delete(url);
-      if (admitsSource(url, policyCheck, denied)) listingUrls.add(url);
+      if (admitsSource(url, policyCheck, denied, isBlockedDomain)) listingUrls.add(url);
       else policyDenied.add(url);
     };
     // 1) 合规已启用的垂直展会目录直达（至多 2 个）：无需逐站手写 CSS 选择器，直接走通用 crawl4ai.fetch + 翻页 + extract_list。
@@ -508,6 +517,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     deferrals: RateLimitDeferrals,
     skips: DirectorySkips,
     window: GroupWindow,
+    isBlockedDomain: IsBlockedDomain,
   ): AsyncGenerator<RateLimitDeferralScope, MinedDirectoryListing> {
     const out: MinedDirectoryRecord[] = [];
     const collectors: DiscoveryCompanyReceiptCollector[] = [];
@@ -524,7 +534,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         countDirectorySkip(skips, 'DIRECTORY_GROUP_TIMEOUT');
         break;
       }
-      if (!admitsSource(pageUrl, policyCheck, denied)) {
+      if (!admitsSource(pageUrl, policyCheck, denied, isBlockedDomain)) {
         policyBlocked = true;
         break;
       }
@@ -550,7 +560,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           },
         ));
         const reportedUrl: string = crawled.data.url ?? sourceUrl;
-        if (!admitsSource(reportedUrl, policyCheck, denied)) {
+        if (!admitsSource(reportedUrl, policyCheck, denied, isBlockedDomain)) {
           policyBlocked = true;
           break;
         }
@@ -630,7 +640,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       const cleanMembers = extracted.companies.flatMap((member) => {
         const name = cleanDirectoryCompanyName(member.name);
         const domain = name ? memberWebsite(name, member.website) : undefined;
-        if (!name || isDirectoryNoiseEntry({ name, domain, sourceDirectoryDomain: sourceDomain })) return [];
+        if (!name || isBlockedDomain(domain) || isDirectoryNoiseEntry({ name, domain, sourceDirectoryDomain: sourceDomain })) return [];
         return [{ ...member, name, website: domain ?? undefined }];
       });
       const selection = selectDirectoryListingMembers(cleanMembers, query, text);
@@ -640,6 +650,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           listKind: extracted.list_kind,
           pageUrl: sourceUrl,
           sourceClass: query.sourceClass,
+          isBlockedDomain,
         });
         out.push({
           record: mapped,
@@ -755,6 +766,7 @@ export function mapDirectoryCompanyToRecord(args: {
   listKind?: string;
   pageUrl: string;
   sourceClass: SourceClass;
+  isBlockedDomain?: IsBlockedDomain;
 }): ProviderCompanyRecord {
   const sourceUrl = stableSourcePageUrl(args.pageUrl) ?? args.pageUrl;
   const sourceDomain = normalizeDomain(sourceUrl) ?? '';
@@ -770,6 +782,8 @@ export function mapDirectoryCompanyToRecord(args: {
   });
   const externalId = domain ? `directory:${domain}` : `directory:${sourceDomain}:${slug(name)}`;
   const detailUrl = stableSourcePageUrl(args.company.detail_url);
+  const detailDomain = normalizeDomain(detailUrl);
+  const keepDetail = detailUrl && !isProPakDomain(detailDomain) && !args.isBlockedDomain?.(detailDomain);
   return {
     externalId: !domain && !validGenericExternalId(externalId)
       ? `directory:${sourceDomain}:h${createHash('sha256').update(name).digest('hex')}`
@@ -782,7 +796,7 @@ export function mapDirectoryCompanyToRecord(args: {
       source_kind: args.listKind ?? 'directory',
       source_directory: sourceDomain,
       ...(listingLocation ? { listing_location: listingLocation } : {}),
-      ...(detailUrl ? { detail_url: detailUrl } : {}),
+      ...(keepDetail ? { detail_url: detailUrl } : {}),
       source_class: args.sourceClass,
     },
     provenance: {
@@ -906,7 +920,7 @@ export function buildDirectorySearches(query: CompanyDiscoveryQuery): string[] {
       ? [...localized.slice(0, 2), ...DIRECTORY_INTENTS_EN.slice(0, 2)]
       : [...DIRECTORY_INTENTS_EN.slice(0, 2), ...DIRECTORY_INTENTS_DE.slice(0, 2)];
 
-  // 匹配全球 20 个旗舰展会目录（Intersolar / KEY Energy / RE+ / ProPak 等），按目标国优先注入至多 2 条参展商检索
+  // 从已登记展会按目标国优先注入至多 2 条参展商检索
   // 中文国内市场（language === 'zh'）保持纯中文目录意图串，不混入英文展会检索。
   const catalogFairs = language === 'zh' || anchors.length
     ? []
