@@ -45,6 +45,8 @@ import {
 export const PATENT_POLICY_DOMAIN = 'bigquery.googleapis.com';
 /** 🔴 kill-switch 执行点（`data_provider.key`）——seed=DISABLED，未签 LIA/DPIA 前刷新/enqueue 皆不物化 PII（P1-1）。 */
 export const PATENT_PROVIDER_KEY = 'google_patents';
+// patents-cache-refresh 已退役。恢复消费前暂停写入查询队列。
+export const PATENT_LOOKUP_QUEUE_ENABLED = false;
 /** 刷新滚动窗口（年）——**必须镜像 provider RECENCY_YEARS=5**（缓存路径与直连路径同窗，护栏④）。 */
 export const PATENT_CACHE_WINDOW_YEARS = 5;
 /** 每轮刷新 anchor 上限（超出记 log 留 PENDING 下轮，FIFO 不饿死；judge 提出的谓词过大缓解）。 */
@@ -248,6 +250,8 @@ export class PatentCacheClient {
 /** enqueue DB 最小面（app_user 通过受控 SECURITY DEFINER RPC 排入）。 */
 export type PatentEnqueueDb = Pick<PrismaClient, '$queryRaw'>;
 
+let patentLookupRetirementLogged = false;
+
 /**
  * 把一家公司排入专利查询队列（PENDING）——驱动条件触发刷新 + 冷启动预热。幂等（同 (assigneeNorm, country) upsert）：
  * 已排队/已缓存 → 只更新 lastRequestedAt，**不复位 status**（不触发重复扫）。无有效锚/归一名 → no-op（返 enqueued:false）。
@@ -257,6 +261,13 @@ export async function enqueuePatentLookup(
   input: { companyName: string; country?: string },
   _now: () => number = Date.now,
 ): Promise<{ enqueued: boolean }> {
+  if (!PATENT_LOOKUP_QUEUE_ENABLED) {
+    if (!patentLookupRetirementLogged) {
+      console.log('[google_patents] 专利查询队列已停运，未登记');
+      patentLookupRetirementLogged = true;
+    }
+    return { enqueued: false };
+  }
   const anchor = assigneeLikeAnchor(input.companyName);
   const assigneeNorm = normForMatch(input.companyName);
   if (!anchor || !assigneeNorm) return { enqueued: false };
