@@ -1,3 +1,4 @@
+import { recordAcquisitionCacheUse } from "../runtime/acquisition-call-observation";
 import { COMPANY_NAVIGATION_RECIPE, type CompanyNavigationCapture, type CompanyNavigationRecipe } from './company-navigation';
 import {
   buildPdfMarkdownPage,
@@ -510,6 +511,7 @@ export async function fetchPageHttpFirst(
   }
   const freshHit = freshCachedPage(cached, options, cacheRecipe);
   if (freshHit) {
+    recordAcquisitionCacheUse('http_first', url, true);
     logPageCacheState(url, "fresh-ttl");
     return freshHit;
   }
@@ -522,6 +524,7 @@ export async function fetchPageHttpFirst(
       : undefined;
 
   const fetched = await fetchHtmlSafely(url, options, sendValidators);
+  if (cache) recordAcquisitionCacheUse('http_first', url, fetched?.status === 304 && cached !== null);
   if (!fetched || (options.exactUrl && fetched.status !== 200)) return null;
   if (fetched.status === 304) {
     if (!cached) return null;

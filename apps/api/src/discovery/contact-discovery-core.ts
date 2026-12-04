@@ -1,3 +1,4 @@
+import { observationDomain, recordAcquisitionDeadline, withAcquisitionTarget } from "../runtime/acquisition-call-observation";
 import { ContactSourceClock } from '../execution-limits/contact-source-clock';
 import { isActivityCancelledError } from '../temporal/activity-heartbeat';
 import { L2_CONTACT_SOURCE_TIMEOUT_MS, L2_CONTACT_SOURCE_WALL_MS } from '../execution-limits/execution-envelope';
@@ -439,7 +440,10 @@ async function discoverCompanyContacts(
           },
           loaded.sellerCtx,
         );
-        const result = await (clock ? clock.run(discover) : discover());
+        const result = await withAcquisitionTarget(
+          { source: adapter.key, domain: observationDomain(loaded.company.domain) },
+          () => clock ? clock.run(discover) : discover(),
+        );
         assertContactDiscoveryResultBound(result.contacts.length);
         resultCount = result.contacts.length;
         hasResults = Boolean(resultCount || result.companyChannels?.length || result.directoryEvidence?.length);
@@ -455,6 +459,9 @@ async function discoverCompanyContacts(
         if (!l2) console.warn(`[discoverContacts] adapter ${adapter.key} ${outcome} for ${input.companyId}`);
       } finally {
         if (clock) {
+          if (clock.signal.aborted && !clock.rateLimitTimeouts) {
+            withAcquisitionTarget({ source: adapter.key }, () => recordAcquisitionDeadline('contact_source'));
+          }
           if (clock.signal.aborted || clock.renderTimedOut) {
             incompleteAttempt = true;
             outcome = hasResults ? 'partial_timeout' : clock.rateLimitTimeouts ? 'rate_limit_timeout' : 'source_timeout';

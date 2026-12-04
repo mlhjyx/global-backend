@@ -1,3 +1,4 @@
+import { observeAcquisitionCall } from './acquisition-call-observation';
 import { waitForContactSourceSlot } from '../execution-limits/contact-source-clock';
 /**
  * FIFO-fair per-tenant (+ optional global) concurrency semaphore used to prevent
@@ -156,7 +157,10 @@ export class TenantConcurrencySemaphore {
     fn: () => Promise<T>,
     signal?: AbortSignal,
   ): Promise<T> {
-    const release = await waitForContactSourceSlot(() => this.acquire(workspaceId, signal));
+    const release = await observeAcquisitionCall(
+      'queue', `${this.name}:slot`,
+      () => waitForContactSourceSlot(() => this.acquire(workspaceId, signal)), { signal },
+    );
     try {
       return await fn();
     } finally {

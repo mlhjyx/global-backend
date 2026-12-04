@@ -14,6 +14,7 @@ export async function requestDiscoverySourceJson<T extends object>(
   },
   dispatch: DiscoverySourceDispatch,
   resolver?: PublicUrlResolver,
+  onResponse?: (headers: Readonly<Record<string, string>>) => void,
 ): Promise<T> {
   const { source, notFound, ...options } = request;
   const response = await requestPublicHttp(url.toString(), {
@@ -21,6 +22,7 @@ export async function requestDiscoverySourceJson<T extends object>(
     maxBytes: PLATFORM_JSON_TRANSPORT_RESPONSE_MAX_BYTES,
     maxRedirects: 0,
   }, { dispatchPhysicalWire: dispatch, resolver });
+  onResponse?.(response.headers);
   if (response.status === 404 && notFound !== undefined) return notFound;
   if (!response.ok) throw new Error(`${source} HTTP ${response.status}`);
   const invalidCode = `${source}_NATIVE_RESPONSE_INVALID`;

@@ -192,7 +192,7 @@ async function sleepWithSignal(ms: number, signal?: AbortSignal | null): Promise
 export async function fetchWith429Backoff(
   url: string,
   init: RequestInit,
-  opts: { maxRetries?: number; baseDelayMs?: number; maxDelayMs?: number; beforeSend?: () => void } = {},
+  opts: { maxRetries?: number; baseDelayMs?: number; maxDelayMs?: number; beforeSend?: () => void; fetchAttempt?: typeof fetch } = {},
 ): Promise<Response> {
   const maxRetries = opts.maxRetries ?? DEFAULT_429_MAX_RETRIES;
   const baseDelayMs = opts.baseDelayMs ?? DEFAULT_429_BASE_DELAY_MS;
@@ -203,7 +203,7 @@ export async function fetchWith429Backoff(
       init.signal?.throwIfAborted();
       opts.beforeSend();
     }
-    const res = await fetch(url, init);
+    const res = await (opts.fetchAttempt ?? fetch)(url, init);
     if (res.status !== 429 || attempt >= maxRetries) return res;
     const delayMs = retryAfterMs(res, attempt, baseDelayMs, maxDelayMs);
     await res.body?.cancel?.().catch(() => undefined);

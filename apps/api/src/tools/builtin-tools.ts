@@ -1,3 +1,4 @@
+import { recordAcquisitionCacheUse } from "../runtime/acquisition-call-observation";
 import { setTimeout as delay } from 'node:timers/promises';
 import { snippetBusinessTerms } from '../discovery/streaming/search-summary';
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
@@ -30,6 +31,7 @@ import {
   SEARXNG_NATIVE_TIMEOUT_MS,
   SearxngLookupUnavailable,
   searxSearchPageNative,
+  checkSearxSearchHealth,
   searxSearchPaged,
   SearxResult,
   SearxCategory,
@@ -195,14 +197,7 @@ export const searxngSearchTool: Tool<
     costCents: result.costCents,
     ...(result.degraded === undefined ? {} : { degraded: result.degraded }),
   }),
-  healthCheck: async () => {
-    try {
-      const r = await searxSearchPaged({ q: "test", language: "en" }, 1, 8000);
-      return { healthy: r.length >= 0 };
-    } catch {
-      return { healthy: false };
-    }
-  },
+  healthCheck: checkSearxSearchHealth,
   discoveryV3SingleWireTimeoutMs: SEARXNG_NATIVE_TIMEOUT_MS,
   executeDiscoveryV3: async (input, ctx) => {
     if (input.pages !== undefined && input.pages !== 1) throw new Error("SEARXNG_NATIVE_PAGE_REQUIRED");
@@ -399,14 +394,7 @@ export const socialSearchTool: Tool<
     costCents: result.costCents,
     ...(result.degraded === undefined ? {} : { degraded: result.degraded }),
   }),
-  healthCheck: async () => {
-    try {
-      const r = await searxSearchPaged({ q: "test", language: "en" }, 1, 8000);
-      return { healthy: r.length >= 0 };
-    } catch {
-      return { healthy: false };
-    }
-  },
+  healthCheck: checkSearxSearchHealth,
   execute: async (input, ctx) => {
     const results = await searxSearchPaged(
       { q: input.q, language: input.language },
@@ -657,7 +645,9 @@ export function createCrawl4aiFetchTool(
       }
       const row = await dependencies.urlContentCache.get(ctx.workspaceId, input.url, COMPANY_NAVIGATION_RECIPE).catch(() => null);
       const fresh = freshCachedPage(row, {}, COMPANY_NAVIGATION_RECIPE);
-      if (!row || (input.contactCacheOnly !== true && !fresh)) return only ? emptyCrawl4aiFetchResult(input.url) : undefined;
+      const usable = row !== null && (input.contactCacheOnly === true || fresh !== null);
+      recordAcquisitionCacheUse('broker_preflight', input.url, usable);
+      if (!row || !usable) return only ? emptyCrawl4aiFetchResult(input.url) : undefined;
       if (!only && fresh) return httpFirstCrawlResult(input, fresh, true);
       const text = row.markdown.slice(0, boundedCrawl4aiFetchChars(input.maxChars));
       return { data: { url: input.url, text, contentHash: hash(text) }, costCents: 0 };
@@ -682,7 +672,9 @@ export function createCrawl4aiFetchTool(
           return emptyCrawl4aiFetchResult(input.url);
         }
         const cached = await dependencies.urlContentCache.get(ctx.workspaceId, input.url, COMPANY_NAVIGATION_RECIPE);
-        if (!cached || (input.contactCacheOnly === "fresh" && !freshCachedPage(cached, {}, COMPANY_NAVIGATION_RECIPE))) return emptyCrawl4aiFetchResult(input.url);
+        const usable = cached !== null && (input.contactCacheOnly !== "fresh" || freshCachedPage(cached, {}, COMPANY_NAVIGATION_RECIPE) !== null);
+        recordAcquisitionCacheUse('contact_cache_only', input.url, usable);
+        if (!cached || !usable) return emptyCrawl4aiFetchResult(input.url);
         const text = cached.markdown.slice(0, boundedCrawl4aiFetchChars(input.maxChars));
         return { data: { url: input.url, text, contentHash: hash(text) }, costCents: 0 };
       }
