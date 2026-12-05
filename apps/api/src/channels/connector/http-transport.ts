@@ -4,8 +4,7 @@ import {
   requestPublicHttp,
   type PublicHttpDependencies,
 } from '../../adapters/guarded-http';
-import { resolvePublicHttpUrl } from '../../adapters/url-guard';
-import { hostAllowed } from './channel-manifest';
+import { channelUrlPort, hostAllowed } from './channel-manifest';
 import { channelError } from './errors';
 
 /**
@@ -69,20 +68,24 @@ export class GuardedChannelHttpClient implements ChannelHttpClient {
     if (this.enforceHttps && initial.protocol !== 'https:') {
       throw channelError('CHANNEL_EGRESS_DENIED', 'channel requests must use https');
     }
-    if (!hostAllowed(initial.hostname, request.allowedHosts)) {
-      throw channelError('CHANNEL_HOST_NOT_ALLOWED', `host not allowed: ${initial.hostname}`);
+    if (!hostAllowed(initial, request.allowedHosts)) {
+      throw channelError('CHANNEL_HOST_NOT_ALLOWED', `host and port not allowed: ${initial.host}`);
     }
 
     const startedAt = Date.now();
-    const resolver = async (raw: string) => {
+    const beforeRedirect = async (raw: string) => {
       const next = new URL(raw);
       if (this.enforceHttps && next.protocol !== 'https:') {
         throw channelError('CHANNEL_EGRESS_DENIED', 'redirect must stay on https');
       }
-      if (!hostAllowed(next.hostname, request.allowedHosts)) {
-        throw channelError('CHANNEL_HOST_NOT_ALLOWED', `redirect host not allowed: ${next.hostname}`);
+      // 切换端口时在出网回调、DNS 与认证头发送之前拒绝，查询参数也不会发出。
+      if (channelUrlPort(next) !== channelUrlPort(initial)) {
+        throw channelError('CHANNEL_EGRESS_DENIED', 'channel redirects must stay on the initial port');
       }
-      return (this.dependencies.resolver ?? resolvePublicHttpUrl)(raw);
+      if (!hostAllowed(next, request.allowedHosts)) {
+        throw channelError('CHANNEL_HOST_NOT_ALLOWED', `redirect host and port not allowed: ${next.host}`);
+      }
+      return this.dependencies.beforeRedirect?.(raw);
     };
     try {
       const response = await requestPublicHttp(
@@ -95,7 +98,7 @@ export class GuardedChannelHttpClient implements ChannelHttpClient {
         },
         {
           ...this.dependencies,
-          resolver,
+          beforeRedirect,
         },
       );
       return {

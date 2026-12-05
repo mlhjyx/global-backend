@@ -167,7 +167,7 @@ export function normalizeDirectoryWebsiteDomain(
   } catch {
     return null;
   }
-  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+  if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password || parsed.port) {
     return null;
   }
   // 剥离 tracking 参数与 hash，便于统一检查剩余路径合法性
