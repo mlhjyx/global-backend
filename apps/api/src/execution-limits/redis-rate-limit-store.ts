@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
+import type { DirectoryRobotsCooldown, DirectoryRobotsBackoff } from '../adapters/directory-robots-policy';
 import type { RateLimitPriority, RateLimitSpec, RateLimitStore } from './rate-limiter';
 
 export interface RedisScriptClient {
@@ -395,7 +396,7 @@ export class RedisRateLimitStore implements RateLimitStore {
     toolId: string,
     spec: RateLimitSpec,
     started: number,
-    scope: 'workspace' | 'global',
+    scope: 'workspace' | 'global' | 'domain',
     queue?: { id: string; group: string; priority?: RateLimitPriority },
     signal?: AbortSignal,
   ): Promise<() => Promise<void>> {
@@ -528,13 +529,49 @@ export class RedisRateLimitStore implements RateLimitStore {
     };
   }
 
+  async acquireDirectoryDomain(domain: string, signal?: AbortSignal): Promise<() => Promise<void>> {
+    return this.acquireBucket(`${this.namespace}:directory-domain`, normalizedDomain(domain),
+      // This bucket owns concurrency. The existing domain-delay key owns pacing.
+      { rps: 1_000, concurrency: 1 }, this.now(), 'domain', undefined, signal);
+  }
+
+  readonly directoryRobotsCooldown: DirectoryRobotsCooldown = {
+    get: async origin => {
+      try {
+        const raw = await this.client.eval("return redis.call('GET', KEYS[1])", 1,
+          `${this.namespace}:directory-robots:${origin}`);
+        if (raw === null) return undefined;
+        if (typeof raw !== 'string') throw invalidProtocolResponse();
+        const value = JSON.parse(raw) as DirectoryRobotsBackoff;
+        if (value.decision !== 'deferred' || !Number.isSafeInteger(value.retryAt) ||
+            !['timeout', 'upstream_5xx', 'rate_limited', 'network', 'invalid_rules'].includes(value.reason)) {
+          throw invalidProtocolResponse();
+        }
+        return {
+          decision: value.decision, reason: value.reason, retryAt: value.retryAt,
+          ...(Number.isInteger(value.httpStatus) && value.httpStatus! >= 100 && value.httpStatus! <= 599
+            ? { httpStatus: value.httpStatus } : {}),
+        };
+      } catch {
+        throw new RateLimitStoreUnavailableError('Redis directory robots cooldown read unavailable');
+      }
+    },
+    set: async (origin, backoff) => {
+      const ttl = Math.max(1, backoff.retryAt - this.now());
+      try {
+        const result = await this.client.eval("return redis.call('PSETEX', KEYS[1], ARGV[1], ARGV[2])", 1,
+          `${this.namespace}:directory-robots:${origin}`, ttl, JSON.stringify(backoff));
+        if (result !== 'OK') throw invalidProtocolResponse();
+      } catch {
+        throw new RateLimitStoreUnavailableError('Redis directory robots cooldown write unavailable');
+      }
+    },
+  };
+
   async respectDomainDelay(domain: string, delayMs: number, _nowMs?: number, signal?: AbortSignal): Promise<void> {
     if (!delayMs) return;
     if (!Number.isSafeInteger(delayMs) || delayMs < 0) throw new TypeError('delayMs must be a non-negative integer');
-    const normalized = domain.trim().toLowerCase();
-    if (!normalized || normalized.length > 253 || !/^[a-z0-9.-]+$/u.test(normalized)) {
-      throw new TypeError('invalid rate-limit domain');
-    }
+    const normalized = normalizedDomain(domain);
     let wait: unknown;
     try {
       wait = await this.client.eval(
@@ -553,4 +590,12 @@ export class RedisRateLimitStore implements RateLimitStore {
     }
     if (waitMs > 0) await this.sleep(waitMs, signal);
   }
+}
+
+function normalizedDomain(domain: string): string {
+  const value = domain.trim().toLowerCase();
+  if (!value || value.length > 253 || !/^[a-z0-9.-]+$/u.test(value)) {
+    throw new TypeError('invalid rate-limit domain');
+  }
+  return value;
 }

@@ -67,6 +67,23 @@ PostgreSQL（pgvector + FORCE RLS）   原生 Temporal（default 命名空间）
 
 渲染使用经过鉴权的 `/engine/v2/crawl`，旧镜像缺少此路径时请求失败。浏览器执行 JavaScript，主文档仅限核准种子 URL。同 origin 的必要 GET 资源须通过有效 robots 规则和钉扎代理；跨 origin、后续文档导航、iframe、WebSocket 及重定向子请求被拦截。声明 Crawl-delay 的站点仅开放已经过节流的种子读取。HTML 和 Markdown 使用同一份经过状态与最终 URL 检查的页面。引擎租户缓存承担跨请求的正文复用。[客户端](../../apps/api/src/adapters/web-crawler.ts) · [渲染网络准入](../../infra/crawl4ai/render_network.py)
 
+### 名录页回执与 robots 退避
+
+Worker 设置 `DIRECTORY_PAGE_RECEIPTS_ENABLED=1` 才启用。按工作区、run、冻结查询序号、执行尝试和页序号写入 `directory_page_attempt`。回执 JSON 记录脱敏入口和实际页面、页标识、robots 决策及来源、取页状态和原因、正文长度、抽取和拒收数、返回数、最终停止点，以及 Raw 提交后的接收、拒收、隔离和重复数。未提交 Raw 时 `raw` 为 `null`。批准名录的固定入口可显示路径，其他地址只显示 origin，任意查询参数和路径只用于计算页标识。既有结果捕获继续按原合同读写。
+
+回执沿用诊断的租户事务和定期清理。表以复合外键关联同租户 run，强制 RLS。保留期取来源许可与 14 天的较短值，无法定位来源时保留 1 天。查询时使用 `app_user`，先在只读事务内设置 `app.current_workspace_id`，再按 `run_id, query_ordinal` 查 `directory_page_attempt`，按 `captured_at, attempt_id, page_ordinal` 排序。进程在写回前中止时，该次未提交回执不可查。
+
+规则按 GlobalBot 匹配最具体路径。401、403、407、451 或明文禁止会阻止正文，其他确认不存在可用规则的 4xx 沿用无规则处理。408、429、5xx、读规则超时、网络或无法解析的响应推迟该 origin，包含首页。下次符合条件的采集在 `retryAt` 到期后重查。Redis 与同域租约共用现有 RateLimitStore，跨 Worker 尊重退避。目录正文、规则探测、跳转和渲染使用 Broker 的来源准入与限频，应用来源间隔和 Crawl-delay。目录渲染仅取已批准主文档。
+
+| 配置 | 默认值 |
+|---|---:|
+| `DIRECTORY_ROBOTS_TEMPORARY_TTL_MS` | 60,000 ms，连续暂时故障按 1、5、15 倍退避 |
+| `DIRECTORY_ROBOTS_RATE_LIMIT_TTL_MS` | 300,000 ms，429 取配置与 Retry-After 的较长值 |
+| `DIRECTORY_ROBOTS_NO_RULES_TTL_MS` | 600,000 ms |
+| `DIRECTORY_ROBOTS_ACCESS_DENIED_TTL_MS` | 3,600,000 ms |
+
+配置值接受 1,000 到 3,600,000 ms。成功规则缓存 1 小时。关闭开关恢复原读页调用路径，已保存的诊断按原到期时间继续清除。
+
 ## 事件交付与 `LeadQualifiedPackage`
 
 Outbox 事件的路由以 [event-registry.ts](../../apps/api/src/relay/event-registry.ts) 为唯一真值：

@@ -40,7 +40,7 @@ import {
   type BudgetStore,
   UnavailableBudgetStore,
 } from "./budget-store";
-import { UnavailableRateLimitStore } from "./redis-rate-limit-store";
+import { RateLimitStoreUnavailableError, UnavailableRateLimitStore } from "./redis-rate-limit-store";
 import {
   projectGenericOperationResult,
   type GenericOperationProjection,
@@ -497,7 +497,11 @@ export class ToolBroker implements ExecutionBroker {
     // 4) 限流（先排每域延迟，再拿全局并发槽，避免域延迟排队期间白占并发租约）
     const domain = extractToolGovernableDomain(input);
     const contactHttp = toolId === 'http.get' && ctx.taskContractId === 'contact.find_decision_makers';
-    const domainDelayMs = contactHttp
+    const directoryPage = toolId === 'crawl4ai.fetch' && ctx.taskContractId === 'discovery.extract_list'
+      ? ctx.directoryPage : undefined;
+    const domainDelayMs = directoryPage
+      ? Math.max(tool.rateLimit.perDomainCrawlDelayMs ?? 0, directoryPage.delayMs)
+      : contactHttp
       ? Math.max(tool.rateLimit.perDomainCrawlDelayMs ?? 0, this.registry.get('crawl4ai.fetch')?.rateLimit.perDomainCrawlDelayMs ?? 0)
       : tool.rateLimit.perDomainCrawlDelayMs;
     const waitDomain = async (target = domain, delay = domainDelayMs): Promise<void> => {
@@ -508,7 +512,7 @@ export class ToolBroker implements ExecutionBroker {
       );
     };
     let cached: ToolResult<O> | undefined;
-    if (bypassWorkspaceBudget && artifactSubject && tool.readCached) {
+    if (!directoryPage && bypassWorkspaceBudget && artifactSubject && tool.readCached) {
       await this.admitArtifactSubjectOrDeny(tool, ctx, artifactSubject, started);
       await assertToolExternalActionAuthorized(ctx);
       cached = await tool.readCached(input, ctx, waitDomain);
@@ -519,11 +523,13 @@ export class ToolBroker implements ExecutionBroker {
         toolId, now(), ctx.workspaceId, ctx.signal, ctx.rateLimitPriority,
       )),
       { signal: ctx.signal, domain: observationDomain(domain) });
+    let releaseDomain: (() => Promise<void>) | undefined;
     let prepaid: { url: string; at: number; denied?: RateLimitAcquireTimeoutError } | undefined;
     const reserve = async (url: string, delay: number, fetchedAt: number) => {
       const earliest = fetchedAt + delay - Date.now();
       if (earliest > 0) await sleepUntil(earliest, undefined, { signal: ctx.signal });
-      await waitDomain(new URL(url).hostname, Math.max(delay, domainDelayMs ?? 0));
+      const host = directoryPage ? extractToolGovernableDomain({ url }) : new URL(url).hostname;
+      await waitDomain(host, Math.max(delay, domainDelayMs ?? 0));
     };
     try {
       if (!cached) {
@@ -531,7 +537,13 @@ export class ToolBroker implements ExecutionBroker {
         const url = typeof raw === 'string' ? URL.parse(raw) : null;
         const governedPage = toolId === 'crawl4ai.fetch' || toolId === 'crawl4ai.render' ||
           (toolId === 'http.get' && (input as { respectRobots?: boolean }).respectRobots);
-        const rule = url && governedPage
+        if (directoryPage) {
+          if (!domain || !this.limiter.acquireDirectoryDomain || !this.limiter.directoryRobotsCooldown) {
+            throw new RateLimitStoreUnavailableError();
+          }
+          releaseDomain = await this.limiter.acquireDirectoryDomain(domain, ctx.signal);
+        }
+        const rule = !directoryPage && url && governedPage
           ? cachedRobotsRule(url.origin) : undefined;
         if (url && rule?.crawlDelayMs && rule.crawlDelayMs <= remainingFetchBudget(ctx.signal, DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS)) {
           prepaid = { url: url.href, at: rule.fetchedAt };
@@ -540,12 +552,13 @@ export class ToolBroker implements ExecutionBroker {
             if (!(error instanceof RateLimitAcquireTimeoutError && error.scope === 'domain')) throw error;
             prepaid.denied = error;
           }
-        } else await waitDomain();
+        } else if (!directoryPage) await waitDomain();
         if (toolId === 'searxng.search') ctx.onDomainLookupPhase?.('brokerQueue');
         release = await acquireSlot();
         if (toolId === 'searxng.search' && !ctx.signal?.aborted) ctx.onDomainLookupPhase?.('local');
       }
     } catch (error) {
+      await this.releaseLimiterSafely(releaseDomain);
       if (reservation) await this.budget.release(reservation);
       throw error;
     }
@@ -648,10 +661,19 @@ export class ToolBroker implements ExecutionBroker {
             await outsideSlot(url, () => reserve(url, ms, at));
           } };
         }
+        if (directoryPage) {
+          executionContext = {
+            ...executionContext,
+            directoryRobotsCooldown: this.limiter.directoryRobotsCooldown,
+            beforeDirectoryRobotsWire: async () => {
+              await outsideSlot((input as { url: string }).url, () => waitDomain());
+            },
+          };
+        }
         if (toolId === 'crawl4ai.fetch' && bypassWorkspaceBudget && artifactSubject) {
           executionContext = { ...executionContext, admitPageNavigation: async url => {
             await this.assertSourceAdmission(tool, { ...input, url }, ctx, now, started);
-            await outsideSlot(url, () => waitDomain(extractToolGovernableDomain({ url })));
+            if (!directoryPage) await outsideSlot(url, () => waitDomain(extractToolGovernableDomain({ url })));
           } };
         }
         if (toolId === 'http.get') {
@@ -704,7 +726,7 @@ export class ToolBroker implements ExecutionBroker {
             ctx,
             tool,
             "ERROR",
-            `released before any physical wire: ${String(err).slice(0, 160)}`,
+            directoryPage ? "directory_pre_wire_failure" : `released before any physical wire: ${String(err).slice(0, 160)}`,
             0,
             now() - started,
           );
@@ -717,7 +739,7 @@ export class ToolBroker implements ExecutionBroker {
           ctx,
           tool,
           "ERROR",
-          String(err).slice(0, 200),
+          directoryPage ? "directory_tool_failure" : String(err).slice(0, 200),
           0,
           now() - started,
         );
@@ -872,6 +894,7 @@ export class ToolBroker implements ExecutionBroker {
       return result;
     } finally {
       await this.releaseLimiterSafely(release);
+      await this.releaseLimiterSafely(releaseDomain);
     }
   }
 

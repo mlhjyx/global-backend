@@ -197,6 +197,10 @@
       "SELECT",
       "UPDATE"
     ],
+    "directory_page_attempt": [
+      "INSERT",
+      "SELECT"
+    ],
     "discovery_company_job": [
       "DELETE",
       "INSERT",

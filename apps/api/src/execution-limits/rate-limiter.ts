@@ -1,3 +1,5 @@
+import type { DirectoryRobotsCooldown } from '../adapters/directory-robots-policy';
+
 /**
  * 限流：全局令牌桶（每工具 rps/concurrency）+ 每域串行延迟（对齐 source_policy）。
  * 保护自托管实例（SearXNG/Crawl4AI）与公共 API（Overpass/crt.sh）。进程内实现。
@@ -30,6 +32,8 @@ export interface RateLimitStore {
     queuedSignals?: AbortSignal[],
   ): Promise<() => void | Promise<void>>;
   respectDomainDelay(domain: string, delayMs: number, nowMs?: number, signal?: AbortSignal): Promise<void>;
+  readonly directoryRobotsCooldown?: DirectoryRobotsCooldown;
+  acquireDirectoryDomain?(domain: string, signal?: AbortSignal): Promise<() => Promise<void>>;
 }
 
 /** Process-local implementation for explicit unit-test injection only. */
