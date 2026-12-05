@@ -7,7 +7,7 @@ import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages
 import { cfRenderEmailGuard } from '../discovery/impressum/cf-render-email-guard';
 import { captureCompanyContactNavigation } from '../adapters/company-contact-navigation';
 import { COMPANY_NAVIGATION_RECIPE, SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
-import { PAGE_EVIDENCE_PARSER_VERSION } from '../adapters/page-evidence-blocks';
+import { PAGE_EVIDENCE_PARSER_VERSION, publicEvidenceSourceUrl } from '../adapters/page-evidence-blocks';
 import { captureSellerWebsiteNavigation } from '../adapters/seller-website-navigation';
 import { captureManufacturerProfileText } from "./manufacturer-profile-capture";
 import { manufacturerProfileCaptureKey } from "../adapters/manufacturer-profile-text";
@@ -47,7 +47,7 @@ import {
   PdfNotRenderableError,
   type PdfMarkdownExtractor,
 } from "../adapters/docling-pdf-fetch";
-import { normalizeArtifactPageText } from '../durable-results/artifact/artifact-page-text';
+import { normalizeSellerWebsiteArtifactText } from '../durable-results/artifact/artifact-page-text';
 import { isPdfDocumentUrl } from "../adapters/pdf-url-guard";
 import {
   fetchPageHttpFirst,
@@ -539,17 +539,21 @@ function httpFirstCrawlResult(input: Crawl4aiFetchInput, page: HttpFirstPage, ca
   if (input.profileTextRevision && page.markdown.length > maxChars) {
     return { data: { url: input.url, text: "", contentHash: "" }, costCents: 0 };
   }
-  const text = page.parserVersion === PAGE_EVIDENCE_PARSER_VERSION
-    ? normalizeArtifactPageText(page.markdown.slice(0, maxChars)) : page.markdown.slice(0, maxChars);
+  const versioned = page.parserVersion === PAGE_EVIDENCE_PARSER_VERSION;
+  const url = page.canonicalUrl ?? input.url;
+  const evidenceUrl = versioned ? publicEvidenceSourceUrl(url) : url;
+  if (!evidenceUrl) return emptyCrawl4aiFetchResult(input.url);
+  const text = versioned
+    ? normalizeSellerWebsiteArtifactText(page.markdown.slice(0, maxChars), evidenceUrl) : page.markdown.slice(0, maxChars);
   if (Buffer.byteLength(text, "utf8") > MAX_CRAWL4AI_FETCH_ARTIFACT_BYTES) {
     throw new Error("CRAWL4AI_FETCH_RESULT_TOO_LARGE");
   }
   const contentHash = hash(text);
   return {
-    data: { url: page.canonicalUrl ?? input.url, text, contentHash },
+    data: { url: evidenceUrl, text, contentHash },
     costCents: 0,
     provenance: {
-      sourceUrl: page.canonicalUrl ?? input.url,
+      sourceUrl: evidenceUrl,
       fetchedAt: new Date().toISOString(),
       contentHash,
       parserVersion: httpFirstParserVersion(page, input.exactHtml === true),
@@ -604,7 +608,7 @@ export function createCrawl4aiFetchTool(
     },
     durableReplayResult: (result) => {
       const evidence = result.provenance?.parserVersion === PAGE_EVIDENCE_PARSER_VERSION;
-      const text = evidence ? normalizeArtifactPageText(result.data.text) : normalizeEvidenceText(result.data.text);
+      const text = evidence ? normalizeSellerWebsiteArtifactText(result.data.text, result.data.url) : normalizeEvidenceText(result.data.text);
       const url = sanitizeEvidenceUrl(result.data.url);
       if (!url) return null;
       if (Buffer.byteLength(text, "utf8") > MAX_CRAWL4AI_FETCH_ARTIFACT_BYTES)
@@ -801,16 +805,26 @@ export function createCrawl4aiFetchTool(
       if (input.sellerEvidence === 1) {
         const limit = AbortSignal.timeout(17_000);
         const signal = ctx.signal ? AbortSignal.any([ctx.signal, limit]) : limit;
-        const rendered = await (dependencies.crawlHtml ?? crawlHtml)(
-          renderUrl, () => assertToolExternalActionAuthorized(ctx), undefined,
-          ctx.beforePhysicalWire, undefined, ctx.workspaceId, undefined,
-          { waitUntil: 'domcontentloaded' }, signal,
-        );
-        signal.throwIfAborted();
+        let rendered: Awaited<ReturnType<typeof crawlHtml>>;
+        try {
+          rendered = await (dependencies.crawlHtml ?? crawlHtml)(
+            renderUrl, () => assertToolExternalActionAuthorized(ctx), undefined,
+            ctx.beforePhysicalWire, undefined, ctx.workspaceId, undefined,
+            { waitUntil: 'domcontentloaded' }, signal,
+          );
+          signal.throwIfAborted();
+        } catch (error) {
+          ctx.signal?.throwIfAborted();
+          if (limit.aborted || isDegradableWorkspaceCrawlTimeout(error, ctx)) {
+            return emptyCrawl4aiFetchResult(input.url, true);
+          }
+          throw error;
+        }
         if (canonicalPageUrl(rendered.url) !== canonicalPageUrl(renderUrl)) return emptyCrawl4aiFetchResult(input.url);
         const html = cfRenderEmailGuard(rawHtmlBaseline)?.apply(rendered.html, new Set()) ?? rendered.html;
         const page = extractHttpFirstPageFromHtml(html, renderUrl, {
-          companyUrl: input.url, captureNavigation: captureSellerWebsiteNavigation, evidenceBlocks: true,
+          companyUrl: input.url, captureNavigation: captureSellerWebsiteNavigation,
+          navigationRecipe: SELLER_WEBSITE_NAVIGATION_RECIPE, evidenceBlocks: true,
         });
         return page ? httpFirstCrawlResult(input, page, false) : emptyCrawl4aiFetchResult(input.url);
       }

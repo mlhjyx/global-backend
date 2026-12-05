@@ -1,3 +1,5 @@
+import { SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
+import { readSellerPublicContacts } from '../adapters/seller-public-contact-channels';
 import { createHash } from 'node:crypto';
 import type { Prisma } from '@prisma/client';
 import { collectAcquisitionCalls, observationDomain, recordAcquisitionDeadline } from '../runtime/acquisition-call-observation';
@@ -13,9 +15,9 @@ import {
 import { getTask } from '../ai-tasks/task-registry';
 import type { CrawlHtmlResult, CrawlResult } from '../adapters/web-crawler';
 import { captureSellerWebsiteNavigation } from '../adapters/seller-website-navigation';
-import { evidenceBlocksEnabled } from '../adapters/page-evidence-blocks';
+import { evidenceBlocksEnabled, publicEvidenceSourceUrl } from '../adapters/page-evidence-blocks';
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
-import { sanitizeEvidenceUrl } from '../common/evidence-ref';
+import { persistVersionedWebsiteClaims } from '../company/website-claim-persistence';
 import { lockCompanyProfile } from '../company/understanding-state';
 import {
   HOME_DRAFT_SOURCE_PREFIX,
@@ -338,7 +340,7 @@ export function createUnderstandingActivities(deps: {
       );
       if (rendered.data.robotsBlocked) return { page: null, incomplete: true };
       const evidencePage = args.evidenceVersion === 1 ? extractHttpFirstPageFromHtml(rendered.data.html, page.url, {
-        captureNavigation: captureSellerWebsiteNavigation, evidenceBlocks: true,
+        captureNavigation: captureSellerWebsiteNavigation, navigationRecipe: SELLER_WEBSITE_NAVIGATION_RECIPE, evidenceBlocks: true,
       }) : undefined;
       const text = args.evidenceVersion === 1 ? evidencePage?.markdown ?? '' :
         extractHomepageMarkdown(rendered.data.html, page.url);
@@ -436,7 +438,7 @@ export function createUnderstandingActivities(deps: {
     accountKey: string,
     bounded: boolean,
   ): Promise<WebsiteProfileExtraction> => {
-    const contract = getTask('company_understanding.extract_profile');
+    const contract = getTask('company_understanding.extract_profile', args.evidenceVersion);
     const { model, signal, runtimeOptions } = websiteModelAttempt(contract, bounded, args.deadlineAt);
     const result = await executeStructuredTaskWithRuntime(
       deps.gateway,
@@ -453,6 +455,7 @@ export function createUnderstandingActivities(deps: {
         runId: accountKey,
         correlationId: attemptCorrelationId(),
         durableResultSchema: 'understanding-profile/v1',
+        ...(args.evidenceVersion === 1 ? { websiteEvidenceVersion: 1 as const } : {}),
       },
       { ...runtimeOptions, telemetry: deps.runtimeTelemetry },
     ).catch((error: unknown) => websiteModelFailure(error, signal, args.deadlineAt));
@@ -523,36 +526,20 @@ export function createUnderstandingActivities(deps: {
     },
 
     async persistWebsiteHomeDraft(args: UnderstandingInput & { page: CrawledPage }): Promise<boolean> {
+      if (args.evidenceVersion !== 1) return false;
       const { page } = args;
       const quotes = websiteDraftQuotes(page.modelText ?? '');
-      const sourceUrl = sanitizeEvidenceUrl(page.url);
+      const sourceUrl = publicEvidenceSourceUrl(page.url);
       if (!quotes.length || !sourceUrl || !isCompanyWebsitePageUrl(sourceUrl, new URL(args.website).hostname)) return false;
       return withUnderstandingWrite(args, async tx => {
-        const ingestKey = `${HOME_DRAFT_SOURCE_PREFIX}${args.commandId}`;
-        const existing = await tx.knowledgeSource.findUnique({
-          where: { companyId_ingestKey: { companyId: args.companyId, ingestKey } },
-          select: { id: true },
-        });
-        if (existing) return true;
-        const source = await tx.knowledgeSource.create({
-          data: { workspaceId: args.workspaceId, companyId: args.companyId,
-            uri: sourceUrl, type: 'website', status: 'PARSED', ingestKey },
-        });
-        for (const quote of quotes) {
-          const originKey = createHash('sha256').update(JSON.stringify([args.commandId, sourceUrl, quote])).digest('hex');
-          await tx.claim.create({
-            data: {
-              originKey, workspaceId: args.workspaceId, companyId: args.companyId,
-              sourceId: source.id, type: 'company_fact', statement: quote, status: 'NEEDS_REVIEW',
-              evidence: { create: { workspaceId: args.workspaceId, sourceUrl, snippet: quote, fetchedAt: new Date() } },
-            },
-          });
-        }
-        return true;
+        const claims = quotes.map(quote => ({ type: 'company_fact', statement: quote, evidence: quote, confidence: 1 }));
+        const result = await persistVersionedWebsiteClaims(tx, args, [{ url: sourceUrl, claims }], { draft: true });
+        return result.citations > 0;
       });
     },
 
     async persistWebsiteProgress(args: UnderstandingInput & { pages: WebsiteProgressPage[] }): Promise<void> {
+      if (args.evidenceVersion !== 1) return;
       await withUnderstandingWrite(args, async tx => {
         for (const page of args.pages) {
           const urlHash = createHash('sha256').update(page.url).digest('hex').slice(0, 24);
@@ -773,7 +760,7 @@ export function createUnderstandingActivities(deps: {
       durableReceipt?: DurableExecutionReceipt;
     }> {
       return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
-        const contract = getTask('company_understanding.extract_claims');
+        const contract = getTask('company_understanding.extract_claims', args.evidenceVersion);
         const { model, signal, runtimeOptions } = websiteModelAttempt(contract, Boolean(args.sourceUrl), args.deadlineAt);
         const result = await executeSkillWithRuntime(
           deps.skills ?? STATIC_SKILL_RESOLVER,
@@ -792,6 +779,7 @@ export function createUnderstandingActivities(deps: {
             runId: accountKey,
             correlationId: attemptCorrelationId(),
             durableResultSchema: 'understanding-claims/v1',
+            ...(args.evidenceVersion === 1 ? { websiteEvidenceVersion: 1 as const } : {}),
           },
           { ...runtimeOptions, telemetry: deps.runtimeTelemetry },
         ).catch((error: unknown) => websiteModelFailure(error, signal, args.deadlineAt));
@@ -841,7 +829,7 @@ export function createUnderstandingActivities(deps: {
       durableReceipt?: DurableExecutionReceipt;
     }> {
       return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
-        const contract = getTask('company_understanding.extract_offerings');
+        const contract = getTask('company_understanding.extract_offerings', args.evidenceVersion);
         const { model, signal, runtimeOptions } = websiteModelAttempt(contract, Boolean(args.guided), args.deadlineAt);
         const result = await executeSkillWithRuntime(
           deps.skills ?? STATIC_SKILL_RESOLVER,
@@ -860,6 +848,7 @@ export function createUnderstandingActivities(deps: {
             runId: accountKey,
             correlationId: attemptCorrelationId(),
             durableResultSchema: 'understanding-offerings/v1',
+            ...(args.evidenceVersion === 1 ? { websiteEvidenceVersion: 1 as const } : {}),
           },
           { ...runtimeOptions, telemetry: deps.runtimeTelemetry },
         ).catch((error: unknown) => websiteModelFailure(error, signal, args.deadlineAt));
@@ -912,6 +901,25 @@ export function createUnderstandingActivities(deps: {
             }] : []),
           ]),
           apply: async (transaction) => {
+        if (args.evidenceVersion === 1) {
+          const pages = args.pages.flatMap(page => {
+            const sourceUrl = publicEvidenceSourceUrl(page.url);
+            return sourceUrl ? [{ url: sourceUrl, claims: page.claims }] : [];
+          });
+          const result = await persistVersionedWebsiteClaims(transaction, args, pages, {
+            runId, similarity: jaccard,
+            onConflict: async (claimId, rivalId, claimType) => {
+              await transaction.knowledgeConflict.create({ data: {
+                workspaceId: args.workspaceId, companyId: args.companyId, claimAId: rivalId, claimBId: claimId, claimType,
+              } });
+              await transaction.outboxEvent.create({ data: {
+                workspaceId: args.workspaceId, eventType: 'KnowledgeConflictDetected', aggregateType: 'CompanyProfile',
+                aggregateId: args.companyId, payload: { claimAId: rivalId, claimBId: claimId, type: claimType },
+              } });
+            },
+          });
+          return result.created;
+        }
         let appliedClaimCount = 0;
         // KNW-004 冲突检测的对照集：本公司既有（其他来源/往次运行）的有效 Claim
         const priorClaims = await transaction.claim.findMany({
@@ -1100,7 +1108,13 @@ export function createUnderstandingActivities(deps: {
       args: UnderstandingInput & { pages: CrawledPage[] },
     ): Promise<{ contactCount: number }> {
       await requireCommand(args);
-      const contacts = extractPublicContacts(args.pages);
+      const contacts = args.evidenceVersion === 1
+        ? [...new Map(args.pages.flatMap(page => {
+          const sourceUrl = publicEvidenceSourceUrl(page.url);
+          return sourceUrl && isCompanyWebsitePageUrl(sourceUrl, new URL(args.website).hostname)
+            ? readSellerPublicContacts(page.text, sourceUrl) : [];
+        }).map(contact => [`${contact.type}:${contact.value.toLowerCase()}`, contact])).values()].slice(0, 30)
+        : extractPublicContacts(args.pages);
       const contactCount = await withUnderstandingWrite(args, async (tx) => {
         const result = await applyDomainAckConsumerTransactions({
           transaction: tx,

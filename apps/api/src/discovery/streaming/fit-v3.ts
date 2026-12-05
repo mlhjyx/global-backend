@@ -357,17 +357,21 @@ function canonicalSalesText(text: string): string {
   return text.normalize('NFKC').replace(/\s+/gu, ' ').trim();
 }
 
+export function formatSalesProofText(page: CompanyOverviewPage): string {
+  const blocks = evidenceBlocksEnabled() ? page.pageEvidence?.blocks : undefined;
+  const source = blocks ? [...new Set(blocks.filter(({ kind }) => kind === 'product' || kind === 'distribution')
+    .map(({ text }) => text))].join('\n') : page.text;
+  return scrubPiiKeepingTaxIds(source).normalize('NFKC').split(/[\r\n]+/u)
+    .map(canonicalSalesText).filter(Boolean).join('\n').slice(0, 8_000);
+}
+
 function prepareSalesProofPages(company: FitV3CompanyEvidence): SalesProofPage[] {
   const pages = [...(company.salesPages ?? []), ...(company.overviewPage ? [company.overviewPage] : [])];
   const distinct = new Map<string, SalesProofPage>();
   for (const page of pages) {
     if (distinct.has(page.url) || !companyWebsiteSource(page.url, company.domain) ||
         !Number.isFinite(Date.parse(page.fetchedAt))) continue;
-    const blocks = evidenceBlocksEnabled() ? page.pageEvidence?.blocks : undefined;
-    const source = blocks ? [...new Set(blocks.filter(({ kind }) => kind === 'product' || kind === 'distribution')
-      .map(({ text }) => text))].join('\n') : page.text;
-    const text = scrubPiiKeepingTaxIds(source).normalize('NFKC').split(/[\r\n]+/u)
-      .map(canonicalSalesText).filter(Boolean).join('\n').slice(0, 8_000);
+    const text = formatSalesProofText(page);
     if (text.length < 20) continue;
     distinct.set(page.url, { url: page.url, text, fetchedAt: page.fetchedAt,
       originalHash: salesPageHash(page.text) });

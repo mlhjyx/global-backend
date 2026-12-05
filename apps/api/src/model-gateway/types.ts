@@ -17,6 +17,8 @@ export interface AiContext {
   /** 持久预算归账键（reserve-then-settle 按 runId ?? workspaceId 归账）。 */
   runId?: string;
   correlationId?: string;
+  /** Pinned by the seller-understanding workflow before the Activity runs. */
+  websiteEvidenceVersion?: 1;
   /** Internal trace inputs set by the task runtime, outside request/settlement identity. */
   promptTrace?: { readonly promptHash?: string; readonly fallbackIndex?: number | null; readonly marketLocalized?: true };
   /**

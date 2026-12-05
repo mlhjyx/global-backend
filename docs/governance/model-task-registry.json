@@ -49,7 +49,7 @@
     },
     "company_understanding.extract_claims": {
       "promptVersion": "prompt-v2",
-      "promptTemplateHash": "23cff7482d80a72290b4c14c433cf0b86ee1f802deee386fc811061756b296dd",
+      "promptTemplateHash": "7b1771cf97943b58eb0a0f8c2d738632107489abb7e266dbce4380af62d15bd6",
       "promptSources": [
         "apps/api/src/temporal/understanding.activities.ts#buildWebsiteExtractionPrompt",
         "apps/api/src/model-gateway/untrusted-content.ts",
@@ -73,7 +73,7 @@
     },
     "company_understanding.extract_profile": {
       "promptVersion": "prompt-v2",
-      "promptTemplateHash": "f57d7f0f2a4f4fc5ec811ea41b2bc032498ccbd2ec03b234e55063911a436656",
+      "promptTemplateHash": "d1d434ec6d7dfd6049d3229780acffff182144e609f7ea233734ecb192680b04",
       "promptSources": [
         "apps/api/src/temporal/understanding.activities.ts#buildWebsiteProfilePrompt",
         "apps/api/src/model-gateway/untrusted-content.ts",
@@ -97,7 +97,7 @@
     },
     "company_understanding.extract_offerings": {
       "promptVersion": "prompt-v2",
-      "promptTemplateHash": "19aec2ec5db5631eb7217bd3cbfb11197e160864dee8d9d1880e482126a55feb",
+      "promptTemplateHash": "b4bf303c896166decec761c409788592907dbec9c8cb41ea3a21d93df119d969",
       "promptSources": [
         "apps/api/src/temporal/understanding.activities.ts#buildWebsiteExtractionPrompt",
         "apps/api/src/temporal/understanding.activities.ts#buildWebsiteOfferingSystem",
@@ -199,7 +199,7 @@
     },
     "discovery.classify_trade_role": {
       "promptVersion": "prompt-v2",
-      "promptTemplateHash": "ec29877febe6917d63d18d4d7c2e26fda9ad4d39b5c808fa6b9dcd989129266b",
+      "promptTemplateHash": "2c0dab9093b76ab27d40db3748ce52f9b98bb0588c47f4bddf019002ff478a3f",
       "promptSources": [
         "apps/api/src/discovery/providers/website-profile.provider.ts#profile",
         "apps/api/src/discovery/streaming/objective-company-extractor.ts#buildObjectiveExtractionSystemPrompt",
@@ -319,7 +319,7 @@
     },
     "discovery.quick_judge": {
       "promptVersion": "prompt-v2",
-      "promptTemplateHash": "bcb2b544088748fd7a1f1b7feb66f2ba7f9428673024da9196054a89cf7ceff7",
+      "promptTemplateHash": "dfce8c13264037cb53cf5eeb5d5ee373cb67db293a2d9cea9c4679e628f5aa36",
       "promptSources": [
         "apps/api/src/discovery/run2/quick-scan.ts#buildQuickJudgePrompt",
         "apps/api/src/discovery/buyer-procurement-scenarios.ts",
@@ -348,7 +348,7 @@
     },
     "discovery.qualify_fit": {
       "promptVersion": "prompt-v2",
-      "promptTemplateHash": "12128ecd776b7011719cbea562dd0f6113121d09a65e500762ab1d917a7200d3",
+      "promptTemplateHash": "9212ac2bebb79bac8a5e68c96d28fb760ab5874d5ee56fd2e0fc20193a3e10a0",
       "promptSources": [
         "apps/api/src/discovery/fit-judge.ts#judgeFitCompanyV1",
         "apps/api/src/discovery/buyer-procurement-scenarios.ts",
@@ -360,6 +360,7 @@
         "apps/api/src/discovery/streaming/fit-v3.ts#buildFitV3SystemPrompt",
         "apps/api/src/discovery/streaming/fit-v3.ts#buildFitV3RubricBlock",
         "apps/api/src/discovery/streaming/fit-v3.ts#buildFitV3UserPrompt",
+        "apps/api/src/discovery/streaming/fit-v3.ts#formatSalesProofText",
         "apps/api/src/discovery/streaming/fit-v3.ts#judgeCompanyFitV3",
         "apps/api/src/model-gateway/untrusted-content.ts",
         "apps/api/src/discovery/judgment/icp-judge-guidance.ts",

@@ -11,7 +11,7 @@ import {
   type SellerWebsiteChannel,
 } from './seller-source-allowlist';
 import { evidenceBlocksEnabled } from '../adapters/page-evidence-blocks';
-import { HOME_DRAFT_SOURCE_PREFIX, WEBSITE_PROGRESS_SOURCE_PREFIX } from './understanding-website-draft';
+import { HOME_DRAFT_SOURCE_PREFIX, WEBSITE_PROGRESS_SOURCE_PREFIX, draftEvidenceId } from './understanding-website-draft';
 import { readUnderstandingState, type UnderstandingState } from './understanding-state';
 
 /**
@@ -293,7 +293,7 @@ export class UnderstandingPreviewService {
         );
 
         const documents = await this.loadDocumentsSummary(tx, companyId);
-        const websiteDraft = evidenceBlocksEnabled() && authority
+        const websiteDraft = authority && (evidenceBlocksEnabled() || company.status === 'ENRICHING' || company.status === 'REVIEW')
           ? await this.readWebsiteDraft(tx, companyId, company.website) : undefined;
 
         return {
@@ -332,7 +332,7 @@ export class UnderstandingPreviewService {
     const [draft, pages] = await Promise.all([
       tx.knowledgeSource.findUnique({
         where: { companyId_ingestKey: { companyId, ingestKey: `${HOME_DRAFT_SOURCE_PREFIX}${latest.eventId}` } },
-        select: { claims: {
+        select: { citations: { select: { locator: true }, take: 8 }, claims: {
           where: { status: { not: 'REVOKED' } },
           select: { evidence: { select: { sourceUrl: true, snippet: true }, take: 1 } },
           take: 8,
@@ -344,9 +344,14 @@ export class UnderstandingPreviewService {
       }),
     ]);
     if (!draft && !pages.length) return undefined;
+    const ids = draft?.citations.flatMap(({ locator }) => draftEvidenceId(locator) ?? []) ?? [];
+    const evidence = ids.length ? await tx.evidence.findMany({
+      where: { id: { in: ids }, claim: { companyId, status: { not: 'REVOKED' } } },
+      select: { sourceUrl: true, snippet: true }, orderBy: { createdAt: 'asc' },
+    }) : (draft?.claims ?? []).flatMap(row => row.evidence);
     return {
-      quotes: (draft?.claims ?? []).flatMap(({ evidence }) => evidence.flatMap(({ sourceUrl, snippet }) =>
-        sourceUrl && snippet ? [{ sourceUrl, quote: snippet }] : [])),
+      quotes: evidence.flatMap(({ sourceUrl, snippet }) =>
+        sourceUrl && snippet ? [{ sourceUrl, quote: snippet }] : []),
       selected: pages.length || null,
       fetched: pages.length ? pages.filter(({ status }) => status !== 'UNFINISHED').length : draft ? 1 : null,
       withEvidence: pages.length ? pages.filter(({ status }) => status === 'WITH_EVIDENCE').length : draft ? 1 : null,

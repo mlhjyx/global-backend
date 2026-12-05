@@ -150,7 +150,16 @@ export async function extractWebsitePages(input: {
   });
   if (firstPage && saveHomepage && websiteDraftQuotes(firstPage.modelText ?? '').length) {
     setStage('persistClaims');
-    homepageSaved = await saveHomepage(firstPage);
+    try {
+      homepageSaved = await saveHomepage(firstPage);
+    } catch (error) {
+      const cause = error instanceof ActivityFailure ? error.cause : error;
+      const retryableFailure = error instanceof ActivityFailure &&
+        cause instanceof ApplicationFailure && !cause.nonRetryable && !isExecutionControlError(error);
+      if (workflowScope.consideredCancelled || isCancellation(error) ||
+          (!deadlineExhausted(error) && !retryableFailure)) throw error;
+      // The final writer can still persist the same facts within the normal command flow.
+    }
   }
   const collect = async () => {
     // Homepage failure, including robots denial, is always handled by the caller.

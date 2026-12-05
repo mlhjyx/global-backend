@@ -24,7 +24,10 @@ export function sellerWebsiteModelText(text: string): string {
   const header = '## Website evidence v1\n\n';
   if (!text.startsWith(header)) return '';
   text = text.slice(header.length);
-  const separator = text.indexOf('\n\n## Page navigation\n');
-  return separator >= 0 ? text.slice(0, separator) :
-    text.startsWith('## Page navigation\n') ? '' : text;
+  const separator = text.search(/(?:^|\n\n)## (?:Page navigation|Company public channels v1)\n/u);
+  return separator >= 0 ? text.slice(0, separator) : text;
+}
+
+export function draftEvidenceId(locator: string | null): string | undefined {
+  return /^evidence:([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/iu.exec(locator ?? '')?.[1];
 }

@@ -869,9 +869,10 @@ const PAGE_EVIDENCE_TASKS = new Set([
   'discovery.qualify_fit',
 ]);
 
-export function getTask(id: string): AiTaskContract | undefined {
+export function getTask(id: string, websiteEvidenceVersion?: 1): AiTaskContract | undefined {
   const task = AI_TASKS[id];
-  if (task && PAGE_EVIDENCE_TASKS.has(id) && process.env.EVIDENCE_BLOCKS_VERSION !== '1') {
+  if (task && PAGE_EVIDENCE_TASKS.has(id) && process.env.EVIDENCE_BLOCKS_VERSION !== '1' &&
+      !(websiteEvidenceVersion === 1 && id.startsWith('company_understanding.'))) {
     // Keep both the model-result cache key and the prompt trace on the baseline.
     return { ...task, promptVersion: 'prompt-v1' };
   }

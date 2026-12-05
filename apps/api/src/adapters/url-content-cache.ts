@@ -1,4 +1,4 @@
-import type { CompanyNavigationRecipe } from './company-navigation';
+import { isPageEvidenceRecipe, type CompanyNavigationRecipe } from './company-navigation';
 /**
  * PR-B 页面缓存端口（url_content_cache）的 Postgres 实现。
  *
@@ -10,6 +10,7 @@ import type { CompanyNavigationRecipe } from './company-navigation';
  * 表由迁移手写 SQL 建立（同仓已有「仅手写 SQL」表先例）；此处不依赖 Prisma model。
  */
 import { observationDomain, observeAcquisitionCall } from '../runtime/acquisition-call-observation';
+import { publicEvidenceSourceUrl } from './page-evidence-blocks';
 import { createHash } from "node:crypto";
 import type {
   HttpFirstCachePort,
@@ -101,6 +102,8 @@ export function createPrismaUrlContentCache(
     async put(workspaceId: string, url: string, page: HttpFirstCacheWrite, recipe?: CompanyNavigationRecipe): Promise<void> {
       if (!isTenantWorkspaceId(workspaceId)) return;
       const urlHash = urlContentCacheKey(url, recipe);
+      const storedUrl = isPageEvidenceRecipe(recipe) ? publicEvidenceSourceUrl(url) : url;
+      if (storedUrl === undefined) return;
       const fetchedAt = now();
       const expiresAt = new Date(fetchedAt.getTime() + URL_CONTENT_CACHE_TTL_MS);
       await db.withWorkspace(workspaceId, async (tx) => {
@@ -108,7 +111,7 @@ export function createPrismaUrlContentCache(
           INSERT INTO url_content_cache
             (workspace_id, url_hash, url, etag, last_modified, content_hash, markdown, fetched_at, expires_at)
           VALUES
-            (${workspaceId}::uuid, ${urlHash}, ${url}, ${page.etag}, ${page.lastModified},
+            (${workspaceId}::uuid, ${urlHash}, ${storedUrl}, ${page.etag}, ${page.lastModified},
              ${page.contentHash}, ${page.markdown}, ${fetchedAt}, ${expiresAt})
           ON CONFLICT (workspace_id, url_hash) DO UPDATE SET
             url = EXCLUDED.url,
