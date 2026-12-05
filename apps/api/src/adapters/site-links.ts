@@ -23,7 +23,7 @@ export function isOfferingPage(url: string, homepage: string, classify = isOffer
   try {
     const page = new URL(url);
     const home = new URL(homepage);
-    if (page.hostname.replace(/^www\./u, '') !== home.hostname.replace(/^www\./u, '')) return false;
+    if (siteAuthority(page) !== siteAuthority(home)) return false;
     return page.pathname.replace(/\/$/u, '') === home.pathname.replace(/\/$/u, '') ||
       classify(url);
   } catch {
@@ -53,7 +53,11 @@ const KEY_PATH_PATTERNS: { pattern: RegExp; weight: number }[] = [
 const EXCLUDE_PATTERN =
   /\.(?:pdf|jpe?g|png|gif|svg|webp|zip|mp4|css|js)$|(?:^|[/_-])(?:login|signin|signup|register|cart|checkout|privacy|cookies?|terms|legal|blogs?|news(?:room)?|press|media|events?|csr|investors?|careers?|jobs?|404|search|tags?|categor(?:y|ies)|feed|rss|sitemap|新闻|新闻中心|招聘)(?=$|[/._-])|\/wp-/iu;
 
-/** Extract absolute same-host links from Crawl4AI markdown output. */
+export function siteAuthority(url: URL): string {
+  return url.host.replace(/^www\./u, '');
+}
+
+/** Extract absolute links to the same site, including its port, from Crawl4AI markdown. */
 export function extractSameSiteLinks(markdown: string, baseUrl: string): string[] {
   const base = new URL(baseUrl);
   const linksByKey = new Map<string, string>();
@@ -67,7 +71,7 @@ export function extractSameSiteLinks(markdown: string, baseUrl: string): string[
       const url = new URL(raw, base);
       if (url.protocol !== 'https:' && url.protocol !== 'http:') continue;
       if (url.username || url.password) continue;
-      if (url.hostname.replace(/^www\./, '') !== base.hostname.replace(/^www\./, '')) continue;
+      if (siteAuthority(url) !== siteAuthority(base)) continue;
       url.hash = '';
       url.search = '';
       // 保留站点给出的原始形态（含尾斜杠）：同一路径的两种写法可能返回不同内容
@@ -143,7 +147,7 @@ export interface SellerWebsiteLink {
 
 export function sellerWebsiteUrlKey(url: string): string {
   const parsed = new URL(url);
-  return parsed.host.replace(/^www\./u, '') + parsed.pathname.replace(/\/+$/u, '');
+  return siteAuthority(parsed) + parsed.pathname.replace(/\/+$/u, '');
 }
 
 export function isEligibleSellerOfferingUrl(url: string): boolean {

@@ -157,7 +157,7 @@ function validateBulkFieldsNoPii(
 function validateHtmlDirectoryPagination(
   urlTemplate: string | undefined,
   allowedHosts: readonly string[],
-  hostAllowedFn: (host: string, allowed: readonly string[]) => boolean,
+  hostAllowedFn: (url: URL, allowed: readonly string[]) => boolean,
   issues: DriverValidationIssue[],
 ): void {
   if (!urlTemplate) return;
@@ -166,18 +166,18 @@ function validateHtmlDirectoryPagination(
     issues.push({ path: '/htmlDirectory/pagination/urlTemplate', message: 'urlTemplate must be a safe public https URL' });
     return;
   }
-  const host = new URL(sample).hostname;
-  if (!hostAllowedFn(host, allowedHosts)) {
+  const url = new URL(sample);
+  if (!hostAllowedFn(url, allowedHosts)) {
     issues.push({
       path: '/htmlDirectory/pagination/urlTemplate',
-      message: `pagination host ${host} must be covered by allowedHosts`,
+      message: `pagination host ${url.host} must be covered by allowedHosts`,
     });
   }
 }
 
 function validateHtmlDirectory(
   manifest: ChannelManifestDocument,
-  hostAllowedFn: (host: string, allowed: readonly string[]) => boolean,
+  hostAllowedFn: (url: URL, allowed: readonly string[]) => boolean,
   issues: DriverValidationIssue[],
 ): void {
   const dir = manifest.htmlDirectory;
@@ -213,7 +213,7 @@ function validateHtmlDirectory(
 /** 校验驱动一致性、SSRF 防护与各驱动专属语义约束（不增加 parseChannelManifest 复杂度）。 */
 export function validateDriverManifest(
   manifest: ChannelManifestDocument,
-  hostAllowedFn: (host: string, allowed: readonly string[]) => boolean,
+  hostAllowedFn: (url: URL, allowed: readonly string[]) => boolean,
   issues: DriverValidationIssue[],
 ): void {
   const baseHost = new URL(manifest.transport.baseUrl).hostname;
@@ -221,8 +221,11 @@ export function validateDriverManifest(
     issues.push({ path: '/transport/baseUrl', message: `host ${baseHost} is blocked by SSRF guard` });
   }
   for (const allowed of manifest.transport.allowedHosts ?? []) {
-    const clean = allowed.startsWith('*.') ? allowed.slice(2) : allowed;
-    if (isUnsafeSsrfHost(clean)) {
+    const [hostname = '', port] = allowed.split(':');
+    if (port !== undefined && Number(port) > 65_535) {
+      issues.push({ path: '/transport/allowedHosts', message: 'allowedHosts port must be between 1 and 65535' });
+    }
+    if (isUnsafeSsrfHost(hostname.replace(/^\*\./u, ''))) {
       issues.push({ path: '/transport/allowedHosts', message: `allowed host ${allowed} is blocked by SSRF guard` });
     }
   }
@@ -239,6 +242,9 @@ export function validateDriverManifest(
   if (driver === 'bulk_dump_stream') {
     validateBulkDump(manifest, issues);
   } else if (driver === 'html_directory') {
+    if (new URL(manifest.transport.baseUrl).port) {
+      issues.push({ path: '/transport/baseUrl', message: 'html_directory requires the default https port' });
+    }
     validateHtmlDirectory(manifest, hostAllowedFn, issues);
   } else if (driver === 'federated_search_maps' && !manifest.federatedSearch) {
     issues.push({ path: '/federatedSearch', message: 'federated_search_maps driver requires federatedSearch config' });

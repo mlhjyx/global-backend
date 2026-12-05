@@ -126,7 +126,7 @@ function parseCandidateUrl(
 ): { host: string; pathname: string } | null {
   try {
     const parsed = new URL(rawUrl.trim());
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (parsed.port || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) return null;
     const host = normalizeCompanyDomain(parsed.hostname);
     if (!host || isExcludedOfficialHost(host, context)) return null;
     return { host, pathname: parsed.pathname || '/' };
