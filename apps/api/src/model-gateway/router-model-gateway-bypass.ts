@@ -1,3 +1,4 @@
+import type { ModelPromptTrace } from './model-prompt-trace';
 import { HedgeLoserCancelled } from "./task-timeout";
 import type { AiTraceSink } from "./ai-trace.sink";
 import type { ModelProvider } from "./model-provider";
@@ -87,8 +88,10 @@ export function recordCachedStructuredTrace(
   input: GenerateStructuredInput,
   context: AiContext,
   model: string,
+  promptTrace: ModelPromptTrace | undefined,
 ): void {
   trace?.record({
+    promptTrace,
     workspaceId: context.workspaceId,
     task: input.task,
     op: "generateStructured",
@@ -106,6 +109,7 @@ export function recordCachedStructuredTrace(
 
 export async function executeWorkspaceBypassModelCall<T>(params: {
   readonly op: ModelOp;
+  readonly promptTrace?: ModelPromptTrace;
   readonly input: {
     readonly task: string;
     readonly model?: string;
@@ -155,6 +159,7 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
   } catch (err) {
     if (err instanceof TechnicalTaskLimitExceededError) {
       params.trace?.record({
+      promptTrace: params.promptTrace,
         workspaceId: ctx.workspaceId,
         task: input.task,
         op,
@@ -196,6 +201,7 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
       substituteAnswers,
     );
     params.trace?.record({
+      promptTrace: params.promptTrace,
       workspaceId: ctx.workspaceId,
       task: input.task,
       op,
@@ -227,6 +233,7 @@ export async function executeWorkspaceBypassModelCall<T>(params: {
       substituteAnswers,
     );
     params.trace?.record({
+      promptTrace: params.promptTrace,
       workspaceId: ctx.workspaceId,
       task: input.task,
       op,

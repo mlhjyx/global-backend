@@ -1,3 +1,5 @@
+import type { ReasoningEffort } from '../types';
+
 /**
  * Wire-level helpers for OpenAICompatibleProvider:
  *  - temperature omission for models that reject `temperature` (e.g., claude-*-5-5, claude-fable-5-*)
@@ -34,13 +36,13 @@ export function wireTemperatureField(
 export function buildAnthropicMessagesControlFields(opts: {
   model: string;
   temperature?: number;
-  reasoningEffort?: 'low' | 'medium' | 'high';
+  reasoningEffort?: ReasoningEffort;
   outputSchema?: Record<string, unknown>;
   webSearchTool?: Record<string, unknown>;
   webSearchSupportsForcedToolChoice?: boolean;
 }) {
   // Anthropic forbids non-default temperature when thinking is enabled or on 5.5/fable models.
-  const enableThinking = Boolean(opts.reasoningEffort);
+  const enableThinking = opts.reasoningEffort !== undefined && opts.reasoningEffort !== 'none';
   const omitTemp = enableThinking || modelDeprecatesTemperature(opts.model);
   if (opts.webSearchTool) {
     const tools: Record<string, unknown>[] = [opts.webSearchTool];

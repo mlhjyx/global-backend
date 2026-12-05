@@ -25,6 +25,7 @@ import {
   ModelUsage,
   ModelWebSearchProvenance,
   ReviewVisionInput,
+  ReasoningEffort,
   VendorWebSearchConfig,
 } from "../types";
 import {
@@ -626,6 +627,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
             : {}),
           max_tokens: input.maxTokens,
           ...wireTemperatureField(model, undefined, 0.2),
+          ...(input.reasoningEffort ? { reasoning_effort: input.reasoningEffort } : {}),
         }),
       },
       ctx,
@@ -869,7 +871,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       temperature?: number;
       json?: boolean;
       outputSchema?: Record<string, unknown>;
-      reasoningEffort?: "low" | "medium" | "high";
+      reasoningEffort?: ReasoningEffort;
       vendorWebSearch?: VendorWebSearchConfig;
       signal?: AbortSignal;
     },
@@ -1160,7 +1162,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       temperature?: number;
       json?: boolean;
       outputSchema?: Record<string, unknown>;
-      reasoningEffort?: "low" | "medium" | "high";
+      reasoningEffort?: ReasoningEffort;
       signal?: AbortSignal;
     },
     ctx: AiContext | undefined,
@@ -1856,7 +1858,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       temperature?: number;
       json?: boolean;
       outputSchema?: Record<string, unknown>;
-      reasoningEffort?: "low" | "medium" | "high";
+      reasoningEffort?: ReasoningEffort;
       vendorWebSearch?: VendorWebSearchConfig;
       signal?: AbortSignal;
     },
@@ -2022,7 +2024,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       temperature?: number;
       json?: boolean;
       outputSchema?: Record<string, unknown>;
-      reasoningEffort?: "low" | "medium" | "high";
+      reasoningEffort?: ReasoningEffort;
       vendorWebSearch?: VendorWebSearchConfig;
       signal?: AbortSignal;
     },

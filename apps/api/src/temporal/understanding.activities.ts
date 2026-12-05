@@ -1086,7 +1086,7 @@ function websiteModelAttempt(
     ? LUNA_WEBSITE_PROFILE_ATTEMPT_MS
     : LUNA_WEBSITE_EXTRACTION_ATTEMPT_MS;
   return remaining < primaryAttemptTimeoutMs + WEBSITE_MODEL_FALLBACK_RESERVE_MS
-    ? { model: fallback, signal }
+    ? { model: fallback, signal, runtimeOptions: { initialFallbackIndex: 1 } }
     : { model, signal, runtimeOptions: { primaryAttemptTimeoutMs } };
 }
 
