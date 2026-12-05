@@ -1,6 +1,7 @@
-import type { Prisma } from '@prisma/client';
-import { encryptPiiCandidates, PII_PURPOSE } from '../compliance/pii-crypto';
+import { Prisma } from '@prisma/client';
+import { blindContactKey, blindContactKeyCandidates, encryptPiiCandidates, PII_PURPOSE } from '../compliance/pii-crypto';
 import { classifyContactEmail, isBusinessRoleMailbox, isCompanyRoleAlias, isRecruitmentMailbox } from './contact-classifier';
+import { canonicalizeSuppressionValue } from './suppression-value';
 import { personNameKeyVariants } from './person-name';
 
 export interface IdentityPoint {
@@ -32,14 +33,26 @@ export function registryPointValues(adapter: string, ids?: { scheme: string; val
 
 export function registryIds(person: PersonObservation): string[] {
   return [...new Set(person.contactPoints.filter(p => p.type === 'external_id' &&
-    p.sourceType === 'directory' && /^uk-ch-officer:[A-Za-z0-9_-]{1,128}$/u.test(p.value)).map(p => p.value))];
+    ['directory', 'legacy_unclassified', 'provider'].includes(p.sourceType ?? '') && /^uk-ch-officer:[A-Za-z0-9_-]{1,128}$/u.test(p.value)).map(p => p.value))];
 }
 
 export function similarNames(a: string, b: string): boolean {
-  const variants = (name: string) => [name.trim().toLowerCase(), ...personNameKeyVariants(name)]
-    .filter(Boolean).map(v => v.split(/\s+/u).sort().join(' '));
-  const names = new Set(variants(a));
-  return variants(b).some(v => names.has(v));
+  const forms = (name: string) => personNameKeyVariants(name.replace(/[-‐‑]/gu, ' ')).map(v => v.split(/\s+/u));
+  return forms(a).some(left => forms(b).some(right => {
+    if (left.join(' ') === right.join(' ')) return true;
+    if (left.length < 2 || right.length < 2 || left.at(-1) !== right.at(-1)) return false;
+    const first = left[0]!, other = right[0]!;
+    return first === other || (first.length === 1 && other.startsWith(first)) ||
+      (other.length === 1 && first.startsWith(other));
+  }));
+}
+
+export function normalizedChannel(type: string, value: string): string | null {
+  if (type === 'linkedin') {
+    const slug = /^https:\/\/(?:(?:www|[a-z]{2})\.)?linkedin\.com\/in\/([a-z0-9_-]+)\/?$/iu.exec(value.trim())?.[1];
+    return slug ? 'https://www.linkedin.com/in/' + slug.toLowerCase() : null;
+  }
+  return canonicalizeSuppressionValue(type, value);
 }
 
 export type PersonalChannel = { type: 'email' | 'phone' | 'linkedin'; value: string };
@@ -48,76 +61,101 @@ export function verifiedChannels(person: PersonObservation): PersonalChannel[] {
   const result: PersonalChannel[] = [];
   for (const p of person.contactPoints) {
     if (!person.exclusivePointIds.has(p.id) || p.verificationState !== 'VALID' || p.status !== 'VALID' || !p.verifiedAt) continue;
-    if (p.type === 'email' && p.catchAllClass === 'not_catch_all' && p.emailType === 'personal' &&
-        isPersonalMailbox(p.value)) result.push({ type: 'email', value: p.value.trim().toLowerCase() });
-    if (p.type === 'phone' && p.phoneType === 'mobile' && /^\+[1-9]\d{6,14}$/u.test(p.value))
-      result.push({ type: 'phone', value: p.value });
-    if (p.type === 'linkedin' && /^https:\/\/www\.linkedin\.com\/in\/[a-zA-Z0-9_-]+\/?$/u.test(p.value))
-      result.push({ type: 'linkedin', value: p.value });
+    if (p.sourceType === 'pattern_guess') continue;
+    const value = normalizedChannel(p.type, p.value);
+    if (!value) continue;
+    if (p.type === 'email' && p.catchAllClass === 'not_catch_all' &&
+        ['personal','other'].includes(p.emailType ?? '') && isPersonalMailbox(value))
+      result.push({ type: 'email', value });
+    if (p.type === 'phone' && p.phoneType === 'mobile') result.push({type: 'phone', value});
+    if (p.type === 'linkedin') result.push({type: 'linkedin', value});
   }
   return result;
 }
 
 export function carriesChannel(person: PersonObservation, channel: PersonalChannel): boolean {
   return person.contactPoints.some(p => p.type === channel.type &&
-    (channel.type === 'email' ? p.value.trim().toLowerCase() : p.value) === channel.value);
+    normalizedChannel(p.type, p.value) === channel.value);
 }
 
 export function sameChannel(a: PersonalChannel, b: PersonalChannel): boolean {
   return a.type === b.type && a.value === b.value;
 }
 
-function isPersonalMailbox(email: string): boolean {
+export function isPersonalMailbox(email: string): boolean {
   const kind = classifyContactEmail(email).emailType;
   const local = email.toLowerCase().split('@')[0]!.split('+')[0]!;
   return (kind === 'personal' || kind === 'other') && email.includes('@') &&
     !isBusinessRoleMailbox(email) && !isRecruitmentMailbox(email) &&
-    !local.split(/[._-]/u).some(isCompanyRoleAlias);
+    !local.split(/[._-]/u).some(part => isCompanyRoleAlias(part) || isBusinessRoleMailbox(part + '@example.org'));
+}
+
+function registryObservationKey(contactId: string, value: string) {
+  return JSON.stringify(['companies-house/officer/v1', contactId, value]);
+}
+
+/** Only the registry adapter admits officer IDs. Authenticate its observations
+ * independently of editable evidence and bind each signature to its tenant and row. */
+export async function recordRegistryObservation(tx: Prisma.TransactionClient, ws: string, contactId: string, value: string) {
+  const [catalog] = await tx.$queryRaw<{ready:boolean}[]>`SELECT to_regclass('public.contact_registry_observation') IS NOT NULL AS ready`;
+  if (!catalog?.ready) return;
+  const proof = blindContactKey(registryObservationKey(contactId,value),{workspaceId:ws,purpose:PII_PURPOSE.CONTACT_DEDUPE_KEY});
+  await tx.$executeRaw`INSERT INTO contact_registry_observation(workspace_id,contact_id,value,proof)
+    VALUES(${ws}::uuid,${contactId}::uuid,${value},${proof}) ON CONFLICT DO NOTHING`;
 }
 
 /** Deliverability only verifies that mail can arrive. Ownership comes from the
  * latest, unexpired operator decision on this exact contact and point ID. */
-export async function loadCompanyPeople(tx: Prisma.TransactionClient, workspaceId: string, companyId: string) {
+export async function loadCompanyPeople(tx: Prisma.TransactionClient, workspaceId: string, companyId: string, contactId?: string) {
   const rows = await tx.canonicalContact.findMany({
-    where: { workspaceId, companyId },
+    where: { workspaceId, companyId, id: contactId },
     select: { id: true, fullName: true, contactPoints: { select: {
       id: true, type: true, value: true, sourceType: true, status: true, verificationState: true,
       catchAllClass: true, verifiedAt: true, emailType: true, phoneType: true,
     } } },
   });
-  const decisions = await tx.fieldEvidence.findMany({
-    where: { workspaceId, entityType: 'contact', entityId: { in: rows.map(r => r.id) },
-      OR: [{ providerKey: 'identity_review', field: 'identity.point_ownership', dataClass: 'red' },
-        { providerKey: 'companies_house', field: 'external_id' }] },
-    select: { entityId: true, field: true, value: true }, orderBy: [{ fetchedAt: 'desc' }, { id: 'desc' }],
-  });
-  const now = Date.now();
-  const ownership = new Map<string, boolean>();
-  const registryEvidence = new Set<string>();
-  for (const { entityId, field, value } of decisions) {
-    if (field === 'external_id' && typeof value === 'string') {
-      registryEvidence.add(entityId + '/' + value);
-      continue;
-    }
-    if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.pointId !== 'string') continue;
-    const key = entityId + '/' + value.pointId;
-    if (!ownership.has(key)) ownership.set(key, value.status === 'EXCLUSIVE' &&
-      typeof value.reviewRef === 'string' && value.reviewRef.trim().length > 0 &&
-      typeof value.validUntil === 'string' && Date.parse(value.validUntil) > now);
-  }
+  if (!rows.length) return [];
+  const ids = rows.map(row => row.id);
+  // A rolling upgrade must not promote editable legacy claims to trusted decisions.
+  const [catalog] = await tx.$queryRaw<{ready: boolean}[]>`SELECT to_regclass('public.contact_point_ownership_review') IS NOT NULL AS ready`;
+  const ownership = catalog?.ready ? await tx.$queryRaw<{point_id: string}[]>`
+    SELECT point_id FROM (
+      SELECT DISTINCT ON (r.point_id) r.point_id, r.status, r.valid_until, r.value_hash,
+        sha256(convert_to(p.value, 'UTF8')) AS actual_hash
+      FROM contact_point_ownership_review r JOIN contact_point p
+        ON (r.workspace_id, r.contact_id, r.point_id) = (p.workspace_id, p.contact_id, p.id)
+      WHERE r.workspace_id = ${workspaceId}::uuid AND r.contact_id IN (${Prisma.join(ids.map(id => Prisma.sql`${id}::uuid`))})
+      ORDER BY r.point_id, r.seq DESC
+    ) latest WHERE status = 'EXCLUSIVE' AND valid_until > clock_timestamp() AND value_hash = actual_hash` : [];
+  const exclusive = new Set(ownership.map(row => row.point_id));
+  const facts = catalog?.ready ? await tx.$queryRaw<{contact_id:string; value:string; proof:string}[]>`
+    SELECT contact_id,value,proof FROM contact_registry_observation WHERE workspace_id=${workspaceId}::uuid
+      AND contact_id IN (${Prisma.join(ids.map(id => Prisma.sql`${id}::uuid`))})` : [];
+  const registryEvidence = new Set(facts.filter(f => f.proof === 'migration' ||
+    blindContactKeyCandidates(registryObservationKey(f.contact_id,f.value),{workspaceId,purpose:PII_PURPOSE.CONTACT_DEDUPE_KEY}).includes(f.proof))
+    .map(f => f.contact_id + '/' + f.value));
   return rows.map(row => ({
     ...row,
     contactPoints: row.contactPoints.filter(p => p.type !== 'external_id' || registryEvidence.has(row.id + '/' + p.value)),
-    exclusivePointIds: new Set(row.contactPoints.filter(p => ownership.get(row.id + '/' + p.id)).map(p => p.id)),
+    exclusivePointIds: new Set(row.contactPoints.filter(p => exclusive.has(p.id)).map(p => p.id)),
   }));
 }
 
-/** An address claimed in another company in this workspace is not exclusive.
- * Look up all active/retired ciphertext variants without reading the other people. */
-export async function otherCompanyClaimsChannel(tx: Prisma.TransactionClient, workspaceId: string, companyId: string, channel: PersonalChannel) {
+/** Historical personal profiles in another company can corroborate the same
+ * reviewed mobile/profile. A shared mailbox or an unresolved owner stays ambiguous. */
+export async function otherCompanyClaimsChannel(tx: Prisma.TransactionClient, workspaceId: string,
+  companyId: string, channel: PersonalChannel, owner?: PersonObservation): Promise<boolean> {
   const values = encryptPiiCandidates(channel.value, { workspaceId, purpose: PII_PURPOSE.CONTACT_POINT_VALUE });
-  return !!await tx.contactPoint.findFirst({
+  const claims = await tx.contactPoint.findMany({
     where: { workspaceId, type: channel.type, value: { in: values }, contact: { companyId: { not: companyId } } },
-    select: { id: true },
+    select: { contactId: true, contact: { select: { companyId: true } } },
   });
+  for (const claim of claims) {
+    if (!owner || channel.type === 'email') return true;
+    const [prior] = await loadCompanyPeople(tx, workspaceId, claim.contact.companyId, claim.contactId);
+    if (!prior || !similarNames(prior.fullName, owner.fullName) ||
+        new Set([...registryIds(prior), ...registryIds(owner)]).size > 1 ||
+        !verifiedChannels(prior).some(point => sameChannel(point, channel))) return true;
+  }
+  return false;
 }

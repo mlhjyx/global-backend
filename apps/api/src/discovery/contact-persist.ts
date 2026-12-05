@@ -1,9 +1,8 @@
-import { randomUUID } from 'node:crypto';
 import { cleanDiscoveredContactTitle } from './providers/team-context-title';
 import { Prisma } from '@prisma/client';
 import { contactSuppressionKeys } from './identity';
 import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
-import { registryPointValues } from './person-binding';
+import { loadCompanyPeople, normalizedChannel, recordRegistryObservation, registryPointValues, similarNames } from './person-binding';
 import { resolvePersonIdentity, PersonResolveHit } from './person-identity';
 import { GENERIC_CONTACT_TITLE, type LawfulBasis, type ProviderContactRecord } from './provider-contract';
 import {
@@ -143,13 +142,16 @@ export async function persistDiscoveredContacts(
     currentSuppressions.filter((row) => row.type === 'domain').map((row) => row.value),
   );
 
+  const people = await loadCompanyPeople(tx, args.workspaceId, args.company.id);
   for (const candidate of args.contacts) {
     const title = cleanDiscoveredContactTitle(candidate.title, candidate.fullName);
     if (title?.toLowerCase() === GENERIC_CONTACT_TITLE) {
       skippedInvalid += 1;
       continue;
     }
-    const c = { ...candidate, title };
+    const c = { ...candidate, title,
+      phone: candidate.phone ? normalizedChannel('phone', candidate.phone) ?? candidate.phone : undefined,
+      linkedin: candidate.linkedin ? normalizedChannel('linkedin', candidate.linkedin) ?? candidate.linkedin : undefined };
     const email = c.email ? (canonicalizeSuppressionValue('email', c.email) ?? undefined) : undefined;
     // An adapter-provided email is a system-boundary input. If it is present but cannot be
     // canonicalized, fail closed for the whole candidate rather than materializing the named
@@ -181,6 +183,7 @@ export async function persistDiscoveredContacts(
     // externalIds（待办 3：CH officer id…）→ Tier 0 精确并（同一董事跨源/跨时间稳定命中）。
     const registryValues = registryPointValues(args.adapterKey, c.externalIds);
     const { hit: candidateHit, ambiguous } = await resolvePersonIdentity(tx, {
+      people,
       workspaceId: args.workspaceId,
       companyId: args.company.id,
       fullName: c.fullName,
@@ -191,30 +194,31 @@ export async function persistDiscoveredContacts(
       ],
       registryValues,
       published: !!safeSourceUrl(c.emailSourcePage ?? c.sourcePage) &&
-        ((args.adapterKey === 'decision_maker' && !!locked[0].domain && isCompanyWebsitePageUrl(c.emailSourcePage ?? c.sourcePage!, locked[0].domain)) ||
+        ((['decision_maker', 'public_web'].includes(args.adapterKey) && !!locked[0].domain && isCompanyWebsitePageUrl(c.emailSourcePage ?? c.sourcePage!, locked[0].domain)) ||
           (args.adapterKey === 'directory' && !!c.expectedContactId)),
     });
     // A pattern derived for a known roster row is enrichment of that row. It
     // is not a new observation of a person. Recheck the target inside the lock.
-    const inferredTarget = args.adapterKey === 'directory' && c.expectedContactId && !email &&
-      c.inferredEmail && !c.sourcePage ? await tx.canonicalContact.findFirst({
-        where: { id: c.expectedContactId, workspaceId: args.workspaceId, companyId: args.company.id },
-        select: { id: true },
-      }) : null;
-    const targetConflict = !!c.expectedContactId && !inferredTarget && candidateHit?.contactId !== c.expectedContactId;
-    if (targetConflict && !email && c.inferredEmail) {
+    const namesakes = c.expectedContactId ? people.filter(p => similarNames(c.fullName, p.fullName)) : [];
+    const target = namesakes.length === 1 && namesakes[0]?.id === c.expectedContactId ? namesakes[0] : null;
+    const rosterTarget = args.adapterKey === 'directory' && target &&
+      (!candidateHit || candidateHit.contactId === target.id) &&
+      ((email && safeSourceUrl(c.emailSourcePage ?? c.sourcePage)) || (!email && c.inferredEmail && !c.sourcePage)) &&
+      !target.contactPoints.some(p => p.type === 'email' && p.value !== email) &&
+      !people.some(p => p.id !== target.id && p.contactPoints.some(pt => pt.type === 'email' && pt.value === (email ?? c.inferredEmail)))
+      ? target : null;
+    if (c.expectedContactId && !rosterTarget) {
       skippedInvalid += 1;
       continue;
     }
-    const hit: PersonResolveHit | null = inferredTarget
-      ? { contactId: inferredTarget.id, matchRule: 'roster_target' } : targetConflict ? null : candidateHit;
+    const hit: PersonResolveHit | null = rosterTarget ? { contactId: rosterTarget.id, matchRule: 'roster_target' } : candidateHit;
     const scope = { workspaceId: args.workspaceId, purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY };
     const observation = observationKey(args, c, email);
     if (!hit && observation && await tx.canonicalContact.findFirst({
       where: { workspaceId: args.workspaceId, companyId: args.company.id,
         dedupeKey: { in: blindContactKeyCandidates(observation, scope) } }, select: { id: true },
     })) continue;
-    const contactId = inferredTarget ? inferredTarget.id : hit
+    const contactId = rosterTarget ? rosterTarget.id : hit
       ? await mergeIntoContact(tx, args, c, hit)
       : await createContact(tx, args, c, email, ambiguous);
 
@@ -256,6 +260,7 @@ export async function persistDiscoveredContacts(
             }
           : {}),
       });
+      if (p.type === 'external_id') await recordRegistryObservation(tx,args.workspaceId,contactId,p.value);
       // 收口⑥：field_evidence 是同一 PII 的第二副本——PII 值加密落库（确定性，与 contact_point 密文一致），
       // 并落 dataClass 分级（email 按职能/人名分 amber/red，phone/linkedin red）。
       const isPii = p.type === 'email' || p.type === 'phone' || p.type === 'linkedin';
@@ -312,7 +317,7 @@ export async function persistDiscoveredContacts(
         },
       });
     }
-    const inferred = !email && (!ambiguous || !!inferredTarget) && !targetConflict && c.inferredEmail && args.lawfulBasis
+    const inferred = !email && (!ambiguous || !!rosterTarget) && c.inferredEmail && args.lawfulBasis
       ? canonicalizeSuppressionValue('email', c.inferredEmail) : null;
     const inferredDomain = inferred ? canonicalizeSuppressionValue('domain', inferred.split('@')[1]) : null;
     let storedInference: string | undefined;
@@ -344,6 +349,12 @@ export async function persistDiscoveredContacts(
       email: email ?? storedInference,
       personalData: c.personalData,
     });
+    const [updated] = await loadCompanyPeople(tx, args.workspaceId, args.company.id, contactId);
+    if (updated) {
+      const index = people.findIndex(person => person.id === contactId);
+      if (index === -1) people.push(updated);
+      else people[index] = updated;
+    }
     if (hit?.contactId === contactId) merged += 1;
     else created += 1;
   }
@@ -429,9 +440,9 @@ async function maybeScheduleContactArticle14(
 }
 
 function observationKey(args: PersistDiscoveredContactsArgs, c: ProviderContactRecord, email?: string) {
-  return c.observationRef ? JSON.stringify(['observation/v1', args.company.id, args.adapterKey,
-      c.observationRef, c.externalId, c.fullName, email, c.title, c.phone, c.linkedin,
-      c.department, c.seniority, c.externalIds, c.emailSourcePage, c.buyingRole, c.isTargetRole, c.personalData]) : null;
+  return JSON.stringify(['observation/v1', args.company.id, args.adapterKey,
+      c.observationRef ?? c.sourcePage ?? c.externalId, c.externalId, c.fullName, email, c.title, c.phone, c.linkedin,
+      c.department, c.seniority, c.externalIds, c.emailSourcePage, c.buyingRole, c.isTargetRole, c.personalData]);
 }
 
 /** A fresh observation never upserts into a declined person's name or mailbox key. */
@@ -442,7 +453,7 @@ async function createContact(
   email: string | undefined,
   ambiguous: boolean,
 ): Promise<string> {
-  const dedupeKey = blindContactKey(observationKey(args, c, email) ?? randomUUID(), {
+  const dedupeKey = blindContactKey(observationKey(args, c, email), {
     workspaceId: args.workspaceId, purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY,
   });
   const contact = await tx.canonicalContact.create({

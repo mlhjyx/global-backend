@@ -10,6 +10,7 @@ export interface PersonResolveHit {
 }
 
 export async function resolvePersonIdentity(tx: Prisma.TransactionClient, input: {
+  people: Awaited<ReturnType<typeof loadCompanyPeople>>;
   workspaceId: string;
   companyId: string;
   fullName: string;
@@ -17,7 +18,7 @@ export async function resolvePersonIdentity(tx: Prisma.TransactionClient, input:
   published: boolean;
   registryValues: string[];
 }): Promise<{ hit: PersonResolveHit | null; ambiguous: boolean }> {
-  const people = await loadCompanyPeople(tx, input.workspaceId, input.companyId);
+  const people = input.people;
   const matches = new Map<string, PersonResolveHit['matchRule']>();
   const claimedBy = new Set<string>();
   for (const channel of input.channels) {
@@ -25,9 +26,8 @@ export async function resolvePersonIdentity(tx: Prisma.TransactionClient, input:
     owners.forEach(person => claimedBy.add(person.id));
     const [owner] = owners;
     if (!input.published || owners.length !== 1 || !owner ||
-        !similarNames(input.fullName, owner.fullName) ||
         !verifiedChannels(owner).some(p => sameChannel(p, channel))) continue;
-    if (!await otherCompanyClaimsChannel(tx, input.workspaceId, input.companyId, channel))
+    if (!await otherCompanyClaimsChannel(tx, input.workspaceId, input.companyId, channel, owner))
       matches.set(owner.id, `${channel.type}_exact`);
   }
   for (const person of people) {
