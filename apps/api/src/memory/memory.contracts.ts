@@ -58,7 +58,10 @@ const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export class MemoryPayloadError extends Error {
-  constructor(message: string) {
+  constructor(
+    message: string,
+    readonly code: 'INVALID_PAYLOAD' | 'INVALID_AGGREGATE' | 'PAYLOAD_TOO_LARGE' = 'INVALID_PAYLOAD',
+  ) {
     super(message);
     this.name = 'MemoryPayloadError';
   }
@@ -80,11 +83,13 @@ export interface RunCompletedPayload {
   costBasis: string;
   taskRef?: { taskId: string; taskRunId: string };
   stats: Record<string, unknown>;
+  truncated?: true;
 }
 
 export interface ResultsBackfilledPayload {
   scored: number;
   queues: Record<string, number>;
+  truncated?: true;
 }
 
 export interface OutreachOutcomeEpisodePayload {
@@ -183,7 +188,7 @@ const QUERY_RECEIPT_TOTALS = [
   'costCents',
 ] as const;
 
-/** Compact one stats value so a full query-receipt store cannot blow the 16KB cap. */
+/** Bound individual stats values before applying the episode-wide JSONB limit. */
 function compactStatsValue(value: unknown, depth: number): unknown {
   if (typeof value === 'string') {
     return value.length > 200 ? `${value.slice(0, 199)}…` : value;
@@ -336,6 +341,50 @@ export function parseLeadsScoredPayload(
     normalized[key] = value as number;
   }
   return { scored: object.scored as number, queues: normalized };
+}
+
+const DISCOVERY_SUMMARY_FIELDS = [
+  'pipelineMode', 'queriesTotal', 'queriesSucceeded', 'queriesFailed', 'rawCount',
+  'canonicalCount', 'fitEvaluated', 'fitFailed', 'fitTimedOut', 'fitUnjudged',
+  'fitExcluded', 'contactsCreated', 'contactsEnriched', 'watchesRegistered',
+] as const;
+const SCORED_QUEUES = ['recommended', 'needs_review', 'rejected', 'suppressed', 'sanctions_hold'] as const;
+
+/** Candidate display details have lower priority than stage and admission summaries. */
+export function* episodePayloadVariants(
+  payload: RunCompletedPayload | ResultsBackfilledPayload,
+): Generator<RunCompletedPayload | ResultsBackfilledPayload> {
+  yield payload;
+  if ('stats' in payload) {
+    const { stats } = payload;
+    const progress = record(stats.streaming);
+    if (progress && 'recentCandidates' in progress) {
+      const streaming = { ...progress };
+      delete streaming.recentCandidates;
+      yield { ...payload, stats: { ...stats, streaming }, truncated: true };
+    }
+
+    const summary: Record<string, unknown> = {};
+    for (const key of DISCOVERY_SUMMARY_FIELDS) {
+      const value = stats[key];
+      if (finiteNumber(value) || typeof value === 'string') summary[key] = value;
+    }
+    if (stats.perQuery !== undefined) summary.perQuery = stats.perQuery;
+    const fit = record(stats.fit);
+    if (fit) {
+      summary.fit = Object.fromEntries(
+        ['match', 'weak', 'mismatch'].filter((key) => finiteNumber(fit[key])).map((key) => [key, fit[key]]),
+      );
+    }
+    yield { ...payload, stats: summary, truncated: true };
+    return;
+  }
+
+  const queues: Record<string, number> = {};
+  for (const key of SCORED_QUEUES) {
+    if (payload.queues[key] !== undefined) queues[key] = payload.queues[key];
+  }
+  yield { ...payload, queues, truncated: true };
 }
 
 function containsRawEmailAddress(value: string): boolean {

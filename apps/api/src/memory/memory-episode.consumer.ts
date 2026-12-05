@@ -14,6 +14,7 @@ import {
 } from '../runtime/scoped-database-principal';
 import {
   buildProvenance,
+  episodePayloadVariants,
   MEMORY_EVENT_TYPES,
   MemoryPayloadError,
   MEMORY_WORKFLOW_DISCOVERY,
@@ -23,11 +24,60 @@ import {
   parseOutreachOutcomePayload,
   parseRunCompletedPayload,
   readMemoryConsumerConfig,
+  ResultsBackfilledPayload,
+  RunCompletedPayload,
 } from './memory.contracts';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DAY_MS = 86_400_000;
+const EPISODE_PAYLOAD_LIMIT_BYTES = 16_384;
+const MEMORY_FAILURE_SINK = 'memory_episode';
+
+function permanentEpisodeFailure(error: unknown): string | undefined {
+  if (error instanceof MemoryPayloadError) return error.code;
+  if (error instanceof Prisma.PrismaClientKnownRequestError) {
+    if (error.code === 'P2004' && error.message.includes('mem_run_episode_payload_size_check')) {
+      return 'PAYLOAD_TOO_LARGE';
+    }
+    if (['P2000', 'P2004', 'P2006', 'P2007', 'P2011'].includes(error.code)) {
+      return 'EPISODE_DATA_REJECTED';
+    }
+  }
+  if (error instanceof Prisma.PrismaClientUnknownRequestError) {
+    // Prisma 6 can surface PostgreSQL integrity errors without a Prisma code.
+    if (/PostgresError \{ code: "23514"/.test(error.message)) {
+      return error.message.includes('mem_run_episode_payload_size_check')
+        ? 'PAYLOAD_TOO_LARGE' : 'EPISODE_DATA_REJECTED';
+    }
+    if (/PostgresError \{ code: "(22001|23502)"/.test(error.message)) {
+      return 'EPISODE_DATA_REJECTED';
+    }
+  }
+  return undefined;
+}
+
+function safeErrorCode(error: unknown): string {
+  return error instanceof Prisma.PrismaClientKnownRequestError
+    ? error.code : 'UNCLASSIFIED_ERROR';
+}
+
+async function fitEpisodePayload(
+  tx: Prisma.TransactionClient,
+  payload: RunCompletedPayload | ResultsBackfilledPayload,
+): Promise<Prisma.InputJsonValue> {
+  for (const variant of episodePayloadVariants(payload)) {
+    // CHECK runs before TOAST. Measure the same JSONB representation PostgreSQL
+    // will check, including its structural overhead and UTF-8 byte lengths.
+    const [{ bytes }] = await tx.$queryRaw<Array<{ bytes: number }>>`
+      SELECT pg_column_size(${JSON.stringify(variant)}::jsonb) AS bytes
+    `;
+    if (bytes <= EPISODE_PAYLOAD_LIMIT_BYTES) {
+      return variant as unknown as Prisma.InputJsonValue;
+    }
+  }
+  throw new MemoryPayloadError('episode exceeds the JSONB limit after truncation', 'PAYLOAD_TOO_LARGE');
+}
 
 interface OutboxRow {
   id: bigint;
@@ -67,8 +117,9 @@ export interface MemoryConsumerRuntimeStatus {
  * for DiscoveryRunCompleted and LeadsScored, then writes mem_run_episode through
  * app_user + withWorkspace so RLS and the append-only grants apply. Disabled by
  * default (`MEMORY_LAYER_V0_ENABLED`); repeated scans are no-ops thanks to the
- * (workspace, workflow, run, phase) unique index. Outreach events arrive
- * through the relay and are deduplicated by (workspace, source event).
+ * (workspace, workflow, run, phase) unique index and terminal failure receipts.
+ * Outreach events arrive through the relay and are deduplicated by
+ * (workspace, source event).
  */
 @Injectable()
 export class MemoryEpisodeConsumer implements OnModuleInit, OnModuleDestroy {
@@ -162,7 +213,7 @@ export class MemoryEpisodeConsumer implements OnModuleInit, OnModuleDestroy {
         );
       }
     } catch (error: unknown) {
-      this.logger.error(`memory episode tick failed: ${String(error)}`);
+      this.logger.error(`memory episode tick failed (${safeErrorCode(error)})`);
     } finally {
       this.inFlight = false;
     }
@@ -218,22 +269,59 @@ export class MemoryEpisodeConsumer implements OnModuleInit, OnModuleDestroy {
         inserted += await this.handleEvent(event);
       } catch (error: unknown) {
         failed += 1;
-        this.logger.error(
-          `memory episode write failed for event ${event.eventId} (${event.eventType}): ${String(error)}`,
-        );
+        const reason = permanentEpisodeFailure(error);
+        const eventRef = `${event.eventId} (${event.eventType})`;
+        if (!reason) {
+          this.logger.error(`memory episode write failed for event ${eventRef}: ${safeErrorCode(error)}`);
+          continue;
+        }
+        try {
+          await this.recordPermanentFailure(event, reason);
+          this.logger.error(`memory episode permanently skipped event ${eventRef}: ${reason}`);
+        } catch (markerError: unknown) {
+          this.logger.error(
+            `memory episode could not record permanent failure for event ${eventRef}: ${reason}, ${safeErrorCode(markerError)}`,
+          );
+        }
       }
     }
     return { scanned: events.length, inserted, failed };
   }
 
   private async handleEvent(event: OutboxRow): Promise<number> {
-    if (event.eventType === 'DiscoveryRunCompleted') {
-      return this.handleRunCompleted(event);
-    }
-    if (event.eventType === 'LeadsScored') {
-      return this.handleLeadsScored(event);
-    }
-    return 0;
+    return this.prisma.withWorkspace(event.workspaceId, async (tx) => {
+      const failure = await tx.outboxDelivery.findUnique({
+        where: {
+          eventId_sink: {
+            eventId: event.eventId,
+            sink: MEMORY_FAILURE_SINK,
+          },
+        },
+        select: { id: true },
+      });
+      if (failure) return 0;
+      if (event.eventType === 'DiscoveryRunCompleted') return this.handleRunCompleted(tx, event);
+      if (event.eventType === 'LeadsScored') return this.handleLeadsScored(tx, event);
+      return 0;
+    });
+  }
+
+  private async recordPermanentFailure(event: OutboxRow, reason: string): Promise<void> {
+    // The source event can also feed SaaS. Its delivery to this consumer has
+    // its own sink and is recorded in a fresh transaction after rollback.
+    await this.prisma.withWorkspace(event.workspaceId, async (tx) => {
+      await tx.outboxDelivery.createMany({
+        data: {
+          workspaceId: event.workspaceId,
+          eventId: event.eventId,
+          sink: MEMORY_FAILURE_SINK,
+          status: 'DEAD',
+          attempts: 1,
+          lastError: reason,
+        },
+        skipDuplicates: true,
+      });
+    });
   }
 
   /** Relay entry point for the internal event, independent of the optional poller. */
@@ -287,103 +375,105 @@ export class MemoryEpisodeConsumer implements OnModuleInit, OnModuleDestroy {
     });
   }
 
-  private async handleRunCompleted(event: OutboxRow): Promise<number> {
+  private async handleRunCompleted(tx: Prisma.TransactionClient, event: OutboxRow): Promise<number> {
     if (!UUID_RE.test(event.aggregateId)) {
-      throw new Error('DiscoveryRunCompleted aggregateId is not a run UUID');
+      throw new MemoryPayloadError('DiscoveryRunCompleted aggregateId is not a run UUID', 'INVALID_AGGREGATE');
     }
     const payload = parseRunCompletedPayload(event.payload, event);
     const provenance = buildProvenance(event);
-    return this.prisma.withWorkspace(event.workspaceId, async (tx) => {
-      const run = await tx.discoveryRun.findUnique({
-        where: { id: event.aggregateId },
-        select: { id: true },
-      });
-      if (!run) return 0;
-      const result = await tx.memRunEpisode.createMany({
-        data: [
-          {
-            workspaceId: event.workspaceId,
-            workflowType: MEMORY_WORKFLOW_DISCOVERY,
-            runId: event.aggregateId,
-            phase: 'run_completed',
-            occurredAt: event.occurredAt,
-            sourceEventId: event.eventId,
-            payload: payload as unknown as Prisma.InputJsonValue,
-            provenance: provenance as unknown as Prisma.InputJsonValue,
-            privacyClassification: event.privacyClassification,
-          },
-        ],
-        skipDuplicates: true,
-      });
-      return result.count;
+    const run = await tx.discoveryRun.findUnique({
+      where: { id: event.aggregateId },
+      select: {
+        memEpisodes: {
+          where: { workflowType: MEMORY_WORKFLOW_DISCOVERY, phase: 'run_completed' },
+          select: { id: true },
+          take: 1,
+        },
+      },
     });
+    if (!run || run.memEpisodes.length > 0) return 0;
+    const fittedPayload = await fitEpisodePayload(tx, payload);
+    const result = await tx.memRunEpisode.createMany({
+      data: {
+        workspaceId: event.workspaceId,
+        workflowType: MEMORY_WORKFLOW_DISCOVERY,
+        runId: event.aggregateId,
+        phase: 'run_completed',
+        occurredAt: event.occurredAt,
+        sourceEventId: event.eventId,
+        payload: fittedPayload,
+        provenance: provenance as unknown as Prisma.InputJsonValue,
+        privacyClassification: event.privacyClassification,
+      },
+      skipDuplicates: true,
+    });
+    return result.count;
   }
 
-  private async handleLeadsScored(event: OutboxRow): Promise<number> {
+  private async handleLeadsScored(tx: Prisma.TransactionClient, event: OutboxRow): Promise<number> {
     const icpId = event.aggregateId;
     if (!UUID_RE.test(icpId)) {
-      throw new Error('LeadsScored aggregateId is not an ICP UUID');
+      throw new MemoryPayloadError('LeadsScored aggregateId is not an ICP UUID', 'INVALID_AGGREGATE');
     }
     const payload = parseLeadsScoredPayload(event.payload);
     const provenance = buildProvenance(event);
     const windowStart = new Date(
       event.occurredAt.getTime() - this.config.lookbackDays * DAY_MS,
     );
-    return this.prisma.withWorkspace(event.workspaceId, async (tx) => {
-      const runs = await tx.discoveryRun.findMany({
-        where: {
-          icpId,
-          completedAt: {
-            not: null,
-            lte: event.occurredAt,
-            gte: windowStart,
-          },
+    const runs = await tx.discoveryRun.findMany({
+      where: {
+        icpId,
+        completedAt: {
+          not: null,
+          lte: event.occurredAt,
+          gte: windowStart,
         },
-        select: { id: true },
-        orderBy: { completedAt: 'desc' },
-        take: 50,
-      });
-      if (runs.length === 0) return 0;
-      const runIds = runs.map((run) => run.id);
-      const [phaseOne, phaseTwo] = await Promise.all([
-        tx.memRunEpisode.findMany({
-          where: {
-            workflowType: MEMORY_WORKFLOW_DISCOVERY,
-            phase: 'run_completed',
-            runId: { in: runIds },
-          },
-          select: { runId: true },
-        }),
-        tx.memRunEpisode.findMany({
-          where: {
-            workflowType: MEMORY_WORKFLOW_DISCOVERY,
-            phase: 'results_backfilled',
-            runId: { in: runIds },
-          },
-          select: { runId: true },
-        }),
-      ]);
-      const hasPhaseOne = new Set(phaseOne.map((row) => row.runId));
-      const hasPhaseTwo = new Set(phaseTwo.map((row) => row.runId));
-      const candidates = runs.filter(
-        (run) => hasPhaseOne.has(run.id) && !hasPhaseTwo.has(run.id),
-      );
-      if (candidates.length === 0) return 0;
-      const result = await tx.memRunEpisode.createMany({
-        data: candidates.map((run) => ({
-          workspaceId: event.workspaceId,
-          workflowType: MEMORY_WORKFLOW_DISCOVERY,
-          runId: run.id,
-          phase: 'results_backfilled',
-          occurredAt: event.occurredAt,
-          sourceEventId: event.eventId,
-          payload: payload as unknown as Prisma.InputJsonValue,
-          provenance: provenance as unknown as Prisma.InputJsonValue,
-          privacyClassification: event.privacyClassification,
-        })),
-        skipDuplicates: true,
-      });
-      return result.count;
+      },
+      select: { id: true },
+      orderBy: { completedAt: 'desc' },
+      take: 50,
     });
+    if (runs.length === 0) return 0;
+    const runIds = runs.map((run) => run.id);
+    const [phaseOne, phaseTwo] = await Promise.all([
+      tx.memRunEpisode.findMany({
+        where: {
+          workflowType: MEMORY_WORKFLOW_DISCOVERY,
+          phase: 'run_completed',
+          runId: { in: runIds },
+        },
+        select: { runId: true },
+      }),
+      tx.memRunEpisode.findMany({
+        where: {
+          workflowType: MEMORY_WORKFLOW_DISCOVERY,
+          phase: 'results_backfilled',
+          runId: { in: runIds },
+        },
+        select: { runId: true },
+      }),
+    ]);
+    const hasPhaseOne = new Set(phaseOne.map((row) => row.runId));
+    const hasPhaseTwo = new Set(phaseTwo.map((row) => row.runId));
+    const candidates = runs.filter(
+      (run) => hasPhaseOne.has(run.id) && !hasPhaseTwo.has(run.id),
+    );
+    if (candidates.length === 0) return 0;
+    const fittedPayload = await fitEpisodePayload(tx, payload);
+    const result = await tx.memRunEpisode.createMany({
+      data: candidates.map((run) => ({
+        workspaceId: event.workspaceId,
+        workflowType: MEMORY_WORKFLOW_DISCOVERY,
+        runId: run.id,
+        phase: 'results_backfilled',
+        occurredAt: event.occurredAt,
+        sourceEventId: event.eventId,
+        payload: fittedPayload,
+        provenance: provenance as unknown as Prisma.InputJsonValue,
+        privacyClassification: event.privacyClassification,
+      })),
+      skipDuplicates: true,
+    });
+    return result.count;
   }
 }
