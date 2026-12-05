@@ -94,8 +94,20 @@ function hostMatches(host: string, pattern: string): boolean {
   return normalizedHost === normalizedPattern;
 }
 
-export function hostAllowed(host: string, allowedHosts: readonly string[]): boolean {
-  return allowedHosts.some((pattern) => hostMatches(host, pattern));
+function defaultHttpPort(url: URL): string {
+  return url.protocol === 'https:' ? '443' : '80';
+}
+
+export function channelUrlPort(url: URL): string {
+  return url.port || defaultHttpPort(url);
+}
+
+export function hostAllowed(url: URL, allowedHosts: readonly string[]): boolean {
+  const port = channelUrlPort(url);
+  return allowedHosts.some((pattern) => {
+    const [hostname, allowedPort = defaultHttpPort(url), extra] = pattern.split(':');
+    return hostname !== undefined && extra === undefined && allowedPort === port && hostMatches(url.hostname, hostname);
+  });
 }
 
 function validateCrawlManifest(
@@ -111,12 +123,12 @@ function validateCrawlManifest(
       issues.push({ path: '/crawl/list/url', message: 'crawl.list.url must be a valid https URL' });
     }
     if (parsed) {
-      if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.hash) {
+      if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.hash || parsed.port) {
         issues.push({
           path: '/crawl/list/url',
-          message: 'crawl.list.url must use https without credentials or fragments',
+          message: 'crawl.list.url must use the default https port without credentials or fragments',
         });
-      } else if (!hostAllowed(parsed.hostname, manifest.transport.allowedHosts ?? [])) {
+      } else if (!hostAllowed(parsed, manifest.transport.allowedHosts ?? [])) {
         issues.push({
           path: '/crawl/list/url',
           message: `crawl.list.url host ${parsed.hostname} must be covered by allowedHosts`,
@@ -153,12 +165,15 @@ export function parseChannelManifest(raw: unknown): ChannelManifestDocument {
   const manifest = structuredClone(raw) as ChannelManifestDocument;
   const issues: ChannelManifestIssue[] = [];
 
-  const baseUrlHost = new URL(manifest.transport.baseUrl).hostname;
-  if (!manifest.transport.allowedHosts || manifest.transport.allowedHosts.length === 0) {
-    manifest.transport.allowedHosts = [baseUrlHost];
+  const baseUrl = URL.parse(manifest.transport.baseUrl);
+  if (!baseUrl || baseUrl.protocol !== 'https:' || baseUrl.username || baseUrl.password || baseUrl.hash) {
+    throw new ChannelManifestError([{ path: '/transport/baseUrl', message: 'baseUrl must use https without credentials or fragments' }]);
   }
-  if (!hostAllowed(baseUrlHost, manifest.transport.allowedHosts)) {
-    issues.push({ path: '/transport/allowedHosts', message: `baseUrl host ${baseUrlHost} must be covered by allowedHosts` });
+  if (!manifest.transport.allowedHosts || manifest.transport.allowedHosts.length === 0) {
+    manifest.transport.allowedHosts = [baseUrl.hostname];
+  }
+  if (!hostAllowed(baseUrl, manifest.transport.allowedHosts)) {
+    issues.push({ path: '/transport/allowedHosts', message: `baseUrl host and port ${baseUrl.host} must be covered by allowedHosts` });
   }
   manifest.transport.method ??= 'GET';
   manifest.transport.timeoutMs ??= 15_000;

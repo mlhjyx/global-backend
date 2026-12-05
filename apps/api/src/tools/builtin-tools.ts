@@ -248,6 +248,7 @@ const SOCIAL_FETCH_UA = "Mozilla/5.0 (compatible; GlobalBot/1.0; contact-discove
 
 /** social.fetch 允许的主机：Wayback（availability API 与快照）+ LinkedIn/Xing 公开个人页（D1 例外域）。 */
 function isSocialFetchTarget(url: URL): boolean {
+  if (url.port) return false;
   const host = url.hostname.replace(/\.$/u, "").toLowerCase();
   if (host === "archive.org" && url.pathname.startsWith("/wayback/")) return true;
   if (host === "web.archive.org" && url.pathname.startsWith("/web/")) return true;
@@ -334,6 +335,9 @@ export const socialFetchTool: Tool<
           signal: ctx.signal,
           authorizeExternalAction: ctx.authorizeExternalAction,
           beforePhysicalWire: ctx.beforePhysicalWire,
+          beforeRedirect: async (nextUrl) => {
+            if (new URL(nextUrl).port) throw new EgressBlockedError('invalid_port');
+          },
         },
       );
       const text = durablePageText(response.body.toString("utf8"), maxChars);

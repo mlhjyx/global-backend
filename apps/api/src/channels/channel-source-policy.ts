@@ -34,7 +34,7 @@ export const CHANNEL_SOURCE_TYPE_BY_CATEGORY: Readonly<Record<string, string>> =
   other: 'news',
 });
 
-const CONCRETE_HOST = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/u;
+const CONCRETE_HOST = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[1-9][0-9]{0,4})?$/u;
 
 function hostMatchesPattern(host: string, pattern: string): boolean {
   if (pattern.startsWith('*.')) {
@@ -50,14 +50,14 @@ export function isOfficialSourceHost(host: string): boolean {
 }
 
 export function isConcreteHost(host: string): boolean {
-  return CONCRETE_HOST.test(host) && !host.includes('*');
+  return CONCRETE_HOST.test(host);
 }
 
 function policyDomain(host: string): string {
-  return host.toLowerCase().replace(/^www\./u, '');
+  return host.toLowerCase().replace(/:[0-9]+$/u, '').replace(/^www\./u, '');
 }
 
-/** host → source_policy.domain（小写、去 www）。 */
+/** host[:port] → source_policy.domain（小写、去端口和 www）。 */
 export function sourcePolicyDomain(host: string): string {
   return policyDomain(host);
 }

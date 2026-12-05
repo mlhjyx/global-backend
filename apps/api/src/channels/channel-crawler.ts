@@ -64,7 +64,7 @@ function manifestAllowsUrl(raw: string, allowedHosts: readonly string[] | undefi
   if (!allowedHosts) return true;
   const url = URL.parse(raw);
   return Boolean(url && url.protocol === 'https:' && !url.port && !url.username && !url.password &&
-    hostAllowed(url.hostname, allowedHosts));
+    hostAllowed(url, allowedHosts));
 }
 
 function absolutize(href: string | null, base: string): string | null {
