@@ -499,6 +499,7 @@ async function executePdfDocumentFetch(
   input: Crawl4aiFetchInput,
   ctx: ToolContext,
   dependencies: Crawl4aiFetchToolDependencies,
+  checkDirectoryRobots?: (url: string) => Promise<boolean>,
 ): Promise<ToolResult<Crawl4aiFetchOutput>> {
   if (input.exactHtml === true || input.profileTextRevision) {
     return emptyCrawl4aiFetchResult(input.url);
@@ -509,6 +510,7 @@ async function executePdfDocumentFetch(
       workspaceId: ctx.workspaceId,
       extractPdf: dependencies.extractPdf ?? extractPdfMarkdownWithDocling,
       checkRedirectAllowed: async finalUrl => {
+        if (checkDirectoryRobots) return checkDirectoryRobots(finalUrl);
         if (!ctx.admitPageNavigation) return false;
         await ctx.admitPageNavigation(finalUrl);
         return dependencies.isAllowedByRobots(finalUrl, {
@@ -525,10 +527,17 @@ async function executePdfDocumentFetch(
         beforePhysicalWire: ctx.beforePhysicalWire,
       },
     });
+    ctx.directoryPage?.onFetch(page
+      ? { status: 'page', reason: 'pdf', url: input.url }
+      : { status: 'empty', reason: 'pdf_empty', url: input.url });
     return page ? httpFirstCrawlResult(input, page, false) : emptyCrawl4aiFetchResult(input.url, true);
   } catch (error) {
-    if (error instanceof RobotsRedirectBlockedError) return emptyCrawl4aiFetchResult(input.url);
+    if (error instanceof RobotsRedirectBlockedError) {
+      // The directory redirect gate already reported the decision for the admitted source.
+      return emptyCrawl4aiFetchResult(input.url);
+    }
     if (isHttpFirstFatalError(error)) throw error;
+    ctx.directoryPage?.onFetch({ status: 'error', reason: 'broker_error', url: input.url });
     return emptyCrawl4aiFetchResult(input.url, true);
   }
 }
@@ -690,10 +699,41 @@ export function createCrawl4aiFetchTool(
 
       const scope = ctx.publicHttpScope ?? new PublicHttpScope(ctx.workspaceId, ctx.taskContractId ?? 'crawl4ai.fetch');
       let sitemapRoots: readonly string[] = [];
-      const checkRobots = (url: string) => dependencies.isAllowedByRobots(url, {
-        onSitemaps: roots => { if (canonicalPageUrl(url) === canonicalPageUrl(input.url)) sitemapRoots = roots; },
-        scope, throwOnGuardFailure: true, reserveDelay: ctx.reserveRobotsDelay, authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
-      });
+      const directoryPage = ctx.taskContractId === 'discovery.extract_list' ? ctx.directoryPage : undefined;
+      const checkRobots = async (url: string, pdfRedirect = false) => {
+        if (directoryPage && (!directoryPage.admit(url) || (pdfRedirect && !ctx.admitPageNavigation))) {
+          directoryPage.onFetch({ status: 'denied', reason: url === input.url ? 'policy' : 'redirect_scope', url: input.url });
+          return false;
+        }
+        if (directoryPage && pdfRedirect) await ctx.admitPageNavigation!(url);
+        let allowedByRules = false;
+        const allowed = await dependencies.isAllowedByRobots(url, {
+          onSitemaps: roots => { if (canonicalPageUrl(url) === canonicalPageUrl(input.url)) sitemapRoots = roots; },
+          scope, throwOnGuardFailure: true, reserveDelay: ctx.reserveRobotsDelay, authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
+          ...(directoryPage ? {
+            directoryCooldown: ctx.directoryRobotsCooldown,
+            admitDirectoryRedirect: async next => {
+              if (!ctx.admitPageNavigation || !directoryPage.admit(next)) return false;
+              await ctx.admitPageNavigation(next);
+              return true;
+            },
+            onDirectoryDecision: decision => {
+              allowedByRules = decision.decision === 'allowed';
+              directoryPage.onRobots(decision);
+            },
+            beforePhysicalWire: async () => {
+              await ctx.beforeDirectoryRobotsWire?.();
+              await ctx.beforePhysicalWire?.();
+            },
+          } : {}),
+        });
+        if (directoryPage && !allowed) {
+          directoryPage.onFetch(allowedByRules
+            ? { status: 'error', reason: 'rate_limit', url }
+            : { status: 'denied', reason: 'robots', url });
+        }
+        return allowed;
+      };
       if ((input.contactCacheOnly || isPdfDocumentUrl(input.url)) && !(await checkRobots(input.url))) {
         ctx.signal?.throwIfAborted();
         // robots 禁抓 → 合规放弃（不换 UA）。返回空文本，不计失败。
@@ -711,7 +751,7 @@ export function createCrawl4aiFetchTool(
         return { data: { url: input.url, text, contentHash: hash(text) }, costCents: 0 };
       }
       if (isPdfDocumentUrl(input.url)) {
-        return executePdfDocumentFetch(input, ctx, dependencies);
+        return executePdfDocumentFetch(input, ctx, dependencies, directoryPage ? url => checkRobots(url, true) : undefined);
       }
       // Static evidence and explicit denials are terminal. Only an admitted JS shell may render.
       const exact = input.exactHtml === true;
@@ -782,6 +822,15 @@ export function createCrawl4aiFetchTool(
           throw error;
         });
         if (gateFailure) throw gateFailure.error;
+        if (result && (result.kind !== 'denied' || result.reason !== 'robots')) {
+          directoryPage?.onFetch({
+            status: result.kind,
+            reason: result.kind === 'page' ? 'read' : result.kind === 'cancelled' ? 'cancelled' : result.reason,
+            url: result.canonicalUrl,
+            ...('status' in result ? { httpStatus: result.status } : {}),
+          });
+        }
+        if (pdfNotRenderable) directoryPage?.onFetch({ status: 'empty', reason: 'pdf_empty', url: input.url });
         ctx.signal?.throwIfAborted();
         if (result?.kind === 'denied' && result.cause) throw result.cause;
         if (input.sellerEvidence === 1 && result?.kind === 'denied') {
@@ -795,7 +844,10 @@ export function createCrawl4aiFetchTool(
       }
       // Exact provenance must never fall back to the renderer (or a cached redirect).
       if (exact) return { data: { url: input.url, text: "", contentHash: "" }, costCents: 0 };
-      if (!evidenceRenderEnabled()) return emptyCrawl4aiFetchResult(input.url);
+      if (!evidenceRenderEnabled()) {
+        directoryPage?.onFetch({ status: 'empty', reason: 'render_disabled', url: renderUrl });
+        return emptyCrawl4aiFetchResult(input.url);
+      }
       await ctx.admitPageNavigation?.(renderUrl);
       if (!await checkRobots(renderUrl)) {
         ctx.signal?.throwIfAborted();
@@ -833,12 +885,13 @@ export function createCrawl4aiFetchTool(
           renderUrl,
           () => assertToolExternalActionAuthorized(ctx),
           undefined, ctx.beforePhysicalWire, undefined,
-          ctx.workspaceId, undefined, ctx.signal, 17_000,
+          ctx.workspaceId, undefined, ctx.signal, 17_000, Boolean(directoryPage),
         );
       let r: Awaited<ReturnType<typeof invokeRender>>;
       try {
         r = await invokeRender();
       } catch (error) {
+        directoryPage?.onFetch({ status: 'error', reason: 'render_failed', url: renderUrl });
         if (isDegradableWorkspaceCrawlTimeout(error, ctx)) {
           return { data: { url: input.url, text: "", contentHash: "" }, costCents: 0, degraded: true };
         }
@@ -851,6 +904,9 @@ export function createCrawl4aiFetchTool(
         console.log(`[crawl4ai.fetch] ${hostForLog(input.url)}: ${withheld.size} rendered-only address(es) withheld (Cloudflare-obfuscated on the raw page)`);
       }
       const text = rendered.slice(0, boundedCrawl4aiFetchChars(input.maxChars));
+      directoryPage?.onFetch(text.trim()
+        ? { status: 'page', reason: 'rendered', url: renderUrl }
+        : { status: 'empty', reason: 'render_empty', url: renderUrl });
       if (Buffer.byteLength(text, "utf8") > MAX_CRAWL4AI_FETCH_ARTIFACT_BYTES) {
         throw new Error("CRAWL4AI_FETCH_RESULT_TOO_LARGE");
       }

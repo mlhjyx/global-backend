@@ -13,7 +13,7 @@ import { resolveDiscoveryCrawlProfile } from '../discovery/discovery-crawl-subje
 import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import { CUSTOMER_COMMAND_VERSION, type CustomerCommand } from './customer-command';
 import type { ManufacturerNetworkExecutionSnapshot } from '../discovery/manufacturer-network-execution';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { scopeRunProjectEvidence } from '../discovery/website-profile/run-project-page';
 import { mergeRun2JudgedCompanyIds } from './discovery-run2-helpers';
 import { persistEnrichmentCompanySignals } from '../signals/enrichment-signal-projection';
@@ -105,6 +105,7 @@ import {
 } from '../durable-results/domain-ack-consumer-bindings';
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
 import {
+  governingPolicy,
   prepareRawSourceBatch,
   rawSourceIngestLimits,
   reconcileRawSourceBatch,
@@ -132,8 +133,9 @@ import {
 import { mergeDiscoveryQueryDiagnostics } from '../discovery/discovery-query-diagnostics';
 import { recordStreamingL0QuerySettlement } from '../discovery/streaming/streaming-progress';
 import {
-  persistDiscoveryProviderResults, type RawResultDisposition,
+  persistDirectoryPageAttempts, persistDiscoveryProviderResults, type RawResultDisposition,
 } from '../discovery/discovery-provider-result-diagnostics';
+import { directoryPageReceiptsEnabled, type DirectoryPageReceipt } from '../discovery/directory-page-receipts';
 import { discoveryV3WatchdogReason, finalizeDiscoveryV3 } from '../discovery/discovery-v3-terminal';
 import {
   finalizeDiscoveryRunStats,
@@ -1103,11 +1105,14 @@ export function createDiscoveryActivities(deps: {
       };
       // Source Registry（DAT-011）：SUSPENDED 的域名列入黑名单，适配器抓取前跳过。
       // source_policy 是无 RLS 的平台治理表（app_user 有 SELECT）→ 直接读。
+      const captureDirectoryPages = directoryPageReceiptsEnabled() && adapters.some(adapter => adapter.key === 'directory');
+      const directoryPages: DirectoryPageReceipt[] = [];
       const sourcePolicies = await deps.prisma.sourcePolicy.findMany({
         select: {
           id: true,
           domain: true,
           retentionDays: true,
+          ...(captureDirectoryPages ? { crawlDelayMs: true } : {}),
           reviewStatus: true,
           allowedPurpose: true,
           updatedAt: true,
@@ -1216,6 +1221,18 @@ export function createDiscoveryActivities(deps: {
             });
           })
         : undefined;
+      const directoryPolicyFor = (url: string) => {
+        const hostname = URL.parse(url)?.hostname.replace(/^www\./u, '') ?? null;
+        return governingPolicy({ host: hostname, hostname }, 'directory', undefined, sourcePolicies) as
+          (typeof sourcePolicies)[number] | undefined;
+      };
+      const directoryAttempt = captureDirectoryPages ? randomUUID() : undefined;
+      const persistPages = (dispositions?: readonly RawResultDisposition[]) => directoryAttempt
+        ? persistDirectoryPageAttempts(deps.prisma, {
+            workspaceId: args.workspaceId, runId: args.runId, queryOrdinal: receiptIdentity.queryOrdinal,
+            attemptId: directoryAttempt,
+          }, directoryPages, dispositions, url => directoryPolicyFor(url)?.retentionDays)
+        : undefined;
       const dispatched: PromiseSettledResult<ProviderExecution>[] = await Promise.allSettled(
         adapters.map(a => withAcquisitionTarget({ source: a.key }, async () => {
           const companiesHouse = a.key === 'companies_house_registry';
@@ -1249,6 +1266,10 @@ export function createDiscoveryActivities(deps: {
               ? { maxGooglePlacesDiscoverQueries: placesBudget.maxDiscoverQueries }
               : {}),
             sourcePolicyCheck: directorySourcePolicyCheck(sourcePolicies),
+            ...(captureDirectoryPages && a.key === 'directory' ? {
+              onDirectoryPageReceipt: (page: DirectoryPageReceipt) => directoryPages.push(page),
+              directoryCrawlDelayMs: (url: string) => directoryPolicyFor(url)?.crawlDelayMs ?? 0,
+            } : {}),
             remainingQueryMs: () => activity?.cancellationSignal.aborted
               ? 0
               : Math.min(queryDeadlineMs - clock(), lease.slackMs()),
@@ -1270,25 +1291,30 @@ export function createDiscoveryActivities(deps: {
       const settled: PromiseSettledResult<ProviderExecution>[] = dispatched.map((result, index) =>
         lostProviders.includes(index) ? unreplayableProviderExecution(adapters[index]!) : result,
       );
-      for (const result of settled) {
-        if (result.status === 'rejected' && isExecutionControlError(result.reason)) {
-          // UNKNOWN physical-call/ACK state is a control failure: throw it and
-          // never issue another provider wire from this Activity. An unavailable model
-          // upstream makes the next attempt wait instead of retrying within seconds, or start
-          // past the query deadline when the lease cannot hold the wait.
-          throw withLeaseAwareQueryRetryDelay(result.reason, lease);
+      try {
+        for (const result of settled) {
+          if (result.status === 'rejected' && isExecutionControlError(result.reason)) {
+            // UNKNOWN physical-call/ACK state is a control failure: throw it and
+            // never issue another provider wire from this Activity. An unavailable model
+            // upstream makes the next attempt wait instead of retrying within seconds, or start
+            // past the query deadline when the lease cannot hold the wait.
+            throw withLeaseAwareQueryRetryDelay(result.reason, lease);
+          }
+          if (result.status !== 'fulfilled') {
+            logRejectedDiscoveryProvider(result.reason);
+            continue;
+          }
+          assertProductDiscoveryProvenance({ providerKey: result.value.key });
+          for (const record of result.value.r.records) {
+            assertProductDiscoveryProvenance({
+              providerKey: result.value.key,
+              license: record.license,
+            });
+          }
         }
-        if (result.status !== 'fulfilled') {
-          logRejectedDiscoveryProvider(result.reason);
-          continue;
-        }
-        assertProductDiscoveryProvenance({ providerKey: result.value.key });
-        for (const record of result.value.r.records) {
-          assertProductDiscoveryProvenance({
-            providerKey: result.value.key,
-            license: record.license,
-          });
-        }
+      } catch (error) {
+        await persistPages();
+        throw error;
       }
       const modelExtractions = sumModelExtractions(
         settled.map((item) =>
@@ -1391,6 +1417,7 @@ export function createDiscoveryActivities(deps: {
             dispositions.push({
               rawRecordId: receipt.id,
               rawInserted: receipt.inserted,
+              ...(captureDirectoryPages && key === 'directory' ? { ingestStatus: row.ingestStatus } : {}),
               ruleCode: row.dispositionCode ?? (receipt.inserted ? null : 'RAW_DUPLICATE'),
               expiresAt: row.expiresAt,
             });
@@ -1485,7 +1512,11 @@ export function createDiscoveryActivities(deps: {
           SELECT public.record_discovery_query_operation_ack_v2(${admission.claimId}::uuid)
         `;
         return { ...executionResult(receipt), ...completion };
-      }, DISCOVERY_RAW_INGEST_TX_OPTIONS);
+      }, DISCOVERY_RAW_INGEST_TX_OPTIONS).catch(async error => {
+        await persistPages();
+        throw error;
+      });
+      await persistPages(captures.find(capture => capture.providerKey === 'directory')?.dispositions);
       await persistDiscoveryProviderResults(deps.prisma, {
         workspaceId: args.workspaceId, runId: args.runId, queryOrdinal: receiptIdentity.queryOrdinal, sourceClass,
       }, captures);

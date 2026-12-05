@@ -1,5 +1,11 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { createHash, randomUUID } from 'node:crypto';
+import {
+  DIRECTORY_ROBOTS_DEFERRED_REASONS,
+  DIRECTORY_ROBOTS_MAX_BACKOFF_MS,
+  type DirectoryRobotsCooldown,
+  type DirectoryRobotsFailure,
+} from '../adapters/directory-robots-policy';
 import type { RateLimitPriority, RateLimitSpec, RateLimitStore } from './rate-limiter';
 
 export interface RedisScriptClient {
@@ -259,6 +265,28 @@ redis.call('SET', KEYS[1], assigned_at + delay_ms, 'PX', math.max(delay_ms * 4, 
 return wait_ms
 `;
 
+// Retain the failure count for an hour after the cooldown so another worker can back off again.
+const DIRECTORY_ROBOTS_COOLDOWN_SCRIPT = `
+local clock = redis.call('TIME')
+local now = clock[1] * 1000 + math.floor(clock[2] / 1000)
+local operation = ARGV[1]
+local raw = redis.call('GET', KEYS[1])
+local existing = raw and cjson.decode(raw) or {0, 0, '', '', 0}
+local function observed(state)
+  return {now, state[1], state[2], state[3], state[4], state[5]}
+end
+if operation == 'set' then
+  local duration = tonumber(ARGV[2])
+  if existing[1] >= now + duration then return observed(existing) end
+  local next_state = {now + duration, tonumber(ARGV[3]), ARGV[4], ARGV[5], tonumber(ARGV[6])}
+  redis.call('PSETEX', KEYS[1], duration + tonumber(ARGV[7]), cjson.encode(next_state))
+  return observed(next_state)
+end
+if existing[1] > now then return observed(existing) end
+if operation == 'clear' then redis.call('DEL', KEYS[1]) end
+return {now, 0, existing[2], '', '', 0}
+`;
+
 function invalidProtocolResponse(message = REDIS_PROTOCOL_INVALID_MESSAGE): RateLimitStoreUnavailableError {
   return new RateLimitStoreUnavailableError(message);
 }
@@ -395,7 +423,7 @@ export class RedisRateLimitStore implements RateLimitStore {
     toolId: string,
     spec: RateLimitSpec,
     started: number,
-    scope: 'workspace' | 'global',
+    scope: 'workspace' | 'global' | 'domain',
     queue?: { id: string; group: string; priority?: RateLimitPriority },
     signal?: AbortSignal,
   ): Promise<() => Promise<void>> {
@@ -528,13 +556,57 @@ export class RedisRateLimitStore implements RateLimitStore {
     };
   }
 
+  async acquireDirectoryDomain(domain: string, signal?: AbortSignal): Promise<() => Promise<void>> {
+    return this.acquireBucket(`${this.namespace}:directory-domain`, normalizedDomain(domain),
+      // This bucket owns concurrency. The existing domain-delay key owns pacing.
+      { rps: 1_000, concurrency: 1 }, this.now(), 'domain', undefined, signal);
+  }
+
+  private async directoryRobotsCooldownState(
+    origin: string, operation: 'read' | 'clear' | 'set', durationMs = 0, failure?: DirectoryRobotsFailure,
+  ): ReturnType<DirectoryRobotsCooldown['get']> {
+    try {
+      const raw = await this.client.eval(DIRECTORY_ROBOTS_COOLDOWN_SCRIPT, 1,
+        `${this.namespace}:directory-robots:v2:${origin}`, operation, durationMs,
+        failure?.failureCount ?? 0, failure?.decision ?? '', failure?.reason ?? '',
+        failure?.httpStatus ?? 0, DIRECTORY_ROBOTS_MAX_BACKOFF_MS);
+      if (!Array.isArray(raw) || raw.length !== 6) throw invalidProtocolResponse();
+      const [serverTime, retryAt, failureCount, decision, reason, status] = raw;
+      if (!Number.isSafeInteger(serverTime) || serverTime <= 0 || !Number.isSafeInteger(retryAt) || retryAt < 0 ||
+          !Number.isInteger(failureCount) || failureCount < 0 || failureCount > 3) throw invalidProtocolResponse();
+      if (retryAt === 0) return { failureCount, serverTime };
+      const httpStatus = Number.isInteger(status) && status >= 100 && status <= 599 ? status as number : undefined;
+      const facts = { failureCount, retryAt, ...(httpStatus !== undefined ? { httpStatus } : {}) };
+      if (decision === 'denied' && reason === 'retry_after_limit') {
+        return { failureCount, serverTime, active: { ...facts, decision, reason } };
+      }
+      const deferredReason = DIRECTORY_ROBOTS_DEFERRED_REASONS.find(candidate => candidate === reason);
+      if (decision === 'deferred' && deferredReason) {
+        return { failureCount, serverTime, active: { ...facts, decision, reason: deferredReason } };
+      }
+      throw invalidProtocolResponse();
+    } catch {
+      throw new RateLimitStoreUnavailableError('Redis directory robots cooldown unavailable');
+    }
+  }
+
+  readonly directoryRobotsCooldown: DirectoryRobotsCooldown = {
+    get: origin => this.directoryRobotsCooldownState(origin, 'read'),
+    set: async (origin, durationMs, failure) => {
+      if (!Number.isSafeInteger(durationMs) || durationMs < 1 || durationMs > DIRECTORY_ROBOTS_MAX_BACKOFF_MS) {
+        throw new TypeError('invalid directory robots cooldown duration');
+      }
+      const { active } = await this.directoryRobotsCooldownState(origin, 'set', durationMs, failure);
+      if (!active) throw invalidProtocolResponse();
+      return active;
+    },
+    clearExpired: async origin => (await this.directoryRobotsCooldownState(origin, 'clear')).active,
+  };
+
   async respectDomainDelay(domain: string, delayMs: number, _nowMs?: number, signal?: AbortSignal): Promise<void> {
     if (!delayMs) return;
     if (!Number.isSafeInteger(delayMs) || delayMs < 0) throw new TypeError('delayMs must be a non-negative integer');
-    const normalized = domain.trim().toLowerCase();
-    if (!normalized || normalized.length > 253 || !/^[a-z0-9.-]+$/u.test(normalized)) {
-      throw new TypeError('invalid rate-limit domain');
-    }
+    const normalized = normalizedDomain(domain);
     let wait: unknown;
     try {
       wait = await this.client.eval(
@@ -553,4 +625,12 @@ export class RedisRateLimitStore implements RateLimitStore {
     }
     if (waitMs > 0) await this.sleep(waitMs, signal);
   }
+}
+
+function normalizedDomain(domain: string): string {
+  const value = domain.trim().toLowerCase();
+  if (!value || value.length > 253 || !/^[a-z0-9.-]+$/u.test(value)) {
+    throw new TypeError('invalid rate-limit domain');
+  }
+  return value;
 }

@@ -3,6 +3,8 @@ import type { PrismaService } from '../prisma/prisma.service';
 import { canonicalDomain } from './canonical-domain';
 import type { DiscoveryProviderResultItem, DiscoveryResult } from './provider-contract';
 import { isProviderCompanyName } from './raw-source-provider-normalizer';
+import { MAX_DIRECTORY_PAGE_ATTEMPTS, type DirectoryPageReceipt } from './directory-page-receipts';
+import type { PreparedRawSourceRow } from './raw-source-ingestion';
 import { CH_COMPANY_SEARCH_URL } from '../adapters/companies-house';
 
 const DAY_MS = 86_400_000;
@@ -13,6 +15,7 @@ export interface RawResultDisposition {
   readonly rawInserted: boolean;
   readonly ruleCode: string | null;
   readonly expiresAt?: Date;
+  readonly ingestStatus?: PreparedRawSourceRow['ingestStatus'];
 }
 
 interface ProviderCaptureInput {
@@ -116,6 +119,47 @@ export async function persistDiscoveryProviderResults(
   } catch {
     // Never log database error arguments or provider data. This is a separate transaction.
     console.warn(`[discovery-provider-results] capture failed query=${query.queryOrdinal} providers=${providers.length} items=${itemCount}`);
+  }
+}
+
+/** Preserve physical attempts even when the query has no committed provider result. */
+export async function persistDirectoryPageAttempts(
+  prisma: Pick<PrismaService, 'withWorkspace'>,
+  scope: { workspaceId: string; runId: string; queryOrdinal: number; attemptId: string },
+  pages: readonly DirectoryPageReceipt[],
+  dispositions: readonly RawResultDisposition[] | undefined,
+  retentionDaysFor: (url: string) => number | undefined,
+): Promise<void> {
+  if (!pages.length) return;
+  const capturedAt = new Date();
+  const data = pages.slice(0, MAX_DIRECTORY_PAGE_ATTEMPTS).map(({ ordinal, recordIndexes, ...receipt }) => {
+    const counts = { accepted: 0, rejected: 0, quarantined: 0, duplicate: 0 };
+    for (const index of recordIndexes ?? []) {
+      const raw = dispositions?.[index];
+      if (!raw) continue;
+      if (!raw.rawInserted) counts.duplicate += 1;
+      else if (raw.ingestStatus === 'ACCEPTED') counts.accepted += 1;
+      else if (raw.ingestStatus === 'REJECTED') counts.rejected += 1;
+      else if (raw.ingestStatus === 'QUARANTINED') counts.quarantined += 1;
+    }
+    const expiresAt = new Date(capturedAt.getTime() + Math.min(14,
+      receipt.url ? Math.max(1, retentionDaysFor(receipt.url) ?? 1) : 1,
+      receipt.canonicalUrl ? Math.max(1, retentionDaysFor(receipt.canonicalUrl) ?? 1) : 14,
+    ) * DAY_MS);
+    return {
+      ...scope,
+      pageOrdinal: ordinal,
+      capturedAt,
+      expiresAt,
+      receipt: { version: 1, ...receipt, raw: dispositions === undefined ? null : counts },
+    };
+  });
+  try {
+    await prisma.withWorkspace(scope.workspaceId, async tx => {
+      await tx.directoryPageAttempt.createMany({ data, skipDuplicates: true });
+    }, { maxWait: 1000, timeout: 5000 });
+  } catch {
+    console.warn(`[directory-page-attempts] capture failed query=${scope.queryOrdinal} pages=${pages.length}`);
   }
 }
 

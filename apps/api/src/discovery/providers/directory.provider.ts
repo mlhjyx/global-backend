@@ -5,6 +5,9 @@ import { normalizeCompanyNameTypography } from '../company-name-format';
 import { selectAssociationDirectories } from '../association-directory-catalog';
 import { directoryListingRelevance } from '../directory-listing-relevance';
 import {
+  directoryPageIdentity, directoryPageReceiptsEnabled, MAX_DIRECTORY_PAGE_ATTEMPTS, type DirectoryPageReceipt,
+} from '../directory-page-receipts';
+import {
   cleanDirectoryCompanyName,
   cleanDirectoryListingLocation,
   dedupeDirectoryRecords,
@@ -54,6 +57,7 @@ import {
 } from '../../model-runtime/structured-task-runtime-bridge';
 import type { RuntimeTelemetry } from '../../model-runtime/types';
 import { artifactSubjectSkipReason } from '../../tools/artifact-subject-denial';
+import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import { RateLimitAcquireTimeoutError } from '../../execution-limits/redis-rate-limit-store';
 import { ProviderOutputUnresolvedError } from '../../model-gateway/providers/provider-output-error';
@@ -247,7 +251,14 @@ type MinedDirectoryRecord = Readonly<{
   collector: Readonly<{
     receipt: DiscoveryCompanyReceiptCollector;
     directoryPilot: boolean;
+    pageReceipt?: DirectoryPageReceipt;
   }>;
+}>;
+
+type DirectoryListExtraction = Readonly<{
+  data: ExtractedList | null;
+  collector: DiscoveryCompanyReceiptCollector;
+  failureReason?: string;
 }>;
 
 type MinedDirectoryListing = Readonly<{
@@ -328,7 +339,33 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const denied: string[] = [];
     const skips: DirectorySkips = {};
     const isBlockedDomain = sourceDomainBlocklist(['propakasia.com', ...(opts?.blockedDomains ?? [])]);
-    const urls = await this.findListings(query, ctx, isBlockedDomain, policyCheck, denied, skips, window);
+    const pageReceipts = directoryPageReceiptsEnabled() ? [] as DirectoryPageReceipt[] : undefined;
+    const recordAttempt = pageReceipts ? (url: string, reviewedEntry?: string): DirectoryPageReceipt => {
+      const receipt: DirectoryPageReceipt = {
+        ...directoryPageIdentity(url, reviewedEntry),
+        ordinal: pageReceipts.length + 1,
+        robots: { decision: 'not_checked' },
+        fetch: { status: 'cancelled', reason: 'not_dispatched' },
+        textLength: 0, extractedCount: 0, rejectedCount: 0, selectedCount: 0, returnedCount: 0,
+        outcome: 'cancelled',
+      };
+      // Later reads still use the strict directory gate after the capture limit is reached.
+      if (pageReceipts.length < MAX_DIRECTORY_PAGE_ATTEMPTS) {
+        pageReceipts.push(receipt);
+        opts?.onDirectoryPageReceipt?.(receipt);
+      }
+      return receipt;
+    } : undefined;
+    const selected = new Map<string, { receipt: DirectoryPageReceipt; reviewedEntry?: string }>();
+    const urls = await this.findListings(query, ctx, isBlockedDomain, policyCheck, denied, skips, window,
+      recordAttempt ? (url, reviewedEntry, allowed) => {
+        const receipt = recordAttempt(url, reviewedEntry);
+        if (allowed) selected.set(url, { receipt, reviewedEntry });
+        else {
+          receipt.outcome = 'policy';
+          receipt.fetch = { status: 'denied', reason: 'policy' };
+        }
+      } : undefined);
     if (!urls.length) {
       return { ...this.emptyResult(denied), directorySkips: skips };
     }
@@ -338,10 +375,14 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const collectors: DiscoveryCompanyReceiptCollector[] = [];
     const extractionCalls: Array<Readonly<{ failureReason?: string }>> = [];
     const deferrals: RateLimitDeferrals = { requeued: {}, recovered: 0, dropped: 0 };
-    const jobs = urls.map((url) => ({
-      pages: this.mineListing(url, query, ctx, policyCheck, denied, deferrals, skips, window, isBlockedDomain),
-      result: undefined as MinedDirectoryListing | undefined,
-    }));
+    const jobs = urls.map((url) => {
+      const selection = selected.get(url);
+      return {
+        pages: this.mineListing(url, query, ctx, policyCheck, denied, deferrals, skips, window, isBlockedDomain,
+          selection?.receipt, recordAttempt, selection?.reviewedEntry, opts?.directoryCrawlDelayMs),
+        result: undefined as MinedDirectoryListing | undefined,
+      };
+    });
     const pending = [...jobs];
     while (pending.length > 0) {
       const batch = pending.splice(0, CRAWL_CONCURRENCY);
@@ -374,7 +415,16 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const records = deduped.map((item) => item.record);
     const collectorIndexes = new Map<DiscoveryCompanyReceiptCollector, number[]>();
     let directoryPilotCount = 0;
+    for (const receipt of pageReceipts ?? []) {
+      if (receipt.selectedCount > 0) receipt.outcome = 'deduplicated_or_limited';
+    }
     deduped.forEach(({ collector }, recordIndex) => {
+      const { pageReceipt } = collector;
+      if (pageReceipt) {
+        (pageReceipt.recordIndexes ??= []).push(recordIndex);
+        pageReceipt.returnedCount += 1;
+        pageReceipt.outcome = 'returned';
+      }
       if (collector.directoryPilot) directoryPilotCount += 1;
       const existing = collectorIndexes.get(collector.receipt);
       if (existing) existing.push(recordIndex);
@@ -411,6 +461,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
   private async findListings(
     query: CompanyDiscoveryQuery, ctx: ExecutionContext, isBlockedDomain: IsBlockedDomain,
     policyCheck: PolicyCheck, denied: string[], skips: DirectorySkips, window: GroupWindow,
+    observeListing?: (url: string, reviewedEntry: string | undefined, allowed: boolean) => void,
   ): Promise<string[]> {
     const listingUrls = new Set<string>();
     const policyDenied = new Set<string>();
@@ -426,8 +477,12 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         return;
       }
       irrelevant.delete(url);
-      if (admitsSource(url, policyCheck, denied, isBlockedDomain)) listingUrls.add(url);
+      const allowed = admitsSource(url, policyCheck, denied, isBlockedDomain);
+      if (allowed) listingUrls.add(url);
       else policyDenied.add(url);
+      if (allowed ? listingUrls.size <= MAX_DIRECTORY_LISTING_PAGES : !requireShaped) {
+        observeListing?.(url, requireShaped ? undefined : url, allowed);
+      }
     };
     // 1) 合规已启用的垂直展会目录直达（至多 2 个）：无需逐站手写 CSS 选择器，直接走通用 crawl4ai.fetch + 翻页 + extract_list。
     for (const fairUrl of selectDirectTradeFairUrls(query)) {
@@ -534,6 +589,10 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     skips: DirectorySkips,
     window: GroupWindow,
     isBlockedDomain: IsBlockedDomain,
+    firstReceipt?: DirectoryPageReceipt,
+    recordAttempt?: (url: string, reviewedEntry?: string) => DirectoryPageReceipt,
+    reviewedEntry?: string,
+    directoryCrawlDelayMs?: (url: string) => number,
   ): AsyncGenerator<RateLimitDeferralScope, MinedDirectoryListing> {
     const out: MinedDirectoryRecord[] = [];
     const collectors: DiscoveryCompanyReceiptCollector[] = [];
@@ -545,12 +604,18 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     let retrying = false;
 
     for (let page = 0; page < MAX_DIRECTORY_PAGINATION && pageUrl && !visited.has(pageUrl);) {
+      const receipt: DirectoryPageReceipt | undefined = page === 0 && !retrying ? firstReceipt : recordAttempt?.(pageUrl, reviewedEntry);
       if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) window.signal.throwIfAborted();
       if (window.remainingMs() <= MIN_EXTRACTION_WINDOW_MS || window.signal.aborted) {
+        if (receipt) receipt.outcome = 'budget';
         countDirectorySkip(skips, 'DIRECTORY_GROUP_TIMEOUT');
         break;
       }
       if (!admitsSource(pageUrl, policyCheck, denied, isBlockedDomain)) {
+        if (receipt) {
+          receipt.outcome = 'policy';
+          receipt.fetch = { status: 'denied', reason: 'policy' };
+        }
         policyBlocked = true;
         break;
       }
@@ -559,11 +624,13 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         'DIRECTORY_PAGE_TIMEOUT', window.signal);
       let text: string;
       try {
-        const allowed = await awaitDirectoryIo(pageDeadline.signal, () => isAllowedByRobots(sourceUrl, {
-          authorizeExternalAction: ctx.authorizeExternalAction,
-          signal: pageDeadline.signal,
-        }));
-        if (!allowed) break;
+        if (!receipt) {
+          const allowed = await awaitDirectoryIo(pageDeadline.signal, () => isAllowedByRobots(sourceUrl, {
+            authorizeExternalAction: ctx.authorizeExternalAction,
+            signal: pageDeadline.signal,
+          }));
+          if (!allowed) break;
+        }
         const crawled = await awaitDirectoryIo(pageDeadline.signal, () => this.deps.broker!.invoke<{ url: string; maxChars?: number }, CrawlResult>(
           'crawl4ai.fetch',
           // maxChars=60k：名录列表页单页数百家公司，工具默认 40k 会静默砍掉尾部 1/3 条目（复审 medium）
@@ -573,10 +640,36 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
             ...this.toolCtx(ctx, 'discovery.extract_list'),
             purpose: ['discovery', 'enrichment'],
             signal: pageDeadline.signal,
+            ...(receipt ? { directoryPage: {
+              delayMs: directoryCrawlDelayMs?.(sourceUrl) ?? 0,
+              admit: (url: string) => {
+                const allowed = normalizeDomain(url) === normalizeDomain(sourceUrl) &&
+                  admitsSource(url, policyCheck, denied, isBlockedDomain);
+                if (!allowed) policyBlocked = true;
+                return allowed;
+              },
+              onRobots: decision => { if (!pageDeadline.signal.aborted) receipt.robots = decision; },
+              onFetch: ({ url, ...fetch }) => {
+                if (pageDeadline.signal.aborted) return;
+                receipt.fetch = fetch;
+                if (url !== undefined) {
+                  const canonical = url
+                    ? directoryPageIdentity(normalizeDomain(url) === normalizeDomain(sourceUrl) ? url : sourceUrl, reviewedEntry)
+                    : null;
+                  receipt.canonicalUrl = canonical?.url ?? null;
+                  receipt.canonicalPageKey = canonical?.pageKey ?? null;
+                }
+              },
+            } } : {}),
           },
         ));
+        if (receipt?.fetch.status === 'denied' && receipt.fetch.reason === 'policy') policyBlocked = true;
         const reportedUrl: string = crawled.data.url ?? sourceUrl;
         if (!admitsSource(reportedUrl, policyCheck, denied, isBlockedDomain)) {
+          if (receipt) {
+            receipt.outcome = 'policy';
+            receipt.fetch = { status: 'denied', reason: 'policy' };
+          }
           policyBlocked = true;
           break;
         }
@@ -584,11 +677,36 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         // Keep the requested page for pagination and stable per-page identities.
         if (normalizeDomain(reportedUrl) !== normalizeDomain(sourceUrl)) {
           denied.push('INVALID_PROVENANCE');
+          if (receipt) {
+            receipt.outcome = 'policy';
+            receipt.fetch = { status: 'denied', reason: 'redirect_scope' };
+          }
           policyBlocked = true;
           break;
         }
         text = crawled.data.text.slice(0, 60_000);
+        if (receipt?.fetch.reason === 'not_dispatched') {
+          // A broker replay may supply stored content without a fresh request.
+          receipt.fetch = text.trim() ? { status: 'page', reason: 'read' } : { status: 'empty', reason: 'no_evidence' };
+        }
       } catch (err) {
+        if (receipt) {
+          if (err instanceof DirectoryDeadline) {
+            receipt.fetch = { status: 'error', reason: 'timeout' };
+            receipt.outcome = err.code === 'DIRECTORY_GROUP_TIMEOUT' ? 'budget' : 'fetch';
+          } else if (window.signal.aborted) {
+            receipt.fetch = { status: 'cancelled', reason: 'cancelled' };
+            receipt.outcome = 'cancelled';
+          } else {
+            if (receipt.fetch.reason === 'not_dispatched' || receipt.fetch.status === 'page') {
+              receipt.fetch = err instanceof RateLimitAcquireTimeoutError ? { status: 'error', reason: 'rate_limit' }
+                : artifactSubjectSkipReason(err) ? { status: 'denied', reason: 'artifact_subject_hold' }
+                : err instanceof ToolPolicyDenied ? { status: 'denied', reason: 'policy' }
+                : { status: 'error', reason: 'broker_error' };
+            }
+            receipt.outcome = 'fetch';
+          }
+        }
         if (err instanceof DirectoryDeadline) {
           countDirectorySkip(skips, err.code);
           break;
@@ -615,16 +733,20 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         // 名录页抓取被主体绑定禁令拒绝时
         // 只跳过这一页（请求未发出、预算已释放），不让整个发现 run 失败。
         if (artifactSubjectSkipReason(err)) {
-          this.log(`skip ${pageUrl}: artifact subject binding held`);
+          this.log(receipt ? 'skip: artifact subject binding held' : `skip ${pageUrl}: artifact subject binding held`);
           break;
         }
         if (isExecutionControlError(err)) throw err;
-        this.log(`skip ${pageUrl}: crawl failed (${String(err).slice(0, 80)})`);
+        this.log(receipt ? 'skip: crawl failed' : `skip ${pageUrl}: crawl failed (${String(err).slice(0, 80)})`);
         break;
       } finally {
         pageDeadline.close();
       }
       const textLength = text.trim().length;
+      if (receipt) {
+        receipt.textLength = textLength;
+        receipt.outcome = receipt.fetch.status === 'page' ? 'thin' : 'fetch';
+      }
       if (retrying && textLength > 0) {
         deferrals.recovered += 1;
         retrying = false;
@@ -632,14 +754,23 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       if (textLength < 200) break;
       if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) window.signal.throwIfAborted();
       if (window.remainingMs() <= MIN_EXTRACTION_WINDOW_MS || window.signal.aborted) {
+        if (receipt) receipt.outcome = 'budget';
         countDirectorySkip(skips, 'DIRECTORY_GROUP_TIMEOUT');
         break;
       }
       visited.add(sourceUrl);
 
-      const extraction = await this.extractList(sourceUrl, text, query, ctx);
+      if (receipt) receipt.outcome = 'extraction_failed';
+      let extraction: DirectoryListExtraction;
+      try {
+        extraction = await this.extractList(sourceUrl, text, query, ctx, Boolean(receipt));
+      } catch (error) {
+        if (receipt && window.signal.aborted) receipt.outcome = 'cancelled';
+        throw error;
+      }
       collectors.push(extraction.collector);
       if (extraction.failureReason === 'DIRECTORY_GROUP_TIMEOUT') {
+        if (receipt) receipt.outcome = 'budget';
         countDirectorySkip(skips, 'DIRECTORY_GROUP_TIMEOUT');
         break;
       }
@@ -647,8 +778,13 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         extraction.failureReason === undefined ? {} : { failureReason: extraction.failureReason },
       );
       const extracted = extraction.data;
+      if (receipt) receipt.extractedCount = extracted?.companies?.length ?? 0;
       if (!extracted?.is_directory || !extracted.companies?.length) {
-        if (page === 0) this.log(`${pageUrl}: not a directory (llm)`);
+        if (receipt && extracted) {
+          receipt.outcome = extracted.is_directory ? 'extraction_empty' : 'not_directory';
+          receipt.rejectedCount = receipt.extractedCount;
+        }
+        if (page === 0) this.log(receipt ? 'skip: no directory extraction' : `${pageUrl}: not a directory (llm)`);
         break; // 首页就不是名录 → 放弃；翻页中途变样 → 停
       }
       const sourceDomain = normalizeDomain(sourceUrl) ?? '';
@@ -660,6 +796,11 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         return [{ ...member, name, website: domain ?? undefined }];
       });
       const selection = selectDirectoryListingMembers(cleanMembers, query, text);
+      if (receipt) {
+        receipt.selectedCount = selection.members.length;
+        receipt.rejectedCount = receipt.extractedCount - selection.members.length;
+        receipt.outcome = receipt.selectedCount > 0 ? 'deduplicated_or_limited' : 'filtered';
+      }
       for (const company of selection.members) {
         const mapped = mapDirectoryCompanyToRecord({
           company,
@@ -670,10 +811,14 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         });
         out.push({
           record: mapped,
-          collector: { receipt: extraction.collector, directoryPilot: selection.pilotMembers.has(company) },
+          collector: {
+            receipt: extraction.collector,
+            directoryPilot: selection.pilotMembers.has(company),
+            ...(receipt ? { pageReceipt: receipt } : {}),
+          },
         });
       }
-      this.log(`✓ ${pageUrl}: +${selection.members.length} companies, directory_pilot=${selection.pilotMembers.size} (raw ${extracted.companies.length}, page ${page + 1})`);
+      this.log(`✓ ${receipt ? 'directory page' : pageUrl}: +${selection.members.length} companies, directory_pilot=${selection.pilotMembers.size} (raw ${extracted.companies.length}, page ${page + 1})`);
       pageUrl = extracted.has_next_page && selection.expand && out.length < query.limit
         ? nextPageLink(text, sourceUrl, visited)
         : null;
@@ -693,12 +838,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     text: string,
     query: CompanyDiscoveryQuery,
     ctx: ExecutionContext,
-  ): Promise<Readonly<{
-    data: ExtractedList | null;
-    collector: DiscoveryCompanyReceiptCollector;
-    /** Why the call failed and the listing was skipped. */
-    failureReason?: string;
-  }>> {
+    receiptEnabled = false,
+  ): Promise<DirectoryListExtraction> {
     const contract = getTask('discovery.extract_list');
     const collector = createDiscoveryCompanyReceiptCollector({
       providerKey: 'directory',
@@ -758,7 +899,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       // skip. Any other failure (including a per-page unresolved repair timeout) skips that
       // listing cleanly without aborting other pages, and leaves lineage unattested.
       if (settledReason !== undefined) collector.markInvocationFailed();
-      this.log(`extract failed ${url}: ${String(err).slice(0, 80)}`);
+      this.log(receiptEnabled ? 'extract failed' : `extract failed ${url}: ${String(err).slice(0, 80)}`);
       return Object.freeze({
         data: null,
         collector,

@@ -115,6 +115,8 @@ export interface ProviderCompanyRecord {
 export interface DiscoveryOptions {
   /** Request prefilter diagnostics for a governed L0 plan query. */
   captureProviderResults?: boolean;
+  directoryCrawlDelayMs?: (url: string) => number;
+  onDirectoryPageReceipt?: (receipt: import('./directory-page-receipts').DirectoryPageReceipt) => void;
   /** Activity-local time available for discovery work. Zero also signals cancellation. */
   remainingQueryMs?: () => number;
   /** Tenant Activity atomically claims one optional Companies House profile for this run. */

@@ -25,6 +25,9 @@ import {
   PLATFORM_ROBOTS_RESPONSE_MAX_BYTES,
 } from '../platform-authority/platform-execution-contract';
 
+import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
+import { directoryRobotsPathDecision, directoryRobotsPolicy, type DirectoryRobotsCooldown, type DirectoryRobotsDecision } from './directory-robots-policy';
+
 interface RobotsRule {
   sitemaps?: string[];
   crawlDelayMs?: number;
@@ -50,6 +53,9 @@ function writeRobotsCache(origin: string, rule: RobotsRule): void {
 
 export interface RobotsDependencies {
   scope?: import('./public-http-pool').PublicHttpScope;
+  onDirectoryDecision?: (decision: DirectoryRobotsDecision) => void;
+  directoryCooldown?: DirectoryRobotsCooldown;
+  admitDirectoryRedirect?: (url: string) => Promise<boolean>;
   reserveDelay?: (url: string, milliseconds: number, ruleFetchedAt: number) => Promise<void>;
   throwOnGuardFailure?: boolean;
   onSitemaps?: (urls: readonly string[]) => void;
@@ -205,10 +211,21 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
         catch (error) { physicalWireFailed = true; throw error; }
       }
     : undefined;
+  let directoryRobotsHttps = u.protocol === 'https:';
   const request = (raw: string, options: Parameters<typeof requestPublicHttp>[1]) =>
     (dependencies.request ?? requestPublicHttp)(raw, options, {
       beforeRedirect: async next => {
-        if (new URL(next).origin !== u.origin) throw new EgressBlockedError('robots_cross_origin');
+        const target = new URL(next);
+        if (!dependencies.onDirectoryDecision) {
+          if (target.origin !== u.origin) throw new EgressBlockedError('robots_cross_origin');
+          return;
+        }
+        if ((directoryRobotsHttps && target.protocol !== 'https:') ||
+            (target.origin !== u.origin && (u.port || !dependencies.admitDirectoryRedirect ||
+              !isCompanyWebsitePageUrl(next, u.hostname) || !await dependencies.admitDirectoryRedirect(next)))) {
+          throw new EgressBlockedError('robots_cross_origin');
+        }
+        directoryRobotsHttps ||= target.protocol === 'https:';
       },
       scope: dependencies.scope,
       signal: dependencies.signal,
@@ -217,22 +234,40 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
       dispatchPhysicalWire,
       ...(dependencies.resolve ? { resolver: dependencies.resolve } : {}),
     });
-  const rule = await loadRobots(u.origin, request, () => physicalWireFailed || dependencies.signal?.aborted === true, dependencies.throwOnGuardFailure);
-  dependencies.signal?.throwIfAborted();
-  dependencies.onSitemaps?.(rule.sitemaps ?? []);
+  const requestFailed = () => physicalWireFailed || dependencies.signal?.aborted === true;
   const path = u.pathname + u.search;
-  if (rule.homepageOnly && path !== '/') return false;
-  // 任一 Disallow 前缀命中路径 → 禁止。Disallow: / 表示全站禁抓。
-  if (rule.disallow.some(pattern => disallowsPath(pattern, path))) return false;
-  const delay = rule.crawlDelayMs ?? 0;
-  if (delay && dependencies.reserveDelay) {
+  let fetchedAt: number;
+  let delay: number;
+  if (dependencies.onDirectoryDecision) {
+    const { policy, cache } = await directoryRobotsPolicy(u.origin, () => request(`${u.origin}/robots.txt`, {
+      timeoutMs: 10_000,
+      maxBytes: PLATFORM_ROBOTS_RESPONSE_MAX_BYTES,
+      maxRedirects: PLATFORM_ROBOTS_REDIRECT_MAX,
+      headers: { 'User-Agent': 'GlobalBot/1.0' },
+    }), requestFailed, dependencies.directoryCooldown);
+    dependencies.signal?.throwIfAborted();
+    const decision = directoryRobotsPathDecision(policy, path, disallowsPath);
+    dependencies.onDirectoryDecision({ ...decision, cache, ...(policy.httpStatus ? { httpStatus: policy.httpStatus } : {}) });
+    if (decision.decision !== 'allowed') return false;
+    delay = policy.rules?.crawlDelayMs ?? 0;
+    fetchedAt = policy.fetchedAt;
+  } else {
+    const rule = await loadRobots(u.origin, request, requestFailed, dependencies.throwOnGuardFailure);
+    dependencies.signal?.throwIfAborted();
+    dependencies.onSitemaps?.(rule.sitemaps ?? []);
+    if (rule.homepageOnly && path !== '/') return false;
+    if (rule.disallow.some(pattern => disallowsPath(pattern, path))) return false;
+    delay = rule.crawlDelayMs ?? 0;
+    fetchedAt = rule.fetchedAt;
+  }
+  if ((delay || dependencies.onDirectoryDecision) && dependencies.reserveDelay) {
     const ceiling = remainingFetchBudget(dependencies.signal, DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS);
     if (delay > ceiling) {
       console.info('[robots] denied reason=crawl_delay_budget');
       return false;
     }
     try {
-      await dependencies.reserveDelay(u.href, delay, rule.fetchedAt);
+      await dependencies.reserveDelay(u.href, delay, fetchedAt);
     } catch (error) {
       if (!(error instanceof RateLimitAcquireTimeoutError && error.scope === 'domain')) throw error;
       console.info('[robots] denied reason=crawl_delay_queue');

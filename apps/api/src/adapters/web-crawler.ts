@@ -148,9 +148,10 @@ export async function crawlUrl(
   semaphore: TenantConcurrencySemaphore = getCrawl4aiTenantSemaphore(),
   signal?: AbortSignal,
   budgetMs = CRAWL4AI_REQUEST_TIMEOUT_MS,
+  seedOnly = false,
 ): Promise<CrawlResult> {
   const result = await renderOne(url, authorizeExternalAction, resolveUrl, beforePhysicalWire, dispatchPhysicalWire,
-    workspaceId, semaphore, { waitUntil: 'networkidle' }, signal, budgetMs);
+    workspaceId, semaphore, { waitUntil: 'networkidle' }, signal, budgetMs, seedOnly);
   return { url: result.url, text: result.markdown };
 
 }
@@ -259,7 +260,7 @@ async function renderOne(url: string, authorizeExternalAction: (() => Promise<vo
   resolveUrl: PublicUrlResolver, beforePhysicalWire: (() => Promise<void>) | undefined,
   dispatchPhysicalWire: DispatchPhysicalWire | undefined, workspaceId: string | undefined,
   semaphore: TenantConcurrencySemaphore, renderOptions: CrawlHtmlRenderOptions | undefined,
-  signal: AbortSignal | undefined, budgetMs: number): Promise<CrawlHtmlResult & { markdown: string }> {
+  signal: AbortSignal | undefined, budgetMs: number, seedOnly = false): Promise<CrawlHtmlResult & { markdown: string }> {
   signal?.throwIfAborted();
   const budget = remainingFetchBudget(signal, Math.min(CRAWL4AI_REQUEST_TIMEOUT_MS, Math.max(1, budgetMs)));
   const deadline = performance.now() + budget;
@@ -284,7 +285,7 @@ async function renderOne(url: string, authorizeExternalAction: (() => Promise<vo
         redirect: "error",
         headers: {
           "Content-Type": "application/json",
-          ...renderRobotsHeader(target.url.href),
+          ...(seedOnly ? {} : renderRobotsHeader(target.url.href)),
           "X-Engine-Render-Id": randomUUID(),
           "X-Engine-Render-Budget-Ms": String(Math.max(1, Math.floor(deadline - performance.now()))),
           ...(token ? { Authorization: `Bearer ${token}` } : {}),

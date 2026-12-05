@@ -78,6 +78,10 @@ export interface ComplianceMeta {
 export interface ToolContext {
   /** Server-owned queue class for a lookup blocking L1. Never read from tool input. */
   readonly rateLimitPriority?: import('../execution-limits/rate-limiter').RateLimitPriority;
+  /** Directory-only, process-local diagnostics and per-hop policy. Never accepted as Tool input. */
+  directoryPage?: import('../discovery/directory-page-receipts').DirectoryPageObserver;
+  beforeDirectoryRobotsWire?: () => Promise<void>;
+  directoryRobotsCooldown?: import('../adapters/directory-robots-policy').DirectoryRobotsCooldown;
   reserveRobotsDelay?: (url: string, milliseconds: number, ruleFetchedAt: number) => Promise<void>;
   /** Server-owned scope for the lifetime of one company fetch. Never a tool input. */
   publicHttpScope?: import('../adapters/public-http-pool').PublicHttpScope;
