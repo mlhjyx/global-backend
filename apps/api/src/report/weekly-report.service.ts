@@ -541,7 +541,11 @@ export class WeeklyReportService {
       companyIds.length > 0 &&
       typeof (tx as { companySignal?: { findMany?: unknown } }).companySignal?.findMany === 'function'
         ? await tx.companySignal.findMany({
-            where: { companyId: { in: companyIds } },
+            where: {
+              companyId: { in: companyIds },
+              // Both streaming rows use page_change. Keep a careers link from displacing a job in distinct.
+              NOT: { providerKey: 'streaming_website', ingestKey: { contains: ':careers:' } },
+            },
             distinct: ['companyId', 'providerKey', 'signalKind'],
             select: {
               companyId: true,
@@ -551,6 +555,7 @@ export class WeeklyReportService {
               title: true,
               excerpt: true,
               observedAt: true,
+              ingestKey: true,
             },
             orderBy: [
               { companyId: 'asc' },
