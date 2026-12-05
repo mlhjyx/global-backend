@@ -47,3 +47,9 @@
 - **事件出口**：合格线索和其他领域事件通过 Transactional Outbox 交付，SaaS 拉取后幂等确认（ACK）。
 
 具体接口调用顺序见 [SaaS 接入指南](../packages/contracts/INTEGRATION.md)。
+
+### 联系人身份与独立来源观测
+
+同一工作空间、同一公司内，英国 Companies House 的 officer ID 按原始大小写匹配。官网或已准入目录明确关联到个人的联系方式，须有有效核验、独占归属证据，并通过归属冲突检查，才可用于合并。共同使用的邮箱、姓名变体、网页地址、专利号及来源自行拼接的姓名编号只帮助查找候选。缺少依据的观测单独入库，写入 `identity.review` 待核证据。重复提交同一不可变文档的同一条观测可复用原记录。
+
+人工确认独占归属时，在该工作空间的联系人证据中登记 `field=identity.point_ownership`、`providerKey=identity_review`、`dataClass=red`、`allowedActions=[]`。值包含原联系方式行的 `pointId`、`status=EXCLUSIVE`、可追溯的工单引用 `reviewRef` 和截止时间 `validUntil`。复核人员须确认该人实际独占此联系方式。撤回时追加同一点位的 `status=WITHDRAWN`，以最新决定为准。自动提取与可投递性核验均不得生成独占声明。

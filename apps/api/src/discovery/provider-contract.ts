@@ -147,6 +147,8 @@ export interface DiscoveryOptions {
 export const GENERIC_CONTACT_TITLE = 'switchboard';
 
 export interface ProviderContactRecord {
+  /** Immutable provider document and position. Used only to replay that observation. */
+  observationRef?: string;
   externalId: string;
   fullName: string;
   title?: string;

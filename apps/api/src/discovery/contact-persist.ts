@@ -1,6 +1,9 @@
+import { randomUUID } from 'node:crypto';
 import { cleanDiscoveredContactTitle } from './providers/team-context-title';
 import { Prisma } from '@prisma/client';
-import { contactIdentity, contactSuppressionKeys, declinedContactIdentity } from './identity';
+import { contactSuppressionKeys } from './identity';
+import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
+import { registryPointValues } from './person-binding';
 import { resolvePersonIdentity, PersonResolveHit } from './person-identity';
 import { GENERIC_CONTACT_TITLE, type LawfulBasis, type ProviderContactRecord } from './provider-contract';
 import {
@@ -59,7 +62,7 @@ export interface PersistDiscoveredContactsArgs {
  *  - Suppression 前置（PRD 12.6 最小化：被禁邮箱直接不入库）；
  *  - **解析前置**（选项 B 待办 2）：resolvePersonIdentity 先问「本公司是否已有同一人」——
  *    命中 → 并入现有联系人（不新建，补空不覆盖 + 写 identity.merge 证据）；未中 → 按
- *    contactIdentity 键**盲化后**（blindContactKey，不可逆 HMAC，去 PII 明文）新建；
+ *    独立来源观测新建；已知文档位置的重放复用同一观测。
  *  - contact_point 按 (contact, type, value) 幂等；逐点 field_evidence 留痕；
  *  - 🔴 具名人（personalData=true）额外写 person.profile 证据（买家角色/来源页/
  *    personal_data 标记），allowedActions 不含 outreach——触达前必须过合规门。
@@ -176,19 +179,42 @@ export async function persistDiscoveredContacts(
     }
     // 解析前置：本公司是否已有同一人（同 companyId 内分层匹配）？
     // externalIds（待办 3：CH officer id…）→ Tier 0 精确并（同一董事跨源/跨时间稳定命中）。
-    const { hit, ambiguous } = await resolvePersonIdentity(tx, {
+    const registryValues = registryPointValues(args.adapterKey, c.externalIds);
+    const { hit: candidateHit, ambiguous } = await resolvePersonIdentity(tx, {
       workspaceId: args.workspaceId,
       companyId: args.company.id,
-      companyKey: args.company.dedupeKey,
       fullName: c.fullName,
-      email,
-      externalIds: c.externalIds,
+      channels: [
+        ...(email ? [{ type: 'email' as const, value: email }] : []),
+        ...(c.phone ? [{ type: 'phone' as const, value: c.phone }] : []),
+        ...(c.linkedin ? [{ type: 'linkedin' as const, value: c.linkedin }] : []),
+      ],
+      registryValues,
+      published: !!safeSourceUrl(c.emailSourcePage ?? c.sourcePage) &&
+        ((args.adapterKey === 'decision_maker' && !!locked[0].domain && isCompanyWebsitePageUrl(c.emailSourcePage ?? c.sourcePage!, locked[0].domain)) ||
+          (args.adapterKey === 'directory' && !!c.expectedContactId)),
     });
-    if (c.expectedContactId && (ambiguous || hit?.contactId !== c.expectedContactId)) {
+    // A pattern derived for a known roster row is enrichment of that row. It
+    // is not a new observation of a person. Recheck the target inside the lock.
+    const inferredTarget = args.adapterKey === 'directory' && c.expectedContactId && !email &&
+      c.inferredEmail && !c.sourcePage ? await tx.canonicalContact.findFirst({
+        where: { id: c.expectedContactId, workspaceId: args.workspaceId, companyId: args.company.id },
+        select: { id: true },
+      }) : null;
+    const targetConflict = !!c.expectedContactId && !inferredTarget && candidateHit?.contactId !== c.expectedContactId;
+    if (targetConflict && !email && c.inferredEmail) {
       skippedInvalid += 1;
       continue;
     }
-    const contactId = hit
+    const hit: PersonResolveHit | null = inferredTarget
+      ? { contactId: inferredTarget.id, matchRule: 'roster_target' } : targetConflict ? null : candidateHit;
+    const scope = { workspaceId: args.workspaceId, purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY };
+    const observation = observationKey(args, c, email);
+    if (!hit && observation && await tx.canonicalContact.findFirst({
+      where: { workspaceId: args.workspaceId, companyId: args.company.id,
+        dedupeKey: { in: blindContactKeyCandidates(observation, scope) } }, select: { id: true },
+    })) continue;
+    const contactId = inferredTarget ? inferredTarget.id : hit
       ? await mergeIntoContact(tx, args, c, hit)
       : await createContact(tx, args, c, email, ambiguous);
 
@@ -200,10 +226,7 @@ export async function persistDiscoveredContacts(
       { type: 'linkedin', value: c.linkedin },
       // external_id 点（value=`${scheme}:${value}`，与 person-identity Tier 0 查法一致，小写比对）——
       // 写上后，下次同源/跨源同人经 Tier 0 精确并（不再靠人名模糊）。
-      ...(c.externalIds ?? []).map((e) => ({
-        type: 'external_id',
-        value: `${e.scheme}:${e.value}`,
-      })),
+      ...registryValues.map(value => ({ type: 'external_id', value })),
     ];
     const sourceUrl = safeSourceUrl(c.emailSourcePage ?? c.sourcePage);
     // P1：source_type 按 adapter/来源页映射（不再一刀切 provider）；source_type 自迁移
@@ -289,7 +312,7 @@ export async function persistDiscoveredContacts(
         },
       });
     }
-    const inferred = !email && !ambiguous && c.inferredEmail && args.lawfulBasis
+    const inferred = !email && (!ambiguous || !!inferredTarget) && !targetConflict && c.inferredEmail && args.lawfulBasis
       ? canonicalizeSuppressionValue('email', c.inferredEmail) : null;
     const inferredDomain = inferred ? canonicalizeSuppressionValue('domain', inferred.split('@')[1]) : null;
     let storedInference: string | undefined;
@@ -321,7 +344,7 @@ export async function persistDiscoveredContacts(
       email: email ?? storedInference,
       personalData: c.personalData,
     });
-    if (hit) merged += 1;
+    if (hit?.contactId === contactId) merged += 1;
     else created += 1;
   }
   return { created, merged, skippedSuppressed, skippedInvalid };
@@ -405,27 +428,13 @@ async function maybeScheduleContactArticle14(
   });
 }
 
-/**
- * 新建路径（resolve 未命中）：按 contactIdentity 键 upsert。
- * 收口⑥ PR #60 补丁：原文键（`e:<email>` / `c:<companyKey>:<人名>`）含 PII，**盲化**为不可逆 HMAC
- * `bi:v1:<hex>` 后落库——写 where 与 create 同经 blindContactKey，唯一键/幂等在盲值上仍成立，
- * 而 email/人名不再明文泄进 `dedupe_key`。
- *
- * 🔴 **待办 2 create 层收尾（#54-D/#54-E / #62-2/#62-3）**：resolve 已返 null（未命中合并）。若不尊重其
- * 拒并，`contactIdentity` 明文键控 upsert 会把新记录并回键相同的旧行，令拒并形同虚设。故用
- * {@link declinedContactIdentity} 的**不碰撞确定性拒并键**（`dx:` 命名空间，externalId 优先否则按名，绝不用
- * RISKY 邮箱）新建独立行的条件有二，二者取或：
- *  - **`ambiguous`**（resolve 判同名歧义）：与 DB 当前占位**无关**——即便明文键此刻恰空也走拒并键，杜绝
- *    「首跑落明文键、二次跑该行反成碰撞→翻 dx 键生第三行」的非幂等（#54-D 硬化）；
- *  - **明文键与既有**不同**联系人碰撞**：涵盖 RISKY/catch-all 同址（#54-E）与同名不同 externalId（HIGH-1）——
- *    碰撞行是外部既存、永久占位，故据此判定亦幂等。
- * 拒并键确定性 → **同源再跑落回同一行**（幂等）；`dx:` 与明文 `e:`/`c:` 互斥 → 绝不并回既有非-declined 行。
- *
- * 🔴 拒并键的判别符还须保留**可信 email**：同名不同人各带不同 VALID 邮箱、因他人同名而歧义时，若只按人名
- * (`dx:c:<name>`) 会把两人塌成一行（净新误并）。故当来件 email **未被既有行占用**（明文键 `e:<email>` 无碰撞
- * = 非 catch-all/RISKY 共享地址）时，把它作为判别符传入 {@link declinedContactIdentity}（→`dx:e:<email>`）；
- * 已占用（碰撞=catch-all/RISKY 别人在用）则不传、退回人名——**杜绝不同人撞同址塌键**（#54-E 与本回归两全）。
- */
+function observationKey(args: PersistDiscoveredContactsArgs, c: ProviderContactRecord, email?: string) {
+  return c.observationRef ? JSON.stringify(['observation/v1', args.company.id, args.adapterKey,
+      c.observationRef, c.externalId, c.fullName, email, c.title, c.phone, c.linkedin,
+      c.department, c.seniority, c.externalIds, c.emailSourcePage, c.buyingRole, c.isTargetRole, c.personalData]) : null;
+}
+
+/** A fresh observation never upserts into a declined person's name or mailbox key. */
 async function createContact(
   tx: Prisma.TransactionClient,
   args: PersistDiscoveredContactsArgs,
@@ -433,79 +442,25 @@ async function createContact(
   email: string | undefined,
   ambiguous: boolean,
 ): Promise<string> {
-  const plainKeyRaw = contactIdentity(
-    { fullName: c.fullName, email },
-    args.company.dedupeKey,
-  );
-  const plainKey = blindContactKey(plainKeyRaw, {
-    workspaceId: args.workspaceId,
-    purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY,
+  const dedupeKey = blindContactKey(observationKey(args, c, email) ?? randomUUID(), {
+    workspaceId: args.workspaceId, purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY,
   });
-  const plainKeyCandidates = blindContactKeyCandidates(plainKeyRaw, {
-    workspaceId: args.workspaceId,
-    purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY,
-  });
-  // 探测明文键是否已被既有**不同**联系人占用。用途有二：① 非歧义时决定是否走拒并键；
-  // ② 决定 email 能否作拒并判别符（占用 = catch-all/RISKY 共享 → 不可信，退回人名）。
-  const activeKeyHit = await tx.canonicalContact.findUnique({
-    where: {
-      workspaceId_dedupeKey: {
-        workspaceId: args.workspaceId,
-        dedupeKey: plainKey,
-      },
+  const contact = await tx.canonicalContact.create({
+    data: {
+      workspaceId: args.workspaceId, companyId: args.company.id, fullName: c.fullName,
+      title: c.title, seniority: c.seniority, department: c.department,
+      dedupeKey,
     },
     select: { id: true },
   });
-  const retiredKeyHit =
-    activeKeyHit == null &&
-    plainKeyCandidates.length > 1 &&
-    typeof (tx.canonicalContact as { findFirst?: unknown }).findFirst === 'function'
-      ? await tx.canonicalContact.findFirst({
-          where: {
-            workspaceId: args.workspaceId,
-            dedupeKey: { in: plainKeyCandidates.slice(1) },
-          },
-          select: { id: true },
-        })
-      : null;
-  const plainCollides = activeKeyHit != null || retiredKeyHit != null;
-  const usableEmail = email && !plainCollides ? email : undefined; // 未占用的 email 才可信作判别符
-  const dedupeKey =
-    ambiguous || plainCollides
-      ? blindContactKey(
-          declinedContactIdentity(
-            {
-              fullName: c.fullName,
-              email: usableEmail,
-              externalIds: c.externalIds,
-            },
-            args.company.dedupeKey,
-          ),
-          {
-            workspaceId: args.workspaceId,
-            purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY,
-          },
-        )
-      : plainKey;
-  const contact = await tx.canonicalContact.upsert({
-    where: {
-      workspaceId_dedupeKey: { workspaceId: args.workspaceId, dedupeKey },
-    },
-    update: {
-      ...(c.title ? { title: c.title } : {}),
-      ...(c.seniority ? { seniority: c.seniority } : {}),
-      ...(c.department ? { department: c.department } : {}),
-    },
-    create: {
-      workspaceId: args.workspaceId,
-      companyId: args.company.id,
-      fullName: c.fullName,
-      title: c.title ?? null,
-      seniority: c.seniority ?? null,
-      department: c.department ?? null,
-      dedupeKey,
-    },
-  });
+  if (ambiguous || c.expectedContactId || registryPointValues(args.adapterKey, c.externalIds).length !== 1) {
+    await tx.fieldEvidence.create({ data: {
+      workspaceId: args.workspaceId, entityType: 'contact', entityId: contact.id,
+      field: 'identity.review', value: { status: 'PENDING', reason: ambiguous || c.expectedContactId ? 'AMBIGUOUS' : 'UNBOUND' },
+      providerKey: args.adapterKey, license: resolveEvidenceLicense(c.license, args.adapterKey),
+      sourceUrl: safeSourceUrl(c.sourcePage), allowedActions: [], dataClass: 'red',
+    } });
+  }
   return contact.id;
 }
 
@@ -543,7 +498,6 @@ async function mergeIntoContact(
       value: {
         match_rule: hit.matchRule,
         matched_from: args.adapterKey,
-        ...(hit.score != null ? { score: hit.score } : {}),
       } as unknown as Prisma.InputJsonValue,
       providerKey: args.adapterKey,
       license: resolveEvidenceLicense(c.license, args.adapterKey),
