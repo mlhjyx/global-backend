@@ -13,6 +13,7 @@ import {
   type SellerWebsiteLink,
 } from '../adapters/site-links';
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
+import { websiteDraftQuotes, type WebsiteProgressPage } from '../company/understanding-website-draft';
 import type { CrawledPage, UnderstandingActivities } from './understanding.activities';
 import type { UnderstandingStage } from './understanding.run-failure';
 import type { UnderstandingWorkflowInput } from './understanding.workflow';
@@ -34,6 +35,7 @@ interface WebsitePageExtraction {
   pages: CrawledPage[];
   claims: Parameters<UnderstandingActivities['persistClaims']>[0]['pages'];
   offerings: Parameters<UnderstandingActivities['persistOfferings']>[0]['pages'];
+  progress?: WebsiteProgressPage[];
 }
 
 const EXTRACTION_RESERVE_MS = 9_000;
@@ -64,8 +66,9 @@ export async function extractWebsitePages(input: {
   activities: UnderstandingActivities;
   selectSubpages: UnderstandingActivities['selectWebsiteSubpages'];
   setStage: (stage: UnderstandingStage) => void;
+  saveHomepage?: (page: CrawledPage) => Promise<boolean>;
 }): Promise<WebsitePageExtraction> {
-  const { website: authority, deadlineAt, activities, selectSubpages, setStage } = input;
+  const { website: authority, deadlineAt, activities, selectSubpages, setStage, saveHomepage } = input;
   const website = authority.website;
   const workflowScope = CancellationScope.current();
   const remaining = deadlineAt - Date.now();
@@ -73,6 +76,8 @@ export async function extractWebsitePages(input: {
 
   const home: PageProgress = {};
   const progress = new Map<string, PageProgress>([[sellerWebsiteUrlKey(website), home]]);
+  const scheduledUrls = new Map<string, string>([[sellerWebsiteUrlKey(website), website]]);
+  let homepageSaved = false;
   let profile: WebsiteProfile | undefined;
   let partial = false;
   let catalogRenderStarted = false;
@@ -102,12 +107,12 @@ export async function extractWebsitePages(input: {
 
   const analyze = async (result: PageProgress, page: CrawledPage, renderCatalog: boolean): Promise<void> => {
     result.page = page;
-    if (deadlineAt - Date.now() < MIN_MODEL_ATTEMPT_MS) {
+    if (deadlineAt - Date.now() < MIN_MODEL_ATTEMPT_MS || page.modelText === '') {
       partial = true;
       return;
     }
     const claims = capture('extract', () => activities.extractClaims({
-      ...authority, deadlineAt, text: page.text, sourceUrl: page.url,
+      ...authority, deadlineAt, text: page.modelText ?? page.text, sourceUrl: page.url,
     }), result === home).then((value) => { result.claims = value; });
     const offerings = async () => {
       if (result !== home && !page.productRole) return;
@@ -132,19 +137,28 @@ export async function extractWebsitePages(input: {
         return;
       }
       result.offerings = await capture('extract', () => activities.extractOfferings({
-        ...authority, deadlineAt, text: source.text, guided: true,
+        ...authority, deadlineAt, text: source.modelText ?? source.text, guided: true,
       }), result === home);
     };
     await Promise.all([claims, offerings()]);
   };
 
+  // Let the homepage write finish before a subpage or model call can use the
+  // remaining extraction budget. The outer workflow can still cancel the write.
+  const firstPage = saveHomepage && await activities.crawlWebsite({
+    ...authority, deadlineAt: deadlineAt - 7_000,
+  });
+  if (firstPage && saveHomepage && websiteDraftQuotes(firstPage.modelText ?? '').length) {
+    setStage('persistClaims');
+    homepageSaved = await saveHomepage(firstPage);
+  }
   const collect = async () => {
     // Homepage failure, including robots denial, is always handled by the caller.
-    const page = await activities.crawlWebsite({ ...authority, deadlineAt });
+    const page = firstPage || await activities.crawlWebsite({ ...authority, deadlineAt });
     setStage('extract');
     const homepage = analyze(home, page, false);
-    const profileWork = capture('extractProfile', () => activities.extractWebsiteProfile({
-      ...authority, deadlineAt, text: page.text,
+    const profileWork = page.modelText === '' ? Promise.resolve() : capture('extractProfile', () => activities.extractWebsiteProfile({
+      ...authority, deadlineAt, text: page.modelText ?? page.text,
     }), true).then((value) => { profile = value; });
 
     const collectSubpages = async () => {
@@ -159,6 +173,7 @@ export async function extractWebsitePages(input: {
         if (progress.has(key)) return;
         const entry: PageProgress = {};
         progress.set(key, entry);
+        scheduledUrls.set(key, link.url);
         const loaded = capture('crawlPages', () => activities.crawlWebsitePage({
           ...authority, link, deadlineAt: optional ? deadlineAt - EXTRACTION_RESERVE_MS : deadlineAt,
         }));
@@ -196,7 +211,7 @@ export async function extractWebsitePages(input: {
   };
 
   try {
-    await CancellationScope.withTimeout(remaining, async () => {
+    await CancellationScope.withTimeout(firstPage ? Math.max(1, deadlineAt - Date.now()) : remaining, async () => {
       try {
         await collect();
       } catch (error) {
@@ -206,8 +221,8 @@ export async function extractWebsitePages(input: {
     });
   } catch (error) {
     if (workflowScope.consideredCancelled) throw error;
-    if (deadlineExhausted(error)) throw understandingTimeout();
-    if (!isCancellation(error)) throw error;
+    if (deadlineExhausted(error) && !homepageSaved) throw understandingTimeout();
+    if (!isCancellation(error) && !deadlineExhausted(error)) throw error;
     partial = true;
   }
 
@@ -216,12 +231,17 @@ export async function extractWebsitePages(input: {
   const hasUsableResult = Boolean(pages.some(({ claims, offerings }) =>
     claims?.claims.length || offerings?.offerings.length) ||
     websiteProfile?.industry?.trim() || websiteProfile?.summary?.trim());
-  if (!hasUsableResult && partial) {
+  if (!hasUsableResult && partial && !homepageSaved) {
     setStage(home.page ? 'extract' : 'crawlWebsite');
     throw firstHomeFailure ?? understandingTimeout();
   }
   return {
     partial,
+    ...(saveHomepage ? { progress: [...progress].map(([key, { page, rendered }]): WebsiteProgressPage => {
+      const result = rendered ?? page;
+      return { url: scheduledUrls.get(key) ?? website, status: result ?
+        (websiteDraftQuotes(result.modelText ?? '').length ? 'WITH_EVIDENCE' : 'FETCHED') : 'UNFINISHED' };
+    }) } : {}),
     profile,
     pages: pages.flatMap(({ page, rendered }) => rendered ? [rendered] : page ? [page] : []),
     claims: pages.flatMap(({ page, claims }) => page && claims ? [{

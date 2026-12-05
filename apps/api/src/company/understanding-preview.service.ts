@@ -10,6 +10,8 @@ import {
   classifySellerWebsiteChannel,
   type SellerWebsiteChannel,
 } from './seller-source-allowlist';
+import { evidenceBlocksEnabled } from '../adapters/page-evidence-blocks';
+import { HOME_DRAFT_SOURCE_PREFIX, WEBSITE_PROGRESS_SOURCE_PREFIX } from './understanding-website-draft';
 import { readUnderstandingState, type UnderstandingState } from './understanding-state';
 
 /**
@@ -94,6 +96,13 @@ export interface UnderstandingPreview {
   failure: { stage: string; code: string } | null;
   partial?: true;
   pagesAnalyzed: number;
+  websiteDraft?: {
+    quotes: { quote: string; sourceUrl: string }[];
+    selected: number | null;
+    fetched: number | null;
+    withEvidence: number | null;
+    unfinished: number | null;
+  };
   industry: { raw: string | null; suggested: IndustrySuggestion; options: IndustryOption[] };
   products: { name: string; source: string | null; sourceUrl: string | null; evidence: string | null }[];
   markets: {
@@ -284,6 +293,8 @@ export class UnderstandingPreviewService {
         );
 
         const documents = await this.loadDocumentsSummary(tx, companyId);
+        const websiteDraft = evidenceBlocksEnabled() && authority
+          ? await this.readWebsiteDraft(tx, companyId, company.website) : undefined;
 
         return {
           companyId: company.id,
@@ -296,6 +307,7 @@ export class UnderstandingPreviewService {
           failure: parseFailure(company.understandingLastError),
           ...(state === 'ready' && company.understandingPartial ? { partial: true } : {}),
           pagesAnalyzed,
+          ...(websiteDraft ? { websiteDraft } : {}),
           industry: { raw: company.industry, suggested, options },
           products,
           markets,
@@ -306,6 +318,40 @@ export class UnderstandingPreviewService {
       },
       { maxWait: 10_000, timeout: 15_000 },
     );
+  }
+
+  private async readWebsiteDraft(tx: Prisma.TransactionClient, companyId: string,
+    website: string | null): Promise<UnderstandingPreview['websiteDraft']> {
+    const latest = await tx.outboxEvent.findFirst({
+      where: { aggregateId: companyId, eventType: 'CompanyProfileCreated' },
+      orderBy: { id: 'desc' },
+      select: { eventId: true, payload: true },
+    });
+    if (!latest || !latest.payload || typeof latest.payload !== 'object' || Array.isArray(latest.payload) ||
+        latest.payload.website !== website) return undefined;
+    const [draft, pages] = await Promise.all([
+      tx.knowledgeSource.findUnique({
+        where: { companyId_ingestKey: { companyId, ingestKey: `${HOME_DRAFT_SOURCE_PREFIX}${latest.eventId}` } },
+        select: { claims: {
+          where: { status: { not: 'REVOKED' } },
+          select: { evidence: { select: { sourceUrl: true, snippet: true }, take: 1 } },
+          take: 8,
+        } },
+      }),
+      tx.knowledgeSource.findMany({
+        where: { companyId, type: 'website_progress', ingestKey: { startsWith: `${WEBSITE_PROGRESS_SOURCE_PREFIX}${latest.eventId}:` } },
+        select: { status: true },
+      }),
+    ]);
+    if (!draft && !pages.length) return undefined;
+    return {
+      quotes: (draft?.claims ?? []).flatMap(({ evidence }) => evidence.flatMap(({ sourceUrl, snippet }) =>
+        sourceUrl && snippet ? [{ sourceUrl, quote: snippet }] : [])),
+      selected: pages.length || null,
+      fetched: pages.length ? pages.filter(({ status }) => status !== 'UNFINISHED').length : draft ? 1 : null,
+      withEvidence: pages.length ? pages.filter(({ status }) => status === 'WITH_EVIDENCE').length : draft ? 1 : null,
+      unfinished: pages.length ? pages.filter(({ status }) => status === 'UNFINISHED').length : null,
+    };
   }
 
   private normalizeParsedMeta(raw: unknown): UnderstandingPreviewDocumentParsedMeta | null {

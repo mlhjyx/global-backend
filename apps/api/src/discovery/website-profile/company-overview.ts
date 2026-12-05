@@ -1,3 +1,4 @@
+import type { PageEvidence } from '../../adapters/page-evidence-blocks';
 import { streamingWebsiteUrl } from '../streaming/stored-extraction';
 import { STREAMING_PROFILE_FIELD } from '../../lead/company-profile';
 import type { Prisma } from '@prisma/client';
@@ -17,6 +18,7 @@ export interface CompanyOverviewPage {
   readonly url: string;
   readonly text: string;
   readonly fetchedAt: string;
+  readonly pageEvidence?: PageEvidence;
 }
 
 export interface CompanyWebsiteOverview {

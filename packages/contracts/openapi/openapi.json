@@ -4896,6 +4896,45 @@
                         "pagesAnalyzed": {
                           "type": "integer"
                         },
+                        "websiteDraft": {
+                          "type": "object",
+                          "properties": {
+                            "quotes": {
+                              "type": "array",
+                              "items": {
+                                "type": "object",
+                                "required": [
+                                  "quote",
+                                  "sourceUrl"
+                                ],
+                                "properties": {
+                                  "quote": {
+                                    "type": "string"
+                                  },
+                                  "sourceUrl": {
+                                    "type": "string"
+                                  }
+                                }
+                              }
+                            },
+                            "selected": {
+                              "type": "integer",
+                              "nullable": true
+                            },
+                            "fetched": {
+                              "type": "integer",
+                              "nullable": true
+                            },
+                            "withEvidence": {
+                              "type": "integer",
+                              "nullable": true
+                            },
+                            "unfinished": {
+                              "type": "integer",
+                              "nullable": true
+                            }
+                          }
+                        },
                         "partial": {
                           "type": "boolean",
                           "description": "已保存可审阅的结果，部分官网页面未分析。"
