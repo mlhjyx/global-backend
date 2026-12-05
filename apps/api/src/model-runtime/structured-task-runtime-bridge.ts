@@ -245,8 +245,8 @@ function cachedResultIsValid<Output>(
   }
 }
 
-function boundedStructuredTaskInput(input: GenerateStructuredInput) {
-  const registeredTask = getTask(input.task);
+function boundedStructuredTaskInput(input: GenerateStructuredInput, context: AiContext) {
+  const registeredTask = getTask(input.task, context.websiteEvidenceVersion);
   if (!registeredTask) throw new Error("TASK_MAX_OUTPUT_TOKENS_UNAVAILABLE");
   const registeredMaxOutputTokens = registeredTask.maxOutputTokens;
   const maxOutputTokens = input.maxTokens ?? registeredMaxOutputTokens;
@@ -306,7 +306,7 @@ function assembleStructuredTaskContext(
 export function prepareStructuredTaskRuntimeInput(
   input: GenerateStructuredInput, context: AiContext, options: StructuredTaskRuntimeOptions = {},
 ) {
-  const { registeredTask, boundedInput } = boundedStructuredTaskInput(input);
+  const { registeredTask, boundedInput } = boundedStructuredTaskInput(input, context);
   const contractVersion = options.contractVersion ?? `structured-task-contract/${input.task}/v1`;
   const protocol = options.protocol ?? "openai_chat_completions";
   const requestedAlias = input.model ?? "gateway-default";

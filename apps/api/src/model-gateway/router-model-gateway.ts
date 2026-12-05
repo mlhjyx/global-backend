@@ -286,7 +286,7 @@ export class RouterModelGateway extends ModelGateway {
     cached: Readonly<{ data: T; model: string }>,
   ): Promise<ModelResult<T>> {
     assertNoCallerModelIdentitySubstitutes(context);
-    const task = (await import("../ai-tasks/task-registry")).getTask(input.task);
+    const task = (await import("../ai-tasks/task-registry")).getTask(input.task, context.websiteEvidenceVersion);
     const promptTrace = task && modelPromptTrace(task.promptVersion, input, {
       workspaceId: context.workspaceId,
       promptTrace: { ...context.promptTrace, fallbackIndex: null },
@@ -772,7 +772,7 @@ export class RouterModelGateway extends ModelGateway {
     const chain = this.router.route(op, input.task);
     if (chain.length === 0) throw new Error(`no model provider for ${op}/${input.task}`);
     const discovery = currentDiscoveryV3OperationScope(ctx);
-    const registeredTask = (await import("../ai-tasks/task-registry")).getTask(input.task);
+    const registeredTask = (await import("../ai-tasks/task-registry")).getTask(input.task, ctx.websiteEvidenceVersion);
     const reasoningEffort = op === "reviewVision" || op === "embed"
       ? undefined
       : input.reasoningEffort ?? registeredTask?.reasoningEffort;

@@ -1,3 +1,4 @@
+import { SELLER_CONTACT_SECTION, sellerContactSectionRange, validatedSellerContactSection } from '../../adapters/seller-public-contact-channels';
 import { scrubPiiKeepingTaxIds } from '../../common/pii-scrub';
 
 /**
@@ -28,4 +29,16 @@ export function normalizeArtifactPageText(rawText: string): string {
     .replace(/\n{3,}/gu, '\n\n')
     .trim();
   return Array.from(normalized).slice(0, MAX_ARTIFACT_PAGE_TEXT_CODE_POINTS).join('');
+}
+
+/** The seller recipe preserves only its validated organization-channel section. */
+export function normalizeSellerWebsiteArtifactText(rawText: string, sourceUrl: string): string {
+  const section = sellerContactSectionRange(rawText);
+  if (!section) return normalizeArtifactPageText(rawText);
+  const lines = validatedSellerContactSection(rawText, sourceUrl);
+  const contacts = lines ? `\n\n${SELLER_CONTACT_SECTION}\n${lines}` : '';
+  const head = normalizeArtifactPageText(rawText.slice(0, section.start));
+  const tail = normalizeArtifactPageText(rawText.slice(section.end));
+  const suffix = tail ? `\n\n${tail}` : '';
+  return Array.from(head + contacts + suffix).slice(0, MAX_ARTIFACT_PAGE_TEXT_CODE_POINTS).join('');
 }

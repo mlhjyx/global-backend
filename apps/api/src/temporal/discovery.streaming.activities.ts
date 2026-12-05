@@ -562,6 +562,7 @@ export function createStreamingDiscoveryActivities(deps: {
               title: extraction?.title ?? null,
               metaDescription: extraction?.metaDescription ?? null,
               visibleText: resolvedExtraction.fallbackText ?? extraction?.visibleText ?? '',
+              ...(extraction?.pageEvidence ? { pageEvidence: extraction.pageEvidence } : {}),
               channelsSummary: buildChannelsSummary(extraction),
               jsonLdSummary: extraction?.jsonLd.descriptions.join(' ') || null,
               overviewPage,

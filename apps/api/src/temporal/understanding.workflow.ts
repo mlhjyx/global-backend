@@ -82,6 +82,12 @@ const INTERACTIVE_EXTRACTION_DEADLINE_PATCH = 'understanding-interactive-extract
 const PARTIAL_WEBSITE_PAGE_EXTRACTION_PATCH = 'understanding-partial-page-extraction-v1';
 // Leave time for result/failure writes and the next preview poll.
 const INTERACTIVE_EXTRACTION_MS = 48_000;
+const HOME_DRAFT_PATCH = 's2-home-checkpoint-v1';
+const checkpointActs = proxyActivities<UnderstandingActivities>({
+  scheduleToCloseTimeout: '6 seconds',
+  startToCloseTimeout: '3 seconds',
+  retry: { maximumAttempts: 2, initialInterval: '500 milliseconds' },
+});
 
 /** An activity stopped by its own timeout or by the interactive deadline. */
 function isInteractiveTimeout(error: unknown): boolean {
@@ -116,22 +122,26 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
     commandId: input.commandId,
   };
   const startedAt = Date.now();
-  await dbActs.setStatus({ companyId, workspaceId, ...command, status: 'ENRICHING' });
+  const evidenceMode = await dbActs.setStatus({ companyId, workspaceId, ...command, status: 'ENRICHING' });
+  const evidenceVersion = evidenceMode === 1 && patched(HOME_DRAFT_PATCH) ? 1 as const : undefined;
+  const evidence = evidenceVersion ? { evidenceVersion } : {};
 
   let stage: UnderstandingStage = 'crawlWebsite';
   let partial: boolean | undefined;
   try {
     if (patched(PARTIAL_WEBSITE_PAGE_EXTRACTION_PATCH)) {
-      const authority = { workspaceId, companyId, website, ...command };
+      const authority = { workspaceId, companyId, website, ...command, ...evidence };
       const result = await extractWebsitePages({
         website: authority,
         deadlineAt: startedAt + INTERACTIVE_EXTRACTION_MS,
         activities: interactiveActs,
         selectSubpages: interactiveActs.selectWebsiteSubpages,
         setStage: (current) => { stage = current; },
+        ...(evidenceVersion ? { saveHomepage: page => checkpointActs.persistWebsiteHomeDraft({ ...authority, page }) } : {}),
       });
       partial = result.partial;
       stage = 'persistClaims';
+      if (result.progress) await dbActs.persistWebsiteProgress({ ...authority, pages: result.progress });
       await dbActs.persistClaims({ ...authority, pages: result.claims });
       stage = 'persistOfferings';
       await dbActs.persistOfferings({ ...authority, pages: result.offerings, guided: true });
@@ -297,6 +307,8 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
             companyId,
             ...command,
             failure: describeUnderstandingFailure(stage, error),
+            ...evidence,
+            ...(evidenceVersion ? { website } : {}),
           }),
         );
       } catch {
@@ -308,7 +320,7 @@ export async function understandingWorkflow(input: UnderstandingWorkflowInput): 
 
   // 5.2.7：理解完成 ≠ 可用。落 REVIEW，等待人工审批（Claim 审批达阈值或显式 confirm）→ ACTIVE。
   await dbActs.setStatus({
-    companyId, workspaceId, ...command, status: 'REVIEW',
+    companyId, workspaceId, ...command, ...evidence, status: 'REVIEW',
     ...(partial === undefined ? {} : { partial }),
   });
 }

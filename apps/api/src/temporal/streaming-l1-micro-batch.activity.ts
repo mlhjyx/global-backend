@@ -499,6 +499,7 @@ async function extractSingleCompanyForMicroBatch(params: {
         title: extraction?.title ?? null,
         metaDescription: extraction?.metaDescription ?? null,
         visibleText: resolved.fallbackText ?? extraction?.visibleText ?? '',
+        ...(extraction?.pageEvidence ? { pageEvidence: extraction.pageEvidence } : {}),
         channelsSummary: buildChannelsSummary(extraction),
         jsonLdSummary: extraction?.jsonLd.descriptions.join(' ') || null,
         registryManufacturingCodes: registryManufacturingCodes(company.attributes),

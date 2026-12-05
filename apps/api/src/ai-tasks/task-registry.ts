@@ -181,7 +181,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'company_understanding.extract_claims': {
     id: 'company_understanding.extract_claims',
-    promptVersion: 'prompt-v1',
+    promptVersion: 'prompt-v2',
     // 理解管线的页面抓取以本契约身份经 Broker（understanding.activities）——白名单收口②填实。
     allowedTools: ['crawl4ai.fetch', 'crawl4ai.render', 'http.get'],
     maxCostCents: 20,
@@ -213,7 +213,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'company_understanding.extract_profile': {
     id: 'company_understanding.extract_profile',
-    promptVersion: 'prompt-v1',
+    promptVersion: 'prompt-v2',
     allowedTools: [],
     maxCostCents: 10,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
@@ -238,7 +238,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'company_understanding.extract_offerings': {
     id: 'company_understanding.extract_offerings',
-    promptVersion: 'prompt-v1',
+    promptVersion: 'prompt-v2',
     allowedTools: [],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
@@ -409,7 +409,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.classify_trade_role': {
     id: 'discovery.classify_trade_role',
-    promptVersion: 'prompt-v1',
+    promptVersion: 'prompt-v2',
     // G3 5.4 + BI-14 + 流式 L1：官网画像抓首页/Impressum/联系页，raw-http-extractor 经 Broker 调 http.get。
     allowedTools: ['crawl4ai.fetch', 'crawl4ai.render', 'http.get'],
     maxCostCents: 3,
@@ -608,7 +608,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
    */
   'discovery.quick_judge': {
     id: 'discovery.quick_judge',
-    promptVersion: 'prompt-v1',
+    promptVersion: 'prompt-v2',
     allowedTools: [],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
@@ -635,7 +635,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.qualify_fit': {
     id: 'discovery.qualify_fit',
-    promptVersion: 'prompt-v1',
+    promptVersion: 'prompt-v2',
     allowedTools: [],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
@@ -860,8 +860,23 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
 };
 
-export function getTask(id: string): AiTaskContract | undefined {
-  return AI_TASKS[id];
+const PAGE_EVIDENCE_TASKS = new Set([
+  'company_understanding.extract_claims',
+  'company_understanding.extract_profile',
+  'company_understanding.extract_offerings',
+  'discovery.classify_trade_role',
+  'discovery.quick_judge',
+  'discovery.qualify_fit',
+]);
+
+export function getTask(id: string, websiteEvidenceVersion?: 1): AiTaskContract | undefined {
+  const task = AI_TASKS[id];
+  if (task && PAGE_EVIDENCE_TASKS.has(id) && process.env.EVIDENCE_BLOCKS_VERSION !== '1' &&
+      !(websiteEvidenceVersion === 1 && id.startsWith('company_understanding.'))) {
+    // Keep both the model-result cache key and the prompt trace on the baseline.
+    return { ...task, promptVersion: 'prompt-v1' };
+  }
+  return task;
 }
 
 for (const contract of Object.values(AI_TASKS)) {
