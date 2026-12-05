@@ -618,6 +618,10 @@
     "sanctions_entity": [
       "SELECT"
     ],
+    "sanctions_screening_evidence": [
+      "INSERT",
+      "SELECT"
+    ],
     "sanctions_screening_result": [
       "DELETE",
       "INSERT",

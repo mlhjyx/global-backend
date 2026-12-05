@@ -68,21 +68,21 @@ UPDATE sanctions_source SET status = 'DISABLED', updated_at = now()
 ### 新名单何时生效
 
 - **客户 Worker**：启动时建一次内存索引，之后每次 `qualify` 开始时都会重建，刷新后下一次评分即生效，无需重启。
-- **API（`accept` 硬门）**：启动时建索引，之后每 `SANCTIONS_INDEX_REBUILD_MS`（默认 1 小时）重建一次；需要立刻生效时重建或重启 API 容器。
+- **API（`accept` 硬门）**：启动时建索引，之后每 `SANCTIONS_INDEX_REBUILD_MS`（默认 1 小时）重建一次。名单更新后，采纳暂缓到 API 索引追上库内刷新时间，再重试。
 
 ## 4. 新鲜度拦截与告警
 
-### 评分与采纳门（[sanctions-freshness.ts](../../apps/api/src/sanctions/sanctions-freshness.ts)）
+### 评分新鲜度与采纳硬门
 
-在 `qualify` 和 `accept` 执行前检查所有 `ENABLED` 源的 `last_refreshed_at`（阈值走环境变量）：
+`qualify` 按 [sanctions-freshness.ts](../../apps/api/src/sanctions/sanctions-freshness.ts) 检查 `ENABLED` 源的刷新状态，阈值由环境变量控制。
 
 | 条件 | 判定 | 行为 |
 | --- | --- | --- |
 | 名单年龄 `<= SANCTIONS_LIST_MAX_AGE_DAYS`（默认 7 天）且无 `FAILED` 源 | `fresh` | 正常筛查 |
-| 超过 7 天，或任一 `ENABLED` 源为 `FAILED` | `stale` | 筛查照跑，但 `qualify` 不产出 `recommended`（降 `needs_review`），`accept` 拒绝（`SANCTIONS_LIST_STALE`） |
+| 超过 7 天，或任一 `ENABLED` 源为 `FAILED` | `stale` | 筛查照跑，但 `qualify` 不产出 `recommended`（降 `needs_review`） |
 | 超过 `SANCTIONS_LIST_BLOCK_AGE_DAYS`（默认 14 天），或任一 `ENABLED` 源从未刷新 | `blocked` | `qualify` 整批进 `sanctions_hold`（保留 `suppressed` 优先），发 `SanctionsListStale` 集成事件 |
 
-处置原则是先刷新名单再恢复放行，不要靠调大阈值绕过。
+`accept` 在名单门启用后要求三源均为 `DONE`，各自在 72 小时内刷新（如果 `SANCTIONS_LIST_MAX_AGE_DAYS` 更短则取更短窗口），且筛查版本和水位与当前库一致。覆盖不齐、名单过期或索引落后时返回 `409 SANCTIONS_LIST_STALE`，刷新完成后重试。
 
 ### 判定 L0 硬门与补数队列
 
@@ -98,3 +98,21 @@ UPDATE sanctions_source SET status = 'DISABLED', updated_at = now()
 进入 `yellow` 或 `red` 时会发送 `SanctionsListStale` 集成事件（按工作空间、状态、失败源集合和缺失源集合做 6 小时去重）。
 
 另外，L0 门（G3 国家 / G4 规模 / G5 域名）判 `UNKNOWN` 时对应的 `gate_enrichment_task` 补数表目前没有活跃后台消费者，写入由 [gate-enrichment-task-flag.ts](../../apps/api/src/discovery/judgment/gate-enrichment-task-flag.ts) 的 `GATE_ENRICHMENT_TASK_WRITE_ENABLED` 开关控制，**默认关闭**以防死队列堆积。
+
+## 5. 给已交付买家补筛
+
+迁移随引擎换版后，由主控在部署提交的源码工作树执行。使用已注入的 `APP_DATABASE_URL`（`app_user`）和在用引擎的制裁规则配置。命令从库中加载 OFAC SDN、OFAC Consolidated 和 EU FSF，无下载动作。
+
+在仓库外准备权限为 `0600` 的清单。每个对象指定一个工作空间的 `workspaceId` 及该空间的 `deliveryEventIds` 数组，值使用小写 UUID。每次最多 200 条交付，按工作空间和买家公司去重筛查。只有已被 SaaS 确认接收、线索仍为已交付状态且事件买家与当前线索吻合的交付才会处理。
+
+```bash
+cd apps/api
+node --import tsx scripts/rescreen-delivered-buyers.mts --dry-run --batch="$BATCH_ID" --manifest="$MANIFEST"
+node --import tsx scripts/rescreen-delivered-buyers.mts --execute --batch="$BATCH_ID" --manifest="$MANIFEST"
+```
+
+`BATCH_ID` 是本批 UUID，`MANIFEST` 是清单的绝对路径。预演在只读事务内完成，只输出汇总计数。正式执行按工作空间提交，同批同交付重跑会计入 `alreadyRecordedDeliveries`。若有失败或覆盖不足，保留同一批号重试剩余交付。确需按新名单重新核验已完成记录时，使用新批号。新疑似命中进入常规复核，已有未清或确认命中继续拦截。输出中的 `clear` 统计本次匹配无命中的买家，`blockedByReview` 仍可能包含其中有未清历史命中的买家。
+
+补筛命中时，同工作空间该买家的线索进入 `sanctions_hold`，禁联优先保留。已交付线索保留原状态和交付事件。系统按 ICP 给运营发出站内待复核提醒，交付、联系人补交、外联草稿及发信前检查使用当前隔离状态。发信前会检查收件邮箱是否属于该租户中被隔离买家的联系人或公司渠道。人工确认误报后，已交付线索恢复到推荐队列；确认真命中则继续拦截。
+
+线索包的 `sanctions.status` 反映当前核验。`historical_clear` 保存交付时无命中的证据，`historical_false_positive` 保存人工排除疑似命中后放行的证据，包含名单版本、筛查规则和名单条目引用。三源中任一源刷新、公司版本变化或名单过期，都需要符合新条件的证据才能继续返回当前通过。

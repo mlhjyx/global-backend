@@ -6,7 +6,7 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { createHash, createHmac } from 'node:crypto';
-import type { Prisma, PrismaClient } from '@prisma/client';
+import { Prisma, type PrismaClient } from '@prisma/client';
 import {
   assertExecutionBudgetPlatformWriterPrincipal,
   EXECUTION_BUDGET_PLATFORM_WRITER_DATABASE,
@@ -14,7 +14,7 @@ import {
 } from '../prisma/platform-writer.database';
 import { PrismaService } from '../prisma/prisma.service';
 import { canonicalizeSuppressionValue } from '../discovery/suppression-value';
-import { parseOutreachDncPeppers } from '../compliance/pii-crypto';
+import { encryptPiiCandidates, parseOutreachDncPeppers, PII_PURPOSE } from '../compliance/pii-crypto';
 
 export const OUTREACH_DNC_REASONS = [
   'unsubscribe',
@@ -82,9 +82,39 @@ export async function globalSuppressedEmails(tx: Prisma.TransactionClient, email
   return new Set(rows.map(row => byHash.get(row.emailHash)!));
 }
 
+/** Match only tenant-owned contact points and company channels. Review holds are reversible. */
+async function sanctionsHeldEmails(tx: Prisma.TransactionClient, workspaceId: string, emails: readonly string[]) {
+  const ciphertextToEmail = new Map<string, string>();
+  for (const email of emails) {
+    for (const ciphertext of encryptPiiCandidates(email, { workspaceId, purpose: PII_PURPOSE.CONTACT_POINT_VALUE })) {
+      ciphertextToEmail.set(ciphertext, email);
+    }
+  }
+  const rows = await tx.$queryRaw<{ value: string; named: boolean }[]>`
+    WITH held_buyers AS (
+      SELECT canonical_company_id FROM sanctions_screening_result
+      WHERE workspace_id = ${workspaceId}::uuid AND status = 'potential_match'
+        AND review_state <> 'cleared_false_positive'
+    )
+    SELECT cp.value, true AS named
+    FROM contact_point cp
+    JOIN canonical_contact cc ON cc.id = cp.contact_id AND cc.workspace_id = cp.workspace_id
+    JOIN held_buyers hb ON hb.canonical_company_id = cc.company_id
+    WHERE cp.workspace_id = ${workspaceId}::uuid AND cp.type = 'email'
+      AND cp.value IN (${Prisma.join([...ciphertextToEmail.keys()])})
+    UNION
+    SELECT ch.value, false AS named
+    FROM company_contact_channel ch
+    JOIN held_buyers hb ON hb.canonical_company_id = ch.company_id
+    WHERE ch.workspace_id = ${workspaceId}::uuid AND ch.channel = 'email'
+      AND ch.value IN (${Prisma.join(emails)})
+  `;
+  return new Set(rows.map(({ value, named }) => named ? ciphertextToEmail.get(value) : value));
+}
+
 /**
  * DNC 检查（M2 步 11-1；MT-P2 加固为带 pepper HMAC）：发送前同时检查
- *   1) 本 workspace 的 suppression_record（email 类型，RLS 隔离）；
+ *   1) 本 workspace 的 suppression_record（email 类型）与未清制裁命中，RLS 隔离；
  *   2) 平台级 outreach_global_suppression（以 `HMAC-SHA256(pepper, 'outreach-dnc:v1:' + canonical)`
  *      存储 64 位小写 hex，支持 `OUTREACH_DNC_HMAC_RETIRED_PEPPERS` 平滑轮换；HTTP 响应仍保留
  *      `sha256(canonical)` 作为瞬态关联键）。
@@ -164,13 +194,14 @@ export class OutreachDncService {
       storageHashesByEmail.set(email, hashesForEmail);
     }
 
-    const [tenantRows, globalRows] = await Promise.all([
-      this.prisma.withWorkspace(workspaceId, (tx) =>
+    const [[tenantRows, sanctionsHeld], globalRows] = await Promise.all([
+      this.prisma.withWorkspace(workspaceId, (tx) => Promise.all([
         tx.suppressionRecord.findMany({
           where: { type: 'email', value: { in: canonical } },
           select: { value: true, reason: true },
         }),
-      ),
+        sanctionsHeldEmails(tx, workspaceId, canonical),
+      ])),
       this.prisma.outreachGlobalSuppression.findMany({
         where: { emailHash: { in: allStorageHashes } },
         select: { emailHash: true, reason: true },
@@ -193,6 +224,7 @@ export class OutreachDncService {
       }
       const reasons = [
         ...(tenant.has(email) ? [`tenant:${tenant.get(email)}`] : []),
+        ...(sanctionsHeld.has(email) ? ['tenant:sanctions_hold'] : []),
         ...globalReasons,
       ];
       return { emailHash, suppressed: reasons.length > 0, reasons };

@@ -1226,6 +1226,32 @@ model SanctionsScreeningResult {
   @@map("sanctions_screening_result")
 }
 
+/// A completed company-name screening. The review state lives in SanctionsScreeningResult.
+model SanctionsScreeningEvidence {
+  workspaceId        String   @map("workspace_id") @db.Uuid
+  executionKey       String   @map("execution_key")
+  leadId             String   @map("lead_id") @db.Uuid
+  canonicalCompanyId String   @map("canonical_company_id") @db.Uuid
+  companyVersion     Int      @map("company_version")
+  /// LeadQualified event UUID, validated against the tenant, lead and buyer when written.
+  deliveryEventId    String?  @map("delivery_event_id") @db.Uuid
+  outcome            String
+  matches            Json
+  screenedAt         DateTime @map("screened_at")
+  listVersions       Json     @map("list_versions")
+  listWatermarks     Json     @map("list_watermarks")
+  ruleVersion        String   @map("rule_version")
+  listStale          Boolean  @map("list_stale")
+
+  lead Lead @relation(fields: [workspaceId, leadId], references: [workspaceId, id], onDelete: Cascade, map: "sanctions_screening_evidence_lead_fkey")
+
+  @@id([workspaceId, executionKey])
+  @@index([workspaceId, canonicalCompanyId, screenedAt(sort: Desc)], map: "sanctions_screening_evidence_company_time_idx")
+  @@index([workspaceId, leadId], map: "sanctions_screening_evidence_lead_idx")
+  @@index([workspaceId, deliveryEventId], map: "sanctions_screening_evidence_delivery_idx")
+  @@map("sanctions_screening_evidence")
+}
+
 /// 待办3 · 专利发明人缓存（scale-safe #89 fast-follow）。平台级共享、**无 workspace_id、无 RLS**（镜像 source_signal）。
 /// 机制：一次共享大扫（Job User 只读）把「近5年·独家申请人·仅 name」的 assignee→inventor 拉回本表 →
 ///       逐公司发现时只读本表（零 BQ 字节）。一行 = 一个 (assignee 归一名, 公司国别, 发明人名)。
@@ -2893,6 +2919,7 @@ model Lead {
   createdAt          DateTime   @default(now()) @map("created_at")
   updatedAt          DateTime   @updatedAt @map("updated_at")
 
+  sanctionsScreeningEvidence SanctionsScreeningEvidence[]
   canonicalCompany CanonicalCompany    @relation(fields: [canonicalCompanyId], references: [id], onDelete: Cascade)
   decisions        LeadDecision[]
   outcomes         LeadOutcome[]
