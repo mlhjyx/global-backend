@@ -270,6 +270,53 @@ function targetCountries(filters: Record<string, unknown>): CountryEntry[] {
   return found;
 }
 
+export type SearchMarket = Readonly<{
+  countryISO2?: string;
+  language: string;
+  locale: string;
+}>;
+
+export function searchMarketContextEnabled(env = process.env): boolean {
+  return /^(?:on|true|1)$/iu.test(env.SEARCH_MARKET_CONTEXT?.trim() ?? '');
+}
+
+export function resolveSearchMarkets(query: { filters?: Record<string, unknown> }): readonly SearchMarket[] {
+  const countries = targetCountries(query.filters ?? {});
+  return countries.map((country) => {
+    const countryISO2 = country.iso2.toUpperCase();
+    const language = country.language === 'en' ? new Intl.Locale(`und-${countryISO2}`).maximize().language : country.language;
+    return { countryISO2, language, locale: `${language}-${countryISO2}` };
+  });
+}
+
+/** Existing business identity, e.g. a buyer's registered country or a seller's website. */
+export function searchMarketForCountry(country?: string | null, region?: string | null): SearchMarket | undefined {
+  return searchMarketContextEnabled() ? resolveSearchMarkets({ filters: { country, region } })[0] : undefined;
+}
+
+/** Interleave markets inside the caller's existing query cap. */
+export function planMarketSearches(
+  query: { filters?: Record<string, unknown> },
+  limit: number,
+  build: (market?: SearchMarket) => readonly string[],
+): Array<{ q: string; market?: SearchMarket }> {
+  const markets = searchMarketContextEnabled() ? resolveSearchMarkets(query).slice(0, limit) : [];
+  if (!markets.length) return build().slice(0, limit).map(q => ({ q }));
+  const batches = markets.map(market => build(market));
+  return Array.from({ length: limit }, (_, index) => batches.flatMap((batch, marketIndex) => {
+    const q = batch[index];
+    return q ? [{ q, market: markets[marketIndex] }] : [];
+  })).flat().slice(0, limit);
+}
+
+export function searchMarketCountryName(market: SearchMarket): string | undefined {
+  const code = market.countryISO2?.toLowerCase();
+  if (!code) return undefined;
+  const entry = COUNTRIES.find(country => country.iso2 === code);
+  if (entry?.language === market.language) return entry.name;
+  return new Intl.DisplayNames([market.language], { type: 'region', fallback: 'none' }).of(code.toUpperCase());
+}
+
 export function searchLanguageFor(query: { filters?: Record<string, unknown> }): SearchLanguage {
   return targetCountries(query.filters ?? {})[0]?.language ?? 'en';
 }

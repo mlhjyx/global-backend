@@ -163,6 +163,8 @@ export interface GenerateTextInput {
 
 export interface GenerateStructuredInput {
   task: string;
+  /** Public-web site judgement only. Read at a fresh physical send and never part of replay material. */
+  readSearchJudgeClues?: () => string;
   prompt: string;
   system?: string;
   model?: string;

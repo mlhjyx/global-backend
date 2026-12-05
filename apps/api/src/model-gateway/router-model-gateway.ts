@@ -1,3 +1,4 @@
+import { applyLiveSearchJudgeClues } from './search-judge-clues';
 import { observeAcquisitionCall, startAcquisitionCall } from '../runtime/acquisition-call-observation';
 import { paidOperationKey } from "../common/paid-cost-ledger-contract";
 import { modelBudgetOperationKey } from "./model-budget-operation-identity";
@@ -473,7 +474,8 @@ export class RouterModelGateway extends ModelGateway {
         }
       };
       const first = await p.generateStructured<T>(
-        scopedInput,
+        scopedInput.readSearchJudgeClues && !currentDiscoveryV3OperationScope(runCtx)
+          ? applyLiveSearchJudgeClues(scopedInput) : scopedInput,
         runCtx,
       );
       const initialSettlementUnknown = first.usage?.gatewaySettlements?.some(
@@ -543,7 +545,7 @@ export class RouterModelGateway extends ModelGateway {
       }
       try {
         // R3: Do not re-run vendor web search on JSON repair; inject sanitized clues from first.webSearch instead.
-        const { vendorWebSearch: _omitRepairWebSearch, ...repairBaseInput } =
+        const { vendorWebSearch: _omitRepairWebSearch, readSearchJudgeClues: _omitSearchJudgeClues, ...repairBaseInput } =
           scopedInput;
         const repairPromptWithClues = `${input.prompt}${formatWebSearchCluesForRepair(first.webSearch)}`;
         repair = await p.generateStructured<T>(

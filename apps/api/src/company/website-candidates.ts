@@ -1,3 +1,5 @@
+import { searchMarketForCountry } from '../discovery/search-localization';
+import { resolveCompanyJurisdiction } from '../discovery/jurisdiction-resolver';
 import {
   Inject,
   Injectable,
@@ -145,6 +147,7 @@ export function brokerBackedSearxSearch(
           categories?: SearxQuery['categories'];
           engines?: string[];
           language?: string;
+          market?: SearxQuery['market'];
           timeRange?: SearxQuery['timeRange'];
         },
         { results: { url: string; title?: string }[] }
@@ -155,6 +158,7 @@ export function brokerBackedSearxSearch(
           ...(query.categories ? { categories: query.categories } : {}),
           ...(query.engines ? { engines: query.engines } : {}),
           ...(query.language ? { language: query.language } : {}),
+          ...(query.market && { market: query.market }),
           ...(query.timeRange ? { timeRange: query.timeRange } : {}),
         },
         {
@@ -208,7 +212,7 @@ export class WebsiteCandidatesService {
     const company = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
       tx.companyProfile.findUnique({
         where: { id: companyId },
-        select: { id: true, name: true, deletedAt: true },
+        select: { id: true, name: true, website: true, deletedAt: true },
       }),
     );
     if (!company || company.deletedAt) {
@@ -221,10 +225,11 @@ export class WebsiteCandidatesService {
       { q: cjk ? `${name} 官网` : `${name} official site`, categories: ['general'], language: cjk ? 'zh' : 'en' },
       { q: `"${name}"`, categories: ['general'], language: cjk ? 'zh' : 'en' },
     ];
+    const market = searchMarketForCountry(resolveCompanyJurisdiction({ name, domain: company.website })?.iso);
     const search = this.search;
     const settled = await Promise.allSettled(
       queries.map((query) =>
-        search(query, {
+        search(market ? { ...query, market } : query, {
           workspaceId: ctx.workspaceId,
           correlationId: `website-candidates:${companyId}`,
         }),

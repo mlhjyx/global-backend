@@ -1,3 +1,5 @@
+import { braveSearchMarket, countryHintQuery, semanticMarketQuery } from './search-market-wire';
+import { isForeignCountryDomain, type SearchMarket } from '../discovery/search-localization';
 import { acquisitionFailure, startAcquisitionCall } from "../runtime/acquisition-call-observation";
 import { setTimeout as delay } from 'node:timers/promises';
 /**
@@ -225,6 +227,29 @@ async function getJson(args: {
   deps: SearchProviderDeps;
 }): Promise<Buffer> {
   const fetchImpl = args.deps.fetchImpl ?? fetch;
+  const request = (signal: AbortSignal) => fetchImpl(args.url, {
+    method: 'GET',
+    headers: { Accept: 'application/json', ...args.headers },
+    redirect: 'error',
+    signal,
+  });
+  if (args.deps.dispatchDiscoveryV3Wire) {
+    await args.deps.beforeRequest?.();
+    let finish: ReturnType<typeof startAcquisitionCall>;
+    const response = await args.deps.dispatchDiscoveryV3Wire(signal => {
+      finish = startAcquisitionCall('search', searchProviderName[args.prefix]!);
+      return request(signal);
+    }).catch((error: unknown) => {
+      finish?.(acquisitionFailure(error, args.deps.signal));
+      throw error;
+    });
+    if (!response.ok) {
+      finish?.(response.status === 504 ? 'timeout' : 'error', response.status);
+      await response.body?.cancel().catch(() => undefined);
+      throw statusError(args.prefix, response.status);
+    }
+    return readObservedSearchBody(args.prefix, response, finish);
+  }
   const sleep = args.deps.sleep ?? sleepDefault;
   let lastError: unknown;
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
@@ -232,15 +257,8 @@ async function getJson(args: {
     let response: Response;
     const finish = startAcquisitionCall('search', searchProviderName[args.prefix]!);
     try {
-      response = await fetchImpl(args.url, {
-        method: 'GET',
-        headers: {
-          'Accept': 'application/json',
-          ...args.headers,
-        },
-        redirect: 'error',
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
+      const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+      response = await request(args.deps.signal ? AbortSignal.any([timeout, args.deps.signal]) : timeout);
     } catch (error) {
       finish?.(acquisitionFailure(error, args.deps.signal));
       lastError = error;
@@ -303,6 +321,7 @@ export function sanitizeSearchProviderUrl(raw: unknown): string | null {
 
 export interface SerperSearchInput {
   query: string;
+  market?: SearchMarket;
   num?: number;
   gl?: string;
   hl?: string;
@@ -321,8 +340,10 @@ export async function serperSearch(
     q: input.query,
     num: Math.min(20, Math.max(1, Math.trunc(input.num ?? 10))),
   };
-  if (input.gl && /^[a-z]{2}$/iu.test(input.gl)) body.gl = input.gl.toLowerCase();
-  if (input.hl && /^[a-z]{2}(?:-[a-z]{2})?$/iu.test(input.hl)) body.hl = input.hl.toLowerCase();
+  const country = input.market?.countryISO2 ?? input.gl;
+  const language = input.market?.language ?? input.hl;
+  if (country && /^[a-z]{2}$/iu.test(country)) body.gl = country.toLowerCase();
+  if (language && /^[a-z]{2}(?:-[a-z]{2})?$/iu.test(language)) body.hl = language.toLowerCase();
 
   const bytes = await postJson({
     url: `${base}/search`,
@@ -358,9 +379,11 @@ export async function serperSearch(
 
 export interface BraveSearchInput {
   query: string;
+  market?: SearchMarket;
   count?: number;
   country?: string;
   searchLang?: string;
+  includeSnippet?: boolean;
 }
 
 /** Brave Web Search API（独立索引，仅保留去噪后的 url + title）。 */
@@ -371,16 +394,20 @@ export async function braveSearch(
   const apiKey = deps.apiKey ?? resolveBraveSearchApiKey();
   if (!apiKey) throw new Error('BRAVE_SEARCH_API_KEY_NOT_CONFIGURED');
   const base = (deps.baseUrl ?? process.env.BRAVE_SEARCH_API_URL ?? DEFAULT_BRAVE_URL).replace(/\/+$/u, '');
+  const market = input.market;
+  const { country, language } = market
+    ? braveSearchMarket(market.countryISO2, market.language)
+    : {
+        country: input.country && /^[a-z]{2}$/iu.test(input.country) ? input.country.toUpperCase() : undefined,
+        language: input.searchLang && /^[a-z]{2}(?:-[a-z]{2})?$/iu.test(input.searchLang) ? input.searchLang.toLowerCase() : undefined,
+      };
+  const query = market && !country ? countryHintQuery(input.query, market, 600) : input.query;
   const params = new URLSearchParams({
-    q: input.query,
+    q: query,
     count: String(Math.min(20, Math.max(1, Math.trunc(input.count ?? 10)))),
   });
-  if (input.country && /^[a-z]{2}$/iu.test(input.country)) {
-    params.set('country', input.country.toUpperCase());
-  }
-  if (input.searchLang && /^[a-z]{2}(?:-[a-z]{2})?$/iu.test(input.searchLang)) {
-    params.set('search_lang', input.searchLang.toLowerCase());
-  }
+  if (country || market) params.set('country', country ?? 'ALL');
+  if (language) params.set('search_lang', language);
 
   const bytes = await getJson({
     url: `${base}/res/v1/web/search?${params.toString()}`,
@@ -401,18 +428,19 @@ export async function braveSearch(
     if (!item || typeof item !== 'object') continue;
     const url = sanitizeSearchProviderUrl((item as { url?: unknown }).url);
     if (!url) continue;
-    const rawTitle = (item as { title?: unknown }).title;
-    hits.push(
-      typeof rawTitle === 'string' && rawTitle.trim().length > 0
-        ? { url, title: rawTitle.trim() }
-        : { url },
-    );
+    const { title, description } = item as { title?: unknown; description?: unknown };
+    hits.push({
+      url,
+      ...(typeof title === 'string' && title.trim() ? { title: title.trim() } : {}),
+      ...(input.includeSnippet && typeof description === 'string' ? { snippet: description } : {}),
+    });
   }
   return { hits, billed: true };
 }
 
 export interface ExaSearchInput {
   query: string;
+  market?: SearchMarket;
   numResults?: number;
   excludeDomains?: readonly string[];
   includeDomains?: readonly string[];
@@ -422,6 +450,7 @@ export interface ExaSearchInput {
 
 export interface ExaFindSimilarInput {
   url: string;
+  market?: SearchMarket;
   numResults?: number;
   excludeDomains?: readonly string[];
 }
@@ -537,7 +566,7 @@ export function parseExaPeopleHit(item: unknown): SearchProviderHit | null {
   };
 }
 
-function parseExaHits(bytes: Buffer, errorCode: string, peopleMode = false): SearchProviderHit[] {
+function parseExaHits(bytes: Buffer, errorCode: string, peopleMode = false, withHighlights = false): SearchProviderHit[] {
   const payload = decodeJsonBytes<{ results?: unknown }>(bytes, errorCode);
   if (!payload || typeof payload !== 'object' || !Array.isArray(payload.results)) {
     throw new Error(errorCode);
@@ -552,12 +581,13 @@ function parseExaHits(bytes: Buffer, errorCode: string, peopleMode = false): Sea
     if (!item || typeof item !== 'object') continue;
     const url = sanitizeSearchProviderUrl((item as { url?: unknown }).url);
     if (!url) continue;
-    const rawTitle = (item as { title?: unknown }).title;
-    hits.push(
-      typeof rawTitle === 'string' && rawTitle.trim().length > 0
-        ? { url, title: rawTitle.trim() }
-        : { url },
-    );
+    const { title, highlights } = item as { title?: unknown; highlights?: unknown };
+    const snippet = withHighlights && Array.isArray(highlights) ? highlights.find(text => typeof text === 'string') : undefined;
+    hits.push({
+      url,
+      ...(typeof title === 'string' && title.trim() ? { title: title.trim() } : {}),
+      ...(typeof snippet === 'string' ? { snippet } : {}),
+    });
   }
   return hits;
 }
@@ -571,10 +601,11 @@ export async function exaSearch(
   if (!apiKey) throw new Error('EXA_API_KEY_NOT_CONFIGURED');
   const base = (deps.baseUrl ?? process.env.EXA_API_URL ?? DEFAULT_EXA_URL).replace(/\/+$/u, '');
   const body: Record<string, unknown> = {
-    query: input.query,
+    query: input.market ? semanticMarketQuery(input.query, input.market, 600) : input.query,
     numResults: Math.min(20, Math.max(1, Math.trunc(input.numResults ?? 10))),
     type: 'auto',
   };
+  if (input.market?.countryISO2) body.userLocation = input.market.countryISO2;
   if (input.category) body.category = input.category;
   if (input.category === 'people' || input.includeHighlights === true) {
     body.contents = { highlights: { maxCharacters: 720 } };
@@ -593,7 +624,7 @@ export async function exaSearch(
     deps,
   });
   return {
-    hits: parseExaHits(bytes, 'EXA_SEARCH_RESPONSE_INVALID', input.category === 'people'),
+    hits: parseExaHits(bytes, 'EXA_SEARCH_RESPONSE_INVALID', input.category === 'people', input.includeHighlights),
     billed: true,
   };
 }
@@ -622,7 +653,12 @@ export async function exaFindSimilar(
     prefix: 'EXA_SEARCH',
     deps,
   });
-  return { hits: parseExaHits(bytes, 'EXA_SEARCH_RESPONSE_INVALID'), billed: true };
+  const hits = parseExaHits(bytes, 'EXA_SEARCH_RESPONSE_INVALID');
+  // The URL-only legacy endpoint has no documented language or country fields.
+  // Reject obvious foreign ccTLDs, with neutral domains still treated as unknown.
+  const country = input.market?.countryISO2?.toLowerCase();
+  const targets = country ? new Set([country === 'gb' ? 'uk' : country]) : undefined;
+  return { hits: targets ? hits.filter(hit => !isForeignCountryDomain(new URL(hit.url).hostname, targets)) : hits, billed: true };
 }
 
 export interface GooglePlacesSearchInput {

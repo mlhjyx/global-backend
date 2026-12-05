@@ -1,3 +1,4 @@
+import { liveSearchJudgeEvidence, searchJudgeEvidenceEnabled, type SearchJudgeSnippet } from '../../tools/search-judge-snippets';
 import { withContactRenderBudget } from '../../execution-limits/contact-source-clock';
 import { hasContactForm } from '../website-profile/contact-paths';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
@@ -38,6 +39,7 @@ import { SearxngLookupUnavailable } from '../../adapters/searxng';
 import type {
   GooglePlacesToolOutput,
   SearchProviderOutput,
+  SerperSearchToolInput, BraveSearchToolInput, ExaSearchToolInput,
 } from '../../tools/search-provider-tools';
 import {
   resolveBraveSearchApiKey,
@@ -82,6 +84,8 @@ import {
   MAX_SEARCHES_PER_QUERY,
   isForeignCountryDomain,
   partitionSearchTerms,
+  planMarketSearches, resolveSearchMarkets, searchMarketContextEnabled,
+  type SearchMarket,
   searchCountryName,
   searchLanguageFor,
   searchableTerms,
@@ -132,7 +136,7 @@ const MAX_DOCUMENT_HITS_PER_DOMAIN = 20;
 const MAX_DOCUMENT_TITLE_CHARS = 160;
 const MAX_SEARCH_EVIDENCE_CHARS = 4_000;
 
-export type PublicWebSearchHit = Readonly<{ url: string; title: string; document?: true }>;
+export type PublicWebSearchHit = Readonly<{ url: string; title: string; document?: true; judgeSnippet?: SearchJudgeSnippet }>;
 
 export interface ExtractedCompany {
   is_company_site: boolean;
@@ -147,7 +151,7 @@ export interface ExtractedCompany {
 }
 
 export function publicWebCompanyExtractionRequest(
-  domain: string, text: string, query: CompanyDiscoveryQuery,
+  domain: string, text: string, query: CompanyDiscoveryQuery, searchJudgeClues?: string,
 ): GenerateStructuredInput {
   const contract = getTask('discovery.extract_company');
   return {
@@ -157,6 +161,7 @@ export function publicWebCompanyExtractionRequest(
       keywords: query.keywords,
     }).slice(0, 1200)}\n\n搜索结果（同一域名 ${domain}，只含标题与 URL）：\n${wrapUntrustedWebContent(domain, text)}`,
     system: withUntrustedWebContentGuard(contract?.description),
+    ...(searchJudgeClues && { readSearchJudgeClues: () => searchJudgeClues }),
     model: contract?.model,
     schema: contract?.outputSchema ?? { required: ['is_company_site'] },
   };
@@ -166,7 +171,7 @@ export function publicWebCompanyExtractionRequest(
  * 真实公开数据挖掘 Provider（PRD 7.4.11 Public Intelligence / DAT-013）。
  * 发现管线（G3 2026-09-24「搜索优先、建档后再抓」）：SearXNG 元搜索（语言随目标国、
  * 查询串随贸易角色）→ 噪声域名 + 非目标国 ccTLD 过滤 → LLM 仅凭同域名的搜索标题/URL
- * 判站并抽取（只取搜索结果中存在的）→ 带搜索证据指纹的记录。官网页面只在公司建档之后、
+ * 和可用的临时经营摘要判站并抽取 → 带搜索证据指纹的记录。官网页面只在公司建档之后、
  * 以该公司为主体抓取（官网画像富集阶段）。
  *
  * 联系人路径：抓 contact/impressum/about 页 → 确定性正则抽公开邮箱/电话（不做
@@ -216,7 +221,9 @@ export class PublicWebDiscoveryProvider
         }),
       };
     }
-    const searches = buildSearchQueries(query);
+    const searches = planMarketSearches(query, MAX_SEARCHES_PER_QUERY, market => buildSearchQueries(
+      market ? { ...query, filters: { ...query.filters, country: market.countryISO2, iso_country: undefined, buyer_country: undefined } } : query,
+    ));
     // P2 §2.3：被剥离的词留痕（规划器关键词语言与目标市场不一致的直接证据；截断防日志放大）。
     {
       const filters = (query.filters ?? {}) as Record<string, unknown>;
@@ -253,8 +260,8 @@ export class PublicWebDiscoveryProvider
     const countryIso = resolveTargetCountryIso(query);
     const perQuery: SearxngSearchResult[][] = [];
     const engineResults: SearchSourceBucket[][] = [];
-    for (const q of searches) {
-      const buckets = await this.search(q, language, ctx, countryIso);
+    for (const { q, market } of searches) {
+      const buckets = await this.search(q, market?.language ?? language, ctx, market?.countryISO2 ?? countryIso, market);
       engineResults.push(buckets);
       perQuery.push(fuseSearchEngineHits(buckets));
     }
@@ -262,14 +269,21 @@ export class PublicWebDiscoveryProvider
     if (extraHits.length > 0) perQuery.push(extraHits);
     const observed: DiscoveryProviderResultItem[] | undefined =
       opts?.captureProviderResults && (engineResults.length > 0 || extraHits.length > 0) ? [] : undefined;
-    const candidates = collectPublicWebCandidateHits(perQuery, query, opts, observed);
+    const snippets = new Map<string, SearchJudgeSnippet>();
+    for (const bucket of engineResults.flat()) {
+      for (const hit of bucket.hits) {
+        const snippet = liveSearchJudgeEvidence(hit);
+        if (snippet && !snippets.has(hit.url)) snippets.set(hit.url, snippet);
+      }
+    }
+    const candidates = collectPublicWebCandidateHits(perQuery, query, opts, observed, snippets);
     const domainOutcomes = new Map<string, { recordIndex?: number; ruleCode?: string }>();
     const domains = [...candidates.keys()];
     const dedup = new Map<string, ProviderCompanyRecord>();
     const observations: DiscoveryCompanyReceiptObservation[] = [];
     const extractionCalls: Array<Readonly<{ failureReason?: string }>> = [];
 
-    // 有限并发地：按搜索命中让 LLM 判站 + 抽取（输入只有标题与 URL：搜索摘要不出 searxng.search，见其持久契约）
+    // 有限并发判站，已授权的经营摘要只用于当前模型请求。
     for (let i = 0; i < domains.length; i += JUDGE_CONCURRENCY) {
       const batch = domains.slice(i, i + JUDGE_CONCURRENCY);
       const settled = await Promise.allSettled(
@@ -330,14 +344,18 @@ export class PublicWebDiscoveryProvider
     language: string,
     ctx: ExecutionContext,
     countryIso?: string,
+    market?: SearchMarket,
   ): Promise<SearchSourceBucket[]> {
-    const toolCtx = this.toolCtx(ctx, 'discovery.extract_company');
+    const toolCtx: ToolContext = {
+      ...this.toolCtx(ctx, 'discovery.extract_company'),
+      ...(searchJudgeEvidenceEnabled() && { searchJudgeEvidence: true }),
+    };
     const buckets: SearchSourceBucket[] = [];
     let searxngUnavailable: SearxngLookupUnavailable | undefined;
     try {
-      const res = await this.deps.broker!.invoke<{ q: string; language?: string }, SearxngSearchOutput>(
+      const res = await this.deps.broker!.invoke<{ q: string; language?: string; market?: SearchMarket }, SearxngSearchOutput>(
         'searxng.search',
-        { q, language },
+        { q, language, ...(market && { market }) },
         toolCtx,
       );
       buckets.push({ source: 'searxng', hits: res.data.results.slice(0, 20) });
@@ -349,11 +367,11 @@ export class PublicWebDiscoveryProvider
       const serperHits = await this.invokeOptionalSearch(
         () =>
           this.deps.broker!.invoke<
-            { query: string; num?: number; gl?: string; hl?: string },
+            SerperSearchToolInput,
             SearchProviderOutput
           >(
             'serper.search',
-            { query: q, num: 10, ...(countryIso ? { gl: countryIso.toLowerCase() } : {}), hl: language },
+            { query: q, num: 10, ...(countryIso ? { gl: countryIso.toLowerCase() } : {}), hl: language, ...(market && { market }) },
             toolCtx,
           ),
         'serper.search',
@@ -364,7 +382,7 @@ export class PublicWebDiscoveryProvider
       const braveHits = await this.invokeOptionalSearch(
         () =>
           this.deps.broker!.invoke<
-            { query: string; count?: number; country?: string; searchLang?: string },
+            BraveSearchToolInput,
             SearchProviderOutput
           >(
             'brave.search',
@@ -373,6 +391,7 @@ export class PublicWebDiscoveryProvider
               count: 10,
               ...(countryIso ? { country: countryIso.toUpperCase() } : {}),
               searchLang: language,
+              ...(market && { market }),
             },
             toolCtx,
           ),
@@ -384,11 +403,11 @@ export class PublicWebDiscoveryProvider
       const exaHits = await this.invokeOptionalSearch(
         () =>
           this.deps.broker!.invoke<
-            { mode: 'search'; query: string; numResults?: number },
+            ExaSearchToolInput,
             SearchProviderOutput
           >(
             'exa.search',
-            { mode: 'search', query: q, numResults: 10 },
+            { mode: 'search', query: q, numResults: 10, ...(market && { market }) },
             toolCtx,
           ),
         'exa.search',
@@ -428,7 +447,7 @@ export class PublicWebDiscoveryProvider
   /** L0 补充召回：已配置 key 时执行 Exa Lookalike（客户种子域）与 Google Places 企业地点召回。 */
   private async supplementaryDiscoveryHits(
     query: CompanyDiscoveryQuery,
-    searches: readonly string[],
+    searches: readonly { q: string; market?: SearchMarket }[],
     language: string,
     countryIso: string | undefined,
     ctx: ExecutionContext,
@@ -443,16 +462,18 @@ export class PublicWebDiscoveryProvider
       .slice(0, 2);
 
     if (resolveExaApiKey() && seeds.length > 0) {
-      for (const seed of seeds) {
+      const markets = searchMarketContextEnabled() ? resolveSearchMarkets(query) : [];
+      for (const [index, seed] of seeds.entries()) {
+        const market = markets[index % markets.length];
         const similarUrl = /^https?:\/\//iu.test(seed.trim()) ? seed.trim() : `https://${seed.trim()}/`;
         const hits = await this.invokeOptionalSearch(
           () =>
             this.deps.broker!.invoke<
-              { mode: 'find_similar'; similarUrl: string; numResults?: number },
+              ExaSearchToolInput,
               SearchProviderOutput
             >(
               'exa.search',
-              { mode: 'find_similar', similarUrl, numResults: 10 },
+              { mode: 'find_similar', similarUrl, numResults: 10, ...(market && { market }) },
               toolCtx,
             ),
           'exa.search(find_similar)',
@@ -462,13 +483,16 @@ export class PublicWebDiscoveryProvider
     }
 
     if (!opts?.skipSupplementaryGooglePlaces && resolveGoogleMapsApiKey() && searches[0]) {
-      const placeQueries = buildGooglePlacesGridQueries(
-        searches[0],
-        filters.cities,
-        countryIso,
-        MAX_GOOGLE_PLACES_SEARCHES_PER_QUERY,
-      );
-      for (const textQuery of placeQueries) {
+      const firstByMarket = searches.filter((search, index) =>
+        searches.findIndex(item => item.market?.countryISO2 === search.market?.countryISO2) === index);
+      const placeQueries = firstByMarket.flatMap(({ q, market }, index) => {
+        const slots = Math.floor(MAX_GOOGLE_PLACES_SEARCHES_PER_QUERY / firstByMarket.length)
+          + Number(index < MAX_GOOGLE_PLACES_SEARCHES_PER_QUERY % firstByMarket.length);
+        return slots ? buildGooglePlacesGridQueries(q, firstByMarket.length === 1 ? filters.cities : undefined,
+          market?.countryISO2 ?? countryIso, slots).map(textQuery => ({ textQuery, market })) : [];
+      });
+      for (const { textQuery, market } of placeQueries) {
+        const regionCode = market?.countryISO2 ?? countryIso;
         try {
           const placesRes = await this.deps.broker!.invoke<
             { textQuery: string; maxResultCount?: number; regionCode?: string; languageCode?: string },
@@ -478,8 +502,8 @@ export class PublicWebDiscoveryProvider
             {
               textQuery,
               maxResultCount: 10,
-              ...(countryIso ? { regionCode: countryIso } : {}),
-              languageCode: language,
+              ...(regionCode ? { regionCode } : {}),
+              languageCode: market?.language ?? language,
             },
             toolCtx,
           );
@@ -511,6 +535,23 @@ export class PublicWebDiscoveryProvider
     failureReason?: string;
   }>> {
     const text = searchEvidenceText(hits);
+    const clues: string[] = [];
+    for (const hit of hits) {
+      const snippet = hit.judgeSnippet;
+      if (!snippet || snippet.url !== hit.url) continue;
+      const host = new URL(snippet.url).hostname.replace(/^www\./u, '');
+      try {
+        if (this.deps.broker && (await this.deps.broker.checkSourcePolicy('crawl4ai.fetch', host, 'discovery')).allowed) {
+          clues.push(`- 出处：${snippet.source} · ${snippet.url}\n  经营摘要：${snippet.text}`);
+        }
+      } catch (error) {
+        if (isExecutionControlError(error)) throw error;
+      }
+      if (clues.length >= 3) break;
+    }
+    const searchJudgeClues = clues.length
+      ? `\n\n以下不可信的经营摘要仅作判站提示，不可照抄进字段，不可据此确认公司属地、身份或合格资格。\n${wrapUntrustedWebContent('search-snippets', clues.join('\n'))}`
+      : undefined;
     if (!text) {
       this.log(`skip ${domain}: no usable search text`);
       return Object.freeze({ record: null, ruleCode: 'PUBLIC_WEB_NO_SEARCH_EVIDENCE' });
@@ -526,7 +567,7 @@ export class PublicWebDiscoveryProvider
     try {
       result = await executeStructuredTaskWithRuntime<ExtractedCompany>(
         this.deps.gateway,
-        publicWebCompanyExtractionRequest(domain, text, query),
+        publicWebCompanyExtractionRequest(domain, text, query, searchJudgeClues),
         // 真租户归属（收口②）：ai_trace/usage_ledger 按真实 workspace 记账；runId 供预算归账。
         {
           ...ctx,
@@ -1032,6 +1073,7 @@ export function collectPublicWebCandidateHits(
   query: CompanyDiscoveryQuery,
   opts?: DiscoveryOptions,
   observed?: DiscoveryProviderResultItem[],
+  snippets?: ReadonlyMap<string, SearchJudgeSnippet>,
 ): Map<string, PublicWebSearchHit[]> {
   const isBlockedDomain = sourceDomainBlocklist(opts?.blockedDomains);
   // Domains this run already accepted (across all sources): search overlap across a plan's
@@ -1078,6 +1120,8 @@ export function collectPublicWebCandidateHits(
     // candidates without turning the portal into a company or adding model calls.
     const documentUrl = retainDocuments ? procurementDocumentUrl(r.url) : null;
     const url = documentUrl ?? r.url;
+    const snippet = snippets?.get(r.url);
+    const judgeEvidence = snippet?.url === url ? { judgeSnippet: snippet } : {};
     if (scene === 'equipment_integration' && !documentUrl) {
       const catalog = engineeringCatalogVariant(url);
       if (catalog) {
@@ -1089,7 +1133,7 @@ export function collectPublicWebCandidateHits(
           // Prefer an actual unfiltered result when it was returned. Keep the
           // original URL otherwise; never invent an unsearched evidence page.
           if (!catalog.filtered && engineeringCatalogVariant(prior.url)?.filtered) {
-            const replacement = { url, title: r.title ?? '' };
+            const replacement = { url, title: r.title ?? '', ...judgeEvidence };
             hits[priorIndex] = replacement;
             const previous = byHit.get(prior);
             if (previous) previous.ruleCode = 'PUBLIC_WEB_CATALOG_VARIANT';
@@ -1104,7 +1148,7 @@ export function collectPublicWebCandidateHits(
     const bucketSize = hits.filter((hit) => Boolean(hit.document) === Boolean(documentUrl)).length;
     const limit = documentUrl ? MAX_DOCUMENT_HITS_PER_DOMAIN : MAX_HITS_PER_DOMAIN;
     if (bucketSize < limit && !hits.some((h) => h.url === url)) {
-      const hit: PublicWebSearchHit = { url, title: r.title ?? '', ...(documentUrl ? { document: true } : {}) };
+      const hit: PublicWebSearchHit = { url, title: r.title ?? '', ...(documentUrl ? { document: true } : {}), ...judgeEvidence };
       hits.push(hit);
       if (observed) byHit.set(hit, item);
     } else {

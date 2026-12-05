@@ -1,3 +1,5 @@
+import { countryHintQuery, searxMarketLanguage } from './search-market-wire';
+import type { SearchMarket } from '../discovery/search-localization';
 /**
  * SearXNG 客户端（自托管元搜索，发现层的公共底座）。
  * 用户已在 SearXNG 启用 84 个引擎、覆盖 general/news/map/science/it/social/files
@@ -25,6 +27,7 @@ export type SearxCategory =
 
 export interface SearxQuery {
   q: string;
+  market?: SearchMarket;
   categories?: SearxCategory[];
   engines?: string[]; // 指定单/多引擎，如 ['wikidata'] / ['openstreetmap']
   language?: string; // 'en' | 'de' | 'zh' ...
@@ -40,6 +43,7 @@ export interface SearxResult {
   title: string;
   content?: string;
   engine?: string;
+  engines?: string[];
   publishedDate?: string | null;
   // wikidata/结构化引擎可能带的附加字段
   attributes?: { label: string; value: string }[];
@@ -183,10 +187,11 @@ function baseUrl(): string {
 }
 
 function searchParams(query: SearxQuery): URLSearchParams {
-  const params = new URLSearchParams({ q: query.q, format: 'json' });
+  const q = query.market ? countryHintQuery(query.q, query.market, 1_000) : query.q;
+  const params = new URLSearchParams({ q, format: 'json' });
   if (query.categories?.length) params.set('categories', query.categories.join(','));
   if (query.engines?.length) params.set('engines', query.engines.join(','));
-  params.set('language', query.language ?? 'en');
+  params.set('language', query.market ? searxMarketLanguage(query.market) : query.language ?? 'en');
   if (query.timeRange) params.set('time_range', query.timeRange);
   if (query.pageno && query.pageno > 1) params.set('pageno', String(query.pageno));
   params.set('safesearch', String(query.safesearch ?? 0));

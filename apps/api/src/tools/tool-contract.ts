@@ -130,6 +130,8 @@ export interface ToolContext {
   purpose?: string | string[];
   /** Broker 查过的 source_policy 快照（工具据此避免重复查库）。 */
   sourcePolicySnapshot?: Record<string, unknown>;
+  /** Only public-web company site judging consumes permitted live search evidence. */
+  searchJudgeEvidence?: true;
   /**
    * G3 (spec 2026-09-24 §4.1): the existing company/contact row a
    * PERSONAL_DATA artifact producer (crawl4ai.fetch/render, http.get) is bound

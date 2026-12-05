@@ -1,3 +1,4 @@
+import { resolveSearchMarkets, searchMarketContextEnabled, type SearchMarket } from '../search-localization';
 import { anchorProductSearch, productCategorySearchTerms, supplementarySearchAnchors } from '../product-intent';
 import { createHash } from 'node:crypto';
 import { getTask } from '../../ai-tasks/task-registry';
@@ -154,14 +155,14 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     };
   }
 
-  private searcher(ctx: ExecutionContext): (q: string) => Promise<readonly WebSearchToolHit[]> {
+  private searcher(ctx: ExecutionContext): (q: string, market?: SearchMarket) => Promise<readonly WebSearchToolHit[]> {
     const broker = this.deps.broker!;
     const mode = this.executor();
     if (mode === 'serper') {
-      return async (q) => {
-        const res = await broker.invoke<{ query: string }, SearchProviderOutput>(
+      return async (q, market) => {
+        const res = await broker.invoke<{ query: string; market?: SearchMarket }, SearchProviderOutput>(
           'serper.search',
-          { query: q },
+          { query: q, ...(market && { market }) },
           this.toolCtx(ctx),
         );
         const rows = Array.isArray(res.data?.results) ? res.data.results : [];
@@ -169,10 +170,10 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       };
     }
     if (mode === 'brave') {
-      return async (q) => {
-        const res = await broker.invoke<{ query: string }, SearchProviderOutput>(
+      return async (q, market) => {
+        const res = await broker.invoke<{ query: string; market?: SearchMarket }, SearchProviderOutput>(
           'brave.search',
-          { query: q },
+          { query: q, ...(market && { market }) },
           this.toolCtx(ctx),
         );
         const rows = Array.isArray(res.data?.results) ? res.data.results : [];
@@ -180,10 +181,10 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       };
     }
     if (mode === 'exa') {
-      return async (q) => {
-        const res = await broker.invoke<{ mode: 'search'; query: string }, SearchProviderOutput>(
+      return async (q, market) => {
+        const res = await broker.invoke<{ mode: 'search'; query: string; market?: SearchMarket }, SearchProviderOutput>(
           'exa.search',
-          { mode: 'search', query: q },
+          { mode: 'search', query: q, ...(market && { market }) },
           this.toolCtx(ctx),
         );
         const rows = Array.isArray(res.data?.results) ? res.data.results : [];
@@ -191,20 +192,20 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       };
     }
     if (mode === 'deepseek') {
-      return async (q) => {
-        const res = await broker.invoke<{ query: string }, { results?: WebSearchToolHit[] }>(
+      return async (q, market) => {
+        const res = await broker.invoke<{ query: string; market?: SearchMarket }, { results?: WebSearchToolHit[] }>(
           'deepseek.search',
-          { query: q },
+          { query: q, ...(market && { market }) },
           this.toolCtx(ctx),
         );
         const rows = Array.isArray(res.data?.results) ? res.data.results : [];
         return rows.filter((row) => typeof row?.url === 'string' && row.url.length > 0);
       };
     }
-    return async (q) => {
-      const res = await broker.invoke<{ q: string }, SearxngSearchOutput>(
+    return async (q, market) => {
+      const res = await broker.invoke<{ q: string; market?: SearchMarket }, SearxngSearchOutput>(
         'searxng.search',
-        { q },
+        { q, ...(market && { market }) },
         this.toolCtx(ctx),
       );
       return res.data.results.map((row) => ({ url: row.url, title: row.title }));
@@ -307,6 +308,9 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     const anchors = supplementarySearchAnchors(query);
     const categories = productCategorySearchTerms(query);
     let explored: readonly ModelWebSearchCandidate[];
+    const markets = searchMarketContextEnabled(this.env) ? resolveSearchMarkets(query) : [];
+    const searcher = this.searcher(ctx);
+    let searchIndex = 0;
     try {
       const loop = await runModelWebSearch(
         {
@@ -333,7 +337,8 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
           },
           search: async (q) => {
             const search = anchorProductSearch(q, anchors).slice(0, 300);
-            const rows = (await this.searcher(ctx)(search))
+            const market = markets[searchIndex++ % markets.length];
+            const rows = (await searcher(search, market))
               .filter((hit) => !isBlockedDomain(hostOf(hit.url)));
             hits.push(...rows);
             return rows;
@@ -342,6 +347,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
         {
           icp: [
             this.icpText(query),
+            ...(markets.length ? [`按以下市场顺序依次使用当地语言写检索词：${markets.map(market => market.locale).join('、')}。`] : []),
             ...(categories.length ? [
               `每条检索用一个短产品词和一种买家角色。第一组用常见品类加买家角色（品类：${categories.join('、')}），后续可按目标国次级地区、细分品类或授权经销词补充检索。`,
             ] : []),

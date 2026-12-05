@@ -1,3 +1,5 @@
+import { semanticMarketQuery } from '../adapters/search-market-wire';
+import type { SearchMarket } from '../discovery/search-localization';
 /**
  * deepseek.search / deepseek.fetch —— DeepSeek Search & Fetch API 的 ToolBroker 工具
  * （获客通路 A：模型驱动联网搜索的执行后端；模型侧工具环见 discovery/model-web-search）。
@@ -54,6 +56,7 @@ export type DeepSeekSearchResult = { url: string; title?: string };
 export type DeepSeekSearchOutput = { results: DeepSeekSearchResult[] };
 
 export interface DeepSeekSearchInput {
+  market?: SearchMarket;
   query: string;
   /** 1–50（官方口径）；超过 20 的请求会被截到持久契约上限 20。缺省 10（官方默认）。 */
   count?: number;
@@ -160,6 +163,7 @@ export function createDeepSeekSearchTool(
         : { healthy: false, detail: "DEEPSEEK_API_KEY not configured" },
     // One wire per attempt: the adapter calls ctx.beforePhysicalWire immediately before each send.
     physicalWireObservation: "before_each_wire",
+    discoveryV3SingleWireTimeoutMs: 30_000,
     execute: async (input, ctx) => {
       const normalized = normalizeSearchInput(input);
       const apiKey = resolveDeepSeekApiKey();
@@ -168,9 +172,9 @@ export function createDeepSeekSearchTool(
       }
       await assertToolExternalActionAuthorized(ctx);
       const response = await dependencies.deepSeekSearch(
-        { query: normalized.query, count: normalized.count },
+        { query: input.market ? semanticMarketQuery(normalized.query, input.market, DEEPSEEK_QUERY_MAX_CHARS) : normalized.query, count: normalized.count },
         {
-          apiKey,
+          apiKey, signal: ctx.signal, dispatchDiscoveryV3Wire: ctx.dispatchDiscoveryV3Wire,
           beforeRequest: async () => {
             await assertToolExternalActionAuthorized(ctx);
             await ctx.beforePhysicalWire?.();

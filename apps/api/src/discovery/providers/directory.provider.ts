@@ -83,7 +83,9 @@ import {
   targetCountryCodes,
   tradeRoleFor,
   tradeRoleTerms,
+  planMarketSearches,
   type SearchLanguage,
+  type SearchMarket,
 } from '../search-localization';
 
 const PARSER_VERSION = 'directory/v1';
@@ -428,13 +430,15 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       }
     }
     // 3) 搜索引擎补齐剩余名录页配额（含 blocked 展会的 L0 搜索引擎间接召回）。
-    const searches = buildDirectorySearches(query);
+    const searches = planMarketSearches(query, MAX_DIRECTORY_SEARCHES_PER_QUERY, market => buildDirectorySearches(
+      market ? { ...query, filters: { ...query.filters, country: market.countryISO2, iso_country: undefined, buyer_country: undefined } } : query,
+    ));
     if (searches.length > 0) {
       const searchDeadline = directoryDeadline(Math.min(DIRECTORY_SEARCH_TIMEOUT_MS, window.remainingMs()),
         'DIRECTORY_SEARCH_TIMEOUT', window.signal);
       try {
         const language = searchLanguageFor(query);
-        const results = await Promise.allSettled(searches.map(q => this.search(q, ctx, language, searchDeadline.signal, skips)));
+        const results = await Promise.allSettled(searches.map(({ q, market }) => this.search(q, ctx, market?.language ?? language, searchDeadline.signal, skips, market)));
         for (const result of results) {
           if (result.status === 'rejected') throw result.reason;
           for (const hit of result.value) tryAdd(hit.url, true, hit.title);
@@ -455,17 +459,18 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
   private async search(
     q: string,
     ctx: ExecutionContext,
-    language: SearchLanguage,
+    language: string,
     signal: AbortSignal,
     skips: DirectorySkips,
+    market?: SearchMarket,
   ): Promise<RankedSearchHit[]> {
     const toolCtx = { ...this.toolCtx(ctx, 'discovery.extract_list'), signal };
     const broker = this.deps.broker!;
     const searches: Array<{ source: string; invoke: () => Promise<readonly RankedSearchHit[]> }> = [{
       source: 'searxng',
       invoke: async () => {
-        const result = await broker.invoke<{ q: string; language?: string }, SearxngSearchOutput>(
-          'searxng.search', { q, language }, toolCtx,
+        const result = await broker.invoke<{ q: string; language?: string; market?: SearchMarket }, SearxngSearchOutput>(
+          'searxng.search', { q, language, ...(market && { market }) }, toolCtx,
         );
         return result.data.results.slice(0, 20);
       },
@@ -473,16 +478,16 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     if (resolveSerperApiKey()) {
       searches.push({
         source: 'serper',
-        invoke: async () => (await broker.invoke<{ query: string; num: number; hl: string }, SearchProviderOutput>(
-          'serper.search', { query: q, num: 10, hl: language }, toolCtx,
+        invoke: async () => (await broker.invoke<{ query: string; num: number; hl: string; market?: SearchMarket }, SearchProviderOutput>(
+          'serper.search', { query: q, num: 10, hl: language, ...(market && { market }) }, toolCtx,
         )).data.results,
       });
     }
     if (resolveBraveSearchApiKey()) {
       searches.push({
         source: 'brave',
-        invoke: async () => (await broker.invoke<{ query: string; count: number; searchLang: string }, SearchProviderOutput>(
-          'brave.search', { query: q, count: 10, searchLang: language }, toolCtx,
+        invoke: async () => (await broker.invoke<{ query: string; count: number; searchLang: string; market?: SearchMarket }, SearchProviderOutput>(
+          'brave.search', { query: q, count: 10, searchLang: language, ...(market && { market }) }, toolCtx,
         )).data.results,
       });
     }

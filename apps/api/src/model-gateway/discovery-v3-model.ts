@@ -1,3 +1,4 @@
+import { applyLiveSearchJudgeClues } from './search-judge-clues';
 import type { Prisma } from '@prisma/client';
 import { projectModelResultForReplay, restoreModelResultFromReplay } from '../durable-results/model-result-replay';
 import { projectGenericOperationResult, type GenericOperationProjection } from '../tools/generic-operation-projection';
@@ -346,7 +347,7 @@ export function discoveryV3ModelProvider(input: {
     health: () => provider.health(),
     generateText: (request, ctx) => wire('generateText', request, ctx, (bounded, boundContext) => provider.generateText(bounded, boundContext)),
     generateStructured: <T>(request: Parameters<ModelProvider['generateStructured']>[0], ctx: AiContext) =>
-      wire('generateStructured', request, ctx, (bounded, boundContext) => provider.generateStructured<T>(bounded, boundContext)),
+      wire('generateStructured', request, ctx, (bounded, boundContext) => provider.generateStructured<T>(applyLiveSearchJudgeClues(bounded), boundContext)),
     generateChatWithTools: provider.generateChatWithTools
       ? (request, ctx) => wire('generateChatWithTools', request, ctx, (bounded, boundContext) => provider.generateChatWithTools!(bounded, boundContext))
       : undefined,

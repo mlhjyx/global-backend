@@ -44,6 +44,8 @@ export interface DeepSeekToolsDeps {
   apiKey?: string;
   /** 每次物理发信前的授权/围栏回调（工具注入）。 */
   beforeRequest?: () => Promise<void>;
+  dispatchDiscoveryV3Wire?: (send: (signal: AbortSignal) => Promise<Response>) => Promise<Response>;
+  signal?: AbortSignal;
   /** 退避等待（测试注入点）。 */
   sleep?: (ms: number) => Promise<void>;
   /** 覆盖 API 根（自建网关；默认 https://api.deepseek.com）。 */
@@ -108,24 +110,33 @@ async function postJson(
   deps: DeepSeekToolsDeps,
 ): Promise<PostResult> {
   const fetchImpl = deps.fetchImpl ?? fetch;
+  const request = (signal: AbortSignal) => fetchImpl(`${baseUrl(deps.baseUrl)}${path}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify(body),
+    redirect: 'error',
+    signal,
+  });
+  const read = async (response: Response): Promise<PostResult> => {
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
+      throw statusError(operation, response.status);
+    }
+    const bytes = await readFetchResponseBodyBounded(response, maximumBytes, `DEEPSEEK_${operation}_RESPONSE_TOO_LARGE`);
+    return { status: response.status, bytes };
+  };
+  if (deps.dispatchDiscoveryV3Wire) {
+    await deps.beforeRequest?.();
+    return read(await deps.dispatchDiscoveryV3Wire(request));
+  }
   const sleep = deps.sleep ?? sleepDefault;
   let lastError: unknown;
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
     await deps.beforeRequest?.();
     let response: Response;
     try {
-      response = await fetchImpl(`${baseUrl(deps.baseUrl)}${path}`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          'Accept': 'application/json',
-        },
-        body: JSON.stringify(body),
-        // 固定主机不接受重定向：一次已鉴权的 POST 不能被带去别的 host。
-        redirect: 'error',
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
+      const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+      response = await request(deps.signal ? AbortSignal.any([timeout, deps.signal]) : timeout);
     } catch (error) {
       lastError = error;
       if (attempt === MAX_RETRIES) {
@@ -140,13 +151,7 @@ async function postJson(
       await sleep(retryDelayMs(response, attempt));
       continue;
     }
-    if (!response.ok) throw statusError(operation, response.status);
-    const bytes = await readFetchResponseBodyBounded(
-      response,
-      maximumBytes,
-      `DEEPSEEK_${operation}_RESPONSE_TOO_LARGE`,
-    );
-    return { status: response.status, bytes };
+    return read(response);
   }
   throw new Error(`DEEPSEEK_${operation}_NETWORK_ERROR`, { cause: lastError });
 }
