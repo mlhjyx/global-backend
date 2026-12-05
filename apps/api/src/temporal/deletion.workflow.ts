@@ -1,4 +1,4 @@
-import { patched, proxyActivities, sleep } from '@temporalio/workflow';
+import { continueAsNew, patched, proxyActivities, sleep, workflowInfo } from '@temporalio/workflow';
 import type { DeletionActivities } from './deletion.activities';
 import type { DeletionWorkflowInput, ErasureCounts, LocatedDeletionTargets } from '../compliance/deletion.types';
 import type { SellerDocumentEraseProgress, SellerDocumentErasureCounts } from '../seller-knowledge/seller-document-cleanup.types';
@@ -40,7 +40,15 @@ export async function deletionWorkflow(
         erased = await acts.eraseSubject({ input, located });
       }
     }
-    return await acts.completeDeletion({ input, located });
+    let result = await acts.completeDeletion({ input, located });
+    if (patched('dsr-binding-adjudication-v1')) {
+      while ('awaitingReview' in result && result.awaitingReview) {
+        if (workflowInfo().continueAsNewSuggested) return continueAsNew<typeof deletionWorkflow>(input);
+        await sleep('1 hour');
+        result = await acts.completeDeletion({input,located});
+      }
+    }
+    return result;
   } catch (err) {
     await acts.failDeletion({
       workspaceId: input.workspaceId,

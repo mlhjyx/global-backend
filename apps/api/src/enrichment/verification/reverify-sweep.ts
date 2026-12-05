@@ -1,3 +1,4 @@
+import { heldContactIds } from '../../compliance/binding-review-holds';
 /**
  * P1-19：存量邮箱再验证的**核心编排**（CLI 与 CONTACT_REVERIFY_SWEEP Schedule 共用）。
  *
@@ -24,7 +25,6 @@
  */
 import type { PrismaClient } from '@prisma/client';
 import {
-  blindContactKeyCandidates,
   decryptPii,
   PII_PURPOSE,
 } from '../../compliance/pii-crypto';
@@ -52,7 +52,7 @@ import {
   canonicalizeSuppressionValue,
   companyMatchesSuppression,
 } from '../../discovery/suppression-value';
-import { contactSuppressionKeys } from '../../discovery/identity';
+import { frozenBinding, contactRowKey } from '../../discovery/contact-freeze';
 import { lockWorkspaceSuppressionPolicy } from '../../discovery/suppression-policy-lock';
 import { scoreEmailPoint } from './verification-policy';
 import type { EmailVerificationProvider } from './email-verification-provider';
@@ -99,7 +99,7 @@ async function selectCandidates(
     nextReverifyAt: Date | null;
     legalBasis: string | null;
     contact: {
-      fullName: string;
+      id: string;
       company: { name: string; domain: string | null; status: string; dedupeKey: string };
     };
   }>
@@ -122,7 +122,7 @@ async function selectCandidates(
       legalBasis: true,
       contact: {
         select: {
-          fullName: true,
+          id: true,
           company: { select: { name: true, domain: true, status: true, dedupeKey: true } },
         },
       },
@@ -344,15 +344,10 @@ export async function runReverifySweep(input: {
       }));
 
     let email: string;
-    let contactFullName: string;
     try {
       email = decryptPii(point.value, {
         workspaceId: point.workspaceId,
         purpose: PII_PURPOSE.CONTACT_POINT_VALUE,
-      });
-      contactFullName = decryptPii(point.contact.fullName, {
-        workspaceId: point.workspaceId,
-        purpose: PII_PURPOSE.CANONICAL_CONTACT_FULL_NAME,
       });
     } catch {
       console.warn(`跳过无法解密的点 ${point.id}（密钥/密文不匹配）`);
@@ -374,15 +369,7 @@ export async function runReverifySweep(input: {
     ): boolean => {
       const companySuppressed =
         company.status === 'SUPPRESSED' || companyMatchesSuppression(rows, company);
-      const personSuppressed = contactSuppressionKeys(contactFullName, company.dedupeKey)
-        .flatMap((key) =>
-          blindContactKeyCandidates(key, {
-            workspaceId: point.workspaceId,
-            purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY,
-          }),
-        )
-        .map((key) => key.toLowerCase())
-        .some((key) => sets.contactKeys.has(key));
+      const personSuppressed = frozenBinding(sets.contactKeys, point.workspaceId, [contactRowKey(point.contact.id)]);
       return (
         !canonicalEmail ||
         companySuppressed ||
@@ -443,6 +430,10 @@ export async function runReverifySweep(input: {
       beforeCall: async () => {
         const wait = lastCallAt + minInterval - Date.now();
         if (wait > 0) await sleep(wait);
+        await prisma.$transaction(async tx => {
+          await lockWorkspaceSuppressionPolicy(tx,point.workspaceId);
+          if ((await heldContactIds(tx,point.workspaceId,[point.contact.id])).size) throw new Error('DSR_CONTACT_HELD');
+        });
         lastCallAt = Date.now();
       },
     });
@@ -506,7 +497,7 @@ export async function runReverifySweep(input: {
         },
         select: { type: true, value: true },
       });
-      if (isSuppressedBy(freshRows, suppressionSets(freshRows))) {
+      if ((await heldContactIds(tx,point.workspaceId,[point.contact.id])).size || isSuppressedBy(freshRows, suppressionSets(freshRows))) {
         summary.skippedSuppressed += 1;
         return;
       }

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# psql authenticates the individual reviewer. Use a configured libpq service.
+case "${1:-}:${#}" in
+  list:2)
+    exec psql -X -v ON_ERROR_STOP=1 -v ws="$2" <<'SQL'
+SELECT * FROM public.list_dsr_reviews_v1(:'ws'::uuid);
+SQL
+    ;;
+  decide:7)
+    exec psql -X -v ON_ERROR_STOP=1 -v ws="$2" -v req="$3" -v kind="$4" -v candidate="$5" -v verdict="$6" -v ticket="$7" <<'SQL'
+SELECT public.decide_dsr_review_v1(:'ws'::uuid, :'req'::uuid, :'kind', :'candidate'::uuid, :'verdict', :'ticket') AS receipt;
+SQL
+    ;;
+  *) echo 'Usage: dsr-binding-review list WORKSPACE | decide WORKSPACE REQUEST TYPE CANDIDATE erase|retain TICKET' >&2; exit 2 ;;
+esac

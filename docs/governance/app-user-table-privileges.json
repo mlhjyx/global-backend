@@ -185,6 +185,9 @@
     "data_provider": [
       "SELECT"
     ],
+    "deletion_binding_review": [
+      "SELECT"
+    ],
     "deletion_receipt": [
       "INSERT",
       "SELECT"

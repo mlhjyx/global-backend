@@ -27,6 +27,7 @@ import {
   inferConservativeEuUkFallback,
   resolveCompanyJurisdiction,
 } from './jurisdiction-resolver';
+import { frozenBinding } from './contact-freeze';
 
 /** field_evidence 的 email 值分级：职能邮箱 amber（ePrivacy），人名邮箱 red（GDPR Art.4）。 */
 function emailDataClass(email: string): 'amber' | 'red' {
@@ -168,15 +169,8 @@ export async function persistDiscoveredContacts(
     }
     // person-level 禁联复检（公司域内、email-独立键**变体集**，与冻结所写同源）：换邮箱/无邮箱/**跨源不同拼写**
     //（变音丢弃/德语 ASCII/分解 Unicode/"Surname,Given" 语序）再现，任一变体命中禁联表即拦下。
-    const personKeys = contactSuppressionKeys(c.fullName, args.company.dedupeKey)
-      .flatMap((k) =>
-        blindContactKeyCandidates(k, {
-          workspaceId: args.workspaceId,
-          purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY,
-        }),
-      )
-      .map((k) => k.toLowerCase());
-    if (personKeys.some((k) => suppressedContactKeys.has(k))) {
+    const bindings = contactSuppressionKeys(c, args.company.id, args.adapterKey);
+    if (frozenBinding(suppressedContactKeys, args.workspaceId, bindings)) {
       skippedSuppressed += 1;
       continue;
     }
