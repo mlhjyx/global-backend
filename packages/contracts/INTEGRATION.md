@@ -13,7 +13,12 @@
 
 `saas-member` 沿用读取、画册上传和待审建议所需的 `acquisition:read`、`acquisition:write` 与 `acquisition:review`。成员可以提交 DRAFT 档案建议和手工或从资料提取的待审事实。档案建议批准时校验档案版本并在同一事务写入正式档案。若档案已经改过，重新提交建议后再审批。资料解析和确定性重算只生成待审事实。
 
-旧版引擎会拒绝未知 scope。换版时，将新引擎镜像、档案建议迁移和管理员映射作为同一窗口处理，再启用 SaaS 建议入口。回到旧引擎前，从映射中移除这两个 scope。
+旧版引擎会拒绝未知 scope。换版时，将新引擎镜像、档案建议迁移和管理员映射作为同一窗口处理，再启用 SaaS 建议入口。改映射前先保存原 `backend-runtime.env`。
+
+引擎回退按工作区 RUNBOOK §2.4 执行。先撤回依赖新接口的 SaaS 版本，暂停新 run 准入。档案建议迁移 `20261206120000_company_profile_suggestions` 已入库时，直接接回旧镜像会触发 `MIGRATION_REVISION_MISMATCH`。
+
+- 优先从引擎 `main` 做前向修复，保留已应用迁移、建议表及记录，恢复受影响接口的原授权。构建并验证迁移版本匹配的新镜像，换到不再要求新 scope 的版本后再移除管理员映射中的两项授权。
+- 必须切回迁移前镜像时，按 RUNBOOK 停止 API 和 Worker，校验并恢复本次切换归档的 `global_dev-before-migrate.dump`，核对库内最新完成迁移及角色授权，使用变更前备份还原 `backend-runtime.env` 和 `runtime.compose.env`，再启动并核验旧版本就绪。恢复备份会丢失备份后的写入。SaaS 对接脚本的 `--rollback` 只用于旧 JWKS 切换归档，恢复本次 scope 配置应使用变更前保存的文件。
 
 
 ## 认证与调用边界

@@ -19,6 +19,7 @@ export class UpdateCompanyDto {
   @ValidateIf((_, value) => value !== undefined)
   @IsString()
   @Length(1, 200)
+  @Matches(/\S/u)
   name?: string;
 
   @ApiPropertyOptional({
@@ -36,6 +37,7 @@ export class UpdateCompanyDto {
   @ValidateIf((_, value) => value !== undefined)
   @IsString()
   @Length(1, 200)
+  @Matches(/\S/u)
   industry?: string;
 
   @ApiPropertyOptional({
@@ -70,5 +72,6 @@ export class UpdateCompanyDto {
   @ValidateIf((_, value) => value !== undefined)
   @IsString()
   @Length(1, 2000)
+  @Matches(/\S/u)
   productDescription?: string;
 }

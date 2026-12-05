@@ -302,7 +302,7 @@ export class CompanyController {
     description:
       '只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；' +
       'industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。' +
-      '官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。',
+      '官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。',
   })
   @ApiEnvelope(CompanyDto)
   async applyOnboardingFacts(

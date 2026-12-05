@@ -5153,7 +5153,7 @@
     },
     "/api/v1/companies/{companyId}/onboarding-facts": {
       "post": {
-        "description": "只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。",
+        "description": "只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。",
         "operationId": "CompanyController_applyOnboardingFacts_v1",
         "parameters": [
           {
@@ -5326,7 +5326,7 @@
         "x-required-scopes": [
           "profile:write:formal"
         ],
-        "description": "人工确认企业可用：REVIEW → ACTIVE，是显式的 Gate 出口。需要 acquisition:review。"
+        "description": "人工确认企业可用：REVIEW → ACTIVE，是显式的 Gate 出口。需要 profile:write:formal。"
       }
     },
     "/api/v1/companies/{companyId}/website-candidates": {
@@ -6535,7 +6535,7 @@
         "x-required-scopes": [
           "claims:review:formal"
         ],
-        "description": "软删一份资料：置 deleted_at 并从列表与下载中消失；对象与分块的物理清理在受控清理管线（DSR 同路径）完成。需要 acquisition:review。"
+        "description": "软删一份资料：置 deleted_at 并从列表与下载中消失；对象与分块的物理清理在受控清理管线（DSR 同路径）完成。需要 claims:review:formal。"
       }
     },
     "/api/v1/seller-documents/{documentId}/download-url": {
@@ -7090,7 +7090,7 @@
         "x-required-scopes": [
           "claims:review:formal"
         ],
-        "description": "审批通过一条待审事实：NEEDS_REVIEW → APPROVED，并发出 ClaimApproved 事件供下游使用。需要 acquisition:review。"
+        "description": "审批通过一条待审事实：NEEDS_REVIEW → APPROVED，并发出 ClaimApproved 事件供下游使用。需要 claims:review:formal。"
       }
     },
     "/api/v1/claims/{claimId}/reject": {
@@ -7148,7 +7148,7 @@
         "x-required-scopes": [
           "claims:review:formal"
         ],
-        "description": "驳回一条待审事实：NEEDS_REVIEW → REVOKED。需要 acquisition:review。"
+        "description": "驳回一条待审事实：NEEDS_REVIEW → REVOKED。需要 claims:review:formal。"
       }
     },
     "/api/v1/companies/{companyId}/claim-drafts": {

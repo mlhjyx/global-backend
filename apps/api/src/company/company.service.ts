@@ -306,7 +306,7 @@ export class CompanyService {
         error: { code: 'VALIDATION_ERROR', message: '至少提供一项档案修改' },
       });
     }
-    if (dto.website !== undefined) assertSellerWebsiteAllowed(dto.website);
+    await this.assertProfileWebsite(dto.website);
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       await lockCompanyProfile(tx, ctx.workspaceId, companyId);
       const company = await this.findProfile(tx, ctx, companyId);
@@ -343,18 +343,31 @@ export class CompanyService {
     });
   }
 
-  reviewProfileSuggestion(
+  async reviewProfileSuggestion(
     ctx: RequestContext,
     companyId: string,
     suggestionId: string,
     decision: 'APPROVED' | 'REJECTED',
   ) {
+    const where = { id: suggestionId, workspaceId: ctx.workspaceId, companyId };
+    let validatedWebsite: string | undefined;
+    if (decision === 'APPROVED') {
+      // Close the tenant-scoped read transaction before resolving the website.
+      validatedWebsite = await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+        const company = await this.findProfile(tx, ctx, companyId);
+        const suggestion = await tx.companyProfileSuggestion.findFirst({ where });
+        if (suggestion?.status !== 'PENDING') return undefined;
+        this.assertEditable(company);
+        this.assertProfileVersion(company.version, suggestion.baseVersion);
+        return (suggestion.patch as UpdateCompanyDto).website;
+      });
+      await this.assertProfileWebsite(validatedWebsite);
+    }
+
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       await lockCompanyProfile(tx, ctx.workspaceId, companyId);
       const company = await this.findProfile(tx, ctx, companyId);
-      const suggestion = await tx.companyProfileSuggestion.findFirst({
-        where: { id: suggestionId, workspaceId: ctx.workspaceId, companyId },
-      });
+      const suggestion = await tx.companyProfileSuggestion.findFirst({ where });
       if (!suggestion) {
         throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'profile suggestion not found' } });
       }
@@ -368,7 +381,11 @@ export class CompanyService {
         this.assertEditable(company);
         this.assertProfileVersion(company.version, suggestion.baseVersion);
         const patch = suggestion.patch as UpdateCompanyDto;
-        await this.assertProfileWebsite(patch.website);
+        if (patch.website !== validatedWebsite) {
+          throw new ConflictException({
+            error: { code: 'PROFILE_SUGGESTION_STALE', message: 'profile suggestion changed during validation' },
+          });
+        }
         await this.updateProfile(tx, companyId, patch);
       }
       return tx.companyProfileSuggestion.update({
