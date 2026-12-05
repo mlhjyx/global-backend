@@ -8,6 +8,13 @@ import {
 
 export { EgressBlockedError };
 
+// Block common database, messaging, proxy, remote access, and admin endpoints.
+// An allowed port still requires HTTP(S) and a validated public IP.
+const BLOCKED_PUBLIC_HTTP_PORTS = new Set([
+  1080, 1099, 1433, 1521, 2049, 2181, 2375, 2376, 3306, 3389,
+  4369, 5432, 5672, 5900, 5984, 6379, 9042, 9200, 9300, 11211, 27017,
+]);
+
 export interface PinnedPublicUrl {
   url: URL;
   ip: string;
@@ -32,8 +39,12 @@ export const resolvePublicHttpUrl: PublicUrlResolver = async (raw, options = {})
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new EgressBlockedError('invalid_scheme');
   }
-  if (url.port !== '' && url.port !== '80' && url.port !== '443') {
+  const port = url.port ? Number(url.port) : url.protocol === 'https:' ? 443 : 80;
+  if (port < 1024 && port !== 80 && port !== 443) {
     throw new EgressBlockedError('invalid_port');
+  }
+  if (BLOCKED_PUBLIC_HTTP_PORTS.has(port)) {
+    throw new EgressBlockedError('blocked_port');
   }
   if (url.username || url.password) throw new EgressBlockedError('url_credentials_forbidden');
 

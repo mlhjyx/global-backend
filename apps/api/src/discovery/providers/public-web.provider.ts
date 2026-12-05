@@ -1056,6 +1056,12 @@ export function collectPublicWebCandidateHits(
   }
   const byHit = new Map<PublicWebSearchHit, DiscoveryProviderResultItem>();
   for (const { hit: r, requestOrdinal, requestRank } of interleaved) {
+    // Buyer identity and stored provenance use DNS names and default-port URLs.
+    // Exclude a separate web endpoint before grouping hits by company domain.
+    if (URL.parse(r.url)?.port) {
+      observed?.push({ requestOrdinal, requestRank, ruleCode: 'PUBLIC_WEB_UNSUPPORTED_SITE_PORT' });
+      continue;
+    }
     const domain = normalizeDomain(r.url);
     const item: DiscoveryProviderResultItem = { requestOrdinal, requestRank, domain };
     observed?.push(item);
