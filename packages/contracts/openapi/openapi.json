@@ -8163,7 +8163,7 @@
     },
     "/api/v1/icps/{icpId}/feedback/record": {
       "post": {
-        "description": "接收人工驳回（同行/行业不符/失效站点等）、退订、退信或正向回复反馈，自动将确认的排除域名、关键词与最多 5 条脱敏反例写入 ICP 的 peer_exclusions 与 fit_counter_examples，供后续发现与 fit-v3 自动避坑。",
+        "description": "接收人工驳回（同行/行业不符/失效站点等），自动将确认的排除域名、关键词与最多 5 条脱敏反例写入 ICP 的 peer_exclusions 与 fit_counter_examples，供后续发现与 fit-v3 自动避坑。",
         "operationId": "IcpController_recordFeedbackLearning_v1",
         "parameters": [
           {
@@ -8476,7 +8476,7 @@
             "bearer": []
           }
         ],
-        "summary": "记录线索真实驳回或外联结果反馈，自动沉淀 ICP 排除规则与反例",
+        "summary": "记录线索审核驳回并更新 ICP 排除规则与反例",
         "tags": [
           "ICP"
         ],
@@ -8700,149 +8700,6 @@
         ],
         "x-required-scopes": [
           "acquisition:read"
-        ]
-      }
-    },
-    "/api/v1/icps/outcomes/outreach": {
-      "post": {
-        "description": "由 gain-saas 外联/商机主链以标准租户 Bearer JWT（acquisition:review）调用，严禁传入未脱敏个人邮箱或姓名；icpId 与 leadId 至少提供其一（缺 icpId 时按 leadId 自动反查），按 eventId 幂等去重，自动落库 lead_outcome、校准 ICP 打分偏置与来源质量 EMA，并投递零 PII OutreachOutcomeRecorded 记忆事件。",
-        "operationId": "IcpController_recordOutreachOutcome_v1",
-        "parameters": [],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/RecordOutreachOutcomeDto"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "required": [
-                    "data"
-                  ],
-                  "properties": {
-                    "data": {
-                      "type": "object",
-                      "required": [
-                        "icpId",
-                        "icpVersion",
-                        "leadId",
-                        "canonicalCompanyId",
-                        "eventId",
-                        "eventType",
-                        "deduplicated",
-                        "leadOutcomeId",
-                        "memoryRecorded",
-                        "calibration",
-                        "recordedAt"
-                      ],
-                      "properties": {
-                        "icpId": {
-                          "type": "string",
-                          "format": "uuid"
-                        },
-                        "icpVersion": {
-                          "type": "integer"
-                        },
-                        "leadId": {
-                          "type": "string",
-                          "format": "uuid",
-                          "nullable": true
-                        },
-                        "canonicalCompanyId": {
-                          "type": "string",
-                          "format": "uuid",
-                          "nullable": true
-                        },
-                        "eventId": {
-                          "type": "string"
-                        },
-                        "eventType": {
-                          "type": "string",
-                          "enum": [
-                            "outreach_reply_positive",
-                            "opportunity_created",
-                            "opportunity_won",
-                            "outreach_hard_bounce"
-                          ]
-                        },
-                        "deduplicated": {
-                          "type": "boolean"
-                        },
-                        "leadOutcomeId": {
-                          "type": "string",
-                          "format": "uuid",
-                          "nullable": true
-                        },
-                        "memoryRecorded": {
-                          "type": "boolean"
-                        },
-                        "calibration": {
-                          "type": "object",
-                          "required": [
-                            "positiveSignals",
-                            "negativeSignals",
-                            "replyPositiveCount",
-                            "opportunityCreatedCount",
-                            "opportunityWonCount",
-                            "hardBounceCount",
-                            "scoreDeltaApplied"
-                          ],
-                          "properties": {
-                            "positiveSignals": {
-                              "type": "integer"
-                            },
-                            "negativeSignals": {
-                              "type": "integer"
-                            },
-                            "replyPositiveCount": {
-                              "type": "integer"
-                            },
-                            "opportunityCreatedCount": {
-                              "type": "integer"
-                            },
-                            "opportunityWonCount": {
-                              "type": "integer"
-                            },
-                            "hardBounceCount": {
-                              "type": "integer"
-                            },
-                            "scoreDeltaApplied": {
-                              "type": "integer"
-                            }
-                          }
-                        },
-                        "recordedAt": {
-                          "type": "string",
-                          "format": "date-time"
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        },
-        "security": [
-          {
-            "bearer": []
-          }
-        ],
-        "summary": "接收外联正向回复、商机推进或硬退信结果，幂等写入线索结果、记忆回写并校准 ICP 打分权重",
-        "tags": [
-          "ICP"
-        ],
-        "x-required-scopes": [
-          "acquisition:review"
         ]
       }
     },
@@ -24416,14 +24273,9 @@
           "outcome": {
             "type": "string",
             "enum": [
-              "rejected",
-              "replied_positive",
-              "booked_meeting",
-              "opt_out",
-              "wrong_contact",
-              "bounced"
+              "rejected"
             ],
-            "description": "真实外联或人工审核结果类型"
+            "description": "人工获客审核驳回；外联结果通过 v2 签收"
           },
           "rejectionReason": {
             "type": "string",
@@ -24453,76 +24305,6 @@
         },
         "required": [
           "outcome"
-        ]
-      },
-      "RecordOutreachOutcomeDto": {
-        "type": "object",
-        "properties": {
-          "eventId": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 128,
-            "description": "幂等事件键（如外联回复或商机记录 UUID，不得含个人邮箱）"
-          },
-          "eventType": {
-            "type": "string",
-            "enum": [
-              "outreach_reply_positive",
-              "opportunity_created",
-              "opportunity_won",
-              "outreach_hard_bounce"
-            ],
-            "description": "外联正向回复、商机推进或硬退信信号类型"
-          },
-          "leadId": {
-            "type": "string",
-            "format": "uuid",
-            "description": "关联的线索 ID（icpId 与 leadId 至少提供其一）"
-          },
-          "icpId": {
-            "type": "string",
-            "format": "uuid",
-            "description": "关联的 ICP ID（省略时按 leadId 自动反查）"
-          },
-          "canonicalCompanyId": {
-            "type": "string",
-            "format": "uuid",
-            "description": "关联的规范公司 ID（可选，省略时按 lead 自动补齐）"
-          },
-          "companyDomain": {
-            "type": "string",
-            "maxLength": 255,
-            "description": "公司域名（非 PII，严禁包含 @）"
-          },
-          "contactRef": {
-            "type": "string",
-            "format": "uuid",
-            "description": "匿名联系人引用 ID（仅 UUID，严禁明文邮箱/姓名）"
-          },
-          "occurredAt": {
-            "type": "string",
-            "format": "date-time",
-            "description": "事件发生时间（ISO-8601，省略时使用服务端当前时间）"
-          },
-          "intent": {
-            "type": "string",
-            "maxLength": 64,
-            "description": "非 PII 回复意图标签（如 interested / quote_request）"
-          },
-          "stage": {
-            "type": "string",
-            "maxLength": 64,
-            "description": "非 PII 商机阶段（如 QGO / SAO / WON）"
-          },
-          "note": {
-            "type": "string",
-            "maxLength": 300,
-            "description": "可选简短备注（服务端强制去除邮箱/电话/个人领英）"
-          }
-        },
-        "required": [
-          "eventId",
-          "eventType"
         ]
       },
       "ExecuteTaskRefDto": {

@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { lockLearningProfile } from './outreach-learning-isolation';
 import { RequestContext } from '../auth/request-context';
 
 /**
@@ -168,6 +169,8 @@ export class IcpFeedbackService {
     }
 
     await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const { queryFamilies } = await lockLearningProfile(tx, ctx.workspaceId, icpId);
+      for (const family of queryFamilies) families.delete(family);
       await tx.icpFeedback.deleteMany({ where: { icpId } });
       for (const row of rows.values()) {
         await tx.icpFeedback.create({
