@@ -98,3 +98,19 @@ UPDATE sanctions_source SET status = 'DISABLED', updated_at = now()
 进入 `yellow` 或 `red` 时会发送 `SanctionsListStale` 集成事件（按工作空间、状态、失败源集合和缺失源集合做 6 小时去重）。
 
 另外，L0 门（G3 国家 / G4 规模 / G5 域名）判 `UNKNOWN` 时对应的 `gate_enrichment_task` 补数表目前没有活跃后台消费者，写入由 [gate-enrichment-task-flag.ts](../../apps/api/src/discovery/judgment/gate-enrichment-task-flag.ts) 的 `GATE_ENRICHMENT_TASK_WRITE_ENABLED` 开关控制，**默认关闭**以防死队列堆积。
+
+## 5. 给已交付买家补筛
+
+迁移随引擎换版后，由主控在部署提交的源码工作树执行。使用已注入的 `APP_DATABASE_URL`（`app_user`）和在用引擎的制裁规则配置。命令从库中加载 OFAC SDN、OFAC Consolidated 和 EU FSF，无下载动作。
+
+在仓库外准备权限为 `0600` 的清单。每个对象指定一个工作空间的 `workspaceId` 及该空间的 `deliveryEventIds` 数组，值使用小写 UUID。每次最多 200 条交付，按工作空间和买家公司去重筛查。只有已被 SaaS 确认接收、线索仍为已交付状态且事件买家与当前线索吻合的交付才会处理。
+
+```bash
+cd apps/api
+node --import tsx scripts/rescreen-delivered-buyers.mts --dry-run --batch="$BATCH_ID" --manifest="$MANIFEST"
+node --import tsx scripts/rescreen-delivered-buyers.mts --execute --batch="$BATCH_ID" --manifest="$MANIFEST"
+```
+
+`BATCH_ID` 是本批 UUID，`MANIFEST` 是清单的绝对路径。预演在只读事务内完成，只输出汇总计数。正式执行按工作空间提交，同批同交付重跑会计入 `alreadyRecordedDeliveries`。若有失败或覆盖不足，保留同一批号重试剩余交付。确需按新名单重新核验已完成记录时，使用新批号。新疑似命中进入常规复核，已有未清或确认命中继续拦截。输出中的 `clear` 统计本次匹配无命中的买家，`blockedByReview` 仍可能包含其中有未清历史命中的买家。
+
+线索包的 `sanctions.status` 反映当前核验，`historical_clear` 保存交付时的通过证据。三源中任一源刷新、公司版本变化或名单过期，都需要符合新条件的证据才能继续返回当前通过。

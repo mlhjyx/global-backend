@@ -51,8 +51,8 @@ export interface MatcherOpts {
 }
 
 export const DEFAULT_MATCH_THRESHOLD = 0.7;
-const DEFAULT_COUNTRY_BONUS = 0.05;
-const DEFAULT_COUNTRY_PENALTY = 0.1;
+export const DEFAULT_COUNTRY_BONUS = 0.05;
+export const DEFAULT_COUNTRY_PENALTY = 0.1;
 
 function clamp01(n: number): number {
   return n < 0 ? 0 : n > 1 ? 1 : n;

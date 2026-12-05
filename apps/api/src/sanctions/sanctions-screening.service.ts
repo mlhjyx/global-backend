@@ -1,9 +1,13 @@
 import { Injectable, Logger, type OnModuleDestroy, type OnModuleInit } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { normForMatch } from '../discovery/name-match';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   buildSanctionsIndex,
   screenName,
   DEFAULT_MATCH_THRESHOLD,
+  DEFAULT_COUNTRY_BONUS,
+  DEFAULT_COUNTRY_PENALTY,
   type IndexedSanctionsEntity,
   type MatcherOpts,
   type SanctionsEntityRow,
@@ -39,16 +43,22 @@ import {
  */
 export type SanctionsScreeningFreshness = SanctionsGateFreshness;
 
-export interface ScreenResult {
-  status: 'clear' | 'potential_match' | 'not_screened';
+export interface CompletedScreen {
+  status: 'clear' | 'potential_match';
   matches: ScreenMatch[];
-  listVersions: Record<string, string>; // sourceKey → 名单版本（ISO 日期）
-  /**
-   * P3 J07：本次筛查时名单处于 yellow/red（陈旧）。筛查仍跑、命中仍按原语义处理，
-   * 但结果不得自动清白（不得进 recommended/导出/交付——执行归下游 J20 面板）。
-   */
+  screenedAt: Date;
+  listVersions: Record<string, string>;
+  listWatermarks: Record<string, string>;
+  ruleVersion: string;
   readonly stale: boolean;
 }
+
+export type ScreenResult = CompletedScreen | {
+  status: 'not_screened';
+  matches: [];
+  listVersions: Record<string, string>;
+  readonly stale: boolean;
+};
 
 @Injectable()
 export class SanctionsScreeningService implements OnModuleInit, OnModuleDestroy {
@@ -56,6 +66,7 @@ export class SanctionsScreeningService implements OnModuleInit, OnModuleDestroy 
   private index: IndexedSanctionsEntity[] = [];
   private listVersions: Record<string, string> = {};
   private active = false;
+  private listWatermarks: Record<string, string> = {};
   private timer?: ReturnType<typeof setInterval>;
   /**
    * P3 J07：重建索引时缓存的 ENABLED 源行（screen() 是同步热路径，鲜度阈值随时钟变化，
@@ -96,47 +107,48 @@ export class SanctionsScreeningService implements OnModuleInit, OnModuleDestroy 
 
   /** 从 ENABLED 源 + 未撤下实体重建进程内索引（刷新后调）。 */
   async rebuildIndex(): Promise<void> {
-    const sources = await this.prisma.sanctionsSource.findMany({ where: { status: 'ENABLED' } });
-    this.freshnessSources = sources.map((source) => ({
-      key: source.key,
-      lastRefreshedAt: source.lastRefreshedAt,
-      lastFetchStatus: source.lastFetchStatus,
+    // Refresh writes sources and entities together. Read both from the same database snapshot.
+    const { sources, entities } = await this.prisma.$transaction(async (tx) => {
+      const sources = await tx.sanctionsSource.findMany({
+        where: { status: 'ENABLED' },
+        select: { id: true, key: true, lastRefreshedAt: true, lastFetchStatus: true },
+      });
+      const entities = await tx.sanctionsEntity.findMany({
+        where: { sourceId: { in: sources.map((source) => source.id) }, withdrawnAt: null },
+        select: { externalId: true, sourceId: true, primaryName: true, country: true, listVersion: true, aliases: true },
+      });
+      return { sources, entities };
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+
+    const keyById = new Map(sources.map((source) => [source.id, source.key]));
+    const rows: SanctionsEntityRow[] = entities.map((entity) => ({
+      externalId: entity.externalId,
+      sourceKey: keyById.get(entity.sourceId)!,
+      primaryName: entity.primaryName,
+      country: entity.country,
+      listVersion: entity.listVersion,
+      aliases: entity.aliases,
     }));
-    if (!sources.length) {
-      this.index = [];
-      this.listVersions = {};
-      this.active = false;
-      return;
+    const index = buildSanctionsIndex(rows);
+    const versionsBySource = new Map<string, Set<string>>();
+    for (const entity of index) {
+      const versions = versionsBySource.get(entity.sourceKey) ?? new Set<string>();
+      versions.add(entity.listVersion);
+      versionsBySource.set(entity.sourceKey, versions);
     }
-    const keyById = new Map(sources.map((s) => [s.id, s.key]));
-    const entities = await this.prisma.sanctionsEntity.findMany({
-      where: { sourceId: { in: sources.map((s) => s.id) }, withdrawnAt: null },
-      select: {
-        externalId: true,
-        sourceId: true,
-        primaryName: true,
-        country: true,
-        listVersion: true,
-        aliases: true,
-      },
-    });
-    const rows: SanctionsEntityRow[] = entities.map((e) => ({
-      externalId: e.externalId,
-      sourceKey: keyById.get(e.sourceId) ?? 'unknown',
-      primaryName: e.primaryName,
-      country: e.country,
-      listVersion: e.listVersion,
-      aliases: e.aliases,
-    }));
-    this.index = buildSanctionsIndex(rows);
-    // 复审 #2：只对索引里**真有实体**的源声明覆盖——ENABLED 但零实体（刷新失败/全撤下）的源不进 listVersions，
-    // 否则「clear」快照会虚报未实际筛过的名单覆盖（快照诚实红线）。
-    const presentKeys = new Set(this.index.map((e) => e.sourceKey));
-    this.listVersions = Object.fromEntries(
-      sources
-        .filter((s) => presentKeys.has(s.key))
-        .map((s) => [s.key, s.publishDate ? s.publishDate.toISOString().slice(0, 10) : '']),
-    );
+
+    this.index = index;
+    this.freshnessSources = sources;
+    this.listVersions = {};
+    this.listWatermarks = {};
+    for (const source of sources) {
+      const versions = versionsBySource.get(source.key);
+      // Empty indexes and mixed entity versions cannot attest coverage for a source.
+      if (versions?.size !== 1) continue;
+      const [version] = versions;
+      if (version?.trim()) this.listVersions[source.key] = version;
+      if (source.lastRefreshedAt) this.listWatermarks[source.key] = source.lastRefreshedAt.toISOString();
+    }
     this.active = this.index.length > 0;
     this.logger.log(`sanctions index built: ${this.index.length} entities from ${sources.length} enabled source(s)`);
   }
@@ -187,17 +199,34 @@ export class SanctionsScreeningService implements OnModuleInit, OnModuleDestroy 
 
   /** 对一个公司名筛查。未生效 → not_screened（快照如实、门不拦，fail-open）。 */
   screen(companyName: string, country: string | null, opts?: MatcherOpts): ScreenResult {
-    const freshness = this.cachedFreshness(new Date());
+    const screenedAt = new Date();
+    const freshness = this.cachedFreshness(screenedAt);
     const stale = freshness === 'yellow' || freshness === 'red';
-    if (!this.active) return { status: 'not_screened', matches: [], listVersions: {}, stale };
-    const matches = screenName(companyName, country, this.index, { threshold: envThreshold(), ...opts });
+    if (!this.active || !normForMatch(companyName).trim()) {
+      return { status: 'not_screened', matches: [], listVersions: {}, stale };
+    }
+    const rules = { threshold: envThreshold(), ...opts };
+    const matches = screenName(companyName, country, this.index, rules);
     return {
       status: matches.length ? 'potential_match' : 'clear',
       matches,
+      screenedAt,
       listVersions: this.listVersions,
+      listWatermarks: this.listWatermarks,
+      ruleVersion: sanctionsRuleVersion(rules),
       stale,
     };
   }
+}
+
+/** Bump the matcher revision when normalization, candidate selection or scoring changes. */
+export function sanctionsRuleVersion(opts: MatcherOpts = {}): string {
+  return [
+    'company-name-v1',
+    opts.threshold ?? envThreshold(),
+    opts.countryBonus ?? DEFAULT_COUNTRY_BONUS,
+    opts.countryPenalty ?? DEFAULT_COUNTRY_PENALTY,
+  ].join(':');
 }
 
 /** env 覆盖召回阈值（默认 0.70）；非法值退回默认。 */

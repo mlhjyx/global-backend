@@ -233,8 +233,20 @@ const LEAD_PACKAGE_SCHEMA = {
         status: {
           type: 'string',
           enum: ['clear', 'cleared_false_positive', 'not_screened', 'potential_match', 'confirmed_true_hit'],
+          description: 'Current verification. not_screened also covers missing or expired current evidence. A historical clear is reported separately.',
         },
         screened_at: { type: 'string', nullable: true, format: 'date-time' },
+        list_versions: { type: 'object', additionalProperties: { type: 'string' } },
+        rule_version: { type: 'string' },
+        historical_clear: {
+          type: 'object',
+          description: 'Company screening recorded at delivery, independent of current verification.',
+          required: ['screened_at', 'list_versions'],
+          properties: {
+            screened_at: { type: 'string', format: 'date-time' },
+            list_versions: { type: 'object', additionalProperties: { type: 'string' } },
+          },
+        },
       },
     },
     valid_until: { type: 'string', nullable: true, format: 'date-time' },

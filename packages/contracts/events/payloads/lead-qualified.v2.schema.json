@@ -325,7 +325,7 @@
         "screened_at",
         "list_versions"
       ],
-      "description": "Fifth-gate sanctions screening verdict (OFAC/EU). 'hold' matches never reach a delivered snapshot — decide(accept) throws SANCTIONS_HOLD_UNRESOLVED. 'not_screened' means the gate is DISABLED; SaaS MUST NOT do outreach on a not_screened package.",
+      "description": "Fifth-gate sanctions screening verdict (OFAC/EU). 'hold' matches never reach a delivered snapshot — decide(accept) throws SANCTIONS_HOLD_UNRESOLVED. 'not_screened' means current three-source coverage was not attested at delivery. SaaS MUST NOT do outreach on this basis.",
       "properties": {
         "status": {
           "type": "string",
