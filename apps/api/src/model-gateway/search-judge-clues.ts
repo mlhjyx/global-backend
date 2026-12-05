@@ -1,3 +1,5 @@
+import { modelPromptTrace, type ModelPromptTrace } from './model-prompt-trace';
+import { SEARCH_JUDGE_SNIPPET_PROMPT_VERSION } from './search-prompt-versions';
 import type { GenerateStructuredInput, ModelResult } from './types';
 
 /** Replay uses the base prompt. Only the first, freshly authorized wire may read the live clues. */
@@ -18,4 +20,13 @@ export function omitEchoedSearchJudgeEvidence<T>(
   if (typeof evidence !== 'string' || !/\bthe search excerpt mentions\b/iu.test(evidence)) return result;
   const { evidence: _echoedEvidence, ...data } = result.data as object & { evidence?: unknown };
   return { ...result, data: data as T };
+}
+
+/** Hash only the actual wire prompt, retaining the base attempt's fallback index. */
+export function traceLiveSearchJudgePrompt(
+  input: GenerateStructuredInput, workspaceId: string, base: ModelPromptTrace,
+): ModelPromptTrace {
+  return modelPromptTrace(SEARCH_JUDGE_SNIPPET_PROMPT_VERSION, {
+    ...input, reasoningEffort: input.reasoningEffort ?? base.reasoningEffort ?? undefined,
+  }, { workspaceId, promptTrace: { fallbackIndex: base.fallbackIndex } });
 }

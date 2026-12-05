@@ -1,3 +1,5 @@
+import type { ReasoningEffort } from '../model-gateway/types';
+
 /**
  * A domain AI Task (controlled "agent") — PRD 9.4/9.13. NOT a monolithic
  * super-agent: each task has a narrow goal, a declared I/O schema, a model
@@ -15,9 +17,14 @@ export interface TaskVendorWebSearchPolicy {
   readonly defaultToolChoice?: 'auto' | 'required';
 }
 
+
 export interface AiTaskContract {
   id: string; // e.g. 'company_understanding.extract_claims'
   description: string;
+  /** Version of the task's system and user prompt templates. */
+  promptVersion: string;
+  /** Omit to leave the upstream reasoning setting unset. */
+  reasoningEffort?: ReasoningEffort;
   /** JSON Schema the model output must satisfy (validated + one repair retry). */
   outputSchema: Record<string, unknown>;
   /** Optional JSON Schema for the task input (documents/validates the prompt payload). */

@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import type { ModelPromptTrace } from './model-prompt-trace';
 import { microusdFromTokens } from './model-token-cost';
 import type { ModelWebSearchProvenance } from './types';
 import { boundWebSearchProvenance } from './vendor-web-search';
@@ -16,6 +17,7 @@ export interface TraceEntry {
   /** A dispatched hedged request was cancelled after another arm won. Its exact charge may arrive later. */
   hedgeLoserAfterDispatch?: true;
   latencyMs: number;
+  promptTrace?: ModelPromptTrace;
   inputTokens?: number;
   outputTokens?: number;
   /** Prompt Cache 命中的输入 token 数（记入 ai_trace.meta 供缓存命中率观测）。 */
@@ -205,9 +207,10 @@ export class AiTraceSink {
             costUsd: settled.costUsd,
             correlationId: entry.correlationId ?? null,
             meta:
-              identity || budget || cacheMeta || hedge || webSearchMeta
+              identity || budget || cacheMeta || hedge || webSearchMeta || entry.promptTrace
                 ? ({
                     ...identity,
+                    ...entry.promptTrace,
                     ...budget,
                     ...cacheMeta,
                     ...hedge,

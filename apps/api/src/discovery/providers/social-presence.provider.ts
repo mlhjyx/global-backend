@@ -68,6 +68,7 @@ export type SearxResultLike = {
   highlights?: readonly string[];
 };
 
+const SOCIAL_PERSON_PAGE_LABEL = '社媒公开个人页文本';
 const EU_UK_LINKEDIN_SUBDOMAINS = new Set([
   'at', 'be', 'bg', 'cy', 'cz', 'de', 'dk', 'ee', 'es', 'fi', 'fr', 'gr', 'hr',
   'hu', 'ie', 'is', 'it', 'li', 'lt', 'lu', 'lv', 'mt', 'nl', 'no', 'pl', 'pt',
@@ -597,7 +598,7 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
       extractPeopleFromPage(
         gateway,
         getTask('contact.find_decision_makers'),
-        { url, text, label: '社媒公开个人页文本' },
+        { url, text, label: SOCIAL_PERSON_PAGE_LABEL },
         ctx,
         {
           seller: sellerCtx?.seller,

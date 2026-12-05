@@ -55,6 +55,12 @@ const LINEAGE_RESULT_SCHEMA = 'discovery-web-search-candidates/v1';
 /** 可注册域名形态（与工具环 parseModelWebSearchAnswer 的域名校验一致）。 */
 const DOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63})$/u;
 
+function describeModelSearchMarkets(markets: readonly SearchMarket[]): string[] {
+  return markets.length ? [
+    `按各市场当地语言写检索词：${markets.map(market => market.locale).join('、')}。每次 web_search 在 country 字段填写该条检索针对的国家代码。`,
+  ] : [];
+}
+
 function marketForModelSearch(
   query: string,
   markets: readonly SearchMarket[],
@@ -332,6 +338,9 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     let explored: readonly ModelWebSearchCandidate[];
     const markets = searchMarketContextEnabled(this.env) ? resolveSearchMarkets(query) : [];
     const searcher = this.searcher(ctx);
+    const baseModelContext = this.modelCtx(ctx);
+    const searchModelContext = markets.length
+      ? { ...baseModelContext, promptTrace: { marketLocalized: true as const } } : baseModelContext;
 
     try {
       const loop = await runModelWebSearch(
@@ -344,7 +353,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
                 tools: [...input.tools],
                 ...(input.toolChoice ? { toolChoice: input.toolChoice } : {}),
               },
-              this.modelCtx(ctx),
+              searchModelContext,
             );
             const data: ChatResponse = response.data;
             return {
@@ -369,7 +378,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
         {
           icp: [
             this.icpText(query),
-            ...(markets.length ? [`按各市场当地语言写检索词：${markets.map(market => market.locale).join('、')}。每次 web_search 在 country 字段填写该条检索针对的国家代码。`] : []),
+            ...describeModelSearchMarkets(markets),
             ...(categories.length ? [
               `每条检索用一个短产品词和一种买家角色。第一组用常见品类加买家角色（品类：${categories.join('、')}），后续可按目标国次级地区、细分品类或授权经销词补充检索。`,
             ] : []),

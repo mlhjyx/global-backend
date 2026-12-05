@@ -1,3 +1,5 @@
+import type { ReasoningEffort } from '../types';
+
 /**
  * Wire-level helpers for OpenAICompatibleProvider:
  *  - temperature omission for models that reject `temperature` (e.g., claude-*-5-5, claude-fable-5-*)
@@ -31,16 +33,59 @@ export function wireTemperatureField(
   return { temperature: temperature ?? fallback };
 }
 
+const OPENAI_NONE_MODELS = new Set(['gpt-6-luna', 'gpt-6.1-terra', 'gpt-5.2', 'gpt-5.4']);
+const OPENAI_XHIGH_MODELS = new Set([
+  'gpt-6-astra', 'gpt-6-luna', 'gpt-6.1-terra', 'gpt-6.2-astra', 'gpt-6.2-sol',
+  'gpt-5.2', 'gpt-5.4',
+]);
+const ANTHROPIC_XHIGH_MODELS = new Set([
+  'claude-fable-5', 'claude-fable-5-1', 'claude-fable-5-2', 'claude-haiku-5-5',
+  'claude-sonnet-5', 'claude-sonnet-5-5', 'claude-opus-5', 'claude-opus-5-5',
+  'claude-opus-4-7', 'claude-opus-4-8',
+]);
+const ANTHROPIC_MAX_WITHOUT_XHIGH = new Set(['claude-sonnet-4-6', 'claude-opus-4-6']);
+
+export class UnsupportedReasoningEffortError extends Error {
+  constructor() {
+    super('MODEL_REASONING_EFFORT_UNSUPPORTED');
+    this.name = 'UnsupportedReasoningEffortError';
+  }
+}
+
+export function openAiWireReasoningEffort(
+  model: string,
+  effort: ReasoningEffort | undefined,
+  chatWithTools = false,
+): ReasoningEffort | undefined {
+  const alias = model.trim().toLowerCase();
+  if (effort === 'none' && !OPENAI_NONE_MODELS.has(alias)) return undefined;
+  // Chat function calling has a narrower capability than the text endpoints.
+  if (effort === 'xhigh' && (chatWithTools || !OPENAI_XHIGH_MODELS.has(alias))) {
+    throw new UnsupportedReasoningEffortError();
+  }
+  return effort;
+}
+
+function anthropicWireReasoningEffort(model: string, effort: ReasoningEffort | undefined) {
+  if (effort === 'none') return undefined;
+  if (effort !== 'xhigh') return effort;
+  const alias = model.trim().toLowerCase();
+  if (ANTHROPIC_XHIGH_MODELS.has(alias)) return effort;
+  if (ANTHROPIC_MAX_WITHOUT_XHIGH.has(alias)) return 'max';
+  throw new UnsupportedReasoningEffortError();
+}
+
 export function buildAnthropicMessagesControlFields(opts: {
   model: string;
   temperature?: number;
-  reasoningEffort?: 'low' | 'medium' | 'high';
+  reasoningEffort?: ReasoningEffort;
   outputSchema?: Record<string, unknown>;
   webSearchTool?: Record<string, unknown>;
   webSearchSupportsForcedToolChoice?: boolean;
 }) {
   // Anthropic forbids non-default temperature when thinking is enabled or on 5.5/fable models.
-  const enableThinking = Boolean(opts.reasoningEffort);
+  const effort = anthropicWireReasoningEffort(opts.model, opts.reasoningEffort);
+  const enableThinking = effort !== undefined;
   const omitTemp = enableThinking || modelDeprecatesTemperature(opts.model);
   if (opts.webSearchTool) {
     const tools: Record<string, unknown>[] = [opts.webSearchTool];
@@ -60,7 +105,7 @@ export function buildAnthropicMessagesControlFields(opts: {
       ...(enableThinking
         ? {
             thinking: { type: 'adaptive' },
-            output_config: { effort: opts.reasoningEffort },
+            output_config: { effort },
           }
         : {}),
       tools,
@@ -76,7 +121,7 @@ export function buildAnthropicMessagesControlFields(opts: {
     ...(enableThinking
       ? {
           thinking: { type: 'adaptive' },
-          output_config: { effort: opts.reasoningEffort },
+          output_config: { effort },
         }
       : {}),
     ...(opts.outputSchema

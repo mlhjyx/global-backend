@@ -319,7 +319,7 @@ export async function runJudgeModel(
         runId: opts.runId,
         authorizeExternalAction: opts.authorizeExternalAction,
       },
-      { telemetry: opts.runtimeTelemetry },
+      { telemetry: opts.runtimeTelemetry, promptHash: prepared.prompt.promptHash },
     );
   } catch (error) {
     if (isFatalJudgeError(error)) throw error;

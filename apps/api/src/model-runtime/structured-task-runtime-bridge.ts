@@ -68,7 +68,7 @@ async function retryUnavailablePrimary<Result>(
     return await execute(false);
   } catch (error) {
     const reasonCode = definiteModelFailureCode(unwrapModelExecutionError(error));
-    if (!reasonCode) throw error;
+    if (!reasonCode || reasonCode === "MODEL_REASONING_EFFORT_UNSUPPORTED") throw error;
     signal?.throwIfAborted();
     const delayMs = randomInt(2000, 4001);
     logger.warn({ task, reasonCode, delayMs, retry: "same-model" });
@@ -195,9 +195,13 @@ export type RuntimeStructuredModelResult<Output> = ModelResult<Output> & {
 export interface StructuredTaskRuntimeOptions {
   contractVersion?: string;
   protocol?: ModelProtocol;
+  /** Existing task-specific template fingerprint (e.g. judge rubric and schema). */
+  promptHash?: string;
   telemetry?: RuntimeTelemetry;
   /** Budget the primary attempt against a caller-owned end-to-end deadline. */
   primaryAttemptTimeoutMs?: number;
+  /** Position of a fallback already selected by the caller's deadline policy. */
+  initialFallbackIndex?: number;
   /** Only a caller using the task's registered hedged policy can race two attempts. */
   useRegisteredHedge?: boolean;
   /** A bounded streaming judge can move a known-invalid first answer to its next approved model. */
@@ -206,11 +210,8 @@ export interface StructuredTaskRuntimeOptions {
   beforeFallback?: (plannedDelayMs: number) => void;
 }
 
-function reasoning(input: GenerateStructuredInput): ReasoningLevel {
-  return input.reasoningEffort ?? "none";
-}
-
 function reasoningReserve(level: ReasoningLevel): number {
+  if (level === "xhigh") return 4_096;
   if (level === "high") return 2_048;
   if (level === "medium") return 1_024;
   if (level === "low") return 256;
@@ -246,21 +247,23 @@ function cachedResultIsValid<Output>(
 
 function boundedStructuredTaskInput(input: GenerateStructuredInput) {
   const registeredTask = getTask(input.task);
-  const registeredMaxOutputTokens = registeredTask?.maxOutputTokens;
+  if (!registeredTask) throw new Error("TASK_MAX_OUTPUT_TOKENS_UNAVAILABLE");
+  const registeredMaxOutputTokens = registeredTask.maxOutputTokens;
   const maxOutputTokens = input.maxTokens ?? registeredMaxOutputTokens;
   if (
-    registeredMaxOutputTokens === undefined ||
     !Number.isSafeInteger(maxOutputTokens) ||
-    (maxOutputTokens ?? 0) < 1 ||
-    (maxOutputTokens ?? 0) > MAX_PROVIDER_OUTPUT_TOKENS ||
-    (registeredMaxOutputTokens !== undefined &&
-      (maxOutputTokens ?? 0) > registeredMaxOutputTokens)
+    maxOutputTokens < 1 ||
+    maxOutputTokens > MAX_PROVIDER_OUTPUT_TOKENS ||
+    maxOutputTokens > registeredMaxOutputTokens
   ) {
     throw new Error("TASK_MAX_OUTPUT_TOKENS_UNAVAILABLE");
   }
   const boundedInput = Object.freeze({
     ...input,
-    maxTokens: maxOutputTokens as number,
+    ...(input.reasoningEffort === undefined && registeredTask.reasoningEffort !== undefined
+      ? { reasoningEffort: registeredTask.reasoningEffort }
+      : {}),
+    maxTokens: maxOutputTokens,
   });
   return { registeredTask, boundedInput };
 }
@@ -307,8 +310,8 @@ export function prepareStructuredTaskRuntimeInput(
   const contractVersion = options.contractVersion ?? `structured-task-contract/${input.task}/v1`;
   const protocol = options.protocol ?? "openai_chat_completions";
   const requestedAlias = input.model ?? "gateway-default";
-  const effort = reasoning(input);
-  const requestMaterial = structuredTaskRequestMaterial(input, boundedInput.maxTokens);
+  const effort = boundedInput.reasoningEffort ?? "none";
+  const requestMaterial = structuredTaskRequestMaterial(boundedInput, boundedInput.maxTokens);
   const policy = {
     task: input.task, contractVersion, system: input.system ?? "", model: requestedAlias,
     protocol, gatewayRepair: "single_closed_repair", maxOutputTokens: boundedInput.maxTokens,
@@ -339,7 +342,9 @@ export async function executeStructuredTaskWithRuntime<Output>(
   const taskInput = requestMaterial;
   const prompt = { system: input.system ?? "", user: input.prompt };
   const promptDigest = canonicalDigest(prompt);
-  const promptVersion = `${contractVersion}/prompt-v1`;
+  const promptVersion = registeredTask.promptVersion;
+  // Keep existing keys for prompt-v1, including callers with a custom contract version.
+  const cachePromptVersion = `${contractVersion}/${promptVersion}`;
   const schemaDigest = canonicalDigest(input.schema);
   const registeredModel = boundedInput.model ?? registeredTask?.model ?? requestedAlias;
   const nativeDiscovery = hasNativeDiscoveryModelScope(context);
@@ -353,11 +358,12 @@ export async function executeStructuredTaskWithRuntime<Output>(
         vendorWebSearchActive ? { requireVendorWebSearch: true } : undefined,
       )
     : [];
-  const attemptModels =
+  const skipsPrimary =
     vendorWebSearchActive &&
     boundedInput.model === undefined &&
     !isVerifiedVendorWebSearchModel(primaryModel) &&
-    fallbackModels.length > 0
+    fallbackModels.length > 0;
+  const attemptModels = skipsPrimary
       ? [...fallbackModels]
       : [
           vendorWebSearchActive ? primaryModel : boundedInput.model,
@@ -391,7 +397,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
         task: input.task,
         contractVersion,
         // Only the same ordered route and timing policy may reuse an arbitrated result.
-        promptVersion: hedge ? `${promptVersion}/first-valid-v1:${hedge.afterMs}:${primaryLimit}:${attemptModels.join(",")}` : promptVersion,
+        promptVersion: hedge ? `${cachePromptVersion}/first-valid-v1:${hedge.afterMs}:${primaryLimit}:${attemptModels.join(",")}` : cachePromptVersion,
         model: registeredModel,
         requestDigest: canonicalDigest(requestMaterial),
         schemaDigest,
@@ -417,7 +423,10 @@ export async function executeStructuredTaskWithRuntime<Output>(
         context.durableResultSchema !== undefined &&
         context.platformEgress === undefined;
       if (canSettleCached) {
-        const settled = await settleCached(input, context, {
+        const settled = await settleCached(boundedInput, {
+          ...context,
+          promptTrace: { promptHash: options.promptHash, fallbackIndex: null },
+        }, {
           data: cachedData as Output,
           model: cachedModel,
         });
@@ -565,7 +574,14 @@ export async function executeStructuredTaskWithRuntime<Output>(
         dispatch: async () => {
           gatewayResult = await gateway.generateStructured<Output>(
             attemptInput,
-            ownsUnavailableRetry ? { ...attemptContext, skipGatewayRateLimitBackoff: true } : attemptContext,
+            {
+              ...attemptContext,
+              ...(ownsUnavailableRetry ? { skipGatewayRateLimitBackoff: true as const } : {}),
+              promptTrace: {
+                promptHash: options.promptHash,
+                fallbackIndex: (options.initialFallbackIndex ?? 0) + idx + Number(skipsPrimary),
+              },
+            },
           );
           if (vendorWebSearchActive) {
             const reqs =
@@ -847,7 +863,7 @@ export async function executeVisionTaskWithRuntime<Output>(
     signal?.throwIfAborted();
     const execute = () => gateway.reviewVision<Output>(
       withOptionalSignal({ ...snapshot, model }, signal),
-      attemptContext,
+      { ...attemptContext, promptTrace: { fallbackIndex: index } },
     );
     try {
       return index === 0 && fallbacks.length > 0

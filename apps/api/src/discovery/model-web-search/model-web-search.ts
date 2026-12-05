@@ -358,6 +358,19 @@ function toolResultMessage(
   };
 }
 
+function marketWebSearchTools(marketIds?: readonly string[]): readonly ChatToolDefinition[] {
+  return marketIds?.length ? [{
+    ...MODEL_WEB_SEARCH_TOOLS[0]!,
+    inputSchema: {
+      ...MODEL_WEB_SEARCH_TOOLS[0]!.inputSchema,
+      properties: {
+        ...(MODEL_WEB_SEARCH_TOOLS[0]!.inputSchema.properties as Record<string, unknown>),
+        country: { type: 'string', enum: [...marketIds], description: 'The target country of this query.' },
+      },
+    },
+  }] : MODEL_WEB_SEARCH_TOOLS;
+}
+
 /** Returns null when all rounds completed without a final answer. Wire and receipt errors propagate. */
 export async function runModelWebSearch(
   deps: ModelWebSearchDeps,
@@ -378,16 +391,7 @@ export async function runModelWebSearch(
       .filter((d): d is string => d !== null),
   );
   const marketIds = input.searchMarkets;
-  const tools: readonly ChatToolDefinition[] = marketIds?.length ? [{
-    ...MODEL_WEB_SEARCH_TOOLS[0]!,
-    inputSchema: {
-      ...MODEL_WEB_SEARCH_TOOLS[0]!.inputSchema,
-      properties: {
-        ...(MODEL_WEB_SEARCH_TOOLS[0]!.inputSchema.properties as Record<string, unknown>),
-        country: { type: 'string', enum: [...marketIds], description: 'The target country of this query.' },
-      },
-    },
-  }] : MODEL_WEB_SEARCH_TOOLS;
+  const tools = marketWebSearchTools(marketIds);
   const messages: ChatMessage[] = buildModelWebSearchMessages(input);
   let toolCalls = 0;
   for (let round = 1; round <= maxRounds; round += 1) {
