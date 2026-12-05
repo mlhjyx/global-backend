@@ -1,14 +1,14 @@
 import type { ChannelManifestDocument } from '@global/contracts';
 import { channelError } from './errors';
 import { extractJsonPathFirst } from './json-path';
-import { hostAllowed } from './channel-manifest';
+import { channelUrlPort, hostAllowed } from './channel-manifest';
 
 /**
  * 分页策略（章节 §6.3.5）：none / page / offset / cursor / link 五种，逐页推进、终止条件明确：
  *   page   空 items / page≥maxPages / 运行预算
  *   offset 返回条数 < pageSize / maxPages / 预算
  *   cursor cursor 空或与上次相同 / maxPages / 预算
- *   link   next link 空 / 非 https / 不在 allowedHosts / 已访问过 / maxPages
+ *   link   next link 空 / 非 https / 切换端口 / 不在 allowedHosts / 已访问过 / maxPages
  * 只构建请求 URL（认证参数由连接器在发请求前合并），不做出网。
  */
 
@@ -88,9 +88,12 @@ export class ChannelPaginator {
     if (url.protocol !== 'https:') {
       throw channelError('CHANNEL_EGRESS_DENIED', 'next link must use https');
     }
+    if (channelUrlPort(url) !== channelUrlPort(new URL(this.manifest.transport.baseUrl))) {
+      throw channelError('CHANNEL_EGRESS_DENIED', 'next link must stay on the initial port');
+    }
     const allowedHosts = this.manifest.transport.allowedHosts ?? [];
-    if (!hostAllowed(url.hostname, allowedHosts)) {
-      throw channelError('CHANNEL_HOST_NOT_ALLOWED', `next link host not allowed: ${url.hostname}`);
+    if (!hostAllowed(url, allowedHosts)) {
+      throw channelError('CHANNEL_HOST_NOT_ALLOWED', `next link host and port not allowed: ${url.host}`);
     }
     if (this.seenLinks.has(url.toString())) return null;
     this.seenLinks.add(url.toString());

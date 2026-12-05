@@ -96,7 +96,7 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
 function recordEvidenceUrl(raw: string, allowedHosts: readonly string[]): URL | null {
   const url = URL.parse(raw);
   if (!url || url.protocol !== 'https:' || url.port || url.username || url.password) return null;
-  return hostAllowed(url.hostname, allowedHosts) ? url : null;
+  return hostAllowed(url, allowedHosts) ? url : null;
 }
 
 function policyAllowsPath(path: string, allowed: unknown, disallowed: unknown): boolean {

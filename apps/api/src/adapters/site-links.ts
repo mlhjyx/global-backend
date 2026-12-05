@@ -53,7 +53,7 @@ const KEY_PATH_PATTERNS: { pattern: RegExp; weight: number }[] = [
 const EXCLUDE_PATTERN =
   /\.(?:pdf|jpe?g|png|gif|svg|webp|zip|mp4|css|js)$|(?:^|[/_-])(?:login|signin|signup|register|cart|checkout|privacy|cookies?|terms|legal|blogs?|news(?:room)?|press|media|events?|csr|investors?|careers?|jobs?|404|search|tags?|categor(?:y|ies)|feed|rss|sitemap|新闻|新闻中心|招聘)(?=$|[/._-])|\/wp-/iu;
 
-function siteAuthority(url: URL): string {
+export function siteAuthority(url: URL): string {
   return url.host.replace(/^www\./u, '');
 }
 

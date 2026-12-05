@@ -2,7 +2,7 @@ import { Injectable, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { RequestContext } from '../auth/request-context';
-import { isExcludedUnderstandingPage } from '../adapters/site-links';
+import { isExcludedUnderstandingPage, siteAuthority } from '../adapters/site-links';
 import { isWebsiteOfferingNoise } from '../discovery/offering-noise-filter';
 import { isNonManufacturingIndustry, suggestEquipmentIndustry } from './understanding-industry';
 import { compileMarketCountryAliases, extractWebsiteMarkets, type MarketEvidence } from './understanding-markets';
@@ -130,21 +130,21 @@ function industryAliasMention(text: string, alias: string): boolean {
   return new RegExp(`(?<![\\p{Script=Latin}\\p{N}])${escapeRegExp(alias)}(?![\\p{Script=Latin}\\p{N}])`, 'u').test(text);
 }
 
-/** 官网 host（去 www）；无法解析返回 null。 */
-function siteHost(raw: string | null | undefined): string | null {
+/** 官网主机与端口使用站内链接的归属规则；无法解析返回 null。 */
+function websiteAuthority(raw: string | null | undefined): string | null {
   if (!raw) return null;
   try {
-    return new URL(raw).hostname.replace(/^www\./i, '').toLowerCase();
+    return siteAuthority(new URL(raw));
   } catch {
     return null;
   }
 }
 
 /** 溯源 URL 与当前官网同站才收；没有溯源（注册引导事实）保留。 */
-function belongsToSite(sourceUrl: string | null | undefined, host: string | null): boolean {
-  if (!host) return true;
+function belongsToSite(sourceUrl: string | null | undefined, authority: string | null): boolean {
+  if (!authority) return true;
   if (!sourceUrl) return true;
-  return siteHost(sourceUrl) === host;
+  return websiteAuthority(sourceUrl) === authority;
 }
 
 function parseFailure(lastError: string | null): { stage: string; code: string } | null {
@@ -245,11 +245,11 @@ export class UnderstandingPreviewService {
         const { industryNodes, industryAliases } = taxonomy;
         // 换官网重试时旧站点的理解结果仍在库里（run 的落库数据不按站点清理）：
         // 只保留与当前官网同站的溯源，避免把 A 站的产品/市场混进 B 站的预览。
-        const host = siteHost(company.website);
+        const authority = websiteAuthority(company.website);
 
         // 重试会让同一页在不同 run 下各留一行（ingestKey=runId:url），按 URI 去重才是"已分析页数"。
         const pagesAnalyzed = pageRows.filter(
-          (row) => Boolean(row.uri) && belongsToSite(row.uri, host),
+          (row) => Boolean(row.uri) && belongsToSite(row.uri, authority),
         ).length;
         const options = industryNodes.map(toOption);
         const suggested = this.suggestIndustry(
@@ -261,7 +261,7 @@ export class UnderstandingPreviewService {
         // Keep existing catalog entries from older runs while dropping news and known slogans.
         const products = offerings
           .filter((row) =>
-            belongsToSite(row.sourceUrl, host) &&
+            belongsToSite(row.sourceUrl, authority) &&
             (!row.sourceUrl || row.source === 'manual' || row.source === 'onboarding' ||
               (!isExcludedUnderstandingPage(row.sourceUrl) && !isWebsiteOfferingNoise(row.name, row.evidence))),
           )
@@ -277,7 +277,7 @@ export class UnderstandingPreviewService {
           taxonomy.countryNodes,
           company.summary,
           claims.flatMap((claim) => claim.evidence.flatMap(({ sourceUrl, snippet }) =>
-            host && sourceUrl && snippet && belongsToSite(sourceUrl, host) && !isExcludedUnderstandingPage(sourceUrl)
+            authority && sourceUrl && snippet && belongsToSite(sourceUrl, authority) && !isExcludedUnderstandingPage(sourceUrl)
               ? [{ text: snippet, sourceUrl }]
               : [],
           )),
