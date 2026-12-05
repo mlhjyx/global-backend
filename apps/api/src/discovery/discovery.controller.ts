@@ -312,7 +312,7 @@ class ExecuteQueryPlanDto {
     type: 'string',
     format: 'uuid',
     description:
-      'P1 attempt 维度：「重试」的幂等键；同一 attempt 与相同请求返回原 run，请求不同时返回 409。READY 计划首跑可缺省（行为与旧版一致）；EXECUTED 计划重跑必填，缺省返回 409 RERUN_REQUIRES_ATTEMPT。',
+      '执行幂等键（优先取本字段，省略时取 taskRef.taskRunId）。同一有效键与相同请求返回原 run，绑定不同时返回 409。READY 首跑可省略两者；EXECUTED 重跑须给出新的有效键。',
   })
   @IsOptional()
   @IsUUID()
@@ -331,7 +331,7 @@ export class DiscoveryController {
   ) {}
 
   @Get('query-plans/:planId/execution-context')
-  @ApiOperation({ summary: '读取租户计划归属与寻源受理状态' })
+  @ApiOperation({ summary: '读取租户计划归属与计划状态' })
   @ApiEnvelope({
     type: 'object', required: ['id', 'icpId', 'status'], properties: {
       id: { type: 'string', format: 'uuid' }, icpId: { type: 'string', format: 'uuid' }, status: { type: 'string' },
@@ -344,7 +344,7 @@ export class DiscoveryController {
   @Post('query-plans/:planId/execute')
   @RequireScopes('acquisition:write')
   @HttpCode(202)
-  @ApiOperation({ summary: '执行查询计划（READY 首跑；EXECUTED 重跑须携带新 attemptId）：多源发现 → Raw → Canonical（异步，Temporal 编排）',
+  @ApiOperation({ summary: '执行查询计划（READY 首跑；EXECUTED 重跑须提供新有效键）：多源发现 → Raw → Canonical（异步，Temporal 编排）',
   })
   @ApiBody({ type: ExecuteQueryPlanDto, required: false })
   @ApiResponse({

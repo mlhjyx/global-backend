@@ -1,0 +1,1574 @@
+{
+  "schemaVersion": 1,
+  "sourceDefaultFallbackEnabled": false,
+  "sourceFallbackModelsWhenEnabled": {
+    "claude-sonnet-5-5": [
+      "gpt-6.2-sol",
+      "deepseek-flash"
+    ],
+    "claude-sonnet-4-6": [
+      "gpt-6.2-sol",
+      "deepseek-flash"
+    ],
+    "gpt-6.2-sol": [
+      "claude-fable-5-2",
+      "claude-sonnet-5-5"
+    ],
+    "gpt-6-luna": [
+      "deepseek-flash",
+      "gpt-6.2-sol"
+    ],
+    "gemini-4-argon": [
+      "gpt-6.2-sol",
+      "claude-sonnet-5-5"
+    ]
+  },
+  "registrations": {
+    "market.candidates.generate": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "04d47ce9a023986ec477ca96f2f57766901e1658322225e287f2bbf9f7f65b54",
+      "promptSources": [
+        "apps/api/src/market-candidate-generation/generation.service.ts#SYSTEM",
+        "apps/api/src/market-candidate-generation/generation.service.ts#PREFIX",
+        "apps/api/src/market-candidate-generation/generation-output.ts#GENERATION_OUTPUT_SCHEMA"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "reasoning",
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 100000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_REASONING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": false,
+      "registeredOnly": false
+    },
+    "company_understanding.extract_claims": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "60290bec691932aeb6d5b8bac3b87d903bed25cb0501385a809e0c8b8a7a7e00",
+      "promptSources": [
+        "apps/api/src/temporal/understanding.activities.ts#buildWebsiteExtractionPrompt",
+        "apps/api/src/model-gateway/untrusted-content.ts"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "flash",
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 18000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": true,
+      "registeredOnly": false
+    },
+    "company_understanding.extract_profile": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "9b00a9ee1677f3a3085d03f7d7812f3e20947f53bdad88763cc7557fe8b0b8de",
+      "promptSources": [
+        "apps/api/src/temporal/understanding.activities.ts#buildWebsiteProfilePrompt",
+        "apps/api/src/model-gateway/untrusted-content.ts"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "flash",
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 18000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": true,
+      "registeredOnly": false
+    },
+    "company_understanding.extract_offerings": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "54c2c6acbe81b0366e86a8b648bae173f279b453e03f4729f922a1fc2eb023a2",
+      "promptSources": [
+        "apps/api/src/temporal/understanding.activities.ts#buildWebsiteExtractionPrompt",
+        "apps/api/src/temporal/understanding.activities.ts#buildWebsiteOfferingSystem",
+        "apps/api/src/model-gateway/untrusted-content.ts",
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_RULE_SCALAR",
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_RULE_VALUE"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "flash",
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 18000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": true,
+      "registeredOnly": false
+    },
+    "seller_document.analyze": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "724f24d6cdd368a8a487bcc1868dea28c6fd43f9ac5e4f267fd7cd4a4605b1d0",
+      "promptSources": [
+        "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_ANALYZE_DESCRIPTION",
+        "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts#analyzeSellerDocumentTextChunks",
+        "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts#analyzeSellerDocumentVisionPages",
+        "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_ANALYZE_OUTPUT_SCHEMA"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "flash",
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 100000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": true,
+      "registeredOnly": false
+    },
+    "icp.design": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "ba8ee4bc308fb6eb225f77457628d477703a9db8e80e1715ad28b5e42c3edc70",
+      "promptSources": [
+        "apps/api/src/icp/icp-input-guardrails.ts#buildIcpGenerationPrompt",
+        "apps/api/src/icp/icp-input-guardrails.ts#buildLegacyIcpPrompt",
+        "apps/api/src/icp/icp-input-guardrails.ts#buildIcpPackContextPromptBlock",
+        "apps/api/src/icp/icp-three-layer.ts#buildMultiIcpPromptFocus",
+        "apps/api/src/icp/icp.service.ts#generateFromCompany",
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_FACT_SCALAR",
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_FACT_VALUE",
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_RULE_SCALAR",
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_RULE_VALUE"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "reasoning",
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 70000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_REASONING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": false,
+      "registeredOnly": false
+    },
+    "discovery.extract_company": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "8cac6c0e0232bc066e8b1b25be008154390c795df4cfe9ca16713e91d385bc75",
+      "promptSources": [
+        "apps/api/src/discovery/providers/public-web.provider.ts#publicWebCompanyExtractionRequest",
+        "apps/api/src/model-gateway/untrusted-content.ts"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "flash",
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 20000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": true,
+      "registeredOnly": false
+    },
+    "discovery.classify_trade_role": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "6badad879ebb84de6985a0dd3f50b48f8d04495a5e92c8a56d2804ba29c20e7b",
+      "promptSources": [
+        "apps/api/src/discovery/providers/website-profile.provider.ts#profile",
+        "apps/api/src/discovery/streaming/objective-company-extractor.ts#buildObjectiveExtractionSystemPrompt",
+        "apps/api/src/discovery/streaming/objective-company-extractor.ts#buildObjectiveExtractionUserPrompt",
+        "apps/api/src/model-gateway/untrusted-content.ts",
+        "apps/api/src/discovery/streaming/objective-company-extractor.ts#OBJECTIVE_EXTRACTION_OUTPUT_SCHEMA",
+        "apps/api/src/discovery/streaming/shared-pool-recall.port.ts#OBJECTIVE_COMPANY_TRADE_ROLES"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "flash",
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 30000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": true,
+      "registeredOnly": false
+    },
+    "discovery.web_search_candidates": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "2e4f26cb2f4238979868766de5714ee9b646ea1219c591467b239477375d473c",
+      "promptSources": [
+        "apps/api/src/discovery/model-web-search/model-web-search.ts#buildModelWebSearchMessages",
+        "apps/api/src/discovery/model-web-search/model-web-search.ts#MODEL_WEB_SEARCH_TOOLS",
+        "apps/api/src/discovery/providers/model-web-search.provider.ts#confirmationPrompt",
+        "apps/api/src/model-gateway/untrusted-content.ts"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "flash",
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 100000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": false,
+      "registeredOnly": false
+    },
+    "contact.find_decision_makers": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "4c204ee330ea8bdc710673df128f104944181d3462885f2576251f13e8454a72",
+      "promptSources": [
+        "apps/api/src/discovery/providers/contact-extraction.ts#extractPeopleFromPage",
+        "apps/api/src/discovery/providers/social-presence.provider.ts#SOCIAL_PERSON_PAGE_LABEL",
+        "apps/api/src/model-gateway/untrusted-content.ts"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "flash",
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 30000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": true,
+      "registeredOnly": false
+    },
+    "discovery.extract_list": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "9c032f7ce00a3387893fe8b103511e1c2922d13b27435fe80e3270ba1ad3a93b",
+      "promptSources": [
+        "apps/api/src/discovery/providers/directory.provider.ts#buildDirectoryExtractionPrompt",
+        "apps/api/src/model-gateway/untrusted-content.ts"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "flash",
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 60000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": true,
+      "registeredOnly": false
+    },
+    "taxonomy.normalize": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "54f9f9f9b77b1dea66ab09c5af36f28077af7f3944e0e319f42c71dd8f14035b",
+      "promptSources": [
+        "apps/api/src/discovery/taxonomy-resolver.ts#resolveMany",
+        "apps/api/src/discovery/taxonomy-resolver.ts#resolveCpvForProduct",
+        "apps/api/src/discovery/taxonomy-resolver.ts#resolveNaicsForProduct",
+        "apps/api/src/discovery/taxonomy-resolver.ts#resolveFdaProductCode"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "flash",
+      "reasoningEffort": null,
+      "timeoutMs": 60000,
+      "primaryAttemptTimeoutMs": null,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": false,
+      "registeredOnly": false
+    },
+    "discovery.quick_judge": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "342e73c62e4ab5244c91ad116a24a268938918255531b2de30aec0711a11862b",
+      "promptSources": [
+        "apps/api/src/discovery/run2/quick-scan.ts#buildQuickJudgePrompt",
+        "apps/api/src/discovery/buyer-procurement-scenarios.ts",
+        "apps/api/src/discovery/streaming/micro-batch-fit.ts#buildMicroBatchFitSystemPrompt",
+        "apps/api/src/discovery/streaming/micro-batch-fit.ts#buildMicroBatchFitUserPrompt",
+        "apps/api/src/discovery/streaming/fit-v3.ts#buildFitV3RubricBlock",
+        "apps/api/src/model-gateway/untrusted-content.ts",
+        "apps/api/src/discovery/streaming/micro-batch-fit.ts#buildFastBatchSchema",
+        "apps/api/src/discovery/streaming/fit-v3.ts#FIT_V3_RUBRIC_VERSION"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "flash",
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 45000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": true,
+      "registeredOnly": false
+    },
+    "discovery.qualify_fit": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "6a55cdb574268fa55285ef87685063a7b4d2ea8a39dd9f7a8d98530ead73783e",
+      "promptSources": [
+        "apps/api/src/discovery/fit-judge.ts#judgeFitCompanyV1",
+        "apps/api/src/discovery/buyer-procurement-scenarios.ts",
+        "apps/api/src/discovery/judgment/judge-prompt.ts",
+        "apps/api/src/discovery/judgment/fit-rubric.ts",
+        "apps/api/src/discovery/judgment/judge-output-v2.ts#JUDGE_OUTPUT_JSON_SCHEMA",
+        "apps/api/src/discovery/judgment/judge-run.ts#prepareJudgeCall",
+        "apps/api/src/discovery/streaming/fit-v3.ts#FIT_V3_RUBRIC_VERSION",
+        "apps/api/src/discovery/streaming/fit-v3.ts#buildFitV3SystemPrompt",
+        "apps/api/src/discovery/streaming/fit-v3.ts#buildFitV3RubricBlock",
+        "apps/api/src/discovery/streaming/fit-v3.ts#buildFitV3UserPrompt",
+        "apps/api/src/discovery/streaming/fit-v3.ts#judgeCompanyFitV3",
+        "apps/api/src/model-gateway/untrusted-content.ts",
+        "apps/api/src/discovery/judgment/icp-judge-guidance.ts"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "reasoning",
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 100000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_REASONING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "JUDGE_ALLOW_FLASH"
+      ],
+      "cacheable": true,
+      "registeredOnly": false
+    },
+    "discovery.query_plan": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "261035f7f92578ed64e7908910e44f17ab4936aa21513e10f204af3a959b1ecf",
+      "promptSources": [
+        "apps/api/src/icp/icp.service.ts#generateQueryPlan",
+        "apps/api/src/discovery/plan-query-sources.ts#plannerSourcePrompt",
+        "apps/api/src/ai-tasks/query-plan-search-categories.schema.ts",
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_FILTER_SCALAR",
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_FILTER_VALUE"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "reasoning",
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 70000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_REASONING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": false,
+      "registeredOnly": false
+    },
+    "outreach.first_contact_draft": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "0980c1860158857e688ccd3824c2354c75eac11554d392473ee9de9b7f0794ef",
+      "promptSources": [
+        "apps/api/src/lead/outreach-draft.ts#outreachDraftPrompt"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "reasoning",
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 100000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_REASONING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": false,
+      "registeredOnly": false
+    },
+    "engage.reply_classify": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "f746ae8b09604cce67d9d739733013a986440dd6a0392fad479fee7ed29e776a",
+      "promptSources": [
+        "apps/api/src/ai-tasks/reply-intents.ts#REPLY_INTENTS"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "flash",
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 100000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": false,
+      "registeredOnly": true
+    },
+    "campaign.plan": {
+      "promptVersion": "prompt-v1",
+      "promptTemplateHash": "a445f226a1a55a884f592f1daedd29b554659473dd15ee40ec2e4560641bf263",
+      "promptSources": [
+        "apps/api/src/temporal/campaign-planning.activities.ts#generateCampaignPlan",
+        "apps/api/src/temporal/campaign-planning.activities.ts#campaignPlanReplanPrompt"
+      ],
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "routeTier": "reasoning",
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 100000,
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_REASONING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "cacheable": false,
+      "registeredOnly": false
+    }
+  },
+  "calls": [
+    {
+      "id": 1,
+      "taskId": "company_understanding.extract_claims",
+      "name": "company_understanding.extract_claims（卖家官网取事实）",
+      "code": "apps/api/src/temporal/understanding.activities.ts",
+      "purpose": "从卖家官网页面抽取带原文引句的企业事实（能力、认证、产能、市场等）",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 18000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "引导总限 32 秒；交互首尝试 29 秒、总限最多 44 秒。"
+    },
+    {
+      "id": 2,
+      "taskId": "company_understanding.extract_offerings",
+      "name": "company_understanding.extract_offerings（卖家官网取产品）",
+      "code": "apps/api/src/temporal/understanding.activities.ts",
+      "purpose": "从卖家官网提取产品/服务名称、简述、参数与逐字依据",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 18000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "引导总限 32 秒；交互首尝试 29 秒、总限最多 44 秒。"
+    },
+    {
+      "id": 3,
+      "taskId": "company_understanding.extract_profile",
+      "name": "company_understanding.extract_profile（卖家官网公司简介）",
+      "code": "apps/api/src/temporal/understanding.activities.ts",
+      "purpose": "提炼卖家主营行业、经营性质与 80–150 字中文简介",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 18000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "引导总限 32 秒；交互首尝试 22 秒、总限最多 44 秒。"
+    },
+    {
+      "id": 4,
+      "taskId": "seller_document.analyze",
+      "name": "seller_document.analyze（卖家画册文本分析）",
+      "code": "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts",
+      "purpose": "对高信号文本分块（≤12k 字符）提取产品建议、带 chunkSeq 与原句的事实草稿",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 100000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "文件",
+        "个人数据"
+      ],
+      "cacheable": true
+    },
+    {
+      "id": 5,
+      "taskId": "seller_document.analyze",
+      "name": "seller_document.analyze（卖家稀疏 PDF 识图）",
+      "code": "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts",
+      "purpose": "扫描件/转曲印刷画册稀疏时，将最多 6 页压缩 PNG（每批 3 张）转写为 Markdown 并抽产品",
+      "route": "vision",
+      "sourceDefaultModel": "gpt-6.2-sol",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "SELLER_DOCUMENTS_VISION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "文件",
+        "个人数据"
+      ],
+      "cacheable": false,
+      "timingNotes": "每个图像批次共享任务总限。",
+      "fallbackWhenEnabled": [
+        "claude-sonnet-5-5"
+      ]
+    },
+    {
+      "id": 6,
+      "taskId": "market.candidates.generate",
+      "name": "market.candidates.generate（市场候选假设）",
+      "code": "apps/api/src/market-candidate-generation/generation.service.ts",
+      "purpose": "基于卖方已批结构化依据提出条件性目标市场假设与反证",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_REASONING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 100000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料"
+      ],
+      "cacheable": false
+    },
+    {
+      "id": 7,
+      "taskId": "icp.design",
+      "name": "icp.design（理想客户画像设计）",
+      "code": "apps/api/src/icp/icp.service.ts",
+      "purpose": "根据卖方已批事实与产品生成 ICP、买家委员会、排除项与确定性验证规则",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_REASONING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 70000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "个人数据"
+      ],
+      "cacheable": false
+    },
+    {
+      "id": 8,
+      "taskId": "campaign.plan",
+      "name": "campaign.plan（营销计划与重规划）",
+      "code": "apps/api/src/temporal/campaign-planning.activities.ts",
+      "purpose": "将经营目标、可用 ICP、卖方事实与池统计转为可审批的 CampaignPlan v0",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_REASONING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 100000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "个人数据"
+      ],
+      "cacheable": false
+    },
+    {
+      "id": 9,
+      "taskId": "discovery.query_plan",
+      "name": "discovery.query_plan（多源寻源查询计划）",
+      "code": "apps/api/src/icp/icp.service.ts",
+      "purpose": "将 ICP 转为有序多源查询计划、目标市场语种关键词及通用品类名",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_REASONING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 70000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料"
+      ],
+      "cacheable": false
+    },
+    {
+      "id": 10,
+      "taskId": "taxonomy.normalize",
+      "name": "taxonomy.normalize（国家/行业标准码）",
+      "code": "apps/api/src/discovery/taxonomy-resolver.ts",
+      "purpose": "别名表未命中时，从 canonical_taxonomy 候选中选唯一标准码或返回 null",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 60000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料"
+      ],
+      "cacheable": false
+    },
+    {
+      "id": 11,
+      "taskId": "taxonomy.normalize",
+      "name": "taxonomy.normalize（CPV 采购子码）",
+      "code": "apps/api/src/discovery/taxonomy-resolver.ts",
+      "purpose": "将产品词精修到 CPV 子树前缀内的单个 8 位码",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 60000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料"
+      ],
+      "cacheable": false
+    },
+    {
+      "id": 12,
+      "taskId": "taxonomy.normalize",
+      "name": "taxonomy.normalize（NAICS 子码）",
+      "code": "apps/api/src/discovery/taxonomy-resolver.ts",
+      "purpose": "将产品词精修到 NAICS 子树内的单个行业/产品码",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 60000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料"
+      ],
+      "cacheable": false
+    },
+    {
+      "id": 13,
+      "taskId": "taxonomy.normalize",
+      "name": "taxonomy.normalize（FDA 器械产品码）",
+      "code": "apps/api/src/discovery/taxonomy-resolver.ts",
+      "purpose": "在已锚定医疗专科 Panel 下挑选 3 字母 FDA product code",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 60000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料"
+      ],
+      "cacheable": false
+    },
+    {
+      "id": 14,
+      "taskId": "discovery.web_search_candidates",
+      "name": "discovery.web_search_candidates（探索对话轮）",
+      "code": "apps/api/src/discovery/providers/model-web-search.provider.ts",
+      "purpose": "多轮自主提搜索词，应用 ToolBroker 代查搜索引擎并回填命中，产出初步候选 JSON",
+      "route": "chat-tools",
+      "sourceDefaultModel": "deepseek-v4-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_DEFAULT_MODEL",
+        "MODEL_TIMEOUT_MS"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料"
+      ],
+      "cacheable": false,
+      "timingNotes": "每轮使用任务总限；轮数和工具次数另有限额。"
+    },
+    {
+      "id": 15,
+      "taskId": "discovery.web_search_candidates",
+      "name": "discovery.web_search_candidates（结构确认轮）",
+      "code": "apps/api/src/discovery/providers/model-web-search.provider.ts",
+      "purpose": "对照 #14 真实命中 URL/标题重新确认候选公司与证据 URL",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 100000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "个人数据"
+      ],
+      "cacheable": false
+    },
+    {
+      "id": 16,
+      "taskId": "discovery.extract_company",
+      "name": "discovery.extract_company（公开搜索判站）",
+      "code": "apps/api/src/discovery/providers/public-web.provider.ts",
+      "purpose": "仅凭同域搜索结果标题和 URL 判别是否真实企业官网并抽基础属性",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 20000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "个人数据"
+      ],
+      "cacheable": true
+    },
+    {
+      "id": 17,
+      "taskId": "discovery.extract_list",
+      "name": "discovery.extract_list（名录页多公司抽取）",
+      "code": "apps/api/src/discovery/providers/directory.provider.ts",
+      "purpose": "判断网页是否协会/展会/行业名录，逐条抽取多家成员公司、官网与角色/产品原文",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 60000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "另受目录页总截止信号约束。"
+    },
+    {
+      "id": 18,
+      "taskId": "discovery.classify_trade_role",
+      "name": "discovery.classify_trade_role（传统官网画像）",
+      "code": "apps/api/src/discovery/providers/website-profile.provider.ts",
+      "purpose": "根据候选公司首页与 Impressum 文本判六类贸易角色、是否自制与在售第三方品牌",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 30000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "个人数据"
+      ],
+      "cacheable": true
+    },
+    {
+      "id": 19,
+      "taskId": "discovery.classify_trade_role",
+      "name": "discovery.classify_trade_role（流式官网综合画像）",
+      "code": "apps/api/src/discovery/streaming/objective-company-extractor.ts",
+      "purpose": "一次抽取客观零 PII 公司档案（法人名、10 类贸易角色、产品、认证、品牌、应用行业与市场）",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 30000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "首选为注册对冲主模型且第一备选匹配时，等待 18 秒开启对冲；另受页面抓取截止约束。"
+    },
+    {
+      "id": 20,
+      "taskId": "discovery.classify_trade_role",
+      "name": "discovery.classify_trade_role（平台存量画像 CLI）",
+      "code": "scripts/enrich-empty-platform-facts.mts",
+      "purpose": "运维手工批量回填空壳平台企业事实（默认 --dry-run）",
+      "route": "direct-provider",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 30000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "个人数据"
+      ],
+      "cacheable": false,
+      "timingNotes": "使用结构桥首尝试时限；直连适配器使用 HTTP 超时，默认 180 秒。",
+      "cacheNotes": "CLI 未装配结果缓存。"
+    },
+    {
+      "id": 21,
+      "taskId": "discovery.quick_judge",
+      "name": "discovery.quick_judge（旧批量粗筛）",
+      "code": "apps/api/src/temporal/discovery.run2.activities.ts",
+      "purpose": "非流式寻源中对过 L0 硬门后的最多 8 家候选做两层口径批量分流（match/weak/mismatch）",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 45000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "个人数据"
+      ],
+      "cacheable": true
+    },
+    {
+      "id": 22,
+      "taskId": "discovery.quick_judge",
+      "name": "discovery.quick_judge（流式微批快判）",
+      "code": "apps/api/src/discovery/streaming/micro-batch-fit.ts",
+      "purpose": "流式寻源中按微批（默认流式 4 家/批，最多 20 家）打 0–100 分与三项硬门，直接定案或升强判",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 45000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "流式场景首尝试 18 秒、总限 34 秒。",
+      "cacheNotes": "注册任务结果缓存之外，流式判断还用 FitIcpCache。"
+    },
+    {
+      "id": 23,
+      "taskId": "discovery.qualify_fit",
+      "name": "discovery.qualify_fit（传统单家四门深判）",
+      "code": "apps/api/src/discovery/fit-judge.ts",
+      "purpose": "非流式 v1 路径按材质/角色/工艺/商业模式四门单家深判",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_REASONING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "JUDGE_ALLOW_FLASH"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 100000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "个人数据"
+      ],
+      "cacheable": true
+    },
+    {
+      "id": 24,
+      "taskId": "discovery.qualify_fit",
+      "name": "discovery.qualify_fit（v2 资格判定与人工重判）",
+      "code": "apps/api/src/discovery/judgment/judge-run.ts",
+      "purpose": "按 5 项 Criterion 量表逐项取证评分，交由确定性聚合器产出 FIT / NOT_FIT / UNKNOWN",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_REASONING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "JUDGE_ALLOW_FLASH",
+        "JUDGE_CONTRACT_MODE"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 100000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "个人数据"
+      ],
+      "cacheable": true
+    },
+    {
+      "id": 25,
+      "taskId": "discovery.qualify_fit",
+      "name": "discovery.qualify_fit（v2 边界三模型面板）",
+      "code": "apps/api/src/discovery/judgment/panel.ts",
+      "purpose": "v2 聚合落入 (3.5, 7.0) 边界 UNKNOWN 时，依次调用 3 家族模型多数票表决",
+      "route": "judge-panel",
+      "sourceDefaultModel": [
+        "deepseek-v4-pro",
+        "gemini-4-argon-high",
+        "gpt-5.6-sol"
+      ],
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "JUDGE_PANEL_MODE",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "JUDGE_ALLOW_FLASH"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 100000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "三票依次发出，每票使用任务时限。",
+      "cacheNotes": "按票各自缓存，另有进程内面板去重。"
+    },
+    {
+      "id": 26,
+      "taskId": "discovery.qualify_fit",
+      "name": "discovery.qualify_fit（流式单家强判）",
+      "code": "apps/api/src/discovery/streaming/fit-v3.ts",
+      "purpose": "复核流式快判边界/冲突候选，可选核验独立整机供货、安装商经营方式与首页简介摘录",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_REASONING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
+        "JUDGE_ALLOW_FLASH"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 100000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "流式场景首尝试 28 秒、总限 32 秒；启动兜底前须至少剩余 10 秒。",
+      "cacheNotes": "注册任务结果缓存之外，流式判断还用 FitIcpCache。"
+    },
+    {
+      "id": 27,
+      "taskId": "contact.find_decision_makers",
+      "name": "contact.find_decision_makers（官网找决策人）",
+      "code": "apps/api/src/discovery/providers/decision-maker.provider.ts",
+      "purpose": "从目标公司 Impressum/团队/管理层/联系页抽具名人员、职务、邮箱/电话与购买角色",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 30000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "具名联系人",
+        "整页",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "另受 L2 活动截止和模型并发限制。"
+    },
+    {
+      "id": 28,
+      "taskId": "contact.find_decision_makers",
+      "name": "contact.find_decision_makers（社媒公开页找人）",
+      "code": "apps/api/src/discovery/providers/social-presence.provider.ts",
+      "purpose": "从抓回的公开社媒/个人档案页抽取具名联系人归属、岗位与联系线索",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 30000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "具名联系人",
+        "整页",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "另受 L2 活动截止和模型并发限制。"
+    },
+    {
+      "id": 29,
+      "taskId": "outreach.first_contact_draft",
+      "name": "outreach.first_contact_draft（采纳后首封开发信草稿）",
+      "code": "apps/api/src/lead/outreach-draft.service.ts",
+      "purpose": "按已核实事实键生成目标语种首封开发信主题、正文与简体中文译文（不含签名页脚）",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_REASONING_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 100000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "个人数据"
+      ],
+      "cacheable": false,
+      "cacheNotes": "已有草稿时返回现有草稿。"
+    },
+    {
+      "id": 30,
+      "taskId": "engage.reply_classify",
+      "name": "engage.reply_classify（回信意图分类，仅登记未接线）",
+      "code": "apps/api/src/ai-tasks/task-registry.ts",
+      "purpose": "设计用于对 ≤4,000 字符买家回信做 7 类意图闭集分类与原文信号提取",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": 100000,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "具名联系人",
+        "个人数据"
+      ],
+      "cacheable": false
+    },
+    {
+      "id": 31,
+      "taskId": null,
+      "name": "共享 JSON 修复（基础设施）",
+      "code": "apps/api/src/model-gateway/router-model-gateway.ts",
+      "purpose": "任意 generateStructured 首答未过 JSON Schema 或任务确定性硬门（repairTaskOutput）时，带截断首答与报错修 1 次",
+      "route": "repair",
+      "sourceDefaultModel": null,
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [],
+      "reasoningEffort": null,
+      "timeoutMs": null,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": "prompt-v1",
+      "inputDataCategories": [
+        "公司资料",
+        "具名联系人",
+        "整页",
+        "文件",
+        "个人数据"
+      ],
+      "cacheable": false,
+      "timingNotes": "与父调用共享剩余截止时间。",
+      "promptSources": [
+        "apps/api/src/model-gateway/repair-prompt.ts#buildStructuredRepairPrompt"
+      ],
+      "promptTemplateHash": "7d9a5dc5e5f13be84d1f35ca559d448429428dfdaf859e9f66dca2ca992d35c4"
+    },
+    {
+      "id": 32,
+      "taskId": null,
+      "name": "向量化 · 卖方资料入库",
+      "code": "apps/api/src/seller-knowledge/seller-document.activities.ts",
+      "purpose": "将卖家上传资料切分后的分块（每批默认 8 块、上限 32）批量转 1024 维向量",
+      "route": "embedding",
+      "sourceDefaultModel": "site-builder-bge-m3-local",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "EMBEDDINGS_BACKEND",
+        "EMBEDDINGS_URL",
+        "EMBEDDINGS_MODEL",
+        "EMBEDDINGS_VERSION",
+        "EMBEDDINGS_DIM",
+        "EMBEDDINGS_SEND_DIMENSIONS",
+        "MODEL_GATEWAY_URL"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": null,
+      "inputDataCategories": [
+        "公司资料",
+        "文件",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "cacheNotes": "依模型版本或已有向量复用。"
+    },
+    {
+      "id": 33,
+      "taskId": null,
+      "name": "向量化 · 卖方资料检索",
+      "code": "apps/api/src/seller-knowledge/seller-documents.service.ts",
+      "purpose": "将租户输入的 2–500 字符检索词向量化，与同空间同 embed_model/embed_version 分块算余弦距离",
+      "route": "embedding",
+      "sourceDefaultModel": "site-builder-bge-m3-local",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "EMBEDDINGS_BACKEND",
+        "EMBEDDINGS_URL",
+        "EMBEDDINGS_MODEL",
+        "EMBEDDINGS_VERSION",
+        "EMBEDDINGS_DIM",
+        "EMBEDDINGS_SEND_DIMENSIONS",
+        "MODEL_GATEWAY_URL"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": null,
+      "inputDataCategories": [
+        "公司资料",
+        "个人数据"
+      ],
+      "cacheable": false
+    },
+    {
+      "id": 34,
+      "taskId": null,
+      "name": "向量化 · 共享公司库 L0 召回",
+      "code": "apps/api/src/discovery/streaming/shared-facts-hook.ts",
+      "purpose": "将 ICP 行业、产品、角色、品牌、认证和市场拼短文转 1024 维向量，做共享公司池召回",
+      "route": "embedding",
+      "sourceDefaultModel": "site-builder-bge-m3-local",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "EMBEDDINGS_BACKEND",
+        "EMBEDDINGS_URL",
+        "EMBEDDINGS_MODEL",
+        "EMBEDDINGS_VERSION",
+        "EMBEDDINGS_DIM",
+        "EMBEDDINGS_SEND_DIMENSIONS",
+        "MODEL_GATEWAY_URL"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 5000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": null,
+      "inputDataCategories": [
+        "公司资料"
+      ],
+      "cacheable": false
+    },
+    {
+      "id": 35,
+      "taskId": null,
+      "name": "向量化 · 共享公司事实异步补向量",
+      "code": "apps/api/src/discovery/streaming/shared-facts-hook.ts",
+      "purpose": "有写权限且 fact.embedding 为空时，异步计算企业事实 1024 维向量并回写",
+      "route": "embedding",
+      "sourceDefaultModel": "site-builder-bge-m3-local",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "EMBEDDINGS_BACKEND",
+        "EMBEDDINGS_URL",
+        "EMBEDDINGS_MODEL",
+        "EMBEDDINGS_VERSION",
+        "EMBEDDINGS_DIM",
+        "EMBEDDINGS_SEND_DIMENSIONS",
+        "MODEL_GATEWAY_URL"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 8000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": null,
+      "inputDataCategories": [
+        "公司资料"
+      ],
+      "cacheable": true,
+      "cacheNotes": "依模型版本或已有向量复用。"
+    },
+    {
+      "id": 36,
+      "taskId": null,
+      "name": "向量化 · 平台空事实回填 CLI",
+      "code": "apps/api/src/shared-facts/enrich-empty-platform-facts.ts",
+      "purpose": "运维回填平台空壳公司事实时顺带生成 1024 维向量",
+      "route": "embedding",
+      "sourceDefaultModel": "site-builder-bge-m3-local",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "EMBEDDINGS_BACKEND",
+        "EMBEDDINGS_URL",
+        "EMBEDDINGS_MODEL",
+        "EMBEDDINGS_VERSION",
+        "EMBEDDINGS_DIM",
+        "EMBEDDINGS_SEND_DIMENSIONS",
+        "MODEL_GATEWAY_URL"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": null,
+      "inputDataCategories": [
+        "公司资料"
+      ],
+      "cacheable": true,
+      "cacheNotes": "依模型版本或已有向量复用。"
+    },
+    {
+      "id": 37,
+      "taskId": null,
+      "name": "向量化 · 平台实体图谱批量重嵌 CLI",
+      "code": "scripts/embed-platform-entity-graph.mts",
+      "purpose": "运维批量为缺失向量或 --force 指定行重算 1024 维实体向量",
+      "route": "embedding",
+      "sourceDefaultModel": "site-builder-bge-m3-local",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "EMBEDDINGS_BACKEND",
+        "EMBEDDINGS_URL",
+        "EMBEDDINGS_MODEL",
+        "EMBEDDINGS_VERSION",
+        "EMBEDDINGS_DIM",
+        "EMBEDDINGS_SEND_DIMENSIONS",
+        "MODEL_GATEWAY_URL"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 120000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": null,
+      "inputDataCategories": [
+        "公司资料"
+      ],
+      "cacheable": true,
+      "cacheNotes": "依模型版本或已有向量复用。"
+    },
+    {
+      "id": 38,
+      "taskId": null,
+      "name": "向量化 · 运维本地就绪探针",
+      "code": "apps/api/scripts/new-api-embeddings-bootstrap.ts",
+      "purpose": "运维部署本地嵌入通道后，用固定短句验证专用 Token 与 1024 维返回",
+      "route": "embedding",
+      "sourceDefaultModel": "site-builder-bge-m3-local",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [],
+      "reasoningEffort": null,
+      "timeoutMs": null,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": null,
+      "inputDataCategories": [],
+      "cacheable": false,
+      "timingNotes": "探针未显式配置请求时限。"
+    },
+    {
+      "id": 39,
+      "taskId": null,
+      "name": "Docling · 卖方资料初次解析",
+      "code": "apps/api/src/seller-knowledge/seller-document.activities.ts",
+      "purpose": "解析卖家上传 PDF/DOCX/PPTX 为 Markdown（大 PDF 优先前 15 页）并获取页数",
+      "route": "docling",
+      "sourceDefaultModel": null,
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "DOCLING_BACKEND",
+        "DOCLING_URL",
+        "DOCLING_MANAGED_URL"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 300000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": null,
+      "inputDataCategories": [
+        "公司资料",
+        "文件",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "同步单次 300 秒；异步每轮轮询最多 180 秒。",
+      "cacheNotes": "复用本地异步任务 ID。"
+    },
+    {
+      "id": 40,
+      "taskId": null,
+      "name": "Docling · 稀疏 PDF 强制 OCR 与页图导出",
+      "code": "apps/api/src/seller-knowledge/seller-document.activities.ts",
+      "purpose": "PDF 文本稀疏（扫描件/转曲画册）时，对前 ≤6 页启用 force_ocr 并导出嵌入 PNG 页图",
+      "route": "docling",
+      "sourceDefaultModel": null,
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "DOCLING_BACKEND",
+        "DOCLING_URL",
+        "DOCLING_MANAGED_URL"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 300000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": null,
+      "inputDataCategories": [
+        "公司资料",
+        "整页",
+        "文件",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "timingNotes": "同步单次 300 秒；异步每轮轮询最多 180 秒。",
+      "cacheNotes": "复用本地异步任务 ID。"
+    },
+    {
+      "id": 41,
+      "taskId": null,
+      "name": "Docling · 长 PDF 尾页分批解析",
+      "code": "apps/api/src/seller-knowledge/seller-document.activities.ts",
+      "purpose": "对超过 15 页的 PDF，后台按每批 15 页（上限 120 页）同步补全剩余页 Markdown",
+      "route": "docling",
+      "sourceDefaultModel": null,
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "DOCLING_BACKEND",
+        "DOCLING_URL",
+        "DOCLING_MANAGED_URL"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 300000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": null,
+      "inputDataCategories": [
+        "公司资料",
+        "文件",
+        "个人数据"
+      ],
+      "cacheable": true,
+      "cacheNotes": "从已解析页进度继续。"
+    },
+    {
+      "id": 42,
+      "taskId": null,
+      "name": "Docling · 公开 PDF 取证解析",
+      "code": "apps/api/src/adapters/docling-pdf-fetch.ts",
+      "purpose": "受控下载公开 PDF（≤10 MB，默认前 15 页）转 Markdown，避免 Chromium 渲染 PDF 报 502",
+      "route": "docling",
+      "sourceDefaultModel": null,
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "DOCLING_BACKEND",
+        "DOCLING_URL",
+        "DOCLING_MANAGED_URL",
+        "DOCLING_PDF_FETCH"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 60000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": null,
+      "inputDataCategories": [
+        "公司资料",
+        "文件",
+        "个人数据"
+      ],
+      "cacheable": false,
+      "timingNotes": "下载 30 秒、解析 60 秒。"
+    }
+  ]
+}

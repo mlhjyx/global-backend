@@ -8,6 +8,7 @@ import {
   type DiscoveryV3OperationErrorCode, type DiscoveryV3OperationInput, type DiscoveryV3ReadbackProbeResult,
   type DiscoveryV3WireReceipt, type DiscoveryV3WireStore, type DiscoveryV3WireUsage,
 } from '../durable-results/discovery-v3-operation-contract';
+import { readModelPromptTrace } from '../model-gateway/model-prompt-trace';
 import { boundWebSearchProvenance } from '../model-gateway/vendor-web-search';
 import type { DiscoveryV3ResultLink } from '../durable-results/discovery-v3-operation-scope';
 import { isTypedProjectionSchema } from '../durable-results/durable-result-strategy';
@@ -329,12 +330,18 @@ async function bookUsage(
       : {}),
   };
   if (isModel) {
+    // Recovery and late gateway readback revise the same row without rebuilding its prompt.
+    const previousTrace = receipt.promptTrace === undefined && row.receiptSha256 !== null
+      ? await tx.aiTrace.findUnique({ where: { id: row.id }, select: { meta: true } })
+      : undefined;
+    const promptTrace = receipt.promptTrace ?? readModelPromptTrace(previousTrace?.meta);
     const fields = {
       model: receipt.model ?? row.model ?? 'unknown',
       status: receipt.outcome === 'SUCCEEDED' ? 'OK' : 'ERROR',
       costUsd, inputTokens: usage?.inputTokens ?? null, outputTokens: usage?.outputTokens ?? null,
       meta: {
         ...machineFacts,
+        ...promptTrace,
         ...webSearchUsageFacts,
         ...(boundedWebSearch !== undefined
           ? { webSearch: boundedWebSearch }

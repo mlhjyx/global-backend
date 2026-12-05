@@ -7,6 +7,7 @@ import { ModelGateway } from "./model-gateway";
 import { ModelRouter } from "./model-router";
 import { ModelProvider } from "./model-provider";
 import { AiTraceSink } from "./ai-trace.sink";
+import { modelPromptTrace } from "./model-prompt-trace";
 import {
   assertModelOutputSchemaCompiles,
   checkAgainstSchema,
@@ -114,6 +115,7 @@ import {
   ModelUsage,
   ModelWebSearchProvenance,
   ReviewVisionInput,
+  ReasoningEffort,
   VendorWebSearchConfig,
 } from "./types";
 import { MODEL_STRUCTURED_OUTPUT_WIRE_UPPER_BOUND } from "./model-execution-envelope";
@@ -282,6 +284,11 @@ export class RouterModelGateway extends ModelGateway {
     cached: Readonly<{ data: T; model: string }>,
   ): Promise<ModelResult<T>> {
     assertNoCallerModelIdentitySubstitutes(context);
+    const task = (await import("../ai-tasks/task-registry")).getTask(input.task);
+    const promptTrace = task && modelPromptTrace(task.promptVersion, input, {
+      workspaceId: context.workspaceId,
+      promptTrace: { ...context.promptTrace, fallbackIndex: null },
+    });
     const accountKey = context.runId ?? context.workspaceId;
     const operationKey = buildCachedStructuredOperationKey(input, context, accountKey);
     const cachedResult: ModelResult<T> = {
@@ -289,7 +296,7 @@ export class RouterModelGateway extends ModelGateway {
       usage: { inputTokens: 0, outputTokens: 0 }, callCount: 0,
     };
     if (isWorkspaceModelBudgetBypass(context)) {
-      recordCachedStructuredTrace(this.trace, input, context, cached.model);
+      recordCachedStructuredTrace(this.trace, input, context, cached.model, promptTrace);
       return cachedResult;
     }
     const reservation = await this.budgetStore.reserve({
@@ -377,7 +384,7 @@ export class RouterModelGateway extends ModelGateway {
     const returned = settled?.receipt
       ? { ...cachedResult, durableReceipt: settled.receipt }
       : cachedResult;
-    recordCachedStructuredTrace(this.trace, input, context, cached.model);
+    recordCachedStructuredTrace(this.trace, input, context, cached.model, promptTrace);
     if (returned.durableReceipt) {
       context.onDurableReceipt?.(input.task, returned.durableReceipt);
     }
@@ -392,10 +399,11 @@ export class RouterModelGateway extends ModelGateway {
       "generateText",
       input,
       ctx,
-      async (p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel) =>
+      async (p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel, reasoningEffort) =>
         p.generateText(
           {
             ...input,
+            ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
             ...(effectiveWebSearchModel !== undefined
               ? { model: effectiveWebSearchModel }
               : {}),
@@ -418,12 +426,12 @@ export class RouterModelGateway extends ModelGateway {
     input: GenerateChatWithToolsInput,
     ctx: AiContext,
   ): Promise<ModelResult<ChatResponse>> {
-    return this.run("generateChatWithTools", input, ctx, async (p, runCtx, signal) => {
+    return this.run("generateChatWithTools", input, ctx, async (p, runCtx, signal, _webSearch, _model, reasoningEffort) => {
       if (!p.generateChatWithTools) {
         throw new Error("CHAT_WITH_TOOLS_UNSUPPORTED");
       }
       return p.generateChatWithTools(
-        signal ? { ...input, signal } : input,
+        { ...input, ...(signal ? { signal } : {}), ...(reasoningEffort === undefined ? {} : { reasoningEffort }) },
         runCtx,
       );
     });
@@ -437,7 +445,7 @@ export class RouterModelGateway extends ModelGateway {
       "generateStructured",
       input,
       ctx,
-      async (p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel) => {
+      async (p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel, reasoningEffort) => {
         const scopedInput = withOptionalSignal(
           resolvedWebSearch !== undefined
             ? {
@@ -450,6 +458,9 @@ export class RouterModelGateway extends ModelGateway {
             : input,
           signal,
         );
+        const providerInput = reasoningEffort === undefined
+          ? scopedInput
+          : { ...scopedInput, reasoningEffort };
       const validateTaskOutput = (result: ModelResult<T>): ModelResult<T> => {
         try {
           input.validateOutput?.(result.data);
@@ -473,7 +484,7 @@ export class RouterModelGateway extends ModelGateway {
         }
       };
       const first = await p.generateStructured<T>(
-        scopedInput,
+        providerInput,
         runCtx,
       );
       const initialSettlementUnknown = first.usage?.gatewaySettlements?.some(
@@ -544,7 +555,7 @@ export class RouterModelGateway extends ModelGateway {
       try {
         // R3: Do not re-run vendor web search on JSON repair; inject sanitized clues from first.webSearch instead.
         const { vendorWebSearch: _omitRepairWebSearch, ...repairBaseInput } =
-          scopedInput;
+          providerInput;
         const repairPromptWithClues = `${input.prompt}${formatWebSearchCluesForRepair(first.webSearch)}`;
         repair = await p.generateStructured<T>(
           {
@@ -727,6 +738,7 @@ export class RouterModelGateway extends ModelGateway {
       prompt?: string;
       system?: string;
       schema?: Record<string, unknown>;
+      reasoningEffort?: ReasoningEffort;
       signal?: AbortSignal;
       /** WEB-1：工具环的对话内容与工具定义参与预算幂等键（重放不撞不同对话）。 */
       messages?: readonly ChatMessage[];
@@ -740,6 +752,7 @@ export class RouterModelGateway extends ModelGateway {
       signal?: AbortSignal,
       resolvedWebSearch?: VendorWebSearchConfig,
       effectiveWebSearchModel?: string,
+      reasoningEffort?: ReasoningEffort,
     ) => Promise<ModelResult<T>>,
   ): Promise<ModelResult<T>> {
     assertCandidatePhysicalExecutionAllowed();
@@ -754,6 +767,14 @@ export class RouterModelGateway extends ModelGateway {
     if (chain.length === 0) throw new Error(`no model provider for ${op}/${input.task}`);
     const discovery = currentDiscoveryV3OperationScope(ctx);
     const registeredTask = (await import("../ai-tasks/task-registry")).getTask(input.task);
+    const reasoningEffort = op === "reviewVision" || op === "embed"
+      ? undefined
+      : input.reasoningEffort ?? registeredTask?.reasoningEffort;
+    const promptTrace = this.trace && registeredTask && op !== "embed"
+      ? modelPromptTrace(registeredTask.promptVersion, { ...input, reasoningEffort }, ctx)
+      : undefined;
+    const recordTrace = (entry: Parameters<AiTraceSink["record"]>[0]) =>
+      this.trace?.record({ ...entry, promptTrace });
     let resolvedWebSearch: ReturnType<typeof resolveTaskVendorWebSearchConfig> | undefined;
     let effectiveWebSearchModel: string | undefined;
     let suspendedDomains: readonly string[] | undefined;
@@ -807,7 +828,7 @@ export class RouterModelGateway extends ModelGateway {
       runCtx: AiContext,
       signal?: AbortSignal,
     ) => observeAcquisitionCall('model', p.id, async () => {
-      const result = await call(p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel);
+      const result = await call(p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel, reasoningEffort);
       const searches = result.webSearch?.searchActionRequests ?? result.usage?.webSearchActionRequests;
       if (searches && Number.isSafeInteger(searches) && searches > 0) {
         startAcquisitionCall('vendor_search', p.id)?.('unknown', undefined, undefined, searches);
@@ -819,6 +840,7 @@ export class RouterModelGateway extends ModelGateway {
         scope: discovery, context: baseRunCtx, signal: input.signal,
         provider: chain[0]!, registeredTask, call: invokeProvider,
         settlementReadback: this.discoveryV3SettlementReadback,
+        promptTrace,
         authorizeExternalAction: () => this.assertExternalActionAuthorized(ctx, input.signal),
       });
     }
@@ -852,7 +874,7 @@ export class RouterModelGateway extends ModelGateway {
     if (bypassBudget) {
       return executeWorkspaceBypassModelCall({
         op, input: identityInput, ctx, callCtx, taskMaxOutputTokens: registeredTask?.maxOutputTokens,
-        taskSignal, accountKey, provider: chain[0]!, substitutes, call: invokeProvider, trace: this.trace,
+        taskSignal, accountKey, provider: chain[0]!, substitutes, call: invokeProvider, trace: this.trace, promptTrace,
         counts: this.bypassCallCounts, maxCalls: this.maxBypassModelCallsPerAccount,
         assertExternalActionAuthorized: (c) => this.assertExternalActionAuthorized(c, taskSignal),
         wrapSubstituteObserver: observingSubstituteAnswers, buildSubstitution: modelSubstitution,
@@ -924,7 +946,7 @@ export class RouterModelGateway extends ModelGateway {
     } catch (err) {
       // 预算拒绝必须可审计（对齐 ToolBroker 的 DENIED trace）：否则截断完全不可观测。
       if (err instanceof BudgetExceededError) {
-        this.trace?.record({
+        recordTrace({
           workspaceId: ctx.workspaceId,
           task: input.task,
           op,
@@ -1024,7 +1046,7 @@ export class RouterModelGateway extends ModelGateway {
           }
         }
       }
-      this.trace?.record({
+      recordTrace({
         workspaceId: ctx.workspaceId,
         task: input.task,
         op,
@@ -1103,16 +1125,16 @@ export class RouterModelGateway extends ModelGateway {
       });
       try {
         await this.budgetStore.settle(reservation, observedMicrousd);
-        this.trace?.record(projectionRejectedTrace("ModelDurableResultProjectionError"));
+        recordTrace(projectionRejectedTrace("ModelDurableResultProjectionError"));
       } catch {
         try {
           // ACK 丢失：同样的 operation/成本重放一次是安全的。
           await this.budgetStore.settle(reservation, observedMicrousd);
-          this.trace?.record(projectionRejectedTrace("ModelDurableResultProjectionError"));
+          recordTrace(projectionRejectedTrace("ModelDurableResultProjectionError"));
         } catch (settleError) {
           // B2/F4：双败同样要把行带离裸 RESERVED——先尽力标 RESULT_UNKNOWN。
           await this.markResultUnknownAfterSettleFailure(reservation);
-          this.trace?.record(projectionRejectedTrace(
+          recordTrace(projectionRejectedTrace(
             `model projection-rejected settlement failed: ${
               settleError instanceof Error ? settleError.name : "unknown"
             }`,
@@ -1161,7 +1183,7 @@ export class RouterModelGateway extends ModelGateway {
         // RESULT_UNKNOWN，再以确定性错误失败：活动边界把它标 nonRetryable（B2 分类器），
         // 重试不再反复撞同一行；没有绑定 artifact 的未知结果由清收器按预留额保守结清（B4）。
         await this.markResultUnknownAfterSettleFailure(reservation);
-        this.trace?.record({
+        recordTrace({
           workspaceId: ctx.workspaceId,
           task: input.task,
           op,
@@ -1184,7 +1206,7 @@ export class RouterModelGateway extends ModelGateway {
     const returnedResult = settled?.receipt
       ? { ...result, durableReceipt: settled.receipt }
       : result;
-    this.trace?.record({
+    recordTrace({
       workspaceId: ctx.workspaceId,
       task: input.task,
       op,

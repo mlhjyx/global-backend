@@ -5,7 +5,7 @@ export type ModelProtocol =
   | "openai_chat_completions"
   | "anthropic_messages"
   | "google_native";
-export type ReasoningLevel = "none" | "low" | "medium" | "high" | "max";
+export type ReasoningLevel = "none" | "low" | "medium" | "high" | "xhigh" | "max";
 
 export interface ModelResponseShape {
   readonly schemaVersion: "native-model-response-shape/2026-08-09-v1";

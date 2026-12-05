@@ -25,6 +25,7 @@ import {
   ModelUsage,
   ModelWebSearchProvenance,
   ReviewVisionInput,
+  ReasoningEffort,
   VendorWebSearchConfig,
 } from "../types";
 import {
@@ -54,6 +55,7 @@ import {
   fetchWith429Backoff,
   readBoundedResponseText,
   wireTemperatureField,
+  openAiWireReasoningEffort,
 } from "./provider-wire-helpers";
 import {
   assertVendorWebSearchPromptSafe,
@@ -612,6 +614,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
     usage?: ModelUsage;
     model?: string;
   }> {
+    const effort = openAiWireReasoningEffort(model, input.reasoningEffort, input.tools.length > 0);
     const res = await this.fetchCompletion(
       `${this.cfg.baseUrl}/chat/completions`,
       {
@@ -625,7 +628,8 @@ export class OpenAICompatibleProvider implements ModelProvider {
             ? { tools: input.tools.map(toolDefinitionToWire), tool_choice: input.toolChoice ?? "auto" }
             : {}),
           max_tokens: input.maxTokens,
-          ...wireTemperatureField(model, undefined, 0.2),
+          ...(effort === "xhigh" ? {} : wireTemperatureField(model, undefined, 0.2)),
+          ...(effort === undefined ? {} : { reasoning_effort: effort }),
         }),
       },
       ctx,
@@ -869,7 +873,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       temperature?: number;
       json?: boolean;
       outputSchema?: Record<string, unknown>;
-      reasoningEffort?: "low" | "medium" | "high";
+      reasoningEffort?: ReasoningEffort;
       vendorWebSearch?: VendorWebSearchConfig;
       signal?: AbortSignal;
     },
@@ -1160,7 +1164,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       temperature?: number;
       json?: boolean;
       outputSchema?: Record<string, unknown>;
-      reasoningEffort?: "low" | "medium" | "high";
+      reasoningEffort?: ReasoningEffort;
       signal?: AbortSignal;
     },
     ctx: AiContext | undefined,
@@ -1170,6 +1174,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
     finishReason?: string;
     model?: string;
   }> {
+    const effort = openAiWireReasoningEffort(opts.model, opts.reasoningEffort);
     const stream = this.cfg.streamChatCompletions === true;
     const res = await this.fetchCompletion(
       `${this.cfg.baseUrl}/chat/completions`,
@@ -1181,11 +1186,9 @@ export class OpenAICompatibleProvider implements ModelProvider {
           model: opts.model,
           messages,
           max_tokens: opts.maxTokens,
-          ...wireTemperatureField(opts.model, opts.temperature, 0.2),
+          ...(effort === "xhigh" ? {} : wireTemperatureField(opts.model, opts.temperature, 0.2)),
           ...(opts.json ? { response_format: { type: "json_object" } } : {}),
-          ...(opts.reasoningEffort
-            ? { reasoning_effort: opts.reasoningEffort }
-            : {}),
+          ...(effort === undefined ? {} : { reasoning_effort: effort }),
           ...(stream
             ? { stream: true, stream_options: { include_usage: true } }
             : {}),
@@ -1856,7 +1859,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       temperature?: number;
       json?: boolean;
       outputSchema?: Record<string, unknown>;
-      reasoningEffort?: "low" | "medium" | "high";
+      reasoningEffort?: ReasoningEffort;
       vendorWebSearch?: VendorWebSearchConfig;
       signal?: AbortSignal;
     },
@@ -1880,16 +1883,15 @@ export class OpenAICompatibleProvider implements ModelProvider {
           webSearchPrep.spec.supportsForcedToolChoice,
         )
       : undefined;
+    const effort = openAiWireReasoningEffort(opts.model, opts.reasoningEffort);
     const requestBody = JSON.stringify({
       model: opts.model,
       // New API transparently forwards the standard Responses message form.
       input: messages,
       max_output_tokens: opts.maxTokens,
-      ...wireTemperatureField(opts.model, opts.temperature, 0.2),
+      ...(effort === "xhigh" ? {} : wireTemperatureField(opts.model, opts.temperature, 0.2)),
       ...(opts.json ? { text: { format: { type: "json_object" } } } : {}),
-      ...(opts.reasoningEffort
-        ? { reasoning: { effort: opts.reasoningEffort } }
-        : {}),
+      ...(effort === undefined ? {} : { reasoning: { effort } }),
       ...(webSearchWire ?? {}),
     });
     if (webSearchPrep) {
@@ -2022,7 +2024,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       temperature?: number;
       json?: boolean;
       outputSchema?: Record<string, unknown>;
-      reasoningEffort?: "low" | "medium" | "high";
+      reasoningEffort?: ReasoningEffort;
       vendorWebSearch?: VendorWebSearchConfig;
       signal?: AbortSignal;
     },

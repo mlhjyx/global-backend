@@ -172,9 +172,11 @@ export const OPERATION_DESCRIPTIONS: Readonly<Record<string, string>> = Object.f
 
   // ── Discovery ─────────────────────────────────────────────────────────────
   'GET /api/v1/query-plans/{planId}/execution-context':
-    '只读查询当前租户内的计划 ID、所属 ICP 和计划状态。SaaS 在写入寻源受理意图前以此核对任务和计划的归属。',
+    '只读查询当前租户内的计划 ID、所属 ICP 和计划状态。SaaS 在写入寻源受理意图前以此核对任务和计划的归属。受理结果另由 execution-attempts 接口按原有效键和摘要查询。',
   'POST /api/v1/query-plans/{planId}/execute':
-    '异步受理寻源，返回 202 与 runId。READY 计划可以首跑，重跑使用新的 attemptId。v3 依据已认证的租户和调用者受理，同一 attemptId 与同一请求摘要返回原运行，admissionReadOnly 可用来恢复已受理的尝试。旧合同要求执行预算 Grant，并按旧合同核对 Grant 重放。',
+    'v4 将寻源 run 和启动事件同事务写入，返回 202 与 runId。有效键按顺序取小写 attemptId、taskRef.taskRunId。READY 首跑两者都省略时会分配随机键，EXECUTED 重跑须提供新的有效键。同一空间、计划、有效键与请求摘要返回原运行。回执丢失时用 execution-attempts 接口查询。',
+  'GET /api/v1/query-plans/{planId}/execution-attempts/{attemptId}':
+    '供 SaaS 核对已提交的 v4 寻源请求，需要 acquisition:admission:read。使用原请求的实际有效键和 SHA-256，读取签发空间内可绑定任务的受理记录。404 只反映查询时未见可用记录，可能与尚未提交的 POST 交错。查询不会受理或启动新寻源。',
   'POST /api/v1/discovery-runs/{runId}/cancel':
     '停止深挖：向 Temporal 发取消请求。已完成公司的结果保留，未完成公司标 skipped（下一次 run 会重新排队），run 以 CANCELLED 收尾。已结束的 run 幂等返回当前状态。',
   'GET /api/v1/icps/{icpId}/feedback':

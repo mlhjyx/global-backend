@@ -6,6 +6,7 @@ import {
   DiscoveryV3OperationError, discoveryV3Digest, type DiscoveryV3Cost, type DiscoveryV3OperationInput,
 } from '../durable-results/discovery-v3-operation-contract';
 import { currentDiscoveryV3OperationScope, discoveryV3WireSignal, persistDiscoveryV3WireReceipt } from '../durable-results/discovery-v3-operation-scope';
+import { modelPromptTrace, type ModelPromptTrace } from './model-prompt-trace';
 import { assertStatelessModelCallLimits } from '../execution-budget/legacy-execution-budget-mode';
 import { definiteModelFailureCode } from './definite-model-failure';
 import { discoveryV3GatewayReportedCost, type DiscoveryV3GatewayEvidence } from './discovery-v3-gateway-contract';
@@ -42,6 +43,8 @@ type WireInput = {
   task: string;
   model?: string;
   maxTokens?: number;
+  system?: string;
+  prompt?: string;
   vendorWebSearch?: VendorWebSearchConfig;
   signal?: AbortSignal;
 };
@@ -171,6 +174,7 @@ export async function executeDiscoveryV3ModelCall<T>(options: {
   provider: ModelProvider;
   registeredTask?: { timeoutMs?: number; maxOutputTokens?: number };
   settlementReadback?: DiscoveryV3GatewayReadbackRuntime;
+  promptTrace?: ModelPromptTrace;
   authorizeExternalAction: () => Promise<void>;
   call: (provider: ModelProvider, context: AiContext, signal?: AbortSignal) => Promise<ModelResult<T>>;
 }): Promise<ModelResult<T>> {
@@ -182,6 +186,7 @@ export async function executeDiscoveryV3ModelCall<T>(options: {
     scope: options.scope, context, provider: options.provider, timeoutMs,
     maxOutputTokens: registeredTask?.maxOutputTokens,
     settlementReadback: options.settlementReadback,
+    promptTrace: options.promptTrace,
     authorize: options.authorizeExternalAction,
   });
   return options.call(provider, context, signal);
@@ -194,6 +199,7 @@ export function discoveryV3ModelProvider(input: {
   timeoutMs: number;
   maxOutputTokens: number | undefined;
   settlementReadback?: DiscoveryV3GatewayReadbackRuntime;
+  promptTrace?: ModelPromptTrace;
   authorize: () => Promise<void>;
 }): ModelProvider {
   const { scope, context, provider } = input;
@@ -237,6 +243,12 @@ export function discoveryV3ModelProvider(input: {
       ? readDiscoveryV3GatewayEvidence({ ...target, runtime: readbackRuntime, binding: readbackWire.binding,
           store: scope.store, probeSequence: 1, usage: knownUsage(usage) })
       : undefined;
+    let promptTrace = input.promptTrace;
+    if (promptTrace && method === 'generateStructured' && operation.ordinal > 1) {
+      promptTrace = modelPromptTrace(promptTrace.promptVersion, {
+        ...outbound, reasoningEffort: promptTrace.reasoningEffort ?? undefined,
+      }, { workspaceId: context.workspaceId, promptTrace: { fallbackIndex: promptTrace.fallbackIndex } });
+    }
     const settle = async (
       outcome: 'SUCCEEDED' | 'FAILED' | 'UNKNOWN', usage?: ModelUsage, model?: string,
       result?: GenericOperationProjection, notBilled = false, evidence?: DiscoveryV3GatewayEvidence,
@@ -267,7 +279,7 @@ export function discoveryV3ModelProvider(input: {
       }
       await persistDiscoveryV3WireReceipt(scope, operation, claim, {
         outcome, usage: counts, ...(webSearch !== undefined ? { webSearch } : {}),
-        model: model ?? readbackWire?.binding.alias ?? outbound.model, result, cost,
+        model: model ?? readbackWire?.binding.alias ?? outbound.model, result, cost, promptTrace,
       });
     };
     let signal: AbortSignal;
@@ -304,7 +316,8 @@ export function discoveryV3ModelProvider(input: {
       const notBilled =
         preWireWebSearchDenial ||
         (readbackWire && !readbackWire.dispatched) ||
-        definite === 'MODEL_PROVIDER_CONNECTION_NOT_ESTABLISHED';
+        definite === 'MODEL_PROVIDER_CONNECTION_NOT_ESTABLISHED' ||
+        definite === 'MODEL_REASONING_EFFORT_UNSUPPORTED';
       const evidence = notBilled ? undefined : await readEvidence(usage);
       await settle(knownReply || definite || notBilled ? 'FAILED' : 'UNKNOWN', usage,
         error instanceof ProviderOutputError ? error.model ?? outbound.model : outbound.model, undefined,
