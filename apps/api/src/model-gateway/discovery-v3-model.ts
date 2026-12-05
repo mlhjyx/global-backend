@@ -1,3 +1,4 @@
+import { applyLiveSearchJudgeClues, omitEchoedSearchJudgeEvidence, traceLiveSearchJudgePrompt } from './search-judge-clues';
 import type { Prisma } from '@prisma/client';
 import { projectModelResultForReplay, restoreModelResultFromReplay } from '../durable-results/model-result-replay';
 import { projectGenericOperationResult, type GenericOperationProjection } from '../tools/generic-operation-projection';
@@ -6,6 +7,7 @@ import {
   DiscoveryV3OperationError, discoveryV3Digest, type DiscoveryV3Cost, type DiscoveryV3OperationInput,
 } from '../durable-results/discovery-v3-operation-contract';
 import { currentDiscoveryV3OperationScope, discoveryV3WireSignal, persistDiscoveryV3WireReceipt } from '../durable-results/discovery-v3-operation-scope';
+import { modelPromptTrace, type ModelPromptTrace } from './model-prompt-trace';
 import { assertStatelessModelCallLimits } from '../execution-budget/legacy-execution-budget-mode';
 import { definiteModelFailureCode } from './definite-model-failure';
 import { discoveryV3GatewayReportedCost, type DiscoveryV3GatewayEvidence } from './discovery-v3-gateway-contract';
@@ -24,6 +26,7 @@ import {
 import { withTaskTimeoutSignal } from './task-timeout';
 import type {
   AiContext,
+  GenerateStructuredInput,
   ModelOp,
   ModelResolutionSource,
   ModelResult,
@@ -42,6 +45,8 @@ type WireInput = {
   task: string;
   model?: string;
   maxTokens?: number;
+  system?: string;
+  prompt?: string;
   vendorWebSearch?: VendorWebSearchConfig;
   signal?: AbortSignal;
 };
@@ -171,6 +176,7 @@ export async function executeDiscoveryV3ModelCall<T>(options: {
   provider: ModelProvider;
   registeredTask?: { timeoutMs?: number; maxOutputTokens?: number };
   settlementReadback?: DiscoveryV3GatewayReadbackRuntime;
+  promptTrace?: ModelPromptTrace;
   authorizeExternalAction: () => Promise<void>;
   call: (provider: ModelProvider, context: AiContext, signal?: AbortSignal) => Promise<ModelResult<T>>;
 }): Promise<ModelResult<T>> {
@@ -182,6 +188,7 @@ export async function executeDiscoveryV3ModelCall<T>(options: {
     scope: options.scope, context, provider: options.provider, timeoutMs,
     maxOutputTokens: registeredTask?.maxOutputTokens,
     settlementReadback: options.settlementReadback,
+    promptTrace: options.promptTrace,
     authorize: options.authorizeExternalAction,
   });
   return options.call(provider, context, signal);
@@ -194,6 +201,7 @@ export function discoveryV3ModelProvider(input: {
   timeoutMs: number;
   maxOutputTokens: number | undefined;
   settlementReadback?: DiscoveryV3GatewayReadbackRuntime;
+  promptTrace?: ModelPromptTrace;
   authorize: () => Promise<void>;
 }): ModelProvider {
   const { scope, context, provider } = input;
@@ -203,7 +211,8 @@ export function discoveryV3ModelProvider(input: {
   let ordinal = 0;
 
   async function wire<I extends WireInput, T>(
-    method: ModelOp, request: I, callContext: AiContext, send: (scoped: I, context: AiContext) => Promise<ModelResult<T>>,
+    method: ModelOp, request: I, callContext: AiContext,
+    send: (scoped: I, context: AiContext, observeLivePrompt: (firstInput: GenerateStructuredInput) => void) => Promise<ModelResult<T>>,
   ): Promise<ModelResult<T>> {
     const maxTokens = request.maxTokens ?? Math.min(input.maxOutputTokens ?? 32_768, 32_768);
     assertStatelessModelCallLimits({ taskId: request.task, maxTokens, taskMaxOutputTokens: input.maxOutputTokens });
@@ -237,6 +246,15 @@ export function discoveryV3ModelProvider(input: {
       ? readDiscoveryV3GatewayEvidence({ ...target, runtime: readbackRuntime, binding: readbackWire.binding,
           store: scope.store, probeSequence: 1, usage: knownUsage(usage) })
       : undefined;
+    let promptTrace = input.promptTrace;
+    if (promptTrace && method === 'generateStructured' && operation.ordinal > 1) {
+      promptTrace = modelPromptTrace(promptTrace.promptVersion, {
+        ...outbound, reasoningEffort: promptTrace.reasoningEffort ?? undefined,
+      }, { workspaceId: context.workspaceId, promptTrace: { fallbackIndex: promptTrace.fallbackIndex } });
+    }
+    const observeLivePrompt = (firstInput: GenerateStructuredInput) => {
+      if (promptTrace) promptTrace = traceLiveSearchJudgePrompt(firstInput, context.workspaceId, promptTrace);
+    };
     const settle = async (
       outcome: 'SUCCEEDED' | 'FAILED' | 'UNKNOWN', usage?: ModelUsage, model?: string,
       result?: GenericOperationProjection, notBilled = false, evidence?: DiscoveryV3GatewayEvidence,
@@ -267,7 +285,7 @@ export function discoveryV3ModelProvider(input: {
       }
       await persistDiscoveryV3WireReceipt(scope, operation, claim, {
         outcome, usage: counts, ...(webSearch !== undefined ? { webSearch } : {}),
-        model: model ?? readbackWire?.binding.alias ?? outbound.model, result, cost,
+        model: model ?? readbackWire?.binding.alias ?? outbound.model, result, cost, promptTrace,
       });
     };
     let signal: AbortSignal;
@@ -292,8 +310,8 @@ export function discoveryV3ModelProvider(input: {
     try {
       const bounded = { ...outbound, signal };
       result = readbackWire
-        ? await withDiscoveryV3GatewayWire(callContext, readbackWire, (boundContext) => send(bounded, boundContext))
-        : await send(bounded, callContext);
+        ? await withDiscoveryV3GatewayWire(callContext, readbackWire, (boundContext) => send(bounded, boundContext, observeLivePrompt))
+        : await send(bounded, callContext, observeLivePrompt);
     } catch (error) {
       const knownReply = error instanceof ProviderOutputError &&
         !(error instanceof ProviderOutputUnresolvedError) && !(error instanceof ProviderTransportError);
@@ -304,7 +322,8 @@ export function discoveryV3ModelProvider(input: {
       const notBilled =
         preWireWebSearchDenial ||
         (readbackWire && !readbackWire.dispatched) ||
-        definite === 'MODEL_PROVIDER_CONNECTION_NOT_ESTABLISHED';
+        definite === 'MODEL_PROVIDER_CONNECTION_NOT_ESTABLISHED' ||
+        definite === 'MODEL_REASONING_EFFORT_UNSUPPORTED';
       const evidence = notBilled ? undefined : await readEvidence(usage);
       await settle(knownReply || definite || notBilled ? 'FAILED' : 'UNKNOWN', usage,
         error instanceof ProviderOutputError ? error.model ?? outbound.model : outbound.model, undefined,
@@ -346,7 +365,14 @@ export function discoveryV3ModelProvider(input: {
     health: () => provider.health(),
     generateText: (request, ctx) => wire('generateText', request, ctx, (bounded, boundContext) => provider.generateText(bounded, boundContext)),
     generateStructured: <T>(request: Parameters<ModelProvider['generateStructured']>[0], ctx: AiContext) =>
-      wire('generateStructured', request, ctx, (bounded, boundContext) => provider.generateStructured<T>(bounded, boundContext)),
+      wire('generateStructured', request, ctx, async (bounded, boundContext, observeLivePrompt) => {
+        const firstInput = applyLiveSearchJudgeClues(bounded);
+        if (firstInput.prompt !== bounded.prompt) observeLivePrompt(firstInput);
+        return omitEchoedSearchJudgeEvidence(
+          await provider.generateStructured<T>(firstInput, boundContext),
+          Boolean(bounded.readSearchJudgeClues),
+        );
+      }),
     generateChatWithTools: provider.generateChatWithTools
       ? (request, ctx) => wire('generateChatWithTools', request, ctx, (bounded, boundContext) => provider.generateChatWithTools!(bounded, boundContext))
       : undefined,

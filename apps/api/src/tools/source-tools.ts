@@ -194,6 +194,7 @@ export const crawl4aiRenderTool: Tool<Crawl4aiRenderInput, CrawlHtmlResult & { r
     }
     if (
       !(await isAllowedByRobots(input.url, {
+        reserveDelay: ctx.reserveRobotsDelay, signal: ctx.signal,
         authorizeExternalAction: ctx.authorizeExternalAction,
         beforePhysicalWire: ctx.beforePhysicalWire,
         dispatchPhysicalWire: sourcePhysicalWire(ctx, "robots.public_http"),
@@ -304,7 +305,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
         resolvePublicHttpUrl(url, { dohCache: ctx.buyerWebsiteDohCache, signal: ctx.signal }) : undefined;
       const checkRobots = async (url: string) => {
         if (!(await isAllowedByRobots(url, {
-          resolve,
+          resolve, scope: !resolve && ctx.publicHttpScope?.workspaceId === ctx.workspaceId && ctx.publicHttpScope.purpose === ctx.taskContractId ? ctx.publicHttpScope : undefined, reserveDelay: ctx.reserveRobotsDelay,
           signal: ctx.signal, authorizeExternalAction: ctx.authorizeExternalAction,
           beforePhysicalWire: ctx.beforePhysicalWire, dispatchPhysicalWire: sourcePhysicalWire(ctx, "robots.public_http"),
         }))) throw new EgressBlockedError("robots_disallowed");
@@ -327,9 +328,11 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
           headers: { "User-Agent": ctx.taskContractId === 'contact.find_decision_makers' && input.respectRobots ? HTTP_FIRST_UA : HTTP_GET_UA, ...input.headers },
           timeoutMs: input.timeoutMs ?? 15_000,
           maxBytes: MAX_HTTP_GET_ARTIFACT_BYTES,
-          maxRedirects: input.respectRobots && !beforeRedirect ? 0 : MAX_REDIRECT_HOPS,
+          maxRedirects: (input.respectRobots || ctx.publicHttpScope) && !beforeRedirect ? 0 : MAX_REDIRECT_HOPS,
         },
         {
+          scope: input.respectRobots && !resolve && ctx.publicHttpScope?.workspaceId === ctx.workspaceId &&
+            ctx.publicHttpScope.purpose === ctx.taskContractId ? ctx.publicHttpScope : undefined,
           beforeRedirect,
           resolver: resolve,
           signal: ctx.signal,

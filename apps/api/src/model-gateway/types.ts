@@ -3,6 +3,8 @@ import type { TypedProjectionSchema } from '../durable-results/durable-result-st
 import type { DurableExecutionReceipt } from '../durable-results/durable-execution-receipt';
 import type { GatewaySettlementObservation } from './paid-model-settlement';
 
+export type ReasoningEffort = 'none' | 'low' | 'medium' | 'high' | 'xhigh';
+
 /** Context threaded into every model call — for routing, tenancy, cost, trace. */
 export interface AiContext {
   /** Internal preflight, immediately before a physical model request (including provider repairs). */
@@ -15,6 +17,8 @@ export interface AiContext {
   /** 持久预算归账键（reserve-then-settle 按 runId ?? workspaceId 归账）。 */
   runId?: string;
   correlationId?: string;
+  /** Internal trace inputs set by the task runtime, outside request/settlement identity. */
+  promptTrace?: { readonly promptHash?: string; readonly fallbackIndex?: number | null; readonly marketLocalized?: true };
   /**
    * Acquisition suppression admission. RouterModelGateway evaluates it before
    * every provider wire call, including fallback and structured repair calls.
@@ -152,7 +156,7 @@ export interface GenerateTextInput {
   maxTokens?: number;
   temperature?: number;
   /** reasoning 模型的思考预算（OpenAI 兼容 reasoning_effort）。copy 类任务 🔴 必配 low（02 §6）。 */
-  reasoningEffort?: 'low' | 'medium' | 'high';
+  reasoningEffort?: ReasoningEffort;
   /** Per-call ceiling from the resolved task policy; takes precedence over legacy registry defaults. */
   maxCostCents?: number;
   /** Opt-in vendor built-in web search (requires task contract allowlist). */
@@ -163,6 +167,8 @@ export interface GenerateTextInput {
 
 export interface GenerateStructuredInput {
   task: string;
+  /** Public-web site judgement only. Read at a fresh physical send and never part of replay material. */
+  readSearchJudgeClues?: () => string;
   prompt: string;
   system?: string;
   model?: string;
@@ -182,7 +188,7 @@ export interface GenerateStructuredInput {
    */
   repairTaskOutput?: boolean;
   maxTokens?: number;
-  reasoningEffort?: 'low' | 'medium' | 'high';
+  reasoningEffort?: ReasoningEffort;
   /** Per-call ceiling from the resolved task policy; takes precedence over legacy registry defaults. */
   maxCostCents?: number;
   /** Opt-in vendor built-in web search (requires task contract allowlist). */
@@ -270,6 +276,7 @@ export interface GenerateChatWithToolsInput {
    * but asks the model to answer without calling a tool. Defaults to 'auto'.
    */
   toolChoice?: 'auto' | 'none';
+  reasoningEffort?: ReasoningEffort;
   model?: string;
   maxTokens?: number;
   /** 单次模型调用的费用上限（cents）；工具环的逐 hop 预算由调用方持有。 */

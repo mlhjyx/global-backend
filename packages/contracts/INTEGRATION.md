@@ -42,6 +42,36 @@
 
 运营与数据源状态查询入口包括 `GET /data-providers`、`/source-channels/*`、`GET /ops/provider-health`，工作空间整空间清理走内部接口 `POST /internal/workspaces/{id}/purge`。
 
+### 寻源受理查询
+
+SaaS 后台使用 `GET /query-plans/{planId}/execution-attempts/{attemptId}` 核对已经提交的 v4 受理。路径中的 `attemptId` 是原 POST 的实际有效键，请求头 `X-Execution-Request-SHA256` 传 64 位小写十六进制摘要。所有响应带 `Cache-Control: no-store`。
+
+在引擎换版窗口，向现有 `AUTH_ROLE_SCOPE_MAP_JSON` 对象追加 `"saas-discovery-reconciler": ["acquisition:admission:read"]`，保留其余映射。引擎只接受两者互相独占。SaaS 使用当前引擎信任的 issuer、audience 和 RS256 JWKS，`sub` 固定为 `saas-discovery-reconciler`，`roles` 只包含该角色，工作空间声明为单个 UUID，并带有整数秒的 `iat` 和 `exp`，有效期最长 60 秒。该身份只可调用本 GET。回退时先停 SaaS 对本接口的调用，再还原映射和引擎版本。
+
+- `200` 返回已提交的 run、任务引用及当前状态。`planId` 和 `attemptId` 为小写 UUID，`taskRef` 的两个 UUID 保留原 POST 大小写。SaaS 核对上述四个 UUID 时，先把响应和原请求中的对应值转成小写。摘要按原请求的大小写计算，核对时直接比对摘要。`completedAt` 可以为空。
+- `404` 对未见、跨空间、不可见及没有有效任务引用的记录使用同一响应。404 是本次读取观察，原 POST 此时可能尚未提交。
+- `409 DISCOVERY_ATTEMPT_REQUEST_CONFLICT` 表示本空间可见的任务绑定摘要不同，响应不含原记录。无法读取时返回 `503 DISCOVERY_ADMISSION_UNAVAILABLE`。远端 JWKS 拉取失败返回 `503 AUTH_VERIFICATION_UNAVAILABLE`，JWT 无效时返回 `401`。查询不会写入 run、出箱、预算或工作流。
+
+#### v4 请求摘要与固定向量
+
+对以下数组的紧凑 `JSON.stringify` 结果按 UTF-8 计算 SHA-256，输出小写十六进制。数组顺序固定，缺省位置用 JSON `null` 填充，原请求仍按 POST 的省略规则发出。
+
+```js
+[
+  workspaceId,
+  requestedBy,
+  planId,
+  attemptId?.toLowerCase() ?? taskRef?.taskRunId.toLowerCase() ?? null,
+  taskRef?.taskId ?? null,
+  taskRef?.taskRunId ?? null,
+  manufacturerNetworkRevision ?? null,
+]
+```
+
+`workspaceId` 是 JWT 验签后归一成小写的空间 UUID。`requestedBy` 是原发起者的 `sub`，保留原文字。`planId` 和数组最后两个任务引用均保留原 POST 的大小写。仅有效键归一为小写。首跑省略两个键时，引擎可能分配随机存储键，摘要的有效键位置仍为 `null`。这种请求缺少可绑定任务引用。
+
+[v4 固定向量](discovery-execution-request-v4-vectors.json) 放在合同包并随接入文档版本化，SaaS 可以直接读 JSON 对照原参数、有效键、摘要输入和期望值。
+
 ### 寻源记录的查询损失
 
 `GET /discovery-runs/{runId}` 的 `data.stats.queryLoss` 可缺省。旧运行或尚未写入查询统计的运行显示“暂无统计”。新统计只包含计数、来源标识和固定原因码。

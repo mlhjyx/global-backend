@@ -1,3 +1,4 @@
+import { searchMarketForCountry, type SearchMarket } from '../search-localization';
 import { withAcquisitionTarget } from '../../runtime/acquisition-call-observation';
 import { setTimeout as delay } from 'node:timers/promises';
 import { STREAMING_L1_REGISTRY_DOMAIN_LOOKUP_MS, STREAMING_L1_REGISTRY_PROFILE_MS } from '../../execution-limits/streaming-l1-limits';
@@ -471,17 +472,19 @@ export async function resolveMissingCompanyDomain(input: {
     return { domain: null, source: 'none' };
   }
 
+  const market = searchMarketForCountry(input.company.country, region);
   let results: SearchResultCandidate[] = [];
   let retryTimeoutLimitSec: number | undefined;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const response = await input.broker.invoke<
-        { q: string; categories?: string[]; timeoutLimitSec?: number },
+        { q: string; categories?: string[]; timeoutLimitSec?: number; market?: SearchMarket },
         { results?: SearchResultCandidate[] }
       >(
         'searxng.search',
         {
           q: query,
+          ...(market && { market }),
           categories: ['general'],
           ...(attempt > 0 && retryTimeoutLimitSec !== undefined
             ? { timeoutLimitSec: retryTimeoutLimitSec }
@@ -784,10 +787,11 @@ export async function resolveL1ExtractionWithSharedFacts(input: {
       try {
         const summaryBudgetMs = withinWebsiteBudget(4_000);
         const timeoutLimitSec = Number(Math.min(3.5, Math.max(0.5, summaryBudgetMs / 1_000)).toFixed(2));
+        const market = searchMarketForCountry(input.company.country, input.company.region);
         const result = await withFetchDeadline(input.stages?.cancellation, summaryBudgetMs, (signal) => input.broker.invoke<
-          { q: string; summaryDomain: string; timeoutLimitSec: number }, { results: SearchResultCandidate[] }>(
+          { q: string; summaryDomain: string; timeoutLimitSec: number; market?: SearchMarket }, { results: SearchResultCandidate[] }>(
           'searxng.search',
-          { summaryDomain: effectiveDomain, q: 'site:' + effectiveDomain + ' ' + input.company.name.slice(0, 160), timeoutLimitSec },
+          { summaryDomain: effectiveDomain, q: 'site:' + effectiveDomain + ' ' + input.company.name.slice(0, 160), timeoutLimitSec, ...(market && { market }) },
           { workspaceId: input.workspaceId, runId: input.runId, correlationId: input.companyId + ':l1-summary',
             taskContractId: 'discovery.extract_company', purpose: 'discovery', authorizeExternalAction, signal }));
         text = (result.data.results ?? []).filter(r => isCompanyWebsitePageUrl(r.url, effectiveDomain)).slice(0, 3)

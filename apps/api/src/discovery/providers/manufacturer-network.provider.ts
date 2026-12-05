@@ -1,3 +1,4 @@
+import { searchMarketForCountry, type SearchMarket } from '../search-localization';
 import type {
   ManufacturerIdentitySubject,
   ReviewedManufacturerLegalName,
@@ -42,7 +43,7 @@ export interface ManufacturerSourceConfiguration {
   policies: ManufacturerSourcePolicy[];
 }
 
-type LookupRequest = { q: string; pages: number };
+type LookupRequest = { q: string; pages: number; market?: SearchMarket };
 type LookupResult = ToolResult<{ results: Array<{ url: string }> }>;
 type FetchRequest = { url: string; maxChars: number; exactHtml: true; profileTextRevision?: "manufacturer-profile/v1" };
 type PageResult = ToolResult<{ url: string; text: string; contentHash: string }>;
@@ -136,7 +137,8 @@ export class ManufacturerNetworkProvider implements CompanyEnrichmentAdapter {
           currentManufacturerReview(current, checkedAt) && manufacturerIndependence(configuration, current, subject, checkedAt);
       }));
     } } : toolCtx;
-    const found = await wire.search({ q: query, pages: 1 }, lookupCtx);
+    const market = searchMarketForCountry(input.country);
+    const found = await wire.search({ q: query, pages: 1, ...(market && { market }) }, lookupCtx);
     const candidates = found.data.results.flatMap((r) => {
       const governed = manufacturerSourceForUrl(
         r.url,

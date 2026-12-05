@@ -1,3 +1,5 @@
+import type { SearchMarket } from '../discovery/search-localization';
+import { rememberSearchJudgeEvidence, searchJudgeSourceEnabled, type SearchJudgeSource } from './search-judge-snippets';
 import { consumerRetailReason } from '../discovery/streaming/retail-prefilter';
 /**
  * serper.search / exa.search / google_places.search —— L0 实时多引擎搜索 ToolBroker 工具。
@@ -58,6 +60,7 @@ export type SearchProviderResultItem = {
 export type SearchProviderOutput = { results: SearchProviderResultItem[] };
 
 export interface SerperSearchToolInput {
+  market?: SearchMarket;
   query: string;
   num?: number;
   gl?: string;
@@ -65,6 +68,7 @@ export interface SerperSearchToolInput {
 }
 
 export interface BraveSearchToolInput {
+  market?: SearchMarket;
   query: string;
   count?: number;
   country?: string;
@@ -72,6 +76,7 @@ export interface BraveSearchToolInput {
 }
 
 export interface ExaSearchToolInput {
+  market?: SearchMarket;
   mode?: 'search' | 'find_similar';
   query?: string;
   similarUrl?: string;
@@ -89,6 +94,7 @@ export interface SocialSerperSearchToolInput {
 }
 
 export interface SocialExaPeopleToolInput {
+  market?: SearchMarket;
   query: string;
   numResults?: number;
   includeDomains?: string[];
@@ -123,7 +129,7 @@ function publicOrigin(rawUrl: string | undefined): string | null {
   }
 }
 
-function durableSearchHits(hits: readonly SearchProviderHit[]): SearchProviderResultItem[] {
+function durableSearchHits(hits: readonly SearchProviderHit[], judgeSource?: SearchJudgeSource, anchors?: readonly string[]): SearchProviderResultItem[] {
   return hits
     .flatMap((hit): SearchProviderResultItem[] => {
       const url = sanitizeSearchProviderUrl(hit.url);
@@ -137,7 +143,9 @@ function durableSearchHits(hits: readonly SearchProviderHit[]): SearchProviderRe
       }
       const title =
         typeof hit.title === 'string' ? durableTitle(hit.title, TITLE_MAX_CHARS) : null;
-      return [title === null ? { url } : { url, title }];
+      const result = title === null ? { url } : { url, title };
+      if (judgeSource) rememberSearchJudgeEvidence(result, judgeSource, hit.snippet ?? hit.highlights?.[0], anchors);
+      return [result];
     })
     .slice(0, SEARCH_PROVIDER_MAX_RESULTS);
 }
@@ -249,8 +257,9 @@ export function createSerperSearchTool(
         return { data: { results: [] }, costCents: 0, degraded: true };
       }
       await assertToolExternalActionAuthorized(ctx);
+      const judgeSource = ctx.searchJudgeEvidence && searchJudgeSourceEnabled('serper/search') ? 'serper/search' : undefined;
       const response = await dependencies.serperSearch(
-        { query, num, gl: input.gl, hl: input.hl },
+        { query, num, gl: input.gl, hl: input.hl, ...(input.market && { market: input.market }), ...(judgeSource && { includeSnippet: true }) },
         {
           apiKey,
           ...(ctx.dispatchDiscoveryV3Wire ? { dispatchDiscoveryV3Wire: ctx.dispatchDiscoveryV3Wire } : {}),
@@ -261,7 +270,7 @@ export function createSerperSearchTool(
         },
       );
       return {
-        data: { results: durableSearchHits(response.hits) },
+        data: { results: durableSearchHits(response.hits, judgeSource, ctx.searchJudgeProductAnchors) },
         costCents: response.billed ? SERPER_REQUEST_COST_CENTS : 0,
       };
     },
@@ -342,6 +351,8 @@ export function createExaSearchTool(
         await assertToolExternalActionAuthorized(ctx);
         await ctx.beforePhysicalWire?.();
       };
+      const judgeSource = mode === 'search' && ctx.searchJudgeEvidence && searchJudgeSourceEnabled('exa/search')
+        ? 'exa/search' : undefined;
       const response =
         mode === 'find_similar'
           ? await dependencies.exaFindSimilar(
@@ -352,6 +363,8 @@ export function createExaSearchTool(
               {
                 query: query!,
                 numResults,
+                ...(input.market && { market: input.market }),
+                ...(judgeSource && { includeHighlights: true }),
                 excludeDomains: input.excludeDomains,
                 includeDomains: input.includeDomains,
                 category: input.category,
@@ -359,7 +372,7 @@ export function createExaSearchTool(
               { apiKey, beforeRequest },
             );
       return {
-        data: { results: durableSearchHits(response.hits) },
+        data: { results: durableSearchHits(response.hits, judgeSource, ctx.searchJudgeProductAnchors) },
         costCents: response.billed ? EXA_REQUEST_COST_CENTS : 0,
       };
     },
@@ -590,8 +603,9 @@ export function createBraveSearchTool(
         return { data: { results: [] }, costCents: 0, degraded: true };
       }
       await assertToolExternalActionAuthorized(ctx);
+      const judgeSource = ctx.searchJudgeEvidence && searchJudgeSourceEnabled('brave/web/search') ? 'brave/web/search' : undefined;
       const response = await dependencies.braveSearch(
-        { query, count, country: input.country, searchLang: input.searchLang },
+        { query, count, country: input.country, searchLang: input.searchLang, ...(input.market && { market: input.market }), ...(judgeSource && { includeSnippet: true }) },
         {
           apiKey,
           beforeRequest: async () => {
@@ -601,7 +615,7 @@ export function createBraveSearchTool(
         },
       );
       return {
-        data: { results: durableSearchHits(response.hits) },
+        data: { results: durableSearchHits(response.hits, judgeSource, ctx.searchJudgeProductAnchors) },
         costCents: response.billed ? BRAVE_REQUEST_COST_CENTS : 0,
       };
     },
@@ -754,7 +768,7 @@ export function createSocialExaPeopleTool(
       }
       await assertToolExternalActionAuthorized(ctx);
       const response = await dependencies.exaSearch(
-        { query, numResults, includeDomains: input.includeDomains, category: 'people' },
+        { query, numResults, includeDomains: input.includeDomains, category: 'people', market: input.market },
         {
           apiKey, signal: ctx.signal,
           beforeRequest: async () => {

@@ -78,6 +78,11 @@ export interface ComplianceMeta {
 export interface ToolContext {
   /** Server-owned queue class for a lookup blocking L1. Never read from tool input. */
   readonly rateLimitPriority?: import('../execution-limits/rate-limiter').RateLimitPriority;
+  reserveRobotsDelay?: (url: string, milliseconds: number, ruleFetchedAt: number) => Promise<void>;
+  /** Server-owned scope for the lifetime of one company fetch. Never a tool input. */
+  publicHttpScope?: import('../adapters/public-http-pool').PublicHttpScope;
+  /** Broker admission for the next document or sitemap, including source policy and pacing. */
+  admitPageNavigation?: (url: string) => Promise<void>;
   /** Activity-local instrumentation for strict L1 website discovery. */
   onDomainLookupPhase?: import('../runtime/domain-lookup-timing').ObserveDomainLookupPhase;
   /** Optional additional URL restriction for evidence gathered in a workspace. */
@@ -132,6 +137,10 @@ export interface ToolContext {
   purpose?: string | string[];
   /** Broker 查过的 source_policy 快照（工具据此避免重复查库）。 */
   sourcePolicySnapshot?: Record<string, unknown>;
+  /** Only public-web company site judging consumes permitted live search evidence. */
+  searchJudgeEvidence?: true;
+  /** Query product anchors for matching only. Never included in tool input or the summary text. */
+  searchJudgeProductAnchors?: readonly string[];
   /**
    * G3 (spec 2026-09-24 §4.1): the existing company/contact row a
    * PERSONAL_DATA artifact producer (crawl4ai.fetch/render, http.get) is bound

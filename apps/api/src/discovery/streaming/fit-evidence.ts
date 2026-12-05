@@ -1,3 +1,4 @@
+import { searchMarketForCountry, type SearchMarket } from '../search-localization';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { WebsiteSalesEvidence } from '../../shared-facts/website-sales-evidence';
 import { captureSalesEvidence } from '../../shared-facts/website-sales-evidence';
@@ -245,12 +246,13 @@ export async function searchSalesEvidence(input: ExtractCompanyWebsiteStreamingI
     const salesStartedAt = performance.now();
     return await withFetchDeadline(input.signal, salesDeadlineMs, async signal => {
       const scope = { ...input, signal };
+      const market = searchMarketForCountry(p.country);
       const lookup = async () => {
         let response: { data: SearxngSearchOutput };
         for (let attempt = 0; ; attempt += 1) {
           try {
-            response = await input.broker.invoke<{ q: string; summaryDomain: string; pages: number }, SearxngSearchOutput>(
-              'searxng.search', { q: query, summaryDomain: p.domain, pages: 1 }, {
+            response = await input.broker.invoke<{ q: string; summaryDomain: string; pages: number; market?: SearchMarket }, SearxngSearchOutput>(
+              'searxng.search', { q: query, summaryDomain: p.domain, pages: 1, ...(market && { market }) }, {
                 workspaceId: input.workspaceId, runId: input.runId,
                 correlationId: input.runId + ':' + input.companyId + ':fit-role-search' + (attempt > 0 ? ':retry1' : ''),
                 taskContractId: 'discovery.extract_company', purpose: 'discovery', signal,

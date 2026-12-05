@@ -548,6 +548,16 @@ export function encryptPiiCandidates(
   return candidates;
 }
 
+/** Use the tenant's existing blind-index key in a purpose reserved for model prompts. */
+export function hashTenantModelPrompt(payload: string, workspaceId: string): string | null {
+  const raw = process.env[KEYRING_ENV];
+  if (!raw?.trim() || !UUID_RE.test(workspaceId)) return null;
+  const keyring = parsePiiKeyring(raw);
+  const scopeLabel = scopeLabelForTenant(workspaceId);
+  const kek = keyring.keys.get(keyring.activeKeyId)!;
+  return blindV2WithKey(payload, keyring.activeKeyId, kek, scopeLabel, 'ai-prompt-trace-v1').slice(-64);
+}
+
 /** 租户作用域盲索引 → `bi:v2:<activeKeyId>:<hex64>`（幂等）。 */
 export function blindContactKey(
   rawKey: string,

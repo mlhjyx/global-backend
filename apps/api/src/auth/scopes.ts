@@ -1,5 +1,6 @@
 import type { RuntimeMode } from '../runtime/runtime-environment';
 import { OUTREACH_OUTCOME_ROLE, OUTREACH_OUTCOME_SCOPE } from './outreach-outcome-identity';
+import { DISCOVERY_ADMISSION_READ_SCOPE, DISCOVERY_RECONCILER_ROLE } from './discovery-reconciler-identity';
 
 export const GENERAL_AUTHORIZATION_SCOPES = Object.freeze([
   'acquisition:read',
@@ -27,6 +28,7 @@ export const GENERAL_AUTHORIZATION_SCOPES = Object.freeze([
 export const AUTHORIZATION_SCOPES = Object.freeze([
   ...GENERAL_AUTHORIZATION_SCOPES,
   OUTREACH_OUTCOME_SCOPE,
+  DISCOVERY_ADMISSION_READ_SCOPE,
 ] as const);
 
 export type AuthorizationScope = (typeof AUTHORIZATION_SCOPES)[number];
@@ -103,6 +105,9 @@ function parseConfiguredMap(raw: string): RoleScopeMap {
       }
       if ((scope === OUTREACH_OUTCOME_SCOPE) !== (role === OUTREACH_OUTCOME_ROLE)) {
         throw new Error('outreach:outcome:write and saas-outcome-writer are exclusive to each other');
+      }
+      if ((scope === DISCOVERY_ADMISSION_READ_SCOPE) !== (role === DISCOVERY_RECONCILER_ROLE)) {
+        throw new Error('acquisition:admission:read and saas-discovery-reconciler are exclusive to each other');
       }
       if (
         (scope === 'profile:write:formal' || scope === 'claims:review:formal') &&

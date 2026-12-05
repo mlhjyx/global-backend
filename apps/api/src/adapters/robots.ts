@@ -10,6 +10,8 @@
  * 复杂 robots（Allow 覆盖、按 UA 细分）从严处理为不可抓。结果带 TTL 缓存。
  */
 
+import { DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS, RateLimitAcquireTimeoutError } from '../execution-limits/redis-rate-limit-store';
+import { remainingFetchBudget } from '../discovery/streaming/fetch-deadline';
 import {
   EgressBlockedError,
   ExternalHttpActionDeniedError,
@@ -24,7 +26,10 @@ import {
 } from '../platform-authority/platform-execution-contract';
 
 interface RobotsRule {
+  sitemaps?: string[];
+  crawlDelayMs?: number;
   disallow: string[];
+  known?: boolean;
   homepageOnly: boolean;
   fetchedAt: number;
 }
@@ -44,6 +49,10 @@ function writeRobotsCache(origin: string, rule: RobotsRule): void {
 }
 
 export interface RobotsDependencies {
+  scope?: import('./public-http-pool').PublicHttpScope;
+  reserveDelay?: (url: string, milliseconds: number, ruleFetchedAt: number) => Promise<void>;
+  throwOnGuardFailure?: boolean;
+  onSitemaps?: (urls: readonly string[]) => void;
   signal?: AbortSignal;
   request?: typeof requestPublicHttp;
   resolve?: PublicUrlResolver;
@@ -55,11 +64,14 @@ export interface RobotsDependencies {
 async function loadRobots(
   origin: string,
   request: typeof requestPublicHttp,
-  physicalWireFailed: () => boolean = () => false): Promise<RobotsRule> {
+  physicalWireFailed: () => boolean = () => false, throwOnGuardFailure = false): Promise<RobotsRule> {
   const cached = cache.get(origin);
   if (cached && Date.now() - cached.fetchedAt < TTL_MS) return cached;
+  let known = false;
   let disallow: string[] = [];
   let homepageOnly = false;
+  let sitemaps: string[] = [];
+  let crawlDelayMs = 0;
   try {
     const res = await request(`${origin}/robots.txt`, {
       timeoutMs: 10_000,
@@ -67,8 +79,12 @@ async function loadRobots(
       maxRedirects: PLATFORM_ROBOTS_REDIRECT_MAX,
       headers: { 'User-Agent': 'GlobalBot/1.0' },
     });
+    known = res.ok || res.status === 404 || res.status === 410;
     if (res.ok) {
-      disallow = parseWildcardDisallow(res.text);
+      ({ disallow, crawlDelayMs } = parseBotRules(res.text));
+      sitemaps = advertisedSitemaps(origin, res.text);
+    } else if ([401, 403, 429].includes(res.status)) {
+      disallow = ['/'];
     } else if (res.status >= 500) {
       homepageOnly = true;
     }
@@ -82,12 +98,14 @@ async function loadRobots(
       error instanceof ExternalHttpActionDeniedError ||
       (error instanceof Error && error.name === 'ExternalHttpActionDeniedError');
     if (workspaceActionDenied) {
+      if (throwOnGuardFailure) throw error;
       // A suppression decision belongs to the current workspace/request. It is
       // fail-closed for this call, but must never become a one-hour global
       // origin fact that blocks unrelated workspaces.
       return { disallow: ['/'], homepageOnly: false, fetchedAt: Date.now() };
     }
     if (error instanceof EgressBlockedError || (error instanceof Error && error.name === 'EgressBlockedError')) {
+      if (throwOnGuardFailure) throw error;
       // redirect 到私网、超限或其他安全拒绝不得降级成 allow。
       disallow = ['/'];
     } else {
@@ -95,19 +113,24 @@ async function loadRobots(
       homepageOnly = true;
     }
   }
-  const rule = { disallow, homepageOnly, fetchedAt: Date.now() };
+  const rule = { known, disallow, sitemaps, crawlDelayMs, homepageOnly, fetchedAt: Date.now() };
   writeRobotsCache(origin, rule);
   return rule;
 }
 
 /** 解析 `User-agent: *` 段落下的 Disallow 前缀（遵循 RFC 9309 多 User-agent 合并组规则）。 */
 export function parseWildcardDisallow(robotsText: string): string[] {
+  return parseBotRules(robotsText).disallow;
+}
+
+function parseBotRules(robotsText: string) {
+  let crawlDelayMs = 0;
   const lines = robotsText.split(/\r?\n/).map((l) => l.replace(/#.*$/, '').trim());
   const disallow: string[] = [];
   let inStar = false;
   let seenRuleInGroup = false;
   for (const line of lines) {
-    const m = line.match(/^(user-agent|disallow|allow)\s*:\s*(.*)$/i);
+    const m = line.match(/^(user-agent|disallow|allow|crawl-delay)\s*:\s*(.*)$/i);
     if (!m) continue;
     const field = m[1].toLowerCase();
     const value = m[2].trim();
@@ -116,15 +139,49 @@ export function parseWildcardDisallow(robotsText: string): string[] {
         inStar = false;
         seenRuleInGroup = false;
       }
-      if (value === '*') inStar = true;
+      if (value === '*' || value.toLowerCase() === 'globalbot') inStar = true;
     } else {
       seenRuleInGroup = true;
+      if (field === 'crawl-delay' && inStar && value) {
+        const seconds = Number(value);
+        crawlDelayMs = Math.max(crawlDelayMs, Number.isFinite(seconds) && seconds >= 0 ? Math.ceil(seconds * 1000) : Infinity);
+      }
       if (field === 'disallow' && inStar && value) {
         disallow.push(value);
       }
     }
   }
-  return disallow;
+  return { disallow, crawlDelayMs };
+}
+
+/** Advertised same-origin roots only, never guessed or implicitly traversed. */
+export function advertisedSitemaps(origin: string, text: string): string[] {
+  const roots = new Set<string>();
+  for (const match of text.matchAll(/^\s*sitemap:\s*(\S+)/gim)) {
+    try {
+      const url = new URL(match[1]);
+      if (url.origin === origin && !url.username && !url.password) roots.add(url.href);
+    } catch { /* malformed advertisement */ }
+    if (roots.size >= 2) break;
+  }
+  return [...roots];
+}
+
+export function cachedRobotsRule(origin: string) {
+  const rule = cache.get(origin);
+  return rule && Date.now() - rule.fetchedAt < TTL_MS ? rule : undefined;
+}
+
+export function cachedSitemaps(origin: string): readonly string[] {
+  return cachedRobotsRule(origin)?.sitemaps ?? [];
+}
+
+/** The render service may read same-origin assets only under a fresh, delay-free policy. */
+export function renderRobotsHeader(url: string): Record<string, string> {
+  const rule = cachedRobotsRule(new URL(url).origin);
+  if (!rule?.known || rule.homepageOnly || rule.crawlDelayMs) return {};
+  const value = Buffer.from(JSON.stringify(rule.disallow)).toString('base64url');
+  return value.length <= 6000 ? { 'X-Engine-Render-Robots': value } : {};
 }
 
 /** 目标 URL 是否允许抓取（通配 UA 视角）。 */
@@ -132,11 +189,13 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
   let u: URL;
   try {
     if (dependencies.authorizeExternalAction && (await dependencies.authorizeExternalAction()) !== true) {
-      return false;
+      throw new ExternalHttpActionDeniedError();
     }
     // 即便 robots 命中缓存，也先验证实际抓取目标，避免缓存绕过入口 SSRF 闸。
     u = (await (dependencies.resolve ?? resolvePublicHttpUrl)(url)).url;
-  } catch {
+  } catch (error) {
+    dependencies.signal?.throwIfAborted();
+    if (dependencies.throwOnGuardFailure) throw error;
     return false;
   }
   let physicalWireFailed = false;
@@ -148,15 +207,54 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
     : undefined;
   const request = (raw: string, options: Parameters<typeof requestPublicHttp>[1]) =>
     (dependencies.request ?? requestPublicHttp)(raw, options, {
+      beforeRedirect: async next => {
+        if (new URL(next).origin !== u.origin) throw new EgressBlockedError('robots_cross_origin');
+      },
+      scope: dependencies.scope,
       signal: dependencies.signal,
       authorizeExternalAction: dependencies.authorizeExternalAction,
       beforePhysicalWire: dependencies.beforePhysicalWire,
       dispatchPhysicalWire,
       ...(dependencies.resolve ? { resolver: dependencies.resolve } : {}),
     });
-  const rule = await loadRobots(u.origin, request, () => physicalWireFailed || dependencies.signal?.aborted === true);
-  const path = u.pathname || '/';
+  const rule = await loadRobots(u.origin, request, () => physicalWireFailed || dependencies.signal?.aborted === true, dependencies.throwOnGuardFailure);
+  dependencies.signal?.throwIfAborted();
+  dependencies.onSitemaps?.(rule.sitemaps ?? []);
+  const path = u.pathname + u.search;
   if (rule.homepageOnly && path !== '/') return false;
   // 任一 Disallow 前缀命中路径 → 禁止。Disallow: / 表示全站禁抓。
-  return !rule.disallow.some((d) => path.startsWith(d));
+  if (rule.disallow.some(pattern => disallowsPath(pattern, path))) return false;
+  const delay = rule.crawlDelayMs ?? 0;
+  if (delay && dependencies.reserveDelay) {
+    const ceiling = remainingFetchBudget(dependencies.signal, DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS);
+    if (delay > ceiling) {
+      console.info('[robots] denied reason=crawl_delay_budget');
+      return false;
+    }
+    try {
+      await dependencies.reserveDelay(u.href, delay, rule.fetchedAt);
+    } catch (error) {
+      if (!(error instanceof RateLimitAcquireTimeoutError && error.scope === 'domain')) throw error;
+      console.info('[robots] denied reason=crawl_delay_queue');
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Linear substring matching of robots wildcards. No site-supplied regular expression. */
+export function disallowsPath(pattern: string, path: string): boolean {
+  const exact = pattern.endsWith('$');
+  const parts = (exact ? pattern.slice(0, -1) : pattern).split('*');
+  const first = parts.shift() ?? '';
+  if (!path.startsWith(first)) return false;
+  if (!parts.length) return !exact || path === first;
+  const last = parts.pop() ?? '';
+  let offset = first.length;
+  for (const part of parts) {
+    const at = path.indexOf(part, offset);
+    if (at === -1) return false;
+    offset = at + part.length;
+  }
+  return exact ? path.length - last.length >= offset && path.endsWith(last) : path.indexOf(last, offset) >= 0;
 }

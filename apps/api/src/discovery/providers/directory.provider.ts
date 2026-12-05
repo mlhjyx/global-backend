@@ -83,7 +83,9 @@ import {
   targetCountryCodes,
   tradeRoleFor,
   tradeRoleTerms,
+  filtersForSearchMarket, planMarketSearches,
   type SearchLanguage,
+  type SearchMarket,
 } from '../search-localization';
 
 const PARSER_VERSION = 'directory/v1';
@@ -157,6 +159,17 @@ const POLICY_REASONS = new Set([
 
 class DirectoryDeadline extends Error {
   constructor(readonly code: DeadlineCode) { super(code); }
+}
+
+function buildDirectoryExtractionPrompt(
+  url: string,
+  text: string,
+  query: Pick<CompanyDiscoveryQuery, 'filters' | 'keywords'>,
+): string {
+  return `目标画像（仅用于相关性判断，禁止照抄进字段）：${JSON.stringify({
+    filters: query.filters,
+    keywords: query.keywords,
+  }).slice(0, 3200)}\n保持页面成员原顺序，完整抽取当前页列出的所有公司成员，不要只抽前几家或提前截断。website 填该成员卡片明确列出的外站官网，包括公司名或 Visit Website 上的链接；站内成员详情仅填 detail_url，无官网就省略 website。逐个成员只引用页面中与该公司直接关联的产品、销售角色及所在地。product_evidence 与 sales_role_evidence 都是网页中不含个人姓名或联系方式的公司级原文，缺失就省略。仅当该成员的产品明确不符，或页面明确表明它没有所需销售角色时，才写 product_mismatch_evidence 或 sales_role_mismatch_evidence，并引用该成员的公司级原文。证据缺失、兼营维修或产品译名不确定时省略不符字段。所在地只抽取公开的城市、地区、国家。禁止将协会主题、名录主办方信息或市场过滤值填为成员证据。\n\n名录页文本（URL: ${url}）：\n${wrapUntrustedWebContent(url, text)}`;
 }
 
 function directoryDeadline(ms: number, code: DeadlineCode, parent?: AbortSignal) {
@@ -428,13 +441,15 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       }
     }
     // 3) 搜索引擎补齐剩余名录页配额（含 blocked 展会的 L0 搜索引擎间接召回）。
-    const searches = buildDirectorySearches(query);
+    const searches = planMarketSearches(query, MAX_DIRECTORY_SEARCHES_PER_QUERY, (market, multipleMarkets) => buildDirectorySearches(
+      market ? { ...query, filters: filtersForSearchMarket(query.filters, market, multipleMarkets === true) } : query,
+    ));
     if (searches.length > 0) {
       const searchDeadline = directoryDeadline(Math.min(DIRECTORY_SEARCH_TIMEOUT_MS, window.remainingMs()),
         'DIRECTORY_SEARCH_TIMEOUT', window.signal);
       try {
         const language = searchLanguageFor(query);
-        const results = await Promise.allSettled(searches.map(q => this.search(q, ctx, language, searchDeadline.signal, skips)));
+        const results = await Promise.allSettled(searches.map(({ q, market }) => this.search(q, ctx, market?.language ?? language, searchDeadline.signal, skips, market)));
         for (const result of results) {
           if (result.status === 'rejected') throw result.reason;
           for (const hit of result.value) tryAdd(hit.url, true, hit.title);
@@ -455,17 +470,18 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
   private async search(
     q: string,
     ctx: ExecutionContext,
-    language: SearchLanguage,
+    language: string,
     signal: AbortSignal,
     skips: DirectorySkips,
+    market?: SearchMarket,
   ): Promise<RankedSearchHit[]> {
     const toolCtx = { ...this.toolCtx(ctx, 'discovery.extract_list'), signal };
     const broker = this.deps.broker!;
     const searches: Array<{ source: string; invoke: () => Promise<readonly RankedSearchHit[]> }> = [{
       source: 'searxng',
       invoke: async () => {
-        const result = await broker.invoke<{ q: string; language?: string }, SearxngSearchOutput>(
-          'searxng.search', { q, language }, toolCtx,
+        const result = await broker.invoke<{ q: string; language?: string; market?: SearchMarket }, SearxngSearchOutput>(
+          'searxng.search', { q, language, ...(market && { market }) }, toolCtx,
         );
         return result.data.results.slice(0, 20);
       },
@@ -473,16 +489,16 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     if (resolveSerperApiKey()) {
       searches.push({
         source: 'serper',
-        invoke: async () => (await broker.invoke<{ query: string; num: number; hl: string }, SearchProviderOutput>(
-          'serper.search', { query: q, num: 10, hl: language }, toolCtx,
+        invoke: async () => (await broker.invoke<{ query: string; num: number; hl: string; market?: SearchMarket }, SearchProviderOutput>(
+          'serper.search', { query: q, num: 10, hl: language, ...(market && { market }) }, toolCtx,
         )).data.results,
       });
     }
     if (resolveBraveSearchApiKey()) {
       searches.push({
         source: 'brave',
-        invoke: async () => (await broker.invoke<{ query: string; count: number; searchLang: string }, SearchProviderOutput>(
-          'brave.search', { query: q, count: 10, searchLang: language }, toolCtx,
+        invoke: async () => (await broker.invoke<{ query: string; count: number; searchLang: string; market?: SearchMarket }, SearchProviderOutput>(
+          'brave.search', { query: q, count: 10, searchLang: language, ...(market && { market }) }, toolCtx,
         )).data.results,
       });
     }
@@ -696,10 +712,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         this.deps.gateway,
         {
           task: contract?.id ?? 'discovery.extract_list',
-          prompt: `目标画像（仅用于相关性判断，禁止照抄进字段）：${JSON.stringify({
-            filters: query.filters,
-            keywords: query.keywords,
-          }).slice(0, 3200)}\n保持页面成员原顺序，完整抽取当前页列出的所有公司成员，不要只抽前几家或提前截断。website 填该成员卡片明确列出的外站官网，包括公司名或 Visit Website 上的链接；站内成员详情仅填 detail_url，无官网就省略 website。逐个成员只引用页面中与该公司直接关联的产品、销售角色及所在地。product_evidence 与 sales_role_evidence 都是网页中不含个人姓名或联系方式的公司级原文，缺失就省略。仅当该成员的产品明确不符，或页面明确表明它没有所需销售角色时，才写 product_mismatch_evidence 或 sales_role_mismatch_evidence，并引用该成员的公司级原文。证据缺失、兼营维修或产品译名不确定时省略不符字段。所在地只抽取公开的城市、地区、国家。禁止将协会主题、名录主办方信息或市场过滤值填为成员证据。\n\n名录页文本（URL: ${url}）：\n${wrapUntrustedWebContent(url, text)}`,
+          prompt: buildDirectoryExtractionPrompt(url, text, query),
           system: withUntrustedWebContentGuard(contract?.description),
           model: contract?.model,
           signal: ctx.signal,
