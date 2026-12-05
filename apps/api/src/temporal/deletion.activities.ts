@@ -430,9 +430,27 @@ export function createDeletionActivities(deps: {
         const ruleVersion = req.stats && typeof req.stats === 'object' && !Array.isArray(req.stats) &&
           req.stats.ruleVersion === DELETION_RULE_VERSION ? DELETION_RULE_VERSION : 'art17-erasure-v1';
         const counts = persisted ?? countsFromLocated(located);
-        let erasedContactRefs = persistedContactRefs ??
+        const erasedContactRefs = persistedContactRefs ??
           (input.subjectType === 'company' ? [...new Set(located.contactIds)].sort() : undefined);
-        if (req.status === 'COMPLETED') return counts;
+
+        if (req.status === 'COMPLETED') return counts; // 幂等：回执与事件已写过
+
+        const existing = await tx.deletionReceipt.findUnique({
+          where: { deletionRequestId: input.deletionRequestId },
+        });
+        if (existing) {
+          // 回执已写但状态未收尾（complete 在 create 之后崩）→ 只补状态（CAS，绝不覆盖 COMPLETED），不重复发事件
+          await tx.deletionRequest.updateMany({
+            where: {
+              id: input.deletionRequestId,
+              status: { notIn: ['COMPLETED'] },
+            },
+            data: { status: 'COMPLETED', completedAt: new Date() },
+          });
+          return counts;
+        }
+
+        let completedContactRefs = erasedContactRefs;
         if (req.status === 'AWAITING_BINDING_REVIEW') {
           const approved = await tx.deletionBindingReview.findMany({where:{requestId:input.deletionRequestId,status:'ERASE_APPROVED'},
             orderBy:[{candidateType:'asc'},{candidateId:'asc'}]});
@@ -452,27 +470,12 @@ export function createDeletionActivities(deps: {
             counts.fieldEvidenceErased += (await tx.fieldEvidence.deleteMany({where:{entityType:'contact',entityId:{in:ids}}})).count;
             counts.contactPointsErased += rows.reduce((n,row)=>n+row.contactPoints.length,0);
             counts.contactsErased += (await tx.canonicalContact.deleteMany({where:{id:{in:ids}}})).count;
-            erasedContactRefs = [...new Set([...(erasedContactRefs ?? [input.subjectId]),...ids])].sort();
+            completedContactRefs = [...new Set([...(erasedContactRefs ?? [input.subjectId]),...ids])].sort();
           }
           if (approved.length) await tx.deletionRequest.update({where:{id:input.deletionRequestId},
-            data:{stats:{...counts,ruleVersion,...(erasedContactRefs ? {erasedContactRefs} : {})}}});
+            data:{stats:{...counts,ruleVersion,...(completedContactRefs ? {erasedContactRefs:completedContactRefs} : {})}}});
           if (await tx.deletionBindingReview.count({where:{requestId:input.deletionRequestId,status:'PENDING'}}))
             return {...counts,awaitingReview:true};
-        }
-
-        const existing = await tx.deletionReceipt.findUnique({
-          where: { deletionRequestId: input.deletionRequestId },
-        });
-        if (existing) {
-          // 回执已写但状态未收尾（complete 在 create 之后崩）→ 只补状态（CAS，绝不覆盖 COMPLETED），不重复发事件
-          await tx.deletionRequest.updateMany({
-            where: {
-              id: input.deletionRequestId,
-              status: { notIn: ['COMPLETED'] },
-            },
-            data: { status: 'COMPLETED', completedAt: new Date() },
-          });
-          return counts;
         }
 
         // 🔴 拒绝为「擦除从未发生」的请求伪造回执/事件：仅当擦除已发生（状态 ERASING，或 stats 已持久化）才收尾。
@@ -507,7 +510,7 @@ export function createDeletionActivities(deps: {
           counts,
           ruleVersion,
           erasedAt,
-          ...(erasedContactRefs !== undefined ? { erasedContactRefs } : {}),
+          ...(completedContactRefs !== undefined ? { erasedContactRefs: completedContactRefs } : {}),
         });
         await tx.outboxEvent.create({
           data: {
