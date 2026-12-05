@@ -303,15 +303,16 @@
     },
     "discovery.quick_judge": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "a944eceb0cfab6997b9e8e930c221d21c9497f1cd7e68c470c1264b29283f5e2",
+      "promptTemplateHash": "ff28673b603c07667fd354a4a31da5286dc474fe0b3713af1c9a828a988bce3e",
       "promptSources": [
         "apps/api/src/discovery/run2/quick-scan.ts#buildQuickJudgePrompt",
-        "apps/api/src/discovery/buyer-procurement-scenarios.ts#buyerProcurementQualificationSystem",
+        "apps/api/src/discovery/buyer-procurement-scenarios.ts",
         "apps/api/src/discovery/streaming/micro-batch-fit.ts#buildMicroBatchFitSystemPrompt",
         "apps/api/src/discovery/streaming/micro-batch-fit.ts#buildMicroBatchFitUserPrompt",
         "apps/api/src/discovery/streaming/fit-v3.ts#buildFitV3RubricBlock",
         "apps/api/src/model-gateway/untrusted-content.ts",
-        "apps/api/src/discovery/streaming/micro-batch-fit.ts#buildFastBatchSchema"
+        "apps/api/src/discovery/streaming/micro-batch-fit.ts#buildFastBatchSchema",
+        "apps/api/src/discovery/streaming/fit-v3.ts#FIT_V3_RUBRIC_VERSION"
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -330,10 +331,10 @@
     },
     "discovery.qualify_fit": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "bdeac085d1e12b507537fe7838a17993d44bfe61ac3308ec3d4c4be397b112b1",
+      "promptTemplateHash": "e5af3e1da3f042e1130cd31341b991e2e453bba3a05c8a9a1411bcb6cefb59f3",
       "promptSources": [
         "apps/api/src/discovery/fit-judge.ts#judgeFitCompanyV1",
-        "apps/api/src/discovery/buyer-procurement-scenarios.ts#buyerProcurementQualificationSystem",
+        "apps/api/src/discovery/buyer-procurement-scenarios.ts",
         "apps/api/src/discovery/judgment/judge-prompt.ts",
         "apps/api/src/discovery/judgment/fit-rubric.ts",
         "apps/api/src/discovery/judgment/judge-output-v2.ts#JUDGE_OUTPUT_JSON_SCHEMA",
@@ -343,7 +344,8 @@
         "apps/api/src/discovery/streaming/fit-v3.ts#buildFitV3RubricBlock",
         "apps/api/src/discovery/streaming/fit-v3.ts#buildFitV3UserPrompt",
         "apps/api/src/discovery/streaming/fit-v3.ts#judgeCompanyFitV3",
-        "apps/api/src/model-gateway/untrusted-content.ts"
+        "apps/api/src/model-gateway/untrusted-content.ts",
+        "apps/api/src/discovery/judgment/icp-judge-guidance.ts"
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
