@@ -496,6 +496,7 @@ export async function resolveMissingCompanyDomain(input: {
           taskContractId: 'discovery.extract_company',
           correlationId: `${input.runId}:${input.companyId}:l05-domain${attempt > 0 ? ':retry1' : ''}`,
           purpose: ['discovery'],
+          rateLimitPriority: 'domain_lookup',
           runId: input.runId,
           ...(input.observeLookup ? { onDomainLookupPhase: input.observeLookup } : {}),
           ...(input.authorizeExternalAction ? { authorizeExternalAction: input.authorizeExternalAction } : {}),

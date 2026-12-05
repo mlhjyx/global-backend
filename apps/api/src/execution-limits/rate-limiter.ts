@@ -27,6 +27,7 @@ export interface RateLimitStore {
     workspaceId?: string,
     signal?: AbortSignal,
     priority?: RateLimitPriority,
+    queuedSignals?: AbortSignal[],
   ): Promise<() => void | Promise<void>>;
   respectDomainDelay(domain: string, delayMs: number, nowMs?: number, signal?: AbortSignal): Promise<void>;
 }

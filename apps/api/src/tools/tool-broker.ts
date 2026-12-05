@@ -365,15 +365,13 @@ export class ToolBroker implements ExecutionBroker {
 
     const discovery = currentDiscoveryV3OperationScope(ctx);
     if (discovery) {
-      const signal = toolId === 'searxng.search'
-        ? ctx.signal ? AbortSignal.any([ctx.signal, discovery.signal]) : discovery.signal
-        : undefined;
+      const queuedSignals = ctx.signal ? [discovery.signal, ctx.signal] : [discovery.signal];
       return invokeDiscoveryV3Tool({
         scope: discovery, context: ctx, tool, request: input,
         artifactSchema: workspaceSubjectBoundArtifactSchema(tool),
         artifactExecution: this.deps.discoveryV3ArtifactExecution,
         acquireLimit: () => this.limiter.acquire(
-          toolId, now(), ctx.workspaceId, signal, ctx.rateLimitPriority,
+          toolId, now(), ctx.workspaceId, undefined, ctx.rateLimitPriority, queuedSignals,
         ),
         releaseLimit: (release) => this.releaseLimiterSafely(release),
         authorizeSource: () => this.assertSourceAdmission(tool, input, ctx, now, started),

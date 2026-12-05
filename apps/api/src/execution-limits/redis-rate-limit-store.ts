@@ -137,9 +137,58 @@ export class UnavailableRateLimitStore implements RateLimitStore {
   }
 }
 
-// Both modes debit the same bucket and lease set. The optional keys add a
-// FIFO lane per class and an expiry index. All keys for one bucket share its hash tag.
-const ACQUIRE_SCRIPT = `
+const QUEUE_SETUP = `
+-- ioredis can resend an unacknowledged EVAL after reconnect.
+if redis.call('ZSCORE', KEYS[2], lease_id) then return {1, lease_id, 0} end
+local ticket, priority, remaining_ms, queue_ttl_ms, burst, aging_ms, scope, peer_lookahead = unpack(ARGV, 5, 12)
+for _, expired in ipairs(redis.call('ZRANGEBYSCORE', KEYS[5], '-inf', now_ms)) do
+  redis.call('ZREM', KEYS[3], expired)
+  redis.call('ZREM', KEYS[4], expired)
+  redis.call('ZREM', KEYS[5], expired)
+end
+local lane = priority == 'domain_lookup' and KEYS[4] or KEYS[3]
+redis.call('ZADD', lane, 'NX', now[1] * 1000000 + now[2], ticket)
+redis.call('ZADD', KEYS[5], now_ms + tonumber(remaining_ms), ticket)
+redis.call('PEXPIRE', lane, queue_ttl_ms)
+redis.call('PEXPIRE', KEYS[5], queue_ttl_ms)
+`.slice(1);
+
+const QUEUE_GRANT = `
+  local ordinary = redis.call('ZRANGE', KEYS[3], 0, 0, 'WITHSCORES')
+  local lookup = redis.call('ZRANGE', KEYS[4], 0, 0)
+  local streak = tonumber(redis.call('HGET', KEYS[1], 'priority_streak') or 0)
+  local age_limit_us = (now_ms - tonumber(aging_ms)) * 1000
+  local aged = ordinary[2] and tonumber(ordinary[2]) <= age_limit_us
+  local prefer_lookup = lookup[1] and
+    (not ordinary[1] or (streak < tonumber(burst) and (not aged or streak == 0)))
+  local lane = prefer_lookup and KEYS[4] or KEYS[3]
+  local next_ticket = prefer_lookup and lookup[1] or ordinary[1]
+  local last_group = redis.call('HGET', KEYS[1], 'last_workspace_group')
+  -- Let the next workspace take a turn in the shared bucket. Aged ordinary
+  -- tickets keep their FIFO position. Workspace waiters already hold a tenant lease.
+  if scope == 'global' and last_group and
+     string.sub(next_ticket, 1, 64) == last_group and (prefer_lookup or not aged) then
+    for _, peer in ipairs(redis.call('ZRANGE', lane, 1, peer_lookahead)) do
+      if string.sub(peer, 1, 64) ~= last_group then
+        next_ticket = peer
+        break
+      end
+    end
+  end
+  if ticket ~= next_ticket then return {0, '', 25} end
+  redis.call('ZREM', lane, ticket)
+  redis.call('ZREM', KEYS[5], ticket)
+  -- Count only competing grants, so idle ordinary traffic can use every slot.
+  redis.call('HSET', KEYS[1], 'priority_streak', (prefer_lookup and ordinary[1]) and streak + 1 or 0)
+  if scope == 'global' then
+    redis.call('HSET', KEYS[1], 'last_workspace_group', string.sub(ticket, 1, 64))
+  end
+`.slice(1);
+
+// Both modes debit the same bucket and lease set. An empty pair of fragments
+// keeps the original EVAL, including its two keys and four arguments.
+function acquisitionScript(queueSetup = '', queueGrant = ''): string {
+  return `
 local now = redis.call('TIME')
 local now_ms = now[1] * 1000 + math.floor(now[2] / 1000)
 local rps = tonumber(ARGV[1])
@@ -147,61 +196,14 @@ local concurrency = tonumber(ARGV[2])
 local lease_ms = tonumber(ARGV[3])
 local lease_id = ARGV[4]
 redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now_ms)
--- ioredis can resend an unacknowledged EVAL after reconnect.
-if redis.call('ZSCORE', KEYS[2], lease_id) then return {1, lease_id, 0} end
-local queued = #KEYS == 5
-local ticket, priority, remaining_ms, queue_ttl_ms, burst, aging_ms, scope, peer_lookahead = unpack(ARGV, 5, 12)
-if queued then
-  for _, expired in ipairs(redis.call('ZRANGEBYSCORE', KEYS[5], '-inf', now_ms)) do
-    redis.call('ZREM', KEYS[3], expired)
-    redis.call('ZREM', KEYS[4], expired)
-    redis.call('ZREM', KEYS[5], expired)
-  end
-  local lane = priority == 'domain_lookup' and KEYS[4] or KEYS[3]
-  redis.call('ZADD', lane, 'NX', now[1] * 1000000 + now[2], ticket)
-  redis.call('ZADD', KEYS[5], now_ms + tonumber(remaining_ms), ticket)
-  redis.call('PEXPIRE', lane, queue_ttl_ms)
-  redis.call('PEXPIRE', KEYS[5], queue_ttl_ms)
-end
-local running = redis.call('ZCARD', KEYS[2])
+${queueSetup}local running = redis.call('ZCARD', KEYS[2])
 local tokens = tonumber(redis.call('HGET', KEYS[1], 'tokens') or rps)
 local last_refill = tonumber(redis.call('HGET', KEYS[1], 'last_refill') or now_ms)
 if now_ms > last_refill then
   tokens = math.min(rps, tokens + ((now_ms - last_refill) / 1000) * rps)
 end
 if tokens >= 1 and running < concurrency then
-  if queued then
-    local ordinary = redis.call('ZRANGE', KEYS[3], 0, 0, 'WITHSCORES')
-    local lookup = redis.call('ZRANGE', KEYS[4], 0, 0)
-    local streak = tonumber(redis.call('HGET', KEYS[1], 'priority_streak') or 0)
-    local age_limit_us = (now_ms - tonumber(aging_ms)) * 1000
-    local aged = ordinary[2] and tonumber(ordinary[2]) <= age_limit_us
-    local prefer_lookup = lookup[1] and
-      (not ordinary[1] or (streak < tonumber(burst) and (not aged or streak == 0)))
-    local lane = prefer_lookup and KEYS[4] or KEYS[3]
-    local next_ticket = prefer_lookup and lookup[1] or ordinary[1]
-    local last_group = redis.call('HGET', KEYS[1], 'last_workspace_group')
-    -- Let the next workspace take a turn in the shared bucket. Aged ordinary
-    -- tickets keep their FIFO position. Workspace waiters already hold a tenant lease.
-    if scope == 'global' and last_group and
-       string.sub(next_ticket, 1, 64) == last_group and (prefer_lookup or not aged) then
-      for _, peer in ipairs(redis.call('ZRANGE', lane, 1, peer_lookahead)) do
-        if string.sub(peer, 1, 64) ~= last_group then
-          next_ticket = peer
-          break
-        end
-      end
-    end
-    if ticket ~= next_ticket then return {0, '', 25} end
-    redis.call('ZREM', lane, ticket)
-    redis.call('ZREM', KEYS[5], ticket)
-    -- Count only competing grants, so idle ordinary traffic can use every slot.
-    redis.call('HSET', KEYS[1], 'priority_streak', (prefer_lookup and ordinary[1]) and streak + 1 or 0)
-    if scope == 'global' then
-      redis.call('HSET', KEYS[1], 'last_workspace_group', string.sub(ticket, 1, 64))
-    end
-  end
-  tokens = tokens - 1
+${queueGrant}  tokens = tokens - 1
   redis.call('HSET', KEYS[1], 'tokens', tokens, 'last_refill', now_ms)
   redis.call('ZADD', KEYS[2], now_ms + lease_ms, lease_id)
   redis.call('PEXPIRE', KEYS[1], math.max(lease_ms * 2, 60000))
@@ -220,6 +222,10 @@ if running >= concurrency then
 end
 return {0, '', math.max(1, math.min(1000, math.max(token_wait, lease_wait)))}
 `;
+}
+
+const ACQUIRE_SCRIPT = acquisitionScript();
+const QUEUED_ACQUIRE_SCRIPT = acquisitionScript(QUEUE_SETUP, QUEUE_GRANT);
 
 const RELEASE_SCRIPT = `return redis.call('ZREM', KEYS[1], ARGV[1])`;
 const WITHDRAW_SCRIPT = `
@@ -390,24 +396,23 @@ export class RedisRateLimitStore implements RateLimitStore {
     spec: RateLimitSpec,
     started: number,
     scope: 'workspace' | 'global',
-    leaseId: string,
-    queue?: { group: string; priority?: RateLimitPriority },
+    queue?: { id: string; group: string; priority?: RateLimitPriority },
     signal?: AbortSignal,
   ): Promise<() => Promise<void>> {
     const tag = `{${bucketNamespace}:${toolId}}`;
     const leasesKey = `${tag}:leases`;
     const queueKeys = queue ? [`${tag}:ordinary`, `${tag}:domain-lookup`, `${tag}:waiting-expiry`] : [];
     const keys = [`${tag}:bucket`, leasesKey, ...queueKeys];
-    const ticket = queue ? `${queue.group}:${leaseId}` : '';
+    const ticket = queue ? `${queue.group}:${queue.id}` : '';
     let attempted = false;
     try {
       while (this.now() - started <= this.acquireTimeoutMs) {
         signal?.throwIfAborted();
-        const remainingMs = this.acquireTimeoutMs - (this.now() - started);
+        const leaseId = queue?.id ?? randomUUID();
         const queueArgs = queue ? [
           ticket,
           queue.priority ?? '',
-          Math.max(1, Math.min(QUEUE_TICKET_TTL_MS, remainingMs)),
+          Math.max(1, Math.min(QUEUE_TICKET_TTL_MS, this.acquireTimeoutMs - (this.now() - started))),
           QUEUE_TICKET_TTL_MS,
           PRIORITY_BURST,
           ORDINARY_AGING_MS,
@@ -418,7 +423,7 @@ export class RedisRateLimitStore implements RateLimitStore {
         attempted = true;
         try {
           response = await this.client.eval(
-            ACQUIRE_SCRIPT,
+            queue ? QUEUED_ACQUIRE_SCRIPT : ACQUIRE_SCRIPT,
             keys.length,
             ...keys,
             spec.rps,
@@ -430,13 +435,13 @@ export class RedisRateLimitStore implements RateLimitStore {
         } catch {
           throw new RateLimitStoreUnavailableError('Redis rate-limit acquire unavailable');
         }
-        const timeLeft = this.acquireTimeoutMs - (this.now() - started);
         if (queue) {
           signal?.throwIfAborted();
-          if (timeLeft <= 0) break;
+          if (this.now() - started >= this.acquireTimeoutMs) break;
         }
         const [allowed, , waitMs] = normalizeEvalArray(response, leaseId);
         if (allowed === 1) return this.maintainLease(leasesKey, leaseId);
+        const timeLeft = this.acquireTimeoutMs - (this.now() - started);
         if (waitMs > timeLeft) break;
         const jitterMs =
           waitMs >= DEFAULT_CONCURRENCY_POLL_MS
@@ -450,7 +455,7 @@ export class RedisRateLimitStore implements RateLimitStore {
       if (queue && attempted) {
         // The grant may have reached Redis even when its response was lost or
         // arrived after cancellation. Remove the wait ticket and lease together.
-        await this.client.eval(WITHDRAW_SCRIPT, 1 + queueKeys.length, leasesKey, ...queueKeys, leaseId, ticket)
+        await this.client.eval(WITHDRAW_SCRIPT, 1 + queueKeys.length, leasesKey, ...queueKeys, queue.id, ticket)
           .catch(() => undefined);
       }
       throw error;
@@ -463,20 +468,21 @@ export class RedisRateLimitStore implements RateLimitStore {
     workspaceId?: string,
     signal?: AbortSignal,
     priority?: RateLimitPriority,
+    queuedSignals?: AbortSignal[],
   ): Promise<() => Promise<void>> {
     const spec = this.specs.get(toolId);
     if (!spec) throw new RateLimitStoreUnavailableError(`rate-limit configuration missing for ${toolId}`);
     const started = this.now();
-    const leaseId = randomUUID();
     const tenantNs =
       workspaceId && workspaceId.trim() !== '' && workspaceId.trim() !== 'platform'
         ? tenantToolLimitNamespace(workspaceId)
         : null;
     const queue = this.domainLookupPriority && toolId === PRIORITY_TOOL_ID
-      ? { group: createHash('sha256').update(tenantNs ?? 'platform').digest('hex'), priority }
+      ? { id: randomUUID(), group: createHash('sha256').update(tenantNs ?? 'platform').digest('hex'), priority }
       : undefined;
+    const waitSignal = queue && queuedSignals ? AbortSignal.any(queuedSignals) : signal;
     if (!tenantNs) {
-      return this.acquireBucket(this.namespace, toolId, spec, started, 'global', leaseId, queue, signal);
+      return this.acquireBucket(this.namespace, toolId, spec, started, 'global', queue, waitSignal);
     }
     // Two-tier anti-noisy-neighbor acquisition:
     // 1) Acquire per-tenant share slot FIRST (`ws:<workspaceId>:tool-limit:<toolId>`, <= 40%, min 1)
@@ -495,10 +501,10 @@ export class RedisRateLimitStore implements RateLimitStore {
       tenantSpec.rps = Math.min(3, spec.rps);
       tenantSpec.concurrency = Math.min(3, spec.concurrency);
     }
-    const releaseTenant = await this.acquireBucket(tenantNs, toolId, tenantSpec, started, 'workspace', leaseId, queue, signal);
+    const releaseTenant = await this.acquireBucket(tenantNs, toolId, tenantSpec, started, 'workspace', queue, waitSignal);
     let releaseGlobal: () => Promise<void>;
     try {
-      releaseGlobal = await this.acquireBucket(this.namespace, toolId, spec, started, 'global', leaseId, queue, signal);
+      releaseGlobal = await this.acquireBucket(this.namespace, toolId, spec, started, 'global', queue, waitSignal);
     } catch (error) {
       await releaseTenant().catch(() => undefined);
       throw error;
