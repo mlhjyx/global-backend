@@ -1,3 +1,4 @@
+import { heldContactIds } from '../compliance/binding-review-holds';
 import type { Prisma } from '@prisma/client';
 import { frozenBinding, contactRowKey } from './contact-freeze';
 import {
@@ -323,7 +324,7 @@ export async function contactMayUseExternalProcessing(
       },
     },
   });
-  if (!contact) return false;
+  if (!contact || (await heldContactIds(tx,args.workspaceId,[args.contactId])).size) return false;
   if (contact.company.status === 'SUPPRESSED') {
     await repairSuppressedCompany(tx, contact.company);
     return false;

@@ -1,3 +1,4 @@
+import { heldContactIds } from '../compliance/binding-review-holds';
 import type { Prisma } from '@prisma/client';
 import {
   filterReachableCompanyChannels,
@@ -110,6 +111,7 @@ export async function loadLeadChannelViews(
       suppressions.filter((s) => s.type === kind).map((s) => s.value),
     );
   const blockedNumbers = new Set([...suppressed('phone'), ...suppressed('whatsapp')]);
+  const heldIds = await heldContactIds(tx,workspaceId,contacts.map(c => c.id));
   const blockedKeys = new Set(
     suppressions.filter((s) => s.type === 'contact_key').map((s) => s.value.toLowerCase()),
   );
@@ -217,7 +219,7 @@ export async function loadLeadChannelViews(
         ? []
         : persons.filter(
             (c) =>
-              !frozenBinding(blockedKeys, workspaceId, [contactRowKey(c.id)]) &&
+              !heldIds.has(c.id) && !frozenBinding(blockedKeys, workspaceId, [contactRowKey(c.id)]) &&
               !c.contactPoints.some((p) => p.type === 'email' && !permitsEmail(p.value)),
           );
       const personPoints = canReadPersonal

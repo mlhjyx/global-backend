@@ -1,3 +1,4 @@
+import { heldContactIds } from '../../compliance/binding-review-holds';
 /**
  * P1-19：存量邮箱再验证的**核心编排**（CLI 与 CONTACT_REVERIFY_SWEEP Schedule 共用）。
  *
@@ -429,6 +430,10 @@ export async function runReverifySweep(input: {
       beforeCall: async () => {
         const wait = lastCallAt + minInterval - Date.now();
         if (wait > 0) await sleep(wait);
+        await prisma.$transaction(async tx => {
+          await lockWorkspaceSuppressionPolicy(tx,point.workspaceId);
+          if ((await heldContactIds(tx,point.workspaceId,[point.contact.id])).size) throw new Error('DSR_CONTACT_HELD');
+        });
         lastCallAt = Date.now();
       },
     });
@@ -492,7 +497,7 @@ export async function runReverifySweep(input: {
         },
         select: { type: true, value: true },
       });
-      if (isSuppressedBy(freshRows, suppressionSets(freshRows))) {
+      if ((await heldContactIds(tx,point.workspaceId,[point.contact.id])).size || isSuppressedBy(freshRows, suppressionSets(freshRows))) {
         summary.skippedSuppressed += 1;
         return;
       }

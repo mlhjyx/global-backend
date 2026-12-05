@@ -49,7 +49,7 @@ export interface DeletionCompletedInput {
 
 export function buildDeletionCompletedPayload(input: DeletionCompletedInput): DeletionCompletedPayloadV1 {
   const erasedContactRefs =
-    input.subjectType === 'company' && input.erasedContactRefs !== undefined
+    input.erasedContactRefs !== undefined
       ? [...new Set(input.erasedContactRefs)].sort()
       : undefined;
   return {

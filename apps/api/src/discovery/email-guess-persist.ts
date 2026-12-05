@@ -1,3 +1,4 @@
+import { heldContactIds } from '../compliance/binding-review-holds';
 import { Prisma } from '@prisma/client';
 import { GuessResult } from './email-guesser';
 import { LawfulBasis } from './provider-contract';
@@ -192,7 +193,7 @@ export async function persistGuessedEmail(
     where: { id: args.contactId },
     select: { id: true },
   });
-  if (!contact) return { persisted: false, reason: 'suppressed' };
+  if (!contact || (await heldContactIds(tx,args.workspaceId,[args.contactId])).size) return { persisted: false, reason: 'suppressed' };
   const suppressedContactKeys = new Set(
     currentSuppressions.filter((row) => row.type === 'contact_key').map((row) => row.value.toLowerCase()),
   );

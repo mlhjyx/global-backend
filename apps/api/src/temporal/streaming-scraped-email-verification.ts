@@ -1,3 +1,4 @@
+import { heldContactIds } from '../compliance/binding-review-holds';
 import { loadKnownCompanyEmailSamples } from '../enrichment/waterfall/step0-pattern-inference';
 import { prioritizeVerificationEmails } from './streaming-email-priority';
 import type { PrismaClient } from '@prisma/client';
@@ -326,7 +327,9 @@ export async function verifyDirectlyScrapedCompanyEmails(
         },
         select: { type: true, value: true },
       });
+      const heldIds = await heldContactIds(tx,input.workspaceId,points.map(p=>p.contactId));
       const readable = points.flatMap(point => {
+        if (heldIds.has(point.contactId)) return [];
         try {
           return [{ ...point, value: resolveMaybeEncryptedPii(point.value, PII_PURPOSE.CONTACT_POINT_VALUE),
             contact: { ...point.contact, fullName: resolveMaybeEncryptedPii(point.contact.fullName, PII_PURPOSE.CANONICAL_CONTACT_FULL_NAME) } }];
@@ -476,6 +479,12 @@ export async function verifyDirectlyScrapedCompanyEmails(
       runId: input.runId,
       priorVotes,
       maxCalls: 2,
+      beforeCall: async () => {
+        await deps.prisma.withWorkspace(input.workspaceId, async tx => {
+          await lockWorkspaceSuppressionPolicy(tx,input.workspaceId);
+          if ((await heldContactIds(tx,input.workspaceId,[point.contactId])).size) throw new Error('DSR_CONTACT_HELD');
+        });
+      },
     });
 
     const circuitNow = now();
@@ -545,7 +554,7 @@ export async function verifyDirectlyScrapedCompanyEmails(
         },
         select: { type: true, value: true },
       });
-      if (
+      if ((await heldContactIds(tx,input.workspaceId,[point.contactId])).size ||
         isPointSuppressed({
           workspaceId: input.workspaceId,
           canonicalEmail,

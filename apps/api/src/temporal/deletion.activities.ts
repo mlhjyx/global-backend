@@ -1,11 +1,11 @@
 import { Prisma } from '@prisma/client';
 import { ApplicationFailure } from '@temporalio/activity';
 import { PrismaService } from '../prisma/prisma.service';
-import { decryptPii, isEncryptedPii, PII_PURPOSE } from '../compliance/pii-crypto';
+import { encryptPiiCandidates, decryptPii, decryptPlatformPii, isEncryptedPii, PII_PURPOSE } from '../compliance/pii-crypto';
 import { erasePlatformContacts } from '../compliance/platform-contact-erasure';
-import { loadCompanyPeople, otherCompanyClaimsChannel, verifiedChannels, type PersonalChannel } from '../discovery/person-binding';
+import { loadCompanyPeople, otherCompanyClaimsChannel, normalizedChannel, isPersonalMailbox, verifiedChannels, type PersonalChannel } from '../discovery/person-binding';
 import { companyChannelKey, companyRegistryKey, contactRowKey } from '../discovery/contact-freeze';
-import { inventorErasureKeys } from '../adapters/patent-inventor-cache';
+import { inventorErasureKeys, patentObservationKey } from '../adapters/patent-inventor-cache';
 import { buildSuppressionEntries, subjectBindings } from '../compliance/deletion-plan';
 import {
   DELETION_RULE_VERSION,
@@ -56,22 +56,49 @@ import { PersonalArtifactCleanupEnqueuer } from '../durable-results/artifact/per
  * 幂等：每步用 CAS（updateMany where status=<expected>）守，Temporal 重试不产生重复副作用；擦除计数取自
  * ② 擦除时刻的真实擦除面并落 stats，故重试（行已删、二次统计为 0）也不失真。所有租户读写经 withWorkspace（RLS，app_user）。
  */
-const PATENT_ERASURE_BATCH_SIZE = 256;
+function reviewDays(): number {
+  const value = Number(process.env.DSR_BINDING_REVIEW_DAYS ?? 20);
+  if (!Number.isInteger(value) || value < 1 || value > 27) throw new Error('INVALID_DSR_REVIEW_DAYS');
+  return value;
+}
 
-async function erasePatentInventorCacheInBatches(
-  tx: Prisma.TransactionClient,
-  requestId: string,
-  erasureKeys: readonly string[],
-): Promise<number> {
-  let deleted = 0;
-  for (let offset = 0; offset < erasureKeys.length; offset += PATENT_ERASURE_BATCH_SIZE) {
-    const batch = erasureKeys.slice(offset, offset + PATENT_ERASURE_BATCH_SIZE);
-    const purged = await tx.$queryRaw<Array<{ deleted: number | bigint }>>(
-      Prisma.sql`SELECT public.purge_company_patent_names_v2(${requestId}::uuid, ${batch}::text[]) AS deleted`,
-    );
-    deleted += Number(purged[0]?.deleted ?? 0);
+type EraseContact = { id: string; contactPoints: { type: string; value: string; sourceType: string; phoneType: string | null }[] };
+
+/** A contact's own observed channels do not need a manual ownership decision.
+ * Check retained claims, including unverified and inferred claims, before suppression. */
+async function ownedErasureChannels(tx: Prisma.TransactionClient, ws: string, rows: EraseContact[]) {
+  const erased = rows.map(row => row.id);
+  const points = rows.flatMap(row => row.contactPoints).filter(p => p.sourceType !== 'pattern_guess' &&
+    ((p.type === 'email' && isPersonalMailbox(p.value)) ||
+      ((p.type === 'phone' || p.type === 'whatsapp') && p.phoneType !== 'landline')));
+  const channels = points.flatMap(p => {
+    const value = normalizedChannel(p.type, p.value);
+    return value ? [{type: p.type === 'whatsapp' ? 'phone' : p.type, raw: p.value, value}] : [];
+  });
+  if (!channels.length) return {emails: [], phones: []};
+  const emails = channels.filter(p => p.type === 'email');
+  const variants = [...new Set(emails.flatMap(p => [p.raw,p.value]).flatMap(value =>
+    encryptPiiCandidates(value,{workspaceId:ws,purpose:PII_PURPOSE.CONTACT_POINT_VALUE})))];
+  const conditions: Prisma.ContactPointWhereInput[] = [];
+  if (variants.length) conditions.push({type:'email',value:{in:variants}});
+  // Existing encrypted telephone values may contain punctuation or a 00 prefix.
+  // Check those tenant telephone rows once per erasure set before deleting a platform copy.
+  if (channels.some(p => p.type === 'phone')) conditions.push({type:{in:['phone','whatsapp']}});
+  const retained = await tx.contactPoint.findMany({where:{workspaceId:ws,contactId:{notIn:erased},OR:conditions},
+    select:{type:true,value:true}});
+  const other = new Set(retained.map(p => normalizedChannel(p.type,p.value)));
+  return {
+    emails: [...new Set(emails.filter(p=>!other.has(p.value)).map(p=>p.value))],
+    phones: [...new Set(channels.filter(p=>p.type==='phone' && !other.has(p.value)).map(p=>p.value))],
+  };
+}
+
+async function fenceBoundArtifacts(tx: Prisma.TransactionClient, input: DeletionWorkflowInput, ids: string[]) {
+  for (const id of [...ids].sort()) {
+    await tx.$queryRaw`SELECT public.tombstone_bound_contact_v1(${input.deletionRequestId}::uuid,${id}::uuid)::text`;
+    await redactEnrichmentSubject(tx,{...input,subjectType:'contact',subjectId:id});
   }
-  return deleted;
+  if (ids.length) await new PersonalArtifactCleanupEnqueuer().enqueue(tx,input);
 }
 
 export function createDeletionActivities(deps: {
@@ -100,6 +127,11 @@ export function createDeletionActivities(deps: {
       }
       return prisma.withWorkspace(input.workspaceId, async (tx) => {
         await lockWorkspaceSuppressionPolicy(tx, input.workspaceId);
+        const request = await tx.deletionRequest.findUniqueOrThrow({where:{id:input.deletionRequestId,subjectId:input.subjectId,subjectType:input.subjectType},
+          select:{status:true,stats:true}});
+        if (request.stats && ['AWAITING_BINDING_REVIEW','COMPLETED','ERASING','FAILED'].includes(request.status))
+          return {subjectId:input.subjectId,subjectType:input.subjectType as 'contact'|'company',contactIds:[],
+            companyIdsToSuppress:[],affectedIcpIds:[],contactPointsCount:0,fieldEvidenceCount:0,signalsToRevoke:0};
         const { located, suppressionEntries } = await locateInTransaction(tx, input as DeletionWorkflowInput & { subjectType: 'contact' | 'company' });
         await upsertSuppressionEntries(tx, input.workspaceId, suppressionEntries);
         // PERSONAL_DATA artifact 只以 workspace + 有界主体行 id 关联。冻结阶段先写
@@ -199,9 +231,25 @@ export function createDeletionActivities(deps: {
           : { id: { in: binding?.erase ?? [input.subjectId] } };
         const eraseContacts = await tx.canonicalContact.findMany({
           where: eraseTargetWhere,
-          select: { id: true, fullName: true, companyId: true, contactPoints: { select: { type: true, value: true } } },
+          select: { id: true, fullName: true, companyId: true, contactPoints: { select: { type: true, value: true, sourceType: true, phoneType: true } } },
         });
         const eraseContactIds = eraseContacts.map((c) => c.id);
+        const extraContacts = eraseContactIds.filter(id => id !== input.subjectId);
+        if (binding || (isCompany && located.companyIdsToSuppress.length)) {
+          const keys = [...new Set(eraseContacts.flatMap(c => inventorErasureKeys(c.fullName)))];
+          await tx.$queryRaw`SELECT public.register_dsr_bindings_v1(${input.deletionRequestId}::uuid,
+            ${extraContacts}::uuid[],${binding?.review ?? []}::uuid[],${keys}::text[],${reviewDays()}::integer)::text`;
+          const legacyPatents = await tx.$queryRaw<{id:string; inventor_name:string}[]>`
+            SELECT p.id,p.inventor_name FROM patent_inventor_cache p JOIN deletion_binding_review q
+              ON q.candidate_id=p.id AND q.candidate_type='patent_inventor_cache'
+            WHERE q.request_id=${input.deletionRequestId}::uuid AND q.status='PENDING' AND q.patent_key IS NULL`;
+          for (const patent of legacyPatents) {
+            const name = decryptPlatformPii(patent.inventor_name,{scope:'patent_inventor_cache',purpose:PII_PURPOSE.PATENT_INVENTOR_NAME});
+            await tx.$queryRaw`SELECT public.bind_patent_review_key_v1(${input.deletionRequestId}::uuid,
+              ${patent.id}::uuid,${patentObservationKey(name)})::text`;
+          }
+          await fenceBoundArtifacts(tx, input, extraContacts);
+        }
         const companyIds = [...new Set(eraseContacts.map((contact) => contact.companyId))];
         const eraseCompanies = companyIds.length
           ? await tx.canonicalCompany.findMany({
@@ -214,7 +262,8 @@ export function createDeletionActivities(deps: {
         // Codex P1「Suppress emails added after the freeze step」：从**擦除时刻**联系人的当前邮箱补写
         // suppression（冻结后才挂上、快照未见的邮箱），级联删前先固化禁联——防发现/猜测路径日后重建或再触达。
         // upsert 幂等，与冻结所写取并集。
-        const lateEmails = binding?.emails ?? (isCompany ? eraseContacts.flatMap((c) =>
+        const personal = binding ? await ownedErasureChannels(tx, input.workspaceId, eraseContacts) : {emails:[],phones:[]};
+        const lateEmails = isCompany ? eraseContacts.flatMap((c) =>
           c.contactPoints
             .filter((p) => p.type === 'email')
             .map((p) =>
@@ -225,7 +274,7 @@ export function createDeletionActivities(deps: {
                   })
                 : p.value,
             ),
-        ) : []);
+        ) : personal.emails;
         if (lateEmails.length || binding) {
           await upsertSuppressionEntries(
             tx,
@@ -233,7 +282,7 @@ export function createDeletionActivities(deps: {
             buildSuppressionEntries({
               workspaceId: input.workspaceId,
               subjectType: 'contact',
-              emails: lateEmails,
+              emails: lateEmails, phones: personal.phones,
               bindingKeys: binding?.keys,
             }),
           );
@@ -289,29 +338,12 @@ export function createDeletionActivities(deps: {
               }) : value),
           };
         }) : [];
-        await erasePlatformContacts(tx, [{ emails: lateEmails, phones: binding?.channels.filter(p => p.type === 'phone').map(p => p.value) }, ...platformIdentities]);
+        await erasePlatformContacts(tx, [{ emails: lateEmails, phones: personal.phones }, ...platformIdentities]);
 
-        const erasureKeys = [...new Set(eraseContacts.flatMap(c => inventorErasureKeys(c.fullName)))];
-        if (isCompany && erasureKeys.length) {
-          patentCacheErased = await erasePatentInventorCacheInBatches(tx, input.deletionRequestId, erasureKeys);
-        } else if (binding) {
-          // Patent rows have no person identifier. Only queue a possible match
-          // within the same exact assignee and country; never erase by name.
-          const company = eraseCompanies[0];
-          const patentRows = company?.country && erasureKeys.length ? await tx.patentInventorCache.findMany({
-            where: { assigneeNameRaw: company.name, assigneeCountry: company.country.toLowerCase(),
-              inventorNameKey: { in: erasureKeys } }, select: { id: true },
-          }) : [];
-          const reviews = [
-            ...binding.review.map(candidateId => ({ candidateType: 'contact', candidateId })),
-            ...patentRows.map(({ id }) => ({ candidateType: 'patent_inventor_cache', candidateId: id })),
-          ];
-          if (reviews.length) await tx.deletionBindingReview.createMany({
-            data: reviews.map(row => ({ ...row, workspaceId: input.workspaceId, requestId: input.deletionRequestId })),
-            skipDuplicates: true,
-          });
+        if (isCompany && located.companyIdsToSuppress.length) {
+          const [result] = await tx.$queryRaw<{deleted: number}[]>`SELECT public.purge_dsr_company_patents_v3(${input.deletionRequestId}::uuid) AS deleted`;
+          patentCacheErased = result!.deleted;
         }
-
         // PR-B（2026-11-08）：租户缓存表按 workspace 全量擦除（隐私保守方向）。
         //   url_content_cache 的页面正文可能含 Impressum 个人信息；llm_extraction_cache 的抽取结果
         //   可能含决策人姓名/邮箱。缓存是派生数据，重建即可，因此不计入 ErasureCounts 的主题计数。
@@ -352,7 +384,7 @@ export function createDeletionActivities(deps: {
           patentCacheErased,
         };
         const erasedContactRefs =
-          input.subjectType === 'company'
+          input.subjectType === 'company' || eraseContactIds.some(id => id !== input.subjectId)
             ? [...new Set(eraseContactIds)].sort()
             : undefined;
         const persistedStats = {
@@ -364,7 +396,9 @@ export function createDeletionActivities(deps: {
         // located 重算为空，也不伪造 0。CAS where=ERASING（本 tx 内已置）。
         await tx.deletionRequest.updateMany({
           where: { id: input.deletionRequestId, status: 'ERASING' },
-          data: { stats: persistedStats as unknown as Prisma.InputJsonValue },
+          data: { stats: persistedStats as unknown as Prisma.InputJsonValue,
+            status: await tx.deletionBindingReview.count({where:{requestId:input.deletionRequestId,status:'PENDING'}})
+              ? 'AWAITING_BINDING_REVIEW' : 'ERASING' },
         });
         return counts;
       });
@@ -373,15 +407,16 @@ export function createDeletionActivities(deps: {
     async completeDeletion(args: {
       input: DeletionWorkflowInput;
       located: LocatedDeletionTargets;
-    }): Promise<ErasureCounts | SellerDocumentErasureCounts> {
+    }): Promise<(ErasureCounts & {awaitingReview?: true}) | SellerDocumentErasureCounts> {
       const { input, located } = args;
       if (located.subjectType === SELLER_DOCUMENT_CLEANUP_SUBJECT_TYPE) {
         return prisma.withWorkspace(input.workspaceId, (tx) => completeSellerDocumentCleanup(tx, input, located));
       }
       const erasedAt = new Date().toISOString();
       return prisma.withWorkspace(input.workspaceId, async (tx) => {
+        await lockWorkspaceSuppressionPolicy(tx,input.workspaceId);
         const req = await tx.deletionRequest.findUnique({
-          where: { id: input.deletionRequestId },
+          where: { id: input.deletionRequestId, subjectId: input.subjectId, subjectType: input.subjectType },
           select: { status: true, stats: true },
         });
         if (!req) throw new Error(`deletion_request ${input.deletionRequestId} not found`);
@@ -395,12 +430,35 @@ export function createDeletionActivities(deps: {
         const ruleVersion = req.stats && typeof req.stats === 'object' && !Array.isArray(req.stats) &&
           req.stats.ruleVersion === DELETION_RULE_VERSION ? DELETION_RULE_VERSION : 'art17-erasure-v1';
         const counts = persisted ?? countsFromLocated(located);
-        const erasedContactRefs =
-          input.subjectType === 'company'
-            ? (persistedContactRefs ?? [...new Set(located.contactIds)].sort())
-            : undefined;
-
-        if (req.status === 'COMPLETED') return counts; // 幂等：回执与事件已写过
+        let erasedContactRefs = persistedContactRefs ??
+          (input.subjectType === 'company' ? [...new Set(located.contactIds)].sort() : undefined);
+        if (req.status === 'COMPLETED') return counts;
+        if (req.status === 'AWAITING_BINDING_REVIEW') {
+          const approved = await tx.deletionBindingReview.findMany({where:{requestId:input.deletionRequestId,status:'ERASE_APPROVED'},
+            orderBy:[{candidateType:'asc'},{candidateId:'asc'}]});
+          const ids = approved.filter(q => q.candidateType === 'contact').map(q => q.candidateId);
+          for (const q of approved) {
+            const [result] = await tx.$queryRaw<{deleted:number}[]>`SELECT public.consume_dsr_decision_v1(
+              ${input.deletionRequestId}::uuid,${q.candidateType},${q.candidateId}::uuid) AS deleted`;
+            counts.patentCacheErased = (counts.patentCacheErased ?? 0) + result!.deleted;
+          }
+          if (ids.length) {
+            const rows = await tx.canonicalContact.findMany({where:{id:{in:ids}},include:{contactPoints:true}});
+            const personal = await ownedErasureChannels(tx,input.workspaceId,rows);
+            await upsertSuppressionEntries(tx,input.workspaceId,buildSuppressionEntries({
+              workspaceId:input.workspaceId,subjectType:'contact',...personal,bindingKeys:ids.map(contactRowKey)}));
+            await erasePlatformContacts(tx,[personal]);
+            await fenceBoundArtifacts(tx,input,ids);
+            counts.fieldEvidenceErased += (await tx.fieldEvidence.deleteMany({where:{entityType:'contact',entityId:{in:ids}}})).count;
+            counts.contactPointsErased += rows.reduce((n,row)=>n+row.contactPoints.length,0);
+            counts.contactsErased += (await tx.canonicalContact.deleteMany({where:{id:{in:ids}}})).count;
+            erasedContactRefs = [...new Set([...(erasedContactRefs ?? [input.subjectId]),...ids])].sort();
+          }
+          if (approved.length) await tx.deletionRequest.update({where:{id:input.deletionRequestId},
+            data:{stats:{...counts,ruleVersion,...(erasedContactRefs ? {erasedContactRefs} : {})}}});
+          if (await tx.deletionBindingReview.count({where:{requestId:input.deletionRequestId,status:'PENDING'}}))
+            return {...counts,awaitingReview:true};
+        }
 
         const existing = await tx.deletionReceipt.findUnique({
           where: { deletionRequestId: input.deletionRequestId },
@@ -466,7 +524,7 @@ export function createDeletionActivities(deps: {
         await tx.deletionRequest.updateMany({
           where: {
             id: input.deletionRequestId,
-            status: { in: ['ERASING', 'FAILED'] },
+            status: { in: ['ERASING', 'FAILED','AWAITING_BINDING_REVIEW'] },
           },
           data: { status: 'COMPLETED', completedAt: new Date() },
         });
@@ -479,7 +537,7 @@ export function createDeletionActivities(deps: {
         tx.deletionRequest.updateMany({
           where: {
             id: args.deletionRequestId,
-            status: { notIn: ['COMPLETED', 'FAILED'] },
+            status: { notIn: ['COMPLETED', 'FAILED','AWAITING_BINDING_REVIEW'] },
           },
           data: { status: 'FAILED', error: args.error.slice(0, 500) },
         }),
@@ -874,10 +932,11 @@ async function locatePersonBinding(tx: Prisma.TransactionClient, input: Deletion
   if (!original) return null;
   const shared: PersonalChannel[] = [];
   for (const point of verifiedChannels(original)) {
-    if (await otherCompanyClaimsChannel(tx, input.workspaceId, anchor.companyId, point)) shared.push(point);
+    if (await otherCompanyClaimsChannel(tx, input.workspaceId, anchor.companyId, point, original)) shared.push(point);
   }
   const binding = subjectBindings(original, people, shared);
-  return { ...binding, emails: binding.channels.filter(p => p.type === 'email').map(p => p.value), keys: [
+  const personal = await ownedErasureChannels(tx,input.workspaceId,people.filter(p => binding.erase.includes(p.id)));
+  return { ...binding, ...personal, keys: [
     ...binding.channels.filter(p => p.type !== 'email').map(p => companyChannelKey(anchor.companyId, p)),
     ...binding.erase.map(contactRowKey), ...binding.sourceIds.map(id => companyRegistryKey(anchor.companyId, id)),
   ] };
@@ -943,7 +1002,7 @@ async function locateInTransaction(
       suppressionEntries: buildSuppressionEntries({
         workspaceId: input.workspaceId,
         subjectType: 'contact',
-        emails: binding?.emails ?? [],
+        emails: binding?.emails ?? [], phones: binding?.phones,
         bindingKeys: binding?.keys ?? [contactRowKey(contact.id)],
       }),
     };

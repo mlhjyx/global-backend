@@ -46,7 +46,7 @@
     "erased_contact_refs": {
       "type": "array",
       "items": { "type": "string", "format": "uuid" },
-      "description": "当 subject_type='company' 时随该公司一并擦除的 canonical_contact.id 引用列表（可选，兼容历史 v1 payload；绝不嵌人名/邮箱）"
+      "description": "随公司一并擦除或在联系人擦除中认定为同一人的 canonical_contact.id 引用列表（可选，兼容历史 v1 payload；绝不嵌人名/邮箱）"
     },
     "rule_version": { "type": "string" },
     "erased_at": { "type": "string", "format": "date-time" }

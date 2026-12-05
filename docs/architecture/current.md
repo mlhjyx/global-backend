@@ -88,8 +88,20 @@ API、客户 Worker 和 Relay 各自向 `runtime_process_lease` 写心跳租约�
 
 ### 联系人删除请求与姓名待核
 
-冻结和擦除在同一工作空间的政策锁内按申请的联系人 ID 定位，取得公司行锁后重新读取关联。扩展范围限同一公司的可信注册处人员 ID，或核验有效且有人工独占归属证据的联系方式。独占证据使用 `identity.point_ownership`，复核记录绑定确切的联系人和点位 ID，包含有效截止时间及工单引用。共享或冲突的点位不能作为扩展依据。普通发现、猜测、再验证及线索展示按精确主体冻结键判断。
+个人 DSR 先按原联系人及同公司强绑定擦除。注册处 ID 区分大小写。人工复核的独占渠道须有有效核验，具体登记方法见 [联系人身份与独立来源观测](../product-scope.md)。待删除行自身未核验的个人邮箱和个人电话仍须禁联并清理平台副本。职能邮箱、推断渠道及仍由其他人持有的渠道不随该人扩展。侧行在硬删前清理富集快照，并进入同一工件墓碑和清理队列。完成事件的 `erased_contact_refs` 包含所有已擦除联系人 ID。
 
-仅与姓名相似的联系人，以及同一申请人和国别下仅姓名相符的专利缓存，进入 `deletion_binding_review`。队列只存删除请求、候选种类和行 UUID，由数据库运维身份受限读取。工作空间应用只能写入本空间的候选。复核人员核对来源后，对已确认的其他主体按其 ID 办理。独立真人继续保留自己的记录。专利缓存现有字段无法证明个人归属。公司主体 DSR 另按申请人原名、确切国别和缓存键处理，并用公司范围内的墓碑防止刷新重建。
+姓名相似联系人和仅凭姓名匹配的专利候选进入 `deletion_binding_review`。公司专利清理使用归一化申请人和国别，保留其他已知国家的同名公司。国别不明、归属有歧义的缓存交给值班人员核对。公司范围墓碑也覆盖未来新增发明人。
+
+有候选时，请求从 `RECEIVED → FROZEN → ERASING` 进入 `AWAITING_BINDING_REVIEW`。截止日从受理时间算起，默认 20 天，`DSR_BINDING_REVIEW_DAYS` 接受 1–27 的整数。待核时引擎拒绝相关地址外联，并扣住包含该联系人或其历史草稿的公司周报和作战 CSV 行。到期继续冻结。
+
+值班人员用获授 `dsr_binding_reviewer` 的个人 PostgreSQL 登录运行以下命令。连接由 libpq 服务配置提供。工单使用内部引用。命令输出候选 UUID、状态、截止时间或裁决回执。
+
+```sh
+scripts/dsr-binding-review list WORKSPACE
+scripts/dsr-binding-review decide WORKSPACE REQUEST contact CANDIDATE erase TICKET
+scripts/dsr-binding-review decide WORKSPACE REQUEST patent_inventor_cache CANDIDATE retain TICKET
+```
+
+`retain` 记录 `RETAINED`，其他请求仍在待核的同一联系人继续冻结。`erase` 记录 `ERASE_APPROVED`，Worker 每小时复查并在同一事务内擦除、记录 `CONFIRMED_ERASED`。相同裁决和工单可以重放，冲突裁决会报错。所有候选处理完才写主请求回执、完成事件及 `COMPLETED`。宿主 `ops-check` 对未来三天到期项和逾期项分别告警。
 
 迁移保留原有墓碑和回执。旧 `contact_key` 与旧专利姓名墓碑不再参与姓名匹配。发布或恢复历史备份前只读清点这两类旧键及 `platform_contact_tombstone`；平台旧键未记录类型，非空时须结合原始受理工单复核。没有强证据的保留为受限历史，不能从盲键反推姓名，也不能批量改写为新主体。已确认的精确禁联与独占联系人绑定继续生效。

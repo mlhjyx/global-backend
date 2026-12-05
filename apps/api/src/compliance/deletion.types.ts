@@ -13,7 +13,7 @@ export type DeletionWorkflowSubjectType = DeletionSubjectType | 'seller_document
 /** 冻结阶段写入的禁联项，阻止主体重新入库或被触达。 */
 export interface SuppressionEntry {
   // contact_key binds an exact row or a scoped, verified identity.
-  type: 'email' | 'domain' | 'company_name' | 'contact_key';
+  type: 'email' | 'phone' | 'domain' | 'company_name' | 'contact_key';
   value: string;
   reason: string; // 'legal'（Art.17 擦除/Art.21 反对 = 法定义务保留最小禁联项）
   protectionClass: 'LEGAL';

@@ -64,6 +64,7 @@ export function toContactRecord(rawName: string, applicantName: string): Provide
   const fullName = toReadableName(rawName);
   const idKey = normalizePersonName(rawName).replace(/\s+/g, '-') || fullName.toLowerCase().replace(/\s+/g, '-');
   return {
+    observationRef: JSON.stringify([applicantName, idKey]),
     externalId: `google_patents:${applicantName.toLowerCase().replace(/\s+/g, '-')}:${idKey}`, // 记录自身键（persist 不据此去重，仅留痕）
     fullName,
     title: 'Inventor',

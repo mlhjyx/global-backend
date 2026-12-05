@@ -17,7 +17,7 @@
  *
  * 纯逻辑（{@link buildSyntheticRecords}）与 I/O（{@link readPatentCache} / {@link refreshPatentCache}）分离，便于测试。
  */
-import { createHash } from 'node:crypto';
+import { platformPrivateDigest } from '../compliance/platform-contact-erasure';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import {
   PatentRecord,
@@ -104,6 +104,10 @@ function piiPreflightOk(): boolean {
  * 存**最大折叠**形（umlautFold）：归一名解析不出（罕见）→ 返 ''（该行不可按人名擦除，靠 TTL 清理；空键永不被 {@link inventorErasureKeys} 命中）。
  * 🔴 与 {@link inventorErasureKeys} 的**不变式**：foldedPersonNameKey 形恒 ∈ personNameKeyVariants → 擦除必命中（跨 umlaut 拼写收敛）。
  */
+export function patentObservationKey(raw: string): string {
+  return platformPrivateDigest('patent-observation/v1', raw.normalize('NFC'));
+}
+
 export function inventorBlindKey(rawInventorName: string): string {
   const folded = foldedPersonNameKey(rawInventorName);
   return folded
@@ -282,7 +286,7 @@ export async function enqueuePatentLookup(
 // ── Step 2c 刷新编排（owner 连接；一次共享大扫落库）────────────────────────
 
 /** 刷新 DB 最小面（owner 连接：平台表写 + source_policy 门读 + data_provider kill-switch 读 + 墓碑禁扫读）。 */
-export type PatentRefreshDb = {
+export type PatentRefreshDb = Pick<Prisma.TransactionClient, '$queryRaw' | '$executeRaw'> & {
   patentLookupRequest: Pick<PrismaClient['patentLookupRequest'], 'findMany' | 'update'>;
   patentInventorCache: Pick<PrismaClient['patentInventorCache'], 'upsert' | 'deleteMany'>;
   patentCacheRefreshAudit: Pick<PrismaClient['patentCacheRefreshAudit'], 'create' | 'update' | 'findFirst'>;
@@ -512,27 +516,22 @@ export async function refreshPatentCache(deps: PatentRefreshDeps): Promise<Paten
       return {
         ...e,
         nameKey: inventorBlindKey(e.r.inventorName),
-        matchKeys: matchKeys.map(key => 'scoped:v1:' + createHash('sha256')
-          .update([e.r.assigneeName, e.country, key].join('\x1f')).digest('hex')),
+        matchKeys, observationKey: patentObservationKey(e.r.inventorName),
       };
     });
-
-    // P2-5：按盲键查墓碑，被擦除人绝不重物化（over-suppress 侧：宁跳过也不重建被擦除 PII）。
-    // 新旧两形与全密钥候选都查：变体面只增不减（见 person-name.personNameKeyVariants 的兼容说明）。
-    const candidateKeys = [...new Set(enriched.flatMap((e) => e.matchKeys).filter(Boolean))];
-    const tombstoned = candidateKeys.length
-      ? new Set(
-          (
-            await db.patentInventorTombstone.findMany({
-              where: { inventorNameKey: { in: candidateKeys } },
-              select: { inventorNameKey: true },
-            })
-          ).map((t) => t.inventorNameKey),
-        )
-      : new Set<string>();
-    const notErased = enriched.filter(
-      (e) => !e.matchKeys.some((key) => tombstoned.has(key)),
-    );
+    const probes = enriched.map((e, index) => ({
+      index, norm: e.norm, raw: e.r.assigneeName, country: e.country, keys: e.matchKeys, observation: e.observationKey,
+    }));
+    const blocked = probes.length ? await db.$queryRaw<{index:number}[]>`
+      SELECT p.index FROM jsonb_to_recordset(${JSON.stringify(probes)}::jsonb)
+        AS p(index integer,norm text,raw text,country text,keys text[],observation text)
+      WHERE EXISTS (SELECT FROM public.patent_inventor_tombstone t
+        WHERE t.inventor_name_key=public.patent_scope_key_v3(public.patent_company_norm_v3(p.norm),public.patent_country_v3(p.country),'company')
+        OR t.inventor_name_key=public.patent_scope_key_v3(public.patent_company_norm_v3(p.norm),public.patent_country_v3(p.country),p.observation)
+        OR t.inventor_name_key IN (SELECT 'scoped:v1:'||encode(sha256(convert_to(p.raw||chr(31)||p.country||chr(31)||k,'UTF8')),'hex')
+          FROM unnest(p.keys) k))` : [];
+    const excluded = new Set(blocked.map(p=>p.index));
+    const notErased = enriched.filter((_,index)=>!excluded.has(index));
 
     // P2-6：确定性排序 → 每 (assigneeNorm,country) cap 到 MAX_INVENTORS_PER_ASSIGNEE（幂等：同批每次落同一 25 位）。
     notErased.sort(
@@ -555,11 +554,16 @@ export async function refreshPatentCache(deps: PatentRefreshDeps): Promise<Paten
         scope: 'patent_inventor_cache',
         purpose: PII_PURPOSE.PATENT_INVENTOR_NAME,
       }); // 🔴 确定性加密落盘
-      await db.patentInventorCache.upsert({
-        where: { assigneeNorm_assigneeCountry_inventorName: { assigneeNorm: e.norm, assigneeCountry: e.country, inventorName: encInventor } },
-        update: { assigneeNameRaw: e.r.assigneeName, inventorNameKey: e.nameKey, windowFromYear: fromYear, windowToYear: toYear, license: GOOGLE_PATENTS_LICENSE, refreshedAt: nowDate, expiresAt },
-        create: { assigneeNameRaw: e.r.assigneeName, assigneeNorm: e.norm, assigneeCountry: e.country, inventorName: encInventor, inventorNameKey: e.nameKey, windowFromYear: fromYear, windowToYear: toYear, license: GOOGLE_PATENTS_LICENSE, refreshedAt: nowDate, expiresAt },
-      });
+      // A concurrent DSR may commit after the batch lookup. The row trigger
+      // serializes with it and a skipped insert reports zero affected rows.
+      const written = await db.$executeRaw`INSERT INTO public.patent_inventor_cache
+        (id,assignee_name_raw,assignee_norm,assignee_country,inventor_name,inventor_name_key,dsr_observation_key,window_from_year,window_to_year,license,refreshed_at,expires_at)
+        VALUES(gen_random_uuid(),${e.r.assigneeName},${e.norm},${e.country},${encInventor},${e.nameKey},${e.observationKey},${fromYear},${toYear},${GOOGLE_PATENTS_LICENSE},${nowDate},${expiresAt})
+        ON CONFLICT(assignee_norm,assignee_country,inventor_name) DO UPDATE SET
+          assignee_name_raw=excluded.assignee_name_raw,inventor_name_key=excluded.inventor_name_key,dsr_observation_key=excluded.dsr_observation_key,
+          window_from_year=excluded.window_from_year,window_to_year=excluded.window_to_year,
+          license=excluded.license,refreshed_at=excluded.refreshed_at,expires_at=excluded.expires_at`;
+      if (!written) continue;
       rowCount += 1;
       const gk = `${e.norm}\u0000${e.country}`;
       resultKeys.add(gk);

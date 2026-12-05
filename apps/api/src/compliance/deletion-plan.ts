@@ -10,7 +10,7 @@ export function subjectBindings(original: Subject, company: Subject[], shared: P
     if (shared.some(p => sameChannel(p, point))) return false;
     const owners = company.filter(person => carriesChannel(person, point));
     return new Set(owners.flatMap(registryIds)).size <= 1 && owners.every(p =>
-      verifiedChannels(p).some(other => sameChannel(other, point)) && similarNames(p.fullName, original.fullName));
+      verifiedChannels(p).some(other => sameChannel(other, point)));
   });
   const conflicts = (candidate: Subject) => {
     const otherPoints = verifiedChannels(candidate);
@@ -18,7 +18,7 @@ export function subjectBindings(original: Subject, company: Subject[], shared: P
       originalPoints.some(p => otherPoints.some(o => o.type === p.type) && !otherPoints.some(o => sameChannel(o, p)));
   };
   const sourceOwners = company.filter(p => registryIds(p).some(id => originalIds.includes(id)));
-  const sourceIds = originalIds.length === 1 && !sourceOwners.some(conflicts) ? originalIds : [];
+  const sourceIds = originalIds.length === 1 ? originalIds : [];
   const erase = [original.id];
   const review: string[] = [];
   for (const candidate of company) {
@@ -33,7 +33,7 @@ export function subjectBindings(original: Subject, company: Subject[], shared: P
 }
 
 export function buildSuppressionEntries(args: {
-  workspaceId: string; subjectType: DeletionSubjectType; emails: string[];
+  workspaceId: string; subjectType: DeletionSubjectType; emails: string[]; phones?: string[];
   domain?: string | null; companyName?: string | null; bindingKeys?: string[];
 }): SuppressionEntry[] {
   const entries: SuppressionEntry[] = [];
@@ -42,6 +42,7 @@ export function buildSuppressionEntries(args: {
     if (value && !entries.some(e => e.type === type && e.value === value))
       entries.push({ type, value, reason: 'legal', protectionClass: 'LEGAL' });
   };
+  for (const phone of args.phones ?? []) push('phone', phone);
   for (const email of args.emails) push('email', email);
   for (const key of args.bindingKeys ?? []) push('contact_key',
     blindContactKey(key, { workspaceId: args.workspaceId, purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY }));

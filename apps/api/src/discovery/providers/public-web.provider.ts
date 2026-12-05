@@ -961,6 +961,7 @@ export function buildPublicContacts(
     const visible = entry.visibleText.replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/giu, ' ').toLowerCase();
     if (!visible.includes(fullName.toLowerCase())) return [];
     return [{
+      observationRef: sourcePage + '#' + email.value,
       externalId: `${companyDomain}:${email.value}`,
       fullName,
       email: email.value,

@@ -1,3 +1,4 @@
+import { heldContactIds } from '../compliance/binding-review-holds';
 import { loadManufacturerProofExpiries } from './manufacturer-proof-validity';
 import {
   ConflictException,
@@ -642,12 +643,14 @@ export class LeadService {
           'domain',
           suppressionRows.filter((row) => row.type === 'domain').map((row) => row.value),
         );
+        const heldIds = await heldContactIds(tx,ctx.workspaceId,company.contacts.map(c => c.id));
         const suppressedContactKeys = new Set(
           suppressionRows.filter((row) => row.type === 'contact_key').map((row) => row.value.toLowerCase()),
         );
         const suppressedContactIds = new Set(
           company.contacts
             .filter((contact) => {
+              if (heldIds.has(contact.id)) return true;
               if (frozenBinding(suppressedContactKeys, ctx.workspaceId, [contactRowKey(contact.id)])) return true;
               return contact.contactPoints.some((point) => {
                 if (point.type !== 'email') return false;

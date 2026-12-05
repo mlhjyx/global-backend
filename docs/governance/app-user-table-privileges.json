@@ -179,7 +179,7 @@
       "SELECT"
     ],
     "deletion_binding_review": [
-      "INSERT"
+      "SELECT"
     ],
     "deletion_receipt": [
       "INSERT",

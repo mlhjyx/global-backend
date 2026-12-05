@@ -156,6 +156,7 @@ export interface DecisionMakerContact {
   personalData: true; // 具名人一律个人数据 → 下游合规门（GDPR lawful basis）前置
   sourcePage: string;
   contentHash: string;
+  observationRef?: string;
   parserVersion: string;
 }
 
@@ -230,7 +231,7 @@ export class DecisionMakerProvider {
     if (!selection.pages.length && !hasPeopleText(selection.homeText)) return [];
 
     // 2) 逐页抓取 + LLM 抽取分类，按人名去重合并
-    const dedup = new Map<string, DecisionMakerContact>();
+    const observations: DecisionMakerContact[] = [];
     const peopleToolCtx: ToolContext = {
       ...this.toolCtx(ctx, 'contact.find_decision_makers'),
       purpose: ['discovery', 'enrichment'],
@@ -254,7 +255,7 @@ export class DecisionMakerProvider {
                     is_target_role: roleCls.isTargetRole,
                   };
                 });
-              this.mergePeople(dedup, statutory, disclosure.url, disclosure.html, company, STATUTORY_PARSER_VERSION);
+              this.collectPeople(observations, statutory, disclosure.url, disclosure.html, company, STATUTORY_PARSER_VERSION);
             }
           }
           continue;
@@ -263,7 +264,7 @@ export class DecisionMakerProvider {
         if (!hasPeopleText(text)) continue;
 
         const people = await this.extract(page.url, text, ctx, sellerContext, company);
-        this.mergePeople(dedup, people, page.url, text, company);
+        this.collectPeople(observations, people, page.url, text, company);
       }
     } catch (error) {
       if (!isContactSourceTimeout(error, ctx.signal)) throw error;
@@ -272,21 +273,20 @@ export class DecisionMakerProvider {
     // Gesellschafter 只在首页团队区块出现，Impressum 反倒没有具名人）。选定的人物页
     // 一个人都没抽到时，抽取已抓到的首页文本本身。
     const homeText = selection.homeText;
-    if (!ctx.signal?.aborted && dedup.size === 0 && hasPeopleText(homeText)) {
+    if (!ctx.signal?.aborted && observations.length === 0 && hasPeopleText(homeText)) {
       const pageText = homeText.slice(0, 30_000);
       const people = await this.extract(selection.homeUrl, pageText, ctx, sellerContext, company);
-      this.mergePeople(dedup, people, selection.homeUrl, pageText, company);
+      this.collectPeople(observations, people, selection.homeUrl, pageText, company);
     }
-    const out = [...dedup.values()];
     this.log(
-      `✓ ${company.domain}: ${out.length} named people (${out.filter((p) => p.isTargetRole).length} target-role)`,
+      `✓ ${company.domain}: ${observations.length} named observations (${observations.filter((p) => p.isTargetRole).length} target-role)`,
     );
-    return out.slice(0, MAX_CONTACTS_PER_DISCOVERY_ADAPTER);
+    return observations.slice(0, MAX_CONTACTS_PER_DISCOVERY_ADAPTER);
   }
 
-  /** 把一页的抽取结果并入去重表：姓名归一化键；后到者只补缺邮箱/电话。 */
-  private mergePeople(
-    dedup: Map<string, DecisionMakerContact>,
+  /** 保留每一页的独立观测。身份判定在持久化事务内执行。 */
+  private collectPeople(
+    observations: DecisionMakerContact[],
     people: ExtractedPerson[],
     sourcePage: string,
     text: string,
@@ -339,22 +339,7 @@ export class DecisionMakerProvider {
       const effectiveBuyingRole = p.buying_role || deterministicRole.buyingRole;
       const effectiveSeniority = p.seniority || deterministicRole.seniority;
       const effectiveDepartment = p.department || deterministicRole.department || undefined;
-      const key = name.toLowerCase().replace(/\s+/g, ' ');
-      if (dedup.has(key)) {
-        const ex = dedup.get(key)!;
-        if (!ex.email && email) {
-          ex.email = email;
-          ex.emailSourcePage = sourcePage;
-        }
-        if (!ex.phone && p.phone) ex.phone = p.phone;
-        if (!ex.title && cleanedTitle) ex.title = cleanedTitle;
-        if (!ex.department && effectiveDepartment) ex.department = effectiveDepartment;
-        if (!ex.buyingRole && effectiveBuyingRole) ex.buyingRole = effectiveBuyingRole;
-        if (!ex.seniority && effectiveSeniority) ex.seniority = effectiveSeniority;
-        if (!ex.isTargetRole && effectiveTargetRole) ex.isTargetRole = true;
-        continue;
-      }
-      dedup.set(key, {
+      observations.push({
         fullName: name,
         title: cleanedTitle,
         email,
@@ -367,6 +352,7 @@ export class DecisionMakerProvider {
         personalData: true,
         sourcePage,
         contentHash,
+        observationRef: JSON.stringify([sourcePage, contentHash, parserVersion, index]),
         parserVersion,
       });
     }
@@ -569,6 +555,7 @@ export class DecisionMakerProvider {
 
   static toContactRecords(people: DecisionMakerContact[]): ContactDiscoveryResult['contacts'] {
     return people.slice(0, MAX_CONTACTS_PER_DISCOVERY_ADAPTER).map((p) => ({
+      observationRef: p.observationRef,
       externalId: `${p.sourcePage}#${p.fullName.toLowerCase().replace(/\s+/g, '-')}`,
       fullName: p.fullName,
       title: p.title,
