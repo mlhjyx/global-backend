@@ -1,3 +1,4 @@
+import { evidenceBlocksEnabled, formatPageEvidence, type PageEvidence } from '../../adapters/page-evidence-blocks';
 import { STREAMING_L1_STRONG_MIN_FALLBACK_MS } from '../../execution-limits/streaming-l1-limits';
 import { WebsiteDeadline } from './fetch-deadline';
 import { INSTALLATION_CHANNEL_EVIDENCE, installationChannelEnabled, profileBuyerSegments, SEGMENT_EVIDENCE } from '../buyer-segments';
@@ -61,6 +62,7 @@ export interface FitV3CompanyEvidence {
   readonly title: string | null;
   readonly metaDescription: string | null;
   readonly visibleText: string;
+  readonly pageEvidence?: PageEvidence;
   readonly channelsSummary: string;
   readonly salesCitations?: readonly import('./fit-evidence').FitCitation[];
   readonly jsonLdSummary?: string | null;
@@ -305,17 +307,18 @@ export function buildFitV3SystemPrompt(icp: FitV3IcpContext, taskDescription = '
 
 /** 仅包含单家候选企业不可信网页事实的 user 提示词（与稳定 system 前缀彻底解耦）。 */
 export function buildFitV3UserPrompt(company: FitV3CompanyEvidence, salesPages: readonly SalesProofPage[] = []): string {
-  const safeBody = scrubPiiKeepingTaxIds(company.visibleText).slice(0, 8_000);
+  const evidence = evidenceBlocksEnabled() ? company.pageEvidence : undefined;
+  const safeBody = evidence ? formatPageEvidence(evidence, 800, true) : scrubPiiKeepingTaxIds(company.visibleText).slice(0, 8_000);
   const untrustedPayload = JSON.stringify(
     {
       name: company.name,
       domain: company.domain,
       country: company.country,
       industry: company.industry,
-      title: company.title,
-      meta_description: company.metaDescription,
+      title: evidence ? undefined : company.title,
+      meta_description: evidence ? undefined : company.metaDescription,
       channels_summary: company.channelsSummary,
-      ...(company.jsonLdSummary ? { json_ld: company.jsonLdSummary } : {}),
+      ...(!evidence && company.jsonLdSummary ? { json_ld: company.jsonLdSummary } : {}),
       ...(company.manufacturerEvidence
         ? {
             manufacturer_evidence: {
@@ -354,14 +357,21 @@ function canonicalSalesText(text: string): string {
   return text.normalize('NFKC').replace(/\s+/gu, ' ').trim();
 }
 
+export function formatSalesProofText(page: CompanyOverviewPage): string {
+  const blocks = evidenceBlocksEnabled() ? page.pageEvidence?.blocks : undefined;
+  const source = blocks ? [...new Set(blocks.filter(({ kind }) => kind === 'product' || kind === 'distribution')
+    .map(({ text }) => text))].join('\n') : page.text;
+  return scrubPiiKeepingTaxIds(source).normalize('NFKC').split(/[\r\n]+/u)
+    .map(canonicalSalesText).filter(Boolean).join('\n').slice(0, 8_000);
+}
+
 function prepareSalesProofPages(company: FitV3CompanyEvidence): SalesProofPage[] {
   const pages = [...(company.salesPages ?? []), ...(company.overviewPage ? [company.overviewPage] : [])];
   const distinct = new Map<string, SalesProofPage>();
   for (const page of pages) {
     if (distinct.has(page.url) || !companyWebsiteSource(page.url, company.domain) ||
         !Number.isFinite(Date.parse(page.fetchedAt))) continue;
-    const text = scrubPiiKeepingTaxIds(page.text).normalize('NFKC').split(/[\r\n]+/u)
-      .map(canonicalSalesText).filter(Boolean).join('\n').slice(0, 8_000);
+    const text = formatSalesProofText(page);
     if (text.length < 20) continue;
     distinct.set(page.url, { url: page.url, text, fetchedAt: page.fetchedAt,
       originalHash: salesPageHash(page.text) });

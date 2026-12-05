@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { sanitizeEvidenceUrl } from "../../common/evidence-ref";
 import type { Tool } from "../../tools/tool-contract";
 import { parseArtifactExpectedFacts } from "./artifact-expected-facts";
-import { normalizeArtifactPageText } from "./artifact-page-text";
+import { normalizeArtifactPageText, normalizeSellerWebsiteArtifactText } from "./artifact-page-text";
 import { invalidGenericOperationArtifact as invalid } from "./artifact.types";
 import {
   parseContactEmailFindPayload,
@@ -73,8 +73,12 @@ function isHtmlBody(value: string): boolean {
 
 function crawl4aiFetchPayload(input: unknown, data: unknown): ArtifactPayload {
   const source = record(data);
-  const text = normalizeArtifactPageText(stringField(source.text));
   const url = persistableUrl(source.url ?? record(input).url);
+  const rawText = stringField(source.text);
+  const sellerEvidence = input && typeof input === 'object' && !Array.isArray(input) &&
+    (input as Readonly<Record<string, unknown>>).sellerEvidence === 1;
+  const text = sellerEvidence
+    ? normalizeSellerWebsiteArtifactText(rawText, url) : normalizeArtifactPageText(rawText);
   const contentHash = shortHash(text);
   return {
     body: text,

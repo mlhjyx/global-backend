@@ -1,10 +1,12 @@
+import { captureSellerPublicContactSection } from './seller-public-contact-channels';
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import { sitemapEvidenceUrl } from './sitemap-navigation';
 import { assessStaticPage, canonicalPageUrl, navigationHintsFor, RENDER_REASON } from './static-page-evidence';
+import { extractPageEvidenceBlocks, formatPageEvidence, publicEvidencePageTitle, publicEvidenceSourceUrl, PAGE_EVIDENCE_PARSER_VERSION, type PageEvidence } from './page-evidence-blocks';
 import type { PublicHttpScope } from './public-http-pool';
 import { recordAcquisitionCacheUse } from "../runtime/acquisition-call-observation";
-import { COMPANY_NAVIGATION_RECIPE, type CompanyNavigationCapture, type CompanyNavigationRecipe } from './company-navigation';
+import { COMPANY_NAVIGATION_RECIPE, PAGE_EVIDENCE_CACHE_RECIPE, SELLER_WEBSITE_EVIDENCE_RECIPE, SELLER_WEBSITE_NAVIGATION_RECIPE, isPageEvidenceRecipe, type CompanyNavigationCapture, type CompanyNavigationRecipe } from './company-navigation';
 import {
   buildPdfMarkdownPage,
   DOCLING_PDF_PARSER_VERSION,
@@ -52,6 +54,7 @@ export const HTTP_FIRST_UA =
 export const DEFAULT_HTTP_FIRST_MIN_CHARS = 200;
 const NAVIGATION_PARSER_VERSION = 'http-first/4';
 export function httpFirstParserVersion(page: HttpFirstPage, exact: boolean): string {
+  if (!exact && page.parserVersion === PAGE_EVIDENCE_PARSER_VERSION) return PAGE_EVIDENCE_PARSER_VERSION;
   if (!exact && page.parserVersion === DOCLING_PDF_PARSER_VERSION) {
     return DOCLING_PDF_PARSER_VERSION;
   }
@@ -99,7 +102,8 @@ export interface HttpFirstPage {
   /** 命中缓存时标记来源（304 条件复用或 6h 新鲜期免出网）；普通抓取不带此字段。 */
   fromCache?: "conditional-304" | "fresh-ttl";
   /** Only fixed non-default recipes (navigation / Docling PDF) are tagged; legacy pages keep their original shape. */
-  parserVersion?: typeof NAVIGATION_PARSER_VERSION | typeof DOCLING_PDF_PARSER_VERSION;
+  parserVersion?: typeof NAVIGATION_PARSER_VERSION | typeof DOCLING_PDF_PARSER_VERSION | typeof PAGE_EVIDENCE_PARSER_VERSION;
+  evidence?: PageEvidence;
 }
 
 /** 缓存端口（PR-B）：未过期行为唯一可复用来源；实现负责 TTL 与过期过滤。 */
@@ -161,6 +165,8 @@ function isCrossOriginRedirect(initialUrl: string, finalUrl: string | undefined)
 }
 
 export interface HttpFirstOptions {
+  /** Internal seller and directory DOM projection. */
+  evidenceBlocks?: true;
   /** Server-side projection, called before Readability can mutate this response's DOM. */
   inspectDocument?: (document: Document, canonicalUrl: string, hintFor: ReturnType<typeof navigationHintsFor>) => void;
   /** Site-level evidence reads only. Exact page consumers leave this unset. */
@@ -378,7 +384,10 @@ function extractionSettings(options: HttpFirstOptions) {
         options.exactUrl === true &&
         typeof options.captureProfileText === "function"),
     minChars: options.minChars ?? defaultMinChars(),
-    cacheRecipe: !options.exactUrl && typeof options.captureNavigation === "function"
+    cacheRecipe: !options.exactUrl && options.evidenceBlocks
+      ? options.navigationRecipe === SELLER_WEBSITE_NAVIGATION_RECIPE
+        ? SELLER_WEBSITE_EVIDENCE_RECIPE : PAGE_EVIDENCE_CACHE_RECIPE
+      : !options.exactUrl && typeof options.captureNavigation === "function"
       ? options.navigationRecipe ?? COMPANY_NAVIGATION_RECIPE : undefined,
   };
 }
@@ -414,10 +423,27 @@ function projectStaticHtml(html: string, options: HttpFirstOptions, minChars: nu
     return null;
   }
   options.onRawHtml?.(html);
-  if (options.inspectDocument) {
+  if (options.inspectDocument || options.evidenceBlocks) {
     const { document } = parseHTML(html);
     const dom = document as unknown as Document;
-    options.inspectDocument(dom, canonicalUrl, navigationHintsFor(dom, canonicalUrl));
+    const evidence = options.evidenceBlocks && !options.exactUrl
+      ? extractPageEvidenceBlocks(dom, canonicalUrl, new Date((options.nowMs ?? Date.now)()).toISOString())
+      : undefined;
+    options.inspectDocument?.(dom, canonicalUrl, navigationHintsFor(dom, canonicalUrl));
+    if (evidence) {
+      if (assessment.decision !== RENDER_REASON && publicEvidenceSourceUrl(canonicalUrl)) {
+        const body = formatPageEvidence(evidence, 850, true);
+        const navigation = options.captureNavigation?.(dom, context.companyUrl, canonicalUrl) ?? '';
+        if (!body && !navigation && !assessment.visible.trim()) return null;
+        const contactSection = options.navigationRecipe === SELLER_WEBSITE_NAVIGATION_RECIPE
+          ? captureSellerPublicContactSection(dom, canonicalUrl) : '';
+        const markdown = ['## Website evidence v1', body, contactSection,
+          navigation && `## Page navigation\n${navigation}`].filter(Boolean).join('\n\n');
+        return { canonicalUrl, title: publicEvidencePageTitle(dom.title), markdown, evidence,
+          parserVersion: PAGE_EVIDENCE_PARSER_VERSION, contentHash: createHash('sha256').update(markdown).digest('hex') };
+      }
+      if (assessment.decision !== RENDER_REASON) return null;
+    }
   }
   if (!options.exactUrl && assessment.decision === RENDER_REASON) {
     options.onStaticDecision?.(RENDER_REASON, canonicalUrl);
@@ -439,11 +465,13 @@ export function extractHttpFirstPageFromHtml(
     companyUrl?: string;
     minChars?: number;
     captureNavigation?: CompanyNavigationCapture;
+    navigationRecipe?: CompanyNavigationRecipe;
+    evidenceBlocks?: true;
   } = {},
 ): HttpFirstPage | null {
   try {
     const minChars = options.minChars ?? defaultMinChars();
-    return projectStaticHtml(html, { captureNavigation: options.captureNavigation }, minChars,
+    return projectStaticHtml(html, { captureNavigation: options.captureNavigation, navigationRecipe: options.navigationRecipe, evidenceBlocks: options.evidenceBlocks }, minChars,
       { companyUrl: options.companyUrl ?? pageUrl, pageUrl });
 
   } catch {
@@ -456,7 +484,19 @@ function cachedPage(
   url: string,
   recipe?: CompanyNavigationRecipe,
   fromCache: "conditional-304" | "fresh-ttl" = "conditional-304",
-): HttpFirstPage {
+): HttpFirstPage | null {
+  if (isPageEvidenceRecipe(recipe)) {
+    try {
+      const parsed = JSON.parse(cached.markdown) as HttpFirstPage;
+      const sourceUrl = publicEvidenceSourceUrl(url);
+      if (parsed.parserVersion !== PAGE_EVIDENCE_PARSER_VERSION ||
+          !sourceUrl || parsed.canonicalUrl !== sourceUrl || typeof parsed.markdown !== 'string' ||
+          parsed.contentHash !== cached.contentHash || !Array.isArray(parsed.evidence?.blocks)) return null;
+      return { ...parsed, canonicalUrl: canonicalPageUrl(url), fromCache };
+    } catch {
+      return null;
+    }
+  }
   return {
     markdown: cached.markdown,
     canonicalUrl: canonicalPageUrl(url),
@@ -559,6 +599,7 @@ export async function fetchPageHttpFirst(
   if (cache) {
     try {
       cached = await readCache(cache, url, cacheRecipe);
+      if (cached && isPageEvidenceRecipe(cacheRecipe) && !cachedPage(cached, url, cacheRecipe)) cached = null;
     } catch {
       cached = null;
     }
@@ -602,18 +643,26 @@ export async function fetchPageHttpFirst(
     try {
       const cacheMaxChars =
         options.cacheMaxChars ?? DEFAULT_HTTP_FIRST_CACHE_MAX_CHARS;
-      const cachedMarkdown = page.markdown.slice(0, cacheMaxChars);
-      await writeCache(cache, url, {
-        markdown: cachedMarkdown,
-        contentHash:
-          cachedMarkdown === page.markdown
-            ? page.contentHash
-            : createHash("sha256")
-                .update(cachedMarkdown, "utf8")
-                .digest("hex"),
-        etag: fetched.etag ?? null,
-        lastModified: fetched.lastModified ?? null,
-      }, cacheRecipe);
+      if (isPageEvidenceRecipe(cacheRecipe)) {
+        const serialized = JSON.stringify({ ...page, canonicalUrl: publicEvidenceSourceUrl(url) });
+        if (page.parserVersion === PAGE_EVIDENCE_PARSER_VERSION && serialized.length <= cacheMaxChars) {
+          await writeCache(cache, url, { markdown: serialized, contentHash: page.contentHash,
+            etag: fetched.etag ?? null, lastModified: fetched.lastModified ?? null }, cacheRecipe);
+        }
+      } else {
+        const cachedMarkdown = page.markdown.slice(0, cacheMaxChars);
+        await writeCache(cache, url, {
+          markdown: cachedMarkdown,
+          contentHash:
+            cachedMarkdown === page.markdown
+              ? page.contentHash
+              : createHash("sha256")
+                  .update(cachedMarkdown, "utf8")
+                  .digest("hex"),
+          etag: fetched.etag ?? null,
+          lastModified: fetched.lastModified ?? null,
+        }, cacheRecipe);
+      }
     } catch {
       // 缓存写失败不影响本次抓取结果。
     }

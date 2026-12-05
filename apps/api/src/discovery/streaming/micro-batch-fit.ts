@@ -1,3 +1,4 @@
+import { evidenceBlocksEnabled, formatPageEvidence, PAGE_EVIDENCE_PARSER_VERSION } from '../../adapters/page-evidence-blocks';
 import {
   STREAMING_L1_QUICK_PRIMARY_MS,
   STREAMING_L1_STRONG_PRIMARY_MS, STREAMING_L1_STRONG_TOTAL_MS,
@@ -36,6 +37,7 @@ import {
   type FitV3CompanyEvidence,
   type FitV3IcpContext,
   type FitV3Result,
+  formatSalesProofText,
 } from './fit-v3';
 import {
   canonicalizeForHash,
@@ -220,12 +222,19 @@ function fitCacheFactHash(candidate: MicroBatchFitCandidate): string {
   // Cover all fast/strong inputs, including evidence outside the first sales statements.
   // Exclude collection time and generated run/company IDs, which do not affect the verdict.
   const raw = candidate.rawEvidence;
+  const useBlocks = evidenceBlocksEnabled();
+  const versioned = useBlocks && (raw?.pageEvidence || raw?.overviewPage?.pageEvidence ||
+    raw?.salesPages?.some(page => page.pageEvidence));
+  const proofPage = (page: NonNullable<typeof raw>['overviewPage']) => page && ({
+    url: page.url, text: page.text,
+    ...(useBlocks && page.pageEvidence ? { evidenceText: formatSalesProofText(page) } : {}),
+  });
   return createHash('sha256').update(JSON.stringify(canonicalizeForHash({
-    version: 'fit-evidence-v10', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
+    version: versioned ? PAGE_EVIDENCE_PARSER_VERSION : 'fit-evidence-v10', fact: candidate.profile.factVersionHash, domain: candidate.profile.domain,
     fast: buildMicroBatchFitUserPrompt([{ ...candidate, currentEvidence: [], historicalEvidence: [] }]),
-    strong: raw && { ...raw, id: undefined, overviewPage: raw.overviewPage && {
-      url: raw.overviewPage.url, text: raw.overviewPage.text,
-    }, salesPages: raw.salesPages?.map(({ url, text }) => ({ url, text })),
+    strong: raw && { ...raw, id: undefined,
+    pageEvidence: useBlocks && raw.pageEvidence ? formatPageEvidence(raw.pageEvidence, 800, true) : undefined,
+    overviewPage: proofPage(raw.overviewPage), salesPages: raw.salesPages?.map(proofPage),
     websiteProductFacts: raw.websiteProductFacts?.map(({ product, url }) => ({ product, url })) },
     page: candidate.page && [candidate.page.url, candidate.page.pageHash],
     basis: candidate.basis, identityConflict: Boolean(candidate.identityConflict), limit: candidate.evidenceLimit,
@@ -250,7 +259,10 @@ export function buildMicroBatchFitUserPrompt(
       industry: p.industry ?? null,
       extracted_trade_role: p.tradeRole,
       verified_sales_citations: citationsFor(candidate).map(({source, url, quote, products}) => ({ source, url, quote, products })),
-      website_sales_excerpts: candidate.evidenceLimit ? [] : resaleEvidence(candidate),
+      website_sales_excerpts: candidate.evidenceLimit || (evidenceBlocksEnabled() && candidate.rawEvidence?.pageEvidence)
+        ? [] : resaleEvidence(candidate),
+      ...(evidenceBlocksEnabled() && candidate.rawEvidence?.pageEvidence && !candidate.evidenceLimit
+        ? { website_evidence: formatPageEvidence(candidate.rawEvidence.pageEvidence, 320) } : {}),
       ...(candidate.evidenceLimit ? { evidence_source: candidate.evidenceLimit,
         fallback_evidence: scrubModelInputText(candidate.rawEvidence?.visibleText ?? '').slice(0, 1000) } : {}),
       own_manufacturing: p.ownManufacturing ?? null,
@@ -365,7 +377,8 @@ export function buildStrongFitEvidence(candidate: MicroBatchFitCandidate): FitV3
   ].filter(Boolean);
   if (candidate.rawEvidence) return {
     ...candidate.rawEvidence,
-    visibleText: [textParts.join('\n'), candidate.rawEvidence.visibleText].join('\n'),
+    visibleText: evidenceBlocksEnabled() && candidate.rawEvidence.pageEvidence ? textParts.join('\n') :
+      [textParts.join('\n'), candidate.rawEvidence.visibleText].join('\n'),
   };
   return {
     id: candidate.companyId,

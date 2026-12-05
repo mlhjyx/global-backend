@@ -1,3 +1,4 @@
+import { evidenceBlocksEnabled, evidenceFromAdmittedHtml, type PageEvidence, type PageEvidenceBlock } from '../../adapters/page-evidence-blocks';
 import { EgressBlockedError } from '../../adapters/url-guard';
 import { remainingFetchBudget, withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
 import { readWebsiteIdentity, type WebsiteIdentity } from './qualification-evidence';
@@ -84,6 +85,7 @@ export interface StreamingCompanyExtraction {
   readonly title: string | null;
   readonly metaDescription: string | null;
   readonly visibleText: string;
+  readonly pageEvidence?: PageEvidence;
   readonly websiteIdentity?: WebsiteIdentity;
   /** A first-party HTTP capture for the optional company overview. */
   readonly overviewPage?: CompanyOverviewPage;
@@ -500,6 +502,7 @@ export async function fetchSalesEvidencePage(input: ExtractCompanyWebsiteStreami
   const excerpt = companyPage === 'about' ? extractCompanyAboutText(text) : extractSalesPageText(text);
   return {
     url: finalUrl, text: excerpt, fetchedAt,
+    ...(evidenceBlocksEnabled() ? { pageEvidence: evidenceFromAdmittedHtml(text, finalUrl, fetchedAt) } : {}),
     links: readSalesPageLinks(text, finalUrl, companyPage === 'home'),
     legalText: boundBuyerLegalText(websiteLegalText(text)),
     title: extractTitle(text) ?? undefined,
@@ -645,7 +648,7 @@ export async function extractCompanyWebsiteStreaming(
 ): Promise<StreamingCompanyExtraction> {
   if (input.singleflight && !input.skipSingleflight) {
     const outcome = await input.singleflight.run(
-      input.domain,
+      evidenceBlocksEnabled() ? `${input.domain}:evidence-v1` : input.domain,
       () => extractCompanyWebsiteStreamingDirect(input),
       { isValidResult: isValidStreamingExtractionResult, workspaceId: input.workspaceId, signal: input.signal },
     );
@@ -725,6 +728,19 @@ async function extractCompanyWebsiteStreamingDirect(
     initialUrl,
   );
   const homeText = extractVisibleBodyText(home.html);
+  const useEvidence = evidenceBlocksEnabled();
+  const pageEvidence = { blocks: [] as PageEvidenceBlock[], omitted: { product: 0, distribution: 0, legal: 0, contact: 0 }, body: '' };
+  const collectEvidence = (page: PageFetchOutcome, homepage = false) => {
+    if (!useEvidence || !isCompanyWebsitePageUrl(page.finalUrl, input.domain)) return;
+    const next = evidenceFromAdmittedHtml(page.html, page.finalUrl, page.fetchedAt ?? new Date().toISOString());
+    pageEvidence.blocks.push(...next.blocks);
+    for (const kind of Object.keys(pageEvidence.omitted) as (keyof PageEvidence['omitted'])[]) {
+      pageEvidence.omitted[kind] += next.omitted[kind];
+    }
+    if (homepage) pageEvidence.body = next.body;
+  };
+  collectEvidence(home, true);
+
   const identityPages = isCompanyWebsitePageUrl(home.finalUrl, input.domain) ? [websiteLegalText(home.html)] : [];
   const buyerPages: import('./buyer-qualification').BuyerWebsitePage[] = [];
   const keepBuyerPage = (page: PageFetchOutcome, legalText: string, isHome = false) => {
@@ -796,6 +812,7 @@ async function extractCompanyWebsiteStreamingDirect(
       const legalText = websiteLegalText(contact.html);
       identityPages.push(legalText);
       keepBuyerPage(contact, legalText);
+      collectEvidence(contact);
       if (contactText) {
         combinedText = `${combinedText}\n\n[CONTACT_PAGE]\n${contactText}`.slice(0, MAX_COMBINED_TEXT_CHARS);
       }
@@ -837,6 +854,7 @@ async function extractCompanyWebsiteStreamingDirect(
       const legalText = websiteLegalText(statutory.html);
       identityPages.push(legalText);
       keepBuyerPage(statutory, legalText);
+      collectEvidence(statutory);
       statutoryDirectors = mergeUniqueDirectors(
         statutoryDirectors,
         extractStatutoryDirectorsFromHtml(statutory.html, statutory.finalUrl),
@@ -867,7 +885,10 @@ async function extractCompanyWebsiteStreamingDirect(
       const page = await optionalPage(link.href, 'identity:' + link.hostname, false);
       if (!page?.html || !isCompanyWebsitePageUrl(page.finalUrl, link.hostname)) continue;
       const legalText = websiteLegalText(page.html);
-      if (link === sameSiteTerms) keepBuyerPage(page, legalText);
+      if (link === sameSiteTerms) {
+        keepBuyerPage(page, legalText);
+        collectEvidence(page);
+      }
       const extra = readWebsiteIdentity(legalText);
       if (!extra.registrationNumbers.length) continue;
       identity = { ...identity, registrationNumbers: extra.registrationNumbers,
@@ -888,6 +909,7 @@ async function extractCompanyWebsiteStreamingDirect(
     title: homeChannels.title,
     metaDescription: homeChannels.metaDescription,
     visibleText: combinedText,
+    ...(useEvidence ? { pageEvidence } : {}),
     websiteIdentity: identity,
     ...(buyerPages.length ? { buyerPages } : {}),
     ...(!home.secondaryPage && home.method === 'raw_http' && home.fetchedAt && companyWebsiteSource(home.finalUrl, input.domain)

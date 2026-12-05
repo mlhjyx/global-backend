@@ -1,3 +1,4 @@
+import { ToolPolicyDenied } from './tool-policy-denied';
 import { recordAcquisitionCacheUse } from "../runtime/acquisition-call-observation";
 import { PublicHttpScope } from '../adapters/public-http-pool';
 import { canonicalPageUrl, evidenceRenderEnabled, RENDER_REASON } from '../adapters/static-page-evidence';
@@ -6,6 +7,7 @@ import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages
 import { cfRenderEmailGuard } from '../discovery/impressum/cf-render-email-guard';
 import { captureCompanyContactNavigation } from '../adapters/company-contact-navigation';
 import { COMPANY_NAVIGATION_RECIPE, SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
+import { PAGE_EVIDENCE_PARSER_VERSION, publicEvidenceSourceUrl } from '../adapters/page-evidence-blocks';
 import { captureSellerWebsiteNavigation } from '../adapters/seller-website-navigation';
 import { captureManufacturerProfileText } from "./manufacturer-profile-capture";
 import { manufacturerProfileCaptureKey } from "../adapters/manufacturer-profile-text";
@@ -38,16 +40,18 @@ import {
   SearxCategory,
 } from "../adapters/searxng";
 import { recordSearxngCooldownError } from "../adapters/searxng-fallback";
-import { crawlUrl } from "../adapters/web-crawler";
+import { crawlHtml, crawlUrl } from "../adapters/web-crawler";
 import {
   extractPdfMarkdownWithDocling,
   fetchPdfViaDocling,
   PdfNotRenderableError,
   type PdfMarkdownExtractor,
 } from "../adapters/docling-pdf-fetch";
+import { normalizeSellerWebsiteArtifactText } from '../durable-results/artifact/artifact-page-text';
 import { isPdfDocumentUrl } from "../adapters/pdf-url-guard";
 import {
   fetchPageHttpFirst,
+  extractHttpFirstPageFromHtml,
   readAdmittedPage,
   freshCachedPage,
   HTTP_FIRST_TIMEOUT_MS,
@@ -464,6 +468,7 @@ function personProfileSearxResults(results: readonly SearxResult[]): SearxngSear
  *  （名录列表页 60k vs 普通页 40k——复审抓到统一 40k 令 directory 抽取静默丢 1/3 上下文）。 */
 export interface Crawl4aiFetchToolDependencies {
   crawlUrl: typeof crawlUrl;
+  crawlHtml?: typeof crawlHtml;
   isAllowedByRobots: typeof isAllowedByRobots;
   /** HTTP-first 正文抓取（测试注入点）；默认走受治理的 fetchPageHttpFirst。 */
   fetchHttpFirst?: typeof fetchPageHttpFirst;
@@ -475,7 +480,7 @@ export interface Crawl4aiFetchToolDependencies {
   urlContentCache?: HttpFirstCachePort;
 }
 
-type Crawl4aiFetchInput = { url: string; contactCacheOnly?: true | 'fresh'; maxChars?: number; exactHtml?: true; profileTextRevision?: "manufacturer-profile/v1"; sellerHomepage?: true };
+type Crawl4aiFetchInput = { url: string; contactCacheOnly?: true | 'fresh'; maxChars?: number; exactHtml?: true; profileTextRevision?: "manufacturer-profile/v1"; sellerHomepage?: true; sellerEvidence?: 1 };
 type Crawl4aiFetchOutput = { url: string; text: string; contentHash: string };
 
 function emptyCrawl4aiFetchResult(url: string, degraded = false): ToolResult<Crawl4aiFetchOutput> {
@@ -534,16 +539,21 @@ function httpFirstCrawlResult(input: Crawl4aiFetchInput, page: HttpFirstPage, ca
   if (input.profileTextRevision && page.markdown.length > maxChars) {
     return { data: { url: input.url, text: "", contentHash: "" }, costCents: 0 };
   }
-  const text = page.markdown.slice(0, maxChars);
+  const versioned = page.parserVersion === PAGE_EVIDENCE_PARSER_VERSION;
+  const url = page.canonicalUrl ?? input.url;
+  const evidenceUrl = versioned ? publicEvidenceSourceUrl(url) : url;
+  if (!evidenceUrl) return emptyCrawl4aiFetchResult(input.url);
+  const text = versioned
+    ? normalizeSellerWebsiteArtifactText(page.markdown.slice(0, maxChars), evidenceUrl) : page.markdown.slice(0, maxChars);
   if (Buffer.byteLength(text, "utf8") > MAX_CRAWL4AI_FETCH_ARTIFACT_BYTES) {
     throw new Error("CRAWL4AI_FETCH_RESULT_TOO_LARGE");
   }
   const contentHash = hash(text);
   return {
-    data: { url: page.canonicalUrl ?? input.url, text, contentHash },
+    data: { url: evidenceUrl, text, contentHash },
     costCents: 0,
     provenance: {
-      sourceUrl: page.canonicalUrl ?? input.url,
+      sourceUrl: evidenceUrl,
       fetchedAt: new Date().toISOString(),
       contentHash,
       parserVersion: httpFirstParserVersion(page, input.exactHtml === true),
@@ -587,7 +597,7 @@ export function createCrawl4aiFetchTool(
       accepts: ["domain"],
     },
     idempotencyKey: (i) =>
-      `crawl4ai.fetch:${hash(i.url)}:${Math.min(i.maxChars ?? 40_000, 100_000)}${i.exactHtml === true ? ":exact-html" : ""}${manufacturerProfileCaptureKey(i)}${i.sellerHomepage ? ":seller-homepage-v2" : ""}${i.contactCacheOnly === "fresh" ? ":contact-fresh-only" : i.contactCacheOnly ? ":contact-cache-only" : ""}`,
+      `crawl4ai.fetch:${hash(i.url)}:${Math.min(i.maxChars ?? 40_000, 100_000)}${i.exactHtml === true ? ":exact-html" : ""}${manufacturerProfileCaptureKey(i)}${i.sellerHomepage ? ":seller-homepage-v2" : ""}${i.sellerEvidence === 1 ? `:${PAGE_EVIDENCE_PARSER_VERSION}` : ""}${i.contactCacheOnly === "fresh" ? ":contact-fresh-only" : i.contactCacheOnly ? ":contact-cache-only" : ""}`,
     durableResultStrategy: {
       kind: "artifact_reference",
       schema: "crawl4ai-fetch/v1",
@@ -597,7 +607,8 @@ export function createCrawl4aiFetchTool(
       ttlSeconds: 86_400,
     },
     durableReplayResult: (result) => {
-      const text = normalizeEvidenceText(result.data.text);
+      const evidence = result.provenance?.parserVersion === PAGE_EVIDENCE_PARSER_VERSION;
+      const text = evidence ? normalizeSellerWebsiteArtifactText(result.data.text, result.data.url) : normalizeEvidenceText(result.data.text);
       const url = sanitizeEvidenceUrl(result.data.url);
       if (!url) return null;
       if (Buffer.byteLength(text, "utf8") > MAX_CRAWL4AI_FETCH_ARTIFACT_BYTES)
@@ -621,7 +632,7 @@ export function createCrawl4aiFetchTool(
     healthCheck: async () => ({ healthy: true, detail: "crawl4ai" }),
     discoveryV3SingleWireTimeoutMs: HTTP_FIRST_TIMEOUT_MS,
     executeDiscoveryV3: async (input, ctx) => {
-      if (input.sellerHomepage) throw new Error('SELLER_HOMEPAGE_CRAWL_CONTEXT_INVALID');
+      if (input.sellerHomepage || input.sellerEvidence !== undefined) throw new Error('SELLER_HOMEPAGE_CRAWL_CONTEXT_INVALID');
       manufacturerProfileCaptureKey(input);
       const empty = { data: { url: input.url, text: "", contentHash: "" }, costCents: 0, degraded: true };
       if (!ctx.checkDiscoveryV3Robots) throw new Error("DISCOVERY_V3_ROBOTS_FENCE_UNAVAILABLE");
@@ -668,6 +679,10 @@ export function createCrawl4aiFetchTool(
     },
     execute: async (input, ctx) => {
       manufacturerProfileCaptureKey(input);
+      if (input.sellerEvidence !== undefined &&
+          (input.sellerEvidence !== 1 || !input.sellerHomepage || input.contactCacheOnly)) {
+        throw new Error('SELLER_HOMEPAGE_CRAWL_CONTEXT_INVALID');
+      }
       if (input.sellerHomepage && (ctx.taskContractId !== 'company_understanding.extract_claims' ||
           input.exactHtml || input.profileTextRevision)) {
         throw new Error('SELLER_HOMEPAGE_CRAWL_CONTEXT_INVALID');
@@ -727,6 +742,7 @@ export function createCrawl4aiFetchTool(
             navigationRecipe: SELLER_WEBSITE_NAVIGATION_RECIPE,
           } : { captureNavigation: captureCompanyContactNavigation }),
           ...(exact ? { exactUrl: true } : {}),
+          ...(input.sellerEvidence === 1 ? { evidenceBlocks: true as const } : {}),
           get sitemapRoots() {
             return !input.sellerHomepage && ctx.taskContractId === 'discovery.classify_trade_role' &&
               new URL(input.url).pathname === '/' ? sitemapRoots : undefined;
@@ -768,6 +784,9 @@ export function createCrawl4aiFetchTool(
         if (gateFailure) throw gateFailure.error;
         ctx.signal?.throwIfAborted();
         if (result?.kind === 'denied' && result.cause) throw result.cause;
+        if (input.sellerEvidence === 1 && result?.kind === 'denied') {
+          throw new ToolPolicyDenied('crawl4ai.fetch', result.reason === 'robots' ? 'ROBOTS_DISALLOWED' : 'PUBLIC_PAGE_DENIED');
+        }
         if (pdfNotRenderable) return emptyCrawl4aiFetchResult(input.url, true);
         if (result?.kind === 'error') throw new Error(`public_page_${result.reason}${result.status ? '_'+result.status : ''}`);
         if (result?.kind === 'page') return httpFirstCrawlResult(input, { ...result.page, canonicalUrl: result.canonicalUrl }, Boolean(cache));
@@ -783,6 +802,32 @@ export function createCrawl4aiFetchTool(
         return emptyCrawl4aiFetchResult(input.url);
       }
       console.log(`[crawl4ai.fetch] render reason=${RENDER_REASON}`);
+      if (input.sellerEvidence === 1) {
+        const limit = AbortSignal.timeout(17_000);
+        const signal = ctx.signal ? AbortSignal.any([ctx.signal, limit]) : limit;
+        let rendered: Awaited<ReturnType<typeof crawlHtml>>;
+        try {
+          rendered = await (dependencies.crawlHtml ?? crawlHtml)(
+            renderUrl, () => assertToolExternalActionAuthorized(ctx), undefined,
+            ctx.beforePhysicalWire, undefined, ctx.workspaceId, undefined,
+            { waitUntil: 'domcontentloaded' }, signal,
+          );
+          signal.throwIfAborted();
+        } catch (error) {
+          ctx.signal?.throwIfAborted();
+          if (limit.aborted || isDegradableWorkspaceCrawlTimeout(error, ctx)) {
+            return emptyCrawl4aiFetchResult(input.url, true);
+          }
+          throw error;
+        }
+        if (canonicalPageUrl(rendered.url) !== canonicalPageUrl(renderUrl)) return emptyCrawl4aiFetchResult(input.url);
+        const html = cfRenderEmailGuard(rawHtmlBaseline)?.apply(rendered.html, new Set()) ?? rendered.html;
+        const page = extractHttpFirstPageFromHtml(html, renderUrl, {
+          companyUrl: input.url, captureNavigation: captureSellerWebsiteNavigation,
+          navigationRecipe: SELLER_WEBSITE_NAVIGATION_RECIPE, evidenceBlocks: true,
+        });
+        return page ? httpFirstCrawlResult(input, page, false) : emptyCrawl4aiFetchResult(input.url);
+      }
       const invokeRender = () =>
         dependencies.crawlUrl(
           renderUrl,

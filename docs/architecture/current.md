@@ -59,10 +59,12 @@ PostgreSQL（pgvector + FORCE RLS）   原生 Temporal（default 命名空间）
 
 | kind | 含义与消费方式 |
 |---|---|
-| `page` | `page.markdown` 和内容指纹来自已准入页面。需要证据块或会员链接时传 `inspectDocument(document, canonicalUrl, hintFor)`；此模式直接取得同一响应的 DOM 并跳过文本缓存。`hintFor(anchor)` 只返回 `sourceUrl` 和 `targetUrl`，跟随外链须发起新的准入。 |
+| `page` | `page.markdown` 和内容指纹来自已准入页面。传 `evidenceBlocks: true` 可取得四类证据块。会员链接使用 `inspectDocument(document, canonicalUrl, hintFor)` 读取同一响应的 DOM，此模式跳过文本缓存。`hintFor(anchor)` 只返回 `sourceUrl` 和 `targetUrl`，跟随外链须发起新的准入。 |
 | `empty` | `no_evidence`、`unsupported_type` 或 `not_found`。404/410 带源状态码。明确 JS 壳且缺证据时才带 `renderReason: "js_shell_missing_evidence"`。 |
 | `denied` | 原因包括 `robots`、`policy`、`http_denied`、`waf`、`egress_blocked`、`redirect_scope` 或 `invalid_url`。停止该目标，非法输入的 `canonicalUrl` 为 `null`。 |
 | `error` | `timeout`、`network`、`upstream_5xx` 或 `http_status`。保留已有草稿和名录游标，按上层预算决定退避；源站返回 HTTP 状态时附 `status`。 |
+
+需要预读四类证据或接入名录时，参见[官网证据块与建档首稿](../backend/page-evidence-and-home-draft.md)。
 | `cancelled` | 调用方已撤销，停止后继读取。 |
 
 渲染使用经过鉴权的 `/engine/v2/crawl`，旧镜像缺少此路径时请求失败。浏览器执行 JavaScript，主文档仅限核准种子 URL。同 origin 的必要 GET 资源须通过有效 robots 规则和钉扎代理；跨 origin、后续文档导航、iframe、WebSocket 及重定向子请求被拦截。声明 Crawl-delay 的站点仅开放已经过节流的种子读取。HTML 和 Markdown 使用同一份经过状态与最终 URL 检查的页面。引擎租户缓存承担跨请求的正文复用。[客户端](../../apps/api/src/adapters/web-crawler.ts) · [渲染网络准入](../../infra/crawl4ai/render_network.py)

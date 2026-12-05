@@ -1,3 +1,7 @@
+import { SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
+import { readSellerPublicContacts } from '../adapters/seller-public-contact-channels';
+import { createHash } from 'node:crypto';
+import type { Prisma } from '@prisma/client';
 import { collectAcquisitionCalls, observationDomain, recordAcquisitionDeadline } from '../runtime/acquisition-call-observation';
 import { readCustomerCommand, withCustomerCommand } from './customer-command.repository';
 import type { CustomerCommand } from './customer-command';
@@ -10,7 +14,19 @@ import {
 } from '../model-gateway/untrusted-content';
 import { getTask } from '../ai-tasks/task-registry';
 import type { CrawlHtmlResult, CrawlResult } from '../adapters/web-crawler';
-import { isHttpFirstFatalError } from '../adapters/http-first-fetch';
+import { captureSellerWebsiteNavigation } from '../adapters/seller-website-navigation';
+import { evidenceBlocksEnabled, publicEvidenceSourceUrl } from '../adapters/page-evidence-blocks';
+import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
+import { persistVersionedWebsiteClaims } from '../company/website-claim-persistence';
+import { lockCompanyProfile } from '../company/understanding-state';
+import {
+  HOME_DRAFT_SOURCE_PREFIX,
+  WEBSITE_PROGRESS_SOURCE_PREFIX,
+  sellerWebsiteModelText,
+  websiteDraftQuotes,
+  type WebsiteProgressPage,
+} from '../company/understanding-website-draft';
+import { extractHttpFirstPageFromHtml, isHttpFirstFatalError } from '../adapters/http-first-fetch';
 import { extractHomepageMarkdown, hasHomepageBody } from '../company/understanding-homepage';
 import { describeWebsiteIndustry } from '../company/understanding-industry';
 import type { Crawl4aiRenderInput, HttpGetInput, HttpGetOutput } from '../tools/source-tools';
@@ -102,6 +118,7 @@ function attemptCorrelationId(): string | undefined {
 type UnderstandingAuthorityInput = Readonly<Partial<CustomerCommand> & {
   workspaceId: string;
   companyId: string;
+  evidenceVersion?: 1;
 }>;
 
 type InteractiveExtractionTiming = { deadlineAt?: number };
@@ -126,6 +143,7 @@ interface ExtractedOffering {
 export interface CrawledPage extends SellerWebsiteLink {
   text: string;
   durableReceipt?: DurableExecutionReceipt;
+  modelText?: string;
 }
 
 interface CatalogRenderResult {
@@ -228,6 +246,30 @@ export function createUnderstandingActivities(deps: {
   const requireCommand = (args: UnderstandingAuthorityInput & { website?: string }) =>
     readCustomerCommand(deps.prisma, args, 'CompanyProfileCreated');
 
+  const requireCurrentCommand = async (tx: Prisma.TransactionClient, args: UnderstandingAuthorityInput) => {
+    await lockCompanyProfile(tx, args.workspaceId, args.companyId);
+    const latest = await tx.outboxEvent.findFirst({
+      where: { workspaceId: args.workspaceId, aggregateId: args.companyId, eventType: 'CompanyProfileCreated' },
+      orderBy: { id: 'desc' },
+      select: { eventId: true },
+    });
+    const profile = await tx.companyProfile.findUnique({
+      where: { id: args.companyId }, select: { status: true, deletedAt: true, website: true },
+    });
+    if (latest?.eventId !== args.commandId || !profile || profile.deletedAt || profile.status === 'ACTIVE' ||
+        ('website' in args && args.website !== profile.website)) {
+      throw ApplicationFailure.nonRetryable('CUSTOMER_COMMAND_BINDING_INVALID', 'CUSTOMER_COMMAND_BINDING_INVALID');
+    }
+  };
+
+  const withUnderstandingWrite = <T>(args: UnderstandingAuthorityInput, write: (tx: Prisma.TransactionClient) => Promise<T>) =>
+    args.evidenceVersion === 1
+      ? withCustomerCommand(deps.prisma, args, 'CompanyProfileCreated', async tx => {
+        await requireCurrentCommand(tx, args);
+        return write(tx);
+      })
+      : deps.prisma.withWorkspace(args.workspaceId, write);
+
   const withCompanyAttempt = async <T>(
     args: UnderstandingAuthorityInput & { website?: string },
     execute: (attemptId: string) => Promise<T>,
@@ -267,12 +309,19 @@ export function createUnderstandingActivities(deps: {
 
   const crawlViaBroker = async (
     workspaceId: string, companyId: string, url: string, accountKey: string, captureNavigation: boolean,
-    signal?: AbortSignal,
+    signal?: AbortSignal, evidenceVersion?: 1,
   ): Promise<CrawledPage> => {
-    const result = await invokeCrawl<{ url: string; sellerHomepage?: true }, CrawlResult>(
-      'crawl4ai.fetch', { url, ...(captureNavigation ? { sellerHomepage: true } : {}) },
+    const result = await invokeCrawl<{ url: string; sellerHomepage?: true; sellerEvidence?: 1 }, CrawlResult>(
+      'crawl4ai.fetch', { url, ...(captureNavigation ? { sellerHomepage: true } : {}),
+        ...(evidenceVersion === 1 ? { sellerEvidence: 1 } : {}) },
       workspaceId, companyId, accountKey, signal,
     );
+    if (evidenceVersion === 1) {
+      // A versioned artifact can be replayed with transport provenance absent.
+      const text = result.data.text;
+      const modelText = sellerWebsiteModelText(text);
+      return { url: result.data.url, text, modelText, durableReceipt: result.durableReceipt };
+    }
     return { url, text: result.data.text, durableReceipt: result.durableReceipt };
   };
 
@@ -290,8 +339,14 @@ export function createUnderstandingActivities(deps: {
         args.workspaceId, args.companyId, accountKey, signal,
       );
       if (rendered.data.robotsBlocked) return { page: null, incomplete: true };
-      const text = extractHomepageMarkdown(rendered.data.html, page.url);
-      if (!hasHomepageBody(text)) return { page: null, incomplete: true };
+      const evidencePage = args.evidenceVersion === 1 ? extractHttpFirstPageFromHtml(rendered.data.html, page.url, {
+        captureNavigation: captureSellerWebsiteNavigation, navigationRecipe: SELLER_WEBSITE_NAVIGATION_RECIPE, evidenceBlocks: true,
+      }) : undefined;
+      const text = args.evidenceVersion === 1 ? evidencePage?.markdown ?? '' :
+        extractHomepageMarkdown(rendered.data.html, page.url);
+      if (args.evidenceVersion === 1 ? !sellerWebsiteModelText(text).trim() : !hasHomepageBody(text)) {
+        return { page: null, incomplete: true };
+      }
       if (!hasSellerCatalogProductLinks({ url: page.url, text })) {
         return { page: null, incomplete: false };
       }
@@ -300,6 +355,7 @@ export function createUnderstandingActivities(deps: {
           url: page.url,
           productRole: page.productRole,
           text: compactWorkflowPageText(text, maxChars).text,
+          ...(args.evidenceVersion === 1 ? { modelText: sellerWebsiteModelText(text) } : {}),
           ...(rendered.durableReceipt ? { durableReceipt: rendered.durableReceipt } : {}),
         },
         incomplete: false,
@@ -311,10 +367,16 @@ export function createUnderstandingActivities(deps: {
   };
 
   const fetchHomepage = async (
-    { workspaceId, companyId, website }: UnderstandingInput,
+    { workspaceId, companyId, website, evidenceVersion }: UnderstandingInput,
     accountKey: string,
     signal = activityCancellationSignal(),
   ): Promise<CrawledPage> => {
+    if (evidenceVersion === 1) {
+      const page = await crawlViaBroker(workspaceId, companyId, website, accountKey, true, signal, evidenceVersion);
+      if (page.modelText?.trim() || page.text.includes('## Page navigation\n')) return page;
+      signal?.throwIfAborted();
+      throw ApplicationFailure.nonRetryable('The homepage has no admitted website content', 'EMPTY_HOMEPAGE_CONTENT');
+    }
     const fetched = await invokeCrawl<{ url: string; sellerHomepage: true }, CrawlResult>(
       'crawl4ai.fetch', { url: website, sellerHomepage: true }, workspaceId, companyId, accountKey, signal,
     );
@@ -376,7 +438,7 @@ export function createUnderstandingActivities(deps: {
     accountKey: string,
     bounded: boolean,
   ): Promise<WebsiteProfileExtraction> => {
-    const contract = getTask('company_understanding.extract_profile');
+    const contract = getTask('company_understanding.extract_profile', args.evidenceVersion);
     const { model, signal, runtimeOptions } = websiteModelAttempt(contract, bounded, args.deadlineAt);
     const result = await executeStructuredTaskWithRuntime(
       deps.gateway,
@@ -393,6 +455,7 @@ export function createUnderstandingActivities(deps: {
         runId: accountKey,
         correlationId: attemptCorrelationId(),
         durableResultSchema: 'understanding-profile/v1',
+        ...(args.evidenceVersion === 1 ? { websiteEvidenceVersion: 1 as const } : {}),
       },
       { ...runtimeOptions, telemetry: deps.runtimeTelemetry },
     ).catch((error: unknown) => websiteModelFailure(error, signal, args.deadlineAt));
@@ -410,21 +473,27 @@ export function createUnderstandingActivities(deps: {
       await acknowledgeProfileNoop(args.workspaceId, args.companyId, durableReceipt);
       return;
     }
-    await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+    await withUnderstandingWrite(args, async (tx) => {
       await applyDomainAckConsumerTransaction({
         transaction: tx,
         producerId: 'company_understanding.extract_profile',
         receipt: durableReceipt,
         domainAckKey: args.companyId,
         domainRevision: durableReceipt?.resultDigest ?? '1',
-        apply: (transaction) => transaction.companyProfile.update({
-          where: { id: args.companyId },
-          data: {
-            version: { increment: 1 },
-            ...(profile.industry ? { industry: describeWebsiteIndustry(profile.industry, profile.businessActivity) } : {}),
-            ...(profile.summary ? { summary: profile.summary } : {}),
-          },
-        }),
+        apply: async (transaction) => {
+          const current = args.evidenceVersion === 1 ? await transaction.companyProfile.findUnique({
+            where: { id: args.companyId }, select: { industry: true, industryCode: true, summary: true },
+          }) : undefined;
+          return transaction.companyProfile.update({
+            where: { id: args.companyId },
+            data: {
+              version: { increment: 1 },
+              ...(profile.industry && !current?.industry && !current?.industryCode
+                ? { industry: describeWebsiteIndustry(profile.industry, profile.businessActivity) } : {}),
+              ...(profile.summary && !current?.summary ? { summary: profile.summary } : {}),
+            },
+          });
+        },
       });
     });
   };
@@ -433,9 +502,12 @@ export function createUnderstandingActivities(deps: {
     async setStatus(args: UnderstandingAuthorityInput & {
       status: 'ENRICHING' | 'REVIEW' | 'ACTIVE';
       partial?: boolean;
-    }): Promise<void> {
-      await withCustomerCommand(deps.prisma, args, 'CompanyProfileCreated', (tx) =>
-        tx.companyProfile.update({
+    }): Promise<void | 1> {
+      const evidenceVersion = args.evidenceVersion ??
+        (args.status === 'ENRICHING' && evidenceBlocksEnabled() ? 1 : undefined);
+      await withCustomerCommand(deps.prisma, args, 'CompanyProfileCreated', async (tx) => {
+        if (evidenceVersion === 1) await requireCurrentCommand(tx, args);
+        await tx.companyProfile.update({
           where: { id: args.companyId },
           data: {
             status: args.status,
@@ -448,8 +520,38 @@ export function createUnderstandingActivities(deps: {
               ? { understandingFailedAt: null, understandingLastError: null, understandingPartial: false }
               : {}),
           },
-        }),
-      );
+        });
+      });
+      if (args.status === 'ENRICHING' && evidenceVersion === 1) return 1;
+    },
+
+    async persistWebsiteHomeDraft(args: UnderstandingInput & { page: CrawledPage }): Promise<boolean> {
+      if (args.evidenceVersion !== 1) return false;
+      const { page } = args;
+      const quotes = websiteDraftQuotes(page.modelText ?? '');
+      const sourceUrl = publicEvidenceSourceUrl(page.url);
+      if (!quotes.length || !sourceUrl || !isCompanyWebsitePageUrl(sourceUrl, new URL(args.website).hostname)) return false;
+      return withUnderstandingWrite(args, async tx => {
+        const claims = quotes.map(quote => ({ type: 'company_fact', statement: quote, evidence: quote, confidence: 1 }));
+        const result = await persistVersionedWebsiteClaims(tx, args, [{ url: sourceUrl, claims }], { draft: true });
+        return result.citations > 0;
+      });
+    },
+
+    async persistWebsiteProgress(args: UnderstandingInput & { pages: WebsiteProgressPage[] }): Promise<void> {
+      if (args.evidenceVersion !== 1) return;
+      await withUnderstandingWrite(args, async tx => {
+        for (const page of args.pages) {
+          const urlHash = createHash('sha256').update(page.url).digest('hex').slice(0, 24);
+          const ingestKey = `${WEBSITE_PROGRESS_SOURCE_PREFIX}${args.commandId}:${urlHash}`;
+          await tx.knowledgeSource.upsert({
+            where: { companyId_ingestKey: { companyId: args.companyId, ingestKey } },
+            update: { status: page.status },
+            create: { workspaceId: args.workspaceId, companyId: args.companyId, ingestKey,
+              type: 'website_progress', uri: page.url, status: page.status },
+          });
+        }
+      });
     },
 
     /**
@@ -460,6 +562,7 @@ export function createUnderstandingActivities(deps: {
     async recordUnderstandingFailure(args: UnderstandingAuthorityInput & {
       companyId: string;
       failure: UnderstandingFailure;
+      website?: string;
     }): Promise<void> {
       const label = understandingFailureLabel(args.failure);
       if (label === null) {
@@ -470,6 +573,24 @@ export function createUnderstandingActivities(deps: {
       }
       // Reserve one connection for both authorization and the status write.
       await withCustomerCommand(deps.prisma, args, 'CompanyProfileCreated', async (tx) => {
+        if (args.evidenceVersion === 1) {
+          await requireCurrentCommand(tx, args);
+          const saved = await tx.knowledgeSource.findUnique({
+            where: { companyId_ingestKey: { companyId: args.companyId, ingestKey: `${HOME_DRAFT_SOURCE_PREFIX}${args.commandId}` } },
+            select: { id: true },
+          });
+          if (saved) {
+            await tx.companyProfile.update({
+              where: { id: args.companyId },
+              data: {
+                status: args.failure.errorType === 'CancelledFailure' ? 'DRAFT' : 'REVIEW',
+                understandingPartial: true, version: { increment: 1 },
+                understandingFailedAt: new Date(), understandingLastError: label,
+              },
+            });
+            return;
+          }
+        }
         await tx.companyProfile.update({
           where: { id: args.companyId },
           data: {
@@ -492,8 +613,9 @@ export function createUnderstandingActivities(deps: {
           .catch((error: unknown) => websiteDeadlineFailure(error, signal, args.deadlineAt));
         const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
         return {
-          url: args.website,
+          url: args.evidenceVersion === 1 ? crawled.url : args.website,
           text: compactWorkflowPageText(crawled.text, maxChars).text,
+          ...(crawled.modelText !== undefined ? { modelText: crawled.modelText } : {}),
           ...(crawled.durableReceipt
             ? { durableReceipt: crawled.durableReceipt }
             : {}),
@@ -520,8 +642,8 @@ export function createUnderstandingActivities(deps: {
       return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
         const signal = websiteDeadlineSignal(args.deadlineAt);
         try {
-          const { url, text, durableReceipt } = await crawlViaBroker(
-            args.workspaceId, args.companyId, args.link.url, accountKey, true, signal,
+          const { url, text, durableReceipt, modelText } = await crawlViaBroker(
+            args.workspaceId, args.companyId, args.link.url, accountKey, true, signal, args.evidenceVersion,
           );
           if (!text.trim()) return null;
           const maxChars = Math.min(MAX_PAGE_CHARS, resolveTemporalHistoryTextMaxChars());
@@ -529,6 +651,7 @@ export function createUnderstandingActivities(deps: {
             url,
             text: compactWorkflowPageText(text, maxChars).text,
             ...(args.link.productRole ? { productRole: args.link.productRole } : {}),
+            ...(modelText !== undefined ? { modelText } : {}),
             ...(durableReceipt ? { durableReceipt } : {}),
           };
         } catch (error) {
@@ -637,7 +760,7 @@ export function createUnderstandingActivities(deps: {
       durableReceipt?: DurableExecutionReceipt;
     }> {
       return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
-        const contract = getTask('company_understanding.extract_claims');
+        const contract = getTask('company_understanding.extract_claims', args.evidenceVersion);
         const { model, signal, runtimeOptions } = websiteModelAttempt(contract, Boolean(args.sourceUrl), args.deadlineAt);
         const result = await executeSkillWithRuntime(
           deps.skills ?? STATIC_SKILL_RESOLVER,
@@ -656,6 +779,7 @@ export function createUnderstandingActivities(deps: {
             runId: accountKey,
             correlationId: attemptCorrelationId(),
             durableResultSchema: 'understanding-claims/v1',
+            ...(args.evidenceVersion === 1 ? { websiteEvidenceVersion: 1 as const } : {}),
           },
           { ...runtimeOptions, telemetry: deps.runtimeTelemetry },
         ).catch((error: unknown) => websiteModelFailure(error, signal, args.deadlineAt));
@@ -705,7 +829,7 @@ export function createUnderstandingActivities(deps: {
       durableReceipt?: DurableExecutionReceipt;
     }> {
       return withActivityHeartbeat(websiteActivityHeartbeat(args), () => withCompanyAttempt(args, async (accountKey) => {
-        const contract = getTask('company_understanding.extract_offerings');
+        const contract = getTask('company_understanding.extract_offerings', args.evidenceVersion);
         const { model, signal, runtimeOptions } = websiteModelAttempt(contract, Boolean(args.guided), args.deadlineAt);
         const result = await executeSkillWithRuntime(
           deps.skills ?? STATIC_SKILL_RESOLVER,
@@ -724,6 +848,7 @@ export function createUnderstandingActivities(deps: {
             runId: accountKey,
             correlationId: attemptCorrelationId(),
             durableResultSchema: 'understanding-offerings/v1',
+            ...(args.evidenceVersion === 1 ? { websiteEvidenceVersion: 1 as const } : {}),
           },
           { ...runtimeOptions, telemetry: deps.runtimeTelemetry },
         ).catch((error: unknown) => websiteModelFailure(error, signal, args.deadlineAt));
@@ -758,7 +883,7 @@ export function createUnderstandingActivities(deps: {
       // 每页的 source+claims 在同一事务里原子落库，ingestKey = runId+页URL；
       // 已存在则整页跳过。
       const runId = Context.current().info.workflowExecution?.runId ?? Context.current().info.activityId;
-      const claimCount = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      const claimCount = await withUnderstandingWrite(args, async (tx) => {
         const result = await applyDomainAckConsumerTransactions({
           transaction: tx,
           acknowledgements: args.pages.flatMap((page) => [
@@ -776,6 +901,25 @@ export function createUnderstandingActivities(deps: {
             }] : []),
           ]),
           apply: async (transaction) => {
+        if (args.evidenceVersion === 1) {
+          const pages = args.pages.flatMap(page => {
+            const sourceUrl = publicEvidenceSourceUrl(page.url);
+            return sourceUrl ? [{ url: sourceUrl, claims: page.claims }] : [];
+          });
+          const result = await persistVersionedWebsiteClaims(transaction, args, pages, {
+            runId, similarity: jaccard,
+            onConflict: async (claimId, rivalId, claimType) => {
+              await transaction.knowledgeConflict.create({ data: {
+                workspaceId: args.workspaceId, companyId: args.companyId, claimAId: rivalId, claimBId: claimId, claimType,
+              } });
+              await transaction.outboxEvent.create({ data: {
+                workspaceId: args.workspaceId, eventType: 'KnowledgeConflictDetected', aggregateType: 'CompanyProfile',
+                aggregateId: args.companyId, payload: { claimAId: rivalId, claimBId: claimId, type: claimType },
+              } });
+            },
+          });
+          return result.created;
+        }
         let appliedClaimCount = 0;
         // KNW-004 冲突检测的对照集：本公司既有（其他来源/往次运行）的有效 Claim
         const priorClaims = await transaction.claim.findMany({
@@ -892,7 +1036,7 @@ export function createUnderstandingActivities(deps: {
           }
         }
       }
-      const offeringCount = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      const offeringCount = await withUnderstandingWrite(args, async (tx) => {
         const result = await applyDomainAckConsumerTransactions({
           transaction: tx,
           acknowledgements: args.pages.flatMap((page) => [
@@ -911,14 +1055,17 @@ export function createUnderstandingActivities(deps: {
           const names = [...merged.values()].map((o) => o.name);
           const existing = await transaction.offering.findMany({
             where: { companyId: args.companyId, name: { in: names } },
-            select: { name: true, attributes: true },
+            select: { name: true, attributes: true, ...(args.evidenceVersion === 1 ? { source: true } : {}) },
           });
           const markers = new Map<string, OfferingSelectionMarker>();
+          const protectedNames = new Set<string>();
           for (const row of existing) {
             const marker = readSelectionMarker(row.attributes);
             if (marker) markers.set(row.name, marker);
+            if (marker?.selectedByUser || row.source === 'manual' || row.source === 'onboarding') protectedNames.add(row.name);
           }
           for (const o of merged.values()) {
+          if (args.evidenceVersion === 1 && protectedNames.has(o.name)) continue;
           const attributes = mergeSelectionMarker(o.attributes, markers.get(o.name));
           await transaction.offering.upsert({
             where: { companyId_name: { companyId: args.companyId, name: o.name } },
@@ -961,8 +1108,14 @@ export function createUnderstandingActivities(deps: {
       args: UnderstandingInput & { pages: CrawledPage[] },
     ): Promise<{ contactCount: number }> {
       await requireCommand(args);
-      const contacts = extractPublicContacts(args.pages);
-      const contactCount = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      const contacts = args.evidenceVersion === 1
+        ? [...new Map(args.pages.flatMap(page => {
+          const sourceUrl = publicEvidenceSourceUrl(page.url);
+          return sourceUrl && isCompanyWebsitePageUrl(sourceUrl, new URL(args.website).hostname)
+            ? readSellerPublicContacts(page.text, sourceUrl) : [];
+        }).map(contact => [`${contact.type}:${contact.value.toLowerCase()}`, contact])).values()].slice(0, 30)
+        : extractPublicContacts(args.pages);
+      const contactCount = await withUnderstandingWrite(args, async (tx) => {
         const result = await applyDomainAckConsumerTransactions({
           transaction: tx,
           acknowledgements: args.pages.flatMap((page) =>
@@ -973,6 +1126,7 @@ export function createUnderstandingActivities(deps: {
               domainRevision: page.durableReceipt.resultDigest,
             }] : []),
           apply: async (transaction) => {
+            if (args.evidenceVersion === 1 && !contacts.length) return 0;
             await transaction.companyProfile.update({
               where: { id: args.companyId },
               data: { publicContacts: contacts as never, version: { increment: 1 } },

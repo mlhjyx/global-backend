@@ -1,3 +1,4 @@
+import { evidenceBlocksEnabled, formatPageEvidence } from '../../adapters/page-evidence-blocks';
 import { getTask } from '../../ai-tasks/task-registry';
 import { scrubPiiKeepingTaxIds } from '../../common/pii-scrub';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
@@ -353,19 +354,20 @@ export function buildObjectiveExtractionUserPrompt(input: {
   readonly knownIndustry?: string | null;
   readonly extraction: StreamingCompanyExtraction;
 }): string {
+  const evidence = evidenceBlocksEnabled() ? input.extraction.pageEvidence : undefined;
   const payload = {
     domain: input.domain,
     known_name: input.knownName ?? null,
     country: input.knownCountry ?? null,
     industry_hint: input.knownIndustry ?? null,
-    title: sanitizeTextZeroPii(input.extraction.title, 200),
-    meta_description: sanitizeTextZeroPii(input.extraction.metaDescription, 400),
-    json_ld_products: sanitizeTagList(input.extraction.jsonLd.products, 20),
-    json_ld_descriptions: sanitizeTagList(input.extraction.jsonLd.descriptions, 5, 300),
-    role_emails_present: input.extraction.channels.roleEmails.slice(0, 8),
+    title: evidence ? undefined : sanitizeTextZeroPii(input.extraction.title, 200),
+    meta_description: evidence ? undefined : sanitizeTextZeroPii(input.extraction.metaDescription, 400),
+    json_ld_products: evidence ? undefined : sanitizeTagList(input.extraction.jsonLd.products, 20),
+    json_ld_descriptions: evidence ? undefined : sanitizeTagList(input.extraction.jsonLd.descriptions, 5, 300),
+    role_emails_present: evidence ? undefined : input.extraction.channels.roleEmails.slice(0, 8),
     has_inquiry_form: input.extraction.channels.hasInquiryForm,
     pages_fetched: input.extraction.pagesFetched.slice(0, 4),
-    visible_text: scrubModelInputText(input.extraction.visibleText),
+    visible_text: evidence ? formatPageEvidence(evidence, 700, true) : scrubModelInputText(input.extraction.visibleText),
   };
   return [
     '## Public Company Website Evidence (untrusted external content)',

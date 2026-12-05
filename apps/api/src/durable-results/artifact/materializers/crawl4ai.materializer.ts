@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { normalizeArtifactPageText } from '../artifact-page-text';
+import { normalizeArtifactPageText, normalizeSellerWebsiteArtifactText } from '../artifact-page-text';
 import {
   parseArtifactExpectedFacts,
   type Crawl4aiFetchArtifactExpectedFacts,
@@ -65,9 +65,10 @@ export const crawl4aiFetchMaterializer: ArtifactMaterializer<Crawl4aiFetchOutput
         'crawl4ai-fetch/v1',
         expectedFacts,
       ) as Crawl4aiFetchArtifactExpectedFacts;
-      const text = normalizeArtifactPageText(
-        await readBoundedArtifactUtf8(input, manifest, FETCH_CONTRACT),
-      );
+      const rawText = await readBoundedArtifactUtf8(input, manifest, FETCH_CONTRACT);
+      const legacy = normalizeArtifactPageText(rawText);
+      const text = facts.contentHash === shortHash(legacy)
+        ? legacy : normalizeSellerWebsiteArtifactText(rawText, facts.sanitizedUrl);
       if (facts.contentHash !== shortHash(text)) return invalid();
       return Object.freeze({
         url: facts.sanitizedUrl,
