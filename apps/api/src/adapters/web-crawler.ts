@@ -9,6 +9,7 @@
  * every answer is a mihomo fake IP (198.18/15, or fdfe:dcba:9876::/64 with IPv6 on); the
  * broad allow-internal switch is forbidden.
  */
+import { renderRobotsHeader } from "./robots";
 import { remainingFetchBudget } from "../discovery/streaming/fetch-deadline";
 import { randomUUID } from "node:crypto";
 import { acquisitionFailure, observationDomain, startAcquisitionCall } from "../runtime/acquisition-call-observation";
@@ -104,13 +105,13 @@ export function renderDelaySeconds(env: NodeJS.ProcessEnv = process.env): number
 
 /**
  * 页面缓存模式：env `CRAWLER_CACHE_MODE`（ENABLED|BYPASS|READ_ONLY|WRITE_ONLY|DISABLED），
- * 默认 ENABLED。换抓取配置（如渲染参数）时手动设 BYPASS 验证一次。
+ * 默认 BYPASS。换抓取配置（如渲染参数）时手动设 BYPASS 验证一次。
  */
 export function renderCacheMode(env: NodeJS.ProcessEnv = process.env): string {
   const value = (env.CRAWLER_CACHE_MODE ?? "").trim().toUpperCase();
   return ["ENABLED", "BYPASS", "READ_ONLY", "WRITE_ONLY", "DISABLED"].includes(value)
     ? value
-    : "ENABLED";
+    : "BYPASS";
 }
 
 /**
@@ -128,14 +129,6 @@ export function pageTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
   const ceiling = CRAWL4AI_REQUEST_TIMEOUT_MS - 5_000;
   return Math.min(ceiling, Math.max(5_000, Math.round(parsed)));
 }
-/**
- * Crawl4AI `POST /md` filter mode (`schemas.MarkdownRequest.f: FilterType.RAW`).
- * Explicit `raw` disables Crawl4AI's default `fit` (PruningContentFilterLXML /
- * Readability pruning), which otherwise drops `<footer>` blocks carrying EU VAT
- * / Italian P.IVA identifiers and company contact signals.
- */
-export const CRAWL4AI_MD_FILTER_MODE = "raw" as const;
-
 function renderServiceTimedOut(message: unknown): boolean {
   return typeof message === "string" && /(?:timeout|timed out)/iu.test(message.slice(0, 512));
 }
@@ -156,71 +149,10 @@ export async function crawlUrl(
   signal?: AbortSignal,
   budgetMs = CRAWL4AI_REQUEST_TIMEOUT_MS,
 ): Promise<CrawlResult> {
-  signal?.throwIfAborted();
-  const budget = remainingFetchBudget(signal, Math.min(CRAWL4AI_REQUEST_TIMEOUT_MS, Math.max(1, budgetMs)));
-  const deadline = performance.now() + budget;
-  const timeout = AbortSignal.timeout(budget);
-  const callerSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  await authorizeExternalAction?.();
-  const target = await resolveUrl(url);
-  const base = process.env.CRAWLER_URL ?? "http://localhost:11235";
-  const token = process.env.CRAWLER_TOKEN ?? "";
-  let finish: ReturnType<typeof startAcquisitionCall>;
-  const executePhysicalWire = async (wireSignal?: AbortSignal) => {
-    callerSignal.throwIfAborted();
-    await authorizeExternalAction?.();
-    await beforePhysicalWire?.();
-    callerSignal.throwIfAborted();
-    wireSignal?.throwIfAborted();
-    finish = startAcquisitionCall('render', 'crawl4ai/md', observationDomain(target.url.hostname));
-    try {
-      const res = await fetch(`${base}/md`, {
-        method: "POST",
-        redirect: "error",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Engine-Render-Id": randomUUID(),
-          "X-Engine-Render-Budget-Ms": String(Math.max(1, Math.floor(deadline - performance.now()))),
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({
-          url: target.url.toString(),
-          f: CRAWL4AI_MD_FILTER_MODE,
-        }),
-        signal: wireSignal ? AbortSignal.any([callerSignal, wireSignal]) : callerSignal,
-      });
-      const responseBytes = await readFetchResponseBodyBounded(
-        res,
-        PLATFORM_JSON_TRANSPORT_RESPONSE_MAX_BYTES,
-        "CRAWL4AI_RESPONSE_TOO_LARGE",
-      );
-      return { res, responseBytes };
-    } catch (error) {
-      finish?.(acquisitionFailure(error, timeout.aborted ? timeout : signal?.aborted ? signal : wireSignal));
-      finish = undefined;
-      throw error;
-    }
-  };
-  const { res, responseBytes } = await semaphore.withTenantSlot(
-    workspaceId,
-    () =>
-      dispatchPhysicalWire
-        ? dispatchPhysicalWire(executePhysicalWire)
-        : executePhysicalWire(),
-    callerSignal,
-  );
-  try {
-    if (!res.ok) throw new Error(`crawler ${res.status}`);
-    const json = decodeJsonBytes<{ markdown?: string; success?: boolean; error_message?: unknown }>(
-      responseBytes,
-      "CRAWL4AI_RESPONSE_INVALID",
-    );
-    finish?.(renderServiceTimedOut(json.error_message) ? 'timeout' : json.markdown ? 'ok' : 'empty', res.status);
-    return { url: target.url.toString(), text: json.markdown ?? "" };
-  } catch (error) {
-    finish?.(res.status === 504 || res.status === 524 ? 'timeout' : 'error', res.status);
-    throw error;
-  }
+  const result = await renderOne(url, authorizeExternalAction, resolveUrl, beforePhysicalWire, dispatchPhysicalWire,
+    workspaceId, semaphore, { waitUntil: 'networkidle' }, signal, budgetMs);
+  return { url: result.url, text: result.markdown };
+
 }
 
 /**
@@ -318,8 +250,18 @@ export async function crawlHtml(
   renderOptions?: CrawlHtmlRenderOptions,
   signal?: AbortSignal,
 ): Promise<CrawlHtmlResult> {
+  const result = await renderOne(url, authorizeExternalAction, resolveUrl, beforePhysicalWire,
+    dispatchPhysicalWire, workspaceId, semaphore, renderOptions, signal, CRAWL4AI_REQUEST_TIMEOUT_MS);
+  return { url: result.url, html: result.html, headers: result.headers };
+}
+
+async function renderOne(url: string, authorizeExternalAction: (() => Promise<void>) | undefined,
+  resolveUrl: PublicUrlResolver, beforePhysicalWire: (() => Promise<void>) | undefined,
+  dispatchPhysicalWire: DispatchPhysicalWire | undefined, workspaceId: string | undefined,
+  semaphore: TenantConcurrencySemaphore, renderOptions: CrawlHtmlRenderOptions | undefined,
+  signal: AbortSignal | undefined, budgetMs: number): Promise<CrawlHtmlResult & { markdown: string }> {
   signal?.throwIfAborted();
-  const budget = remainingFetchBudget(signal, CRAWL4AI_REQUEST_TIMEOUT_MS);
+  const budget = remainingFetchBudget(signal, Math.min(CRAWL4AI_REQUEST_TIMEOUT_MS, Math.max(1, budgetMs)));
   const deadline = performance.now() + budget;
   const timeout = AbortSignal.timeout(budget);
   const callerSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
@@ -337,11 +279,12 @@ export async function crawlHtml(
     wireSignal?.throwIfAborted();
     finish = startAcquisitionCall('render', 'crawl4ai/crawl', observationDomain(target.url.hostname));
     try {
-      const res = await fetch(`${base}/crawl`, {
+      const res = await fetch(`${base}/engine/v2/crawl`, {
         method: "POST",
         redirect: "error",
         headers: {
           "Content-Type": "application/json",
+          ...renderRobotsHeader(target.url.href),
           "X-Engine-Render-Id": randomUUID(),
           "X-Engine-Render-Budget-Ms": String(Math.max(1, Math.floor(deadline - performance.now()))),
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -379,7 +322,7 @@ export async function crawlHtml(
   try {
     if (!res.ok) throw new Error(`crawler ${res.status}`);
     const data = decodeJsonBytes<{
-      results?: { html?: string; success?: boolean; status_code?: number; redirected_status_code?: number; redirected_url?: string; error_message?: unknown; response_headers?: Record<string, string> }[];
+      results?: { markdown?: { raw_markdown?: string } | string; html?: string; success?: boolean; status_code?: number; redirected_status_code?: number; redirected_url?: string; error_message?: unknown; response_headers?: Record<string, string> }[];
       detail?: unknown;
     }>(responseBytes, "CRAWL4AI_RESPONSE_INVALID");
     if (Array.isArray(data.results) && data.results.length > 1) {
@@ -390,7 +333,11 @@ export async function crawlHtml(
     const status = r.redirected_status_code || r.status_code;
     const destinationChanged = r.redirected_url && new URL(r.redirected_url, target.url).href !== target.url.href;
     // Only return a document attributable to the admitted seed. A new URL needs a separate read.
-    const html = r.success === false || (status && status >= 400) || destinationChanged ? "" : r.html ?? "";
+    if (status && (status < 200 || status >= 300)) throw new Error(`crawler source ${status}`);
+    if (destinationChanged) throw new Error("CRAWL4AI_NAVIGATION_DENIED");
+    if (r.success === false) throw new Error(renderServiceTimedOut(r.error_message) ? "crawler 504" : "CRAWL4AI_SOURCE_FAILED");
+    const html = r.html ?? "";
+    const markdown = typeof r.markdown === "string" ? r.markdown : r.markdown?.raw_markdown ?? "";
     if (Buffer.byteLength(html, "utf8") > MAX_CRAWL4AI_RENDER_ARTIFACT_BYTES) {
       throw new Error("CRAWL4AI_RENDER_RESULT_TOO_LARGE");
     }
@@ -399,6 +346,7 @@ export async function crawlHtml(
       url: target.url.toString(),
       html,
       headers: r.response_headers ?? {},
+      markdown,
     };
   } catch (error) {
     finish?.(res.status === 504 || res.status === 524 ? 'timeout' : 'error', res.status);

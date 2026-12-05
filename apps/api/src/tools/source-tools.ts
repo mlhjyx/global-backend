@@ -305,7 +305,7 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
         resolvePublicHttpUrl(url, { dohCache: ctx.buyerWebsiteDohCache, signal: ctx.signal }) : undefined;
       const checkRobots = async (url: string) => {
         if (!(await isAllowedByRobots(url, {
-          resolve, reserveDelay: ctx.reserveRobotsDelay,
+          resolve, scope: !resolve && ctx.publicHttpScope?.workspaceId === ctx.workspaceId && ctx.publicHttpScope.purpose === ctx.taskContractId ? ctx.publicHttpScope : undefined, reserveDelay: ctx.reserveRobotsDelay,
           signal: ctx.signal, authorizeExternalAction: ctx.authorizeExternalAction,
           beforePhysicalWire: ctx.beforePhysicalWire, dispatchPhysicalWire: sourcePhysicalWire(ctx, "robots.public_http"),
         }))) throw new EgressBlockedError("robots_disallowed");

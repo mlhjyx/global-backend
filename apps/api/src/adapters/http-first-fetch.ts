@@ -1,3 +1,5 @@
+import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
+import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import { sitemapEvidenceUrl } from './sitemap-navigation';
 import { assessStaticPage, canonicalPageUrl, navigationHintsFor, RENDER_REASON } from './static-page-evidence';
 import type { PublicHttpScope } from './public-http-pool';
@@ -35,6 +37,7 @@ import TurndownService from "turndown";
 import {
   ExternalHttpActionDeniedError,
   isExternalHttpPhysicalWireDeniedError,
+  isPublicHttpTransportFailure,
   requestPublicHttp,
 } from "./guarded-http";
 import { EgressBlockedError } from "./url-guard";
@@ -47,7 +50,7 @@ export const HTTP_FIRST_UA =
 
 /** 可读正文最小字符数（低于此判为薄页 → 回落渲染）。env：HTTP_FIRST_MIN_CHARS。 */
 export const DEFAULT_HTTP_FIRST_MIN_CHARS = 200;
-const NAVIGATION_PARSER_VERSION = 'http-first/3';
+const NAVIGATION_PARSER_VERSION = 'http-first/4';
 export function httpFirstParserVersion(page: HttpFirstPage, exact: boolean): string {
   if (!exact && page.parserVersion === DOCLING_PDF_PARSER_VERSION) {
     return DOCLING_PDF_PARSER_VERSION;
@@ -162,6 +165,7 @@ export interface HttpFirstOptions {
   inspectDocument?: (document: Document, canonicalUrl: string, hintFor: ReturnType<typeof navigationHintsFor>) => void;
   /** Site-level evidence reads only. Exact page consumers leave this unset. */
   sitemapRoots?: readonly string[];
+  onHttpOutcome?: (outcome: PageHttpOutcome) => void;
   onResponseUrl?: (url: string) => void;
   onStaticDecision?: (decision: 'denied' | typeof RENDER_REASON, canonicalUrl: string) => void;
   /** Evidence mode: no redirects or cached text from the normal fetch path. */
@@ -262,6 +266,7 @@ function defaultFetchHtml(
               try {
                 if (await admitRedirect(next)) return;
               } catch (cause) {
+                if (cause instanceof EgressBlockedError) throw cause;
                 hooks?.signal?.throwIfAborted();
                 throw new ExternalHttpActionDeniedError({ cause });
               }
@@ -414,11 +419,11 @@ function projectStaticHtml(html: string, options: HttpFirstOptions, minChars: nu
     const dom = document as unknown as Document;
     options.inspectDocument(dom, canonicalUrl, navigationHintsFor(dom, canonicalUrl));
   }
-  const page = extractResponsePage(html, options, minChars, context);
-  if (!page && !options.exactUrl && assessment.decision === RENDER_REASON) {
+  if (!options.exactUrl && assessment.decision === RENDER_REASON) {
     options.onStaticDecision?.(RENDER_REASON, canonicalUrl);
     return null;
   }
+  const page = extractResponsePage(html, options, minChars, context);
   if (options.exactUrl) return page;
   const markdown = [page?.markdown ?? (assessment.decision === 'static' ? assessment.visible : ''), ...assessment.structured].filter(Boolean).join("\n\n");
   return markdown ? { ...page, ...(options.captureNavigation ? { parserVersion: NAVIGATION_PARSER_VERSION } : {}),
@@ -448,11 +453,13 @@ export function extractHttpFirstPageFromHtml(
 
 function cachedPage(
   cached: HttpFirstCachedPage,
+  url: string,
   recipe?: CompanyNavigationRecipe,
   fromCache: "conditional-304" | "fresh-ttl" = "conditional-304",
 ): HttpFirstPage {
   return {
     markdown: cached.markdown,
+    canonicalUrl: canonicalPageUrl(url),
     title: null,
     contentHash: cached.contentHash,
     fromCache,
@@ -464,6 +471,11 @@ function readCache(cache: HttpFirstCacheOptions, url: string, recipe?: CompanyNa
 }
 function writeCache(cache: HttpFirstCacheOptions, url: string, page: HttpFirstCacheWrite, recipe?: CompanyNavigationRecipe) {
   return recipe ? cache.port.put(cache.workspaceId, url, page, recipe) : cache.port.put(cache.workspaceId, url, page);
+}
+
+function isPageTimeout(error: unknown): boolean {
+  return error instanceof Error && (error.name === 'TimeoutError' || error.message === 'public_http_timeout' ||
+    error.message === 'L1_WEBSITE_DEADLINE' || (error as NodeJS.ErrnoException).code === 'ETIMEDOUT');
 }
 
 async function fetchHtmlSafely(
@@ -478,6 +490,7 @@ async function fetchHtmlSafely(
   } catch (error) {
     options.hooks?.signal?.throwIfAborted();
     if (options.hooks?.dispatchDiscoveryV3Wire || isHttpFirstFatalError(error)) throw error;
+    options.onHttpOutcome?.({ kind: 'error', reason: isPageTimeout(error) ? 'timeout' : 'network' });
     return null;
   }
 }
@@ -506,7 +519,10 @@ async function extractFetchedResponse(
     if (markdown) return buildPdfMarkdownPage(markdown, filename);
     throw new PdfNotRenderableError(targetUrl);
   }
-  if (!acceptsHtml(fetched.contentType, options.exactUrl)) return null;
+  if (!acceptsHtml(fetched.contentType, options.exactUrl)) {
+    options.onHttpOutcome?.({ kind: 'empty', reason: 'unsupported_type', status: fetched.status });
+    return null;
+  }
   try {
     const html = decodeHtml(fetched.body, fetched.contentType);
     return projectStaticHtml(html, options, minChars, responseContext(url, fetched));
@@ -517,6 +533,7 @@ async function extractFetchedResponse(
 
 export function freshCachedPage(
   cached: HttpFirstCachedPage | null,
+  url: string,
   options: HttpFirstOptions,
   cacheRecipe?: CompanyNavigationRecipe,
 ): HttpFirstPage | null {
@@ -524,7 +541,7 @@ export function freshCachedPage(
   const freshTtlMs = options.freshCacheTtlMs ?? defaultFreshCacheTtlMs();
   if (freshTtlMs <= 0) return null;
   if ((options.nowMs ?? Date.now)() - cached.fetchedAt.getTime() >= freshTtlMs) return null;
-  return cachedPage(cached, cacheRecipe, "fresh-ttl");
+  return cachedPage(cached, url, cacheRecipe, "fresh-ttl");
 }
 
 /**
@@ -546,7 +563,7 @@ export async function fetchPageHttpFirst(
       cached = null;
     }
   }
-  const freshHit = freshCachedPage(cached, options, cacheRecipe);
+  const freshHit = freshCachedPage(cached, url, options, cacheRecipe);
   if (freshHit) {
     recordAcquisitionCacheUse('http_first', url, true);
     logPageCacheState(url, "fresh-ttl");
@@ -566,14 +583,17 @@ export async function fetchPageHttpFirst(
   options.hooks?.signal?.throwIfAborted();
   if (fetched) options.onResponseUrl?.(canonicalPageUrl(fetched.finalUrl ?? url));
   if (fetched?.status && fetched.status !== 304 && (fetched.status < 200 || fetched.status >= 300)) {
-    if ([401, 403, 407, 429].includes(fetched.status)) options.onStaticDecision?.('denied', canonicalPageUrl(fetched.finalUrl ?? url));
+    const status = fetched.status;
+    if ([401, 403, 407, 429].includes(status)) options.onHttpOutcome?.({ kind: 'denied', reason: 'http_denied', status });
+    else if (status === 404 || status === 410) options.onHttpOutcome?.({ kind: 'empty', reason: 'not_found', status });
+    else options.onHttpOutcome?.({ kind: 'error', reason: status >= 500 ? 'upstream_5xx' : 'http_status', status });
     return null;
   }
   if (!fetched || (options.exactUrl && fetched.status !== 200)) return null;
   if (fetched.status === 304) {
     if (!cached || canonicalPageUrl(fetched.finalUrl ?? url) !== canonicalPageUrl(url)) return null;
     logPageCacheState(url, "conditional-304");
-    return cachedPage(cached, cacheRecipe);
+    return cachedPage(cached, url, cacheRecipe);
   }
   if (options.fetchHtml) await enforceRedirectRobots(url, fetched, options);
   const page = await extractFetchedResponse(url, fetched, options, minChars);
@@ -603,51 +623,79 @@ export async function fetchPageHttpFirst(
 }
 
 /** Navigation links observed by inspectDocument are hints; following one requires another admission. */
+type PageHttpOutcome =
+  | { kind: 'error'; reason: 'timeout' | 'network' | 'upstream_5xx' | 'http_status'; status?: number }
+  | { kind: 'empty'; reason: 'not_found' | 'unsupported_type' | 'no_evidence'; status?: number; renderReason?: typeof RENDER_REASON }
+  | { kind: 'denied'; reason: 'invalid_url' | 'robots' | 'policy' | 'http_denied' | 'waf' | 'egress_blocked' | 'redirect_scope';
+      status?: number; cause?: EgressBlockedError | ExternalHttpActionDeniedError };
+
 export type AdmittedPageResult =
   | { kind: 'page'; canonicalUrl: string; page: HttpFirstPage }
-  | { kind: 'empty'; canonicalUrl: string; renderReason?: typeof RENDER_REASON }
-  | { kind: 'denied'; canonicalUrl: string; cause?: EgressBlockedError | ExternalHttpActionDeniedError }
+  | (PageHttpOutcome & { canonicalUrl: string })
+  | { kind: 'denied'; reason: 'invalid_url'; canonicalUrl: null; cause?: undefined }
   | { kind: 'cancelled'; canonicalUrl: string };
 
 /** Server-only entry point. Actual response DOM is available synchronously and never cached or returned. */
 export async function readAdmittedPage(url: string, admit: (url: string) => Promise<boolean>,
   options: HttpFirstOptions = {}, fetchPage = fetchPageHttpFirst): Promise<AdmittedPageResult> {
-  let canonicalUrl = canonicalPageUrl(url);
+  const parsed = URL.parse(url);
+  if (!parsed || !['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password || url.length > 2000)
+    return { kind: 'denied', canonicalUrl: null, reason: 'invalid_url' };
+  let canonicalUrl = canonicalPageUrl(parsed.href);
+  let outcome: PageHttpOutcome | undefined;
+  const admitNext = async (next: string) => {
+    const target = new URL(next);
+    const publicWebsiteAlias = !parsed.port && isCompanyWebsitePageUrl(next, parsed.hostname) &&
+      (target.protocol === parsed.protocol || target.protocol === 'https:');
+    if (target.origin !== parsed.origin && !publicWebsiteAlias) throw new EgressBlockedError('redirect_scope');
+    return (options.checkRedirectAllowed ?? admit)(next);
+  };
   let decision: 'denied' | typeof RENDER_REASON | undefined;
   try {
     options.hooks?.signal?.throwIfAborted();
     if (!await admit(canonicalUrl)) {
       options.hooks?.signal?.throwIfAborted();
-      return { kind: 'denied', canonicalUrl };
+      return { kind: 'denied', reason: 'robots', canonicalUrl };
     }
-    const page = await fetchPage(canonicalUrl, { ...options,
+    const page = await fetchPage(canonicalUrl, { ...options, checkRedirectAllowed: admitNext,
+      onHttpOutcome: value => { outcome = value; },
       onResponseUrl: final => { canonicalUrl = final; },
       onStaticDecision: (value, target) => { decision = value; canonicalUrl = target; } });
     options.hooks?.signal?.throwIfAborted();
     if (page) return { kind: 'page', canonicalUrl: page.canonicalUrl ?? canonicalUrl, page };
-    if (decision === 'denied') return { kind: 'denied', canonicalUrl };
-    if (decision === RENDER_REASON && options.sitemapRoots?.length && !options.exactUrl && !options.hooks?.dispatchDiscoveryV3Wire && options.checkRedirectAllowed) {
+    if (outcome) return { ...outcome, canonicalUrl };
+    if (decision === 'denied') return { kind: 'denied', reason: 'waf', canonicalUrl };
+    if (decision === RENDER_REASON && options.sitemapRoots?.length && !options.exactUrl && !options.hooks?.dispatchDiscoveryV3Wire) {
       const deadline = AbortSignal.timeout(8_000);
       const hooks = { ...options.hooks, signal: options.hooks?.signal ? AbortSignal.any([options.hooks.signal, deadline]) : deadline };
-      const admitNext = options.checkRedirectAllowed;
       const target = await sitemapEvidenceUrl(new URL(canonicalUrl).origin, options.sitemapRoots, async sitemap => {
         if (!await admitNext(sitemap)) throw new RobotsRedirectBlockedError(sitemap);
         const response = await requestPublicHttp(sitemap, { maxBytes: 256_000, maxRedirects: 0, timeoutMs: 3_000,
           headers: { 'User-Agent': HTTP_FIRST_UA, Accept: 'application/xml,text/xml' } }, hooks);
-        if ([401, 403, 407, 429].includes(response.status)) throw new EgressBlockedError('sitemap_denied');
+        if ([401, 403, 407, 429].includes(response.status)) outcome = { kind: 'denied', reason: 'http_denied', status: response.status };
+        if (response.status >= 500) outcome = { kind: 'error', reason: 'upstream_5xx', status: response.status };
         return response.ok ? response.text : null;
       });
+      if (outcome) return { ...(outcome as PageHttpOutcome), canonicalUrl };
       if (target && canonicalPageUrl(target) !== canonicalUrl) {
         const child = await readAdmittedPage(target, admitNext, { ...options, hooks, sitemapRoots: undefined,
           checkRedirectAllowed: undefined, onRawHtml: undefined }, fetchPage);
         if (child.kind !== 'empty') return child;
       }
     }
-    return { kind: 'empty', canonicalUrl, ...(decision ? { renderReason: decision } : {}) };
+    return { kind: 'empty', reason: 'no_evidence', canonicalUrl, ...(decision ? { renderReason: decision } : {}) };
   } catch (error) {
-    if (options.hooks?.signal?.aborted) return { kind: 'cancelled', canonicalUrl };
-    if (error instanceof RobotsRedirectBlockedError) return { kind: 'denied', canonicalUrl };
-    if (error instanceof EgressBlockedError || error instanceof ExternalHttpActionDeniedError) return { kind: 'denied', canonicalUrl, cause: error };
+    if (options.hooks?.signal?.aborted) {
+      const reason = options.hooks.signal.reason;
+      return isPageTimeout(reason)
+        ? { kind: 'error', reason: 'timeout', canonicalUrl } : { kind: 'cancelled', canonicalUrl };
+    }
+    if (error instanceof ToolPolicyDenied) return { kind: 'denied', reason: 'policy', canonicalUrl };
+    if (isPageTimeout(error)) return { kind: 'error', reason: 'timeout', canonicalUrl };
+    if (isPublicHttpTransportFailure(error) || error instanceof EgressBlockedError &&
+        ['no_address', 'dns_lookup_failed'].includes(error.code)) return { kind: 'error', reason: 'network', canonicalUrl };
+    if (error instanceof RobotsRedirectBlockedError) return { kind: 'denied', reason: 'robots', canonicalUrl: canonicalPageUrl(error.finalUrl) };
+    if (error instanceof EgressBlockedError || error instanceof ExternalHttpActionDeniedError) return { kind: 'denied', reason: error instanceof ExternalHttpActionDeniedError ? 'policy' : error.code === 'redirect_scope' ? 'redirect_scope' : 'egress_blocked', canonicalUrl, cause: error };
     throw error;
   }
 }

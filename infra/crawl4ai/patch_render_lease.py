@@ -28,6 +28,19 @@ s = replace(s, "    results = await handle_crawl_request(\n        urls=crawl_re
         raise HTTPException(400, "Engine render requires one page")
     results = await run_render(request, GLOBAL_SEM, handle_crawl_request,
         urls=crawl_request.urls,""")
+for path in ("md", "crawl"):
+    marker = f'@app.post("/{path}")'
+    s = replace(s, marker, f'@app.post("/engine/v2/{path}", include_in_schema=False)\n' + marker)
+s = replace(s, "    if crawler_config.stream:\n        return await stream_process(crawl_request=crawl_request)", """    if request.url.path.startswith("/engine/") and (
+        crawler_config.stream or crawl_request.hooks or crawl_request.crawler_configs or len(crawl_request.urls) != 1
+        or set((crawl_request.crawler_config or {}).get("params", {})) - {
+            "wait_until", "cache_mode", "page_timeout", "delay_before_return_html",
+            "remove_consent_popups", "remove_overlay_elements"}
+        or (crawl_request.browser_config or {}) != {"type": "BrowserConfig", "params": {"headless": True}}
+    ):
+        raise HTTPException(400, "Invalid single-page render configuration")
+    if crawler_config.stream:
+        return await stream_process(crawl_request=crawl_request)""")
 server.write_text(s)
 compile(s, str(server), "exec")
 
@@ -40,6 +53,11 @@ s = replace(manager.read_text(), "        self._cleanup_expired_sessions()\n\n  
         self._cleanup_expired_sessions()
 
         # If a session_id""")
+s = replace(s, "        context = await self.browser.new_context(**context_settings)", """        from render_lease import active
+        if active.get() is not None:
+            context_settings.update(service_workers="block", accept_downloads=False,
+                java_script_enabled=True, proxy={"server": active.get().network.reject_proxy, "bypass": "<-loopback>"})
+        context = await self.browser.new_context(**context_settings)""")
 manager.write_text(s)
 compile(s, str(manager), "exec")
 
@@ -52,6 +70,25 @@ handler = s[start:end]
 if handler.count("except:") != 4:
     raise SystemExit("Crawl4AI monitor cleanup anchors changed")
 s = s[:start] + handler.replace("except:", "except Exception:") + s[end:]
+s = replace(s, "        enforce_egress(browser_cfg)\n        crawler = await get_crawler(browser_cfg)\n        result = await crawler.arun(\n            url=decoded_url,", """        from render_lease import active
+        if active.get() is not None:
+            browser_cfg.extra_args = [*browser_cfg.extra_args, "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
+            browser_cfg.text_mode = False
+            browser_cfg.java_script_enabled = True
+            cache_mode = CacheMode.BYPASS
+        enforce_egress(browser_cfg)
+        crawler = await get_crawler(browser_cfg)
+        result = await crawler.arun(
+            url=decoded_url,""")
+# Change the non-streaming handler only; legacy streaming remains upstream.
+a, b = s.index("async def handle_crawl_request("), s.index("async def _prepend_results")
+s = s[:a] + replace(s[a:b], "        enforce_egress(browser_config)", """        from render_lease import active
+        if active.get() is not None:
+            browser_config.extra_args = [*browser_config.extra_args, "--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
+            browser_config.text_mode = False
+            browser_config.java_script_enabled = True
+            crawler_config.cache_mode = CacheMode.BYPASS
+        enforce_egress(browser_config)""") + s[b:]
 api.write_text(s)
 compile(s, str(api), "exec")
 
@@ -64,12 +101,28 @@ s = replace(pool.read_text(), "async def get_crawler(cfg: BrowserConfig) -> Asyn
         return await _get_crawler(cfg)
     pending = asyncio.create_task(_get_crawler(cfg))
     try:
-        return await asyncio.shield(pending)
+        crawler = await asyncio.shield(pending)
+        active.get().crawler = crawler
+        return crawler
     except asyncio.CancelledError:
         await release_crawler(await pending)
         raise
 
 
 async def _get_crawler(cfg: BrowserConfig) -> AsyncWebCrawler:""")
+s += """
+def discard_engine_crawler(crawler):
+    global PERMANENT
+    if crawler is None:
+        return
+    if PERMANENT is crawler:
+        PERMANENT = None
+    for pool in (HOT_POOL, COLD_POOL):
+        for key, item in list(pool.items()):
+            if item is crawler:
+                del pool[key]
+    # The failed process is no longer reachable from the allocator.
+    asyncio.create_task(crawler.close())
+"""
 pool.write_text(s)
 compile(s, str(pool), "exec")

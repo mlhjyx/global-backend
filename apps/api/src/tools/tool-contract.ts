@@ -76,7 +76,7 @@ export interface ComplianceMeta {
 
 /** 执行上下文——由 Broker 注入，工具只读取，不自造。 */
 export interface ToolContext {
-  reserveRobotsDelay?: (url: string, milliseconds: number) => Promise<void>;
+  reserveRobotsDelay?: (url: string, milliseconds: number, ruleFetchedAt: number) => Promise<void>;
   /** Server-owned scope for the lifetime of one company fetch. Never a tool input. */
   publicHttpScope?: import('../adapters/public-http-pool').PublicHttpScope;
   /** Broker admission for the next document or sitemap, including source policy and pacing. */

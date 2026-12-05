@@ -14,7 +14,7 @@ import { isPdfDocumentUrl } from '../../adapters/pdf-url-guard';
 import { assessStaticPage, evidenceRenderEnabled, highValuePage, RENDER_REASON } from '../../adapters/static-page-evidence';
 import { PublicHttpScope } from '../../adapters/public-http-pool';
 import { sitemapEvidenceUrl } from '../../adapters/sitemap-navigation';
-import { advertisedSitemaps, disallowsPath, parseWildcardDisallow } from '../../adapters/robots';
+import { cachedSitemaps } from '../../adapters/robots';
 import { isCrawl4aiRenderEmptyHtml, type CrawlHtmlResult } from '../../adapters/web-crawler';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import { isHardWafOrErrorText, isWafOrStubWebsiteSummary } from '../../shared-facts';
@@ -108,8 +108,6 @@ export interface ExtractCompanyWebsiteStreamingInput {
   readonly preferredFetchStrategy?: string | null;
   readonly signal?: AbortSignal;
   readonly publicHttpScope?: PublicHttpScope;
-  readonly sitemaps?: Map<string, readonly string[]>;
-  readonly robotsCache?: Map<string, readonly string[]>;
   readonly authorizeExternalAction?: () => Promise<boolean>;
   readonly inspectPassiveDns?: typeof inspectPassiveDns;
   readonly urlContentCache?: HttpFirstCachePort;
@@ -188,48 +186,6 @@ function toolCtx(input: ExtractCompanyWebsiteStreamingInput, correlationKey: str
   };
 }
 
-async function checkPageRobotsPolicy(
-  input: ExtractCompanyWebsiteStreamingInput,
-  targetUrl: string,
-): Promise<boolean | 'policy_denied'> {
-  let parsed: URL;
-  try {
-    parsed = new URL(targetUrl);
-  } catch {
-    return false;
-  }
-  const origin = parsed.origin;
-  const cache = input.robotsCache;
-  let disallow = cache?.get(origin);
-  if (!disallow) {
-    try {
-      const res = await input.broker.invoke<HttpGetInput, HttpGetOutput>(
-        'http.get',
-        { url: `${origin}/robots.txt`, timeoutMs: 5_000 },
-        toolCtx(input, `robots:${origin}`),
-      );
-      if (res.data.blocked || [401, 403, 429].includes(res.data.status)) {
-        disallow = ['/'];
-      } else if (res.data.ok && res.data.text) {
-        disallow = parseWildcardDisallow(res.data.text);
-        if (new URL(res.data.finalUrl ?? origin).origin === origin) input.sitemaps?.set(origin, advertisedSitemaps(origin, res.data.text));
-      } else {
-        disallow = [];
-      }
-    } catch (error) {
-      if (shouldRethrowBrokerError(error)) throw error;
-      input.signal?.throwIfAborted();
-      if (error instanceof ToolPolicyDenied) return 'policy_denied';
-      if (artifactSubjectSkipReason(error)) return false;
-      // Network/TLS errors on robots.txt degrade to allow-homepage-only (same RFC convention).
-      disallow = [];
-    }
-    cache?.set(origin, disallow);
-  }
-  const pathWithQuery = `${parsed.pathname}${parsed.search}`;
-  return !disallow.some((prefix) => disallowsPath(prefix, pathWithQuery));
-}
-
 function rawCaptureTime(result: { data: HttpGetOutput; provenance?: { sourceUrl?: string; fetchedAt: string } }): string | undefined {
   return result.data.finalUrl && result.provenance?.sourceUrl === result.data.finalUrl
     ? result.provenance.fetchedAt
@@ -265,9 +221,6 @@ async function invokeRawHttpWithWwwRetry(
     if (isWwwRetryableError(error)) {
       const wwwUrl = buildWwwFallbackUrl(url);
       if (wwwUrl) {
-        if (await checkPageRobotsPolicy(input, wwwUrl) !== true) {
-          return { output: null, finalUrl: wwwUrl, usedWwwRetry: false, failureReason: 'TOOL_POLICY_DENIED' };
-        }
         try {
           const retry = await attempt(wwwUrl, 'www');
           return {
@@ -347,8 +300,6 @@ async function tryBoundedCrawl4aiRender(
 > {
   // A different host must first produce its own admitted static response.
   if (!evidenceRenderEnabled()) return { kind: 'empty', usedWwwRetry };
-  const allowed = await checkPageRobotsPolicy(input, primaryUrl);
-  if (allowed !== true) return { kind: allowed === false ? 'robots_blocked' : 'policy_denied', finalUrl: primaryUrl, usedWwwRetry };
   console.log(`[streaming-l1] render reason=${RENDER_REASON} mode=${spaMode ? 'slow' : 'short'}`);
   try {
     const rendered = await input.broker.invoke<Crawl4aiRenderInput, CrawlHtmlResult & { robotsBlocked?: boolean }>(
@@ -382,20 +333,6 @@ async function fetchSinglePageHtml(
       pdfSkipped: true,
       robotsBlocked: false,
       failureReason: 'PDF_URL_SKIPPED',
-    };
-  }
-
-  const allowed = await checkPageRobotsPolicy(input, targetUrl);
-  if (allowed !== true) {
-    return {
-      html: '',
-      finalUrl: targetUrl,
-      method: 'skipped',
-      usedCrawl4aiFallback: false,
-      usedWwwRetry: false,
-      pdfSkipped: false,
-      robotsBlocked: allowed === false,
-      failureReason: allowed === false ? 'ROBOTS_BLOCKED' : 'TOOL_POLICY_DENIED',
     };
   }
 
@@ -590,13 +527,13 @@ async function fetchHomepage(input: ExtractCompanyWebsiteStreamingInput, url: st
   const home = await raw(url, 'home', 25_000);
   if (!home.html || home.failureReason) return home;
   const evidence = assessStaticPage(home.html, home.finalUrl);
-  if (evidence.decision !== RENDER_REASON && (evidence.visible || evidence.structured.length)) return home;
+  if (evidence.decision !== RENDER_REASON && (evidence.visible.length >= 200 || evidence.substantive)) return home;
 
   const origin = new URL(home.finalUrl).origin;
   const candidate = await bounded(8_000, async scoped => {
     const navigation = readSalesPageLinks(home.html, home.finalUrl, true).find(link =>
       new URL(link.url).origin === origin && link.url !== home.finalUrl && highValuePage(link.url));
-    const target = navigation?.url ?? await sitemapEvidenceUrl(origin, input.sitemaps?.get(origin) ?? [], async sitemap => {
+    const target = navigation?.url ?? await sitemapEvidenceUrl(origin, cachedSitemaps(origin), async sitemap => {
       const result = await scoped.broker.invoke<HttpGetInput, HttpGetOutput>('http.get',
         { url: sitemap, respectRobots: true, timeoutMs: 3_000 }, toolCtx(scoped, 'home:sitemap'));
       if (result.data.blocked || [401, 403, 429].includes(result.data.status)) throw new EgressBlockedError('sitemap_denied');
@@ -721,8 +658,7 @@ async function extractCompanyWebsiteStreamingDirect(
   input: ExtractCompanyWebsiteStreamingInput,
 ): Promise<StreamingCompanyExtraction> {
   input.signal?.throwIfAborted();
-  const robotsCache = input.robotsCache ?? new Map<string, readonly string[]>();
-  const scopedInput: ExtractCompanyWebsiteStreamingInput = { ...input, robotsCache, sitemaps: new Map(),
+  const scopedInput: ExtractCompanyWebsiteStreamingInput = { ...input,
     publicHttpScope: new PublicHttpScope(input.workspaceId, 'discovery.classify_trade_role') };
   const initialUrl = normalizeHomepageUrl(input.domain, input.homepageUrl);
   const passiveDnsFn = input.inspectPassiveDns ?? inspectPassiveDns;

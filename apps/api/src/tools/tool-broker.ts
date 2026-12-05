@@ -1,3 +1,8 @@
+import { remainingFetchBudget } from '../discovery/streaming/fetch-deadline';
+import { cachedRobotsRule } from '../adapters/robots';
+import { setTimeout as sleepUntil } from 'node:timers/promises';
+import { DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS, RateLimitAcquireTimeoutError } from '../execution-limits/redis-rate-limit-store';
+import { PublicHttpScope } from '../adapters/public-http-pool';
 import { observationDomain, observeAcquisitionCall } from '../runtime/acquisition-call-observation';
 import { waitForContactSourceSlot } from '../execution-limits/contact-source-clock';
 import { paidOperationKey } from "../common/paid-cost-ledger-contract";
@@ -352,6 +357,10 @@ export class ToolBroker implements ExecutionBroker {
       }
     }
 
+    if (toolId === 'crawl4ai.fetch' && (!ctx.publicHttpScope || ctx.publicHttpScope.workspaceId !== ctx.workspaceId ||
+      ctx.publicHttpScope.purpose !== (ctx.taskContractId ?? toolId))) {
+      ctx = { ...ctx, publicHttpScope: new PublicHttpScope(ctx.workspaceId, ctx.taskContractId ?? toolId) };
+    }
     await this.assertSourceAdmission(tool, input, ctx, now, started);
 
     const discovery = currentDiscoveryV3OperationScope(ctx);
@@ -502,21 +511,53 @@ export class ToolBroker implements ExecutionBroker {
       cached = await tool.readCached(input, ctx, waitDomain);
     }
     let release: (() => void | Promise<void>) | undefined;
+    const acquireSlot = () => observeAcquisitionCall('queue', toolId,
+      () => waitForContactSourceSlot(() => this.limiter.acquire(toolId, now(), ctx.workspaceId, ctx.signal)),
+      { signal: ctx.signal, domain: observationDomain(domain) });
+    let prepaid: { url: string; at: number; denied?: RateLimitAcquireTimeoutError } | undefined;
+    const reserve = async (url: string, delay: number, fetchedAt: number) => {
+      const earliest = fetchedAt + delay - Date.now();
+      if (earliest > 0) await sleepUntil(earliest, undefined, { signal: ctx.signal });
+      await waitDomain(new URL(url).hostname, Math.max(delay, domainDelayMs ?? 0));
+    };
     try {
       if (!cached) {
-        await waitDomain();
+        const raw = (input as { url?: string })?.url;
+        const url = typeof raw === 'string' ? URL.parse(raw) : null;
+        const governedPage = toolId === 'crawl4ai.fetch' || toolId === 'crawl4ai.render' ||
+          (toolId === 'http.get' && (input as { respectRobots?: boolean }).respectRobots);
+        const rule = url && governedPage
+          ? cachedRobotsRule(url.origin) : undefined;
+        if (url && rule?.crawlDelayMs && rule.crawlDelayMs <= remainingFetchBudget(ctx.signal, DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS)) {
+          prepaid = { url: url.href, at: rule.fetchedAt };
+          try { await reserve(url.href, rule.crawlDelayMs, rule.fetchedAt); }
+          catch (error) {
+            if (!(error instanceof RateLimitAcquireTimeoutError && error.scope === 'domain')) throw error;
+            prepaid.denied = error;
+          }
+        } else await waitDomain();
         if (toolId === 'searxng.search') ctx.onDomainLookupPhase?.('brokerQueue');
-        release = await observeAcquisitionCall(
-          'queue', toolId,
-          () => waitForContactSourceSlot(() => this.limiter.acquire(toolId, now(), ctx.workspaceId, ctx.signal)),
-          { signal: ctx.signal, domain: observationDomain(domain) },
-        );
+        release = await acquireSlot();
         if (toolId === 'searxng.search' && !ctx.signal?.aborted) ctx.onDomainLookupPhase?.('local');
       }
     } catch (error) {
       if (reservation) await this.budget.release(reservation);
       throw error;
     }
+
+    const outsideSlot = async (url: string, work: () => Promise<void>) => {
+      if (release) await release();
+      release = undefined;
+      try {
+        await work();
+      } finally {
+        ctx.signal?.throwIfAborted();
+        release = await acquireSlot();
+        await this.assertSourceAdmission(tool, { ...input, url }, ctx, now, started);
+        if (artifactSubject) await this.admitArtifactSubjectOrDeny(tool, ctx, artifactSubject, started);
+        await assertToolExternalActionAuthorized(ctx);
+      }
+    };
 
     // 5) 执行 + 6) settle + 7) trace
     try {
@@ -591,15 +632,21 @@ export class ToolBroker implements ExecutionBroker {
           } };
         }
         if (['http.get', 'crawl4ai.fetch', 'crawl4ai.render'].includes(toolId)) {
-          executionContext = { ...executionContext, reserveRobotsDelay: (url, ms) => waitDomain(new URL(url).hostname, ms) };
+          executionContext = { ...executionContext, reserveRobotsDelay: async (url, ms, at) => {
+            if (prepaid?.url === url && prepaid.at === at) {
+              const denied = prepaid.denied;
+              prepaid = undefined;
+              if (denied) throw denied;
+              return;
+            }
+            // A new/redirected policy was discovered after acquiring the slot.
+            await outsideSlot(url, () => reserve(url, ms, at));
+          } };
         }
         if (toolId === 'crawl4ai.fetch' && bypassWorkspaceBudget && artifactSubject) {
-          const subject = artifactSubject;
           executionContext = { ...executionContext, admitPageNavigation: async url => {
             await this.assertSourceAdmission(tool, { ...input, url }, ctx, now, started);
-            await waitDomain(extractToolGovernableDomain({ url }));
-            await this.admitArtifactSubjectOrDeny(tool, ctx, subject, started);
-            await assertToolExternalActionAuthorized(ctx);
+            await outsideSlot(url, () => waitDomain(extractToolGovernableDomain({ url })));
           } };
         }
         if (toolId === 'http.get') {
@@ -608,7 +655,7 @@ export class ToolBroker implements ExecutionBroker {
             ? async (url: string) => {
                 if (salesHttp && !await ctx.allowSalesRedirect!(url)) throw new ToolPolicyDenied(toolId, `purpose not allowed for ${new URL(url).hostname}`);
                 await this.assertSourceAdmission(tool, { ...input, url }, ctx, now, started);
-                await waitDomain(extractToolGovernableDomain({ url }));
+                await outsideSlot(url, () => waitDomain(extractToolGovernableDomain({ url })));
                 await this.admitArtifactSubjectOrDeny(tool, ctx, artifactSubject, started);
                 await assertToolExternalActionAuthorized(ctx);
               }

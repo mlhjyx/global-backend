@@ -1,6 +1,6 @@
 import { recordAcquisitionCacheUse } from "../runtime/acquisition-call-observation";
 import { PublicHttpScope } from '../adapters/public-http-pool';
-import { evidenceRenderEnabled, RENDER_REASON } from '../adapters/static-page-evidence';
+import { canonicalPageUrl, evidenceRenderEnabled, RENDER_REASON } from '../adapters/static-page-evidence';
 import { snippetBusinessTerms } from '../discovery/streaming/search-summary';
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 import { cfRenderEmailGuard } from '../discovery/impressum/cf-render-email-guard';
@@ -493,10 +493,14 @@ async function executePdfDocumentFetch(
     const page = await fetchPdf(input.url, {
       workspaceId: ctx.workspaceId,
       extractPdf: dependencies.extractPdf ?? extractPdfMarkdownWithDocling,
-      checkRedirectAllowed: (finalUrl) =>
-        dependencies.isAllowedByRobots(finalUrl, {
+      checkRedirectAllowed: async finalUrl => {
+        if (!ctx.admitPageNavigation) return false;
+        await ctx.admitPageNavigation(finalUrl);
+        return dependencies.isAllowedByRobots(finalUrl, {
           authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
-        }),
+          scope: ctx.publicHttpScope, reserveDelay: ctx.reserveRobotsDelay,
+        });
+      },
       onRobotsRedirectBlocked: (finalUrl) => {
         throw new RobotsRedirectBlockedError(finalUrl);
       },
@@ -635,7 +639,7 @@ export function createCrawl4aiFetchTool(
       if (!dependencies.urlContentCache || !urlContentCacheEnabled() || (!only && !httpFirstEnabled())) {
         return only ? emptyCrawl4aiFetchResult(input.url) : undefined;
       }
-      if (!(await dependencies.isAllowedByRobots(input.url, { authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
+      if (!(await dependencies.isAllowedByRobots(input.url, { scope: ctx.publicHttpScope, authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
         dispatchPhysicalWire: async send => {
           await beforeRobotsWire();
           await assertToolExternalActionAuthorized(ctx);
@@ -644,7 +648,7 @@ export function createCrawl4aiFetchTool(
         return emptyCrawl4aiFetchResult(input.url);
       }
       const row = await dependencies.urlContentCache.get(ctx.workspaceId, input.url, COMPANY_NAVIGATION_RECIPE).catch(() => null);
-      const fresh = freshCachedPage(row, {}, COMPANY_NAVIGATION_RECIPE);
+      const fresh = freshCachedPage(row, input.url, {}, COMPANY_NAVIGATION_RECIPE);
       const usable = row !== null && (input.contactCacheOnly === true || fresh !== null);
       recordAcquisitionCacheUse('broker_preflight', input.url, usable);
       if (!row || !usable) return only ? emptyCrawl4aiFetchResult(input.url) : undefined;
@@ -659,11 +663,11 @@ export function createCrawl4aiFetchTool(
         throw new Error('SELLER_HOMEPAGE_CRAWL_CONTEXT_INVALID');
       }
 
-      const scope = new PublicHttpScope(ctx.workspaceId, 'crawl4ai.fetch');
+      const scope = ctx.publicHttpScope ?? new PublicHttpScope(ctx.workspaceId, ctx.taskContractId ?? 'crawl4ai.fetch');
       let sitemapRoots: readonly string[] = [];
       const checkRobots = (url: string) => dependencies.isAllowedByRobots(url, {
-        onSitemaps: roots => { if (url === input.url) sitemapRoots = roots; },
-        scope, reserveDelay: ctx.reserveRobotsDelay, authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
+        onSitemaps: roots => { if (canonicalPageUrl(url) === canonicalPageUrl(input.url)) sitemapRoots = roots; },
+        scope, throwOnGuardFailure: true, reserveDelay: ctx.reserveRobotsDelay, authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
       });
       if ((input.contactCacheOnly || isPdfDocumentUrl(input.url)) && !(await checkRobots(input.url))) {
         ctx.signal?.throwIfAborted();
@@ -675,7 +679,7 @@ export function createCrawl4aiFetchTool(
           return emptyCrawl4aiFetchResult(input.url);
         }
         const cached = await dependencies.urlContentCache.get(ctx.workspaceId, input.url, COMPANY_NAVIGATION_RECIPE);
-        const usable = cached !== null && (input.contactCacheOnly !== "fresh" || freshCachedPage(cached, {}, COMPANY_NAVIGATION_RECIPE) !== null);
+        const usable = cached !== null && (input.contactCacheOnly !== "fresh" || freshCachedPage(cached, input.url, {}, COMPANY_NAVIGATION_RECIPE) !== null);
         recordAcquisitionCacheUse('contact_cache_only', input.url, usable);
         if (!cached || !usable) return emptyCrawl4aiFetchResult(input.url);
         const text = cached.markdown.slice(0, boundedCrawl4aiFetchChars(input.maxChars));
@@ -731,7 +735,7 @@ export function createCrawl4aiFetchTool(
           checkRedirectAllowed: ctx.admitPageNavigation ? async url => {
             await ctx.admitPageNavigation!(url);
             return checkRobots(url);
-          } : undefined,
+          } : async () => false,
           hooks: {
             scope, signal: ctx.signal,
             authorizeExternalAction: exact
@@ -755,6 +759,7 @@ export function createCrawl4aiFetchTool(
         ctx.signal?.throwIfAborted();
         if (result?.kind === 'denied' && result.cause) throw result.cause;
         if (pdfNotRenderable) return emptyCrawl4aiFetchResult(input.url, true);
+        if (result?.kind === 'error') throw new Error(`public_page_${result.reason}${result.status ? '_'+result.status : ''}`);
         if (result?.kind === 'page') return httpFirstCrawlResult(input, { ...result.page, canonicalUrl: result.canonicalUrl }, Boolean(cache));
         if (result?.kind !== 'empty' || !result.renderReason) return emptyCrawl4aiFetchResult(input.url);
         renderUrl = result.canonicalUrl;

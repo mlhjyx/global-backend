@@ -57,7 +57,7 @@ COPY --chown=root:root fakeip_resolver.py patch_egress_broker.py /app/
 RUN python /app/patch_egress_broker.py \
     && rm /app/patch_egress_broker.py \
     && chmod 0444 /app/fakeip_resolver.py /app/egress_broker.py
-COPY --chown=root:root render_lease.py patch_render_lease.py /app/
+COPY --chown=root:root render_lease.py render_network.py patch_render_lease.py /app/
 RUN python /app/patch_render_lease.py && rm /app/patch_render_lease.py \
-    && chmod 0444 /app/render_lease.py /app/server.py
+    && chmod 0444 /app/render_lease.py /app/render_network.py /app/server.py
 USER appuser

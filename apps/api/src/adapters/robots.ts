@@ -10,7 +10,8 @@
  * 复杂 robots（Allow 覆盖、按 UA 细分）从严处理为不可抓。结果带 TTL 缓存。
  */
 
-import { setTimeout as wait } from 'node:timers/promises';
+import { DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS, RateLimitAcquireTimeoutError } from '../execution-limits/redis-rate-limit-store';
+import { remainingFetchBudget } from '../discovery/streaming/fetch-deadline';
 import {
   EgressBlockedError,
   ExternalHttpActionDeniedError,
@@ -28,6 +29,7 @@ interface RobotsRule {
   sitemaps?: string[];
   crawlDelayMs?: number;
   disallow: string[];
+  known?: boolean;
   homepageOnly: boolean;
   fetchedAt: number;
 }
@@ -48,7 +50,8 @@ function writeRobotsCache(origin: string, rule: RobotsRule): void {
 
 export interface RobotsDependencies {
   scope?: import('./public-http-pool').PublicHttpScope;
-  reserveDelay?: (url: string, milliseconds: number) => Promise<void>;
+  reserveDelay?: (url: string, milliseconds: number, ruleFetchedAt: number) => Promise<void>;
+  throwOnGuardFailure?: boolean;
   onSitemaps?: (urls: readonly string[]) => void;
   signal?: AbortSignal;
   request?: typeof requestPublicHttp;
@@ -61,9 +64,10 @@ export interface RobotsDependencies {
 async function loadRobots(
   origin: string,
   request: typeof requestPublicHttp,
-  physicalWireFailed: () => boolean = () => false): Promise<RobotsRule> {
+  physicalWireFailed: () => boolean = () => false, throwOnGuardFailure = false): Promise<RobotsRule> {
   const cached = cache.get(origin);
   if (cached && Date.now() - cached.fetchedAt < TTL_MS) return cached;
+  let known = false;
   let disallow: string[] = [];
   let homepageOnly = false;
   let sitemaps: string[] = [];
@@ -75,6 +79,7 @@ async function loadRobots(
       maxRedirects: PLATFORM_ROBOTS_REDIRECT_MAX,
       headers: { 'User-Agent': 'GlobalBot/1.0' },
     });
+    known = res.ok || res.status === 404 || res.status === 410;
     if (res.ok) {
       ({ disallow, crawlDelayMs } = parseBotRules(res.text));
       sitemaps = advertisedSitemaps(origin, res.text);
@@ -93,12 +98,14 @@ async function loadRobots(
       error instanceof ExternalHttpActionDeniedError ||
       (error instanceof Error && error.name === 'ExternalHttpActionDeniedError');
     if (workspaceActionDenied) {
+      if (throwOnGuardFailure) throw error;
       // A suppression decision belongs to the current workspace/request. It is
       // fail-closed for this call, but must never become a one-hour global
       // origin fact that blocks unrelated workspaces.
       return { disallow: ['/'], homepageOnly: false, fetchedAt: Date.now() };
     }
     if (error instanceof EgressBlockedError || (error instanceof Error && error.name === 'EgressBlockedError')) {
+      if (throwOnGuardFailure) throw error;
       // redirect 到私网、超限或其他安全拒绝不得降级成 allow。
       disallow = ['/'];
     } else {
@@ -106,7 +113,7 @@ async function loadRobots(
       homepageOnly = true;
     }
   }
-  const rule = { disallow, sitemaps, crawlDelayMs, homepageOnly, fetchedAt: Date.now() };
+  const rule = { known, disallow, sitemaps, crawlDelayMs, homepageOnly, fetchedAt: Date.now() };
   writeRobotsCache(origin, rule);
   return rule;
 }
@@ -160,16 +167,35 @@ export function advertisedSitemaps(origin: string, text: string): string[] {
   return [...roots];
 }
 
+export function cachedRobotsRule(origin: string) {
+  const rule = cache.get(origin);
+  return rule && Date.now() - rule.fetchedAt < TTL_MS ? rule : undefined;
+}
+
+export function cachedSitemaps(origin: string): readonly string[] {
+  return cachedRobotsRule(origin)?.sitemaps ?? [];
+}
+
+/** The render service may read same-origin assets only under a fresh, delay-free policy. */
+export function renderRobotsHeader(url: string): Record<string, string> {
+  const rule = cachedRobotsRule(new URL(url).origin);
+  if (!rule?.known || rule.homepageOnly || rule.crawlDelayMs) return {};
+  const value = Buffer.from(JSON.stringify(rule.disallow)).toString('base64url');
+  return value.length <= 6000 ? { 'X-Engine-Render-Robots': value } : {};
+}
+
 /** 目标 URL 是否允许抓取（通配 UA 视角）。 */
 export async function isAllowedByRobots(url: string, dependencies: RobotsDependencies = {}): Promise<boolean> {
   let u: URL;
   try {
     if (dependencies.authorizeExternalAction && (await dependencies.authorizeExternalAction()) !== true) {
-      return false;
+      throw new ExternalHttpActionDeniedError();
     }
     // 即便 robots 命中缓存，也先验证实际抓取目标，避免缓存绕过入口 SSRF 闸。
     u = (await (dependencies.resolve ?? resolvePublicHttpUrl)(url)).url;
-  } catch {
+  } catch (error) {
+    dependencies.signal?.throwIfAborted();
+    if (dependencies.throwOnGuardFailure) throw error;
     return false;
   }
   let physicalWireFailed = false;
@@ -191,7 +217,7 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
       dispatchPhysicalWire,
       ...(dependencies.resolve ? { resolver: dependencies.resolve } : {}),
     });
-  const rule = await loadRobots(u.origin, request, () => physicalWireFailed || dependencies.signal?.aborted === true);
+  const rule = await loadRobots(u.origin, request, () => physicalWireFailed || dependencies.signal?.aborted === true, dependencies.throwOnGuardFailure);
   dependencies.signal?.throwIfAborted();
   dependencies.onSitemaps?.(rule.sitemaps ?? []);
   const path = u.pathname + u.search;
@@ -200,10 +226,18 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
   if (rule.disallow.some(pattern => disallowsPath(pattern, path))) return false;
   const delay = rule.crawlDelayMs ?? 0;
   if (delay && dependencies.reserveDelay) {
-    if (delay > 30_000) return false;
-    const afterRobots = rule.fetchedAt + delay - Date.now();
-    if (afterRobots > 0) await wait(afterRobots, undefined, { signal: dependencies.signal });
-    await dependencies.reserveDelay(u.href, delay);
+    const ceiling = remainingFetchBudget(dependencies.signal, DEFAULT_MAX_DOMAIN_DELAY_WAIT_MS);
+    if (delay > ceiling) {
+      console.info('[robots] denied reason=crawl_delay_budget');
+      return false;
+    }
+    try {
+      await dependencies.reserveDelay(u.href, delay, rule.fetchedAt);
+    } catch (error) {
+      if (!(error instanceof RateLimitAcquireTimeoutError && error.scope === 'domain')) throw error;
+      console.info('[robots] denied reason=crawl_delay_queue');
+      return false;
+    }
   }
   return true;
 }

@@ -59,7 +59,7 @@ export function leasePublicHttpAgent(scope: PublicHttpScope | undefined, target:
   if (!scope || process.env.PUBLIC_HTTP_KEEPALIVE === '0' || method === 'POST' ||
       !poolableHeaders(headers)) return;
   const origin = target.url.origin;
-  const pins = JSON.stringify([target.ip, target.family, target.addresses.map(a => [a.family, a.address]).sort()]);
+  const pins = JSON.stringify(target.addresses.map(a => [a.family, a.address]).sort());
   let chosen: Slot | undefined;
   for (const slot of slots) {
     if (slot.scope !== scope || slot.origin !== origin) continue;

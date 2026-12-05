@@ -518,7 +518,13 @@ export async function requestPublicHttp(
       throw new EgressBlockedError('invalid_redirect');
     }
     const redirectCheckStartedAt = Date.now();
-    const timing = await dependencies.beforeRedirect?.(current);
+    let timing;
+    try {
+      timing = await dependencies.beforeRedirect?.(current);
+    } catch (error) {
+      invalidateHttpScope(dependencies.scope);
+      throw error;
+    }
     if (timing && Number.isFinite(timing.robotsWaitMs) && timing.robotsWaitMs > 0) {
       // The caller still enforces a wall-clock deadline for robots plus page reads.
       overallDeadlineAt += Math.min(timing.robotsWaitMs, Math.max(0, Date.now() - redirectCheckStartedAt));
