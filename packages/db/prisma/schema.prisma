@@ -1887,7 +1887,7 @@ model ImportedBuyer {
   batchId            String   @map("batch_id") @db.Uuid
   channelId          String?  @map("channel_id") @db.Uuid
   rowNumber          Int      @map("row_number")
-  rawRow             Json     @map("raw_row")
+  rawRow             Json?    @map("raw_row")
   dedupeKey          String   @map("dedupe_key") @db.VarChar(200)
   /// MATERIALIZED | DUPLICATE | SUPPRESSED
   status             String   @default("MATERIALIZED") @db.VarChar(16)
