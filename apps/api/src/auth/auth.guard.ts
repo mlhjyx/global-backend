@@ -9,6 +9,7 @@ import {
 } from '@nestjs/common';
 import { TokenVerifier } from './token-verifier';
 import { OUTREACH_OUTCOME_SCOPE } from './outreach-outcome-identity';
+import { DISCOVERY_ADMISSION_READ_SCOPE, DISCOVERY_RECONCILER_ROLE } from './discovery-reconciler-identity';
 import { REQUIRED_SCOPES_METADATA } from './require-scopes.decorator';
 import { DISCOVERY_TASK_CLAIM_ROUTE } from './discovery-task-claim.decorator';
 import {
@@ -53,6 +54,11 @@ export class AuthGuard implements CanActivate {
         (req.method !== 'POST' ||
           !Reflect.getMetadata(REQUIRED_SCOPES_METADATA, context.getHandler())?.includes(OUTREACH_OUTCOME_SCOPE))) {
       throw new ForbiddenException({ error: { code: 'TOKEN_SCOPE_INVALID', message: 'token is scoped to outreach outcome intake' } });
+    }
+    if (verified.roles.includes(DISCOVERY_RECONCILER_ROLE) &&
+        (req.method !== 'GET' ||
+          !Reflect.getMetadata(REQUIRED_SCOPES_METADATA, context.getHandler())?.includes(DISCOVERY_ADMISSION_READ_SCOPE))) {
+      throw new ForbiddenException({ error: { code: 'TOKEN_SCOPE_INVALID', message: 'token is scoped to discovery admission lookup' } });
     }
     if (!candidateWorkspaceAllowed(verified.workspaceId)) {
       throw new ForbiddenException({ error: { code: 'WORKSPACE_NOT_ADMITTED', message: 'workspace is not admitted by this runtime' } });
