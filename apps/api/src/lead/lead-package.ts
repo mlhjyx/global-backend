@@ -89,6 +89,23 @@ export function packageSanctionsStatus(
   return 'not_screened';
 }
 
+export interface LeadPackageSanctions {
+  readonly status: LeadPackageSanctionsStatus;
+  readonly screened_at: string | null;
+  readonly list_versions?: Readonly<Record<string, string>>;
+  readonly rule_version?: string;
+  readonly historical_clear?: {
+    readonly screened_at: string;
+    readonly list_versions: Readonly<Record<string, string>>;
+  };
+  readonly historical_false_positive?: {
+    readonly screened_at: string;
+    readonly list_versions: Readonly<Record<string, string>>;
+    readonly rule_version: string;
+    readonly matches: readonly { readonly source_key: string; readonly external_id: string }[];
+  };
+}
+
 export interface LeadPackageInput {
   readonly lead: LeadPackageLead;
   readonly company: LeadPackageCompany;
@@ -100,7 +117,7 @@ export interface LeadPackageInput {
   readonly omitSocials?: boolean;
   readonly allowedCompanyWebsiteUrls?: readonly string[];
   readonly evidence: readonly LeadPackageEvidence[];
-  readonly sanctions: { readonly status: LeadPackageSanctionsStatus; readonly screened_at: string | null };
+  readonly sanctions: LeadPackageSanctions;
   readonly validUntil: string | null;
 }
 
@@ -173,10 +190,7 @@ export interface LeadPackage {
     readonly source_url: string;
     readonly fetched_at: string;
   }[];
-  readonly sanctions: {
-    readonly status: LeadPackageSanctionsStatus;
-    readonly screened_at: string | null;
-  };
+  readonly sanctions: LeadPackageSanctions;
   readonly valid_until: string | null;
 }
 
@@ -466,7 +480,7 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
       profileSourceUrl,
     )),
     sanctions: Object.freeze({
-      status: input.sanctions.status,
+      ...input.sanctions,
       screened_at: isoInstant(input.sanctions.screened_at),
     }),
     valid_until: isoInstant(input.validUntil),

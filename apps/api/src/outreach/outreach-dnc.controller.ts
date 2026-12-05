@@ -75,7 +75,7 @@ export class OutreachDncController {
   @RequireScopes('compliance:manage')
   @ApiBearerAuth()
   @ApiOperation({
-    summary: '检查邮箱是否被租户禁联名单或平台全局抑制命中',
+    summary: '检查邮箱是否命中租户禁联、租户制裁隔离或平台全局抑制',
     description:
       '任一命中即 suppressed=true；调用方必须 fail closed。返回规范化邮箱的 SHA-256 与命中来源，不回传明文。',
   })

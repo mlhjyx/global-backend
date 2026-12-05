@@ -8,11 +8,12 @@ import { leadCandidateBatchRef, QUALIFICATION_RULE_VERSION } from '../lead/lead-
 import { RuleLike } from '../icp/rule-engine';
 import {
   SanctionsScreeningService,
-  reconcileReviewState,
-  matchesFromJson,
   storedScreeningBlocks,
 } from '../sanctions/sanctions-screening.service';
-import type { ScreenMatch } from '../sanctions/sanctions-matcher';
+import { qualifySanctionsExecutionKey, recordSanctionsEvidence } from '../sanctions/sanctions-evidence';
+import {
+  loadSanctionsReview, lockSanctionsReview, recordSanctionsHit, reviewStateForScreen,
+} from '../sanctions/sanctions-review-store';
 import { syntheticDiscoveryEntityIds } from '../discovery/evidence-license';
 import { reachableCompanyContactPoints } from '../discovery/company-contact-points';
 import { loadCompanyContactChannelsByCompany, reachableChannelsForCompany } from '../discovery/company-channels';
@@ -275,6 +276,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
               select: {
                 id: true,
                 status: true,
+                queue: true,
                 version: true,
                 fitVerdict: true,
                 fitReasons: true,
@@ -293,22 +295,13 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
             // 与 accept 同一条规则：库里的命中未被清白就 hold（storedScreeningBlocks），否则不 hold。
             const screen = screens.get(c.id);
             let sanctionsHold = storedScreeningBlocks(storedHitByCompany.get(c.id));
-            let screenMatches: ScreenMatch[] = [];
-            let screenReviewState: 'open' | 'cleared_false_positive' | 'confirmed_true_hit' = 'open';
-            let screenListVersions: Record<string, string> = {};
-            if (screen && screen.status === 'potential_match') {
-              screenMatches = screen.matches;
-              screenListVersions = screen.listVersions;
-              const prior = await tx.sanctionsScreeningResult.findFirst({
-                where: { canonicalCompanyId: c.id },
-                orderBy: { screenedAt: 'desc' },
-                select: { reviewState: true, matches: true },
-              });
-              screenReviewState = reconcileReviewState(
-                prior ? { reviewState: prior.reviewState, matches: matchesFromJson(prior.matches) } : null,
-                screen.matches,
-              );
-              // 已清(无新命中) → 不 hold（尊重人工 false-positive 判定，抑制复发）；open/confirmed → hold。
+            let screenReviewState: ReturnType<typeof reviewStateForScreen> = 'open';
+            let hadBlockingReview = false;
+            if (screen?.status === 'potential_match') {
+              await lockSanctionsReview(tx, args.workspaceId, c.id);
+              const prior = await loadSanctionsReview(tx, args.workspaceId, c.id);
+              screenReviewState = reviewStateForScreen(prior, screen);
+              hadBlockingReview = storedScreeningBlocks(prior);
               sanctionsHold = screenReviewState !== 'cleared_false_positive';
             }
 
@@ -371,10 +364,13 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
               scoreDetail: scoreDetail as unknown as Prisma.InputJsonValue,
               scoredAt,
             };
+            const finalQueue = sanctionsHold && queue === 'sanctions_hold' && existing?.queue !== 'suppressed'
+              ? { queue }
+              : {};
             const scoredLead = existing
               ? await tx.lead.update({
                   where: { id: existing.id, version: existing.version },
-                  data: { ...scoreFields, ...(humanFinal ? {} : { status, queue }), version: { increment: 1 } },
+                  data: { ...scoreFields, ...(humanFinal ? finalQueue : { status, queue }), version: { increment: 1 } },
                   select: { id: true },
                 })
               : await tx.lead.create({
@@ -382,27 +378,17 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
                     ...scoreFields, status, queue },
                   select: { id: true },
                 });
-            // 记/更制裁审计件（命中时）：名单/条目 ref/版本/分数/复核态——🔴 非个人传记（只公司名 + 名单条目引用）。
-            if (screenMatches.length) {
-              const data = {
-                screenedName: c.name,
-                status: 'potential_match',
-                matches: screenMatches as unknown as Prisma.InputJsonValue,
-                topScore: screenMatches[0]?.score ?? null,
-                reviewState: screenReviewState,
-                listVersions: screenListVersions as unknown as Prisma.InputJsonValue,
-                // ch08 §3.1.12：结果级新鲜度（运营台/审计可见；陈旧时的命中不得被当作已清）。
-                listStale: freshness?.stale ?? false,
-                listAgeDays: freshness?.ageDays ?? null,
-                listSnapshot: screenListVersions as unknown as Prisma.InputJsonValue,
-                screenedAt: new Date(),
-              };
-              // upsert（复审 M1）：唯一键 (workspace, company) 原子收敛，并发多 ICP 不产双行/不遮蔽人工清白。
-              await tx.sanctionsScreeningResult.upsert({
-                where: { workspaceId_canonicalCompanyId: { workspaceId: args.workspaceId, canonicalCompanyId: c.id } },
-                update: data,
-                create: { workspaceId: args.workspaceId, canonicalCompanyId: c.id, ...data },
-              });
+            if (screen && screen.status !== 'not_screened') {
+              const recorded = await recordSanctionsEvidence(tx, {
+                workspaceId: args.workspaceId,
+                executionKey: qualifySanctionsExecutionKey(scoredLead.id, c.version, screen),
+                leadId: scoredLead.id,
+                canonicalCompanyId: c.id,
+                companyVersion: c.version,
+              }, screen);
+              if (screen.status === 'potential_match' && (recorded || !hadBlockingReview)) {
+                await recordSanctionsHit(tx, args.workspaceId, c, screen, screenReviewState, freshness?.ageDays ?? null);
+              }
             }
             batchQueues[queue] = (batchQueues[queue] ?? 0) + 1;
             batchCandidates.push({
