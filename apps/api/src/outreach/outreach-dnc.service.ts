@@ -1,3 +1,4 @@
+import { heldMailboxValues } from '../compliance/binding-review-holds';
 import {
   BadRequestException,
   Inject,
@@ -194,13 +195,14 @@ export class OutreachDncService {
       storageHashesByEmail.set(email, hashesForEmail);
     }
 
-    const [[tenantRows, sanctionsHeld], globalRows] = await Promise.all([
+    const [[tenantRows, sanctionsHeld, reviewHeld], globalRows] = await Promise.all([
       this.prisma.withWorkspace(workspaceId, (tx) => Promise.all([
         tx.suppressionRecord.findMany({
           where: { type: 'email', value: { in: canonical } },
           select: { value: true, reason: true },
         }),
         sanctionsHeldEmails(tx, workspaceId, canonical),
+        heldMailboxValues(tx,workspaceId,canonical.flatMap(email=>encryptPiiCandidates(email,{workspaceId,purpose:PII_PURPOSE.CONTACT_POINT_VALUE}))),
       ])),
       this.prisma.outreachGlobalSuppression.findMany({
         where: { emailHash: { in: allStorageHashes } },
@@ -223,6 +225,7 @@ export class OutreachDncService {
         }
       }
       const reasons = [
+        ...(encryptPiiCandidates(email,{workspaceId,purpose:PII_PURPOSE.CONTACT_POINT_VALUE}).some(v=>reviewHeld.has(v)) ? ['tenant:binding_review'] : []),
         ...(tenant.has(email) ? [`tenant:${tenant.get(email)}`] : []),
         ...(sanctionsHeld.has(email) ? ['tenant:sanctions_hold'] : []),
         ...globalReasons,

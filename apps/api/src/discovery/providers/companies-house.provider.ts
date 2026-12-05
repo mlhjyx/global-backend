@@ -54,6 +54,7 @@ export function toContactRecord(officer: ChOfficer, company: ChCompanyHit): Prov
   const externalIds = officer.officerId ? [{ scheme: OFFICER_SCHEME, value: officer.officerId }] : undefined;
   const idKey = officer.officerId ?? fullName.toLowerCase().replace(/\s+/g, '-');
   return {
+    observationRef: JSON.stringify([company.companyNumber, idKey, officer.name]),
     externalId: `companies_house:${company.companyNumber}:${idKey}`,
     fullName,
     title: 'Director',
@@ -140,7 +141,10 @@ export class CompaniesHouseContactProvider implements ContactDiscoveryAdapter {
       const directors = (officersRes.data.officers ?? []).filter((o) => o.officerRole === 'director' && !o.resignedOn);
       const contacts = directors
         .slice(0, MAX_CONTACTS_PER_DISCOVERY_ADAPTER)
-        .map((o) => toContactRecord(o, matched));
+        .map((officer, index) => {
+          const record = toContactRecord(officer, matched);
+          return officer.officerId ? record : { ...record, observationRef: JSON.stringify([record.observationRef,index]) };
+        });
       this.log(
         `✓ ${company.name} → ${matched.companyNumber}: ${contacts.length} active directors`,
       );

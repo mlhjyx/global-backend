@@ -85,3 +85,23 @@ API 与客户 Worker 共用同一份不可变 OCI 镜像，编排定义见 [infr
 API、客户 Worker 和 Relay 各自向 `runtime_process_lease` 写心跳租约；`/api/v1/health/ready`（见 [runtime-readiness.service.ts](../../apps/api/src/health/runtime-readiness.service.ts)）统一核对迁移版本、制品一致、Worker 与 Relay 租约、Temporal、PostgreSQL、Redis、MinIO、模型网关和 JWKS。依赖失效时，Worker 按 [worker-shutdown-policy.ts](../../apps/api/src/runtime/worker-shutdown-policy.ts) 停止取活并有界排空。
 
 镜像发布与宿主切换见 [CI 与镜像发布](../backend/ci-merge-automation.md)，开发期单工作空间源码调试 Worker 见 [开发快速通道](../backend/dev-fast-lane.md)，原生 Temporal 配置见 [客户 Temporal 运维](../../infra/temporal-platform/runbook.md)。
+
+### 联系人删除请求与姓名待核
+
+个人 DSR 先按原联系人及同公司强绑定擦除。注册处 ID 区分大小写。人工复核的独占渠道须有有效核验，具体登记方法见 [联系人身份与独立来源观测](../product-scope.md)。待删除行自身未核验的个人邮箱和个人电话仍须禁联并清理平台副本。职能邮箱、推断渠道及仍由其他人持有的渠道不随该人扩展。侧行在硬删前清理富集快照，并进入同一工件墓碑和清理队列。完成事件的 `erased_contact_refs` 包含所有已擦除联系人 ID。
+
+姓名相似联系人和仅凭姓名匹配的专利候选进入 `deletion_binding_review`。公司专利清理使用归一化申请人和国别，保留其他已知国家的同名公司。国别不明、归属有歧义的缓存交给值班人员核对。公司范围墓碑也覆盖未来新增发明人。单条专利裁决按原始观测写墓碑，同一个归一姓名可以有不同裁决。刷新和擦除进程须注入已有的 `PLATFORM_CONTACT_ERASURE_KEY`。刷新在访问 BigQuery 前检查配置。
+
+有候选时，请求从 `RECEIVED → FROZEN → ERASING` 进入 `AWAITING_BINDING_REVIEW`。截止日从受理时间算起，默认 20 天，`DSR_BINDING_REVIEW_DAYS` 接受 1–27 的整数。待核时引擎拒绝相关地址外联，并扣住包含该联系人或其历史草稿的公司周报和作战 CSV 行。到期继续冻结。
+
+值班人员用获授 `dsr_binding_reviewer` 的个人 PostgreSQL 登录运行以下命令。连接由 libpq 服务配置提供。工单使用内部引用。命令输出候选 UUID、状态、截止时间或裁决回执。
+
+```sh
+scripts/dsr-binding-review list WORKSPACE
+scripts/dsr-binding-review decide WORKSPACE REQUEST contact CANDIDATE erase TICKET
+scripts/dsr-binding-review decide WORKSPACE REQUEST patent_inventor_cache CANDIDATE retain TICKET
+```
+
+`retain` 记录 `RETAINED`，其他请求仍在待核的同一联系人继续冻结。`erase` 记录 `ERASE_APPROVED`，Worker 每小时复查并在同一事务内擦除、记录 `CONFIRMED_ERASED`。相同裁决和工单可以重放，冲突裁决会报错。所有候选处理完才写主请求回执、完成事件及 `COMPLETED`。宿主 `ops-check` 对未来三天到期项和逾期项分别告警。
+
+迁移保留原有墓碑和回执。旧 `contact_key` 与旧专利姓名墓碑不再参与姓名匹配。发布或恢复历史备份前只读清点这两类旧键及 `platform_contact_tombstone`；平台旧键未记录类型，非空时须结合原始受理工单复核。没有强证据的保留为受限历史，不能从盲键反推姓名，也不能批量改写为新主体。已确认的精确禁联与独占联系人绑定继续生效。
