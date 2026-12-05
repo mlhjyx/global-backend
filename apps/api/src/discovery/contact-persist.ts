@@ -2,7 +2,7 @@ import { cleanDiscoveredContactTitle } from './providers/team-context-title';
 import { Prisma } from '@prisma/client';
 import { contactSuppressionKeys } from './identity';
 import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
-import { loadCompanyPeople, normalizedChannel, recordRegistryObservation, registryPointValues, similarNames } from './person-binding';
+import { blockedIdentityTargets, loadCompanyPeople, normalizedChannel, recordRegistryObservation, registryPointValues, similarNames } from './person-binding';
 import { resolvePersonIdentity, PersonResolveHit } from './person-identity';
 import { GENERIC_CONTACT_TITLE, type LawfulBasis, type ProviderContactRecord } from './provider-contract';
 import {
@@ -143,6 +143,7 @@ export async function persistDiscoveredContacts(
   );
 
   const people = await loadCompanyPeople(tx, args.workspaceId, args.company.id);
+  const blockedIds = await blockedIdentityTargets(tx,args.workspaceId,people.map(p => p.id),suppressedContactKeys);
   for (const candidate of args.contacts) {
     const title = cleanDiscoveredContactTitle(candidate.title, candidate.fullName);
     if (title?.toLowerCase() === GENERIC_CONTACT_TITLE) {
@@ -212,6 +213,10 @@ export async function persistDiscoveredContacts(
       continue;
     }
     const hit: PersonResolveHit | null = rosterTarget ? { contactId: rosterTarget.id, matchRule: 'roster_target' } : candidateHit;
+    if (hit && blockedIds.has(hit.contactId)) {
+      skippedSuppressed += 1;
+      continue;
+    }
     const scope = { workspaceId: args.workspaceId, purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY };
     const observation = observationKey(args, c, email);
     if (!hit && observation && await tx.canonicalContact.findFirst({

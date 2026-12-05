@@ -188,3 +188,18 @@ export async function otherCompanyClaimsChannel(tx: Prisma.TransactionClient, wo
   }
   return false;
 }
+
+/** The target of a strong match can have a different name than the incoming
+ * observation. Check the target row itself while the caller holds the policy lock. */
+export async function blockedIdentityTargets(tx: Prisma.TransactionClient, ws: string, ids: string[], suppressions: ReadonlySet<string>) {
+  const blocked = new Set(ids.filter(id => suppressions.size && blindContactKeyCandidates('subject-row/v1:' + id,
+    {workspaceId:ws,purpose:PII_PURPOSE.CONTACT_DEDUPE_KEY}).some(key=>suppressions.has(key.toLowerCase()))));
+  if (!ids.length) return blocked;
+  const [catalog] = await tx.$queryRaw<{installed:boolean}[]>`SELECT to_regprocedure('public.list_dsr_reviews_v1(uuid)') IS NOT NULL AS installed`;
+  if (catalog?.installed) {
+    const held = await tx.$queryRaw<{candidate_id:string}[]>`SELECT candidate_id FROM public.deletion_binding_review
+      WHERE workspace_id=${ws}::uuid AND candidate_id=ANY(${ids}::uuid[]) AND candidate_type='contact' AND status IN ('PENDING','ERASE_APPROVED')`;
+    for (const row of held) blocked.add(row.candidate_id);
+  }
+  return blocked;
+}
