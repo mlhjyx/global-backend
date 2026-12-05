@@ -171,10 +171,12 @@ export class IcpFeedbackService {
       // Serialize the previous EMA read and subsequent upserts with a repair
       // of this profile. A quarantined family needs a verified clean history.
       await tx.$queryRaw`SELECT id FROM icp_definition WHERE id = ${icpId}::uuid FOR UPDATE`;
-      const quarantines = await tx.outreachLearningRepair.findMany({
-        where: { workspaceId: ctx.workspaceId, icpId, isolatedFields: { has: 'query_family' } },
-        select: { queryFamily: true },
-      });
+      // Prisma includes primary-key columns in findMany; the app principal
+      // deliberately has no access to the key or the repair's audit snapshot.
+      const quarantines = await tx.$queryRaw<Array<{ queryFamily: string }>>`
+        SELECT query_family AS "queryFamily" FROM public.outreach_learning_repair
+        WHERE workspace_id = ${ctx.workspaceId}::uuid AND icp_id = ${icpId}::uuid
+          AND 'query_family' = ANY(isolated_fields)`;
       for (const { queryFamily } of quarantines) families.delete(queryFamily);
       await tx.icpFeedback.deleteMany({ where: { icpId } });
       for (const row of rows.values()) {
