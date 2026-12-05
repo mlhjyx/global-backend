@@ -1,4 +1,5 @@
-import { anchorProductSearch, productCategorySearchTerms, supplementarySearchAnchors } from '../product-intent';
+import { resolveSearchMarkets, searchMarketContextEnabled, searchMarketCountryName, type SearchMarket } from '../search-localization';
+import { anchorProductSearch, hasProductTerm, productCategorySearchTerms, supplementarySearchAnchors } from '../product-intent';
 import { createHash } from 'node:crypto';
 import { getTask } from '../../ai-tasks/task-registry';
 import type { ModelGateway } from '../../model-gateway/model-gateway';
@@ -53,6 +54,34 @@ const SEARCH_TASK = 'discovery.web_search_candidates';
 const LINEAGE_RESULT_SCHEMA = 'discovery-web-search-candidates/v1';
 /** 可注册域名形态（与工具环 parseModelWebSearchAnswer 的域名校验一致）。 */
 const DOMAIN_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63})$/u;
+
+function describeModelSearchMarkets(markets: readonly SearchMarket[]): string[] {
+  return markets.length ? [
+    `按各市场当地语言写检索词：${markets.map(market => market.locale).join('、')}。每次 web_search 在 country 字段填写该条检索针对的国家代码。`,
+  ] : [];
+}
+
+function marketForModelSearch(
+  query: string,
+  markets: readonly SearchMarket[],
+  localization?: { country?: string; language?: string },
+): SearchMarket | undefined {
+  if (markets.length <= 1) return markets[0];
+  const chosen = markets.find(market => market.countryISO2 === localization?.country);
+  if (chosen) return chosen;
+
+  const named = markets.filter(market => {
+    const name = searchMarketCountryName(market);
+    return name && hasProductTerm(query, market.countryISO2 === 'GB' ? [name, 'UK'] : [name]);
+  });
+  if (named.length === 1) return named[0];
+
+  const language = localization?.language;
+  const matchingLocale = markets.find(market => market.locale.toLowerCase() === language);
+  if (matchingLocale) return matchingLocale;
+  const sameLanguage = markets.filter(market => market.language === language);
+  return sameLanguage.length === 1 ? sameLanguage[0] : undefined;
+}
 
 /**
  * 模型驱动的联网搜索 provider（获客通路 A 第三步；WEB-1）。
@@ -154,14 +183,14 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     };
   }
 
-  private searcher(ctx: ExecutionContext): (q: string) => Promise<readonly WebSearchToolHit[]> {
+  private searcher(ctx: ExecutionContext): (q: string, market?: SearchMarket) => Promise<readonly WebSearchToolHit[]> {
     const broker = this.deps.broker!;
     const mode = this.executor();
     if (mode === 'serper') {
-      return async (q) => {
-        const res = await broker.invoke<{ query: string }, SearchProviderOutput>(
+      return async (q, market) => {
+        const res = await broker.invoke<{ query: string; market?: SearchMarket }, SearchProviderOutput>(
           'serper.search',
-          { query: q },
+          { query: q, ...(market && { market }) },
           this.toolCtx(ctx),
         );
         const rows = Array.isArray(res.data?.results) ? res.data.results : [];
@@ -169,10 +198,10 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       };
     }
     if (mode === 'brave') {
-      return async (q) => {
-        const res = await broker.invoke<{ query: string }, SearchProviderOutput>(
+      return async (q, market) => {
+        const res = await broker.invoke<{ query: string; market?: SearchMarket }, SearchProviderOutput>(
           'brave.search',
-          { query: q },
+          { query: q, ...(market && { market }) },
           this.toolCtx(ctx),
         );
         const rows = Array.isArray(res.data?.results) ? res.data.results : [];
@@ -180,10 +209,10 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       };
     }
     if (mode === 'exa') {
-      return async (q) => {
-        const res = await broker.invoke<{ mode: 'search'; query: string }, SearchProviderOutput>(
+      return async (q, market) => {
+        const res = await broker.invoke<{ mode: 'search'; query: string; market?: SearchMarket }, SearchProviderOutput>(
           'exa.search',
-          { mode: 'search', query: q },
+          { mode: 'search', query: q, ...(market && { market }) },
           this.toolCtx(ctx),
         );
         const rows = Array.isArray(res.data?.results) ? res.data.results : [];
@@ -191,20 +220,20 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
       };
     }
     if (mode === 'deepseek') {
-      return async (q) => {
-        const res = await broker.invoke<{ query: string }, { results?: WebSearchToolHit[] }>(
+      return async (q, market) => {
+        const res = await broker.invoke<{ query: string; market?: SearchMarket }, { results?: WebSearchToolHit[] }>(
           'deepseek.search',
-          { query: q },
+          { query: q, ...(market && { market }) },
           this.toolCtx(ctx),
         );
         const rows = Array.isArray(res.data?.results) ? res.data.results : [];
         return rows.filter((row) => typeof row?.url === 'string' && row.url.length > 0);
       };
     }
-    return async (q) => {
-      const res = await broker.invoke<{ q: string }, SearxngSearchOutput>(
+    return async (q, market) => {
+      const res = await broker.invoke<{ q: string; market?: SearchMarket }, SearxngSearchOutput>(
         'searxng.search',
-        { q },
+        { q, ...(market && { market }) },
         this.toolCtx(ctx),
       );
       return res.data.results.map((row) => ({ url: row.url, title: row.title }));
@@ -307,6 +336,12 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
     const anchors = supplementarySearchAnchors(query);
     const categories = productCategorySearchTerms(query);
     let explored: readonly ModelWebSearchCandidate[];
+    const markets = searchMarketContextEnabled(this.env) ? resolveSearchMarkets(query) : [];
+    const searcher = this.searcher(ctx);
+    const baseModelContext = this.modelCtx(ctx);
+    const searchModelContext = markets.length
+      ? { ...baseModelContext, promptTrace: { marketLocalized: true as const } } : baseModelContext;
+
     try {
       const loop = await runModelWebSearch(
         {
@@ -318,7 +353,7 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
                 tools: [...input.tools],
                 ...(input.toolChoice ? { toolChoice: input.toolChoice } : {}),
               },
-              this.modelCtx(ctx),
+              searchModelContext,
             );
             const data: ChatResponse = response.data;
             return {
@@ -331,9 +366,10 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
               stopReason: data.stopReason,
             };
           },
-          search: async (q) => {
+          search: async (q, localization) => {
             const search = anchorProductSearch(q, anchors).slice(0, 300);
-            const rows = (await this.searcher(ctx)(search))
+            const market = marketForModelSearch(q, markets, localization);
+            const rows = (await searcher(search, market))
               .filter((hit) => !isBlockedDomain(hostOf(hit.url)));
             hits.push(...rows);
             return rows;
@@ -342,11 +378,13 @@ export class ModelWebSearchDiscoveryProvider implements CompanyDiscoveryAdapter 
         {
           icp: [
             this.icpText(query),
+            ...describeModelSearchMarkets(markets),
             ...(categories.length ? [
               `每条检索用一个短产品词和一种买家角色。第一组用常见品类加买家角色（品类：${categories.join('、')}），后续可按目标国次级地区、细分品类或授权经销词补充检索。`,
             ] : []),
           ].join('；'),
           ...(this.marketHint(query) ? { market: this.marketHint(query) } : {}),
+          ...(markets.length ? { searchMarkets: markets.map(market => market.countryISO2) } : {}),
           maxCandidates,
           ...(known.size > 0 ? { knownDomains: [...known] } : {}),
         },

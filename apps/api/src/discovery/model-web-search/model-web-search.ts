@@ -108,7 +108,7 @@ export interface ModelWebSearchDeps {
     toolChoice?: 'auto' | 'none';
   }): Promise<ModelWebSearchTurn>;
   /** web_search 工具的执行端（生产绑定 ToolBroker searxng.search）。 */
-  search(query: string): Promise<readonly WebSearchToolHit[]>;
+  search(query: string, localization?: { country?: string; language?: string }): Promise<readonly WebSearchToolHit[]>;
   /** 工具环上限（模型往返次数），缺省取 MODEL_WEB_SEARCH_MAX_ROUNDS（off 6 / 去帽 24）。 */
   maxRounds?: number;
   /** web_search 总调用上限，缺省取 MODEL_WEB_SEARCH_MAX_TOOL_CALLS（off 10 / 去帽 100）。 */
@@ -121,6 +121,7 @@ export interface ModelWebSearchInput {
   /** ISO 3166-1 alpha-2 市场；只作为提示，不代替校验。 */
   market?: string;
   language?: string;
+  searchMarkets?: readonly string[];
   /** 期望候选数量（1–50，默认 20）。 */
   maxCandidates?: number;
   /** 本轮前序来源已接收的规范化域名列表（提示模型跳过这些域名并探索新地区/新细分词）。 */
@@ -357,6 +358,19 @@ function toolResultMessage(
   };
 }
 
+function marketWebSearchTools(marketIds?: readonly string[]): readonly ChatToolDefinition[] {
+  return marketIds?.length ? [{
+    ...MODEL_WEB_SEARCH_TOOLS[0]!,
+    inputSchema: {
+      ...MODEL_WEB_SEARCH_TOOLS[0]!.inputSchema,
+      properties: {
+        ...(MODEL_WEB_SEARCH_TOOLS[0]!.inputSchema.properties as Record<string, unknown>),
+        country: { type: 'string', enum: [...marketIds], description: 'The target country of this query.' },
+      },
+    },
+  }] : MODEL_WEB_SEARCH_TOOLS;
+}
+
 /** Returns null when all rounds completed without a final answer. Wire and receipt errors propagate. */
 export async function runModelWebSearch(
   deps: ModelWebSearchDeps,
@@ -376,6 +390,8 @@ export async function runModelWebSearch(
       .map(normalizeKnownDomain)
       .filter((d): d is string => d !== null),
   );
+  const marketIds = input.searchMarkets;
+  const tools = marketWebSearchTools(marketIds);
   const messages: ChatMessage[] = buildModelWebSearchMessages(input);
   let toolCalls = 0;
   for (let round = 1; round <= maxRounds; round += 1) {
@@ -391,7 +407,7 @@ export async function runModelWebSearch(
       messages: [...messages],
       // Keep the tool definitions on the answer-only round: the history already carries tool
       // calls, and some upstreams reject tool-call history without tool definitions.
-      tools: MODEL_WEB_SEARCH_TOOLS,
+      tools,
       ...(answerOnly ? { toolChoice: 'none' as const } : {}),
     });
     if (answerOnly && (turn.stopReason === 'tool_use' || turn.toolUses.length > 0)) return null;
@@ -418,7 +434,13 @@ export async function runModelWebSearch(
         }
         const query = parseToolQuery(use.input);
         toolCalls += 1;
-        const hits = await deps.search(query);
+        const local = use.input as { country?: unknown; language?: unknown };
+        const hits = marketIds?.length ? await deps.search(query, {
+          country: typeof local.country === 'string' && /^[A-Z]{2}$/u.test(local.country) && marketIds.includes(local.country)
+            ? local.country : undefined,
+          language: typeof local.language === 'string' && /^[a-z]{2}(?:-[a-z]{2})?$/iu.test(local.language)
+            ? local.language.toLowerCase() : undefined,
+        }) : await deps.search(query);
         messages.push(toolResultMessage(use, hits, known));
       }
       continue;

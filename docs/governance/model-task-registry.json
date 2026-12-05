@@ -1569,6 +1569,69 @@
       ],
       "cacheable": false,
       "timingNotes": "下载 30 秒、解析 60 秒。"
+    },
+    {
+      "id": 43,
+      "taskId": "discovery.extract_company",
+      "name": "discovery.extract_company（短经营摘要启用）",
+      "code": "apps/api/src/discovery/providers/public-web.provider.ts",
+      "purpose": "在公开搜索判站首个真实请求中临时加入授权短摘要。关闭时使用既有基础提示。",
+      "route": "registered",
+      "sourceDefaultModel": "deepseek-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_ACQUISITION_TASK_MODELS",
+        "MODEL_ACQUISITION_MODEL",
+        "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
+        "MODEL_CROSS_CHANNEL_FALLBACKS_JSON"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": 20000,
+      "promptVersion": "prompt-v2",
+      "inputDataCategories": [
+        "公司资料",
+        "个人数据",
+        "受控经营摘要"
+      ],
+      "cacheable": true,
+      "promptVersionSource": "apps/api/src/model-gateway/search-prompt-versions.ts#SEARCH_JUDGE_SNIPPET_PROMPT_VERSION",
+      "promptSources": [
+        "apps/api/src/model-gateway/search-prompt-versions.ts#SEARCH_JUDGE_SNIPPET_PROMPT_VERSION",
+        "apps/api/src/discovery/providers/public-web.provider.ts#buildSearchJudgeClues",
+        "apps/api/src/model-gateway/search-judge-clues.ts#applyLiveSearchJudgeClues"
+      ],
+      "promptTemplateHash": "b95b8af77eb1da6bc5d477f14b33b270666b72bc3c52db98de62c3d3d5f91cda"
+    },
+    {
+      "id": 44,
+      "taskId": "discovery.web_search_candidates",
+      "name": "discovery.web_search_candidates（目标市场启用）",
+      "code": "apps/api/src/discovery/providers/model-web-search.provider.ts",
+      "purpose": "在探索轮按目标市场提示生成当地语言检索词，并用受控 country 枚举选择市场。",
+      "route": "chat-tools",
+      "sourceDefaultModel": "deepseek-v4-flash",
+      "sourceDefaultFallbackModels": [],
+      "envOverrides": [
+        "MODEL_DEFAULT_MODEL",
+        "MODEL_TIMEOUT_MS"
+      ],
+      "reasoningEffort": null,
+      "timeoutMs": 180000,
+      "primaryAttemptTimeoutMs": null,
+      "promptVersion": "prompt-v2",
+      "inputDataCategories": [
+        "公司资料"
+      ],
+      "cacheable": false,
+      "timingNotes": "每轮使用任务总限；轮数和工具次数另有限额。",
+      "promptVersionSource": "apps/api/src/model-gateway/search-prompt-versions.ts#MARKET_WEB_SEARCH_PROMPT_VERSION",
+      "promptSources": [
+        "apps/api/src/model-gateway/search-prompt-versions.ts#MARKET_WEB_SEARCH_PROMPT_VERSION",
+        "apps/api/src/discovery/providers/model-web-search.provider.ts#describeModelSearchMarkets",
+        "apps/api/src/discovery/model-web-search/model-web-search.ts#marketWebSearchTools"
+      ],
+      "promptTemplateHash": "2d5e5ebb3f6cb1cd8b7ba6bd077e8e1ed44ed412334fe13c689e685aa8a70616"
     }
   ]
 }

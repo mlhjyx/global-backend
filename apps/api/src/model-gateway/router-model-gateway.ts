@@ -1,3 +1,5 @@
+import { MARKET_WEB_SEARCH_PROMPT_VERSION } from './search-prompt-versions';
+import { applyLiveSearchJudgeClues, omitEchoedSearchJudgeEvidence, traceLiveSearchJudgePrompt } from './search-judge-clues';
 import { observeAcquisitionCall, startAcquisitionCall } from '../runtime/acquisition-call-observation';
 import { paidOperationKey } from "../common/paid-cost-ledger-contract";
 import { modelBudgetOperationKey } from "./model-budget-operation-identity";
@@ -445,7 +447,7 @@ export class RouterModelGateway extends ModelGateway {
       "generateStructured",
       input,
       ctx,
-      async (p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel, reasoningEffort) => {
+      async (p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel, reasoningEffort, observeLivePrompt) => {
         const scopedInput = withOptionalSignal(
           resolvedWebSearch !== undefined
             ? {
@@ -483,10 +485,13 @@ export class RouterModelGateway extends ModelGateway {
           );
         }
       };
-      const first = await p.generateStructured<T>(
-        providerInput,
+      const firstInput = providerInput.readSearchJudgeClues && !currentDiscoveryV3OperationScope(runCtx)
+        ? applyLiveSearchJudgeClues(providerInput) : providerInput;
+      if (firstInput.prompt !== providerInput.prompt) observeLivePrompt?.(firstInput);
+      const first = omitEchoedSearchJudgeEvidence(await p.generateStructured<T>(
+        firstInput,
         runCtx,
-      );
+      ), Boolean(providerInput.readSearchJudgeClues));
       const initialSettlementUnknown = first.usage?.gatewaySettlements?.some(
         (observation) => observation.status === "unknown",
       );
@@ -554,10 +559,10 @@ export class RouterModelGateway extends ModelGateway {
       }
       try {
         // R3: Do not re-run vendor web search on JSON repair; inject sanitized clues from first.webSearch instead.
-        const { vendorWebSearch: _omitRepairWebSearch, ...repairBaseInput } =
+        const { vendorWebSearch: _omitRepairWebSearch, readSearchJudgeClues: _omitSearchJudgeClues, ...repairBaseInput } =
           providerInput;
         const repairPromptWithClues = `${input.prompt}${formatWebSearchCluesForRepair(first.webSearch)}`;
-        repair = await p.generateStructured<T>(
+        repair = omitEchoedSearchJudgeEvidence(await p.generateStructured<T>(
           {
             ...repairBaseInput,
             prompt: buildStructuredRepairPrompt(
@@ -568,7 +573,7 @@ export class RouterModelGateway extends ModelGateway {
             ),
           },
           runCtx,
-        );
+        ), Boolean(scopedInput.readSearchJudgeClues));
       } catch (err) {
         if (err instanceof ExternalActionDeniedError) throw err;
         // A repair that answered unusably again is one bad item; a repair that
@@ -753,6 +758,7 @@ export class RouterModelGateway extends ModelGateway {
       resolvedWebSearch?: VendorWebSearchConfig,
       effectiveWebSearchModel?: string,
       reasoningEffort?: ReasoningEffort,
+      observeLivePrompt?: (firstInput: GenerateStructuredInput) => void,
     ) => Promise<ModelResult<T>>,
   ): Promise<ModelResult<T>> {
     assertCandidatePhysicalExecutionAllowed();
@@ -770,8 +776,13 @@ export class RouterModelGateway extends ModelGateway {
     const reasoningEffort = op === "reviewVision" || op === "embed"
       ? undefined
       : input.reasoningEffort ?? registeredTask?.reasoningEffort;
-    const promptTrace = this.trace && registeredTask && op !== "embed"
-      ? modelPromptTrace(registeredTask.promptVersion, { ...input, reasoningEffort }, ctx)
+    const promptVersion = op === "generateChatWithTools" && input.task === "discovery.web_search_candidates" &&
+      ctx.promptTrace?.marketLocalized ? MARKET_WEB_SEARCH_PROMPT_VERSION : registeredTask?.promptVersion;
+    const promptTrace = this.trace && promptVersion && op !== "embed"
+      ? modelPromptTrace(promptVersion, { ...input, reasoningEffort }, ctx)
+      : undefined;
+    const observeLivePrompt = promptTrace
+      ? (firstInput: GenerateStructuredInput) => Object.assign(promptTrace, traceLiveSearchJudgePrompt(firstInput, ctx.workspaceId, promptTrace))
       : undefined;
     const recordTrace = (entry: Parameters<AiTraceSink["record"]>[0]) =>
       this.trace?.record({ ...entry, promptTrace });
@@ -828,7 +839,7 @@ export class RouterModelGateway extends ModelGateway {
       runCtx: AiContext,
       signal?: AbortSignal,
     ) => observeAcquisitionCall('model', p.id, async () => {
-      const result = await call(p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel, reasoningEffort);
+      const result = await call(p, runCtx, signal, resolvedWebSearch, effectiveWebSearchModel, reasoningEffort, observeLivePrompt);
       const searches = result.webSearch?.searchActionRequests ?? result.usage?.webSearchActionRequests;
       if (searches && Number.isSafeInteger(searches) && searches > 0) {
         startAcquisitionCall('vendor_search', p.id)?.('unknown', undefined, undefined, searches);

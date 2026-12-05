@@ -172,7 +172,20 @@ function main() {
     if (entry.taskId !== null) {
       if (!contracts.has(entry.taskId)) errors.push(`调用明细引用了未注册任务：${entry.taskId}`);
       covered.add(entry.taskId);
-      if (entry.promptVersion !== ledger.registrations[entry.taskId]?.promptVersion) {
+      const baseVersion = ledger.registrations[entry.taskId]?.promptVersion;
+      if (entry.promptVersionSource) {
+        const [path, symbol] = entry.promptVersionSource.split('#');
+        const declared = findNamed(source(path), symbol).initializer;
+        if (!declared || literalValue(declared) !== entry.promptVersion ||
+            !versionPattern.test(entry.promptVersion) || !versionPattern.test(baseVersion) ||
+            BigInt(entry.promptVersion.slice(8)) <= BigInt(baseVersion.slice(8)) ||
+            !entry.promptSources?.includes(entry.promptVersionSource)) {
+          errors.push(`${entry.name} 的开关变体须登记源码版本、模板来源及高于默认的版本`);
+        } else {
+          checkFingerprint(entry.name, entry, bases.map(base => base.calls.find(item => item.name === entry.name)),
+            templateDigest(entry.promptSources), write);
+        }
+      } else if (entry.promptVersion !== baseVersion) {
         errors.push(`${entry.name} 的 promptVersion 与所属任务不一致`);
       }
     } else if (entry.promptSources) {

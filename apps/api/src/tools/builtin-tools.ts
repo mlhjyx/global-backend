@@ -142,7 +142,10 @@ function publicOrigin(rawUrl: string | undefined): string | null {
   }
 }
 
-/** One searxng.search result: exactly what the durable contract searxng-search/v1 keeps. */
+import { rememberSearxJudgeEvidence } from './search-judge-snippets';
+import type { SearchMarket } from '../discovery/search-localization';
+
+/** Enumerable search fields are the closed searxng-search/v1 result. */
 export type SearxngSearchResult = { url: string; title?: string; businessTerms?: string[] };
 export type SearxngSearchOutput = { results: SearxngSearchResult[] };
 
@@ -151,6 +154,7 @@ export const searxngSearchTool: Tool<
   {
     q: string;
     summaryDomain?: string;
+    market?: SearchMarket;
     categories?: SearxCategory[];
     engines?: string[];
     language?: string;
@@ -200,7 +204,7 @@ export const searxngSearchTool: Tool<
     await assertToolExternalActionAuthorized(ctx);
     try {
       const results = await searxSearchPageNative({ ...input, pageno: input.page }, ctx.workspaceId, ctx.dispatchDiscoveryV3Wire);
-      return { data: { results: durableSearxResults(results.filter((result) => publicOrigin(result.url)), input.summaryDomain) }, costCents: 0 };
+      return { data: { results: durableSearxResults(results.filter((result) => publicOrigin(result.url)), input.summaryDomain, ctx.searchJudgeEvidence ? ctx.searchJudgeProductAnchors ?? [] : undefined) }, costCents: 0 };
     } catch (error) {
       if (
         error instanceof SearxngLookupUnavailable ||
@@ -218,6 +222,8 @@ export const searxngSearchTool: Tool<
       const results = await searxSearchPaged(
         {
           q: input.q,
+          market: input.market,
+          summaryDomain: input.summaryDomain,
           categories: input.categories,
           engines: input.engines,
           language: input.language,
@@ -230,7 +236,7 @@ export const searxngSearchTool: Tool<
         ctx?.signal,
         ctx?.onDomainLookupPhase,
       );
-      return { data: { results: durableSearxResults(results, input.summaryDomain) }, costCents: 0 };
+      return { data: { results: durableSearxResults(results, input.summaryDomain, ctx.searchJudgeEvidence ? ctx.searchJudgeProductAnchors ?? [] : undefined) }, costCents: 0 };
     } catch (error) {
       recordSearxngCooldownError(error);
       throw error;
@@ -359,7 +365,7 @@ const SEARX_DURABLE_RESULT_LIMIT = 20;
  *（lawful-basis 门之后的联系人发现）契约下使用。产品负责人 2026-10-31 拍板 D1。
  */
 export const socialSearchTool: Tool<
-  { q: string; pages?: number; language?: string },
+  { q: string; pages?: number; language?: string; market?: SearchMarket },
   SearxngSearchOutput
 > = {
   id: "social.search",
@@ -397,7 +403,7 @@ export const socialSearchTool: Tool<
   healthCheck: checkSearxSearchHealth,
   execute: async (input, ctx) => {
     const results = await searxSearchPaged(
-      { q: input.q, language: input.language },
+      { q: input.q, language: input.language, market: input.market },
       input.pages ?? 1,
       30_000,
       ctx?.workspaceId, ctx.signal,
@@ -415,7 +421,9 @@ const SEARX_DURABLE_URL_CHARS = 2048;
  * personal profile page names one in its URL and title; neither leaves this tool,
  * which declares personalData: false.
  */
-function durableSearxResults(results: readonly SearxResult[], summaryDomain?: string): SearxngSearchResult[] {
+function durableSearxResults(
+  results: readonly SearxResult[], summaryDomain?: string, productAnchors?: readonly string[],
+): SearxngSearchResult[] {
   return results
     .flatMap((result): SearxngSearchResult[] => {
       const url: unknown = result.url;
@@ -428,7 +436,9 @@ function durableSearxResults(results: readonly SearxResult[], summaryDomain?: st
       const title = typeof result.title === "string" ? durableTitle(result.title) : null;
       if (summaryDomain && !isCompanyWebsitePageUrl(url, summaryDomain)) return [];
       const terms = summaryDomain ? snippetBusinessTerms(result.content) : [];
-      return [{ url, ...(title === null ? {} : { title }), ...(terms.length ? { businessTerms: terms } : {}) }];
+      const hit = { url, ...(title === null ? {} : { title }), ...(terms.length ? { businessTerms: terms } : {}) };
+      if (productAnchors && !summaryDomain) rememberSearxJudgeEvidence(hit, result, productAnchors);
+      return [hit];
     })
     .slice(0, SEARX_DURABLE_RESULT_LIMIT);
 }

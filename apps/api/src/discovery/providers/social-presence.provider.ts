@@ -1,3 +1,4 @@
+import { searchMarketForCountry, type SearchMarket } from '../search-localization';
 import { isContactSourceTimeout } from '../../execution-limits/contact-source-clock';
 import { ModelGateway } from '../../model-gateway/model-gateway';
 import { getTask } from '../../ai-tasks/task-registry';
@@ -643,6 +644,7 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
       ? company.country.trim().toLowerCase()
       : undefined;
 
+    const market = searchMarketForCountry(company.country);
     let exaSucceeded = false;
     const exaPeopleQuery = plan.exaPeopleQuery
       ? compactExaPeopleQuery({
@@ -655,9 +657,9 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
     if (!ctx.signal?.aborted && MAX_SOCIAL_EXA_PEOPLE_QUERIES > 0 && exaPeopleQuery) {
       try {
         const output = await broker.invoke<
-          { query: string; numResults?: number },
+          { query: string; numResults?: number; market?: SearchMarket },
           { results: SearxResultLike[] }
-        >('social.search_exa_people', { query: exaPeopleQuery, numResults: 10 }, this.toolCtx(ctx));
+        >('social.search_exa_people', { query: exaPeopleQuery, numResults: 10, ...(market && { market }) }, this.toolCtx(ctx));
         costCents += typeof output.costCents === 'number' ? output.costCents : 0;
         exaSucceeded = output.degraded !== true;
         this.ingestSocialHits(output.data?.results ?? [], company, seen, bump);
@@ -671,9 +673,9 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
       if (ctx.signal?.aborted || seen.size >= 8 || seen.size >= MAX_CONTACTS_PER_DISCOVERY_ADAPTER) break;
       try {
         const output = await broker.invoke<
-          { query: string; num?: number; gl?: string },
+          { query: string; num?: number; gl?: string; hl?: string },
           { results: SearxResultLike[] }
-        >('social.search_serper', { query, num: 10, ...(gl ? { gl } : {}) }, this.toolCtx(ctx));
+        >('social.search_serper', { query, num: 10, ...(gl ? { gl } : {}), ...(market && { hl: market.language }) }, this.toolCtx(ctx));
         costCents += typeof output.costCents === 'number' ? output.costCents : 0;
         if (output.degraded !== true) serperSucceeded = true;
         this.ingestSocialHits(output.data?.results ?? [], company, seen, bump);
@@ -688,9 +690,9 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
         if (ctx.signal?.aborted || seen.size >= MAX_CONTACTS_PER_DISCOVERY_ADAPTER) break;
         try {
           const output = await broker.invoke<
-            { q: string; pages?: number },
+            { q: string; pages?: number; market?: SearchMarket },
             { results: SearxResultLike[] }
-          >('social.search', { q, pages: 1 }, this.toolCtx(ctx));
+          >('social.search', { q, pages: 1, ...(market && { market }) }, this.toolCtx(ctx));
           costCents += typeof output.costCents === 'number' ? output.costCents : 0;
           this.ingestSocialHits(output.data?.results ?? [], company, seen, bump);
         } catch (err) {

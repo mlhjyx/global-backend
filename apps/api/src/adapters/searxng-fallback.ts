@@ -11,6 +11,8 @@ import {
   resolveSerperApiKey,
   serperSearch,
   type SearchProviderDeps,
+  type SerperSearchInput,
+  type ExaSearchInput,
   type SearchProviderResponse,
 } from "./search-providers";
 import type { SearxQuery, SearxResult } from "./searxng";
@@ -47,11 +49,11 @@ export interface SearxngFallbackDeps {
   ) => Promise<boolean> | boolean;
   readonly beforeRequest?: () => Promise<void>;
   readonly serper?: (
-    input: { query: string; num?: number; hl?: string },
+    input: SerperSearchInput,
     deps?: SearchProviderDeps,
   ) => Promise<SearchProviderResponse>;
   readonly exa?: (
-    input: { query: string; numResults?: number },
+    input: ExaSearchInput,
     deps?: SearchProviderDeps,
   ) => Promise<SearchProviderResponse>;
 }
@@ -206,6 +208,7 @@ async function runAdapterFallbackChain(
       const response = await serperFn(
         {
           query: query.q,
+          ...(query.market && { market: query.market }),
           num: Math.min(20, Math.max(1, maxResults)),
           hl: normalizeSearchLanguage(query.language),
         },
@@ -240,6 +243,7 @@ async function runAdapterFallbackChain(
       const response = await exaFn(
         {
           query: query.q,
+          ...(query.market && { market: query.market }),
           numResults: Math.min(20, Math.max(1, maxResults)),
         },
         { ...providerDeps, apiKey: exaKey },
@@ -358,6 +362,7 @@ async function runBrokerFallbackChain(
     try {
       const input: SerperSearchToolInput = {
         query: query.q,
+        ...(query.market && { market: query.market }),
         num: Math.min(20, Math.max(1, maxResults)),
         ...(normalizeSearchLanguage(query.language)
           ? { hl: normalizeSearchLanguage(query.language) }
@@ -401,6 +406,7 @@ async function runBrokerFallbackChain(
       const input: ExaSearchToolInput = {
         mode: "search",
         query: query.q,
+        ...(query.market && { market: query.market }),
         numResults: Math.min(20, Math.max(1, maxResults)),
       };
       const out = await broker.invoke<ExaSearchToolInput, SearchProviderOutput>(

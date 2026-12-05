@@ -18,7 +18,7 @@ export interface AiContext {
   runId?: string;
   correlationId?: string;
   /** Internal trace inputs set by the task runtime, outside request/settlement identity. */
-  promptTrace?: { readonly promptHash?: string; readonly fallbackIndex?: number | null };
+  promptTrace?: { readonly promptHash?: string; readonly fallbackIndex?: number | null; readonly marketLocalized?: true };
   /**
    * Acquisition suppression admission. RouterModelGateway evaluates it before
    * every provider wire call, including fallback and structured repair calls.
@@ -167,6 +167,8 @@ export interface GenerateTextInput {
 
 export interface GenerateStructuredInput {
   task: string;
+  /** Public-web site judgement only. Read at a fresh physical send and never part of replay material. */
+  readSearchJudgeClues?: () => string;
   prompt: string;
   system?: string;
   model?: string;
