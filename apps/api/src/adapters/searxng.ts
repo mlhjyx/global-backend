@@ -1,4 +1,4 @@
-import { countryHintQuery, searxMarketLanguage } from './search-market-wire';
+import { countryHintQuery, recordSearxMarketStatus, searxMarketLanguage } from './search-market-wire';
 import type { SearchMarket } from '../discovery/search-localization';
 /**
  * SearXNG 客户端（自托管元搜索，发现层的公共底座）。
@@ -28,6 +28,7 @@ export type SearxCategory =
 export interface SearxQuery {
   q: string;
   market?: SearchMarket;
+  summaryDomain?: string;
   categories?: SearxCategory[];
   engines?: string[]; // 指定单/多引擎，如 ['wikidata'] / ['openstreetmap']
   language?: string; // 'en' | 'de' | 'zh' ...
@@ -187,7 +188,7 @@ function baseUrl(): string {
 }
 
 function searchParams(query: SearxQuery): URLSearchParams {
-  const q = query.market ? countryHintQuery(query.q, query.market, 1_000) : query.q;
+  const q = query.market && !query.summaryDomain ? countryHintQuery(query.q, query.market, 1_000) : query.q;
   const params = new URLSearchParams({ q, format: 'json' });
   if (query.categories?.length) params.set('categories', query.categories.join(','));
   if (query.engines?.length) params.set('engines', query.engines.join(','));
@@ -254,6 +255,7 @@ export async function searxSearch(
     const finish = startAcquisitionCall('search', 'searxng');
     let serverTiming: string | undefined;
     try {
+      if (query.market) recordSearxMarketStatus(query.market);
       const res = await fetch(`${baseUrl()}/search?${params.toString()}`, {
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         headers: { Accept: 'application/json' },
@@ -351,6 +353,7 @@ export async function searxSearchPageNative(
     let serverTiming: string | undefined;
     const observedDispatch: DiscoverySourceDispatch = send => dispatch(signal => {
       finish = startAcquisitionCall('search', 'searxng');
+      if (query.market) recordSearxMarketStatus(query.market);
       return send(signal);
     });
     const json = await requestDiscoverySourceJson<Partial<SearxResponse> & { unresponsive_engines?: unknown }>(endpoint, {

@@ -1,5 +1,3 @@
-import { rememberSearxJudgeEvidence } from './search-judge-snippets';
-import type { SearchMarket } from '../discovery/search-localization';
 import { recordAcquisitionCacheUse } from "../runtime/acquisition-call-observation";
 import { setTimeout as delay } from 'node:timers/promises';
 import { snippetBusinessTerms } from '../discovery/streaming/search-summary';
@@ -148,6 +146,9 @@ function publicOrigin(rawUrl: string | undefined): string | null {
   }
 }
 
+import { rememberSearxJudgeEvidence } from './search-judge-snippets';
+import type { SearchMarket } from '../discovery/search-localization';
+
 /** Enumerable search fields are the closed searxng-search/v1 result. */
 export type SearxngSearchResult = { url: string; title?: string; businessTerms?: string[] };
 export type SearxngSearchOutput = { results: SearxngSearchResult[] };
@@ -207,7 +208,7 @@ export const searxngSearchTool: Tool<
     await assertToolExternalActionAuthorized(ctx);
     try {
       const results = await searxSearchPageNative({ ...input, pageno: input.page }, ctx.workspaceId, ctx.dispatchDiscoveryV3Wire);
-      return { data: { results: durableSearxResults(results.filter((result) => publicOrigin(result.url)), input.summaryDomain, ctx.searchJudgeEvidence) }, costCents: 0 };
+      return { data: { results: durableSearxResults(results.filter((result) => publicOrigin(result.url)), input.summaryDomain, ctx.searchJudgeEvidence ? ctx.searchJudgeProductAnchors ?? [] : undefined) }, costCents: 0 };
     } catch (error) {
       if (
         error instanceof SearxngLookupUnavailable ||
@@ -226,6 +227,7 @@ export const searxngSearchTool: Tool<
         {
           q: input.q,
           market: input.market,
+          summaryDomain: input.summaryDomain,
           categories: input.categories,
           engines: input.engines,
           language: input.language,
@@ -238,7 +240,7 @@ export const searxngSearchTool: Tool<
         ctx?.signal,
         ctx?.onDomainLookupPhase,
       );
-      return { data: { results: durableSearxResults(results, input.summaryDomain, ctx.searchJudgeEvidence) }, costCents: 0 };
+      return { data: { results: durableSearxResults(results, input.summaryDomain, ctx.searchJudgeEvidence ? ctx.searchJudgeProductAnchors ?? [] : undefined) }, costCents: 0 };
     } catch (error) {
       recordSearxngCooldownError(error);
       throw error;
@@ -424,7 +426,7 @@ const SEARX_DURABLE_URL_CHARS = 2048;
  * which declares personalData: false.
  */
 function durableSearxResults(
-  results: readonly SearxResult[], summaryDomain?: string, searchJudgeEvidence?: true,
+  results: readonly SearxResult[], summaryDomain?: string, productAnchors?: readonly string[],
 ): SearxngSearchResult[] {
   return results
     .flatMap((result): SearxngSearchResult[] => {
@@ -439,7 +441,7 @@ function durableSearxResults(
       if (summaryDomain && !isCompanyWebsitePageUrl(url, summaryDomain)) return [];
       const terms = summaryDomain ? snippetBusinessTerms(result.content) : [];
       const hit = { url, ...(title === null ? {} : { title }), ...(terms.length ? { businessTerms: terms } : {}) };
-      if (searchJudgeEvidence && !summaryDomain) rememberSearxJudgeEvidence(hit, result);
+      if (productAnchors && !summaryDomain) rememberSearxJudgeEvidence(hit, result, productAnchors);
       return [hit];
     })
     .slice(0, SEARX_DURABLE_RESULT_LIMIT);

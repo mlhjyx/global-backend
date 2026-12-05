@@ -271,8 +271,8 @@ function targetCountries(filters: Record<string, unknown>): CountryEntry[] {
 }
 
 export type SearchMarket = Readonly<{
-  countryISO2?: string;
-  language: string;
+  countryISO2: string;
+  language: SearchLanguage;
   locale: string;
 }>;
 
@@ -284,9 +284,29 @@ export function resolveSearchMarkets(query: { filters?: Record<string, unknown> 
   const countries = targetCountries(query.filters ?? {});
   return countries.map((country) => {
     const countryISO2 = country.iso2.toUpperCase();
-    const language = country.language === 'en' ? new Intl.Locale(`und-${countryISO2}`).maximize().language : country.language;
+    // Use the same explicit B2B language as keyword generation. Dynamic ISO countries use English.
+    const { language } = country;
     return { countryISO2, language, locale: `${language}-${countryISO2}` };
   });
+}
+
+/** Preserve display words for query generation and ISO codes for filter resolution. */
+export function filtersForSearchMarket(
+  filters: Record<string, unknown> | undefined,
+  market: SearchMarket,
+  multipleMarkets: boolean,
+): Record<string, unknown> {
+  const crossBorderRegion = strings(filters?.region).some(region => {
+    const countries = marketRegionCodes(region);
+    return countries && countries.length > 1;
+  });
+  return {
+    ...filters,
+    country: searchMarketCountryName(market) ?? market.countryISO2,
+    iso_country: market.countryISO2,
+    buyer_country: undefined,
+    ...(multipleMarkets || crossBorderRegion ? { region: undefined } : {}),
+  };
 }
 
 /** Existing business identity, e.g. a buyer's registered country or a seller's website. */
@@ -298,11 +318,12 @@ export function searchMarketForCountry(country?: string | null, region?: string 
 export function planMarketSearches(
   query: { filters?: Record<string, unknown> },
   limit: number,
-  build: (market?: SearchMarket) => readonly string[],
+  build: (market?: SearchMarket, multipleMarkets?: boolean) => readonly string[],
 ): Array<{ q: string; market?: SearchMarket }> {
-  const markets = searchMarketContextEnabled() ? resolveSearchMarkets(query).slice(0, limit) : [];
+  const targets = searchMarketContextEnabled() ? resolveSearchMarkets(query) : [];
+  const markets = targets.slice(0, limit);
   if (!markets.length) return build().slice(0, limit).map(q => ({ q }));
-  const batches = markets.map(market => build(market));
+  const batches = markets.map(market => build(market, targets.length > 1));
   return Array.from({ length: limit }, (_, index) => batches.flatMap((batch, marketIndex) => {
     const q = batch[index];
     return q ? [{ q, market: markets[marketIndex] }] : [];
@@ -310,11 +331,8 @@ export function planMarketSearches(
 }
 
 export function searchMarketCountryName(market: SearchMarket): string | undefined {
-  const code = market.countryISO2?.toLowerCase();
-  if (!code) return undefined;
-  const entry = COUNTRIES.find(country => country.iso2 === code);
-  if (entry?.language === market.language) return entry.name;
-  return new Intl.DisplayNames([market.language], { type: 'region', fallback: 'none' }).of(code.toUpperCase());
+  const code = market.countryISO2.toLowerCase();
+  return (COUNTRIES.find(country => country.iso2 === code) ?? dynamicCountryByIso2(code))?.name;
 }
 
 export function searchLanguageFor(query: { filters?: Record<string, unknown> }): SearchLanguage {
@@ -390,6 +408,11 @@ export function tradeRoleFor(query: { filters?: Record<string, unknown> }): Trad
   if (distributorAt < 0) return 'manufacturer';
   // Both vocabularies present ("manufacturer that imports …"): the role named first wins.
   return distributorAt < manufacturerAt ? 'distributor' : 'manufacturer';
+}
+
+/** Closed multilingual role vocabulary for classifying an untrusted search excerpt. */
+export function businessSearchRoleTerms(role: TradeRole): readonly string[] {
+  return [...new Set(Object.values(ROLE_TERMS[role]).flat())];
 }
 
 export function tradeRoleTerms(role: TradeRole | null, language: SearchLanguage): readonly string[] {

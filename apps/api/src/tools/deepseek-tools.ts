@@ -1,4 +1,4 @@
-import { semanticMarketQuery } from '../adapters/search-market-wire';
+import { countryHintQuery, recordSearchMarketStatus } from '../adapters/search-market-wire';
 import type { SearchMarket } from '../discovery/search-localization';
 /**
  * deepseek.search / deepseek.fetch —— DeepSeek Search & Fetch API 的 ToolBroker 工具
@@ -163,7 +163,6 @@ export function createDeepSeekSearchTool(
         : { healthy: false, detail: "DEEPSEEK_API_KEY not configured" },
     // One wire per attempt: the adapter calls ctx.beforePhysicalWire immediately before each send.
     physicalWireObservation: "before_each_wire",
-    discoveryV3SingleWireTimeoutMs: 30_000,
     execute: async (input, ctx) => {
       const normalized = normalizeSearchInput(input);
       const apiKey = resolveDeepSeekApiKey();
@@ -171,10 +170,13 @@ export function createDeepSeekSearchTool(
         return { data: { results: [] }, costCents: 0, degraded: true };
       }
       await assertToolExternalActionAuthorized(ctx);
+      const query = input.market ? countryHintQuery(normalized.query, input.market, DEEPSEEK_QUERY_MAX_CHARS) : normalized.query;
+      if (input.market) recordSearchMarketStatus('deepseek', input.market,
+        query === normalized.query ? 'unsupported' : 'query_hint_only', 'unsupported');
       const response = await dependencies.deepSeekSearch(
-        { query: input.market ? semanticMarketQuery(normalized.query, input.market, DEEPSEEK_QUERY_MAX_CHARS) : normalized.query, count: normalized.count },
+        { query, count: normalized.count },
         {
-          apiKey, signal: ctx.signal, dispatchDiscoveryV3Wire: ctx.dispatchDiscoveryV3Wire,
+          apiKey,
           beforeRequest: async () => {
             await assertToolExternalActionAuthorized(ctx);
             await ctx.beforePhysicalWire?.();

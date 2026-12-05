@@ -1,10 +1,11 @@
-import { liveSearchJudgeEvidence, searchJudgeEvidenceEnabled, type SearchJudgeSnippet } from '../../tools/search-judge-snippets';
+import { recordSearchMarketStatus } from '../../adapters/search-market-wire';
+import { canonicalSearchJudgeUrl, liveSearchJudgeEvidence, searchJudgeEvidenceEnabled, type SearchJudgeSnippet } from '../../tools/search-judge-snippets';
 import { withContactRenderBudget } from '../../execution-limits/contact-source-clock';
 import { hasContactForm } from '../website-profile/contact-paths';
 import { isPublicHttpTransportFailure } from '../../adapters/guarded-http';
 import type { DiscoveryProviderResultItem } from '../provider-contract';
 import { keepControlledTerms } from '../source-payload-mapping';
-import { anchorProductSearch, hasProductTerm, productCategorySearchTerms, productSearchAnchors, readProductIntent, supplementarySearchAnchors } from '../product-intent';
+import { anchorProductSearch, hasProductTerm, productCategorySearchTerms, productSearchAnchors, productTerms, readProductIntent, supplementarySearchAnchors } from '../product-intent';
 import { collectWebsitePersonalEmails } from './website-mailbox';
 import { normalizeCompanyNameTypography as companyName } from '../company-name-format';
 import { readBuyerProcurementScenario } from '../buyer-procurement-scenarios';
@@ -84,7 +85,7 @@ import {
   MAX_SEARCHES_PER_QUERY,
   isForeignCountryDomain,
   partitionSearchTerms,
-  planMarketSearches, resolveSearchMarkets, searchMarketContextEnabled,
+  filtersForSearchMarket, planMarketSearches, resolveSearchMarkets, searchMarketContextEnabled,
   type SearchMarket,
   searchCountryName,
   searchLanguageFor,
@@ -221,8 +222,8 @@ export class PublicWebDiscoveryProvider
         }),
       };
     }
-    const searches = planMarketSearches(query, MAX_SEARCHES_PER_QUERY, market => buildSearchQueries(
-      market ? { ...query, filters: { ...query.filters, country: market.countryISO2, iso_country: undefined, buyer_country: undefined } } : query,
+    const searches = planMarketSearches(query, MAX_SEARCHES_PER_QUERY, (market, multipleMarkets) => buildSearchQueries(
+      market ? { ...query, filters: filtersForSearchMarket(query.filters, market, multipleMarkets === true) } : query,
     ));
     // P2 §2.3：被剥离的词留痕（规划器关键词语言与目标市场不一致的直接证据；截断防日志放大）。
     {
@@ -258,14 +259,17 @@ export class PublicWebDiscoveryProvider
     }
     const language = searchLanguageFor(query);
     const countryIso = resolveTargetCountryIso(query);
+    const anchors = searchJudgeEvidenceEnabled()
+      ? productTerms([...productSearchAnchors(query), ...productTerms(query.filters?.product)]) : undefined;
     const perQuery: SearxngSearchResult[][] = [];
     const engineResults: SearchSourceBucket[][] = [];
     for (const { q, market } of searches) {
-      const buckets = await this.search(q, market?.language ?? language, ctx, market?.countryISO2 ?? countryIso, market);
+      const buckets = await this.search(q, market?.language ?? language, ctx, market?.countryISO2 ?? countryIso, market, anchors);
       engineResults.push(buckets);
       perQuery.push(fuseSearchEngineHits(buckets));
     }
-    const extraHits = await this.supplementaryDiscoveryHits(query, searches, language, countryIso, ctx, opts);
+    const similarHits = new Set<SearxngSearchResult>();
+    const extraHits = await this.supplementaryDiscoveryHits(query, searches, language, countryIso, ctx, opts, similarHits);
     if (extraHits.length > 0) perQuery.push(extraHits);
     const observed: DiscoveryProviderResultItem[] | undefined =
       opts?.captureProviderResults && (engineResults.length > 0 || extraHits.length > 0) ? [] : undefined;
@@ -276,7 +280,7 @@ export class PublicWebDiscoveryProvider
         if (snippet && !snippets.has(hit.url)) snippets.set(hit.url, snippet);
       }
     }
-    const candidates = collectPublicWebCandidateHits(perQuery, query, opts, observed, snippets);
+    const candidates = collectPublicWebCandidateHits(perQuery, query, opts, observed, snippets, similarHits);
     const domainOutcomes = new Map<string, { recordIndex?: number; ruleCode?: string }>();
     const domains = [...candidates.keys()];
     const dedup = new Map<string, ProviderCompanyRecord>();
@@ -345,10 +349,11 @@ export class PublicWebDiscoveryProvider
     ctx: ExecutionContext,
     countryIso?: string,
     market?: SearchMarket,
+    judgeProductAnchors?: readonly string[],
   ): Promise<SearchSourceBucket[]> {
     const toolCtx: ToolContext = {
       ...this.toolCtx(ctx, 'discovery.extract_company'),
-      ...(searchJudgeEvidenceEnabled() && { searchJudgeEvidence: true }),
+      ...(searchJudgeEvidenceEnabled() && { searchJudgeEvidence: true, searchJudgeProductAnchors: judgeProductAnchors }),
     };
     const buckets: SearchSourceBucket[] = [];
     let searxngUnavailable: SearxngLookupUnavailable | undefined;
@@ -452,6 +457,7 @@ export class PublicWebDiscoveryProvider
     countryIso: string | undefined,
     ctx: ExecutionContext,
     opts?: DiscoveryOptions,
+    similarHits?: Set<SearxngSearchResult>,
   ): Promise<SearxngSearchResult[]> {
     const toolCtx = this.toolCtx(ctx, 'discovery.extract_company');
     const out: SearxngSearchResult[] = [];
@@ -463,23 +469,27 @@ export class PublicWebDiscoveryProvider
 
     if (resolveExaApiKey() && seeds.length > 0) {
       const markets = searchMarketContextEnabled() ? resolveSearchMarkets(query) : [];
-      for (const [index, seed] of seeds.entries()) {
-        const market = markets[index % markets.length];
-        const similarUrl = /^https?:\/\//iu.test(seed.trim()) ? seed.trim() : `https://${seed.trim()}/`;
+      const targetTlds = targetCountryTlds(query);
+      const urls = seeds.map(seed => /^https?:\/\//iu.test(seed.trim()) ? seed.trim() : `https://${seed.trim()}/`);
+      // FindSimilar accepts a seed URL only. Share that response across all targets.
+      const seedUrls = markets.length ? [...new Set(urls.map(url => URL.parse(url)?.href ?? url))] : urls;
+      for (const similarUrl of seedUrls) {
         const hits = await this.invokeOptionalSearch(
-          () =>
-            this.deps.broker!.invoke<
-              ExaSearchToolInput,
-              SearchProviderOutput
-            >(
-              'exa.search',
-              { mode: 'find_similar', similarUrl, numResults: 10, ...(market && { market }) },
-              toolCtx,
-            ),
+          () => this.deps.broker!.invoke<ExaSearchToolInput, SearchProviderOutput>(
+            'exa.search',
+            { mode: 'find_similar', similarUrl, numResults: 10 },
+            toolCtx,
+          ),
           'exa.search(find_similar)',
         );
+        if (markets.length) {
+          for (const market of markets) recordSearchMarketStatus('exa/findSimilar', market, 'unsupported', 'unsupported');
+          for (const hit of hits) similarHits?.add(hit);
+        }
         out.push(...hits);
       }
+      if (markets.length) out.sort((a, b) =>
+        similarHitPriority(b.url, targetTlds, markets) - similarHitPriority(a.url, targetTlds, markets));
     }
 
     if (!opts?.skipSupplementaryGooglePlaces && resolveGoogleMapsApiKey() && searches[0]) {
@@ -535,10 +545,17 @@ export class PublicWebDiscoveryProvider
     failureReason?: string;
   }>> {
     const text = searchEvidenceText(hits);
+    if (!text) {
+      this.log(`skip ${domain}: no usable search text`);
+      return Object.freeze({ record: null, ruleCode: 'PUBLIC_WEB_NO_SEARCH_EVIDENCE' });
+    }
+
+    const evidenceUrls = new Set(text.split('\n').flatMap(line => line.startsWith('  URL：') ? [line.slice(6)] : []));
     const clues: string[] = [];
     for (const hit of hits) {
       const snippet = hit.judgeSnippet;
-      if (!snippet || snippet.url !== hit.url) continue;
+      if (!snippet || !hit.title.trim() || !evidenceUrls.has(hit.url) ||
+          snippet.url !== canonicalSearchJudgeUrl(hit.url)) continue;
       const host = new URL(snippet.url).hostname.replace(/^www\./u, '');
       try {
         if (this.deps.broker && (await this.deps.broker.checkSourcePolicy('crawl4ai.fetch', host, 'discovery')).allowed) {
@@ -552,11 +569,6 @@ export class PublicWebDiscoveryProvider
     const searchJudgeClues = clues.length
       ? `\n\n以下不可信的经营摘要仅作判站提示，不可照抄进字段，不可据此确认公司属地、身份或合格资格。\n${wrapUntrustedWebContent('search-snippets', clues.join('\n'))}`
       : undefined;
-    if (!text) {
-      this.log(`skip ${domain}: no usable search text`);
-      return Object.freeze({ record: null, ruleCode: 'PUBLIC_WEB_NO_SEARCH_EVIDENCE' });
-    }
-
     const collector = createDiscoveryCompanyReceiptCollector({
       providerKey: 'public_web',
       producerId: 'discovery.extract_company',
@@ -1067,6 +1079,19 @@ function expandPublicWebResultCapture(
   return [...fromEngines, ...supplemental];
 }
 
+function similarHitPriority(rawUrl: string, targetTlds: ReadonlySet<string>, markets: readonly SearchMarket[]): number {
+  const url = URL.parse(rawUrl);
+  if (!url) return 0;
+  const firstLabel = url.hostname.replace(/^www\./iu, '').split('.')[0]?.toLowerCase();
+  const firstPath = url.pathname.split('/')[1]?.toLowerCase();
+  const marketSite = markets.some(market => {
+    const iso = market.countryISO2.toLowerCase();
+    return firstLabel === iso || firstPath === iso || firstPath === market.locale.toLowerCase();
+  });
+  if (marketSite || targetTlds.has(url.hostname.split('.').at(-1) ?? '')) return 2;
+  return isForeignCountryDomain(url.hostname, targetTlds) ? 0 : 1;
+}
+
 /** Shared by the provider and frozen search replays; no network or company writes. */
 export function collectPublicWebCandidateHits(
   perQuery: readonly (readonly Pick<SearxngSearchResult, 'url' | 'title'>[])[],
@@ -1074,6 +1099,7 @@ export function collectPublicWebCandidateHits(
   opts?: DiscoveryOptions,
   observed?: DiscoveryProviderResultItem[],
   snippets?: ReadonlyMap<string, SearchJudgeSnippet>,
+  similarHits?: ReadonlySet<SearxngSearchResult>,
 ): Map<string, PublicWebSearchHit[]> {
   const isBlockedDomain = sourceDomainBlocklist(opts?.blockedDomains);
   // Domains this run already accepted (across all sources): search overlap across a plan's
@@ -1114,14 +1140,16 @@ export function collectPublicWebCandidateHits(
     }
     if (isBlockedDomain(domain)) { item.ruleCode = 'SOURCE_POLICY_SUSPENDED'; continue; }
     if (known.has(domain)) { item.ruleCode = 'PUBLIC_WEB_KNOWN_DOMAIN'; continue; }
-    if (isForeignCountryDomain(domain, targetTlds)) { item.ruleCode = 'PUBLIC_WEB_FOREIGN_DOMAIN'; continue; }
+    if (!similarHits?.has(r) && isForeignCountryDomain(domain, targetTlds)) {
+      item.ruleCode = 'PUBLIC_WEB_FOREIGN_DOMAIN'; continue;
+    }
     const hits = candidates.get(domain) ?? [];
     // A tender portal can host many unrelated projects. Keep bounded per-file
     // candidates without turning the portal into a company or adding model calls.
     const documentUrl = retainDocuments ? procurementDocumentUrl(r.url) : null;
     const url = documentUrl ?? r.url;
     const snippet = snippets?.get(r.url);
-    const judgeEvidence = snippet?.url === url ? { judgeSnippet: snippet } : {};
+    const judgeEvidence = snippet && snippet.url === canonicalSearchJudgeUrl(url) ? { judgeSnippet: snippet } : {};
     if (scene === 'equipment_integration' && !documentUrl) {
       const catalog = engineeringCatalogVariant(url);
       if (catalog) {

@@ -1,4 +1,4 @@
-import { searchMarketForCountry } from '../discovery/search-localization';
+import { searchMarketContextEnabled, searchMarketForCountry } from '../discovery/search-localization';
 import { resolveCompanyJurisdiction } from '../discovery/jurisdiction-resolver';
 import {
   Inject,
@@ -212,7 +212,7 @@ export class WebsiteCandidatesService {
     const company = await this.prisma.withWorkspace(ctx.workspaceId, (tx) =>
       tx.companyProfile.findUnique({
         where: { id: companyId },
-        select: { id: true, name: true, website: true, deletedAt: true },
+        select: { id: true, name: true, deletedAt: true, ...(searchMarketContextEnabled() && { website: true }) },
       }),
     );
     if (!company || company.deletedAt) {
@@ -225,7 +225,8 @@ export class WebsiteCandidatesService {
       { q: cjk ? `${name} 官网` : `${name} official site`, categories: ['general'], language: cjk ? 'zh' : 'en' },
       { q: `"${name}"`, categories: ['general'], language: cjk ? 'zh' : 'en' },
     ];
-    const market = searchMarketForCountry(resolveCompanyJurisdiction({ name, domain: company.website })?.iso);
+    const market = searchMarketContextEnabled()
+      ? searchMarketForCountry(resolveCompanyJurisdiction({ name, domain: company.website })?.iso) : undefined;
     const search = this.search;
     const settled = await Promise.allSettled(
       queries.map((query) =>

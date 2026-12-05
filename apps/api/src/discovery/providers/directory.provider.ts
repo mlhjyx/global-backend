@@ -83,7 +83,7 @@ import {
   targetCountryCodes,
   tradeRoleFor,
   tradeRoleTerms,
-  planMarketSearches,
+  filtersForSearchMarket, planMarketSearches,
   type SearchLanguage,
   type SearchMarket,
 } from '../search-localization';
@@ -430,8 +430,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       }
     }
     // 3) 搜索引擎补齐剩余名录页配额（含 blocked 展会的 L0 搜索引擎间接召回）。
-    const searches = planMarketSearches(query, MAX_DIRECTORY_SEARCHES_PER_QUERY, market => buildDirectorySearches(
-      market ? { ...query, filters: { ...query.filters, country: market.countryISO2, iso_country: undefined, buyer_country: undefined } } : query,
+    const searches = planMarketSearches(query, MAX_DIRECTORY_SEARCHES_PER_QUERY, (market, multipleMarkets) => buildDirectorySearches(
+      market ? { ...query, filters: filtersForSearchMarket(query.filters, market, multipleMarkets === true) } : query,
     ));
     if (searches.length > 0) {
       const searchDeadline = directoryDeadline(Math.min(DIRECTORY_SEARCH_TIMEOUT_MS, window.remainingMs()),

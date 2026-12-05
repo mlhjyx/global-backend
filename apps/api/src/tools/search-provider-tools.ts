@@ -129,7 +129,7 @@ function publicOrigin(rawUrl: string | undefined): string | null {
   }
 }
 
-function durableSearchHits(hits: readonly SearchProviderHit[], judgeSource?: SearchJudgeSource): SearchProviderResultItem[] {
+function durableSearchHits(hits: readonly SearchProviderHit[], judgeSource?: SearchJudgeSource, anchors?: readonly string[]): SearchProviderResultItem[] {
   return hits
     .flatMap((hit): SearchProviderResultItem[] => {
       const url = sanitizeSearchProviderUrl(hit.url);
@@ -144,7 +144,7 @@ function durableSearchHits(hits: readonly SearchProviderHit[], judgeSource?: Sea
       const title =
         typeof hit.title === 'string' ? durableTitle(hit.title, TITLE_MAX_CHARS) : null;
       const result = title === null ? { url } : { url, title };
-      if (judgeSource) rememberSearchJudgeEvidence(result, judgeSource, hit.snippet ?? hit.highlights?.[0]);
+      if (judgeSource) rememberSearchJudgeEvidence(result, judgeSource, hit.snippet ?? hit.highlights?.[0], anchors);
       return [result];
     })
     .slice(0, SEARCH_PROVIDER_MAX_RESULTS);
@@ -259,7 +259,7 @@ export function createSerperSearchTool(
       await assertToolExternalActionAuthorized(ctx);
       const judgeSource = ctx.searchJudgeEvidence && searchJudgeSourceEnabled('serper/search') ? 'serper/search' : undefined;
       const response = await dependencies.serperSearch(
-        { query, num, gl: input.gl, hl: input.hl, market: input.market, includeSnippet: !!judgeSource },
+        { query, num, gl: input.gl, hl: input.hl, ...(input.market && { market: input.market }), ...(judgeSource && { includeSnippet: true }) },
         {
           apiKey,
           ...(ctx.dispatchDiscoveryV3Wire ? { dispatchDiscoveryV3Wire: ctx.dispatchDiscoveryV3Wire } : {}),
@@ -270,7 +270,7 @@ export function createSerperSearchTool(
         },
       );
       return {
-        data: { results: durableSearchHits(response.hits, judgeSource) },
+        data: { results: durableSearchHits(response.hits, judgeSource, ctx.searchJudgeProductAnchors) },
         costCents: response.billed ? SERPER_REQUEST_COST_CENTS : 0,
       };
     },
@@ -326,7 +326,6 @@ export function createExaSearchTool(
         ? { healthy: true, detail: 'exa' }
         : { healthy: false, detail: 'EXA_API_KEY not configured' },
     physicalWireObservation: 'before_each_wire',
-    discoveryV3SingleWireTimeoutMs: 20_000,
     execute: async (input, ctx) => {
       if (!input || typeof input !== 'object') {
         throw new Error('EXA_SEARCH_INPUT_INVALID: input must be an object');
@@ -354,27 +353,26 @@ export function createExaSearchTool(
       };
       const judgeSource = mode === 'search' && ctx.searchJudgeEvidence && searchJudgeSourceEnabled('exa/search')
         ? 'exa/search' : undefined;
-      const deps = { apiKey, beforeRequest, signal: ctx.signal, dispatchDiscoveryV3Wire: ctx.dispatchDiscoveryV3Wire };
       const response =
         mode === 'find_similar'
           ? await dependencies.exaFindSimilar(
-              { url: similarUrl!, numResults, excludeDomains: input.excludeDomains, market: input.market },
-              deps,
+              { url: similarUrl!, numResults, excludeDomains: input.excludeDomains },
+              { apiKey, beforeRequest },
             )
           : await dependencies.exaSearch(
               {
                 query: query!,
                 numResults,
-                market: input.market,
-                includeHighlights: !!judgeSource,
+                ...(input.market && { market: input.market }),
+                ...(judgeSource && { includeHighlights: true }),
                 excludeDomains: input.excludeDomains,
                 includeDomains: input.includeDomains,
                 category: input.category,
               },
-              deps,
+              { apiKey, beforeRequest },
             );
       return {
-        data: { results: durableSearchHits(response.hits, judgeSource) },
+        data: { results: durableSearchHits(response.hits, judgeSource, ctx.searchJudgeProductAnchors) },
         costCents: response.billed ? EXA_REQUEST_COST_CENTS : 0,
       };
     },
@@ -427,7 +425,6 @@ export function createGooglePlacesSearchTool(
         ? { healthy: true, detail: 'google-places' }
         : { healthy: false, detail: 'GOOGLE_MAPS_API_KEY not configured' },
     physicalWireObservation: 'before_each_wire',
-    discoveryV3SingleWireTimeoutMs: 20_000,
     execute: async (input, ctx) => {
       if (!input || typeof input !== 'object') {
         throw new Error('GOOGLE_PLACES_INPUT_INVALID: input must be an object');
@@ -451,7 +448,7 @@ export function createGooglePlacesSearchTool(
           languageCode: input.languageCode,
         },
         {
-          apiKey, signal: ctx.signal, dispatchDiscoveryV3Wire: ctx.dispatchDiscoveryV3Wire,
+          apiKey,
           beforeRequest: async () => {
             await assertToolExternalActionAuthorized(ctx);
             await ctx.beforePhysicalWire?.();
@@ -595,7 +592,6 @@ export function createBraveSearchTool(
         ? { healthy: true, detail: 'brave' }
         : { healthy: false, detail: 'BRAVE_SEARCH_API_KEY not configured' },
     physicalWireObservation: 'before_each_wire',
-    discoveryV3SingleWireTimeoutMs: 20_000,
     execute: async (input, ctx) => {
       if (!input || typeof input !== 'object') {
         throw new Error('BRAVE_SEARCH_INPUT_INVALID: input must be an object');
@@ -609,9 +605,9 @@ export function createBraveSearchTool(
       await assertToolExternalActionAuthorized(ctx);
       const judgeSource = ctx.searchJudgeEvidence && searchJudgeSourceEnabled('brave/web/search') ? 'brave/web/search' : undefined;
       const response = await dependencies.braveSearch(
-        { query, count, country: input.country, searchLang: input.searchLang, market: input.market, includeSnippet: !!judgeSource },
+        { query, count, country: input.country, searchLang: input.searchLang, ...(input.market && { market: input.market }), ...(judgeSource && { includeSnippet: true }) },
         {
-          apiKey, signal: ctx.signal, dispatchDiscoveryV3Wire: ctx.dispatchDiscoveryV3Wire,
+          apiKey,
           beforeRequest: async () => {
             await assertToolExternalActionAuthorized(ctx);
             await ctx.beforePhysicalWire?.();
@@ -619,7 +615,7 @@ export function createBraveSearchTool(
         },
       );
       return {
-        data: { results: durableSearchHits(response.hits, judgeSource) },
+        data: { results: durableSearchHits(response.hits, judgeSource, ctx.searchJudgeProductAnchors) },
         costCents: response.billed ? BRAVE_REQUEST_COST_CENTS : 0,
       };
     },

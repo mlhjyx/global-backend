@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { searchMarketCountryName, type SearchMarket } from '../discovery/search-localization';
 
 const SEARX_LOCALES = new Set([
@@ -20,11 +21,12 @@ const BRAVE_LANGUAGES = new Set([
 
 export function countryHintQuery(query: string, market: SearchMarket, maxChars: number): string {
   const name = searchMarketCountryName(market);
-  if (!name) return query;
+  if (!name || /(?:^|\s)[+-]?site:/iu.test(query)) return query;
   const folded = query.normalize('NFKC').toLowerCase();
   const countryWord = name.normalize('NFKC').toLowerCase();
   if (folded.includes(countryWord) || (market.countryISO2 === 'GB' && /\buk\b/u.test(folded))) return query;
-  return `${query.slice(0, maxChars - name.length - 1).trimEnd()} ${name}`;
+  // A location hint must never truncate the product or role expression.
+  return query.length + name.length + 1 <= maxChars ? `${query} ${name}` : query;
 }
 
 const SEARX_LANGUAGES = new Set([
@@ -53,6 +55,30 @@ export function braveSearchMarket(
     country: iso && BRAVE_COUNTRIES.has(iso) ? iso : undefined,
     language: mapped && BRAVE_LANGUAGES.has(mapped) ? mapped : undefined,
   };
+}
+
+const logger = new Logger('SearchMarket');
+
+type RegionMode = 'native_parameter' | 'country_fallback_all' | 'query_hint_only' | 'locale_hint_only' | 'unsupported';
+type LanguageMode = 'native_parameter' | 'regional_locale_unsupported' | 'language_fallback_all' | 'language_unsupported_omitted' | 'query_hint_only' | 'unsupported';
+
+/** Log only closed capability states and bounded locale codes. No query or result text. */
+export function recordSearchMarketStatus(
+  provider: 'searxng' | 'serper' | 'brave' | 'exa' | 'exa/findSimilar' | 'deepseek' | 'google_places',
+  market: SearchMarket,
+  region: RegionMode,
+  language: LanguageMode,
+): void {
+  if (region === 'native_parameter' && language === 'native_parameter') return;
+  if (!/^[A-Z]{2}$/u.test(market.countryISO2) || !/^[a-z]{2}$/u.test(market.language)) return;
+  logger.log({ event: 'search_market_degraded', provider, country: market.countryISO2,
+    language: market.language, regionMode: region, languageMode: language, effectiveRegion: 'unknown' });
+}
+
+export function recordSearxMarketStatus(market: SearchMarket): void {
+  const language = searxMarketLanguage(market);
+  recordSearchMarketStatus('searxng', market, 'locale_hint_only', language === 'all'
+    ? 'language_fallback_all' : language === market.locale ? 'native_parameter' : 'regional_locale_unsupported');
 }
 
 export function semanticMarketQuery(query: string, market: SearchMarket, maxChars: number): string {

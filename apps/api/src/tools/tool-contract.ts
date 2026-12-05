@@ -132,6 +132,8 @@ export interface ToolContext {
   sourcePolicySnapshot?: Record<string, unknown>;
   /** Only public-web company site judging consumes permitted live search evidence. */
   searchJudgeEvidence?: true;
+  /** Query product anchors for matching only. Never included in tool input or the summary text. */
+  searchJudgeProductAnchors?: readonly string[];
   /**
    * G3 (spec 2026-09-24 §4.1): the existing company/contact row a
    * PERSONAL_DATA artifact producer (crawl4ai.fetch/render, http.get) is bound

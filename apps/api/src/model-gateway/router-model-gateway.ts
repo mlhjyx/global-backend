@@ -1,4 +1,4 @@
-import { applyLiveSearchJudgeClues } from './search-judge-clues';
+import { applyLiveSearchJudgeClues, omitEchoedSearchJudgeEvidence } from './search-judge-clues';
 import { observeAcquisitionCall, startAcquisitionCall } from '../runtime/acquisition-call-observation';
 import { paidOperationKey } from "../common/paid-cost-ledger-contract";
 import { modelBudgetOperationKey } from "./model-budget-operation-identity";
@@ -473,11 +473,11 @@ export class RouterModelGateway extends ModelGateway {
           );
         }
       };
-      const first = await p.generateStructured<T>(
+      const first = omitEchoedSearchJudgeEvidence(await p.generateStructured<T>(
         scopedInput.readSearchJudgeClues && !currentDiscoveryV3OperationScope(runCtx)
           ? applyLiveSearchJudgeClues(scopedInput) : scopedInput,
         runCtx,
-      );
+      ), Boolean(scopedInput.readSearchJudgeClues));
       const initialSettlementUnknown = first.usage?.gatewaySettlements?.some(
         (observation) => observation.status === "unknown",
       );
@@ -548,7 +548,7 @@ export class RouterModelGateway extends ModelGateway {
         const { vendorWebSearch: _omitRepairWebSearch, readSearchJudgeClues: _omitSearchJudgeClues, ...repairBaseInput } =
           scopedInput;
         const repairPromptWithClues = `${input.prompt}${formatWebSearchCluesForRepair(first.webSearch)}`;
-        repair = await p.generateStructured<T>(
+        repair = omitEchoedSearchJudgeEvidence(await p.generateStructured<T>(
           {
             ...repairBaseInput,
             prompt: buildStructuredRepairPrompt(
@@ -559,7 +559,7 @@ export class RouterModelGateway extends ModelGateway {
             ),
           },
           runCtx,
-        );
+        ), Boolean(scopedInput.readSearchJudgeClues));
       } catch (err) {
         if (err instanceof ExternalActionDeniedError) throw err;
         // A repair that answered unusably again is one bad item; a repair that

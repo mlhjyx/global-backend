@@ -1,5 +1,5 @@
-import { braveSearchMarket, countryHintQuery, semanticMarketQuery } from './search-market-wire';
-import { isForeignCountryDomain, type SearchMarket } from '../discovery/search-localization';
+import { braveSearchMarket, countryHintQuery, recordSearchMarketStatus, semanticMarketQuery } from './search-market-wire';
+import type { SearchMarket } from '../discovery/search-localization';
 import { acquisitionFailure, startAcquisitionCall } from "../runtime/acquisition-call-observation";
 import { setTimeout as delay } from 'node:timers/promises';
 /**
@@ -227,29 +227,6 @@ async function getJson(args: {
   deps: SearchProviderDeps;
 }): Promise<Buffer> {
   const fetchImpl = args.deps.fetchImpl ?? fetch;
-  const request = (signal: AbortSignal) => fetchImpl(args.url, {
-    method: 'GET',
-    headers: { Accept: 'application/json', ...args.headers },
-    redirect: 'error',
-    signal,
-  });
-  if (args.deps.dispatchDiscoveryV3Wire) {
-    await args.deps.beforeRequest?.();
-    let finish: ReturnType<typeof startAcquisitionCall>;
-    const response = await args.deps.dispatchDiscoveryV3Wire(signal => {
-      finish = startAcquisitionCall('search', searchProviderName[args.prefix]!);
-      return request(signal);
-    }).catch((error: unknown) => {
-      finish?.(acquisitionFailure(error, args.deps.signal));
-      throw error;
-    });
-    if (!response.ok) {
-      finish?.(response.status === 504 ? 'timeout' : 'error', response.status);
-      await response.body?.cancel().catch(() => undefined);
-      throw statusError(args.prefix, response.status);
-    }
-    return readObservedSearchBody(args.prefix, response, finish);
-  }
   const sleep = args.deps.sleep ?? sleepDefault;
   let lastError: unknown;
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
@@ -257,8 +234,15 @@ async function getJson(args: {
     let response: Response;
     const finish = startAcquisitionCall('search', searchProviderName[args.prefix]!);
     try {
-      const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-      response = await request(args.deps.signal ? AbortSignal.any([timeout, args.deps.signal]) : timeout);
+      response = await fetchImpl(args.url, {
+        method: 'GET',
+        headers: {
+          'Accept': 'application/json',
+          ...args.headers,
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
     } catch (error) {
       finish?.(acquisitionFailure(error, args.deps.signal));
       lastError = error;
@@ -409,6 +393,8 @@ export async function braveSearch(
   if (country || market) params.set('country', country ?? 'ALL');
   if (language) params.set('search_lang', language);
 
+  if (market) recordSearchMarketStatus('brave', market, country ? 'native_parameter' : 'country_fallback_all',
+    language ? 'native_parameter' : 'language_unsupported_omitted');
   const bytes = await getJson({
     url: `${base}/res/v1/web/search?${params.toString()}`,
     headers: { 'X-Subscription-Token': apiKey },
@@ -450,7 +436,6 @@ export interface ExaSearchInput {
 
 export interface ExaFindSimilarInput {
   url: string;
-  market?: SearchMarket;
   numResults?: number;
   excludeDomains?: readonly string[];
 }
@@ -616,6 +601,7 @@ export async function exaSearch(
     body.excludeDomains = [...input.excludeDomains].slice(0, 20);
   }
 
+  if (input.market) recordSearchMarketStatus('exa', input.market, 'native_parameter', 'query_hint_only');
   const bytes = await postJson({
     url: `${base}/search`,
     headers: { 'x-api-key': apiKey },
@@ -653,12 +639,7 @@ export async function exaFindSimilar(
     prefix: 'EXA_SEARCH',
     deps,
   });
-  const hits = parseExaHits(bytes, 'EXA_SEARCH_RESPONSE_INVALID');
-  // The URL-only legacy endpoint has no documented language or country fields.
-  // Reject obvious foreign ccTLDs, with neutral domains still treated as unknown.
-  const country = input.market?.countryISO2?.toLowerCase();
-  const targets = country ? new Set([country === 'gb' ? 'uk' : country]) : undefined;
-  return { hits: targets ? hits.filter(hit => !isForeignCountryDomain(new URL(hit.url).hostname, targets)) : hits, billed: true };
+  return { hits: parseExaHits(bytes, 'EXA_SEARCH_RESPONSE_INVALID'), billed: true };
 }
 
 export interface GooglePlacesSearchInput {

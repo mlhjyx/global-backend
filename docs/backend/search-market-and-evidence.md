@@ -1,33 +1,35 @@
 # 搜索市场与判站摘要
 
-`SEARCH_MARKET_CONTEXT=on` 让获客搜索按查询计划的目标国家分配现有检索次数。已知市场携带 ISO 3166-1 alpha-2 国家码、搜索语言和 locale。多国任务按现有次数上限轮流取各国检索词。未知市场沿用每个入口默认语言，不从卖家档案补出买家国家。卖家官网候选使用档案自身的企业法域信号。联系人和补官网使用被查企业的属地。
+`SEARCH_MARKET_CONTEXT=on` 让获客搜索按目标国家分配现有检索次数。筛选、造词和请求使用同一国别词表。印度、菲律宾、巴基斯坦等词表中的 B2B 英语市场保留英语。只有 ISO 国别码和缺省词表的市场回落到英语。未知国家继续使用入口的默认值。卖家官网候选从卖家档案读取企业属地信号，联系人和补官网使用被查企业的属地。
 
-| 上游 | 请求和可确认的地区 |
+| 上游 | 请求与降级 |
 |---|---|
-| SearXNG `/search` | 普通和 native 路径共用参数生成器。优先送上游支持的完整 locale，例如 `es-MX` 和 `ja-JP`，同时在检索词中带当地国名。没有完整 locale 时送受支持的语言。国名和 locale 是提示，Bing、Yandex 的实际结果地区未知。 |
-| Serper `/search` | 国家进 `gl`，语言进 `hl`，均使用小写。 |
-| Brave Web Search | 国家、语言分别按端点枚举映射。英国用 `GB/en-gb`，巴西用 `BR/pt-br`，日本用 `JP/jp`。不支持的国家用 `ALL` 加检索词内国名，实际结果地区未知。 |
-| Exa `/search` | 以用户选择的检索地区设置文档所列 `userLocation` 国家码，查询内同时明确当地搜索语言和目标市场。 |
-| Exa `/findSimilar` | URL 型旧端点没有已确认的国家、语言字段。按市场隔离请求键，并在收到回包后排除明显属于其他国家的 ccTLD，通用域名属地仍未知。 |
-| DeepSeek `/v1/tools/search` | 沿用已有搜索端点、请求长度和调用次数。国家与语言进入受限长度的检索词，实际结果地区未知。 |
-| Google Places `places:searchText` | `regionCode/languageCode`。各市场共用现有网格查询上限。 |
+| SearXNG `/search` | 优先送支持的 locale，区域 locale 不支持时送基础语言，语言不支持时送 `all`。公开网页检索可带当地国名。同域查询保留原文。Bing、Yandex 的有效地区未知。 |
+| Serper `/search` | 国家和语言进入 `gl/hl`。 |
+| Brave Web Search | 仅使用端点支持的国家和语言。国家不支持则用 `ALL` 加有空间时的国名提示。语言不支持时沿用上游默认语言并记录降级。 |
+| Exa `/search` | 使用检索地区 `userLocation`，语言进入语义检索提示。 |
+| Exa `/findSimilar` | 每个不同种子仍发送一个 URL 型请求，回执保留完整结果。公共网页来源按全部目标市场优先排匹配后缀、子域或站点路径。后缀未知和疑似异国结果仍可参加判站。 |
+| DeepSeek `/v1/tools/search` | 仅在保留完整关键词的前提下追加国名，无独立语言字段。 |
+| Google Places `places:searchText` | 使用 `regionCode/languageCode`，各市场共用现有网格查询上限。 |
 
-市场开关默认关闭。市场上下文会改变新搜索的幂等键。启用或回退前先排空旧版本的在途任务，避免在同一 native 步骤重放时改变请求绑定。关闭开关后新调用使用原有市场参数形状。
+请求降级的结构化日志事件为 `search_market_degraded`，包含上游、ISO 国家码、语言和送参方式。提示、字段省略或回落时，实际地区记为未知。日志不记录查询、站点或搜索结果。
 
-## 摘要的许可和用途
+市场开关默认关闭。开关会改变新搜索的幂等键。启用或回退前，普通 Temporal 寻源队列与 native v3 队列的在途任务均需排空。摘要开关可独立热切，既有搜索和模型回执的键保持不变。native v3 的搜索工具准入和 `public_web/v3` 原始证据约束沿用现有合同，SearXNG 在 `tool/1`，Serper 只在已记录 `includeSerper` 时进入 `tool/2`。Brave、Exa、DeepSeek 和补充 Google Places Search 继续使用原有的普通执行路径及 native 准入边界。
 
-`SEARCH_JUDGE_SNIPPETS=on` 只打开读取已审许可的能力，默认关闭。许可配置 `SEARCH_JUDGE_SNIPPET_GRANTS` 是 JSON 数组，每条有 `source`、规范 HTTPS `url`、`reviewRef`、ISO 时间 `expiresAt` 和 `purpose`。用途必须是 `ephemeral_model_site_judgment`。配置由来源政策负责人根据上游账号/端点、发布者对该 URL 的权利、处理商与用途逐条审核，保留可查的审查回执编号。许可只覆盖完全匹配的来源和 URL。源政策暂停、用途拒绝、许可未知或过期时，判站只用原有标题和 URL。
+## 摘要许可
 
-| 来源和端点 | 临时判站 | 存储和展示 |
-|---|---|---|
-| `searxng/bing`、`searxng/yandex` | 只有能归属单一引擎的摘要可按已审许可使用。自托管聚合器本身不授予转载或送模许可。 | 不写入 |
-| `serper/search` | 只有同时覆盖 Serper 端点和发布者指定 URL 的许可才使用。公开可见不构成授权。 | 不写入 |
-| `brave/web/search` | Web Search 的公开文档面向人读，机器用途推荐独立的 LLM Context 端点。只有现用 Web Search 账户得到明确的机器判站许可才可配置。 | 不写入 |
-| `exa/search` | 只有已审许可允许该端点的 highlights 在当前处理商临时使用才请求并用作判站。 | 不写入 |
-| Exa 相似站、DeepSeek、Google Places、联系人搜索、名录搜索、引擎不明、个人资料页 | 本路径无准入 | 不写入 |
+`SEARCH_JUDGE_SNIPPETS=on` 启用摘要，默认关闭。`SEARCH_JUDGE_SNIPPET_GRANTS` 是 JSON 数组。每条许可指定提供方和端点 `source`、审查回执 `reviewRef`、ISO 到期时间 `expiresAt` 及用途 `purpose`。判站用途为 `ephemeral_model_site_judgment`。可选 `domains` 将许可限制在列出的站点及子域。按上游账号、端点和处理用途审核许可，发布者仍经现有来源策略检查。旧的逐 URL 配置须由来源政策负责人重新审定，应用不会自动扩大其范围。
 
-原始片段先移除 HTML 与控制字符。遇联系方式、署名提示或混合个人资料直接放弃。只从完整短句中匹配封闭经营词，组成最长 240 个 Unicode 字符的经营提示。姓名、原句及任意上游文本均不进入提示。最多选三条，每条带原搜索端点与其命中的 URL，作为不可信提示。它只帮助回答候选是否像企业网站。确认公司身份、经营地与适配度仍使用后续一手证据。
+| 来源 | 临时判站 |
+|---|---|
+| `searxng/bing`、`searxng/yandex` | 仅使用能归属单一引擎且有审查许可的摘要。 |
+| `serper/search` | 需要当前端点的临时机器处理许可。 |
+| `brave/web/search` | 公开文档面向人读，机器用途有独立 LLM Context。当前 Web Search 账号须取得该用途的明确许可。 |
+| `exa/search` | 只有当前端点许可 highlights 临时送模时才请求。 |
+| 相似站、DeepSeek、Google Places、联系人、名录和个人资料页 | 本流程无摘要准入。 |
 
-摘要旁路只在当前进程以活结果行关联。普通结算与 v3 的封闭 v1 投影仍校验结果行，旧回执读取后没有摘要。判站模型仅在已授权的新首个请求追加提示，原判站请求身份继续用于回放，修复调用也沿用原提示。摘要不会因读旧回执而触发新的搜索，模型回包也不应引用提示文本。
+系统从完整业务句提取受控的多语经营角色和产品线索。电话、邮箱、署名等个人线索按句剔除。年份、B2B 或型号本身不触发拦截。匹配查询提供的品类锚点时只生成固定的产品相关提示，不传锚点原文。每条摘要最多 240 个 Unicode 字符，每个判站请求最多附三条，并注明来源端点和规范后的证据 URL。只对原提示中有完整标题和 URL 的命中取摘要。
+
+摘要是临时、不可执行的判站线索。它不进入搜索回执或客户展示。未授权、过期、站点来源策略拒绝或触发脱敏规则时保留原有标题和 URL。读旧回执不会补发请求。模型若在证据字段复述受控摘要句，投影前会剔除该字段。公司身份、经营地和适配度由后续一手证据确认。
 
 接口依据见 [SearXNG Search API](https://docs.searxng.org/dev/search_api)、[SearXNG locale 列表](https://github.com/searxng/searxng/blob/master/searx/sxng_locales.py)、[Brave Web Search](https://api-dashboard.search.brave.com/api-reference/web/search/get)、[Serper 条款](https://serper.dev/terms) 和 [Exa Search](https://exa.ai/docs/reference/search)。
