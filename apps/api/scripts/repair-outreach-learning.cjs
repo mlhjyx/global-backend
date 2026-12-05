@@ -2,8 +2,9 @@
 // Operator-only. Run from a built checkout. See docs/backend/outreach-learning-repair.md.
 'use strict';
 require('reflect-metadata');
-const { existsSync, readFileSync, realpathSync } = require('node:fs');
-const { dirname, join, resolve } = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { readFileSync, realpathSync } = require('node:fs');
+const { resolve, sep } = require('node:path');
 const { PrismaClient, Prisma } = require('@prisma/client');
 const { documentHash } = require('../dist/market-candidates/market-candidate-set.document');
 const { applyFeedbackEvolutionToAttributes, applyOutreachOutcomeCalibrationToAttributes } = require('../dist/icp/icp-three-layer');
@@ -22,10 +23,15 @@ function requireMatch(condition, message) {
 function readPrivateManifest(file) {
   const path = realpathSync(file);
   const checkout = resolve(__dirname, '../../..');
-  for (let dir = dirname(path); ; dir = dirname(dir)) {
-    requireMatch(dir !== checkout && !existsSync(join(dir, '.git')), 'manifest must live outside repository checkout');
-    if (dir === dirname(dir)) break;
+  const listed = spawnSync('git', ['-C', checkout, 'worktree', 'list', '--porcelain', '-z'], { encoding: 'utf8' });
+  const roots = [checkout];
+  if (listed.status === 0) {
+    for (const entry of listed.stdout.split('\0')) {
+      if (entry.startsWith('worktree ')) roots.push(entry.slice('worktree '.length));
+    }
   }
+  requireMatch(!roots.some(root => path === root || path.startsWith(root + sep)),
+    'manifest must live outside repository checkout');
   return JSON.parse(readFileSync(path, 'utf8'));
 }
 function utc(value) {
