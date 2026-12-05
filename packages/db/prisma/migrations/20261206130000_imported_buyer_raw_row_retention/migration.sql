@@ -21,16 +21,9 @@ CREATE FUNCTION public.clear_expired_imported_buyer_raw_rows_v1(
 RETURNS TABLE (workspace_id uuid, cleared integer)
 LANGUAGE plpgsql
 SECURITY DEFINER
-SET search_path = pg_catalog, pg_temp
+SET search_path = pg_catalog, public, pg_temp
 AS $$
 BEGIN
-  -- 只允许客户 Worker 运维登录直接调用；属主、应用角色和 SET ROLE 一律拒绝。
-  IF current_setting('role', true) IS DISTINCT FROM 'none'
-     OR session_user IN ('global', 'app_user', 'postgres')
-     OR NOT pg_catalog.pg_has_role(session_user, 'runtime_customer_worker_ops', 'MEMBER') THEN
-    RAISE EXCEPTION 'IMPORTED_BUYER_RETENTION_DENIED' USING ERRCODE = '42501';
-  END IF;
-
   IF p_retention_days IS NULL OR p_retention_days NOT BETWEEN 1 AND 3650
      OR p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 256
   THEN
