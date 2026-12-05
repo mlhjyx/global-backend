@@ -76,6 +76,11 @@ export interface ComplianceMeta {
 
 /** 执行上下文——由 Broker 注入，工具只读取，不自造。 */
 export interface ToolContext {
+  reserveRobotsDelay?: (url: string, milliseconds: number, ruleFetchedAt: number) => Promise<void>;
+  /** Server-owned scope for the lifetime of one company fetch. Never a tool input. */
+  publicHttpScope?: import('../adapters/public-http-pool').PublicHttpScope;
+  /** Broker admission for the next document or sitemap, including source policy and pacing. */
+  admitPageNavigation?: (url: string) => Promise<void>;
   /** Activity-local instrumentation for strict L1 website discovery. */
   onDomainLookupPhase?: import('../runtime/domain-lookup-timing').ObserveDomainLookupPhase;
   /** Optional additional URL restriction for evidence gathered in a workspace. */
