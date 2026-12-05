@@ -6,21 +6,17 @@ import {
   type OutputSchema,
 } from './task-schema-bounds';
 
-const ATTRIBUTE_SCALAR: OutputSchema = {
-  oneOf: [
-    boundedString(1000),
-    boundedNumber(-1_000_000_000_000_000, 1_000_000_000_000_000),
-    { type: 'boolean' },
-    { type: 'null' },
-  ],
-};
+const attributeScalarSchemas = (): OutputSchema[] => [
+  boundedString(1000),
+  boundedNumber(-1_000_000_000_000_000, 1_000_000_000_000_000),
+  { type: 'boolean' },
+  { type: 'null' },
+];
 
-const ATTRIBUTE_VALUE: OutputSchema = {
-  oneOf: [
-    ...(ATTRIBUTE_SCALAR.oneOf as OutputSchema[]),
-    boundedArray(32, ATTRIBUTE_SCALAR),
-  ],
-};
+// Vision accepts JSON trees, so each occurrence needs its own schema nodes.
+const attributeValueSchema = (): OutputSchema => ({
+  oneOf: [...attributeScalarSchemas(), boundedArray(32, { oneOf: attributeScalarSchemas() })],
+});
 
 export const SELLER_DOCUMENT_ANALYZE_DESCRIPTION =
   '从卖家上传的产品画册/规格书/资料文本或页面图像中抽取结构化产品目录（含型号、简述、MOQ/交期/参数/认证等明确属性）、可核验企业事实要点（必须附带原文连续原句 quote 与对应 chunkSeq），并在资料有明确说明时提炼行业与简介。严禁编造资料中不存在的型号、认证、参数或数字。';
@@ -40,11 +36,11 @@ export const SELLER_DOCUMENT_ANALYZE_OUTPUT_SCHEMA: OutputSchema = closedObject(
           description: boundedString(4000, { description: '一句话产品简述' }),
           attributes: closedObject(
             {
-              moq: ATTRIBUTE_VALUE,
-              lead_time: ATTRIBUTE_VALUE,
-              materials: ATTRIBUTE_VALUE,
-              params: ATTRIBUTE_VALUE,
-              certifications: ATTRIBUTE_VALUE,
+              moq: attributeValueSchema(),
+              lead_time: attributeValueSchema(),
+              materials: attributeValueSchema(),
+              params: attributeValueSchema(),
+              certifications: attributeValueSchema(),
             },
             [],
           ),

@@ -654,9 +654,9 @@ export class RouterModelGateway extends ModelGateway {
     ) {
       throw new Error("VISION_REVIEW_WORKSPACE_MISMATCH");
     }
-    return this.run("reviewVision", snapshot, ctx, async (provider, runCtx) => {
+    return this.run("reviewVision", snapshot, ctx, async (provider, runCtx, signal) => {
       const result = await provider.reviewVision<T>(
-        snapshot,
+        withOptionalSignal(snapshot, signal),
         runCtx,
       );
       if (

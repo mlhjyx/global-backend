@@ -1,4 +1,7 @@
 import { Logger } from "@nestjs/common";
+import { randomInt } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
+import { resolveModelTaskTimeoutMs } from "../execution-limits/model-timeout";
 import type { ModelGateway } from "../model-gateway/model-gateway";
 import { hasNativeDiscoveryModelScope } from "../model-gateway/discovery-v3-model-scope";
 import { definiteModelFailureCode } from "../model-gateway/definite-model-failure";
@@ -15,6 +18,7 @@ import { isWorkspaceModelBudgetBypass } from "../model-gateway/router-model-gate
 import { serializeVendorWebSearchIdentity } from "../model-gateway/model-budget-operation-identity";
 import { checkAgainstSchema } from "../model-gateway/schema-validate";
 import { withOptionalSignal, withTaskTimeoutSignal } from "../model-gateway/task-timeout";
+import { snapshotVisionReviewInput } from "../model-gateway/vision-review-input";
 import type {
   AiContext,
   GenerateStructuredInput,
@@ -45,6 +49,33 @@ import {
 const STRUCTURED_CONTEXT_WINDOW = 128_000;
 const MAX_PROVIDER_OUTPUT_TOKENS = 16_000;
 const logger = new Logger("StructuredTaskRuntime");
+
+async function waitBeforeFallback(delayMs: number, signal: AbortSignal | undefined): Promise<void> {
+  try {
+    await sleep(delayMs, undefined, { signal });
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  }
+}
+
+async function retryUnavailablePrimary<Result>(
+  task: string,
+  signal: AbortSignal | undefined,
+  execute: (isRetry: boolean) => Promise<Result>,
+): Promise<Result> {
+  try {
+    return await execute(false);
+  } catch (error) {
+    const reasonCode = definiteModelFailureCode(unwrapModelExecutionError(error));
+    if (!reasonCode) throw error;
+    signal?.throwIfAborted();
+    const delayMs = randomInt(2000, 4001);
+    logger.warn({ task, reasonCode, delayMs, retry: "same-model" });
+    await waitBeforeFallback(delayMs, signal);
+    return execute(true);
+  }
+}
 
 function isModelTimeoutError(error: unknown): boolean {
   return error instanceof Error && error.name === "TimeoutError";
@@ -171,8 +202,8 @@ export interface StructuredTaskRuntimeOptions {
   useRegisteredHedge?: boolean;
   /** A bounded streaming judge can move a known-invalid first answer to its next approved model. */
   fallbackOnInvalidPrimary?: boolean;
-  /** A caller-owned end-to-end budget can reject a fallback before it incurs a wire. */
-  beforeFallback?: () => void;
+  /** A caller-owned deadline may reject a fallback including any planned wait. Rechecked at dispatch. */
+  beforeFallback?: (plannedDelayMs: number) => void;
 }
 
 function reasoning(input: GenerateStructuredInput): ReasoningLevel {
@@ -346,6 +377,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
       ? configuredHedge
       : undefined;
   const skipPrimaryRepair = plainWorkspace && options.fallbackOnInvalidPrimary && fallbackModels.length > 0;
+  const ownsUnavailableRetry = !hedge && !vendorWebSearchActive && fallbackModels.length > 0;
   const primaryLimit = options.primaryAttemptTimeoutMs ?? registeredTask?.primaryAttemptTimeoutMs;
   const llmCache =
     registeredTask?.cacheable === true &&
@@ -489,8 +521,8 @@ export async function executeStructuredTaskWithRuntime<Output>(
   // A provider may wrap a repair rejected at dispatch. Keep the caller's original timeout classification.
   let fallbackRefusal: { error: unknown } | undefined;
   const checkFallback = options.beforeFallback;
-  const checkFallbackWire = checkFallback && (() => {
-    try { checkFallback(); }
+  const checkFallbackWire = checkFallback && ((plannedDelayMs = 0) => {
+    try { checkFallback(plannedDelayMs); }
     catch (error) { fallbackRefusal = { error }; throw error; }
   });
   const attemptWebSearchObservations = new Map<
@@ -502,7 +534,9 @@ export async function executeStructuredTaskWithRuntime<Output>(
     }
   >();
   const executeAttempt = async (idx: number, signal: AbortSignal | undefined,
-    onBeforeStructuredRepair?: GenerateStructuredInput["onBeforeStructuredRepair"]) => {
+    onBeforeStructuredRepair?: GenerateStructuredInput["onBeforeStructuredRepair"],
+    isPrimaryRetry = false,
+  ) => {
     signal?.throwIfAborted();
     const candidateModel = attemptModels[idx];
     const resolvedAlias =
@@ -531,7 +565,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
         dispatch: async () => {
           gatewayResult = await gateway.generateStructured<Output>(
             attemptInput,
-            attemptContext,
+            ownsUnavailableRetry ? { ...attemptContext, skipGatewayRateLimitBackoff: true } : attemptContext,
           );
           if (vendorWebSearchActive) {
             const reqs =
@@ -564,7 +598,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
       },
     });
     const result = await runtime.execute({
-      executionId: `structured:${context.runId ?? context.correlationId ?? context.workspaceId}:${input.task}:${canonicalDigest(requestMaterial).slice(0, 16)}${idx === 0 ? "" : `:fb${idx}`}`,
+      executionId: `structured:${context.runId ?? context.correlationId ?? context.workspaceId}:${input.task}:${canonicalDigest(requestMaterial).slice(0, 16)}${isPrimaryRetry ? ":retry" : idx === 0 ? "" : `:fb${idx}`}`,
       fallbackIndex: idx,
       workspaceId: context.workspaceId,
       buildRunId: context.runId ?? context.correlationId ?? context.workspaceId,
@@ -627,11 +661,19 @@ export async function executeStructuredTaskWithRuntime<Output>(
       hedgeAlternateStarted = true;
     }
   }
+  let fallbackSignal = boundedInput.signal;
+  let primaryRetried = false;
   for (let idx = nextIndex; !chosen && idx < attemptModels.length; idx++) {
     boundedInput.signal?.throwIfAborted();
+    const signal = idx === 0 ? primarySignal : fallbackSignal;
+    const beforeRepair = idx === 0 && skipPrimaryRepair ? () => "use-fallback" as const : undefined;
     try {
-      chosen = await executeAttempt(idx, idx === 0 ? primarySignal : boundedInput.signal,
-        idx === 0 && skipPrimaryRepair ? () => "use-fallback" : undefined);
+      chosen = idx === 0 && ownsUnavailableRetry
+        ? await retryUnavailablePrimary(boundedInput.task, signal, (isRetry) => {
+            primaryRetried = isRetry;
+            return executeAttempt(idx, signal, beforeRepair, isRetry);
+          })
+        : await executeAttempt(idx, signal, beforeRepair);
     } catch (error) {
       boundedInput.signal?.throwIfAborted();
       if (vendorWebSearchActive && !attemptWebSearchObservations.has(idx)) {
@@ -656,8 +698,20 @@ export async function executeStructuredTaskWithRuntime<Output>(
       const nextModel = attemptModels[idx + 1];
       const reasonCode = retryReason(idx, error);
       if (!nextModel || !reasonCode) throw unwrapModelExecutionError(error);
-      checkFallbackWire?.();
-      logger.warn({ task: boundedInput.task, attempt: idx + 1, reasonCode, nextModel });
+      const shouldWait = (idx !== 0 || !primaryRetried) &&
+        definiteModelFailureCode(unwrapModelExecutionError(error)) !== undefined;
+      const delayMs = shouldWait ? randomInt(2000, 4001) : 0;
+      checkFallbackWire?.(delayMs);
+      logger.warn({ task: boundedInput.task, attempt: idx + 1, reasonCode, nextModel, delayMs });
+      fallbackSignal = boundedInput.signal;
+      if (delayMs > 0) {
+        // Count the cooldown against the next attempt's existing task timeout.
+        fallbackSignal = withTaskTimeoutSignal(
+          fallbackSignal,
+          resolveModelTaskTimeoutMs(registeredTask?.timeoutMs, workspaceBypass),
+        );
+        await waitBeforeFallback(delayMs, fallbackSignal);
+      }
     }
   }
   // The hedge has discarded late losers. Only the caller's total deadline can discard the validated winner.
@@ -776,5 +830,38 @@ export async function executeVisionTaskWithRuntime<Output>(
   input: ReviewVisionInput,
   context: AiContext,
 ): Promise<ModelResult<Output>> {
-  return gateway.reviewVision<Output>(input, context);
+  const snapshot = snapshotVisionReviewInput(input);
+  const fallbacks = allowsCrossChannelFallback(context, hasNativeDiscoveryModelScope(context))
+    ? resolveCrossChannelFallbackModels(snapshot.model, snapshot.task, process.env, { requireVision: true })
+    : [];
+  // A batch shares the original task timeout across both the wait and the extra attempts.
+  const signal = withTaskTimeoutSignal(
+    snapshot.signal,
+    fallbacks.length > 0 ? getTask(snapshot.task)?.timeoutMs : undefined,
+  );
+  const models = [snapshot.model, ...fallbacks];
+  const attemptContext = fallbacks.length > 0
+    ? { ...context, skipGatewayRateLimitBackoff: true as const }
+    : context;
+  for (const [index, model] of models.entries()) {
+    signal?.throwIfAborted();
+    const execute = () => gateway.reviewVision<Output>(
+      withOptionalSignal({ ...snapshot, model }, signal),
+      attemptContext,
+    );
+    try {
+      return index === 0 && fallbacks.length > 0
+        ? await retryUnavailablePrimary(snapshot.task, signal, execute)
+        : await execute();
+    } catch (error) {
+      signal?.throwIfAborted();
+      const reasonCode = definiteModelFailureCode(error);
+      const nextModel = models[index + 1];
+      if (!nextModel || !reasonCode) throw error;
+      const delayMs = index === 0 ? 0 : randomInt(2000, 4001);
+      logger.warn({ task: snapshot.task, attempt: index + 1, reasonCode, nextModel, delayMs });
+      if (delayMs > 0) await waitBeforeFallback(delayMs, signal);
+    }
+  }
+  throw new Error("vision runtime completed without a gateway observation");
 }
