@@ -85,6 +85,7 @@ export function directoryMailboxCandidates(company: Company, roster: Person[], s
     (w.email === s.email && fold(w.fullName) !== fold(s.fullName))))) return [];
   const source: ProviderContactRecord[] = unique.filter(s =>
     !roster.find(p => p.id === s.contactId)?.contactPoints.length).map(s => ({
+    observationRef: JSON.stringify([s.sourceUrl, s.contactId]),
     externalId: s.contactId, expectedContactId: s.contactId, fullName: s.fullName,
     email: s.email, sourcePage: s.sourceUrl, emailSourcePage: s.sourceUrl, personalData: true,
   }));

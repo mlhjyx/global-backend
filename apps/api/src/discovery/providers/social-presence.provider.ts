@@ -309,6 +309,7 @@ export function parseSocialResults(
     if (found.has(key)) continue;
     const roleCls = classifyContactBuyingRole(attribution.parsedTitle);
     found.set(key, {
+      observationRef: url.origin + url.pathname,
       externalId: key,
       fullName: attribution.fullName,
       ...(attribution.parsedTitle ? { title: attribution.parsedTitle } : {}),
