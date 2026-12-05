@@ -353,6 +353,8 @@ export function createDeletionActivities(deps: {
         // company 主体：标 SUPPRESSED 并清洗 attributes（strip contact_email + sanitize），
         // 经 SECURITY DEFINER RPC 清理 lead_outreach_draft，并清理历史 red 级公司 field_evidence。
         if (located.companyIdsToSuppress.length) {
+          // Diagnostics store company observations. Capture writers use the same policy lock.
+          await tx.$queryRaw`SELECT public.erase_discovery_diagnostic_subject_v1(${input.deletionRequestId}::uuid)`;
           await eraseCompanyPiiArtifactsInTransaction(tx, {
             workspaceId: input.workspaceId,
             deletionRequestId: input.deletionRequestId,
