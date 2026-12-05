@@ -993,6 +993,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       return this.observeFetch(url, { ...init, headers, redirect: "error" });
     }
     return fetchWith429Backoff(url, init, {
+      ...(ctx?.skipGatewayRateLimitBackoff ? { maxRetries: 0 } : {}),
       beforeSend: ctx?.beforeModelWire,
       fetchAttempt: () => this.observeFetch(url, init),
     });
@@ -1605,6 +1606,15 @@ export class OpenAICompatibleProvider implements ModelProvider {
         },
       });
     }
+    // Use the JSON tool so the gateway can validate the complete seller schema locally.
+    // Anthropic's strict output format rejects constraints used by that schema.
+    const system = [input.system, "Call the json tool exactly once with the entire result."]
+      .filter(Boolean).join("\n");
+    const controls = buildAnthropicMessagesControlFields({
+      model: input.model,
+      temperature: 0,
+      outputSchema: input.schema,
+    });
     const res = await this.fetchCompletion(
       `${this.cfg.baseUrl}/messages`,
       {
@@ -1613,16 +1623,10 @@ export class OpenAICompatibleProvider implements ModelProvider {
         signal: this.requestSignal(input.signal),
         body: JSON.stringify({
           model: input.model,
-          ...(input.system ? { system: input.system } : {}),
+          system,
           messages: [{ role: "user", content }],
           max_tokens: input.maxTokens,
-          temperature: 0,
-          output_config: {
-            format: {
-              type: "json_schema",
-              schema: input.schema,
-            },
-          },
+          ...controls,
         }),
       },
       ctx,
@@ -1632,7 +1636,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       return this.throwHttpFailure(res, input.model);
     }
     const json = await this.parseResponseJson<{
-      content?: { type?: string; text?: string }[];
+      content?: { type?: string; name?: string; input?: unknown }[];
       stop_reason?: string;
       usage?: { input_tokens?: number; output_tokens?: number };
       model?: string;
@@ -1673,40 +1677,16 @@ export class OpenAICompatibleProvider implements ModelProvider {
         ...provenance,
       });
     }
-    if (json.stop_reason !== "end_turn") {
-      throw new ProviderOutputError(
-        "VISION_REVIEW_FINISH_REASON_INVALID",
-        usage,
-        { provider: this.id, ...provenance },
-      );
-    }
-    const raw = (json.content ?? [])
-      .filter((item) => item.type === "text" && typeof item.text === "string")
-      .map((item) => item.text ?? "")
-      .join("");
-    if (!raw.trim()) {
-      throw new ProviderOutputError(
-        "VISION_REVIEW_EMPTY_OUTPUT: stop_reason=end_turn",
-        usage,
-        {
-          provider: this.id,
-          ...provenance,
-        },
-      );
-    }
-    try {
-      return {
-        data: JSON.parse(stripJsonFence(raw)) as T,
-        provider: this.id,
-        ...provenance,
-        usage,
-      };
-    } catch {
-      throw new ProviderOutputError("VISION_REVIEW_OUTPUT_NOT_JSON", usage, {
+    const tools = (json.content ?? []).filter((item) => item.type === "tool_use");
+    const tool = tools[0];
+    if (json.stop_reason !== "tool_use" || tools.length !== 1 || tool?.name !== "json" ||
+        !tool.input || typeof tool.input !== "object" || Array.isArray(tool.input)) {
+      throw new ProviderOutputError("VISION_REVIEW_JSON_TOOL_OUTPUT_INVALID", usage, {
         provider: this.id,
         ...provenance,
       });
     }
+    return { data: tool.input as T, provider: this.id, ...provenance, usage };
   }
 
   private async reviewVisionGoogleGenerateContent<T>(

@@ -752,8 +752,10 @@ export async function judgeCompanyFitV3(args: {
     {
       telemetry: args.runtimeTelemetry, primaryAttemptTimeoutMs: args.primaryAttemptTimeoutMs,
       fallbackOnInvalidPrimary: args.primaryAttemptTimeoutMs !== undefined,
-      ...(strongDeadlineAt === undefined ? {} : { beforeFallback: () => {
-        if (strongDeadlineAt - performance.now() < STREAMING_L1_STRONG_MIN_FALLBACK_MS) throw new WebsiteDeadline();
+      ...(strongDeadlineAt === undefined ? {} : { beforeFallback: (plannedDelayMs) => {
+        if (strongDeadlineAt - performance.now() - plannedDelayMs < STREAMING_L1_STRONG_MIN_FALLBACK_MS) {
+          throw new WebsiteDeadline();
+        }
       } }),
     },
   );
