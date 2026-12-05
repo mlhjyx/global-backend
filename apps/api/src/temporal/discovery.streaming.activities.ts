@@ -95,6 +95,7 @@ export interface StreamingFinalizeSummary {
   readonly queriesUnreplayable?: number;
   readonly queriesUpstreamUnavailable?: number;
   readonly rawCount: number;
+  /** Canonical company creations and updates during materialization. */
   readonly canonicalCount: number;
   readonly l1Processed: number;
   readonly l1Failed: number;
@@ -1024,7 +1025,9 @@ export function createStreamingDiscoveryActivities(deps: {
         // When every activity finished, the workflow summary also corrects overcounts from workers
         // without per-company results. Interrupted runs can have committed work without an acknowledgement.
         const completed = status === 'DONE';
-        const { nextStats } = mergeStreamingProgress(run.stats, run, (current) => ({
+        // The admission snapshot commits with the L1 jobs, before the L0 progress write.
+        const queuedCompanyCount = readL0AdmissionSnapshot(run.stats)?.companyIds.length;
+        const { nextStats, nextProgress } = mergeStreamingProgress(run.stats, run, (current) => ({
           ...current,
           runStatus: status,
           currentStage: stageOutcome,
@@ -1035,11 +1038,12 @@ export function createStreamingDiscoveryActivities(deps: {
               status: current.stages.l0Recall.status === 'running' ? stageOutcome : current.stages.l0Recall.status,
               ...streamingL0QueryCounts(current.stages.l0Recall, args.summary.queriesCompleted, args.summary.queriesTotal),
               candidatesRecalled: args.summary.rawCount,
-              canonicalUpserted: args.summary.canonicalCount,
+              canonicalUpserted: queuedCompanyCount ?? current.stages.l0Recall.canonicalUpserted,
               completedAt: current.stages.l0Recall.completedAt ?? nowIso,
             },
             l1ExtractFit: {
               ...current.stages.l1ExtractFit,
+              total: queuedCompanyCount ?? current.stages.l1ExtractFit.total,
               status:
                 current.stages.l1ExtractFit.status === 'running' ? stageOutcome : current.stages.l1ExtractFit.status,
               processed: evaluated, fitMatch: match, fitWeak: weak, fitMismatch: mismatch, timedOut, otherUnjudged, evidenceInsufficient,
@@ -1076,6 +1080,7 @@ export function createStreamingDiscoveryActivities(deps: {
           ...(args.summary.queriesUnreplayable ? { unreplayableSkips: { queries: args.summary.queriesUnreplayable } } : {}),
           queriesFailed: args.summary.queriesFailed,
           rawCount: args.summary.rawCount,
+          companies: nextProgress.stages.l0Recall.canonicalUpserted,
           canonicalCount: args.summary.canonicalCount,
           fitEvaluated: evaluated,
           fitFailed: failed,
