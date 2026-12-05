@@ -107,7 +107,7 @@ export class DiscoveryService {
     attemptId?: string,
     manufacturerNetworkRevision?: 'manufacturer-network/v1' | 'manufacturer-network/v2',
   ) {
-    const { executeBody, executionSnapshot } = prepareDiscoveryExecutionMetadata(planId, attemptId, manufacturerNetworkRevision, taskRef);
+    const { executeBody, executionSnapshot } = prepareDiscoveryExecutionMetadata(planId.toLowerCase(), attemptId, manufacturerNetworkRevision, taskRef);
     const attemptKey = attemptId?.toLowerCase() ?? taskRef?.taskRunId.toLowerCase();
     const requestSha256 = createHash('sha256').update(JSON.stringify([
       ctx.workspaceId, ctx.userId, planId, attemptKey ?? null,
@@ -186,7 +186,7 @@ export class DiscoveryService {
         payload: {
           workspaceId: ctx.workspaceId,
           runId: run.id,
-          planId,
+          planId: plan.id,
           icpId: plan.icpId,
           crawlCompanyProfileId,
           attemptId: run.executionAttemptId,

@@ -12,6 +12,15 @@ export abstract class TokenVerifier {
   abstract verify(token: string): Promise<RequestContext>;
 }
 
+export function authVerificationUnavailable(): ServiceUnavailableException {
+  return new ServiceUnavailableException({
+    error: {
+      code: 'AUTH_VERIFICATION_UNAVAILABLE',
+      message: 'authentication verification is unavailable',
+    },
+  });
+}
+
 /**
  * Diagnostic-runtime verifier used only when the managed JWKS contract is not
  * configured or cannot be constructed. It never parses or trusts a token.
@@ -20,11 +29,6 @@ export abstract class TokenVerifier {
  */
 export class UnavailableTokenVerifier extends TokenVerifier {
   async verify(_token: string): Promise<RequestContext> {
-    throw new ServiceUnavailableException({
-      error: {
-        code: 'AUTH_VERIFICATION_UNAVAILABLE',
-        message: 'authentication verification is unavailable',
-      },
-    });
+    throw authVerificationUnavailable();
   }
 }

@@ -1,7 +1,8 @@
-import { Inject, Module, type OnModuleDestroy } from '@nestjs/common';
+import { Inject, Module, type MiddlewareConsumer, type NestModule, type OnModuleDestroy } from '@nestjs/common';
 import { DiscoveryService } from './discovery.service';
 import { ContactEnrichmentService, CONTACT_ENRICHMENT_SAFETY_EXECUTOR } from './enrich-contacts.service';
 import { DiscoveryController } from './discovery.controller';
+import { DiscoveryAdmissionController, setDiscoveryAdmissionNoStore } from './discovery-admission.controller';
 import { StreamingProgressController } from './streaming/streaming-progress.controller';
 import { RunResultViewController } from './run-result-view.controller';
 import { JudgmentReviewController } from './judgment/judgment-review.controller';
@@ -24,7 +25,7 @@ export const SHARED_POOL_RECALL_PORT = Symbol('SHARED_POOL_RECALL_PORT');
 
 @Module({
   imports: [ExecutionBudgetModule],
-  controllers: [DiscoveryController, StreamingProgressController, JudgmentReviewController, RunResultViewController, ContactEnrichmentResultsController, ContactEnrichmentQualityFactsController],
+  controllers: [DiscoveryController, DiscoveryAdmissionController, StreamingProgressController, JudgmentReviewController, RunResultViewController, ContactEnrichmentResultsController, ContactEnrichmentQualityFactsController],
   providers: [
     {
       provide: TOOL_BUDGET_STORE,
@@ -83,11 +84,15 @@ export const SHARED_POOL_RECALL_PORT = Symbol('SHARED_POOL_RECALL_PORT');
   ],
   exports: [DiscoveryProviderRegistry, SharedFactsStreamingHook, SHARED_POOL_RECALL_PORT],
 })
-export class DiscoveryModule implements OnModuleDestroy {
+export class DiscoveryModule implements NestModule, OnModuleDestroy {
   constructor(
     @Inject(SharedFactsStreamingHook)
     private readonly sharedFacts: SharedFactsStreamingHook,
   ) {}
+
+  configure(consumer: MiddlewareConsumer): void {
+    consumer.apply(setDiscoveryAdmissionNoStore).forRoutes(DiscoveryAdmissionController);
+  }
 
   async onModuleDestroy(): Promise<void> {
     await this.sharedFacts.close().catch(() => undefined);
