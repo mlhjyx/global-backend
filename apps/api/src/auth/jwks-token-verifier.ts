@@ -4,6 +4,7 @@ import { TokenVerifier } from './token-verifier';
 import { DISCOVERY_V3_JWT_CLAIM, parseDiscoveryV3TaskClaim } from './discovery-v3-admission-contract';
 import { RequestContext } from './request-context';
 import { isOutreachOutcomeServiceToken, OUTREACH_OUTCOME_ROLE } from './outreach-outcome-identity';
+import { DISCOVERY_RECONCILER_ROLE, isDiscoveryReconcilerToken } from './discovery-reconciler-identity';
 import { normalizeTokenRoles } from './scopes';
 import {
   normalizeSubjectClaim,
@@ -153,6 +154,13 @@ export class JwksTokenVerifier extends TokenVerifier {
       const workspaceId = normalizeWorkspaceClaim(payload[this.wsClaim]);
       const roles = normalizeTokenRoles(payload[this.rolesClaim]);
       const claim = payload[DISCOVERY_V3_JWT_CLAIM];
+      if (roles.includes(DISCOVERY_RECONCILER_ROLE)) {
+        if (roles.length !== 1 || claim !== undefined ||
+            !isDiscoveryReconcilerToken(payload, signingAlgorithm, this.clockSkewS)) {
+          throw new Error('invalid discovery reconciler service identity');
+        }
+        return { userId, workspaceId, roles };
+      }
       if (roles.includes(OUTREACH_OUTCOME_ROLE)) {
         if (roles.length !== 1 || claim !== undefined ||
             !isOutreachOutcomeServiceToken(payload, this.clockSkewS)) {
