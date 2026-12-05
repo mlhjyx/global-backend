@@ -29,6 +29,7 @@
 
 ## 获客来源与判定
 
+- [模型任务登记与改动规则](backend/model-governance.md)
 - [获客来源目录](backend/provider-registry.md)：说明如何从机器目录、源码和运行配置核对各数据源的能力、许可与启用条件。
 - [行业与国家词表](backend/vocab-taxonomy.md)：说明标准词表种子、数据库表结构与查询归一逻辑。
 - [资格判定开关与存量重判](backend/judgment-rejudge-batch.md)：说明判定模式开关、演练回滚，以及存量重判的只读规划与线上入口。

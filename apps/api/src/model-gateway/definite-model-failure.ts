@@ -1,4 +1,5 @@
 import { ProviderHttpError } from "./providers/provider-output-error";
+import { UnsupportedReasoningEffortError } from "./providers/provider-wire-helpers";
 
 /**
  * D13: the stable codes of a model call that failed definitively before the
@@ -21,6 +22,7 @@ import { ProviderHttpError } from "./providers/provider-output-error";
  * failures also stays correct if new-api is rolled back.
  */
 export type DefiniteModelFailureCode =
+  | "MODEL_REASONING_EFFORT_UNSUPPORTED"
   | "MODEL_PROVIDER_HTTP_UNAVAILABLE"
   | "MODEL_PROVIDER_CONNECTION_NOT_ESTABLISHED";
 
@@ -78,6 +80,7 @@ function isConnectPhaseCause(cause: unknown): boolean {
 export function definiteModelFailureCode(
   error: unknown,
 ): DefiniteModelFailureCode | undefined {
+  if (error instanceof UnsupportedReasoningEffortError) return "MODEL_REASONING_EFFORT_UNSUPPORTED";
   if (error instanceof ProviderHttpError) {
     return isUnavailableStatus(error.status) ||
       (error.status === 403 && error.upstreamChannelExhausted === true)

@@ -170,6 +170,7 @@ const MODEL_RULE_VALUE: OutputSchema = {
 export const AI_TASKS: Record<string, AiTaskContract> = {
   'market.candidates.generate': {
     id: 'market.candidates.generate',
+    promptVersion: 'prompt-v1',
     description: '仅基于给定卖方结构化依据生成条件性市场候选假设，保留未知与反证；不检索、不产生具名买方或个人、不提升核验等级、不触发后继执行。',
     inputSchema: GENERATION_INPUT_SCHEMA,
     outputSchema: GENERATION_OUTPUT_SCHEMA,
@@ -180,6 +181,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'company_understanding.extract_claims': {
     id: 'company_understanding.extract_claims',
+    promptVersion: 'prompt-v1',
     // 理解管线的页面抓取以本契约身份经 Broker（understanding.activities）——白名单收口②填实。
     allowedTools: ['crawl4ai.fetch', 'crawl4ai.render', 'http.get'],
     maxCostCents: 20,
@@ -211,6 +213,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'company_understanding.extract_profile': {
     id: 'company_understanding.extract_profile',
+    promptVersion: 'prompt-v1',
     allowedTools: [],
     maxCostCents: 10,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
@@ -235,6 +238,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'company_understanding.extract_offerings': {
     id: 'company_understanding.extract_offerings',
+    promptVersion: 'prompt-v1',
     allowedTools: [],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
@@ -268,7 +272,9 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
   },
 
   'seller_document.analyze': {
-    id: 'seller_document.analyze', description: SELLER_DOCUMENT_ANALYZE_DESCRIPTION,
+    id: 'seller_document.analyze',
+    promptVersion: 'prompt-v1',
+    description: SELLER_DOCUMENT_ANALYZE_DESCRIPTION,
     outputSchema: SELLER_DOCUMENT_ANALYZE_OUTPUT_SCHEMA,
     model: acquisitionModel('seller_document.analyze', ACQUISITION_FLASH_TIER_MODEL),
     allowedTools: [], maxCostCents: 15, maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
@@ -277,6 +283,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'icp.design': {
     id: 'icp.design',
+    promptVersion: 'prompt-v1',
     allowedTools: [],
     maxCostCents: 40,
     maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,
@@ -362,6 +369,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.extract_company': {
     id: 'discovery.extract_company',
+    promptVersion: 'prompt-v1',
     // PublicWebDiscoveryProvider 以本契约身份经 Broker 搜索（收口②：白名单真实生效）。
     // G3（2026-09-24）：发现阶段只用搜索结果判站，建档前不抓页面，故不再允许 crawl4ai.fetch。
     allowedTools: ['searxng.search', 'serper.search', 'brave.search', 'exa.search', 'google_places.search'],
@@ -401,6 +409,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.classify_trade_role': {
     id: 'discovery.classify_trade_role',
+    promptVersion: 'prompt-v1',
     // G3 5.4 + BI-14 + 流式 L1：官网画像抓首页/Impressum/联系页，raw-http-extractor 经 Broker 调 http.get。
     allowedTools: ['crawl4ai.fetch', 'crawl4ai.render', 'http.get'],
     maxCostCents: 3,
@@ -436,6 +445,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.web_search_candidates': {
     id: 'discovery.web_search_candidates',
+    promptVersion: 'prompt-v1',
     // 获客通路 A：模型规划检索词并通过 web_search 工具搜索（SearXNG / DeepSeek / Serper / Brave / Exa）。
     allowedTools: ['searxng.search', 'deepseek.search', 'serper.search', 'brave.search', 'exa.search'],
     maxCostCents: 5,
@@ -483,6 +493,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'contact.find_decision_makers': {
     id: 'contact.find_decision_makers',
+    promptVersion: 'prompt-v1',
     // DecisionMaker/public_web 联系人路径以本契约身份经 Broker 搜索/抓取（收口②）。
     // social.search/social.fetch：社媒索引与档案/直抓层（personalData 独立工具，D1/M2b）；
     // crawl4ai.fetch：官网人物页；http.get：选页回退时抓官网首页原始 HTML
@@ -531,6 +542,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.extract_list': {
     id: 'discovery.extract_list',
+    promptVersion: 'prompt-v1',
     // DirectoryDiscoveryProvider 以本契约身份经 Broker 搜索/抓取（收口②）。
     allowedTools: ['searxng.search', 'serper.search', 'brave.search', 'crawl4ai.fetch'],
     maxCostCents: 5,
@@ -570,6 +582,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'taxonomy.normalize': {
     id: 'taxonomy.normalize',
+    promptVersion: 'prompt-v1',
     description:
       '词表归一（冷路径）：把一个行业/国家自由词归一到给定标准码表中已有的一个 code。只能从候选码表里选，选不到必须返回 null，禁止编造码。',
     outputSchema: closedObject({
@@ -595,6 +608,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
    */
   'discovery.quick_judge': {
     id: 'discovery.quick_judge',
+    promptVersion: 'prompt-v1',
     allowedTools: [],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
@@ -621,6 +635,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.qualify_fit': {
     id: 'discovery.qualify_fit',
+    promptVersion: 'prompt-v1',
     allowedTools: [],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
@@ -652,6 +667,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
 
   'discovery.query_plan': {
     id: 'discovery.query_plan',
+    promptVersion: 'prompt-v1',
     allowedTools: [],
     maxCostCents: 40,
     maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,
@@ -716,6 +732,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
   // 周报，正文末尾的回复入口（卖方官网/邮箱/wa.me）由代码追加，模型只写正文与译文。
   'outreach.first_contact_draft': {
     id: 'outreach.first_contact_draft',
+    promptVersion: 'prompt-v1',
     allowedTools: [],
     maxCostCents: 20,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
@@ -743,6 +760,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
   // NEEDS_HUMAN；自动回复≠POSITIVE。
   'engage.reply_classify': {
     id: 'engage.reply_classify',
+    promptVersion: 'prompt-v1',
     allowedTools: [],
     maxCostCents: 10,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
@@ -772,6 +790,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
   // 不执行、不写任何业务表、零工具；plan_hash 由 gain-saas 单一权威计算（D-M2.1-b）。
   'campaign.plan': {
     id: 'campaign.plan',
+    promptVersion: 'prompt-v1',
     allowedTools: [],
     maxCostCents: 60,
     maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,
