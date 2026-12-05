@@ -298,7 +298,7 @@ export class SellerDocumentsController {
   }
 
   @Delete(':documentId')
-  @RequireScopes('acquisition:review')
+  @RequireScopes('claims:review:formal')
   @ApiOperation({ summary: '软删资料（恢复窗口内可由运营恢复；物理清理见 DSR/清理管线）' })
   @ApiEnvelope(SellerDocumentDto)
   async remove(

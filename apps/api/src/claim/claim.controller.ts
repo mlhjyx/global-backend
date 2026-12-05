@@ -92,7 +92,7 @@ export class ClaimController {
   }
 
   @Post('claims/:claimId/approve')
-  @RequireScopes('acquisition:review')
+  @RequireScopes('claims:review:formal')
   @HttpCode(200)
   @ApiOperation({ summary: '审批通过（NEEDS_REVIEW → APPROVED），发 ClaimApproved 事件' })
   @ApiBody({ type: ClaimTransitionDto, required: false })
@@ -106,7 +106,7 @@ export class ClaimController {
   }
 
   @Post('claims/:claimId/reject')
-  @RequireScopes('acquisition:review')
+  @RequireScopes('claims:review:formal')
   @HttpCode(200)
   @ApiOperation({ summary: '驳回（NEEDS_REVIEW → REVOKED）' })
   @ApiBody({ type: ClaimTransitionDto, required: false })
@@ -156,7 +156,7 @@ export class ClaimController {
   }
 
   @Post('claims/:claimId/revoke')
-  @RequireScopes('acquisition:review')
+  @RequireScopes('claims:review:formal')
   @HttpCode(200)
   @ApiOperation({ summary: '撤销已批准事实（APPROVED → REVOKED，发 ClaimRevoked —— 下游停止使用）' })
   @ApiBody({ type: ClaimTransitionDto, required: false })
@@ -182,7 +182,7 @@ export class ClaimController {
   }
 
   @Post('conflicts/:conflictId/resolve')
-  @RequireScopes('acquisition:review')
+  @RequireScopes('claims:review:formal')
   @HttpCode(200)
   @ApiOperation({ summary: '裁决冲突：保留一条，另一条 REVOKED' })
   @ApiEnvelope(CONFLICT_SCHEMA)

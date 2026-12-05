@@ -54,7 +54,7 @@ export class CompanyController {
   ) {}
 
   @Post()
-  @RequireScopes('acquisition:write')
+  @RequireScopes('profile:write:formal')
   @HttpCode(202)
   @ApiOperation({
     summary: '提交官网，创建企业画像并触发理解（异步）',
@@ -95,7 +95,7 @@ export class CompanyController {
   }
 
   @Post(':companyId/understanding/retry')
-  @RequireScopes('acquisition:write')
+  @RequireScopes('profile:write:formal')
   @HttpCode(202)
   @ApiOperation({
     summary: '重试最近一次失败的企业官网理解（需要新的 Execution Budget Grant）',
@@ -295,7 +295,7 @@ export class CompanyController {
   }
 
   @Post(':companyId/onboarding-facts')
-  @RequireScopes('acquisition:write')
+  @RequireScopes('profile:write:formal')
   @HttpCode(200)
   @ApiOperation({
     summary: '注册引导完成：把预览勾选的卖家事实写回同一档案（DRAFT/REVIEW）',
@@ -334,7 +334,7 @@ export class CompanyController {
   }
 
   @Post(':companyId/confirm')
-  @RequireScopes('acquisition:review')
+  @RequireScopes('profile:write:formal')
   @HttpCode(200)
   @ApiOperation({ summary: '人工确认企业可用（REVIEW → ACTIVE，显式 Gate 出口）' })
   @ApiEnvelope(CompanyDto)
@@ -346,7 +346,7 @@ export class CompanyController {
   }
 
   @Patch(':companyId')
-  @RequireScopes('acquisition:write')
+  @RequireScopes('profile:write:formal')
   @ApiOperation({
     summary: '编辑公司档案（DRAFT 内可改：名称/官网/行业/目标市场/业务邮箱）',
     description:
@@ -363,7 +363,7 @@ export class CompanyController {
   }
 
   @Delete(':companyId')
-  @RequireScopes('acquisition:write')
+  @RequireScopes('profile:write:formal')
   @HttpCode(200)
   @ApiOperation({
     summary: '软删除 DRAFT 档案（行保留、列表与详情不再可见；物理删除归 owner/DSR）',

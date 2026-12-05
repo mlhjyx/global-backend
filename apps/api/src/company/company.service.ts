@@ -283,40 +283,153 @@ export class CompanyService {
    * 补官网后由调用方另取 quote/Grant 调 retry 端点启动理解——PATCH 本身不消费 Grant。
    */
   async update(ctx: RequestContext, id: string, dto: UpdateCompanyDto) {
-    if (dto.website !== undefined) {
-      assertSellerWebsiteAllowed(dto.website);
-      await assertPublicHttpUrl(dto.website);
-    }
+    await this.assertProfileWebsite(dto.website);
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      const company = await tx.companyProfile.findUnique({ where: { id } });
-      if (!company || company.deletedAt) {
-        throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'company not found' } });
-      }
-      if (company.status !== 'DRAFT') {
-        throw new ConflictException({
-          error: { code: 'COMPANY_NOT_EDITABLE', message: '只有 DRAFT 档案可以编辑' },
-        });
-      }
-      const data: Prisma.CompanyProfileUpdateInput = { version: { increment: 1 } };
-      if (dto.name !== undefined) data.name = dto.name.trim();
-      if (dto.website !== undefined) data.website = dto.website;
-      if (dto.industryCode !== undefined) {
-        const industry = await resolveIndustrySelection(tx, {
-          industry: dto.industry,
-          industryCode: dto.industryCode,
-        });
-        data.industry = industry.industry;
-        data.industryCode = industry.industryCode;
-      } else if (dto.industry !== undefined) {
-        // 改成自由文本时清空旧受控码，避免行业两列不同源。
-        data.industry = dto.industry.trim();
-        data.industryCode = null;
-      }
-      if (dto.targetMarkets !== undefined) data.targetMarkets = dto.targetMarkets;
-      if (dto.businessEmail !== undefined) data.businessEmail = dto.businessEmail.trim();
-      if (dto.productDescription !== undefined) data.summary = dto.productDescription.trim();
-      return tx.companyProfile.update({ where: { id }, data });
+      await lockCompanyProfile(tx, ctx.workspaceId, id);
+      this.assertEditable(await this.findProfile(tx, ctx, id));
+      return this.updateProfile(tx, id, dto);
     });
+  }
+
+  async submitProfileSuggestion(
+    ctx: RequestContext,
+    companyId: string,
+    expectedVersion: number,
+    dto: UpdateCompanyDto,
+  ) {
+    // DTO 字段均已由 ValidationPipe 白名单校验；未提交的字段不写入建议。
+    const patch: Prisma.InputJsonObject = Object.fromEntries(
+      Object.entries(dto).filter(([, value]) => value !== undefined),
+    );
+    if (Object.keys(patch).length === 0) {
+      throw new BadRequestException({
+        error: { code: 'VALIDATION_ERROR', message: '至少提供一项档案修改' },
+      });
+    }
+    if (dto.website !== undefined) assertSellerWebsiteAllowed(dto.website);
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await lockCompanyProfile(tx, ctx.workspaceId, companyId);
+      const company = await this.findProfile(tx, ctx, companyId);
+      this.assertEditable(company);
+      this.assertProfileVersion(company.version, expectedVersion);
+      if (dto.industryCode !== undefined) {
+        await resolveIndustrySelection(tx, { industry: dto.industry, industryCode: dto.industryCode });
+      }
+
+      const existing = await tx.companyProfileSuggestion.findFirst({
+        where: {
+          workspaceId: ctx.workspaceId,
+          companyId,
+          submittedBy: ctx.userId,
+          baseVersion: expectedVersion,
+          status: 'PENDING',
+          patch: { equals: patch },
+        },
+      });
+      return existing ?? tx.companyProfileSuggestion.create({
+        data: { workspaceId: ctx.workspaceId, companyId, submittedBy: ctx.userId, baseVersion: expectedVersion, patch },
+      });
+    });
+  }
+
+  listProfileSuggestions(ctx: RequestContext, companyId: string) {
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await this.findProfile(tx, ctx, companyId);
+      return tx.companyProfileSuggestion.findMany({
+        where: { workspaceId: ctx.workspaceId, companyId, status: 'PENDING' },
+        orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        take: 50,
+      });
+    });
+  }
+
+  reviewProfileSuggestion(
+    ctx: RequestContext,
+    companyId: string,
+    suggestionId: string,
+    decision: 'APPROVED' | 'REJECTED',
+  ) {
+    return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      await lockCompanyProfile(tx, ctx.workspaceId, companyId);
+      const company = await this.findProfile(tx, ctx, companyId);
+      const suggestion = await tx.companyProfileSuggestion.findFirst({
+        where: { id: suggestionId, workspaceId: ctx.workspaceId, companyId },
+      });
+      if (!suggestion) {
+        throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'profile suggestion not found' } });
+      }
+      if (suggestion.status === decision) return suggestion;
+      if (suggestion.status !== 'PENDING') {
+        throw new ConflictException({
+          error: { code: 'PROFILE_SUGGESTION_ALREADY_REVIEWED', message: 'profile suggestion has already been reviewed' },
+        });
+      }
+      if (decision === 'APPROVED') {
+        this.assertEditable(company);
+        this.assertProfileVersion(company.version, suggestion.baseVersion);
+        const patch = suggestion.patch as UpdateCompanyDto;
+        await this.assertProfileWebsite(patch.website);
+        await this.updateProfile(tx, companyId, patch);
+      }
+      return tx.companyProfileSuggestion.update({
+        where: { id: suggestion.id },
+        data: { status: decision, reviewedBy: ctx.userId, reviewedAt: new Date() },
+      });
+    });
+  }
+
+  private async findProfile(tx: Prisma.TransactionClient, ctx: RequestContext, id: string) {
+    const company = await tx.companyProfile.findFirst({
+      where: { id, workspaceId: ctx.workspaceId, deletedAt: null },
+    });
+    if (!company) {
+      throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'company not found' } });
+    }
+    return company;
+  }
+
+  private assertEditable(company: CompanyRow): void {
+    if (company.status !== 'DRAFT') {
+      throw new ConflictException({
+        error: { code: 'COMPANY_NOT_EDITABLE', message: '只有 DRAFT 档案可以编辑' },
+      });
+    }
+  }
+
+  private assertProfileVersion(currentVersion: number, expectedVersion: number): void {
+    if (currentVersion !== expectedVersion) {
+      throw new ConflictException({
+        error: { code: 'PROFILE_SUGGESTION_STALE', message: 'profile has changed since the suggested edit' },
+      });
+    }
+  }
+
+  private async assertProfileWebsite(website: string | undefined): Promise<void> {
+    if (website === undefined) return;
+    assertSellerWebsiteAllowed(website);
+    await assertPublicHttpUrl(website);
+  }
+
+  private async updateProfile(tx: Prisma.TransactionClient, id: string, dto: UpdateCompanyDto) {
+    const data: Prisma.CompanyProfileUpdateInput = { version: { increment: 1 } };
+    if (dto.name !== undefined) data.name = dto.name.trim();
+    if (dto.website !== undefined) data.website = dto.website;
+    if (dto.industryCode !== undefined) {
+      const industry = await resolveIndustrySelection(tx, {
+        industry: dto.industry,
+        industryCode: dto.industryCode,
+      });
+      data.industry = industry.industry;
+      data.industryCode = industry.industryCode;
+    } else if (dto.industry !== undefined) {
+      // 改成自由文本时清空旧受控码，避免行业两列不同源。
+      data.industry = dto.industry.trim();
+      data.industryCode = null;
+    }
+    if (dto.targetMarkets !== undefined) data.targetMarkets = dto.targetMarkets;
+    if (dto.businessEmail !== undefined) data.businessEmail = dto.businessEmail.trim();
+    if (dto.productDescription !== undefined) data.summary = dto.productDescription.trim();
+    return tx.companyProfile.update({ where: { id }, data });
   }
 
   /** 软删除 DRAFT 档案（2026-11-03）：行保留、列表/详情不再可见；物理删除归 owner/DSR。 */

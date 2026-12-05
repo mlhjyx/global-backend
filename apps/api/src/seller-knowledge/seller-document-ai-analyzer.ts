@@ -1,7 +1,5 @@
 import { Logger } from '@nestjs/common';
-import { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
-import type { PrismaService } from '../prisma/prisma.service';
 import type { ModelGateway } from '../model-gateway/model-gateway';
 import type { VisionReviewImage } from '../model-gateway/types';
 import type { RuntimeTelemetry } from '../model-runtime/types';
@@ -11,7 +9,6 @@ import {
 } from '../model-runtime/structured-task-runtime-bridge';
 import { getTask } from '../ai-tasks/task-registry';
 import { isNavigationNoiseOffering } from '../discovery/offering-noise-filter';
-import { mergeSelectionMarker, readSelectionMarker } from '../company/offering-selection';
 import type { ModelClaimSuggestion } from './seller-document-claim-extractor';
 import type { DoclingPageImage } from '../infra-clients/docling.client';
 
@@ -418,90 +415,4 @@ export async function analyzeSellerDocumentVisionPages(
     products: cleanProducts(mergedProducts),
     modelSuggestionsByChunk: new Map(),
   };
-}
-
-/**
- * 将画册 AI 提取出的产品安全写回 offering 表（source='seller_document', sourceUrl=null）：
- * - 完整保留既有人工勾选标记（OfferingSelectionMarker）；
- * - 绝不覆盖用户手填或官网已提取的非空 description / industry / summary。
- */
-export async function persistSellerDocumentAiFindings(
-  prisma: PrismaService,
-  args: {
-    workspaceId: string;
-    companyId: string;
-    products: readonly SellerDocumentAiProduct[];
-    industry?: string;
-    summary?: string;
-  },
-): Promise<{ offeringsUpserted: number }> {
-  const products = cleanProducts(args.products);
-  const industry = args.industry?.trim() || undefined;
-  const summary = args.summary?.trim() || undefined;
-  if (products.length === 0 && !industry && !summary) {
-    return { offeringsUpserted: 0 };
-  }
-
-  let offeringsUpserted = 0;
-  await prisma.withWorkspace(
-    args.workspaceId,
-    async (tx) => {
-      if (products.length > 0 && tx.offering) {
-        const existing = await tx.offering.findMany({
-          where: { companyId: args.companyId },
-          select: { name: true, description: true, attributes: true, source: true },
-        });
-        const existingByName = new Map(existing.map((row) => [row.name, row]));
-
-        for (const product of products) {
-          const prior = existingByName.get(product.name);
-          const marker = readSelectionMarker(prior?.attributes);
-          const mergedAttrs = mergeSelectionMarker(
-            product.attributes ?? (prior?.attributes && typeof prior.attributes === 'object' ? (prior.attributes as Record<string, unknown>) : undefined),
-            marker,
-          );
-          await tx.offering.upsert({
-            where: { companyId_name: { companyId: args.companyId, name: product.name } },
-            create: {
-              workspaceId: args.workspaceId,
-              companyId: args.companyId,
-              name: product.name,
-              description: product.description ?? null,
-              attributes: (mergedAttrs ?? Prisma.JsonNull) as Prisma.InputJsonValue,
-              source: 'seller_document',
-              sourceUrl: null,
-              evidence: product.evidence ?? null,
-              confidence: product.confidence,
-            },
-            update: {
-              ...(prior?.description ? {} : product.description ? { description: product.description } : {}),
-              ...(mergedAttrs ? { attributes: mergedAttrs as Prisma.InputJsonValue } : {}),
-            },
-          });
-          offeringsUpserted += 1;
-        }
-      }
-
-      if ((industry || summary) && tx.companyProfile) {
-        const company = await tx.companyProfile.findUnique({
-          where: { id: args.companyId },
-          select: { industry: true, summary: true },
-        });
-        if (company) {
-          const patch: Prisma.CompanyProfileUpdateInput = {};
-          if (!company.industry?.trim() && industry) patch.industry = industry;
-          if (!company.summary?.trim() && summary) patch.summary = summary;
-          if (Object.keys(patch).length > 0) {
-            await tx.companyProfile.update({
-              where: { id: args.companyId },
-              data: patch,
-            });
-          }
-        }
-      }
-    },
-    { maxWait: 10_000, timeout: 15_000 },
-  );
-
-  return { offeringsUpserted };
 }

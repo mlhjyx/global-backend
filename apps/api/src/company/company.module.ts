@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common';
 import { CompanyController } from './company.controller';
+import { CompanyProfileSuggestionsController } from './company-profile-suggestions.controller';
 import { MarketRecommendationsController } from './market-recommendations.controller';
 import { CompanyService } from './company.service';
 import { ComtradeMarketRecommendationService } from './comtrade-market-recommendation.service';
@@ -22,7 +23,7 @@ import { TOOL_BUDGET_STORE, type BudgetStore } from '../tools/budget-store';
 
 @Module({
   imports: [ExecutionBudgetModule, SellerKnowledgeModule],
-  controllers: [CompanyController, MarketRecommendationsController],
+  controllers: [CompanyController, MarketRecommendationsController, CompanyProfileSuggestionsController],
   providers: [
     CompanyService,
     ComtradeMarketRecommendationService,
