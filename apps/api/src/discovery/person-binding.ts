@@ -37,9 +37,12 @@ export function registryIds(person: PersonObservation): string[] {
 }
 
 export function similarNames(a: string, b: string): boolean {
-  const forms = (name: string) => personNameKeyVariants(name.replace(/[-‐‑]/gu, ' ')).map(v => v.split(/\s+/u));
+  const forms = (name: string) => {
+    const raw = name.normalize('NFC').trim().toLowerCase().replace(/[-‐‑]/gu, ' ');
+    return [...new Set([raw, ...personNameKeyVariants(raw)])].filter(Boolean).map(v => v.split(/\s+/u));
+  };
   return forms(a).some(left => forms(b).some(right => {
-    if (left.join(' ') === right.join(' ')) return true;
+    if ([...left].sort().join(' ') === [...right].sort().join(' ')) return true;
     if (left.length < 2 || right.length < 2 || left.at(-1) !== right.at(-1)) return false;
     const first = left[0]!, other = right[0]!;
     return first === other || (first.length === 1 && other.startsWith(first)) ||
