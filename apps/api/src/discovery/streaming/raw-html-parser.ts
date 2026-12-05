@@ -211,15 +211,16 @@ export function isPdfBodyContent(text: string): boolean {
   return text.trimStart().startsWith('%PDF-');
 }
 
-function collectJsonLdNodes(node: unknown, out: Record<string, unknown>[]): void {
-  if (!node || typeof node !== 'object') return;
+function collectJsonLdNodes(node: unknown, out: Record<string, unknown>[], depth = 0): void {
+  if (depth > 10 || out.length >= 256 || !node || typeof node !== 'object') return;
   if (Array.isArray(node)) {
-    for (const item of node) collectJsonLdNodes(item, out);
+    for (const item of node) collectJsonLdNodes(item, out, depth + 1);
     return;
   }
   const record = node as Record<string, unknown>;
+  if (nodeTypes(record).includes('person')) return;
   out.push(record);
-  if (Array.isArray(record['@graph'])) collectJsonLdNodes(record['@graph'], out);
+  if (Array.isArray(record['@graph'])) collectJsonLdNodes(record['@graph'], out, depth + 1);
 }
 
 function stringList(value: unknown): string[] {

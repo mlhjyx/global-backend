@@ -1,3 +1,4 @@
+import { invalidateHttpScope, leasePublicHttpAgent, poolableHeaders, type PublicHttpScope } from './public-http-pool';
 import { observationDomain, observeAcquisitionCall } from '../runtime/acquisition-call-observation';
 import {
   request as httpRequest,
@@ -24,6 +25,15 @@ export type { PinnedPublicUrl, PublicUrlResolver } from './url-guard';
 
 /** Around one actual transport and its bounded response read, not a preflight counter. */
 export type DispatchPhysicalWire = <T>(execute: (signal?: AbortSignal) => Promise<T>) => Promise<T>;
+
+export interface PublicHttpWireTiming {
+  dnsMs: number;
+  tcpMs: number | null;
+  tlsMs: number | null;
+  ttfbMs: number;
+  totalMs: number;
+  reused: boolean;
+}
 
 export interface PublicHttpResponse {
   status: number;
@@ -77,11 +87,15 @@ export type PinnedHttpExecutor = (
   options: Required<Omit<PublicHttpRequestOptions, 'headers' | 'operatorTimeoutMs' | 'body'>> & {
     headers: Record<string, string>;
     body?: Buffer;
+    scope?: PublicHttpScope;
+    onTiming?: (timing: Omit<PublicHttpWireTiming, 'dnsMs'>) => void;
     signal?: AbortSignal;
   },
 ) => Promise<PinnedHttpResult>;
 
 export interface PublicHttpDependencies {
+  scope?: PublicHttpScope;
+  onTiming?: (timing: PublicHttpWireTiming) => void;
   beforeRedirect?: (nextUrl: string) => Promise<void | { robotsWaitMs: number }>;
   signal?: AbortSignal;
   resolver?: PublicUrlResolver;
@@ -182,8 +196,23 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
     let deadlineError: Error | undefined;
     let request: ClientRequest | undefined;
     let activeResponse: IncomingMessage | undefined;
+    const lease = leasePublicHttpAgent(options.scope, target, options.method, options.headers);
+    const start = performance.now();
+    let assignedAt = start;
+    let connectedAt: number | undefined;
+    let securedAt: number | undefined;
+    let headersAt = start;
+    const connect = () => { connectedAt = performance.now(); };
+    const secure = () => { securedAt = performance.now(); };
     const attachedSockets = new Set<Socket>();
 
+    const detach = () => {
+      for (const socket of attachedSockets) {
+        socket.off('error', finishTransportReject);
+        socket.off('connect', connect);
+        socket.off('secureConnect', secure);
+      }
+    };
     const teardown = () => {
       if (
         activeResponse &&
@@ -221,6 +250,8 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
       try {
         teardown();
       } finally {
+        detach();
+        lease?.release(false);
         reject(error);
       }
     };
@@ -229,7 +260,14 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
       if (settled) return;
       settled = true;
       if (deadline) clearTimeout(deadline);
+      detach();
+      lease?.release(true);
+      const reused = request?.reusedSocket === true;
+      const timing = { reused, tcpMs: reused ? 0 : connectedAt === undefined ? null : connectedAt - assignedAt,
+        tlsMs: target.url.protocol !== 'https:' || reused ? 0 : securedAt === undefined || connectedAt === undefined ? null : securedAt - connectedAt,
+        ttfbMs: headersAt - start, totalMs: performance.now() - start };
       resolve(value);
+      try { options.onTiming?.(timing); } catch { /* Instrumentation is observational. */ }
     };
 
     const finishTransportReject = (error: unknown) => {
@@ -242,10 +280,10 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
     const attachSocket = (socket: Socket) => {
       if (attachedSockets.has(socket)) return;
       attachedSockets.add(socket);
-      socket.on('error', (error: unknown) => {
-        if (settled) return;
-        finishTransportReject(error);
-      });
+      assignedAt = performance.now();
+      socket.once('connect', connect);
+      socket.once('secureConnect', secure);
+      socket.on('error', finishTransportReject);
       if (settled && !socket.destroyed) {
         socket.destroy();
       }
@@ -259,7 +297,7 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
       method: options.method,
       headers: options.headers,
       ...(options.signal ? { signal: options.signal } : {}),
-      agent: false,
+      agent: lease?.agent ?? false,
       // 强制 Node 取回完整的已验证地址集并做 Happy Eyeballs；不会回到系统 DNS。
       autoSelectFamily: true,
       autoSelectFamilyAttemptTimeout: 250,
@@ -294,6 +332,7 @@ const executePinnedHttp: PinnedHttpExecutor = async (target, options) =>
 
     try {
       request = (target.url.protocol === 'https:' ? httpsRequest : httpRequest)(requestOptions, (response) => {
+        headersAt = performance.now();
         activeResponse = response;
         response.on('error', finishTransportReject);
         if (settled) {
@@ -402,6 +441,7 @@ export async function requestPublicHttp(
   };
   const resolver = dependencies.resolver ?? resolvePublicHttpUrl;
   const execute = dependencies.executePinned ?? executePinnedHttp;
+  let scope = poolableHeaders(options.headers) ? dependencies.scope : undefined;
   let current = raw;
   let currentHeaders = effective.headers;
 
@@ -412,17 +452,30 @@ export async function requestPublicHttp(
       throw new Error('public_http_timeout');
     }
     dependencies.signal?.throwIfAborted();
-    await assertExternalHttpActionAuthorized(dependencies.authorizeExternalAction, dependencies.signal);
-    const target = await resolver(current);
-    await assertExternalHttpActionAuthorized(dependencies.authorizeExternalAction, dependencies.signal);
-    await assertPhysicalWireAuthorized(dependencies.beforePhysicalWire);
+    let dnsMs: number;
+    let target: PinnedPublicUrl;
+    try {
+      await assertExternalHttpActionAuthorized(dependencies.authorizeExternalAction, dependencies.signal);
+      const resolveStarted = performance.now();
+      target = await resolver(current);
+      dnsMs = performance.now() - resolveStarted;
+      await assertExternalHttpActionAuthorized(dependencies.authorizeExternalAction, dependencies.signal);
+      await assertPhysicalWireAuthorized(dependencies.beforePhysicalWire);
+    } catch (error) {
+      invalidateHttpScope(scope);
+      throw error;
+    }
     const executePhysicalWire = (wireSignal?: AbortSignal) => {
       const signal = wireSignal && dependencies.signal
         ? AbortSignal.any([wireSignal, dependencies.signal]) : wireSignal ?? dependencies.signal;
       signal?.throwIfAborted();
+      const remaining = overallDeadlineAt - Date.now();
+      if (remaining <= 0) throw new Error('public_http_timeout');
       return observeAcquisitionCall('fetch', 'guarded_http', () => execute(target, {
         ...effective,
-        timeoutMs: hop === 0 ? effective.timeoutMs : Math.max(1, overallDeadlineAt - Date.now()),
+        timeoutMs: remaining,
+        scope,
+        onTiming: dependencies.onTiming ? t => dependencies.onTiming!({ ...t, dnsMs }) : undefined,
         headers: currentHeaders,
         ...(signal ? { signal } : {}),
       }), {
@@ -452,10 +505,11 @@ export async function requestPublicHttp(
     try {
       const next = new URL(location, target.url);
       if (next.origin !== target.url.origin) {
+        scope = undefined;
         // 即使当前调用者误带认证信息，也不能在跨域 redirect 时泄给另一站。
         currentHeaders = Object.fromEntries(
           Object.entries(currentHeaders).filter(
-            ([name]) => !['authorization', 'cookie', 'proxy-authorization'].includes(name.toLowerCase()),
+            ([name]) => ['accept', 'accept-language', 'accept-encoding', 'user-agent'].includes(name.toLowerCase()),
           ),
         );
       }

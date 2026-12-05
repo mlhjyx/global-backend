@@ -1,3 +1,5 @@
+import { parseSitemapXml } from '../../adapters/sitemap-navigation';
+export { parseSitemapXml } from '../../adapters/sitemap-navigation';
 import { createHash } from 'node:crypto';
 import {
   CompanyEnrichmentAdapter,
@@ -138,17 +140,6 @@ export class StructuredHarvestProvider implements CompanyEnrichmentAdapter {
 // ─────────────────────── 纯解析器（可测，不触网） ───────────────────────
 
 /** 解析 sitemap XML：返回 <loc>（普通 sitemap）或子 sitemap 链接（sitemap index）。 */
-export function parseSitemapXml(xml: string): {
-  locs: string[];
-  isIndex: boolean;
-} {
-  const isIndex = /<sitemapindex[\s>]/i.test(xml);
-  const locs: string[] = [];
-  const re = /<loc>\s*([^<\s]+)\s*<\/loc>/gi;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(xml))) locs.push(m[1].trim());
-  return { locs, isIndex };
-}
 
 const CAREERS_RE = /career|careers|jobs?|stellen|stellenangebote|karriere|vacanc|join-?us|working-?at|emplo|recruit/i;
 

@@ -1,3 +1,6 @@
+import { sitemapEvidenceUrl } from './sitemap-navigation';
+import { assessStaticPage, canonicalPageUrl, navigationHintsFor, RENDER_REASON } from './static-page-evidence';
+import type { PublicHttpScope } from './public-http-pool';
 import { recordAcquisitionCacheUse } from "../runtime/acquisition-call-observation";
 import { COMPANY_NAVIGATION_RECIPE, type CompanyNavigationCapture, type CompanyNavigationRecipe } from './company-navigation';
 import {
@@ -14,8 +17,7 @@ import {
 import { pdfFilenameFromUrl } from './pdf-url-guard';
 /**
  * HTTP-first 抓取（主计划 §3.5b PR-A）：先用受治理的普通 HTTP 拿 HTML，在进程内用
- * readability 抽正文并转 Markdown，只有可疑页面（薄页/非 HTML/失败）才回落到
- * Crawl4AI 浏览器渲染。基准（独立 181 页语料）：无浏览器抽取 F1 0.955 vs 渲染链路
+ * readability 抽正文并转 Markdown，仅有明确 JS 壳且缺少静态证据时才申请渲染。基准（独立 181 页语料）：无浏览器抽取 F1 0.955 vs 渲染链路
  * 0.790，且渲染路径慢 24–35 倍。
  *
  * PR-B（缓存层）：可选注入 {@link HttpFirstCachePort}。命中未过期缓存行时带
@@ -45,7 +47,7 @@ export const HTTP_FIRST_UA =
 
 /** 可读正文最小字符数（低于此判为薄页 → 回落渲染）。env：HTTP_FIRST_MIN_CHARS。 */
 export const DEFAULT_HTTP_FIRST_MIN_CHARS = 200;
-const NAVIGATION_PARSER_VERSION = 'http-first/2';
+const NAVIGATION_PARSER_VERSION = 'http-first/3';
 export function httpFirstParserVersion(page: HttpFirstPage, exact: boolean): string {
   if (!exact && page.parserVersion === DOCLING_PDF_PARSER_VERSION) {
     return DOCLING_PDF_PARSER_VERSION;
@@ -88,6 +90,7 @@ export type HttpFirstHtmlFetcher = (
 
 export interface HttpFirstPage {
   markdown: string;
+  canonicalUrl?: string;
   title: string | null;
   contentHash: string;
   /** 命中缓存时标记来源（304 条件复用或 6h 新鲜期免出网）；普通抓取不带此字段。 */
@@ -155,9 +158,15 @@ function isCrossOriginRedirect(initialUrl: string, finalUrl: string | undefined)
 }
 
 export interface HttpFirstOptions {
+  /** Server-side projection, called before Readability can mutate this response's DOM. */
+  inspectDocument?: (document: Document, canonicalUrl: string, hintFor: ReturnType<typeof navigationHintsFor>) => void;
+  /** Site-level evidence reads only. Exact page consumers leave this unset. */
+  sitemapRoots?: readonly string[];
+  onResponseUrl?: (url: string) => void;
+  onStaticDecision?: (decision: 'denied' | typeof RENDER_REASON, canonicalUrl: string) => void;
   /** Evidence mode: no redirects or cached text from the normal fetch path. */
   exactUrl?: boolean;
-  /** Optional robots re-check when a non-exact redirect crosses to another origin. */
+  /** Broker policy, pacing and robots admission before every permitted redirect hop. */
   checkRedirectAllowed?: (finalUrl: string) => Promise<boolean>;
   profileTextRevision?: typeof MANUFACTURER_PROFILE_TEXT_REVISION;
   /** Server-owned tool composition only; never a tool-input/query/context field. */
@@ -185,6 +194,7 @@ export interface HttpFirstOptions {
   onRawHtml?: (html: string) => void;
   /** 与 ToolContext / guarded-http 同签名：出网授权与逐跳物理出口观测。 */
   hooks?: {
+    scope?: PublicHttpScope;
     signal?: AbortSignal;
     authorizeExternalAction?: () => Promise<boolean>;
     beforePhysicalWire?: () => Promise<void>;
@@ -193,7 +203,7 @@ export interface HttpFirstOptions {
 }
 
 function defaultMinChars(env: NodeJS.ProcessEnv = process.env): number {
-  const parsed = Number(env.HTTP_FIRST_MIN_CHARS ?? "");
+  const parsed = Number(env.HTTP_FIRST_MIN_CHARS ?? DEFAULT_HTTP_FIRST_MIN_CHARS);
   return Number.isFinite(parsed) && parsed >= 0
     ? Math.trunc(parsed)
     : DEFAULT_HTTP_FIRST_MIN_CHARS;
@@ -225,6 +235,7 @@ async function enforceRedirectRobots(
 function defaultFetchHtml(
   hooks?: HttpFirstOptions["hooks"],
   exactUrl = false,
+  admitRedirect?: HttpFirstOptions["checkRedirectAllowed"],
 ): HttpFirstHtmlFetcher {
   return async (url, validators) => {
     const headers: Record<string, string> = {
@@ -242,14 +253,24 @@ function defaultFetchHtml(
         headers,
         timeoutMs: HTTP_FIRST_TIMEOUT_MS,
         maxBytes: HTTP_FIRST_MAX_BYTES,
-        maxRedirects: exactUrl || hooks?.dispatchDiscoveryV3Wire ? 0 : HTTP_FIRST_MAX_REDIRECTS,
+        maxRedirects: exactUrl || !admitRedirect || hooks?.dispatchDiscoveryV3Wire ? 0 : HTTP_FIRST_MAX_REDIRECTS,
       },
-      hooks
+      (hooks || admitRedirect)
         ? {
-            signal: hooks.signal,
-            authorizeExternalAction: hooks.authorizeExternalAction,
-            beforePhysicalWire: hooks.beforePhysicalWire,
-            ...(hooks.dispatchDiscoveryV3Wire ? { dispatchPhysicalWire: hooks.dispatchDiscoveryV3Wire } : {}),
+            scope: hooks?.scope,
+            beforeRedirect: admitRedirect ? async next => {
+              try {
+                if (await admitRedirect(next)) return;
+              } catch (cause) {
+                hooks?.signal?.throwIfAborted();
+                throw new ExternalHttpActionDeniedError({ cause });
+              }
+              throw new RobotsRedirectBlockedError(next);
+            } : undefined,
+            signal: hooks?.signal,
+            authorizeExternalAction: hooks?.authorizeExternalAction,
+            beforePhysicalWire: hooks?.beforePhysicalWire,
+            ...(hooks?.dispatchDiscoveryV3Wire ? { dispatchPhysicalWire: hooks.dispatchDiscoveryV3Wire } : {}),
           }
         : undefined,
     );
@@ -261,11 +282,12 @@ function defaultFetchHtml(
         contentType: res.headers["content-type"] ?? null,
         body: Buffer.alloc(0),
         status: 304,
+        finalUrl: res.finalUrl,
         etag,
         lastModified,
       };
     }
-    if (res.status < 200 || res.status >= 300) return null;
+
     return {
       contentType: res.headers["content-type"] ?? null,
       body: res.body,
@@ -280,7 +302,7 @@ function defaultFetchHtml(
 /**
  * PR-B 观测：页面缓存状态进结构化日志（设计 §4.5）。artifact 绑定路径只持久化
  * artifact 引用、不保存 provenance，所以命中率只能从 worker 日志聚合
- * `[http-cache] state=…` 行；URL 截断到 200 字符，避免日志膨胀。
+ * `[http-cache] state=…` 行。只记域名。
  */
 function defaultFreshCacheTtlMs(env: NodeJS.ProcessEnv = process.env): number {
   const raw = env.URL_CONTENT_CACHE_FRESH_TTL_MS?.trim();
@@ -295,7 +317,7 @@ function logPageCacheState(
   url: string,
   state: "miss" | "conditional-304" | "fresh-ttl",
 ): void {
-  console.log(`[http-cache] state=${state} url=${url.slice(0, 200)}`);
+  console.log(`[http-cache] state=${state} host=${new URL(url).hostname}`);
 }
 
 function turndown(): TurndownService {
@@ -319,16 +341,13 @@ function extractPage(html: string, minChars: number, navigation?: { capture: Com
       )
     : "";
   const article = new Readability(document as unknown as Document).parse();
-  if (!article) return null;
-  const text = (article.textContent ?? "").trim();
-  if (text.length < minChars) return null;
-  const body = turndown().turndown(article.content ?? text).trim();
-  if (!body) return null;
-  const withLinks = links ? `${links}\n\n${body}` : body;
-  const markdown = footerBlock ? `${withLinks}\n\n${footerBlock}` : withLinks;
+  const text = (article?.textContent ?? "").trim();
+  const body = article && text.length >= minChars ? turndown().turndown(article.content ?? text).trim() : "";
+  const markdown = [links, body, footerBlock].filter(Boolean).join("\n\n");
+  if (!markdown) return null;
   return {
     markdown,
-    title: article.title?.trim() || null,
+    title: article?.title?.trim() || null,
     ...(navigation ? { parserVersion: NAVIGATION_PARSER_VERSION } : {}),
     contentHash: createHash("sha256").update(markdown, "utf8").digest("hex"),
   };
@@ -381,6 +400,32 @@ function extractResponsePage(
 function responseContext(companyUrl: string, response: HttpFirstHtmlResponse) {
   return { companyUrl, pageUrl: response.finalUrl ?? companyUrl };
 }
+function projectStaticHtml(html: string, options: HttpFirstOptions, minChars: number,
+  context: { companyUrl: string; pageUrl: string }): HttpFirstPage | null {
+  const canonicalUrl = canonicalPageUrl(context.pageUrl);
+  const assessment = assessStaticPage(html, canonicalUrl);
+  if (assessment.decision === 'denied') {
+    options.onStaticDecision?.('denied', canonicalUrl);
+    return null;
+  }
+  options.onRawHtml?.(html);
+  if (options.inspectDocument) {
+    const { document } = parseHTML(html);
+    const dom = document as unknown as Document;
+    options.inspectDocument(dom, canonicalUrl, navigationHintsFor(dom, canonicalUrl));
+  }
+  const page = extractResponsePage(html, options, minChars, context);
+  if (!page && !options.exactUrl && assessment.decision === RENDER_REASON) {
+    options.onStaticDecision?.(RENDER_REASON, canonicalUrl);
+    return null;
+  }
+  if (options.exactUrl) return page;
+  const markdown = [page?.markdown ?? (assessment.decision === 'static' ? assessment.visible : ''), ...assessment.structured].filter(Boolean).join("\n\n");
+  return markdown ? { ...page, ...(options.captureNavigation ? { parserVersion: NAVIGATION_PARSER_VERSION } : {}),
+    title: page?.title ?? null, canonicalUrl, markdown,
+    contentHash: createHash('sha256').update(markdown).digest('hex') } : null;
+}
+
 /** Reusable HTML→Markdown extractor matching crawl4ai.fetch's navigation recipe for L1 cache warming. */
 export function extractHttpFirstPageFromHtml(
   html: string,
@@ -393,17 +438,9 @@ export function extractHttpFirstPageFromHtml(
 ): HttpFirstPage | null {
   try {
     const minChars = options.minChars ?? defaultMinChars();
-    return extractPage(
-      html,
-      minChars,
-      options.captureNavigation
-        ? {
-            capture: options.captureNavigation,
-            companyUrl: options.companyUrl ?? pageUrl,
-            pageUrl,
-          }
-        : undefined,
-    );
+    return projectStaticHtml(html, { captureNavigation: options.captureNavigation }, minChars,
+      { companyUrl: options.companyUrl ?? pageUrl, pageUrl });
+
   } catch {
     return null;
   }
@@ -436,9 +473,10 @@ async function fetchHtmlSafely(
 ): Promise<HttpFirstHtmlResponse | null> {
   try {
     const fetcher =
-      options.fetchHtml ?? defaultFetchHtml(options.hooks, options.exactUrl);
+      options.fetchHtml ?? defaultFetchHtml(options.hooks, options.exactUrl, options.checkRedirectAllowed);
     return await fetcher(url, sendValidators);
   } catch (error) {
+    options.hooks?.signal?.throwIfAborted();
     if (options.hooks?.dispatchDiscoveryV3Wire || isHttpFirstFatalError(error)) throw error;
     return null;
   }
@@ -471,8 +509,7 @@ async function extractFetchedResponse(
   if (!acceptsHtml(fetched.contentType, options.exactUrl)) return null;
   try {
     const html = decodeHtml(fetched.body, fetched.contentType);
-    options.onRawHtml?.(html);
-    return extractResponsePage(html, options, minChars, responseContext(url, fetched));
+    return projectStaticHtml(html, options, minChars, responseContext(url, fetched));
   } catch {
     return null;
   }
@@ -491,8 +528,7 @@ export function freshCachedPage(
 }
 
 /**
- * 抓一页并抽成 Markdown。返回 null 表示「应回落浏览器渲染」：
- * 非 HTML、非 2xx、抓取失败、或可读正文低于阈值。安全拦截与 robots 重定向拒绝向上抛。
+ * 抓一页并抽成 Markdown。null 表示无可用正文，渲染资格由单独的静态判定给出。
  */
 export async function fetchPageHttpFirst(
   url: string,
@@ -500,7 +536,8 @@ export async function fetchPageHttpFirst(
 ): Promise<HttpFirstPage | null> {
   const { valid, minChars, cacheRecipe } = extractionSettings(options);
   if (!valid) return null;
-  const cache = options.exactUrl ? undefined : options.cache;
+  options.hooks?.signal?.throwIfAborted();
+  const cache = options.exactUrl || options.inspectDocument ? undefined : options.cache;
   let cached: HttpFirstCachedPage | null = null;
   if (cache) {
     try {
@@ -513,6 +550,7 @@ export async function fetchPageHttpFirst(
   if (freshHit) {
     recordAcquisitionCacheUse('http_first', url, true);
     logPageCacheState(url, "fresh-ttl");
+    options.hooks?.signal?.throwIfAborted();
     return freshHit;
   }
   const validators: HttpFirstRequestValidators | undefined = cached
@@ -525,16 +563,22 @@ export async function fetchPageHttpFirst(
 
   const fetched = await fetchHtmlSafely(url, options, sendValidators);
   if (cache) recordAcquisitionCacheUse('http_first', url, fetched?.status === 304 && cached !== null);
+  options.hooks?.signal?.throwIfAborted();
+  if (fetched) options.onResponseUrl?.(canonicalPageUrl(fetched.finalUrl ?? url));
+  if (fetched?.status && fetched.status !== 304 && (fetched.status < 200 || fetched.status >= 300)) {
+    if ([401, 403, 407, 429].includes(fetched.status)) options.onStaticDecision?.('denied', canonicalPageUrl(fetched.finalUrl ?? url));
+    return null;
+  }
   if (!fetched || (options.exactUrl && fetched.status !== 200)) return null;
   if (fetched.status === 304) {
-    if (!cached) return null;
+    if (!cached || canonicalPageUrl(fetched.finalUrl ?? url) !== canonicalPageUrl(url)) return null;
     logPageCacheState(url, "conditional-304");
     return cachedPage(cached, cacheRecipe);
   }
-  await enforceRedirectRobots(url, fetched, options);
+  if (options.fetchHtml) await enforceRedirectRobots(url, fetched, options);
   const page = await extractFetchedResponse(url, fetched, options, minChars);
   if (!page) return null;
-  if (cache) {
+  if (cache && canonicalPageUrl(fetched.finalUrl ?? url) === canonicalPageUrl(url)) {
     try {
       const cacheMaxChars =
         options.cacheMaxChars ?? DEFAULT_HTTP_FIRST_CACHE_MAX_CHARS;
@@ -556,4 +600,54 @@ export async function fetchPageHttpFirst(
     logPageCacheState(url, "miss");
   }
   return page;
+}
+
+/** Navigation links observed by inspectDocument are hints; following one requires another admission. */
+export type AdmittedPageResult =
+  | { kind: 'page'; canonicalUrl: string; page: HttpFirstPage }
+  | { kind: 'empty'; canonicalUrl: string; renderReason?: typeof RENDER_REASON }
+  | { kind: 'denied'; canonicalUrl: string; cause?: EgressBlockedError | ExternalHttpActionDeniedError }
+  | { kind: 'cancelled'; canonicalUrl: string };
+
+/** Server-only entry point. Actual response DOM is available synchronously and never cached or returned. */
+export async function readAdmittedPage(url: string, admit: (url: string) => Promise<boolean>,
+  options: HttpFirstOptions = {}, fetchPage = fetchPageHttpFirst): Promise<AdmittedPageResult> {
+  let canonicalUrl = canonicalPageUrl(url);
+  let decision: 'denied' | typeof RENDER_REASON | undefined;
+  try {
+    options.hooks?.signal?.throwIfAborted();
+    if (!await admit(canonicalUrl)) {
+      options.hooks?.signal?.throwIfAborted();
+      return { kind: 'denied', canonicalUrl };
+    }
+    const page = await fetchPage(canonicalUrl, { ...options,
+      onResponseUrl: final => { canonicalUrl = final; },
+      onStaticDecision: (value, target) => { decision = value; canonicalUrl = target; } });
+    options.hooks?.signal?.throwIfAborted();
+    if (page) return { kind: 'page', canonicalUrl: page.canonicalUrl ?? canonicalUrl, page };
+    if (decision === 'denied') return { kind: 'denied', canonicalUrl };
+    if (decision === RENDER_REASON && options.sitemapRoots?.length && !options.exactUrl && !options.hooks?.dispatchDiscoveryV3Wire && options.checkRedirectAllowed) {
+      const deadline = AbortSignal.timeout(8_000);
+      const hooks = { ...options.hooks, signal: options.hooks?.signal ? AbortSignal.any([options.hooks.signal, deadline]) : deadline };
+      const admitNext = options.checkRedirectAllowed;
+      const target = await sitemapEvidenceUrl(new URL(canonicalUrl).origin, options.sitemapRoots, async sitemap => {
+        if (!await admitNext(sitemap)) throw new RobotsRedirectBlockedError(sitemap);
+        const response = await requestPublicHttp(sitemap, { maxBytes: 256_000, maxRedirects: 0, timeoutMs: 3_000,
+          headers: { 'User-Agent': HTTP_FIRST_UA, Accept: 'application/xml,text/xml' } }, hooks);
+        if ([401, 403, 407, 429].includes(response.status)) throw new EgressBlockedError('sitemap_denied');
+        return response.ok ? response.text : null;
+      });
+      if (target && canonicalPageUrl(target) !== canonicalUrl) {
+        const child = await readAdmittedPage(target, admitNext, { ...options, hooks, sitemapRoots: undefined,
+          checkRedirectAllowed: undefined, onRawHtml: undefined }, fetchPage);
+        if (child.kind !== 'empty') return child;
+      }
+    }
+    return { kind: 'empty', canonicalUrl, ...(decision ? { renderReason: decision } : {}) };
+  } catch (error) {
+    if (options.hooks?.signal?.aborted) return { kind: 'cancelled', canonicalUrl };
+    if (error instanceof RobotsRedirectBlockedError) return { kind: 'denied', canonicalUrl };
+    if (error instanceof EgressBlockedError || error instanceof ExternalHttpActionDeniedError) return { kind: 'denied', canonicalUrl, cause: error };
+    throw error;
+  }
 }

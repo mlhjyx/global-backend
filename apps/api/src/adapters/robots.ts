@@ -10,6 +10,7 @@
  * 复杂 robots（Allow 覆盖、按 UA 细分）从严处理为不可抓。结果带 TTL 缓存。
  */
 
+import { setTimeout as wait } from 'node:timers/promises';
 import {
   EgressBlockedError,
   ExternalHttpActionDeniedError,
@@ -24,6 +25,8 @@ import {
 } from '../platform-authority/platform-execution-contract';
 
 interface RobotsRule {
+  sitemaps?: string[];
+  crawlDelayMs?: number;
   disallow: string[];
   homepageOnly: boolean;
   fetchedAt: number;
@@ -44,6 +47,9 @@ function writeRobotsCache(origin: string, rule: RobotsRule): void {
 }
 
 export interface RobotsDependencies {
+  scope?: import('./public-http-pool').PublicHttpScope;
+  reserveDelay?: (url: string, milliseconds: number) => Promise<void>;
+  onSitemaps?: (urls: readonly string[]) => void;
   signal?: AbortSignal;
   request?: typeof requestPublicHttp;
   resolve?: PublicUrlResolver;
@@ -60,6 +66,8 @@ async function loadRobots(
   if (cached && Date.now() - cached.fetchedAt < TTL_MS) return cached;
   let disallow: string[] = [];
   let homepageOnly = false;
+  let sitemaps: string[] = [];
+  let crawlDelayMs = 0;
   try {
     const res = await request(`${origin}/robots.txt`, {
       timeoutMs: 10_000,
@@ -68,7 +76,10 @@ async function loadRobots(
       headers: { 'User-Agent': 'GlobalBot/1.0' },
     });
     if (res.ok) {
-      disallow = parseWildcardDisallow(res.text);
+      ({ disallow, crawlDelayMs } = parseBotRules(res.text));
+      sitemaps = advertisedSitemaps(origin, res.text);
+    } else if ([401, 403, 429].includes(res.status)) {
+      disallow = ['/'];
     } else if (res.status >= 500) {
       homepageOnly = true;
     }
@@ -95,19 +106,24 @@ async function loadRobots(
       homepageOnly = true;
     }
   }
-  const rule = { disallow, homepageOnly, fetchedAt: Date.now() };
+  const rule = { disallow, sitemaps, crawlDelayMs, homepageOnly, fetchedAt: Date.now() };
   writeRobotsCache(origin, rule);
   return rule;
 }
 
 /** 解析 `User-agent: *` 段落下的 Disallow 前缀（遵循 RFC 9309 多 User-agent 合并组规则）。 */
 export function parseWildcardDisallow(robotsText: string): string[] {
+  return parseBotRules(robotsText).disallow;
+}
+
+function parseBotRules(robotsText: string) {
+  let crawlDelayMs = 0;
   const lines = robotsText.split(/\r?\n/).map((l) => l.replace(/#.*$/, '').trim());
   const disallow: string[] = [];
   let inStar = false;
   let seenRuleInGroup = false;
   for (const line of lines) {
-    const m = line.match(/^(user-agent|disallow|allow)\s*:\s*(.*)$/i);
+    const m = line.match(/^(user-agent|disallow|allow|crawl-delay)\s*:\s*(.*)$/i);
     if (!m) continue;
     const field = m[1].toLowerCase();
     const value = m[2].trim();
@@ -116,15 +132,32 @@ export function parseWildcardDisallow(robotsText: string): string[] {
         inStar = false;
         seenRuleInGroup = false;
       }
-      if (value === '*') inStar = true;
+      if (value === '*' || value.toLowerCase() === 'globalbot') inStar = true;
     } else {
       seenRuleInGroup = true;
+      if (field === 'crawl-delay' && inStar && value) {
+        const seconds = Number(value);
+        crawlDelayMs = Math.max(crawlDelayMs, Number.isFinite(seconds) && seconds >= 0 ? Math.ceil(seconds * 1000) : Infinity);
+      }
       if (field === 'disallow' && inStar && value) {
         disallow.push(value);
       }
     }
   }
-  return disallow;
+  return { disallow, crawlDelayMs };
+}
+
+/** Advertised same-origin roots only, never guessed or implicitly traversed. */
+export function advertisedSitemaps(origin: string, text: string): string[] {
+  const roots = new Set<string>();
+  for (const match of text.matchAll(/^\s*sitemap:\s*(\S+)/gim)) {
+    try {
+      const url = new URL(match[1]);
+      if (url.origin === origin && !url.username && !url.password) roots.add(url.href);
+    } catch { /* malformed advertisement */ }
+    if (roots.size >= 2) break;
+  }
+  return [...roots];
 }
 
 /** 目标 URL 是否允许抓取（通配 UA 视角）。 */
@@ -148,6 +181,10 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
     : undefined;
   const request = (raw: string, options: Parameters<typeof requestPublicHttp>[1]) =>
     (dependencies.request ?? requestPublicHttp)(raw, options, {
+      beforeRedirect: async next => {
+        if (new URL(next).origin !== u.origin) throw new EgressBlockedError('robots_cross_origin');
+      },
+      scope: dependencies.scope,
       signal: dependencies.signal,
       authorizeExternalAction: dependencies.authorizeExternalAction,
       beforePhysicalWire: dependencies.beforePhysicalWire,
@@ -155,8 +192,35 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
       ...(dependencies.resolve ? { resolver: dependencies.resolve } : {}),
     });
   const rule = await loadRobots(u.origin, request, () => physicalWireFailed || dependencies.signal?.aborted === true);
-  const path = u.pathname || '/';
+  dependencies.signal?.throwIfAborted();
+  dependencies.onSitemaps?.(rule.sitemaps ?? []);
+  const path = u.pathname + u.search;
   if (rule.homepageOnly && path !== '/') return false;
   // 任一 Disallow 前缀命中路径 → 禁止。Disallow: / 表示全站禁抓。
-  return !rule.disallow.some((d) => path.startsWith(d));
+  if (rule.disallow.some(pattern => disallowsPath(pattern, path))) return false;
+  const delay = rule.crawlDelayMs ?? 0;
+  if (delay && dependencies.reserveDelay) {
+    if (delay > 30_000) return false;
+    const afterRobots = rule.fetchedAt + delay - Date.now();
+    if (afterRobots > 0) await wait(afterRobots, undefined, { signal: dependencies.signal });
+    await dependencies.reserveDelay(u.href, delay);
+  }
+  return true;
+}
+
+/** Linear substring matching of robots wildcards. No site-supplied regular expression. */
+export function disallowsPath(pattern: string, path: string): boolean {
+  const exact = pattern.endsWith('$');
+  const parts = (exact ? pattern.slice(0, -1) : pattern).split('*');
+  const first = parts.shift() ?? '';
+  if (!path.startsWith(first)) return false;
+  if (!parts.length) return !exact || path === first;
+  const last = parts.pop() ?? '';
+  let offset = first.length;
+  for (const part of parts) {
+    const at = path.indexOf(part, offset);
+    if (at === -1) return false;
+    offset = at + part.length;
+  }
+  return exact ? path.length - last.length >= offset && path.endsWith(last) : path.indexOf(last, offset) >= 0;
 }

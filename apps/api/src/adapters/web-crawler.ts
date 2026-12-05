@@ -9,6 +9,8 @@
  * every answer is a mihomo fake IP (198.18/15, or fdfe:dcba:9876::/64 with IPv6 on); the
  * broad allow-internal switch is forbidden.
  */
+import { remainingFetchBudget } from "../discovery/streaming/fetch-deadline";
+import { randomUUID } from "node:crypto";
 import { acquisitionFailure, observationDomain, startAcquisitionCall } from "../runtime/acquisition-call-observation";
 import type { DispatchPhysicalWire } from "./guarded-http";
 import { resolvePublicHttpUrl, type PublicUrlResolver } from "./url-guard";
@@ -152,16 +154,24 @@ export async function crawlUrl(
   workspaceId?: string,
   semaphore: TenantConcurrencySemaphore = getCrawl4aiTenantSemaphore(),
   signal?: AbortSignal,
+  budgetMs = CRAWL4AI_REQUEST_TIMEOUT_MS,
 ): Promise<CrawlResult> {
+  signal?.throwIfAborted();
+  const budget = remainingFetchBudget(signal, Math.min(CRAWL4AI_REQUEST_TIMEOUT_MS, Math.max(1, budgetMs)));
+  const deadline = performance.now() + budget;
+  const timeout = AbortSignal.timeout(budget);
+  const callerSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   await authorizeExternalAction?.();
   const target = await resolveUrl(url);
   const base = process.env.CRAWLER_URL ?? "http://localhost:11235";
   const token = process.env.CRAWLER_TOKEN ?? "";
-  await authorizeExternalAction?.();
-  await beforePhysicalWire?.();
   let finish: ReturnType<typeof startAcquisitionCall>;
   const executePhysicalWire = async (wireSignal?: AbortSignal) => {
-    const timeout = AbortSignal.timeout(CRAWL4AI_REQUEST_TIMEOUT_MS);
+    callerSignal.throwIfAborted();
+    await authorizeExternalAction?.();
+    await beforePhysicalWire?.();
+    callerSignal.throwIfAborted();
+    wireSignal?.throwIfAborted();
     finish = startAcquisitionCall('render', 'crawl4ai/md', observationDomain(target.url.hostname));
     try {
       const res = await fetch(`${base}/md`, {
@@ -169,13 +179,15 @@ export async function crawlUrl(
         redirect: "error",
         headers: {
           "Content-Type": "application/json",
+          "X-Engine-Render-Id": randomUUID(),
+          "X-Engine-Render-Budget-Ms": String(Math.max(1, Math.floor(deadline - performance.now()))),
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
           url: target.url.toString(),
           f: CRAWL4AI_MD_FILTER_MODE,
         }),
-        signal: AbortSignal.any([timeout, ...(signal ? [signal] : []), ...(wireSignal ? [wireSignal] : [])]),
+        signal: wireSignal ? AbortSignal.any([callerSignal, wireSignal]) : callerSignal,
       });
       const responseBytes = await readFetchResponseBodyBounded(
         res,
@@ -195,7 +207,7 @@ export async function crawlUrl(
       dispatchPhysicalWire
         ? dispatchPhysicalWire(executePhysicalWire)
         : executePhysicalWire(),
-    signal,
+    callerSignal,
   );
   try {
     if (!res.ok) throw new Error(`crawler ${res.status}`);
@@ -306,16 +318,23 @@ export async function crawlHtml(
   renderOptions?: CrawlHtmlRenderOptions,
   signal?: AbortSignal,
 ): Promise<CrawlHtmlResult> {
+  signal?.throwIfAborted();
+  const budget = remainingFetchBudget(signal, CRAWL4AI_REQUEST_TIMEOUT_MS);
+  const deadline = performance.now() + budget;
+  const timeout = AbortSignal.timeout(budget);
+  const callerSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   await authorizeExternalAction?.();
   const target = await resolveUrl(url);
   const base = process.env.CRAWLER_URL ?? "http://localhost:11235";
   const token = process.env.CRAWLER_TOKEN ?? "";
-  await authorizeExternalAction?.();
-  await beforePhysicalWire?.();
   const crawlerParams = buildCrawlHtmlRunConfigParams(renderOptions);
   let finish: ReturnType<typeof startAcquisitionCall>;
-  const executePhysicalWire = async (signal?: AbortSignal) => {
-    const timeout = AbortSignal.timeout(CRAWL4AI_REQUEST_TIMEOUT_MS);
+  const executePhysicalWire = async (wireSignal?: AbortSignal) => {
+    callerSignal.throwIfAborted();
+    await authorizeExternalAction?.();
+    await beforePhysicalWire?.();
+    callerSignal.throwIfAborted();
+    wireSignal?.throwIfAborted();
     finish = startAcquisitionCall('render', 'crawl4ai/crawl', observationDomain(target.url.hostname));
     try {
       const res = await fetch(`${base}/crawl`, {
@@ -323,6 +342,8 @@ export async function crawlHtml(
         redirect: "error",
         headers: {
           "Content-Type": "application/json",
+          "X-Engine-Render-Id": randomUUID(),
+          "X-Engine-Render-Budget-Ms": String(Math.max(1, Math.floor(deadline - performance.now()))),
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
@@ -333,7 +354,7 @@ export async function crawlHtml(
             params: crawlerParams,
           },
         }),
-        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        signal: wireSignal ? AbortSignal.any([callerSignal, wireSignal]) : callerSignal,
       });
       const responseBytes = await readFetchResponseBodyBounded(
         res,
@@ -342,7 +363,7 @@ export async function crawlHtml(
       );
       return { res, responseBytes };
     } catch (error) {
-      finish?.(acquisitionFailure(error, timeout.aborted ? timeout : signal));
+      finish?.(acquisitionFailure(error, timeout.aborted ? timeout : signal?.aborted ? signal : wireSignal));
       finish = undefined;
       throw error;
     }
@@ -353,23 +374,23 @@ export async function crawlHtml(
       dispatchPhysicalWire
         ? dispatchPhysicalWire(executePhysicalWire)
         : executePhysicalWire(),
-    signal,
+    callerSignal,
   );
   try {
     if (!res.ok) throw new Error(`crawler ${res.status}`);
     const data = decodeJsonBytes<{
-      results?: { html?: string; error_message?: unknown; response_headers?: Record<string, string> }[];
+      results?: { html?: string; success?: boolean; status_code?: number; redirected_status_code?: number; redirected_url?: string; error_message?: unknown; response_headers?: Record<string, string> }[];
       detail?: unknown;
     }>(responseBytes, "CRAWL4AI_RESPONSE_INVALID");
     if (Array.isArray(data.results) && data.results.length > 1) {
       throw new Error("CRAWL4AI_RESPONSE_ITEM_BOUND_EXCEEDED");
     }
     const r = Array.isArray(data.results) ? data.results[0] : undefined;
-    if (!r)
-      throw new Error(
-        `crawler /crawl: ${JSON.stringify(data.detail ?? data).slice(0, 160)}`,
-      );
-    const html = r.html ?? "";
+    if (!r) throw new Error("CRAWL4AI_RESPONSE_ITEM_MISSING");
+    const status = r.redirected_status_code || r.status_code;
+    const destinationChanged = r.redirected_url && new URL(r.redirected_url, target.url).href !== target.url.href;
+    // Only return a document attributable to the admitted seed. A new URL needs a separate read.
+    const html = r.success === false || (status && status >= 400) || destinationChanged ? "" : r.html ?? "";
     if (Buffer.byteLength(html, "utf8") > MAX_CRAWL4AI_RENDER_ARTIFACT_BYTES) {
       throw new Error("CRAWL4AI_RENDER_RESULT_TOO_LARGE");
     }

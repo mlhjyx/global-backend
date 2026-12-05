@@ -1,4 +1,5 @@
-import { withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
+import { EgressBlockedError } from '../../adapters/url-guard';
+import { remainingFetchBudget, withFetchDeadline, WebsiteDeadline } from './fetch-deadline';
 import { readWebsiteIdentity, type WebsiteIdentity } from './qualification-evidence';
 import { captureCompanyContactNavigation } from '../../adapters/company-contact-navigation';
 import { COMPANY_NAVIGATION_RECIPE } from '../../adapters/company-navigation';
@@ -10,7 +11,10 @@ import {
   type HttpFirstCachePort,
 } from '../../adapters/http-first-fetch';
 import { isPdfDocumentUrl } from '../../adapters/pdf-url-guard';
-import { parseWildcardDisallow } from '../../adapters/robots';
+import { assessStaticPage, evidenceRenderEnabled, highValuePage, RENDER_REASON } from '../../adapters/static-page-evidence';
+import { PublicHttpScope } from '../../adapters/public-http-pool';
+import { sitemapEvidenceUrl } from '../../adapters/sitemap-navigation';
+import { advertisedSitemaps, disallowsPath, parseWildcardDisallow } from '../../adapters/robots';
 import { isCrawl4aiRenderEmptyHtml, type CrawlHtmlResult } from '../../adapters/web-crawler';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import { isHardWafOrErrorText, isWafOrStubWebsiteSummary } from '../../shared-facts';
@@ -32,10 +36,7 @@ import {
   extractVisibleBodyText, extractSalesPageText, extractCompanyAboutText, extractCompanyGroupNarrative,
   extractTitle,
   isPdfBodyContent,
-  isSpaShellHtml,
-  isThinHtmlPage,
   MAX_VISIBLE_TEXT_CHARS,
-  SPA_THIN_VISIBLE_TEXT_THRESHOLD,
   websiteLegalText,
   type JsonLdFacts,
 } from './raw-html-parser';
@@ -106,6 +107,8 @@ export interface ExtractCompanyWebsiteStreamingInput {
   readonly homepageUrl?: string;
   readonly preferredFetchStrategy?: string | null;
   readonly signal?: AbortSignal;
+  readonly publicHttpScope?: PublicHttpScope;
+  readonly sitemaps?: Map<string, readonly string[]>;
   readonly robotsCache?: Map<string, readonly string[]>;
   readonly authorizeExternalAction?: () => Promise<boolean>;
   readonly inspectPassiveDns?: typeof inspectPassiveDns;
@@ -173,6 +176,8 @@ function toolCtx(input: ExtractCompanyWebsiteStreamingInput, correlationKey: str
   input.signal?.throwIfAborted();
   return {
     signal: input.signal,
+    publicHttpScope: input.publicHttpScope,
+    allowSalesRedirect: async next => new URL(next).origin === new URL(normalizeHomepageUrl(input.domain, input.homepageUrl)).origin,
     workspaceId: input.workspaceId,
     taskContractId: 'discovery.classify_trade_role',
     correlationId: `${input.runId}:${input.companyId}:${correlationKey}`,
@@ -203,10 +208,11 @@ async function checkPageRobotsPolicy(
         { url: `${origin}/robots.txt`, timeoutMs: 5_000 },
         toolCtx(input, `robots:${origin}`),
       );
-      if (res.data.blocked) {
+      if (res.data.blocked || [401, 403, 429].includes(res.data.status)) {
         disallow = ['/'];
       } else if (res.data.ok && res.data.text) {
         disallow = parseWildcardDisallow(res.data.text);
+        if (new URL(res.data.finalUrl ?? origin).origin === origin) input.sitemaps?.set(origin, advertisedSitemaps(origin, res.data.text));
       } else {
         disallow = [];
       }
@@ -221,7 +227,7 @@ async function checkPageRobotsPolicy(
     cache?.set(origin, disallow);
   }
   const pathWithQuery = `${parsed.pathname}${parsed.search}`;
-  return !disallow.some((prefix) => prefix === '/' || pathWithQuery.startsWith(prefix));
+  return !disallow.some((prefix) => disallowsPath(prefix, pathWithQuery));
 }
 
 function rawCaptureTime(result: { data: HttpGetOutput; provenance?: { sourceUrl?: string; fetchedAt: string } }): string | undefined {
@@ -239,7 +245,7 @@ async function invokeRawHttpWithWwwRetry(
     input.broker.invoke<HttpGetInput, HttpGetOutput>(
       'http.get',
       {
-        url: target,
+        url: target, respectRobots: true,
         timeoutMs: 12_000,
         headers: { Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5' },
       },
@@ -339,78 +345,25 @@ async function tryBoundedCrawl4aiRender(
   | { readonly kind: 'robots_blocked' | 'policy_denied'; readonly finalUrl: string; readonly usedWwwRetry: boolean }
   | { readonly kind: 'empty'; readonly usedWwwRetry: boolean }
 > {
-  const candidates: Array<{ url: string; www: boolean }> = [{ url: primaryUrl, www: usedWwwRetry }];
-  if (!usedWwwRetry) {
-    const wwwUrl = buildWwwFallbackUrl(primaryUrl);
-    if (wwwUrl && wwwUrl !== primaryUrl) {
-      candidates.push({ url: wwwUrl, www: true });
-    }
+  // A different host must first produce its own admitted static response.
+  if (!evidenceRenderEnabled()) return { kind: 'empty', usedWwwRetry };
+  const allowed = await checkPageRobotsPolicy(input, primaryUrl);
+  if (allowed !== true) return { kind: allowed === false ? 'robots_blocked' : 'policy_denied', finalUrl: primaryUrl, usedWwwRetry };
+  console.log(`[streaming-l1] render reason=${RENDER_REASON} mode=${spaMode ? 'slow' : 'short'}`);
+  try {
+    const rendered = await input.broker.invoke<Crawl4aiRenderInput, CrawlHtmlResult & { robotsBlocked?: boolean }>(
+      'crawl4ai.render', { url: primaryUrl, spaMode },
+      toolCtx(input, `${tag}:render:${spaMode ? 'slow' : 'short'}`));
+    if (rendered.data.robotsBlocked) return { kind: 'robots_blocked', finalUrl: primaryUrl, usedWwwRetry };
+    const html = isCrawl4aiRenderEmptyHtml(rendered.data.html) ? '' : rendered.data.html;
+    if (html && isHardWafOrErrorText(websiteLegalText(html).slice(0, 1500))) return { kind: 'policy_denied', finalUrl: primaryUrl, usedWwwRetry };
+    if (html && !isWafStubHtml(html)) return { kind: 'ok', html, finalUrl: rendered.data.url || primaryUrl, usedWwwRetry };
+  } catch (error) {
+    if (shouldRethrowBrokerError(error)) throw error;
+    input.signal?.throwIfAborted();
+    if (error instanceof ToolPolicyDenied) return { kind: 'policy_denied', finalUrl: primaryUrl, usedWwwRetry };
   }
-  let sawWww = usedWwwRetry;
-  let bestThinFallback: {
-    readonly html: string;
-    readonly finalUrl: string;
-    readonly usedWwwRetry: boolean;
-    readonly visibleLen: number;
-  } | null = null;
-
-  for (let i = 0; i < candidates.length; i += 1) {
-    const candidate = candidates[i]!;
-    if (i > 0) {
-      const allowed = await checkPageRobotsPolicy(input, candidate.url);
-      if (allowed === 'policy_denied') return { kind: 'policy_denied', finalUrl: candidate.url, usedWwwRetry: true };
-      if (!allowed) continue;
-      sawWww = true;
-    }
-    try {
-      const renderInput: Crawl4aiRenderInput = spaMode
-        ? { url: candidate.url, spaMode: true }
-        : { url: candidate.url };
-      const rendered = await input.broker.invoke<
-        Crawl4aiRenderInput,
-        CrawlHtmlResult & { robotsBlocked?: boolean }
-      >(
-        'crawl4ai.render',
-        renderInput,
-        toolCtx(input, i === 0 ? `${tag}:render` : `${tag}:render_www`),
-      );
-      if (rendered.data.robotsBlocked) {
-        return { kind: 'robots_blocked', finalUrl: candidate.url, usedWwwRetry: sawWww };
-      }
-      const html = isCrawl4aiRenderEmptyHtml(rendered.data.html) ? '' : rendered.data.html;
-      if (html && isHardWafOrErrorText(websiteLegalText(html).slice(0, 1500))) {
-        return { kind: 'policy_denied', finalUrl: candidate.url, usedWwwRetry: sawWww };
-      }
-      if (html && !isWafStubHtml(html)) {
-        const finalUrl = rendered.data.url || candidate.url;
-        const visibleLen = extractVisibleBodyText(html).length;
-        if (visibleLen >= SPA_THIN_VISIBLE_TEXT_THRESHOLD) {
-          return {
-            kind: 'ok',
-            html,
-            finalUrl,
-            usedWwwRetry: sawWww,
-          };
-        }
-        if (visibleLen > 0 && (!bestThinFallback || visibleLen > bestThinFallback.visibleLen)) {
-          bestThinFallback = { html, finalUrl, usedWwwRetry: sawWww, visibleLen };
-        }
-      }
-    } catch (error) {
-      if (shouldRethrowBrokerError(error)) throw error;
-      input.signal?.throwIfAborted();
-      if (error instanceof ToolPolicyDenied) return { kind: 'policy_denied', finalUrl: candidate.url, usedWwwRetry: sawWww };
-    }
-  }
-  if (bestThinFallback) {
-    return {
-      kind: 'ok',
-      html: bestThinFallback.html,
-      finalUrl: bestThinFallback.finalUrl,
-      usedWwwRetry: bestThinFallback.usedWwwRetry,
-    };
-  }
-  return { kind: 'empty', usedWwwRetry: sawWww };
+  return { kind: 'empty', usedWwwRetry };
 }
 
 async function fetchSinglePageHtml(
@@ -487,9 +440,9 @@ async function fetchSinglePageHtml(
     };
   }
 
-  const rawVisibleText = rawText ? extractVisibleBodyText(rawText) : '';
-  const rawIsWafStub = Boolean(rawText) && isWafStubHtml(rawText);
-  if (rawText && !rawIsWafStub && !isThinHtmlPage(rawVisibleText)) {
+  const assessment = assessStaticPage(rawText, raw.finalUrl);
+  const rawIsWafStub = assessment.decision === 'denied';
+  if (rawText && assessment.decision === 'static') {
     return {
       html: rawText,
       finalUrl: raw.finalUrl,
@@ -503,7 +456,7 @@ async function fetchSinglePageHtml(
     };
   }
 
-  if (rawIsWafStub || !allowCrawl4aiFallback || isPdfDocumentUrl(raw.finalUrl)) {
+  if (assessment.decision !== RENDER_REASON || !allowCrawl4aiFallback || isPdfDocumentUrl(raw.finalUrl)) {
     const usableRaw = rawIsWafStub ? '' : rawText;
     return {
       html: usableRaw,
@@ -514,23 +467,17 @@ async function fetchSinglePageHtml(
       usedWwwRetry: raw.usedWwwRetry,
       pdfSkipped: false,
       robotsBlocked: false,
-      failureReason: usableRaw ? null : rawIsWafStub && isHardWafOrErrorText(websiteLegalText(rawText).slice(0, 1500)) ? 'WAF_BLOCKED' : (raw.failureReason ?? 'HTTP_EMPTY'),
+      failureReason: usableRaw ? null : rawIsWafStub ? 'WAF_BLOCKED' : (raw.failureReason ?? 'HTTP_EMPTY'),
     };
   }
 
-  const useSpaMode = !rawText || rawIsWafStub || isSpaShellHtml(rawText, rawVisibleText);
   const rendered = await tryBoundedCrawl4aiRender(
     input,
     raw.finalUrl,
     tag,
     raw.usedWwwRetry,
-    useSpaMode,
-  ).catch((error: unknown) => {
-    if (input.signal?.aborted && rawVisibleText && !rawIsWafStub && !shouldRethrowBrokerError(error)) {
-      return { kind: 'empty' as const, usedWwwRetry: raw.usedWwwRetry };
-    }
-    throw error;
-  });
+    false,
+  );
   if (rendered.kind === 'robots_blocked' || rendered.kind === 'policy_denied') {
     return {
       html: '',
@@ -640,44 +587,41 @@ async function fetchHomepage(input: ExtractCompanyWebsiteStreamingInput, url: st
     }
   };
   const raw = (target: string, tag: string, ms: number) => bounded(ms, (scoped) => fetchSinglePageHtml(scoped, target, tag, false));
-  const render = (ms: number) => bounded(ms, async (scoped) => {
-    const allowed = await checkPageRobotsPolicy(scoped, url);
-    if (allowed !== true) return { ...emptyPage(url, allowed === false ? 'ROBOTS_BLOCKED' : 'TOOL_POLICY_DENIED'), robotsBlocked: allowed === false };
-    const result = await tryBoundedCrawl4aiRender(scoped, url, 'home', false, true);
-    if (result.kind === 'ok') return { ...emptyPage(result.finalUrl, ''), html: result.html, method: 'crawl4ai',
-      usedWwwRetry: result.usedWwwRetry, usedCrawl4aiFallback: true, failureReason: null };
-    return { ...emptyPage(url, result.kind === 'empty' ? 'RENDER_EMPTY' : result.kind.toUpperCase()),
+  const home = await raw(url, 'home', 25_000);
+  if (!home.html || home.failureReason) return home;
+  const evidence = assessStaticPage(home.html, home.finalUrl);
+  if (evidence.decision !== RENDER_REASON && (evidence.visible || evidence.structured.length)) return home;
+
+  const origin = new URL(home.finalUrl).origin;
+  const candidate = await bounded(8_000, async scoped => {
+    const navigation = readSalesPageLinks(home.html, home.finalUrl, true).find(link =>
+      new URL(link.url).origin === origin && link.url !== home.finalUrl && highValuePage(link.url));
+    const target = navigation?.url ?? await sitemapEvidenceUrl(origin, input.sitemaps?.get(origin) ?? [], async sitemap => {
+      const result = await scoped.broker.invoke<HttpGetInput, HttpGetOutput>('http.get',
+        { url: sitemap, respectRobots: true, timeoutMs: 3_000 }, toolCtx(scoped, 'home:sitemap'));
+      if (result.data.blocked || [401, 403, 429].includes(result.data.status)) throw new EgressBlockedError('sitemap_denied');
+      return result.data.ok && new URL(result.data.finalUrl ?? sitemap).origin === origin ? result.data.text : null;
+    });
+    if (!target || target === home.finalUrl) return emptyPage(url, 'SITEMAP_EMPTY');
+    const page = await fetchSinglePageHtml(scoped, target, 'home:sitemap-page', false);
+    return { ...page, secondaryPage: true };
+  });
+  // A refused child is terminal. Only an empty/transport miss can return to the parent's shell.
+  if (candidate.robotsBlocked || candidate.failureReason && !['HTTP_EMPTY', 'HTTP_FETCH_FAILED', 'SITEMAP_EMPTY', 'FETCH_DEADLINE'].includes(candidate.failureReason)) return candidate;
+  if (candidate.html && assessStaticPage(candidate.html, candidate.finalUrl).decision === 'static') return candidate;
+  if (evidence.decision !== RENDER_REASON) return home;
+
+  const render = (slow: boolean, ms: number) => bounded(ms, async scoped => {
+    const result = await tryBoundedCrawl4aiRender(scoped, home.finalUrl, 'home', home.usedWwwRetry, slow);
+    if (result.kind === 'ok') return { ...home, html: guardRenderedHtml(scoped, result.html, home.html),
+      method: 'crawl4ai', finalUrl: result.finalUrl, usedCrawl4aiFallback: true } as PageFetchOutcome;
+    return { ...emptyPage(home.finalUrl, result.kind === 'empty' ? 'RENDER_EMPTY' : result.kind.toUpperCase()),
       robotsBlocked: result.kind === 'robots_blocked', usedCrawl4aiFallback: true };
   });
-  // C1b: a rendered homepage is compared with the raw homepage. `null` = not fetched yet: a
-  // render-first page that shows addresses gets one bounded raw read as its baseline.
-  const guardRender = async (p: PageFetchOutcome, baseline: string | null): Promise<PageFetchOutcome> => {
-    if (p.method !== 'crawl4ai' || !p.html) return p;
-    let rawBaseline = baseline ?? '';
-    if (baseline === null && hasEmailAddressToken(p.html)) {
-      const fetched = await raw(url, 'home-baseline', 5_000);
-      rawBaseline = fetched.method === 'raw_http' ? fetched.html : '';
-    }
-    return { ...p, html: guardRenderedHtml(input, p.html, rawBaseline) };
-  };
-  if (isPdfDocumentUrl(url)) return raw(url, 'home', 25_000);
-  const renderFirst = input.preferredFetchStrategy === 'crawl4ai';
-  const terminal = (p: PageFetchOutcome) => p.robotsBlocked || p.pdfSkipped ||
-    Boolean(p.failureReason && !/^(?:HTTP_EMPTY|RENDER_EMPTY|FETCH_DEADLINE|HTTP_FETCH_FAILED)$/u.test(p.failureReason));
-  // All ordinary transport failures use a stable retryable reason, while policy decisions stay terminal.
-  const first = renderFirst ? await render(25_000) : await raw(url, 'home', 25_000);
-  if (terminal(first) || (first.html && !isThinHtmlPage(extractVisibleBodyText(first.html)))) return guardRender(first, null);
-  const second = renderFirst ? await raw(url, 'light-home', 12_000) : await render(17_000);
-  // Exactly one of first/second is the raw read; its HTML ('' when unreadable) is the render's baseline.
-  const rawHome = renderFirst ? second : first;
-  const baseline = rawHome.method === 'raw_http' ? rawHome.html : '';
-  if (terminal(second) || (second.html && !isThinHtmlPage(extractVisibleBodyText(second.html)))) return guardRender(second, baseline);
-  for (const path of ['/about', '/contact']) {
-    const page = await raw(new URL(path, url).href, 'light' + path, 5_000);
-    if (terminal(page)) return page;
-    if (page.html && !isThinHtmlPage(extractVisibleBodyText(page.html))) return { ...page, secondaryPage: true, usedCrawl4aiFallback: true };
-  }
-  return second.html ? guardRender(second, baseline) : first.html ? guardRender(first, baseline) : { ...second, usedCrawl4aiFallback: true };
+  const quick = await render(false, 12_000);
+  if (quick.html && remainingFetchBudget(input.signal, 17_000) >= 5_000 &&
+      assessStaticPage(quick.html, quick.finalUrl).decision === RENDER_REASON) return render(true, 17_000);
+  return quick;
 }
 
 function mergeUnique(a: readonly string[], b: readonly string[], cap = 20): string[] {
@@ -778,7 +722,8 @@ async function extractCompanyWebsiteStreamingDirect(
 ): Promise<StreamingCompanyExtraction> {
   input.signal?.throwIfAborted();
   const robotsCache = input.robotsCache ?? new Map<string, readonly string[]>();
-  const scopedInput: ExtractCompanyWebsiteStreamingInput = { ...input, robotsCache };
+  const scopedInput: ExtractCompanyWebsiteStreamingInput = { ...input, robotsCache, sitemaps: new Map(),
+    publicHttpScope: new PublicHttpScope(input.workspaceId, 'discovery.classify_trade_role') };
   const initialUrl = normalizeHomepageUrl(input.domain, input.homepageUrl);
   const passiveDnsFn = input.inspectPassiveDns ?? inspectPassiveDns;
 
@@ -839,7 +784,7 @@ async function extractCompanyWebsiteStreamingDirect(
   await warmUrlContentCachePage(
     input.urlContentCache,
     input.workspaceId,
-    isCompanyWebsitePageUrl(home.finalUrl, input.domain) ? [home.finalUrl, initialUrl] : [home.finalUrl],
+    [home.finalUrl],
     home.html,
     initialUrl,
   );
@@ -903,7 +848,7 @@ async function extractCompanyWebsiteStreamingDirect(
       await warmUrlContentCachePage(
         input.urlContentCache,
         input.workspaceId,
-        [contact.finalUrl, homeChannels.contactPageUrl],
+        [contact.finalUrl],
         contact.html,
         home.finalUrl,
       );

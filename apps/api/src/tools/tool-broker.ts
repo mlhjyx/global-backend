@@ -211,6 +211,7 @@ export class ToolBroker implements ExecutionBroker {
     toolId: string,
     domain: string,
     purpose?: string | string[],
+    httpScope?: ToolContext["publicHttpScope"],
   ): Promise<{ allowed: boolean; reason?: SourcePolicyDenyReason }> {
     const tool = this.registry.get(toolId);
     const mode = tool?.compliance.sourcePolicy ?? "none";
@@ -229,6 +230,7 @@ export class ToolBroker implements ExecutionBroker {
         : { allowed: true };
     }
     const policy = await this.sourcePolicy(domain);
+    httpScope?.observePolicy(domain, JSON.stringify(policy ? [policy.suspended, [...policy.allowedPurpose ?? []].sort()] : null));
     if (!policy) {
       return mode === "required"
         ? { allowed: false, reason: "unregistered" }
@@ -290,7 +292,7 @@ export class ToolBroker implements ExecutionBroker {
       throw new ToolPolicyDenied(tool.id, "no governable domain (required source_policy)");
     }
     if (domain) {
-      const check = await this.checkSourcePolicy(tool.id, domain, ctx.purpose);
+      const check = await this.checkSourcePolicy(tool.id, domain, ctx.purpose, ctx.publicHttpScope);
       if (!check.allowed) {
         const detail =
           check.reason === "suspended" ? `source_policy SUSPENDED: ${domain}`
@@ -486,10 +488,10 @@ export class ToolBroker implements ExecutionBroker {
     const domainDelayMs = contactHttp
       ? Math.max(tool.rateLimit.perDomainCrawlDelayMs ?? 0, this.registry.get('crawl4ai.fetch')?.rateLimit.perDomainCrawlDelayMs ?? 0)
       : tool.rateLimit.perDomainCrawlDelayMs;
-    const waitDomain = async (target = domain): Promise<void> => {
-      if (target && domainDelayMs) await observeAcquisitionCall(
+    const waitDomain = async (target = domain, delay = domainDelayMs): Promise<void> => {
+      if (target && delay) await observeAcquisitionCall(
         'queue', `${toolId}:domain`,
-        () => waitForContactSourceSlot(() => this.limiter.respectDomainDelay(target, domainDelayMs, now(), ctx.signal)),
+        () => waitForContactSourceSlot(() => this.limiter.respectDomainDelay(target, delay, now(), ctx.signal)),
         { signal: ctx.signal, domain: observationDomain(target) },
       );
     };
@@ -586,6 +588,18 @@ export class ToolBroker implements ExecutionBroker {
           executionContext = { ...ctx, beforePhysicalWire: async () => {
             workspaceWireRequested = true;
             await callerBeforePhysicalWire?.();
+          } };
+        }
+        if (['http.get', 'crawl4ai.fetch', 'crawl4ai.render'].includes(toolId)) {
+          executionContext = { ...executionContext, reserveRobotsDelay: (url, ms) => waitDomain(new URL(url).hostname, ms) };
+        }
+        if (toolId === 'crawl4ai.fetch' && bypassWorkspaceBudget && artifactSubject) {
+          const subject = artifactSubject;
+          executionContext = { ...executionContext, admitPageNavigation: async url => {
+            await this.assertSourceAdmission(tool, { ...input, url }, ctx, now, started);
+            await waitDomain(extractToolGovernableDomain({ url }));
+            await this.admitArtifactSubjectOrDeny(tool, ctx, subject, started);
+            await assertToolExternalActionAuthorized(ctx);
           } };
         }
         if (toolId === 'http.get') {
