@@ -21,7 +21,7 @@ const MAX_PRODUCTS_PER_DOC = 25;
 const MAX_VISION_PAGES = 6;
 const MAX_VISION_BATCH_IMAGES = 3;
 const MAX_VISION_IMAGE_BYTES = 1_500_000;
-const DEFAULT_VISION_MODEL = 'gemini-3.8-flash';
+const DEFAULT_VISION_MODEL = 'gpt-6-luna';
 const VALID_CLAIM_TYPES = new Set([
   'capability',
   'certification',
