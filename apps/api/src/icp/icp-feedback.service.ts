@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { lockLearningProfile } from './outreach-learning-isolation';
 import { RequestContext } from '../auth/request-context';
 
 /**
@@ -168,16 +169,8 @@ export class IcpFeedbackService {
     }
 
     await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      // Serialize the previous EMA read and subsequent upserts with a repair
-      // of this profile. A quarantined family needs a verified clean history.
-      await tx.$queryRaw`SELECT id FROM icp_definition WHERE id = ${icpId}::uuid FOR UPDATE`;
-      // Prisma includes primary-key columns in findMany; the app principal
-      // deliberately has no access to the key or the repair's audit snapshot.
-      const quarantines = await tx.$queryRaw<Array<{ queryFamily: string }>>`
-        SELECT query_family AS "queryFamily" FROM public.outreach_learning_repair
-        WHERE workspace_id = ${ctx.workspaceId}::uuid AND icp_id = ${icpId}::uuid
-          AND 'query_family' = ANY(isolated_fields)`;
-      for (const { queryFamily } of quarantines) families.delete(queryFamily);
+      const { queryFamilies } = await lockLearningProfile(tx, ctx.workspaceId, icpId);
+      for (const family of queryFamilies) families.delete(family);
       await tx.icpFeedback.deleteMany({ where: { icpId } });
       for (const row of rows.values()) {
         await tx.icpFeedback.create({

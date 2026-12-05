@@ -770,6 +770,12 @@
       "SELECT",
       "UPDATE"
     ],
+    "v_effective_lead_outcome": [
+      "SELECT"
+    ],
+    "v_effective_outreach_episode": [
+      "SELECT"
+    ],
     "workspace": [
       "DELETE",
       "INSERT",

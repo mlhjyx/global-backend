@@ -5,6 +5,7 @@ import {
 } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { RequestContext } from '../auth/request-context';
+import { lockLearningProfile, preserveIsolatedFields } from './outreach-learning-isolation';
 import { outreachLearningDecision } from './outreach-learning-policy';
 import { PrismaService } from '../prisma/prisma.service';
 import type {
@@ -65,7 +66,7 @@ export class FeedbackLearningService {
     }
     const recordedAt = new Date().toISOString();
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
-      await tx.$queryRaw`SELECT id FROM icp_definition WHERE id = ${icpId}::uuid FOR UPDATE`;
+      const { profileFields } = await lockLearningProfile(tx, ctx.workspaceId, icpId);
       const icp = await tx.icpDefinition.findUnique({
         where: { id: icpId },
         select: { id: true, name: true, version: true, exclusions: true, companyAttributes: true },
@@ -91,7 +92,7 @@ export class FeedbackLearningService {
       const updated = await tx.icpDefinition.update({
         where: { id: icpId },
         data: {
-          companyAttributes: evolution.nextAttributes as Prisma.InputJsonValue,
+          companyAttributes: preserveIsolatedFields(icp.companyAttributes, evolution.nextAttributes, profileFields) as Prisma.InputJsonValue,
           version: { increment: 1 },
         },
         select: { id: true, name: true, version: true, exclusions: true, companyAttributes: true },

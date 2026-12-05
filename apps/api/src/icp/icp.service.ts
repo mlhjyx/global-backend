@@ -9,6 +9,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { lockLearningProfile, preserveIsolatedFields } from './outreach-learning-isolation';
 import { PrismaService } from '../prisma/prisma.service';
 import { ModelGateway } from '../model-gateway/model-gateway';
 import { RequestContext } from '../auth/request-context';
@@ -373,6 +374,9 @@ export class IcpService {
     expectedVersion?: number,
   ) {
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      const isolation = patch.companyAttributes !== undefined || patch.exclusions !== undefined
+        ? await lockLearningProfile(tx, ctx.workspaceId, icpId)
+        : undefined;
       const icp = await tx.icpDefinition.findUnique({ where: { id: icpId } });
       if (!icp) throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'icp not found' } });
       if (['SUPERSEDED', 'ARCHIVED'].includes(icp.status)) {
@@ -386,6 +390,9 @@ export class IcpService {
         });
       }
       const synced = syncThreeLayerOnIcpPatch(icp.companyAttributes, patch.companyAttributes, patch.exclusions);
+      if (synced.companyAttributes && isolation) {
+        preserveIsolatedFields(icp.companyAttributes, synced.companyAttributes, isolation.profileFields);
+      }
       await tx.icpDefinition.update({
         where: { id: icpId },
         data: {

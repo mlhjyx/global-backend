@@ -40,12 +40,22 @@ ALTER TABLE public.outreach_outcome_receipt DROP CONSTRAINT outreach_outcome_rec
        AND num_nonnulls(context, evidence_refs, details, actor_kind, workspace_class_version, producer_code,
          change_kind, correction_reason, corrects_event_id, causal_event_id, contact_id, contact_point_id,
          company_channel_ref, qualification_event_id) = 0)
-      OR (erased_at IS NOT NULL AND num_nonnulls(event_type, source_category, actor_kind, workspace_class_version,
+      OR (erased_at IS NOT NULL AND legacy_time_status IS NULL AND num_nonnulls(event_type, source_category, actor_kind, workspace_class_version,
         producer_code, occurred_at, recorded_at, received_at, source_digest, context, evidence_refs, details,
         change_kind, correction_reason, corrects_event_id, causal_event_id, learning_state, lead_id, icp_id,
         buyer_company_id, contact_id, contact_point_id, company_channel_ref, qualification_event_id) = 0)
     ))
   ) IS TRUE) NOT VALID;
+-- Extend the existing DSR update atomically with the new tombstone constraint.
+DO $install_erase$
+DECLARE
+  body text := pg_get_functiondef('public.erase_outreach_outcome_receipts_v1(uuid,text,uuid)'::regprocedure);
+  anchor text := 'qualification_event_id = NULL, erased_at = clock_timestamp()';
+BEGIN
+  IF position(anchor IN body) = 0 THEN RAISE EXCEPTION 'missing receipt erasure anchor'; END IF;
+  EXECUTE replace(body, anchor, 'legacy_time_status = NULL, ' || anchor);
+END $install_erase$;
+
 CREATE POLICY outreach_http_insert_only ON public.outreach_outcome_receipt AS RESTRICTIVE FOR INSERT TO app_user
   WITH CHECK (source_contract_version = 2 AND ingestion_kind = 'v2_http');
 COMMIT;
@@ -140,6 +150,7 @@ CREATE VIEW public.v_effective_lead_outcome WITH (security_invoker=true) AS
   SELECT o.* FROM public.lead_outcome o WHERE NOT EXISTS (
     SELECT 1 FROM public.outreach_legacy_outcome_link l
     WHERE l.workspace_id=o.workspace_id AND l.lead_outcome_id=o.id AND NOT l.eligible);
+REVOKE ALL ON public.v_effective_outreach_episode, public.v_effective_lead_outcome FROM PUBLIC, app_user;
 GRANT SELECT ON public.v_effective_outreach_episode, public.v_effective_lead_outcome TO app_user;
 
 DO $install$
@@ -150,10 +161,14 @@ BEGIN
   IF position(anchor IN body)=0 THEN RAISE EXCEPTION 'missing receipt purge anchor'; END IF;
   EXECUTE replace(body, anchor, $steps$  DELETE FROM public.outreach_legacy_outcome_link WHERE workspace_id=p_workspace_id;
   GET DIAGNOSTICS v_rows = ROW_COUNT;
-  v_counts := v_counts || jsonb_build_object('outreach_legacy_outcome_link',v_rows);
+  IF v_rows > 0 THEN
+    v_counts := v_counts || jsonb_build_object('outreach_legacy_outcome_link',v_rows);
+  END IF;
   DELETE FROM public.outreach_learning_repair WHERE workspace_id=p_workspace_id;
   GET DIAGNOSTICS v_rows = ROW_COUNT;
-  v_counts := v_counts || jsonb_build_object('outreach_learning_repair',v_rows);
+  IF v_rows > 0 THEN
+    v_counts := v_counts || jsonb_build_object('outreach_learning_repair',v_rows);
+  END IF;
 $steps$ || anchor);
 END $install$;
 COMMIT;

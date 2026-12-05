@@ -2,10 +2,12 @@
 // Operator-only. Run from a built checkout. See docs/backend/outreach-learning-repair.md.
 'use strict';
 require('reflect-metadata');
-const { readFileSync } = require('node:fs');
+const { existsSync, readFileSync, realpathSync } = require('node:fs');
+const { dirname, join, resolve } = require('node:path');
 const { PrismaClient, Prisma } = require('@prisma/client');
 const { documentHash } = require('../dist/market-candidates/market-candidate-set.document');
 const { applyFeedbackEvolutionToAttributes, applyOutreachOutcomeCalibrationToAttributes } = require('../dist/icp/icp-three-layer');
+const { readLearningIsolation } = require('../dist/icp/outreach-learning-isolation');
 const { FEEDBACK_EMA_ALPHA } = require('../dist/icp/icp-feedback.service');
 
 const { parseOutreachOutcomePayload } = require('../dist/memory/memory.contracts');
@@ -16,6 +18,15 @@ const sha = /^[0-9a-f]{64}$/;
 class RepairError extends Error {}
 function requireMatch(condition, message) {
   if (!condition) throw new RepairError(message);
+}
+function readPrivateManifest(file) {
+  const path = realpathSync(file);
+  const checkout = resolve(__dirname, '../../..');
+  for (let dir = dirname(path); ; dir = dirname(dir)) {
+    requireMatch(dir !== checkout && !existsSync(join(dir, '.git')), 'manifest must live outside repository checkout');
+    if (dir === dirname(dir)) break;
+  }
+  return JSON.parse(readFileSync(path, 'utf8'));
 }
 function utc(value) {
   requireMatch(typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z$/.test(value)
@@ -225,6 +236,10 @@ async function repair(tx, m, suppliedDigest, apply) {
     return { status: 'already_applied', repairId: m.repairId, digest: previous.inputDigest,
       before: previous.beforeDigest, after: previous.afterDigest, version: previous.projectionVersion, isolated: previous.isolatedFields };
   }
+  // A different batch must not replace a projection still frozen by an earlier repair.
+  const isolation = await readLearningIsolation(tx, ws, m.icpId);
+  requireMatch(!fields.some(field => isolation.profileFields.has(field)) && !isolation.queryFamilies.has(m.queryFamily),
+    'overlapping learning projection is isolated; verified recovery required');
   const profile = await tx.icpDefinition.findFirst({ where: { workspaceId: ws, id: m.icpId },
     select: { version: true, companyAttributes: true } });
   requireMatch(profile && profile.companyAttributes && !Array.isArray(profile.companyAttributes), 'target profile missing or invalid');
@@ -312,7 +327,7 @@ async function main() {
   requireMatch((apply ? sha.test(expected) : mode === '--dry-run' && expected === undefined) && file && !extra.length,
     'usage: repair-outreach-learning.cjs --dry-run MANIFEST | --apply MANIFEST DRY_RUN_DIGEST');
   requireMatch(process.env.OUTREACH_REPAIR_DATABASE_URL, 'OUTREACH_REPAIR_DATABASE_URL required');
-  const m = JSON.parse(readFileSync(file, 'utf8'));
+  const m = readPrivateManifest(file);
   checkManifest(m);
   const db = new PrismaClient({ datasourceUrl: process.env.OUTREACH_REPAIR_DATABASE_URL });
   try {
