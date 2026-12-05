@@ -248,10 +248,6 @@ export function createDeletionActivities(deps: {
         // 真实擦除计数（Codex P1「Recompute counts from the final erase set」）：contactPoints 删前点数；
         // field_evidence / canonical_contact 取 deleteMany 返回 count——回执/事件/stats 忠实反映实际擦除面
         //（此前用冻结快照计数，漏报冻结后新增的行）。
-        // Resolve diagnostics while contact-to-company links are still present.
-        // Capture writers use the same workspace policy lock.
-        await tx.$queryRaw`SELECT public.erase_discovery_diagnostic_subject_v1(${input.deletionRequestId}::uuid)`;
-
         let contactPointsErased = 0;
         let fieldEvidenceErased = 0;
         let patentCacheErased = 0;
@@ -324,6 +320,8 @@ export function createDeletionActivities(deps: {
         // company 主体：标 SUPPRESSED 并清洗 attributes（strip contact_email + sanitize），
         // 经 SECURITY DEFINER RPC 清理 lead_outreach_draft，并清理历史 red 级公司 field_evidence。
         if (located.companyIdsToSuppress.length) {
+          // Diagnostics store company observations. Capture writers use the same policy lock.
+          await tx.$queryRaw`SELECT public.erase_discovery_diagnostic_subject_v1(${input.deletionRequestId}::uuid)`;
           await eraseCompanyPiiArtifactsInTransaction(tx, {
             workspaceId: input.workspaceId,
             deletionRequestId: input.deletionRequestId,
@@ -355,7 +353,7 @@ export function createDeletionActivities(deps: {
           patentCacheErased,
         };
         const erasedContactRefs =
-          input.subjectType === 'company'
+          input.subjectType === 'company' || eraseContactIds.some(id => id !== input.subjectId)
             ? [...new Set(eraseContactIds)].sort()
             : undefined;
         const persistedStats = {
@@ -393,10 +391,8 @@ export function createDeletionActivities(deps: {
         const { counts: persisted, erasedContactRefs: persistedContactRefs } =
           parsePersistedErasureStats(req.stats);
         const counts = persisted ?? countsFromLocated(located);
-        const erasedContactRefs =
-          input.subjectType === 'company'
-            ? (persistedContactRefs ?? [...new Set(located.contactIds)].sort())
-            : undefined;
+        const erasedContactRefs = persistedContactRefs ??
+          (input.subjectType === 'company' ? [...new Set(located.contactIds)].sort() : undefined);
 
         if (req.status === 'COMPLETED') return counts; // 幂等：回执与事件已写过
 

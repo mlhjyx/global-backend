@@ -2340,6 +2340,7 @@ model CanonicalCompany {
   @@unique([workspaceId, dedupeKey])
   @@unique([workspaceId, id], map: "canonical_company_workspace_id_id_key")
   @@index([workspaceId])
+  @@index([workspaceId, domain])
   // 下游阶段收缩集扫描：workspace + 水位列 null/过期范围（防 900+ 行 seq-scan）。
   // fit=match 现由 `leads: { some: { fitVerdict:'match' } }` 关联子查询过滤（fit 退出本表索引）。
   @@index([workspaceId, lastEnrichedAt])
