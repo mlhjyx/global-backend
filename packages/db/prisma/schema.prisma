@@ -2288,6 +2288,7 @@ model RawSourceGovernanceDisposition {
 /// Canonical 公司（PRD 8.8/8.9）：跨源归一后的目标客户公司。
 /// 字段值的来源/许可/置信度在 field_evidence —— canonical 只是「当前最优视图」。
 model CanonicalCompany {
+  discoveryProviderResultItems DiscoveryProviderResultItem[]
   manufacturerNetworkProbes ManufacturerNetworkProbe[]
 
   manufacturerNetworkEvidence ManufacturerNetworkEvidence[]
@@ -2586,6 +2587,7 @@ model IdentityLink {
   @@unique([workspaceId, id, canonicalType, canonicalId, rawRecordId], map: "identity_link_exact_tuple_key")
   @@index([workspaceId])
   @@index([canonicalId])
+  @@index([workspaceId, rawRecordId, canonicalType], map: "identity_link_workspace_raw_type_idx")
   @@map("identity_link")
 }
 
@@ -4244,14 +4246,19 @@ model DiscoveryProviderResultItem {
   ruleCode       String? @map("rule_code") @db.VarChar(128)
   rawRecordId    String? @map("raw_record_id") @db.Uuid
   rawInserted    Boolean @map("raw_inserted")
+  canonicalCompanyId String? @map("canonical_company_id") @db.Uuid
   expiresAt      DateTime @map("expires_at") @db.Timestamptz(3)
 
   capture DiscoveryProviderResultCapture @relation(fields: [workspaceId, runId, queryOrdinal, providerKey], references: [workspaceId, runId, queryOrdinal, providerKey], onDelete: Cascade, onUpdate: Restrict, map: "discovery_provider_result_item_capture_fkey")
+
+  company CanonicalCompany? @relation(fields: [workspaceId, canonicalCompanyId], references: [workspaceId, id], onDelete: Cascade, onUpdate: Restrict, map: "discovery_provider_result_item_company_fkey")
 
   @@id([workspaceId, runId, queryOrdinal, providerKey, itemRank], map: "discovery_provider_result_item_pkey")
   @@index([workspaceId, runId, domain], map: "discovery_provider_result_item_domain_idx")
   @@index([workspaceId, runId, sourceOrigin], map: "discovery_provider_result_item_origin_idx")
   @@index([expiresAt], map: "discovery_provider_result_item_expires_idx")
+  @@index([workspaceId, canonicalCompanyId], map: "discovery_provider_result_item_company_idx")
+  @@index([workspaceId, rawRecordId], map: "discovery_provider_result_item_raw_idx")
   @@map("discovery_provider_result_item")
 }
 

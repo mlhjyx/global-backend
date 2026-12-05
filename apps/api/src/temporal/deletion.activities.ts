@@ -248,6 +248,10 @@ export function createDeletionActivities(deps: {
         // 真实擦除计数（Codex P1「Recompute counts from the final erase set」）：contactPoints 删前点数；
         // field_evidence / canonical_contact 取 deleteMany 返回 count——回执/事件/stats 忠实反映实际擦除面
         //（此前用冻结快照计数，漏报冻结后新增的行）。
+        // Resolve diagnostics while contact-to-company links are still present.
+        // Capture writers use the same workspace policy lock.
+        await tx.$queryRaw`SELECT public.erase_discovery_diagnostic_subject_v1(${input.deletionRequestId}::uuid)`;
+
         let contactPointsErased = 0;
         let fieldEvidenceErased = 0;
         let patentCacheErased = 0;
