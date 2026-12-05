@@ -19,8 +19,8 @@ function sameToken(left: string, right: string): boolean {
 
 /**
  * 平台级抑制写入的内部服务门（M2 步 11-4）。
- * 跨租户抑制不能被任意租户 admin 直接写：除租户 JWT/scope 外，还要求 gain-saas
- * 控制面持有的服务令牌。env 未配置时 503 fail-closed。
+ * 跨租户抑制仅接受 gain-saas 控制面的服务令牌。凭证缺失或无效时拒绝写入，
+ * env 未配置时返回 503。
  */
 @Injectable()
 export class OutreachDncServiceTokenGuard implements CanActivate {
