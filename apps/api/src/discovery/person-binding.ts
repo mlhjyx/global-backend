@@ -141,6 +141,34 @@ export async function loadCompanyPeople(tx: Prisma.TransactionClient, workspaceI
   }));
 }
 
+type ChannelClaim = { contactId: string; contact: { companyId: string } };
+const historicalClaims = new WeakMap<Prisma.TransactionClient, Map<string, Map<string, ChannelClaim[]>>>();
+
+// Old mobile numbers and LinkedIn URLs were encrypted before canonicalization.
+// Read this tenant's claims of the relevant type once per transaction. New values
+// and all email lookups continue to use the exact ciphertext index.
+async function historicalChannelOwners(tx: Prisma.TransactionClient, workspaceId: string, companyId: string,
+  channel: PersonalChannel): Promise<ChannelClaim[]> {
+  let cache = historicalClaims.get(tx);
+  if (!cache) { cache = new Map(); historicalClaims.set(tx,cache); }
+  const key = [workspaceId,companyId,channel.type].join('/');
+  let byValue = cache.get(key);
+  if (!byValue) {
+    byValue = new Map();
+    const rows = await tx.contactPoint.findMany({where:{workspaceId,type:channel.type,contact:{companyId:{not:companyId}}},
+      select:{type:true,value:true,contactId:true,contact:{select:{companyId:true}}}});
+    for (const row of rows) {
+      const normalized = normalizedChannel(row.type,row.value);
+      if (!normalized || normalized === row.value) continue;
+      const owners = byValue.get(normalized) ?? [];
+      owners.push(row);
+      byValue.set(normalized, owners);
+    }
+    cache.set(key,byValue);
+  }
+  return byValue.get(channel.value) ?? [];
+}
+
 /** Historical personal profiles in another company can corroborate the same
  * reviewed mobile/profile. A shared mailbox or an unresolved owner stays ambiguous. */
 export async function otherCompanyClaimsChannel(tx: Prisma.TransactionClient, workspaceId: string,
@@ -150,6 +178,7 @@ export async function otherCompanyClaimsChannel(tx: Prisma.TransactionClient, wo
     where: { workspaceId, type: channel.type, value: { in: values }, contact: { companyId: { not: companyId } } },
     select: { contactId: true, contact: { select: { companyId: true } } },
   });
+  if (channel.type !== 'email') claims.push(...await historicalChannelOwners(tx,workspaceId,companyId,channel));
   for (const claim of claims) {
     if (!owner || channel.type === 'email') return true;
     const [prior] = await loadCompanyPeople(tx, workspaceId, claim.contact.companyId, claim.contactId);
