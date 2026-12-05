@@ -746,6 +746,12 @@ export class WeeklyReportService {
   private async loadFacts(tx: Tx, workspaceId: string, icpId: string, leads: readonly DeliveredLead[]) {
     const companyIds = [...new Set(leads.map((lead) => lead.canonicalCompanyId))];
     // Sequential on purpose: an interactive transaction runs on one connection anyway.
+    // Drafts and historical judgments can name a held contact even when the live roster is filtered.
+    const heldRows = await tx.$queryRaw<{company_id:string}[]>`SELECT DISTINCT cc.company_id FROM canonical_contact cc
+      JOIN deletion_binding_review q ON (cc.workspace_id,cc.id)=(q.workspace_id,q.candidate_id)
+      WHERE cc.workspace_id=${workspaceId}::uuid AND cc.company_id=ANY(${companyIds}::uuid[])
+      AND q.candidate_type='contact' AND q.status IN ('PENDING','ERASE_APPROVED')`;
+    const heldCompanies = new Set(heldRows.map(r=>r.company_id));
     const companies: ReportCompany[] = await tx.canonicalCompany.findMany({
       where: { id: { in: companyIds } },
       select: { id: true, name: true, domain: true, country: true, status: true, attributes: true },
@@ -869,7 +875,7 @@ export class WeeklyReportService {
       isListed: (company: ReportCompany): boolean => {
         const domain = company.domain ? canonicalizeSuppressionValue('domain', company.domain) : null;
         const name = canonicalizeSuppressionValue('company_name', company.name);
-        return (!!domain && suppressedDomains.has(domain)) || (!!name && suppressedNames.has(name));
+        return heldCompanies.has(company.id) || (!!domain && suppressedDomains.has(domain)) || (!!name && suppressedNames.has(name));
       },
       runCosts: await this.runCosts(tx, workspaceId, icpId, leads),
     };

@@ -1286,6 +1286,7 @@ model SanctionsScreeningEvidence {
 /// 🔴 inventorName **列级加密**落盘（pii-crypto，收口⑥地基）——门前 PII 缓冲最小化。seed DISABLED，ENABLE 待 LIA 拍板。
 model PatentInventorCache {
   id              String   @id @default(uuid()) @db.Uuid
+  dsrObservationKey String? @map("dsr_observation_key")
   assigneeNameRaw String   @map("assignee_name_raw") // 谐调申请人原名逐字（供 provider pickBestByName ≥0.9 精判 + 证据）
   assigneeNorm    String   @map("assignee_norm") // normForMatch(raw)——与 provider/canonical 同规范化，检索键
   assigneeCountry String   @default("") @map("assignee_country") // 🔴 公司 alpha-2 小写 或 ''（未知）——护栏③/T1，进唯一键令 DE/US 同名分两行
@@ -2315,6 +2316,7 @@ model RawSourceGovernanceDisposition {
 /// Canonical 公司（PRD 8.8/8.9）：跨源归一后的目标客户公司。
 /// 字段值的来源/许可/置信度在 field_evidence —— canonical 只是「当前最优视图」。
 model CanonicalCompany {
+  discoveryProviderResultItems DiscoveryProviderResultItem[]
   manufacturerNetworkProbes ManufacturerNetworkProbe[]
 
   manufacturerNetworkEvidence ManufacturerNetworkEvidence[]
@@ -2366,6 +2368,7 @@ model CanonicalCompany {
   @@unique([workspaceId, dedupeKey])
   @@unique([workspaceId, id], map: "canonical_company_workspace_id_id_key")
   @@index([workspaceId])
+  @@index([workspaceId, domain])
   // 下游阶段收缩集扫描：workspace + 水位列 null/过期范围（防 900+ 行 seq-scan）。
   // fit=match 现由 `leads: { some: { fitVerdict:'match' } }` 关联子查询过滤（fit 退出本表索引）。
   @@index([workspaceId, lastEnrichedAt])
@@ -2412,6 +2415,8 @@ model CanonicalContact {
   company            CanonicalCompany           @relation(fields: [companyId], references: [id], onDelete: Cascade)
   contactPoints      ContactPoint[]
   enrichmentAttempts ContactEnrichmentAttempt[]
+  pointOwnershipReviews ContactPointOwnershipReview[]
+  registryObservations ContactRegistryObservation[]
 
   @@unique([workspaceId, dedupeKey])
   @@unique([workspaceId, id], map: "canonical_contact_workspace_id_id_key")
@@ -2456,9 +2461,11 @@ model ContactPoint {
 
   contact            CanonicalContact                @relation(fields: [contactId], references: [id], onDelete: Cascade)
   verificationEvents ContactPointVerificationEvent[]
+  ownershipReviews ContactPointOwnershipReview[]
 
   @@unique([contactId, type, value])
   @@index([workspaceId])
+  @@index([workspaceId, type, value], map: "contact_point_channel_idx")
   @@index([workspaceId, type, verificationState], map: "contact_point_state_idx")
   @@index([workspaceId, domainBlindKey], map: "contact_point_domain_blind_key_idx")
   @@index([workspaceId, nextReverifyAt], map: "contact_point_reverify_idx")
@@ -2613,6 +2620,7 @@ model IdentityLink {
   @@unique([workspaceId, id, canonicalType, canonicalId, rawRecordId], map: "identity_link_exact_tuple_key")
   @@index([workspaceId])
   @@index([canonicalId])
+  @@index([workspaceId, rawRecordId, canonicalType], map: "identity_link_workspace_raw_type_idx")
   @@map("identity_link")
 }
 
@@ -2860,6 +2868,8 @@ model DeletionRequest {
   updatedAt   DateTime  @updatedAt @map("updated_at")
   completedAt DateTime? @map("completed_at")
 
+  @@unique([workspaceId, id], map: "deletion_request_workspace_id_id_key")
+  bindingReviews                DeletionBindingReview[]
   receipt                       DeletionReceipt?
   artifactSubjectTombstoneAudit GenericOperationArtifactSubjectTombstoneAudit?
   governedSubjectTombstoneAudit GovernedSubjectTombstoneAudit?
@@ -2870,6 +2880,29 @@ model DeletionRequest {
   // 「同主体至多一条在途请求」的部分唯一索引（WHERE status IN active）由 migration 裸 SQL 维护
   // （Prisma 尚不支持部分唯一索引）——DB 层防 createRequest find-then-create 并发竞态产生重复请求/回执。
   @@map("deletion_request")
+}
+
+/// Restricted DSR review queue. Only the database operator can read these references.
+model DeletionBindingReview {
+  workspaceId   String   @map("workspace_id") @db.Uuid
+  requestId     String   @map("request_id") @db.Uuid
+  candidateType String   @map("candidate_type")
+  candidateId   String   @map("candidate_id") @db.Uuid
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  status        String @default("PENDING")
+  dueAt         DateTime @map("due_at") @db.Timestamptz(3)
+  reviewedAt    DateTime? @map("reviewed_at") @db.Timestamptz(3)
+  reviewedBy    String? @map("reviewed_by")
+  reviewRef     String? @map("review_ref")
+  patentNorm    String? @map("patent_norm")
+  patentCountry String? @map("patent_country")
+  patentKey     String? @map("patent_key")
+  patentCipherHash String? @map("patent_cipher_hash")
+  request       DeletionRequest @relation(fields: [workspaceId,requestId], references: [workspaceId,id], onDelete: Cascade, onUpdate: NoAction, map: "binding_review_request_fk")
+  @@index([status,dueAt], map: "binding_review_due_idx")
+  @@index([workspaceId,candidateType,candidateId,status], map: "binding_review_contact_idx")
+  @@id([requestId, candidateType, candidateId])
+  @@map("deletion_binding_review")
 }
 
 /// deletion_receipt（收口⑥ PR-B）：删除完成证明。租户 RLS，**append-only**（migration
@@ -4271,14 +4304,19 @@ model DiscoveryProviderResultItem {
   ruleCode       String? @map("rule_code") @db.VarChar(128)
   rawRecordId    String? @map("raw_record_id") @db.Uuid
   rawInserted    Boolean @map("raw_inserted")
+  canonicalCompanyId String? @map("canonical_company_id") @db.Uuid
   expiresAt      DateTime @map("expires_at") @db.Timestamptz(3)
 
   capture DiscoveryProviderResultCapture @relation(fields: [workspaceId, runId, queryOrdinal, providerKey], references: [workspaceId, runId, queryOrdinal, providerKey], onDelete: Cascade, onUpdate: Restrict, map: "discovery_provider_result_item_capture_fkey")
+
+  company CanonicalCompany? @relation(fields: [workspaceId, canonicalCompanyId], references: [workspaceId, id], onDelete: Cascade, onUpdate: Restrict, map: "discovery_provider_result_item_company_fkey")
 
   @@id([workspaceId, runId, queryOrdinal, providerKey, itemRank], map: "discovery_provider_result_item_pkey")
   @@index([workspaceId, runId, domain], map: "discovery_provider_result_item_domain_idx")
   @@index([workspaceId, runId, sourceOrigin], map: "discovery_provider_result_item_origin_idx")
   @@index([expiresAt], map: "discovery_provider_result_item_expires_idx")
+  @@index([workspaceId, canonicalCompanyId], map: "discovery_provider_result_item_company_idx")
+  @@index([workspaceId, rawRecordId], map: "discovery_provider_result_item_raw_idx")
   @@map("discovery_provider_result_item")
 }
 
@@ -4720,4 +4758,30 @@ model OutreachLegacyOutcomeLink {
   @@unique([workspaceId,leadOutcomeId])
   @@unique([workspaceId,episodeId])
   @@map("outreach_legacy_outcome_link")
+}
+
+model ContactPointOwnershipReview {
+  seq         BigInt    @id @default(autoincrement())
+  workspaceId String    @map("workspace_id") @db.Uuid
+  contactId   String    @map("contact_id") @db.Uuid
+  pointId     String    @map("point_id") @db.Uuid
+  status      String
+  valueHash   Bytes     @map("value_hash")
+  reviewedBy  String    @map("reviewed_by")
+  reviewRef   String    @map("review_ref")
+  validUntil  DateTime? @map("valid_until") @db.Timestamptz(3)
+  contact CanonicalContact @relation(fields:[workspaceId,contactId], references:[workspaceId,id], onDelete:Cascade, onUpdate:NoAction)
+  point ContactPoint @relation(fields:[pointId],references:[id],onDelete:Cascade,onUpdate:NoAction)
+  @@index([workspaceId, contactId, pointId, seq(sort: Desc)], map: "ownership_latest_idx")
+  @@map("contact_point_ownership_review")
+}
+
+model ContactRegistryObservation {
+  workspaceId String @map("workspace_id") @db.Uuid
+  contactId String @map("contact_id") @db.Uuid
+  value String
+  proof String
+  contact CanonicalContact @relation(fields:[workspaceId,contactId], references:[workspaceId,id], onDelete:Cascade, onUpdate:NoAction)
+  @@id([workspaceId,contactId,value,proof])
+  @@map("contact_registry_observation")
 }

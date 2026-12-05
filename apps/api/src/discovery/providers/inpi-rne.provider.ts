@@ -60,6 +60,7 @@ export function toContactRecord(d: FrDirigeant, company: FrCompanyHit): Provider
   const fullName = toReadableName(d);
   const { buyingRole, seniority } = classifyRole(d.qualite);
   return {
+    observationRef: JSON.stringify([company.siren, d.nom, d.prenoms, d.qualite]),
     externalId: `inpi_rne:${company.siren}:${fullName.toLowerCase().replace(/\s+/g, '-')}`,
     fullName,
     title: d.qualite, // 可读 qualite（Gérant / Président…）
@@ -120,15 +121,15 @@ export class InpiRneContactProvider implements ContactDiscoveryAdapter {
         return { contacts: [], costCents: 0 };
       }
 
-      // 2) dirigeant → ProviderContactRecord（按归一名去重 + 每公司 cap）。
-      const seen = new Set<string>();
+      const occurrences = new Map<string, number>();
       const contacts: ProviderContactRecord[] = [];
-      for (const d of best.item.dirigeants) {
-        const rec = toContactRecord(d, best.item);
-        const nameKey = normalizePersonName(rec.fullName);
-        if (!nameKey || seen.has(nameKey)) continue; // 归一名去重（同名负责人不重复采）
-        seen.add(nameKey);
-        contacts.push(rec);
+      for (const officer of best.item.dirigeants) {
+        const record = toContactRecord(officer, best.item);
+        if (!normalizePersonName(record.fullName)) continue;
+        const location = record.observationRef!;
+        const ordinal = occurrences.get(location) ?? 0;
+        occurrences.set(location, ordinal + 1);
+        contacts.push({ ...record, observationRef: JSON.stringify([location, ordinal]) });
         if (contacts.length >= MAX_CONTACTS_PER_DISCOVERY_ADAPTER) break;
       }
       this.log(`✓ ${company.name} → ${best.item.siren} (${best.score.toFixed(2)}): ${contacts.length} dirigeants`);

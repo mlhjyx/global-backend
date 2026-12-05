@@ -167,7 +167,14 @@
       "SELECT",
       "UPDATE"
     ],
+    "contact_point_ownership_review": [
+      "SELECT"
+    ],
     "contact_point_verification_event": [
+      "INSERT",
+      "SELECT"
+    ],
+    "contact_registry_observation": [
       "INSERT",
       "SELECT"
     ],
@@ -176,6 +183,9 @@
       "SELECT"
     ],
     "data_provider": [
+      "SELECT"
+    ],
+    "deletion_binding_review": [
       "SELECT"
     ],
     "deletion_receipt": [

@@ -6,7 +6,7 @@ import { DeletionSubjectType, ErasureCounts, LocatedErasureTargets } from './del
  */
 
 export const DELETION_COMPLETED_SCHEMA_VERSION = 1;
-export const DELETION_RULE_VERSION = 'art17-erasure-v1';
+export const DELETION_RULE_VERSION = 'art17-erasure-v2';
 
 /** located 快照 → 计数（回执/事件同源，Temporal 重试不失真）。 */
 export function countsFromLocated(located: LocatedErasureTargets): ErasureCounts {
@@ -32,7 +32,7 @@ export interface DeletionCompletedPayloadV1 {
   companies_suppressed: number;
   leads_rescore_requested: number;
   patent_cache_erased: number; // 平台专利发明人缓存按盲键命中删的行数（Art.17 扫描面，scale-safe #89）
-  erased_contact_refs?: string[]; // company 主体擦除时一并删除的 canonical_contact.id 引用（可选，无 PII）
+  erased_contact_refs?: string[]; // 擦除时一并删除的 canonical_contact.id 引用（可选，无 PII）
   rule_version: string;
   erased_at: string; // ISO（调用方注入，避免 workflow 内非确定性时间）
 }
@@ -44,11 +44,12 @@ export interface DeletionCompletedInput {
   counts: ErasureCounts;
   erasedAt: string;
   erasedContactRefs?: readonly string[];
+  ruleVersion: string;
 }
 
 export function buildDeletionCompletedPayload(input: DeletionCompletedInput): DeletionCompletedPayloadV1 {
   const erasedContactRefs =
-    input.subjectType === 'company' && input.erasedContactRefs !== undefined
+    input.erasedContactRefs !== undefined
       ? [...new Set(input.erasedContactRefs)].sort()
       : undefined;
   return {
@@ -64,7 +65,7 @@ export function buildDeletionCompletedPayload(input: DeletionCompletedInput): De
     leads_rescore_requested: input.counts.leadsRescoreRequested,
     patent_cache_erased: input.counts.patentCacheErased ?? 0,
     ...(erasedContactRefs !== undefined ? { erased_contact_refs: erasedContactRefs } : {}),
-    rule_version: DELETION_RULE_VERSION,
+    rule_version: input.ruleVersion,
     erased_at: input.erasedAt,
   };
 }
