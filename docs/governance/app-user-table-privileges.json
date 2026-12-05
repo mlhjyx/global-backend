@@ -515,6 +515,10 @@
       "SELECT",
       "UPDATE"
     ],
+    "outreach_learning_repair": [],
+    "outreach_legacy_outcome_link": [
+      "SELECT"
+    ],
     "outreach_outcome_receipt": [
       "INSERT",
       "SELECT"
@@ -775,6 +779,12 @@
     "workspace_purge_tx_fence": []
   },
   "columns": {
+    "outreach_learning_repair": {
+      "workspace_id": ["SELECT"],
+      "icp_id": ["SELECT"],
+      "query_family": ["SELECT"],
+      "isolated_fields": ["SELECT"]
+    },
     "agent_profile": {
       "status": [
         "UPDATE"

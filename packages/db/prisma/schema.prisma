@@ -59,6 +59,7 @@ model Workspace {
   marketCandidateGenerations                    MarketCandidateGeneration[]
   contactEnrichmentExecutions                   ContactEnrichmentExecution[]
   memRunEpisodes                                MemRunEpisode[]
+  outreachLearningRepairs                       OutreachLearningRepair[]
   outreachOutcomeReceipts                       OutreachOutcomeReceipt[]
   outreachErasedSubjectRefs                     OutreachErasedSubjectRef[]
 
@@ -4559,6 +4560,11 @@ model WorkspacePurgeTxFence {
 /// Formally received SaaS outreach facts. Erasure retains only the receipt/event
 /// identifiers, tenant and erasure time. No online learning is applied here.
 model OutreachOutcomeReceipt {
+  sourceContractVersion Int      @default(2) @map("source_contract_version")
+  ingestionKind         String   @default("v2_http") @map("ingestion_kind")
+  legacyTimeStatus      String?  @map("legacy_time_status")
+  legacyLinks           OutreachLegacyOutcomeLink[]
+
   id                   String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   workspaceId          String    @map("workspace_id") @db.Uuid
   eventId              String    @map("event_id") @db.Uuid
@@ -4618,4 +4624,46 @@ model OutreachErasedSubjectRef {
 
   @@id([workspaceId, subjectKind, subjectDigest])
   @@map("outreach_erased_subject_ref")
+}
+
+model OutreachLearningRepair {
+  workspaceId       String    @map("workspace_id") @db.Uuid
+  repairId          String    @map("repair_id") @db.Uuid
+  icpId             String    @map("icp_id") @db.Uuid
+  projectionVersion Int       @map("projection_version")
+  inputDigest       String    @map("input_digest")
+  beforeDigest      String    @map("before_digest")
+  afterDigest       String    @map("after_digest")
+  beforeProjection  Json      @map("before_projection")
+  isolatedFields    String[]  @map("isolated_fields")
+  queryFamily       String    @map("query_family")
+  classifiedAt      DateTime  @default(now()) @map("classified_at") @db.Timestamptz(3)
+  workspace         Workspace @relation(fields: [workspaceId], references: [id], onDelete: Restrict, onUpdate: Restrict)
+  links             OutreachLegacyOutcomeLink[]
+
+  @@id([workspaceId, repairId])
+  @@map("outreach_learning_repair")
+}
+
+model OutreachLegacyOutcomeLink {
+  workspaceId   String    @map("workspace_id") @db.Uuid
+  outboxEventId String    @map("outbox_event_id") @db.Uuid
+  businessKey   String    @map("business_key")
+  eventId       String    @map("event_id") @db.Uuid
+  leadOutcomeId String?   @map("lead_outcome_id") @db.Uuid
+  episodeId     String?   @map("episode_id") @db.Uuid
+  sourceCategory String   @map("source_category")
+  eligible      Boolean
+  decisionCode  String    @map("decision_code")
+  classifiedAt  DateTime  @default(now()) @map("classified_at") @db.Timestamptz(3)
+  repairId      String    @map("repair_id") @db.Uuid
+  receipt OutreachOutcomeReceipt @relation(fields: [workspaceId,eventId], references: [workspaceId,eventId], onDelete: Restrict, onUpdate: Restrict)
+  repair  OutreachLearningRepair @relation(fields: [workspaceId,repairId], references: [workspaceId,repairId], onDelete: Restrict, onUpdate: Restrict)
+
+  @@id([workspaceId,outboxEventId])
+  @@unique([workspaceId,businessKey])
+  @@unique([workspaceId,eventId])
+  @@unique([workspaceId,leadOutcomeId])
+  @@unique([workspaceId,episodeId])
+  @@map("outreach_legacy_outcome_link")
 }

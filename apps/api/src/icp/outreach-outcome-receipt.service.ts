@@ -10,6 +10,7 @@ import { Prisma } from '@prisma/client';
 import type { RequestContext } from '../auth/request-context';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import { canonicalJson, documentHash } from '../market-candidates/market-candidate-set.document';
+import { outreachLearningDecision } from './outreach-learning-policy';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   parseOutreachOutcomeV2,
@@ -190,7 +191,7 @@ export class OutreachOutcomeReceiptService {
     const { workspaceId, context } = input;
     const lookup = (eventId: string) => tx.outreachOutcomeReceipt.findUnique({
       where: { workspaceId_eventId: { workspaceId, eventId } },
-      select: { context: true, eventType: true, changeKind: true, erasedAt: true,
+      select: { sourceContractVersion: true, context: true, eventType: true, changeKind: true, erasedAt: true,
         evidenceRefs: true, sourceCategory: true, details: true },
     });
     const hasSuccessor = (eventId: string) => tx.outreachOutcomeReceipt.findFirst({
@@ -205,6 +206,7 @@ export class OutreachOutcomeReceiptService {
       const parent = await lookup(input.correctsEventId);
       if (!parent) conflict('PARENT_PENDING', '外联结果前件尚未收到');
       if (parent.erasedAt) erased();
+      if (parent.sourceContractVersion !== 2) mismatch();
       const parentContext = parent.context as unknown as OutreachOutcomeV2Dto['context'];
       if (parent.eventType !== input.eventType || !sameEngagement(parentContext) ||
           parentContext.opportunityId !== context.opportunityId ||
@@ -221,6 +223,7 @@ export class OutreachOutcomeReceiptService {
       const cause = await lookup(input.causalEventId);
       if (!cause) conflict('PARENT_PENDING', '外联结果前件尚未收到');
       if (cause.erasedAt) erased();
+      if (cause.sourceContractVersion !== 2) mismatch();
       const causeContext = cause.context as unknown as OutreachOutcomeV2Dto['context'];
       if (!sameEngagement(causeContext) ||
           (cause.sourceCategory === 'test_or_demo') !== (input.sourceCategory === 'test_or_demo') ||
@@ -246,6 +249,7 @@ export class OutreachOutcomeReceiptService {
     digest: string,
   ): Promise<ReceiptRow | undefined> {
     const { context } = input;
+    const decision = outreachLearningDecision({ ...input, hasEvidence: primaryEvidence(input).length > 0 });
     const rows = await tx.$queryRaw<ReceiptRow[]>`
       INSERT INTO public.outreach_outcome_receipt (
         workspace_id, event_id, event_type, source_category, actor_kind, workspace_class_version,
@@ -258,7 +262,7 @@ export class OutreachOutcomeReceiptService {
         ${input.occurredAt}::timestamptz, ${input.recordedAt}::timestamptz, ${Buffer.from(digest, 'hex')},
         ${canonicalJson(context)}::jsonb, ${canonicalJson(input.evidenceRefs)}::jsonb, ${canonicalJson(input.details)}::jsonb,
         ${input.changeKind}, ${input.correctionReason ?? null}, ${input.correctsEventId ?? null}::uuid,
-        ${input.causalEventId ?? null}::uuid, ${input.sourceCategory === 'test_or_demo' ? 'excluded_test' : 'held'},
+        ${input.causalEventId ?? null}::uuid, ${decision.learningState},
         ${context.leadId}::uuid, ${context.icpId}::uuid, ${context.buyerCompanyId}::uuid, ${contactId}::uuid,
         ${context.contactPointId ?? null}::uuid, ${context.companyChannelRef ?? null}::uuid, ${context.qualificationEventId}::uuid
       )

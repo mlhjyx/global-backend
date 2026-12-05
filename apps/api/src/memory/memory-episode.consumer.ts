@@ -6,6 +6,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { Prisma, PrismaClient } from '@prisma/client';
+import { outreachLearningDecision } from '../icp/outreach-learning-policy';
 import { PrismaService } from '../prisma/prisma.service';
 import {
   assertScopedDatabasePrincipal,
@@ -18,10 +19,8 @@ import {
   MEMORY_EVENT_TYPES,
   MemoryPayloadError,
   MEMORY_WORKFLOW_DISCOVERY,
-  MEMORY_WORKFLOW_OUTREACH_FEEDBACK,
   MemoryConsumerConfig,
   parseLeadsScoredPayload,
-  parseOutreachOutcomePayload,
   parseRunCompletedPayload,
   readMemoryConsumerConfig,
   ResultsBackfilledPayload,
@@ -325,53 +324,15 @@ export class MemoryEpisodeConsumer implements OnModuleInit, OnModuleDestroy {
   }
 
   /** Relay entry point for the internal event, independent of the optional poller. */
-  async handleOutreachOutcomeRecorded(event: OutboxRow): Promise<number> {
-    const icpId = event.aggregateId;
-    if (event.aggregateType !== 'ICP' || !UUID_RE.test(icpId) ||
-        event.schemaVersion !== 1 || event.privacyClassification !== 'INTERNAL') {
-      throw new MemoryPayloadError('invalid outreach outcome event envelope');
-    }
-    const payload = parseOutreachOutcomePayload(event.payload);
-    if (payload.icpId !== icpId) {
-      throw new MemoryPayloadError('outreach outcome payload ICP does not match aggregate');
-    }
-    const provenance = buildProvenance(event);
+  async handleOutreachOutcomeRecorded(event: OutboxRow) {
     return this.prisma.withWorkspace(event.workspaceId, async (tx) => {
-      // Skip the run lookup when the producer or an earlier delivery has already
-      // written this event. The unique index also covers concurrent deliveries.
-      const existing = await tx.memRunEpisode.findFirst({
-        where: {
-          workspaceId: event.workspaceId,
-          workflowType: MEMORY_WORKFLOW_OUTREACH_FEEDBACK,
-          sourceEventId: event.eventId,
-        },
-        select: { id: true },
+      const link = await tx.outreachLegacyOutcomeLink.findUnique({
+        where: { workspaceId_outboxEventId: { workspaceId: event.workspaceId, outboxEventId: event.eventId } },
+        select: { sourceCategory: true },
       });
-      if (existing) return 0;
-      const latestRun = await tx.discoveryRun.findFirst({
-        where: {
-          workspaceId: event.workspaceId,
-          icpId,
-          completedAt: { lte: event.occurredAt },
-        },
-        select: { id: true },
-        orderBy: [{ completedAt: 'desc' }, { id: 'desc' }],
-      });
-      const result = await tx.memRunEpisode.createMany({
-        data: {
-          workspaceId: event.workspaceId,
-          workflowType: MEMORY_WORKFLOW_OUTREACH_FEEDBACK,
-          runId: latestRun?.id ?? null,
-          phase: 'results_backfilled',
-          occurredAt: event.occurredAt,
-          sourceEventId: event.eventId,
-          payload: payload as unknown as Prisma.InputJsonValue,
-          provenance: provenance as unknown as Prisma.InputJsonValue,
-          privacyClassification: event.privacyClassification,
-        },
-        skipDuplicates: true,
-      });
-      return result.count;
+      // An unregistered v1 envelope has no trusted classification. A successful
+      // skip lets the relay checkpoint it even after its old dedupe window rolls.
+      return outreachLearningDecision({ sourceCategory: link?.sourceCategory });
     });
   }
 

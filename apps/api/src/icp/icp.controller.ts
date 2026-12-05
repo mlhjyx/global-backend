@@ -33,9 +33,7 @@ import {
 import {
   FEEDBACK_SUMMARY_SCHEMA,
   RECORD_FEEDBACK_RESPONSE_SCHEMA,
-  RECORD_OUTREACH_OUTCOME_RESPONSE_SCHEMA,
   RecordIcpFeedbackDto,
-  RecordOutreachOutcomeDto,
 } from './dto/feedback-learning.dto';
 import { IcpRejudgeService } from './icp-rejudge.service';
 import { RejudgeIcpLeadsDto, RejudgeIcpLeadsResponseDto } from './icp-rejudge.dto';
@@ -399,9 +397,9 @@ export class IcpController {
   @RequireScopes('acquisition:write')
   @HttpCode(200)
   @ApiOperation({
-    summary: '记录线索真实驳回或外联结果反馈，自动沉淀 ICP 排除规则与反例',
+    summary: '记录线索审核驳回并更新 ICP 排除规则与反例',
     description:
-      '接收人工驳回（同行/行业不符/失效站点等）、退订、退信或正向回复反馈，自动将确认的排除域名、关键词与最多 5 条脱敏反例写入 ICP 的 peer_exclusions 与 fit_counter_examples，供后续发现与 fit-v3 自动避坑。',
+      '接收人工驳回（同行/行业不符/失效站点等），自动将确认的排除域名、关键词与最多 5 条脱敏反例写入 ICP 的 peer_exclusions 与 fit_counter_examples，供后续发现与 fit-v3 自动避坑。',
   })
   @ApiBody({ type: RecordIcpFeedbackDto })
   @ApiEnvelope(RECORD_FEEDBACK_RESPONSE_SCHEMA)
@@ -426,23 +424,6 @@ export class IcpController {
     @Param('icpId', ParseUUIDPipe) icpId: string,
   ) {
     return envelope(await this.feedbackLearning!.getSummary(ctx, icpId));
-  }
-
-  @Post('icps/outcomes/outreach')
-  @RequireScopes('acquisition:review')
-  @HttpCode(200)
-  @ApiOperation({
-    summary: '接收外联正向回复、商机推进或硬退信结果，幂等写入线索结果、记忆回写并校准 ICP 打分权重',
-    description:
-      '由 gain-saas 外联/商机主链以标准租户 Bearer JWT（acquisition:review）调用，严禁传入未脱敏个人邮箱或姓名；icpId 与 leadId 至少提供其一（缺 icpId 时按 leadId 自动反查），按 eventId 幂等去重，自动落库 lead_outcome、校准 ICP 打分偏置与来源质量 EMA，并投递零 PII OutreachOutcomeRecorded 记忆事件。',
-  })
-  @ApiBody({ type: RecordOutreachOutcomeDto })
-  @ApiEnvelope(RECORD_OUTREACH_OUTCOME_RESPONSE_SCHEMA)
-  async recordOutreachOutcome(
-    @Ctx() ctx: RequestContext,
-    @Body() dto: RecordOutreachOutcomeDto,
-  ) {
-    return envelope(await this.feedbackLearning!.recordOutreachOutcome(ctx, dto));
   }
 
   @Post('icps/outcomes/outreach/v2')

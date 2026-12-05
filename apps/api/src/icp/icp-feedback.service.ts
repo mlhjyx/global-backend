@@ -168,6 +168,14 @@ export class IcpFeedbackService {
     }
 
     await this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
+      // Serialize the previous EMA read and subsequent upserts with a repair
+      // of this profile. A quarantined family needs a verified clean history.
+      await tx.$queryRaw`SELECT id FROM icp_definition WHERE id = ${icpId}::uuid FOR UPDATE`;
+      const quarantines = await tx.outreachLearningRepair.findMany({
+        where: { workspaceId: ctx.workspaceId, icpId, isolatedFields: { has: 'query_family' } },
+        select: { queryFamily: true },
+      });
+      for (const { queryFamily } of quarantines) families.delete(queryFamily);
       await tx.icpFeedback.deleteMany({ where: { icpId } });
       for (const row of rows.values()) {
         await tx.icpFeedback.create({

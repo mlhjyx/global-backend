@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import { Injectable, Optional } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -99,17 +100,14 @@ export class MemoryQueryService {
   ): Promise<RunEpisodeView[]> {
     const workflowType = input.workflowType ?? MEMORY_WORKFLOW_DISCOVERY;
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
-      const rows = await tx.memRunEpisode.findMany({
-        where: {
-          workspaceId,
-          workflowType,
-          runId: input.runId,
-        },
-        orderBy: [{ occurredAt: 'desc' }, { sourceEventId: 'desc' }],
-        ...(workflowType === MEMORY_WORKFLOW_OUTREACH_FEEDBACK
-          ? { take: MAX_OUTREACH_EPISODES_PER_RUN }
-          : {}),
-      });
+      const limit = workflowType === MEMORY_WORKFLOW_OUTREACH_FEEDBACK
+        ? Prisma.sql`LIMIT ${MAX_OUTREACH_EPISODES_PER_RUN}` : Prisma.empty;
+      const rows = await tx.$queryRaw<Array<Omit<RunEpisodeView, 'occurredAt'> & { occurredAt: Date }>>`
+        SELECT id, phase, occurred_at AS "occurredAt", source_event_id AS "sourceEventId",
+               payload, provenance, privacy_classification AS "privacyClassification"
+        FROM public.v_effective_outreach_episode
+        WHERE workspace_id = ${workspaceId}::uuid AND workflow_type = ${workflowType} AND run_id = ${input.runId}::uuid
+        ORDER BY occurred_at DESC, source_event_id DESC ${limit}`;
       return rows.reverse().map((row) => ({
         id: row.id,
         phase: row.phase,
