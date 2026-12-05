@@ -32,6 +32,8 @@ export const JUDGE_MODEL_ALLOWLIST: readonly string[] = Object.freeze([
   // 2026-11-25 4router.ai 全量 20 模型实测与 3 边界深判校准（3/3 + 3/3 逐字引证 + 0% 膨胀）
   'gpt-6.2-sol',
   'claude-sonnet-5-5',
+  // 2026-12-05 七模型评测：与 sol 共判 31 家，fable 正确 17、sol 正确 18。fable 全部强判样本误收 1 家。
+  'claude-fable-5-2',
   'gpt-6-luna',
 ]);
 

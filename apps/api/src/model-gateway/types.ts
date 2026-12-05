@@ -7,6 +7,8 @@ import type { GatewaySettlementObservation } from './paid-model-settlement';
 export interface AiContext {
   /** Internal preflight, immediately before a physical model request (including provider repairs). */
   beforeModelWire?: () => void;
+  /** The task runtime owns unavailable retries for this call, including HTTP 429. */
+  skipGatewayRateLimitBackoff?: true;
   /** 必须是真实 workspace uuid（ai_trace/usage_ledger @db.Uuid 列；伪值=记账静默失败）。 */
   workspaceId: string;
   userId?: string;

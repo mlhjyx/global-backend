@@ -59,6 +59,24 @@ async function waitBeforeFallback(delayMs: number, signal: AbortSignal | undefin
   }
 }
 
+async function retryUnavailablePrimary<Result>(
+  task: string,
+  signal: AbortSignal | undefined,
+  execute: (isRetry: boolean) => Promise<Result>,
+): Promise<Result> {
+  try {
+    return await execute(false);
+  } catch (error) {
+    const reasonCode = definiteModelFailureCode(unwrapModelExecutionError(error));
+    if (!reasonCode) throw error;
+    signal?.throwIfAborted();
+    const delayMs = randomInt(2000, 4001);
+    logger.warn({ task, reasonCode, delayMs, retry: "same-model" });
+    await waitBeforeFallback(delayMs, signal);
+    return execute(true);
+  }
+}
+
 function isModelTimeoutError(error: unknown): boolean {
   return error instanceof Error && error.name === "TimeoutError";
 }
@@ -359,6 +377,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
       ? configuredHedge
       : undefined;
   const skipPrimaryRepair = plainWorkspace && options.fallbackOnInvalidPrimary && fallbackModels.length > 0;
+  const ownsUnavailableRetry = !hedge && !vendorWebSearchActive && fallbackModels.length > 0;
   const primaryLimit = options.primaryAttemptTimeoutMs ?? registeredTask?.primaryAttemptTimeoutMs;
   const llmCache =
     registeredTask?.cacheable === true &&
@@ -515,7 +534,9 @@ export async function executeStructuredTaskWithRuntime<Output>(
     }
   >();
   const executeAttempt = async (idx: number, signal: AbortSignal | undefined,
-    onBeforeStructuredRepair?: GenerateStructuredInput["onBeforeStructuredRepair"]) => {
+    onBeforeStructuredRepair?: GenerateStructuredInput["onBeforeStructuredRepair"],
+    isPrimaryRetry = false,
+  ) => {
     signal?.throwIfAborted();
     const candidateModel = attemptModels[idx];
     const resolvedAlias =
@@ -544,7 +565,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
         dispatch: async () => {
           gatewayResult = await gateway.generateStructured<Output>(
             attemptInput,
-            attemptContext,
+            ownsUnavailableRetry ? { ...attemptContext, skipGatewayRateLimitBackoff: true } : attemptContext,
           );
           if (vendorWebSearchActive) {
             const reqs =
@@ -577,7 +598,7 @@ export async function executeStructuredTaskWithRuntime<Output>(
       },
     });
     const result = await runtime.execute({
-      executionId: `structured:${context.runId ?? context.correlationId ?? context.workspaceId}:${input.task}:${canonicalDigest(requestMaterial).slice(0, 16)}${idx === 0 ? "" : `:fb${idx}`}`,
+      executionId: `structured:${context.runId ?? context.correlationId ?? context.workspaceId}:${input.task}:${canonicalDigest(requestMaterial).slice(0, 16)}${isPrimaryRetry ? ":retry" : idx === 0 ? "" : `:fb${idx}`}`,
       fallbackIndex: idx,
       workspaceId: context.workspaceId,
       buildRunId: context.runId ?? context.correlationId ?? context.workspaceId,
@@ -641,11 +662,18 @@ export async function executeStructuredTaskWithRuntime<Output>(
     }
   }
   let fallbackSignal = boundedInput.signal;
+  let primaryRetried = false;
   for (let idx = nextIndex; !chosen && idx < attemptModels.length; idx++) {
     boundedInput.signal?.throwIfAborted();
+    const signal = idx === 0 ? primarySignal : fallbackSignal;
+    const beforeRepair = idx === 0 && skipPrimaryRepair ? () => "use-fallback" as const : undefined;
     try {
-      chosen = await executeAttempt(idx, idx === 0 ? primarySignal : fallbackSignal,
-        idx === 0 && skipPrimaryRepair ? () => "use-fallback" : undefined);
+      chosen = idx === 0 && ownsUnavailableRetry
+        ? await retryUnavailablePrimary(boundedInput.task, signal, (isRetry) => {
+            primaryRetried = isRetry;
+            return executeAttempt(idx, signal, beforeRepair, isRetry);
+          })
+        : await executeAttempt(idx, signal, beforeRepair);
     } catch (error) {
       boundedInput.signal?.throwIfAborted();
       if (vendorWebSearchActive && !attemptWebSearchObservations.has(idx)) {
@@ -670,7 +698,9 @@ export async function executeStructuredTaskWithRuntime<Output>(
       const nextModel = attemptModels[idx + 1];
       const reasonCode = retryReason(idx, error);
       if (!nextModel || !reasonCode) throw unwrapModelExecutionError(error);
-      const delayMs = definiteModelFailureCode(unwrapModelExecutionError(error)) ? randomInt(2000, 4001) : 0;
+      const shouldWait = (idx !== 0 || !primaryRetried) &&
+        definiteModelFailureCode(unwrapModelExecutionError(error)) !== undefined;
+      const delayMs = shouldWait ? randomInt(2000, 4001) : 0;
       checkFallbackWire?.(delayMs);
       logger.warn({ task: boundedInput.task, attempt: idx + 1, reasonCode, nextModel, delayMs });
       fallbackSignal = boundedInput.signal;
@@ -810,21 +840,27 @@ export async function executeVisionTaskWithRuntime<Output>(
     fallbacks.length > 0 ? getTask(snapshot.task)?.timeoutMs : undefined,
   );
   const models = [snapshot.model, ...fallbacks];
+  const attemptContext = fallbacks.length > 0
+    ? { ...context, skipGatewayRateLimitBackoff: true as const }
+    : context;
   for (const [index, model] of models.entries()) {
     signal?.throwIfAborted();
+    const execute = () => gateway.reviewVision<Output>(
+      withOptionalSignal({ ...snapshot, model }, signal),
+      attemptContext,
+    );
     try {
-      return await gateway.reviewVision<Output>(
-        withOptionalSignal({ ...snapshot, model }, signal),
-        context,
-      );
+      return index === 0 && fallbacks.length > 0
+        ? await retryUnavailablePrimary(snapshot.task, signal, execute)
+        : await execute();
     } catch (error) {
       signal?.throwIfAborted();
       const reasonCode = definiteModelFailureCode(error);
       const nextModel = models[index + 1];
       if (!nextModel || !reasonCode) throw error;
-      const delayMs = randomInt(2000, 4001);
+      const delayMs = index === 0 ? 0 : randomInt(2000, 4001);
       logger.warn({ task: snapshot.task, attempt: index + 1, reasonCode, nextModel, delayMs });
-      await waitBeforeFallback(delayMs, signal);
+      if (delayMs > 0) await waitBeforeFallback(delayMs, signal);
     }
   }
   throw new Error("vision runtime completed without a gateway observation");

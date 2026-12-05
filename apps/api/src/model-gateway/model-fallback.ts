@@ -29,7 +29,7 @@ const MODEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,119}$/u;
 export const DEFAULT_CROSS_CHANNEL_FALLBACKS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   'claude-sonnet-5-5': Object.freeze(['gpt-6.2-sol', 'deepseek-flash']),
   'claude-sonnet-4-6': Object.freeze(['gpt-6.2-sol', 'deepseek-flash']),
-  'gpt-6.2-sol': Object.freeze(['claude-sonnet-5-5', 'gpt-6-luna']),
+  'gpt-6.2-sol': Object.freeze(['claude-fable-5-2', 'claude-sonnet-5-5']),
   'gpt-6-luna': Object.freeze(['deepseek-flash', 'gpt-6.2-sol']),
   'gemini-4-argon': Object.freeze(['gpt-6.2-sol', 'claude-sonnet-5-5']),
 });

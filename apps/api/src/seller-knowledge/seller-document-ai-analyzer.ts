@@ -21,7 +21,8 @@ const MAX_PRODUCTS_PER_DOC = 25;
 const MAX_VISION_PAGES = 6;
 const MAX_VISION_BATCH_IMAGES = 3;
 const MAX_VISION_IMAGE_BYTES = 1_500_000;
-const DEFAULT_VISION_MODEL = 'gpt-6-luna';
+// 识图质量尚未评测，恢复积压画册时用真实画册评测后再定。
+const DEFAULT_VISION_MODEL = 'gpt-6.2-sol';
 const VALID_CLAIM_TYPES = new Set([
   'capability',
   'certification',
