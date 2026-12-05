@@ -15,6 +15,7 @@ export interface LeadPackageCompanySignal {
   readonly title: string;
   readonly excerpt: string | null;
   readonly observedAt: Date | string;
+  readonly ingestKey?: string;
 }
 
 export interface LeadPackageSignalItem {
@@ -169,13 +170,18 @@ export async function loadCompanySignalsForLead(
       title: true,
       excerpt: true,
       observedAt: true,
+      ingestKey: true,
     },
   });
 }
 
 function inferSignalType(row: LeadPackageCompanySignal): string {
   const title = row.title.toLowerCase();
-  if (row.providerKey === 'ted' || row.signalKind === 'tender_awarded') return 'TENDER_AWARDED';
+  if (row.signalKind === 'tender_awarded') return 'TENDER_AWARDED';
+  // Streaming stores careers links and JobPosting records under the same signalKind.
+  if (row.providerKey === 'streaming_website' && /^streaming:[^:]+:job:[\da-f]{16}$/u.test(row.ingestKey ?? '')) {
+    return 'JOB_POSTING';
+  }
   if (row.providerKey === 'changedetection') return 'PAGE_CHANGE';
   if (row.providerKey === 'structured_harvest') {
     return /采购|供应链|procurement|buying|sourcing|purchas/iu.test(title)

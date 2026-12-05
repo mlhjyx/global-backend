@@ -307,8 +307,7 @@ function leadCompanyOverview(
   };
 }
 
-/** The newest intent + company signals behind "why now", at most {@link MAX_SIGNALS}, shared with the weekly report. */
-export function leadSignals(
+function collectLeadSignals(
   attributes: unknown,
   companySignals?: readonly LeadPackageCompanySignal[],
   companyName?: string,
@@ -325,18 +324,31 @@ export function leadSignals(
       const url = isHttps(text(event.page_url)) ? (text(event.page_url) as string) : null;
       return [{ type, at, url }];
     });
-  const storedAndFallback = projectStoredAndFallbackSignals(attrs, companySignals, companyName);
+  return [...intentItems, ...projectStoredAndFallbackSignals(attrs, companySignals, companyName)];
+}
+
+function selectLeadSignals(signals: readonly LeadPackageSignalItem[]): readonly LeadPackageSignalItem[] {
   const seen = new Set<string>();
-  return [...intentItems, ...storedAndFallback]
+  return [...signals]
     .sort((left, right) => Date.parse(right.at) - Date.parse(left.at))
     .filter((signal) => {
-      const key = `${signal.type}\n${signal.url ?? ''}\n${signal.provider ?? ''}`;
+      const jobTitle = signal.type === 'JOB_POSTING' ? signal.title : undefined;
+      const key = `${signal.type}\n${signal.url ?? ''}\n${signal.provider ?? ''}\n${jobTitle ?? ''}`;
       if (seen.has(key)) return false;
       seen.add(key);
       return true;
     })
     .slice(0, MAX_SIGNALS)
     .map((signal) => Object.freeze(signal));
+}
+
+/** The newest intent + company signals behind "why now", at most {@link MAX_SIGNALS}, shared with the weekly report. */
+export function leadSignals(
+  attributes: unknown,
+  companySignals?: readonly LeadPackageCompanySignal[],
+  companyName?: string,
+): readonly LeadPackageSignalItem[] {
+  return selectLeadSignals(collectLeadSignals(attributes, companySignals, companyName));
 }
 
 function evidenceList(
@@ -396,12 +408,12 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
   const socialProfiles = input.omitSocials
     ? []
     : input.socialProfiles ?? extractCompanySocialProfiles(input.contactPoints, input.company.attributes);
-  const projectedSignals = leadSignals(attributes, input.companySignals, input.company.name);
+  const signals = collectLeadSignals(attributes, input.companySignals, input.company.name);
   const icebreakerSuggestions = input.omitSocials
     ? Object.freeze([])
     : buildSignalIcebreakers({
         companyName: input.company.name,
-        signals: projectedSignals,
+        signals,
       });
 
   return Object.freeze({
@@ -427,7 +439,7 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
     company_channels: Object.freeze(companyChannels),
     social_profiles: Object.freeze(socialProfiles),
     suggested_contact_path: suggestedContactPath(input.contactPoints),
-    signals: Object.freeze([...projectedSignals]),
+    signals: Object.freeze(selectLeadSignals(signals)),
     icebreakerSuggestions,
     scores: Object.freeze({
       fit: finite(scores.fit),

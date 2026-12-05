@@ -402,31 +402,26 @@ export function sanitizeOutreachTextForLanguage(
   return CJK_SCRIPT_RE.test(trimmed) ? fallback : trimmed;
 }
 
-function englishHookForSignal(signal: SignalIcebreakerSuggestion): string {
+function englishHookForSignal(signal: SignalIcebreakerSuggestion): string | null {
   const cleaned = signal.signalTitle
     .replace(STRIP_LINKEDIN_URL_RE, '')
     .replace(STRIP_LINKEDIN_PLACEHOLDER_RE, '')
     .replace(/\s+/gu, ' ')
     .trim();
-  if (cleaned && !CJK_SCRIPT_RE.test(cleaned)) {
-    return clipText(cleaned, 90);
-  }
+  const title = cleaned && !CJK_SCRIPT_RE.test(cleaned) ? clipText(cleaned, 90) : '';
   switch (signal.signalType) {
+    case 'JOB_POSTING':
+      return title ? `public recruitment information listing “${title}”` : 'your public recruitment information';
     case 'TENDER_AWARDED':
-      return 'your recent public tender award';
+      return title || 'a public award notice mentioning your company';
     case 'TENDER_PUBLISHED':
+      return title || 'a public tender notice associated with your company';
     case 'SOURCING_OPENED':
-      return 'your recent public sourcing update';
-    case 'HIRING_BUYING_ROLE':
-      return 'your open procurement and supply chain roles';
-    case 'HIRING_UP':
-      return 'your recent team expansion';
-    case 'AD_CAMPAIGN_ACTIVE':
-      return 'your active online product campaigns';
+      return title || 'public sourcing information associated with your company';
     case 'NEWS_MENTION':
-      return 'your recent company news';
+      return title || 'a public report mentioning your company';
     default:
-      return 'your recent website and product updates';
+      return null;
   }
 }
 
