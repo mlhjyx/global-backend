@@ -24,7 +24,6 @@
  */
 import type { PrismaClient } from '@prisma/client';
 import {
-  blindContactKeyCandidates,
   decryptPii,
   PII_PURPOSE,
 } from '../../compliance/pii-crypto';
@@ -52,7 +51,7 @@ import {
   canonicalizeSuppressionValue,
   companyMatchesSuppression,
 } from '../../discovery/suppression-value';
-import { contactSuppressionKeys } from '../../discovery/identity';
+import { frozenBinding, contactRowKey } from '../../discovery/contact-freeze';
 import { lockWorkspaceSuppressionPolicy } from '../../discovery/suppression-policy-lock';
 import { scoreEmailPoint } from './verification-policy';
 import type { EmailVerificationProvider } from './email-verification-provider';
@@ -99,7 +98,7 @@ async function selectCandidates(
     nextReverifyAt: Date | null;
     legalBasis: string | null;
     contact: {
-      fullName: string;
+      id: string;
       company: { name: string; domain: string | null; status: string; dedupeKey: string };
     };
   }>
@@ -122,7 +121,7 @@ async function selectCandidates(
       legalBasis: true,
       contact: {
         select: {
-          fullName: true,
+          id: true,
           company: { select: { name: true, domain: true, status: true, dedupeKey: true } },
         },
       },
@@ -344,15 +343,10 @@ export async function runReverifySweep(input: {
       }));
 
     let email: string;
-    let contactFullName: string;
     try {
       email = decryptPii(point.value, {
         workspaceId: point.workspaceId,
         purpose: PII_PURPOSE.CONTACT_POINT_VALUE,
-      });
-      contactFullName = decryptPii(point.contact.fullName, {
-        workspaceId: point.workspaceId,
-        purpose: PII_PURPOSE.CANONICAL_CONTACT_FULL_NAME,
       });
     } catch {
       console.warn(`跳过无法解密的点 ${point.id}（密钥/密文不匹配）`);
@@ -374,15 +368,7 @@ export async function runReverifySweep(input: {
     ): boolean => {
       const companySuppressed =
         company.status === 'SUPPRESSED' || companyMatchesSuppression(rows, company);
-      const personSuppressed = contactSuppressionKeys(contactFullName, company.dedupeKey)
-        .flatMap((key) =>
-          blindContactKeyCandidates(key, {
-            workspaceId: point.workspaceId,
-            purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY,
-          }),
-        )
-        .map((key) => key.toLowerCase())
-        .some((key) => sets.contactKeys.has(key));
+      const personSuppressed = frozenBinding(sets.contactKeys, point.workspaceId, [contactRowKey(point.contact.id)]);
       return (
         !canonicalEmail ||
         companySuppressed ||

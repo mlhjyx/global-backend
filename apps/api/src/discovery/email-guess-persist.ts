@@ -2,7 +2,6 @@ import { Prisma } from '@prisma/client';
 import { GuessResult } from './email-guesser';
 import { LawfulBasis } from './provider-contract';
 import {
-  blindContactKeyCandidates,
   encryptPii,
   encryptPiiCandidates,
   PII_PURPOSE,
@@ -12,7 +11,7 @@ import { currentWorkspacePiiContext } from '../compliance/pii-crypto.extension';
 import { companyMatchesSuppression, canonicalizeSuppressionValue, canonicalizeSuppressionValues,
 } from './suppression-value';
 import { lockWorkspaceSuppressionPolicy } from './suppression-policy-lock';
-import { contactSuppressionKeys } from './identity';
+import { frozenBinding, contactRowKey } from './contact-freeze';
 import {
   catchAllClassFromEmailVerdictDetail,
   catchAllFromVerdictDetail,
@@ -191,24 +190,14 @@ export async function persistGuessedEmail(
   const email = canonicalizeSuppressionValue('email', plan.email);
   const contact = await tx.canonicalContact.findUnique({
     where: { id: args.contactId },
-    select: { fullName: true, company: { select: { dedupeKey: true } } },
+    select: { id: true },
   });
   if (!contact) return { persisted: false, reason: 'suppressed' };
   const suppressedContactKeys = new Set(
     currentSuppressions.filter((row) => row.type === 'contact_key').map((row) => row.value.toLowerCase()),
   );
-  const contactKeys = contactSuppressionKeys(contact.fullName, contact.company.dedupeKey)
-    .flatMap((value) =>
-      blindContactKeyCandidates(value, {
-        workspaceId: args.workspaceId,
-        purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY,
-      }),
-    )
-    .map((value) => value.toLowerCase());
-  const suppressedDomains = canonicalizeSuppressionValues(
-    'domain',
-    currentSuppressions.filter((row) => row.type === 'domain').map((row) => row.value),
-  );
+  const suppressedDomains = canonicalizeSuppressionValues('domain',
+    currentSuppressions.filter(row => row.type === 'domain').map(row => row.value));
   const emailDomain = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
   const effectiveSuppressedEmails = new Set([
     ...args.suppressedEmails,
@@ -221,7 +210,7 @@ export async function persistGuessedEmail(
     !email ||
     effectiveSuppressedEmails.has(email) ||
     (!!emailDomain && suppressedDomains.has(emailDomain)) ||
-    contactKeys.some((value) => suppressedContactKeys.has(value))
+    frozenBinding(suppressedContactKeys, args.workspaceId, [contactRowKey(args.contactId)])
   ) {
     return { persisted: false, reason: 'suppressed' };
   }

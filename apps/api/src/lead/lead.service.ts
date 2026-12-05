@@ -36,8 +36,7 @@ import { coversCurrentSanctionsLists, loadSanctionsCoverage, recordSanctionsEvid
 import { loadSanctionsReview, lockSanctionsReview, reviewStateForScreen } from '../sanctions/sanctions-review-store';
 import { loadLeadPackageSanctions } from './lead-package-sanctions';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
-import { contactSuppressionKeys } from '../discovery/identity';
-import { blindContactKeyCandidates, PII_PURPOSE } from '../compliance/pii-crypto';
+import { frozenBinding, contactRowKey } from '../discovery/contact-freeze';
 import { isSyntheticDiscoveryProvenance } from '../discovery/evidence-license';
 import { collectProductReadPage } from '../discovery/product-read-pagination';
 import { isLeadScored, leadQueueBasis, summarizeLeadQueues, withQueueBasis } from './lead-queue-basis';
@@ -649,15 +648,7 @@ export class LeadService {
         const suppressedContactIds = new Set(
           company.contacts
             .filter((contact) => {
-              const personKeys = contactSuppressionKeys(contact.fullName, company.dedupeKey)
-                .flatMap((value) =>
-                  blindContactKeyCandidates(value, {
-                    workspaceId: ctx.workspaceId,
-                    purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY,
-                  }),
-                )
-                .map((value) => value.toLowerCase());
-              if (personKeys.some((value) => suppressedContactKeys.has(value))) return true;
+              if (frozenBinding(suppressedContactKeys, ctx.workspaceId, [contactRowKey(contact.id)])) return true;
               return contact.contactPoints.some((point) => {
                 if (point.type !== 'email') return false;
                 const email = canonicalizeSuppressionValue('email', point.value);

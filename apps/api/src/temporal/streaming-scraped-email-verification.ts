@@ -3,7 +3,6 @@ import { prioritizeVerificationEmails } from './streaming-email-priority';
 import type { PrismaClient } from '@prisma/client';
 import { cleanEmail } from '../acquisition/clean';
 import {
-  blindContactKeyCandidates,
   decryptPii,
   isEncryptedPii,
   PII_PURPOSE,
@@ -26,7 +25,7 @@ import {
   type VerificationEventVerdict,
 } from '../discovery/contact-point-verification-state';
 import { setEmailPointState } from '../discovery/contact-point-writer';
-import { contactSuppressionKeys } from '../discovery/identity';
+import { frozenBinding, contactRowKey } from '../discovery/contact-freeze';
 import type { LawfulBasis, LawfulBasisKind } from '../discovery/provider-contract';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import {
@@ -100,7 +99,7 @@ function isPointSuppressed(params: {
   readonly workspaceId: string;
   readonly canonicalEmail: string | null;
   readonly domain: string | null;
-  readonly contactFullName: string;
+  readonly contactId: string;
   readonly company: {
     readonly name: string;
     readonly domain: string | null;
@@ -112,15 +111,7 @@ function isPointSuppressed(params: {
   const sets = buildSuppressionSets(params.rows);
   const companySuppressed =
     params.company.status === 'SUPPRESSED' || companyMatchesSuppression(params.rows, params.company);
-  const personSuppressed = contactSuppressionKeys(params.contactFullName, params.company.dedupeKey)
-    .flatMap((key) =>
-      blindContactKeyCandidates(key, {
-        workspaceId: params.workspaceId,
-        purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY,
-      }),
-    )
-    .map((key) => key.toLowerCase())
-    .some((key) => sets.contactKeys.has(key));
+  const personSuppressed = frozenBinding(sets.contactKeys, params.workspaceId, [contactRowKey(params.contactId)]);
   return (
     !params.canonicalEmail ||
     companySuppressed ||
@@ -360,7 +351,6 @@ export async function verifyDirectlyScrapedCompanyEmails(
 
   for (const point of candidates) {
     const email = point.value;
-    const contactFullName = point.contact.fullName;
     const canonicalEmail = canonicalizeSuppressionValue('email', email);
     const hashValueSeed = canonicalEmail ?? email.trim().toLowerCase();
 
@@ -418,7 +408,7 @@ export async function verifyDirectlyScrapedCompanyEmails(
       workspaceId: input.workspaceId,
       canonicalEmail,
       domain,
-      contactFullName,
+      contactId: point.contactId,
       company,
       rows: suppressionRows,
     });
@@ -560,7 +550,7 @@ export async function verifyDirectlyScrapedCompanyEmails(
           workspaceId: input.workspaceId,
           canonicalEmail,
           domain,
-          contactFullName,
+          contactId: point.contactId,
           company,
           rows: freshRows,
         })

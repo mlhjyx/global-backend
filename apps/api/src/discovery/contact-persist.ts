@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { cleanDiscoveredContactTitle } from './providers/team-context-title';
 import { Prisma } from '@prisma/client';
 import { contactIdentity, contactSuppressionKeys, declinedContactIdentity } from './identity';
@@ -9,6 +10,7 @@ import {
   blindContactKeyCandidates,
   PII_PURPOSE,
 } from '../compliance/pii-crypto';
+import { frozenBinding, contactRowKey } from './contact-freeze';
 import { scheduleArticle14NoticeInTransaction } from '../compliance/article14-lia.service';
 import { cleanEmail } from '../acquisition/clean';
 import { classifyContactEmail } from './contact-classifier';
@@ -160,17 +162,8 @@ export async function persistDiscoveredContacts(
       skippedSuppressed += 1;
       continue;
     }
-    // person-level 禁联复检（公司域内、email-独立键**变体集**，与冻结所写同源）：换邮箱/无邮箱/**跨源不同拼写**
-    //（变音丢弃/德语 ASCII/分解 Unicode/"Surname,Given" 语序）再现，任一变体命中禁联表即拦下。
-    const personKeys = contactSuppressionKeys(c.fullName, args.company.dedupeKey)
-      .flatMap((k) =>
-        blindContactKeyCandidates(k, {
-          workspaceId: args.workspaceId,
-          purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY,
-        }),
-      )
-      .map((k) => k.toLowerCase());
-    if (personKeys.some((k) => suppressedContactKeys.has(k))) {
+    const keys = contactSuppressionKeys(c, args.company.id, args.adapterKey);
+    if (frozenBinding(suppressedContactKeys, args.workspaceId, keys)) {
       skippedSuppressed += 1;
       continue;
     }
@@ -190,7 +183,7 @@ export async function persistDiscoveredContacts(
     }
     const contactId = hit
       ? await mergeIntoContact(tx, args, c, hit)
-      : await createContact(tx, args, c, email, ambiguous);
+      : await createUnfrozenContact(tx, args, c, email, ambiguous, suppressedContactKeys.size > 0);
 
     // 身份源须声明署名义务许可（CH=OGL-UK-3.0…）；未声明的正式源回退 licensed。
     const evidenceLicense = resolveEvidenceLicense(c.license, args.adapterKey);
@@ -321,7 +314,7 @@ export async function persistDiscoveredContacts(
       email: email ?? storedInference,
       personalData: c.personalData,
     });
-    if (hit) merged += 1;
+    if (hit?.contactId === contactId) merged += 1;
     else created += 1;
   }
   return { created, merged, skippedSuppressed, skippedInvalid };
@@ -521,6 +514,7 @@ async function mergeIntoContact(
   hit: PersonResolveHit,
 ): Promise<string> {
   const contactId = hit.contactId;
+  if (await rowFrozen(tx, args.workspaceId, contactId)) return preserveFrozenNamesake(tx, args, c);
   const existing = await tx.canonicalContact.findUnique({
     where: { id: contactId },
     select: { title: true, seniority: true, department: true },
@@ -551,4 +545,43 @@ async function mergeIntoContact(
     },
   });
   return contactId;
+}
+
+// The input has already cleared the strong re-entry gate. Legacy resolution or
+// a legacy dedupe key can still point at a currently frozen namesake.
+async function rowFrozen(tx: Prisma.TransactionClient, workspaceId: string, id: string): Promise<boolean> {
+  const values = blindContactKeyCandidates(contactRowKey(id), {
+    workspaceId, purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY,
+  }).map(v => v.toLowerCase());
+  return !!await tx.suppressionRecord.findFirst({
+    where: { workspaceId, type: 'contact_key', value: { in: values } }, select: { id: true },
+  });
+}
+
+async function preserveFrozenNamesake(tx: Prisma.TransactionClient, args: PersistDiscoveredContactsArgs,
+  c: ProviderContactRecord): Promise<string> {
+  const row = await tx.canonicalContact.create({data: {
+    workspaceId: args.workspaceId, companyId: args.company.id, fullName: c.fullName,
+    dedupeKey: blindContactKey(randomUUID(), {workspaceId: args.workspaceId, purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY}),
+    title: c.title, department: c.department, seniority: c.seniority,
+  }, select: { id: true }});
+  await tx.fieldEvidence.create({data: {
+    workspaceId: args.workspaceId, entityType: 'contact', entityId: row.id, field: 'identity.review',
+    value: { status: 'PENDING', reason: 'FROZEN_NAMESAKE' }, providerKey: args.adapterKey,
+    license: resolveEvidenceLicense(c.license, args.adapterKey), allowedActions: [], dataClass: 'red',
+  }});
+  return row.id;
+}
+
+async function createUnfrozenContact(tx: Prisma.TransactionClient, args: PersistDiscoveredContactsArgs,
+  c: ProviderContactRecord, email: string | undefined, ambiguous: boolean, hasFreezes: boolean): Promise<string> {
+  if (hasFreezes) {
+    const [row] = await tx.$queryRaw<{ active: boolean }[]>`SELECT EXISTS (
+      SELECT FROM deletion_request r JOIN canonical_contact cc ON cc.id = r.subject_id AND cc.workspace_id = r.workspace_id
+      WHERE r.workspace_id = ${args.workspaceId}::uuid AND cc.company_id = ${args.company.id}::uuid
+        AND r.subject_type = 'contact' AND r.status IN ('FROZEN', 'ERASING', 'FAILED')
+    ) AS active`;
+    if (row?.active) return preserveFrozenNamesake(tx, args, c);
+  }
+  return createContact(tx, args, c, email, ambiguous);
 }

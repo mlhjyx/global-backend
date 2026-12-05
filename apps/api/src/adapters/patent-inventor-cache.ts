@@ -17,6 +17,7 @@
  *
  * 纯逻辑（{@link buildSyntheticRecords}）与 I/O（{@link readPatentCache} / {@link refreshPatentCache}）分离，便于测试。
  */
+import { createHash } from 'node:crypto';
 import { Prisma, type PrismaClient } from '@prisma/client';
 import {
   PatentRecord,
@@ -511,7 +512,8 @@ export async function refreshPatentCache(deps: PatentRefreshDeps): Promise<Paten
       return {
         ...e,
         nameKey: inventorBlindKey(e.r.inventorName),
-        matchKeys,
+        matchKeys: matchKeys.map(key => 'scoped:v1:' + createHash('sha256')
+          .update([e.r.assigneeName, e.country, key].join('\x1f')).digest('hex')),
       };
     });
 

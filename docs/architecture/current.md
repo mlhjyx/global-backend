@@ -85,3 +85,11 @@ API 与客户 Worker 共用同一份不可变 OCI 镜像，编排定义见 [infr
 API、客户 Worker 和 Relay 各自向 `runtime_process_lease` 写心跳租约；`/api/v1/health/ready`（见 [runtime-readiness.service.ts](../../apps/api/src/health/runtime-readiness.service.ts)）统一核对迁移版本、制品一致、Worker 与 Relay 租约、Temporal、PostgreSQL、Redis、MinIO、模型网关和 JWKS。依赖失效时，Worker 按 [worker-shutdown-policy.ts](../../apps/api/src/runtime/worker-shutdown-policy.ts) 停止取活并有界排空。
 
 镜像发布与宿主切换见 [CI 与镜像发布](../backend/ci-merge-automation.md)，开发期单工作空间源码调试 Worker 见 [开发快速通道](../backend/dev-fast-lane.md)，原生 Temporal 配置见 [客户 Temporal 运维](../../infra/temporal-platform/runbook.md)。
+
+### 联系人删除请求与姓名待核
+
+冻结和擦除在同一工作空间的政策锁内按申请的联系人 ID 定位，取得公司行锁后重新读取关联。扩展范围限同一公司的可信注册处人员 ID，或核验有效且有人工独占归属证据的联系方式。独占证据使用 `identity.point_ownership`，复核记录绑定确切的联系人和点位 ID，包含有效截止时间及工单引用。共享或冲突的点位不能作为扩展依据。普通发现、猜测、再验证及线索展示按精确主体冻结键判断。
+
+仅与姓名相似的联系人，以及同一申请人和国别下仅姓名相符的专利缓存，进入 `deletion_binding_review`。队列只存删除请求、候选种类和行 UUID，由数据库运维身份受限读取。工作空间应用只能写入本空间的候选。复核人员核对来源后，对已确认的其他主体按其 ID 办理。独立真人继续保留自己的记录。专利缓存现有字段无法证明个人归属。公司主体 DSR 另按申请人原名、确切国别和缓存键处理，并用公司范围内的墓碑防止刷新重建。
+
+迁移保留原有墓碑和回执。旧 `contact_key` 与旧专利姓名墓碑不再参与姓名匹配。发布或恢复历史备份前只读清点这两类旧键及 `platform_contact_tombstone`；平台旧键未记录类型，非空时须结合原始受理工单复核。没有强证据的保留为受限历史，不能从盲键反推姓名，也不能批量改写为新主体。已确认的精确禁联与独占联系人绑定继续生效。

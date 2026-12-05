@@ -3,8 +3,10 @@ import { ApplicationFailure } from '@temporalio/activity';
 import { PrismaService } from '../prisma/prisma.service';
 import { decryptPii, isEncryptedPii, PII_PURPOSE } from '../compliance/pii-crypto';
 import { erasePlatformContacts } from '../compliance/platform-contact-erasure';
+import { loadCompanyPeople, otherCompanyClaimsChannel, verifiedChannels, type PersonalChannel } from '../discovery/person-binding';
+import { companyChannelKey, companyRegistryKey, contactRowKey } from '../discovery/contact-freeze';
 import { inventorErasureKeys } from '../adapters/patent-inventor-cache';
-import { buildSuppressionEntries, selectReconcileStragglerIds } from '../compliance/deletion-plan';
+import { buildSuppressionEntries, subjectBindings } from '../compliance/deletion-plan';
 import {
   DELETION_RULE_VERSION,
   buildDeletionCompletedPayload,
@@ -58,16 +60,14 @@ const PATENT_ERASURE_BATCH_SIZE = 256;
 
 async function erasePatentInventorCacheInBatches(
   tx: Prisma.TransactionClient,
+  requestId: string,
   erasureKeys: readonly string[],
 ): Promise<number> {
   let deleted = 0;
   for (let offset = 0; offset < erasureKeys.length; offset += PATENT_ERASURE_BATCH_SIZE) {
     const batch = erasureKeys.slice(offset, offset + PATENT_ERASURE_BATCH_SIZE);
-    await tx.$queryRaw(
-      Prisma.sql`SELECT public.record_patent_inventor_tombstones_v1(${batch}::text[])`,
-    );
     const purged = await tx.$queryRaw<Array<{ deleted: number | bigint }>>(
-      Prisma.sql`SELECT public.purge_patent_inventor_cache_by_keys_v1(${batch}::text[]) AS deleted`,
+      Prisma.sql`SELECT public.purge_company_patent_names_v2(${requestId}::uuid, ${batch}::text[]) AS deleted`,
     );
     deleted += Number(purged[0]?.deleted ?? 0);
   }
@@ -156,21 +156,27 @@ export function createDeletionActivities(deps: {
         return prisma.withWorkspace(input.workspaceId, (tx) => eraseSellerDocumentCleanup(tx, input, located, sellerDocuments));
       }
       return prisma.withWorkspace(input.workspaceId, async (tx) => {
+        if (located.subjectType !== input.subjectType || located.subjectId !== input.subjectId ||
+            (input.subjectType === 'contact' && located.companyIdsToSuppress.length) ||
+            located.companyIdsToSuppress.some(id => id !== input.subjectId)) {
+          throw new Error('DSR_SUBJECT_BINDING_MISMATCH');
+        }
         // Fixed global lock order: policy advisory lock -> company/contact rows -> suppression facts.
         await lockWorkspaceSuppressionPolicy(tx, input.workspaceId);
         // 幂等 CAS：FROZEN → ERASING。已擦除过（≠FROZEN）→ 取**擦除时刻持久化的真实 stats** 返回，跳过全部
         // 删除/发事件副作用（Temporal 重试不重复擦除）。stats 未持久化则回退快照计数（合法的空/0）。
         const moved = await tx.deletionRequest.updateMany({
-          where: { id: input.deletionRequestId, status: 'FROZEN' },
+          where: { id: input.deletionRequestId, workspaceId: input.workspaceId, subjectId: input.subjectId, subjectType: input.subjectType, status: 'FROZEN' },
           data: { status: 'ERASING' },
         });
         if (moved.count === 0) {
           const req = await tx.deletionRequest.findUnique({
-            where: { id: input.deletionRequestId },
+            where: { id: input.deletionRequestId, subjectId: input.subjectId, subjectType: input.subjectType },
             select: { stats: true },
           });
+          if (!req) throw new Error('DSR_SUBJECT_BINDING_MISMATCH');
           return (
-            parsePersistedErasureStats(req?.stats).counts ??
+            parsePersistedErasureStats(req.stats).counts ??
             countsFromLocated(located)
           );
         }
@@ -184,36 +190,23 @@ export function createDeletionActivities(deps: {
             located.companyIdsToSuppress.map((id) => Prisma.sql`${id}::uuid`))}) FOR UPDATE`;
         }
 
-        // 待硬删的联系人集（连同当前 contactPoints 一并重查，供真实计数 + 冻结后新增邮箱补写禁联）：
-        //  · company 主体：擦除时刻**全量重查**（捕获冻结后并发发现的漏网联系人，保证 Art.17 完整）；
-        //  · contact 主体：不封停公司（不标 SUPPRESSED），但同样对属主公司取**瞬时 FOR UPDATE 排空并发插入**
-        //    后，按 person-key + createdAt **有界对账**把「冻结提交 contact_key 前抢跑新建的重物化同人行」纳入
-        //    擦除集——收口 PR #80 复审 CONFIRMED 的残留并发窗口（见 deletion-art17-residual-window.md）。
-        const reconciledContactIds = located.companyIdsToSuppress.length
-          ? null
-          : located.contactIds.length
-            ? await reconcileContactSubjectEraseIds(tx, input, located)
-            : null;
-        const eraseTargetWhere: Prisma.CanonicalContactWhereInput | null = located.companyIdsToSuppress.length
+        const isCompany = input.subjectType === 'company';
+        const binding = !isCompany && located.contactIds.length
+          ? await locatePersonBinding(tx, input)
+          : null;
+        const eraseTargetWhere: Prisma.CanonicalContactWhereInput = isCompany
           ? { companyId: { in: located.companyIdsToSuppress } }
-          : reconciledContactIds && reconciledContactIds.length
-            ? { id: { in: reconciledContactIds } }
-            : null;
-        const eraseContacts = eraseTargetWhere
-          ? await tx.canonicalContact.findMany({
-              where: eraseTargetWhere,
-              select: {
-                id: true, fullName: true, companyId: true,
-                contactPoints: { select: { type: true, value: true } },
-              },
-            })
-          : [];
+          : { id: { in: binding?.erase ?? [input.subjectId] } };
+        const eraseContacts = await tx.canonicalContact.findMany({
+          where: eraseTargetWhere,
+          select: { id: true, fullName: true, companyId: true, contactPoints: { select: { type: true, value: true } } },
+        });
         const eraseContactIds = eraseContacts.map((c) => c.id);
         const companyIds = [...new Set(eraseContacts.map((contact) => contact.companyId))];
         const eraseCompanies = companyIds.length
           ? await tx.canonicalCompany.findMany({
               where: { workspaceId: input.workspaceId, id: { in: companyIds } },
-              select: { id: true, domain: true },
+              select: { id: true, name: true, country: true, domain: true },
             })
           : [];
         const companyDomains = new Map(eraseCompanies.map(({ id, domain }) => [id, domain]));
@@ -221,7 +214,7 @@ export function createDeletionActivities(deps: {
         // Codex P1「Suppress emails added after the freeze step」：从**擦除时刻**联系人的当前邮箱补写
         // suppression（冻结后才挂上、快照未见的邮箱），级联删前先固化禁联——防发现/猜测路径日后重建或再触达。
         // upsert 幂等，与冻结所写取并集。
-        const lateEmails = eraseContacts.flatMap((c) =>
+        const lateEmails = binding?.emails ?? (isCompany ? eraseContacts.flatMap((c) =>
           c.contactPoints
             .filter((p) => p.type === 'email')
             .map((p) =>
@@ -232,8 +225,8 @@ export function createDeletionActivities(deps: {
                   })
                 : p.value,
             ),
-        );
-        if (lateEmails.length) {
+        ) : []);
+        if (lateEmails.length || binding) {
           await upsertSuppressionEntries(
             tx,
             input.workspaceId,
@@ -241,6 +234,7 @@ export function createDeletionActivities(deps: {
               workspaceId: input.workspaceId,
               subjectType: 'contact',
               emails: lateEmails,
+              bindingKeys: binding?.keys,
             }),
           );
         }
@@ -279,7 +273,7 @@ export function createDeletionActivities(deps: {
           contactPointsErased += companyChannels.count;
         }
 
-        const platformIdentities = eraseContacts.map(({ fullName, companyId, contactPoints }) => {
+        const platformIdentities = isCompany ? eraseContacts.map(({ fullName, companyId, contactPoints }) => {
           const name = fullName && isEncryptedPii(fullName) ? decryptPii(fullName, {
             workspaceId: input.workspaceId,
             purpose: PII_PURPOSE.CANONICAL_CONTACT_FULL_NAME,
@@ -294,21 +288,28 @@ export function createDeletionActivities(deps: {
                 purpose: PII_PURPOSE.CONTACT_POINT_VALUE,
               }) : value),
           };
-        });
-        await erasePlatformContacts(tx, [{ emails: lateEmails }, ...platformIdentities]);
+        }) : [];
+        await erasePlatformContacts(tx, [{ emails: lateEmails, phones: binding?.channels.filter(p => p.type === 'phone').map(p => p.value) }, ...platformIdentities]);
 
-        // 🔴 Art.17 扫描面（scale-safe #89）：平台级专利发明人缓存（patent_inventor_cache，无 RLS/无 workspace）
-        //   按被擦除人**盲键**命中并删。inventorErasureKeys(fullName) 走 personNameKeyVariants（over-suppress 方向：
-        //   宁过删缓存也不漏——缓存可 TTL 内重新预热，误删他人同名缓存行只是让其下次刷新重建，无数据主体权利损害）。
-        //   缓存键仅按人名（无公司绑定），故同名不同公司行也一并删——Art.17 安全侧。fullName 经 PII 扩展读路径已解密。
-        const erasureKeys = [...new Set(eraseContacts.flatMap((c) => inventorErasureKeys(c.fullName)))];
-        if (erasureKeys.length) {
-          // 🔴 P2-5（Codex PR #93）：**先写持久墓碑**（按盲键，over-suppress 变体集同 delete）——令周更刷新
-          //   upsert 前查墓碑跳过，防 DSR 完成后同一 assignee 从 BigQuery 再拉回被擦除人 PII 重物化（Art.17 持久性）。
-          //   即便当前无缓存行（下面 deleteMany count=0），墓碑仍挡**未来**的重物化。
-          //   🔴 墓碑只存不可逆盲键，绝无明文名（PII 最小化）。app_user 对两张平台表仅 SELECT，
-          //   通过窄 SECURITY DEFINER RPC（单批上限 256 键）受控写入墓碑与清理缓存。
-          patentCacheErased = await erasePatentInventorCacheInBatches(tx, erasureKeys);
+        const erasureKeys = [...new Set(eraseContacts.flatMap(c => inventorErasureKeys(c.fullName)))];
+        if (isCompany && erasureKeys.length) {
+          patentCacheErased = await erasePatentInventorCacheInBatches(tx, input.deletionRequestId, erasureKeys);
+        } else if (binding) {
+          // Patent rows have no person identifier. Only queue a possible match
+          // within the same exact assignee and country; never erase by name.
+          const company = eraseCompanies[0];
+          const patentRows = company?.country && erasureKeys.length ? await tx.patentInventorCache.findMany({
+            where: { assigneeNameRaw: company.name, assigneeCountry: company.country.toLowerCase(),
+              inventorNameKey: { in: erasureKeys } }, select: { id: true },
+          }) : [];
+          const reviews = [
+            ...binding.review.map(candidateId => ({ candidateType: 'contact', candidateId })),
+            ...patentRows.map(({ id }) => ({ candidateType: 'patent_inventor_cache', candidateId: id })),
+          ];
+          if (reviews.length) await tx.deletionBindingReview.createMany({
+            data: reviews.map(row => ({ ...row, workspaceId: input.workspaceId, requestId: input.deletionRequestId })),
+            skipDuplicates: true,
+          });
         }
 
         // PR-B（2026-11-08）：租户缓存表按 workspace 全量擦除（隐私保守方向）。
@@ -356,6 +357,7 @@ export function createDeletionActivities(deps: {
             : undefined;
         const persistedStats = {
           ...counts,
+          ruleVersion: DELETION_RULE_VERSION,
           ...(erasedContactRefs !== undefined ? { erasedContactRefs } : {}),
         };
         // 同 tx 持久化真实计数（stats），供 completeDeletion 忠实取用——即便 complete 后续失败、人工重跑时
@@ -388,6 +390,10 @@ export function createDeletionActivities(deps: {
         // stats 未持久化 = 擦除尚未发生，回退 located（此时应为合法的空/0）。
         const { counts: persisted, erasedContactRefs: persistedContactRefs } =
           parsePersistedErasureStats(req.stats);
+        // Historical ERASING/FAILED requests completed by the new worker keep the
+        // rule version actually used in their already committed erase transaction.
+        const ruleVersion = req.stats && typeof req.stats === 'object' && !Array.isArray(req.stats) &&
+          req.stats.ruleVersion === DELETION_RULE_VERSION ? DELETION_RULE_VERSION : 'art17-erasure-v1';
         const counts = persisted ?? countsFromLocated(located);
         const erasedContactRefs =
           input.subjectType === 'company'
@@ -431,7 +437,7 @@ export function createDeletionActivities(deps: {
             companiesSuppressed: counts.companiesSuppressed,
             leadsRescoreRequested: counts.leadsRescoreRequested,
             patentCacheErased: counts.patentCacheErased ?? 0,
-            ruleVersion: DELETION_RULE_VERSION,
+            ruleVersion,
           },
         });
 
@@ -441,6 +447,7 @@ export function createDeletionActivities(deps: {
           subjectType: input.subjectType as 'contact' | 'company',
           subjectId: input.subjectId,
           counts,
+          ruleVersion,
           erasedAt,
           ...(erasedContactRefs !== undefined ? { erasedContactRefs } : {}),
         });
@@ -854,65 +861,26 @@ async function upsertSuppressionEntries(
   }
 }
 
-/**
- * Art.17 contact 主体擦除集的**排空 + 有界对账**（收口 PR #80 复审 CONFIRMED 残留并发窗口，
- * 见 docs/implementation-records/deletion-art17-residual-window.md）。仅 contact 主体调用（此时
- * located.contactIds=[冻结快照单一 id]、companyIdsToSuppress 为空）。返回 = 原始件 ∪ 重物化同人漏网件。
- *
- * 1) 读原始件（首次真擦除时尚在；已删=幂等重跑）拿 fullName + 属主公司；已删则回退快照 id（deleteMany 命中 0）。
- * 2) 对属主公司取**瞬时 FOR UPDATE**（不标 SUPPRESSED，不封停公司发现）——与并发插入 persist 的 FK
- *    FOR KEY SHARE / 显式 FOR SHARE 互斥，建立 happens-before：本锁到手即所有竞态 persist 已提交、其
- *    「冻结提交 contact_key 前抢跑新建」的重物化行已可见。
- * 3) 候选 = 同公司、DSR 受理（deletion_request.createdAt）后新建、非原始件；按 person-key（与创建闸同构）
- *    有界对账挑出重物化同人行。🔴 createdAt 过滤只触碰 DSR 受理后新建的行，先存的同名另一真人绝不入选。
- */
-async function reconcileContactSubjectEraseIds(
-  tx: Prisma.TransactionClient,
-  input: DeletionWorkflowInput,
-  located: LocatedErasureTargets,
-): Promise<string[]> {
-  const originalId = located.contactIds[0];
-  const original = await tx.canonicalContact.findUnique({
-    where: { id: originalId },
-    select: {
-      id: true,
-      fullName: true,
-      companyId: true,
-      company: { select: { dedupeKey: true } },
-    },
+/** Called under the workspace suppression lock. Re-read after the company row
+ * lock so completed concurrent inserts participate in the decision. */
+async function locatePersonBinding(tx: Prisma.TransactionClient, input: DeletionWorkflowInput) {
+  const anchor = await tx.canonicalContact.findUnique({
+    where: { id: input.subjectId }, select: { companyId: true },
   });
-  // 原始件已不在：Temporal 重跑的幂等由前面 moved.count===0 早返回守（不会走到这里）；此分支守的是
-  // **并发跨主体删除**（如同公司的 company 主体擦除先删到该行）——回退快照 id（后续 deleteMany 命中 0，安全）。
-  if (!original) return located.contactIds;
-
-  // 排空锚点：属主公司行 FOR UPDATE（仅锁不改状态；$queryRaw 不经读路径解密，无需 PII）
-  await tx.$queryRaw`SELECT id FROM canonical_company WHERE id = ${original.companyId}::uuid FOR UPDATE`;
-
-  const req = await tx.deletionRequest.findUnique({
-    where: { id: input.deletionRequestId },
-    select: { createdAt: true },
-  });
-  if (!req) return [originalId];
-
-  const companyKey = original.company.dedupeKey;
-  // 候选走扩展 client → fullName 读路径解密为明文（供 person-key 变体集计算）
-  const candidates = await tx.canonicalContact.findMany({
-    where: {
-      companyId: original.companyId,
-      id: { not: originalId },
-      createdAt: { gte: req.createdAt },
-    },
-    select: { id: true, fullName: true, createdAt: true },
-  });
-  // 被擦除人明文名 → contactSuppressionKeys 变体集（与冻结/创建闸同构），与候选变体集有交集且 createdAt>=受理即入选。
-  const stragglers = selectReconcileStragglerIds({
-    workspaceId: input.workspaceId,
-    erasedName: original.fullName,
-    companyKey,
-    since: req.createdAt,
-    candidates,
-  });
-  return [originalId, ...stragglers];
+  if (!anchor) return null;
+  await tx.$queryRaw`SELECT id FROM canonical_company WHERE id = ${anchor.companyId}::uuid FOR UPDATE`;
+  const people = await loadCompanyPeople(tx, input.workspaceId, anchor.companyId);
+  const original = people.find(p => p.id === input.subjectId);
+  if (!original) return null;
+  const shared: PersonalChannel[] = [];
+  for (const point of verifiedChannels(original)) {
+    if (await otherCompanyClaimsChannel(tx, input.workspaceId, anchor.companyId, point)) shared.push(point);
+  }
+  const binding = subjectBindings(original, people, shared);
+  return { ...binding, emails: binding.channels.filter(p => p.type === 'email').map(p => p.value), keys: [
+    ...binding.channels.filter(p => p.type !== 'email').map(p => companyChannelKey(anchor.companyId, p)),
+    ...binding.erase.map(contactRowKey), ...binding.sourceIds.map(id => companyRegistryKey(anchor.companyId, id)),
+  ] };
 }
 
 /** 受影响的 ACTIVE ICP（对该公司持有 Lead 的 ICP）——重评分目标；非 ACTIVE 的 ICP 排除（scoreCandidates 要求 ACTIVE）。 */
@@ -956,23 +924,10 @@ async function locateInTransaction(
   if (input.subjectType === 'contact') {
     const contact = await tx.canonicalContact.findUnique({
       where: { id: input.subjectId },
-      include: {
-        contactPoints: true,
-        company: { select: { dedupeKey: true } },
-      },
+      include: { contactPoints: true },
     });
     if (!contact) return { located: base, suppressionEntries: [] };
-    // contactPoints.value 已由 piiExtension 在读路径解密；仅当绕过扩展残留密文时二次解密。
-    const emails = contact.contactPoints
-      .filter((p) => p.type === 'email')
-      .map((p) =>
-        isEncryptedPii(p.value)
-          ? decryptPii(p.value, {
-              workspaceId: input.workspaceId,
-              purpose: PII_PURPOSE.CONTACT_POINT_VALUE,
-            })
-          : p.value,
-      );
+    const binding = await locatePersonBinding(tx, input);
     const fieldEvidenceCount = await tx.fieldEvidence.count({
       where: { entityType: 'contact', entityId: input.subjectId },
     });
@@ -985,14 +940,11 @@ async function locateInTransaction(
         fieldEvidenceCount,
         affectedIcpIds,
       },
-      // contactName + companyKey → 写 person-level 禁联键（Codex P1「Add a person-level suppression」）：
-      // 擦除后该具名人即便换邮箱/无邮箱再被发现，也命中禁联而不重建。fullName 经 PII 扩展读路径解密为明文。
       suppressionEntries: buildSuppressionEntries({
         workspaceId: input.workspaceId,
         subjectType: 'contact',
-        emails,
-        contactName: contact.fullName,
-        companyKey: contact.company.dedupeKey,
+        emails: binding?.emails ?? [],
+        bindingKeys: binding?.keys ?? [contactRowKey(contact.id)],
       }),
     };
   }

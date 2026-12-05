@@ -1,5 +1,4 @@
 import type { Prisma } from '@prisma/client';
-import { blindContactKeyCandidates, PII_PURPOSE } from '../compliance/pii-crypto';
 import {
   filterReachableCompanyChannels,
   extractCompanySocialProfiles,
@@ -9,7 +8,7 @@ import {
   type LeadPackageSocialProfile,
 } from '../discovery/company-channels';
 import { contactPointHostSuppressed, reachableCompanyContactPoints } from '../discovery/company-contact-points';
-import { contactSuppressionKeys } from '../discovery/identity';
+import { frozenBinding, contactRowKey } from '../discovery/contact-freeze';
 import { isPlaceholderContact } from '../discovery/providers/contact-quality-filter';
 import {
   canonicalizeSuppressionValue,
@@ -40,7 +39,7 @@ type PersonalPoint = {
   emailType: string | null;
   verificationState: string;
 };
-type Contact = { companyId: string; fullName: string; title: string | null; contactPoints: PersonalPoint[] };
+type Contact = { id: string; companyId: string; fullName: string; title: string | null; contactPoints: PersonalPoint[] };
 type CompanyPoint = { kind: string; value: string; status: string };
 interface LeadChannelView {
   contactPoints: CompanyPoint[];
@@ -85,7 +84,7 @@ export async function loadLeadChannelViews(
     (await tx.canonicalContact.findMany({
       where: { companyId: { in: companyIds } },
       select: {
-        companyId: true,
+        id: true, companyId: true,
         fullName: true,
         title: true,
         contactPoints: {
@@ -218,12 +217,7 @@ export async function loadLeadChannelViews(
         ? []
         : persons.filter(
             (c) =>
-              (!blockedKeys.size ||
-                !contactSuppressionKeys(c.fullName, company.dedupeKey)
-                  .flatMap((key) =>
-                    blindContactKeyCandidates(key, { workspaceId, purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY }),
-                  )
-                  .some((key) => blockedKeys.has(key.toLowerCase()))) &&
+              !frozenBinding(blockedKeys, workspaceId, [contactRowKey(c.id)]) &&
               !c.contactPoints.some((p) => p.type === 'email' && !permitsEmail(p.value)),
           );
       const personPoints = canReadPersonal
