@@ -26,28 +26,49 @@ export async function loadLeadPackageSanctions(
   company: { id: string; version: number },
 ): Promise<LeadPackageSanctions> {
   const prior = await loadSanctionsReview(tx, workspaceId, company.id);
-  if (prior && storedScreeningBlocks(prior)) {
-    return {
-      status: packageSanctionsStatus(prior),
-      screened_at: prior.screenedAt.toISOString(),
-      list_versions: stringMap(prior.listVersions),
-    };
-  }
-
   const delivery = await tx.outboxEvent.findFirst({
     where: { workspaceId, aggregateType: 'Lead', aggregateId: leadId, eventType: 'LeadQualified' },
     orderBy: { id: 'desc' },
-    select: { payload: true, occurredAt: true },
+    select: { eventId: true, payload: true, occurredAt: true },
   });
   const historical = qualifiedDeliveryCompany(delivery?.payload, leadId) === company.id
     ? jsonObject(jsonObject(delivery?.payload)?.sanctions_screening)
     : null;
   const date = typeof historical?.screened_at === 'string' ? isoOrNull(historical.screened_at) : null;
   const versions = stringMap(historical?.list_versions);
-  const historicalClear = historical?.status === 'clear' && date && delivery &&
-    Date.parse(date) <= delivery.occurredAt.getTime() + 60_000 && hasThreeSanctionsLists(versions)
-    ? { historical_clear: { screened_at: date, list_versions: versions } }
-    : {};
+  let history: Pick<LeadPackageSanctions, 'historical_clear' | 'historical_false_positive'> = {};
+  if (historical?.status === 'clear' && date && delivery &&
+      Math.abs(Date.parse(date) - delivery.occurredAt.getTime()) <= 60_000 && hasThreeSanctionsLists(versions)) {
+    // Only the accept receipt describes the original decision; backfill receipts describe a later screening.
+    const receipt = await tx.sanctionsScreeningEvidence.findUnique({
+      where: {
+        workspaceId_executionKey: { workspaceId, executionKey: `accept:${delivery.eventId}` },
+        deliveryEventId: delivery.eventId,
+        leadId,
+        canonicalCompanyId: company.id,
+      },
+      select: { outcome: true, matches: true, ruleVersion: true },
+    });
+    const matches = matchesFromJson(receipt?.matches);
+    if (receipt?.outcome === 'potential_match' && matches.length > 0) {
+      history = { historical_false_positive: {
+        screened_at: date,
+        list_versions: versions,
+        rule_version: receipt.ruleVersion,
+        matches: matches.map(({ sourceKey, externalId }) => ({ source_key: sourceKey, external_id: externalId })),
+      } };
+    } else if (receipt?.outcome === 'clear' || (!receipt && prior?.reviewState !== 'cleared_false_positive')) {
+      history = { historical_clear: { screened_at: date, list_versions: versions } };
+    }
+  }
+  if (prior && storedScreeningBlocks(prior)) {
+    return {
+      ...history,
+      status: packageSanctionsStatus(prior),
+      screened_at: prior.screenedAt.toISOString(),
+      list_versions: stringMap(prior.listVersions),
+    };
+  }
 
   const evidence = await tx.sanctionsScreeningEvidence.findFirst({
     where: {
@@ -59,14 +80,14 @@ export async function loadLeadPackageSanctions(
     const matches = matchesFromJson(evidence.matches);
     const reviewedClear = evidence.outcome === 'potential_match' && matches.length > 0 &&
       reviewStateForScreen(prior, { matches }) === 'cleared_false_positive';
-    const status = evidence.outcome === 'clear' ? 'clear' : reviewedClear ? 'cleared_false_positive' : 'not_screened';
-    if (status !== 'not_screened') return {
-      ...historicalClear,
+    const status = evidence.outcome === 'clear' ? 'clear' : reviewedClear ? 'cleared_false_positive' : 'potential_match';
+    return {
+      ...history,
       status,
       screened_at: evidence.screenedAt.toISOString(),
       list_versions: stringMap(evidence.listVersions),
       rule_version: evidence.ruleVersion,
     };
   }
-  return { ...historicalClear, status: 'not_screened', screened_at: null };
+  return { ...history, status: 'not_screened', screened_at: null };
 }

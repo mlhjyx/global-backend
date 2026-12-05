@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { dirname, isAbsolute, join } from 'node:path';
 import { Logger } from '@nestjs/common';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { emptyRescreenCounts, isUuid, rescreenDeliveries, type RescreenScope } from '../src/sanctions/sanctions-rescreen-deliveries';
@@ -8,7 +9,12 @@ const USAGE = 'Usage: node --import tsx scripts/rescreen-delivered-buyers.mts (-
 const MAX_DELIVERIES = 200;
 
 function parseManifest(path: string): RescreenScope[] {
-  const raw: unknown = JSON.parse(readFileSync(path, 'utf8'));
+  const resolved = realpathSync(path);
+  for (let parent = dirname(resolved); ; parent = dirname(parent)) {
+    if (existsSync(join(parent, '.git'))) throw new Error('INVALID_MANIFEST');
+    if (parent === dirname(parent)) break;
+  }
+  const raw: unknown = JSON.parse(readFileSync(resolved, 'utf8'));
   if (!Array.isArray(raw) || !raw.length || raw.length > MAX_DELIVERIES) throw new Error('INVALID_MANIFEST');
   const workspaces = new Set<string>();
   const events = new Set<string>();
@@ -35,7 +41,7 @@ async function main(): Promise<number> {
   const mode = args.find((arg) => arg === '--dry-run' || arg === '--execute');
   const batchId = args.find((arg) => arg.startsWith('--batch='))?.slice('--batch='.length);
   const path = args.find((arg) => arg.startsWith('--manifest='))?.slice('--manifest='.length);
-  if (args.length !== 3 || !mode || !isUuid(batchId) || !path?.startsWith('/') || !process.env.APP_DATABASE_URL) {
+  if (args.length !== 3 || !mode || !isUuid(batchId) || !path || !isAbsolute(path) || !process.env.APP_DATABASE_URL) {
     console.error(USAGE);
     return 2;
   }

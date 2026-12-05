@@ -15,17 +15,19 @@ export function hasThreeSanctionsLists(versions: Record<string, string>): boolea
   return SANCTIONS_SOURCE_SEEDS.every(({ key }) => Boolean(versions[key]));
 }
 
-/** Each source must be current. A recent refresh of one source gives no assurance about the other two. */
-export async function loadSanctionsWatermarks(
-  tx: Pick<Prisma.TransactionClient, 'sanctionsSource'>,
-): Promise<Record<string, string> | null> {
+export async function loadSanctionsCoverage(tx: Pick<Prisma.TransactionClient, 'sanctionsSource'>) {
   const sources = await tx.sanctionsSource.findMany({
     where: { status: 'ENABLED' },
     select: { key: true, lastFetchStatus: true, lastRefreshedAt: true },
   });
-  return currentSanctionsWatermarks(sources, new Date());
+  return { active: sources.length > 0, watermarks: currentSanctionsWatermarks(sources, new Date()) };
 }
 
+export async function loadSanctionsWatermarks(tx: Pick<Prisma.TransactionClient, 'sanctionsSource'>) {
+  return (await loadSanctionsCoverage(tx)).watermarks;
+}
+
+/** Each source must be current. A recent refresh of one source gives no assurance about the other two. */
 export function currentSanctionsWatermarks(
   sources: readonly SanctionsSourceFreshnessRow[],
   now: Date,
@@ -53,18 +55,19 @@ export function coversCurrentSanctionsLists(
     Object.entries(current).every(([key, value]) => versions[key] && watermarks[key] === value);
 }
 
-/** A retried Qualify run shares a receipt unless its screening inputs changed. */
+/** Retries and periodic sweeps share a receipt for the same screening input. */
 export function qualifySanctionsExecutionKey(
-  runId: string, leadId: string, companyVersion: number, screen: CompletedScreen,
+  leadId: string, companyVersion: number, screen: CompletedScreen,
 ): string {
   const input = [
     companyVersion,
     screen.ruleVersion,
+    screen.stale,
     Object.entries(screen.listVersions).sort(),
     Object.entries(screen.listWatermarks).sort(),
   ];
   const revision = createHash('sha256').update(JSON.stringify(input)).digest('hex');
-  return `qualify:${runId}:${leadId}:${revision}`;
+  return `qualify:${leadId}:${revision}`;
 }
 
 export async function recordSanctionsEvidence(

@@ -32,7 +32,7 @@ import {
 } from '../discovery/suppression-value';
 import { storageRightsContextForLead } from '../compliance/data-rights.context';
 import { SanctionsScreeningService, storedScreeningBlocks } from '../sanctions/sanctions-screening.service';
-import { coversCurrentSanctionsLists, loadSanctionsWatermarks, recordSanctionsEvidence } from '../sanctions/sanctions-evidence';
+import { coversCurrentSanctionsLists, loadSanctionsCoverage, recordSanctionsEvidence } from '../sanctions/sanctions-evidence';
 import { loadSanctionsReview, lockSanctionsReview, reviewStateForScreen } from '../sanctions/sanctions-review-store';
 import { loadLeadPackageSanctions } from './lead-package-sanctions';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
@@ -167,13 +167,14 @@ export class LeadService {
       includeUnjudged?: boolean;
     },
   ) {
+    const includeUnjudged = opts.includeUnjudged || opts.queue === 'sanctions_hold';
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       return collectProductReadPage({
         limit: opts.limit,
         cursor: opts.cursor,
         fetchBatch: (cursor, take) =>
           tx.lead.findMany({
-            where: buildLeadListWhere(opts),
+            where: buildLeadListWhere({ ...opts, includeUnjudged }),
             take,
             ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
             // nulls last：fit 门先建的 Lead 尚无分（totalScore=null），PG 默认 DESC NULLS FIRST 会把
@@ -182,7 +183,7 @@ export class LeadService {
             include: { decisions: REJECT_DECISION_PROBE },
           }),
         projectProductRows: async (rows) => {
-          const visible = filterVisibleLeadRows(rows, opts.includeUnjudged);
+          const visible = filterVisibleLeadRows(rows, includeUnjudged);
           // 附公司摘要（跨表查询而非 include：lead 与 canonical 无 Prisma relation）
           const companies = await tx.canonicalCompany.findMany({
             where: { id: { in: visible.map((lead) => lead.canonicalCompanyId) } },
@@ -712,47 +713,31 @@ export class LeadService {
           };
         }
 
-        // 🔴 ch08 §3.1.12 制裁陈旧门（decide 不可绕）：名单 > SANCTIONS_LIST_MAX_AGE_DAYS（默认 7 天）
-        // 或任一 ENABLED 源 FAILED 时，筛查不得自动放行——交棒直接拒绝（SANCTIONS_LIST_STALE），
-        // 处置 = 先刷新名单（RUNBOOK「制裁刷新与陈旧处置」），刷新后本门自动恢复。
-        const listFreshness =
-          typeof this.sanctions.listFreshness === 'function'
-            ? await this.sanctions.listFreshness()
-            : undefined;
-        if (listFreshness?.active && listFreshness.stale) {
-          if (refreshRunId) return withQueueBasis(lead, false);
-          throw new ConflictException({
-            error: {
-              code: 'SANCTIONS_LIST_STALE',
-              message:
-                'sanctions list is stale — refresh required before handoff (fifth gate)',
-              details: {
-                ageDays: listFreshness.ageDays,
-                maxAgeDays: listFreshness.maxAgeDays,
-                blockAgeDays: listFreshness.blockAgeDays,
-                blocked: listFreshness.blocked,
-                sources: listFreshness.sources,
-              },
-            },
-          });
-        }
-
-        // 🔴 第五门制裁筛查硬 re-check（decide 不可绕的终极安全网）：live 重筛（catch 名单自 qualify 后的更新）
-        // + reconcile 既有复核态。命中且未被人工清（open/confirmed）→ 抛 SANCTIONS_HOLD_UNRESOLVED，
-        // **回滚整个 decide、绝不建/发快照**（绝不把被制裁公司交付客户）。未启用(DISABLED)→ not_screened、不拦。
-        const screen = this.sanctions.screen(effectiveCompany.name, effectiveCompany.country);
-        // 🔴 持久化命中（qualify 写）**独立于 live 索引新鲜度**读取——闭合跨进程 fail-open 窗口（复审 #1）：
-        // 即便 live screen 因 API 索引空/陈旧/构建失败返 not_screened，只要库里有未清的命中就硬拦。
+        const coverage = await loadSanctionsCoverage(tx);
+        const screen = coverage.active ? this.sanctions.screen(effectiveCompany.name, effectiveCompany.country) : null;
+        const currentScreen = screen && screen.status !== 'not_screened' && coversCurrentSanctionsLists({
+          listStale: screen.stale, listVersions: screen.listVersions, listWatermarks: screen.listWatermarks,
+        }, coverage.watermarks) ? screen : null;
+        // A stored, unresolved hit still blocks with the screening gate disabled or the index out of date.
         const prior = await loadSanctionsReview(tx, ctx.workspaceId, effectiveCompany.id);
         const priorBlocking = storedScreeningBlocks(prior);
-        const liveBlocking = screen.status === 'potential_match' &&
-          reviewStateForScreen(prior, screen) !== 'cleared_false_positive';
+        const liveBlocking = currentScreen?.status === 'potential_match' &&
+          reviewStateForScreen(prior, currentScreen) !== 'cleared_false_positive';
         if (priorBlocking || liveBlocking) {
           if (refreshRunId) return withQueueBasis(lead, false);
           throw new ConflictException({
             error: {
               code: 'SANCTIONS_HOLD_UNRESOLVED',
               message: 'sanctions screening hit — handoff blocked pending human review (fifth gate)',
+            },
+          });
+        }
+        if (coverage.active && !currentScreen) {
+          if (refreshRunId) return withQueueBasis(lead, false);
+          throw new ConflictException({
+            error: {
+              code: 'SANCTIONS_LIST_STALE',
+              message: 'sanctions lists or their screening index are not current; retry after the refresh',
             },
           });
         }
@@ -836,9 +821,6 @@ export class LeadService {
           evidenceRows,
         );
         const { allowedUrls, proofs } = await loadCompanyOverviewPublication(tx, ctx.workspaceId, effectiveCompany);
-        const currentScreen = screen.status !== 'not_screened' && coversCurrentSanctionsLists({
-          listStale: screen.stale, listVersions: screen.listVersions, listWatermarks: screen.listWatermarks,
-        }, await loadSanctionsWatermarks(tx)) ? screen : null;
         const sanctionsScreening = currentScreen
           ? { status: 'clear' as const, screenedAt: currentScreen.screenedAt.toISOString(), listVersions: currentScreen.listVersions }
           : { status: 'not_screened' as const, screenedAt: null, listVersions: {} };
@@ -852,7 +834,7 @@ export class LeadService {
           allowedCompanyWebsiteUrls: allowedUrls,
           evidence: [...proofs, ...deliveryEvidence],
           sanctions: {
-            status: sanctionsScreening.status,
+            status: currentScreen?.status === 'potential_match' ? 'cleared_false_positive' : sanctionsScreening.status,
             screened_at: sanctionsScreening.screenedAt,
           },
           validUntil: computeValidUntil(evidence, effectiveCompany.attributes, manufacturerProofExpiresAt),
@@ -881,7 +863,7 @@ export class LeadService {
             payload: snapshot as unknown as Prisma.InputJsonValue,
           },
         });
-        if (screen.status !== 'not_screened') {
+        if (currentScreen) {
           await recordSanctionsEvidence(tx, {
             workspaceId: ctx.workspaceId,
             executionKey: `accept:${accepted.eventId}`,
@@ -889,7 +871,7 @@ export class LeadService {
             canonicalCompanyId: effectiveCompany.id,
             companyVersion: effectiveCompany.version,
             deliveryEventId: accepted.eventId,
-          }, screen);
+          }, currentScreen);
         }
       }
       if (action === 'reject') await persistDecision();
@@ -916,15 +898,17 @@ export class LeadService {
    * reject 裁决」的条数——评分阶段自己也写 REJECTED，只凭状态分不出人工拒绝。
    */
   queueSummary(ctx: RequestContext, icpId: string, includeUnjudged?: boolean) {
-    const judgedFilter = judgedLeadWhereFilter(includeUnjudged);
+    const reviewable = includeUnjudged ? {} : {
+      OR: [judgedLeadWhereFilter(), { queue: 'sanctions_hold' }],
+    };
     return this.prisma.withWorkspace(ctx.workspaceId, async (tx) => {
       const rows = await tx.lead.groupBy({
         by: ['queue', 'status'],
-        where: { icpId, ...judgedFilter },
+        where: { icpId, ...reviewable },
         _count: { _all: true, totalScore: true },
       });
       const humanRejected = await tx.lead.aggregate({
-        where: { icpId, status: 'REJECTED', ...judgedFilter, decisions: { some: { action: 'reject' } } },
+        where: { icpId, status: 'REJECTED', ...reviewable, decisions: { some: { action: 'reject' } } },
         _count: { _all: true, totalScore: true },
       });
       return summarizeLeadQueues(rows, humanRejected._count);
@@ -934,7 +918,7 @@ export class LeadService {
   /**
    * 制裁筛查复核裁决（第五门人审）：`cleared_false_positive`（误报——回落正常队列，reconcile 抑制复发）
    * 或 `confirmed_true_hit`（真命中——留 sanctions_hold，永不交付）。按 lead 找公司最新筛查结果更新复核态。
-   * 误报清白 → 该公司**全部**被 hold 的 lead 回落 needs_review（下次 qualify 重评据 reconcile 不再 hold）。
+   * 误报解除后，已交付线索回到推荐队列；其余线索保留拒绝状态或回到待审。
    */
   async reviewSanctions(
     ctx: RequestContext,
@@ -979,12 +963,19 @@ export class LeadService {
         },
       });
       if (decision === 'cleared_false_positive') {
+        const held = { workspaceId: ctx.workspaceId, canonicalCompanyId: lead.canonicalCompanyId, queue: 'sanctions_hold' };
+        const delivered = { in: ['QUALIFIED', 'CONTACTED', 'CONVERTED'] } satisfies Prisma.EnumLeadStatusFilter;
         await tx.lead.updateMany({
-          where: {
-            canonicalCompanyId: lead.canonicalCompanyId,
-            queue: 'sanctions_hold',
-          },
-          data: { queue: 'needs_review' },
+          where: { ...held, status: delivered },
+          data: { queue: 'recommended', version: { increment: 1 } },
+        });
+        await tx.lead.updateMany({
+          where: { ...held, status: 'REJECTED', decisions: { some: { action: 'reject' } } },
+          data: { queue: 'rejected', version: { increment: 1 } },
+        });
+        await tx.lead.updateMany({
+          where: { ...held, status: { not: 'SUPPRESSED' } },
+          data: { queue: 'needs_review', version: { increment: 1 } },
         });
       }
       return { leadId, reviewState: decision };

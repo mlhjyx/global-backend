@@ -65,10 +65,11 @@ export async function rescreenDeliveries(
     deliveries.push({ eventId: event.eventId, leadId: event.aggregateId });
     buyers.set(companyId, deliveries);
   }
-  counts.buyers = buyers.size;
   counts.ineligibleDeliveries = counts.requestedDeliveries - [...buyers.values()].flat().length;
   if (counts.ineligibleDeliveries) return counts;
+  counts.buyers = buyers.size;
 
+  const quarantinedByIcp = new Map<string, number>();
   for (const [companyId, deliveries] of [...buyers].sort(([a], [b]) => a.localeCompare(b))) {
     if (execute) await lockSanctionsReview(tx, scope.workspaceId, companyId);
     const targets = deliveries.map((delivery) => ({
@@ -114,9 +115,8 @@ export async function rescreenDeliveries(
 
     const prior = await loadSanctionsReview(tx, scope.workspaceId, companyId);
     const reviewState = reviewStateForScreen(prior, screen);
-    if (storedScreeningBlocks(prior) || (screen.status === 'potential_match' && reviewState !== 'cleared_false_positive')) {
-      counts.blockedByReview++;
-    }
+    const blocked = storedScreeningBlocks(prior) || (screen.status === 'potential_match' && reviewState !== 'cleared_false_positive');
+    if (blocked) counts.blockedByReview++;
     if (screen.status === 'clear') counts.clear++;
     else counts.potentialMatch++;
 
@@ -139,6 +139,34 @@ export async function rescreenDeliveries(
     if (screen.status === 'potential_match') {
       await recordSanctionsHit(tx, scope.workspaceId, company, screen, reviewState, null);
     }
+    if (blocked) {
+      // Keep the delivery milestone and put all this buyer's actionable leads in the review queue.
+      const quarantined = await tx.lead.updateManyAndReturn({
+        where: {
+          workspaceId: scope.workspaceId,
+          canonicalCompanyId: companyId,
+          status: { not: 'SUPPRESSED' },
+          queue: { notIn: ['suppressed', 'sanctions_hold'] },
+        },
+        data: { queue: 'sanctions_hold', version: { increment: 1 } },
+        select: { icpId: true },
+      });
+      for (const { icpId } of quarantined) {
+        quarantinedByIcp.set(icpId, (quarantinedByIcp.get(icpId) ?? 0) + 1);
+      }
+    }
+  }
+  // SaaS uses this event to notify operations and invalidate the queues. Count only new holds.
+  for (const [icpId, holds] of quarantinedByIcp) {
+    await tx.outboxEvent.create({
+      data: {
+        workspaceId: scope.workspaceId,
+        eventType: 'LeadsScored',
+        aggregateType: 'ICP',
+        aggregateId: icpId,
+        payload: { scored: 0, queues: { recommended: 0, needs_review: 0, rejected: 0, suppressed: 0, sanctions_hold: holds } },
+      },
+    });
   }
   return counts;
 }

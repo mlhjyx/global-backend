@@ -186,8 +186,8 @@ export interface LeadQualifiedSnapshotInput {
   manufacturerProofExpiresAt?: string | null;
   /**
    * 制裁筛查结论（第五门）：调用方（lead.service.decide）在 accept 时对公司 screen 后传入。
-   * status=clear（无命中）| not_screened（门未启用）。命中(potential_match)时 decide 已抛 SANCTIONS_HOLD_UNRESOLVED、
-   * 根本到不了这里。缺省 not_screened（旧调用方/测试非破坏）。
+   * clear 表示筛查后允许交付（无命中或人工排除误报，以同事务筛查凭据区分）。
+   * 未启用筛查门或旧调用方未接入时为 not_screened。
    */
   sanctionsScreening?: {
     status: 'clear' | 'not_screened';

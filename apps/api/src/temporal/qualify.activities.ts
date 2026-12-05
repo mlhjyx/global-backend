@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import type { CustomerCommand } from './customer-command';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
 import type { LeadService } from '../lead/lead.service';
@@ -172,7 +171,6 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
           ? await deps.sanctionsScreening.listFreshness()
           : undefined;
 
-      const screeningRun = args.runRef ?? (target ? args.discoveryRunId : undefined) ?? randomUUID();
       let cursor: string | undefined;
       let scored = 0;
       let batchNo = 0;
@@ -278,6 +276,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
               select: {
                 id: true,
                 status: true,
+                queue: true,
                 version: true,
                 fitVerdict: true,
                 fitReasons: true,
@@ -297,10 +296,12 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
             const screen = screens.get(c.id);
             let sanctionsHold = storedScreeningBlocks(storedHitByCompany.get(c.id));
             let screenReviewState: ReturnType<typeof reviewStateForScreen> = 'open';
+            let hadBlockingReview = false;
             if (screen?.status === 'potential_match') {
               await lockSanctionsReview(tx, args.workspaceId, c.id);
               const prior = await loadSanctionsReview(tx, args.workspaceId, c.id);
               screenReviewState = reviewStateForScreen(prior, screen);
+              hadBlockingReview = storedScreeningBlocks(prior);
               sanctionsHold = screenReviewState !== 'cleared_false_positive';
             }
 
@@ -363,10 +364,13 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
               scoreDetail: scoreDetail as unknown as Prisma.InputJsonValue,
               scoredAt,
             };
+            const finalQueue = sanctionsHold && queue === 'sanctions_hold' && existing?.queue !== 'suppressed'
+              ? { queue }
+              : {};
             const scoredLead = existing
               ? await tx.lead.update({
                   where: { id: existing.id, version: existing.version },
-                  data: { ...scoreFields, ...(humanFinal ? {} : { status, queue }), version: { increment: 1 } },
+                  data: { ...scoreFields, ...(humanFinal ? finalQueue : { status, queue }), version: { increment: 1 } },
                   select: { id: true },
                 })
               : await tx.lead.create({
@@ -377,12 +381,12 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
             if (screen && screen.status !== 'not_screened') {
               const recorded = await recordSanctionsEvidence(tx, {
                 workspaceId: args.workspaceId,
-                executionKey: qualifySanctionsExecutionKey(screeningRun, scoredLead.id, c.version, screen),
+                executionKey: qualifySanctionsExecutionKey(scoredLead.id, c.version, screen),
                 leadId: scoredLead.id,
                 canonicalCompanyId: c.id,
                 companyVersion: c.version,
               }, screen);
-              if (recorded && screen.status === 'potential_match') {
+              if (screen.status === 'potential_match' && (recorded || !hadBlockingReview)) {
                 await recordSanctionsHit(tx, args.workspaceId, c, screen, screenReviewState, freshness?.ageDays ?? null);
               }
             }

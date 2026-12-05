@@ -10,6 +10,8 @@ import { Prisma } from '@prisma/client';
 import { RequestContext } from '../auth/request-context';
 import { getTask } from '../ai-tasks/task-registry';
 import { PrismaService } from '../prisma/prisma.service';
+import { loadSanctionsReview } from '../sanctions/sanctions-review-store';
+import { storedScreeningBlocks } from '../sanctions/sanctions-screening.service';
 import { ModelGateway } from '../model-gateway/model-gateway';
 import { LangfuseRuntimeTelemetryService } from '../model-runtime';
 import { executeStructuredTaskWithRuntime } from '../model-runtime/structured-task-runtime-bridge';
@@ -120,6 +122,15 @@ export class OutreachDraftService {
         },
       });
       if (!lead) return null;
+      if (lead.queue === 'sanctions_hold' ||
+          storedScreeningBlocks(await loadSanctionsReview(tx, ctx.workspaceId, lead.canonicalCompanyId))) {
+        throw new ConflictException({
+          error: {
+            code: 'SANCTIONS_HOLD_UNRESOLVED',
+            message: 'sanctions screening hit — outreach blocked pending human review',
+          },
+        });
+      }
       const icp = await tx.icpDefinition.findUnique({
         where: { id: lead.icpId },
         select: { companyId: true },

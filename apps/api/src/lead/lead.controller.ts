@@ -233,18 +233,36 @@ const LEAD_PACKAGE_SCHEMA = {
         status: {
           type: 'string',
           enum: ['clear', 'cleared_false_positive', 'not_screened', 'potential_match', 'confirmed_true_hit'],
-          description: 'Current verification. not_screened also covers missing or expired current evidence. A historical clear is reported separately.',
+          description: 'Current verification. not_screened also covers missing or expired current evidence. The decision at delivery is reported separately.',
         },
         screened_at: { type: 'string', nullable: true, format: 'date-time' },
         list_versions: { type: 'object', additionalProperties: { type: 'string' } },
         rule_version: { type: 'string' },
         historical_clear: {
           type: 'object',
-          description: 'Company screening recorded at delivery, independent of current verification.',
+          description: 'The company screening found no match at delivery, independent of current verification.',
           required: ['screened_at', 'list_versions'],
           properties: {
             screened_at: { type: 'string', format: 'date-time' },
             list_versions: { type: 'object', additionalProperties: { type: 'string' } },
+          },
+        },
+        historical_false_positive: {
+          type: 'object',
+          description: 'A human cleared the company matches at delivery. These list entries are independent of current verification.',
+          required: ['screened_at', 'list_versions', 'rule_version', 'matches'],
+          properties: {
+            screened_at: { type: 'string', format: 'date-time' },
+            list_versions: { type: 'object', additionalProperties: { type: 'string' } },
+            rule_version: { type: 'string' },
+            matches: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['source_key', 'external_id'],
+                properties: { source_key: { type: 'string' }, external_id: { type: 'string' } },
+              },
+            },
           },
         },
       },

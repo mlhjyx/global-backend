@@ -98,6 +98,12 @@ export interface LeadPackageSanctions {
     readonly screened_at: string;
     readonly list_versions: Readonly<Record<string, string>>;
   };
+  readonly historical_false_positive?: {
+    readonly screened_at: string;
+    readonly list_versions: Readonly<Record<string, string>>;
+    readonly rule_version: string;
+    readonly matches: readonly { readonly source_key: string; readonly external_id: string }[];
+  };
 }
 
 export interface LeadPackageInput {
