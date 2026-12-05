@@ -16,9 +16,18 @@ export interface RateLimitSpec {
   concurrency: number;
 }
 
+/** Assigned by the server-side caller for a lookup blocking L1. */
+export type RateLimitPriority = 'domain_lookup';
+
 export interface RateLimitStore {
   configure(toolId: string, rps: number, concurrency: number): void | Promise<void>;
-  acquire(toolId: string, nowMs?: number, workspaceId?: string, signal?: AbortSignal): Promise<() => void | Promise<void>>;
+  acquire(
+    toolId: string,
+    nowMs?: number,
+    workspaceId?: string,
+    signal?: AbortSignal,
+    priority?: RateLimitPriority,
+  ): Promise<() => void | Promise<void>>;
   respectDomainDelay(domain: string, delayMs: number, nowMs?: number, signal?: AbortSignal): Promise<void>;
 }
 

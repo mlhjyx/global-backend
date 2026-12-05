@@ -354,11 +354,16 @@ export class ToolBroker implements ExecutionBroker {
 
     const discovery = currentDiscoveryV3OperationScope(ctx);
     if (discovery) {
+      const signal = toolId === 'searxng.search'
+        ? ctx.signal ? AbortSignal.any([ctx.signal, discovery.signal]) : discovery.signal
+        : undefined;
       return invokeDiscoveryV3Tool({
         scope: discovery, context: ctx, tool, request: input,
         artifactSchema: workspaceSubjectBoundArtifactSchema(tool),
         artifactExecution: this.deps.discoveryV3ArtifactExecution,
-        acquireLimit: () => this.limiter.acquire(toolId, now(), ctx.workspaceId),
+        acquireLimit: () => this.limiter.acquire(
+          toolId, now(), ctx.workspaceId, signal, ctx.rateLimitPriority,
+        ),
         releaseLimit: (release) => this.releaseLimiterSafely(release),
         authorizeSource: () => this.assertSourceAdmission(tool, input, ctx, now, started),
         project: (result) => this.projectToolDurableResult(tool, result),
@@ -506,7 +511,9 @@ export class ToolBroker implements ExecutionBroker {
         if (toolId === 'searxng.search') ctx.onDomainLookupPhase?.('brokerQueue');
         release = await observeAcquisitionCall(
           'queue', toolId,
-          () => waitForContactSourceSlot(() => this.limiter.acquire(toolId, now(), ctx.workspaceId, ctx.signal)),
+          () => waitForContactSourceSlot(() => this.limiter.acquire(
+            toolId, now(), ctx.workspaceId, ctx.signal, ctx.rateLimitPriority,
+          )),
           { signal: ctx.signal, domain: observationDomain(domain) },
         );
         if (toolId === 'searxng.search' && !ctx.signal?.aborted) ctx.onDomainLookupPhase?.('local');

@@ -76,6 +76,8 @@ export interface ComplianceMeta {
 
 /** 执行上下文——由 Broker 注入，工具只读取，不自造。 */
 export interface ToolContext {
+  /** Server-owned queue class for a lookup blocking L1. Never read from tool input. */
+  readonly rateLimitPriority?: import('../execution-limits/rate-limiter').RateLimitPriority;
   /** Activity-local instrumentation for strict L1 website discovery. */
   onDomainLookupPhase?: import('../runtime/domain-lookup-timing').ObserveDomainLookupPhase;
   /** Optional additional URL restriction for evidence gathered in a workspace. */
