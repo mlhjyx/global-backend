@@ -109,6 +109,7 @@ import {
 } from "../runtime/worker-dependency-admission";
 import { startWorkerDependencyHeartbeat } from "../runtime/worker-dependency-heartbeat";
 import { startDiscoveryProviderResultRetention } from "../discovery/discovery-provider-result-retention";
+import { startImportedBuyerRawRowRetention } from "../compliance/imported-buyer-raw-row-retention";
 import { startHttpCacheMaintenance } from "../runtime/http-cache-maintenance";
 import {
   configureLlmResultCache,
@@ -307,7 +308,8 @@ async function main(): Promise<void> {
   });
   // 专用受限跨租户扫描/维护连接（CUSTOMER_WORKER_OPS_DATABASE_URL → runtime_customer_worker_ops，
   // NOSUPERUSER NOBYPASSRLS）：仅覆盖 ExternalIntent /
-  // ContactReverify / ContactWeeklyReport / MeasurementRollup；绝不持有 superuser 或 outbox/budget 权限。
+  // ContactReverify / ContactWeeklyReport / MeasurementRollup / 历史买家 CSV 回收；
+  // 绝不持有 superuser 或 outbox/budget 权限。
   // 租户数据读写仍走 withWorkspace（app_user）。
   const workerOpsCheck = inspectScopedDatabaseUrl(
     "CUSTOMER_WORKER_OPS_DATABASE_URL",
@@ -636,6 +638,7 @@ async function main(): Promise<void> {
   const runPromise = worker.run();
   workerShutdown.markRunning();
   const stopProviderResultRetention = startDiscoveryProviderResultRetention(prisma);
+  const stopImportedBuyerRawRowRetention = startImportedBuyerRawRowRetention(workerOpsDb);
   try {
     await runPromise;
   } finally {
@@ -645,6 +648,7 @@ async function main(): Promise<void> {
     const exitDeadline = armWorkerExitDeadline(undefined, undefined, exitCodeAfterDrain);
     leaseLostExitDeadline?.clear();
     stopProviderResultRetention();
+    stopImportedBuyerRawRowRetention();
     await controlledSignals.stop();
     stopCredentialBinding();
     machine.client.close();

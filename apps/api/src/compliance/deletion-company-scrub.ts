@@ -21,6 +21,7 @@ export function scrubCanonicalCompanyAttributes(
  *    company via the narrow `SECURITY DEFINER` RPC (keeping `app_user`'s
  *    append-only `INSERT, SELECT` table grant intact).
  * 3. Deletes any legacy `dataClass = 'red'` `field_evidence` rows on `company`.
+ * 4. Clears legacy CSV payloads attached to the company by canonical ID.
  */
 export async function eraseCompanyPiiArtifactsInTransaction(
   tx: Prisma.TransactionClient,
@@ -69,6 +70,15 @@ export async function eraseCompanyPiiArtifactsInTransaction(
       entityId: { in: companyIds },
       dataClass: 'red',
     },
+  });
+
+  await tx.importedBuyer.updateMany({
+    where: {
+      workspaceId: args.workspaceId,
+      canonicalCompanyId: { in: companyIds },
+      rawRow: { not: Prisma.DbNull },
+    },
+    data: { rawRow: Prisma.DbNull },
   });
 }
 
