@@ -1,3 +1,4 @@
+import { EgressBlockedError } from './url-guard';
 import { createHash } from 'node:crypto';
 import {
   decodeJsonBytes,
@@ -173,15 +174,6 @@ export interface FetchPdfViaDoclingOptions {
   };
 }
 
-function isCrossOrigin(initialUrl: string, finalUrl: string | undefined): boolean {
-  if (!finalUrl) return false;
-  try {
-    return new URL(initialUrl).origin !== new URL(finalUrl).origin;
-  } catch {
-    return true;
-  }
-}
-
 /**
  * Downloads a public PDF URL through guarded SSRF-pinned HTTP and extracts Markdown via Docling.
  * Fatal egress/authorization/robots errors propagate fail-closed; network/HTTP/Docling failures
@@ -201,24 +193,19 @@ export async function fetchPdfViaDocling(
       },
       timeoutMs: PDF_HTTP_DOWNLOAD_TIMEOUT_MS,
       maxBytes: PDF_HTTP_MAX_BYTES,
-      maxRedirects: PDF_HTTP_MAX_REDIRECTS,
+      maxRedirects: options.checkRedirectAllowed ? PDF_HTTP_MAX_REDIRECTS : 0,
     },
-    options.hooks
-      ? {
-          signal: options.hooks.signal,
-          authorizeExternalAction: options.hooks.authorizeExternalAction,
-          beforePhysicalWire: options.hooks.beforePhysicalWire,
-        }
-      : undefined,
+    {
+      beforeRedirect: async next => {
+        if (await options.checkRedirectAllowed?.(next)) return;
+        options.onRobotsRedirectBlocked?.(next);
+        throw new EgressBlockedError('pdf_redirect_denied');
+      },
+      signal: options.hooks?.signal,
+      authorizeExternalAction: options.hooks?.authorizeExternalAction,
+      beforePhysicalWire: options.hooks?.beforePhysicalWire,
+    },
   );
-  if (
-    options.checkRedirectAllowed &&
-    isCrossOrigin(url, res.finalUrl) &&
-    !(await options.checkRedirectAllowed(res.finalUrl))
-  ) {
-    if (options.onRobotsRedirectBlocked) options.onRobotsRedirectBlocked(res.finalUrl);
-    return null;
-  }
   if (res.status < 200 || res.status >= 300 || res.body.byteLength === 0) return null;
   const contentType = res.headers['content-type'] ?? null;
   if (!isPdfHttpResponse(res.finalUrl || url, contentType, res.body)) return null;

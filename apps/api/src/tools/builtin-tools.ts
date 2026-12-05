@@ -1,5 +1,6 @@
 import { recordAcquisitionCacheUse } from "../runtime/acquisition-call-observation";
-import { setTimeout as delay } from 'node:timers/promises';
+import { PublicHttpScope } from '../adapters/public-http-pool';
+import { canonicalPageUrl, evidenceRenderEnabled, RENDER_REASON } from '../adapters/static-page-evidence';
 import { snippetBusinessTerms } from '../discovery/streaming/search-summary';
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 import { cfRenderEmailGuard } from '../discovery/impressum/cf-render-email-guard';
@@ -47,6 +48,7 @@ import {
 import { isPdfDocumentUrl } from "../adapters/pdf-url-guard";
 import {
   fetchPageHttpFirst,
+  readAdmittedPage,
   freshCachedPage,
   HTTP_FIRST_TIMEOUT_MS,
   httpFirstParserVersion,
@@ -100,7 +102,7 @@ export function readCrawl4aiFetchLimits(env: NodeJS.ProcessEnv = process.env): {
   };
 }
 
-/** HTTP-first 抓取开关：默认 on；只有显式 `off` 才回纯渲染（回落方向安全）。 */
+/** Static cache optimisation. Even with it off, rendering requires an admitted JS shell. */
 export function httpFirstEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return (env.HTTP_FIRST_FETCH ?? "on").trim().toLowerCase() !== "off";
 }
@@ -111,12 +113,6 @@ export function httpFirstEnabled(env: NodeJS.ProcessEnv = process.env): boolean 
  */
 export function urlContentCacheEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   return (env.URL_CONTENT_CACHE ?? "on").trim().toLowerCase() !== "off";
-}
-
-/** 渲染 429 一次重试前的等待（env CRAWLER_429_RETRY_DELAY_MS，默认 1s）。 */
-function render429RetryDelayMs(env: NodeJS.ProcessEnv = process.env): number {
-  const parsed = Number(env.CRAWLER_429_RETRY_DELAY_MS ?? "");
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : 1_000;
 }
 
 function boundedCrawl4aiFetchChars(value: number | undefined): number {
@@ -497,10 +493,14 @@ async function executePdfDocumentFetch(
     const page = await fetchPdf(input.url, {
       workspaceId: ctx.workspaceId,
       extractPdf: dependencies.extractPdf ?? extractPdfMarkdownWithDocling,
-      checkRedirectAllowed: (finalUrl) =>
-        dependencies.isAllowedByRobots(finalUrl, {
+      checkRedirectAllowed: async finalUrl => {
+        if (!ctx.admitPageNavigation) return false;
+        await ctx.admitPageNavigation(finalUrl);
+        return dependencies.isAllowedByRobots(finalUrl, {
           authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
-        }),
+          scope: ctx.publicHttpScope, reserveDelay: ctx.reserveRobotsDelay,
+        });
+      },
       onRobotsRedirectBlocked: (finalUrl) => {
         throw new RobotsRedirectBlockedError(finalUrl);
       },
@@ -530,10 +530,10 @@ function httpFirstCrawlResult(input: Crawl4aiFetchInput, page: HttpFirstPage, ca
   }
   const contentHash = hash(text);
   return {
-    data: { url: input.url, text, contentHash },
+    data: { url: page.canonicalUrl ?? input.url, text, contentHash },
     costCents: 0,
     provenance: {
-      sourceUrl: input.url,
+      sourceUrl: page.canonicalUrl ?? input.url,
       fetchedAt: new Date().toISOString(),
       contentHash,
       parserVersion: httpFirstParserVersion(page, input.exactHtml === true),
@@ -639,7 +639,7 @@ export function createCrawl4aiFetchTool(
       if (!dependencies.urlContentCache || !urlContentCacheEnabled() || (!only && !httpFirstEnabled())) {
         return only ? emptyCrawl4aiFetchResult(input.url) : undefined;
       }
-      if (!(await dependencies.isAllowedByRobots(input.url, { authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
+      if (!(await dependencies.isAllowedByRobots(input.url, { scope: ctx.publicHttpScope, authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
         dispatchPhysicalWire: async send => {
           await beforeRobotsWire();
           await assertToolExternalActionAuthorized(ctx);
@@ -648,7 +648,7 @@ export function createCrawl4aiFetchTool(
         return emptyCrawl4aiFetchResult(input.url);
       }
       const row = await dependencies.urlContentCache.get(ctx.workspaceId, input.url, COMPANY_NAVIGATION_RECIPE).catch(() => null);
-      const fresh = freshCachedPage(row, {}, COMPANY_NAVIGATION_RECIPE);
+      const fresh = freshCachedPage(row, input.url, {}, COMPANY_NAVIGATION_RECIPE);
       const usable = row !== null && (input.contactCacheOnly === true || fresh !== null);
       recordAcquisitionCacheUse('broker_preflight', input.url, usable);
       if (!row || !usable) return only ? emptyCrawl4aiFetchResult(input.url) : undefined;
@@ -663,11 +663,14 @@ export function createCrawl4aiFetchTool(
         throw new Error('SELLER_HOMEPAGE_CRAWL_CONTEXT_INVALID');
       }
 
-      if (
-        !(await dependencies.isAllowedByRobots(input.url, {
-          authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
-        }))
-      ) {
+      const scope = ctx.publicHttpScope ?? new PublicHttpScope(ctx.workspaceId, ctx.taskContractId ?? 'crawl4ai.fetch');
+      let sitemapRoots: readonly string[] = [];
+      const checkRobots = (url: string) => dependencies.isAllowedByRobots(url, {
+        onSitemaps: roots => { if (canonicalPageUrl(url) === canonicalPageUrl(input.url)) sitemapRoots = roots; },
+        scope, throwOnGuardFailure: true, reserveDelay: ctx.reserveRobotsDelay, authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
+      });
+      if ((input.contactCacheOnly || isPdfDocumentUrl(input.url)) && !(await checkRobots(input.url))) {
+        ctx.signal?.throwIfAborted();
         // robots 禁抓 → 合规放弃（不换 UA）。返回空文本，不计失败。
         return emptyCrawl4aiFetchResult(input.url);
       }
@@ -676,7 +679,7 @@ export function createCrawl4aiFetchTool(
           return emptyCrawl4aiFetchResult(input.url);
         }
         const cached = await dependencies.urlContentCache.get(ctx.workspaceId, input.url, COMPANY_NAVIGATION_RECIPE);
-        const usable = cached !== null && (input.contactCacheOnly !== "fresh" || freshCachedPage(cached, {}, COMPANY_NAVIGATION_RECIPE) !== null);
+        const usable = cached !== null && (input.contactCacheOnly !== "fresh" || freshCachedPage(cached, input.url, {}, COMPANY_NAVIGATION_RECIPE) !== null);
         recordAcquisitionCacheUse('contact_cache_only', input.url, usable);
         if (!cached || !usable) return emptyCrawl4aiFetchResult(input.url);
         const text = cached.markdown.slice(0, boundedCrawl4aiFetchChars(input.maxChars));
@@ -685,16 +688,16 @@ export function createCrawl4aiFetchTool(
       if (isPdfDocumentUrl(input.url)) {
         return executePdfDocumentFetch(input, ctx, dependencies);
       }
-      // HTTP-first（主计划 §3.5b PR-A）：先走受治理的普通 HTTP + readability 抽取；
-      // 薄页/失败/关闭开关时回落浏览器渲染（fail-safe 方向 = 渲染）。
+      // Static evidence and explicit denials are terminal. Only an admitted JS shell may render.
       const exact = input.exactHtml === true;
       // C1b: the raw HTML seen by HTTP-first is the baseline for Cloudflare-obfuscated addresses
       // that the browser fallback would otherwise surface in plain form.
       let rawHtmlBaseline: string | undefined;
-      if (httpFirstEnabled()) {
+      let renderUrl = input.url;
+      {
         const httpFirst = dependencies.fetchHttpFirst ?? fetchPageHttpFirst;
         const cache =
-          !exact && dependencies.urlContentCache && urlContentCacheEnabled()
+          !exact && httpFirstEnabled() && dependencies.urlContentCache && urlContentCacheEnabled()
             ? { workspaceId: ctx.workspaceId, port: dependencies.urlContentCache }
             : undefined;
         let gateFailure: { error: unknown } | undefined;
@@ -706,14 +709,18 @@ export function createCrawl4aiFetchTool(
             throw error;
           }
         };
-        let robotsRedirectBlocked = false;
+
         let pdfNotRenderable = false;
-        const page = await httpFirst(input.url, {
+        const result = await readAdmittedPage(input.url, checkRobots, {
           ...(input.sellerHomepage ? {
             captureNavigation: captureSellerWebsiteNavigation,
             navigationRecipe: SELLER_WEBSITE_NAVIGATION_RECIPE,
           } : { captureNavigation: captureCompanyContactNavigation }),
           ...(exact ? { exactUrl: true } : {}),
+          get sitemapRoots() {
+            return !input.sellerHomepage && ctx.taskContractId === 'discovery.classify_trade_role' &&
+              new URL(input.url).pathname === '/' ? sitemapRoots : undefined;
+          },
           ...(!exact && !input.profileTextRevision
             ? {
                 extractPdf: dependencies.extractPdf ?? extractPdfMarkdownWithDocling,
@@ -725,12 +732,12 @@ export function createCrawl4aiFetchTool(
             profileTextRevision: input.profileTextRevision,
             captureProfileText: captureManufacturerProfileText,
           } : {}),
-          checkRedirectAllowed: (finalUrl) =>
-            dependencies.isAllowedByRobots(finalUrl, {
-              authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
-            }),
+          checkRedirectAllowed: ctx.admitPageNavigation ? async url => {
+            await ctx.admitPageNavigation!(url);
+            return checkRobots(url);
+          } : async () => false,
           hooks: {
-            signal: ctx.signal,
+            scope, signal: ctx.signal,
             authorizeExternalAction: exact
               ? async () => (await observeGate(ctx.authorizeExternalAction)) ?? true
               : ctx.authorizeExternalAction,
@@ -741,33 +748,37 @@ export function createCrawl4aiFetchTool(
           },
           ...(cache ? { cache } : {}),
           onRawHtml: (html: string) => { rawHtmlBaseline = html; },
-        }).catch((error) => {
-          if (error instanceof RobotsRedirectBlockedError) {
-            robotsRedirectBlocked = true;
-            return null;
-          }
+        }, httpFirst).catch((error: unknown) => {
           if (error instanceof PdfNotRenderableError) {
             pdfNotRenderable = true;
             return null;
           }
-          if (isHttpFirstFatalError(error)) throw error;
-          return null;
+          throw error;
         });
         if (gateFailure) throw gateFailure.error;
-        if (robotsRedirectBlocked) return emptyCrawl4aiFetchResult(input.url);
+        ctx.signal?.throwIfAborted();
+        if (result?.kind === 'denied' && result.cause) throw result.cause;
         if (pdfNotRenderable) return emptyCrawl4aiFetchResult(input.url, true);
-        if (page) return httpFirstCrawlResult(input, page, Boolean(cache));
+        if (result?.kind === 'error') throw new Error(`public_page_${result.reason}${result.status ? '_'+result.status : ''}`);
+        if (result?.kind === 'page') return httpFirstCrawlResult(input, { ...result.page, canonicalUrl: result.canonicalUrl }, Boolean(cache));
+        if (result?.kind !== 'empty' || !result.renderReason) return emptyCrawl4aiFetchResult(input.url);
+        renderUrl = result.canonicalUrl;
       }
       // Exact provenance must never fall back to the renderer (or a cached redirect).
       if (exact) return { data: { url: input.url, text: "", contentHash: "" }, costCents: 0 };
+      if (!evidenceRenderEnabled()) return emptyCrawl4aiFetchResult(input.url);
+      await ctx.admitPageNavigation?.(renderUrl);
+      if (!await checkRobots(renderUrl)) {
+        ctx.signal?.throwIfAborted();
+        return emptyCrawl4aiFetchResult(input.url);
+      }
+      console.log(`[crawl4ai.fetch] render reason=${RENDER_REASON}`);
       const invokeRender = () =>
         dependencies.crawlUrl(
-          input.url,
+          renderUrl,
           () => assertToolExternalActionAuthorized(ctx),
-          undefined,
-          undefined,
-          undefined,
-          ctx.workspaceId, undefined, ctx.signal,
+          undefined, ctx.beforePhysicalWire, undefined,
+          ctx.workspaceId, undefined, ctx.signal, 17_000,
         );
       let r: Awaited<ReturnType<typeof invokeRender>>;
       try {
@@ -776,19 +787,7 @@ export function createCrawl4aiFetchTool(
         if (isDegradableWorkspaceCrawlTimeout(error, ctx)) {
           return { data: { url: input.url, text: "", contentHash: "" }, costCents: 0, degraded: true };
         }
-        // 429/限流：尊重上游节奏，单次重试（自适应衰减留 PR-B/C，避免双层限流打架）。
-        if (!/\b429\b|too many requests/i.test(String((error as Error)?.message ?? error))) {
-          throw error;
-        }
-        await delay(render429RetryDelayMs(), undefined, { signal: ctx.signal });
-        try {
-          r = await invokeRender();
-        } catch (retryError) {
-          if (isDegradableWorkspaceCrawlTimeout(retryError, ctx)) {
-            return { data: { url: input.url, text: "", contentHash: "" }, costCents: 0, degraded: true };
-          }
-          throw retryError;
-        }
+        throw error;
       }
       const guard = cfRenderEmailGuard(rawHtmlBaseline);
       const withheld = new Set<string>();
@@ -801,11 +800,11 @@ export function createCrawl4aiFetchTool(
         throw new Error("CRAWL4AI_FETCH_RESULT_TOO_LARGE");
       }
       return {
-        data: { url: input.url, text, contentHash: hash(text) },
+        data: { url: renderUrl, text, contentHash: hash(text) },
         // 自托管 Crawl4AI 无外部按次边际 API 费用，统一按 0¢ 结算。
         costCents: 0,
         provenance: {
-          sourceUrl: input.url,
+          sourceUrl: renderUrl,
           fetchedAt: new Date().toISOString(),
           contentHash: hash(text),
           parserVersion: "crawl4ai/1",

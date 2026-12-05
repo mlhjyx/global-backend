@@ -130,7 +130,7 @@ function trimCookieEdgePunctuation(input: string): string {
   return input.slice(start, end);
 }
 
-function hasSpaShellMarkerLinear(html: string): boolean {
+export function hasSpaShellMarkerLinear(html: string): boolean {
   const lower = html.toLowerCase();
   for (const marker of SPA_GLOBAL_MARKERS) {
     if (lower.includes(marker)) return true;

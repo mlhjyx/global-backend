@@ -1,3 +1,4 @@
+import { PublicHttpScope } from '../../adapters/public-http-pool';
 import { isContactSourceTimeout, withContactRenderBudget } from '../../execution-limits/contact-source-clock';
 import { collectWebsitePersonalEmails, matchWebsiteMailbox } from './website-mailbox';
 import { createHash } from 'node:crypto';
@@ -227,13 +228,14 @@ export class DecisionMakerProvider {
     }
 
     // 1) 选人物页：首页链接里按 people-pattern 打分 + 匹配国别语种的固定路径兜底
-    const selection = await this.selectPeoplePages(company.domain, base, ctx, company.country);
+    const pageCtx = { ...ctx, publicHttpScope: new PublicHttpScope(ctx.workspaceId, 'contact.find_decision_makers') };
+    const selection = await this.selectPeoplePages(company.domain, base, pageCtx, company.country);
     if (!selection.pages.length && !hasPeopleText(selection.homeText)) return [];
 
     // 2) 逐页抓取 + LLM 抽取分类，按人名去重合并
     const observations: DecisionMakerContact[] = [];
     const peopleToolCtx: ToolContext = {
-      ...this.toolCtx(ctx, 'contact.find_decision_makers'),
+      ...this.toolCtx(pageCtx, 'contact.find_decision_makers'),
       purpose: ['discovery', 'enrichment'],
     };
     try {
