@@ -5,7 +5,7 @@ import { normalizeCompanyNameTypography } from '../company-name-format';
 import { selectAssociationDirectories } from '../association-directory-catalog';
 import { directoryListingRelevance } from '../directory-listing-relevance';
 import {
-  directoryPageIdentity, directoryPageReceiptsEnabled, type DirectoryPageReceipt,
+  directoryPageIdentity, directoryPageReceiptsEnabled, MAX_DIRECTORY_PAGE_ATTEMPTS, type DirectoryPageReceipt,
 } from '../directory-page-receipts';
 import {
   cleanDirectoryCompanyName,
@@ -349,8 +349,11 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         textLength: 0, extractedCount: 0, rejectedCount: 0, selectedCount: 0, returnedCount: 0,
         outcome: 'cancelled',
       };
-      pageReceipts.push(receipt);
-      opts?.onDirectoryPageReceipt?.(receipt);
+      // Later reads still use the strict directory gate after the capture limit is reached.
+      if (pageReceipts.length < MAX_DIRECTORY_PAGE_ATTEMPTS) {
+        pageReceipts.push(receipt);
+        opts?.onDirectoryPageReceipt?.(receipt);
+      }
       return receipt;
     } : undefined;
     const selected = new Map<string, { receipt: DirectoryPageReceipt; reviewedEntry?: string }>();
@@ -650,7 +653,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
                 if (pageDeadline.signal.aborted) return;
                 receipt.fetch = fetch;
                 if (url !== undefined) {
-                  const canonical = url ? directoryPageIdentity(url, reviewedEntry) : null;
+                  const canonical = url
+                    ? directoryPageIdentity(normalizeDomain(url) === normalizeDomain(sourceUrl) ? url : sourceUrl, reviewedEntry)
+                    : null;
                   receipt.canonicalUrl = canonical?.url ?? null;
                   receipt.canonicalPageKey = canonical?.pageKey ?? null;
                 }
@@ -794,7 +799,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       if (receipt) {
         receipt.selectedCount = selection.members.length;
         receipt.rejectedCount = receipt.extractedCount - selection.members.length;
-        receipt.outcome = 'filtered';
+        receipt.outcome = receipt.selectedCount > 0 ? 'deduplicated_or_limited' : 'filtered';
       }
       for (const company of selection.members) {
         const mapped = mapDirectoryCompanyToRecord({

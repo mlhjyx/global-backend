@@ -71,9 +71,9 @@ PostgreSQL（pgvector + FORCE RLS）   原生 Temporal（default 命名空间）
 
 Worker 设置 `DIRECTORY_PAGE_RECEIPTS_ENABLED=1` 才启用。按工作区、run、冻结查询序号、执行尝试和页序号写入 `directory_page_attempt`。回执 JSON 记录脱敏入口和实际页面、页标识、robots 决策及来源、取页状态和原因、正文长度、抽取和拒收数、返回数、最终停止点，以及 Raw 提交后的接收、拒收、隔离和重复数。未提交 Raw 时 `raw` 为 `null`。批准名录的固定入口可显示路径，其他地址只显示 origin，任意查询参数和路径只用于计算页标识。既有结果捕获继续按原合同读写。
 
-回执沿用诊断的租户事务和定期清理。表以复合外键关联同租户 run，强制 RLS。保留期取来源许可与 14 天的较短值，无法定位来源时保留 1 天。查询时使用 `app_user`，先在只读事务内设置 `app.current_workspace_id`，再按 `run_id, query_ordinal` 查 `directory_page_attempt`，按 `captured_at, attempt_id, page_ordinal` 排序。进程在写回前中止时，该次未提交回执不可查。
+回执沿用诊断的租户事务和定期清理。表以复合外键关联同租户 run，强制 RLS。整空间清理在删除 run 前显式删除页回执，并写入本表的清理计数。保留期取来源许可与 14 天的较短值，无法定位来源时保留 1 天。查询时使用 `app_user`，先在只读事务内设置 `app.current_workspace_id`，再按 `run_id, query_ordinal` 查 `directory_page_attempt`，按 `captured_at, attempt_id, page_ordinal` 排序。进程在写回前中止时，该次未提交回执不可查。
 
-规则按 GlobalBot 匹配最具体路径。401、403、407、451 或明文禁止会阻止正文，其他确认不存在可用规则的 4xx 沿用无规则处理。408、429、5xx、读规则超时、网络或无法解析的响应推迟该 origin，包含首页。下次符合条件的采集在 `retryAt` 到期后重查。Redis 与同域租约共用现有 RateLimitStore，跨 Worker 尊重退避。目录正文、规则探测、跳转和渲染使用 Broker 的来源准入与限频，应用来源间隔和 Crawl-delay。目录渲染仅取已批准主文档。
+规则使用适用的 GlobalBot 组，缺失时回落到 `*`，以匹配模式的字节长度决定优先级。个别无法解析的行跳过。401、403、407、451 或明文禁止会阻止正文，其他确认不存在可用规则的 4xx 沿用无规则处理。408、429、5xx、读规则超时、网络或无法解析的响应推迟该 origin，包含首页。下次符合条件的采集在 `retryAt` 到期后重查。Redis 以服务端时间维护退避期限和连续失败次数，较短期限不能覆盖较长的有效期限。`Retry-After` 超过 1 小时记为 `retry_after_limit`，本次放弃读正文，后续只在冷却结束后重新查规则。Redis 与同域租约共用现有 RateLimitStore。目录正文、规则探测、跳转和渲染使用 Broker 的来源准入与限频，应用来源间隔和 Crawl-delay。目录渲染仅取已批准主文档。
 
 | 配置 | 默认值 |
 |---|---:|
@@ -82,7 +82,7 @@ Worker 设置 `DIRECTORY_PAGE_RECEIPTS_ENABLED=1` 才启用。按工作区、run
 | `DIRECTORY_ROBOTS_NO_RULES_TTL_MS` | 600,000 ms |
 | `DIRECTORY_ROBOTS_ACCESS_DENIED_TTL_MS` | 3,600,000 ms |
 
-配置值接受 1,000 到 3,600,000 ms。成功规则缓存 1 小时。关闭开关恢复原读页调用路径，已保存的诊断按原到期时间继续清除。
+配置值接受 1,000 到 3,600,000 ms。成功规则缓存 1 小时。单次查询的执行尝试最多保存 128 条页回执。关闭开关恢复原读页调用路径，已保存的诊断按到期时间继续清除。
 
 ## 事件交付与 `LeadQualifiedPackage`
 

@@ -505,9 +505,9 @@ async function executePdfDocumentFetch(
       workspaceId: ctx.workspaceId,
       extractPdf: dependencies.extractPdf ?? extractPdfMarkdownWithDocling,
       checkRedirectAllowed: async finalUrl => {
+        if (checkDirectoryRobots) return checkDirectoryRobots(finalUrl);
         if (!ctx.admitPageNavigation) return false;
         await ctx.admitPageNavigation(finalUrl);
-        if (checkDirectoryRobots) return checkDirectoryRobots(finalUrl);
         return dependencies.isAllowedByRobots(finalUrl, {
           authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
           scope: ctx.publicHttpScope, reserveDelay: ctx.reserveRobotsDelay,
@@ -528,7 +528,7 @@ async function executePdfDocumentFetch(
     return page ? httpFirstCrawlResult(input, page, false) : emptyCrawl4aiFetchResult(input.url, true);
   } catch (error) {
     if (error instanceof RobotsRedirectBlockedError) {
-      ctx.directoryPage?.onFetch({ status: 'denied', reason: 'robots', url: error.finalUrl });
+      // The directory redirect gate already reported the decision for the admitted source.
       return emptyCrawl4aiFetchResult(input.url);
     }
     if (isHttpFirstFatalError(error)) throw error;
@@ -685,17 +685,23 @@ export function createCrawl4aiFetchTool(
       const scope = ctx.publicHttpScope ?? new PublicHttpScope(ctx.workspaceId, ctx.taskContractId ?? 'crawl4ai.fetch');
       let sitemapRoots: readonly string[] = [];
       const directoryPage = ctx.taskContractId === 'discovery.extract_list' ? ctx.directoryPage : undefined;
-      const checkRobots = async (url: string) => {
-        if (directoryPage && !directoryPage.admit(url)) {
-          directoryPage.onFetch({ status: 'denied', reason: 'policy', url });
+      const checkRobots = async (url: string, pdfRedirect = false) => {
+        if (directoryPage && (!directoryPage.admit(url) || (pdfRedirect && !ctx.admitPageNavigation))) {
+          directoryPage.onFetch({ status: 'denied', reason: url === input.url ? 'policy' : 'redirect_scope', url: input.url });
           return false;
         }
+        if (directoryPage && pdfRedirect) await ctx.admitPageNavigation!(url);
         let allowedByRules = false;
         const allowed = await dependencies.isAllowedByRobots(url, {
           onSitemaps: roots => { if (canonicalPageUrl(url) === canonicalPageUrl(input.url)) sitemapRoots = roots; },
           scope, throwOnGuardFailure: true, reserveDelay: ctx.reserveRobotsDelay, authorizeExternalAction: ctx.authorizeExternalAction, signal: ctx.signal,
           ...(directoryPage ? {
             directoryCooldown: ctx.directoryRobotsCooldown,
+            admitDirectoryRedirect: async next => {
+              if (!ctx.admitPageNavigation || !directoryPage.admit(next)) return false;
+              await ctx.admitPageNavigation(next);
+              return true;
+            },
             onDirectoryDecision: decision => {
               allowedByRules = decision.decision === 'allowed';
               directoryPage.onRobots(decision);
@@ -730,7 +736,7 @@ export function createCrawl4aiFetchTool(
         return { data: { url: input.url, text, contentHash: hash(text) }, costCents: 0 };
       }
       if (isPdfDocumentUrl(input.url)) {
-        return executePdfDocumentFetch(input, ctx, dependencies, directoryPage ? checkRobots : undefined);
+        return executePdfDocumentFetch(input, ctx, dependencies, directoryPage ? url => checkRobots(url, true) : undefined);
       }
       // Static evidence and explicit denials are terminal. Only an admitted JS shell may render.
       const exact = input.exactHtml === true;

@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import type { DirectoryRobotsDecision } from '../adapters/directory-robots-policy';
 import type { AdmittedPageResult } from '../adapters/http-first-fetch';
 
+export const MAX_DIRECTORY_PAGE_ATTEMPTS = 128;
+
 export function directoryPageReceiptsEnabled(): boolean {
   return process.env.DIRECTORY_PAGE_RECEIPTS_ENABLED === '1';
 }

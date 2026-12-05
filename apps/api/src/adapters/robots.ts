@@ -25,6 +25,7 @@ import {
   PLATFORM_ROBOTS_RESPONSE_MAX_BYTES,
 } from '../platform-authority/platform-execution-contract';
 
+import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 import { directoryRobotsPathDecision, directoryRobotsPolicy, type DirectoryRobotsCooldown, type DirectoryRobotsDecision } from './directory-robots-policy';
 
 interface RobotsRule {
@@ -54,6 +55,7 @@ export interface RobotsDependencies {
   scope?: import('./public-http-pool').PublicHttpScope;
   onDirectoryDecision?: (decision: DirectoryRobotsDecision) => void;
   directoryCooldown?: DirectoryRobotsCooldown;
+  admitDirectoryRedirect?: (url: string) => Promise<boolean>;
   reserveDelay?: (url: string, milliseconds: number, ruleFetchedAt: number) => Promise<void>;
   throwOnGuardFailure?: boolean;
   onSitemaps?: (urls: readonly string[]) => void;
@@ -209,10 +211,21 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
         catch (error) { physicalWireFailed = true; throw error; }
       }
     : undefined;
+  let directoryRobotsHttps = u.protocol === 'https:';
   const request = (raw: string, options: Parameters<typeof requestPublicHttp>[1]) =>
     (dependencies.request ?? requestPublicHttp)(raw, options, {
       beforeRedirect: async next => {
-        if (new URL(next).origin !== u.origin) throw new EgressBlockedError('robots_cross_origin');
+        const target = new URL(next);
+        if (!dependencies.onDirectoryDecision) {
+          if (target.origin !== u.origin) throw new EgressBlockedError('robots_cross_origin');
+          return;
+        }
+        if ((directoryRobotsHttps && target.protocol !== 'https:') ||
+            (target.origin !== u.origin && (u.port || !dependencies.admitDirectoryRedirect ||
+              !isCompanyWebsitePageUrl(next, u.hostname) || !await dependencies.admitDirectoryRedirect(next)))) {
+          throw new EgressBlockedError('robots_cross_origin');
+        }
+        directoryRobotsHttps ||= target.protocol === 'https:';
       },
       scope: dependencies.scope,
       signal: dependencies.signal,

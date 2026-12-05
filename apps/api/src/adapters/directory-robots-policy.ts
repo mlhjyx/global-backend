@@ -1,18 +1,25 @@
 import { EgressBlockedError, isPublicHttpTransportFailure, type requestPublicHttp } from './guarded-http';
 
+export const DIRECTORY_ROBOTS_DEFERRED_REASONS = ['timeout', 'upstream_5xx', 'rate_limited', 'network', 'invalid_rules'] as const;
+type DeferredReason = typeof DIRECTORY_ROBOTS_DEFERRED_REASONS[number];
+type CooldownOutcome =
+  | { decision: 'denied'; reason: 'retry_after_limit' }
+  | { decision: 'deferred'; reason: DeferredReason };
 type RuleDecision =
   | { decision: 'allowed'; reason: 'rules' | 'no_rules' }
   | { decision: 'denied'; reason: 'disallow' | 'access_denied' }
-  | { decision: 'deferred'; reason: 'timeout' | 'upstream_5xx' | 'rate_limited' | 'network' | 'invalid_rules'; retryAt: number };
+  | (CooldownOutcome & { retryAt: number });
 
 export type DirectoryRobotsDecision = RuleDecision & { cache: 'hit' | 'miss'; httpStatus?: number };
-export type DirectoryRobotsBackoff = Extract<RuleDecision, { decision: 'deferred' }> & { httpStatus?: number };
+export type DirectoryRobotsFailure = CooldownOutcome & { failureCount: number; httpStatus?: number };
+export type DirectoryRobotsBackoff = DirectoryRobotsFailure & { retryAt: number };
 export interface DirectoryRobotsCooldown {
-  get(origin: string): Promise<DirectoryRobotsBackoff | undefined>;
-  set(origin: string, backoff: DirectoryRobotsBackoff): Promise<void>;
+  get(origin: string): Promise<{ active?: DirectoryRobotsBackoff; failureCount: number; serverTime: number }>;
+  set(origin: string, durationMs: number, failure: DirectoryRobotsFailure): Promise<DirectoryRobotsBackoff>;
+  clearExpired(origin: string): Promise<DirectoryRobotsBackoff | undefined>;
 }
 
-type PathRule = { pattern: string; allow: boolean };
+type PathRule = { pattern: string; allow: boolean; octets: number };
 type Rules = { paths: PathRule[]; crawlDelayMs: number };
 type Policy = {
   rules?: Rules;
@@ -25,7 +32,8 @@ type Policy = {
 };
 type Request = () => ReturnType<typeof requestPublicHttp>;
 
-export const DIRECTORY_ROBOTS_CACHE_LIMIT = 2_000;
+const cacheLimit = 2_000;
+export const DIRECTORY_ROBOTS_MAX_BACKOFF_MS = 3_600_000;
 const rulesTtl = 3_600_000;
 const cache = new Map<string, Policy>();
 
@@ -34,47 +42,55 @@ function ttl(name: string, fallback: number): number {
   return Number.isSafeInteger(value) && value >= 1_000 && value <= rulesTtl ? value : fallback;
 }
 
-function parseRules(text: string): Rules | undefined {
+function parseRules(raw: string): Rules | undefined {
+  const text = raw.replace(/^\uFEFF/u, '');
   if (text.includes('\uFFFD') || text.includes('\0') || /^\s*</u.test(text)) return undefined;
-  const groups: Array<{ agents: string[]; paths: PathRule[]; crawlDelayMs: number }> = [];
-  let group = { agents: [] as string[], paths: [] as PathRule[], crawlDelayMs: 0 };
-  let sawDirective = false;
+
+  type Group = { agents: string[]; paths: Array<{ pattern: string; allow: boolean }>; crawlDelayMs: number };
+  const groups: Group[] = [];
+  let group: Group | undefined;
+  let sawRule = false;
+  let hasContent = false;
+  let hasSitemap = false;
   for (const line of text.split(/\r\n|[\r\n]/u)) {
-    const entry = /^\s*([a-z-]+)\s*:\s*(.*?)\s*$/iu.exec(line.split('#', 1)[0]!);
-    if (!entry) {
-      if (/^\s*(?:user-agent|disallow|allow|crawl-delay)(?:\s|$)/iu.test(line)) return undefined;
-      continue;
-    }
+    const statement = line.split('#', 1)[0]!.trim();
+    if (!statement) continue;
+    hasContent = true;
+    const entry = /^([a-z-]+)\s*:\s*(.*)$/iu.exec(statement);
+    if (!entry) continue;
     const field = entry[1]!.toLowerCase();
     const value = entry[2]!;
     if (field === 'user-agent') {
-      if (!value) return undefined;
-      if (sawDirective || !groups.length) {
+      const token = /^(?:([a-z_-][a-z0-9_-]*)(?:\/[a-z0-9_.-]+)?|(\*))$/iu.exec(value);
+      const agent = (token?.[1] ?? token?.[2])?.toLowerCase();
+      if (!agent) continue;
+      if (!group || sawRule) {
         group = { agents: [], paths: [], crawlDelayMs: 0 };
         groups.push(group);
-        sawDirective = false;
+        sawRule = false;
       }
-      group.agents.push(value.toLowerCase().replace(/^globalbot\/1\.0$/u, 'globalbot'));
-    } else if (group.agents.length && (field === 'allow' || field === 'disallow' || field === 'crawl-delay')) {
-      sawDirective = true;
-      if (!value) continue;
-      if (field === 'crawl-delay') {
-        const seconds = Number(value);
-        group.crawlDelayMs = Math.max(group.crawlDelayMs,
-          Number.isFinite(seconds) && seconds >= 0 ? Math.ceil(seconds * 1_000) : Infinity);
-      } else {
-        if (!value.startsWith('/') || /%(?![a-f\d]{2})/iu.test(value)) return undefined;
-        group.paths.push({ pattern: normalizePath(value), allow: field === 'allow' });
+      group.agents.push(agent);
+    } else if (field === 'sitemap' && URL.canParse(value)) {
+      hasSitemap = true;
+    } else if (group && (field === 'allow' || field === 'disallow' || field === 'crawl-delay')) {
+      if (field === 'crawl-delay' && /^(?:\d+(?:\.\d*)?|\.\d+)$/u.test(value)) {
+        const milliseconds = Math.ceil(Number(value) * 1_000);
+        group.crawlDelayMs = Math.max(group.crawlDelayMs, milliseconds);
+        sawRule = true;
+      } else if (field !== 'crawl-delay' && (!value || /^[/*]/u.test(value))) {
+        if (value) group.paths.push({ pattern: value, allow: field === 'allow' });
+        sawRule = true;
       }
     }
   }
-  if (!groups.length && text.split(/\r\n|[\r\n]/u).some(line => line.split('#', 1)[0]!.trim() && !/^\s*sitemap\s*:/iu.test(line))) {
-    return undefined;
-  }
+  if (hasContent && !groups.length && !hasSitemap) return undefined;
   const agent = groups.some(row => row.agents.includes('globalbot')) ? 'globalbot' : '*';
   const selected = groups.filter(row => row.agents.includes(agent));
   return {
-    paths: selected.flatMap(row => row.paths),
+    paths: selected.flatMap(row => row.paths.map(({ pattern, allow }) => {
+      const normalized = normalizePath(pattern).replace(/\*+/gu, '*');
+      return { pattern: normalized, allow, octets: normalized.replace(/%[a-f\d]{2}/giu, 'x').length };
+    })),
     crawlDelayMs: Math.max(0, ...selected.map(row => row.crawlDelayMs)),
   };
 }
@@ -88,23 +104,29 @@ function normalizePath(path: string): string {
 
 function retryAfter(value: string | undefined, now: number): number {
   if (!value) return 0;
-  const wait = /^\d+$/u.test(value) ? Number(value) * 1_000 : Date.parse(value) - now;
-  return Number.isFinite(wait) ? Math.min(Number.MAX_SAFE_INTEGER - now, Math.max(0, wait)) : 0;
+  const normalized = value.trim();
+  // A digit string too large for Number still represents a stop beyond our cap.
+  if (/^\d+$/u.test(normalized)) return Number(normalized) * 1_000;
+  return Math.max(0, (Date.parse(normalized) || 0) - now);
+}
+
+function blockedPolicy(backoff: DirectoryRobotsBackoff) {
+  const { failureCount: _failureCount, httpStatus, ...outcome } = backoff;
+  return { rules: undefined, outcome, httpStatus, fetchedAt: 0 };
 }
 
 export async function directoryRobotsPolicy(
   origin: string, request: Request, requestFailed: () => boolean, cooldown?: DirectoryRobotsCooldown,
 ) {
   const shared = await cooldown?.get(origin);
-  if (shared && shared.retryAt > Date.now()) {
-    const { httpStatus, ...outcome } = shared;
-    return { policy: { outcome, httpStatus, rules: undefined, fetchedAt: 0 }, cache: 'hit' as const };
-  }
+  if (shared?.active) return { policy: blockedPolicy(shared.active), cache: 'hit' as const };
   const cached = cache.get(origin);
-  if (cached && cached.expiresAt > Date.now()) return { policy: cached, cache: 'hit' as const };
+  if (cached && cached.expiresAt > Date.now() && (!cooldown || !cached.failureCount)) {
+    return { policy: cached, cache: 'hit' as const };
+  }
   let rules: Rules | undefined;
   let absent = false;
-  let failure: Extract<RuleDecision, { decision: 'deferred' }>['reason'] | undefined;
+  let failure: DeferredReason | undefined;
   let accessDenied = false;
   let retryHeader: string | undefined;
   let httpStatus: number | undefined;
@@ -131,35 +153,47 @@ export async function directoryRobotsPolicy(
   } catch (error) {
     if (requestFailed()) throw error;
     if (error instanceof Error && error.message === 'public_http_timeout') failure = 'timeout';
-    else if (error instanceof EgressBlockedError && ['response_too_large', 'invalid_content_encoding'].includes(error.code)) failure = 'invalid_rules';
+    else if (error instanceof EgressBlockedError &&
+      ['response_too_large', 'invalid_content_encoding', 'too_many_redirects', 'invalid_redirect', 'robots_cross_origin'].includes(error.code)) failure = 'invalid_rules';
     else if (isPublicHttpTransportFailure(error) ||
         error instanceof EgressBlockedError && ['no_address', 'dns_lookup_failed'].includes(error.code)) failure = 'network';
     else throw error;
   }
   const fetchedAt = Date.now();
-  const failureCount = failure ? Math.min((cached?.failureCount ?? 0) + 1, 3) : 0;
+  const rememberedFailures = shared?.failureCount ?? cached?.failureCount ?? 0;
+  const failureCount = failure ? Math.min(rememberedFailures + 1, 3) : 0;
   const knownCrawlDelayMs = failure ? cached?.knownCrawlDelayMs ?? 0 : rules?.crawlDelayMs ?? 0;
-  const expiresAt = fetchedAt + (failure
-    ? Math.max(
-        failure === 'rate_limited' ? ttl('DIRECTORY_ROBOTS_RATE_LIMIT_TTL_MS', 300_000) :
-          Math.min(rulesTtl, ttl('DIRECTORY_ROBOTS_TEMPORARY_TTL_MS', 60_000) * [1, 5, 15][failureCount - 1]!),
-        retryAfter(retryHeader, fetchedAt),
-        Number.isFinite(knownCrawlDelayMs) ? knownCrawlDelayMs : rulesTtl,
-      )
-    : absent ? ttl('DIRECTORY_ROBOTS_NO_RULES_TTL_MS', 600_000)
+  let expiresAt = fetchedAt + (absent ? ttl('DIRECTORY_ROBOTS_NO_RULES_TTL_MS', 600_000)
     : accessDenied ? ttl('DIRECTORY_ROBOTS_ACCESS_DENIED_TTL_MS', rulesTtl)
     : rulesTtl);
-  const outcome: RuleDecision | undefined = failure
-    ? { decision: 'deferred', reason: failure, retryAt: expiresAt }
-    : accessDenied ? { decision: 'denied', reason: 'access_denied' }
+  let outcome: RuleDecision | undefined = accessDenied ? { decision: 'denied', reason: 'access_denied' }
     : absent ? { decision: 'allowed', reason: 'no_rules' }
     : undefined;
-  if (outcome?.decision === 'deferred') {
-    await cooldown?.set(origin, { ...outcome, ...(httpStatus ? { httpStatus } : {}) });
+  if (failure) {
+    const wait = retryAfter(retryHeader, shared?.serverTime ?? fetchedAt);
+    const decision: CooldownOutcome = wait > DIRECTORY_ROBOTS_MAX_BACKOFF_MS
+      ? { decision: 'denied', reason: 'retry_after_limit' }
+      : { decision: 'deferred', reason: failure };
+    const waitMs = Math.min(DIRECTORY_ROBOTS_MAX_BACKOFF_MS, Math.max(wait, knownCrawlDelayMs,
+      failure === 'rate_limited' ? ttl('DIRECTORY_ROBOTS_RATE_LIMIT_TTL_MS', 300_000) :
+        ttl('DIRECTORY_ROBOTS_TEMPORARY_TTL_MS', 60_000) * [1, 5, 15][failureCount - 1]!));
+    if (cooldown) {
+      const active = await cooldown.set(origin, waitMs, { ...decision, httpStatus, failureCount });
+      // A previously allowed local policy must be fetched again after a failed probe.
+      expiresAt = fetchedAt;
+      outcome = blockedPolicy(active).outcome;
+      httpStatus = active.httpStatus;
+    } else {
+      expiresAt = fetchedAt + waitMs;
+      outcome = { ...decision, retryAt: expiresAt };
+    }
+  } else if (shared) {
+    const active = await cooldown?.clearExpired(origin);
+    if (active) return { policy: blockedPolicy(active), cache: 'hit' as const };
   }
   const policy = { rules, outcome, fetchedAt, expiresAt, httpStatus, failureCount, knownCrawlDelayMs };
   cache.delete(origin);
-  if (cache.size >= DIRECTORY_ROBOTS_CACHE_LIMIT) {
+  if (cache.size >= cacheLimit) {
     const oldest = cache.keys().next().value;
     if (oldest) cache.delete(oldest);
   }
@@ -176,9 +210,8 @@ export function directoryRobotsPathDecision(
   let allow = true;
   for (const rule of policy.rules?.paths ?? []) {
     if (!matches(rule.pattern, target)) continue;
-    const length = rule.pattern.replace(/\*/gu, '').replace(/\$$/u, '').replace(/%[a-f\d]{2}/giu, 'x').length;
-    if (length < longest || (length === longest && !rule.allow)) continue;
-    longest = length;
+    if (rule.octets < longest || (rule.octets === longest && !rule.allow)) continue;
+    longest = rule.octets;
     allow = rule.allow;
   }
   return allow ? { decision: 'allowed', reason: 'rules' } : { decision: 'denied', reason: 'disallow' };

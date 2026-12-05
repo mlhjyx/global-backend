@@ -3,7 +3,7 @@ import type { PrismaService } from '../prisma/prisma.service';
 import { canonicalDomain } from './canonical-domain';
 import type { DiscoveryProviderResultItem, DiscoveryResult } from './provider-contract';
 import { isProviderCompanyName } from './raw-source-provider-normalizer';
-import type { DirectoryPageReceipt } from './directory-page-receipts';
+import { MAX_DIRECTORY_PAGE_ATTEMPTS, type DirectoryPageReceipt } from './directory-page-receipts';
 import type { PreparedRawSourceRow } from './raw-source-ingestion';
 import { CH_COMPANY_SEARCH_URL } from '../adapters/companies-house';
 
@@ -132,7 +132,7 @@ export async function persistDirectoryPageAttempts(
 ): Promise<void> {
   if (!pages.length) return;
   const capturedAt = new Date();
-  const data = pages.map(({ ordinal, recordIndexes, ...receipt }) => {
+  const data = pages.slice(0, MAX_DIRECTORY_PAGE_ATTEMPTS).map(({ ordinal, recordIndexes, ...receipt }) => {
     const counts = { accepted: 0, rejected: 0, quarantined: 0, duplicate: 0 };
     for (const index of recordIndexes ?? []) {
       const raw = dispositions?.[index];
