@@ -88,7 +88,7 @@ function countriesConflict(a: string, b: string): boolean {
 function piiPreflightOk(): boolean {
   try {
     return (
-      piiKeyConfigured() &&
+      piiKeyConfigured() && !!patentObservationKey('__patent_cache_preflight__') &&
       !!blindPlatformKey('__patent_cache_preflight__', {
         scope: 'patent_inventor_cache',
         purpose: PII_PURPOSE.PATENT_INVENTOR_KEY,
