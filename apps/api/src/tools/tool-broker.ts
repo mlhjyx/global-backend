@@ -365,11 +365,14 @@ export class ToolBroker implements ExecutionBroker {
 
     const discovery = currentDiscoveryV3OperationScope(ctx);
     if (discovery) {
+      const queuedSignals = ctx.signal ? [discovery.signal, ctx.signal] : [discovery.signal];
       return invokeDiscoveryV3Tool({
         scope: discovery, context: ctx, tool, request: input,
         artifactSchema: workspaceSubjectBoundArtifactSchema(tool),
         artifactExecution: this.deps.discoveryV3ArtifactExecution,
-        acquireLimit: () => this.limiter.acquire(toolId, now(), ctx.workspaceId),
+        acquireLimit: () => this.limiter.acquire(
+          toolId, now(), ctx.workspaceId, undefined, ctx.rateLimitPriority, queuedSignals,
+        ),
         releaseLimit: (release) => this.releaseLimiterSafely(release),
         authorizeSource: () => this.assertSourceAdmission(tool, input, ctx, now, started),
         project: (result) => this.projectToolDurableResult(tool, result),
@@ -512,7 +515,9 @@ export class ToolBroker implements ExecutionBroker {
     }
     let release: (() => void | Promise<void>) | undefined;
     const acquireSlot = () => observeAcquisitionCall('queue', toolId,
-      () => waitForContactSourceSlot(() => this.limiter.acquire(toolId, now(), ctx.workspaceId, ctx.signal)),
+      () => waitForContactSourceSlot(() => this.limiter.acquire(
+        toolId, now(), ctx.workspaceId, ctx.signal, ctx.rateLimitPriority,
+      )),
       { signal: ctx.signal, domain: observationDomain(domain) });
     let prepaid: { url: string; at: number; denied?: RateLimitAcquireTimeoutError } | undefined;
     const reserve = async (url: string, delay: number, fetchedAt: number) => {

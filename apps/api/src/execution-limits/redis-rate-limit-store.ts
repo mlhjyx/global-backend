@@ -1,6 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
-import { randomUUID } from 'node:crypto';
-import type { RateLimitSpec, RateLimitStore } from './rate-limiter';
+import { createHash, randomUUID } from 'node:crypto';
+import type { RateLimitPriority, RateLimitSpec, RateLimitStore } from './rate-limiter';
 
 export interface RedisScriptClient {
   eval(script: string, numberOfKeys: number, ...args: Array<string | number>): Promise<unknown>;
@@ -41,6 +41,12 @@ export class RateLimitAcquireTimeoutError extends Error {
 
 const REDIS_CONFIG_INVALID_MESSAGE = 'Redis rate-limit configuration invalid';
 const REDIS_PROTOCOL_INVALID_MESSAGE = 'Redis rate-limit protocol response invalid';
+const PRIORITY_TOOL_ID = 'searxng.search';
+const QUEUE_TICKET_TTL_MS = 5_000;
+const PRIORITY_BURST = 3;
+const ORDINARY_AGING_MS = 6_000;
+// Covers all six possible leases held by one workspace for this tool.
+const PEER_LOOKAHEAD = 6;
 const MAX_ACQUIRE_WAIT_MS = 1_000;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 export const DEFAULT_CONCURRENCY_POLL_MS = 100;
@@ -131,7 +137,58 @@ export class UnavailableRateLimitStore implements RateLimitStore {
   }
 }
 
-const ACQUIRE_SCRIPT = `
+const QUEUE_SETUP = `
+-- ioredis can resend an unacknowledged EVAL after reconnect.
+if redis.call('ZSCORE', KEYS[2], lease_id) then return {1, lease_id, 0} end
+local ticket, priority, remaining_ms, queue_ttl_ms, burst, aging_ms, scope, peer_lookahead = unpack(ARGV, 5, 12)
+for _, expired in ipairs(redis.call('ZRANGEBYSCORE', KEYS[5], '-inf', now_ms)) do
+  redis.call('ZREM', KEYS[3], expired)
+  redis.call('ZREM', KEYS[4], expired)
+  redis.call('ZREM', KEYS[5], expired)
+end
+local lane = priority == 'domain_lookup' and KEYS[4] or KEYS[3]
+redis.call('ZADD', lane, 'NX', now[1] * 1000000 + now[2], ticket)
+redis.call('ZADD', KEYS[5], now_ms + tonumber(remaining_ms), ticket)
+redis.call('PEXPIRE', lane, queue_ttl_ms)
+redis.call('PEXPIRE', KEYS[5], queue_ttl_ms)
+`.slice(1);
+
+const QUEUE_GRANT = `
+  local ordinary = redis.call('ZRANGE', KEYS[3], 0, 0, 'WITHSCORES')
+  local lookup = redis.call('ZRANGE', KEYS[4], 0, 0)
+  local streak = tonumber(redis.call('HGET', KEYS[1], 'priority_streak') or 0)
+  local age_limit_us = (now_ms - tonumber(aging_ms)) * 1000
+  local aged = ordinary[2] and tonumber(ordinary[2]) <= age_limit_us
+  local prefer_lookup = lookup[1] and
+    (not ordinary[1] or (streak < tonumber(burst) and (not aged or streak == 0)))
+  local lane = prefer_lookup and KEYS[4] or KEYS[3]
+  local next_ticket = prefer_lookup and lookup[1] or ordinary[1]
+  local last_group = redis.call('HGET', KEYS[1], 'last_workspace_group')
+  -- Let the next workspace take a turn in the shared bucket. Aged ordinary
+  -- tickets keep their FIFO position. Workspace waiters already hold a tenant lease.
+  if scope == 'global' and last_group and
+     string.sub(next_ticket, 1, 64) == last_group and (prefer_lookup or not aged) then
+    for _, peer in ipairs(redis.call('ZRANGE', lane, 1, peer_lookahead)) do
+      if string.sub(peer, 1, 64) ~= last_group then
+        next_ticket = peer
+        break
+      end
+    end
+  end
+  if ticket ~= next_ticket then return {0, '', 25} end
+  redis.call('ZREM', lane, ticket)
+  redis.call('ZREM', KEYS[5], ticket)
+  -- Count only competing grants, so idle ordinary traffic can use every slot.
+  redis.call('HSET', KEYS[1], 'priority_streak', (prefer_lookup and ordinary[1]) and streak + 1 or 0)
+  if scope == 'global' then
+    redis.call('HSET', KEYS[1], 'last_workspace_group', string.sub(ticket, 1, 64))
+  end
+`.slice(1);
+
+// Both modes debit the same bucket and lease set. An empty pair of fragments
+// keeps the original EVAL, including its two keys and four arguments.
+function acquisitionScript(queueSetup = '', queueGrant = ''): string {
+  return `
 local now = redis.call('TIME')
 local now_ms = now[1] * 1000 + math.floor(now[2] / 1000)
 local rps = tonumber(ARGV[1])
@@ -139,14 +196,14 @@ local concurrency = tonumber(ARGV[2])
 local lease_ms = tonumber(ARGV[3])
 local lease_id = ARGV[4]
 redis.call('ZREMRANGEBYSCORE', KEYS[2], '-inf', now_ms)
-local running = redis.call('ZCARD', KEYS[2])
+${queueSetup}local running = redis.call('ZCARD', KEYS[2])
 local tokens = tonumber(redis.call('HGET', KEYS[1], 'tokens') or rps)
 local last_refill = tonumber(redis.call('HGET', KEYS[1], 'last_refill') or now_ms)
 if now_ms > last_refill then
   tokens = math.min(rps, tokens + ((now_ms - last_refill) / 1000) * rps)
 end
 if tokens >= 1 and running < concurrency then
-  tokens = tokens - 1
+${queueGrant}  tokens = tokens - 1
   redis.call('HSET', KEYS[1], 'tokens', tokens, 'last_refill', now_ms)
   redis.call('ZADD', KEYS[2], now_ms + lease_ms, lease_id)
   redis.call('PEXPIRE', KEYS[1], math.max(lease_ms * 2, 60000))
@@ -165,8 +222,18 @@ if running >= concurrency then
 end
 return {0, '', math.max(1, math.min(1000, math.max(token_wait, lease_wait)))}
 `;
+}
+
+const ACQUIRE_SCRIPT = acquisitionScript();
+const QUEUED_ACQUIRE_SCRIPT = acquisitionScript(QUEUE_SETUP, QUEUE_GRANT);
 
 const RELEASE_SCRIPT = `return redis.call('ZREM', KEYS[1], ARGV[1])`;
+const WITHDRAW_SCRIPT = `
+redis.call('ZREM', KEYS[2], ARGV[2])
+redis.call('ZREM', KEYS[3], ARGV[2])
+redis.call('ZREM', KEYS[4], ARGV[2])
+return redis.call('ZREM', KEYS[1], ARGV[1])
+`;
 
 const RENEW_SCRIPT = `
 local now = redis.call('TIME')
@@ -234,6 +301,7 @@ export class RedisRateLimitStore implements RateLimitStore {
   private readonly specs = new Map<string, RateLimitSpec>();
   private readonly namespace: string;
   private readonly tenantShareRatio: number;
+  private readonly domainLookupPriority: boolean;
   private readonly leaseMs: number;
   private readonly acquireTimeoutMs: number;
   private readonly maxDomainDelayWaitMs: number;
@@ -246,15 +314,17 @@ export class RedisRateLimitStore implements RateLimitStore {
     options?: {
       namespace?: string;
       tenantShareRatio?: number;
+      domainLookupPriority?: boolean;
       leaseMs?: number;
       acquireTimeoutMs?: number;
       maxDomainDelayWaitMs?: number;
-      sleep?: (ms: number) => Promise<void>;
+      sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
       now?: () => number;
       random?: () => number;
     },
   ) {
     this.namespace = options?.namespace ?? 'global:tool-limit';
+    this.domainLookupPriority = options?.domainLookupPriority ?? (process.env.DOMAIN_LOOKUP_PRIORITY === 'true');
     const rawRatio =
       options?.tenantShareRatio ??
       (process.env.TOOL_RATE_LIMIT_TENANT_SHARE_RATIO
@@ -280,88 +350,126 @@ export class RedisRateLimitStore implements RateLimitStore {
     this.specs.set(toolId, { rps, concurrency });
   }
 
+  private maintainLease(leasesKey: string, leaseId: string): () => Promise<void> {
+    let released = false;
+    let renewalError: RateLimitStoreUnavailableError | undefined;
+    let renewalInFlight: Promise<void> | undefined;
+    const renewalIntervalMs = Math.max(1_000, Math.floor(this.leaseMs / 3));
+    const renewalTimer = setInterval(() => {
+      if (released || renewalError || renewalInFlight) return;
+      renewalInFlight = this.client
+        .eval(RENEW_SCRIPT, 1, leasesKey, leaseId, this.leaseMs)
+        .then((renewed) => {
+          if (renewed === 0) throw new RateLimitStoreUnavailableError('Redis rate-limit concurrency lease lost');
+          if (renewed !== 1) throw invalidProtocolResponse('Redis rate-limit renewal response invalid');
+        })
+        .catch((error: unknown) => {
+          renewalError =
+            error instanceof RateLimitStoreUnavailableError
+              ? error
+              : new RateLimitStoreUnavailableError('Redis rate-limit renewal unavailable');
+        })
+        .finally(() => {
+          renewalInFlight = undefined;
+        });
+    }, renewalIntervalMs);
+    renewalTimer.unref?.();
+    return async () => {
+      if (released) return;
+      released = true;
+      clearInterval(renewalTimer);
+      await renewalInFlight;
+      let releasedLease: unknown;
+      try {
+        releasedLease = await this.client.eval(RELEASE_SCRIPT, 1, leasesKey, leaseId);
+      } catch {
+        throw new RateLimitStoreUnavailableError('Redis rate-limit release unavailable');
+      }
+      if (releasedLease !== 1) throw invalidProtocolResponse('Redis rate-limit release response invalid');
+      if (renewalError) throw renewalError;
+    };
+  }
+
   private async acquireBucket(
     bucketNamespace: string,
     toolId: string,
     spec: RateLimitSpec,
     started: number,
     scope: 'workspace' | 'global',
+    queue?: { id: string; group: string; priority?: RateLimitPriority },
     signal?: AbortSignal,
   ): Promise<() => Promise<void>> {
     const tag = `{${bucketNamespace}:${toolId}}`;
-    const bucketKey = `${tag}:bucket`;
     const leasesKey = `${tag}:leases`;
-    while (this.now() - started <= this.acquireTimeoutMs) {
-      signal?.throwIfAborted();
-      const leaseId = randomUUID();
-      let response: unknown;
-      try {
-        response = await this.client.eval(
-          ACQUIRE_SCRIPT,
-          2,
-          bucketKey,
-          leasesKey,
-          spec.rps,
-          spec.concurrency,
-          this.leaseMs,
-          leaseId,
-        );
-      } catch {
-        throw new RateLimitStoreUnavailableError('Redis rate-limit acquire unavailable');
+    const queueKeys = queue ? [`${tag}:ordinary`, `${tag}:domain-lookup`, `${tag}:waiting-expiry`] : [];
+    const keys = [`${tag}:bucket`, leasesKey, ...queueKeys];
+    const ticket = queue ? `${queue.group}:${queue.id}` : '';
+    let attempted = false;
+    try {
+      while (this.now() - started <= this.acquireTimeoutMs) {
+        signal?.throwIfAborted();
+        const leaseId = queue?.id ?? randomUUID();
+        const queueArgs = queue ? [
+          ticket,
+          queue.priority ?? '',
+          Math.max(1, Math.min(QUEUE_TICKET_TTL_MS, this.acquireTimeoutMs - (this.now() - started))),
+          QUEUE_TICKET_TTL_MS,
+          PRIORITY_BURST,
+          ORDINARY_AGING_MS,
+          scope,
+          PEER_LOOKAHEAD,
+        ] : [];
+        let response: unknown;
+        attempted = true;
+        try {
+          response = await this.client.eval(
+            queue ? QUEUED_ACQUIRE_SCRIPT : ACQUIRE_SCRIPT,
+            keys.length,
+            ...keys,
+            spec.rps,
+            spec.concurrency,
+            this.leaseMs,
+            leaseId,
+            ...queueArgs,
+          );
+        } catch {
+          throw new RateLimitStoreUnavailableError('Redis rate-limit acquire unavailable');
+        }
+        if (queue) {
+          signal?.throwIfAborted();
+          if (this.now() - started >= this.acquireTimeoutMs) break;
+        }
+        const [allowed, , waitMs] = normalizeEvalArray(response, leaseId);
+        if (allowed === 1) return this.maintainLease(leasesKey, leaseId);
+        const timeLeft = this.acquireTimeoutMs - (this.now() - started);
+        if (waitMs > timeLeft) break;
+        const jitterMs =
+          waitMs >= DEFAULT_CONCURRENCY_POLL_MS
+            ? Math.floor(this.random() * (MAX_CONCURRENCY_POLL_JITTER_MS + 1))
+            : 0;
+        const sleepMs = Math.max(1, Math.min(MAX_ACQUIRE_WAIT_MS, timeLeft, waitMs + jitterMs));
+        await this.sleep(sleepMs, signal);
       }
-      const [allowed, grantedLeaseId, waitMs] = normalizeEvalArray(response, leaseId);
-      if (allowed === 1 && grantedLeaseId) {
-        let released = false;
-        let renewalError: RateLimitStoreUnavailableError | undefined;
-        let renewalInFlight: Promise<void> | undefined;
-        const renewalIntervalMs = Math.max(1_000, Math.floor(this.leaseMs / 3));
-        const renewalTimer = setInterval(() => {
-          if (released || renewalError || renewalInFlight) return;
-          renewalInFlight = this.client
-            .eval(RENEW_SCRIPT, 1, leasesKey, grantedLeaseId, this.leaseMs)
-            .then((renewed) => {
-              if (renewed === 0) throw new RateLimitStoreUnavailableError('Redis rate-limit concurrency lease lost');
-              if (renewed !== 1) throw invalidProtocolResponse('Redis rate-limit renewal response invalid');
-            })
-            .catch((error: unknown) => {
-              renewalError =
-                error instanceof RateLimitStoreUnavailableError
-                  ? error
-                  : new RateLimitStoreUnavailableError('Redis rate-limit renewal unavailable');
-            })
-            .finally(() => {
-              renewalInFlight = undefined;
-            });
-        }, renewalIntervalMs);
-        renewalTimer.unref?.();
-        return async () => {
-          if (released) return;
-          released = true;
-          clearInterval(renewalTimer);
-          await renewalInFlight;
-          let releasedLease: unknown;
-          try {
-            releasedLease = await this.client.eval(RELEASE_SCRIPT, 1, leasesKey, grantedLeaseId);
-          } catch {
-            throw new RateLimitStoreUnavailableError('Redis rate-limit release unavailable');
-          }
-          if (releasedLease !== 1) throw invalidProtocolResponse('Redis rate-limit release response invalid');
-          if (renewalError) throw renewalError;
-        };
+      throw new RateLimitAcquireTimeoutError(toolId, scope);
+    } catch (error) {
+      if (queue && attempted) {
+        // The grant may have reached Redis even when its response was lost or
+        // arrived after cancellation. Remove the wait ticket and lease together.
+        await this.client.eval(WITHDRAW_SCRIPT, 1 + queueKeys.length, leasesKey, ...queueKeys, queue.id, ticket)
+          .catch(() => undefined);
       }
-      const remainingAcquireMs = this.acquireTimeoutMs - (this.now() - started);
-      if (waitMs > remainingAcquireMs) break;
-      const jitterMs =
-        waitMs >= DEFAULT_CONCURRENCY_POLL_MS
-          ? Math.floor(this.random() * (MAX_CONCURRENCY_POLL_JITTER_MS + 1))
-          : 0;
-      const sleepMs = Math.max(1, Math.min(MAX_ACQUIRE_WAIT_MS, remainingAcquireMs, waitMs + jitterMs));
-      await this.sleep(sleepMs, signal);
+      throw error;
     }
-    throw new RateLimitAcquireTimeoutError(toolId, scope);
   }
 
-  async acquire(toolId: string, _nowMs?: number, workspaceId?: string, signal?: AbortSignal): Promise<() => Promise<void>> {
+  async acquire(
+    toolId: string,
+    _nowMs?: number,
+    workspaceId?: string,
+    signal?: AbortSignal,
+    priority?: RateLimitPriority,
+    queuedSignals?: AbortSignal[],
+  ): Promise<() => Promise<void>> {
     const spec = this.specs.get(toolId);
     if (!spec) throw new RateLimitStoreUnavailableError(`rate-limit configuration missing for ${toolId}`);
     const started = this.now();
@@ -369,8 +477,12 @@ export class RedisRateLimitStore implements RateLimitStore {
       workspaceId && workspaceId.trim() !== '' && workspaceId.trim() !== 'platform'
         ? tenantToolLimitNamespace(workspaceId)
         : null;
+    const queue = this.domainLookupPriority && toolId === PRIORITY_TOOL_ID
+      ? { id: randomUUID(), group: createHash('sha256').update(tenantNs ?? 'platform').digest('hex'), priority }
+      : undefined;
+    const waitSignal = queue && queuedSignals ? AbortSignal.any(queuedSignals) : signal;
     if (!tenantNs) {
-      return this.acquireBucket(this.namespace, toolId, spec, started, 'global', signal);
+      return this.acquireBucket(this.namespace, toolId, spec, started, 'global', queue, waitSignal);
     }
     // Two-tier anti-noisy-neighbor acquisition:
     // 1) Acquire per-tenant share slot FIRST (`ws:<workspaceId>:tool-limit:<toolId>`, <= 40%, min 1)
@@ -385,14 +497,14 @@ export class RedisRateLimitStore implements RateLimitStore {
     // Self-hosted SearXNG caps outbound rate at the global 3 RPS bucket; allow
     // one workspace up to 3 slots / 3 RPS so one slow query cannot head-of-line
     // block 4s summary or 12s domain lookups.
-    if (toolId === 'searxng.search' && this.tenantShareRatio === DEFAULT_TENANT_TOOL_SHARE_RATIO) {
+    if (toolId === PRIORITY_TOOL_ID && this.tenantShareRatio === DEFAULT_TENANT_TOOL_SHARE_RATIO) {
       tenantSpec.rps = Math.min(3, spec.rps);
       tenantSpec.concurrency = Math.min(3, spec.concurrency);
     }
-    const releaseTenant = await this.acquireBucket(tenantNs, toolId, tenantSpec, started, 'workspace', signal);
+    const releaseTenant = await this.acquireBucket(tenantNs, toolId, tenantSpec, started, 'workspace', queue, waitSignal);
     let releaseGlobal: () => Promise<void>;
     try {
-      releaseGlobal = await this.acquireBucket(this.namespace, toolId, spec, started, 'global', signal);
+      releaseGlobal = await this.acquireBucket(this.namespace, toolId, spec, started, 'global', queue, waitSignal);
     } catch (error) {
       await releaseTenant().catch(() => undefined);
       throw error;
