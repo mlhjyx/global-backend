@@ -2,10 +2,11 @@ import {
   Body,
   Controller,
   HttpCode,
+  Logger,
   Post,
   UseGuards,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiProperty, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiHeader, ApiOperation, ApiProperty, ApiTags } from '@nestjs/swagger';
 import { ArrayMaxSize, IsArray, IsIn, IsString, MaxLength } from 'class-validator';
 import { AuthGuard } from '../auth/auth.guard';
 import { Ctx } from '../auth/ctx.decorator';
@@ -14,7 +15,10 @@ import type { RequestContext } from '../auth/request-context';
 import { ScopesGuard } from '../auth/scopes.guard';
 import { envelope } from '../common/envelope';
 import { ApiEnvelope } from '../common/api-envelope.decorator';
-import { OutreachDncServiceTokenGuard } from './outreach-dnc-service-token.guard';
+import {
+  OUTREACH_INTERNAL_SERVICE_TOKEN_HEADER,
+  OutreachDncServiceTokenGuard,
+} from './outreach-dnc-service-token.guard';
 import {
   OUTREACH_DNC_MAX_EMAILS,
   OUTREACH_DNC_REASONS,
@@ -59,15 +63,17 @@ class SuppressOutreachDncDto {
  * 11-4 增加 suppress：退订/投诉/退信经控制面写入平台级抑制（幂等）。
  */
 @ApiTags('Outreach')
-@ApiBearerAuth()
 @Controller('outreach/dnc')
-@UseGuards(AuthGuard, ScopesGuard)
-@RequireScopes('compliance:manage')
 export class OutreachDncController {
+  private readonly logger = new Logger(OutreachDncController.name);
+
   constructor(private readonly dnc: OutreachDncService) {}
 
   @Post('check')
   @HttpCode(200)
+  @UseGuards(AuthGuard, ScopesGuard)
+  @RequireScopes('compliance:manage')
+  @ApiBearerAuth()
   @ApiOperation({
     summary: '检查邮箱是否被租户禁联名单或平台全局抑制命中',
     description:
@@ -86,10 +92,15 @@ export class OutreachDncController {
   @Post('suppress')
   @HttpCode(200)
   @UseGuards(OutreachDncServiceTokenGuard)
+  @ApiHeader({
+    name: OUTREACH_INTERNAL_SERVICE_TOKEN_HEADER,
+    required: true,
+    description: 'gain-saas 控制面服务令牌（env OUTREACH_INTERNAL_SERVICE_TOKEN）',
+  })
   @ApiOperation({
     summary: '写入平台级外联抑制（退订/投诉/退信）',
     description:
-      '规范化邮箱后只存带 pepper HMAC-SHA256；同一邮箱重复写入幂等。调用方必须已确认退订/投诉事实。',
+      '服务间端点（gain-saas 控制面，x-service-token）。规范化邮箱后只存带 pepper HMAC-SHA256；同一邮箱重复写入幂等。调用方必须已确认退订/投诉事实。',
   })
   @ApiEnvelope({
     type: 'object',
@@ -98,6 +109,7 @@ export class OutreachDncController {
   })
   async suppress(@Body() dto: SuppressOutreachDncDto) {
     await this.dnc.suppressGlobal(dto);
+    this.logger.log('Global outreach suppression accepted via service token');
     return envelope({ suppressed: true });
   }
 }

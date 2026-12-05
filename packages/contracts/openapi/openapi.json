@@ -3915,9 +3915,19 @@
     },
     "/api/v1/outreach/dnc/suppress": {
       "post": {
-        "description": "规范化邮箱后只存带 pepper HMAC-SHA256；同一邮箱重复写入幂等。调用方必须已确认退订/投诉事实。",
+        "description": "服务间端点（gain-saas 控制面，x-service-token）。规范化邮箱后只存带 pepper HMAC-SHA256；同一邮箱重复写入幂等。调用方必须已确认退订/投诉事实。",
         "operationId": "OutreachDncController_suppress_v1",
-        "parameters": [],
+        "parameters": [
+          {
+            "name": "x-service-token",
+            "in": "header",
+            "description": "gain-saas 控制面服务令牌（env OUTREACH_INTERNAL_SERVICE_TOKEN）",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -3956,17 +3966,9 @@
             }
           }
         },
-        "security": [
-          {
-            "bearer": []
-          }
-        ],
         "summary": "写入平台级外联抑制（退订/投诉/退信）",
         "tags": [
           "Outreach"
-        ],
-        "x-required-scopes": [
-          "compliance:manage"
         ]
       }
     },
