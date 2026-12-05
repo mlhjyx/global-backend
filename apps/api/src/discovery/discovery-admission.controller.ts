@@ -3,9 +3,10 @@ import {
   NotFoundException, Param, ParseUUIDPipe, ServiceUnavailableException, UseGuards,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiHeader, ApiOperation, ApiParam, ApiProperty, ApiPropertyOptional, ApiResponse, ApiTags } from '@nestjs/swagger';
-import { Prisma } from '@prisma/client';
+import type { Prisma } from '@prisma/client';
 import { isUUID } from 'class-validator';
 import type { NextFunction, Request, Response } from 'express';
+import { timingSafeEqual } from 'node:crypto';
 import { AuthGuard } from '../auth/auth.guard';
 import { Ctx } from '../auth/ctx.decorator';
 import { DISCOVERY_ADMISSION_READ_SCOPE } from '../auth/discovery-reconciler-identity';
@@ -89,6 +90,17 @@ class DiscoveryAdmissionErrorDto {
   error!: DiscoveryAdmissionErrorBodyDto;
 }
 
+type AdmissionRow = {
+  id: string;
+  planId: string;
+  attemptId: string;
+  icpId: string;
+  status: string;
+  completedAt: Date | null;
+  taskRef: Prisma.JsonValue;
+  requestSha256: string | null;
+};
+
 function admissionError(status: number, description: string, code: string, message: string): MethodDecorator {
   return ApiResponse({
     status, description, headers: RESPONSE_HEADERS, type: DiscoveryAdmissionErrorDto,
@@ -120,7 +132,22 @@ export class DiscoveryAdmissionController {
   @admissionError(403, '没有受理查询权限', 'SCOPE_REQUIRED', 'required authorization scope is missing')
   @admissionError(404, '当前空间未见可绑定记录。外空间和不可见记录返回相同结果', 'NOT_FOUND', 'execution attempt not found')
   @admissionError(409, '当前空间已占用该键，原请求摘要不匹配', 'DISCOVERY_ATTEMPT_REQUEST_CONFLICT', 'attempt already binds a different request')
-  @admissionError(503, '暂时无法可靠验签或读取受理记录', 'DISCOVERY_ADMISSION_UNAVAILABLE', 'discovery admission lookup is unavailable')
+  @ApiResponse({
+    status: 503,
+    description: '暂时无法可靠验签或读取受理记录',
+    headers: RESPONSE_HEADERS,
+    type: DiscoveryAdmissionErrorDto,
+    examples: {
+      authUnavailable: {
+        summary: '验签依赖暂不可用',
+        value: { error: { code: 'AUTH_VERIFICATION_UNAVAILABLE', message: 'authentication verification is unavailable' } },
+      },
+      readUnavailable: {
+        summary: '数据库读取暂不可用',
+        value: { error: { code: 'DISCOVERY_ADMISSION_UNAVAILABLE', message: 'discovery admission lookup is unavailable' } },
+      },
+    },
+  })
   async getExecutionAttempt(
     @Ctx() { workspaceId }: RequestContext,
     @Param('planId', ParseUUIDPipe) planId: string,
@@ -131,26 +158,21 @@ export class DiscoveryAdmissionController {
       throw new BadRequestException('X-Execution-Request-SHA256 must be 64 lowercase hexadecimal characters');
     }
 
-    const run = await this.prisma.withWorkspace(workspaceId, async (tx) => {
+    const [run] = await this.prisma.withWorkspace(workspaceId, async (tx) => {
       await tx.$executeRaw`SET TRANSACTION READ ONLY`;
-      const plan = await tx.discoveryQueryPlan.findUnique({
-        where: { id: planId.toLowerCase(), workspaceId },
-        select: { id: true },
-      });
-      if (!plan) return null;
-      return tx.discoveryRun.findUnique({
-        where: {
-          workspaceId_planId_executionAttemptId: {
-            workspaceId, planId: plan.id, executionAttemptId: attemptId.toLowerCase(),
-          },
-          executionContractVersion: ADMISSION_CONTRACT_VERSION,
-        },
-        select: {
-          id: true, planId: true, icpId: true, status: true, completedAt: true,
-          taskRef: true, executionRequestSha256: true,
-        },
-      });
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, maxWait: 1_000, timeout: 3_000 })
+      await tx.$executeRaw`SET LOCAL statement_timeout = '2500ms'`;
+      return tx.$queryRaw<AdmissionRow[]>`
+        SELECT run.id, run.plan_id AS "planId", run.execution_attempt_id AS "attemptId",
+               run.icp_id AS "icpId", run.status, run.completed_at AS "completedAt",
+               run.task_ref AS "taskRef", run.execution_request_sha256 AS "requestSha256"
+        FROM public.discovery_query_plan AS plan
+        JOIN public.discovery_run AS run
+          ON run.workspace_id = plan.workspace_id AND run.plan_id = plan.id
+        WHERE plan.workspace_id = ${workspaceId}::uuid AND plan.id = ${planId}::uuid
+          AND run.execution_attempt_id = ${attemptId}::uuid
+          AND run.execution_contract_version = ${ADMISSION_CONTRACT_VERSION}
+      `;
+    }, { maxWait: 1_000, timeout: 3_000 })
       .catch(() => {
         throw new ServiceUnavailableException({
           error: { code: 'DISCOVERY_ADMISSION_UNAVAILABLE', message: 'discovery admission lookup is unavailable' },
@@ -163,7 +185,8 @@ export class DiscoveryAdmissionController {
         typeof ref.taskRunId !== 'string' || !isUUID(ref.taskRunId)) {
       throw new NotFoundException({ error: { code: 'NOT_FOUND', message: 'execution attempt not found' } });
     }
-    if (run.executionRequestSha256 !== requestSha256) {
+    if (typeof run.requestSha256 !== 'string' || !REQUEST_SHA256_PATTERN.test(run.requestSha256) ||
+        !timingSafeEqual(Buffer.from(run.requestSha256, 'hex'), Buffer.from(requestSha256, 'hex'))) {
       throw new ConflictException({
         error: { code: 'DISCOVERY_ATTEMPT_REQUEST_CONFLICT', message: 'attempt already binds a different request' },
       });
@@ -172,9 +195,9 @@ export class DiscoveryAdmissionController {
     return envelope({
       executionContractVersion: ADMISSION_CONTRACT_VERSION,
       planId: run.planId,
-      attemptId: attemptId.toLowerCase(),
+      attemptId: run.attemptId,
       taskRef: { taskId: ref.taskId, taskRunId: ref.taskRunId },
-      requestSha256,
+      requestSha256: run.requestSha256,
       runId: run.id,
       icpId: run.icpId,
       status: run.status,

@@ -48,9 +48,9 @@ SaaS 后台使用 `GET /query-plans/{planId}/execution-attempts/{attemptId}` 核
 
 在引擎换版窗口，向现有 `AUTH_ROLE_SCOPE_MAP_JSON` 对象追加 `"saas-discovery-reconciler": ["acquisition:admission:read"]`，保留其余映射。引擎只接受两者互相独占。SaaS 使用当前引擎信任的 issuer、audience 和 RS256 JWKS，`sub` 固定为 `saas-discovery-reconciler`，`roles` 只包含该角色，工作空间声明为单个 UUID，并带有整数秒的 `iat` 和 `exp`，有效期最长 60 秒。该身份只可调用本 GET。回退时先停 SaaS 对本接口的调用，再还原映射和引擎版本。
 
-- `200` 返回已提交的 run、任务引用及当前状态。SaaS 再核对 `planId`、有效键、摘要、`taskRef.taskId` 和 `taskRef.taskRunId`。`completedAt` 可以为空。
+- `200` 返回已提交的 run、任务引用及当前状态。`planId` 和 `attemptId` 为小写 UUID，`taskRef` 的两个 UUID 保留原 POST 大小写。SaaS 核对上述四个 UUID 时，先把响应和原请求中的对应值转成小写。摘要按原请求的大小写计算，核对时直接比对摘要。`completedAt` 可以为空。
 - `404` 对未见、跨空间、不可见及没有有效任务引用的记录使用同一响应。404 是本次读取观察，原 POST 此时可能尚未提交。
-- `409 DISCOVERY_ATTEMPT_REQUEST_CONFLICT` 表示本空间可见的任务绑定摘要不同，响应不含原记录。无法读取时返回 `503`。查询不会写入 run、出箱、预算或工作流。
+- `409 DISCOVERY_ATTEMPT_REQUEST_CONFLICT` 表示本空间可见的任务绑定摘要不同，响应不含原记录。无法读取时返回 `503 DISCOVERY_ADMISSION_UNAVAILABLE`。远端 JWKS 拉取失败返回 `503 AUTH_VERIFICATION_UNAVAILABLE`，JWT 无效时返回 `401`。查询不会写入 run、出箱、预算或工作流。
 
 #### v4 请求摘要与固定向量
 

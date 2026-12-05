@@ -1,6 +1,6 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { Injectable, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { createRemoteJWKSet, customFetch, jwtVerify, JWTPayload } from 'jose';
-import { TokenVerifier } from './token-verifier';
+import { authVerificationUnavailable, TokenVerifier } from './token-verifier';
 import { DISCOVERY_V3_JWT_CLAIM, parseDiscoveryV3TaskClaim } from './discovery-v3-admission-contract';
 import { RequestContext } from './request-context';
 import { isOutreachOutcomeServiceToken, OUTREACH_OUTCOME_ROLE } from './outreach-outcome-identity';
@@ -91,23 +91,39 @@ export async function boundedJwksFetch(
   input: Parameters<typeof fetch>[0],
   init?: Parameters<typeof fetch>[1],
 ): Promise<Response> {
-  const response = await fetch(input, {
-    ...init,
-    signal: AbortSignal.timeout(JWKS_FETCH_TIMEOUT_MS),
-  });
-  const declared = Number(response.headers.get('content-length') ?? 0);
-  if (Number.isFinite(declared) && declared > JWKS_MAX_BYTES) {
-    throw new Error('JWKS document exceeds size limit');
+  try {
+    const response = await fetch(input, {
+      ...init,
+      signal: AbortSignal.timeout(JWKS_FETCH_TIMEOUT_MS),
+    });
+    const declared = Number(response.headers.get('content-length') ?? 0);
+    if (response.status !== 200 || declared > JWKS_MAX_BYTES) {
+      await response.body?.cancel();
+      throw authVerificationUnavailable();
+    }
+    if (!response.body) return response;
+
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > JWKS_MAX_BYTES) {
+          await reader.cancel();
+          throw authVerificationUnavailable();
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return new Response(Buffer.concat(chunks, size), { headers: response.headers });
+  } catch {
+    throw authVerificationUnavailable();
   }
-  const body = await response.arrayBuffer();
-  if (body.byteLength > JWKS_MAX_BYTES) {
-    throw new Error('JWKS document exceeds size limit');
-  }
-  return new Response(body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers: response.headers,
-  });
 }
 
 @Injectable()
@@ -143,7 +159,8 @@ export class JwksTokenVerifier extends TokenVerifier {
       });
       payload = verified.payload;
       signingAlgorithm = verified.protectedHeader.alg;
-    } catch {
+    } catch (error) {
+      if (error instanceof ServiceUnavailableException) throw error;
       throw new UnauthorizedException({
         error: { code: 'TOKEN_INVALID', message: 'token verification failed' },
       });
@@ -154,8 +171,8 @@ export class JwksTokenVerifier extends TokenVerifier {
       const workspaceId = normalizeWorkspaceClaim(payload[this.wsClaim]);
       const roles = normalizeTokenRoles(payload[this.rolesClaim]);
       const claim = payload[DISCOVERY_V3_JWT_CLAIM];
-      if (roles.includes(DISCOVERY_RECONCILER_ROLE)) {
-        if (roles.length !== 1 || claim !== undefined ||
+      if (userId === DISCOVERY_RECONCILER_ROLE || roles.includes(DISCOVERY_RECONCILER_ROLE)) {
+        if (roles.length !== 1 || roles[0] !== DISCOVERY_RECONCILER_ROLE || claim !== undefined ||
             !isDiscoveryReconcilerToken(payload, signingAlgorithm, this.clockSkewS)) {
           throw new Error('invalid discovery reconciler service identity');
         }

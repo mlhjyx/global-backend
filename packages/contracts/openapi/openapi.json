@@ -11471,10 +11471,24 @@
                 "schema": {
                   "$ref": "#/components/schemas/DiscoveryAdmissionErrorDto"
                 },
-                "example": {
-                  "error": {
-                    "code": "DISCOVERY_ADMISSION_UNAVAILABLE",
-                    "message": "discovery admission lookup is unavailable"
+                "examples": {
+                  "authUnavailable": {
+                    "summary": "验签依赖暂不可用",
+                    "value": {
+                      "error": {
+                        "code": "AUTH_VERIFICATION_UNAVAILABLE",
+                        "message": "authentication verification is unavailable"
+                      }
+                    }
+                  },
+                  "readUnavailable": {
+                    "summary": "数据库读取暂不可用",
+                    "value": {
+                      "error": {
+                        "code": "DISCOVERY_ADMISSION_UNAVAILABLE",
+                        "message": "discovery admission lookup is unavailable"
+                      }
+                    }
                   }
                 }
               }
