@@ -420,6 +420,7 @@ export function createUnderstandingActivities(deps: {
         apply: (transaction) => transaction.companyProfile.update({
           where: { id: args.companyId },
           data: {
+            version: { increment: 1 },
             ...(profile.industry ? { industry: describeWebsiteIndustry(profile.industry, profile.businessActivity) } : {}),
             ...(profile.summary ? { summary: profile.summary } : {}),
           },
@@ -438,6 +439,7 @@ export function createUnderstandingActivities(deps: {
           where: { id: args.companyId },
           data: {
             status: args.status,
+            version: { increment: 1 },
             ...(args.status === 'REVIEW' && args.partial !== undefined
               ? { understandingPartial: args.partial }
               : {}),
@@ -472,6 +474,7 @@ export function createUnderstandingActivities(deps: {
           where: { id: args.companyId },
           data: {
             status: 'DRAFT',
+            version: { increment: 1 },
             understandingFailedAt: new Date(),
             understandingLastError: label,
             understandingPartial: false,
@@ -974,7 +977,7 @@ export function createUnderstandingActivities(deps: {
           apply: async (transaction) => {
             await transaction.companyProfile.update({
               where: { id: args.companyId },
-              data: { publicContacts: contacts as never },
+              data: { publicContacts: contacts as never, version: { increment: 1 } },
             });
             return contacts.length;
           },

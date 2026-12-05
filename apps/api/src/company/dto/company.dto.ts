@@ -32,6 +32,9 @@ export class CompanyDto {
   })
   websiteChannel?: SellerWebsiteChannel | null;
 
+  @ApiProperty({ description: '档案修订版本，用于提交修改建议时检测过期表单' })
+  version!: number;
+
   @ApiProperty({ enum: ['DRAFT', 'ENRICHING', 'REVIEW', 'ACTIVE'] })
   status!: string;
 
@@ -97,6 +100,7 @@ export class CompanyDto {
   static from(
     c: {
       id: string;
+      version: number;
       name: string;
       website: string | null;
       status: string;
@@ -114,6 +118,7 @@ export class CompanyDto {
   ): CompanyDto {
     return {
       id: c.id,
+      version: c.version,
       name: c.name,
       website: c.website,
       websiteChannel: classifySellerWebsiteChannel(c.website),

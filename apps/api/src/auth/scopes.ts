@@ -5,6 +5,8 @@ export const GENERAL_AUTHORIZATION_SCOPES = Object.freeze([
   'acquisition:read',
   'acquisition:write',
   'acquisition:review',
+  'profile:write:formal',
+  'claims:review:formal',
   'acquisition:event:ack',
   'acquisition:label:write',
   'acquisition:identity:review',
@@ -101,6 +103,12 @@ function parseConfiguredMap(raw: string): RoleScopeMap {
       }
       if ((scope === OUTREACH_OUTCOME_SCOPE) !== (role === OUTREACH_OUTCOME_ROLE)) {
         throw new Error('outreach:outcome:write and saas-outcome-writer are exclusive to each other');
+      }
+      if (
+        (scope === 'profile:write:formal' || scope === 'claims:review:formal') &&
+        role !== 'saas-admin'
+      ) {
+        throw new Error(`AUTH_ROLE_SCOPE_MAP_JSON cannot grant ${scope} to role: ${role}`);
       }
       unique.add(scope as AuthorizationScope);
     }

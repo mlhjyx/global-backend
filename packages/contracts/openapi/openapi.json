@@ -3602,6 +3602,8 @@
                               "acquisition:read",
                               "acquisition:write",
                               "acquisition:review",
+                              "profile:write:formal",
+                              "claims:review:formal",
                               "acquisition:event:ack",
                               "acquisition:label:write",
                               "acquisition:identity:review",
@@ -4304,7 +4306,7 @@
           "Companies"
         ],
         "x-required-scopes": [
-          "acquisition:write"
+          "profile:write:formal"
         ]
       },
       "get": {
@@ -4578,7 +4580,7 @@
           "Companies"
         ],
         "x-required-scopes": [
-          "acquisition:write"
+          "profile:write:formal"
         ]
       }
     },
@@ -4740,7 +4742,7 @@
           "Companies"
         ],
         "x-required-scopes": [
-          "acquisition:write"
+          "profile:write:formal"
         ]
       },
       "delete": {
@@ -4794,7 +4796,7 @@
           "Companies"
         ],
         "x-required-scopes": [
-          "acquisition:write"
+          "profile:write:formal"
         ],
         "description": "软删除 DRAFT 档案：列表与详情不再可见，关联事实与审计保留；物理删除归 owner/DSR。非 DRAFT 返回 409 COMPANY_NOT_DELETABLE。"
       }
@@ -5151,7 +5153,7 @@
     },
     "/api/v1/companies/{companyId}/onboarding-facts": {
       "post": {
-        "description": "只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。",
+        "description": "只写卖家事实（名称/行业/目标市场/产品/业务邮箱），零模型调用、不出网、不消费 Grant；industryCode 以受控词表校验并回填 industry 标签；products 落 Offering(source=onboarding)。官网理解排队或运行中返回 409，避免理解回填稍后覆盖客户选择。需要 profile:write:formal。",
         "operationId": "CompanyController_applyOnboardingFacts_v1",
         "parameters": [
           {
@@ -5203,7 +5205,7 @@
           "Companies"
         ],
         "x-required-scopes": [
-          "acquisition:write"
+          "profile:write:formal"
         ]
       }
     },
@@ -5322,9 +5324,9 @@
           "Companies"
         ],
         "x-required-scopes": [
-          "acquisition:review"
+          "profile:write:formal"
         ],
-        "description": "人工确认企业可用：REVIEW → ACTIVE，是显式的 Gate 出口。需要 acquisition:review。"
+        "description": "人工确认企业可用：REVIEW → ACTIVE，是显式的 Gate 出口。需要 profile:write:formal。"
       }
     },
     "/api/v1/companies/{companyId}/website-candidates": {
@@ -5667,6 +5669,221 @@
         ],
         "x-required-scopes": [
           "acquisition:read"
+        ]
+      }
+    },
+    "/api/v1/companies/{companyId}/profile-suggestions": {
+      "post": {
+        "operationId": "CompanyProfileSuggestionsController_submit_v1",
+        "parameters": [
+          {
+            "name": "companyId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SubmitCompanyProfileSuggestionDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/CompanyProfileSuggestionDto"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "提交 DRAFT 档案修改建议，待管理员审批",
+        "tags": [
+          "Companies"
+        ],
+        "x-required-scopes": [
+          "acquisition:write"
+        ]
+      },
+      "get": {
+        "operationId": "CompanyProfileSuggestionsController_list_v1",
+        "parameters": [
+          {
+            "name": "companyId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/CompanyProfileSuggestionDto"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "查看待审档案建议（按提交时间取最早 50 条）",
+        "tags": [
+          "Companies"
+        ],
+        "x-required-scopes": [
+          "profile:write:formal"
+        ]
+      }
+    },
+    "/api/v1/companies/{companyId}/profile-suggestions/{suggestionId}/approve": {
+      "post": {
+        "operationId": "CompanyProfileSuggestionsController_approve_v1",
+        "parameters": [
+          {
+            "name": "companyId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "suggestionId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/CompanyProfileSuggestionDto"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "批准档案建议，在同一事务正式写入档案",
+        "tags": [
+          "Companies"
+        ],
+        "x-required-scopes": [
+          "profile:write:formal"
+        ]
+      }
+    },
+    "/api/v1/companies/{companyId}/profile-suggestions/{suggestionId}/reject": {
+      "post": {
+        "operationId": "CompanyProfileSuggestionsController_reject_v1",
+        "parameters": [
+          {
+            "name": "companyId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "suggestionId",
+            "required": true,
+            "in": "path",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/CompanyProfileSuggestionDto"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "驳回档案建议，保留正式档案",
+        "tags": [
+          "Companies"
+        ],
+        "x-required-scopes": [
+          "profile:write:formal"
         ]
       }
     },
@@ -6316,9 +6533,9 @@
           "Seller Documents"
         ],
         "x-required-scopes": [
-          "acquisition:review"
+          "claims:review:formal"
         ],
-        "description": "软删一份资料：置 deleted_at 并从列表与下载中消失；对象与分块的物理清理在受控清理管线（DSR 同路径）完成。需要 acquisition:review。"
+        "description": "软删一份资料：置 deleted_at 并从列表与下载中消失；对象与分块的物理清理在受控清理管线（DSR 同路径）完成。需要 claims:review:formal。"
       }
     },
     "/api/v1/seller-documents/{documentId}/download-url": {
@@ -6871,9 +7088,9 @@
           "Claims"
         ],
         "x-required-scopes": [
-          "acquisition:review"
+          "claims:review:formal"
         ],
-        "description": "审批通过一条待审事实：NEEDS_REVIEW → APPROVED，并发出 ClaimApproved 事件供下游使用。需要 acquisition:review。"
+        "description": "审批通过一条待审事实：NEEDS_REVIEW → APPROVED，并发出 ClaimApproved 事件供下游使用。需要 claims:review:formal。"
       }
     },
     "/api/v1/claims/{claimId}/reject": {
@@ -6929,9 +7146,9 @@
           "Claims"
         ],
         "x-required-scopes": [
-          "acquisition:review"
+          "claims:review:formal"
         ],
-        "description": "驳回一条待审事实：NEEDS_REVIEW → REVOKED。需要 acquisition:review。"
+        "description": "驳回一条待审事实：NEEDS_REVIEW → REVOKED。需要 claims:review:formal。"
       }
     },
     "/api/v1/companies/{companyId}/claim-drafts": {
@@ -7060,7 +7277,7 @@
           "Claims"
         ],
         "x-required-scopes": [
-          "acquisition:review"
+          "claims:review:formal"
         ],
         "description": "撤销一条已批准事实：APPROVED → REVOKED，并发出 ClaimRevoked——下游必须停止使用该事实。"
       }
@@ -7181,7 +7398,7 @@
           "Claims"
         ],
         "x-required-scopes": [
-          "acquisition:review"
+          "claims:review:formal"
         ],
         "description": "裁决一条冲突：保留指定的事实，另一条置 REVOKED。"
       }
@@ -22485,6 +22702,10 @@
             "nullable": true,
             "description": "卖家网站渠道类型（由 website 派生；仅卖家建档允许 1688 / 阿里国际站店铺链接）"
           },
+          "version": {
+            "type": "number",
+            "description": "档案修订版本，用于提交修改建议时检测过期表单"
+          },
           "status": {
             "type": "string",
             "enum": [
@@ -22556,6 +22777,7 @@
           "id",
           "name",
           "website",
+          "version",
           "status",
           "industry",
           "summary",
@@ -22825,6 +23047,93 @@
           "evidence",
           "confidence",
           "createdAt"
+        ]
+      },
+      "CompanyProfileSuggestionDto": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "baseVersion": {
+            "type": "number"
+          },
+          "patch": {
+            "$ref": "#/components/schemas/UpdateCompanyDto"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "PENDING",
+              "APPROVED",
+              "REJECTED"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "baseVersion",
+          "patch",
+          "status",
+          "createdAt"
+        ]
+      },
+      "SubmitCompanyProfileSuggestionDto": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "description": "企业名称"
+          },
+          "website": {
+            "type": "string",
+            "format": "uri",
+            "maxLength": 2048,
+            "description": "企业官网（http/https）；补填后将可启动理解"
+          },
+          "industry": {
+            "type": "string",
+            "maxLength": 200,
+            "description": "所属行业"
+          },
+          "industryCode": {
+            "type": "string",
+            "maxLength": 32,
+            "description": "受控行业码；不随 industry 一起给出时，改为自由文本会清空受控码。"
+          },
+          "targetMarkets": {
+            "description": "目标市场（ISO 3166-1 alpha-2），最多 30 个",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "businessEmail": {
+            "type": "string",
+            "format": "email",
+            "maxLength": 320,
+            "description": "业务邮箱"
+          },
+          "productDescription": {
+            "type": "string",
+            "maxLength": 2000,
+            "description": "简短产品与工厂描述（1~2000 字；写回企业简介）"
+          },
+          "expectedVersion": {
+            "type": "number",
+            "minimum": 1,
+            "description": "正在编辑的档案版本"
+          }
+        },
+        "required": [
+          "expectedVersion"
         ]
       },
       "PresignSellerDocumentResponseDto": {

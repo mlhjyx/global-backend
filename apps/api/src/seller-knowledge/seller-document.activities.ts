@@ -21,7 +21,6 @@ import { computePdfPageBatches, countPdfPages } from './pdf-page-utils';
 import {
   analyzeSellerDocumentTextChunks,
   analyzeSellerDocumentVisionPages,
-  persistSellerDocumentAiFindings,
   type SellerDocumentAiProduct,
 } from './seller-document-ai-analyzer';
 
@@ -381,8 +380,6 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         tailPagesPending: boolean;
         visionUsed: boolean;
         visionProducts: SellerDocumentAiProduct[];
-        visionIndustry?: string;
-        visionSummary?: string;
       }
     | { ok: false; code: string; terminal: boolean }
   > {
@@ -452,8 +449,6 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
 
     let visionUsed = false;
     let visionProducts: SellerDocumentAiProduct[] = [];
-    let visionIndustry: string | undefined;
-    let visionSummary: string | undefined;
 
     // L3 按需兜底：仅当 PDF 文本密度极稀疏（典型为转曲印刷画册/扫描件）时触发 force_ocr + 视觉模型
     if (isPdf && isSparsePdfText(markdown, parsedPages ?? 1)) {
@@ -502,8 +497,6 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
         if (vision.visionUsed) {
           visionUsed = true;
           visionProducts = vision.products;
-          visionIndustry = vision.industry;
-          visionSummary = vision.summary;
           const extraMd =
             vision.transcribedMarkdown?.trim() || buildSyntheticMarkdownFromProducts(vision.products);
           if (extraMd) {
@@ -521,8 +514,6 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       tailPagesPending,
       visionUsed,
       visionProducts,
-      ...(visionIndustry ? { visionIndustry } : {}),
-      ...(visionSummary ? { visionSummary } : {}),
     };
   }
 
@@ -566,18 +557,12 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
     chunks: ReadonlyArray<{ seq: number; text: string; meta?: unknown }>;
     chunkSeqs?: readonly number[];
     visionProducts?: readonly SellerDocumentAiProduct[];
-    visionIndustry?: string;
-    visionSummary?: string;
-    visionUsed: boolean;
     correlationSuffix?: string;
     pulse: (stage: string) => void;
     signal?: AbortSignal;
   }): Promise<{ aiProductsCount: number; aiClaimsCount: number }> {
-    let aiProductsCount = 0;
     let aiClaimsCount = 0;
     const allProducts: SellerDocumentAiProduct[] = [...(args.visionProducts ?? [])];
-    let industry = args.visionIndustry;
-    let summary = args.visionSummary;
     let modelSuggestionsByChunk = new Map<number, Array<{ type: string; statement: string; quote: string; confidence?: number }>>();
 
     // L2 轻量文本 AI 抽取：在有网关时运行，缺失账户或瞬态失败优雅降级，绝不影响文档 ready 状态
@@ -595,30 +580,12 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
       });
       if (!analyzed.skipped) {
         allProducts.push(...analyzed.products);
-        if (!industry && analyzed.industry) industry = analyzed.industry;
-        if (!summary && analyzed.summary) summary = analyzed.summary;
         modelSuggestionsByChunk = analyzed.modelSuggestionsByChunk;
       }
     }
 
-    if (allProducts.length > 0 || industry || summary) {
-      try {
-        const persisted = await persistSellerDocumentAiFindings(deps.prisma, {
-          workspaceId: args.input.workspaceId,
-          companyId: args.input.companyId,
-          products: allProducts,
-          industry,
-          summary,
-        });
-        aiProductsCount = persisted.offeringsUpserted;
-      } catch (persistError) {
-        log.warn(
-          `seller document AI offering persist skipped (${args.input.documentId}): ${
-            persistError instanceof Error ? persistError.message : String(persistError)
-          }`,
-        );
-      }
-    }
+    // 画册解析只保留抽取数量与带出处的待审事实，正式档案和产品不从上传链路回填。
+    const aiProductsCount = new Set(allProducts.map(({ name }) => name)).size;
 
     // S2 确定性 + 模型原句字节核验要点草稿（严格 NEEDS_REVIEW，零幻觉）：
     if (deps.claims) {
@@ -800,9 +767,6 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           filename,
           chunks,
           visionProducts: parsed.visionProducts,
-          visionIndustry: parsed.visionIndustry,
-          visionSummary: parsed.visionSummary,
-          visionUsed: parsed.visionUsed,
           correlationSuffix: `rev${published}`,
           pulse,
           signal,
@@ -1026,7 +990,6 @@ export function createSellerDocumentActivities(deps: SellerDocumentActivityDeps)
           filename,
           chunks: tailChunksWithSeq,
           chunkSeqs: appendedSeqs,
-          visionUsed: false,
           correlationSuffix: `tail-rev${persistedTail.parseRevision}`,
           pulse,
           signal,

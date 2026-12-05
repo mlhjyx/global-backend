@@ -626,10 +626,37 @@ model CompanyProfile {
   marketCandidateGenerationHeads MarketCandidateGenerationHead[]
 
   claimDocumentEvidence ClaimDocumentEvidence[]
+  profileSuggestions CompanyProfileSuggestion[]
 
   @@unique([id, workspaceId], map: "company_profile_id_workspace_id_key")
   @@index([workspaceId])
   @@map("company_profile")
+}
+
+enum CompanyProfileSuggestionStatus {
+  PENDING
+  APPROVED
+  REJECTED
+
+  @@map("company_profile_suggestion_status")
+}
+
+model CompanyProfileSuggestion {
+  id             String                         @id @default(uuid()) @db.Uuid
+  workspaceId    String                         @map("workspace_id") @db.Uuid
+  companyId      String                         @map("company_id") @db.Uuid
+  baseVersion    Int                            @map("base_version")
+  patch          Json
+  status         CompanyProfileSuggestionStatus @default(PENDING)
+  submittedBy    String                         @map("submitted_by")
+  createdAt      DateTime                       @default(now()) @map("created_at") @db.Timestamptz(3)
+  reviewedBy     String?                        @map("reviewed_by")
+  reviewedAt     DateTime?                      @map("reviewed_at") @db.Timestamptz(3)
+
+  company CompanyProfile @relation(fields: [companyId, workspaceId], references: [id, workspaceId], onDelete: Cascade, onUpdate: NoAction, map: "company_profile_suggestion_company_fkey")
+
+  @@index([workspaceId, companyId, status, createdAt, id], map: "company_profile_suggestion_queue_idx")
+  @@map("company_profile_suggestion")
 }
 
 /// 卖家资料库文档（模块 02，Phase 2）：挂公司档案的原始资料。
