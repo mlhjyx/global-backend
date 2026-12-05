@@ -47,6 +47,7 @@ CI 只做基础检查（构建、类型检查、lint、G17、OpenAPI 一致性�
 - **数据库迁移安全**：新增迁移只写前向 SQL，不改已应用的历史迁移，注意锁超时与约束安全。删表、删列、删角色属于高风险改动，按高风险 PR 流程处理。
 - **合同兼容顺序**：删除或破坏性修改 SaaS 在用的接口时，必须先让 `gain-saas` 停止调用并上线，再在引擎 PR 中删改接口并加 `breaking-api` 标签。事件演进见 [事件合同](packages/contracts/events/)。
 - **Temporal 工作流确定性**：Workflow 代码必须可确定性重放，所有网络、数据库等 I/O 留在 Activity 中；影响历史重放的改动要先用 `patched()` 做版本演进或等在途工作流排空。
+- **模型任务登记**：改动提示词、模型、推理档位或主备路由时，同步更新[模型台账](docs/governance/model-task-registry.json)与变更记录，按[模型治理规矩](docs/backend/model-governance.md)完成固定样本对比。
 - **出网与技术限额**：外部抓取与调用遵守 ToolBroker、来源政策和 SSRF 防护，执行次数、并发与超时限额由 [execution-limits](apps/api/src/execution-limits/) 统一控制。
 - **公开仓库与密钥边界**：本仓公开，密钥只从受控环境或密钥存储注入，不读取、不打印、不提交密钥，保留提交与推送时的密钥扫描 hook。
 

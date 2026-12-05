@@ -26,7 +26,7 @@
   "registrations": {
     "market.candidates.generate": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "bf40386626e47f2c14bdc3e73a8f8650d767bee0e81f2054e483128e8786c939",
+      "promptTemplateHash": "04d47ce9a023986ec477ca96f2f57766901e1658322225e287f2bbf9f7f65b54",
       "promptSources": [
         "apps/api/src/market-candidate-generation/generation.service.ts#SYSTEM",
         "apps/api/src/market-candidate-generation/generation.service.ts#PREFIX",
@@ -49,9 +49,9 @@
     },
     "company_understanding.extract_claims": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "947c16f5d96845e8413bfd30dc5cb1c845087030b9ccdc9a5ebce7c4f84c7b14",
+      "promptTemplateHash": "60290bec691932aeb6d5b8bac3b87d903bed25cb0501385a809e0c8b8a7a7e00",
       "promptSources": [
-        "apps/api/src/temporal/understanding.activities.ts#extractClaims",
+        "apps/api/src/temporal/understanding.activities.ts#buildWebsiteExtractionPrompt",
         "apps/api/src/model-gateway/untrusted-content.ts"
       ],
       "sourceDefaultModel": "deepseek-flash",
@@ -71,9 +71,9 @@
     },
     "company_understanding.extract_profile": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "c92c3721ec5a54f9010fb11eba7e531189100dff25f754f0869a66b6c5c75a7c",
+      "promptTemplateHash": "9b00a9ee1677f3a3085d03f7d7812f3e20947f53bdad88763cc7557fe8b0b8de",
       "promptSources": [
-        "apps/api/src/temporal/understanding.activities.ts#var:extractWebsiteProfile",
+        "apps/api/src/temporal/understanding.activities.ts#buildWebsiteProfilePrompt",
         "apps/api/src/model-gateway/untrusted-content.ts"
       ],
       "sourceDefaultModel": "deepseek-flash",
@@ -93,10 +93,13 @@
     },
     "company_understanding.extract_offerings": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "f160b91cc55267fae81026c5629c3c410513269690cfec0cdd1e8654e60c392e",
+      "promptTemplateHash": "54c2c6acbe81b0366e86a8b648bae173f279b453e03f4729f922a1fc2eb023a2",
       "promptSources": [
-        "apps/api/src/temporal/understanding.activities.ts#extractOfferings",
-        "apps/api/src/model-gateway/untrusted-content.ts"
+        "apps/api/src/temporal/understanding.activities.ts#buildWebsiteExtractionPrompt",
+        "apps/api/src/temporal/understanding.activities.ts#buildWebsiteOfferingSystem",
+        "apps/api/src/model-gateway/untrusted-content.ts",
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_RULE_SCALAR",
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_RULE_VALUE"
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -115,7 +118,7 @@
     },
     "seller_document.analyze": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "90770400efb0fd44a20a17c9acbd040f15cd7785ebda7dca041d9707a860a51c",
+      "promptTemplateHash": "724f24d6cdd368a8a487bcc1868dea28c6fd43f9ac5e4f267fd7cd4a4605b1d0",
       "promptSources": [
         "apps/api/src/ai-tasks/seller-document-analyze-schema.ts#SELLER_DOCUMENT_ANALYZE_DESCRIPTION",
         "apps/api/src/seller-knowledge/seller-document-ai-analyzer.ts#analyzeSellerDocumentTextChunks",
@@ -139,13 +142,17 @@
     },
     "icp.design": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "604fbcaa19fa8ce660700e647096d8417daf0c9247b1c7d1f026ceecfe4e223f",
+      "promptTemplateHash": "ba8ee4bc308fb6eb225f77457628d477703a9db8e80e1715ad28b5e42c3edc70",
       "promptSources": [
         "apps/api/src/icp/icp-input-guardrails.ts#buildIcpGenerationPrompt",
         "apps/api/src/icp/icp-input-guardrails.ts#buildLegacyIcpPrompt",
         "apps/api/src/icp/icp-input-guardrails.ts#buildIcpPackContextPromptBlock",
         "apps/api/src/icp/icp-three-layer.ts#buildMultiIcpPromptFocus",
-        "apps/api/src/icp/icp.service.ts#generateFromCompany"
+        "apps/api/src/icp/icp.service.ts#generateFromCompany",
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_FACT_SCALAR",
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_FACT_VALUE",
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_RULE_SCALAR",
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_RULE_VALUE"
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -164,7 +171,7 @@
     },
     "discovery.extract_company": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "320934bafe3db00cc2ad7c94fe0893fc1c84fca76b53323d947fc0d5d376c2a8",
+      "promptTemplateHash": "8cac6c0e0232bc066e8b1b25be008154390c795df4cfe9ca16713e91d385bc75",
       "promptSources": [
         "apps/api/src/discovery/providers/public-web.provider.ts#publicWebCompanyExtractionRequest",
         "apps/api/src/model-gateway/untrusted-content.ts"
@@ -186,12 +193,14 @@
     },
     "discovery.classify_trade_role": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "1717625ea511b8e908ab8bc3e7942799e89edf6b83289ebc1ab818f8e415604f",
+      "promptTemplateHash": "6badad879ebb84de6985a0dd3f50b48f8d04495a5e92c8a56d2804ba29c20e7b",
       "promptSources": [
         "apps/api/src/discovery/providers/website-profile.provider.ts#profile",
         "apps/api/src/discovery/streaming/objective-company-extractor.ts#buildObjectiveExtractionSystemPrompt",
         "apps/api/src/discovery/streaming/objective-company-extractor.ts#buildObjectiveExtractionUserPrompt",
-        "apps/api/src/model-gateway/untrusted-content.ts"
+        "apps/api/src/model-gateway/untrusted-content.ts",
+        "apps/api/src/discovery/streaming/objective-company-extractor.ts#OBJECTIVE_EXTRACTION_OUTPUT_SCHEMA",
+        "apps/api/src/discovery/streaming/shared-pool-recall.port.ts#OBJECTIVE_COMPANY_TRADE_ROLES"
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -210,7 +219,7 @@
     },
     "discovery.web_search_candidates": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "751b178bb34d7c8f49bda5ee26238cc0ea810adb595be52e74d3b0081c7e6e0c",
+      "promptTemplateHash": "2e4f26cb2f4238979868766de5714ee9b646ea1219c591467b239477375d473c",
       "promptSources": [
         "apps/api/src/discovery/model-web-search/model-web-search.ts#buildModelWebSearchMessages",
         "apps/api/src/discovery/model-web-search/model-web-search.ts#MODEL_WEB_SEARCH_TOOLS",
@@ -234,10 +243,10 @@
     },
     "contact.find_decision_makers": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "1522aea061ce615bf03b6db4e00888d9fbff0b1e512c23d4fbf41385c63581be",
+      "promptTemplateHash": "4c204ee330ea8bdc710673df128f104944181d3462885f2576251f13e8454a72",
       "promptSources": [
         "apps/api/src/discovery/providers/contact-extraction.ts#extractPeopleFromPage",
-        "apps/api/src/discovery/providers/social-presence.provider.ts",
+        "apps/api/src/discovery/providers/social-presence.provider.ts#SOCIAL_PERSON_PAGE_LABEL",
         "apps/api/src/model-gateway/untrusted-content.ts"
       ],
       "sourceDefaultModel": "deepseek-flash",
@@ -257,9 +266,9 @@
     },
     "discovery.extract_list": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "03177bf40899a05d7dd018a71a76faefbbe938af7da00c4ae95c49679cffb80b",
+      "promptTemplateHash": "9c032f7ce00a3387893fe8b103511e1c2922d13b27435fe80e3270ba1ad3a93b",
       "promptSources": [
-        "apps/api/src/discovery/providers/directory.provider.ts#discoverCompanies",
+        "apps/api/src/discovery/providers/directory.provider.ts#buildDirectoryExtractionPrompt",
         "apps/api/src/model-gateway/untrusted-content.ts"
       ],
       "sourceDefaultModel": "deepseek-flash",
@@ -279,7 +288,7 @@
     },
     "taxonomy.normalize": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "f5fe7dc9d9b15f9a5c2c49c56732afb8bbbc5aaa20c03374f0442c114eb124c2",
+      "promptTemplateHash": "54f9f9f9b77b1dea66ab09c5af36f28077af7f3944e0e319f42c71dd8f14035b",
       "promptSources": [
         "apps/api/src/discovery/taxonomy-resolver.ts#resolveMany",
         "apps/api/src/discovery/taxonomy-resolver.ts#resolveCpvForProduct",
@@ -303,7 +312,7 @@
     },
     "discovery.quick_judge": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "ff28673b603c07667fd354a4a31da5286dc474fe0b3713af1c9a828a988bce3e",
+      "promptTemplateHash": "342e73c62e4ab5244c91ad116a24a268938918255531b2de30aec0711a11862b",
       "promptSources": [
         "apps/api/src/discovery/run2/quick-scan.ts#buildQuickJudgePrompt",
         "apps/api/src/discovery/buyer-procurement-scenarios.ts",
@@ -331,7 +340,7 @@
     },
     "discovery.qualify_fit": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "e5af3e1da3f042e1130cd31341b991e2e453bba3a05c8a9a1411bcb6cefb59f3",
+      "promptTemplateHash": "6a55cdb574268fa55285ef87685063a7b4d2ea8a39dd9f7a8d98530ead73783e",
       "promptSources": [
         "apps/api/src/discovery/fit-judge.ts#judgeFitCompanyV1",
         "apps/api/src/discovery/buyer-procurement-scenarios.ts",
@@ -365,10 +374,13 @@
     },
     "discovery.query_plan": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "e3384a7b00f732f5a0748a800d40643b049e53ed11219a23c2b9a9310ccd4127",
+      "promptTemplateHash": "261035f7f92578ed64e7908910e44f17ab4936aa21513e10f204af3a959b1ecf",
       "promptSources": [
         "apps/api/src/icp/icp.service.ts#generateQueryPlan",
-        "apps/api/src/discovery/plan-query-sources.ts#plannerSourcePrompt"
+        "apps/api/src/discovery/plan-query-sources.ts#plannerSourcePrompt",
+        "apps/api/src/ai-tasks/query-plan-search-categories.schema.ts",
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_FILTER_SCALAR",
+        "apps/api/src/ai-tasks/task-registry.ts#MODEL_FILTER_VALUE"
       ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
@@ -387,7 +399,7 @@
     },
     "outreach.first_contact_draft": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "072d342cedd3171f9c38730711f5636b446f7fa7c9b127289293e5c5fdeb383f",
+      "promptTemplateHash": "0980c1860158857e688ccd3824c2354c75eac11554d392473ee9de9b7f0794ef",
       "promptSources": [
         "apps/api/src/lead/outreach-draft.ts#outreachDraftPrompt"
       ],
@@ -408,8 +420,10 @@
     },
     "engage.reply_classify": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "b305e8102edd46fcfb805c0e2338395920ff0f70c50c79658aecdbe598b4e862",
-      "promptSources": [],
+      "promptTemplateHash": "f746ae8b09604cce67d9d739733013a986440dd6a0392fad479fee7ed29e776a",
+      "promptSources": [
+        "apps/api/src/ai-tasks/reply-intents.ts#REPLY_INTENTS"
+      ],
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
       "routeTier": "flash",
@@ -427,7 +441,7 @@
     },
     "campaign.plan": {
       "promptVersion": "prompt-v1",
-      "promptTemplateHash": "f3ab83f4bcb6938de80923212f29f9b6a2fe1cc5ae678e88ccc14bb92a226af7",
+      "promptTemplateHash": "a445f226a1a55a884f592f1daedd29b554659473dd15ee40ec2e4560641bf263",
       "promptSources": [
         "apps/api/src/temporal/campaign-planning.activities.ts#generateCampaignPlan",
         "apps/api/src/temporal/campaign-planning.activities.ts#campaignPlanReplanPrompt"
@@ -939,7 +953,7 @@
       "name": "discovery.classify_trade_role（平台存量画像 CLI）",
       "code": "scripts/enrich-empty-platform-facts.mts",
       "purpose": "运维手工批量回填空壳平台企业事实（默认 --dry-run）",
-      "route": "registered",
+      "route": "direct-provider",
       "sourceDefaultModel": "deepseek-flash",
       "sourceDefaultFallbackModels": [],
       "envOverrides": [
@@ -1053,7 +1067,8 @@
         "MODEL_ACQUISITION_REASONING_MODEL",
         "MODEL_CROSS_CHANNEL_FALLBACK_ENABLED",
         "MODEL_CROSS_CHANNEL_FALLBACKS_JSON",
-        "JUDGE_ALLOW_FLASH"
+        "JUDGE_ALLOW_FLASH",
+        "JUDGE_CONTRACT_MODE"
       ],
       "reasoningEffort": null,
       "timeoutMs": 180000,
@@ -1274,7 +1289,9 @@
         "EMBEDDINGS_URL",
         "EMBEDDINGS_MODEL",
         "EMBEDDINGS_VERSION",
-        "EMBEDDINGS_DIM"
+        "EMBEDDINGS_DIM",
+        "EMBEDDINGS_SEND_DIMENSIONS",
+        "MODEL_GATEWAY_URL"
       ],
       "reasoningEffort": null,
       "timeoutMs": 120000,
@@ -1302,7 +1319,9 @@
         "EMBEDDINGS_URL",
         "EMBEDDINGS_MODEL",
         "EMBEDDINGS_VERSION",
-        "EMBEDDINGS_DIM"
+        "EMBEDDINGS_DIM",
+        "EMBEDDINGS_SEND_DIMENSIONS",
+        "MODEL_GATEWAY_URL"
       ],
       "reasoningEffort": null,
       "timeoutMs": 120000,
@@ -1328,7 +1347,9 @@
         "EMBEDDINGS_URL",
         "EMBEDDINGS_MODEL",
         "EMBEDDINGS_VERSION",
-        "EMBEDDINGS_DIM"
+        "EMBEDDINGS_DIM",
+        "EMBEDDINGS_SEND_DIMENSIONS",
+        "MODEL_GATEWAY_URL"
       ],
       "reasoningEffort": null,
       "timeoutMs": 5000,
@@ -1353,7 +1374,9 @@
         "EMBEDDINGS_URL",
         "EMBEDDINGS_MODEL",
         "EMBEDDINGS_VERSION",
-        "EMBEDDINGS_DIM"
+        "EMBEDDINGS_DIM",
+        "EMBEDDINGS_SEND_DIMENSIONS",
+        "MODEL_GATEWAY_URL"
       ],
       "reasoningEffort": null,
       "timeoutMs": 8000,
@@ -1379,7 +1402,9 @@
         "EMBEDDINGS_URL",
         "EMBEDDINGS_MODEL",
         "EMBEDDINGS_VERSION",
-        "EMBEDDINGS_DIM"
+        "EMBEDDINGS_DIM",
+        "EMBEDDINGS_SEND_DIMENSIONS",
+        "MODEL_GATEWAY_URL"
       ],
       "reasoningEffort": null,
       "timeoutMs": 120000,
@@ -1405,7 +1430,9 @@
         "EMBEDDINGS_URL",
         "EMBEDDINGS_MODEL",
         "EMBEDDINGS_VERSION",
-        "EMBEDDINGS_DIM"
+        "EMBEDDINGS_DIM",
+        "EMBEDDINGS_SEND_DIMENSIONS",
+        "MODEL_GATEWAY_URL"
       ],
       "reasoningEffort": null,
       "timeoutMs": 120000,
@@ -1426,21 +1453,12 @@
       "route": "embedding",
       "sourceDefaultModel": "site-builder-bge-m3-local",
       "sourceDefaultFallbackModels": [],
-      "envOverrides": [
-        "EMBEDDINGS_BACKEND",
-        "EMBEDDINGS_URL",
-        "EMBEDDINGS_MODEL",
-        "EMBEDDINGS_VERSION",
-        "EMBEDDINGS_DIM"
-      ],
+      "envOverrides": [],
       "reasoningEffort": null,
       "timeoutMs": null,
       "primaryAttemptTimeoutMs": null,
       "promptVersion": null,
-      "inputDataCategories": [
-        "公司资料",
-        "个人数据"
-      ],
+      "inputDataCategories": [],
       "cacheable": false,
       "timingNotes": "探针未显式配置请求时限。"
     },
@@ -1537,7 +1555,8 @@
       "envOverrides": [
         "DOCLING_BACKEND",
         "DOCLING_URL",
-        "DOCLING_MANAGED_URL"
+        "DOCLING_MANAGED_URL",
+        "DOCLING_PDF_FETCH"
       ],
       "reasoningEffort": null,
       "timeoutMs": 60000,

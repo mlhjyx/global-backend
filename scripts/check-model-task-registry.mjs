@@ -1,13 +1,16 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { resolve, sep } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const ledgerPath = 'docs/governance/model-task-registry.json';
 const registryPath = 'apps/api/src/ai-tasks/task-registry.ts';
+const fallbackPath = 'apps/api/src/model-gateway/model-fallback.ts';
+const schemaBoundsPath = 'apps/api/src/ai-tasks/task-schema-bounds.ts';
 const versionPattern = /^prompt-v[1-9]\d*$/;
 const errors = [];
 const ast = new Map();
@@ -57,6 +60,53 @@ function property(object, name) {
     ts.isPropertyAssignment(item) && item.name.getText().replace(/^['"]|['"]$/g, '') === name)?.initializer;
 }
 
+function literalValue(node) {
+  if (ts.isStringLiteral(node)) return node.text;
+  if (ts.isNumericLiteral(node)) return Number(node.text.replaceAll('_', ''));
+  if (node.kind === ts.SyntaxKind.TrueKeyword) return true;
+  if (node.kind === ts.SyntaxKind.FalseKeyword) return false;
+  if (ts.isArrayLiteralExpression(node)) return node.elements.map(literalValue);
+  if (ts.isObjectLiteralExpression(node)) {
+    return Object.fromEntries(node.properties.map(item => {
+      if (!ts.isPropertyAssignment(item) || !ts.isStringLiteral(item.name)) {
+        throw new Error('兜底表须使用显式模型别名作为键');
+      }
+      return [item.name.text, literalValue(item.initializer)];
+    }));
+  }
+  if (ts.isCallExpression(node) && node.expression.getText() === 'Object.freeze' && node.arguments.length === 1) {
+    return literalValue(node.arguments[0]);
+  }
+  throw new Error(`无法静态读取台账字段 ${node.getText()}`);
+}
+
+function contractValues(file, contract) {
+  const model = property(contract, 'model');
+  if (!model || !ts.isCallExpression(model) || model.expression.getText() !== 'acquisitionModel' ||
+      model.arguments.length !== 2 || !ts.isIdentifier(model.arguments[1])) {
+    throw new Error('任务模型须通过 acquisitionModel 声明源码默认档');
+  }
+  const tier = model.arguments[1].text;
+  const tierModel = findNamed(file, tier).initializer;
+  if (!tierModel || !ts.isBinaryExpression(tierModel) || tierModel.operatorToken.kind !== ts.SyntaxKind.BarBarToken) {
+    throw new Error(`${tier} 缺少显式的源码默认模型`);
+  }
+  const fields = { timeoutMs: null, primaryAttemptTimeoutMs: null, cacheable: false, reasoningEffort: null };
+  for (const key of Object.keys(fields)) {
+    const declared = property(contract, key);
+    if (declared) fields[key] = literalValue(declared);
+  }
+  return { ...fields, sourceDefaultModel: literalValue(tierModel.right), sourceDefaultFallbackModels: [] };
+}
+
+function checkFields(id, registered, expected) {
+  for (const [key, value] of Object.entries(expected)) {
+    if (!isDeepStrictEqual(registered[key], value)) {
+      errors.push(`${id} 的 ${key} 与源码或所属任务不一致（应为 ${JSON.stringify(value)}）`);
+    }
+  }
+}
+
 function readBase(base) {
   execFileSync('git', ['rev-parse', '--verify', '--end-of-options', `${base}^{commit}`], { cwd: root, stdio: 'pipe' });
   const present = execFileSync('git', ['ls-tree', '--name-only', base, '--', ledgerPath], {
@@ -66,9 +116,15 @@ function readBase(base) {
   return JSON.parse(execFileSync('git', ['show', `${base}:${ledgerPath}`], { cwd: root, encoding: 'utf8' }));
 }
 
-function checkFingerprint(id, entry, previous, actual, write) {
-  if (previous && previous.promptTemplateHash !== actual && previous.promptVersion === entry.promptVersion) {
-    errors.push(`${id} 提示词模板已变，版本仍是 ${entry.promptVersion}`);
+function checkFingerprint(id, entry, predecessors, actual, write) {
+  for (const previous of predecessors) {
+    if (!previous || !versionPattern.test(previous.promptVersion) || !versionPattern.test(entry.promptVersion)) continue;
+    const before = BigInt(previous.promptVersion.slice(8));
+    const after = BigInt(entry.promptVersion.slice(8));
+    if (after < before || (previous.promptTemplateHash !== actual && after === before)) {
+      errors.push(`${id} 提示词版本须单调递增（基线 ${previous.promptVersion}，台账 ${entry.promptVersion}）`);
+      break;
+    }
   }
   if (write) entry.promptTemplateHash = actual;
   else if (entry.promptTemplateHash !== actual) {
@@ -83,8 +139,10 @@ function main() {
   if (args.length && (args.length !== 2 || args[0] !== '--base' || args[1].startsWith('-'))) {
     throw new Error('用法为 node scripts/check-model-task-registry.mjs [--update-hashes] [--base <git-ref>]');
   }
-  const base = readBase(args[1] ?? 'origin/main');
+  const bases = [...new Set(['origin/main', ...args.slice(1)])].map(readBase).filter(Boolean);
   const ledger = JSON.parse(readFileSync(resolve(root, ledgerPath), 'utf8'));
+  const fallback = findNamed(source(fallbackPath), 'DEFAULT_CROSS_CHANNEL_FALLBACKS').initializer;
+  checkFields('台账', ledger, { sourceFallbackModelsWhenEnabled: literalValue(fallback) });
   const file = source(registryPath);
   const registry = findNamed(file, 'AI_TASKS').initializer;
   const contracts = new Map();
@@ -107,6 +165,10 @@ function main() {
     if (calls.has(entry.id) || names.has(entry.name)) errors.push(`调用明细重复：${entry.id} ${entry.name}`);
     calls.add(entry.id);
     names.add(entry.name);
+    const code = typeof entry.code === 'string' ? resolve(root, entry.code) : root;
+    if (!code.startsWith(resolve(root) + sep) || !statSync(code, { throwIfNoEntry: false })?.isFile()) {
+      errors.push(`${entry.name} 的 code 文件不存在或超出仓库范围`);
+    }
     if (entry.taskId !== null) {
       if (!contracts.has(entry.taskId)) errors.push(`调用明细引用了未注册任务：${entry.taskId}`);
       covered.add(entry.taskId);
@@ -115,7 +177,7 @@ function main() {
       }
     } else if (entry.promptSources) {
       if (!versionPattern.test(entry.promptVersion)) errors.push(`${entry.name} 缺少有效的 promptVersion`);
-      checkFingerprint(entry.name, entry, base?.calls.find(item => item.name === entry.name),
+      checkFingerprint(entry.name, entry, bases.map(base => base.calls.find(item => item.name === entry.name)),
         templateDigest(entry.promptSources), write);
     }
   }
@@ -131,8 +193,13 @@ function main() {
       continue;
     }
     if (version?.text !== entry.promptVersion) errors.push(`${id} 的源码和台账版本不一致`);
-    checkFingerprint(id, entry, base?.registrations[id],
-      templateDigest(entry.promptSources, [property(contract, 'description'), property(contract, 'outputSchema')]), write);
+    const values = contractValues(file, contract);
+    checkFields(id, entry, values);
+    for (const call of ledger.calls.filter(call => call.taskId === id && call.route === 'registered')) {
+      checkFields(call.name, call, values);
+    }
+    checkFingerprint(id, entry, bases.map(base => base.registrations[id]),
+      templateDigest([...entry.promptSources, schemaBoundsPath], [property(contract, 'description'), property(contract, 'outputSchema')]), write);
   }
   for (const id of Object.keys(ledger.registrations)) {
     if (!contracts.has(id)) errors.push(`台账存在多余任务：${id}`);

@@ -286,7 +286,8 @@ export class RouterModelGateway extends ModelGateway {
     assertNoCallerModelIdentitySubstitutes(context);
     const task = (await import("../ai-tasks/task-registry")).getTask(input.task);
     const promptTrace = task && modelPromptTrace(task.promptVersion, input, {
-      ...context.promptTrace, fallbackIndex: null,
+      workspaceId: context.workspaceId,
+      promptTrace: { ...context.promptTrace, fallbackIndex: null },
     });
     const accountKey = context.runId ?? context.workspaceId;
     const operationKey = buildCachedStructuredOperationKey(input, context, accountKey);
@@ -770,7 +771,7 @@ export class RouterModelGateway extends ModelGateway {
       ? undefined
       : input.reasoningEffort ?? registeredTask?.reasoningEffort;
     const promptTrace = this.trace && registeredTask && op !== "embed"
-      ? modelPromptTrace(registeredTask.promptVersion, { ...input, reasoningEffort }, ctx.promptTrace)
+      ? modelPromptTrace(registeredTask.promptVersion, { ...input, reasoningEffort }, ctx)
       : undefined;
     const recordTrace = (entry: Parameters<AiTraceSink["record"]>[0]) =>
       this.trace?.record({ ...entry, promptTrace });
@@ -839,7 +840,6 @@ export class RouterModelGateway extends ModelGateway {
         scope: discovery, context: baseRunCtx, signal: input.signal,
         provider: chain[0]!, registeredTask, call: invokeProvider,
         settlementReadback: this.discoveryV3SettlementReadback,
-        trace: this.trace,
         promptTrace,
         authorizeExternalAction: () => this.assertExternalActionAuthorized(ctx, input.signal),
       });

@@ -6,7 +6,6 @@ import {
   DiscoveryV3OperationError, discoveryV3Digest, type DiscoveryV3Cost, type DiscoveryV3OperationInput,
 } from '../durable-results/discovery-v3-operation-contract';
 import { currentDiscoveryV3OperationScope, discoveryV3WireSignal, persistDiscoveryV3WireReceipt } from '../durable-results/discovery-v3-operation-scope';
-import type { AiTraceSink } from './ai-trace.sink';
 import { modelPromptTrace, type ModelPromptTrace } from './model-prompt-trace';
 import { assertStatelessModelCallLimits } from '../execution-budget/legacy-execution-budget-mode';
 import { definiteModelFailureCode } from './definite-model-failure';
@@ -175,7 +174,6 @@ export async function executeDiscoveryV3ModelCall<T>(options: {
   provider: ModelProvider;
   registeredTask?: { timeoutMs?: number; maxOutputTokens?: number };
   settlementReadback?: DiscoveryV3GatewayReadbackRuntime;
-  trace?: AiTraceSink;
   promptTrace?: ModelPromptTrace;
   authorizeExternalAction: () => Promise<void>;
   call: (provider: ModelProvider, context: AiContext, signal?: AbortSignal) => Promise<ModelResult<T>>;
@@ -188,7 +186,7 @@ export async function executeDiscoveryV3ModelCall<T>(options: {
     scope: options.scope, context, provider: options.provider, timeoutMs,
     maxOutputTokens: registeredTask?.maxOutputTokens,
     settlementReadback: options.settlementReadback,
-    trace: options.trace, promptTrace: options.promptTrace,
+    promptTrace: options.promptTrace,
     authorize: options.authorizeExternalAction,
   });
   return options.call(provider, context, signal);
@@ -201,7 +199,6 @@ export function discoveryV3ModelProvider(input: {
   timeoutMs: number;
   maxOutputTokens: number | undefined;
   settlementReadback?: DiscoveryV3GatewayReadbackRuntime;
-  trace?: AiTraceSink;
   promptTrace?: ModelPromptTrace;
   authorize: () => Promise<void>;
 }): ModelProvider {
@@ -246,6 +243,12 @@ export function discoveryV3ModelProvider(input: {
       ? readDiscoveryV3GatewayEvidence({ ...target, runtime: readbackRuntime, binding: readbackWire.binding,
           store: scope.store, probeSequence: 1, usage: knownUsage(usage) })
       : undefined;
+    let promptTrace = input.promptTrace;
+    if (promptTrace && method === 'generateStructured' && operation.ordinal > 1) {
+      promptTrace = modelPromptTrace(promptTrace.promptVersion, {
+        ...outbound, reasoningEffort: promptTrace.reasoningEffort ?? undefined,
+      }, { workspaceId: context.workspaceId, promptTrace: { fallbackIndex: promptTrace.fallbackIndex } });
+    }
     const settle = async (
       outcome: 'SUCCEEDED' | 'FAILED' | 'UNKNOWN', usage?: ModelUsage, model?: string,
       result?: GenericOperationProjection, notBilled = false, evidence?: DiscoveryV3GatewayEvidence,
@@ -276,7 +279,7 @@ export function discoveryV3ModelProvider(input: {
       }
       await persistDiscoveryV3WireReceipt(scope, operation, claim, {
         outcome, usage: counts, ...(webSearch !== undefined ? { webSearch } : {}),
-        model: model ?? readbackWire?.binding.alias ?? outbound.model, result, cost,
+        model: model ?? readbackWire?.binding.alias ?? outbound.model, result, cost, promptTrace,
       });
     };
     let signal: AbortSignal;
@@ -297,28 +300,6 @@ export function discoveryV3ModelProvider(input: {
       await settle('FAILED', undefined, outbound.model, undefined, true);
       throw error;
     }
-    const started = Date.now();
-    const promptTrace = input.promptTrace;
-    const recordTrace = (status: 'OK' | 'ERROR', model: string | undefined) => {
-      if (!promptTrace || (readbackWire && !readbackWire.dispatched)) return;
-      input.trace?.record({
-        traceOnly: true,
-        promptTrace: method === 'generateStructured' && operation.ordinal > 1
-          ? modelPromptTrace(promptTrace.promptVersion, {
-              ...outbound, reasoningEffort: promptTrace.reasoningEffort ?? undefined,
-            }, { fallbackIndex: promptTrace.fallbackIndex })
-          : promptTrace,
-        workspaceId: context.workspaceId,
-        task: request.task,
-        op: method,
-        provider: provider.id,
-        model: model ?? outbound.model ?? 'unknown',
-        status,
-        latencyMs: Date.now() - started,
-        correlationId: context.correlationId,
-        runId: context.runId,
-      });
-    };
     let result: ModelResult<T>;
     try {
       const bounded = { ...outbound, signal };
@@ -335,15 +316,14 @@ export function discoveryV3ModelProvider(input: {
       const notBilled =
         preWireWebSearchDenial ||
         (readbackWire && !readbackWire.dispatched) ||
-        definite === 'MODEL_PROVIDER_CONNECTION_NOT_ESTABLISHED';
-      if (!notBilled) recordTrace('ERROR', error instanceof ProviderOutputError ? error.model : undefined);
+        definite === 'MODEL_PROVIDER_CONNECTION_NOT_ESTABLISHED' ||
+        definite === 'MODEL_REASONING_EFFORT_UNSUPPORTED';
       const evidence = notBilled ? undefined : await readEvidence(usage);
       await settle(knownReply || definite || notBilled ? 'FAILED' : 'UNKNOWN', usage,
         error instanceof ProviderOutputError ? error.model ?? outbound.model : outbound.model, undefined,
         notBilled, evidence, failedWebSearch);
       throw error;
     }
-    recordTrace('OK', result.model);
     const evidence = await readEvidence(result.usage);
     let projection: GenericOperationProjection | undefined;
     let returnedResult = result;

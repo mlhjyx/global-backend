@@ -382,7 +382,7 @@ export function createUnderstandingActivities(deps: {
       deps.gateway,
       {
         task: contract?.id ?? 'company_understanding.extract_profile',
-        prompt: wrapUntrustedWebContent(args.website || 'company-homepage', args.text),
+        prompt: buildWebsiteProfilePrompt(args.website, args.text),
         system: withUntrustedWebContentGuard(contract?.description),
         model,
         signal,
@@ -645,7 +645,7 @@ export function createUnderstandingActivities(deps: {
           'company.understanding.extract',
           {
             task: contract?.id ?? 'company_understanding.extract_claims',
-            prompt: wrapUntrustedWebContent('company-website', websiteModelText(args.text, Boolean(args.sourceUrl))),
+            prompt: buildWebsiteExtractionPrompt(args.text, Boolean(args.sourceUrl)),
             system: withUntrustedWebContentGuard(contract?.description),
             model,
             signal,
@@ -713,10 +713,8 @@ export function createUnderstandingActivities(deps: {
           'company.understanding.extract_offerings',
           {
             task: contract?.id ?? 'company_understanding.extract_offerings',
-            prompt: wrapUntrustedWebContent('company-website', websiteModelText(args.text, Boolean(args.guided))),
-            system: withUntrustedWebContentGuard(args.guided
-              ? `${contract?.description ?? ''} 真实的产品类别和型号系列均应收录。目录页逐条保留有原文支持的系列名称，如实引用包含名称或系列型号的产品文字，优先产品标题，忽略宣传标题和选择框中的推荐搜索词。`
-              : contract?.description),
+            prompt: buildWebsiteExtractionPrompt(args.text, Boolean(args.guided)),
+            system: buildWebsiteOfferingSystem(contract?.description, args.guided),
             model,
             signal,
             schema: contract?.outputSchema ?? { required: ['offerings'] },
@@ -1015,6 +1013,20 @@ function jaccard(a: string, b: string): number {
   let inter = 0;
   for (const w of wa) if (wb.has(w)) inter += 1;
   return inter / (wa.size + wb.size - inter);
+}
+
+function buildWebsiteProfilePrompt(website: string | undefined, text: string): string {
+  return wrapUntrustedWebContent(website || 'company-homepage', text);
+}
+
+function buildWebsiteExtractionPrompt(text: string, bounded: boolean): string {
+  return wrapUntrustedWebContent('company-website', websiteModelText(text, bounded));
+}
+
+function buildWebsiteOfferingSystem(description: string | undefined, guided: boolean | undefined): string {
+  return withUntrustedWebContentGuard(guided
+    ? `${description ?? ''} 真实的产品类别和型号系列均应收录。目录页逐条保留有原文支持的系列名称，如实引用包含名称或系列型号的产品文字，优先产品标题，忽略宣传标题和选择框中的推荐搜索词。`
+    : description);
 }
 
 function websiteModelText(text: string, bounded: boolean): string {

@@ -68,7 +68,7 @@ async function retryUnavailablePrimary<Result>(
     return await execute(false);
   } catch (error) {
     const reasonCode = definiteModelFailureCode(unwrapModelExecutionError(error));
-    if (!reasonCode) throw error;
+    if (!reasonCode || reasonCode === "MODEL_REASONING_EFFORT_UNSUPPORTED") throw error;
     signal?.throwIfAborted();
     const delayMs = randomInt(2000, 4001);
     logger.warn({ task, reasonCode, delayMs, retry: "same-model" });

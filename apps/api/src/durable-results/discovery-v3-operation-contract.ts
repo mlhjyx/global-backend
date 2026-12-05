@@ -5,6 +5,7 @@ import type { NewApiSettlementReadbackProbe } from '../model-gateway/settlement-
 import type { DiscoveryV3Dispatch } from '../runtime/discovery-v3-dispatch-contract';
 import { canonicalJson } from './canonical-json';
 import type { GenericOperationProjection } from '../tools/generic-operation-projection';
+import type { ModelPromptTrace } from '../model-gateway/model-prompt-trace';
 import type { ModelWebSearchProvenance } from '../model-gateway/types';
 
 export const DISCOVERY_V3_ROBOTS_PROOF = 'discovery-v3-robots/v1';
@@ -42,6 +43,8 @@ export interface DiscoveryV3WireReceipt {
   readonly usage?: DiscoveryV3WireUsage;
   readonly webSearch?: ModelWebSearchProvenance;
   readonly model?: string;
+  /** Observability only. Excluded from the receipt digest and usage ledger. */
+  readonly promptTrace?: ModelPromptTrace;
   readonly cost: DiscoveryV3Cost;
 }
 

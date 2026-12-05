@@ -18,8 +18,6 @@ export interface TraceEntry {
   hedgeLoserAfterDispatch?: true;
   latencyMs: number;
   promptTrace?: ModelPromptTrace;
-  /** Native discovery accounts for usage through its operation receipt. */
-  traceOnly?: true;
   inputTokens?: number;
   outputTokens?: number;
   /** Prompt Cache 命中的输入 token 数（记入 ai_trace.meta 供缓存命中率观测）。 */
@@ -221,7 +219,6 @@ export class AiTraceSink {
                 : undefined,
           },
         });
-        if (entry.traceOnly) return;
         const tokens = (entry.inputTokens ?? 0) + (entry.outputTokens ?? 0);
         // Charged failed calls get a ledger row too (settled.costUsd set): without
         // it the run cost aggregation can never see their spend. Released
