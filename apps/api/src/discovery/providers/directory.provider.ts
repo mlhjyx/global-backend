@@ -308,6 +308,8 @@ type DirectoryProbe = Readonly<{
   /** Flag-off path over the responses already read; unread pages are fetched as usual. */
   replay: DirectoryDiscoveryProvider;
   recordAttempt: (url: string, reviewedEntry?: string) => DirectoryPageReceipt;
+  /** After the flag-off replay: probe receipts it never reached keep a truthful outcome. */
+  settle: () => void;
 }>;
 
 type CachedDirectoryResponse = { result?: ToolResult<CrawlResult>; error?: unknown; events: ObservedDirectoryEvent[] };
@@ -458,6 +460,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         }
       }
     }
+    if (probe && !cardMode) probe.settle();
     for (const { result } of jobs) {
       if (result) {
         collectors.push(...result.collectors);
@@ -969,10 +972,18 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
   ): Promise<DirectoryProbe> {
     const cache = new Map<string, CachedDirectoryResponse>();
     const shared = { failed: false };
+    let probeFailed = false;
+    // Every receipt the probe opened after a listing's first page, failed reads included, by page URL.
+    const opened: Array<{ url: string; receipt: DirectoryPageReceipt }> = [];
+    const openAttempt = (url: string, reviewedEntry?: string) => {
+      const receipt = recordAttempt(url, reviewedEntry);
+      opened.push({ url, receipt });
+      return receipt;
+    };
     const jobs = urls.map(url => ({
       url,
       pages: this.probeListing(url, query, ctx, policyCheck, deferrals, window, isBlockedDomain, selected.get(url)?.receipt,
-        recordAttempt, selected.get(url)?.reviewedEntry, directoryCrawlDelayMs, cache, shared),
+        openAttempt, selected.get(url)?.reviewedEntry, directoryCrawlDelayMs, cache, shared),
       result: undefined as ProbedDirectoryListing | undefined,
     }));
     const pending = [...jobs];
@@ -980,8 +991,16 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       const batch = pending.splice(0, CRAWL_CONCURRENCY);
       const settled = await Promise.allSettled(batch.map(({ pages }) => pages.next()));
       for (const [index, s] of settled.entries()) {
-        if (s.status === 'rejected') throw s.reason;
+        // Same isolation as the mining loop: control and lineage failures stop the query,
+        // anything else ends only this listing's probe (the flag-off path reads it again).
+        if (s.status === 'rejected' && (isExecutionControlError(s.reason) || isDiscoveryCompanyReceiptForwardingFailure(s.reason) ||
+            isDiscoveryCompanyLineageInvalid(s.reason))) throw s.reason;
+        if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) window.signal.throwIfAborted();
         const job = batch[index]!;
+        if (s.status === 'rejected') {
+          shared.failed = probeFailed = true;
+          continue;
+        }
         if (s.value.done) {
           job.result = s.value.value;
         } else {
@@ -993,14 +1012,12 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     }
     const listings = new Map(jobs.map(job => [job.url, job.result ?? { pages: [], policyBlocked: false, denied: [], skips: {} }]));
     const pages = [...listings.values()].flatMap(listing => listing.pages);
-    const mode = pages.some(page => page.gate.page === 'pass') && !pages.some(page => page.gate.page === 'fail')
+    const mode = !probeFailed && pages.some(page => page.gate.page === 'pass') && !pages.some(page => page.gate.page === 'fail')
       ? 'cards' : 'legacy';
     for (const page of pages) page.receipt.cardGate = { query: mode, ...page.gate };
     // Later pages already have a receipt from the probe; the flag-off path reuses it.
     const reuse = new Map<string, DirectoryPageReceipt[]>();
-    for (const listing of listings.values()) {
-      for (const page of listing.pages.slice(1)) reuse.set(page.sourceUrl, [...reuse.get(page.sourceUrl) ?? [], page.receipt]);
-    }
+    for (const { url, receipt } of opened) reuse.set(url, [...reuse.get(url) ?? [], receipt]);
     const broker = this.deps.broker!;
     const replayBroker: ExecutionBroker = {
       checkSourcePolicy: (toolId, domain, purpose) => broker.checkSourcePolicy(toolId, domain, purpose),
@@ -1024,6 +1041,11 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       listings,
       replay: Object.create(this, { deps: { value: { ...this.deps, broker: replayBroker } } }) as DirectoryDiscoveryProvider,
       recordAttempt: (url, reviewedEntry) => reuse.get(url)?.shift() ?? recordAttempt(url, reviewedEntry),
+      settle: () => {
+        for (const receipt of [...reuse.values()].flat()) {
+          if (receipt.outcome === 'thin' && receipt.textLength >= 200) receipt.outcome = 'cancelled';
+        }
+      },
     };
   }
 

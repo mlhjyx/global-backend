@@ -1,11 +1,15 @@
 const CONTAINERS = new Set('ul ol li div main section article aside table tbody body dl figure tr'.split(' '));
 const ITEMS = new Set('li article div section tr td figure dt a'.split(' '));
 const EXCLUDED = 'header,footer,nav,[role="navigation"],[role="menubar"],[role="banner"],[role="contentinfo"],.site-header,.site-footer,.navigation,.main-menu,.sponsors,.sponsor,.social-links,template,noscript';
+// Side regions, unless they explicitly hold member cards.
+const SIDE_REGIONS = 'aside,[role="complementary"]';
 const SEMANTIC_MEMBER = '.member-card,.directory-member,[data-member-id]';
 // Page furniture marked only by class or id (div.foot, div#site-nav, ...).
-const FURNITURE_TOKEN = /^(?:(?:site|page|global|main|top|bottom)[-_]?)?(?:foot(?:er)?|nav(?:bar|igation)?|menu|menubar|sidebar|breadcrumbs?|cookie(?:[-_](?:bar|banner|notice))?|copyright)$|^(?:(?:site|page|global|main|top)[-_]?header|masthead)$/iu;
+// Suffixed forms (footer-links, footer-widget, sidebar-widget, nav-links, sub-footer) included.
+const FURNITURE_SUFFIX = String.raw`(?:[-_](?:links?|menus?|nav|list|items?|widgets?|col(?:umn)?s?|wrap(?:per)?|area|block|section|container|inner|bottom|top|content|row|bar))*`;
+const FURNITURE_TOKEN = new RegExp(String.raw`^(?:(?:site|page|global|main|top|bottom|sub|pre)[-_]?)?(?:foot(?:er)?|nav(?:bar|igation)?|menu|menubar|sidebar|breadcrumbs?|cookie(?:[-_]?(?:bar|banner|notice|consent))?|copyright)${FURNITURE_SUFFIX}$|^(?:(?:site|page|global|main|top)[-_]?header|masthead)${FURNITURE_SUFFIX}$`, 'iu');
 type Facts = { named: boolean; titled: boolean; linked: boolean; ambiguous: boolean; detail: boolean };
-type Family = { groups: Element[][]; accepted: Set<Element[]>; score: number; linked: number };
+type Family = { groups: Element[][]; accepted: Set<Element[]>; score: number; linked: number; named: Element[] };
 
 function classShape(node: Element) {
   return [...node.classList].find(token => /^[a-z][a-z_-]{1,40}$/iu.test(token)) ?? '';
@@ -14,6 +18,9 @@ function classShape(node: Element) {
 export function directoryContentScope(document: Document) {
   const elements = [...document.querySelectorAll('*')];
   const excluded = new Set(document.querySelectorAll(EXCLUDED));
+  for (const side of document.querySelectorAll(SIDE_REGIONS)) {
+    if (!side.querySelector(SEMANTIC_MEMBER)) excluded.add(side);
+  }
   const dialogs = new Set(document.querySelectorAll('[role="dialog"],.modal'));
   for (const node of elements) {
     if ([...node.classList, node.id].some(token => token && FURNITURE_TOKEN.test(token))) excluded.add(node);
@@ -40,7 +47,7 @@ export function directoryMemberNodes({ elements, excluded }: ReturnType<typeof d
       groups.set(key, group);
     }
     for (const [key, group] of groups) {
-      const family = families.get(key) ?? { groups: [], accepted: new Set<Element[]>(), score: 0, linked: 0 };
+      const family = families.get(key) ?? { groups: [], accepted: new Set<Element[]>(), score: 0, linked: 0, named: [] };
       family.groups.push(group);
       families.set(key, family);
     }
@@ -60,6 +67,7 @@ export function directoryMemberNodes({ elements, excluded }: ReturnType<typeof d
       const facts = group.map(describe);
       const named = facts.filter(f => f.named).length;
       const linked = facts.filter(f => f.linked || f.detail).length;
+      if (named >= group.length / 2) family.named.push(...group.filter((_, index) => facts[index]!.named));
       if (named >= group.length / 2 && (linked || group.some(n => n.matches(marker)))) {
         family.accepted.add(group);
         family.linked += facts.filter(f => f.linked).length;
@@ -68,8 +76,9 @@ export function directoryMemberNodes({ elements, excluded }: ReturnType<typeof d
     }
   }
   // Same-site links (news, quick menus) never compete with a family that binds outside websites.
+  // One outside link (a press story) does not make a list a member family.
   const best = [...families.values()].filter(f => f.score > 0)
-    .sort((a, b) => Number(b.linked > 0) - Number(a.linked > 0) || b.score - a.score)[0];
+    .sort((a, b) => Number(b.linked >= 2) - Number(a.linked >= 2) || b.score - a.score)[0];
   const winners = new Set<Element>();
   const bestItems = new Set<Element>();
   const acceptedShapes = new Set<string>();
@@ -150,5 +159,13 @@ export function directoryMemberNodes({ elements, excluded }: ReturnType<typeof d
   // An enclosing list item can itself be a company. Other wrappers containing
   // winning members have no separate identity.
   const nodes = elements.filter(n => winners.has(n) && (!parents.has(n) || n.localName === 'li'));
-  return { nodes, parents };
+  // Named items of other lists that are neither the members, their wrappers, nor inside a member.
+  const insideWinner = (node: Element) => {
+    for (let p: Element | null = node; p; p = p.parentElement) if (winners.has(p)) return true;
+    return false;
+  };
+  const stray = [...families.values()].filter(f => f !== best)
+    .map(f => f.named.filter(n => !parents.has(n) && !insideWinner(n)))
+    .sort((a, b) => b.length - a.length)[0] ?? [];
+  return { nodes, parents, stray };
 }

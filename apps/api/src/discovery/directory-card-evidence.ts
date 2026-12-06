@@ -46,6 +46,8 @@ export interface DirectoryListingCoverage {
   /** Member candidates without a usable name (no card made); `ctaOnlyCards` had only button or action-link text. */
   unnamedCards?: number;
   ctaOnlyCards?: number;
+  /** Distinct names in other same-shaped lists on the page that no recognised card carries. */
+  strayNamed?: number;
   /** Inspection stopped at the time budget; no cards are reported. */
   budgetExceeded?: true;
 }
@@ -74,6 +76,11 @@ function isTitle(el: Element) {
   return TITLE_TAGS.has(el.localName) || el.getAttribute('itemprop') === 'name' ||
     NAME_MARKER_CLASSES.some(token => el.classList.contains(token));
 }
+/** A heading or explicit name marker; inline bold text is not a card title. */
+function isStructuralTitle(el: Element) {
+  return /^h[1-6]$/u.test(el.localName) || el.getAttribute('itemprop') === 'name' ||
+    NAME_MARKER_CLASSES.some(token => el.classList.contains(token));
+}
 const CATEGORY_TITLES = /^(?:(?:all|our) )?(?:distributors?|manufacturers?|suppliers?|service providers?|member categories|membership categories|categor(?:y|ies)|products? (?:and|&) services|directory|members|description|address|adresse|adres|endere[cç]o|contact(?: details| person)?|contato|representative|web ?site|webseite|web|url|homepage|ansprechpartner|über uns|about|phone|tel\.?|telephone|telefone?|telefoon|mob(?:ile|\.)?|fax|e-?mail|location|country|city|state|regions?|postcode|postal code|headquarters|products?|services?|sectors?|setor|industr(?:y|ies)|branche|kategorie|categorie|categoria|profile|overview|member(?:ship)? (?:type|level|tier|status)|type|role|brands?|capabilities|activities|specialt(?:y|ies)|(?:full|associate|affiliate|ordinary|honorary|network|industry|corporate|partner|gold|silver|bronze|platinum) (?:members?|partners?|associates?))$/iu;
 const WEBSITE_LABEL = /^(?:(?:visit|view|open|go to) (?:(?:the|our|their) )?(?:web ?site|site|homepage|webpage)|(?:company |official )?(?:web ?site|webseite|homepage|site web|sitio web)|zur web(?:site|seite)|webseite besuchen|visitar (?:o )?site|visite o site|acessar (?:o )?site|acesse o site|bezoek (?:de )?website|naar (?:de )?website|bekijk (?:de )?website|visiter le site|visitar (?:el )?sitio(?: web)?)$/iu;
 const TIER_SOLO = String.raw`(?:premium|gold|silver|bronze|platinum|diamond|vip|accredited|certified|verified|honorary|associate|affiliate|goud|zilver|platina|brons|ouro|prata|altın|gümüş|platin)`;
@@ -82,11 +89,15 @@ const TIER_ROLE = String.raw`(?:members?|partners?|sponsors?|supporters?|patrons
 const TIER_BADGE = new RegExp(String.raw`^(?:${TIER_SOLO}|${TIER_ROLE}|${TIER_MOD}[\s/-]+${TIER_ROLE}|${TIER_ROLE}[\s/-]+${TIER_MOD}|(?:tier|level|stufe|nivel|nível)[\s/-]*(?:\d+|[ivx]+|[a-d]))$`, 'iu');
 // Buttons and action links ("Ver Email", "Call", "Ver mais") are never a company's name.
 const CTA_LABEL = new RegExp(String.raw`^(?:(?:view|see|show|send|open|get|ver|mostrar|enviar|abrir|acessar|voir|envoyer|afficher|zeigen|anzeigen|senden|bekijk|toon|stuur|g[öo]r|g[öo]ster|g[öo]nder)\s+(?:(?:an?|the|o|a|el|la|le|un|une|die|der|das|de|het|een|our|nosso|nuestro|notre)\s+)?)?` +
-  String.raw`(?:e-?mails?|mail|correo(?:\s+electr[óo]nico)?|courriel|e-?posta|phones?(?:\s+number)?|telephone|tel\.?|telefone|tel[ée]fono|t[ée]l[ée]phone|telefon(?:nummer)?|telefoon(?:nummer)?|numbers?|n[uú]mero|contacts?|contato|contacto|kontakt|profiles?|perfil|profil|detail[s]?|detalhes|detalles|d[ée]tails?|more|mais|m[aá]s|plus|mehr|meer|site|sitio|map|mapa|karte|kaart|carte|directions|route|whatsapp|linkedin|facebook|instagram|x|twitter)` +
+  String.raw`(?:e-?mails?|mail|correo(?:\s+electr[óo]nico)?|courriel|e-?posta|phones?(?:\s+number)?|telephone|tel\.?|telefone|tel[ée]fono|t[ée]l[ée]phone|telefon(?:nummer)?|telefoon(?:nummer)?|numbers?|n[uú]mero|contacts?|contato|contacto|kontakt|profiles?|perfil|profil|detail[s]?|detalhes|detalles|d[ée]tails?|more|mais|m[aá]s|plus|mehr|meer|messages?|mensagem|mensaje|nachricht|bericht|mesaj|site|sitio|map|mapa|karte|kaart|carte|directions|route|whatsapp|linkedin|facebook|instagram|x|twitter)` +
   String.raw`(?:\s+(?:us|me|info|now|agora|ahora|here|aqui|aqu[ií]|ici|hier|now))?$|^(?:call|ring|phone|email|mail|write|ligar|liga|llamar|llame|appeler|anrufen|bellen|ara(?:y[ıi]n)?)(?:\s+(?:us|me|now|agora|ahora|maintenant|jetzt|nu))?$`, 'iu');
-const ACTION_LINK = /^\s*(?:mailto|tel|callto|sms|whatsapp|javascript):/iu;
-// A company name spelled as a lower-case domain ("greenjobs.nl"). Only read from explicit name fields.
-const DOMAIN_SHAPED = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+\/?$/u;
+// Action links and in-page or e-mail-protection links: their text is never a name.
+const ACTION_LINK = /^\s*(?:(?:mailto|tel|callto|sms|whatsapp|javascript):|#)|\/cdn-cgi\/l\/email-protection/iu;
+// Any dotted lower-case token (a URL label, a file name): not an ordinary name.
+const DOTTED_TOKEN = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+\/?$/u;
+// A company name spelled as a lower-case domain ("greenjobs.nl"): alphabetic last label, no www.
+const DOMAIN_SHAPED = /^(?!www\.)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,24}\/?$/u;
+const IMAGE_FILE_EXTENSION = /\.(?:png|jpe?g|svg|webp|gif|eps|ai|tiff?|bmp|pdf)$/iu;
 const OUTBOUND_PATH = /(?:^|\/)(?:redirect|out|go|url|exit|click|track|outbound|leave|away|jump)(?:[/.]|$)/iu;
 const OUTBOUND_PARAMETER = /^(?:url|target|redirect|redirect_uri|destination|next|to|u|link|href|goto)$/iu;
 const SHORT_LINK_DOMAINS = new Set(['bit.ly', 'tinyurl.com', 't.co', 'lnkd.in', 'ow.ly', 'buff.ly', 'linktr.ee', 't.ly', 'rb.gy', 'rebrand.ly']);
@@ -106,7 +117,8 @@ type ReadCard = {
   card: Omit<DirectoryCardEvidence, 'key'>;
   /** The name came from a title element rather than a link, image or plain text. */
   titled: boolean;
-  anchors: Element[];
+  /** Outside-site domains this card bound or found ambiguous. */
+  linkDomains: string[];
 };
 
 export function directoryNameKey(name: string): string {
@@ -136,6 +148,8 @@ const ASSET_MODIFIER = String.raw`(?:${ASSET_MARKER}|horizontal|vertical|master|
 const ASSET_TAIL = new RegExp(String.raw`[\s+,–—-]+(?:${ASSET_WORD}|${ASSET_MARKER})(?:[\s+,–—-]+(?:${ASSET_WORD}|${ASSET_MODIFIER}))*$`, 'iu');
 const ASSET_LEFTOVER = new RegExp(String.raw`\b(?:${ASSET_WORD}|converted|cmyk|pantone|high\s*-?\s*resolution|hi\s*-?\s*res|strapline)\b`, 'iu');
 const PLACEHOLDER = /^(?:image|img|photo|picture|pic|untitled|placeholder|banner|thumbnail|icon|avatar|logo|company|member|partner|client|organisation|organization|associate|featured(?: image)?|slide|graphic|default|dsc|screenshot|no image)(?:[\s-]*\d+)?$/iu;
+// One dot-separated label of a design-file name.
+const DESIGN_LABEL = new RegExp(String.raw`^(?:${ASSET_WORD}|${ASSET_MODIFIER}|image|img|photo|picture|pic|untitled|placeholder|banner|thumb(?:nail)?|icon|avatar|company|member|partner|client|sponsor|organi[sz]ation|associate|featured|slide|graphic|default|dsc|screenshot|copy|draft|new|old|edit(?:ed)?|crop(?:ped)?|scaled|resized?)$`, 'iu');
 
 function onlyLinkField(container: Element, anchor: Element) {
   if (container.querySelectorAll('a[href]').length !== 1) return false;
@@ -232,16 +246,20 @@ export function inspectDirectoryListing(
     const cleaned = cleanDirectoryCardName(text);
     const name = cleaned && validCompanyName(cleaned) && !CATEGORY_TITLES.test(cleaned) &&
       !WEBSITE_LABEL.test(cleaned) && !TIER_BADGE.test(cleaned) && !CTA_LABEL.test(cleaned) &&
-      !/^(?:www\.|https?:)/iu.test(cleaned) && !DOMAIN_SHAPED.test(cleaned) &&
+      !/^(?:www\.|https?:)/iu.test(cleaned) && !DOTTED_TOKEN.test(cleaned) &&
       !isDirectoryCardNoiseEntry({ name: cleaned, sourceDirectoryDomain: sourceDomain }) ? cleaned : undefined;
     validated.set(text, name);
     return name;
   }
-  /** The same checks, for a name that is itself a lower-case domain. */
+  /**
+   * The same checks, for a name that is itself a lower-case domain. A design-file name
+   * ("logo.final", "member.rgb") or a noise, short-link or directory host is not a company.
+   */
   function domainShapedName(text: string | null | undefined) {
-    const cleaned = cleanDirectoryCardName((text ?? '').replace(/\s+/gu, ' ').trim());
+    const cleaned = cleanDirectoryCardName((text ?? '').replace(/\s+/gu, ' ').trim().replace(IMAGE_FILE_EXTENSION, ''))?.replace(/\/$/u, '');
     return cleaned && DOMAIN_SHAPED.test(cleaned) && validCompanyName(cleaned) &&
-      !isDirectoryCardNoiseEntry({ name: cleaned, sourceDirectoryDomain: sourceDomain }) ? cleaned.replace(/\/$/u, '') : undefined;
+      !cleaned.split('.').some(label => DESIGN_LABEL.test(label)) && !SHORT_LINK_DOMAINS.has(cleaned) &&
+      !isDirectoryCardNoiseEntry({ name: cleaned, domain: cleaned, sourceDirectoryDomain: sourceDomain }) ? cleaned : undefined;
   }
   // Why a member candidate produced no card; summarised on the page receipt.
   const unnamed = new Map<Element, 'cta_only' | 'no_name'>();
@@ -362,6 +380,13 @@ export function inspectDirectoryListing(
       }
       return undefined;
     };
+    // An icon inside an outside link that is not a usable website (social, CDN, short link).
+    const noiseLinked = (img: Element) => {
+      const link = img.closest('a[href]');
+      if (!link || !node.contains(link) || !/^(?:https?:)?\/\//iu.test(link.getAttribute('href')?.trim() ?? '')) return false;
+      const target = URL.parse(hintOf(link)?.targetUrl ?? '');
+      return !target || !websiteDomain(target.href);
+    };
     // Only when no ordinary name exists: a domain-shaped name from data-name, a title element that
     // holds no link (link text stays a website label) or a logo's alt/title. Several different ones
     // are kept only if one matches the card's single outside-site link.
@@ -370,8 +395,8 @@ export function inspectDirectoryListing(
         { value: domainShapedName(node.getAttribute('data-name')) },
         ...[...node.querySelectorAll(TITLE)].filter(el => owned(el) && !dialogs.has(el) && !el.closest('a[href]') &&
           !el.querySelector('a[href]')).map(el => ({ el, value: domainShapedName(el.textContent) })),
-        ...images.flatMap(img => [img.getAttribute('alt'), img.getAttribute('title')]
-          .map(raw => ({ el: img, value: domainShapedName(raw?.replace(/\.(?:png|jpe?g|svg|webp|gif)$/iu, '')) }))),
+        ...images.filter(img => !noiseLinked(img)).flatMap(img => [img.getAttribute('alt'), img.getAttribute('title')]
+          .map(raw => ({ el: img, value: domainShapedName(raw) }))),
       ].filter(field => field.value);
       const identities = new Map(fields.map(field => [directoryNameKey(field.value!), field]));
       let chosen = identities.size === 1 ? fields[0] : undefined;
@@ -395,11 +420,14 @@ export function inspectDirectoryListing(
     if (!name) {
       const labels = [...anchors.map(a => ACTION_LINK.test(a.getAttribute('href') ?? '') ? 'mail' : labelOf(a)),
         ...[...node.querySelectorAll(TITLE)].filter(owned).map(labelOf)];
-      unnamed.set(node, labels.some(label => CTA_LABEL.test(cleanDirectoryCardName(label) ?? label)) ? 'cta_only' : 'no_name');
+      unnamed.set(node, labels.some(label => {
+        const text = cleanDirectoryCardName(label) ?? label;
+        return CTA_LABEL.test(text) || WEBSITE_LABEL.test(text);
+      }) ? 'cta_only' : 'no_name');
       return undefined;
     }
     if (isDirectoryCardNoiseEntry({ name: name.replace(/^the\s+/iu, ''), sourceDirectoryDomain: sourceDomain })) return undefined;
-    const titled = !!heading || (!!nameSource && isTitle(nameSource as Element));
+    const titled = [heading, nameSource].some(el => !!el && isStructuralTitle(el as Element));
     // A logo read as the name shares its link with a differently named logo: no single owner (建议-3).
     const imageLink = (nameSource as Element | undefined)?.localName === 'img'
       ? (nameSource as Element).closest('a[href]') : null;
@@ -500,7 +528,7 @@ export function inspectDirectoryListing(
       .filter(value => value.length <= 240 && !/[<>@]/u.test(value)).slice(0, 3).join(' ');
     return { card: { name, ...(businessText ? { businessText } : {}), country: place?.country, countryBasis: place?.basis, category: categoryFor(node),
       ...(website ? { websiteUrl: website.url, websiteHref: website.href } : {}), ...(websiteRejection ? { websiteRejection } : {}),
-      websiteBinding: website?.basis ?? (links.size > 1 ? 'ambiguous' : 'none') }, titled, anchors: allAnchors };
+      websiteBinding: website?.basis ?? (links.size > 1 ? 'ambiguous' : 'none') }, titled, linkDomains: [...links.keys()] };
   }
   const evaluated = new Map<Element, ReadCard | undefined>();
   const cardFor = (n: Element) => {
@@ -508,7 +536,7 @@ export function inspectDirectoryListing(
     return evaluated.get(n);
   };
   try {
-    const { nodes: candidates, parents } = directoryMemberNodes(scope, node => {
+    const { nodes: candidates, parents, stray } = directoryMemberNodes(scope, node => {
       const info = cardFor(node);
       const card = info?.card;
       return { named: !!card, titled: !!info?.titled, detail: !!card && !card.websiteUrl && [...node.querySelectorAll('a[href]')].some(a =>
@@ -517,14 +545,19 @@ export function inspectDirectoryListing(
       ? 'article[class*="member_category-"],.type-member[class*="member_category-"]' : undefined);
     const members = new Set(candidates);
     const identified = new Set<Element>();
-    const cardAnchors = new Set<Element>();
+    const boundDomains = new Set<string>();
     const cards = candidates.flatMap(n => {
       const info = parents.has(n) ? readCard(n, members) : cardFor(n);
       if (!info) return [];
       identified.add(n);
-      for (const anchor of info.anchors) cardAnchors.add(anchor);
+      if (info.card.websiteUrl || info.card.websiteBinding === 'ambiguous') info.linkDomains.forEach(domain => boundDomains.add(domain));
       return [{ ...info.card, key: digest(`${pageDigest}:${positions.get(n)}`) }];
     });
+    // Named items of another list on the page that are not the recognised members (a larger
+    // unlinked member list beside a few linked cards, a plain table beside a news block).
+    const cardNames = new Set(cards.map(card => directoryNameKey(card.name)));
+    const strayNamed = new Set(stray.map(node => cardFor(node)?.card.name).filter((name): name is string => !!name)
+      .map(directoryNameKey).filter(key => !cardNames.has(key))).size;
     const next = document.querySelector('a[rel~="next"][href]');
     const candidate = next ? URL.parse(hintFor(next)?.targetUrl ?? '') : null;
     return {
@@ -539,8 +572,8 @@ export function inspectDirectoryListing(
           ![...node.querySelectorAll('a[href]')].some(a => a.closest('li') === node);
       }),
       ...(candidate?.origin === page.origin && candidate.href !== page.href ? { nextUrl: candidate.href } : {}),
-      coverage: { ...listingCoverage(cards, identified, cardAnchors),
-        ...countUnnamed(candidates.filter(node => !identified.has(node))) },
+      coverage: { ...listingCoverage(cards, boundDomains),
+        ...countUnnamed(candidates.filter(node => !identified.has(node))), ...(strayNamed ? { strayNamed } : {}) },
     };
   } catch (error) {
     if (!(error instanceof InspectionBudgetExceeded)) throw error;
@@ -559,10 +592,11 @@ export function inspectDirectoryListing(
   }
 
   /**
-   * Outside-site links in the content area, and how many of their domains sit inside a
-   * recognised card. Counted per domain at host level; not counted when no card was found.
+   * Outside-site links in the content area, and how many of their domains a recognised card
+   * binds (or holds among ambiguous links). Unbound links inside cards are not covered.
+   * Counted per domain at host level; not counted when no card was found.
    */
-  function listingCoverage(cards: DirectoryCardEvidence[], identified: Set<Element>, cardAnchors: Set<Element>): DirectoryListingCoverage {
+  function listingCoverage(cards: DirectoryCardEvidence[], boundDomains: Set<string>): DirectoryListingCoverage {
     const domains = new Map<string, boolean>();
     const hosts = new Map<string, string | null>();
     for (const anchor of cards.length ? document.querySelectorAll('a[href]') : []) {
@@ -574,9 +608,7 @@ export function inspectDirectoryListing(
       if (!hosts.has(url.hostname)) hosts.set(url.hostname, directoryCardWebsiteHost(url.hostname, sourceDomain));
       const domain = hosts.get(url.hostname);
       if (!domain || SHORT_LINK_DOMAINS.has(domain)) continue;
-      let covered = cardAnchors.has(anchor);
-      for (let el: Element | null = anchor; el && !covered; el = el.parentElement) covered = identified.has(el);
-      domains.set(domain, domains.get(domain) === true || covered);
+      domains.set(domain, boundDomains.has(domain));
     }
     return {
       externalDomains: domains.size,
@@ -592,16 +624,19 @@ export function inspectDirectoryListing(
  * every page at or above it scores no worse than the flag-off path.
  */
 export const DIRECTORY_CARD_MIN_LINK_COVERAGE = 0.9;
+/** Most model calls one incomplete page may take before the query uses the flag-off path. */
+export const DIRECTORY_CARD_MAX_MODEL_SEGMENTS = 10;
 
 export type DirectoryCardPageGate = {
   page: 'pass' | 'fail' | 'neutral';
-  reason?: 'not_inspected' | 'inspection_budget' | 'no_cards' | 'no_bound_website' | 'low_coverage';
+  reason?: 'not_inspected' | 'inspection_budget' | 'no_cards' | 'no_bound_website' | 'low_coverage' | 'unselected_list' | 'segment_limit';
   cards: number;
   externalDomains: number;
   coveredDomains: number;
   boundCards: number;
   unnamedCards?: number;
   ctaOnlyCards?: number;
+  strayNamed?: number;
 };
 
 /**
@@ -616,6 +651,7 @@ export function directoryCardPageGate(listing: DirectoryListingEvidence | undefi
     boundCards: listing?.coverage.boundCards ?? 0,
     ...(listing?.coverage.unnamedCards ? { unnamedCards: listing.coverage.unnamedCards } : {}),
     ...(listing?.coverage.ctaOnlyCards ? { ctaOnlyCards: listing.coverage.ctaOnlyCards } : {}),
+    ...(listing?.coverage.strayNamed ? { strayNamed: listing.coverage.strayNamed } : {}),
   };
   if (!listing) return { page: textLength < 200 ? 'neutral' : 'fail', ...(textLength < 200 ? {} : { reason: 'not_inspected' as const }), ...counts };
   if (listing.coverage.budgetExceeded) return { page: 'fail', reason: 'inspection_budget', ...counts };
@@ -623,6 +659,13 @@ export function directoryCardPageGate(listing: DirectoryListingEvidence | undefi
   if (!counts.boundCards) return { page: 'fail', reason: 'no_bound_website', ...counts };
   if (counts.coveredDomains < DIRECTORY_CARD_MIN_LINK_COVERAGE * counts.externalDomains) {
     return { page: 'fail', reason: 'low_coverage', ...counts };
+  }
+  if ((counts.strayNamed ?? 0) >= 5 && (counts.strayNamed ?? 0) > counts.cards / 10) {
+    return { page: 'fail', reason: 'unselected_list', ...counts };
+  }
+  // An incomplete page is sent to the model segment by segment; repeated names split segments.
+  if (!listing.complete && [...directoryCardSegments(listing)].length > DIRECTORY_CARD_MAX_MODEL_SEGMENTS) {
+    return { page: 'fail', reason: 'segment_limit', ...counts };
   }
   return { page: 'pass', ...counts };
 }
