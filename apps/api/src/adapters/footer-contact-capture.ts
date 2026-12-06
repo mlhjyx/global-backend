@@ -17,6 +17,8 @@
  */
 import { parseHTML } from 'linkedom';
 import { classifyContactEmail } from '../discovery/contact-classifier';
+import { contactImageOcrEnabled } from '../discovery/contact-image-ocr/config';
+import { extractInlineSvgContactsFromRoot } from '../discovery/contact-image-ocr/svg-text';
 import {
   decodeCfEmailElement,
   decodeHtmlEntities,
@@ -402,6 +404,16 @@ function collectContainerSignals(
     if (cfNode.closest('script,style,template,noscript')) continue;
     const cfEmail = decodeCfEmailElement(cfNode);
     if (cfEmail) pushRoleEmailIfAllowed(cfEmail, ctx.companyDomain, acc.roleEmails);
+  }
+  if (contactImageOcrEnabled()) {
+    const svgContacts = extractInlineSvgContactsFromRoot(container, ctx.base.toString());
+    for (const email of svgContacts.emails) {
+      pushRoleEmailIfAllowed(email, ctx.companyDomain, acc.roleEmails);
+    }
+    for (const rawPhone of svgContacts.phones) {
+      const phone = normalizePhoneValue(rawPhone);
+      if (phone) addUnique(acc.phones, phone, MAX_PHONES);
+    }
   }
   const text = cleanElementText(container);
   if (!text) return;
