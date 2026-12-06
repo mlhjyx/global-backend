@@ -90,7 +90,7 @@ export function decodeRot47(input: string): string {
   return out;
 }
 
-function unescapeJsStringLiteral(raw: string): string {
+export function unescapeJsStringLiteral(raw: string): string {
   if (!raw.includes('\\')) return raw;
   let out = '';
   for (let i = 0; i < raw.length; i += 1) {
@@ -662,6 +662,87 @@ export function extractSimpleConcatEmailsFromScript(script: string, cap = 20): s
   return out;
 }
 
+function isJsIdentChar(ch: string | undefined): boolean {
+  if (!ch) return false;
+  const code = ch.charCodeAt(0);
+  return (
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    (code >= 48 && code <= 57) ||
+    code === 95 ||
+    code === 36
+  );
+}
+
+/**
+ * 线性时间提取 `fnName("...")` / `fnName('...')` / HTML 实体引号调用的单个字符串参数，
+ * 避免把函数名拼进动态 `new RegExp(...)`（无正则注入与不完全转义风险）。
+ */
+export function extractFnCallStringArgs(text: string, fnName: string, cap = 32): string[] {
+  if (!text || !fnName) return [];
+  const out: string[] = [];
+  const len = text.length;
+  const fnLen = fnName.length;
+  let pos = 0;
+
+  while (pos < len && out.length < cap) {
+    const idx = text.indexOf(fnName, pos);
+    if (idx < 0) break;
+    pos = idx + fnLen;
+
+    // 确认函数名左边界不在标识符中间
+    if (idx > 0 && isJsIdentChar(text[idx - 1])) continue;
+
+    let i = pos;
+    while (i < len && /\s/u.test(text[i]!)) i += 1;
+    if (i >= len || text[i] !== '(') continue;
+    i += 1;
+    while (i < len && /\s/u.test(text[i]!)) i += 1;
+    if (i >= len) break;
+
+    let rawArg: string | null = null;
+    const ch = text[i]!;
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      i += 1;
+      const start = i;
+      const limit = Math.min(len, start + 512);
+      while (i < limit) {
+        if (text[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (text[i] === quote) break;
+        i += 1;
+      }
+      if (i < len && text[i] === quote && i - start >= 6) {
+        rawArg = text.slice(start, i);
+        i += 1;
+      }
+    } else if (ch === '&') {
+      const entityMatch = /^(&quot;|&#0*39;|&#x0*27;)/iu.exec(text.slice(i, i + 12));
+      if (entityMatch) {
+        const delim = entityMatch[1]!;
+        const start = i + delim.length;
+        const closeIdx = text.indexOf(delim, start);
+        if (closeIdx >= start + 6 && closeIdx - start <= 512) {
+          rawArg = text.slice(start, closeIdx);
+          i = closeIdx + delim.length;
+        }
+      }
+    }
+
+    if (rawArg === null) continue;
+    while (i < len && /\s/u.test(text[i]!)) i += 1;
+    if (i < len && text[i] === ')') {
+      out.push(rawArg);
+      pos = i + 1;
+    }
+  }
+
+  return out;
+}
+
 /**
  * 从原始 HTML 中提取全部 2A 固定模板型客户端 JS 混淆邮箱（不执行 JS）。
  */
@@ -688,17 +769,10 @@ export function extractJsObfuscatedEmails(html: string, cap = 60): string[] {
     }
   }
 
-  // 2. WordPress EAE Pro 动态函数名 ROT47
+  // 2. WordPress EAE Pro 动态函数名 ROT47（线性扫描调用参数，不构造动态 RegExp）
   const rot47Fns = detectEaeRot47Functions(bounded);
   for (const fn of rot47Fns) {
-    const escapedFn = fn.replace(/\$/gu, '\\$');
-    const callRe = new RegExp(
-      String.raw`\b${escapedFn}\s*\(\s*(?:"((?:[^"\\]|\\.){6,512})"|'((?:[^'\\]|\\.){6,512})'|&quot;([^&]{6,512})&quot;|&#0*39;([^&]{6,512})&#0*39;)\s*\)`,
-      'gu',
-    );
-    for (const m of bounded.matchAll(callRe)) {
-      const arg = m[1] ?? m[2] ?? m[3] ?? m[4] ?? '';
-      if (!arg) continue;
+    for (const arg of extractFnCallStringArgs(bounded, fn, cap)) {
       const decoded = decodeRot47(unescapeJsStringLiteral(decodeHtmlEntities(arg)));
       push(decodeMailtoValue(decoded, VALID_EMAIL_OPTS));
       if (out.length >= cap) return out;

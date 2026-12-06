@@ -53,6 +53,7 @@ import {
   PLAIN_EMAIL_RE,
   RIGHT_BOUNDARY,
   safeDecodeURIComponent,
+  toSafeHrefEmail,
   type NormalizeEmailOptions,
 } from './email-deobfuscation-primitives';
 
@@ -256,7 +257,8 @@ function restoreCfEmailsInRoot(root: Document | Element): number {
   let restored = 0;
   for (const anchor of Array.from(root.querySelectorAll('a[href*="/cdn-cgi/l/email-protection"]'))) {
     if (anchor.closest('script,style,template,noscript')) continue;
-    const email = decodeCfEmailElement(anchor);
+    const rawEmail = decodeCfEmailElement(anchor);
+    const email = rawEmail ? toSafeHrefEmail(rawEmail) : null;
     if (!email) continue;
     anchor.setAttribute('href', `mailto:${email}`);
     const hasNestedCf = Boolean(anchor.querySelector('[data-cfemail]'));
@@ -402,9 +404,11 @@ export function restoreObfuscatedEmailsInDocument(
         const holder = document.createElement('div');
         holder.setAttribute('data-deobfuscated-emails', '1');
         for (const email of missing) {
+          const safeEmail = toSafeHrefEmail(email);
+          if (!safeEmail) continue;
           const link = document.createElement('a');
-          link.setAttribute('href', `mailto:${email}`);
-          link.textContent = email;
+          link.setAttribute('href', `mailto:${safeEmail}`);
+          link.textContent = safeEmail;
           holder.appendChild(link);
           holder.appendChild(document.createTextNode(' '));
         }

@@ -25,7 +25,9 @@ import {
   decodeTypo3Mailto,
   detectEaeRot47Functions,
   detectTypo3ScriptOffset,
+  extractFnCallStringArgs,
   extractJoomlaCloakFromScript,
+  unescapeJsStringLiteral,
 } from './email-deobfuscation-js';
 import {
   decodeMailtoValue,
@@ -34,6 +36,7 @@ import {
   normalizeCandidateEmail,
   PLAIN_EMAIL_RE,
   reverseCodePoints,
+  toSafeHrefEmail,
 } from './email-deobfuscation-primitives';
 
 const MAX_STYLE_BLOCKS = 64;
@@ -74,10 +77,114 @@ const INLINE_DISPLAY_NONE_RE = /(?:^|;)\s*display\s*:\s*none\b/iu;
 const INLINE_VISIBILITY_HIDDEN_RE = /(?:^|;)\s*visibility\s*:\s*hidden\b/iu;
 
 const SIMPLE_CLASS_SELECTOR_RE = /^\.([A-Za-z_-][A-Za-z0-9_-]{1,64})$/u;
-const SAFE_BIDI_SELECTOR_RE =
-  /^(?:[a-z][a-z0-9-]*)?(?:\.[A-Za-z_-][A-Za-z0-9_-]*|#[A-Za-z_-][A-Za-z0-9_-]*|\[[A-Za-z0-9_-]+(?:=["']?[^"'\]]{0,64}["']?)?\])$/iu;
-const SAFE_PSEUDO_BASE_SELECTOR_RE =
-  /^(?:[a-z][a-z0-9-]*)?(?:\.[A-Za-z_-][A-Za-z0-9_-]*|#[A-Za-z_-][A-Za-z0-9_-]*|\[[A-Za-z0-9_-]+(?:=["']?[^"'\]]{0,64}["']?)?\])+$/iu;
+const MAX_SAFE_SELECTOR_LEN = 256;
+const MAX_COMPOUND_SELECTOR_PARTS = 8;
+
+function isAsciiLetter(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isCssIdentStart(code: number): boolean {
+  return isAsciiLetter(code) || code === 95 || code === 45; // _ or -
+}
+
+function isCssIdentChar(code: number): boolean {
+  return isCssIdentStart(code) || (code >= 48 && code <= 57);
+}
+
+/**
+ * 线性时间校验安全简单 CSS 选择器（`tag` 可选，后接 1 个或多个 `.cls` / `#id` / `[attr]` /
+ * `[attr="val"]`），绝不放行 `:hover`/`:focus`/组合子，且无正则回溯风险。
+ */
+function isSafeSimpleCssSelector(sel: string, allowCompound: boolean): boolean {
+  const len = sel.length;
+  if (len < 2 || len > MAX_SAFE_SELECTOR_LEN) return false;
+  let i = 0;
+
+  // 可选前置标签名（如 `span.foo`、`a[data-user]`）
+  if (isAsciiLetter(sel.charCodeAt(i))) {
+    const tagStart = i;
+    i += 1;
+    while (i < len) {
+      const c = sel.charCodeAt(i);
+      if (isAsciiLetter(c) || (c >= 48 && c <= 57) || c === 45) i += 1;
+      else break;
+    }
+    if (i - tagStart > 32) return false;
+  }
+
+  let parts = 0;
+  const maxParts = allowCompound ? MAX_COMPOUND_SELECTOR_PARTS : 1;
+
+  while (i < len) {
+    parts += 1;
+    if (parts > maxParts) return false;
+    const ch = sel[i]!;
+
+    if (ch === '.' || ch === '#') {
+      i += 1;
+      if (i >= len || !isCssIdentStart(sel.charCodeAt(i))) return false;
+      const identStart = i;
+      i += 1;
+      while (i < len && isCssIdentChar(sel.charCodeAt(i))) i += 1;
+      if (i - identStart > 64) return false;
+      continue;
+    }
+
+    if (ch === '[') {
+      i += 1;
+      const attrStart = i;
+      while (i < len && isCssIdentChar(sel.charCodeAt(i))) i += 1;
+      if (i === attrStart || i - attrStart > 64 || i >= len) return false;
+
+      if (sel[i] === '=') {
+        i += 1;
+        if (i >= len) return false;
+        const valChar = sel[i]!;
+        if (valChar === '"' || valChar === "'") {
+          i += 1;
+          const valStart = i;
+          while (i < len && sel[i] !== valChar && sel[i] !== ']') i += 1;
+          if (i >= len || sel[i] !== valChar || i - valStart > 64) return false;
+          i += 1;
+        } else {
+          const valStart = i;
+          while (i < len) {
+            const vc = sel[i]!;
+            if (vc === ']' || vc === '[' || vc === '"' || vc === "'" || /\s/u.test(vc)) break;
+            i += 1;
+          }
+          if (i - valStart > 64) return false;
+        }
+      }
+
+      if (i >= len || sel[i] !== ']') return false;
+      i += 1;
+      continue;
+    }
+
+    return false;
+  }
+
+  return parts >= 1;
+}
+
+function splitPseudoSuffix(sel: string): { baseSelector: string; pseudo: 'before' | 'after' } | null {
+  const lower = sel.toLowerCase();
+  if (lower.endsWith('::before')) {
+    return { baseSelector: sel.slice(0, -8).trim(), pseudo: 'before' };
+  }
+  if (lower.endsWith(':before')) {
+    return { baseSelector: sel.slice(0, -7).trim(), pseudo: 'before' };
+  }
+  if (lower.endsWith('::after')) {
+    return { baseSelector: sel.slice(0, -7).trim(), pseudo: 'after' };
+  }
+  if (lower.endsWith(':after')) {
+    return { baseSelector: sel.slice(0, -6).trim(), pseudo: 'after' };
+  }
+  return null;
+}
 
 const EMAIL_CONTEXT_ATTR_HINT_RE = /(?:mail|email|crypted|contact|obfusc)/iu;
 const SPAMSPAN_DOT_RE = /\s*(?:\[dot\]|\(dot\)|\{dot\}|\[punkt\]|\(punkt\)|\[point\]|\(point\)|\[punto\]|\(punto\))\s*/giu;
@@ -342,7 +449,7 @@ export function parseStaticCssEmailHints(
       if (!isBidi && !isHidden && !rawContent) continue;
 
       for (const sel of splitCssSelectors(rawSelector)) {
-        if (isBidi && SAFE_BIDI_SELECTOR_RE.test(sel) && bidiSet.size < 64) {
+        if (isBidi && isSafeSimpleCssSelector(sel, false) && bidiSet.size < 64) {
           bidiSet.add(sel);
         }
         if (isHidden) {
@@ -350,11 +457,10 @@ export function parseStaticCssEmailHints(
           if (cls?.[1] && hiddenClasses.size < 256) hiddenClasses.add(cls[1]);
         }
         if (rawContent && pseudoRules.length < MAX_PSEUDO_RULES) {
-          const pm = /^(.+?)::(before|after)$|^(.+?):(before|after)$/iu.exec(sel);
-          if (!pm) continue;
-          const baseSelector = (pm[1] ?? pm[3] ?? '').trim();
-          const pseudo = (pm[2] ?? pm[4] ?? '').toLowerCase() as 'before' | 'after';
-          if (!SAFE_PSEUDO_BASE_SELECTOR_RE.test(baseSelector)) continue;
+          const pseudoInfo = splitPseudoSuffix(sel);
+          if (!pseudoInfo) continue;
+          const { baseSelector, pseudo } = pseudoInfo;
+          if (!isSafeSimpleCssSelector(baseSelector, true)) continue;
           const parts = parseStaticCssContent(rawContent);
           if (!parts) continue;
           const hasAttr = parts.some((p) => p.type === 'attr');
@@ -700,15 +806,17 @@ function resolvePseudoText(el: Element, parts: readonly PseudoContentPart[]): st
 }
 
 function setRestoredAnchorOrText(el: Element, email: string): void {
+  const safeEmail = toSafeHrefEmail(email);
+  if (!safeEmail) return;
   const tag = (el.tagName ?? '').toUpperCase();
   if (tag === 'A') {
-    el.setAttribute('href', `mailto:${email}`);
+    el.setAttribute('href', `mailto:${safeEmail}`);
     const curText = (el.textContent ?? '').trim();
     if (!curText || curText === '#' || /^\[?email[\s\u00a0]+protected\]?$/iu.test(curText)) {
-      el.textContent = email;
+      el.textContent = safeEmail;
     }
   } else {
-    el.textContent = email;
+    el.textContent = safeEmail;
   }
 }
 
@@ -774,16 +882,13 @@ function decodeHandlerAttrEmail(
     if (email && !isTelemetryOrHexEmail(email)) return email;
   }
 
-  // 2. EAE Pro ROT47
+  // 2. EAE Pro ROT47（线性扫描调用参数，不构造动态 RegExp）
   for (const fn of ctx.rot47Fns) {
-    const escapedFn = fn.replace(/\$/gu, '\\$');
-    const m = new RegExp(
-      String.raw`\b${escapedFn}\s*\(\s*(?:"((?:[^"\\]|\\.){6,512})"|'((?:[^'\\]|\\.){6,512})')\s*\)`,
-      'u',
-    ).exec(value);
-    if (m) {
-      const unescaped = (m[1] ?? m[2] ?? '').replace(/\\(.)/gu, '$1');
-      const email = decodeMailtoValue(decodeRot47(unescaped), VALID_EMAIL_OPTS);
+    for (const arg of extractFnCallStringArgs(value, fn, 4)) {
+      const email = decodeMailtoValue(
+        decodeRot47(unescapeJsStringLiteral(arg)),
+        VALID_EMAIL_OPTS,
+      );
       if (email && !isTelemetryOrHexEmail(email)) return email;
     }
   }

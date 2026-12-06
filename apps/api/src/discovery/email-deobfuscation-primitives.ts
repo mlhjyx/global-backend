@@ -75,6 +75,24 @@ export function normalizeCandidateEmail(
   return value;
 }
 
+const SAFE_EMAIL_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789._%+-@';
+
+/**
+ * 按严格 ASCII 白名单字符表重建已校验邮箱，确保写入 DOM `href="mailto:..."` 前
+ * 不含任何 HTML 元字符（`< > " ' &`）或协议注入片段。
+ */
+export function toSafeHrefEmail(raw: string): string | null {
+  const normalized = normalizeCandidateEmail(raw);
+  if (!normalized) return null;
+  let safe = '';
+  for (let i = 0; i < normalized.length; i += 1) {
+    const idx = SAFE_EMAIL_ALPHABET.indexOf(normalized[i]!);
+    if (idx < 0) return null;
+    safe += SAFE_EMAIL_ALPHABET[idx]!;
+  }
+  return safe;
+}
+
 /** 将候选公司域名归一为小写无 `www.` 形式。 */
 export function normalizeDomainHost(domain?: string | null): string | null {
   if (!domain) return null;
