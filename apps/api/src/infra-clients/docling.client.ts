@@ -5,8 +5,31 @@ import {
   positiveIntEnv,
   TenantConcurrencySemaphore,
 } from '../runtime/tenant-concurrency-semaphore';
+import { contactImageOcrAllowRemoteDocling } from '../discovery/contact-image-ocr/config';
 
 export type DoclingBackendMode = 'local' | 'managed_api';
+
+const LOCAL_DOCLING_HOST_ALLOWLIST = new Set([
+  '127.0.0.1',
+  'localhost',
+  '::1',
+  '[::1]',
+  'global-docling',
+  'docling',
+  'host.docker.internal',
+]);
+
+/** M11：校验 Docling 地址是否为本机回环或本地容器服务（拒绝远程/公网主机发图）。 */
+export function isLocalDoclingEndpoint(baseUrl: string): boolean {
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return LOCAL_DOCLING_HOST_ALLOWLIST.has(host);
+  } catch {
+    return false;
+  }
+}
 
 export function resolveDoclingBackendMode(
   env: NodeJS.ProcessEnv = process.env,
@@ -39,6 +62,18 @@ export interface DoclingConvertOptions {
   readonly returnPageCount?: boolean;
   /** 允许空 Markdown 返回（调用方决定是否走 OCR/视觉兜底，而不直接判失败）。 */
   readonly allowEmptyMarkdown?: boolean;
+  /** 可选输入格式白名单（例如图片 OCR 场景传 `['image']`）。 */
+  readonly fromFormats?: readonly string[];
+  /** 可选 OCR 预设（`auto` | `tesseract` | `easyocr`）。 */
+  readonly ocrPreset?: 'auto' | 'tesseract' | 'easyocr';
+  /** 可选 OCR 语言列表（Tesseract 传 `['eng']`）。 */
+  readonly ocrLang?: readonly string[];
+  /** 是否执行表格结构识别（单行联系图 OCR 传 `false` 提速）。 */
+  readonly doTableStructure?: boolean;
+  /** 是否在输出中嵌入图片元素（联系图 OCR 传 `false`）。 */
+  readonly includeImages?: boolean;
+  /** 单次请求超时覆盖（ms，缺省沿用 `CONVERT_TIMEOUT_MS`）。 */
+  readonly timeoutMs?: number;
   /** 本机 Docling 任务检查点，调用方必须在第一次轮询前持久化任务号。 */
   readonly localAsync?: DoclingAsyncOptions;
 }
@@ -290,6 +325,22 @@ export class DoclingClient {
     if (opts?.forceOcr === true) {
       options.force_ocr = true;
     }
+    if (opts?.fromFormats && opts.fromFormats.length > 0) {
+      options.from_formats = [...opts.fromFormats];
+    }
+    if (opts?.ocrPreset) {
+      options.do_ocr = true;
+      options.ocr_preset = opts.ocrPreset;
+    }
+    if (opts?.ocrLang && opts.ocrLang.length > 0) {
+      options.ocr_lang = [...opts.ocrLang];
+    }
+    if (opts?.doTableStructure !== undefined) {
+      options.do_table_structure = opts.doTableStructure;
+    }
+    if (opts?.includeImages !== undefined) {
+      options.include_images = opts.includeImages;
+    }
     if (opts?.includePageImages === true) {
       options.include_images = true;
       options.generate_page_images = true;
@@ -319,7 +370,7 @@ export class DoclingClient {
           method: 'POST',
           headers,
           body: makeBody(),
-          signal: requestSignal(signal),
+          signal: requestSignal(signal, opts?.timeoutMs ?? CONVERT_TIMEOUT_MS),
         });
         if (!res.ok) {
           const body = await res.text().catch(() => '');
@@ -366,5 +417,43 @@ export class DoclingClient {
         err instanceof Error ? { cause: err } : undefined,
       );
     }
+  }
+
+  /**
+   * 复用本客户端调用 `global-docling` 内置 Tesseract 对单张联系图片做 OCR。
+   * - M11（fail-closed）：仅在 `backendMode === 'local'` 且地址为本机/本地容器时允许发送联系图片；
+   *   托管模式或远程地址默认拒绝，需显式设置 `CONTACT_IMAGE_OCR_ALLOW_REMOTE_DOCLING=true` 才放行。
+   * - 显式传 `ocr_preset: 'tesseract'` + `ocr_lang: ['eng']`（容器内置 `eng` 语言包，避免默认多语触发缺包 404），
+   *   并关闭表格结构解析与图片回传。
+   */
+  async ocrImageWithTesseract(
+    filename: string,
+    pngBytes: Buffer,
+    opts?: {
+      readonly workspaceId?: string;
+      readonly signal?: AbortSignal;
+      readonly timeoutMs?: number;
+    },
+  ): Promise<string> {
+    if (
+      (this.backendMode !== 'local' || !isLocalDoclingEndpoint(this.baseUrl)) &&
+      !contactImageOcrAllowRemoteDocling()
+    ) {
+      throw new Error(
+        `CONTACT_IMAGE_OCR_REMOTE_DOCLING_BLOCKED: backendMode=${this.backendMode}`,
+      );
+    }
+    const result = await this.convertToMarkdown(filename, pngBytes, opts?.signal, {
+      workspaceId: opts?.workspaceId,
+      fromFormats: ['image'],
+      forceOcr: true,
+      ocrPreset: 'tesseract',
+      ocrLang: ['eng'],
+      doTableStructure: false,
+      includeImages: false,
+      allowEmptyMarkdown: true,
+      timeoutMs: opts?.timeoutMs ?? 15_000,
+    });
+    return result.markdown;
   }
 }

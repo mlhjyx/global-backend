@@ -14,6 +14,9 @@ export type DeliveryCompanyChannel = {
   value: string;
   status: string;
   source_url: string | null;
+  review?: 'PENDING';
+  review_reason?: 'IMAGE_OCR';
+  source?: 'image_ocr';
 };
 
 export function isCompanyMailbox(value: string, branchPage?: unknown): boolean {
@@ -110,12 +113,27 @@ type CompanyDeliveryInput = {
 /** Project both integration events and the list badge from the same checked, company-only inputs. */
 export function companyChannelDelivery(input: CompanyDeliveryInput) {
   const channels = new Map<string, DeliveryCompanyChannel>();
-  function add(channel: DeliveryCompanyChannel['channel'], value: string, status: string, source: string | null) {
+  function add(
+    channel: DeliveryCompanyChannel['channel'],
+    value: string,
+    status: string,
+    source: string | null,
+    meta?: Pick<DeliveryCompanyChannel, 'review' | 'review_reason' | 'source'>,
+  ) {
     if (!DELIVERY_CHANNEL_STATUSES.some((s) => s === status) || !validCompanyChannelValue(channel, value, source))
       return;
     const key = channel + '\n' + (channel === 'form' ? value.replace(/\/$/u, '') : value);
-    if (!channels.has(key))
-      channels.set(key, { channel, value, status, source_url: isCompanyChannelUrl(source) ? source : null });
+    if (!channels.has(key)) {
+      channels.set(key, {
+        channel,
+        value,
+        status,
+        source_url: isCompanyChannelUrl(source) ? source : null,
+        ...(meta?.review ? { review: meta.review } : {}),
+        ...(meta?.review_reason ? { review_reason: meta.review_reason } : {}),
+        ...(meta?.source ? { source: meta.source } : {}),
+      });
+    }
   }
   for (const row of input.company_channels) {
     if (row.suppression?.suppressed) continue;
@@ -129,7 +147,13 @@ export function companyChannelDelivery(input: CompanyDeliveryInput) {
     )
       continue;
     const value = row.channel === 'phone' ? canonicalizeSuppressionValue('phone', row.value) : row.value;
-    if (value) add(row.channel === 'form_url' ? 'form' : row.channel, value, row.status, row.source_url);
+    if (value) {
+      add(row.channel === 'form_url' ? 'form' : row.channel, value, row.status, row.source_url, {
+        ...(row.review ? { review: row.review } : {}),
+        ...(row.review_reason ? { review_reason: row.review_reason } : {}),
+        ...(row.source ? { source: row.source } : {}),
+      });
+    }
   }
   for (const point of input.contact_points) {
     if (point.kind === 'contact_form') add('form', point.url, point.status, point.url);

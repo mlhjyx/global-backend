@@ -3,6 +3,8 @@ import { parseHTML } from 'linkedom';
 import { isCompanyWebsitePageUrl } from '../impressum/find-legal-pages';
 import { decodeHtmlEntities, stripHtml } from '../impressum/impressum-extract';
 import { restoreObfuscatedEmailsInDocument } from '../email-deobfuscation';
+import { contactImageOcrEnabled } from '../contact-image-ocr/config';
+import { extractInlineSvgContactsFromRoot } from '../contact-image-ocr/svg-text';
 import { isPdfDocumentUrl } from '../../adapters/pdf-url-guard';
 
 /** Keep only public page content and explicit publisher links (restoring local email obfuscation). */
@@ -36,7 +38,12 @@ export function officialContactPage(html: string, url: string, domain: string) {
     } catch { /* Ignore malformed page links. */ }
   }
   const markup = document.toString();
-  return { url, html: markup, text: stripHtml(markup).slice(0, 40_000), links: [...links], businessEmailLinks, confirmedOfficialPage: true };
+  let text = stripHtml(markup);
+  if (contactImageOcrEnabled()) {
+    const svgText = extractInlineSvgContactsFromRoot(document as unknown as Document, url).rawTexts.join('\n');
+    if (svgText) text = `${text}\n${svgText}`;
+  }
+  return { url, html: markup, text: text.slice(0, 40_000), links: [...links], businessEmailLinks, confirmedOfficialPage: true };
 }
 
 export function linkedCompanyPdfs(links: readonly string[], domain: string) {

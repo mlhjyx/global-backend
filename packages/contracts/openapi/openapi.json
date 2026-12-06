@@ -17086,6 +17086,24 @@
                                     "nullable": true
                                   }
                                 }
+                              },
+                              "review": {
+                                "type": "string",
+                                "enum": [
+                                  "PENDING"
+                                ]
+                              },
+                              "review_reason": {
+                                "type": "string",
+                                "enum": [
+                                  "IMAGE_OCR"
+                                ]
+                              },
+                              "source": {
+                                "type": "string",
+                                "enum": [
+                                  "image_ocr"
+                                ]
                               }
                             }
                           }

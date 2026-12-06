@@ -408,12 +408,15 @@ async function main(): Promise<void> {
   } catch {
     await holdPlatformNotReady("SANCTIONS_INDEX_UNAVAILABLE");
   }
+  // S3：知识库解析与官网联系图片 OCR 共用同一 DoclingClient 实例及其租户/全局并发信号量。
+  const sharedDocling = new DoclingClient();
   // prisma（app_user）供本地注册库/渠道目录及制造商网络富集只读查询。
   const providers = new DiscoveryProviderRegistry({
     gateway,
     broker,
     prisma,
     runtimeTelemetry: runtimeTelemetry.telemetry,
+    docling: sharedDocling,
   });
 
   if (!releaseIdentity.attested)
@@ -554,7 +557,7 @@ async function main(): Promise<void> {
       ...createSellerDocumentActivities({
         prisma,
         storage: new SellerDocumentsStorage(),
-        docling: new DoclingClient(),
+        docling: sharedDocling,
         embeddings: sharedEmbeddings,
         claims: new SellerDocumentClaimsService(prisma),
         gateway,

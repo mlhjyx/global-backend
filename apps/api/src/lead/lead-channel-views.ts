@@ -278,7 +278,7 @@ export async function loadLeadChannelViews(
           .slice(0, 3)
           .map((c) => c.value),
         phones: reachableCompanyChannels
-          .filter((c) => c.channel === 'phone')
+          .filter((c) => c.channel === 'phone' && c.review !== 'PENDING')
           .slice(0, 2)
           .map((c) => c.value),
         forms: [

@@ -20,6 +20,13 @@ import { isRecruitmentMailbox } from './contact-classifier';
 import { isPlaceholderContact } from './providers/contact-quality-filter';
 import { isCompanyWebsitePageUrl, isStrictContactPageUrl } from './impressum/find-legal-pages';
 import {
+  COMPANY_IMAGE_OCR_EVIDENCE_FIELD,
+  CONTACT_IMAGE_OCR_REVIEW_REASON,
+  CONTACT_IMAGE_OCR_REVIEW_STATUS,
+  CONTACT_IMAGE_OCR_SOURCE,
+  isImageOcrPendingReviewEvidence,
+} from './contact-image-ocr/config';
+import {
   prioritizeBuyingCommitteeContacts,
   type ContactEmailPointLike,
 } from '../enrichment/buying-committee';
@@ -41,6 +48,10 @@ export interface StoredCompanyContactChannel {
   readonly status: string;
   readonly sourceType: string;
   readonly sourceUrl: string | null;
+  /** M10：由 `field_evidence(contact_channel.image_ocr)` 关联出的图片 OCR 待核标记（人工核实为 VALID 后自动解除）。 */
+  readonly review?: typeof CONTACT_IMAGE_OCR_REVIEW_STATUS;
+  readonly reviewReason?: typeof CONTACT_IMAGE_OCR_REVIEW_REASON;
+  readonly source?: typeof CONTACT_IMAGE_OCR_SOURCE;
 }
 
 export interface LeadPackageCompanyChannel {
@@ -52,6 +63,9 @@ export interface LeadPackageCompanyChannel {
   readonly source_url: string | null;
   readonly published_on_official_site_other_domain?: true;
   readonly suppression?: ChannelSuppressionStatus;
+  readonly review?: typeof CONTACT_IMAGE_OCR_REVIEW_STATUS;
+  readonly review_reason?: typeof CONTACT_IMAGE_OCR_REVIEW_REASON;
+  readonly source?: typeof CONTACT_IMAGE_OCR_SOURCE;
 }
 
 export type SocialPlatform =
@@ -181,6 +195,13 @@ export function filterReachableCompanyChannels(
           ? { published_on_official_site_other_domain: true as const } : {}),
         source_url: isHttpsUrl(row.sourceUrl) ? row.sourceUrl : null,
         ...(suppression ? { suppression } : {}),
+        ...(row.review && row.status !== 'VALID'
+          ? {
+              review: row.review,
+              ...(row.reviewReason ? { review_reason: row.reviewReason } : {}),
+              ...(row.source ? { source: row.source } : {}),
+            }
+          : {}),
       }),
     );
   }
@@ -249,7 +270,43 @@ export function extractCompanySocialProfiles(
   return profiles.sort((a, b) => rank[a.platform] - rank[b.platform] || a.url.localeCompare(b.url));
 }
 
-/** 宽容读取 `company_contact_channel`（兼容未 mock 该表的既有单测）。 */
+/**
+ * M10：批量读取 `field_evidence(entity_type='company', field='contact_channel.image_ocr')`，
+ * 返回当前处于 `{ source: 'image_ocr', review: 'PENDING', reason: 'IMAGE_OCR' }` 的公司电话键集合
+ * (`${companyId}\n${canonicalPhone}`)，供渠道读模型在无需数据库迁移的前提下透出「待核」标记。
+ */
+export async function loadImageOcrPendingPhoneKeys(
+  tx: Prisma.TransactionClient,
+  companyIds: readonly string[],
+): Promise<Set<string>> {
+  const uniqueIds = [...new Set(companyIds.filter((id) => typeof id === 'string' && id.length > 0))];
+  if (uniqueIds.length === 0) return new Set();
+  const feDelegate = (tx as unknown as {
+    fieldEvidence?: {
+      findMany?: (args: unknown) => Promise<Array<{ entityId: string; value: unknown }>>;
+    };
+  }).fieldEvidence;
+  if (typeof feDelegate?.findMany !== 'function') return new Set();
+  const rows = await feDelegate.findMany({
+    where: {
+      entityType: 'company',
+      entityId: { in: uniqueIds },
+      field: COMPANY_IMAGE_OCR_EVIDENCE_FIELD,
+    },
+    select: { entityId: true, value: true },
+  });
+  const pending = new Set<string>();
+  for (const row of rows) {
+    if (!isImageOcrPendingReviewEvidence(row.value)) continue;
+    const rec = row.value as Record<string, unknown>;
+    if (rec.channel !== 'phone' || typeof rec.value !== 'string') continue;
+    const norm = canonicalizeSuppressionValue('phone', rec.value) ?? rec.value.trim();
+    if (norm) pending.add(`${row.entityId}\n${norm}`);
+  }
+  return pending;
+}
+
+/** 宽容读取 `company_contact_channel`（兼容未 mock 该表的既有单测），并按证据补充 OCR 电话待核标记（M10）。 */
 export async function loadCompanyContactChannels(
   tx: Prisma.TransactionClient,
   companyIds: readonly string[],
@@ -262,7 +319,7 @@ export async function loadCompanyContactChannels(
     };
   }).companyContactChannel;
   if (typeof delegate?.findMany !== 'function') return [];
-  return delegate.findMany({
+  const rows = await delegate.findMany({
     where: { companyId: { in: [...companyIds] }, ...(includeInvalid ? {} : { status: { not: 'INVALID' } }) },
     select: {
       companyId: true,
@@ -274,6 +331,21 @@ export async function loadCompanyContactChannels(
       sourceUrl: true,
     },
     orderBy: [{ channel: 'asc' }, { value: 'asc' }],
+  });
+  const hasPhone = rows.some((row) => row.channel === 'phone' && row.status !== 'VALID');
+  if (!hasPhone) return rows;
+  const pendingPhoneKeys = await loadImageOcrPendingPhoneKeys(tx, companyIds);
+  if (pendingPhoneKeys.size === 0) return rows;
+  return rows.map((row) => {
+    if (row.channel !== 'phone' || row.status === 'VALID' || !row.companyId) return row;
+    const norm = canonicalizeSuppressionValue('phone', row.value) ?? row.value.trim();
+    if (!norm || !pendingPhoneKeys.has(`${row.companyId}\n${norm}`)) return row;
+    return {
+      ...row,
+      review: CONTACT_IMAGE_OCR_REVIEW_STATUS,
+      reviewReason: CONTACT_IMAGE_OCR_REVIEW_REASON,
+      source: CONTACT_IMAGE_OCR_SOURCE,
+    };
   });
 }
 

@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 
 import type { ContactEmailType } from './contact-classifier';
+import type { ImageOcrEvidenceMetadata } from './contact-image-ocr/config';
 
 /**
  * A4（2026-11-08）：公司级联系方式层写入器。
@@ -25,7 +26,14 @@ export interface CompanyChannelInput {
   robotsStatus?: 'allowed' | 'disallowed' | 'unknown';
   tosStatus?: 'allowed' | 'restricted' | 'unknown';
   legalBasis?: 'legitimate_interest' | 'consent' | 'contract' | 'legal_obligation';
+  /**
+   * 渠道初始状态（可选）：默认 `UNVERIFIED`；图片 OCR 电话等需人工核实渠道在新建时标 `RISKY`（M10）。
+   * 自动化路径仍绝不写 `VALID`（DB 约束要求 `updated_by`）。
+   */
+  status?: 'UNVERIFIED' | 'RISKY';
   verificationMethod?: 'smtp_rcpt' | 'pattern_guess' | 'provider_reported' | 'operator' | 'import';
+  /** 仅图片 OCR 产出的渠道携带，由持久化层写入 `field_evidence`（含时效/来源/电话待核标识）。 */
+  ocrEvidence?: ImageOcrEvidenceMetadata;
 }
 
 export interface UpsertCompanyChannelsArgs {
@@ -126,7 +134,7 @@ export async function upsertCompanyContactChannels(
         channel: input.channel,
         value,
         dataClass,
-        status: 'UNVERIFIED',
+        status: input.status === 'RISKY' ? 'RISKY' : 'UNVERIFIED',
         sourceType: input.sourceType,
         ...(input.emailType ? { emailType: input.emailType } : {}),
         ...(sourceUrl ? { sourceUrl } : {}),

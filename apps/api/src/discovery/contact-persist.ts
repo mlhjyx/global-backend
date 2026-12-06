@@ -18,15 +18,25 @@ import { canonicalizeSuppressionValue, canonicalizeSuppressionValues,
 import { lockWorkspaceSuppressionPolicy } from './suppression-policy-lock';
 import { assertProductDiscoveryProvenance, resolveEvidenceLicense } from './evidence-license';
 import {
+  legacyCatchAllFromClass,
   nextReverifyAtForState,
   sourceTypeForContactObservation,
+  transitionVerificationState,
+  verifiedAtStateColumns,
+  type CatchAllClass,
+  type EmailVerificationState,
 } from './contact-point-verification-state';
-import { upsertObservedContactPoint } from './contact-point-writer';
+import {
+  buildVerificationRequestHash,
+  recordContactPointVerificationEvent,
+} from './contact-point-verification-event';
+import { setEmailPointState, upsertObservedContactPoint } from './contact-point-writer';
 import { directoryMemberContactAddressEnabled } from './directory-card-evidence';
 import {
   backfillCompanyCountryFromChannels,
   resolveCompanyJurisdiction,
 } from './jurisdiction-resolver';
+import { CONTACT_EMAIL_IMAGE_OCR_EVIDENCE_FIELD } from './contact-image-ocr/config';
 
 /** field_evidence 的 email 值分级：职能邮箱 amber（ePrivacy），人名邮箱 red（GDPR Art.4）。 */
 function emailDataClass(email: string): 'amber' | 'red' {
@@ -227,7 +237,12 @@ export async function persistDiscoveredContacts(
           ? {
               emailType: c.expectedContactId && args.adapterKey === 'directory'
                 ? 'personal' : classifyContactEmail(p.value).emailType,
-              verificationMethod: c.expectedContactId && args.adapterKey === 'directory' ? 'import' : 'provider_reported',
+              verificationMethod:
+                c.expectedContactId && args.adapterKey === 'directory'
+                  ? 'import'
+                  : c.emailOcrVerification?.method === 'smtp_rcpt'
+                    ? 'smtp_rcpt'
+                    : 'provider_reported',
               ...(args.lawfulBasis ? { legalBasis: args.lawfulBasis.basis } : {}),
               ...(sourceUrl ? { sourceUrl } : {}),
               ...(directoryCardMaterializeActive
@@ -265,6 +280,109 @@ export async function persistDiscoveredContacts(
           dataClass,
         },
       });
+      if (p.type === 'email' && c.emailOcrVerification) {
+        // M3：OCR 阶段已完成的邮箱验证同步落事件账并推进联系点为 VALID，防止后续统一验证重复付费。
+        const verification = c.emailOcrVerification;
+        const cpDelegate = (tx as { contactPoint?: { findFirst?: unknown; update?: unknown } }).contactPoint;
+        const evDelegate = (tx as { contactPointVerificationEvent?: { create?: unknown } }).contactPointVerificationEvent;
+        if (
+          typeof cpDelegate?.findFirst === 'function' &&
+          typeof cpDelegate?.update === 'function' &&
+          typeof evDelegate?.create === 'function'
+        ) {
+          const pointRow = await tx.contactPoint.findFirst({
+            where: { contactId, type: 'email', value: p.value },
+            select: { id: true, verificationState: true, validSince: true, nextReverifyAt: true },
+          });
+          if (pointRow) {
+            const verifiedAt = new Date(verification.verifiedAtIso);
+            const requestBucket = verifiedAt.toISOString().slice(0, 10);
+            const canonicalSeed = canonicalizeSuppressionValue('email', p.value) ?? p.value.trim().toLowerCase();
+            let lastEventId: string | null = null;
+            for (const step of verification.steps) {
+              const event = await recordContactPointVerificationEvent(tx, {
+                workspaceId: args.workspaceId,
+                contactPointId: pointRow.id,
+                providerKey: step.providerKey,
+                method: step.method,
+                verdict: step.verdict,
+                detail: step.detail,
+                catchAll: step.catchAll,
+                catchAllClass: step.catchAllClass as CatchAllClass,
+                score: step.score,
+                costMicrousd: step.costMicrousd,
+                lawfulBasis: (args.lawfulBasis ?? null) as Record<string, unknown> | null,
+                actorId: 'system:contact_image_ocr',
+                requestHash: buildVerificationRequestHash(
+                  pointRow.id,
+                  step.providerKey,
+                  `${canonicalSeed}|${requestBucket}`,
+                ),
+                latencyMs: step.latencyMs,
+              });
+              if (event.id) lastEventId = event.id;
+            }
+            if (lastEventId && pointRow.verificationState !== 'VALID') {
+              const transition = transitionVerificationState(
+                {
+                  state: pointRow.verificationState as EmailVerificationState,
+                  validSince: pointRow.validSince,
+                  nextReverifyAt: pointRow.nextReverifyAt,
+                },
+                {
+                  verdict: 'valid',
+                  catchAllClass: verification.catchAllClass as CatchAllClass,
+                },
+                verifiedAt,
+              );
+              const columns = verifiedAtStateColumns(transition);
+              await setEmailPointState(tx, {
+                pointId: pointRow.id,
+                state: columns.verificationState,
+                status: columns.status,
+                validSince: columns.validSince,
+                verifiedAt: columns.verifiedAt,
+                nextReverifyAt: columns.nextReverifyAt,
+                confidence: columns.confidence,
+                verificationProvider: verification.providerKey,
+                verificationMethod: verification.method,
+                catchAll: legacyCatchAllFromClass(verification.catchAllClass as CatchAllClass),
+                catchAllClass: verification.catchAllClass,
+                lastVerificationEventId: lastEventId,
+              });
+            }
+          }
+        }
+      }
+      if (p.type === 'email' && c.emailOcrEvidence) {
+        // M4：个人邮箱的 OCR 原文属于个人数据，落库前经 PII 加密（与 field_evidence.email 同纪律）。
+        const evidenceValue = {
+          ...c.emailOcrEvidence,
+          ...(c.emailOcrEvidence.ocr_raw
+            ? {
+                ocr_raw: encryptPii(c.emailOcrEvidence.ocr_raw, {
+                  workspaceId: args.workspaceId,
+                  purpose: PII_PURPOSE.FIELD_EVIDENCE_VALUE,
+                }),
+                ocr_raw_encrypted: true,
+              }
+            : {}),
+        };
+        await tx.fieldEvidence.create({
+          data: {
+            workspaceId: args.workspaceId,
+            entityType: 'contact',
+            entityId: contactId,
+            field: CONTACT_EMAIL_IMAGE_OCR_EVIDENCE_FIELD,
+            value: evidenceValue as unknown as Prisma.InputJsonValue,
+            providerKey: args.adapterKey,
+            license: evidenceLicense,
+            ...(sourceUrl ? { sourceUrl } : {}),
+            allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
+            dataClass: 'red',
+          },
+        });
+      }
     }
     // 🔴 具名人侧写留痕（GDPR：个人数据默认隔离，触达前过 lawful-basis 门）
     if (c.personalData) {

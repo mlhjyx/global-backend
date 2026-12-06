@@ -8,6 +8,7 @@
 import type { Prisma } from '@prisma/client';
 import { classifyContactEmail } from '../discovery/contact-classifier';
 import { formatDisplayContactName } from '../discovery/contact-name-review';
+import { IMAGE_OCR_PENDING_PHONE_DISPLAY_TAG } from '../discovery/contact-image-ocr/config';
 import { resolveCompanyJurisdiction } from '../discovery/jurisdiction-resolver';
 import {
   buildForwardableBlurb,
@@ -82,6 +83,8 @@ export interface BattleCompanyChannel {
   readonly value: string;
   readonly status?: string;
   readonly suppression?: ChannelSuppressionStatus;
+  readonly review?: 'PENDING';
+  readonly review_reason?: 'IMAGE_OCR';
 }
 
 export interface BattleJudgmentRecord {
@@ -475,15 +478,19 @@ function resolveBattleChannels(
   }
   companyEmails.push(...switchboard.emails);
 
+  // M10：优先采用非待核且未禁联的公司明文电话；若仅有图片 OCR 待核电话，则在战报展示时显式标明「图片识别·待核」。
+  const phoneChannels = companyContactChannels.filter(
+    (c) =>
+      c.channel === 'phone' &&
+      c.status !== 'INVALID' &&
+      !isPhoneChannelSuppressed(c.value, lookup, suppressedPhones, c),
+  );
+  const nonPendingPhone = phoneChannels.find((c) => c.review !== 'PENDING');
+  const pendingOcrPhone = phoneChannels.find((c) => c.review === 'PENDING');
   const companyPhone =
-    companyContactChannels.find(
-      (c) =>
-        c.channel === 'phone' &&
-        c.status !== 'INVALID' &&
-        !isPhoneChannelSuppressed(c.value, lookup, suppressedPhones, c),
-    )?.value ??
+    nonPendingPhone?.value ??
     switchboard.phones[0] ??
-    null;
+    (pendingOcrPhone ? `${pendingOcrPhone.value}（${IMAGE_OCR_PENDING_PHONE_DISPLAY_TAG}）` : null);
   const pointWhatsapp =
     companyContactPoints.find(
       (p) =>
