@@ -1,4 +1,4 @@
-import { inspectDirectoryListing, type DirectoryListingEvidence } from '../discovery/directory-card-evidence';
+import { directoryMemberContactAddressEnabled, inspectDirectoryListing, type DirectoryListingEvidence } from '../discovery/directory-card-evidence';
 import type { HttpFirstOptions } from '../adapters/http-first-fetch';
 import { ToolPolicyDenied } from './tool-policy-denied';
 import { recordAcquisitionCacheUse } from "../runtime/acquisition-call-observation";
@@ -901,7 +901,9 @@ export function createCrawl4aiFetchTool(
           ctx.workspaceId, undefined, ctx.signal, 17_000, Boolean(directoryPage),
           ...(inspectListing ? [(html: string, finalUrl: string) => {
             if (canonicalPageUrl(finalUrl) !== canonicalPageUrl(renderUrl)) return;
-            const guardedHtml = cfRenderEmailGuard(rawHtmlBaseline)?.apply(html, new Set()) ?? html;
+            const guardedHtml = directoryMemberContactAddressEnabled()
+              ? (cfRenderEmailGuard(rawHtmlBaseline)?.apply(html, new Set()) ?? html)
+              : html;
             extractHttpFirstPageFromHtml(guardedHtml, finalUrl, { inspectDocument: inspectListing });
             if (directoryListing) directoryPage?.onListing?.(directoryListing);
           }] : []),

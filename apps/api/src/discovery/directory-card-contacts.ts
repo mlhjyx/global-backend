@@ -55,6 +55,7 @@ export interface ExtractDirectoryCardContactsOptions {
   companyNorm?: string;
   nameSource?: Element;
   secretariat?: SecretariatContactExclusions;
+  tableHeadersCache?: WeakMap<Element, readonly string[]>;
 }
 
 export interface ExtractedDirectoryCardContactsResult {
@@ -79,7 +80,7 @@ const SQL_SK_TOKEN_GUARD = /(?:^|[^\p{L}\p{Nd}])sk-[a-z0-9_-]{6,}/iu;
 const WORD_CHARS = String.raw`\p{Script=Latin}\p{M}\p{N}`;
 const APOSTROPHES = String.raw`\u0027\u2019\u02BC\u00B4\u2018\u0060\uFF07`;
 const FORMAT = String.raw`\p{Cf}*`;
-// Negative lookahead prevents truncating malformed 1-letter TLDs (e.g. "user@ufla.com.b" or "info@co.com.t" -> must NOT match ".com").
+// Negative lookahead prevents truncating an email whose top-level domain has fewer than 2 letters.
 const STRICT_EMAIL_RE = new RegExp(
   String.raw`(?<![${WORD_CHARS}._%+-]${FORMAT})(?<![${WORD_CHARS}]${FORMAT}[${APOSTROPHES}]${FORMAT})` +
     String.raw`([A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24})(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])`,
@@ -103,9 +104,9 @@ const PHONE_LABEL_RE =
 
 const FAX_LABEL_RE = /^(?:fax|telefax|faks|belgege[çc]er|facsimile)\b/iu;
 const INLINE_PERSON_LINE_RE =
-  /(?:^|[\n;|•])[^\S\n]*(?:contact(?:\s*(?:person|name))?|representative|key\s*contact|member\s*representative|primary\s*contact|ansprechpartner(?:in)?(?:\s*\/\s*kontakt)?|kontaktperson|contato|respons[áa]vel|representante|contactpersoon|vertegenwoordiger|yetkili(?:\s*kişi)?|iletişim\s*kişisi|temsilci|nom\s*du\s*contact|interlocuteur|referente|persona\s*de\s*contacto)\s*[:\-–—]\s*([^\n<;|•]{3,100})/giu;
+  /(?:^|[\n;|•])[^\S\n]*(?:contact(?:\s*(?:person|name))?|representative|key\s*contact|member\s*representative|primary\s*contact|ansprechpartner(?:in)?(?:\s*\/\s*kontakt)?|kontaktperson|contato|respons[áa]vel|representante|contactpersoon|vertegenwoordiger|yetk[iİı]l[iİı](?:\s*ki[şs][iİı])?|[iİı]leti[şs][iİı]m\s*ki[şs][iİı]s[iİı]|tems[iİı]lc[iİı]|nom\s*du\s*contact|[iİı]nterlocuteur|referente|persona\s*de\s*contacto)\s*[:\-–—]\s*([^\n<;|•]{3,100})/giu;
 const INLINE_PHONE_LINE_RE =
-  /(?:^|[\n;|•])[^\S\n]*(?:phone(?:\s*(?:number|no\.?))?|tel\.?(?:ephone|efon|efone|efoon|[ée]fono)?|t[ée]l\.?(?:[ée]phone)?|gsm|cep(?:\s*tel(?:efonu)?)?|mobil(?:e)?|switchboard|santral|fone)\s*[:.\-–—]\s*([^\n<;|•]{5,64})/giu;
+  /(?:^|[\n;|•])[^\S\n]*(?:phone(?:\s*(?:number|no\.?))?|tel\.?(?:ephone|efon|efone|efoon|[ée]fono)?|t[ée]l\.?(?:[ée]phone)?|gsm|cep(?:\s*tel(?:efonu)?)?|mob[iİı]l(?:e)?|switchboard|santral|fone)\s*[:.\-–—]\s*([^\n<;|•]{5,64})/giu;
 const INLINE_EMAIL_LINE_RE =
   /(?:^|[\n;|•])[^\S\n]*(?:e-?mail(?:\s*address)?|mail|e-?posta|correo|courriel)\s*[:.\-–—]\s*([^\n<;|•]{5,120})/giu;
 
@@ -137,28 +138,20 @@ const NON_NAME_EMAIL_WORDS = new Set([
   'general', 'geral', 'allgemein', 'post', 'mail', 'postmaster', 'webmaster', 'noreply', 'auto',
   'system', 'portal', 'member', 'members', 'membership', 'associado', 'associados', 'partner',
   'partners', 'parceiros', 'customer', 'customers', 'customercare', 'customerservice', 'client',
-  'clients', 'cliente', 'solar', 'energy', 'energia', 'energie', 'power', 'electric', 'electrical',
-  'engineering', 'engenharia', 'tech', 'technical', 'technology', 'technologies', 'solutions', 'systems',
-  'group', 'grupo', 'global', 'international', 'worldwide', 'holding', 'holdings', 'industrial',
-  'industries', 'manufacturing', 'logistics', 'export', 'import', 'trade', 'trading', 'projects',
-  'project', 'projeto', 'projetos', 'bau', 'institute', 'institut', 'instituto', 'university',
+  'clients', 'cliente', 'engineering', 'engenharia', 'tech', 'technical', 'technology', 'technologies',
+  'solutions', 'systems', 'group', 'grupo', 'global', 'international', 'worldwide', 'holding', 'holdings',
+  'industrial', 'industries', 'manufacturing', 'logistics', 'export', 'import', 'trade', 'trading',
+  'projects', 'project', 'projeto', 'projetos', 'institute', 'institut', 'instituto', 'university',
   'academy', 'foundation', 'association', 'federation', 'council', 'society', 'network', 'cluster',
   'alliance', 'chamber', 'agency', 'authority', 'board', 'ministry', 'department', 'division', 'unit',
-  'branch', 'filial', 'matriz', 'fazenda', 'usina', 'planta', 'factory', 'works', 'latam', 'emea',
-  'apac', 'nordics', 'benelux', 'dach', 'iberia', 'europe', 'europa', 'asia', 'africa', 'america',
-  'americas', 'brasil', 'brazil', 'australia', 'deutschland', 'germany', 'england', 'scotland',
-  'wales', 'ireland', 'france', 'italia', 'italy', 'espana', 'spain', 'portugal', 'nederland',
-  'netherlands', 'belgium', 'austria', 'switzerland', 'turkiye', 'turkey', 'canada', 'usa',
-  'london', 'manchester', 'birmingham', 'sydney', 'melbourne', 'brisbane', 'perth', 'toronto',
-  'vancouver', 'montreal', 'berlin', 'munich', 'muenchen', 'stuttgart', 'hamburg', 'frankfurt',
-  'saopaulo', 'ankara', 'istanbul', 'izmir', 'ceo', 'cfo', 'cto', 'coo', 'cmo', 'cio', 'md', 'vp',
-  'director', 'diretor', 'diretora', 'direktion', 'president', 'presidente', 'manager', 'gerente',
-  'gestor', 'head', 'chief', 'lead', 'leader', 'leitung', 'geschaeftsfuehrung', 'geschaeftsleitung',
-  'vorstand', 'speciality', 'specialty', 'operations', 'operacoes', 'produccion', 'producao',
-  'production', 'quality', 'qualidade', 'safety', 'enviro', 'environment', 'sustainability',
-  'sustentabilidade', 'research', 'innovation', 'digital', 'software', 'hardware', 'data', 'cloud',
-  'security', 'cyber', 'water', 'waste', 'wind', 'hydro', 'bio', 'gas', 'oil', 'mining',
-  'construction', 'transport', 'agri', 'bilgi', 'teknik', 'fabrika', 'merkez', 'ihracat', 'ithalat',
+  'branch', 'filial', 'matriz', 'factory', 'works', 'latam', 'emea', 'apac', 'nordics', 'benelux',
+  'dach', 'iberia', 'europe', 'europa', 'asia', 'africa', 'america', 'americas',
+  'ceo', 'cfo', 'cto', 'coo', 'cmo', 'cio', 'md', 'vp', 'director', 'diretor', 'diretora', 'direktion',
+  'president', 'presidente', 'manager', 'gerente', 'gestor', 'head', 'chief', 'lead', 'leader', 'leitung',
+  'geschaeftsfuehrung', 'geschaeftsleitung', 'vorstand', 'operations', 'operacoes', 'produccion',
+  'producao', 'production', 'quality', 'qualidade', 'safety', 'sustainability', 'sustentabilidade',
+  'research', 'innovation', 'digital', 'software', 'hardware', 'data', 'cloud', 'security',
+  'bilgi', 'teknik', 'fabrika', 'merkez', 'ihracat', 'ithalat',
 ]);
 
 const TWO_LETTER_CODES = new Set([
@@ -245,7 +238,23 @@ export function decryptDirectoryCardContacts(
   };
 }
 
-/** Exact TypeScript mirror of SQL directory_detail_url_same_site_v1 + trigger plaintext checks. */
+/**
+ * Strict allowlist of pure member-record identifier query parameter names.
+ * All session, auth, signature, tracking, or arbitrary parameters (token, sid, X-Amz-*,
+ * key, auth, signature, expires, jwt, nonce, code, utm_*, etc.) are stripped so credentials
+ * and ephemeral tokens can never be persisted in plaintext.
+ */
+const ALLOWED_DETAIL_QUERY_KEYS = new Set([
+  'id', 'member', 'member_id', 'memberid', 'company', 'company_id', 'companyid',
+  'firm', 'org', 'organisation', 'organization', 'slug', 'p', 'page_id', 'post_id',
+  'uid', 'cid', 'mid',
+]);
+const SAFE_DETAIL_QUERY_VALUE_RE = /^(?:[1-9]\d{0,9}|[A-Za-z0-9][A-Za-z0-9_-]{1,79})$/u;
+const HEX_OR_JWT_VALUE_RE = /^(?:[0-9a-f]{16,}|eyJ[A-Za-z0-9_-]{5,})$/iu;
+const GENERIC_DETAIL_ENDPOINT_PATH_RE =
+  /^(?:.*\/)?(?:profile|member|members|detail|details|view|show|item|company|directory|index)(?:\.(?:php|aspx?|jsp|html?))?\/?$/iu;
+
+/** Exact TypeScript mirror of SQL directory_detail_url_same_site_v1 + query-parameter allowlist + plaintext checks. */
 export function validateDirectoryDetailUrl(detailRaw: string | undefined, pageUrl: string): string | undefined {
   if (!detailRaw) return undefined;
   let parsed: URL;
@@ -256,6 +265,27 @@ export function validateDirectoryDetailUrl(detailRaw: string | undefined, pageUr
   }
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.port) return undefined;
   parsed.hash = '';
+
+  const hadOriginalQuery = parsed.search.length > 1;
+  if (hadOriginalQuery) {
+    const keptEntries: Array<[string, string]> = [];
+    for (const [rawKey, rawVal] of parsed.searchParams.entries()) {
+      const keyLower = rawKey.trim().toLowerCase();
+      const val = rawVal.trim();
+      if (!ALLOWED_DETAIL_QUERY_KEYS.has(keyLower)) continue;
+      if (!SAFE_DETAIL_QUERY_VALUE_RE.test(val) || HEX_OR_JWT_VALUE_RE.test(val)) continue;
+      keptEntries.push([rawKey.trim(), val]);
+      if (keptEntries.length >= 2) break;
+    }
+    parsed.search = '';
+    for (const [k, v] of keptEntries) {
+      parsed.searchParams.append(k, v);
+    }
+    if (keptEntries.length === 0 && GENERIC_DETAIL_ENDPOINT_PATH_RE.test(parsed.pathname)) {
+      return undefined;
+    }
+  }
+
   const detail = parsed.toString();
   const detailHostMatch = /^https:\/\/([a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?)(?:\/|\?|$)/u.exec(detail);
   const pageHostMatch = /^https:\/\/([A-Za-z0-9.-]+)(?::443)?(?:\/|\?|$)/u.exec(pageUrl);
@@ -280,6 +310,15 @@ export function validateDirectoryDetailUrl(detailRaw: string | undefined, pageUr
     return undefined;
   }
   return detail;
+}
+
+function foldLabelForMatch(raw: string): string {
+  if (!/[^\x20-\x7e]/u.test(raw)) return raw;
+  return raw
+    .normalize('NFKC')
+    .replace(/İ/gu, 'i')
+    .replace(/I/gu, 'i')
+    .replace(/ı/gu, 'i');
 }
 
 function foldAsciiForms(value: string): string[] {
@@ -411,7 +450,7 @@ function cleanCandidateEmail(raw: string, secretariat?: SecretariatContactExclus
     return undefined;
   }
   if (ASSET_OR_BAD_EMAIL_RE.test(text)) return undefined;
-  // Full-string match so ".com.t" / ".com.b" (1-letter TLD) fails cleanly instead of truncating to ".com"
+  // Require a complete 2..24 letter TLD across the full string so truncated 1-letter TLDs are rejected.
   if (!/^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}$/u.test(text)) {
     return undefined;
   }
@@ -452,7 +491,7 @@ interface ParsedPhoneItem {
 
 function isHotlineNumber(normalizedPhone: string): boolean {
   const compact = normalizedPhone.replace(/[\s()/-]+/gu, '');
-  const withoutPlus = compact.replace(/^(?:\+\d{1,3}|00\d{1,3})/u, (p) => (p.endsWith('90') ? '0' : '0'));
+  const withoutPlus = compact.replace(/^(?:\+\d{1,3}|00\d{1,3})/u, '0');
   if (/^(?:0?444\d{4}|444\d{4})$/u.test(withoutPlus) || /^(?:\+90|0090)?0?444\d{4}$/u.test(compact)) return true;
   if (/^0850\d{6,8}$/u.test(withoutPlus) || /^(?:\+90|0090)0?850\d{6,8}$/u.test(compact)) return true;
   if (/^0800\d{5,9}$/u.test(withoutPlus) || /^(?:\+\d{1,3}|00\d{1,3})0?800\d{5,9}$/u.test(compact)) return true;
@@ -496,7 +535,7 @@ function parseSinglePhoneCandidate(
     .replace(/(?:[,;\s]+|\s+)(?:ext\.?|extension|durchwahl|dw|dahili|interno|ramal|#)\s*[:.-]?\s*\d{1,6}\s*$/iu, '')
     .trim();
 
-  // Detect consecutive 2-digit switchboard line suffixes like "0212 123 45 67 - 68" or "67 / 68 - 69"
+  // Detect consecutive 2-digit switchboard line suffixes (e.g. "... 67 - 68" or "... 67 / 68")
   const rangeMatch = /^(.*?\b(\d{2}))(?:\s*[-/]\s*(\d{2}))+\s*$/u.exec(text);
   if (rangeMatch) {
     const d1 = Number(rangeMatch[2]);
@@ -697,69 +736,163 @@ function tokenIsPartOfCompanyName(token: string, companyForms: readonly string[]
 }
 
 /**
- * Rule 4: An email belongs to an explicit person ONLY when the email's folded local part
- * contains a given-name or surname token (>= 3 letters) of that person AND that token is
- * NOT part of the card's company name.
+ * Rule 4: An email belongs to an explicit person ONLY when its local-part segments match
+ * that person's whole given/surname words (or structured initial+word / word+word compositions)
+ * with at least one >= 3-letter word not in the company name, and never by arbitrary substring.
  */
 function emailMatchesPerson(email: string, fullName: string, companyForms: readonly string[]): boolean {
   if (isBusinessRoleMailbox(email) || isRecruitmentMailbox(email)) return false;
   const localRaw = email.toLowerCase().split('@')[0]!.split('+')[0]!;
-  const localForms = new Set<string>();
-  for (const f of foldAsciiForms(localRaw)) {
-    const compact = f.replace(/\s+/gu, '');
-    if (compact) localForms.add(compact);
-  }
-  const collapsedLocal = [...localForms].map((lf) =>
-    lf.replace(/ae/gu, 'a').replace(/oe/gu, 'o').replace(/ue/gu, 'u'),
-  );
+  const rawSegments = localRaw
+    .split(/[._-]+/u)
+    .map((s) => s.replace(/\d+$/u, '').trim())
+    .filter((s) => /[a-z\p{L}]/iu.test(s));
+  if (rawSegments.length === 0) return false;
 
-  const nameTokens = new Set<string>();
-  const asciiDigraphTokens = new Set<string>();
-  for (const rawPart of stripHonorifics(fullName).split(/[\s-]+/u)) {
+  const rawParts = stripHonorifics(fullName).split(/[\s-]+/u).filter(Boolean);
+  if (rawParts.length === 0) return false;
+
+  const partWords: string[][] = [];
+  const partInitials: string[][] = [];
+  const partQualifies: boolean[] = [];
+
+  for (const rawPart of rawParts) {
     const rawLetters = rawPart.normalize('NFKC').replace(/[^\p{L}]/gu, '');
-    if (rawLetters.length < 3) continue;
+    const forms = new Set<string>();
+    const inits = new Set<string>();
     for (const folded of foldAsciiForms(rawPart)) {
       const letters = folded.replace(/[^a-z]/gu, '');
-      if (letters.length >= 3 && !tokenIsPartOfCompanyName(letters, companyForms)) {
-        nameTokens.add(letters);
-        if (/(?:ae|oe|ue)/u.test(letters)) {
-          const collapsed = letters.replace(/ae/gu, 'a').replace(/oe/gu, 'o').replace(/ue/gu, 'u');
-          if (collapsed.length >= 3 && !tokenIsPartOfCompanyName(collapsed, companyForms)) {
-            asciiDigraphTokens.add(collapsed);
+      if (!letters) continue;
+      forms.add(letters);
+      inits.add(letters[0]!);
+      if (/(?:ae|oe|ue)/u.test(letters)) {
+        const collapsed = letters.replace(/ae/gu, 'a').replace(/oe/gu, 'o').replace(/ue/gu, 'u');
+        if (collapsed) {
+          forms.add(collapsed);
+          inits.add(collapsed[0]!);
+        }
+      }
+    }
+    if (forms.size === 0) continue;
+    const qualifies =
+      rawLetters.length >= 3 &&
+      [...forms].some((w) => w.length >= 3 && !tokenIsPartOfCompanyName(w, companyForms));
+    partWords.push([...forms]);
+    partInitials.push([...inits]);
+    partQualifies.push(qualifies);
+  }
+
+  if (!partQualifies.some(Boolean)) return false;
+
+  const validQualifyingSegments = new Set<string>();
+  const allowedCompanionSegments = new Set<string>();
+
+  const n = partWords.length;
+  for (let i = 0; i < n; i += 1) {
+    for (const init of partInitials[i]!) allowedCompanionSegments.add(init);
+    for (const w of partWords[i]!) {
+      allowedCompanionSegments.add(w);
+      if (partQualifies[i] && w.length >= 3 && !tokenIsPartOfCompanyName(w, companyForms)) {
+        validQualifyingSegments.add(w);
+      }
+    }
+  }
+
+  // Structured initial + word, word + initial, and 2-word compositions
+  for (let i = 0; i < n; i += 1) {
+    for (let j = 0; j < n; j += 1) {
+      if (i === j) continue;
+      if (partQualifies[j]) {
+        for (const init of partInitials[i]!) {
+          for (const w of partWords[j]!) {
+            if (w.length >= 3 && !tokenIsPartOfCompanyName(w, companyForms)) {
+              validQualifyingSegments.add(init + w);
+              validQualifyingSegments.add(w + init);
+            }
+          }
+        }
+      }
+      if (partQualifies[i] || partQualifies[j]) {
+        for (const w1 of partWords[i]!) {
+          for (const w2 of partWords[j]!) {
+            validQualifyingSegments.add(w1 + w2);
+          }
+        }
+      }
+      for (const i1 of partInitials[i]!) {
+        for (const i2 of partInitials[j]!) {
+          allowedCompanionSegments.add(i1 + i2);
+        }
+      }
+    }
+  }
+
+  // 3-part ordered compositions (i0+i1+w2 and w0+w1+w2)
+  if (n >= 3) {
+    for (let k = 2; k < n; k += 1) {
+      if (partQualifies[k]) {
+        for (const i0 of partInitials[0]!) {
+          for (const i1 of partInitials[1]!) {
+            for (const w2 of partWords[k]!) {
+              if (w2.length >= 3 && !tokenIsPartOfCompanyName(w2, companyForms)) {
+                validQualifyingSegments.add(i0 + i1 + w2);
+              }
+            }
+          }
+        }
+      }
+    }
+    if (partQualifies[0] || partQualifies[1] || partQualifies[2]) {
+      for (const w0 of partWords[0]!) {
+        for (const w1 of partWords[1]!) {
+          for (const w2 of partWords[2]!) {
+            validQualifyingSegments.add(w0 + w1 + w2);
           }
         }
       }
     }
   }
-  if (nameTokens.size === 0) return false;
 
-  for (const token of nameTokens) {
-    for (const lf of localForms) {
-      if (lf.includes(token)) return true;
+  let matchedQualifying = false;
+  for (const rawSeg of rawSegments) {
+    const segForms = new Set<string>();
+    for (const f of foldAsciiForms(rawSeg)) {
+      const letters = f.replace(/[^a-z]/gu, '');
+      if (!letters) continue;
+      segForms.add(letters);
+      if (/(?:ae|oe|ue)/u.test(letters)) {
+        segForms.add(letters.replace(/ae/gu, 'a').replace(/oe/gu, 'o').replace(/ue/gu, 'u'));
+      }
     }
-    if (/(?:a|o|u)/u.test(token) && token.length >= 4 && collapsedLocal.some((cl) => cl.includes(token))) {
-      return true;
+    if (segForms.size === 0) continue;
+    const isQualifyingHit = [...segForms].some((sf) => validQualifyingSegments.has(sf));
+    if (isQualifyingHit) {
+      matchedQualifying = true;
+      continue;
+    }
+    const minLen = Math.min(...[...segForms].map((sf) => sf.length));
+    if (minLen >= 2) {
+      const isCompanion = [...segForms].some((sf) => allowedCompanionSegments.has(sf) || NON_NAME_EMAIL_WORDS.has(sf));
+      if (!isCompanion) return false;
+    } else {
+      const isInit = [...segForms].some((sf) => allowedCompanionSegments.has(sf));
+      if (!isInit) return false;
     }
   }
-  for (const token of asciiDigraphTokens) {
-    for (const lf of localForms) {
-      if (lf.includes(token)) return true;
-    }
-  }
-  return false;
+  return matchedQualifying;
 }
 
-function readLabelValueText(labelEl: Element, cardRoot: Element): string | undefined {
+function readLabelValueText(labelEl: Element, cardRoot: Element, owned?: (el: Element) => boolean): string | undefined {
   if (labelEl.localName === 'dt') {
     const dd = labelEl.nextElementSibling;
-    return dd?.localName === 'dd' ? (dd.textContent ?? '').trim() : undefined;
+    return dd?.localName === 'dd' && (!owned || owned(dd)) ? (dd.textContent ?? '').trim() : undefined;
   }
   if (labelEl.localName === 'th') {
     const td = labelEl.nextElementSibling;
-    return td?.localName === 'td' ? (td.textContent ?? '').trim() : undefined;
+    return td?.localName === 'td' && (!owned || owned(td)) ? (td.textContent ?? '').trim() : undefined;
   }
   const parent = labelEl.parentElement;
-  if (!parent || parent === cardRoot) return undefined;
+  if (!parent || parent === cardRoot || (owned && !owned(parent))) return undefined;
   const parts: string[] = [];
   const walk = (n: Node) => {
     if (n === labelEl) return;
@@ -768,6 +901,7 @@ function readLabelValueText(labelEl: Element, cardRoot: Element): string | undef
       return;
     }
     if (n.nodeType === 1) {
+      if (owned && !owned(n as Element)) return;
       for (const c of n.childNodes) walk(c);
     }
   };
@@ -775,7 +909,7 @@ function readLabelValueText(labelEl: Element, cardRoot: Element): string | undef
   const inline = parts.join(' ').replace(/\s+/gu, ' ').trim().replace(/^[:\-–—\s]+/u, '');
   if (inline) return inline;
   const sib = parent.nextElementSibling;
-  return sib && cardRoot.contains(sib) ? (sib.textContent ?? '').replace(/\s+/gu, ' ').trim() : undefined;
+  return sib && cardRoot.contains(sib) && (!owned || owned(sib)) ? (sib.textContent ?? '').replace(/\s+/gu, ' ').trim() : undefined;
 }
 
 const CONTACT_SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template']);
@@ -801,7 +935,11 @@ function hasCfEmailChild(el: Element): boolean {
   return false;
 }
 
-function buildCardTextForLabeledLines(root: Element, cardHasCfEmail: boolean): string {
+function buildCardTextForLabeledLines(
+  root: Element,
+  cardHasCfEmail: boolean,
+  owned: (el: Element) => boolean,
+): string {
   const chunks: string[] = [];
   const walk = (n: Node) => {
     if (n.nodeType === 3) {
@@ -812,6 +950,7 @@ function buildCardTextForLabeledLines(root: Element, cardHasCfEmail: boolean): s
     const el = n as Element;
     const tag = el.localName;
     if (CONTACT_SKIP_TAGS.has(tag)) return;
+    if (el !== root && !owned(el)) return;
     if (cardHasCfEmail && isCfEmailElement(el)) return;
     if (tag === 'br') {
       chunks.push('\n');
@@ -824,6 +963,21 @@ function buildCardTextForLabeledLines(root: Element, cardHasCfEmail: boolean): s
   };
   walk(root);
   return chunks.join('');
+}
+
+function getTableHeaders(node: Element, cache?: WeakMap<Element, readonly string[]>): readonly string[] {
+  const table = node.closest('table');
+  if (!table) return [];
+  const cached = cache?.get(table);
+  if (cached) return cached;
+  const headerEls = [...table.querySelectorAll('thead th, tr:first-child > th')];
+  if (headerEls.some((h) => Number(h.getAttribute('colspan') || 1) > 1)) {
+    cache?.set(table, []);
+    return [];
+  }
+  const headers = headerEls.map((h) => foldLabelForMatch((h.textContent ?? '').replace(/\s+/gu, ' ').trim()));
+  cache?.set(table, headers);
+  return headers;
 }
 
 function ancestorHasClass(el: Element, root: Element, predicate: (cls: string, cur: Element) => boolean): boolean {
@@ -878,17 +1032,23 @@ export function extractDirectoryCardContacts(
     }
   };
 
+  const rowCells = node.localName === 'tr'
+    ? [...node.children].filter((c) => c.localName === 'td' || c.localName === 'th')
+    : [];
+  const rowHasColspan = rowCells.some((c) => Number(c.getAttribute('colspan') || 1) > 1);
+  const tableHeaders = node.localName === 'tr' && !rowHasColspan
+    ? getTableHeaders(node, options.tableHeadersCache)
+    : [];
+
   // 1) Extract explicit named contacts from table columns, semantic person blocks, or labeled fields
-  if (node.localName === 'tr') {
-    const cells = [...node.children].filter((c) => c.localName === 'td' || c.localName === 'th');
-    const headers = [...(node.closest('table')?.querySelectorAll('thead th, tr:first-child > th') ?? [])].map((h) =>
-      (h.textContent ?? '').replace(/\s+/gu, ' ').trim(),
-    );
-    const personIdx = headers.findIndex((h) => PERSON_LABEL_RE.test(h));
-    const roleIdx = headers.findIndex((h) => ROLE_LABEL_RE.test(h));
-    if (personIdx >= 0 && cells[personIdx]) {
-      const rawName = (cells[personIdx]!.textContent ?? '').trim();
-      const rawRole = roleIdx >= 0 && cells[roleIdx] ? (cells[roleIdx]!.textContent ?? '').trim() : undefined;
+  if (tableHeaders.length > 0) {
+    const personIdx = tableHeaders.findIndex((h) => PERSON_LABEL_RE.test(h));
+    const roleIdx = tableHeaders.findIndex((h) => ROLE_LABEL_RE.test(h));
+    const personCell = personIdx >= 0 ? rowCells[personIdx] : undefined;
+    if (personCell && owned(personCell)) {
+      const rawName = (personCell.textContent ?? '').trim();
+      const roleCell = roleIdx >= 0 ? rowCells[roleIdx] : undefined;
+      const rawRole = roleCell && owned(roleCell) ? (roleCell.textContent ?? '').trim() : undefined;
       addPersons(splitMultiPersonSlot(rawName, rawRole, companyName, true), node);
     }
   }
@@ -905,6 +1065,7 @@ export function extractDirectoryCardContacts(
     let roleEl: Element | undefined;
     const scanPerson = (cur: Element) => {
       for (let sub = cur.firstElementChild; sub; sub = sub.nextElementSibling) {
+        if (!owned(sub)) continue;
         const sCls = sub.getAttribute('class');
         if (!nameEl && ((sCls && PERSON_NAME_CLASS_RE.test(sCls)) || sub.getAttribute('itemprop') === 'name')) {
           nameEl = sub;
@@ -930,13 +1091,13 @@ export function extractDirectoryCardContacts(
     for (const label of ownedEls) {
       if (!CONTACT_LABEL_TAGS.has(label.localName) || label === nameSource) continue;
       if (label.firstElementChild?.nextElementSibling) continue;
-      const labelText = (label.textContent ?? '').replace(/\s+/gu, ' ').trim();
+      const labelText = foldLabelForMatch((label.textContent ?? '').replace(/\s+/gu, ' ').trim());
       if (!labelText || labelText.length > 36) continue;
       if (!pendingName && PERSON_LABEL_RE.test(labelText)) {
-        const val = readLabelValueText(label, node);
+        const val = readLabelValueText(label, node, owned);
         if (val) pendingName = { text: val, container: label.parentElement ?? node };
       } else if (!pendingRole && ROLE_LABEL_RE.test(labelText)) {
-        pendingRole = readLabelValueText(label, node);
+        pendingRole = readLabelValueText(label, node, owned);
       }
     }
     if (pendingName) {
@@ -944,19 +1105,19 @@ export function extractDirectoryCardContacts(
     }
   }
 
-  let lazyNodeText: string | undefined;
-  const getNodeText = () => {
-    if (lazyNodeText === undefined) lazyNodeText = node.textContent ?? '';
-    return lazyNodeText;
-  };
   let lazyCardLines: string | undefined;
   const getCardLines = () => {
-    if (lazyCardLines === undefined) lazyCardLines = buildCardTextForLabeledLines(node, cardHasCfEmail);
+    if (lazyCardLines === undefined) lazyCardLines = buildCardTextForLabeledLines(node, cardHasCfEmail, owned);
     return lazyCardLines;
+  };
+  let lazyFoldedLines: string | undefined;
+  const getFoldedLines = () => {
+    if (lazyFoldedLines === undefined) lazyFoldedLines = foldLabelForMatch(getCardLines());
+    return lazyFoldedLines;
   };
 
   if (explicitContacts.length === 0 &&
-      /(?:contact|representative|ansprechpartner|kontaktperson|contato|respons|representante|contactpersoon|vertegenwoordiger|yetkili|iletişim|temsilci|interlocuteur|referente)\s*[:\-–—]/iu.test(getNodeText())) {
+      /(?:contact|representative|ansprechpartner|kontaktperson|contato|contacto|respons|representante|contactpersoon|vertegenwoordiger|yetkili|iletisim|iletişim|temsilci|interlocuteur|referente)[^\n:]{0,18}[:\-–—]/iu.test(getFoldedLines())) {
     INLINE_PERSON_LINE_RE.lastIndex = 0;
     for (const m of getCardLines().matchAll(INLINE_PERSON_LINE_RE)) {
       const candidateText = m[1]!.trim();
@@ -1006,21 +1167,32 @@ export function extractDirectoryCardContacts(
     }
   }
 
+  // Table email column (when row has no colspan misalignment)
+  if (tableHeaders.length > 0) {
+    tableHeaders.forEach((h, idx) => {
+      if (!EMAIL_LABEL_RE.test(h)) return;
+      const cell = rowCells[idx];
+      if (!cell || !owned(cell) || (cardHasCfEmail && hasCfEmailChild(cell))) return;
+      for (const e of extractEmailsFromText(cell.textContent ?? '', secretariat)) pushEmail(e);
+    });
+  }
+
   // Labeled email rows / inline text (catches plain-text emails without <a href="mailto:">)
   for (const label of ownedEls) {
     const cls = label.getAttribute('class');
     const isMailContainer = Boolean(cls && MAIL_BOX_CLASS_RE.test(cls));
     if (!CONTACT_LABEL_TAGS.has(label.localName) && !isMailContainer) continue;
     if (cardHasCfEmail && hasCfEmailChild(label)) continue;
-    const txt = (label.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    if (EMAIL_LABEL_RE.test(txt)) {
-      const val = readLabelValueText(label, node);
+    const rawTxt = (label.textContent ?? '').replace(/\s+/gu, ' ').trim();
+    const foldedTxt = foldLabelForMatch(rawTxt);
+    if (EMAIL_LABEL_RE.test(foldedTxt)) {
+      const val = readLabelValueText(label, node, owned);
       if (val) for (const e of extractEmailsFromText(val, secretariat)) pushEmail(e);
     } else if (isMailContainer) {
-      for (const e of extractEmailsFromText(txt, secretariat)) pushEmail(e);
+      for (const e of extractEmailsFromText(rawTxt, secretariat)) pushEmail(e);
     }
   }
-  if (/(?:mail|posta|correo|courriel)\s*[:.\-–—]/iu.test(getNodeText())) {
+  if (/(?:mail|posta|correo|courriel)\s*[:.\-–—]/iu.test(getFoldedLines())) {
     INLINE_EMAIL_LINE_RE.lastIndex = 0;
     for (const m of getCardLines().matchAll(INLINE_EMAIL_LINE_RE)) {
       for (const e of extractEmailsFromText(m[1]!, secretariat)) pushEmail(e);
@@ -1057,20 +1229,16 @@ export function extractDirectoryCardContacts(
   }
 
   // 3b) Table phone column
-  if (node.localName === 'tr') {
-    const cells = [...node.children].filter((c) => c.localName === 'td' || c.localName === 'th');
-    const headers = [...(node.closest('table')?.querySelectorAll('thead th, tr:first-child > th') ?? [])].map((h) =>
-      (h.textContent ?? '').replace(/\s+/gu, ' ').trim(),
-    );
-    headers.forEach((h, idx) => {
+  if (tableHeaders.length > 0) {
+    tableHeaders.forEach((h, idx) => {
       if (FAX_LABEL_RE.test(h) || !PHONE_LABEL_RE.test(h)) return;
-      const cell = cells[idx];
-      if (!cell) return;
+      const cell = rowCells[idx];
+      if (!cell || !owned(cell)) return;
       for (const ph of parsePhoneField(cell.textContent ?? '', true, secretariat)) pushPhone(ph);
     });
   }
 
-  // 3c) Phone icon items (e.g. <i class="icon-call"></i> 01243 539 639, excluding icon-fax!)
+  // 3c) Phone icon items (e.g. <i class="icon-call"></i> ..., excluding fax icons)
   for (const icon of ownedEls) {
     const cls = icon.getAttribute('class') ?? '';
     if (!cls || !PHONE_ICON_CLASS_RE.test(cls)) continue;
@@ -1085,17 +1253,17 @@ export function extractDirectoryCardContacts(
     for (const ph of parsePhoneField(host.textContent ?? '', true, secretariat)) pushPhone(ph);
   }
 
-  // 3d) Labeled phone elements & inline labeled lines ("Tel: ...", "Telefon: ...", including inside card descriptions)
+  // 3d) Labeled phone elements & inline labeled lines ("Tel: ...", "Telefon: ...", within owned scope)
   for (const label of ownedEls) {
     if (!CONTACT_LABEL_TAGS.has(label.localName) || label.firstElementChild?.nextElementSibling) continue;
     if (isFaxContext(label, node)) continue;
-    const txt = (label.textContent ?? '').replace(/\s+/gu, ' ').trim();
+    const txt = foldLabelForMatch((label.textContent ?? '').replace(/\s+/gu, ' ').trim());
     if (PHONE_LABEL_RE.test(txt)) {
-      const val = readLabelValueText(label, node);
+      const val = readLabelValueText(label, node, owned);
       if (val) for (const ph of parsePhoneField(val, true, secretariat)) pushPhone(ph);
     }
   }
-  if (/(?:phone|tel|t[ée]l|gsm|cep|mobil|switchboard|santral|fone)[^\n:]{0,12}[:.\-–—]/iu.test(getNodeText())) {
+  if (/(?:phone|tel|t[ée]l|gsm|cep|mobil|switchboard|santral|fone)[^\n:]{0,12}[:.\-–—]/iu.test(getFoldedLines())) {
     INLINE_PHONE_LINE_RE.lastIndex = 0;
     for (const m of getCardLines().matchAll(INLINE_PHONE_LINE_RE)) {
       for (const ph of parsePhoneField(m[1]!, true, secretariat)) pushPhone(ph);
@@ -1253,53 +1421,72 @@ export async function prepareDirectoryCardDetailBatch(
 ): Promise<Prisma.DirectoryCardDetailCreateManyInput[]> {
   if (!args.records.length || !args.traces?.length) return [];
 
-  await lockWorkspaceSuppressionPolicy(tx, args.workspaceId);
-  const suppressions = await tx.suppressionRecord.findMany({
-    where: {
-      type: { in: ['email', 'domain', 'phone', 'whatsapp', 'contact_key'] },
-    },
-    select: { type: true, value: true },
+  const items: readonly DiscoveryProviderResultItem[] =
+    args.observations ??
+    args.records.map((_, recordIndex) => ({ requestOrdinal: 1, requestRank: recordIndex + 1, recordIndex }));
+  const hasAnyPiiCandidates = items.some((item) => {
+    const idx = item.recordIndex;
+    if (idx === undefined || !args.acceptedIndexes.has(idx)) return false;
+    const trace = args.traces?.[idx];
+    return Boolean(
+      trace?.method === 'deterministic' &&
+      trace.card &&
+      !trace.card.detailRejection &&
+      ((trace.card.contacts?.length ?? 0) > 0 || (trace.card.channels?.length ?? 0) > 0),
+    );
   });
-  const suppressedEmails = canonicalizeSuppressionValues(
-    'email',
-    suppressions.filter((r) => r.type === 'email').map((r) => r.value),
-  );
-  const suppressedDomains = canonicalizeSuppressionValues(
-    'domain',
-    suppressions.filter((r) => r.type === 'domain').map((r) => r.value),
-  );
-  const suppressedPhones = new Set<string>([
-    ...canonicalizeSuppressionValues('phone', suppressions.filter((r) => r.type === 'phone').map((r) => r.value)),
-    ...canonicalizeSuppressionValues('whatsapp', suppressions.filter((r) => r.type === 'whatsapp').map((r) => r.value)),
-  ]);
-  const suppressedContactKeys = new Set<string>(
-    suppressions.filter((r) => r.type === 'contact_key').map((r) => r.value.toLowerCase()),
-  );
 
+  let suppressedEmails = new Set<string>();
+  let suppressedDomains = new Set<string>();
+  let suppressedPhones = new Set<string>();
+  let suppressedContactKeys = new Set<string>();
   const companyByDedupeKey = new Map<string, { id: string; people: Awaited<ReturnType<typeof loadCompanyPeople>>; blockedIds: Set<string> }>();
-  if (suppressedContactKeys.size > 0) {
-    const dedupeKeys = [...new Set(args.records.map((rec) =>
-      companyIdentity({ name: rec.name, domain: rec.domain, country: rec.country }).dedupeKey,
-    ))];
-    if (dedupeKeys.length > 0) {
-      const existingCompanies = await tx.canonicalCompany.findMany({
-        where: { workspaceId: args.workspaceId, dedupeKey: { in: dedupeKeys } },
-        select: { id: true, dedupeKey: true },
-      });
-      for (const comp of existingCompanies) {
-        const people = await loadCompanyPeople(tx, args.workspaceId, comp.id);
-        const blockedIds = await blockedIdentityTargets(tx, args.workspaceId, people.map((p) => p.id), suppressedContactKeys);
-        companyByDedupeKey.set(comp.dedupeKey, { id: comp.id, people, blockedIds });
+
+  if (hasAnyPiiCandidates) {
+    await lockWorkspaceSuppressionPolicy(tx, args.workspaceId);
+    const suppressions = await tx.suppressionRecord.findMany({
+      where: {
+        type: { in: ['email', 'domain', 'phone', 'whatsapp', 'contact_key'] },
+      },
+      select: { type: true, value: true },
+    });
+    suppressedEmails = canonicalizeSuppressionValues(
+      'email',
+      suppressions.filter((r) => r.type === 'email').map((r) => r.value),
+    );
+    suppressedDomains = canonicalizeSuppressionValues(
+      'domain',
+      suppressions.filter((r) => r.type === 'domain').map((r) => r.value),
+    );
+    suppressedPhones = new Set<string>([
+      ...canonicalizeSuppressionValues('phone', suppressions.filter((r) => r.type === 'phone').map((r) => r.value)),
+      ...canonicalizeSuppressionValues('whatsapp', suppressions.filter((r) => r.type === 'whatsapp').map((r) => r.value)),
+    ]);
+    suppressedContactKeys = new Set<string>(
+      suppressions.filter((r) => r.type === 'contact_key').map((r) => r.value.toLowerCase()),
+    );
+
+    if (suppressedContactKeys.size > 0) {
+      const dedupeKeys = [...new Set(args.records.map((rec) =>
+        companyIdentity({ name: rec.name, domain: rec.domain, country: rec.country }).dedupeKey,
+      ))];
+      if (dedupeKeys.length > 0) {
+        const existingCompanies = await tx.canonicalCompany.findMany({
+          where: { workspaceId: args.workspaceId, dedupeKey: { in: dedupeKeys } },
+          select: { id: true, dedupeKey: true },
+        });
+        for (const comp of existingCompanies) {
+          const people = await loadCompanyPeople(tx, args.workspaceId, comp.id);
+          const blockedIds = await blockedIdentityTargets(tx, args.workspaceId, people.map((p) => p.id), suppressedContactKeys);
+          companyByDedupeKey.set(comp.dedupeKey, { id: comp.id, people, blockedIds });
+        }
       }
     }
   }
 
-  const items: readonly DiscoveryProviderResultItem[] =
-    args.observations ??
-    args.records.map((_, recordIndex) => ({ requestOrdinal: 1, requestRank: recordIndex + 1, recordIndex }));
+  const [{ now: dbNow }] = await tx.$queryRaw<[{ now: Date }]>`SELECT statement_timestamp() AS now`;
   const stagedRows: Prisma.DirectoryCardDetailCreateManyInput[] = [];
   const stagedRawIds = new Set<string>();
-  const createdAt = new Date();
 
   for (const item of items) {
     const idx = item.recordIndex;
@@ -1404,13 +1591,13 @@ export async function prepareDirectoryCardDetailBatch(
     if (disposition.rawInserted && !stagedRawIds.has(disposition.rawRecordId)) {
       stagedRawIds.add(disposition.rawRecordId);
       const retentionDays = Math.min(14, Math.max(1, args.retentionDaysFor(pageUrl) ?? 14));
-      const maxWindow = createdAt.getTime() + DETAIL_MAX_WINDOW_MS;
+      const maxWindow = dbNow.getTime() + DETAIL_MAX_WINDOW_MS - 1_000;
       const desiredExpiry = Math.min(
-        createdAt.getTime() + retentionDays * 86_400_000,
+        dbNow.getTime() + retentionDays * 86_400_000 - 1_000,
         disposition.expiresAt ? disposition.expiresAt.getTime() : maxWindow,
         maxWindow,
       );
-      const expiresAt = new Date(Math.max(createdAt.getTime() + 60_000, desiredExpiry));
+      const expiresAt = new Date(Math.max(dbNow.getTime() + 60_000, desiredExpiry));
       stagedRows.push({
         workspaceId: args.workspaceId,
         rawRecordId: disposition.rawRecordId,
@@ -1423,7 +1610,6 @@ export async function prepareDirectoryCardDetailBatch(
         contactCount: filteredContacts.length,
         channelCount: filteredChannels.length,
         detailDigest,
-        createdAt,
         expiresAt,
       });
     }

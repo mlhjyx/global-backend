@@ -1568,7 +1568,10 @@ export function mapDirectoryCardToRecord(args: {
   const listingLocation = cleanDirectoryListingLocation(args.company.location);
   const country = resolveDirectoryCompanyCountry({ location: listingLocation });
   const externalId = domain ? `directory:${domain}` : `directory:${sourceDomain}:${slug(name)}`;
-  const detailUrl = directoryMemberContactAddressEnabled() ? stableSourcePageUrl(args.company.detail_url) : undefined;
+  const rawDetailCandidate = directoryMemberContactAddressEnabled() ? args.company.detail_url : undefined;
+  const detailUrl = rawDetailCandidate && !rawDetailCandidate.includes('?')
+    ? stableSourcePageUrl(rawDetailCandidate)
+    : undefined;
   const detailDomain = detailUrl ? normalizeDomain(detailUrl) : null;
   const keepDetail = Boolean(detailUrl && !isProPakDomain(detailDomain) && !args.isBlockedDomain?.(detailDomain));
   return {

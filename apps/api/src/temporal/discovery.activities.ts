@@ -1422,7 +1422,7 @@ export function createDiscoveryActivities(deps: {
                 ? drift ? directoryRejectionClauses('PROCESSING_KEY_DRIFT') : prepared.rows[rowIndex]?.failedClauses
                 : undefined;
               dispositions.push({ rawRecordId: id ?? null, rawInserted: false, ruleCode: 'RAW_DUPLICATE', failedClauses });
-              if ((priorStatus ?? 'ACCEPTED') === 'ACCEPTED' && !failedClauses?.length) {
+              if (priorStatus === 'ACCEPTED' && !failedClauses?.length) {
                 acceptedDispositionIndexes.add(rowIndex);
               }
               acceptedRawRecordIds.push(null);
