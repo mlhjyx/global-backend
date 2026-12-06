@@ -27,6 +27,7 @@ import {
   candidateE164Phones,
   decryptDirectoryCardContacts,
 } from './directory-card-contacts';
+import { directoryMemberContactAddressEnabled } from './directory-card-evidence';
 import { isProductDiscoveryRawRecord, resolveEvidenceLicense } from './evidence-license';
 import { blockedIdentityTargets, loadCompanyPeople, similarNames } from './person-binding';
 import { personNameKeyVariants } from './person-name';
@@ -47,14 +48,40 @@ import {
   companyMatchesSuppression,
 } from './suppression-value';
 
+export interface DirectoryCardDetailMaterializeFailure {
+  companyId: string;
+  reason: string;
+}
+
 export interface DirectoryCardDetailMaterializeResult {
   processed: number;
+  companiesProcessed: number;
+  failedCompanies: number;
+  failures: DirectoryCardDetailMaterializeFailure[];
   addressesWritten: number;
   contactsCreated: number;
   contactsMerged: number;
   channelsWritten: number;
   skippedSuppressed: number;
 }
+
+export interface WorkspaceTransactionRunner {
+  withWorkspace<T>(
+    workspaceId: string,
+    fn: (tx: Prisma.TransactionClient) => Promise<T>,
+    options?: { maxWait?: number; timeout?: number },
+  ): Promise<T>;
+}
+
+const DIRECTORY_CARD_DETAIL_LOAD_TX_OPTIONS = Object.freeze({
+  maxWait: 10_000,
+  timeout: 30_000,
+});
+
+const DIRECTORY_CARD_DETAIL_COMPANY_TX_OPTIONS = Object.freeze({
+  maxWait: 10_000,
+  timeout: 30_000,
+});
 
 const CHANNEL_EMAIL_SHAPE = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/u;
 const CHANNEL_PHONE_SHAPE = /^\+?[0-9()/ -]{5,32}$/u;
@@ -67,6 +94,20 @@ const ADDRESS_PART_KEYS = [
   'region',
   'country',
 ] as const;
+
+function emptyMaterializeResult(): DirectoryCardDetailMaterializeResult {
+  return {
+    processed: 0,
+    companiesProcessed: 0,
+    failedCompanies: 0,
+    failures: [],
+    addressesWritten: 0,
+    contactsCreated: 0,
+    contactsMerged: 0,
+    channelsWritten: 0,
+    skippedSuppressed: 0,
+  };
+}
 
 function safeHttpsSourceUrl(raw: string | null | undefined): string | undefined {
   if (!raw) return undefined;
@@ -89,6 +130,13 @@ function cleanDirectoryChannelPhone(raw: string): string | undefined {
   const digitCount = base.replace(/\D/gu, '').length;
   if (digitCount < 7 || digitCount > 15) return undefined;
   return base;
+}
+
+function normalizedChannelMapKey(channel: string, value: string): string {
+  const trimmed = value.trim();
+  if (channel === 'email') return `email:${trimmed.toLowerCase()}`;
+  if (channel === 'phone') return `phone:${trimmed.replace(/\s+/gu, ' ')}`;
+  return `${channel}:${trimmed}`;
 }
 
 function directoryAddressPartCount(address: DirectoryAddress): number {
@@ -144,6 +192,20 @@ function resolveMaterializeLawfulBasis(
   }
   const nested = typeof decoded === 'string' ? { basis: decoded } : decoded;
   return parseLawfulBasisObject(nested);
+}
+
+/** PII-free error summary for per-company skip logs and diagnostics. */
+function safeFailureReason(error: unknown): string {
+  if (!(error instanceof Error)) return 'unknown_error';
+  const rawCode = (error as unknown as { code?: unknown }).code;
+  const code = typeof rawCode === 'string' ? `(${rawCode})` : '';
+  const scrubbed = error.message
+    .replace(/enc:v[12]:[^\s'"]+/gu, '[redacted-ciphertext]')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu, '[redacted-email]')
+    .replace(/\s+/gu, ' ')
+    .trim()
+    .slice(0, 120);
+  return `${error.name}${code}${scrubbed ? `: ${scrubbed}` : ''}`;
 }
 
 async function createCompanyFieldEvidenceIfAbsent(
@@ -203,33 +265,202 @@ async function markDetailMaterialized(
   });
 }
 
+interface CompanyCardDetailBatch {
+  companyId: string;
+  rawRecordIds: string[];
+}
+
 /**
- * S6 ⑧ PR-3: materialize staged `directory_card_detail` rows into canonical company address,
- * named contacts (`persistDiscoveredContacts`), and company-level channels
- * (`upsertCompanyContactChannels`), then set the one-time `materialized_at` watermark.
+ * S6 ⑧ PR-3 (§2.3): materialize staged `directory_card_detail` rows for a run AFTER
+ * `materializeRawCompanies` has committed `canonical_company` and `identity_link`.
  *
- * Caller must invoke only when `directoryMemberContactAddressEnabled()` is true.
- * Idempotent on replay: already materialized rows are skipped, and every write target
- * carries deterministic dedupe/upsert keys. Tenant suppression is enforced strictly inside
- * the current workspace under `lockWorkspaceSuppressionPolicy`.
+ * Each company runs in its own `withWorkspace` transaction holding
+ * `lockWorkspaceSuppressionPolicy`: a corrupted/undecryptable staged row rolls back and
+ * skips only that company (leaving `materialized_at = NULL` for inspection/expiry) without
+ * aborting the run or affecting any other company.
  */
-export async function materializeDirectoryCardDetails(
-  tx: Prisma.TransactionClient,
+export async function materializeRunDirectoryCardDetails(
+  prisma: WorkspaceTransactionRunner,
   args: {
     workspaceId: string;
     runId: string;
     rawRecordIds?: string[];
+    onCompanySettled?: (done: number, total: number) => void;
+  },
+): Promise<DirectoryCardDetailMaterializeResult> {
+  const result = emptyMaterializeResult();
+  if (!directoryMemberContactAddressEnabled()) return result;
+
+  const { batches, lawfulBasis } = await prisma.withWorkspace(
+    args.workspaceId,
+    async (tx) => {
+      const staged = await tx.directoryCardDetail.findMany({
+        where: {
+          workspaceId: args.workspaceId,
+          runId: args.runId,
+          materializedAt: null,
+          ...(args.rawRecordIds ? { rawRecordId: { in: args.rawRecordIds } } : {}),
+        },
+        select: {
+          rawRecordId: true,
+          contactsCiphertext: true,
+          createdAt: true,
+        },
+        orderBy: [{ createdAt: 'asc' }, { rawRecordId: 'asc' }],
+      });
+      if (staged.length === 0) {
+        return { batches: [] as CompanyCardDetailBatch[], lawfulBasis: undefined };
+      }
+
+      const rawIds = staged.map((row) => row.rawRecordId);
+      const rawRows = await tx.rawSourceRecord.findMany({
+        where: {
+          workspaceId: args.workspaceId,
+          id: { in: rawIds },
+          providerKey: 'directory',
+          ingestStatus: 'ACCEPTED',
+          ingestVersion: 'raw-source/v2',
+        },
+        select: {
+          id: true,
+          providerKey: true,
+          payload: true,
+          ingestStatus: true,
+          ingestVersion: true,
+        },
+      });
+      const restricted = rawRows.length
+        ? await tx.rawSourceGovernanceDisposition.findMany({
+            where: {
+              workspaceId: args.workspaceId,
+              rawRecordId: { in: rawRows.map((row) => row.id) },
+              effect: 'RESTRICT_PROCESSING',
+            },
+            select: { rawRecordId: true },
+          })
+        : [];
+      const { consumable } = partitionGovernedRawRecords(
+        rawRows,
+        new Set(restricted.map((row) => row.rawRecordId)),
+      );
+      const eligibleRawIds = new Set(
+        consumable
+          .filter((row) => isProductDiscoveryRawRecord(row))
+          .map((row) => row.id),
+      );
+      if (eligibleRawIds.size === 0) {
+        return { batches: [] as CompanyCardDetailBatch[], lawfulBasis: undefined };
+      }
+
+      const links = await tx.identityLink.findMany({
+        where: {
+          workspaceId: args.workspaceId,
+          canonicalType: 'company',
+          rawRecordId: { in: [...eligibleRawIds] },
+        },
+        select: { rawRecordId: true, canonicalId: true },
+      });
+      const companyIdByRawId = new Map(
+        links.map((link) => [link.rawRecordId, link.canonicalId] as const),
+      );
+
+      const rawIdsByCompany = new Map<string, string[]>();
+      let hasAnyCiphertext = false;
+      for (const row of staged) {
+        const companyId = companyIdByRawId.get(row.rawRecordId);
+        if (!companyId) continue;
+        if (row.contactsCiphertext) hasAnyCiphertext = true;
+        const list = rawIdsByCompany.get(companyId);
+        if (list) list.push(row.rawRecordId);
+        else rawIdsByCompany.set(companyId, [row.rawRecordId]);
+      }
+
+      let resolvedBasis: LawfulBasis | undefined;
+      if (hasAnyCiphertext) {
+        const providerModel = (tx as { dataProvider?: { findUnique?: unknown } })
+          .dataProvider;
+        const policy =
+          typeof providerModel?.findUnique === 'function'
+            ? await tx.dataProvider.findUnique({
+                where: { key: 'decision_maker' },
+                select: { config: true },
+              })
+            : null;
+        const configured = resolveMaterializeLawfulBasis(
+          process.env.CONTACT_DISCOVERY_RUN_LAWFUL_BASIS,
+          policy?.config,
+        );
+        if (configured) {
+          resolvedBasis = stampLawfulBasis(
+            configured,
+            `discovery-run:${args.runId}`,
+            new Date().toISOString(),
+          );
+        }
+      }
+
+      const grouped: CompanyCardDetailBatch[] = [...rawIdsByCompany.entries()]
+        .sort(([left], [right]) => left.localeCompare(right))
+        .map(([companyId, ids]) => ({ companyId, rawRecordIds: ids }));
+
+      return { batches: grouped, lawfulBasis: resolvedBasis };
+    },
+    DIRECTORY_CARD_DETAIL_LOAD_TX_OPTIONS,
+  );
+
+  for (let index = 0; index < batches.length; index += 1) {
+    const batch = batches[index]!;
+    try {
+      const companyRes = await prisma.withWorkspace(
+        args.workspaceId,
+        (tx) =>
+          materializeCompanyDirectoryCardDetails(tx, {
+            workspaceId: args.workspaceId,
+            runId: args.runId,
+            companyId: batch.companyId,
+            rawRecordIds: batch.rawRecordIds,
+            ...(lawfulBasis ? { lawfulBasis } : {}),
+          }),
+        DIRECTORY_CARD_DETAIL_COMPANY_TX_OPTIONS,
+      );
+      result.processed += companyRes.processed;
+      result.companiesProcessed += companyRes.companiesProcessed;
+      result.addressesWritten += companyRes.addressesWritten;
+      result.contactsCreated += companyRes.contactsCreated;
+      result.contactsMerged += companyRes.contactsMerged;
+      result.channelsWritten += companyRes.channelsWritten;
+      result.skippedSuppressed += companyRes.skippedSuppressed;
+    } catch (error) {
+      const reason = safeFailureReason(error);
+      result.failedCompanies += 1;
+      result.failures.push({ companyId: batch.companyId, reason });
+      console.warn(
+        `[directory-card-detail-materialize] skipped company=${batch.companyId} run=${args.runId}: ${reason}`,
+      );
+    }
+    args.onCompanySettled?.(index + 1, batches.length);
+  }
+
+  return result;
+}
+
+/**
+ * Single-company transactional materialization of staged `directory_card_detail` rows.
+ * Runs inside a dedicated `withWorkspace` transaction per company so failures stay isolated.
+ */
+export async function materializeCompanyDirectoryCardDetails(
+  tx: Prisma.TransactionClient,
+  args: {
+    workspaceId: string;
+    runId: string;
+    companyId: string;
+    rawRecordIds: string[];
+    lawfulBasis?: LawfulBasis;
     policyLock?: SuppressionPolicyLockReceipt;
   },
 ): Promise<DirectoryCardDetailMaterializeResult> {
-  const result: DirectoryCardDetailMaterializeResult = {
-    processed: 0,
-    addressesWritten: 0,
-    contactsCreated: 0,
-    contactsMerged: 0,
-    channelsWritten: 0,
-    skippedSuppressed: 0,
-  };
+  const result = emptyMaterializeResult();
+  if (args.rawRecordIds.length === 0) return result;
 
   if (args.policyLock) {
     assertWorkspaceSuppressionPolicyLock(args.policyLock, args.workspaceId);
@@ -241,8 +472,8 @@ export async function materializeDirectoryCardDetails(
     where: {
       workspaceId: args.workspaceId,
       runId: args.runId,
+      rawRecordId: { in: args.rawRecordIds },
       materializedAt: null,
-      ...(args.rawRecordIds ? { rawRecordId: { in: args.rawRecordIds } } : {}),
     },
     orderBy: [{ createdAt: 'asc' }, { rawRecordId: 'asc' }],
   });
@@ -291,14 +522,31 @@ export async function materializeDirectoryCardDetails(
     where: {
       workspaceId: args.workspaceId,
       canonicalType: 'company',
+      canonicalId: args.companyId,
       rawRecordId: { in: [...rawById.keys()] },
     },
-    select: { rawRecordId: true, canonicalId: true },
+    select: { rawRecordId: true },
   });
-  const companyIdByRawId = new Map(
-    links.map((link) => [link.rawRecordId, link.canonicalId] as const),
-  );
-  if (companyIdByRawId.size === 0) return result;
+  const linkedRawIds = new Set(links.map((link) => link.rawRecordId));
+  if (linkedRawIds.size === 0) return result;
+
+  const company = await tx.canonicalCompany.findUnique({
+    where: { id: args.companyId },
+    select: {
+      id: true,
+      name: true,
+      domain: true,
+      country: true,
+      region: true,
+      dedupeKey: true,
+      status: true,
+      attributes: true,
+    },
+  });
+  if (!company) return result;
+  let companyCountry = company.country;
+  let companyRegion = company.region;
+  let companyAttributes: unknown = company.attributes;
 
   const suppressionRows = await tx.suppressionRecord.findMany({
     where: {
@@ -312,6 +560,26 @@ export async function materializeDirectoryCardDetails(
   const companySuppressions = suppressionRows.filter(
     (row) => row.type === 'domain' || row.type === 'company_name',
   );
+  if (
+    company.status === 'SUPPRESSED' ||
+    companyMatchesSuppression(companySuppressions, company)
+  ) {
+    if (company.status !== 'SUPPRESSED') {
+      await tx.canonicalCompany.updateMany({
+        where: { id: company.id, status: { not: 'SUPPRESSED' } },
+        data: { status: 'SUPPRESSED', version: { increment: 1 } },
+      });
+    }
+    for (const detail of details) {
+      if (!linkedRawIds.has(detail.rawRecordId)) continue;
+      result.skippedSuppressed += 1;
+      await markDetailMaterialized(tx, args.workspaceId, detail.rawRecordId);
+      result.processed += 1;
+    }
+    result.companiesProcessed = 1;
+    return result;
+  }
+
   const suppressedEmails = canonicalizeSuppressionValues(
     'email',
     suppressionRows.filter((row) => row.type === 'email').map((row) => row.value),
@@ -336,64 +604,25 @@ export async function materializeDirectoryCardDetails(
       .map((row) => row.value.toLowerCase()),
   );
 
-  let lawfulBasis: LawfulBasis | undefined;
-  if (details.some((detail) => Boolean(detail.contactsCiphertext))) {
-    const providerModel = (tx as { dataProvider?: { findUnique?: unknown } }).dataProvider;
-    const policy =
-      typeof providerModel?.findUnique === 'function'
-        ? await tx.dataProvider.findUnique({
-            where: { key: 'decision_maker' },
-            select: { config: true },
-          })
-        : null;
-    const configured = resolveMaterializeLawfulBasis(
-      process.env.CONTACT_DISCOVERY_RUN_LAWFUL_BASIS,
-      policy?.config,
-    );
-    if (configured) {
-      lawfulBasis = stampLawfulBasis(
-        configured,
-        `discovery-run:${args.runId}`,
-        new Date().toISOString(),
-      );
-    }
-  }
+  // Load existing channels once per company so directory observations never overwrite
+  // source_url belonging to another source_type (e.g. impressum / contact_page / homepage).
+  const existingChannelRows = await tx.companyContactChannel.findMany({
+    where: { workspaceId: args.workspaceId, companyId: company.id },
+    select: { channel: true, value: true, sourceType: true, sourceUrl: true },
+  });
+  const existingChannelsByKey = new Map<
+    string,
+    { sourceType: string; sourceUrl: string | null }
+  >(
+    existingChannelRows.map((row) => [
+      normalizedChannelMapKey(row.channel, row.value),
+      { sourceType: row.sourceType, sourceUrl: row.sourceUrl },
+    ]),
+  );
 
   for (const detail of details) {
     const raw = rawById.get(detail.rawRecordId);
-    const companyId = companyIdByRawId.get(detail.rawRecordId);
-    if (!raw || !companyId) continue;
-
-    const company = await tx.canonicalCompany.findUnique({
-      where: { id: companyId },
-      select: {
-        id: true,
-        name: true,
-        domain: true,
-        country: true,
-        region: true,
-        dedupeKey: true,
-        status: true,
-        attributes: true,
-      },
-    });
-    if (!company) continue;
-
-    if (
-      company.status === 'SUPPRESSED' ||
-      companyMatchesSuppression(companySuppressions, company)
-    ) {
-      if (company.status !== 'SUPPRESSED') {
-        await tx.canonicalCompany.updateMany({
-          where: { id: company.id, status: { not: 'SUPPRESSED' } },
-          data: { status: 'SUPPRESSED', version: { increment: 1 } },
-        });
-      }
-      result.skippedSuppressed += 1;
-      await markDetailMaterialized(tx, args.workspaceId, detail.rawRecordId);
-      result.processed += 1;
-      continue;
-    }
+    if (!raw || !linkedRawIds.has(detail.rawRecordId)) continue;
 
     const payloadRecord =
       raw.payload && typeof raw.payload === 'object' && !Array.isArray(raw.payload)
@@ -406,10 +635,10 @@ export async function materializeDirectoryCardDetails(
     const evidenceSourceUrl =
       safeHttpsSourceUrl(raw.sourceUrl) ?? safeHttpsSourceUrl(detail.detailUrl);
 
-    let effectiveCountry = company.country ?? undefined;
-    const address = detail.addressJson !== null ? readDirectoryAddress(detail.addressJson) : undefined;
+    const address =
+      detail.addressJson !== null ? readDirectoryAddress(detail.addressJson) : undefined;
     if (address) {
-      const priorAttributes = sanitizeCanonicalCompanyAttributes(company.attributes);
+      const priorAttributes = sanitizeCanonicalCompanyAttributes(companyAttributes);
       const priorAddress = readDirectoryAddress(priorAttributes.directory_address);
       const shouldUpdateAddress =
         !priorAddress || isRicherDirectoryAddress(address, priorAddress);
@@ -421,8 +650,8 @@ export async function materializeDirectoryCardDetails(
       const attributesChanged =
         shouldUpdateAddress &&
         !canonicalCompanyAttributesEqual(nextAttributes, priorAttributes);
-      const backfillCountry =
-        !company.country &&
+      const backfillCountry: string | undefined =
+        !companyCountry &&
         typeof address.country === 'string' &&
         /^[A-Z]{2}$/u.test(address.country)
           ? address.country
@@ -431,8 +660,8 @@ export async function materializeDirectoryCardDetails(
         typeof address.region === 'string'
           ? sanitizeStoredCompanyFieldEvidence('region', address.region)
           : undefined;
-      const backfillRegion =
-        !company.region && typeof sanitizedRegion === 'string'
+      const backfillRegion: string | undefined =
+        !companyRegion && typeof sanitizedRegion === 'string'
           ? sanitizedRegion
           : undefined;
 
@@ -448,8 +677,12 @@ export async function materializeDirectoryCardDetails(
             version: { increment: 1 },
           },
         });
-        if (backfillCountry) effectiveCountry = backfillCountry;
-        if (attributesChanged) result.addressesWritten += 1;
+        if (backfillCountry) companyCountry = backfillCountry;
+        if (backfillRegion) companyRegion = backfillRegion;
+        if (attributesChanged) {
+          companyAttributes = nextAttributes;
+          result.addressesWritten += 1;
+        }
       }
 
       await createCompanyFieldEvidenceIfAbsent(tx, {
@@ -492,7 +725,7 @@ export async function materializeDirectoryCardDetails(
       );
       const countryHint =
         address?.country ??
-        effectiveCountry ??
+        companyCountry ??
         (typeof payloadRecord.country === 'string' ? payloadRecord.country : undefined);
 
       const existingPeople =
@@ -627,7 +860,7 @@ export async function materializeDirectoryCardDetails(
           adapterKey: 'directory',
           contacts: contactRecords,
           suppressedEmails,
-          ...(lawfulBasis ? { lawfulBasis } : {}),
+          ...(args.lawfulBasis ? { lawfulBasis: args.lawfulBasis } : {}),
         });
         result.contactsCreated += persisted.created;
         result.contactsMerged += persisted.merged;
@@ -658,7 +891,7 @@ export async function materializeDirectoryCardDetails(
               result.skippedSuppressed += 1;
               continue;
             }
-            const key = `email:${email}`;
+            const key = normalizedChannelMapKey('email', email);
             if (seenChannels.has(key)) continue;
             seenChannels.add(key);
             const classified = classifyContactEmail(email).emailType;
@@ -671,15 +904,28 @@ export async function materializeDirectoryCardDetails(
                   ? 'role'
                   : 'other'
                 : classified;
+            const existing = existingChannelsByKey.get(key);
+            const preserveExistingSourceUrl =
+              existing !== undefined &&
+              (existing.sourceType !== 'directory' || existing.sourceUrl !== null);
+            const channelSourceUrl = preserveExistingSourceUrl
+              ? undefined
+              : evidenceSourceUrl;
             channelInputs.push({
               channel: 'email',
               value: email,
               emailType,
               sourceType: 'directory',
-              ...(evidenceSourceUrl ? { sourceUrl: evidenceSourceUrl } : {}),
-              ...(lawfulBasis ? { legalBasis: lawfulBasis.basis } : {}),
+              ...(channelSourceUrl ? { sourceUrl: channelSourceUrl } : {}),
+              ...(args.lawfulBasis ? { legalBasis: args.lawfulBasis.basis } : {}),
               verificationMethod: 'provider_reported',
             });
+            if (!existing) {
+              existingChannelsByKey.set(key, {
+                sourceType: 'directory',
+                sourceUrl: channelSourceUrl ?? null,
+              });
+            }
           } else if (channel.channel === 'phone') {
             const cleanedPhone = cleanDirectoryChannelPhone(channel.value);
             if (!cleanedPhone) continue;
@@ -697,16 +943,29 @@ export async function materializeDirectoryCardDetails(
               result.skippedSuppressed += 1;
               continue;
             }
-            const key = `phone:${cleanedPhone}`;
+            const key = normalizedChannelMapKey('phone', cleanedPhone);
             if (seenChannels.has(key)) continue;
             seenChannels.add(key);
+            const existing = existingChannelsByKey.get(key);
+            const preserveExistingSourceUrl =
+              existing !== undefined &&
+              (existing.sourceType !== 'directory' || existing.sourceUrl !== null);
+            const channelSourceUrl = preserveExistingSourceUrl
+              ? undefined
+              : evidenceSourceUrl;
             channelInputs.push({
               channel: 'phone',
               value: cleanedPhone,
               sourceType: 'directory',
-              ...(evidenceSourceUrl ? { sourceUrl: evidenceSourceUrl } : {}),
+              ...(channelSourceUrl ? { sourceUrl: channelSourceUrl } : {}),
               verificationMethod: 'provider_reported',
             });
+            if (!existing) {
+              existingChannelsByKey.set(key, {
+                sourceType: 'directory',
+                sourceUrl: channelSourceUrl ?? null,
+              });
+            }
           }
         }
         if (channelInputs.length > 0) {
@@ -724,5 +983,6 @@ export async function materializeDirectoryCardDetails(
     result.processed += 1;
   }
 
+  result.companiesProcessed = 1;
   return result;
 }

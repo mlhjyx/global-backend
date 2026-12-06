@@ -340,7 +340,41 @@ export async function verifyDirectlyScrapedCompanyEmails(
       });
       const samples = readable.some(p => p.sourceType === 'pattern_guess')
         ? await loadKnownCompanyEmailSamples(tx, input.companyId) : [];
-      return { candidates: prioritizeVerificationEmails(readable, maxEmails, samples), suppressionRows: rows };
+      let dedupedReadable = readable;
+      if (readable.some(p => p.sourceType === 'directory')) {
+        const resolvedPoints = await tx.contactPoint.findMany({
+          where: {
+            workspaceId: input.workspaceId,
+            type: 'email',
+            verificationState: { in: ['VALID', 'INVALID', 'CATCH_ALL_RISKY'] },
+            contact: { companyId: input.companyId },
+          },
+          select: { value: true },
+        });
+        const alreadyResolvedEmails = new Set<string>();
+        for (const row of resolvedPoints) {
+          try {
+            const plain = resolveMaybeEncryptedPii(row.value, PII_PURPOSE.CONTACT_POINT_VALUE);
+            const normalized = canonicalizeSuppressionValue('email', plain) ?? plain.trim().toLowerCase();
+            if (normalized) alreadyResolvedEmails.add(normalized);
+          } catch {
+            // Ignore unreadable legacy rows; never fail-open on decryption errors.
+          }
+        }
+        const seenEmails = new Set<string>(
+          readable
+            .filter(p => p.sourceType !== 'directory')
+            .map(p => canonicalizeSuppressionValue('email', p.value) ?? p.value.trim().toLowerCase()),
+        );
+        dedupedReadable = readable.filter(point => {
+          if (point.sourceType !== 'directory') return true;
+          const normalized = canonicalizeSuppressionValue('email', point.value) ?? point.value.trim().toLowerCase();
+          if (alreadyResolvedEmails.has(normalized) || seenEmails.has(normalized)) return false;
+          seenEmails.add(normalized);
+          return true;
+        });
+      }
+      return { candidates: prioritizeVerificationEmails(dedupedReadable, maxEmails, samples), suppressionRows: rows };
     },
   );
 

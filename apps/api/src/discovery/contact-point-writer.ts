@@ -4,11 +4,7 @@ import {
   PII_PURPOSE,
   piiKeyConfigured,
 } from '../compliance/pii-crypto';
-import {
-  nextReverifyAtForState,
-  projectLegacyStatus,
-  type EmailVerificationState,
-} from './contact-point-verification-state';
+import { projectLegacyStatus, type EmailVerificationState } from './contact-point-verification-state';
 
 const PII_POINT_TYPES = new Set(['email', 'phone', 'linkedin']);
 
@@ -56,12 +52,15 @@ export interface ObservedContactPointInput {
   verificationMethod?: string;
   legalBasis?: string;
   sourceUrl?: string;
+  /** 仅调用方显式要求时写入初始重验排期（例如 S6 ⑧ 主开关开启时的名录邮箱点）。 */
+  nextReverifyAt?: Date;
 }
 
 /**
  * 观察型写入（发现链路）：按 (contactId, type, value) 幂等 upsert；重复观测**不覆盖**
- * 既有分类（首见来源优先，`update: {}`）。四态列走 DB 默认（UNKNOWN、confidence NULL），
- * 新建 email 点按 UNKNOWN 排 72h 后重验兜底（发现阶段不做验证断言）。
+ * 既有分类（首见来源优先，`update: {}`）。四态列走 DB 默认（UNKNOWN、confidence NULL、
+ * next_reverify_at NULL）——发现阶段不做验证断言；仅当调用方显式传入 `nextReverifyAt`
+ * 时落初始排期。
  */
 export async function upsertObservedContactPoint(
   tx: Prisma.TransactionClient,
@@ -91,7 +90,7 @@ export async function upsertObservedContactPoint(
       type: input.type,
       value: input.value,
       sourceType: input.sourceType,
-      ...(input.type === 'email' ? { nextReverifyAt: nextReverifyAtForState('UNKNOWN', new Date()) } : {}),
+      ...(input.nextReverifyAt ? { nextReverifyAt: input.nextReverifyAt } : {}),
       ...(input.emailType ? { emailType: input.emailType } : {}),
       ...(input.verificationMethod ? { verificationMethod: input.verificationMethod } : {}),
       ...(input.legalBasis ? { legalBasis: input.legalBasis } : {}),
