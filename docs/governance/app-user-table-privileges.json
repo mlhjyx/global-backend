@@ -883,6 +883,11 @@
         "UPDATE"
       ]
     },
+    "directory_card_detail": {
+      "materialized_at": [
+        "UPDATE"
+      ]
+    },
     "market_candidate_generation": {
       "active_attempt_id": [
         "UPDATE"
@@ -968,11 +973,6 @@
         "UPDATE"
       ],
       "updated_at": [
-        "UPDATE"
-      ]
-    },
-    "directory_card_detail": {
-      "materialized_at": [
         "UPDATE"
       ]
     }
