@@ -24,9 +24,12 @@ import { decodeHtmlEntities } from '../adapters/html-visible-text';
 import {
   buildDomDeobfuscationContext,
   extractCssAndDomObfuscatedEmails,
+  extractObfuscatedEmailsFromElementsReadOnly,
   parseStaticCssEmailHints,
   restoreCssAndDomEmailsInContainer,
   stripInlineHiddenDecoysInContainer,
+  type DomDeobfuscationContext,
+  type ExtractElementsObfuscatedOptions,
 } from './email-deobfuscation-css';
 import {
   decodeBase64EmailSnippet,
@@ -71,10 +74,13 @@ export {
   extractEmbeddedJsonEmails,
   extractHtmlMailtoEmails,
   extractJsObfuscatedEmails,
+  extractObfuscatedEmailsFromElementsReadOnly,
   normalizeCandidateEmail,
   parseStaticCssEmailHints,
   restoreCssAndDomEmailsInContainer,
   stripInlineHiddenDecoysInContainer,
+  type DomDeobfuscationContext,
+  type ExtractElementsObfuscatedOptions,
   type ExtractEmbeddedJsonOptions,
   type NormalizeEmailOptions,
 };
@@ -141,7 +147,7 @@ const DOMAIN_DOT_REPLACE_RE = new RegExp(
 
 const ENTITY_HINT_RE = /&(?:#\d{2,4}|#x[0-9a-f]{2,4}|commat|period|colon|plus|lowbar|hyphen|dash);/iu;
 
-// 双裸词（`at` + `dot`/`punkt`）下过滤普通英文/德文正文高频词，避免 `"working at a dot com"` 等误判。
+// 双裸词（`at` + `dot`/`punkt`）下过滤普通英文/德文正文高频词，避免 `"working at a dot com"` / `"engineers at ... dot de"` 等误判。
 const BARE_PROSE_LOCAL_STOPWORDS = new Set([
   'a', 'an', 'the', 'and', 'or', 'but', 'if', 'so', 'as', 'at', 'by', 'for', 'from', 'in', 'into',
   'of', 'on', 'onto', 'to', 'up', 'out', 'off', 'over', 'with', 'without', 'is', 'am', 'are',
@@ -154,9 +160,23 @@ const BARE_PROSE_LOCAL_STOPWORDS = new Set([
   'start', 'started', 'stop', 'stopped', 'meet', 'meets', 'meeting', 'stay', 'live', 'living',
   'visit', 'see', 'read', 'found', 'find', 'check', 'click', 'available', 'located', 'based',
   'registered', 'published', 'listed', 'shown', 'online', 'open', 'close', 'back', 'down', 'again',
+  'shop', 'store', 'order', 'buy', 'join', 'call', 'reach', 'engineer', 'engineers', 'expert',
+  'experts', 'specialist', 'specialists', 'developer', 'developers', 'researcher', 'researchers',
+  'scientist', 'scientists', 'member', 'members', 'partner', 'partners', 'customer', 'customers',
+  'client', 'clients', 'user', 'users', 'staff', 'people', 'colleagues', 'everyone', 'anyone',
+  'today', 'tomorrow', 'stand', 'booth', 'hall', 'event', 'fair', 'expo', 'show', 'conference',
   'der', 'die', 'das', 'den', 'dem', 'des', 'ein', 'eine', 'einen', 'einem', 'einer', 'und', 'oder',
   'mit', 'von', 'vom', 'zu', 'zum', 'zur', 'im', 'am', 'bei', 'auf', 'aus', 'nach', 'wir', 'sie',
   'uns', 'ihr', 'ist', 'sind', 'war', 'nicht',
+]);
+
+// 圆括号 `(at)` 搭配字面点号（无混淆点）时过滤常见正文介词/代词/动词，避免 `"Order online (at) shop.example.com"` / `"Meet us (at) hall3.messe.de"` 误判。
+const PAREN_AT_LITERAL_DOT_STOPWORDS = new Set([
+  'a', 'an', 'the', 'us', 'me', 'you', 'we', 'they', 'him', 'her', 'them', 'it', 'this', 'that',
+  'here', 'there', 'now', 'today', 'online', 'live', 'available', 'located', 'based', 'open',
+  'meet', 'visit', 'find', 'join', 'stay', 'work', 'working', 'look', 'looking', 'see', 'read',
+  'check', 'click', 'order', 'buy', 'shop', 'register', 'hosted', 'held', 'shown', 'listed',
+  'uns', 'wir', 'sie', 'hier', 'dort', 'jetzt', 'heute',
 ]);
 
 const BARE_PROSE_DOMAIN_STOPWORDS = new Set([
@@ -494,7 +514,20 @@ function collectTextObfuscatedEmails(text: string, out: string[], seen: Set<stri
     if (out.length >= cap) return;
     const local = match.groups?.local;
     const domain = match.groups?.domain;
-    if (local && domain) push(local, domain);
+    if (!local || !domain) continue;
+    const hasObfuscatedDot =
+      BRACKETED_DOT_TEST_RE.test(local) ||
+      BRACKETED_DOT_TEST_RE.test(domain) ||
+      BARE_DOT_TEST_RE.test(domain);
+    // 仅有圆括号 `(at)` 加空格且无混淆点时，拒绝普通英文/德文正文词（如 `Order online (at) shop.example.com`）
+    if (
+      !hasObfuscatedDot &&
+      /[ \t]\([ \t]{0,2}at[ \t]{0,2}\)[ \t]/iu.test(match[0]) &&
+      PAREN_AT_LITERAL_DOT_STOPWORDS.has(local.toLowerCase())
+    ) {
+      continue;
+    }
+    push(local, domain);
   }
 
   // 规则 2：字面 `@` + 至少一个括号点（`info@acme[dot]de`、`john[dot]doe@acme.de`）
@@ -545,8 +578,11 @@ export function decodeObfuscatedEmails(text: string, cap = 60): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
 
-  const hasEntities = bounded.includes('&') && ENTITY_HINT_RE.test(bounded);
-  const decoded = hasEntities ? decodeHtmlEntities(bounded) : bounded;
+  const hasEntities = bounded.includes('&') && (ENTITY_HINT_RE.test(bounded) || /&amp;/iu.test(bounded));
+  let decoded = hasEntities ? decodeHtmlEntities(bounded) : bounded;
+  if (hasEntities && decoded !== bounded && decoded.includes('&') && ENTITY_HINT_RE.test(decoded)) {
+    decoded = decodeHtmlEntities(decoded);
+  }
 
   // 若原始文本含 HTML 实体，提取实体解码后新出现的邮箱（如 `&#105;nfo&#64;acme.de`）。
   if (hasEntities && decoded !== bounded) {

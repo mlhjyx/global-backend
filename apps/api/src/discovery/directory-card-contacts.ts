@@ -13,6 +13,15 @@ import { isJunkContactCandidate, isPlaceholderContact } from './providers/contac
 import { cleanDiscoveredContactTitle } from './providers/team-context-title';
 import { lockWorkspaceSuppressionPolicy } from './suppression-policy-lock';
 import { canonicalizeSuppressionValue, canonicalizeSuppressionValues } from './suppression-value';
+import {
+  buildDomDeobfuscationContext,
+  decodeCfEmail,
+  decodeCfEmailElement,
+  decodeHtmlEntities,
+  decodeObfuscatedEmails,
+  extractObfuscatedEmailsFromElementsReadOnly,
+  type DomDeobfuscationContext,
+} from './email-deobfuscation';
 import { personNameParts } from '../enrichment/finders/email-enrichment-provider';
 
 export const MAX_DIRECTORY_CARD_CONTACTS = 50;
@@ -53,6 +62,8 @@ export interface ExtractDirectoryCardContactsOptions {
   nameSource?: Element;
   secretariat?: SecretariatContactExclusions;
   tableHeadersCache?: WeakMap<Element, readonly string[]>;
+  domDeobfCtx?: DomDeobfuscationContext;
+  checkBudget?: () => void;
 }
 
 export interface ExtractedDirectoryCardContactsResult {
@@ -94,16 +105,19 @@ const ROLE_LABEL_RE =
   /^(?:(?:job\s*)?title|role|position|designation|funktion|position\s*\/\s*funktion|cargo|fun[çc][ãa]o|functie|poste|fonction|g[öo]rev(?:i)?|[üu]nvan(?:[ıi])?|pozisyon|ruolo)\s*[:\-–—]?$/iu;
 
 const EMAIL_LABEL_RE =
-  /^(?:e-?mail(?:\s*address)?|mail|correo(?:\s*electr[óo]nico)?|courriel|e-?posta|emailadres)\s*[:\-–—]?$/iu;
+  /^(?:e-?mail(?:\s*(?:address|p[úu]blico|corporativo|comercial|general|de\s+contacto))?|mail|correo(?:\s*electr[óo]nico)?|courriel|e-?posta|emailadres)\s*[:\-–—]?$/iu;
 
 const PHONE_LABEL_RE =
-  /^(?:phone(?:\s*(?:number|no\.?))?|tel\.?(?:ephone|efon|efone|efoon|[ée]fono)?|t[ée]l\.?(?:[ée]phone)?|direct(?:\s*dial)?|switchboard|mobil(?:e)?|cell|gsm|cep(?:\s*tel(?:efonu)?)?|santral|fone)\s*[:\-–—]?$/iu;
+  /^(?:phone(?:\s*(?:number|no\.?))?|tel\.?(?:ephone|efon|efone|efoon|[ée]fono)?|t[ée]l\.?(?:[ée]phone)?|direct(?:\s*dial)?|switchboard|mobil(?:e)?|cell|gsm|cep(?:\s*tel(?:efonu)?)?|santral|fone|secondary(?:\s*phone)?|alt(?:ernate)?\s*phone|toll\s*-?\s*free)\s*[:\-–—]?$/iu;
+
+const COMBINED_CONTACT_COL_RE =
+  /^(?:contact(?:\s*(?:details|info(?:rmation)?|data|channels?))?|contacts|kontakt(?:daten|informationen)?|contacto|datos\s+de\s+contacto|contato|dados\s+de\s+contato|coordonn[ée]es|contatti|contactgegevens|ileti[şs]im(?:\s+bilgileri)?|tel\.?\s*\/\s*e-?mail|phone\s*\/\s*e-?mail|e-?mail\s*\/\s*(?:phone|tel\.?)|telefon\s*\/\s*e-?mail)\s*[:\-–—]?$/iu;
 
 const FAX_LABEL_RE = /^(?:fax|telefax|faks|belgege[çc]er|facsimile)\b/iu;
 const INLINE_PERSON_LINE_RE =
   /(?:^|[\n;|•])[^\S\n]*(?:contact(?:\s*(?:person|name))?|representative|key\s*contact|member\s*representative|primary\s*contact|ansprechpartner(?:in)?(?:\s*\/\s*kontakt)?|kontaktperson|contato|respons[áa]vel|representante|contactpersoon|vertegenwoordiger|yetk[iİı]l[iİı](?:\s*ki[şs][iİı])?|[iİı]leti[şs][iİı]m\s*ki[şs][iİı]s[iİı]|tems[iİı]lc[iİı]|nom\s*du\s*contact|[iİı]nterlocuteur|referente|persona\s*de\s*contacto)\s*[:\-–—]\s*([^\n<;|•]{3,100})/giu;
 const INLINE_PHONE_LINE_RE =
-  /(?:^|[\n;|•])[^\S\n]*(?:phone(?:\s*(?:number|no\.?))?|tel\.?(?:ephone|efon|efone|efoon|[ée]fono)?|t[ée]l\.?(?:[ée]phone)?|gsm|cep(?:\s*tel(?:efonu)?)?|mob[iİı]l(?:e)?|switchboard|santral|fone)\s*[:.\-–—]\s*([^\n<;|•]{5,64})/giu;
+  /(?:^|[\n;|•])[^\S\n]*(?:phone(?:\s*(?:number|no\.?))?|tel\.?(?:ephone|efon|efone|efoon|[ée]fono)?|t[ée]l\.?(?:[ée]phone)?|gsm|cep(?:\s*tel(?:efonu)?)?|mob[iİı]l(?:e)?|switchboard|santral|fone|secondary(?:\s*phone)?|alt(?:ernate)?\s*phone|toll\s*-?\s*free)\s*[:.\-–—]\s*([^\n<;|•]{5,64})/giu;
 const INLINE_EMAIL_LINE_RE =
   /(?:^|[\n;|•])[^\S\n]*(?:e-?mail(?:\s*address)?|mail|e-?posta|correo|courriel)\s*[:.\-–—]\s*([^\n<;|•]{5,120})/giu;
 
@@ -151,6 +165,9 @@ const NON_NAME_EMAIL_WORDS = new Set([
   'producao', 'production', 'quality', 'qualidade', 'safety', 'sustainability', 'sustentabilidade',
   'research', 'innovation', 'digital', 'software', 'hardware', 'data', 'cloud', 'security',
   'bilgi', 'teknik', 'fabrika', 'merkez', 'ihracat', 'ithalat',
+  'estimates', 'estimate', 'plaza', 'mall', 'shop', 'store', 'depot', 'warehouse',
+  'booking', 'bookings', 'reservations', 'reception', 'dispatch', 'shipping', 'parts',
+  'warranty', 'claims', 'returns', 'helpdesk', 'webshop', 'eshop', 'newsletter',
 ]);
 
 const TWO_LETTER_CODES = new Set([
@@ -604,8 +621,9 @@ export function validateDirectoryDetailUrl(detailRaw: string | undefined, pageUr
 }
 
 function foldLabelForMatch(raw: string): string {
-  if (!/[^\x20-\x7e]/u.test(raw)) return raw;
-  return raw
+  const cleaned = raw.replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '').replace(/\u2011/gu, '-');
+  if (!/[^\x20-\x7e]/u.test(cleaned)) return cleaned;
+  return cleaned
     .normalize('NFKC')
     .replace(/İ/gu, 'i')
     .replace(/I/gu, 'i')
@@ -672,210 +690,27 @@ function phoneComparisonDigits(raw: string): string[] {
   return [...keys];
 }
 
-const CF_EMAIL_HREF_HEX_RE = /\/cdn-cgi\/l\/email-protection#([0-9a-f]{8,512})/iu;
-
-const NAMED_EMAIL_ENTITIES: Readonly<Record<string, string>> = {
-  commat: '@',
-  period: '.',
-  lowbar: '_',
-  hyphen: '-',
-  dash: '-',
-  plus: '+',
-  amp: '&',
-};
-
-const DELIMITED_AT_MARKER_RE =
-  /(?:\[\s?(?:at|@|ät|arroba|chez)\s?\]|\(\s?(?:at|@|ät|arroba|chez)\s?\)|\{\s?(?:at|@|ät|arroba|chez)\s?\}|<\s?(?:at|ät)\s?>)/giu;
-const DELIMITED_DOT_TOKEN_RE =
-  /\s{0,2}(?:\[\s?(?:dot|punkt|point)\s?\]|\(\s?(?:dot|punkt|point)\s?\)|\{\s?(?:dot|punkt|point)\s?\}|<\s?(?:dot|punkt|point)\s?>)\s{0,2}/giu;
-const WORD_OR_DELIMITED_DOT_RE =
-  /\s{0,2}(?:\[\s?(?:dot|punkt|point)\s?\]|\(\s?(?:dot|punkt|point)\s?\)|\{\s?(?:dot|punkt|point)\s?\}|<\s?(?:dot|punkt|point)\s?>|\s(?:dot|punkt|point)\s)\s{0,2}/giu;
-const BARE_AT_DOT_ANCHOR_RE =
-  /(?:\[\s?(?:dot|punkt|point)\s?\]|\(\s?(?:dot|punkt|point)\s?\)|\{\s?(?:dot|punkt|point)\s?\}|\b(?:dot|punkt)\b)/giu;
-
-const PROSE_AT_LOCAL_STOPWORDS = new Set([
-  'is', 'are', 'was', 'were', 'be', 'been', 'to', 'of', 'in', 'on', 'for', 'with', 'from', 'by', 'as',
-  'at', 'or', 'and', 'the', 'this', 'that', 'these', 'those', 'our', 'your', 'their', 'its', 'his', 'her',
-  'us', 'me', 'you', 'we', 'they', 'him', 'them', 'here', 'there', 'where', 'when', 'while', 'also',
-  'look', 'looking', 'click', 'found', 'based', 'located', 'headquartered', 'available', 'working',
-  'call', 'visit', 'reach', 'meet', 'join', 'stay', 'open', 'closed', 'starts', 'ends', 'held', 'hosted',
-  'presented', 'exhibit', 'exhibiting', 'listed', 'registered', 'stationed', 'situated',
-]);
-
-const KNOWN_OBFUSCATED_TLDS = new Set([
-  'com', 'org', 'net', 'edu', 'gov', 'io', 'eu', 'co', 'info', 'biz', 'tech', 'group', 'global', 'energy',
-  'de', 'uk', 'fr', 'it', 'es', 'nl', 'be', 'at', 'ch', 'tr', 'au', 'ca', 'br', 'pl', 'pt', 'se', 'no',
-  'dk', 'fi', 'ie', 'cz', 'sk', 'hu', 'si', 'nz', 'sg', 'us', 'mx', 'za', 'jp', 'cn', 'kr', 'in', 'lu',
-  'gr', 'hr', 'ro', 'bg', 'ee', 'lv', 'lt', 'tw', 'hk', 'ae', 'sa', 'il', 'ar', 'cl',
-]);
-
-/** Decode Cloudflare email-protection XOR hex payload (`data-cfemail` or `/cdn-cgi/l/email-protection#<hex>`). */
+/** Decode Cloudflare email-protection XOR hex payload via the shared deobfuscation module. */
 export function decodeCloudflareEmail(hex: string): string | undefined {
-  const cleaned = hex.trim();
-  if (cleaned.length < 8 || cleaned.length > 512 || cleaned.length % 2 !== 0 || !/^[0-9a-f]+$/iu.test(cleaned)) {
-    return undefined;
-  }
-  const key = Number.parseInt(cleaned.slice(0, 2), 16);
-  if (Number.isNaN(key)) return undefined;
-  const bytes = new Uint8Array((cleaned.length - 2) / 2);
-  for (let i = 0; i < bytes.length; i += 1) {
-    bytes[i] = Number.parseInt(cleaned.slice(2 + i * 2, 4 + i * 2), 16) ^ key;
-  }
-  const decoded = Buffer.from(bytes).toString('utf8').trim();
-  return decoded || undefined;
+  return decodeCfEmail(hex) ?? undefined;
 }
 
-function decodeEmailHtmlEntities(text: string): string {
-  if (!text.includes('&')) return text;
-  let current = text;
-  // At most 2 passes to handle double-encoded entities (e.g. "&amp;#64;")
-  for (let pass = 0; pass < 2 && current.includes('&'); pass += 1) {
-    const next = current.replace(
-      /&(?:#(\d{2,3})|#x([0-9a-f]{2})|(commat|period|lowbar|hyphen|dash|plus|amp));/giu,
-      (full, dec?: string, hex?: string, named?: string) => {
-        if (dec) {
-          const code = Number.parseInt(dec, 10);
-          return code >= 32 && code <= 126 ? String.fromCharCode(code) : full;
-        }
-        if (hex) {
-          const code = Number.parseInt(hex, 16);
-          return code >= 32 && code <= 126 ? String.fromCharCode(code) : full;
-        }
-        return named ? (NAMED_EMAIL_ENTITIES[named.toLowerCase()] ?? full) : full;
-      },
-    );
-    if (next === current) break;
-    current = next;
-  }
-  return current;
-}
-
-function extractCloudflareEmailFromElement(el: Element): string | undefined {
-  const attrHex = el.getAttribute('data-cfemail');
-  if (attrHex) return decodeCloudflareEmail(attrHex);
-  const href = el.getAttribute('href');
-  if (href) {
-    const m = CF_EMAIL_HREF_HEX_RE.exec(href);
-    if (m) return decodeCloudflareEmail(m[1]!);
-  }
-  return undefined;
-}
-
-function extractRtlObfuscatedEmail(el: Element, secretariat?: SecretariatContactExclusions): string | undefined {
-  const tag = el.localName;
-  const isBdoRtl = tag === 'bdo' && /^rtl$/iu.test((el.getAttribute('dir') ?? '').trim());
-  const cls = el.getAttribute('class');
-  const isEaeRtl = Boolean(cls && cls.includes('__eae_cssd'));
-  const style = el.getAttribute('style');
-  const isStyleRtl = Boolean(
-    style &&
-    style.length <= 500 &&
-    style.toLowerCase().includes('rtl') &&
-    /unicode-bidi\s{0,4}:\s{0,4}bidi-override/iu.test(style) &&
-    /direction\s{0,4}:\s{0,4}rtl/iu.test(style),
-  );
-  if (!isBdoRtl && !isEaeRtl && !isStyleRtl) return undefined;
-  const raw = decodeEmailHtmlEntities((el.textContent ?? '').replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '')).trim();
-  if (raw.length < 6 || raw.length > 120 || !raw.includes('@')) return undefined;
-  const reversed = [...raw].reverse().join('');
-  return cleanCandidateEmail(reversed, secretariat);
-}
-
-/** Decode locally-obfuscated text emails (`[at]`/`(at)`/`{at}`/`[dot]`/`(dot)`/entities) while rejecting ordinary prose and untouched plaintext emails. */
+/** Decode locally-obfuscated text emails (`[at]`/`(at)`/`{at}`/`[dot]`/`(dot)`/entities) via the shared deobfuscation module. */
 export function decodeObfuscatedEmailsFromText(
   text: string,
   secretariat?: SecretariatContactExclusions,
 ): string[] {
   if (!text) return [];
-  // Record plaintext emails already present before entity decoding so ordinary entity decoding (e.g. "R&amp;D") never leaks unrelated plaintext emails.
-  const rawPlainEmails = new Set<string>();
-  if (text.includes('@')) {
-    STRICT_EMAIL_RE.lastIndex = 0;
-    for (const m of text.matchAll(STRICT_EMAIL_RE)) {
-      const cleaned = cleanCandidateEmail(m[1]!, secretariat);
-      if (cleaned) rawPlainEmails.add(cleaned);
-    }
-  }
-
-  const entityDecoded = decodeEmailHtmlEntities(text).normalize('NFKC');
-  const entityRevealedAt = text.includes('&') && entityDecoded !== text.normalize('NFKC') && entityDecoded.includes('@');
-  const prepared = entityDecoded.replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '');
-  const hasDelimitedChar =
-    prepared.includes('[') || prepared.includes('(') || prepared.includes('{') || prepared.includes('<');
-  const hasBareDotWord = /\b(?:dot|punkt)\b/iu.test(prepared);
-  if (!entityRevealedAt && !hasDelimitedChar && !hasBareDotWord) return [];
-
+  const decoded = decodeObfuscatedEmails(text, 60);
+  if (decoded.length === 0) return [];
   const out: string[] = [];
   const seen = new Set<string>();
-  const record = (rawCandidate: string, rejectWww = true) => {
+  for (const rawCandidate of decoded) {
     const cleaned = cleanCandidateEmail(rawCandidate, secretariat);
-    if (!cleaned || seen.has(cleaned)) return;
-    if (rejectWww && /^www\./iu.test(cleaned.split('@')[1] ?? '')) return;
+    if (!cleaned || seen.has(cleaned)) continue;
     seen.add(cleaned);
     out.push(cleaned);
-  };
-
-  // 0) Emails revealed ONLY by decoding literal/double-encoded HTML entities (matching main's shared decodeObfuscatedEmails)
-  if (entityRevealedAt) {
-    STRICT_EMAIL_RE.lastIndex = 0;
-    for (const m of entityDecoded.matchAll(STRICT_EMAIL_RE)) {
-      const cleaned = cleanCandidateEmail(m[1]!, secretariat);
-      if (cleaned && !rawPlainEmails.has(cleaned)) {
-        record(cleaned);
-      }
-    }
   }
-
-  // 1) Explicit delimited AT markers ("[at]", "(at)", "{at}", "[@]", "(@)", "[ät]", "(arroba)", ...)
-  if (hasDelimitedChar) {
-    DELIMITED_AT_MARKER_RE.lastIndex = 0;
-    let count = 0;
-    for (const m of prepared.matchAll(DELIMITED_AT_MARKER_RE)) {
-      if (++count > 60) break;
-      const idx = m.index!;
-      const left = prepared.slice(Math.max(0, idx - 80), idx).replace(DELIMITED_DOT_TOKEN_RE, '.');
-      const right = prepared
-        .slice(idx + m[0]!.length, Math.min(prepared.length, idx + m[0]!.length + 120))
-        .replace(WORD_OR_DELIMITED_DOT_RE, '.');
-      const localMatch = /(?:^|[\s:;,(<"'/])([A-Za-z0-9][A-Za-z0-9._%+-]{0,63})\s*$/u.exec(left);
-      const domMatch = /^\s*([A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,4})(?![A-Za-z0-9-])/u.exec(right);
-      if (localMatch && domMatch) {
-        if (/^www\./iu.test(domMatch[1]!)) continue;
-        record(`${localMatch[1]!}@${domMatch[1]!}`);
-      }
-    }
-  }
-
-  // 2) Bare word "at" ONLY when paired with an explicit dot/punkt token and known TLD (never bare "at" + ".")
-  if ((hasBareDotWord || hasDelimitedChar) && /\bat\b/iu.test(prepared)) {
-    BARE_AT_DOT_ANCHOR_RE.lastIndex = 0;
-    let count = 0;
-    for (const m of prepared.matchAll(BARE_AT_DOT_ANCHOR_RE)) {
-      if (++count > 60) break;
-      const idx = m.index!;
-      const leftWin = prepared.slice(Math.max(0, idx - 80), idx);
-      const atMatches = [...leftWin.matchAll(/\s+at\s+/giu)];
-      const lastAt = atMatches[atMatches.length - 1];
-      if (!lastAt || lastAt.index === undefined) continue;
-      const beforeAt = leftWin.slice(0, lastAt.index).replace(DELIMITED_DOT_TOKEN_RE, '.');
-      const localMatch = /(?:^|[\s:;,(<"'/])([A-Za-z0-9][A-Za-z0-9._%+-]{1,63})$/u.exec(beforeAt);
-      if (!localMatch) continue;
-      const local = localMatch[1]!;
-      if (PROSE_AT_LOCAL_STOPWORDS.has(local.toLowerCase())) continue;
-
-      const afterAtStart = Math.max(0, idx - 80) + lastAt.index + lastAt[0]!.length;
-      const rightWin = prepared
-        .slice(afterAtStart, Math.min(prepared.length, idx + m[0]!.length + 48))
-        .replace(WORD_OR_DELIMITED_DOT_RE, '.');
-      const domMatch = /^([A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,4})(?![A-Za-z0-9-])/u.exec(rightWin);
-      if (!domMatch) continue;
-      if (/^www\./iu.test(domMatch[1]!)) continue;
-      const tld = domMatch[1]!.split('.').pop()?.toLowerCase() ?? '';
-      if (!KNOWN_OBFUSCATED_TLDS.has(tld)) continue;
-      record(`${local}@${domMatch[1]!}`);
-    }
-  }
-
   return out;
 }
 
@@ -933,7 +768,7 @@ function isExcludedSecretariatPhone(phone: string, secretariat?: SecretariatCont
 }
 
 function cleanCandidateEmail(raw: string, secretariat?: SecretariatContactExclusions): string | undefined {
-  let text = decodeEmailHtmlEntities(raw.replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, ''))
+  let text = decodeHtmlEntities(raw.replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, ''))
     .normalize('NFKC')
     .replace(/^["'\s<]+|["'\s>,.;:)]+$/gu, '')
     .replace(/^(?:mailto\s*:\s*){1,4}/iu, '')
@@ -961,10 +796,10 @@ function cleanCandidateEmail(raw: string, secretariat?: SecretariatContactExclus
 }
 
 function extractEmailsFromText(text: string, secretariat?: SecretariatContactExclusions): string[] {
-  const prepared = decodeEmailHtmlEntities(text.replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, ''));
+  const prepared = decodeHtmlEntities(text.replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, ''));
   const hasAt = prepared.includes('@');
   const mayHaveObfuscated =
-    prepared.includes('[') || prepared.includes('(') || prepared.includes('{') || prepared.includes('<') || /\b(?:dot|punkt)\b/iu.test(prepared);
+    prepared.includes('[') || prepared.includes('(') || prepared.includes('{') || prepared.includes('&') || /\b(?:dot|punkt)\b/iu.test(prepared);
   if (!hasAt && !mayHaveObfuscated) return [];
 
   const out: string[] = [];
@@ -1007,6 +842,8 @@ function isHotlineNumber(normalizedPhone: string): boolean {
   if (/^0850\d{6,8}$/u.test(withoutPlus) || /^(?:\+90|0090)0?850\d{6,8}$/u.test(compact)) return true;
   if (/^0800\d{5,9}$/u.test(withoutPlus) || /^(?:\+\d{1,3}|00\d{1,3})0?800\d{5,9}$/u.test(compact)) return true;
   if (/^(?:1800|1300)\d{6}$/u.test(compact) || /^13\d{4}$/u.test(compact)) return true;
+  // North American toll-free numbers (800/833/844/855/866/877/888) belong to company channels (Rule 7)
+  if (/^(?:\+?1)?8(?:00|33|44|55|66|77|88)\d{7}$/u.test(compact)) return true;
   return false;
 }
 
@@ -1722,14 +1559,53 @@ const QUOTE_BOUNDARY_SENTINEL = '\u0000QUOTE_BOUNDARY\u0000';
 const THIRD_PARTY_INTRO_LINE_RE =
   /^(?:supplier\s+to|brands?|clients?|customers?|partners?|(?:exclusive\s+(?:[\p{L}]+\s+){0,2})?(?:agent|distributor|representative|dealer|reseller|stockist|importer)\s+(?:for|of)|(?:general)?vertretung\s+f[üu]r|vertrieb\s+f[üu]r|repr[ée]sentant(?:\s+exclusif)?\s+(?:de|du|d'|pour)|distributeur(?:\s+exclusif)?\s+(?:de|du|d'|pour)|distributore(?:\s+esclusivo)?\s+(?:di|per))\b/iu;
 
+function isCompactContactElement(el: Element, maxChars: number, maxNodes: number): boolean {
+  let chars = 0;
+  let nodes = 0;
+  const stack: Array<{ node: Node; depth: number }> = [{ node: el, depth: 0 }];
+  while (stack.length > 0) {
+    const { node, depth } = stack.pop()!;
+    if (depth > 20) return false;
+    for (let child = node.firstChild; child; child = child.nextSibling) {
+      nodes += 1;
+      if (nodes > maxNodes) return false;
+      if (child.nodeType === 3) {
+        chars += (child.nodeValue ?? '').length;
+        if (chars > maxChars) return false;
+      } else if (child.nodeType === 1) {
+        const tag = (child as Element).localName;
+        if (CONTACT_SKIP_TAGS.has(tag)) continue;
+        stack.push({ node: child, depth: depth + 1 });
+      }
+    }
+  }
+  return chars > 0;
+}
+
+const INLINE_HIDDEN_CONTACT_TAGS = new Set(['span', 'small', 'em', 'i', 'b', 'strong', 'label']);
+const INLINE_HIDDEN_CONTACT_STYLE_RE = /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/iu;
+
+function isInlineHiddenContactTag(el: Element): boolean {
+  return (
+    INLINE_HIDDEN_CONTACT_TAGS.has(el.localName) &&
+    !el.firstElementChild &&
+    (el.hasAttribute('hidden') || INLINE_HIDDEN_CONTACT_STYLE_RE.test(el.getAttribute('style') ?? '')) &&
+    (el.textContent ?? '').length <= 48
+  );
+}
+
 function buildCardTextForLabeledLines(
   root: Element,
   cardHasCfEmail: boolean,
   owned: (el: Element) => boolean,
   skipNonMemberBlocks = false,
+  checkBudget?: () => void,
 ): string {
   const chunks: string[] = [];
+  let visited = 0;
   const walk = (n: Node) => {
+    visited += 1;
+    if (checkBudget && (visited & 127) === 0) checkBudget();
     if (n.nodeType === 3) {
       const cleaned = (n.textContent ?? '')
         .replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '')
@@ -1760,12 +1636,15 @@ function buildCardTextForLabeledLines(
       }
     }
     if (el !== root && !owned(el)) return;
+    if (el !== root && isInlineHiddenContactTag(el)) return;
     if (cardHasCfEmail && isCfEmailElement(el)) return;
     if (tag === 'br') {
       chunks.push('\n');
       return;
     }
-    const isBlock = CONTACT_BLOCK_TAGS.has(tag);
+    const isBlock =
+      CONTACT_BLOCK_TAGS.has(tag) ||
+      (tag === 'span' && /\bd-block\b/u.test(el.getAttribute('class') ?? ''));
     if (isBlock) chunks.push('\n');
     for (let c = el.firstChild; c; c = c.nextSibling) walk(c);
     if (isBlock) chunks.push('\n');
@@ -1991,7 +1870,10 @@ function getTableHeaders(node: Element, cache?: WeakMap<Element, readonly string
   if (!table) return [];
   const cached = cache?.get(table);
   if (cached) return cached;
-  const headerEls = [...table.querySelectorAll('thead th, tr:first-child > th')];
+  const thead = table.querySelector('thead');
+  const headerEls = thead
+    ? [...thead.querySelectorAll('tr:first-child > th, tr:first-child > td')].filter((h) => h.localName === 'th')
+    : [...table.querySelectorAll('tr:first-child > th')];
   if (headerEls.some((h) => Number(h.getAttribute('colspan') || 1) > 1)) {
     cache?.set(table, []);
     return [];
@@ -2013,7 +1895,7 @@ function ancestorHasClass(el: Element, root: Element, predicate: (cls: string, c
 export function extractDirectoryCardContacts(
   options: ExtractDirectoryCardContactsOptions,
 ): ExtractedDirectoryCardContactsResult {
-  const { node, pageUrl, owned, companyName, nameSource, secretariat } = options;
+  const { node, pageUrl, owned, companyName, nameSource, secretariat, checkBudget } = options;
   const companyForms = foldAsciiForms(companyName);
   let cachedCompanyNorm = options.companyNorm;
   const getCompanyNorm = () => (cachedCompanyNorm ??= normalizeCompanyName(companyName));
@@ -2022,6 +1904,7 @@ export function extractDirectoryCardContacts(
   const ownedEls: readonly Element[] = options.ownedElements ?? (() => {
     const acc: Element[] = [];
     const walk = (cur: Element) => {
+      if (checkBudget && (acc.length & 63) === 0) checkBudget();
       for (let child = cur.firstElementChild; child; child = child.nextElementSibling) {
         if (CONTACT_SKIP_TAGS.has(child.localName)) continue;
         if (!cardHasCfEmail && isCfEmailElement(child)) cardHasCfEmail = true;
@@ -2035,6 +1918,7 @@ export function extractDirectoryCardContacts(
   if (options.ownedElements) {
     cardHasCfEmail = ownedEls.some(isCfEmailElement);
   }
+  if (checkBudget) checkBudget();
 
   const explicitContacts: Array<{
     fullName: string;
@@ -2067,15 +1951,24 @@ export function extractDirectoryCardContacts(
     const roleIdx = tableHeaders.findIndex((h) => ROLE_LABEL_RE.test(h));
     const personCell = personIdx >= 0 ? rowCells[personIdx] : undefined;
     if (personCell && owned(personCell)) {
-      const rawName = (personCell.textContent ?? '').trim();
+      const isCombinedCol = COMBINED_CONTACT_COL_RE.test(tableHeaders[personIdx]!);
+      const rawName = isCombinedCol
+        ? buildCardTextForLabeledLines(personCell, cardHasCfEmail, owned, false, checkBudget)
+            .split('\n')
+            .map((l) => l.replace(/\s+/gu, ' ').trim())
+            .filter((l) => l && !/@|https?:\/\/|www\./iu.test(l) && !FAX_LABEL_RE.test(l) && !LINE_NOISE_OR_CHANNEL_RE.test(l) && !/\d{4,}/u.test(l))
+            .join('\n')
+        : (personCell.textContent ?? '').trim();
       const roleCell = roleIdx >= 0 ? rowCells[roleIdx] : undefined;
       const rawRole = roleCell && owned(roleCell) ? (roleCell.textContent ?? '').trim() : undefined;
-      addPersons(splitMultiPersonSlot(rawName, rawRole, companyName, true), node);
+      if (rawName) addPersons(splitMultiPersonSlot(rawName, rawRole, companyName, true), node);
     }
   }
 
   // Semantic person containers (.person, .contact-person, .member-contact, .representative, [itemprop="employee"])
-  for (const block of ownedEls) {
+  for (let bi = 0; bi < ownedEls.length; bi += 1) {
+    if (checkBudget && (bi & 63) === 0) checkBudget();
+    const block = ownedEls[bi]!;
     const bCls = block.getAttribute('class');
     const isPersonBlock =
       (bCls && PERSON_BLOCK_CLASS_RE.test(bCls)) ||
@@ -2109,9 +2002,12 @@ export function extractDirectoryCardContacts(
   if (explicitContacts.length === 0) {
     let pendingName: { text: string; container: Element } | undefined;
     let pendingRole: string | undefined;
-    for (const label of ownedEls) {
+    for (let li = 0; li < ownedEls.length; li += 1) {
+      if (checkBudget && (li & 63) === 0) checkBudget();
+      const label = ownedEls[li]!;
       if (!CONTACT_LABEL_TAGS.has(label.localName) || label === nameSource) continue;
       if (label.firstElementChild?.nextElementSibling) continue;
+      if (!isCompactContactElement(label, 128, 16)) continue;
       const labelText = foldLabelForMatch((label.textContent ?? '').replace(/\s+/gu, ' ').trim());
       if (!labelText || labelText.length > 36) continue;
       if (!pendingName && PERSON_LABEL_RE.test(labelText)) {
@@ -2128,7 +2024,7 @@ export function extractDirectoryCardContacts(
 
   let lazyCardLines: string | undefined;
   const getCardLines = () => {
-    if (lazyCardLines === undefined) lazyCardLines = buildCardTextForLabeledLines(node, cardHasCfEmail, owned);
+    if (lazyCardLines === undefined) lazyCardLines = buildCardTextForLabeledLines(node, cardHasCfEmail, owned, false, checkBudget);
     return lazyCardLines;
   };
   let lazyFoldedLines: string | undefined;
@@ -2160,7 +2056,7 @@ export function extractDirectoryCardContacts(
   let lazyUnlabeledLines: string[] | undefined;
   const getUnlabeledLines = () => {
     if (lazyUnlabeledLines === undefined) {
-      lazyUnlabeledLines = buildCardTextForLabeledLines(node, cardHasCfEmail, owned, true)
+      lazyUnlabeledLines = buildCardTextForLabeledLines(node, cardHasCfEmail, owned, true, checkBudget)
         .split('\n')
         .map((line) => line.replace(/\s+/gu, ' ').trim())
         .filter(Boolean);
@@ -2172,7 +2068,7 @@ export function extractDirectoryCardContacts(
   const ownedAnchors: readonly Element[] =
     options.ownedAnchors ?? ownedEls.filter((el) => el.localName === 'a' && el.hasAttribute('href'));
 
-  // 2) Collect all card emails (visible text preferred over mistyped mailto: href when visible text is a valid email)
+  // 2) Collect all card emails (both visible email text and mailto: href when distinct, per Rule 1)
   const emails: string[] = [];
   const seenEmails = new Set<string>();
   const pushEmail = (candidate: string | undefined) => {
@@ -2182,10 +2078,12 @@ export function extractDirectoryCardContacts(
     }
   };
 
-  for (const anchor of ownedAnchors) {
+  for (let ai = 0; ai < ownedAnchors.length; ai += 1) {
+    if (checkBudget && (ai & 31) === 0) checkBudget();
+    const anchor = ownedAnchors[ai]!;
     const rawHref = (anchor.getAttribute('href') ?? '').trim().replace(/^["']+|["']+$/gu, '');
-    const href = decodeEmailHtmlEntities(rawHref).replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '');
-    const cfDecoded = extractCloudflareEmailFromElement(anchor);
+    const href = decodeHtmlEntities(rawHref).replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '');
+    const cfDecoded = decodeCfEmailElement(anchor);
     if (cfDecoded) {
       pushEmail(cleanCandidateEmail(cfDecoded, secretariat));
       continue;
@@ -2199,21 +2097,33 @@ export function extractDirectoryCardContacts(
 
     const visibleText = (anchor.textContent ?? '').replace(/\s+/gu, ' ').trim();
     const visibleEmails = extractEmailsFromText(visibleText, secretariat);
-    if (visibleEmails.length > 0) {
-      for (const e of visibleEmails) pushEmail(e);
-    } else {
+    for (const e of visibleEmails) pushEmail(e);
+    if (isMailto) {
       pushEmail(cleanCandidateEmail(href, secretariat));
     }
   }
 
-  // 2a) Owned Cloudflare [data-cfemail] elements, RTL-obfuscated emails, and zero-width-character obfuscated emails
-  for (const el of ownedEls) {
+  // 2a) Shared read-only DOM deobfuscation (CF, TYPO3 data-mailto-token, EAE/EEB, Joomla, SpamSpan, RTL, inline hidden decoys, data-* attrs, CSS pseudo) + per-token soft-hyphen recovery
+  const domDeobfCtx =
+    options.domDeobfCtx ??
+    (node.ownerDocument ? buildDomDeobfuscationContext(node.ownerDocument) : undefined);
+  if (domDeobfCtx && ownedEls.length > 0) {
+    for (const email of extractObfuscatedEmailsFromElementsReadOnly(ownedEls, domDeobfCtx, {
+      cap: 60,
+      emailOpts: { rejectWwwHost: true },
+      allowedElement: owned,
+      checkBudget,
+    })) {
+      pushEmail(cleanCandidateEmail(email, secretariat));
+    }
+  }
+  for (let ei = 0; ei < ownedEls.length; ei += 1) {
+    if (checkBudget && (ei & 63) === 0) checkBudget();
+    const el = ownedEls[ei]!;
     if (el.hasAttribute('data-cfemail')) {
-      const cfDecoded = extractCloudflareEmailFromElement(el);
+      const cfDecoded = decodeCfEmail(el.getAttribute('data-cfemail') ?? '');
       if (cfDecoded) pushEmail(cleanCandidateEmail(cfDecoded, secretariat));
     }
-    const rtlEmail = extractRtlObfuscatedEmail(el, secretariat);
-    if (rtlEmail) pushEmail(rtlEmail);
     if (!el.firstElementChild) {
       const leafText = el.textContent ?? '';
       if (leafText.includes('@') && /[\u00AD\u200B-\u200D\uFEFF]/u.test(leafText)) {
@@ -2227,10 +2137,10 @@ export function extractDirectoryCardContacts(
     }
   }
 
-  // Table email column (when row has no colspan misalignment)
+  // Table email column & combined contact column (when row has no colspan misalignment)
   if (tableHeaders.length > 0) {
     tableHeaders.forEach((h, idx) => {
-      if (!EMAIL_LABEL_RE.test(h)) return;
+      if (!EMAIL_LABEL_RE.test(h) && !COMBINED_CONTACT_COL_RE.test(h)) return;
       const cell = rowCells[idx];
       if (!cell || !owned(cell)) return;
       for (const e of extractEmailsFromText(cell.textContent ?? '', secretariat)) pushEmail(e);
@@ -2238,11 +2148,15 @@ export function extractDirectoryCardContacts(
   }
 
   // Labeled email rows / inline text (catches plain-text & locally-obfuscated emails without <a href="mailto:">)
-  for (const label of ownedEls) {
+  for (let li = 0; li < ownedEls.length; li += 1) {
+    if (checkBudget && (li & 63) === 0) checkBudget();
+    const label = ownedEls[li]!;
     const cls = label.getAttribute('class');
     const isMailContainer = Boolean(cls && MAIL_BOX_CLASS_RE.test(cls));
     if (!CONTACT_LABEL_TAGS.has(label.localName) && !isMailContainer) continue;
-    const rawTxt = (label.textContent ?? '').replace(/\s+/gu, ' ').trim();
+    if (label.firstElementChild?.nextElementSibling && !isMailContainer) continue;
+    if (!isCompactContactElement(label, 512, 48)) continue;
+    const rawTxt = buildCardTextForLabeledLines(label, cardHasCfEmail, owned, false, checkBudget).replace(/\s+/gu, ' ').trim();
     const foldedTxt = foldLabelForMatch(rawTxt);
     if (EMAIL_LABEL_RE.test(foldedTxt)) {
       const val = readLabelValueText(label, node, owned);
@@ -2312,9 +2226,12 @@ export function extractDirectoryCardContacts(
 
     // 1b-ii) Tagged role-as-label key-value pairs (<dt>CEO</dt><dd>Name</dd>, <strong>Président:</strong> Name)
     if (explicitContacts.length === 0) {
-      for (const label of ownedEls) {
+      for (let li = 0; li < ownedEls.length; li += 1) {
+        if (checkBudget && (li & 63) === 0) checkBudget();
+        const label = ownedEls[li]!;
         if (!CONTACT_LABEL_TAGS.has(label.localName) || label === nameSource) continue;
         if (label.firstElementChild?.nextElementSibling) continue;
+        if (!isCompactContactElement(label, 128, 16)) continue;
         const rawLabel = (label.textContent ?? '').replace(/\s+/gu, ' ').trim();
         if (!rawLabel || rawLabel.length > 50) continue;
         const cleanLabel = rawLabel.replace(/[:\-–—\s]+$/u, '').trim();
@@ -2367,13 +2284,28 @@ export function extractDirectoryCardContacts(
     }
   }
 
-  // 3b) Table phone column
+  // 3b) Table phone column & combined contact column (extract unlabeled non-Fax phones inside Kontakt / Contact cells)
   if (tableHeaders.length > 0) {
     tableHeaders.forEach((h, idx) => {
-      if (FAX_LABEL_RE.test(h) || !PHONE_LABEL_RE.test(h)) return;
+      if (FAX_LABEL_RE.test(h)) return;
+      const isPhoneCol = PHONE_LABEL_RE.test(h);
+      const isCombinedCol = !isPhoneCol && COMBINED_CONTACT_COL_RE.test(h);
+      if (!isPhoneCol && !isCombinedCol) return;
       const cell = rowCells[idx];
       if (!cell || !owned(cell)) return;
-      for (const ph of parsePhoneField(cell.textContent ?? '', true, secretariat)) pushPhone(ph);
+      if (isPhoneCol) {
+        for (const ph of parsePhoneField(cell.textContent ?? '', true, secretariat)) pushPhone(ph);
+      } else {
+        const cellLines = buildCardTextForLabeledLines(cell, cardHasCfEmail, owned, false, checkBudget)
+          .split('\n')
+          .map((l) => l.replace(/\s+/gu, ' ').trim())
+          .filter(Boolean);
+        for (const line of cellLines) {
+          if (FAX_LABEL_RE.test(line) || /@|https?:\/\/|www\./iu.test(line)) continue;
+          if (!/\d{3}/u.test(line)) continue;
+          for (const ph of parsePhoneField(line, true, secretariat)) pushPhone(ph);
+        }
+      }
     });
   }
 
@@ -2393,8 +2325,11 @@ export function extractDirectoryCardContacts(
   }
 
   // 3d) Labeled phone elements & inline labeled lines ("Tel: ...", "Telefon: ...", within owned scope)
-  for (const label of ownedEls) {
+  for (let li = 0; li < ownedEls.length; li += 1) {
+    if (checkBudget && (li & 63) === 0) checkBudget();
+    const label = ownedEls[li]!;
     if (!CONTACT_LABEL_TAGS.has(label.localName) || label.firstElementChild?.nextElementSibling) continue;
+    if (!isCompactContactElement(label, 128, 16)) continue;
     if (isFaxContext(label, node)) continue;
     const txt = foldLabelForMatch((label.textContent ?? '').replace(/\s+/gu, ' ').trim());
     if (PHONE_LABEL_RE.test(txt)) {
@@ -2402,7 +2337,7 @@ export function extractDirectoryCardContacts(
       if (val) for (const ph of parsePhoneField(val, true, secretariat)) pushPhone(ph);
     }
   }
-  if (/(?:phone|tel|t[ée]l|gsm|cep|mobil|switchboard|santral|fone)[^\n:]{0,12}[:.\-–—]/iu.test(getFoldedLines())) {
+  if (/(?:phone|tel|t[ée]l|gsm|cep|mobil|switchboard|santral|fone|secondary|toll\s*-?\s*free)[^\n:]{0,12}[:.\-–—]/iu.test(getFoldedLines())) {
     INLINE_PHONE_LINE_RE.lastIndex = 0;
     for (const m of getCardLines().matchAll(INLINE_PHONE_LINE_RE)) {
       for (const ph of parsePhoneField(m[1]!, true, secretariat)) pushPhone(ph);
@@ -2443,10 +2378,15 @@ export function extractDirectoryCardContacts(
 
     // 3e-iii) Contact-details block sandwiched bare name (between company line and street/postcode line, guarded by common given name)
     if (explicitContacts.length === 0) {
-      for (const el of ownedEls) {
+      for (let oi = 0; oi < ownedEls.length; oi += 1) {
+        if (checkBudget && (oi & 31) === 0) checkBudget();
+        const el = ownedEls[oi]!;
         const tag = el.localName;
         if (tag !== 'p' && tag !== 'div' && tag !== 'li' && tag !== 'dd' && tag !== 'td') continue;
-        const blockLines = buildCardTextForLabeledLines(el, cardHasCfEmail, owned, true)
+        // Skip deep single-child wrappers and oversized subtrees in O(1) so pathological nesting never explodes
+        if (tag === 'div' && el.children.length === 1 && el.firstElementChild?.localName === 'div') continue;
+        if (!isCompactContactElement(el, 600, 64)) continue;
+        const blockLines = buildCardTextForLabeledLines(el, cardHasCfEmail, owned, true, checkBudget)
           .split('\n')
           .map((l) => l.replace(/\s+/gu, ' ').trim())
           .filter(Boolean);

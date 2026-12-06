@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 import { getDomain } from 'tldts';
 import { publicEvidenceSourceUrl } from '../adapters/page-evidence-blocks';
 import { directoryContentScope, directoryMemberNodes } from './directory-member-groups';
+import { normalizeCountryValue } from './company-normalization';
 import { directoryCardCountry } from './directory-card-country';
+import { buildDomDeobfuscationContext } from './email-deobfuscation';
 import { findAssociationDirectoryByDomain } from './association-directory-catalog';
 import { validCompanyName } from './raw-source-provider-schema';
 import { isContactFreeText } from './raw-source-provider-normalizer';
@@ -99,11 +101,13 @@ function isStructuralTitle(el: Element) {
     NAME_MARKER_CLASSES.some(token => el.classList.contains(token));
 }
 const CATEGORY_TITLES = /^(?:(?:all|our) )?(?:distributors?|manufacturers?|suppliers?|service providers?|member categories|membership categories|categor(?:y|ies)|products? (?:and|&) services|directory|members|description|address|adresse|adres|endere[cç]o|contact(?: details| person)?|contato|representative|web ?site|webseite|web|url|homepage|ansprechpartner|über uns|about|phone|tel\.?|telephone|telefone?|telefoon|mob(?:ile|\.)?|fax|e-?mail|location|country|city|state|regions?|postcode|postal code|headquarters|products?|services?|sectors?|setor|industr(?:y|ies)|branche|kategorie|categorie|categoria|profile|overview|member(?:ship)? (?:type|level|tier|status)|type|role|brands?|capabilities|activities|specialt(?:y|ies)|(?:full|associate|affiliate|ordinary|honorary|network|industry|corporate|partner|gold|silver|bronze|platinum) (?:members?|partners?|associates?))$/iu;
-const WEBSITE_LABEL = /^(?:(?:visit|view|open|go to) (?:(?:the|our|their) )?(?:web ?site|site|homepage|webpage)|(?:company |official )?(?:web ?site|webseite|homepage|site web|sitio web)|zur web(?:site|seite)|webseite besuchen|visitar (?:o )?site|visite o site|acessar (?:o )?site|acesse o site|bezoek (?:de )?website|naar (?:de )?website|bekijk (?:de )?website|visiter le site|visitar (?:el )?sitio(?: web)?)$/iu;
+const WEBSITE_LABEL = /^(?:(?:visit|view|open|go to) (?:(?:the|our|their) )?(?:web ?site|site|homepage|webpage)|(?:company |official )?(?:web ?site|webseite|homepage|site web|sitio web)|zur (?:\d+\.?\s+)?web(?:site|seite)|webseite besuchen|visitar (?:o )?site|visite o site|acessar (?:o )?site|acesse o site|bezoek (?:de )?website|naar (?:de )?website|bekijk (?:de )?website|visiter le site|visitar (?:el )?sitio(?: web)?)$/iu;
 const TIER_SOLO = String.raw`(?:premium|gold|silver|bronze|platinum|diamond|vip|accredited|certified|verified|honorary|associate|affiliate|goud|zilver|platina|brons|ouro|prata|altın|gümüş|platin)`;
 const TIER_MOD = String.raw`(?:${TIER_SOLO}|titanium|elite|plus|pro|basic|standard|essential|core|principal|premier|featured|founding|founder|charter|flagship|key|lead|leading|major|senior|registered|approved|official|corporate|institutional|individual|academic|ordinary|full|network|industry|strategic|global|national|regional|kern|hoofd|diamante|mantenedor|fundador|kurumsal)`;
 const TIER_ROLE = String.raw`(?:members?|partners?|sponsors?|supporters?|patrons?|all(?:y|ies)|contributors?|associates?|affiliates?|mitglied(?:er)?|fördermitglied(?:er)?|hauptmitglied(?:er)?|premiummitglied(?:er)?|kernlid|lid|leden|hoofdsponsors?|membres?|partenaires?|commanditaires?|miembros?|socios?|sócios?|associad[oa]s?|parceiros?|patrocinador(?:es)?|üye(?:ler|si)?|destekçi(?:ler)?)`;
-const TIER_BADGE = new RegExp(String.raw`^(?:${TIER_SOLO}|${TIER_ROLE}|${TIER_MOD}[\s/-]+${TIER_ROLE}|${TIER_ROLE}[\s/-]+${TIER_MOD}|(?:tier|level|stufe|nivel|nível)[\s/-]*(?:\d+|[ivx]+|[a-d]))$`, 'iu');
+// Standalone singular "Ally" can be a legitimate brand/company name (e.g. Ally Financial); keep "Allies" and modified "<tier> ally" rejected.
+const TIER_ROLE_SOLO = String.raw`(?:members?|partners?|sponsors?|supporters?|patrons?|allies|contributors?|associates?|affiliates?|mitglied(?:er)?|fördermitglied(?:er)?|hauptmitglied(?:er)?|premiummitglied(?:er)?|kernlid|lid|leden|hoofdsponsors?|membres?|partenaires?|commanditaires?|miembros?|socios?|sócios?|associad[oa]s?|parceiros?|patrocinador(?:es)?|üye(?:ler|si)?|destekçi(?:ler)?)`;
+const TIER_BADGE = new RegExp(String.raw`^(?:${TIER_SOLO}|${TIER_ROLE_SOLO}|${TIER_MOD}[\s/-]+${TIER_ROLE}|${TIER_ROLE}[\s/-]+${TIER_MOD}|(?:tier|level|stufe|nivel|nível)[\s/-]*(?:\d+|[ivx]+|[a-d]))$`, 'iu');
 // Buttons and action links ("Ver Email", "Call", "Ver mais") are never a company's name.
 const CTA_LABEL = new RegExp(String.raw`^(?:(?:view|see|show|send|open|get|ver|mostrar|enviar|abrir|acessar|voir|envoyer|afficher|zeigen|anzeigen|senden|bekijk|toon|stuur|g[öo]r|g[öo]ster|g[öo]nder)\s+(?:(?:an?|the|o|a|el|la|le|un|une|die|der|das|de|het|een|our|nosso|nuestro|notre)\s+)?)?` +
   String.raw`(?:e-?mails?|mail|correo(?:\s+electr[óo]nico)?|courriel|e-?posta|phones?(?:\s+number)?|telephone|tel\.?|telefone|tel[ée]fono|t[ée]l[ée]phone|telefon(?:nummer)?|telefoon(?:nummer)?|numbers?|n[uú]mero|contacts?|contato|contacto|kontakt|profiles?|perfil|profil|detail[s]?|detalhes|detalles|d[ée]tails?|more|mais|m[aá]s|plus|mehr|meer|messages?|mensagem|mensaje|nachricht|bericht|mesaj|site|sitio|map|mapa|karte|kaart|carte|directions|route|whatsapp|linkedin|facebook|instagram|x|twitter)` +
@@ -128,6 +132,8 @@ export const DIRECTORY_CARD_INSPECTION_BUDGET_MS = 4_000;
 // Separate budget for in-card contact & address extraction after recognition completes;
 // exceeding it skips remaining card details without discarding recognised cards.
 export const DIRECTORY_CARD_DETAIL_BUDGET_MS = 2_000;
+// Per-card ceiling inside Stage 2 so one slow/pathological card cannot starve later cards.
+export const DIRECTORY_CARD_SINGLE_DETAIL_BUDGET_MS = 250;
 const LEGAL_FORM = /\b(?:inc|ltd|limited|llc|llp|plc|corp(?:oration)?|co|company|gmbh|ag|se|kg|mbh|ug|e\.?\s?v|b\.?\s?v|n\.?\s?v|s\.?\s?a|s\.?\s?l|s\.?\s?r\.?\s?l|s\.?\s?p\.?\s?a|sas|sarl|oy|ab|as|a\/s|aps|pty|ltda|eireli|me|a\.?\s?ş|ltd\.?\s?şti)\.?$/iu;
 const FOREIGN_ENTITY_HEADING_RE =
   /^(?:parent\s+(?:company|organisation|organization|firm|group)|ultimate\s+parent|holding\s+company|subsidiar(?:y|ies)|sister\s+company|group\s+compan(?:y|ies)|affiliated?\s+(?:company|companies|with)|partner(?:\s+company|\s+organisation|\s+organization)?s?|sponsored\s+by|represented\s+by|(?:exclusive\s+(?:[\p{L}]+\s+){0,2})?(?:distributor|agent|representative|dealer|reseller|stockist|importer)\s+for|supplier\s+to|(?:general)?vertretung\s+f[üu]r|vertrieb\s+f[üu]r|repr[ée]sentant(?:\s+exclusif)?\s+(?:de|du|d'|pour)|distributeur(?:\s+exclusif)?\s+(?:de|du|d'|pour)|distributore(?:\s+esclusivo)?\s+(?:di|per)|rappresentante(?:\s+esclusivo)?\s+(?:di|per)|distribuidor(?:\s+exclusivo)?\s+(?:de|para)|on\s+behalf\s+of|issued\s+by|prepared\s+by|distributed\s+by|press\s+(?:contact|enquiries|inquiries|office|release)|media\s+(?:contact|enquiries|inquiries|relations)|pr\s+(?:agency|contact|enquiries)|muttergesellschaft|tochtergesellschaft|partnerunternehmen)(?:\b|\s*[:\-–—])/iu;
@@ -135,6 +141,18 @@ const FOREIGN_ENTITY_INLINE_PREFIX_RE =
   /^(?:(?:on\s+behalf\s+of|issued\s+by|prepared\s+by|distributed\s+by|parent\s+company|subsidiary)\s*[:\-–—]\s*|(?:exclusive\s+(?:[\p{L}]+\s+){0,2})?(?:agent|distributor|representative|dealer|reseller|stockist|importer)\s+for\s+|supplier\s+to\s+|(?:general)?vertretung\s+f[üu]r\s+|vertrieb\s+f[üu]r\s+|repr[ée]sentant(?:\s+exclusif)?\s+(?:de|du|d'|pour)\s+|distributeur(?:\s+exclusif)?\s+(?:de|du|d'|pour)\s+|distributore(?:\s+esclusivo)?\s+(?:di|per)\s+|rappresentante(?:\s+esclusivo)?\s+(?:di|per)\s+|distribuidor(?:\s+exclusivo)?\s+(?:de|para)\s+)([^,.\n]{3,80})/iu;
 
 class InspectionBudgetExceeded extends Error {}
+class DetailBudgetExceeded extends Error {}
+
+/** Match a non-link location subheading like "Sakarya / Türkiye" so it is not mistaken for a second company title. */
+function isLocationSlashHeading(text: string): boolean {
+  const m = /^([\p{L}][\p{L}\s.'’-]{1,36}?)\s*\/\s*([\p{L}\s]{3,24})$/u.exec(text.trim());
+  if (!m) return false;
+  const left = m[1]!.trim();
+  const right = m[2]!.trim();
+  if (LEGAL_FORM.test(left) || left.split(/\s+/u).length > 3) return false;
+  if (/^(?:t[üu]rkiye|turkey|turkiye)$/iu.test(right)) return true;
+  return Boolean(normalizeCountryValue(right));
+}
 const SLUG = /^[\p{Ll}\p{N}]+(?:[-_][\p{Ll}\p{N}]+)+$/u;
 
 type DetailContext = {
@@ -300,6 +318,7 @@ export function inspectDirectoryListing(
   hintFor: HintFor,
   budgetMs = DIRECTORY_CARD_INSPECTION_BUDGET_MS,
   detailBudgetMs = DIRECTORY_CARD_DETAIL_BUDGET_MS,
+  singleCardDetailBudgetMs = DIRECTORY_CARD_SINGLE_DETAIL_BUDGET_MS,
 ): DirectoryListingEvidence {
   const page = new URL(pageUrl);
   const sourceDomain = normalizeDomain(pageUrl) ?? '';
@@ -441,7 +460,14 @@ export function inspectDirectoryListing(
       }
       return (img && imageCompanyName(img)) || '';
     };
-    const headings = [...node.querySelectorAll(TITLE)].filter(el => (checkBudget(), owned(el)) && !dialogs.has(el) && validName(labelOf(el)));
+    const headings = [...node.querySelectorAll(TITLE)].filter(el => {
+      checkBudget();
+      if (!owned(el) || dialogs.has(el)) return false;
+      const lbl = labelOf(el);
+      if (!validName(lbl)) return false;
+      if (!el.querySelector('a[href]') && isLocationSlashHeading(lbl)) return false;
+      return true;
+    });
     // Prefer explicit card titles. Later headings often label the products or contact section.
     const titleSelector = NAME_MARKER + ',.card-header > strong';
     const explicitHeading = headings.find(el => el.matches(titleSelector));
@@ -551,7 +577,18 @@ export function inspectDirectoryListing(
       if (names(NAME_MARKER).some(key => key !== nameKey)) return true;
       // Same-shaped siblings (columns) whose link side does not restate this name.
       if (shapeOf(split.a) !== shapeOf(split.b) || names(TITLE).includes(nameKey)) return false;
-      return inBranch('img').length > 0 || !onlyLinkField(split.a, anchor);
+      if (inBranch('img').length > 0) return true;
+      if (onlyLinkField(split.a, anchor)) return false;
+      // A sibling section explicitly headed as a contact block ("Contact", "Kontakt", ...) with no other
+      // company name, no images, and a single external link belongs to this card (e.g. Elementor containers).
+      const nonActionLinks = [...split.a.querySelectorAll('a[href]')].filter(a => owned(a) && !ACTION_LINK.test(a.getAttribute('href') ?? ''));
+      const branchHeadings = [...split.a.querySelectorAll('h1,h2,h3,h4,h5,h6')].filter(owned);
+      if (nonActionLinks.length === 1 && nonActionLinks[0] === anchor &&
+          branchHeadings.length === 1 && names(TITLE).length === 0 &&
+          /^(?:contact(?: details)?|kontakt(?:daten)?|ileti[şs]im|contato|contacto|coordonn[ée]es)$/iu.test(spacedText(branchHeadings[0]!))) {
+        return false;
+      }
+      return true;
     };
     const links = new Map<string, { url: string; href: string; basis: 'label' | 'company_name' }>();
     let websiteRejection: DirectoryCardEvidence['websiteRejection'] =
@@ -694,17 +731,20 @@ export function inspectDirectoryListing(
       .map(directoryNameKey).filter(key => !cardNames.has(key))).size;
     const next = document.querySelector('a[rel~="next"][href]');
     const candidate = next ? URL.parse(hintFor(next)?.targetUrl ?? '') : null;
+    const unresolvedCandidates = candidates.filter(node => {
+      if (identified.has(node)) return false;
+      const heading = node.querySelector('.card-title,h1,h2,h3,h4,h5,h6');
+      if (heading && isDirectoryCardNoiseEntry({ name: (heading.textContent ?? '').replace(/^the\s+/iu, ''), sourceDirectoryDomain: sourceDomain })) return false;
+      if (node.localName === 'li' && !!node.querySelector('ul,ol') &&
+        ![...node.querySelectorAll('a[href]')].some(a => a.closest('li') === node)) return false;
+      return true;
+    });
     listingResult = {
       version: DIRECTORY_LISTING_SCHEMA,
       pageDigest,
       cards,
-      complete: cards.length >= 2 && candidates.every(node => {
-        if (identified.has(node)) return true;
-        const heading = node.querySelector('.card-title,h1,h2,h3,h4,h5,h6');
-        if (heading && isDirectoryCardNoiseEntry({ name: (heading.textContent ?? '').replace(/^the\s+/iu, ''), sourceDirectoryDomain: sourceDomain })) return true;
-        return node.localName === 'li' && !!node.querySelector('ul,ol') &&
-          ![...node.querySelectorAll('a[href]')].some(a => a.closest('li') === node);
-      }),
+      // A single abnormal unresolved card in a multi-card directory (>=10 recognised cards) should not drag down the entire page.
+      complete: cards.length >= 2 && (unresolvedCandidates.length === 0 || (cards.length >= 10 && unresolvedCandidates.length === 1)),
       ...(candidate?.origin === page.origin && candidate.href !== page.href ? { nextUrl: candidate.href } : {}),
       coverage: { ...listingCoverage(cards, boundDomains),
         ...countUnnamed(candidates.filter(node => !identified.has(node))), ...(strayNamed ? { strayNamed } : {}) },
@@ -717,18 +757,25 @@ export function inspectDirectoryListing(
     };
   }
 
-  // Stage 2: Extract in-card contacts & addresses under an independent time budget so
-  // detail extraction can never consume the 4s recognition budget or cause legacy fallback.
+  // Stage 2: Extract in-card contacts & addresses under an independent time budget (with a per-card ceiling)
+  // so detail extraction can never consume the 4s recognition budget and one slow card cannot starve later cards.
   if (memberContactAddress && detailTargets.length > 0) {
     const detailStopAt = Date.now() + detailBudgetMs;
     const secretariatContacts = extractSecretariatContactExclusions(elements, pageUrl);
     const secretariatAddresses = extractSecretariatAddressFingerprints(elements);
     const tableHeadersCache = new WeakMap<Element, readonly string[]>();
+    const domDeobfCtx = buildDomDeobfuscationContext(document);
 
     const isPersonOrAddrContainer = (m: Element) =>
       !!m.closest('[itemprop="employee"],[itemtype$="/Person"],[itemprop="address"],[itemtype$="/PostalAddress"],.person,.contact-person,.member-contact,.representative,address');
 
-    const isForeignSubtreeInCard = (root: Element, el: Element, ctx: DetailContext, foreignCells?: Set<Element>): boolean => {
+    const isForeignSubtreeInCard = (
+      root: Element,
+      el: Element,
+      ctx: DetailContext,
+      foreignCells?: Set<Element>,
+      nameAncestors?: Map<Element, Element>,
+    ): boolean => {
       const { owned, nameSource, boundSiteDomain, nameKey, labelOf } = ctx;
       if (el === root || (nameSource && (el === nameSource || el.contains(nameSource)))) return false;
       if (foreignCells?.has(el)) return true;
@@ -758,6 +805,7 @@ export function inspectDirectoryListing(
           if (!rawHeading) continue;
           if (FOREIGN_ENTITY_HEADING_RE.test(rawHeading)) return true;
           if (!isStructuralTitle(child) || isPersonOrAddrContainer(child)) continue;
+          if (!child.querySelector('a[href]') && isLocationSlashHeading(rawHeading)) continue;
           const strippedColon = rawHeading.includes(':') ? rawHeading.replace(/^[^:]{2,32}:\s*/u, '').trim() : rawHeading;
           const otherCo = validName(rawHeading) ?? (strippedColon !== rawHeading ? validName(strippedColon) : undefined);
           if (otherCo && directoryNameKey(otherCo) !== nameKey) {
@@ -769,15 +817,17 @@ export function inspectDirectoryListing(
       }
 
       if (dialogs.has(el) || el.classList.contains('modal') || el.getAttribute('role') === 'dialog') return false;
-      const split = nameSource && branchesUnder(root, el, nameSource);
-      if (split && split.a === el) {
+      // O(1) equivalent of `branchesUnder(root, el, nameSource)` when `split.a === el`:
+      // `el` is a sibling branch of the path from `nameSource` up to `root`.
+      const peerOnNamePath = el.parentElement ? nameAncestors?.get(el.parentElement) : undefined;
+      if (peerOnNamePath && peerOnNamePath !== el) {
         const branchNameMarkers = [...(el.matches(NAME_MARKER) ? [el] : []), ...el.querySelectorAll(NAME_MARKER)]
           .filter(m => owned(m) && !isPersonOrAddrContainer(m))
           .map(m => validName(labelOf(m)))
           .filter((v): v is string => !!v)
           .map(directoryNameKey);
         if (branchNameMarkers.some(k => k !== nameKey)) return true;
-        if (shapeOf(split.a) === shapeOf(split.b)) {
+        if (shapeOf(el) === shapeOf(peerOnNamePath)) {
           const branchTitles = [...(isTitle(el) ? [el] : []), ...el.querySelectorAll(TITLE)]
             .filter(owned)
             .map(m => validName(labelOf(m)))
@@ -802,14 +852,22 @@ export function inspectDirectoryListing(
       return false;
     };
 
-    const collectSameMemberElements = (root: Element, ctx: DetailContext) => {
+    const collectSameMemberElements = (root: Element, ctx: DetailContext, checkCardBudget: () => void) => {
       const acc: Element[] = [];
       const rootIsLi = root.localName === 'li';
       const foreignCells = ctx.tableRow
         ? new Set(ctx.cells.filter((_, idx) => /\b(?:parent|subsidiar|affiliate|partner|sponsor)\b/iu.test(ctx.headers[idx]?.textContent?.trim() ?? '')))
         : undefined;
+      const nameAncestors = new Map<Element, Element>();
+      if (ctx.nameSource) {
+        for (let child: Element = ctx.nameSource; child !== root && child.parentElement; child = child.parentElement) {
+          nameAncestors.set(child.parentElement, child);
+        }
+      }
+      let visited = 0;
       const walk = (cur: Element, inNestedLi: boolean) => {
         for (let c = cur.firstElementChild; c; c = c.nextElementSibling) {
+          if ((++visited & 63) === 0) checkCardBudget();
           const t = c.localName;
           if (t === 'script' || t === 'style' || t === 'noscript' || t === 'template') continue;
           if (excluded.has(c) || memberSetForDetails.has(c)) continue;
@@ -818,7 +876,7 @@ export function inspectDirectoryListing(
             const cls = c.getAttribute('class');
             if (cls && cls.includes('member-card') && c.classList.contains('member-card')) continue;
           }
-          if (isForeignSubtreeInCard(root, c, ctx, foreignCells)) continue;
+          if (isForeignSubtreeInCard(root, c, ctx, foreignCells, nameAncestors)) continue;
           if (rootIsLi && (inNestedLi || t === 'li')) {
             if (t === 'a' && c.hasAttribute('href') && ctx.owned(c)) acc.push(c);
             walk(c, true);
@@ -835,12 +893,18 @@ export function inspectDirectoryListing(
     for (const target of detailTargets) {
       const ctx = target.detailContext;
       if (!ctx || ctx.multiCompanyRow) continue;
-      if (Date.now() > detailStopAt) {
+      const now = Date.now();
+      if (now > detailStopAt) {
         target.card.detailRejection = 'detail.budget_exceeded';
         continue;
       }
+      const cardStopAt = Math.min(detailStopAt, now + singleCardDetailBudgetMs);
+      const checkCardBudget = () => {
+        if (Date.now() > cardStopAt) throw new DetailBudgetExceeded();
+      };
       try {
-        const ownedElements = collectSameMemberElements(target.node, ctx);
+        const ownedElements = collectSameMemberElements(target.node, ctx, checkCardBudget);
+        checkCardBudget();
         const sameMemberSet = new Set<Element>(ownedElements);
         const isSameMember = (el: Element) => el === target.node || sameMemberSet.has(el);
         const sameMemberAnchors = ctx.ownedAnchors.filter(a => a === target.node || a === target.node.parentElement || sameMemberSet.has(a));
@@ -854,7 +918,10 @@ export function inspectDirectoryListing(
           nameSource: ctx.nameSource,
           secretariat: secretariatContacts,
           tableHeadersCache,
+          domDeobfCtx,
+          checkBudget: checkCardBudget,
         });
+        checkCardBudget();
         const extractedAddress = extractDirectoryCardAddress({
           node: target.node,
           pageUrl,
@@ -866,14 +933,19 @@ export function inspectDirectoryListing(
           catalogSingleCountry,
           secretariatFingerprints: secretariatAddresses,
           tableHeadersCache,
+          checkBudget: checkCardBudget,
         });
         if (extractedContacts.detailUrl) target.card.detailUrl = extractedContacts.detailUrl;
         if (extractedAddress) target.card.address = extractedAddress;
         if (extractedContacts.contacts.length) target.card.contacts = extractedContacts.contacts;
         if (extractedContacts.channels.length) target.card.channels = extractedContacts.channels;
         if (extractedContacts.rejection) target.card.detailRejection = extractedContacts.rejection;
-      } catch {
-        target.card.detailRejection = 'detail.extraction_error';
+      } catch (error) {
+        if (error instanceof DetailBudgetExceeded) {
+          target.card.detailRejection = 'detail.budget_exceeded';
+        } else {
+          target.card.detailRejection = 'detail.extraction_error';
+        }
       }
     }
   }

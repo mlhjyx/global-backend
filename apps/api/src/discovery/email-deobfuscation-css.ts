@@ -37,6 +37,7 @@ import {
   PLAIN_EMAIL_RE,
   reverseCodePoints,
   toSafeHrefEmail,
+  type NormalizeEmailOptions,
 } from './email-deobfuscation-primitives';
 
 const MAX_STYLE_BLOCKS = 64;
@@ -553,12 +554,15 @@ interface InlineRunDecoySeg {
 
 type InlineRunSegment = InlineRunTextSeg | InlineRunDecoySeg;
 
-function findValidEmailSpans(text: string): Array<{ start: number; end: number; email: string }> {
+function findValidEmailSpans(
+  text: string,
+  emailOpts: NormalizeEmailOptions = VALID_EMAIL_OPTS,
+): Array<{ start: number; end: number; email: string }> {
   const spans: Array<{ start: number; end: number; email: string }> = [];
   if (!text.includes('@')) return spans;
   PLAIN_EMAIL_RE.lastIndex = 0;
   for (const m of text.matchAll(PLAIN_EMAIL_RE)) {
-    const email = normalizeCandidateEmail(m[0], VALID_EMAIL_OPTS);
+    const email = normalizeCandidateEmail(m[0], emailOpts);
     if (!email || isTelemetryOrHexEmail(email)) continue;
     const start = m.index ?? 0;
     spans.push({ start, end: start + m[0].length, email });
@@ -1123,6 +1127,357 @@ export function restoreCssAndDomEmailsInContainer(
   }
 
   return restored;
+}
+
+function readTextSkippingHiddenDecoys(
+  root: Element,
+  hiddenClasses: ReadonlySet<string>,
+  maxChars = 512,
+): string {
+  const parts: string[] = [];
+  let len = 0;
+  const walk = (parent: Node, depth: number) => {
+    if (depth > 20 || len > maxChars) return;
+    for (let child = parent.firstChild; child; child = child.nextSibling) {
+      if (len > maxChars) return;
+      if (child.nodeType === 3) {
+        const v = child.nodeValue ?? '';
+        if (v) {
+          parts.push(v);
+          len += v.length;
+        }
+      } else if (child.nodeType === 1) {
+        const el = child as Element;
+        const tag = (el.tagName ?? '').toUpperCase();
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE' || tag === 'NOSCRIPT') continue;
+        if (isCandidateHiddenDecoy(el, hiddenClasses)) continue;
+        walk(el, depth + 1);
+      }
+    }
+  };
+  walk(root, 0);
+  return parts.join('');
+}
+
+function extractInlineHiddenDecoyEmailsReadOnly(
+  block: Element,
+  hiddenClasses: ReadonlySet<string>,
+  emailOpts: NormalizeEmailOptions,
+  allowedElement?: (el: Element) => boolean,
+): string[] {
+  const runs: InlineRunSegment[][] = [[]];
+  let visibleCursor = 0;
+  let visited = 0;
+
+  const pushBreak = () => {
+    if (runs[runs.length - 1]!.length > 0) {
+      runs.push([]);
+      visibleCursor = 0;
+    }
+  };
+
+  const walkInline = (parent: Node, depth: number) => {
+    if (depth > 20 || visited > 256) return;
+    for (let child = parent.firstChild; child; child = child.nextSibling) {
+      visited += 1;
+      if (visited > 256) return;
+      if (child.nodeType === 3) {
+        const text = child.nodeValue ?? '';
+        if (!text) continue;
+        const start = visibleCursor;
+        visibleCursor += text.length;
+        runs[runs.length - 1]!.push({ kind: 'text', node: child, start, end: visibleCursor, text });
+      } else if (child.nodeType === 8) {
+        runs[runs.length - 1]!.push({ kind: 'comment', node: child, pos: visibleCursor, text: '' });
+      } else if (child.nodeType === 1) {
+        const el = child as Element;
+        if (allowedElement && !allowedElement(el)) {
+          pushBreak();
+          continue;
+        }
+        const tag = (el.tagName ?? '').toUpperCase();
+        if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE' || tag === 'NOSCRIPT') continue;
+        if (!INLINE_FLOW_TAGS.has(tag)) {
+          pushBreak();
+          continue;
+        }
+        if (isCandidateHiddenDecoy(el, hiddenClasses)) {
+          runs[runs.length - 1]!.push({
+            kind: 'hidden',
+            node: el,
+            pos: visibleCursor,
+            text: el.textContent ?? '',
+          });
+          continue;
+        }
+        walkInline(el, depth + 1);
+      }
+    }
+  };
+
+  walkInline(block, 0);
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const run of runs) {
+    const decoys = run.filter((s): s is InlineRunDecoySeg => s.kind !== 'text');
+    if (decoys.length === 0) continue;
+    const textSegs = run.filter((s): s is InlineRunTextSeg => s.kind === 'text');
+    if (textSegs.length === 0) continue;
+
+    const visibleText = textSegs.map((s) => s.text).join('');
+    if (!visibleText.includes('@') || visibleText.length > 2_048) continue;
+
+    const emailSpans = findValidEmailSpans(visibleText, emailOpts);
+    if (emailSpans.length === 0) continue;
+
+    for (const decoy of decoys) {
+      for (const sp of emailSpans) {
+        const inside = decoy.pos > sp.start && decoy.pos < sp.end;
+        const glued =
+          decoy.kind === 'hidden' &&
+          (decoy.pos === sp.start || decoy.pos === sp.end) &&
+          decoy.text.length > 0 &&
+          GLUED_DECOY_RE.test(decoy.text);
+        if ((inside || glued) && !seen.has(sp.email)) {
+          seen.add(sp.email);
+          out.push(sp.email);
+        }
+      }
+    }
+  }
+  return out;
+}
+
+export interface ExtractElementsObfuscatedOptions {
+  readonly cap?: number;
+  readonly emailOpts?: NormalizeEmailOptions;
+  readonly allowedElement?: (el: Element) => boolean;
+  readonly checkBudget?: () => void;
+}
+
+/**
+ * 只读版本：在给定的元素列表上提取所有本地可确定性还原的混淆邮箱，绝不修改 DOM
+ * （供名录卡片抽取复用，不改变 pageDigest 与识别结果，也不泄露未混淆的普通明文邮箱）。
+ * 覆盖：Joomla cloak / `<joomla-hidden-mail>`、WP `.__eae_r13` / `__eae_open` / ROT47 /
+ * `data-enc-email`、TYPO3 `data-mailto-token` / `linkTo_UnCryptMailto`、Drupal `.spamspan`、
+ * `atob`、RTL（`<bdo dir="rtl">` / `bidi-override` / `.__eae_cssd`）、邮箱内部隐藏干扰字/注释、
+ * `data-*` 属性拼接与静态 CSS `::before`/`::after` `content:`。
+ */
+export function extractObfuscatedEmailsFromElementsReadOnly(
+  elements: readonly Element[],
+  ctx: DomDeobfuscationContext,
+  options: ExtractElementsObfuscatedOptions = {},
+): string[] {
+  const cap = options.cap ?? 60;
+  const emailOpts = options.emailOpts ?? VALID_EMAIL_OPTS;
+  const allowedElement = options.allowedElement;
+  const checkBudget = options.checkBudget;
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const record = (email: string | null | undefined) => {
+    if (!email || seen.has(email) || out.length >= cap || isTelemetryOrHexEmail(email)) return;
+    seen.add(email);
+    out.push(email);
+  };
+
+  const bidiSelectorSet = new Set(ctx.cssHints.bidiSelectors);
+  const pseudoRules = ctx.cssHints.pseudoRules;
+  const hasPseudoRules = pseudoRules.length > 0;
+  const hasJoomlaById = ctx.joomlaById.size > 0;
+  const hasRot47Fns = ctx.rot47Fns.length > 0;
+
+  for (let idx = 0; idx < elements.length && out.length < cap; idx += 1) {
+    if (checkBudget && (idx & 31) === 0) checkBudget();
+    const el = elements[idx]!;
+    const tag = (el.tagName ?? '').toUpperCase();
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE' || tag === 'NOSCRIPT') continue;
+
+    // 1. Joomla `#cloak<id>`
+    if (hasJoomlaById) {
+      const id = el.getAttribute('id');
+      if (id && ctx.joomlaById.has(id)) {
+        record(ctx.joomlaById.get(id));
+      }
+    }
+
+    // 2. Joomla 4/5 `<joomla-hidden-mail first="..." last="...">`
+    if (tag === 'JOOMLA-HIDDEN-MAIL') {
+      record(decodeJoomlaHiddenMail(el.getAttribute('first') ?? '', el.getAttribute('last') ?? ''));
+      continue;
+    }
+
+    const cls = el.getAttribute('class') ?? '';
+
+    // 3. WordPress `.__eae_r13`
+    if (cls && cls.includes('__eae_r13')) {
+      const rawText = readTextSkippingHiddenDecoys(el, ctx.cssHints.hiddenClasses, 512).trim();
+      if (rawText) {
+        record(decodeMailtoValue(decodeRot13(rawText), emailOpts));
+      }
+    }
+
+    // 4. Drupal `.spamspan`
+    if (cls && cls.includes('spamspan')) {
+      const uNode = el.querySelector('.u');
+      const dNode = el.querySelector('.d');
+      if (
+        uNode &&
+        dNode &&
+        (!allowedElement || (allowedElement(uNode) && allowedElement(dNode)))
+      ) {
+        const u = decodeHtmlEntities(uNode.textContent ?? '').replace(SPAMSPAN_DOT_RE, '.').replace(/\s+/gu, '');
+        const d = decodeHtmlEntities(dNode.textContent ?? '').replace(SPAMSPAN_DOT_RE, '.').replace(/\s+/gu, '');
+        record(normalizeCandidateEmail(`${u}@${d}`, emailOpts));
+      }
+    }
+
+    // 5. TYPO3 `data-mailto-token` / EEB `data-enc-email` / `href` & `onclick` handlers
+    const token = el.getAttribute('data-mailto-token');
+    if (token) {
+      const vec = el.getAttribute('data-mailto-vector');
+      const offset = vec ? Number.parseInt(vec, 10) : null;
+      record(decodeTypo3Mailto(token, Number.isInteger(offset) ? offset : null, ctx.typo3OffsetHint));
+    }
+    const encEmail = el.getAttribute('data-enc-email');
+    if (encEmail) {
+      record(decodeEebEncEmail(encEmail, ctx.hasEebRot13Hint));
+    }
+    const href = el.getAttribute('href');
+    if (
+      href &&
+      (/(?:__eae_|rot13|linkTo_UnCryptMailto|atob\s*\()/iu.test(href) ||
+        (hasRot47Fns && ctx.rot47Fns.some((fn) => href.includes(fn))))
+    ) {
+      record(decodeHandlerAttrEmail(href, ctx));
+    }
+    const onclick = el.getAttribute('onclick');
+    if (onclick) {
+      record(decodeHandlerAttrEmail(onclick, ctx));
+    }
+
+    // 6. 4A RTL 倒序邮箱（`<bdo dir="rtl">`、内联 `bidi-override+rtl`、CSS bidi 类、`.__eae_cssd`）
+    if (isRtlOverrideElement(el, bidiSelectorSet)) {
+      const rawText = readTextSkippingHiddenDecoys(el, ctx.cssHints.hiddenClasses, 512).trim();
+      if (rawText && rawText.length <= 512 && rawText.includes('@')) {
+        const origSpans = findValidEmailSpans(rawText, emailOpts);
+        if (origSpans.length === 0) {
+          const reversed = reverseCodePoints(rawText);
+          for (const sp of findValidEmailSpans(reversed, emailOpts)) {
+            record(sp.email);
+          }
+        }
+      }
+    }
+
+    // 7. 4A 邮箱内部隐藏干扰字/注释（只读、仅在干扰字位于或紧贴有效邮箱时触发，不泄普通明文邮箱）
+    if (!INLINE_FLOW_TAGS.has(tag)) {
+      let hasCandidateChild = false;
+      for (let child = el.firstChild; child; child = child.nextSibling) {
+        if (child.nodeType === 8) {
+          hasCandidateChild = true;
+          break;
+        }
+        if (child.nodeType === 1) {
+          const cEl = child as Element;
+          const cTag = (cEl.tagName ?? '').toUpperCase();
+          if (INLINE_FLOW_TAGS.has(cTag) && (isHiddenStyleOrClass(cEl, ctx.cssHints.hiddenClasses) || cEl.firstElementChild)) {
+            hasCandidateChild = true;
+            break;
+          }
+        }
+      }
+      if (hasCandidateChild) {
+        for (const email of extractInlineHiddenDecoyEmailsReadOnly(
+          el,
+          ctx.cssHints.hiddenClasses,
+          emailOpts,
+          allowedElement,
+        )) {
+          record(email);
+        }
+      }
+    }
+
+    // 8. 4A 静态 `::before` / `::after` CSS `content:`（仅在页内存在相关规则时匹配）
+    let hasCssAttrRule = false;
+    if (hasPseudoRules) {
+      let before = '';
+      let after = '';
+      for (const rule of pseudoRules) {
+        let matched: boolean;
+        try {
+          matched = el.matches(rule.baseSelector);
+        } catch {
+          matched = false;
+        }
+        if (!matched) continue;
+        const val = resolvePseudoText(el, rule.parts);
+        if (!val) continue;
+        if (rule.pseudo === 'before') before = val;
+        else after = val;
+        if (rule.hasAttr) hasCssAttrRule = true;
+      }
+      if (before || after) {
+        const selfText = (el.textContent ?? '').trim();
+        if (selfText.length <= 256) {
+          const origSet = new Set(findValidEmailSpans(selfText, emailOpts).map((s) => s.email));
+          const combined = `${before}${selfText}${after}`.trim();
+          let spans = findValidEmailSpans(combined, emailOpts);
+          if (spans.length === 0 && isRtlOverrideElement(el, bidiSelectorSet)) {
+            spans = findValidEmailSpans(reverseCodePoints(combined), emailOpts);
+          }
+          for (const sp of spans) {
+            if (!origSet.has(sp.email)) record(sp.email);
+          }
+          // 伪元素仅注入 `@` 或局部片段时，在父级文本拼接检查新出现的邮箱（只读，不改 DOM）
+          const inserted = `${before}${after}`;
+          if ((inserted.includes('@') || inserted.includes('.')) && el.parentElement && !selfText) {
+            const parent = el.parentElement;
+            if (!allowedElement || allowedElement(parent)) {
+              const partsBefore: string[] = [];
+              const partsAfter: string[] = [];
+              let pLen = 0;
+              for (let c = parent.firstChild; c && pLen <= 1024; c = c.nextSibling) {
+                if (c === el) {
+                  partsAfter.push(inserted);
+                  pLen += inserted.length;
+                } else {
+                  const t = c.textContent ?? '';
+                  partsBefore.push(t);
+                  partsAfter.push(t);
+                  pLen += t.length;
+                }
+              }
+              if (pLen <= 1024) {
+                const parentOrig = new Set(findValidEmailSpans(partsBefore.join(''), emailOpts).map((s) => s.email));
+                for (const sp of findValidEmailSpans(partsAfter.join(''), emailOpts)) {
+                  if (!parentOrig.has(sp.email)) record(sp.email);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 9. 4A `data-user` / `data-domain` / `data-email` 等属性拼接
+    if (
+      el.hasAttribute('data-user') ||
+      el.hasAttribute('data-local') ||
+      el.hasAttribute('data-mail-user') ||
+      el.hasAttribute('data-email-user') ||
+      (el.hasAttribute('data-name') && el.hasAttribute('data-domain')) ||
+      el.hasAttribute('data-email') ||
+      el.hasAttribute('data-mail') ||
+      el.hasAttribute('data-mailto')
+    ) {
+      record(buildDataAttrEmail(el, hasCssAttrRule));
+    }
+  }
+
+  return out;
 }
 
 const CSS_DOM_FAST_HINT_RE =
