@@ -151,7 +151,51 @@ const PLACEHOLDER = /^(?:image|img|photo|picture|pic|untitled|placeholder|banner
 // One dot-separated label of a design-file name.
 const DESIGN_LABEL = new RegExp(String.raw`^(?:${ASSET_WORD}|${ASSET_MODIFIER}|image|img|photo|picture|pic|untitled|placeholder|banner|thumb(?:nail)?|icon|avatar|company|member|partner|client|sponsor|organi[sz]ation|associate|featured|slide|graphic|default|dsc|screenshot|copy|draft|new|old|edit(?:ed)?|crop(?:ped)?|scaled|resized?)$`, 'iu');
 
-function onlyLinkField(container: Element, anchor: Element) {
+function fastOnlyLinkField(container: Element, anchor: Element): boolean {
+  let nonActionAnchors = 0;
+  let foreignImg = false;
+  const textParts: string[] = [];
+  const walk = (cur: Node) => {
+    if (cur === anchor) return;
+    if (cur.nodeType === 3) {
+      textParts.push(cur.textContent ?? '');
+      return;
+    }
+    if (cur.nodeType !== 1) return;
+    const el = cur as Element;
+    if (el.localName === 'li') {
+      let hasAction = false;
+      let hasNonAction = false;
+      const scanLi = (n: Element) => {
+        if (n.localName === 'a' && n.hasAttribute('href')) {
+          if (ACTION_LINK.test(n.getAttribute('href') ?? '')) hasAction = true;
+          else hasNonAction = true;
+        }
+        for (const c of n.children) scanLi(c);
+      };
+      scanLi(el);
+      if (hasAction && !hasNonAction) return;
+    }
+    if (el.localName === 'a' && el.hasAttribute('href')) {
+      if (ACTION_LINK.test(el.getAttribute('href') ?? '')) return;
+      nonActionAnchors += 1;
+      return;
+    }
+    if (el.localName === 'img') {
+      foreignImg = true;
+      return;
+    }
+    for (const c of el.childNodes) walk(c);
+  };
+  if (container.contains(anchor)) nonActionAnchors += 1;
+  walk(container);
+  if (nonActionAnchors !== 1 || foreignImg) return false;
+  const baselineText = textParts.join(' ').replace(/\s+/gu, ' ').trim();
+  return !baselineText || /^(?:(?:official|company)\s+)?(?:web\s*site|webseite|site\s*web|sitio\s*web|web|site|homepage|url)\s*:?$/iu.test(baselineText);
+}
+
+function onlyLinkField(container: Element, anchor: Element, ignoreActionLinks = false) {
+  if (ignoreActionLinks) return fastOnlyLinkField(container, anchor);
   if (container.querySelectorAll('a[href]').length !== 1) return false;
   if ([...container.querySelectorAll('img')].some(img => !anchor.contains(img))) return false;
   const remaining = (container.textContent ?? '').replace(anchor.textContent ?? '', '').trim();
@@ -193,8 +237,14 @@ function directText(el: Element) {
 }
 
 function shapeOf(el: Element) {
+  const widget = [...el.classList].find(token => /^elementor-widget-[a-z0-9_-]+$/iu.test(token));
+  if (widget) return el.localName + '.' + widget;
   return el.localName + '.' + ([...el.classList].find(token => /^[a-z][a-z_-]{1,40}$/iu.test(token)) ?? '');
 }
+
+const COOKIE_OR_CONSENT_FURNITURE =
+  /(?:^|[-_\s])(?:cookie[-_]?(?:box|banner|bar|consent|modal|notice|popup|dialog|management)|cookiemanagement|waconcookiemanagement|cookiebot|optanon[-_]?alert|onetrust[-_]?(?:banner|consent)|borlabs[-_]?cookie|gdpr[-_]?(?:banner|modal|consent|notice|box))(?:$|[-_\s])/iu;
+const SEMANTIC_CARD_ANCESTOR = '.e-loop-item,.type-member,.member-card,.directory-member,[data-member-id]';
 
 /** The children of the nearest common ancestor of `a` and `b` that lead to each of them, within `node`. */
 function branchesUnder(node: Element, a: Element, b: Element) {
@@ -224,6 +274,26 @@ export function inspectDirectoryListing(
   const overlay = path === entryPath || /^\/page\/[1-9]\d{0,5}$/u.test(suffix) ? directory?.cardOverlay : undefined;
   const scope = directoryContentScope(document);
   const { elements, excluded, dialogs } = scope;
+  for (const chrome of document.querySelectorAll(
+    '[data-elementor-type="header"],[data-elementor-type="footer"],.elementor-location-header,.elementor-location-footer',
+  )) {
+    if (!chrome.querySelector('.member-card,.directory-member,[data-member-id]')) excluded.add(chrome);
+  }
+  for (const el of elements) {
+    if (el.parentElement && excluded.has(el.parentElement)) {
+      excluded.add(el);
+      continue;
+    }
+    const tag = el.localName;
+    if (tag === 'html' || tag === 'body' || tag === 'main') continue;
+    const idAttr = el.id;
+    const cls = el.getAttribute('class') ?? '';
+    if ((idAttr && COOKIE_OR_CONSENT_FURNITURE.test(idAttr)) || (cls && COOKIE_OR_CONSENT_FURNITURE.test(cls))) {
+      if (!el.querySelector('main,[role="main"],.member-card,.directory-member,[data-member-id]')) {
+        excluded.add(el);
+      }
+    }
+  }
   const positions = new Map(elements.map((el, index) => [el, index]));
   const hints = new Map<Element, ReturnType<HintFor>>();
   const hintOf = (anchor: Element) => {
@@ -295,6 +365,10 @@ export function inspectDirectoryListing(
   }
   function readCard(node: Element, members?: Set<Element>): ReadCard | undefined {
     checkBudget();
+    if (node.classList.contains('elementor-element') &&
+        !node.matches(SEMANTIC_CARD_ANCESTOR) && node.parentElement?.closest(SEMANTIC_CARD_ANCESTOR)) {
+      return undefined;
+    }
     // The card's only child carrying all of its text is a layout wrapper, not another member.
     const onlyChild = node.children.length === 1 ? node.firstElementChild : null;
     const singleChild = onlyChild && (node.textContent ?? '').trim() === (onlyChild.textContent ?? '').trim()
@@ -446,7 +520,7 @@ export function inspectDirectoryListing(
       if (names(NAME_MARKER).some(key => key !== nameKey)) return true;
       // Same-shaped siblings (columns) whose link side does not restate this name.
       if (shapeOf(split.a) !== shapeOf(split.b) || names(TITLE).includes(nameKey)) return false;
-      return inBranch('img').length > 0 || !onlyLinkField(split.a, anchor);
+      return inBranch('img').length > 0 || !onlyLinkField(split.a, anchor, true);
     };
     const links = new Map<string, { url: string; href: string; basis: 'label' | 'company_name' }>();
     let websiteRejection: DirectoryCardEvidence['websiteRejection'] =
@@ -556,8 +630,17 @@ export function inspectDirectoryListing(
     // Named items of another list on the page that are not the recognised members (a larger
     // unlinked member list beside a few linked cards, a plain table beside a news block).
     const cardNames = new Set(cards.map(card => directoryNameKey(card.name)));
-    const strayNamed = new Set(stray.map(node => cardFor(node)?.card.name).filter((name): name is string => !!name)
-      .map(directoryNameKey).filter(key => !cardNames.has(key))).size;
+    const boundRootDomains = new Set([...boundDomains].map(d => getDomain(d) ?? d));
+    const strayNamed = new Set(stray.flatMap(node => {
+      const strayCard = cardFor(node)?.card;
+      if (!strayCard?.name) return [];
+      if (strayCard.websiteUrl) {
+        const host = URL.parse(strayCard.websiteUrl)?.hostname;
+        const root = host ? (getDomain(host) ?? host) : undefined;
+        if (root && boundRootDomains.has(root)) return [];
+      }
+      return [strayCard.name];
+    }).map(directoryNameKey).filter(key => !cardNames.has(key))).size;
     const next = document.querySelector('a[rel~="next"][href]');
     const candidate = next ? URL.parse(hintFor(next)?.targetUrl ?? '') : null;
     return {
