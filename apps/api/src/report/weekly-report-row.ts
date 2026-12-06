@@ -1,3 +1,4 @@
+import { DERIVED_NAME_DISPLAY_TAG } from '../discovery/contact-name-review';
 import { clamp01 } from '../lead/scoring';
 import { deriveFitReasonCodes } from '../lead/reason-codes';
 import { leadSignals } from '../lead/lead-package';
@@ -77,6 +78,7 @@ export interface WeeklyReportRowInput {
    */
   readonly decisionMakers?: readonly {
     readonly fullName: string;
+    readonly nameDerivedPendingReview?: boolean;
     readonly title: string | null;
     readonly department: string | null;
     readonly points: readonly { readonly type: string; readonly value: string; readonly status: string }[];
@@ -145,14 +147,16 @@ function decisionMakersCell(contacts: NonNullable<WeeklyReportRowInput['decision
   const lines: string[] = [];
   for (const contact of contacts.slice(0, MAX_DECISION_MAKERS)) {
     if (!contact.fullName) continue;
-    const role = [contact.title, contact.department]
-      .filter((part): part is string => !!part && part.length > 0)
-      .join(' · ');
+    const metaParts = [
+      contact.nameDerivedPendingReview ? DERIVED_NAME_DISPLAY_TAG : null,
+      contact.title,
+      contact.department,
+    ].filter((part): part is string => !!part && part.length > 0);
     const points = contact.points
       .filter((point) => point.value.length > 0 && Object.hasOwn(CONTACT_POINT_TYPE_LABELS, point.type))
       .slice(0, MAX_POINTS_PER_DECISION_MAKER)
       .map((point) => `${labelOf(CONTACT_POINT_TYPE_LABELS, point.type)} ${point.value}（${point.status}）`);
-    const head = role ? `${contact.fullName}（${role}）` : contact.fullName;
+    const head = metaParts.length > 0 ? `${contact.fullName}（${metaParts.join(' · ')}）` : contact.fullName;
     lines.push(points.length > 0 ? `${head}：${points.join('；')}` : head);
   }
   const cell = lines.join('；');

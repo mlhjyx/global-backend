@@ -296,6 +296,7 @@ export function reachableChannelsForCompany(
 export function filterDecisionMakerContacts<
   T extends {
     fullName?: string | null;
+    nameDerivedPendingReview?: boolean;
     title?: string | null;
     points?: readonly ContactEmailPointLike[] | null;
     contactPoints?: readonly ContactEmailPointLike[] | null;

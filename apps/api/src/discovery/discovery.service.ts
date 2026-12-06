@@ -10,6 +10,10 @@ import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
 import { resolveDiscoveryStartKnobs } from '../relay/discovery-run-command';
 import { cancelDiscoveryRun } from './discovery-run-cancellation';
 import { filterDecisionMakerContacts, loadCanonicalCompanyChannels } from './company-channels';
+import {
+  emailDerivedNamePendingContactIdsFromEvidence,
+  loadEmailDerivedNamePendingContactIds,
+} from './contact-name-review';
 import { ConflictException, ForbiddenException, Inject, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { createHash, randomUUID } from 'node:crypto';
@@ -370,7 +374,7 @@ export class DiscoveryService {
             in: [company.id, ...company.contacts.map((contact) => contact.id)],
           },
         },
-        orderBy: { fetchedAt: 'desc' },
+        orderBy: [{ fetchedAt: 'desc' }, { id: 'desc' }],
       });
       if (evidence.some(isSyntheticDiscoveryProvenance)) {
         throw new ConflictException({
@@ -380,8 +384,13 @@ export class DiscoveryService {
           },
         });
       }
+      const derivedPendingIds = emailDerivedNamePendingContactIdsFromEvidence(evidence);
+      const contactsWithReviewFlags = company.contacts.map((contact) => ({
+        ...contact,
+        nameDerivedPendingReview: derivedPendingIds.has(contact.id),
+      }));
       const channels = await loadCanonicalCompanyChannels(tx, company);
-      return { company: { ...company, contacts: filterDecisionMakerContacts(company.contacts) }, evidence, ...channels };
+      return { company: { ...company, contacts: filterDecisionMakerContacts(contactsWithReviewFlags) }, evidence, ...channels };
     });
   }
 
@@ -508,6 +517,10 @@ export class DiscoveryService {
         where: { companyId },
         include: { contactPoints: true },
       });
+      const derivedPendingIds = await loadEmailDerivedNamePendingContactIds(
+        tx,
+        contacts.map((contact) => contact.id),
+      );
       const suppressedEmails = canonicalizeSuppressionValues(
         'email',
         (await tx.suppressionRecord.findMany({ where: { type: 'email' } })).map((s) => s.value),
@@ -516,7 +529,10 @@ export class DiscoveryService {
         company,
         domain: company.domain,
         adapter: adapters[0],
-        contacts,
+        contacts: contacts.map((contact) => ({
+          ...contact,
+          nameDerivedPendingReview: derivedPendingIds.has(contact.id),
+        })),
         suppressedEmails,
       };
     });

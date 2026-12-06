@@ -2983,6 +2983,7 @@ export function createDiscoveryActivities(deps: {
               contacts: result.contacts.map((contact) => ({
                 id: contact.id,
                 fullName: contact.fullName,
+                nameDerivedPendingReview: contact.nameDerivedPendingReview,
                 contactPoints: contact.contactPoints.map((point) => ({
                   type: point.type,
                   value: point.value,

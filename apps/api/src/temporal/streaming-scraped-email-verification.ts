@@ -27,6 +27,7 @@ import {
 } from '../discovery/contact-point-verification-state';
 import { setEmailPointState } from '../discovery/contact-point-writer';
 import { frozenBinding, contactRowKey } from '../discovery/contact-freeze';
+import { loadEmailDerivedNamePendingContactIds } from '../discovery/contact-name-review';
 import type { LawfulBasis, LawfulBasisKind } from '../discovery/provider-contract';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import {
@@ -328,11 +329,19 @@ export async function verifyDirectlyScrapedCompanyEmails(
         select: { type: true, value: true },
       });
       const heldIds = await heldContactIds(tx,input.workspaceId,points.map(p=>p.contactId));
+      const derivedPendingIds = await loadEmailDerivedNamePendingContactIds(
+        tx,
+        points.map((point) => point.contactId),
+      );
       const readable = points.flatMap(point => {
         if (heldIds.has(point.contactId)) return [];
         try {
           return [{ ...point, value: resolveMaybeEncryptedPii(point.value, PII_PURPOSE.CONTACT_POINT_VALUE),
-            contact: { ...point.contact, fullName: resolveMaybeEncryptedPii(point.contact.fullName, PII_PURPOSE.CANONICAL_CONTACT_FULL_NAME) } }];
+            contact: {
+              ...point.contact,
+              fullName: resolveMaybeEncryptedPii(point.contact.fullName, PII_PURPOSE.CANONICAL_CONTACT_FULL_NAME),
+              nameDerivedPendingReview: derivedPendingIds.has(point.contactId),
+            } }];
         } catch (error) {
           console.warn('[streaming-l2-verify] pii decrypt failed; skipping contact point', error instanceof Error ? error.name : 'unknown');
           return [];

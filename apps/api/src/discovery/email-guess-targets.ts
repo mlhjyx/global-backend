@@ -26,6 +26,8 @@ export {
 export interface GuessTargetContact {
   id: string;
   fullName: string;
+  /** 为 true 表示姓名由邮箱推测、待核实，不得参与格式学习或邮箱猜测。 */
+  nameDerivedPendingReview?: boolean;
   contactPoints: { type: string; value: string; status: string; sourceType?: string }[];
 }
 
@@ -101,7 +103,7 @@ export function buildGuessTargets(
 ): GuessTargets {
   assertEmailGuessContactBound(maxContacts);
   const dom = domain.toLowerCase();
-  const people = contacts.filter(c => !isPlaceholderContact(c));
+  const people = contacts.filter((c) => !isPlaceholderContact(c) && c.nameDerivedPendingReview !== true);
   const knownSamples: KnownEmailSample[] = people.flatMap((c) =>
     c.contactPoints
       .filter((p) => p.type === 'email' && p.status !== 'RISKY' && p.status !== 'INVALID' &&
