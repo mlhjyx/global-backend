@@ -1,4 +1,5 @@
 import { types } from 'node:util';
+import { DIRECTORY_LISTING_PRODUCER, DIRECTORY_LISTING_SCHEMA, type DirectoryListingProjection } from './directory-card-evidence';
 import {
   parseDurableExecutionReceipt,
   type DurableExecutionReceipt,
@@ -559,4 +560,47 @@ export function buildDiscoveryCompanyResultLineage(input: Readonly<{
       })),
   };
   return parseDiscoveryCompanyResultLineage(raw, provider);
+}
+
+/** Directory's DOM producer uses the persisted query projection, not a budget/model receipt. */
+export const DIRECTORY_PROJECTION_RECEIPT_CONTRACT = Object.freeze({
+  producerId: DIRECTORY_LISTING_PRODUCER,
+  resultSchema: DIRECTORY_LISTING_SCHEMA,
+});
+
+export function buildDirectoryCompanyResultLineage(input: Readonly<{
+  recordCount: number;
+  observations: readonly DiscoveryCompanyReceiptObservation[];
+  projected: readonly {
+    index: number;
+    cardKey: string | undefined;
+    projection: DirectoryListingProjection | undefined;
+  }[];
+}>): DiscoveryCompanyResultLineageV1 | undefined {
+  const projected = new Set<number>();
+  for (const proof of input.projected) {
+    if (projected.has(proof.index) || proof.index < 0 || proof.index >= input.recordCount ||
+        proof.projection?.producer !== DIRECTORY_PROJECTION_RECEIPT_CONTRACT.producerId ||
+        proof.projection.schema !== DIRECTORY_PROJECTION_RECEIPT_CONTRACT.resultSchema ||
+        proof.projection.method !== 'deterministic' ||
+        !proof.projection.cards.some(card => card.key === proof.cardKey)) invalid();
+    projected.add(proof.index);
+  }
+  if (projected.size === 0) {
+    return buildDiscoveryCompanyResultLineage({ providerKey: 'directory', ...input });
+  }
+  const modelIndexes = new Map<number, number>();
+  for (let index = 0; index < input.recordCount; index += 1) {
+    if (!projected.has(index)) modelIndexes.set(index, modelIndexes.size);
+  }
+  // Validate the model partition even when a mixed query cannot return legacy model-only V1 coverage.
+  buildDiscoveryCompanyResultLineage({
+    providerKey: 'directory',
+    recordCount: modelIndexes.size,
+    observations: input.observations.map(observation => ({
+      ...observation,
+      recordIndexes: observation.recordIndexes.map(index => modelIndexes.get(index) ?? invalid()),
+    })),
+  });
+  return undefined;
 }

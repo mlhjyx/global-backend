@@ -331,6 +331,7 @@ function mergeRecordBackfill(
  */
 export function dedupeDirectoryRecords<C>(
   items: readonly DedupeDirectoryRecordItem<C>[],
+  preserveCardFields = false,
 ): readonly DedupeDirectoryRecordItem<C>[] {
   const kept: Array<DedupeDirectoryRecordItem<C>> = [];
   const indexByDomain = new Map<string, number>();
@@ -363,14 +364,14 @@ export function dedupeDirectoryRecords<C>(
     // 先到无域名、后到有域名：升级为带域名记录（连同 collector 保持血缘一致）
     if (!existing.record.domain && domain) {
       kept[matchIdx] = Object.freeze({
-        record: mergeRecordBackfill(item.record, existing.record),
+        record: preserveCardFields ? item.record : mergeRecordBackfill(item.record, existing.record),
         collector: item.collector,
       });
       indexByDomain.set(domain, matchIdx);
       continue;
     }
     // 否则保留先到记录，仅按需补齐缺失国别
-    const merged = mergeRecordBackfill(existing.record, item.record);
+    const merged = preserveCardFields ? existing.record : mergeRecordBackfill(existing.record, item.record);
     if (merged !== existing.record) {
       kept[matchIdx] = Object.freeze({ record: merged, collector: existing.collector });
     }

@@ -201,6 +201,7 @@
       "INSERT",
       "SELECT"
     ],
+    "directory_suppressed_result_link": [],
     "discovery_company_job": [
       "DELETE",
       "INSERT",

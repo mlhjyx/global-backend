@@ -1954,6 +1954,7 @@ model RawSourceRecord {
   fetchedAt            DateTime? @map("fetched_at")
   contentHash          String?   @map("content_hash")
   parserVersion        String?   @map("parser_version")
+  directoryQueryOperationId String? @map("directory_query_operation_id") @db.Uuid
   costCents            Int       @default(0) @map("cost_cents")
   ingestKey            String?   @map("ingest_key")
   payloadHash          String?   @map("payload_hash") @db.Char(64)
@@ -4277,6 +4278,7 @@ model DirectoryPageAttempt {
   attemptId    String   @map("attempt_id") @db.Uuid
   pageOrdinal  Int      @map("page_ordinal")
   receipt      Json
+  evidence     Json?
   capturedAt   DateTime @default(now()) @map("captured_at") @db.Timestamptz(3)
   expiresAt    DateTime @map("expires_at") @db.Timestamptz(3)
 
@@ -4322,12 +4324,15 @@ model DiscoveryProviderResultItem {
   ruleCode       String? @map("rule_code") @db.VarChar(128)
   rawRecordId    String? @map("raw_record_id") @db.Uuid
   rawInserted    Boolean @map("raw_inserted")
+  directoryEvidence Json? @map("directory_evidence")
   canonicalCompanyId String? @map("canonical_company_id") @db.Uuid
   expiresAt      DateTime @map("expires_at") @db.Timestamptz(3)
 
   capture DiscoveryProviderResultCapture @relation(fields: [workspaceId, runId, queryOrdinal, providerKey], references: [workspaceId, runId, queryOrdinal, providerKey], onDelete: Cascade, onUpdate: Restrict, map: "discovery_provider_result_item_capture_fkey")
 
   company CanonicalCompany? @relation(fields: [workspaceId, canonicalCompanyId], references: [workspaceId, id], onDelete: Cascade, onUpdate: Restrict, map: "discovery_provider_result_item_company_fkey")
+
+  suppressedLink DirectorySuppressedResultLink?
 
   @@id([workspaceId, runId, queryOrdinal, providerKey, itemRank], map: "discovery_provider_result_item_pkey")
   @@index([workspaceId, runId, domain], map: "discovery_provider_result_item_domain_idx")
@@ -4336,6 +4341,24 @@ model DiscoveryProviderResultItem {
   @@index([workspaceId, canonicalCompanyId], map: "discovery_provider_result_item_company_idx")
   @@index([workspaceId, rawRecordId], map: "discovery_provider_result_item_raw_idx")
   @@map("discovery_provider_result_item")
+}
+
+model DirectorySuppressedResultLink {
+  workspaceId   String @map("workspace_id") @db.Uuid
+  runId         String @map("run_id") @db.Uuid
+  queryOrdinal  Int    @map("query_ordinal")
+  providerKey   String @map("provider_key") @db.VarChar(128)
+  itemRank      Int    @map("item_rank")
+  rawRecordId   String @map("raw_record_id") @db.Uuid
+  companyId     String? @map("company_id") @db.Uuid
+  cardKey       String? @map("card_key") @db.VarChar(64)
+  cardDigest    String? @map("card_digest") @db.VarChar(64)
+
+  item DiscoveryProviderResultItem @relation(fields: [workspaceId, runId, queryOrdinal, providerKey, itemRank], references: [workspaceId, runId, queryOrdinal, providerKey, itemRank], onDelete: Cascade, onUpdate: Restrict, map: "directory_suppressed_result_item_fkey")
+
+  @@id([workspaceId, runId, queryOrdinal, providerKey, itemRank], map: "directory_suppressed_result_link_pkey")
+  @@index([workspaceId, rawRecordId], map: "directory_suppressed_result_raw_idx")
+  @@map("directory_suppressed_result_link")
 }
 
 model DiscoverySourceCompanyAttribution {

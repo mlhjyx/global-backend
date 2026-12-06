@@ -15,6 +15,7 @@ export type RawProviderPayloadValidation =
   | Readonly<{ ok: true; value: JsonRecord }>
   | Readonly<{
       ok: false;
+      failedClauses?: readonly string[];
       reason:
         | "MALFORMED_PAYLOAD"
         | "UNKNOWN_PAYLOAD_FIELD"
@@ -791,6 +792,7 @@ function validOpenCorporatesBinding(
 function validProviderBindings(
   providerKey: string,
   payload: JsonRecord,
+  onDirectoryFailure?: (clause: string) => void,
 ): boolean {
   const attributes = record(payload.attributes);
   const provenance = record(payload.provenance);
@@ -805,18 +807,16 @@ function validProviderBindings(
     return false;
   }
   switch (providerKey) {
-    case "directory":
-      // `attributes.source_directory` 由 normalizeDomain 生成（小写、去 www.）；binding 比较
-      // 必须用同一规范化，否则来自 www 主机的名录页记录全部被判「源站不符」而拒绝
-      return (
-        (typeof payload.domain === "string"
-          ? payload.externalId === `directory:${payload.domain}`
-          : typeof payload.externalId === "string" &&
-            payload.externalId.startsWith(
-              `directory:${String(attributes.source_directory)}:`,
-            )) &&
-        host.replace(/^www\./u, "") === attributes.source_directory
-      );
+    case "directory": {
+      const externalIdMatches = typeof payload.domain === "string"
+        ? payload.externalId === `directory:${payload.domain}`
+        : typeof payload.externalId === "string" &&
+          payload.externalId.startsWith(`directory:${String(attributes.source_directory)}:`);
+      const sourceDirectoryMatches = host.replace(/^www\./u, "") === attributes.source_directory;
+      if (!externalIdMatches) onDirectoryFailure?.("externalId.directory_binding");
+      if (!sourceDirectoryMatches) onDirectoryFailure?.("provenance.source_directory_binding");
+      return externalIdMatches && sourceDirectoryMatches;
+    }
     case "wikidata":
       return (
         payload.externalId === `wikidata:${String(attributes.wikidata_qid)}` &&
@@ -971,32 +971,38 @@ function probeFail(providerKey: string, stage: string, value: unknown, failed: r
 export function validateRawSourceProviderPayload(
   providerKey: string,
   value: unknown,
+  diagnose = false,
 ): RawProviderPayloadValidation {
+  const reject = (reason: Extract<RawProviderPayloadValidation, { ok: false }>['reason'], clauses: readonly string[]):
+    RawProviderPayloadValidation => ({ ok: false, reason, ...(diagnose ? { failedClauses: clauses } : {}) });
   if (!GOVERNED_PROVIDERS.has(providerKey)) {
-    return { ok: false, reason: "UNGOVERNED_PROVIDER_PAYLOAD" };
+    return reject("UNGOVERNED_PROVIDER_PAYLOAD", ["provider.allowed"]);
   }
   let normalized: unknown;
   try {
     normalized = withoutUndefined(value);
   } catch (error) {
     if (!(error instanceof InvalidProviderContainerError)) throw error;
-    probeFail(providerKey, "container", value, ["InvalidProviderContainer"]);
-    return { ok: false, reason: "PROVIDER_PAYLOAD_SCHEMA_INVALID" };
+    if (!diagnose) probeFail(providerKey, "container", value, ["InvalidProviderContainer"]);
+    return reject("PROVIDER_PAYLOAD_SCHEMA_INVALID", ["payload.container"]);
   }
   const input = record(normalized);
-  if (!input) return { ok: false, reason: "MALFORMED_PAYLOAD" };
+  if (!input) return reject("MALFORMED_PAYLOAD", ["payload.object"]);
   if (Object.keys(input).some((key) => !TOP_LEVEL_KEYS.has(key))) {
-    probeFail(providerKey, "top-level-keys", normalized, ["UNKNOWN_PAYLOAD_FIELD"]);
-    return { ok: false, reason: "UNKNOWN_PAYLOAD_FIELD" };
+    if (!diagnose) probeFail(providerKey, "top-level-keys", normalized, ["UNKNOWN_PAYLOAD_FIELD"]);
+    return reject("UNKNOWN_PAYLOAD_FIELD", ["payload.keys"]);
   }
   if (typeof input.name !== "string" || !input.name.trim()) {
-    return { ok: false, reason: "MALFORMED_PAYLOAD" };
+    return reject("MALFORMED_PAYLOAD", ["name.required"]);
   }
-  const governed = normalizeRawSourceProviderPayload(providerKey, input);
+  const normalizationFailures: string[] = [];
+  const governed = normalizeRawSourceProviderPayload(providerKey, input,
+    diagnose ? clause => normalizationFailures.push(clause) : undefined);
   if (!governed) {
-    probeFail(providerKey, "normalize", input, ["normalizeAttributesOrProvenance"]);
-    return { ok: false, reason: "PROVIDER_PAYLOAD_SCHEMA_INVALID" };
+    if (!diagnose) probeFail(providerKey, "normalize", input, ["normalizeAttributesOrProvenance"]);
+    return reject("PROVIDER_PAYLOAD_SCHEMA_INVALID", normalizationFailures.length ? normalizationFailures : ["payload.normalization"]);
   }
+  const bindingFailures: string[] = [];
   const checks: ReadonlyArray<readonly [string, boolean]> = [
     ["externalId", governed.externalId === undefined || validExternalId(providerKey, governed.externalId, governed.monitoredSource !== undefined)],
     ["companyName", validCompanyName(governed.name)],
@@ -1013,7 +1019,7 @@ export function validateRawSourceProviderPayload(
         governed.revenueUsd >= 0 &&
         governed.revenueUsd <= 1_000_000_000_000_000)],
     ["attributes", validAttributes(providerKey, governed.attributes)],
-    ["bindings", validProviderBindings(providerKey, governed)],
+    ["bindings", validProviderBindings(providerKey, governed, diagnose ? clause => bindingFailures.push(clause) : undefined)],
     ["identifier", validIdentifier(providerKey, governed.identifier)],
     ["provenance", validProvenance(governed.provenance)],
     ["license", governed.license === undefined ||
@@ -1029,8 +1035,9 @@ export function validateRawSourceProviderPayload(
   ];
   const failed = checks.filter(([, ok]) => !ok).map(([name]) => name);
   if (failed.length > 0) {
-    probeFail(providerKey, "checks", governed, failed);
-    return { ok: false, reason: "PROVIDER_PAYLOAD_SCHEMA_INVALID" };
+    if (!diagnose) probeFail(providerKey, "checks", governed, failed);
+    return reject("PROVIDER_PAYLOAD_SCHEMA_INVALID", failed.flatMap(name => name === "country" ? ["country.iso2"]
+      : name === "bindings" ? bindingFailures.length ? bindingFailures : ["provenance.provider_binding"] : [name]));
   }
   return { ok: true, value: governed };
 }

@@ -59,6 +59,7 @@ export interface PreparedRawSourceRow {
   ingestVersion: typeof RAW_SOURCE_INGEST_VERSION;
   ingestStatus: Exclude<RawSourceIngestStatus, "EXPIRED">;
   dispositionCode: RawSourceDispositionCode | null;
+  failedClauses?: readonly string[];
   retentionDays: number;
   expiresAt: Date;
   sourcePolicySnapshot: Record<string, unknown>;
@@ -288,8 +289,10 @@ export function rawPayloadHash(value: unknown): string {
 function sanitizePayload(
   value: unknown,
   providerKey: string,
+  diagnose: boolean,
 ): {
   value: unknown;
+  failedClauses?: readonly string[];
   minimizedFields: string[];
   error:
     | "MALFORMED_PAYLOAD"
@@ -298,10 +301,10 @@ function sanitizePayload(
     | "PROVIDER_PAYLOAD_SCHEMA_INVALID"
     | null;
 } {
-  const validated = validateRawSourceProviderPayload(providerKey, value);
+  const validated = validateRawSourceProviderPayload(providerKey, value, diagnose);
   return validated.ok
     ? { value: validated.value, minimizedFields: [], error: null }
-    : { value: {}, minimizedFields: [], error: validated.reason };
+    : { value: {}, minimizedFields: [], error: validated.reason, failedClauses: validated.failedClauses };
 }
 
 function boundedString(value: unknown, maxBytes: number): string | null {
@@ -548,18 +551,36 @@ function minimalReceipt(
   };
 }
 
+export function directoryRejectionClauses(code: RawSourceDispositionCode): readonly string[] {
+  switch (code) {
+    case "INVALID_JSON": return ["payload.json"];
+    case "PAYLOAD_TOO_LARGE": return ["payload.record_bytes"];
+    case "BATCH_LIMIT_EXCEEDED": return ["payload.batch_bytes"];
+    case "INVALID_PROVENANCE": return ["provenance.valid"];
+    case "SOURCE_POLICY_MISSING": return ["source.policy_exists"];
+    case "SOURCE_POLICY_SUSPENDED": return ["source.policy_approved"];
+    case "SOURCE_POLICY_PURPOSE_NOT_ALLOWED": return ["source.discovery_purpose"];
+    case "PROCESSING_KEY_DRIFT": return ["payload.processing_key_stable"];
+    case "MALFORMED_PAYLOAD": return ["payload.object"];
+    case "UNKNOWN_PAYLOAD_FIELD": return ["payload.keys"];
+    case "UNGOVERNED_PROVIDER_PAYLOAD": return ["provider.allowed"];
+    case "PROVIDER_PAYLOAD_SCHEMA_INVALID": return ["payload.schema"];
+  }
+}
+
 export function prepareRawSourceBatch(args: {
   providerKey: string;
   records: readonly unknown[];
   policies: readonly RawSourcePolicySnapshot[];
   limits?: RawSourceIngestLimits;
   now?: Date;
+  directoryDiagnostics?: boolean;
 }): { rows: PreparedRawSourceRow[] } {
   const limits = args.limits ?? rawSourceIngestLimits();
   const now = args.now ?? new Date();
   let batchBytes = 0;
   const rows = args.records.map((original): PreparedRawSourceRow => {
-    const sanitized = sanitizePayload(original, args.providerKey);
+    const sanitized = sanitizePayload(original, args.providerKey, args.directoryDiagnostics === true);
     let canonical: string;
     let normalizedPayload: unknown = sanitized.value;
     let jsonInvalid = false;
@@ -654,6 +675,10 @@ export function prepareRawSourceBatch(args: {
       ingestVersion: RAW_SOURCE_INGEST_VERSION,
       ingestStatus,
       dispositionCode,
+      ...(args.directoryDiagnostics && dispositionCode ? {
+        failedClauses: dispositionCode === sanitized.error && sanitized.failedClauses?.length
+          ? sanitized.failedClauses : directoryRejectionClauses(dispositionCode),
+      } : {}),
       retentionDays: policy.retentionDays,
       expiresAt: new Date(now.getTime() + policy.retentionDays * 86_400_000),
       sourcePolicySnapshot: policy.snapshot,
@@ -688,6 +713,7 @@ function driftRowForIndexedResolution(
     ingestKey: ingestKeyFor(driftPayload, payloadHash),
     ingestStatus: "QUARANTINED",
     dispositionCode: "PROCESSING_KEY_DRIFT",
+    ...(candidate.failedClauses ? { failedClauses: directoryRejectionClauses("PROCESSING_KEY_DRIFT") } : {}),
     payload: driftPayload,
     payloadHash,
     payloadBytes: Buffer.byteLength(canonicalJson(driftPayload), "utf8"),

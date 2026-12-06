@@ -107,6 +107,7 @@ import type { DurableExecutionReceipt } from '../durable-results/durable-executi
 import {
   governingPolicy,
   prepareRawSourceBatch,
+  directoryRejectionClauses,
   rawSourceIngestLimits,
   reconcileRawSourceBatch,
   type RawSourceIngestLimits,
@@ -133,9 +134,11 @@ import {
 import { mergeDiscoveryQueryDiagnostics } from '../discovery/discovery-query-diagnostics';
 import { recordStreamingL0QuerySettlement } from '../discovery/streaming/streaming-progress';
 import {
-  persistDirectoryPageAttempts, persistDiscoveryProviderResults, type RawResultDisposition,
+  persistDirectoryPageAttempts, persistDiscoveryProviderResults, writeDirectoryPageAttempts, writeDiscoveryProviderResults,
+  type RawResultDisposition,
 } from '../discovery/discovery-provider-result-diagnostics';
 import { directoryPageReceiptsEnabled, type DirectoryPageReceipt } from '../discovery/directory-page-receipts';
+import { directoryCardEvidenceEnabled } from '../discovery/directory-card-evidence';
 import { discoveryV3WatchdogReason, finalizeDiscoveryV3 } from '../discovery/discovery-v3-terminal';
 import {
   finalizeDiscoveryRunStats,
@@ -1105,7 +1108,9 @@ export function createDiscoveryActivities(deps: {
       };
       // Source Registry（DAT-011）：SUSPENDED 的域名列入黑名单，适配器抓取前跳过。
       // source_policy 是无 RLS 的平台治理表（app_user 有 SELECT）→ 直接读。
-      const captureDirectoryPages = directoryPageReceiptsEnabled() && adapters.some(adapter => adapter.key === 'directory');
+      const routesDirectory = adapters.some(adapter => adapter.key === 'directory');
+      const captureDirectoryCards = routesDirectory && directoryCardEvidenceEnabled();
+      const captureDirectoryPages = routesDirectory && (captureDirectoryCards || directoryPageReceiptsEnabled());
       const directoryPages: DirectoryPageReceipt[] = [];
       const sourcePolicies = await deps.prisma.sourcePolicy.findMany({
         select: {
@@ -1226,12 +1231,14 @@ export function createDiscoveryActivities(deps: {
         return governingPolicy({ host: hostname, hostname }, 'directory', undefined, sourcePolicies) as
           (typeof sourcePolicies)[number] | undefined;
       };
-      const directoryAttempt = captureDirectoryPages ? randomUUID() : undefined;
+      const directoryAttempt = captureDirectoryPages ? {
+        workspaceId: args.workspaceId, runId: args.runId, queryOrdinal: receiptIdentity.queryOrdinal,
+        attemptId: randomUUID(),
+      } : undefined;
+      const retentionDaysForDirectory = (url: string) => directoryPolicyFor(url)?.retentionDays;
+      const sourcePolicyCheck = directorySourcePolicyCheck(sourcePolicies);
       const persistPages = (dispositions?: readonly RawResultDisposition[]) => directoryAttempt
-        ? persistDirectoryPageAttempts(deps.prisma, {
-            workspaceId: args.workspaceId, runId: args.runId, queryOrdinal: receiptIdentity.queryOrdinal,
-            attemptId: directoryAttempt,
-          }, directoryPages, dispositions, url => directoryPolicyFor(url)?.retentionDays)
+        ? persistDirectoryPageAttempts(deps.prisma, directoryAttempt, directoryPages, dispositions, retentionDaysForDirectory)
         : undefined;
       const dispatched: PromiseSettledResult<ProviderExecution>[] = await Promise.allSettled(
         adapters.map(a => withAcquisitionTarget({ source: a.key }, async () => {
@@ -1265,7 +1272,7 @@ export function createDiscoveryActivities(deps: {
             ...(placesBudget && a.key === 'google_places'
               ? { maxGooglePlacesDiscoverQueries: placesBudget.maxDiscoverQueries }
               : {}),
-            sourcePolicyCheck: directorySourcePolicyCheck(sourcePolicies),
+            sourcePolicyCheck,
             ...(captureDirectoryPages && a.key === 'directory' ? {
               onDirectoryPageReceipt: (page: DirectoryPageReceipt) => directoryPages.push(page),
               directoryCrawlDelayMs: (url: string) => directoryPolicyFor(url)?.crawlDelayMs ?? 0,
@@ -1336,12 +1343,17 @@ export function createDiscoveryActivities(deps: {
           select: { id: true },
         });
         if (!liveClaim) throw ApplicationFailure.nonRetryable('DISCOVERY_QUERY_CLAIM_CLOSED', 'DISCOVERY_QUERY_CLAIM_CLOSED');
+        if (captureDirectoryCards) {
+          await transaction.$executeRaw`SELECT set_config('app.directory_query_operation_id', ${admission.claimId}, true)`;
+        }
         const loss = queryLossFromStats(isPlainRecord(lockedRun.stats) ? lockedRun.stats : {});
         recordQuerySegment(loss, receiptIdentity.queryOrdinal, args.query.filters);
         for (const rejection of routeRejections) {
           countLoss(sourceLoss(loss, sourceClass, rejection.candidateRef), 'skipped', rejection.rejectReason);
         }
         if (adapters.length === 0) recordSkippedQuery(loss, sourceClass, leaseStop ? 'LEASE_STOP' : skipReason());
+        let directoryRecordCount = 0;
+        let directoryDispositions: readonly RawResultDisposition[] | undefined;
         let totalCost = 0;
         let duplicateCount = 0;
         let acceptedCount = 0;
@@ -1370,10 +1382,12 @@ export function createDiscoveryActivities(deps: {
           else recordProviderLoss(row, r);
           providersObserved.push(key);
           if (r.records.length > 0) providersHit.push(key);
+          const directoryDiagnostics = captureDirectoryCards && key === 'directory';
           const prepared = prepareRawSourceBatch({
             providerKey: key,
             records: r.records,
             policies: sourcePolicies,
+            directoryDiagnostics,
             limits: deps.rawIngestLimits ?? rawSourceIngestLimits(),
           });
           await transaction.$executeRaw(
@@ -1391,12 +1405,17 @@ export function createDiscoveryActivities(deps: {
           const rawIdsByIngestKey = new Map<string, string>();
           const dispositions: RawResultDisposition[] = [];
           const acceptedRawRecordIds: Array<string | null> = [];
-          for (const decision of reconciled.decisions) {
+          for (const [rowIndex, decision] of reconciled.decisions.entries()) {
             if ('duplicate' in decision) {
               duplicateCount += 1;
               const prior = decision.duplicate;
               const id = prior.id === 'pending' ? rawIdsByIngestKey.get(prior.ingestKey ?? '') : prior.id;
-              dispositions.push({ rawRecordId: id ?? null, rawInserted: false, ruleCode: 'RAW_DUPLICATE' });
+              if (directoryDiagnostics && !id) throw new ExecutionControlError('DIRECTORY_DUPLICATE_RAW_ID_REQUIRED');
+              const drift = directoryDiagnostics && isPlainRecord(prior.payload) && prior.payload.reason === 'PROCESSING_KEY_DRIFT';
+              const failedClauses = directoryDiagnostics
+                ? drift ? directoryRejectionClauses('PROCESSING_KEY_DRIFT') : prepared.rows[rowIndex]?.failedClauses
+                : undefined;
+              dispositions.push({ rawRecordId: id ?? null, rawInserted: false, ruleCode: 'RAW_DUPLICATE', failedClauses });
               acceptedRawRecordIds.push(null);
               continue;
             }
@@ -1418,6 +1437,11 @@ export function createDiscoveryActivities(deps: {
               rawRecordId: receipt.id,
               rawInserted: receipt.inserted,
               ...(captureDirectoryPages && key === 'directory' ? { ingestStatus: row.ingestStatus } : {}),
+              ...(directoryDiagnostics && row.dispositionCode ? {
+                failedClauses: row.dispositionCode === 'PROCESSING_KEY_DRIFT'
+                  ? directoryRejectionClauses(row.dispositionCode)
+                  : row.failedClauses ?? directoryRejectionClauses(row.dispositionCode),
+              } : {}),
               ruleCode: row.dispositionCode ?? (receipt.inserted ? null : 'RAW_DUPLICATE'),
               expiresAt: row.expiresAt,
             });
@@ -1436,7 +1460,26 @@ export function createDiscoveryActivities(deps: {
           }
           totalCost += r.costCents;
           providerYields.push({ providerKey: key, recordCount: r.records.length, costCents: r.costCents, acceptedRawRecordIds });
-          if (!lostProviders.includes(index)) captures.push({ providerKey: key, result: r, dispositions });
+          if (!lostProviders.includes(index)) {
+            if (directoryDiagnostics && directoryAttempt) {
+              directoryRecordCount = r.records.length;
+              directoryDispositions = dispositions;
+              await writeDiscoveryProviderResults(transaction, { ...directoryAttempt, sourceClass }, [{
+                providerKey: key, result: r, dispositions,
+                directoryEvidence: {
+                  attemptId: directoryAttempt.attemptId,
+                  pages: directoryPages,
+                  sourcePolicyFor: url => sourcePolicyCheck(url).allowed ? directoryPolicyFor(url) : undefined,
+                },
+              }]);
+            } else {
+              captures.push({ providerKey: key, result: r, dispositions });
+            }
+          }
+        }
+        if (captureDirectoryCards && directoryAttempt) {
+          await writeDirectoryPageAttempts(transaction, directoryAttempt, directoryPages,
+            directoryDispositions, retentionDaysForDirectory);
         }
         const receipt = parseDiscoveryQueryReceipt({
           schemaVersion: 'discovery-query-receipt/v1',
@@ -1504,7 +1547,15 @@ export function createDiscoveryActivities(deps: {
             state: 'SUCCEEDED',
             resultSchema: receipt.schemaVersion,
             resultDigest: digest,
-            resultJson: { schema: receipt.schemaVersion, digest, completion: { ...completion }, receipt: { ...receipt, providers: [...receipt.providers] } },
+            resultJson: {
+              schema: receipt.schemaVersion, digest, completion: { ...completion }, receipt: { ...receipt, providers: [...receipt.providers] },
+              ...(captureDirectoryCards && directoryAttempt ? {
+                directoryEvidence: {
+                  version: 1, attemptId: directoryAttempt.attemptId, recordCount: directoryRecordCount,
+                  projectionCount: directoryPages.filter(page => page.listingProjection).length,
+                },
+              } : {}),
+            },
           },
         });
         if (confirmed.count !== 1) throw new ExecutionControlError('DISCOVERY_QUERY_RECEIPT_INTEGRITY_HOLD');
@@ -1513,10 +1564,17 @@ export function createDiscoveryActivities(deps: {
         `;
         return { ...executionResult(receipt), ...completion };
       }, DISCOVERY_RAW_INGEST_TX_OPTIONS).catch(async error => {
+        if (captureDirectoryCards) {
+          for (const page of directoryPages) {
+            if (page.extractionMethod) page.batchFailure = 'before_raw_commit';
+          }
+        }
         await persistPages();
         throw error;
       });
-      await persistPages(captures.find(capture => capture.providerKey === 'directory')?.dispositions);
+      if (!captureDirectoryCards) {
+        await persistPages(captures.find(capture => capture.providerKey === 'directory')?.dispositions);
+      }
       await persistDiscoveryProviderResults(deps.prisma, {
         workspaceId: args.workspaceId, runId: args.runId, queryOrdinal: receiptIdentity.queryOrdinal, sourceClass,
       }, captures);

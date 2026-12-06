@@ -245,6 +245,8 @@ export interface DiscoveryResult {
   modelExtractions?: DiscoveryModelExtractions;
   /** Directory candidates sent for L1 verification with incomplete listing evidence. */
   directoryPilotCount?: number;
+  /** Aligned with records. Source and card identity come from the admitted page. */
+  directoryCardTraces?: readonly import('./directory-card-evidence').DirectoryCardTrace[];
   /** Bounded listing search and crawl losses, including partial directory results. */
   directorySkips?: Partial<Record<import('./execution-envelope').DirectorySkipCode, number>>;
   retailFiltered?: number;
