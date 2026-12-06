@@ -11,7 +11,7 @@
  *     `sync_run(status='SUCCEEDED', data_ready=true)`（附完整水位线）。
  */
 
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { Prisma, PrismaClient } from '@prisma/client';
 import {
@@ -31,11 +31,18 @@ import {
   type ShellPenetrationAssigneeInput,
 } from '../../../src/patents/patent-name-normalizer';
 import {
+  ParquetFileWriter,
   readParquetRowGroups,
   readSnapshotManifestMeta,
   verifySnapshotManifest,
+  type ParquetColumnSpec,
+  type ParquetRow,
 } from './patent-parquet.mts';
-import { currentBillingMonth } from './patent-sql-queries.mts';
+import {
+  CITATION_EDGE_PARQUET_SCHEMA,
+  PUBLICATION_PARQUET_SCHEMA,
+  currentBillingMonth,
+} from './patent-sql-queries.mts';
 
 const FORBIDDEN_IMPORT_ROLES = new Set<string>([
   'app_user',
@@ -52,7 +59,830 @@ const FORBIDDEN_IMPORT_ROLES = new Set<string>([
   'runtime_customer_worker_ops',
 ]);
 
-const MAX_BOUNDED_DICT_ID_CACHE = 50_000;
+export const DEFAULT_MAX_BOUNDED_DICT_ID_CACHE = 3_000_000;
+export const DEFAULT_LOAD_BATCH_SIZE = 2_000;
+export const PATENT_IMPORT_ADVISORY_LOCK_NS = 0x50415445; // 'PATE' (1346458693)
+export const PATENT_IMPORT_ADVISORY_LOCK_ID = 0x4c4f4144; // 'LOAD' (1280262468)
+const DEFERRED_INDEX_MANIFEST_TAG = '[deferred-index-manifest-v1] ';
+const DEFERRED_AUTOVACUUM_MANIFEST_TAG = '[deferred-autovacuum-manifest-v1] ';
+const SAFE_PG_BOOL_RELOPT_RE = /^[a-z0-9]+$/iu;
+const STEP7_CANDIDATE_PAGE_SIZE = 500;
+const HEARTBEAT_MIN_INTERVAL_MS = 30_000;
+const PROGRESS_LOG_MIN_INTERVAL_MS = 15_000;
+const DEFAULT_PROGRESS_LOG_EVERY_BATCHES = 20;
+const DEFAULT_PRESORT_PUB_RUN_ROWS = 250_000;
+const DEFAULT_PRESORT_EDGE_RUN_ROWS = 1_500_000;
+
+const MANAGED_PATENT_DATA_TABLE_LIST = [
+  'assignee_dict',
+  'benchmark_anchor',
+  'citation_edge',
+  'publication',
+  'publication_assignee',
+  'publication_inventor',
+] as const;
+
+type ManagedPatentDataTable = (typeof MANAGED_PATENT_DATA_TABLE_LIST)[number];
+
+const MANAGED_PATENT_DATA_TABLES = new Set<string>(MANAGED_PATENT_DATA_TABLE_LIST);
+
+/** Stage A 索引名：若存在于捕获清单中，则在 Step 6 后优先恢复以加速 Step 7 / Step 8 关联查询 */
+const STAGE_A_PRIORITY_INDEX_NAMES = new Set<string>([
+  'publication_family_id_idx',
+  'publication_assignee_dict_filing_idx',
+]);
+
+interface CapturedSecondaryIndex {
+  readonly tablename: string;
+  readonly indexname: string;
+  readonly indexdef: string;
+  readonly requiresPctNumberColumn?: boolean;
+}
+
+interface DeferredIndexManifest {
+  readonly version: 1;
+  readonly capturedFrom: 'live_catalog' | 'recovered_manifest' | 'fallback_baseline';
+  readonly restored: boolean;
+  readonly indexes: ReadonlyArray<CapturedSecondaryIndex>;
+  readonly unrestoredIndexes?: ReadonlyArray<string>;
+}
+
+interface CapturedTableAutovacuumSetting {
+  readonly tablename: ManagedPatentDataTable;
+  readonly autovacuumEnabled: boolean | null;
+  readonly autovacuumRawValue?: string | null;
+  readonly toastAutovacuumEnabled: boolean | null;
+  readonly toastAutovacuumRawValue?: string | null;
+}
+
+interface DeferredAutovacuumManifest {
+  readonly version: 1;
+  readonly capturedFrom: 'live_catalog' | 'recovered_manifest';
+  readonly restored: boolean;
+  readonly tables: ReadonlyArray<CapturedTableAutovacuumSetting>;
+  readonly unrestoredTables?: ReadonlyArray<string>;
+}
+
+export interface SnapshotTableOrderStats {
+  readonly filesScanned: number;
+  readonly rowsSampled: number;
+  readonly distinctTransitions: number;
+  readonly inversions: number;
+  readonly inversionRate: number;
+  readonly prefixSwitches: number;
+  readonly prefixSwitchRate: number;
+  readonly verdict: 'ordered' | 'partially_clustered' | 'shuffled' | 'insufficient_data';
+}
+
+export interface SnapshotOrderInspectionReport {
+  readonly snapshotDir: string;
+  readonly maxRowsPerTable: number;
+  readonly publication: SnapshotTableOrderStats;
+  readonly citationEdgeByCiting: SnapshotTableOrderStats;
+  readonly citationEdgeByPair: SnapshotTableOrderStats;
+  readonly recommendPresort: boolean;
+}
+
+function finalizeOrderStats(
+  filesScanned: number,
+  rowsSampled: number,
+  distinctTransitions: number,
+  inversions: number,
+  prefixSwitches: number,
+): SnapshotTableOrderStats {
+  if (distinctTransitions < 10) {
+    return {
+      filesScanned,
+      rowsSampled,
+      distinctTransitions,
+      inversions,
+      inversionRate: 0,
+      prefixSwitches,
+      prefixSwitchRate: 0,
+      verdict: 'insufficient_data',
+    };
+  }
+  const inversionRate = Number((inversions / distinctTransitions).toFixed(4));
+  const prefixSwitchRate = Number((prefixSwitches / distinctTransitions).toFixed(4));
+  const verdict =
+    inversionRate < 0.05
+      ? 'ordered'
+      : inversionRate < 0.25
+        ? 'partially_clustered'
+        : 'shuffled';
+  return {
+    filesScanned,
+    rowsSampled,
+    distinctTransitions,
+    inversions,
+    inversionRate,
+    prefixSwitches,
+    prefixSwitchRate,
+    verdict,
+  };
+}
+
+/**
+ * 离线只读抽样检查 Parquet 快照的主键顺序局部性（不连接数据库、不调用 BigQuery）。
+ * 对 publication-*.parquet 与 citation_edge-*.parquet 各读取前 maxRowsPerTable 行，
+ * 统计相邻不同键发生逆序（key < prevKey）与国别前缀切换的比例，用于决定是否开启 `--presort-dir`。
+ */
+export function inspectSnapshotOrder(
+  mainSnapshotDir: string,
+  maxRowsPerTable = 500_000,
+): SnapshotOrderInspectionReport {
+  const verifiedFiles = verifySnapshotManifest(mainSnapshotDir, {
+    requireMainTables: true,
+    requireKindFull: false,
+  });
+  const pubFiles = verifiedFiles
+    .filter((f) => f.startsWith('publication') && f.endsWith('.parquet'))
+    .map((f) => join(mainSnapshotDir, f));
+  const citFiles = verifiedFiles
+    .filter((f) => f.startsWith('citation_edge') && f.endsWith('.parquet'))
+    .map((f) => join(mainSnapshotDir, f));
+
+  const limit = Math.max(Math.floor(maxRowsPerTable), 100);
+
+  let pubFilesScanned = 0;
+  let pubRows = 0;
+  let pubTrans = 0;
+  let pubInv = 0;
+  let pubPrefSw = 0;
+  let prevPub = '';
+  let prevPubPref = '';
+  outerPub: for (const f of pubFiles) {
+    pubFilesScanned += 1;
+    for (const rg of readParquetRowGroups(f)) {
+      for (const row of rg) {
+        const k = String(row.publication_number ?? '').trim();
+        if (!k) continue;
+        pubRows += 1;
+        const pref = k.slice(0, 2);
+        if (prevPub && k !== prevPub) {
+          pubTrans += 1;
+          if (k < prevPub) pubInv += 1;
+          if (pref !== prevPubPref) pubPrefSw += 1;
+        }
+        prevPub = k;
+        prevPubPref = pref;
+        if (pubRows >= limit) break outerPub;
+      }
+    }
+  }
+
+  let citFilesScanned = 0;
+  let citRows = 0;
+  let citingTrans = 0;
+  let citingInv = 0;
+  let citingPrefSw = 0;
+  let pairTrans = 0;
+  let pairInv = 0;
+  let pairPrefSw = 0;
+  let prevCiting = '';
+  let prevCited = '';
+  let prevCitPref = '';
+  outerCit: for (const f of citFiles) {
+    citFilesScanned += 1;
+    for (const rg of readParquetRowGroups(f)) {
+      for (const row of rg) {
+        const citing = String(row.citing_publication_number ?? '').trim();
+        const cited = String(row.cited_publication_number ?? '').trim();
+        if (!citing || !cited) continue;
+        citRows += 1;
+        const pref = citing.slice(0, 2);
+        if (prevCiting) {
+          if (citing !== prevCiting) {
+            citingTrans += 1;
+            if (citing < prevCiting) citingInv += 1;
+            if (pref !== prevCitPref) citingPrefSw += 1;
+          }
+          if (citing !== prevCiting || cited !== prevCited) {
+            pairTrans += 1;
+            if (citing < prevCiting || (citing === prevCiting && cited < prevCited)) {
+              pairInv += 1;
+            }
+            if (pref !== prevCitPref) pairPrefSw += 1;
+          }
+        }
+        prevCiting = citing;
+        prevCited = cited;
+        prevCitPref = pref;
+        if (citRows >= limit) break outerCit;
+      }
+    }
+  }
+
+  const publication = finalizeOrderStats(pubFilesScanned, pubRows, pubTrans, pubInv, pubPrefSw);
+  const citationEdgeByCiting = finalizeOrderStats(
+    citFilesScanned,
+    citRows,
+    citingTrans,
+    citingInv,
+    citingPrefSw,
+  );
+  const citationEdgeByPair = finalizeOrderStats(
+    citFilesScanned,
+    citRows,
+    pairTrans,
+    pairInv,
+    pairPrefSw,
+  );
+  const recommendPresort =
+    publication.inversionRate >= 0.1 ||
+    citationEdgeByCiting.inversionRate >= 0.1 ||
+    citationEdgeByPair.inversionRate >= 0.1;
+
+  return {
+    snapshotDir: resolve(mainSnapshotDir),
+    maxRowsPerTable: limit,
+    publication,
+    citationEdgeByCiting,
+    citationEdgeByPair,
+    recommendPresort,
+  };
+}
+
+interface PresortRunCursor {
+  readonly runIdx: number;
+  readonly gen: Generator<ParquetRow[], void, void>;
+  chunk: ParquetRow[];
+  offset: number;
+  curRow: ParquetRow;
+  curK1: string;
+  curK2: string;
+}
+
+function comparePresortCursors(a: PresortRunCursor, b: PresortRunCursor): number {
+  if (a.curK1 !== b.curK1) return a.curK1 < b.curK1 ? -1 : 1;
+  if (a.curK2 !== b.curK2) return a.curK2 < b.curK2 ? -1 : 1;
+  return a.runIdx - b.runIdx;
+}
+
+function heapSiftUp(heap: PresortRunCursor[], idx: number): void {
+  let i = idx;
+  while (i > 0) {
+    const parent = (i - 1) >> 1;
+    if (comparePresortCursors(heap[i]!, heap[parent]!) < 0) {
+      const tmp = heap[i]!;
+      heap[i] = heap[parent]!;
+      heap[parent] = tmp;
+      i = parent;
+    } else {
+      break;
+    }
+  }
+}
+
+function heapSiftDown(heap: PresortRunCursor[], idx: number): void {
+  const n = heap.length;
+  let i = idx;
+  while (true) {
+    let smallest = i;
+    const left = (i << 1) + 1;
+    const right = left + 1;
+    if (left < n && comparePresortCursors(heap[left]!, heap[smallest]!) < 0) smallest = left;
+    if (right < n && comparePresortCursors(heap[right]!, heap[smallest]!) < 0) smallest = right;
+    if (smallest === i) break;
+    const tmp = heap[i]!;
+    heap[i] = heap[smallest]!;
+    heap[smallest] = tmp;
+    i = smallest;
+  }
+}
+
+function openPresortRunCursor(
+  runPath: string,
+  runIdx: number,
+  extractKeys: (row: ParquetRow) => [string, string],
+): PresortRunCursor | null {
+  const gen = readParquetRowGroups(runPath);
+  while (true) {
+    const next = gen.next();
+    if (next.done) return null;
+    if (next.value.length > 0) {
+      const firstRow = next.value[0]!;
+      const [curK1, curK2] = extractKeys(firstRow);
+      return { runIdx, gen, chunk: next.value, offset: 0, curRow: firstRow, curK1, curK2 };
+    }
+  }
+}
+
+function advancePresortRunCursor(
+  cursor: PresortRunCursor,
+  extractKeys: (row: ParquetRow) => [string, string],
+): boolean {
+  cursor.offset += 1;
+  while (cursor.offset >= cursor.chunk.length) {
+    const next = cursor.gen.next();
+    if (next.done) return false;
+    cursor.chunk = next.value;
+    cursor.offset = 0;
+  }
+  const row = cursor.chunk[cursor.offset]!;
+  const [k1, k2] = extractKeys(row);
+  cursor.curRow = row;
+  cursor.curK1 = k1;
+  cursor.curK2 = k2;
+  return true;
+}
+
+/**
+ * 零外部依赖的流式外部 k 路归并排序（按主键稳定排序，保留重复键原始相对顺序）：
+ *  1) 顺序读原始只读 Parquet，按 runMaxRows 切片在内存稳定排序后以 ZSTD Parquet 写临时有序分段；
+ *  2) 通过最小堆 k 路归并直接流式吐出给入库批缓冲，无需二遍落盘全量排序文件；
+ *  3) 无论成功或异常，finally 立即删除本次临时分段目录，临时磁盘峰值约等于单表 Parquet 压缩体积。
+ */
+async function* iteratePresortedParquetChunks(opts: {
+  readonly files: ReadonlyArray<string>;
+  readonly schema: ReadonlyArray<ParquetColumnSpec>;
+  readonly tempRootDir: string;
+  readonly runPrefix: string;
+  readonly runMaxRows: number;
+  readonly runRowGroupSize: number;
+  readonly yieldChunkSize: number;
+  readonly syncRunId: string;
+  readonly stepName: string;
+  readonly extractKeys: (row: ParquetRow) => [string, string];
+  readonly onHeartbeat?: () => Promise<void>;
+  readonly onMetrics?: (metrics: { sortPhaseMs: number; peakDiskBytes: number; runsCreated: number }) => void;
+}): AsyncGenerator<ParquetRow[], void, void> {
+  const runWorkDir = join(opts.tempRootDir, `presort-${opts.syncRunId}-${opts.runPrefix}`);
+  mkdirSync(runWorkDir, { recursive: true });
+  const runFiles: string[] = [];
+  const openCursors: PresortRunCursor[] = [];
+  const tSortStart = Date.now();
+  let totalReadRows = 0;
+  let peakDiskBytes = 0;
+
+  try {
+    type SortEntry = { row: ParquetRow; k1: string; k2: string };
+    let buf: SortEntry[] = [];
+
+    const writeSortedRun = (entries: SortEntry[]): string => {
+      entries.sort((a, b) => {
+        if (a.k1 !== b.k1) return a.k1 < b.k1 ? -1 : 1;
+        if (a.k2 !== b.k2) return a.k2 < b.k2 ? -1 : 1;
+        return 0; // V8 TimSort 保证稳定，保留同键原始先后顺序
+      });
+      const runPath = join(
+        runWorkDir,
+        `${opts.runPrefix}-run-${String(runFiles.length).padStart(5, '0')}.parquet`,
+      );
+      const writer = new ParquetFileWriter(runPath, opts.schema, opts.runRowGroupSize);
+      for (let i = 0; i < entries.length; i += 1) {
+        writer.appendRow(entries[i]!.row);
+      }
+      writer.close();
+      runFiles.push(runPath);
+      try {
+        peakDiskBytes += statSync(runPath).size;
+      } catch {
+        // ignore stat failure
+      }
+      return runPath;
+    };
+
+    for (const filePath of opts.files) {
+      for (const rg of readParquetRowGroups(filePath)) {
+        for (let i = 0; i < rg.length; i += 1) {
+          const row = rg[i]!;
+          const [k1, k2] = opts.extractKeys(row);
+          buf.push({ row, k1, k2 });
+          totalReadRows += 1;
+          if (buf.length >= opts.runMaxRows) {
+            writeSortedRun(buf);
+            buf = [];
+            await opts.onHeartbeat?.();
+            emitLoadProgress({
+              syncRunId: opts.syncRunId,
+              step: opts.stepName,
+              phaseDone: false,
+              runsCreated: runFiles.length,
+              rowsSorted: totalReadRows,
+              tempDiskMb: Number((peakDiskBytes / 1_048_576).toFixed(1)),
+              elapsedSec: Number(((Date.now() - tSortStart) / 1000).toFixed(1)),
+              nodeRssMb: Math.round(process.memoryUsage().rss / 1_048_576),
+            });
+          }
+        }
+      }
+    }
+
+    // 单分段快路径：全部行可一次装进单次内存排序，零临时文件直接流式吐出
+    if (runFiles.length === 0) {
+      buf.sort((a, b) => {
+        if (a.k1 !== b.k1) return a.k1 < b.k1 ? -1 : 1;
+        if (a.k2 !== b.k2) return a.k2 < b.k2 ? -1 : 1;
+        return 0;
+      });
+      const sortPhaseMs = Date.now() - tSortStart;
+      opts.onMetrics?.({ sortPhaseMs, peakDiskBytes: 0, runsCreated: 0 });
+      emitLoadProgress({
+        syncRunId: opts.syncRunId,
+        step: opts.stepName,
+        phaseDone: true,
+        inMemorySingleRun: true,
+        runsCreated: 0,
+        rowsSorted: totalReadRows,
+        tempDiskMb: 0,
+        durationSec: Number((sortPhaseMs / 1000).toFixed(2)),
+        nodeRssMb: Math.round(process.memoryUsage().rss / 1_048_576),
+      });
+      for (let i = 0; i < buf.length; i += opts.yieldChunkSize) {
+        const end = Math.min(i + opts.yieldChunkSize, buf.length);
+        const out = new Array<ParquetRow>(end - i);
+        for (let j = i; j < end; j += 1) out[j - i] = buf[j]!.row;
+        yield out;
+      }
+      return;
+    }
+
+    if (buf.length > 0) {
+      writeSortedRun(buf);
+      buf = [];
+      await opts.onHeartbeat?.();
+    }
+
+    // 若分段超过 96 个，先做一轮 64 路中间合并，避免打开过多文件与行组缓冲
+    let activeRuns = [...runFiles];
+    let mergeWaveIdx = 0;
+    while (activeRuns.length > 96) {
+      const batch = activeRuns.splice(0, 64);
+      const mergedPath = join(
+        runWorkDir,
+        `${opts.runPrefix}-wave-${String(mergeWaveIdx++).padStart(4, '0')}.parquet`,
+      );
+      const waveHeap: PresortRunCursor[] = [];
+      for (let i = 0; i < batch.length; i += 1) {
+        const cur = openPresortRunCursor(batch[i]!, i, opts.extractKeys);
+        if (cur) {
+          waveHeap.push(cur);
+          heapSiftUp(waveHeap, waveHeap.length - 1);
+        }
+      }
+      const writer = new ParquetFileWriter(mergedPath, opts.schema, opts.runRowGroupSize);
+      while (waveHeap.length > 0) {
+        const top = waveHeap[0]!;
+        writer.appendRow(top.curRow);
+        if (advancePresortRunCursor(top, opts.extractKeys)) {
+          heapSiftDown(waveHeap, 0);
+        } else {
+          const last = waveHeap.pop()!;
+          if (waveHeap.length > 0) {
+            waveHeap[0] = last;
+            heapSiftDown(waveHeap, 0);
+          }
+        }
+      }
+      writer.close();
+      try {
+        peakDiskBytes = Math.max(peakDiskBytes, peakDiskBytes + statSync(mergedPath).size);
+      } catch {
+        // ignore
+      }
+      for (const oldPath of batch) {
+        try {
+          rmSync(oldPath, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+      activeRuns.unshift(mergedPath);
+      await opts.onHeartbeat?.();
+    }
+
+    const sortPhaseMs = Date.now() - tSortStart;
+    opts.onMetrics?.({ sortPhaseMs, peakDiskBytes, runsCreated: runFiles.length });
+    emitLoadProgress({
+      syncRunId: opts.syncRunId,
+      step: opts.stepName,
+      phaseDone: true,
+      inMemorySingleRun: false,
+      runsCreated: runFiles.length,
+      activeMergeRuns: activeRuns.length,
+      rowsSorted: totalReadRows,
+      tempDiskMb: Number((peakDiskBytes / 1_048_576).toFixed(1)),
+      durationSec: Number((sortPhaseMs / 1000).toFixed(2)),
+      nodeRssMb: Math.round(process.memoryUsage().rss / 1_048_576),
+    });
+
+    const heap: PresortRunCursor[] = [];
+    for (let i = 0; i < activeRuns.length; i += 1) {
+      const cur = openPresortRunCursor(activeRuns[i]!, i, opts.extractKeys);
+      if (cur) {
+        openCursors.push(cur);
+        heap.push(cur);
+        heapSiftUp(heap, heap.length - 1);
+      }
+    }
+
+    let outChunk: ParquetRow[] = [];
+    while (heap.length > 0) {
+      const top = heap[0]!;
+      outChunk.push(top.curRow);
+      if (advancePresortRunCursor(top, opts.extractKeys)) {
+        heapSiftDown(heap, 0);
+      } else {
+        const last = heap.pop()!;
+        if (heap.length > 0) {
+          heap[0] = last;
+          heapSiftDown(heap, 0);
+        }
+      }
+      if (outChunk.length >= opts.yieldChunkSize) {
+        yield outChunk;
+        outChunk = [];
+      }
+    }
+    if (outChunk.length > 0) {
+      yield outChunk;
+    }
+  } finally {
+    for (const cur of openCursors) {
+      try {
+        cur.gen.return();
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      rmSync(runWorkDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+}
+
+/**
+ * 零堆对象开销的确定性双哈希 Bloom Filter（0% 假阴性）。
+ * 用于全量清空装载期间判定主键是否绝对首次出现：
+ *  - 返回 false：数学保证此前从未写入，走纯 INSERT（跳过 ON CONFLICT 推测插入开销）；
+ *  - 返回 true：可能已出现（含极低概率假阳性），走 ON CONFLICT 兜底保证精确等价。
+ */
+class FastBitBloomFilter {
+  private readonly bits: Uint8Array;
+  private readonly bitMask: number;
+  private readonly k: number;
+
+  constructor(byteSizePowerOf2: number, hashCount: number) {
+    this.bits = new Uint8Array(byteSizePowerOf2);
+    this.bitMask = (byteSizePowerOf2 * 8 - 1) >>> 0;
+    this.k = hashCount;
+  }
+
+  private hashPair(a: string, b?: string): [number, number] {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x9e3779b9;
+    for (let i = 0; i < a.length; i += 1) {
+      const c = a.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 0x01000193);
+      h2 = Math.imul((h2 ^ c) + ((h2 << 5) | (h2 >>> 27)), 0x85ebca6b);
+    }
+    if (b !== undefined) {
+      h1 = Math.imul(h1 ^ 0xff, 0x01000193);
+      h2 = Math.imul((h2 ^ 0xff) + ((h2 << 5) | (h2 >>> 27)), 0x85ebca6b);
+      for (let i = 0; i < b.length; i += 1) {
+        const c = b.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 0x01000193);
+        h2 = Math.imul((h2 ^ c) + ((h2 << 5) | (h2 >>> 27)), 0x85ebca6b);
+      }
+    }
+    h1 ^= h1 >>> 16;
+    h1 = Math.imul(h1, 0x85ebca6b);
+    h1 ^= h1 >>> 13;
+    h1 = Math.imul(h1, 0xc2b2ae35);
+    h1 ^= h1 >>> 16;
+
+    h2 ^= h2 >>> 16;
+    h2 = Math.imul(h2, 0x85ebca6b);
+    h2 ^= h2 >>> 13;
+    h2 = Math.imul(h2, 0xc2b2ae35);
+    h2 ^= h2 >>> 16;
+
+    return [h1 >>> 0, (h2 | 1) >>> 0];
+  }
+
+  /** 返回 true 表示可能已存在；返回 false 表示绝对首次出现（并同时置位） */
+  testAndAdd(a: string, b?: string): boolean {
+    const [h1, h2] = this.hashPair(a, b);
+    let allSet = true;
+    for (let i = 0; i < this.k; i += 1) {
+      const bitIdx = ((h1 + Math.imul(i, h2)) >>> 0) & this.bitMask;
+      const byteIdx = bitIdx >>> 3;
+      const mask = 1 << (bitIdx & 7);
+      if ((this.bits[byteIdx]! & mask) === 0) {
+        allSet = false;
+        this.bits[byteIdx]! |= mask;
+      }
+    }
+    return allSet;
+  }
+}
+
+function sumFilesSizeBytes(paths: ReadonlyArray<string>): number {
+  let total = 0;
+  for (const p of paths) {
+    try {
+      total += statSync(p).size;
+    } catch {
+      // ignore stat failure
+    }
+  }
+  return total;
+}
+
+function emitLoadProgress(payload: Record<string, unknown>): void {
+  console.log(
+    JSON.stringify({
+      event: 'PATENT_IMPORT_PROGRESS',
+      ts: new Date().toISOString(),
+      ...payload,
+    }),
+  );
+}
+
+/**
+ * 兜底基线（仅当旧版无清单进程被强杀导致库内二级索引已被删空且 sync_run 无可恢复清单时启用；
+ * 正常运行时一律以 pg_get_indexdef 实时抓取的现有二级索引定义为准，绝不覆盖后续迁移变更）。
+ */
+const FALLBACK_BASELINE_INDEXES: ReadonlyArray<CapturedSecondaryIndex> = [
+  {
+    tablename: 'assignee_dict',
+    indexname: 'assignee_dict_ascii_fold_country_idx',
+    indexdef:
+      'CREATE INDEX assignee_dict_ascii_fold_country_idx ON patent.assignee_dict USING btree (name_norm_ascii_fold, resolved_country) WHERE (name_norm_ascii_fold IS NOT NULL)',
+  },
+  {
+    tablename: 'assignee_dict',
+    indexname: 'assignee_dict_blocking_key_idx',
+    indexdef:
+      'CREATE INDEX assignee_dict_blocking_key_idx ON patent.assignee_dict USING btree (blocking_key)',
+  },
+  {
+    tablename: 'assignee_dict',
+    indexname: 'assignee_dict_effective_country_kind_idx',
+    indexdef:
+      "CREATE INDEX assignee_dict_effective_country_kind_idx ON patent.assignee_dict USING btree (COALESCE(inferred_operating_country, (NULLIF((resolved_country)::text, ''::text))::character varying), entity_kind)",
+  },
+  {
+    tablename: 'assignee_dict',
+    indexname: 'assignee_dict_group_brand_country_idx',
+    indexdef:
+      'CREATE INDEX assignee_dict_group_brand_country_idx ON patent.assignee_dict USING btree (group_brand_stem, resolved_country)',
+  },
+  {
+    tablename: 'assignee_dict',
+    indexname: 'assignee_dict_name_norm_trgm_idx',
+    indexdef:
+      'CREATE INDEX assignee_dict_name_norm_trgm_idx ON patent.assignee_dict USING gin (name_norm gin_trgm_ops)',
+  },
+  {
+    tablename: 'assignee_dict',
+    indexname: 'assignee_dict_natural_person_idx',
+    indexdef:
+      'CREATE INDEX assignee_dict_natural_person_idx ON patent.assignee_dict USING btree (name_norm, resolved_country) WHERE (is_natural_person = true)',
+  },
+  {
+    tablename: 'assignee_dict',
+    indexname: 'assignee_dict_operating_link_idx',
+    indexdef:
+      'CREATE INDEX assignee_dict_operating_link_idx ON patent.assignee_dict USING btree (operating_assignee_dict_id) WHERE (operating_assignee_dict_id IS NOT NULL)',
+  },
+  {
+    tablename: 'benchmark_anchor',
+    indexname: 'benchmark_anchor_assignee_dict_ids_gin_idx',
+    indexdef:
+      'CREATE INDEX benchmark_anchor_assignee_dict_ids_gin_idx ON patent.benchmark_anchor USING gin (assignee_dict_ids)',
+  },
+  {
+    tablename: 'benchmark_anchor',
+    indexname: 'benchmark_anchor_assignee_norms_gin_idx',
+    indexdef:
+      'CREATE INDEX benchmark_anchor_assignee_norms_gin_idx ON patent.benchmark_anchor USING gin (assignee_norms)',
+  },
+  {
+    tablename: 'benchmark_anchor',
+    indexname: 'benchmark_anchor_cpc_prefixes_gin_idx',
+    indexdef:
+      'CREATE INDEX benchmark_anchor_cpc_prefixes_gin_idx ON patent.benchmark_anchor USING gin (cpc_prefixes)',
+  },
+  {
+    tablename: 'benchmark_anchor',
+    indexname: 'benchmark_anchor_family_id_idx',
+    indexdef:
+      'CREATE INDEX benchmark_anchor_family_id_idx ON patent.benchmark_anchor USING btree (family_id) WHERE (family_id IS NOT NULL)',
+  },
+  {
+    tablename: 'benchmark_anchor',
+    indexname: 'benchmark_anchor_natural_person_assignee_idx',
+    indexdef:
+      'CREATE INDEX benchmark_anchor_natural_person_assignee_idx ON patent.benchmark_anchor USING btree (publication_number) WHERE (has_natural_person_assignee = true)',
+  },
+  {
+    tablename: 'citation_edge',
+    indexname: 'citation_edge_forward_cover_idx',
+    indexdef:
+      'CREATE INDEX citation_edge_forward_cover_idx ON patent.citation_edge USING btree (cited_publication_number, citing_publication_date DESC NULLS LAST) INCLUDE (citing_publication_number, citation_origin)',
+  },
+  {
+    tablename: 'publication_assignee',
+    indexname: 'publication_assignee_dict_filing_idx',
+    indexdef:
+      'CREATE INDEX publication_assignee_dict_filing_idx ON patent.publication_assignee USING btree (assignee_dict_id, filing_date DESC NULLS LAST, publication_date DESC NULLS LAST) INCLUDE (publication_number)',
+  },
+  {
+    tablename: 'publication_assignee',
+    indexname: 'publication_assignee_natural_person_idx',
+    indexdef:
+      'CREATE INDEX publication_assignee_natural_person_idx ON patent.publication_assignee USING btree (assignee_dict_id, publication_number) WHERE (is_natural_person = true)',
+  },
+  {
+    tablename: 'publication',
+    indexname: 'publication_cpc_codes_gin_idx',
+    indexdef:
+      'CREATE INDEX publication_cpc_codes_gin_idx ON patent.publication USING gin (cpc_codes)',
+  },
+  {
+    tablename: 'publication',
+    indexname: 'publication_cpc_prefixes_gin_idx',
+    indexdef:
+      'CREATE INDEX publication_cpc_prefixes_gin_idx ON patent.publication USING gin (cpc_prefixes)',
+  },
+  {
+    tablename: 'publication',
+    indexname: 'publication_family_id_idx',
+    indexdef:
+      'CREATE INDEX publication_family_id_idx ON patent.publication USING btree (family_id) WHERE (family_id IS NOT NULL)',
+  },
+  {
+    tablename: 'publication',
+    indexname: 'publication_filing_date_idx',
+    indexdef:
+      'CREATE INDEX publication_filing_date_idx ON patent.publication USING btree (filing_date DESC NULLS LAST)',
+  },
+  {
+    tablename: 'publication_inventor',
+    indexname: 'publication_inventor_country_pub_idx',
+    indexdef:
+      'CREATE INDEX publication_inventor_country_pub_idx ON patent.publication_inventor USING btree (country_code, publication_number)',
+  },
+  {
+    tablename: 'publication_inventor',
+    indexname: 'publication_inventor_harm_name_country_idx',
+    indexdef:
+      'CREATE INDEX publication_inventor_harm_name_country_idx ON patent.publication_inventor USING btree (lower(name_harmonized), country_code) WHERE (name_harmonized IS NOT NULL)',
+  },
+  {
+    tablename: 'publication_inventor',
+    indexname: 'publication_inventor_name_trgm_idx',
+    indexdef:
+      "CREATE INDEX publication_inventor_name_trgm_idx ON patent.publication_inventor USING gin ((((COALESCE(name_harmonized, ''::text) || ' '::text) || COALESCE(name_raw, ''::text))) gin_trgm_ops)",
+  },
+  {
+    tablename: 'publication_inventor',
+    indexname: 'publication_inventor_raw_name_country_idx',
+    indexdef:
+      'CREATE INDEX publication_inventor_raw_name_country_idx ON patent.publication_inventor USING btree (lower(name_raw), country_code) WHERE (name_raw IS NOT NULL)',
+  },
+  {
+    tablename: 'publication',
+    indexname: 'publication_ipc_codes_gin_idx',
+    indexdef:
+      'CREATE INDEX publication_ipc_codes_gin_idx ON patent.publication USING gin (ipc_codes)',
+  },
+  {
+    tablename: 'publication',
+    indexname: 'publication_ipc_prefixes_gin_idx',
+    indexdef:
+      'CREATE INDEX publication_ipc_prefixes_gin_idx ON patent.publication USING gin (ipc_prefixes)',
+  },
+  {
+    tablename: 'publication',
+    indexname: 'publication_natural_person_assignee_idx',
+    indexdef:
+      'CREATE INDEX publication_natural_person_assignee_idx ON patent.publication USING btree (publication_number) WHERE (has_natural_person_assignee = true)',
+  },
+  {
+    tablename: 'publication',
+    indexname: 'publication_pct_number_idx',
+    requiresPctNumberColumn: true,
+    indexdef:
+      'CREATE INDEX publication_pct_number_idx ON patent.publication USING btree (pct_number) WHERE (pct_number IS NOT NULL)',
+  },
+  {
+    tablename: 'publication',
+    indexname: 'publication_pub_date_idx',
+    indexdef:
+      'CREATE INDEX publication_pub_date_idx ON patent.publication USING btree (publication_date DESC NULLS LAST)',
+  },
+  {
+    tablename: 'publication',
+    indexname: 'publication_title_abstract_fts_gin_idx',
+    indexdef:
+      "CREATE INDEX publication_title_abstract_fts_gin_idx ON patent.publication USING gin (to_tsvector('simple'::regconfig, ((((COALESCE(title_text, ''::text) || ' '::text) || COALESCE(title_original_text, ''::text)) || ' '::text) || (COALESCE(abstract_snippet, ''::character varying))::text)))",
+  },
+];
 
 export interface ValidateAdminUrlOptions {
   readonly allowPooledPort?: boolean;
@@ -159,24 +989,52 @@ type PrismaTx = Omit<
   '$connect' | '$disconnect' | '$on' | '$transaction' | '$use' | '$extends'
 >;
 
-async function applyImportWriterSessionSettings(tx: PrismaTx): Promise<void> {
-  await tx.$executeRaw(Prisma.sql`SET LOCAL lock_timeout = '10s'`);
-  await tx.$executeRaw(Prisma.sql`SET LOCAL statement_timeout = '600s'`);
-  await tx.$executeRaw(Prisma.sql`SET LOCAL maintenance_work_mem = '256MB'`);
-  await tx.$executeRaw(Prisma.sql`SET LOCAL work_mem = '64MB'`);
+export interface WriterTransactionOptions {
+  readonly timeoutMs?: number;
+  readonly singleWorker?: boolean;
+}
+
+async function applyImportWriterSessionSettings(
+  tx: PrismaTx,
+  options: WriterTransactionOptions = {},
+): Promise<void> {
+  const timeoutMs = Math.max(Math.floor(options.timeoutMs ?? 600_000), 10_000);
+  // 生产 global-postgres 容器 mem_limit=2g（shared_buffers=512MB），work_mem 按算子节点分配；
+  // 收紧至 32MB 并在大表聚合时关掉并行 worker，防止多节点叠加触发容器 OOM。
+  // 合并为单条 SELECT set_config(..., true) 减少每批往返开销，随后显式 SET LOCAL ROLE。
+  if (options.singleWorker) {
+    await tx.$executeRaw(Prisma.sql`
+      SELECT
+        set_config('lock_timeout', '10s', true),
+        set_config('statement_timeout', ${`${timeoutMs}ms`}, true),
+        set_config('maintenance_work_mem', '256MB', true),
+        set_config('work_mem', '32MB', true),
+        set_config('max_parallel_workers_per_gather', '0', true)
+    `);
+  } else {
+    await tx.$executeRaw(Prisma.sql`
+      SELECT
+        set_config('lock_timeout', '10s', true),
+        set_config('statement_timeout', ${`${timeoutMs}ms`}, true),
+        set_config('maintenance_work_mem', '256MB', true),
+        set_config('work_mem', '32MB', true)
+    `);
+  }
   await tx.$executeRaw(Prisma.sql`SET LOCAL ROLE patent_import_writer`);
 }
 
 export async function runAsPatentImportWriter<T>(
   db: PrismaClient,
   fn: (tx: PrismaTx) => Promise<T>,
+  options: WriterTransactionOptions = {},
 ): Promise<T> {
+  const timeoutMs = Math.max(Math.floor(options.timeoutMs ?? 600_000), 10_000);
   return db.$transaction(
     async (tx) => {
-      await applyImportWriterSessionSettings(tx);
+      await applyImportWriterSessionSettings(tx, options);
       return fn(tx);
     },
-    { maxWait: 15_000, timeout: 600_000 },
+    { maxWait: 15_000, timeout: timeoutMs },
   );
 }
 
@@ -227,6 +1085,43 @@ export interface LoadSnapshotsOptions {
   readonly watermarkToDate?: number | null;
   readonly batchSize?: number;
   readonly recentMinDate?: number;
+  readonly maxDictIdCacheSize?: number;
+  readonly progressLogIntervalBatches?: number;
+  /** 专用连接 URL（用于持有会话级 pg_try_advisory_lock；不传时自动从 db 实例提取） */
+  readonly lockDatabaseUrl?: string | null;
+  /** 可选：全量重灌前在指定临时目录按主键外部归并排序 Parquet（仅 clearsUnloggedData=true 生效） */
+  readonly presortTempDir?: string | null;
+  readonly presortPubRunRows?: number;
+  readonly presortEdgeRunRows?: number;
+}
+
+export interface LoadSnapshotsPerfMetrics {
+  readonly batchSize: number;
+  readonly edgeBatchSize: number;
+  readonly dictCacheMaxSize: number;
+  readonly dictCachePeakSize: number;
+  readonly dictCacheHits: number;
+  readonly dictCacheMisses: number;
+  readonly dictCacheHitRate: number;
+  readonly dictCacheEvictions: number;
+  readonly dictUpsertsSent: number;
+  readonly dictUpsertConflicts: number;
+  readonly dictUpsertConflictRate: number;
+  readonly pubPureInsertRows: number;
+  readonly pubConflictFallbackRows: number;
+  readonly pubActualConflicts: number;
+  readonly paPureInsertRows: number;
+  readonly paConflictFallbackRows: number;
+  readonly invPureInsertRows: number;
+  readonly invConflictFallbackRows: number;
+  readonly benchPureInsertRows: number;
+  readonly benchConflictFallbackRows: number;
+  readonly edgePureInsertRows: number;
+  readonly edgeConflictFallbackRows: number;
+  readonly autovacuumPausedTables: number;
+  readonly presortEnabled: boolean;
+  readonly presortPeakDiskBytes: number;
+  readonly stepDurationsMs: Readonly<Record<string, number>>;
 }
 
 export interface LoadSnapshotsSummary {
@@ -241,6 +1136,7 @@ export interface LoadSnapshotsSummary {
   readonly shellsPenetrated: number;
   readonly shellsUnresolved: number;
   readonly staleRunsClosed: number;
+  readonly perfMetrics?: LoadSnapshotsPerfMetrics;
 }
 
 function safeJsonParseArray<T>(raw: unknown): T[] {
@@ -253,16 +1149,47 @@ function safeJsonParseArray<T>(raw: unknown): T[] {
   }
 }
 
-function setBoundedCache(map: Map<string, number>, key: string, val: number): void {
+/**
+ * 写入有界字典缓存；仅在达到上限时执行 LRU 淘汰或活跃序刷新，未满时避免对百万级 Map 做无谓删改。
+ * 返回 true 表示本次写入触发了淘汰。
+ */
+function setBoundedCache(
+  map: Map<string, number>,
+  key: string,
+  val: number,
+  maxSize: number = DEFAULT_MAX_BOUNDED_DICT_ID_CACHE,
+): boolean {
   if (map.has(key)) {
-    map.delete(key);
-  } else if (map.size >= MAX_BOUNDED_DICT_ID_CACHE) {
+    if (map.size >= maxSize) {
+      map.delete(key);
+      map.set(key, val);
+    } else if (map.get(key) !== val) {
+      map.set(key, val);
+    }
+    return false;
+  }
+  let evicted = false;
+  if (map.size >= maxSize) {
     const oldestKey = map.keys().next().value;
     if (oldestKey !== undefined) {
       map.delete(oldestKey);
+      evicted = true;
     }
   }
   map.set(key, val);
+  return evicted;
+}
+
+function touchBoundedCacheIfFull(
+  map: Map<string, number>,
+  key: string,
+  val: number,
+  maxSize: number,
+): void {
+  if (map.size >= maxSize) {
+    map.delete(key);
+    map.set(key, val);
+  }
 }
 
 async function refreshSyncRunHeartbeat(db: PrismaClient, syncRunId: string): Promise<void> {
@@ -275,14 +1202,776 @@ async function refreshSyncRunHeartbeat(db: PrismaClient, syncRunId: string): Pro
   });
 }
 
+function validateCapturedIndexSpec(spec: CapturedSecondaryIndex): string {
+  if (!MANAGED_PATENT_DATA_TABLES.has(spec.tablename)) {
+    throw new Error(`PATENT_INDEX_TABLE_FORBIDDEN: ${spec.tablename}`);
+  }
+  if (!/^[a-z_][a-z0-9_]{0,62}$/u.test(spec.indexname)) {
+    throw new Error(`PATENT_INDEX_NAME_INVALID: ${spec.indexname}`);
+  }
+  const trimmed = spec.indexdef.trim();
+  if (
+    /[;\r\n\0]/u.test(trimmed) ||
+    trimmed.includes('--') ||
+    trimmed.includes('/*') ||
+    trimmed.includes('*/')
+  ) {
+    throw new Error(`PATENT_INDEX_DEF_UNSAFE_TOKENS: ${spec.indexname}`);
+  }
+  const expectedPrefix = `CREATE INDEX ${spec.indexname} ON patent.${spec.tablename} USING `;
+  if (!trimmed.startsWith(expectedPrefix)) {
+    throw new Error(
+      `PATENT_INDEX_DEF_PREFIX_MISMATCH: index=${spec.indexname} def=${trimmed.slice(0, 120)}`,
+    );
+  }
+  const remainder = trimmed.slice(expectedPrefix.length);
+  if (!/^(?:btree|gin|gist|brin|hash)\s+\([\s\S]+$/u.test(remainder)) {
+    throw new Error(`PATENT_INDEX_DEF_BODY_INVALID: ${spec.indexname}`);
+  }
+  return `CREATE INDEX IF NOT EXISTS ${spec.indexname} ON patent.${spec.tablename} USING ${remainder}`;
+}
+
+interface LiveSecondaryIndexRow extends CapturedSecondaryIndex {
+  readonly indisvalid: boolean;
+}
+
+async function fetchLiveSecondaryIndexes(
+  db: PrismaClient,
+): Promise<LiveSecondaryIndexRow[]> {
+  const managedList = [...MANAGED_PATENT_DATA_TABLES];
+  const rows = await db.$queryRaw<
+    Array<{
+      tablename: string;
+      indexname: string;
+      indexdef: string;
+      indisvalid: boolean;
+    }>
+  >(Prisma.sql`
+    SELECT
+      t.relname AS tablename,
+      i.relname AS indexname,
+      pg_get_indexdef(i.oid) AS indexdef,
+      ix.indisvalid AS indisvalid
+    FROM pg_index ix
+    JOIN pg_class i ON i.oid = ix.indexrelid
+    JOIN pg_class t ON t.oid = ix.indrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'patent'
+      AND t.relname = ANY(${managedList}::text[])
+      AND NOT ix.indisprimary
+      AND NOT ix.indisunique
+      AND NOT EXISTS (
+        SELECT 1
+        FROM pg_constraint con
+        WHERE con.conindid = i.oid
+      )
+    ORDER BY i.relname ASC
+  `);
+  for (const row of rows) {
+    validateCapturedIndexSpec(row);
+  }
+  return rows;
+}
+
+function parseDeferredIndexManifest(notes: string | null | undefined): DeferredIndexManifest | null {
+  if (!notes) return null;
+  for (const line of notes.split(/\r?\n/u)) {
+    const idx = line.indexOf(DEFERRED_INDEX_MANIFEST_TAG);
+    if (idx === -1) continue;
+    const rawJson = line.slice(idx + DEFERRED_INDEX_MANIFEST_TAG.length).trim();
+    try {
+      const parsed = JSON.parse(rawJson) as Partial<DeferredIndexManifest>;
+      if (parsed?.version === 1 && Array.isArray(parsed.indexes)) {
+        const validated: CapturedSecondaryIndex[] = [];
+        for (const item of parsed.indexes) {
+          if (
+            item &&
+            typeof item.tablename === 'string' &&
+            typeof item.indexname === 'string' &&
+            typeof item.indexdef === 'string'
+          ) {
+            validateCapturedIndexSpec(item);
+            validated.push({
+              tablename: item.tablename,
+              indexname: item.indexname,
+              indexdef: item.indexdef,
+            });
+          }
+        }
+        return {
+          version: 1,
+          capturedFrom:
+            parsed.capturedFrom === 'recovered_manifest' ||
+            parsed.capturedFrom === 'fallback_baseline'
+              ? parsed.capturedFrom
+              : 'live_catalog',
+          restored: parsed.restored === true,
+          indexes: validated,
+          unrestoredIndexes: Array.isArray(parsed.unrestoredIndexes)
+            ? parsed.unrestoredIndexes.filter((x): x is string => typeof x === 'string')
+            : undefined,
+        };
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function sanitizeAutovacuumRawValue(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 16 || !SAFE_PG_BOOL_RELOPT_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+function parseManifestBoolField(val: unknown): { ok: boolean; value: boolean | null } {
+  if (val === null) return { ok: true, value: null };
+  if (typeof val === 'boolean') return { ok: true, value: val };
+  if (val === 'true') return { ok: true, value: true };
+  if (val === 'false') return { ok: true, value: false };
+  return { ok: false, value: null };
+}
+
+function parseDeferredAutovacuumManifest(
+  notes: string | null | undefined,
+): DeferredAutovacuumManifest | null {
+  if (!notes) return null;
+  for (const line of notes.split(/\r?\n/u)) {
+    const idx = line.indexOf(DEFERRED_AUTOVACUUM_MANIFEST_TAG);
+    if (idx === -1) continue;
+    const rawJson = line.slice(idx + DEFERRED_AUTOVACUUM_MANIFEST_TAG.length).trim();
+    try {
+      const parsed = JSON.parse(rawJson) as Partial<DeferredAutovacuumManifest>;
+      if (parsed?.version === 1 && Array.isArray(parsed.tables)) {
+        const validated: CapturedTableAutovacuumSetting[] = [];
+        for (const item of parsed.tables) {
+          if (!item || typeof item.tablename !== 'string' || !MANAGED_PATENT_DATA_TABLES.has(item.tablename)) {
+            continue;
+          }
+          const mainBool = parseManifestBoolField(item.autovacuumEnabled);
+          const toastBool = parseManifestBoolField(item.toastAutovacuumEnabled);
+          if (!mainBool.ok || !toastBool.ok) continue;
+          const mainRaw = sanitizeAutovacuumRawValue(item.autovacuumRawValue);
+          const toastRaw = sanitizeAutovacuumRawValue(item.toastAutovacuumRawValue);
+          validated.push({
+            tablename: item.tablename as ManagedPatentDataTable,
+            autovacuumEnabled: mainBool.value,
+            ...(mainRaw !== null ? { autovacuumRawValue: mainRaw } : {}),
+            toastAutovacuumEnabled: toastBool.value,
+            ...(toastRaw !== null ? { toastAutovacuumRawValue: toastRaw } : {}),
+          });
+        }
+        if (validated.length > 0) {
+          return {
+            version: 1,
+            capturedFrom:
+              parsed.capturedFrom === 'recovered_manifest'
+                ? 'recovered_manifest'
+                : 'live_catalog',
+            restored: parsed.restored === true,
+            tables: validated,
+            unrestoredTables: Array.isArray(parsed.unrestoredTables)
+              ? parsed.unrestoredTables.filter((x): x is string => typeof x === 'string')
+              : undefined,
+          };
+        }
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function stripDeferredManifestsFromNotes(notes: string | null | undefined): string {
+  if (!notes) return '';
+  return notes
+    .split(/\r?\n/u)
+    .filter(
+      (line) =>
+        !line.includes(DEFERRED_INDEX_MANIFEST_TAG) &&
+        !line.includes(DEFERRED_AUTOVACUUM_MANIFEST_TAG),
+    )
+    .join('\n')
+    .trim();
+}
+
+function formatSyncRunNotesWithManifests(
+  baseNotes: string | null | undefined,
+  manifests: {
+    readonly indexManifest?: DeferredIndexManifest;
+    readonly autovacuumManifest?: DeferredAutovacuumManifest;
+  },
+): string {
+  const parts: string[] = [];
+  const cleanBase = stripDeferredManifestsFromNotes(baseNotes);
+  if (cleanBase) parts.push(cleanBase);
+  if (manifests.indexManifest) {
+    parts.push(`${DEFERRED_INDEX_MANIFEST_TAG}${JSON.stringify(manifests.indexManifest)}`);
+  }
+  if (manifests.autovacuumManifest) {
+    parts.push(
+      `${DEFERRED_AUTOVACUUM_MANIFEST_TAG}${JSON.stringify(manifests.autovacuumManifest)}`,
+    );
+  }
+  return parts.join('\n');
+}
+
+/**
+ * 在 PostgreSQL SQL 内直接用 `::boolean` 解析 `autovacuum_enabled`（支持 true/false/t/f/yes/no/on/off/1/0 等全部合法写法），
+ * 同时捕获原始文本（经白名单正则校验后原样写回，保持 pg_class.reloptions 原样不变）。
+ */
+async function fetchLiveAutovacuumSettings(
+  db: PrismaClient,
+): Promise<CapturedTableAutovacuumSetting[]> {
+  const managedList = [...MANAGED_PATENT_DATA_TABLE_LIST];
+  const rows = await db.$queryRaw<
+    Array<{
+      tablename: string;
+      autovacuum_enabled: boolean | null;
+      autovacuum_raw: string | null;
+      toast_autovacuum_enabled: boolean | null;
+      toast_autovacuum_raw: string | null;
+    }>
+  >(Prisma.sql`
+    SELECT
+      c.relname AS tablename,
+      (
+        SELECT split_part(opt, '=', 2)::boolean
+        FROM unnest(COALESCE(c.reloptions, '{}'::text[])) AS opt
+        WHERE opt LIKE 'autovacuum_enabled=%'
+        LIMIT 1
+      ) AS autovacuum_enabled,
+      (
+        SELECT split_part(opt, '=', 2)
+        FROM unnest(COALESCE(c.reloptions, '{}'::text[])) AS opt
+        WHERE opt LIKE 'autovacuum_enabled=%'
+        LIMIT 1
+      ) AS autovacuum_raw,
+      (
+        SELECT split_part(opt, '=', 2)::boolean
+        FROM unnest(COALESCE(t.reloptions, '{}'::text[])) AS opt
+        WHERE opt LIKE 'autovacuum_enabled=%'
+        LIMIT 1
+      ) AS toast_autovacuum_enabled,
+      (
+        SELECT split_part(opt, '=', 2)
+        FROM unnest(COALESCE(t.reloptions, '{}'::text[])) AS opt
+        WHERE opt LIKE 'autovacuum_enabled=%'
+        LIMIT 1
+      ) AS toast_autovacuum_raw
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    LEFT JOIN pg_class t ON t.oid = c.reltoastrelid
+    WHERE n.nspname = 'patent'
+      AND c.relkind = 'r'
+      AND c.relname = ANY(${managedList}::text[])
+    ORDER BY c.relname ASC
+  `);
+  return rows
+    .filter((r) => MANAGED_PATENT_DATA_TABLES.has(r.tablename))
+    .map((r) => {
+      const mainRaw = sanitizeAutovacuumRawValue(r.autovacuum_raw);
+      const toastRaw = sanitizeAutovacuumRawValue(r.toast_autovacuum_raw);
+      return {
+        tablename: r.tablename as ManagedPatentDataTable,
+        autovacuumEnabled: typeof r.autovacuum_enabled === 'boolean' ? r.autovacuum_enabled : null,
+        ...(mainRaw !== null ? { autovacuumRawValue: mainRaw } : {}),
+        toastAutovacuumEnabled:
+          typeof r.toast_autovacuum_enabled === 'boolean' ? r.toast_autovacuum_enabled : null,
+        ...(toastRaw !== null ? { toastAutovacuumRawValue: toastRaw } : {}),
+      };
+    });
+}
+
+async function resolveTargetAutovacuumSettings(
+  db: PrismaClient,
+  excludeSyncRunId: string | null,
+): Promise<{
+  capturedFrom: 'live_catalog' | 'recovered_manifest';
+  targetSettings: CapturedTableAutovacuumSetting[];
+  hasUnrecoveredPriorManifest: boolean;
+}> {
+  const liveSettings = await fetchLiveAutovacuumSettings(db);
+  const recentManifestRuns = await db.$queryRaw<
+    Array<{ id: string; status: string; notes: string | null }>
+  >(Prisma.sql`
+    SELECT id::text AS id, status, notes
+    FROM patent.sync_run
+    WHERE notes LIKE ${`%${DEFERRED_AUTOVACUUM_MANIFEST_TAG}%`}
+      AND (${excludeSyncRunId}::uuid IS NULL OR id <> ${excludeSyncRunId}::uuid)
+    ORDER BY started_at DESC
+    LIMIT 20
+  `);
+  const latestManifest = parseDeferredAutovacuumManifest(recentManifestRuns[0]?.notes);
+  if (latestManifest && !latestManifest.restored) {
+    const merged = new Map<ManagedPatentDataTable, CapturedTableAutovacuumSetting>();
+    for (const s of liveSettings) merged.set(s.tablename, s);
+    for (const s of latestManifest.tables) merged.set(s.tablename, s);
+    return {
+      capturedFrom: 'recovered_manifest',
+      targetSettings: [...merged.values()].sort((a, b) =>
+        a.tablename.localeCompare(b.tablename),
+      ),
+      hasUnrecoveredPriorManifest: true,
+    };
+  }
+
+  // S1 二道防线：若当前 6 张表及 TOAST 恰好全部处于 autovacuum_enabled=false（与本入库器暂停特征完全一致），
+  // 但最新清单已标 restored=true 或不存在未恢复最新清单，绝不把 false 当成原值并覆盖清单，也不猜测更早历史行，
+  // 而是直接打印醒目告警并拒绝启动，要求人工核对 pg_class.reloptions 或执行 RESET。
+  const allLivePaused =
+    liveSettings.length === MANAGED_PATENT_DATA_TABLE_LIST.length &&
+    liveSettings.every(
+      (s) => s.autovacuumEnabled === false && s.toastAutovacuumEnabled === false,
+    );
+  if (allLivePaused) {
+    console.error(
+      JSON.stringify({
+        event: 'PATENT_IMPORT_AUTOVACUUM_ALL_PAUSED_AMBIGUOUS',
+        latestManifestSyncRunId: recentManifestRuns[0]?.id ?? null,
+        latestManifestRestored: latestManifest?.restored ?? null,
+        tables: liveSettings.map((s) => s.tablename),
+        actionRequired:
+          'inspect pg_class.reloptions on patent.* tables and run ALTER TABLE patent.<table> RESET (autovacuum_enabled, toast.autovacuum_enabled) before retrying',
+      }),
+    );
+    throw new Error(
+      'PATENT_IMPORT_AUTOVACUUM_ALL_PAUSED_AMBIGUOUS: all 6 patent tables and TOAST tables currently have autovacuum_enabled=false while latest manifest is restored=true or absent; refusing to treat false as original baseline (inspect pg_class.reloptions and run ALTER TABLE patent.<table> RESET (autovacuum_enabled, toast.autovacuum_enabled) before retrying)',
+    );
+  }
+
+  return {
+    capturedFrom: 'live_catalog',
+    targetSettings: liveSettings,
+    hasUnrecoveredPriorManifest: false,
+  };
+}
+
+function buildAutovacuumRestoreDdls(spec: CapturedTableAutovacuumSetting): string[] {
+  if (!MANAGED_PATENT_DATA_TABLES.has(spec.tablename)) {
+    throw new Error(`PATENT_AUTOVACUUM_TABLE_FORBIDDEN: ${spec.tablename}`);
+  }
+  const fq = `patent.${spec.tablename}`;
+  if (spec.autovacuumEnabled === null && spec.toastAutovacuumEnabled === null) {
+    return [`ALTER TABLE ${fq} RESET (autovacuum_enabled, toast.autovacuum_enabled)`];
+  }
+  const ddls: string[] = [];
+  if (spec.autovacuumEnabled === null) {
+    ddls.push(`ALTER TABLE ${fq} RESET (autovacuum_enabled)`);
+  } else {
+    const rawVal =
+      sanitizeAutovacuumRawValue(spec.autovacuumRawValue) ??
+      (spec.autovacuumEnabled ? 'true' : 'false');
+    ddls.push(`ALTER TABLE ${fq} SET (autovacuum_enabled = '${rawVal}')`);
+  }
+  if (spec.toastAutovacuumEnabled === null) {
+    ddls.push(`ALTER TABLE ${fq} RESET (toast.autovacuum_enabled)`);
+  } else {
+    const rawToastVal =
+      sanitizeAutovacuumRawValue(spec.toastAutovacuumRawValue) ??
+      (spec.toastAutovacuumEnabled ? 'true' : 'false');
+    ddls.push(`ALTER TABLE ${fq} SET (toast.autovacuum_enabled = '${rawToastVal}')`);
+  }
+  return ddls;
+}
+
+interface PatentImportAdvisoryLockHandle {
+  readonly backendPid: number;
+  readonly release: () => Promise<void>;
+}
+
+function extractDatasourceUrlFromPrisma(
+  db: PrismaClient,
+  explicitUrl?: string | null,
+): string | null {
+  if (explicitUrl && explicitUrl.trim()) return explicitUrl.trim();
+  const internal = db as unknown as {
+    _engineConfig?: {
+      overrideDatasources?: { db?: { url?: string } };
+      datasources?: Array<{ url?: { value?: string } }>;
+    };
+  };
+  const overrideUrl = internal._engineConfig?.overrideDatasources?.db?.url?.trim();
+  if (overrideUrl) return overrideUrl;
+  const dsUrl = internal._engineConfig?.datasources?.[0]?.url?.value?.trim();
+  if (dsUrl) return dsUrl;
+  const envUrl = process.env.DATABASE_URL?.trim();
+  return envUrl || null;
+}
+
+function buildSingleConnectionLockUrl(rawUrl: string): string {
+  const parsed = new URL(rawUrl);
+  parsed.searchParams.set('connection_limit', '1');
+  parsed.searchParams.set('pool_timeout', '15');
+  return parsed.toString();
+}
+
+/**
+ * S1 互斥锁：在一条独立专用单连接（connection_limit=1）上申请会话级 pg_try_advisory_lock，
+ * 全程不开事务（pg_stat_activity 中保持 state='idle'、backend_xid/backend_xmin 均为 NULL，绝不卡住库级 xmin 地平线）；
+ * 第二个并发装载（全量或增量）拿不到锁立即抛出 PATENT_IMPORT_ALREADY_RUNNING 退出；
+ * 进程若被 SIGKILL 强杀，PostgreSQL 会随 TCP/socket 断开立即自动释放会话锁。
+ */
+async function acquirePatentImportAdvisoryLock(
+  db: PrismaClient,
+  explicitUrl?: string | null,
+): Promise<PatentImportAdvisoryLockHandle> {
+  const baseUrl = extractDatasourceUrlFromPrisma(db, explicitUrl);
+  if (!baseUrl) {
+    throw new Error(
+      'PATENT_IMPORT_LOCK_URL_MISSING: cannot create dedicated advisory-lock connection (pass lockDatabaseUrl or construct PrismaClient with datasourceUrl)',
+    );
+  }
+  const ClientCtor = db.constructor as new (args: { datasourceUrl: string }) => PrismaClient;
+  const lockClient = new ClientCtor({
+    datasourceUrl: buildSingleConnectionLockUrl(baseUrl),
+  });
+  await lockClient.$connect();
+  try {
+    const rows = await lockClient.$queryRaw<Array<{ locked: boolean; pid: number }>>(Prisma.sql`
+      SELECT
+        pg_try_advisory_lock(${PATENT_IMPORT_ADVISORY_LOCK_NS}::int4, ${PATENT_IMPORT_ADVISORY_LOCK_ID}::int4) AS locked,
+        pg_backend_pid()::int AS pid
+    `);
+    const acquired = Boolean(rows[0]?.locked);
+    const backendPid = Number(rows[0]?.pid ?? 0);
+    if (!acquired) {
+      await lockClient.$disconnect().catch(() => undefined);
+      throw new Error(
+        `PATENT_IMPORT_ALREADY_RUNNING: another patent import/rebuild process already holds session advisory lock (${PATENT_IMPORT_ADVISORY_LOCK_NS}, ${PATENT_IMPORT_ADVISORY_LOCK_ID}); refusing concurrent run`,
+      );
+    }
+    let released = false;
+    return {
+      backendPid,
+      release: async () => {
+        if (released) return;
+        released = true;
+        try {
+          await lockClient.$queryRaw(Prisma.sql`
+            SELECT pg_advisory_unlock(${PATENT_IMPORT_ADVISORY_LOCK_NS}::int4, ${PATENT_IMPORT_ADVISORY_LOCK_ID}::int4)
+          `);
+        } catch {
+          // ignore unlock error on disconnect
+        } finally {
+          await lockClient.$disconnect().catch(() => undefined);
+        }
+      },
+    };
+  } catch (err) {
+    await lockClient.$disconnect().catch(() => undefined);
+    throw err;
+  }
+}
+
+async function pauseAutovacuumOnManagedTables(
+  db: PrismaClient,
+  specs: ReadonlyArray<CapturedTableAutovacuumSetting>,
+): Promise<void> {
+  if (specs.length === 0) return;
+  await db.$transaction(
+    async (tx) => {
+      await tx.$executeRaw(Prisma.sql`SET LOCAL lock_timeout = '10s'`);
+      await tx.$executeRaw(Prisma.sql`SET LOCAL statement_timeout = '60s'`);
+      for (const spec of specs) {
+        if (!MANAGED_PATENT_DATA_TABLES.has(spec.tablename)) {
+          throw new Error(`PATENT_AUTOVACUUM_TABLE_FORBIDDEN: ${spec.tablename}`);
+        }
+        const ddl = `ALTER TABLE patent.${spec.tablename} SET (autovacuum_enabled = false, toast.autovacuum_enabled = false)`;
+        await tx.$executeRaw(Prisma.sql`SELECT set_config('patent.ddl', ${ddl}, true)`);
+        await tx.$executeRaw(Prisma.sql`DO $$ BEGIN EXECUTE current_setting('patent.ddl'); END $$`);
+      }
+    },
+    { maxWait: 15_000, timeout: 90_000 },
+  );
+}
+
+async function restoreOneTableAutovacuum(
+  db: PrismaClient,
+  spec: CapturedTableAutovacuumSetting,
+  lockTimeoutSec: number,
+): Promise<void> {
+  const ddls = buildAutovacuumRestoreDdls(spec);
+  await db.$transaction(
+    async (tx) => {
+      await tx.$executeRaw(
+        Prisma.sql`SELECT set_config('lock_timeout', ${`${lockTimeoutSec}s`}, true)`,
+      );
+      await tx.$executeRaw(Prisma.sql`SET LOCAL statement_timeout = '60s'`);
+      for (const ddl of ddls) {
+        await tx.$executeRaw(Prisma.sql`SELECT set_config('patent.ddl', ${ddl}, true)`);
+        await tx.$executeRaw(Prisma.sql`DO $$ BEGIN EXECUTE current_setting('patent.ddl'); END $$`);
+      }
+    },
+    { maxWait: 15_000, timeout: 90_000 },
+  );
+}
+
+async function restoreAutovacuumSettingsStrict(
+  db: PrismaClient,
+  specs: ReadonlyArray<CapturedTableAutovacuumSetting>,
+  lockTimeoutSec = 30,
+): Promise<void> {
+  for (const spec of specs) {
+    await restoreOneTableAutovacuum(db, spec, lockTimeoutSec);
+  }
+}
+
+async function restoreAutovacuumSettingsBestEffort(
+  db: PrismaClient,
+  specs: ReadonlyArray<CapturedTableAutovacuumSetting>,
+): Promise<Array<{ tablename: string; error: string }>> {
+  const failures: Array<{ tablename: string; error: string }> = [];
+  for (const spec of specs) {
+    try {
+      await restoreOneTableAutovacuum(db, spec, 5);
+    } catch (err) {
+      const msg = (err instanceof Error ? err.message : String(err)).slice(0, 300);
+      failures.push({ tablename: spec.tablename, error: msg });
+    }
+  }
+  return failures;
+}
+
+function diffAutovacuumSettings(
+  expected: ReadonlyArray<CapturedTableAutovacuumSetting>,
+  actual: ReadonlyArray<CapturedTableAutovacuumSetting>,
+): string[] {
+  const actualByName = new Map(actual.map((s) => [s.tablename, s]));
+  const mismatches: string[] = [];
+  for (const exp of expected) {
+    const act = actualByName.get(exp.tablename);
+    if (!act) {
+      mismatches.push(`missing:${exp.tablename}`);
+    } else if (
+      act.autovacuumEnabled !== exp.autovacuumEnabled ||
+      act.toastAutovacuumEnabled !== exp.toastAutovacuumEnabled
+    ) {
+      mismatches.push(
+        `mismatch:${exp.tablename}(expected=${String(exp.autovacuumEnabled)}/${String(exp.toastAutovacuumEnabled)},actual=${String(act.autovacuumEnabled)}/${String(act.toastAutovacuumEnabled)})`,
+      );
+    }
+  }
+  return mismatches;
+}
+
+async function hasPublicationPctNumberColumn(db: PrismaClient): Promise<boolean> {
+  const rows = await db.$queryRaw<Array<{ present: boolean }>>(Prisma.sql`
+    SELECT EXISTS (
+      SELECT 1
+      FROM pg_attribute a
+      WHERE a.attrelid = 'patent.publication'::regclass
+        AND NOT a.attisdropped
+        AND a.attname = 'pct_number'
+    ) AS present
+  `);
+  return Boolean(rows[0]?.present);
+}
+
+async function resolveTargetSecondaryIndexes(
+  db: PrismaClient,
+  excludeSyncRunId: string | null,
+  pctNumberPresent: boolean,
+): Promise<{
+  capturedFrom: 'live_catalog' | 'recovered_manifest' | 'fallback_baseline';
+  targetIndexes: CapturedSecondaryIndex[];
+  hasUnrecoveredPriorManifest: boolean;
+}> {
+  const liveValid = (await fetchLiveSecondaryIndexes(db)).filter((r) => r.indisvalid);
+  const liveByName = new Map(liveValid.map((r) => [r.indexname, r]));
+
+  const lastManifestRuns = await db.$queryRaw<
+    Array<{ id: string; status: string; notes: string | null }>
+  >(Prisma.sql`
+    SELECT id::text AS id, status, notes
+    FROM patent.sync_run
+    WHERE notes LIKE ${`%${DEFERRED_INDEX_MANIFEST_TAG}%`}
+      AND (${excludeSyncRunId}::uuid IS NULL OR id <> ${excludeSyncRunId}::uuid)
+    ORDER BY started_at DESC
+    LIMIT 1
+  `);
+
+  const priorManifest = parseDeferredIndexManifest(lastManifestRuns[0]?.notes);
+  if (priorManifest && !priorManifest.restored) {
+    const merged = new Map<string, CapturedSecondaryIndex>();
+    for (const item of priorManifest.indexes) {
+      merged.set(item.indexname, item);
+    }
+    for (const [name, live] of liveByName.entries()) {
+      merged.set(name, {
+        tablename: live.tablename,
+        indexname: live.indexname,
+        indexdef: live.indexdef,
+      });
+    }
+    return {
+      capturedFrom: 'recovered_manifest',
+      targetIndexes: [...merged.values()].sort((a, b) =>
+        a.indexname.localeCompare(b.indexname),
+      ),
+      hasUnrecoveredPriorManifest: true,
+    };
+  }
+
+  if (liveByName.size === 0 && !priorManifest) {
+    const priorFailedClearRuns = await db.$queryRaw<Array<{ cnt: number }>>(Prisma.sql`
+      SELECT COUNT(*)::int AS cnt
+      FROM patent.sync_run
+      WHERE clears_unlogged_data = true
+        AND status <> 'SUCCEEDED'
+        AND (${excludeSyncRunId}::uuid IS NULL OR id <> ${excludeSyncRunId}::uuid)
+    `);
+    if ((priorFailedClearRuns[0]?.cnt ?? 0) > 0) {
+      const fallback = FALLBACK_BASELINE_INDEXES.filter(
+        (s) => !s.requiresPctNumberColumn || pctNumberPresent,
+      ).map(({ tablename, indexname, indexdef }) => ({ tablename, indexname, indexdef }));
+      console.warn(
+        JSON.stringify({
+          event: 'PATENT_IMPORT_INDEX_FALLBACK_BASELINE_USED',
+          reason: 'zero live secondary indexes after interrupted legacy rebuild without manifest',
+          count: fallback.length,
+        }),
+      );
+      return {
+        capturedFrom: 'fallback_baseline',
+        targetIndexes: fallback.sort((a, b) => a.indexname.localeCompare(b.indexname)),
+        hasUnrecoveredPriorManifest: true,
+      };
+    }
+  }
+
+  return {
+    capturedFrom: 'live_catalog',
+    targetIndexes: [...liveByName.values()]
+      .map(({ tablename, indexname, indexdef }) => ({ tablename, indexname, indexdef }))
+      .sort((a, b) => a.indexname.localeCompare(b.indexname)),
+    hasUnrecoveredPriorManifest: false,
+  };
+}
+
+async function dropCapturedBulkIndexes(
+  db: PrismaClient,
+  specs: ReadonlyArray<CapturedSecondaryIndex>,
+): Promise<void> {
+  if (specs.length === 0) return;
+  await db.$transaction(
+    async (tx) => {
+      await tx.$executeRaw(Prisma.sql`SET LOCAL lock_timeout = '10s'`);
+      await tx.$executeRaw(Prisma.sql`SET LOCAL statement_timeout = '60s'`);
+      for (const spec of specs) {
+        validateCapturedIndexSpec(spec);
+        const dropDdl = `DROP INDEX IF EXISTS patent.${spec.indexname}`;
+        await tx.$executeRaw(Prisma.sql`SELECT set_config('patent.ddl', ${dropDdl}, true)`);
+        await tx.$executeRaw(Prisma.sql`DO $$ BEGIN EXECUTE current_setting('patent.ddl'); END $$`);
+      }
+    },
+    { maxWait: 15_000, timeout: 90_000 },
+  );
+}
+
+async function buildOneCapturedIndex(
+  db: PrismaClient,
+  spec: CapturedSecondaryIndex,
+  lockTimeoutSec: number,
+): Promise<void> {
+  const createIfNotExistsDdl = validateCapturedIndexSpec(spec);
+  await db.$transaction(
+    async (tx) => {
+      await tx.$executeRaw(
+        Prisma.sql`SELECT set_config('lock_timeout', ${`${lockTimeoutSec}s`}, true)`,
+      );
+      await tx.$executeRaw(Prisma.sql`SET LOCAL statement_timeout = '3600s'`);
+      await tx.$executeRaw(Prisma.sql`SET LOCAL maintenance_work_mem = '256MB'`);
+      await tx.$executeRaw(Prisma.sql`SET LOCAL max_parallel_maintenance_workers = 0`);
+      await tx.$executeRaw(
+        Prisma.sql`SELECT set_config('patent.ddl', ${createIfNotExistsDdl}, true)`,
+      );
+      await tx.$executeRaw(Prisma.sql`DO $$ BEGIN EXECUTE current_setting('patent.ddl'); END $$`);
+    },
+    { maxWait: 15_000, timeout: 3_600_000 },
+  );
+}
+
+async function buildCapturedBulkIndexesStrict(
+  db: PrismaClient,
+  specs: ReadonlyArray<CapturedSecondaryIndex>,
+  activeSyncId: string,
+  stageLabel: string,
+): Promise<void> {
+  const stageStartMs = Date.now();
+  for (let i = 0; i < specs.length; i += 1) {
+    const spec = specs[i]!;
+    const idxStartMs = Date.now();
+    await buildOneCapturedIndex(db, spec, 30);
+    await refreshSyncRunHeartbeat(db, activeSyncId);
+    emitLoadProgress({
+      syncRunId: activeSyncId,
+      step: stageLabel,
+      indexName: spec.indexname,
+      tableName: spec.tablename,
+      completed: i + 1,
+      total: specs.length,
+      indexDurationSec: Number(((Date.now() - idxStartMs) / 1000).toFixed(2)),
+      elapsedSec: Number(((Date.now() - stageStartMs) / 1000).toFixed(1)),
+      nodeRssMb: Math.round(process.memoryUsage().rss / 1_048_576),
+    });
+  }
+}
+
+async function restoreCapturedBulkIndexesBestEffort(
+  db: PrismaClient,
+  specs: ReadonlyArray<CapturedSecondaryIndex>,
+): Promise<Array<{ name: string; error: string }>> {
+  const failures: Array<{ name: string; error: string }> = [];
+  for (const spec of specs) {
+    try {
+      await buildOneCapturedIndex(db, spec, 5);
+    } catch (err) {
+      const msg = (err instanceof Error ? err.message : String(err)).slice(0, 300);
+      failures.push({ name: spec.indexname, error: msg });
+    }
+  }
+  return failures;
+}
+
+async function runOwnerTableAnalyze(
+  db: PrismaClient,
+  analyzeSql: Prisma.Sql,
+): Promise<void> {
+  await db.$transaction(
+    async (tx) => {
+      await tx.$executeRaw(Prisma.sql`SET LOCAL lock_timeout = '30s'`);
+      await tx.$executeRaw(Prisma.sql`SET LOCAL statement_timeout = '1800s'`);
+      await tx.$executeRaw(analyzeSql);
+    },
+    { maxWait: 15_000, timeout: 1_800_000 },
+  );
+}
+
 export async function loadSnapshotsIntoDatabase(
   opts: LoadSnapshotsOptions,
 ): Promise<LoadSnapshotsSummary> {
   const { db, mainSnapshotDir } = opts;
-  const batchSize = Math.min(Math.max(Math.floor(opts.batchSize ?? 1_000), 50), 5_000);
+  const batchSize = Math.min(
+    Math.max(Math.floor(opts.batchSize ?? DEFAULT_LOAD_BATCH_SIZE), 50),
+    10_000,
+  );
+  const edgeBatchSize = Math.min(Math.max(batchSize * 10, 5_000), 50_000);
+  const maxDictCacheSize = Math.max(
+    Math.floor(opts.maxDictIdCacheSize ?? DEFAULT_MAX_BOUNDED_DICT_ID_CACHE),
+    1,
+  );
+  const progressEveryBatches = Math.max(
+    Math.floor(opts.progressLogIntervalBatches ?? DEFAULT_PROGRESS_LOG_EVERY_BATCHES),
+    1,
+  );
   const recentMinDate = opts.recentMinDate ?? 20240101;
   const executedBy = sanitizeExecutedBy(opts.executedBy);
   const billingMonth = currentBillingMonth();
+  const stepDurationsMs: Record<string, number> = {};
 
   // 1. 严格校验 SHA256SUMS（拒绝任何未列入清单的 *.parquet，强制要求主快照含 publication + citation_edge）
   const verifiedMainFiles = verifySnapshotManifest(mainSnapshotDir, {
@@ -313,27 +2002,80 @@ export async function loadSnapshotsIntoDatabase(
       .map((f) => join(mainSnapshotDir, f));
   }
 
-  // 2. 验证连接身份具备切换 patent_import_writer 角色权限且非 app_user
+  // 2. 验证连接身份具备切换 patent_import_writer 角色权限且非 app_user；清空重灌模式额外要求表/schema 属主或超管权限以执行索引 DDL 与 VACUUM
   const connInfo = await db.$queryRaw<
-    Array<{ session_user: string; can_set_writer: boolean }>
+    Array<{ session_user: string; can_set_writer: boolean; can_manage_ddl: boolean }>
   >(Prisma.sql`
     SELECT
       session_user::text AS session_user,
-      pg_has_role(session_user, 'patent_import_writer', 'USAGE')
-        OR (SELECT rolsuper FROM pg_roles WHERE rolname = session_user) AS can_set_writer
+      (
+        pg_has_role(session_user, 'patent_import_writer', 'USAGE')
+        OR (SELECT rolsuper FROM pg_roles WHERE rolname = session_user)
+      ) AS can_set_writer,
+      (
+        (SELECT rolsuper FROM pg_roles WHERE rolname = session_user)
+        OR (
+          pg_has_role(session_user, (SELECT relowner FROM pg_class WHERE oid = 'patent.publication'::regclass), 'USAGE')
+          AND pg_has_role(session_user, (SELECT nspowner FROM pg_namespace WHERE nspname = 'patent'), 'USAGE')
+        )
+      ) AS can_manage_ddl
   `);
   if (!connInfo[0] || connInfo[0].session_user === 'app_user' || !connInfo[0].can_set_writer) {
     throw new Error(
       `PATENT_IMPORT_PRINCIPAL_CANNOT_ASSUME_WRITER: session_user=${connInfo[0]?.session_user ?? 'unknown'}`,
     );
   }
+  if (opts.clearsUnloggedData && !connInfo[0].can_manage_ddl) {
+    throw new Error(
+      `PATENT_IMPORT_PRINCIPAL_CANNOT_MANAGE_INDEXES: clearsUnloggedData=true requires patent schema/table owner or superuser (session_user=${connInfo[0].session_user})`,
+    );
+  }
 
-  // 3. 先收口历史超时孤儿行，再创建/切换本次 sync_run 记录
+  // 2.5 S1 互斥锁：在专用非事务单连接上持有会话级 pg_try_advisory_lock 直到整次运行（含 catch 恢复）结束
+  const advisoryLock = await acquirePatentImportAdvisoryLock(db, opts.lockDatabaseUrl);
+  try {
+  // 3. 先收口历史超时孤儿行，抓取/恢复目标二级索引清单与 autovacuum 设置清单并持久化进 sync_run.notes
   const staleRunsClosed = await closeStaleRunningSyncRuns(db, executedBy);
+  const pctNumberPresent = await hasPublicationPctNumberColumn(db);
+  const resolvedIndexPlan = await resolveTargetSecondaryIndexes(
+    db,
+    opts.existingSyncRunId ?? null,
+    pctNumberPresent,
+  );
+  const resolvedAutovacuumPlan = await resolveTargetAutovacuumSettings(
+    db,
+    opts.existingSyncRunId ?? null,
+  );
+  const targetSecondaryIndexes = resolvedIndexPlan.targetIndexes;
+  const targetAutovacuumSettings = resolvedAutovacuumPlan.targetSettings;
+  const stageAIndexes = targetSecondaryIndexes.filter((s) =>
+    STAGE_A_PRIORITY_INDEX_NAMES.has(s.indexname),
+  );
+  const stageBIndexes = targetSecondaryIndexes.filter(
+    (s) => !STAGE_A_PRIORITY_INDEX_NAMES.has(s.indexname),
+  );
 
   const initialFromWatermark =
     opts.watermarkFromDate ?? mainMeta.watermarkFromDate ?? null;
   const initialToWatermark = opts.watermarkToDate ?? mainMeta.watermarkToDate ?? null;
+
+  let baseNotes = opts.notes ?? null;
+  const initialNotesToPersist = opts.clearsUnloggedData
+    ? formatSyncRunNotesWithManifests(baseNotes, {
+        indexManifest: {
+          version: 1,
+          capturedFrom: resolvedIndexPlan.capturedFrom,
+          restored: false,
+          indexes: targetSecondaryIndexes,
+        },
+        autovacuumManifest: {
+          version: 1,
+          capturedFrom: resolvedAutovacuumPlan.capturedFrom,
+          restored: false,
+          tables: targetAutovacuumSettings,
+        },
+      })
+    : baseNotes;
 
   let syncRunId = opts.existingSyncRunId ?? null;
   await runAsPatentImportWriter(db, async (tx) => {
@@ -360,7 +2102,7 @@ export async function loadSnapshotsIntoDatabase(
           ${opts.bytesBilled ?? null},
           ${opts.projectMonthBytesBefore ?? null},
           ${opts.bqJobId ?? null},
-          ${opts.notes ?? null},
+          ${initialNotesToPersist},
           ${executedBy},
           clock_timestamp(),
           clock_timestamp()
@@ -369,6 +2111,27 @@ export async function loadSnapshotsIntoDatabase(
       `);
       syncRunId = created[0]!.id;
     } else {
+      const existingRow = await tx.$queryRaw<Array<{ notes: string | null }>>(Prisma.sql`
+        SELECT notes FROM patent.sync_run WHERE id = ${syncRunId}::uuid
+      `);
+      baseNotes = opts.notes ?? stripDeferredManifestsFromNotes(existingRow[0]?.notes) ?? null;
+      const mergedExistingNotes = opts.clearsUnloggedData
+        ? formatSyncRunNotesWithManifests(baseNotes, {
+            indexManifest: {
+              version: 1,
+              capturedFrom: resolvedIndexPlan.capturedFrom,
+              restored: false,
+              indexes: targetSecondaryIndexes,
+            },
+            autovacuumManifest: {
+              version: 1,
+              capturedFrom: resolvedAutovacuumPlan.capturedFrom,
+              restored: false,
+              tables: targetAutovacuumSettings,
+            },
+          })
+        : (baseNotes || existingRow[0]?.notes || null);
+
       await tx.$executeRaw(Prisma.sql`
         UPDATE patent.sync_run
         SET status = ${targetStatus},
@@ -378,7 +2141,7 @@ export async function loadSnapshotsIntoDatabase(
             watermark_to_date = COALESCE(${initialToWatermark}, watermark_to_date),
             bytes_billed = COALESCE(${opts.bytesBilled ?? null}, bytes_billed),
             bq_job_id = COALESCE(${opts.bqJobId ?? null}, bq_job_id),
-            notes = COALESCE(${opts.notes ?? null}, notes),
+            notes = ${mergedExistingNotes},
             heartbeat_at = clock_timestamp()
         WHERE id = ${syncRunId}::uuid
       `);
@@ -403,6 +2166,7 @@ export async function loadSnapshotsIntoDatabase(
 
   const activeSyncId = syncRunId!;
   const dictIdCache = new Map<string, number>();
+  const dictKnownNaturalPersonIds = new Set<number>();
 
   let publicationsLoaded = 0;
   let publicationAssigneesLoaded = 0;
@@ -410,11 +2174,132 @@ export async function loadSnapshotsIntoDatabase(
   let benchmarkAnchorsLoaded = 0;
   let citationEdgesLoaded = 0;
 
+  let dictCacheHits = 0;
+  let dictCacheMisses = 0;
+  let dictCacheEvictions = 0;
+  let dictCachePeakSize = 0;
+  let dictUpsertsSent = 0;
+  let dictUpsertConflicts = 0;
+  let pubPureInsertRows = 0;
+  let pubConflictFallbackRows = 0;
+  let pubActualConflicts = 0;
+  let paPureInsertRows = 0;
+  let paConflictFallbackRows = 0;
+  let invPureInsertRows = 0;
+  let invConflictFallbackRows = 0;
+  let benchPureInsertRows = 0;
+  let benchConflictFallbackRows = 0;
+  let edgePureInsertRows = 0;
+  let edgeConflictFallbackRows = 0;
+  let autovacuumPausedTables = 0;
+  let presortPeakDiskBytes = 0;
+  const presortTempDir =
+    opts.clearsUnloggedData && opts.presortTempDir && opts.presortTempDir.trim()
+      ? resolve(opts.presortTempDir.trim())
+      : null;
+  const presortPubRunRows = Math.max(
+    Math.floor(opts.presortPubRunRows ?? DEFAULT_PRESORT_PUB_RUN_ROWS),
+    10_000,
+  );
+  const presortEdgeRunRows = Math.max(
+    Math.floor(opts.presortEdgeRunRows ?? DEFAULT_PRESORT_EDGE_RUN_ROWS),
+    50_000,
+  );
+  let recoveredPriorAutovacuumInIncremental = false;
+  let lastHeartbeatMs = Date.now();
+
+  const maybeTouchHeartbeatInTx = async (tx: PrismaTx): Promise<void> => {
+    const now = Date.now();
+    if (now - lastHeartbeatMs >= HEARTBEAT_MIN_INTERVAL_MS) {
+      await tx.$executeRaw(Prisma.sql`
+        UPDATE patent.sync_run
+        SET heartbeat_at = clock_timestamp()
+        WHERE id = ${activeSyncId}::uuid
+      `);
+      lastHeartbeatMs = now;
+    }
+  };
+
   try {
-    // 4. 流式分批装载 publication + publication_assignee + publication_inventor + assignee_dict（常驻内存恒定）
-    let pendingPubs: Array<Record<string, unknown>> = [];
-    let pendingInventors: Array<Record<string, unknown>> = [];
-    let pendingPubAssignees: Array<{
+    // 增量模式若发现上次清空式重建被强杀留有未恢复索引，提前拒绝以免写半截数据；
+    // 若索引已完整但上次强杀遗留了未恢复的 autovacuum 设置，则在具备 DDL 权限时自动恢复。
+    if (!opts.clearsUnloggedData && resolvedIndexPlan.hasUnrecoveredPriorManifest) {
+      const liveNow = (await fetchLiveSecondaryIndexes(db)).filter((r) => r.indisvalid);
+      const liveSet = new Set(liveNow.map((r) => `${r.indexname}\0${r.indexdef}`));
+      const missingFromPrior = targetSecondaryIndexes
+        .filter((s) => !liveSet.has(`${s.indexname}\0${s.indexdef}`))
+        .map((s) => s.indexname);
+      if (missingFromPrior.length > 0) {
+        throw new Error(
+          `PATENT_IMPORT_INDEXES_INCOMPLETE: prior interrupted rebuild left ${missingFromPrior.length} unrestored secondary indexes (${missingFromPrior.slice(0, 8).join(',')}); run full rebuild first`,
+        );
+      }
+    }
+
+    if (!opts.clearsUnloggedData && resolvedAutovacuumPlan.hasUnrecoveredPriorManifest) {
+      const liveAvNow = await fetchLiveAutovacuumSettings(db);
+      const avDiff = diffAutovacuumSettings(targetAutovacuumSettings, liveAvNow);
+      if (avDiff.length > 0) {
+        if (!connInfo[0].can_manage_ddl) {
+          throw new Error(
+            `PATENT_IMPORT_AUTOVACUUM_NOT_RESTORED: prior interrupted rebuild left autovacuum disabled (${avDiff.join(', ')}) and session_user=${connInfo[0].session_user} cannot ALTER TABLE`,
+          );
+        }
+        await restoreAutovacuumSettingsStrict(db, targetAutovacuumSettings, 10);
+        console.warn(
+          JSON.stringify({
+            event: 'PATENT_IMPORT_PRIOR_AUTOVACUUM_RECOVERED',
+            syncRunId: activeSyncId,
+            recoveredTables: targetAutovacuumSettings.map((t) => t.tablename),
+          }),
+        );
+      }
+      recoveredPriorAutovacuumInIncremental = true;
+    }
+
+    if (opts.clearsUnloggedData) {
+      const prepStartMs = Date.now();
+      await dropCapturedBulkIndexes(db, targetSecondaryIndexes);
+      stepDurationsMs.drop_indexes = Date.now() - prepStartMs;
+      emitLoadProgress({
+        syncRunId: activeSyncId,
+        step: 'drop_indexes',
+        droppedCount: targetSecondaryIndexes.length,
+        durationSec: Number((stepDurationsMs.drop_indexes / 1000).toFixed(2)),
+      });
+
+      const avPauseStartMs = Date.now();
+      await pauseAutovacuumOnManagedTables(db, targetAutovacuumSettings);
+      autovacuumPausedTables = targetAutovacuumSettings.length;
+      stepDurationsMs.pause_autovacuum = Date.now() - avPauseStartMs;
+      emitLoadProgress({
+        syncRunId: activeSyncId,
+        step: 'pause_autovacuum',
+        pausedTables: targetAutovacuumSettings.map((t) => t.tablename),
+        durationSec: Number((stepDurationsMs.pause_autovacuum / 1000).toFixed(2)),
+      });
+
+      await refreshSyncRunHeartbeat(db, activeSyncId);
+      lastHeartbeatMs = Date.now();
+    }
+    // 4. 流式分批装载 publication + publication_assignee + publication_inventor + assignee_dict
+    const step4StartMs = Date.now();
+    let pubWindowStartMs = step4StartMs;
+    let pubWindowStartRows = 0;
+    let pubWindowStartDictHits = 0;
+    let pubWindowStartDictMisses = 0;
+    let pubBatchesDone = 0;
+    let pubBatchesSinceLog = 0;
+    let pubRowsProcessed = 0;
+
+    let pubBloom: FastBitBloomFilter | null = opts.clearsUnloggedData
+      ? new FastBitBloomFilter(
+          sumFilesSizeBytes(pubFiles) < 2_000_000 ? 1 << 21 : 1 << 25,
+          4,
+        )
+      : null;
+
+    type PendingPaRow = {
       publication_number: string;
       assignee_seq: number;
       dictKey: string;
@@ -424,7 +2309,22 @@ export async function loadSnapshotsIntoDatabase(
       is_natural_person: boolean;
       publication_date: number | null;
       filing_date: number | null;
-    }> = [];
+    };
+    type PendingInvRow = {
+      publication_number: string;
+      inventor_ordinal: number;
+      name_raw: string | null;
+      name_harmonized: string | null;
+      country_code: string;
+    };
+
+    let pendingPubsInsert: Array<Record<string, unknown>> = [];
+    let pendingPubsUpsert: Array<Record<string, unknown>> = [];
+    let pendingPaInsert: PendingPaRow[] = [];
+    let pendingPaUpsert: PendingPaRow[] = [];
+    let pendingInvInsert: PendingInvRow[] = [];
+    let pendingInvUpsert: PendingInvRow[] = [];
+    const batchSeenPubs = new Set<string>();
     const pendingDictSpecByKey = new Map<
       string,
       {
@@ -441,12 +2341,272 @@ export async function loadSnapshotsIntoDatabase(
         raw_name_variants: Set<string>;
       }
     >();
+    const pendingDictNaturalPersonUpgradeIds = new Set<number>();
+    // 当前批次引用的字典键本地映射（不受 dictIdCache 容量淘汰影响，保证同一批内引用的键 100% 可解析）
+    const batchResolvedDictIds = new Map<string, number>();
+
+    const insertPublicationAssigneeRows = async (
+      tx: PrismaTx,
+      rows: ReadonlyArray<PendingPaRow>,
+      batchDictIds: Map<string, number>,
+      pureInsert: boolean,
+    ): Promise<number> => {
+      if (rows.length === 0) return 0;
+      const pubNos: string[] = new Array(rows.length);
+      const seqs: number[] = new Array(rows.length);
+      const dictIds: number[] = new Array(rows.length);
+      const sources: string[] = new Array(rows.length);
+      const namesRaw: string[] = new Array(rows.length);
+      const countriesRaw: string[] = new Array(rows.length);
+      const isNatural: boolean[] = new Array(rows.length);
+      const pubDates: number[] = new Array(rows.length);
+      const filingDates: number[] = new Array(rows.length);
+      for (let i = 0; i < rows.length; i += 1) {
+        const pa = rows[i]!;
+        const id = batchDictIds.get(pa.dictKey);
+        if (!id) {
+          throw new Error(`PATENT_ASSIGNEE_DICT_ID_MISSING: ${pa.dictKey}`);
+        }
+        pubNos[i] = pa.publication_number;
+        seqs[i] = pa.assignee_seq;
+        dictIds[i] = id;
+        sources[i] = pa.assignee_source;
+        namesRaw[i] = pa.assignee_name_raw;
+        countriesRaw[i] = pa.assignee_country_raw;
+        isNatural[i] = pa.is_natural_person;
+        pubDates[i] = pa.publication_date ?? 0;
+        filingDates[i] = pa.filing_date ?? 0;
+      }
+
+      if (pureInsert) {
+        const affected = await tx.$executeRaw(Prisma.sql`
+          INSERT INTO patent.publication_assignee (
+            publication_number, assignee_seq, assignee_dict_id, assignee_source,
+            assignee_name_raw, assignee_country_raw, is_natural_person,
+            publication_date, filing_date
+          )
+          SELECT
+            u.publication_number,
+            u.assignee_seq::smallint,
+            u.assignee_dict_id,
+            u.assignee_source,
+            u.assignee_name_raw,
+            u.assignee_country_raw,
+            u.is_natural_person,
+            NULLIF(u.publication_date, 0),
+            NULLIF(u.filing_date, 0)
+          FROM UNNEST(
+            ${pubNos}::text[],
+            ${seqs}::int4[],
+            ${dictIds}::bigint[],
+            ${sources}::text[],
+            ${namesRaw}::text[],
+            ${countriesRaw}::varchar(4)[],
+            ${isNatural}::boolean[],
+            ${pubDates}::int4[],
+            ${filingDates}::int4[]
+          ) AS u(
+            publication_number,
+            assignee_seq,
+            assignee_dict_id,
+            assignee_source,
+            assignee_name_raw,
+            assignee_country_raw,
+            is_natural_person,
+            publication_date,
+            filing_date
+          )
+        `);
+        paPureInsertRows += rows.length;
+        return Number(affected);
+      }
+
+      const affected = await tx.$executeRaw(Prisma.sql`
+        INSERT INTO patent.publication_assignee (
+          publication_number, assignee_seq, assignee_dict_id, assignee_source,
+          assignee_name_raw, assignee_country_raw, is_natural_person,
+          publication_date, filing_date
+        )
+        SELECT
+          u.publication_number,
+          u.assignee_seq::smallint,
+          u.assignee_dict_id,
+          u.assignee_source,
+          u.assignee_name_raw,
+          u.assignee_country_raw,
+          u.is_natural_person,
+          NULLIF(u.publication_date, 0),
+          NULLIF(u.filing_date, 0)
+        FROM UNNEST(
+          ${pubNos}::text[],
+          ${seqs}::int4[],
+          ${dictIds}::bigint[],
+          ${sources}::text[],
+          ${namesRaw}::text[],
+          ${countriesRaw}::varchar(4)[],
+          ${isNatural}::boolean[],
+          ${pubDates}::int4[],
+          ${filingDates}::int4[]
+        ) AS u(
+          publication_number,
+          assignee_seq,
+          assignee_dict_id,
+          assignee_source,
+          assignee_name_raw,
+          assignee_country_raw,
+          is_natural_person,
+          publication_date,
+          filing_date
+        )
+        ON CONFLICT (publication_number, assignee_seq) DO UPDATE SET
+          assignee_dict_id = EXCLUDED.assignee_dict_id,
+          assignee_source = EXCLUDED.assignee_source,
+          assignee_name_raw = EXCLUDED.assignee_name_raw,
+          assignee_country_raw = EXCLUDED.assignee_country_raw,
+          is_natural_person = EXCLUDED.is_natural_person,
+          publication_date = EXCLUDED.publication_date,
+          filing_date = EXCLUDED.filing_date
+      `);
+      paConflictFallbackRows += rows.length;
+      return Number(affected);
+    };
+
+    const insertPublicationInventorRows = async (
+      tx: PrismaTx,
+      rows: ReadonlyArray<PendingInvRow>,
+      pureInsert: boolean,
+    ): Promise<number> => {
+      if (rows.length === 0) return 0;
+      const pubNos: string[] = new Array(rows.length);
+      const ordinals: number[] = new Array(rows.length);
+      const namesRaw: string[] = new Array(rows.length);
+      const namesHarm: string[] = new Array(rows.length);
+      const countries: string[] = new Array(rows.length);
+      for (let i = 0; i < rows.length; i += 1) {
+        const inv = rows[i]!;
+        pubNos[i] = inv.publication_number;
+        ordinals[i] = inv.inventor_ordinal;
+        namesRaw[i] = inv.name_raw ?? '';
+        namesHarm[i] = inv.name_harmonized ?? '';
+        countries[i] = inv.country_code;
+      }
+
+      if (pureInsert) {
+        const affected = await tx.$executeRaw(Prisma.sql`
+          INSERT INTO patent.publication_inventor (
+            publication_number, inventor_ordinal, name_raw, name_harmonized,
+            country_code, is_natural_person
+          )
+          SELECT
+            u.publication_number,
+            u.inventor_ordinal::smallint,
+            NULLIF(u.name_raw, ''),
+            NULLIF(u.name_harmonized, ''),
+            u.country_code,
+            true
+          FROM UNNEST(
+            ${pubNos}::text[],
+            ${ordinals}::int4[],
+            ${namesRaw}::text[],
+            ${namesHarm}::text[],
+            ${countries}::varchar(4)[]
+          ) AS u(
+            publication_number,
+            inventor_ordinal,
+            name_raw,
+            name_harmonized,
+            country_code
+          )
+        `);
+        invPureInsertRows += rows.length;
+        return Number(affected);
+      }
+
+      const affected = await tx.$executeRaw(Prisma.sql`
+        INSERT INTO patent.publication_inventor (
+          publication_number, inventor_ordinal, name_raw, name_harmonized,
+          country_code, is_natural_person
+        )
+        SELECT
+          u.publication_number,
+          u.inventor_ordinal::smallint,
+          NULLIF(u.name_raw, ''),
+          NULLIF(u.name_harmonized, ''),
+          u.country_code,
+          true
+        FROM UNNEST(
+          ${pubNos}::text[],
+          ${ordinals}::int4[],
+          ${namesRaw}::text[],
+          ${namesHarm}::text[],
+          ${countries}::varchar(4)[]
+        ) AS u(
+          publication_number,
+          inventor_ordinal,
+          name_raw,
+          name_harmonized,
+          country_code
+        )
+        ON CONFLICT (publication_number, inventor_ordinal) DO UPDATE SET
+          name_raw = EXCLUDED.name_raw,
+          name_harmonized = EXCLUDED.name_harmonized,
+          country_code = EXCLUDED.country_code
+      `);
+      invConflictFallbackRows += rows.length;
+      return Number(affected);
+    };
+
+    const emitPubProgress = (phaseDone: boolean): void => {
+      const now = Date.now();
+      const windowSec = Math.max((now - pubWindowStartMs) / 1000, 0.001);
+      const totalSec = Math.max((now - step4StartMs) / 1000, 0.001);
+      const windowRows = pubRowsProcessed - pubWindowStartRows;
+      const totalLookups = dictCacheHits + dictCacheMisses;
+      const windowHits = dictCacheHits - pubWindowStartDictHits;
+      const windowMisses = dictCacheMisses - pubWindowStartDictMisses;
+      const windowLookups = windowHits + windowMisses;
+      emitLoadProgress({
+        syncRunId: activeSyncId,
+        step: 'load_publication',
+        phaseDone,
+        batchesCompleted: pubBatchesDone,
+        rowsProcessed: pubRowsProcessed,
+        recentRowsPerMin: Math.round((windowRows / windowSec) * 60),
+        avgRowsPerMin: Math.round((pubRowsProcessed / totalSec) * 60),
+        elapsedSec: Number(totalSec.toFixed(1)),
+        dictSize: dictIdCache.size,
+        dictCacheHitRate:
+          totalLookups > 0 ? Number((dictCacheHits / totalLookups).toFixed(4)) : 1,
+        recentDictCacheHitRate:
+          windowLookups > 0 ? Number((windowHits / windowLookups).toFixed(4)) : 1,
+        dictUpsertsSent,
+        dictUpsertConflicts,
+        dictUpsertConflictRate:
+          dictUpsertsSent > 0
+            ? Number((dictUpsertConflicts / dictUpsertsSent).toFixed(4))
+            : 0,
+        pureInsertRows: pubPureInsertRows,
+        conflictFallbackRows: pubConflictFallbackRows,
+        nodeRssMb: Math.round(process.memoryUsage().rss / 1_048_576),
+      });
+      pubWindowStartMs = now;
+      pubWindowStartRows = pubRowsProcessed;
+      pubWindowStartDictHits = dictCacheHits;
+      pubWindowStartDictMisses = dictCacheMisses;
+      pubBatchesSinceLog = 0;
+    };
 
     const flushPublicationBatch = async (): Promise<void> => {
-      if (pendingPubs.length === 0) return;
-      const pubsBatch = pendingPubs;
-      const invBatch = pendingInventors;
-      const paRawBatch = pendingPubAssignees;
+      const batchPubTotal = pendingPubsInsert.length + pendingPubsUpsert.length;
+      if (batchPubTotal === 0) return;
+      const pubsInsertBatch = pendingPubsInsert;
+      const pubsUpsertBatch = pendingPubsUpsert;
+      const paInsertBatch = pendingPaInsert;
+      const paUpsertBatch = pendingPaUpsert;
+      const invInsertBatch = pendingInvInsert;
+      const invUpsertBatch = pendingInvUpsert;
+      const batchDictIds = new Map(batchResolvedDictIds);
+      const npUpgradeIds = [...pendingDictNaturalPersonUpgradeIds];
       const dictBatch = [...pendingDictSpecByKey.entries()].map(([dictKey, v]) => ({
         dictKey,
         name_norm: v.name_norm,
@@ -462,75 +2622,171 @@ export async function loadSnapshotsIntoDatabase(
         raw_name_variants: [...v.raw_name_variants].slice(0, 16),
       }));
 
-      pendingPubs = [];
-      pendingInventors = [];
-      pendingPubAssignees = [];
+      pendingPubsInsert = [];
+      pendingPubsUpsert = [];
+      pendingPaInsert = [];
+      pendingPaUpsert = [];
+      pendingInvInsert = [];
+      pendingInvUpsert = [];
+      batchSeenPubs.clear();
       pendingDictSpecByKey.clear();
+      pendingDictNaturalPersonUpgradeIds.clear();
+      batchResolvedDictIds.clear();
 
       await runAsPatentImportWriter(db, async (tx) => {
         if (dictBatch.length > 0) {
+          dictUpsertsSent += dictBatch.length;
           const dictPayload = JSON.stringify(
             dictBatch.map(({ dictKey: _dk, ...rest }) => rest),
           );
-          const upsertedDicts = await tx.$queryRaw<
-            Array<{ id: bigint; name_norm: string; resolved_country: string }>
-          >(Prisma.sql`
-            INSERT INTO patent.assignee_dict (
-              name_norm, name_norm_ascii_fold, resolved_country, blocking_key,
-              group_brand_stem, legal_form_code, has_legal_form,
-              entity_kind, is_natural_person, is_shell_candidate, raw_name_variants
-            )
-            SELECT
-              r.name_norm,
-              r.name_norm_ascii_fold,
-              r.resolved_country,
-              r.blocking_key,
-              r.group_brand_stem,
-              r.legal_form_code,
-              r.has_legal_form,
-              r.entity_kind,
-              r.is_natural_person,
-              r.is_shell_candidate,
-              r.raw_name_variants
-            FROM jsonb_to_recordset(${dictPayload}::jsonb) AS r(
-              name_norm text,
-              name_norm_ascii_fold text,
-              resolved_country varchar(4),
-              blocking_key varchar(16),
-              group_brand_stem text,
-              legal_form_code varchar(32),
-              has_legal_form boolean,
-              entity_kind text,
-              is_natural_person boolean,
-              is_shell_candidate boolean,
-              raw_name_variants text[]
-            )
-            ON CONFLICT (name_norm, resolved_country) DO UPDATE SET
-              entity_kind = CASE
-                WHEN patent.assignee_dict.is_natural_person OR EXCLUDED.is_natural_person THEN 'natural_person'
-                WHEN patent.assignee_dict.entity_kind = 'university_institute' OR EXCLUDED.entity_kind = 'university_institute' THEN 'university_institute'
-                WHEN patent.assignee_dict.entity_kind = 'ip_holding_shell' OR EXCLUDED.entity_kind = 'ip_holding_shell' THEN 'ip_holding_shell'
-                ELSE patent.assignee_dict.entity_kind
-              END,
-              is_natural_person = (patent.assignee_dict.is_natural_person OR EXCLUDED.is_natural_person),
-              is_shell_candidate = (
-                NOT (patent.assignee_dict.is_natural_person OR EXCLUDED.is_natural_person)
-                AND (patent.assignee_dict.is_shell_candidate OR EXCLUDED.is_shell_candidate)
-              ),
-              updated_at = CURRENT_TIMESTAMP
-            RETURNING id, name_norm, resolved_country
-          `);
-          for (const row of upsertedDicts) {
-            setBoundedCache(
-              dictIdCache,
-              `${row.name_norm}::${row.resolved_country}`,
-              Number(row.id),
-            );
+          // 全量清空装载且字典缓存从未淘汰过时，pendingDictSpecByKey 中全部为首次出现的键，走纯 INSERT（零冲突开销）
+          if (opts.clearsUnloggedData && dictCacheEvictions === 0) {
+            const insertedDicts = await tx.$queryRaw<
+              Array<{
+                id: bigint;
+                name_norm: string;
+                resolved_country: string;
+                is_natural_person: boolean;
+              }>
+            >(Prisma.sql`
+              INSERT INTO patent.assignee_dict (
+                name_norm, name_norm_ascii_fold, resolved_country, blocking_key,
+                group_brand_stem, legal_form_code, has_legal_form,
+                entity_kind, is_natural_person, is_shell_candidate, raw_name_variants
+              )
+              SELECT
+                r.name_norm,
+                r.name_norm_ascii_fold,
+                r.resolved_country,
+                r.blocking_key,
+                r.group_brand_stem,
+                r.legal_form_code,
+                r.has_legal_form,
+                r.entity_kind,
+                r.is_natural_person,
+                r.is_shell_candidate,
+                r.raw_name_variants
+              FROM jsonb_to_recordset(${dictPayload}::jsonb) AS r(
+                name_norm text,
+                name_norm_ascii_fold text,
+                resolved_country varchar(4),
+                blocking_key varchar(16),
+                group_brand_stem text,
+                legal_form_code varchar(32),
+                has_legal_form boolean,
+                entity_kind text,
+                is_natural_person boolean,
+                is_shell_candidate boolean,
+                raw_name_variants text[]
+              )
+              RETURNING id, name_norm, resolved_country, is_natural_person
+            `);
+            for (const row of insertedDicts) {
+              const dk = `${row.name_norm}::${row.resolved_country}`;
+              const numId = Number(row.id);
+              batchDictIds.set(dk, numId);
+              if (row.is_natural_person) {
+                dictKnownNaturalPersonIds.add(numId);
+              }
+              if (setBoundedCache(dictIdCache, dk, numId, maxDictCacheSize)) {
+                dictCacheEvictions += 1;
+              }
+              if (dictIdCache.size > dictCachePeakSize) {
+                dictCachePeakSize = dictIdCache.size;
+              }
+            }
+          } else {
+            const upsertedDicts = await tx.$queryRaw<
+              Array<{
+                id: bigint;
+                name_norm: string;
+                resolved_country: string;
+                is_natural_person: boolean;
+                was_conflict: boolean;
+              }>
+            >(Prisma.sql`
+              INSERT INTO patent.assignee_dict (
+                name_norm, name_norm_ascii_fold, resolved_country, blocking_key,
+                group_brand_stem, legal_form_code, has_legal_form,
+                entity_kind, is_natural_person, is_shell_candidate, raw_name_variants
+              )
+              SELECT
+                r.name_norm,
+                r.name_norm_ascii_fold,
+                r.resolved_country,
+                r.blocking_key,
+                r.group_brand_stem,
+                r.legal_form_code,
+                r.has_legal_form,
+                r.entity_kind,
+                r.is_natural_person,
+                r.is_shell_candidate,
+                r.raw_name_variants
+              FROM jsonb_to_recordset(${dictPayload}::jsonb) AS r(
+                name_norm text,
+                name_norm_ascii_fold text,
+                resolved_country varchar(4),
+                blocking_key varchar(16),
+                group_brand_stem text,
+                legal_form_code varchar(32),
+                has_legal_form boolean,
+                entity_kind text,
+                is_natural_person boolean,
+                is_shell_candidate boolean,
+                raw_name_variants text[]
+              )
+              ON CONFLICT (name_norm, resolved_country) DO UPDATE SET
+                entity_kind = CASE
+                  WHEN patent.assignee_dict.is_natural_person OR EXCLUDED.is_natural_person THEN 'natural_person'
+                  WHEN patent.assignee_dict.entity_kind = 'university_institute' OR EXCLUDED.entity_kind = 'university_institute' THEN 'university_institute'
+                  WHEN patent.assignee_dict.entity_kind = 'ip_holding_shell' OR EXCLUDED.entity_kind = 'ip_holding_shell' THEN 'ip_holding_shell'
+                  ELSE patent.assignee_dict.entity_kind
+                END,
+                is_natural_person = (patent.assignee_dict.is_natural_person OR EXCLUDED.is_natural_person),
+                is_shell_candidate = (
+                  NOT (patent.assignee_dict.is_natural_person OR EXCLUDED.is_natural_person)
+                  AND (patent.assignee_dict.is_shell_candidate OR EXCLUDED.is_shell_candidate)
+                ),
+                updated_at = CURRENT_TIMESTAMP
+              RETURNING id, name_norm, resolved_country, is_natural_person, (xmax <> 0) AS was_conflict
+            `);
+            for (const row of upsertedDicts) {
+              if (row.was_conflict) {
+                dictUpsertConflicts += 1;
+              }
+              const dk = `${row.name_norm}::${row.resolved_country}`;
+              const numId = Number(row.id);
+              batchDictIds.set(dk, numId);
+              if (row.is_natural_person) {
+                dictKnownNaturalPersonIds.add(numId);
+              }
+              if (setBoundedCache(dictIdCache, dk, numId, maxDictCacheSize)) {
+                dictCacheEvictions += 1;
+              }
+              if (dictIdCache.size > dictCachePeakSize) {
+                dictCachePeakSize = dictIdCache.size;
+              }
+            }
           }
         }
 
-        const pubNumbersInBatch = pubsBatch.map((p) => String(p.publication_number));
-        if (!opts.clearsUnloggedData && pubNumbersInBatch.length > 0) {
+        if (npUpgradeIds.length > 0) {
+          await tx.$executeRaw(Prisma.sql`
+            UPDATE patent.assignee_dict
+            SET entity_kind = 'natural_person',
+                is_natural_person = true,
+                is_shell_candidate = false,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ANY(${npUpgradeIds}::bigint[])
+              AND is_natural_person = false
+          `);
+          for (const id of npUpgradeIds) {
+            dictKnownNaturalPersonIds.add(id);
+          }
+        }
+
+        if (!opts.clearsUnloggedData && pubsUpsertBatch.length > 0) {
+          const pubNumbersInBatch = pubsUpsertBatch.map((p) => String(p.publication_number));
           await tx.$executeRaw(Prisma.sql`
             DELETE FROM patent.publication_assignee
             WHERE publication_number = ANY(${pubNumbersInBatch}::text[])
@@ -541,208 +2797,329 @@ export async function loadSnapshotsIntoDatabase(
           `);
         }
 
-        const pubsPayload = JSON.stringify(pubsBatch);
-        await tx.$executeRaw(Prisma.sql`
-          INSERT INTO patent.publication (
-            publication_number, application_number, pub_country, kind_code, application_kind,
-            family_id, publication_date, filing_date, priority_date, grant_date,
-            title_text, title_lang, title_original_text, title_original_lang,
-            abstract_snippet, abstract_lang,
-            cpc_codes, cpc_prefixes, primary_cpc_codes,
-            ipc_codes, ipc_prefixes, primary_ipc_codes,
-            assignees_raw, assignees_harmonized, inventor_countries,
-            is_self_assigned, has_natural_person_assignee
-          )
-          SELECT
-            r.publication_number,
-            r.application_number,
-            r.pub_country,
-            r.kind_code,
-            r.application_kind,
-            r.family_id,
-            r.publication_date,
-            r.filing_date,
-            r.priority_date,
-            r.grant_date,
-            r.title_text,
-            r.title_lang,
-            r.title_original_text,
-            r.title_original_lang,
-            r.abstract_snippet,
-            r.abstract_lang,
-            r.cpc_codes,
-            r.cpc_prefixes,
-            r.primary_cpc_codes,
-            r.ipc_codes,
-            r.ipc_prefixes,
-            r.primary_ipc_codes,
-            r.assignees_raw,
-            r.assignees_harmonized,
-            r.inventor_countries,
-            r.is_self_assigned,
-            r.has_natural_person_assignee
-          FROM jsonb_to_recordset(${pubsPayload}::jsonb) AS r(
-            publication_number text,
-            application_number text,
-            pub_country varchar(4),
-            kind_code varchar(8),
-            application_kind varchar(4),
-            family_id text,
-            publication_date integer,
-            filing_date integer,
-            priority_date integer,
-            grant_date integer,
-            title_text text,
-            title_lang varchar(8),
-            title_original_text text,
-            title_original_lang varchar(8),
-            abstract_snippet varchar(500),
-            abstract_lang varchar(8),
-            cpc_codes text[],
-            cpc_prefixes text[],
-            primary_cpc_codes text[],
-            ipc_codes text[],
-            ipc_prefixes text[],
-            primary_ipc_codes text[],
-            assignees_raw text[],
-            assignees_harmonized jsonb,
-            inventor_countries jsonb,
-            is_self_assigned boolean,
-            has_natural_person_assignee boolean
-          )
-          ON CONFLICT (publication_number) DO UPDATE SET
-            application_number = EXCLUDED.application_number,
-            pub_country = EXCLUDED.pub_country,
-            kind_code = EXCLUDED.kind_code,
-            application_kind = EXCLUDED.application_kind,
-            family_id = EXCLUDED.family_id,
-            publication_date = EXCLUDED.publication_date,
-            filing_date = EXCLUDED.filing_date,
-            priority_date = EXCLUDED.priority_date,
-            grant_date = EXCLUDED.grant_date,
-            title_text = EXCLUDED.title_text,
-            title_lang = EXCLUDED.title_lang,
-            title_original_text = EXCLUDED.title_original_text,
-            title_original_lang = EXCLUDED.title_original_lang,
-            abstract_snippet = EXCLUDED.abstract_snippet,
-            abstract_lang = EXCLUDED.abstract_lang,
-            cpc_codes = EXCLUDED.cpc_codes,
-            cpc_prefixes = EXCLUDED.cpc_prefixes,
-            primary_cpc_codes = EXCLUDED.primary_cpc_codes,
-            ipc_codes = EXCLUDED.ipc_codes,
-            ipc_prefixes = EXCLUDED.ipc_prefixes,
-            primary_ipc_codes = EXCLUDED.primary_ipc_codes,
-            assignees_raw = EXCLUDED.assignees_raw,
-            assignees_harmonized = EXCLUDED.assignees_harmonized,
-            inventor_countries = EXCLUDED.inventor_countries,
-            is_self_assigned = EXCLUDED.is_self_assigned,
-            has_natural_person_assignee = EXCLUDED.has_natural_person_assignee,
-            synced_at = CURRENT_TIMESTAMP
-        `);
-        publicationsLoaded += pubsBatch.length;
-
-        if (paRawBatch.length > 0) {
-          const resolvedPaRows = paRawBatch.map((pa) => {
-            const id = dictIdCache.get(pa.dictKey);
-            if (!id) {
-              throw new Error(`PATENT_ASSIGNEE_DICT_ID_MISSING: ${pa.dictKey}`);
-            }
-            return {
-              publication_number: pa.publication_number,
-              assignee_seq: pa.assignee_seq,
-              assignee_dict_id: id,
-              assignee_source: pa.assignee_source,
-              assignee_name_raw: pa.assignee_name_raw,
-              assignee_country_raw: pa.assignee_country_raw,
-              is_natural_person: pa.is_natural_person,
-              publication_date: pa.publication_date,
-              filing_date: pa.filing_date,
-            };
-          });
-
-          const paPayload = JSON.stringify(resolvedPaRows);
-          await tx.$executeRaw(Prisma.sql`
-            INSERT INTO patent.publication_assignee (
-              publication_number, assignee_seq, assignee_dict_id, assignee_source,
-              assignee_name_raw, assignee_country_raw, is_natural_person,
-              publication_date, filing_date
+        if (pubsInsertBatch.length > 0) {
+          const pubsPayload = JSON.stringify(pubsInsertBatch);
+          const pubsAffected = await tx.$executeRaw(Prisma.sql`
+            INSERT INTO patent.publication (
+              publication_number, application_number, pub_country, kind_code, application_kind,
+              family_id, publication_date, filing_date, priority_date, grant_date,
+              title_text, title_lang, title_original_text, title_original_lang,
+              abstract_snippet, abstract_lang,
+              cpc_codes, cpc_prefixes, primary_cpc_codes,
+              ipc_codes, ipc_prefixes, primary_ipc_codes,
+              assignees_raw, assignees_harmonized, inventor_countries,
+              is_self_assigned, has_natural_person_assignee
             )
             SELECT
               r.publication_number,
-              r.assignee_seq,
-              r.assignee_dict_id,
-              r.assignee_source,
-              r.assignee_name_raw,
-              r.assignee_country_raw,
-              r.is_natural_person,
+              r.application_number,
+              r.pub_country,
+              r.kind_code,
+              r.application_kind,
+              r.family_id,
               r.publication_date,
-              r.filing_date
-            FROM jsonb_to_recordset(${paPayload}::jsonb) AS r(
+              r.filing_date,
+              r.priority_date,
+              r.grant_date,
+              r.title_text,
+              r.title_lang,
+              r.title_original_text,
+              r.title_original_lang,
+              r.abstract_snippet,
+              r.abstract_lang,
+              r.cpc_codes,
+              r.cpc_prefixes,
+              r.primary_cpc_codes,
+              r.ipc_codes,
+              r.ipc_prefixes,
+              r.primary_ipc_codes,
+              r.assignees_raw,
+              r.assignees_harmonized,
+              r.inventor_countries,
+              r.is_self_assigned,
+              r.has_natural_person_assignee
+            FROM jsonb_to_recordset(${pubsPayload}::jsonb) AS r(
               publication_number text,
-              assignee_seq smallint,
-              assignee_dict_id bigint,
-              assignee_source text,
-              assignee_name_raw text,
-              assignee_country_raw varchar(4),
-              is_natural_person boolean,
+              application_number text,
+              pub_country varchar(4),
+              kind_code varchar(8),
+              application_kind varchar(4),
+              family_id text,
               publication_date integer,
-              filing_date integer
+              filing_date integer,
+              priority_date integer,
+              grant_date integer,
+              title_text text,
+              title_lang varchar(8),
+              title_original_text text,
+              title_original_lang varchar(8),
+              abstract_snippet varchar(500),
+              abstract_lang varchar(8),
+              cpc_codes text[],
+              cpc_prefixes text[],
+              primary_cpc_codes text[],
+              ipc_codes text[],
+              ipc_prefixes text[],
+              primary_ipc_codes text[],
+              assignees_raw text[],
+              assignees_harmonized jsonb,
+              inventor_countries jsonb,
+              is_self_assigned boolean,
+              has_natural_person_assignee boolean
             )
-            ON CONFLICT (publication_number, assignee_seq) DO UPDATE SET
-              assignee_dict_id = EXCLUDED.assignee_dict_id,
-              assignee_source = EXCLUDED.assignee_source,
-              assignee_name_raw = EXCLUDED.assignee_name_raw,
-              assignee_country_raw = EXCLUDED.assignee_country_raw,
-              is_natural_person = EXCLUDED.is_natural_person,
-              publication_date = EXCLUDED.publication_date,
-              filing_date = EXCLUDED.filing_date
           `);
-          publicationAssigneesLoaded += resolvedPaRows.length;
+          publicationsLoaded += Number(pubsAffected);
+          pubPureInsertRows += pubsInsertBatch.length;
         }
 
-        if (invBatch.length > 0) {
-          const invPayload = JSON.stringify(invBatch);
-          await tx.$executeRaw(Prisma.sql`
-            INSERT INTO patent.publication_inventor (
-              publication_number, inventor_ordinal, name_raw, name_harmonized,
-              country_code, is_natural_person
+        if (pubsUpsertBatch.length > 0) {
+          const pubsPayload = JSON.stringify(pubsUpsertBatch);
+          const pubsUpsertRes = await tx.$queryRaw<Array<{ was_conflict: boolean }>>(Prisma.sql`
+            INSERT INTO patent.publication (
+              publication_number, application_number, pub_country, kind_code, application_kind,
+              family_id, publication_date, filing_date, priority_date, grant_date,
+              title_text, title_lang, title_original_text, title_original_lang,
+              abstract_snippet, abstract_lang,
+              cpc_codes, cpc_prefixes, primary_cpc_codes,
+              ipc_codes, ipc_prefixes, primary_ipc_codes,
+              assignees_raw, assignees_harmonized, inventor_countries,
+              is_self_assigned, has_natural_person_assignee
             )
             SELECT
               r.publication_number,
-              r.inventor_ordinal,
-              r.name_raw,
-              r.name_harmonized,
-              r.country_code,
-              true
-            FROM jsonb_to_recordset(${invPayload}::jsonb) AS r(
+              r.application_number,
+              r.pub_country,
+              r.kind_code,
+              r.application_kind,
+              r.family_id,
+              r.publication_date,
+              r.filing_date,
+              r.priority_date,
+              r.grant_date,
+              r.title_text,
+              r.title_lang,
+              r.title_original_text,
+              r.title_original_lang,
+              r.abstract_snippet,
+              r.abstract_lang,
+              r.cpc_codes,
+              r.cpc_prefixes,
+              r.primary_cpc_codes,
+              r.ipc_codes,
+              r.ipc_prefixes,
+              r.primary_ipc_codes,
+              r.assignees_raw,
+              r.assignees_harmonized,
+              r.inventor_countries,
+              r.is_self_assigned,
+              r.has_natural_person_assignee
+            FROM jsonb_to_recordset(${pubsPayload}::jsonb) AS r(
               publication_number text,
-              inventor_ordinal smallint,
-              name_raw text,
-              name_harmonized text,
-              country_code varchar(4)
+              application_number text,
+              pub_country varchar(4),
+              kind_code varchar(8),
+              application_kind varchar(4),
+              family_id text,
+              publication_date integer,
+              filing_date integer,
+              priority_date integer,
+              grant_date integer,
+              title_text text,
+              title_lang varchar(8),
+              title_original_text text,
+              title_original_lang varchar(8),
+              abstract_snippet varchar(500),
+              abstract_lang varchar(8),
+              cpc_codes text[],
+              cpc_prefixes text[],
+              primary_cpc_codes text[],
+              ipc_codes text[],
+              ipc_prefixes text[],
+              primary_ipc_codes text[],
+              assignees_raw text[],
+              assignees_harmonized jsonb,
+              inventor_countries jsonb,
+              is_self_assigned boolean,
+              has_natural_person_assignee boolean
             )
-            ON CONFLICT (publication_number, inventor_ordinal) DO UPDATE SET
-              name_raw = EXCLUDED.name_raw,
-              name_harmonized = EXCLUDED.name_harmonized,
-              country_code = EXCLUDED.country_code
+            ON CONFLICT (publication_number) DO UPDATE SET
+              application_number = EXCLUDED.application_number,
+              pub_country = EXCLUDED.pub_country,
+              kind_code = EXCLUDED.kind_code,
+              application_kind = EXCLUDED.application_kind,
+              family_id = EXCLUDED.family_id,
+              publication_date = EXCLUDED.publication_date,
+              filing_date = EXCLUDED.filing_date,
+              priority_date = EXCLUDED.priority_date,
+              grant_date = EXCLUDED.grant_date,
+              title_text = EXCLUDED.title_text,
+              title_lang = EXCLUDED.title_lang,
+              title_original_text = EXCLUDED.title_original_text,
+              title_original_lang = EXCLUDED.title_original_lang,
+              abstract_snippet = EXCLUDED.abstract_snippet,
+              abstract_lang = EXCLUDED.abstract_lang,
+              cpc_codes = EXCLUDED.cpc_codes,
+              cpc_prefixes = EXCLUDED.cpc_prefixes,
+              primary_cpc_codes = EXCLUDED.primary_cpc_codes,
+              ipc_codes = EXCLUDED.ipc_codes,
+              ipc_prefixes = EXCLUDED.ipc_prefixes,
+              primary_ipc_codes = EXCLUDED.primary_ipc_codes,
+              assignees_raw = EXCLUDED.assignees_raw,
+              assignees_harmonized = EXCLUDED.assignees_harmonized,
+              inventor_countries = EXCLUDED.inventor_countries,
+              is_self_assigned = EXCLUDED.is_self_assigned,
+              has_natural_person_assignee = EXCLUDED.has_natural_person_assignee,
+              synced_at = CURRENT_TIMESTAMP
+            RETURNING (xmax <> 0) AS was_conflict
           `);
-          publicationInventorsLoaded += invBatch.length;
+          publicationsLoaded += pubsUpsertRes.length;
+          pubConflictFallbackRows += pubsUpsertBatch.length;
+          for (const ur of pubsUpsertRes) {
+            if (ur.was_conflict) pubActualConflicts += 1;
+          }
         }
 
-        await tx.$executeRaw(Prisma.sql`
-          UPDATE patent.sync_run
-          SET heartbeat_at = clock_timestamp()
-          WHERE id = ${activeSyncId}::uuid
-        `);
+        if (paInsertBatch.length > 0 || paUpsertBatch.length > 0) {
+          const missingPairs = new Map<string, { name_norm: string; resolved_country: string }>();
+          for (const pa of paInsertBatch) {
+            if (!batchDictIds.has(pa.dictKey) && !missingPairs.has(pa.dictKey)) {
+              const sep = pa.dictKey.lastIndexOf('::');
+              missingPairs.set(pa.dictKey, {
+                name_norm: pa.dictKey.slice(0, sep),
+                resolved_country: pa.dictKey.slice(sep + 2),
+              });
+            }
+          }
+          for (const pa of paUpsertBatch) {
+            if (!batchDictIds.has(pa.dictKey) && !missingPairs.has(pa.dictKey)) {
+              const sep = pa.dictKey.lastIndexOf('::');
+              missingPairs.set(pa.dictKey, {
+                name_norm: pa.dictKey.slice(0, sep),
+                resolved_country: pa.dictKey.slice(sep + 2),
+              });
+            }
+          }
+          if (missingPairs.size > 0) {
+            const missingPayload = JSON.stringify([...missingPairs.values()]);
+            const fetched = await tx.$queryRaw<
+              Array<{ id: bigint; name_norm: string; resolved_country: string }>
+            >(Prisma.sql`
+              SELECT d.id, d.name_norm, d.resolved_country
+              FROM patent.assignee_dict d
+              JOIN jsonb_to_recordset(${missingPayload}::jsonb) AS q(
+                name_norm text,
+                resolved_country varchar(4)
+              ) ON d.name_norm = q.name_norm AND d.resolved_country = q.resolved_country
+            `);
+            for (const row of fetched) {
+              const dk = `${row.name_norm}::${row.resolved_country}`;
+              const numId = Number(row.id);
+              batchDictIds.set(dk, numId);
+              if (setBoundedCache(dictIdCache, dk, numId, maxDictCacheSize)) {
+                dictCacheEvictions += 1;
+              }
+              if (dictIdCache.size > dictCachePeakSize) {
+                dictCachePeakSize = dictIdCache.size;
+              }
+            }
+          }
+
+          if (paInsertBatch.length > 0) {
+            publicationAssigneesLoaded += await insertPublicationAssigneeRows(
+              tx,
+              paInsertBatch,
+              batchDictIds,
+              true,
+            );
+          }
+          if (paUpsertBatch.length > 0) {
+            publicationAssigneesLoaded += await insertPublicationAssigneeRows(
+              tx,
+              paUpsertBatch,
+              batchDictIds,
+              false,
+            );
+          }
+        }
+
+        if (invInsertBatch.length > 0) {
+          publicationInventorsLoaded += await insertPublicationInventorRows(
+            tx,
+            invInsertBatch,
+            true,
+          );
+        }
+        if (invUpsertBatch.length > 0) {
+          publicationInventorsLoaded += await insertPublicationInventorRows(
+            tx,
+            invUpsertBatch,
+            false,
+          );
+        }
+
+        await maybeTouchHeartbeatInTx(tx);
       });
+
+      pubBatchesDone += 1;
+      pubBatchesSinceLog += 1;
+      pubRowsProcessed += batchPubTotal;
+      if (
+        pubBatchesSinceLog >= progressEveryBatches ||
+        Date.now() - pubWindowStartMs >= PROGRESS_LOG_MIN_INTERVAL_MS
+      ) {
+        emitPubProgress(false);
+      }
     };
 
-    for (const pubFile of pubFiles) {
-      for (const rg of readParquetRowGroups(pubFile)) {
-        for (const row of rg) {
+    async function* streamPubChunks(): AsyncGenerator<ParquetRow[], void, void> {
+      if (presortTempDir) {
+        yield* iteratePresortedParquetChunks({
+          files: pubFiles,
+          schema: PUBLICATION_PARQUET_SCHEMA,
+          tempRootDir: presortTempDir,
+          runPrefix: 'pub',
+          runMaxRows: presortPubRunRows,
+          runRowGroupSize: 1_000,
+          yieldChunkSize: batchSize,
+          syncRunId: activeSyncId,
+          stepName: 'presort_publication',
+          extractKeys: (r) => [String(r.publication_number ?? '').trim(), ''],
+          onHeartbeat: async () => {
+            const now = Date.now();
+            if (now - lastHeartbeatMs >= HEARTBEAT_MIN_INTERVAL_MS) {
+              await refreshSyncRunHeartbeat(db, activeSyncId);
+              lastHeartbeatMs = now;
+            }
+          },
+          onMetrics: (m) => {
+            stepDurationsMs.presort_publication = m.sortPhaseMs;
+            presortPeakDiskBytes = Math.max(presortPeakDiskBytes, m.peakDiskBytes);
+            pubWindowStartMs = Date.now();
+          },
+        });
+      } else {
+        for (const pubFile of pubFiles) {
+          for (const rg of readParquetRowGroups(pubFile)) {
+            yield rg;
+          }
+        }
+      }
+    }
+
+    for await (const rg of streamPubChunks()) {
+      for (const row of rg) {
           const pubNumber = String(row.publication_number ?? '').trim();
           const pubCountry = String(row.pub_country ?? '').trim().toUpperCase();
           if (!pubNumber || !pubCountry || pubCountry === 'CN') continue;
+
+          // 若同一批内再次遇到相同 publication_number，先落盘本批避免同语句主键重复或 ON CONFLICT 21000 报错
+          if (batchSeenPubs.has(pubNumber)) {
+            await flushPublicationBatch();
+          }
+          batchSeenPubs.add(pubNumber);
+          const usePureInsert = Boolean(
+            opts.clearsUnloggedData && pubBloom && !pubBloom.testAndAdd(pubNumber),
+          );
 
           const assigneesRaw = safeJsonParseArray<string>(row.assignees_raw_json)
             .map((s) => String(s ?? '').trim())
@@ -771,6 +3148,7 @@ export async function loadSnapshotsIntoDatabase(
           const invCountryMap = new Map<string, number>();
           const inventorNormSet = new Set<string>();
           const pubInventorNameList: string[] = [];
+          const seenInvOrdinals = new Set<number>();
 
           for (let idx = 0; idx < rawInventors.length; idx += 1) {
             const inv = rawInventors[idx]!;
@@ -797,12 +3175,17 @@ export async function loadSnapshotsIntoDatabase(
               invCountryMap.set(cc, (invCountryMap.get(cc) ?? 0) + 1);
             }
 
-            pendingInventors.push({
+            const ordinal =
+              typeof inv.inventor_ordinal === 'number' && inv.inventor_ordinal >= 0
+                ? Math.trunc(inv.inventor_ordinal)
+                : idx;
+            if (seenInvOrdinals.has(ordinal)) continue;
+            seenInvOrdinals.add(ordinal);
+
+            const targetInvArr = usePureInsert ? pendingInvInsert : pendingInvUpsert;
+            targetInvArr.push({
               publication_number: pubNumber,
-              inventor_ordinal:
-                typeof inv.inventor_ordinal === 'number' && inv.inventor_ordinal >= 0
-                  ? Math.trunc(inv.inventor_ordinal)
-                  : idx,
+              inventor_ordinal: ordinal,
               name_raw: rawStr,
               name_harmonized: harmonized?.nameHarmonized ?? harmInput,
               country_code: cc,
@@ -901,7 +3284,7 @@ export async function loadSnapshotsIntoDatabase(
                 source: 'raw_front_page',
               });
             }
-          } else {
+          } else if (assigneesRaw.length > 0) {
             const harmStems = new Set(
               assigneesHarmonized.map(
                 (ah) =>
@@ -935,12 +3318,13 @@ export async function loadSnapshotsIntoDatabase(
                     inventorNormSet.has(personProbe.nameNormAsciiFold))),
             );
 
+            // M3 修复：逐篇装载时绝不传入单篇 inventorCountries（单篇外籍发明人占比属于局部噪声，会随缓存淘汰时机改变壳判定）；
+            // 此处仅保留纯按名称决定的强壳特征，外籍发明人集中度一律交由 Step 8d 按全表聚合后的 inventor_countries 确定性重算。
             const norm = normalizePatentAssignee(entry.rawName, {
               countryCode: entry.country,
               isSelfAssigned,
               matchesPublicationInventor: matchesInventorExact,
               inventorNames: pubInventorNameList,
-              inventorCountries,
             });
             if (norm.isNaturalPerson) {
               hasNaturalPersonAssignee = true;
@@ -950,34 +3334,48 @@ export async function loadSnapshotsIntoDatabase(
             if (seenSeqKeys.has(dictKey)) continue;
             seenSeqKeys.add(dictKey);
 
-            // 若未在缓存中，或本次新识别出自然人属性需升级字典行，加入本批字典 upsert
-            const existingPending = pendingDictSpecByKey.get(dictKey);
-            if (existingPending) {
-              if (existingPending.raw_name_variants.size < 16) {
-                existingPending.raw_name_variants.add(entry.rawName);
+            // 若已在缓存中，立即将 ID 钉入本批本地映射，避免反复回库 upsert；
+            // 仅当缓存命中的主体此前尚未标记为自然人且本次命中自然人规则时，记入轻量级定向 UPDATE 集合。
+            const cachedDictId = dictIdCache.get(dictKey);
+            if (cachedDictId !== undefined && cachedDictId > 0) {
+              dictCacheHits += 1;
+              touchBoundedCacheIfFull(dictIdCache, dictKey, cachedDictId, maxDictCacheSize);
+              batchResolvedDictIds.set(dictKey, cachedDictId);
+              if (norm.isNaturalPerson && !dictKnownNaturalPersonIds.has(cachedDictId)) {
+                pendingDictNaturalPersonUpgradeIds.add(cachedDictId);
               }
-              if (norm.isNaturalPerson && !existingPending.is_natural_person) {
-                existingPending.is_natural_person = true;
-                existingPending.entity_kind = 'natural_person';
-                existingPending.is_shell_candidate = false;
+            } else {
+              const existingPending = pendingDictSpecByKey.get(dictKey);
+              if (existingPending) {
+                dictCacheHits += 1;
+                if (existingPending.raw_name_variants.size < 16) {
+                  existingPending.raw_name_variants.add(entry.rawName);
+                }
+                if (norm.isNaturalPerson && !existingPending.is_natural_person) {
+                  existingPending.is_natural_person = true;
+                  existingPending.entity_kind = 'natural_person';
+                  existingPending.is_shell_candidate = false;
+                }
+              } else {
+                dictCacheMisses += 1;
+                pendingDictSpecByKey.set(dictKey, {
+                  name_norm: norm.nameNorm,
+                  name_norm_ascii_fold: norm.nameNormAsciiFold,
+                  resolved_country: norm.resolvedCountry,
+                  blocking_key: norm.blockingKey,
+                  group_brand_stem: norm.groupBrandStem,
+                  legal_form_code: norm.legalFormCode,
+                  has_legal_form: norm.hasLegalForm,
+                  entity_kind: norm.entityKind,
+                  is_natural_person: norm.isNaturalPerson,
+                  is_shell_candidate: norm.isShellCandidate,
+                  raw_name_variants: new Set([entry.rawName]),
+                });
               }
-            } else if (!dictIdCache.has(dictKey) || norm.isNaturalPerson) {
-              pendingDictSpecByKey.set(dictKey, {
-                name_norm: norm.nameNorm,
-                name_norm_ascii_fold: norm.nameNormAsciiFold,
-                resolved_country: norm.resolvedCountry,
-                blocking_key: norm.blockingKey,
-                group_brand_stem: norm.groupBrandStem,
-                legal_form_code: norm.legalFormCode,
-                has_legal_form: norm.hasLegalForm,
-                entity_kind: norm.entityKind,
-                is_natural_person: norm.isNaturalPerson,
-                is_shell_candidate: norm.isShellCandidate,
-                raw_name_variants: new Set([entry.rawName]),
-              });
             }
 
-            pendingPubAssignees.push({
+            const targetPaArr = usePureInsert ? pendingPaInsert : pendingPaUpsert;
+            targetPaArr.push({
               publication_number: pubNumber,
               assignee_seq: seq++,
               dictKey,
@@ -995,7 +3393,8 @@ export async function loadSnapshotsIntoDatabase(
               ? row.abstract_snippet.trim().slice(0, 500)
               : null;
 
-          pendingPubs.push({
+          const targetPubArr = usePureInsert ? pendingPubsInsert : pendingPubsUpsert;
+          targetPubArr.push({
             publication_number: pubNumber,
             application_number:
               typeof row.application_number === 'string' && row.application_number.trim()
@@ -1044,16 +3443,37 @@ export async function loadSnapshotsIntoDatabase(
             has_natural_person_assignee: hasNaturalPersonAssignee,
           });
 
-          if (pendingPubs.length >= batchSize) {
+          if (pendingPubsInsert.length + pendingPubsUpsert.length >= batchSize) {
             await flushPublicationBatch();
           }
-        }
       }
     }
     await flushPublicationBatch();
+    pubBloom = null;
+    stepDurationsMs.load_publication =
+      Date.now() - step4StartMs - (stepDurationsMs.presort_publication ?? 0);
+    await refreshSyncRunHeartbeat(db, activeSyncId);
+    lastHeartbeatMs = Date.now();
+    emitPubProgress(true);
 
-    // 5. 流式装载 benchmark_anchor（按批向数据库解析字典 ID，不依赖全量常驻内存）
-    let pendingBench: Array<{
+    // 5. 流式装载 benchmark_anchor（按批向数据库解析字典 ID，复用大字典缓存）
+    const step5StartMs = Date.now();
+    let benchWindowStartMs = step5StartMs;
+    let benchWindowStartRows = 0;
+    let benchBatchesDone = 0;
+    let benchBatchesSinceLog = 0;
+    let benchRowsProcessed = 0;
+    let benchCacheHits = 0;
+    let benchCacheMisses = 0;
+
+    let benchBloom: FastBitBloomFilter | null = opts.clearsUnloggedData
+      ? new FastBitBloomFilter(
+          sumFilesSizeBytes(benchFiles) < 2_000_000 ? 1 << 21 : 1 << 23,
+          4,
+        )
+      : null;
+
+    type PendingBenchRow = {
       publication_number: string;
       family_id: string | null;
       publication_date: number | null;
@@ -1063,25 +3483,71 @@ export async function loadSnapshotsIntoDatabase(
       dictKeys: string[];
       assignees_harmonized: Array<{ name: string; country_code: string }>;
       has_natural_person_assignee: boolean;
-    }> = [];
+    };
+    let pendingBenchInsert: PendingBenchRow[] = [];
+    let pendingBenchUpsert: PendingBenchRow[] = [];
+    const batchSeenBenchPubs = new Set<string>();
+
+    const emitBenchProgress = (phaseDone: boolean): void => {
+      const now = Date.now();
+      const windowSec = Math.max((now - benchWindowStartMs) / 1000, 0.001);
+      const totalSec = Math.max((now - step5StartMs) / 1000, 0.001);
+      const windowRows = benchRowsProcessed - benchWindowStartRows;
+      const totalBenchLookups = benchCacheHits + benchCacheMisses;
+      emitLoadProgress({
+        syncRunId: activeSyncId,
+        step: 'load_benchmark_anchor',
+        phaseDone,
+        batchesCompleted: benchBatchesDone,
+        rowsProcessed: benchRowsProcessed,
+        recentRowsPerMin: Math.round((windowRows / windowSec) * 60),
+        avgRowsPerMin: Math.round((benchRowsProcessed / totalSec) * 60),
+        elapsedSec: Number(totalSec.toFixed(1)),
+        dictSize: dictIdCache.size,
+        dictCacheHitRate:
+          totalBenchLookups > 0 ? Number((benchCacheHits / totalBenchLookups).toFixed(4)) : 1,
+        pureInsertRows: benchPureInsertRows,
+        conflictFallbackRows: benchConflictFallbackRows,
+        nodeRssMb: Math.round(process.memoryUsage().rss / 1_048_576),
+      });
+      benchWindowStartMs = now;
+      benchWindowStartRows = benchRowsProcessed;
+      benchBatchesSinceLog = 0;
+    };
 
     const flushBenchBatch = async (): Promise<void> => {
-      if (pendingBench.length === 0) return;
-      const batch = pendingBench;
-      pendingBench = [];
+      const batchLen = pendingBenchInsert.length + pendingBenchUpsert.length;
+      if (batchLen === 0) return;
+      const insertBatch = pendingBenchInsert;
+      const upsertBatch = pendingBenchUpsert;
+      pendingBenchInsert = [];
+      pendingBenchUpsert = [];
+      batchSeenBenchPubs.clear();
 
+      const batchBenchDictIds = new Map<string, number>();
       const uncachedPairs = new Map<string, { name_norm: string; resolved_country: string }>();
-      for (const b of batch) {
-        for (const dk of b.dictKeys) {
-          if (!dictIdCache.has(dk) && !uncachedPairs.has(dk)) {
-            const sep = dk.lastIndexOf('::');
-            uncachedPairs.set(dk, {
-              name_norm: dk.slice(0, sep),
-              resolved_country: dk.slice(sep + 2),
-            });
+      const resolveDictKeys = (rows: ReadonlyArray<PendingBenchRow>): void => {
+        for (const b of rows) {
+          for (const dk of b.dictKeys) {
+            if (batchBenchDictIds.has(dk) || uncachedPairs.has(dk)) continue;
+            const cachedId = dictIdCache.get(dk);
+            if (cachedId !== undefined) {
+              benchCacheHits += 1;
+              touchBoundedCacheIfFull(dictIdCache, dk, cachedId, maxDictCacheSize);
+              batchBenchDictIds.set(dk, cachedId);
+            } else {
+              benchCacheMisses += 1;
+              const sep = dk.lastIndexOf('::');
+              uncachedPairs.set(dk, {
+                name_norm: dk.slice(0, sep),
+                resolved_country: dk.slice(sep + 2),
+              });
+            }
           }
         }
-      }
+      };
+      resolveDictKeys(insertBatch);
+      resolveDictKeys(upsertBatch);
 
       if (uncachedPairs.size > 0) {
         const lookupPayload = JSON.stringify([...uncachedPairs.values()]);
@@ -1096,80 +3562,130 @@ export async function loadSnapshotsIntoDatabase(
           ) ON d.name_norm = q.name_norm AND d.resolved_country = q.resolved_country
         `);
         for (const row of found) {
-          setBoundedCache(
-            dictIdCache,
-            `${row.name_norm}::${row.resolved_country}`,
-            Number(row.id),
-          );
+          const dk = `${row.name_norm}::${row.resolved_country}`;
+          const numId = Number(row.id);
+          batchBenchDictIds.set(dk, numId);
+          setBoundedCache(dictIdCache, dk, numId, maxDictCacheSize);
+        }
+        for (const dk of uncachedPairs.keys()) {
+          if (!batchBenchDictIds.has(dk)) {
+            batchBenchDictIds.set(dk, 0);
+            setBoundedCache(dictIdCache, dk, 0, maxDictCacheSize);
+          }
         }
       }
 
-      const payload = JSON.stringify(
-        batch.map((b) => ({
-          publication_number: b.publication_number,
-          family_id: b.family_id,
-          publication_date: b.publication_date,
-          primary_cpc: b.primary_cpc,
-          cpc_prefixes: b.cpc_prefixes,
-          assignee_norms: b.assignee_norms,
-          assignee_dict_ids: [
-            ...new Set(
-              b.dictKeys
-                .map((dk) => dictIdCache.get(dk))
-                .filter((id): id is number => typeof id === 'number' && id > 0),
-            ),
-          ],
-          assignees_harmonized: b.assignees_harmonized,
-          has_natural_person_assignee: b.has_natural_person_assignee,
-        })),
-      );
+      const mapBenchPayload = (rows: ReadonlyArray<PendingBenchRow>): string =>
+        JSON.stringify(
+          rows.map((b) => ({
+            publication_number: b.publication_number,
+            family_id: b.family_id,
+            publication_date: b.publication_date,
+            primary_cpc: b.primary_cpc,
+            cpc_prefixes: b.cpc_prefixes,
+            assignee_norms: b.assignee_norms,
+            assignee_dict_ids: [
+              ...new Set(
+                b.dictKeys
+                  .map((dk) => batchBenchDictIds.get(dk))
+                  .filter((id): id is number => typeof id === 'number' && id > 0),
+              ),
+            ],
+            assignees_harmonized: b.assignees_harmonized,
+            has_natural_person_assignee: b.has_natural_person_assignee,
+          })),
+        );
 
+      let benchAffectedCount = 0;
       await runAsPatentImportWriter(db, async (tx) => {
-        await tx.$executeRaw(Prisma.sql`
-          INSERT INTO patent.benchmark_anchor (
-            publication_number, family_id, publication_date, primary_cpc,
-            cpc_prefixes, assignee_norms, assignee_dict_ids,
-            assignees_harmonized, has_natural_person_assignee
-          )
-          SELECT
-            r.publication_number,
-            r.family_id,
-            r.publication_date,
-            r.primary_cpc,
-            r.cpc_prefixes,
-            r.assignee_norms,
-            r.assignee_dict_ids,
-            r.assignees_harmonized,
-            r.has_natural_person_assignee
-          FROM jsonb_to_recordset(${payload}::jsonb) AS r(
-            publication_number text,
-            family_id text,
-            publication_date integer,
-            primary_cpc varchar(32),
-            cpc_prefixes text[],
-            assignee_norms text[],
-            assignee_dict_ids bigint[],
-            assignees_harmonized jsonb,
-            has_natural_person_assignee boolean
-          )
-          ON CONFLICT (publication_number) DO UPDATE SET
-            family_id = EXCLUDED.family_id,
-            publication_date = EXCLUDED.publication_date,
-            primary_cpc = EXCLUDED.primary_cpc,
-            assignee_norms = EXCLUDED.assignee_norms,
-            assignee_dict_ids = EXCLUDED.assignee_dict_ids,
-            cpc_prefixes = EXCLUDED.cpc_prefixes,
-            assignees_harmonized = EXCLUDED.assignees_harmonized,
-            has_natural_person_assignee = EXCLUDED.has_natural_person_assignee,
-            synced_at = CURRENT_TIMESTAMP
-        `);
-        await tx.$executeRaw(Prisma.sql`
-          UPDATE patent.sync_run
-          SET heartbeat_at = clock_timestamp()
-          WHERE id = ${activeSyncId}::uuid
-        `);
+        if (insertBatch.length > 0) {
+          const payload = mapBenchPayload(insertBatch);
+          const affected = await tx.$executeRaw(Prisma.sql`
+            INSERT INTO patent.benchmark_anchor (
+              publication_number, family_id, publication_date, primary_cpc,
+              cpc_prefixes, assignee_norms, assignee_dict_ids,
+              assignees_harmonized, has_natural_person_assignee
+            )
+            SELECT
+              r.publication_number,
+              r.family_id,
+              r.publication_date,
+              r.primary_cpc,
+              r.cpc_prefixes,
+              r.assignee_norms,
+              r.assignee_dict_ids,
+              r.assignees_harmonized,
+              r.has_natural_person_assignee
+            FROM jsonb_to_recordset(${payload}::jsonb) AS r(
+              publication_number text,
+              family_id text,
+              publication_date integer,
+              primary_cpc varchar(32),
+              cpc_prefixes text[],
+              assignee_norms text[],
+              assignee_dict_ids bigint[],
+              assignees_harmonized jsonb,
+              has_natural_person_assignee boolean
+            )
+          `);
+          benchAffectedCount += Number(affected);
+          benchPureInsertRows += insertBatch.length;
+        }
+        if (upsertBatch.length > 0) {
+          const payload = mapBenchPayload(upsertBatch);
+          const affected = await tx.$executeRaw(Prisma.sql`
+            INSERT INTO patent.benchmark_anchor (
+              publication_number, family_id, publication_date, primary_cpc,
+              cpc_prefixes, assignee_norms, assignee_dict_ids,
+              assignees_harmonized, has_natural_person_assignee
+            )
+            SELECT
+              r.publication_number,
+              r.family_id,
+              r.publication_date,
+              r.primary_cpc,
+              r.cpc_prefixes,
+              r.assignee_norms,
+              r.assignee_dict_ids,
+              r.assignees_harmonized,
+              r.has_natural_person_assignee
+            FROM jsonb_to_recordset(${payload}::jsonb) AS r(
+              publication_number text,
+              family_id text,
+              publication_date integer,
+              primary_cpc varchar(32),
+              cpc_prefixes text[],
+              assignee_norms text[],
+              assignee_dict_ids bigint[],
+              assignees_harmonized jsonb,
+              has_natural_person_assignee boolean
+            )
+            ON CONFLICT (publication_number) DO UPDATE SET
+              family_id = EXCLUDED.family_id,
+              publication_date = EXCLUDED.publication_date,
+              primary_cpc = EXCLUDED.primary_cpc,
+              assignee_norms = EXCLUDED.assignee_norms,
+              assignee_dict_ids = EXCLUDED.assignee_dict_ids,
+              cpc_prefixes = EXCLUDED.cpc_prefixes,
+              assignees_harmonized = EXCLUDED.assignees_harmonized,
+              has_natural_person_assignee = EXCLUDED.has_natural_person_assignee,
+              synced_at = CURRENT_TIMESTAMP
+          `);
+          benchAffectedCount += Number(affected);
+          benchConflictFallbackRows += upsertBatch.length;
+        }
+        await maybeTouchHeartbeatInTx(tx);
       });
-      benchmarkAnchorsLoaded += batch.length;
+      benchmarkAnchorsLoaded += benchAffectedCount;
+      benchBatchesDone += 1;
+      benchBatchesSinceLog += 1;
+      benchRowsProcessed += batchLen;
+      if (
+        benchBatchesSinceLog >= progressEveryBatches ||
+        Date.now() - benchWindowStartMs >= PROGRESS_LOG_MIN_INTERVAL_MS
+      ) {
+        emitBenchProgress(false);
+      }
     };
 
     for (const benchFile of benchFiles) {
@@ -1177,6 +3693,14 @@ export async function loadSnapshotsIntoDatabase(
         for (const row of rg) {
           const pubNo = String(row.publication_number ?? '').trim();
           if (!pubNo) continue;
+          if (batchSeenBenchPubs.has(pubNo)) {
+            await flushBenchBatch();
+          }
+          batchSeenBenchPubs.add(pubNo);
+          const usePureInsert = Boolean(
+            opts.clearsUnloggedData && benchBloom && !benchBloom.testAndAdd(pubNo),
+          );
+
           const harm = safeJsonParseArray<{ name?: string; country_code?: string }>(
             row.assignees_harmonized_json,
           )
@@ -1208,7 +3732,8 @@ export async function loadSnapshotsIntoDatabase(
               ? normalizeClassificationCode(row.primary_cpc)
               : null;
 
-          pendingBench.push({
+          const targetBenchArr = usePureInsert ? pendingBenchInsert : pendingBenchUpsert;
+          targetBenchArr.push({
             publication_number: pubNo,
             family_id:
               typeof row.family_id === 'string' && row.family_id.trim()
@@ -1223,533 +3748,1040 @@ export async function loadSnapshotsIntoDatabase(
             assignees_harmonized: harm,
             has_natural_person_assignee: hasNaturalPerson,
           });
-          if (pendingBench.length >= batchSize * 2) {
+          if (pendingBenchInsert.length + pendingBenchUpsert.length >= batchSize * 2) {
             await flushBenchBatch();
           }
         }
       }
     }
     await flushBenchBatch();
+    benchBloom = null;
+    const dictFinalCacheSizeBeforeClear = dictIdCache.size;
+    stepDurationsMs.load_benchmark_anchor = Date.now() - step5StartMs;
+    await refreshSyncRunHeartbeat(db, activeSyncId);
+    lastHeartbeatMs = Date.now();
+    if (benchFiles.length > 0) {
+      emitBenchProgress(true);
+    }
     dictIdCache.clear();
+    dictKnownNaturalPersonIds.clear();
 
-    // 6. 流式装载 citation_edge
-    let pendingEdges: Array<Record<string, unknown>> = [];
-    const edgeBatchSize = Math.min(batchSize * 4, 5_000);
+    // 6. 流式装载 citation_edge（列式 UNNEST + 全量 Bloom Filter 纯 INSERT 路径 + 极少数重复边 ON CONFLICT DO NOTHING 兜底）
+    const step6StartMs = Date.now();
+    let edgeWindowStartMs = step6StartMs;
+    let edgeWindowStartRows = 0;
+    let edgeBatchesDone = 0;
+    let edgeBatchesSinceLog = 0;
+    let edgeRowsRead = 0;
+
+    const citTotalBytes = sumFilesSizeBytes(citFiles);
+    let edgeBloom: FastBitBloomFilter | null = opts.clearsUnloggedData
+      ? new FastBitBloomFilter(
+          citTotalBytes < 2_000_000
+            ? 1 << 21
+            : citTotalBytes < 20_000_000
+              ? 1 << 24
+              : 1 << 27,
+          4,
+        )
+      : null;
+
+    let edgePureCitingPubs: string[] = [];
+    let edgePureCitedPubs: string[] = [];
+    let edgePureCitingPubDates: number[] = [];
+    let edgePureCitingFilingDates: number[] = [];
+    let edgePureCitedFilingDates: number[] = [];
+    let edgePureOrigins: string[] = [];
+    let edgePureRawCategories: string[] = [];
+    let edgePureRawTypes: string[] = [];
+
+    let edgeConfCitingPubs: string[] = [];
+    let edgeConfCitedPubs: string[] = [];
+    let edgeConfCitingPubDates: number[] = [];
+    let edgeConfCitingFilingDates: number[] = [];
+    let edgeConfCitedFilingDates: number[] = [];
+    let edgeConfOrigins: string[] = [];
+    let edgeConfRawCategories: string[] = [];
+    let edgeConfRawTypes: string[] = [];
+    const seenConflictEdgePairs = new Set<string>();
+
+    const emitEdgeProgress = (phaseDone: boolean): void => {
+      const now = Date.now();
+      const windowSec = Math.max((now - edgeWindowStartMs) / 1000, 0.001);
+      const totalSec = Math.max((now - step6StartMs) / 1000, 0.001);
+      const windowRows = edgeRowsRead - edgeWindowStartRows;
+      emitLoadProgress({
+        syncRunId: activeSyncId,
+        step: 'load_citation_edge',
+        phaseDone,
+        batchesCompleted: edgeBatchesDone,
+        rowsProcessed: edgeRowsRead,
+        rowsInserted: citationEdgesLoaded,
+        recentRowsPerMin: Math.round((windowRows / windowSec) * 60),
+        avgRowsPerMin: Math.round((edgeRowsRead / totalSec) * 60),
+        elapsedSec: Number(totalSec.toFixed(1)),
+        dictSize: dictFinalCacheSizeBeforeClear,
+        dictCacheHitRate:
+          dictCacheHits + dictCacheMisses > 0
+            ? Number((dictCacheHits / (dictCacheHits + dictCacheMisses)).toFixed(4))
+            : 1,
+        pureInsertRows: edgePureInsertRows,
+        conflictFallbackRows: edgeConflictFallbackRows,
+        nodeRssMb: Math.round(process.memoryUsage().rss / 1_048_576),
+      });
+      edgeWindowStartMs = now;
+      edgeWindowStartRows = edgeRowsRead;
+      edgeBatchesSinceLog = 0;
+    };
+
     const flushEdgeBatch = async (): Promise<void> => {
-      if (pendingEdges.length === 0) return;
-      const batch = pendingEdges;
-      pendingEdges = [];
-      const payload = JSON.stringify(batch);
+      const pureLen = edgePureCitingPubs.length;
+      const confLen = edgeConfCitingPubs.length;
+      if (pureLen === 0 && confLen === 0) return;
+
+      const pCiting = edgePureCitingPubs;
+      const pCited = edgePureCitedPubs;
+      const pCitingPubDates = edgePureCitingPubDates;
+      const pCitingFilingDates = edgePureCitingFilingDates;
+      const pCitedFilingDates = edgePureCitedFilingDates;
+      const pOrigins = edgePureOrigins;
+      const pRawCats = edgePureRawCategories;
+      const pRawTypes = edgePureRawTypes;
+
+      const cCiting = edgeConfCitingPubs;
+      const cCited = edgeConfCitedPubs;
+      const cCitingPubDates = edgeConfCitingPubDates;
+      const cCitingFilingDates = edgeConfCitingFilingDates;
+      const cCitedFilingDates = edgeConfCitedFilingDates;
+      const cOrigins = edgeConfOrigins;
+      const cRawCats = edgeConfRawCategories;
+      const cRawTypes = edgeConfRawTypes;
+
+      edgePureCitingPubs = [];
+      edgePureCitedPubs = [];
+      edgePureCitingPubDates = [];
+      edgePureCitingFilingDates = [];
+      edgePureCitedFilingDates = [];
+      edgePureOrigins = [];
+      edgePureRawCategories = [];
+      edgePureRawTypes = [];
+
+      edgeConfCitingPubs = [];
+      edgeConfCitedPubs = [];
+      edgeConfCitingPubDates = [];
+      edgeConfCitingFilingDates = [];
+      edgeConfCitedFilingDates = [];
+      edgeConfOrigins = [];
+      edgeConfRawCategories = [];
+      edgeConfRawTypes = [];
+      seenConflictEdgePairs.clear();
+
+      let edgeInsertedCount = 0;
       await runAsPatentImportWriter(db, async (tx) => {
+        if (pureLen > 0) {
+          const affected = await tx.$executeRaw(Prisma.sql`
+            INSERT INTO patent.citation_edge (
+              citing_publication_number, cited_publication_number,
+              citing_publication_date, citing_filing_date, cited_filing_date,
+              citation_origin, raw_category, raw_type
+            )
+            SELECT
+              u.citing_pub,
+              u.cited_pub,
+              NULLIF(u.citing_pub_date, 0),
+              NULLIF(u.citing_filing_date, 0),
+              NULLIF(u.cited_filing_date, 0),
+              u.origin,
+              u.raw_cat,
+              u.raw_typ
+            FROM UNNEST(
+              ${pCiting}::text[],
+              ${pCited}::text[],
+              ${pCitingPubDates}::int4[],
+              ${pCitingFilingDates}::int4[],
+              ${pCitedFilingDates}::int4[],
+              ${pOrigins}::text[],
+              ${pRawCats}::varchar(32)[],
+              ${pRawTypes}::varchar(8)[]
+            ) AS u(
+              citing_pub,
+              cited_pub,
+              citing_pub_date,
+              citing_filing_date,
+              cited_filing_date,
+              origin,
+              raw_cat,
+              raw_typ
+            )
+          `);
+          edgeInsertedCount += Number(affected);
+          edgePureInsertRows += pureLen;
+        }
+        if (confLen > 0) {
+          const affected = await tx.$executeRaw(Prisma.sql`
+            INSERT INTO patent.citation_edge (
+              citing_publication_number, cited_publication_number,
+              citing_publication_date, citing_filing_date, cited_filing_date,
+              citation_origin, raw_category, raw_type
+            )
+            SELECT
+              u.citing_pub,
+              u.cited_pub,
+              NULLIF(u.citing_pub_date, 0),
+              NULLIF(u.citing_filing_date, 0),
+              NULLIF(u.cited_filing_date, 0),
+              u.origin,
+              u.raw_cat,
+              u.raw_typ
+            FROM UNNEST(
+              ${cCiting}::text[],
+              ${cCited}::text[],
+              ${cCitingPubDates}::int4[],
+              ${cCitingFilingDates}::int4[],
+              ${cCitedFilingDates}::int4[],
+              ${cOrigins}::text[],
+              ${cRawCats}::varchar(32)[],
+              ${cRawTypes}::varchar(8)[]
+            ) AS u(
+              citing_pub,
+              cited_pub,
+              citing_pub_date,
+              citing_filing_date,
+              cited_filing_date,
+              origin,
+              raw_cat,
+              raw_typ
+            )
+            ON CONFLICT (citing_publication_number, cited_publication_number) DO NOTHING
+          `);
+          edgeInsertedCount += Number(affected);
+          edgeConflictFallbackRows += confLen;
+        }
+        await maybeTouchHeartbeatInTx(tx);
+      });
+      citationEdgesLoaded += edgeInsertedCount;
+      edgeBatchesDone += 1;
+      edgeBatchesSinceLog += 1;
+      if (
+        edgeBatchesSinceLog >= progressEveryBatches ||
+        Date.now() - edgeWindowStartMs >= PROGRESS_LOG_MIN_INTERVAL_MS
+      ) {
+        emitEdgeProgress(false);
+      }
+    };
+
+    async function* streamCitChunks(): AsyncGenerator<ParquetRow[], void, void> {
+      if (presortTempDir) {
+        yield* iteratePresortedParquetChunks({
+          files: citFiles,
+          schema: CITATION_EDGE_PARQUET_SCHEMA,
+          tempRootDir: presortTempDir,
+          runPrefix: 'edge',
+          runMaxRows: presortEdgeRunRows,
+          runRowGroupSize: 4_000,
+          yieldChunkSize: 5_000,
+          syncRunId: activeSyncId,
+          stepName: 'presort_citation_edge',
+          extractKeys: (r) => [
+            String(r.citing_publication_number ?? '').trim(),
+            String(r.cited_publication_number ?? '').trim(),
+          ],
+          onHeartbeat: async () => {
+            const now = Date.now();
+            if (now - lastHeartbeatMs >= HEARTBEAT_MIN_INTERVAL_MS) {
+              await refreshSyncRunHeartbeat(db, activeSyncId);
+              lastHeartbeatMs = now;
+            }
+          },
+          onMetrics: (m) => {
+            stepDurationsMs.presort_citation_edge = m.sortPhaseMs;
+            presortPeakDiskBytes = Math.max(presortPeakDiskBytes, m.peakDiskBytes);
+            edgeWindowStartMs = Date.now();
+          },
+        });
+      } else {
+        for (const citFile of citFiles) {
+          for (const rg of readParquetRowGroups(citFile)) {
+            yield rg;
+          }
+        }
+      }
+    }
+
+    for await (const rg of streamCitChunks()) {
+      for (const row of rg) {
+          const citing = String(row.citing_publication_number ?? '').trim();
+          const cited = String(row.cited_publication_number ?? '').trim();
+          if (!citing || !cited) continue;
+          edgeRowsRead += 1;
+
+          const originRaw = String(row.citation_origin ?? 'unknown').trim();
+          const origin =
+            originRaw === 'applicant' || originRaw === 'examiner'
+              ? originRaw
+              : 'unknown';
+          const citingPubDate =
+            typeof row.citing_publication_date === 'number' && row.citing_publication_date > 0
+              ? Math.trunc(row.citing_publication_date)
+              : 0;
+          const citingFilingDate =
+            typeof row.citing_filing_date === 'number' && row.citing_filing_date > 0
+              ? Math.trunc(row.citing_filing_date)
+              : 0;
+          const citedFilingDate =
+            typeof row.cited_filing_date === 'number' && row.cited_filing_date > 0
+              ? Math.trunc(row.cited_filing_date)
+              : 0;
+          const rawCat = String(row.raw_category ?? '').slice(0, 32);
+          const rawTyp = String(row.raw_type ?? '').slice(0, 8);
+
+          if (opts.clearsUnloggedData && edgeBloom && !edgeBloom.testAndAdd(citing, cited)) {
+            edgePureCitingPubs.push(citing);
+            edgePureCitedPubs.push(cited);
+            edgePureCitingPubDates.push(citingPubDate);
+            edgePureCitingFilingDates.push(citingFilingDate);
+            edgePureCitedFilingDates.push(citedFilingDate);
+            edgePureOrigins.push(origin);
+            edgePureRawCategories.push(rawCat);
+            edgePureRawTypes.push(rawTyp);
+          } else {
+            const pairKey = `${citing}\0${cited}`;
+            if (seenConflictEdgePairs.has(pairKey)) continue;
+            seenConflictEdgePairs.add(pairKey);
+            edgeConfCitingPubs.push(citing);
+            edgeConfCitedPubs.push(cited);
+            edgeConfCitingPubDates.push(citingPubDate);
+            edgeConfCitingFilingDates.push(citingFilingDate);
+            edgeConfCitedFilingDates.push(citedFilingDate);
+            edgeConfOrigins.push(origin);
+            edgeConfRawCategories.push(rawCat);
+            edgeConfRawTypes.push(rawTyp);
+          }
+
+          if (edgePureCitingPubs.length + edgeConfCitingPubs.length >= edgeBatchSize) {
+            await flushEdgeBatch();
+          }
+      }
+    }
+    await flushEdgeBatch();
+    edgeBloom = null;
+    stepDurationsMs.load_citation_edge =
+      Date.now() - step6StartMs - (stepDurationsMs.presort_citation_edge ?? 0);
+    await refreshSyncRunHeartbeat(db, activeSyncId);
+    lastHeartbeatMs = Date.now();
+    emitEdgeProgress(true);
+
+    if (opts.clearsUnloggedData && stageAIndexes.length > 0) {
+      const stageAStartMs = Date.now();
+      await buildCapturedBulkIndexesStrict(db, stageAIndexes, activeSyncId, 'build_stage_a_indexes');
+      stepDurationsMs.build_stage_a_indexes = Date.now() - stageAStartMs;
+      lastHeartbeatMs = Date.now();
+    }
+
+    // 暂停 autovacuum 会同时抑制 autoanalyze 与 Visibility Map / Hint Bits 建立；
+    // Stage A 索引完成后、Step 7/8/Stage B 开始前，先对 6 张刚灌完的业务表做一次单线程 VACUUM (FREEZE, ANALYZE)：
+    //  1) 一遍顺序扫描刷齐所有堆页 Hint Bits、冻结事务号并建立 100% ALL-VISIBLE Visibility Map，
+    //     避免 Step 7 覆盖索引退化为机械盘随机回表，并消除 Step 8 / Stage B 扫描时把 1GB+ 堆页标脏回写磁盘；
+    //  2) 生成 pg_statistic 供 Step 7 / Step 8 优化器选出正确计划；
+    //  3) 此时 Stage B 二级索引尚未建立，VACUUM 无需扫描大索引，且结尾 Step 9 VACUUM 可直接经 VM 跳过未改页。
+    if (opts.clearsUnloggedData) {
+      const preAggVacStartMs = Date.now();
+      const preAggTables: ReadonlyArray<{ name: ManagedPatentDataTable; sql: Prisma.Sql }> = [
+        {
+          name: 'assignee_dict',
+          sql: Prisma.sql`VACUUM (FREEZE, SKIP_LOCKED, PARALLEL 0, ANALYZE) patent.assignee_dict`,
+        },
+        {
+          name: 'publication',
+          sql: Prisma.sql`VACUUM (FREEZE, SKIP_LOCKED, PARALLEL 0, ANALYZE) patent.publication`,
+        },
+        {
+          name: 'publication_assignee',
+          sql: Prisma.sql`VACUUM (FREEZE, SKIP_LOCKED, PARALLEL 0, ANALYZE) patent.publication_assignee`,
+        },
+        {
+          name: 'publication_inventor',
+          sql: Prisma.sql`VACUUM (FREEZE, SKIP_LOCKED, PARALLEL 0, ANALYZE) patent.publication_inventor`,
+        },
+        {
+          name: 'benchmark_anchor',
+          sql: Prisma.sql`VACUUM (FREEZE, SKIP_LOCKED, PARALLEL 0, ANALYZE) patent.benchmark_anchor`,
+        },
+        {
+          name: 'citation_edge',
+          sql: Prisma.sql`VACUUM (FREEZE, SKIP_LOCKED, PARALLEL 0, ANALYZE) patent.citation_edge`,
+        },
+      ];
+      for (let i = 0; i < preAggTables.length; i += 1) {
+        const item = preAggTables[i]!;
+        const t0 = Date.now();
+        await db.$executeRaw(item.sql);
+        await refreshSyncRunHeartbeat(db, activeSyncId);
+        lastHeartbeatMs = Date.now();
+        emitLoadProgress({
+          syncRunId: activeSyncId,
+          step: 'pre_agg_vacuum_analyze',
+          tableName: item.name,
+          completed: i + 1,
+          total: preAggTables.length,
+          durationSec: Number(((Date.now() - t0) / 1000).toFixed(2)),
+        });
+      }
+      stepDurationsMs.pre_agg_vacuum_analyze = Date.now() - preAggVacStartMs;
+    }
+
+    // 7. 必修 4 第 5 点 + M4 修复（跨同族/跨文献自然人无序词集合补标）：
+    //    按 dict_id 键集分页循环扫描全部 2～3 词、无法定后缀的疑似个人主体（彻底移除 LIMIT 截断），
+    //    核对其与本件或同族任一发明人词集合是否相同（忽略顺序），命中则统一升级为 natural_person。
+    const step7StartMs = Date.now();
+    const bulkAggTxOpts: WriterTransactionOptions = {
+      timeoutMs: 2_400_000,
+      singleWorker: true,
+    };
+
+    const promotedNaturalPersonIds = new Set<number>();
+    let lastCandidateDictId = 0n;
+    let step7Pages = 0;
+    let step7CandidatesScanned = 0;
+    let step7LastLogMs = step7StartMs;
+    while (true) {
+      const candidateBatch = await runAsPatentImportWriter(
+        db,
+        async (tx) =>
+          tx.$queryRaw<Array<{ id: bigint; assignee_raw: string }>>(Prisma.sql`
+            SELECT
+              d.id,
+              COALESCE(d.raw_name_variants[1], d.name_norm) AS assignee_raw
+            FROM patent.assignee_dict d
+            WHERE d.id > ${lastCandidateDictId}
+              AND d.has_legal_form = false
+              AND d.entity_kind = 'corporate'
+              AND d.name_norm !~ '[0-9]'
+              AND array_length(string_to_array(d.name_norm, ' '), 1) BETWEEN 2 AND 3
+            ORDER BY d.id ASC
+            LIMIT ${STEP7_CANDIDATE_PAGE_SIZE}
+          `),
+        bulkAggTxOpts,
+      );
+      if (candidateBatch.length === 0) break;
+
+      step7Pages += 1;
+      step7CandidatesScanned += candidateBatch.length;
+      lastCandidateDictId = candidateBatch[candidateBatch.length - 1]!.id;
+      const pageDictIds = candidateBatch.map((c) => c.id);
+      const rawByDictId = new Map<number, string>(
+        candidateBatch.map((c) => [Number(c.id), c.assignee_raw]),
+      );
+
+      const pageInventorPairs = await runAsPatentImportWriter(
+        db,
+        async (tx) =>
+          tx.$queryRaw<
+            Array<{
+              dict_id: bigint;
+              inv_raw: string | null;
+              inv_harm: string | null;
+            }>
+          >(Prisma.sql`
+            WITH linked_pubs AS (
+              SELECT DISTINCT
+                pa.assignee_dict_id AS dict_id,
+                p.publication_number,
+                p.family_id
+              FROM patent.publication_assignee pa
+              JOIN patent.publication p ON p.publication_number = pa.publication_number
+              WHERE pa.assignee_dict_id = ANY(${pageDictIds}::bigint[])
+            )
+            SELECT
+              lp.dict_id,
+              pi.name_raw AS inv_raw,
+              pi.name_harmonized AS inv_harm
+            FROM linked_pubs lp
+            JOIN patent.publication_inventor pi
+              ON pi.publication_number = lp.publication_number
+            WHERE lp.family_id IS NULL
+               OR lp.family_id = ''
+            UNION
+            SELECT
+              lp.dict_id,
+              pi.name_raw AS inv_raw,
+              pi.name_harmonized AS inv_harm
+            FROM linked_pubs lp
+            JOIN patent.publication p2
+              ON p2.family_id = lp.family_id
+            JOIN patent.publication_inventor pi
+              ON pi.publication_number = p2.publication_number
+            WHERE lp.family_id IS NOT NULL
+              AND lp.family_id <> ''
+          `),
+        bulkAggTxOpts,
+      );
+
+      for (const pair of pageInventorPairs) {
+        const idNum = Number(pair.dict_id);
+        if (promotedNaturalPersonIds.has(idNum)) continue;
+        const assigneeRaw = rawByDictId.get(idNum);
+        if (!assigneeRaw) continue;
+        const invCandidates = [pair.inv_raw ?? '', pair.inv_harm ?? ''].filter(Boolean);
+        if (matchesAnyInventorWordSet(assigneeRaw, invCandidates)) {
+          promotedNaturalPersonIds.add(idNum);
+        }
+      }
+
+      const now = Date.now();
+      if (now - lastHeartbeatMs >= HEARTBEAT_MIN_INTERVAL_MS) {
+        await refreshSyncRunHeartbeat(db, activeSyncId);
+        lastHeartbeatMs = now;
+      }
+      if (step7Pages % 20 === 0 || now - step7LastLogMs >= PROGRESS_LOG_MIN_INTERVAL_MS) {
+        emitLoadProgress({
+          syncRunId: activeSyncId,
+          step: 'promote_natural_persons',
+          phaseDone: false,
+          pagesScanned: step7Pages,
+          candidatesScanned: step7CandidatesScanned,
+          promotedCount: promotedNaturalPersonIds.size,
+          elapsedSec: Number(((now - step7StartMs) / 1000).toFixed(1)),
+          nodeRssMb: Math.round(process.memoryUsage().rss / 1_048_576),
+        });
+        step7LastLogMs = now;
+      }
+    }
+
+    await runAsPatentImportWriter(
+      db,
+      async (tx) => {
+        if (promotedNaturalPersonIds.size > 0) {
+          const promotedArr = [...promotedNaturalPersonIds];
+          await tx.$executeRaw(Prisma.sql`
+            UPDATE patent.assignee_dict
+            SET entity_kind = 'natural_person',
+                is_natural_person = true,
+                is_shell_candidate = false,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ANY(${promotedArr}::bigint[])
+          `);
+        }
+
+        // 确保全表自然人标记四处严格同步一致（S2：以真实冲突数 pubActualConflicts === 0 判定，
+        // 避免 Bloom 假阳性导致生产上不触发；使用数据库内修改 CTE，不把公开号数组拉回 Node 内存）
+        if (opts.clearsUnloggedData && pubActualConflicts === 0) {
+          await tx.$executeRaw(Prisma.sql`
+            WITH flipped AS (
+              UPDATE patent.publication_assignee pa
+              SET is_natural_person = true
+              FROM patent.assignee_dict d
+              WHERE pa.assignee_dict_id = d.id
+                AND d.is_natural_person = true
+                AND pa.is_natural_person = false
+              RETURNING pa.publication_number
+            )
+            UPDATE patent.publication p
+            SET has_natural_person_assignee = true
+            WHERE p.publication_number IN (SELECT publication_number FROM flipped)
+              AND p.has_natural_person_assignee = false
+          `);
+        } else {
+          await tx.$executeRaw(Prisma.sql`
+            UPDATE patent.publication_assignee pa
+            SET is_natural_person = true
+            FROM patent.assignee_dict d
+            WHERE pa.assignee_dict_id = d.id
+              AND d.is_natural_person = true
+              AND pa.is_natural_person = false
+          `);
+          await tx.$executeRaw(Prisma.sql`
+            UPDATE patent.publication p
+            SET has_natural_person_assignee = true
+            WHERE p.has_natural_person_assignee = false
+              AND EXISTS (
+                SELECT 1
+                FROM patent.publication_assignee pa
+                WHERE pa.publication_number = p.publication_number
+                  AND pa.is_natural_person = true
+              )
+          `);
+        }
         await tx.$executeRaw(Prisma.sql`
-          INSERT INTO patent.citation_edge (
-            citing_publication_number, cited_publication_number,
-            citing_publication_date, citing_filing_date, cited_filing_date,
-            citation_origin, raw_category, raw_type
+          WITH np_anchors AS (
+            SELECT DISTINCT ba0.publication_number
+            FROM patent.benchmark_anchor ba0
+            CROSS JOIN LATERAL unnest(ba0.assignee_dict_ids) AS aid
+            JOIN patent.assignee_dict d
+              ON d.id = aid
+             AND d.is_natural_person = true
+            WHERE ba0.has_natural_person_assignee = false
           )
-          SELECT
-            r.citing_publication_number,
-            r.cited_publication_number,
-            r.citing_publication_date,
-            r.citing_filing_date,
-            r.cited_filing_date,
-            r.citation_origin,
-            r.raw_category,
-            r.raw_type
-          FROM jsonb_to_recordset(${payload}::jsonb) AS r(
-            citing_publication_number text,
-            cited_publication_number text,
-            citing_publication_date integer,
-            citing_filing_date integer,
-            cited_filing_date integer,
-            citation_origin text,
-            raw_category varchar(32),
-            raw_type varchar(8)
-          )
-          ON CONFLICT (citing_publication_number, cited_publication_number) DO NOTHING
+          UPDATE patent.benchmark_anchor ba
+          SET has_natural_person_assignee = true
+          FROM np_anchors na
+          WHERE ba.publication_number = na.publication_number
         `);
         await tx.$executeRaw(Prisma.sql`
           UPDATE patent.sync_run
           SET heartbeat_at = clock_timestamp()
           WHERE id = ${activeSyncId}::uuid
         `);
-      });
-      citationEdgesLoaded += batch.length;
-    };
+      },
+      bulkAggTxOpts,
+    );
+    lastHeartbeatMs = Date.now();
+    stepDurationsMs.promote_natural_persons = Date.now() - step7StartMs;
+    emitLoadProgress({
+      syncRunId: activeSyncId,
+      step: 'promote_natural_persons',
+      phaseDone: true,
+      pagesScanned: step7Pages,
+      candidatesScanned: step7CandidatesScanned,
+      promotedCount: promotedNaturalPersonIds.size,
+      durationSec: Number((stepDurationsMs.promote_natural_persons / 1000).toFixed(2)),
+    });
 
-    for (const citFile of citFiles) {
-      for (const rg of readParquetRowGroups(citFile)) {
-        for (const row of rg) {
-          const citing = String(row.citing_publication_number ?? '').trim();
-          const cited = String(row.cited_publication_number ?? '').trim();
-          if (!citing || !cited) continue;
-          const originRaw = String(row.citation_origin ?? 'unknown').trim();
-          const origin =
-            originRaw === 'applicant' || originRaw === 'examiner'
-              ? originRaw
-              : 'unknown';
-          pendingEdges.push({
-            citing_publication_number: citing,
-            cited_publication_number: cited,
-            citing_publication_date:
-              typeof row.citing_publication_date === 'number'
-                ? row.citing_publication_date
-                : null,
-            citing_filing_date:
-              typeof row.citing_filing_date === 'number'
-                ? row.citing_filing_date
-                : null,
-            cited_filing_date:
-              typeof row.cited_filing_date === 'number'
-                ? row.cited_filing_date
-                : null,
-            citation_origin: origin,
-            raw_category: String(row.raw_category ?? '').slice(0, 32),
-            raw_type: String(row.raw_type ?? '').slice(0, 8),
-          });
-          if (pendingEdges.length >= edgeBatchSize) {
-            await flushEdgeBatch();
-          }
-        }
-      }
-    }
-    await flushEdgeBatch();
-
-    // 7. 必修 4 第 5 点（跨同族/跨文献自然人无序词集合补标）：
-    //    在全表范围扫描 2～3 词、无法定后缀的疑似个人主体，核对其与本件或同族任一发明人词集合是否相同（忽略顺序），
-    //    命中则统一升级为 natural_person 并回传至 publication_assignee / publication / benchmark_anchor。
-    const familyInventorPairs = await db.$queryRaw<
-      Array<{
-        dict_id: bigint;
-        assignee_raw: string;
-        inv_raw: string | null;
-        inv_harm: string | null;
-      }>
-    >(Prisma.sql`
-      WITH candidate_dicts AS (
-        SELECT
-          d.id,
-          COALESCE(d.raw_name_variants[1], d.name_norm) AS assignee_raw,
-          (
-            SELECT string_agg(tok, ' ' ORDER BY tok)
-            FROM (
-              SELECT DISTINCT tok
-              FROM unnest(string_to_array(COALESCE(d.name_norm_ascii_fold, d.name_norm), ' ')) AS tok
-              WHERE tok <> ''
-            ) u
-          ) AS sorted_ascii_key
-        FROM patent.assignee_dict d
-        WHERE d.has_legal_form = false
-          AND d.entity_kind = 'corporate'
-          AND d.name_norm !~ '[0-9]'
-          AND array_length(string_to_array(d.name_norm, ' '), 1) BETWEEN 2 AND 3
-      ),
-      linked_pubs AS (
-        SELECT DISTINCT cd.id AS dict_id, cd.assignee_raw, cd.sorted_ascii_key, p.publication_number, p.family_id
-        FROM candidate_dicts cd
-        JOIN patent.publication_assignee pa ON pa.assignee_dict_id = cd.id
-        JOIN patent.publication p ON p.publication_number = pa.publication_number
-      )
-      SELECT DISTINCT
-        lp.dict_id,
-        lp.assignee_raw,
-        pi.name_raw AS inv_raw,
-        pi.name_harmonized AS inv_harm
-      FROM linked_pubs lp
-      JOIN patent.publication p2
-        ON p2.publication_number = lp.publication_number
-        OR (lp.family_id IS NOT NULL AND lp.family_id <> '' AND p2.family_id = lp.family_id)
-      JOIN patent.publication_inventor pi
-        ON pi.publication_number = p2.publication_number
-      LIMIT 50000
-    `);
-
-    const promotedNaturalPersonIds = new Set<number>();
-    for (const pair of familyInventorPairs) {
-      const idNum = Number(pair.dict_id);
-      if (promotedNaturalPersonIds.has(idNum)) continue;
-      const invCandidates = [pair.inv_raw ?? '', pair.inv_harm ?? ''].filter(Boolean);
-      if (matchesAnyInventorWordSet(pair.assignee_raw, invCandidates)) {
-        promotedNaturalPersonIds.add(idNum);
-      }
-    }
-
-    await runAsPatentImportWriter(db, async (tx) => {
-      if (promotedNaturalPersonIds.size > 0) {
-        const promotedArr = [...promotedNaturalPersonIds];
+    // 8a-1. SQL 全表重算 assignee_dict 标量文献计数指标（拆分为独立单步事务以压低 2 GiB PG 容器 work_mem 峰值）
+    const step8StartMs = Date.now();
+    await runAsPatentImportWriter(
+      db,
+      async (tx) => {
         await tx.$executeRaw(Prisma.sql`
-          UPDATE patent.assignee_dict
-          SET entity_kind = 'natural_person',
-              is_natural_person = true,
-              is_shell_candidate = false,
-              updated_at = CURRENT_TIMESTAMP
-          WHERE id = ANY(${promotedArr}::bigint[])
-        `);
-      }
-
-      // 确保全表自然人标记四处严格同步一致
-      await tx.$executeRaw(Prisma.sql`
-        UPDATE patent.publication_assignee pa
-        SET is_natural_person = true
-        FROM patent.assignee_dict d
-        WHERE pa.assignee_dict_id = d.id
-          AND d.is_natural_person = true
-          AND pa.is_natural_person = false
-      `);
-      await tx.$executeRaw(Prisma.sql`
-        UPDATE patent.publication p
-        SET has_natural_person_assignee = true
-        WHERE p.has_natural_person_assignee = false
-          AND EXISTS (
-            SELECT 1
+          WITH distinct_pa AS (
+            SELECT DISTINCT
+              pa.assignee_dict_id,
+              pa.publication_number
             FROM patent.publication_assignee pa
-            WHERE pa.publication_number = p.publication_number
-              AND pa.is_natural_person = true
-          )
-      `);
-      await tx.$executeRaw(Prisma.sql`
-        UPDATE patent.benchmark_anchor ba
-        SET has_natural_person_assignee = true
-        WHERE ba.has_natural_person_assignee = false
-          AND EXISTS (
-            SELECT 1
-            FROM patent.assignee_dict d
-            WHERE d.id = ANY(ba.assignee_dict_ids)
-              AND d.is_natural_person = true
-          )
-      `);
-      await tx.$executeRaw(Prisma.sql`
-        UPDATE patent.sync_run
-        SET heartbeat_at = clock_timestamp()
-        WHERE id = ${activeSyncId}::uuid
-      `);
-    });
-
-    // 8. 必修 1 & 建议 7：通过 SQL 全表 GROUP BY 重算 assignee_dict 全部组合统计（不依赖本次快照切片内存）
-    await runAsPatentImportWriter(db, async (tx) => {
-      await tx.$executeRaw(Prisma.sql`
-        WITH distinct_pa AS (
-          SELECT DISTINCT
-            pa.assignee_dict_id,
-            pa.publication_number
-          FROM patent.publication_assignee pa
-        ),
-        scalar_agg AS (
-          SELECT
-            dpa.assignee_dict_id,
-            COUNT(*)::int AS total_pub_count,
-            COUNT(DISTINCT COALESCE(NULLIF(p.family_id, ''), dpa.publication_number))::int AS family_count,
-            COUNT(*) FILTER (
-              WHERE COALESCE(p.filing_date, p.publication_date, 0) >= ${recentMinDate}
-            )::int AS recent_pub_count,
-            COUNT(*) FILTER (
-              WHERE p.kind_code IS NOT NULL AND p.kind_code LIKE 'A1%'
-            )::int AS a1_pub_count,
-            MAX(COALESCE(p.filing_date, p.publication_date)) AS latest_filing_date
-          FROM distinct_pa dpa
-          JOIN patent.publication p ON p.publication_number = dpa.publication_number
-          GROUP BY dpa.assignee_dict_id
-        ),
-        variants_agg AS (
-          SELECT
-            v.assignee_dict_id,
-            ARRAY(
-              SELECT sub.raw_name
-              FROM (
-                SELECT pa2.assignee_name_raw AS raw_name, COUNT(*) AS cnt
-                FROM patent.publication_assignee pa2
-                WHERE pa2.assignee_dict_id = v.assignee_dict_id
-                  AND btrim(pa2.assignee_name_raw) <> ''
-                GROUP BY pa2.assignee_name_raw
-                ORDER BY cnt DESC, pa2.assignee_name_raw ASC
-                LIMIT 16
-              ) sub
-            ) AS raw_variants
-          FROM (SELECT DISTINCT assignee_dict_id FROM patent.publication_assignee) v
-        )
-        UPDATE patent.assignee_dict d
-        SET
-          total_pub_count = COALESCE(sa.total_pub_count, 0),
-          family_count = COALESCE(sa.family_count, 0),
-          recent_pub_count = COALESCE(sa.recent_pub_count, 0),
-          a1_pub_count = COALESCE(sa.a1_pub_count, 0),
-          latest_filing_date = sa.latest_filing_date,
-          raw_name_variants = CASE
-            WHEN va.raw_variants IS NOT NULL AND array_length(va.raw_variants, 1) > 0 THEN va.raw_variants
-            ELSE d.raw_name_variants
-          END,
-          updated_at = CURRENT_TIMESTAMP
-        FROM patent.assignee_dict d0
-        LEFT JOIN scalar_agg sa ON sa.assignee_dict_id = d0.id
-        LEFT JOIN variants_agg va ON va.assignee_dict_id = d0.id
-        WHERE d.id = d0.id
-      `);
-      await tx.$executeRaw(Prisma.sql`
-        UPDATE patent.sync_run
-        SET heartbeat_at = clock_timestamp()
-        WHERE id = ${activeSyncId}::uuid
-      `);
-    });
-
-    // 8b. SQL 全表重算匿名发明人国家分布，并基于全量发明人分布补标离岸控股壳主体
-    await runAsPatentImportWriter(db, async (tx) => {
-      await tx.$executeRaw(Prisma.sql`
-        WITH distinct_pa AS (
-          SELECT DISTINCT assignee_dict_id, publication_number
-          FROM patent.publication_assignee
-        ),
-        inv_country_counts AS (
-          SELECT
-            dpa.assignee_dict_id,
-            (elem->>'country_code')::text AS country_code,
-            SUM((elem->>'inventor_count')::int)::int AS inventor_count
-          FROM distinct_pa dpa
-          JOIN patent.publication p ON p.publication_number = dpa.publication_number
-          CROSS JOIN LATERAL jsonb_array_elements(p.inventor_countries) AS elem
-          WHERE (elem->>'country_code') ~ '^[A-Z]{2}$'
-            AND (elem->>'inventor_count')::int >= 1
-          GROUP BY dpa.assignee_dict_id, (elem->>'country_code')
-        ),
-        inv_json_agg AS (
-          SELECT
-            icc.assignee_dict_id,
-            jsonb_agg(
-              jsonb_build_object(
-                'country_code', icc.country_code,
-                'inventor_count', icc.inventor_count
-              )
-              ORDER BY icc.inventor_count DESC, icc.country_code ASC
-            ) AS inventor_countries,
-            SUM(icc.inventor_count)::int AS total_inv
-          FROM inv_country_counts icc
-          GROUP BY icc.assignee_dict_id
-        )
-        UPDATE patent.assignee_dict d
-        SET
-          inventor_countries = COALESCE(ija.inventor_countries, '[]'::jsonb),
-          updated_at = CURRENT_TIMESTAMP
-        FROM patent.assignee_dict d0
-        LEFT JOIN inv_json_agg ija ON ija.assignee_dict_id = d0.id
-        WHERE d.id = d0.id
-      `);
-      await tx.$executeRaw(Prisma.sql`
-        UPDATE patent.sync_run
-        SET heartbeat_at = clock_timestamp()
-        WHERE id = ${activeSyncId}::uuid
-      `);
-    });
-
-    // 8c. SQL 全表重算 top_cpc_codes、top_ipc_codes 与 primary_cpc_prefix_counts
-    await runAsPatentImportWriter(db, async (tx) => {
-      await tx.$executeRaw(Prisma.sql`
-        WITH distinct_pa AS (
-          SELECT DISTINCT assignee_dict_id, publication_number
-          FROM patent.publication_assignee
-        ),
-        cpc_ranked AS (
-          SELECT
-            assignee_dict_id,
-            code,
-            ROW_NUMBER() OVER (PARTITION BY assignee_dict_id ORDER BY cnt DESC, code ASC) AS rn
-          FROM (
-            SELECT dpa.assignee_dict_id, code, COUNT(*)::int AS cnt
+          ),
+          scalar_agg AS (
+            SELECT
+              dpa.assignee_dict_id,
+              COUNT(*)::int AS total_pub_count,
+              COUNT(DISTINCT COALESCE(NULLIF(p.family_id, ''), dpa.publication_number))::int AS family_count,
+              COUNT(*) FILTER (
+                WHERE COALESCE(p.filing_date, p.publication_date, 0) >= ${recentMinDate}
+              )::int AS recent_pub_count,
+              COUNT(*) FILTER (
+                WHERE p.kind_code IS NOT NULL AND p.kind_code LIKE 'A1%'
+              )::int AS a1_pub_count,
+              MAX(COALESCE(p.filing_date, p.publication_date)) AS latest_filing_date
             FROM distinct_pa dpa
             JOIN patent.publication p ON p.publication_number = dpa.publication_number
-            CROSS JOIN LATERAL unnest(p.cpc_codes) AS code
-            GROUP BY dpa.assignee_dict_id, code
-          ) s
-        ),
-        cpc_top AS (
-          SELECT assignee_dict_id, array_agg(code ORDER BY rn ASC) AS top_cpc_codes
-          FROM cpc_ranked
-          WHERE rn <= 12
-          GROUP BY assignee_dict_id
-        ),
-        ipc_ranked AS (
-          SELECT
-            assignee_dict_id,
-            code,
-            ROW_NUMBER() OVER (PARTITION BY assignee_dict_id ORDER BY cnt DESC, code ASC) AS rn
-          FROM (
-            SELECT dpa.assignee_dict_id, code, COUNT(*)::int AS cnt
+            GROUP BY dpa.assignee_dict_id
+          )
+          UPDATE patent.assignee_dict d
+          SET
+            total_pub_count = COALESCE(sa.total_pub_count, 0),
+            family_count = COALESCE(sa.family_count, 0),
+            recent_pub_count = COALESCE(sa.recent_pub_count, 0),
+            a1_pub_count = COALESCE(sa.a1_pub_count, 0),
+            latest_filing_date = sa.latest_filing_date,
+            updated_at = CURRENT_TIMESTAMP
+          FROM patent.assignee_dict d0
+          LEFT JOIN scalar_agg sa ON sa.assignee_dict_id = d0.id
+          WHERE d.id = d0.id
+        `);
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE patent.sync_run
+          SET heartbeat_at = clock_timestamp()
+          WHERE id = ${activeSyncId}::uuid
+        `);
+      },
+      bulkAggTxOpts,
+    );
+
+    // 8a-2. 单遍窗口聚合重算前 16 个高频原始名称变体（替代百万次相关子查询随机回表）
+    await runAsPatentImportWriter(
+      db,
+      async (tx) => {
+        await tx.$executeRaw(Prisma.sql`
+          WITH variant_ranked AS (
+            SELECT
+              assignee_dict_id,
+              raw_name,
+              ROW_NUMBER() OVER (
+                PARTITION BY assignee_dict_id
+                ORDER BY cnt DESC, raw_name ASC
+              ) AS rn
+            FROM (
+              SELECT
+                pa.assignee_dict_id,
+                pa.assignee_name_raw AS raw_name,
+                COUNT(*)::int AS cnt
+              FROM patent.publication_assignee pa
+              WHERE btrim(pa.assignee_name_raw) <> ''
+              GROUP BY pa.assignee_dict_id, pa.assignee_name_raw
+            ) g
+          ),
+          variants_agg AS (
+            SELECT
+              assignee_dict_id,
+              array_agg(raw_name ORDER BY rn ASC) AS raw_variants
+            FROM variant_ranked
+            WHERE rn <= 16
+            GROUP BY assignee_dict_id
+          )
+          UPDATE patent.assignee_dict d
+          SET
+            raw_name_variants = va.raw_variants,
+            updated_at = CURRENT_TIMESTAMP
+          FROM variants_agg va
+          WHERE d.id = va.assignee_dict_id
+            AND array_length(va.raw_variants, 1) > 0
+        `);
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE patent.sync_run
+          SET heartbeat_at = clock_timestamp()
+          WHERE id = ${activeSyncId}::uuid
+        `);
+      },
+      bulkAggTxOpts,
+    );
+
+    // 8a-2 后若处于清空重灌（autovacuum 暂停），穿插一次轻量单线程 VACUUM 复用 assignee_dict 堆页空间，
+    // 防止连续 6 轮全表 UPDATE 把字典表膨胀至原体积的 6 倍并挤出 shared_buffers。
+    if (opts.clearsUnloggedData) {
+      await db.$executeRaw(Prisma.sql`VACUUM (SKIP_LOCKED, PARALLEL 0) patent.assignee_dict`);
+    }
+
+    // 8b. SQL 全表重算匿名发明人国家分布
+    await runAsPatentImportWriter(
+      db,
+      async (tx) => {
+        await tx.$executeRaw(Prisma.sql`
+          WITH distinct_pa AS (
+            SELECT DISTINCT assignee_dict_id, publication_number
+            FROM patent.publication_assignee
+          ),
+          inv_country_counts AS (
+            SELECT
+              dpa.assignee_dict_id,
+              (elem->>'country_code')::text AS country_code,
+              SUM((elem->>'inventor_count')::int)::int AS inventor_count
             FROM distinct_pa dpa
             JOIN patent.publication p ON p.publication_number = dpa.publication_number
-            CROSS JOIN LATERAL unnest(p.ipc_codes) AS code
-            GROUP BY dpa.assignee_dict_id, code
-          ) s
-        ),
-        ipc_top AS (
-          SELECT assignee_dict_id, array_agg(code ORDER BY rn ASC) AS top_ipc_codes
-          FROM ipc_ranked
-          WHERE rn <= 12
-          GROUP BY assignee_dict_id
-        ),
-        primary_effective AS (
-          SELECT
-            dpa.assignee_dict_id,
-            dpa.publication_number,
-            CASE
-              WHEN array_length(p.primary_cpc_codes, 1) >= 1 THEN p.primary_cpc_codes
-              WHEN array_length(p.cpc_codes, 1) >= 1 THEN ARRAY[p.cpc_codes[1]]
-              ELSE '{}'::text[]
-            END AS codes
-          FROM distinct_pa dpa
-          JOIN patent.publication p ON p.publication_number = dpa.publication_number
-        ),
-        primary_prefixes AS (
-          SELECT DISTINCT
-            pe.assignee_dict_id,
-            pe.publication_number,
-            pref.prefix
-          FROM primary_effective pe
-          CROSS JOIN LATERAL unnest(pe.codes) AS c
-          CROSS JOIN LATERAL (
-            VALUES
-              (CASE WHEN length(c) >= 3 THEN substring(c from 1 for 3) ELSE NULL END),
-              (CASE WHEN c ~ '^[A-HY][0-9]{2}[A-Z]' THEN substring(c from 1 for 4) ELSE NULL END),
-              (CASE WHEN length(split_part(c, '/', 1)) >= 4 THEN split_part(c, '/', 1) ELSE NULL END)
-          ) AS pref(prefix)
-          WHERE pref.prefix IS NOT NULL
-        ),
-        primary_prefix_agg AS (
-          SELECT
-            assignee_dict_id,
-            jsonb_object_agg(prefix, cnt) AS primary_cpc_prefix_counts
-          FROM (
-            SELECT assignee_dict_id, prefix, COUNT(*)::int AS cnt
-            FROM primary_prefixes
-            GROUP BY assignee_dict_id, prefix
-          ) g
-          GROUP BY assignee_dict_id
-        )
-        UPDATE patent.assignee_dict d
-        SET
-          top_cpc_codes = COALESCE(ct.top_cpc_codes, '{}'::text[]),
-          top_ipc_codes = COALESCE(it.top_ipc_codes, '{}'::text[]),
-          primary_cpc_prefix_counts = COALESCE(ppa.primary_cpc_prefix_counts, '{}'::jsonb),
-          updated_at = CURRENT_TIMESTAMP
-        FROM patent.assignee_dict d0
-        LEFT JOIN cpc_top ct ON ct.assignee_dict_id = d0.id
-        LEFT JOIN ipc_top it ON it.assignee_dict_id = d0.id
-        LEFT JOIN primary_prefix_agg ppa ON ppa.assignee_dict_id = d0.id
-        WHERE d.id = d0.id
-      `);
-      await tx.$executeRaw(Prisma.sql`
-        UPDATE patent.sync_run
-        SET heartbeat_at = clock_timestamp()
-        WHERE id = ${activeSyncId}::uuid
-      `);
-    });
+            CROSS JOIN LATERAL jsonb_array_elements(p.inventor_countries) AS elem
+            WHERE (elem->>'country_code') ~ '^[A-Z]{2}$'
+              AND (elem->>'inventor_count')::int >= 1
+            GROUP BY dpa.assignee_dict_id, (elem->>'country_code')
+          ),
+          inv_json_agg AS (
+            SELECT
+              icc.assignee_dict_id,
+              jsonb_agg(
+                jsonb_build_object(
+                  'country_code', icc.country_code,
+                  'inventor_count', icc.inventor_count
+                )
+                ORDER BY icc.inventor_count DESC, icc.country_code ASC
+              ) AS inventor_countries
+            FROM inv_country_counts icc
+            GROUP BY icc.assignee_dict_id
+          )
+          UPDATE patent.assignee_dict d
+          SET
+            inventor_countries = COALESCE(ija.inventor_countries, '[]'::jsonb),
+            updated_at = CURRENT_TIMESTAMP
+          FROM patent.assignee_dict d0
+          LEFT JOIN inv_json_agg ija ON ija.assignee_dict_id = d0.id
+          WHERE d.id = d0.id
+            AND d.inventor_countries IS DISTINCT FROM COALESCE(ija.inventor_countries, '[]'::jsonb)
+        `);
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE patent.sync_run
+          SET heartbeat_at = clock_timestamp()
+          WHERE id = ${activeSyncId}::uuid
+        `);
+      },
+      bulkAggTxOpts,
+    );
+
+    // 8c-1. SQL 全表重算 top_cpc_codes（独立事务并刷新心跳）
+    await runAsPatentImportWriter(
+      db,
+      async (tx) => {
+        await tx.$executeRaw(Prisma.sql`
+          WITH distinct_pa AS (
+            SELECT DISTINCT assignee_dict_id, publication_number
+            FROM patent.publication_assignee
+          ),
+          cpc_ranked AS (
+            SELECT
+              assignee_dict_id,
+              code,
+              ROW_NUMBER() OVER (PARTITION BY assignee_dict_id ORDER BY cnt DESC, code ASC) AS rn
+            FROM (
+              SELECT dpa.assignee_dict_id, code, COUNT(*)::int AS cnt
+              FROM distinct_pa dpa
+              JOIN patent.publication p ON p.publication_number = dpa.publication_number
+              CROSS JOIN LATERAL unnest(p.cpc_codes) AS code
+              GROUP BY dpa.assignee_dict_id, code
+            ) s
+          ),
+          cpc_top AS (
+            SELECT assignee_dict_id, array_agg(code ORDER BY rn ASC) AS top_cpc_codes
+            FROM cpc_ranked
+            WHERE rn <= 12
+            GROUP BY assignee_dict_id
+          )
+          UPDATE patent.assignee_dict d
+          SET
+            top_cpc_codes = COALESCE(ct.top_cpc_codes, '{}'::text[]),
+            updated_at = CURRENT_TIMESTAMP
+          FROM patent.assignee_dict d0
+          LEFT JOIN cpc_top ct ON ct.assignee_dict_id = d0.id
+          WHERE d.id = d0.id
+            AND d.top_cpc_codes IS DISTINCT FROM COALESCE(ct.top_cpc_codes, '{}'::text[])
+        `);
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE patent.sync_run
+          SET heartbeat_at = clock_timestamp()
+          WHERE id = ${activeSyncId}::uuid
+        `);
+      },
+      bulkAggTxOpts,
+    );
+
+    // 8c-1 后再穿插一次轻量单线程 VACUUM，保持 assignee_dict 堆页紧凑在 shared_buffers 内。
+    if (opts.clearsUnloggedData) {
+      await db.$executeRaw(Prisma.sql`VACUUM (SKIP_LOCKED, PARALLEL 0) patent.assignee_dict`);
+    }
+
+    // 8c-2. SQL 全表重算 top_ipc_codes（独立事务并刷新心跳）
+    await runAsPatentImportWriter(
+      db,
+      async (tx) => {
+        await tx.$executeRaw(Prisma.sql`
+          WITH distinct_pa AS (
+            SELECT DISTINCT assignee_dict_id, publication_number
+            FROM patent.publication_assignee
+          ),
+          ipc_ranked AS (
+            SELECT
+              assignee_dict_id,
+              code,
+              ROW_NUMBER() OVER (PARTITION BY assignee_dict_id ORDER BY cnt DESC, code ASC) AS rn
+            FROM (
+              SELECT dpa.assignee_dict_id, code, COUNT(*)::int AS cnt
+              FROM distinct_pa dpa
+              JOIN patent.publication p ON p.publication_number = dpa.publication_number
+              CROSS JOIN LATERAL unnest(p.ipc_codes) AS code
+              GROUP BY dpa.assignee_dict_id, code
+            ) s
+          ),
+          ipc_top AS (
+            SELECT assignee_dict_id, array_agg(code ORDER BY rn ASC) AS top_ipc_codes
+            FROM ipc_ranked
+            WHERE rn <= 12
+            GROUP BY assignee_dict_id
+          )
+          UPDATE patent.assignee_dict d
+          SET
+            top_ipc_codes = COALESCE(it.top_ipc_codes, '{}'::text[]),
+            updated_at = CURRENT_TIMESTAMP
+          FROM patent.assignee_dict d0
+          LEFT JOIN ipc_top it ON it.assignee_dict_id = d0.id
+          WHERE d.id = d0.id
+            AND d.top_ipc_codes IS DISTINCT FROM COALESCE(it.top_ipc_codes, '{}'::text[])
+        `);
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE patent.sync_run
+          SET heartbeat_at = clock_timestamp()
+          WHERE id = ${activeSyncId}::uuid
+        `);
+      },
+      bulkAggTxOpts,
+    );
+
+    if (opts.clearsUnloggedData) {
+      await db.$executeRaw(Prisma.sql`VACUUM (SKIP_LOCKED, PARALLEL 0) patent.assignee_dict`);
+    }
+
+    // 8c-3. SQL 全表重算 primary_cpc_prefix_counts（独立事务并刷新心跳）
+    await runAsPatentImportWriter(
+      db,
+      async (tx) => {
+        await tx.$executeRaw(Prisma.sql`
+          WITH distinct_pa AS (
+            SELECT DISTINCT assignee_dict_id, publication_number
+            FROM patent.publication_assignee
+          ),
+          primary_effective AS (
+            SELECT
+              dpa.assignee_dict_id,
+              dpa.publication_number,
+              CASE
+                WHEN array_length(p.primary_cpc_codes, 1) >= 1 THEN p.primary_cpc_codes
+                WHEN array_length(p.cpc_codes, 1) >= 1 THEN ARRAY[p.cpc_codes[1]]
+                ELSE '{}'::text[]
+              END AS codes
+            FROM distinct_pa dpa
+            JOIN patent.publication p ON p.publication_number = dpa.publication_number
+          ),
+          primary_prefixes AS (
+            SELECT DISTINCT
+              pe.assignee_dict_id,
+              pe.publication_number,
+              pref.prefix
+            FROM primary_effective pe
+            CROSS JOIN LATERAL unnest(pe.codes) AS c
+            CROSS JOIN LATERAL (
+              VALUES
+                (CASE WHEN length(c) >= 3 THEN substring(c from 1 for 3) ELSE NULL END),
+                (CASE WHEN c ~ '^[A-HY][0-9]{2}[A-Z]' THEN substring(c from 1 for 4) ELSE NULL END),
+                (CASE WHEN length(split_part(c, '/', 1)) >= 4 THEN split_part(c, '/', 1) ELSE NULL END)
+            ) AS pref(prefix)
+            WHERE pref.prefix IS NOT NULL
+          ),
+          primary_prefix_agg AS (
+            SELECT
+              assignee_dict_id,
+              jsonb_object_agg(prefix, cnt) AS primary_cpc_prefix_counts
+            FROM (
+              SELECT assignee_dict_id, prefix, COUNT(*)::int AS cnt
+              FROM primary_prefixes
+              GROUP BY assignee_dict_id, prefix
+            ) g
+            GROUP BY assignee_dict_id
+          )
+          UPDATE patent.assignee_dict d
+          SET
+            primary_cpc_prefix_counts = COALESCE(ppa.primary_cpc_prefix_counts, '{}'::jsonb),
+            updated_at = CURRENT_TIMESTAMP
+          FROM patent.assignee_dict d0
+          LEFT JOIN primary_prefix_agg ppa ON ppa.assignee_dict_id = d0.id
+          WHERE d.id = d0.id
+            AND d.primary_cpc_prefix_counts IS DISTINCT FROM COALESCE(ppa.primary_cpc_prefix_counts, '{}'::jsonb)
+        `);
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE patent.sync_run
+          SET heartbeat_at = clock_timestamp()
+          WHERE id = ${activeSyncId}::uuid
+        `);
+      },
+      bulkAggTxOpts,
+    );
 
     // 8d. 基于全表聚合后的发明人国家分布，补标离岸管辖地（LU/LI/MC 与 CH/NL/IE 软控股词）壳候选，再基于全表执行三步壳穿透
     const strictJurisdictions = [...SHELL_JURISDICTIONS_STRICT];
     const holdingJurisdictions = [...SHELL_JURISDICTIONS_HOLDING];
-    await runAsPatentImportWriter(db, async (tx) => {
-      await tx.$executeRaw(Prisma.sql`
-        WITH inv_stats AS (
+    await runAsPatentImportWriter(
+      db,
+      async (tx) => {
+        await tx.$executeRaw(Prisma.sql`
+          WITH inv_stats AS (
+            SELECT
+              d.id,
+              SUM((elem->>'inventor_count')::int)::int AS total_cnt,
+              SUM(
+                CASE
+                  WHEN (elem->>'country_code') <> d.resolved_country THEN (elem->>'inventor_count')::int
+                  ELSE 0
+                END
+              )::int AS foreign_cnt
+            FROM patent.assignee_dict d
+            CROSS JOIN LATERAL jsonb_array_elements(d.inventor_countries) AS elem
+            WHERE d.entity_kind = 'corporate'
+              AND (
+                d.resolved_country = ANY(${strictJurisdictions}::text[])
+                OR (
+                  d.resolved_country = ANY(${holdingJurisdictions}::text[])
+                  AND d.name_norm ~ '(^|\s)(holdings?|international|ip|patents?|participations|finanziaria|beheer)(\s|$)'
+                )
+              )
+            GROUP BY d.id
+          )
+          UPDATE patent.assignee_dict d
+          SET
+            is_shell_candidate = true,
+            entity_kind = 'ip_holding_shell',
+            updated_at = CURRENT_TIMESTAMP
+          FROM inv_stats s
+          WHERE d.id = s.id
+            AND s.total_cnt >= 2
+            AND (s.foreign_cnt::numeric / s.total_cnt::numeric) >= 0.6
+        `);
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE patent.sync_run
+          SET heartbeat_at = clock_timestamp()
+          WHERE id = ${activeSyncId}::uuid
+        `);
+      },
+      bulkAggTxOpts,
+    );
+
+    // 仅从数据库提取壳候选主体及其同 group_brand_stem 企业同伴（远小于全表，常驻内存极低；禁并行避免 64MB /dev/shm DSM 溢出）
+    const shellAndPeerRows = await runAsPatentImportWriter(
+      db,
+      async (tx) =>
+        tx.$queryRaw<
+          Array<{
+            id: bigint;
+            name_norm: string;
+            group_brand_stem: string;
+            resolved_country: string;
+            entity_kind: PatentEntityKind;
+            is_shell_candidate: boolean;
+            inventor_countries: unknown;
+          }>
+        >(Prisma.sql`
+          WITH shell_stems AS (
+            SELECT DISTINCT group_brand_stem
+            FROM patent.assignee_dict
+            WHERE entity_kind = 'ip_holding_shell' OR is_shell_candidate = true
+          )
           SELECT
             d.id,
-            SUM((elem->>'inventor_count')::int)::int AS total_cnt,
-            SUM(
-              CASE
-                WHEN (elem->>'country_code') <> d.resolved_country THEN (elem->>'inventor_count')::int
-                ELSE 0
-              END
-            )::int AS foreign_cnt
+            d.name_norm,
+            d.group_brand_stem,
+            d.resolved_country,
+            d.entity_kind,
+            d.is_shell_candidate,
+            d.inventor_countries
           FROM patent.assignee_dict d
-          CROSS JOIN LATERAL jsonb_array_elements(d.inventor_countries) AS elem
-          WHERE d.entity_kind = 'corporate'
-            AND (
-              d.resolved_country = ANY(${strictJurisdictions}::text[])
-              OR (
-                d.resolved_country = ANY(${holdingJurisdictions}::text[])
-                AND d.name_norm ~ '(^|\s)(holdings?|international|ip|patents?|participations|finanziaria|beheer)(\s|$)'
-              )
-            )
-          GROUP BY d.id
-        )
-        UPDATE patent.assignee_dict d
-        SET
-          is_shell_candidate = true,
-          entity_kind = 'ip_holding_shell',
-          updated_at = CURRENT_TIMESTAMP
-        FROM inv_stats s
-        WHERE d.id = s.id
-          AND s.total_cnt >= 2
-          AND (s.foreign_cnt::numeric / s.total_cnt::numeric) >= 0.6
-      `);
-      await tx.$executeRaw(Prisma.sql`
-        UPDATE patent.sync_run
-        SET heartbeat_at = clock_timestamp()
-        WHERE id = ${activeSyncId}::uuid
-      `);
-    });
-
-    // 仅从数据库提取壳候选主体及其同 group_brand_stem 企业同伴（远小于全表，常驻内存极低）
-    const shellAndPeerRows = await db.$queryRaw<
-      Array<{
-        id: bigint;
-        name_norm: string;
-        group_brand_stem: string;
-        resolved_country: string;
-        entity_kind: PatentEntityKind;
-        is_shell_candidate: boolean;
-        inventor_countries: unknown;
-      }>
-    >(Prisma.sql`
-      WITH shell_stems AS (
-        SELECT DISTINCT group_brand_stem
-        FROM patent.assignee_dict
-        WHERE entity_kind = 'ip_holding_shell' OR is_shell_candidate = true
-      )
-      SELECT
-        d.id,
-        d.name_norm,
-        d.group_brand_stem,
-        d.resolved_country,
-        d.entity_kind,
-        d.is_shell_candidate,
-        d.inventor_countries
-      FROM patent.assignee_dict d
-      WHERE d.entity_kind = 'ip_holding_shell'
-         OR d.is_shell_candidate = true
-         OR (
-           d.entity_kind = 'corporate'
-           AND d.group_brand_stem IN (SELECT group_brand_stem FROM shell_stems)
-         )
-    `);
+          WHERE d.entity_kind = 'ip_holding_shell'
+             OR d.is_shell_candidate = true
+             OR (
+               d.entity_kind = 'corporate'
+               AND d.group_brand_stem IN (SELECT group_brand_stem FROM shell_stems)
+             )
+        `),
+      bulkAggTxOpts,
+    );
 
     let shellsPenetrated = 0;
     let shellsUnresolved = 0;
 
     if (shellAndPeerRows.length > 0) {
       const candidateIds = shellAndPeerRows.map((r) => Number(r.id));
-      const familyRows = await db.$queryRaw<
-        Array<{ assignee_dict_id: bigint; family_key: string }>
-      >(Prisma.sql`
-        SELECT DISTINCT
-          pa.assignee_dict_id,
-          p.family_id AS family_key
-        FROM patent.publication_assignee pa
-        JOIN patent.publication p ON p.publication_number = pa.publication_number
-        WHERE pa.assignee_dict_id = ANY(${candidateIds}::bigint[])
-          AND p.family_id IS NOT NULL
-          AND p.family_id <> ''
-      `);
+      const familyRows = await runAsPatentImportWriter(
+        db,
+        async (tx) =>
+          tx.$queryRaw<Array<{ assignee_dict_id: bigint; family_key: string }>>(Prisma.sql`
+            SELECT DISTINCT
+              pa.assignee_dict_id,
+              p.family_id AS family_key
+            FROM patent.publication_assignee pa
+            JOIN patent.publication p ON p.publication_number = pa.publication_number
+            WHERE pa.assignee_dict_id = ANY(${candidateIds}::bigint[])
+              AND p.family_id IS NOT NULL
+              AND p.family_id <> ''
+          `),
+        bulkAggTxOpts,
+      );
 
-      const coAssigneeRows = await db.$queryRaw<
-        Array<{ shell_id: bigint; peer_id: bigint }>
-      >(Prisma.sql`
-        SELECT DISTINCT
-          pa1.assignee_dict_id AS shell_id,
-          pa2.assignee_dict_id AS peer_id
-        FROM patent.publication_assignee pa1
-        JOIN patent.publication_assignee pa2
-          ON pa1.publication_number = pa2.publication_number
-          AND pa1.assignee_dict_id <> pa2.assignee_dict_id
-        WHERE pa1.assignee_dict_id = ANY(${candidateIds}::bigint[])
-          AND pa2.assignee_dict_id = ANY(${candidateIds}::bigint[])
-      `);
+      const coAssigneeRows = await runAsPatentImportWriter(
+        db,
+        async (tx) =>
+          tx.$queryRaw<Array<{ shell_id: bigint; peer_id: bigint }>>(Prisma.sql`
+            SELECT DISTINCT
+              pa1.assignee_dict_id AS shell_id,
+              pa2.assignee_dict_id AS peer_id
+            FROM patent.publication_assignee pa1
+            JOIN patent.publication_assignee pa2
+              ON pa1.publication_number = pa2.publication_number
+              AND pa1.assignee_dict_id <> pa2.assignee_dict_id
+            WHERE pa1.assignee_dict_id = ANY(${candidateIds}::bigint[])
+              AND pa2.assignee_dict_id = ANY(${candidateIds}::bigint[])
+          `),
+        bulkAggTxOpts,
+      );
 
       await refreshSyncRunHeartbeat(db, activeSyncId);
 
@@ -1904,42 +4936,247 @@ export async function loadSnapshotsIntoDatabase(
       }
     }
 
-    // 9. 属主连接执行 ANALYZE 刷新统计信息，并每步刷新心跳
-    await db.$executeRaw(Prisma.sql`ANALYZE patent.assignee_dict`);
-    await db.$executeRaw(Prisma.sql`ANALYZE patent.publication`);
-    await db.$executeRaw(Prisma.sql`ANALYZE patent.publication_assignee`);
-    await refreshSyncRunHeartbeat(db, activeSyncId);
-    await db.$executeRaw(Prisma.sql`ANALYZE patent.publication_inventor`);
-    await db.$executeRaw(Prisma.sql`ANALYZE patent.benchmark_anchor`);
-    await db.$executeRaw(Prisma.sql`ANALYZE patent.citation_edge`);
+    stepDurationsMs.aggregate_assignee_dict = Date.now() - step8StartMs;
+    emitLoadProgress({
+      syncRunId: activeSyncId,
+      step: 'aggregate_assignee_dict',
+      phaseDone: true,
+      shellsPenetrated,
+      shellsUnresolved,
+      durationSec: Number((stepDurationsMs.aggregate_assignee_dict / 1000).toFixed(2)),
+    });
 
-    const countAndWatermarks = await db.$queryRaw<
-      Array<{
-        dict_count: number;
-        min_pub_date: number | null;
-        max_pub_date: number | null;
-      }>
-    >(Prisma.sql`
-      SELECT
-        (SELECT COUNT(*)::int FROM patent.assignee_dict) AS dict_count,
-        (SELECT MIN(publication_date) FROM patent.publication) AS min_pub_date,
-        (SELECT MAX(publication_date) FROM patent.publication) AS max_pub_date
-    `);
-    const assigneeDictCount = countAndWatermarks[0]?.dict_count ?? 0;
+    // 8e. 全量清空重灌模式下，先用 SKIP_LOCKED + PARALLEL 0（避免 PG16 并行 VACUUM 分配 >64MB /dev/shm DSM 段在默认 Docker 容器报 53100）
+    //     回收 assignee_dict 多轮全表 UPDATE 死元组，再逐条恢复 Stage B 二级索引并刷新心跳
+    if (opts.clearsUnloggedData) {
+      const vacDictStartMs = Date.now();
+      await db.$executeRaw(Prisma.sql`VACUUM (FREEZE, SKIP_LOCKED, PARALLEL 0) patent.assignee_dict`);
+      stepDurationsMs.vacuum_assignee_dict_pre_stage_b = Date.now() - vacDictStartMs;
+      await refreshSyncRunHeartbeat(db, activeSyncId);
+      lastHeartbeatMs = Date.now();
+      if (stageBIndexes.length > 0) {
+        const stageBStartMs = Date.now();
+        await buildCapturedBulkIndexesStrict(
+          db,
+          stageBIndexes,
+          activeSyncId,
+          'build_stage_b_indexes',
+        );
+        stepDurationsMs.build_stage_b_indexes = Date.now() - stageBStartMs;
+        lastHeartbeatMs = Date.now();
+      }
+    }
+
+    // 9. 全量重灌先对剩余业务表做单线程 VACUUM（建立 Visibility Map 支撑覆盖索引仅索引扫描、避免恢复 autovacuum 后并发抢盘、
+    //    并避免并行 VACUUM 撑爆 Docker 默认 64MB /dev/shm），再统一执行 ANALYZE，最后在发布哨兵前恢复 6 张表的 autovacuum 设置。
+    const step9StartMs = Date.now();
+    if (opts.clearsUnloggedData) {
+      const vacTables: ReadonlyArray<{ name: ManagedPatentDataTable; sql: Prisma.Sql }> = [
+        {
+          name: 'publication',
+          sql: Prisma.sql`VACUUM (SKIP_LOCKED, PARALLEL 0) patent.publication`,
+        },
+        {
+          name: 'publication_assignee',
+          sql: Prisma.sql`VACUUM (SKIP_LOCKED, PARALLEL 0) patent.publication_assignee`,
+        },
+        {
+          name: 'publication_inventor',
+          sql: Prisma.sql`VACUUM (SKIP_LOCKED, PARALLEL 0) patent.publication_inventor`,
+        },
+        {
+          name: 'benchmark_anchor',
+          sql: Prisma.sql`VACUUM (SKIP_LOCKED, PARALLEL 0) patent.benchmark_anchor`,
+        },
+        {
+          name: 'citation_edge',
+          sql: Prisma.sql`VACUUM (SKIP_LOCKED, PARALLEL 0) patent.citation_edge`,
+        },
+      ];
+      for (let i = 0; i < vacTables.length; i += 1) {
+        const item = vacTables[i]!;
+        const t0 = Date.now();
+        await db.$executeRaw(item.sql);
+        await refreshSyncRunHeartbeat(db, activeSyncId);
+        lastHeartbeatMs = Date.now();
+        emitLoadProgress({
+          syncRunId: activeSyncId,
+          step: 'vacuum_tables',
+          tableName: item.name,
+          completed: i + 1,
+          total: vacTables.length,
+          durationSec: Number(((Date.now() - t0) / 1000).toFixed(2)),
+        });
+      }
+    }
+
+    const analyzeTables: ReadonlyArray<{ name: ManagedPatentDataTable; sql: Prisma.Sql }> = [
+      { name: 'assignee_dict', sql: Prisma.sql`ANALYZE patent.assignee_dict` },
+      { name: 'publication', sql: Prisma.sql`ANALYZE patent.publication` },
+      { name: 'publication_assignee', sql: Prisma.sql`ANALYZE patent.publication_assignee` },
+      { name: 'publication_inventor', sql: Prisma.sql`ANALYZE patent.publication_inventor` },
+      { name: 'benchmark_anchor', sql: Prisma.sql`ANALYZE patent.benchmark_anchor` },
+      { name: 'citation_edge', sql: Prisma.sql`ANALYZE patent.citation_edge` },
+    ];
+    for (let i = 0; i < analyzeTables.length; i += 1) {
+      const item = analyzeTables[i]!;
+      await runOwnerTableAnalyze(db, item.sql);
+      if (i % 2 === 1 || i === analyzeTables.length - 1) {
+        await refreshSyncRunHeartbeat(db, activeSyncId);
+        lastHeartbeatMs = Date.now();
+      }
+    }
+    stepDurationsMs.vacuum_and_analyze = Date.now() - step9StartMs;
+
+    if (opts.clearsUnloggedData) {
+      const avRestoreStartMs = Date.now();
+      await restoreAutovacuumSettingsStrict(db, targetAutovacuumSettings, 30);
+      stepDurationsMs.restore_autovacuum = Date.now() - avRestoreStartMs;
+      emitLoadProgress({
+        syncRunId: activeSyncId,
+        step: 'restore_autovacuum',
+        restoredTables: targetAutovacuumSettings.map((t) => t.tablename),
+        durationSec: Number((stepDurationsMs.restore_autovacuum / 1000).toFixed(2)),
+      });
+    }
+
+    const countAndWatermarks = await runAsPatentImportWriter(
+      db,
+      async (tx) =>
+        tx.$queryRaw<
+          Array<{
+            dict_count: number;
+            pub_count: number;
+            pa_count: number;
+            pi_count: number;
+            bench_count: number;
+            edge_count: number;
+            min_pub_date: number | null;
+            max_pub_date: number | null;
+          }>
+        >(Prisma.sql`
+          SELECT
+            (SELECT COUNT(*)::int FROM patent.assignee_dict) AS dict_count,
+            (SELECT COUNT(*)::int FROM patent.publication) AS pub_count,
+            (SELECT COUNT(*)::int FROM patent.publication_assignee) AS pa_count,
+            (SELECT COUNT(*)::int FROM patent.publication_inventor) AS pi_count,
+            (SELECT COUNT(*)::int FROM patent.benchmark_anchor) AS bench_count,
+            (SELECT COUNT(*)::int FROM patent.citation_edge) AS edge_count,
+            (SELECT MIN(publication_date) FROM patent.publication) AS min_pub_date,
+            (SELECT MAX(publication_date) FROM patent.publication) AS max_pub_date
+        `),
+      bulkAggTxOpts,
+    );
+    const cw = countAndWatermarks[0];
+    const assigneeDictCount = cw?.dict_count ?? 0;
     const finalFromWatermark =
-      initialFromWatermark ?? countAndWatermarks[0]?.min_pub_date ?? null;
+      initialFromWatermark ?? cw?.min_pub_date ?? null;
     const finalToWatermark =
-      initialToWatermark ?? countAndWatermarks[0]?.max_pub_date ?? null;
+      initialToWatermark ?? cw?.max_pub_date ?? null;
 
-    const totalImportedRows =
-      publicationsLoaded +
-      publicationAssigneesLoaded +
-      publicationInventorsLoaded +
-      assigneeDictCount +
-      benchmarkAnchorsLoaded +
-      citationEdgesLoaded;
+    // S5 修复：清空重灌时直接取 6 张表实际落库精确总行数；增量时取各批实际影响行数与字典总数之和
+    const totalImportedRows = opts.clearsUnloggedData
+      ? (cw?.pub_count ?? 0) +
+        (cw?.pa_count ?? 0) +
+        (cw?.pi_count ?? 0) +
+        assigneeDictCount +
+        (cw?.bench_count ?? 0) +
+        (cw?.edge_count ?? 0)
+      : publicationsLoaded +
+        publicationAssigneesLoaded +
+        publicationInventorsLoaded +
+        assigneeDictCount +
+        benchmarkAnchorsLoaded +
+        citationEdgesLoaded;
 
-    // 10. 在**同一事务**内校验 6 张业务数据表非空，写入 data_generation 哨兵并置 sync_run SUCCEEDED + data_ready=true（含水位线）
+    // M2 修复：发布哨兵前逐条比对当前有效二级索引集合与启动时捕获集合（表名、索引名、pg_get_indexdef 全文及 indisvalid），不一致拒绝发布
+    const liveSecondaryNow = await fetchLiveSecondaryIndexes(db);
+    const managedTableArray = [...MANAGED_PATENT_DATA_TABLES];
+    const invalidAnyRows = await db.$queryRaw<Array<{ invalid_cnt: number }>>(Prisma.sql`
+      SELECT COUNT(*)::int AS invalid_cnt
+      FROM pg_index ix
+      JOIN pg_class t ON t.oid = ix.indrelid
+      JOIN pg_namespace n ON n.oid = t.relnamespace
+      WHERE n.nspname = 'patent'
+        AND t.relname = ANY(${managedTableArray}::text[])
+        AND NOT ix.indisvalid
+    `);
+    if ((invalidAnyRows[0]?.invalid_cnt ?? 0) > 0) {
+      throw new Error(
+        `PATENT_IMPORT_INVALID_INDEXES_PRESENT: found ${invalidAnyRows[0]?.invalid_cnt} invalid indexes on managed patent tables`,
+      );
+    }
+
+    if (opts.clearsUnloggedData || resolvedIndexPlan.hasUnrecoveredPriorManifest) {
+      const expectedSorted = [...targetSecondaryIndexes].sort((a, b) =>
+        a.indexname.localeCompare(b.indexname),
+      );
+      const actualValidSorted = liveSecondaryNow
+        .filter((r) => r.indisvalid)
+        .sort((a, b) => a.indexname.localeCompare(b.indexname));
+
+      const mismatchReasons: string[] = [];
+      const expectedByName = new Map(expectedSorted.map((s) => [s.indexname, s]));
+      const actualByName = new Map(actualValidSorted.map((s) => [s.indexname, s]));
+
+      for (const [name, exp] of expectedByName.entries()) {
+        const act = actualByName.get(name);
+        if (!act) {
+          mismatchReasons.push(`missing:${name}`);
+        } else if (act.tablename !== exp.tablename || act.indexdef !== exp.indexdef) {
+          mismatchReasons.push(`def_drift:${name}`);
+        }
+      }
+      for (const name of actualByName.keys()) {
+        if (!expectedByName.has(name)) {
+          mismatchReasons.push(`unexpected:${name}`);
+        }
+      }
+      if (mismatchReasons.length > 0) {
+        throw new Error(
+          `PATENT_IMPORT_INDEXES_INCOMPLETE: live valid secondary indexes do not match captured set (${mismatchReasons.slice(0, 12).join(', ')})`,
+        );
+      }
+    }
+
+    // 发布哨兵前核对 6 张业务表及其 TOAST 表的 autovacuum 设置已完全恢复为启动时目标值
+    if (opts.clearsUnloggedData || recoveredPriorAutovacuumInIncremental) {
+      const liveAvNow = await fetchLiveAutovacuumSettings(db);
+      const avMismatches = diffAutovacuumSettings(targetAutovacuumSettings, liveAvNow);
+      if (avMismatches.length > 0) {
+        throw new Error(
+          `PATENT_IMPORT_AUTOVACUUM_NOT_RESTORED: live table autovacuum settings do not match captured set (${avMismatches.join(', ')})`,
+        );
+      }
+    }
+
+    const succeededNotes = opts.clearsUnloggedData
+      ? formatSyncRunNotesWithManifests(baseNotes, {
+          indexManifest: {
+            version: 1,
+            capturedFrom: resolvedIndexPlan.capturedFrom,
+            restored: true,
+            indexes: targetSecondaryIndexes,
+          },
+          autovacuumManifest: {
+            version: 1,
+            capturedFrom: resolvedAutovacuumPlan.capturedFrom,
+            restored: true,
+            tables: targetAutovacuumSettings,
+          },
+        })
+      : recoveredPriorAutovacuumInIncremental
+        ? formatSyncRunNotesWithManifests(baseNotes, {
+            autovacuumManifest: {
+              version: 1,
+              capturedFrom: resolvedAutovacuumPlan.capturedFrom,
+              restored: true,
+              tables: targetAutovacuumSettings,
+            },
+          })
+        : undefined;
+
+    // 10. 在**同一事务**内校验 6 张业务数据表非空，写入 data_generation 哨兵并置 sync_run SUCCEEDED + data_ready=true
     await runAsPatentImportWriter(db, async (tx) => {
       const checkNonEmpty = await tx.$queryRaw<Array<{ all_present: boolean }>>(
         Prisma.sql`
@@ -1964,49 +5201,265 @@ export async function loadSnapshotsIntoDatabase(
         INSERT INTO patent.data_generation (singleton, sync_run_id, snapshot_tag, published_at)
         VALUES (true, ${activeSyncId}::uuid, ${opts.snapshotTag}, clock_timestamp())
       `);
-      await tx.$executeRaw(Prisma.sql`
-        UPDATE patent.sync_run
-        SET status = 'SUCCEEDED',
-            imported_row_count = ${BigInt(totalImportedRows)},
-            watermark_from_date = COALESCE(${finalFromWatermark}, watermark_from_date),
-            watermark_to_date = COALESCE(${finalToWatermark}, watermark_to_date),
-            data_ready = true,
-            heartbeat_at = clock_timestamp(),
-            finished_at = clock_timestamp()
-        WHERE id = ${activeSyncId}::uuid
-      `);
+      if (succeededNotes !== undefined) {
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE patent.sync_run
+          SET status = 'SUCCEEDED',
+              imported_row_count = ${BigInt(totalImportedRows)},
+              watermark_from_date = COALESCE(${finalFromWatermark}, watermark_from_date),
+              watermark_to_date = COALESCE(${finalToWatermark}, watermark_to_date),
+              notes = ${succeededNotes},
+              data_ready = true,
+              heartbeat_at = clock_timestamp(),
+              finished_at = clock_timestamp()
+          WHERE id = ${activeSyncId}::uuid
+        `);
+      } else {
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE patent.sync_run
+          SET status = 'SUCCEEDED',
+              imported_row_count = ${BigInt(totalImportedRows)},
+              watermark_from_date = COALESCE(${finalFromWatermark}, watermark_from_date),
+              watermark_to_date = COALESCE(${finalToWatermark}, watermark_to_date),
+              data_ready = true,
+              heartbeat_at = clock_timestamp(),
+              finished_at = clock_timestamp()
+          WHERE id = ${activeSyncId}::uuid
+        `);
+      }
+    });
+
+    const totalDictLookups = dictCacheHits + dictCacheMisses;
+    const perfMetrics: LoadSnapshotsPerfMetrics = {
+      batchSize,
+      edgeBatchSize,
+      dictCacheMaxSize: maxDictCacheSize,
+      dictCachePeakSize,
+      dictCacheHits,
+      dictCacheMisses,
+      dictCacheHitRate:
+        totalDictLookups > 0 ? Number((dictCacheHits / totalDictLookups).toFixed(6)) : 1,
+      dictCacheEvictions,
+      dictUpsertsSent,
+      dictUpsertConflicts,
+      dictUpsertConflictRate:
+        dictUpsertsSent > 0 ? Number((dictUpsertConflicts / dictUpsertsSent).toFixed(6)) : 0,
+      pubPureInsertRows,
+      pubConflictFallbackRows,
+      pubActualConflicts,
+      paPureInsertRows,
+      paConflictFallbackRows,
+      invPureInsertRows,
+      invConflictFallbackRows,
+      benchPureInsertRows,
+      benchConflictFallbackRows,
+      edgePureInsertRows,
+      edgeConflictFallbackRows,
+      autovacuumPausedTables,
+      presortEnabled: Boolean(presortTempDir),
+      presortPeakDiskBytes,
+      stepDurationsMs,
+    };
+
+    emitLoadProgress({
+      syncRunId: activeSyncId,
+      step: 'publish_sentinel',
+      phaseDone: true,
+      totalImportedRows,
+      dictSize: assigneeDictCount,
+      dictCacheHitRate: perfMetrics.dictCacheHitRate,
+      dictUpsertConflictRate: perfMetrics.dictUpsertConflictRate,
     });
 
     return {
       syncRunId: activeSyncId,
       snapshotTag: opts.snapshotTag,
-      publicationsLoaded,
-      publicationAssigneesLoaded,
-      publicationInventorsLoaded,
+      publicationsLoaded: opts.clearsUnloggedData ? (cw?.pub_count ?? publicationsLoaded) : publicationsLoaded,
+      publicationAssigneesLoaded: opts.clearsUnloggedData ? (cw?.pa_count ?? publicationAssigneesLoaded) : publicationAssigneesLoaded,
+      publicationInventorsLoaded: opts.clearsUnloggedData ? (cw?.pi_count ?? publicationInventorsLoaded) : publicationInventorsLoaded,
       assigneeDictCount,
-      benchmarkAnchorsLoaded,
-      citationEdgesLoaded,
+      benchmarkAnchorsLoaded: opts.clearsUnloggedData ? (cw?.bench_count ?? benchmarkAnchorsLoaded) : benchmarkAnchorsLoaded,
+      citationEdgesLoaded: opts.clearsUnloggedData ? (cw?.edge_count ?? citationEdgesLoaded) : citationEdgesLoaded,
       shellsPenetrated,
       shellsUnresolved,
       staleRunsClosed,
+      perfMetrics,
     };
   } catch (err) {
-    const errMsg = (err instanceof Error ? err.message : String(err)).slice(0, 1_500);
-    await runAsPatentImportWriter(db, async (tx) => {
-      // 仅清空类任务失败时删除哨兵；非清空类失败保留原哨兵不动
-      if (opts.clearsUnloggedData) {
-        await tx.$executeRaw(Prisma.sql`DELETE FROM patent.data_generation`);
+    const baseErrMsg = err instanceof Error ? err.message : String(err);
+    const cleanupDiagParts: string[] = [];
+    let failedNotes: string | undefined;
+
+    if (opts.clearsUnloggedData) {
+      // M1 + S3 修复：
+      //  1) 仅当本次 sync_run 仍是最新运行记录时才尝试 TRUNCATE，防止残留子进程清空后续新运行的数据；
+      //  2) TRUNCATE 失败必须打结构化错误日志并记入诊断，绝不静默吞错；
+      //  3) 二级索引与 autovacuum 设置逐项独立尽力恢复（单个失败记录后继续恢复后续项），未恢复清单写入日志与 sync_run.error_detail。
+      try {
+        await runAsPatentImportWriter(db, async (tx) => {
+          await tx.$executeRaw(Prisma.sql`SET LOCAL lock_timeout = '5s'`);
+          await tx.$executeRaw(Prisma.sql`SET LOCAL statement_timeout = '60s'`);
+          const latestCheck = await tx.$queryRaw<Array<{ is_latest: boolean }>>(Prisma.sql`
+            SELECT (
+              (SELECT s.id FROM patent.sync_run s ORDER BY s.started_at DESC LIMIT 1) = ${activeSyncId}::uuid
+            ) AS is_latest
+          `);
+          if (latestCheck[0]?.is_latest) {
+            await tx.$executeRaw(Prisma.sql`DELETE FROM patent.data_generation`);
+            await tx.$executeRaw(Prisma.sql`
+              TRUNCATE TABLE
+                patent.publication_inventor,
+                patent.publication_assignee,
+                patent.citation_edge,
+                patent.benchmark_anchor,
+                patent.publication,
+                patent.assignee_dict
+            `);
+          } else {
+            console.warn(
+              JSON.stringify({
+                event: 'PATENT_IMPORT_CLEANUP_TRUNCATE_SKIPPED_NEWER_RUN',
+                syncRunId: activeSyncId,
+              }),
+            );
+          }
+        });
+      } catch (truncErr) {
+        const truncMsg = (
+          truncErr instanceof Error ? truncErr.message : String(truncErr)
+        ).slice(0, 240);
+        cleanupDiagParts.push(`CLEANUP_TRUNCATE_FAILED: ${truncMsg}`);
+        console.error(
+          JSON.stringify({
+            event: 'PATENT_IMPORT_CLEANUP_TRUNCATE_FAILED',
+            syncRunId: activeSyncId,
+            error: truncMsg,
+          }),
+        );
       }
-      await tx.$executeRaw(Prisma.sql`
-        UPDATE patent.sync_run
-        SET status = 'FAILED',
-            error_detail = ${errMsg},
-            heartbeat_at = clock_timestamp(),
-            finished_at = clock_timestamp()
-        WHERE id = ${activeSyncId}::uuid
-      `);
-    }).catch(() => {});
+
+      const restoreFailures = await restoreCapturedBulkIndexesBestEffort(
+        db,
+        targetSecondaryIndexes,
+      );
+      const indexManifestForFailure: DeferredIndexManifest =
+        restoreFailures.length > 0
+          ? {
+              version: 1,
+              capturedFrom: resolvedIndexPlan.capturedFrom,
+              restored: false,
+              indexes: targetSecondaryIndexes,
+              unrestoredIndexes: restoreFailures.map((f) => f.name),
+            }
+          : {
+              version: 1,
+              capturedFrom: resolvedIndexPlan.capturedFrom,
+              restored: true,
+              indexes: targetSecondaryIndexes,
+            };
+      if (restoreFailures.length > 0) {
+        const unrestoredNames = restoreFailures.map((f) => f.name);
+        cleanupDiagParts.unshift(
+          `UNRESTORED_INDEXES(${unrestoredNames.length}): ${unrestoredNames.join(',')}`,
+        );
+        console.error(
+          JSON.stringify({
+            event: 'PATENT_IMPORT_INDEX_RESTORE_INCOMPLETE',
+            syncRunId: activeSyncId,
+            unrestoredCount: restoreFailures.length,
+            unrestoredIndexes: unrestoredNames,
+            failures: restoreFailures,
+          }),
+        );
+      }
+
+      const avRestoreFailures = await restoreAutovacuumSettingsBestEffort(
+        db,
+        targetAutovacuumSettings,
+      );
+      const avManifestForFailure: DeferredAutovacuumManifest =
+        avRestoreFailures.length > 0
+          ? {
+              version: 1,
+              capturedFrom: resolvedAutovacuumPlan.capturedFrom,
+              restored: false,
+              tables: targetAutovacuumSettings,
+              unrestoredTables: avRestoreFailures.map((f) => f.tablename),
+            }
+          : {
+              version: 1,
+              capturedFrom: resolvedAutovacuumPlan.capturedFrom,
+              restored: true,
+              tables: targetAutovacuumSettings,
+            };
+      if (avRestoreFailures.length > 0) {
+        const unrestoredTables = avRestoreFailures.map((f) => f.tablename);
+        cleanupDiagParts.push(
+          `UNRESTORED_AUTOVACUUM(${unrestoredTables.length}): ${unrestoredTables.join(',')}`,
+        );
+        console.error(
+          JSON.stringify({
+            event: 'PATENT_IMPORT_AUTOVACUUM_RESTORE_INCOMPLETE',
+            syncRunId: activeSyncId,
+            unrestoredCount: avRestoreFailures.length,
+            unrestoredTables,
+            failures: avRestoreFailures,
+          }),
+        );
+      }
+
+      failedNotes = formatSyncRunNotesWithManifests(baseNotes, {
+        indexManifest: indexManifestForFailure,
+        autovacuumManifest: avManifestForFailure,
+      });
+    }
+
+    const normalizedBaseErr = baseErrMsg.replace(/\s+/gu, ' ').trim();
+    const combinedErrDetail = [...cleanupDiagParts, normalizedBaseErr].join('; ').slice(0, 1_500);
+    await runAsPatentImportWriter(db, async (tx) => {
+      if (opts.clearsUnloggedData) {
+        const latestCheck = await tx.$queryRaw<Array<{ is_latest: boolean }>>(Prisma.sql`
+          SELECT (
+            (SELECT s.id FROM patent.sync_run s ORDER BY s.started_at DESC LIMIT 1) = ${activeSyncId}::uuid
+          ) AS is_latest
+        `);
+        if (latestCheck[0]?.is_latest) {
+          await tx.$executeRaw(Prisma.sql`DELETE FROM patent.data_generation`);
+        }
+      }
+      if (failedNotes !== undefined) {
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE patent.sync_run
+          SET status = 'FAILED',
+              error_detail = ${combinedErrDetail},
+              notes = ${failedNotes},
+              heartbeat_at = clock_timestamp(),
+              finished_at = clock_timestamp()
+          WHERE id = ${activeSyncId}::uuid
+        `);
+      } else {
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE patent.sync_run
+          SET status = 'FAILED',
+              error_detail = ${combinedErrDetail},
+              heartbeat_at = clock_timestamp(),
+              finished_at = clock_timestamp()
+          WHERE id = ${activeSyncId}::uuid
+        `);
+      }
+    }).catch((updateErr) => {
+      console.error(
+        JSON.stringify({
+          event: 'PATENT_IMPORT_SYNC_RUN_FAIL_UPDATE_ERROR',
+          syncRunId: activeSyncId,
+          error: updateErr instanceof Error ? updateErr.message : String(updateErr),
+        }),
+      );
+    });
     throw err;
+  }
+  } finally {
+    await advisoryLock.release();
   }
 }
 
