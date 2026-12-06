@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Verifies that runtime service principals connect cleanly with exact
 # NOSUPERUSER/NOBYPASSRLS/single-group-membership invariants and that
-# app_user has zero write/delete/truncate privileges on the 16 public + 8 patent
+# app_user has zero write/delete/truncate privileges on the 16 public + up to 9 patent
 # un-RLS'd platform tables (gracefully reporting skip when run pre-migration).
 
 for var in OUTBOX_RELAY_DATABASE_URL MEMORY_OUTBOX_DATABASE_URL CUSTOMER_WORKER_OPS_DATABASE_URL; do
@@ -146,14 +146,20 @@ NODE
   )"
 
   if [[ "${patent_present}" == "absent" ]]; then
-    echo "[verify-runtime-service-principals] app_user 16-table public write revocation ok (schema patent absent: pre-migration, skipped 8 patent tables)"
+    echo "[verify-runtime-service-principals] app_user 16-table public write revocation ok (schema patent absent: pre-migration, skipped patent tables)"
   else
     run_psql_from_env "APP_DATABASE_URL" <<'SQL'
 DO $$
 DECLARE
-  tbl TEXT;
+  tbl_spec RECORD;
+  tbl_oid OID;
+  tbl_owner OID;
+  actual_persistence "char";
+  priv TEXT;
+  role_rec RECORD;
   schema_owner_oid OID;
   writer_rec pg_roles%ROWTYPE;
+  research_migration_applied BOOLEAN := false;
 BEGIN
   SELECT n.nspowner INTO STRICT schema_owner_oid
   FROM pg_namespace n
@@ -188,33 +194,102 @@ BEGIN
     RAISE EXCEPTION 'PATENT_IMPORT_WRITER_POST_MIGRATION_DRIFT';
   END IF;
 
-  FOREACH tbl IN ARRAY ARRAY[
-    'patent.assignee_dict',
-    'patent.benchmark_anchor',
-    'patent.citation_edge',
-    'patent.data_generation',
-    'patent.publication',
-    'patent.publication_assignee',
-    'patent.publication_inventor',
-    'patent.sync_run'
-  ]
+  IF to_regclass('public._prisma_migrations') IS NOT NULL THEN
+    SELECT EXISTS (
+      SELECT 1
+      FROM public._prisma_migrations
+      WHERE migration_name = '20261206190000_patent_research_and_status_columns'
+        AND finished_at IS NOT NULL
+        AND rolled_back_at IS NULL
+    ) INTO research_migration_applied;
+  END IF;
+
+  IF research_migration_applied AND to_regclass('patent.publication_research') IS NULL THEN
+    RAISE EXCEPTION 'PATENT_PUBLICATION_RESEARCH_MISSING_POST_MIGRATION';
+  END IF;
+
+  FOR tbl_spec IN
+    SELECT * FROM (VALUES
+      ('patent.assignee_dict',        'u'::"char"),
+      ('patent.benchmark_anchor',     'u'::"char"),
+      ('patent.citation_edge',        'u'::"char"),
+      ('patent.data_generation',      'u'::"char"),
+      ('patent.publication',          'u'::"char"),
+      ('patent.publication_assignee', 'u'::"char"),
+      ('patent.publication_inventor', 'u'::"char"),
+      ('patent.publication_research', 'u'::"char"),
+      ('patent.sync_run',             'p'::"char")
+    ) AS s(tbl_name, expected_persistence)
+    WHERE s.tbl_name <> 'patent.publication_research'
+       OR to_regclass('patent.publication_research') IS NOT NULL
   LOOP
-    IF has_table_privilege(current_user, tbl, 'INSERT')
-       OR has_table_privilege(current_user, tbl, 'UPDATE')
-       OR has_table_privilege(current_user, tbl, 'DELETE')
-       OR has_table_privilege(current_user, tbl, 'TRUNCATE')
-       OR has_any_column_privilege(current_user, tbl, 'INSERT')
-       OR has_any_column_privilege(current_user, tbl, 'UPDATE')
-    THEN
-      RAISE EXCEPTION 'APP_USER_FORBIDDEN_WRITE_PRIVILEGE: %', tbl;
+    tbl_oid := tbl_spec.tbl_name::regclass;
+    SELECT c.relowner, c.relpersistence
+    INTO STRICT tbl_owner, actual_persistence
+    FROM pg_class c
+    WHERE c.oid = tbl_oid;
+
+    IF actual_persistence IS DISTINCT FROM tbl_spec.expected_persistence THEN
+      RAISE EXCEPTION 'PATENT_TABLE_PERSISTENCE_DRIFT: table=% expected=% actual=%',
+        tbl_spec.tbl_name, tbl_spec.expected_persistence, actual_persistence;
     END IF;
 
-    IF NOT has_table_privilege(current_user, tbl, 'SELECT') THEN
-      RAISE EXCEPTION 'APP_USER_MISSING_PATENT_SELECT_PRIVILEGE: %', tbl;
+    FOREACH priv IN ARRAY ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']
+    LOOP
+      IF has_table_privilege('public', tbl_oid, priv) THEN
+        RAISE EXCEPTION 'PUBLIC_FORBIDDEN_PATENT_PRIVILEGE: table=% priv=%',
+          tbl_spec.tbl_name, priv;
+      END IF;
+    END LOOP;
+
+    IF has_any_column_privilege('public', tbl_oid, 'SELECT')
+       OR has_any_column_privilege('public', tbl_oid, 'INSERT')
+       OR has_any_column_privilege('public', tbl_oid, 'UPDATE')
+    THEN
+      RAISE EXCEPTION 'PUBLIC_FORBIDDEN_PATENT_COLUMN_PRIVILEGE: table=%', tbl_spec.tbl_name;
     END IF;
+
+    IF has_table_privilege(current_user, tbl_oid, 'INSERT')
+       OR has_table_privilege(current_user, tbl_oid, 'UPDATE')
+       OR has_table_privilege(current_user, tbl_oid, 'DELETE')
+       OR has_table_privilege(current_user, tbl_oid, 'TRUNCATE')
+       OR has_any_column_privilege(current_user, tbl_oid, 'INSERT')
+       OR has_any_column_privilege(current_user, tbl_oid, 'UPDATE')
+    THEN
+      RAISE EXCEPTION 'APP_USER_FORBIDDEN_WRITE_PRIVILEGE: %', tbl_spec.tbl_name;
+    END IF;
+
+    IF NOT has_table_privilege(current_user, tbl_oid, 'SELECT') THEN
+      RAISE EXCEPTION 'APP_USER_MISSING_PATENT_SELECT_PRIVILEGE: %', tbl_spec.tbl_name;
+    END IF;
+
+    FOR role_rec IN
+      SELECT r.oid, r.rolname
+      FROM pg_roles r
+      WHERE NOT r.rolsuper
+        AND r.rolname !~ '^pg_'
+        AND r.oid <> tbl_owner
+        AND r.oid <> writer_rec.oid
+      ORDER BY r.rolname
+    LOOP
+      FOREACH priv IN ARRAY ARRAY['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']
+      LOOP
+        IF has_table_privilege(role_rec.oid, tbl_oid, priv) THEN
+          RAISE EXCEPTION 'PATENT_FORBIDDEN_ROLE_WRITE_PRIVILEGE: role=% table=% priv=%',
+            role_rec.rolname, tbl_spec.tbl_name, priv;
+        END IF;
+      END LOOP;
+
+      IF has_any_column_privilege(role_rec.oid, tbl_oid, 'INSERT')
+         OR has_any_column_privilege(role_rec.oid, tbl_oid, 'UPDATE')
+      THEN
+        RAISE EXCEPTION 'PATENT_FORBIDDEN_ROLE_COLUMN_WRITE_PRIVILEGE: role=% table=%',
+          role_rec.rolname, tbl_spec.tbl_name;
+      END IF;
+    END LOOP;
   END LOOP;
 END $$;
 SQL
-    echo "[verify-runtime-service-principals] app_user 24-table write revocation, patent 8-table read-only, and patent_import_writer drift check ok"
+    echo "[verify-runtime-service-principals] app_user public/patent write revocation, patent read-only, persistence, and role drift check ok"
   fi
 fi
