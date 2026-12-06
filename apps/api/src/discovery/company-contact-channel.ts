@@ -13,7 +13,7 @@ import type { ContactEmailType } from './contact-classifier';
  */
 
 export type CompanyChannelKind = 'email' | 'phone' | 'form_url';
-export type CompanyChannelSourceType = 'impressum' | 'contact_page' | 'homepage' | 'operator';
+export type CompanyChannelSourceType = 'impressum' | 'contact_page' | 'homepage' | 'directory' | 'operator';
 
 export interface CompanyChannelInput {
   channel: CompanyChannelKind;

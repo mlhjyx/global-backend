@@ -197,6 +197,10 @@
       "SELECT",
       "UPDATE"
     ],
+    "directory_card_detail": [
+      "INSERT",
+      "SELECT"
+    ],
     "directory_page_attempt": [
       "INSERT",
       "SELECT"
@@ -876,6 +880,11 @@
         "UPDATE"
       ],
       "revision": [
+        "UPDATE"
+      ]
+    },
+    "directory_card_detail": {
+      "materialized_at": [
         "UPDATE"
       ]
     },

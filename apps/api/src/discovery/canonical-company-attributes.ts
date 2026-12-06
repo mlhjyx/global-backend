@@ -1,4 +1,5 @@
 import { readManufacturerNetworkEvidence } from './manufacturer-network-evidence';
+import { readDirectoryAddress } from './directory-address-contract';
 import { isDeepStrictEqual } from "node:util";
 import {
   isContactFreeText,
@@ -19,6 +20,8 @@ const RETAINED_TOP_LEVEL_KEYS = new Set([
   "manufacturer_network",
   "company_website_overview",
   "digital_footprint",
+  // S6 ⑧：名录会员卡片上的完整公司地址（结构化 + 原文），走专用地址契约，不进通用联系方式清洗。
+  "directory_address",
   "employee_band",
   "employees",
   // 证据包 v1（2026-11-10，shadow）：T1/T2/T3 分层证据视图（discovery/evidence-bundle.ts）。
@@ -349,6 +352,7 @@ export const STORED_COMPANY_FIELD_EVIDENCE_FIELDS = Object.freeze([
   "attributes",
   "country",
   "digital_footprint.ad_pixels",
+  "directory.address",
   "digital_footprint.email_provider",
   "digital_footprint.hiring_signal",
   "digital_footprint.is_advertiser",
@@ -611,6 +615,8 @@ export function sanitizeCanonicalCompanyAttributes(
       if (!RETAINED_TOP_LEVEL_KEYS.has(key)) return [];
       const sanitized = key === 'ch_registry' ? sanitizeChRegistry(item) : key === 'streaming_extraction' ? sanitizeStreamingExtractionNamespace(item) : key === 'manufacturer_network'
         ? sanitizeManufacturerNamespace(item)
+        : key === 'directory_address'
+          ? readDirectoryAddress(item)
         : key === 'company_website_overview'
           ? readCompanyWebsiteOverview(item)
           : key === 'google_places'
@@ -727,6 +733,7 @@ export function sanitizeStoredCompanyFieldEvidence(
       ? value
       : undefined;
   }
+  if (field === "directory.address") return readDirectoryAddress(value);
   if (field === "directory_website_status") {
     return value === "listed" || value === "missing" ? value : undefined;
   }

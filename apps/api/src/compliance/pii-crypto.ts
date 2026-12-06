@@ -54,6 +54,8 @@ export const PII_PURPOSE = Object.freeze({
   SOURCE_ENTITY_CONTACT: 'SourceEntity.contact',
   SOURCE_ENTITY_CONTACT_FINGERPRINT: 'SourceEntity.contactFingerprint',
   PHYSICAL_FINGERPRINT: 'EnrichmentSafety.physicalFingerprint',
+  /** S6 ⑧：directory_card_detail.contacts_ciphertext 整包密文（随机 IV，非确定性）。 */
+  DIRECTORY_CARD_DETAIL_CONTACTS: 'DirectoryCardDetail.contacts',
 } as const);
 
 export type PlatformPiiScope =
