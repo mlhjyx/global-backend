@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { getDomain } from 'tldts';
 import { publicEvidenceSourceUrl } from '../adapters/page-evidence-blocks';
 import { directoryContentScope, directoryMemberNodes } from './directory-member-groups';
 import { directoryCardCountry } from './directory-card-country';
@@ -42,6 +43,9 @@ export interface DirectoryListingCoverage {
   coveredDomains: number;
   /** Cards with a bound website. */
   boundCards: number;
+  /** Member candidates without a usable name (no card made); `ctaOnlyCards` had only button or action-link text. */
+  unnamedCards?: number;
+  ctaOnlyCards?: number;
   /** Inspection stopped at the time budget; no cards are reported. */
   budgetExceeded?: true;
 }
@@ -76,6 +80,13 @@ const TIER_SOLO = String.raw`(?:premium|gold|silver|bronze|platinum|diamond|vip|
 const TIER_MOD = String.raw`(?:${TIER_SOLO}|titanium|elite|plus|pro|basic|standard|essential|core|principal|premier|featured|founding|founder|charter|flagship|key|lead|leading|major|senior|registered|approved|official|corporate|institutional|individual|academic|ordinary|full|network|industry|strategic|global|national|regional|kern|hoofd|diamante|mantenedor|fundador|kurumsal)`;
 const TIER_ROLE = String.raw`(?:members?|partners?|sponsors?|supporters?|patrons?|all(?:y|ies)|contributors?|associates?|affiliates?|mitglied(?:er)?|fördermitglied(?:er)?|hauptmitglied(?:er)?|premiummitglied(?:er)?|kernlid|lid|leden|hoofdsponsors?|membres?|partenaires?|commanditaires?|miembros?|socios?|sócios?|associad[oa]s?|parceiros?|patrocinador(?:es)?|üye(?:ler|si)?|destekçi(?:ler)?)`;
 const TIER_BADGE = new RegExp(String.raw`^(?:${TIER_SOLO}|${TIER_ROLE}|${TIER_MOD}[\s/-]+${TIER_ROLE}|${TIER_ROLE}[\s/-]+${TIER_MOD}|(?:tier|level|stufe|nivel|nível)[\s/-]*(?:\d+|[ivx]+|[a-d]))$`, 'iu');
+// Buttons and action links ("Ver Email", "Call", "Ver mais") are never a company's name.
+const CTA_LABEL = new RegExp(String.raw`^(?:(?:view|see|show|send|open|get|ver|mostrar|enviar|abrir|acessar|voir|envoyer|afficher|zeigen|anzeigen|senden|bekijk|toon|stuur|g[öo]r|g[öo]ster|g[öo]nder)\s+(?:(?:an?|the|o|a|el|la|le|un|une|die|der|das|de|het|een|our|nosso|nuestro|notre)\s+)?)?` +
+  String.raw`(?:e-?mails?|mail|correo(?:\s+electr[óo]nico)?|courriel|e-?posta|phones?(?:\s+number)?|telephone|tel\.?|telefone|tel[ée]fono|t[ée]l[ée]phone|telefon(?:nummer)?|telefoon(?:nummer)?|numbers?|n[uú]mero|contacts?|contato|contacto|kontakt|profiles?|perfil|profil|detail[s]?|detalhes|detalles|d[ée]tails?|more|mais|m[aá]s|plus|mehr|meer|site|sitio|map|mapa|karte|kaart|carte|directions|route|whatsapp|linkedin|facebook|instagram|x|twitter)` +
+  String.raw`(?:\s+(?:us|me|info|now|agora|ahora|here|aqui|aqu[ií]|ici|hier|now))?$|^(?:call|ring|phone|email|mail|write|ligar|liga|llamar|llame|appeler|anrufen|bellen|ara(?:y[ıi]n)?)(?:\s+(?:us|me|now|agora|ahora|maintenant|jetzt|nu))?$`, 'iu');
+const ACTION_LINK = /^\s*(?:mailto|tel|callto|sms|whatsapp|javascript):/iu;
+// A company name spelled as a lower-case domain ("greenjobs.nl"). Only read from explicit name fields.
+const DOMAIN_SHAPED = /^[a-z0-9-]+(?:\.[a-z0-9-]+)+\/?$/u;
 const OUTBOUND_PATH = /(?:^|\/)(?:redirect|out|go|url|exit|click|track|outbound|leave|away|jump)(?:[/.]|$)/iu;
 const OUTBOUND_PARAMETER = /^(?:url|target|redirect|redirect_uri|destination|next|to|u|link|href|goto)$/iu;
 const SHORT_LINK_DOMAINS = new Set(['bit.ly', 'tinyurl.com', 't.co', 'lnkd.in', 'ow.ly', 'buff.ly', 'linktr.ee', 't.ly', 'rb.gy', 'rebrand.ly']);
@@ -220,12 +231,20 @@ export function inspectDirectoryListing(
     if (validated.has(text)) return validated.get(text);
     const cleaned = cleanDirectoryCardName(text);
     const name = cleaned && validCompanyName(cleaned) && !CATEGORY_TITLES.test(cleaned) &&
-      !WEBSITE_LABEL.test(cleaned) && !TIER_BADGE.test(cleaned) &&
-      !/^(?:www\.|https?:)/iu.test(cleaned) && !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+\/?$/u.test(cleaned) &&
+      !WEBSITE_LABEL.test(cleaned) && !TIER_BADGE.test(cleaned) && !CTA_LABEL.test(cleaned) &&
+      !/^(?:www\.|https?:)/iu.test(cleaned) && !DOMAIN_SHAPED.test(cleaned) &&
       !isDirectoryCardNoiseEntry({ name: cleaned, sourceDirectoryDomain: sourceDomain }) ? cleaned : undefined;
     validated.set(text, name);
     return name;
   }
+  /** The same checks, for a name that is itself a lower-case domain. */
+  function domainShapedName(text: string | null | undefined) {
+    const cleaned = cleanDirectoryCardName((text ?? '').replace(/\s+/gu, ' ').trim());
+    return cleaned && DOMAIN_SHAPED.test(cleaned) && validCompanyName(cleaned) &&
+      !isDirectoryCardNoiseEntry({ name: cleaned, sourceDirectoryDomain: sourceDomain }) ? cleaned.replace(/\/$/u, '') : undefined;
+  }
+  // Why a member candidate produced no card; summarised on the page receipt.
+  const unnamed = new Map<Element, 'cta_only' | 'no_name'>();
   function attributeCompanyName(raw: string | null): { name: string; removed: number } | undefined {
     if (!raw?.trim()) return undefined;
     const original = raw.normalize('NFKC').replace(/\s+/gu, ' ').trim();
@@ -343,12 +362,43 @@ export function inspectDirectoryListing(
       }
       return undefined;
     };
-    const name = tableRow ? rowName : heading ? validName(labelOf(heading)) :
+    // Only when no ordinary name exists: a domain-shaped name from data-name, a title element that
+    // holds no link (link text stays a website label) or a logo's alt/title. Several different ones
+    // are kept only if one matches the card's single outside-site link.
+    const domainName = () => {
+      const fields: Array<{ el?: Element; value?: string }> = [
+        { value: domainShapedName(node.getAttribute('data-name')) },
+        ...[...node.querySelectorAll(TITLE)].filter(el => owned(el) && !dialogs.has(el) && !el.closest('a[href]') &&
+          !el.querySelector('a[href]')).map(el => ({ el, value: domainShapedName(el.textContent) })),
+        ...images.flatMap(img => [img.getAttribute('alt'), img.getAttribute('title')]
+          .map(raw => ({ el: img, value: domainShapedName(raw?.replace(/\.(?:png|jpe?g|svg|webp|gif)$/iu, '')) }))),
+      ].filter(field => field.value);
+      const identities = new Map(fields.map(field => [directoryNameKey(field.value!), field]));
+      let chosen = identities.size === 1 ? fields[0] : undefined;
+      if (identities.size > 1) {
+        const outside = new Set(nameAnchors.map(a => websiteDomain(URL.parse(hintOf(a)?.targetUrl ?? '')?.href ?? ''))
+          .filter((domain): domain is string => !!domain).map(domain => getDomain(domain)));
+        const site = outside.size === 1 ? [...outside][0] : undefined;
+        chosen = site ? fields.find(field => getDomain(field.value!) === site) : undefined;
+      }
+      if (chosen?.el) nameSource = chosen.el;
+      return chosen?.value;
+    };
+    const nameAnchors = anchors.filter(a => !ACTION_LINK.test(a.getAttribute('href') ?? ''));
+    const images = [...node.querySelectorAll('img[alt],img[title]')].filter(owned);
+    const name = (tableRow ? rowName : heading ? validName(labelOf(heading)) :
       validName(node.getAttribute('data-name') ?? '') ??
-      fromElements(anchors, a => validName(labelOf(a))) ??
-      fromElements([...node.querySelectorAll('img[alt],img[title]')].filter(owned), imageCompanyName) ??
-      (node.matches('li,td') ? validName(directText(node)) : undefined);
-    if (!name || isDirectoryCardNoiseEntry({ name: name.replace(/^the\s+/iu, ''), sourceDirectoryDomain: sourceDomain })) return undefined;
+      fromElements(nameAnchors, a => validName(labelOf(a))) ??
+      fromElements(images, imageCompanyName) ??
+      (node.matches('li,td') ? validName(directText(node)) : undefined)) ??
+      (tableRow ? undefined : domainName());
+    if (!name) {
+      const labels = [...anchors.map(a => ACTION_LINK.test(a.getAttribute('href') ?? '') ? 'mail' : labelOf(a)),
+        ...[...node.querySelectorAll(TITLE)].filter(owned).map(labelOf)];
+      unnamed.set(node, labels.some(label => CTA_LABEL.test(cleanDirectoryCardName(label) ?? label)) ? 'cta_only' : 'no_name');
+      return undefined;
+    }
+    if (isDirectoryCardNoiseEntry({ name: name.replace(/^the\s+/iu, ''), sourceDirectoryDomain: sourceDomain })) return undefined;
     const titled = !!heading || (!!nameSource && isTitle(nameSource as Element));
     // A logo read as the name shares its link with a differently named logo: no single owner (建议-3).
     const imageLink = (nameSource as Element | undefined)?.localName === 'img'
@@ -489,13 +539,22 @@ export function inspectDirectoryListing(
           ![...node.querySelectorAll('a[href]')].some(a => a.closest('li') === node);
       }),
       ...(candidate?.origin === page.origin && candidate.href !== page.href ? { nextUrl: candidate.href } : {}),
-      coverage: listingCoverage(cards, identified, cardAnchors),
+      coverage: { ...listingCoverage(cards, identified, cardAnchors),
+        ...countUnnamed(candidates.filter(node => !identified.has(node))) },
     };
   } catch (error) {
     if (!(error instanceof InspectionBudgetExceeded)) throw error;
     return {
       version: DIRECTORY_LISTING_SCHEMA, pageDigest, cards: [], complete: false,
       coverage: { externalDomains: 0, coveredDomains: 0, boundCards: 0, budgetExceeded: true },
+    };
+  }
+
+  function countUnnamed(missed: Element[]) {
+    const reasons = missed.map(node => unnamed.get(node)).filter(Boolean);
+    return {
+      ...(reasons.length ? { unnamedCards: reasons.length } : {}),
+      ...(reasons.some(reason => reason === 'cta_only') ? { ctaOnlyCards: reasons.filter(reason => reason === 'cta_only').length } : {}),
     };
   }
 
@@ -541,6 +600,8 @@ export type DirectoryCardPageGate = {
   externalDomains: number;
   coveredDomains: number;
   boundCards: number;
+  unnamedCards?: number;
+  ctaOnlyCards?: number;
 };
 
 /**
@@ -553,6 +614,8 @@ export function directoryCardPageGate(listing: DirectoryListingEvidence | undefi
     externalDomains: listing?.coverage.externalDomains ?? 0,
     coveredDomains: listing?.coverage.coveredDomains ?? 0,
     boundCards: listing?.coverage.boundCards ?? 0,
+    ...(listing?.coverage.unnamedCards ? { unnamedCards: listing.coverage.unnamedCards } : {}),
+    ...(listing?.coverage.ctaOnlyCards ? { ctaOnlyCards: listing.coverage.ctaOnlyCards } : {}),
   };
   if (!listing) return { page: textLength < 200 ? 'neutral' : 'fail', ...(textLength < 200 ? {} : { reason: 'not_inspected' as const }), ...counts };
   if (listing.coverage.budgetExceeded) return { page: 'fail', reason: 'inspection_budget', ...counts };
