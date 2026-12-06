@@ -39,19 +39,20 @@ $$;
 REVOKE ALL ON FUNCTION public.directory_address_sanitized_v1(jsonb) FROM PUBLIC, app_user;
 
 -- detail_url must stay on the listing host or one of its subdomains: https, no userinfo, port or fragment.
+-- Always returns true or false (never NULL), whatever the inputs.
 CREATE FUNCTION public.directory_detail_url_same_site_v1(p_detail text, p_page text)
-RETURNS boolean LANGUAGE sql IMMUTABLE STRICT SET search_path = pg_catalog AS $$
+RETURNS boolean LANGUAGE sql IMMUTABLE SET search_path = pg_catalog AS $$
   SELECT coalesce(octet_length(p_detail) BETWEEN 9 AND 2048
     AND p_detail !~ '[[:space:][:cntrl:]#]'
+    AND hosts.page_base LIKE '%.%'
     AND (
       regexp_replace(hosts.detail_host, '^www\.', '') = hosts.page_base
       OR right(hosts.detail_host, length(hosts.page_base) + 1) = '.' || hosts.page_base
     ), false)
   FROM (
     SELECT substring(p_detail FROM '^https://([a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?)(?:/|\?|$)') AS detail_host,
-      regexp_replace(lower(substring(p_page FROM '^https://([A-Za-z0-9.-]+)(?:/|\?|$)')), '^www\.', '') AS page_base
+      regexp_replace(lower(substring(p_page FROM '^https://([A-Za-z0-9.-]+)(?::443)?(?:/|\?|$)')), '^www\.', '') AS page_base
   ) AS hosts
-  WHERE hosts.page_base LIKE '%.%'
 $$;
 
 -- detailDigest = sha256(canonical JSON [cardKey, detailUrl, address, contactsCiphertext, contactCount, channelCount]).
@@ -163,8 +164,19 @@ BEGIN
   IF NOT FOUND THEN
     RAISE EXCEPTION 'DIRECTORY_CARD_DETAIL_RAW_BINDING_REQUIRED' USING ERRCODE = '23514';
   END IF;
+  -- address_json and detail_url are plaintext: no secrets, tokens or plain e-mail addresses.
+  IF NEW.address_json IS NOT NULL AND public.directory_address_sanitized_v1(NEW.address_json) IS NULL THEN
+    RAISE EXCEPTION 'DIRECTORY_CARD_DETAIL_ADDRESS_UNSAFE' USING ERRCODE = '23514';
+  END IF;
+  IF NEW.detail_url IS NOT NULL AND (
+      NOT coalesce(public.raw_source_text_secret_safe_v2(NEW.detail_url), false)
+      OR strpos(NEW.detail_url, '@') > 0
+      OR NEW.detail_url ~* '%(25|40)'
+  ) THEN
+    RAISE EXCEPTION 'DIRECTORY_CARD_DETAIL_URL_UNSAFE' USING ERRCODE = '23514';
+  END IF;
   IF NEW.detail_url IS NOT NULL
-    AND NOT coalesce(public.directory_detail_url_same_site_v1(NEW.detail_url, page_url), false)
+    AND NOT public.directory_detail_url_same_site_v1(NEW.detail_url, page_url)
   THEN
     RAISE EXCEPTION 'DIRECTORY_CARD_DETAIL_URL_NOT_SAME_SITE' USING ERRCODE = '23514';
   END IF;
@@ -198,7 +210,7 @@ BEGIN
   THEN
     RAISE EXCEPTION 'DIRECTORY_CARD_DETAIL_IMMUTABLE' USING ERRCODE = '23514';
   END IF;
-  NEW.materialized_at := statement_timestamp();
+  NEW.materialized_at := greatest(statement_timestamp(), OLD.created_at);
   RETURN NEW;
 END;
 $$;
@@ -223,7 +235,7 @@ ALTER TABLE public.directory_page_attempt
 ALTER TABLE public.directory_suppressed_result_link
   ADD COLUMN detail_digest varchar(64),
   ADD CONSTRAINT directory_suppressed_result_link_detail_digest_check
-    CHECK (detail_digest IS NULL OR detail_digest ~ '^[0-9a-f]{64}$');
+    CHECK (detail_digest IS NULL OR detail_digest ~ '^[0-9a-f]{64}$') NOT VALID;
 
 -- Suppressed subjects: keep the private detailDigest for ACK and drop any staged contact copy.
 DO $migration$
@@ -312,7 +324,10 @@ BEGIN
     RAISE EXCEPTION 'DIRECTORY_CARD_DETAIL_BINDING_INVALID' USING ERRCODE = '23514';
   END IF;
 
-  -- Every result item agrees with its page projection and with the staged row, if any.
+  -- Every result item agrees with its page projection: the card's detailDigest equals the item's (or the
+  -- private link's, for a suppressed subject), both absent included. A Raw first inserted by an earlier
+  -- query of the same run (raw_inserted = false) carries this query's digest, whose fresh random IV differs
+  -- from the staged row; only items that inserted their Raw here are compared with the staged row.
   IF EXISTS (
     SELECT 1 FROM public.discovery_provider_result_item item
     LEFT JOIN public.directory_suppressed_result_link suppressed
@@ -331,36 +346,55 @@ BEGIN
             SELECT 1 FROM public.directory_card_detail detail
             WHERE (detail.workspace_id, detail.raw_record_id) = (item.workspace_id, suppressed.raw_record_id)
           )
-          OR (suppressed.detail_digest IS NOT NULL AND NOT EXISTS (
-            SELECT 1 FROM jsonb_array_elements(p.evidence->'projection'->'cards') AS card
-            WHERE card->>'key' = suppressed.card_key AND card->>'detailDigest' = suppressed.detail_digest
-          ))
-        WHEN item.directory_evidence ? 'detailDigest' THEN
-          item.directory_evidence->>'method' IS DISTINCT FROM 'deterministic'
-          OR raw.ingest_status IS DISTINCT FROM 'ACCEPTED'
-          OR NOT EXISTS (
-            SELECT 1 FROM public.directory_card_detail detail
-            WHERE (detail.workspace_id, detail.raw_record_id) = (item.workspace_id, item.raw_record_id)
-              AND detail.card_key = item.directory_evidence->>'cardKey'
-              AND detail.detail_digest = item.directory_evidence->>'detailDigest'
-              AND (NOT item.raw_inserted OR detail.directory_query_operation_id = p_operation_id)
-          )
-          OR NOT EXISTS (
+          OR CASE WHEN suppressed.card_key IS NULL THEN suppressed.detail_digest IS NOT NULL
+            ELSE NOT EXISTS (
+              SELECT 1 FROM jsonb_array_elements(p.evidence->'projection'->'cards') AS card
+              WHERE card->>'key' = suppressed.card_key
+                AND card->>'detailDigest' IS NOT DISTINCT FROM suppressed.detail_digest
+            ) END
+        WHEN NOT coalesce(item.directory_evidence ? 'cardKey', false) THEN coalesce(item.directory_evidence ? 'detailDigest', false)
+        ELSE
+          NOT EXISTS (
             SELECT 1 FROM jsonb_array_elements(p.evidence->'projection'->'cards') AS card
             WHERE card->>'key' = item.directory_evidence->>'cardKey'
-              AND card->>'detailDigest' = item.directory_evidence->>'detailDigest'
+              AND card->>'detailDigest' IS NOT DISTINCT FROM item.directory_evidence->>'detailDigest'
           )
-        WHEN item.raw_inserted AND item.directory_evidence ? 'cardKey' AND raw.ingest_status = 'ACCEPTED' THEN
-          EXISTS (
+          OR CASE WHEN item.directory_evidence ? 'detailDigest' THEN
+            item.directory_evidence->>'method' IS DISTINCT FROM 'deterministic'
+            OR raw.ingest_status IS DISTINCT FROM 'ACCEPTED'
+            OR (item.raw_inserted AND NOT EXISTS (
+              SELECT 1 FROM public.directory_card_detail detail
+              WHERE (detail.workspace_id, detail.raw_record_id) = (item.workspace_id, item.raw_record_id)
+                AND detail.directory_query_operation_id = p_operation_id
+                AND detail.card_key = item.directory_evidence->>'cardKey'
+                AND detail.detail_digest = item.directory_evidence->>'detailDigest'
+            ))
+          ELSE item.raw_inserted AND EXISTS (
             SELECT 1 FROM public.directory_card_detail detail
             WHERE (detail.workspace_id, detail.raw_record_id) = (item.workspace_id, item.raw_record_id)
-          )
-          OR EXISTS (
-            SELECT 1 FROM jsonb_array_elements(p.evidence->'projection'->'cards') AS card
-            WHERE card->>'key' = item.directory_evidence->>'cardKey' AND card ? 'detailDigest'
-          )
-        ELSE false
+          ) END
       END
+  ) THEN
+    RAISE EXCEPTION 'DIRECTORY_CARD_DETAIL_BINDING_INVALID' USING ERRCODE = '23514';
+  END IF;
+
+  -- A projection card may declare a detailDigest only when a result item of the same page carries that card.
+  IF EXISTS (
+    SELECT 1 FROM public.directory_page_attempt p
+    CROSS JOIN LATERAL jsonb_array_elements(p.evidence->'projection'->'cards') AS card
+    WHERE (p.workspace_id, p.run_id, p.query_ordinal, p.attempt_id) =
+      (p_workspace_id, p_run_id, p_query_ordinal, p_attempt)
+      AND card ? 'detailDigest'
+      AND NOT EXISTS (
+        SELECT 1 FROM public.discovery_provider_result_item item
+        LEFT JOIN public.directory_suppressed_result_link suppressed
+          ON (suppressed.workspace_id, suppressed.run_id, suppressed.query_ordinal, suppressed.provider_key, suppressed.item_rank) =
+             (item.workspace_id, item.run_id, item.query_ordinal, item.provider_key, item.item_rank)
+        WHERE (item.workspace_id, item.run_id, item.query_ordinal, item.provider_key) =
+          (p_workspace_id, p_run_id, p_query_ordinal, 'directory')
+          AND item.request_ordinal = p.page_ordinal
+          AND coalesce(item.directory_evidence->>'cardKey', suppressed.card_key) = card->>'key'
+      )
   ) THEN
     RAISE EXCEPTION 'DIRECTORY_CARD_DETAIL_BINDING_INVALID' USING ERRCODE = '23514';
   END IF;
@@ -380,6 +414,41 @@ BEGIN
   EXECUTE replace(definition, anchor, anchor || $new$
   PERFORM public.attest_directory_card_detail_v1(
     p_workspace_id, p_run_id, p_operation_id, p_query_ordinal, p_evidence, v_attempt);$new$);
+END
+$migration$;
+
+-- Company erasure (deletion_request subject_type = 'company') already deletes the company's canonical
+-- contacts and contact points; the staged card details of that company go with them, so a later PR-3
+-- materialization cannot write the contacts back.
+DO $migration$
+DECLARE
+  definition text := pg_get_functiondef('public.erase_discovery_diagnostic_subject_v1(uuid)'::regprocedure);
+  anchor text := $old$  DELETE FROM public.discovery_provider_result_item i
+  USING public.canonical_company subject$old$;
+BEGIN
+  IF length(definition) - length(replace(definition, anchor, '')) <> length(anchor) THEN
+    RAISE EXCEPTION 'DIRECTORY_CARD_DETAIL_ERASURE_TARGET_MISMATCH';
+  END IF;
+  EXECUTE replace(definition, anchor, $erase$  DELETE FROM public.directory_card_detail detail
+  USING public.canonical_company subject
+  WHERE (subject.workspace_id, subject.id) = (request.workspace_id, request.subject_id)
+    AND detail.workspace_id = subject.workspace_id
+    AND (
+      detail.raw_record_id IN (
+        SELECT l.raw_record_id FROM public.identity_link l
+        WHERE l.workspace_id = subject.workspace_id AND l.canonical_type = 'company' AND l.canonical_id = subject.id
+      )
+      OR subject.id = (
+        SELECT resolved.company_id
+        FROM public.raw_source_record raw
+        CROSS JOIN LATERAL public.resolve_discovery_diagnostic_company_v1(
+          raw.workspace_id, raw.id, 'directory', NULL, raw.payload->>'domain', raw.payload->>'name', raw.payload->>'country'
+        ) resolved
+        WHERE (raw.workspace_id, raw.id) = (detail.workspace_id, detail.raw_record_id)
+      )
+    );
+
+$erase$ || anchor);
 END
 $migration$;
 
@@ -469,6 +538,7 @@ SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '30s';
 ALTER TABLE public.discovery_provider_result_item VALIDATE CONSTRAINT discovery_provider_result_item_detail_digest_check;
 ALTER TABLE public.directory_page_attempt VALIDATE CONSTRAINT directory_page_attempt_detail_digest_check;
+ALTER TABLE public.directory_suppressed_result_link VALIDATE CONSTRAINT directory_suppressed_result_link_detail_digest_check;
 ALTER TABLE public.company_contact_channel VALIDATE CONSTRAINT company_contact_channel_source_check_v2;
 ALTER TABLE public.company_contact_channel DROP CONSTRAINT company_contact_channel_source_check;
 ALTER TABLE public.company_contact_channel
@@ -504,7 +574,13 @@ BEGIN
       RAISE EXCEPTION 'DIRECTORY_CARD_DETAIL_GRANT_SELF_CHECK_FAILED: UPDATE %', column_name;
     END IF;
   END LOOP;
-  IF has_table_privilege('app_user', 'public.directory_suppressed_result_link'::regclass, 'SELECT')
+  IF has_any_column_privilege('app_user', table_oid, 'REFERENCES')
+     OR has_table_privilege('app_user', 'public.directory_suppressed_result_link'::regclass,
+       'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER')
+     OR has_any_column_privilege('app_user', 'public.directory_suppressed_result_link'::regclass,
+       'SELECT, INSERT, UPDATE, REFERENCES')
+     OR has_function_privilege('app_user', 'public.sanitize_canonical_company_attributes_v3(jsonb)', 'EXECUTE')
+     OR has_function_privilege('app_user', 'public.raw_source_sanitize_stored_company_field_evidence_v1(text, jsonb)', 'EXECUTE')
      OR has_function_privilege('app_user', 'public.bind_directory_card_detail_query_v1()', 'EXECUTE')
      OR has_function_privilege('app_user', 'public.guard_directory_card_detail_update_v1()', 'EXECUTE')
      OR has_function_privilege('app_user', 'public.attest_directory_card_detail_v1(uuid, uuid, uuid, integer, jsonb, uuid)', 'EXECUTE')
