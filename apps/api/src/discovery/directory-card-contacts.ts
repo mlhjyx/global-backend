@@ -43,7 +43,6 @@ export interface DirectoryCardContactsPayload {
 export interface SecretariatContactExclusions {
   readonly domains: ReadonlySet<string>;
   readonly phoneDigits: ReadonlySet<string>;
-  readonly emails?: ReadonlySet<string>;
 }
 
 export interface ExtractDirectoryCardContactsOptions {
@@ -861,7 +860,6 @@ export function extractSecretariatContactExclusions(
 ): SecretariatContactExclusions {
   const domains = new Set<string>();
   const phoneDigits = new Set<string>();
-  const emails = new Set<string>();
   const sourceDomain = normalizeDomain(pageUrl);
   if (sourceDomain) {
     domains.add(sourceDomain);
@@ -881,35 +879,21 @@ export function extractSecretariatContactExclusions(
     if ([...seenRoots].some((r) => r.contains(el))) continue;
     seenRoots.add(el);
     for (const a of el.querySelectorAll('a[href]')) {
-      const href = decodeEmailHtmlEntities(a.getAttribute('href') ?? '').trim();
+      const href = a.getAttribute('href') ?? '';
       if (/^tel:/iu.test(href)) {
         for (const k of phoneComparisonDigits(href)) phoneDigits.add(k);
-      } else if (/^mailto:/iu.test(href)) {
-        const em = cleanCandidateEmail(href);
-        if (em) emails.add(em);
-      } else {
-        const cfDecoded = extractCloudflareEmailFromElement(a);
-        const em = cfDecoded ? cleanCandidateEmail(cfDecoded) : undefined;
-        if (em) emails.add(em);
       }
     }
-    for (const cfEl of el.querySelectorAll('[data-cfemail]')) {
-      const cfDecoded = extractCloudflareEmailFromElement(cfEl);
-      const em = cfDecoded ? cleanCandidateEmail(cfDecoded) : undefined;
-      if (em) emails.add(em);
-    }
     const text = el.textContent ?? '';
-    for (const em of extractEmailsFromText(text)) emails.add(em);
     for (const m of text.matchAll(/(?:tel\.?|phone|telefon|t[ée]l\.?)\s*[:.]?\s*(\+?[\d ()\-./]{7,24}\d)/giu)) {
       for (const k of phoneComparisonDigits(m[1]!)) phoneDigits.add(k);
     }
   }
-  return { domains, phoneDigits, emails };
+  return { domains, phoneDigits };
 }
 
 function isExcludedSecretariatEmail(email: string, secretariat?: SecretariatContactExclusions): boolean {
   if (!secretariat) return false;
-  if (secretariat.emails?.has(email)) return true;
   const domain = normalizeDomain(email.split('@')[1]);
   if (!domain) return true;
   for (const blocked of secretariat.domains) {
