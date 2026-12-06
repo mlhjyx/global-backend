@@ -13,7 +13,11 @@ import { DataRightsService, type PolicyDecisionEntry } from '../compliance/data-
 import type { DataRightsDecision } from '../compliance/data-rights.types';
 import { isSyntheticDiscoveryProvenance } from '../discovery/evidence-license';
 import { reachableCompanyContactPoints } from '../discovery/company-contact-points';
-import { canonicalizeSuppressionValue, canonicalizeSuppressionValues } from '../discovery/suppression-value';
+import {
+  buildChannelSuppressionLookup,
+  canonicalizeSuppressionValue,
+  canonicalizeSuppressionValues,
+} from '../discovery/suppression-value';
 import { computeValidUntil } from '../lead/lead-qualified-snapshot';
 import { PrismaService } from '../prisma/prisma.service';
 import {
@@ -565,12 +569,20 @@ export class WeeklyReportService {
 
     const battleDecisionMakers = new Map<string, BattleDecisionMaker[]>();
     for (const c of battleContacts) {
-      const safePoints = c.contactPoints.filter((p) => {
-        if (p.type !== 'email') return true;
-        const email = canonicalizeSuppressionValue('email', p.value);
-        const domain = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
-        return Boolean(email && !facts.suppressedEmails.has(email) && !(domain && facts.suppressedDomains.has(domain)));
-      });
+      const safePoints = c.contactPoints
+        .filter((p) => {
+          if (p.type !== 'email') return true;
+          const email = canonicalizeSuppressionValue('email', p.value);
+          const domain = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
+          return Boolean(email && !(domain && facts.suppressedDomains.has(domain)));
+        })
+        .map((p) => {
+          if (p.type === 'email' || p.type === 'phone' || p.type === 'whatsapp') {
+            const st = facts.lookupChannelSuppression(p.type, p.value);
+            return st.suppressed ? { ...p, suppressed: true, suppressionReason: st.reason } : p;
+          }
+          return p;
+        });
       const list = battleDecisionMakers.get(c.companyId) ?? [];
       list.push({
         id: c.id,
@@ -647,6 +659,7 @@ export class WeeklyReportService {
           sellerName: snapshot.sellerName,
           sellerProductSummary: snapshot.sellerProductSummary,
           sellerInboundFooter: snapshot.sellerInboundFooter,
+          suppressedPhones: facts.suppressedPhones,
         }),
       );
     }
@@ -776,8 +789,20 @@ export class WeeklyReportService {
       select: { canonicalCompanyId: true, status: true, reviewState: true, matches: true },
     });
     const suppressions = await tx.suppressionRecord.findMany({
-      where: { type: { in: ['domain', 'company_name', 'email'] } },
-      select: { type: true, value: true },
+      where: {
+        type: { in: ['domain', 'company_name', 'email', 'phone', 'whatsapp'] },
+        revokedAt: null,
+      },
+      select: {
+        type: true,
+        value: true,
+        reason: true,
+        protectionClass: true,
+        actorId: true,
+        createdAt: true,
+        updatedAt: true,
+        revokedAt: true,
+      },
     });
     const suppressedDomains = canonicalizeSuppressionValues(
       'domain',
@@ -791,6 +816,17 @@ export class WeeklyReportService {
       'company_name',
       suppressions.filter((row) => row.type === 'company_name').map((row) => row.value),
     );
+    const suppressedPhones = new Set<string>([
+      ...canonicalizeSuppressionValues(
+        'phone',
+        suppressions.filter((row) => row.type === 'phone').map((row) => row.value),
+      ),
+      ...canonicalizeSuppressionValues(
+        'whatsapp',
+        suppressions.filter((row) => row.type === 'whatsapp').map((row) => row.value),
+      ),
+    ]);
+    const lookupChannelSuppression = buildChannelSuppressionLookup(suppressions);
     // BI-15/L5: the newest stored first-contact draft per lead (the platform never sends it).
     const drafts = await tx.leadOutreachDraft.findMany({
       where: { leadId: { in: leads.map((lead) => lead.id) } },
@@ -812,7 +848,7 @@ export class WeeklyReportService {
       companyChannels.filter((row): row is typeof row & { companyId: string } => Boolean(row.companyId)),
       (row) => row.companyId,
     );
-    // Suppressed emails/domains never leave the platform, even when they still sit on a contact.
+    // 本空间单邮箱/电话/WhatsApp 禁联照常展示并标明已退订；仅保留域名级禁联过滤。
     const decisionMakersByCompany = new Map<
       string,
       NonNullable<WeeklyReportRowInput['decisionMakers']>[number][]
@@ -820,15 +856,22 @@ export class WeeklyReportService {
     for (const contact of decisionMakerRows) {
       const points = contact.contactPoints
         .map((point) => {
-          if (point.type !== 'email') return point;
-          const email = canonicalizeSuppressionValue('email', point.value);
-          const domain = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
-          if (!email || suppressedEmails.has(email) || (!!domain && suppressedDomains.has(domain))) {
-            return null;
+          if (point.type === 'email') {
+            const email = canonicalizeSuppressionValue('email', point.value);
+            const domain = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
+            if (!email || (!!domain && suppressedDomains.has(domain))) {
+              return null;
+            }
+            const st = lookupChannelSuppression('email', email);
+            return st.suppressed ? { ...point, suppressed: true, suppressionReason: st.reason } : point;
+          }
+          if (point.type === 'phone' || point.type === 'whatsapp') {
+            const st = lookupChannelSuppression(point.type, point.value);
+            return st.suppressed ? { ...point, suppressed: true, suppressionReason: st.reason } : point;
           }
           return point;
         })
-        .filter((point): point is { type: string; value: string; status: string } => point !== null);
+        .filter((point): point is { type: string; value: string; status: string; suppressed?: boolean; suppressionReason?: string | null } => point !== null);
       const list = decisionMakersByCompany.get(contact.companyId) ?? [];
       list.push({
         fullName: contact.fullName,
@@ -851,10 +894,12 @@ export class WeeklyReportService {
       manufacturerProofExpiries,
       provenance: groupBy(provenance, (row) => row.entityId),
       contactPoints: pointsByCompany,
-      /** M4 named decision makers per company, suppressed emails already removed. */
+      /** M4 named decision makers per company, with workspace suppression flags attached. */
       decisionMakers: decisionMakersByCompany,
       suppressedEmails,
       suppressedDomains,
+      suppressedPhones,
+      lookupChannelSuppression,
       /** Latest draft version per lead, when one was generated. */
       draftsByLead,
       /**

@@ -40,6 +40,8 @@ export interface BattleContactPoint {
   readonly verificationState?: string | null;
   readonly sourceType?: string | null;
   readonly verificationMethod?: string | null;
+  readonly suppressed?: boolean;
+  readonly suppressionReason?: string | null;
 }
 
 export interface BattleDecisionMaker {
@@ -91,6 +93,7 @@ export interface BattleRowBuildInput {
   readonly sellerName?: string | null;
   readonly sellerProductSummary?: string | null;
   readonly sellerInboundFooter?: string | null;
+  readonly suppressedPhones?: ReadonlySet<string>;
 }
 
 const NOISE_SCORE_NOTE_RE = /无(?:真实)?意图信号|暂无意图信号|未检测到(?:真实)?意图信号|no intent signal/iu;
@@ -650,6 +653,7 @@ export function buildBattleCsvRow(input: BattleRowBuildInput): BattleCsvRow {
     companyName: company.name,
     isPersonalEmail: channels.isPersonalEmailForPolicy,
     publicBusinessWhatsappUrl: channels.publicWhatsapp,
+    suppressedPhones: input.suppressedPhones,
   });
   const trigger = resolveTriggerHook(company, input.companySignals, input.draft);
   const copy = buildBattleOutreachCopy({

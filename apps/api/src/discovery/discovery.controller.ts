@@ -275,11 +275,24 @@ class GuessEmailsDto {
   maxProbe?: number;
 }
 
-/** 联系人条目（追加可选 nameDerivedPendingReview 标识，保持非破坏兼容）。 */
+const CHANNEL_SUPPRESSION_STATUS_SCHEMA = {
+  type: 'object',
+  required: ['suppressed', 'reason', 'actorId', 'suppressedAt', 'revocable', 'scope'],
+  properties: {
+    suppressed: { type: 'boolean' },
+    reason: { type: 'string', nullable: true },
+    actorId: { type: 'string', nullable: true },
+    suppressedAt: { type: 'string', format: 'date-time', nullable: true },
+    revocable: { type: 'boolean' },
+    scope: { type: 'string', enum: ['workspace', 'global'], nullable: true },
+  },
+};
+
+/** 联系人条目（追加可选 nameDerivedPendingReview 与 suppression 标识，保持非破坏兼容）。 */
 const CANONICAL_CONTACT_SCHEMA = {
   type: 'object',
   additionalProperties: true,
-  description: 'CanonicalContact（联系人 + 联系方式 + 推测姓名待核标识）',
+  description: 'CanonicalContact（联系人 + 联系方式 + 推测姓名待核标识 + 当前空间禁联状态）',
   properties: {
     id: { type: 'string', format: 'uuid' },
     fullName: { type: 'string' },
@@ -287,6 +300,17 @@ const CANONICAL_CONTACT_SCHEMA = {
       type: 'boolean',
       description:
         '为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。',
+    },
+    suppression: CHANNEL_SUPPRESSION_STATUS_SCHEMA,
+    contactPoints: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: true,
+        properties: {
+          suppression: CHANNEL_SUPPRESSION_STATUS_SCHEMA,
+        },
+      },
     },
   },
 };

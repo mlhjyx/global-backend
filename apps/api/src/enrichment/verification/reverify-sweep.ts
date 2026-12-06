@@ -245,7 +245,8 @@ export async function runReverifySweep(input: {
   type SuppressionRow = { workspaceId: string; type: string; value: string };
   const suppressionRows = await prisma.suppressionRecord.findMany({
     where: {
-      type: { in: ['email', 'domain', 'company_name'] },
+      type: { in: ['domain', 'company_name'] },
+      revokedAt: null,
       workspaceId: { in: [...new Set(candidates.map((point) => point.workspaceId))] },
     },
     select: { workspaceId: true, type: true, value: true },
@@ -259,7 +260,6 @@ export async function runReverifySweep(input: {
   const suppressionSets = (
     rows: ReadonlyArray<{ type: string; value: string }>,
   ): {
-    emails: Set<string>;
     domains: Set<string>;
   } => {
     const canonicalizeAll = (type: string) =>
@@ -270,7 +270,6 @@ export async function runReverifySweep(input: {
           .filter((value): value is string => value !== null),
       );
     return {
-      emails: canonicalizeAll('email'),
       domains: canonicalizeAll('domain'),
     };
   };
@@ -366,7 +365,6 @@ export async function runReverifySweep(input: {
       return (
         !canonicalEmail ||
         companySuppressed ||
-        sets.emails.has(canonicalEmail) ||
         (!!domain && sets.domains.has(domain))
       );
     };
@@ -481,7 +479,8 @@ export async function runReverifySweep(input: {
       const freshRows = await tx.suppressionRecord.findMany({
         where: {
           workspaceId: point.workspaceId,
-          type: { in: ['email', 'domain', 'company_name'] },
+          type: { in: ['domain', 'company_name'] },
+          revokedAt: null,
         },
         select: { type: true, value: true },
       });

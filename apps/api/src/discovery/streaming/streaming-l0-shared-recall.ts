@@ -261,7 +261,7 @@ export async function materializeSharedPoolCandidatesInTx(params: {
   const suppressions: ReadonlyArray<{ type: string; value: string }> =
     typeof suppressionModel?.findMany === 'function'
       ? await params.tx.suppressionRecord.findMany({
-          where: { type: { in: ['domain', 'company_name'] } },
+          where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
           select: { type: true, value: true },
         })
       : [];

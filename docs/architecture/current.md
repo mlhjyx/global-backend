@@ -121,4 +121,6 @@ API、客户 Worker 和 Relay 各自向 `runtime_process_lease` 写心跳租约�
 
 ### 个人级合规精简（2026-12-07）
 
-联系人与公司级个人擦除流程（`DeletionRequested` / `DeletionCompleted` / `deletion_binding_review`）、GDPR Art.14 通知排期与 LIA 记录、`suppression_record.type = 'contact_key'` 按人屏蔽以及平台级个人墓碑写入（`erasePlatformContacts`）已移除。`trade_fair` 的 `source_entity_contact` 收录与 `CONTACT_CHANGED` 变更检测保持原样，彻底解耦 `put_source_entity_contact_v1` 对 `platform_contact_tombstone` / `platform_contact_erasure_key` 的数据库依赖留待后续前向迁移评估。`deletionWorkflow` 仅继续处理内部卖家文档清理（`SellerDocumentCleanupRequested` / `subjectType = 'seller_document'`）。历史旧表暂保留结构，待后续单独迁移清理。
+联系人与公司级个人擦除流程（`DeletionRequested` / `DeletionCompleted` / `deletion_binding_review`）、GDPR Art.14 通知排期与 LIA 记录、`suppression_record.type = 'contact_key'` 按人屏蔽以及平台级个人墓碑写入（`erasePlatformContacts`）已移除。`trade_fair` 的 `source_entity_contact` 收录与 `CONTACT_CHANGED` 变更检测保持原样，彻底解耦 `put_source_entity_contact_v1` 对 `platform_contact_tombstone` / `platform_contact_erasure_key` 的数据库依赖留待后续前向迁移评估。`deletionWorkflow` 仅继续处理内部卖家文档清理（`SellerDocumentCleanupRequested` / `subjectType = 'seller_document'`）。
+
+本空间 `email` / `phone` / `whatsapp` 禁联改为只拦发信和联系，不再阻止收录、物化、验证与展示，读接口返回当前空间的禁联状态（原因、操作人、时间、是否允许撤回）；其中 `recipient_request`（客户手动标记「对方要求不再联系」）支持软撤回（`revoked_at` / `revoked_by`），`unsubscribe_link` / `unsubscribe` / `complaint` 与 `LEGAL` 记录不可撤回。平台表 `outreach_global_suppression` 收窄为仅接受并读取硬退信（`hard_bounce` / `bounce`），历史非硬退信行保留原状且不再跨空间拦截。公司级 `domain` / `company_name` 禁联保持原行为不变；历史旧表暂保留结构，待后续单独迁移清理。

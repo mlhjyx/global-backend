@@ -394,12 +394,16 @@ export async function enrichContactEmail(
     const email = outcome.hit.email;
     const emailType: ContactEmailType = classifyContactEmail(email).emailType;
     const verificationGate = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
-      // 抑制先于依据：地址被抑制时不送第三方（无论 lawful basis 是否存在）。
-      const suppressed = await tx.suppressionRecord.findFirst({
-        where: { type: 'email', value: canonicalizeSuppressionValue('email', email) ?? email },
-        select: { id: true },
-      });
-      if (suppressed) return { allowed: false, reason: 'suppressed_email' };
+      // 公司/域名级禁联先于依据；本空间单邮箱禁联只拦发信，不拦富集与验证。
+      const canonical = canonicalizeSuppressionValue('email', email);
+      const emailDomain = canonical ? canonicalizeSuppressionValue('domain', canonical.split('@')[1]) : null;
+      const suppressed = emailDomain
+        ? await tx.suppressionRecord.findFirst({
+            where: { type: 'domain', value: emailDomain, revokedAt: null },
+            select: { id: true },
+          })
+        : null;
+      if (suppressed) return { allowed: false, reason: 'suppressed_domain' };
       const decision = evaluateEmailGate({
         email,
         kind: isPersonalOrOtherEmailType(emailType) ? 'personal' : 'role',

@@ -4,12 +4,18 @@ import {
   reachableCompanyContactPoints,
 } from './company-contact-points';
 import {
+  buildChannelSuppressionLookup,
   canonicalizeSuppressionValue,
   canonicalizeSuppressionValues,
   companyMatchesSuppression,
+  NOT_SUPPRESSED_CHANNEL_STATUS,
+  type ChannelSuppressionStatus,
+  type GlobalHardBounceFact,
+  type WorkspaceSuppressionFact,
 } from './suppression-value';
+import { globalSuppressedEmailFacts } from '../outreach/outreach-dnc.service';
 
-type SuppressionRow = { readonly type: string; readonly value: string };
+type SuppressionRow = WorkspaceSuppressionFact;
 import { isRecruitmentMailbox } from './contact-classifier';
 import { isPlaceholderContact } from './providers/contact-quality-filter';
 import { isCompanyWebsitePageUrl, isStrictContactPageUrl } from './impressum/find-legal-pages';
@@ -45,6 +51,7 @@ export interface LeadPackageCompanyChannel {
   readonly source_type: string;
   readonly source_url: string | null;
   readonly published_on_official_site_other_domain?: true;
+  readonly suppression?: ChannelSuppressionStatus;
 }
 
 export type SocialPlatform =
@@ -60,6 +67,7 @@ export interface LeadPackageSocialProfile {
   readonly platform: SocialPlatform;
   readonly url: string;
   readonly source: 'contact_point' | 'structured_org';
+  readonly suppression?: ChannelSuppressionStatus;
 }
 
 export interface LeadChannelSummary {
@@ -119,21 +127,19 @@ function normalizeSocialUrl(raw: unknown): string | null {
   }
 }
 
-/** 读时应用禁联与状态过滤的公司渠道（`company_contact_channel`）。 */
+/** 读时应用公司/域名级禁联过滤，并附加本空间 email/phone 禁联状态（不隐藏已退订渠道）。 */
 export function filterReachableCompanyChannels(
   channels: readonly StoredCompanyContactChannel[],
   suppressions: readonly SuppressionRow[],
   company: { name: string; domain: string | null },
+  globalHardBounces?: ReadonlyMap<string, GlobalHardBounceFact> | ReadonlySet<string>,
 ): LeadPackageCompanyChannel[] {
   if (companyMatchesSuppression(suppressions, company)) return [];
   const suppressedDomains = canonicalizeSuppressionValues(
     'domain',
-    suppressions.filter((row) => row.type === 'domain').map((row) => row.value),
+    suppressions.filter((row) => !row.revokedAt && row.type === 'domain').map((row) => row.value),
   );
-  const suppressedEmails = canonicalizeSuppressionValues(
-    'email',
-    suppressions.filter((row) => row.type === 'email').map((row) => row.value),
-  );
+  const lookupSuppression = buildChannelSuppressionLookup(suppressions, globalHardBounces);
   const companyHost = canonicalizeSuppressionValue('domain', company.domain ?? '');
   const seen = new Set<string>();
   const out: LeadPackageCompanyChannel[] = [];
@@ -144,7 +150,7 @@ export function filterReachableCompanyChannels(
     if (row.channel === 'email') {
       const email = canonicalizeSuppressionValue('email', value);
       const host = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
-      if (!email || isRecruitmentMailbox(email) || suppressedEmails.has(email) || (host && suppressedDomains.has(host))) continue;
+      if (!email || isRecruitmentMailbox(email) || (host && suppressedDomains.has(host))) continue;
     } else if (row.channel === 'form_url') {
       if (
         !isHttpsUrl(value) ||
@@ -157,6 +163,10 @@ export function filterReachableCompanyChannels(
     const dedupeKey = `${row.channel}\n${value.toLowerCase()}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
+    const suppression =
+      row.channel === 'email' || row.channel === 'phone'
+        ? lookupSuppression(row.channel, value)
+        : undefined;
     out.push(
       Object.freeze({
         channel: row.channel as LeadPackageCompanyChannel['channel'],
@@ -170,6 +180,7 @@ export function filterReachableCompanyChannels(
           value.toLowerCase().split('@')[1] !== companyHost
           ? { published_on_official_site_other_domain: true as const } : {}),
         source_url: isHttpsUrl(row.sourceUrl) ? row.sourceUrl : null,
+        ...(suppression ? { suppression } : {}),
       }),
     );
   }
@@ -187,8 +198,9 @@ export function extractCompanySocialProfiles(
   if (company && companyMatchesSuppression(suppressions, company)) return [];
   const suppressedDomains = canonicalizeSuppressionValues(
     'domain',
-    suppressions.filter((row) => row.type === 'domain').map((row) => row.value),
+    suppressions.filter((row) => !row.revokedAt && row.type === 'domain').map((row) => row.value),
   );
+  const lookupSuppression = buildChannelSuppressionLookup(suppressions);
   const seen = new Set<string>();
   const profiles: LeadPackageSocialProfile[] = [];
   const push = (rawUrl: unknown, source: LeadPackageSocialProfile['source']) => {
@@ -200,7 +212,9 @@ export function extractCompanySocialProfiles(
     const key = normalized.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
-    profiles.push(Object.freeze({ platform, url: normalized, source }));
+    const suppression =
+      platform === 'whatsapp' ? lookupSuppression('whatsapp', normalized) : undefined;
+    profiles.push(Object.freeze({ platform, url: normalized, source, ...(suppression ? { suppression } : {}) }));
   };
 
   for (const pt of contactPoints) {
@@ -307,6 +321,72 @@ export function filterDecisionMakerContacts<
   );
 }
 
+/** 批量为联系人及各联系点附加当前空间禁联状态（不隐藏已退订联系人/渠道）。 */
+export async function annotateContactsWithSuppression<
+  C extends { contactPoints: ReadonlyArray<{ type: string; value: string }> },
+>(
+  tx: Prisma.TransactionClient,
+  contacts: readonly C[],
+  preloadedSuppressions?: readonly SuppressionRow[],
+): Promise<Array<Omit<C, 'contactPoints'> & {
+  suppression: ChannelSuppressionStatus;
+  contactPoints: Array<C['contactPoints'][number] & { suppression: ChannelSuppressionStatus }>;
+}>> {
+  if (contacts.length === 0) return [];
+  const supDelegate = (tx as unknown as {
+    suppressionRecord?: { findMany?: (args: unknown) => Promise<SuppressionRow[]> };
+  }).suppressionRecord;
+  const suppressions =
+    preloadedSuppressions ??
+    (typeof supDelegate?.findMany === 'function'
+      ? await supDelegate.findMany({
+          where: { type: { in: ['email', 'phone', 'whatsapp'] }, revokedAt: null },
+          select: {
+            type: true,
+            value: true,
+            reason: true,
+            protectionClass: true,
+            actorId: true,
+            createdAt: true,
+            updatedAt: true,
+            revokedAt: true,
+          },
+        })
+      : []);
+  const emails: string[] = [];
+  for (const contact of contacts) {
+    for (const point of contact.contactPoints) {
+      if (point.type === 'email') {
+        const canonical = canonicalizeSuppressionValue('email', point.value);
+        if (canonical) emails.push(canonical);
+      }
+    }
+  }
+  const globalHardBounces = emails.length
+    ? await globalSuppressedEmailFacts(tx, emails)
+    : new Map<string, GlobalHardBounceFact>();
+  const lookup = buildChannelSuppressionLookup(suppressions, globalHardBounces);
+
+  return contacts.map((contact) => {
+    let contactSuppression: ChannelSuppressionStatus = NOT_SUPPRESSED_CHANNEL_STATUS;
+    const annotatedPoints = contact.contactPoints.map((point) => {
+      const suppression =
+        point.type === 'email' || point.type === 'phone' || point.type === 'whatsapp'
+          ? lookup(point.type, point.value)
+          : NOT_SUPPRESSED_CHANNEL_STATUS;
+      if (suppression.suppressed && !contactSuppression.suppressed) {
+        contactSuppression = suppression;
+      }
+      return { ...point, suppression };
+    });
+    return {
+      ...contact,
+      suppression: contactSuppression,
+      contactPoints: annotatedPoints,
+    };
+  });
+}
+
 /** 读出单家公司的全渠道联系点与社媒（供 `GET /canonical-companies/:id` 复用，不污染主服务行数预算）。 */
 export async function loadCanonicalCompanyChannels(
   tx: Prisma.TransactionClient,
@@ -315,9 +395,10 @@ export async function loadCanonicalCompanyChannels(
   contactChannels: LeadPackageCompanyChannel[];
   contactPoints: Array<{ kind: string; value: string; status: string }>;
   socialProfiles: LeadPackageSocialProfile[];
+  activeSuppressions: readonly SuppressionRow[];
 }> {
   if (company.status === 'SUPPRESSED') {
-    return { contactChannels: [], contactPoints: [], socialProfiles: [] };
+    return { contactChannels: [], contactPoints: [], socialProfiles: [], activeSuppressions: [] };
   }
   const supDelegate = (tx as unknown as {
     suppressionRecord?: { findMany?: (args: unknown) => Promise<SuppressionRow[]> };
@@ -325,11 +406,27 @@ export async function loadCanonicalCompanyChannels(
   const suppressions =
     typeof supDelegate?.findMany === 'function'
       ? await supDelegate.findMany({
-          where: { type: { in: ['domain', 'company_name', 'email'] } },
-          select: { type: true, value: true },
+          where: { type: { in: ['domain', 'company_name', 'email', 'phone', 'whatsapp'] }, revokedAt: null },
+          select: {
+            type: true,
+            value: true,
+            reason: true,
+            protectionClass: true,
+            actorId: true,
+            createdAt: true,
+            updatedAt: true,
+            revokedAt: true,
+          },
         })
       : [];
   const rawChannels = await loadCompanyContactChannels(tx, [company.id]);
+  const channelEmails = [...canonicalizeSuppressionValues(
+    'email',
+    rawChannels.filter((c) => c.channel === 'email').map((c) => c.value),
+  )];
+  const globalHardBounces = channelEmails.length
+    ? await globalSuppressedEmailFacts(tx, channelEmails)
+    : new Map<string, GlobalHardBounceFact>();
   const pointDelegate = (tx as unknown as {
     companyContactPoint?: {
       findMany?: (args: unknown) => Promise<Array<{ kind: string; value: string; status: string }>>;
@@ -344,12 +441,12 @@ export async function loadCanonicalCompanyChannels(
         })
       : [];
   const contactPoints = reachableCompanyContactPoints(rawPoints, suppressions, company);
-  const contactChannels = filterReachableCompanyChannels(rawChannels, suppressions, company);
+  const contactChannels = filterReachableCompanyChannels(rawChannels, suppressions, company, globalHardBounces);
   const socialProfiles = extractCompanySocialProfiles(
     contactPoints,
     company.attributes,
     suppressions,
     company,
   );
-  return { contactChannels, contactPoints, socialProfiles };
+  return { contactChannels, contactPoints, socialProfiles, activeSuppressions: suppressions };
 }

@@ -5,6 +5,124 @@ import { canonicalDomain } from './canonical-domain';
 export const CHANNEL_SUPPRESSION_TYPES = ['email', 'domain', 'company_name', 'phone', 'whatsapp'] as const;
 export type ChannelSuppressionType = (typeof CHANNEL_SUPPRESSION_TYPES)[number];
 
+/** 仅拦发信/联系（不拦收录/显示）的工作空间渠道禁联类型。 */
+export const WORKSPACE_CHANNEL_SUPPRESSION_TYPES = ['email', 'phone', 'whatsapp'] as const;
+export type WorkspaceChannelSuppressionType = (typeof WORKSPACE_CHANNEL_SUPPRESSION_TYPES)[number];
+
+/** 读侧返回的渠道禁联状态（当前空间或平台硬退信）。 */
+export interface ChannelSuppressionStatus {
+  readonly suppressed: boolean;
+  readonly reason: string | null;
+  readonly actorId: string | null;
+  readonly suppressedAt: string | null;
+  readonly revocable: boolean;
+  readonly scope: 'workspace' | 'global' | null;
+}
+
+export const NOT_SUPPRESSED_CHANNEL_STATUS: ChannelSuppressionStatus = Object.freeze({
+  suppressed: false,
+  reason: null,
+  actorId: null,
+  suppressedAt: null,
+  revocable: false,
+  scope: null,
+});
+
+export interface WorkspaceSuppressionFact {
+  readonly type: string;
+  readonly value: string;
+  readonly reason?: string | null;
+  readonly protectionClass?: string | null;
+  readonly actorId?: string | null;
+  readonly createdAt?: Date | string | null;
+  readonly updatedAt?: Date | string | null;
+  readonly revokedAt?: Date | string | null;
+}
+
+export interface GlobalHardBounceFact {
+  readonly reason: string;
+  readonly createdAt?: Date | string | null;
+}
+
+/** 仅本空间 email/phone/whatsapp 上由客户手动登记的 recipient_request（PREFERENCE）允许软撤回。 */
+export function isWorkspaceSuppressionRevocable(row: {
+  readonly type: string;
+  readonly reason?: string | null;
+  readonly protectionClass?: string | null;
+}): boolean {
+  return (
+    (row.type === 'email' || row.type === 'phone' || row.type === 'whatsapp') &&
+    row.protectionClass !== 'LEGAL' &&
+    (row.reason ?? '').trim().toLowerCase() === 'recipient_request'
+  );
+}
+
+function isoTimestamp(value: Date | string | null | undefined): string | null {
+  if (!value) return null;
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : null;
+  const parsed = new Date(value);
+  return Number.isFinite(parsed.getTime()) ? parsed.toISOString() : null;
+}
+
+/**
+ * 构建读侧渠道禁联状态查询表：
+ *  - 仅计入未撤回（revokedAt == null）的当前空间记录；
+ *  - email 若未命中本空间但命中全局硬退信，返回 scope='global' 且 revocable=false。
+ */
+export function buildChannelSuppressionLookup(
+  rows: readonly WorkspaceSuppressionFact[],
+  globalHardBounces?: ReadonlyMap<string, GlobalHardBounceFact> | ReadonlySet<string>,
+): (type: WorkspaceChannelSuppressionType, rawValue: string) => ChannelSuppressionStatus {
+  const byKey = new Map<string, WorkspaceSuppressionFact>();
+  for (const row of rows) {
+    if (row.revokedAt) continue;
+    if (row.type !== 'email' && row.type !== 'phone' && row.type !== 'whatsapp') continue;
+    const canonical = canonicalizeSuppressionValue(row.type, row.value);
+    if (!canonical) continue;
+    byKey.set(`${row.type}\n${canonical}`, row);
+  }
+  return (type, rawValue) => {
+    const canonical = canonicalizeSuppressionValue(type, rawValue);
+    if (!canonical) return NOT_SUPPRESSED_CHANNEL_STATUS;
+    const tenantHit = byKey.get(`${type}\n${canonical}`);
+    if (tenantHit) {
+      return Object.freeze({
+        suppressed: true,
+        reason: tenantHit.reason ?? 'manual',
+        actorId: tenantHit.actorId ?? null,
+        suppressedAt: isoTimestamp(tenantHit.updatedAt ?? tenantHit.createdAt),
+        revocable: isWorkspaceSuppressionRevocable(tenantHit),
+        scope: 'workspace' as const,
+      });
+    }
+    if (type === 'email' && globalHardBounces) {
+      if (globalHardBounces instanceof Map) {
+        const globalHit = globalHardBounces.get(canonical);
+        if (globalHit) {
+          return Object.freeze({
+            suppressed: true,
+            reason: globalHit.reason,
+            actorId: null,
+            suppressedAt: isoTimestamp(globalHit.createdAt),
+            revocable: false,
+            scope: 'global' as const,
+          });
+        }
+      } else if (globalHardBounces.has(canonical)) {
+        return Object.freeze({
+          suppressed: true,
+          reason: 'hard_bounce',
+          actorId: null,
+          suppressedAt: null,
+          revocable: false,
+          scope: 'global' as const,
+        });
+      }
+    }
+    return NOT_SUPPRESSED_CHANNEL_STATUS;
+  };
+}
+
 const MAX_EMAIL_LENGTH = 254;
 const MAX_COMPANY_NAME_INPUT_LENGTH = 2048;
 const MAX_COMPANY_NAME_LENGTH = 256;
@@ -81,30 +199,35 @@ export function canonicalizeSuppressionValues(type: string, values: Iterable<str
   return canonical;
 }
 
-export function emailOrDomainMatchesSuppression(
-  suppressions: readonly { type: string; value: string }[], value: string,
+export function emailDomainMatchesSuppression(
+  suppressions: readonly { type: string; value: string; revokedAt?: Date | string | null }[],
+  value: string,
 ): boolean {
   const email = canonicalizeSuppressionValue('email', value);
   if (!email) return false;
   const domain = canonicalizeSuppressionValue('domain', email.split('@')[1]);
-  return suppressions.some((row) =>
-    (row.type === 'email' && canonicalizeSuppressionValue(row.type, row.value) === email) ||
-    (row.type === 'domain' && domain !== null && canonicalizeSuppressionValue(row.type, row.value) === domain));
+  return (
+    domain !== null &&
+    suppressions.some(
+      (row) => !row.revokedAt && row.type === 'domain' && canonicalizeSuppressionValue(row.type, row.value) === domain,
+    )
+  );
 }
 
 export function companyMatchesSuppression(
-  rows: ReadonlyArray<{ type: string; value: string }>,
+  rows: ReadonlyArray<{ type: string; value: string; revokedAt?: Date | string | null }>,
   company: { domain?: string | null; name: string },
 ): boolean {
+  const activeRows = rows.filter((row) => !row.revokedAt);
   const domain = company.domain ? canonicalizeSuppressionValue('domain', company.domain) : null;
   const name = canonicalizeSuppressionValue('company_name', company.name);
   const domains = canonicalizeSuppressionValues(
     'domain',
-    rows.filter((row) => row.type === 'domain').map((row) => row.value),
+    activeRows.filter((row) => row.type === 'domain').map((row) => row.value),
   );
   const names = canonicalizeSuppressionValues(
     'company_name',
-    rows.filter((row) => row.type === 'company_name').map((row) => row.value),
+    activeRows.filter((row) => row.type === 'company_name').map((row) => row.value),
   );
   return (!!domain && domains.has(domain)) || (!!name && names.has(name));
 }

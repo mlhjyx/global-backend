@@ -3856,7 +3856,7 @@
     },
     "/api/v1/outreach/dnc/check": {
       "post": {
-        "description": "任一命中即 suppressed=true；调用方必须 fail closed。返回规范化邮箱的 SHA-256 与命中来源，不回传明文。",
+        "description": "任一命中即 suppressed=true；调用方必须 fail closed。只计入未撤回的本空间禁联与平台硬退信（hard_bounce/bounce）；返回规范化邮箱的 SHA-256 与命中原因，不回传明文。",
         "operationId": "OutreachDncController_check_v1",
         "parameters": [],
         "requestBody": {
@@ -3906,7 +3906,7 @@
             "bearer": []
           }
         ],
-        "summary": "检查邮箱是否命中租户禁联、租户制裁隔离或平台全局抑制",
+        "summary": "检查邮箱是否命中本空间有效禁联、租户制裁隔离或平台全局硬退信",
         "tags": [
           "Outreach"
         ],
@@ -3917,7 +3917,7 @@
     },
     "/api/v1/outreach/dnc/suppress": {
       "post": {
-        "description": "服务间端点（gain-saas 控制面，x-service-token）。规范化邮箱后只存带 pepper HMAC-SHA256；同一邮箱重复写入幂等。调用方必须已确认退订/投诉事实。",
+        "description": "服务间端点（gain-saas 控制面，x-service-token）。仅接受硬退信（hard_bounce / bounce）；退订与投诉请写入本空间端点 /outreach/dnc/workspace/suppress-service。规范化邮箱后只存带 pepper HMAC-SHA256，重复写入幂等。",
         "operationId": "OutreachDncController_suppress_v1",
         "parameters": [
           {
@@ -3968,9 +3968,682 @@
             }
           }
         },
-        "summary": "写入平台级外联抑制（退订/投诉/退信）",
+        "summary": "写入平台级硬退信抑制（仅 hard_bounce / bounce，跨空间共享）",
         "tags": [
           "Outreach"
+        ]
+      }
+    },
+    "/api/v1/outreach/dnc/workspace/suppress": {
+      "post": {
+        "description": "在本空间写入或重新启用 email / phone / whatsapp 禁联，记录当前操作人与时间。recipient_request（对方要求不再联系）支持误点后软撤回；unsubscribe_link / unsubscribe / complaint 默认不可撤回。不隐藏或删除已收录的联系人与渠道。",
+        "operationId": "OutreachDncController_suppressWorkspace_v1",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuppressWorkspaceChannelDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "suppression"
+                      ],
+                      "properties": {
+                        "suppression": {
+                          "type": "object",
+                          "required": [
+                            "id",
+                            "type",
+                            "value",
+                            "reason",
+                            "protectionClass",
+                            "actorId",
+                            "createdAt",
+                            "updatedAt",
+                            "suppressedAt",
+                            "revokedAt",
+                            "revokedBy",
+                            "active",
+                            "revocable"
+                          ],
+                          "properties": {
+                            "id": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "type": {
+                              "type": "string",
+                              "enum": [
+                                "email",
+                                "phone",
+                                "whatsapp"
+                              ]
+                            },
+                            "value": {
+                              "type": "string"
+                            },
+                            "reason": {
+                              "type": "string"
+                            },
+                            "protectionClass": {
+                              "type": "string",
+                              "enum": [
+                                "PREFERENCE",
+                                "LEGAL"
+                              ]
+                            },
+                            "actorId": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "createdAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "updatedAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "suppressedAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "revokedAt": {
+                              "type": "string",
+                              "format": "date-time",
+                              "nullable": true
+                            },
+                            "revokedBy": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "active": {
+                              "type": "boolean"
+                            },
+                            "revocable": {
+                              "type": "boolean"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "写入本空间渠道禁联（email / phone / whatsapp，只拦发信和联系）",
+        "tags": [
+          "Outreach"
+        ],
+        "x-required-scopes": [
+          "compliance:manage"
+        ]
+      }
+    },
+    "/api/v1/outreach/dnc/workspace/suppress-service": {
+      "post": {
+        "description": "服务间端点（gain-saas 控制面，x-service-token）：将退订链接（unsubscribe_link / unsubscribe）或投诉（complaint）写入对应工作空间，不跨客户共享。",
+        "operationId": "OutreachDncController_suppressWorkspaceByService_v1",
+        "parameters": [
+          {
+            "name": "x-service-token",
+            "in": "header",
+            "description": "gain-saas 控制面服务令牌（env OUTREACH_INTERNAL_SERVICE_TOKEN）",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SuppressWorkspaceChannelServiceDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "suppression"
+                      ],
+                      "properties": {
+                        "suppression": {
+                          "type": "object",
+                          "required": [
+                            "id",
+                            "type",
+                            "value",
+                            "reason",
+                            "protectionClass",
+                            "actorId",
+                            "createdAt",
+                            "updatedAt",
+                            "suppressedAt",
+                            "revokedAt",
+                            "revokedBy",
+                            "active",
+                            "revocable"
+                          ],
+                          "properties": {
+                            "id": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "type": {
+                              "type": "string",
+                              "enum": [
+                                "email",
+                                "phone",
+                                "whatsapp"
+                              ]
+                            },
+                            "value": {
+                              "type": "string"
+                            },
+                            "reason": {
+                              "type": "string"
+                            },
+                            "protectionClass": {
+                              "type": "string",
+                              "enum": [
+                                "PREFERENCE",
+                                "LEGAL"
+                              ]
+                            },
+                            "actorId": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "createdAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "updatedAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "suppressedAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "revokedAt": {
+                              "type": "string",
+                              "format": "date-time",
+                              "nullable": true
+                            },
+                            "revokedBy": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "active": {
+                              "type": "boolean"
+                            },
+                            "revocable": {
+                              "type": "boolean"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "summary": "服务间写入本空间渠道禁联（供退订链接与外部事件同步至指定空间）",
+        "tags": [
+          "Outreach"
+        ]
+      }
+    },
+    "/api/v1/outreach/dnc/workspace/revoke": {
+      "post": {
+        "description": "记录 revoked_at 与 revoked_by，不物理删除行；撤回后该渠道在本空间恢复可发信/联系。对 unsubscribe_link、unsubscribe、complaint、hard_bounce、bounce 或 LEGAL 记录返回 409。",
+        "operationId": "OutreachDncController_revokeWorkspace_v1",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RevokeWorkspaceChannelDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "revoked",
+                        "alreadyRevoked",
+                        "suppression"
+                      ],
+                      "properties": {
+                        "revoked": {
+                          "type": "boolean"
+                        },
+                        "alreadyRevoked": {
+                          "type": "boolean"
+                        },
+                        "suppression": {
+                          "type": "object",
+                          "required": [
+                            "id",
+                            "type",
+                            "value",
+                            "reason",
+                            "protectionClass",
+                            "actorId",
+                            "createdAt",
+                            "updatedAt",
+                            "suppressedAt",
+                            "revokedAt",
+                            "revokedBy",
+                            "active",
+                            "revocable"
+                          ],
+                          "properties": {
+                            "id": {
+                              "type": "string",
+                              "format": "uuid"
+                            },
+                            "type": {
+                              "type": "string",
+                              "enum": [
+                                "email",
+                                "phone",
+                                "whatsapp"
+                              ]
+                            },
+                            "value": {
+                              "type": "string"
+                            },
+                            "reason": {
+                              "type": "string"
+                            },
+                            "protectionClass": {
+                              "type": "string",
+                              "enum": [
+                                "PREFERENCE",
+                                "LEGAL"
+                              ]
+                            },
+                            "actorId": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "createdAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "updatedAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "suppressedAt": {
+                              "type": "string",
+                              "format": "date-time"
+                            },
+                            "revokedAt": {
+                              "type": "string",
+                              "format": "date-time",
+                              "nullable": true
+                            },
+                            "revokedBy": {
+                              "type": "string",
+                              "nullable": true
+                            },
+                            "active": {
+                              "type": "boolean"
+                            },
+                            "revocable": {
+                              "type": "boolean"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "软撤回本空间渠道禁联（仅允许撤回 recipient_request）",
+        "tags": [
+          "Outreach"
+        ],
+        "x-required-scopes": [
+          "compliance:manage"
+        ]
+      }
+    },
+    "/api/v1/outreach/dnc/workspace/suppressions": {
+      "get": {
+        "description": "返回当前空间的禁联状态，含原因、操作人、时间、撤回信息与是否允许撤回（revocable）。默认仅返回未撤回记录。",
+        "operationId": "OutreachDncController_listWorkspaceSuppressions_v1",
+        "parameters": [
+          {
+            "name": "type",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "enum": [
+                "email",
+                "phone",
+                "whatsapp"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "name": "includeRevoked",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "type": "boolean",
+              "default": false
+            }
+          },
+          {
+            "name": "limit",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "default": 100,
+              "maximum": 500
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "suppressions"
+                      ],
+                      "properties": {
+                        "suppressions": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "id",
+                              "type",
+                              "value",
+                              "reason",
+                              "protectionClass",
+                              "actorId",
+                              "createdAt",
+                              "updatedAt",
+                              "suppressedAt",
+                              "revokedAt",
+                              "revokedBy",
+                              "active",
+                              "revocable"
+                            ],
+                            "properties": {
+                              "id": {
+                                "type": "string",
+                                "format": "uuid"
+                              },
+                              "type": {
+                                "type": "string",
+                                "enum": [
+                                  "email",
+                                  "phone",
+                                  "whatsapp"
+                                ]
+                              },
+                              "value": {
+                                "type": "string"
+                              },
+                              "reason": {
+                                "type": "string"
+                              },
+                              "protectionClass": {
+                                "type": "string",
+                                "enum": [
+                                  "PREFERENCE",
+                                  "LEGAL"
+                                ]
+                              },
+                              "actorId": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "createdAt": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "updatedAt": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "suppressedAt": {
+                                "type": "string",
+                                "format": "date-time"
+                              },
+                              "revokedAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "nullable": true
+                              },
+                              "revokedBy": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "active": {
+                                "type": "boolean"
+                              },
+                              "revocable": {
+                                "type": "boolean"
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "查询当前空间的渠道禁联记录（email / phone / whatsapp）",
+        "tags": [
+          "Outreach"
+        ],
+        "x-required-scopes": [
+          "compliance:manage"
+        ]
+      }
+    },
+    "/api/v1/outreach/dnc/workspace/check-channels": {
+      "post": {
+        "description": "检查本空间有效禁联（email / phone / whatsapp）、未清制裁命中（email）与平台全局硬退信（email），返回禁联原因、操作人、时间与可否撤回。",
+        "operationId": "OutreachDncController_checkChannels_v1",
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CheckWorkspaceChannelsDto"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "results"
+                      ],
+                      "properties": {
+                        "results": {
+                          "type": "array",
+                          "items": {
+                            "type": "object",
+                            "required": [
+                              "type",
+                              "valueHash",
+                              "suppressed",
+                              "reasons",
+                              "reason",
+                              "actorId",
+                              "suppressedAt",
+                              "revocable",
+                              "scope"
+                            ],
+                            "properties": {
+                              "type": {
+                                "type": "string",
+                                "enum": [
+                                  "email",
+                                  "phone",
+                                  "whatsapp"
+                                ]
+                              },
+                              "valueHash": {
+                                "type": "string"
+                              },
+                              "suppressed": {
+                                "type": "boolean"
+                              },
+                              "reasons": {
+                                "type": "array",
+                                "items": {
+                                  "type": "string"
+                                }
+                              },
+                              "reason": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "actorId": {
+                                "type": "string",
+                                "nullable": true
+                              },
+                              "suppressedAt": {
+                                "type": "string",
+                                "format": "date-time",
+                                "nullable": true
+                              },
+                              "revocable": {
+                                "type": "boolean"
+                              },
+                              "scope": {
+                                "type": "string",
+                                "enum": [
+                                  "workspace",
+                                  "global"
+                                ],
+                                "nullable": true
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "多通道外联前禁联检查（email / phone / whatsapp）",
+        "tags": [
+          "Outreach"
+        ],
+        "x-required-scopes": [
+          "compliance:manage"
         ]
       }
     },
@@ -4039,7 +4712,7 @@
     },
     "/api/v1/contact-points/{pointId}/bounce-events": {
       "post": {
-        "description": "服务间端点（gain-saas SMTP transport，x-service-token）：hard_bounce → 点置 INVALID 并写 suppression(email, bounce, PREFERENCE)；soft_bounce 同一地址累计第 3 次 → UNKNOWN 且 24h 后重验；complaint → 状态不变、confidence 归 0、证据 allowedActions 去 outreach、写 suppression(email, complaint, LEGAL)。每次回写落一行验证事件账（provider=smtp_transport）与 email.delivery 证据（无 PII）。messageId 复用返回 duplicate 且无副作用。非 email 点 409，点不存在/跨租户 404。",
+        "description": "服务间端点（gain-saas SMTP transport，x-service-token）：hard_bounce → 点置 INVALID、写本空间 suppression(email, hard_bounce, PREFERENCE) 并同步写平台全局硬退信表（跨空间生效）；soft_bounce 同一地址累计第 3 次 → UNKNOWN 且 24h 后重验；complaint → 状态不变、confidence 归 0、证据 allowedActions 去 outreach、仅写本空间 suppression(email, complaint, LEGAL)（不跨空间）。每次回写落一行验证事件账（provider=smtp_transport）与 email.delivery 证据（无 PII）。messageId 复用返回 duplicate 且无副作用。非 email 点 409，点不存在/跨租户 404。",
         "operationId": "ContactBounceController_record_v1",
         "parameters": [
           {
@@ -10414,7 +11087,7 @@
                               "items": {
                                 "type": "object",
                                 "additionalProperties": true,
-                                "description": "CanonicalContact（联系人 + 联系方式 + 推测姓名待核标识）",
+                                "description": "CanonicalContact（联系人 + 联系方式 + 推测姓名待核标识 + 当前空间禁联状态）",
                                 "properties": {
                                   "id": {
                                     "type": "string",
@@ -10426,6 +11099,95 @@
                                   "nameDerivedPendingReview": {
                                     "type": "boolean",
                                     "description": "为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。"
+                                  },
+                                  "suppression": {
+                                    "type": "object",
+                                    "required": [
+                                      "suppressed",
+                                      "reason",
+                                      "actorId",
+                                      "suppressedAt",
+                                      "revocable",
+                                      "scope"
+                                    ],
+                                    "properties": {
+                                      "suppressed": {
+                                        "type": "boolean"
+                                      },
+                                      "reason": {
+                                        "type": "string",
+                                        "nullable": true
+                                      },
+                                      "actorId": {
+                                        "type": "string",
+                                        "nullable": true
+                                      },
+                                      "suppressedAt": {
+                                        "type": "string",
+                                        "format": "date-time",
+                                        "nullable": true
+                                      },
+                                      "revocable": {
+                                        "type": "boolean"
+                                      },
+                                      "scope": {
+                                        "type": "string",
+                                        "enum": [
+                                          "workspace",
+                                          "global"
+                                        ],
+                                        "nullable": true
+                                      }
+                                    }
+                                  },
+                                  "contactPoints": {
+                                    "type": "array",
+                                    "items": {
+                                      "type": "object",
+                                      "additionalProperties": true,
+                                      "properties": {
+                                        "suppression": {
+                                          "type": "object",
+                                          "required": [
+                                            "suppressed",
+                                            "reason",
+                                            "actorId",
+                                            "suppressedAt",
+                                            "revocable",
+                                            "scope"
+                                          ],
+                                          "properties": {
+                                            "suppressed": {
+                                              "type": "boolean"
+                                            },
+                                            "reason": {
+                                              "type": "string",
+                                              "nullable": true
+                                            },
+                                            "actorId": {
+                                              "type": "string",
+                                              "nullable": true
+                                            },
+                                            "suppressedAt": {
+                                              "type": "string",
+                                              "format": "date-time",
+                                              "nullable": true
+                                            },
+                                            "revocable": {
+                                              "type": "boolean"
+                                            },
+                                            "scope": {
+                                              "type": "string",
+                                              "enum": [
+                                                "workspace",
+                                                "global"
+                                              ],
+                                              "nullable": true
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
                                   }
                                 }
                               }
@@ -10512,7 +11274,7 @@
                           "items": {
                             "type": "object",
                             "additionalProperties": true,
-                            "description": "CanonicalContact（联系人 + 联系方式 + 推测姓名待核标识）",
+                            "description": "CanonicalContact（联系人 + 联系方式 + 推测姓名待核标识 + 当前空间禁联状态）",
                             "properties": {
                               "id": {
                                 "type": "string",
@@ -10524,6 +11286,95 @@
                               "nameDerivedPendingReview": {
                                 "type": "boolean",
                                 "description": "为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。"
+                              },
+                              "suppression": {
+                                "type": "object",
+                                "required": [
+                                  "suppressed",
+                                  "reason",
+                                  "actorId",
+                                  "suppressedAt",
+                                  "revocable",
+                                  "scope"
+                                ],
+                                "properties": {
+                                  "suppressed": {
+                                    "type": "boolean"
+                                  },
+                                  "reason": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "actorId": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "suppressedAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "nullable": true
+                                  },
+                                  "revocable": {
+                                    "type": "boolean"
+                                  },
+                                  "scope": {
+                                    "type": "string",
+                                    "enum": [
+                                      "workspace",
+                                      "global"
+                                    ],
+                                    "nullable": true
+                                  }
+                                }
+                              },
+                              "contactPoints": {
+                                "type": "array",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": true,
+                                  "properties": {
+                                    "suppression": {
+                                      "type": "object",
+                                      "required": [
+                                        "suppressed",
+                                        "reason",
+                                        "actorId",
+                                        "suppressedAt",
+                                        "revocable",
+                                        "scope"
+                                      ],
+                                      "properties": {
+                                        "suppressed": {
+                                          "type": "boolean"
+                                        },
+                                        "reason": {
+                                          "type": "string",
+                                          "nullable": true
+                                        },
+                                        "actorId": {
+                                          "type": "string",
+                                          "nullable": true
+                                        },
+                                        "suppressedAt": {
+                                          "type": "string",
+                                          "format": "date-time",
+                                          "nullable": true
+                                        },
+                                        "revocable": {
+                                          "type": "boolean"
+                                        },
+                                        "scope": {
+                                          "type": "string",
+                                          "enum": [
+                                            "workspace",
+                                            "global"
+                                          ],
+                                          "nullable": true
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
                               }
                             }
                           }
@@ -16195,6 +17046,46 @@
                               "source_url": {
                                 "type": "string",
                                 "nullable": true
+                              },
+                              "suppression": {
+                                "type": "object",
+                                "required": [
+                                  "suppressed",
+                                  "reason",
+                                  "actorId",
+                                  "suppressedAt",
+                                  "revocable",
+                                  "scope"
+                                ],
+                                "properties": {
+                                  "suppressed": {
+                                    "type": "boolean"
+                                  },
+                                  "reason": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "actorId": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "suppressedAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "nullable": true
+                                  },
+                                  "revocable": {
+                                    "type": "boolean"
+                                  },
+                                  "scope": {
+                                    "type": "string",
+                                    "enum": [
+                                      "workspace",
+                                      "global"
+                                    ],
+                                    "nullable": true
+                                  }
+                                }
                               }
                             }
                           }
@@ -16217,6 +17108,46 @@
                               },
                               "source": {
                                 "type": "string"
+                              },
+                              "suppression": {
+                                "type": "object",
+                                "required": [
+                                  "suppressed",
+                                  "reason",
+                                  "actorId",
+                                  "suppressedAt",
+                                  "revocable",
+                                  "scope"
+                                ],
+                                "properties": {
+                                  "suppressed": {
+                                    "type": "boolean"
+                                  },
+                                  "reason": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "actorId": {
+                                    "type": "string",
+                                    "nullable": true
+                                  },
+                                  "suppressedAt": {
+                                    "type": "string",
+                                    "format": "date-time",
+                                    "nullable": true
+                                  },
+                                  "revocable": {
+                                    "type": "boolean"
+                                  },
+                                  "scope": {
+                                    "type": "string",
+                                    "enum": [
+                                      "workspace",
+                                      "global"
+                                    ],
+                                    "nullable": true
+                                  }
+                                }
                               }
                             }
                           }
@@ -22942,22 +23873,20 @@
         "properties": {
           "email": {
             "type": "string",
-            "description": "需要平台级抑制的收件邮箱（服务端只落带 pepper HMAC-SHA256，不存明文）",
+            "description": "需要平台级硬退信抑制的收件邮箱（服务端只落带 pepper HMAC-SHA256，不存明文）",
             "maxLength": 320
           },
           "reason": {
             "type": "string",
             "enum": [
-              "unsubscribe",
-              "bounce",
-              "complaint",
-              "manual",
-              "legal"
-            ]
+              "hard_bounce",
+              "bounce"
+            ],
+            "description": "平台级全局抑制仅接受硬退信（hard_bounce / bounce）；退订与投诉只写本空间"
           },
           "source": {
             "type": "string",
-            "description": "抑制来源（如 gain-saas:unsubscribe）",
+            "description": "抑制来源（如 gain-saas:hard_bounce）",
             "maxLength": 64
           }
         },
@@ -22965,6 +23894,146 @@
           "email",
           "reason",
           "source"
+        ]
+      },
+      "SuppressWorkspaceChannelDto": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "email",
+              "phone",
+              "whatsapp"
+            ],
+            "description": "渠道类型：email / phone / whatsapp"
+          },
+          "value": {
+            "type": "string",
+            "description": "渠道值（邮箱地址、E.164 电话或 WhatsApp 号码/链接）",
+            "maxLength": 320
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "recipient_request",
+              "unsubscribe_link",
+              "unsubscribe",
+              "complaint"
+            ],
+            "description": "原因：recipient_request（客户手动标记「对方要求不再联系」，允许撤回）；unsubscribe_link / unsubscribe / complaint 默认不可撤回"
+          }
+        },
+        "required": [
+          "type",
+          "value",
+          "reason"
+        ]
+      },
+      "SuppressWorkspaceChannelServiceDto": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "email",
+              "phone",
+              "whatsapp"
+            ],
+            "description": "渠道类型：email / phone / whatsapp"
+          },
+          "value": {
+            "type": "string",
+            "description": "渠道值（邮箱地址、E.164 电话或 WhatsApp 号码/链接）",
+            "maxLength": 320
+          },
+          "reason": {
+            "type": "string",
+            "enum": [
+              "recipient_request",
+              "unsubscribe_link",
+              "unsubscribe",
+              "complaint"
+            ],
+            "description": "原因：recipient_request（客户手动标记「对方要求不再联系」，允许撤回）；unsubscribe_link / unsubscribe / complaint 默认不可撤回"
+          },
+          "workspaceId": {
+            "type": "string",
+            "format": "uuid",
+            "description": "目标工作空间 ID（服务令牌端点显式传入）"
+          },
+          "actorId": {
+            "type": "string",
+            "description": "操作来源/操作人标识（缺省为 gain-saas:unsubscribe）",
+            "maxLength": 256
+          }
+        },
+        "required": [
+          "type",
+          "value",
+          "reason",
+          "workspaceId"
+        ]
+      },
+      "RevokeWorkspaceChannelDto": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "email",
+              "phone",
+              "whatsapp"
+            ],
+            "description": "渠道类型：email / phone / whatsapp"
+          },
+          "value": {
+            "type": "string",
+            "description": "待撤回的渠道值（仅允许撤回 recipient_request）",
+            "maxLength": 320
+          }
+        },
+        "required": [
+          "type",
+          "value"
+        ]
+      },
+      "CheckChannelItemDto": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "email",
+              "phone",
+              "whatsapp"
+            ]
+          },
+          "value": {
+            "type": "string",
+            "maxLength": 320,
+            "description": "邮箱地址或 E.164 电话/WhatsApp 号码"
+          }
+        },
+        "required": [
+          "type",
+          "value"
+        ]
+      },
+      "CheckWorkspaceChannelsDto": {
+        "type": "object",
+        "properties": {
+          "channels": {
+            "maxItems": 50,
+            "description": "待检查的多通道联系方式（email / phone / whatsapp，≤50）",
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CheckChannelItemDto"
+            }
+          }
+        },
+        "required": [
+          "channels"
         ]
       },
       "CheckContactEligibilityDto": {

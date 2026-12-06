@@ -21,6 +21,7 @@ import { buildLeadPackage, type LeadPackage } from './lead-package';
 import { loadCompanyOverviewPublication } from '../discovery/website-profile/company-overview';
 import { companyChannelEventsEnabled } from './company-channel-delivery';
 import { loadLeadChannelViews } from './lead-channel-views';
+import { annotateContactsWithSuppression } from '../discovery/company-channels';
 import { loadCompanySignalsForLead } from '../signals/enrichment-signal-projection';
 import { isOutcomeReasonCode, isRejectReasonCode, REJECT_REASON_CODES } from './reason-codes';
 import { DataRightsService } from '../compliance/data-rights.service';
@@ -243,10 +244,13 @@ export class LeadService {
       const derivedPendingIds = company
         ? await loadEmailDerivedNamePendingContactIds(tx, company.contacts.map((contact) => contact.id))
         : new Set<string>();
+      const annotatedContacts = company
+        ? await annotateContactsWithSuppression(tx, company.contacts)
+        : [];
       const companyWithReviewFlags = company
         ? {
             ...company,
-            contacts: company.contacts.map((contact) => ({
+            contacts: annotatedContacts.map((contact) => ({
               ...contact,
               nameDerivedPendingReview: derivedPendingIds.has(contact.id),
             })),
@@ -636,8 +640,18 @@ export class LeadService {
         const suppressionRows = await tx.suppressionRecord.findMany({
           where: {
             type: { in: ['domain', 'company_name', 'email', 'phone', 'whatsapp'] },
+            revokedAt: null,
           },
-          select: { type: true, value: true },
+          select: {
+            type: true,
+            value: true,
+            reason: true,
+            protectionClass: true,
+            actorId: true,
+            createdAt: true,
+            updatedAt: true,
+            revokedAt: true,
+          },
         });
         const matchedSuppression = companyMatchesSuppression(suppressionRows, company);
         if (matchedSuppression && company.status !== 'SUPPRESSED') {
@@ -646,14 +660,11 @@ export class LeadService {
             data: { status: 'SUPPRESSED', version: { increment: 1 } },
           });
         }
-        const suppressedEmails = canonicalizeSuppressionValues(
-          'email',
-          suppressionRows.filter((row) => row.type === 'email').map((row) => row.value),
-        );
         const suppressedDomains = canonicalizeSuppressionValues(
           'domain',
           suppressionRows.filter((row) => row.type === 'domain').map((row) => row.value),
         );
+        // 本空间单邮箱/电话/WhatsApp 禁联只拦发信和联系，不踢出联系人也不阻断线索采纳；仍拦域名级禁联。
         const suppressedContactIds = new Set(
           company.contacts
             .filter((contact) => {
@@ -661,9 +672,7 @@ export class LeadService {
                 if (point.type !== 'email') return false;
                 const email = canonicalizeSuppressionValue('email', point.value);
                 const emailDomain = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
-                return (
-                  !!email && (suppressedEmails.has(email) || (!!emailDomain && suppressedDomains.has(emailDomain)))
-                );
+                return !!email && !!emailDomain && suppressedDomains.has(emailDomain);
               });
             })
             .map((contact) => contact.id),

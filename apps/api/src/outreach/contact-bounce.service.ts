@@ -1,8 +1,12 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable, NotFoundException, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
-import { canonicalizeSuppressionValue } from '../discovery/suppression-value';
+import {
+  canonicalizeSuppressionValue,
+  isWorkspaceSuppressionRevocable,
+} from '../discovery/suppression-value';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
+import { OutreachDncService } from './outreach-dnc.service';
 import {
   buildVerificationRequestHash,
   recordContactPointVerificationEvent,
@@ -64,7 +68,10 @@ function invalid(code: string, message: string): never {
 export class ContactBounceService {
   private clock: () => Date = () => new Date();
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly dnc?: OutreachDncService,
+  ) {}
 
   /** 测试注入时钟（不走构造参数——Nest 会把函数类型当 provider 解析）。 */
   withClock(clock: () => Date): this {
@@ -89,7 +96,8 @@ export class ContactBounceService {
     }
     const attemptedAt = this.clock();
 
-    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+    let hardBounceEmailToGlobalize: string | null = null;
+    const outcome = await this.prisma.withWorkspace(workspaceId, async (tx): Promise<ContactBounceOutcome> => {
       const point = await tx.contactPoint.findUnique({
         where: { id: pointId },
         select: {
@@ -125,10 +133,15 @@ export class ContactBounceService {
         actorId: 'gain-saas:smtp_transport',
         requestHash,
       });
-      if (event.duplicate) return { action: 'duplicate', duplicate: true };
+      const canonicalEmail = canonicalizeSuppressionValue('email', point.value);
+      if (event.duplicate) {
+        if (input.event === 'hard_bounce' && canonicalEmail) {
+          hardBounceEmailToGlobalize = canonicalEmail;
+        }
+        return { action: 'duplicate', duplicate: true };
+      }
 
       const current: EmailVerificationState = point.verificationState as EmailVerificationState;
-      const canonicalEmail = canonicalizeSuppressionValue('email', point.value);
       let action: ContactBounceOutcome['action'];
       let resultingState: EmailVerificationState = current;
       let resultingConfidence = confidenceForState(current);
@@ -198,25 +211,61 @@ export class ContactBounceService {
         action = 'suppressed';
       }
 
-      // 抑制（append-only 事实）：hard_bounce=PREFERENCE（可提升/可释放），complaint=LEGAL。
-      // 同一事务内先锁租户抑制策略（与人工抑制同一线性化点），再 upsert。
+      // 抑制（只拦发信，不拦收录/显示）：
+      //  - hard_bounce：写本空间（hard_bounce, PREFERENCE, 不可撤回）+ 事务提交后同步写平台全局硬退信表；
+      //  - complaint：只写本空间（complaint, LEGAL, 不可撤回），绝不写平台全局表。
+      // 同一事务内先锁租户抑制策略（与人工抑制同一线性化点），再处理已存在记录（含 recipient_request 单向升级）。
       if (input.event === 'hard_bounce' || input.event === 'complaint') {
         if (canonicalEmail) {
           await lockWorkspaceSuppressionPolicy(tx, workspaceId);
-          const reason = input.event === 'hard_bounce' ? 'bounce' : 'complaint';
+          const reason = input.event === 'hard_bounce' ? 'hard_bounce' : 'complaint';
           const protectionClass = input.event === 'hard_bounce' ? 'PREFERENCE' : 'LEGAL';
-          await tx.suppressionRecord.upsert({
+          const actorId = 'gain-saas:smtp_transport';
+          const existingSuppression = await tx.suppressionRecord.findUnique({
             where: { workspaceId_type_value: { workspaceId, type: 'email', value: canonicalEmail } },
-            // 抑制事实不可变；重复写只允许把保护级别升到 LEGAL。
-            update: protectionClass === 'LEGAL' ? { protectionClass: 'LEGAL' } : {},
-            create: {
-              workspaceId,
-              type: 'email',
-              value: canonicalEmail,
-              reason,
-              protectionClass,
-            },
+            select: { id: true, type: true, reason: true, protectionClass: true },
           });
+          if (!existingSuppression) {
+            await tx.suppressionRecord.create({
+              data: {
+                workspaceId,
+                type: 'email',
+                value: canonicalEmail,
+                reason,
+                protectionClass,
+                actorId,
+                updatedAt: attemptedAt,
+                revokedAt: null,
+                revokedBy: null,
+              },
+            });
+          } else if (existingSuppression.protectionClass !== 'LEGAL') {
+            if (isWorkspaceSuppressionRevocable(existingSuppression)) {
+              await tx.suppressionRecord.update({
+                where: { id: existingSuppression.id },
+                data: {
+                  reason,
+                  protectionClass,
+                  actorId,
+                  updatedAt: attemptedAt,
+                  revokedAt: null,
+                  revokedBy: null,
+                },
+              });
+            } else if (protectionClass === 'LEGAL') {
+              await tx.suppressionRecord.update({
+                where: { id: existingSuppression.id },
+                data: {
+                  protectionClass: 'LEGAL',
+                  actorId,
+                  updatedAt: attemptedAt,
+                },
+              });
+            }
+          }
+          if (input.event === 'hard_bounce') {
+            hardBounceEmailToGlobalize = canonicalEmail;
+          }
         }
       }
 
@@ -248,5 +297,14 @@ export class ContactBounceService {
 
       return { action, duplicate: false };
     });
+
+    if (hardBounceEmailToGlobalize && this.dnc) {
+      await this.dnc.suppressGlobal({
+        email: hardBounceEmailToGlobalize,
+        reason: 'hard_bounce',
+        source: 'engine:smtp_hard_bounce',
+      });
+    }
+    return outcome;
   }
 }

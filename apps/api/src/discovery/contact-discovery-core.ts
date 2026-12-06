@@ -26,6 +26,7 @@ import { assertContactDiscoveryAdapterFanout, assertContactDiscoveryResultBound 
 import { ContactDiscoveryContext, LawfulBasis, ProviderContactRecord } from './provider-contract';
 import { canonicalizeSuppressionValue, canonicalizeSuppressionValues, companyMatchesSuppression } from './suppression-value';
 import { upsertCompanyContactChannels, type CompanyChannelInput } from './company-contact-channel';
+import { annotateContactsWithSuppression } from './company-channels';
 import { backfillCompanyCountryFromChannels } from './jurisdiction-resolver';
 import { companyMayUseExternalProcessing } from './company-suppression-gate';
 import { BudgetOperationReplayError, type BudgetStore } from '../tools/budget-store';
@@ -178,22 +179,17 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
     suppressedEmails: input.suppressedEmails,
     lawfulBasis: input.lawfulBasis,
   });
-  // A1：公司级渠道在**同一事务**内落库；suppression 与联系人路径同纪律——按当前
-  // suppression_record 复读（email/domain 规范化后比对），命中即丢弃，不依赖抓取前快照。
+  // A1：公司级渠道在**同一事务**内落库；仅按公司/域名级 suppression 过滤（单邮箱禁联只拦发信，不拦收录）。
   // persist 已判定公司被抑制（SUPPRESSED / companyMatchesSuppression）时整批放弃——
   // 联系人被拒而渠道照写的空窗不存在。
   if (input.companyChannels?.length && res.suppressed !== true) {
     const suppressions = await tx.suppressionRecord.findMany({
-      where: { type: { in: ['email', 'domain'] } },
+      where: { type: 'domain', revokedAt: null },
       select: { type: true, value: true },
     });
-    const suppressedEmails = canonicalizeSuppressionValues(
-      'email',
-      suppressions.filter((s) => s.type === 'email').map((s) => s.value),
-    );
     const suppressedDomains = canonicalizeSuppressionValues(
       'domain',
-      suppressions.filter((s) => s.type === 'domain').map((s) => s.value),
+      suppressions.map((s) => s.value),
     );
     // 防御性上限：适配器不得在单事务里无界写入（装配器自身 cap=8）。
     const boundedChannels = input.companyChannels.slice(0, 32);
@@ -205,7 +201,7 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
     const channels = boundedChannels.filter((channel) => {
       if (channel.channel !== 'email') return true;
       const key = canonicalizeSuppressionValue('email', channel.value);
-      if (!key || suppressedEmails.has(key)) return false;
+      if (!key) return false;
       const at = key.lastIndexOf('@');
       const domain = at >= 0 ? key.slice(at + 1) : '';
       return !suppressedDomains.has(domain);
@@ -259,7 +255,8 @@ export async function readAndAuditContactDiscovery(
     tx,
     visibleContacts.map(contact => contact.id),
   );
-  return visibleContacts.map(contact => ({
+  const annotatedContacts = await annotateContactsWithSuppression(tx, visibleContacts);
+  return annotatedContacts.map(contact => ({
     ...contact,
     nameDerivedPendingReview: derivedPendingIds.has(contact.id),
   }));
@@ -339,7 +336,7 @@ async function discoverCompanyContacts(
         });
       await assertContactDiscoveryCompanyProvenance(tx, input.companyId);
       const companySuppressions = await tx.suppressionRecord.findMany({
-        where: { type: { in: ['domain', 'company_name'] } },
+        where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
         select: { type: true, value: true },
       });
       if (company.status === 'SUPPRESSED' || companyMatchesSuppression(companySuppressions, company)) {
@@ -360,10 +357,8 @@ async function discoverCompanyContacts(
           },
         });
       }
-      const suppressedEmails = canonicalizeSuppressionValues(
-        'email',
-        (await tx.suppressionRecord.findMany({ where: { type: 'email' } })).map((s) => s.value),
-      );
+      // 单邮箱禁联仅拦发信，不拦联系人发现、样本学习与入库。
+      const suppressedEmails = new Set<string>();
       let sellerCtx: ContactDiscoveryContext = { targetRoles: [...DEFAULT_TARGET_BUYING_ROLES] };
       if (typeof tx.icpDefinition?.findFirst === 'function') {
         const activeIcp = await tx.icpDefinition
