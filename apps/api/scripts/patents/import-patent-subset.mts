@@ -78,6 +78,7 @@ export interface ImportCliArgs {
   readonly allowPooledPort: boolean;
   readonly batchSize?: number;
   readonly dictCacheSize?: number;
+  readonly presortDir?: string | null;
 }
 
 function todayYyyymmddUtc(now: Date = new Date()): number {
@@ -143,6 +144,7 @@ export function parseImportArgs(argv: ReadonlyArray<string>): ImportCliArgs {
   let allowPooledPort = false;
   let batchSize = DEFAULT_LOAD_BATCH_SIZE;
   let dictCacheSize = DEFAULT_MAX_BOUNDED_DICT_ID_CACHE;
+  let presortDir: string | null = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -197,6 +199,12 @@ export function parseImportArgs(argv: ReadonlyArray<string>): ImportCliArgs {
         );
       }
       dictCacheSize = parsed;
+    } else if (arg === '--presort-dir') {
+      const raw = (argv[++i] ?? '').trim();
+      if (!raw) {
+        throw new Error('PATENT_IMPORT_INVALID_PRESORT_DIR: --presort-dir requires a directory path');
+      }
+      presortDir = resolve(raw);
     } else if (arg === '--allow-pooled-port') allowPooledPort = true;
     else if (arg === '--help' || arg === '-h') {
       console.log(`Usage: <node22.23.4+> --import tsx apps/api/scripts/patents/import-patent-subset.mts [options]
@@ -216,6 +224,7 @@ export function parseImportArgs(argv: ReadonlyArray<string>): ImportCliArgs {
   --destination-dataset <dataset>     Optional BigQuery dataset (must have defaultTableExpirationMs <= 7200000) for >10 GB results
   --batch-size <n>                    Rows per DB batch (default: ${DEFAULT_LOAD_BATCH_SIZE}, range: 50..10000)
   --dict-cache-size <n>               Max assignee_dict IDs kept in Node memory (default: ${DEFAULT_MAX_BOUNDED_DICT_ID_CACHE}, range: 1..10000000)
+  --presort-dir <dir>                 Optional temp directory to external-sort publication/citation_edge Parquet by PK before DB load
   --executed-by <id>                  Machine/operator identifier matching ^[a-z0-9_.:-]{1,64}$
   --export-assignee-sample <path>     Export 200 stratified real assignees JSONL after DB load`);
       process.exit(0);
@@ -254,6 +263,7 @@ export function parseImportArgs(argv: ReadonlyArray<string>): ImportCliArgs {
     allowPooledPort,
     batchSize,
     dictCacheSize,
+    presortDir,
   };
 }
 
@@ -774,13 +784,16 @@ export async function executeControlledPatentImport(
   }
 
   const ownDb = !deps?.db;
+  const resolvedDbUrl = ownDb
+    ? resolvePatentImportDatabaseUrl({
+        databaseUrlFile: args.databaseUrlFile,
+        allowPooledPort: args.allowPooledPort,
+      })
+    : null;
   const db =
     deps?.db ??
     new PrismaClient({
-      datasourceUrl: resolvePatentImportDatabaseUrl({
-        databaseUrlFile: args.databaseUrlFile,
-        allowPooledPort: args.allowPooledPort,
-      }),
+      datasourceUrl: resolvedDbUrl!,
     });
 
   const bq =
@@ -1271,6 +1284,7 @@ export async function executeControlledPatentImport(
     // 8. 本地 Parquet 快照分批入库（计费字节已在上方单目标 sync_run 行全部独立入账，此处设 0 防重复累计）
     const loadSummary = await loadSnapshotsIntoDatabase({
       db,
+      lockDatabaseUrl: resolvedDbUrl,
       mainSnapshotDir: mainDir,
       benchmarkSnapshotDir: existsSync(join(benchPermanentDir, 'SHA256SUMS'))
         ? benchPermanentDir
@@ -1290,6 +1304,7 @@ export async function executeControlledPatentImport(
       watermarkToDate: args.toDate,
       batchSize: args.batchSize ?? DEFAULT_LOAD_BATCH_SIZE,
       maxDictIdCacheSize: args.dictCacheSize ?? DEFAULT_MAX_BOUNDED_DICT_ID_CACHE,
+      presortTempDir: args.presortDir ?? null,
     });
 
     if (args.exportSamplePath) {

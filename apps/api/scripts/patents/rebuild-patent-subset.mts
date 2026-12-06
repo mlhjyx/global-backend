@@ -15,6 +15,7 @@ import { PrismaClient } from '@prisma/client';
 import {
   DEFAULT_LOAD_BATCH_SIZE,
   DEFAULT_MAX_BOUNDED_DICT_ID_CACHE,
+  inspectSnapshotOrder,
   loadSnapshotsIntoDatabase,
   resolvePatentImportDatabaseUrl,
   sanitizeExecutedBy,
@@ -29,6 +30,9 @@ export interface RebuildCliArgs {
   readonly executedBy: string;
   readonly batchSize: number;
   readonly dictCacheSize?: number;
+  readonly presortDir?: string | null;
+  readonly checkOrderOnly?: boolean;
+  readonly checkOrderRows?: number;
   readonly databaseUrlFile: string | null;
   readonly allowPooledPort: boolean;
 }
@@ -74,6 +78,9 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
   let executedBy = 'parquet-rebuild-cli';
   let batchSize = DEFAULT_LOAD_BATCH_SIZE;
   let dictCacheSize = DEFAULT_MAX_BOUNDED_DICT_ID_CACHE;
+  let presortDir: string | null = null;
+  let checkOrderOnly = false;
+  let checkOrderRows = 500_000;
   let databaseUrlFile: string | null =
     process.env.PATENT_IMPORT_DATABASE_URL_FILE?.trim() || null;
   let allowPooledPort = false;
@@ -103,6 +110,23 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
         );
       }
       dictCacheSize = parsed;
+    } else if (arg === '--presort-dir') {
+      const raw = (argv[++i] ?? '').trim();
+      if (!raw) {
+        throw new Error('PATENT_REBUILD_INVALID_PRESORT_DIR: --presort-dir requires a directory path');
+      }
+      presortDir = resolve(raw);
+    } else if (arg === '--check-order') {
+      checkOrderOnly = true;
+    } else if (arg === '--check-order-rows') {
+      const raw = argv[++i] ?? '';
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed < 100 || parsed > 20_000_000) {
+        throw new Error(
+          `PATENT_REBUILD_INVALID_CHECK_ORDER_ROWS: --check-order-rows must be an integer between 100 and 20000000, got "${raw}"`,
+        );
+      }
+      checkOrderRows = parsed;
     } else if (arg === '--database-url-file') databaseUrlFile = resolve(argv[++i]!);
     else if (arg === '--database-url' || arg.startsWith('--database-url=')) {
       throw new Error(
@@ -119,6 +143,9 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
   --benchmark-dir <dir>            Permanent 2017-2021 benchmark_anchor snapshot directory override
   --batch-size <n>                 Rows per DB batch (default: ${DEFAULT_LOAD_BATCH_SIZE}, range: 50..10000)
   --dict-cache-size <n>            Max assignee_dict IDs kept in Node memory (default: ${DEFAULT_MAX_BOUNDED_DICT_ID_CACHE}, range: 1..10000000)
+  --presort-dir <dir>              Optional temp directory to external-sort publication/citation_edge Parquet by PK before DB load
+  --check-order                    Read-only sample of Parquet PK ordering (no DB connection), then exit
+  --check-order-rows <n>           Max rows per table to sample for --check-order (default: 500000)
   --executed-by <id>               Operator/script identifier (default: parquet-rebuild-cli)`);
       process.exit(0);
     } else {
@@ -134,11 +161,13 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
     );
   }
 
-  const mainMeta = readSnapshotManifestMeta(resolvedMainDir);
-  if (mainMeta.kind !== 'full') {
-    throw new Error(
-      `PATENT_REBUILD_NON_FULL_SNAPSHOT_REFUSED: snapshot "${resolvedMainDir}" has kind=${mainMeta.kind ?? 'missing'}; rebuild requires kind=full`,
-    );
+  if (!checkOrderOnly) {
+    const mainMeta = readSnapshotManifestMeta(resolvedMainDir);
+    if (mainMeta.kind !== 'full') {
+      throw new Error(
+        `PATENT_REBUILD_NON_FULL_SNAPSHOT_REFUSED: snapshot "${resolvedMainDir}" has kind=${mainMeta.kind ?? 'missing'}; rebuild requires kind=full`,
+      );
+    }
   }
 
   const inferredBenchDir =
@@ -155,6 +184,9 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
     executedBy: sanitizeExecutedBy(executedBy),
     batchSize,
     dictCacheSize,
+    presortDir,
+    checkOrderOnly,
+    checkOrderRows,
     databaseUrlFile,
     allowPooledPort,
   };
@@ -165,13 +197,16 @@ export async function executeParquetRebuild(
   deps?: { db?: PrismaClient },
 ): Promise<LoadSnapshotsSummary> {
   const ownDb = !deps?.db;
+  const resolvedDbUrl = ownDb
+    ? resolvePatentImportDatabaseUrl({
+        databaseUrlFile: args.databaseUrlFile,
+        allowPooledPort: args.allowPooledPort,
+      })
+    : null;
   const db =
     deps?.db ??
     new PrismaClient({
-      datasourceUrl: resolvePatentImportDatabaseUrl({
-        databaseUrlFile: args.databaseUrlFile,
-        allowPooledPort: args.allowPooledPort,
-      }),
+      datasourceUrl: resolvedDbUrl!,
     });
 
   try {
@@ -184,6 +219,7 @@ export async function executeParquetRebuild(
 
     return await loadSnapshotsIntoDatabase({
       db,
+      lockDatabaseUrl: resolvedDbUrl,
       mainSnapshotDir: args.snapshotDir,
       benchmarkSnapshotDir: args.benchmarkSnapshotDir,
       snapshotTag: args.snapshotTag,
@@ -198,6 +234,7 @@ export async function executeParquetRebuild(
       bytesBilled: 0n,
       batchSize: args.batchSize,
       maxDictIdCacheSize: args.dictCacheSize ?? DEFAULT_MAX_BOUNDED_DICT_ID_CACHE,
+      presortTempDir: args.presortDir ?? null,
     });
   } finally {
     if (ownDb) {
@@ -211,6 +248,11 @@ const isMainModule =
 
 if (isMainModule) {
   const cliArgs = parseRebuildArgs(process.argv.slice(2));
+  if (cliArgs.checkOrderOnly) {
+    const report = inspectSnapshotOrder(cliArgs.snapshotDir, cliArgs.checkOrderRows ?? 500_000);
+    console.log(JSON.stringify({ event: 'patent_snapshot_order_check', ...report }, null, 2));
+    process.exit(0);
+  }
   executeParquetRebuild(cliArgs)
     .then((summary) => {
       console.log(

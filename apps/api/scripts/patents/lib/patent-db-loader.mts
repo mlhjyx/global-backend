@@ -11,7 +11,7 @@
  *     `sync_run(status='SUCCEEDED', data_ready=true)`（附完整水位线）。
  */
 
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { Prisma, PrismaClient } from '@prisma/client';
 import {
@@ -31,11 +31,18 @@ import {
   type ShellPenetrationAssigneeInput,
 } from '../../../src/patents/patent-name-normalizer';
 import {
+  ParquetFileWriter,
   readParquetRowGroups,
   readSnapshotManifestMeta,
   verifySnapshotManifest,
+  type ParquetColumnSpec,
+  type ParquetRow,
 } from './patent-parquet.mts';
-import { currentBillingMonth } from './patent-sql-queries.mts';
+import {
+  CITATION_EDGE_PARQUET_SCHEMA,
+  PUBLICATION_PARQUET_SCHEMA,
+  currentBillingMonth,
+} from './patent-sql-queries.mts';
 
 const FORBIDDEN_IMPORT_ROLES = new Set<string>([
   'app_user',
@@ -54,12 +61,17 @@ const FORBIDDEN_IMPORT_ROLES = new Set<string>([
 
 export const DEFAULT_MAX_BOUNDED_DICT_ID_CACHE = 3_000_000;
 export const DEFAULT_LOAD_BATCH_SIZE = 2_000;
+export const PATENT_IMPORT_ADVISORY_LOCK_NS = 0x50415445; // 'PATE' (1346458693)
+export const PATENT_IMPORT_ADVISORY_LOCK_ID = 0x4c4f4144; // 'LOAD' (1280262468)
 const DEFERRED_INDEX_MANIFEST_TAG = '[deferred-index-manifest-v1] ';
 const DEFERRED_AUTOVACUUM_MANIFEST_TAG = '[deferred-autovacuum-manifest-v1] ';
+const SAFE_PG_BOOL_RELOPT_RE = /^[a-z0-9]+$/iu;
 const STEP7_CANDIDATE_PAGE_SIZE = 500;
 const HEARTBEAT_MIN_INTERVAL_MS = 30_000;
 const PROGRESS_LOG_MIN_INTERVAL_MS = 15_000;
 const DEFAULT_PROGRESS_LOG_EVERY_BATCHES = 20;
+const DEFAULT_PRESORT_PUB_RUN_ROWS = 250_000;
+const DEFAULT_PRESORT_EDGE_RUN_ROWS = 1_500_000;
 
 const MANAGED_PATENT_DATA_TABLE_LIST = [
   'assignee_dict',
@@ -97,8 +109,10 @@ interface DeferredIndexManifest {
 
 interface CapturedTableAutovacuumSetting {
   readonly tablename: ManagedPatentDataTable;
-  readonly autovacuumEnabled: 'true' | 'false' | null;
-  readonly toastAutovacuumEnabled: 'true' | 'false' | null;
+  readonly autovacuumEnabled: boolean | null;
+  readonly autovacuumRawValue?: string | null;
+  readonly toastAutovacuumEnabled: boolean | null;
+  readonly toastAutovacuumRawValue?: string | null;
 }
 
 interface DeferredAutovacuumManifest {
@@ -107,6 +121,497 @@ interface DeferredAutovacuumManifest {
   readonly restored: boolean;
   readonly tables: ReadonlyArray<CapturedTableAutovacuumSetting>;
   readonly unrestoredTables?: ReadonlyArray<string>;
+}
+
+export interface SnapshotTableOrderStats {
+  readonly filesScanned: number;
+  readonly rowsSampled: number;
+  readonly distinctTransitions: number;
+  readonly inversions: number;
+  readonly inversionRate: number;
+  readonly prefixSwitches: number;
+  readonly prefixSwitchRate: number;
+  readonly verdict: 'ordered' | 'partially_clustered' | 'shuffled' | 'insufficient_data';
+}
+
+export interface SnapshotOrderInspectionReport {
+  readonly snapshotDir: string;
+  readonly maxRowsPerTable: number;
+  readonly publication: SnapshotTableOrderStats;
+  readonly citationEdgeByCiting: SnapshotTableOrderStats;
+  readonly citationEdgeByPair: SnapshotTableOrderStats;
+  readonly recommendPresort: boolean;
+}
+
+function finalizeOrderStats(
+  filesScanned: number,
+  rowsSampled: number,
+  distinctTransitions: number,
+  inversions: number,
+  prefixSwitches: number,
+): SnapshotTableOrderStats {
+  if (distinctTransitions < 10) {
+    return {
+      filesScanned,
+      rowsSampled,
+      distinctTransitions,
+      inversions,
+      inversionRate: 0,
+      prefixSwitches,
+      prefixSwitchRate: 0,
+      verdict: 'insufficient_data',
+    };
+  }
+  const inversionRate = Number((inversions / distinctTransitions).toFixed(4));
+  const prefixSwitchRate = Number((prefixSwitches / distinctTransitions).toFixed(4));
+  const verdict =
+    inversionRate < 0.05
+      ? 'ordered'
+      : inversionRate < 0.25
+        ? 'partially_clustered'
+        : 'shuffled';
+  return {
+    filesScanned,
+    rowsSampled,
+    distinctTransitions,
+    inversions,
+    inversionRate,
+    prefixSwitches,
+    prefixSwitchRate,
+    verdict,
+  };
+}
+
+/**
+ * 离线只读抽样检查 Parquet 快照的主键顺序局部性（不连接数据库、不调用 BigQuery）。
+ * 对 publication-*.parquet 与 citation_edge-*.parquet 各读取前 maxRowsPerTable 行，
+ * 统计相邻不同键发生逆序（key < prevKey）与国别前缀切换的比例，用于决定是否开启 `--presort-dir`。
+ */
+export function inspectSnapshotOrder(
+  mainSnapshotDir: string,
+  maxRowsPerTable = 500_000,
+): SnapshotOrderInspectionReport {
+  const verifiedFiles = verifySnapshotManifest(mainSnapshotDir, {
+    requireMainTables: true,
+    requireKindFull: false,
+  });
+  const pubFiles = verifiedFiles
+    .filter((f) => f.startsWith('publication') && f.endsWith('.parquet'))
+    .map((f) => join(mainSnapshotDir, f));
+  const citFiles = verifiedFiles
+    .filter((f) => f.startsWith('citation_edge') && f.endsWith('.parquet'))
+    .map((f) => join(mainSnapshotDir, f));
+
+  const limit = Math.max(Math.floor(maxRowsPerTable), 100);
+
+  let pubFilesScanned = 0;
+  let pubRows = 0;
+  let pubTrans = 0;
+  let pubInv = 0;
+  let pubPrefSw = 0;
+  let prevPub = '';
+  let prevPubPref = '';
+  outerPub: for (const f of pubFiles) {
+    pubFilesScanned += 1;
+    for (const rg of readParquetRowGroups(f)) {
+      for (const row of rg) {
+        const k = String(row.publication_number ?? '').trim();
+        if (!k) continue;
+        pubRows += 1;
+        const pref = k.slice(0, 2);
+        if (prevPub && k !== prevPub) {
+          pubTrans += 1;
+          if (k < prevPub) pubInv += 1;
+          if (pref !== prevPubPref) pubPrefSw += 1;
+        }
+        prevPub = k;
+        prevPubPref = pref;
+        if (pubRows >= limit) break outerPub;
+      }
+    }
+  }
+
+  let citFilesScanned = 0;
+  let citRows = 0;
+  let citingTrans = 0;
+  let citingInv = 0;
+  let citingPrefSw = 0;
+  let pairTrans = 0;
+  let pairInv = 0;
+  let pairPrefSw = 0;
+  let prevCiting = '';
+  let prevCited = '';
+  let prevCitPref = '';
+  outerCit: for (const f of citFiles) {
+    citFilesScanned += 1;
+    for (const rg of readParquetRowGroups(f)) {
+      for (const row of rg) {
+        const citing = String(row.citing_publication_number ?? '').trim();
+        const cited = String(row.cited_publication_number ?? '').trim();
+        if (!citing || !cited) continue;
+        citRows += 1;
+        const pref = citing.slice(0, 2);
+        if (prevCiting) {
+          if (citing !== prevCiting) {
+            citingTrans += 1;
+            if (citing < prevCiting) citingInv += 1;
+            if (pref !== prevCitPref) citingPrefSw += 1;
+          }
+          if (citing !== prevCiting || cited !== prevCited) {
+            pairTrans += 1;
+            if (citing < prevCiting || (citing === prevCiting && cited < prevCited)) {
+              pairInv += 1;
+            }
+            if (pref !== prevCitPref) pairPrefSw += 1;
+          }
+        }
+        prevCiting = citing;
+        prevCited = cited;
+        prevCitPref = pref;
+        if (citRows >= limit) break outerCit;
+      }
+    }
+  }
+
+  const publication = finalizeOrderStats(pubFilesScanned, pubRows, pubTrans, pubInv, pubPrefSw);
+  const citationEdgeByCiting = finalizeOrderStats(
+    citFilesScanned,
+    citRows,
+    citingTrans,
+    citingInv,
+    citingPrefSw,
+  );
+  const citationEdgeByPair = finalizeOrderStats(
+    citFilesScanned,
+    citRows,
+    pairTrans,
+    pairInv,
+    pairPrefSw,
+  );
+  const recommendPresort =
+    publication.inversionRate >= 0.1 ||
+    citationEdgeByCiting.inversionRate >= 0.1 ||
+    citationEdgeByPair.inversionRate >= 0.1;
+
+  return {
+    snapshotDir: resolve(mainSnapshotDir),
+    maxRowsPerTable: limit,
+    publication,
+    citationEdgeByCiting,
+    citationEdgeByPair,
+    recommendPresort,
+  };
+}
+
+interface PresortRunCursor {
+  readonly runIdx: number;
+  readonly gen: Generator<ParquetRow[], void, void>;
+  chunk: ParquetRow[];
+  offset: number;
+  curRow: ParquetRow;
+  curK1: string;
+  curK2: string;
+}
+
+function comparePresortCursors(a: PresortRunCursor, b: PresortRunCursor): number {
+  if (a.curK1 !== b.curK1) return a.curK1 < b.curK1 ? -1 : 1;
+  if (a.curK2 !== b.curK2) return a.curK2 < b.curK2 ? -1 : 1;
+  return a.runIdx - b.runIdx;
+}
+
+function heapSiftUp(heap: PresortRunCursor[], idx: number): void {
+  let i = idx;
+  while (i > 0) {
+    const parent = (i - 1) >> 1;
+    if (comparePresortCursors(heap[i]!, heap[parent]!) < 0) {
+      const tmp = heap[i]!;
+      heap[i] = heap[parent]!;
+      heap[parent] = tmp;
+      i = parent;
+    } else {
+      break;
+    }
+  }
+}
+
+function heapSiftDown(heap: PresortRunCursor[], idx: number): void {
+  const n = heap.length;
+  let i = idx;
+  while (true) {
+    let smallest = i;
+    const left = (i << 1) + 1;
+    const right = left + 1;
+    if (left < n && comparePresortCursors(heap[left]!, heap[smallest]!) < 0) smallest = left;
+    if (right < n && comparePresortCursors(heap[right]!, heap[smallest]!) < 0) smallest = right;
+    if (smallest === i) break;
+    const tmp = heap[i]!;
+    heap[i] = heap[smallest]!;
+    heap[smallest] = tmp;
+    i = smallest;
+  }
+}
+
+function openPresortRunCursor(
+  runPath: string,
+  runIdx: number,
+  extractKeys: (row: ParquetRow) => [string, string],
+): PresortRunCursor | null {
+  const gen = readParquetRowGroups(runPath);
+  while (true) {
+    const next = gen.next();
+    if (next.done) return null;
+    if (next.value.length > 0) {
+      const firstRow = next.value[0]!;
+      const [curK1, curK2] = extractKeys(firstRow);
+      return { runIdx, gen, chunk: next.value, offset: 0, curRow: firstRow, curK1, curK2 };
+    }
+  }
+}
+
+function advancePresortRunCursor(
+  cursor: PresortRunCursor,
+  extractKeys: (row: ParquetRow) => [string, string],
+): boolean {
+  cursor.offset += 1;
+  while (cursor.offset >= cursor.chunk.length) {
+    const next = cursor.gen.next();
+    if (next.done) return false;
+    cursor.chunk = next.value;
+    cursor.offset = 0;
+  }
+  const row = cursor.chunk[cursor.offset]!;
+  const [k1, k2] = extractKeys(row);
+  cursor.curRow = row;
+  cursor.curK1 = k1;
+  cursor.curK2 = k2;
+  return true;
+}
+
+/**
+ * 零外部依赖的流式外部 k 路归并排序（按主键稳定排序，保留重复键原始相对顺序）：
+ *  1) 顺序读原始只读 Parquet，按 runMaxRows 切片在内存稳定排序后以 ZSTD Parquet 写临时有序分段；
+ *  2) 通过最小堆 k 路归并直接流式吐出给入库批缓冲，无需二遍落盘全量排序文件；
+ *  3) 无论成功或异常，finally 立即删除本次临时分段目录，临时磁盘峰值约等于单表 Parquet 压缩体积。
+ */
+async function* iteratePresortedParquetChunks(opts: {
+  readonly files: ReadonlyArray<string>;
+  readonly schema: ReadonlyArray<ParquetColumnSpec>;
+  readonly tempRootDir: string;
+  readonly runPrefix: string;
+  readonly runMaxRows: number;
+  readonly runRowGroupSize: number;
+  readonly yieldChunkSize: number;
+  readonly syncRunId: string;
+  readonly stepName: string;
+  readonly extractKeys: (row: ParquetRow) => [string, string];
+  readonly onHeartbeat?: () => Promise<void>;
+  readonly onMetrics?: (metrics: { sortPhaseMs: number; peakDiskBytes: number; runsCreated: number }) => void;
+}): AsyncGenerator<ParquetRow[], void, void> {
+  const runWorkDir = join(opts.tempRootDir, `presort-${opts.syncRunId}-${opts.runPrefix}`);
+  mkdirSync(runWorkDir, { recursive: true });
+  const runFiles: string[] = [];
+  const openCursors: PresortRunCursor[] = [];
+  const tSortStart = Date.now();
+  let totalReadRows = 0;
+  let peakDiskBytes = 0;
+
+  try {
+    type SortEntry = { row: ParquetRow; k1: string; k2: string };
+    let buf: SortEntry[] = [];
+
+    const writeSortedRun = (entries: SortEntry[]): string => {
+      entries.sort((a, b) => {
+        if (a.k1 !== b.k1) return a.k1 < b.k1 ? -1 : 1;
+        if (a.k2 !== b.k2) return a.k2 < b.k2 ? -1 : 1;
+        return 0; // V8 TimSort 保证稳定，保留同键原始先后顺序
+      });
+      const runPath = join(
+        runWorkDir,
+        `${opts.runPrefix}-run-${String(runFiles.length).padStart(5, '0')}.parquet`,
+      );
+      const writer = new ParquetFileWriter(runPath, opts.schema, opts.runRowGroupSize);
+      for (let i = 0; i < entries.length; i += 1) {
+        writer.appendRow(entries[i]!.row);
+      }
+      writer.close();
+      runFiles.push(runPath);
+      try {
+        peakDiskBytes += statSync(runPath).size;
+      } catch {
+        // ignore stat failure
+      }
+      return runPath;
+    };
+
+    for (const filePath of opts.files) {
+      for (const rg of readParquetRowGroups(filePath)) {
+        for (let i = 0; i < rg.length; i += 1) {
+          const row = rg[i]!;
+          const [k1, k2] = opts.extractKeys(row);
+          buf.push({ row, k1, k2 });
+          totalReadRows += 1;
+          if (buf.length >= opts.runMaxRows) {
+            writeSortedRun(buf);
+            buf = [];
+            await opts.onHeartbeat?.();
+            emitLoadProgress({
+              syncRunId: opts.syncRunId,
+              step: opts.stepName,
+              phaseDone: false,
+              runsCreated: runFiles.length,
+              rowsSorted: totalReadRows,
+              tempDiskMb: Number((peakDiskBytes / 1_048_576).toFixed(1)),
+              elapsedSec: Number(((Date.now() - tSortStart) / 1000).toFixed(1)),
+              nodeRssMb: Math.round(process.memoryUsage().rss / 1_048_576),
+            });
+          }
+        }
+      }
+    }
+
+    // 单分段快路径：全部行可一次装进单次内存排序，零临时文件直接流式吐出
+    if (runFiles.length === 0) {
+      buf.sort((a, b) => {
+        if (a.k1 !== b.k1) return a.k1 < b.k1 ? -1 : 1;
+        if (a.k2 !== b.k2) return a.k2 < b.k2 ? -1 : 1;
+        return 0;
+      });
+      const sortPhaseMs = Date.now() - tSortStart;
+      opts.onMetrics?.({ sortPhaseMs, peakDiskBytes: 0, runsCreated: 0 });
+      emitLoadProgress({
+        syncRunId: opts.syncRunId,
+        step: opts.stepName,
+        phaseDone: true,
+        inMemorySingleRun: true,
+        runsCreated: 0,
+        rowsSorted: totalReadRows,
+        tempDiskMb: 0,
+        durationSec: Number((sortPhaseMs / 1000).toFixed(2)),
+        nodeRssMb: Math.round(process.memoryUsage().rss / 1_048_576),
+      });
+      for (let i = 0; i < buf.length; i += opts.yieldChunkSize) {
+        const end = Math.min(i + opts.yieldChunkSize, buf.length);
+        const out = new Array<ParquetRow>(end - i);
+        for (let j = i; j < end; j += 1) out[j - i] = buf[j]!.row;
+        yield out;
+      }
+      return;
+    }
+
+    if (buf.length > 0) {
+      writeSortedRun(buf);
+      buf = [];
+      await opts.onHeartbeat?.();
+    }
+
+    // 若分段超过 96 个，先做一轮 64 路中间合并，避免打开过多文件与行组缓冲
+    let activeRuns = [...runFiles];
+    let mergeWaveIdx = 0;
+    while (activeRuns.length > 96) {
+      const batch = activeRuns.splice(0, 64);
+      const mergedPath = join(
+        runWorkDir,
+        `${opts.runPrefix}-wave-${String(mergeWaveIdx++).padStart(4, '0')}.parquet`,
+      );
+      const waveHeap: PresortRunCursor[] = [];
+      for (let i = 0; i < batch.length; i += 1) {
+        const cur = openPresortRunCursor(batch[i]!, i, opts.extractKeys);
+        if (cur) {
+          waveHeap.push(cur);
+          heapSiftUp(waveHeap, waveHeap.length - 1);
+        }
+      }
+      const writer = new ParquetFileWriter(mergedPath, opts.schema, opts.runRowGroupSize);
+      while (waveHeap.length > 0) {
+        const top = waveHeap[0]!;
+        writer.appendRow(top.curRow);
+        if (advancePresortRunCursor(top, opts.extractKeys)) {
+          heapSiftDown(waveHeap, 0);
+        } else {
+          const last = waveHeap.pop()!;
+          if (waveHeap.length > 0) {
+            waveHeap[0] = last;
+            heapSiftDown(waveHeap, 0);
+          }
+        }
+      }
+      writer.close();
+      try {
+        peakDiskBytes = Math.max(peakDiskBytes, peakDiskBytes + statSync(mergedPath).size);
+      } catch {
+        // ignore
+      }
+      for (const oldPath of batch) {
+        try {
+          rmSync(oldPath, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+      activeRuns.unshift(mergedPath);
+      await opts.onHeartbeat?.();
+    }
+
+    const sortPhaseMs = Date.now() - tSortStart;
+    opts.onMetrics?.({ sortPhaseMs, peakDiskBytes, runsCreated: runFiles.length });
+    emitLoadProgress({
+      syncRunId: opts.syncRunId,
+      step: opts.stepName,
+      phaseDone: true,
+      inMemorySingleRun: false,
+      runsCreated: runFiles.length,
+      activeMergeRuns: activeRuns.length,
+      rowsSorted: totalReadRows,
+      tempDiskMb: Number((peakDiskBytes / 1_048_576).toFixed(1)),
+      durationSec: Number((sortPhaseMs / 1000).toFixed(2)),
+      nodeRssMb: Math.round(process.memoryUsage().rss / 1_048_576),
+    });
+
+    const heap: PresortRunCursor[] = [];
+    for (let i = 0; i < activeRuns.length; i += 1) {
+      const cur = openPresortRunCursor(activeRuns[i]!, i, opts.extractKeys);
+      if (cur) {
+        openCursors.push(cur);
+        heap.push(cur);
+        heapSiftUp(heap, heap.length - 1);
+      }
+    }
+
+    let outChunk: ParquetRow[] = [];
+    while (heap.length > 0) {
+      const top = heap[0]!;
+      outChunk.push(top.curRow);
+      if (advancePresortRunCursor(top, opts.extractKeys)) {
+        heapSiftDown(heap, 0);
+      } else {
+        const last = heap.pop()!;
+        if (heap.length > 0) {
+          heap[0] = last;
+          heapSiftDown(heap, 0);
+        }
+      }
+      if (outChunk.length >= opts.yieldChunkSize) {
+        yield outChunk;
+        outChunk = [];
+      }
+    }
+    if (outChunk.length > 0) {
+      yield outChunk;
+    }
+  } finally {
+    for (const cur of openCursors) {
+      try {
+        cur.gen.return();
+      } catch {
+        // ignore
+      }
+    }
+    try {
+      rmSync(runWorkDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+  }
 }
 
 /**
@@ -582,6 +1087,12 @@ export interface LoadSnapshotsOptions {
   readonly recentMinDate?: number;
   readonly maxDictIdCacheSize?: number;
   readonly progressLogIntervalBatches?: number;
+  /** 专用连接 URL（用于持有会话级 pg_try_advisory_lock；不传时自动从 db 实例提取） */
+  readonly lockDatabaseUrl?: string | null;
+  /** 可选：全量重灌前在指定临时目录按主键外部归并排序 Parquet（仅 clearsUnloggedData=true 生效） */
+  readonly presortTempDir?: string | null;
+  readonly presortPubRunRows?: number;
+  readonly presortEdgeRunRows?: number;
 }
 
 export interface LoadSnapshotsPerfMetrics {
@@ -598,6 +1109,7 @@ export interface LoadSnapshotsPerfMetrics {
   readonly dictUpsertConflictRate: number;
   readonly pubPureInsertRows: number;
   readonly pubConflictFallbackRows: number;
+  readonly pubActualConflicts: number;
   readonly paPureInsertRows: number;
   readonly paConflictFallbackRows: number;
   readonly invPureInsertRows: number;
@@ -607,6 +1119,8 @@ export interface LoadSnapshotsPerfMetrics {
   readonly edgePureInsertRows: number;
   readonly edgeConflictFallbackRows: number;
   readonly autovacuumPausedTables: number;
+  readonly presortEnabled: boolean;
+  readonly presortPeakDiskBytes: number;
   readonly stepDurationsMs: Readonly<Record<string, number>>;
 }
 
@@ -805,6 +1319,21 @@ function parseDeferredIndexManifest(notes: string | null | undefined): DeferredI
   return null;
 }
 
+function sanitizeAutovacuumRawValue(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 16 || !SAFE_PG_BOOL_RELOPT_RE.test(trimmed)) return null;
+  return trimmed;
+}
+
+function parseManifestBoolField(val: unknown): { ok: boolean; value: boolean | null } {
+  if (val === null) return { ok: true, value: null };
+  if (typeof val === 'boolean') return { ok: true, value: val };
+  if (val === 'true') return { ok: true, value: true };
+  if (val === 'false') return { ok: true, value: false };
+  return { ok: false, value: null };
+}
+
 function parseDeferredAutovacuumManifest(
   notes: string | null | undefined,
 ): DeferredAutovacuumManifest | null {
@@ -818,23 +1347,21 @@ function parseDeferredAutovacuumManifest(
       if (parsed?.version === 1 && Array.isArray(parsed.tables)) {
         const validated: CapturedTableAutovacuumSetting[] = [];
         for (const item of parsed.tables) {
-          if (
-            item &&
-            typeof item.tablename === 'string' &&
-            MANAGED_PATENT_DATA_TABLES.has(item.tablename) &&
-            (item.autovacuumEnabled === null ||
-              item.autovacuumEnabled === 'true' ||
-              item.autovacuumEnabled === 'false') &&
-            (item.toastAutovacuumEnabled === null ||
-              item.toastAutovacuumEnabled === 'true' ||
-              item.toastAutovacuumEnabled === 'false')
-          ) {
-            validated.push({
-              tablename: item.tablename as ManagedPatentDataTable,
-              autovacuumEnabled: item.autovacuumEnabled,
-              toastAutovacuumEnabled: item.toastAutovacuumEnabled,
-            });
+          if (!item || typeof item.tablename !== 'string' || !MANAGED_PATENT_DATA_TABLES.has(item.tablename)) {
+            continue;
           }
+          const mainBool = parseManifestBoolField(item.autovacuumEnabled);
+          const toastBool = parseManifestBoolField(item.toastAutovacuumEnabled);
+          if (!mainBool.ok || !toastBool.ok) continue;
+          const mainRaw = sanitizeAutovacuumRawValue(item.autovacuumRawValue);
+          const toastRaw = sanitizeAutovacuumRawValue(item.toastAutovacuumRawValue);
+          validated.push({
+            tablename: item.tablename as ManagedPatentDataTable,
+            autovacuumEnabled: mainBool.value,
+            ...(mainRaw !== null ? { autovacuumRawValue: mainRaw } : {}),
+            toastAutovacuumEnabled: toastBool.value,
+            ...(toastRaw !== null ? { toastAutovacuumRawValue: toastRaw } : {}),
+          });
         }
         if (validated.length > 0) {
           return {
@@ -892,14 +1419,10 @@ function formatSyncRunNotesWithManifests(
   return parts.join('\n');
 }
 
-function normalizeAutovacuumReloptValue(raw: string | null | undefined): 'true' | 'false' | null {
-  if (raw === null || raw === undefined) return null;
-  const lower = raw.trim().toLowerCase();
-  if (lower === 'true' || lower === 'on' || lower === '1') return 'true';
-  if (lower === 'false' || lower === 'off' || lower === '0') return 'false';
-  return null;
-}
-
+/**
+ * 在 PostgreSQL SQL 内直接用 `::boolean` 解析 `autovacuum_enabled`（支持 true/false/t/f/yes/no/on/off/1/0 等全部合法写法），
+ * 同时捕获原始文本（经白名单正则校验后原样写回，保持 pg_class.reloptions 原样不变）。
+ */
 async function fetchLiveAutovacuumSettings(
   db: PrismaClient,
 ): Promise<CapturedTableAutovacuumSetting[]> {
@@ -907,24 +1430,38 @@ async function fetchLiveAutovacuumSettings(
   const rows = await db.$queryRaw<
     Array<{
       tablename: string;
-      autovacuum_enabled: string | null;
-      toast_autovacuum_enabled: string | null;
+      autovacuum_enabled: boolean | null;
+      autovacuum_raw: string | null;
+      toast_autovacuum_enabled: boolean | null;
+      toast_autovacuum_raw: string | null;
     }>
   >(Prisma.sql`
     SELECT
       c.relname AS tablename,
       (
-        SELECT split_part(opt, '=', 2)
+        SELECT split_part(opt, '=', 2)::boolean
         FROM unnest(COALESCE(c.reloptions, '{}'::text[])) AS opt
         WHERE opt LIKE 'autovacuum_enabled=%'
         LIMIT 1
       ) AS autovacuum_enabled,
       (
         SELECT split_part(opt, '=', 2)
+        FROM unnest(COALESCE(c.reloptions, '{}'::text[])) AS opt
+        WHERE opt LIKE 'autovacuum_enabled=%'
+        LIMIT 1
+      ) AS autovacuum_raw,
+      (
+        SELECT split_part(opt, '=', 2)::boolean
         FROM unnest(COALESCE(t.reloptions, '{}'::text[])) AS opt
         WHERE opt LIKE 'autovacuum_enabled=%'
         LIMIT 1
-      ) AS toast_autovacuum_enabled
+      ) AS toast_autovacuum_enabled,
+      (
+        SELECT split_part(opt, '=', 2)
+        FROM unnest(COALESCE(t.reloptions, '{}'::text[])) AS opt
+        WHERE opt LIKE 'autovacuum_enabled=%'
+        LIMIT 1
+      ) AS toast_autovacuum_raw
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
     LEFT JOIN pg_class t ON t.oid = c.reltoastrelid
@@ -935,11 +1472,18 @@ async function fetchLiveAutovacuumSettings(
   `);
   return rows
     .filter((r) => MANAGED_PATENT_DATA_TABLES.has(r.tablename))
-    .map((r) => ({
-      tablename: r.tablename as ManagedPatentDataTable,
-      autovacuumEnabled: normalizeAutovacuumReloptValue(r.autovacuum_enabled),
-      toastAutovacuumEnabled: normalizeAutovacuumReloptValue(r.toast_autovacuum_enabled),
-    }));
+    .map((r) => {
+      const mainRaw = sanitizeAutovacuumRawValue(r.autovacuum_raw);
+      const toastRaw = sanitizeAutovacuumRawValue(r.toast_autovacuum_raw);
+      return {
+        tablename: r.tablename as ManagedPatentDataTable,
+        autovacuumEnabled: typeof r.autovacuum_enabled === 'boolean' ? r.autovacuum_enabled : null,
+        ...(mainRaw !== null ? { autovacuumRawValue: mainRaw } : {}),
+        toastAutovacuumEnabled:
+          typeof r.toast_autovacuum_enabled === 'boolean' ? r.toast_autovacuum_enabled : null,
+        ...(toastRaw !== null ? { toastAutovacuumRawValue: toastRaw } : {}),
+      };
+    });
 }
 
 async function resolveTargetAutovacuumSettings(
@@ -951,7 +1495,7 @@ async function resolveTargetAutovacuumSettings(
   hasUnrecoveredPriorManifest: boolean;
 }> {
   const liveSettings = await fetchLiveAutovacuumSettings(db);
-  const lastManifestRuns = await db.$queryRaw<
+  const recentManifestRuns = await db.$queryRaw<
     Array<{ id: string; status: string; notes: string | null }>
   >(Prisma.sql`
     SELECT id::text AS id, status, notes
@@ -959,13 +1503,13 @@ async function resolveTargetAutovacuumSettings(
     WHERE notes LIKE ${`%${DEFERRED_AUTOVACUUM_MANIFEST_TAG}%`}
       AND (${excludeSyncRunId}::uuid IS NULL OR id <> ${excludeSyncRunId}::uuid)
     ORDER BY started_at DESC
-    LIMIT 1
+    LIMIT 20
   `);
-  const priorManifest = parseDeferredAutovacuumManifest(lastManifestRuns[0]?.notes);
-  if (priorManifest && !priorManifest.restored) {
+  const latestManifest = parseDeferredAutovacuumManifest(recentManifestRuns[0]?.notes);
+  if (latestManifest && !latestManifest.restored) {
     const merged = new Map<ManagedPatentDataTable, CapturedTableAutovacuumSetting>();
     for (const s of liveSettings) merged.set(s.tablename, s);
-    for (const s of priorManifest.tables) merged.set(s.tablename, s);
+    for (const s of latestManifest.tables) merged.set(s.tablename, s);
     return {
       capturedFrom: 'recovered_manifest',
       targetSettings: [...merged.values()].sort((a, b) =>
@@ -974,6 +1518,31 @@ async function resolveTargetAutovacuumSettings(
       hasUnrecoveredPriorManifest: true,
     };
   }
+
+  // S1 二道防线：若当前 6 张表及 TOAST 恰好全部处于 autovacuum_enabled=false（与本入库器暂停特征完全一致），
+  // 但最新清单已标 restored=true 或不存在未恢复最新清单，绝不把 false 当成原值并覆盖清单，也不猜测更早历史行，
+  // 而是直接打印醒目告警并拒绝启动，要求人工核对 pg_class.reloptions 或执行 RESET。
+  const allLivePaused =
+    liveSettings.length === MANAGED_PATENT_DATA_TABLE_LIST.length &&
+    liveSettings.every(
+      (s) => s.autovacuumEnabled === false && s.toastAutovacuumEnabled === false,
+    );
+  if (allLivePaused) {
+    console.error(
+      JSON.stringify({
+        event: 'PATENT_IMPORT_AUTOVACUUM_ALL_PAUSED_AMBIGUOUS',
+        latestManifestSyncRunId: recentManifestRuns[0]?.id ?? null,
+        latestManifestRestored: latestManifest?.restored ?? null,
+        tables: liveSettings.map((s) => s.tablename),
+        actionRequired:
+          'inspect pg_class.reloptions on patent.* tables and run ALTER TABLE patent.<table> RESET (autovacuum_enabled, toast.autovacuum_enabled) before retrying',
+      }),
+    );
+    throw new Error(
+      'PATENT_IMPORT_AUTOVACUUM_ALL_PAUSED_AMBIGUOUS: all 6 patent tables and TOAST tables currently have autovacuum_enabled=false while latest manifest is restored=true or absent; refusing to treat false as original baseline (inspect pg_class.reloptions and run ALTER TABLE patent.<table> RESET (autovacuum_enabled, toast.autovacuum_enabled) before retrying)',
+    );
+  }
+
   return {
     capturedFrom: 'live_catalog',
     targetSettings: liveSettings,
@@ -993,16 +1562,109 @@ function buildAutovacuumRestoreDdls(spec: CapturedTableAutovacuumSetting): strin
   if (spec.autovacuumEnabled === null) {
     ddls.push(`ALTER TABLE ${fq} RESET (autovacuum_enabled)`);
   } else {
-    ddls.push(`ALTER TABLE ${fq} SET (autovacuum_enabled = ${spec.autovacuumEnabled})`);
+    const rawVal =
+      sanitizeAutovacuumRawValue(spec.autovacuumRawValue) ??
+      (spec.autovacuumEnabled ? 'true' : 'false');
+    ddls.push(`ALTER TABLE ${fq} SET (autovacuum_enabled = '${rawVal}')`);
   }
   if (spec.toastAutovacuumEnabled === null) {
     ddls.push(`ALTER TABLE ${fq} RESET (toast.autovacuum_enabled)`);
   } else {
-    ddls.push(
-      `ALTER TABLE ${fq} SET (toast.autovacuum_enabled = ${spec.toastAutovacuumEnabled})`,
-    );
+    const rawToastVal =
+      sanitizeAutovacuumRawValue(spec.toastAutovacuumRawValue) ??
+      (spec.toastAutovacuumEnabled ? 'true' : 'false');
+    ddls.push(`ALTER TABLE ${fq} SET (toast.autovacuum_enabled = '${rawToastVal}')`);
   }
   return ddls;
+}
+
+interface PatentImportAdvisoryLockHandle {
+  readonly backendPid: number;
+  readonly release: () => Promise<void>;
+}
+
+function extractDatasourceUrlFromPrisma(
+  db: PrismaClient,
+  explicitUrl?: string | null,
+): string | null {
+  if (explicitUrl && explicitUrl.trim()) return explicitUrl.trim();
+  const internal = db as unknown as {
+    _engineConfig?: {
+      overrideDatasources?: { db?: { url?: string } };
+      datasources?: Array<{ url?: { value?: string } }>;
+    };
+  };
+  const overrideUrl = internal._engineConfig?.overrideDatasources?.db?.url?.trim();
+  if (overrideUrl) return overrideUrl;
+  const dsUrl = internal._engineConfig?.datasources?.[0]?.url?.value?.trim();
+  if (dsUrl) return dsUrl;
+  const envUrl = process.env.DATABASE_URL?.trim();
+  return envUrl || null;
+}
+
+function buildSingleConnectionLockUrl(rawUrl: string): string {
+  const parsed = new URL(rawUrl);
+  parsed.searchParams.set('connection_limit', '1');
+  parsed.searchParams.set('pool_timeout', '15');
+  return parsed.toString();
+}
+
+/**
+ * S1 互斥锁：在一条独立专用单连接（connection_limit=1）上申请会话级 pg_try_advisory_lock，
+ * 全程不开事务（pg_stat_activity 中保持 state='idle'、backend_xid/backend_xmin 均为 NULL，绝不卡住库级 xmin 地平线）；
+ * 第二个并发装载（全量或增量）拿不到锁立即抛出 PATENT_IMPORT_ALREADY_RUNNING 退出；
+ * 进程若被 SIGKILL 强杀，PostgreSQL 会随 TCP/socket 断开立即自动释放会话锁。
+ */
+async function acquirePatentImportAdvisoryLock(
+  db: PrismaClient,
+  explicitUrl?: string | null,
+): Promise<PatentImportAdvisoryLockHandle> {
+  const baseUrl = extractDatasourceUrlFromPrisma(db, explicitUrl);
+  if (!baseUrl) {
+    throw new Error(
+      'PATENT_IMPORT_LOCK_URL_MISSING: cannot create dedicated advisory-lock connection (pass lockDatabaseUrl or construct PrismaClient with datasourceUrl)',
+    );
+  }
+  const ClientCtor = db.constructor as new (args: { datasourceUrl: string }) => PrismaClient;
+  const lockClient = new ClientCtor({
+    datasourceUrl: buildSingleConnectionLockUrl(baseUrl),
+  });
+  await lockClient.$connect();
+  try {
+    const rows = await lockClient.$queryRaw<Array<{ locked: boolean; pid: number }>>(Prisma.sql`
+      SELECT
+        pg_try_advisory_lock(${PATENT_IMPORT_ADVISORY_LOCK_NS}::int4, ${PATENT_IMPORT_ADVISORY_LOCK_ID}::int4) AS locked,
+        pg_backend_pid()::int AS pid
+    `);
+    const acquired = Boolean(rows[0]?.locked);
+    const backendPid = Number(rows[0]?.pid ?? 0);
+    if (!acquired) {
+      await lockClient.$disconnect().catch(() => undefined);
+      throw new Error(
+        `PATENT_IMPORT_ALREADY_RUNNING: another patent import/rebuild process already holds session advisory lock (${PATENT_IMPORT_ADVISORY_LOCK_NS}, ${PATENT_IMPORT_ADVISORY_LOCK_ID}); refusing concurrent run`,
+      );
+    }
+    let released = false;
+    return {
+      backendPid,
+      release: async () => {
+        if (released) return;
+        released = true;
+        try {
+          await lockClient.$queryRaw(Prisma.sql`
+            SELECT pg_advisory_unlock(${PATENT_IMPORT_ADVISORY_LOCK_NS}::int4, ${PATENT_IMPORT_ADVISORY_LOCK_ID}::int4)
+          `);
+        } catch {
+          // ignore unlock error on disconnect
+        } finally {
+          await lockClient.$disconnect().catch(() => undefined);
+        }
+      },
+    };
+  } catch (err) {
+    await lockClient.$disconnect().catch(() => undefined);
+    throw err;
+  }
 }
 
 async function pauseAutovacuumOnManagedTables(
@@ -1369,6 +2031,9 @@ export async function loadSnapshotsIntoDatabase(
     );
   }
 
+  // 2.5 S1 互斥锁：在专用非事务单连接上持有会话级 pg_try_advisory_lock 直到整次运行（含 catch 恢复）结束
+  const advisoryLock = await acquirePatentImportAdvisoryLock(db, opts.lockDatabaseUrl);
+  try {
   // 3. 先收口历史超时孤儿行，抓取/恢复目标二级索引清单与 autovacuum 设置清单并持久化进 sync_run.notes
   const staleRunsClosed = await closeStaleRunningSyncRuns(db, executedBy);
   const pctNumberPresent = await hasPublicationPctNumberColumn(db);
@@ -1517,6 +2182,7 @@ export async function loadSnapshotsIntoDatabase(
   let dictUpsertConflicts = 0;
   let pubPureInsertRows = 0;
   let pubConflictFallbackRows = 0;
+  let pubActualConflicts = 0;
   let paPureInsertRows = 0;
   let paConflictFallbackRows = 0;
   let invPureInsertRows = 0;
@@ -1526,6 +2192,19 @@ export async function loadSnapshotsIntoDatabase(
   let edgePureInsertRows = 0;
   let edgeConflictFallbackRows = 0;
   let autovacuumPausedTables = 0;
+  let presortPeakDiskBytes = 0;
+  const presortTempDir =
+    opts.clearsUnloggedData && opts.presortTempDir && opts.presortTempDir.trim()
+      ? resolve(opts.presortTempDir.trim())
+      : null;
+  const presortPubRunRows = Math.max(
+    Math.floor(opts.presortPubRunRows ?? DEFAULT_PRESORT_PUB_RUN_ROWS),
+    10_000,
+  );
+  const presortEdgeRunRows = Math.max(
+    Math.floor(opts.presortEdgeRunRows ?? DEFAULT_PRESORT_EDGE_RUN_ROWS),
+    50_000,
+  );
   let recoveredPriorAutovacuumInIncremental = false;
   let lastHeartbeatMs = Date.now();
 
@@ -2195,7 +2874,7 @@ export async function loadSnapshotsIntoDatabase(
 
         if (pubsUpsertBatch.length > 0) {
           const pubsPayload = JSON.stringify(pubsUpsertBatch);
-          const pubsAffected = await tx.$executeRaw(Prisma.sql`
+          const pubsUpsertRes = await tx.$queryRaw<Array<{ was_conflict: boolean }>>(Prisma.sql`
             INSERT INTO patent.publication (
               publication_number, application_number, pub_country, kind_code, application_kind,
               family_id, publication_date, filing_date, priority_date, grant_date,
@@ -2291,9 +2970,13 @@ export async function loadSnapshotsIntoDatabase(
               is_self_assigned = EXCLUDED.is_self_assigned,
               has_natural_person_assignee = EXCLUDED.has_natural_person_assignee,
               synced_at = CURRENT_TIMESTAMP
+            RETURNING (xmax <> 0) AS was_conflict
           `);
-          publicationsLoaded += Number(pubsAffected);
+          publicationsLoaded += pubsUpsertRes.length;
           pubConflictFallbackRows += pubsUpsertBatch.length;
+          for (const ur of pubsUpsertRes) {
+            if (ur.was_conflict) pubActualConflicts += 1;
+          }
         }
 
         if (paInsertBatch.length > 0 || paUpsertBatch.length > 0) {
@@ -2388,9 +3071,43 @@ export async function loadSnapshotsIntoDatabase(
       }
     };
 
-    for (const pubFile of pubFiles) {
-      for (const rg of readParquetRowGroups(pubFile)) {
-        for (const row of rg) {
+    async function* streamPubChunks(): AsyncGenerator<ParquetRow[], void, void> {
+      if (presortTempDir) {
+        yield* iteratePresortedParquetChunks({
+          files: pubFiles,
+          schema: PUBLICATION_PARQUET_SCHEMA,
+          tempRootDir: presortTempDir,
+          runPrefix: 'pub',
+          runMaxRows: presortPubRunRows,
+          runRowGroupSize: 1_000,
+          yieldChunkSize: batchSize,
+          syncRunId: activeSyncId,
+          stepName: 'presort_publication',
+          extractKeys: (r) => [String(r.publication_number ?? '').trim(), ''],
+          onHeartbeat: async () => {
+            const now = Date.now();
+            if (now - lastHeartbeatMs >= HEARTBEAT_MIN_INTERVAL_MS) {
+              await refreshSyncRunHeartbeat(db, activeSyncId);
+              lastHeartbeatMs = now;
+            }
+          },
+          onMetrics: (m) => {
+            stepDurationsMs.presort_publication = m.sortPhaseMs;
+            presortPeakDiskBytes = Math.max(presortPeakDiskBytes, m.peakDiskBytes);
+            pubWindowStartMs = Date.now();
+          },
+        });
+      } else {
+        for (const pubFile of pubFiles) {
+          for (const rg of readParquetRowGroups(pubFile)) {
+            yield rg;
+          }
+        }
+      }
+    }
+
+    for await (const rg of streamPubChunks()) {
+      for (const row of rg) {
           const pubNumber = String(row.publication_number ?? '').trim();
           const pubCountry = String(row.pub_country ?? '').trim().toUpperCase();
           if (!pubNumber || !pubCountry || pubCountry === 'CN') continue;
@@ -2729,12 +3446,12 @@ export async function loadSnapshotsIntoDatabase(
           if (pendingPubsInsert.length + pendingPubsUpsert.length >= batchSize) {
             await flushPublicationBatch();
           }
-        }
       }
     }
     await flushPublicationBatch();
     pubBloom = null;
-    stepDurationsMs.load_publication = Date.now() - step4StartMs;
+    stepDurationsMs.load_publication =
+      Date.now() - step4StartMs - (stepDurationsMs.presort_publication ?? 0);
     await refreshSyncRunHeartbeat(db, activeSyncId);
     lastHeartbeatMs = Date.now();
     emitPubProgress(true);
@@ -3253,9 +3970,46 @@ export async function loadSnapshotsIntoDatabase(
       }
     };
 
-    for (const citFile of citFiles) {
-      for (const rg of readParquetRowGroups(citFile)) {
-        for (const row of rg) {
+    async function* streamCitChunks(): AsyncGenerator<ParquetRow[], void, void> {
+      if (presortTempDir) {
+        yield* iteratePresortedParquetChunks({
+          files: citFiles,
+          schema: CITATION_EDGE_PARQUET_SCHEMA,
+          tempRootDir: presortTempDir,
+          runPrefix: 'edge',
+          runMaxRows: presortEdgeRunRows,
+          runRowGroupSize: 4_000,
+          yieldChunkSize: 5_000,
+          syncRunId: activeSyncId,
+          stepName: 'presort_citation_edge',
+          extractKeys: (r) => [
+            String(r.citing_publication_number ?? '').trim(),
+            String(r.cited_publication_number ?? '').trim(),
+          ],
+          onHeartbeat: async () => {
+            const now = Date.now();
+            if (now - lastHeartbeatMs >= HEARTBEAT_MIN_INTERVAL_MS) {
+              await refreshSyncRunHeartbeat(db, activeSyncId);
+              lastHeartbeatMs = now;
+            }
+          },
+          onMetrics: (m) => {
+            stepDurationsMs.presort_citation_edge = m.sortPhaseMs;
+            presortPeakDiskBytes = Math.max(presortPeakDiskBytes, m.peakDiskBytes);
+            edgeWindowStartMs = Date.now();
+          },
+        });
+      } else {
+        for (const citFile of citFiles) {
+          for (const rg of readParquetRowGroups(citFile)) {
+            yield rg;
+          }
+        }
+      }
+    }
+
+    for await (const rg of streamCitChunks()) {
+      for (const row of rg) {
           const citing = String(row.citing_publication_number ?? '').trim();
           const cited = String(row.cited_publication_number ?? '').trim();
           if (!citing || !cited) continue;
@@ -3307,12 +4061,12 @@ export async function loadSnapshotsIntoDatabase(
           if (edgePureCitingPubs.length + edgeConfCitingPubs.length >= edgeBatchSize) {
             await flushEdgeBatch();
           }
-        }
       }
     }
     await flushEdgeBatch();
     edgeBloom = null;
-    stepDurationsMs.load_citation_edge = Date.now() - step6StartMs;
+    stepDurationsMs.load_citation_edge =
+      Date.now() - step6StartMs - (stepDurationsMs.presort_citation_edge ?? 0);
     await refreshSyncRunHeartbeat(db, activeSyncId);
     lastHeartbeatMs = Date.now();
     emitEdgeProgress(true);
@@ -3509,33 +4263,33 @@ export async function loadSnapshotsIntoDatabase(
           `);
         }
 
-        // 确保全表自然人标记四处严格同步一致
-        const paUpdatedPubRows = await tx.$queryRaw<Array<{ publication_number: string }>>(
-          Prisma.sql`
+        // 确保全表自然人标记四处严格同步一致（S2：以真实冲突数 pubActualConflicts === 0 判定，
+        // 避免 Bloom 假阳性导致生产上不触发；使用数据库内修改 CTE，不把公开号数组拉回 Node 内存）
+        if (opts.clearsUnloggedData && pubActualConflicts === 0) {
+          await tx.$executeRaw(Prisma.sql`
+            WITH flipped AS (
+              UPDATE patent.publication_assignee pa
+              SET is_natural_person = true
+              FROM patent.assignee_dict d
+              WHERE pa.assignee_dict_id = d.id
+                AND d.is_natural_person = true
+                AND pa.is_natural_person = false
+              RETURNING pa.publication_number
+            )
+            UPDATE patent.publication p
+            SET has_natural_person_assignee = true
+            WHERE p.publication_number IN (SELECT publication_number FROM flipped)
+              AND p.has_natural_person_assignee = false
+          `);
+        } else {
+          await tx.$executeRaw(Prisma.sql`
             UPDATE patent.publication_assignee pa
             SET is_natural_person = true
             FROM patent.assignee_dict d
             WHERE pa.assignee_dict_id = d.id
               AND d.is_natural_person = true
               AND pa.is_natural_person = false
-            RETURNING pa.publication_number
-          `,
-        );
-        if (opts.clearsUnloggedData && pubConflictFallbackRows === 0) {
-          // 清空式纯 INSERT 路径下，Step 4 凡插入 pa.is_natural_person=true 的文献都已同步写 p.has_natural_person_assignee=true；
-          // 唯一需要补标的主表文献即刚刚在 pa 表被翻转为 true 的这批 publication_number，无需全表扫 6.28M 篇主表。
-          if (paUpdatedPubRows.length > 0) {
-            const pubNosToPromote = [
-              ...new Set(paUpdatedPubRows.map((r) => r.publication_number)),
-            ];
-            await tx.$executeRaw(Prisma.sql`
-              UPDATE patent.publication p
-              SET has_natural_person_assignee = true
-              WHERE p.publication_number = ANY(${pubNosToPromote}::text[])
-                AND p.has_natural_person_assignee = false
-            `);
-          }
-        } else {
+          `);
           await tx.$executeRaw(Prisma.sql`
             UPDATE patent.publication p
             SET has_natural_person_assignee = true
@@ -4492,6 +5246,7 @@ export async function loadSnapshotsIntoDatabase(
         dictUpsertsSent > 0 ? Number((dictUpsertConflicts / dictUpsertsSent).toFixed(6)) : 0,
       pubPureInsertRows,
       pubConflictFallbackRows,
+      pubActualConflicts,
       paPureInsertRows,
       paConflictFallbackRows,
       invPureInsertRows,
@@ -4501,6 +5256,8 @@ export async function loadSnapshotsIntoDatabase(
       edgePureInsertRows,
       edgeConflictFallbackRows,
       autovacuumPausedTables,
+      presortEnabled: Boolean(presortTempDir),
+      presortPeakDiskBytes,
       stepDurationsMs,
     };
 
@@ -4700,6 +5457,9 @@ export async function loadSnapshotsIntoDatabase(
       );
     });
     throw err;
+  }
+  } finally {
+    await advisoryLock.release();
   }
 }
 
