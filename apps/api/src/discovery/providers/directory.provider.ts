@@ -4,7 +4,7 @@ import { validGenericExternalId } from '../raw-source-external-id';
 import { normalizeCompanyNameTypography } from '../company-name-format';
 import { selectAssociationDirectories } from '../association-directory-catalog';
 import {
-  bindDirectoryCard, directoryCardEvidenceEnabled, directorySourcePageDigest, projectDirectoryListing,
+  bindDirectoryCard, directoryCardEvidenceEnabled, directoryCardMarkdown, directoryCardSegments, directorySourcePageDigest, projectDirectoryListing,
   type DirectoryCardTrace, type DirectoryListingEvidence,
 } from '../directory-card-evidence';
 import { directoryListingRelevance } from '../directory-listing-relevance';
@@ -773,8 +773,11 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         deferrals.recovered += 1;
         retrying = false;
       }
-      const deterministicListing = useCardEvidence && listingEvidence?.complete ? listingEvidence : undefined;
-      if (textLength < 200 && !deterministicListing) break;
+      const physicalReceipt: DirectoryPageReceipt | undefined = receipt;
+      const coverage: DirectoryPageReceipt['memberCoverage'] = useCardEvidence && listingEvidence && physicalReceipt
+        ? physicalReceipt.memberCoverage = { total: listingEvidence.cards.length, processedThrough: 0,
+          pendingFrom: listingEvidence.cards.length ? 1 : null, truncated: listingEvidence.cards.length > 0 } : undefined;
+      if (useCardEvidence ? !listingEvidence?.cards.length : textLength < 200) break;
       if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) window.signal.throwIfAborted();
       if (window.remainingMs() <= MIN_EXTRACTION_WINDOW_MS || window.signal.aborted) {
         if (receipt) receipt.outcome = 'budget';
@@ -783,118 +786,157 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       }
       visited.add(sourceUrl);
 
-      if (receipt) {
-        receipt.outcome = 'extraction_failed';
-        if (useCardEvidence) {
-          const stablePage = stableSourcePageUrl(admittedPageUrl);
-          if (stablePage) receipt.sourcePageSha256 = directorySourcePageDigest(stablePage);
-          receipt.extractionMethod = deterministicListing ? 'deterministic' : 'model';
-          if (listingEvidence) receipt.listingProjection = projectDirectoryListing(listingEvidence, receipt.extractionMethod);
+      const segments = useCardEvidence && listingEvidence ? directoryCardSegments(listingEvidence, () => query.limit - out.length) : [undefined];
+      let nextUrl: string | null = null;
+      let pagePilotCount = 0;
+      for (const segment of segments) {
+        let receipt: DirectoryPageReceipt | undefined = physicalReceipt;
+        if (segment && coverage && physicalReceipt && receipt) {
+          if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) window.signal.throwIfAborted();
+          if (window.signal.aborted || window.remainingMs() <= MIN_EXTRACTION_WINDOW_MS || out.length >= query.limit) break;
+          if (coverage.processedThrough) {
+            receipt = recordAttempt?.(sourceUrl, reviewedEntry);
+            if (!receipt || receipt.ordinal > MAX_DIRECTORY_PAGE_ATTEMPTS) break;
+            Object.assign(receipt, { fetch: physicalReceipt.fetch, robots: physicalReceipt.robots,
+              canonicalUrl: physicalReceipt.canonicalUrl, canonicalPageKey: physicalReceipt.canonicalPageKey });
+          }
+          receipt.memberRange = { sourcePageOrdinal: physicalReceipt.ordinal, first: coverage.processedThrough + 1,
+            last: coverage.processedThrough + segment.cards.length };
         }
-      }
-      let extraction: DirectoryListExtraction;
-      try {
-        extraction = deterministicListing ? {
-          data: {
-            is_directory: true, list_kind: 'directory', has_next_page: Boolean(deterministicListing.nextUrl),
-            companies: deterministicListing.cards.map(card => ({ name: card.name, location: card.country })),
-          },
-        } : await this.extractList(sourceUrl, text, query, ctx, Boolean(receipt));
-      } catch (error) {
-        if (receipt && window.signal.aborted) receipt.outcome = 'cancelled';
-        throw error;
-      }
-      if (extraction.collector) collectors.push(extraction.collector);
-      if (extraction.failureReason === 'DIRECTORY_GROUP_TIMEOUT') {
-        if (receipt) receipt.outcome = 'budget';
-        countDirectorySkip(skips, 'DIRECTORY_GROUP_TIMEOUT');
-        break;
-      }
-      if (!deterministicListing) {
-        extractionCalls.push(
-          extraction.failureReason === undefined ? {} : { failureReason: extraction.failureReason },
-        );
-      }
-      const extracted = extraction.data;
-      if (receipt) receipt.extractedCount = extracted?.companies?.length ?? 0;
-      if (!extracted?.is_directory || !extracted.companies?.length) {
-        if (receipt && extracted) {
-          receipt.outcome = extracted.is_directory ? 'extraction_empty' : 'not_directory';
-          receipt.rejectedCount = receipt.extractedCount;
-          if (useCardEvidence && !extracted.is_directory) {
-            receipt.cardRejections = extracted.companies?.map((_, index) => ({ ordinal: index + 1, clause: 'page.is_directory' }));
+        const segmentText = segment ? directoryCardMarkdown(segment.cards) : text;
+        const deterministicListing = segment?.complete ? segment : undefined;
+        if (receipt) {
+          receipt.outcome = 'extraction_failed';
+          if (useCardEvidence) {
+            const stablePage = stableSourcePageUrl(admittedPageUrl);
+            if (stablePage) receipt.sourcePageSha256 = directorySourcePageDigest(stablePage);
+            receipt.extractionMethod = deterministicListing ? 'deterministic' : 'model';
+            if (segment) receipt.listingProjection = projectDirectoryListing(segment, receipt.extractionMethod);
           }
         }
-        if (page === 0) this.log(receipt ? 'skip: no directory extraction' : `${pageUrl}: not a directory (llm)`);
-        break; // 首页就不是名录 → 放弃；翻页中途变样 → 停
-      }
-      const sourceDomain = normalizeDomain(sourceUrl) ?? '';
-      const memberWebsite = useCardEvidence ? undefined
-        : directoryMemberWebsites(text, sourceDomain, extracted.companies.map(member => member.name));
-      const cleanMembers = extracted.companies.flatMap((member, index) => {
-        const name = cleanDirectoryCompanyName(member.name);
-        const card = name && useCardEvidence ? bindDirectoryCard(listingEvidence, name) : undefined;
-        const website = card?.websiteUrl ?? (name ? memberWebsite?.(name, member.website) : undefined);
-        const domain = card ? normalizeDirectoryWebsiteDomain(website, sourceDomain) : website;
-        const rejected = !name ? 'name.company' : isBlockedDomain(domain) ? 'website.allowed_domain'
-          : isDirectoryNoiseEntry({ name, domain, sourceDirectoryDomain: sourceDomain }) ? 'member.company' : undefined;
-        if (rejected || !name) {
-          if (useCardEvidence && receipt && rejected) {
-            (receipt.cardRejections ??= []).push({ ordinal: index + 1, cardKey: card?.key, clause: rejected });
-          }
-          return [];
+        let extraction: DirectoryListExtraction;
+        try {
+          extraction = deterministicListing ? {
+            data: {
+              is_directory: true, list_kind: 'directory', has_next_page: Boolean(deterministicListing.nextUrl),
+              companies: deterministicListing.cards.map(card => ({ name: card.name, location: card.country })),
+            },
+          } : await this.extractList(sourceUrl, segmentText, query, ctx, Boolean(receipt));
+        } catch (error) {
+          if (receipt && window.signal.aborted) receipt.outcome = 'cancelled';
+          throw error;
         }
-        return [{
-          ...member, name: card?.name ?? name, website: website ?? undefined,
-          ...(useCardEvidence ? { detail_url: undefined, card, ordinal: index + 1 } : {}),
-        }];
-      });
-      const selection = selectDirectoryListingMembers(cleanMembers, query, text,
-        deterministicListing ? query.limit - out.length : undefined);
-      if (receipt) {
-        receipt.selectedCount = selection.members.length;
-        receipt.rejectedCount = receipt.extractedCount - selection.members.length;
-        receipt.outcome = receipt.selectedCount > 0 ? 'deduplicated_or_limited' : 'filtered';
-        if (useCardEvidence) {
-          const selected = new Set(selection.members);
-          for (const member of cleanMembers) {
-            if (!selected.has(member) && member.ordinal !== undefined) {
-              (receipt.cardRejections ??= []).push({ ordinal: member.ordinal, cardKey: member.card?.key, clause: 'member.selection' });
+        if (extraction.collector) collectors.push(extraction.collector);
+        if (extraction.failureReason === 'DIRECTORY_GROUP_TIMEOUT') {
+          if (receipt) receipt.outcome = 'budget';
+          countDirectorySkip(skips, 'DIRECTORY_GROUP_TIMEOUT');
+          break;
+        }
+        if (!deterministicListing) {
+          extractionCalls.push(
+            extraction.failureReason === undefined ? {} : { failureReason: extraction.failureReason },
+          );
+        }
+        const extracted = extraction.data;
+        if (segment && coverage && extracted) {
+          coverage.processedThrough += segment.cards.length;
+          coverage.truncated = coverage.processedThrough < coverage.total;
+          coverage.pendingFrom = coverage.truncated ? coverage.processedThrough + 1 : null;
+          if (receipt) {
+            for (const [index, card] of segment.cards.entries()) {
+              if (card.websiteRejection) (receipt.cardRejections ??= []).push({
+                ordinal: receipt.memberRange!.first + index, cardKey: card.key, clause: card.websiteRejection,
+              });
             }
           }
         }
-      }
-      for (const selected of selection.members) {
-        const company = selected as typeof cleanMembers[number];
-        const mapped = mapDirectoryCompanyToRecord({
-          company,
-          listKind: extracted.list_kind,
-          pageUrl: admittedPageUrl,
-          sourceClass: query.sourceClass,
-          isBlockedDomain,
-        });
-        if (deterministicListing && company.card) {
-          mapped.provenance!.contentHash = deterministicListing.pageDigest;
-          mapped.provenance!.parserVersion = deterministicListing.version;
+        if (receipt) receipt.extractedCount = extracted?.companies?.length ?? 0;
+        if (!extracted?.is_directory || !extracted.companies?.length) {
+          if (receipt && extracted) {
+            receipt.outcome = extracted.is_directory ? 'extraction_empty' : 'not_directory';
+            receipt.rejectedCount = receipt.extractedCount;
+            if (useCardEvidence && !extracted.is_directory) {
+              receipt.cardRejections = extracted.companies?.map((_, index) => ({ ordinal: index + 1, clause: 'page.is_directory' }));
+            }
+          }
+          if (page === 0) this.log(receipt ? 'skip: no directory extraction' : `${pageUrl}: not a directory (llm)`);
+          if (segment && extracted) continue;
+          break; // 首页就不是名录 → 放弃；翻页中途变样 → 停
         }
-        out.push({
-          record: mapped,
-          collector: {
-            receipt: extraction.collector,
-            directoryPilot: selection.pilotMembers.has(company),
-            ...(receipt ? { pageReceipt: receipt } : {}),
-            ...(useCardEvidence && receipt ? { cardTrace: {
-              method: deterministicListing ? 'deterministic' : 'model',
-              pageOrdinal: receipt.ordinal,
-              card: company.card,
-            } } : {}),
-          },
+        const sourceDomain = normalizeDomain(sourceUrl) ?? '';
+        const memberWebsite = useCardEvidence ? undefined
+          : directoryMemberWebsites(text, sourceDomain, extracted.companies.map(member => member.name));
+        const cleanMembers = extracted.companies.flatMap((member, index) => {
+          const name = cleanDirectoryCompanyName(member.name);
+          const card = deterministicListing ? deterministicListing.cards[index] :
+            name && segment ? bindDirectoryCard(segment, name) : undefined;
+          const website = card?.websiteUrl ?? (name ? memberWebsite?.(name, member.website) : undefined);
+          const domain = card ? normalizeDirectoryWebsiteDomain(website, sourceDomain) : website;
+          const rejected = !name ? 'name.company' : segment && !card ? 'member.unbound' : isBlockedDomain(domain) ? 'website.allowed_domain'
+            : isDirectoryNoiseEntry({ name, domain, sourceDirectoryDomain: sourceDomain }) ? 'member.company' : undefined;
+          if (rejected || !name) {
+            if (useCardEvidence && receipt && rejected) {
+              (receipt.cardRejections ??= []).push({ ordinal: index + 1, cardKey: card?.key, clause: rejected });
+            }
+            return [];
+          }
+          return [{
+            ...member, name: card?.name ?? name, website: website ?? undefined,
+            ...(useCardEvidence ? { detail_url: undefined, location: card?.country, card, ordinal: index + 1 } : {}),
+          }];
         });
+        const selection = selectDirectoryListingMembers(cleanMembers, query, segmentText,
+          deterministicListing ? Math.max(0, query.limit - out.length) : undefined,
+          segment ? Math.max(0, DIRECTORY_PILOT_LIMIT - pagePilotCount) : DIRECTORY_PILOT_LIMIT);
+        pagePilotCount += selection.pilotMembers.size;
+        if (receipt) {
+          receipt.selectedCount = selection.members.length;
+          receipt.rejectedCount = receipt.extractedCount - selection.members.length;
+          receipt.outcome = receipt.selectedCount > 0 ? 'deduplicated_or_limited' : 'filtered';
+          if (useCardEvidence) {
+            const selected = new Set(selection.members);
+            for (const member of cleanMembers) {
+              if (!selected.has(member) && member.ordinal !== undefined) {
+                (receipt.cardRejections ??= []).push({ ordinal: member.ordinal, cardKey: member.card?.key, clause: 'member.selection' });
+              }
+            }
+          }
+        }
+        for (const selected of selection.members) {
+          const company = selected as typeof cleanMembers[number];
+          const mapped = mapDirectoryCompanyToRecord({
+            company,
+            listKind: extracted.list_kind,
+            cardCountryOnly: useCardEvidence,
+            pageUrl: admittedPageUrl,
+            sourceClass: query.sourceClass,
+            isBlockedDomain,
+          });
+          if (deterministicListing && company.card) {
+            mapped.provenance!.contentHash = deterministicListing.pageDigest;
+            mapped.provenance!.parserVersion = deterministicListing.version;
+          }
+          out.push({
+            record: mapped,
+            collector: {
+              receipt: extraction.collector,
+              directoryPilot: selection.pilotMembers.has(company),
+              ...(receipt ? { pageReceipt: receipt } : {}),
+              ...(useCardEvidence && receipt ? { cardTrace: {
+                method: deterministicListing ? 'deterministic' : 'model',
+                pageOrdinal: receipt.ordinal,
+                card: company.card,
+              } } : {}),
+            },
+          });
+        }
+        this.log(`✓ ${receipt ? 'directory page' : pageUrl}: +${selection.members.length} companies, directory_pilot=${selection.pilotMembers.size} (raw ${extracted.companies.length}, page ${page + 1})`);
+        if (selection.expand && out.length < query.limit) {
+          nextUrl = segment ? segment.nextUrl ?? null : extracted.has_next_page ? nextPageLink(text, sourceUrl, visited) : null;
+        }
+        if (segment && out.length >= query.limit) break;
       }
-      this.log(`✓ ${receipt ? 'directory page' : pageUrl}: +${selection.members.length} companies, directory_pilot=${selection.pilotMembers.size} (raw ${extracted.companies.length}, page ${page + 1})`);
-      pageUrl = extracted.has_next_page && selection.expand && out.length < query.limit
-        ? deterministicListing ? deterministicListing.nextUrl ?? null : nextPageLink(text, sourceUrl, visited)
-        : null;
+      pageUrl = coverage?.truncated ? null : nextUrl;
       page += 1;
     }
     if (retrying) deferrals.dropped += 1;
@@ -991,6 +1033,7 @@ export function mapDirectoryCompanyToRecord(args: {
     detail_url?: string;
   };
   listKind?: string;
+  cardCountryOnly?: boolean;
   pageUrl: string;
   sourceClass: SourceClass;
   isBlockedDomain?: IsBlockedDomain;
@@ -1004,8 +1047,7 @@ export function mapDirectoryCompanyToRecord(args: {
   const listingLocation = cleanDirectoryListingLocation(args.company.location);
   const country = resolveDirectoryCompanyCountry({
     location: listingLocation,
-    pageUrl: args.pageUrl,
-    sourceDirectoryDomain: sourceDomain,
+    ...(args.cardCountryOnly ? {} : { pageUrl: args.pageUrl, sourceDirectoryDomain: sourceDomain }),
   });
   const externalId = domain ? `directory:${domain}` : `directory:${sourceDomain}:${slug(name)}`;
   const detailUrl = stableSourcePageUrl(args.company.detail_url);
@@ -1045,6 +1087,7 @@ export function selectDirectoryListingMembers(
   query: Pick<CompanyDiscoveryQuery, 'filters'>,
   pageText: string,
   deterministicLimit?: number,
+  pilotLimit = DIRECTORY_PILOT_LIMIT,
 ): { members: readonly DirectoryMember[]; pilotMembers: ReadonlySet<DirectoryMember>; expand: boolean } {
   const anchors = productSearchAnchors(query);
   // ICPs written before product intent existed carry no confirmed product: keep the
@@ -1083,7 +1126,7 @@ export function selectDirectoryListingMembers(
       unknownMarketPilot.push(member);
     }
   }
-  const pilot = [...knownMarketPilot, ...unknownMarketPilot].slice(0, deterministicLimit ?? DIRECTORY_PILOT_LIMIT);
+  const pilot = [...knownMarketPilot, ...unknownMarketPilot].slice(0, deterministicLimit ?? pilotLimit);
   return {
     members: deterministicLimit === undefined ? [...matched, ...pilot] : [...matched, ...pilot].slice(0, deterministicLimit),
     pilotMembers: new Set(pilot),

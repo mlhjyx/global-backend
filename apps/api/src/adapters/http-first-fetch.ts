@@ -168,7 +168,7 @@ export interface HttpFirstOptions {
   /** Internal seller and directory DOM projection. */
   evidenceBlocks?: true;
   /** Server-side projection, called before Readability can mutate this response's DOM. */
-  inspectDocument?: (document: Document, canonicalUrl: string, hintFor: ReturnType<typeof navigationHintsFor>) => void;
+  inspectDocument?: (document: Document, canonicalUrl: string, hintFor: ReturnType<typeof navigationHintsFor>) => string | void;
   /** Site-level evidence reads only. Exact page consumers leave this unset. */
   sitemapRoots?: readonly string[];
   onHttpOutcome?: (outcome: PageHttpOutcome) => void;
@@ -429,7 +429,11 @@ function projectStaticHtml(html: string, options: HttpFirstOptions, minChars: nu
     const evidence = options.evidenceBlocks && !options.exactUrl
       ? extractPageEvidenceBlocks(dom, canonicalUrl, new Date((options.nowMs ?? Date.now)()).toISOString())
       : undefined;
-    options.inspectDocument?.(dom, canonicalUrl, navigationHintsFor(dom, canonicalUrl));
+    const directoryMarkdown = options.inspectDocument?.(dom, canonicalUrl, navigationHintsFor(dom, canonicalUrl));
+    if (directoryMarkdown) {
+      return { canonicalUrl, title: null, markdown: directoryMarkdown,
+        contentHash: createHash('sha256').update(directoryMarkdown).digest('hex') };
+    }
     if (evidence) {
       if (assessment.decision !== RENDER_REASON && publicEvidenceSourceUrl(canonicalUrl)) {
         const body = formatPageEvidence(evidence, 850, true);

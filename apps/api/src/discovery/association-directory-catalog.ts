@@ -37,6 +37,8 @@ export interface AssociationDirectoryEntry {
   readonly region: string;
   /** UK-facing directories may also list international members. */
   readonly internationalMembers?: boolean;
+  /** Reviewed markup exceptions apply only on the registered listing path. */
+  readonly cardOverlay?: { kind: 'mta_member_modal' | 'bcas_member_category'; review: string };
   readonly industryTags: readonly string[];
   readonly robotsStatus: 'ALLOWS';
   readonly termsStatus: 'REVIEWED_OK';
@@ -303,6 +305,7 @@ export const ASSOCIATION_DIRECTORY_CATALOG: readonly AssociationDirectoryEntry[]
     countryIso: 'GB',
     region: 'Europe',
     internationalMembers: true,
+    cardOverlay: { kind: 'bcas_member_category', review: 'PR #1304: WordPress member-category cards and two-page regression on /directory/' },
     industryTags: ['air compressor', 'compressed air', 'rotary screw compressor', '空压机', '压缩空气'],
     robotsStatus: 'ALLOWS',
     termsStatus: 'REVIEWED_OK',
@@ -339,6 +342,7 @@ export const ASSOCIATION_DIRECTORY_CATALOG: readonly AssociationDirectoryEntry[]
     countryIso: 'GB',
     region: 'Europe',
     internationalMembers: true,
+    cardOverlay: { kind: 'mta_member_modal', review: '2026-12-06: memberProfileModal + data-member-id; same-card Website and Address sections on /members/' },
     industryTags: ['laser equipment', 'laser cutting', 'laser machinery', 'laser processing', '激光切割', '激光加工', '激光设备'],
     robotsStatus: 'ALLOWS',
     termsStatus: 'REVIEWED_OK',
