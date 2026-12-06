@@ -149,9 +149,14 @@ export async function crawlUrl(
   signal?: AbortSignal,
   budgetMs = CRAWL4AI_REQUEST_TIMEOUT_MS,
   seedOnly = false,
+  inspectRendered?: (html: string, url: string) => void,
 ): Promise<CrawlResult> {
   const result = await renderOne(url, authorizeExternalAction, resolveUrl, beforePhysicalWire, dispatchPhysicalWire,
     workspaceId, semaphore, { waitUntil: 'networkidle' }, signal, budgetMs, seedOnly);
+  if (inspectRendered) {
+    signal?.throwIfAborted();
+    inspectRendered(result.html, result.url);
+  }
   return { url: result.url, text: result.markdown };
 
 }

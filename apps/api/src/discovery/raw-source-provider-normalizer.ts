@@ -381,22 +381,27 @@ function normalizeProvenance(
   providerKey: string,
   value: unknown,
   payload: RawJsonRecord,
+  reject?: (clause: string) => void,
 ): RawJsonRecord | null {
   const input = record(value);
-  if (
-    !input ||
-    !exactKeys(input, [
-      "contentHash",
-      "fetchedAt",
-      "parserVersion",
-      "sourceUrl",
-    ]) ||
-    !validIsoInstant(input.fetchedAt) ||
-    !codeToken(input.parserVersion, 64) ||
-    typeof input.sourceUrl !== "string"
-  )
+  if (!input) {
+    reject?.("provenance.object");
     return null;
-  let sourceUrl = input.sourceUrl;
+  }
+  let invalid = false;
+  const require = (passed: boolean, clause: string) => {
+    if (!passed) {
+      invalid = true;
+      reject?.(clause);
+    }
+  };
+  require(exactKeys(input, ["contentHash", "fetchedAt", "parserVersion", "sourceUrl"]), "provenance.keys");
+  require(validIsoInstant(input.fetchedAt), "provenance.fetchedAt");
+  require(codeToken(input.parserVersion, 64), "provenance.parserVersion");
+  const source = input.sourceUrl;
+  require(typeof source === "string", "provenance.sourceUrl");
+  if (invalid || typeof source !== "string") return null;
+  let sourceUrl = source;
   if (providerKey === "openstreetmap") {
     const normalized = normalizedOsmSourceUrl(sourceUrl, payload);
     if (!normalized) return null;
@@ -452,7 +457,10 @@ function normalizeProvenance(
       return null;
     }
   }
-  if (!isStableSafeHttpsUrl(sourceUrl)) return null;
+  if (!isStableSafeHttpsUrl(sourceUrl)) {
+    reject?.("provenance.sourceUrl");
+    return null;
+  }
   if (payload.monitoredSource !== undefined &&
     (providerKey !== "trade_fair" || input.parserVersion !== MONITORED_COMPANY_PARSER_VERSION)) return null;
   let contentHash = input.contentHash;
@@ -466,7 +474,10 @@ function normalizeProvenance(
   ) {
     contentHash = sha256(`${providerKey}:${contentHash}`);
   }
-  if (typeof contentHash !== "string" || !SHA256.test(contentHash)) return null;
+  if (typeof contentHash !== "string" || !SHA256.test(contentHash)) {
+    reject?.("provenance.contentHash");
+    return null;
+  }
   return {
     sourceUrl,
     fetchedAt: input.fetchedAt,
@@ -566,9 +577,13 @@ const DELEGATED_ATTRIBUTE_NORMALIZERS: Readonly<
 function normalizeAttributes(
   providerKey: string,
   value: unknown,
+  reject?: (clause: string) => void,
 ): RawJsonRecord | null {
   const input = record(value);
-  if (!input) return null;
+  if (!input) {
+    reject?.("attributes.object");
+    return null;
+  }
   const delegated = DELEGATED_ATTRIBUTE_NORMALIZERS[providerKey];
   if (delegated) return delegated(input);
   if (providerKey === "registry") {
@@ -588,19 +603,17 @@ function normalizeAttributes(
     };
   }
   if (providerKey === "directory") {
-    if (
-      !keysWithin(input, [
-        "detail_url",
-        "listing_location",
-        "source_class",
-        "source_directory",
-        "source_kind",
-      ]) ||
-      !validDomain(input.source_directory) ||
-      input.source_class !== "industry_data" ||
-      (input.detail_url != null && !isStableSafeHttpsUrl(input.detail_url))
-    )
+    const checks = [
+      [keysWithin(input, ["detail_url", "listing_location", "source_class", "source_directory", "source_kind"]), "attributes.keys"],
+      [validDomain(input.source_directory), "attributes.source_directory"],
+      [input.source_class === "industry_data", "attributes.source_class"],
+      [input.detail_url == null || isStableSafeHttpsUrl(input.detail_url), "attributes.detail_url"],
+    ] as const;
+    const failed = checks.filter(([passed]) => !passed);
+    if (failed.length) {
+      for (const [, clause] of failed) reject?.(clause);
       return null;
+    }
     return {
       source_kind: "directory",
       source_directory: input.source_directory,
@@ -839,10 +852,14 @@ function normalizeAttributes(
 export function normalizeRawSourceProviderPayload(
   providerKey: string,
   input: RawJsonRecord,
+  reject?: (clause: string) => void,
 ): RawJsonRecord | null {
-  if (!keysWithin(input, PROVIDER_KEYS[providerKey] ?? [])) return null;
-  const attributes = normalizeAttributes(providerKey, input.attributes);
-  const provenance = normalizeProvenance(providerKey, input.provenance, input);
+  if (!keysWithin(input, PROVIDER_KEYS[providerKey] ?? [])) {
+    reject?.("payload.provider_fields");
+    return null;
+  }
+  const attributes = normalizeAttributes(providerKey, input.attributes, reject);
+  const provenance = normalizeProvenance(providerKey, input.provenance, input, reject);
   if (!attributes || !provenance) return null;
   let externalId = input.externalId;
   if (

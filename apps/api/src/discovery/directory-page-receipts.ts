@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DirectoryRobotsDecision } from '../adapters/directory-robots-policy';
+import type { DirectoryListingEvidence, DirectoryListingProjection } from './directory-card-evidence';
 import type { AdmittedPageResult } from '../adapters/http-first-fetch';
 
 export const MAX_DIRECTORY_PAGE_ATTEMPTS = 128;
@@ -24,11 +25,17 @@ export interface DirectoryPageObserver {
   delayMs: number;
   onRobots(decision: DirectoryRobotsDecision): void;
   onFetch(fetch: DirectoryPageFetch): void;
+  onListing?(listing: DirectoryListingEvidence): void;
 }
 
 export interface DirectoryPageReceipt {
   ordinal: number;
   recordIndexes?: number[];
+  extractionMethod?: 'deterministic' | 'model';
+  sourcePageSha256?: string;
+  batchFailure?: 'before_raw_commit';
+  listingProjection?: DirectoryListingProjection;
+  cardRejections?: { ordinal: number; cardKey?: string; clause: string }[];
   url: string | null;
   pageKey: string | null;
   canonicalUrl?: string | null;

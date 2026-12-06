@@ -467,11 +467,13 @@ export function extractHttpFirstPageFromHtml(
     captureNavigation?: CompanyNavigationCapture;
     navigationRecipe?: CompanyNavigationRecipe;
     evidenceBlocks?: true;
+    inspectDocument?: HttpFirstOptions['inspectDocument'];
   } = {},
 ): HttpFirstPage | null {
   try {
     const minChars = options.minChars ?? defaultMinChars();
-    return projectStaticHtml(html, { captureNavigation: options.captureNavigation, navigationRecipe: options.navigationRecipe, evidenceBlocks: options.evidenceBlocks }, minChars,
+    return projectStaticHtml(html, { captureNavigation: options.captureNavigation, navigationRecipe: options.navigationRecipe,
+      evidenceBlocks: options.evidenceBlocks, inspectDocument: options.inspectDocument }, minChars,
       { companyUrl: options.companyUrl ?? pageUrl, pageUrl });
 
   } catch {
