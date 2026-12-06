@@ -35,8 +35,10 @@ export interface AssociationDirectoryEntry {
   readonly selfRelatedDomains?: readonly string[];
   readonly countryIso: AssociationDirectoryCountryIso;
   readonly region: string;
-  /** UK-facing directories may also list international members. */
+  /** Explicit true when international members are known; explicit false only when reviewed rules restrict domicile to countryIso. */
   readonly internationalMembers?: boolean;
+  /** Reviewed markup exceptions apply only on the registered listing path. */
+  readonly cardOverlay?: { kind: 'mta_member_modal' | 'bcas_member_category'; review: string };
   readonly industryTags: readonly string[];
   readonly robotsStatus: 'ALLOWS';
   readonly termsStatus: 'REVIEWED_OK';
@@ -195,6 +197,9 @@ export const ASSOCIATION_DIRECTORY_CATALOG: readonly AssociationDirectoryEntry[]
     domain: 'services.seda.gov.my',
     selfRelatedDomains: ['seda.gov.my'],
     countryIso: 'MY',
+    // The registered PV service provider terms require both the registered and
+    // business address to be in Malaysia (https://services.seda.gov.my/spqp/tnc).
+    internationalMembers: false,
     region: 'Asia',
     industryTags: [...PV_CORE_TAGS, 'rpvsp', 'nem', 'solar installer'],
     robotsStatus: 'ALLOWS',
@@ -303,6 +308,7 @@ export const ASSOCIATION_DIRECTORY_CATALOG: readonly AssociationDirectoryEntry[]
     countryIso: 'GB',
     region: 'Europe',
     internationalMembers: true,
+    cardOverlay: { kind: 'bcas_member_category', review: 'PR #1304: WordPress member-category cards and two-page regression on /directory/' },
     industryTags: ['air compressor', 'compressed air', 'rotary screw compressor', '空压机', '压缩空气'],
     robotsStatus: 'ALLOWS',
     termsStatus: 'REVIEWED_OK',
@@ -339,6 +345,7 @@ export const ASSOCIATION_DIRECTORY_CATALOG: readonly AssociationDirectoryEntry[]
     countryIso: 'GB',
     region: 'Europe',
     internationalMembers: true,
+    cardOverlay: { kind: 'mta_member_modal', review: '2026-12-06: memberProfileModal + data-member-id; same-card Website and Address sections on /members/' },
     industryTags: ['laser equipment', 'laser cutting', 'laser machinery', 'laser processing', '激光切割', '激光加工', '激光设备'],
     robotsStatus: 'ALLOWS',
     termsStatus: 'REVIEWED_OK',

@@ -1,3 +1,4 @@
+import { canonicalDomain } from './canonical-domain';
 import { isContactFreeText } from './raw-source-provider-normalizer';
 /**
  * 名录抽取结果数据清洗与跨名录去重模块（directory → raw_source_record → canonical_company）。
@@ -377,4 +378,85 @@ export function dedupeDirectoryRecords<C>(
     }
   }
   return kept;
+}
+
+// ---------------------------------------------------------------------------
+// Card evidence only (DIRECTORY_CARD_EVIDENCE_ENABLED=1). The functions above are
+// the flag-off path and stay exactly as on main.
+
+/** Wider CTA wording, matched against the whole name only. */
+const CARD_NOISE_NAME_PATTERN_RE =
+  /^(?:(?:(?:gold|silver|bronze|platinum|diamond|principal|founding|strategic|official|media|event|premium|corporate)\s+(?:sponsors?|partners?|supporters?|patrons?|members?)|(?:become|join)\s+(?:a\s+)?member|visit\s+(?:our\s+)?website|(?:click|tap)\s+here|clique\s+aqui|saiba\s+mais|leia\s+mais|veja\s+mais|hier\s+klicken|mehr\s+erfahren|weiterlesen|klik\s+hier|lees\s+meer|meer\s+info|cliquez\s+ici|en\s+savoir\s+plus|(?:haz\s+)?clic\s+aqu[ií]|leer\s+m[aá]s|ver\s+m[aá]s|(?:detayl[ıi]\s+bilgi(?:\s+i[çc]in)?\s*)?t[ıi]klay[ıi]n[ıi]z|find\s+out\s+more|(?:view|more)\s+details|page\s+\d+(?:\s+of\s+\d+)?|all\s+rights\s+reserved)$|showing\s+\d+|filter\s+by\b|sort\s+by\b|search\s+for\b|skip\s+to\b|copyright\s+©?)/iu;
+
+/**
+ * Card names are digested on the card and stored in Raw separately, so cleaning
+ * must be idempotent: repeat to a fixed point.
+ */
+export function cleanDirectoryCardName(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null;
+  let cleaned = raw;
+  for (let pass = 0; ; pass += 1) {
+    const next = normalizeCompanyNameTypography(cleaned)
+      .replace(/!+/gu, '')
+      .replace(/^\(([\p{L}\p{N}]{1,12})\)\s*(?=[\p{L}\p{N}])/u, '$1 ')
+      .replace(/^[-–—|:;,.\s]+/u, '')
+      .replace(LIST_ITEM_PREFIX_RE, '')
+      .replace(MEMBER_BADGE_SUFFIX_RE, '')
+      .replace(/[-–—|:;,\s]+$/u, '')
+      .trim();
+    if (next === cleaned) break;
+    if (pass >= 32) return null;
+    cleaned = next;
+  }
+  if (cleaned.length < 2) return null;
+  if (!/\p{L}/u.test(cleaned)) return null;
+  if (
+    Buffer.byteLength(cleaned, 'utf8') > MAX_CLEAN_NAME_BYTES ||
+    cleaned.split(/\s+/u).length > MAX_CLEAN_NAME_WORDS
+  ) {
+    return null;
+  }
+  return cleaned;
+}
+
+/** Same checks as the flag-off normalizer, then every leading `www.` removed (idempotent). */
+export function normalizeDirectoryCardWebsiteDomain(
+  rawWebsite?: string | null,
+  sourceDirectoryDomain?: string,
+): string | null {
+  const host = normalizeDirectoryWebsiteDomain(rawWebsite, sourceDirectoryDomain);
+  return host ? directoryCardWebsiteHost(host, sourceDirectoryDomain) : null;
+}
+
+/** Host-level part of the card normalizer: canonical, public, not noise, not the directory itself. */
+export function directoryCardWebsiteHost(hostname: string, sourceDirectoryDomain?: string): string | null {
+  const host = canonicalDomain(hostname);
+  if (!host || !VALID_PUBLIC_DOMAIN_RE.test(host)) return null;
+  if (isNoiseHost(host) || isSourceHost(host, sourceDirectoryDomain)) return null;
+  return host;
+}
+
+export function isDirectoryCardNoiseEntry(input: {
+  name: string;
+  domain?: string | null;
+  sourceDirectoryDomain: string;
+}): boolean {
+  const cleanedName = cleanDirectoryCardName(input.name);
+  if (!cleanedName) return true;
+  const lower = cleanedName.toLowerCase().replace(/\s+/gu, ' ').trim();
+  if (NOISE_EXACT_NAMES.has(lower) || CARD_NOISE_NAME_PATTERN_RE.test(lower)) return true;
+  const normalizedDomain = normalizeDomain(input.domain);
+  if (normalizedDomain && (isNoiseHost(normalizedDomain) || isSourceHost(normalizedDomain, input.sourceDirectoryDomain))) {
+    return true;
+  }
+  const entry = findAssociationDirectoryByDomain(input.sourceDirectoryDomain);
+  if (entry) {
+    const candidateKey = normalizeCompanyName(cleanedName);
+    for (const selfName of [entry.name, ...entry.aliases]) {
+      if (lower === selfName.toLowerCase()) return true;
+      const selfKey = normalizeCompanyName(selfName);
+      if (selfKey && candidateKey === selfKey) return true;
+    }
+  }
+  return false;
 }

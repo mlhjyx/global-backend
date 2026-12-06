@@ -1317,6 +1317,11 @@ export function createDiscoveryActivities(deps: {
         await persistPages();
         throw error;
       }
+      // Flag on, but the directory provider ran this whole query on the flag-off path
+      // (some page fell short of card coverage): record it exactly like a flag-off query.
+      const legacyDirectoryQuery = settled.some(item => item.status === 'fulfilled' && item.value.key === 'directory' &&
+        item.value.r.directoryCardTraces === undefined);
+      const directoryCards = captureDirectoryCards && !legacyDirectoryQuery;
       const modelExtractions = sumModelExtractions(
         settled.map((item) =>
           item.status === 'fulfilled' ? item.value.r.modelExtractions : undefined,
@@ -1376,7 +1381,7 @@ export function createDiscoveryActivities(deps: {
           else recordProviderLoss(row, r);
           providersObserved.push(key);
           if (r.records.length > 0) providersHit.push(key);
-          const directoryDiagnostics = captureDirectoryCards && key === 'directory';
+          const directoryDiagnostics = directoryCards && key === 'directory';
           const prepared = prepareRawSourceBatch({
             providerKey: key,
             records: r.records,
@@ -1471,7 +1476,7 @@ export function createDiscoveryActivities(deps: {
             }
           }
         }
-        if (captureDirectoryCards && directoryAttempt) {
+        if (directoryCards && directoryAttempt) {
           await writeDirectoryPageAttempts(transaction, directoryAttempt, directoryPages,
             directoryDispositions, retentionDaysForDirectory);
         }
@@ -1543,7 +1548,7 @@ export function createDiscoveryActivities(deps: {
             resultDigest: digest,
             resultJson: {
               schema: receipt.schemaVersion, digest, completion: { ...completion }, receipt: { ...receipt, providers: [...receipt.providers] },
-              ...(captureDirectoryCards && directoryAttempt ? {
+              ...(directoryCards && directoryAttempt ? {
                 directoryEvidence: {
                   version: 1, attemptId: directoryAttempt.attemptId, recordCount: directoryRecordCount,
                   projectionCount: directoryPages.filter(page => page.listingProjection).length,
@@ -1566,7 +1571,7 @@ export function createDiscoveryActivities(deps: {
         await persistPages();
         throw error;
       });
-      if (!captureDirectoryCards) {
+      if (!directoryCards) {
         await persistPages(captures.find(capture => capture.providerKey === 'directory')?.dispositions);
       }
       await persistDiscoveryProviderResults(deps.prisma, {

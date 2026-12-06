@@ -239,7 +239,7 @@ function tokenArray(
   );
 }
 
-function validCompanyName(value: unknown): value is string {
+export function validCompanyName(value: unknown): value is string {
   if (typeof value !== "string") return false;
   const normalized = value.normalize("NFKC").trim();
   return (
