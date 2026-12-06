@@ -1,6 +1,12 @@
 import { parseHTML } from 'linkedom';
 import { isPdfDocumentUrl } from '../../adapters/pdf-url-guard';
 import { extractPublicContacts } from '../../adapters/contact-extractor';
+import { decodeHtmlEntities } from '../../adapters/html-visible-text';
+import {
+  decodeObfuscatedEmails,
+  extractCfEmails,
+  extractHtmlMailtoEmails,
+} from '../email-deobfuscation';
 import {
   stripCookieBoilerplateText,
   stripCookieConsentOverlays,
@@ -66,29 +72,6 @@ export interface HtmlChannelsAndLinks {
   readonly impressumUrl: string | null;
   readonly statutoryDisclosureUrl?: string | null;
   readonly careersPageUrl: string | null;
-}
-
-const NAMED_HTML_ENTITIES: Readonly<Record<string, string>> = Object.freeze({
-  nbsp: ' ',
-  amp: '&',
-  lt: '<',
-  gt: '>',
-  quot: '"',
-  apos: "'",
-});
-
-/** Single-pass HTML entity decoding (avoids CodeQL js/double-escaping on &amp;lt; etc.). */
-function decodeHtmlEntities(input: string): string {
-  return input.replace(/&(?:([a-z]+)|#(\d+));/giu, (match, name?: string, dec?: string) => {
-    if (name) {
-      return NAMED_HTML_ENTITIES[name.toLowerCase()] ?? match;
-    }
-    if (dec) {
-      const code = Number(dec);
-      return Number.isInteger(code) && code >= 32 && code <= 0x10ffff ? String.fromCodePoint(code) : ' ';
-    }
-    return match;
-  });
 }
 
 function normalizePhone(raw: string): string {
@@ -350,7 +333,12 @@ export function extractHtmlChannelsAndLinks(
   const visibleText = extractVisibleBodyText(html);
   const publicContacts = extractPublicContacts([{ url: pageUrl, text: visibleText }]);
 
-  const allEmails: string[] = [...jsonLd.emails];
+  const allEmails: string[] = [
+    ...jsonLd.emails,
+    ...extractCfEmails(html, 30),
+    ...extractHtmlMailtoEmails(html, 30),
+    ...decodeObfuscatedEmails(websiteLegalText(html), 30),
+  ];
   const allPhones: string[] = [...jsonLd.phones];
   const allSocials: string[] = [...jsonLd.socialLinks];
   for (const contact of publicContacts) {
@@ -374,7 +362,7 @@ export function extractHtmlChannelsAndLinks(
   const hrefRe = /href\s*=\s*(?:"([^"]{1,1000})"|'([^']{1,1000})')/giu;
   let m: RegExpExecArray | null;
   while ((m = hrefRe.exec(html)) !== null) {
-    const rawHref = (m[1] ?? m[2] ?? '').trim();
+    const rawHref = decodeHtmlEntities(m[1] ?? m[2] ?? '').trim();
     if (!rawHref || rawHref.startsWith('#')) continue;
     if (/^mailto:/iu.test(rawHref)) {
       const email = rawHref.replace(/^mailto:/iu, '').split('?', 1)[0]?.trim().toLowerCase() ?? '';

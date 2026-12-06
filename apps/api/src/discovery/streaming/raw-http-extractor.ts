@@ -25,7 +25,6 @@ import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/bud
 import type { Crawl4aiRenderInput, HttpGetInput, HttpGetOutput } from '../../tools/source-tools';
 import type { ExecutionBroker, ToolContext } from '../../tools/tool-contract';
 import { isCompanyWebsitePageUrl, isStatutoryDisclosurePageUrl } from '../impressum/find-legal-pages';
-import { cfRenderEmailGuard, hasEmailAddressToken } from '../impressum/cf-render-email-guard';
 import {
   extractStatutoryDirectorsFromHtml,
   type StatutoryDirector,
@@ -269,26 +268,6 @@ function isWafStubHtml(html: string): boolean {
   return isWafOrStubWebsiteSummary(visible);
 }
 
-/**
- * C1b: the renderer runs Cloudflare's own email decoder, so a rendered page keeps only the addresses
- * its raw HTML (same page, plain HTTP) already showed in plain form. Runs before channel extraction
- * and cache warming. An empty baseline means the raw page could not be read.
- */
-function guardRenderedHtml(input: ExtractCompanyWebsiteStreamingInput, html: string, rawBaseline: string): string {
-  if (!rawBaseline) {
-    if (hasEmailAddressToken(html)) {
-      console.log(`[streaming-l1] ${input.domain}: rendered page with addresses but no raw baseline`);
-    }
-    return html;
-  }
-  const withheld = new Set<string>();
-  const guarded = cfRenderEmailGuard(rawBaseline)?.apply(html, withheld) ?? html;
-  if (withheld.size) {
-    console.log(`[streaming-l1] ${input.domain}: ${withheld.size} rendered-only address(es) withheld (Cloudflare-obfuscated on the raw page)`);
-  }
-  return guarded;
-}
-
 async function tryBoundedCrawl4aiRender(
   input: ExtractCompanyWebsiteStreamingInput,
   primaryUrl: string,
@@ -431,7 +410,7 @@ async function fetchSinglePageHtml(
   }
   if (rendered.kind === 'ok') {
     return {
-      html: guardRenderedHtml(input, rendered.html, rawIsWafStub ? '' : rawText),
+      html: rendered.html,
       finalUrl: rendered.finalUrl,
       method: 'crawl4ai',
       usedCrawl4aiFallback: true,
@@ -553,7 +532,7 @@ async function fetchHomepage(input: ExtractCompanyWebsiteStreamingInput, url: st
 
   const render = (slow: boolean, ms: number) => bounded(ms, async scoped => {
     const result = await tryBoundedCrawl4aiRender(scoped, home.finalUrl, 'home', home.usedWwwRetry, slow);
-    if (result.kind === 'ok') return { ...home, html: guardRenderedHtml(scoped, result.html, home.html),
+    if (result.kind === 'ok') return { ...home, html: result.html,
       method: 'crawl4ai', finalUrl: result.finalUrl, usedCrawl4aiFallback: true } as PageFetchOutcome;
     return { ...emptyPage(home.finalUrl, result.kind === 'empty' ? 'RENDER_EMPTY' : result.kind.toUpperCase()),
       robotsBlocked: result.kind === 'robots_blocked', usedCrawl4aiFallback: true };
