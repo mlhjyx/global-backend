@@ -131,7 +131,7 @@
       "class": "platform_table",
       "owner": "backend-platform",
       "expiresAt": "2027-01-31",
-      "reason": "平台级 CC BY 4.0 专利著录项与 500 字截断摘要主表（UNLOGGED，无 workspace_id、无住址；含自然人申请人姓名与国别并经 has_natural_person_assignee 标记，负责人已接受，app_user 仅 SELECT）"
+      "reason": "平台级 CC BY 4.0 专利著录项、状态/PCT 号与 500 字截断摘要主表（UNLOGGED，无 workspace_id、无住址；含自然人申请人姓名与国别并经 has_natural_person_assignee 标记，负责人已接受，app_user 仅 SELECT）"
     },
     "patent.publication_assignee": {
       "class": "platform_table",
@@ -144,6 +144,12 @@
       "owner": "backend-platform",
       "expiresAt": "2027-01-31",
       "reason": "平台级 CC BY 4.0 专利文献发明人表（UNLOGGED，无 workspace_id、无住址；存发明人姓名与国别且固定 is_natural_person=true 标记供定位删除，负责人已接受，app_user 仅 SELECT）"
+    },
+    "patent.publication_research": {
+      "class": "platform_table",
+      "owner": "backend-platform",
+      "expiresAt": "2027-01-31",
+      "reason": "平台级 CC BY 4.0 Google Patents Research 语义增强副表（UNLOGGED，无 workspace_id、无任何自然人姓名或住址，仅存公开号、前 16 个 top_terms 与前 10 个相似专利公开号，app_user 仅 SELECT）"
     },
     "patent.sync_run": {
       "class": "platform_table",

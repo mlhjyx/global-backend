@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Verifies that runtime service principals connect cleanly with exact
 # NOSUPERUSER/NOBYPASSRLS/single-group-membership invariants and that
-# app_user has zero write/delete/truncate privileges on the 16 public + 8 patent
+# app_user has zero write/delete/truncate privileges on the 16 public + up to 9 patent
 # un-RLS'd platform tables (gracefully reporting skip when run pre-migration).
 
 for var in OUTBOX_RELAY_DATABASE_URL MEMORY_OUTBOX_DATABASE_URL CUSTOMER_WORKER_OPS_DATABASE_URL; do
@@ -213,8 +213,24 @@ BEGIN
       RAISE EXCEPTION 'APP_USER_MISSING_PATENT_SELECT_PRIVILEGE: %', tbl;
     END IF;
   END LOOP;
+
+  IF to_regclass('patent.publication_research') IS NOT NULL THEN
+    IF has_table_privilege(current_user, 'patent.publication_research', 'INSERT')
+       OR has_table_privilege(current_user, 'patent.publication_research', 'UPDATE')
+       OR has_table_privilege(current_user, 'patent.publication_research', 'DELETE')
+       OR has_table_privilege(current_user, 'patent.publication_research', 'TRUNCATE')
+       OR has_any_column_privilege(current_user, 'patent.publication_research', 'INSERT')
+       OR has_any_column_privilege(current_user, 'patent.publication_research', 'UPDATE')
+    THEN
+      RAISE EXCEPTION 'APP_USER_FORBIDDEN_WRITE_PRIVILEGE: patent.publication_research';
+    END IF;
+
+    IF NOT has_table_privilege(current_user, 'patent.publication_research', 'SELECT') THEN
+      RAISE EXCEPTION 'APP_USER_MISSING_PATENT_SELECT_PRIVILEGE: patent.publication_research';
+    END IF;
+  END IF;
 END $$;
 SQL
-    echo "[verify-runtime-service-principals] app_user 24-table write revocation, patent 8-table read-only, and patent_import_writer drift check ok"
+    echo "[verify-runtime-service-principals] app_user public/patent write revocation, patent read-only, and patent_import_writer drift check ok"
   fi
 fi
