@@ -1330,12 +1330,12 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
             if (rejected) (receipt.cardRejections ??= []).push({ ordinal, cardKey: card?.key, clause: rejected });
             return [];
           }
-          if (directoryMemberContactAddressEnabled() && card.detailRejection) {
+          if (directoryMemberContactAddressEnabled() && deterministicListing && card.detailRejection) {
             (receipt.cardRejections ??= []).push({ ordinal, cardKey: card.key, clause: card.detailRejection });
           }
           return [{
             ...member, name: card.name, website: website ?? undefined,
-            detail_url: directoryMemberContactAddressEnabled() ? card.detailUrl : undefined,
+            detail_url: directoryMemberContactAddressEnabled() && deterministicListing ? card.detailUrl : undefined,
             location: card.country, card, ordinal,
           }];
         });

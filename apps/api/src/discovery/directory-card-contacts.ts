@@ -50,7 +50,9 @@ export interface ExtractDirectoryCardContactsOptions {
   pageUrl: string;
   owned: (el: Element) => boolean;
   ownedElements?: readonly Element[];
+  ownedAnchors?: readonly Element[];
   companyName: string;
+  companyNorm?: string;
   nameSource?: Element;
   secretariat?: SecretariatContactExclusions;
 }
@@ -60,6 +62,7 @@ export interface ExtractedDirectoryCardContactsResult {
   channels: DirectoryCardChannel[];
   detailUrl?: string;
   phoneCountryHint?: string;
+  ownedElements?: readonly Element[];
   rejection?: 'detail.contact_cap_exceeded' | 'detail.channel_cap_exceeded';
 }
 
@@ -105,9 +108,6 @@ const INLINE_PHONE_LINE_RE =
   /(?:^|[\n;|•])[^\S\n]*(?:phone(?:\s*(?:number|no\.?))?|tel\.?(?:ephone|efon|efone|efoon|[ée]fono)?|t[ée]l\.?(?:[ée]phone)?|gsm|cep(?:\s*tel(?:efonu)?)?|mobil(?:e)?|switchboard|santral|fone)\s*[:.\-–—]\s*([^\n<;|•]{5,64})/giu;
 const INLINE_EMAIL_LINE_RE =
   /(?:^|[\n;|•])[^\S\n]*(?:e-?mail(?:\s*address)?|mail|e-?posta|correo|courriel)\s*[:.\-–—]\s*([^\n<;|•]{5,120})/giu;
-
-const THIRD_PARTY_AGENCY_BLOCK_RE =
-  /^(?:issued\s+by|prepared\s+by|distributed\s+by|press\s+(?:contact|enquiries|inquiries|office)|media\s+(?:contact|enquiries|inquiries|relations)|pr\s+(?:agency|contact|enquiries))\s*[:\-–—]/iu;
 
 const HONORIFIC_PREFIX_RE =
   /^(?:(?:univ\.?\s*-?\s*prof\.?|prof\.?|dr\.?(?:\s*med\.?|\s*rer\.?\s*nat\.?|\s*-?\s*ing\.?|\s*[öo]ğr\.?\s*[üu]yesi)?|habil\.?|do[çc]\.?\s*dr\.?|dipl\.?\s*-?\s*(?:ing|kfm|wirt\.?-?ing|volksw|phys|chem|math|inf)\.?(?:\s*\((?:fh|tu|th)\))?|y[üu]k\.?\s*m[üu]h\.?|m[üu]h\.?|av\.?|avukat|ing\.?|eng\.?|arq\.?|mr\.?|mrs\.?|ms\.?|miss|herr|frau|sn\.?|say[ıi]n|sr\.?|sra\.?|ir\.?|drs\.?|mag\.?|dkfm\.?|m\.?sc\.?|b\.?sc\.?|mba)\s+)+/iu;
@@ -276,13 +276,18 @@ export function validateDirectoryDetailUrl(detailRaw: string | undefined, pageUr
   const byteLen = Buffer.byteLength(detail, 'utf8');
   if (byteLen < 9 || byteLen > 2048) return undefined;
   if (/[\s\p{Cc}#@]/u.test(detail) || /%(?:25|40)/iu.test(detail)) return undefined;
-  if (SQL_EMAIL_GUARD.test(detail) || SQL_SECRET_WORD_GUARD.test(detail) || SQL_SK_TOKEN_GUARD.test(detail)) {
+  if (SQL_SECRET_WORD_GUARD.test(detail) || (/sk-/iu.test(detail) && SQL_SK_TOKEN_GUARD.test(detail)) || (detail.includes('@') && SQL_EMAIL_GUARD.test(detail))) {
     return undefined;
   }
   return detail;
 }
 
 function foldAsciiForms(value: string): string[] {
+  // Fast ASCII path when input contains only printable ASCII characters
+  if (!/[^\x20-\x7e]/u.test(value)) {
+    const clean = value.toLowerCase().replace(/[^a-z0-9]+/gu, ' ').trim();
+    return clean ? [clean] : [];
+  }
   const base = value
     .normalize('NFKC')
     .replace(/İ/gu, 'i')
@@ -356,9 +361,8 @@ export function extractSecretariatContactExclusions(
       tag === 'footer' ||
       tag === 'header' ||
       el.getAttribute('role') === 'contentinfo' ||
-      el.getAttribute('data-elementor-type') === 'footer' ||
       el.classList.contains('site-footer') ||
-      el.classList.contains('elementor-location-footer');
+      el.classList.contains('site-header');
     if (!isChrome) continue;
     if ([...seenRoots].some((r) => r.contains(el))) continue;
     seenRoots.add(el);
@@ -421,6 +425,10 @@ function cleanCandidateEmail(raw: string, secretariat?: SecretariatContactExclus
 
 function extractEmailsFromText(text: string, secretariat?: SecretariatContactExclusions): string[] {
   if (!text.includes('@')) return [];
+  if (!/\s/u.test(text)) {
+    const direct = cleanCandidateEmail(text, secretariat);
+    if (direct) return [direct];
+  }
   const cleanedSource = text.normalize('NFKC').replace(/\[email\s*protected\]/giu, ' ');
   const out: string[] = [];
   const seen = new Set<string>();
@@ -555,7 +563,7 @@ function isFaxContext(el: Element, cardRoot: Element): boolean {
     if (cls.includes('fax')) return true;
     const tag = cur.localName;
     if (tag === 'li' || tag === 'p' || tag === 'div' || tag === 'td' || tag === 'dd') {
-      for (const child of cur.children) {
+      for (let child = cur.firstElementChild; child; child = child.nextElementSibling) {
         if ((child.getAttribute('class') ?? '').toLowerCase().includes('fax')) return true;
       }
       const ownPrefix = (cur.textContent ?? '').replace(/\s+/gu, ' ').trim().slice(0, 24);
@@ -566,30 +574,6 @@ function isFaxContext(el: Element, cardRoot: Element): boolean {
   }
   const prev = el.previousSibling?.textContent?.trim() ?? el.previousElementSibling?.textContent?.trim() ?? '';
   return FAX_LABEL_RE.test(prev.slice(-24).trim());
-}
-
-function isForeignAgencyProseBlock(el: Element, companyName: string, cardRoot?: Element): boolean {
-  let block: Element | null = null;
-  for (let cur: Element | null = el; cur && cur !== cardRoot; cur = cur.parentElement) {
-    if (cur.localName === 'p' || cur.localName === 'blockquote' || cur.localName === 'aside') {
-      block = cur;
-      break;
-    }
-  }
-  if (!block) return false;
-  const text = (block.textContent ?? '').replace(/\s+/gu, ' ').trim();
-  if (THIRD_PARTY_AGENCY_BLOCK_RE.test(text)) return true;
-  const behalf = /^on\s+behalf\s+of\s*:\s*([^,.\n]{3,80})/iu.exec(text);
-  if (behalf) {
-    const targetNorm = normalizeCompanyName(behalf[1]!);
-    const cardNorm = normalizeCompanyName(companyName);
-    if (targetNorm && cardNorm) {
-      const targetWords = new Set(targetNorm.split(' ').filter((w) => w.length >= 3));
-      const overlap = cardNorm.split(' ').some((w) => w.length >= 3 && targetWords.has(w));
-      if (!overlap) return true;
-    }
-  }
-  return false;
 }
 
 function stripHonorifics(raw: string): string {
@@ -798,16 +782,26 @@ const CONTACT_SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template']);
 const CONTACT_BLOCK_TAGS = new Set(['p', 'div', 'li', 'tr', 'dt', 'dd']);
 const CONTACT_LABEL_TAGS = new Set(['dt', 'th', 'strong', 'b', 'label', 'span']);
 const PHONE_ICON_CLASS_RE = /(?:icon-call|icon-phone|icon-tel|fa-phone|phone-icon)/iu;
+const PERSON_BLOCK_CLASS_RE = /(?:^|\s)(?:person|contact-person|member-contact|representative)(?=$|\s)/u;
+const PERSON_NAME_CLASS_RE = /(?:^|\s)(?:fullname|person-name|contact-name)(?=$|\s)/u;
+const PERSON_ROLE_CLASS_RE = /(?:^|\s)(?:role|position|job-title|contact-role|contact-title)(?=$|\s)/u;
+const PHONE_BOX_CLASS_RE = /(?:^|\s)(?:phone|tel|telephone)(?=$|\s)/u;
+const MAIL_BOX_CLASS_RE = /email|(?:^|\s)mail(?=$|\s)/iu;
+
+function isCfEmailElement(el: Element): boolean {
+  const cls = el.getAttribute('class');
+  return Boolean((cls && cls.includes('__cf_email__')) || el.hasAttribute('data-cfemail'));
+}
 
 function hasCfEmailChild(el: Element): boolean {
-  if (el.classList.contains('__cf_email__') || el.hasAttribute('data-cfemail')) return true;
-  for (const child of el.children) {
+  if (isCfEmailElement(el)) return true;
+  for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
     if (hasCfEmailChild(child)) return true;
   }
   return false;
 }
 
-function buildCardTextForLabeledLines(root: Element): string {
+function buildCardTextForLabeledLines(root: Element, cardHasCfEmail: boolean): string {
   const chunks: string[] = [];
   const walk = (n: Node) => {
     if (n.nodeType === 3) {
@@ -818,17 +812,14 @@ function buildCardTextForLabeledLines(root: Element): string {
     const el = n as Element;
     const tag = el.localName;
     if (CONTACT_SKIP_TAGS.has(tag)) return;
-    if (el.classList.contains('__cf_email__') || el.hasAttribute('data-cfemail')) return;
+    if (cardHasCfEmail && isCfEmailElement(el)) return;
     if (tag === 'br') {
       chunks.push('\n');
       return;
     }
-    if ((tag === 'p' || tag === 'blockquote' || tag === 'aside') && THIRD_PARTY_AGENCY_BLOCK_RE.test((el.textContent ?? '').trim())) {
-      return;
-    }
     const isBlock = CONTACT_BLOCK_TAGS.has(tag);
     if (isBlock) chunks.push('\n');
-    for (const c of el.childNodes) walk(c);
+    for (let c = el.firstChild; c; c = c.nextSibling) walk(c);
     if (isBlock) chunks.push('\n');
   };
   walk(root);
@@ -837,7 +828,7 @@ function buildCardTextForLabeledLines(root: Element): string {
 
 function ancestorHasClass(el: Element, root: Element, predicate: (cls: string, cur: Element) => boolean): boolean {
   for (let cur: Element | null = el; cur && cur !== root; cur = cur.parentElement) {
-    const cls = cur.getAttribute('class') ?? '';
+    const cls = cur.getAttribute('class');
     if (cls && predicate(cls, cur)) return true;
   }
   return false;
@@ -849,12 +840,16 @@ export function extractDirectoryCardContacts(
 ): ExtractedDirectoryCardContactsResult {
   const { node, pageUrl, owned, companyName, nameSource, secretariat } = options;
   const companyForms = foldAsciiForms(companyName);
+  let cachedCompanyNorm = options.companyNorm;
+  const getCompanyNorm = () => (cachedCompanyNorm ??= normalizeCompanyName(companyName));
 
+  let cardHasCfEmail = false;
   const ownedEls: readonly Element[] = options.ownedElements ?? (() => {
     const acc: Element[] = [];
     const walk = (cur: Element) => {
-      for (const child of cur.children) {
+      for (let child = cur.firstElementChild; child; child = child.nextElementSibling) {
         if (CONTACT_SKIP_TAGS.has(child.localName)) continue;
+        if (!cardHasCfEmail && isCfEmailElement(child)) cardHasCfEmail = true;
         if (owned(child)) acc.push(child);
         walk(child);
       }
@@ -862,6 +857,9 @@ export function extractDirectoryCardContacts(
     walk(node);
     return acc;
   })();
+  if (options.ownedElements) {
+    cardHasCfEmail = ownedEls.some(isCfEmailElement);
+  }
 
   const explicitContacts: Array<{
     fullName: string;
@@ -897,25 +895,27 @@ export function extractDirectoryCardContacts(
 
   // Semantic person containers (.person, .contact-person, .member-contact, .representative, [itemprop="employee"])
   for (const block of ownedEls) {
+    const bCls = block.getAttribute('class');
     const isPersonBlock =
-      block.classList.contains('person') ||
-      block.classList.contains('contact-person') ||
-      block.classList.contains('member-contact') ||
-      block.classList.contains('representative') ||
+      (bCls && PERSON_BLOCK_CLASS_RE.test(bCls)) ||
       block.getAttribute('itemprop') === 'employee' ||
       (block.getAttribute('itemtype') ?? '').endsWith('/Person');
-    if (!isPersonBlock || isForeignAgencyProseBlock(block, companyName, node)) continue;
+    if (!isPersonBlock) continue;
     let nameEl: Element | undefined;
     let roleEl: Element | undefined;
-    for (const sub of ownedEls) {
-      if (!block.contains(sub)) continue;
-      if (!nameEl && (sub.classList.contains('fullname') || sub.classList.contains('person-name') || sub.classList.contains('contact-name') || sub.getAttribute('itemprop') === 'name')) {
-        nameEl = sub;
+    const scanPerson = (cur: Element) => {
+      for (let sub = cur.firstElementChild; sub; sub = sub.nextElementSibling) {
+        const sCls = sub.getAttribute('class');
+        if (!nameEl && ((sCls && PERSON_NAME_CLASS_RE.test(sCls)) || sub.getAttribute('itemprop') === 'name')) {
+          nameEl = sub;
+        }
+        if (!roleEl && ((sCls && PERSON_ROLE_CLASS_RE.test(sCls)) || sub.getAttribute('itemprop') === 'jobTitle')) {
+          roleEl = sub;
+        }
+        if (!nameEl || !roleEl) scanPerson(sub);
       }
-      if (!roleEl && (sub.classList.contains('role') || sub.classList.contains('position') || sub.classList.contains('job-title') || sub.classList.contains('contact-role') || sub.classList.contains('contact-title') || sub.getAttribute('itemprop') === 'jobTitle')) {
-        roleEl = sub;
-      }
-    }
+    };
+    scanPerson(block);
     if (nameEl && nameEl !== nameSource) {
       const rawName = (nameEl.textContent ?? '').trim();
       const rawRole = roleEl ? (roleEl.textContent ?? '').trim() : undefined;
@@ -928,8 +928,8 @@ export function extractDirectoryCardContacts(
     let pendingName: { text: string; container: Element } | undefined;
     let pendingRole: string | undefined;
     for (const label of ownedEls) {
-      if (!CONTACT_LABEL_TAGS.has(label.localName) || label === nameSource || label.children.length > 1) continue;
-      if (isForeignAgencyProseBlock(label, companyName, node)) continue;
+      if (!CONTACT_LABEL_TAGS.has(label.localName) || label === nameSource) continue;
+      if (label.firstElementChild?.nextElementSibling) continue;
       const labelText = (label.textContent ?? '').replace(/\s+/gu, ' ').trim();
       if (!labelText || labelText.length > 36) continue;
       if (!pendingName && PERSON_LABEL_RE.test(labelText)) {
@@ -944,12 +944,21 @@ export function extractDirectoryCardContacts(
     }
   }
 
-  const rawCheckText = explicitContacts.length === 0 ? buildCardTextForLabeledLines(node) : undefined;
+  let lazyNodeText: string | undefined;
+  const getNodeText = () => {
+    if (lazyNodeText === undefined) lazyNodeText = node.textContent ?? '';
+    return lazyNodeText;
+  };
+  let lazyCardLines: string | undefined;
+  const getCardLines = () => {
+    if (lazyCardLines === undefined) lazyCardLines = buildCardTextForLabeledLines(node, cardHasCfEmail);
+    return lazyCardLines;
+  };
 
-  if (explicitContacts.length === 0 && rawCheckText &&
-      /(?:contact|representative|ansprechpartner|kontaktperson|contato|respons|representante|contactpersoon|vertegenwoordiger|yetkili|iletişim|temsilci|interlocuteur|referente)/iu.test(rawCheckText)) {
+  if (explicitContacts.length === 0 &&
+      /(?:contact|representative|ansprechpartner|kontaktperson|contato|respons|representante|contactpersoon|vertegenwoordiger|yetkili|iletişim|temsilci|interlocuteur|referente)\s*[:\-–—]/iu.test(getNodeText())) {
     INLINE_PERSON_LINE_RE.lastIndex = 0;
-    for (const m of rawCheckText.matchAll(INLINE_PERSON_LINE_RE)) {
+    for (const m of getCardLines().matchAll(INLINE_PERSON_LINE_RE)) {
       const candidateText = m[1]!.trim();
       const splitComma = /^([^,–—-]{4,50}?)(?:\s*,\s*|\s+[-–—]\s+)([^,–—-]{2,60})$/u.exec(candidateText);
       if (splitComma && !HONORIFIC_SUFFIX_RE.test(candidateText)) {
@@ -966,7 +975,8 @@ export function extractDirectoryCardContacts(
   }
 
   // Partition owned anchors once
-  const ownedAnchors = ownedEls.filter((el) => el.localName === 'a' && el.hasAttribute('href'));
+  const ownedAnchors: readonly Element[] =
+    options.ownedAnchors ?? ownedEls.filter((el) => el.localName === 'a' && el.hasAttribute('href'));
 
   // 2) Collect all card emails (visible text preferred over mistyped mailto: href when visible text is a valid email)
   const emails: string[] = [];
@@ -979,13 +989,12 @@ export function extractDirectoryCardContacts(
   };
 
   for (const anchor of ownedAnchors) {
-    if (isForeignAgencyProseBlock(anchor, companyName, node)) continue;
     const href = (anchor.getAttribute('href') ?? '').trim().replace(/^["']+|["']+$/gu, '');
-    if (/cdn-cgi\/l\/email-protection/iu.test(href) || hasCfEmailChild(anchor)) {
+    if (/cdn-cgi\/l\/email-protection/iu.test(href) || (cardHasCfEmail && hasCfEmailChild(anchor))) {
       continue;
     }
     const isMailto = /^mailto:/iu.test(href);
-    const inMailField = !isMailto && ancestorHasClass(anchor, node, (cls) => /email/iu.test(cls) || /\bmail\b/iu.test(cls));
+    const inMailField = !isMailto && ancestorHasClass(anchor, node, (cls) => MAIL_BOX_CLASS_RE.test(cls));
     if (!isMailto && !inMailField) continue;
 
     const visibleText = (anchor.textContent ?? '').replace(/\s+/gu, ' ').trim();
@@ -999,10 +1008,10 @@ export function extractDirectoryCardContacts(
 
   // Labeled email rows / inline text (catches plain-text emails without <a href="mailto:">)
   for (const label of ownedEls) {
-    const cls = label.getAttribute('class') ?? '';
-    const isMailContainer = label.classList.contains('mail') || (Boolean(cls) && /email/iu.test(cls));
+    const cls = label.getAttribute('class');
+    const isMailContainer = Boolean(cls && MAIL_BOX_CLASS_RE.test(cls));
     if (!CONTACT_LABEL_TAGS.has(label.localName) && !isMailContainer) continue;
-    if (isForeignAgencyProseBlock(label, companyName, node) || hasCfEmailChild(label)) continue;
+    if (cardHasCfEmail && hasCfEmailChild(label)) continue;
     const txt = (label.textContent ?? '').replace(/\s+/gu, ' ').trim();
     if (EMAIL_LABEL_RE.test(txt)) {
       const val = readLabelValueText(label, node);
@@ -1011,12 +1020,7 @@ export function extractDirectoryCardContacts(
       for (const e of extractEmailsFromText(txt, secretariat)) pushEmail(e);
     }
   }
-  let lazyCardLines = rawCheckText;
-  const getCardLines = () => {
-    if (lazyCardLines === undefined) lazyCardLines = buildCardTextForLabeledLines(node);
-    return lazyCardLines;
-  };
-  if (/(?:mail|posta|correo|courriel)\s*[:.\-–—]/iu.test(getCardLines())) {
+  if (/(?:mail|posta|correo|courriel)\s*[:.\-–—]/iu.test(getNodeText())) {
     INLINE_EMAIL_LINE_RE.lastIndex = 0;
     for (const m of getCardLines().matchAll(INLINE_EMAIL_LINE_RE)) {
       for (const e of extractEmailsFromText(m[1]!, secretariat)) pushEmail(e);
@@ -1036,11 +1040,10 @@ export function extractDirectoryCardContacts(
 
   // 3a) <a href="tel:..."> and links inside explicit .phone containers
   for (const anchor of ownedAnchors) {
-    if (isFaxContext(anchor, node) || isForeignAgencyProseBlock(anchor, companyName, node)) continue;
+    if (isFaxContext(anchor, node)) continue;
     const rawHref = (anchor.getAttribute('href') ?? '').trim().replace(/^["']+|["']+$/gu, '');
     const isTel = /^tel:/iu.test(rawHref);
-    const inPhoneBox = !isTel && ancestorHasClass(anchor, node, (_, cur) =>
-      cur.classList.contains('phone') || cur.classList.contains('tel') || cur.classList.contains('telephone'));
+    const inPhoneBox = !isTel && ancestorHasClass(anchor, node, (cls) => PHONE_BOX_CLASS_RE.test(cls));
     if (!isTel && !inPhoneBox) continue;
     if (/^(?:mailto:|https?:|javascript:|#)/iu.test(rawHref)) continue;
 
@@ -1071,7 +1074,7 @@ export function extractDirectoryCardContacts(
   for (const icon of ownedEls) {
     const cls = icon.getAttribute('class') ?? '';
     if (!cls || !PHONE_ICON_CLASS_RE.test(cls)) continue;
-    if (isFaxContext(icon, node) || isForeignAgencyProseBlock(icon, companyName, node)) continue;
+    if (isFaxContext(icon, node)) continue;
     let host: Element | null = null;
     for (let cur: Element | null = icon.parentElement; cur && cur !== node; cur = cur.parentElement) {
       const t = cur.localName;
@@ -1084,15 +1087,15 @@ export function extractDirectoryCardContacts(
 
   // 3d) Labeled phone elements & inline labeled lines ("Tel: ...", "Telefon: ...", including inside card descriptions)
   for (const label of ownedEls) {
-    if (!CONTACT_LABEL_TAGS.has(label.localName) || label.children.length > 1) continue;
-    if (isFaxContext(label, node) || isForeignAgencyProseBlock(label, companyName, node)) continue;
+    if (!CONTACT_LABEL_TAGS.has(label.localName) || label.firstElementChild?.nextElementSibling) continue;
+    if (isFaxContext(label, node)) continue;
     const txt = (label.textContent ?? '').replace(/\s+/gu, ' ').trim();
     if (PHONE_LABEL_RE.test(txt)) {
       const val = readLabelValueText(label, node);
       if (val) for (const ph of parsePhoneField(val, true, secretariat)) pushPhone(ph);
     }
   }
-  if (/(?:phone|tel|t[ée]l|gsm|cep|mobil|switchboard|santral|fone)[^\n:]{0,12}[:.\-–—]/iu.test(getCardLines())) {
+  if (/(?:phone|tel|t[ée]l|gsm|cep|mobil|switchboard|santral|fone)[^\n:]{0,12}[:.\-–—]/iu.test(getNodeText())) {
     INLINE_PHONE_LINE_RE.lastIndex = 0;
     for (const m of getCardLines().matchAll(INLINE_PHONE_LINE_RE)) {
       for (const ph of parsePhoneField(m[1]!, true, secretariat)) pushPhone(ph);
@@ -1149,30 +1152,32 @@ export function extractDirectoryCardContacts(
 
   // 5) Extract same-site detail_url from owned <a href> anchors
   let detailUrl: string | undefined;
-  const companyNorm = normalizeCompanyName(companyName);
+  const pageBaseHost = /^https:\/\/([A-Za-z0-9.-]+)(?::443)?(?:\/|\?|$)/u.exec(pageUrl)?.[1]?.toLowerCase().replace(/^www\./u, '');
   const detailCandidates: Array<{ url: string; priority: number }> = [];
   for (const anchor of ownedAnchors) {
-    if (isForeignAgencyProseBlock(anchor, companyName, node)) continue;
     const rawHref = (anchor.getAttribute('href') ?? '').trim();
-    if (!rawHref || /^(?:mailto|tel|callto|sms|whatsapp|javascript|#):/iu.test(rawHref) || rawHref.startsWith('#')) {
+    if (!rawHref || /^(?:mailto|tel|callto|sms|whatsapp|javascript|#):|^http:\/\//iu.test(rawHref) || rawHref.startsWith('#')) {
+      continue;
+    }
+    if (pageBaseHost && /^https?:\/\//iu.test(rawHref) && !rawHref.toLowerCase().includes(pageBaseHost)) {
       continue;
     }
     const validUrl = validateDirectoryDetailUrl(rawHref, pageUrl);
     if (!validUrl) continue;
     // Skip obvious taxonomy/filter/pagination links
-    if (/\/(?:category|categories|tag|tags|sector|sectors|page|filter)\b/iu.test(new URL(validUrl).pathname)) {
+    const validPathname = new URL(validUrl).pathname;
+    if (/\/(?:category|categories|tag|tags|sector|sectors|page|filter)\b/iu.test(validPathname)) {
       continue;
     }
     const label = (anchor.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    const labelNorm = normalizeCompanyName(label);
-    const matchesName =
+    const directNameMatch =
       anchor === nameSource ||
-      (nameSource && anchor.contains(nameSource)) ||
-      (Boolean(companyNorm) && labelNorm === companyNorm);
-    const isProfilePath = /\/(?:members?|mitglieder|uyeler(?:imiz)?|associados|leden|directory|profile|company|empresa|firma)\//iu.test(
-      new URL(validUrl).pathname,
+      Boolean(nameSource && (anchor.contains(nameSource) || (nameSource.contains(anchor) && label === companyName)));
+    const matchesName = directNameMatch || (Boolean(label) && Boolean(getCompanyNorm()) && normalizeCompanyName(label) === getCompanyNorm());
+    const isProfilePath = !matchesName && /\/(?:members?|mitglieder|uyeler(?:imiz)?|associados|leden|directory|profile|company|empresa|firma)\//iu.test(
+      validPathname,
     );
-    const isProfileLabel = /^(?:view\s+profile|profile|member\s+profile|details?|more\s+details|read\s+more|mehr\s+erfahren|detay(?:lar)?|ver\s+perfil)$/iu.test(
+    const isProfileLabel = !matchesName && !isProfilePath && /^(?:view\s+profile|profile|member\s+profile|details?|more\s+details|read\s+more|mehr\s+erfahren|detay(?:lar)?|ver\s+perfil)$/iu.test(
       label,
     );
     if (matchesName) detailCandidates.push({ url: validUrl, priority: 1 });
@@ -1191,15 +1196,16 @@ export function extractDirectoryCardContacts(
 
   // Enforce anomaly cap of 50 without silent truncation (§7.3.3)
   if (finalContacts.length > MAX_DIRECTORY_CARD_CONTACTS) {
-    return { contacts: [], channels: [], phoneCountryHint, rejection: 'detail.contact_cap_exceeded' };
+    return { contacts: [], channels: [], phoneCountryHint, ownedElements: ownedEls, rejection: 'detail.contact_cap_exceeded' };
   }
   if (channels.length > MAX_DIRECTORY_CARD_CHANNELS) {
-    return { contacts: [], channels: [], phoneCountryHint, rejection: 'detail.channel_cap_exceeded' };
+    return { contacts: [], channels: [], phoneCountryHint, ownedElements: ownedEls, rejection: 'detail.channel_cap_exceeded' };
   }
 
   return {
     contacts: finalContacts,
     channels,
+    ownedElements: ownedEls,
     ...(detailUrl ? { detailUrl } : {}),
     ...(phoneCountryHint ? { phoneCountryHint } : {}),
   };

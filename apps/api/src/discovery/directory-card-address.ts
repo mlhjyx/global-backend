@@ -9,14 +9,16 @@ export interface ExtractDirectoryCardAddressOptions {
   owned: (el: Element) => boolean;
   ownedElements?: readonly Element[];
   companyName: string;
+  companyNorm?: string;
   modalAddressBlock?: Element;
   phoneCountryHint?: string;
-  catalogSingleCountry?: string;
+  catalogSingleCountry?: string | null;
   secretariatFingerprints?: ReadonlySet<string>;
 }
 
 export interface ParseDirectoryCardAddressOptions {
   companyName?: string;
+  companyNorm?: string;
   explicitCountry?: string;
   fallbackCity?: string;
   fallbackRegion?: string;
@@ -199,7 +201,7 @@ const PL_POSTCODE_RE = /\b(\d{2}-\d{3})\b/u;
 const PT_POSTCODE_RE = /\b(\d{4}-\d{3})\b/u;
 
 const LEADING_ADDRESS_LABEL_RE =
-  /^(?:(?:(?:head|registered|main|corporate|branch|business|company|postal|mailing|factory|plant|works|central|uk|street|office)\s+)*(?:address|office|headquarters|hq|location|premises|anschrift|hausanschrift|postanschrift|firmensitz|hauptsitz|adresse|si[èe]ge(?:\s+social)?|endere[cç]o|morada|sede|adres(?:i)?|açık\s+adres|merkez(?:\s+adres(?:i)?)?|fabrika(?:\s+adres(?:i)?)?|iletişim\s+adresi|indirizzo|direcci[óo]n|domicilio)\s*[:\-–—]+\s*|no\s+address\s+(?=\S))/iu;
+  /^(?:(?:(?:head|registered|main|corporate|branch|business|company|postal|mailing|factory|plant|works|central|uk|street|office)\s+)*(?:address|office|headquarters|hq|location|premises|anschrift|hausanschrift|postanschrift|firmensitz|hauptsitz|adresse|si[èe]ge(?:\s+social)?|endere[cç]o|morada|sede|adres(?:i)?|açık\s+adres|merkez(?:\s+adres(?:i)?)?|fabrika(?:\s+adres(?:i)?)?|iletişim\s+adresi|indirizzo|direcci[óo]n|domicilio)\s*[:\-–—]+\s*)/iu;
 
 const PLACEHOLDER_ADDRESS_RE =
   /^(?:no\s+(?:address|location|information|data)(?:\s+provided|\s+available)?|not\s+(?:provided|available|applicable|specified)|n\/?a|none|null|tbc|tba|[-–—.]+)$/iu;
@@ -212,9 +214,7 @@ const PROSE_DESCRIPTION_RE =
 
 /** Words indicating a UK segment is a street, building or industrial park rather than a Post Town. */
 const UK_STREET_OR_ESTATE_RE =
-  /\b(?:road|rd|street|st|way|lane|ln|drive|dr|avenue|ave|close|court|ct|place|pl|terrace|crescent|grove|gardens|mews|walk|rise|row|mead|end|gate|yard|wharf|quay|approach|parade|boulevard|blvd|highway|motorway|bypass|circus|square|sq|industrial\s+estate|trading\s+estate|business\s+(?:park|centre|center)|technology\s+park|science\s+park|enterprise\s+park|retail\s+park|commercial\s+park|office\s+park|europa?rk|estate|park|works|mill|mills|studios|house|building|buildings|chambers|tower|towers|plaza|centre|center|complex|campus|farm|barn|cottage|lodge|manor|hall|grange|heights|point|units?|suite|floor|level|block)\b|^(?:unit|suite|apt|flat|floor|level|block|bldg|po\s+box)\b|^\d+\s+[a-z]/iu;
-const UK_TOWN_WITH_PARK_OR_HILL_RE =
-  /^(?:Brierley\s+Hill|Burgess\s+Hill|burntwood|Cradley\s+Heath|Haywards\s+Heath|Potters\s+Bar|affron\s+Walden|Bishops\s+Cleeve|Bishop's\s+Stortford|Royal\s+Leamington\s+Spa|Leamington\s+Spa|Milton\s+Keynes|Hemel\s+Hempstead|Welwyn\s+Garden\s+City|Letchworth\s+Garden\s+City|Bury\s+St\s+Edmunds|St\s+Neots|St\s+Albans|St\s+Helens|St\s+Ives|St\s+Austell|chapel-en-le-frith|Poulton-Le-Fylde|Newcastle-U-Lyme|Newcastle\s+under\s+Lyme|Newcastle\s+upon\s+Tyne|Kingston\s+upon\s+Thames|Kingston\s+upon\s+Hull|Stratford-upon-Avon|Burton\s+on\s+Trent|Burton-on-Trent|stoke-on-trent|Southend-on-Sea|Weston-super-Mare|Henley-on-Thames|Walton-on-Thames|Sunbury-on-Thames|Ashton-under-Lyne|Watton\s+at\s+Stone)$/iu;
+  /\b(?:road|rd|street|way|lane|ln|drive|dr|avenue|ave|close|court|ct|place|pl|terrace|crescent|grove|gardens|mews|walk|rise|row|mead|end|gate|yard|wharf|quay|approach|parade|boulevard|blvd|highway|motorway|bypass|circus|square|sq|industrial\s+estate|trading\s+estate|business\s+(?:park|centre|center)|technology\s+park|science\s+park|enterprise\s+park|retail\s+park|commercial\s+park|office\s+park|estate|park|works|mill|mills|studios|house|building|buildings|chambers|tower|towers|plaza|centre|center|complex|campus|farm|barn|cottage|lodge|manor|hall|grange|heights|point|units?|suite|floor|level|block)\b|\bst\.?$|^(?:unit|suite|apt|flat|floor|level|block|bldg|po\s+box)\b|^\d+\s+[a-z]/iu;
 
 const TR_STREET_MARKER_RE =
   /\b(?:mah\.?|mahalle(?:si)?|cad\.?|cadde(?:si)?|sk\.?|sok\.?|sokak|blv\.?|bulvar[ıi]?|osb|organize\s+sanayi|san\.?\s*(?:ve\s*)?tic|sanayi\s+sitesi|sitesi|iş\s*merkezi|plaza|blok|kat\b|daire\b|no\s*[:.]?\s*\d|küme\s*evler|mevkii|yolu|civar[ıi])\b/iu;
@@ -277,7 +277,8 @@ function explicitCountryCode(raw: string | undefined): string | undefined {
   const trimmed = raw.trim().replace(/^[.,;:\-–—\s]+|[.,;:\-–—\s]+$/gu, '');
   if (!trimmed) return undefined;
   if (UK_CONSTITUENT.test(trimmed)) return 'GB';
-  if (/^(?:t[üu]rkiye|turkey|turkiye|tr)$/iu.test(foldTurkish(trimmed)) || /^t[üu]rkiye$/iu.test(trimmed)) return 'TR';
+  const ch0 = trimmed.charAt(0);
+  if ((ch0 === 't' || ch0 === 'T') && (/^(?:t[üu]rkiye|turkey|turkiye|tr)$/iu.test(foldTurkish(trimmed)) || /^t[üu]rkiye$/iu.test(trimmed))) return 'TR';
   if (/^(?:uk|g\.?b\.?|great\s+britain|united\s+kingdom)$/iu.test(trimmed)) return 'GB';
   if (/^(?:usa|u\.?s\.?a\.?|united\s+states(?:\s+of\s+america)?)$/iu.test(trimmed)) return 'US';
   if (/^(?:ireland|republic\s+of\s+ireland|eire|éire)$/iu.test(trimmed)) return 'IE';
@@ -309,14 +310,14 @@ export function elementLines(el: Element, skipElement?: Element, skipHeadingLabe
     }
     const isBlock = BLOCK_LINE_TAGS.has(tag);
     if (isBlock) chunks.push('\n');
-    for (const child of elem.childNodes) walk(child);
+    for (let child = elem.firstChild; child; child = child.nextSibling) walk(child);
     if (isBlock) chunks.push('\n');
   };
   walk(el);
   return chunks.join('');
 }
 
-function cleanRawAddressText(input: string, companyName?: string): string | undefined {
+function cleanRawAddressText(input: string, companyName?: string, companyNorm?: string): string | undefined {
   const normalized = input
     .normalize('NFKC')
     .replace(/[\r\t\f\v]+/gu, '\n')
@@ -346,21 +347,21 @@ function cleanRawAddressText(input: string, companyName?: string): string | unde
   const joined = kept.join('\n').trim();
   if (joined.length < 2 || Buffer.byteLength(joined, 'utf8') > 1_000) return undefined;
   if (PLACEHOLDER_ADDRESS_RE.test(joined)) return undefined;
-  if (companyName) {
+  if (companyName && kept.length === 1 && Math.abs(joined.length - companyName.length) <= 16) {
     const a = normalizeCompanyName(joined);
-    const b = normalizeCompanyName(companyName);
+    const b = companyNorm ?? normalizeCompanyName(companyName);
     if (a && b && a === b) return undefined;
   }
   return joined;
 }
 
-function isOrganizationNameOnly(segment: string, companyName?: string): boolean {
-  if (!companyName) return false;
-  const segNorm = normalizeCompanyName(segment);
-  const compNorm = normalizeCompanyName(companyName);
-  if (segNorm && compNorm && segNorm === compNorm) return true;
+function isOrganizationNameOnly(segment: string, companyName?: string, getCompanyNorm?: () => string): boolean {
+  if (!companyName || Math.abs(segment.length - companyName.length) > 20) return false;
   const plain = (s: string) => s.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
-  return plain(segment) === plain(companyName);
+  if (plain(segment) === plain(companyName)) return true;
+  const segNorm = normalizeCompanyName(segment);
+  const compNorm = getCompanyNorm ? getCompanyNorm() : normalizeCompanyName(companyName);
+  return Boolean(segNorm && compNorm && segNorm === compNorm);
 }
 
 function splitStreetAndNumber(streetBlock: string, country?: string): { street?: string; streetNumber?: string } {
@@ -399,11 +400,12 @@ function finalizeAddress(
   raw: string,
   parts: Omit<DirectoryAddress, 'raw'>,
   companyName?: string,
+  getCompanyNorm?: () => string,
 ): DirectoryAddress | undefined {
   let street = parts.street?.replace(/^[,\s\-–—/]+|[,\s\-–—/]+$/gu, '').replace(/\s+/gu, ' ').trim() || undefined;
   const streetNumber = parts.streetNumber?.trim() || undefined;
   // Rule 7: if the address field before locality only repeats the institution/company name without a street, street is omitted.
-  if (street && isOrganizationNameOnly(street, companyName) && !streetNumber) {
+  if (street && isOrganizationNameOnly(street, companyName, getCompanyNorm) && !streetNumber) {
     street = undefined;
   }
   const candidate: DirectoryAddress = {
@@ -602,12 +604,11 @@ function isUkCounty(segment: string): boolean {
   return UK_COUNTIES.has(lower);
 }
 
-function isLikelyUkPostTown(segment: string, companyName?: string): boolean {
+function isLikelyUkPostTown(segment: string, companyName?: string, getCompanyNorm?: () => string): boolean {
   const cleaned = segment.replace(/^(?:Nr\.?|Near)\s+/iu, '').trim();
   if (!cleaned || cleaned.length < 2 || cleaned.length > 48) return false;
   if (/\d/u.test(cleaned)) return false;
-  if (isOrganizationNameOnly(cleaned, companyName)) return false;
-  if (UK_TOWN_WITH_PARK_OR_HILL_RE.test(cleaned)) return true;
+  if (isOrganizationNameOnly(cleaned, companyName, getCompanyNorm)) return false;
   if (UK_STREET_OR_ESTATE_RE.test(cleaned)) return false;
   return /^[\p{L}][\p{L}\s.'’-]*$/u.test(cleaned);
 }
@@ -646,8 +647,10 @@ function parseUkAddress(
 
   // Strip extracted full postcode (or dirty/partial UK postcode token) from segments
   if (postalCode) {
-    const pcRe = new RegExp(postalCode.replace(/\s+/gu, '\\s*'), 'giu');
+    let pcRe: RegExp | undefined;
     work = work.flatMap((seg) => {
+      if (seg.toUpperCase().replace(/\s+/gu, ' ') === postalCode) return [];
+      pcRe ??= new RegExp(postalCode.replace(/\s+/gu, '\\s*'), 'giu');
       const stripped = seg.replace(pcRe, '').replace(/^[,\s]+|[,\s]+$/gu, '').trim();
       return stripped ? [stripped] : [];
     });
@@ -659,9 +662,11 @@ function parseUkAddress(
   stripTrailingUkCountryAndNation();
 
   // Check county segment ("Cambs", "Hampshire", "Cumbria", "Gloucestershire", "County Durham", ...)
+  let cachedCompanyNorm = options.companyNorm;
+  const getCompanyNorm = () => (cachedCompanyNorm ??= options.companyName ? normalizeCompanyName(options.companyName) : '');
   if (work.length > 0) {
     const last = work[work.length - 1]!;
-    if (isUkCounty(last) || (last.toLowerCase() === 'durham' && work.length >= 2 && isLikelyUkPostTown(work[work.length - 2]!, options.companyName))) {
+    if (isUkCounty(last) || (last.toLowerCase() === 'durham' && work.length >= 2 && isLikelyUkPostTown(work[work.length - 2]!, options.companyName, getCompanyNorm))) {
       region = work.pop()!;
     }
   }
@@ -670,12 +675,7 @@ function parseUkAddress(
   let city: string | undefined;
   if (work.length > 0) {
     const cand = work[work.length - 1]!;
-    // Handle missing comma between street type and well-known town, e.g. "Stella Way Bishops Cleeve"
-    const gluedTown = /^(.*\b(?:Way|Road|Street|Lane|Drive|Avenue|Close))\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)$/u.exec(cand);
-    if (gluedTown && isLikelyUkPostTown(gluedTown[2]!, options.companyName) && !UK_STREET_OR_ESTATE_RE.test(gluedTown[2]!)) {
-      work[work.length - 1] = gluedTown[1]!.trim();
-      city = gluedTown[2]!.trim();
-    } else if (isLikelyUkPostTown(cand, options.companyName)) {
+    if (isLikelyUkPostTown(cand, options.companyName, getCompanyNorm)) {
       city = cand.replace(/^(?:Nr\.?|Near)\s+/iu, '').trim();
       work.pop();
       while (work.length > 0 && work[work.length - 1]!.toLowerCase() === city.toLowerCase()) {
@@ -683,7 +683,7 @@ function parseUkAddress(
       }
     }
   }
-  if (!city && options.fallbackCity && isLikelyUkPostTown(options.fallbackCity, options.companyName)) {
+  if (!city && options.fallbackCity && isLikelyUkPostTown(options.fallbackCity, options.companyName, getCompanyNorm)) {
     city = options.fallbackCity.trim();
   }
   if (!region && options.fallbackRegion) {
@@ -698,7 +698,7 @@ function parseUkAddress(
     city,
     region,
     country: 'GB',
-  }, options.companyName);
+  }, options.companyName, getCompanyNorm);
 }
 
 /** Parse a cleaned or raw address text into a contract-validated DirectoryAddress. */
@@ -706,7 +706,7 @@ export function parseDirectoryCardAddress(
   rawInput: string,
   options: ParseDirectoryCardAddressOptions = {},
 ): DirectoryAddress | undefined {
-  const raw = cleanRawAddressText(rawInput, options.companyName);
+  const raw = cleanRawAddressText(rawInput, options.companyName, options.companyNorm);
   if (!raw) return undefined;
   if (PROSE_DESCRIPTION_RE.test(raw)) return undefined;
 
@@ -1044,9 +1044,8 @@ export function extractSecretariatAddressFingerprints(elements: Iterable<Element
       tag === 'footer' ||
       tag === 'header' ||
       el.getAttribute('role') === 'contentinfo' ||
-      el.getAttribute('data-elementor-type') === 'footer' ||
       el.classList.contains('site-footer') ||
-      el.classList.contains('elementor-location-footer');
+      el.classList.contains('site-header');
     if (!isChrome) continue;
     if ([...seenRoots].some((r) => r.contains(el))) continue;
     seenRoots.add(el);
@@ -1099,21 +1098,25 @@ function looksLikeUnlabeledAddressParagraph(text: string): boolean {
 const LABEL_TAGS_FOR_ADDR = new Set(['dt', 'th', 'strong', 'b', 'label']);
 const MAP_MARKER_CLASS_RE = /(?:map-marker|map-pin|location-dot|icon-location|fa-map-marker|fa-location)/iu;
 const LABEL_OR_TITLE_CLASS_RE = /(?:label|title)/iu;
+const ADDR_BOX_CLASS_RE = /(?:^|\s)(?:address|member-address)(?=$|\s)/u;
+const MEMBER_COUNTRY_CLASS_RE = /(?:^|\s)member-country(?=$|\s)/u;
 
 /** Extract and parse the member's full address within the card's owned DOM boundary. */
 export function extractDirectoryCardAddress(options: ExtractDirectoryCardAddressOptions): DirectoryAddress | undefined {
   const { node, pageUrl, owned, companyName, modalAddressBlock, phoneCountryHint, secretariatFingerprints } = options;
-  const catalogSingleCountry = options.catalogSingleCountry ?? (() => {
-    const directory = findAssociationDirectoryByDomain(pageUrl);
-    return directory?.internationalMembers === false && directory.countryIso !== 'EU'
-      ? directory.countryIso
-      : undefined;
-  })();
+  const catalogSingleCountry = options.catalogSingleCountry !== undefined
+    ? (options.catalogSingleCountry ?? undefined)
+    : (() => {
+        const directory = findAssociationDirectoryByDomain(pageUrl);
+        return directory?.internationalMembers === false && directory.countryIso !== 'EU'
+          ? directory.countryIso
+          : undefined;
+      })();
 
   const ownedEls: readonly Element[] = options.ownedElements ?? (() => {
     const acc: Element[] = [];
     const walk = (cur: Element) => {
-      for (const child of cur.children) {
+      for (let child = cur.firstElementChild; child; child = child.nextElementSibling) {
         if (SKIP_TEXT_TAGS.has(child.localName)) continue;
         if (owned(child)) acc.push(child);
         walk(child);
@@ -1126,7 +1129,10 @@ export function extractDirectoryCardAddress(options: ExtractDirectoryCardAddress
   const explicitCountryAttr =
     node.getAttribute('data-country') ??
     node.getAttribute('data-country-name') ??
-    ownedEls.find((el) => el.classList.contains('member-country') || el.getAttribute('itemprop') === 'addressCountry')?.textContent ??
+    ownedEls.find((el) => {
+      const cls = el.getAttribute('class');
+      return Boolean((cls && MEMBER_COUNTRY_CLASS_RE.test(cls)) || el.getAttribute('itemprop') === 'addressCountry');
+    })?.textContent ??
     undefined;
 
   let rawCandidate: string | undefined;
@@ -1212,11 +1218,11 @@ export function extractDirectoryCardAddress(options: ExtractDirectoryCardAddress
   // 5) Semantic address elements & map-marker containers
   if (!rawCandidate) {
     for (const el of ownedEls) {
-      const cls = el.getAttribute('class') ?? '';
-      const isAddrTag = el.localName === 'address' || el.classList.contains('address') || el.classList.contains('member-address');
-      const isMarker = !isAddrTag && Boolean(cls) && MAP_MARKER_CLASS_RE.test(cls);
+      const cls = el.getAttribute('class');
+      const isAddrTag = el.localName === 'address' || Boolean(cls && ADDR_BOX_CLASS_RE.test(cls));
+      const isMarker = !isAddrTag && Boolean(cls && MAP_MARKER_CLASS_RE.test(cls));
       if (!isAddrTag && !isMarker) continue;
-      const target = isMarker && (el.localName === 'i' || el.localName === 'svg' || (el.localName === 'span' && /icon/iu.test(cls)))
+      const target = isMarker && (el.localName === 'i' || el.localName === 'svg' || (el.localName === 'span' && Boolean(cls && /icon/iu.test(cls))))
         ? (el.parentElement ?? el)
         : el;
       rawCandidate = elementLines(target);
@@ -1224,13 +1230,7 @@ export function extractDirectoryCardAddress(options: ExtractDirectoryCardAddress
     }
   }
 
-  // 6) Data attribute fallback (e.g. data-member-address)
-  if (!rawCandidate) {
-    const attrAddr = node.getAttribute('data-member-address')?.trim();
-    if (attrAddr) rawCandidate = attrAddr;
-  }
-
-  // 7) Short unlabeled address paragraph inside card details (e.g. <div class="details"><p>..., WA4 4BT</p></div>)
+  // 6) Short unlabeled address paragraph inside card details (e.g. <div class="details"><p>..., WA4 4BT</p></div>)
   if (!rawCandidate) {
     for (const p of ownedEls) {
       if (p.localName !== 'p') continue;
@@ -1254,6 +1254,7 @@ export function extractDirectoryCardAddress(options: ExtractDirectoryCardAddress
 
   const parsed = parseDirectoryCardAddress(rawCandidate, {
     companyName,
+    companyNorm: options.companyNorm,
     explicitCountry,
     fallbackCity,
     fallbackRegion,
