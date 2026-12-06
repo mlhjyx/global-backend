@@ -35,7 +35,11 @@ const GATE = 'g5-rls-catalog';
 const BASELINE_PATH = join(baselinesDir, 'g5-rls-catalog.json');
 
 const RELATIONS_SQL = `
-  SELECT c.relname,
+  SELECT
+    CASE
+      WHEN n.nspname = 'public' THEN c.relname
+      ELSE n.nspname || '.' || c.relname
+    END AS relname,
     EXISTS (
       SELECT 1 FROM pg_attribute a
       WHERE a.attrelid = c.oid AND a.attname = 'workspace_id' AND NOT a.attisdropped
@@ -45,8 +49,10 @@ const RELATIONS_SQL = `
     (SELECT count(*)::int FROM pg_policy p WHERE p.polrelid = c.oid) AS policies
   FROM pg_class c
   JOIN pg_namespace n ON n.oid = c.relnamespace
-  WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relname <> '_prisma_migrations'
-  ORDER BY c.relname
+  WHERE n.nspname IN ('public', 'patent')
+    AND c.relkind = 'r'
+    AND NOT (n.nspname = 'public' AND c.relname = '_prisma_migrations')
+  ORDER BY 1
 `;
 
 const DEFAULT_ACL_SQL = `
@@ -180,15 +186,25 @@ function check({ relations, defaultAcl }) {
 }
 
 function writeBaseline({ relations }) {
+  const previous = loadBaseline().tables ?? {};
+  const sorted = [...relations].sort((a, b) =>
+    a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+  );
   const tables = {};
-  for (const table of relations) {
+  for (const table of sorted) {
     const class_ = classify(table);
     if (class_ === 'workspace_rls') continue;
+    const prev = previous[table.name];
+    const keepPrev = prev && prev.class === class_;
     tables[table.name] = {
       class: class_,
-      owner: table.name === 'discovery_company_materialization_tx_fence' ? 'P5c-BE-30' : 'backend-platform',
-      expiresAt: '2027-01-31',
-      reason: describeClass(class_),
+      owner: keepPrev && typeof prev.owner === 'string'
+        ? prev.owner
+        : table.name === 'discovery_company_materialization_tx_fence'
+          ? 'P5c-BE-30'
+          : 'backend-platform',
+      expiresAt: keepPrev && typeof prev.expiresAt === 'string' ? prev.expiresAt : '2027-01-31',
+      reason: keepPrev && typeof prev.reason === 'string' ? prev.reason : describeClass(class_),
     };
   }
   const payload = {
