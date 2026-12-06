@@ -202,7 +202,7 @@ const PL_POSTCODE_RE = /\b(\d{2}-\d{3})\b/u;
 const PT_POSTCODE_RE = /\b(\d{4}-\d{3})\b/u;
 
 const LEADING_ADDRESS_LABEL_RE =
-  /^(?:(?:(?:head|registered|main|corporate|branch|business|company|postal|mailing|factory|plant|works|central|uk|us|eu|production|manufacturing|street|office)\s+)*(?:address|office|headquarters|hq|site|plant|location|premises|anschrift|hausanschrift|postanschrift|firmensitz|hauptsitz|hauptverwaltung|zentrale|stammhaus|standort(?:\s+[\p{L}\p{N}.'’-]{1,24})?|werk(?:\s+[\p{L}\p{N}.'’-]{1,20})?|(?:zweig)?niederlassung(?:\s+[\p{L}.'’-]{1,24})?|betriebsstätte(?:\s+[\p{L}.'’-]{1,24})?|adresse|si[èe]ge(?:\s+social)?|endere[cç]o|morada|sede(?:\s+legale|\s+operativa)?|adres(?:i)?|açık\s+adres|merkez(?:\s+ofis|\s+adres(?:i)?)?|fabrika(?:\s+adres(?:i)?)?|iletişim\s+adresi|indirizzo|direcci[óo]n|domicilio)\s*[:\-–—]+\s*)/iu;
+  /^(?:(?:(?:head|registered|main|corporate|branch|business|company|postal|mailing|factory|plant|works|central|uk|us|eu|production|manufacturing|street|office)\s+){0,3}(?:address|office|headquarters|hq|site|plant|location|premises|anschrift|hausanschrift|postanschrift|firmensitz|hauptsitz|hauptverwaltung|zentrale|stammhaus|standort(?:\s+[\p{L}\p{N}.'’-]{1,24})?|werk(?:\s+[\p{L}\p{N}.'’-]{1,20})?|(?:zweig)?niederlassung(?:\s+[\p{L}.'’-]{1,24})?|betriebsstätte(?:\s+[\p{L}.'’-]{1,24})?|adresse|si[èe]ge(?:\s+social)?|endere[cç]o|morada|sede(?:\s+legale|\s+operativa)?|adres(?:i)?|açık\s+adres|merkez(?:\s+ofis|\s+adres(?:i)?)?|fabrika(?:\s+adres(?:i)?)?|iletişim\s+adresi|indirizzo|direcci[óo]n|domicilio)\s*[:\-–—]+\s*)/iu;
 
 const PLACEHOLDER_ADDRESS_RE =
   /^(?:no\s+(?:address|location|information|data)(?:\s+provided|\s+available)?|not\s+(?:provided|available|applicable|specified)|n\/?a|none|null|tbc|tba|[-–—.]+)[.!\s]*$/iu;
@@ -220,8 +220,8 @@ const UK_STREET_OR_ESTATE_RE =
 const TR_STREET_MARKER_RE =
   /\b(?:mah\.?|mahalle(?:si)?|mh\.?|cad\.?|cadde(?:si)?|cd\.?|sk\.?|sok\.?|sokak|blv\.?|bulvar[ıi]?|osb|o\.s\.b\.?|organize\s+sanayi|san\.?\s*(?:ve\s*)?tic|sanayi\s+sitesi|sitesi|iş\s*merkezi|plaza|blok|kat\b|daire\b|[kd]\s*:\s*\d|no\s*[:.]?\s*\d|küme\s*evler|mevkii|yolu|civar[ıi])\b/iu;
 
-const TR_STREET_ENDPOINT_RE =
-  /^(.*(?:\b(?:no|nr|numara|kap[ıi]|daire|kat|[kd])\s*[:.]?\s*\d+(?:\s*[/-]\s*[A-Za-z0-9]+|[A-Za-z0-9/-])*(?:\s+[A-Za-z](?=\s))?|\b(?:mah\.?|mahalle(?:si)?|mh\.?|cad\.?|cadde(?:si)?|cd\.?|sk\.?|sok\.?|sokak|blv\.?|bulvar[ıi]?|yol[u]?|osb|o\.s\.b\.?|organize\s+sanayi(?:\s+b[öo]lgesi)?|sanayi\s+sitesi|sitesi|iş\s*merkezi|merkezi|plaza|kule(?:leri)?|rezidans|iş\s*han[ıi]|han[ıi]|blok(?:lar[ıi])?|apt\.?|apartman[ıi]|kamp[üu]s[üu]?|teknokent|teknopark)\.?))\s*[,/\s]\s*([\p{L}][\p{L}\s-]{1,32})$/iu;
+export const TR_STREET_ENDPOINT_RE =
+  /^(.*(?:\b(?:no|nr|numara|kap[ıi]|daire|kat|[kd])\s*[:.]?\s*\d[A-Za-z0-9]{0,15}(?:\s*[/-]\s*[A-Za-z0-9]{1,15}){0,4}(?:\s+[A-Za-z](?=\s))?|\b(?:mah\.?|mahalle(?:si)?|mh\.?|cad\.?|cadde(?:si)?|cd\.?|sk\.?|sok\.?|sokak|blv\.?|bulvar[ıi]?|yol[u]?|osb|o\.s\.b\.?|organize\s+sanayi(?:\s+b[öo]lgesi)?|sanayi\s+sitesi|sitesi|iş\s*merkezi|merkezi|plaza|kule(?:leri)?|rezidans|iş\s*han[ıi]|han[ıi]|blok(?:lar[ıi])?|apt\.?|apartman[ıi]|kamp[üu]s[üu]?|teknokent|teknopark)\.?))(?:[,/]\s*|\s+(?:[,/]\s*)?)([\p{L}][\p{L}\s-]{1,32})$/iu;
 
 const ADDRESS_FIELD_LABEL_RE =
   /^(?:(?:company|registered|business|head|main|postal|office|factory|merkez|fabrika|iletişim)\s+)?(?:address|anschrift|adresse|endere[cç]o|morada|adres(?:i)?|açık\s+adres|location|sede|indirizzo|direcci[óo]n|domicilio)\s*[:\-–—]?$/iu;
@@ -372,7 +372,7 @@ const COLON_SITE_LABEL_PREFIX_RE =
   /^(?:(?:(?:head|registered|main|corporate|central|regional|branch|sales|uk|us|eu|production|manufacturing)\s+)?(?:address|office|headquarters|hq|site|plant|factory|location|premises)|standort(?:\s+[\p{L}\p{N}.'’-]{1,24})?|werk(?:\s+[\p{L}\p{N}.'’-]{1,20})?|(?:zweig)?niederlassung(?:\s+[\p{L}.'’-]{1,24})?|betriebsstätte(?:\s+[\p{L}.'’-]{1,24})?|hauptsitz|hauptverwaltung|zentrale|stammhaus|sede(?:\s+legale|\s+operativa)?|si[èe]ge(?:\s+social)?|merkez(?:\s+ofis|\s+adres(?:i)?)?|fabrika(?:\s+adres(?:i)?)?)\s*(?::\s*|\s+[-–—]\s+)/iu;
 
 const STANDALONE_SITE_LABEL_CLAUSE_RE =
-  /^(?:(?:(?:head|registered|main|corporate|central|regional|branch|sales|admin(?:istration)?|uk|us|eu|european|emea|german)\s+)+(?:office|headquarters|hq|site|plant|factory|location|premises)|(?:headquarters|hq|hauptsitz|hauptverwaltung|zentrale|stammhaus|geschäftsstelle|standort|werk|sede(?:\s+legale|\s+operativa)?|si[èe]ge(?:\s+social)?|merkez(?:\s+ofis)?|fabrika)|(?:standort|werk|zweigniederlassung|niederlassung|betriebsstätte)\s+[\p{L}\p{N}.'’-]{1,30}|(?:(?:production|manufacturing|main|uk)\s+)?(?:site|plant)(?:\s+(?:[ivx]+|\d{1,2}|[a-z]))?)$/iu;
+  /^(?:(?:(?:head|registered|main|corporate|central|regional|branch|sales|admin(?:istration)?|uk|us|eu|european|emea|german)\s+){1,3}(?:office|headquarters|hq|site|plant|factory|location|premises)|(?:headquarters|hq|hauptsitz|hauptverwaltung|zentrale|stammhaus|geschäftsstelle|standort|werk|sede(?:\s+legale|\s+operativa)?|si[èe]ge(?:\s+social)?|merkez(?:\s+ofis)?|fabrika)|(?:standort|werk|zweigniederlassung|niederlassung|betriebsstätte)\s+[\p{L}\p{N}.'’-]{1,30}|(?:(?:production|manufacturing|main|uk)\s+)?(?:site|plant)(?:\s+(?:[ivx]{1,4}|\d{1,2}|[a-z]))?)$/iu;
 
 const CORPORATE_AFFILIATION_CLAUSE_RE =
   /^(?:(?:a\s+)?(?:trading\s+|operating\s+)?division\s+of\b|(?:a\s+)?(?:subsidiary|part|member|brand|unit|branch|business)\s+of\b|trading\s+as\b|t\s*\/\s*a\b|d\s*\/\s*b\s*\/\s*a\b|dba\b|formerly\b|ein(?:e)?\s+(?:geschäftsbereich|unternehmensbereich|sparte|marke|tochter(?:gesellschaft)?|unternehmen|zweigniederlassung)\s+(?:der|des|von)\b|(?:dept\.?|department|abteilung|fachbereich)\b)|\b(?:dept\.?|department|abteilung|fachbereich|geschäftsbereich)$/iu;
@@ -466,7 +466,7 @@ function stripLeadingNonStreetClauses(
     const careOfMatch = /^(?:c\s*\/\s*o|care\s+of|z\.?\s*hd\.?|p\.?\s*adr\.?|a\s*\/\s*c)\b\s*(.*)$/iu.exec(head);
     if (careOfMatch) {
       const restOfHead = careOfMatch[1]!.trim();
-      const inlinePhysical = /^(?:.+?\s+)?((?:unit|units|suite|suites|office|floor|level|block|building|po\s+box|p\.?o\.?\s+box)\s+[A-Za-z0-9].*|\d{1,5}[A-Za-z]?\s+[\p{L}][\p{L}\s.'’-]+)$/iu.exec(restOfHead);
+      const inlinePhysical = /^(?:[^\n]{1,120}?\s+)?((?:unit|units|suite|suites|office|floor|level|block|building|po\s+box|p\.?o\.?\s+box)\s+[A-Za-z0-9].*|\d{1,5}[A-Za-z]?\s+[\p{L}][\p{L}\s.'’-]{1,80})$/iu.exec(restOfHead);
       if (inlinePhysical && BUILDING_OR_PARK_CLAUSE_RE.test(inlinePhysical[1]!)) {
         clauses[0] = inlinePhysical[1]!.trim();
         continue;
@@ -476,7 +476,7 @@ function stripLeadingNonStreetClauses(
     }
 
     // 2) Inline "<Company + Legal Suffix>. <Unit/Suite/No/Street>" without comma
-    const inlineLegalSplit = /^(.+?\b(?:ltd|limited|plc|llp|llc|inc|corp|gmbh(?:\s*&\s*co\.?\s*kg)?|ag|b\.?v\.?|s\.?a\.?|s\.?r\.?l\.?|a\.?\s?ş|ltd\.?\s*şti)\.?)\s+((?:unit|units|suite|suites|office|floor|level|block|po\s+box|no\.?\s*\d|\d{1,5}[a-z]?\s+[\p{L}]).*)$/iu.exec(head);
+    const inlineLegalSplit = /^([^\n]{1,160}?\b(?:ltd|limited|plc|llp|llc|inc|corp|gmbh(?:\s*&\s*co\.?\s*kg)?|ag|b\.?v\.?|s\.?a\.?|s\.?r\.?l\.?|a\.?\s?ş|ltd\.?\s*şti)\.?)\s+((?:unit|units|suite|suites|office|floor|level|block|po\s+box|no\.?\s*\d|\d{1,5}[a-z]?\s+[\p{L}]).*)$/iu.exec(head);
     if (inlineLegalSplit && !BUILDING_OR_PARK_CLAUSE_RE.test(inlineLegalSplit[1]!)) {
       if (isLeadingCompanyClause(inlineLegalSplit[1]!, companyName, getCompanyNorm) || EXPLICIT_LEGAL_ENTITY_END_RE.test(inlineLegalSplit[1]!.trim())) {
         clauses[0] = inlineLegalSplit[2]!.trim();
@@ -523,7 +523,7 @@ function stripGermanOrtsteilFromCity(cityValue: string | undefined, country: str
     return trimmed;
   }
   const stripped = trimmed
-    .replace(/(?:[\s,/;–—-]+|\s*\()?(?:OT\.?(?=\s)|[Oo]rtsteil\b)\s*[\p{L}\p{N}\s.'’-]+?\)?$/u, '')
+    .replace(/(?:[\s,/;–—-]*\(|[\s,/;–—-]+)?(?:OT\.?(?=\s)|[Oo]rtsteil\b)\s*[\p{L}\p{N}\s.'’-]{1,60}?\)?$/u, '')
     .trim();
   return stripped || trimmed;
 }
@@ -1068,7 +1068,7 @@ export function parseDirectoryCardAddress(
         work.splice(i, 1);
         break;
       }
-      const inlineStreetCityStateZip = /^(.*\b(?:St|Street|Rd|Road|Ave|Avenue|Blvd|Boulevard|Dr|Drive|Ln|Lane|Way|Ct|Court|Pl|Place|Pkwy|Parkway|Hwy|Highway)\.?)\s+([\p{L}\s.'-]+?)\s+([A-Z]{2})\s+(\d{5}(?:-\d{4})?)$/iu.exec(segNoUsa);
+      const inlineStreetCityStateZip = /^(.*\b(?:St|Street|Rd|Road|Ave|Avenue|Blvd|Boulevard|Dr|Drive|Ln|Lane|Way|Ct|Court|Pl|Place|Pkwy|Parkway|Hwy|Highway)\.?)\s+([\p{L}\s.'-]{1,60}?)\s+([A-Z]{2})\s+(\d{5}(?:-\d{4})?)$/iu.exec(segNoUsa);
       if (inlineStreetCityStateZip && US_STATES.has(inlineStreetCityStateZip[3]!.toUpperCase())) {
         work[i] = inlineStreetCityStateZip[1]!.trim();
         city = inlineStreetCityStateZip[2]!.trim();
@@ -1076,7 +1076,7 @@ export function parseDirectoryCardAddress(
         postalCode = inlineStreetCityStateZip[4]!;
         break;
       }
-      const cs = /^([\p{L}\s.'-]+?)\s+([A-Z]{2})\s+(\d{5}(?:-\d{4})?)$/u.exec(segNoUsa);
+      const cs = /^([\p{L}\s.'-]{1,60}?)\s+([A-Z]{2})\s+(\d{5}(?:-\d{4})?)$/u.exec(segNoUsa);
       if (cs && US_STATES.has(cs[2]!)) {
         city = cs[1]!.trim();
         region = cs[2]!;
@@ -1109,7 +1109,7 @@ export function parseDirectoryCardAddress(
     if (work.length > 0 && !/\d/u.test(work[work.length - 1]!)) city = work.pop()!;
   } else if (country === 'AU') {
     if (work.length > 0) {
-      const auTail = /^(?:([\p{L}\s.'-]+?)\s+)?(NSW|VIC|QLD|SA|WA|TAS|ACT|NT)(?:\s+(\d{4}))?$/u.exec(work[work.length - 1]!);
+      const auTail = /^(?:([\p{L}\s.'-]{1,60}?)\s+)?(NSW|VIC|QLD|SA|WA|TAS|ACT|NT)(?:\s+(\d{4}))?$/u.exec(work[work.length - 1]!);
       if (auTail) {
         if (auTail[1]) city = auTail[1].trim();
         region = auTail[2]!;
@@ -1131,7 +1131,7 @@ export function parseDirectoryCardAddress(
       }
     }
     if (work.length > 0) {
-      const brCityState = /^([\p{L}\s.'-]+?)\s*[-/]\s*([A-Z]{2})$/u.exec(work[work.length - 1]!);
+      const brCityState = /^([\p{L}\s.'-]{1,60}?)\s*[-/]\s*([A-Z]{2})$/u.exec(work[work.length - 1]!);
       if (brCityState && BR_STATES.has(brCityState[2]!)) {
         city = brCityState[1]!.trim();
         region = brCityState[2]!;
@@ -1181,7 +1181,7 @@ export function parseDirectoryCardAddress(
           work[i] = streetDashPc[1]!.trim();
           break;
         }
-        const pcCity5 = /^(?:[A-Z]{1,2}-)?(\d{5})(?:\s+([\p{L}][\p{L}\s.'’()/–—-]*))?$/u.exec(seg);
+        const pcCity5 = /^(?:[A-Z]{1,2}-)?(\d{5})(?:\s+([\p{L}][\p{L}\s.'’()/–—-]{0,80}))?$/u.exec(seg);
         if (pcCity5 && !(i === 0 && work.length > 1 && UK_STREET_OR_ESTATE_RE.test(pcCity5[2] ?? ''))) {
           postalCode = pcCity5[1]!;
           if (pcCity5[2]) city = pcCity5[2].trim();
@@ -1189,14 +1189,14 @@ export function parseDirectoryCardAddress(
           break;
         }
       } else {
-        const pcCity4 = /^(?:[A-Z]{1,2}-)?(\d{4})(?:\s+([\p{L}][\p{L}\s.'’-]*))?$/u.exec(seg);
+        const pcCity4 = /^(?:[A-Z]{1,2}-)?(\d{4})(?:\s+([\p{L}][\p{L}\s.'’-]{0,80}))?$/u.exec(seg);
         if (pcCity4 && i > 0) {
           postalCode = pcCity4[1]!;
           if (pcCity4[2]) city = pcCity4[2].trim();
           work.splice(i, 1);
           break;
         }
-        const cityPc4 = /^([\p{L}][\p{L}\s.'’-]*?)\s+(\d{4})$/u.exec(seg);
+        const cityPc4 = /^([\p{L}][\p{L}\s.'’-]{0,80}?)\s+(\d{4})$/u.exec(seg);
         if (cityPc4) {
           city = cityPc4[1]!.trim();
           postalCode = cityPc4[2]!;

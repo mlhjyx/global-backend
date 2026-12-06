@@ -68,7 +68,7 @@ export interface ExtractedDirectoryCardContactsResult {
 }
 
 // Mirrors raw_source_text_secret_safe_v2 for detail_url plaintext safety.
-const SQL_EMAIL_GUARD = /[\p{L}\p{Nd}._%+-]+@[\p{L}\p{Nd}.-]+\.\p{L}{2,}/iu;
+const SQL_EMAIL_GUARD = /[\p{L}\p{Nd}._%+-]+@[\p{L}\p{Nd}-]+(?:\.[\p{L}\p{Nd}-]+)*\.\p{L}{2,}/iu;
 const SQL_SECRET_WORD_GUARD = new RegExp(
   '(?:^|[^\\p{L}\\p{Nd}])(?:bearer|basic auth|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret|password|passwd' +
     '|private[_ -]?key|first[_ -]?name|last[_ -]?name|full[_ -]?name|contact[_ -]?name|personal data|jane doe|john doe' +
@@ -111,9 +111,9 @@ const INLINE_EMAIL_LINE_RE =
   /(?:^|[\n;|•])[^\S\n]*(?:e-?mail(?:\s*address)?|mail|e-?posta|correo|courriel)\s*[:.\-–—]\s*([^\n<;|•]{5,120})/giu;
 
 const HONORIFIC_PREFIX_RE =
-  /^(?:(?:univ\.?\s*-?\s*prof\.?|prof\.?|dr\.?(?:\s*med\.?|\s*rer\.?\s*nat\.?|\s*-?\s*ing\.?|\s*[öo]ğr\.?\s*[üu]yesi)?|habil\.?|do[çc]\.?\s*dr\.?|dipl\.?\s*-?\s*(?:ing|kfm|wirt\.?-?ing|volksw|phys|chem|math|inf)\.?(?:\s*\((?:fh|tu|th)\))?|y[üu]k\.?\s*m[üu]h\.?|m[üu]h\.?|av\.?|avukat|ing\.?|eng\.?|arq\.?|mr\.?|mrs\.?|ms\.?|miss|herr|frau|sn\.?|say[ıi]n|sr\.?|sra\.?|ir\.?|drs\.?|mag\.?|dkfm\.?|m\.?sc\.?|b\.?sc\.?|mba)\s+)+/iu;
+  /^(?:(?:univ\.?\s*-\s*prof\.?|univ\.?|prof\.?|dr\.?(?:\s*-\s*ing\.?|\s*rer\.?\s*nat\.?|\s*[öo]ğr\.?\s*[üu]yesi)?|med\.?|habil\.?|do[çc]\.?|dipl\.?\s*-\s*(?:ing|kfm|wirt\.?-?ing|volksw|phys|chem|math|inf)\.?(?:\s*\((?:fh|tu|th)\))?|dipl\.?(?:\s*\((?:fh|tu|th)\))?|y[üu]k\.?|m[üu]h\.?|av\.?|avukat|ing\.?|eng\.?|arq\.?|mr\.?|mrs\.?|ms\.?|miss|herr|frau|sn\.?|say[ıi]n|sr\.?|sra\.?|ir\.?|drs\.?|mag\.?|dkfm\.?|m\.?sc\.?|b\.?sc\.?|mba)\s+){1,6}/iu;
 const HONORIFIC_SUFFIX_RE =
-  /(?:[,\s]+(?:m\.?sc\.?|b\.?sc\.?|mba|ph\.?d\.?|ll\.?m\.?|meng|beng|ceng|fiet|fimmm))+$/iu;
+  /(?:[,\s]+(?:m\.?sc\.?|b\.?sc\.?|mba|ph\.?d\.?|ll\.?m\.?|meng|beng|ceng|fiet|fimmm)){1,5}$/iu;
 const PURE_HONORIFIC_RE =
   /^(?:prof\.?|dr\.?|ing\.?|dipl\.?-?ing\.?|av\.?|avukat|m[üu]h\.?|mr\.?|mrs\.?|ms\.?|miss|herr|frau|sn\.?|say[ıi]n|sr\.?|sra\.?|m\.?sc\.?|b\.?sc\.?|mba)$/iu;
 
@@ -438,7 +438,7 @@ function cleanCandidateEmail(raw: string, secretariat?: SecretariatContactExclus
   let text = raw
     .normalize('NFKC')
     .replace(/^["'\s<]+|["'\s>,.;:)]+$/gu, '')
-    .replace(/^(?:mailto\s*:\s*)+/iu, '')
+    .replace(/^(?:mailto\s*:\s*){1,4}/iu, '')
     .split('?')[0]!
     .trim();
   if (!text || text.includes('[email') || text.includes('email-protection') || /%(?:25|40)/iu.test(text)) {
@@ -527,16 +527,17 @@ function parseSinglePhoneCandidate(
   text = text.replace(/^(?:phone|tel\.?(?:ephone|efon|efone|efoon|[ée]fono)?|t[ée]l\.?|gsm|cep|mobil(?:e)?|fone)\s*[:.\-–—]?\s*/iu, '').trim();
   // Cut off if Fax or Email starts on the same line
   text = text.split(/\b(?:fax|telefax|faks|e-?mail|e-?posta|web(?:site)?)\b/iu)[0]!.trim();
+  if (text.length > 160) return undefined;
 
   let isMultiLine = /\b(?:pbx|\d+\s*hat)\b/iu.test(text);
   text = text
     .replace(/\(\s*(?:pbx|\d+\s*hat)\s*\)/giu, '')
     .replace(/\b(?:pbx|\d+\s*hat)\b/giu, '')
-    .replace(/(?:[,;\s]+|\s+)(?:ext\.?|extension|durchwahl|dw|dahili|interno|ramal|#)\s*[:.-]?\s*\d{1,6}\s*$/iu, '')
+    .replace(/[,;\s]+(?:ext\.?|extension|durchwahl|dw|dahili|interno|ramal|#)\s*[:.-]?\s*\d{1,6}\s*$/iu, '')
     .trim();
 
   // Detect consecutive 2-digit switchboard line suffixes (e.g. "... 67 - 68" or "... 67 / 68")
-  const rangeMatch = /^(.*?\b(\d{2}))(?:\s*[-/]\s*(\d{2}))+\s*$/u.exec(text);
+  const rangeMatch = /^(.*?\b(\d{2}))(?:\s*[-/]\s*(\d{2})){1,6}\s*$/u.exec(text);
   if (rangeMatch) {
     const d1 = Number(rangeMatch[2]);
     const d2 = Number(rangeMatch[3]);
@@ -583,7 +584,7 @@ function parsePhoneField(
   secretariat?: SecretariatContactExclusions,
 ): ParsedPhoneItem[] {
   // Split on ";" or "|" or "/" ONLY when both sides have >= 7 digits (two full phone numbers in one field)
-  const parts = rawField.split(/\s*[;|]\s*|\s+\/\s+|(?<=\d{3,})\s*\/\s*(?=\+?\d[\d ()-]{6,})/u).filter(Boolean);
+  const parts = rawField.split(/\s*[;|]\s*|\s+\/\s+|(?<=\d{3})\s*\/\s*(?=\+?\d[\d ()-]{6})/u).filter(Boolean);
   if (parts.length > 1 && parts.every((p) => p.replace(/\D/gu, '').length >= 7)) {
     const parsed = parts
       .map((p) => parseSinglePhoneCandidate(p, allowSixDigitHotline, secretariat))
@@ -679,7 +680,7 @@ function splitMultiPersonSlot(
   companyName: string,
   allowSoleProprietorSameName: boolean,
 ): Array<{ fullName: string; title?: string }> {
-  const delimRe = /\s*(?:\/|\||;|\n|\s+(?:&|und|and|ve)\s+)\s*/iu;
+  const delimRe = /(?:[^\S\n]*[/|;\n]\s*|\s+(?:&|und|and|ve)\s+)/iu;
   if (delimRe.test(rawName)) {
     const nameParts = rawName.split(delimRe).map((s) => s.trim()).filter(Boolean);
     if (nameParts.length >= 2) {
@@ -707,7 +708,7 @@ function splitMultiPersonSlot(
 
 /** Rule 4: Infer "First Last" from clear Latin two-segment `first.last@` emails only. */
 export function inferNameFromPersonalEmail(email: string): string | undefined {
-  const m = /^([a-z]{2,20})\.([a-z]{2,24})@([a-z0-9.-]+\.[a-z]{2,24})$/iu.exec(email.trim());
+  const m = /^([a-z]{2,20})\.([a-z]{2,24})@([a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,24})$/iu.exec(email.trim());
   if (!m) return undefined;
   if (isBusinessRoleMailbox(email) || isRecruitmentMailbox(email)) return undefined;
   const a = m[1]!.toLowerCase();
