@@ -18,12 +18,15 @@ export function companyEmailDomain(email: string, companyDomain: string): string
 }
 
 /**
- * Read explicit mailto links (including entity/percent-encoded mailto) and Cloudflare-obfuscated
- * email attributes/links, without treating HTML/script text as evidence.
+ * Read explicit mailto links (including entity/percent-encoded mailto) and locally deobfuscable
+ * emails (CF, 2A client-side JS templates, 4A CSS/DOM obfuscation, 4B SPA embedded JSON scoped
+ * by companyDomain/explicit contact fields), without treating arbitrary script text as evidence.
  */
-export function websiteHtmlEmailLinks(html: string): string[] {
-  const bounded = html.slice(0, 300_000);
-  return extractDeobfuscatedEmailsFromHtml(bounded, 30).flatMap((value) => cleanEmail(value)?.value ?? []);
+export function websiteHtmlEmailLinks(html: string, companyDomain?: string): string[] {
+  const bounded = html.slice(0, 3_000_000);
+  return extractDeobfuscatedEmailsFromHtml(bounded, { cap: 30, domain: companyDomain }).flatMap(
+    (value) => cleanEmail(value)?.value ?? [],
+  );
 }
 
 export function collectWebsitePersonalEmails(
@@ -32,7 +35,7 @@ export function collectWebsitePersonalEmails(
   if (!isCompanyWebsitePageUrl(url, companyDomain)) return [];
   const visible = extractPublicContacts([{ url, text }], 80)
     .filter((contact) => contact.type === 'email').map((contact) => contact.value);
-  const linked = html ? websiteHtmlEmailLinks(html) : [];
+  const linked = html ? websiteHtmlEmailLinks(html, companyDomain) : [];
   return [...new Set([...visible, ...linked, ...extractCfEmails(text, 30), ...decodeObfuscatedEmails(text, 30)])].flatMap((value) => {
     const email = cleanEmail(value);
     return email?.kind === 'personal' && !isBusinessRoleMailbox(value) && !isRecruitmentMailbox(value) && companyEmailDomain(email.value, companyDomain)

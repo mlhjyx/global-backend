@@ -1,37 +1,85 @@
 /**
- * 共用本地邮箱反混淆模块（纯函数、无网络请求、无 LLM）。
+ * 共用本地邮箱反混淆模块（纯函数、无网络请求、无 LLM、不执行 JS）。
  *
  * 按产品负责人 2026-12-07 决定，覆盖所有可在本地确定性还原的邮箱混淆：
  * - Cloudflare Email Obfuscation：`data-cfemail="<hex>"` 与 `/cdn-cgi/l/email-protection#<hex>`
  *   （含 DOM 原位还原、原始 HTML 及缓存 Markdown 抽取）；
  * - HTML 实体编码（十进制 `&#64;`、十六进制 `&#x40;`、命名实体 `&commat;`/`&period;` 等，
  *   含实体编码的 `mailto:` 链接及百分号编码 `mailto:`）；
- * - 文本混淆：`[at]`/`(at)`/`{at}`/`[@]`/`(ät)`/`[arroba]`/`[arobase]`、`[dot]`/`(dot)`/`{dot}`/`[.]`/`(punkt)` 等。
+ * - 文本混淆：`[at]`/`(at)`/`{at}`/`[@]`/`(ät)`/`[arroba]`/`[arobase]`、`[dot]`/`(dot)`/`{dot}`/`[.]`/`(punkt)` 等；
+ * - 2A 固定模板型客户端 JS 混淆：WordPress EAE/EEB ROT13（`.__eae_r13` / `__eae_open` / `data-enc-email`）
+ *   与 EAE Pro ROT47、TYPO3 `linkTo_UnCryptMailto` / `data-mailto-token`、Joomla `cloak` /
+ *   `<joomla-hidden-mail>`、Drupal `SpamSpan`、`atob` Base64 `mailto`、常见简单字符串拼接；
+ * - 4A CSS 视觉混淆与邮箱内隐藏干扰字：`unicode-bidi: bidi-override; direction: rtl` 与 `<bdo dir="rtl">`
+ *   倒序邮箱、邮箱内部 `display:none`/`visibility:hidden`/`hidden` 蜜罐干扰字剔除（绝不伤整块隐藏区域）、
+ *   `data-user`/`data-domain` 属性拼接与静态 `::before`/`::after` `content:` 还原；
+ * - 4B SPA 内嵌 JSON：`__NEXT_DATA__`、Next.js `self.__next_f.push`、`__NUXT_DATA__` / `window.__NUXT__`、
+ *   内联 `application/json` 与 JSON-LD（严格限定同主域或明确公司联系字段，拦截第三方邮箱与监控 DSN）。
  *
- * 防误判约束：
- * - 必须具备完整「本地部分 + @ + 域名 + 顶级域」结构，且文本混淆形态要求域名通过 ICANN 公共后缀校验；
- * - 裸词 `at` 绝不与字面 `.` 组合（避免把 `"visit us at example.com"` 误判成邮箱），仅在域名同时使用混淆点时才触发，
- *   且双裸词（`at` + `dot`/`punkt`）额外拦截常见英文/德文正文虚词与单字符域标签；
- * - 所有正则量词均按 RFC 上限有界，并在词边界使用 Unicode 拉丁/变音符负向断言（避免 `müller(at)…` 被截断成 `ller@…`）；
- * - 不做需额外发请求的服务端打码（如 CleanTalk），也不做图片 OCR。
- *
+ * 不做：CleanTalk 等服务端打码（防过云端人机校验）、真动态 JS 渲染（2B）、图片 OCR、自定义字体映射。
  * 还原结果直接交给现有明文邮箱分类、归属、禁联与验证链路，不设特殊通道。
  */
 
-import { parse as parseDomain } from 'tldts';
 import { decodeHtmlEntities } from '../adapters/html-visible-text';
+import {
+  buildDomDeobfuscationContext,
+  extractCssAndDomObfuscatedEmails,
+  parseStaticCssEmailHints,
+  restoreCssAndDomEmailsInContainer,
+  stripInlineHiddenDecoysInContainer,
+} from './email-deobfuscation-css';
+import {
+  decodeBase64EmailSnippet,
+  decodeEebEncEmail,
+  decodeJoomlaHiddenMail,
+  decodeRot13,
+  decodeRot47,
+  decodeTypo3Mailto,
+  decodeTypo3String,
+  extractJoomlaCloakFromScript,
+  extractJsObfuscatedEmails,
+  extractSimpleConcatEmailsFromScript,
+} from './email-deobfuscation-js';
+import {
+  extractEmbeddedJsonEmails,
+  type ExtractEmbeddedJsonOptions,
+} from './email-deobfuscation-json';
+import {
+  extractHtmlMailtoEmails,
+  LEFT_BOUNDARY,
+  MAX_HTML_SCAN_CHARS,
+  MAX_TEXT_SCAN_CHARS,
+  normalizeCandidateEmail,
+  PLAIN_EMAIL_RE,
+  RIGHT_BOUNDARY,
+  safeDecodeURIComponent,
+  toSafeHrefEmail,
+  type NormalizeEmailOptions,
+} from './email-deobfuscation-primitives';
 
-export { decodeHtmlEntities };
+export {
+  buildDomDeobfuscationContext,
+  decodeBase64EmailSnippet,
+  decodeEebEncEmail,
+  decodeHtmlEntities,
+  decodeJoomlaHiddenMail,
+  decodeRot13,
+  decodeRot47,
+  decodeTypo3Mailto,
+  decodeTypo3String,
+  extractCssAndDomObfuscatedEmails,
+  extractEmbeddedJsonEmails,
+  extractHtmlMailtoEmails,
+  extractJsObfuscatedEmails,
+  normalizeCandidateEmail,
+  parseStaticCssEmailHints,
+  restoreCssAndDomEmailsInContainer,
+  stripInlineHiddenDecoysInContainer,
+  type ExtractEmbeddedJsonOptions,
+  type NormalizeEmailOptions,
+};
 
-const MAX_HTML_SCAN_CHARS = 3_000_000;
-const MAX_TEXT_SCAN_CHARS = 1_000_000;
 const MAX_CF_HEX_LEN = 512;
-
-const STRICT_LOCAL_RE = /^[a-z0-9_%+-](?:[a-z0-9._%+-]{0,62}[a-z0-9_%+-])?$/u;
-const STRICT_DOMAIN_LABEL_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
-const STRICT_TLD_RE = /^(?:[a-z]{2,24}|xn--[a-z0-9-]{2,59})$/u;
-const ASSET_EXT_RE =
-  /\.(?:png|jpe?g|gif|svg|webp|ico|bmp|tiff?|css|js|mjs|cjs|woff2?|ttf|eot|pdf|zip|mp4|mp3)$/iu;
 
 const CF_EMAIL_HREF_RE = /\/cdn-cgi\/l\/email-protection#([0-9a-f]{4,512})/iu;
 const CF_EMAIL_SCAN_RE =
@@ -41,17 +89,6 @@ const MD_CF_PLACEHOLDER_LINK_RE =
   /\[\\?\[?email[\s\u00a0]+protected\\?\]?\]\((?:https?:\/\/[^)\s]{1,256})?\/cdn-cgi\/l\/email-protection#([0-9a-f]{4,512})\)/giu;
 const RAW_CF_LINK_RE =
   /(?:https?:\/\/[^\s)>"']{1,256})?\/cdn-cgi\/l\/email-protection#([0-9a-f]{4,512})/giu;
-
-const ANCHOR_HREF_RE =
-  /<a\b[^<>]{0,2048}\bhref\s*=\s*(?:"([^"]{1,1024})"|'([^']{1,1024})')/giu;
-
-// 与 contact-extractor.ts 保持一致：避免在重音/变音拉丁字母词中间切出错误邮箱（müller(at)… 绝不变成 ller@…）。
-const WORD_CHARS = String.raw`\p{Script=Latin}\p{M}\p{N}`;
-const APOSTROPHES = String.raw`\u0027\u2019\u02BC\u00B4\u2018\u0060\uFF07`;
-const FORMAT = String.raw`\p{Cf}*`;
-const LEFT_BOUNDARY =
-  String.raw`(?<![${WORD_CHARS}._%+-]${FORMAT})(?<![${WORD_CHARS}]${FORMAT}[${APOSTROPHES}]${FORMAT})`;
-const RIGHT_BOUNDARY = String.raw`(?![${WORD_CHARS}-])`;
 
 // 仅允许同一行内的少量空格，防止跨行把两段无关文字拼成邮箱。
 const HS = String.raw`[ \t]{0,3}`;
@@ -103,10 +140,6 @@ const DOMAIN_DOT_REPLACE_RE = new RegExp(
 );
 
 const ENTITY_HINT_RE = /&(?:#\d{2,4}|#x[0-9a-f]{2,4}|commat|period|colon|plus|lowbar|hyphen|dash);/iu;
-const PLAIN_EMAIL_RE = new RegExp(
-  String.raw`${LEFT_BOUNDARY}[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}${RIGHT_BOUNDARY}`,
-  'gu',
-);
 
 // 双裸词（`at` + `dot`/`punkt`）下过滤普通英文/德文正文高频词，避免 `"working at a dot com"` 等误判。
 const BARE_PROSE_LOCAL_STOPWORDS = new Set([
@@ -133,44 +166,24 @@ const BARE_PROSE_DOMAIN_STOPWORDS = new Set([
   'eine',
 ]);
 
-function safeDecodeURIComponent(raw: string): string {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
+export interface ExtractHtmlEmailsOptions {
+  /** 返回邮箱数量上限（默认 60）。 */
+  readonly cap?: number;
+  /** 目标公司主域（供 4B SPA 内嵌 JSON 做同域与防第三方误归属校验）。 */
+  readonly domain?: string | null;
+  /** 扫描 JSON-LD 时是否跳过 Person 节点（默认 true）。 */
+  readonly excludeJsonLdPerson?: boolean;
 }
 
-export interface NormalizeEmailOptions {
-  /** 要求域名具备有效 ICANN 公共后缀与可注册主域（用于文本启发式防误判）。 */
-  requireIcannTld?: boolean;
-  /** 拒绝 `www.` 开头的域名（防把 `"contact us (at) www.example.com"` 误判为邮箱）。 */
-  rejectWwwHost?: boolean;
-}
-
-/** 严格校验并归一候选邮箱（ASCII、RFC 长度上限、排除资源文件名）。 */
-export function normalizeCandidateEmail(
-  raw: string,
-  options: NormalizeEmailOptions = {},
-): string | null {
-  const value = raw.trim().toLowerCase();
-  if (!value || value.length > 254 || ASSET_EXT_RE.test(value)) return null;
-  const at = value.indexOf('@');
-  if (at <= 0 || at !== value.lastIndexOf('@')) return null;
-  const local = value.slice(0, at);
-  const domain = value.slice(at + 1);
-  if (local.length > 64 || local.includes('..') || !STRICT_LOCAL_RE.test(local)) return null;
-  if (/^[0-9.]+$/u.test(local) || /%[0-9a-f]{2}/iu.test(local)) return null;
-  if (options.rejectWwwHost && domain.startsWith('www.')) return null;
-  const labels = domain.split('.');
-  if (labels.length < 2 || labels.length > 8) return null;
-  if (!labels.every((label) => STRICT_DOMAIN_LABEL_RE.test(label))) return null;
-  if (!STRICT_TLD_RE.test(labels[labels.length - 1]!)) return null;
-  if (options.requireIcannTld) {
-    const parsed = parseDomain(domain, { allowIcannDomains: true, allowPrivateDomains: false });
-    if (!parsed.isIcann || !parsed.domain) return null;
-  }
-  return value;
+export interface RestoreDocumentOptions {
+  /** 目标公司主域（供 4B SPA 内嵌 JSON 归属校验）。 */
+  readonly domain?: string | null;
+  /** 原始 HTML（用于 4B SPA 内嵌 JSON 与脚本提取；缺省时由 document 序列化兜底）。 */
+  readonly rawHtml?: string;
+  /** 仅在指定容器内做原位还原（如页脚容器，不修改页面其余 DOM）。 */
+  readonly containers?: readonly Element[];
+  /** 扫描 JSON-LD 时是否跳过 Person 节点（默认 true）。 */
+  readonly excludeJsonLdPerson?: boolean;
 }
 
 /**
@@ -240,17 +253,12 @@ export function decodeCfEmailElement(el: Element): string | null {
   return null;
 }
 
-/**
- * 在已解析的 DOM 中原位还原 Cloudflare 混淆邮箱：
- * - `a[href*="/cdn-cgi/l/email-protection"]` 改写为 `href="mailto:<email>"`（保留非占位的链接文案，
- *   让下游 `businessEmailLinks` 等标签校验照常生效）；
- * - `[data-cfemail]` 节点的文本替换为明文邮箱并移除混淆属性。
- */
-export function restoreCfEmailsInDocument(document: Document): number {
+function restoreCfEmailsInRoot(root: Document | Element): number {
   let restored = 0;
-  for (const anchor of Array.from(document.querySelectorAll('a[href*="/cdn-cgi/l/email-protection"]'))) {
+  for (const anchor of Array.from(root.querySelectorAll('a[href*="/cdn-cgi/l/email-protection"]'))) {
     if (anchor.closest('script,style,template,noscript')) continue;
-    const email = decodeCfEmailElement(anchor);
+    const rawEmail = decodeCfEmailElement(anchor);
+    const email = rawEmail ? toSafeHrefEmail(rawEmail) : null;
     if (!email) continue;
     anchor.setAttribute('href', `mailto:${email}`);
     const hasNestedCf = Boolean(anchor.querySelector('[data-cfemail]'));
@@ -262,7 +270,7 @@ export function restoreCfEmailsInDocument(document: Document): number {
     }
     restored += 1;
   }
-  for (const node of Array.from(document.querySelectorAll('[data-cfemail]'))) {
+  for (const node of Array.from(root.querySelectorAll('[data-cfemail]'))) {
     if (node.closest('script,style,template,noscript')) continue;
     const email = decodeCfEmail(node.getAttribute('data-cfemail') ?? '');
     if (!email) continue;
@@ -271,6 +279,144 @@ export function restoreCfEmailsInDocument(document: Document): number {
     node.classList?.remove('__cf_email__');
     restored += 1;
   }
+  return restored;
+}
+
+/**
+ * 在已解析的 DOM 中原位还原 Cloudflare 混淆邮箱：
+ * - `a[href*="/cdn-cgi/l/email-protection"]` 改写为 `href="mailto:<email>"`（保留非占位的链接文案，
+ *   让下游 `businessEmailLinks` 等标签校验照常生效）；
+ * - `[data-cfemail]` 节点的文本替换为明文邮箱并移除混淆属性。
+ */
+export function restoreCfEmailsInDocument(document: Document): number {
+  return restoreCfEmailsInRoot(document);
+}
+
+function collectNonScriptTextLower(root: Node): string {
+  const parts: string[] = [];
+  const walk = (node: Node, depth: number) => {
+    if (depth > 48) return;
+    if (node.nodeType === 3) {
+      const v = node.nodeValue;
+      if (v) parts.push(v);
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const tag = ((node as Element).tagName ?? '').toUpperCase();
+    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'TEMPLATE' || tag === 'NOSCRIPT') return;
+    for (const child of Array.from(node.childNodes ?? [])) {
+      walk(child, depth + 1);
+    }
+  };
+  walk(root, 0);
+  return parts.join(' ').toLowerCase();
+}
+
+/**
+ * 在已解析的 DOM（移除 `<script>`/`<style>` 前）中原位还原所有本地可解混淆邮箱：
+ * CF + 2A 固定模板 JS + 4A CSS/RTL/邮箱内隐藏干扰字/属性/伪元素 + 4B SPA 内嵌 JSON。
+ * 当传入 `options.containers` 时，仅在指定容器内做原位修改（例如页脚捕获），不改页面其余节点。
+ */
+export function restoreObfuscatedEmailsInDocument(
+  document: Document,
+  options: RestoreDocumentOptions = {},
+): string[] {
+  const ctx = buildDomDeobfuscationContext(document);
+  const restored: string[] = [];
+  const seen = new Set<string>();
+  const record = (email: string) => {
+    if (!email || seen.has(email)) return;
+    seen.add(email);
+    restored.push(email);
+  };
+
+  if (options.containers) {
+    for (const container of options.containers) {
+      restoreCfEmailsInRoot(container);
+      for (const email of restoreCssAndDomEmailsInContainer(container, ctx)) {
+        record(email);
+      }
+    }
+    return restored;
+  }
+
+  restoreCfEmailsInRoot(document);
+  const bodyOrRoot = document.body ?? document.documentElement;
+  if (bodyOrRoot) {
+    for (const email of restoreCssAndDomEmailsInContainer(bodyOrRoot, ctx)) {
+      record(email);
+    }
+
+    // 2A 位于 body 内的 inline document.write / 拼接脚本：在脚本移除前于原位写入还原邮箱
+    const inlineScriptEmails = new Set<string>();
+    for (const scriptEl of Array.from(bodyOrRoot.querySelectorAll('script'))) {
+      if (scriptEl.hasAttribute('src')) continue;
+      const type = (scriptEl.getAttribute('type') ?? '').trim().toLowerCase();
+      if (type === 'application/json' || type === 'application/ld+json') continue;
+      const body = scriptEl.textContent ?? '';
+      if (!body || body.length > 64_000) continue;
+
+      const scriptFound: string[] = [];
+      if (/\baddy[A-Za-z0-9_$]*/u.test(body)) {
+        const joomla = extractJoomlaCloakFromScript(body);
+        for (const email of joomla.emails) {
+          if (!seen.has(email)) scriptFound.push(email);
+        }
+      }
+      for (const email of extractSimpleConcatEmailsFromScript(body, 15)) {
+        if (!seen.has(email) && !scriptFound.includes(email)) scriptFound.push(email);
+      }
+      if (scriptFound.length > 0 && scriptEl.parentNode) {
+        const span = document.createElement('span');
+        span.textContent = ` ${scriptFound.join(' ')} `;
+        scriptEl.parentNode.insertBefore(span, scriptEl);
+        for (const email of scriptFound) {
+          inlineScriptEmails.add(email);
+          record(email);
+        }
+      }
+    }
+
+    // 2A 剩余脚本邮箱（如 head 里的 atob/fromCharCode/unescape/join/reverse）+ 4B SPA 内嵌 JSON
+    const sourceHtml = options.rawHtml ?? document.toString();
+    const extraEmails: string[] = [];
+    for (const email of extractJsObfuscatedEmails(sourceHtml, 40)) {
+      if (!seen.has(email) && !inlineScriptEmails.has(email)) {
+        extraEmails.push(email);
+        record(email);
+      }
+    }
+    for (const email of extractEmbeddedJsonEmails(sourceHtml, {
+      domain: options.domain,
+      cap: 40,
+      excludeJsonLdPerson: options.excludeJsonLdPerson ?? true,
+    })) {
+      if (!seen.has(email) && !inlineScriptEmails.has(email)) {
+        extraEmails.push(email);
+        record(email);
+      }
+    }
+
+    if (extraEmails.length > 0) {
+      const existingText = collectNonScriptTextLower(bodyOrRoot);
+      const missing = extraEmails.filter((email) => !existingText.includes(email));
+      if (missing.length > 0) {
+        const holder = document.createElement('div');
+        holder.setAttribute('data-deobfuscated-emails', '1');
+        for (const email of missing) {
+          const safeEmail = toSafeHrefEmail(email);
+          if (!safeEmail) continue;
+          const link = document.createElement('a');
+          link.setAttribute('href', `mailto:${safeEmail}`);
+          link.textContent = safeEmail;
+          holder.appendChild(link);
+          holder.appendChild(document.createTextNode(' '));
+        }
+        bodyOrRoot.appendChild(holder);
+      }
+    }
+  }
+
   return restored;
 }
 
@@ -289,33 +435,18 @@ export function restoreCfEmailsInText(text: string): string {
 }
 
 /**
- * 从 HTML 的 `<a href="…">` 中读取 `mailto:` 邮箱，自动解码 HTML 实体（含 `mailto:` 本身被实体编码的形态）
- * 与百分号编码；不扫描 `<script>`/`<style>` 正文。
+ * 从 HTML 中提取全部本地可确定性还原的邮箱：
+ * 实体/百分号编码 `mailto:` + Cloudflare + 2A 客户端 JS 模板 + 4A CSS/DOM 视觉混淆与蜜罐剔除 +
+ * 4B SPA 内嵌 JSON（按 `domain` 与明确公司联系字段做防第三方过滤）。
  */
-export function extractHtmlMailtoEmails(html: string, cap = 60): string[] {
+export function extractDeobfuscatedEmailsFromHtml(
+  html: string,
+  capOrOptions: number | ExtractHtmlEmailsOptions = 60,
+): string[] {
   if (!html) return [];
-  const bounded = html.slice(0, MAX_HTML_SCAN_CHARS);
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const match of bounded.matchAll(ANCHOR_HREF_RE)) {
-    const rawHref = match[1] ?? match[2] ?? '';
-    if (!rawHref) continue;
-    const decodedHref = decodeHtmlEntities(rawHref).trim();
-    if (!/^mailto:/iu.test(decodedHref)) continue;
-    const body = decodedHref.slice('mailto:'.length).split('?', 1)[0] ?? '';
-    for (const part of body.split(/[,;]/u)) {
-      const email = normalizeCandidateEmail(safeDecodeURIComponent(part));
-      if (!email || seen.has(email)) continue;
-      seen.add(email);
-      out.push(email);
-      if (out.length >= cap) return out;
-    }
-  }
-  return out;
-}
-
-/** 从 HTML 显式属性/链接中提取本地可还原的邮箱（Cloudflare 混淆 + 实体/百分号编码 `mailto:`）。 */
-export function extractDeobfuscatedEmailsFromHtml(html: string, cap = 60): string[] {
+  const opts: ExtractHtmlEmailsOptions =
+    typeof capOrOptions === 'number' ? { cap: capOrOptions } : capOrOptions;
+  const cap = opts.cap ?? 60;
   const out: string[] = [];
   const seen = new Set<string>();
   const push = (email: string) => {
@@ -323,8 +454,24 @@ export function extractDeobfuscatedEmailsFromHtml(html: string, cap = 60): strin
     seen.add(email);
     out.push(email);
   };
+
   for (const email of extractHtmlMailtoEmails(html, cap)) push(email);
   for (const email of extractCfEmails(html, cap)) push(email);
+  if (out.length < cap) {
+    for (const email of extractJsObfuscatedEmails(html, cap - out.length)) push(email);
+  }
+  if (out.length < cap) {
+    for (const email of extractCssAndDomObfuscatedEmails(html, cap - out.length)) push(email);
+  }
+  if (out.length < cap) {
+    for (const email of extractEmbeddedJsonEmails(html, {
+      domain: opts.domain,
+      cap: cap - out.length,
+      excludeJsonLdPerson: opts.excludeJsonLdPerson ?? true,
+    })) {
+      push(email);
+    }
+  }
   return out;
 }
 

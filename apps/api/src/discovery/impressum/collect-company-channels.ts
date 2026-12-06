@@ -6,6 +6,7 @@ import {
   decodeHtmlEntities,
   decodeObfuscatedEmails,
   extractCfEmails,
+  extractDeobfuscatedEmailsFromHtml,
   extractJsonLdContacts,
   normalizePhone,
   restoreCfEmailsInText,
@@ -147,6 +148,9 @@ function collectHtmlPageChannels(
   for (const email of extractCfEmails(page.html)) {
     pushEmail(page, email);
   }
+  for (const email of extractDeobfuscatedEmailsFromHtml(page.html, { cap: 60, domain })) {
+    pushEmail(page, email);
+  }
   for (const match of html.matchAll(TEL_HREF_RE)) {
     pushPhone(page, decodingPercent(match[1] ?? ''), true);
   }
@@ -154,6 +158,7 @@ function collectHtmlPageChannels(
     const rawFooter = block[1]!;
     for (const match of rawFooter.matchAll(/(?:mailto:)?([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/giu)) pushEmail(page, match[1]!, true);
     for (const email of extractCfEmails(rawFooter)) pushEmail(page, email, true);
+    for (const email of extractDeobfuscatedEmailsFromHtml(rawFooter, { cap: 30, domain })) pushEmail(page, email, true);
     for (const email of decodeObfuscatedEmails(stripHtml(rawFooter))) pushEmail(page, email, true);
   }
   const jsonld = extractJsonLdContacts(html);
