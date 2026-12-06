@@ -130,9 +130,9 @@ export const DIRECTORY_CARD_INSPECTION_BUDGET_MS = 4_000;
 export const DIRECTORY_CARD_DETAIL_BUDGET_MS = 2_000;
 const LEGAL_FORM = /\b(?:inc|ltd|limited|llc|llp|plc|corp(?:oration)?|co|company|gmbh|ag|se|kg|mbh|ug|e\.?\s?v|b\.?\s?v|n\.?\s?v|s\.?\s?a|s\.?\s?l|s\.?\s?r\.?\s?l|s\.?\s?p\.?\s?a|sas|sarl|oy|ab|as|a\/s|aps|pty|ltda|eireli|me|a\.?\s?ş|ltd\.?\s?şti)\.?$/iu;
 const FOREIGN_ENTITY_HEADING_RE =
-  /^(?:parent\s+(?:company|organisation|organization|firm|group)|ultimate\s+parent|holding\s+company|subsidiar(?:y|ies)|sister\s+company|group\s+compan(?:y|ies)|affiliated?\s+(?:company|companies|with)|partner(?:\s+company|\s+organisation|\s+organization)?s?|sponsored\s+by|represented\s+by|distributor\s+for|agent\s+for|on\s+behalf\s+of|issued\s+by|prepared\s+by|distributed\s+by|press\s+(?:contact|enquiries|inquiries|office|release)|media\s+(?:contact|enquiries|inquiries|relations)|pr\s+(?:agency|contact|enquiries)|muttergesellschaft|tochtergesellschaft|partnerunternehmen)(?:\b|\s*[:\-–—])/iu;
+  /^(?:parent\s+(?:company|organisation|organization|firm|group)|ultimate\s+parent|holding\s+company|subsidiar(?:y|ies)|sister\s+company|group\s+compan(?:y|ies)|affiliated?\s+(?:company|companies|with)|partner(?:\s+company|\s+organisation|\s+organization)?s?|sponsored\s+by|represented\s+by|(?:exclusive\s+(?:[\p{L}]+\s+){0,2})?(?:distributor|agent|representative|dealer|reseller|stockist|importer)\s+for|supplier\s+to|(?:general)?vertretung\s+f[üu]r|vertrieb\s+f[üu]r|repr[ée]sentant(?:\s+exclusif)?\s+(?:de|du|d'|pour)|distributeur(?:\s+exclusif)?\s+(?:de|du|d'|pour)|distributore(?:\s+esclusivo)?\s+(?:di|per)|rappresentante(?:\s+esclusivo)?\s+(?:di|per)|distribuidor(?:\s+exclusivo)?\s+(?:de|para)|on\s+behalf\s+of|issued\s+by|prepared\s+by|distributed\s+by|press\s+(?:contact|enquiries|inquiries|office|release)|media\s+(?:contact|enquiries|inquiries|relations)|pr\s+(?:agency|contact|enquiries)|muttergesellschaft|tochtergesellschaft|partnerunternehmen)(?:\b|\s*[:\-–—])/iu;
 const FOREIGN_ENTITY_INLINE_PREFIX_RE =
-  /^(?:on\s+behalf\s+of|issued\s+by|prepared\s+by|distributed\s+by|parent\s+company|subsidiary)\s*[:\-–—]\s*([^,.\n]{3,80})/iu;
+  /^(?:(?:on\s+behalf\s+of|issued\s+by|prepared\s+by|distributed\s+by|parent\s+company|subsidiary)\s*[:\-–—]\s*|(?:exclusive\s+(?:[\p{L}]+\s+){0,2})?(?:agent|distributor|representative|dealer|reseller|stockist|importer)\s+for\s+|supplier\s+to\s+|(?:general)?vertretung\s+f[üu]r\s+|vertrieb\s+f[üu]r\s+|repr[ée]sentant(?:\s+exclusif)?\s+(?:de|du|d'|pour)\s+|distributeur(?:\s+exclusif)?\s+(?:de|du|d'|pour)\s+|distributore(?:\s+esclusivo)?\s+(?:di|per)\s+|rappresentante(?:\s+esclusivo)?\s+(?:di|per)\s+|distribuidor(?:\s+exclusivo)?\s+(?:de|para)\s+)([^,.\n]{3,80})/iu;
 
 class InspectionBudgetExceeded extends Error {}
 const SLUG = /^[\p{Ll}\p{N}]+(?:[-_][\p{Ll}\p{N}]+)+$/u;
@@ -198,21 +198,64 @@ function onlyLinkField(container: Element, anchor: Element) {
   return !remaining || /^(?:(?:official|company)\s+)?(?:web\s*site|webseite|site\s*web|sitio\s*web|web|site|homepage|url)\s*:?$/iu.test(remaining);
 }
 
+const BLOCK_BREAK_TAGS = new Set([
+  'address', 'article', 'aside', 'blockquote', 'dd', 'div', 'dl', 'dt',
+  'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'header', 'hr', 'li', 'main', 'nav', 'ol', 'p', 'pre', 'section',
+  'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'ul',
+]);
+const SKIP_LABEL_TAGS = new Set(['script', 'style', 'noscript', 'template']);
+
+/** Read element text while turning <br> and block-level boundaries into spaces so multi-line names do not glue together. */
+function spacedText(el: Element): string {
+  if (!el.firstElementChild) return el.textContent?.replace(/\s+/gu, ' ').trim() ?? '';
+  const parts: string[] = [];
+  const walk = (node: Node) => {
+    for (const child of node.childNodes) {
+      if (child.nodeType === 3) {
+        parts.push(child.textContent ?? '');
+      } else if (child.nodeType === 1) {
+        const childEl = child as Element;
+        const tag = childEl.localName;
+        if (SKIP_LABEL_TAGS.has(tag)) continue;
+        if (tag === 'br') {
+          parts.push(' ');
+        } else if (BLOCK_BREAK_TAGS.has(tag)) {
+          parts.push(' ');
+          walk(childEl);
+          parts.push(' ');
+        } else {
+          walk(childEl);
+        }
+      }
+    }
+  };
+  walk(el);
+  return parts.join('').replace(/\s+/gu, ' ').trim();
+}
+
 /**
  * A title split by <br> often holds a brand line and the registered name
  * (`ASAsoft®<br>ASAsoft (Canada) Inc.`). Keep the one line with a legal form;
  * otherwise read the lines as one name.
  */
 function titleText(el: Element, valid: (text: string) => string | undefined) {
-  const flat = el.textContent?.replace(/\s+/gu, ' ').trim() ?? '';
+  const flat = spacedText(el);
   if (!el.getElementsByTagName('br').length) return flat;
   const lines: string[] = [''];
   const walk = (node: Node) => {
     for (const child of node.childNodes) {
       if (child.nodeType === 3) lines[lines.length - 1] += child.textContent ?? '';
       else if (child.nodeType === 1) {
-        if ((child as Element).localName === 'br') lines.push('');
-        else walk(child);
+        const childEl = child as Element;
+        const tag = childEl.localName;
+        if (SKIP_LABEL_TAGS.has(tag)) continue;
+        if (tag === 'br') lines.push('');
+        else if (BLOCK_BREAK_TAGS.has(tag)) {
+          lines.push('');
+          walk(childEl);
+          lines.push('');
+        } else walk(childEl);
       }
     }
   };
@@ -380,7 +423,7 @@ export function inspectDirectoryListing(
       // Two different logos in one element: no single image speaks for it.
       const img = images.length > 1 && new Set(images.map(image => directoryNameKey(imageCompanyName(image) ?? ''))).size > 1
         ? undefined : images[0];
-      const text = isTitle(el) ? titleText(el, validName) : el.textContent?.replace(/\s+/gu, ' ').trim();
+      const text = isTitle(el) ? titleText(el, validName) : spacedText(el);
       if (text) {
         if (img && TIER_BADGE.test(cleanDirectoryCardName(text) ?? text)) {
           const imgName = imageCompanyName(img);
@@ -626,7 +669,7 @@ export function inspectDirectoryListing(
       const info = cardFor(node);
       const card = info?.card;
       return { named: !!card, titled: !!info?.titled, detail: !!card && !card.websiteUrl && [...node.querySelectorAll('a[href]')].some(a =>
-        directoryNameKey(a.textContent ?? '') === directoryNameKey(card.name) && URL.parse(hintOf(a)?.targetUrl ?? '')?.origin === page.origin), linked: !!card?.websiteUrl, ambiguous: card?.websiteBinding === 'ambiguous' };
+        directoryNameKey(spacedText(a)) === directoryNameKey(card.name) && URL.parse(hintOf(a)?.targetUrl ?? '')?.origin === page.origin), linked: !!card?.websiteUrl, ambiguous: card?.websiteBinding === 'ambiguous' };
     }, overlay?.kind === 'bcas_member_category'
       ? 'article[class*="member_category-"],.type-member[class*="member_category-"]' : undefined);
     const members = new Set(candidates);
@@ -700,11 +743,14 @@ export function inspectDirectoryListing(
       }
 
       if (tag === 'div' || tag === 'section' || tag === 'aside' || tag === 'blockquote' || tag === 'li' || tag === 'p') {
-        const ownText = (el.textContent ?? '').replace(/\s+/gu, ' ').trim();
-        const inlineRel = FOREIGN_ENTITY_INLINE_PREFIX_RE.exec(ownText);
-        if (inlineRel) {
-          const relTarget = validName(inlineRel[1]!.trim()) ?? inlineRel[1]!.trim();
-          if (directoryNameKey(relTarget) !== nameKey) return true;
+        const isCompactInlineTarget = tag === 'p' || tag === 'li' || tag === 'blockquote' || !el.firstElementChild;
+        if (isCompactInlineTarget) {
+          const ownText = (el.textContent ?? '').replace(/\s+/gu, ' ').trim();
+          const inlineRel = ownText.length <= 320 ? FOREIGN_ENTITY_INLINE_PREFIX_RE.exec(ownText) : null;
+          if (inlineRel) {
+            const relTarget = validName(inlineRel[1]!.trim()) ?? inlineRel[1]!.trim();
+            if (directoryNameKey(relTarget) !== nameKey) return true;
+          }
         }
         for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
           if (!owned(child) || !isTitle(child)) continue;
