@@ -835,15 +835,24 @@ interface ParsedPhoneItem {
   countryHint?: string;
 }
 
-function isHotlineNumber(normalizedPhone: string): boolean {
+function isHotlineNumber(normalizedPhone: string, allowNorthAmericaTollFree = false): boolean {
   const compact = normalizedPhone.replace(/[\s()/-]+/gu, '');
   const withoutPlus = compact.replace(/^(?:\+\d{1,3}|00\d{1,3})/u, '0');
   if (/^(?:0?444\d{4}|444\d{4})$/u.test(withoutPlus) || /^(?:\+90|0090)?0?444\d{4}$/u.test(compact)) return true;
   if (/^0850\d{6,8}$/u.test(withoutPlus) || /^(?:\+90|0090)0?850\d{6,8}$/u.test(compact)) return true;
   if (/^0800\d{5,9}$/u.test(withoutPlus) || /^(?:\+\d{1,3}|00\d{1,3})0?800\d{5,9}$/u.test(compact)) return true;
   if (/^(?:1800|1300)\d{6}$/u.test(compact) || /^13\d{4}$/u.test(compact)) return true;
-  // North American toll-free numbers (800/833/844/855/866/877/888) belong to company channels (Rule 7)
-  if (/^(?:\+?1)?8(?:00|33|44|55|66|77|88)\d{7}$/u.test(compact)) return true;
+  // North American toll-free numbers (800/833/844/855/866/877/888) belong to company channels (Rule 7),
+  // guarded by +1/1- prefix, NA punctuation "(8XX) NNN-NNNN" / "8XX-NNN-NNNN", or explicit US/CA context
+  // so Indian mobiles (8001234567) and Mexican regional numbers (844 123 4567) are not misclassified.
+  if (/^(?:\+?1)8(?:00|33|44|55|66|77|88)\d{7}$/u.test(compact)) return true;
+  if (/^8(?:00|33|44|55|66|77|88)\d{7}$/u.test(compact)) {
+    const trimmed = normalizedPhone.trim();
+    const hasNaFormat =
+      /^\(8(?:00|33|44|55|66|77|88)\)\s*\d{3}[\s-]\d{4}$/u.test(trimmed) ||
+      /^8(?:00|33|44|55|66|77|88)-\d{3}-\d{4}$/u.test(trimmed);
+    if (hasNaFormat || allowNorthAmericaTollFree) return true;
+  }
   return false;
 }
 
@@ -861,6 +870,7 @@ function parseSinglePhoneCandidate(
   raw: string,
   allowSixDigitHotline: boolean,
   secretariat?: SecretariatContactExclusions,
+  allowNorthAmericaTollFree = false,
 ): ParsedPhoneItem | undefined {
   let text = raw
     .normalize('NFKC')
@@ -926,7 +936,7 @@ function parseSinglePhoneCandidate(
 
   return {
     value: text,
-    isHotline: isHotlineNumber(text),
+    isHotline: isHotlineNumber(text, allowNorthAmericaTollFree),
     isMultiLine,
     countryHint: detectDialCodeCountry(text),
   };
@@ -936,18 +946,19 @@ function parsePhoneField(
   rawField: string,
   allowSixDigitHotline: boolean,
   secretariat?: SecretariatContactExclusions,
+  allowNorthAmericaTollFree = false,
 ): ParsedPhoneItem[] {
   // Split on ";" or "|" or "/" ONLY when both sides have >= 7 digits (two full phone numbers in one field)
   const parts = rawField.split(/\s*[;|]\s*|\s+\/\s+|(?<=\d{3})\s*\/\s*(?=\+?\d[\d ()-]{6})/u).filter(Boolean);
   if (parts.length > 1 && parts.every((p) => p.replace(/\D/gu, '').length >= 7)) {
     const parsed = parts
-      .map((p) => parseSinglePhoneCandidate(p, allowSixDigitHotline, secretariat))
+      .map((p) => parseSinglePhoneCandidate(p, allowSixDigitHotline, secretariat, allowNorthAmericaTollFree))
       .filter((x): x is ParsedPhoneItem => !!x);
     if (parsed.length > 1) {
       return parsed.map((item) => ({ ...item, isMultiLine: true }));
     }
   }
-  const single = parseSinglePhoneCandidate(rawField, allowSixDigitHotline, secretariat);
+  const single = parseSinglePhoneCandidate(rawField, allowSixDigitHotline, secretariat, allowNorthAmericaTollFree);
   return single ? [single] : [];
 }
 
@@ -1891,11 +1902,27 @@ function ancestorHasClass(el: Element, root: Element, predicate: (cls: string, c
   return false;
 }
 
+const COMBINED_COL_FOREIGN_START_RE =
+  /^(?:(?:our\s+)?(?:agent|distributor|representative|partner|dealer|reseller|press|media|pr\s+contact|parent\s+company|subsidiary)\s*[:\-–—]|(?:sales|enquiries|inquiries)\s+via\s+(?:our\s+)?(?:partner|agent|distributor))/iu;
+
+const COMBINED_COL_NON_PHONE_LINE_RE =
+  /\b(?:iso|din|iec|astm|en\s+\d|reg\.?(?:\s*no\.?)?|registration|vat|ust\.?-?id|hrb|hra|siret|siren|kvk|abn|acn|cnpj|cpf|est\.?|established|founded|since|mon(?:day)?\s*[-–—]\s*(?:fri|sat|sun)|open\s+24\s*\/\s*7|opening\s+hours|hours|branches?\s+in)\b|\b(?:[01]?\d|2[0-3]):?[0-5]\d\s*[-–—]\s*(?:[01]?\d|2[0-3]):?[0-5]\d\b/iu;
+
+const COMBINED_COL_NON_PERSON_LINE_RE =
+  /^(?:sales\s+team|customer\s+(?:service|support|care)|order\s+desk|service\s+desk|help\s*desk|support\s+team|technical\s+support|general\s+enquiries|head\s+office|branches?|open\s+24\s*\/\s*7|emergency\s+line|mon\s*[-–—]|est\.|iso\b|reg\.)/iu;
+
 /** Deterministically extract member contacts, company channels, and same-site detail_url within a card. */
 export function extractDirectoryCardContacts(
   options: ExtractDirectoryCardContactsOptions,
 ): ExtractedDirectoryCardContactsResult {
   const { node, pageUrl, owned, companyName, nameSource, secretariat, checkBudget } = options;
+  const pageHost = URL.parse(pageUrl)?.hostname?.toLowerCase() ?? '';
+  const pageLang = node.ownerDocument?.documentElement?.getAttribute('lang')?.trim().toLowerCase() ?? '';
+  const allowNorthAmericaTollFree =
+    /\.(?:us|ca)$/u.test(pageHost) ||
+    pageLang === 'en-us' ||
+    pageLang === 'en-ca' ||
+    pageLang === 'fr-ca';
   const companyForms = foldAsciiForms(companyName);
   let cachedCompanyNorm = options.companyNorm;
   const getCompanyNorm = () => (cachedCompanyNorm ??= normalizeCompanyName(companyName));
@@ -1952,16 +1979,54 @@ export function extractDirectoryCardContacts(
     const personCell = personIdx >= 0 ? rowCells[personIdx] : undefined;
     if (personCell && owned(personCell)) {
       const isCombinedCol = COMBINED_CONTACT_COL_RE.test(tableHeaders[personIdx]!);
-      const rawName = isCombinedCol
-        ? buildCardTextForLabeledLines(personCell, cardHasCfEmail, owned, false, checkBudget)
-            .split('\n')
-            .map((l) => l.replace(/\s+/gu, ' ').trim())
-            .filter((l) => l && !/@|https?:\/\/|www\./iu.test(l) && !FAX_LABEL_RE.test(l) && !LINE_NOISE_OR_CHANNEL_RE.test(l) && !/\d{4,}/u.test(l))
-            .join('\n')
-        : (personCell.textContent ?? '').trim();
       const roleCell = roleIdx >= 0 ? rowCells[roleIdx] : undefined;
       const rawRole = roleCell && owned(roleCell) ? (roleCell.textContent ?? '').trim() : undefined;
-      if (rawName) addPersons(splitMultiPersonSlot(rawName, rawRole, companyName, true), node);
+      if (isCombinedCol) {
+        const cellLines = buildCardTextForLabeledLines(personCell, cardHasCfEmail, owned, false, checkBudget)
+          .split('\n')
+          .map((l) => l.replace(/\s+/gu, ' ').trim())
+          .filter(Boolean);
+        let inForeignBlock = false;
+        const combinedPersons: Array<{ fullName: string; title?: string }> = [];
+        for (let ci = 0; ci < cellLines.length; ci += 1) {
+          const line = cellLines[ci]!;
+          if (COMBINED_COL_FOREIGN_START_RE.test(line)) {
+            inForeignBlock = true;
+            continue;
+          }
+          if (inForeignBlock) continue;
+          if (
+            /@|https?:\/\/|www\./iu.test(line) ||
+            FAX_LABEL_RE.test(line) ||
+            LINE_NOISE_OR_CHANNEL_RE.test(line) ||
+            COMBINED_COL_NON_PHONE_LINE_RE.test(line) ||
+            COMBINED_COL_NON_PERSON_LINE_RE.test(line) ||
+            /\d/u.test(line) ||
+            line.includes(':')
+          ) {
+            continue;
+          }
+          const cleaned = cleanUnlabeledPersonName(line, companyName, false);
+          if (!cleaned) continue;
+          let title = cleaned.inlineTitle ?? rawRole;
+          if (!title && ci + 1 < cellLines.length) {
+            const nextLine = cellLines[ci + 1]!;
+            if (
+              !COMBINED_COL_FOREIGN_START_RE.test(nextLine) &&
+              !/@|https?:\/\/|www\.|\d/iu.test(nextLine) &&
+              isPlausibleRolePhrase(nextLine, companyName)
+            ) {
+              title = nextLine;
+              ci += 1;
+            }
+          }
+          combinedPersons.push({ fullName: cleaned.fullName, ...(title ? { title } : {}) });
+        }
+        if (combinedPersons.length > 0) addPersons(combinedPersons, node);
+      } else {
+        const rawName = (personCell.textContent ?? '').trim();
+        if (rawName) addPersons(splitMultiPersonSlot(rawName, rawRole, companyName, true), node);
+      }
     }
   }
 
@@ -2276,11 +2341,11 @@ export function extractDirectoryCardContacts(
     if (/^(?:mailto:|https?:|javascript:|#)/iu.test(rawHref)) continue;
 
     const visibleText = (anchor.textContent ?? '').replace(/\s+/gu, ' ').trim();
-    const fromVisible = parsePhoneField(visibleText, isTel, secretariat);
+    const fromVisible = parsePhoneField(visibleText, isTel, secretariat, allowNorthAmericaTollFree);
     if (fromVisible.length > 0) {
       for (const ph of fromVisible) pushPhone(ph);
     } else {
-      for (const ph of parsePhoneField(rawHref, true, secretariat)) pushPhone(ph);
+      for (const ph of parsePhoneField(rawHref, true, secretariat, allowNorthAmericaTollFree)) pushPhone(ph);
     }
   }
 
@@ -2294,16 +2359,32 @@ export function extractDirectoryCardContacts(
       const cell = rowCells[idx];
       if (!cell || !owned(cell)) return;
       if (isPhoneCol) {
-        for (const ph of parsePhoneField(cell.textContent ?? '', true, secretariat)) pushPhone(ph);
+        for (const ph of parsePhoneField(cell.textContent ?? '', true, secretariat, allowNorthAmericaTollFree)) pushPhone(ph);
       } else {
         const cellLines = buildCardTextForLabeledLines(cell, cardHasCfEmail, owned, false, checkBudget)
           .split('\n')
           .map((l) => l.replace(/\s+/gu, ' ').trim())
           .filter(Boolean);
+        let inForeignBlock = false;
         for (const line of cellLines) {
+          if (COMBINED_COL_FOREIGN_START_RE.test(line)) {
+            inForeignBlock = true;
+            continue;
+          }
+          if (inForeignBlock) continue;
           if (FAX_LABEL_RE.test(line) || /@|https?:\/\/|www\./iu.test(line)) continue;
+          if (COMBINED_COL_NON_PHONE_LINE_RE.test(line)) continue;
           if (!/\d{3}/u.test(line)) continue;
-          for (const ph of parsePhoneField(line, true, secretariat)) pushPhone(ph);
+          const hasExplicitPhoneLabel =
+            /^(?:phone|tel\.?(?:ephone|efon|efone|efoon|[ée]fono)?|t[ée]l\.?|gsm|cep|mobil(?:e)?|fone|emergency\s+line|hotline|call)\b/iu.test(line);
+          const candidateText = line.replace(/^(?:emergency\s+line|hotline|call)\s*[:.\-–—]?\s*/iu, '').trim();
+          const looksLikePhone =
+            hasExplicitPhoneLabel ||
+            /^(?:\+|00)\s*\d/u.test(candidateText) ||
+            /^0\d{2,4}[\s()-]\d{2,4}(?:[\s()-]\d{2,4})+$/u.test(candidateText) ||
+            /^\(\d{2,5}\)\s*\d{2,4}[\s-]\d{2,4}/u.test(candidateText);
+          if (!looksLikePhone) continue;
+          for (const ph of parsePhoneField(candidateText, true, secretariat, allowNorthAmericaTollFree)) pushPhone(ph);
         }
       }
     });
@@ -2321,7 +2402,7 @@ export function extractDirectoryCardContacts(
     }
     host ??= icon.parentElement;
     if (!host || host === node || !owned(host) || isFaxContext(host, node)) continue;
-    for (const ph of parsePhoneField(host.textContent ?? '', true, secretariat)) pushPhone(ph);
+    for (const ph of parsePhoneField(host.textContent ?? '', true, secretariat, allowNorthAmericaTollFree)) pushPhone(ph);
   }
 
   // 3d) Labeled phone elements & inline labeled lines ("Tel: ...", "Telefon: ...", within owned scope)
@@ -2334,13 +2415,13 @@ export function extractDirectoryCardContacts(
     const txt = foldLabelForMatch((label.textContent ?? '').replace(/\s+/gu, ' ').trim());
     if (PHONE_LABEL_RE.test(txt)) {
       const val = readLabelValueText(label, node, owned);
-      if (val) for (const ph of parsePhoneField(val, true, secretariat)) pushPhone(ph);
+      if (val) for (const ph of parsePhoneField(val, true, secretariat, allowNorthAmericaTollFree)) pushPhone(ph);
     }
   }
   if (/(?:phone|tel|t[ée]l|gsm|cep|mobil|switchboard|santral|fone|secondary|toll\s*-?\s*free)[^\n:]{0,12}[:.\-–—]/iu.test(getFoldedLines())) {
     INLINE_PHONE_LINE_RE.lastIndex = 0;
     for (const m of getCardLines().matchAll(INLINE_PHONE_LINE_RE)) {
-      for (const ph of parsePhoneField(m[1]!, true, secretariat)) pushPhone(ph);
+      for (const ph of parsePhoneField(m[1]!, true, secretariat, allowNorthAmericaTollFree)) pushPhone(ph);
     }
   }
 

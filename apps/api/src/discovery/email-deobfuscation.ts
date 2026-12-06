@@ -147,7 +147,8 @@ const DOMAIN_DOT_REPLACE_RE = new RegExp(
 
 const ENTITY_HINT_RE = /&(?:#\d{2,4}|#x[0-9a-f]{2,4}|commat|period|colon|plus|lowbar|hyphen|dash);/iu;
 
-// 双裸词（`at` + `dot`/`punkt`）下过滤普通英文/德文正文高频词，避免 `"working at a dot com"` / `"engineers at ... dot de"` 等误判。
+// 双裸词（`at` + `dot`/`punkt`）下过滤普通英文/德文正文高频词（不含合法业务邮箱本地部如 members/partners/shop/order/online），
+// 避免 `"working at a dot com"` / `"engineers at ... dot de"` 等误判。
 const BARE_PROSE_LOCAL_STOPWORDS = new Set([
   'a', 'an', 'the', 'and', 'or', 'but', 'if', 'so', 'as', 'at', 'by', 'for', 'from', 'in', 'into',
   'of', 'on', 'onto', 'to', 'up', 'out', 'off', 'over', 'with', 'without', 'is', 'am', 'are',
@@ -159,25 +160,44 @@ const BARE_PROSE_LOCAL_STOPWORDS = new Set([
   'look', 'looks', 'looked', 'looking', 'work', 'works', 'worked', 'working', 'aim', 'aimed',
   'start', 'started', 'stop', 'stopped', 'meet', 'meets', 'meeting', 'stay', 'live', 'living',
   'visit', 'see', 'read', 'found', 'find', 'check', 'click', 'available', 'located', 'based',
-  'registered', 'published', 'listed', 'shown', 'online', 'open', 'close', 'back', 'down', 'again',
-  'shop', 'store', 'order', 'buy', 'join', 'call', 'reach', 'engineer', 'engineers', 'expert',
+  'registered', 'published', 'listed', 'shown', 'open', 'close', 'back', 'down', 'again',
+  'buy', 'join', 'call', 'reach', 'engineer', 'engineers', 'expert',
   'experts', 'specialist', 'specialists', 'developer', 'developers', 'researcher', 'researchers',
-  'scientist', 'scientists', 'member', 'members', 'partner', 'partners', 'customer', 'customers',
-  'client', 'clients', 'user', 'users', 'staff', 'people', 'colleagues', 'everyone', 'anyone',
-  'today', 'tomorrow', 'stand', 'booth', 'hall', 'event', 'fair', 'expo', 'show', 'conference',
+  'scientist', 'scientists', 'user', 'users', 'staff', 'people', 'colleagues', 'everyone', 'anyone',
+  'today', 'tomorrow', 'stand', 'booth', 'hall', 'show',
   'der', 'die', 'das', 'den', 'dem', 'des', 'ein', 'eine', 'einen', 'einem', 'einer', 'und', 'oder',
   'mit', 'von', 'vom', 'zu', 'zum', 'zur', 'im', 'am', 'bei', 'auf', 'aus', 'nach', 'wir', 'sie',
   'uns', 'ihr', 'ist', 'sind', 'war', 'nicht',
 ]);
 
-// 圆括号 `(at)` 搭配字面点号（无混淆点）时过滤常见正文介词/代词/动词，避免 `"Order online (at) shop.example.com"` / `"Meet us (at) hall3.messe.de"` 误判。
-const PAREN_AT_LITERAL_DOT_STOPWORDS = new Set([
+// 既可作正文词又可作合法邮箱本地部的词：仅在明显句中正文语境下拦截，保留独立或冒号/引导词后的邮箱。
+const BARE_AT_AMBIGUOUS_LOCAL_WORDS = new Set([
+  'shop', 'store', 'order', 'online', 'member', 'members', 'partner', 'partners',
+  'customer', 'customers', 'client', 'clients', 'event', 'events', 'fair', 'expo', 'conference',
+]);
+
+// 圆括号 `(at)` 搭配字面点号（无混淆点）时绝对拦截的代词/虚词/动词（如 `"Meet us (at) hall3.messe.de"`）。
+const PAREN_AT_ALWAYS_STOPWORDS = new Set([
   'a', 'an', 'the', 'us', 'me', 'you', 'we', 'they', 'him', 'her', 'them', 'it', 'this', 'that',
-  'here', 'there', 'now', 'today', 'online', 'live', 'available', 'located', 'based', 'open',
+  'here', 'there', 'now', 'today', 'available', 'located', 'based',
   'meet', 'visit', 'find', 'join', 'stay', 'work', 'working', 'look', 'looking', 'see', 'read',
-  'check', 'click', 'order', 'buy', 'shop', 'register', 'hosted', 'held', 'shown', 'listed',
+  'check', 'click', 'buy', 'register', 'hosted', 'held', 'shown', 'listed',
   'uns', 'wir', 'sie', 'hier', 'dort', 'jetzt', 'heute',
 ]);
+
+// 可作真实邮箱本地部（如 `Online-Shop: shop (at) ...`、`online (at) ...`）但在正文动词后属于自然语言（如 `Order online (at) ...`）的词。
+const PAREN_AT_PROSE_CONTEXT_STOPWORDS = new Set([
+  'online', 'shop', 'order', 'live', 'open',
+]);
+
+const CONTACT_INTRO_BEFORE_LOCAL_RE =
+  /(?:e-?mail|mail|contact|kontakt|write\s+to|send\s+to|reach(?:\s+us)?|an|unter)\s+$/iu;
+
+const PROSE_DETERMINER_BEFORE_LOCAL_RE =
+  /\b(?:our|your|their|my|his|her|the|these|those|many|all|some)\s+$/iu;
+
+const PROSE_CONTINUATION_AFTER_DOMAIN_RE =
+  /^[ \t]+(?:for|to|with|in|on|at|and|or|from|by|of|as|today|now|here|partner|network|spares|details|more)\b/u;
 
 const BARE_PROSE_DOMAIN_STOPWORDS = new Set([
   'a', 'an', 'the', 'this', 'that', 'our', 'your', 'my', 'his', 'her', 'its', 'their', 'one',
@@ -519,13 +539,19 @@ function collectTextObfuscatedEmails(text: string, out: string[], seen: Set<stri
       BRACKETED_DOT_TEST_RE.test(local) ||
       BRACKETED_DOT_TEST_RE.test(domain) ||
       BARE_DOT_TEST_RE.test(domain);
-    // 仅有圆括号 `(at)` 加空格且无混淆点时，拒绝普通英文/德文正文词（如 `Order online (at) shop.example.com`）
-    if (
-      !hasObfuscatedDot &&
-      /[ \t]\([ \t]{0,2}at[ \t]{0,2}\)[ \t]/iu.test(match[0]) &&
-      PAREN_AT_LITERAL_DOT_STOPWORDS.has(local.toLowerCase())
-    ) {
-      continue;
+    // 仅有圆括号 `(at)` 加空格且无混淆点时：绝对虚词直接拦截；歧义词（online/shop/order）仅在正文动词后拦截（不伤 `shop (at) ...`、`online (at) ...`）
+    if (!hasObfuscatedDot && /[ \t]\([ \t]{0,2}at[ \t]{0,2}\)[ \t]/iu.test(match[0])) {
+      const lowerLocal = local.toLowerCase();
+      if (PAREN_AT_ALWAYS_STOPWORDS.has(lowerLocal)) {
+        continue;
+      }
+      if (PAREN_AT_PROSE_CONTEXT_STOPWORDS.has(lowerLocal)) {
+        const matchIdx = match.index ?? 0;
+        const prefix = text.slice(Math.max(0, matchIdx - 24), matchIdx);
+        if (/[\p{L}][ \t]+$/u.test(prefix) && !CONTACT_INTRO_BEFORE_LOCAL_RE.test(prefix)) {
+          continue;
+        }
+      }
     }
     push(local, domain);
   }
@@ -562,6 +588,18 @@ function collectTextObfuscatedEmails(text: string, out: string[], seen: Set<stri
         BARE_PROSE_DOMAIN_STOPWORDS.has(firstDomainLabel)
       ) {
         continue;
+      }
+      if (BARE_AT_AMBIGUOUS_LOCAL_WORDS.has(normalizedLocal)) {
+        const matchIdx = match.index ?? 0;
+        const prefix = text.slice(Math.max(0, matchIdx - 24), matchIdx);
+        const suffix = text.slice(matchIdx + match[0].length, matchIdx + match[0].length + 24);
+        const startsCapitalized = /^[A-Z][a-z]/u.test(local);
+        if (
+          PROSE_DETERMINER_BEFORE_LOCAL_RE.test(prefix) ||
+          (startsCapitalized && PROSE_CONTINUATION_AFTER_DOMAIN_RE.test(suffix))
+        ) {
+          continue;
+        }
       }
     }
     push(local, domain);

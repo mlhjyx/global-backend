@@ -293,6 +293,9 @@ const DE_STREET_MARKER_RE =
   /(?:straße|strasse|(?<=[\p{L}]{2})str\.?\s*\d|(?<![\p{L}])str\.?\s*\d|(?<![\p{L}])(?:weg|allee|platz|ring|damm|gasse|chaussee|ufer|steige|stieg|kamp|postfach|gewerbegebiet|industriepark|gewerbepark)(?![\p{L}])|(?<![\p{L}])(?:am|im|in\s+der|zum|zur|an\s+der|auf\s+dem)\s+\p{Lu})/iu;
 const FR_STREET_MARKER_RE =
   /(?<![\p{L}])(?:rue|avenue|av\.?|boulevard|bd\.?|blvd\.?|chemin|all[ée]e|impasse|place|cours|quai|faubourg|route|cedex|z\.?i\.?|z\.?a\.?|zac|b\.?p\.?)(?![\p{L}])/iu;
+/** French-specific street/postal markers excluding English cognates ("avenue", "place", "route", "cours", "av.", "blvd."). */
+const FR_EXCLUSIVE_STREET_MARKER_RE =
+  /(?<![\p{L}])(?:rue|boulevard|bd\.?|chemin|all[ée]e|impasse|quai|faubourg|cedex|z\.?i\.?|z\.?a\.?|zac|b\.?p\.?|place\s+(?:de\s+la|de\s+l['’]|du|des|d['’]))(?![\p{L}])/iu;
 const IT_STREET_MARKER_RE =
   /(?<![\p{L}])(?:via|viale|piazza|corso|largo|strada|vicolo|localit[àa]|loc\.|frazione|zona\s+industriale)(?![\p{L}])/iu;
 const ES_STREET_MARKER_RE =
@@ -344,13 +347,31 @@ const ADDRESS_FIELD_LABEL_RE =
 const STREET_FIELD_LABEL_RE =
   /^(?:street(?:\s+(?:address|name|line\s*1|1))?|address\s+line\s*1|stra[ßs]e(?:\s*(?:\/|und|&)\s*(?:nr\.?|hausnr\.?|hausnummer))?|str\.?(?:\s*\/\s*nr\.?)?|rue|voie|via|calle|straat|rua|logradouro)\s*[:\-–—]?$/iu;
 const CITY_FIELD_LABEL_RE =
-  /^(?:city|town|locality|post\s*town|ort|stadt|ort\s*\/\s*stadt|stadt\s*\/\s*ort|gemeinde|ville|commune|localit[ée]|localit[àa]|localidad|poblaci[óo]n|cidade|munic[íi]pio|localidade|plaats|plaatsnaam|woonplaats|stad|il[çc]e|citt[àa]|comune|ciudad|miasto|miejscowo[śs][ćc]|by)\s*[:\-–—]?$/iu;
+  /^(?:city|town|locality|post\s*town|ort|stadt|ort\s*\/\s*stadt|stadt\s*\/\s*ort|gemeinde|ville|commune|localit[ée]|localit[àa]|localidad|poblaci[óo]n|cidade|munic[íi]pio|localidade|plaats|plaatsnaam|woonplaats|stad|il[çc]e|citt[àa]|comune|ciudad|miasto|miejscowo[śs][ćc])\s*[:\-–—]?$/iu;
+const NORDIC_BY_LABEL_RE = /^by\s*[:\-–—]?$/iu;
 const REGION_FIELD_LABEL_RE =
   /^(?:state|province|region|county|state\s*\/\s*province|province\s*\/\s*state|state\s*\/\s*region|bundesland|provinz|kanton|canton|d[ée]partement|estado|uf|provincie|il|şehir|sehir|provincia|regi[óo]n|regi[ãa]o|regione|comunidad|voivodeship|wojew[óo]dztwo)\s*[:\-–—]?$/iu;
 const POSTCODE_FIELD_LABEL_RE =
-  /^(?:post(?:al)?\s*code|postcode|post\s*code|zip(?:\s*code)?|zip\s*\/\s*postal(?:\s*code)?|postal\s*\/\s*zip(?:\s*code)?|plz|postleitzahl|code\s*postal|c\.?\s*p\.?|cep|posta\s*kodu|cap|c[óo]digo\s*postal|eircode|kod\s+pocztowy|postnummer|postnr\.?|npa)\s*[:\-–—]?$/iu;
+  /^(?:post(?:al)?\s*code|postcode|post\s*code|zip(?:\s*code)?|zip\s*\/\s*postal(?:\s*code)?|postal\s*\/\s*zip(?:\s*code)?|plz|postleitzahl|code\s*postal|cep|posta\s*kodu|cap|c[óo]digo\s*postal|eircode|kod\s+pocztowy|postnummer|postnr\.?|npa)\s*[:\-–—]?$/iu;
+const CP_POSTCODE_LABEL_RE = /^c\.?\s*p\.?\s*[:\-–—]?$/iu;
+const CP_POSTCODE_VALUE_RE = /^(?:[A-Z]{1,2}-)?\d{4,6}(?:-\d{3,4})?$/iu;
 const COUNTRY_FIELD_LABEL_RE =
   /^(?:country|nation|land|pays|pa[íi]s|[üu]lke|paese)\s*[:\-–—]?$/iu;
+const TRADE_SHOW_BOOTH_RE =
+  /\b(?:hall|halle|stand|booth|pavilion|outdoor\s+area|aisle)\s+[a-z0-9-]{1,6}\b/iu;
+const MACRO_REGION_ONLY_RE =
+  /^(?:emea|apac|latam|dach|benelux|nordics|europe|americas|north\s+america|south\s+america|asia|africa|oceania|global|worldwide|international|northern|southern|eastern|western|north|south|east|west|central)$/iu;
+
+function isCityFieldLabel(foldedLabel: string, allowNordicBy: boolean): boolean {
+  return CITY_FIELD_LABEL_RE.test(foldedLabel) || (allowNordicBy && NORDIC_BY_LABEL_RE.test(foldedLabel));
+}
+
+function isPostcodeFieldLabel(foldedLabel: string, allowCpContext: boolean, value?: string): boolean {
+  if (POSTCODE_FIELD_LABEL_RE.test(foldedLabel)) return true;
+  if (!CP_POSTCODE_LABEL_RE.test(foldedLabel)) return false;
+  if (!allowCpContext) return false;
+  return Boolean(value && CP_POSTCODE_VALUE_RE.test(value.trim()));
+}
 
 function isCombinedLocalityLabel(foldedLabel: string): boolean {
   const cleaned = foldedLabel.replace(/[:\-–—]+$/gu, '').trim();
@@ -360,14 +381,20 @@ function isCombinedLocalityLabel(foldedLabel: string): boolean {
     .replace(/\b(?:postal\s+code|post\s+code|zip\s+code|code\s+postal|post\s+town|codigo\s+postal|posta\s+kodu|kod\s+pocztowy)\b/gu, 'plz')
     .replace(/\bc\.\s*p\.?(?=$|[\s/,&+|])/gu, 'cp');
   const sepParts = protectedMulti
-    .split(/\s*[/,&+|]\s*|\s+(?:and|und|et|e|y|en)\s+/u)
+    .split(/\s*[/,&+|]\s*|\s+(?:and|und|et|e|y|en|og)\s+/u)
     .map((p) => p.trim())
     .filter(Boolean);
   const tokens = sepParts.flatMap((part) => (part.includes(' ') ? part.split(/\s+/u) : [part])).filter(Boolean);
   if (tokens.length < 2 || tokens.length > 4) return false;
+  const hasPostcodeTok = tokens.some((tok) => POSTCODE_FIELD_LABEL_RE.test(tok) || tok === 'cp');
   let hasCityOrPostcode = false;
   for (const tok of tokens) {
-    if (CITY_FIELD_LABEL_RE.test(tok) || POSTCODE_FIELD_LABEL_RE.test(tok)) {
+    if (
+      CITY_FIELD_LABEL_RE.test(tok) ||
+      POSTCODE_FIELD_LABEL_RE.test(tok) ||
+      tok === 'cp' ||
+      (tok === 'by' && hasPostcodeTok)
+    ) {
       hasCityOrPostcode = true;
     } else if (!REGION_FIELD_LABEL_RE.test(tok) && !COUNTRY_FIELD_LABEL_RE.test(tok)) {
       return false;
@@ -799,7 +826,7 @@ function finalizeAddress(
   let streetNumber = parts.streetNumber?.trim() || undefined;
   const rawCity = parts.city?.replace(/[,;:\s]+$/gu, '').trim() || undefined;
   let city = rawCity
-    ? (/(?:^|[\s./])\p{L}{1,3}\.$/u.test(rawCity) ? rawCity : rawCity.replace(/\.+$/u, '').trim() || undefined)
+    ? (/(?:[\s./])\p{L}{1,3}\.$/u.test(rawCity) ? rawCity : rawCity.replace(/\.+$/u, '').trim() || undefined)
     : undefined;
   if (city) {
     const cityCountry = explicitCountryCode(city);
@@ -1259,7 +1286,10 @@ function matchUsFullStateZip(seg: string): { city?: string; region: string; post
 }
 
 const CA_INLINE_STREET_ANCHOR_RE =
-  /(?:\b(?:p\.?\s*o\.?\s*box|box)\s+\d+|\bgeneral\s+delivery\b|\b(?:crescent|cres\.?|road|rd\.?|street|st\.?|avenue|ave\.?|way|drive|dr\.?|lane|ln\.?|court|ct\.?|place|pl\.?|boulevard|blvd\.?|bay|trail|parkway|pkwy\.?|highway|hwy\.?|mall|plaza|centre|center|square|sq\.?|terrace|circle|close|gate|green|grove|heights|landing|link|loop|mews|park|point|ridge|row|run|view|walk)(?:\s+(?:north|south|east|west|[nsew]\.?)\b)?)(?=\s+[\p{Lu}]|[\p{Lu}][\p{Ll}])/giu;
+  /(?:\b(?:p\.?\s*o\.?\s*box|box)\s+\d+|\bgeneral\s+delivery\b|\b(?:crescent|cres\.?|road|rd\.?|street|st\.?|avenue|ave\.?|way|drive|dr\.?|lane|ln\.?|court|ct\.?|place|pl\.?|boulevard|blvd\.?|bay|trail|parkway|pkwy\.?|highway|hwy\.?|mall|plaza|centre|center|square|sq\.?|terrace|circle|close|gate|grove|landing|mews|row|walk)(?:\s+(?:north|south|east|west|[nsew]\.?)\b)?)(?=\s+[\p{Lu}]|[\p{Lu}][\p{Ll}])/giu;
+
+const CA_NON_CITY_TAIL_RE =
+  /^(?:county|township|municipality|district|region|borough|parish|shire|village|city|town|hamlet|settlement|estates?|heights|park|valley|hills?|ridge|view|creek|lake|river|falls|bay|harbour|harbor|beach|island|point|crossing|station|centre|center)$/iu;
 
 function splitCaInlineStreetCity(seg: string): { streetPart: string; cityPart: string } | undefined {
   let lastEnd = -1;
@@ -1270,6 +1300,9 @@ function splitCaInlineStreetCity(seg: string): { streetPart: string; cityPart: s
   const streetPart = seg.slice(0, lastEnd).trim();
   const cityPart = seg.slice(lastEnd).trim();
   if (!streetPart || !cityPart || /\d/u.test(cityPart)) return undefined;
+  // Require digits or "General Delivery" in the street part so locality-only lines (e.g. "Rocky View County") are never split.
+  if (!/\d/u.test(streetPart) && !/\bgeneral\s+delivery\b/iu.test(streetPart)) return undefined;
+  if (CA_NON_CITY_TAIL_RE.test(cityPart)) return undefined;
   const words = cityPart.split(/\s+/u);
   if (words.length < 1 || words.length > 3) return undefined;
   if (!/^[\p{Lu}]/u.test(cityPart)) return undefined;
@@ -1484,11 +1517,30 @@ export function parseDirectoryCardAddress(
   }
 
   // Detect structural postcode shape present in the address for compatibility-guarded inference
+  const frContextHint =
+    country === 'FR' ||
+    options.phoneCountryHint === 'FR' ||
+    options.catalogSingleCountry === 'FR' ||
+    options.pageTldCountryHint === 'FR' ||
+    Boolean(options.pageLangHint?.toLowerCase().startsWith('fr')) ||
+    /\b(?:france|cedex)\b/iu.test(raw) ||
+    /\b(?:F|FR)-(?:0[1-9]|[1-8]\d|9[0-8])\d{3}\b/u.test(raw);
+  const hasNonFrPostcode = hasNonFrStrongPostcode(raw);
+  const hasPoBoxDigit5 = segments.some((s) => /\b(?:p\.?\s*o\.?\s*box|box)\s+\d{5}\b/iu.test(s));
   const hasFrInlinePostcode =
-    FR_STREET_MARKER_RE.test(raw) &&
-    segments.some((s) =>
-      /(?:^|\s|[-–—]\s*)(?:(?:F|FR)-)?(?:(?:0[1-9]|[1-8]\d|9[0-8])\d{3}|(?:0[1-9]|[1-8]\d|9[0-8])\s\d{3})(?:\s+\p{L}|$)/u.test(s),
-    );
+    !hasNonFrPostcode &&
+    !hasPoBoxDigit5 &&
+    (frContextHint ? FR_STREET_MARKER_RE.test(raw) : FR_EXCLUSIVE_STREET_MARKER_RE.test(raw)) &&
+    segments.some((s) => {
+      const m = /(?:^|\s|[-–—]\s*)(?:(?:F|FR)-)?(?:(?:0[1-9]|[1-8]\d|9[0-8])\d{3}|(?:0[1-9]|[1-8]\d|9[0-8])\s\d{3})(?:\s+(\p{Lu}[\p{L}\s.'’()/–—-]{1,50}(?:\s+[Cc][Ee][Dd][Ee][Xx](?:\s+\d{1,2})?)?)|$)/u.exec(s);
+      if (!m) return false;
+      if (isFrPoBoxDigit5(s, m.index)) return false;
+      if (m[1] && isNonCityUnitPhrase(m[1])) return false;
+      const prefix = s.slice(0, m.index).replace(/[-–—,\s]+$/u, '').trim();
+      if (prefix && !isFrInlineStreetStart(prefix)) return false;
+      if (!frContextHint && !m[1] && !FR_EXCLUSIVE_STREET_MARKER_RE.test(prefix)) return false;
+      return true;
+    });
   const hasDigit5Postcode =
     hasFrInlinePostcode ||
     segments.some((s) => /^(?:[A-Z]{1,2}-)?\d{5}(?:\s+\p{L}|$)/u.test(s) || /\s[-–—]\s(?:[A-Z]{1,2}-)?\d{5}$/u.test(s));
@@ -1502,9 +1554,9 @@ export function parseDirectoryCardAddress(
     if (hasDigit5Postcode) {
       const hasFrPostcodeRange =
         hasFrInlinePostcode ||
-        segments.some((s) => /^(?:(?:F|FR)-)?(?:0[1-9]|[1-8]\d|9[0-8])\d{3}(?:\s+\p{L}|$)/u.test(s));
+        segments.some((s) => /^(?:(?:F|FR)-)?(?:0[1-9]|[1-8]\d|9[0-8])\d{3}(?:\s+\p{Lu}|$)/u.test(s));
       if (DE_STREET_MARKER_RE.test(raw)) country = 'DE';
-      else if (hasFrPostcodeRange && FR_STREET_MARKER_RE.test(raw)) country = 'FR';
+      else if (hasFrPostcodeRange && !hasNonFrPostcode && !hasPoBoxDigit5 && (frContextHint ? FR_STREET_MARKER_RE.test(raw) : FR_EXCLUSIVE_STREET_MARKER_RE.test(raw))) country = 'FR';
       else if (IT_STREET_MARKER_RE.test(raw)) country = 'IT';
       else if (ES_STREET_MARKER_RE.test(raw) && options.phoneCountryHint !== 'MX' && options.pageTldCountryHint !== 'MX') country = 'ES';
       else if (FI_STREET_MARKER_RE.test(raw)) country = 'FI';
@@ -1918,12 +1970,14 @@ export function parseDirectoryCardAddress(
             break;
           }
           const frMidPc = /(?:^|\s|[-–—])(?:(?:F|FR)-)?((?:0[1-9]|[1-8]\d|9[0-8])\d{3})(?=$|\s)/u.exec(seg);
-          if (frMidPc && frMidPc.index > 0) {
+          if (frMidPc && frMidPc.index > 0 && !isFrPoBoxDigit5(seg, frMidPc.index)) {
             const leftPart = seg.slice(0, frMidPc.index).replace(/[-–—\s]+$/u, '').trim();
             const rightPart = seg.slice(frMidPc.index + frMidPc[0]!.length).trim();
             const rightValid =
-              !rightPart || /^[\p{L}][\p{L}\s.'’()/–—-]{0,80}(?:\s+cedex(?:\s+\d{1,2})?)?$/iu.test(rightPart);
-            if (leftPart && rightValid && (FR_STREET_MARKER_RE.test(leftPart) || BUILDING_OR_PARK_CLAUSE_RE.test(leftPart) || /\d/u.test(leftPart))) {
+              !rightPart ||
+              (/^[\p{Lu}][\p{L}\s.'’()/–—-]{0,80}(?:\s+[Cc][Ee][Dd][Ee][Xx](?:\s+\d{1,2})?)?$/u.test(rightPart) &&
+                !isNonCityUnitPhrase(rightPart));
+            if (leftPart && rightValid && isFrInlineStreetStart(leftPart)) {
               work[i] = leftPart;
               postalCode = frMidPc[1]!;
               if (rightPart) city = rightPart;
@@ -1957,7 +2011,7 @@ export function parseDirectoryCardAddress(
         }
       } else {
         const pcCity4 = /^(?:[A-Z]{1,2}-)?(\d{4})(?:\s+([\p{L}][\p{L}\s.'’-]{0,80}))?$/u.exec(seg);
-        if (pcCity4 && (i > 0 || work.length === 1)) {
+        if (pcCity4 && (i > 0 || work.length === 1 || (options.fallbackPostalCode && pcCity4[1] === options.fallbackPostalCode.trim()))) {
           postalCode = pcCity4[1]!;
           if (pcCity4[2]) {
             const afterTrim = pcCity4[2].trim();
@@ -1992,6 +2046,16 @@ export function parseDirectoryCardAddress(
         city = itProv[1]!.trim();
         region = itProv[2]!;
         work.pop();
+      } else if (options.fallbackRegion && foldTurkish(tail) === foldTurkish(options.fallbackRegion)) {
+        region ??= work.pop()!;
+        if (
+          work.length > 0 &&
+          !/\d/u.test(work[work.length - 1]!) &&
+          !UK_STREET_OR_ESTATE_RE.test(work[work.length - 1]!) &&
+          !isOrganizationNameOnly(work[work.length - 1]!, options.companyName)
+        ) {
+          city = work.pop()!;
+        }
       } else if (!/\d/u.test(tail) && !UK_STREET_OR_ESTATE_RE.test(tail) && !isOrganizationNameOnly(tail, options.companyName)) {
         if (postalCode && work.length >= 2 && !/\d/u.test(work[work.length - 2]!) && !isOrganizationNameOnly(work[work.length - 2]!, options.companyName)) {
           region = work.pop()!;
@@ -2082,6 +2146,8 @@ function readLabeledValue(
   cardRoot: Element,
   owned?: (el: Element) => boolean,
   checkBudget?: () => void,
+  companyName?: string,
+  getCompanyNorm?: () => string,
 ): string | undefined {
   if (labelEl.localName === 'dt') {
     const dd = labelEl.nextElementSibling;
@@ -2112,21 +2178,32 @@ function readLabeledValue(
       if (owned && !owned(parent)) return undefined;
       if (cur.nextElementSibling) {
         if (depth === 0) {
-          // Direct sibling(s) after heading inside the same container: read until the next heading.
+          // Direct sibling(s) after heading inside the same container: stop at next heading, foreign entity, contact tail, or prose.
           const parts: string[] = [];
           for (let sib: Element | null = cur.nextElementSibling; sib; sib = sib.nextElementSibling) {
             if (/^h[1-6]$/u.test(sib.localName)) break;
             if (!owned || owned(sib)) {
               const txt = elementLines(sib, undefined, undefined, owned, checkBudget).trim();
-              if (txt) parts.push(txt);
+              if (!txt) continue;
+              const sibLines = txt.split('\n').map((l) => l.trim()).filter(Boolean);
+              if (sibLines.some((l) => lineNamesForeignCompany(l, companyName, getCompanyNorm))) {
+                if (parts.length === 0) return undefined;
+                break;
+              }
+              if (sibLines.length > 0 && sibLines.every((l) => NON_ADDRESS_TAIL_LINE_RE.test(l))) break;
+              if (parts.length > 0 && PROSE_DESCRIPTION_RE.test(txt)) break;
+              parts.push(txt);
             }
           }
           return parts.length > 0 ? stripLeadingColonPunct(parts.join('\n')) : undefined;
         }
         const sib = cur.nextElementSibling;
-        return cardRoot.contains(sib) && (!owned || owned(sib))
-          ? stripLeadingColonPunct(elementLines(sib, undefined, undefined, owned, checkBudget))
-          : undefined;
+        if (!cardRoot.contains(sib) || (owned && !owned(sib))) return undefined;
+        const txt = elementLines(sib, undefined, undefined, owned, checkBudget).trim();
+        if (!txt) return undefined;
+        const sibLines = txt.split('\n').map((l) => l.trim()).filter(Boolean);
+        if (sibLines.some((l) => lineNamesForeignCompany(l, companyName, getCompanyNorm))) return undefined;
+        return stripLeadingColonPunct(txt);
       }
       if (parent.children.length === 1 && (parent.localName === 'div' || parent.localName === 'header')) {
         cur = parent;
@@ -2150,12 +2227,16 @@ const NON_POSTCODE_PREFIX_RE =
   /^(?:vat|ust\.?-?id|hrb|hra|abn|acn|siret|siren|cnpj|cpf|p\.?\s?iva|kvk|iso|din|en|iec|astm|reg\.?\s*no|company\s+no|founded|est\.?|since|tel|fax|mob|phone|e-?mail|web)\b/iu;
 
 const NON_CITY_UNIT_WORDS = new Set([
-  'employees', 'mitarbeiter', 'mitarbeitern', 'sqm', 'tons', 'tonnen', 'eur', 'usd', 'gbp', 'chf',
-  'pieces', 'units', 'parts', 'products', 'produkte', 'customers', 'kunden', 'clients', 'members',
-  'mitglieder', 'years', 'jahre', 'jahren', 'kw', 'mw', 'gw', 'kwh', 'mwh', 'rpm', 'bar', 'volt',
-  'watt', 'liter', 'liters', 'percent', 'prozent', 'standard', 'standards', 'iso', 'din', 'million',
-  'millionen', 'billion', 'thousand', 'tausend', 'euro', 'dollar', 'dollars', 'pounds', 'hours',
-  'stunden', 'days', 'tage', 'km', 'kg', 'mm', 'cm', 'm2', 'm3', 'sqft',
+  'employees', 'mitarbeiter', 'mitarbeitern', 'sqm', 'tons', 'tonnen', 'tonnes', 'tonne',
+  'eur', 'usd', 'gbp', 'chf', 'euro', 'euros', 'dollar', 'dollars', 'pounds',
+  'pieces', 'pièces', 'units', 'parts', 'products', 'produkte', 'produits', 'articles', 'références', 'references',
+  'customers', 'kunden', 'clients', 'members', 'mitglieder', 'salariés', 'salaries', 'employés', 'employes', 'collaborateurs', 'personnes',
+  'years', 'jahre', 'jahren', 'ans', 'mois', 'semaines', 'hours', 'stunden', 'heures', 'heure', 'days', 'tage', 'jours',
+  'visitors', 'visiteurs', 'deliveries', 'livraisons', 'commandes', 'stands',
+  'kw', 'mw', 'gw', 'kwh', 'mwh', 'rpm', 'bar', 'volt', 'watt', 'liter', 'liters', 'litres',
+  'percent', 'prozent', 'standard', 'standards', 'iso', 'din',
+  'million', 'millionen', 'billion', 'thousand', 'tausend',
+  'km', 'kg', 'mm', 'cm', 'm2', 'm3', 'sqft', 'mètres', 'metres', 'hectares', 'kilomètres', 'kilometres',
 ]);
 
 const SECTION_OR_CONTACT_HEADER_LINE_RE =
@@ -2230,7 +2311,7 @@ function isShortLocalityLine(line: string, companyName?: string, getCompanyNorm?
 }
 
 const FOREIGN_RELATION_LINE_RE =
-  /\b(?:(?:exclusive\s+(?:[\p{L}]+\s+){0,2})?(?:agent|distributor|representative|dealer|reseller|stockist|importer|wholesaler)\s+for\b|supplier\s+to\b|(?:general)?vertretung\s+f[üu]r\b|vertrieb\s+f[üu]r\b|repr[ée]sentant(?:\s+exclusif)?\s+(?:de|du|d'|pour)\b|distributeur(?:\s+exclusif)?\s+(?:de|du|d'|pour)\b|distributore(?:\s+esclusivo)?\s+(?:di|per)\b|rappresentante(?:\s+esclusivo)?\s+(?:di|per)\b|distribuidor(?:\s+exclusivo)?\s+(?:de|para)\b|parent\s+(?:company|organisation|organization|firm|group)\b|subsidiary\s+(?:of|:)|on\s+behalf\s+of\b|issued\s+by\b|prepared\s+by\b|distributed\s+by\b)/iu;
+  /\b(?:(?:exclusive\s+(?:[\p{L}]+\s+){0,2})?(?:agent|distributor|representative|dealer|reseller|stockist|importer|wholesaler)\s+for\b|(?:our|local|regional|uk|us|eu)\s+(?:distributor|agent|representative|dealer|partner)\s*[:\-–—]|representative\s+office\s+of\b|supplier\s+to\b|(?:general)?vertretung\s+f[üu]r\b|vertrieb\s+f[üu]r\b|repr[ée]sentant(?:\s+exclusif)?\s+(?:de|du|d'|pour)\b|distributeur(?:\s+exclusif)?\s+(?:de|du|d'|pour)\b|distributore(?:\s+esclusivo)?\s+(?:di|per)\b|rappresentante(?:\s+esclusivo)?\s+(?:di|per)\b|distribuidor(?:\s+exclusivo)?\s+(?:de|para)\b|parent\s+(?:company|organisation|organization|firm|group)\b|subsidiary\s+(?:of|:)|on\s+behalf\s+of\b|issued\s+by\b|prepared\s+by\b|distributed\s+by\b)/iu;
 
 const FOREIGN_LEGAL_ENTITY_RE =
   /\b(?:gmbh(?:\s*&\s*co\.?\s*kg)?|mbh|ohg|e\.?\s?k\.?|limited|ltd\.?|plc\.?|inc\.?|llc|llp|corp\.?|b\.\s*v\.?|n\.\s*v\.?|s\.?\s*p\.?\s*a\.?|s\.?\s*r\.?\s*l\.?|s\.?\s*a\.?\s*r\.?\s*l\.?|s\.?\s*a\.?\s*s\.?|s\.?\s*l\.?u?\.?|pty\.?\s*ltd\.?)(?=$|[\s,.;)])/iu;
@@ -2254,6 +2335,49 @@ function lineNamesForeignCompany(
 }
 
 type PostalAnchorKind = 'strong' | 'postcode_only' | 'comma_line' | 'inline_full';
+
+const FR_PROSE_NOISE_RE =
+  /\b(?:en\s+cours|sur\s+place|par\s+route|route\s+\d{1,3}\b|au\s+capital|produit|produits|stock\s+de|livraison|certification|transport\s+par|cover\s+route|visit\s+our|expected|yearly|par\s+jour|par\s+an|p\.?\s*o\.?\s*box)\b/iu;
+
+const FR_STREET_PREFIX_RE =
+  /^(?:(?:\d{1,5}[A-Za-z]?(?:\s*(?:bis|ter)\b)?(?:\s*[-/,]\s*\d{1,5}[A-Za-z]?)?)\s*,?\s*(?:rue|avenue|av\.?|boulevard|bd\.?|blvd\.?|chemin|all[ée]e|impasse|place|cours|quai|faubourg|route|square|passage|voie|rond-point|esplanade|lot\.?|parc)\b|(?:rue|avenue|av\.?|boulevard|bd\.?|blvd\.?|chemin|all[ée]e|impasse|quai|faubourg|square|passage|voie|rond-point|esplanade|z\.?i\.?|z\.?a\.?|zac|parc\s+d['’]activit|zone\s+(?:industrielle|d['’]activit)|b\.?p\.?|cs\s+\d|place\s+\p{Lu}|cours\s+\p{Lu}|route\s+(?:de|du|des|d['’]|nationale|d[ée]partementale))\b)/iu;
+
+function hasNonFrStrongPostcode(text: string): boolean {
+  return CA_POSTCODE_RE.test(text) || UK_FULL_POSTCODE_RE.test(text) || IE_EIRCODE_RE.test(text) || BR_POSTCODE_RE.test(text);
+}
+
+function isFrPoBoxDigit5(seg: string, matchIndex: number): boolean {
+  const before = seg.slice(Math.max(0, matchIndex - 20), matchIndex);
+  return /\b(?:p\.?\s*o\.?\s*box|box)\s*$/iu.test(before);
+}
+
+function isFrInlineStreetStart(prefix: string): boolean {
+  const cleaned = prefix.replace(LEADING_ADDRESS_LABEL_RE, '').replace(/^[,\s\-–—]+|[,\s\-–—]+$/gu, '').trim();
+  if (!cleaned || cleaned.length > 140) return false;
+  if (FR_PROSE_NOISE_RE.test(cleaned)) return false;
+  if (/\b(?:p\.?\s*o\.?\s*box|box)\s*$/iu.test(cleaned)) return false;
+  if (FR_STREET_PREFIX_RE.test(cleaned)) return true;
+  // Allow "<Building/Industrial Park>, <HouseNo Street>" or "<Building> - <HouseNo Street>" where the final clause starts with a French street prefix.
+  const clauses = cleaned.split(/(?:,\s*|\s+[-–—]\s+)/u).map((c) => c.trim()).filter(Boolean);
+  if (clauses.length >= 2 && FR_STREET_PREFIX_RE.test(clauses[clauses.length - 1]!)) {
+    return true;
+  }
+  return false;
+}
+
+const IE_NON_ADDRESS_DASH_START_RE =
+  /^(?:branches?|offices?|sales\s+office|locations?|services?|sectors?|products?|specialt(?:y|ies)|categories|regions?|areas?|distributors?|agents?|representatives?|partners?|sister\s+company|regional\s+rep|proud\s+sponsor|sponsor)\b/iu;
+
+const IE_NON_ADDRESS_DASH_WORD_RE =
+  /\b(?:machinery|equipment|agricultural|agri|sales\s+office|branch|branches|department|dept|division|services|solutions|products|manufacturing|engineering|sponsor|member|partner|sister\s+company|regional\s+rep|distributor|agent|dealer|contact|team|desk|hours|dairy|beef|tillage)\b/iu;
+
+function normalizeIeCountyKey(part: string): string | undefined {
+  if (DUBLIN_DISTRICT_RE.test(part)) return 'dublin';
+  if (isIeCountyToken(part, true)) {
+    return part.toLowerCase().replace(/^(?:co\.?|county)\s+/u, '').trim();
+  }
+  return undefined;
+}
 
 function detectPostalAnchorLine(
   lines: readonly string[],
@@ -2286,19 +2410,43 @@ function detectPostalAnchorLine(
 
   // 1b) Irish addresses without Eircode ("... - Dublin 24", "- Dublin 12", "... - Co Cork", standalone "Co Westmeath")
   const ieCleanLine = line.replace(/^-\s+/u, '').trim();
-  if (DUBLIN_DISTRICT_RE.test(ieCleanLine) || isIeCountyToken(ieCleanLine, false)) {
+  if ((DUBLIN_DISTRICT_RE.test(ieCleanLine) || isIeCountyToken(ieCleanLine, false)) && idx > 0) {
     return 'strong';
   }
-  if (hasSpacedDash) {
+  if (hasSpacedDash && !ieCleanLine.includes(':') && !IE_NON_ADDRESS_DASH_START_RE.test(ieCleanLine)) {
     const dashParts = ieCleanLine.split(/\s+-\s+/u).map((p) => p.trim()).filter(Boolean);
     const tailDash = dashParts[dashParts.length - 1] ?? '';
-    if (
-      dashParts.length >= 2 &&
-      (DUBLIN_DISTRICT_RE.test(tailDash) ||
-        isIeCountyToken(tailDash, false) ||
-        (ieCountryContext && isIeCountyToken(tailDash, true)))
-    ) {
-      return 'strong';
+    const tailIsIe =
+      DUBLIN_DISTRICT_RE.test(tailDash) ||
+      isIeCountyToken(tailDash, false) ||
+      (ieCountryContext && isIeCountyToken(tailDash, true));
+    if (dashParts.length >= 2 && tailIsIe) {
+      // Reject multi-county branch lists like "Dublin 2 - Galway - Cork", while allowing "Cork - Co Cork".
+      const distinctCounties = new Set<string>();
+      for (const p of dashParts) {
+        const key = normalizeIeCountyKey(p);
+        if (key) distinctCounties.add(key);
+      }
+      const prefix = dashParts.slice(0, -1).join(' - ');
+      const prefixHasStreet =
+        /\d/u.test(prefix) ||
+        BUILDING_OR_PARK_CLAUSE_RE.test(prefix) ||
+        UK_STREET_OR_ESTATE_RE.test(prefix) ||
+        /\bp\.?\s*o\.?\s*box\b/iu.test(prefix);
+      const prevLineHasStreet =
+        line.startsWith('- ') &&
+        idx > 0 &&
+        (looksLikeStreetLineWithNumber(lines[idx - 1]!) ||
+          BUILDING_OR_PARK_CLAUSE_RE.test(lines[idx - 1]!) ||
+          UK_STREET_OR_ESTATE_RE.test(lines[idx - 1]!));
+      const prefixIsBusinessNoise = IE_NON_ADDRESS_DASH_WORD_RE.test(prefix) && !prefixHasStreet;
+      if (
+        distinctCounties.size <= 1 &&
+        !prefixIsBusinessNoise &&
+        (dashParts.length >= 3 || prefixHasStreet || prevLineHasStreet)
+      ) {
+        return 'strong';
+      }
     }
   }
   // Dutch postcode anchor when Dutch context/evidence is present OR unambiguous non-directional start-of-segment NL postcode+city
@@ -2337,15 +2485,26 @@ function detectPostalAnchorLine(
   if (sp5 && !isNonCityUnitPhrase(sp5[1]!)) return 'strong';
 
   // 3b) French spaced 5-digit postcode ("75 009 Paris") or mid-line French postcode ("9, boulevard Malesherbes 75008 Paris")
-  const frSpaced = /^(?:(?:F|FR)-)?(?:0[1-9]|[1-8]\d|9[0-8])\s\d{3}\s+(\p{Lu}[\p{L}\s.'’()-]{1,50}(?:\s+cedex(?:\s+\d{1,2})?)?)$/iu.exec(line);
+  const frSpaced = /^(?:(?:F|FR)-)?(?:0[1-9]|[1-8]\d|9[0-8])\s\d{3}\s+(\p{Lu}[\p{L}\s.'’()-]{1,50}(?:\s+[Cc][Ee][Dd][Ee][Xx](?:\s+\d{1,2})?)?)$/u.exec(line);
   if (frSpaced && !isNonCityUnitPhrase(frSpaced[1]!)) {
     const prevFr = idx > 0 && (FR_STREET_MARKER_RE.test(lines[idx - 1]!) || looksLikeStreetLineWithNumber(lines[idx - 1]!));
     if (frCountryContext || prevFr) return 'strong';
   }
-  if (FR_STREET_MARKER_RE.test(line)) {
-    const frInline = /(?:\s|[-–—]\s*)(?:(?:F|FR)-)?(?:0[1-9]|[1-8]\d|9[0-8])\d{3}(?:\s+(\p{Lu}[\p{L}\s.'’()/–—-]{1,50}(?:\s+cedex(?:\s+\d{1,2})?)?)|$)/iu.exec(line);
-    if (frInline && (!frInline[1] || !isNonCityUnitPhrase(frInline[1]))) {
-      return 'inline_full';
+  if (FR_STREET_MARKER_RE.test(line) && !FR_PROSE_NOISE_RE.test(line)) {
+    const frInline = /(?:\s|[-–—]\s*)(?:(?:F|FR)-)?(?:0[1-9]|[1-8]\d|9[0-8])\d{3}(?:\s+(\p{Lu}[\p{L}\s.'’()/–—-]{1,50}(?:\s+[Cc][Ee][Dd][Ee][Xx](?:\s+\d{1,2})?)?)|$)/u.exec(line);
+    if (frInline && !isFrPoBoxDigit5(line, frInline.index) && (!frInline[1] || !isNonCityUnitPhrase(frInline[1]))) {
+      const prefix = line.slice(0, frInline.index).trim();
+      const blockText = lines.join('\n');
+      const hasFrAnchorContext =
+        frCountryContext ||
+        /\b(?:F|FR)-(?:0[1-9]|[1-8]\d|9[0-8])\d{3}\b/u.test(line) ||
+        /\b(?:france|cedex)\b/iu.test(blockText);
+      const streetOk =
+        isFrInlineStreetStart(prefix) &&
+        (hasFrAnchorContext || FR_EXCLUSIVE_STREET_MARKER_RE.test(prefix));
+      if (streetOk && !hasNonFrStrongPostcode(blockText)) {
+        return 'inline_full';
+      }
     }
   }
 
@@ -2358,8 +2517,11 @@ function detectPostalAnchorLine(
   if (pc5 && pc5[1] !== '00000' && !isNonCityUnitPhrase(pc5[2]!)) {
     return 'strong';
   }
-  if (hasComma && /,\s*(?:[A-Z]{1,2}-)?\d{5}\s+\p{Lu}[\p{L}\s.'’-]{1,50}/u.test(line)) {
-    return 'comma_line';
+  if (hasComma) {
+    const commaPc5 = /,\s*(?:[A-Z]{1,2}-)?\d{5}\s+(\p{Lu}[\p{L}\s.'’-]{1,50})/u.exec(line);
+    if (commaPc5 && !isNonCityUnitPhrase(commaPc5[1]!)) {
+      return 'comma_line';
+    }
   }
 
   // 6) US state (2-letter or full state name) + ZIP / AU state + 4-digit postcode
@@ -2577,7 +2739,7 @@ function findUnlabeledAddressCandidate(
     if (isInsideDialogOrQuote(el)) continue;
     const probed = probeCompactBlock(el, 500, 64);
     if (!probed || probed.len < 8) continue;
-    if (!probed.hasDigit && !(ieCountryContext && (el.textContent ?? '').includes(' - '))) continue;
+    if (!probed.hasDigit && !(ieCountryContext && ((el.textContent ?? '').includes(' - ') || /\b(?:co\.?|county)\s+[a-z]/iu.test(el.textContent ?? '')))) continue;
     blockCandidates.push({ el, textLen: probed.len });
   }
   blockCandidates.sort((a, b) => a.textLen - b.textLen);
@@ -2590,35 +2752,38 @@ function findUnlabeledAddressCandidate(
       .map((l) => l.replace(/\s+/gu, ' ').trim())
       .filter(Boolean);
     if (lines.length === 0 || lines.length > 14) continue;
-    for (let i = 0; i < lines.length; i += 1) {
-      const kind = detectPostalAnchorLine(lines, i, fourDigitCountryContext, nlCountryContext, ieCountryContext, frCountryContext);
-      if (!kind) continue;
-      const slice = extractAnchoredAddressSlice(lines, i, kind, companyName, getCompanyNorm);
-      if (slice) {
-        let outSlice = slice;
-        const sliceLines = outSlice.split('\n');
-        // If Phase 6a matched a 1-line postcode+city block with no street, prepend an immediately preceding owned street sibling.
-        if (sliceLines.length === 1 && kind === 'strong' && !BUILDING_OR_PARK_CLAUSE_RE.test(sliceLines[0]!) && !sliceLines[0]!.includes(',')) {
-          const prevSib = el.previousElementSibling;
-          if (prevSib && owned(prevSib) && !isInsideDialogOrQuote(prevSib) && !hasForeignPrecedingSibling(prevSib)) {
-            const prevTxt = (prevSib.textContent ?? '').replace(/\s+/gu, ' ').trim();
-            if (prevTxt.length >= 4 && prevTxt.length <= 95 && (looksLikeStreetLineWithNumber(prevTxt) || BUILDING_OR_PARK_CLAUSE_RE.test(prevTxt))) {
-              outSlice = `${prevTxt}\n${outSlice}`;
+    // Prefer stronger postal anchors over mid-line inline_full anchors within the same block.
+    for (const preferInline of [false, true]) {
+      for (let i = 0; i < lines.length; i += 1) {
+        const kind = detectPostalAnchorLine(lines, i, fourDigitCountryContext, nlCountryContext, ieCountryContext, frCountryContext);
+        if (!kind || (kind === 'inline_full') !== preferInline) continue;
+        const slice = extractAnchoredAddressSlice(lines, i, kind, companyName, getCompanyNorm);
+        if (slice) {
+          let outSlice = slice;
+          const sliceLines = outSlice.split('\n');
+          // If Phase 6a matched a 1-line postcode+city block with no street, prepend an immediately preceding owned street sibling.
+          if (sliceLines.length === 1 && kind === 'strong' && !BUILDING_OR_PARK_CLAUSE_RE.test(sliceLines[0]!) && !sliceLines[0]!.includes(',')) {
+            const prevSib = el.previousElementSibling;
+            if (prevSib && owned(prevSib) && !isInsideDialogOrQuote(prevSib) && !hasForeignPrecedingSibling(prevSib)) {
+              const prevTxt = (prevSib.textContent ?? '').replace(/\s+/gu, ' ').trim();
+              if (prevTxt.length >= 4 && prevTxt.length <= 95 && (looksLikeStreetLineWithNumber(prevTxt) || BUILDING_OR_PARK_CLAUSE_RE.test(prevTxt))) {
+                outSlice = `${prevTxt}\n${outSlice}`;
+              }
             }
           }
-        }
-        const lastSliceLine = outSlice.split('\n').pop() ?? '';
-        const hasTrailingCountry = !/\d/u.test(lastSliceLine) && Boolean(explicitCountryCode(lastSliceLine));
-        if (!hasTrailingCountry) {
-          const nextSib = el.nextElementSibling;
-          if (nextSib && owned(nextSib) && !isInsideDialogOrQuote(nextSib)) {
-            const sibText = (nextSib.textContent ?? '').replace(/\s+/gu, ' ').trim();
-            if (sibText.length >= 2 && sibText.length <= 36 && !/\d/u.test(sibText) && explicitCountryCode(sibText)) {
-              return `${outSlice}\n${sibText}`;
+          const lastSliceLine = outSlice.split('\n').pop() ?? '';
+          const hasTrailingCountry = !/\d/u.test(lastSliceLine) && Boolean(explicitCountryCode(lastSliceLine));
+          if (!hasTrailingCountry) {
+            const nextSib = el.nextElementSibling;
+            if (nextSib && owned(nextSib) && !isInsideDialogOrQuote(nextSib)) {
+              const sibText = (nextSib.textContent ?? '').replace(/\s+/gu, ' ').trim();
+              if (sibText.length >= 2 && sibText.length <= 36 && !/\d/u.test(sibText) && explicitCountryCode(sibText)) {
+                return `${outSlice}\n${sibText}`;
+              }
             }
           }
+          return outSlice;
         }
-        return outSlice;
       }
     }
   }
@@ -2639,18 +2804,33 @@ function findUnlabeledAddressCandidate(
     },
     checkBudget,
   );
-  if (!/\d/u.test(cardText) && !(ieCountryContext && cardText.includes(' - '))) return undefined;
+  if (!/\d/u.test(cardText) && !(ieCountryContext && (cardText.includes(' - ') || /\b(?:co\.?|county)\s+[a-z]/iu.test(cardText)))) return undefined;
   const cardLines = cardText
     .split('\n')
     .map((l) => l.replace(/\s+/gu, ' ').trim())
     .filter(Boolean);
-  for (let i = 0; i < cardLines.length; i += 1) {
-    const kind = detectPostalAnchorLine(cardLines, i, fourDigitCountryContext, nlCountryContext, ieCountryContext, frCountryContext);
-    if (!kind) continue;
-    const slice = extractAnchoredAddressSlice(cardLines, i, kind, companyName, getCompanyNorm);
-    if (slice) return slice;
+  for (const preferInline of [false, true]) {
+    for (let i = 0; i < cardLines.length; i += 1) {
+      const kind = detectPostalAnchorLine(cardLines, i, fourDigitCountryContext, nlCountryContext, ieCountryContext, frCountryContext);
+      if (!kind || (kind === 'inline_full') !== preferInline) continue;
+      const slice = extractAnchoredAddressSlice(cardLines, i, kind, companyName, getCompanyNorm);
+      if (slice) return slice;
+    }
   }
   return undefined;
+}
+
+function normContainsToken(haystack: string, needle: string): boolean {
+  const hayNorm = foldTurkish(haystack).replace(/[^a-z0-9]+/gu, ' ').trim();
+  const needleNorm = foldTurkish(needle).replace(/[^a-z0-9]+/gu, ' ').trim();
+  if (!needleNorm) return true;
+  if (` ${hayNorm} `.includes(` ${needleNorm} `)) return true;
+  if (/\d/u.test(needleNorm)) {
+    const hayCompact = hayNorm.replace(/\s+/gu, '');
+    const needleCompact = needleNorm.replace(/\s+/gu, '');
+    if (needleCompact.length >= 4 && hayCompact.includes(needleCompact)) return true;
+  }
+  return false;
 }
 
 const LABEL_TAGS_FOR_ADDR = new Set(['dt', 'th', 'strong', 'b', 'label', 'td']);
@@ -2706,7 +2886,36 @@ export function extractDirectoryCardAddress(options: ExtractDirectoryCardAddress
   let fallbackPostalCode: string | undefined;
   let explicitCountry = explicitCountryAttr;
 
-  // 1) Table row (`<tr>` card): collect all aligned address columns in column order (street, combined locality, city, region, postcode, country)
+  const allowNordicBy =
+    pageTldCountryHint === 'DK' ||
+    pageTldCountryHint === 'NO' ||
+    catalogSingleCountry === 'DK' ||
+    catalogSingleCountry === 'NO' ||
+    Boolean(pageLangHint && /^(?:da|nb|nn|no)\b/iu.test(pageLangHint));
+  const allowRomanceCp =
+    Boolean(pageTldCountryHint && ['ES', 'FR', 'IT', 'MX', 'PT', 'AR', 'BE', 'CH'].includes(pageTldCountryHint)) ||
+    Boolean(catalogSingleCountry && ['ES', 'FR', 'IT', 'MX', 'PT', 'AR', 'BE', 'CH'].includes(catalogSingleCountry)) ||
+    Boolean(pageLangHint && /^(?:es|fr|it|pt)\b/iu.test(pageLangHint));
+
+  const isWeakLabeledAddressValid = (val: string): boolean => {
+    if (TRADE_SHOW_BOOTH_RE.test(val) && !/\b\d{4,5}\b/u.test(val) && !UK_FULL_POSTCODE_RE.test(val) && !CA_POSTCODE_RE.test(val)) {
+      return false;
+    }
+    if (PROSE_DESCRIPTION_RE.test(val)) return false;
+    const probe = parseDirectoryCardAddress(val, {
+      companyName,
+      companyNorm: options.companyNorm,
+      explicitCountry,
+      phoneCountryHint,
+      catalogSingleCountry,
+      pageTldCountryHint,
+      pageLangHint,
+    });
+    if (!probe) return false;
+    return Boolean(probe.postalCode || (probe.country && probe.city) || (probe.streetNumber && probe.city));
+  };
+
+  // 1) Table row (`<tr>` card): collect aligned address columns and deduplicate companion city/postcode/region already present in Address/Combined
   if (node.localName === 'tr') {
     const cells = [...node.children].filter((c) => c.localName === 'td' || c.localName === 'th');
     const rowHasColspan = cells.some((c) => Number(c.getAttribute('colspan') || 1) > 1);
@@ -2725,8 +2934,8 @@ export function extractDirectoryCardAddress(options: ExtractDirectoryCardAddress
         })())
       : [];
     if (headers.length > 0) {
-      const tableAddrParts: string[] = [];
-      let hasNonCountryPart = false;
+      type ColKind = 'address' | 'street' | 'combined' | 'city' | 'region' | 'postcode' | 'country';
+      const cols: Array<{ kind: ColKind; val: string; flatVal: string; isLocation: boolean }> = [];
       headers.forEach((rawHeader, idx) => {
         const h = foldTurkish(rawHeader);
         const cell = cells[idx];
@@ -2735,35 +2944,86 @@ export function extractDirectoryCardAddress(options: ExtractDirectoryCardAddress
         if (!val) return;
         const flatVal = val.replace(/\s+/gu, ' ').trim();
         if (ADDRESS_FIELD_LABEL_RE.test(h)) {
-          tableAddrParts.push(val);
-          hasNonCountryPart = true;
+          const isLocation = /^(?:location|standort)\s*[:\-–—]?$/iu.test(h);
+          if (isLocation && TRADE_SHOW_BOOTH_RE.test(flatVal) && !/\b\d{4,5}\b/u.test(flatVal) && !UK_FULL_POSTCODE_RE.test(flatVal)) {
+            return;
+          }
+          cols.push({ kind: 'address', val, flatVal, isLocation });
         } else if (STREET_FIELD_LABEL_RE.test(h)) {
-          tableAddrParts.push(val);
+          cols.push({ kind: 'street', val, flatVal, isLocation: false });
           fallbackStreet ??= flatVal;
-          hasNonCountryPart = true;
         } else if (isCombinedLocalityLabel(h)) {
-          tableAddrParts.push(val);
+          cols.push({ kind: 'combined', val, flatVal, isLocation: false });
           fallbackCombinedLocality ??= flatVal;
-          hasNonCountryPart = true;
-        } else if (CITY_FIELD_LABEL_RE.test(h)) {
-          tableAddrParts.push(val);
+        } else if (isCityFieldLabel(h, allowNordicBy)) {
+          cols.push({ kind: 'city', val, flatVal, isLocation: false });
           fallbackCity ??= flatVal;
-          hasNonCountryPart = true;
         } else if (REGION_FIELD_LABEL_RE.test(h)) {
-          tableAddrParts.push(val);
+          cols.push({ kind: 'region', val, flatVal, isLocation: false });
           fallbackRegion ??= flatVal;
-          hasNonCountryPart = true;
-        } else if (POSTCODE_FIELD_LABEL_RE.test(h)) {
-          tableAddrParts.push(val);
+        } else if (isPostcodeFieldLabel(h, true, flatVal)) {
+          cols.push({ kind: 'postcode', val, flatVal, isLocation: false });
           fallbackPostalCode ??= flatVal;
-          hasNonCountryPart = true;
         } else if (COUNTRY_FIELD_LABEL_RE.test(h)) {
-          tableAddrParts.push(val);
+          cols.push({ kind: 'country', val, flatVal, isLocation: false });
           explicitCountry ??= flatVal;
         }
       });
-      if (hasNonCountryPart && tableAddrParts.length > 0) {
-        rawCandidate = tableAddrParts.join('\n');
+      const nonCountryCols = cols.filter((c) => c.kind !== 'country');
+      const onlyMacroRegion =
+        nonCountryCols.length === 1 &&
+        nonCountryCols[0]!.kind === 'region' &&
+        MACRO_REGION_ONLY_RE.test(nonCountryCols[0]!.flatVal);
+      if (onlyMacroRegion) {
+        fallbackRegion = undefined;
+      } else if (nonCountryCols.length > 0) {
+        const addrCol = cols.find((c) => c.kind === 'address');
+        const combinedCol = cols.find((c) => c.kind === 'combined');
+        const tableAddrParts: string[] = [];
+        if (addrCol) {
+          // Only deduplicate a companion column when parsing the Address column itself already extracts that same field,
+          // so dirty street cells (e.g. "Avda. de Vigo, 10" or "Barrio Portela s/n, 36416 (Mos)") keep their structured columns.
+          const hasCompanionLocality = cols.some((c) => c !== addrCol && (c.kind === 'city' || c.kind === 'postcode' || c.kind === 'region'));
+          const addrProbe = hasCompanionLocality
+            ? parseDirectoryCardAddress(addrCol.val, {
+                companyName,
+                companyNorm: options.companyNorm,
+                explicitCountry,
+                phoneCountryHint,
+                catalogSingleCountry,
+                pageTldCountryHint,
+                pageLangHint,
+              })
+            : undefined;
+          const matchesField = (extracted: string | undefined, colVal: string): boolean => {
+            if (!extracted) return false;
+            return normContainsToken(extracted, colVal) && normContainsToken(colVal, extracted);
+          };
+          tableAddrParts.push(addrCol.val);
+          for (const col of cols) {
+            if (col === addrCol) continue;
+            if (col.kind === 'city' && matchesField(addrProbe?.city, col.flatVal)) continue;
+            if (col.kind === 'postcode' && matchesField(addrProbe?.postalCode, col.flatVal)) continue;
+            if (col.kind === 'region' && matchesField(addrProbe?.region, col.flatVal)) continue;
+            if (col.kind === 'country' && normContainsToken(addrCol.flatVal, col.flatVal)) continue;
+            tableAddrParts.push(col.val);
+          }
+        } else {
+          for (const col of cols) {
+            if (
+              combinedCol &&
+              col !== combinedCol &&
+              (col.kind === 'city' || col.kind === 'region' || col.kind === 'postcode') &&
+              normContainsToken(combinedCol.flatVal, col.flatVal)
+            ) {
+              continue;
+            }
+            tableAddrParts.push(col.val);
+          }
+        }
+        if (tableAddrParts.length > 0) {
+          rawCandidate = tableAddrParts.join('\n');
+        }
       }
     }
   }
@@ -2815,53 +3075,54 @@ export function extractDirectoryCardAddress(options: ExtractDirectoryCardAddress
     const foldedLabel = foldTurkish(rawLabel);
     if (isHeadingLabel) {
       if (!rawCandidate && ADDRESS_FIELD_LABEL_RE.test(foldedLabel)) {
-        const val = readLabeledValue(label, node, owned, checkBudget);
-        if (val) rawCandidate = val;
+        const val = readLabeledValue(label, node, owned, checkBudget, companyName, getCompanyNorm);
+        if (val && isWeakLabeledAddressValid(val)) rawCandidate = val;
       }
       continue;
     }
+    const isWeakSource = tag === 'td' || /^(?:location|standort)\s*[:\-–—]?$/iu.test(foldedLabel);
     if (ADDRESS_FIELD_LABEL_RE.test(foldedLabel)) {
       if (!rawCandidate) {
-        const val = readLabeledValue(label, node, owned, checkBudget);
-        if (val) rawCandidate = val;
+        const val = readLabeledValue(label, node, owned, checkBudget, companyName, getCompanyNorm);
+        if (val && (!isWeakSource || isWeakLabeledAddressValid(val))) rawCandidate = val;
       }
     } else if (!fallbackStreet && STREET_FIELD_LABEL_RE.test(foldedLabel)) {
-      const val = readLabeledValue(label, node, owned, checkBudget)?.replace(/\s+/gu, ' ').trim();
+      const val = readLabeledValue(label, node, owned, checkBudget, companyName, getCompanyNorm)?.replace(/\s+/gu, ' ').trim();
       if (val) {
         fallbackStreet = val;
         labeledAddrParts.push(val);
         hasLabeledNonCountry = true;
       }
     } else if (!fallbackCombinedLocality && isCombinedLocalityLabel(foldedLabel)) {
-      const val = readLabeledValue(label, node, owned, checkBudget)?.replace(/\s+/gu, ' ').trim();
+      const val = readLabeledValue(label, node, owned, checkBudget, companyName, getCompanyNorm)?.replace(/\s+/gu, ' ').trim();
       if (val) {
         fallbackCombinedLocality = val;
         labeledAddrParts.push(val);
         hasLabeledNonCountry = true;
       }
-    } else if (!fallbackCity && CITY_FIELD_LABEL_RE.test(foldedLabel)) {
-      const val = readLabeledValue(label, node, owned, checkBudget)?.replace(/\s+/gu, ' ').trim();
+    } else if (!fallbackCity && isCityFieldLabel(foldedLabel, allowNordicBy)) {
+      const val = readLabeledValue(label, node, owned, checkBudget, companyName, getCompanyNorm)?.replace(/\s+/gu, ' ').trim();
       if (val) {
         fallbackCity = val;
         labeledAddrParts.push(val);
         hasLabeledNonCountry = true;
       }
     } else if (!fallbackRegion && REGION_FIELD_LABEL_RE.test(foldedLabel)) {
-      const val = readLabeledValue(label, node, owned, checkBudget)?.replace(/\s+/gu, ' ').trim();
+      const val = readLabeledValue(label, node, owned, checkBudget, companyName, getCompanyNorm)?.replace(/\s+/gu, ' ').trim();
       if (val) {
         fallbackRegion = val;
         labeledAddrParts.push(val);
         hasLabeledNonCountry = true;
       }
-    } else if (!fallbackPostalCode && POSTCODE_FIELD_LABEL_RE.test(foldedLabel)) {
-      const val = readLabeledValue(label, node, owned, checkBudget)?.replace(/\s+/gu, ' ').trim();
-      if (val) {
+    } else if (!fallbackPostalCode && (POSTCODE_FIELD_LABEL_RE.test(foldedLabel) || CP_POSTCODE_LABEL_RE.test(foldedLabel))) {
+      const val = readLabeledValue(label, node, owned, checkBudget, companyName, getCompanyNorm)?.replace(/\s+/gu, ' ').trim();
+      if (val && isPostcodeFieldLabel(foldedLabel, allowRomanceCp, val)) {
         fallbackPostalCode = val;
         labeledAddrParts.push(val);
         hasLabeledNonCountry = true;
       }
     } else if (!explicitCountry && COUNTRY_FIELD_LABEL_RE.test(foldedLabel)) {
-      const val = readLabeledValue(label, node, owned, checkBudget)?.replace(/\s+/gu, ' ').trim();
+      const val = readLabeledValue(label, node, owned, checkBudget, companyName, getCompanyNorm)?.replace(/\s+/gu, ' ').trim();
       if (val) {
         explicitCountry = val;
         labeledAddrParts.push(val);
@@ -2884,7 +3145,7 @@ export function extractDirectoryCardAddress(options: ExtractDirectoryCardAddress
       const val = line.slice(colonIdx + 1).trim();
       if (!val) continue;
       if (!fallbackRegion && REGION_FIELD_LABEL_RE.test(key)) fallbackRegion = val;
-      else if (!fallbackCity && CITY_FIELD_LABEL_RE.test(key)) fallbackCity = val;
+      else if (!fallbackCity && isCityFieldLabel(key, allowNordicBy)) fallbackCity = val;
     }
   }
 
