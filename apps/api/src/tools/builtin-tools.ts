@@ -901,7 +901,8 @@ export function createCrawl4aiFetchTool(
           ctx.workspaceId, undefined, ctx.signal, 17_000, Boolean(directoryPage),
           ...(inspectListing ? [(html: string, finalUrl: string) => {
             if (canonicalPageUrl(finalUrl) !== canonicalPageUrl(renderUrl)) return;
-            extractHttpFirstPageFromHtml(html, finalUrl, { inspectDocument: inspectListing });
+            const guardedHtml = cfRenderEmailGuard(rawHtmlBaseline)?.apply(html, new Set()) ?? html;
+            extractHttpFirstPageFromHtml(guardedHtml, finalUrl, { inspectDocument: inspectListing });
             if (directoryListing) directoryPage?.onListing?.(directoryListing);
           }] : []),
         );

@@ -6,7 +6,7 @@ import { selectAssociationDirectories } from '../association-directory-catalog';
 import { validCompanyName } from '../raw-source-provider-schema';
 import {
   bindDirectoryCard, directoryCardEvidenceEnabled, directoryCardMarkdown, directoryCardPageGate, directoryCardSegments,
-  directorySourcePageDigest, projectDirectoryListing,
+  directoryMemberContactAddressEnabled, directorySourcePageDigest, projectDirectoryListing,
   type DirectoryCardPageGate, type DirectoryCardTrace, type DirectoryListingEvidence,
 } from '../directory-card-evidence';
 import { directoryListingRelevance } from '../directory-listing-relevance';
@@ -1330,7 +1330,14 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
             if (rejected) (receipt.cardRejections ??= []).push({ ordinal, cardKey: card?.key, clause: rejected });
             return [];
           }
-          return [{ ...member, name: card.name, website: website ?? undefined, detail_url: undefined, location: card.country, card, ordinal }];
+          if (directoryMemberContactAddressEnabled() && card.detailRejection) {
+            (receipt.cardRejections ??= []).push({ ordinal, cardKey: card.key, clause: card.detailRejection });
+          }
+          return [{
+            ...member, name: card.name, website: website ?? undefined,
+            detail_url: directoryMemberContactAddressEnabled() ? card.detailUrl : undefined,
+            location: card.country, card, ordinal,
+          }];
         });
         let stoppedAt: number | undefined;
         const sorted = [...cleanMembers].sort((a, b) => a.ordinal - b.ordinal);
@@ -1548,7 +1555,7 @@ const DIRECTORY_PILOT_LIMIT = 20;
 
 /** Flag on, card path: the card's own name, website and country only. */
 export function mapDirectoryCardToRecord(args: {
-  company: { name: string; website?: string; location?: string; card: NonNullable<DirectoryCardTrace['card']> };
+  company: { name: string; website?: string; location?: string; detail_url?: string; card: NonNullable<DirectoryCardTrace['card']> };
   listKind?: string;
   pageUrl: string;
   sourceClass: SourceClass;
@@ -1561,6 +1568,9 @@ export function mapDirectoryCardToRecord(args: {
   const listingLocation = cleanDirectoryListingLocation(args.company.location);
   const country = resolveDirectoryCompanyCountry({ location: listingLocation });
   const externalId = domain ? `directory:${domain}` : `directory:${sourceDomain}:${slug(name)}`;
+  const detailUrl = directoryMemberContactAddressEnabled() ? stableSourcePageUrl(args.company.detail_url) : undefined;
+  const detailDomain = detailUrl ? normalizeDomain(detailUrl) : null;
+  const keepDetail = Boolean(detailUrl && !isProPakDomain(detailDomain) && !args.isBlockedDomain?.(detailDomain));
   return {
     externalId: !domain && !validGenericExternalId(externalId)
       ? `directory:${sourceDomain}:h${createHash('sha256').update(name).digest('hex')}`
@@ -1572,6 +1582,7 @@ export function mapDirectoryCardToRecord(args: {
       source_kind: args.listKind ?? 'directory',
       source_directory: sourceDomain,
       ...(listingLocation ? { listing_location: listingLocation } : {}),
+      ...(keepDetail ? { detail_url: detailUrl } : {}),
       source_class: args.sourceClass,
     },
     provenance: {
