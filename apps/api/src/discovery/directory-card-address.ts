@@ -2839,8 +2839,16 @@ const LABEL_OR_TITLE_CLASS_RE = /(?:label|title)/iu;
 const ADDR_BOX_CLASS_RE = /(?:^|\s)(?:address|member-address|adr|cn-address|address-block)(?=$|\s)/u;
 const MEMBER_COUNTRY_CLASS_RE = /(?:^|\s)member-country(?=$|\s)/u;
 
-/** Extract and parse the member's full address within the card's owned DOM boundary. */
-export function extractDirectoryCardAddress(options: ExtractDirectoryCardAddressOptions): DirectoryAddress | undefined {
+export interface ExtractedDirectoryCardAddressResult {
+  address?: DirectoryAddress;
+  rawCandidate?: string;
+  parseOptions?: ParseDirectoryCardAddressOptions;
+}
+
+/** Extract and parse the member's full address, also returning raw candidate & options for optional async refinement. */
+export function extractDirectoryCardAddressWithContext(
+  options: ExtractDirectoryCardAddressOptions,
+): ExtractedDirectoryCardAddressResult {
   const { node, pageUrl, owned, companyName, modalAddressBlock, phoneCountryHint, secretariatFingerprints, checkBudget } = options;
   checkBudget?.();
   let cachedCompanyNorm = options.companyNorm;
@@ -3214,9 +3222,9 @@ export function extractDirectoryCardAddress(options: ExtractDirectoryCardAddress
     const pcCity = fallbackCombinedLocality ?? ([fallbackPostalCode, fallbackCity].filter(Boolean).join(' ') || undefined);
     rawCandidate = [fallbackStreet, pcCity, fallbackRegion, explicitCountry].filter(Boolean).join('\n');
   }
-  if (!rawCandidate) return undefined;
+  if (!rawCandidate) return {};
 
-  const parsed = parseDirectoryCardAddress(rawCandidate, {
+  const parseOptions: ParseDirectoryCardAddressOptions = {
     companyName,
     companyNorm: options.companyNorm,
     explicitCountry,
@@ -3227,12 +3235,79 @@ export function extractDirectoryCardAddress(options: ExtractDirectoryCardAddress
     catalogSingleCountry,
     pageTldCountryHint,
     pageLangHint,
-  });
-  if (!parsed) return undefined;
+  };
+  const parsed = parseDirectoryCardAddress(rawCandidate, parseOptions);
+  if (!parsed) return { rawCandidate, parseOptions };
 
   if (secretariatFingerprints && secretariatFingerprints.size > 0) {
     const fp = addressSecretariatFingerprint(parsed);
-    if (fp && secretariatFingerprints.has(fp)) return undefined;
+    if (fp && secretariatFingerprints.has(fp)) return {};
   }
-  return parsed;
+  return { address: parsed, rawCandidate, parseOptions };
 }
+
+/** Extract and parse the member's full address within the card's owned DOM boundary. */
+export function extractDirectoryCardAddress(options: ExtractDirectoryCardAddressOptions): DirectoryAddress | undefined {
+  return extractDirectoryCardAddressWithContext(options).address;
+}
+
+/** Shared deterministic tables & helpers reused by the optional libpostal mapper to keep口径 100% consistent. */
+export const DIRECTORY_ADDRESS_HELPERS = {
+  UK_CONSTITUENT,
+  CA_PROVINCES,
+  AU_STATES,
+  AU_STATE_NAMES,
+  US_STATES,
+  US_STATE_NAMES,
+  BR_STATES,
+  BR_STATE_NAMES,
+  NL_PROVINCE_ABBR,
+  CITY_STATE_COUNTRIES,
+  UK_FULL_POSTCODE_RE,
+  UK_EC_WC_INVALID_RE,
+  UK_DIRTY_POSTCODE_TAIL_RE,
+  IE_EIRCODE_RE,
+  CA_POSTCODE_RE,
+  BR_POSTCODE_RE,
+  PL_POSTCODE_RE,
+  PT_POSTCODE_RE,
+  SPACED_5_POSTCODE_RE,
+  ISO_POSTAL_PREFIX_COUNTRY,
+  ISO_POSTAL_PREFIX_RE,
+  DE_STREET_MARKER_RE,
+  FR_STREET_MARKER_RE,
+  IT_STREET_MARKER_RE,
+  ES_STREET_MARKER_RE,
+  PL_STREET_MARKER_RE,
+  FI_STREET_MARKER_RE,
+  SE_STREET_MARKER_RE,
+  TR_STREET_MARKER_RE,
+  UK_STREET_OR_ESTATE_RE,
+  PROSE_DESCRIPTION_RE,
+  LEADING_ADDRESS_LABEL_RE,
+  NON_ADDRESS_TAIL_LINE_RE,
+  PLACEHOLDER_ADDRESS_RE,
+  DUBLIN_DISTRICT_RE,
+  STANDALONE_GERMAN_OT_SEGMENT_RE,
+  DIGIT5_POSTCODE_COUNTRIES,
+  DIGIT4_POSTCODE_COUNTRIES,
+  SPACED5_POSTCODE_COUNTRIES,
+  foldTurkish,
+  lookupTurkishProvince,
+  explicitCountryCode,
+  cleanRawAddressText,
+  isOrganizationNameOnly,
+  stripLeadingNonStreetClauses,
+  stripGermanOrtsteilFromCity,
+  splitStreetAndNumber,
+  finalizeAddress,
+  extractTurkishPostcode,
+  isUkCounty,
+  isLikelyUkPostTown,
+  hasDutchEvidence,
+  matchDutchPostcode,
+  isNonDirectionalNlPostcodeSegment,
+  isIeCountyToken,
+  matchUsFullStateZip,
+  lookupBrState,
+} as const;

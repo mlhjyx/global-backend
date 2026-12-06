@@ -9,6 +9,8 @@ import {
   directoryMemberContactAddressEnabled, directorySourcePageDigest, projectDirectoryListing,
   type DirectoryCardPageGate, type DirectoryCardTrace, type DirectoryListingEvidence,
 } from '../directory-card-evidence';
+import { refineDirectoryListingAddressesWithLibpostal } from '../directory-card-address-libpostal';
+import { resolveDirectoryAddressLibpostalMode, resolveLibpostalPageBudgetMs } from '../libpostal-client';
 import { directoryListingRelevance } from '../directory-listing-relevance';
 import {
   directoryPageIdentity, directoryPageReceiptsEnabled, MAX_DIRECTORY_PAGE_ATTEMPTS,
@@ -1248,6 +1250,11 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       };
       physicalReceipt.memberCoverage = coverage;
       let pagePilotCount = 0;
+      const libpostalMode = directoryMemberContactAddressEnabled() ? resolveDirectoryAddressLibpostalMode() : 'off';
+      const libpostalPageDeadlineMs =
+        libpostalMode !== 'off'
+          ? Date.now() + Math.min(resolveLibpostalPageBudgetMs(), Math.max(0, window.remainingMs() - MIN_EXTRACTION_WINDOW_MS))
+          : 0;
       for (const segment of directoryCardSegments(listingEvidence)) {
         if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) window.signal.throwIfAborted();
         if (window.signal.aborted || window.remainingMs() <= MIN_EXTRACTION_WINDOW_MS || out.length >= query.limit) break;
@@ -1264,6 +1271,13 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           last: coverage.processedThrough + segment.cards.length };
         const cardOrdinals = new Map(segment.cards.map((card, index) => [card.key, firstOrdinal + index]));
         const deterministicListing = segment.complete ? segment : undefined;
+        if (deterministicListing && libpostalMode !== 'off' && Date.now() < libpostalPageDeadlineMs) {
+          await refineDirectoryListingAddressesWithLibpostal(deterministicListing, {
+            mode: libpostalMode,
+            signal: window.signal,
+            deadlineMs: libpostalPageDeadlineMs,
+          });
+        }
         receipt.outcome = 'extraction_failed';
         const stablePage = stableSourcePageUrl(admittedPageUrl);
         if (stablePage) receipt.sourcePageSha256 = directorySourcePageDigest(stablePage);
