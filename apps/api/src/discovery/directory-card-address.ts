@@ -207,12 +207,25 @@ const UK_DIRTY_POSTCODE_TAIL_RE =
 
 const IE_EIRCODE_RE = /\b([AC-FHKNPRTV-Y]\d{2}|D6W)\s*([0-9AC-FHKNPRTV-Y]{4})\b/iu;
 const CA_POSTCODE_RE = /\b([ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTVWXYZ])\s?(\d[ABCEGHJ-NPRSTVWXYZ]\d)\b/iu;
-const NL_POSTCODE_RE = /\b([1-9]\d{3})\s?([A-Z]{2})\b/u;
+const NL_POSTCODE_RE = /\b([1-9]\d{3})\s?([A-Z]{2})(?=$|[\s,.;)\n])/u;
 const NL_COUNTRY_WORD_RE = /\b(?:nederland|netherlands|niederlande|pays-bas)\b/iu;
 const NL_STREET_OR_POBOX_RE =
-  /(?:straat|laan|plein|gracht|kade|singel|dreef|steeg|postbus|(?<=[\p{L}]{3})weg)(?![\p{L}])/iu;
+  /(?:straat|laan|plein|gracht|kade|singel|dreef|steeg|postbus|dijk|hof|markt|haven|baan|veld|zijde|poort|oord|(?<=[\p{L}]{3})(?:weg|pad|wal|burg|erf))(?![\p{L}])/iu;
 const NL_LEGAL_FORM_RE =
   /(?:^|[\s,(])(?:b\.\s*v\.?|n\.\s*v\.?|v\.?\s*o\.?\s*f\.?)(?=$|[\s,.)])|\bbv\s*$/iu;
+const NL_COMPASS_OR_US_PAIR = new Set(['NE', 'NW', 'SE', 'SW', 'US']);
+const NL_MAJOR_CITIES = new Set([
+  'amsterdam', 'rotterdam', 'den haag', "'s-gravenhage", 's-gravenhage', 'utrecht', 'eindhoven',
+  'groningen', 'tilburg', 'almere', 'breda', 'nijmegen', 'apeldoorn', 'haarlem', 'arnhem',
+  'enschede', 'amersfoort', 'zaanstad', 'zaandam', 'den bosch', "'s-hertogenbosch", 's-hertogenbosch',
+  'zwolle', 'leiden', 'maastricht', 'dordrecht', 'ede', 'alphen aan den rijn', 'alkmaar', 'emmen',
+  'delft', 'deventer', 'venlo', 'leeuwarden', 'helmond', 'hilversum', 'heerlen', 'oss', 'schiedam',
+  'spijkenisse', 'hengelo', 'purmerend', 'roosendaal', 'vlaardingen', 'gouda', 'hoorn', 'almelo',
+  'assen', 'bergen op zoom', 'veenendaal', 'katwijk', 'zeist', 'nieuwegein', 'harderwijk',
+  'barneveld', 'roermond', 'doetinchem', 'hoogeveen', 'middelburg', 'vlissingen', 'waalwijk',
+  'woerden', 'tiel', 'drachten', 'sneek', 'gorinchem', 'weert', 'oosterhout', 'zoetermeer',
+  'lelystad', 'hoofddorp', 'veldhoven',
+]);
 const BR_POSTCODE_RE = /\b(\d{5})-(\d{3})\b/u;
 const PL_POSTCODE_RE = /\b(\d{2}-\d{3})\b/u;
 const PT_POSTCODE_RE = /\b(\d{4}-\d{3})\b/u;
@@ -996,6 +1009,7 @@ function hasDutchEvidence(
     ParseDirectoryCardAddressOptions,
     'companyName' | 'phoneCountryHint' | 'catalogSingleCountry' | 'pageTldCountryHint' | 'pageLangHint'
   >,
+  nlMatch?: RegExpExecArray | null,
 ): boolean {
   if (NL_COUNTRY_WORD_RE.test(raw)) return true;
   if (options.phoneCountryHint === 'NL') return true;
@@ -1005,17 +1019,42 @@ function hasDutchEvidence(
     const lang = options.pageLangHint.toLowerCase();
     if (lang === 'nl' || lang === 'nl-nl') return true;
   }
+  if (/\bNL-[1-9]\d{3}\s?[A-Z]{2}\b/u.test(raw)) return true;
   if (NL_STREET_OR_POBOX_RE.test(raw)) return true;
   if (options.companyName && NL_LEGAL_FORM_RE.test(options.companyName)) return true;
+  if (nlMatch) {
+    const afterMatch = raw.slice(nlMatch.index + nlMatch[0]!.length).split(/[\n,;]/u)[0]?.trim().toLowerCase() ?? '';
+    if (afterMatch && NL_MAJOR_CITIES.has(afterMatch)) return true;
+  }
+  return false;
+}
+
+function isNonDirectionalNlPostcodeSegment(segments: readonly string[], nlMatch: RegExpExecArray): boolean {
+  if (NL_COMPASS_OR_US_PAIR.has(nlMatch[2]!)) return false;
+  const codeStartRe = new RegExp(`^(?:NL-)?${nlMatch[1]!}\\s?${nlMatch[2]!}\\s+([\\p{Lu}][\\p{L}\\s.'’-]{1,40})$`, 'u');
+  for (const seg of segments) {
+    const m = codeStartRe.exec(seg.trim());
+    if (!m) continue;
+    const after = m[1]!.trim();
+    if (UK_STREET_OR_ESTATE_RE.test(after)) return false;
+    return true;
+  }
   return false;
 }
 
 function matchDutchPostcode(raw: string): RegExpExecArray | null {
+  if (/(?:straße|ß)/iu.test(raw) && !NL_COUNTRY_WORD_RE.test(raw) && !/\bNL-[1-9]\d{3}/u.test(raw)) {
+    return null;
+  }
   const m = NL_POSTCODE_RE.exec(raw);
   if (!m) return null;
   if (['SA', 'SD', 'SS'].includes(m[2]!) || AU_STATES.has(m[2]!)) return null;
-  const before = raw.slice(Math.max(0, m.index - 12), m.index);
+  const before = raw.slice(Math.max(0, m.index - 14), m.index);
   if (/\bp\.?\s*o\.?\s*box\s*$/iu.test(before)) return null;
+  if (/\b(?:unit|suite|apt|bldg|building|floor|level|block)\s*$/iu.test(before)) return null;
+  const after = raw.slice(m.index + m[0]!.length).trim();
+  if (m[2] === 'US' && /^(?:hwy|highway|route|rt\.?)\b/iu.test(after)) return null;
+  if (NL_COMPASS_OR_US_PAIR.has(m[2]!) && UK_STREET_OR_ESTATE_RE.test(after.split(/[\n,;]/u)[0] ?? '')) return null;
   return m;
 }
 
@@ -1133,9 +1172,15 @@ export function parseDirectoryCardAddress(
     }
   }
 
-  // Dutch postcode ("1234 AB Town"): require explicit Dutch context/evidence so US directional or PO Box tokens never false-match NL
+  // Dutch postcode ("1234 AB Town"): require explicit Dutch evidence OR unambiguous start-of-segment non-directional NL postcode+city
   const rawNlMatch = !country || country === 'NL' ? matchDutchPostcode(raw) : null;
-  const nlMatch = rawNlMatch && (country === 'NL' || hasDutchEvidence(raw, options)) ? rawNlMatch : null;
+  const nlMatch =
+    rawNlMatch &&
+    (country === 'NL' ||
+      hasDutchEvidence(raw, options, rawNlMatch) ||
+      isNonDirectionalNlPostcodeSegment(segments, rawNlMatch))
+      ? rawNlMatch
+      : null;
   if (nlMatch) {
     country ??= 'NL';
   }
@@ -1271,7 +1316,7 @@ export function parseDirectoryCardAddress(
     for (let i = work.length - 1; i >= 0; i -= 1) {
       if (pcRe.test(work[i]!)) {
         const after = work[i]!.replace(pcRe, '').trim();
-        if (after && !city) city = after;
+        if (after && /\p{L}/u.test(after) && !city) city = after;
         work.splice(i, 1);
         break;
       }
@@ -1633,6 +1678,30 @@ function isShortLocalityLine(line: string, companyName?: string, getCompanyNorm?
   return words.length >= 1 && words.length <= 5 && /^[\p{Lu}]/u.test(line);
 }
 
+const FOREIGN_RELATION_LINE_RE =
+  /\b(?:(?:exclusive\s+(?:[\p{L}]+\s+){0,2})?(?:agent|distributor|representative|dealer|reseller|stockist|importer|wholesaler)\s+for\b|supplier\s+to\b|(?:general)?vertretung\s+f[üu]r\b|vertrieb\s+f[üu]r\b|repr[ée]sentant(?:\s+exclusif)?\s+(?:de|du|d'|pour)\b|distributeur(?:\s+exclusif)?\s+(?:de|du|d'|pour)\b|distributore(?:\s+esclusivo)?\s+(?:di|per)\b|rappresentante(?:\s+esclusivo)?\s+(?:di|per)\b|distribuidor(?:\s+exclusivo)?\s+(?:de|para)\b|parent\s+(?:company|organisation|organization|firm|group)\b|subsidiary\s+(?:of|:)|on\s+behalf\s+of\b|issued\s+by\b|prepared\s+by\b|distributed\s+by\b)/iu;
+
+const FOREIGN_LEGAL_ENTITY_RE =
+  /\b(?:gmbh(?:\s*&\s*co\.?\s*kg)?|mbh|ohg|e\.?\s?k\.?|limited|ltd\.?|plc\.?|inc\.?|llc|llp|corp\.?|b\.\s*v\.?|n\.\s*v\.?|s\.?\s*p\.?\s*a\.?|s\.?\s*r\.?\s*l\.?|s\.?\s*a\.?\s*r\.?\s*l\.?|s\.?\s*a\.?\s*s\.?|s\.?\s*l\.?u?\.?|pty\.?\s*ltd\.?)(?=$|[\s,.;)])/iu;
+
+function lineNamesForeignCompany(
+  line: string,
+  companyName?: string,
+  getCompanyNorm?: () => string,
+): boolean {
+  if (!line) return false;
+  if (FOREIGN_RELATION_LINE_RE.test(line)) return true;
+  if (!FOREIGN_LEGAL_ENTITY_RE.test(line)) return false;
+  if (!companyName) return false;
+  // Ignore own company name or trading/group legal entity sharing the card's primary brand token
+  if (isLeadingCompanyClause(line, companyName, getCompanyNorm)) return false;
+  const cardCore = companyCoreTokens(companyName);
+  const lineCore = companyCoreTokens(line);
+  if (cardCore.length > 0 && cardCore.every((tok) => lineCore.includes(tok))) return false;
+  if (cardCore.length > 0 && cardCore[0]!.length >= 3 && lineCore.includes(cardCore[0]!)) return false;
+  return true;
+}
+
 type PostalAnchorKind = 'strong' | 'postcode_only' | 'comma_line';
 
 function detectPostalAnchorLine(
@@ -1658,15 +1727,19 @@ function detectPostalAnchorLine(
     if (onlyPostcode) return 'postcode_only';
     return hasComma ? 'comma_line' : 'strong';
   }
-  // Dutch postcode anchor only when Dutch context/evidence is present and not a US state+ZIP line
+  // Dutch postcode anchor when Dutch context/evidence is present OR unambiguous non-directional start-of-segment NL postcode+city
   const nl = matchDutchPostcode(line);
   if (nl) {
     const lineHasUsZip = /(?:^|[,\s])([A-Z]{2})\s+\d{5}(?:-\d{4})?(?:\s*,?\s*(?:USA?|United\s+States))?$/u.exec(line);
     if (!lineHasUsZip || !US_STATES.has(lineHasUsZip[1]!)) {
+      const afterNl = line.slice(nl.index + nl[0]!.length).split(/[\n,;]/u)[0]?.trim().toLowerCase() ?? '';
+      const lineSegs = line.split(/\s*,\s*/u).map((s) => s.trim()).filter(Boolean);
       const localNlEvidence =
         nlCountryContext ||
         /\bNL-[1-9]\d{3}/u.test(line) ||
-        lines.some((l) => NL_COUNTRY_WORD_RE.test(l) || NL_STREET_OR_POBOX_RE.test(l));
+        NL_MAJOR_CITIES.has(afterNl) ||
+        lines.some((l) => NL_COUNTRY_WORD_RE.test(l) || NL_STREET_OR_POBOX_RE.test(l)) ||
+        isNonDirectionalNlPostcodeSegment(lineSegs, nl);
       if (localNlEvidence) {
         return hasComma ? 'comma_line' : 'strong';
       }
@@ -1770,6 +1843,8 @@ function extractAnchoredAddressSlice(
 
   // A comma_line that already includes street+city+postcode does not need upward expansion
   const anchorLine = lines[anchorIdx]!;
+  if (lineNamesForeignCompany(anchorLine, companyName, getCompanyNorm)) return undefined;
+  if (anchorIdx > 0 && FOREIGN_RELATION_LINE_RE.test(lines[anchorIdx - 1]!)) return undefined;
   if (anchorKind === 'comma_line' && anchorLine.split(',').length >= 2 && (BUILDING_OR_PARK_CLAUSE_RE.test(anchorLine) || /\d/u.test(anchorLine.split(',')[0]!))) {
     return lines.slice(start, end + 1).join('\n');
   }
@@ -1781,6 +1856,7 @@ function extractAnchoredAddressSlice(
   for (let j = anchorIdx - 1; j >= Math.max(0, anchorIdx - 4); j -= 1) {
     const prev = lines[j]!;
     if (!prev || prev.length > 100) break;
+    if (lineNamesForeignCompany(prev, companyName, getCompanyNorm)) return undefined;
     if (NON_ADDRESS_TAIL_LINE_RE.test(prev) || NON_POSTCODE_PREFIX_RE.test(prev) || PROSE_DESCRIPTION_RE.test(prev)) break;
     if (/@|https?:\/\/|www\./iu.test(prev)) break;
     if (SECTION_OR_CONTACT_HEADER_LINE_RE.test(prev)) break;
@@ -1820,6 +1896,10 @@ function extractAnchoredAddressSlice(
     break;
   }
 
+  if (start > 0 && lineNamesForeignCompany(lines[start - 1]!, companyName, getCompanyNorm)) {
+    return undefined;
+  }
+
   const slice = lines.slice(start, end + 1);
   if (slice.length === 0) return undefined;
   // A bare postcode_only line with no surrounding locality/street/country is too weak to emit
@@ -1846,6 +1926,18 @@ function findUnlabeledAddressCandidate(
     return false;
   };
 
+  const hasForeignPrecedingSibling = (el: Element): boolean => {
+    let prev = el.previousElementSibling;
+    for (let step = 0; step < 2 && prev; step += 1, prev = prev.previousElementSibling) {
+      const txt = (prev.textContent ?? '').replace(/\s+/gu, ' ').trim();
+      if (!txt) continue;
+      if (lineNamesForeignCompany(txt, companyName, getCompanyNorm)) return true;
+      // Stop climbing past a heading or own company line
+      if (/^h[1-6]$/u.test(prev.localName)) break;
+    }
+    return false;
+  };
+
   // Phase 6a: Compact owned block elements (deepest/most-specific first by scanning compact blocks <= 450 chars)
   const blockCandidates: Array<{ el: Element; textLen: number }> = [];
   for (const el of ownedEls) {
@@ -1860,6 +1952,7 @@ function findUnlabeledAddressCandidate(
   blockCandidates.sort((a, b) => a.textLen - b.textLen);
 
   for (const { el } of blockCandidates) {
+    if (hasForeignPrecedingSibling(el)) continue;
     const lines = elementLines(el, undefined, undefined, owned)
       .split('\n')
       .map((l) => l.replace(/\s+/gu, ' ').trim())
@@ -1886,12 +1979,19 @@ function findUnlabeledAddressCandidate(
     }
   }
 
-  // Phase 6b: Cross-element postal-code-anchored window over card owned lines (handles sibling <p>/<div> per address line)
+  // Phase 6b: Cross-element postal-code-anchored window over card lines (preserve foreign-relation intro lines so third-party address blocks are rejected)
   const cardText = elementLines(
     node,
     undefined,
     undefined,
-    (el) => owned(el) && el.localName !== 'blockquote' && !el.classList.contains('modal') && el.getAttribute('role') !== 'dialog',
+    (el) => {
+      if (el.localName === 'blockquote' || el.classList.contains('modal') || el.getAttribute('role') === 'dialog') {
+        return false;
+      }
+      if (owned(el)) return true;
+      const txt = (el.textContent ?? '').replace(/\s+/gu, ' ').trim();
+      return txt.length <= 160 && FOREIGN_RELATION_LINE_RE.test(txt);
+    },
   );
   if (!/\d/u.test(cardText)) return undefined;
   const cardLines = cardText

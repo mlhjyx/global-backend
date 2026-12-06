@@ -130,9 +130,9 @@ export const DIRECTORY_CARD_INSPECTION_BUDGET_MS = 4_000;
 export const DIRECTORY_CARD_DETAIL_BUDGET_MS = 2_000;
 const LEGAL_FORM = /\b(?:inc|ltd|limited|llc|llp|plc|corp(?:oration)?|co|company|gmbh|ag|se|kg|mbh|ug|e\.?\s?v|b\.?\s?v|n\.?\s?v|s\.?\s?a|s\.?\s?l|s\.?\s?r\.?\s?l|s\.?\s?p\.?\s?a|sas|sarl|oy|ab|as|a\/s|aps|pty|ltda|eireli|me|a\.?\s?ş|ltd\.?\s?şti)\.?$/iu;
 const FOREIGN_ENTITY_HEADING_RE =
-  /^(?:parent\s+(?:company|organisation|organization|firm|group)|ultimate\s+parent|holding\s+company|subsidiar(?:y|ies)|sister\s+company|group\s+compan(?:y|ies)|affiliated?\s+(?:company|companies|with)|partner(?:\s+company|\s+organisation|\s+organization)?s?|sponsored\s+by|represented\s+by|distributor\s+for|agent\s+for|on\s+behalf\s+of|issued\s+by|prepared\s+by|distributed\s+by|press\s+(?:contact|enquiries|inquiries|office|release)|media\s+(?:contact|enquiries|inquiries|relations)|pr\s+(?:agency|contact|enquiries)|muttergesellschaft|tochtergesellschaft|partnerunternehmen)(?:\b|\s*[:\-–—])/iu;
+  /^(?:parent\s+(?:company|organisation|organization|firm|group)|ultimate\s+parent|holding\s+company|subsidiar(?:y|ies)|sister\s+company|group\s+compan(?:y|ies)|affiliated?\s+(?:company|companies|with)|partner(?:\s+company|\s+organisation|\s+organization)?s?|sponsored\s+by|represented\s+by|(?:exclusive\s+(?:[\p{L}]+\s+){0,2})?(?:distributor|agent|representative|dealer|reseller|stockist|importer)\s+for|supplier\s+to|(?:general)?vertretung\s+f[üu]r|vertrieb\s+f[üu]r|repr[ée]sentant(?:\s+exclusif)?\s+(?:de|du|d'|pour)|distributeur(?:\s+exclusif)?\s+(?:de|du|d'|pour)|distributore(?:\s+esclusivo)?\s+(?:di|per)|rappresentante(?:\s+esclusivo)?\s+(?:di|per)|distribuidor(?:\s+exclusivo)?\s+(?:de|para)|on\s+behalf\s+of|issued\s+by|prepared\s+by|distributed\s+by|press\s+(?:contact|enquiries|inquiries|office|release)|media\s+(?:contact|enquiries|inquiries|relations)|pr\s+(?:agency|contact|enquiries)|muttergesellschaft|tochtergesellschaft|partnerunternehmen)(?:\b|\s*[:\-–—])/iu;
 const FOREIGN_ENTITY_INLINE_PREFIX_RE =
-  /^(?:on\s+behalf\s+of|issued\s+by|prepared\s+by|distributed\s+by|parent\s+company|subsidiary)\s*[:\-–—]\s*([^,.\n]{3,80})/iu;
+  /^(?:(?:on\s+behalf\s+of|issued\s+by|prepared\s+by|distributed\s+by|parent\s+company|subsidiary)\s*[:\-–—]\s*|(?:exclusive\s+(?:[\p{L}]+\s+){0,2})?(?:agent|distributor|representative|dealer|reseller|stockist|importer)\s+for\s+|supplier\s+to\s+|(?:general)?vertretung\s+f[üu]r\s+|vertrieb\s+f[üu]r\s+|repr[ée]sentant(?:\s+exclusif)?\s+(?:de|du|d'|pour)\s+|distributeur(?:\s+exclusif)?\s+(?:de|du|d'|pour)\s+|distributore(?:\s+esclusivo)?\s+(?:di|per)\s+|rappresentante(?:\s+esclusivo)?\s+(?:di|per)\s+|distribuidor(?:\s+exclusivo)?\s+(?:de|para)\s+)([^,.\n]{3,80})/iu;
 
 class InspectionBudgetExceeded extends Error {}
 const SLUG = /^[\p{Ll}\p{N}]+(?:[-_][\p{Ll}\p{N}]+)+$/u;
@@ -743,11 +743,14 @@ export function inspectDirectoryListing(
       }
 
       if (tag === 'div' || tag === 'section' || tag === 'aside' || tag === 'blockquote' || tag === 'li' || tag === 'p') {
-        const ownText = (el.textContent ?? '').replace(/\s+/gu, ' ').trim();
-        const inlineRel = FOREIGN_ENTITY_INLINE_PREFIX_RE.exec(ownText);
-        if (inlineRel) {
-          const relTarget = validName(inlineRel[1]!.trim()) ?? inlineRel[1]!.trim();
-          if (directoryNameKey(relTarget) !== nameKey) return true;
+        const isCompactInlineTarget = tag === 'p' || tag === 'li' || tag === 'blockquote' || !el.firstElementChild;
+        if (isCompactInlineTarget) {
+          const ownText = (el.textContent ?? '').replace(/\s+/gu, ' ').trim();
+          const inlineRel = ownText.length <= 320 ? FOREIGN_ENTITY_INLINE_PREFIX_RE.exec(ownText) : null;
+          if (inlineRel) {
+            const relTarget = validName(inlineRel[1]!.trim()) ?? inlineRel[1]!.trim();
+            if (directoryNameKey(relTarget) !== nameKey) return true;
+          }
         }
         for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
           if (!owned(child) || !isTitle(child)) continue;
