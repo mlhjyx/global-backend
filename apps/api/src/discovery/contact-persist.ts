@@ -27,6 +27,7 @@ import {
   backfillCompanyCountryFromChannels,
   resolveCompanyJurisdiction,
 } from './jurisdiction-resolver';
+import { CONTACT_EMAIL_IMAGE_OCR_EVIDENCE_FIELD } from './contact-image-ocr';
 
 /** field_evidence 的 email 值分级：职能邮箱 amber（ePrivacy），人名邮箱 red（GDPR Art.4）。 */
 function emailDataClass(email: string): 'amber' | 'red' {
@@ -272,6 +273,22 @@ export async function persistDiscoveredContacts(
           dataClass,
         },
       });
+      if (p.type === 'email' && c.emailOcrEvidence) {
+        await tx.fieldEvidence.create({
+          data: {
+            workspaceId: args.workspaceId,
+            entityType: 'contact',
+            entityId: contactId,
+            field: CONTACT_EMAIL_IMAGE_OCR_EVIDENCE_FIELD,
+            value: { ...c.emailOcrEvidence } as unknown as Prisma.InputJsonValue,
+            providerKey: args.adapterKey,
+            license: evidenceLicense,
+            ...(sourceUrl ? { sourceUrl } : {}),
+            allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
+            dataClass: 'red',
+          },
+        });
+      }
     }
     // 🔴 具名人侧写留痕（GDPR：个人数据默认隔离，触达前过 lawful-basis 门）
     if (c.personalData) {

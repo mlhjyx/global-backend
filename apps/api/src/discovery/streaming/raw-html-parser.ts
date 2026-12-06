@@ -9,6 +9,10 @@ import {
   extractHtmlMailtoEmails,
 } from '../email-deobfuscation';
 import {
+  contactImageOcrEnabled,
+  extractInlineSvgContactsFromHtml,
+} from '../contact-image-ocr';
+import {
   stripCookieBoilerplateText,
   stripCookieConsentOverlays,
 } from '../../shared-facts';
@@ -337,13 +341,17 @@ export function extractHtmlChannelsAndLinks(
   const visibleText = extractVisibleBodyText(html);
   const publicContacts = extractPublicContacts([{ url: pageUrl, text: visibleText }]);
 
+  const svgContacts = contactImageOcrEnabled()
+    ? extractInlineSvgContactsFromHtml(html, pageUrl)
+    : null;
   const allEmails: string[] = [
     ...jsonLd.emails,
     ...extractCfEmails(html, 30),
     ...extractHtmlMailtoEmails(html, 30),
     ...decodeObfuscatedEmails(websiteLegalText(html), 30),
+    ...(svgContacts ? svgContacts.emails : []),
   ];
-  const allPhones: string[] = [...jsonLd.phones];
+  const allPhones: string[] = [...jsonLd.phones, ...(svgContacts ? svgContacts.phones : [])];
   const allSocials: string[] = [...jsonLd.socialLinks];
   for (const contact of publicContacts) {
     if (contact.type === 'email') allEmails.push(contact.value);

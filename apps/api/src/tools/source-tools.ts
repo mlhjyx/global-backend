@@ -1,4 +1,11 @@
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
+import {
+  CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS,
+  encodeImageOcrHttpEnvelope,
+  IMAGE_OCR_ACCEPT_HEADER,
+  MAX_CONTACT_IMAGE_BYTES,
+  normalizeImageMimeType,
+} from '../discovery/contact-image-ocr';
 import { HTTP_FIRST_UA } from '../adapters/http-first-fetch';
 import { createHash } from "node:crypto";
 import { ExecutionControlError } from "../execution-budget/execution-control-error";
@@ -227,6 +234,11 @@ export interface HttpGetInput {
   timeoutMs?: number;
   /** Require robots approval for the initial page and each admitted redirect. */
   respectRobots?: true;
+  /**
+   * 联系图片 OCR 安全下载模式（仅在 `CONTACT_IMAGE_OCR_ENABLED` 开启时由官网联系链路调用）：
+   * 限制 Content-Type 为允许图片类型、字节上限 512KB、并将字节与响应头编码为 UTF-8 JSON 信封返回。
+   */
+  imageOcrFetch?: true;
   /** 附加请求头（结构化端点需要的 UA/Accept 等）。 */
   headers?: Record<string, string>;
 }
@@ -278,7 +290,12 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
   },
   capabilities: { produces: ["domain"], accepts: ["domain"] },
   idempotencyKey: (i) =>
-    `http.get:${stableKey({ url: i.url, method: i.method ?? "GET", ...(i.respectRobots ? { respectRobots: true } : {}) })}`,
+    `http.get:${stableKey({
+      url: i.url,
+      method: i.method ?? "GET",
+      ...(i.respectRobots ? { respectRobots: true } : {}),
+      ...(i.imageOcrFetch ? { imageOcrFetch: true } : {}),
+    })}`,
   durableResultStrategy: {
     kind: "artifact_reference",
     schema: "http-get/v1",
@@ -314,13 +331,23 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
         await checkRobots(url);
         if (resolve) return { robotsWaitMs: Date.now() - robotsStartedAt };
       } : undefined;
+      const isImageFetch = input.imageOcrFetch === true;
       const res = await requestPublicHttp(
         input.url,
         {
-          method: input.method ?? "GET",
-          headers: { "User-Agent": ctx.taskContractId === 'contact.find_decision_makers' && input.respectRobots ? HTTP_FIRST_UA : HTTP_GET_UA, ...input.headers },
-          timeoutMs: input.timeoutMs ?? 15_000,
-          maxBytes: MAX_HTTP_GET_ARTIFACT_BYTES,
+          method: isImageFetch ? "GET" : input.method ?? "GET",
+          headers: {
+            "User-Agent":
+              ctx.taskContractId === 'contact.find_decision_makers' && input.respectRobots
+                ? HTTP_FIRST_UA
+                : HTTP_GET_UA,
+            ...(isImageFetch ? { Accept: IMAGE_OCR_ACCEPT_HEADER } : {}),
+            ...input.headers,
+          },
+          timeoutMs: isImageFetch
+            ? Math.min(input.timeoutMs ?? CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS, CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS)
+            : input.timeoutMs ?? 15_000,
+          maxBytes: isImageFetch ? MAX_CONTACT_IMAGE_BYTES : MAX_HTTP_GET_ARTIFACT_BYTES,
           maxRedirects: (input.respectRobots || ctx.publicHttpScope) && !beforeRedirect ? 0 : MAX_REDIRECT_HOPS,
         },
         {
@@ -333,6 +360,53 @@ export const httpGetTool: Tool<HttpGetInput, HttpGetOutput> = {
           beforePhysicalWire: ctx.beforePhysicalWire,
         },
       );
+      if (isImageFetch) {
+        if (!res.ok) {
+          return {
+            data: {
+              status: res.status,
+              ok: false,
+              mediaType: HTTP_GET_ARTIFACT_MEDIA_TYPE,
+              text: "",
+              finalUrl: res.finalUrl,
+            },
+            costCents: 0,
+          };
+        }
+        const normalizedMime = normalizeImageMimeType(res.headers["content-type"]);
+        if (!normalizedMime) {
+          return {
+            data: {
+              status: 0,
+              ok: false,
+              mediaType: HTTP_GET_ARTIFACT_MEDIA_TYPE,
+              text: "",
+              blocked: "invalid_image_content_type",
+            },
+            costCents: 0,
+          };
+        }
+        return {
+          data: {
+            status: res.status,
+            ok: true,
+            mediaType: HTTP_GET_ARTIFACT_MEDIA_TYPE,
+            text: encodeImageOcrHttpEnvelope({
+              v: 1,
+              contentType: normalizedMime,
+              lastModified: res.headers["last-modified"] ?? null,
+              bytesBase64: res.body.toString("base64"),
+            }),
+            finalUrl: res.finalUrl,
+          },
+          provenance: {
+            sourceUrl: res.finalUrl,
+            fetchedAt: new Date().toISOString(),
+            parserVersion: "http-get/v1",
+          },
+          costCents: 0,
+        };
+      }
       return httpGetResult(res, input.method);
     } catch (error) {
       if (error instanceof EgressBlockedError) {

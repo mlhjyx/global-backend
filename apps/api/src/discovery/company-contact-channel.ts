@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 
 import type { ContactEmailType } from './contact-classifier';
+import type { ImageOcrEvidenceMetadata } from './contact-image-ocr';
 
 /**
  * A4（2026-11-08）：公司级联系方式层写入器。
@@ -26,6 +27,8 @@ export interface CompanyChannelInput {
   tosStatus?: 'allowed' | 'restricted' | 'unknown';
   legalBasis?: 'legitimate_interest' | 'consent' | 'contract' | 'legal_obligation';
   verificationMethod?: 'smtp_rcpt' | 'pattern_guess' | 'provider_reported' | 'operator' | 'import';
+  /** 仅图片 OCR 产出的渠道携带，由持久化层写入 `field_evidence`（含时效/来源/电话待核标识）。 */
+  ocrEvidence?: ImageOcrEvidenceMetadata;
 }
 
 export interface UpsertCompanyChannelsArgs {

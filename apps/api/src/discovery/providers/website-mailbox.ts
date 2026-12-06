@@ -9,6 +9,8 @@ import {
   extractCfEmails,
   extractDeobfuscatedEmailsFromHtml,
 } from '../email-deobfuscation';
+import { contactImageOcrEnabled } from '../contact-image-ocr/config';
+import { extractInlineSvgContactsFromHtml } from '../contact-image-ocr/svg-text';
 import { canonicalizeSuppressionValue } from '../suppression-value';
 
 export function companyEmailDomain(email: string, companyDomain: string): string | null {
@@ -36,7 +38,9 @@ export function collectWebsitePersonalEmails(
   const visible = extractPublicContacts([{ url, text }], 80)
     .filter((contact) => contact.type === 'email').map((contact) => contact.value);
   const linked = html ? websiteHtmlEmailLinks(html, companyDomain) : [];
-  return [...new Set([...visible, ...linked, ...extractCfEmails(text, 30), ...decodeObfuscatedEmails(text, 30)])].flatMap((value) => {
+  const svgEmails =
+    html && contactImageOcrEnabled() ? extractInlineSvgContactsFromHtml(html, url).emails : [];
+  return [...new Set([...visible, ...linked, ...svgEmails, ...extractCfEmails(text, 30), ...decodeObfuscatedEmails(text, 30)])].flatMap((value) => {
     const email = cleanEmail(value);
     return email?.kind === 'personal' && !isBusinessRoleMailbox(value) && !isRecruitmentMailbox(value) && companyEmailDomain(email.value, companyDomain)
       ? [email.value] : [];

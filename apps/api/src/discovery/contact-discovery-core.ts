@@ -1,8 +1,25 @@
 import { observationDomain, recordAcquisitionDeadline, withAcquisitionTarget } from "../runtime/acquisition-call-observation";
 import { ContactSourceClock } from '../execution-limits/contact-source-clock';
 import { isActivityCancelledError } from '../temporal/activity-heartbeat';
-import { L2_CONTACT_SOURCE_TIMEOUT_MS, L2_CONTACT_SOURCE_WALL_MS } from '../execution-limits/execution-envelope';
+import {
+  L2_CONTACT_SOURCE_TIMEOUT_MS,
+  L2_CONTACT_SOURCE_WALL_MS,
+  MAX_ENRICH_VERIFICATION_CALLS_PER_ADDRESS,
+} from '../execution-limits/execution-envelope';
 import { appendRunEvent } from './run2/run-events';
+import {
+  COMPANY_IMAGE_OCR_EVIDENCE_FIELD,
+  contactImageOcrEnabled,
+  type ContactImageEmailVerifier,
+} from './contact-image-ocr';
+import { evaluateEmailGate } from './compliance/email-verification-gate';
+import { checkProviderGates } from '../enrichment/provider-gates';
+import {
+  gateConfiguredCatchAllResolver,
+  resolveConfiguredVerificationProviders,
+} from '../enrichment/verification/provider-pool';
+import { runVerificationWaterfall } from '../enrichment/verification/verification-waterfall';
+import type { EmailVerificationProvider } from '../enrichment/verification/email-verification-provider';
 import {
   directoryContactRecords,
   directoryLegacyMailboxEnabled,
@@ -23,7 +40,12 @@ import { DiscoveryProviderRegistry } from './provider.registry';
 import { persistDiscoveredContacts } from './contact-persist';
 import { loadEmailDerivedNamePendingContactIds } from './contact-name-review';
 import { assertContactDiscoveryAdapterFanout, assertContactDiscoveryResultBound } from './email-guess-targets';
-import { ContactDiscoveryContext, LawfulBasis, ProviderContactRecord } from './provider-contract';
+import {
+  ContactDiscoveryContext,
+  type EmailVerificationAdapter,
+  LawfulBasis,
+  ProviderContactRecord,
+} from './provider-contract';
 import { canonicalizeSuppressionValue, canonicalizeSuppressionValues, companyMatchesSuppression } from './suppression-value';
 import { upsertCompanyContactChannels, type CompanyChannelInput } from './company-contact-channel';
 import { backfillCompanyCountryFromChannels } from './jurisdiction-resolver';
@@ -59,6 +81,7 @@ const CONTACT_DISCOVERY_RECEIPT_PRODUCERS = Object.freeze([
   'social.fetch',
   'searxng.search',
   'http.get',
+  'smtp.rcpt_probe',
 ] as const);
 type ContactDiscoveryReceiptProducer = (typeof CONTACT_DISCOVERY_RECEIPT_PRODUCERS)[number];
 
@@ -216,6 +239,48 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
         companyId: input.company.id,
         channels,
       });
+      const ocrChannels = channels.filter((channel) => channel.ocrEvidence !== undefined);
+      const feDelegate = (tx as { fieldEvidence?: { create?: unknown; findFirst?: unknown } }).fieldEvidence;
+      if (ocrChannels.length > 0 && typeof feDelegate?.create === 'function') {
+        for (const channel of ocrChannels) {
+          const ocrEvidence = channel.ocrEvidence!;
+          const evidenceValue = {
+            ...ocrEvidence,
+            channel: channel.channel,
+            value: channel.value,
+            ...(channel.emailType ? { email_type: channel.emailType } : {}),
+          } as unknown as Prisma.InputJsonValue;
+          const existing =
+            typeof feDelegate.findFirst === 'function'
+              ? await tx.fieldEvidence.findFirst({
+                  where: {
+                    workspaceId: input.workspaceId,
+                    entityType: 'company',
+                    entityId: input.company.id,
+                    field: COMPANY_IMAGE_OCR_EVIDENCE_FIELD,
+                    value: { equals: evidenceValue },
+                  },
+                  select: { id: true },
+                })
+              : null;
+          if (!existing) {
+            await tx.fieldEvidence.create({
+              data: {
+                workspaceId: input.workspaceId,
+                entityType: 'company',
+                entityId: input.company.id,
+                field: COMPANY_IMAGE_OCR_EVIDENCE_FIELD,
+                value: evidenceValue,
+                providerKey: input.adapterKey,
+                license: 'public',
+                ...(channel.sourceUrl ? { sourceUrl: channel.sourceUrl } : {}),
+                allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
+                dataClass: channel.channel === 'email' ? 'amber' : 'green',
+              },
+            });
+          }
+        }
+      }
       if (!input.company.country) {
         await backfillCompanyCountryFromChannels(tx, {
           workspaceId: input.workspaceId,
@@ -388,10 +453,46 @@ async function discoverCompanyContacts(
           targetRoles: extractTargetRolesFromIcp(activeIcp),
         };
       }
+      let imageOcrVerifyDeps: {
+        suppressedDomains: Set<string>;
+        smtpVerifier?: EmailVerificationAdapter;
+        externalVerifiers: EmailVerificationProvider[];
+        catchAllResolver: EmailVerificationProvider | null;
+      } | undefined;
       if (company.domain && adapters.some(adapter => adapter.key === 'public_web')) {
         sellerCtx.cachedPages = await listContactEvidencePages(tx, input.workspaceId, company.id, company.domain);
+        if (contactImageOcrEnabled()) {
+          const suppressedDomains = canonicalizeSuppressionValues(
+            'domain',
+            companySuppressions.filter((row) => row.type === 'domain').map((row) => row.value),
+          );
+          const routedVerifiers =
+            typeof deps.providers.routeEmailVerification === 'function'
+              ? await deps.providers.routeEmailVerification(tx as never)
+              : [];
+          const smtpVerifier = routedVerifiers.find((v) => v.key === 'smtp_self');
+          const externalVerifiers: EmailVerificationProvider[] = [];
+          let catchAllResolver: EmailVerificationProvider | null = null;
+          const gatePrisma = tx as unknown as Parameters<typeof checkProviderGates>[0];
+          if (
+            typeof gatePrisma.dataProvider?.findUnique === 'function' &&
+            typeof gatePrisma.sourcePolicy?.findUnique === 'function'
+          ) {
+            for (const provider of resolveConfiguredVerificationProviders()) {
+              const gate = await checkProviderGates(gatePrisma, provider).catch(() => ({ ok: false }));
+              if (gate.ok) externalVerifiers.push(provider);
+            }
+            catchAllResolver = await gateConfiguredCatchAllResolver(gatePrisma).catch(() => null);
+          }
+          imageOcrVerifyDeps = {
+            suppressedDomains,
+            smtpVerifier,
+            externalVerifiers,
+            catchAllResolver,
+          };
+        }
       }
-      return { company, adapters, suppressedEmails, sellerCtx };
+      return { company, adapters, suppressedEmails, sellerCtx, imageOcrVerifyDeps };
     });
 
     // 事务外 fan-out：遍历全部 enabled 的联系人 adapter（decision_maker/public_web/companies_house…）。
@@ -432,6 +533,28 @@ async function discoverCompanyContacts(
         }
         signal?.throwIfAborted();
         const durableReceipts: AdapterResult['durableReceipts'] = [];
+        const onDurableReceipt = (producerId: string, receipt: DurableExecutionReceipt) => {
+          if (!contactReceiptProducer(producerId)) throw new ExecutionControlError('DOMAIN_ACK_CONSUMER_BINDING_MISSING');
+          durableReceipts.push({ producerId, receipt });
+        };
+        const adapterSellerCtx: ContactDiscoveryContext =
+          adapter.key === 'public_web' && contactImageOcrEnabled() && loaded.imageOcrVerifyDeps
+            ? {
+                ...loaded.sellerCtx,
+                imageOcrEmailVerifier: createCompanyImageOcrEmailVerifier({
+                  workspaceId,
+                  runId: operationId,
+                  lawfulBasis: input.lawfulBasis,
+                  suppressedEmails: loaded.suppressedEmails,
+                  suppressedDomains: loaded.imageOcrVerifyDeps.suppressedDomains,
+                  authorizeExternalAction,
+                  onDurableReceipt,
+                  smtpVerifier: loaded.imageOcrVerifyDeps.smtpVerifier,
+                  externalVerifiers: loaded.imageOcrVerifyDeps.externalVerifiers,
+                  catchAllResolver: loaded.imageOcrVerifyDeps.catchAllResolver,
+                }),
+              }
+            : loaded.sellerCtx;
         const discover = () => adapter.discoverContacts(
           {
             name: loaded.company.name,
@@ -444,13 +567,10 @@ async function discoverCompanyContacts(
             workspaceId, runId: operationId, correlationId: input.companyId, lawfulBasis: input.lawfulBasis,
             signal,
             authorizeExternalAction,
-            onDurableReceipt: (producerId, receipt) => {
-              if (!contactReceiptProducer(producerId)) throw new ExecutionControlError('DOMAIN_ACK_CONSUMER_BINDING_MISSING');
-              durableReceipts.push({ producerId, receipt });
-            },
+            onDurableReceipt,
             artifactSubject: { subjectType: 'company', subjectId: input.companyId },
           },
-          loaded.sellerCtx,
+          adapterSellerCtx,
         );
         const result = await withAcquisitionTarget(
           { source: adapter.key, domain: observationDomain(loaded.company.domain) },
@@ -662,3 +782,85 @@ async function discoverCompanyContacts(
     });
     return persisted;
   }
+
+/**
+ * 为图片 OCR 邮箱候选构造受治理的邮箱验证器（仅返回 VALID 才准入库）：
+ *  - 先过禁联（邮箱/域）与 GDPR 合规门（人名邮箱需显式 lawfulBasis，不传 allowPersonalWithoutBasis）；
+ *  - 优先复用已过 `data_provider`/`source_policy` 门的验证瀑布（MillionVerifier / Emailable / ZeroBounce + Truelist），
+ *    否则复用经 ToolBroker 治理的 `smtp_self` 验证器；均不可用时 fail-closed 返回 RISKY（绝不绕过或谎报 VALID）。
+ */
+function createCompanyImageOcrEmailVerifier(args: {
+  workspaceId: string;
+  runId: string;
+  lawfulBasis: LawfulBasis;
+  suppressedEmails: Set<string>;
+  suppressedDomains: Set<string>;
+  authorizeExternalAction: () => Promise<boolean>;
+  onDurableReceipt: (producerId: string, receipt: DurableExecutionReceipt) => void;
+  smtpVerifier?: EmailVerificationAdapter;
+  externalVerifiers: EmailVerificationProvider[];
+  catchAllResolver: EmailVerificationProvider | null;
+}): ContactImageEmailVerifier {
+  return async (email: string) => {
+    const normalized = canonicalizeSuppressionValue('email', email);
+    const domain = normalized ? canonicalizeSuppressionValue('domain', normalized.split('@')[1]) : null;
+    const suppressed =
+      !normalized ||
+      args.suppressedEmails.has(normalized) ||
+      Boolean(domain && args.suppressedDomains.has(domain));
+    const gate = evaluateEmailGate({
+      email: normalized ?? email,
+      lawfulBasis: args.lawfulBasis,
+      suppressed,
+      policy: { allowPersonalWithoutBasis: false },
+    });
+    if (!gate.allowed) {
+      return { status: 'BLOCKED', providerKey: 'compliance_gate', detail: gate.reason };
+    }
+    if (gate.kind === 'invalid') {
+      return { status: 'INVALID', providerKey: 'syntax', detail: gate.reason };
+    }
+    if (!(await args.authorizeExternalAction())) {
+      return { status: 'BLOCKED', providerKey: 'compliance_gate', detail: 'suppression_action_gate' };
+    }
+
+    if (args.externalVerifiers.length > 0) {
+      const outcome = await runVerificationWaterfall({
+        email: normalized!,
+        providers: args.externalVerifiers,
+        catchAllResolver: args.catchAllResolver,
+        workspaceId: args.workspaceId,
+        runId: args.runId,
+        authorizeExternalAction: args.authorizeExternalAction,
+        maxCalls: MAX_ENRICH_VERIFICATION_CALLS_PER_ADDRESS,
+      });
+      const providerKey = outcome.steps.map((step) => step.providerKey).join('+') || 'verification_waterfall';
+      if (outcome.resolved.state === 'VALID') {
+        return { status: 'VALID', providerKey, detail: outcome.resolved.reason };
+      }
+      if (outcome.resolved.state === 'INVALID') {
+        return { status: 'INVALID', providerKey, detail: outcome.resolved.reason };
+      }
+      return { status: 'RISKY', providerKey, detail: outcome.resolved.reason };
+    }
+
+    if (args.smtpVerifier) {
+      const verdict = await args.smtpVerifier.verifyEmail(normalized!, {
+        workspaceId: args.workspaceId,
+        runId: args.runId,
+        kind: gate.kind,
+        lawfulBasis: gate.lawfulBasis ?? args.lawfulBasis,
+        suppressed: false,
+        authorizeExternalAction: args.authorizeExternalAction,
+        onDurableReceipt: args.onDurableReceipt,
+      });
+      return {
+        status: verdict.status,
+        providerKey: args.smtpVerifier.key,
+        detail: verdict.detail,
+      };
+    }
+
+    return { status: 'RISKY', providerKey: 'none', detail: 'no_email_verifier_enabled' };
+  };
+}
