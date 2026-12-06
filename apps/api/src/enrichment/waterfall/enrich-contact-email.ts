@@ -77,7 +77,7 @@ export interface EnrichContactInput {
   fullName: string;
   /** 已归一、无 www 的公司域（小写）。 */
   domain: string;
-  /** 可选：公司国家 ISO2（EU/UK 具名邮箱入库时触发 GDPR Art.14 30 天通知排期）。 */
+  /** 可选：公司国家 ISO2。 */
   country?: string | null;
   /** 可选：同公司已有 VALID 个人邮箱样本，用于 Step 0 零成本模式推断。 */
   knownCompanyEmailSamples?: readonly KnownEmailSample[];

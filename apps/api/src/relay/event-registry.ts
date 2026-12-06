@@ -39,6 +39,12 @@ export const INTEGRATION_EVENTS: ReadonlySet<string> = new Set([
   'SanctionsListStale', // ch08 §3.1.12：制裁名单陈旧告警（审计/运营可见；无 PII）
 ]);
 
+/** 已退役命令/事件（2026-12-07 合规精简）：不进入分发或交付，由 relay 停靠并记录明确的退役原因。 */
+export const RETIRED_OUTBOX_EVENTS: ReadonlySet<string> = new Set([
+  'DeletionRequested',
+  'DeletionCompleted',
+]);
+
 /** pull sink：SaaS 主动 GET /events + POST /events/ack。 */
 export const PULL_SINK = 'saas';
 /** push sink：SAAS_WEBHOOK_URL 配置时启用（重试 + 退避 + DLQ）。 */

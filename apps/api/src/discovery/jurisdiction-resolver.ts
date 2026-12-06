@@ -125,7 +125,7 @@ export function resolveCompanyJurisdiction(
 }
 
 /**
- * GDPR Art.14 保守 Fail-Closed 兜底：
+ * 保守 EU/UK 法域兜底（供社交主页等外部路径判定是否落入欧洲法域，不再用于 GDPR Art.14 排期）：
  * 当公司 `country` 仍无法确定单国 ISO 时，仅在存在明确欧洲法域信号时返回 `'EU'` 或 `'UK'`：
  *  1) 域名后缀为 `.eu`；
  *  2) 企业法定名称命中多国欧盟/DACH 专属后缀（如 `Centroplan GmbH`）；

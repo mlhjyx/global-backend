@@ -52,6 +52,7 @@ import {
   INTEGRATION_EVENTS,
   INTERNAL_COMMANDS,
   PULL_SINK,
+  RETIRED_OUTBOX_EVENTS,
   WEBHOOK_SINK,
   toEnvelope,
   validateIntegrationEvent,
@@ -575,7 +576,7 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
       }
       return;
     }
-    // 未注册类型：停靠（不标 published——那是假发布；不留在轮询里——那是毒化）。
+    // 已退役或未注册类型：停靠（不标 published——那是假发布；不留在轮询里——那是毒化）。
     try {
       await db.outboxEvent.update({
         where: { id: ev.id },
@@ -583,6 +584,13 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
       });
     } catch (err) {
       this.logger.error(`failed to park event ${ev.eventId}: ${String(err)}`);
+      return;
+    }
+    if (RETIRED_OUTBOX_EVENTS.has(ev.eventType)) {
+      this.logger.warn(
+        `RETIRED event type '${ev.eventType}' (event ${ev.eventId}) — parked. ` +
+          `已退役，2026-12-07 合规精简，不再分发或投递。`,
+      );
       return;
     }
     this.logger.error(
