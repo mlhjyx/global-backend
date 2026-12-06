@@ -121,4 +121,4 @@ API、客户 Worker 和 Relay 各自向 `runtime_process_lease` 写心跳租约�
 
 ### 个人级合规精简（2026-12-07）
 
-联系人与公司级个人擦除流程（`DeletionRequested` / `DeletionCompleted` / `deletion_binding_review`）、GDPR Art.14 通知排期与 LIA 记录、`suppression_record.type = 'contact_key'` 按人屏蔽以及平台级个人墓碑 `platform_contact_tombstone` / `platform_contact_erasure_key` 已停止读写。`deletionWorkflow` 仅继续处理内部卖家文档清理（`SellerDocumentCleanupRequested` / `subjectType = 'seller_document'`）。历史旧表暂保留结构，待后续单独迁移清理。
+联系人与公司级个人擦除流程（`DeletionRequested` / `DeletionCompleted` / `deletion_binding_review`）、GDPR Art.14 通知排期与 LIA 记录、`suppression_record.type = 'contact_key'` 按人屏蔽以及平台级个人墓碑写入（`erasePlatformContacts`）已移除。`trade_fair` 的 `source_entity_contact` 收录与 `CONTACT_CHANGED` 变更检测保持原样，彻底解耦 `put_source_entity_contact_v1` 对 `platform_contact_tombstone` / `platform_contact_erasure_key` 的数据库依赖留待后续前向迁移评估。`deletionWorkflow` 仅继续处理内部卖家文档清理（`SellerDocumentCleanupRequested` / `subjectType = 'seller_document'`）。历史旧表暂保留结构，待后续单独迁移清理。

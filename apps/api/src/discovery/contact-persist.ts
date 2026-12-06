@@ -23,6 +23,10 @@ import {
 } from './contact-point-verification-state';
 import { upsertObservedContactPoint } from './contact-point-writer';
 import { directoryMemberContactAddressEnabled } from './directory-card-evidence';
+import {
+  backfillCompanyCountryFromChannels,
+  resolveCompanyJurisdiction,
+} from './jurisdiction-resolver';
 
 /** field_evidence 的 email 值分级：职能邮箱 amber（ePrivacy），人名邮箱 red（GDPR Art.4）。 */
 function emailDataClass(email: string): 'amber' | 'red' {
@@ -130,6 +134,7 @@ export async function persistDiscoveredContacts(
   );
 
   const people = await loadCompanyPeople(tx, args.workspaceId, args.company.id);
+  let countryBackfillChecked = false;
   for (const candidate of args.contacts) {
     const title = cleanDiscoveredContactTitle(candidate.title, candidate.fullName);
     if (title?.toLowerCase() === GENERIC_CONTACT_TITLE) {
@@ -304,6 +309,7 @@ export async function persistDiscoveredContacts(
     const inferred = !email && (!ambiguous || !!rosterTarget) && c.inferredEmail && args.lawfulBasis
       ? canonicalizeSuppressionValue('email', c.inferredEmail) : null;
     const inferredDomain = inferred ? canonicalizeSuppressionValue('domain', inferred.split('@')[1]) : null;
+    let storedInference: string | undefined;
     if (inferred && inferredDomain && !effectiveSuppressedEmails.has(inferred) &&
         !suppressedDomains.has(inferredDomain) &&
         !await tx.contactPoint.findFirst({ where: { contactId, type: 'email' }, select: { id: true } })) {
@@ -318,6 +324,34 @@ export async function persistDiscoveredContacts(
         verificationMethod: 'pattern_guess',
         legalBasis: args.lawfulBasis?.basis,
       });
+      storedInference = inferred;
+    }
+    if (!countryBackfillChecked) {
+      const persistedEmail = email ?? storedInference;
+      const emailType = persistedEmail ? classifyContactEmail(persistedEmail).emailType : null;
+      const isPersonalRecord = Boolean(c.personalData) || emailType === 'personal' || emailType === 'other';
+      if (isPersonalRecord) {
+        countryBackfillChecked = true;
+        const directResolved = resolveCompanyJurisdiction({
+          name: locked[0].name,
+          domain: locked[0].domain,
+          country: locked[0].country,
+          attributes: locked[0].attributes,
+        })?.iso;
+        if (!directResolved) {
+          const backfilled = await backfillCompanyCountryFromChannels(tx, {
+            workspaceId: args.workspaceId,
+            company: {
+              id: args.company.id,
+              name: locked[0].name,
+              domain: locked[0].domain,
+              country: locked[0].country,
+              attributes: locked[0].attributes,
+            },
+          });
+          if (backfilled?.iso) locked[0].country = backfilled.iso;
+        }
+      }
     }
     const [updated] = await loadCompanyPeople(tx, args.workspaceId, args.company.id, contactId);
     if (updated) {
