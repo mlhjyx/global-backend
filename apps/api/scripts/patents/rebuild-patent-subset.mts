@@ -13,6 +13,8 @@ import { existsSync, readdirSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { PrismaClient } from '@prisma/client';
 import {
+  DEFAULT_LOAD_BATCH_SIZE,
+  DEFAULT_MAX_BOUNDED_DICT_ID_CACHE,
   loadSnapshotsIntoDatabase,
   resolvePatentImportDatabaseUrl,
   sanitizeExecutedBy,
@@ -26,6 +28,7 @@ export interface RebuildCliArgs {
   readonly snapshotTag: string;
   readonly executedBy: string;
   readonly batchSize: number;
+  readonly dictCacheSize?: number;
   readonly databaseUrlFile: string | null;
   readonly allowPooledPort: boolean;
 }
@@ -69,7 +72,8 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
   let benchmarkSnapshotDir: string | null = null;
   let useLatest = false;
   let executedBy = 'parquet-rebuild-cli';
-  let batchSize = 1_000;
+  let batchSize = DEFAULT_LOAD_BATCH_SIZE;
+  let dictCacheSize = DEFAULT_MAX_BOUNDED_DICT_ID_CACHE;
   let databaseUrlFile: string | null =
     process.env.PATENT_IMPORT_DATABASE_URL_FILE?.trim() || null;
   let allowPooledPort = false;
@@ -81,8 +85,25 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
     else if (arg === '--benchmark-dir') benchmarkSnapshotDir = resolve(argv[++i]!);
     else if (arg === '--latest') useLatest = true;
     else if (arg === '--executed-by') executedBy = argv[++i]!.trim();
-    else if (arg === '--batch-size') batchSize = Number(argv[++i]);
-    else if (arg === '--database-url-file') databaseUrlFile = resolve(argv[++i]!);
+    else if (arg === '--batch-size') {
+      const raw = argv[++i] ?? '';
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed < 50 || parsed > 10_000) {
+        throw new Error(
+          `PATENT_REBUILD_INVALID_BATCH_SIZE: --batch-size must be an integer between 50 and 10000, got "${raw}"`,
+        );
+      }
+      batchSize = parsed;
+    } else if (arg === '--dict-cache-size') {
+      const raw = argv[++i] ?? '';
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 10_000_000) {
+        throw new Error(
+          `PATENT_REBUILD_INVALID_DICT_CACHE_SIZE: --dict-cache-size must be an integer between 1 and 10000000, got "${raw}"`,
+        );
+      }
+      dictCacheSize = parsed;
+    } else if (arg === '--database-url-file') databaseUrlFile = resolve(argv[++i]!);
     else if (arg === '--database-url' || arg.startsWith('--database-url=')) {
       throw new Error(
         'PATENT_DATABASE_URL_CLI_ARG_FORBIDDEN: pass --database-url-file <0600-path> instead of exposing credentials on CLI argv',
@@ -96,7 +117,8 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
   --snapshot-dir <dir>             Explicit kind=full snapshot directory containing publication/citation_edge Parquet & SHA256SUMS
   --snapshots-root <dir>           Root snapshots directory (default: /data/global/patents/snapshots)
   --benchmark-dir <dir>            Permanent 2017-2021 benchmark_anchor snapshot directory override
-  --batch-size <n>                 Rows per DB batch (default: 1000)
+  --batch-size <n>                 Rows per DB batch (default: ${DEFAULT_LOAD_BATCH_SIZE}, range: 50..10000)
+  --dict-cache-size <n>            Max assignee_dict IDs kept in Node memory (default: ${DEFAULT_MAX_BOUNDED_DICT_ID_CACHE}, range: 1..10000000)
   --executed-by <id>               Operator/script identifier (default: parquet-rebuild-cli)`);
       process.exit(0);
     } else {
@@ -132,6 +154,7 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
     snapshotTag: basename(resolvedMainDir),
     executedBy: sanitizeExecutedBy(executedBy),
     batchSize,
+    dictCacheSize,
     databaseUrlFile,
     allowPooledPort,
   };
@@ -174,6 +197,7 @@ export async function executeParquetRebuild(
       maximumBytesBilled: 0n,
       bytesBilled: 0n,
       batchSize: args.batchSize,
+      maxDictIdCacheSize: args.dictCacheSize ?? DEFAULT_MAX_BOUNDED_DICT_ID_CACHE,
     });
   } finally {
     if (ownDb) {

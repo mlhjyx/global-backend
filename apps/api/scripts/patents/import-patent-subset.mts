@@ -28,6 +28,8 @@ import { join, resolve } from 'node:path';
 import { BigQuery, type Table } from '@google-cloud/bigquery';
 import { Prisma, PrismaClient } from '@prisma/client';
 import {
+  DEFAULT_LOAD_BATCH_SIZE,
+  DEFAULT_MAX_BOUNDED_DICT_ID_CACHE,
   closeStaleRunningSyncRuns,
   exportStratifiedAssigneeSample,
   loadSnapshotsIntoDatabase,
@@ -74,6 +76,8 @@ export interface ImportCliArgs {
   readonly executedBy: string;
   readonly exportSamplePath: string | null;
   readonly allowPooledPort: boolean;
+  readonly batchSize?: number;
+  readonly dictCacheSize?: number;
 }
 
 function todayYyyymmddUtc(now: Date = new Date()): number {
@@ -137,6 +141,8 @@ export function parseImportArgs(argv: ReadonlyArray<string>): ImportCliArgs {
   let executedBy = 'coordinator-root-cli';
   let exportSamplePath: string | null = null;
   let allowPooledPort = false;
+  let batchSize = DEFAULT_LOAD_BATCH_SIZE;
+  let dictCacheSize = DEFAULT_MAX_BOUNDED_DICT_ID_CACHE;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -173,7 +179,25 @@ export function parseImportArgs(argv: ReadonlyArray<string>): ImportCliArgs {
       );
     } else if (arg === '--executed-by') executedBy = argv[++i]!.trim();
     else if (arg === '--export-assignee-sample') exportSamplePath = resolve(argv[++i]!);
-    else if (arg === '--allow-pooled-port') allowPooledPort = true;
+    else if (arg === '--batch-size') {
+      const raw = argv[++i] ?? '';
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed < 50 || parsed > 10_000) {
+        throw new Error(
+          `PATENT_IMPORT_INVALID_BATCH_SIZE: --batch-size must be an integer between 50 and 10000, got "${raw}"`,
+        );
+      }
+      batchSize = parsed;
+    } else if (arg === '--dict-cache-size') {
+      const raw = argv[++i] ?? '';
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 10_000_000) {
+        throw new Error(
+          `PATENT_IMPORT_INVALID_DICT_CACHE_SIZE: --dict-cache-size must be an integer between 1 and 10000000, got "${raw}"`,
+        );
+      }
+      dictCacheSize = parsed;
+    } else if (arg === '--allow-pooled-port') allowPooledPort = true;
     else if (arg === '--help' || arg === '-h') {
       console.log(`Usage: <node22.23.4+> --import tsx apps/api/scripts/patents/import-patent-subset.mts [options]
   (Run inside an isolated checkout at the verified commit with frozen dependencies installed)
@@ -190,6 +214,8 @@ export function parseImportArgs(argv: ReadonlyArray<string>): ImportCliArgs {
   --skip-benchmark-anchor             Skip 2017-2021 benchmark_anchor job
   --project-id <id>                   Google Cloud project ID override
   --destination-dataset <dataset>     Optional BigQuery dataset (must have defaultTableExpirationMs <= 7200000) for >10 GB results
+  --batch-size <n>                    Rows per DB batch (default: ${DEFAULT_LOAD_BATCH_SIZE}, range: 50..10000)
+  --dict-cache-size <n>               Max assignee_dict IDs kept in Node memory (default: ${DEFAULT_MAX_BOUNDED_DICT_ID_CACHE}, range: 1..10000000)
   --executed-by <id>                  Machine/operator identifier matching ^[a-z0-9_.:-]{1,64}$
   --export-assignee-sample <path>     Export 200 stratified real assignees JSONL after DB load`);
       process.exit(0);
@@ -226,6 +252,8 @@ export function parseImportArgs(argv: ReadonlyArray<string>): ImportCliArgs {
     executedBy: sanitizeExecutedBy(executedBy),
     exportSamplePath,
     allowPooledPort,
+    batchSize,
+    dictCacheSize,
   };
 }
 
@@ -1260,6 +1288,8 @@ export async function executeControlledPatentImport(
       notes: `loaded from verified local Parquet snapshot; BigQuery bytes booked on per-target sync_run rows`,
       watermarkFromDate: fromDate,
       watermarkToDate: args.toDate,
+      batchSize: args.batchSize ?? DEFAULT_LOAD_BATCH_SIZE,
+      maxDictIdCacheSize: args.dictCacheSize ?? DEFAULT_MAX_BOUNDED_DICT_ID_CACHE,
     });
 
     if (args.exportSamplePath) {
