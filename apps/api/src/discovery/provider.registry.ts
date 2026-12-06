@@ -25,7 +25,6 @@ import { DecisionMakerContactAdapter } from './providers/decision-maker.provider
 import { SocialPresenceContactAdapter } from './providers/social-presence.provider';
 import { CompaniesHouseContactProvider } from './providers/companies-house.provider';
 import { InpiRneContactProvider } from './providers/inpi-rne.provider';
-import { GooglePatentsInventorProvider } from './providers/bigquery-patents.provider';
 import { GleifEnrichmentProvider } from './providers/gleif.provider';
 import { ViesEnrichmentProvider } from './providers/vies.provider';
 import { WikidataEnrichmentProvider } from './providers/wikidata-enrich.provider';
@@ -34,7 +33,6 @@ import { StructuredHarvestProvider } from './providers/structured-harvest.provid
 import { SelfHostedEmailVerifier } from './providers/email-verify.provider';
 import { ModelGateway } from '../model-gateway/model-gateway';
 import type { ExecutionBroker } from '../tools/tool-contract';
-import { readPatentCache, enqueuePatentLookup } from '../adapters/patent-inventor-cache';
 import type { RuntimeTelemetry } from '../model-runtime/types';
 import providerSourceClassManifest from './provider-source-classes.json';
 import {
@@ -78,17 +76,7 @@ export class DiscoveryProviderRegistry {
     runtimeTelemetry?: RuntimeTelemetry;
   }) {
     const broker = deps?.broker;
-    // 专利缓存读/攒集队列 enqueue 闭包（绑 app_user prisma；平台表无 RLS）——仅当注入 prisma 时可用
-    // （seed-only 构造无 prisma → cache 模式降级空，direct 仍走 broker）。读缓存零 egress、不经 broker。
     const prisma = deps?.prisma;
-    const patentCacheReader = prisma
-      ? (companyName: string, opts: { fromYear: number; toYear: number }) => readPatentCache(prisma, companyName, opts)
-      : undefined;
-    const patentEnqueue = prisma
-      ? async (companyName: string, country?: string): Promise<void> => {
-          await enqueuePatentLookup(prisma, { companyName, country });
-        }
-      : undefined;
     // 自建邮箱验证**排 emailVerifiers 首位**：verifyContactPoint 只用 adapters[0]，必须在
     // public_web(仅 MX→RISKY) 之前，否则新 SMTP RCPT/catch-all 逻辑永不执行。不依赖 gateway。
     // 诚实上限：Gmail/M365/catch-all/端口25不可达/catch-all未证伪 一律 RISKY，绝不谎报 VALID。
@@ -196,12 +184,6 @@ export class DiscoveryProviderRegistry {
     // 不依赖 gateway（结构化 API，无 LLM）；FR 门外/无 broker 时 fail-safe 返空（天然 no-op）。
     // dirigeant 无 person id → 走 resolvePersonIdentity Tier 2/3 归一名并（同 EPO，非 Tier 0）。
     this.contacts.push(new InpiRneContactProvider({ broker }));
-    // BigQuery Google Patents 发明人发现（待办 3 · 替代被封 EPO OPS；官方 BigQuery 公共数据集）——contact_discovery 类。
-    // 不依赖 gateway（结构化查询，无 LLM）；无 broker/无 SA key/低置信对齐时 fail-safe 返空（天然 no-op）。
-    // 发明人无稳定 person id → 走 resolvePersonIdentity Tier 2/3 归一名并（同 EPO/INPI，非 Tier 0，见设计 §3）。
-    // scale-safe：PATENT_SOURCE_MODE=cache 时走 cacheReader（读 postgres 缓存，零 BQ 字节）+ miss enqueue；
-    // =direct 走 broker（逐公司 BQ，仅 verify/调试，§8.8）；=off（默认）返空。缓存刷新由第 5 个 Temporal Schedule 驱动。
-    this.contacts.push(new GooglePatentsInventorProvider({ broker, cacheReader: patentCacheReader, enqueue: patentEnqueue }));
     // 富集源（对已归一公司补结构化事实）——互补并跑，均为零成本开放官方 API：
     //  wikidata = 商业事实（行业/产品/财务/官网）；gleif = 法律身份（LEI/法人形式/母子关系）；
     //  vies = 欧盟官方免费 VIES 税号核验（仅法人 VAT 身份，回执与入库剥离街道地址）。
@@ -810,22 +792,19 @@ export class DiscoveryProviderRegistry {
         },
       });
     }
-    // BigQuery Google Patents 发明人发现（待办 3 · 替代被封 EPO OPS）——官方 BigQuery 公共数据集查询。costPerCallCents=0。
-    // **默认 DISABLED**：SQL 解析目前仅对合成 fixture 校准过，真库真 BigQuery 未跑（需 GCP 服务账号 key）。
-    // 待 `scripts/verify-google-patents.mts` 真测通过后由 ops 手动/reseed 翻 ENABLED（`update:{}` 不覆盖手动改）。
-    // verify 脚本直接 new Provider 跑、不经路由，故 DISABLED 不挡真测；DISABLED 时生产 fan-out 不路由本源（无静默错采）。
+    // 旧 Google Patents 发明人联系人源已退役下线（P0 PR-1，2026-12-06）：保留目录行且强制置为 DISABLED，
+    // 以兼容只读平台目录校验与运营台历史停运展示，不再挂载到 DiscoveryProviderRegistry.contacts。
     await db.dataProvider.upsert({
       where: { key: 'google_patents' },
-      update: {},
+      update: { status: 'DISABLED' },
       create: { key: 'google_patents', class: 'contact_discovery', status: 'DISABLED', costPerCallCents: 0 },
     });
-    // 合规注册：官方 BigQuery 公共数据集（非爬，平台合约轨干净）；personalData=true —— inventors 是具名发明人（GDPR）。
-    // CC BY 4.0 绿事实可商用**但署名是 license 义务**（确切文案 2026-11-03 已核实，见 plans/2026-11-03-google-patents-enablement-lia.md）；
-    // 数据最小化（只 name，无 residence/国籍）在 adapter 层强制；成本护栏 maximumBytesBilled 硬顶护 1TB/月免费额度。
     if (db.sourcePolicy) {
+      const googlePatentsPolicyNotes =
+        'BigQuery Google Patents Public Data（bigquery.googleapis.com；patents-public-data.patents.publications，IFI CLAIMS 谐调，CC BY 4.0 署名义务）。旧发明人联系人源与 google_patents.search 工具已在 P0 PR-1 退役下线（data_provider.google_patents=DISABLED）；企业级专利著录项与引证子集仅走受控离线抽取（零自然人姓名与私人住址）。';
       await db.sourcePolicy.upsert({
         where: { domain: 'bigquery.googleapis.com' },
-        update: {},
+        update: { personalData: false, notes: googlePatentsPolicyNotes },
         create: {
           domain: 'bigquery.googleapis.com',
           sourceType: 'patent_registry',
@@ -833,11 +812,10 @@ export class DiscoveryProviderRegistry {
           reviewStatus: 'APPROVED',
           robotsStatus: 'ALLOWS',
           termsStatus: 'REVIEWED_OK',
-          personalData: true,
+          personalData: false,
           allowedPurpose: ['discovery', 'enrichment'],
           retentionDays: 365,
-          notes:
-            'BigQuery Google Patents Public Data（bigquery.googleapis.com；patents-public-data.patents.publications，IFI CLAIMS 谐调）。服务账号鉴权 + maximumBytesBilled 成本护栏（护 1TB/月免费额度）。CC BY 4.0 绿事实可商用但署名义务（文案 2026-11-03 已核实："Google Patents Public Data" by IFI CLAIMS Patent Services and Google, CC BY 4.0）；发明人 = 🔴 具名个人（GDPR），数据最小化（只 name，不摄 residence/国籍），触达前过 lawful-basis 门。scale-safe #89：逐公司查改走 postgres scoped 缓存（patent_inventor_cache）——一次共享大扫落库、逐公司零 BQ 字节读；缓存 inventorName 列级 encryptPii 落盘 + 盲键 inventorNameKey，TTL≤180d（严于 retentionDays）到期/出窗自动清理，Art.17 擦除按盲键扫描面命中删。§8.8 用途门刷新侧自守（SUSPENDED→DENIED 不扫）。🔴 翻 ENABLED（缓存把 lawful-basis 门前 PII 静态化多一存储面）须用户先签 LIA/DPIA——在此之前 data_provider.google_patents=DISABLED 且 PATENT_SOURCE_MODE=off。',
+          notes: googlePatentsPolicyNotes,
         },
       });
     }
