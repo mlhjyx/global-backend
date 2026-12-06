@@ -1,4 +1,3 @@
-import { heldMailboxValues } from '../compliance/binding-review-holds';
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { createHash } from 'node:crypto';
@@ -137,7 +136,7 @@ export class ContactEligibilityService {
       }
     }
     const ciphertexts = [...ciphertextToEmail.keys()];
-    const [rows, held] = await this.prisma.withWorkspace(workspaceId, (tx) => Promise.all([
+    const rows = await this.prisma.withWorkspace(workspaceId, (tx) =>
       tx.$queryRaw<
         Array<{
           id: string;
@@ -160,8 +159,7 @@ export class ContactEligibilityService {
         LEFT JOIN canonical_contact cc ON cc.id = cp.contact_id
         LEFT JOIN canonical_company co ON co.id = cc.company_id
         WHERE cp.type = 'email' AND cp.value IN (${Prisma.join(ciphertexts)})`,
-      heldMailboxValues(tx,workspaceId,ciphertexts),
-    ]));
+    );
     const strongest = new Map<
       string,
       {
@@ -175,7 +173,7 @@ export class ContactEligibilityService {
     >();
     for (const row of rows) {
       const email = ciphertextToEmail.get(row.value);
-      if (!email || held.has(row.value)) continue; // 理论不可达：查询按密文集过滤
+      if (!email) continue; // 理论不可达：查询按密文集过滤
       const state = row.verification_state as EmailVerificationState;
       const existing = strongest.get(email);
       if (!existing || STATE_RANK[state] > STATE_RANK[existing.state]) {

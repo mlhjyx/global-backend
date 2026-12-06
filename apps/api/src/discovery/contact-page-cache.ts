@@ -1,6 +1,10 @@
 import type { Prisma } from '@prisma/client';
 import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
 import { isDirectoryFallbackBlockedHost } from './source-policy-scope';
+import {
+  companyHasMaterializedDirectoryCardDetail,
+  directoryLegacyMailboxEnabled,
+} from './directory-mailbox-evidence';
 
 export async function listContactEvidencePages(tx: Prisma.TransactionClient, workspaceId: string, companyId: string, domain: string) {
   const host = domain.toLowerCase().replace(/^www\./u, '');
@@ -12,8 +16,12 @@ export async function listContactEvidencePages(tx: Prisma.TransactionClient, wor
       AND (starts_with(url, ${'https://' + host + '/'}) OR starts_with(url, ${'https://www.' + host + '/'}))
     GROUP BY url ORDER BY max(fetched_at) DESC, url LIMIT 16`;
   const companyPages = cached.map(row => row.url).filter(url => isCompanyWebsitePageUrl(url, host));
+  if (!directoryLegacyMailboxEnabled()) return { companyPages, directoryPages: [] };
   const directoryProvider = await tx.dataProvider.findUnique({ where: { key: 'directory' }, select: { status: true } });
   if (directoryProvider?.status !== 'ENABLED') return { companyPages, directoryPages: [] };
+  if (await companyHasMaterializedDirectoryCardDetail(tx, workspaceId, companyId)) {
+    return { companyPages, directoryPages: [] };
+  }
   const linked = await tx.$queryRaw<{url: string}[]>`
     SELECT DISTINCT cache.url FROM identity_link i
     JOIN raw_source_record r ON r.workspace_id = i.workspace_id AND r.id = i.raw_record_id

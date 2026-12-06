@@ -6,7 +6,6 @@ import { PublicHttpScope } from '../adapters/public-http-pool';
 import { canonicalPageUrl, evidenceRenderEnabled, RENDER_REASON } from '../adapters/static-page-evidence';
 import { snippetBusinessTerms } from '../discovery/streaming/search-summary';
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
-import { cfRenderEmailGuard } from '../discovery/impressum/cf-render-email-guard';
 import { captureCompanyContactNavigation } from '../adapters/company-contact-navigation';
 import { COMPANY_NAVIGATION_RECIPE, SELLER_WEBSITE_NAVIGATION_RECIPE } from '../adapters/company-navigation';
 import { PAGE_EVIDENCE_PARSER_VERSION, publicEvidenceSourceUrl } from '../adapters/page-evidence-blocks';
@@ -573,15 +572,6 @@ function httpFirstCrawlResult(input: Crawl4aiFetchInput, page: HttpFirstPage, ca
   };
 }
 
-/** Host only: crawl logs never carry paths, queries or page content. */
-function hostForLog(url: string): string {
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return "invalid-url";
-  }
-}
-
 export function createCrawl4aiFetchTool(
   dependencies: Crawl4aiFetchToolDependencies = { crawlUrl, isAllowedByRobots },
 ): Tool<Crawl4aiFetchInput, Crawl4aiFetchOutput> {
@@ -757,9 +747,6 @@ export function createCrawl4aiFetchTool(
       }
       // Static evidence and explicit denials are terminal. Only an admitted JS shell may render.
       const exact = input.exactHtml === true;
-      // C1b: the raw HTML seen by HTTP-first is the baseline for Cloudflare-obfuscated addresses
-      // that the browser fallback would otherwise surface in plain form.
-      let rawHtmlBaseline: string | undefined;
       let directoryListing: DirectoryListingEvidence | undefined;
       const hasListingCards = () => Boolean(directoryListing?.cards.length);
       const inspectListing: HttpFirstOptions['inspectDocument'] = directoryPage?.onListing
@@ -821,7 +808,6 @@ export function createCrawl4aiFetchTool(
             },
           },
           ...(cache ? { cache } : {}),
-          onRawHtml: (html: string) => { rawHtmlBaseline = html; },
         }, httpFirst).catch((error: unknown) => {
           if (error instanceof PdfNotRenderableError) {
             pdfNotRenderable = true;
@@ -886,8 +872,7 @@ export function createCrawl4aiFetchTool(
           throw error;
         }
         if (canonicalPageUrl(rendered.url) !== canonicalPageUrl(renderUrl)) return emptyCrawl4aiFetchResult(input.url);
-        const html = cfRenderEmailGuard(rawHtmlBaseline)?.apply(rendered.html, new Set()) ?? rendered.html;
-        const page = extractHttpFirstPageFromHtml(html, renderUrl, {
+        const page = extractHttpFirstPageFromHtml(rendered.html, renderUrl, {
           companyUrl: input.url, captureNavigation: captureSellerWebsiteNavigation,
           navigationRecipe: SELLER_WEBSITE_NAVIGATION_RECIPE, evidenceBlocks: true,
         });
@@ -915,13 +900,7 @@ export function createCrawl4aiFetchTool(
         }
         throw error;
       }
-      const guard = cfRenderEmailGuard(rawHtmlBaseline);
-      const withheld = new Set<string>();
-      const rendered = guard ? guard.apply(r.text, withheld) : r.text;
-      if (withheld.size) {
-        console.log(`[crawl4ai.fetch] ${hostForLog(input.url)}: ${withheld.size} rendered-only address(es) withheld (Cloudflare-obfuscated on the raw page)`);
-      }
-      const text = rendered.slice(0, boundedCrawl4aiFetchChars(input.maxChars));
+      const text = r.text.slice(0, boundedCrawl4aiFetchChars(input.maxChars));
       directoryPage?.onFetch(text.trim() || hasListingCards()
         ? { status: 'page', reason: 'rendered', url: renderUrl }
         : { status: 'empty', reason: 'render_empty', url: renderUrl });

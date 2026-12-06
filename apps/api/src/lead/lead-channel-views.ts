@@ -1,4 +1,3 @@
-import { heldContactIds } from '../compliance/binding-review-holds';
 import type { Prisma } from '@prisma/client';
 import {
   filterReachableCompanyChannels,
@@ -9,7 +8,6 @@ import {
   type LeadPackageSocialProfile,
 } from '../discovery/company-channels';
 import { contactPointHostSuppressed, reachableCompanyContactPoints } from '../discovery/company-contact-points';
-import { frozenBinding, contactRowKey } from '../discovery/contact-freeze';
 import { isPlaceholderContact } from '../discovery/providers/contact-quality-filter';
 import {
   canonicalizeSuppressionValue,
@@ -67,7 +65,7 @@ function groupByCompany<T extends { companyId?: string }>(rows: readonly T[]) {
 
 export async function loadLeadChannelViews(
   tx: Prisma.TransactionClient,
-  workspaceId: string,
+  _workspaceId: string,
   companies: Company[],
   canReadPersonal: boolean,
   loaded?: { suppressions: readonly Suppression[]; contacts: Contact[] },
@@ -111,10 +109,6 @@ export async function loadLeadChannelViews(
       suppressions.filter((s) => s.type === kind).map((s) => s.value),
     );
   const blockedNumbers = new Set([...suppressed('phone'), ...suppressed('whatsapp')]);
-  const heldIds = await heldContactIds(tx,workspaceId,contacts.map(c => c.id));
-  const blockedKeys = new Set(
-    suppressions.filter((s) => s.type === 'contact_key').map((s) => s.value.toLowerCase()),
-  );
   const blockedDomains = suppressed('domain');
   const allEmails = channels.filter((c) => c.channel === 'email').map((c) => c.value);
   for (const contact of contacts) {
@@ -219,7 +213,6 @@ export async function loadLeadChannelViews(
         ? []
         : persons.filter(
             (c) =>
-              !heldIds.has(c.id) && !frozenBinding(blockedKeys, workspaceId, [contactRowKey(c.id)]) &&
               !c.contactPoints.some((p) => p.type === 'email' && !permitsEmail(p.value)),
           );
       const personPoints = canReadPersonal
@@ -257,7 +250,7 @@ export async function loadLeadChannelViews(
           .slice(0, 3)
           .map((c) => c.value),
         phones: companyChannels
-          .filter((c) => c.channel === 'phone')
+          .filter((c) => c.channel === 'phone' && c.review !== 'PENDING')
           .slice(0, 2)
           .map((c) => c.value),
         forms: [

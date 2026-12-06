@@ -1,9 +1,43 @@
 import { observationDomain, recordAcquisitionDeadline, withAcquisitionTarget } from "../runtime/acquisition-call-observation";
 import { ContactSourceClock } from '../execution-limits/contact-source-clock';
 import { isActivityCancelledError } from '../temporal/activity-heartbeat';
-import { L2_CONTACT_SOURCE_TIMEOUT_MS, L2_CONTACT_SOURCE_WALL_MS } from '../execution-limits/execution-envelope';
+import {
+  L2_CONTACT_SOURCE_TIMEOUT_MS,
+  L2_CONTACT_SOURCE_WALL_MS,
+} from '../execution-limits/execution-envelope';
 import { appendRunEvent } from './run2/run-events';
-import { directoryContactRecords } from './directory-mailbox-evidence';
+import {
+  COMPANY_IMAGE_OCR_EVIDENCE_FIELD,
+  CONTACT_IMAGE_OCR_EMAIL_VERIFY_TIMEOUT_MS,
+  contactImageOcrEnabled,
+  MAX_OCR_EMAIL_VERIFICATION_CALLS_PER_ADDRESS,
+  type ImageOcrEmailVerificationRecord,
+  type ImageOcrEmailVerificationStepRecord,
+} from './contact-image-ocr/config';
+import type { ContactImageEmailVerifier } from './contact-image-ocr/pipeline';
+import { evaluateEmailGate } from './compliance/email-verification-gate';
+import { checkProviderGates } from '../enrichment/provider-gates';
+import {
+  gateConfiguredCatchAllResolver,
+  resolveConfiguredVerificationProviders,
+} from '../enrichment/verification/provider-pool';
+import { scoreEmailPoint } from '../enrichment/verification/verification-policy';
+import {
+  eventVerdictFromProviderResult,
+  runVerificationWaterfall,
+} from '../enrichment/verification/verification-waterfall';
+import type { EmailVerificationProvider } from '../enrichment/verification/email-verification-provider';
+import {
+  applyCircuitOutcome,
+  CIRCUIT_QUOTA_OPEN_MS,
+  circuitAllowsCall,
+  PrismaCircuitBreakerStore,
+  type CircuitBreakerStore,
+} from '../enrichment/waterfall/circuit-breaker';
+import {
+  directoryContactRecords,
+  directoryLegacyMailboxEnabled,
+} from './directory-mailbox-evidence';
 import { isRecruitmentMailbox, isBusinessRoleMailbox } from './contact-classifier';
 import { listContactEvidencePages } from './contact-page-cache';
 import { companyRegistration, inactiveRegisteredCompany } from './streaming/qualification-evidence';
@@ -18,8 +52,14 @@ import { PrismaService } from '../prisma/prisma.service';
 import { classifyContactBuyingRole } from '../enrichment/buying-committee';
 import { DiscoveryProviderRegistry } from './provider.registry';
 import { persistDiscoveredContacts } from './contact-persist';
+import { loadEmailDerivedNamePendingContactIds } from './contact-name-review';
 import { assertContactDiscoveryAdapterFanout, assertContactDiscoveryResultBound } from './email-guess-targets';
-import { ContactDiscoveryContext, LawfulBasis, ProviderContactRecord } from './provider-contract';
+import {
+  ContactDiscoveryContext,
+  type EmailVerificationAdapter,
+  LawfulBasis,
+  ProviderContactRecord,
+} from './provider-contract';
 import { canonicalizeSuppressionValue, canonicalizeSuppressionValues, companyMatchesSuppression } from './suppression-value';
 import { upsertCompanyContactChannels, type CompanyChannelInput } from './company-contact-channel';
 import { backfillCompanyCountryFromChannels } from './jurisdiction-resolver';
@@ -41,7 +81,7 @@ import {
 
 const CONTACT_DISCOVERY_RECEIPT_PRODUCERS = Object.freeze([
   'crawl4ai.fetch',
-  // A1：Impressum 页的渲染后 HTML（JSON-LD 取数面）同样产生持久回执。
+  // A1：Impressum 页的渲染后 HTML（JSON-LD/cfemail 取数面）同样产生持久回执。
   'crawl4ai.render',
   'companies_house.search',
   'inpi_rne.search',
@@ -56,10 +96,16 @@ const CONTACT_DISCOVERY_RECEIPT_PRODUCERS = Object.freeze([
   'searxng.search',
   'http.get',
 ] as const);
-type ContactDiscoveryReceiptProducer = (typeof CONTACT_DISCOVERY_RECEIPT_PRODUCERS)[number];
+type ContactDiscoveryReceiptProducer =
+  | (typeof CONTACT_DISCOVERY_RECEIPT_PRODUCERS)[number]
+  | 'smtp.rcpt_probe';
 
 function contactReceiptProducer(producerId: string): producerId is ContactDiscoveryReceiptProducer {
-  return CONTACT_DISCOVERY_RECEIPT_PRODUCERS.includes(producerId as ContactDiscoveryReceiptProducer);
+  // S9：回执白名单跟随开关，开关关闭时行为与 main 一致。
+  if (producerId === 'smtp.rcpt_probe') return contactImageOcrEnabled();
+  return CONTACT_DISCOVERY_RECEIPT_PRODUCERS.includes(
+    producerId as (typeof CONTACT_DISCOVERY_RECEIPT_PRODUCERS)[number],
+  );
 }
 
 export interface ContactDiscoveryCoreDeps {
@@ -212,6 +258,48 @@ export async function persistContactDiscoveryAdapter(tx: Prisma.TransactionClien
         companyId: input.company.id,
         channels,
       });
+      const ocrChannels = channels.filter((channel) => channel.ocrEvidence !== undefined);
+      const feDelegate = (tx as { fieldEvidence?: { create?: unknown; findFirst?: unknown } }).fieldEvidence;
+      if (ocrChannels.length > 0 && typeof feDelegate?.create === 'function') {
+        for (const channel of ocrChannels) {
+          const ocrEvidence = channel.ocrEvidence!;
+          const evidenceValue = {
+            ...ocrEvidence,
+            channel: channel.channel,
+            value: channel.value,
+            ...(channel.emailType ? { email_type: channel.emailType } : {}),
+          } as unknown as Prisma.InputJsonValue;
+          const existing =
+            typeof feDelegate.findFirst === 'function'
+              ? await tx.fieldEvidence.findFirst({
+                  where: {
+                    workspaceId: input.workspaceId,
+                    entityType: 'company',
+                    entityId: input.company.id,
+                    field: COMPANY_IMAGE_OCR_EVIDENCE_FIELD,
+                    value: { equals: evidenceValue },
+                  },
+                  select: { id: true },
+                })
+              : null;
+          if (!existing) {
+            await tx.fieldEvidence.create({
+              data: {
+                workspaceId: input.workspaceId,
+                entityType: 'company',
+                entityId: input.company.id,
+                field: COMPANY_IMAGE_OCR_EVIDENCE_FIELD,
+                value: evidenceValue,
+                providerKey: input.adapterKey,
+                license: 'public',
+                ...(channel.sourceUrl ? { sourceUrl: channel.sourceUrl } : {}),
+                allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
+                dataClass: channel.channel === 'email' ? 'amber' : 'green',
+              },
+            });
+          }
+        }
+      }
       if (!input.company.country) {
         await backfillCompanyCountryFromChannels(tx, {
           workspaceId: input.workspaceId,
@@ -250,7 +338,15 @@ export async function readAndAuditContactDiscovery(
     lawfulBasisRef: input.lawfulBasis.ref ?? null,
     correlationId: input.audit.correlationId ?? null,
   });
-  return contacts.filter(contact => !isPlaceholderContact(contact));
+  const visibleContacts = contacts.filter(contact => !isPlaceholderContact(contact));
+  const derivedPendingIds = await loadEmailDerivedNamePendingContactIds(
+    tx,
+    visibleContacts.map(contact => contact.id),
+  );
+  return visibleContacts.map(contact => ({
+    ...contact,
+    nameDerivedPendingReview: derivedPendingIds.has(contact.id),
+  }));
 }
 
 /**
@@ -376,10 +472,46 @@ async function discoverCompanyContacts(
           targetRoles: extractTargetRolesFromIcp(activeIcp),
         };
       }
+      let imageOcrVerifyDeps: {
+        suppressedDomains: Set<string>;
+        smtpVerifier?: EmailVerificationAdapter;
+        externalVerifiers: EmailVerificationProvider[];
+        catchAllResolver: EmailVerificationProvider | null;
+      } | undefined;
       if (company.domain && adapters.some(adapter => adapter.key === 'public_web')) {
         sellerCtx.cachedPages = await listContactEvidencePages(tx, input.workspaceId, company.id, company.domain);
+        if (contactImageOcrEnabled()) {
+          const suppressedDomains = canonicalizeSuppressionValues(
+            'domain',
+            companySuppressions.filter((row) => row.type === 'domain').map((row) => row.value),
+          );
+          const routedVerifiers =
+            typeof deps.providers.routeEmailVerification === 'function'
+              ? await deps.providers.routeEmailVerification(tx as never)
+              : [];
+          const smtpVerifier = routedVerifiers.find((v) => v.key === 'smtp_self');
+          const externalVerifiers: EmailVerificationProvider[] = [];
+          let catchAllResolver: EmailVerificationProvider | null = null;
+          const gatePrisma = tx as unknown as Parameters<typeof checkProviderGates>[0];
+          if (
+            typeof gatePrisma.dataProvider?.findUnique === 'function' &&
+            typeof gatePrisma.sourcePolicy?.findUnique === 'function'
+          ) {
+            for (const provider of resolveConfiguredVerificationProviders()) {
+              const gate = await checkProviderGates(gatePrisma, provider).catch(() => ({ ok: false }));
+              if (gate.ok) externalVerifiers.push(provider);
+            }
+            catchAllResolver = await gateConfiguredCatchAllResolver(gatePrisma).catch(() => null);
+          }
+          imageOcrVerifyDeps = {
+            suppressedDomains,
+            smtpVerifier,
+            externalVerifiers,
+            catchAllResolver,
+          };
+        }
       }
-      return { company, adapters, suppressedEmails, sellerCtx };
+      return { company, adapters, suppressedEmails, sellerCtx, imageOcrVerifyDeps };
     });
 
     // 事务外 fan-out：遍历全部 enabled 的联系人 adapter（decision_maker/public_web/companies_house…）。
@@ -398,6 +530,15 @@ async function discoverCompanyContacts(
     let suppressed = false;
     const timings: ContactSourceTiming[] = [];
     const group = new AbortController();
+    const ocrBillingTracker: ImageOcrVerificationBillingTracker = {
+      providerCalls: 0,
+      costMicrousd: 0,
+      providers: new Set<string>(),
+    };
+    const ocrCircuitStore =
+      contactImageOcrEnabled() && loaded.imageOcrVerifyDeps
+        ? new PrismaCircuitBreakerStore(deps.prisma as never)
+        : undefined;
     const collect = async (adapter: (typeof loaded.adapters)[number], index: number): Promise<AdapterResult | undefined> => {
       const startedAt = new Date().toISOString();
       const clock = l2 ? new ContactSourceClock(L2_CONTACT_SOURCE_TIMEOUT_MS, L2_CONTACT_SOURCE_WALL_MS) : undefined;
@@ -420,6 +561,30 @@ async function discoverCompanyContacts(
         }
         signal?.throwIfAborted();
         const durableReceipts: AdapterResult['durableReceipts'] = [];
+        const onDurableReceipt = (producerId: string, receipt: DurableExecutionReceipt) => {
+          if (!contactReceiptProducer(producerId)) throw new ExecutionControlError('DOMAIN_ACK_CONSUMER_BINDING_MISSING');
+          durableReceipts.push({ producerId, receipt });
+        };
+        const adapterSellerCtx: ContactDiscoveryContext =
+          adapter.key === 'public_web' && contactImageOcrEnabled() && loaded.imageOcrVerifyDeps
+            ? {
+                ...loaded.sellerCtx,
+                imageOcrEmailVerifier: createCompanyImageOcrEmailVerifier({
+                  workspaceId,
+                  runId: operationId,
+                  lawfulBasis: input.lawfulBasis,
+                  suppressedEmails: loaded.suppressedEmails,
+                  suppressedDomains: loaded.imageOcrVerifyDeps.suppressedDomains,
+                  authorizeExternalAction,
+                  onDurableReceipt,
+                  smtpVerifier: loaded.imageOcrVerifyDeps.smtpVerifier,
+                  externalVerifiers: loaded.imageOcrVerifyDeps.externalVerifiers,
+                  catchAllResolver: loaded.imageOcrVerifyDeps.catchAllResolver,
+                  circuits: ocrCircuitStore,
+                  billing: ocrBillingTracker,
+                }),
+              }
+            : loaded.sellerCtx;
         const discover = () => adapter.discoverContacts(
           {
             name: loaded.company.name,
@@ -432,13 +597,10 @@ async function discoverCompanyContacts(
             workspaceId, runId: operationId, correlationId: input.companyId, lawfulBasis: input.lawfulBasis,
             signal,
             authorizeExternalAction,
-            onDurableReceipt: (producerId, receipt) => {
-              if (!contactReceiptProducer(producerId)) throw new ExecutionControlError('DOMAIN_ACK_CONSUMER_BINDING_MISSING');
-              durableReceipts.push({ producerId, receipt });
-            },
+            onDurableReceipt,
             artifactSubject: { subjectType: 'company', subjectId: input.companyId },
           },
-          loaded.sellerCtx,
+          adapterSellerCtx,
         );
         const result = await withAcquisitionTarget(
           { source: adapter.key, domain: observationDomain(loaded.company.domain) },
@@ -624,11 +786,32 @@ async function discoverCompanyContacts(
           readback: async () => null,
         });
       }
-      if (domain && directoryDomainHasMx && directoryPages.length && !suppressed) {
+      if (directoryLegacyMailboxEnabled() && domain && directoryDomainHasMx && directoryPages.length && !suppressed) {
         const admitted = await listContactEvidencePages(tx, input.workspaceId, loaded.company.id, domain);
         const current = directoryPages.filter(page => admitted.directoryPages.includes(page.url));
         const records = current.length ? await directoryContactRecords(tx, input.workspaceId, { ...loaded.company, domain }, current, websiteSamples) : [];
         if (records.length) await persistAdapter(tx, { key: 'directory', contacts: records, costCents: 0, durableReceipts: [] });
+      }
+      if (
+        ocrBillingTracker.costMicrousd > 0 &&
+        typeof (tx.usageLedger as { create?: unknown }).create === 'function'
+      ) {
+        // M3：OCR 阶段发生的全部付费邮箱验证成本（含淘汰候选与公司渠道邮箱）统一入账。
+        await tx.usageLedger.create({
+          data: {
+            workspaceId: input.workspaceId,
+            resourceType: 'provider_call',
+            quantity: Math.max(1, ocrBillingTracker.providerCalls),
+            costUsd: ocrBillingTracker.costMicrousd / 1_000_000,
+            refType: 'canonical_company',
+            refId: loaded.company.id,
+            meta: {
+              op: 'contact_image_ocr_email_verify',
+              providers: [...ocrBillingTracker.providers],
+              costMicrousd: ocrBillingTracker.costMicrousd,
+            },
+          },
+        });
       }
       if (
         !incompleteAttempt &&
@@ -650,3 +833,306 @@ async function discoverCompanyContacts(
     });
     return persisted;
   }
+
+interface ImageOcrVerificationBillingTracker {
+  providerCalls: number;
+  costMicrousd: number;
+  providers: Set<string>;
+}
+
+function withAbortableTimeout<T>(
+  work: () => Promise<T>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      fn();
+    };
+    const onAbort = () =>
+      done(() => reject(signal?.reason ?? new DOMException('Image OCR verify aborted', 'AbortError')));
+    const timer = setTimeout(
+      () => done(() => reject(new DOMException('Image OCR verify timeout', 'TimeoutError'))),
+      timeoutMs,
+    );
+    timer.unref?.();
+    signal?.addEventListener('abort', onAbort, { once: true });
+    work().then(
+      (value) => done(() => resolve(value)),
+      (err) => done(() => reject(err)),
+    );
+  });
+}
+
+function isQuotaOrAuthError(error: string | null | undefined): boolean {
+  return Boolean(error && /(?:quota|credit|insufficient|unauth|forbidden|401|402|403)/iu.test(error));
+}
+
+function isRateLimitError(error: string | null | undefined): boolean {
+  return Boolean(error && /(?:rate_limit|429|too_many_requests)/iu.test(error));
+}
+
+/**
+ * 为图片 OCR 邮箱候选构造受治理的邮箱验证器（M3 + M9）：
+ *  - 先过禁联（邮箱/域）与 GDPR 合规门（人名邮箱需显式 lawfulBasis）；
+ *  - 付费外部验证器必须先过 `data_provider`/`source_policy` 门和熔断检查，且可用数量 ≥ 2（满足双正票规则）才发起调用，
+ *    每地址 `maxCalls=2`，每步记录熔断结果（含 `rate_limited` / 配额冷却）并累计 `costMicrousd` 记账，
+ *    同时把完整验证步骤随 VALID 结果返回给持久化层同步落 `contact_point_verification_event` 与 VALID 状态，避免后续重复付费；
+ *  - 可用外部付费验证器 < 2 时不调用付费验证，回退经 ToolBroker 治理的 `smtp_self`；均不可用时 fail-closed 返回 RISKY；
+ *  - 每次调用受独立超时与 OCR 阶段 `signal` 约束，可随时中断。
+ */
+function createCompanyImageOcrEmailVerifier(args: {
+  workspaceId: string;
+  runId: string;
+  lawfulBasis: LawfulBasis;
+  suppressedEmails: Set<string>;
+  suppressedDomains: Set<string>;
+  authorizeExternalAction: () => Promise<boolean>;
+  onDurableReceipt: (producerId: string, receipt: DurableExecutionReceipt) => void;
+  smtpVerifier?: EmailVerificationAdapter;
+  externalVerifiers: EmailVerificationProvider[];
+  catchAllResolver: EmailVerificationProvider | null;
+  circuits?: CircuitBreakerStore;
+  billing?: ImageOcrVerificationBillingTracker;
+}): ContactImageEmailVerifier {
+  return async (email: string, signal?: AbortSignal) => {
+    if (signal?.aborted) {
+      return { status: 'RISKY', providerKey: 'aborted', detail: 'ocr_stage_aborted', stopGroup: true };
+    }
+    const normalized = canonicalizeSuppressionValue('email', email);
+    const domain = normalized ? canonicalizeSuppressionValue('domain', normalized.split('@')[1]) : null;
+    const suppressed =
+      !normalized ||
+      args.suppressedEmails.has(normalized) ||
+      Boolean(domain && args.suppressedDomains.has(domain));
+    const gate = evaluateEmailGate({
+      email: normalized ?? email,
+      lawfulBasis: args.lawfulBasis,
+      suppressed,
+      policy: { allowPersonalWithoutBasis: false },
+    });
+    if (!gate.allowed) {
+      return { status: 'BLOCKED', providerKey: 'compliance_gate', detail: gate.reason };
+    }
+    if (gate.kind === 'invalid') {
+      return { status: 'INVALID', providerKey: 'syntax', detail: gate.reason };
+    }
+    const emailKind: 'role' | 'personal' = gate.kind;
+    if (!(await args.authorizeExternalAction())) {
+      return {
+        status: 'BLOCKED',
+        providerKey: 'compliance_gate',
+        detail: 'suppression_action_gate',
+        stopGroup: true,
+      };
+    }
+
+    // M3：筛选熔断放行的外部付费验证器；按双正票规则，少于 2 家时绝不白花钱调付费验证。
+    const checkNow = new Date();
+    const openCheckedExternal: EmailVerificationProvider[] = [];
+    for (const provider of args.externalVerifiers) {
+      if (args.circuits) {
+        const state = await args.circuits.load(provider.key).catch(() => null);
+        if (state && !circuitAllowsCall(state, checkNow)) continue;
+      }
+      openCheckedExternal.push(provider);
+    }
+
+    let allowedCatchAllResolver = args.catchAllResolver;
+    if (allowedCatchAllResolver && args.circuits) {
+      const state = await args.circuits.load(allowedCatchAllResolver.key).catch(() => null);
+      if (state && !circuitAllowsCall(state, checkNow)) {
+        allowedCatchAllResolver = null;
+      }
+    }
+
+    if (openCheckedExternal.length >= 2) {
+      const outcome = await withAbortableTimeout(
+        () =>
+          runVerificationWaterfall({
+            email: normalized!,
+            providers: openCheckedExternal,
+            catchAllResolver: allowedCatchAllResolver,
+            workspaceId: args.workspaceId,
+            runId: args.runId,
+            authorizeExternalAction: args.authorizeExternalAction,
+            maxCalls: MAX_OCR_EMAIL_VERIFICATION_CALLS_PER_ADDRESS,
+            beforeCall: async (provider) => {
+              if (signal?.aborted) {
+                throw signal.reason ?? new DOMException('OCR verify aborted', 'AbortError');
+              }
+              if (args.circuits) {
+                const state = await args.circuits.load(provider.key).catch(() => null);
+                if (state && !circuitAllowsCall(state, new Date())) {
+                  throw new Error(`circuit_open:${provider.key}`);
+                }
+              }
+            },
+          }),
+        CONTACT_IMAGE_OCR_EMAIL_VERIFY_TIMEOUT_MS,
+        signal,
+      );
+
+      // M3：逐步写熔断与成本累计（含 rate_limited / 配额冷却）
+      const circuitNow = new Date();
+      let sawRateLimit = false;
+      for (const step of outcome.steps) {
+        if (isRateLimitError(step.result.error)) sawRateLimit = true;
+        if (args.circuits) {
+          const prev = await args.circuits.load(step.providerKey).catch(() => null);
+          if (prev) {
+            const next = applyCircuitOutcome(
+              prev,
+              step.result.error === null ? 'success' : 'failure',
+              circuitNow,
+              isQuotaOrAuthError(step.result.error)
+                ? { immediateOpenMs: CIRCUIT_QUOTA_OPEN_MS }
+                : undefined,
+            );
+            await args.circuits.save(step.providerKey, next).catch(() => undefined);
+          }
+        }
+        if (args.billing) {
+          args.billing.providers.add(step.providerKey);
+        }
+      }
+      if (args.billing && outcome.steps.length > 0) {
+        args.billing.providerCalls += outcome.providerCalls;
+        args.billing.costMicrousd += outcome.costMicrousd;
+      }
+
+      const providerKey = outcome.steps.map((step) => step.providerKey).join('+') || 'verification_waterfall';
+      const lastGoodStep =
+        [...outcome.steps].reverse().find((step) => step.result.error === null) ??
+        outcome.steps[outcome.steps.length - 1];
+
+      if (outcome.resolved.state === 'VALID' && outcome.steps.length > 0) {
+        const steps: ImageOcrEmailVerificationStepRecord[] = outcome.steps.map((step, index) => {
+          const isLast = index === outcome.steps.length - 1;
+          return {
+            providerKey: step.providerKey,
+            method: step.result.method === 'smtp_rcpt' ? 'smtp_rcpt' : 'third_party_api',
+            verdict: eventVerdictFromProviderResult(step.result),
+            detail:
+              `${step.result.detail}${step.result.error ? `;error=${step.result.error}` : ''}` +
+              (isLast ? `;resolved=${outcome.resolved.state}/${outcome.resolved.reason}` : ''),
+            catchAll: step.result.catchAll,
+            catchAllClass: step.result.catchAllClass,
+            score: scoreEmailPoint({
+              state: step.result.state,
+              catchAllClass: step.result.catchAllClass,
+            }),
+            costMicrousd: step.result.costMicrousd,
+            latencyMs: step.result.latencyMs,
+          };
+        });
+        const verificationRecord: ImageOcrEmailVerificationRecord = {
+          verifiedAtIso: circuitNow.toISOString(),
+          providerKey: lastGoodStep?.providerKey ?? providerKey,
+          method: lastGoodStep?.result.method === 'smtp_rcpt' ? 'smtp_rcpt' : 'third_party_api',
+          catchAll: lastGoodStep?.result.catchAll ?? 'not_catch_all',
+          catchAllClass: outcome.resolved.catchAllClass,
+          resolvedReason: outcome.resolved.reason,
+          costMicrousd: outcome.costMicrousd,
+          steps,
+        };
+        return {
+          status: 'VALID',
+          providerKey,
+          method: verificationRecord.method,
+          detail: outcome.resolved.reason,
+          verificationRecord,
+        };
+      }
+
+      if (outcome.resolved.state === 'INVALID') {
+        return {
+          status: 'INVALID',
+          providerKey,
+          method: 'third_party_api',
+          detail: outcome.resolved.reason,
+        };
+      }
+
+      const isCatchAll =
+        outcome.resolved.state === 'CATCH_ALL_RISKY' ||
+        outcome.steps.some((step) => step.result.acceptAll === true || step.result.state === 'CATCH_ALL_RISKY');
+      return {
+        status: 'RISKY',
+        providerKey,
+        method: 'third_party_api',
+        detail: outcome.resolved.reason,
+        stopGroup: isCatchAll || sawRateLimit || outcome.stopReason === 'provider_error',
+        domainCatchAll: isCatchAll,
+      };
+    }
+
+    if (args.smtpVerifier) {
+      const verdict = await withAbortableTimeout(
+        () =>
+          args.smtpVerifier!.verifyEmail(normalized!, {
+            workspaceId: args.workspaceId,
+            runId: args.runId,
+            kind: emailKind,
+            lawfulBasis: gate.lawfulBasis ?? args.lawfulBasis,
+            suppressed: false,
+            authorizeExternalAction: args.authorizeExternalAction,
+            onDurableReceipt: args.onDurableReceipt,
+          }),
+        CONTACT_IMAGE_OCR_EMAIL_VERIFY_TIMEOUT_MS,
+        signal,
+      );
+      const isCatchAll = Boolean(verdict.detail && /catch_all|accept_all/iu.test(verdict.detail));
+      const nowIso = new Date().toISOString();
+      const verificationRecord: ImageOcrEmailVerificationRecord | undefined =
+        verdict.status === 'VALID'
+          ? {
+              verifiedAtIso: nowIso,
+              providerKey: args.smtpVerifier.key,
+              method: 'smtp_rcpt',
+              catchAll: 'not_catch_all',
+              catchAllClass: 'not_catch_all',
+              resolvedReason: verdict.detail ?? 'smtp_valid',
+              costMicrousd: Math.max(0, Math.round((verdict.costCents ?? 0) * 10_000)),
+              steps: [
+                {
+                  providerKey: args.smtpVerifier.key,
+                  method: 'smtp_rcpt',
+                  verdict: 'valid',
+                  detail: verdict.detail ?? 'smtp_valid',
+                  catchAll: 'not_catch_all',
+                  catchAllClass: 'not_catch_all',
+                  score: scoreEmailPoint({ state: 'VALID', catchAllClass: 'not_catch_all' }),
+                  costMicrousd: Math.max(0, Math.round((verdict.costCents ?? 0) * 10_000)),
+                  latencyMs: null,
+                },
+              ],
+            }
+          : undefined;
+      return {
+        status: verdict.status,
+        providerKey: args.smtpVerifier.key,
+        method: 'smtp_rcpt',
+        detail: verdict.detail,
+        stopGroup: verdict.status === 'RISKY' && isCatchAll,
+        domainCatchAll: verdict.status === 'RISKY' && isCatchAll,
+        ...(verificationRecord ? { verificationRecord } : {}),
+      };
+    }
+
+    return {
+      status: 'RISKY',
+      providerKey: 'none',
+      detail: 'no_email_verifier_enabled',
+      stopGroup: true,
+    };
+  };
+}

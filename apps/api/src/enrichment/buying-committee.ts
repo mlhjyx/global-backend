@@ -14,6 +14,7 @@
  *  - C 级：info@ 仅作最后兜底，且强制切换为「3 句转交请求信（Referral-First）」。
  */
 import { classifyContactEmail, type ContactEmailType } from '../discovery/contact-classifier';
+import { genericOutreachGreeting } from '../discovery/contact-name-review';
 import {
   matchMarketPackBuyingTrack,
   resolveBuyingCommitteePackClauses,
@@ -37,6 +38,8 @@ export interface TrackClassification {
 
 export interface ContactChannelInput {
   readonly fullName?: string | null;
+  /** 为 true 时表示 fullName 仅由邮箱推测、尚待核实，不当真名参与通道升级。 */
+  readonly nameDerivedPendingReview?: boolean;
   readonly title?: string | null;
   readonly email?: string | null;
   readonly emailVerificationState?: 'VALID' | 'CATCH_ALL_RISKY' | 'UNKNOWN' | 'INVALID' | null;
@@ -223,22 +226,25 @@ export function contactEmailQualityTier(
   return hasUsable ? 1 : 2;
 }
 
-function prioritizeWithinTier<T extends { title?: string | null }>(
-  contacts: readonly T[],
-): T[] {
+function prioritizeWithinTier<
+  T extends { title?: string | null; nameDerivedPendingReview?: boolean },
+>(contacts: readonly T[]): T[] {
   if (contacts.length <= 1) return [...contacts];
   const indexed = contacts.map((contact, idx) => ({
     contact,
     idx,
+    derivedRank: contact.nameDerivedPendingReview === true ? 1 : 0,
     cls: classifyBuyingCommitteeTrack(contact.title),
   }));
-  indexed.sort((a, b) => a.cls.priority - b.cls.priority || a.idx - b.idx);
+  indexed.sort(
+    (a, b) => a.derivedRank - b.derivedRank || a.cls.priority - b.cls.priority || a.idx - b.idx,
+  );
 
   const primary: typeof indexed = [];
   const rest: typeof indexed = [];
   const seenTracks = new Set<BuyingCommitteeTrack>();
   for (const item of indexed) {
-    if (item.cls.track !== 'other' && !seenTracks.has(item.cls.track)) {
+    if (item.derivedRank === 0 && item.cls.track !== 'other' && !seenTracks.has(item.cls.track)) {
       seenTracks.add(item.cls.track);
       primary.push(item);
     } else {
@@ -256,6 +262,7 @@ function prioritizeWithinTier<T extends { title?: string | null }>(
 export function prioritizeBuyingCommitteeContacts<
   T extends {
     title?: string | null;
+    nameDerivedPendingReview?: boolean;
     points?: readonly ContactEmailPointLike[] | null;
     contactPoints?: readonly ContactEmailPointLike[] | null;
   },
@@ -479,7 +486,7 @@ export function localizedDepartmentLabel(
 /** 按 S > A > B > C 4 级通道分层，彻底把具名直邮/部门直达箱与 info@ 剥离。 */
 export function classifyContactChannelTier(input: ContactChannelInput): ContactChannelTier {
   const email = (input.email ?? '').trim().toLowerCase();
-  const hasNamedPerson = Boolean((input.fullName ?? '').trim());
+  const hasNamedPerson = Boolean((input.fullName ?? '').trim()) && input.nameDerivedPendingReview !== true;
   const classified = email ? classifyContactEmail(email) : null;
   const isPersonalEmail = classified?.emailType === 'personal' || classified?.emailType === 'other';
 
@@ -527,12 +534,19 @@ function clipLinkedInNote(text: string): string {
 /** 生成人机协同领英副驾剧本（3 套开场模板 + 三次法则 + 账号安全限速 + 5 项主页体检）。 */
 export function buildLinkedInCoPilotPlaybook(input: {
   firstName: string;
+  /** 为 true 时不把推测姓名当真名使用，改用目标语言通用问候（如 Hello, / Guten Tag,）。 */
+  nameDerivedPendingReview?: boolean;
+  /** 目标语言主标签（缺省英文）；仅在无真名或推测姓名待核时决定通用问候语。 */
+  language?: string | null;
   companyName: string;
   sellerValueProp: string;
   commonGroundHook?: string | null;
   technicalQuestion?: string | null;
 }): LinkedInCoPilotPlaybook {
-  const first = input.firstName.trim() || 'there';
+  const trimmedFirst = input.nameDerivedPendingReview === true ? '' : input.firstName.trim();
+  const salutation = trimmedFirst
+    ? `Hi ${trimmedFirst},`
+    : genericOutreachGreeting(input.language ?? 'en');
   const company = input.companyName.trim();
   const prop = input.sellerValueProp.trim();
   const hook =
@@ -544,13 +558,13 @@ export function buildLinkedInCoPilotPlaybook(input: {
   return {
     templates: {
       common_ground: clipLinkedInNote(
-        `Hi ${first}, saw ${hook}. We manufacture directly in-house (${prop}). Would a brief technical exchange be useful?`,
+        `${salutation} saw ${hook}. We manufacture directly in-house (${prop}). Would a brief technical exchange be useful?`,
       ),
       differentiated_cold: clipLinkedInNote(
-        `Hi ${first}, noticed ${company}'s market focus. As a factory-direct team (${prop}), we help European & global buyers add a resilient second source. Open to connecting?`,
+        `${salutation} noticed ${company}'s market focus. As a factory-direct team (${prop}), we help European & global buyers add a resilient second source. Open to connecting?`,
       ),
       technical_question: clipLinkedInNote(
-        `Hi ${first}, quick technical question on ${techQ} We build ${prop} in-house — happy to swap notes if relevant.`,
+        `${salutation} quick technical question on ${techQ} We build ${prop} in-house — happy to swap notes if relevant.`,
       ),
     },
     followUpRule: {

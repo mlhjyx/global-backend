@@ -4,7 +4,13 @@ import { cleanEmail } from '../../acquisition/clean';
 import { extractPublicContacts } from '../../adapters/contact-extractor';
 import { applyLearnedPattern, inferEmailPattern, type KnownEmailSample } from '../email-format-learning';
 import { isCompanyWebsitePageUrl } from '../impressum/find-legal-pages';
-import { decodeHtmlEntities, decodeObfuscatedEmails } from '../impressum/impressum-extract';
+import {
+  decodeObfuscatedEmails,
+  extractCfEmails,
+  extractDeobfuscatedEmailsFromHtml,
+} from '../email-deobfuscation';
+import { contactImageOcrEnabled } from '../contact-image-ocr/config';
+import { extractInlineSvgContactsFromHtml } from '../contact-image-ocr/svg-text';
 import { canonicalizeSuppressionValue } from '../suppression-value';
 
 export function companyEmailDomain(email: string, companyDomain: string): string | null {
@@ -14,21 +20,15 @@ export function companyEmailDomain(email: string, companyDomain: string): string
 }
 
 /**
- * Read explicit mailto links, without treating HTML/script text as evidence. Cloudflare-obfuscated
- * addresses (data-cfemail) are deliberately not decoded (product decision 2026-12-03).
+ * Read explicit mailto links (including entity/percent-encoded mailto) and locally deobfuscable
+ * emails (CF, 2A client-side JS templates, 4A CSS/DOM obfuscation, 4B SPA embedded JSON scoped
+ * by companyDomain/explicit contact fields), without treating arbitrary script text as evidence.
  */
-export function websiteHtmlEmailLinks(html: string): string[] {
-  const values = new Set<string>();
-  const bounded = html.slice(0, 300_000);
-  for (const match of bounded.matchAll(/<a\s+[^<>]{0,2048}\bhref\s*=\s*["']mailto:([^"'?\s]+)[^"']*["']/giu)) {
-    try {
-      values.add(decodeURIComponent(decodeHtmlEntities(match[1]!)));
-    } catch {
-      // Malformed percent encodings are not addresses.
-    }
-    if (values.size >= 30) break;
-  }
-  return [...values].flatMap((value) => cleanEmail(value)?.value ?? []);
+export function websiteHtmlEmailLinks(html: string, companyDomain?: string): string[] {
+  const bounded = html.slice(0, 3_000_000);
+  return extractDeobfuscatedEmailsFromHtml(bounded, { cap: 30, domain: companyDomain }).flatMap(
+    (value) => cleanEmail(value)?.value ?? [],
+  );
 }
 
 export function collectWebsitePersonalEmails(
@@ -37,8 +37,10 @@ export function collectWebsitePersonalEmails(
   if (!isCompanyWebsitePageUrl(url, companyDomain)) return [];
   const visible = extractPublicContacts([{ url, text }], 80)
     .filter((contact) => contact.type === 'email').map((contact) => contact.value);
-  const linked = html ? websiteHtmlEmailLinks(html) : [];
-  return [...new Set([...visible, ...linked, ...decodeObfuscatedEmails(text)])].flatMap((value) => {
+  const linked = html ? websiteHtmlEmailLinks(html, companyDomain) : [];
+  const svgEmails =
+    html && contactImageOcrEnabled() ? extractInlineSvgContactsFromHtml(html, url).emails : [];
+  return [...new Set([...visible, ...linked, ...svgEmails, ...extractCfEmails(text, 30), ...decodeObfuscatedEmails(text, 30)])].flatMap((value) => {
     const email = cleanEmail(value);
     return email?.kind === 'personal' && !isBusinessRoleMailbox(value) && !isRecruitmentMailbox(value) && companyEmailDomain(email.value, companyDomain)
       ? [email.value] : [];

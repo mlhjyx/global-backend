@@ -1,6 +1,7 @@
 import type { FinderDispatch, FinderStop } from '../finders/finder-dispatch';
 import type { Prisma, PrismaClient } from '@prisma/client';
 import { GENERIC_CONTACT_TITLE, type LawfulBasis } from '../../discovery/provider-contract';
+import { loadEmailDerivedNamePendingContactIds } from '../../discovery/contact-name-review';
 import { isGenericSwitchboardContact } from '../../discovery/providers/contact-quality-filter';
 import {
   ENRICH_COMPANY_CONCURRENCY,
@@ -360,9 +361,14 @@ export async function loadContactEnrichmentTargets(
     orderBy: { createdAt: 'asc' },
     take: maxContacts,
   });
+  const derivedPendingIds = await loadEmailDerivedNamePendingContactIds(
+    tx,
+    rows.map((contact) => contact.id),
+  );
   const contacts = rows
     .filter(
       (contact) =>
+        !derivedPendingIds.has(contact.id) &&
         !isGenericSwitchboardContact(contact) &&
         personNameParts(contact.fullName) !== null,
     )

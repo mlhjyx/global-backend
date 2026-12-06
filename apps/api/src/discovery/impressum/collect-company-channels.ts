@@ -3,10 +3,20 @@ import { extractFooterContactsFromHtml } from '../../adapters/footer-contact-cap
 import { classifyContactEmail, isCompanyRoleAlias, isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import type { CompanyChannelInput, CompanyChannelSourceType } from '../company-contact-channel';
 import {
+  contactImageOcrEnabled,
+  type AdmittedImageOcrContact,
+  type ImageOcrEvidenceMetadata,
+} from '../contact-image-ocr/config';
+import { extractInlineSvgContactsFromHtml } from '../contact-image-ocr/svg-text';
+import {
   decodeHtmlEntities,
   decodeObfuscatedEmails,
+  extractCfEmails,
+  extractDeobfuscatedEmailsFromHtml,
   extractJsonLdContacts,
   normalizePhone,
+  restoreCfEmailsInText,
+  stripHtml,
 } from './impressum-extract';
 import { hasContactForm } from '../website-profile/contact-paths';
 import { isCompanyWebsitePageUrl, isStrictContactPageUrl, type LegalPageKind } from './find-legal-pages';
@@ -31,6 +41,8 @@ export interface ImpressumPage {
   html?: string;
   /** markdown/纯文本（crawl4ai.fetch）。 */
   text: string;
+  /** 仅 `CONTACT_IMAGE_OCR_ENABLED` 开启时传入：该页经 OCR + 防误识准入的邮箱/电话。 */
+  ocrContacts?: readonly AdmittedImageOcrContact[];
 }
 
 export interface CollectCompanyChannelsArgs {
@@ -141,12 +153,21 @@ function collectHtmlPageChannels(
     const addr = decodingPercent(match[1] ?? '').split('?')[0] ?? '';
     pushEmail(page, addr);
   }
+  for (const email of extractCfEmails(page.html)) {
+    pushEmail(page, email);
+  }
+  for (const email of extractDeobfuscatedEmailsFromHtml(page.html, { cap: 60, domain })) {
+    pushEmail(page, email);
+  }
   for (const match of html.matchAll(TEL_HREF_RE)) {
     pushPhone(page, decodingPercent(match[1] ?? ''), true);
   }
   for (const block of html.matchAll(/<footer\b[^>]*>([\s\S]*?)<\/footer>/giu)) {
-    const text = block[1]!;
-    for (const match of text.matchAll(/(?:mailto:)?([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/giu)) pushEmail(page, match[1]!, true);
+    const rawFooter = block[1]!;
+    for (const match of rawFooter.matchAll(/(?:mailto:)?([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/giu)) pushEmail(page, match[1]!, true);
+    for (const email of extractCfEmails(rawFooter)) pushEmail(page, email, true);
+    for (const email of extractDeobfuscatedEmailsFromHtml(rawFooter, { cap: 30, domain })) pushEmail(page, email, true);
+    for (const email of decodeObfuscatedEmails(stripHtml(rawFooter))) pushEmail(page, email, true);
   }
   const jsonld = extractJsonLdContacts(html);
   for (const email of jsonld.emails) pushEmail(page, email);
@@ -154,6 +175,11 @@ function collectHtmlPageChannels(
   const footer = extractFooterContactsFromHtml(html, `https://${domain}/`, page.url);
   for (const email of footer.roleEmails) pushEmail(page, email);
   for (const phone of footer.phones) pushPhone(page, phone);
+  if (contactImageOcrEnabled()) {
+    const svgContacts = extractInlineSvgContactsFromHtml(page.html, page.url);
+    for (const email of svgContacts.emails) pushEmail(page, email);
+    for (const phone of svgContacts.phones) pushPhone(page, phone);
+  }
 }
 
 export function collectCompanyChannels(args: CollectCompanyChannelsArgs): CompanyChannelInput[] {
@@ -163,7 +189,13 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
   const out: CompanyChannelInput[] = [];
   const seen = new Set<string>(); // type:value
 
-  const pushEmail = (page: ImpressumPage, raw: string, footer = false): void => {
+  const pushEmail = (
+    page: ImpressumPage,
+    raw: string,
+    footer = false,
+    ocrEvidence?: ImageOcrEvidenceMetadata,
+    ocrVerificationMethod?: 'provider_reported' | 'smtp_rcpt',
+  ): void => {
     const value = raw.trim().toLowerCase();
     if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/u.test(value) ||
         value.length > 512 || isRecruitmentMailbox(value)) return;
@@ -221,11 +253,18 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
       robotsStatus: 'allowed',
       tosStatus: 'unknown',
       legalBasis: 'legitimate_interest',
-      verificationMethod: 'import',
+      // S4：图片 OCR 邮箱已过真实外部验证或 SMTP 验证，记录实际验证方式，不再写成 import。
+      verificationMethod: ocrVerificationMethod ?? 'import',
+      ...(ocrEvidence ? { ocrEvidence } : {}),
     });
   };
 
-  const pushPhone = (page: ImpressumPage, raw: string, publishedTelLink = false): void => {
+  const pushPhone = (
+    page: ImpressumPage,
+    raw: string,
+    publishedTelLink = false,
+    ocrEvidence?: ImageOcrEvidenceMetadata,
+  ): void => {
     // A UK official site can publish its switchboard in national format. Require a
     // real tel: link and an explicit UK company, and exclude mobile/short numbers.
     const digits = raw.trim().replace(/[ ().-]/gu, '');
@@ -245,24 +284,39 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
       ...(sourceUrl ? { sourceUrl } : {}),
       robotsStatus: 'allowed',
       tosStatus: 'unknown',
+      // M10：图片 OCR 电话新建时标 RISKY（与明文 UNVERIFIED 区分，且证据记 review=PENDING/reason=IMAGE_OCR）。
+      ...(ocrEvidence?.review === 'PENDING' ? { status: 'RISKY' as const } : {}),
+      ...(ocrEvidence ? { ocrEvidence } : {}),
     });
   };
 
-  for (const page of args.pages) {
+  for (const rawPage of args.pages) {
     if (out.length >= cap) break;
-    if (!isCompanyWebsitePageUrl(page.url, domain) ||
-        /(?:^|[/_-])(?:jobs?|careers?|recruitment|vacancies|karriere)(?:[/._-]|$)/iu.test(new URL(page.url).pathname)) continue;
-    // HTML 面：mailto / JSON-LD / Pre-Readability 页脚（markdown 里看不到的形态）。
-    // Cloudflare 混淆邮箱（data-cfemail）按 2026-12-03 产品决定不还原、不入库。
+    if (!isCompanyWebsitePageUrl(rawPage.url, domain) ||
+        /(?:^|[/_-])(?:jobs?|careers?|recruitment|vacancies|karriere)(?:[/._-]|$)/iu.test(new URL(rawPage.url).pathname)) continue;
+    const page = /email-protection#/iu.test(rawPage.text)
+      ? { ...rawPage, text: restoreCfEmailsInText(rawPage.text) }
+      : rawPage;
+    // HTML 面：mailto / Cloudflare 混淆 / JSON-LD / Pre-Readability 页脚（markdown 里看不到的形态）。
     collectHtmlPageChannels(page, domain, pushEmail, pushPhone);
-    // 文本面：确定性正则（邮箱/电话/混淆形态）。
+    // 文本面：确定性正则（邮箱/电话/混淆形态，含缓存 Markdown 里的 CF 链接）。
     const textFound = extractPublicContacts([{ url: page.url, text: page.text }]);
     for (const found of textFound) {
       if (found.type === 'email') pushEmail(page, found.value);
     }
+    for (const email of extractCfEmails(rawPage.text)) pushEmail(page, email);
     for (const email of decodeObfuscatedEmails(page.text)) pushEmail(page, email);
     for (const found of textFound) {
       if (found.type === 'phone') pushPhone(page, found.value);
+    }
+    if (contactImageOcrEnabled() && page.ocrContacts?.length) {
+      for (const item of page.ocrContacts) {
+        if (item.kind === 'email') {
+          pushEmail(page, item.value, false, item.evidence, item.verificationMethod);
+        } else if (item.kind === 'phone') {
+          pushPhone(page, item.value, false, item.evidence);
+        }
+      }
     }
     // 联系表单：严格校验联系页路径 + 真实联系表单语义（hasContactForm 排除搜索/购物车/登录表单），
     // 并与 DB CHECK 同源（https、无查询串/锚点/空白、≤512）。

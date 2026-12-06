@@ -180,6 +180,9 @@ const LEAD_PACKAGE_SCHEMA = {
           source_type: { type: 'string' },
           published_on_official_site_other_domain: { type: 'boolean' },
           source_url: { type: 'string', nullable: true },
+          review: { type: 'string', enum: ['PENDING'] },
+          review_reason: { type: 'string', enum: ['IMAGE_OCR'] },
+          source: { type: 'string', enum: ['image_ocr'] },
         },
       },
     },
@@ -547,7 +550,35 @@ export class LeadController {
   @RequireScopes('acquisition:read', 'personal-data:read')
   @ApiOperation({ summary: 'Lead 详情：六维分 + 规则逐条评估依据 + 公司/联系人 + 裁决历史',
   })
-  @ApiEnvelope(LEAD_SCHEMA)
+  @ApiEnvelope({
+    ...LEAD_SCHEMA,
+    properties: {
+      ...LEAD_SCHEMA.properties,
+      company: {
+        type: 'object',
+        nullable: true,
+        additionalProperties: true,
+        properties: {
+          contacts: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: true,
+              properties: {
+                id: { type: 'string', format: 'uuid' },
+                fullName: { type: 'string' },
+                nameDerivedPendingReview: {
+                  type: 'boolean',
+                  description:
+                    '为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。',
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  })
   async get(@Ctx() ctx: RequestContext, @Param('leadId', ParseUUIDPipe) leadId: string) {
     return envelope(await this.leads.get(ctx, leadId));
   }

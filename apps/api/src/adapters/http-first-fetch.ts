@@ -197,11 +197,6 @@ export interface HttpFirstOptions {
   freshCacheTtlMs?: number;
   /** 可注入时钟（供单测验证新鲜期判断）。 */
   nowMs?: () => number;
-  /**
-   * 拿到 HTML 响应正文后回调一次（含薄页、随后返回 null 的情况）。C1b：浏览器回落时用它当原始对照，
-   * 判断页面上有没有 Cloudflare 混淆邮箱。只供服务端工具组合使用。
-   */
-  onRawHtml?: (html: string) => void;
   /** 与 ToolContext / guarded-http 同签名：出网授权与逐跳物理出口观测。 */
   hooks?: {
     scope?: PublicHttpScope;
@@ -422,7 +417,6 @@ function projectStaticHtml(html: string, options: HttpFirstOptions, minChars: nu
     options.onStaticDecision?.('denied', canonicalUrl);
     return null;
   }
-  options.onRawHtml?.(html);
   if (options.inspectDocument || options.evidenceBlocks) {
     const { document } = parseHTML(html);
     const dom = document as unknown as Document;
@@ -730,7 +724,7 @@ export async function readAdmittedPage(url: string, admit: (url: string) => Prom
       if (outcome) return { ...(outcome as PageHttpOutcome), canonicalUrl };
       if (target && canonicalPageUrl(target) !== canonicalUrl) {
         const child = await readAdmittedPage(target, admitNext, { ...options, hooks, sitemapRoots: undefined,
-          checkRedirectAllowed: undefined, onRawHtml: undefined }, fetchPage);
+          checkRedirectAllowed: undefined }, fetchPage);
         if (child.kind !== 'empty') return child;
       }
     }

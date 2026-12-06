@@ -8,7 +8,11 @@ import { discoveryControlFailure } from './discovery-control-failure';
 import { encodeDiscoveryStageStop, encodeDiscoveryFitLimit, type DiscoveryStageStop } from './discovery-result-history';
 import { TechnicalTaskLimitExceededError } from '../execution-limits/task-limits';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
-import { withActivityHeartbeat } from './activity-heartbeat';
+import {
+  currentActivityContext,
+  throwIfActivityCancelled,
+  withActivityHeartbeat,
+} from './activity-heartbeat';
 import { resolveDiscoveryCrawlProfile } from '../discovery/discovery-crawl-subject';
 import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import { CUSTOMER_COMMAND_VERSION, type CustomerCommand } from './customer-command';
@@ -64,6 +68,7 @@ import {
   SourceClass,
 } from '../discovery/provider-contract';
 import { materializeRawCompanies } from '../discovery/materialize-raw-companies';
+import { materializeRunDirectoryCardDetails } from '../discovery/directory-card-detail-materialize';
 import {
   assertProductDiscoveryProvenance,
   isProductDiscoveryRawRecord,
@@ -133,7 +138,8 @@ import {
   type RawResultDisposition,
 } from '../discovery/discovery-provider-result-diagnostics';
 import { directoryPageReceiptsEnabled, type DirectoryPageReceipt } from '../discovery/directory-page-receipts';
-import { directoryCardEvidenceEnabled } from '../discovery/directory-card-evidence';
+import { directoryCardEvidenceEnabled, directoryMemberContactAddressEnabled } from '../discovery/directory-card-evidence';
+import { prepareDirectoryCardDetailBatch } from '../discovery/directory-card-contacts';
 import { discoveryV3WatchdogReason, finalizeDiscoveryV3 } from '../discovery/discovery-v3-terminal';
 import {
   finalizeDiscoveryRunStats,
@@ -1322,6 +1328,7 @@ export function createDiscoveryActivities(deps: {
       const legacyDirectoryQuery = settled.some(item => item.status === 'fulfilled' && item.value.key === 'directory' &&
         item.value.r.directoryCardTraces === undefined);
       const directoryCards = captureDirectoryCards && !legacyDirectoryQuery;
+      const captureDirectoryCardDetails = directoryCards && directoryMemberContactAddressEnabled();
       const modelExtractions = sumModelExtractions(
         settled.map((item) =>
           item.status === 'fulfilled' ? item.value.r.modelExtractions : undefined,
@@ -1398,23 +1405,31 @@ export function createDiscoveryActivities(deps: {
               providerKey: key,
               ingestVersion: 'raw-source/v2',
             },
-            select: { id: true, externalId: true, ingestKey: true, payloadHash: true, payload: true },
+            select: { id: true, externalId: true, ingestKey: true, payloadHash: true, payload: true, ingestStatus: true },
           });
           const reconciled = reconcileRawSourceBatch(prepared.rows, existing);
           const rawIdsByIngestKey = new Map<string, string>();
+          const rawStatusByIngestKey = new Map<string, string>();
           const dispositions: RawResultDisposition[] = [];
           const acceptedRawRecordIds: Array<string | null> = [];
+          const acceptedDispositionIndexes = new Set<number>();
           for (const [rowIndex, decision] of reconciled.decisions.entries()) {
             if ('duplicate' in decision) {
               duplicateCount += 1;
               const prior = decision.duplicate;
               const id = prior.id === 'pending' ? rawIdsByIngestKey.get(prior.ingestKey ?? '') : prior.id;
+              const priorStatus = prior.id === 'pending'
+                ? rawStatusByIngestKey.get(prior.ingestKey ?? '')
+                : (prior as { ingestStatus?: string }).ingestStatus;
               if (directoryDiagnostics && !id) throw new ExecutionControlError('DIRECTORY_DUPLICATE_RAW_ID_REQUIRED');
               const drift = directoryDiagnostics && isPlainRecord(prior.payload) && prior.payload.reason === 'PROCESSING_KEY_DRIFT';
               const failedClauses = directoryDiagnostics
                 ? drift ? directoryRejectionClauses('PROCESSING_KEY_DRIFT') : prepared.rows[rowIndex]?.failedClauses
                 : undefined;
               dispositions.push({ rawRecordId: id ?? null, rawInserted: false, ruleCode: 'RAW_DUPLICATE', failedClauses });
+              if (priorStatus === 'ACCEPTED' && !failedClauses?.length) {
+                acceptedDispositionIndexes.add(rowIndex);
+              }
               acceptedRawRecordIds.push(null);
               continue;
             }
@@ -1432,6 +1447,10 @@ export function createDiscoveryActivities(deps: {
               },
             );
             rawIdsByIngestKey.set(row.ingestKey, receipt.id);
+            rawStatusByIngestKey.set(row.ingestKey, row.ingestStatus);
+            if (row.ingestStatus === 'ACCEPTED') {
+              acceptedDispositionIndexes.add(rowIndex);
+            }
             dispositions.push({
               rawRecordId: receipt.id,
               rawInserted: receipt.inserted,
@@ -1463,6 +1482,21 @@ export function createDiscoveryActivities(deps: {
             if (directoryDiagnostics && directoryAttempt) {
               directoryRecordCount = r.records.length;
               directoryDispositions = dispositions;
+              const stagedCardDetails = captureDirectoryCardDetails
+                ? await prepareDirectoryCardDetailBatch(transaction, {
+                    workspaceId: args.workspaceId,
+                    runId: args.runId,
+                    operationId: admission.claimId,
+                    records: r.records,
+                    observations: r.resultCapture?.items,
+                    traces: r.directoryCardTraces,
+                    dispositions,
+                    acceptedIndexes: acceptedDispositionIndexes,
+                    pages: directoryPages,
+                    sourceAllowed: url => Boolean(sourcePolicyCheck(url).allowed && directoryPolicyFor(url)),
+                    retentionDaysFor: retentionDaysForDirectory,
+                  })
+                : [];
               await writeDiscoveryProviderResults(transaction, { ...directoryAttempt, sourceClass }, [{
                 providerKey: key, result: r, dispositions,
                 directoryEvidence: {
@@ -1471,6 +1505,9 @@ export function createDiscoveryActivities(deps: {
                   sourcePolicyFor: url => sourcePolicyCheck(url).allowed ? directoryPolicyFor(url) : undefined,
                 },
               }]);
+              if (stagedCardDetails.length > 0) {
+                await transaction.directoryCardDetail.createMany({ data: stagedCardDetails });
+              }
             } else {
               captures.push({ providerKey: key, result: r, dispositions });
             }
@@ -1539,6 +1576,15 @@ export function createDiscoveryActivities(deps: {
           ...(taxonomyOutcome.modelSkipped ? { taxonomyModelSkipped: true } : {}),
           ...(modelExtractions ? { modelExtractions } : {}),
         };
+        const detailCount = captureDirectoryCardDetails && directoryAttempt
+          ? await transaction.directoryCardDetail.count({
+              where: {
+                workspaceId: args.workspaceId,
+                runId: args.runId,
+                directoryQueryOperationId: admission.claimId,
+              },
+            })
+          : undefined;
         const digest = canonicalDigest(receipt);
         const confirmed = await transaction.executionOperation.updateMany({
           where: { ...operation, id: admission.claimId, state: 'IN_FLIGHT' },
@@ -1552,6 +1598,7 @@ export function createDiscoveryActivities(deps: {
                 directoryEvidence: {
                   version: 1, attemptId: directoryAttempt.attemptId, recordCount: directoryRecordCount,
                   projectionCount: directoryPages.filter(page => page.listingProjection).length,
+                  ...(detailCount !== undefined ? { detailVersion: '1', detailCount } : {}),
                 },
               } : {}),
             },
@@ -1566,6 +1613,9 @@ export function createDiscoveryActivities(deps: {
         if (captureDirectoryCards) {
           for (const page of directoryPages) {
             if (page.extractionMethod) page.batchFailure = 'before_raw_commit';
+            if (captureDirectoryCardDetails && page.listingProjection) {
+              for (const card of page.listingProjection.cards) delete card.detailDigest;
+            }
           }
         }
         await persistPages();
@@ -1589,9 +1639,21 @@ export function createDiscoveryActivities(deps: {
       runId: string;
     }): Promise<{ companies: number; suppressed: number }> {
       await requireRun(args);
-      return deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      const result = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         return materializeRawCompanies(tx, args);
       }, DISCOVERY_CANONICALIZE_TRANSACTION_OPTIONS);
+      if (directoryMemberContactAddressEnabled()) {
+        const activity = currentActivityContext();
+        await materializeRunDirectoryCardDetails(deps.prisma, {
+          workspaceId: args.workspaceId,
+          runId: args.runId,
+          onCompanySettled: (done, total) => {
+            throwIfActivityCancelled(activity, 'CANONICALIZE_DIRECTORY_DETAIL_CANCELLED');
+            activity?.heartbeat({ stage: 'discovery.canonicalize.directory_card_details', done, total });
+          },
+        });
+      }
+      return result;
     },
 
     /**
@@ -2921,6 +2983,7 @@ export function createDiscoveryActivities(deps: {
               contacts: result.contacts.map((contact) => ({
                 id: contact.id,
                 fullName: contact.fullName,
+                nameDerivedPendingReview: contact.nameDerivedPendingReview,
                 contactPoints: contact.contactPoints.map((point) => ({
                   type: point.type,
                   value: point.value,

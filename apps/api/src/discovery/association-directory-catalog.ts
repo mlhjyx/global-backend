@@ -1025,8 +1025,8 @@ export interface AssociationSourcePolicySeedInput {
   readonly reviewStatus: 'APPROVED';
   readonly robotsStatus: 'ALLOWS';
   readonly termsStatus: 'REVIEWED_OK';
-  readonly personalData: false;
-  readonly allowedPurpose: readonly ['discovery'];
+  readonly personalData: true;
+  readonly allowedPurpose: readonly ['discovery', 'enrichment'];
   readonly retentionDays: 365;
   readonly notes: string;
 }
@@ -1047,8 +1047,8 @@ export function associationDirectorySourcePolicyInputs(): readonly AssociationSo
         reviewStatus: 'APPROVED',
         robotsStatus: entry.robotsStatus,
         termsStatus: entry.termsStatus,
-        personalData: false,
-        allowedPurpose: Object.freeze(['discovery'] as const),
+        personalData: true,
+        allowedPurpose: Object.freeze(['discovery', 'enrichment'] as const),
         retentionDays: 365,
         notes: `${entry.name} [${entry.countryIso}] | tags=${tags} | url=${entry.directoryUrl} | license=${entry.license} | tos=${entry.tosUrl} | verified=${entry.verifiedAt}`,
       }),

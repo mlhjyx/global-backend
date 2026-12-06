@@ -180,6 +180,12 @@ export interface ProviderContactRecord {
   externalIds?: { scheme: string; value: string }[];
   /** 该联系人字段许可（写入 field_evidence.license）——身份源须声明署名义务许可（如 CH=OGL-UK-3.0）；缺省回退 'licensed'。 */
   license?: string;
+  /** 派生/待复核身份（如由清晰的 first.last@ 邮箱推出候选人名）：新建联系人时强制标 `identity.review = PENDING`。 */
+  identityReview?: 'PENDING';
+  /** 仅图片 OCR 产出的个人邮箱携带，由持久化层写入 `field_evidence`（标明 `image_ocr` 与时效）。 */
+  emailOcrEvidence?: import('./contact-image-ocr/config').ImageOcrEvidenceMetadata;
+  /** M3：OCR 阶段已完成的邮箱验证步骤与裁决，供 `contact-persist` 同步落账并标 VALID，防止后续统一验证重复付费。 */
+  emailOcrVerification?: import('./contact-image-ocr/config').ImageOcrEmailVerificationRecord;
 }
 
 /**
@@ -276,6 +282,8 @@ export interface ContactDiscoveryContext {
   seller?: string;
   targetRoles?: string[];
   offering?: string;
+  /** 仅 `CONTACT_IMAGE_OCR_ENABLED` 开启时注入：复用的受治理邮箱验证器（用于图片 OCR 邮箱候选 VALID 校验）。 */
+  imageOcrEmailVerifier?: import('./contact-image-ocr/pipeline').ContactImageEmailVerifier;
 }
 
 /**

@@ -1,12 +1,14 @@
 /**
- * 21 列受审计多通道作战清表（Battle CSV）行构造器（Batch 1.4-C + Batch 1.8A 升级）。
+ * 20 列受审计多通道作战清表（Battle CSV）行构造器（Batch 1.4-C + Batch 1.8A 升级）。
  *
  * 将已过 DataRights EXPORT / 制裁 / 合成隔离 / 抑制过滤后的线索、决策人、公司联络点、
- * 真实公司信号（Trigger）、评审准则证据、Art.14/LIA 合规记录组装为 `BattleCsvRow`，
+ * 真实公司信号（Trigger）、评审准则证据组装为 `BattleCsvRow`，
  * 并经 `renderBattleCsv()` 输出带 UTF-8 BOM 与 CWE-1236 公式中和的正式 CSV。
  */
 import type { Prisma } from '@prisma/client';
 import { classifyContactEmail } from '../discovery/contact-classifier';
+import { formatDisplayContactName } from '../discovery/contact-name-review';
+import { IMAGE_OCR_PENDING_PHONE_DISPLAY_TAG } from '../discovery/contact-image-ocr/config';
 import { resolveCompanyJurisdiction } from '../discovery/jurisdiction-resolver';
 import {
   buildForwardableBlurb,
@@ -44,6 +46,8 @@ export interface BattleContactPoint {
 export interface BattleDecisionMaker {
   readonly id?: string;
   readonly fullName: string;
+  /** 为 true 时表示 fullName 由邮箱推测、待核实，不当真名用于称呼或分级，展示需标「推测·待核」。 */
+  readonly nameDerivedPendingReview?: boolean;
   readonly title: string | null;
   readonly department: string | null;
   readonly points: readonly BattleContactPoint[];
@@ -69,6 +73,8 @@ export interface BattleCompanyChannel {
   readonly channel: string;
   readonly value: string;
   readonly status?: string;
+  readonly review?: 'PENDING';
+  readonly review_reason?: 'IMAGE_OCR';
 }
 
 export interface BattleJudgmentRecord {
@@ -85,8 +91,6 @@ export interface BattleRowBuildInput {
   readonly draft: { subject: string; body: string } | null;
   readonly judgmentRecord?: BattleJudgmentRecord | null;
   readonly companySignals?: readonly LeadPackageCompanySignal[];
-  readonly article14StatusByContactId?: ReadonlyMap<string, string>;
-  readonly hasActiveWorkspaceLia?: boolean;
   readonly sellerName?: string | null;
   readonly sellerProductSummary?: string | null;
   readonly sellerInboundFooter?: string | null;
@@ -356,10 +360,16 @@ function resolveBattleChannels(
     ...companyContactPoints.filter((p) => p.kind === 'email').map((p) => p.value),
     ...switchboard.emails,
   ];
+  // M10：优先采用非待核的公司明文电话；若仅有图片 OCR 待核电话，则在战报展示时显式标明「图片识别·待核」。
+  const phoneChannels = companyContactChannels.filter(
+    (c) => c.channel === 'phone' && c.status !== 'INVALID',
+  );
+  const nonPendingPhone = phoneChannels.find((c) => c.review !== 'PENDING');
+  const pendingOcrPhone = phoneChannels.find((c) => c.review === 'PENDING');
   const companyPhone =
-    companyContactChannels.find((c) => c.channel === 'phone' && c.status !== 'INVALID')?.value ??
+    nonPendingPhone?.value ??
     switchboard.phones[0] ??
-    null;
+    (pendingOcrPhone ? `${pendingOcrPhone.value}（${IMAGE_OCR_PENDING_PHONE_DISPLAY_TAG}）` : null);
   const chosenEmail = contactEmailPoint?.value ?? pickCompanyFallbackEmail(companyEmails);
   const isContactOwnedEmail = contactEmailPoint !== null;
   const chosenVerificationState = effectiveEmailVerificationState(contactEmailPoint);
@@ -469,12 +479,15 @@ function cleanLinkedInFragment(raw: string): string {
 
 function buildValidatedLinkedInNote(args: {
   firstName: string;
+  nameDerivedPendingReview?: boolean;
   companyName: string;
   sellerValueProp: string;
   commonGroundHook: string | null;
 }): string | null {
   const playbook = buildLinkedInCoPilotPlaybook({
-    firstName: args.firstName,
+    firstName: args.nameDerivedPendingReview ? '' : args.firstName,
+    nameDerivedPendingReview: args.nameDerivedPendingReview,
+    language: 'en',
     companyName: args.companyName,
     sellerValueProp: args.sellerValueProp,
     commonGroundHook: args.commonGroundHook,
@@ -487,7 +500,9 @@ function buildValidatedLinkedInNote(args: {
   const safeProp = cleanLinkedInFragment(args.sellerValueProp) || DEFAULT_PRODUCT_BY_LANGUAGE.en;
   const fallback = cleanLinkedInFragment(
     buildLinkedInCoPilotPlaybook({
-      firstName: cleanLinkedInFragment(args.firstName) || 'there',
+      firstName: args.nameDerivedPendingReview ? '' : cleanLinkedInFragment(args.firstName),
+      nameDerivedPendingReview: args.nameDerivedPendingReview,
+      language: 'en',
       companyName: cleanLinkedInFragment(args.companyName) || 'your company',
       sellerValueProp: safeProp,
     }).templates.differentiated_cold,
@@ -528,11 +543,15 @@ function buildBattleOutreachCopy(args: {
   );
   // #96-1：按语种映射部门称呼（零汉字），绝不把中文 track.label 写进外语信。
   const targetDepartmentLabel = localizedDepartmentLabel(track.track, language);
-  const firstName = leadContact?.fullName?.trim().split(/\s+/u)[0] ?? '';
+  const nameDerivedPendingReview = leadContact?.nameDerivedPendingReview === true;
+  const firstName = nameDerivedPendingReview
+    ? ''
+    : (leadContact?.fullName?.trim().split(/\s+/u)[0] ?? '');
   const linkedinNote =
-    contactLinkedin && firstName
+    contactLinkedin && (firstName || nameDerivedPendingReview)
       ? buildValidatedLinkedInNote({
           firstName,
+          nameDerivedPendingReview,
           companyName: input.company.name,
           sellerValueProp: linkedinValueProp,
           commonGroundHook,
@@ -565,9 +584,7 @@ function buildBattleOutreachCopy(args: {
   };
 }
 
-function formatBattleComplianceAndAltChannels(args: {
-  input: BattleRowBuildInput;
-  leadContact: BattleDecisionMaker | null;
+function formatBattleAltChannels(args: {
   d3: ReturnType<typeof evaluateMultiChannelOutreachPolicy>;
   supplierPortalUrl: string | null;
   contactFormOrPageUrl: string | null;
@@ -575,10 +592,8 @@ function formatBattleComplianceAndAltChannels(args: {
   companyPhone: string | null;
   publicWhatsapp: string | null;
   extraSocials: readonly string[];
-}): { legalNoticeStatus: string; vendorPortalOrWhatsapp: string | null } {
+}): string | null {
   const {
-    input,
-    leadContact,
     d3,
     supplierPortalUrl,
     contactFormOrPageUrl,
@@ -587,17 +602,6 @@ function formatBattleComplianceAndAltChannels(args: {
     publicWhatsapp,
     extraSocials,
   } = args;
-  const recordedArt14 = leadContact?.id ? input.article14StatusByContactId?.get(leadContact.id) : undefined;
-  const art14Status = recordedArt14
-    ? `Art.14:${recordedArt14}`
-    : d3.requiresArticle14Notice
-      ? 'Art.14:REQUIRED'
-      : 'Art.14:N/A';
-  const liaStatus = d3.requiresLiaRecord
-    ? input.hasActiveWorkspaceLia
-      ? 'LIA:ACTIVE'
-      : 'LIA:PENDING'
-    : 'LIA:N/A';
   const portalOrWa = [
     supplierPortalUrl ? `Portal:${supplierPortalUrl}` : null,
     contactFormOrPageUrl && contactFormOrPageUrl !== supplierPortalUrl
@@ -610,13 +614,10 @@ function formatBattleComplianceAndAltChannels(args: {
   ]
     .filter(Boolean)
     .join(' | ');
-  return {
-    legalNoticeStatus: `${art14Status}; ${liaStatus}`,
-    vendorPortalOrWhatsapp: portalOrWa || null,
-  };
+  return portalOrWa || null;
 }
 
-/** 将单条已核准线索转换为 21 列作战表行。 */
+/** 将单条已核准线索转换为 20 列作战表行。 */
 export function buildBattleCsvRow(input: BattleRowBuildInput): BattleCsvRow {
   const { lead, company, companyContactPoints, companyContactChannels = [], decisionMakers } = input;
   const namedDecisionMakers = decisionMakers.filter((dm) => !isPlaceholderContact(dm));
@@ -633,6 +634,7 @@ export function buildBattleCsvRow(input: BattleRowBuildInput): BattleCsvRow {
   const channelTier = classifyContactChannelTier({
     // 仅当 chosenEmail 确属具名联系人个人邮箱时按具名直邮分级，避免把公司回退 other 箱误抬为 B 级个人直邮。
     fullName: channels.isContactOwnedEmail ? (leadContact?.fullName ?? null) : null,
+    nameDerivedPendingReview: leadContact?.nameDerivedPendingReview === true,
     title: leadContact?.title ?? null,
     email: channels.chosenEmail,
     emailVerificationState: channels.chosenVerificationState,
@@ -670,9 +672,7 @@ export function buildBattleCsvRow(input: BattleRowBuildInput): BattleCsvRow {
     contactLinkedin: channels.contactLinkedin,
     commonGroundHook: trigger.commonGroundHook,
   });
-  const compliance = formatBattleComplianceAndAltChannels({
-    input,
-    leadContact,
+  const vendorPortalOrWhatsapp = formatBattleAltChannels({
     d3,
     supplierPortalUrl: channels.supplierPortalUrl,
     contactFormOrPageUrl: channels.contactFormOrPageUrl,
@@ -688,7 +688,9 @@ export function buildBattleCsvRow(input: BattleRowBuildInput): BattleCsvRow {
     fitScore: lead.totalScore,
     evidenceSummary: summarizeEvidence(lead, company, input.judgmentRecord),
     channelTier,
-    contactName: leadContact?.fullName ?? null,
+    contactName: leadContact
+      ? formatDisplayContactName(leadContact.fullName, leadContact.nameDerivedPendingReview)
+      : null,
     contactTitle: leadContact?.title ?? null,
     committeeTrack: track.label,
     contactEmail: channels.chosenEmail,
@@ -698,9 +700,8 @@ export function buildBattleCsvRow(input: BattleRowBuildInput): BattleCsvRow {
     triggerHook: trigger.triggerHook,
     linkedinNote: copy.linkedinNote,
     referralInfoDraft: copy.referralInfoDraft,
-    vendorPortalOrWhatsapp: compliance.vendorPortalOrWhatsapp,
+    vendorPortalOrWhatsapp,
     complianceTag: d3.complianceTag,
-    legalNoticeStatus: compliance.legalNoticeStatus,
     sellerInboundFooter: input.sellerInboundFooter ?? null,
     forwardableBlurb: copy.forwardableBlurb,
     outreachWindow: countryOutreachWindow(effectiveCountry),
