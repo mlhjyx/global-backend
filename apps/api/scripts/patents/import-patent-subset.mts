@@ -1,36 +1,43 @@
 #!/usr/bin/env node
 /**
- * P0 专利本地子集受控抽取与导入运维 CLI（仅限主控以 root 在宿主机执行，绝不进引擎运行时容器）。
+ * P0 专利本地子集受控抽取与导入运维 CLI（仅限主控在宿主机独立 checkout 内执行，绝不进引擎运行时容器）。
  *
  * 完整控费与安全闭环：
- *  1. 凭据读取：仅通过宿主机环境变量 `GOOGLE_APPLICATION_CREDENTIALS`（或 `--credentials-file`）指向
- *     主控保管的服务账号文件；
- *  2. 前置 dryRun：每条抽取作业执行前强制跑 `dryRun: true`，写入 `patent.sync_run(DRY_RUN_RECORDED)`；
- *  3. 月度预算闸门：按 `America/Los_Angeles` 自然月汇总 `patent.sync_run` 已用字节 + 本次计划字节：
- *     - 超过 `0.80 TiB` 硬阈值或单作业超绝对安全上限：写入 `HALTED_BUDGET_GUARD`，立即拒绝执行（零计费）；
- *     - 超过 `0.50 TiB` 软阈值：打印结构化软告警，允许继续；
- *  4. 单作业硬顶：`maximumBytesBilled = MIN(单作业绝对上限, CEIL(dryRunBytes * 1.2))`；
- *  5. >10 GB 大结果集零 GCS 处理：默认直接走匿名结果表分页流（`tabledata.list` 免费、0 扫描字节）；
- *     若结果集压缩后超 BigQuery 10 GB 匿名返回上限，支持传入 `--destination-dataset <dataset>` 写入 2 小时
- *     自动过期的临时目标表并在流式落盘后立即删除（无上限、无需 GCS；10 GiB 活跃存储免费额度内 USD 0.00，
- *     即使 15 GiB 存满 2 小时仅约 USD 0.0008）；未指定时遇 `responseTooLarge` 立即停手报错，绝不私自建 GCS 桶；
- *  6. 落盘与入库：流式写入 `/data/global/patents/snapshots/<tag>/*.parquet`（ZSTD 压缩）与 `SHA256SUMS`，
- *     再以 `SET LOCAL ROLE patent_import_writer` 分批装入 `patent.*` 并同事务发布 `patent.data_generation` 哨兵。
+ *  1. 凭据隔离：服务账号仅从宿主机 `GOOGLE_APPLICATION_CREDENTIALS` 或 `--credentials-file` 读取；
+ *     管理库连接串优先从 `--database-url-file`（强制校验 0600/0400 权限）读取，严禁把口令写在命令行参数上；
+ *  2. 孤儿行清理：启动时自动将心跳超时（>30m）的残留 RUNNING/REBUILDING 行收口为 FAILED；
+ *  3. 前置 dryRun 与双层硬顶：每条未命中本地检查点的作业执行前必跑 `dryRun: true` 并写 `DRY_RUN_RECORDED`，
+ *     `maximumBytesBilled = MIN(单作业绝对上限, CEIL(dryRunBytes * 1.2))`；
+ *  4. 零漏记预占账本与断点续读（修复阻塞 1）：
+ *     - 月度已用量按 `America/Los_Angeles` 自然月对全部非 dry-run 行汇总 `COALESCE(bytes_billed, maximum_bytes_billed)`
+ *       （注意：仅覆盖本地 `patent.sync_run` 账本，同 GCP 账单账户下的外部查询需在控制台另行核对）；
+ *     - 每个计费作业在 `createQueryJob` 之前先写 `sync_run(status='RUNNING', maximum_bytes_billed=<cap>)` 预占额度，
+ *       拿到 `jobId`（及临时表 ID）立即回写；成功后回填 `bytes_billed` 并写目标级 SHA-256 检查点；失败保留预占额度；
+ *     - 重跑时已写妥检查点与 Parquet 校验通过的目标自动跳过；BigQuery 作业已创建但流式拉取中断的目标通过记录的
+ *       `jobId` 走免费 `getQueryResultsStream` 重读，绝不重新发起计费查询；
+ *     - 抽取阶段完成即独立提交全部计费账目，不依赖后续入库成败；
+ *  5. >10 GB 结果集零 GCS 安全处理（修复必修 7）：
+ *     - 若指定 `--destination-dataset`，执行前强制校验该 dataset 的 `defaultTableExpirationMs <= 7200000`（2h），
+ *       执行前预先创建带 2h 过期时间的临时目标表，表 ID 打日志并写入 `sync_run.notes`；
+ *     - `setMetadata` 或 `finally` 删表失败时显式报错并打印 `bq rm -f -t` 手工清理命令，绝不静默吞错；
+ *  6. 增量护栏（修复必修 1/2）：本 PR 中 `--mode incremental` 直接以 `PATENT_INCREMENTAL_DISABLED` 拒绝执行。
  */
 
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { BigQuery, type Table } from '@google-cloud/bigquery';
 import { Prisma, PrismaClient } from '@prisma/client';
 import {
-  assertPatentImportDatabaseUrl,
+  closeStaleRunningSyncRuns,
   exportStratifiedAssigneeSample,
   loadSnapshotsIntoDatabase,
+  resolvePatentImportDatabaseUrl,
   runAsPatentImportWriter,
   sanitizeExecutedBy,
 } from './lib/patent-db-loader.mts';
 import {
   ParquetFileWriter,
+  sha256File,
   writeSnapshotManifest,
   type ParquetRow,
 } from './lib/patent-parquet.mts';
@@ -49,6 +56,8 @@ import {
   type PatentExtractionTarget,
 } from './lib/patent-sql-queries.mts';
 
+const MAX_DEST_DATASET_EXPIRATION_MS = 7_200_000; // 2 hours
+
 export interface ImportCliArgs {
   readonly mode: 'initial' | 'incremental';
   readonly dryRunOnly: boolean;
@@ -61,6 +70,7 @@ export interface ImportCliArgs {
   readonly credentialsFile: string | null;
   readonly projectId: string | null;
   readonly destinationDataset: string | null;
+  readonly databaseUrlFile: string | null;
   readonly executedBy: string;
   readonly exportSamplePath: string | null;
   readonly allowPooledPort: boolean;
@@ -80,13 +90,33 @@ function defaultSnapshotTag(now: Date = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
-function shiftYyyymmddByDays(yyyymmdd: number, deltaDays: number): number {
-  const y = Math.floor(yyyymmdd / 10000);
-  const m = Math.floor((yyyymmdd % 10000) / 100) - 1;
-  const d = yyyymmdd % 100;
-  const dt = new Date(Date.UTC(y, m, d));
-  dt.setUTCDate(dt.getUTCDate() + deltaDays);
-  return todayYyyymmddUtc(dt);
+export function assertValidYyyymmdd(raw: string | number, flagName: string): number {
+  const str = String(raw).trim();
+  if (!/^[0-9]{8}$/u.test(str)) {
+    throw new Error(
+      `PATENT_IMPORT_INVALID_DATE: ${flagName} must be an 8-digit YYYYMMDD calendar date, got "${raw}"`,
+    );
+  }
+  const num = Number(str);
+  const y = Math.floor(num / 10000);
+  const m = Math.floor((num % 10000) / 100);
+  const d = num % 100;
+  if (y < 1800 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) {
+    throw new Error(
+      `PATENT_IMPORT_INVALID_DATE: ${flagName}="${str}" is out of valid calendar range`,
+    );
+  }
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() + 1 !== m ||
+    dt.getUTCDate() !== d
+  ) {
+    throw new Error(
+      `PATENT_IMPORT_INVALID_DATE: ${flagName}="${str}" is not a real calendar date`,
+    );
+  }
+  return num;
 }
 
 export function parseImportArgs(argv: ReadonlyArray<string>): ImportCliArgs {
@@ -102,47 +132,76 @@ export function parseImportArgs(argv: ReadonlyArray<string>): ImportCliArgs {
     process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim() || null;
   let projectId: string | null = process.env.GOOGLE_CLOUD_PROJECT?.trim() || null;
   let destinationDataset: string | null = null;
+  let databaseUrlFile: string | null =
+    process.env.PATENT_IMPORT_DATABASE_URL_FILE?.trim() || null;
   let executedBy = 'coordinator-root-cli';
   let exportSamplePath: string | null = null;
   let allowPooledPort = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
-    if (arg === '--mode') mode = argv[++i] === 'incremental' ? 'incremental' : 'initial';
-    else if (arg === '--dry-run-only') dryRunOnly = true;
+    if (arg === '--mode') {
+      const val = (argv[++i] ?? '').trim();
+      if (val !== 'initial' && val !== 'incremental') {
+        throw new Error(
+          `PATENT_IMPORT_INVALID_MODE: --mode must be "initial" or "incremental", got "${val}"`,
+        );
+      }
+      if (val === 'incremental') {
+        throw new Error(
+          'PATENT_INCREMENTAL_DISABLED: --mode incremental is disabled in PR-3a until full incremental snapshot replay lands prior to the first monthly sync',
+        );
+      }
+      mode = val;
+    } else if (arg === '--dry-run-only') dryRunOnly = true;
     else if (arg === '--extract-only') extractOnly = true;
     else if (arg === '--snapshots-root') snapshotsRoot = resolve(argv[++i]!);
     else if (arg === '--snapshot-tag') snapshotTag = argv[++i]!.trim();
-    else if (arg === '--from-date') fromDate = Number(argv[++i]);
-    else if (arg === '--to-date') toDate = Number(argv[++i]);
-    else if (arg === '--with-benchmark-anchor') includeBenchmarkAnchor = true;
+    else if (arg === '--from-date') {
+      fromDate = assertValidYyyymmdd(argv[++i] ?? '', '--from-date');
+    } else if (arg === '--to-date') {
+      toDate = assertValidYyyymmdd(argv[++i] ?? '', '--to-date');
+    } else if (arg === '--with-benchmark-anchor') includeBenchmarkAnchor = true;
     else if (arg === '--skip-benchmark-anchor') includeBenchmarkAnchor = false;
     else if (arg === '--credentials-file') credentialsFile = resolve(argv[++i]!);
     else if (arg === '--project-id') projectId = argv[++i]!.trim();
     else if (arg === '--destination-dataset') destinationDataset = argv[++i]!.trim();
-    else if (arg === '--executed-by') executedBy = argv[++i]!.trim();
+    else if (arg === '--database-url-file') databaseUrlFile = resolve(argv[++i]!);
+    else if (arg === '--database-url' || arg.startsWith('--database-url=')) {
+      throw new Error(
+        'PATENT_DATABASE_URL_CLI_ARG_FORBIDDEN: pass --database-url-file <0600-path> instead of exposing credentials on CLI argv',
+      );
+    } else if (arg === '--executed-by') executedBy = argv[++i]!.trim();
     else if (arg === '--export-assignee-sample') exportSamplePath = resolve(argv[++i]!);
     else if (arg === '--allow-pooled-port') allowPooledPort = true;
     else if (arg === '--help' || arg === '-h') {
-      console.log(`Usage: pnpm --dir /global/backend exec tsx apps/api/scripts/patents/import-patent-subset.mts [options]
-  --mode initial|incremental          Extraction mode (default: initial)
+      console.log(`Usage: <node22.23.4+> --import tsx apps/api/scripts/patents/import-patent-subset.mts [options]
+  (Run inside an isolated checkout at the verified commit with frozen dependencies installed)
+  --database-url-file <path>          Path to 0600-permission file containing direct PG 5432 admin URL
+  --credentials-file <path>           Service account JSON path (default: $GOOGLE_APPLICATION_CREDENTIALS)
+  --mode initial                      Extraction mode (default: initial; incremental is disabled in PR-3a)
   --dry-run-only                      Run BigQuery dry-run & record patent.sync_run without executing billable jobs
-  --extract-only                      Extract Parquet snapshots & SHA256SUMS without loading PostgreSQL
+  --extract-only                      Extract Parquet snapshots & SHA256SUMS (booking billed bytes) without loading PostgreSQL
   --snapshots-root <dir>              Snapshot root directory (default: /data/global/patents/snapshots)
   --snapshot-tag <YYYY-MM-DD>         Snapshot folder tag (default: today UTC)
-  --from-date <YYYYMMDD>              Override start publication_date (default: 20220101 for initial, watermark-14d for incremental)
-  --to-date <YYYYMMDD>                Override end publication_date (default: today UTC)
+  --from-date <YYYYMMDD>              Start publication_date (default: 20220101 for initial)
+  --to-date <YYYYMMDD>                End publication_date (default: today UTC)
   --with-benchmark-anchor             Include 2017-2021 benchmark_anchor job (default: true on initial if snapshot absent)
   --skip-benchmark-anchor             Skip 2017-2021 benchmark_anchor job
-  --credentials-file <path>           Service account JSON path (default: $GOOGLE_APPLICATION_CREDENTIALS)
   --project-id <id>                   Google Cloud project ID override
-  --destination-dataset <dataset>     Optional BigQuery dataset for 2h-TTL temp destination table if result >10 GB (no GCS)
+  --destination-dataset <dataset>     Optional BigQuery dataset (must have defaultTableExpirationMs <= 7200000) for >10 GB results
   --executed-by <id>                  Machine/operator identifier matching ^[a-z0-9_.:-]{1,64}$
   --export-assignee-sample <path>     Export 200 stratified real assignees JSONL after DB load`);
       process.exit(0);
     } else {
       throw new Error(`PATENT_IMPORT_UNKNOWN_ARG: ${arg}`);
     }
+  }
+
+  if (fromDate !== null && fromDate > toDate) {
+    throw new Error(
+      `PATENT_IMPORT_INVALID_DATE_RANGE: --from-date (${fromDate}) must be <= --to-date (${toDate})`,
+    );
   }
 
   const benchmarkDir = join(snapshotsRoot, 'benchmark-anchor-2017-2021');
@@ -163,22 +222,48 @@ export function parseImportArgs(argv: ReadonlyArray<string>): ImportCliArgs {
     credentialsFile,
     projectId,
     destinationDataset,
+    databaseUrlFile,
     executedBy: sanitizeExecutedBy(executedBy),
     exportSamplePath,
     allowPooledPort,
   };
 }
 
+export interface TempTableCreatedInfo {
+  readonly fullTableSpec: string;
+  readonly datasetId: string;
+  readonly tableId: string;
+}
+
 export interface BigQueryAdapterLike {
-  dryRunQuery(sql: string, params: Record<string, number>): Promise<{ totalBytesProcessed: bigint }>;
+  validateDestinationDataset?(datasetId: string): Promise<void>;
+  dryRunQuery(
+    sql: string,
+    params: Record<string, number>,
+  ): Promise<{ totalBytesProcessed: bigint }>;
   streamQueryRows(opts: {
     target: PatentExtractionTarget;
     sql: string;
     params: Record<string, number>;
     maximumBytesBilled: bigint;
     destinationDataset?: string | null;
+    onTempTableCreated?: (info: TempTableCreatedInfo) => Promise<void> | void;
+    onJobCreated?: (jobId: string, tempTable?: TempTableCreatedInfo | null) => Promise<void> | void;
     onRow: (row: Record<string, unknown>) => void;
   }): Promise<{ jobId: string; totalBytesBilled: bigint; rowCount: number }>;
+  resumeJobRead?(opts: {
+    target: PatentExtractionTarget;
+    jobId: string;
+    destinationDataset?: string | null;
+    tempTableId?: string | null;
+    onRow: (row: Record<string, unknown>) => void;
+  }): Promise<{ jobId: string; totalBytesBilled: bigint; rowCount: number }>;
+}
+
+function isBigQueryNotFoundError(err: unknown): boolean {
+  const code = (err as { code?: number | string })?.code;
+  const msg = String((err as { message?: string })?.message ?? err);
+  return code === 404 || code === '404' || /Not found:\s+Table/iu.test(msg);
 }
 
 function createGoogleBigQueryAdapter(
@@ -186,7 +271,7 @@ function createGoogleBigQueryAdapter(
   projectId?: string | null,
 ): BigQueryAdapterLike {
   if (!existsSync(credentialsFile)) {
-    throw new Error(`PATENT_BQ_CREDENTIALS_FILE_NOT_FOUND: ${credentialsFile}`);
+    throw new Error('PATENT_BQ_CREDENTIALS_FILE_NOT_FOUND: specified credentials file does not exist');
   }
   const bq = new BigQuery({
     keyFilename: credentialsFile,
@@ -194,6 +279,18 @@ function createGoogleBigQueryAdapter(
   });
 
   return {
+    async validateDestinationDataset(datasetId: string) {
+      const dataset = bq.dataset(datasetId);
+      const [meta] = await dataset.getMetadata();
+      const rawExp = meta?.defaultTableExpirationMs;
+      const expMs = Number(rawExp ?? NaN);
+      if (!Number.isFinite(expMs) || expMs <= 0 || expMs > MAX_DEST_DATASET_EXPIRATION_MS) {
+        throw new Error(
+          `PATENT_BQ_DEST_DATASET_EXPIRATION_INVALID: dataset "${datasetId}" must set defaultTableExpirationMs <= ${MAX_DEST_DATASET_EXPIRATION_MS} (2h), got ${String(rawExp ?? 'unset')}`,
+        );
+      }
+    },
+
     async dryRunQuery(sql, params) {
       const [job] = await bq.createQueryJob({
         query: sql,
@@ -214,9 +311,14 @@ function createGoogleBigQueryAdapter(
       params,
       maximumBytesBilled,
       destinationDataset,
+      onTempTableCreated,
+      onJobCreated,
       onRow,
     }) {
       let tempTable: Table | null = null;
+      let tempInfo: TempTableCreatedInfo | null = null;
+      let primaryError: unknown = null;
+
       try {
         const jobOptions: Record<string, unknown> = {
           query: sql,
@@ -227,24 +329,63 @@ function createGoogleBigQueryAdapter(
 
         if (destinationDataset) {
           const dataset = bq.dataset(destinationDataset);
-          const tableId = `tmp_patent_${target}_${Date.now()}`;
-          tempTable = dataset.table(tableId);
-          jobOptions.destination = tempTable;
+          const tableId = `tmp_patent_${target}_${Date.now()}_${process.pid}`;
+          const expirationMs = Date.now() + MAX_DEST_DATASET_EXPIRATION_MS;
+          const [createdTable] = await dataset.createTable(tableId, {
+            expirationTime: String(expirationMs),
+          });
+          tempTable = createdTable;
+          const resolvedProj =
+            createdTable.projectId || projectId || bq.projectId || '<project>';
+          const fullTableSpec = `${resolvedProj}:${destinationDataset}.${tableId}`;
+          tempInfo = {
+            fullTableSpec,
+            datasetId: destinationDataset,
+            tableId,
+          };
+          console.log(
+            JSON.stringify({
+              event: 'PATENT_BQ_TEMP_TABLE_CREATED',
+              target,
+              fullTableSpec,
+              expirationIso: new Date(expirationMs).toISOString(),
+            }),
+          );
+          if (onTempTableCreated) {
+            await onTempTableCreated(tempInfo);
+          }
+          jobOptions.destination = createdTable;
           jobOptions.writeDisposition = 'WRITE_TRUNCATE';
         }
 
         const [job] = await bq.createQueryJob(jobOptions);
         const jobId = job.id ?? `bq-${target}-${Date.now()}`;
+        if (onJobCreated) {
+          await onJobCreated(jobId, tempInfo);
+        }
 
-        // 若使用临时目标表，先等待查询完成并设 2 小时过期兜底，再用免费 tabledata.list 流式拉取
         let rowCount = 0;
-        if (tempTable) {
+        if (tempTable && tempInfo) {
           await job.getQueryResults({ maxResults: 1 });
-          await tempTable
-            .setMetadata({
-              expirationTime: String(Date.now() + 2 * 3600 * 1000),
-            })
-            .catch(() => {});
+          try {
+            await tempTable.setMetadata({
+              expirationTime: String(Date.now() + MAX_DEST_DATASET_EXPIRATION_MS),
+            });
+          } catch (metaErr) {
+            const cleanupCmd = `bq rm -f -t ${tempInfo.fullTableSpec}`;
+            console.error(
+              JSON.stringify({
+                event: 'PATENT_BQ_TEMP_TABLE_EXPIRATION_SET_FAILED',
+                target,
+                fullTableSpec: tempInfo.fullTableSpec,
+                manualCleanupCommand: cleanupCmd,
+                error: metaErr instanceof Error ? metaErr.message : String(metaErr),
+              }),
+            );
+            throw new Error(
+              `PATENT_BQ_TEMP_TABLE_EXPIRATION_SET_FAILED: failed to refresh 2h expiration on ${tempInfo.fullTableSpec}; run manual cleanup: ${cleanupCmd}`,
+            );
+          }
 
           await new Promise<void>((resolveStream, rejectStream) => {
             tempTable!
@@ -268,7 +409,7 @@ function createGoogleBigQueryAdapter(
                 if (/Response too large to return|responseTooLarge/iu.test(err.message)) {
                   rejectStream(
                     new Error(
-                      `PATENT_BQ_RESPONSE_TOO_LARGE: ${target} result exceeded BigQuery 10 GB anonymous response cap. Re-run with --destination-dataset <dataset> (2h auto-expiring temp table, 0 GCS needed, ~$0.00 cost);original=${err.message}`,
+                      `PATENT_BQ_RESPONSE_TOO_LARGE: ${target} result exceeded BigQuery 10 GB anonymous response cap. Re-run with --destination-dataset <dataset> (2h auto-expiring temp table, 0 GCS needed); original=${err.message}`,
                     ),
                   );
                   return;
@@ -290,11 +431,107 @@ function createGoogleBigQueryAdapter(
           totalBytesBilled: BigInt(String(billedRaw)),
           rowCount,
         };
+      } catch (err) {
+        primaryError = err;
+        throw err;
       } finally {
-        if (tempTable) {
-          await tempTable.delete({ ignoreNotFound: true }).catch(() => {});
+        if (tempTable && tempInfo) {
+          try {
+            await tempTable.delete();
+          } catch (delErr) {
+            if (!isBigQueryNotFoundError(delErr)) {
+              const cleanupCmd = `bq rm -f -t ${tempInfo.fullTableSpec}`;
+              console.error(
+                JSON.stringify({
+                  event: 'PATENT_BQ_TEMP_TABLE_DELETE_FAILED',
+                  target,
+                  fullTableSpec: tempInfo.fullTableSpec,
+                  manualCleanupCommand: cleanupCmd,
+                  error: delErr instanceof Error ? delErr.message : String(delErr),
+                }),
+              );
+              if (!primaryError) {
+                throw new Error(
+                  `PATENT_BQ_TEMP_TABLE_DELETE_FAILED: failed to delete ${tempInfo.fullTableSpec}; run manual cleanup: ${cleanupCmd}`,
+                );
+              }
+            }
+          }
         }
       }
+    },
+
+    async resumeJobRead({ target, jobId, destinationDataset, tempTableId, onRow }) {
+      const job = bq.job(jobId);
+      const [meta] = await job.getMetadata();
+      const errResult = meta?.status?.errorResult;
+      if (errResult) {
+        throw new Error(
+          `PATENT_BQ_RESUME_JOB_FAILED: job=${jobId} failed on BigQuery: ${JSON.stringify(errResult)}`,
+        );
+      }
+
+      let rowCount = 0;
+      if (destinationDataset && tempTableId) {
+        const table = bq.dataset(destinationDataset).table(tempTableId);
+        await job.getQueryResults({ maxResults: 1 });
+        const fullSpec = `${table.projectId || projectId || bq.projectId || '<project>'}:${destinationDataset}.${tempTableId}`;
+        try {
+          await new Promise<void>((resolveStream, rejectStream) => {
+            table
+              .createReadStream()
+              .on('data', (row: Record<string, unknown>) => {
+                rowCount += 1;
+                onRow(row);
+              })
+              .on('error', rejectStream)
+              .on('end', resolveStream);
+          });
+        } finally {
+          try {
+            await table.delete();
+          } catch (delErr) {
+            if (!isBigQueryNotFoundError(delErr)) {
+              const cleanupCmd = `bq rm -f -t ${fullSpec}`;
+              console.error(
+                JSON.stringify({
+                  event: 'PATENT_BQ_TEMP_TABLE_DELETE_FAILED',
+                  target,
+                  fullTableSpec: fullSpec,
+                  manualCleanupCommand: cleanupCmd,
+                  error: delErr instanceof Error ? delErr.message : String(delErr),
+                }),
+              );
+              throw new Error(
+                `PATENT_BQ_TEMP_TABLE_DELETE_FAILED: failed to delete ${fullSpec}; run manual cleanup: ${cleanupCmd}`,
+              );
+            }
+          }
+        }
+      } else {
+        await new Promise<void>((resolveStream, rejectStream) => {
+          job
+            .getQueryResultsStream()
+            .on('data', (row: Record<string, unknown>) => {
+              rowCount += 1;
+              onRow(row);
+            })
+            .on('error', rejectStream)
+            .on('end', resolveStream);
+        });
+      }
+
+      const [finalMeta] = await job.getMetadata();
+      const billedRaw =
+        finalMeta?.statistics?.query?.totalBytesBilled ??
+        finalMeta?.statistics?.totalBytesProcessed ??
+        '0';
+
+      return {
+        jobId,
+        totalBytesBilled: BigInt(String(billedRaw)),
+        rowCount,
+      };
     },
   };
 }
@@ -350,22 +587,173 @@ function mapBqPublicationRowToParquet(raw: Record<string, unknown>): ParquetRow 
   };
 }
 
+function mapBqTargetRowToParquet(
+  target: PatentExtractionTarget,
+  r: Record<string, unknown>,
+): ParquetRow {
+  if (target === 'publication') {
+    return mapBqPublicationRowToParquet(r);
+  }
+  if (target === 'citation_edge') {
+    return {
+      citing_publication_number: String(r.citing_publication_number ?? ''),
+      cited_publication_number: String(r.cited_publication_number ?? ''),
+      citing_publication_date:
+        r.citing_publication_date != null ? Number(r.citing_publication_date) : null,
+      citing_filing_date:
+        r.citing_filing_date != null ? Number(r.citing_filing_date) : null,
+      cited_filing_date:
+        r.cited_filing_date != null ? Number(r.cited_filing_date) : null,
+      citation_origin: String(r.citation_origin ?? 'unknown'),
+      raw_category: String(r.raw_category ?? ''),
+      raw_type: String(r.raw_type ?? ''),
+    };
+  }
+  return {
+    publication_number: String(r.publication_number ?? ''),
+    family_id: r.family_id != null ? String(r.family_id) : null,
+    publication_date:
+      r.publication_date != null ? Number(r.publication_date) : null,
+    primary_cpc: r.primary_cpc != null ? String(r.primary_cpc) : null,
+    assignees_harmonized_json: JSON.stringify(
+      Array.isArray(r.assignees_harmonized) ? r.assignees_harmonized : [],
+    ),
+  };
+}
+
+function parquetSchemaForTarget(target: PatentExtractionTarget) {
+  if (target === 'publication') return PUBLICATION_PARQUET_SCHEMA;
+  if (target === 'citation_edge') return CITATION_EDGE_PARQUET_SCHEMA;
+  return BENCHMARK_ANCHOR_PARQUET_SCHEMA;
+}
+
+function rowGroupSizeForTarget(target: PatentExtractionTarget): number {
+  if (target === 'publication') return 5_000;
+  if (target === 'citation_edge') return 20_000;
+  return 10_000;
+}
+
+interface TargetCheckpointFile {
+  readonly version: 1;
+  readonly target: PatentExtractionTarget;
+  readonly fileName: string;
+  readonly sha256: string;
+  readonly rowCount: number;
+  readonly bytesBilled: string;
+  readonly jobId: string;
+  readonly syncRunId: string;
+  readonly fromDate: number;
+  readonly toDate: number;
+}
+
+interface TargetInflightFile {
+  readonly version: 1;
+  readonly target: PatentExtractionTarget;
+  readonly syncRunId: string;
+  readonly jobId: string;
+  readonly maxCap: string;
+  readonly fromDate: number;
+  readonly toDate: number;
+  readonly destinationDataset: string | null;
+  readonly tempTableId: string | null;
+  readonly fullTableSpec: string | null;
+}
+
+function readTargetCheckpoint(
+  targetDir: string,
+  target: PatentExtractionTarget,
+  params: Record<string, number>,
+): TargetCheckpointFile | null {
+  const cpPath = join(targetDir, `.checkpoint-${target}.json`);
+  if (!existsSync(cpPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(cpPath, 'utf8')) as TargetCheckpointFile;
+    if (parsed.version !== 1 || parsed.target !== target) return null;
+    if (target !== 'benchmark_anchor') {
+      if (parsed.fromDate !== params.fromDate || parsed.toDate !== params.toDate) {
+        return null;
+      }
+    }
+    const parquetPath = join(targetDir, parsed.fileName);
+    if (!existsSync(parquetPath)) return null;
+    if (sha256File(parquetPath) !== parsed.sha256) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeTargetCheckpoint(targetDir: string, cp: TargetCheckpointFile): void {
+  const cpPath = join(targetDir, `.checkpoint-${cp.target}.json`);
+  const tmpPath = `${cpPath}.tmp.${process.pid}`;
+  writeFileSync(tmpPath, `${JSON.stringify(cp, null, 2)}\n`, 'utf8');
+  renameSync(tmpPath, cpPath);
+}
+
+function readTargetInflight(
+  targetDir: string,
+  target: PatentExtractionTarget,
+  params: Record<string, number>,
+): TargetInflightFile | null {
+  const p = join(targetDir, `.inflight-${target}.json`);
+  if (!existsSync(p)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(p, 'utf8')) as TargetInflightFile;
+    if (parsed.version !== 1 || parsed.target !== target || !parsed.jobId) return null;
+    if (target !== 'benchmark_anchor') {
+      if (parsed.fromDate !== params.fromDate || parsed.toDate !== params.toDate) {
+        return null;
+      }
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeTargetInflight(targetDir: string, info: TargetInflightFile): void {
+  const p = join(targetDir, `.inflight-${info.target}.json`);
+  const tmpPath = `${p}.tmp.${process.pid}`;
+  writeFileSync(tmpPath, `${JSON.stringify(info, null, 2)}\n`, 'utf8');
+  renameSync(tmpPath, p);
+}
+
+function removeTargetInflight(targetDir: string, target: PatentExtractionTarget): void {
+  const p = join(targetDir, `.inflight-${target}.json`);
+  try {
+    if (existsSync(p)) unlinkSync(p);
+  } catch {
+    // ignore
+  }
+}
+
 export async function executeControlledPatentImport(
   args: ImportCliArgs,
   deps?: { bqAdapter?: BigQueryAdapterLike; db?: PrismaClient },
 ): Promise<{
   readonly haltedByBudget: boolean;
   readonly softWarningTriggered: boolean;
+  readonly skippedCheckpointedTargets: PatentExtractionTarget[];
+  readonly resumedJobTargets: PatentExtractionTarget[];
   readonly dryRunBytesByTarget: Record<string, string>;
   readonly billedBytesByTarget: Record<string, string>;
   readonly loadSummary: Awaited<ReturnType<typeof loadSnapshotsIntoDatabase>> | null;
 }> {
-  const databaseUrl = assertPatentImportDatabaseUrl(
-    process.env.PATENT_IMPORT_DATABASE_URL || process.env.DATABASE_URL,
-    { allowPooledPort: args.allowPooledPort },
-  );
+  if (args.mode === 'incremental') {
+    throw new Error(
+      'PATENT_INCREMENTAL_DISABLED: --mode incremental is disabled in PR-3a until full incremental snapshot replay lands prior to the first monthly sync',
+    );
+  }
+
   const ownDb = !deps?.db;
-  const db = deps?.db ?? new PrismaClient({ datasourceUrl: databaseUrl });
+  const db =
+    deps?.db ??
+    new PrismaClient({
+      datasourceUrl: resolvePatentImportDatabaseUrl({
+        databaseUrlFile: args.databaseUrlFile,
+        allowPooledPort: args.allowPooledPort,
+      }),
+    });
 
   const bq =
     deps?.bqAdapter ??
@@ -380,65 +768,109 @@ export async function executeControlledPatentImport(
 
   try {
     const billingMonth = currentBillingMonth();
-
-    // 确定水位线窗口
-    let fromDate = args.fromDate;
-    if (!fromDate) {
-      if (args.mode === 'incremental') {
-        const prev = await db.$queryRaw<Array<{ max_to: number | null }>>(Prisma.sql`
-          SELECT max(watermark_to_date) AS max_to
-          FROM patent.sync_run
-          WHERE status = 'SUCCEEDED' AND data_ready = true
-        `);
-        const prevTo = prev[0]?.max_to;
-        fromDate = prevTo ? shiftYyyymmddByDays(prevTo, -14) : 20220101;
-      } else {
-        fromDate = 20220101;
-      }
+    const fromDate = args.fromDate ?? 20220101;
+    if (fromDate > args.toDate) {
+      throw new Error(
+        `PATENT_IMPORT_INVALID_DATE_RANGE: fromDate (${fromDate}) > toDate (${args.toDate})`,
+      );
     }
 
-    // 查询本月已记账字节
-    const usedRow = await db.$queryRaw<Array<{ used_bytes: bigint | null }>>(Prisma.sql`
-      SELECT COALESCE(SUM(bytes_billed), 0)::bigint AS used_bytes
+    // 1. 先收口超时（>30m）的旧 RUNNING/REBUILDING 孤儿行
+    await closeStaleRunningSyncRuns(db, args.executedBy);
+
+    // 2. 若指定 --destination-dataset，执行前先校验其默认表过期时间 <= 7200000 ms（2h）
+    if (args.destinationDataset && bq.validateDestinationDataset) {
+      await bq.validateDestinationDataset(args.destinationDataset);
+    }
+
+    const mainDir = join(args.snapshotsRoot, args.snapshotTag);
+    const benchPermanentDir = join(args.snapshotsRoot, 'benchmark-anchor-2017-2021');
+
+    // 3. 汇总当月已入账或预占额度：非 dry-run 行一律按最坏情况取 COALESCE(bytes_billed, maximum_bytes_billed)
+    const monthRow = await db.$queryRaw<Array<{ used_bytes: bigint }>>(Prisma.sql`
+      SELECT COALESCE(SUM(COALESCE(bytes_billed, maximum_bytes_billed)), 0)::bigint AS used_bytes
       FROM patent.sync_run
       WHERE billing_month = ${billingMonth}
-        AND bytes_billed IS NOT NULL
+        AND job_kind <> 'DRY_RUN_PROBE'
+        AND status NOT IN ('DRY_RUN_RECORDED', 'HALTED_BUDGET_GUARD')
     `);
-    const monthUsedBefore = usedRow[0]?.used_bytes ?? 0n;
+    const monthUsedBefore = BigInt(monthRow[0]?.used_bytes ?? 0n);
 
-    const plannedJobs: Array<{
+    // 4. 组装计划任务并识别：已完成检查点的目标（直接跳过）、已有 BigQuery jobId 可免费续读的目标、需新发查询的目标
+    const allCandidateJobs: Array<{
       target: PatentExtractionTarget;
       sql: string;
       params: Record<string, number>;
+      targetDir: string;
+      fileName: string;
     }> = [
       {
         target: 'publication',
         sql: BQ_SQL_PUBLICATION,
         params: { fromDate, toDate: args.toDate },
+        targetDir: mainDir,
+        fileName: 'publication-00000.parquet',
       },
       {
         target: 'citation_edge',
         sql: BQ_SQL_CITATION_EDGE,
         params: { fromDate, toDate: args.toDate },
+        targetDir: mainDir,
+        fileName: 'citation_edge-00000.parquet',
       },
     ];
     if (args.includeBenchmarkAnchor) {
-      plannedJobs.push({
+      allCandidateJobs.push({
         target: 'benchmark_anchor',
         sql: BQ_SQL_BENCHMARK_ANCHOR,
         params: { fromDate: 20170101, toDate: 20211231 },
+        targetDir: benchPermanentDir,
+        fileName: 'benchmark_anchor-00000.parquet',
       });
     }
 
+    const skippedCheckpointedTargets: PatentExtractionTarget[] = [];
+    const resumableInflightByTarget = new Map<
+      PatentExtractionTarget,
+      TargetInflightFile
+    >();
+    const jobsNeedingNewQuery: typeof allCandidateJobs = [];
+    const mainManifestFiles: string[] = [];
+    const billedMap = new Map<PatentExtractionTarget, bigint>();
+    const bqJobIds: string[] = [];
+
+    for (const job of allCandidateJobs) {
+      if (!args.dryRunOnly) {
+        const cp = readTargetCheckpoint(job.targetDir, job.target, job.params);
+        if (cp) {
+          skippedCheckpointedTargets.push(job.target);
+          billedMap.set(job.target, BigInt(cp.bytesBilled));
+          bqJobIds.push(cp.jobId);
+          if (job.target !== 'benchmark_anchor') {
+            mainManifestFiles.push(cp.fileName);
+          }
+          continue;
+        }
+
+        const inflight = readTargetInflight(job.targetDir, job.target, job.params);
+        if (inflight && bq.resumeJobRead) {
+          resumableInflightByTarget.set(job.target, inflight);
+          continue;
+        }
+      }
+      jobsNeedingNewQuery.push(job);
+    }
+
+    // 5. 对所有需要新发起计费查询的目标逐个跑 dryRun 并记录审计行
     const dryRunMap = new Map<PatentExtractionTarget, bigint>();
     let totalPlannedDryRun = 0n;
 
-    for (const job of plannedJobs) {
+    for (const job of jobsNeedingNewQuery) {
       const { totalBytesProcessed } = await bq.dryRunQuery(job.sql, job.params);
       dryRunMap.set(job.target, totalBytesProcessed);
       totalPlannedDryRun += totalBytesProcessed;
 
-      let jobCap: bigint | null = null;
+      let jobCap: bigint;
       try {
         jobCap = computeJobMaxBytesBilled(job.target, totalBytesProcessed);
       } catch (capErr) {
@@ -480,12 +912,12 @@ export async function executeControlledPatentImport(
     const projectedMonthBytes = monthUsedBefore + totalPlannedDryRun;
     const softWarningTriggered = projectedMonthBytes > MONTHLY_SOFT_WARN_BYTES;
 
-    if (projectedMonthBytes > MONTHLY_HARD_STOP_BYTES) {
+    if (jobsNeedingNewQuery.length > 0 && projectedMonthBytes > MONTHLY_HARD_STOP_BYTES) {
       const overFreeTierBytes =
         projectedMonthBytes > TIB_BYTES ? projectedMonthBytes - TIB_BYTES : 0n;
       const estimatedUsd =
         (Number(overFreeTierBytes) / Number(TIB_BYTES)) * 6.25;
-      const reason = `PATENT_MONTHLY_HARD_BUDGET_EXCEEDED: billingMonth=${billingMonth} usedBefore=${monthUsedBefore} plannedDryRun=${totalPlannedDryRun} projected=${projectedMonthBytes} > hardStop=${MONTHLY_HARD_STOP_BYTES} (0.80 TiB); estOverFreeUsd=$${estimatedUsd.toFixed(4)}`;
+      const reason = `PATENT_MONTHLY_HARD_BUDGET_EXCEEDED: billingMonth=${billingMonth} usedOrReservedBefore=${monthUsedBefore} plannedDryRun=${totalPlannedDryRun} projected=${projectedMonthBytes} > hardStop=${MONTHLY_HARD_STOP_BYTES} (0.80 TiB); estOverFreeUsd=$${estimatedUsd.toFixed(4)}`;
 
       await runAsPatentImportWriter(db, async (tx) => {
         await tx.$executeRaw(Prisma.sql`
@@ -506,6 +938,8 @@ export async function executeControlledPatentImport(
       return {
         haltedByBudget: true,
         softWarningTriggered,
+        skippedCheckpointedTargets,
+        resumedJobTargets: [],
         dryRunBytesByTarget: Object.fromEntries(
           [...dryRunMap.entries()].map(([k, v]) => [k, v.toString()]),
         ),
@@ -519,7 +953,7 @@ export async function executeControlledPatentImport(
         JSON.stringify({
           event: 'PATENT_MONTHLY_BUDGET_SOFT_WARNING',
           billingMonth,
-          monthUsedBefore: monthUsedBefore.toString(),
+          monthUsedOrReservedBefore: monthUsedBefore.toString(),
           plannedDryRun: totalPlannedDryRun.toString(),
           projectedMonthBytes: projectedMonthBytes.toString(),
           softWarnThreshold: MONTHLY_SOFT_WARN_BYTES.toString(),
@@ -531,6 +965,8 @@ export async function executeControlledPatentImport(
       return {
         haltedByBudget: false,
         softWarningTriggered,
+        skippedCheckpointedTargets,
+        resumedJobTargets: [],
         dryRunBytesByTarget: Object.fromEntries(
           [...dryRunMap.entries()].map(([k, v]) => [k, v.toString()]),
         ),
@@ -539,136 +975,261 @@ export async function executeControlledPatentImport(
       };
     }
 
-    // 正式抽取并流式落盘压缩 Parquet 快照与 SHA256SUMS
-    const mainDir = join(args.snapshotsRoot, args.snapshotTag);
-    const benchPermanentDir = join(args.snapshotsRoot, 'benchmark-anchor-2017-2021');
     mkdirSync(mainDir, { recursive: true });
+    const resumedJobTargets: PatentExtractionTarget[] = [];
 
-    const billedMap = new Map<PatentExtractionTarget, bigint>();
-    const bqJobIds: string[] = [];
-    const mainManifestFiles: string[] = [];
+    // 6a. 先免费续读已有 jobId 但上次流式拉取中断的目标（不发起新查询，零新增扫描计费）
+    for (const job of allCandidateJobs) {
+      const inflight = resumableInflightByTarget.get(job.target);
+      if (!inflight || !bq.resumeJobRead) continue;
 
-    for (const job of plannedJobs) {
-      const dryBytes = dryRunMap.get(job.target)!;
-      const maxCap = computeJobMaxBytesBilled(job.target, dryBytes);
-
-      if (job.target === 'publication') {
-        const fileName = 'publication-00000.parquet';
-        const writer = new ParquetFileWriter(
-          join(mainDir, fileName),
-          PUBLICATION_PARQUET_SCHEMA,
-          5_000,
-        );
-        const res = await bq.streamQueryRows({
-          target: 'publication',
-          sql: job.sql,
-          params: job.params,
-          maximumBytesBilled: maxCap,
-          destinationDataset: args.destinationDataset,
-          onRow: (r) => writer.appendRow(mapBqPublicationRowToParquet(r)),
+      mkdirSync(job.targetDir, { recursive: true });
+      const writer = new ParquetFileWriter(
+        join(job.targetDir, job.fileName),
+        parquetSchemaForTarget(job.target),
+        rowGroupSizeForTarget(job.target),
+      );
+      try {
+        const res = await bq.resumeJobRead({
+          target: job.target,
+          jobId: inflight.jobId,
+          destinationDataset: inflight.destinationDataset,
+          tempTableId: inflight.tempTableId,
+          onRow: (r) => writer.appendRow(mapBqTargetRowToParquet(job.target, r)),
         });
         writer.close();
-        mainManifestFiles.push(fileName);
-        billedMap.set('publication', res.totalBytesBilled);
-        bqJobIds.push(res.jobId);
-      } else if (job.target === 'citation_edge') {
-        const fileName = 'citation_edge-00000.parquet';
-        const writer = new ParquetFileWriter(
-          join(mainDir, fileName),
-          CITATION_EDGE_PARQUET_SCHEMA,
-          20_000,
-        );
-        const res = await bq.streamQueryRows({
-          target: 'citation_edge',
-          sql: job.sql,
-          params: job.params,
-          maximumBytesBilled: maxCap,
-          destinationDataset: args.destinationDataset,
-          onRow: (r) =>
-            writer.appendRow({
-              citing_publication_number: String(r.citing_publication_number ?? ''),
-              cited_publication_number: String(r.cited_publication_number ?? ''),
-              citing_publication_date:
-                r.citing_publication_date != null
-                  ? Number(r.citing_publication_date)
-                  : null,
-              citing_filing_date:
-                r.citing_filing_date != null ? Number(r.citing_filing_date) : null,
-              cited_filing_date:
-                r.cited_filing_date != null ? Number(r.cited_filing_date) : null,
-              citation_origin: String(r.citation_origin ?? 'unknown'),
-              raw_category: String(r.raw_category ?? ''),
-              raw_type: String(r.raw_type ?? ''),
-            }),
+
+        const maxCap = BigInt(inflight.maxCap);
+        const cappedBilled =
+          res.totalBytesBilled > maxCap ? maxCap : res.totalBytesBilled;
+        const fileSha = sha256File(join(job.targetDir, job.fileName));
+
+        await runAsPatentImportWriter(db, async (tx) => {
+          await tx.$executeRaw(Prisma.sql`
+            UPDATE patent.sync_run
+            SET
+              status = 'SUCCEEDED',
+              bq_job_id = ${res.jobId},
+              bytes_billed = ${cappedBilled},
+              imported_row_count = ${BigInt(res.rowCount)},
+              heartbeat_at = clock_timestamp(),
+              finished_at = clock_timestamp(),
+              error_detail = NULL,
+              notes = COALESCE(notes || '; ', '') || 'resumed free read via saved jobId'
+            WHERE id = ${inflight.syncRunId}::uuid
+          `);
         });
-        writer.close();
-        mainManifestFiles.push(fileName);
-        billedMap.set('citation_edge', res.totalBytesBilled);
-        bqJobIds.push(res.jobId);
-      } else if (job.target === 'benchmark_anchor') {
-        mkdirSync(benchPermanentDir, { recursive: true });
-        const fileName = 'benchmark_anchor-00000.parquet';
-        const writer = new ParquetFileWriter(
-          join(benchPermanentDir, fileName),
-          BENCHMARK_ANCHOR_PARQUET_SCHEMA,
-          10_000,
-        );
-        const res = await bq.streamQueryRows({
-          target: 'benchmark_anchor',
-          sql: job.sql,
-          params: job.params,
-          maximumBytesBilled: maxCap,
-          destinationDataset: args.destinationDataset,
-          onRow: (r) =>
-            writer.appendRow({
-              publication_number: String(r.publication_number ?? ''),
-              family_id: r.family_id != null ? String(r.family_id) : null,
-              publication_date:
-                r.publication_date != null ? Number(r.publication_date) : null,
-              primary_cpc: r.primary_cpc != null ? String(r.primary_cpc) : null,
-              assignees_harmonized_json: JSON.stringify(
-                Array.isArray(r.assignees_harmonized) ? r.assignees_harmonized : [],
-              ),
-            }),
+
+        writeTargetCheckpoint(job.targetDir, {
+          version: 1,
+          target: job.target,
+          fileName: job.fileName,
+          sha256: fileSha,
+          rowCount: res.rowCount,
+          bytesBilled: cappedBilled.toString(),
+          jobId: res.jobId,
+          syncRunId: inflight.syncRunId,
+          fromDate: job.params.fromDate!,
+          toDate: job.params.toDate!,
         });
-        writer.close();
-        writeSnapshotManifest(benchPermanentDir, [fileName]);
-        billedMap.set('benchmark_anchor', res.totalBytesBilled);
+        removeTargetInflight(job.targetDir, job.target);
+
+        if (job.target === 'benchmark_anchor') {
+          writeSnapshotManifest(benchPermanentDir, [job.fileName], {
+            kind: 'benchmark_anchor',
+            watermarkFromDate: 20170101,
+            watermarkToDate: 20211231,
+          });
+        } else {
+          mainManifestFiles.push(job.fileName);
+        }
+
+        resumedJobTargets.push(job.target);
+        billedMap.set(job.target, cappedBilled);
         bqJobIds.push(res.jobId);
+      } catch (resumeErr) {
+        writer.abort();
+        throw resumeErr;
       }
     }
 
-    writeSnapshotManifest(mainDir, mainManifestFiles);
+    // 6b. 逐目标先预占 sync_run 额度 -> createQueryJob 立即写回 jobId/临时表 -> 落盘原子重命名 -> 立即提交实际 bytes_billed
+    let runningMonthUsed = monthUsedBefore;
+    for (const job of jobsNeedingNewQuery) {
+      mkdirSync(job.targetDir, { recursive: true });
+      const dryBytes = dryRunMap.get(job.target)!;
+      const maxCap = computeJobMaxBytesBilled(job.target, dryBytes);
 
-    let totalBilled = 0n;
-    let totalMaxCap = 0n;
-    for (const [target, b] of billedMap.entries()) {
-      totalBilled += b;
-      totalMaxCap += computeJobMaxBytesBilled(target, dryRunMap.get(target)!);
-    }
+      const targetJobKind =
+        job.target === 'benchmark_anchor'
+          ? 'BENCHMARK_ANCHOR_INIT'
+          : args.mode === 'initial'
+            ? 'INITIAL_FULL'
+            : 'MONTHLY_INCREMENTAL';
+      const targetClearsUnlogged = targetJobKind === 'INITIAL_FULL';
 
-    if (args.extractOnly) {
-      await runAsPatentImportWriter(db, async (tx) => {
-        await tx.$executeRaw(Prisma.sql`
+      // 在调用 BigQuery createQueryJob 之前先持久化预占额度行！
+      const prebooked = await runAsPatentImportWriter(db, async (tx) => {
+        const rows = await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
           INSERT INTO patent.sync_run (
             job_kind, target_scope, billing_month, status, clears_unlogged_data,
             snapshot_tag, watermark_from_date, watermark_to_date,
-            dry_run_bytes, maximum_bytes_billed, bytes_billed, project_month_bytes_before,
-            bq_job_id, executed_by, finished_at, notes
+            dry_run_bytes, maximum_bytes_billed, project_month_bytes_before,
+            executed_by, notes, started_at, heartbeat_at
           )
           VALUES (
-            'MONTHLY_INCREMENTAL',
-            'all', ${billingMonth}, 'SUCCEEDED', false,
-            ${args.snapshotTag}, ${fromDate}, ${args.toDate},
-            ${totalPlannedDryRun}, ${totalMaxCap}, ${totalBilled}, ${monthUsedBefore},
-            ${bqJobIds.join(',')}, ${args.executedBy}, clock_timestamp(),
-            ${`extract-only (${args.mode}) snapshot materialized; DB load deferred`}
+            ${targetJobKind},
+            ${job.target},
+            ${billingMonth},
+            'RUNNING',
+            ${targetClearsUnlogged},
+            ${args.snapshotTag},
+            ${job.params.fromDate},
+            ${job.params.toDate},
+            ${dryBytes},
+            ${maxCap},
+            ${runningMonthUsed},
+            ${args.executedBy},
+            'quota pre-booked before BigQuery createQueryJob',
+            clock_timestamp(),
+            clock_timestamp()
           )
+          RETURNING id::text AS id
         `);
+        return rows[0]!.id;
       });
+
+      const writer = new ParquetFileWriter(
+        join(job.targetDir, job.fileName),
+        parquetSchemaForTarget(job.target),
+        rowGroupSizeForTarget(job.target),
+      );
+
+      try {
+        const res = await bq.streamQueryRows({
+          target: job.target,
+          sql: job.sql,
+          params: job.params,
+          maximumBytesBilled: maxCap,
+          destinationDataset: args.destinationDataset,
+          onTempTableCreated: async (tempInfo) => {
+            await runAsPatentImportWriter(db, async (tx) => {
+              await tx.$executeRaw(Prisma.sql`
+                UPDATE patent.sync_run
+                SET
+                  heartbeat_at = clock_timestamp(),
+                  notes = ${`quota pre-booked; temp_table=${tempInfo.fullTableSpec}`}
+                WHERE id = ${prebooked}::uuid
+              `);
+            });
+          },
+          onJobCreated: async (jobId, tempInfo) => {
+            writeTargetInflight(job.targetDir, {
+              version: 1,
+              target: job.target,
+              syncRunId: prebooked,
+              jobId,
+              maxCap: maxCap.toString(),
+              fromDate: job.params.fromDate!,
+              toDate: job.params.toDate!,
+              destinationDataset: tempInfo?.datasetId ?? null,
+              tempTableId: tempInfo?.tableId ?? null,
+              fullTableSpec: tempInfo?.fullTableSpec ?? null,
+            });
+            await runAsPatentImportWriter(db, async (tx) => {
+              await tx.$executeRaw(Prisma.sql`
+                UPDATE patent.sync_run
+                SET
+                  bq_job_id = ${jobId},
+                  heartbeat_at = clock_timestamp()
+                WHERE id = ${prebooked}::uuid
+              `);
+            });
+          },
+          onRow: (r) => writer.appendRow(mapBqTargetRowToParquet(job.target, r)),
+        });
+
+        writer.close();
+        const cappedBilled =
+          res.totalBytesBilled > maxCap ? maxCap : res.totalBytesBilled;
+        const fileSha = sha256File(join(job.targetDir, job.fileName));
+
+        // 抽取单目标一完成即独立提交 bytes_billed，绝不依赖后续目标或 PG 入库成败
+        await runAsPatentImportWriter(db, async (tx) => {
+          await tx.$executeRaw(Prisma.sql`
+            UPDATE patent.sync_run
+            SET
+              status = 'SUCCEEDED',
+              bq_job_id = COALESCE(${res.jobId}, bq_job_id),
+              bytes_billed = ${cappedBilled},
+              imported_row_count = ${BigInt(res.rowCount)},
+              heartbeat_at = clock_timestamp(),
+              finished_at = clock_timestamp()
+            WHERE id = ${prebooked}::uuid
+          `);
+        });
+
+        writeTargetCheckpoint(job.targetDir, {
+          version: 1,
+          target: job.target,
+          fileName: job.fileName,
+          sha256: fileSha,
+          rowCount: res.rowCount,
+          bytesBilled: cappedBilled.toString(),
+          jobId: res.jobId,
+          syncRunId: prebooked,
+          fromDate: job.params.fromDate!,
+          toDate: job.params.toDate!,
+        });
+        removeTargetInflight(job.targetDir, job.target);
+
+        runningMonthUsed += cappedBilled;
+        billedMap.set(job.target, cappedBilled);
+        bqJobIds.push(res.jobId);
+
+        if (job.target === 'benchmark_anchor') {
+          writeSnapshotManifest(benchPermanentDir, [job.fileName], {
+            kind: 'benchmark_anchor',
+            watermarkFromDate: 20170101,
+            watermarkToDate: 20211231,
+          });
+        } else {
+          mainManifestFiles.push(job.fileName);
+        }
+      } catch (execErr) {
+        writer.abort();
+        const errMsg = (
+          execErr instanceof Error ? execErr.message : String(execErr)
+        ).slice(0, 1_500);
+        // 失败保留 maximum_bytes_billed 预占值（bytes_billed 置 NULL，下次按最坏情况计入已用额度）
+        await runAsPatentImportWriter(db, async (tx) => {
+          await tx.$executeRaw(Prisma.sql`
+            UPDATE patent.sync_run
+            SET
+              status = 'FAILED',
+              error_detail = ${errMsg},
+              heartbeat_at = clock_timestamp(),
+              finished_at = clock_timestamp()
+            WHERE id = ${prebooked}::uuid
+          `);
+        }).catch(() => {});
+        throw execErr;
+      }
+    }
+
+    // 7. 抽取阶段全部落盘后原子生成带 kind=full 与水位线的 SHA256SUMS
+    writeSnapshotManifest(mainDir, mainManifestFiles, {
+      kind: 'full',
+      watermarkFromDate: fromDate,
+      watermarkToDate: args.toDate,
+    });
+
+    if (args.extractOnly) {
       return {
         haltedByBudget: false,
         softWarningTriggered,
+        skippedCheckpointedTargets,
+        resumedJobTargets,
         dryRunBytesByTarget: Object.fromEntries(
           [...dryRunMap.entries()].map(([k, v]) => [k, v.toString()]),
         ),
@@ -679,6 +1240,7 @@ export async function executeControlledPatentImport(
       };
     }
 
+    // 8. 本地 Parquet 快照分批入库（计费字节已在上方单目标 sync_run 行全部独立入账，此处设 0 防重复累计）
     const loadSummary = await loadSnapshotsIntoDatabase({
       db,
       mainSnapshotDir: mainDir,
@@ -688,12 +1250,14 @@ export async function executeControlledPatentImport(
       snapshotTag: args.snapshotTag,
       jobKind: args.mode === 'initial' ? 'INITIAL_FULL' : 'MONTHLY_INCREMENTAL',
       clearsUnloggedData: args.mode === 'initial',
+      requireKindFull: args.mode === 'initial',
       executedBy: args.executedBy,
-      dryRunBytes: totalPlannedDryRun,
-      maximumBytesBilled: totalMaxCap,
-      bytesBilled: totalBilled,
-      projectMonthBytesBefore: monthUsedBefore,
+      dryRunBytes: 0n,
+      maximumBytesBilled: 0n,
+      bytesBilled: 0n,
+      projectMonthBytesBefore: runningMonthUsed,
       bqJobId: bqJobIds.join(','),
+      notes: `loaded from verified local Parquet snapshot; BigQuery bytes booked on per-target sync_run rows`,
       watermarkFromDate: fromDate,
       watermarkToDate: args.toDate,
     });
@@ -705,6 +1269,8 @@ export async function executeControlledPatentImport(
     return {
       haltedByBudget: false,
       softWarningTriggered,
+      skippedCheckpointedTargets,
+      resumedJobTargets,
       dryRunBytesByTarget: Object.fromEntries(
         [...dryRunMap.entries()].map(([k, v]) => [k, v.toString()]),
       ),

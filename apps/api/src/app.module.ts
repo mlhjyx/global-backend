@@ -46,7 +46,6 @@ import { ExecutionBudgetModule } from './execution-budget/execution-budget.modul
 import { CampaignPlanModule } from './campaign-plan/campaign-plan.module';
 import { WorkspaceModule } from './workspace/workspace.module';
 import { OpsModule } from './ops/ops.module';
-import { PatentsModule } from './patents/patents.module';
 
 /**
  * Root module. Domain modules (company-knowledge, icp, data-hub, lead) are
@@ -90,7 +89,6 @@ import { PatentsModule } from './patents/patents.module';
     AgentsModule,
     WorkspaceModule,
     OpsModule,
-    PatentsModule,
   ],
   controllers: [HealthController, WhoamiController],
   providers: [

@@ -20,11 +20,18 @@ export const MONTHLY_SOFT_WARN_BYTES = 549_755_813_888n;
 /** 月度硬熔断线：0.80 TiB（879,609,302,220 B），超过立即拒绝执行、零计费请求 */
 export const MONTHLY_HARD_STOP_BYTES = 879_609_302_220n;
 
-/** 单作业绝对安全上限（防止 SQL 写错选入全文列导致 dryRun * 1.2 仍超限） */
+/**
+ * 单作业绝对安全上限（防止 SQL 写错选入全文列导致 dryRun * 1.2 仍超限）。
+ * 主控 2026-12-06 用本文件原样 SQL 实测 dry run 结果：
+ *  - 主表（含前 500 字截断摘要 + 发明人数组）：270.5 GiB，× 1.2 后 324.6 GiB（按规格 §2.2 Job-1b 设硬顶 350 GiB）
+ *  - 引证边：36.8 GiB（硬顶保持 100 GiB）
+ *  - 2017–2021 标杆锚点：24.1 GiB（硬顶保持 80 GiB）
+ *  - 三项合计：0.3238 TiB
+ */
 export const JOB_ABSOLUTE_MAX_BYTES = {
-  publication: 475n * GIB_BYTES, // 主表含 500 字摘要 + 发明人数组，实测约 0.28 TiB，硬顶 475 GiB
-  citation_edge: 100n * GIB_BYTES, // 引证边实测 0.036 TiB，硬顶 100 GiB
-  benchmark_anchor: 80n * GIB_BYTES, // 标杆锚点实测 0.0236 TiB，硬顶 80 GiB
+  publication: 350n * GIB_BYTES,
+  citation_edge: 100n * GIB_BYTES,
+  benchmark_anchor: 80n * GIB_BYTES,
 } as const;
 
 export type PatentExtractionTarget = 'publication' | 'citation_edge' | 'benchmark_anchor';

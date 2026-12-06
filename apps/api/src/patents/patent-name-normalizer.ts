@@ -52,6 +52,8 @@ export interface NormalizeAssigneeOptions {
   readonly countryCode?: string | null;
   readonly isSelfAssigned?: boolean;
   readonly matchesPublicationInventor?: boolean;
+  /** 本件或同族专利的发明人姓名列表（支持无序词集合比对，如 `MUELLER HANS` 对 `Hans Müller`） */
+  readonly inventorNames?: ReadonlyArray<string>;
   readonly inventorCountries?: ReadonlyArray<InventorCountryCount>;
 }
 
@@ -392,7 +394,7 @@ const UNIVERSITY_INSTITUTE_RE =
 
 // IP 控股壳公司名称特征（§4.3 第 1 条）
 const SHELL_STRONG_KEYWORDS_RE =
-  /(?:^|\s)(?:ip\s+holdings?|intellectual\s+property|patentverwertungs\w*|patente\b|patents\s+holding|patent\s+holding|licensing|royalty|beteiligungs\w*|verwaltungs\w*)(?:\s|$)/u;
+  /(?:^|\s)(?:ip\s+holdings?|intellectual\s+property|patentverwertungs\w*|patente\b|patents?\s+holdings?|patent\s+(?:gmbh|ag|se|mbh|bv|b\s+v|sarl|s\s+a\s+r\s+l|ltd|llc|inc|corp)|licensing|royalty|beteiligungs\w*|verwaltungs\w*)(?:\s|$)/u;
 
 const SHELL_SOFT_HOLDING_RE =
   /(?:^|\s)(?:holdings?|international|ip|patents?|participations|finanziaria|beheer)(?:\s|$)/u;
@@ -578,8 +580,15 @@ function stripLegalForms(cleaned: string): {
     if (!matchedInPass) break;
   }
 
+  let strippedFinal =
+    current.replace(/&/gu, ' ').replace(/\s+/gu, ' ').trim() ||
+    cleaned.replace(/&/gu, ' ').replace(/\s+/gu, ' ').trim();
+  if (strippedAny && /^the\s+\S{3,}/u.test(strippedFinal)) {
+    strippedFinal = strippedFinal.replace(/^the\s+/u, '').trim();
+  }
+
   return {
-    stripped: current.replace(/&/gu, ' ').replace(/\s+/gu, ' ').trim() || cleaned.replace(/&/gu, ' ').replace(/\s+/gu, ' ').trim(),
+    stripped: strippedFinal,
     legalFormCode: primaryCode,
     hasLegalForm: strippedAny,
   };
@@ -594,6 +603,71 @@ function computeGroupBrandStem(nameNorm: string): string {
     tokens.pop();
   }
   return tokens.join(' ') || nameNorm;
+}
+
+/**
+ * 计算个人姓名的无序词集合标准键（忽略词序，兼容 `MUELLER HANS`、`Hans Müller`、`MÜLLER, Hans`）。
+ * 含数字或连接符 `&` 的串返回 null。
+ */
+export function computePersonWordSetKey(
+  rawText: string,
+  mode: 'expanded' | 'ascii' = 'expanded',
+): string | null {
+  const withoutHonorific = rawText
+    .normalize('NFKC')
+    .replace(NATURAL_PERSON_HONORIFIC_RE, ' ');
+  if (/[0-9&]/u.test(withoutHonorific)) return null;
+  const folded =
+    mode === 'ascii'
+      ? cleanPunctuationToSpaces(foldAsciiSimple(withoutHonorific))
+      : cleanPunctuationToSpaces(expandMultiLangChars(withoutHonorific));
+  if (!folded) return null;
+  const tokens = folded.split(' ').filter(Boolean);
+  if (tokens.length === 0 || !tokens.every((t) => /^\p{L}+$/u.test(t))) {
+    return null;
+  }
+  const uniqueSorted = [...new Set(tokens)].sort();
+  return uniqueSorted.join(' ');
+}
+
+/**
+ * 必修 4 第 5 点：2～3 个纯字母词、无法定后缀、无组织/高校词根的名称，若词集合与本件或同族任一发明人词集合一致（忽略顺序），判为自然人。
+ */
+export function matchesAnyInventorWordSet(
+  rawAssigneeName: string,
+  inventorNames?: ReadonlyArray<string>,
+): boolean {
+  if (!inventorNames || inventorNames.length === 0) return false;
+  const expandedCleaned = cleanPunctuationToSpaces(expandMultiLangChars(rawAssigneeName));
+  const { hasLegalForm } = stripLegalForms(expandedCleaned);
+  if (
+    hasLegalForm ||
+    ORGANIZATIONAL_LEXEME_RE.test(expandedCleaned) ||
+    STRONG_PUBLIC_INSTITUTE_RE.test(expandedCleaned) ||
+    UNIVERSITY_INSTITUTE_RE.test(expandedCleaned)
+  ) {
+    return false;
+  }
+  const assigneeWords = expandedCleaned.split(' ').filter(Boolean);
+  if (
+    assigneeWords.length < 2 ||
+    assigneeWords.length > 3 ||
+    !assigneeWords.every((w) => /^\p{L}+$/u.test(w))
+  ) {
+    return false;
+  }
+  const candExp = computePersonWordSetKey(rawAssigneeName, 'expanded');
+  const candAsc = computePersonWordSetKey(rawAssigneeName, 'ascii');
+  if (!candExp && !candAsc) return false;
+
+  for (const inv of inventorNames) {
+    if (!inv?.trim()) continue;
+    const invExp = computePersonWordSetKey(inv, 'expanded');
+    if (candExp && invExp && candExp === invExp) return true;
+    const invAsc = computePersonWordSetKey(inv, 'ascii');
+    if (candAsc && invAsc && candAsc === invAsc) return true;
+  }
+  return false;
 }
 
 function isCommaInvertedPersonName(rawName: string, hasLegalForm: boolean): boolean {
@@ -683,6 +757,16 @@ export function normalizePatentAssignee(
         UNIVERSITY_INSTITUTE_RE.test(nameNorm) ||
         aliasNorms.some((a) => UNIVERSITY_INSTITUTE_RE.test(a))));
 
+  const bareWordTokens = expandedCleaned.split(' ').filter(Boolean);
+  const isTwoOrThreeWordBareName =
+    bareWordTokens.length >= 2 &&
+    bareWordTokens.length <= 3 &&
+    bareWordTokens.every((w) => /^\p{L}+$/u.test(w));
+
+  const matchedInventorWordSet =
+    isTwoOrThreeWordBareName &&
+    matchesAnyInventorWordSet(primaryRaw, options.inventorNames);
+
   const isNaturalPerson =
     !isUniversityOrInstitute &&
     !hasLegalForm &&
@@ -690,6 +774,7 @@ export function normalizePatentAssignee(
     Boolean(
       options.isSelfAssigned ||
         options.matchesPublicationInventor ||
+        matchedInventorWordSet ||
         NATURAL_PERSON_HONORIFIC_RE.test(primaryRaw) ||
         isCommaInvertedPersonName(primaryRaw, hasLegalForm),
     );

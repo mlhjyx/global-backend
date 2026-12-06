@@ -6,18 +6,19 @@
  *  - 宿主机断电、PostgreSQL 进程被强杀触发崩溃恢复导致 7 张 UNLOGGED 表被自动清空（读侧探针报
  *    `TRUNCATED_AFTER_CRASH` 或心跳超时 `PATENT_SUBSET_REBUILD_STALE`）；
  *  - 使用 `pg_dump --no-unlogged-table-data` 备份恢复后重灌专利业务表；
- *  - 多语种名称归一或壳公司穿透规则升级后，基于本地原件免重扫云端重建 `patent.*`。
+ *  - 多语种名称归一或壳公司穿透规则升级后，基于本地 `kind=full` 全量快照免重扫云端重建 `patent.*`。
  */
 
 import { existsSync, readdirSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { PrismaClient } from '@prisma/client';
 import {
-  assertPatentImportDatabaseUrl,
   loadSnapshotsIntoDatabase,
+  resolvePatentImportDatabaseUrl,
   sanitizeExecutedBy,
   type LoadSnapshotsSummary,
 } from './lib/patent-db-loader.mts';
+import { readSnapshotManifestMeta } from './lib/patent-parquet.mts';
 
 export interface RebuildCliArgs {
   readonly snapshotDir: string;
@@ -25,14 +26,15 @@ export interface RebuildCliArgs {
   readonly snapshotTag: string;
   readonly executedBy: string;
   readonly batchSize: number;
+  readonly databaseUrlFile: string | null;
   readonly allowPooledPort: boolean;
 }
 
-function findLatestSnapshotDir(snapshotsRoot: string): string {
+export function findLatestFullSnapshotDir(snapshotsRoot: string): string {
   if (!existsSync(snapshotsRoot)) {
     throw new Error(`PATENT_SNAPSHOTS_ROOT_NOT_FOUND: ${snapshotsRoot}`);
   }
-  const candidates = readdirSync(snapshotsRoot, { withFileTypes: true })
+  const datedDirs = readdirSync(snapshotsRoot, { withFileTypes: true })
     .filter(
       (d) =>
         d.isDirectory() &&
@@ -41,12 +43,24 @@ function findLatestSnapshotDir(snapshotsRoot: string): string {
     )
     .map((d) => d.name)
     .sort();
-  if (candidates.length === 0) {
+
+  if (datedDirs.length === 0) {
     throw new Error(
       `PATENT_NO_VALID_SNAPSHOT_FOUND: no dated directory with SHA256SUMS under ${snapshotsRoot}`,
     );
   }
-  return join(snapshotsRoot, candidates[candidates.length - 1]!);
+
+  // 检查最新日期目录及全部候选目录，严禁静默选中或跨过非 full 目录导致丢增量数据
+  const newestName = datedDirs[datedDirs.length - 1]!;
+  const newestDir = join(snapshotsRoot, newestName);
+  const newestMeta = readSnapshotManifestMeta(newestDir);
+  if (newestMeta.kind !== 'full') {
+    throw new Error(
+      `PATENT_REBUILD_NON_FULL_SNAPSHOT_REFUSED: newest snapshot "${newestName}" has kind=${newestMeta.kind ?? 'missing'}; rebuild --latest only accepts kind=full snapshots`,
+    );
+  }
+
+  return newestDir;
 }
 
 export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
@@ -56,6 +70,8 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
   let useLatest = false;
   let executedBy = 'parquet-rebuild-cli';
   let batchSize = 1_000;
+  let databaseUrlFile: string | null =
+    process.env.PATENT_IMPORT_DATABASE_URL_FILE?.trim() || null;
   let allowPooledPort = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -66,11 +82,18 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
     else if (arg === '--latest') useLatest = true;
     else if (arg === '--executed-by') executedBy = argv[++i]!.trim();
     else if (arg === '--batch-size') batchSize = Number(argv[++i]);
-    else if (arg === '--allow-pooled-port') allowPooledPort = true;
+    else if (arg === '--database-url-file') databaseUrlFile = resolve(argv[++i]!);
+    else if (arg === '--database-url' || arg.startsWith('--database-url=')) {
+      throw new Error(
+        'PATENT_DATABASE_URL_CLI_ARG_FORBIDDEN: pass --database-url-file <0600-path> instead of exposing credentials on CLI argv',
+      );
+    } else if (arg === '--allow-pooled-port') allowPooledPort = true;
     else if (arg === '--help' || arg === '-h') {
-      console.log(`Usage: pnpm --dir /global/backend exec tsx apps/api/scripts/patents/rebuild-patent-subset.mts [options]
-  --latest                         Pick newest dated snapshot directory under --snapshots-root
-  --snapshot-dir <dir>             Explicit snapshot directory containing publication/citation_edge Parquet & SHA256SUMS
+      console.log(`Usage: <node22.23.4+> --import tsx apps/api/scripts/patents/rebuild-patent-subset.mts [options]
+  (Run inside an isolated checkout at the verified commit with frozen dependencies installed)
+  --database-url-file <path>       Path to 0600-permission file containing direct PG 5432 admin URL
+  --latest                         Pick newest dated kind=full snapshot under --snapshots-root (refuses non-full)
+  --snapshot-dir <dir>             Explicit kind=full snapshot directory containing publication/citation_edge Parquet & SHA256SUMS
   --snapshots-root <dir>           Root snapshots directory (default: /data/global/patents/snapshots)
   --benchmark-dir <dir>            Permanent 2017-2021 benchmark_anchor snapshot directory override
   --batch-size <n>                 Rows per DB batch (default: 1000)
@@ -82,10 +105,17 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
   }
 
   const resolvedMainDir =
-    snapshotDir ?? (useLatest ? findLatestSnapshotDir(snapshotsRoot) : null);
+    snapshotDir ?? (useLatest ? findLatestFullSnapshotDir(snapshotsRoot) : null);
   if (!resolvedMainDir) {
     throw new Error(
       'PATENT_REBUILD_TARGET_REQUIRED: specify --latest or --snapshot-dir /data/global/patents/snapshots/<tag>',
+    );
+  }
+
+  const mainMeta = readSnapshotManifestMeta(resolvedMainDir);
+  if (mainMeta.kind !== 'full') {
+    throw new Error(
+      `PATENT_REBUILD_NON_FULL_SNAPSHOT_REFUSED: snapshot "${resolvedMainDir}" has kind=${mainMeta.kind ?? 'missing'}; rebuild requires kind=full`,
     );
   }
 
@@ -102,6 +132,7 @@ export function parseRebuildArgs(argv: ReadonlyArray<string>): RebuildCliArgs {
     snapshotTag: basename(resolvedMainDir),
     executedBy: sanitizeExecutedBy(executedBy),
     batchSize,
+    databaseUrlFile,
     allowPooledPort,
   };
 }
@@ -110,14 +141,24 @@ export async function executeParquetRebuild(
   args: RebuildCliArgs,
   deps?: { db?: PrismaClient },
 ): Promise<LoadSnapshotsSummary> {
-  const databaseUrl = assertPatentImportDatabaseUrl(
-    process.env.PATENT_IMPORT_DATABASE_URL || process.env.DATABASE_URL,
-    { allowPooledPort: args.allowPooledPort },
-  );
   const ownDb = !deps?.db;
-  const db = deps?.db ?? new PrismaClient({ datasourceUrl: databaseUrl });
+  const db =
+    deps?.db ??
+    new PrismaClient({
+      datasourceUrl: resolvePatentImportDatabaseUrl({
+        databaseUrlFile: args.databaseUrlFile,
+        allowPooledPort: args.allowPooledPort,
+      }),
+    });
 
   try {
+    const mainMeta = readSnapshotManifestMeta(args.snapshotDir);
+    if (mainMeta.kind !== 'full') {
+      throw new Error(
+        `PATENT_REBUILD_NON_FULL_SNAPSHOT_REFUSED: snapshot "${args.snapshotDir}" has kind=${mainMeta.kind ?? 'missing'}; rebuild requires kind=full`,
+      );
+    }
+
     return await loadSnapshotsIntoDatabase({
       db,
       mainSnapshotDir: args.snapshotDir,
@@ -125,7 +166,10 @@ export async function executeParquetRebuild(
       snapshotTag: args.snapshotTag,
       jobKind: 'PARQUET_REBUILD',
       clearsUnloggedData: true,
+      requireKindFull: true,
       executedBy: args.executedBy,
+      watermarkFromDate: mainMeta.watermarkFromDate,
+      watermarkToDate: mainMeta.watermarkToDate,
       dryRunBytes: 0n,
       maximumBytesBilled: 0n,
       bytesBilled: 0n,

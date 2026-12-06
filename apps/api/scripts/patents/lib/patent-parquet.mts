@@ -15,10 +15,14 @@ import {
   closeSync,
   existsSync,
   fstatSync,
+  fsyncSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
+  renameSync,
+  unlinkSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
@@ -507,12 +511,14 @@ interface WrittenRowGroupMeta {
 }
 
 export class ParquetFileWriter {
+  public readonly tempFilePath: string;
   private readonly fd: number;
   private fileOffset = 0n;
   private totalRows = 0n;
   private bufferRows: ParquetRow[] = [];
   private readonly rowGroups: WrittenRowGroupMeta[] = [];
   private closed = false;
+  private aborted = false;
 
   constructor(
     public readonly filePath: string,
@@ -520,7 +526,8 @@ export class ParquetFileWriter {
     private readonly rowGroupSize = 10_000,
   ) {
     mkdirSync(dirname(filePath), { recursive: true });
-    this.fd = openSync(filePath, 'w');
+    this.tempFilePath = `${filePath}.tmp.${process.pid}`;
+    this.fd = openSync(this.tempFilePath, 'w');
     this.writeRaw(PARQUET_MAGIC);
   }
 
@@ -530,10 +537,28 @@ export class ParquetFileWriter {
   }
 
   appendRow(row: ParquetRow): void {
-    if (this.closed) throw new Error('PARQUET_WRITER_ALREADY_CLOSED');
+    if (this.closed || this.aborted) throw new Error('PARQUET_WRITER_ALREADY_CLOSED');
     this.bufferRows.push(row);
     if (this.bufferRows.length >= this.rowGroupSize) {
       this.flushRowGroup();
+    }
+  }
+
+  abort(): void {
+    if (this.closed || this.aborted) return;
+    this.aborted = true;
+    this.bufferRows = [];
+    try {
+      closeSync(this.fd);
+    } catch {
+      // ignore close error on abort
+    }
+    try {
+      if (existsSync(this.tempFilePath)) {
+        unlinkSync(this.tempFilePath);
+      }
+    } catch {
+      // ignore unlink error on abort
     }
   }
 
@@ -677,7 +702,9 @@ export class ParquetFileWriter {
     this.writeRaw(footerLenBuf);
     this.writeRaw(PARQUET_MAGIC);
 
+    fsyncSync(this.fd);
     closeSync(this.fd);
+    renameSync(this.tempFilePath, this.filePath);
     this.closed = true;
     return {
       totalRows: this.totalRows,
@@ -991,19 +1018,86 @@ export function sha256File(filePath: string): string {
   }
 }
 
+export type SnapshotManifestKind = 'full' | 'incremental' | 'benchmark_anchor';
+
+export interface SnapshotManifestMeta {
+  readonly kind?: SnapshotManifestKind;
+  readonly watermarkFromDate?: number | null;
+  readonly watermarkToDate?: number | null;
+}
+
+export interface ParsedSnapshotManifestMeta {
+  readonly kind: SnapshotManifestKind | null;
+  readonly watermarkFromDate: number | null;
+  readonly watermarkToDate: number | null;
+}
+
+export interface VerifySnapshotManifestOptions {
+  readonly requireMainTables?: boolean;
+  readonly requireKindFull?: boolean;
+}
+
 export function writeSnapshotManifest(
   snapshotDir: string,
   relativeFileNames: ReadonlyArray<string>,
+  meta?: SnapshotManifestMeta,
 ): string {
-  const lines = [...relativeFileNames]
-    .sort()
-    .map((rel) => `${sha256File(join(snapshotDir, rel))}  ${basename(rel)}`);
+  const kind: SnapshotManifestKind = meta?.kind ?? 'full';
+  const headerParts = [`kind=${kind}`];
+  if (meta?.watermarkFromDate != null) {
+    headerParts.push(`from=${meta.watermarkFromDate}`);
+  }
+  if (meta?.watermarkToDate != null) {
+    headerParts.push(`to=${meta.watermarkToDate}`);
+  }
+  const headerLine = `# patent-manifest: ${headerParts.join(' ')}`;
+  const uniqueNames = [...new Set(relativeFileNames.map((rel) => basename(rel)))].sort();
+  if (uniqueNames.length === 0) {
+    throw new Error(`PATENT_SNAPSHOT_MANIFEST_EMPTY_INPUT: ${snapshotDir}`);
+  }
+  const lines = uniqueNames.map(
+    (fileName) => `${sha256File(join(snapshotDir, fileName))}  ${fileName}`,
+  );
   const manifestPath = join(snapshotDir, 'SHA256SUMS');
-  writeFileSync(manifestPath, `${lines.join('\n')}\n`, 'utf8');
+  const tmpManifestPath = `${manifestPath}.tmp.${process.pid}`;
+  writeFileSync(tmpManifestPath, `${headerLine}\n${lines.join('\n')}\n`, 'utf8');
+  renameSync(tmpManifestPath, manifestPath);
   return manifestPath;
 }
 
-export function verifySnapshotManifest(snapshotDir: string): string[] {
+export function readSnapshotManifestMeta(snapshotDir: string): ParsedSnapshotManifestMeta {
+  const manifestPath = join(snapshotDir, 'SHA256SUMS');
+  if (!existsSync(manifestPath)) {
+    throw new Error(`PATENT_SNAPSHOT_MANIFEST_MISSING: ${manifestPath}`);
+  }
+  const content = readFileSync(manifestPath, 'utf8');
+  let kind: SnapshotManifestKind | null = null;
+  let watermarkFromDate: number | null = null;
+  let watermarkToDate: number | null = null;
+
+  for (const rawLine of content.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed.startsWith('# patent-manifest:')) continue;
+    const kvText = trimmed.slice('# patent-manifest:'.length).trim();
+    for (const token of kvText.split(/\s+/u)) {
+      const [k, v] = token.split('=');
+      if (k === 'kind' && (v === 'full' || v === 'incremental' || v === 'benchmark_anchor')) {
+        kind = v;
+      } else if (k === 'from' && v && /^[0-9]{8}$/u.test(v)) {
+        watermarkFromDate = Number(v);
+      } else if (k === 'to' && v && /^[0-9]{8}$/u.test(v)) {
+        watermarkToDate = Number(v);
+      }
+    }
+  }
+
+  return { kind, watermarkFromDate, watermarkToDate };
+}
+
+export function verifySnapshotManifest(
+  snapshotDir: string,
+  options: VerifySnapshotManifestOptions = {},
+): string[] {
   const manifestPath = join(snapshotDir, 'SHA256SUMS');
   if (!existsSync(manifestPath)) {
     throw new Error(`PATENT_SNAPSHOT_MANIFEST_MISSING: ${manifestPath}`);
@@ -1012,15 +1106,33 @@ export function verifySnapshotManifest(snapshotDir: string): string[] {
   if (!content) {
     throw new Error(`PATENT_SNAPSHOT_MANIFEST_EMPTY: ${manifestPath}`);
   }
+
+  const meta = readSnapshotManifestMeta(snapshotDir);
+  if (options.requireKindFull && meta.kind !== 'full') {
+    throw new Error(
+      `PATENT_SNAPSHOT_NOT_FULL_KIND: directory=${snapshotDir} expected kind=full, got ${meta.kind ?? 'missing'}`,
+    );
+  }
+
   const verifiedFiles: string[] = [];
-  for (const line of content.split('\n')) {
-    const match = line.trim().match(/^([0-9a-f]{64})\s{2}(.+)$/u);
+  const listedSet = new Set<string>();
+
+  for (const rawLine of content.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const match = line.match(/^([0-9a-f]{64})\s{2}(.+)$/u);
     if (!match) {
       throw new Error(`PATENT_SNAPSHOT_MANIFEST_LINE_INVALID: ${line}`);
     }
     const [, expectedHex, fileName] = match;
     if (fileName!.includes('/') || fileName!.includes('..')) {
       throw new Error(`PATENT_SNAPSHOT_MANIFEST_UNSAFE_PATH: ${fileName}`);
+    }
+    if (!fileName!.endsWith('.parquet')) {
+      throw new Error(`PATENT_SNAPSHOT_MANIFEST_NON_PARQUET_ENTRY: ${fileName}`);
+    }
+    if (listedSet.has(fileName!)) {
+      throw new Error(`PATENT_SNAPSHOT_MANIFEST_DUPLICATE_ENTRY: ${fileName}`);
     }
     const targetPath = join(snapshotDir, fileName!);
     if (!existsSync(targetPath)) {
@@ -1032,7 +1144,39 @@ export function verifySnapshotManifest(snapshotDir: string): string[] {
         `PATENT_SNAPSHOT_SHA256_MISMATCH: file=${fileName} expected=${expectedHex} actual=${actualHex}`,
       );
     }
+    listedSet.add(fileName!);
     verifiedFiles.push(fileName!);
   }
-  return verifiedFiles;
+
+  if (verifiedFiles.length === 0) {
+    throw new Error(`PATENT_SNAPSHOT_MANIFEST_NO_FILES: ${manifestPath}`);
+  }
+
+  // 严禁目录中存在任何未列入 SHA256SUMS 的 *.parquet 或残留临时文件
+  for (const entry of readdirSync(snapshotDir, { withFileTypes: true })) {
+    const name = entry.name;
+    const isParquetOrTmp =
+      name.endsWith('.parquet') ||
+      name.endsWith('.parquet.tmp') ||
+      /\.parquet\.tmp\.\d+$/u.test(name);
+    if (isParquetOrTmp && !listedSet.has(name)) {
+      throw new Error(
+        `PATENT_SNAPSHOT_UNLISTED_PARQUET_FILE: ${join(snapshotDir, name)} is not listed in SHA256SUMS`,
+      );
+    }
+  }
+
+  if (options.requireMainTables) {
+    const hasPub = verifiedFiles.some((f) => f.startsWith('publication') && f.endsWith('.parquet'));
+    const hasCit = verifiedFiles.some(
+      (f) => f.startsWith('citation_edge') && f.endsWith('.parquet'),
+    );
+    if (!hasPub || !hasCit) {
+      throw new Error(
+        `PATENT_SNAPSHOT_MISSING_REQUIRED_TABLE_PARQUET: ${snapshotDir} must contain both publication*.parquet and citation_edge*.parquet in SHA256SUMS`,
+      );
+    }
+  }
+
+  return verifiedFiles.sort();
 }
