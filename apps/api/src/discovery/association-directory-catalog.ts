@@ -35,7 +35,7 @@ export interface AssociationDirectoryEntry {
   readonly selfRelatedDomains?: readonly string[];
   readonly countryIso: AssociationDirectoryCountryIso;
   readonly region: string;
-  /** UK-facing directories may also list international members. */
+  /** Explicit true when international members are known; explicit false only when reviewed rules restrict domicile to countryIso. */
   readonly internationalMembers?: boolean;
   /** Reviewed markup exceptions apply only on the registered listing path. */
   readonly cardOverlay?: { kind: 'mta_member_modal' | 'bcas_member_category'; review: string };
@@ -197,6 +197,9 @@ export const ASSOCIATION_DIRECTORY_CATALOG: readonly AssociationDirectoryEntry[]
     domain: 'services.seda.gov.my',
     selfRelatedDomains: ['seda.gov.my'],
     countryIso: 'MY',
+    // The registered PV service provider terms require both the registered and
+    // business address to be in Malaysia (https://services.seda.gov.my/spqp/tnc).
+    internationalMembers: false,
     region: 'Asia',
     industryTags: [...PV_CORE_TAGS, 'rpvsp', 'nem', 'solar installer'],
     robotsStatus: 'ALLOWS',

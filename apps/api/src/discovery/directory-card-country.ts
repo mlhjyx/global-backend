@@ -1,22 +1,8 @@
+import { countryFromAddressEvidence, readDirectoryAddressEvidence } from './directory-address-evidence';
 import { normalizeCountryValue } from './company-normalization';
 import { findAssociationDirectoryByDomain } from './association-directory-catalog';
 
-const UK_POSTCODE = /\b(?:GIR\s?0AA|[A-Z]{1,2}\d[A-Z\d]?\s+\d[ABD-HJLNP-UW-Z]{2})\b/iu;
-const CA_POSTCODE = /\b[ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTVWXYZ]\s?\d[ABCEGHJ-NPRSTVWXYZ]\d\b/iu;
 const CA_PROVINCE = /^(?:Alberta|British Columbia|Manitoba|New Brunswick|Newfoundland(?: and Labrador)?|Northwest Territories|Nova Scotia|Nunavut|Ontario|Prince Edward Island|Qu[eé]bec|Saskatchewan|Yukon)$/iu;
-
-export function directoryAddressCountry(value: string) {
-  const parts = value.trim().split(/[,;|\n]+/u).map(v => v.trim()).filter(Boolean);
-  const countryName = parts.at(-1);
-  if (countryName && countryName.length > 2) {
-    const country = normalizeCountryValue(countryName) ??
-      (/^(?:England|Scotland|Wales|Northern Ireland)$/iu.test(countryName) ? 'GB' : undefined);
-    if (country) return { country, basis: 'address_country' };
-  }
-  if (UK_POSTCODE.test(value)) return { country: 'GB', basis: 'postcode_pattern:GB' };
-  if (CA_POSTCODE.test(value)) return { country: 'CA', basis: 'postcode_pattern:CA' };
-  return undefined;
-}
 
 export function directoryCardCountry(node: Element, source: string, owned: (n: Element) => boolean, addressBlock?: Element) {
   const field = node.getAttribute('data-country') ?? node.getAttribute('data-country-name') ??
@@ -34,10 +20,7 @@ export function directoryCardCountry(node: Element, source: string, owned: (n: E
     }
   }
   for (const addr of addresses) {
-    const field = addr.cloneNode(true) as Element;
-    for (const br of field.querySelectorAll('br')) br.replaceWith('\n');
-    const text = field.textContent ?? '';
-    const value = directoryAddressCountry(text);
+    const value = countryFromAddressEvidence(readDirectoryAddressEvidence(addr));
     if (value) return value;
   }
   const directory = findAssociationDirectoryByDomain(source);

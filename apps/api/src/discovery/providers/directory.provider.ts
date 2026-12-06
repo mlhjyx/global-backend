@@ -1,3 +1,4 @@
+import { validCompanyName } from '../raw-source-provider-schema';
 import { isContactFreeText } from '../raw-source-provider-normalizer';
 import { directProductTerms, hasProductTerm, productSearchAnchors, readProductIntent } from '../product-intent';
 import { validGenericExternalId } from '../raw-source-external-id';
@@ -774,10 +775,16 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         retrying = false;
       }
       const physicalReceipt: DirectoryPageReceipt | undefined = receipt;
-      const coverage: DirectoryPageReceipt['memberCoverage'] = useCardEvidence && listingEvidence && physicalReceipt
-        ? physicalReceipt.memberCoverage = { total: listingEvidence.cards.length, processedThrough: 0,
+      const hasCards = useCardEvidence && !!listingEvidence?.cards.length;
+      const coverage: DirectoryPageReceipt['memberCoverage'] = useCardEvidence && listingEvidence
+        ? { total: listingEvidence.cards.length, processedThrough: 0,
           pendingFrom: listingEvidence.cards.length ? 1 : null, truncated: listingEvidence.cards.length > 0 } : undefined;
-      if (useCardEvidence ? !listingEvidence?.cards.length : textLength < 200) break;
+      if (physicalReceipt && coverage) physicalReceipt.memberCoverage = coverage;
+      if (!hasCards && textLength < 200) {
+        if (useCardEvidence && receipt) receipt.cardDetection = 'thin';
+        break;
+      }
+      if (useCardEvidence && !hasCards && receipt) receipt.cardDetection = 'no_cards';
       if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) window.signal.throwIfAborted();
       if (window.remainingMs() <= MIN_EXTRACTION_WINDOW_MS || window.signal.aborted) {
         if (receipt) receipt.outcome = 'budget';
@@ -786,24 +793,37 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       }
       visited.add(sourceUrl);
 
-      const segments = useCardEvidence && listingEvidence ? directoryCardSegments(listingEvidence, () => query.limit - out.length) : [undefined];
+      const segments = hasCards && listingEvidence ? directoryCardSegments(listingEvidence) : [undefined];
       let nextUrl: string | null = null;
       let pagePilotCount = 0;
+      const anchors = productSearchAnchors(query);
+      const sampledQuery = anchors.length > 0;
       for (const segment of segments) {
         let receipt: DirectoryPageReceipt | undefined = physicalReceipt;
-        if (segment && coverage && physicalReceipt && receipt) {
+        if (segment && coverage) {
           if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) window.signal.throwIfAborted();
           if (window.signal.aborted || window.remainingMs() <= MIN_EXTRACTION_WINDOW_MS || out.length >= query.limit) break;
-          if (coverage.processedThrough) {
-            receipt = recordAttempt?.(sourceUrl, reviewedEntry);
-            if (!receipt || receipt.ordinal > MAX_DIRECTORY_PAGE_ATTEMPTS) break;
-            Object.assign(receipt, { fetch: physicalReceipt.fetch, robots: physicalReceipt.robots,
-              canonicalUrl: physicalReceipt.canonicalUrl, canonicalPageKey: physicalReceipt.canonicalPageKey });
+          if (physicalReceipt && receipt) {
+            if (coverage.processedThrough) {
+              receipt = recordAttempt?.(sourceUrl, reviewedEntry);
+              if (!receipt || receipt.ordinal > MAX_DIRECTORY_PAGE_ATTEMPTS) break;
+              Object.assign(receipt, { fetch: physicalReceipt.fetch, robots: physicalReceipt.robots,
+                canonicalUrl: physicalReceipt.canonicalUrl, canonicalPageKey: physicalReceipt.canonicalPageKey });
+            }
+            receipt.memberRange = { sourcePageOrdinal: physicalReceipt.ordinal, first: coverage.processedThrough + 1,
+              last: coverage.processedThrough + segment.cards.length };
           }
-          receipt.memberRange = { sourcePageOrdinal: physicalReceipt.ordinal, first: coverage.processedThrough + 1,
-            last: coverage.processedThrough + segment.cards.length };
         }
-        const segmentText = segment ? directoryCardMarkdown(segment.cards) : text;
+        const firstOrdinal = receipt?.memberRange?.first ?? ((coverage?.processedThrough ?? 0) + 1);
+        const cardOrdinals = new Map(segment?.cards.map((card, index) => [card.key, firstOrdinal + index]));
+        const segmentText = segment ? directoryCardMarkdown(segment.cards) : useCardEvidence
+          ? text.split('\n').map(line => line.replace(/\[([^\]]*)\]\([^)]+\)/gu, '$1').replace(/https?:\/\/\S+/giu, '').trim())
+            .filter(line => line && isContactFreeText(line) && !/(?:\b(?:phone|fax|address|postcode|postal code)\s*:|\d+\s+[^,]{0,40}\b(?:road|street|avenue)\b)/iu.test(line)).join('\n')
+          : text;
+        if (!segment && useCardEvidence && !segmentText.trim()) {
+          if (receipt) receipt.outcome = 'thin';
+          break;
+        }
         const deterministicListing = segment?.complete ? segment : undefined;
         if (receipt) {
           receipt.outcome = 'extraction_failed';
@@ -819,7 +839,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           extraction = deterministicListing ? {
             data: {
               is_directory: true, list_kind: 'directory', has_next_page: Boolean(deterministicListing.nextUrl),
-              companies: deterministicListing.cards.map(card => ({ name: card.name, location: card.country })),
+              companies: deterministicListing.cards.map(card => ({ name: card.name, location: card.country,
+                product_evidence: card.businessText, sales_role_evidence: card.category })),
             },
           } : await this.extractList(sourceUrl, segmentText, query, ctx, Boolean(receipt));
         } catch (error) {
@@ -845,7 +866,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           if (receipt) {
             for (const [index, card] of segment.cards.entries()) {
               if (card.websiteRejection) (receipt.cardRejections ??= []).push({
-                ordinal: receipt.memberRange!.first + index, cardKey: card.key, clause: card.websiteRejection,
+                ordinal: firstOrdinal + index, cardKey: card.key, clause: card.websiteRejection,
               });
             }
           }
@@ -856,7 +877,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
             receipt.outcome = extracted.is_directory ? 'extraction_empty' : 'not_directory';
             receipt.rejectedCount = receipt.extractedCount;
             if (useCardEvidence && !extracted.is_directory) {
-              receipt.cardRejections = extracted.companies?.map((_, index) => ({ ordinal: index + 1, clause: 'page.is_directory' }));
+              receipt.cardRejections = extracted.companies?.map((_, index) => ({ ordinal: firstOrdinal + index, clause: 'page.is_directory' }));
             }
           }
           if (page === 0) this.log(receipt ? 'skip: no directory extraction' : `${pageUrl}: not a directory (llm)`);
@@ -867,28 +888,70 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         const memberWebsite = useCardEvidence ? undefined
           : directoryMemberWebsites(text, sourceDomain, extracted.companies.map(member => member.name));
         const cleanMembers = extracted.companies.flatMap((member, index) => {
-          const name = cleanDirectoryCompanyName(member.name);
+          const name = deterministicListing?.cards[index]?.name ?? cleanDirectoryCompanyName(member.name);
           const card = deterministicListing ? deterministicListing.cards[index] :
             name && segment ? bindDirectoryCard(segment, name) : undefined;
+          const ordinal = (card && cardOrdinals.get(card.key)) ?? firstOrdinal + index;
           const website = card?.websiteUrl ?? (name ? memberWebsite?.(name, member.website) : undefined);
           const domain = card ? normalizeDirectoryWebsiteDomain(website, sourceDomain) : website;
-          const rejected = !name ? 'name.company' : segment && !card ? 'member.unbound' : isBlockedDomain(domain) ? 'website.allowed_domain'
+          const rejected = !name || (useCardEvidence && !validCompanyName(name)) ? 'name.company' : segment && !card ? 'member.unbound' : isBlockedDomain(domain) ? 'website.allowed_domain'
             : isDirectoryNoiseEntry({ name, domain, sourceDirectoryDomain: sourceDomain }) ? 'member.company' : undefined;
           if (rejected || !name) {
             if (useCardEvidence && receipt && rejected) {
-              (receipt.cardRejections ??= []).push({ ordinal: index + 1, cardKey: card?.key, clause: rejected });
+              (receipt.cardRejections ??= []).push({ ordinal, cardKey: card?.key, clause: rejected });
             }
             return [];
           }
           return [{
-            ...member, name: card?.name ?? name, website: website ?? undefined,
-            ...(useCardEvidence ? { detail_url: undefined, location: card?.country, card, ordinal: index + 1 } : {}),
+            ...(useCardEvidence && !card ? {} : member), name: card?.name ?? name, website: website ?? undefined,
+            ...(useCardEvidence ? { detail_url: undefined, location: card?.country, card, ordinal } : {}),
           }];
         });
-        const selection = selectDirectoryListingMembers(cleanMembers, query, segmentText,
-          deterministicListing ? Math.max(0, query.limit - out.length) : undefined,
-          segment ? Math.max(0, DIRECTORY_PILOT_LIMIT - pagePilotCount) : DIRECTORY_PILOT_LIMIT);
+        let stoppedAt: number | undefined;
+        const selectCardSegment = () => {
+          const sorted = [...cleanMembers].sort((a, b) => a.ordinal! - b.ordinal!);
+          const remainingHasAnchor = (afterOrdinal: number) => sampledQuery && (
+            sorted.some(m => m.ordinal! > afterOrdinal && hasProductTerm(m.product_evidence ?? m.card?.businessText ?? '', anchors)) ||
+            (listingEvidence?.cards.slice(afterOrdinal).some(c => hasProductTerm(c.businessText ?? '', anchors)) ?? false)
+          );
+          const members: typeof cleanMembers = [];
+          const pilotMembers = new Set<DirectoryMember>();
+          for (const member of sorted) {
+            const single = selectDirectoryListingMembers([member], query,
+              member.card ? directoryCardMarkdown([member.card]) : '', 1);
+            if (!single.members.length) continue;
+            const isPilot = sampledQuery && single.pilotMembers.has(member);
+            if (isPilot && pagePilotCount + pilotMembers.size >= DIRECTORY_PILOT_LIMIT) {
+              if (!remainingHasAnchor(member.ordinal! - 1)) {
+                stoppedAt = Math.max(firstOrdinal, member.ordinal! - 1);
+                break;
+              }
+              continue;
+            }
+            members.push(member);
+            if (isPilot) pilotMembers.add(member);
+            if (out.length + members.length >= query.limit ||
+                (pagePilotCount + pilotMembers.size >= DIRECTORY_PILOT_LIMIT && !remainingHasAnchor(member.ordinal!))) {
+              stoppedAt = member.ordinal;
+              break;
+            }
+          }
+          return { members, pilotMembers, expand: stoppedAt === undefined };
+        };
+        const selection = segment ? selectCardSegment() : selectDirectoryListingMembers(cleanMembers, query, segmentText);
         pagePilotCount += selection.pilotMembers.size;
+        if (stoppedAt !== undefined && coverage) {
+          coverage.processedThrough = stoppedAt;
+          coverage.truncated = stoppedAt < coverage.total;
+          coverage.pendingFrom = coverage.truncated ? stoppedAt + 1 : null;
+          if (receipt?.memberRange) {
+            receipt.memberRange.last = stoppedAt;
+            receipt.extractedCount = cleanMembers.filter(m => m.ordinal! <= stoppedAt!).length +
+              (receipt.cardRejections ?? []).filter(r => r.ordinal <= stoppedAt! &&
+                ['name.company', 'member.unbound', 'member.company', 'website.allowed_domain'].includes(r.clause)).length;
+            receipt.cardRejections = receipt.cardRejections?.filter(r => r.ordinal <= stoppedAt!);
+          }
+        }
         if (receipt) {
           receipt.selectedCount = selection.members.length;
           receipt.rejectedCount = receipt.extractedCount - selection.members.length;
@@ -896,7 +959,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           if (useCardEvidence) {
             const selected = new Set(selection.members);
             for (const member of cleanMembers) {
-              if (!selected.has(member) && member.ordinal !== undefined) {
+              if (!selected.has(member) && member.ordinal !== undefined && (stoppedAt === undefined || member.ordinal <= stoppedAt)) {
                 (receipt.cardRejections ??= []).push({ ordinal: member.ordinal, cardKey: member.card?.key, clause: 'member.selection' });
               }
             }
@@ -934,7 +997,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         if (selection.expand && out.length < query.limit) {
           nextUrl = segment ? segment.nextUrl ?? null : extracted.has_next_page ? nextPageLink(text, sourceUrl, visited) : null;
         }
-        if (segment && out.length >= query.limit) break;
+        if (stoppedAt !== undefined || (segment && out.length >= query.limit)) break;
       }
       pageUrl = coverage?.truncated ? null : nextUrl;
       page += 1;
@@ -1031,6 +1094,7 @@ export function mapDirectoryCompanyToRecord(args: {
     website?: string;
     location?: string;
     detail_url?: string;
+    card?: DirectoryCardTrace['card'];
   };
   listKind?: string;
   cardCountryOnly?: boolean;
@@ -1040,7 +1104,7 @@ export function mapDirectoryCompanyToRecord(args: {
 }): ProviderCompanyRecord {
   const sourceUrl = stableSourcePageUrl(args.pageUrl) ?? args.pageUrl;
   const sourceDomain = normalizeDomain(sourceUrl) ?? '';
-  const name =
+  const name = (args.cardCountryOnly ? args.company.card?.name : undefined) ??
     cleanDirectoryCompanyName(args.company.name) ??
     normalizeCompanyNameTypography(args.company.name);
   const domain = normalizeDirectoryWebsiteDomain(args.company.website, sourceDomain) ?? undefined;

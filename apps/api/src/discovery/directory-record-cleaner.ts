@@ -1,3 +1,4 @@
+import { canonicalDomain } from './canonical-domain';
 import { isContactFreeText } from './raw-source-provider-normalizer';
 /**
  * 名录抽取结果数据清洗与跨名录去重模块（directory → raw_source_record → canonical_company）。
@@ -112,25 +113,20 @@ function isSourceHost(host: string, sourceDirectoryDomain?: string): boolean {
  */
 export function cleanDirectoryCompanyName(raw?: string | null): string | null {
   if (typeof raw !== 'string') return null;
-  let cleaned = raw.trim();
-  if (!cleaned) return null;
-  cleaned = cleaned
-    .replace(LIST_ITEM_PREFIX_RE, '')
-    .replace(/[-–—|:;,\s]+$/u, '')
-    .trim();
-  // 连续剥离多层尾部徽章（如 "Acme Solar (Gold Member) | Visit Website"）
-  for (let pass = 0; pass < 3; pass += 1) {
-    const next = cleaned
+  // Repeat to a fixed point so that cleaning a cleaned name changes nothing:
+  // card digests and the Raw payload are computed from separate calls.
+  let cleaned = raw;
+  for (let pass = 0; ; pass += 1) {
+    const next = normalizeCompanyNameTypography(cleaned)
+      .replace(/^[-–—|:;,.\s]+/u, '')
+      .replace(LIST_ITEM_PREFIX_RE, '')
       .replace(MEMBER_BADGE_SUFFIX_RE, '')
       .replace(/[-–—|:;,\s]+$/u, '')
       .trim();
     if (next === cleaned) break;
+    if (pass >= 32) return null;
     cleaned = next;
   }
-  cleaned = normalizeCompanyNameTypography(cleaned)
-    .replace(/^[-–—|:;,.\s]+/u, '')
-    .replace(/[-–—|:;,\s]+$/u, '')
-    .trim();
   if (cleaned.length < 2) return null;
   if (!/\p{L}/u.test(cleaned)) return null;
   if (
@@ -178,8 +174,8 @@ export function normalizeDirectoryWebsiteDomain(
   if (INVALID_WEBSITE_PATH_RE.test(parsed.pathname)) {
     return null;
   }
-  const host = parsed.hostname.toLowerCase().replace(/^www\./u, '').replace(/\.+$/u, '');
-  if (!VALID_PUBLIC_DOMAIN_RE.test(host)) return null;
+  const host = canonicalDomain(parsed.hostname);
+  if (!host || !VALID_PUBLIC_DOMAIN_RE.test(host)) return null;
   if (isNoiseHost(host) || isSourceHost(host, sourceDirectoryDomain)) return null;
   return host;
 }

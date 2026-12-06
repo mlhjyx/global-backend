@@ -902,7 +902,7 @@
         "个人数据"
       ],
       "cacheable": true,
-      "timingNotes": "受目录页总截止信号约束。启用 DIRECTORY_CARD_EVIDENCE_ENABLED 时，结构明确的卡跳过模型，回退按同页卡片分段，只传成员字段和同卡锚点。"
+      "timingNotes": "受目录页总截止信号约束。启用 DIRECTORY_CARD_EVIDENCE_ENABLED 时，结构明确的卡跳过模型，回退按同页卡片分段，只传成员字段和同卡锚点。正文充足但无卡时只召回名称，忽略模型输出的官网与地点。"
     },
     {
       "id": 18,

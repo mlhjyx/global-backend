@@ -31,6 +31,8 @@ export interface DirectoryPageObserver {
 export interface DirectoryPageReceipt {
   ordinal: number;
   recordIndexes?: number[];
+  /** Preserved even when the names-only model fallback returns records. */
+  cardDetection?: 'no_cards' | 'thin';
   /** One physical fetch can produce several independently ACK-bound segments. Ranges are 1-based inclusive. */
   memberRange?: { sourcePageOrdinal: number; first: number; last: number };
   memberCoverage?: { total: number; processedThrough: number; pendingFrom: number | null; truncated: boolean };

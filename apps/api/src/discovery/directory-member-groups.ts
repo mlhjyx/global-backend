@@ -1,81 +1,111 @@
-// A family must first occur at least three times under one parent. Related
-// lists on the same page may then contribute short groups (including subsidiaries).
-const CONTAINERS = 'ul,ol,li,div,main,section,article,aside,table,tbody,body,dl,figure';
+const CONTAINERS = new Set('ul ol li div main section article aside table tbody body dl figure tr'.split(' '));
+const ITEMS = new Set('li article div section tr td figure dt a'.split(' '));
 const EXCLUDED = 'header,footer,nav,[role="navigation"],[role="menubar"],[role="banner"],[role="contentinfo"],.site-header,.site-footer,.navigation,.main-menu,.sponsors,.sponsor,.social-links,template,noscript';
 const SEMANTIC_MEMBER = '.member-card,.directory-member,[data-member-id]';
-
-export function outsideDirectoryContent(node: Element) {
-  return !!node.closest(EXCLUDED);
-}
+type Facts = { named: boolean; linked: boolean; ambiguous: boolean; detail: boolean };
+type Family = { groups: Element[][]; accepted: Set<Element[]>; score: number };
 
 function classShape(node: Element) {
-  // Ignore per-item ids and filter tags. Prefer a stable class common to the siblings.
   return [...node.classList].find(token => /^[a-z][a-z_-]{1,40}$/iu.test(token)) ?? '';
 }
 
-function familyKey(node: Element, parent: Element) {
-  return [parent.localName, classShape(parent), node.localName, classShape(node)].join('/');
+export function directoryContentScope(document: Document) {
+  const elements = [...document.querySelectorAll('*')];
+  const excluded = new Set(document.querySelectorAll(EXCLUDED));
+  const dialogs = new Set(document.querySelectorAll('[role="dialog"],.modal'));
+  for (const node of elements) {
+    if (node.parentElement && excluded.has(node.parentElement)) excluded.add(node);
+    if (node.parentElement && dialogs.has(node.parentElement)) dialogs.add(node);
+  }
+  return { elements, excluded, dialogs };
 }
 
-export function directoryMemberNodes(document: Document, describe: (node: Element) =>
-  { named: boolean; linked: boolean; ambiguous: boolean }, reviewedSelector?: string) {
+export function directoryMemberNodes({ elements, excluded }: ReturnType<typeof directoryContentScope>,
+  describe: (node: Element) => Facts, reviewedSelector?: string) {
   const marker = reviewedSelector ? SEMANTIC_MEMBER + ',' + reviewedSelector : SEMANTIC_MEMBER;
-  const families = new Map<string, { groups: Element[][]; accepted: Set<Element[]>; score: number }>();
-  for (const parent of document.querySelectorAll(CONTAINERS)) {
-    if (!parent.children.length || outsideDirectoryContent(parent)) continue;
+  const families = new Map<string, Family>();
+  for (const parent of elements) {
+    if (excluded.has(parent) || !CONTAINERS.has(parent.localName)) continue;
+    const container = parent.localName + '.' + classShape(parent);
     const groups = new Map<string, Element[]>();
     for (const node of parent.children) {
-      if (!node.matches('li,article,div,section,tr,figure,dt,a') || outsideDirectoryContent(node)) continue;
-      const key = familyKey(node, parent);
+      if (!ITEMS.has(node.localName) || excluded.has(node)) continue;
+      if (node.localName === 'tr' && !node.querySelector('td') && node.querySelector('th')) continue;
+      const key = [container, node.localName, classShape(node)].join('/');
       const group = groups.get(key) ?? [];
       group.push(node);
       groups.set(key, group);
     }
-    for (const [key, nodes] of groups) {
+    for (const [key, group] of groups) {
       const family = families.get(key) ?? { groups: [], accepted: new Set<Element[]>(), score: 0 };
-      family.groups.push(nodes);
+      family.groups.push(group);
       families.set(key, family);
-      if (nodes.length < 3) continue;
-      // Same tag/classes are only a candidate. Require repeated inner structure
-      // and evidence of separate, named organisations before ranking the family.
+    }
+  }
+  for (const family of families.values()) {
+    const pairs = family.groups.filter(g => g.length === 2);
+    for (const group of family.groups) {
+      // A two-column layout can repeat across rows. Single-child wrappers
+      // supply no independent evidence of a list.
+      if (group.length < 3 && !(group.length === 2 && pairs.length >= 3)) continue;
       const shapes = new Map<string, number>();
-      for (const n of nodes) {
+      for (const n of group) {
         const shape = n.firstElementChild?.localName ?? '#text';
         shapes.set(shape, (shapes.get(shape) ?? 0) + 1);
       }
-      if (Math.max(...shapes.values()) < 3) continue;
-      let named = 0, linked = 0, ambiguous = 0;
-      for (const node of nodes) {
-        const facts = describe(node);
-        named += Number(facts.named);
-        linked += Number(facts.linked);
-        ambiguous += Number(facts.ambiguous);
-      }
-      if (named >= nodes.length / 2 && (linked || nodes.some(node => node.matches(marker)))) {
-        family.accepted.add(nodes);
-        family.score += (named + linked * 2) * (named / nodes.length) / (1 + ambiguous / nodes.length);
+      if (group.length > 2 && Math.max(...shapes.values()) < 3) continue;
+      const facts = group.map(describe);
+      const named = facts.filter(f => f.named).length;
+      const linked = facts.filter(f => f.linked || f.detail).length;
+      if (named >= group.length / 2 && (linked || group.some(n => n.matches(marker)))) {
+        family.accepted.add(group);
+        family.score += (named + linked * 2) * named / (group.length + facts.filter(f => f.ambiguous).length);
       }
     }
   }
   const best = [...families.values()].filter(f => f.score > 0).sort((a, b) => b.score - a.score)[0];
   const winners = new Set<Element>();
+  const acceptedShapes = new Set<string>();
+  for (const group of best?.accepted ?? []) {
+    group.forEach(n => {
+      winners.add(n);
+      acceptedShapes.add(n.firstElementChild?.localName ?? '#text');
+    });
+    const first = group[0]!;
+    const shapes = new Set(group.map(n => n.firstElementChild?.localName));
+    for (const peer of first.parentElement!.children) {
+      if (!winners.has(peer) && peer.localName === first.localName && shapes.has(peer.firstElementChild?.localName) &&
+          !excluded.has(peer) && describe(peer).named) winners.add(peer);
+    }
+  }
   for (const group of best?.groups ?? []) {
-    // A one-child wrapper around a winning list is not an additional member.
-    if (!best?.accepted.has(group) && (group.length >= 3 || !group.some(n => describe(n).named))) continue;
-    group.forEach(n => winners.add(n));
-    if (group.length >= 3) {
-      const first = group[0]!;
-      const inner = new Set(group.map(n => n.firstElementChild?.localName));
-      for (const peer of first.parentElement!.children) {
-        if (peer.localName === first.localName && inner.has(peer.firstElementChild?.localName) &&
-            !outsideDirectoryContent(peer) && describe(peer).named) winners.add(peer);
+    if (group.length < 3 && !best?.accepted.has(group)) {
+      for (const n of group) {
+        const structuredGroup = n.localName === 'li' ||
+          ((classShape(n) !== '' || classShape(n.parentElement!) !== '') &&
+            acceptedShapes.has(n.firstElementChild?.localName ?? '#text'));
+        if (structuredGroup && !excluded.has(n) && describe(n).named) winners.add(n);
       }
     }
   }
-  // Existing semantic member markup also covers directories with just 1–2 cards.
-  for (const node of document.querySelectorAll(marker)) {
-    if (!outsideDirectoryContent(node) && !node.querySelector(marker) &&
-        ![...node.children].some(child => winners.has(child))) winners.add(node);
+  for (const node of elements) {
+    if (excluded.has(node)) continue;
+    if (node.matches(marker) && !node.querySelector(marker)) winners.add(node);
+    // Subsidiaries are members in their own right, even a single one.
+    if (node.localName === 'li') {
+      const parentMember = node.parentElement?.closest('li');
+      if (parentMember && winners.has(parentMember) && describe(node).named) winners.add(node);
+    }
   }
-  return [...document.querySelectorAll('li,article,div,section,tr,figure,dt,a')].filter(n => winners.has(n));
+  const parents = new Set<Element>();
+  for (const node of winners) {
+    for (let p = node.parentElement; p; p = p.parentElement) {
+      if (parents.has(p)) break;
+      parents.add(p);
+    }
+  }
+  // An enclosing list item can itself be a company. Other wrappers containing
+  // winning members have no separate identity.
+  const nodes = elements.filter(n => winners.has(n) && (!parents.has(n) || n.localName === 'li'));
+  return { nodes, parents };
 }

@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { publicEvidenceSourceUrl } from '../adapters/page-evidence-blocks';
-import { directoryMemberNodes, outsideDirectoryContent } from './directory-member-groups';
+import { directoryContentScope, directoryMemberNodes } from './directory-member-groups';
 import { directoryCardCountry } from './directory-card-country';
 import { findAssociationDirectoryByDomain } from './association-directory-catalog';
+import { validCompanyName } from './raw-source-provider-schema';
 import { isContactFreeText } from './raw-source-provider-normalizer';
 import { normalizeDomain } from './identity';
 import { cleanDirectoryCompanyName, isDirectoryNoiseEntry, normalizeDirectoryWebsiteDomain } from './directory-record-cleaner';
@@ -24,7 +25,7 @@ export interface DirectoryCardEvidence {
   category?: Category;
   countryBasis?: string;
   businessText?: string;
-  websiteRejection?: 'website.malformed_protocol';
+  websiteRejection?: 'website.malformed_protocol' | 'website.member_boundary' | 'website.ambiguous_domain';
   websiteUrl?: string;
   /** Safe href for the card's Markdown. Durable evidence uses the origin above. */
   websiteHref?: string;
@@ -45,9 +46,10 @@ export interface DirectoryCardTrace {
   readonly card?: DirectoryCardEvidence;
 }
 
-const TITLE = '[itemprop="name"],.member-name,.member-title,.entry-title,.card-title,h1,h2,h3,h4,h5,h6,strong,b';
-const CATEGORY_TITLES = /^(?:(?:all|our) )?(?:distributors?|manufacturers?|suppliers?|service providers?|member categories|membership categories|categories|products? (?:and|&) services|directory|members|description|address|contact(?: details)?|website|ansprechpartner|über uns|about)$/iu;
-const WEBSITE_LABEL = /^(?:visit (?:(?:the|our) )?(?:website|site)|(?:company |official )?web ?site)$/iu;
+const NAME_MARKER = '[itemprop="name"],.company-name,.member-name,.member-title,.entry-title,.card-title';
+const TITLE = NAME_MARKER + ',h1,h2,h3,h4,h5,h6,strong,b';
+const CATEGORY_TITLES = /^(?:(?:all|our) )?(?:distributors?|manufacturers?|suppliers?|service providers?|member categories|membership categories|categor(?:y|ies)|products? (?:and|&) services|directory|members|description|address|adresse|adres|endere[cç]o|contact(?: details| person)?|contato|representative|web ?site|webseite|web|url|homepage|ansprechpartner|über uns|about|phone|tel\.?|telephone|telefone?|telefoon|mob(?:ile|\.)?|fax|e-?mail|location|country|city|state|regions?|postcode|postal code|headquarters|products?|services?|sectors?|setor|industr(?:y|ies)|branche|kategorie|categorie|categoria|profile|overview|member(?:ship)? (?:type|level|tier|status)|type|role|brands?|capabilities|activities|specialt(?:y|ies)|(?:full|associate|affiliate|ordinary|honorary|network|industry|corporate|partner|gold|silver|bronze|platinum) (?:members?|partners?|associates?))$/iu;
+const WEBSITE_LABEL = /^(?:(?:visit|view|open|go to) (?:(?:the|our|their) )?(?:web ?site|site|homepage|webpage)|(?:company |official )?(?:web ?site|webseite|homepage|site web|sitio web)|zur web(?:site|seite)|webseite besuchen|visitar (?:o )?site|visite o site|acessar (?:o )?site|acesse o site|bezoek (?:de )?website|naar (?:de )?website|bekijk (?:de )?website|visiter le site|visitar (?:el )?sitio(?: web)?)$/iu;
 const OUTBOUND_PATH = /(?:^|\/)(?:redirect|out|go|url|exit|click|track|outbound|leave|away|jump)(?:[/.]|$)/iu;
 const OUTBOUND_PARAMETER = /^(?:url|target|redirect|redirect_uri|destination|next|to|u|link|href|goto)$/iu;
 const SHORT_LINK_DOMAINS = new Set(['bit.ly', 'tinyurl.com', 't.co', 'lnkd.in', 'ow.ly', 'buff.ly', 'linktr.ee', 't.ly', 'rb.gy', 'rebrand.ly']);
@@ -72,6 +74,51 @@ function digest(value: string): string {
   return createHash('sha256').update(value).digest('hex');
 }
 
+// Attribute text (alt, title, aria-label) often names the design file rather
+// than the organisation. Only recognisable production annotations are removed.
+const ASSET_WORD = String.raw`(?:logo(?:t[iy]po|marca|type)?s?|wordmark|(?:brand\s*)?lock\s*-?\s*up)`;
+const ASSET_MARKER = String.raw`(?:high\s*-?\s*res(?:olution)?|hi\s*-?\s*res|stacked|mono(?:chrome)?|rgb|cmyk|pantone|strap(?:line)?)`;
+const ASSET_MODIFIER = String.raw`(?:${ASSET_MARKER}|horizontal|vertical|master|full\s*colou?r|colou?r|dark|light|blue|white|black|gr[ae]y|positive|negative|pos|neg|rev(?:ersed?)?|lc|tm|final|web|print|small|large|transparent|v\d{1,2}|\d{1,4}c?)`;
+// The tail starts at an asset word or marker, so "Energy Blue logo" keeps "Blue".
+const ASSET_TAIL = new RegExp(String.raw`[\s,–—-]+(?:${ASSET_WORD}|${ASSET_MARKER})(?:[\s,–—-]+(?:${ASSET_WORD}|${ASSET_MODIFIER}))*$`, 'iu');
+const ASSET_LEFTOVER = new RegExp(String.raw`\b(?:${ASSET_WORD}|converted|cmyk|pantone|high\s*-?\s*resolution|hi\s*-?\s*res|strapline)\b`, 'iu');
+const PLACEHOLDER = /^(?:image|img|photo|picture|pic|untitled|placeholder|banner|thumbnail|icon|avatar|logo|company|member|partner|client|organisation|organization|associate|featured(?: image)?|slide|graphic|default|dsc|screenshot|no image)(?:[\s-]*\d+)?$/iu;
+
+function onlyLinkField(container: Element, anchor: Element) {
+  if (container.querySelectorAll('a[href]').length !== 1) return false;
+  if ([...container.querySelectorAll('img')].some(img => !anchor.contains(img))) return false;
+  const remaining = (container.textContent ?? '').replace(anchor.textContent ?? '', '').trim();
+  return !remaining || /^(?:(?:official|company)\s+)?(?:web\s*site|webseite|site\s*web|sitio\s*web|web|site|homepage|url)\s*:?$/iu.test(remaining);
+}
+
+/** Text of the element's own text nodes up to the first line break: the first field of a plain list item. */
+function directText(el: Element) {
+  const parts: string[] = [];
+  for (const child of el.childNodes) {
+    if (child.nodeType === 1 && (child as Element).localName === 'br' && parts.join('').trim()) break;
+    if (child.nodeType === 3) parts.push(child.textContent ?? '');
+  }
+  return parts.join(' ').replace(/\s+/gu, ' ').trim();
+}
+
+function shapeOf(el: Element) {
+  return el.localName + '.' + ([...el.classList].find(token => /^[a-z][a-z_-]{1,40}$/iu.test(token)) ?? '');
+}
+
+/** The children of the nearest common ancestor of `a` and `b` that lead to each of them, within `node`. */
+function branchesUnder(node: Element, a: Element, b: Element) {
+  if (a === b || a.contains(b) || b.contains(a)) return undefined;
+  const towardA = new Map<Element, Element>();
+  for (let child: Element = a; child !== node && child.parentElement; child = child.parentElement) {
+    towardA.set(child.parentElement, child);
+  }
+  for (let child: Element = b; child !== node && child.parentElement; child = child.parentElement) {
+    const toA = towardA.get(child.parentElement);
+    if (toA) return { a: toA, b: child };
+  }
+  return undefined;
+}
+
 /** Runs only during inspection of an admitted response, before any text compression. */
 export function inspectDirectoryListing(
   document: Document, pageUrl: string, hintFor: HintFor,
@@ -80,64 +127,181 @@ export function inspectDirectoryListing(
   const sourceDomain = normalizeDomain(pageUrl) ?? '';
   const pageDigest = digest(document.documentElement?.outerHTML ?? document.toString());
   const directory = findAssociationDirectoryByDomain(sourceDomain);
-  const overlay = directory && page.pathname.replace(/\/$/u, '') === new URL(directory.directoryUrl).pathname.replace(/\/$/u, '')
-    ? directory.cardOverlay : undefined;
+  const entryPath = directory ? new URL(directory.directoryUrl).pathname.replace(/\/$/u, '') : undefined;
+  const path = page.pathname.replace(/\/$/u, '');
+  const suffix = entryPath !== undefined && path.startsWith(entryPath + '/') ? path.slice(entryPath.length) : '';
+  const overlay = path === entryPath || /^\/page\/[1-9]\d{0,5}$/u.test(suffix) ? directory?.cardOverlay : undefined;
+  const scope = directoryContentScope(document);
+  const { elements, excluded, dialogs } = scope;
+  const positions = new Map(elements.map((el, index) => [el, index]));
+
+  const validated = new Map<string, string | undefined>();
+  function validName(text: string) {
+    if (validated.has(text)) return validated.get(text);
+    const cleaned = cleanDirectoryCompanyName(text);
+    const name = cleaned && validCompanyName(cleaned) && !CATEGORY_TITLES.test(cleaned) && !WEBSITE_LABEL.test(cleaned) &&
+      !/^(?:www\.|https?:|[\w.-]+\.[a-z]{2,}\/?$)/iu.test(cleaned) &&
+      !isDirectoryNoiseEntry({ name: cleaned, sourceDirectoryDomain: sourceDomain }) ? cleaned : undefined;
+    validated.set(text, name);
+    return name;
+  }
+  function attributeCompanyName(raw: string | null): { name: string; removed: number } | undefined {
+    if (!raw?.trim()) return undefined;
+    const original = raw.normalize('NFKC').replace(/\s+/gu, ' ').trim();
+    const hasStrap = /\+strap\b/iu.test(original);
+    const words = original.replace(/[_+]+/gu, ' ').replace(/\s+/gu, ' ').trim();
+    let text = words
+      .replace(/\.(?:png|jpe?g|svg|webp|gif|eps|ai|tiff?)$/iu, '')
+      .replace(/\s*\[(?:converted|final|web|print|rgb|cmyk|\d+)\]\s*/giu, ' ')
+      .replace(/\s*\(\d{1,2}\)\s*$/u, '')
+      .replace(/^(?:the\s+)?(?:company\s+)?(?:logo(?:t[iy]po|marca)?|wordmark)(?:\s+(?:of|for|von|de|da|do|dos|das|du|van))?[\s:–—-]+/iu, '')
+      .replace(/\s+/gu, ' ').trim();
+    for (let tail = ASSET_TAIL.exec(text); tail; tail = ASSET_TAIL.exec(text)) text = text.slice(0, tail.index).trim();
+    // A leading year is part of a file name ("2022 S&C - Logo"), never stripped from plain text.
+    if (text !== words) text = text.replace(/^(?:19|20)\d{2}\s+(?=\p{L})/u, '');
+    const name = validName(text);
+    if (!name || ASSET_LEFTOVER.test(name) || PLACEHOLDER.test(name) || (hasStrap && /\bstrap\b/iu.test(name))) return undefined;
+    return { name, removed: original.length - name.length };
+  }
+  /** alt and title: the cleaner of the two. Two different clean identities are unusable. */
+  function imageCompanyName(img: Element): string | undefined {
+    const names = [img.getAttribute('alt'), img.getAttribute('title')].map(attributeCompanyName)
+      .filter((value): value is { name: string; removed: number } => !!value).sort((a, b) => a.removed - b.removed);
+    const [best, other] = names;
+    if (!best || !other || directoryNameKey(best.name) === directoryNameKey(other.name)) return best?.name;
+    return best.removed < other.removed ? best.name : undefined;
+  }
   function readCard(node: Element, members?: Set<Element>): Omit<DirectoryCardEvidence, 'key'> | undefined {
     const owned = (el: Element) => {
-      if (outsideDirectoryContent(el)) return false;
+      if (excluded.has(el)) return false;
       for (let ancestor: Element | null = el; ancestor && ancestor !== node; ancestor = ancestor.parentElement) {
-        if (members?.has(ancestor) || ancestor.matches('article,[data-member-id],.member-card')) return false;
+        if (members?.has(ancestor) || ancestor.localName === 'article' ||
+            ancestor.hasAttribute('data-member-id') || ancestor.classList.contains('member-card')) return false;
         if (node.localName === 'li' && ancestor.localName === 'li' &&
-            (!el.matches('a[href]') || !WEBSITE_LABEL.test(el.textContent?.trim() ?? '') ||
-              ancestor.querySelector(TITLE))) return false;
+            !(el.localName === 'a' && el.hasAttribute('href') && onlyLinkField(ancestor, el))) return false;
       }
       return true;
     };
+    const labelOf = (el: Element) => {
+      const text = el.textContent?.replace(/\s+/gu, ' ').trim();
+      if (text) return text;
+      for (const value of [el.getAttribute('aria-label'), el.getAttribute('title')]) {
+        const attribute = value?.replace(/\s+/gu, ' ').trim();
+        if (!attribute) continue;
+        if (WEBSITE_LABEL.test(attribute) || /^(?:https?:\/\/|www\.)\S+$|^[\w.-]+\.[a-z]{2,}\/?$/iu.test(attribute)) return attribute;
+        const cleaned = attributeCompanyName(attribute)?.name;
+        if (cleaned) return cleaned;
+      }
+      const img = el.localName === 'img' ? el : el.querySelector('img');
+      return (img && imageCompanyName(img)) || '';
+    };
+    const headings = [...node.querySelectorAll(TITLE)].filter(el => owned(el) && !dialogs.has(el) && validName(labelOf(el)));
+    // Prefer explicit card titles. Later headings often label the products or contact section.
+    const titleSelector = NAME_MARKER + ',.card-header > strong';
+    const explicitHeading = headings.find(el => el.matches(titleSelector));
+    const heading = explicitHeading ?? headings[0];
+    if (heading) {
+      const identities = new Set<string>();
+      for (const el of headings) {
+        if (explicitHeading ? !el.matches(titleSelector) : el.localName !== heading.localName) continue;
+        const peerName = validName(labelOf(el));
+        if (peerName) identities.add(directoryNameKey(peerName));
+        if (identities.size > 1) return undefined;
+      }
+    }
     const id = node.getAttribute('data-member-id');
     const modal = overlay?.kind === 'mta_member_modal' && id && /^\d+$/u.test(id)
       ? node.querySelector(`[id="memberProfileModal${id}"]`) : undefined;
     const modalField = (label: string) => modal ? [...modal.querySelectorAll('h2,h3,h4')].find(el =>
       el.textContent?.trim().toLowerCase() === label)?.parentElement : undefined;
-    const anchors = node.matches('a[href]') ? [node] : [...node.querySelectorAll('a[href]')].filter(owned);
-    const labelOf = (el: Element) => (el.textContent?.trim() || el.getAttribute('aria-label') ||
-      el.getAttribute('title') || el.querySelector('img[alt]')?.getAttribute('alt') ||
-      el.querySelector('img[title]')?.getAttribute('title') || '').replace(/\s+/gu, ' ').trim();
-    const validName = (text: string) => {
-      const cleaned = cleanDirectoryCompanyName(text);
-      return cleaned && !CATEGORY_TITLES.test(cleaned) && !WEBSITE_LABEL.test(cleaned) &&
-        !/^(?:www\.|https?:|[\w.-]+\.[a-z]{2,}\/?$)/iu.test(cleaned) && isContactFreeText(cleaned) &&
-        !isDirectoryNoiseEntry({ name: cleaned, sourceDirectoryDomain: sourceDomain }) ? cleaned : undefined;
-    };
-    const headings = [...node.querySelectorAll(TITLE)].filter(el => owned(el) && !el.closest('[role="dialog"],.modal'));
-    // Prefer explicit card titles. Later headings often label the products or contact section.
-    const titleSelector = '[itemprop="name"],.member-name,.member-title,.entry-title,.card-title,.card-header > strong';
-    const explicitHeading = headings.find(el => el.matches(titleSelector));
-    const heading = explicitHeading ?? headings[0];
-    if (heading) {
-      const peers = headings.filter(el => explicitHeading ? el.matches(titleSelector) : el.localName === heading.localName);
-      const identities = new Set(peers.map(el => validName(labelOf(el))).filter(Boolean).map(n => directoryNameKey(n!)));
-      if (identities.size > 1) return undefined;
-    }
+    const allAnchors = node.localName === 'a' && node.hasAttribute('href') ? [node] : [...node.querySelectorAll('a[href]')];
+    const anchors = allAnchors.filter(owned);
     if (node.localName === 'li' && node.querySelector('ul,ol') &&
         (!heading || heading.matches('strong,b')) &&
         !anchors.some(a => a.closest('li') === node)) return undefined;
-    const name = heading ? validName(labelOf(heading)) :
+    const tableRow = node.localName === 'tr';
+    const cells = tableRow ? [...node.children].filter(c => c.localName === 'td') : [];
+    if (tableRow && !cells.length) return undefined;
+    const headers = tableRow ? [...(node.closest('table')?.querySelectorAll('thead th, tr:first-child > th') ?? [])] : [];
+    const nameIndex = headers.findIndex(h =>
+      /^(?:(?:company|member|business|organisation|organization|firm)(?:\s+name)?|name|empresa|associad[oa]s?|mitglied(?:er)?|firma|bedrijf|naam)$/iu
+        .test(h.textContent?.trim() ?? ''));
+    const defaultIndex = cells.length > 1 && /^#?\d+[.)]?$/u.test(cells[0]?.textContent?.trim() ?? '') ? 1 : 0;
+    const firstCell = cells[nameIndex < 0 ? defaultIndex : nameIndex];
+    const rowName = firstCell && validName(directText(firstCell) || labelOf(firstCell));
+    // The element the name was read from. Links in a separate branch must not carry another identity.
+    let nameSource: Element | undefined = tableRow ? firstCell : heading;
+    const fromElements = (elements: Element[], read: (el: Element) => string | undefined) => {
+      for (const el of elements) {
+        const value = read(el);
+        if (value) { nameSource = el; return value; }
+      }
+      return undefined;
+    };
+    const name = tableRow ? rowName : heading ? validName(labelOf(heading)) :
       validName(node.getAttribute('data-name') ?? '') ??
-      anchors.map(labelOf).map(validName).find(Boolean) ??
-      [...node.querySelectorAll('img[alt]')].filter(owned).map(img => validName(img.getAttribute('alt') ?? '')).find(Boolean) ??
-      (node.localName === 'li' ? validName([...node.childNodes].filter(c => c.nodeType === 3).map(c => c.textContent).join(' ')) : undefined);
+      fromElements(anchors, a => validName(labelOf(a))) ??
+      fromElements([...node.querySelectorAll('img[alt],img[title]')].filter(owned), imageCompanyName) ??
+      (node.matches('li,td') ? validName(directText(node)) : undefined);
     if (!name || isDirectoryNoiseEntry({ name: name.replace(/^the\s+/iu, ''), sourceDirectoryDomain: sourceDomain })) return undefined;
+    const nameKey = directoryNameKey(name);
+    // Another organisation in the link's branch, or a parallel column with its own content
+    // (logo, text), owns that link. Prefer no binding to a binding across members.
+    const foreignBranch = (anchor: Element) => {
+      const split = nameSource && branchesUnder(node, anchor, nameSource);
+      if (!split) return false;
+      const inBranch = (selector: string) => [split.a, ...split.a.querySelectorAll(selector)]
+        .filter(el => el.matches(selector) && !anchor.contains(el) && owned(el));
+      const names = (selector: string) => inBranch(selector).map(el => validName(labelOf(el)))
+        .filter((value): value is string => !!value).map(directoryNameKey);
+      if (names(NAME_MARKER).some(key => key !== nameKey)) return true;
+      // Same-shaped siblings (columns) whose link side does not restate this name.
+      if (shapeOf(split.a) !== shapeOf(split.b) || names(TITLE).includes(nameKey)) return false;
+      return inBranch('img').length > 0 || !onlyLinkField(split.a, anchor);
+    };
     const links = new Map<string, { url: string; href: string; basis: 'label' | 'company_name' }>();
-    let websiteRejection: DirectoryCardEvidence['websiteRejection'];
+    let websiteRejection: DirectoryCardEvidence['websiteRejection'] =
+      allAnchors.some(a => !anchors.includes(a) && /^(?:https?:)?\/\//iu.test(a.getAttribute('href') ?? ''))
+        ? 'website.member_boundary' : undefined;
+    const column = (el: Element) => el.closest('td,[class*="col-"],.column,.col,[role="cell"]');
+    const nameColumn = heading && column(heading);
+    const multiCompanyRow = cells.filter(c => c !== firstCell).some(c => !!c.querySelector(TITLE + ',img') ||
+      (!!c.querySelector('a[href]') && !!directText(c)));
+
     const websiteBlock = modalField('website');
     if (websiteBlock && /\bhttps?(?:\/\/|:\/(?!\/)|:\/\/https?[:/])/iu.test(websiteBlock.textContent ?? '')) {
       websiteRejection = 'website.malformed_protocol';
     }
+    // A reviewed overlay names the one field that holds this member's website.
+    const reviewedModal = !!id && overlay?.kind === 'mta_member_modal';
     for (const anchor of anchors) {
-      if (id && overlay?.kind === 'mta_member_modal' && (!websiteBlock || !websiteBlock.contains(anchor))) continue;
+      if (reviewedModal && (!websiteBlock || !websiteBlock.contains(anchor))) continue;
+      const linkColumn = column(anchor);
+      const headerLabel = tableRow && linkColumn ? headers[cells.indexOf(linkColumn)]?.textContent?.trim() ?? '' : '';
+      if ((nameColumn && linkColumn && nameColumn !== linkColumn && nameColumn.parentElement === linkColumn.parentElement) ||
+          (tableRow && linkColumn !== firstCell && (multiCompanyRow ||
+            (!onlyLinkField(linkColumn ?? node, anchor)) ||
+            /\b(?:parent|subsidiar|affiliate|partner|sponsor)\b/iu.test(headerLabel))) ||
+          (!reviewedModal && foreignBranch(anchor))) {
+        websiteRejection = 'website.member_boundary';
+        continue;
+      }
       // A nested block naming another organisation owns its own link.
       const block = anchor.closest('li,section,article,.card');
-      if (block && block !== node && node.contains(block) && !block.contains(heading ?? node) && block.querySelector(TITLE)) continue;
+      if (block && block !== node && node.contains(block) && !block.contains(nameSource ?? node)) {
+        const blockHasOtherTitle = [...block.querySelectorAll(TITLE)].some(el => {
+          if (anchor.contains(el) || !owned(el)) return false;
+          const other = validName(labelOf(el));
+          return !!other && directoryNameKey(other) !== nameKey;
+        });
+        const liOtherName = block.localName === 'li'
+          ? validName((block.textContent ?? '').replace(anchor.textContent ?? '', ''))
+          : undefined;
+        if (blockHasOtherTitle || (liOtherName && directoryNameKey(liOtherName) !== nameKey)) {
+          websiteRejection = 'website.member_boundary';
+          continue;
+        }
+      }
       const href = anchor.getAttribute('href')?.trim() ?? '';
       if ((/^https?[:/]/iu.test(href) && !/^https?:\/\/[^/:]/iu.test(href)) ||
           /^https?:\/\/(?:https?[:/]|[^/]+\/https?:\/\/)/iu.test(href)) {
@@ -150,12 +314,22 @@ export function inspectDirectoryListing(
       if (!url || OUTBOUND_PATH.test(url.pathname) || [...url.searchParams.keys()].some(key => OUTBOUND_PARAMETER.test(key))) continue;
       const domain = normalizeDirectoryWebsiteDomain(url.href, sourceDomain);
       if (!domain || SHORT_LINK_DOMAINS.has(domain)) continue;
-      const label = labelOf(anchor);
+      let label = labelOf(anchor);
+      if (!label) {
+        // Icon-only anchors sometimes have a separate label in the same
+        // field (e.g. <span>Website</span><span><a>…</a></span>).
+        for (let field = anchor.parentElement; field && field !== node && owned(field); field = field.parentElement) {
+          if (field.querySelectorAll('a[href]').length !== 1) break;
+          label = (field.textContent ?? '').trim();
+          if (label) break;
+        }
+      }
       const basis = WEBSITE_LABEL.test(label) || normalizeDirectoryWebsiteDomain(label, sourceDomain) === domain
         ? 'label' : directoryNameKey(label) === directoryNameKey(name) ? 'company_name' : undefined;
       const hrefForModel = publicEvidenceSourceUrl(url.href);
-      if (basis && hrefForModel) links.set(domain, { url: url.origin, href: hrefForModel, basis });
+      if (basis && hrefForModel) links.set(domain, { url: url.protocol + '//' + domain, href: hrefForModel, basis });
     }
+    if (links.size > 1) websiteRejection = 'website.ambiguous_domain';
     const website = links.size === 1 ? links.values().next().value : undefined;
     const place = directoryCardCountry(node, pageUrl, owned, modalField('address') ?? undefined);
     const businessText = [...node.querySelectorAll('[itemprop="industry"],.member-products,.member-services,[data-member-products]')]
@@ -170,17 +344,18 @@ export function inspectDirectoryListing(
     if (!evaluated.has(n)) evaluated.set(n, readCard(n));
     return evaluated.get(n);
   };
-  const candidates = directoryMemberNodes(document, node => {
+  const { nodes: candidates, parents } = directoryMemberNodes(scope, node => {
     const card = cardFor(node);
-    return { named: !!card, linked: !!card?.websiteUrl, ambiguous: card?.websiteBinding === 'ambiguous' };
+    return { named: !!card, detail: !!card && !card.websiteUrl && [...node.querySelectorAll('a[href]')].some(a =>
+      directoryNameKey(a.textContent ?? '') === directoryNameKey(card.name) && URL.parse(hintFor(a)?.targetUrl ?? '')?.origin === page.origin), linked: !!card?.websiteUrl, ambiguous: card?.websiteBinding === 'ambiguous' };
   }, overlay?.kind === 'bcas_member_category'
     ? 'article[class*="member_category-"],.type-member[class*="member_category-"]' : undefined);
   const members = new Set(candidates);
   const identified = new Set<Element>();
-  const cards = candidates.flatMap((n, position) => {
-    const card = readCard(n, members);
+  const cards = candidates.flatMap(n => {
+    const card = parents.has(n) ? readCard(n, members) : cardFor(n);
     if (card) identified.add(n);
-    return card ? [{ ...card, key: digest(`${pageDigest}:${position}`) }] : [];
+    return card ? [{ ...card, key: digest(`${pageDigest}:${positions.get(n)}`) }] : [];
   });
   const next = document.querySelector('a[rel~="next"][href]');
   const candidate = next ? URL.parse(hintFor(next)?.targetUrl ?? '') : null;
@@ -207,14 +382,14 @@ export function directoryCardMarkdown(cards: readonly DirectoryCardEvidence[]) {
   ].filter(Boolean).join('\n')).join('\n\n');
 }
 
-export function *directoryCardSegments(listing: DirectoryListingEvidence, remaining: () => number) {
+export function *directoryCardSegments(listing: DirectoryListingEvidence) {
   let cards: DirectoryCardEvidence[] = [];
   const names = new Set<string>();
   let modelChars = 0;
   for (const card of listing.cards) {
     const name = directoryNameKey(card.name);
     const chars = listing.complete ? 0 : directoryCardMarkdown([card]).length + 2;
-    if (cards.length && (cards.length >= Math.min(DIRECTORY_CARD_SEGMENT_SIZE, remaining()) ||
+    if (cards.length && (cards.length >= DIRECTORY_CARD_SEGMENT_SIZE ||
         (!listing.complete && (names.has(name) || modelChars + chars > 24_000)))) {
       yield { ...listing, cards };
       cards = [];

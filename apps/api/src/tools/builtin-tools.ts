@@ -925,7 +925,7 @@ export function createCrawl4aiFetchTool(
       if (withheld.size) {
         console.log(`[crawl4ai.fetch] ${hostForLog(input.url)}: ${withheld.size} rendered-only address(es) withheld (Cloudflare-obfuscated on the raw page)`);
       }
-      const text = (listingMarkdown() ?? rendered)
+      const text = (listingMarkdown() || rendered)
         .slice(0, boundedCrawl4aiFetchChars(input.maxChars));
       directoryPage?.onFetch(text.trim() || hasListingCards()
         ? { status: 'page', reason: 'rendered', url: renderUrl }
