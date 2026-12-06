@@ -108,14 +108,16 @@ const INLINE_EMAIL_LINE_RE =
   /(?:^|[\n;|•])[^\S\n]*(?:e-?mail(?:\s*address)?|mail|e-?posta|correo|courriel)\s*[:.\-–—]\s*([^\n<;|•]{5,120})/giu;
 
 const HONORIFIC_PREFIX_RE =
-  /^(?:(?:univ\.?\s*-\s*prof\.?|univ\.?|prof\.?|dr\.?(?:\s*-\s*ing\.?|\s*rer\.?\s*nat\.?|\s*[öo]ğr\.?\s*[üu]yesi)?|med\.?|habil\.?|do[çc]\.?|dipl\.?\s*-\s*(?:ing|kfm|wirt\.?-?ing|volksw|phys|chem|math|inf)\.?(?:\s*\((?:fh|tu|th)\))?|dipl\.?(?:\s*\((?:fh|tu|th)\))?|y[üu]k\.?|m[üu]h\.?|av\.?|avukat|ing\.?|eng\.?|arq\.?|mr\.?|mrs\.?|ms\.?|miss|herr|frau|sn\.?|say[ıi]n|sr\.?|sra\.?|ir\.?|drs\.?|mag\.?|dkfm\.?|m\.?sc\.?|b\.?sc\.?|mba)\s+){1,6}/iu;
+  /^(?:(?:univ\.?\s*-\s*prof\.?|univ\.?|prof\.?|dr\.?(?:\s*-\s*ing\.?|\s*rer\.?\s*nat\.?|\s*[öo]ğr\.?\s*[üu]yesi)?|med\.?|habil\.?|do[çc]\.?|dipl\.?\s*-\s*(?:ing|kfm|wirt\.?-?ing|volksw|phys|chem|math|inf)\.?(?:\s*\((?:fh|tu|th)\))?|dipl\.?(?:\s*\((?:fh|tu|th)\))?|y[üu]k\.?|m[üu]h\.?|av\.?|avukat|ing\.?|eng\.?|arq\.?|dott\.?(?:ssa)?|mr\.?|mrs\.?|ms\.?|miss|herr|frau|mme\.?|mlle\.?|dhr\.?|mevr\.?|sig\.?(?:ra)?|sn\.?|say[ıi]n|sr\.?|sra\.?|ir\.?|drs\.?|mag\.?|dkfm\.?|m\.?sc\.?|b\.?sc\.?|mba)\s+){1,6}/iu;
+const UNLABELED_HONORIFIC_PREFIX_RE =
+  /^(?:univ\.?\s*-\s*prof\.?|prof\.?|dr\.?(?:\s*-\s*ing\.?|\s*rer\.?\s*nat\.?)?|dipl\.?\s*-\s*(?:ing|kfm|wirt\.?-?ing)\.?|mr\.?|mrs\.?|ms\.?|miss|herr|frau|mme\.?|mlle\.?|dhr\.?|mevr\.?|dott\.?(?:ssa)?|sig\.?(?:ra)?|sr\.?|sra\.?)\s+/iu;
 const HONORIFIC_SUFFIX_RE =
   /(?:[,\s]+(?:m\.?sc\.?|b\.?sc\.?|mba|ph\.?d\.?|ll\.?m\.?|meng|beng|ceng|fiet|fimmm)){1,5}$/iu;
 const PURE_HONORIFIC_RE =
-  /^(?:prof\.?|dr\.?|ing\.?|dipl\.?-?ing\.?|av\.?|avukat|m[üu]h\.?|mr\.?|mrs\.?|ms\.?|miss|herr|frau|sn\.?|say[ıi]n|sr\.?|sra\.?|m\.?sc\.?|b\.?sc\.?|mba)$/iu;
+  /^(?:prof\.?|dr\.?|ing\.?|dipl\.?-?ing\.?|av\.?|avukat|m[üu]h\.?|dott\.?(?:ssa)?|mr\.?|mrs\.?|ms\.?|miss|herr|frau|mme\.?|mlle\.?|dhr\.?|mevr\.?|sig\.?(?:ra)?|sn\.?|say[ıi]n|sr\.?|sra\.?|m\.?sc\.?|b\.?sc\.?|mba)$/iu;
 
 const CORPORATE_LEGAL_TOKEN_RE =
-  /\b(?:gmbh|mbh|ag|kg|ohg|ug|e\.?\s?v\.?|inc\.?|ltd\.?|limited|llc|llp|plc|corp\.?|corporation|b\.?\s?v\.?|n\.?\s?v\.?|s\.?\s?a\.?|s\.?\s?r\.?\s?l\.?|s\.?\s?p\.?\s?a\.?|sas|sarl|ltda\.?|eireli|a\.?\s?ş\.?|ltd\.?\s*şti\.?|şti\.?|pty|sdn|bhd)\b/iu;
+  /\b(?:gmbh|mbh|ag|kg|ohg|ug|e\.?\s?k\.?|e\.?\s?v\.?|inc\.?|ltd\.?|limited|llc|llp|plc|corp\.?|corporation|b\.?\s?v\.?|n\.?\s?v\.?|s\.?\s?a\.?|s\.?\s?r\.?\s?l\.?|s\.?\s?p\.?\s?a\.?|sas|sasu|sarl|eurl|ltda\.?|eireli|a\.?\s?ş\.?|ltd\.?\s*şti\.?|şti\.?|pty|sdn|bhd)\b/iu;
 
 const INLINE_ROLE_TAIL_RE =
   /\s+\(?(CEO|CFO|CTO|COO|CMO|CIO|CSO|Managing\s+Director|Geschäftsführer(?:in)?|Vorstand|Inhaber(?:in)?|Partner|Founder|President|Director)\)?$/iu;
@@ -169,11 +171,303 @@ const FREE_MAIL_DOMAINS = new Set([
 ]);
 
 const DIAL_CODE_COUNTRY: ReadonlyArray<readonly [string, string]> = [
-  ['353', 'IE'], ['886', 'TW'],
+  ['351', 'PT'], ['352', 'LU'], ['353', 'IE'], ['358', 'FI'], ['359', 'BG'],
+  ['385', 'HR'], ['386', 'SI'], ['420', 'CZ'], ['421', 'SK'], ['886', 'TW'],
   ['90', 'TR'], ['49', 'DE'], ['44', 'GB'], ['39', 'IT'], ['31', 'NL'], ['32', 'BE'],
   ['33', 'FR'], ['34', 'ES'], ['43', 'AT'], ['41', 'CH'], ['61', 'AU'], ['55', 'BR'],
   ['65', 'SG'], ['60', 'MY'], ['48', 'PL'], ['46', 'SE'], ['47', 'NO'], ['45', 'DK'],
+  ['36', 'HU'], ['30', 'GR'], ['40', 'RO'], ['64', 'NZ'], ['81', 'JP'], ['82', 'KR'],
+  ['86', 'CN'], ['91', 'IN'], ['52', 'MX'],
 ];
+
+/** True person-role head words (folded ASCII, lowercase). Excludes generic department/sector nouns. */
+const PERSON_ROLE_HEAD_WORDS = new Set([
+  // Acronyms (whole-token only)
+  'ceo', 'cfo', 'cto', 'coo', 'cio', 'cmo', 'cpo', 'cro', 'cso', 'cco', 'cdo', 'chro',
+  'md', 'vp', 'svp', 'evp', 'avp', 'gm', 'pdg', 'dg', 'dga', 'vd',
+  // English
+  'director', 'directors', 'manager', 'managers', 'officer', 'officers',
+  'president', 'presidents', 'vice-president', 'vice-presidents',
+  'chairman', 'chairwoman', 'chairperson', 'chair', 'vice-chairman',
+  'founder', 'founders', 'cofounder', 'co-founder', 'owner', 'owners', 'proprietor',
+  'principal', 'superintendent', 'treasurer', 'treasurers', 'secretary', 'secretaries',
+  'trustee', 'governor', 'delegate', 'delegates', 'representative', 'representatives',
+  'spokesperson', 'controller', 'comptroller', 'counsel', 'coordinator', 'coordinators',
+  'supervisor', 'administrator', 'buyer', 'purchaser', 'analyst',
+  // German
+  'geschaeftsfuehrer', 'geschaeftsfuehrerin', 'geschaeftsfuehrung',
+  'geschaftsfuhrer', 'geschaftsfuhrerin', 'geschaftsfuhrung',
+  'geschaeftsleiter', 'geschaeftsleiterin', 'geschaeftsleitung',
+  'geschaftsleiter', 'geschaftsleiterin', 'geschaftsleitung',
+  'vorstand', 'vorstandin', 'vorstaendin', 'vorstandsvorsitzender', 'vorstandsvorsitzende',
+  'vorstandsmitglied', 'vorsitzender', 'vorsitzende', 'inhaber', 'inhaberin',
+  'gesellschafter', 'gesellschafterin', 'prokurist', 'prokuristin',
+  'gruender', 'gruenderin', 'grunder', 'grunderin', 'mitgruender', 'mitgrunder',
+  'direktor', 'direktorin', 'leiter', 'leiterin', 'leitung',
+  'schatzmeister', 'schatzmeisterin', 'schriftfuehrer', 'schriftfuhrer',
+  'generalsekretaer', 'generalsekretar', 'hauptgeschaeftsfuehrer', 'hauptgeschaftsfuhrer',
+  'bevollmaechtigter', 'bevollmachtigter', 'ansprechpartner', 'ansprechpartnerin',
+  'einkaeufer', 'einkaeuferin', 'einkaufer', 'einkauferin',
+  'referent', 'referentin',
+  // French
+  'presidente', 'presidentes', 'vice-presidente', 'vice-presidentes',
+  'directeur', 'directrice', 'directeurs', 'directrices',
+  'gerant', 'gerante', 'cogerant', 'co-gerant',
+  'secretaire', 'secretaires', 'tresorier', 'tresoriere', 'tresoriers',
+  'delegue', 'deleguee', 'delegues', 'fondateur', 'fondatrice', 'cofondateur',
+  'associe', 'associee', 'responsable', 'administrateur', 'administratrice',
+  'acheteur', 'acheteuse', 'coordinateur', 'coordinatrice',
+  // Italian
+  'vicepresidente', 'amministratore', 'amministratrice', 'direttore', 'direttrice',
+  'titolare', 'fondatore', 'socio', 'socia', 'responsabile', 'segretario', 'segretaria',
+  'tesoriere', 'procuratore', 'dirigente',
+  // Spanish & Portuguese
+  'presidenta', 'vicepresidenta', 'directora', 'gerente', 'administrador', 'administradora',
+  'apoderado', 'apoderada', 'fundador', 'fundadora', 'secretario', 'secretaria',
+  'tesorero', 'tesorera', 'jefe', 'jefa', 'encargado', 'coordinador', 'coordinadora',
+  'diretor', 'diretora', 'tesoureiro', 'tesoureira',
+  'responsavel', 'coordenador', 'coordenadora',
+  // Dutch
+  'bestuurder', 'eigenaar', 'oprichter', 'medeoprichter', 'vennoot',
+  'voorzitter', 'vice-voorzitter', 'secretaris', 'penningmeester',
+  'bedrijfsleider', 'vestigingsleider', 'inkoper',
+  // Turkish (folded)
+  'mudur', 'muduru', 'baskan', 'baskani', 'kurucu', 'ortak', 'sekreter', 'sayman',
+  'koordinator', 'direktoru', 'sorumlu', 'sorumlusu', 'temsilci', 'yetkili',
+  // Polish / Nordic / Czech
+  'prezes', 'wiceprezes', 'dyrektor', 'kierownik', 'wlasciciel',
+  'toimitusjohtaja', 'jednatel', 'reditel', 'styrelseordforande',
+]);
+
+/** German/Dutch compound role suffixes (only matched when token length >= suffix.length + 3). */
+const COMPOUND_ROLE_SUFFIXES: readonly string[] = [
+  'geschaeftsfuehrer', 'geschaeftsfuehrerin', 'geschaftsfuhrer', 'geschaftsfuhrerin',
+  'leiter', 'leiterin', 'leitung', 'vorsitzender', 'vorsitzende', 'direktor', 'direktorin',
+  'manager', 'managerin',
+  'referent', 'referentin', 'koordinator', 'koordinatorin', 'assistent', 'assistentin',
+  'beauftragter', 'beauftragte', 'verantwortlicher', 'verantwortliche',
+  'prokurist', 'prokuristin', 'meister', 'meisterin', 'directeur', 'bestuurder', 'leider',
+];
+
+/** External service-provider / company-category roles whose values are usually third-party firms rather than member staff. */
+const SERVICE_PROVIDER_ROLE_RE =
+  /\b(?:auditor|architect|consultant|advisor|adviser|bank(?:er)?|lawyer|solicitor|attorney|notary|notar|accountant|broker|insurer|underwriter|steuerberater|wirtschaftspr[üu]fer|rechtsanwalt|anwalt|unternehmensberater|avocat|notaire|abogado|avvocato|supplier|manufacturer|distributor|wholesaler|retailer|contractor|vendor|provider|agency)\b/iu;
+
+const NON_PERSON_TABLE_HEADER_RE =
+  /^(?:company|member|business|organisation|organization|firm|name|address|anschrift|adresse|direcci[óo]n|city|ort|stadt|town|ville|localidad|localit[ée]|location|region|state|province|provincia|county|country|land|pays|postcode|postal\s*code|plz|zip|c\.?p\.?|web(?:site)?|url|homepage|sector|category|industry|branche|activity|actividad|services?|products?|member(?:ship)?\s*(?:type|tier|level|status)|tier|status|description|notes?|e-?mail|phone|tel(?:ephone|efon)?|fax)$/iu;
+
+const MULTIWORD_ROLE_PHRASE_RE =
+  /\b(?:head\s+of\b|chef\s+d[eu']|charg[ée]e?\s+d[eu']|hoofd\s+(?:van\b|\p{L}{3,})|chief\s+(?:executive|operating|financial|technology|commercial|marketing|information|revenue|procurement|strategy)\b|managing\s+partner\b|senior\s+partner\b|founding\s+partner\b|general\s+partner\b|board\s+member\b|membre\s+du\s+(?:bureau|conseil)\b|consejero\s+delegado\b|daglig\s+leder\b|(?:team|tech|technical|project|sales|engineering)\s+lead\b|executive\s+assistant\b|personal\s+assistant\b)/iu;
+
+const NON_ROLE_OFFICE_OR_TIER_RE =
+  /\b(?:head\s+office|headquarters|registered\s+office|branch\s+office|main\s+office|sales\s+office|office\s+park|post\s+office|business\s+name|company\s+name|member\s+name|contact\s+details|kontaktdaten|(?:gold|silver|bronze|platinum|premium|associate|affiliate|official|corporate|industry|network|strategic|global|national|regional|channel|media|event)\s+(?:partner|member|sponsor)s?)\b/iu;
+
+const ROLE_PROSE_OR_ADDRESS_RE =
+  /(?:@|https?:\/\/|www\.|\d{4,}|[“”„«»]|\b(?:is\s+a|are\s+a|we\s+(?:provide|offer|are|have|manufacture)|our\s+(?:company|members|mission|products)|founded\s+in|established\s+in|speciali[sz](?:es|ing)\s+in|appointed|announces?|announced|joins?|joined|welcomes?|welcomed|named\s+as|promoted|retired|steps?\s+down|former|bietet\b|herstellung\s+von|entwickelt\b|est\s+une?\b|propose\b|street|road|avenue|straße|strasse|str\.|rue\b|via\b|calle\b|industrial\s+(?:park|estate)|business\s+park)\b)/iu;
+
+const SURNAME_PARTICLES = new Set([
+  'von', 'van', 'vom', 'zum', 'zur', 'zu', 'de', 'del', 'della', 'delle', 'dei',
+  'der', 'den', 'di', 'da', 'do', 'dos', 'das', 'du', 'des', 'la', 'le', 'les',
+  'el', 'al', 'af', 'av', 'ter', 'ten', 'te', 'op', 'ben', 'bin', 'ibn', 'st',
+]);
+
+const SHORT_NON_NAME_ACRONYMS = new Set([
+  'uk', 'us', 'eu', 'de', 'fr', 'gb', 'au', 'ca', 'tr', 'it', 'es', 'nl', 'be', 'at', 'ch',
+  'ie', 'pl', 'pt', 'se', 'no', 'dk', 'fi', 'cz', 'sk', 'hu', 'ro', 'gr', 'nz', 'sg', 'br',
+  'ag', 'kg', 'se', 'ug', 'bv', 'nv', 'sa', 'sl', 'oy', 'ab', 'as', 'ltd', 'inc', 'plc',
+  'llc', 'llp', 'pty', 'sas', 'ceo', 'cfo', 'cto', 'coo', 'cio', 'cmo', 'cpo', 'cro', 'cso',
+  'md', 'vp', 'gm', 'hr', 'it', 'pr', 'qa', 'qc', 'pdg', 'dg', 'vd',
+  'cnc', 'oem', 'odm', 'cad', 'cam', 'led', 'lcd', 'pvc', 'pet', 'abs', 'iso', 'din', 'tuv',
+  'vde', 'ce', 'ul', 'fda', 'gmp', 'erp', 'crm', 'api', 'sdk', 'iot', 'ai', 'ml', 'ev', 'pv',
+  'ac', 'dc', 'rf', 'hv', 'lv', 'mw', 'kw', 'gw', 'eur', 'usd', 'gbp', 'chf', 'aud', 'cad',
+  'brl', 'try', 'fax', 'tel', 'mob', 'ext', 'vat', 'tax', 'abn', 'acn', 'hrb', 'hra', 'osb',
+  'zac', 'bp', 'cs', 'ot', 'st', 'rd', 'ln', 'dr', 'av', 'bd', 'sk', 'cd', 'mh', 'no', 'nr',
+  'nsw', 'vic', 'qld', 'wa', 'nt', 'tas', 'act', 'usa', 'uae',
+]);
+
+/** Words that never belong inside an unlabeled person name (roles, industries, places, UI, addresses). */
+const UNLABELED_PERSON_NON_NAME_WORDS = new Set([
+  ...NON_NAME_EMAIL_WORDS,
+  ...PERSON_ROLE_HEAD_WORDS,
+  // Extra role modifiers & non-person titles
+  'managing', 'executive', 'senior', 'junior', 'deputy', 'assistant', 'associate', 'interim',
+  'acting', 'general', 'generale', 'generales', 'adjoint', 'adjointe', 'vice', 'chair',
+  'chief', 'strategic', 'commercial', 'commerciale', 'technical', 'technique', 'financial',
+  'operating', 'operational', 'national', 'regional', 'international', 'global', 'group',
+  'stellvertretender', 'stellvertretende', 'technischer', 'technische', 'kaufmaennischer',
+  'kaufmannischer', 'algemeen', 'commercieel', 'technisch', 'financieel', 'genel', 'yonetim',
+  'kurulu', 'yardimcisi',
+  // Industry, manufacturing & business descriptors
+  'company', 'business', 'enterprise', 'enterprises', 'firm', 'corporation', 'incorporated',
+  'limited', 'packaging', 'plastics', 'plastic', 'polymer', 'polymers', 'materials', 'material',
+  'electronics', 'electronic', 'electrical', 'electric', 'mechanical', 'mechanics', 'energy',
+  'power', 'solar', 'thermal', 'heating', 'cooling', 'ventilation', 'filtration', 'surface',
+  'coating', 'coatings', 'treatment', 'treatments', 'metal', 'metals', 'steel', 'aluminium',
+  'aluminum', 'concrete', 'cement', 'chemical', 'chemicals', 'transport', 'distribution',
+  'supply', 'equipment', 'machinery', 'machine', 'machines', 'tool', 'tools', 'tooling',
+  'precision', 'component', 'components', 'parts', 'control', 'controls', 'instrument',
+  'instruments', 'sensor', 'sensors', 'valve', 'valves', 'pump', 'pumps', 'motor', 'motors',
+  'fastener', 'fasteners', 'cable', 'cables', 'pipe', 'pipes', 'tube', 'tubes', 'seal', 'seals',
+  'bearing', 'bearings', 'welding', 'casting', 'forging', 'moulding', 'molding', 'printing',
+  'college', 'syndicat', 'verband', 'gesellschaft', 'unternehmen', 'technik', 'technologie',
+  'maschinenbau', 'verpackung', 'verpackungen', 'kunststoff', 'kunststoffe', 'werkzeug',
+  'anlagenbau', 'fertigung', 'handel', 'bau', 'energie', 'wasser', 'umwelt', 'sicherheit',
+  'qualitaet', 'qualitat', 'forschung', 'entwicklung', 'beratung', 'dienstleistung',
+  'dienstleistungen', 'industrie', 'systeme', 'loesungen', 'losungen', 'komponenten',
+  'produkte', 'geraete', 'gerate', 'apparate', 'stahl', 'glas', 'papier', 'holz', 'textil',
+  'elektronik', 'elektrotechnik', 'messtechnik', 'regeltechnik', 'antriebstechnik',
+  'steuerungstechnik', 'oberflaechentechnik', 'oberflachentechnik', 'waermetechnik',
+  'warmetechnik', 'kaeltetechnik', 'kaltetechnik', 'klimatechnik', 'lueftungstechnik',
+  'luftungstechnik', 'foerdertechnik', 'fordertechnik', 'lagertechnik', 'verpackungstechnik',
+  'medizintechnik', 'sicherheitstechnik', 'daten', 'performance',
+  'committee', 'studio', 'capital', 'ventures', 'products', 'product', 'process', 'processes',
+  'automation', 'robotics', 'optics', 'photonics', 'aerospace', 'automotive', 'defense',
+  'defence', 'marine', 'rail', 'mining', 'construction', 'building', 'buildings', 'real',
+  'estimates', 'depot', 'warehouse', 'store', 'shop', 'desk', 'plant',
+  'brothers', 'sons', 'associates', 'clinic', 'lab', 'labs', 'etiketten', 'labels', 'brands', 'brand',
+  'foods', 'drinks', 'pharma', 'cosmetics', 'retail', 'wholesale',
+  'supplier', 'suppliers', 'manufacturer', 'manufacturers', 'distributor', 'distributors',
+  'contractor', 'contractors', 'provider', 'providers', 'vendor', 'vendors',
+  'exporter', 'importer', 'installer', 'fabricator', 'builder', 'builders',
+  // Address, street, building & geographic words
+  'street', 'road', 'avenue', 'lane', 'drive', 'way', 'close', 'court', 'place', 'square',
+  'park', 'estate', 'house', 'tower', 'towers', 'plaza', 'campus', 'mill', 'mills', 'yard',
+  'wharf', 'quay', 'suite', 'floor', 'level', 'block', 'blok', 'strasse', 'weg', 'platz',
+  'allee', 'ring', 'damm', 'gasse', 'chaussee', 'rue', 'boulevard', 'chemin', 'cours',
+  'via', 'viale', 'piazza', 'corso', 'calle', 'avenida', 'straat', 'laan', 'mahallesi',
+  'caddesi', 'sokak', 'postfach', 'standort', 'werk', 'niederlassung', 'hauptsitz',
+  'london', 'paris', 'berlin', 'munich', 'muenchen', 'munchen', 'hamburg', 'frankfurt',
+  'stuttgart', 'koeln', 'koln', 'cologne', 'duesseldorf', 'dusseldorf', 'vienna', 'wien',
+  'zurich', 'zuerich', 'amsterdam', 'brussels', 'milan', 'milano', 'rome', 'roma', 'madrid',
+  'barcelona', 'istanbul', 'ankara', 'izmir', 'sydney', 'melbourne', 'brisbane', 'perth',
+  'adelaide', 'toronto', 'vancouver', 'montreal', 'birmingham', 'manchester', 'leeds',
+  'glasgow', 'edinburgh', 'bristol', 'coventry', 'sheffield', 'liverpool', 'newcastle',
+  'nottingham', 'cardiff', 'belfast', 'north', 'south', 'east', 'west', 'greater', 'new',
+  'old', 'county', 'shire', 'valley', 'hills', 'heights', 'gardens', 'view', 'point',
+  'bridge', 'cross', 'green', 'gate', 'england', 'scotland', 'wales', 'britain', 'united',
+  'kingdom', 'germany', 'deutschland', 'france', 'australia', 'australian', 'canada',
+  'canadian', 'american', 'italy', 'italia', 'spain', 'espana', 'netherlands', 'nederland',
+  'belgium', 'belgie', 'austria', 'oesterreich', 'osterreich', 'switzerland', 'schweiz',
+  'suisse', 'turkey', 'turkiye', 'brazil', 'brasil', 'ireland', 'poland', 'sweden', 'norway',
+  'denmark', 'finland', 'yorkshire', 'midlands', 'hampshire', 'lancashire', 'cheshire',
+  'essex', 'kent', 'surrey', 'sussex', 'devon', 'dorset', 'cornwall', 'somerset',
+  // UI / navigation / document words
+  'more', 'information', 'details', 'contacts', 'kontaktdaten', 'email', 'phone', 'telephone',
+  'telefon', 'telefax', 'fax', 'website', 'webseite', 'homepage', 'profile', 'directory',
+  'search', 'filter', 'back', 'top', 'next', 'previous', 'read', 'visit', 'click', 'learn',
+  'download', 'brochure', 'catalogue', 'catalog', 'policy', 'terms', 'imprint', 'impressum',
+  'copyright', 'reserved', 'home', 'about', 'news', 'events', 'menu', 'login', 'register',
+  'sign', 'submit', 'send', 'call', 'open', 'close', 'show', 'hide', 'all', 'our', 'your',
+  'the', 'and', 'for', 'with', 'from', 'into', 'over', 'under', 'und', 'oder', 'fuer', 'fur',
+  'mit', 'bei', 'aus', 'nach', 'ueber', 'uber', 'pour', 'avec', 'dans', 'sur', 'par', 'les',
+  'une', 'aux', 'per', 'con', 'nel', 'nella', 'para', 'por', 'los', 'las', 'una',
+]);
+
+/** Curated international personal given names used ONLY as a safety gate for role-less, label-less bare names. */
+const COMMON_GIVEN_NAMES = new Set([
+  // English / International
+  'aaron', 'adam', 'adrian', 'alan', 'albert', 'alec', 'alex', 'alexander', 'alice', 'alison',
+  'alistair', 'allan', 'allen', 'amanda', 'amy', 'andrew', 'angela', 'ann', 'anna', 'anne',
+  'anthony', 'arthur', 'ashley', 'barbara', 'barry', 'ben', 'benjamin', 'bernard', 'beth',
+  'beverley', 'brad', 'bradley', 'brenda', 'brett', 'brian', 'bruce', 'bryan', 'callum',
+  'cameron', 'carl', 'carol', 'caroline', 'catherine', 'charles', 'charlie', 'cheryl', 'chloe',
+  'chris', 'christine', 'christopher', 'claire', 'clare', 'clive', 'colin', 'connor', 'craig',
+  'damian', 'daniel', 'danielle', 'darren', 'dave', 'david', 'dawn', 'debbie', 'deborah',
+  'declan', 'denis', 'dennis', 'derek', 'diana', 'diane', 'dominic', 'donald', 'donna',
+  'douglas', 'duncan', 'dylan', 'edward', 'eileen', 'elaine', 'eleanor', 'elizabeth', 'ellen',
+  'elliot', 'elliott', 'emily', 'emma', 'eric', 'erica', 'eugene', 'evan', 'evelyn', 'fiona',
+  'frances', 'francis', 'fred', 'frederick', 'gareth', 'garry', 'gary', 'gavin', 'geoff',
+  'geoffrey', 'george', 'gerald', 'gerard', 'gillian', 'gordon', 'graham', 'greg', 'gregory',
+  'guy', 'hannah', 'harold', 'harriet', 'harry', 'harvey', 'hayley', 'heather', 'helen',
+  'henry', 'hillary', 'holly', 'howard', 'hugh', 'ian', 'irene', 'isabel', 'isabelle', 'ivan',
+  'jack', 'jackie', 'jacob', 'jacqueline', 'jaime', 'jake', 'james', 'jamie', 'jane', 'janet',
+  'janice', 'jared', 'jason', 'jean', 'jeff', 'jeffrey', 'jennifer', 'jenny', 'jeremy',
+  'jerome', 'jessica', 'jill', 'jim', 'joan', 'joanna', 'joanne', 'jodie', 'joe', 'joel',
+  'john', 'jon', 'jonathan', 'jordan', 'joseph', 'josh', 'joshua', 'judith', 'judy', 'julia',
+  'julian', 'julie', 'justin', 'karen', 'karl', 'kate', 'katherine', 'kathleen', 'kathryn',
+  'katie', 'kay', 'keith', 'kelly', 'ken', 'kenneth', 'kerry', 'kevin', 'kieran', 'kim',
+  'kirsty', 'kristen', 'kristin', 'kyle', 'laura', 'lauren', 'laurence', 'lawrence', 'leah',
+  'leon', 'lesley', 'leslie', 'lewis', 'liam', 'linda', 'lindsay', 'lisa', 'lloyd', 'lorraine',
+  'louis', 'louise', 'lucas', 'lucy', 'luke', 'lydia', 'lynne', 'malcolm', 'mandy', 'marcus',
+  'margaret', 'maria', 'marie', 'marilyn', 'marion', 'marjorie', 'mark', 'martin', 'marvin',
+  'mary', 'matthew', 'maureen', 'maurice', 'megan', 'melanie', 'melissa', 'michael', 'michele',
+  'michelle', 'mike', 'miriam', 'molly', 'monica', 'morgan', 'murray', 'nadia', 'nancy',
+  'naomi', 'natalie', 'nathan', 'neil', 'nicholas', 'nick', 'nicola', 'nicole', 'nigel',
+  'noel', 'norma', 'norman', 'oliver', 'olivia', 'owen', 'pamela', 'patricia', 'patrick',
+  'paul', 'paula', 'pauline', 'penny', 'peter', 'phil', 'philip', 'phillip', 'phyllis',
+  'rachel', 'ralph', 'ray', 'raymond', 'rebecca', 'reginald', 'rhys', 'richard', 'rick', 'rita',
+  'rob', 'robert', 'roberta', 'robin', 'rodney', 'roger', 'roland', 'ron', 'ronald', 'rosemary', 'ross',
+  'roy', 'ruth', 'ryan', 'sally', 'sam', 'samantha', 'samuel', 'sandra', 'sara', 'sarah',
+  'scott', 'sean', 'sebastian', 'shane', 'sharon', 'shaun', 'shawn', 'sheila', 'shirley',
+  'simon', 'sophie', 'stacey', 'stanley', 'stephanie', 'stephen', 'steve', 'steven', 'stewart',
+  'stu', 'stuart', 'sue', 'susan', 'suzanne', 'sylvia', 'tania', 'tanya', 'ted', 'terence', 'teresa',
+  'terry', 'theresa', 'thomas', 'tim', 'timothy', 'tina', 'toby', 'todd', 'tom', 'tony',
+  'tracey', 'tracy', 'trevor', 'troy', 'valerie', 'vanessa', 'vera', 'veronica', 'vicky',
+  'vincent', 'vivian', 'walter', 'wayne', 'wendy', 'wesley', 'will', 'william', 'yvonne', 'zoe',
+  'al', 'bill', 'bob', 'dan', 'don', 'ed', 'leo', 'liz', 'matt', 'max', 'meg', 'pat',
+  // German / Dutch / Nordic
+  'achim', 'andrea', 'andreas', 'anja', 'anke', 'annette', 'antje', 'armin', 'astrid', 'axel',
+  'bastian', 'beate', 'bernd', 'bettina', 'birgit', 'bjorn', 'bjoern', 'boris', 'bram',
+  'brigitte', 'britta', 'bruno', 'carsten', 'christa', 'christiane', 'christina', 'christoph',
+  'claudia', 'claus', 'cornelia', 'daan', 'dagmar', 'daniela', 'detlef', 'dieter', 'dirk',
+  'doris', 'dorothee', 'eberhard', 'eckhard', 'edith', 'elena', 'elke', 'erich', 'erika',
+  'ernst', 'erwin', 'esther', 'eva', 'fabian', 'felix', 'ferdinand', 'florian', 'frank',
+  'franz', 'franziska', 'frederik', 'friedrich', 'gabriele', 'georg', 'gerd', 'gerhard',
+  'gernot', 'gisela', 'gudrun', 'guido', 'gunter', 'guenter', 'gunther', 'guenther', 'hagen',
+  'hannes', 'hans', 'harald', 'harm', 'hartmut', 'heike', 'heiko', 'heinrich', 'heinz',
+  'helga', 'helmut', 'hendrik', 'henk', 'henning', 'herbert', 'hermann', 'holger', 'horst',
+  'hubert', 'ilona', 'ina', 'ines', 'ingo', 'ingrid', 'jaap', 'jakob', 'jan', 'jana', 'janine',
+  'jens', 'jeroen', 'joachim', 'jochen', 'johann', 'johanna', 'johannes', 'jonas', 'joost',
+  'jorg', 'joerg', 'joris', 'josef', 'jürgen', 'jurgen', 'juergen', 'kai', 'karin', 'karina',
+  'karla', 'karsten', 'katharina', 'kathrin', 'katja', 'katrin', 'kees', 'kerstin', 'kirsten',
+  'klara', 'klaus', 'koen', 'konrad', 'kristina', 'kurt', 'lars', 'lea', 'lena', 'lothar',
+  'ludwig', 'lukas', 'maarten', 'manfred', 'manuel', 'manuela', 'marc', 'marcel', 'marco',
+  'mareike', 'maren', 'margit', 'marina', 'mario', 'marita', 'marius', 'markus', 'marlene',
+  'marta', 'martha', 'martijn', 'martina', 'mathias', 'matthias', 'maximilian', 'meike',
+  'meinolf', 'michaela', 'michiel', 'monika', 'moritz', 'nadine', 'nico', 'nicolas', 'niels',
+  'nils', 'nina', 'norbert', 'olaf', 'oskar', 'otto', 'pascal', 'petra', 'philipp', 'pia',
+  'piet', 'pieter', 'rainer', 'regina', 'reinhard', 'reiner', 'remco', 'renate', 'rene',
+  'roel', 'rolf', 'roman', 'rudiger', 'ruediger', 'ruud', 'sabine', 'sabrina', 'sander',
+  'sascha', 'siegfried', 'silke', 'silvia', 'simone', 'sjoerd', 'sofia', 'sonja', 'stefan',
+  'stefanie', 'steffen', 'stephan', 'susanne', 'sven', 'svenja', 'sybille', 'tanja', 'tatjana',
+  'thijs', 'thorsten', 'timo', 'tobias', 'torsten', 'udo', 'ulrich', 'ulrike', 'ursula', 'uta',
+  'ute', 'verena', 'veronika', 'volker', 'waltraud', 'werner', 'wiebke', 'wilhelm', 'willem',
+  'willi', 'willy', 'wim', 'winfried', 'wolfgang', 'wouter',
+  // French / Italian / Spanish / Portuguese / Turkish
+  'alain', 'alessandro', 'alejandro', 'alexandre', 'alfonso', 'alvaro', 'andre',
+  'andres', 'antoine', 'antonio', 'arnaud', 'benoit', 'bertrand', 'carlo', 'carlos', 'cedric',
+  'cecile', 'chantal', 'christophe', 'claude', 'claudio', 'damien', 'daniele', 'davide',
+  'didier', 'diego', 'dominique', 'eduardo', 'emanuele', 'emmanuel', 'enrico',
+  'enrique', 'etienne', 'fabien', 'fabio', 'fabrice', 'federico', 'felipe', 'fernando',
+  'filippo', 'florent', 'francesco', 'francisco', 'francois', 'frederic', 'gabriel', 'gerard',
+  'giacomo', 'gianluca', 'gilles', 'giorgio', 'giovanni', 'giuseppe', 'guillaume',
+  'guilherme', 'guillermo', 'gustavo', 'hector', 'henri', 'henrique', 'herve',
+  'hugues', 'ignacio', 'jacques', 'javier', 'jeremie', 'jesus', 'joao', 'joaquin', 'jorge',
+  'jose', 'juan', 'julien', 'julio', 'laurent', 'leandro', 'leonardo', 'loic', 'lorenzo',
+  'luc', 'luca', 'luigi', 'luis', 'massimo', 'mateus', 'mathieu', 'matteo', 'matthieu',
+  'maurizio', 'mauro', 'maxime', 'michel', 'miguel', 'nathalie', 'nicola', 'olivier', 'pablo',
+  'paolo', 'patrice', 'paulo', 'pedro', 'philippe', 'pierre', 'pietro', 'quentin',
+  'rafael', 'ramon', 'raphael', 'raul', 'remi', 'renaud', 'ricardo', 'riccardo', 'roberto',
+  'rodrigo', 'romain', 'ruben', 'salvatore', 'santiago', 'sebastien', 'serge', 'sergio',
+  'stefano', 'stephane', 'sylvain', 'thiago', 'thierry', 'tomas', 'tommaso', 'vincenzo',
+  'vinicius', 'xavier', 'yann', 'yannick', 'yves',
+  'ahmet', 'ali', 'alper', 'aydin', 'ayse', 'baris', 'burak', 'bulent', 'cagri', 'cem',
+  'cengiz', 'deniz', 'derya', 'ebru', 'elif', 'emre', 'ercan', 'erdem', 'erkan', 'erol',
+  'esra', 'fatih', 'fatma', 'ferhat', 'fikret', 'gokhan', 'hakan', 'halil', 'haluk', 'hasan',
+  'huseyin', 'ibrahim', 'ilker', 'ismail', 'kaan', 'kadir', 'kemal', 'kerem', 'levent',
+  'mahmut', 'mehmet', 'mert', 'merve', 'metin', 'murat', 'mustafa', 'necati', 'nilufer',
+  'nuri', 'oguz', 'okan', 'omer', 'onur', 'orhan', 'osman', 'ozgur', 'ozlem', 'pinar',
+  'ramazan', 'recep', 'salih', 'sami', 'seda', 'selcuk', 'selim', 'selin', 'semih', 'serdar',
+  'serhat', 'serkan', 'sinan', 'suleyman', 'tamer', 'taner', 'tarik', 'tolga', 'tuncay',
+  'turgut', 'ufuk', 'ugur', 'umit', 'volkan', 'yasemin', 'yasin', 'yavuz', 'yilmaz', 'yunus',
+  'yusuf', 'zafer', 'zehra', 'zeki', 'zeynep',
+]);
+
+const CONTACT_BLOCK_HEADER_RE =
+  /^(?:kontaktdaten|kontakt|contact\s*(?:details|info(?:rmation)?)?|coordonn[ée]es|contatti|datos\s+de\s+contacto|dados\s+de\s+contato|contactgegevens|ileti[şs]im\s+bilgileri)\s*:?$/iu;
+
+const STREET_OR_POSTCODE_LINE_HINT_RE =
+  /(?:\b\d{4,5}\s\p{Lu}|\b(?:[A-PR-UWYZ]\d\d?|[A-PR-UWYZ][A-HK-Y]\d\d?)\s?\d[ABD-HJLNP-UW-Z]{2}\b|(?<=[\p{L}]{2})(?:straße|strasse|str\.)|(?<![\p{L}])(?:straße|strasse|str\.|weg|allee|platz|ring|damm|gasse|street|road|rd\.?|lane|drive|avenue|way|close|court|rue|boulevard|via|calle|straat|laan)(?![\p{L}])|\s\d{1,5}[A-Za-z]?(?:\s?[-–—/+&]\s?\d{1,5}[A-Za-z]?)?$)/iu;
 
 function canonicalJsonForDigest(value: unknown): string {
   if (value === null || value === undefined) return 'null';
@@ -378,6 +672,213 @@ function phoneComparisonDigits(raw: string): string[] {
   return [...keys];
 }
 
+const CF_EMAIL_HREF_HEX_RE = /\/cdn-cgi\/l\/email-protection#([0-9a-f]{8,512})/iu;
+
+const NAMED_EMAIL_ENTITIES: Readonly<Record<string, string>> = {
+  commat: '@',
+  period: '.',
+  lowbar: '_',
+  hyphen: '-',
+  dash: '-',
+  plus: '+',
+  amp: '&',
+};
+
+const DELIMITED_AT_MARKER_RE =
+  /(?:\[\s?(?:at|@|ät|arroba|chez)\s?\]|\(\s?(?:at|@|ät|arroba|chez)\s?\)|\{\s?(?:at|@|ät|arroba|chez)\s?\}|<\s?(?:at|ät)\s?>)/giu;
+const DELIMITED_DOT_TOKEN_RE =
+  /\s{0,2}(?:\[\s?(?:dot|punkt|point)\s?\]|\(\s?(?:dot|punkt|point)\s?\)|\{\s?(?:dot|punkt|point)\s?\}|<\s?(?:dot|punkt|point)\s?>)\s{0,2}/giu;
+const WORD_OR_DELIMITED_DOT_RE =
+  /\s{0,2}(?:\[\s?(?:dot|punkt|point)\s?\]|\(\s?(?:dot|punkt|point)\s?\)|\{\s?(?:dot|punkt|point)\s?\}|<\s?(?:dot|punkt|point)\s?>|\s(?:dot|punkt|point)\s)\s{0,2}/giu;
+const BARE_AT_DOT_ANCHOR_RE =
+  /(?:\[\s?(?:dot|punkt|point)\s?\]|\(\s?(?:dot|punkt|point)\s?\)|\{\s?(?:dot|punkt|point)\s?\}|\b(?:dot|punkt)\b)/giu;
+
+const PROSE_AT_LOCAL_STOPWORDS = new Set([
+  'is', 'are', 'was', 'were', 'be', 'been', 'to', 'of', 'in', 'on', 'for', 'with', 'from', 'by', 'as',
+  'at', 'or', 'and', 'the', 'this', 'that', 'these', 'those', 'our', 'your', 'their', 'its', 'his', 'her',
+  'us', 'me', 'you', 'we', 'they', 'him', 'them', 'here', 'there', 'where', 'when', 'while', 'also',
+  'look', 'looking', 'click', 'found', 'based', 'located', 'headquartered', 'available', 'working',
+  'call', 'visit', 'reach', 'meet', 'join', 'stay', 'open', 'closed', 'starts', 'ends', 'held', 'hosted',
+  'presented', 'exhibit', 'exhibiting', 'listed', 'registered', 'stationed', 'situated',
+]);
+
+const KNOWN_OBFUSCATED_TLDS = new Set([
+  'com', 'org', 'net', 'edu', 'gov', 'io', 'eu', 'co', 'info', 'biz', 'tech', 'group', 'global', 'energy',
+  'de', 'uk', 'fr', 'it', 'es', 'nl', 'be', 'at', 'ch', 'tr', 'au', 'ca', 'br', 'pl', 'pt', 'se', 'no',
+  'dk', 'fi', 'ie', 'cz', 'sk', 'hu', 'si', 'nz', 'sg', 'us', 'mx', 'za', 'jp', 'cn', 'kr', 'in', 'lu',
+  'gr', 'hr', 'ro', 'bg', 'ee', 'lv', 'lt', 'tw', 'hk', 'ae', 'sa', 'il', 'ar', 'cl',
+]);
+
+/** Decode Cloudflare email-protection XOR hex payload (`data-cfemail` or `/cdn-cgi/l/email-protection#<hex>`). */
+export function decodeCloudflareEmail(hex: string): string | undefined {
+  const cleaned = hex.trim();
+  if (cleaned.length < 8 || cleaned.length > 512 || cleaned.length % 2 !== 0 || !/^[0-9a-f]+$/iu.test(cleaned)) {
+    return undefined;
+  }
+  const key = Number.parseInt(cleaned.slice(0, 2), 16);
+  if (Number.isNaN(key)) return undefined;
+  const bytes = new Uint8Array((cleaned.length - 2) / 2);
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = Number.parseInt(cleaned.slice(2 + i * 2, 4 + i * 2), 16) ^ key;
+  }
+  const decoded = Buffer.from(bytes).toString('utf8').trim();
+  return decoded || undefined;
+}
+
+function decodeEmailHtmlEntities(text: string): string {
+  if (!text.includes('&')) return text;
+  let current = text;
+  // At most 2 passes to handle double-encoded entities (e.g. "&amp;#64;")
+  for (let pass = 0; pass < 2 && current.includes('&'); pass += 1) {
+    const next = current.replace(
+      /&(?:#(\d{2,3})|#x([0-9a-f]{2})|(commat|period|lowbar|hyphen|dash|plus|amp));/giu,
+      (full, dec?: string, hex?: string, named?: string) => {
+        if (dec) {
+          const code = Number.parseInt(dec, 10);
+          return code >= 32 && code <= 126 ? String.fromCharCode(code) : full;
+        }
+        if (hex) {
+          const code = Number.parseInt(hex, 16);
+          return code >= 32 && code <= 126 ? String.fromCharCode(code) : full;
+        }
+        return named ? (NAMED_EMAIL_ENTITIES[named.toLowerCase()] ?? full) : full;
+      },
+    );
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+function extractCloudflareEmailFromElement(el: Element): string | undefined {
+  const attrHex = el.getAttribute('data-cfemail');
+  if (attrHex) return decodeCloudflareEmail(attrHex);
+  const href = el.getAttribute('href');
+  if (href) {
+    const m = CF_EMAIL_HREF_HEX_RE.exec(href);
+    if (m) return decodeCloudflareEmail(m[1]!);
+  }
+  return undefined;
+}
+
+function extractRtlObfuscatedEmail(el: Element, secretariat?: SecretariatContactExclusions): string | undefined {
+  const tag = el.localName;
+  const isBdoRtl = tag === 'bdo' && /^rtl$/iu.test((el.getAttribute('dir') ?? '').trim());
+  const cls = el.getAttribute('class');
+  const isEaeRtl = Boolean(cls && cls.includes('__eae_cssd'));
+  const style = el.getAttribute('style');
+  const isStyleRtl = Boolean(
+    style &&
+    style.length <= 500 &&
+    style.toLowerCase().includes('rtl') &&
+    /unicode-bidi\s{0,4}:\s{0,4}bidi-override/iu.test(style) &&
+    /direction\s{0,4}:\s{0,4}rtl/iu.test(style),
+  );
+  if (!isBdoRtl && !isEaeRtl && !isStyleRtl) return undefined;
+  const raw = decodeEmailHtmlEntities((el.textContent ?? '').replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '')).trim();
+  if (raw.length < 6 || raw.length > 120 || !raw.includes('@')) return undefined;
+  const reversed = [...raw].reverse().join('');
+  return cleanCandidateEmail(reversed, secretariat);
+}
+
+/** Decode locally-obfuscated text emails (`[at]`/`(at)`/`{at}`/`[dot]`/`(dot)`/entities) while rejecting ordinary prose and untouched plaintext emails. */
+export function decodeObfuscatedEmailsFromText(
+  text: string,
+  secretariat?: SecretariatContactExclusions,
+): string[] {
+  if (!text) return [];
+  // Record plaintext emails already present before entity decoding so ordinary entity decoding (e.g. "R&amp;D") never leaks unrelated plaintext emails.
+  const rawPlainEmails = new Set<string>();
+  if (text.includes('@')) {
+    STRICT_EMAIL_RE.lastIndex = 0;
+    for (const m of text.matchAll(STRICT_EMAIL_RE)) {
+      const cleaned = cleanCandidateEmail(m[1]!, secretariat);
+      if (cleaned) rawPlainEmails.add(cleaned);
+    }
+  }
+
+  const entityDecoded = decodeEmailHtmlEntities(text).normalize('NFKC');
+  const entityRevealedAt = text.includes('&') && entityDecoded !== text.normalize('NFKC') && entityDecoded.includes('@');
+  const prepared = entityDecoded.replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '');
+  const hasDelimitedChar =
+    prepared.includes('[') || prepared.includes('(') || prepared.includes('{') || prepared.includes('<');
+  const hasBareDotWord = /\b(?:dot|punkt)\b/iu.test(prepared);
+  if (!entityRevealedAt && !hasDelimitedChar && !hasBareDotWord) return [];
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const record = (rawCandidate: string, rejectWww = true) => {
+    const cleaned = cleanCandidateEmail(rawCandidate, secretariat);
+    if (!cleaned || seen.has(cleaned)) return;
+    if (rejectWww && /^www\./iu.test(cleaned.split('@')[1] ?? '')) return;
+    seen.add(cleaned);
+    out.push(cleaned);
+  };
+
+  // 0) Emails revealed ONLY by decoding literal/double-encoded HTML entities (matching main's shared decodeObfuscatedEmails)
+  if (entityRevealedAt) {
+    STRICT_EMAIL_RE.lastIndex = 0;
+    for (const m of entityDecoded.matchAll(STRICT_EMAIL_RE)) {
+      const cleaned = cleanCandidateEmail(m[1]!, secretariat);
+      if (cleaned && !rawPlainEmails.has(cleaned)) {
+        record(cleaned);
+      }
+    }
+  }
+
+  // 1) Explicit delimited AT markers ("[at]", "(at)", "{at}", "[@]", "(@)", "[ät]", "(arroba)", ...)
+  if (hasDelimitedChar) {
+    DELIMITED_AT_MARKER_RE.lastIndex = 0;
+    let count = 0;
+    for (const m of prepared.matchAll(DELIMITED_AT_MARKER_RE)) {
+      if (++count > 60) break;
+      const idx = m.index!;
+      const left = prepared.slice(Math.max(0, idx - 80), idx).replace(DELIMITED_DOT_TOKEN_RE, '.');
+      const right = prepared
+        .slice(idx + m[0]!.length, Math.min(prepared.length, idx + m[0]!.length + 120))
+        .replace(WORD_OR_DELIMITED_DOT_RE, '.');
+      const localMatch = /(?:^|[\s:;,(<"'/])([A-Za-z0-9][A-Za-z0-9._%+-]{0,63})\s*$/u.exec(left);
+      const domMatch = /^\s*([A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,4})(?![A-Za-z0-9-])/u.exec(right);
+      if (localMatch && domMatch) {
+        if (/^www\./iu.test(domMatch[1]!)) continue;
+        record(`${localMatch[1]!}@${domMatch[1]!}`);
+      }
+    }
+  }
+
+  // 2) Bare word "at" ONLY when paired with an explicit dot/punkt token and known TLD (never bare "at" + ".")
+  if ((hasBareDotWord || hasDelimitedChar) && /\bat\b/iu.test(prepared)) {
+    BARE_AT_DOT_ANCHOR_RE.lastIndex = 0;
+    let count = 0;
+    for (const m of prepared.matchAll(BARE_AT_DOT_ANCHOR_RE)) {
+      if (++count > 60) break;
+      const idx = m.index!;
+      const leftWin = prepared.slice(Math.max(0, idx - 80), idx);
+      const atMatches = [...leftWin.matchAll(/\s+at\s+/giu)];
+      const lastAt = atMatches[atMatches.length - 1];
+      if (!lastAt || lastAt.index === undefined) continue;
+      const beforeAt = leftWin.slice(0, lastAt.index).replace(DELIMITED_DOT_TOKEN_RE, '.');
+      const localMatch = /(?:^|[\s:;,(<"'/])([A-Za-z0-9][A-Za-z0-9._%+-]{1,63})$/u.exec(beforeAt);
+      if (!localMatch) continue;
+      const local = localMatch[1]!;
+      if (PROSE_AT_LOCAL_STOPWORDS.has(local.toLowerCase())) continue;
+
+      const afterAtStart = Math.max(0, idx - 80) + lastAt.index + lastAt[0]!.length;
+      const rightWin = prepared
+        .slice(afterAtStart, Math.min(prepared.length, idx + m[0]!.length + 48))
+        .replace(WORD_OR_DELIMITED_DOT_RE, '.');
+      const domMatch = /^([A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,4})(?![A-Za-z0-9-])/u.exec(rightWin);
+      if (!domMatch) continue;
+      if (/^www\./iu.test(domMatch[1]!)) continue;
+      const tld = domMatch[1]!.split('.').pop()?.toLowerCase() ?? '';
+      if (!KNOWN_OBFUSCATED_TLDS.has(tld)) continue;
+      record(`${local}@${domMatch[1]!}`);
+    }
+  }
+
+  return out;
+}
+
 export function extractSecretariatContactExclusions(
   elements: Iterable<Element>,
   pageUrl: string,
@@ -432,13 +933,13 @@ function isExcludedSecretariatPhone(phone: string, secretariat?: SecretariatCont
 }
 
 function cleanCandidateEmail(raw: string, secretariat?: SecretariatContactExclusions): string | undefined {
-  let text = raw
+  let text = decodeEmailHtmlEntities(raw.replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, ''))
     .normalize('NFKC')
     .replace(/^["'\s<]+|["'\s>,.;:)]+$/gu, '')
     .replace(/^(?:mailto\s*:\s*){1,4}/iu, '')
     .split('?')[0]!
     .trim();
-  if (!text || text.includes('[email') || text.includes('email-protection') || /%(?:25|40)/iu.test(text)) {
+  if (!text || text.includes('[email') || text.includes('email-protection') || /%25/iu.test(text)) {
     return undefined;
   }
   try {
@@ -460,21 +961,34 @@ function cleanCandidateEmail(raw: string, secretariat?: SecretariatContactExclus
 }
 
 function extractEmailsFromText(text: string, secretariat?: SecretariatContactExclusions): string[] {
-  if (!text.includes('@')) return [];
-  if (!/\s/u.test(text)) {
-    const direct = cleanCandidateEmail(text, secretariat);
-    if (direct) return [direct];
-  }
-  const cleanedSource = text.normalize('NFKC').replace(/\[email\s*protected\]/giu, ' ');
+  const prepared = decodeEmailHtmlEntities(text.replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, ''));
+  const hasAt = prepared.includes('@');
+  const mayHaveObfuscated =
+    prepared.includes('[') || prepared.includes('(') || prepared.includes('{') || prepared.includes('<') || /\b(?:dot|punkt)\b/iu.test(prepared);
+  if (!hasAt && !mayHaveObfuscated) return [];
+
   const out: string[] = [];
   const seen = new Set<string>();
-  STRICT_EMAIL_RE.lastIndex = 0;
-  for (const m of cleanedSource.matchAll(STRICT_EMAIL_RE)) {
-    const email = cleanCandidateEmail(m[1]!, secretariat);
+  const add = (email: string | undefined) => {
     if (email && !seen.has(email)) {
       seen.add(email);
       out.push(email);
     }
+  };
+
+  if (hasAt) {
+    if (!/\s/u.test(prepared)) {
+      const direct = cleanCandidateEmail(prepared, secretariat);
+      if (direct) add(direct);
+    }
+    const cleanedSource = prepared.normalize('NFKC').replace(/\[email\s*protected\]/giu, ' ');
+    STRICT_EMAIL_RE.lastIndex = 0;
+    for (const m of cleanedSource.matchAll(STRICT_EMAIL_RE)) {
+      add(cleanCandidateEmail(m[1]!, secretariat));
+    }
+  }
+  if (mayHaveObfuscated) {
+    for (const email of decodeObfuscatedEmailsFromText(prepared, secretariat)) add(email);
   }
   return out;
 }
@@ -544,14 +1058,20 @@ function parseSinglePhoneCandidate(
     }
   }
 
-  // Normalize punctuation to match PHONE_SHAPE (/^\+?[0-9()/ -]{5,32}$/u)
+  // Normalize punctuation to match PHONE_SHAPE (/^\+?[0-9()/ -]{5,32}$/u), preserving balanced leading "(area)"
   text = text
     .replace(/[–—.]/gu, ' ')
     .replace(/(?!^\+)\+/gu, ' ')
     .replace(/[^\d+()/ -]+/gu, ' ')
     .replace(/\s+/gu, ' ')
-    .replace(/^[()/ -]+|[()/ -]+$/gu, '')
+    .replace(/^[)/ -]+|[/( -]+$/gu, '')
     .trim();
+  if (text.startsWith('(') && !text.includes(')')) {
+    text = text.replace(/^\(+\s*/u, '').trim();
+  }
+  if (text.endsWith(')') && !text.includes('(')) {
+    text = text.replace(/\s*\)+$/u, '').trim();
+  }
   if (!text || text.length < 5 || text.length > 32) return undefined;
   if (!PHONE_SHAPE_RE.test(text)) return undefined;
 
@@ -671,17 +1191,29 @@ function cleanPersonTitle(raw: string | undefined, fullName: string, companyName
   return cleaned;
 }
 
+function singularizePluralRoleForMultiPerson(role: string | undefined): string | undefined {
+  if (!role) return undefined;
+  return role
+    .replace(/\b(Vice-?Pr[ée]sident|Pr[ée]sident|President|Director|Directeur|Manager|Founder|Co-?Founder|Owner|Partner|Officer|Member|Secr[ée]taire|Tr[ée]sorier|Treasurer|Leader|Delegate|D[ée]l[ée]gu[ée]|Representative)s\b/giu, '$1')
+    .replace(/\b(Secretar)ies\b/giu, '$1y');
+}
+
 function splitMultiPersonSlot(
   rawName: string,
   rawRole: string | undefined,
   companyName: string,
   allowSoleProprietorSameName: boolean,
+  validator: (
+    part: string,
+    coName: string,
+    allowSame: boolean,
+  ) => { fullName: string; inlineTitle?: string } | undefined = cleanExplicitPersonName,
 ): Array<{ fullName: string; title?: string }> {
-  const delimRe = /(?:[^\S\n]*[/|;\n]\s*|\s+(?:&|und|and|ve)\s+)/iu;
+  const delimRe = /(?:[^\S\n]*[/|;\n]\s*|\s+(?:&|und|and|ve|et|en|y|e)\s+)/iu;
   if (delimRe.test(rawName)) {
     const nameParts = rawName.split(delimRe).map((s) => s.trim()).filter(Boolean);
     if (nameParts.length >= 2) {
-      const parsedNames = nameParts.map((part) => cleanExplicitPersonName(part, companyName, allowSoleProprietorSameName));
+      const parsedNames = nameParts.map((part) => validator(part, companyName, allowSoleProprietorSameName));
       if (parsedNames.every((p): p is NonNullable<typeof p> => !!p)) {
         const roleParts = rawRole ? rawRole.split(delimRe).map((s) => s.trim()).filter(Boolean) : [];
         return parsedNames.map((person, idx) => {
@@ -689,7 +1221,7 @@ function splitMultiPersonSlot(
             roleParts.length === parsedNames.length
               ? roleParts[idx]
               : roleParts.length === 1 && (!rawRole || !delimRe.test(rawRole))
-                ? roleParts[0]
+                ? singularizePluralRoleForMultiPerson(roleParts[0])
                 : person.inlineTitle;
           const title = cleanPersonTitle(candidateRole ?? person.inlineTitle, person.fullName, companyName);
           return { fullName: person.fullName, ...(title ? { title } : {}) };
@@ -697,10 +1229,263 @@ function splitMultiPersonSlot(
       }
     }
   }
-  const single = cleanExplicitPersonName(rawName, companyName, allowSoleProprietorSameName);
+  if (rawName.includes(',') && !HONORIFIC_SUFFIX_RE.test(rawName)) {
+    const commaParts = rawName.split(/\s*,\s*/u).map((s) => s.trim()).filter(Boolean);
+    if (commaParts.length >= 2 && commaParts.every((p) => p.split(/\s+/u).length >= 2)) {
+      // Every comma-separated item must pass strict unlabeled person validation so location/office qualifiers never become people
+      const parsedComma = commaParts.map((part) => cleanUnlabeledPersonName(part, companyName, allowSoleProprietorSameName));
+      if (parsedComma.every((p): p is NonNullable<typeof p> => !!p && !isPlausibleRolePhrase(p.fullName, companyName))) {
+        const singleRole = singularizePluralRoleForMultiPerson(rawRole);
+        return parsedComma.map((person) => {
+          const title = cleanPersonTitle(singleRole ?? person.inlineTitle, person.fullName, companyName);
+          return { fullName: person.fullName, ...(title ? { title } : {}) };
+        });
+      }
+      // Handle "<Person Name>, <Location/Office/Branch Qualifier>" in a labeled contact field by keeping only the person
+      const firstPerson = parsedComma[0] ?? validator(commaParts[0]!, companyName, allowSoleProprietorSameName);
+      const trailingAreQualifiers = commaParts.slice(1).every((part) =>
+        /\b(?:office|branch|plant|division|department|dept\.?|unit|hq|headquarters|center|centre|desk|team|store|depot|warehouse|site|works|factory|region|sales|service)\b/iu.test(part),
+      );
+      if (firstPerson && trailingAreQualifiers) {
+        const title = cleanPersonTitle(rawRole ?? firstPerson.inlineTitle, firstPerson.fullName, companyName);
+        return [{ fullName: firstPerson.fullName, ...(title ? { title } : {}) }];
+      }
+    }
+  }
+  const single = validator(rawName, companyName, allowSoleProprietorSameName);
   if (!single) return [];
   const title = cleanPersonTitle(rawRole ?? single.inlineTitle, single.fullName, companyName);
   return [{ fullName: single.fullName, ...(title ? { title } : {}) }];
+}
+
+function foldRoleToken(raw: string): string {
+  return raw
+    .normalize('NFKC')
+    .replace(/İ/gu, 'i')
+    .replace(/I/gu, 'i')
+    .replace(/ı/gu, 'i')
+    .replace(/ß/gu, 'ss')
+    .replace(/ş/gu, 's')
+    .replace(/Ş/gu, 's')
+    .replace(/ğ/gu, 'g')
+    .replace(/Ğ/gu, 'g')
+    .replace(/ç/gu, 'c')
+    .replace(/Ç/gu, 'c')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/gu, '')
+    .toLowerCase();
+}
+
+function isCompoundRoleToken(token: string): boolean {
+  if (token.length < 8) return false;
+  for (const suffix of COMPOUND_ROLE_SUFFIXES) {
+    if (token.length >= suffix.length + 3 && token.endsWith(suffix)) return true;
+  }
+  return false;
+}
+
+function roleMentionsForeignEntity(roleRaw: string, companyName: string): boolean {
+  const trimmed = roleRaw.normalize('NFKC').replace(/\s+/gu, ' ').trim();
+  if (!trimmed) return false;
+  const companyNorm = normalizeCompanyName(companyName);
+  const compTokens = new Set(foldRoleToken(companyName).split(/[^a-z0-9]+/u).filter((t) => t.length >= 3));
+  const matchesOwnCompany = (phrase: string): boolean => {
+    const phraseNorm = normalizeCompanyName(phrase);
+    if (companyNorm && phraseNorm && (phraseNorm === companyNorm || phraseNorm.includes(companyNorm) || companyNorm.includes(phraseNorm))) {
+      return true;
+    }
+    const toks = foldRoleToken(phrase).split(/[^a-z0-9]+/u).filter((t) => t.length >= 3);
+    return toks.length > 0 && compTokens.size > 0 && toks.some((t) => compTokens.has(t));
+  };
+
+  if (CORPORATE_LEGAL_TOKEN_RE.test(trimmed)) {
+    const afterComma = trimmed.includes(',') ? trimmed.slice(trimmed.lastIndexOf(',') + 1).trim() : trimmed;
+    if (!matchesOwnCompany(afterComma) && !matchesOwnCompany(trimmed)) return true;
+  }
+
+  const atOrg = /\b(?:at|bei|chez|for)\s+([\p{Lu}][\p{L}\p{N}&.'’-]{1,32}(?:\s+[\p{Lu}][\p{L}\p{N}&.'’-]{1,32}){0,4})$/u.exec(trimmed);
+  if (atOrg && !matchesOwnCompany(atOrg[1]!)) {
+    return true;
+  }
+
+  const commaIdx = trimmed.indexOf(',');
+  if (commaIdx > 2 && commaIdx < trimmed.length - 3) {
+    const tail = trimmed.slice(commaIdx + 1).trim();
+    const tailWords = tail.split(/\s+/u).filter(Boolean);
+    if (
+      tailWords.length >= 2 &&
+      tailWords.length <= 6 &&
+      tailWords.every((w) => /^[\p{Lu}]/u.test(w) || /^(?:&|of|and|the|de|du|des|la|le|und|et)$/iu.test(w)) &&
+      !isPlausibleRolePhrase(tail, companyName) &&
+      !matchesOwnCompany(tail)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** True when a compact phrase carries genuine person-role evidence (multilingual) without prose/address/service-provider noise. */
+function isPlausibleRolePhrase(raw: string | undefined, companyName: string): boolean {
+  if (!raw) return false;
+  const trimmed = raw
+    .normalize('NFKC')
+    .replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '')
+    .replace(/\u00A0/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .replace(/^[,;:\-–—|\s]+|[,;:\-–—|\s]+$/gu, '')
+    .trim();
+  if (trimmed.length < 2 || trimmed.length > 95) return false;
+  if (PURE_HONORIFIC_RE.test(trimmed)) return false;
+  if (NON_ROLE_OFFICE_OR_TIER_RE.test(trimmed)) return false;
+  if (SERVICE_PROVIDER_ROLE_RE.test(trimmed)) return false;
+  if (ROLE_PROSE_OR_ADDRESS_RE.test(trimmed)) return false;
+  if (trimmed.toLowerCase() === companyName.trim().toLowerCase()) return false;
+
+  const words = trimmed.split(/\s+/u).filter(Boolean);
+  const maxWords = /\b(?:and|&|und|et|e|y)\b/iu.test(trimmed) ? 12 : 8;
+  if (words.length === 0 || words.length > maxWords) return false;
+  if (/[.!?]$/u.test(trimmed) && words.length > 4 && !/\b(?:ltd|inc|corp|gmbh|ag|kg|llp|llc|plc|s\.a|b\.v)\.?$/iu.test(trimmed)) {
+    return false;
+  }
+
+  if (MULTIWORD_ROLE_PHRASE_RE.test(trimmed)) return true;
+
+  const foldedTokens = foldRoleToken(trimmed)
+    .split(/[^a-z0-9-]+/u)
+    .filter(Boolean);
+  if (foldedTokens.length === 0) return false;
+
+  for (const tok of foldedTokens) {
+    if (PERSON_ROLE_HEAD_WORDS.has(tok) || isCompoundRoleToken(tok)) return true;
+    if (tok.includes('-')) {
+      const subParts = tok.split('-').filter(Boolean);
+      if (subParts.some((sub) => PERSON_ROLE_HEAD_WORDS.has(sub) || isCompoundRoleToken(sub))) return true;
+    }
+  }
+  return false;
+}
+
+function isStrongRoleTableHeader(header: string): boolean {
+  const clean = header.replace(/[:\-–—\s]+$/u, '').trim();
+  if (!clean || clean.length > 40) return false;
+  if (PERSON_LABEL_RE.test(clean) || ROLE_LABEL_RE.test(clean) || EMAIL_LABEL_RE.test(clean) || PHONE_LABEL_RE.test(clean) || FAX_LABEL_RE.test(clean)) {
+    return false;
+  }
+  if (NON_PERSON_TABLE_HEADER_RE.test(clean)) {
+    return false;
+  }
+  return isPlausibleRolePhrase(clean, '');
+}
+
+const PROPER_NAME_SUBPART_RE = /^(?:\p{Lu}(?:[\p{Ll}\p{M}]+|['’]\p{Lu}[\p{Ll}\p{M}]+|c\p{Lu}[\p{Ll}\p{M}]+|ac\p{Lu}[\p{Ll}\p{M}]+)|\p{Lu}\.)$/u;
+const ALL_CAPS_NAME_SUBPART_RE = /^\p{Lu}{2,24}$/u;
+
+function isValidUnlabeledNameWord(word: string, index: number, totalWords: number): 'proper' | 'allcaps' | 'particle' | false {
+  const clean = word.replace(/^['’]+|['’]+$/gu, '');
+  if (!clean) return false;
+  const lower = foldRoleToken(clean).replace(/[^a-z]/gu, '');
+  if (!lower) return false;
+
+  if (index > 0 && index < totalWords - 1 && SURNAME_PARTICLES.has(lower)) {
+    if (clean === clean.toLowerCase() || clean === clean.toUpperCase() || /^\p{Lu}\p{Ll}+$/u.test(clean)) {
+      return 'particle';
+    }
+  }
+
+  const subParts = clean.split('-');
+  if (subParts.some((p) => !p)) return false;
+
+  if (subParts.every((p) => PROPER_NAME_SUBPART_RE.test(p))) {
+    return 'proper';
+  }
+  if (subParts.every((p) => ALL_CAPS_NAME_SUBPART_RE.test(p))) {
+    if (SHORT_NON_NAME_ACRONYMS.has(lower)) return false;
+    if (clean.length <= 3 && !/[aeiouyäöüàáâãåèéêëìíîïòóôõøùúûýİi]/iu.test(clean)) return false;
+    return 'allcaps';
+  }
+  return false;
+}
+
+/**
+ * Strict person-name validator for unlabeled DOM contexts:
+ * enforces proper capitalization / surname particles, rejects corporate/industry/product/role/place terms
+ * and own company name, and optionally requires a common given name for role-less bare lines.
+ */
+function cleanUnlabeledPersonName(
+  raw: string,
+  companyName: string,
+  allowSoleProprietorSameName: boolean,
+  options?: { requireGivenName?: boolean; requireNoCompanyOverlap?: boolean },
+): { fullName: string; inlineTitle?: string } | undefined {
+  const working = raw
+    .normalize('NFKC')
+    .replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '')
+    .replace(/\u00A0/gu, ' ')
+    .replace(/\s+/gu, ' ')
+    .replace(/^[,;:\-–—•·\s]+|[,;:\-–—•·\s]+$/gu, '')
+    .trim();
+  if (!working || working.length < 4 || working.length > 80) return undefined;
+  if (/[\d@/\\:;()[\]<>"“”„«»?!*®™©+=%$€£&|]/u.test(working)) return undefined;
+  if (CORPORATE_LEGAL_TOKEN_RE.test(working)) return undefined;
+
+  const stripped = stripHonorifics(working);
+  if (!stripped || PURE_HONORIFIC_RE.test(stripped)) return undefined;
+  if (CORPORATE_LEGAL_TOKEN_RE.test(stripped)) return undefined;
+
+  const words = stripped.split(/\s+/u).filter(Boolean);
+  if (words.length < 2 || words.length > 5) return undefined;
+  if (options?.requireGivenName && words.length > 3) return undefined;
+
+  let properCount = 0;
+  let allCapsCount = 0;
+  let nonInitialCount = 0;
+  for (let i = 0; i < words.length; i += 1) {
+    const w = words[i]!;
+    const shape = isValidUnlabeledNameWord(w, i, words.length);
+    if (!shape) return undefined;
+    if (shape === 'proper') properCount += 1;
+    else if (shape === 'allcaps') allCapsCount += 1;
+    if (w.replace(/\./gu, '').length >= 2) nonInitialCount += 1;
+
+    if (shape !== 'particle') {
+      const folded = foldRoleToken(w).replace(/[^a-z-]/gu, '');
+      if (!folded) return undefined;
+      if (UNLABELED_PERSON_NON_NAME_WORDS.has(folded)) return undefined;
+      if (folded.includes('-')) {
+        const subs = folded.split('-').filter(Boolean);
+        if (subs.some((sub) => UNLABELED_PERSON_NON_NAME_WORDS.has(sub))) return undefined;
+      }
+      if (isCompoundRoleToken(folded)) return undefined;
+    }
+  }
+  if (nonInitialCount < 2) return undefined;
+  // Disallow all-caps multi-word banners unless a proper-cased given name is present OR short 2-word uppercase name
+  if (properCount === 0 && (allCapsCount > 2 || words.some((w) => w.length <= 3))) return undefined;
+
+  if (personNameParts(stripped) === null) return undefined;
+  if (isPlaceholderContact({ fullName: stripped }) || isJunkContactCandidate({ fullName: stripped })) {
+    return undefined;
+  }
+
+  if (!allowSoleProprietorSameName) {
+    const a = normalizeCompanyName(stripped);
+    const b = normalizeCompanyName(companyName);
+    if (a && b && a === b) return undefined;
+    const compTokens = new Set(foldRoleToken(companyName).split(/[^a-z0-9]+/u).filter((t) => t.length >= 3));
+    const nameTokens = foldRoleToken(stripped).split(/[^a-z0-9]+/u).filter((t) => t.length >= 2);
+    if (nameTokens.length > 0 && nameTokens.every((t) => compTokens.has(t))) return undefined;
+    if (options?.requireNoCompanyOverlap && nameTokens.some((t) => t.length >= 3 && compTokens.has(t))) {
+      return undefined;
+    }
+  }
+
+  if (options?.requireGivenName) {
+    const firstFolded = foldRoleToken(words[0]!).split('-')[0]!.replace(/[^a-z]/gu, '');
+    if (!COMMON_GIVEN_NAMES.has(firstFolded)) return undefined;
+  }
+
+  return { fullName: stripped };
 }
 
 /** Rule 4: Infer "First Last" from clear Latin two-segment `first.last@` emails only. */
@@ -890,7 +1675,13 @@ function readLabelValueText(labelEl: Element, cardRoot: Element, owned?: (el: El
     return td?.localName === 'td' && (!owned || owned(td)) ? (td.textContent ?? '').trim() : undefined;
   }
   const parent = labelEl.parentElement;
-  if (!parent || parent === cardRoot || (owned && !owned(parent))) return undefined;
+  if (!parent || (owned && parent !== cardRoot && !owned(parent))) return undefined;
+  if (parent === cardRoot) {
+    const nextSib = labelEl.nextElementSibling;
+    return nextSib && cardRoot.contains(nextSib) && (!owned || owned(nextSib))
+      ? (nextSib.textContent ?? '').replace(/\s+/gu, ' ').trim()
+      : undefined;
+  }
   const parts: string[] = [];
   const walk = (n: Node) => {
     if (n === labelEl) return;
@@ -910,8 +1701,8 @@ function readLabelValueText(labelEl: Element, cardRoot: Element, owned?: (el: El
   return sib && cardRoot.contains(sib) && (!owned || owned(sib)) ? (sib.textContent ?? '').replace(/\s+/gu, ' ').trim() : undefined;
 }
 
-const CONTACT_SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template']);
-const CONTACT_BLOCK_TAGS = new Set(['p', 'div', 'li', 'tr', 'dt', 'dd']);
+const CONTACT_SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'svg']);
+const CONTACT_BLOCK_TAGS = new Set(['p', 'div', 'li', 'tr', 'dt', 'dd', 'td', 'th', 'section', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
 const CONTACT_LABEL_TAGS = new Set(['dt', 'th', 'strong', 'b', 'label', 'span']);
 const PHONE_ICON_CLASS_RE = /(?:icon-call|icon-phone|icon-tel|fa-phone|phone-icon)/iu;
 const PERSON_BLOCK_CLASS_RE = /(?:^|\s)(?:person|contact-person|member-contact|representative)(?=$|\s)/u;
@@ -925,29 +1716,49 @@ function isCfEmailElement(el: Element): boolean {
   return Boolean((cls && cls.includes('__cf_email__')) || el.hasAttribute('data-cfemail'));
 }
 
-function hasCfEmailChild(el: Element): boolean {
-  if (isCfEmailElement(el)) return true;
-  for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
-    if (hasCfEmailChild(child)) return true;
-  }
-  return false;
-}
+const NON_MEMBER_CONTACT_BLOCK_CLASS_RE =
+  /(?:^|[\s_-])(?:quote|blockquote|testimonial|testimonials|review|reviews|endorsement|customer-quote|client-quote|news|press-release)(?=$|[\s_-])/iu;
+const QUOTE_BOUNDARY_SENTINEL = '\u0000QUOTE_BOUNDARY\u0000';
+const THIRD_PARTY_INTRO_LINE_RE =
+  /^(?:supplier\s+to|brands?|clients?|customers?|partners?|(?:exclusive\s+(?:[\p{L}]+\s+){0,2})?(?:agent|distributor|representative|dealer|reseller|stockist|importer)\s+(?:for|of)|(?:general)?vertretung\s+f[üu]r|vertrieb\s+f[üu]r|repr[ée]sentant(?:\s+exclusif)?\s+(?:de|du|d'|pour)|distributeur(?:\s+exclusif)?\s+(?:de|du|d'|pour)|distributore(?:\s+esclusivo)?\s+(?:di|per))\b/iu;
 
 function buildCardTextForLabeledLines(
   root: Element,
   cardHasCfEmail: boolean,
   owned: (el: Element) => boolean,
+  skipNonMemberBlocks = false,
 ): string {
   const chunks: string[] = [];
   const walk = (n: Node) => {
     if (n.nodeType === 3) {
-      chunks.push((n.textContent ?? '').replace(/[\r\n\t\f\v]+/gu, ' '));
+      const cleaned = (n.textContent ?? '')
+        .replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '')
+        .replace(/[\u2028\u2029]/gu, '\n')
+        .replace(/\u00A0/gu, ' ')
+        .replace(/[\r\n\t\f\v]+/gu, (m) => (m.includes('\u2028') || m.includes('\u2029') ? '\n' : ' '));
+      chunks.push(cleaned);
       return;
     }
     if (n.nodeType !== 1) return;
     const el = n as Element;
     const tag = el.localName;
     if (CONTACT_SKIP_TAGS.has(tag)) return;
+    if (skipNonMemberBlocks) {
+      if (tag === 'blockquote') {
+        chunks.push(`\n${QUOTE_BOUNDARY_SENTINEL}\n`);
+        return;
+      }
+      if (tag === 'figure' && el.querySelector('blockquote')) {
+        chunks.push(`\n${QUOTE_BOUNDARY_SENTINEL}\n`);
+        return;
+      }
+      const cls = el.getAttribute('class') ?? '';
+      const id = el.getAttribute('id') ?? '';
+      if ((cls && NON_MEMBER_CONTACT_BLOCK_CLASS_RE.test(cls)) || (id && NON_MEMBER_CONTACT_BLOCK_CLASS_RE.test(id))) {
+        chunks.push(`\n${QUOTE_BOUNDARY_SENTINEL}\n`);
+        return;
+      }
+    }
     if (el !== root && !owned(el)) return;
     if (cardHasCfEmail && isCfEmailElement(el)) return;
     if (tag === 'br') {
@@ -961,6 +1772,218 @@ function buildCardTextForLabeledLines(
   };
   walk(root);
   return chunks.join('');
+}
+
+const LINE_NOISE_OR_CHANNEL_RE =
+  /^(?:(?:tel|phone|telefon|telefone|telefoon|t[ée]l|gsm|cep|mob(?:ile)?|fax|telefax|faks|e-?mail|mail|e-?posta|web(?:site|seite)?|site|url|homepage|address|adresse|anschrift)\b\s*[:.\-–—]?|(?:https?:\/\/|www\.)\S+|\+?[\d ()\-./]{6,}$)/iu;
+const ROLE_CONTINUATION_TAIL_RE = /(?:\b(?:and|und|et|e|y|of|for|de|du|des|der|für)|[&,])(?=$)/iu;
+const ROLE_CONTINUATION_HEAD_RE = /^(?:and|&|und|et|e|y|of|for)\b/iu;
+
+function hasGivenNameOrEmailMatch(
+  fullName: string,
+  personalEmails: readonly string[],
+  companyForms: readonly string[],
+): boolean {
+  const firstWord = stripHonorifics(fullName).split(/\s+/u)[0] ?? '';
+  const firstFolded = foldRoleToken(firstWord).split('-')[0]!.replace(/[^a-z]/gu, '');
+  if (COMMON_GIVEN_NAMES.has(firstFolded)) return true;
+  return personalEmails.some((e) => emailMatchesPerson(e, fullName, companyForms));
+}
+
+function isPrecededByQuoteOrForeignIntro(lines: readonly string[], idx: number): boolean {
+  if (idx <= 0) return false;
+  const prev = lines[idx - 1]!;
+  if (prev === QUOTE_BOUNDARY_SENTINEL) return true;
+  if (/^[“„«"]|[”"»]$/u.test(prev)) return true;
+  if (THIRD_PARTY_INTRO_LINE_RE.test(prev)) return true;
+  return false;
+}
+
+function extractUnlabeledContactsFromLineList(
+  lines: readonly string[],
+  companyName: string,
+  companyForms: readonly string[],
+  personalEmails: readonly string[],
+  addPersons: (persons: Array<{ fullName: string; title?: string }>, container?: Element) => void,
+  container?: Element,
+): void {
+  if (lines.length === 0) return;
+  const consumed = new Set<number>();
+
+  // Pass A: Same-line Role:Person, Person:Role, Person (Role), Person –/| Role, Person, Role
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (line === QUOTE_BOUNDARY_SENTINEL) {
+      consumed.add(i);
+      continue;
+    }
+    if (isPrecededByQuoteOrForeignIntro(lines, i)) {
+      consumed.add(i);
+      continue;
+    }
+    if (line.length < 4 || line.length > 150) continue;
+    if (/@|https?:\/\/|www\./iu.test(line) || LINE_NOISE_OR_CHANNEL_RE.test(line)) continue;
+
+    // A1) Colon-separated ("Role : Person(s)" or "Person : Role")
+    const colonIdx = line.indexOf(':');
+    if (colonIdx >= 2 && colonIdx <= 65 && !/^(?:no|nr|kat|daire|d|k|pk|tel|fax|mob|gsm|cep|mail|web|url)$/iu.test(line.slice(0, colonIdx).trim())) {
+      const left = line.slice(0, colonIdx).trim();
+      const right = line.slice(colonIdx + 1).trim();
+      if (isPlausibleRolePhrase(left, companyName) && !roleMentionsForeignEntity(left, companyName)) {
+        if (right) {
+          const persons = splitMultiPersonSlot(right, left, companyName, false, cleanUnlabeledPersonName);
+          if (persons.length > 0) {
+            addPersons(persons, container);
+            consumed.add(i);
+            continue;
+          }
+        } else {
+          // Empty role line (e.g. "Secrétaire :") must never absorb the next line as a person
+          consumed.add(i);
+          continue;
+        }
+      } else if (right && isPlausibleRolePhrase(right, companyName) && !roleMentionsForeignEntity(right, companyName)) {
+        const person = cleanUnlabeledPersonName(left, companyName, false);
+        if (person && hasGivenNameOrEmailMatch(person.fullName, personalEmails, companyForms)) {
+          const title = cleanPersonTitle(right, person.fullName, companyName);
+          addPersons([{ fullName: person.fullName, ...(title ? { title } : {}) }], container);
+          consumed.add(i);
+          continue;
+        }
+      }
+    }
+
+    // A2) "Person (Role)"
+    if (line.endsWith(')') && line.includes('(')) {
+      const openIdx = line.lastIndexOf('(');
+      if (openIdx >= 4 && openIdx < line.length - 3) {
+        const left = line.slice(0, openIdx).trim();
+        const inside = line.slice(openIdx + 1, -1).trim();
+        if (isPlausibleRolePhrase(inside, companyName) && !roleMentionsForeignEntity(inside, companyName)) {
+          const person = cleanUnlabeledPersonName(left, companyName, false);
+          if (person && hasGivenNameOrEmailMatch(person.fullName, personalEmails, companyForms)) {
+            const title = cleanPersonTitle(inside, person.fullName, companyName);
+            addPersons([{ fullName: person.fullName, ...(title ? { title } : {}) }], container);
+            consumed.add(i);
+            continue;
+          }
+        }
+      }
+    }
+
+    // A3) Dash / pipe separated ("Person – Role", "Person | Role", "Role – Person")
+    const sepParts = line.split(/\s+[–—-]\s+|\s*\|\s*/u).map((s) => s.trim()).filter(Boolean);
+    if (sepParts.length === 2) {
+      const [p0, p1] = sepParts as [string, string];
+      if (isPlausibleRolePhrase(p1, companyName) && !roleMentionsForeignEntity(p1, companyName)) {
+        const person = cleanUnlabeledPersonName(p0, companyName, false);
+        if (person && hasGivenNameOrEmailMatch(person.fullName, personalEmails, companyForms)) {
+          const title = cleanPersonTitle(p1, person.fullName, companyName);
+          addPersons([{ fullName: person.fullName, ...(title ? { title } : {}) }], container);
+          consumed.add(i);
+          continue;
+        }
+      }
+      if (isPlausibleRolePhrase(p0, companyName) && !roleMentionsForeignEntity(p0, companyName)) {
+        const persons = splitMultiPersonSlot(p1, p0, companyName, false, cleanUnlabeledPersonName).filter((p) =>
+          hasGivenNameOrEmailMatch(p.fullName, personalEmails, companyForms),
+        );
+        if (persons.length > 0) {
+          addPersons(persons, container);
+          consumed.add(i);
+          continue;
+        }
+      }
+    }
+
+    // A4) Comma separated ("Person, Role")
+    const commaIdx = line.indexOf(',');
+    if (commaIdx >= 4 && commaIdx <= 55 && commaIdx < line.length - 3) {
+      const left = line.slice(0, commaIdx).trim();
+      const right = line.slice(commaIdx + 1).trim();
+      if (isPlausibleRolePhrase(right, companyName) && !roleMentionsForeignEntity(right, companyName)) {
+        const person = cleanUnlabeledPersonName(left, companyName, false);
+        if (person && hasGivenNameOrEmailMatch(person.fullName, personalEmails, companyForms)) {
+          const title = cleanPersonTitle(right, person.fullName, companyName);
+          addPersons([{ fullName: person.fullName, ...(title ? { title } : {}) }], container);
+          consumed.add(i);
+          continue;
+        }
+      }
+    }
+  }
+
+  // Pass B: Multi-line paired Person + Role (supports wrapped multi-line roles) and Role + Person
+  for (let i = 0; i < lines.length - 1; i += 1) {
+    if (consumed.has(i)) continue;
+    const cur = lines[i]!;
+    if (cur === QUOTE_BOUNDARY_SENTINEL || isPrecededByQuoteOrForeignIntro(lines, i)) continue;
+    if (cur.length < 2 || cur.length > 95 || /@|https?:\/\/|www\./iu.test(cur) || LINE_NOISE_OR_CHANNEL_RE.test(cur)) {
+      continue;
+    }
+
+    // B1) Person on line i, Role on line i+1 (plus wrapped continuation lines)
+    const nameCandidate = cleanUnlabeledPersonName(cur.replace(/,\s*$/u, ''), companyName, false);
+    if (
+      nameCandidate &&
+      !consumed.has(i + 1) &&
+      hasGivenNameOrEmailMatch(nameCandidate.fullName, personalEmails, companyForms)
+    ) {
+      const next1 = lines[i + 1]!;
+      if (next1 !== QUOTE_BOUNDARY_SENTINEL && next1.length >= 2 && next1.length <= 80 && !/@|https?:\/\/|www\./iu.test(next1) && !LINE_NOISE_OR_CHANNEL_RE.test(next1)) {
+        const roleLines = [next1];
+        let lastIdx = i + 1;
+        for (let k = i + 2; k <= Math.min(lines.length - 1, i + 3); k += 1) {
+          if (consumed.has(k)) break;
+          const cont = lines[k]!;
+          if (cont === QUOTE_BOUNDARY_SENTINEL || cont.length < 2 || cont.length > 70 || /@|https?:\/\/|www\./iu.test(cont) || LINE_NOISE_OR_CHANNEL_RE.test(cont)) {
+            break;
+          }
+          const prevLine = roleLines[roleLines.length - 1]!;
+          const explicitlyJoined = ROLE_CONTINUATION_TAIL_RE.test(prevLine) || ROLE_CONTINUATION_HEAD_RE.test(cont);
+          if (explicitlyJoined) {
+            roleLines.push(cont);
+            lastIdx = k;
+            continue;
+          }
+          const nextAfterContIsPerson =
+            k + 1 < lines.length &&
+            !consumed.has(k + 1) &&
+            Boolean(cleanUnlabeledPersonName(lines[k + 1]!.replace(/,\s*$/u, ''), companyName, false));
+          if (!nextAfterContIsPerson && isPlausibleRolePhrase(cont, companyName) && !cleanUnlabeledPersonName(cont, companyName, false)) {
+            roleLines.push(cont);
+            lastIdx = k;
+            continue;
+          }
+          break;
+        }
+        const joinedRole = roleLines.join(' ').replace(/\s+/gu, ' ').trim();
+        if (isPlausibleRolePhrase(joinedRole, companyName) && !roleMentionsForeignEntity(joinedRole, companyName)) {
+          const title = cleanPersonTitle(joinedRole, nameCandidate.fullName, companyName);
+          addPersons([{ fullName: nameCandidate.fullName, ...(title ? { title } : {}) }], container);
+          for (let j = i; j <= lastIdx; j += 1) consumed.add(j);
+          i = lastIdx;
+          continue;
+        }
+      }
+    }
+
+    // B2) Role on line i, Person(s) on line i+1
+    if (!consumed.has(i) && !consumed.has(i + 1) && isPlausibleRolePhrase(cur, companyName) && !roleMentionsForeignEntity(cur, companyName) && !cur.endsWith(':')) {
+      const next = lines[i + 1]!;
+      if (next !== QUOTE_BOUNDARY_SENTINEL && next.length >= 4 && next.length <= 120 && !/@|https?:\/\/|www\./iu.test(next) && !LINE_NOISE_OR_CHANNEL_RE.test(next) && !isPlausibleRolePhrase(next, companyName)) {
+        const persons = splitMultiPersonSlot(next, cur, companyName, false, cleanUnlabeledPersonName).filter((p) =>
+          hasGivenNameOrEmailMatch(p.fullName, personalEmails, companyForms),
+        );
+        if (persons.length > 0) {
+          addPersons(persons, container);
+          consumed.add(i);
+          consumed.add(i + 1);
+          i += 1;
+        }
+      }
+    }
+  }
 }
 
 function getTableHeaders(node: Element, cache?: WeakMap<Element, readonly string[]>): readonly string[] {
@@ -1133,6 +2156,18 @@ export function extractDirectoryCardContacts(
     }
   }
 
+  // 1b) Generalized unlabeled named-contact extraction (role headers, role-value labels, Role:Name & Name+Role pairs)
+  let lazyUnlabeledLines: string[] | undefined;
+  const getUnlabeledLines = () => {
+    if (lazyUnlabeledLines === undefined) {
+      lazyUnlabeledLines = buildCardTextForLabeledLines(node, cardHasCfEmail, owned, true)
+        .split('\n')
+        .map((line) => line.replace(/\s+/gu, ' ').trim())
+        .filter(Boolean);
+    }
+    return lazyUnlabeledLines;
+  };
+
   // Partition owned anchors once
   const ownedAnchors: readonly Element[] =
     options.ownedAnchors ?? ownedEls.filter((el) => el.localName === 'a' && el.hasAttribute('href'));
@@ -1148,8 +2183,14 @@ export function extractDirectoryCardContacts(
   };
 
   for (const anchor of ownedAnchors) {
-    const href = (anchor.getAttribute('href') ?? '').trim().replace(/^["']+|["']+$/gu, '');
-    if (/cdn-cgi\/l\/email-protection/iu.test(href) || (cardHasCfEmail && hasCfEmailChild(anchor))) {
+    const rawHref = (anchor.getAttribute('href') ?? '').trim().replace(/^["']+|["']+$/gu, '');
+    const href = decodeEmailHtmlEntities(rawHref).replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '');
+    const cfDecoded = extractCloudflareEmailFromElement(anchor);
+    if (cfDecoded) {
+      pushEmail(cleanCandidateEmail(cfDecoded, secretariat));
+      continue;
+    }
+    if (/\/cdn-cgi\/l\/email-protection/iu.test(href)) {
       continue;
     }
     const isMailto = /^mailto:/iu.test(href);
@@ -1165,22 +2206,42 @@ export function extractDirectoryCardContacts(
     }
   }
 
+  // 2a) Owned Cloudflare [data-cfemail] elements, RTL-obfuscated emails, and zero-width-character obfuscated emails
+  for (const el of ownedEls) {
+    if (el.hasAttribute('data-cfemail')) {
+      const cfDecoded = extractCloudflareEmailFromElement(el);
+      if (cfDecoded) pushEmail(cleanCandidateEmail(cfDecoded, secretariat));
+    }
+    const rtlEmail = extractRtlObfuscatedEmail(el, secretariat);
+    if (rtlEmail) pushEmail(rtlEmail);
+    if (!el.firstElementChild) {
+      const leafText = el.textContent ?? '';
+      if (leafText.includes('@') && /[\u00AD\u200B-\u200D\uFEFF]/u.test(leafText)) {
+        // Only recover an individual @-token when the zero-width/soft-hyphen character sits inside that token itself
+        for (const tokMatch of leafText.matchAll(/[^\s<>"'()[\]{},;]+@[^\s<>"'()[\]{},;]+/gu)) {
+          const tok = tokMatch[0]!;
+          if (!/[\u00AD\u200B-\u200D\uFEFF]/u.test(tok)) continue;
+          for (const e of extractEmailsFromText(tok, secretariat)) pushEmail(e);
+        }
+      }
+    }
+  }
+
   // Table email column (when row has no colspan misalignment)
   if (tableHeaders.length > 0) {
     tableHeaders.forEach((h, idx) => {
       if (!EMAIL_LABEL_RE.test(h)) return;
       const cell = rowCells[idx];
-      if (!cell || !owned(cell) || (cardHasCfEmail && hasCfEmailChild(cell))) return;
+      if (!cell || !owned(cell)) return;
       for (const e of extractEmailsFromText(cell.textContent ?? '', secretariat)) pushEmail(e);
     });
   }
 
-  // Labeled email rows / inline text (catches plain-text emails without <a href="mailto:">)
+  // Labeled email rows / inline text (catches plain-text & locally-obfuscated emails without <a href="mailto:">)
   for (const label of ownedEls) {
     const cls = label.getAttribute('class');
     const isMailContainer = Boolean(cls && MAIL_BOX_CLASS_RE.test(cls));
     if (!CONTACT_LABEL_TAGS.has(label.localName) && !isMailContainer) continue;
-    if (cardHasCfEmail && hasCfEmailChild(label)) continue;
     const rawTxt = (label.textContent ?? '').replace(/\s+/gu, ' ').trim();
     const foldedTxt = foldLabelForMatch(rawTxt);
     if (EMAIL_LABEL_RE.test(foldedTxt)) {
@@ -1194,6 +2255,86 @@ export function extractDirectoryCardContacts(
     INLINE_EMAIL_LINE_RE.lastIndex = 0;
     for (const m of getCardLines().matchAll(INLINE_EMAIL_LINE_RE)) {
       for (const e of extractEmailsFromText(m[1]!, secretariat)) pushEmail(e);
+    }
+  }
+
+  // 2b) Unlabeled text-obfuscated emails anywhere in owned card lines ("[at]"/"(at)"/"[dot]"/entities)
+  for (const e of decodeObfuscatedEmailsFromText(getCardLines(), secretariat)) {
+    pushEmail(e);
+  }
+
+  // 1b) Generalized unlabeled named-contact extraction (runs after email collection so personal emails can corroborate names)
+  const cardPersonalEmails = emails.filter((e) => !isBusinessRoleMailbox(e) && !isRecruitmentMailbox(e));
+  if (explicitContacts.length === 0) {
+    // 1b-i) Table columns headed by a specific job title or headerless adjacent (Person, Role) cells
+    if (node.localName === 'tr' && !rowHasColspan && rowCells.length >= 2) {
+      if (tableHeaders.length > 0) {
+        tableHeaders.forEach((h, idx) => {
+          if (!isStrongRoleTableHeader(h)) return;
+          const cell = rowCells[idx];
+          if (!cell || cell === nameSource || !owned(cell)) return;
+          const val = (cell.textContent ?? '').replace(/\s+/gu, ' ').trim();
+          if (!val) return;
+          addPersons(splitMultiPersonSlot(val, h.replace(/[:\-–—\s]+$/u, '').trim(), companyName, false, cleanUnlabeledPersonName), cell);
+        });
+      }
+      // Only try adjacent cell pairing when the table has NO column headers at all
+      if (explicitContacts.length === 0 && tableHeaders.length === 0 && rowCells.length >= 3) {
+        const cellTexts = rowCells.map((c) =>
+          c !== nameSource && owned(c) ? (c.textContent ?? '').replace(/\s+/gu, ' ').trim() : '',
+        );
+        for (let i = 0; i < cellTexts.length - 1; i += 1) {
+          const a = cellTexts[i]!;
+          const b = cellTexts[i + 1]!;
+          if (!a || !b) continue;
+          if (isPlausibleRolePhrase(b, companyName) && !roleMentionsForeignEntity(b, companyName)) {
+            const persons = splitMultiPersonSlot(a, b, companyName, false, cleanUnlabeledPersonName).filter((p) =>
+              hasGivenNameOrEmailMatch(p.fullName, cardPersonalEmails, companyForms),
+            );
+            if (persons.length > 0) {
+              addPersons(persons, rowCells[i]);
+              i += 1;
+              continue;
+            }
+          }
+          if (isPlausibleRolePhrase(a, companyName) && !roleMentionsForeignEntity(a, companyName)) {
+            const persons = splitMultiPersonSlot(b, a, companyName, false, cleanUnlabeledPersonName).filter((p) =>
+              hasGivenNameOrEmailMatch(p.fullName, cardPersonalEmails, companyForms),
+            );
+            if (persons.length > 0) {
+              addPersons(persons, rowCells[i + 1]);
+              i += 1;
+            }
+          }
+        }
+      }
+    }
+
+    // 1b-ii) Tagged role-as-label key-value pairs (<dt>CEO</dt><dd>Name</dd>, <strong>Président:</strong> Name)
+    if (explicitContacts.length === 0) {
+      for (const label of ownedEls) {
+        if (!CONTACT_LABEL_TAGS.has(label.localName) || label === nameSource) continue;
+        if (label.firstElementChild?.nextElementSibling) continue;
+        const rawLabel = (label.textContent ?? '').replace(/\s+/gu, ' ').trim();
+        if (!rawLabel || rawLabel.length > 50) continue;
+        const cleanLabel = rawLabel.replace(/[:\-–—\s]+$/u, '').trim();
+        if (!isPlausibleRolePhrase(cleanLabel, companyName) || roleMentionsForeignEntity(cleanLabel, companyName)) continue;
+        const val = readLabelValueText(label, node, owned);
+        if (!val || val.length > 150) continue;
+        addPersons(splitMultiPersonSlot(val, cleanLabel, companyName, false, cleanUnlabeledPersonName), label.parentElement ?? node);
+      }
+    }
+
+    // 1b-iii) Inline "Role : Name", "Name – Role", "Name, Role", and multi-line paired Name + Role lines
+    if (explicitContacts.length === 0) {
+      extractUnlabeledContactsFromLineList(
+        getUnlabeledLines(),
+        companyName,
+        companyForms,
+        cardPersonalEmails,
+        addPersons,
+        node,
+      );
     }
   }
 
@@ -1268,6 +2409,69 @@ export function extractDirectoryCardContacts(
     }
   }
 
+  // 3e) Role-less high-confidence unlabeled person anchors (only when no contacts found yet)
+  if (explicitContacts.length === 0) {
+    const unlabeledLines = getUnlabeledLines();
+
+    // 3e-i) Standalone honorific-prefixed person line (require common given name & reject post-quote / third-party brand lines)
+    for (let li = 0; li < unlabeledLines.length; li += 1) {
+      const line = unlabeledLines[li]!;
+      if (line === QUOTE_BOUNDARY_SENTINEL || isPrecededByQuoteOrForeignIntro(unlabeledLines, li)) continue;
+      if (!UNLABELED_HONORIFIC_PREFIX_RE.test(line)) continue;
+      if (STREET_OR_POSTCODE_LINE_HINT_RE.test(line) || LINE_NOISE_OR_CHANNEL_RE.test(line)) continue;
+      const person = cleanUnlabeledPersonName(line, companyName, false, {
+        requireGivenName: true,
+        requireNoCompanyOverlap: true,
+      });
+      if (person) addPersons([person], node);
+    }
+
+    // 3e-ii) Bare person line corroborated by a matching non-role email in the same card
+    if (explicitContacts.length === 0 && cardPersonalEmails.length > 0) {
+      for (let li = 0; li < unlabeledLines.length; li += 1) {
+        const line = unlabeledLines[li]!;
+        if (line === QUOTE_BOUNDARY_SENTINEL || isPrecededByQuoteOrForeignIntro(unlabeledLines, li)) continue;
+        if (line.length < 4 || line.length > 65 || STREET_OR_POSTCODE_LINE_HINT_RE.test(line) || LINE_NOISE_OR_CHANNEL_RE.test(line)) {
+          continue;
+        }
+        const person = cleanUnlabeledPersonName(line, companyName, false);
+        if (person && cardPersonalEmails.some((e) => emailMatchesPerson(e, person.fullName, companyForms))) {
+          addPersons([person], node);
+        }
+      }
+    }
+
+    // 3e-iii) Contact-details block sandwiched bare name (between company line and street/postcode line, guarded by common given name)
+    if (explicitContacts.length === 0) {
+      for (const el of ownedEls) {
+        const tag = el.localName;
+        if (tag !== 'p' && tag !== 'div' && tag !== 'li' && tag !== 'dd' && tag !== 'td') continue;
+        const blockLines = buildCardTextForLabeledLines(el, cardHasCfEmail, owned, true)
+          .split('\n')
+          .map((l) => l.replace(/\s+/gu, ' ').trim())
+          .filter(Boolean);
+        if (blockLines.length < 4 || blockLines.length > 10 || !CONTACT_BLOCK_HEADER_RE.test(blockLines[0]!)) {
+          continue;
+        }
+        for (let i = 1; i < blockLines.length - 1; i += 1) {
+          const cand = blockLines[i]!;
+          const next = blockLines[i + 1]!;
+          if (!STREET_OR_POSTCODE_LINE_HINT_RE.test(next)) continue;
+          if (STREET_OR_POSTCODE_LINE_HINT_RE.test(cand) || LINE_NOISE_OR_CHANNEL_RE.test(cand)) continue;
+          const person = cleanUnlabeledPersonName(cand, companyName, false, {
+            requireGivenName: true,
+            requireNoCompanyOverlap: true,
+          });
+          if (person) {
+            addPersons([person], el);
+            break;
+          }
+        }
+        if (explicitContacts.length > 0) break;
+      }
+    }
+  }
+
   // 4) Pair emails & phones to contacts vs company channels (Rules 4 & 5)
   const channels: DirectoryCardChannel[] = [];
   const pendingEmailContacts: DirectoryCardContact[] = [];
@@ -1322,7 +2526,7 @@ export function extractDirectoryCardContacts(
   const detailCandidates: Array<{ url: string; priority: number }> = [];
   for (const anchor of ownedAnchors) {
     const rawHref = (anchor.getAttribute('href') ?? '').trim();
-    if (!rawHref || /^(?:mailto|tel|callto|sms|whatsapp|javascript|#):|^http:\/\//iu.test(rawHref) || rawHref.startsWith('#')) {
+    if (!rawHref || /^(?:mailto|tel|callto|sms|whatsapp|javascript|#):|^http:\/\//iu.test(rawHref) || rawHref.startsWith('#') || /\/cdn-cgi\/l\/email-protection/iu.test(rawHref)) {
       continue;
     }
     if (pageBaseHost && /^https?:\/\//iu.test(rawHref) && !rawHref.toLowerCase().includes(pageBaseHost)) {
@@ -1434,30 +2638,21 @@ export async function prepareDirectoryCardDetailBatch(
     );
   });
 
-  let suppressedEmails = new Set<string>();
   let suppressedDomains = new Set<string>();
-  let suppressedPhones = new Set<string>();
 
   if (hasAnyPiiCandidates) {
     await lockWorkspaceSuppressionPolicy(tx, args.workspaceId);
     const suppressions = await tx.suppressionRecord.findMany({
       where: {
-        type: { in: ['email', 'domain', 'phone', 'whatsapp'] },
+        type: 'domain',
+        revokedAt: null,
       },
-      select: { type: true, value: true },
+      select: { value: true },
     });
-    suppressedEmails = canonicalizeSuppressionValues(
-      'email',
-      suppressions.filter((r) => r.type === 'email').map((r) => r.value),
-    );
     suppressedDomains = canonicalizeSuppressionValues(
       'domain',
-      suppressions.filter((r) => r.type === 'domain').map((r) => r.value),
+      suppressions.map((r) => r.value),
     );
-    suppressedPhones = new Set<string>([
-      ...canonicalizeSuppressionValues('phone', suppressions.filter((r) => r.type === 'phone').map((r) => r.value)),
-      ...canonicalizeSuppressionValues('whatsapp', suppressions.filter((r) => r.type === 'whatsapp').map((r) => r.value)),
-    ]);
   }
 
   const [{ now: dbNow }] = await tx.$queryRaw<[{ now: Date }]>`SELECT statement_timestamp() AS now`;
@@ -1480,18 +2675,15 @@ export async function prepareDirectoryCardDetailBatch(
     const pageUrl = page?.canonicalUrl || page?.url || record.provenance?.sourceUrl;
     if (!page || !projectionCard || !pageUrl || !args.sourceAllowed(pageUrl)) continue;
 
-    const countryHint = trace.card.address?.country ?? record.country;
-
+    // 单邮箱/电话/WhatsApp 禁联只拦发信和联系，不拦名录卡片暂存收录；仍拦域名级禁联。
     const filteredContacts = (trace.card.contacts ?? []).filter((contact) => {
       if (contact.email) {
         const email = canonicalizeSuppressionValue('email', contact.email);
         const emailDom = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
-        if (!email || suppressedEmails.has(email) || (emailDom !== null && suppressedDomains.has(emailDom))) {
+        if (!email || (emailDom !== null && suppressedDomains.has(emailDom))) {
           return false;
         }
       }
-      const phoneCandidates = contact.phone ? candidateE164Phones(contact.phone, countryHint) : [];
-      if (phoneCandidates.some((ph) => suppressedPhones.has(ph))) return false;
       return true;
     });
 
@@ -1499,10 +2691,8 @@ export async function prepareDirectoryCardDetailBatch(
       if (ch.channel === 'email') {
         const email = canonicalizeSuppressionValue('email', ch.value);
         const emailDom = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
-        return Boolean(email && !suppressedEmails.has(email) && (emailDom === null || !suppressedDomains.has(emailDom)));
+        return Boolean(email && (emailDom === null || !suppressedDomains.has(emailDom)));
       }
-      const phoneCandidates = candidateE164Phones(ch.value, countryHint);
-      if (phoneCandidates.some((ph) => suppressedPhones.has(ph))) return false;
       return true;
     });
 

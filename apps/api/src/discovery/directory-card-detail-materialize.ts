@@ -23,7 +23,6 @@ import {
 import { persistDiscoveredContacts } from './contact-persist';
 import { readDirectoryAddress, type DirectoryAddress } from './directory-address-contract';
 import {
-  candidateE164Phones,
   decryptDirectoryCardContacts,
 } from './directory-card-contacts';
 import { directoryMemberContactAddressEnabled } from './directory-card-evidence';
@@ -549,17 +548,15 @@ export async function materializeCompanyDirectoryCardDetails(
     where: {
       workspaceId: args.workspaceId,
       type: {
-        in: ['domain', 'company_name', 'email', 'phone', 'whatsapp'],
+        in: ['domain', 'company_name'],
       },
+      revokedAt: null,
     },
     select: { type: true, value: true },
   });
-  const companySuppressions = suppressionRows.filter(
-    (row) => row.type === 'domain' || row.type === 'company_name',
-  );
   if (
     company.status === 'SUPPRESSED' ||
-    companyMatchesSuppression(companySuppressions, company)
+    companyMatchesSuppression(suppressionRows, company)
   ) {
     if (company.status !== 'SUPPRESSED') {
       await tx.canonicalCompany.updateMany({
@@ -577,24 +574,10 @@ export async function materializeCompanyDirectoryCardDetails(
     return result;
   }
 
-  const suppressedEmails = canonicalizeSuppressionValues(
-    'email',
-    suppressionRows.filter((row) => row.type === 'email').map((row) => row.value),
-  );
   const suppressedDomains = canonicalizeSuppressionValues(
     'domain',
     suppressionRows.filter((row) => row.type === 'domain').map((row) => row.value),
   );
-  const suppressedPhones = new Set<string>([
-    ...canonicalizeSuppressionValues(
-      'phone',
-      suppressionRows.filter((row) => row.type === 'phone').map((row) => row.value),
-    ),
-    ...canonicalizeSuppressionValues(
-      'whatsapp',
-      suppressionRows.filter((row) => row.type === 'whatsapp').map((row) => row.value),
-    ),
-  ]);
 
   // Load existing channels once per company so directory observations never overwrite
   // source_url belonging to another source_type (e.g. impressum / contact_page / homepage).
@@ -715,11 +698,6 @@ export async function materializeCompanyDirectoryCardDetails(
         detail.contactsCiphertext,
         args.workspaceId,
       );
-      const countryHint =
-        address?.country ??
-        companyCountry ??
-        (typeof payloadRecord.country === 'string' ? payloadRecord.country : undefined);
-
       const contactRecords: ProviderContactRecord[] = [];
       for (const contact of decrypted.contacts) {
         let canonicalEmail: string | undefined;
@@ -730,7 +708,6 @@ export async function materializeCompanyDirectoryCardDetails(
             : null;
           if (
             !normalized ||
-            suppressedEmails.has(normalized) ||
             (emailDomain !== null && suppressedDomains.has(emailDomain))
           ) {
             result.skippedSuppressed += 1;
@@ -740,13 +717,6 @@ export async function materializeCompanyDirectoryCardDetails(
         }
 
         const cleanedPhone = contact.phone ? stripPhoneExtension(contact.phone) : undefined;
-        const phoneCandidates = cleanedPhone
-          ? candidateE164Phones(cleanedPhone, countryHint)
-          : [];
-        if (phoneCandidates.some((phone) => suppressedPhones.has(phone))) {
-          result.skippedSuppressed += 1;
-          continue;
-        }
 
         const roleClassification = contact.title?.trim()
           ? classifyContactBuyingRole(contact.title)
@@ -801,7 +771,7 @@ export async function materializeCompanyDirectoryCardDetails(
           company: { id: company.id, dedupeKey: company.dedupeKey },
           adapterKey: 'directory',
           contacts: contactRecords,
-          suppressedEmails,
+          suppressedEmails: new Set<string>(),
           ...(args.lawfulBasis ? { lawfulBasis: args.lawfulBasis } : {}),
         });
         result.contactsCreated += persisted.created;
@@ -823,10 +793,7 @@ export async function materializeCompanyDirectoryCardDetails(
               'domain',
               email.split('@')[1],
             );
-            if (
-              suppressedEmails.has(email) ||
-              (emailDomain !== null && suppressedDomains.has(emailDomain))
-            ) {
+            if (emailDomain !== null && suppressedDomains.has(emailDomain)) {
               result.skippedSuppressed += 1;
               continue;
             }
@@ -868,11 +835,6 @@ export async function materializeCompanyDirectoryCardDetails(
           } else if (channel.channel === 'phone') {
             const cleanedPhone = cleanDirectoryChannelPhone(channel.value);
             if (!cleanedPhone) continue;
-            const phoneCandidates = candidateE164Phones(cleanedPhone, countryHint);
-            if (phoneCandidates.some((phone) => suppressedPhones.has(phone))) {
-              result.skippedSuppressed += 1;
-              continue;
-            }
             const key = normalizedChannelMapKey('phone', cleanedPhone);
             if (seenChannels.has(key)) continue;
             seenChannels.add(key);

@@ -63,7 +63,7 @@ export async function materializeRawCompanies(
     new Set(restricted.map((row) => row.rawRecordId)),
   );
   const suppressions = await tx.suppressionRecord.findMany({
-    where: { type: { in: ['domain', 'company_name'] } },
+    where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
   });
   const linkedCompanies = new Set<string>();
   const createdCompanies = new Set<string>();

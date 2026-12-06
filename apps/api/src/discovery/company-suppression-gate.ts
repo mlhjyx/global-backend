@@ -53,7 +53,7 @@ export async function companyMayBeMaterialized(
 ): Promise<boolean> {
   await lockWorkspaceSuppressionPolicy(tx, workspaceId);
   const suppressions = await tx.suppressionRecord.findMany({
-    where: { type: { in: ['domain', 'company_name'] } },
+    where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
     select: { type: true, value: true },
   });
   return !companyMatchesSuppression(suppressions, company);
@@ -163,7 +163,7 @@ export async function companyMayUseExternalProcessing(
   }
 
   const suppressions = await tx.suppressionRecord.findMany({
-    where: { type: { in: ['domain', 'company_name'] } },
+    where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
     select: { type: true, value: true },
   });
   if (!companyMatchesSuppression(suppressions, company)) {
@@ -206,7 +206,7 @@ export async function companyMayUseExternalProcessingMany(
     select: { id: true, name: true, domain: true, status: true, attributes: true },
   });
   const suppressions = await tx.suppressionRecord.findMany({
-    where: { type: { in: ['domain', 'company_name'] } },
+    where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
     select: { type: true, value: true },
   });
   const allowed = new Set<string>();
@@ -259,7 +259,7 @@ export async function loadCompanyForSuppressionSafeWrite(
   if (!company) return null;
 
   const suppressions = await tx.suppressionRecord.findMany({
-    where: { type: { in: ['domain', 'company_name', 'email'] } },
+    where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
     select: { type: true, value: true },
   });
   if (company.status === 'SUPPRESSED' || companyMatchesSuppression(suppressions, company)) {
@@ -275,16 +275,11 @@ export async function loadCompanyForSuppressionSafeWrite(
     typeof attributes.contact_email === 'string' ? attributes.contact_email : '',
   );
   const mailboxDomain = mailbox ? canonicalizeSuppressionValue('domain', mailbox.split('@')[1]) : null;
-  const suppressedEmails = canonicalizeSuppressionValues(
-    'email',
-    suppressions.filter((row) => row.type === 'email').map((row) => row.value),
-  );
   const suppressedDomains = canonicalizeSuppressionValues(
     'domain',
     suppressions.filter((row) => row.type === 'domain').map((row) => row.value),
   );
-  const mailboxSuppressed =
-    !!mailbox && (suppressedEmails.has(mailbox) || (!!mailboxDomain && suppressedDomains.has(mailboxDomain)));
+  const mailboxSuppressed = !!mailbox && !!mailboxDomain && suppressedDomains.has(mailboxDomain);
   const base = {
     id: company.id,
     name: company.name,
@@ -329,7 +324,7 @@ export async function contactMayUseExternalProcessing(
   }
 
   const suppressions = await tx.suppressionRecord.findMany({
-    where: { type: { in: ['domain', 'company_name', 'email'] } },
+    where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
     select: { type: true, value: true },
   });
   if (companyMatchesSuppression(suppressions, contact.company)) {
@@ -341,15 +336,11 @@ export async function contactMayUseExternalProcessing(
     const email = canonicalizeSuppressionValue('email', args.email);
     if (!email) return false;
     const emailDomain = canonicalizeSuppressionValue('domain', email.split('@')[1]);
-    const suppressedEmails = canonicalizeSuppressionValues(
-      'email',
-      suppressions.filter((row) => row.type === 'email').map((row) => row.value),
-    );
     const suppressedDomains = canonicalizeSuppressionValues(
       'domain',
       suppressions.filter((row) => row.type === 'domain').map((row) => row.value),
     );
-    if (suppressedEmails.has(email) || (!!emailDomain && suppressedDomains.has(emailDomain))) return false;
+    if (!!emailDomain && suppressedDomains.has(emailDomain)) return false;
   }
   return true;
 }

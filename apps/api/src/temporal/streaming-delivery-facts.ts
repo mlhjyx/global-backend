@@ -4,7 +4,7 @@ import { websiteItemProofKey, type WEBSITE_LIST_FIELDS, type EntityGraphFact } f
 import type { ObjectiveCompanyProfile } from '../discovery/streaming/shared-pool-recall.port';
 import { companyContactObservation, persistCompanyContactPoints } from '../discovery/company-contact-points';
 import { deliveryLabels, streamingWebsiteUrl } from '../discovery/streaming/stored-extraction';
-import { emailOrDomainMatchesSuppression } from '../discovery/suppression-value';
+import { emailDomainMatchesSuppression } from '../discovery/suppression-value';
 import { describeCompanyRole, STREAMING_PROFILE_FIELD } from '../lead/company-profile';
 
 export interface SharedWebsiteFact {
@@ -94,10 +94,10 @@ export async function projectSharedWebsiteFact(
   });
   await persistCompanyContactPoints(tx, { workspaceId, companyId: company.id, seenAt, observation });
   const suppressions = await tx.suppressionRecord.findMany({
-    where: { type: { in: ['email', 'domain'] } }, select: { type: true, value: true },
+    where: { type: 'domain', revokedAt: null }, select: { type: true, value: true },
   });
   const emails = websiteItems('roleEmails', green.roleEmails).filter((email) =>
-    isStrictRoleEmail(email, green.domain) && !emailOrDomainMatchesSuppression(suppressions, email));
+    isStrictRoleEmail(email, green.domain) && !emailDomainMatchesSuppression(suppressions, email));
   const phones = websiteItems('switchboardPhones', green.switchboardPhones).filter((phone) => /^\+?[0-9()/ -]{5,32}$/u.test(phone));
   const base = { workspaceId, companyId: company.id, sourceUrl: url, sourceType: 'homepage', firstSeenAt: seenAt, lastSeenAt: seenAt };
   await tx.companyContactChannel.createMany({ skipDuplicates: true, data: [

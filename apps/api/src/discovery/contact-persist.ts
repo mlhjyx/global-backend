@@ -115,7 +115,7 @@ export async function persistDiscoveredContacts(
   }
 
   const currentSuppressions = await tx.suppressionRecord.findMany({
-    where: { type: { in: ['email', 'domain', 'company_name'] } },
+    where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
     select: { type: true, value: true },
   });
   if (companyMatchesSuppression(currentSuppressions, locked[0])) {
@@ -131,13 +131,6 @@ export async function persistDiscoveredContacts(
       suppressed: true,
     };
   }
-  const effectiveSuppressedEmails = new Set([
-    ...args.suppressedEmails,
-    ...canonicalizeSuppressionValues(
-      'email',
-      currentSuppressions.filter((row) => row.type === 'email').map((row) => row.value),
-    ),
-  ]);
   const suppressedDomains = canonicalizeSuppressionValues(
     'domain',
     currentSuppressions.filter((row) => row.type === 'domain').map((row) => row.value),
@@ -163,7 +156,7 @@ export async function persistDiscoveredContacts(
       continue;
     }
     const emailDomain = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
-    if (email && (effectiveSuppressedEmails.has(email) || (!!emailDomain && suppressedDomains.has(emailDomain)))) {
+    if (email && emailDomain && suppressedDomains.has(emailDomain)) {
       skippedSuppressed += 1;
       continue;
     }
@@ -428,7 +421,7 @@ export async function persistDiscoveredContacts(
       ? canonicalizeSuppressionValue('email', c.inferredEmail) : null;
     const inferredDomain = inferred ? canonicalizeSuppressionValue('domain', inferred.split('@')[1]) : null;
     let storedInference: string | undefined;
-    if (inferred && inferredDomain && !effectiveSuppressedEmails.has(inferred) &&
+    if (inferred && inferredDomain &&
         !suppressedDomains.has(inferredDomain) &&
         !await tx.contactPoint.findFirst({ where: { contactId, type: 'email' }, select: { id: true } })) {
       await upsertObservedContactPoint(tx, {
