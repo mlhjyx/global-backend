@@ -41,6 +41,7 @@ import {
 } from './battle-csv-builder';
 import { loadBattleSellerContext } from './battle-seller-context';
 import { filterReachableCompanyChannels, loadCompanyContactChannels } from '../discovery/company-channels';
+import { loadEmailDerivedNamePendingContactIds } from '../discovery/contact-name-review';
 import type { LeadPackageCompanySignal } from '../signals/enrichment-signal-projection';
 
 /** A week's accepted leads are reviewed by hand; more than this is refused, never truncated. */
@@ -248,7 +249,7 @@ export class WeeklyReportService {
   }
 
   /**
-   * 21 列受审计多通道作战清表（Batch 1.4-C + Batch 1.8A 升级）：
+   * 20 列受审计多通道作战清表（Batch 1.4-C + Batch 1.8A 升级）：
    * 复用与周报完全一致的 DataRights EXPORT 判定留痕、制裁拦截、合成隔离与抑制过滤。
    * `week` 缺省时导出该 ICP 下全部已交付线索（QUALIFIED/CONTACTED/CONVERTED，上限 WEEKLY_REPORT_MAX_LEADS）；
    * 传 `week` 时仅导出该 ISO 周 accept 的线索。
@@ -496,27 +497,7 @@ export class WeeklyReportService {
       orderBy: [{ companyId: 'asc' }, { fullName: 'asc' }],
     });
     const contactIds = battleContacts.map((c) => c.id);
-    const article14Rows =
-      contactIds.length > 0 && typeof (tx as { article14Notice?: { findMany?: unknown } }).article14Notice?.findMany === 'function'
-        ? await tx.article14Notice.findMany({
-            where: { workspaceId, subjectId: { in: contactIds } },
-            select: { subjectId: true, status: true },
-            orderBy: { createdAt: 'desc' },
-          })
-        : [];
-    const article14StatusByContactId = new Map<string, string>();
-    for (const row of article14Rows) {
-      if (!article14StatusByContactId.has(row.subjectId)) {
-        article14StatusByContactId.set(row.subjectId, row.status);
-      }
-    }
-    const activeLia =
-      typeof (tx as { liaRecord?: { findFirst?: unknown } }).liaRecord?.findFirst === 'function'
-        ? await tx.liaRecord.findFirst({
-            where: { workspaceId, status: 'ACTIVE' },
-            select: { id: true },
-          })
-        : null;
+    const derivedPendingContactIds = await loadEmailDerivedNamePendingContactIds(tx, contactIds);
     const judgmentRows =
       companyIds.length > 0 &&
       typeof (tx as { judgmentRecord?: { findMany?: unknown } }).judgmentRecord?.findMany === 'function'
@@ -591,7 +572,14 @@ export class WeeklyReportService {
         return Boolean(email && !facts.suppressedEmails.has(email) && !(domain && facts.suppressedDomains.has(domain)));
       });
       const list = battleDecisionMakers.get(c.companyId) ?? [];
-      list.push({ id: c.id, fullName: c.fullName, title: c.title, department: c.department, points: safePoints });
+      list.push({
+        id: c.id,
+        fullName: c.fullName,
+        nameDerivedPendingReview: derivedPendingContactIds.has(c.id),
+        title: c.title,
+        department: c.department,
+        points: safePoints,
+      });
       battleDecisionMakers.set(c.companyId, list);
     }
 
@@ -601,8 +589,6 @@ export class WeeklyReportService {
       battleDecisionMakers,
       latestJudgmentByCompany,
       signalsByCompany,
-      article14StatusByContactId,
-      hasActiveWorkspaceLia: Boolean(activeLia),
       sellerName: sellerContext.sellerName,
       sellerProductSummary: sellerContext.sellerProductSummary,
       sellerInboundFooter: sellerContext.sellerInboundFooter,
@@ -658,8 +644,6 @@ export class WeeklyReportService {
           draft: facts.draftsByLead.get(lead.id) ?? null,
           judgmentRecord: snapshot.latestJudgmentByCompany.get(company.id) ?? null,
           companySignals: snapshot.signalsByCompany.get(company.id) ?? [],
-          article14StatusByContactId: snapshot.article14StatusByContactId,
-          hasActiveWorkspaceLia: snapshot.hasActiveWorkspaceLia,
           sellerName: snapshot.sellerName,
           sellerProductSummary: snapshot.sellerProductSummary,
           sellerInboundFooter: snapshot.sellerInboundFooter,
@@ -746,12 +730,6 @@ export class WeeklyReportService {
   private async loadFacts(tx: Tx, workspaceId: string, icpId: string, leads: readonly DeliveredLead[]) {
     const companyIds = [...new Set(leads.map((lead) => lead.canonicalCompanyId))];
     // Sequential on purpose: an interactive transaction runs on one connection anyway.
-    // Drafts and historical judgments can name a held contact even when the live roster is filtered.
-    const heldRows = await tx.$queryRaw<{company_id:string}[]>`SELECT DISTINCT cc.company_id FROM canonical_contact cc
-      JOIN deletion_binding_review q ON (cc.workspace_id,cc.id)=(q.workspace_id,q.candidate_id)
-      WHERE cc.workspace_id=${workspaceId}::uuid AND cc.company_id=ANY(${companyIds}::uuid[])
-      AND q.candidate_type='contact' AND q.status IN ('PENDING','ERASE_APPROVED')`;
-    const heldCompanies = new Set(heldRows.map(r=>r.company_id));
     const companies: ReportCompany[] = await tx.canonicalCompany.findMany({
       where: { id: { in: companyIds } },
       select: { id: true, name: true, domain: true, country: true, status: true, attributes: true },
@@ -780,6 +758,7 @@ export class WeeklyReportService {
     const decisionMakerRows = await tx.canonicalContact.findMany({
       where: { companyId: { in: companyIds } },
       select: {
+        id: true,
         companyId: true,
         fullName: true,
         title: true,
@@ -788,6 +767,10 @@ export class WeeklyReportService {
       },
       orderBy: [{ companyId: 'asc' }, { fullName: 'asc' }],
     });
+    const derivedPendingDecisionMakerIds = await loadEmailDerivedNamePendingContactIds(
+      tx,
+      decisionMakerRows.map((contact) => contact.id),
+    );
     const screenings = await tx.sanctionsScreeningResult.findMany({
       where: { canonicalCompanyId: { in: companyIds } },
       select: { canonicalCompanyId: true, status: true, reviewState: true, matches: true },
@@ -847,8 +830,20 @@ export class WeeklyReportService {
         })
         .filter((point): point is { type: string; value: string; status: string } => point !== null);
       const list = decisionMakersByCompany.get(contact.companyId) ?? [];
-      list.push({ fullName: contact.fullName, title: contact.title, department: contact.department, points });
+      list.push({
+        fullName: contact.fullName,
+        nameDerivedPendingReview: derivedPendingDecisionMakerIds.has(contact.id),
+        title: contact.title,
+        department: contact.department,
+        points,
+      });
       decisionMakersByCompany.set(contact.companyId, list);
+    }
+    for (const list of decisionMakersByCompany.values()) {
+      list.sort(
+        (left, right) =>
+          Number(left.nameDerivedPendingReview === true) - Number(right.nameDerivedPendingReview === true),
+      );
     }
     return {
       companies: new Map(companies.map((company) => [company.id, company])),
@@ -875,7 +870,7 @@ export class WeeklyReportService {
       isListed: (company: ReportCompany): boolean => {
         const domain = company.domain ? canonicalizeSuppressionValue('domain', company.domain) : null;
         const name = canonicalizeSuppressionValue('company_name', company.name);
-        return heldCompanies.has(company.id) || (!!domain && suppressedDomains.has(domain)) || (!!name && suppressedNames.has(name));
+        return (!!domain && suppressedDomains.has(domain)) || (!!name && suppressedNames.has(name));
       },
       runCosts: await this.runCosts(tx, workspaceId, icpId, leads),
     };

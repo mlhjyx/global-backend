@@ -180,6 +180,8 @@ export interface ProviderContactRecord {
   externalIds?: { scheme: string; value: string }[];
   /** 该联系人字段许可（写入 field_evidence.license）——身份源须声明署名义务许可（如 CH=OGL-UK-3.0）；缺省回退 'licensed'。 */
   license?: string;
+  /** 派生/待复核身份（如由清晰的 first.last@ 邮箱推出候选人名）：新建联系人时强制标 `identity.review = PENDING`。 */
+  identityReview?: 'PENDING';
 }
 
 /**

@@ -1,4 +1,3 @@
-import { heldContactIds } from '../../compliance/binding-review-holds';
 /**
  * P1-19：存量邮箱再验证的**核心编排**（CLI 与 CONTACT_REVERIFY_SWEEP Schedule 共用）。
  *
@@ -52,7 +51,6 @@ import {
   canonicalizeSuppressionValue,
   companyMatchesSuppression,
 } from '../../discovery/suppression-value';
-import { frozenBinding, contactRowKey } from '../../discovery/contact-freeze';
 import { lockWorkspaceSuppressionPolicy } from '../../discovery/suppression-policy-lock';
 import { scoreEmailPoint } from './verification-policy';
 import type { EmailVerificationProvider } from './email-verification-provider';
@@ -247,7 +245,7 @@ export async function runReverifySweep(input: {
   type SuppressionRow = { workspaceId: string; type: string; value: string };
   const suppressionRows = await prisma.suppressionRecord.findMany({
     where: {
-      type: { in: ['email', 'domain', 'company_name', 'contact_key'] },
+      type: { in: ['email', 'domain', 'company_name'] },
       workspaceId: { in: [...new Set(candidates.map((point) => point.workspaceId))] },
     },
     select: { workspaceId: true, type: true, value: true },
@@ -263,7 +261,6 @@ export async function runReverifySweep(input: {
   ): {
     emails: Set<string>;
     domains: Set<string>;
-    contactKeys: Set<string>;
   } => {
     const canonicalizeAll = (type: string) =>
       new Set(
@@ -275,9 +272,6 @@ export async function runReverifySweep(input: {
     return {
       emails: canonicalizeAll('email'),
       domains: canonicalizeAll('domain'),
-      contactKeys: new Set(
-        rows.filter((row) => row.type === 'contact_key').map((row) => row.value.toLowerCase()),
-      ),
     };
   };
 
@@ -369,11 +363,9 @@ export async function runReverifySweep(input: {
     ): boolean => {
       const companySuppressed =
         company.status === 'SUPPRESSED' || companyMatchesSuppression(rows, company);
-      const personSuppressed = frozenBinding(sets.contactKeys, point.workspaceId, [contactRowKey(point.contact.id)]);
       return (
         !canonicalEmail ||
         companySuppressed ||
-        personSuppressed ||
         sets.emails.has(canonicalEmail) ||
         (!!domain && sets.domains.has(domain))
       );
@@ -430,10 +422,6 @@ export async function runReverifySweep(input: {
       beforeCall: async () => {
         const wait = lastCallAt + minInterval - Date.now();
         if (wait > 0) await sleep(wait);
-        await prisma.$transaction(async tx => {
-          await lockWorkspaceSuppressionPolicy(tx,point.workspaceId);
-          if ((await heldContactIds(tx,point.workspaceId,[point.contact.id])).size) throw new Error('DSR_CONTACT_HELD');
-        });
         lastCallAt = Date.now();
       },
     });
@@ -493,11 +481,11 @@ export async function runReverifySweep(input: {
       const freshRows = await tx.suppressionRecord.findMany({
         where: {
           workspaceId: point.workspaceId,
-          type: { in: ['email', 'domain', 'company_name', 'contact_key'] },
+          type: { in: ['email', 'domain', 'company_name'] },
         },
         select: { type: true, value: true },
       });
-      if ((await heldContactIds(tx,point.workspaceId,[point.contact.id])).size || isSuppressedBy(freshRows, suppressionSets(freshRows))) {
+      if (isSuppressedBy(freshRows, suppressionSets(freshRows))) {
         summary.skippedSuppressed += 1;
         return;
       }

@@ -1,19 +1,34 @@
-const NAMED_ENTITIES: Record<string, string> = {
-  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
-};
+const NAMED_ENTITIES: Readonly<Record<string, string>> = Object.freeze({
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+  commat: '@',
+  period: '.',
+  colon: ':',
+  plus: '+',
+  lowbar: '_',
+  hyphen: '-',
+  dash: '-',
+});
 
-/** HTML 实体解码（`info&#64;acme.de` / `&#105;nfo@…` 是德国 Impressum 常见的防爬编码）。 */
+/**
+ * 单遍 HTML 实体解码（`info&#64;acme.de` / `&#105;nfo&commat;…` / `&#x40;` 是常见防爬编码）。
+ * 单正则单遍替换，避免 `&amp;lt;` 二次反转义。
+ */
 export function decodeHtmlEntities(text: string): string {
-  return text
-    .replace(/&#x([0-9a-f]+);/giu, (match, hex: string) => {
-      const code = Number.parseInt(hex, 16);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
-    })
-    .replace(/&#(\d+);/gu, (match, dec: string) => {
-      const code = Number.parseInt(dec, 10);
-      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : match;
-    })
-    .replace(/&([a-z]+);/giu, (match, name: string) => NAMED_ENTITIES[name.toLowerCase()] ?? match);
+  return text.replace(
+    /&(?:([a-z]+)|#(\d+)|#x([0-9a-f]+));/giu,
+    (match, name?: string, dec?: string, hex?: string) => {
+      if (name) return NAMED_ENTITIES[name.toLowerCase()] ?? match;
+      const code = dec ? Number.parseInt(dec, 10) : hex ? Number.parseInt(hex, 16) : Number.NaN;
+      return Number.isInteger(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : match;
+    },
+  );
 }
 
 /**

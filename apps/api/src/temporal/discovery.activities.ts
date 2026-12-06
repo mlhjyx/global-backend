@@ -8,7 +8,11 @@ import { discoveryControlFailure } from './discovery-control-failure';
 import { encodeDiscoveryStageStop, encodeDiscoveryFitLimit, type DiscoveryStageStop } from './discovery-result-history';
 import { TechnicalTaskLimitExceededError } from '../execution-limits/task-limits';
 import { loadDiscoveryOperationContext } from './customer-command.repository';
-import { withActivityHeartbeat } from './activity-heartbeat';
+import {
+  currentActivityContext,
+  throwIfActivityCancelled,
+  withActivityHeartbeat,
+} from './activity-heartbeat';
 import { resolveDiscoveryCrawlProfile } from '../discovery/discovery-crawl-subject';
 import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import { CUSTOMER_COMMAND_VERSION, type CustomerCommand } from './customer-command';
@@ -64,6 +68,7 @@ import {
   SourceClass,
 } from '../discovery/provider-contract';
 import { materializeRawCompanies } from '../discovery/materialize-raw-companies';
+import { materializeRunDirectoryCardDetails } from '../discovery/directory-card-detail-materialize';
 import {
   assertProductDiscoveryProvenance,
   isProductDiscoveryRawRecord,
@@ -1634,9 +1639,21 @@ export function createDiscoveryActivities(deps: {
       runId: string;
     }): Promise<{ companies: number; suppressed: number }> {
       await requireRun(args);
-      return deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
+      const result = await deps.prisma.withWorkspace(args.workspaceId, async (tx) => {
         return materializeRawCompanies(tx, args);
       }, DISCOVERY_CANONICALIZE_TRANSACTION_OPTIONS);
+      if (directoryMemberContactAddressEnabled()) {
+        const activity = currentActivityContext();
+        await materializeRunDirectoryCardDetails(deps.prisma, {
+          workspaceId: args.workspaceId,
+          runId: args.runId,
+          onCompanySettled: (done, total) => {
+            throwIfActivityCancelled(activity, 'CANONICALIZE_DIRECTORY_DETAIL_CANCELLED');
+            activity?.heartbeat({ stage: 'discovery.canonicalize.directory_card_details', done, total });
+          },
+        });
+      }
+      return result;
     },
 
     /**
@@ -2966,6 +2983,7 @@ export function createDiscoveryActivities(deps: {
               contacts: result.contacts.map((contact) => ({
                 id: contact.id,
                 fullName: contact.fullName,
+                nameDerivedPendingReview: contact.nameDerivedPendingReview,
                 contactPoints: contact.contactPoints.map((point) => ({
                   type: point.type,
                   value: point.value,

@@ -1,4 +1,4 @@
-import { Prisma, type PrismaClient } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import type { PrismaService } from '../../prisma/prisma.service';
 import { personalCleanupObjectKey } from './artifact-cleanup-key';
 import {
@@ -254,74 +254,3 @@ export function personalArtifactCleanupPersistence(
   };
   return Object.freeze(persistence);
 }
-
-export interface PersonalArtifactCleanupEnqueueResult {
-  readonly commandCount: number;
-  readonly sharedHoldCount: number;
-  readonly versionHoldCount: number;
-}
-
-type EnqueueRow = Readonly<{
-  command_count: unknown;
-  shared_hold_count: unknown;
-  version_hold_count: unknown;
-}>;
-
-function count(value: unknown): number {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
-    ? value
-    : invalid();
-}
-
-export class PersonalArtifactCleanupEnqueuer {
-  async enqueue(
-    tx: Prisma.TransactionClient,
-    input: Readonly<{
-      workspaceId: string;
-      deletionRequestId: string;
-    }>,
-  ): Promise<PersonalArtifactCleanupEnqueueResult> {
-    const rows = await tx.$queryRaw<EnqueueRow[]>(Prisma.sql`
-      SELECT * FROM enqueue_workspace_personal_artifact_cleanup_v1(
-        ${input.workspaceId}::uuid, ${input.deletionRequestId}::uuid
-      )
-    `);
-    if (rows.length !== 1 || !rows[0]) return invalid();
-    const result = Object.freeze({
-      commandCount: count(rows[0].command_count),
-      sharedHoldCount: count(rows[0].shared_hold_count),
-      versionHoldCount: count(rows[0].version_hold_count),
-    });
-    if (
-      result.commandCount === 0 &&
-      result.sharedHoldCount === 0 &&
-      result.versionHoldCount === 0
-    ) return result;
-    const existing = await tx.outboxEvent.findFirst({
-      where: {
-        workspaceId: input.workspaceId,
-        eventType: 'PersonalArtifactCleanupRequested',
-        aggregateType: 'DeletionRequest',
-        aggregateId: input.deletionRequestId,
-      },
-      select: { eventId: true },
-    });
-    if (!existing) {
-      await tx.outboxEvent.create({
-        data: {
-          workspaceId: input.workspaceId,
-          eventType: 'PersonalArtifactCleanupRequested',
-          aggregateType: 'DeletionRequest',
-          aggregateId: input.deletionRequestId,
-          privacyClassification: 'RESTRICTED',
-          payload: {
-            deletionRequestId: input.deletionRequestId,
-          } as Prisma.InputJsonValue,
-        },
-      });
-    }
-    return result;
-  }
-}
-
-export type PersonalArtifactCleanupTransaction = PrismaClient;

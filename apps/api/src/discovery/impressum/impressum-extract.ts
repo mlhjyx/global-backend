@@ -3,31 +3,25 @@
  * 每个抽出的邮箱/电话都能在源页上原样（或经公开算法可逆地）找到，无幻觉面。
  *
  * 覆盖形态：
- * - Cloudflare 邮箱混淆（data-cfemail / email-protection）**不还原**：2026-12-03 产品决定，
- *   只计数（{@link countCfObfuscatedEmails}），不解码、不入库；
+ * - Cloudflare 邮箱混淆（`data-cfemail` / `email-protection#<hex>`）与本地文本/HTML 实体混淆：
+ *   统一复用共用反混淆模块 {@link ../email-deobfuscation}（2026-12-07 产品决定）；
  * - schema.org JSON-LD（Organization/contactPoint 的 email/telephone；Person 子树整体跳过——
  *   具名个人的联系方式只走联系人层，公司层闸门与 A4 一致）；
- * - 文本混淆（[at]/(at)/{at}/at + [dot] 等常见形态）；
  * - 电话归一（幂等唯一键需要：+49 (0)89 → +4989；无 + 的按站点国别补全）。
  */
 
 const EMAIL_SHAPE = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/u;
 
 export { decodeHtmlEntities, stripHtml } from '../../adapters/html-visible-text';
-
-// Cloudflare Email Obfuscation 的两种标记：`data-cfemail="<hex>"` 与 `/cdn-cgi/l/email-protection#<hex>`。
-const CF_EMAIL_MARKER_RE = /(?:\bdata-cfemail\s*=\s*["']|\/cdn-cgi\/l\/email-protection#)([0-9a-f]{4,512})/giu;
-
-/**
- * 2026-12-03 产品决定：网站用 Cloudflare Email Obfuscation 混淆的邮箱一律不还原、不入库。
- * 这里只数页面上有几个混淆标记（按密文去重；同一地址的链接和文字可能各算一个），供日志统计。
- * 不解码，也不返回或保存密文。
- */
-export function countCfObfuscatedEmails(html: string): number {
-  const markers = new Set<string>();
-  for (const match of html.slice(0, 3_000_000).matchAll(CF_EMAIL_MARKER_RE)) markers.add(match[1]!.toLowerCase());
-  return markers.size;
-}
+export {
+  decodeCfEmail,
+  decodeObfuscatedEmails,
+  extractCfEmails,
+  extractDeobfuscatedEmailsFromHtml,
+  restoreCfEmailsInText,
+} from '../email-deobfuscation';
+import { decodeHtmlEntities } from '../../adapters/html-visible-text';
+import { decodeObfuscatedEmails, normalizeCandidateEmail } from '../email-deobfuscation';
 
 export interface JsonLdContacts {
   emails: string[];
@@ -65,10 +59,22 @@ function walkJsonLd(node: unknown, emails: Set<string>, phones: Set<string>): vo
   if (!node || typeof node !== 'object') return;
   const obj = node as Record<string, unknown>;
   if (isPersonType(obj['@type'])) return; // 具名人条目（含其 email/telephone）不进公司级结果
-  const email = obj['email'];
-  if (typeof email === 'string') {
-    const value = email.trim().toLowerCase();
-    if (EMAIL_SHAPE.test(value)) emails.add(value);
+  const rawEmail = obj['email'];
+  const emailCandidates =
+    typeof rawEmail === 'string'
+      ? [rawEmail]
+      : Array.isArray(rawEmail)
+        ? rawEmail.filter((item): item is string => typeof item === 'string')
+        : [];
+  for (const candidate of emailCandidates) {
+    const decoded = decodeHtmlEntities(candidate).trim().replace(/^mailto:\s*/iu, '').split(/[?#]/u, 1)[0] ?? '';
+    const value = decoded.trim().toLowerCase();
+    if (EMAIL_SHAPE.test(value)) {
+      const normalized = normalizeCandidateEmail(value);
+      if (normalized) emails.add(normalized);
+    } else {
+      for (const obf of decodeObfuscatedEmails(decoded, 4)) emails.add(obf);
+    }
   }
   const telephone = obj['telephone'];
   if (typeof telephone === 'string' && telephone.trim()) phones.add(telephone.trim());
@@ -76,30 +82,6 @@ function walkJsonLd(node: unknown, emails: Set<string>, phones: Set<string>): vo
     if (key === '@context') continue;
     walkJsonLd(value, emails, phones);
   }
-}
-
-const AT_TOKEN = String.raw`\[at\]|\(at\)|\{at\}|\bat\b|\(ät\)|\[ät\]|\{ät\}|\bät\b`;
-const DOT_TOKEN = String.raw`\[dot\]|\(dot\)|\{dot\}|\bdot\b|\(punkt\)|\[punkt\]|\{punkt\}|\bpunkt\b`;
-// 量词全部有界（local ≤64、label ≤63，RFC 上限）——无界 `+` 在 40k 连续 ASCII 串上是
-// 二次回溯（实测 38s/40k），crawl 文本混入 minified JS 时会白烧 CPU。
-const OBFUSCATED_EMAIL_RE = new RegExp(
-  String.raw`(?<![a-z0-9])[a-z0-9._%+-]{1,64}\s*(?:${AT_TOKEN})\s*[a-z0-9-]{1,63}(?:\s*(?:${DOT_TOKEN})\s*[a-z0-9-]{1,63})+`,
-  'giu',
-);
-const DOT_SPLIT_RE = new RegExp(String.raw`\s*(?:${DOT_TOKEN})\s*`, 'giu');
-
-/** 文本混淆形态解码（`info [at] domain [dot] de` 等）；只认「词 AT 词 DOT tld」三元组，避免误配。 */
-export function decodeObfuscatedEmails(text: string): string[] {
-  const out: string[] = [];
-  for (const match of text.matchAll(OBFUSCATED_EMAIL_RE)) {
-    // 把 AT 记号换成 @、DOT 记号换成 .（记号两侧的空白一并吸收）。
-    const candidate = match[0]
-      .toLowerCase()
-      .replace(new RegExp(String.raw`\s*(?:${AT_TOKEN})\s*`, 'iu'), '@')
-      .replace(DOT_SPLIT_RE, '.');
-    if (EMAIL_SHAPE.test(candidate)) out.push(candidate);
-  }
-  return out;
 }
 
 const DEFAULT_DIAL: Record<'DE' | 'AT' | 'CH', string> = { DE: '49', AT: '43', CH: '41' };

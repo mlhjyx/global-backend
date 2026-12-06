@@ -47,6 +47,7 @@ const SMTP_PROBE_PRODUCER = 'smtp.rcpt_probe' as const;
 export interface RunEmailGuessContact {
   id: string;
   fullName: string;
+  nameDerivedPendingReview?: boolean;
   contactPoints: { type: string; value: string; status: string }[];
 }
 

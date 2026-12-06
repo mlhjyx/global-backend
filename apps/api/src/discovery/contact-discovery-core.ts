@@ -3,7 +3,10 @@ import { ContactSourceClock } from '../execution-limits/contact-source-clock';
 import { isActivityCancelledError } from '../temporal/activity-heartbeat';
 import { L2_CONTACT_SOURCE_TIMEOUT_MS, L2_CONTACT_SOURCE_WALL_MS } from '../execution-limits/execution-envelope';
 import { appendRunEvent } from './run2/run-events';
-import { directoryContactRecords } from './directory-mailbox-evidence';
+import {
+  directoryContactRecords,
+  directoryLegacyMailboxEnabled,
+} from './directory-mailbox-evidence';
 import { isRecruitmentMailbox, isBusinessRoleMailbox } from './contact-classifier';
 import { listContactEvidencePages } from './contact-page-cache';
 import { companyRegistration, inactiveRegisteredCompany } from './streaming/qualification-evidence';
@@ -18,6 +21,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { classifyContactBuyingRole } from '../enrichment/buying-committee';
 import { DiscoveryProviderRegistry } from './provider.registry';
 import { persistDiscoveredContacts } from './contact-persist';
+import { loadEmailDerivedNamePendingContactIds } from './contact-name-review';
 import { assertContactDiscoveryAdapterFanout, assertContactDiscoveryResultBound } from './email-guess-targets';
 import { ContactDiscoveryContext, LawfulBasis, ProviderContactRecord } from './provider-contract';
 import { canonicalizeSuppressionValue, canonicalizeSuppressionValues, companyMatchesSuppression } from './suppression-value';
@@ -41,7 +45,7 @@ import {
 
 const CONTACT_DISCOVERY_RECEIPT_PRODUCERS = Object.freeze([
   'crawl4ai.fetch',
-  // A1：Impressum 页的渲染后 HTML（JSON-LD 取数面）同样产生持久回执。
+  // A1：Impressum 页的渲染后 HTML（JSON-LD/cfemail 取数面）同样产生持久回执。
   'crawl4ai.render',
   'companies_house.search',
   'inpi_rne.search',
@@ -250,7 +254,15 @@ export async function readAndAuditContactDiscovery(
     lawfulBasisRef: input.lawfulBasis.ref ?? null,
     correlationId: input.audit.correlationId ?? null,
   });
-  return contacts.filter(contact => !isPlaceholderContact(contact));
+  const visibleContacts = contacts.filter(contact => !isPlaceholderContact(contact));
+  const derivedPendingIds = await loadEmailDerivedNamePendingContactIds(
+    tx,
+    visibleContacts.map(contact => contact.id),
+  );
+  return visibleContacts.map(contact => ({
+    ...contact,
+    nameDerivedPendingReview: derivedPendingIds.has(contact.id),
+  }));
 }
 
 /**
@@ -624,7 +636,7 @@ async function discoverCompanyContacts(
           readback: async () => null,
         });
       }
-      if (domain && directoryDomainHasMx && directoryPages.length && !suppressed) {
+      if (directoryLegacyMailboxEnabled() && domain && directoryDomainHasMx && directoryPages.length && !suppressed) {
         const admitted = await listContactEvidencePages(tx, input.workspaceId, loaded.company.id, domain);
         const current = directoryPages.filter(page => admitted.directoryPages.includes(page.url));
         const records = current.length ? await directoryContactRecords(tx, input.workspaceId, { ...loaded.company, domain }, current, websiteSamples) : [];

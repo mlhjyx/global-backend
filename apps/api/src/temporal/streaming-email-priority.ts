@@ -8,7 +8,7 @@ interface VerificationCandidate {
   value: string;
   confidence: number | null;
   emailType: string | null;
-  contact: { fullName: string; title: string | null };
+  contact: { fullName: string; title: string | null; nameDerivedPendingReview?: boolean };
 }
 
 /** Input order breaks ties (creation time, then ID). A guess never receives a website vote. */
@@ -20,14 +20,16 @@ export function prioritizeVerificationEmails<T extends VerificationCandidate>(po
     if (isRecruitmentMailbox(point.value)) continue;
     const role = isBusinessRoleMailbox(point.value) ||
       (point.emailType !== null && point.emailType !== 'other' && point.emailType !== 'personal');
+    const derivedPending = point.contact.nameDerivedPendingReview === true;
     const named = !role && point.contact.fullName.trim() && !isPlaceholderContact(point.contact);
     if (point.sourceType !== 'pattern_guess') {
       if (named && (point.emailType === 'personal' ||
-          inferEmailPattern([{ fullName: point.contact.fullName, email: point.value }]))) published.push(point);
+          point.sourceType === 'directory' ||
+          (!derivedPending && inferEmailPattern([{ fullName: point.contact.fullName, email: point.value }])))) published.push(point);
       else if (role) roles.push(point);
       continue;
     }
-    if (!named) continue;
+    if (!named || derivedPending) continue;
     const pattern = inferEmailPattern([{ fullName: point.contact.fullName, email: point.value }]);
     if (!pattern) continue;
     const candidates = formats.get(pattern.pattern) ?? new Map<string, T>();
@@ -35,9 +37,13 @@ export function prioritizeVerificationEmails<T extends VerificationCandidate>(po
     if (!prior || (point.confidence ?? 0) > (prior.confidence ?? 0)) candidates.set(point.contactId, point);
     formats.set(pattern.pattern, candidates);
   }
-  const observed = [...new Map([...samples, ...published.map(point => ({
-    fullName: point.contact.fullName, email: point.value,
-  }))].map(sample => [sample.email.toLowerCase(), sample])).values()];
+  // 邮箱反推的待核姓名不得作为独立样本参与公司邮箱格式投票（避免自证循环）。
+  const observed = [...new Map([
+    ...samples,
+    ...published
+      .filter(point => point.contact.nameDerivedPendingReview !== true)
+      .map(point => ({ fullName: point.contact.fullName, email: point.value })),
+  ].map(sample => [sample.email.toLowerCase(), sample])).values()];
   const learned = inferEmailPattern(observed, { requireUnique: true });
   // Repeating a guess for more people is not independent evidence of its format.
   const best = learned ? formats.get(learned.pattern)

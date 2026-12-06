@@ -62,8 +62,7 @@ import type { ContactDiscoveryContext } from '../provider-contract';
 import { linkedCompanyPdfs, officialContactPage } from './official-contact-page';
 import { isCompanyWebsitePageUrl, isStrictContactPageUrl, rankLegalPageLinks, legalPageCandidates } from '../impressum/find-legal-pages';
 import { collectCompanyChannels, type ImpressumPage } from '../impressum/collect-company-channels';
-import { countCfObfuscatedEmails, stripHtml } from '../impressum/impressum-extract';
-import { cfRenderEmailGuard, hasEmailAddressToken } from '../impressum/cf-render-email-guard';
+import { stripHtml } from '../impressum/impressum-extract';
 import { isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import { cleanEmail } from '../../acquisition/clean';
 import { canonicalizeSuppressionValue } from '../suppression-value';
@@ -683,21 +682,6 @@ export class PublicWebDiscoveryProvider
       }
     }
     const missing = new Set<string>();
-    // Cloudflare-obfuscated addresses are not decoded (product decision 2026-12-03); count markers for the log only.
-    let cfObfuscatedEmails = 0;
-    // C1b: the renderer runs Cloudflare's own decoder. Rendered pages keep only addresses the raw
-    // page (same URL, plain HTTP) already showed in plain form; the rest are withheld and counted.
-    const rawHtmlByUrl = new Map<string, string>();
-    const withheldRenderedEmails = new Set<string>();
-    let renderedWithoutRawBaseline = 0;
-    const guardRendered = (baselineUrl: string, html: string): string => {
-      const raw = rawHtmlByUrl.get(baselineUrl);
-      if (raw === undefined) {
-        if (hasEmailAddressToken(html)) renderedWithoutRawBaseline += 1;
-        return html;
-      }
-      return cfRenderEmailGuard(raw)?.apply(html, withheldRenderedEmails) ?? html;
-    };
     const readOfficial = async (url: string) => {
       try {
         const { data } = await this.deps.broker!.invoke<HttpGetInput, HttpGetOutput>('http.get',
@@ -705,9 +689,6 @@ export class PublicWebDiscoveryProvider
         if (data.blocked || data.status === 404 || data.status === 410) missing.add(url);
         if (data.ok && !data.blocked && data.finalUrl && isCompanyWebsitePageUrl(data.finalUrl, company.domain!) &&
             /<(?:html|body|head|!doctype)\b/iu.test(data.text)) {
-          cfObfuscatedEmails += countCfObfuscatedEmails(data.text);
-          rawHtmlByUrl.set(url, data.text);
-          if (!rawHtmlByUrl.has(data.finalUrl)) rawHtmlByUrl.set(data.finalUrl, data.text);
           const page = officialContactPage(data.text, data.finalUrl, company.domain!);
           for (const link of page.links) observedLinks.add(link);
           return page;
@@ -772,7 +753,7 @@ export class PublicWebDiscoveryProvider
           if (rendered.data.robotsBlocked || isCrawl4aiRenderEmptyHtml(rendered.data.html)) {
             throw new Error('render unavailable');
           }
-          const renderedHtml = guardRendered(candidate.url, rendered.data.html);
+          const renderedHtml = rendered.data.html;
           let html = renderedHtml.slice(0, 300_000);
           let text = stripHtml(renderedHtml).slice(0, 40_000);
           let usedUrl = candidate.url;
@@ -794,11 +775,10 @@ export class PublicWebDiscoveryProvider
             try {
               const alt = await render(toggled);
               if (!alt.data.robotsBlocked && !isCrawl4aiRenderEmptyHtml(alt.data.html)) {
-                if (stripHtml(alt.data.html).slice(0, 40_000).length > text.length) {
-                  // The slash variant is the same page; its raw baseline is the candidate's.
-                  const altHtml = guardRendered(rawHtmlByUrl.has(toggled) ? toggled : candidate.url, alt.data.html);
-                  text = stripHtml(altHtml).slice(0, 40_000);
-                  html = altHtml.slice(0, 300_000);
+                const altText = stripHtml(alt.data.html).slice(0, 40_000);
+                if (altText.length > text.length) {
+                  text = altText;
+                  html = alt.data.html.slice(0, 300_000);
                   usedUrl = toggled;
                 }
               }
@@ -806,7 +786,6 @@ export class PublicWebDiscoveryProvider
               if (isExecutionControlError(altError)) throw altError;
             }
           }
-          cfObfuscatedEmails += countCfObfuscatedEmails(html);
           pages.push({ url: usedUrl, text, html });
           channelPages.push({ url: usedUrl, kind: candidate.kind, html, text });
         } catch (error) {
@@ -851,11 +830,6 @@ export class PublicWebDiscoveryProvider
       companyName: company.name,
       pages: [...channelPages, ...(pages[0] ? [{ ...pages[0], kind: 'about' as const }] : [])],
     });
-    if (cfObfuscatedEmails || withheldRenderedEmails.size || renderedWithoutRawBaseline) {
-      this.log(`${company.domain}: ${cfObfuscatedEmails} Cloudflare-obfuscated email marker(s) left undecoded; ` +
-        `${withheldRenderedEmails.size} rendered-only address(es) withheld; ` +
-        `${renderedWithoutRawBaseline} rendered page(s) with addresses but no raw baseline`);
-    }
     return {
       directoryEvidence,
       contacts: buildPublicContacts(company.domain, [...emails.values()]),

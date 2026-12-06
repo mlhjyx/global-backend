@@ -148,7 +148,8 @@ export async function probeGuessedPeoplePageHttpFirst(
       }
       const visible = stripHtmlToVisibleText(html);
       if (visible.length >= httpFirstMinChars()) {
-        const mailto = websiteHtmlEmailLinks(html).join('\n');
+        const host = new URL(res.data.finalUrl).hostname.replace(/^www\./iu, '');
+        const mailto = websiteHtmlEmailLinks(html, host).join('\n');
         const text = mailto ? `${visible.slice(0, 28_000)}\n\n${mailto}` : visible.slice(0, 30_000);
         return { kind: 'text', text };
       }
