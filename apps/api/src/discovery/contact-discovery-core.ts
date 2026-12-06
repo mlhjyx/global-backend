@@ -21,6 +21,7 @@ import { PrismaService } from '../prisma/prisma.service';
 import { classifyContactBuyingRole } from '../enrichment/buying-committee';
 import { DiscoveryProviderRegistry } from './provider.registry';
 import { persistDiscoveredContacts } from './contact-persist';
+import { loadEmailDerivedNamePendingContactIds } from './contact-name-review';
 import { assertContactDiscoveryAdapterFanout, assertContactDiscoveryResultBound } from './email-guess-targets';
 import { ContactDiscoveryContext, LawfulBasis, ProviderContactRecord } from './provider-contract';
 import { canonicalizeSuppressionValue, canonicalizeSuppressionValues, companyMatchesSuppression } from './suppression-value';
@@ -253,7 +254,15 @@ export async function readAndAuditContactDiscovery(
     lawfulBasisRef: input.lawfulBasis.ref ?? null,
     correlationId: input.audit.correlationId ?? null,
   });
-  return contacts.filter(contact => !isPlaceholderContact(contact));
+  const visibleContacts = contacts.filter(contact => !isPlaceholderContact(contact));
+  const derivedPendingIds = await loadEmailDerivedNamePendingContactIds(
+    tx,
+    visibleContacts.map(contact => contact.id),
+  );
+  return visibleContacts.map(contact => ({
+    ...contact,
+    nameDerivedPendingReview: derivedPendingIds.has(contact.id),
+  }));
 }
 
 /**

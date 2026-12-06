@@ -7,6 +7,7 @@
  */
 import type { Prisma } from '@prisma/client';
 import { classifyContactEmail } from '../discovery/contact-classifier';
+import { formatDisplayContactName } from '../discovery/contact-name-review';
 import { resolveCompanyJurisdiction } from '../discovery/jurisdiction-resolver';
 import {
   buildForwardableBlurb,
@@ -44,6 +45,8 @@ export interface BattleContactPoint {
 export interface BattleDecisionMaker {
   readonly id?: string;
   readonly fullName: string;
+  /** 为 true 时表示 fullName 由邮箱推测、待核实，不当真名用于称呼或分级，展示需标「推测·待核」。 */
+  readonly nameDerivedPendingReview?: boolean;
   readonly title: string | null;
   readonly department: string | null;
   readonly points: readonly BattleContactPoint[];
@@ -469,12 +472,15 @@ function cleanLinkedInFragment(raw: string): string {
 
 function buildValidatedLinkedInNote(args: {
   firstName: string;
+  nameDerivedPendingReview?: boolean;
   companyName: string;
   sellerValueProp: string;
   commonGroundHook: string | null;
 }): string | null {
   const playbook = buildLinkedInCoPilotPlaybook({
-    firstName: args.firstName,
+    firstName: args.nameDerivedPendingReview ? '' : args.firstName,
+    nameDerivedPendingReview: args.nameDerivedPendingReview,
+    language: 'en',
     companyName: args.companyName,
     sellerValueProp: args.sellerValueProp,
     commonGroundHook: args.commonGroundHook,
@@ -487,7 +493,9 @@ function buildValidatedLinkedInNote(args: {
   const safeProp = cleanLinkedInFragment(args.sellerValueProp) || DEFAULT_PRODUCT_BY_LANGUAGE.en;
   const fallback = cleanLinkedInFragment(
     buildLinkedInCoPilotPlaybook({
-      firstName: cleanLinkedInFragment(args.firstName) || 'there',
+      firstName: args.nameDerivedPendingReview ? '' : cleanLinkedInFragment(args.firstName),
+      nameDerivedPendingReview: args.nameDerivedPendingReview,
+      language: 'en',
       companyName: cleanLinkedInFragment(args.companyName) || 'your company',
       sellerValueProp: safeProp,
     }).templates.differentiated_cold,
@@ -528,11 +536,15 @@ function buildBattleOutreachCopy(args: {
   );
   // #96-1：按语种映射部门称呼（零汉字），绝不把中文 track.label 写进外语信。
   const targetDepartmentLabel = localizedDepartmentLabel(track.track, language);
-  const firstName = leadContact?.fullName?.trim().split(/\s+/u)[0] ?? '';
+  const nameDerivedPendingReview = leadContact?.nameDerivedPendingReview === true;
+  const firstName = nameDerivedPendingReview
+    ? ''
+    : (leadContact?.fullName?.trim().split(/\s+/u)[0] ?? '');
   const linkedinNote =
-    contactLinkedin && firstName
+    contactLinkedin && (firstName || nameDerivedPendingReview)
       ? buildValidatedLinkedInNote({
           firstName,
+          nameDerivedPendingReview,
           companyName: input.company.name,
           sellerValueProp: linkedinValueProp,
           commonGroundHook,
@@ -633,6 +645,7 @@ export function buildBattleCsvRow(input: BattleRowBuildInput): BattleCsvRow {
   const channelTier = classifyContactChannelTier({
     // 仅当 chosenEmail 确属具名联系人个人邮箱时按具名直邮分级，避免把公司回退 other 箱误抬为 B 级个人直邮。
     fullName: channels.isContactOwnedEmail ? (leadContact?.fullName ?? null) : null,
+    nameDerivedPendingReview: leadContact?.nameDerivedPendingReview === true,
     title: leadContact?.title ?? null,
     email: channels.chosenEmail,
     emailVerificationState: channels.chosenVerificationState,
@@ -688,7 +701,9 @@ export function buildBattleCsvRow(input: BattleRowBuildInput): BattleCsvRow {
     fitScore: lead.totalScore,
     evidenceSummary: summarizeEvidence(lead, company, input.judgmentRecord),
     channelTier,
-    contactName: leadContact?.fullName ?? null,
+    contactName: leadContact
+      ? formatDisplayContactName(leadContact.fullName, leadContact.nameDerivedPendingReview)
+      : null,
     contactTitle: leadContact?.title ?? null,
     committeeTrack: track.label,
     contactEmail: channels.chosenEmail,

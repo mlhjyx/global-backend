@@ -38,6 +38,7 @@ import { loadSanctionsReview, lockSanctionsReview, reviewStateForScreen } from '
 import { loadLeadPackageSanctions } from './lead-package-sanctions';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import { frozenBinding, contactRowKey } from '../discovery/contact-freeze';
+import { loadEmailDerivedNamePendingContactIds } from '../discovery/contact-name-review';
 import { isSyntheticDiscoveryProvenance } from '../discovery/evidence-license';
 import { collectProductReadPage } from '../discovery/product-read-pagination';
 import { isLeadScored, leadQueueBasis, summarizeLeadQueues, withQueueBasis } from './lead-queue-basis';
@@ -241,7 +242,19 @@ export class LeadService {
       if (company) {
         await this.assertProductProvenance(tx, [company.id, ...company.contacts.map((contact) => contact.id)]);
       }
-      return { ...lead, company };
+      const derivedPendingIds = company
+        ? await loadEmailDerivedNamePendingContactIds(tx, company.contacts.map((contact) => contact.id))
+        : new Set<string>();
+      const companyWithReviewFlags = company
+        ? {
+            ...company,
+            contacts: company.contacts.map((contact) => ({
+              ...contact,
+              nameDerivedPendingReview: derivedPendingIds.has(contact.id),
+            })),
+          }
+        : null;
+      return { ...lead, company: companyWithReviewFlags };
     });
   }
 

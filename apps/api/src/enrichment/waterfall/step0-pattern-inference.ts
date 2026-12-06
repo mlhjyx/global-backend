@@ -16,6 +16,7 @@ import {
   resolveEmailVerificationPolicy,
 } from '../../discovery/compliance/email-verification-gate';
 import { isPlaceholderContact } from '../../discovery/providers/contact-quality-filter';
+import { loadEmailDerivedNamePendingContactIds } from '../../discovery/contact-name-review';
 import { classifyContactEmail, isBusinessRoleMailbox, isRecruitmentMailbox, type ContactEmailType } from '../../discovery/contact-classifier';
 import {
   buildVerificationRequestHash,
@@ -252,12 +253,19 @@ export async function loadKnownCompanyEmailSamples(
     },
     select: {
       value: true,
-      contact: { select: { fullName: true, title: true, company: { select: { domain: true } } } },
+      contact: { select: { id: true, fullName: true, title: true, company: { select: { domain: true } } } },
     },
     take: 20,
   });
+  const derivedPendingIds = await loadEmailDerivedNamePendingContactIds(
+    tx,
+    rows
+      .map((row) => row.contact?.id)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0),
+  );
   const samples: KnownEmailSample[] = [];
   for (const row of rows) {
+    if (row.contact?.id && derivedPendingIds.has(row.contact.id)) continue;
     const email = typeof row.value === 'string' ? row.value.trim().toLowerCase() : '';
     const fullName = typeof row.contact?.fullName === 'string' ? row.contact.fullName.trim() : '';
     const domain = canonicalizeSuppressionValue('domain', row.contact.company.domain ?? '');

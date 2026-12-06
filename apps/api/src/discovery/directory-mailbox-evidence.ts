@@ -3,6 +3,7 @@ import { normalizeCompanyName } from './identity';
 import { foldRoleText } from './providers/social-role-lexicon';
 import { isPlaceholderContact } from './providers/contact-quality-filter';
 import { isBusinessRoleMailbox, isRecruitmentMailbox } from './contact-classifier';
+import { loadEmailDerivedNamePendingContactIds } from './contact-name-review';
 import { cleanEmail } from '../acquisition/clean';
 import { personNameParts } from '../enrichment/finders/email-enrichment-provider';
 import { inferEmailPattern, type KnownEmailSample } from './email-format-learning';
@@ -13,7 +14,13 @@ import type { ProviderContactRecord } from './provider-contract';
 
 type DirectoryPage = { url: string; text: string };
 interface Entry { company: string; fullName: string; email: string; sourceUrl: string }
-interface Person { id: string; fullName: string; title: string | null; contactPoints: { value: string }[] }
+interface Person {
+  id: string;
+  fullName: string;
+  nameDerivedPendingReview?: boolean;
+  title: string | null;
+  contactPoints: { value: string }[];
+}
 interface Company { name: string; domain: string }
 const emailToken = /[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/giu;
 const fold = (s: string) => foldRoleText(s).trim();
@@ -52,7 +59,9 @@ export function directoryMailboxEntries(page: DirectoryPage, company: Company, r
       : block;
     if (!contactLine) continue;
     const normalized = ' ' + fold(contactLine.replace(emailToken, ' ')) + ' ';
-    const matches = roster.filter(person => normalized.includes(' ' + fold(person.fullName) + ' '));
+    const matches = roster.filter(
+      person => person.nameDerivedPendingReview !== true && normalized.includes(' ' + fold(person.fullName) + ' '),
+    );
     if (matches.length === 1) entries.push({ company: listedCompany, fullName: matches[0]!.fullName, email: emails[0]!, sourceUrl: page.url });
   }
   return entries;
@@ -70,7 +79,7 @@ export function qualifyDirectoryMailbox(entry: Entry, company: Company, roster: 
       !personNameParts(entry.fullName) || !inferEmailPattern([{ fullName: entry.fullName, email: email.value }])) return null;
   const matches = roster.filter(p => fold(p.fullName) === fold(entry.fullName));
   const person = matches[0];
-  if (matches.length !== 1 || !person || isPlaceholderContact(person) ||
+  if (matches.length !== 1 || !person || person.nameDerivedPendingReview === true || isPlaceholderContact(person) ||
       person.contactPoints.some(p => p.value !== email.value) ||
       roster.some(other => other.id !== person.id && other.contactPoints.some(p => p.value === email.value))) return null;
   return { fullName: person.fullName, email: email.value, sourceUrl: entry.sourceUrl, contactId: person.id };
@@ -92,7 +101,7 @@ export function directoryMailboxCandidates(company: Company, roster: Person[], s
   const known = new Set(roster.flatMap(p => p.contactPoints.map(pt => pt.value)));
   const guesses = new Map<string, ProviderContactRecord | null>();
   for (const p of roster) {
-    if (isPlaceholderContact(p) || !personNameParts(p.fullName) || p.contactPoints.length || unique.some(s => s.contactId === p.id)) continue;
+    if (p.nameDerivedPendingReview === true || isPlaceholderContact(p) || !personNameParts(p.fullName) || p.contactPoints.length || unique.some(s => s.contactId === p.id)) continue;
     const email = inferWebsiteMailbox(p.fullName, company.domain, [...unique, ...website]);
     if (!email || known.has(email)) continue;
     guesses.set(email, guesses.has(email) ? null : { externalId: p.id, expectedContactId: p.id, fullName: p.fullName, inferredEmail: email });
@@ -163,12 +172,20 @@ export async function companyHasMaterializedDirectoryCardDetail(
 
 export async function directoryContactRecords(tx: Prisma.TransactionClient, workspaceId: string, company: Company & { id: string },
   pages: DirectoryPage[], website: KnownEmailSample[]) {
-  const roster = await tx.canonicalContact.findMany({
+  const rawRoster = await tx.canonicalContact.findMany({
     where: { workspaceId, companyId: company.id }, orderBy: { id: 'asc' }, take: 201,
     select: { id: true, fullName: true, title: true, contactPoints: { where: { type: 'email' }, select: { value: true } } },
   });
   // An incomplete roster cannot rule out a name/address collision.
-  if (roster.length > 200) return [];
+  if (rawRoster.length > 200) return [];
+  const derivedPendingIds = await loadEmailDerivedNamePendingContactIds(
+    tx,
+    rawRoster.map(person => person.id),
+  );
+  const roster: Person[] = rawRoster.map(person => ({
+    ...person,
+    nameDerivedPendingReview: derivedPendingIds.has(person.id),
+  }));
   const seeds: Seed[] = [];
   const admittedPages = new Set(pages.map(page => page.url));
   for (const page of pages) {

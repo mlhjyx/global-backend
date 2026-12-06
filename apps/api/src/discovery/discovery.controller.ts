@@ -275,11 +275,46 @@ class GuessEmailsDto {
   maxProbe?: number;
 }
 
+/** 联系人条目（追加可选 nameDerivedPendingReview 标识，保持非破坏兼容）。 */
+const CANONICAL_CONTACT_SCHEMA = {
+  type: 'object',
+  additionalProperties: true,
+  description: 'CanonicalContact（联系人 + 联系方式 + 推测姓名待核标识）',
+  properties: {
+    id: { type: 'string', format: 'uuid' },
+    fullName: { type: 'string' },
+    nameDerivedPendingReview: {
+      type: 'boolean',
+      description:
+        '为 true 表示该联系人姓名由邮箱本地部分推测、尚待核实（field_evidence.identity.review 为 PENDING + EMAIL_DERIVED_NAME），核实前不当真名用；AMBIGUOUS / UNBOUND 或核实解除后为 false。',
+    },
+  },
+};
+
 /** 归一后公司行；字段级结构化 DTO 待实体解析最小版（ADR-007）定型。 */
 const CANONICAL_COMPANY_SCHEMA = {
   type: 'object',
   additionalProperties: true,
   description: 'CanonicalCompany（归一视图 + 联系人 + 字段级 Evidence）',
+};
+
+/** 公司详情响应：在保持 additionalProperties:true 兼容前提下显式声明 contacts[].nameDerivedPendingReview。 */
+const CANONICAL_COMPANY_DETAIL_SCHEMA = {
+  type: 'object',
+  additionalProperties: true,
+  description: 'CanonicalCompany（归一视图 + 联系人 + 字段级 Evidence）',
+  properties: {
+    company: {
+      type: 'object',
+      additionalProperties: true,
+      properties: {
+        contacts: {
+          type: 'array',
+          items: CANONICAL_CONTACT_SCHEMA,
+        },
+      },
+    },
+  },
 };
 
 /** M0②（Run 2.0）：gain-saas 任务归因（AcquisitionTask/TaskRun 的引擎侧引用）。 */
@@ -560,7 +595,7 @@ export class DiscoveryController {
   @RequireScopes('acquisition:read', 'contact-discovery:read')
   @ApiOperation({ summary: '公司详情：canonical 视图 + 联系人 + 字段级 Evidence（每个字段值的来源）',
   })
-  @ApiEnvelope(CANONICAL_COMPANY_SCHEMA)
+  @ApiEnvelope(CANONICAL_COMPANY_DETAIL_SCHEMA)
   async getCompany(@Ctx() ctx: RequestContext, @Param('id', ParseUUIDPipe) id: string) {
     return envelope(await this.discovery.getCanonicalCompany(ctx, id));
   }
@@ -585,7 +620,16 @@ export class DiscoveryController {
       'Required for execution. An absent body is rejected before authority consumption with CONTACT_DISCOVERY_LAWFUL_BASIS_REQUIRED.',
   })
   @ApiEnvelope(
-    { type: 'object', additionalProperties: true, description: '联系人发现结果（新建联系人/联系点计数）',
+    {
+      type: 'object',
+      additionalProperties: true,
+      description: '联系人发现结果（新建联系人/联系点计数）',
+      properties: {
+        contacts: {
+          type: 'array',
+          items: CANONICAL_CONTACT_SCHEMA,
+        },
+      },
     },
     { status: 201 },
   )
