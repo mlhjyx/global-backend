@@ -103,6 +103,54 @@
       "expiresAt": "2027-01-31",
       "reason": "无 workspace_id、RLS 开且有策略（非 workspace 键的租户表）"
     },
+    "patent.assignee_dict": {
+      "class": "platform_table",
+      "owner": "backend-platform",
+      "expiresAt": "2027-01-31",
+      "reason": "平台级 CC BY 4.0 专利申请人多语种归一与壳穿透字典（UNLOGGED，无 workspace_id；含自然人申请人姓名与国别并经 entity_kind/is_natural_person 显式标记，负责人已接受，app_user 仅 SELECT）"
+    },
+    "patent.benchmark_anchor": {
+      "class": "platform_table",
+      "owner": "backend-platform",
+      "expiresAt": "2027-01-31",
+      "reason": "平台级 CC BY 4.0 标杆零部件品牌 2017-2021 专利被引锚点简表（UNLOGGED，无 workspace_id；含申请人姓名与国别并经 has_natural_person_assignee 标记，负责人已接受，app_user 仅 SELECT）"
+    },
+    "patent.citation_edge": {
+      "class": "platform_table",
+      "owner": "backend-platform",
+      "expiresAt": "2027-01-31",
+      "reason": "平台级 CC BY 4.0 专利前后向引证关系边表（UNLOGGED，无 workspace_id，仅存公开号与引证分类，app_user 仅 SELECT）"
+    },
+    "patent.data_generation": {
+      "class": "platform_table",
+      "owner": "backend-platform",
+      "expiresAt": "2027-01-31",
+      "reason": "平台级专利本地子集单行发布哨兵表（UNLOGGED，无 workspace_id，随数据表同事务发布、崩溃恢复一并清空，app_user 仅 SELECT）"
+    },
+    "patent.publication": {
+      "class": "platform_table",
+      "owner": "backend-platform",
+      "expiresAt": "2027-01-31",
+      "reason": "平台级 CC BY 4.0 专利著录项与 500 字截断摘要主表（UNLOGGED，无 workspace_id、无住址；含自然人申请人姓名与国别并经 has_natural_person_assignee 标记，负责人已接受，app_user 仅 SELECT）"
+    },
+    "patent.publication_assignee": {
+      "class": "platform_table",
+      "owner": "backend-platform",
+      "expiresAt": "2027-01-31",
+      "reason": "平台级 CC BY 4.0 专利文献与申请人关联表（UNLOGGED，无 workspace_id；含自然人申请人姓名与国别并经 is_natural_person 标记，负责人已接受，app_user 仅 SELECT）"
+    },
+    "patent.publication_inventor": {
+      "class": "platform_table",
+      "owner": "backend-platform",
+      "expiresAt": "2027-01-31",
+      "reason": "平台级 CC BY 4.0 专利文献发明人表（UNLOGGED，无 workspace_id、无住址；存发明人姓名与国别且固定 is_natural_person=true 标记供定位删除，负责人已接受，app_user 仅 SELECT）"
+    },
+    "patent.sync_run": {
+      "class": "platform_table",
+      "owner": "backend-platform",
+      "expiresAt": "2027-01-31",
+      "reason": "平台级专利抽取 BigQuery 字节控费审计与重建心跳账本表（LOGGED，无 workspace_id，executed_by 限机器标识，app_user 仅 SELECT）"
+    },
     "patent_cache_refresh_audit": {
       "class": "platform_table",
       "owner": "backend-platform",

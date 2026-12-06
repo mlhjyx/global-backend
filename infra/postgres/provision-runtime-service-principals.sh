@@ -42,6 +42,8 @@ const forbidden = new Set([
   "runtime_platform_worker_login",
   "site_build_provider_wire",
   "execution_budget_platform_writer",
+  "platform_writer",
+  "patent_import_writer",
   "runtime_outbox_relay_worker",
   "runtime_memory_outbox_reader",
   "runtime_customer_worker_ops",

@@ -26,7 +26,7 @@ for login in "${logins[@]}"; do
   if [[ ! "${login}" =~ ^[a-z][a-z0-9_]{2,62}$ ]] ||
     [[ "${login}" == "app_user" || "${login}" == "global" ||
        "${login}" == "runtime_platform_worker" || "${login}" == "runtime_platform_worker_login" ||
-       "${login}" == "site_build_provider_wire" ]]; then
+       "${login}" == "site_build_provider_wire" || "${login}" == "patent_import_writer" ]]; then
     echo "runtime lease login names must be distinct bounded service principals" >&2
     exit 1
   fi
