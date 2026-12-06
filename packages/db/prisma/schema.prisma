@@ -1314,7 +1314,7 @@ model PatentLookupRequest {
   country          String    @default("") @map("country") // alpha-2 或 ''
   anchor           String    @map("anchor") // assigneeLikeAnchor 产物（%TOKEN%）——刷新 SQL 的 LIKE 谓词
   sampleName       String    @map("sample_name") // 触发时公司原名（诊断/证据）
-  status           String    @default("PENDING") @map("status") // PENDING | CACHED | EMPTY
+  status           String    @default("PENDING") @map("status") // PENDING | CACHED | EMPTY | ARCHIVED_LEGACY
   firstRequestedAt DateTime  @default(now()) @map("first_requested_at")
   lastRequestedAt  DateTime  @default(now()) @map("last_requested_at")
   refreshedAt      DateTime? @map("refreshed_at")
