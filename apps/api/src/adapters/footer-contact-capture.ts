@@ -17,6 +17,11 @@
  */
 import { parseHTML } from 'linkedom';
 import { classifyContactEmail } from '../discovery/contact-classifier';
+import {
+  decodeCfEmailElement,
+  decodeHtmlEntities,
+  decodeObfuscatedEmails,
+} from '../discovery/email-deobfuscation';
 import { canonicalizeSuppressionValue } from '../discovery/suppression-value';
 import { companyNavigationLinks } from '../discovery/website-profile/contact-paths';
 import {
@@ -347,8 +352,13 @@ function collectAnchorSignals(
   acc: FooterSignalAccumulator,
 ): void {
   if (anchor.closest('script,style,template,noscript')) return;
-  const href = (anchor.getAttribute('href') ?? '').trim();
-  if (!href || href.length > 2048) return;
+  const cfEmail = decodeCfEmailElement(anchor);
+  if (cfEmail) {
+    pushRoleEmailIfAllowed(cfEmail, ctx.companyDomain, acc.roleEmails);
+    return;
+  }
+  const href = decodeHtmlEntities(anchor.getAttribute('href') ?? '').trim();
+  if (!href || href.length > 2048 || /\/cdn-cgi\/l\/email-protection\b/iu.test(href)) return;
   if (/^mailto:/iu.test(href)) {
     let addr = href.slice('mailto:'.length).split('?')[0] ?? '';
     try {
@@ -387,9 +397,17 @@ function collectContainerSignals(
   for (const anchor of Array.from(container.querySelectorAll('a[href]'))) {
     collectAnchorSignals(anchor, ctx, acc);
   }
+  for (const cfNode of Array.from(container.querySelectorAll('[data-cfemail]'))) {
+    if (cfNode.closest('script,style,template,noscript')) continue;
+    const cfEmail = decodeCfEmailElement(cfNode);
+    if (cfEmail) pushRoleEmailIfAllowed(cfEmail, ctx.companyDomain, acc.roleEmails);
+  }
   const text = cleanElementText(container);
   if (!text) return;
   for (const email of text.match(EMAIL_IN_TEXT_RE) ?? []) {
+    pushRoleEmailIfAllowed(email, ctx.companyDomain, acc.roleEmails);
+  }
+  for (const email of decodeObfuscatedEmails(text)) {
     pushRoleEmailIfAllowed(email, ctx.companyDomain, acc.roleEmails);
   }
   for (const rawPhone of text.match(INTL_PHONE_RE) ?? []) {

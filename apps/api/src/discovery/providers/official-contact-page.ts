@@ -1,13 +1,15 @@
 import { hasBusinessEmailLabel } from '../impressum/collect-company-channels';
 import { parseHTML } from 'linkedom';
 import { isCompanyWebsitePageUrl } from '../impressum/find-legal-pages';
-import { stripHtml } from '../impressum/impressum-extract';
+import { decodeHtmlEntities, stripHtml } from '../impressum/impressum-extract';
+import { restoreCfEmailsInDocument } from '../email-deobfuscation';
 import { isPdfDocumentUrl } from '../../adapters/pdf-url-guard';
 
-/** Keep only public page content and explicit publisher links. */
+/** Keep only public page content and explicit publisher links (restoring local Cloudflare email obfuscation). */
 export function officialContactPage(html: string, url: string, domain: string) {
   const { document } = parseHTML(html.slice(0, 3_000_000));
-  for (const node of document.querySelectorAll('script:not([type="application/ld+json"]),style,template,noscript,[data-cfemail],a[href*="/cdn-cgi/l/email-protection"]')) node.remove();
+  for (const node of document.querySelectorAll('script:not([type="application/ld+json"]),style,template,noscript')) node.remove();
+  restoreCfEmailsInDocument(document as unknown as Document);
   const links = new Set<string>();
   const businessEmailLinks: string[] = [];
   let base: URL;
@@ -15,12 +17,16 @@ export function officialContactPage(html: string, url: string, domain: string) {
   catch { base = new URL(url); }
   for (const anchor of document.querySelectorAll('a[href]')) {
     try {
-      const target = new URL(anchor.getAttribute('href')!, base);
+      const rawHref = decodeHtmlEntities(anchor.getAttribute('href') ?? '').trim();
+      if (!rawHref) continue;
+      const target = new URL(rawHref, base);
       if (target.protocol === 'mailto:' && businessEmailLinks.length < 30 &&
           [anchor.previousSibling?.textContent, anchor.textContent].some(label => label && hasBusinessEmailLabel(label))) {
         businessEmailLinks.push(decodeURIComponent(target.pathname).toLowerCase());
       }
-      if (target.protocol !== 'https:' || target.search || target.hash || !isCompanyWebsitePageUrl(target.href, domain)) continue;
+      if (target.protocol !== 'https:' || target.search || target.hash ||
+          /\/cdn-cgi\/l\/email-protection\b/iu.test(target.pathname) ||
+          !isCompanyWebsitePageUrl(target.href, domain)) continue;
       links.add(target.href);
     } catch { /* Ignore malformed page links. */ }
   }

@@ -5,8 +5,11 @@ import type { CompanyChannelInput, CompanyChannelSourceType } from '../company-c
 import {
   decodeHtmlEntities,
   decodeObfuscatedEmails,
+  extractCfEmails,
   extractJsonLdContacts,
   normalizePhone,
+  restoreCfEmailsInText,
+  stripHtml,
 } from './impressum-extract';
 import { hasContactForm } from '../website-profile/contact-paths';
 import { isCompanyWebsitePageUrl, isStrictContactPageUrl, type LegalPageKind } from './find-legal-pages';
@@ -141,12 +144,17 @@ function collectHtmlPageChannels(
     const addr = decodingPercent(match[1] ?? '').split('?')[0] ?? '';
     pushEmail(page, addr);
   }
+  for (const email of extractCfEmails(page.html)) {
+    pushEmail(page, email);
+  }
   for (const match of html.matchAll(TEL_HREF_RE)) {
     pushPhone(page, decodingPercent(match[1] ?? ''), true);
   }
   for (const block of html.matchAll(/<footer\b[^>]*>([\s\S]*?)<\/footer>/giu)) {
-    const text = block[1]!;
-    for (const match of text.matchAll(/(?:mailto:)?([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/giu)) pushEmail(page, match[1]!, true);
+    const rawFooter = block[1]!;
+    for (const match of rawFooter.matchAll(/(?:mailto:)?([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/giu)) pushEmail(page, match[1]!, true);
+    for (const email of extractCfEmails(rawFooter)) pushEmail(page, email, true);
+    for (const email of decodeObfuscatedEmails(stripHtml(rawFooter))) pushEmail(page, email, true);
   }
   const jsonld = extractJsonLdContacts(html);
   for (const email of jsonld.emails) pushEmail(page, email);
@@ -248,18 +256,21 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
     });
   };
 
-  for (const page of args.pages) {
+  for (const rawPage of args.pages) {
     if (out.length >= cap) break;
-    if (!isCompanyWebsitePageUrl(page.url, domain) ||
-        /(?:^|[/_-])(?:jobs?|careers?|recruitment|vacancies|karriere)(?:[/._-]|$)/iu.test(new URL(page.url).pathname)) continue;
-    // HTML 面：mailto / JSON-LD / Pre-Readability 页脚（markdown 里看不到的形态）。
-    // Cloudflare 混淆邮箱（data-cfemail）按 2026-12-03 产品决定不还原、不入库。
+    if (!isCompanyWebsitePageUrl(rawPage.url, domain) ||
+        /(?:^|[/_-])(?:jobs?|careers?|recruitment|vacancies|karriere)(?:[/._-]|$)/iu.test(new URL(rawPage.url).pathname)) continue;
+    const page = /email-protection#/iu.test(rawPage.text)
+      ? { ...rawPage, text: restoreCfEmailsInText(rawPage.text) }
+      : rawPage;
+    // HTML 面：mailto / Cloudflare 混淆 / JSON-LD / Pre-Readability 页脚（markdown 里看不到的形态）。
     collectHtmlPageChannels(page, domain, pushEmail, pushPhone);
-    // 文本面：确定性正则（邮箱/电话/混淆形态）。
+    // 文本面：确定性正则（邮箱/电话/混淆形态，含缓存 Markdown 里的 CF 链接）。
     const textFound = extractPublicContacts([{ url: page.url, text: page.text }]);
     for (const found of textFound) {
       if (found.type === 'email') pushEmail(page, found.value);
     }
+    for (const email of extractCfEmails(rawPage.text)) pushEmail(page, email);
     for (const email of decodeObfuscatedEmails(page.text)) pushEmail(page, email);
     for (const found of textFound) {
       if (found.type === 'phone') pushPhone(page, found.value);
