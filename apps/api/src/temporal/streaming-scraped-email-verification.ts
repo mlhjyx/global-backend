@@ -289,7 +289,7 @@ export async function verifyDirectlyScrapedCompanyEmails(
           verificationState: 'UNKNOWN',
           OR: [
             { sourceType: { in: [...OFFICIAL_SCRAPED_EMAIL_SOURCES, 'pattern_guess'] } },
-            { sourceType: 'directory', verificationMethod: 'import', emailType: 'personal', sourceUrl: { not: null } },
+            { sourceType: 'directory', sourceUrl: { not: null } },
           ],
           contact: { companyId: input.companyId },
         },

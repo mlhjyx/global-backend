@@ -11,6 +11,8 @@ import {
   canonicalCompanyAttributesEqual, mergeCanonicalCompanyAttributes,
   sanitizeCanonicalCompanyAttributes, sanitizeStoredCompanyFieldEvidence,
 } from './canonical-company-attributes';
+import { directoryMemberContactAddressEnabled } from './directory-card-evidence';
+import { materializeDirectoryCardDetails } from './directory-card-detail-materialize';
 
 async function lockCompanyRawIdentity(
   transaction: Prisma.TransactionClient,
@@ -251,6 +253,14 @@ export async function materializeRawCompanies(
         },
       });
     }
+  }
+  if (directoryMemberContactAddressEnabled()) {
+    await materializeDirectoryCardDetails(tx, {
+      workspaceId: args.workspaceId,
+      runId: args.runId,
+      ...(args.rawRecordIds ? { rawRecordIds: args.rawRecordIds } : {}),
+      policyLock,
+    });
   }
   await recordLegacySourceAttribution(tx, args, [...linkedCompanies], [...createdCompanies]);
   return { companies, suppressed };
