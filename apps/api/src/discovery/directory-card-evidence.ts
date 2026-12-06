@@ -50,6 +50,10 @@ const NAME_MARKER = '[itemprop="name"],.company-name,.member-name,.member-title,
 const TITLE = NAME_MARKER + ',h1,h2,h3,h4,h5,h6,strong,b';
 const CATEGORY_TITLES = /^(?:(?:all|our) )?(?:distributors?|manufacturers?|suppliers?|service providers?|member categories|membership categories|categor(?:y|ies)|products? (?:and|&) services|directory|members|description|address|adresse|adres|endere[cç]o|contact(?: details| person)?|contato|representative|web ?site|webseite|web|url|homepage|ansprechpartner|über uns|about|phone|tel\.?|telephone|telefone?|telefoon|mob(?:ile|\.)?|fax|e-?mail|location|country|city|state|regions?|postcode|postal code|headquarters|products?|services?|sectors?|setor|industr(?:y|ies)|branche|kategorie|categorie|categoria|profile|overview|member(?:ship)? (?:type|level|tier|status)|type|role|brands?|capabilities|activities|specialt(?:y|ies)|(?:full|associate|affiliate|ordinary|honorary|network|industry|corporate|partner|gold|silver|bronze|platinum) (?:members?|partners?|associates?))$/iu;
 const WEBSITE_LABEL = /^(?:(?:visit|view|open|go to) (?:(?:the|our|their) )?(?:web ?site|site|homepage|webpage)|(?:company |official )?(?:web ?site|webseite|homepage|site web|sitio web)|zur web(?:site|seite)|webseite besuchen|visitar (?:o )?site|visite o site|acessar (?:o )?site|acesse o site|bezoek (?:de )?website|naar (?:de )?website|bekijk (?:de )?website|visiter le site|visitar (?:el )?sitio(?: web)?)$/iu;
+const TIER_SOLO = String.raw`(?:premium|gold|silver|bronze|platinum|diamond|vip|accredited|certified|verified|honorary|associate|affiliate|goud|zilver|platina|brons|ouro|prata|altın|gümüş|platin)`;
+const TIER_MOD = String.raw`(?:${TIER_SOLO}|titanium|elite|plus|pro|basic|standard|essential|core|principal|premier|featured|founding|founder|charter|flagship|key|lead|leading|major|senior|registered|approved|official|corporate|institutional|individual|academic|ordinary|full|network|industry|strategic|global|national|regional|kern|hoofd|diamante|mantenedor|fundador|kurumsal)`;
+const TIER_ROLE = String.raw`(?:members?|partners?|sponsors?|supporters?|patrons?|all(?:y|ies)|contributors?|associates?|affiliates?|mitglied(?:er)?|fördermitglied(?:er)?|hauptmitglied(?:er)?|premiummitglied(?:er)?|kernlid|lid|leden|hoofdsponsors?|membres?|partenaires?|commanditaires?|miembros?|socios?|sócios?|associad[oa]s?|parceiros?|patrocinador(?:es)?|üye(?:ler|si)?|destekçi(?:ler)?)`;
+const TIER_BADGE = new RegExp(String.raw`^(?:${TIER_SOLO}|${TIER_ROLE}|${TIER_MOD}[\s/-]+${TIER_ROLE}|${TIER_ROLE}[\s/-]+${TIER_MOD}|(?:tier|level|stufe|nivel|nível)[\s/-]*(?:\d+|[ivx]+|[a-d]))$`, 'iu');
 const OUTBOUND_PATH = /(?:^|\/)(?:redirect|out|go|url|exit|click|track|outbound|leave|away|jump)(?:[/.]|$)/iu;
 const OUTBOUND_PARAMETER = /^(?:url|target|redirect|redirect_uri|destination|next|to|u|link|href|goto)$/iu;
 const SHORT_LINK_DOMAINS = new Set(['bit.ly', 'tinyurl.com', 't.co', 'lnkd.in', 'ow.ly', 'buff.ly', 'linktr.ee', 't.ly', 'rb.gy', 'rebrand.ly']);
@@ -79,8 +83,9 @@ function digest(value: string): string {
 const ASSET_WORD = String.raw`(?:logo(?:t[iy]po|marca|type)?s?|wordmark|(?:brand\s*)?lock\s*-?\s*up)`;
 const ASSET_MARKER = String.raw`(?:high\s*-?\s*res(?:olution)?|hi\s*-?\s*res|stacked|mono(?:chrome)?|rgb|cmyk|pantone|strap(?:line)?)`;
 const ASSET_MODIFIER = String.raw`(?:${ASSET_MARKER}|horizontal|vertical|master|full\s*colou?r|colou?r|dark|light|blue|white|black|gr[ae]y|positive|negative|pos|neg|rev(?:ersed?)?|lc|tm|final|web|print|small|large|transparent|v\d{1,2}|\d{1,4}c?)`;
-// The tail starts at an asset word or marker, so "Energy Blue logo" keeps "Blue".
-const ASSET_TAIL = new RegExp(String.raw`[\s,–—-]+(?:${ASSET_WORD}|${ASSET_MARKER})(?:[\s,–—-]+(?:${ASSET_WORD}|${ASSET_MODIFIER}))*$`, 'iu');
+// The tail starts at an asset word or marker, so "Energy Blue logo" keeps "Blue"
+// and "Witteveen + Bos" keeps "+", while "Logo+Strap" strips "+Strap".
+const ASSET_TAIL = new RegExp(String.raw`[\s+,–—-]+(?:${ASSET_WORD}|${ASSET_MARKER})(?:[\s+,–—-]+(?:${ASSET_WORD}|${ASSET_MODIFIER}))*$`, 'iu');
 const ASSET_LEFTOVER = new RegExp(String.raw`\b(?:${ASSET_WORD}|converted|cmyk|pantone|high\s*-?\s*resolution|hi\s*-?\s*res|strapline)\b`, 'iu');
 const PLACEHOLDER = /^(?:image|img|photo|picture|pic|untitled|placeholder|banner|thumbnail|icon|avatar|logo|company|member|partner|client|organisation|organization|associate|featured(?: image)?|slide|graphic|default|dsc|screenshot|no image)(?:[\s-]*\d+)?$/iu;
 
@@ -139,8 +144,9 @@ export function inspectDirectoryListing(
   function validName(text: string) {
     if (validated.has(text)) return validated.get(text);
     const cleaned = cleanDirectoryCompanyName(text);
-    const name = cleaned && validCompanyName(cleaned) && !CATEGORY_TITLES.test(cleaned) && !WEBSITE_LABEL.test(cleaned) &&
-      !/^(?:www\.|https?:|[\w.-]+\.[a-z]{2,}\/?$)/iu.test(cleaned) &&
+    const name = cleaned && validCompanyName(cleaned) && !CATEGORY_TITLES.test(cleaned) &&
+      !WEBSITE_LABEL.test(cleaned) && !TIER_BADGE.test(cleaned) &&
+      !/^(?:www\.|https?:)/iu.test(cleaned) && !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+\/?$/u.test(cleaned) &&
       !isDirectoryNoiseEntry({ name: cleaned, sourceDirectoryDomain: sourceDomain }) ? cleaned : undefined;
     validated.set(text, name);
     return name;
@@ -149,7 +155,7 @@ export function inspectDirectoryListing(
     if (!raw?.trim()) return undefined;
     const original = raw.normalize('NFKC').replace(/\s+/gu, ' ').trim();
     const hasStrap = /\+strap\b/iu.test(original);
-    const words = original.replace(/[_+]+/gu, ' ').replace(/\s+/gu, ' ').trim();
+    const words = original.replace(/_+/gu, ' ').replace(/\s+/gu, ' ').trim();
     let text = words
       .replace(/\.(?:png|jpe?g|svg|webp|gif|eps|ai|tiff?)$/iu, '')
       .replace(/\s*\[(?:converted|final|web|print|rgb|cmyk|\d+)\]\s*/giu, ' ')
@@ -175,24 +181,33 @@ export function inspectDirectoryListing(
     const owned = (el: Element) => {
       if (excluded.has(el)) return false;
       for (let ancestor: Element | null = el; ancestor && ancestor !== node; ancestor = ancestor.parentElement) {
-        if (members?.has(ancestor) || ancestor.localName === 'article' ||
-            ancestor.hasAttribute('data-member-id') || ancestor.classList.contains('member-card')) return false;
+        const singleChildWrapper = node.children.length === 1 && node.firstElementChild === ancestor &&
+          (node.textContent ?? '').trim() === (ancestor.textContent ?? '').trim();
+        if (members?.has(ancestor) || (!singleChildWrapper && (ancestor.localName === 'article' ||
+            ancestor.hasAttribute('data-member-id') || ancestor.classList.contains('member-card')))) return false;
         if (node.localName === 'li' && ancestor.localName === 'li' &&
             !(el.localName === 'a' && el.hasAttribute('href') && onlyLinkField(ancestor, el))) return false;
       }
       return true;
     };
     const labelOf = (el: Element) => {
+      const img = el.localName === 'img' ? el : el.querySelector('img');
       const text = el.textContent?.replace(/\s+/gu, ' ').trim();
-      if (text) return text;
+      if (text) {
+        if (img && TIER_BADGE.test(cleanDirectoryCompanyName(text) ?? text)) {
+          const imgName = imageCompanyName(img);
+          if (imgName) return imgName;
+        }
+        return text;
+      }
       for (const value of [el.getAttribute('aria-label'), el.getAttribute('title')]) {
         const attribute = value?.replace(/\s+/gu, ' ').trim();
         if (!attribute) continue;
         if (WEBSITE_LABEL.test(attribute) || /^(?:https?:\/\/|www\.)\S+$|^[\w.-]+\.[a-z]{2,}\/?$/iu.test(attribute)) return attribute;
+        if (img && TIER_BADGE.test(cleanDirectoryCompanyName(attribute) ?? attribute)) continue;
         const cleaned = attributeCompanyName(attribute)?.name;
         if (cleaned) return cleaned;
       }
-      const img = el.localName === 'img' ? el : el.querySelector('img');
       return (img && imageCompanyName(img)) || '';
     };
     const headings = [...node.querySelectorAll(TITLE)].filter(el => owned(el) && !dialogs.has(el) && validName(labelOf(el)));
@@ -324,8 +339,9 @@ export function inspectDirectoryListing(
           if (label) break;
         }
       }
+      const wrapsName = !!nameSource && anchor !== nameSource && anchor.contains(nameSource);
       const basis = WEBSITE_LABEL.test(label) || normalizeDirectoryWebsiteDomain(label, sourceDomain) === domain
-        ? 'label' : directoryNameKey(label) === directoryNameKey(name) ? 'company_name' : undefined;
+        ? 'label' : wrapsName || directoryNameKey(label) === directoryNameKey(name) ? 'company_name' : undefined;
       const hrefForModel = publicEvidenceSourceUrl(url.href);
       if (basis && hrefForModel) links.set(domain, { url: url.protocol + '//' + domain, href: hrefForModel, basis });
     }
@@ -380,6 +396,88 @@ export function directoryCardMarkdown(cards: readonly DirectoryCardEvidence[]) {
     `## ${card.name}`, card.country, card.category, card.businessText,
     card.websiteUrl ? `[Website](${card.websiteHref ?? card.websiteUrl})` : undefined,
   ].filter(Boolean).join('\n')).join('\n\n');
+}
+
+/** Names-only fallback projection when DOM card detection finds 0 cards, bypassing Readability's prose filter. */
+export function directoryFallbackMarkdown(document: Document, pageUrl: string): string {
+  const sourceDomain = normalizeDomain(pageUrl) ?? '';
+  const { elements, excluded, dialogs } = directoryContentScope(document);
+  const checkName = (raw: string | undefined): string | undefined => {
+    if (!raw?.trim()) return undefined;
+    const cleaned = cleanDirectoryCompanyName(raw);
+    return cleaned && validCompanyName(cleaned) && !CATEGORY_TITLES.test(cleaned) &&
+      !WEBSITE_LABEL.test(cleaned) && !TIER_BADGE.test(cleaned) &&
+      !/^(?:www\.|https?:)/iu.test(cleaned) && !/^[a-z0-9-]+(?:\.[a-z0-9-]+)+\/?$/u.test(cleaned) &&
+      !isDirectoryNoiseEntry({ name: cleaned, sourceDirectoryDomain: sourceDomain }) ? cleaned : undefined;
+  };
+  const cleanImage = (img: Element): string | undefined => {
+    const parse = (raw: string | null) => {
+      if (!raw?.trim()) return undefined;
+      const original = raw.normalize('NFKC').replace(/\s+/gu, ' ').trim();
+      const hasStrap = /\+strap\b/iu.test(original);
+      const words = original.replace(/_+/gu, ' ').replace(/\s+/gu, ' ').trim();
+      let text = words
+        .replace(/\.(?:png|jpe?g|svg|webp|gif|eps|ai|tiff?)$/iu, '')
+        .replace(/\s*\[(?:converted|final|web|print|rgb|cmyk|\d+)\]\s*/giu, ' ')
+        .replace(/\s*\(\d{1,2}\)\s*$/u, '')
+        .replace(/^(?:the\s+)?(?:company\s+)?(?:logo(?:t[iy]po|marca)?|wordmark)(?:\s+(?:of|for|von|de|da|do|dos|das|du|van))?[\s:–—-]+/iu, '')
+        .replace(/\s+/gu, ' ').trim();
+      for (let tail = ASSET_TAIL.exec(text); tail; tail = ASSET_TAIL.exec(text)) text = text.slice(0, tail.index).trim();
+      if (text !== words) text = text.replace(/^(?:19|20)\d{2}\s+(?=\p{L})/u, '');
+      const name = checkName(text);
+      if (!name || ASSET_LEFTOVER.test(name) || PLACEHOLDER.test(name) || (hasStrap && /\bstrap\b/iu.test(name))) return undefined;
+      return { name, removed: original.length - name.length };
+    };
+    const names = [img.getAttribute('alt'), img.getAttribute('title')].map(parse)
+      .filter((v): v is { name: string; removed: number } => !!v).sort((a, b) => a.removed - b.removed);
+    const [best, other] = names;
+    if (!best || !other || directoryNameKey(best.name) === directoryNameKey(other.name)) return best?.name;
+    return best.removed < other.removed ? best.name : undefined;
+  };
+  const lines: string[] = [];
+  let lastKey = '';
+  for (const el of elements) {
+    if (excluded.has(el) || dialogs.has(el)) continue;
+    let candidate: string | undefined;
+    if (el.localName === 'img') {
+      candidate = cleanImage(el);
+    } else if (el.matches(TITLE)) {
+      if (el.querySelector(TITLE)) continue;
+      candidate = checkName(el.textContent?.replace(/\s+/gu, ' ').trim());
+    } else if (el.matches('li,td,dt') && !el.querySelector('ul,ol,table,' + TITLE)) {
+      candidate = checkName(directText(el) || el.textContent?.replace(/\s+/gu, ' ').trim());
+    }
+    if (!candidate) continue;
+    const key = directoryNameKey(candidate);
+    if (!key || key === lastKey) continue;
+    lastKey = key;
+    lines.push(`## ${candidate}`);
+  }
+  return lines.length >= 2 ? lines.join('\n\n') : '';
+}
+
+export function directoryFallbackSegments(text: string, maxChars = 24_000): string[] {
+  const lines = text.split('\n').map(b => b.trim()).filter(Boolean);
+  if (!lines.length) return [];
+  const out: string[] = [];
+  let current: string[] = [];
+  let chars = 0;
+  for (const line of lines) {
+    const sep = current.length ? (line.startsWith('## ') ? 2 : 1) : 0;
+    if (current.length && chars + sep + line.length > maxChars) {
+      out.push(current.join('\n'));
+      current = [];
+      chars = 0;
+    }
+    if (current.length && line.startsWith('## ')) {
+      current.push('');
+      chars += 1;
+    }
+    current.push(line);
+    chars += (current.length > 1 ? 1 : 0) + line.length;
+  }
+  if (current.length) out.push(current.join('\n'));
+  return out;
 }
 
 export function *directoryCardSegments(listing: DirectoryListingEvidence) {

@@ -65,17 +65,22 @@ export function directoryMemberNodes({ elements, excluded }: ReturnType<typeof d
   }
   const best = [...families.values()].filter(f => f.score > 0).sort((a, b) => b.score - a.score)[0];
   const winners = new Set<Element>();
+  const bestItems = new Set<Element>();
   const acceptedShapes = new Set<string>();
   for (const group of best?.accepted ?? []) {
     group.forEach(n => {
       winners.add(n);
+      bestItems.add(n);
       acceptedShapes.add(n.firstElementChild?.localName ?? '#text');
     });
     const first = group[0]!;
     const shapes = new Set(group.map(n => n.firstElementChild?.localName));
     for (const peer of first.parentElement!.children) {
       if (!winners.has(peer) && peer.localName === first.localName && shapes.has(peer.firstElementChild?.localName) &&
-          !excluded.has(peer) && describe(peer).named) winners.add(peer);
+          !excluded.has(peer) && describe(peer).named) {
+        winners.add(peer);
+        bestItems.add(peer);
+      }
     }
   }
   for (const group of best?.groups ?? []) {
@@ -84,7 +89,35 @@ export function directoryMemberNodes({ elements, excluded }: ReturnType<typeof d
         const structuredGroup = n.localName === 'li' ||
           ((classShape(n) !== '' || classShape(n.parentElement!) !== '') &&
             acceptedShapes.has(n.firstElementChild?.localName ?? '#text'));
-        if (structuredGroup && !excluded.has(n) && describe(n).named) winners.add(n);
+        if (structuredGroup && !excluded.has(n) && describe(n).named) {
+          winners.add(n);
+          bestItems.add(n);
+        }
+      }
+    }
+  }
+  // Drill down 1-to-1 list/grid item wrappers when every member in the winning
+  // family wraps one identically shaped inner card element.
+  if (bestItems.size > 0) {
+    const innerShapes = new Set<string>();
+    const canDrill = [...bestItems].every(n => {
+      if (n.localName === 'article' || n.matches(marker) || n.hasAttribute('data-country') ||
+          n.hasAttribute('data-country-name') || n.hasAttribute('data-category') ||
+          [...n.classList].some(t => t.startsWith('member_category-'))) return false;
+      if (n.children.length !== 1) return false;
+      const child = n.firstElementChild!;
+      if (excluded.has(child) || !ITEMS.has(child.localName)) return false;
+      if ((n.textContent ?? '').trim() !== (child.textContent ?? '').trim()) return false;
+      const isCardChild = child.localName === 'article' || child.matches(marker) ||
+        /(?:^|[\s_-])card(?:$|[\s_-])/iu.test(child.getAttribute('class') ?? '');
+      if (!isCardChild) return false;
+      innerShapes.add(child.localName + '.' + classShape(child));
+      return innerShapes.size === 1 && (!describe(n).named || describe(child).named);
+    });
+    if (canDrill) {
+      for (const n of bestItems) {
+        winners.delete(n);
+        winners.add(n.firstElementChild!);
       }
     }
   }

@@ -5,7 +5,8 @@ import { validGenericExternalId } from '../raw-source-external-id';
 import { normalizeCompanyNameTypography } from '../company-name-format';
 import { selectAssociationDirectories } from '../association-directory-catalog';
 import {
-  bindDirectoryCard, directoryCardEvidenceEnabled, directoryCardMarkdown, directoryCardSegments, directorySourcePageDigest, projectDirectoryListing,
+  bindDirectoryCard, directoryCardEvidenceEnabled, directoryCardMarkdown, directoryCardSegments,
+  directoryFallbackSegments, directorySourcePageDigest, projectDirectoryListing,
   type DirectoryCardTrace, type DirectoryListingEvidence,
 } from '../directory-card-evidence';
 import { directoryListingRelevance } from '../directory-listing-relevance';
@@ -793,12 +794,24 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       }
       visited.add(sourceUrl);
 
-      const segments = hasCards && listingEvidence ? directoryCardSegments(listingEvidence) : [undefined];
-      let nextUrl: string | null = null;
-      let pagePilotCount = 0;
       const anchors = productSearchAnchors(query);
       const sampledQuery = anchors.length > 0;
-      for (const segment of segments) {
+      const cleanFallbackText = !hasCards && useCardEvidence
+        ? text.split('\n').map(line => line.replace(/\[([^\]]*)\]\([^)]+\)/gu, '$1').replace(/https?:\/\/\S+/giu, '').trim())
+          .filter(line => line && isContactFreeText(line) && !/(?:\b(?:phone|fax|address|postcode|postal code)\s*:|\d+\s+[^,]{0,40}\b(?:road|street|avenue)\b)/iu.test(line)).join('\n')
+        : '';
+      if (!hasCards && useCardEvidence && !cleanFallbackText.trim()) {
+        if (receipt) receipt.outcome = 'thin';
+        break;
+      }
+      const steps: Array<{ segment?: DirectoryListingEvidence; fallbackText?: string; chunkIndex: number }> =
+        hasCards && listingEvidence
+          ? [...directoryCardSegments(listingEvidence)].map((segment, chunkIndex) => ({ segment, chunkIndex }))
+          : (!hasCards && useCardEvidence ? directoryFallbackSegments(cleanFallbackText) : [text])
+            .map((fallbackText, chunkIndex) => ({ fallbackText, chunkIndex }));
+      let nextUrl: string | null = null;
+      let pagePilotCount = 0;
+      for (const { segment, fallbackText, chunkIndex } of steps) {
         let receipt: DirectoryPageReceipt | undefined = physicalReceipt;
         if (segment && coverage) {
           if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) window.signal.throwIfAborted();
@@ -813,17 +826,20 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
             receipt.memberRange = { sourcePageOrdinal: physicalReceipt.ordinal, first: coverage.processedThrough + 1,
               last: coverage.processedThrough + segment.cards.length };
           }
+        } else if (!segment && useCardEvidence && chunkIndex > 0) {
+          if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) window.signal.throwIfAborted();
+          if (window.signal.aborted || window.remainingMs() <= MIN_EXTRACTION_WINDOW_MS || out.length >= query.limit ||
+              (sampledQuery && pagePilotCount >= DIRECTORY_PILOT_LIMIT)) break;
+          if (physicalReceipt && receipt) {
+            receipt = recordAttempt?.(sourceUrl, reviewedEntry);
+            if (!receipt || receipt.ordinal > MAX_DIRECTORY_PAGE_ATTEMPTS) break;
+            Object.assign(receipt, { fetch: physicalReceipt.fetch, robots: physicalReceipt.robots,
+              canonicalUrl: physicalReceipt.canonicalUrl, canonicalPageKey: physicalReceipt.canonicalPageKey, cardDetection: 'no_cards' });
+          }
         }
         const firstOrdinal = receipt?.memberRange?.first ?? ((coverage?.processedThrough ?? 0) + 1);
         const cardOrdinals = new Map(segment?.cards.map((card, index) => [card.key, firstOrdinal + index]));
-        const segmentText = segment ? directoryCardMarkdown(segment.cards) : useCardEvidence
-          ? text.split('\n').map(line => line.replace(/\[([^\]]*)\]\([^)]+\)/gu, '$1').replace(/https?:\/\/\S+/giu, '').trim())
-            .filter(line => line && isContactFreeText(line) && !/(?:\b(?:phone|fax|address|postcode|postal code)\s*:|\d+\s+[^,]{0,40}\b(?:road|street|avenue)\b)/iu.test(line)).join('\n')
-          : text;
-        if (!segment && useCardEvidence && !segmentText.trim()) {
-          if (receipt) receipt.outcome = 'thin';
-          break;
-        }
+        const segmentText = segment ? directoryCardMarkdown(segment.cards) : (fallbackText ?? text);
         const deterministicListing = segment?.complete ? segment : undefined;
         if (receipt) {
           receipt.outcome = 'extraction_failed';
@@ -997,7 +1013,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         if (selection.expand && out.length < query.limit) {
           nextUrl = segment ? segment.nextUrl ?? null : extracted.has_next_page ? nextPageLink(text, sourceUrl, visited) : null;
         }
-        if (stoppedAt !== undefined || (segment && out.length >= query.limit)) break;
+        if (stoppedAt !== undefined || (useCardEvidence && out.length >= query.limit)) break;
       }
       pageUrl = coverage?.truncated ? null : nextUrl;
       page += 1;

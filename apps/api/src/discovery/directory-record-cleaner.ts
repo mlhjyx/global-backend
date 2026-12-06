@@ -83,7 +83,7 @@ const NOISE_EXACT_NAMES: ReadonlySet<string> = new Set([
 
 /** 赞助商/导航/CTA 整条模式（仅当整条名称都是这类标签时剔除，避免误伤真公司名）。 */
 const NOISE_NAME_PATTERN_RE =
-  /^(?:(?:gold|silver|bronze|platinum|diamond|principal|founding|strategic|official|media|event|premium|corporate)\s+(?:sponsors?|partners?|supporters?|patrons?|members?)|(?:become|join)\s+(?:a\s+)?member|visit\s+(?:our\s+)?website|click\s+here|page\s+\d+(?:\s+of\s+\d+)?|showing\s+\d+|filter\s+by\b|sort\s+by\b|search\s+for\b|skip\s+to\b|all\s+rights\s+reserved|copyright\s+©?)/iu;
+  /^(?:(?:(?:gold|silver|bronze|platinum|diamond|principal|founding|strategic|official|media|event|premium|corporate)\s+(?:sponsors?|partners?|supporters?|patrons?|members?)|(?:become|join)\s+(?:a\s+)?member|visit\s+(?:our\s+)?website|(?:click|tap)\s+here|clique\s+aqui|saiba\s+mais|leia\s+mais|veja\s+mais|hier\s+klicken|mehr\s+erfahren|weiterlesen|klik\s+hier|lees\s+meer|meer\s+info|cliquez\s+ici|en\s+savoir\s+plus|(?:haz\s+)?clic\s+aqu[ií]|leer\s+m[aá]s|ver\s+m[aá]s|(?:detayl[ıi]\s+bilgi(?:\s+i[çc]in)?\s*)?t[ıi]klay[ıi]n[ıi]z|find\s+out\s+more|(?:view|more)\s+details|page\s+\d+(?:\s+of\s+\d+)?|all\s+rights\s+reserved)$|showing\s+\d+|filter\s+by\b|sort\s+by\b|search\s+for\b|skip\s+to\b|copyright\s+©?)/iu;
 
 const MAX_CLEAN_NAME_BYTES = 160;
 const MAX_CLEAN_NAME_WORDS = 16;
@@ -118,6 +118,8 @@ export function cleanDirectoryCompanyName(raw?: string | null): string | null {
   let cleaned = raw;
   for (let pass = 0; ; pass += 1) {
     const next = normalizeCompanyNameTypography(cleaned)
+      .replace(/!+/gu, '')
+      .replace(/^\(([\p{L}\p{N}]{1,12})\)\s*(?=[\p{L}\p{N}])/u, '$1 ')
       .replace(/^[-–—|:;,.\s]+/u, '')
       .replace(LIST_ITEM_PREFIX_RE, '')
       .replace(MEMBER_BADGE_SUFFIX_RE, '')

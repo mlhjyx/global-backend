@@ -1,4 +1,9 @@
-import { directoryCardMarkdown, inspectDirectoryListing, type DirectoryListingEvidence } from '../discovery/directory-card-evidence';
+import {
+  directoryCardMarkdown,
+  directoryFallbackMarkdown,
+  inspectDirectoryListing,
+  type DirectoryListingEvidence,
+} from '../discovery/directory-card-evidence';
 import type { HttpFirstOptions } from '../adapters/http-first-fetch';
 import { ToolPolicyDenied } from './tool-policy-denied';
 import { recordAcquisitionCacheUse } from "../runtime/acquisition-call-observation";
@@ -761,12 +766,16 @@ export function createCrawl4aiFetchTool(
       // that the browser fallback would otherwise surface in plain form.
       let rawHtmlBaseline: string | undefined;
       let directoryListing: DirectoryListingEvidence | undefined;
-      const listingMarkdown = () => directoryListing && directoryCardMarkdown(directoryListing.cards);
+      let directoryFallback: string | undefined;
+      const listingMarkdown = () => directoryListing
+        ? (directoryCardMarkdown(directoryListing.cards) || directoryFallback)
+        : undefined;
       const hasListingCards = () => Boolean(directoryListing?.cards.length);
       const inspectListing: HttpFirstOptions['inspectDocument'] = directoryPage?.onListing
         ? (dom, pageUrl, hintFor) => {
           directoryListing = inspectDirectoryListing(dom, pageUrl, hintFor);
-          return directoryCardMarkdown(directoryListing.cards);
+          directoryFallback = directoryListing.cards.length ? undefined : directoryFallbackMarkdown(dom, pageUrl);
+          return directoryCardMarkdown(directoryListing.cards) || directoryFallback || '';
         }
         : undefined;
       let renderUrl = input.url;
