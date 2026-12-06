@@ -3,14 +3,11 @@ import type { Prisma } from '@prisma/client';
 import { decryptPii, encryptPii, PII_PURPOSE } from '../compliance/pii-crypto';
 import { findAssociationDirectoryByDomain } from './association-directory-catalog';
 import { isBusinessRoleMailbox, isRecruitmentMailbox } from './contact-classifier';
-import { companyChannelKey, contactRowKey, frozenBinding } from './contact-freeze';
 import { readDirectoryAddress, type DirectoryAddress } from './directory-address-contract';
 import type { DirectoryCardTrace } from './directory-card-evidence';
 import type { DirectoryPageReceipt } from './directory-page-receipts';
 import type { RawResultDisposition } from './discovery-provider-result-diagnostics';
-import { companyIdentity, normalizeCompanyName, normalizeDomain } from './identity';
-import { blockedIdentityTargets, loadCompanyPeople, similarNames } from './person-binding';
-import { personNameKeyVariants } from './person-name';
+import { normalizeCompanyName, normalizeDomain } from './identity';
 import type { DiscoveryProviderResultItem, ProviderCompanyRecord } from './provider-contract';
 import { isJunkContactCandidate, isPlaceholderContact } from './providers/contact-quality-filter';
 import { cleanDiscoveredContactTitle } from './providers/team-context-title';
@@ -1440,14 +1437,12 @@ export async function prepareDirectoryCardDetailBatch(
   let suppressedEmails = new Set<string>();
   let suppressedDomains = new Set<string>();
   let suppressedPhones = new Set<string>();
-  let suppressedContactKeys = new Set<string>();
-  const companyByDedupeKey = new Map<string, { id: string; people: Awaited<ReturnType<typeof loadCompanyPeople>>; blockedIds: Set<string> }>();
 
   if (hasAnyPiiCandidates) {
     await lockWorkspaceSuppressionPolicy(tx, args.workspaceId);
     const suppressions = await tx.suppressionRecord.findMany({
       where: {
-        type: { in: ['email', 'domain', 'phone', 'whatsapp', 'contact_key'] },
+        type: { in: ['email', 'domain', 'phone', 'whatsapp'] },
       },
       select: { type: true, value: true },
     });
@@ -1463,26 +1458,6 @@ export async function prepareDirectoryCardDetailBatch(
       ...canonicalizeSuppressionValues('phone', suppressions.filter((r) => r.type === 'phone').map((r) => r.value)),
       ...canonicalizeSuppressionValues('whatsapp', suppressions.filter((r) => r.type === 'whatsapp').map((r) => r.value)),
     ]);
-    suppressedContactKeys = new Set<string>(
-      suppressions.filter((r) => r.type === 'contact_key').map((r) => r.value.toLowerCase()),
-    );
-
-    if (suppressedContactKeys.size > 0) {
-      const dedupeKeys = [...new Set(args.records.map((rec) =>
-        companyIdentity({ name: rec.name, domain: rec.domain, country: rec.country }).dedupeKey,
-      ))];
-      if (dedupeKeys.length > 0) {
-        const existingCompanies = await tx.canonicalCompany.findMany({
-          where: { workspaceId: args.workspaceId, dedupeKey: { in: dedupeKeys } },
-          select: { id: true, dedupeKey: true },
-        });
-        for (const comp of existingCompanies) {
-          const people = await loadCompanyPeople(tx, args.workspaceId, comp.id);
-          const blockedIds = await blockedIdentityTargets(tx, args.workspaceId, people.map((p) => p.id), suppressedContactKeys);
-          companyByDedupeKey.set(comp.dedupeKey, { id: comp.id, people, blockedIds });
-        }
-      }
-    }
   }
 
   const [{ now: dbNow }] = await tx.$queryRaw<[{ now: Date }]>`SELECT statement_timestamp() AS now`;
@@ -1505,8 +1480,6 @@ export async function prepareDirectoryCardDetailBatch(
     const pageUrl = page?.canonicalUrl || page?.url || record.provenance?.sourceUrl;
     if (!page || !projectionCard || !pageUrl || !args.sourceAllowed(pageUrl)) continue;
 
-    const dedupeKey = companyIdentity({ name: record.name, domain: record.domain, country: record.country }).dedupeKey;
-    const matchedCompany = companyByDedupeKey.get(dedupeKey);
     const countryHint = trace.card.address?.country ?? record.country;
 
     const filteredContacts = (trace.card.contacts ?? []).filter((contact) => {
@@ -1519,29 +1492,6 @@ export async function prepareDirectoryCardDetailBatch(
       }
       const phoneCandidates = contact.phone ? candidateE164Phones(contact.phone, countryHint) : [];
       if (phoneCandidates.some((ph) => suppressedPhones.has(ph))) return false;
-
-      if (suppressedContactKeys.size > 0) {
-        const nameVariants = personNameKeyVariants(contact.fullName);
-        const rawBindings: string[] = [
-          ...nameVariants,
-          ...nameVariants.map((v) => `${dedupeKey}::${v}`),
-        ];
-        if (matchedCompany) {
-          for (const v of nameVariants) rawBindings.push(`${matchedCompany.id}::${v}`);
-          for (const ph of phoneCandidates) {
-            rawBindings.push(companyChannelKey(matchedCompany.id, { type: 'phone', value: ph }));
-          }
-          for (const existingPerson of matchedCompany.people) {
-            if (similarNames(contact.fullName, existingPerson.fullName)) {
-              rawBindings.push(contactRowKey(existingPerson.id));
-              if (matchedCompany.blockedIds.has(existingPerson.id)) return false;
-            }
-          }
-        }
-        if (frozenBinding(suppressedContactKeys, args.workspaceId, rawBindings)) {
-          return false;
-        }
-      }
       return true;
     });
 
@@ -1553,10 +1503,6 @@ export async function prepareDirectoryCardDetailBatch(
       }
       const phoneCandidates = candidateE164Phones(ch.value, countryHint);
       if (phoneCandidates.some((ph) => suppressedPhones.has(ph))) return false;
-      if (suppressedContactKeys.size > 0 && matchedCompany) {
-        const bindings = phoneCandidates.map((ph) => companyChannelKey(matchedCompany.id, { type: 'phone', value: ph }));
-        if (frozenBinding(suppressedContactKeys, args.workspaceId, bindings)) return false;
-      }
       return true;
     });
 

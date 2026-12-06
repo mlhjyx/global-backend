@@ -769,12 +769,12 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
    */
   private async startDeletionCommand(ev: { aggregateId: string; workspaceId: string; eventType: string; payload: unknown }): Promise<void> {
     const payload = (ev.payload ?? {}) as { subjectType?: string; subjectId?: string };
-    if (ev.eventType === "SellerDocumentCleanupRequested" && (payload.subjectType !== "seller_document" || typeof payload.subjectId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(payload.subjectId)))
+    if (payload.subjectType !== "seller_document" || typeof payload.subjectId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(payload.subjectId))
       throw new NonRetryableOutboxCommandError("seller document cleanup payload contract mismatch");
     await this.startWorkflowIdempotent(DELETION_WORKFLOW, {
       taskQueue: resolveCustomerTaskQueue("batch"),
       workflowId: formatTenantWorkflowId(ev.workspaceId, "deletion", ev.aggregateId),
-      args: [{ workspaceId: ev.workspaceId, deletionRequestId: ev.aggregateId, subjectType: payload.subjectType ?? "", subjectId: payload.subjectId ?? "" }],
+      args: [{ workspaceId: ev.workspaceId, deletionRequestId: ev.aggregateId, subjectType: payload.subjectType, subjectId: payload.subjectId }],
     }, `deletion workflow for request ${ev.aggregateId}`);
   }
   private async startWorkflowIdempotent(
@@ -883,10 +883,7 @@ export class OutboxRelayService implements OnModuleInit, OnModuleDestroy {
         ev,
       );
     }
-    if (
-      ev.eventType === "DeletionRequested" ||
-      ev.eventType === "SellerDocumentCleanupRequested"
-    ) {
+    if (ev.eventType === "SellerDocumentCleanupRequested") {
       await this.startDeletionCommand(ev);
     }
     if (ev.eventType === "PersonalArtifactCleanupRequested") {

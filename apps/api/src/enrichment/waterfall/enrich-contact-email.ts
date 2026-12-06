@@ -48,7 +48,6 @@ import {
   hasAnyEnrichmentPath,
   isPersonalOrOtherEmailType,
   maybeNotifyValidPersonalEmail,
-  maybeScheduleEnrichedArticle14,
   runStep0IfEligible,
 } from './step0-pattern-inference';
 
@@ -535,15 +534,6 @@ export async function enrichContactEmail(
       if (attemptId) {
         await updateAttemptEmailState(tx, attemptId, resolved?.state ?? 'UNKNOWN');
       }
-      await maybeScheduleEnrichedArticle14(tx, {
-        workspaceId: input.workspaceId,
-        contactId: input.contactId,
-        country: input.country,
-        domain: input.domain,
-        emailType,
-        sourceCategory: finder.key,
-        acquiredAt: attemptedAtPersist,
-      });
       return {
         pointId: point.id,
         state: (resolved?.state ?? 'UNKNOWN') as EmailVerificationState,

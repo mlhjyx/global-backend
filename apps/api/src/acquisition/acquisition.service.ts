@@ -16,13 +16,11 @@ import { boundedPlatformAcquisitionFetchLimit } from '../platform-authority/plat
 
 import { monitoredSourceUrl } from './monitored-source-raw-bridge';
 import { lockMonitoredSource, resolveSourceEntityRetention } from './source-entity-retention';
-import { protectSourceContact, putSourceContact } from '../compliance/source-entity-contact';
-import { lockPlatformContactErasure } from '../compliance/platform-contact-erasure';
 
 const CHUNK = 50;
 type AcquisitionWriteDb = Pick<
   PrismaClient,
-  'sourceEntity' | 'sourceEntityContact' | 'sourceEntityChange' | 'sourceFetch' | 'monitoredSource' | 'sourcePolicy' | '$queryRaw'
+  'sourceEntity' | 'sourceEntityChange' | 'sourceFetch' | 'monitoredSource' | 'sourcePolicy' | '$queryRaw'
 >;
 
 export interface AcquireResult {
@@ -167,31 +165,19 @@ export class AcquisitionService {
     const now = new Date();
     const url = monitoredSourceUrl(source);
     const retention = await resolveSourceEntityRetention(database, url ? new URL(url).hostname : null);
-    // Serialize comparison and contact writes with DSR, including when a row is removed.
-    const observingContacts = source.providerKey === 'trade_fair'
-      && cleaned.some((entity) => Object.values(entity.contact).some(Boolean));
-    if (observingContacts) await lockPlatformContactErasure(database);
     const existing = await database.sourceEntity.findMany({ where: { sourceId } });
     const existingByExt = new Map(existing.map((e) => [e.externalId, e]));
-    const contacts = observingContacts ? await database.sourceEntityContact.findMany({
-      where: { entity: { sourceId }, expiresAt: { gt: now } },
-      select: { sourceEntityId: true, fingerprint: true },
-    }) : [];
-    const priorFingerprints = new Map(contacts.map((row) => [row.sourceEntityId, row.fingerprint]));
 
     const toAdd: Prisma.SourceEntityCreateManyInput[] = [];
     const toUpdate: { id: string; c: CleanedEntity }[] = [];
     const toTouch: string[] = [];
     const changes: Omit<Prisma.SourceEntityChangeCreateManyInput, 'expiresAt'>[] = [];
     const seen = new Set<string>();
-    const contactWrites: { id: string; externalId: string; contact: NonNullable<ReturnType<typeof protectSourceContact>> }[] = [];
 
     for (const c of cleaned) {
       seen.add(c.externalId);
       const prev = existingByExt.get(c.externalId);
       const id = prev?.id ?? randomUUID();
-      const contact = observingContacts ? protectSourceContact(id, c.contact, c.domain) : null;
-      if (contact) contactWrites.push({ id, externalId: c.externalId, contact });
       if (!prev) {
         toAdd.push({
           id, sourceId, externalId: c.externalId, entityKind: 'company',
@@ -242,31 +228,15 @@ export class AcquisitionService {
     await inChunks(toTouch, CHUNK, (id) => database.sourceEntity.update({ where: { id }, data: { lastSeenAt: now, lastSeenFetchId: fetch.id, missCount: 0 } }));
     await inChunks(toMiss, CHUNK, (m) => database.sourceEntity.update({ where: { id: m.id }, data: { missCount: m.miss } }));
     await inChunks(toRemove, CHUNK, (id) => database.sourceEntity.update({ where: { id }, data: { withdrawnAt: now, missCount: MISS_THRESHOLD } }));
-    const changedContacts = new Set<string>();
-    for (const { id, externalId, contact } of contactWrites) {
-      const previous = priorFingerprints.get(id);
-      if (previous && !contact.comparisonCandidates.some((value) => value.split(':')[2] === previous.split(':')[2])) {
-        throw new Error('SOURCE_ENTITY_CONTACT_COMPARISON_KEY_UNAVAILABLE');
-      }
-      const written = await putSourceContact(database, id, contact, now, new Date(now.getTime() + retention.contacts));
-      const priorEntity = existingByExt.get(externalId);
-      if (written && priorEntity && !priorEntity.withdrawnAt &&
-          (previous === undefined || !contact.comparisonCandidates.includes(previous))) {
-        changedContacts.add(id);
-        changes.push({ sourceId, fetchId: fetch.id, externalId, changeType: 'CONTACT_CHANGED', detail: Prisma.JsonNull });
-      }
-    }
     if (changes.length) await database.sourceEntityChange.createMany({
       data: changes.map((change) => ({
         ...change, createdAt: now, expiresAt: new Date(now.getTime() + retention.events),
       })),
     });
-    const companyUpdates = new Set(toUpdate.map(({ id }) => id));
-    const contactOnlyUpdates = [...changedContacts].filter((id) => !companyUpdates.has(id)).length;
 
     const result: AcquireResult = {
       sourceId, status: 'DONE',
-      total: cleaned.length, added: toAdd.length, updated: toUpdate.length + contactOnlyUpdates, removed: toRemove.length, unchanged: toTouch.length - contactOnlyUpdates,
+      total: cleaned.length, added: toAdd.length, updated: toUpdate.length, removed: toRemove.length, unchanged: toTouch.length,
     };
     await database.sourceFetch.update({
       where: { id: fetch.id },

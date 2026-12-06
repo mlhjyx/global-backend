@@ -153,8 +153,3 @@ export function inferConservativeEuUkFallback(
   }
   return null;
 }
-
-/** 将保守法域兜底转换为 `scheduleArticle14NoticeInTransaction` 接受的国别代表码。 */
-export function conservativeCountryCodeForFallback(fallback: 'EU' | 'UK'): 'DE' | 'GB' {
-  return fallback === 'UK' ? 'GB' : 'DE';
-}

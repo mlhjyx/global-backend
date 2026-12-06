@@ -1,4 +1,3 @@
-import { heldContactIds } from '../compliance/binding-review-holds';
 import { loadKnownCompanyEmailSamples } from '../enrichment/waterfall/step0-pattern-inference';
 import { prioritizeVerificationEmails } from './streaming-email-priority';
 import type { PrismaClient } from '@prisma/client';
@@ -26,7 +25,6 @@ import {
   type VerificationEventVerdict,
 } from '../discovery/contact-point-verification-state';
 import { setEmailPointState } from '../discovery/contact-point-writer';
-import { frozenBinding, contactRowKey } from '../discovery/contact-freeze';
 import { loadEmailDerivedNamePendingContactIds } from '../discovery/contact-name-review';
 import type { LawfulBasis, LawfulBasisKind } from '../discovery/provider-contract';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
@@ -91,17 +89,12 @@ function buildSuppressionSets(rows: readonly SuppressionRow[]) {
   return {
     emails: canonicalizeAll('email'),
     domains: canonicalizeAll('domain'),
-    contactKeys: new Set(
-      rows.filter((row) => row.type === 'contact_key').map((row) => row.value.toLowerCase()),
-    ),
   };
 }
 
 function isPointSuppressed(params: {
-  readonly workspaceId: string;
   readonly canonicalEmail: string | null;
   readonly domain: string | null;
-  readonly contactId: string;
   readonly company: {
     readonly name: string;
     readonly domain: string | null;
@@ -113,11 +106,9 @@ function isPointSuppressed(params: {
   const sets = buildSuppressionSets(params.rows);
   const companySuppressed =
     params.company.status === 'SUPPRESSED' || companyMatchesSuppression(params.rows, params.company);
-  const personSuppressed = frozenBinding(sets.contactKeys, params.workspaceId, [contactRowKey(params.contactId)]);
   return (
     !params.canonicalEmail ||
     companySuppressed ||
-    personSuppressed ||
     sets.emails.has(params.canonicalEmail) ||
     (Boolean(params.domain) && sets.domains.has(params.domain!))
   );
@@ -324,17 +315,15 @@ export async function verifyDirectlyScrapedCompanyEmails(
       const rows = await tx.suppressionRecord.findMany({
         where: {
           workspaceId: input.workspaceId,
-          type: { in: ['email', 'domain', 'company_name', 'contact_key'] },
+          type: { in: ['email', 'domain', 'company_name'] },
         },
         select: { type: true, value: true },
       });
-      const heldIds = await heldContactIds(tx,input.workspaceId,points.map(p=>p.contactId));
       const derivedPendingIds = await loadEmailDerivedNamePendingContactIds(
         tx,
         points.map((point) => point.contactId),
       );
       const readable = points.flatMap(point => {
-        if (heldIds.has(point.contactId)) return [];
         try {
           return [{ ...point, value: resolveMaybeEncryptedPii(point.value, PII_PURPOSE.CONTACT_POINT_VALUE),
             contact: {
@@ -451,10 +440,8 @@ export async function verifyDirectlyScrapedCompanyEmails(
       : null;
     const company = point.contact.company;
     const suppressed = isPointSuppressed({
-      workspaceId: input.workspaceId,
       canonicalEmail,
       domain,
-      contactId: point.contactId,
       company,
       rows: suppressionRows,
     });
@@ -522,12 +509,6 @@ export async function verifyDirectlyScrapedCompanyEmails(
       runId: input.runId,
       priorVotes,
       maxCalls: 2,
-      beforeCall: async () => {
-        await deps.prisma.withWorkspace(input.workspaceId, async tx => {
-          await lockWorkspaceSuppressionPolicy(tx,input.workspaceId);
-          if ((await heldContactIds(tx,input.workspaceId,[point.contactId])).size) throw new Error('DSR_CONTACT_HELD');
-        });
-      },
     });
 
     const circuitNow = now();
@@ -593,16 +574,14 @@ export async function verifyDirectlyScrapedCompanyEmails(
       const freshRows = await tx.suppressionRecord.findMany({
         where: {
           workspaceId: input.workspaceId,
-          type: { in: ['email', 'domain', 'company_name', 'contact_key'] },
+          type: { in: ['email', 'domain', 'company_name'] },
         },
         select: { type: true, value: true },
       });
-      if ((await heldContactIds(tx,input.workspaceId,[point.contactId])).size ||
+      if (
         isPointSuppressed({
-          workspaceId: input.workspaceId,
           canonicalEmail,
           domain,
-          contactId: point.contactId,
           company,
           rows: freshRows,
         })

@@ -3,9 +3,6 @@
  * 纯函数，可测试；匹配规则名记入 identity_link.match_rule 供审计。
  */
 import { createHash } from 'node:crypto';
-import type { ProviderContactRecord } from './provider-contract';
-import { companyChannelKey, companyRegistryKey, contactRowKey } from './contact-freeze';
-import { registryPointValues } from './person-binding';
 
 const LEGAL_SUFFIXES =
   /(?<!\p{L})(?:gmbh|ag|kg|kgaa|ohg|mbh|e\.?v\.?|co\.?|ltd\.?\s*şti\.?|ltd\.?|llc|llp|inc\.?|corp\.?|s\.?a\.?|s\.?r\.?l\.?|b\.?v\.?|n\.?v\.?|v\.?o\.?f\.?|oy|ab|as|plc|pty|limited|company|holdings?|sdn\.?\s*bhd\.?|bhd\.?|berhad|ltda\.?|eireli|a\.?ş\.?|şti\.?|ltée|ltee)(?!\p{L})|有限公司|株式会社|주식회사/giu;
@@ -79,12 +76,4 @@ export function companyIdentity(rec: {
     dedupeKey: nameCountryDedupeKey(normalizeCompanyName(rec.name), (rec.country ?? '').toLowerCase()),
     matchRule: 'name_country',
   };
-}
-
-export function contactSuppressionKeys(contact: ProviderContactRecord, companyId: string, adapter: string): string[] {
-  const keys = registryPointValues(adapter, contact.externalIds).map(id => companyRegistryKey(companyId, id));
-  if (contact.expectedContactId) keys.push(contactRowKey(contact.expectedContactId));
-  if (contact.phone) keys.push(companyChannelKey(companyId, { type: 'phone', value: contact.phone }));
-  if (contact.linkedin) keys.push(companyChannelKey(companyId, { type: 'linkedin', value: contact.linkedin }));
-  return keys;
 }
