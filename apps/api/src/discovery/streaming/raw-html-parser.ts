@@ -5,6 +5,7 @@ import { decodeHtmlEntities } from '../../adapters/html-visible-text';
 import {
   decodeObfuscatedEmails,
   extractCfEmails,
+  extractDeobfuscatedEmailsFromHtml,
   extractHtmlMailtoEmails,
 } from '../email-deobfuscation';
 import {
@@ -204,6 +205,9 @@ function collectJsonLdNodes(node: unknown, out: Record<string, unknown>[], depth
   if (nodeTypes(record).includes('person')) return;
   out.push(record);
   if (Array.isArray(record['@graph'])) collectJsonLdNodes(record['@graph'], out, depth + 1);
+  for (const nestedKey of ['contactPoint', 'department', 'publisher'] as const) {
+    if (record[nestedKey]) collectJsonLdNodes(record[nestedKey], out, depth + 1);
+  }
 }
 
 function stringList(value: unknown): string[] {
@@ -408,6 +412,10 @@ export function extractHtmlChannelsAndLinks(
     if (!careersPageUrl && CAREERS_PATH_RE.test(pathname)) {
       careersPageUrl = cleanUrl;
     }
+  }
+
+  for (const email of extractDeobfuscatedEmailsFromHtml(html, { cap: 30, domain })) {
+    allEmails.push(email);
   }
 
   const dedupedEmails = uniqueCapped(allEmails, 20);

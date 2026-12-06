@@ -2,14 +2,19 @@ import { hasBusinessEmailLabel } from '../impressum/collect-company-channels';
 import { parseHTML } from 'linkedom';
 import { isCompanyWebsitePageUrl } from '../impressum/find-legal-pages';
 import { decodeHtmlEntities, stripHtml } from '../impressum/impressum-extract';
-import { restoreCfEmailsInDocument } from '../email-deobfuscation';
+import { restoreObfuscatedEmailsInDocument } from '../email-deobfuscation';
 import { isPdfDocumentUrl } from '../../adapters/pdf-url-guard';
 
-/** Keep only public page content and explicit publisher links (restoring local Cloudflare email obfuscation). */
+/** Keep only public page content and explicit publisher links (restoring local email obfuscation). */
 export function officialContactPage(html: string, url: string, domain: string) {
-  const { document } = parseHTML(html.slice(0, 3_000_000));
+  const boundedHtml = html.slice(0, 3_000_000);
+  const { document } = parseHTML(boundedHtml);
+  // 必须在移除 <script>/<style> 前执行原位还原，以便解析 2A 模板脚本、4A CSS 规则与 4B 内嵌 JSON。
+  restoreObfuscatedEmailsInDocument(document as unknown as Document, {
+    domain,
+    rawHtml: boundedHtml,
+  });
   for (const node of document.querySelectorAll('script:not([type="application/ld+json"]),style,template,noscript')) node.remove();
-  restoreCfEmailsInDocument(document as unknown as Document);
   const links = new Set<string>();
   const businessEmailLinks: string[] = [];
   let base: URL;

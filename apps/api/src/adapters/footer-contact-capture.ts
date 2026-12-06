@@ -21,6 +21,7 @@ import {
   decodeCfEmailElement,
   decodeHtmlEntities,
   decodeObfuscatedEmails,
+  restoreObfuscatedEmailsInDocument,
 } from '../discovery/email-deobfuscation';
 import { canonicalizeSuppressionValue } from '../discovery/suppression-value';
 import { companyNavigationLinks } from '../discovery/website-profile/contact-paths';
@@ -457,6 +458,14 @@ export function extractFooterContactsFromDocument(
   const containers = Array.from(
     document.querySelectorAll('footer, address, [role="contentinfo"]'),
   ).filter((node) => !node.closest('script,style,template,noscript'));
+  if (containers.length > 0) {
+    for (const email of restoreObfuscatedEmailsInDocument(document, {
+      containers,
+      domain: ctx.companyDomain,
+    })) {
+      pushRoleEmailIfAllowed(email, ctx.companyDomain, acc.roleEmails);
+    }
+  }
   for (const container of containers) {
     collectContainerSignals(container, ctx, vatOpts, acc);
   }
