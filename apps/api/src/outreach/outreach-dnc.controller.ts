@@ -45,11 +45,13 @@ import {
 } from './outreach-dnc-service-token.guard';
 import {
   OUTREACH_DNC_MAX_EMAILS,
-  OUTREACH_GLOBAL_DNC_REASONS,
+  OUTREACH_DNC_REASONS,
   OutreachDncService,
-  WORKSPACE_SUPPRESSION_WRITE_REASONS,
-  type OutreachGlobalDncReason,
-  type WorkspaceSuppressionWriteReason,
+  WORKSPACE_SERVICE_SUPPRESSION_REASONS,
+  WORKSPACE_USER_SUPPRESSION_REASONS,
+  type OutreachDncReason,
+  type WorkspaceServiceSuppressionReason,
+  type WorkspaceUserSuppressionReason,
 } from './outreach-dnc.service';
 
 const WORKSPACE_SUPPRESSION_ITEM_SCHEMA = {
@@ -132,11 +134,12 @@ class SuppressOutreachDncDto {
   email!: string;
 
   @ApiProperty({
-    enum: OUTREACH_GLOBAL_DNC_REASONS,
-    description: '平台级全局抑制仅接受硬退信（hard_bounce / bounce）；退订与投诉只写本空间',
+    enum: OUTREACH_DNC_REASONS,
+    description:
+      '仅 hard_bounce / bounce 写入平台全局硬退信表；兼容过渡期继续接受 unsubscribe / complaint / manual / legal 并返回已收到（不写平台表），退订与投诉请改调 /outreach/dnc/workspace/suppress-service',
   })
-  @IsIn(OUTREACH_GLOBAL_DNC_REASONS)
-  reason!: OutreachGlobalDncReason;
+  @IsIn(OUTREACH_DNC_REASONS)
+  reason!: OutreachDncReason;
 
   @ApiProperty({ description: '抑制来源（如 gain-saas:hard_bounce）', maxLength: 64 })
   @IsString()
@@ -154,23 +157,44 @@ class SuppressWorkspaceChannelDto {
   @MaxLength(320)
   value!: string;
 
-  @ApiProperty({
-    enum: WORKSPACE_SUPPRESSION_WRITE_REASONS,
-    description: '原因：recipient_request（客户手动标记「对方要求不再联系」，允许撤回）；unsubscribe_link / unsubscribe / complaint 默认不可撤回',
+  @ApiPropertyOptional({
+    enum: WORKSPACE_USER_SUPPRESSION_REASONS,
+    default: 'recipient_request',
+    description: '原因（客户端点仅支持 recipient_request，即客户手动标记「对方要求不再联系」，支持软撤回）',
   })
-  @IsIn(WORKSPACE_SUPPRESSION_WRITE_REASONS)
-  reason!: WorkspaceSuppressionWriteReason;
+  @IsOptional()
+  @IsIn(WORKSPACE_USER_SUPPRESSION_REASONS)
+  reason?: WorkspaceUserSuppressionReason;
 }
 
-class SuppressWorkspaceChannelServiceDto extends SuppressWorkspaceChannelDto {
-  @ApiProperty({ format: 'uuid', description: '目标工作空间 ID（服务令牌端点显式传入）' })
+class SuppressWorkspaceChannelServiceDto {
+  @ApiProperty({ enum: WORKSPACE_CHANNEL_SUPPRESSION_TYPES, description: '渠道类型：email / phone / whatsapp' })
+  @IsIn(WORKSPACE_CHANNEL_SUPPRESSION_TYPES)
+  type!: WorkspaceChannelSuppressionType;
+
+  @ApiProperty({ description: '渠道值（邮箱地址、E.164 电话或 WhatsApp 号码/链接）', maxLength: 320 })
+  @IsString()
+  @MaxLength(320)
+  value!: string;
+
+  @ApiProperty({
+    enum: WORKSPACE_SERVICE_SUPPRESSION_REASONS,
+    description: '原因（服务端点仅支持退订与投诉：unsubscribe_link / unsubscribe / complaint，写入 LEGAL 不可撤回）',
+  })
+  @IsIn(WORKSPACE_SERVICE_SUPPRESSION_REASONS)
+  reason!: WorkspaceServiceSuppressionReason;
+
+  @ApiProperty({ format: 'uuid', description: '目标工作空间 ID（服务令牌端点显式传入并校验存在）' })
   @IsUUID()
   workspaceId!: string;
 
-  @ApiPropertyOptional({ description: '操作来源/操作人标识（缺省为 gain-saas:unsubscribe）', maxLength: 256 })
+  @ApiPropertyOptional({
+    description: '服务来源标识（服务端自动补齐 service: 前缀，缺省按原因区分 service:gain-saas:unsubscribe 或 service:gain-saas:complaint）',
+    maxLength: 248,
+  })
   @IsOptional()
   @IsString()
-  @MaxLength(256)
+  @MaxLength(248)
   actorId?: string;
 }
 
@@ -196,6 +220,7 @@ class RevokeWorkspaceChannelDto {
 @Controller('outreach/dnc')
 export class OutreachDncController {
   private readonly logger = new Logger(OutreachDncController.name);
+  private legacyGlobalSuppressIgnoredCount = 0;
 
   constructor(private readonly dnc: OutreachDncService) {}
 
@@ -228,9 +253,9 @@ export class OutreachDncController {
     description: 'gain-saas 控制面服务令牌（env OUTREACH_INTERNAL_SERVICE_TOKEN）',
   })
   @ApiOperation({
-    summary: '写入平台级硬退信抑制（仅 hard_bounce / bounce，跨空间共享）',
+    summary: '写入平台级硬退信抑制（仅 hard_bounce / bounce 落平台表，兼容过渡期接受旧原因）',
     description:
-      '服务间端点（gain-saas 控制面，x-service-token）。仅接受硬退信（hard_bounce / bounce）；退订与投诉请写入本空间端点 /outreach/dnc/workspace/suppress-service。规范化邮箱后只存带 pepper HMAC-SHA256，重复写入幂等。',
+      '服务间端点（gain-saas 控制面，x-service-token）。仅 hard_bounce / bounce 写入平台表（只存带 pepper HMAC-SHA256，重复写入幂等）；兼容过渡期对 unsubscribe / complaint / manual / legal 返回 suppressed=true 且不写平台表，避免阻塞旧版 gain-saas 同步队列。退订与投诉请调用 /outreach/dnc/workspace/suppress-service。',
   })
   @ApiEnvelope({
     type: 'object',
@@ -238,8 +263,15 @@ export class OutreachDncController {
     properties: { suppressed: { type: 'boolean' } },
   })
   async suppress(@Body() dto: SuppressOutreachDncDto) {
-    await this.dnc.suppressGlobal(dto);
-    this.logger.log('Global hard-bounce outreach suppression accepted via service token');
+    const result = await this.dnc.suppressGlobal(dto);
+    if (result.written) {
+      this.logger.log('Global hard-bounce outreach suppression accepted via service token');
+    } else {
+      this.legacyGlobalSuppressIgnoredCount += 1;
+      this.logger.warn(
+        `Acknowledged legacy non-hard-bounce global suppression without writing platform table (reason=${dto.reason}, source=${dto.source}, ignoredCount=${this.legacyGlobalSuppressIgnoredCount})`,
+      );
+    }
     return envelope({ suppressed: true });
   }
 
@@ -249,9 +281,9 @@ export class OutreachDncController {
   @RequireScopes('compliance:manage')
   @ApiBearerAuth()
   @ApiOperation({
-    summary: '写入本空间渠道禁联（email / phone / whatsapp，只拦发信和联系）',
+    summary: '客户手动登记本空间渠道禁联（仅 recipient_request，可软撤回）',
     description:
-      '在本空间写入或重新启用 email / phone / whatsapp 禁联，记录当前操作人与时间。recipient_request（对方要求不再联系）支持误点后软撤回；unsubscribe_link / unsubscribe / complaint 默认不可撤回。不隐藏或删除已收录的联系人与渠道。',
+      '在本空间写入或重新启用 email / phone / whatsapp 的 recipient_request（「对方要求不再联系」）禁联，记录当前操作人与时间，支持误点后软撤回。退订链接与投诉只能由服务端或系统写入。只拦发信和联系，不隐藏已收录的联系人与渠道。',
   })
   @ApiEnvelope({
     type: 'object',
@@ -262,10 +294,10 @@ export class OutreachDncController {
     @Ctx() ctx: RequestContext,
     @Body() dto: SuppressWorkspaceChannelDto,
   ) {
-    const suppression = await this.dnc.suppressWorkspace(ctx.workspaceId, {
+    const suppression = await this.dnc.suppressWorkspaceByUser(ctx.workspaceId, {
       type: dto.type,
       value: dto.value,
-      reason: dto.reason,
+      reason: dto.reason ?? 'recipient_request',
       actorId: ctx.userId,
     });
     return envelope({ suppression });
@@ -280,9 +312,9 @@ export class OutreachDncController {
     description: 'gain-saas 控制面服务令牌（env OUTREACH_INTERNAL_SERVICE_TOKEN）',
   })
   @ApiOperation({
-    summary: '服务间写入本空间渠道禁联（供退订链接与外部事件同步至指定空间）',
+    summary: '服务间写入本空间退订或投诉禁联（仅退订与投诉，校验空间存在）',
     description:
-      '服务间端点（gain-saas 控制面，x-service-token）：将退订链接（unsubscribe_link / unsubscribe）或投诉（complaint）写入对应工作空间，不跨客户共享。',
+      '服务间端点（gain-saas 控制面，x-service-token）：校验目标工作空间存在后，将退订链接（unsubscribe_link / unsubscribe）或投诉（complaint）写入对应工作空间（LEGAL，不可撤回），操作人自动带 service: 前缀，不跨客户共享。',
   })
   @ApiEnvelope({
     type: 'object',
@@ -290,11 +322,11 @@ export class OutreachDncController {
     properties: { suppression: WORKSPACE_SUPPRESSION_ITEM_SCHEMA },
   })
   async suppressWorkspaceByService(@Body() dto: SuppressWorkspaceChannelServiceDto) {
-    const suppression = await this.dnc.suppressWorkspace(dto.workspaceId, {
+    const suppression = await this.dnc.suppressWorkspaceByService(dto.workspaceId, {
       type: dto.type,
       value: dto.value,
       reason: dto.reason,
-      actorId: dto.actorId?.trim() || 'gain-saas:unsubscribe',
+      actorId: dto.actorId,
     });
     this.logger.log('Workspace outreach suppression accepted via service token');
     return envelope({ suppression });

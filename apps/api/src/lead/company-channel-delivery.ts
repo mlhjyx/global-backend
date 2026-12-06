@@ -118,6 +118,7 @@ export function companyChannelDelivery(input: CompanyDeliveryInput) {
       channels.set(key, { channel, value, status, source_url: isCompanyChannelUrl(source) ? source : null });
   }
   for (const row of input.company_channels) {
+    if (row.suppression?.suppressed) continue;
     if (
       row.channel === 'email' &&
       (row.email_type === 'personal' ||
@@ -134,7 +135,7 @@ export function companyChannelDelivery(input: CompanyDeliveryInput) {
     if (point.kind === 'contact_form') add('form', point.url, point.status, point.url);
   }
   const social_profiles = input.social_profiles
-    .filter((p) => isCompanyProfile(p.platform, p.url))
+    .filter((p) => !p.suppression?.suppressed && isCompanyProfile(p.platform, p.url))
     .map(({ platform, url, source }) => ({ platform, url, source }));
   for (const profile of social_profiles) {
     if (profile.platform === 'whatsapp') add('whatsapp', profile.url, 'UNVERIFIED', null);

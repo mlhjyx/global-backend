@@ -30,7 +30,10 @@ class RecordContactBounceDto {
   @MaxLength(256)
   messageId!: string;
 
-  @ApiPropertyOptional({ description: 'SMTP 响应码（如 550）', maxLength: 64 })
+  @ApiPropertyOptional({
+    description: 'SMTP 响应码或增强状态码（如 5.1.1、550 5.1.1、5.1.10；仅邮箱不存在类 5.1.1/5.1.2/5.1.3/5.1.6/5.1.10 同步写入平台全局硬退信表）',
+    maxLength: 64,
+  })
   @IsOptional()
   @IsString()
   @MaxLength(64)
@@ -64,7 +67,8 @@ export class ContactBounceController {
     summary: '回写一条投递结果（hard/soft bounce、complaint；messageId 幂等）',
     description:
       '服务间端点（gain-saas SMTP transport，x-service-token）：hard_bounce → 点置 INVALID、写本空间 suppression(email, hard_bounce, ' +
-      'PREFERENCE) 并同步写平台全局硬退信表（跨空间生效）；soft_bounce 同一地址累计第 3 次 → UNKNOWN 且 24h 后重验；complaint → 状态不变、confidence 归 0、' +
+      'PREFERENCE)，仅当增强状态码属于永久邮箱不存在类（5.1.1/5.1.2/5.1.3/5.1.6/5.1.10）时同步写平台全局硬退信表，5.7.x 策略拒收、邮箱满与裸 550 仅写本空间；' +
+      'soft_bounce 同一地址累计第 3 次 → UNKNOWN 且 24h 后重验；complaint → 状态不变、confidence 归 0、' +
       '证据 allowedActions 去 outreach、仅写本空间 suppression(email, complaint, LEGAL)（不跨空间）。每次回写落一行验证事件账（provider=smtp_transport）' +
       '与 email.delivery 证据（无 PII）。messageId 复用返回 duplicate 且无副作用。非 email 点 409，点不存在/跨租户 404。',
   })

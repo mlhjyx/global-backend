@@ -9,6 +9,7 @@ import {
 import type { Prisma } from '@prisma/client';
 import type { RequestContext } from '../auth/request-context';
 import { exportRightsContextForLead } from '../compliance/data-rights.context';
+import { globalSuppressedEmailFacts } from '../outreach/outreach-dnc.service';
 import { DataRightsService, type PolicyDecisionEntry } from '../compliance/data-rights.service';
 import type { DataRightsDecision } from '../compliance/data-rights.types';
 import { isSyntheticDiscoveryProvenance } from '../discovery/evidence-license';
@@ -660,6 +661,7 @@ export class WeeklyReportService {
           sellerProductSummary: snapshot.sellerProductSummary,
           sellerInboundFooter: snapshot.sellerInboundFooter,
           suppressedPhones: facts.suppressedPhones,
+          lookupChannelSuppression: facts.lookupChannelSuppression,
         }),
       );
     }
@@ -826,7 +828,23 @@ export class WeeklyReportService {
         suppressions.filter((row) => row.type === 'whatsapp').map((row) => row.value),
       ),
     ]);
-    const lookupChannelSuppression = buildChannelSuppressionLookup(suppressions);
+    const allEmails: string[] = [];
+    for (const ch of companyChannels) {
+      if (ch.channel === 'email') allEmails.push(ch.value);
+    }
+    for (const pt of contactPoints) {
+      if (pt.kind === 'email') allEmails.push(pt.value);
+    }
+    for (const contact of decisionMakerRows) {
+      for (const pt of contact.contactPoints) {
+        if (pt.type === 'email') allEmails.push(pt.value);
+      }
+    }
+    const globalHardBounces = await globalSuppressedEmailFacts(
+      tx,
+      [...canonicalizeSuppressionValues('email', allEmails)],
+    );
+    const lookupChannelSuppression = buildChannelSuppressionLookup(suppressions, globalHardBounces);
     // BI-15/L5: the newest stored first-contact draft per lead (the platform never sends it).
     const drafts = await tx.leadOutreachDraft.findMany({
       where: { leadId: { in: leads.map((lead) => lead.id) } },
@@ -909,7 +927,7 @@ export class WeeklyReportService {
       reachablePoints: (company: ReportCompany) =>
         reachableCompanyContactPoints(pointsByCompany.get(company.id) ?? [], suppressions, company),
       reachableChannels: (company: ReportCompany) =>
-        filterReachableCompanyChannels(channelsByCompany.get(company.id) ?? [], suppressions, company),
+        filterReachableCompanyChannels(channelsByCompany.get(company.id) ?? [], suppressions, company, globalHardBounces),
       screenings: new Map<string, PriorScreening>(screenings.map((row) => [row.canonicalCompanyId, row])),
       /** Same canonical keys as the accept-time suppression check (companyMatchesSuppression). */
       isListed: (company: ReportCompany): boolean => {

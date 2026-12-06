@@ -26,6 +26,13 @@ import { evaluateMultiChannelOutreachPolicy } from '../outreach/multi-channel-pl
 import { isPlaceholderContact } from '../discovery/providers/contact-quality-filter';
 import { extractCompanySocialProfiles } from '../discovery/company-channels';
 import {
+  canonicalizeSuppressionValue,
+  formatSuppressionReasonLabel,
+  NOT_SUPPRESSED_CHANNEL_STATUS,
+  type ChannelSuppressionStatus,
+  type WorkspaceChannelSuppressionType,
+} from '../discovery/suppression-value';
+import {
   projectStoredAndFallbackSignals,
   type LeadPackageCompanySignal,
 } from '../signals/enrichment-signal-projection';
@@ -74,6 +81,7 @@ export interface BattleCompanyChannel {
   readonly channel: string;
   readonly value: string;
   readonly status?: string;
+  readonly suppression?: ChannelSuppressionStatus;
 }
 
 export interface BattleJudgmentRecord {
@@ -94,6 +102,10 @@ export interface BattleRowBuildInput {
   readonly sellerProductSummary?: string | null;
   readonly sellerInboundFooter?: string | null;
   readonly suppressedPhones?: ReadonlySet<string>;
+  readonly lookupChannelSuppression?: (
+    type: WorkspaceChannelSuppressionType,
+    rawValue: string,
+  ) => ChannelSuppressionStatus;
 }
 
 const NOISE_SCORE_NOTE_RE = /无(?:真实)?意图信号|暂无意图信号|未检测到(?:真实)?意图信号|no intent signal/iu;
@@ -275,10 +287,67 @@ function languageForCountry(country: string | null): string {
   return 'en';
 }
 
-function pickBestEmailPoint(points: readonly BattleContactPoint[]): BattleContactPoint | null {
-  // 禁止把未证实的 pattern_guess 盲猜邮箱选为作战清表首选触达邮箱，防止外贸团队对假地址退信。
-  const emails = points.filter(isUsableOutreachEmailPoint);
-  if (emails.length === 0) return null;
+type ChannelSuppressionLookup = (
+  type: WorkspaceChannelSuppressionType,
+  rawValue: string,
+) => ChannelSuppressionStatus;
+
+function resolveEmailSuppression(
+  value: string,
+  lookup: ChannelSuppressionLookup | undefined,
+  hint?: { suppressed?: boolean; suppressionReason?: string | null; suppression?: ChannelSuppressionStatus },
+): { suppressed: boolean; reason: string | null } {
+  if (hint?.suppressed) {
+    return { suppressed: true, reason: hint.suppressionReason ?? null };
+  }
+  if (hint?.suppression?.suppressed) {
+    return { suppressed: true, reason: hint.suppression.reason };
+  }
+  const status = lookup ? lookup('email', value) : NOT_SUPPRESSED_CHANNEL_STATUS;
+  return status.suppressed
+    ? { suppressed: true, reason: status.reason }
+    : { suppressed: false, reason: null };
+}
+
+function isPhoneChannelSuppressed(
+  value: string,
+  lookup: ChannelSuppressionLookup | undefined,
+  suppressedPhones: ReadonlySet<string> | undefined,
+  hint?: { suppressed?: boolean; suppression?: ChannelSuppressionStatus },
+): boolean {
+  if (hint?.suppressed || hint?.suppression?.suppressed) return true;
+  if (lookup) return lookup('phone', value).suppressed;
+  const canonical = canonicalizeSuppressionValue('phone', value);
+  return Boolean(canonical && suppressedPhones?.has(canonical));
+}
+
+function isWhatsappChannelSuppressed(
+  value: string,
+  lookup: ChannelSuppressionLookup | undefined,
+  suppressedPhones: ReadonlySet<string> | undefined,
+): boolean {
+  if (lookup && lookup('whatsapp', value).suppressed) return true;
+  const canonical = canonicalizeSuppressionValue('whatsapp', value);
+  return Boolean(canonical && suppressedPhones?.has(canonical));
+}
+
+function pickBestEmailPoint(
+  points: readonly BattleContactPoint[],
+  lookup: ChannelSuppressionLookup | undefined,
+): { point: BattleContactPoint | null; firstSuppressedReason: string | null } {
+  // 禁止把未证实的 pattern_guess 盲猜邮箱或已禁联邮箱选为作战清表首选触达邮箱。
+  const usable = points.filter(isUsableOutreachEmailPoint);
+  const emails: BattleContactPoint[] = [];
+  let firstSuppressedReason: string | null = null;
+  for (const point of usable) {
+    const sup = resolveEmailSuppression(point.value, lookup, point);
+    if (sup.suppressed) {
+      if (firstSuppressedReason === null) firstSuppressedReason = sup.reason ?? 'manual';
+      continue;
+    }
+    emails.push(point);
+  }
+  if (emails.length === 0) return { point: null, firstSuppressedReason };
   const rank = (point: BattleContactPoint): number => {
     const state = effectiveEmailVerificationState(point);
     if (state === 'VALID') return 4;
@@ -286,21 +355,41 @@ function pickBestEmailPoint(points: readonly BattleContactPoint[]): BattleContac
     if (state === 'UNKNOWN') return 2;
     return 1;
   };
-  return [...emails].sort((a, b) => rank(b) - rank(a))[0] ?? null;
+  return {
+    point: [...emails].sort((a, b) => rank(b) - rank(a))[0] ?? null,
+    firstSuppressedReason,
+  };
 }
 
-function collectSwitchboardChannels(switchboardContacts: readonly BattleDecisionMaker[]): {
+function collectSwitchboardChannels(
+  switchboardContacts: readonly BattleDecisionMaker[],
+  lookup: ChannelSuppressionLookup | undefined,
+  suppressedPhones: ReadonlySet<string> | undefined,
+): {
   emails: string[];
   phones: string[];
+  firstSuppressedEmailReason: string | null;
 } {
-  return {
-    emails: switchboardContacts.flatMap((c) =>
-      c.points.filter(isUsableOutreachEmailPoint).map((p) => p.value),
-    ),
-    phones: switchboardContacts.flatMap((c) =>
-      c.points.filter((p) => p.type === 'phone' && p.status !== 'INVALID').map((p) => p.value),
-    ),
-  };
+  const emails: string[] = [];
+  const phones: string[] = [];
+  let firstSuppressedEmailReason: string | null = null;
+  for (const c of switchboardContacts) {
+    for (const p of c.points) {
+      if (isUsableOutreachEmailPoint(p)) {
+        const sup = resolveEmailSuppression(p.value, lookup, p);
+        if (sup.suppressed) {
+          if (firstSuppressedEmailReason === null) firstSuppressedEmailReason = sup.reason ?? 'manual';
+        } else {
+          emails.push(p.value);
+        }
+      } else if (p.type === 'phone' && p.status !== 'INVALID') {
+        if (!isPhoneChannelSuppressed(p.value, lookup, suppressedPhones, p)) {
+          phones.push(p.value);
+        }
+      }
+    }
+  }
+  return { emails, phones, firstSuppressedEmailReason };
 }
 
 /** 仅按 A 级职能箱（采购>销售>管理>客服>财务）→ 标准总机 role（info@ 等）→ 其余 other 顺序挑选公司回退箱。 */
@@ -332,8 +421,13 @@ function resolveBattleChannels(
   companyAttributes: Prisma.JsonValue,
   switchboardContacts: readonly BattleDecisionMaker[],
   leadContact: BattleDecisionMaker | null,
+  lookup: ChannelSuppressionLookup | undefined,
+  suppressedPhones: ReadonlySet<string> | undefined,
 ) {
-  const contactEmailPoint = leadContact ? pickBestEmailPoint(leadContact.points) : null;
+  const leadEmailPick = leadContact
+    ? pickBestEmailPoint(leadContact.points, lookup)
+    : { point: null, firstSuppressedReason: null };
+  const contactEmailPoint = leadEmailPick.point;
   const contactLinkedinPoints = leadContact?.points.filter((p) => p.type === 'linkedin') ?? [];
   // #96-6：用 URL 主机与路径严格区分个人领英（/in/ 或 /pub/）与公司领英（/company/ 或 /showcase/）。
   const contactLinkedin =
@@ -349,24 +443,66 @@ function resolveBattleChannels(
   const companyLinkedin =
     (socialLinkedin && isCompanyLinkedinUrl(socialLinkedin) ? socialLinkedin : null) ??
     contactCompanyLinkedin;
-  const socialWhatsapp = socials.find((s) => s.platform === 'whatsapp')?.url ?? null;
+  const rawSocialWhatsapp = socials.find((s) => s.platform === 'whatsapp')?.url ?? null;
+  const socialWhatsapp =
+    rawSocialWhatsapp && !isWhatsappChannelSuppressed(rawSocialWhatsapp, lookup, suppressedPhones)
+      ? rawSocialWhatsapp
+      : null;
   const extraSocials = socials
     .filter((s) => s.platform !== 'linkedin' && s.platform !== 'whatsapp')
     .slice(0, 3)
     .map((s) => `${s.platform.toUpperCase()}:${s.url}`);
-  const switchboard = collectSwitchboardChannels(switchboardContacts);
-  const companyEmails = [
-    ...companyContactChannels.filter((c) => c.channel === 'email' && c.status !== 'INVALID').map((c) => c.value),
-    ...companyContactPoints.filter((p) => p.kind === 'email').map((p) => p.value),
-    ...switchboard.emails,
-  ];
+  const switchboard = collectSwitchboardChannels(switchboardContacts, lookup, suppressedPhones);
+  let companySuppressedEmailReason: string | null = switchboard.firstSuppressedEmailReason;
+  const companyEmails: string[] = [];
+  for (const ch of companyContactChannels) {
+    if (ch.channel !== 'email' || ch.status === 'INVALID') continue;
+    const sup = resolveEmailSuppression(ch.value, lookup, ch);
+    if (sup.suppressed) {
+      if (companySuppressedEmailReason === null) companySuppressedEmailReason = sup.reason ?? 'manual';
+      continue;
+    }
+    companyEmails.push(ch.value);
+  }
+  for (const pt of companyContactPoints) {
+    if (pt.kind !== 'email') continue;
+    const sup = resolveEmailSuppression(pt.value, lookup);
+    if (sup.suppressed) {
+      if (companySuppressedEmailReason === null) companySuppressedEmailReason = sup.reason ?? 'manual';
+      continue;
+    }
+    companyEmails.push(pt.value);
+  }
+  companyEmails.push(...switchboard.emails);
+
   const companyPhone =
-    companyContactChannels.find((c) => c.channel === 'phone' && c.status !== 'INVALID')?.value ??
+    companyContactChannels.find(
+      (c) =>
+        c.channel === 'phone' &&
+        c.status !== 'INVALID' &&
+        !isPhoneChannelSuppressed(c.value, lookup, suppressedPhones, c),
+    )?.value ??
     switchboard.phones[0] ??
     null;
+  const pointWhatsapp =
+    companyContactPoints.find(
+      (p) =>
+        p.kind === 'whatsapp' &&
+        !isWhatsappChannelSuppressed(p.value, lookup, suppressedPhones),
+    )?.value ?? null;
   const chosenEmail = contactEmailPoint?.value ?? pickCompanyFallbackEmail(companyEmails);
   const isContactOwnedEmail = contactEmailPoint !== null;
   const chosenVerificationState = effectiveEmailVerificationState(contactEmailPoint);
+  const primarySuppressedEmailReason =
+    leadEmailPick.firstSuppressedReason ?? companySuppressedEmailReason;
+  const emailVerificationDisplayState =
+    chosenEmail === null
+      ? primarySuppressedEmailReason !== null
+        ? `禁联：${formatSuppressionReasonLabel(primarySuppressedEmailReason)}`
+        : chosenVerificationState
+      : !isContactOwnedEmail && leadEmailPick.firstSuppressedReason !== null
+        ? `${chosenVerificationState}（决策人邮箱禁联：${formatSuppressionReasonLabel(leadEmailPick.firstSuppressedReason)}）`
+        : chosenVerificationState;
   const emailClass = chosenEmail ? classifyContactEmail(chosenEmail).emailType : null;
   const isPersonalOrOtherEmail = emailClass === 'personal' || emailClass === 'other';
   // #96-2：只有真正的 supplier_page 才作为供应商门户升级 B 级；普通 contact_form/form_url/contact_page 仅作备选展示。
@@ -383,11 +519,12 @@ function resolveBattleChannels(
     supplierPortalUrl,
     contactFormOrPageUrl,
     companyPhone,
-    publicWhatsapp: companyContactPoints.find((p) => p.kind === 'whatsapp')?.value ?? socialWhatsapp,
+    publicWhatsapp: pointWhatsapp ?? socialWhatsapp,
     extraSocials,
     chosenEmail,
     isContactOwnedEmail,
     chosenVerificationState,
+    emailVerificationDisplayState,
     emailClass,
     isPersonalEmailForPolicy: isPersonalOrOtherEmail,
     isNamedPersonalEmail: isContactOwnedEmail && isPersonalOrOtherEmail,
@@ -510,6 +647,7 @@ function buildBattleOutreachCopy(args: {
   leadContact: BattleDecisionMaker | null;
   track: ReturnType<typeof classifyBuyingCommitteeTrack>;
   channelTier: ReturnType<typeof classifyContactChannelTier>;
+  hasChosenEmail: boolean;
   emailClass: ReturnType<typeof classifyContactEmail>['emailType'] | null;
   isPersonalEmail: boolean;
   contactLinkedin: string | null;
@@ -521,6 +659,7 @@ function buildBattleOutreachCopy(args: {
     leadContact,
     track,
     channelTier,
+    hasChosenEmail,
     emailClass,
     isPersonalEmail,
     contactLinkedin,
@@ -551,9 +690,9 @@ function buildBattleOutreachCopy(args: {
           commonGroundHook,
         })
       : null;
-  // #96-1：具名个人邮箱绝不生成 C 级 info@ 转介请求信。
+  // #96-1：具名个人邮箱绝不生成 C 级 info@ 转介请求信；无可发邮箱时也不生成开发信。
   const referralDraft =
-    !isPersonalEmail && (channelTier === 'C' || emailClass === 'role')
+    hasChosenEmail && !isPersonalEmail && (channelTier === 'C' || emailClass === 'role')
       ? buildReferralFirstInfoDraft({
           language,
           buyerCompanyName: input.company.name,
@@ -623,6 +762,8 @@ export function buildBattleCsvRow(input: BattleRowBuildInput): BattleCsvRow {
     company.attributes,
     switchboardContacts,
     leadContact,
+    input.lookupChannelSuppression,
+    input.suppressedPhones,
   );
   const track = classifyBuyingCommitteeTrack(leadContact?.title ?? null);
   const channelTier = classifyContactChannelTier({
@@ -662,6 +803,7 @@ export function buildBattleCsvRow(input: BattleRowBuildInput): BattleCsvRow {
     leadContact,
     track,
     channelTier,
+    hasChosenEmail: channels.chosenEmail !== null,
     emailClass: channels.emailClass,
     isPersonalEmail: channels.isNamedPersonalEmail,
     contactLinkedin: channels.contactLinkedin,
@@ -689,7 +831,7 @@ export function buildBattleCsvRow(input: BattleRowBuildInput): BattleCsvRow {
     contactTitle: leadContact?.title ?? null,
     committeeTrack: track.label,
     contactEmail: channels.chosenEmail,
-    emailVerificationState: channels.chosenVerificationState,
+    emailVerificationState: channels.emailVerificationDisplayState,
     // #96-6：LinkedIn 主页列仅展示个人领英（/in/ 或 /pub/），公司领英迁至备选通道 Co-LI。
     linkedinUrl: channels.contactLinkedin,
     triggerHook: trigger.triggerHook,

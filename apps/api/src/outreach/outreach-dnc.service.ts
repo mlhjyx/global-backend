@@ -3,6 +3,7 @@ import {
   ConflictException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
   Optional,
   ServiceUnavailableException,
@@ -25,22 +26,45 @@ import {
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import { encryptPiiCandidates, parseOutreachDncPeppers, PII_PURPOSE } from '../compliance/pii-crypto';
 
-/** 平台级全局表只接受硬退信（跨空间共享），不再接退订或投诉。 */
+/** 平台级全局表实际写入和读取只认硬退信（跨空间共享），不再接退订或投诉。 */
 export const OUTREACH_GLOBAL_DNC_REASONS = ['hard_bounce', 'bounce'] as const;
 export type OutreachGlobalDncReason = (typeof OUTREACH_GLOBAL_DNC_REASONS)[number];
 
-/** 保留旧导出名以减少内部调用点改动，取值范围已收窄为硬退信。 */
-export const OUTREACH_DNC_REASONS = OUTREACH_GLOBAL_DNC_REASONS;
-export type OutreachDncReason = OutreachGlobalDncReason;
+/**
+ * `/outreach/dnc/suppress` 兼容过渡期可接收的原因集合（在原 5 项枚举上仅做加法补充 hard_bounce，
+ * 避免与现网 gain-saas 产生 OpenAPI 破坏性冲突）：硬退信正常落平台表；非硬退信确认收到但不写平台表。
+ */
+export const OUTREACH_DNC_REASONS = [
+  'unsubscribe',
+  'bounce',
+  'hard_bounce',
+  'complaint',
+  'manual',
+  'legal',
+] as const;
+export type OutreachDncReason = (typeof OUTREACH_DNC_REASONS)[number];
 
-/** 本空间渠道禁联允许写入的原因：recipient_request 可软撤回；unsubscribe_link / unsubscribe / complaint 默认不可撤回。 */
-export const WORKSPACE_SUPPRESSION_WRITE_REASONS = [
-  'recipient_request',
+/** JWT 客户端点仅允许客户手动标记「对方要求不再联系」（可软撤回）。 */
+export const WORKSPACE_USER_SUPPRESSION_REASONS = ['recipient_request'] as const;
+export type WorkspaceUserSuppressionReason = (typeof WORKSPACE_USER_SUPPRESSION_REASONS)[number];
+
+/** 服务令牌端点仅允许写入外部退订与投诉（不可撤回，LEGAL）。 */
+export const WORKSPACE_SERVICE_SUPPRESSION_REASONS = [
   'unsubscribe_link',
   'unsubscribe',
   'complaint',
 ] as const;
+export type WorkspaceServiceSuppressionReason = (typeof WORKSPACE_SERVICE_SUPPRESSION_REASONS)[number];
+
+/** 本空间渠道禁联允许写入的全部原因：recipient_request 可软撤回；退订与投诉默认不可撤回。 */
+export const WORKSPACE_SUPPRESSION_WRITE_REASONS = [
+  ...WORKSPACE_USER_SUPPRESSION_REASONS,
+  ...WORKSPACE_SERVICE_SUPPRESSION_REASONS,
+] as const;
 export type WorkspaceSuppressionWriteReason = (typeof WORKSPACE_SUPPRESSION_WRITE_REASONS)[number];
+
+const SERVICE_ACTOR_PREFIX = 'service:';
+const dncReadLogger = new Logger('OutreachDncRead');
 
 export const OUTREACH_DNC_MAX_EMAILS = 50;
 const DNC_HMAC_DOMAIN_TAG = 'outreach-dnc:v1:';
@@ -169,6 +193,9 @@ export async function globalSuppressedEmailFacts(
       process.env.OUTREACH_DNC_HMAC_RETIRED_PEPPERS,
     );
   } catch {
+    dncReadLogger.warn(
+      'OUTREACH_DNC_HMAC_PEPPER unavailable while reading global hard-bounce display facts; falling back to empty set',
+    );
     return new Map();
   }
   const byHash = new Map<string, string>();
@@ -542,19 +569,97 @@ export class OutreachDncService {
   }
 
   /**
-   * 写入或重新启用本空间渠道禁联（email / phone / whatsapp），记录操作人与时间。
+   * 客户通过 JWT 端点手动写入或重新启用本空间禁联（email / phone / whatsapp）。
+   * 仅允许 `recipient_request`（对方要求不再联系，可软撤回）；退订链接与投诉只能由服务令牌或系统回调写入。
+   */
+  async suppressWorkspaceByUser(
+    workspaceId: string,
+    input: {
+      type: WorkspaceChannelSuppressionType;
+      value: unknown;
+      reason?: WorkspaceUserSuppressionReason;
+      actorId: string;
+    },
+  ): Promise<WorkspaceSuppressionView> {
+    const reason = input.reason ?? 'recipient_request';
+    if (!(WORKSPACE_USER_SUPPRESSION_REASONS as readonly string[]).includes(reason)) {
+      invalid(
+        'WORKSPACE_SUPPRESSION_USER_REASON_ONLY',
+        'client endpoint only accepts recipient_request; unsubscribe and complaint must be recorded by service',
+      );
+    }
+    return this.suppressWorkspaceRecord(workspaceId, {
+      type: input.type,
+      value: input.value,
+      reason,
+      actorId: input.actorId,
+      verifyWorkspaceExists: false,
+    });
+  }
+
+  /**
+   * 服务间端点写入本空间退订或投诉禁联（email / phone / whatsapp）：
+   *  - 校验目标工作空间存在（不存在返回 404 WORKSPACE_NOT_FOUND）；
+   *  - 仅接受 unsubscribe_link / unsubscribe / complaint（写入 LEGAL，不可撤回）；
+   *  - 操作人统一带 `service:` 前缀，缺省按原因区分（unsubscribe / complaint），避免与客户用户 ID 混淆。
+   */
+  async suppressWorkspaceByService(
+    workspaceId: string,
+    input: {
+      type: WorkspaceChannelSuppressionType;
+      value: unknown;
+      reason: WorkspaceServiceSuppressionReason;
+      actorId?: string;
+    },
+  ): Promise<WorkspaceSuppressionView> {
+    if (!(WORKSPACE_SERVICE_SUPPRESSION_REASONS as readonly string[]).includes(input.reason)) {
+      invalid(
+        'WORKSPACE_SUPPRESSION_SERVICE_REASON_ONLY',
+        'service endpoint only accepts unsubscribe_link, unsubscribe, or complaint',
+      );
+    }
+    const rawActor = typeof input.actorId === 'string' ? input.actorId.trim() : '';
+    const defaultActor =
+      input.reason === 'complaint' ? 'gain-saas:complaint' : 'gain-saas:unsubscribe';
+    let normalizedActor: string;
+    if (!rawActor) {
+      normalizedActor = `${SERVICE_ACTOR_PREFIX}${defaultActor}`;
+    } else if (rawActor.startsWith(SERVICE_ACTOR_PREFIX)) {
+      const suffix = rawActor.slice(SERVICE_ACTOR_PREFIX.length).trim();
+      if (!suffix) {
+        invalid('WORKSPACE_SUPPRESSION_INVALID_ACTOR', 'actorId after service: prefix must not be empty');
+      }
+      normalizedActor = `${SERVICE_ACTOR_PREFIX}${suffix}`;
+    } else {
+      normalizedActor = `${SERVICE_ACTOR_PREFIX}${rawActor}`;
+    }
+    if (normalizedActor.length > MAX_ACTOR_ID_LENGTH) {
+      invalid('WORKSPACE_SUPPRESSION_INVALID_ACTOR', 'actorId must be 1..256 characters including service: prefix');
+    }
+    return this.suppressWorkspaceRecord(workspaceId, {
+      type: input.type,
+      value: input.value,
+      reason: input.reason,
+      actorId: normalizedActor,
+      verifyWorkspaceExists: true,
+    });
+  }
+
+  /**
+   * 写入或重新启用本空间渠道禁联（内部统一实现，调用方必须经过 user/service 入口的策略校验）。
    * - `recipient_request`：写入 PREFERENCE，支持误点后软撤回与重新启用；
    * - `unsubscribe_link` / `unsubscribe` / `complaint`：写入 LEGAL，不可撤回；
    *   若同一地址此前为 `recipient_request`（无论有效或已撤回），单向升级为 LEGAL 不可撤回；
    *   若同一地址已有更严的不可撤回记录，收到 `recipient_request` 时幂等保留原更严记录不降级。
    */
-  async suppressWorkspace(
+  private async suppressWorkspaceRecord(
     workspaceId: string,
     input: {
       type: WorkspaceChannelSuppressionType;
       value: unknown;
       reason: WorkspaceSuppressionWriteReason;
       actorId: string;
+      verifyWorkspaceExists: boolean;
     },
   ): Promise<WorkspaceSuppressionView> {
     const canonical = this.canonicalChannelValue(input.type, input.value);
@@ -572,6 +677,20 @@ export class OutreachDncService {
     const now = new Date();
 
     return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      if (input.verifyWorkspaceExists) {
+        const workspace = await tx.workspace.findUnique({
+          where: { id: workspaceId },
+          select: { id: true },
+        });
+        if (!workspace) {
+          throw new NotFoundException({
+            error: {
+              code: 'WORKSPACE_NOT_FOUND',
+              message: 'workspace not found',
+            },
+          });
+        }
+      }
       await lockWorkspaceSuppressionPolicy(tx, workspaceId);
       const existing = await tx.suppressionRecord.findUnique({
         where: {
@@ -737,22 +856,30 @@ export class OutreachDncService {
     });
   }
 
-  /** Record a platform-wide hard bounce suppression fact; duplicate writes are no-ops (append-only). */
+  /**
+   * 写入平台级硬退信抑制（幂等 append-only）。
+   * 兼容过渡期仍接受旧请求原因（unsubscribe / complaint / manual / legal）：
+   * 仅 hard_bounce / bounce 落平台表（返回 `{ written: true }`）；
+   * 非硬退信直接确认收到且不写平台表（返回 `{ written: false }`），防止卡住现网 gain-saas 同步队列。
+   */
   async suppressGlobal(input: {
     email: unknown;
-    reason: OutreachGlobalDncReason;
+    reason: OutreachDncReason;
     source: string;
-  }): Promise<void> {
+  }): Promise<{ written: boolean }> {
     const email = this.canonicalEmail(input.email);
-    if (!(OUTREACH_GLOBAL_DNC_REASONS as readonly string[]).includes(input.reason)) {
+    if (!(OUTREACH_DNC_REASONS as readonly string[]).includes(input.reason)) {
       invalid(
-        'OUTREACH_DNC_GLOBAL_HARD_BOUNCE_ONLY',
-        'global suppression only accepts hard_bounce or bounce',
+        'OUTREACH_DNC_INVALID_REASON',
+        'reason must be unsubscribe, bounce, hard_bounce, complaint, manual, or legal',
       );
     }
     const source = typeof input.source === 'string' ? input.source.trim() : '';
     if (!source || source.length > 64) {
       invalid('OUTREACH_DNC_INVALID_SOURCE', 'source must be 1..64 characters');
+    }
+    if (!(OUTREACH_GLOBAL_DNC_REASONS as readonly string[]).includes(input.reason)) {
+      return { written: false };
     }
     const storageHash = this.storageEmailHash(email);
     if (!this.platformWriter) {
@@ -791,5 +918,6 @@ export class OutreachDncService {
       ],
       skipDuplicates: true,
     });
+    return { written: true };
   }
 }

@@ -3917,7 +3917,7 @@
     },
     "/api/v1/outreach/dnc/suppress": {
       "post": {
-        "description": "服务间端点（gain-saas 控制面，x-service-token）。仅接受硬退信（hard_bounce / bounce）；退订与投诉请写入本空间端点 /outreach/dnc/workspace/suppress-service。规范化邮箱后只存带 pepper HMAC-SHA256，重复写入幂等。",
+        "description": "服务间端点（gain-saas 控制面，x-service-token）。仅 hard_bounce / bounce 写入平台表（只存带 pepper HMAC-SHA256，重复写入幂等）；兼容过渡期对 unsubscribe / complaint / manual / legal 返回 suppressed=true 且不写平台表，避免阻塞旧版 gain-saas 同步队列。退订与投诉请调用 /outreach/dnc/workspace/suppress-service。",
         "operationId": "OutreachDncController_suppress_v1",
         "parameters": [
           {
@@ -3968,7 +3968,7 @@
             }
           }
         },
-        "summary": "写入平台级硬退信抑制（仅 hard_bounce / bounce，跨空间共享）",
+        "summary": "写入平台级硬退信抑制（仅 hard_bounce / bounce 落平台表，兼容过渡期接受旧原因）",
         "tags": [
           "Outreach"
         ]
@@ -3976,7 +3976,7 @@
     },
     "/api/v1/outreach/dnc/workspace/suppress": {
       "post": {
-        "description": "在本空间写入或重新启用 email / phone / whatsapp 禁联，记录当前操作人与时间。recipient_request（对方要求不再联系）支持误点后软撤回；unsubscribe_link / unsubscribe / complaint 默认不可撤回。不隐藏或删除已收录的联系人与渠道。",
+        "description": "在本空间写入或重新启用 email / phone / whatsapp 的 recipient_request（「对方要求不再联系」）禁联，记录当前操作人与时间，支持误点后软撤回。退订链接与投诉只能由服务端或系统写入。只拦发信和联系，不隐藏已收录的联系人与渠道。",
         "operationId": "OutreachDncController_suppressWorkspace_v1",
         "parameters": [],
         "requestBody": {
@@ -4095,7 +4095,7 @@
             "bearer": []
           }
         ],
-        "summary": "写入本空间渠道禁联（email / phone / whatsapp，只拦发信和联系）",
+        "summary": "客户手动登记本空间渠道禁联（仅 recipient_request，可软撤回）",
         "tags": [
           "Outreach"
         ],
@@ -4106,7 +4106,7 @@
     },
     "/api/v1/outreach/dnc/workspace/suppress-service": {
       "post": {
-        "description": "服务间端点（gain-saas 控制面，x-service-token）：将退订链接（unsubscribe_link / unsubscribe）或投诉（complaint）写入对应工作空间，不跨客户共享。",
+        "description": "服务间端点（gain-saas 控制面，x-service-token）：校验目标工作空间存在后，将退订链接（unsubscribe_link / unsubscribe）或投诉（complaint）写入对应工作空间（LEGAL，不可撤回），操作人自动带 service: 前缀，不跨客户共享。",
         "operationId": "OutreachDncController_suppressWorkspaceByService_v1",
         "parameters": [
           {
@@ -4230,7 +4230,7 @@
             }
           }
         },
-        "summary": "服务间写入本空间渠道禁联（供退订链接与外部事件同步至指定空间）",
+        "summary": "服务间写入本空间退订或投诉禁联（仅退订与投诉，校验空间存在）",
         "tags": [
           "Outreach"
         ]
@@ -4712,7 +4712,7 @@
     },
     "/api/v1/contact-points/{pointId}/bounce-events": {
       "post": {
-        "description": "服务间端点（gain-saas SMTP transport，x-service-token）：hard_bounce → 点置 INVALID、写本空间 suppression(email, hard_bounce, PREFERENCE) 并同步写平台全局硬退信表（跨空间生效）；soft_bounce 同一地址累计第 3 次 → UNKNOWN 且 24h 后重验；complaint → 状态不变、confidence 归 0、证据 allowedActions 去 outreach、仅写本空间 suppression(email, complaint, LEGAL)（不跨空间）。每次回写落一行验证事件账（provider=smtp_transport）与 email.delivery 证据（无 PII）。messageId 复用返回 duplicate 且无副作用。非 email 点 409，点不存在/跨租户 404。",
+        "description": "服务间端点（gain-saas SMTP transport，x-service-token）：hard_bounce → 点置 INVALID、写本空间 suppression(email, hard_bounce, PREFERENCE)，仅当增强状态码属于永久邮箱不存在类（5.1.1/5.1.2/5.1.3/5.1.6/5.1.10）时同步写平台全局硬退信表，5.7.x 策略拒收、邮箱满与裸 550 仅写本空间；soft_bounce 同一地址累计第 3 次 → UNKNOWN 且 24h 后重验；complaint → 状态不变、confidence 归 0、证据 allowedActions 去 outreach、仅写本空间 suppression(email, complaint, LEGAL)（不跨空间）。每次回写落一行验证事件账（provider=smtp_transport）与 email.delivery 证据（无 PII）。messageId 复用返回 duplicate 且无副作用。非 email 点 409，点不存在/跨租户 404。",
         "operationId": "ContactBounceController_record_v1",
         "parameters": [
           {
@@ -23879,10 +23879,14 @@
           "reason": {
             "type": "string",
             "enum": [
+              "unsubscribe",
+              "bounce",
               "hard_bounce",
-              "bounce"
+              "complaint",
+              "manual",
+              "legal"
             ],
-            "description": "平台级全局抑制仅接受硬退信（hard_bounce / bounce）；退订与投诉只写本空间"
+            "description": "仅 hard_bounce / bounce 写入平台全局硬退信表；兼容过渡期继续接受 unsubscribe / complaint / manual / legal 并返回已收到（不写平台表），退订与投诉请改调 /outreach/dnc/workspace/suppress-service"
           },
           "source": {
             "type": "string",
@@ -23916,18 +23920,15 @@
           "reason": {
             "type": "string",
             "enum": [
-              "recipient_request",
-              "unsubscribe_link",
-              "unsubscribe",
-              "complaint"
+              "recipient_request"
             ],
-            "description": "原因：recipient_request（客户手动标记「对方要求不再联系」，允许撤回）；unsubscribe_link / unsubscribe / complaint 默认不可撤回"
+            "default": "recipient_request",
+            "description": "原因（客户端点仅支持 recipient_request，即客户手动标记「对方要求不再联系」，支持软撤回）"
           }
         },
         "required": [
           "type",
-          "value",
-          "reason"
+          "value"
         ]
       },
       "SuppressWorkspaceChannelServiceDto": {
@@ -23950,22 +23951,21 @@
           "reason": {
             "type": "string",
             "enum": [
-              "recipient_request",
               "unsubscribe_link",
               "unsubscribe",
               "complaint"
             ],
-            "description": "原因：recipient_request（客户手动标记「对方要求不再联系」，允许撤回）；unsubscribe_link / unsubscribe / complaint 默认不可撤回"
+            "description": "原因（服务端点仅支持退订与投诉：unsubscribe_link / unsubscribe / complaint，写入 LEGAL 不可撤回）"
           },
           "workspaceId": {
             "type": "string",
             "format": "uuid",
-            "description": "目标工作空间 ID（服务令牌端点显式传入）"
+            "description": "目标工作空间 ID（服务令牌端点显式传入并校验存在）"
           },
           "actorId": {
             "type": "string",
-            "description": "操作来源/操作人标识（缺省为 gain-saas:unsubscribe）",
-            "maxLength": 256
+            "description": "服务来源标识（服务端自动补齐 service: 前缀，缺省按原因区分 service:gain-saas:unsubscribe 或 service:gain-saas:complaint）",
+            "maxLength": 248
           }
         },
         "required": [
@@ -24082,7 +24082,7 @@
           },
           "smtpCode": {
             "type": "string",
-            "description": "SMTP 响应码（如 550）",
+            "description": "SMTP 响应码或增强状态码（如 5.1.1、550 5.1.1、5.1.10；仅邮箱不存在类 5.1.1/5.1.2/5.1.3/5.1.6/5.1.10 同步写入平台全局硬退信表）",
             "maxLength": 64
           },
           "receivedAt": {

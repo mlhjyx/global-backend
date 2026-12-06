@@ -1,4 +1,5 @@
 import { DERIVED_NAME_DISPLAY_TAG } from '../discovery/contact-name-review';
+import { formatSuppressionReasonLabel } from '../discovery/suppression-value';
 import { clamp01 } from '../lead/scoring';
 import { deriveFitReasonCodes } from '../lead/reason-codes';
 import { leadSignals } from '../lead/lead-package';
@@ -141,6 +142,7 @@ const MAX_DECISION_MAKER_CELL_CHARS = 2_000;
 const CONTACT_POINT_TYPE_LABELS: Readonly<Record<string, string>> = Object.freeze({
   email: '邮箱',
   phone: '电话',
+  whatsapp: 'WhatsApp',
   linkedin: 'LinkedIn',
 });
 
@@ -163,7 +165,7 @@ function decisionMakersCell(contacts: NonNullable<WeeklyReportRowInput['decision
       .slice(0, MAX_POINTS_PER_DECISION_MAKER)
       .map(
         (point) =>
-          `${labelOf(CONTACT_POINT_TYPE_LABELS, point.type)} ${point.value}（${point.status}${point.suppressed ? ' · 已退订' : ''}）`,
+          `${labelOf(CONTACT_POINT_TYPE_LABELS, point.type)} ${point.value}（${point.status}${point.suppressed ? ` · ${formatSuppressionReasonLabel(point.suppressionReason)}` : ''}）`,
       );
     const head = metaParts.length > 0 ? `${contact.fullName}（${metaParts.join(' · ')}）` : contact.fullName;
     lines.push(points.length > 0 ? `${head}：${points.join('；')}` : head);

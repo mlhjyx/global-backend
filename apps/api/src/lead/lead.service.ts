@@ -835,7 +835,7 @@ export class LeadService {
         const delivery = buildLeadPackage({
           lead,
           company: effectiveCompany,
-          contactPoints: channels.contactPoints,
+          contactPoints: channels.deliveryContactPoints,
           companyChannels: channels.companyChannels,
           socialProfiles: channels.socialProfiles,
           companySignals: deliverySignals,

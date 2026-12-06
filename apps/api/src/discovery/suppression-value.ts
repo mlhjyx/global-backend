@@ -57,6 +57,24 @@ export function isWorkspaceSuppressionRevocable(row: {
   );
 }
 
+const SUPPRESSION_REASON_LABELS: Readonly<Record<string, string>> = Object.freeze({
+  recipient_request: '对方要求不再联系',
+  unsubscribe_link: '已退订',
+  unsubscribe: '已退订',
+  complaint: '投诉',
+  hard_bounce: '硬退信',
+  bounce: '硬退信',
+  legal: '法定禁联',
+  manual: '手动禁联',
+  sanctions_hold: '制裁复核中',
+});
+
+/** 导出与界面展示共用的中文禁联原因标签，按原因区分，避免一律写成「已退订」。 */
+export function formatSuppressionReasonLabel(reason: string | null | undefined): string {
+  const key = (reason ?? '').trim().toLowerCase();
+  return Object.hasOwn(SUPPRESSION_REASON_LABELS, key) ? SUPPRESSION_REASON_LABELS[key]! : '已禁联';
+}
+
 function isoTimestamp(value: Date | string | null | undefined): string | null {
   if (!value) return null;
   if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : null;
