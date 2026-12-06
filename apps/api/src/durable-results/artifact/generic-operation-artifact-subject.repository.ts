@@ -42,30 +42,12 @@ export interface ResolvedGenericOperationArtifactSubject extends GenericOperatio
   readonly workspaceId: string;
 }
 
-export interface GenericOperationArtifactSubjectTombstone extends GenericOperationArtifactSubjectRef {
-  readonly workspaceId: string;
-  readonly deletionRequestId: string;
-  readonly tombstonedAt: string;
-  readonly artifactCount: number;
-  readonly replay: boolean;
-}
-
 type SubjectRow = Readonly<{
   artifact_id: unknown;
   workspace_id: unknown;
   subject_type: unknown;
   subject_id: unknown;
   created_at: unknown;
-}>;
-
-type TombstoneRow = Readonly<{
-  workspace_id: unknown;
-  subject_type: unknown;
-  subject_id: unknown;
-  deletion_request_id: unknown;
-  tombstoned_at: unknown;
-  artifact_count: unknown;
-  replay: unknown;
 }>;
 
 type SubjectBindingRow = SubjectRow & Readonly<{ replay: unknown }>;
@@ -213,37 +195,6 @@ function parseResolvedSubjectRow(
     workspaceId: uuid(source.workspace_id),
     subjectType: subjectType(source.subject_type),
     subjectId: uuid(source.subject_id),
-  });
-}
-
-function parseTombstoneRow(
-  value: unknown,
-): GenericOperationArtifactSubjectTombstone {
-  const source = closedRecord(value, [
-    "workspace_id",
-    "subject_type",
-    "subject_id",
-    "deletion_request_id",
-    "tombstoned_at",
-    "artifact_count",
-    "replay",
-  ]) as TombstoneRow;
-  if (
-    typeof source.artifact_count !== "number" ||
-    !Number.isSafeInteger(source.artifact_count) ||
-    source.artifact_count < 0 ||
-    typeof source.replay !== "boolean"
-  ) {
-    return invalid();
-  }
-  return Object.freeze({
-    workspaceId: uuid(source.workspace_id),
-    subjectType: subjectType(source.subject_type),
-    subjectId: uuid(source.subject_id),
-    deletionRequestId: uuid(source.deletion_request_id),
-    tombstonedAt: canonicalTimestamp(source.tombstoned_at),
-    artifactCount: source.artifact_count,
-    replay: source.replay,
   });
 }
 
@@ -397,39 +348,5 @@ export class GenericOperationArtifactSubjectRepository {
       )
     `);
     return Object.freeze(rows.map(parseSubjectRow));
-  }
-
-  async tombstoneSubject(
-    tx: Prisma.TransactionClient,
-    input: Readonly<{
-      workspaceId: string;
-      deletionRequestId: string;
-      subjectRef: GenericOperationArtifactSubjectRef;
-    }>,
-  ): Promise<GenericOperationArtifactSubjectTombstone> {
-    const workspaceId = assertWorkspace(input.workspaceId);
-    const deletionRequestId = uuid(input.deletionRequestId);
-    const subjectRef = parseGenericOperationArtifactSubjectRef(
-      input.subjectRef,
-    );
-    const rows = await tx.$queryRaw<TombstoneRow[]>(Prisma.sql`
-      SELECT * FROM tombstone_workspace_generic_operation_artifact_subject_v1(
-        ${workspaceId}::uuid,
-        ${subjectRef.subjectType},
-        ${subjectRef.subjectId}::uuid,
-        ${deletionRequestId}::uuid
-      )
-    `);
-    if (rows.length !== 1) return invalid();
-    const tombstone = parseTombstoneRow(rows[0]);
-    if (
-      tombstone.workspaceId !== workspaceId ||
-      tombstone.subjectType !== subjectRef.subjectType ||
-      tombstone.subjectId !== subjectRef.subjectId ||
-      tombstone.deletionRequestId !== deletionRequestId
-    ) {
-      return invalid();
-    }
-    return tombstone;
   }
 }

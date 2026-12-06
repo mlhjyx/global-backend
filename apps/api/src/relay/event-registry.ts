@@ -16,7 +16,6 @@ export const INTERNAL_COMMANDS: ReadonlySet<string> = new Set([
   'DiscoveryRunRequested',
   'QualifyRequested',
   'LeadRejudgeRequested',
-  'DeletionRequested', // 收口⑥ PR-B：relay dispatch → 起 deletionWorkflow（Art.17 擦除编排）
   'SellerDocumentCleanupRequested', // S1a 内部文档清理命令（subjectType=seller_document）
   'PersonalArtifactCleanupRequested',
   MEMORY_OUTREACH_OUTCOME_EVENT,
@@ -35,10 +34,15 @@ export const INTEGRATION_EVENTS: ReadonlySet<string> = new Set([
   'ClaimRevoked',
   'ClaimExpired',
   'KnowledgeConflictDetected',
-  'DeletionCompleted', // 收口⑥ PR-B：擦除完成对外交付事件（🔴 payload 只计数 + subject 引用，无 PII）
   'SellerDocumentCleanupCompleted', // S1a 内部文档清理完成（counts + id 引用，无原句/人名）
   'CampaignPlanJobFailed', // ch08 §3.1.4：失败回写第二通道（控制面 PATCH 重试耗尽后的 outbox 兜底）
   'SanctionsListStale', // ch08 §3.1.12：制裁名单陈旧告警（审计/运营可见；无 PII）
+]);
+
+/** 已退役命令/事件（2026-12-07 合规精简）：不进入分发或交付，由 relay 停靠并记录明确的退役原因。 */
+export const RETIRED_OUTBOX_EVENTS: ReadonlySet<string> = new Set([
+  'DeletionRequested',
+  'DeletionCompleted',
 ]);
 
 /** pull sink：SaaS 主动 GET /events + POST /events/ack。 */
@@ -110,21 +114,6 @@ const CANDIDATE_BATCH_REQUIRED = [
   "scored",
   "queues",
   "candidates",
-] as const;
-
-const DELETION_COMPLETED_REQUIRED = [
-  "snapshot_version",
-  "deletion_request_id",
-  "subject_type",
-  "subject_ref",
-  "contacts_erased",
-  "contact_points_erased",
-  "field_evidence_erased",
-  "signals_revoked",
-  "companies_suppressed",
-  "leads_rescore_requested",
-  "rule_version",
-  "erased_at",
 ] as const;
 
 const ENVELOPE_ONLY_INTEGRATION_EVENTS: ReadonlySet<string> = new Set([
@@ -273,45 +262,6 @@ export function matchesLeadsScoredPayload(ev: PayloadEvent): boolean {
   );
 }
 
-/** DeletionCompleted/v1 的最小结构门（payload 无 PII，只有计数与引用）。 */
-export function matchesDeletionCompletedPayload(ev: PayloadEvent): boolean {
-  if (ev.eventType !== "DeletionCompleted") return true;
-  const payload = payloadRecord(ev);
-  const counts = [
-    "contacts_erased",
-    "contact_points_erased",
-    "field_evidence_erased",
-    "signals_revoked",
-    "companies_suppressed",
-    "leads_rescore_requested",
-  ] as const;
-  return Boolean(
-    payload &&
-      ev.schemaVersion === 1 &&
-      hasRequiredKeys(payload, DELETION_COMPLETED_REQUIRED) &&
-      payload.snapshot_version === 1 &&
-      typeof payload.deletion_request_id === "string" &&
-      UUID.test(payload.deletion_request_id) &&
-      (payload.subject_type === "contact" || payload.subject_type === "company") &&
-      typeof payload.subject_ref === "string" &&
-      UUID.test(payload.subject_ref) &&
-      counts.every(
-        (key) =>
-          typeof payload[key] === "number" &&
-          Number.isSafeInteger(payload[key]) &&
-          Number(payload[key]) >= 0,
-      ) &&
-      (payload.erased_contact_refs === undefined ||
-        (payload.subject_type === "company" &&
-          Array.isArray(payload.erased_contact_refs) &&
-          payload.erased_contact_refs.every(
-            (ref) => typeof ref === "string" && UUID.test(ref),
-          ))) &&
-      typeof payload.rule_version === "string" &&
-      typeof payload.erased_at === "string",
-  );
-}
-
 /** SellerDocumentCleanupCompleted/v1：内部文档清理完成，只含计数与 ID 引用。 */
 export function matchesSellerDocumentCleanupCompletedPayload(ev: PayloadEvent): boolean {
   if (ev.eventType !== "SellerDocumentCleanupCompleted") return true;
@@ -350,7 +300,6 @@ const INTEGRATION_PAYLOAD_VALIDATORS: Readonly<
   LeadQualifiedContactsRefreshed: matchesContactRefresh,
   CandidateBatchCompleted: matchesCandidateBatchCompletedPayload,
   DiscoveryRunCompleted: matchesDiscoveryRunCompletedDelivery,
-  DeletionCompleted: matchesDeletionCompletedPayload,
   SellerDocumentCleanupCompleted: matchesSellerDocumentCleanupCompletedPayload,
 };
 

@@ -153,26 +153,6 @@ export class EnrichmentExecutionQueryRepository {
 }
 
 
-/** Audited DSR redaction in the caller's existing freeze/erase transaction. Never deletes ledger or rewrites funds. */
-export async function redactEnrichmentSubject(tx: Prisma.TransactionClient, input: {
-  workspaceId: string; subjectType: "contact" | "company"; subjectId: string; deletionRequestId: string;
-}): Promise<Readonly<{ headsRedacted: number; stepsRedacted: number }>> {
-  if (!uuid(input.workspaceId) || !uuid(input.subjectId) || !uuid(input.deletionRequestId) || (input.subjectType !== "contact" && input.subjectType !== "company")) throw new EnrichmentSafetyError("INVALID_PLAN");
-  const heads = await tx.$queryRaw<{ redacted: number }[]>`UPDATE public.contact_enrichment_execution
-    SET target_snapshot='[]'::jsonb,status='REDACTED',
-        result_snapshot=jsonb_build_object(
-          'version',1,
-          'targetCount',LEAST(10,GREATEST(0,COALESCE(NULLIF(frozen_limits->>'targetCount','')::int,jsonb_array_length(target_snapshot),0))),
-          'newCandidatePoints',LEAST(10,GREATEST(0,COALESCE(NULLIF(result_snapshot->>'newCandidatePoints','')::int,0))),
-          'contacts','[]'::jsonb)
-    WHERE workspace_id=${input.workspaceId}::uuid AND ((${input.subjectType}::text='company' AND company_id=${input.subjectId}::uuid) OR (${input.subjectType}::text='contact' AND id IN (SELECT execution_id FROM public.contact_enrichment_execution_step WHERE workspace_id=${input.workspaceId}::uuid AND contact_id=${input.subjectId}::uuid))) RETURNING 1 AS redacted`;
-  const steps = await tx.$queryRaw<{ redacted: number }[]>`UPDATE public.contact_enrichment_execution_step
-    SET contact_id=NULL,candidate_ref=NULL,input_fingerprint=NULL,domain_state='REDACTED'
-    WHERE workspace_id=${input.workspaceId}::uuid AND ((${input.subjectType}::text='company' AND execution_id IN (SELECT id FROM public.contact_enrichment_execution WHERE workspace_id=${input.workspaceId}::uuid AND company_id=${input.subjectId}::uuid)) OR (${input.subjectType}::text='contact' AND contact_id=${input.subjectId}::uuid)) RETURNING 1 AS redacted`;
-  return Object.freeze({ headsRedacted: heads.length, stepsRedacted: steps.length });
-}
-
-
 /** Persist the original settled reference on the step index. Parameterized source only; real PG is a separate gate. */
 /** Company-scoped keyset listing of already admitted heads; SELECT-only. */
 export async function listCompanyEnrichmentHeads(database: WorkspaceEnrichmentTransactions, context: { workspaceId: string; companyId: string }, page: {

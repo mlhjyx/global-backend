@@ -117,11 +117,6 @@ export async function readStreamingContactEnrichmentResult(
       JOIN public.contact_enrichment_attempt a ON a.workspace_id = c.workspace_id AND a.contact_id = c.id
       WHERE NOT head.company_suppressed AND c.workspace_id = head.workspace_id AND c.company_id = head.company_id
         AND a.run_id = head.run_id::text AND a.created_at >= head.started_at AT TIME ZONE 'UTC'
-        AND NOT EXISTS (
-          SELECT 1 FROM public.deletion_request d
-          WHERE d.workspace_id = c.workspace_id AND d.subject_type = 'contact' AND d.subject_id = c.id
-            AND d.status <> 'RECEIVED'
-        )
       GROUP BY c.id
       ORDER BY min(a.attempted_at), c.id
       LIMIT 10

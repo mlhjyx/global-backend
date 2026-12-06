@@ -1,7 +1,11 @@
 import { continueAsNew, patched, proxyActivities, sleep, workflowInfo } from '@temporalio/workflow';
 import type { DeletionActivities } from './deletion.activities';
-import type { DeletionWorkflowInput, ErasureCounts, LocatedDeletionTargets } from '../compliance/deletion.types';
+import type { DeletionWorkflowInput, LocatedDeletionTargets } from '../compliance/deletion.types';
 import type { SellerDocumentEraseProgress, SellerDocumentErasureCounts } from '../seller-knowledge/seller-document-cleanup.types';
+
+/** 仅用于兼容联系人/公司历史工作流重放的类型形状（当前活动仅受理 seller_document）。 */
+type LegacyReplayEraseResult = { readonly contactsErased?: number };
+type LegacyReplayCompleteResult = SellerDocumentErasureCounts & { awaitingReview?: true };
 
 const acts = proxyActivities<DeletionActivities>({
   startToCloseTimeout: '5 minutes',
@@ -12,18 +16,19 @@ const acts = proxyActivities<DeletionActivities>({
 const BLOB_RETRY_DELAYS = ['5 seconds', '10 seconds', '15 seconds'] as const;
 
 /**
- * 删除编排（收口⑥ PR-B，GDPR Art.17）：冻结 → 擦除 → 回执 三段活动（各幂等，CAS 守状态）。
- * 任一步异常 → failDeletion 标 FAILED 后重抛（失败可观测；Temporal 记录 + 可人工重启）。
- * 🔴 located 只含 uuid + 计数，进 workflow 历史无 PII。sandbox：本文件只 import @temporalio/workflow + 类型。
+ * 卖家文档清理编排（复用了 deletionWorkflow 名称与三段式状态机）：冻结 → 分批擦除与对象删除 → 回执。
+ * 联系人与公司擦除流程已退役，当前活动仅受理 `subjectType = 'seller_document'`；保留历史运行时守卫与
+ * `patched('dsr-binding-adjudication-v1')` 分支以确保历史执行确定性重放；任一步异常 → failDeletion 标 FAILED 后重抛。
+ * sandbox：本文件只 import @temporalio/workflow + 类型。
  */
 export async function deletionWorkflow(
   input: DeletionWorkflowInput,
-): Promise<ErasureCounts | SellerDocumentErasureCounts> {
+): Promise<SellerDocumentErasureCounts> {
   try {
     const located: LocatedDeletionTargets = await acts.freezeSubject(input);
     // The seller-document cleanup is resumable: each call erases one bounded
     // batch and reports whether every batch finished.
-    let erased: ErasureCounts | SellerDocumentEraseProgress = await acts.eraseSubject({ input, located });
+    let erased: SellerDocumentEraseProgress | LegacyReplayEraseResult = await acts.eraseSubject({ input, located });
     while ('done' in erased && !erased.done) {
       erased = await acts.eraseSubject({ input, located });
     }
@@ -40,12 +45,12 @@ export async function deletionWorkflow(
         erased = await acts.eraseSubject({ input, located });
       }
     }
-    let result = await acts.completeDeletion({ input, located });
+    let result: LegacyReplayCompleteResult = await acts.completeDeletion({ input, located });
     if (patched('dsr-binding-adjudication-v1')) {
       while ('awaitingReview' in result && result.awaitingReview) {
         if (workflowInfo().continueAsNewSuggested) return continueAsNew<typeof deletionWorkflow>(input);
         await sleep('1 hour');
-        result = await acts.completeDeletion({input,located});
+        result = await acts.completeDeletion({ input, located });
       }
     }
     return result;

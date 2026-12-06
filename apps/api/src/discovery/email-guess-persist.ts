@@ -1,4 +1,3 @@
-import { heldContactIds } from '../compliance/binding-review-holds';
 import { Prisma } from '@prisma/client';
 import { GuessResult } from './email-guesser';
 import { LawfulBasis } from './provider-contract';
@@ -12,7 +11,6 @@ import { currentWorkspacePiiContext } from '../compliance/pii-crypto.extension';
 import { companyMatchesSuppression, canonicalizeSuppressionValue, canonicalizeSuppressionValues,
 } from './suppression-value';
 import { lockWorkspaceSuppressionPolicy } from './suppression-policy-lock';
-import { frozenBinding, contactRowKey } from './contact-freeze';
 import {
   catchAllClassFromEmailVerdictDetail,
   catchAllFromVerdictDetail,
@@ -177,7 +175,7 @@ export async function persistGuessedEmail(
   if (!company || company.status === 'SUPPRESSED') return { persisted: false, reason: 'suppressed' };
 
   const currentSuppressions = await tx.suppressionRecord.findMany({
-    where: { type: { in: ['domain', 'company_name', 'email', 'contact_key'] } },
+    where: { type: { in: ['domain', 'company_name', 'email'] } },
     select: { type: true, value: true },
   });
   if (companyMatchesSuppression(currentSuppressions, company)) {
@@ -193,10 +191,7 @@ export async function persistGuessedEmail(
     where: { id: args.contactId },
     select: { id: true },
   });
-  if (!contact || (await heldContactIds(tx,args.workspaceId,[args.contactId])).size) return { persisted: false, reason: 'suppressed' };
-  const suppressedContactKeys = new Set(
-    currentSuppressions.filter((row) => row.type === 'contact_key').map((row) => row.value.toLowerCase()),
-  );
+  if (!contact) return { persisted: false, reason: 'suppressed' };
   const suppressedDomains = canonicalizeSuppressionValues('domain',
     currentSuppressions.filter(row => row.type === 'domain').map(row => row.value));
   const emailDomain = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
@@ -210,8 +205,7 @@ export async function persistGuessedEmail(
   if (
     !email ||
     effectiveSuppressedEmails.has(email) ||
-    (!!emailDomain && suppressedDomains.has(emailDomain)) ||
-    frozenBinding(suppressedContactKeys, args.workspaceId, [contactRowKey(args.contactId)])
+    (!!emailDomain && suppressedDomains.has(emailDomain))
   ) {
     return { persisted: false, reason: 'suppressed' };
   }

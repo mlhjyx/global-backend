@@ -5,12 +5,11 @@
  * 用 `inferEmailPattern` + `applyLearnedPattern` 推断当前联系人的候选邮箱，经抑制门、
  * 合法性依据门（personal/other 一律 fail-closed）与验证瀑布核验：
  *  - 仅当验证瀑布明确裁决 `VALID` 时才零 finder 成本落库（provider = 'pattern_inferred'，
- *    finderAttempts = 0）并在 EU/UK 同步排期 GDPR Art.14 通知；
+ *    finderAttempts = 0）；
  *  - 未命中格式、或验证非 VALID（INVALID / CATCH_ALL_RISKY / UNKNOWN）时直接回退付费 finder 瀑布，
  *    绝不误存低置信度猜邮。
  */
 import type { Prisma } from '@prisma/client';
-import { scheduleArticle14NoticeInTransaction } from '../../compliance/article14-lia.service';
 import {
   evaluateEmailGate,
   resolveEmailVerificationPolicy,
@@ -28,11 +27,7 @@ import {
   verifiedAtStateColumns,
 } from '../../discovery/contact-point-verification-state';
 import { setEmailPointState, upsertProviderEmailPoint } from '../../discovery/contact-point-writer';
-import {
-  conservativeCountryCodeForFallback,
-  inferConservativeEuUkFallback,
-  resolveCompanyJurisdiction,
-} from '../../discovery/jurisdiction-resolver';
+import { resolveCompanyJurisdiction } from '../../discovery/jurisdiction-resolver';
 import {
   applyLearnedPattern,
   inferEmailPattern,
@@ -94,42 +89,6 @@ export function hasAnyEnrichmentPath(
   verifiersCount: number,
 ): boolean {
   return findersCount > 0 || (Boolean(knownSamples?.length) && verifiersCount > 0);
-}
-
-/** EU/UK 具名邮箱（personal/other）入库时同事务排期 GDPR Art.14 通知（缺国别时对明确欧洲信号保守 Fail-Closed）。 */
-export async function maybeScheduleEnrichedArticle14(
-  tx: Prisma.TransactionClient,
-  args: {
-    workspaceId: string;
-    contactId: string;
-    companyName?: string | null;
-    country?: string | null;
-    domain?: string | null;
-    emailType: ContactEmailType;
-    sourceCategory: string;
-    acquiredAt: Date;
-  },
-): Promise<void> {
-  if (!isPersonalOrOtherEmailType(args.emailType)) return;
-  const noticeModel = (tx as { article14Notice?: { findFirst?: unknown } }).article14Notice;
-  if (typeof noticeModel?.findFirst !== 'function') return;
-  const resolved = resolveCompanyJurisdiction({
-    name: args.companyName,
-    domain: args.domain,
-    country: args.country,
-  })?.iso;
-  const fallback = resolved
-    ? null
-    : inferConservativeEuUkFallback({ name: args.companyName, domain: args.domain });
-  const effectiveCountry = resolved ?? (fallback ? conservativeCountryCodeForFallback(fallback) : null);
-  if (!effectiveCountry) return;
-  await scheduleArticle14NoticeInTransaction(tx, {
-    workspaceId: args.workspaceId,
-    subjectId: args.contactId,
-    country: effectiveCountry,
-    sourceCategory: fallback ? `${args.sourceCategory}:conservative_eu_fallback` : args.sourceCategory,
-    acquiredAt: args.acquiredAt,
-  });
 }
 
 /** VALID 个人邮箱入库后在进程内回传给同公司后续联系人用于格式学习。 */
@@ -399,28 +358,6 @@ export async function tryStep0PatternInference(
         catchAllClass: verification.resolved.catchAllClass,
         lastVerificationEventId: lastEventId,
       });
-      const resolvedCountry = resolveCompanyJurisdiction({
-        domain: input.domain,
-        country: input.country,
-      })?.iso;
-      const euFallback = resolvedCountry
-        ? null
-        : inferConservativeEuUkFallback({ domain: input.domain });
-      const effectiveCountry =
-        resolvedCountry ?? (euFallback ? conservativeCountryCodeForFallback(euFallback) : null);
-      if (
-        effectiveCountry &&
-        (emailType === 'personal' || emailType === 'other') &&
-        typeof (tx as { article14Notice?: { findFirst?: unknown } }).article14Notice?.findFirst === 'function'
-      ) {
-        await scheduleArticle14NoticeInTransaction(tx, {
-          workspaceId: input.workspaceId,
-          subjectId: input.contactId,
-          country: effectiveCountry,
-          sourceCategory: euFallback ? 'pattern_inferred:conservative_eu_fallback' : 'pattern_inferred',
-          acquiredAt: attemptedAt,
-        });
-      }
       return { pointId: point.id, lastEventId };
     });
 

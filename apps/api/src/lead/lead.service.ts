@@ -1,4 +1,3 @@
-import { heldContactIds } from '../compliance/binding-review-holds';
 import { loadManufacturerProofExpiries } from './manufacturer-proof-validity';
 import {
   ConflictException,
@@ -37,7 +36,6 @@ import { coversCurrentSanctionsLists, loadSanctionsCoverage, recordSanctionsEvid
 import { loadSanctionsReview, lockSanctionsReview, reviewStateForScreen } from '../sanctions/sanctions-review-store';
 import { loadLeadPackageSanctions } from './lead-package-sanctions';
 import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
-import { frozenBinding, contactRowKey } from '../discovery/contact-freeze';
 import { loadEmailDerivedNamePendingContactIds } from '../discovery/contact-name-review';
 import { isSyntheticDiscoveryProvenance } from '../discovery/evidence-license';
 import { collectProductReadPage } from '../discovery/product-read-pagination';
@@ -637,7 +635,7 @@ export class LeadService {
         }
         const suppressionRows = await tx.suppressionRecord.findMany({
           where: {
-            type: { in: ['domain', 'company_name', 'email', 'contact_key', 'phone', 'whatsapp'] },
+            type: { in: ['domain', 'company_name', 'email', 'phone', 'whatsapp'] },
           },
           select: { type: true, value: true },
         });
@@ -656,15 +654,9 @@ export class LeadService {
           'domain',
           suppressionRows.filter((row) => row.type === 'domain').map((row) => row.value),
         );
-        const heldIds = await heldContactIds(tx,ctx.workspaceId,company.contacts.map(c => c.id));
-        const suppressedContactKeys = new Set(
-          suppressionRows.filter((row) => row.type === 'contact_key').map((row) => row.value.toLowerCase()),
-        );
         const suppressedContactIds = new Set(
           company.contacts
             .filter((contact) => {
-              if (heldIds.has(contact.id)) return true;
-              if (frozenBinding(suppressedContactKeys, ctx.workspaceId, [contactRowKey(contact.id)])) return true;
               return contact.contactPoints.some((point) => {
                 if (point.type !== 'email') return false;
                 const email = canonicalizeSuppressionValue('email', point.value);

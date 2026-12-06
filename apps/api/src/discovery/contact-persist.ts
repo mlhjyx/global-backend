@@ -1,8 +1,7 @@
 import { cleanDiscoveredContactTitle } from './providers/team-context-title';
 import { Prisma } from '@prisma/client';
-import { contactSuppressionKeys } from './identity';
 import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
-import { blockedIdentityTargets, loadCompanyPeople, normalizedChannel, recordRegistryObservation, registryPointValues, similarNames } from './person-binding';
+import { loadCompanyPeople, normalizedChannel, recordRegistryObservation, registryPointValues, similarNames } from './person-binding';
 import { resolvePersonIdentity, PersonResolveHit } from './person-identity';
 import { GENERIC_CONTACT_TITLE, type LawfulBasis, type ProviderContactRecord } from './provider-contract';
 import {
@@ -11,7 +10,6 @@ import {
   blindContactKeyCandidates,
   PII_PURPOSE,
 } from '../compliance/pii-crypto';
-import { scheduleArticle14NoticeInTransaction } from '../compliance/article14-lia.service';
 import { cleanEmail } from '../acquisition/clean';
 import { classifyContactEmail } from './contact-classifier';
 import { canonicalizeSuppressionValue, canonicalizeSuppressionValues,
@@ -27,11 +25,8 @@ import { upsertObservedContactPoint } from './contact-point-writer';
 import { directoryMemberContactAddressEnabled } from './directory-card-evidence';
 import {
   backfillCompanyCountryFromChannels,
-  conservativeCountryCodeForFallback,
-  inferConservativeEuUkFallback,
   resolveCompanyJurisdiction,
 } from './jurisdiction-resolver';
-import { frozenBinding } from './contact-freeze';
 
 /** field_evidence 的 email 值分级：职能邮箱 amber（ePrivacy），人名邮箱 red（GDPR Art.4）。 */
 function emailDataClass(email: string): 'amber' | 'red' {
@@ -109,14 +104,8 @@ export async function persistDiscoveredContacts(
     };
   }
 
-  // Codex P1「Add a person-level suppression」的消费侧：被 Art.17 擦除的具名人 person-level 禁联键（email-独立），
-  // 命中则跳过重建——即便该人换了邮箱/无邮箱再被发现（此前只按 email 禁联 → 换邮箱即漏）。值为盲化 HMAC，本表不存人名明文。
-  // 本 suppression 复读与 DSR freeze/erase 写入共用 workspace advisory lock，且统一遵守
-  // advisory → company/contact row lock 顺序。因此：DSR 先获锁并提交时，本事务必能看到 contact_key；
-  // 本事务先获锁时，本次入库被线性化为早于后续 suppression 事实。长时网络调用不持有该锁，
-  // 但结果提交必须在该锁下重读当前禁联事实，从而不依赖调用前快照。
   const currentSuppressions = await tx.suppressionRecord.findMany({
-    where: { type: { in: ['contact_key', 'email', 'domain', 'company_name'] } },
+    where: { type: { in: ['email', 'domain', 'company_name'] } },
     select: { type: true, value: true },
   });
   if (companyMatchesSuppression(currentSuppressions, locked[0])) {
@@ -132,9 +121,6 @@ export async function persistDiscoveredContacts(
       suppressed: true,
     };
   }
-  const suppressedContactKeys = new Set(
-    currentSuppressions.filter((row) => row.type === 'contact_key').map((row) => row.value.toLowerCase()),
-  );
   const effectiveSuppressedEmails = new Set([
     ...args.suppressedEmails,
     ...canonicalizeSuppressionValues(
@@ -148,7 +134,7 @@ export async function persistDiscoveredContacts(
   );
 
   const people = await loadCompanyPeople(tx, args.workspaceId, args.company.id);
-  const blockedIds = await blockedIdentityTargets(tx,args.workspaceId,people.map(p => p.id),suppressedContactKeys);
+  let countryBackfillChecked = false;
   for (const candidate of args.contacts) {
     const title = cleanDiscoveredContactTitle(candidate.title, candidate.fullName);
     if (title?.toLowerCase() === GENERIC_CONTACT_TITLE) {
@@ -168,13 +154,6 @@ export async function persistDiscoveredContacts(
     }
     const emailDomain = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
     if (email && (effectiveSuppressedEmails.has(email) || (!!emailDomain && suppressedDomains.has(emailDomain)))) {
-      skippedSuppressed += 1;
-      continue;
-    }
-    // person-level 禁联复检（公司域内、email-独立键**变体集**，与冻结所写同源）：换邮箱/无邮箱/**跨源不同拼写**
-    //（变音丢弃/德语 ASCII/分解 Unicode/"Surname,Given" 语序）再现，任一变体命中禁联表即拦下。
-    const bindings = contactSuppressionKeys(c, args.company.id, args.adapterKey);
-    if (frozenBinding(suppressedContactKeys, args.workspaceId, bindings)) {
       skippedSuppressed += 1;
       continue;
     }
@@ -211,10 +190,6 @@ export async function persistDiscoveredContacts(
       continue;
     }
     const hit: PersonResolveHit | null = rosterTarget ? { contactId: rosterTarget.id, matchRule: 'roster_target' } : candidateHit;
-    if (hit && blockedIds.has(hit.contactId)) {
-      skippedSuppressed += 1;
-      continue;
-    }
     const scope = { workspaceId: args.workspaceId, purpose: PII_PURPOSE.CONTACT_DEDUPE_KEY };
     const observation = observationKey(args, c, email);
     if (!hit && observation && await tx.canonicalContact.findFirst({
@@ -351,18 +326,33 @@ export async function persistDiscoveredContacts(
       });
       storedInference = inferred;
     }
-    await maybeScheduleContactArticle14(tx, {
-      workspaceId: args.workspaceId,
-      companyId: args.company.id,
-      contactId,
-      name: locked[0].name,
-      country: locked[0].country,
-      domain: locked[0].domain,
-      attributes: locked[0].attributes,
-      adapterKey: args.adapterKey,
-      email: email ?? storedInference,
-      personalData: c.personalData,
-    });
+    if (!countryBackfillChecked) {
+      const persistedEmail = email ?? storedInference;
+      const emailType = persistedEmail ? classifyContactEmail(persistedEmail).emailType : null;
+      const isPersonalRecord = Boolean(c.personalData) || emailType === 'personal' || emailType === 'other';
+      if (isPersonalRecord) {
+        countryBackfillChecked = true;
+        const directResolved = resolveCompanyJurisdiction({
+          name: locked[0].name,
+          domain: locked[0].domain,
+          country: locked[0].country,
+          attributes: locked[0].attributes,
+        })?.iso;
+        if (!directResolved) {
+          const backfilled = await backfillCompanyCountryFromChannels(tx, {
+            workspaceId: args.workspaceId,
+            company: {
+              id: args.company.id,
+              name: locked[0].name,
+              domain: locked[0].domain,
+              country: locked[0].country,
+              attributes: locked[0].attributes,
+            },
+          });
+          if (backfilled?.iso) locked[0].country = backfilled.iso;
+        }
+      }
+    }
     const [updated] = await loadCompanyPeople(tx, args.workspaceId, args.company.id, contactId);
     if (updated) {
       const index = people.findIndex(person => person.id === contactId);
@@ -373,84 +363,6 @@ export async function persistDiscoveredContacts(
     else created += 1;
   }
   return { created, merged, skippedSuppressed, skippedInvalid };
-}
-
-/** 具名联系人或 personal/other 邮箱在 EU/UK 入库时同事务排期 GDPR Art.14 通知（缺国别时对明确欧洲信号保守 Fail-Closed）。 */
-async function maybeScheduleContactArticle14(
-  tx: Prisma.TransactionClient,
-  args: {
-    workspaceId: string;
-    companyId: string;
-    contactId: string;
-    name?: string | null;
-    country?: string | null;
-    domain?: string | null;
-    attributes?: unknown;
-    adapterKey: string;
-    email?: string;
-    personalData?: boolean;
-  },
-): Promise<void> {
-  const emailType = args.email ? classifyContactEmail(args.email).emailType : null;
-  const isPersonalRecord =
-    Boolean(args.personalData) || emailType === 'personal' || emailType === 'other';
-  if (!isPersonalRecord) return;
-  const noticeModel = (tx as { article14Notice?: { findFirst?: unknown } }).article14Notice;
-  if (typeof noticeModel?.findFirst !== 'function') return;
-
-  const directResolved = resolveCompanyJurisdiction({
-    name: args.name,
-    domain: args.domain,
-    country: args.country,
-    attributes: args.attributes,
-  })?.iso;
-  const resolvedCountry =
-    directResolved ??
-    (
-      await backfillCompanyCountryFromChannels(tx, {
-        workspaceId: args.workspaceId,
-        company: {
-          id: args.companyId,
-          name: args.name,
-          domain: args.domain,
-          country: args.country,
-          attributes: args.attributes,
-        },
-      })
-    )?.iso;
-
-  let effectiveCountry: string | undefined = resolvedCountry;
-  let sourceCategory = args.adapterKey;
-  if (!effectiveCountry) {
-    let targetMarkets: string[] | undefined;
-    const directFallback = inferConservativeEuUkFallback({ name: args.name, domain: args.domain });
-    let fallback = directFallback;
-    if (!fallback) {
-      const icpModel = (tx as { icpDefinition?: { findMany?: unknown } }).icpDefinition;
-      if (typeof icpModel?.findMany === 'function') {
-        const icps = await tx.icpDefinition.findMany({
-          where: { workspaceId: args.workspaceId, status: 'ACTIVE' },
-          select: { targetMarkets: true },
-          take: 5,
-        });
-        targetMarkets = icps.flatMap((row) =>
-          Array.isArray(row.targetMarkets)
-            ? row.targetMarkets.filter((m): m is string => typeof m === 'string')
-            : [],
-        );
-        fallback = inferConservativeEuUkFallback({ name: args.name, domain: args.domain }, targetMarkets);
-      }
-    }
-    if (!fallback) return;
-    effectiveCountry = conservativeCountryCodeForFallback(fallback);
-    sourceCategory = `${args.adapterKey}:conservative_eu_fallback`;
-  }
-  await scheduleArticle14NoticeInTransaction(tx, {
-    workspaceId: args.workspaceId,
-    subjectId: args.contactId,
-    country: effectiveCountry,
-    sourceCategory,
-  });
 }
 
 function observationKey(args: PersistDiscoveredContactsArgs, c: ProviderContactRecord, email?: string) {

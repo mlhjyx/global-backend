@@ -1,8 +1,8 @@
 /**
- * 21 列受审计多通道作战清表（Battle CSV）行构造器（Batch 1.4-C + Batch 1.8A 升级）。
+ * 20 列受审计多通道作战清表（Battle CSV）行构造器（Batch 1.4-C + Batch 1.8A 升级）。
  *
  * 将已过 DataRights EXPORT / 制裁 / 合成隔离 / 抑制过滤后的线索、决策人、公司联络点、
- * 真实公司信号（Trigger）、评审准则证据、Art.14/LIA 合规记录组装为 `BattleCsvRow`，
+ * 真实公司信号（Trigger）、评审准则证据组装为 `BattleCsvRow`，
  * 并经 `renderBattleCsv()` 输出带 UTF-8 BOM 与 CWE-1236 公式中和的正式 CSV。
  */
 import type { Prisma } from '@prisma/client';
@@ -88,8 +88,6 @@ export interface BattleRowBuildInput {
   readonly draft: { subject: string; body: string } | null;
   readonly judgmentRecord?: BattleJudgmentRecord | null;
   readonly companySignals?: readonly LeadPackageCompanySignal[];
-  readonly article14StatusByContactId?: ReadonlyMap<string, string>;
-  readonly hasActiveWorkspaceLia?: boolean;
   readonly sellerName?: string | null;
   readonly sellerProductSummary?: string | null;
   readonly sellerInboundFooter?: string | null;
@@ -577,9 +575,7 @@ function buildBattleOutreachCopy(args: {
   };
 }
 
-function formatBattleComplianceAndAltChannels(args: {
-  input: BattleRowBuildInput;
-  leadContact: BattleDecisionMaker | null;
+function formatBattleAltChannels(args: {
   d3: ReturnType<typeof evaluateMultiChannelOutreachPolicy>;
   supplierPortalUrl: string | null;
   contactFormOrPageUrl: string | null;
@@ -587,10 +583,8 @@ function formatBattleComplianceAndAltChannels(args: {
   companyPhone: string | null;
   publicWhatsapp: string | null;
   extraSocials: readonly string[];
-}): { legalNoticeStatus: string; vendorPortalOrWhatsapp: string | null } {
+}): string | null {
   const {
-    input,
-    leadContact,
     d3,
     supplierPortalUrl,
     contactFormOrPageUrl,
@@ -599,17 +593,6 @@ function formatBattleComplianceAndAltChannels(args: {
     publicWhatsapp,
     extraSocials,
   } = args;
-  const recordedArt14 = leadContact?.id ? input.article14StatusByContactId?.get(leadContact.id) : undefined;
-  const art14Status = recordedArt14
-    ? `Art.14:${recordedArt14}`
-    : d3.requiresArticle14Notice
-      ? 'Art.14:REQUIRED'
-      : 'Art.14:N/A';
-  const liaStatus = d3.requiresLiaRecord
-    ? input.hasActiveWorkspaceLia
-      ? 'LIA:ACTIVE'
-      : 'LIA:PENDING'
-    : 'LIA:N/A';
   const portalOrWa = [
     supplierPortalUrl ? `Portal:${supplierPortalUrl}` : null,
     contactFormOrPageUrl && contactFormOrPageUrl !== supplierPortalUrl
@@ -622,13 +605,10 @@ function formatBattleComplianceAndAltChannels(args: {
   ]
     .filter(Boolean)
     .join(' | ');
-  return {
-    legalNoticeStatus: `${art14Status}; ${liaStatus}`,
-    vendorPortalOrWhatsapp: portalOrWa || null,
-  };
+  return portalOrWa || null;
 }
 
-/** 将单条已核准线索转换为 21 列作战表行。 */
+/** 将单条已核准线索转换为 20 列作战表行。 */
 export function buildBattleCsvRow(input: BattleRowBuildInput): BattleCsvRow {
   const { lead, company, companyContactPoints, companyContactChannels = [], decisionMakers } = input;
   const namedDecisionMakers = decisionMakers.filter((dm) => !isPlaceholderContact(dm));
@@ -683,9 +663,7 @@ export function buildBattleCsvRow(input: BattleRowBuildInput): BattleCsvRow {
     contactLinkedin: channels.contactLinkedin,
     commonGroundHook: trigger.commonGroundHook,
   });
-  const compliance = formatBattleComplianceAndAltChannels({
-    input,
-    leadContact,
+  const vendorPortalOrWhatsapp = formatBattleAltChannels({
     d3,
     supplierPortalUrl: channels.supplierPortalUrl,
     contactFormOrPageUrl: channels.contactFormOrPageUrl,
@@ -713,9 +691,8 @@ export function buildBattleCsvRow(input: BattleRowBuildInput): BattleCsvRow {
     triggerHook: trigger.triggerHook,
     linkedinNote: copy.linkedinNote,
     referralInfoDraft: copy.referralInfoDraft,
-    vendorPortalOrWhatsapp: compliance.vendorPortalOrWhatsapp,
+    vendorPortalOrWhatsapp,
     complianceTag: d3.complianceTag,
-    legalNoticeStatus: compliance.legalNoticeStatus,
     sellerInboundFooter: input.sellerInboundFooter ?? null,
     forwardableBlurb: copy.forwardableBlurb,
     outreachWindow: countryOutreachWindow(effectiveCountry),

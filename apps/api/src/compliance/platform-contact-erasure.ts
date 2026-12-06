@@ -57,17 +57,3 @@ export function platformContactKeyCommitment(): string {
 export async function lockPlatformContactErasure(tx: Pick<Prisma.TransactionClient, '$queryRaw'>): Promise<void> {
   await tx.$queryRaw`SELECT public.lock_platform_contact_erasure_v1()::text`;
 }
-
-/** Only call inside the tenant DSR transaction. Never return a match count. */
-export async function erasePlatformContacts(
-  tx: Prisma.TransactionClient,
-  identities: readonly PlatformContactIdentity[],
-): Promise<void> {
-  const keys = [...new Set(identities.flatMap(platformContactKeys))];
-  if (!keys.length) return;
-  const proof = platformContactKeyCommitment();
-  for (let offset = 0; offset < keys.length; offset += 256) {
-    const batch = keys.slice(offset, offset + 256);
-    await tx.$queryRaw(Prisma.sql`SELECT public.erase_platform_contacts_v1(${batch}::text[], ${proof})::text`);
-  }
-}
