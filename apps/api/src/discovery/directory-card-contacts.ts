@@ -43,6 +43,7 @@ export interface DirectoryCardContactsPayload {
 export interface SecretariatContactExclusions {
   readonly domains: ReadonlySet<string>;
   readonly phoneDigits: ReadonlySet<string>;
+  readonly emails?: ReadonlySet<string>;
 }
 
 export interface ExtractDirectoryCardContactsOptions {
@@ -662,12 +663,205 @@ function phoneComparisonDigits(raw: string): string[] {
   return [...keys];
 }
 
+const CF_EMAIL_HREF_HEX_RE = /\/cdn-cgi\/l\/email-protection#([0-9a-f]{8,512})/iu;
+
+const NAMED_EMAIL_ENTITIES: Readonly<Record<string, string>> = {
+  commat: '@',
+  period: '.',
+  lowbar: '_',
+  hyphen: '-',
+  dash: '-',
+  plus: '+',
+  amp: '&',
+};
+
+const DELIMITED_AT_MARKER_RE =
+  /(?:\[\s?(?:at|@|ät|arroba|chez)\s?\]|\(\s?(?:at|@|ät|arroba|chez)\s?\)|\{\s?(?:at|@|ät|arroba|chez)\s?\}|<\s?(?:at|ät)\s?>)/giu;
+const DELIMITED_DOT_TOKEN_RE =
+  /\s{0,2}(?:\[\s?(?:dot|punkt|point)\s?\]|\(\s?(?:dot|punkt|point)\s?\)|\{\s?(?:dot|punkt|point)\s?\}|<\s?(?:dot|punkt|point)\s?>)\s{0,2}/giu;
+const WORD_OR_DELIMITED_DOT_RE =
+  /\s{0,2}(?:\[\s?(?:dot|punkt|point)\s?\]|\(\s?(?:dot|punkt|point)\s?\)|\{\s?(?:dot|punkt|point)\s?\}|<\s?(?:dot|punkt|point)\s?>|\s(?:dot|punkt|point)\s)\s{0,2}/giu;
+const BARE_AT_DOT_ANCHOR_RE =
+  /(?:\[\s?(?:dot|punkt|point)\s?\]|\(\s?(?:dot|punkt|point)\s?\)|\{\s?(?:dot|punkt|point)\s?\}|\b(?:dot|punkt)\b)/giu;
+
+const PROSE_AT_LOCAL_STOPWORDS = new Set([
+  'is', 'are', 'was', 'were', 'be', 'been', 'to', 'of', 'in', 'on', 'for', 'with', 'from', 'by', 'as',
+  'at', 'or', 'and', 'the', 'this', 'that', 'these', 'those', 'our', 'your', 'their', 'its', 'his', 'her',
+  'us', 'me', 'you', 'we', 'they', 'him', 'them', 'here', 'there', 'where', 'when', 'while', 'also',
+  'look', 'looking', 'click', 'found', 'based', 'located', 'headquartered', 'available', 'working',
+  'call', 'visit', 'reach', 'meet', 'join', 'stay', 'open', 'closed', 'starts', 'ends', 'held', 'hosted',
+  'presented', 'exhibit', 'exhibiting', 'listed', 'registered', 'stationed', 'situated',
+]);
+
+const KNOWN_OBFUSCATED_TLDS = new Set([
+  'com', 'org', 'net', 'edu', 'gov', 'io', 'eu', 'co', 'info', 'biz', 'tech', 'group', 'global', 'energy',
+  'de', 'uk', 'fr', 'it', 'es', 'nl', 'be', 'at', 'ch', 'tr', 'au', 'ca', 'br', 'pl', 'pt', 'se', 'no',
+  'dk', 'fi', 'ie', 'cz', 'sk', 'hu', 'si', 'nz', 'sg', 'us', 'mx', 'za', 'jp', 'cn', 'kr', 'in', 'lu',
+  'gr', 'hr', 'ro', 'bg', 'ee', 'lv', 'lt', 'tw', 'hk', 'ae', 'sa', 'il', 'ar', 'cl',
+]);
+
+/** Decode Cloudflare email-protection XOR hex payload (`data-cfemail` or `/cdn-cgi/l/email-protection#<hex>`). */
+export function decodeCloudflareEmail(hex: string): string | undefined {
+  const cleaned = hex.trim();
+  if (cleaned.length < 8 || cleaned.length > 512 || cleaned.length % 2 !== 0 || !/^[0-9a-f]+$/iu.test(cleaned)) {
+    return undefined;
+  }
+  const key = Number.parseInt(cleaned.slice(0, 2), 16);
+  if (Number.isNaN(key)) return undefined;
+  const bytes = new Uint8Array((cleaned.length - 2) / 2);
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = Number.parseInt(cleaned.slice(2 + i * 2, 4 + i * 2), 16) ^ key;
+  }
+  const decoded = Buffer.from(bytes).toString('utf8').trim();
+  return decoded || undefined;
+}
+
+function decodeEmailHtmlEntities(text: string): string {
+  if (!text.includes('&')) return text;
+  let current = text;
+  // At most 2 passes to handle double-encoded entities (e.g. "&amp;#64;")
+  for (let pass = 0; pass < 2 && current.includes('&'); pass += 1) {
+    const next = current.replace(
+      /&(?:#(\d{2,3})|#x([0-9a-f]{2})|(commat|period|lowbar|hyphen|dash|plus|amp));/giu,
+      (full, dec?: string, hex?: string, named?: string) => {
+        if (dec) {
+          const code = Number.parseInt(dec, 10);
+          return code >= 32 && code <= 126 ? String.fromCharCode(code) : full;
+        }
+        if (hex) {
+          const code = Number.parseInt(hex, 16);
+          return code >= 32 && code <= 126 ? String.fromCharCode(code) : full;
+        }
+        return named ? (NAMED_EMAIL_ENTITIES[named.toLowerCase()] ?? full) : full;
+      },
+    );
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+function extractCloudflareEmailFromElement(el: Element): string | undefined {
+  const attrHex = el.getAttribute('data-cfemail');
+  if (attrHex) return decodeCloudflareEmail(attrHex);
+  const href = el.getAttribute('href');
+  if (href) {
+    const m = CF_EMAIL_HREF_HEX_RE.exec(href);
+    if (m) return decodeCloudflareEmail(m[1]!);
+  }
+  return undefined;
+}
+
+function extractRtlObfuscatedEmail(el: Element, secretariat?: SecretariatContactExclusions): string | undefined {
+  const tag = el.localName;
+  const isBdoRtl = tag === 'bdo' && /^rtl$/iu.test((el.getAttribute('dir') ?? '').trim());
+  const cls = el.getAttribute('class');
+  const isEaeRtl = Boolean(cls && cls.includes('__eae_cssd'));
+  const style = el.getAttribute('style');
+  const isStyleRtl = Boolean(
+    style &&
+    style.length <= 500 &&
+    style.toLowerCase().includes('rtl') &&
+    /unicode-bidi\s{0,4}:\s{0,4}bidi-override/iu.test(style) &&
+    /direction\s{0,4}:\s{0,4}rtl/iu.test(style),
+  );
+  if (!isBdoRtl && !isEaeRtl && !isStyleRtl) return undefined;
+  const raw = decodeEmailHtmlEntities((el.textContent ?? '').replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '')).trim();
+  if (raw.length < 6 || raw.length > 120 || !raw.includes('@')) return undefined;
+  const reversed = [...raw].reverse().join('');
+  return cleanCandidateEmail(reversed, secretariat);
+}
+
+/** Decode locally-obfuscated text emails (`[at]`/`(at)`/`{at}`/`[dot]`/`(dot)`/entities) while rejecting ordinary prose. */
+export function decodeObfuscatedEmailsFromText(
+  text: string,
+  secretariat?: SecretariatContactExclusions,
+): string[] {
+  if (!text) return [];
+  const rawNormalized = text.replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '');
+  const prepared = decodeEmailHtmlEntities(rawNormalized).normalize('NFKC');
+  const entityRevealedAt = rawNormalized.includes('&') && prepared !== rawNormalized && prepared.includes('@');
+  const hasDelimitedChar =
+    prepared.includes('[') || prepared.includes('(') || prepared.includes('{') || prepared.includes('<');
+  const hasBareDotWord = /\b(?:dot|punkt)\b/iu.test(prepared);
+  if (!entityRevealedAt && !hasDelimitedChar && !hasBareDotWord) return [];
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const record = (rawCandidate: string) => {
+    const cleaned = cleanCandidateEmail(rawCandidate, secretariat);
+    if (cleaned && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  };
+
+  // 0) Emails revealed by decoding literal/double-encoded HTML entities (e.g. "&#64;", "&#x40;", "&commat;")
+  if (entityRevealedAt) {
+    STRICT_EMAIL_RE.lastIndex = 0;
+    for (const m of prepared.matchAll(STRICT_EMAIL_RE)) {
+      record(m[1]!);
+    }
+  }
+
+  // 1) Explicit delimited AT markers ("[at]", "(at)", "{at}", "[@]", "(@)", "[ät]", "(arroba)", ...)
+  if (hasDelimitedChar) {
+    DELIMITED_AT_MARKER_RE.lastIndex = 0;
+    let count = 0;
+    for (const m of prepared.matchAll(DELIMITED_AT_MARKER_RE)) {
+      if (++count > 60) break;
+      const idx = m.index!;
+      const left = prepared.slice(Math.max(0, idx - 80), idx).replace(DELIMITED_DOT_TOKEN_RE, '.');
+      const right = prepared
+        .slice(idx + m[0]!.length, Math.min(prepared.length, idx + m[0]!.length + 120))
+        .replace(WORD_OR_DELIMITED_DOT_RE, '.');
+      const localMatch = /(?:^|[\s:;,(<"'/])([A-Za-z0-9][A-Za-z0-9._%+-]{0,63})\s*$/u.exec(left);
+      const domMatch = /^\s*([A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,4})(?![A-Za-z0-9-])/u.exec(right);
+      if (localMatch && domMatch) {
+        record(`${localMatch[1]!}@${domMatch[1]!}`);
+      }
+    }
+  }
+
+  // 2) Bare word "at" ONLY when paired with an explicit dot/punkt token and known TLD (never bare "at" + ".")
+  if ((hasBareDotWord || hasDelimitedChar) && /\bat\b/iu.test(prepared)) {
+    BARE_AT_DOT_ANCHOR_RE.lastIndex = 0;
+    let count = 0;
+    for (const m of prepared.matchAll(BARE_AT_DOT_ANCHOR_RE)) {
+      if (++count > 60) break;
+      const idx = m.index!;
+      const leftWin = prepared.slice(Math.max(0, idx - 80), idx);
+      const atMatches = [...leftWin.matchAll(/\s+at\s+/giu)];
+      const lastAt = atMatches[atMatches.length - 1];
+      if (!lastAt || lastAt.index === undefined) continue;
+      const beforeAt = leftWin.slice(0, lastAt.index).replace(DELIMITED_DOT_TOKEN_RE, '.');
+      const localMatch = /(?:^|[\s:;,(<"'/])([A-Za-z0-9][A-Za-z0-9._%+-]{1,63})$/u.exec(beforeAt);
+      if (!localMatch) continue;
+      const local = localMatch[1]!;
+      if (PROSE_AT_LOCAL_STOPWORDS.has(local.toLowerCase())) continue;
+
+      const afterAtStart = Math.max(0, idx - 80) + lastAt.index + lastAt[0]!.length;
+      const rightWin = prepared
+        .slice(afterAtStart, Math.min(prepared.length, idx + m[0]!.length + 48))
+        .replace(WORD_OR_DELIMITED_DOT_RE, '.');
+      const domMatch = /^([A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){1,4})(?![A-Za-z0-9-])/u.exec(rightWin);
+      if (!domMatch) continue;
+      const tld = domMatch[1]!.split('.').pop()?.toLowerCase() ?? '';
+      if (!KNOWN_OBFUSCATED_TLDS.has(tld)) continue;
+      record(`${local}@${domMatch[1]!}`);
+    }
+  }
+
+  return out;
+}
+
 export function extractSecretariatContactExclusions(
   elements: Iterable<Element>,
   pageUrl: string,
 ): SecretariatContactExclusions {
   const domains = new Set<string>();
   const phoneDigits = new Set<string>();
+  const emails = new Set<string>();
   const sourceDomain = normalizeDomain(pageUrl);
   if (sourceDomain) {
     domains.add(sourceDomain);
@@ -687,21 +881,35 @@ export function extractSecretariatContactExclusions(
     if ([...seenRoots].some((r) => r.contains(el))) continue;
     seenRoots.add(el);
     for (const a of el.querySelectorAll('a[href]')) {
-      const href = a.getAttribute('href') ?? '';
+      const href = decodeEmailHtmlEntities(a.getAttribute('href') ?? '').trim();
       if (/^tel:/iu.test(href)) {
         for (const k of phoneComparisonDigits(href)) phoneDigits.add(k);
+      } else if (/^mailto:/iu.test(href)) {
+        const em = cleanCandidateEmail(href);
+        if (em) emails.add(em);
+      } else {
+        const cfDecoded = extractCloudflareEmailFromElement(a);
+        const em = cfDecoded ? cleanCandidateEmail(cfDecoded) : undefined;
+        if (em) emails.add(em);
       }
     }
+    for (const cfEl of el.querySelectorAll('[data-cfemail]')) {
+      const cfDecoded = extractCloudflareEmailFromElement(cfEl);
+      const em = cfDecoded ? cleanCandidateEmail(cfDecoded) : undefined;
+      if (em) emails.add(em);
+    }
     const text = el.textContent ?? '';
+    for (const em of extractEmailsFromText(text)) emails.add(em);
     for (const m of text.matchAll(/(?:tel\.?|phone|telefon|t[ée]l\.?)\s*[:.]?\s*(\+?[\d ()\-./]{7,24}\d)/giu)) {
       for (const k of phoneComparisonDigits(m[1]!)) phoneDigits.add(k);
     }
   }
-  return { domains, phoneDigits };
+  return { domains, phoneDigits, emails };
 }
 
 function isExcludedSecretariatEmail(email: string, secretariat?: SecretariatContactExclusions): boolean {
   if (!secretariat) return false;
+  if (secretariat.emails?.has(email)) return true;
   const domain = normalizeDomain(email.split('@')[1]);
   if (!domain) return true;
   for (const blocked of secretariat.domains) {
@@ -716,13 +924,13 @@ function isExcludedSecretariatPhone(phone: string, secretariat?: SecretariatCont
 }
 
 function cleanCandidateEmail(raw: string, secretariat?: SecretariatContactExclusions): string | undefined {
-  let text = raw
+  let text = decodeEmailHtmlEntities(raw.replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, ''))
     .normalize('NFKC')
     .replace(/^["'\s<]+|["'\s>,.;:)]+$/gu, '')
     .replace(/^(?:mailto\s*:\s*){1,4}/iu, '')
     .split('?')[0]!
     .trim();
-  if (!text || text.includes('[email') || text.includes('email-protection') || /%(?:25|40)/iu.test(text)) {
+  if (!text || text.includes('[email') || text.includes('email-protection') || /%25/iu.test(text)) {
     return undefined;
   }
   try {
@@ -744,21 +952,34 @@ function cleanCandidateEmail(raw: string, secretariat?: SecretariatContactExclus
 }
 
 function extractEmailsFromText(text: string, secretariat?: SecretariatContactExclusions): string[] {
-  if (!text.includes('@')) return [];
-  if (!/\s/u.test(text)) {
-    const direct = cleanCandidateEmail(text, secretariat);
-    if (direct) return [direct];
-  }
-  const cleanedSource = text.normalize('NFKC').replace(/\[email\s*protected\]/giu, ' ');
+  const prepared = decodeEmailHtmlEntities(text.replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, ''));
+  const hasAt = prepared.includes('@');
+  const mayHaveObfuscated =
+    prepared.includes('[') || prepared.includes('(') || prepared.includes('{') || prepared.includes('<') || /\b(?:dot|punkt)\b/iu.test(prepared);
+  if (!hasAt && !mayHaveObfuscated) return [];
+
   const out: string[] = [];
   const seen = new Set<string>();
-  STRICT_EMAIL_RE.lastIndex = 0;
-  for (const m of cleanedSource.matchAll(STRICT_EMAIL_RE)) {
-    const email = cleanCandidateEmail(m[1]!, secretariat);
+  const add = (email: string | undefined) => {
     if (email && !seen.has(email)) {
       seen.add(email);
       out.push(email);
     }
+  };
+
+  if (hasAt) {
+    if (!/\s/u.test(prepared)) {
+      const direct = cleanCandidateEmail(prepared, secretariat);
+      if (direct) add(direct);
+    }
+    const cleanedSource = prepared.normalize('NFKC').replace(/\[email\s*protected\]/giu, ' ');
+    STRICT_EMAIL_RE.lastIndex = 0;
+    for (const m of cleanedSource.matchAll(STRICT_EMAIL_RE)) {
+      add(cleanCandidateEmail(m[1]!, secretariat));
+    }
+  }
+  if (mayHaveObfuscated) {
+    for (const email of decodeObfuscatedEmailsFromText(prepared, secretariat)) add(email);
   }
   return out;
 }
@@ -1434,14 +1655,6 @@ function isCfEmailElement(el: Element): boolean {
   return Boolean((cls && cls.includes('__cf_email__')) || el.hasAttribute('data-cfemail'));
 }
 
-function hasCfEmailChild(el: Element): boolean {
-  if (isCfEmailElement(el)) return true;
-  for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
-    if (hasCfEmailChild(child)) return true;
-  }
-  return false;
-}
-
 function buildCardTextForLabeledLines(
   root: Element,
   cardHasCfEmail: boolean,
@@ -1910,8 +2123,14 @@ export function extractDirectoryCardContacts(
   };
 
   for (const anchor of ownedAnchors) {
-    const href = (anchor.getAttribute('href') ?? '').trim().replace(/^["']+|["']+$/gu, '');
-    if (/cdn-cgi\/l\/email-protection/iu.test(href) || (cardHasCfEmail && hasCfEmailChild(anchor))) {
+    const rawHref = (anchor.getAttribute('href') ?? '').trim().replace(/^["']+|["']+$/gu, '');
+    const href = decodeEmailHtmlEntities(rawHref).replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '');
+    const cfDecoded = extractCloudflareEmailFromElement(anchor);
+    if (cfDecoded) {
+      pushEmail(cleanCandidateEmail(cfDecoded, secretariat));
+      continue;
+    }
+    if (/\/cdn-cgi\/l\/email-protection/iu.test(href)) {
       continue;
     }
     const isMailto = /^mailto:/iu.test(href);
@@ -1927,22 +2146,37 @@ export function extractDirectoryCardContacts(
     }
   }
 
+  // 2a) Owned Cloudflare [data-cfemail] elements, RTL-obfuscated emails, and zero-width-character obfuscated emails
+  for (const el of ownedEls) {
+    if (el.hasAttribute('data-cfemail')) {
+      const cfDecoded = extractCloudflareEmailFromElement(el);
+      if (cfDecoded) pushEmail(cleanCandidateEmail(cfDecoded, secretariat));
+    }
+    const rtlEmail = extractRtlObfuscatedEmail(el, secretariat);
+    if (rtlEmail) pushEmail(rtlEmail);
+    if (!el.firstElementChild) {
+      const leafText = el.textContent ?? '';
+      if (leafText.includes('@') && /[\u00AD\u200B-\u200D\uFEFF]/u.test(leafText)) {
+        for (const e of extractEmailsFromText(leafText, secretariat)) pushEmail(e);
+      }
+    }
+  }
+
   // Table email column (when row has no colspan misalignment)
   if (tableHeaders.length > 0) {
     tableHeaders.forEach((h, idx) => {
       if (!EMAIL_LABEL_RE.test(h)) return;
       const cell = rowCells[idx];
-      if (!cell || !owned(cell) || (cardHasCfEmail && hasCfEmailChild(cell))) return;
+      if (!cell || !owned(cell)) return;
       for (const e of extractEmailsFromText(cell.textContent ?? '', secretariat)) pushEmail(e);
     });
   }
 
-  // Labeled email rows / inline text (catches plain-text emails without <a href="mailto:">)
+  // Labeled email rows / inline text (catches plain-text & locally-obfuscated emails without <a href="mailto:">)
   for (const label of ownedEls) {
     const cls = label.getAttribute('class');
     const isMailContainer = Boolean(cls && MAIL_BOX_CLASS_RE.test(cls));
     if (!CONTACT_LABEL_TAGS.has(label.localName) && !isMailContainer) continue;
-    if (cardHasCfEmail && hasCfEmailChild(label)) continue;
     const rawTxt = (label.textContent ?? '').replace(/\s+/gu, ' ').trim();
     const foldedTxt = foldLabelForMatch(rawTxt);
     if (EMAIL_LABEL_RE.test(foldedTxt)) {
@@ -1957,6 +2191,11 @@ export function extractDirectoryCardContacts(
     for (const m of getCardLines().matchAll(INLINE_EMAIL_LINE_RE)) {
       for (const e of extractEmailsFromText(m[1]!, secretariat)) pushEmail(e);
     }
+  }
+
+  // 2b) Unlabeled text-obfuscated emails anywhere in owned card lines ("[at]"/"(at)"/"[dot]"/entities)
+  for (const e of decodeObfuscatedEmailsFromText(getCardLines(), secretariat)) {
+    pushEmail(e);
   }
 
   // 3) Collect all card phones (excluding Fax rows/icons, never deleting valid Tel numbers that match Fax)
@@ -2143,7 +2382,7 @@ export function extractDirectoryCardContacts(
   const detailCandidates: Array<{ url: string; priority: number }> = [];
   for (const anchor of ownedAnchors) {
     const rawHref = (anchor.getAttribute('href') ?? '').trim();
-    if (!rawHref || /^(?:mailto|tel|callto|sms|whatsapp|javascript|#):|^http:\/\//iu.test(rawHref) || rawHref.startsWith('#')) {
+    if (!rawHref || /^(?:mailto|tel|callto|sms|whatsapp|javascript|#):|^http:\/\//iu.test(rawHref) || rawHref.startsWith('#') || /\/cdn-cgi\/l\/email-protection/iu.test(rawHref)) {
       continue;
     }
     if (pageBaseHost && /^https?:\/\//iu.test(rawHref) && !rawHref.toLowerCase().includes(pageBaseHost)) {
