@@ -23,6 +23,7 @@ export function prioritizeVerificationEmails<T extends VerificationCandidate>(po
     const named = !role && point.contact.fullName.trim() && !isPlaceholderContact(point.contact);
     if (point.sourceType !== 'pattern_guess') {
       if (named && (point.emailType === 'personal' ||
+          point.sourceType === 'directory' ||
           inferEmailPattern([{ fullName: point.contact.fullName, email: point.value }]))) published.push(point);
       else if (role) roles.push(point);
       continue;

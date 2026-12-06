@@ -8,6 +8,7 @@
  */
 
 import { isStableSafeHttpsUrl } from '../discovery/raw-source-provider-normalizer';
+import { readDirectoryAddress } from '../discovery/directory-address-contract';
 import {
   COMPANY_OVERVIEW_EVIDENCE_FIELD, companyWebsiteSource, readCompanyWebsiteOverview,
 } from '../discovery/website-profile/company-overview';
@@ -253,7 +254,7 @@ function companyProfile(attributes: Record<string, unknown>) {
   });
 }
 
-const LOCATION_FIELDS = new Set(['country', 'gleif.registered_city', 'website_profile.registered_address']);
+const LOCATION_FIELDS = new Set(['country', 'gleif.registered_city', 'website_profile.registered_address', 'directory.address']);
 
 function leadCompanyOverview(
   input: LeadPackageInput,
@@ -413,6 +414,7 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
 
   const gleif = record(attributes.gleif);
   const vies = record(attributes.vies);
+  const directoryAddress = readDirectoryAddress(attributes.directory_address);
   const profileSourceUrl = text(profile.source_url);
   const { lei, fda_reg: fdaReg } = extractIdentifiers(attributes);
 
@@ -438,11 +440,11 @@ export function buildLeadPackage(input: LeadPackageInput): LeadPackage {
       name: input.company.name,
       domain: input.company.domain,
       country: input.company.country,
-      city: text(gleif.registered_city),
+      city: text(gleif.registered_city) ?? text(directoryAddress?.city),
     }),
     company_overview: leadCompanyOverview(input, attributes),
     company_profile: companyProfile(attributes),
-    registered_address: text(profile.registered_address),
+    registered_address: text(profile.registered_address) ?? text(directoryAddress?.raw),
     identifiers: Object.freeze({
       register_key: text(profile.register_key),
       vat_id: text(vies.vat_id) ?? text(profile.vat_id),

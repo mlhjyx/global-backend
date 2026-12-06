@@ -19,8 +19,12 @@ import { canonicalizeSuppressionValue, canonicalizeSuppressionValues,
 } from './suppression-value';
 import { lockWorkspaceSuppressionPolicy } from './suppression-policy-lock';
 import { assertProductDiscoveryProvenance, resolveEvidenceLicense } from './evidence-license';
-import { sourceTypeForContactObservation } from './contact-point-verification-state';
+import {
+  nextReverifyAtForState,
+  sourceTypeForContactObservation,
+} from './contact-point-verification-state';
 import { upsertObservedContactPoint } from './contact-point-writer';
+import { directoryMemberContactAddressEnabled } from './directory-card-evidence';
 import {
   backfillCompanyCountryFromChannels,
   conservativeCountryCodeForFallback,
@@ -53,7 +57,7 @@ export interface PersistDiscoveredContactsArgs {
   adapterKey: string;
   contacts: ProviderContactRecord[];
   suppressedEmails: Set<string>;
-  lawfulBasis: LawfulBasis;
+  lawfulBasis?: LawfulBasis;
 }
 
 /**
@@ -190,7 +194,7 @@ export async function persistDiscoveredContacts(
       registryValues,
       published: !!safeSourceUrl(c.emailSourcePage ?? c.sourcePage) &&
         ((['decision_maker', 'public_web'].includes(args.adapterKey) && !!locked[0].domain && isCompanyWebsitePageUrl(c.emailSourcePage ?? c.sourcePage!, locked[0].domain)) ||
-          (args.adapterKey === 'directory' && !!c.expectedContactId)),
+          (args.adapterKey === 'directory' && (!!c.expectedContactId || directoryMemberContactAddressEnabled()))),
     });
     // A pattern derived for a known roster row is enrichment of that row. It
     // is not a new observation of a person. Recheck the target inside the lock.
@@ -238,6 +242,8 @@ export async function persistDiscoveredContacts(
       adapterKey: args.adapterKey,
       sourcePage: c.sourcePage ?? null,
     });
+    const directoryCardMaterializeActive =
+      args.adapterKey === 'directory' && directoryMemberContactAddressEnabled();
     for (const p of points) {
       if (!p.value) continue;
       // P1-02：contact_point 的唯一写入器（首见优先；重复观测不覆盖既有分类）。
@@ -256,6 +262,9 @@ export async function persistDiscoveredContacts(
               verificationMethod: c.expectedContactId && args.adapterKey === 'directory' ? 'import' : 'provider_reported',
               ...(args.lawfulBasis ? { legalBasis: args.lawfulBasis.basis } : {}),
               ...(sourceUrl ? { sourceUrl } : {}),
+              ...(directoryCardMaterializeActive
+                ? { nextReverifyAt: nextReverifyAtForState('UNKNOWN', new Date()) ?? undefined }
+                : {}),
             }
           : {}),
       });
@@ -264,6 +273,11 @@ export async function persistDiscoveredContacts(
       // 并落 dataClass 分级（email 按职能/人名分 amber/red，phone/linkedin red）。
       const isPii = p.type === 'email' || p.type === 'phone' || p.type === 'linkedin';
       const dataClass = isPii ? (p.type === 'email' ? emailDataClass(p.value) : 'red') : 'green';
+      const pointSourceUrl = directoryCardMaterializeActive
+        ? p.type === 'email'
+          ? safeSourceUrl(c.emailSourcePage ?? c.sourcePage)
+          : safeSourceUrl(c.sourcePage ?? c.emailSourcePage)
+        : undefined;
       await tx.fieldEvidence.create({
         data: {
           workspaceId: args.workspaceId,
@@ -278,6 +292,7 @@ export async function persistDiscoveredContacts(
             : p.value) as unknown as Prisma.InputJsonValue,
           providerKey: args.adapterKey,
           license: evidenceLicense,
+          ...(pointSourceUrl ? { sourceUrl: pointSourceUrl } : {}),
           allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
           dataClass,
         },
@@ -463,10 +478,15 @@ async function createContact(
     },
     select: { id: true },
   });
-  if (ambiguous || c.expectedContactId || registryPointValues(args.adapterKey, c.externalIds).length !== 1) {
+  if (ambiguous || c.expectedContactId || c.identityReview === 'PENDING' || registryPointValues(args.adapterKey, c.externalIds).length !== 1) {
     await tx.fieldEvidence.create({ data: {
       workspaceId: args.workspaceId, entityType: 'contact', entityId: contact.id,
-      field: 'identity.review', value: { status: 'PENDING', reason: ambiguous || c.expectedContactId ? 'AMBIGUOUS' : 'UNBOUND' },
+      field: 'identity.review', value: {
+        status: 'PENDING',
+        reason: c.identityReview === 'PENDING'
+          ? 'EMAIL_DERIVED_NAME'
+          : ambiguous || c.expectedContactId ? 'AMBIGUOUS' : 'UNBOUND',
+      },
       providerKey: args.adapterKey, license: resolveEvidenceLicense(c.license, args.adapterKey),
       sourceUrl: safeSourceUrl(c.sourcePage), allowedActions: [], dataClass: 'red',
     } });

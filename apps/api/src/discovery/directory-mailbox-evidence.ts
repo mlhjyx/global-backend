@@ -100,6 +100,67 @@ export function directoryMailboxCandidates(company: Company, roster: Person[], s
   return [...source, ...[...guesses.values()].filter((v): v is ProviderContactRecord => v !== null)].slice(0, MAX_CONTACTS_PER_DISCOVERY_ADAPTER);
 }
 
+export function directoryLegacyMailboxEnabled(): boolean {
+  return process.env.DIRECTORY_LEGACY_MAILBOX_ENABLED === '1';
+}
+
+/**
+ * S6 ⑧ §7.3.2 Option B: companies that already materialized `directory_card_detail`
+ * (or carry persisted directory card artifacts after the 14-day staging TTL expires)
+ * stay on the PR-3 card path and never re-enter the legacy text-matching mailbox module.
+ */
+export async function companyHasMaterializedDirectoryCardDetail(
+  tx: Prisma.TransactionClient,
+  workspaceId: string,
+  companyId: string,
+): Promise<boolean> {
+  const rows = await tx.$queryRaw<{ materialized: boolean }[]>`
+    SELECT (
+      EXISTS (
+        SELECT 1 FROM identity_link i
+        JOIN directory_card_detail d
+          ON d.workspace_id = i.workspace_id AND d.raw_record_id = i.raw_record_id
+        WHERE i.workspace_id = ${workspaceId}::uuid
+          AND i.canonical_type = 'company'
+          AND i.canonical_id = ${companyId}::uuid
+          AND d.materialized_at IS NOT NULL
+      )
+      OR EXISTS (
+        SELECT 1 FROM field_evidence fe
+        WHERE fe.workspace_id = ${workspaceId}::uuid
+          AND fe.entity_type = 'company'
+          AND fe.entity_id = ${companyId}::uuid
+          AND fe.provider_key = 'directory'
+          AND fe.field = 'directory.address'
+      )
+      OR EXISTS (
+        SELECT 1 FROM company_contact_channel ccc
+        WHERE ccc.workspace_id = ${workspaceId}::uuid
+          AND ccc.company_id = ${companyId}::uuid
+          AND ccc.source_type = 'directory'
+      )
+      OR EXISTS (
+        SELECT 1 FROM contact_point cp
+        JOIN canonical_contact cc
+          ON cc.workspace_id = cp.workspace_id AND cc.id = cp.contact_id
+        WHERE cp.workspace_id = ${workspaceId}::uuid
+          AND cc.company_id = ${companyId}::uuid
+          AND cp.type = 'email'
+          AND cp.source_type = 'directory'
+          AND cp.verification_method = 'provider_reported'
+          AND EXISTS (
+            SELECT 1 FROM field_evidence fe
+            WHERE fe.workspace_id = cp.workspace_id
+              AND fe.entity_type = 'contact'
+              AND fe.entity_id = cp.contact_id
+              AND fe.provider_key = 'directory'
+          )
+      )
+    ) AS materialized
+  `;
+  return rows[0]?.materialized === true;
+}
+
 export async function directoryContactRecords(tx: Prisma.TransactionClient, workspaceId: string, company: Company & { id: string },
   pages: DirectoryPage[], website: KnownEmailSample[]) {
   const roster = await tx.canonicalContact.findMany({

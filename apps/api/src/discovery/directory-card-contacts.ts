@@ -1388,7 +1388,7 @@ const ISO_DIAL_PREFIX: Readonly<Record<string, string>> = {
 
 const DETAIL_MAX_WINDOW_MS = 14 * 86_400_000;
 
-function candidateE164Phones(raw: string, countryIso?: string): string[] {
+export function candidateE164Phones(raw: string, countryIso?: string): string[] {
   const out = new Set<string>();
   const direct = canonicalizeSuppressionValue('phone', raw);
   if (direct) out.add(direct);
