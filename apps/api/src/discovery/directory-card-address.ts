@@ -1267,7 +1267,7 @@ export function parseDirectoryCardAddress(
     }
   } else if (country === 'NL' && nlMatch) {
     postalCode = `${nlMatch[1]!} ${nlMatch[2]!.toUpperCase()}`;
-    const pcRe = new RegExp(`${nlMatch[1]!}\\s*${nlMatch[2]!}`, 'iu');
+    const pcRe = new RegExp(`(?:\\bNL-)?${nlMatch[1]!}\\s*${nlMatch[2]!}`, 'iu');
     for (let i = work.length - 1; i >= 0; i -= 1) {
       if (pcRe.test(work[i]!)) {
         const after = work[i]!.replace(pcRe, '').trim();
