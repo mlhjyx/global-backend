@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { DirectoryRobotsDecision } from '../adapters/directory-robots-policy';
-import type { DirectoryListingEvidence, DirectoryListingProjection } from './directory-card-evidence';
+import type { DirectoryCardPageGate, DirectoryListingEvidence, DirectoryListingProjection } from './directory-card-evidence';
 import type { AdmittedPageResult } from '../adapters/http-first-fetch';
 
 export const MAX_DIRECTORY_PAGE_ATTEMPTS = 128;
@@ -31,8 +31,8 @@ export interface DirectoryPageObserver {
 export interface DirectoryPageReceipt {
   ordinal: number;
   recordIndexes?: number[];
-  /** Preserved even when the names-only model fallback returns records. */
-  cardDetection?: 'no_cards' | 'thin';
+  /** Flag on: this page's DOM coverage and the path its whole query took. */
+  cardGate?: DirectoryCardPageGate & { query: 'cards' | 'legacy' };
   /** One physical fetch can produce several independently ACK-bound segments. Ranges are 1-based inclusive. */
   memberRange?: { sourcePageOrdinal: number; first: number; last: number };
   memberCoverage?: { total: number; processedThrough: number; pendingFrom: number | null; truncated: boolean };

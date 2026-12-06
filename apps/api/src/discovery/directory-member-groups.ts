@@ -2,8 +2,10 @@ const CONTAINERS = new Set('ul ol li div main section article aside table tbody 
 const ITEMS = new Set('li article div section tr td figure dt a'.split(' '));
 const EXCLUDED = 'header,footer,nav,[role="navigation"],[role="menubar"],[role="banner"],[role="contentinfo"],.site-header,.site-footer,.navigation,.main-menu,.sponsors,.sponsor,.social-links,template,noscript';
 const SEMANTIC_MEMBER = '.member-card,.directory-member,[data-member-id]';
-type Facts = { named: boolean; linked: boolean; ambiguous: boolean; detail: boolean };
-type Family = { groups: Element[][]; accepted: Set<Element[]>; score: number };
+// Page furniture marked only by class or id (div.foot, div#site-nav, ...).
+const FURNITURE_TOKEN = /^(?:(?:site|page|global|main|top|bottom)[-_]?)?(?:foot(?:er)?|nav(?:bar|igation)?|menu|menubar|sidebar|breadcrumbs?|cookie(?:[-_](?:bar|banner|notice))?|copyright)$|^(?:(?:site|page|global|main|top)[-_]?header|masthead)$/iu;
+type Facts = { named: boolean; titled: boolean; linked: boolean; ambiguous: boolean; detail: boolean };
+type Family = { groups: Element[][]; accepted: Set<Element[]>; score: number; linked: number };
 
 function classShape(node: Element) {
   return [...node.classList].find(token => /^[a-z][a-z_-]{1,40}$/iu.test(token)) ?? '';
@@ -14,6 +16,7 @@ export function directoryContentScope(document: Document) {
   const excluded = new Set(document.querySelectorAll(EXCLUDED));
   const dialogs = new Set(document.querySelectorAll('[role="dialog"],.modal'));
   for (const node of elements) {
+    if ([...node.classList, node.id].some(token => token && FURNITURE_TOKEN.test(token))) excluded.add(node);
     if (node.parentElement && excluded.has(node.parentElement)) excluded.add(node);
     if (node.parentElement && dialogs.has(node.parentElement)) dialogs.add(node);
   }
@@ -37,7 +40,7 @@ export function directoryMemberNodes({ elements, excluded }: ReturnType<typeof d
       groups.set(key, group);
     }
     for (const [key, group] of groups) {
-      const family = families.get(key) ?? { groups: [], accepted: new Set<Element[]>(), score: 0 };
+      const family = families.get(key) ?? { groups: [], accepted: new Set<Element[]>(), score: 0, linked: 0 };
       family.groups.push(group);
       families.set(key, family);
     }
@@ -59,11 +62,14 @@ export function directoryMemberNodes({ elements, excluded }: ReturnType<typeof d
       const linked = facts.filter(f => f.linked || f.detail).length;
       if (named >= group.length / 2 && (linked || group.some(n => n.matches(marker)))) {
         family.accepted.add(group);
+        family.linked += facts.filter(f => f.linked).length;
         family.score += (named + linked * 2) * named / (group.length + facts.filter(f => f.ambiguous).length);
       }
     }
   }
-  const best = [...families.values()].filter(f => f.score > 0).sort((a, b) => b.score - a.score)[0];
+  // Same-site links (news, quick menus) never compete with a family that binds outside websites.
+  const best = [...families.values()].filter(f => f.score > 0)
+    .sort((a, b) => Number(b.linked > 0) - Number(a.linked > 0) || b.score - a.score)[0];
   const winners = new Set<Element>();
   const bestItems = new Set<Element>();
   const acceptedShapes = new Set<string>();
@@ -83,8 +89,10 @@ export function directoryMemberNodes({ elements, excluded }: ReturnType<typeof d
       }
     }
   }
+  const acceptedSections = new Set([...best?.accepted ?? []].map(group => group[0]!.parentElement!.parentElement));
   for (const group of best?.groups ?? []) {
-    if (group.length < 3 && !best?.accepted.has(group)) {
+    // A short group of the same shape elsewhere on the page (a footer list) is not a member list.
+    if (group.length < 3 && !best?.accepted.has(group) && acceptedSections.has(group[0]!.parentElement!.parentElement)) {
       for (const n of group) {
         const structuredGroup = n.localName === 'li' ||
           ((classShape(n) !== '' || classShape(n.parentElement!) !== '') &&
@@ -124,10 +132,12 @@ export function directoryMemberNodes({ elements, excluded }: ReturnType<typeof d
   for (const node of elements) {
     if (excluded.has(node)) continue;
     if (node.matches(marker) && !node.querySelector(marker)) winners.add(node);
-    // Subsidiaries are members in their own right, even a single one.
+    // Subsidiaries are members in their own right, even a single one, but a plain
+    // nested item (a product or service line) needs its own website or title.
     if (node.localName === 'li') {
       const parentMember = node.parentElement?.closest('li');
-      if (parentMember && winners.has(parentMember) && describe(node).named) winners.add(node);
+      const facts = parentMember && winners.has(parentMember) ? describe(node) : undefined;
+      if (facts?.named && (facts.linked || facts.titled)) winners.add(node);
     }
   }
   const parents = new Set<Element>();

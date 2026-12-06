@@ -1,9 +1,4 @@
-import {
-  directoryCardMarkdown,
-  directoryFallbackMarkdown,
-  inspectDirectoryListing,
-  type DirectoryListingEvidence,
-} from '../discovery/directory-card-evidence';
+import { inspectDirectoryListing, type DirectoryListingEvidence } from '../discovery/directory-card-evidence';
 import type { HttpFirstOptions } from '../adapters/http-first-fetch';
 import { ToolPolicyDenied } from './tool-policy-denied';
 import { recordAcquisitionCacheUse } from "../runtime/acquisition-call-observation";
@@ -766,17 +761,9 @@ export function createCrawl4aiFetchTool(
       // that the browser fallback would otherwise surface in plain form.
       let rawHtmlBaseline: string | undefined;
       let directoryListing: DirectoryListingEvidence | undefined;
-      let directoryFallback: string | undefined;
-      const listingMarkdown = () => directoryListing
-        ? (directoryCardMarkdown(directoryListing.cards) || directoryFallback)
-        : undefined;
       const hasListingCards = () => Boolean(directoryListing?.cards.length);
       const inspectListing: HttpFirstOptions['inspectDocument'] = directoryPage?.onListing
-        ? (dom, pageUrl, hintFor) => {
-          directoryListing = inspectDirectoryListing(dom, pageUrl, hintFor);
-          directoryFallback = directoryListing.cards.length ? undefined : directoryFallbackMarkdown(dom, pageUrl);
-          return directoryCardMarkdown(directoryListing.cards) || directoryFallback || '';
-        }
+        ? (dom, pageUrl, hintFor) => { directoryListing = inspectDirectoryListing(dom, pageUrl, hintFor); }
         : undefined;
       let renderUrl = input.url;
       {
@@ -934,8 +921,7 @@ export function createCrawl4aiFetchTool(
       if (withheld.size) {
         console.log(`[crawl4ai.fetch] ${hostForLog(input.url)}: ${withheld.size} rendered-only address(es) withheld (Cloudflare-obfuscated on the raw page)`);
       }
-      const text = (listingMarkdown() || rendered)
-        .slice(0, boundedCrawl4aiFetchChars(input.maxChars));
+      const text = rendered.slice(0, boundedCrawl4aiFetchChars(input.maxChars));
       directoryPage?.onFetch(text.trim() || hasListingCards()
         ? { status: 'page', reason: 'rendered', url: renderUrl }
         : { status: 'empty', reason: 'render_empty', url: renderUrl });
