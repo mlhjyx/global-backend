@@ -32,7 +32,6 @@ import {
   readbackGuessedEmail,
 } from './email-guess-persist';
 import { contactMayUseExternalProcessing } from './company-suppression-gate';
-import { canonicalizeSuppressionValues } from './suppression-value';
 import { applyDomainAckConsumerTransactions } from '../durable-results/domain-ack-consumer-bindings';
 import {
   ExecutionControlError,
@@ -107,13 +106,8 @@ export async function guessEmailsForRunCompany(
     return summary;
   }
 
-  const suppressedEmails = await deps.prisma.withWorkspace(input.workspaceId, async (tx) =>
-    canonicalizeSuppressionValues(
-      'email',
-      (await tx.suppressionRecord.findMany({ where: { type: 'email' }, select: { value: true } }))
-        .map((row) => row.value),
-    ),
-  );
+  // 单邮箱禁联仅拦发信，不拦猜邮探测与落库（公司/域名级禁联仍由 contactMayUseExternalProcessing 与 persistGuessedEmail 拦截）。
+  const suppressedEmails = new Set<string>();
 
   const guesser = new EmailGuesser(input.verifier);
   const pending: PendingGuess[] = [];

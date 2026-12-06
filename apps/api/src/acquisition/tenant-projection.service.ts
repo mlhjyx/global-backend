@@ -103,7 +103,8 @@ export class TenantProjectionService {
         const policyLock = await lockWorkspaceSuppressionPolicy(tx, workspaceId);
         const suppressionRows = await tx.suppressionRecord.findMany({
           where: {
-            type: { in: ['domain', 'company_name', 'email'] },
+            type: { in: ['domain', 'company_name'] },
+            revokedAt: null,
           },
           select: { type: true, value: true },
         });

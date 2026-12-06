@@ -887,6 +887,7 @@ export async function evaluateGates(
       where: {
         workspaceId: ctx.workspaceId,
         type: { in: ['domain', 'company_name'] },
+        revokedAt: null,
       },
       select: { id: true, type: true, value: true },
     }),

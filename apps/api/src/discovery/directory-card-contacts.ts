@@ -1434,30 +1434,21 @@ export async function prepareDirectoryCardDetailBatch(
     );
   });
 
-  let suppressedEmails = new Set<string>();
   let suppressedDomains = new Set<string>();
-  let suppressedPhones = new Set<string>();
 
   if (hasAnyPiiCandidates) {
     await lockWorkspaceSuppressionPolicy(tx, args.workspaceId);
     const suppressions = await tx.suppressionRecord.findMany({
       where: {
-        type: { in: ['email', 'domain', 'phone', 'whatsapp'] },
+        type: 'domain',
+        revokedAt: null,
       },
-      select: { type: true, value: true },
+      select: { value: true },
     });
-    suppressedEmails = canonicalizeSuppressionValues(
-      'email',
-      suppressions.filter((r) => r.type === 'email').map((r) => r.value),
-    );
     suppressedDomains = canonicalizeSuppressionValues(
       'domain',
-      suppressions.filter((r) => r.type === 'domain').map((r) => r.value),
+      suppressions.map((r) => r.value),
     );
-    suppressedPhones = new Set<string>([
-      ...canonicalizeSuppressionValues('phone', suppressions.filter((r) => r.type === 'phone').map((r) => r.value)),
-      ...canonicalizeSuppressionValues('whatsapp', suppressions.filter((r) => r.type === 'whatsapp').map((r) => r.value)),
-    ]);
   }
 
   const [{ now: dbNow }] = await tx.$queryRaw<[{ now: Date }]>`SELECT statement_timestamp() AS now`;
@@ -1480,18 +1471,15 @@ export async function prepareDirectoryCardDetailBatch(
     const pageUrl = page?.canonicalUrl || page?.url || record.provenance?.sourceUrl;
     if (!page || !projectionCard || !pageUrl || !args.sourceAllowed(pageUrl)) continue;
 
-    const countryHint = trace.card.address?.country ?? record.country;
-
+    // 单邮箱/电话/WhatsApp 禁联只拦发信和联系，不拦名录卡片暂存收录；仍拦域名级禁联。
     const filteredContacts = (trace.card.contacts ?? []).filter((contact) => {
       if (contact.email) {
         const email = canonicalizeSuppressionValue('email', contact.email);
         const emailDom = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
-        if (!email || suppressedEmails.has(email) || (emailDom !== null && suppressedDomains.has(emailDom))) {
+        if (!email || (emailDom !== null && suppressedDomains.has(emailDom))) {
           return false;
         }
       }
-      const phoneCandidates = contact.phone ? candidateE164Phones(contact.phone, countryHint) : [];
-      if (phoneCandidates.some((ph) => suppressedPhones.has(ph))) return false;
       return true;
     });
 
@@ -1499,10 +1487,8 @@ export async function prepareDirectoryCardDetailBatch(
       if (ch.channel === 'email') {
         const email = canonicalizeSuppressionValue('email', ch.value);
         const emailDom = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
-        return Boolean(email && !suppressedEmails.has(email) && (emailDom === null || !suppressedDomains.has(emailDom)));
+        return Boolean(email && (emailDom === null || !suppressedDomains.has(emailDom)));
       }
-      const phoneCandidates = candidateE164Phones(ch.value, countryHint);
-      if (phoneCandidates.some((ph) => suppressedPhones.has(ph))) return false;
       return true;
     });
 

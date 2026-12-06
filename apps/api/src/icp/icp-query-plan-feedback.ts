@@ -82,7 +82,7 @@ export async function loadQueryPlanVerdictFeedback(
   if (!decisions.length) return { acceptedSeeds: [], families };
 
   const suppressions = await tx.suppressionRecord.findMany({
-    where: { workspaceId, type: { in: ['domain', 'company_name'] } },
+    where: { workspaceId, type: { in: ['domain', 'company_name'] }, revokedAt: null },
     select: { type: true, value: true },
   });
   const peer = record(record(input.companyAttributes).peer_exclusions);

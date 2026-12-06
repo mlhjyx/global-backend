@@ -9,7 +9,11 @@ import { getDiscoveryV3PlanContext } from './discovery-v3-admission';
 import { CUSTOMER_COMMAND_VERSION } from '../temporal/customer-command';
 import { resolveDiscoveryStartKnobs } from '../relay/discovery-run-command';
 import { cancelDiscoveryRun } from './discovery-run-cancellation';
-import { filterDecisionMakerContacts, loadCanonicalCompanyChannels } from './company-channels';
+import {
+  annotateContactsWithSuppression,
+  filterDecisionMakerContacts,
+  loadCanonicalCompanyChannels,
+} from './company-channels';
 import {
   emailDerivedNamePendingContactIdsFromEvidence,
   loadEmailDerivedNamePendingContactIds,
@@ -39,7 +43,7 @@ import {
   canonicalizeSuppressionValue,
   canonicalizeSuppressionValues,
   companyMatchesSuppression,
-  emailOrDomainMatchesSuppression,
+  emailDomainMatchesSuppression,
 } from './suppression-value';
 import { lockWorkspaceSuppressionPolicy } from './suppression-policy-lock';
 import {
@@ -389,8 +393,13 @@ export class DiscoveryService {
         ...contact,
         nameDerivedPendingReview: derivedPendingIds.has(contact.id),
       }));
-      const channels = await loadCanonicalCompanyChannels(tx, company);
-      return { company: { ...company, contacts: filterDecisionMakerContacts(contactsWithReviewFlags) }, evidence, ...channels };
+      const { activeSuppressions, ...channels } = await loadCanonicalCompanyChannels(tx, company);
+      const annotatedContacts = await annotateContactsWithSuppression(
+        tx,
+        filterDecisionMakerContacts(contactsWithReviewFlags),
+        activeSuppressions,
+      );
+      return { company: { ...company, contacts: annotatedContacts }, evidence, ...channels };
     });
   }
 
@@ -485,7 +494,7 @@ export class DiscoveryService {
           error: { code: 'NOT_FOUND', message: 'company not found' },
         });
       const companySuppressions = await tx.suppressionRecord.findMany({
-        where: { type: { in: ['domain', 'company_name'] } },
+        where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
         select: { type: true, value: true },
       });
       if (company.status === 'SUPPRESSED' || companyMatchesSuppression(companySuppressions, company)) {
@@ -521,10 +530,8 @@ export class DiscoveryService {
         tx,
         contacts.map((contact) => contact.id),
       );
-      const suppressedEmails = canonicalizeSuppressionValues(
-        'email',
-        (await tx.suppressionRecord.findMany({ where: { type: 'email' } })).map((s) => s.value),
-      );
+      // 单邮箱禁联仅拦发信，不拦猜邮探测与落库。
+      const suppressedEmails = new Set<string>();
       return {
         company,
         domain: company.domain,
@@ -745,13 +752,9 @@ export class DiscoveryService {
       const emailKey = canonicalizeSuppressionValue('email', point.value);
       const domainKey = emailKey ? canonicalizeSuppressionValue('domain', emailKey.split('@')[1]) : null;
       const suppressionRows = await tx.suppressionRecord.findMany({
-        where: { type: { in: ['email', 'domain', 'company_name'] } },
+        where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
         select: { type: true, value: true },
       });
-      const suppressedEmails = canonicalizeSuppressionValues(
-        'email',
-        suppressionRows.filter((row) => row.type === 'email').map((row) => row.value),
-      );
       const suppressedDomains = canonicalizeSuppressionValues(
         'domain',
         suppressionRows.filter((row) => row.type === 'domain').map((row) => row.value),
@@ -767,7 +770,6 @@ export class DiscoveryService {
       const suppressed =
         company.status === 'SUPPRESSED' ||
         matchedCompanySuppression ||
-        (!!emailKey && suppressedEmails.has(emailKey)) ||
         (!!domainKey && suppressedDomains.has(domainKey));
       // 禁联先于 provider 路由和任何外部处理；BLOCKED 路径不需要发现/选择 SMTP adapter。
       const adapters = suppressed ? [] : await this.providers.routeEmailVerification(tx as never);
@@ -903,7 +905,7 @@ export class DiscoveryService {
         });
       }
       const currentSuppressions = await transaction.suppressionRecord.findMany({
-        where: { type: { in: ['email', 'domain', 'company_name'] } },
+        where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
         select: { type: true, value: true },
       });
       const currentCompany = currentPoint.contact.company;
@@ -917,7 +919,7 @@ export class DiscoveryService {
       const currentlySuppressed =
         currentCompany.status === 'SUPPRESSED' ||
         currentCompanySuppressed ||
-        emailOrDomainMatchesSuppression(currentSuppressions, currentPoint.value);
+        emailDomainMatchesSuppression(currentSuppressions, currentPoint.value);
       const committedVerdict: EmailVerdict = currentlySuppressed
         ? {
             status: 'BLOCKED',

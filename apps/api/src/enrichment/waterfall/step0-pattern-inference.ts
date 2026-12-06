@@ -261,10 +261,14 @@ export async function tryStep0PatternInference(
     const email = candidate.email;
     const emailType: ContactEmailType = classifyContactEmail(email).emailType;
     const gateAllowed = await deps.prisma.withWorkspace(input.workspaceId, async (tx) => {
-      const suppressed = await tx.suppressionRecord.findFirst({
-        where: { type: 'email', value: canonicalizeSuppressionValue('email', email) ?? email },
-        select: { id: true },
-      });
+      const canonical = canonicalizeSuppressionValue('email', email);
+      const emailDomain = canonical ? canonicalizeSuppressionValue('domain', canonical.split('@')[1]) : null;
+      const suppressed = emailDomain
+        ? await tx.suppressionRecord.findFirst({
+            where: { type: 'domain', value: emailDomain, revokedAt: null },
+            select: { id: true },
+          })
+        : null;
       if (suppressed) return false;
       const decision = evaluateEmailGate({
         email,
