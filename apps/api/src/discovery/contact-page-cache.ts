@@ -1,7 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
 import { isDirectoryFallbackBlockedHost } from './source-policy-scope';
-import { directoryMemberContactPolicyWithheld } from './directory-member-contact-policy';
 
 export async function listContactEvidencePages(tx: Prisma.TransactionClient, workspaceId: string, companyId: string, domain: string) {
   const host = domain.toLowerCase().replace(/^www\./u, '');
@@ -34,7 +33,7 @@ export async function listContactEvidencePages(tx: Prisma.TransactionClient, wor
     const policies = await tx.sourcePolicy.findMany({ where: { domain: { in: hosts } } });
     const policy = policies.find(row => row.domain === page.hostname) ?? policies[0];
     if (!policy || !['association', 'trade_fair', 'manufacturer_directory', 'directory_listing'].includes(policy.sourceType) ||
-        directoryMemberContactPolicyWithheld(policy.domain) || !policy.personalData || policy.reviewStatus !== 'APPROVED' || policy.termsStatus !== 'REVIEWED_OK' ||
+        !policy.personalData || policy.reviewStatus !== 'APPROVED' || policy.termsStatus !== 'REVIEWED_OK' ||
         policy.robotsStatus !== 'ALLOWS' || !Array.isArray(policy.allowedPurpose) || !policy.allowedPurpose.includes('enrichment')) continue;
     const matchesPath = (prefix: unknown) => typeof prefix === 'string' && prefix.startsWith('/') &&
       (page.pathname === prefix || page.pathname.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`));

@@ -4,8 +4,7 @@
  * 准入原则（日期与依据见各条目）：
  *  - 仅收录公开无需登录、HTTP 200 可达、robots.txt 允许抓取、ToS/Legal 无禁止抓取或禁商用条款、
  *    且无 Cloudflare/验证码反爬拦截的企业会员名录；
- *  - 逐域登记至 `source_policy`（`sourceType='association'`, `personalData=true`, `allowedPurpose=['discovery','enrichment']`；
- *    负责人 2026-12-06 裁定已审名录放开会员个人信息，主开关 DIRECTORY_MEMBER_CONTACT_ADDRESS_ENABLED 关闭时仍按旧口径读取），
+ *  - 逐域登记至 `source_policy`（`sourceType='association'`, `personalData=false`, `allowedPurpose=['discovery']`），
  *    运维可随时对任意单一协会域置 `SUSPENDED` 立即停抓；
  *  - 单国名录提供确定性 `countryIso` 供清洗层补齐缺失国别；泛欧名录标为 `'EU'`，绝不猜测单国。
  */
@@ -1026,8 +1025,8 @@ export interface AssociationSourcePolicySeedInput {
   readonly reviewStatus: 'APPROVED';
   readonly robotsStatus: 'ALLOWS';
   readonly termsStatus: 'REVIEWED_OK';
-  readonly personalData: true;
-  readonly allowedPurpose: readonly ['discovery', 'enrichment'];
+  readonly personalData: false;
+  readonly allowedPurpose: readonly ['discovery'];
   readonly retentionDays: 365;
   readonly notes: string;
 }
@@ -1048,8 +1047,8 @@ export function associationDirectorySourcePolicyInputs(): readonly AssociationSo
         reviewStatus: 'APPROVED',
         robotsStatus: entry.robotsStatus,
         termsStatus: entry.termsStatus,
-        personalData: true,
-        allowedPurpose: Object.freeze(['discovery', 'enrichment'] as const),
+        personalData: false,
+        allowedPurpose: Object.freeze(['discovery'] as const),
         retentionDays: 365,
         notes: `${entry.name} [${entry.countryIso}] | tags=${tags} | url=${entry.directoryUrl} | license=${entry.license} | tos=${entry.tosUrl} | verified=${entry.verifiedAt}`,
       }),
