@@ -175,7 +175,7 @@ export async function persistGuessedEmail(
   if (!company || company.status === 'SUPPRESSED') return { persisted: false, reason: 'suppressed' };
 
   const currentSuppressions = await tx.suppressionRecord.findMany({
-    where: { type: { in: ['domain', 'company_name', 'email'] } },
+    where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
     select: { type: true, value: true },
   });
   if (companyMatchesSuppression(currentSuppressions, company)) {
@@ -195,16 +195,8 @@ export async function persistGuessedEmail(
   const suppressedDomains = canonicalizeSuppressionValues('domain',
     currentSuppressions.filter(row => row.type === 'domain').map(row => row.value));
   const emailDomain = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
-  const effectiveSuppressedEmails = new Set([
-    ...args.suppressedEmails,
-    ...canonicalizeSuppressionValues(
-      'email',
-      currentSuppressions.filter((row) => row.type === 'email').map((row) => row.value),
-    ),
-  ]);
   if (
     !email ||
-    effectiveSuppressedEmails.has(email) ||
     (!!emailDomain && suppressedDomains.has(emailDomain))
   ) {
     return { persisted: false, reason: 'suppressed' };

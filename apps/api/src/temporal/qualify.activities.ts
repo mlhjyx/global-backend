@@ -213,7 +213,7 @@ export function createQualifyActivities(deps: { prisma: PrismaService; sanctions
           const batchScoredItems: Array<Record<string, unknown>> = [];
           // 一批一次：公司 / 域名禁联事实，用于联系路径的读时过滤（公司被禁联 → 无点；被禁联域名覆盖的点剔除）。
           const suppressions = await tx.suppressionRecord.findMany({
-            where: { type: { in: ['domain', 'company_name', 'email'] } },
+            where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
             select: { type: true, value: true },
           });
           const channelsByCompany = await loadCompanyContactChannelsByCompany(

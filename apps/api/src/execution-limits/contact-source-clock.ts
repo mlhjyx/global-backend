@@ -34,9 +34,19 @@ export class ContactSourceClock {
     }
   }
 
-  constructor(private readonly budgetMs: number, wallMs: number) {
+  constructor(private readonly budgetMs: number, private readonly wallMs: number) {
     this.signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(wallMs)]);
     this.arm();
+  }
+
+  /** M9：估算当前来源时钟剩余可用预算（取执行预算与墙钟预算的较小值）。 */
+  remainingBudgetMs(): number {
+    if (this.signal.aborted) return 0;
+    const now = performance.now();
+    const extraQueued = this.waiters > 0 ? now - this.queueStarted : 0;
+    const elapsedWall = now - this.started;
+    const elapsedExec = Math.max(0, elapsedWall - (this.queued + extraQueued));
+    return Math.max(0, Math.min(this.budgetMs - elapsedExec, this.wallMs - elapsedWall));
   }
 
   run<T>(fn: () => Promise<T>): Promise<T> {
@@ -104,4 +114,9 @@ export function withContactRenderBudget<T>(
 ): Promise<T> {
   const clock = current.getStore();
   return clock && signal ? clock.render(signal, work) : work(signal);
+}
+
+/** M9：读取当前联系人来源时钟剩余预算（非 L2 路径无时钟时返回 undefined）。 */
+export function remainingContactSourceBudgetMs(): number | undefined {
+  return current.getStore()?.remainingBudgetMs();
 }

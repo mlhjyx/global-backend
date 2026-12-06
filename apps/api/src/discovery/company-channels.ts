@@ -4,15 +4,28 @@ import {
   reachableCompanyContactPoints,
 } from './company-contact-points';
 import {
+  buildChannelSuppressionLookup,
   canonicalizeSuppressionValue,
   canonicalizeSuppressionValues,
   companyMatchesSuppression,
+  NOT_SUPPRESSED_CHANNEL_STATUS,
+  type ChannelSuppressionStatus,
+  type GlobalHardBounceFact,
+  type WorkspaceSuppressionFact,
 } from './suppression-value';
+import { globalSuppressedEmailFacts } from '../outreach/outreach-dnc.service';
 
-type SuppressionRow = { readonly type: string; readonly value: string };
+type SuppressionRow = WorkspaceSuppressionFact;
 import { isRecruitmentMailbox } from './contact-classifier';
 import { isPlaceholderContact } from './providers/contact-quality-filter';
 import { isCompanyWebsitePageUrl, isStrictContactPageUrl } from './impressum/find-legal-pages';
+import {
+  COMPANY_IMAGE_OCR_EVIDENCE_FIELD,
+  CONTACT_IMAGE_OCR_REVIEW_REASON,
+  CONTACT_IMAGE_OCR_REVIEW_STATUS,
+  CONTACT_IMAGE_OCR_SOURCE,
+  isImageOcrPendingReviewEvidence,
+} from './contact-image-ocr/config';
 import {
   prioritizeBuyingCommitteeContacts,
   type ContactEmailPointLike,
@@ -35,6 +48,10 @@ export interface StoredCompanyContactChannel {
   readonly status: string;
   readonly sourceType: string;
   readonly sourceUrl: string | null;
+  /** M10：由 `field_evidence(contact_channel.image_ocr)` 关联出的图片 OCR 待核标记（人工核实为 VALID 后自动解除）。 */
+  readonly review?: typeof CONTACT_IMAGE_OCR_REVIEW_STATUS;
+  readonly reviewReason?: typeof CONTACT_IMAGE_OCR_REVIEW_REASON;
+  readonly source?: typeof CONTACT_IMAGE_OCR_SOURCE;
 }
 
 export interface LeadPackageCompanyChannel {
@@ -45,6 +62,10 @@ export interface LeadPackageCompanyChannel {
   readonly source_type: string;
   readonly source_url: string | null;
   readonly published_on_official_site_other_domain?: true;
+  readonly suppression?: ChannelSuppressionStatus;
+  readonly review?: typeof CONTACT_IMAGE_OCR_REVIEW_STATUS;
+  readonly review_reason?: typeof CONTACT_IMAGE_OCR_REVIEW_REASON;
+  readonly source?: typeof CONTACT_IMAGE_OCR_SOURCE;
 }
 
 export type SocialPlatform =
@@ -60,6 +81,7 @@ export interface LeadPackageSocialProfile {
   readonly platform: SocialPlatform;
   readonly url: string;
   readonly source: 'contact_point' | 'structured_org';
+  readonly suppression?: ChannelSuppressionStatus;
 }
 
 export interface LeadChannelSummary {
@@ -119,21 +141,19 @@ function normalizeSocialUrl(raw: unknown): string | null {
   }
 }
 
-/** 读时应用禁联与状态过滤的公司渠道（`company_contact_channel`）。 */
+/** 读时应用公司/域名级禁联过滤，并附加本空间 email/phone 禁联状态（不隐藏已退订渠道）。 */
 export function filterReachableCompanyChannels(
   channels: readonly StoredCompanyContactChannel[],
   suppressions: readonly SuppressionRow[],
   company: { name: string; domain: string | null },
+  globalHardBounces?: ReadonlyMap<string, GlobalHardBounceFact> | ReadonlySet<string>,
 ): LeadPackageCompanyChannel[] {
   if (companyMatchesSuppression(suppressions, company)) return [];
   const suppressedDomains = canonicalizeSuppressionValues(
     'domain',
-    suppressions.filter((row) => row.type === 'domain').map((row) => row.value),
+    suppressions.filter((row) => !row.revokedAt && row.type === 'domain').map((row) => row.value),
   );
-  const suppressedEmails = canonicalizeSuppressionValues(
-    'email',
-    suppressions.filter((row) => row.type === 'email').map((row) => row.value),
-  );
+  const lookupSuppression = buildChannelSuppressionLookup(suppressions, globalHardBounces);
   const companyHost = canonicalizeSuppressionValue('domain', company.domain ?? '');
   const seen = new Set<string>();
   const out: LeadPackageCompanyChannel[] = [];
@@ -144,7 +164,7 @@ export function filterReachableCompanyChannels(
     if (row.channel === 'email') {
       const email = canonicalizeSuppressionValue('email', value);
       const host = email ? canonicalizeSuppressionValue('domain', email.split('@')[1]) : null;
-      if (!email || isRecruitmentMailbox(email) || suppressedEmails.has(email) || (host && suppressedDomains.has(host))) continue;
+      if (!email || isRecruitmentMailbox(email) || (host && suppressedDomains.has(host))) continue;
     } else if (row.channel === 'form_url') {
       if (
         !isHttpsUrl(value) ||
@@ -157,6 +177,10 @@ export function filterReachableCompanyChannels(
     const dedupeKey = `${row.channel}\n${value.toLowerCase()}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
+    const suppression =
+      row.channel === 'email' || row.channel === 'phone'
+        ? lookupSuppression(row.channel, value)
+        : undefined;
     out.push(
       Object.freeze({
         channel: row.channel as LeadPackageCompanyChannel['channel'],
@@ -170,6 +194,14 @@ export function filterReachableCompanyChannels(
           value.toLowerCase().split('@')[1] !== companyHost
           ? { published_on_official_site_other_domain: true as const } : {}),
         source_url: isHttpsUrl(row.sourceUrl) ? row.sourceUrl : null,
+        ...(suppression ? { suppression } : {}),
+        ...(row.review && row.status !== 'VALID'
+          ? {
+              review: row.review,
+              ...(row.reviewReason ? { review_reason: row.reviewReason } : {}),
+              ...(row.source ? { source: row.source } : {}),
+            }
+          : {}),
       }),
     );
   }
@@ -187,8 +219,9 @@ export function extractCompanySocialProfiles(
   if (company && companyMatchesSuppression(suppressions, company)) return [];
   const suppressedDomains = canonicalizeSuppressionValues(
     'domain',
-    suppressions.filter((row) => row.type === 'domain').map((row) => row.value),
+    suppressions.filter((row) => !row.revokedAt && row.type === 'domain').map((row) => row.value),
   );
+  const lookupSuppression = buildChannelSuppressionLookup(suppressions);
   const seen = new Set<string>();
   const profiles: LeadPackageSocialProfile[] = [];
   const push = (rawUrl: unknown, source: LeadPackageSocialProfile['source']) => {
@@ -200,7 +233,9 @@ export function extractCompanySocialProfiles(
     const key = normalized.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);
-    profiles.push(Object.freeze({ platform, url: normalized, source }));
+    const suppression =
+      platform === 'whatsapp' ? lookupSuppression('whatsapp', normalized) : undefined;
+    profiles.push(Object.freeze({ platform, url: normalized, source, ...(suppression ? { suppression } : {}) }));
   };
 
   for (const pt of contactPoints) {
@@ -235,7 +270,43 @@ export function extractCompanySocialProfiles(
   return profiles.sort((a, b) => rank[a.platform] - rank[b.platform] || a.url.localeCompare(b.url));
 }
 
-/** 宽容读取 `company_contact_channel`（兼容未 mock 该表的既有单测）。 */
+/**
+ * M10：批量读取 `field_evidence(entity_type='company', field='contact_channel.image_ocr')`，
+ * 返回当前处于 `{ source: 'image_ocr', review: 'PENDING', reason: 'IMAGE_OCR' }` 的公司电话键集合
+ * (`${companyId}\n${canonicalPhone}`)，供渠道读模型在无需数据库迁移的前提下透出「待核」标记。
+ */
+export async function loadImageOcrPendingPhoneKeys(
+  tx: Prisma.TransactionClient,
+  companyIds: readonly string[],
+): Promise<Set<string>> {
+  const uniqueIds = [...new Set(companyIds.filter((id) => typeof id === 'string' && id.length > 0))];
+  if (uniqueIds.length === 0) return new Set();
+  const feDelegate = (tx as unknown as {
+    fieldEvidence?: {
+      findMany?: (args: unknown) => Promise<Array<{ entityId: string; value: unknown }>>;
+    };
+  }).fieldEvidence;
+  if (typeof feDelegate?.findMany !== 'function') return new Set();
+  const rows = await feDelegate.findMany({
+    where: {
+      entityType: 'company',
+      entityId: { in: uniqueIds },
+      field: COMPANY_IMAGE_OCR_EVIDENCE_FIELD,
+    },
+    select: { entityId: true, value: true },
+  });
+  const pending = new Set<string>();
+  for (const row of rows) {
+    if (!isImageOcrPendingReviewEvidence(row.value)) continue;
+    const rec = row.value as Record<string, unknown>;
+    if (rec.channel !== 'phone' || typeof rec.value !== 'string') continue;
+    const norm = canonicalizeSuppressionValue('phone', rec.value) ?? rec.value.trim();
+    if (norm) pending.add(`${row.entityId}\n${norm}`);
+  }
+  return pending;
+}
+
+/** 宽容读取 `company_contact_channel`（兼容未 mock 该表的既有单测），并按证据补充 OCR 电话待核标记（M10）。 */
 export async function loadCompanyContactChannels(
   tx: Prisma.TransactionClient,
   companyIds: readonly string[],
@@ -248,7 +319,7 @@ export async function loadCompanyContactChannels(
     };
   }).companyContactChannel;
   if (typeof delegate?.findMany !== 'function') return [];
-  return delegate.findMany({
+  const rows = await delegate.findMany({
     where: { companyId: { in: [...companyIds] }, ...(includeInvalid ? {} : { status: { not: 'INVALID' } }) },
     select: {
       companyId: true,
@@ -260,6 +331,21 @@ export async function loadCompanyContactChannels(
       sourceUrl: true,
     },
     orderBy: [{ channel: 'asc' }, { value: 'asc' }],
+  });
+  const hasPhone = rows.some((row) => row.channel === 'phone' && row.status !== 'VALID');
+  if (!hasPhone) return rows;
+  const pendingPhoneKeys = await loadImageOcrPendingPhoneKeys(tx, companyIds);
+  if (pendingPhoneKeys.size === 0) return rows;
+  return rows.map((row) => {
+    if (row.channel !== 'phone' || row.status === 'VALID' || !row.companyId) return row;
+    const norm = canonicalizeSuppressionValue('phone', row.value) ?? row.value.trim();
+    if (!norm || !pendingPhoneKeys.has(`${row.companyId}\n${norm}`)) return row;
+    return {
+      ...row,
+      review: CONTACT_IMAGE_OCR_REVIEW_STATUS,
+      reviewReason: CONTACT_IMAGE_OCR_REVIEW_REASON,
+      source: CONTACT_IMAGE_OCR_SOURCE,
+    };
   });
 }
 
@@ -307,6 +393,72 @@ export function filterDecisionMakerContacts<
   );
 }
 
+/** 批量为联系人及各联系点附加当前空间禁联状态（不隐藏已退订联系人/渠道）。 */
+export async function annotateContactsWithSuppression<
+  C extends { contactPoints: ReadonlyArray<{ type: string; value: string }> },
+>(
+  tx: Prisma.TransactionClient,
+  contacts: readonly C[],
+  preloadedSuppressions?: readonly SuppressionRow[],
+): Promise<Array<Omit<C, 'contactPoints'> & {
+  suppression: ChannelSuppressionStatus;
+  contactPoints: Array<C['contactPoints'][number] & { suppression: ChannelSuppressionStatus }>;
+}>> {
+  if (contacts.length === 0) return [];
+  const supDelegate = (tx as unknown as {
+    suppressionRecord?: { findMany?: (args: unknown) => Promise<SuppressionRow[]> };
+  }).suppressionRecord;
+  const suppressions =
+    preloadedSuppressions ??
+    (typeof supDelegate?.findMany === 'function'
+      ? await supDelegate.findMany({
+          where: { type: { in: ['email', 'phone', 'whatsapp'] }, revokedAt: null },
+          select: {
+            type: true,
+            value: true,
+            reason: true,
+            protectionClass: true,
+            actorId: true,
+            createdAt: true,
+            updatedAt: true,
+            revokedAt: true,
+          },
+        })
+      : []);
+  const emails: string[] = [];
+  for (const contact of contacts) {
+    for (const point of contact.contactPoints) {
+      if (point.type === 'email') {
+        const canonical = canonicalizeSuppressionValue('email', point.value);
+        if (canonical) emails.push(canonical);
+      }
+    }
+  }
+  const globalHardBounces = emails.length
+    ? await globalSuppressedEmailFacts(tx, emails)
+    : new Map<string, GlobalHardBounceFact>();
+  const lookup = buildChannelSuppressionLookup(suppressions, globalHardBounces);
+
+  return contacts.map((contact) => {
+    let contactSuppression: ChannelSuppressionStatus = NOT_SUPPRESSED_CHANNEL_STATUS;
+    const annotatedPoints = contact.contactPoints.map((point) => {
+      const suppression =
+        point.type === 'email' || point.type === 'phone' || point.type === 'whatsapp'
+          ? lookup(point.type, point.value)
+          : NOT_SUPPRESSED_CHANNEL_STATUS;
+      if (suppression.suppressed && !contactSuppression.suppressed) {
+        contactSuppression = suppression;
+      }
+      return { ...point, suppression };
+    });
+    return {
+      ...contact,
+      suppression: contactSuppression,
+      contactPoints: annotatedPoints,
+    };
+  });
+}
+
 /** 读出单家公司的全渠道联系点与社媒（供 `GET /canonical-companies/:id` 复用，不污染主服务行数预算）。 */
 export async function loadCanonicalCompanyChannels(
   tx: Prisma.TransactionClient,
@@ -315,9 +467,10 @@ export async function loadCanonicalCompanyChannels(
   contactChannels: LeadPackageCompanyChannel[];
   contactPoints: Array<{ kind: string; value: string; status: string }>;
   socialProfiles: LeadPackageSocialProfile[];
+  activeSuppressions: readonly SuppressionRow[];
 }> {
   if (company.status === 'SUPPRESSED') {
-    return { contactChannels: [], contactPoints: [], socialProfiles: [] };
+    return { contactChannels: [], contactPoints: [], socialProfiles: [], activeSuppressions: [] };
   }
   const supDelegate = (tx as unknown as {
     suppressionRecord?: { findMany?: (args: unknown) => Promise<SuppressionRow[]> };
@@ -325,11 +478,27 @@ export async function loadCanonicalCompanyChannels(
   const suppressions =
     typeof supDelegate?.findMany === 'function'
       ? await supDelegate.findMany({
-          where: { type: { in: ['domain', 'company_name', 'email'] } },
-          select: { type: true, value: true },
+          where: { type: { in: ['domain', 'company_name', 'email', 'phone', 'whatsapp'] }, revokedAt: null },
+          select: {
+            type: true,
+            value: true,
+            reason: true,
+            protectionClass: true,
+            actorId: true,
+            createdAt: true,
+            updatedAt: true,
+            revokedAt: true,
+          },
         })
       : [];
   const rawChannels = await loadCompanyContactChannels(tx, [company.id]);
+  const channelEmails = [...canonicalizeSuppressionValues(
+    'email',
+    rawChannels.filter((c) => c.channel === 'email').map((c) => c.value),
+  )];
+  const globalHardBounces = channelEmails.length
+    ? await globalSuppressedEmailFacts(tx, channelEmails)
+    : new Map<string, GlobalHardBounceFact>();
   const pointDelegate = (tx as unknown as {
     companyContactPoint?: {
       findMany?: (args: unknown) => Promise<Array<{ kind: string; value: string; status: string }>>;
@@ -344,12 +513,12 @@ export async function loadCanonicalCompanyChannels(
         })
       : [];
   const contactPoints = reachableCompanyContactPoints(rawPoints, suppressions, company);
-  const contactChannels = filterReachableCompanyChannels(rawChannels, suppressions, company);
+  const contactChannels = filterReachableCompanyChannels(rawChannels, suppressions, company, globalHardBounces);
   const socialProfiles = extractCompanySocialProfiles(
     contactPoints,
     company.attributes,
     suppressions,
     company,
   );
-  return { contactChannels, contactPoints, socialProfiles };
+  return { contactChannels, contactPoints, socialProfiles, activeSuppressions: suppressions };
 }

@@ -10,11 +10,13 @@ import {
 import { contactPointHostSuppressed, reachableCompanyContactPoints } from '../discovery/company-contact-points';
 import { isPlaceholderContact } from '../discovery/providers/contact-quality-filter';
 import {
+  buildChannelSuppressionLookup,
   canonicalizeSuppressionValue,
   canonicalizeSuppressionValues,
   companyMatchesSuppression,
+  type WorkspaceSuppressionFact,
 } from '../discovery/suppression-value';
-import { globalSuppressedEmails } from '../outreach/outreach-dnc.service';
+import { globalSuppressedEmailFacts } from '../outreach/outreach-dnc.service';
 import {
   companyChannelDelivery,
   whatsappUrl,
@@ -42,6 +44,8 @@ type Contact = { id: string; companyId: string; fullName: string; title: string 
 type CompanyPoint = { kind: string; value: string; status: string };
 interface LeadChannelView {
   contactPoints: CompanyPoint[];
+  /** 专供事件快照（LeadQualified）使用：已剔除本空间禁联的 whatsapp/email/phone 联系点，防下游误触达。 */
+  deliveryContactPoints: CompanyPoint[];
   companyChannels: LeadPackageCompanyChannel[];
   socialProfiles: LeadPackageSocialProfile[];
   projection: ReturnType<typeof companyChannelDelivery>;
@@ -50,7 +54,7 @@ interface LeadChannelView {
   summary: LeadChannelSummary;
 }
 
-type Suppression = { type: string; value: string };
+type Suppression = WorkspaceSuppressionFact;
 
 function groupByCompany<T extends { companyId?: string }>(rows: readonly T[]) {
   const groups = new Map<string, T[]>();
@@ -102,25 +106,39 @@ export async function loadLeadChannelViews(
   });
   const held = new Set(holds.map((h) => h.canonicalCompanyId));
   const suppressions =
-    loaded?.suppressions ?? (await tx.suppressionRecord.findMany({ select: { type: true, value: true } }));
-  const suppressed = (kind: string) =>
-    canonicalizeSuppressionValues(
-      kind,
-      suppressions.filter((s) => s.type === kind).map((s) => s.value),
-    );
-  const blockedNumbers = new Set([...suppressed('phone'), ...suppressed('whatsapp')]);
-  const blockedDomains = suppressed('domain');
+    loaded?.suppressions ??
+    (await tx.suppressionRecord.findMany({
+      where: { revokedAt: null },
+      select: {
+        type: true,
+        value: true,
+        reason: true,
+        protectionClass: true,
+        actorId: true,
+        createdAt: true,
+        updatedAt: true,
+        revokedAt: true,
+      },
+    }));
+  const activeSuppressions = suppressions.filter((s) => !s.revokedAt);
+  const blockedDomains = canonicalizeSuppressionValues(
+    'domain',
+    activeSuppressions.filter((s) => s.type === 'domain').map((s) => s.value),
+  );
   const allEmails = channels.filter((c) => c.channel === 'email').map((c) => c.value);
   for (const contact of contacts) {
     for (const p of contact.contactPoints) if (p.type === 'email') allEmails.push(p.value);
   }
-  const blockedEmails = await globalSuppressedEmails(tx, [...canonicalizeSuppressionValues('email', allEmails)]);
-  for (const email of suppressed('email')) blockedEmails.add(email);
+  const globalHardBounces = await globalSuppressedEmailFacts(
+    tx,
+    [...canonicalizeSuppressionValues('email', allEmails)],
+  );
+  const lookupChannelSuppression = buildChannelSuppressionLookup(activeSuppressions, globalHardBounces);
+  // 单邮箱/电话/WhatsApp 禁联只拦发信和联系，不隐藏展示；仅保留公司与域名级屏蔽。
   function permitsEmail(value: string) {
     const email = canonicalizeSuppressionValue('email', value);
     return (
       email !== null &&
-      !blockedEmails.has(email) &&
       !contactPointHostSuppressed('https://' + email.split('@')[1], blockedDomains)
     );
   }
@@ -134,7 +152,7 @@ export async function loadLeadChannelViews(
         held.has(company.id) ||
         company.status === 'SUPPRESSED' ||
         (company.domain !== null && contactPointHostSuppressed('https://' + company.domain, blockedDomains)) ||
-        companyMatchesSuppression(suppressions, company);
+        companyMatchesSuppression(activeSuppressions, company);
       const rawChannels = channelsByCompany.get(company.id) ?? [];
       const rawPoints = pointsByCompany.get(company.id) ?? [];
       const persons = (contactsByCompany.get(company.id) ?? []).filter(
@@ -153,7 +171,7 @@ export async function loadLeadChannelViews(
         }
       function permitsNumber(value: string) {
         const n = canonicalizeSuppressionValue('phone', value);
-        return n !== null && !blockedNumbers.has(n) && !excludedNumbers.has(n);
+        return n !== null && !excludedNumbers.has(n);
       }
       const urlKey = (value: string) => value.replace(/\/$/u, '').toLowerCase();
       const invalidUrls = new Set([
@@ -164,7 +182,7 @@ export async function loadLeadChannelViews(
       ]);
       const companyChannels = blocked
         ? []
-        : filterReachableCompanyChannels(rawChannels, suppressions, company)
+        : filterReachableCompanyChannels(rawChannels, activeSuppressions, company, globalHardBounces)
             .filter((c) => {
               if (c.channel === 'email')
                 return (
@@ -185,12 +203,18 @@ export async function loadLeadChannelViews(
             );
       const contactPoints = blocked
         ? []
-        : reachableCompanyContactPoints(rawPoints, suppressions, company).filter(
+        : reachableCompanyContactPoints(rawPoints, activeSuppressions, company).filter(
             (p) => p.status !== 'INVALID' && !invalidUrls.has(urlKey(p.value)),
           );
+      const deliveryContactPoints = contactPoints.filter((p) => {
+        if (p.kind === 'email' || p.kind === 'phone' || p.kind === 'whatsapp') {
+          return !lookupChannelSuppression(p.kind, p.value).suppressed;
+        }
+        return true;
+      });
       const socialProfiles = blocked
         ? []
-        : extractCompanySocialProfiles(contactPoints, company.attributes, suppressions, company).flatMap(
+        : extractCompanySocialProfiles(contactPoints, company.attributes, activeSuppressions, company).flatMap(
             (profile) => {
               if (invalidUrls.has(profile.url.replace(/\/$/u, '').toLowerCase())) return [];
               if (profile.platform !== 'whatsapp')
@@ -204,7 +228,7 @@ export async function loadLeadChannelViews(
       const projection = companyChannelDelivery({
         company_channels: companyChannels,
         social_profiles: socialProfiles,
-        contact_points: contactPoints.map((p) => ({ ...p, url: p.value })),
+        contact_points: deliveryContactPoints.map((p) => ({ ...p, url: p.value })),
       });
       const companyEmails = new Set(
         rawChannels.filter((c) => c.channel === 'email').map((c) => c.value.toLowerCase()),
@@ -223,7 +247,8 @@ export async function loadLeadChannelViews(
                 p.type === 'email' &&
                 p.status !== 'INVALID' &&
                 p.verificationState !== 'INVALID' &&
-                permitsEmail(p.value),
+                permitsEmail(p.value) &&
+                !lookupChannelSuppression('email', p.value).suppressed,
             )
         : [];
       const observed = company.contactDiscoveryAttemptedAt !== null;
@@ -244,33 +269,37 @@ export async function loadLeadChannelViews(
           : blocked || observed || persons.length
             ? false
             : null;
+      // channelSummary 在线索列表卡片上直接用于 mailto:/tel:/批量发送，无禁联标记字段，必须只放未禁联渠道。
+      const reachableCompanyChannels = companyChannels.filter((c) => !c.suppression?.suppressed);
+      const reachableSocialProfiles = socialProfiles.filter((s) => !s.suppression?.suppressed);
       const summary: LeadChannelSummary = {
-        emails: companyChannels
+        emails: reachableCompanyChannels
           .filter((c) => c.channel === 'email')
           .slice(0, 3)
           .map((c) => c.value),
-        phones: companyChannels
-          .filter((c) => c.channel === 'phone')
+        phones: reachableCompanyChannels
+          .filter((c) => c.channel === 'phone' && c.review !== 'PENDING')
           .slice(0, 2)
           .map((c) => c.value),
         forms: [
           ...new Set([
-            ...companyChannels.filter((c) => c.channel === 'form_url').map((c) => c.value),
-            ...contactPoints
+            ...reachableCompanyChannels.filter((c) => c.channel === 'form_url').map((c) => c.value),
+            ...deliveryContactPoints
               .filter((p) => ['contact_form', 'supplier_page', 'contact_page'].includes(p.kind))
               .map((p) => p.value),
           ]),
         ].slice(0, 2),
-        socials: socialProfiles.slice(0, 6).map(({ platform, url }) => ({ platform, url })),
+        socials: reachableSocialProfiles.slice(0, 6).map(({ platform, url }) => ({ platform, url })),
         decisionMakerCount: permittedPersons.length,
         verifiedEmailCount:
-          companyChannels.filter((c) => c.channel === 'email' && c.status === 'VALID').length +
+          reachableCompanyChannels.filter((c) => c.channel === 'email' && c.status === 'VALID').length +
           personPoints.filter((p) => p.status === 'VALID').length,
       };
       return [
         company.id,
         {
           contactPoints,
+          deliveryContactPoints,
           companyChannels,
           socialProfiles,
           projection,

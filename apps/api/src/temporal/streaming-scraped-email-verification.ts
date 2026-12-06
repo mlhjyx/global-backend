@@ -87,7 +87,6 @@ function buildSuppressionSets(rows: readonly SuppressionRow[]) {
         .filter((value): value is string => value !== null),
     );
   return {
-    emails: canonicalizeAll('email'),
     domains: canonicalizeAll('domain'),
   };
 }
@@ -109,7 +108,6 @@ function isPointSuppressed(params: {
   return (
     !params.canonicalEmail ||
     companySuppressed ||
-    sets.emails.has(params.canonicalEmail) ||
     (Boolean(params.domain) && sets.domains.has(params.domain!))
   );
 }
@@ -315,7 +313,8 @@ export async function verifyDirectlyScrapedCompanyEmails(
       const rows = await tx.suppressionRecord.findMany({
         where: {
           workspaceId: input.workspaceId,
-          type: { in: ['email', 'domain', 'company_name'] },
+          type: { in: ['domain', 'company_name'] },
+          revokedAt: null,
         },
         select: { type: true, value: true },
       });
@@ -574,7 +573,8 @@ export async function verifyDirectlyScrapedCompanyEmails(
       const freshRows = await tx.suppressionRecord.findMany({
         where: {
           workspaceId: input.workspaceId,
-          type: { in: ['email', 'domain', 'company_name'] },
+          type: { in: ['domain', 'company_name'] },
+          revokedAt: null,
         },
         select: { type: true, value: true },
       });

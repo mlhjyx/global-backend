@@ -1,7 +1,10 @@
 import {
   BadRequestException,
+  ConflictException,
   Inject,
   Injectable,
+  Logger,
+  NotFoundException,
   Optional,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -13,25 +16,104 @@ import {
   ScopedDatabasePrincipalError,
 } from '../prisma/platform-writer.database';
 import { PrismaService } from '../prisma/prisma.service';
-import { canonicalizeSuppressionValue } from '../discovery/suppression-value';
+import {
+  canonicalizeSuppressionValue,
+  isWorkspaceSuppressionRevocable,
+  WORKSPACE_CHANNEL_SUPPRESSION_TYPES,
+  type GlobalHardBounceFact,
+  type WorkspaceChannelSuppressionType,
+} from '../discovery/suppression-value';
+import { lockWorkspaceSuppressionPolicy } from '../discovery/suppression-policy-lock';
 import { encryptPiiCandidates, parseOutreachDncPeppers, PII_PURPOSE } from '../compliance/pii-crypto';
 
+/** 平台级全局表实际写入和读取只认硬退信（跨空间共享），不再接退订或投诉。 */
+export const OUTREACH_GLOBAL_DNC_REASONS = ['hard_bounce', 'bounce'] as const;
+export type OutreachGlobalDncReason = (typeof OUTREACH_GLOBAL_DNC_REASONS)[number];
+
+/**
+ * `/outreach/dnc/suppress` 兼容过渡期可接收的原因集合（在原 5 项枚举上仅做加法补充 hard_bounce，
+ * 避免与现网 gain-saas 产生 OpenAPI 破坏性冲突）：硬退信正常落平台表；非硬退信确认收到但不写平台表。
+ */
 export const OUTREACH_DNC_REASONS = [
   'unsubscribe',
   'bounce',
+  'hard_bounce',
   'complaint',
   'manual',
   'legal',
 ] as const;
 export type OutreachDncReason = (typeof OUTREACH_DNC_REASONS)[number];
 
+/** JWT 客户端点仅允许客户手动标记「对方要求不再联系」（可软撤回）。 */
+export const WORKSPACE_USER_SUPPRESSION_REASONS = ['recipient_request'] as const;
+export type WorkspaceUserSuppressionReason = (typeof WORKSPACE_USER_SUPPRESSION_REASONS)[number];
+
+/** 服务令牌端点仅允许写入外部退订与投诉（不可撤回，LEGAL）。 */
+export const WORKSPACE_SERVICE_SUPPRESSION_REASONS = [
+  'unsubscribe_link',
+  'unsubscribe',
+  'complaint',
+] as const;
+export type WorkspaceServiceSuppressionReason = (typeof WORKSPACE_SERVICE_SUPPRESSION_REASONS)[number];
+
+/** 本空间渠道禁联允许写入的全部原因：recipient_request 可软撤回；退订与投诉默认不可撤回。 */
+export const WORKSPACE_SUPPRESSION_WRITE_REASONS = [
+  ...WORKSPACE_USER_SUPPRESSION_REASONS,
+  ...WORKSPACE_SERVICE_SUPPRESSION_REASONS,
+] as const;
+export type WorkspaceSuppressionWriteReason = (typeof WORKSPACE_SUPPRESSION_WRITE_REASONS)[number];
+
+const SERVICE_ACTOR_PREFIX = 'service:';
+const dncReadLogger = new Logger('OutreachDncRead');
+
 export const OUTREACH_DNC_MAX_EMAILS = 50;
 const DNC_HMAC_DOMAIN_TAG = 'outreach-dnc:v1:';
+const MAX_ACTOR_ID_LENGTH = 256;
+const MAX_LIST_LIMIT = 500;
 
 export interface OutreachDncCheckResult {
   emailHash: string;
   suppressed: boolean;
   reasons: string[];
+}
+
+export interface WorkspaceChannelCheckInput {
+  type: WorkspaceChannelSuppressionType;
+  value: string;
+}
+
+export interface WorkspaceChannelCheckResult {
+  type: WorkspaceChannelSuppressionType;
+  valueHash: string;
+  suppressed: boolean;
+  reasons: string[];
+  reason: string | null;
+  actorId: string | null;
+  suppressedAt: string | null;
+  revocable: boolean;
+  scope: 'workspace' | 'global' | null;
+}
+
+export interface WorkspaceSuppressionView {
+  id: string;
+  type: WorkspaceChannelSuppressionType;
+  value: string;
+  reason: string;
+  protectionClass: string;
+  actorId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  suppressedAt: string;
+  revokedAt: string | null;
+  revokedBy: string | null;
+  active: boolean;
+  revocable: boolean;
+}
+
+export interface WorkspaceSuppressionRevokeResult {
+  revoked: boolean;
+  alreadyRevoked: boolean;
+  suppression: WorkspaceSuppressionView;
 }
 
 function invalid(code: string, message: string): never {
@@ -67,8 +149,83 @@ function storageEmailHash(email: string, pepper?: Buffer): string {
     .digest('hex');
 }
 
-/** Batch global DNC lookup inside the caller's transaction. Plaintext never enters the global table. */
-export async function globalSuppressedEmails(tx: Prisma.TransactionClient, emails: readonly string[]): Promise<Set<string>> {
+function toWorkspaceSuppressionView(row: {
+  id: string;
+  type: string;
+  value: string;
+  reason: string | null;
+  protectionClass: string;
+  actorId: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+  revokedAt: Date | null;
+  revokedBy: string | null;
+}): WorkspaceSuppressionView {
+  const active = row.revokedAt === null;
+  return {
+    id: row.id,
+    type: row.type as WorkspaceChannelSuppressionType,
+    value: row.value,
+    reason: row.reason ?? 'manual',
+    protectionClass: row.protectionClass,
+    actorId: row.actorId,
+    createdAt: row.createdAt.toISOString(),
+    updatedAt: row.updatedAt.toISOString(),
+    suppressedAt: row.updatedAt.toISOString(),
+    revokedAt: row.revokedAt ? row.revokedAt.toISOString() : null,
+    revokedBy: row.revokedBy,
+    active,
+    revocable: isWorkspaceSuppressionRevocable(row),
+  };
+}
+
+/** Batch global hard-bounce lookup inside the caller's transaction. Only hard_bounce/bounce rows apply. */
+export async function globalSuppressedEmailFacts(
+  tx: Prisma.TransactionClient,
+  emails: readonly string[],
+): Promise<Map<string, GlobalHardBounceFact>> {
+  const candidates = [...new Set(emails)];
+  if (!candidates.length) return new Map();
+  let peppers: { activePepper: Buffer; retiredPeppers: Buffer[] };
+  try {
+    peppers = parseOutreachDncPeppers(
+      process.env.OUTREACH_DNC_HMAC_PEPPER,
+      process.env.OUTREACH_DNC_HMAC_RETIRED_PEPPERS,
+    );
+  } catch {
+    dncReadLogger.warn(
+      'OUTREACH_DNC_HMAC_PEPPER unavailable while reading global hard-bounce display facts; falling back to empty set',
+    );
+    return new Map();
+  }
+  const byHash = new Map<string, string>();
+  for (const email of candidates) {
+    for (const pepper of [peppers.activePepper, ...peppers.retiredPeppers]) {
+      byHash.set(storageEmailHash(email, pepper), email);
+    }
+  }
+  const rows = await tx.outreachGlobalSuppression.findMany({
+    where: {
+      emailHash: { in: [...byHash.keys()] },
+      reason: { in: [...OUTREACH_GLOBAL_DNC_REASONS] },
+    },
+    select: { emailHash: true, reason: true, createdAt: true },
+  });
+  const out = new Map<string, GlobalHardBounceFact>();
+  for (const row of rows) {
+    const email = byHash.get(row.emailHash);
+    if (email && !out.has(email)) {
+      out.set(email, { reason: row.reason, createdAt: row.createdAt });
+    }
+  }
+  return out;
+}
+
+/** Batch global hard-bounce email set inside the caller's transaction. Plaintext never enters the global table. */
+export async function globalSuppressedEmails(
+  tx: Prisma.TransactionClient,
+  emails: readonly string[],
+): Promise<Set<string>> {
   const candidates = [...new Set(emails)];
   if (!candidates.length) return new Set();
   const { activePepper, retiredPeppers } = requirePeppers();
@@ -77,9 +234,13 @@ export async function globalSuppressedEmails(tx: Prisma.TransactionClient, email
     for (const pepper of [activePepper, ...retiredPeppers]) byHash.set(storageEmailHash(email, pepper), email);
   }
   const rows = await tx.outreachGlobalSuppression.findMany({
-    where: { emailHash: { in: [...byHash.keys()] } }, select: { emailHash: true },
+    where: {
+      emailHash: { in: [...byHash.keys()] },
+      reason: { in: [...OUTREACH_GLOBAL_DNC_REASONS] },
+    },
+    select: { emailHash: true },
   });
-  return new Set(rows.map(row => byHash.get(row.emailHash)!));
+  return new Set(rows.map((row) => byHash.get(row.emailHash)!));
 }
 
 /** Match only tenant-owned contact points and company channels. Review holds are reversible. */
@@ -113,12 +274,12 @@ async function sanctionsHeldEmails(tx: Prisma.TransactionClient, workspaceId: st
 }
 
 /**
- * DNC 检查（M2 步 11-1；MT-P2 加固为带 pepper HMAC）：发送前同时检查
- *   1) 本 workspace 的 suppression_record（email 类型）与未清制裁命中，RLS 隔离；
- *   2) 平台级 outreach_global_suppression（以 `HMAC-SHA256(pepper, 'outreach-dnc:v1:' + canonical)`
- *      存储 64 位小写 hex，支持 `OUTREACH_DNC_HMAC_RETIRED_PEPPERS` 平滑轮换；HTTP 响应仍保留
- *      `sha256(canonical)` 作为瞬态关联键）。
- * 任一命中即 suppressed，调用方必须 fail closed。
+ * DNC 检查与本空间/平台抑制服务（2026-12-07 精简个人级合规）：
+ *   1) 本 workspace 的有效 suppression_record（revoked_at IS NULL，含 email/phone/whatsapp）与未清制裁命中；
+ *   2) 平台级 outreach_global_suppression 仅接受并读取硬退信（reason IN ('hard_bounce', 'bounce')），
+ *      以 `HMAC-SHA256(pepper, 'outreach-dnc:v1:' + canonical)` 存储 64 位小写 hex；
+ *   3) 退订（unsubscribe_link / unsubscribe）、投诉（complaint）与客户手动标记（recipient_request）均只在本空间生效，
+ *      且仅 recipient_request 允许软撤回（revoked_at / revoked_by）。
  */
 @Injectable()
 export class OutreachDncService {
@@ -140,9 +301,35 @@ export class OutreachDncService {
     return canonical;
   }
 
+  canonicalChannelValue(
+    type: WorkspaceChannelSuppressionType,
+    raw: unknown,
+  ): string {
+    if (!(WORKSPACE_CHANNEL_SUPPRESSION_TYPES as readonly string[]).includes(type)) {
+      invalid('WORKSPACE_SUPPRESSION_INVALID_TYPE', 'type must be email, phone, or whatsapp');
+    }
+    if (typeof raw !== 'string') {
+      invalid('WORKSPACE_SUPPRESSION_INVALID_VALUE', 'value must be a string');
+    }
+    const canonical = canonicalizeSuppressionValue(type, raw);
+    if (!canonical) {
+      invalid(
+        'WORKSPACE_SUPPRESSION_INVALID_VALUE',
+        type === 'email'
+          ? 'value is not a valid email address'
+          : `value is not a valid E.164 ${type} number`,
+      );
+    }
+    return canonical;
+  }
+
   /** Transient HTTP correlation digest (`sha256(canonical)`) matching gain-saas `EngineOutreachDncChecker`. */
   emailHash(email: string): string {
     return createHash('sha256').update(email).digest('hex');
+  }
+
+  valueHash(value: string): string {
+    return createHash('sha256').update(value).digest('hex');
   }
 
   /** Peppered storage digest persisted in `outreach_global_suppression.email_hash`. */
@@ -197,13 +384,16 @@ export class OutreachDncService {
     const [[tenantRows, sanctionsHeld], globalRows] = await Promise.all([
       this.prisma.withWorkspace(workspaceId, (tx) => Promise.all([
         tx.suppressionRecord.findMany({
-          where: { type: 'email', value: { in: canonical } },
+          where: { type: 'email', value: { in: canonical }, revokedAt: null },
           select: { value: true, reason: true },
         }),
         sanctionsHeldEmails(tx, workspaceId, canonical),
       ])),
       this.prisma.outreachGlobalSuppression.findMany({
-        where: { emailHash: { in: allStorageHashes } },
+        where: {
+          emailHash: { in: allStorageHashes },
+          reason: { in: [...OUTREACH_GLOBAL_DNC_REASONS] },
+        },
         select: { emailHash: true, reason: true },
       }),
     ]);
@@ -231,19 +421,465 @@ export class OutreachDncService {
     });
   }
 
-  /** Record a platform-wide suppression fact; duplicate writes are no-ops (append-only). */
+  /** 多通道外联前禁联检查（email / phone / whatsapp），仅计入未撤回本空间记录与全局硬退信。 */
+  async checkChannels(
+    workspaceId: string,
+    channels: readonly WorkspaceChannelCheckInput[],
+  ): Promise<WorkspaceChannelCheckResult[]> {
+    if (!Array.isArray(channels)) {
+      invalid('OUTREACH_DNC_INVALID_BATCH', 'channels must be an array');
+    }
+    if (channels.length > OUTREACH_DNC_MAX_EMAILS) {
+      invalid(
+        'OUTREACH_DNC_BATCH_TOO_LARGE',
+        `at most ${OUTREACH_DNC_MAX_EMAILS} channels per check`,
+      );
+    }
+    const normalized: Array<{ type: WorkspaceChannelSuppressionType; value: string }> = [];
+    const seen = new Set<string>();
+    for (const item of channels) {
+      const value = this.canonicalChannelValue(item?.type, item?.value);
+      const key = `${item.type}\n${value}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      normalized.push({ type: item.type, value });
+    }
+    if (normalized.length === 0) return [];
+
+    const emailValues = normalized.filter((c) => c.type === 'email').map((c) => c.value);
+    const phoneValues = normalized.filter((c) => c.type === 'phone').map((c) => c.value);
+    const whatsappValues = normalized.filter((c) => c.type === 'whatsapp').map((c) => c.value);
+
+    const storageHashesByEmail = new Map<string, string[]>();
+    const allStorageHashes: string[] = [];
+    if (emailValues.length > 0) {
+      const { activePepper, retiredPeppers } = requirePeppers();
+      const allPeppers = [activePepper, ...retiredPeppers];
+      const seenHashes = new Set<string>();
+      for (const email of emailValues) {
+        const hashes: string[] = [];
+        for (const pepper of allPeppers) {
+          const digest = this.storageEmailHash(email, pepper);
+          if (!hashes.includes(digest)) hashes.push(digest);
+          if (!seenHashes.has(digest)) {
+            seenHashes.add(digest);
+            allStorageHashes.push(digest);
+          }
+        }
+        storageHashesByEmail.set(email, hashes);
+      }
+    }
+
+    const orClauses: Prisma.SuppressionRecordWhereInput[] = [];
+    if (emailValues.length) orClauses.push({ type: 'email', value: { in: emailValues } });
+    if (phoneValues.length) orClauses.push({ type: 'phone', value: { in: phoneValues } });
+    if (whatsappValues.length) orClauses.push({ type: 'whatsapp', value: { in: whatsappValues } });
+
+    const [[tenantRows, sanctionsHeld], globalRows] = await Promise.all([
+      this.prisma.withWorkspace(workspaceId, (tx) =>
+        Promise.all([
+          tx.suppressionRecord.findMany({
+            where: { revokedAt: null, OR: orClauses },
+            select: {
+              type: true,
+              value: true,
+              reason: true,
+              protectionClass: true,
+              actorId: true,
+              createdAt: true,
+              updatedAt: true,
+            },
+          }),
+          emailValues.length ? sanctionsHeldEmails(tx, workspaceId, emailValues) : Promise.resolve(new Set<string>()),
+        ]),
+      ),
+      allStorageHashes.length
+        ? this.prisma.outreachGlobalSuppression.findMany({
+            where: {
+              emailHash: { in: allStorageHashes },
+              reason: { in: [...OUTREACH_GLOBAL_DNC_REASONS] },
+            },
+            select: { emailHash: true, reason: true, createdAt: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const tenantByKey = new Map(tenantRows.map((row) => [`${row.type}\n${row.value}`, row]));
+    const globalByHash = new Map(globalRows.map((row) => [row.emailHash, row]));
+
+    return normalized.map(({ type, value }) => {
+      const tenantHit = tenantByKey.get(`${type}\n${value}`);
+      let globalHit: { reason: string; createdAt: Date } | null = null;
+      const globalReasons: string[] = [];
+      if (type === 'email') {
+        for (const h of storageHashesByEmail.get(value) ?? []) {
+          const hit = globalByHash.get(h);
+          if (hit) {
+            if (!globalHit) globalHit = hit;
+            if (!globalReasons.includes(`global:${hit.reason}`)) {
+              globalReasons.push(`global:${hit.reason}`);
+            }
+          }
+        }
+      }
+      const sanctionsHit = type === 'email' && sanctionsHeld.has(value);
+      const reasons = [
+        ...(tenantHit ? [`tenant:${tenantHit.reason ?? 'manual'}`] : []),
+        ...(sanctionsHit ? ['tenant:sanctions_hold'] : []),
+        ...globalReasons,
+      ];
+      if (tenantHit) {
+        return {
+          type,
+          valueHash: this.valueHash(value),
+          suppressed: true,
+          reasons,
+          reason: tenantHit.reason ?? 'manual',
+          actorId: tenantHit.actorId,
+          suppressedAt: tenantHit.updatedAt.toISOString(),
+          revocable: isWorkspaceSuppressionRevocable(tenantHit),
+          scope: 'workspace' as const,
+        };
+      }
+      if (globalHit) {
+        return {
+          type,
+          valueHash: this.valueHash(value),
+          suppressed: true,
+          reasons,
+          reason: globalHit.reason,
+          actorId: null,
+          suppressedAt: globalHit.createdAt.toISOString(),
+          revocable: false,
+          scope: 'global' as const,
+        };
+      }
+      return {
+        type,
+        valueHash: this.valueHash(value),
+        suppressed: reasons.length > 0,
+        reasons,
+        reason: sanctionsHit ? 'sanctions_hold' : null,
+        actorId: null,
+        suppressedAt: null,
+        revocable: false,
+        scope: sanctionsHit ? ('workspace' as const) : null,
+      };
+    });
+  }
+
+  /**
+   * 客户通过 JWT 端点手动写入或重新启用本空间禁联（email / phone / whatsapp）。
+   * 仅允许 `recipient_request`（对方要求不再联系，可软撤回）；退订链接与投诉只能由服务令牌或系统回调写入。
+   */
+  async suppressWorkspaceByUser(
+    workspaceId: string,
+    input: {
+      type: WorkspaceChannelSuppressionType;
+      value: unknown;
+      reason?: WorkspaceUserSuppressionReason;
+      actorId: string;
+    },
+  ): Promise<WorkspaceSuppressionView> {
+    const reason = input.reason ?? 'recipient_request';
+    if (!(WORKSPACE_USER_SUPPRESSION_REASONS as readonly string[]).includes(reason)) {
+      invalid(
+        'WORKSPACE_SUPPRESSION_USER_REASON_ONLY',
+        'client endpoint only accepts recipient_request; unsubscribe and complaint must be recorded by service',
+      );
+    }
+    return this.suppressWorkspaceRecord(workspaceId, {
+      type: input.type,
+      value: input.value,
+      reason,
+      actorId: input.actorId,
+      verifyWorkspaceExists: false,
+    });
+  }
+
+  /**
+   * 服务间端点写入本空间退订或投诉禁联（email / phone / whatsapp）：
+   *  - 校验目标工作空间存在（不存在返回 404 WORKSPACE_NOT_FOUND）；
+   *  - 仅接受 unsubscribe_link / unsubscribe / complaint（写入 LEGAL，不可撤回）；
+   *  - 操作人统一带 `service:` 前缀，缺省按原因区分（unsubscribe / complaint），避免与客户用户 ID 混淆。
+   */
+  async suppressWorkspaceByService(
+    workspaceId: string,
+    input: {
+      type: WorkspaceChannelSuppressionType;
+      value: unknown;
+      reason: WorkspaceServiceSuppressionReason;
+      actorId?: string;
+    },
+  ): Promise<WorkspaceSuppressionView> {
+    if (!(WORKSPACE_SERVICE_SUPPRESSION_REASONS as readonly string[]).includes(input.reason)) {
+      invalid(
+        'WORKSPACE_SUPPRESSION_SERVICE_REASON_ONLY',
+        'service endpoint only accepts unsubscribe_link, unsubscribe, or complaint',
+      );
+    }
+    const rawActor = typeof input.actorId === 'string' ? input.actorId.trim() : '';
+    const defaultActor =
+      input.reason === 'complaint' ? 'gain-saas:complaint' : 'gain-saas:unsubscribe';
+    let normalizedActor: string;
+    if (!rawActor) {
+      normalizedActor = `${SERVICE_ACTOR_PREFIX}${defaultActor}`;
+    } else if (rawActor.startsWith(SERVICE_ACTOR_PREFIX)) {
+      const suffix = rawActor.slice(SERVICE_ACTOR_PREFIX.length).trim();
+      if (!suffix) {
+        invalid('WORKSPACE_SUPPRESSION_INVALID_ACTOR', 'actorId after service: prefix must not be empty');
+      }
+      normalizedActor = `${SERVICE_ACTOR_PREFIX}${suffix}`;
+    } else {
+      normalizedActor = `${SERVICE_ACTOR_PREFIX}${rawActor}`;
+    }
+    if (normalizedActor.length > MAX_ACTOR_ID_LENGTH) {
+      invalid('WORKSPACE_SUPPRESSION_INVALID_ACTOR', 'actorId must be 1..256 characters including service: prefix');
+    }
+    return this.suppressWorkspaceRecord(workspaceId, {
+      type: input.type,
+      value: input.value,
+      reason: input.reason,
+      actorId: normalizedActor,
+      verifyWorkspaceExists: true,
+    });
+  }
+
+  /**
+   * 写入或重新启用本空间渠道禁联（内部统一实现，调用方必须经过 user/service 入口的策略校验）。
+   * - `recipient_request`：写入 PREFERENCE，支持误点后软撤回与重新启用；
+   * - `unsubscribe_link` / `unsubscribe` / `complaint`：写入 LEGAL，不可撤回；
+   *   若同一地址此前为 `recipient_request`（无论有效或已撤回），单向升级为 LEGAL 不可撤回；
+   *   若同一地址已有更严的不可撤回记录，收到 `recipient_request` 时幂等保留原更严记录不降级。
+   */
+  private async suppressWorkspaceRecord(
+    workspaceId: string,
+    input: {
+      type: WorkspaceChannelSuppressionType;
+      value: unknown;
+      reason: WorkspaceSuppressionWriteReason;
+      actorId: string;
+      verifyWorkspaceExists: boolean;
+    },
+  ): Promise<WorkspaceSuppressionView> {
+    const canonical = this.canonicalChannelValue(input.type, input.value);
+    if (!(WORKSPACE_SUPPRESSION_WRITE_REASONS as readonly string[]).includes(input.reason)) {
+      invalid(
+        'WORKSPACE_SUPPRESSION_INVALID_REASON',
+        'reason must be recipient_request, unsubscribe_link, unsubscribe, or complaint',
+      );
+    }
+    const actorId = typeof input.actorId === 'string' ? input.actorId.trim() : '';
+    if (!actorId || actorId.length > MAX_ACTOR_ID_LENGTH) {
+      invalid('WORKSPACE_SUPPRESSION_INVALID_ACTOR', 'actorId must be 1..256 characters');
+    }
+    const targetProtectionClass = input.reason === 'recipient_request' ? 'PREFERENCE' : 'LEGAL';
+    const now = new Date();
+
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      if (input.verifyWorkspaceExists) {
+        const workspace = await tx.workspace.findUnique({
+          where: { id: workspaceId },
+          select: { id: true },
+        });
+        if (!workspace) {
+          throw new NotFoundException({
+            error: {
+              code: 'WORKSPACE_NOT_FOUND',
+              message: 'workspace not found',
+            },
+          });
+        }
+      }
+      await lockWorkspaceSuppressionPolicy(tx, workspaceId);
+      const existing = await tx.suppressionRecord.findUnique({
+        where: {
+          workspaceId_type_value: { workspaceId, type: input.type, value: canonical },
+        },
+      });
+      if (!existing) {
+        const created = await tx.suppressionRecord.create({
+          data: {
+            workspaceId,
+            type: input.type,
+            value: canonical,
+            reason: input.reason,
+            protectionClass: targetProtectionClass,
+            actorId,
+            updatedAt: now,
+            revokedAt: null,
+            revokedBy: null,
+          },
+        });
+        return toWorkspaceSuppressionView(created);
+      }
+
+      if (existing.protectionClass === 'LEGAL') {
+        return toWorkspaceSuppressionView(existing);
+      }
+
+      if (isWorkspaceSuppressionRevocable(existing)) {
+        if (input.reason === 'recipient_request') {
+          const updated = await tx.suppressionRecord.update({
+            where: { id: existing.id },
+            data: {
+              actorId,
+              updatedAt: now,
+              revokedAt: null,
+              revokedBy: null,
+            },
+          });
+          return toWorkspaceSuppressionView(updated);
+        }
+        const escalated = await tx.suppressionRecord.update({
+          where: { id: existing.id },
+          data: {
+            reason: input.reason,
+            protectionClass: 'LEGAL',
+            actorId,
+            updatedAt: now,
+            revokedAt: null,
+            revokedBy: null,
+          },
+        });
+        return toWorkspaceSuppressionView(escalated);
+      }
+
+      // Existing is non-revocable PREFERENCE (e.g. hard_bounce / bounce / manual):
+      // never downgrade to recipient_request; allow one-way promotion to LEGAL.
+      if (targetProtectionClass === 'LEGAL') {
+        const promoted = await tx.suppressionRecord.update({
+          where: { id: existing.id },
+          data: {
+            protectionClass: 'LEGAL',
+            actorId,
+            updatedAt: now,
+          },
+        });
+        return toWorkspaceSuppressionView(promoted);
+      }
+      return toWorkspaceSuppressionView(existing);
+    });
+  }
+
+  /**
+   * 软撤回本空间渠道禁联：仅允许撤回 `recipient_request`（写入 revoked_at 与 revoked_by，不删行）。
+   * 对 `unsubscribe_link` / `unsubscribe` / `complaint` / `hard_bounce` / `bounce` / `LEGAL` 一律返回 409。
+   */
+  async revokeWorkspaceSuppression(
+    workspaceId: string,
+    input: {
+      type: WorkspaceChannelSuppressionType;
+      value: unknown;
+      actorId: string;
+    },
+  ): Promise<WorkspaceSuppressionRevokeResult> {
+    const canonical = this.canonicalChannelValue(input.type, input.value);
+    const actorId = typeof input.actorId === 'string' ? input.actorId.trim() : '';
+    if (!actorId || actorId.length > MAX_ACTOR_ID_LENGTH) {
+      invalid('WORKSPACE_SUPPRESSION_INVALID_ACTOR', 'actorId must be 1..256 characters');
+    }
+    const now = new Date();
+
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      await lockWorkspaceSuppressionPolicy(tx, workspaceId);
+      const existing = await tx.suppressionRecord.findUnique({
+        where: {
+          workspaceId_type_value: { workspaceId, type: input.type, value: canonical },
+        },
+      });
+      if (!existing) {
+        throw new NotFoundException({
+          error: {
+            code: 'WORKSPACE_SUPPRESSION_NOT_FOUND',
+            message: 'workspace suppression record not found',
+          },
+        });
+      }
+      if (!isWorkspaceSuppressionRevocable(existing)) {
+        throw new ConflictException({
+          error: {
+            code: 'WORKSPACE_SUPPRESSION_NOT_REVOCABLE',
+            message: 'only recipient_request suppressions can be revoked',
+          },
+        });
+      }
+      if (existing.revokedAt !== null) {
+        return {
+          revoked: true,
+          alreadyRevoked: true,
+          suppression: toWorkspaceSuppressionView(existing),
+        };
+      }
+      const updated = await tx.suppressionRecord.update({
+        where: { id: existing.id },
+        data: {
+          revokedAt: now,
+          revokedBy: actorId,
+          updatedAt: now,
+        },
+      });
+      return {
+        revoked: true,
+        alreadyRevoked: false,
+        suppression: toWorkspaceSuppressionView(updated),
+      };
+    });
+  }
+
+  /** 查询当前空间的渠道禁联列表（email / phone / whatsapp），返回原因、操作人、时间与可否撤回。 */
+  async listWorkspaceSuppressions(
+    workspaceId: string,
+    opts?: {
+      type?: WorkspaceChannelSuppressionType;
+      includeRevoked?: boolean;
+      limit?: number;
+    },
+  ): Promise<WorkspaceSuppressionView[]> {
+    if (
+      opts?.type !== undefined &&
+      !(WORKSPACE_CHANNEL_SUPPRESSION_TYPES as readonly string[]).includes(opts.type)
+    ) {
+      invalid('WORKSPACE_SUPPRESSION_INVALID_TYPE', 'type must be email, phone, or whatsapp');
+    }
+    const limit = Math.min(Math.max(opts?.limit ?? 100, 1), MAX_LIST_LIMIT);
+    return this.prisma.withWorkspace(workspaceId, async (tx) => {
+      const rows = await tx.suppressionRecord.findMany({
+        where: {
+          type: opts?.type ? opts.type : { in: [...WORKSPACE_CHANNEL_SUPPRESSION_TYPES] },
+          ...(opts?.includeRevoked ? {} : { revokedAt: null }),
+        },
+        orderBy: [{ updatedAt: 'desc' }, { id: 'asc' }],
+        take: limit,
+      });
+      return rows.map(toWorkspaceSuppressionView);
+    });
+  }
+
+  /**
+   * 写入平台级硬退信抑制（幂等 append-only）。
+   * 兼容过渡期仍接受旧请求原因（unsubscribe / complaint / manual / legal）：
+   * 仅 hard_bounce / bounce 落平台表（返回 `{ written: true }`）；
+   * 非硬退信直接确认收到且不写平台表（返回 `{ written: false }`），防止卡住现网 gain-saas 同步队列。
+   */
   async suppressGlobal(input: {
     email: unknown;
     reason: OutreachDncReason;
     source: string;
-  }): Promise<void> {
+  }): Promise<{ written: boolean }> {
     const email = this.canonicalEmail(input.email);
     if (!(OUTREACH_DNC_REASONS as readonly string[]).includes(input.reason)) {
-      invalid('OUTREACH_DNC_INVALID_REASON', 'unknown suppression reason');
+      invalid(
+        'OUTREACH_DNC_INVALID_REASON',
+        'reason must be unsubscribe, bounce, hard_bounce, complaint, manual, or legal',
+      );
     }
     const source = typeof input.source === 'string' ? input.source.trim() : '';
     if (!source || source.length > 64) {
       invalid('OUTREACH_DNC_INVALID_SOURCE', 'source must be 1..64 characters');
+    }
+    if (!(OUTREACH_GLOBAL_DNC_REASONS as readonly string[]).includes(input.reason)) {
+      return { written: false };
     }
     const storageHash = this.storageEmailHash(email);
     if (!this.platformWriter) {
@@ -282,5 +918,6 @@ export class OutreachDncService {
       ],
       skipDuplicates: true,
     });
+    return { written: true };
   }
 }

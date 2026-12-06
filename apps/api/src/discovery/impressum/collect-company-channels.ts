@@ -3,6 +3,12 @@ import { extractFooterContactsFromHtml } from '../../adapters/footer-contact-cap
 import { classifyContactEmail, isCompanyRoleAlias, isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
 import type { CompanyChannelInput, CompanyChannelSourceType } from '../company-contact-channel';
 import {
+  contactImageOcrEnabled,
+  type AdmittedImageOcrContact,
+  type ImageOcrEvidenceMetadata,
+} from '../contact-image-ocr/config';
+import { extractInlineSvgContactsFromHtml } from '../contact-image-ocr/svg-text';
+import {
   decodeHtmlEntities,
   decodeObfuscatedEmails,
   extractCfEmails,
@@ -35,6 +41,8 @@ export interface ImpressumPage {
   html?: string;
   /** markdown/纯文本（crawl4ai.fetch）。 */
   text: string;
+  /** 仅 `CONTACT_IMAGE_OCR_ENABLED` 开启时传入：该页经 OCR + 防误识准入的邮箱/电话。 */
+  ocrContacts?: readonly AdmittedImageOcrContact[];
 }
 
 export interface CollectCompanyChannelsArgs {
@@ -167,6 +175,11 @@ function collectHtmlPageChannels(
   const footer = extractFooterContactsFromHtml(html, `https://${domain}/`, page.url);
   for (const email of footer.roleEmails) pushEmail(page, email);
   for (const phone of footer.phones) pushPhone(page, phone);
+  if (contactImageOcrEnabled()) {
+    const svgContacts = extractInlineSvgContactsFromHtml(page.html, page.url);
+    for (const email of svgContacts.emails) pushEmail(page, email);
+    for (const phone of svgContacts.phones) pushPhone(page, phone);
+  }
 }
 
 export function collectCompanyChannels(args: CollectCompanyChannelsArgs): CompanyChannelInput[] {
@@ -176,7 +189,13 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
   const out: CompanyChannelInput[] = [];
   const seen = new Set<string>(); // type:value
 
-  const pushEmail = (page: ImpressumPage, raw: string, footer = false): void => {
+  const pushEmail = (
+    page: ImpressumPage,
+    raw: string,
+    footer = false,
+    ocrEvidence?: ImageOcrEvidenceMetadata,
+    ocrVerificationMethod?: 'provider_reported' | 'smtp_rcpt',
+  ): void => {
     const value = raw.trim().toLowerCase();
     if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/u.test(value) ||
         value.length > 512 || isRecruitmentMailbox(value)) return;
@@ -234,11 +253,18 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
       robotsStatus: 'allowed',
       tosStatus: 'unknown',
       legalBasis: 'legitimate_interest',
-      verificationMethod: 'import',
+      // S4：图片 OCR 邮箱已过真实外部验证或 SMTP 验证，记录实际验证方式，不再写成 import。
+      verificationMethod: ocrVerificationMethod ?? 'import',
+      ...(ocrEvidence ? { ocrEvidence } : {}),
     });
   };
 
-  const pushPhone = (page: ImpressumPage, raw: string, publishedTelLink = false): void => {
+  const pushPhone = (
+    page: ImpressumPage,
+    raw: string,
+    publishedTelLink = false,
+    ocrEvidence?: ImageOcrEvidenceMetadata,
+  ): void => {
     // A UK official site can publish its switchboard in national format. Require a
     // real tel: link and an explicit UK company, and exclude mobile/short numbers.
     const digits = raw.trim().replace(/[ ().-]/gu, '');
@@ -258,6 +284,9 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
       ...(sourceUrl ? { sourceUrl } : {}),
       robotsStatus: 'allowed',
       tosStatus: 'unknown',
+      // M10：图片 OCR 电话新建时标 RISKY（与明文 UNVERIFIED 区分，且证据记 review=PENDING/reason=IMAGE_OCR）。
+      ...(ocrEvidence?.review === 'PENDING' ? { status: 'RISKY' as const } : {}),
+      ...(ocrEvidence ? { ocrEvidence } : {}),
     });
   };
 
@@ -279,6 +308,15 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
     for (const email of decodeObfuscatedEmails(page.text)) pushEmail(page, email);
     for (const found of textFound) {
       if (found.type === 'phone') pushPhone(page, found.value);
+    }
+    if (contactImageOcrEnabled() && page.ocrContacts?.length) {
+      for (const item of page.ocrContacts) {
+        if (item.kind === 'email') {
+          pushEmail(page, item.value, false, item.evidence, item.verificationMethod);
+        } else if (item.kind === 'phone') {
+          pushPhone(page, item.value, false, item.evidence);
+        }
+      }
     }
     // 联系表单：严格校验联系页路径 + 真实联系表单语义（hasContactForm 排除搜索/购物车/登录表单），
     // 并与 DB CHECK 同源（https、无查询串/锚点/空白、≤512）。

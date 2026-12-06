@@ -60,6 +60,21 @@ import type { PublicContact } from '../../adapters/contact-extractor';
 import type { HttpGetInput, HttpGetOutput } from '../../tools/source-tools';
 import type { ContactDiscoveryContext } from '../provider-contract';
 import { linkedCompanyPdfs, officialContactPage } from './official-contact-page';
+import { DoclingClient } from '../../infra-clients/docling.client';
+import {
+  CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS,
+  CONTACT_IMAGE_OCR_MIN_REMAINING_CLOCK_MS,
+  CONTACT_IMAGE_OCR_STAGE_BUDGET_MS,
+  CONTACT_IMAGE_OCR_TIMEOUT_MS,
+  contactImageOcrEnabled,
+  type AdmittedImageOcrContact,
+  type ImageOcrEmailVerificationRecord,
+  type ImageOcrEvidenceMetadata,
+} from '../contact-image-ocr/config';
+import { decodeImageOcrHttpEnvelope } from '../contact-image-ocr/http-envelope';
+import { validateContactImageBytes } from '../contact-image-ocr/image-fetch';
+import { runContactImageOcrForPages } from '../contact-image-ocr/pipeline';
+import { remainingContactSourceBudgetMs } from '../../execution-limits/contact-source-clock';
 import { isCompanyWebsitePageUrl, isStrictContactPageUrl, rankLegalPageLinks, legalPageCandidates } from '../impressum/find-legal-pages';
 import { collectCompanyChannels, type ImpressumPage } from '../impressum/collect-company-channels';
 import { stripHtml } from '../impressum/impressum-extract';
@@ -191,12 +206,20 @@ export class PublicWebDiscoveryProvider
   readonly classes: SourceClass[] = ['public_intelligence', 'industry_data'];
   readonly companyResultLineage = DISCOVERY_COMPANY_RESULT_LINEAGE_V1;
 
+  private doclingClient?: DoclingClient;
+
   constructor(private readonly deps: {
     gateway: ModelGateway;
     broker?: ExecutionBroker;
     runtimeTelemetry?: RuntimeTelemetry;
+    docling?: DoclingClient;
   },
   ) {}
+
+  private getDocling(): DoclingClient {
+    this.doclingClient ??= this.deps.docling ?? new DoclingClient();
+    return this.doclingClient;
+  }
 
   private log(msg: string): void {
 
@@ -815,7 +838,16 @@ export class PublicWebDiscoveryProvider
       }
     }
 
-    const emails = new Map<string, { value: string; sourceUrl: string; visibleText: string }>();
+    const emails = new Map<
+      string,
+      {
+        value: string;
+        sourceUrl: string;
+        visibleText: string;
+        ocrEvidence?: ImageOcrEvidenceMetadata;
+        ocrVerification?: ImageOcrEmailVerificationRecord;
+      }
+    >();
     for (const page of pages) {
       for (const value of collectWebsitePersonalEmails(
         company.domain, page.url, page.text, page.html,
@@ -823,6 +855,201 @@ export class PublicWebDiscoveryProvider
         if (!emails.has(value)) emails.set(value, { value, sourceUrl: page.url, visibleText: page.text });
       }
     }
+
+    let ocrDiagnostics: Record<string, number> | undefined;
+    if (contactImageOcrEnabled()) {
+      const htmlPagesForOcr = channelPages
+        .filter((page): page is ImpressumPage & { html: string } => Boolean(page.html && isCompanyWebsitePageUrl(page.url, company.domain!)))
+        .map((page) => {
+          const pageChannels = collectCompanyChannels({
+            domain: company.domain!,
+            country: company.country,
+            companyName: company.name,
+            pages: [page],
+          });
+          const pagePersonalEmails = collectWebsitePersonalEmails(
+            company.domain!, page.url, page.text, page.html,
+          );
+          const existingEmailsCount =
+            pageChannels.filter((c) => c.channel === 'email').length + pagePersonalEmails.length;
+          const existingPhonesCount = pageChannels.filter((c) => c.channel === 'phone').length;
+          return {
+            url: page.url,
+            kind: page.kind,
+            html: page.html,
+            existingEmailsCount,
+            existingPhonesCount,
+          };
+        });
+
+      if (htmlPagesForOcr.length > 0 && !ctx.signal?.aborted) {
+        // M9：进入 OCR 前检查联系人来源时钟剩余预算；余量不足直接跳过 OCR，绝不拖垮整家公司。
+        const remainingClockMs = remainingContactSourceBudgetMs();
+        const ocrBudgetMs =
+          remainingClockMs === undefined
+            ? CONTACT_IMAGE_OCR_STAGE_BUDGET_MS
+            : remainingClockMs < CONTACT_IMAGE_OCR_MIN_REMAINING_CLOCK_MS
+              ? 0
+              : Math.min(CONTACT_IMAGE_OCR_STAGE_BUDGET_MS, Math.max(0, Math.floor(remainingClockMs - 5_000)));
+
+        if (ocrBudgetMs <= 0) {
+          ocrDiagnostics = { imageOcrSkippedLowBudget: 1 };
+        } else {
+          const ocrAbort = new AbortController();
+          const onParentAbort = () => ocrAbort.abort(ctx.signal?.reason);
+          ctx.signal?.addEventListener('abort', onParentAbort, { once: true });
+          const ocrTimer = setTimeout(
+            () => ocrAbort.abort(new DOMException('Contact image OCR budget exceeded', 'TimeoutError')),
+            ocrBudgetMs,
+          );
+          ocrTimer.unref?.();
+
+          const ocrToolCtx = {
+            ...this.toolCtx(ctx, 'contact.find_decision_makers'),
+            signal: ocrAbort.signal,
+            purpose: ['discovery', 'enrichment'],
+          };
+          let ocrResult: Awaited<ReturnType<typeof runContactImageOcrForPages>> | null = null;
+          try {
+            ocrResult = await runContactImageOcrForPages({
+              companyDomain: company.domain,
+              companyName: company.name,
+              country: company.country,
+              workspaceId: ctx.workspaceId,
+              pages: htmlPagesForOcr,
+              signal: ocrAbort.signal,
+              verifyEmail: context?.imageOcrEmailVerifier,
+              // M3：在付费验证前预检可落库性，避免下游必丢的人名邮箱（页面文本中无对应人名）消耗付费额度。
+              canPersistEmail: (candidateEmail, sourcePageUrl) => {
+                const cleaned = cleanEmail(candidateEmail);
+                if (!cleaned) return false;
+                if (isRecruitmentMailbox(candidateEmail)) return false;
+                if (cleaned.kind !== 'personal' || isBusinessRoleMailbox(candidateEmail)) {
+                  return true;
+                }
+                const sourcePage = pages.find((p) => p.url === sourcePageUrl);
+                return (
+                  buildPublicContacts(company.domain!, [
+                    {
+                      value: candidateEmail,
+                      sourceUrl: sourcePageUrl,
+                      visibleText: sourcePage?.text ?? '',
+                    },
+                  ]).length > 0
+                );
+              },
+              fetchImage: async (imageUrl, candidate, fetchSignal) => {
+                try {
+                  const { data } = await this.deps.broker!.invoke<HttpGetInput, HttpGetOutput>(
+                    'http.get',
+                    {
+                      url: imageUrl,
+                      respectRobots: true,
+                      imageOcrFetch: true,
+                      timeoutMs: CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS,
+                    },
+                    { ...ocrToolCtx, signal: fetchSignal ?? ocrAbort.signal },
+                  );
+                  if (data.blocked) {
+                    const reason =
+                      data.blocked === 'invalid_image_content_type'
+                        ? 'invalid_image_content_type'
+                        : data.blocked === 'response_too_large'
+                          ? 'response_too_large'
+                          : 'egress_blocked';
+                    return { ok: false, reason, detail: data.blocked };
+                  }
+                  if (!data.ok || !data.text) {
+                    return { ok: false, reason: 'http_status_not_ok', detail: `status=${data.status}` };
+                  }
+                  const envelope = decodeImageOcrHttpEnvelope(data.text);
+                  if (!envelope) {
+                    return { ok: false, reason: 'invalid_image_magic_bytes', detail: 'malformed_envelope' };
+                  }
+                  const bytes = Buffer.from(envelope.bytesBase64, 'base64');
+                  return await validateContactImageBytes(bytes, envelope.contentType, {
+                    finalUrl: data.finalUrl || imageUrl,
+                    lastModified: envelope.lastModified,
+                    enforceContactDimensions: true,
+                    dimensionTriggeredOnly: candidate.dimensionTriggeredOnly,
+                  });
+                } catch (error) {
+                  // 仅 OCR 阶段预算超时时吞掉并跳过，不抛给主时钟；真正的控制/策略错误仍向上抛出。
+                  if (ocrAbort.signal.aborted && !ctx.signal?.aborted) {
+                    return { ok: false, reason: 'timeout', detail: 'ocr_stage_budget_exceeded' };
+                  }
+                  if (!isPublicHttpTransportFailure(error) && isExecutionControlError(error)) throw error;
+                  const msg = error instanceof Error ? error.message : String(error);
+                  return {
+                    ok: false,
+                    reason: msg === 'public_http_timeout' ? 'timeout' : 'egress_blocked',
+                    detail: msg.slice(0, 120),
+                  };
+                }
+              },
+              ocrImage: async ({ filename, pngBytes, workspaceId, signal }) => {
+                try {
+                  return await this.getDocling().ocrImageWithTesseract(filename, pngBytes, {
+                    workspaceId,
+                    signal: signal ?? ocrAbort.signal,
+                    timeoutMs: CONTACT_IMAGE_OCR_TIMEOUT_MS,
+                  });
+                } catch {
+                  return null;
+                }
+              },
+            });
+          } catch (error) {
+            // 仅由 OCR 自身预算中断的错误吞掉并保留明文结果；父级取消或执行控制错误照常传播。
+            if (!(ocrAbort.signal.aborted && !ctx.signal?.aborted)) {
+              if (isExecutionControlError(error)) throw error;
+            }
+            ocrDiagnostics = { imageOcrStageTimedOut: 1 };
+          } finally {
+            clearTimeout(ocrTimer);
+            ctx.signal?.removeEventListener('abort', onParentAbort);
+          }
+
+          if (ocrResult) {
+            const byPage = new Map<string, AdmittedImageOcrContact[]>();
+            for (const item of [...ocrResult.emails, ...ocrResult.phones]) {
+              const list = byPage.get(item.pageUrl) ?? [];
+              list.push(item);
+              byPage.set(item.pageUrl, list);
+            }
+            for (const page of channelPages) {
+              const matched = byPage.get(page.url);
+              if (matched?.length) {
+                page.ocrContacts = [...(page.ocrContacts ?? []), ...matched];
+              }
+            }
+            for (const emailItem of ocrResult.emails) {
+              if (emails.has(emailItem.value)) continue;
+              const cleaned = cleanEmail(emailItem.value);
+              if (
+                cleaned?.kind === 'personal' &&
+                !isBusinessRoleMailbox(emailItem.value) &&
+                !isRecruitmentMailbox(emailItem.value)
+              ) {
+                const sourcePage = pages.find((p) => p.url === emailItem.pageUrl);
+                emails.set(emailItem.value, {
+                  value: emailItem.value,
+                  sourceUrl: emailItem.pageUrl,
+                  visibleText: sourcePage?.text ?? '',
+                  ocrEvidence: emailItem.evidence,
+                  ...(emailItem.verificationRecord ? { ocrVerification: emailItem.verificationRecord } : {}),
+                });
+              }
+            }
+            const diagEntries = Object.entries(ocrResult.diagnostics).filter(([, count]) => count > 0);
+            if (diagEntries.length > 0) {
+              ocrDiagnostics = Object.fromEntries(diagEntries);
+            }
+          }
+        }
+      }
+    }
+
     // A1：公司级渠道（role 邮箱/总机/表单）——A4 company_contact_channel 的输入；personal 已在装配层剔除。
     const companyChannels = collectCompanyChannels({
       domain: company.domain,
@@ -835,6 +1062,7 @@ export class PublicWebDiscoveryProvider
       contacts: buildPublicContacts(company.domain, [...emails.values()]),
       costCents: 0,
       ...(companyChannels.length ? { companyChannels } : {}),
+      ...(ocrDiagnostics ? { diagnostics: ocrDiagnostics } : {}),
     };
   }
 
@@ -979,7 +1207,13 @@ function isStorableSourceUrl(url: string): boolean {
 /** 公开个人邮箱保留来源，职能邮箱与总机由公司渠道装配器单独处理。 */
 export function buildPublicContacts(
   domain: string,
-  emails: ReadonlyArray<Pick<PublicContact, 'value' | 'sourceUrl'> & { visibleText: string }>,
+  emails: ReadonlyArray<
+    Pick<PublicContact, 'value' | 'sourceUrl'> & {
+      visibleText: string;
+      ocrEvidence?: ImageOcrEvidenceMetadata;
+      ocrVerification?: ImageOcrEmailVerificationRecord;
+    }
+  >,
 ): ProviderContactRecord[] {
   const companyDomain = canonicalizeSuppressionValue('domain', domain);
   if (!companyDomain) return [];
@@ -1001,6 +1235,8 @@ export function buildPublicContacts(
       email: email.value,
       personalData: true,
       sourcePage,
+      ...(entry.ocrEvidence ? { emailOcrEvidence: entry.ocrEvidence } : {}),
+      ...(entry.ocrVerification ? { emailOcrVerification: entry.ocrVerification } : {}),
     }];
   }).slice(0, 5);
 }

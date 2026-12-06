@@ -2679,15 +2679,20 @@ model RawSourceFieldEvidenceCleanupAudit {
   @@map("raw_source_field_evidence_cleanup_audit")
 }
 
-/// Suppression（PRD 7.4 / 12.6）：禁联名单，任何对外动作前的第一道检查。
+/// Suppression（PRD 7.4 / 12.6）：禁联名单，发信与对外联系动作前的检查；
+/// email/phone/whatsapp 仅拦发信与联系（不拦收录/显示），其中 recipient_request 支持软撤回。
 model SuppressionRecord {
-  id              String   @id @default(uuid()) @db.Uuid
-  workspaceId     String   @map("workspace_id") @db.Uuid
-  type            String // email | domain | company_name | contact_key
+  id              String    @id @default(uuid()) @db.Uuid
+  workspaceId     String    @map("workspace_id") @db.Uuid
+  type            String // email | phone | whatsapp | domain | company_name | (legacy contact_key)
   value           String
-  reason          String? // unsubscribe | bounce | complaint | manual | legal
-  protectionClass String   @default("LEGAL") @map("protection_class") // PREFERENCE | LEGAL；只可向 LEGAL 提升
-  createdAt       DateTime @default(now()) @map("created_at")
+  reason          String? // recipient_request | unsubscribe_link | unsubscribe | complaint | hard_bounce | bounce | manual | legal
+  protectionClass String    @default("LEGAL") @map("protection_class") // PREFERENCE | LEGAL；LEGAL 与非 recipient_request 不可撤回
+  actorId         String?   @map("actor_id") @db.VarChar(256)
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @default(now()) @updatedAt @map("updated_at")
+  revokedAt       DateTime? @map("revoked_at")
+  revokedBy       String?   @map("revoked_by") @db.VarChar(256)
 
   decisions SuppressionDecision[]
 
@@ -2697,13 +2702,13 @@ model SuppressionRecord {
   @@map("suppression_record")
 }
 
-/// 平台级外联全局抑制（M2 步 11-1）：跨租户的退订/投诉/退信抑制，只存规范化邮箱的
-/// SHA-256，绝不保存明文。发送前与租户 suppression_record 双层检查（defense-in-depth）。
+/// 平台级外联全局抑制（M2 步 11-1；2026-12-07 精简为仅硬退信跨空间共享）：
+/// 只存规范化邮箱的带 pepper HMAC-SHA256，绝不保存明文；新写入与读侧拦截均限定 hard_bounce / bounce。
 model OutreachGlobalSuppression {
   id        String   @id @default(uuid()) @db.Uuid
   emailHash String   @unique @map("email_hash") @db.Char(64)
-  reason    String   @db.VarChar(32) // unsubscribe | bounce | complaint | manual | legal
-  source    String   @db.VarChar(64) // outreach_unsubscribe | ops | ...
+  reason    String   @db.VarChar(32) // hard_bounce | bounce（历史遗留 unsubscribe/complaint/manual/legal 读侧忽略）
+  source    String   @db.VarChar(64) // engine:smtp_hard_bounce | gain-saas:hard_bounce | ...
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamp(3)
 
   @@map("outreach_global_suppression")

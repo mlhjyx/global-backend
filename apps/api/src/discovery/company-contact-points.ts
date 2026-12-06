@@ -297,7 +297,7 @@ export async function persistCompanyContactPoints(
     SELECT status, name, domain FROM canonical_company WHERE id = ${args.companyId}::uuid FOR SHARE`;
   if (!company || company.status === 'SUPPRESSED' || !company.domain) return null;
   const suppressions = await tx.suppressionRecord.findMany({
-    where: { type: { in: ['domain', 'company_name'] } },
+    where: { type: { in: ['domain', 'company_name'] }, revokedAt: null },
     select: { type: true, value: true },
   });
   if (companyMatchesSuppression(suppressions, company)) return null;

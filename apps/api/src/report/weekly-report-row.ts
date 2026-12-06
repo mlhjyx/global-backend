@@ -1,4 +1,5 @@
 import { DERIVED_NAME_DISPLAY_TAG } from '../discovery/contact-name-review';
+import { formatSuppressionReasonLabel } from '../discovery/suppression-value';
 import { clamp01 } from '../lead/scoring';
 import { deriveFitReasonCodes } from '../lead/reason-codes';
 import { leadSignals } from '../lead/lead-package';
@@ -81,7 +82,13 @@ export interface WeeklyReportRowInput {
     readonly nameDerivedPendingReview?: boolean;
     readonly title: string | null;
     readonly department: string | null;
-    readonly points: readonly { readonly type: string; readonly value: string; readonly status: string }[];
+    readonly points: readonly {
+      readonly type: string;
+      readonly value: string;
+      readonly status: string;
+      readonly suppressed?: boolean;
+      readonly suppressionReason?: string | null;
+    }[];
   }[];
   readonly sanctionsStatus: WeeklyReportSanctionsStatus;
   /** ISO timestamp from computeValidUntil, or null without freshness evidence. */
@@ -135,6 +142,7 @@ const MAX_DECISION_MAKER_CELL_CHARS = 2_000;
 const CONTACT_POINT_TYPE_LABELS: Readonly<Record<string, string>> = Object.freeze({
   email: '邮箱',
   phone: '电话',
+  whatsapp: 'WhatsApp',
   linkedin: 'LinkedIn',
 });
 
@@ -155,7 +163,10 @@ function decisionMakersCell(contacts: NonNullable<WeeklyReportRowInput['decision
     const points = contact.points
       .filter((point) => point.value.length > 0 && Object.hasOwn(CONTACT_POINT_TYPE_LABELS, point.type))
       .slice(0, MAX_POINTS_PER_DECISION_MAKER)
-      .map((point) => `${labelOf(CONTACT_POINT_TYPE_LABELS, point.type)} ${point.value}（${point.status}）`);
+      .map(
+        (point) =>
+          `${labelOf(CONTACT_POINT_TYPE_LABELS, point.type)} ${point.value}（${point.status}${point.suppressed ? ` · ${formatSuppressionReasonLabel(point.suppressionReason)}` : ''}）`,
+      );
     const head = metaParts.length > 0 ? `${contact.fullName}（${metaParts.join(' · ')}）` : contact.fullName;
     lines.push(points.length > 0 ? `${head}：${points.join('；')}` : head);
   }
