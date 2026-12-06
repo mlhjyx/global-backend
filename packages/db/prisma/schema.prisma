@@ -1973,6 +1973,7 @@ model RawSourceRecord {
   governanceDispositions RawSourceGovernanceDisposition[]
   queryAttemptItems      DiscoveryQueryAttemptItem[]
   v3Links                DiscoveryV3RawLink[]
+  directoryCardDetail    DirectoryCardDetail?
 
   @@unique([workspaceId, id], map: "raw_source_record_workspace_id_id_key")
   @@unique([workspaceId, sourceEntityId, ingestKey], map: "raw_source_record_workspace_source_entity_ingest_key")
@@ -4353,12 +4354,39 @@ model DirectorySuppressedResultLink {
   companyId     String? @map("company_id") @db.Uuid
   cardKey       String? @map("card_key") @db.VarChar(64)
   cardDigest    String? @map("card_digest") @db.VarChar(64)
+  detailDigest  String? @map("detail_digest") @db.VarChar(64)
 
   item DiscoveryProviderResultItem @relation(fields: [workspaceId, runId, queryOrdinal, providerKey, itemRank], references: [workspaceId, runId, queryOrdinal, providerKey, itemRank], onDelete: Cascade, onUpdate: Restrict, map: "directory_suppressed_result_item_fkey")
 
   @@id([workspaceId, runId, queryOrdinal, providerKey, itemRank], map: "directory_suppressed_result_link_pkey")
   @@index([workspaceId, rawRecordId], map: "directory_suppressed_result_raw_idx")
   @@map("directory_suppressed_result_link")
+}
+
+/// S6 ⑧：名录会员卡片详情的 L0 暂存（同卡结构化地址 + enc:v2 联系人密文 + 同站详情链接）。
+/// 只能在插入同卡 Raw 的 executeQuery 事务内写入（触发器绑定 IN_FLIGHT 操作）；app_user 只能读、插入和打一次物化水位。
+model DirectoryCardDetail {
+  workspaceId               String    @map("workspace_id") @db.Uuid
+  rawRecordId               String    @map("raw_record_id") @db.Uuid
+  runId                     String    @map("run_id") @db.Uuid
+  directoryQueryOperationId String    @map("directory_query_operation_id") @db.Uuid
+  cardKey                   String    @map("card_key") @db.VarChar(64)
+  detailUrl                 String?   @map("detail_url") @db.VarChar(2048)
+  addressJson               Json?     @map("address_json")
+  contactsCiphertext        String?   @map("contacts_ciphertext")
+  contactCount              Int       @default(0) @map("contact_count") @db.SmallInt
+  channelCount              Int       @default(0) @map("channel_count") @db.SmallInt
+  detailDigest              String    @map("detail_digest") @db.Char(64)
+  materializedAt            DateTime? @map("materialized_at") @db.Timestamptz(3)
+  createdAt                 DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  expiresAt                 DateTime  @map("expires_at") @db.Timestamptz(3)
+
+  rawRecord RawSourceRecord @relation(fields: [workspaceId, rawRecordId], references: [workspaceId, id], onDelete: Cascade, onUpdate: Restrict, map: "directory_card_detail_raw_fkey")
+
+  @@id([workspaceId, rawRecordId], map: "directory_card_detail_pkey")
+  @@index([workspaceId, runId, directoryQueryOperationId], map: "directory_card_detail_operation_idx")
+  @@index([expiresAt], map: "directory_card_detail_expires_idx")
+  @@map("directory_card_detail")
 }
 
 model DiscoverySourceCompanyAttribution {

@@ -20,6 +20,7 @@ import type { ArtifactSubjectAdmissionPort } from "./artifact-execution-port";
 import type { DiscoveryV3ArtifactExecutionPort } from "./discovery-v3-artifact-execution-port";
 import { createDiscoveryV3ArtifactExecutionFromEnv, createArtifactSubjectAdmissionFromEnv } from "../durable-results/artifact/generic-operation-artifact.runtime";
 import { sourcePolicyDomainSuffixes } from "../discovery/source-policy-domain";
+import { directoryMemberContactPolicyWithheld } from "../discovery/directory-member-contact-policy";
 import { rateLimitStoreFromEnvironment } from "../execution-limits/rate-limit-runtime";
 
 /** source_policy 表的最小客户端面（PrismaClient 或事务客户端皆可）。 */
@@ -78,11 +79,15 @@ export function sourcePolicyReaderFrom(db: SourcePolicyDb): SourcePolicyReader {
     const p = policies.find((policy) => policy.reviewStatus === "SUSPENDED") ??
       policies.find((policy) => policy.domain === domain);
     if (!p) return null;
+    const allowedPurpose = Array.isArray(p.allowedPurpose)
+      ? (p.allowedPurpose as string[])
+      : undefined;
     return {
       suspended: p.reviewStatus === "SUSPENDED",
-      allowedPurpose: Array.isArray(p.allowedPurpose)
-        ? (p.allowedPurpose as string[])
-        : undefined,
+      // S6 ⑧: reviewed directories stay discovery-only until the member-contact switch is on.
+      allowedPurpose: allowedPurpose && directoryMemberContactPolicyWithheld(p.domain)
+        ? allowedPurpose.filter((purpose) => purpose !== "enrichment")
+        : allowedPurpose,
     };
   };
 }
