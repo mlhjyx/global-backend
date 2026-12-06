@@ -17,8 +17,11 @@ export {
   decodeCfEmail,
   decodeObfuscatedEmails,
   extractCfEmails,
+  extractDeobfuscatedEmailsFromHtml,
   restoreCfEmailsInText,
 } from '../email-deobfuscation';
+import { decodeHtmlEntities } from '../../adapters/html-visible-text';
+import { decodeObfuscatedEmails, normalizeCandidateEmail } from '../email-deobfuscation';
 
 export interface JsonLdContacts {
   emails: string[];
@@ -56,10 +59,22 @@ function walkJsonLd(node: unknown, emails: Set<string>, phones: Set<string>): vo
   if (!node || typeof node !== 'object') return;
   const obj = node as Record<string, unknown>;
   if (isPersonType(obj['@type'])) return; // 具名人条目（含其 email/telephone）不进公司级结果
-  const email = obj['email'];
-  if (typeof email === 'string') {
-    const value = email.trim().toLowerCase();
-    if (EMAIL_SHAPE.test(value)) emails.add(value);
+  const rawEmail = obj['email'];
+  const emailCandidates =
+    typeof rawEmail === 'string'
+      ? [rawEmail]
+      : Array.isArray(rawEmail)
+        ? rawEmail.filter((item): item is string => typeof item === 'string')
+        : [];
+  for (const candidate of emailCandidates) {
+    const decoded = decodeHtmlEntities(candidate).trim().replace(/^mailto:\s*/iu, '').split(/[?#]/u, 1)[0] ?? '';
+    const value = decoded.trim().toLowerCase();
+    if (EMAIL_SHAPE.test(value)) {
+      const normalized = normalizeCandidateEmail(value);
+      if (normalized) emails.add(normalized);
+    } else {
+      for (const obf of decodeObfuscatedEmails(decoded, 4)) emails.add(obf);
+    }
   }
   const telephone = obj['telephone'];
   if (typeof telephone === 'string' && telephone.trim()) phones.add(telephone.trim());
