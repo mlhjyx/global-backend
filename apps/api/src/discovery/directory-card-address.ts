@@ -208,6 +208,11 @@ const UK_DIRTY_POSTCODE_TAIL_RE =
 const IE_EIRCODE_RE = /\b([AC-FHKNPRTV-Y]\d{2}|D6W)\s*([0-9AC-FHKNPRTV-Y]{4})\b/iu;
 const CA_POSTCODE_RE = /\b([ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTVWXYZ])\s?(\d[ABCEGHJ-NPRSTVWXYZ]\d)\b/iu;
 const NL_POSTCODE_RE = /\b([1-9]\d{3})\s?([A-Z]{2})\b/u;
+const NL_COUNTRY_WORD_RE = /\b(?:nederland|netherlands|niederlande|pays-bas)\b/iu;
+const NL_STREET_OR_POBOX_RE =
+  /(?:straat|laan|plein|gracht|kade|singel|dreef|steeg|postbus|(?<=[\p{L}]{3})weg)(?![\p{L}])/iu;
+const NL_LEGAL_FORM_RE =
+  /(?:^|[\s,(])(?:b\.\s*v\.?|n\.\s*v\.?|v\.?\s*o\.?\s*f\.?)(?=$|[\s,.)])|\bbv\s*$/iu;
 const BR_POSTCODE_RE = /\b(\d{5})-(\d{3})\b/u;
 const PL_POSTCODE_RE = /\b(\d{2}-\d{3})\b/u;
 const PT_POSTCODE_RE = /\b(\d{4}-\d{3})\b/u;
@@ -236,7 +241,7 @@ const ISO_POSTAL_PREFIX_COUNTRY: Readonly<Record<string, string>> = {
 };
 
 const ISO_POSTAL_PREFIX_RE =
-  /\b(DE|FR|IT|ES|AT|CH|BE|LU|DK|NO|SE|FI|FIN|NL|PL|PT|CZ|SK|HU|SI|[DFIEABLNSH])-(?=\d{4,5}\b|\d{2}-\d{3}\b|\d{4}-\d{3}\b|\d{3}\s\d{2}\b)/u;
+  /\b(DE|FR|IT|ES|AT|CH|BE|LU|DK|NO|SE|FI|FIN|NL|PL|PT|CZ|SK|HU|SI|[DFIEABLNSH])-(?=\d{4,5}\b|\d{2}-\d{3}\b|\d{4}-\d{3}\b|\d{3}\s\d{2}\b|\d{4}[A-Z]{2}\b)/u;
 
 const DE_STREET_MARKER_RE =
   /(?:straße|strasse|(?<=[\p{L}]{2})str\.?\s*\d|(?<![\p{L}])str\.?\s*\d|(?<![\p{L}])(?:weg|allee|platz|ring|damm|gasse|chaussee|ufer|steige|stieg|kamp|postfach|gewerbegebiet|industriepark|gewerbepark)(?![\p{L}])|(?<![\p{L}])(?:am|im|in\s+der|zum|zur|an\s+der|auf\s+dem)\s+\p{Lu})/iu;
@@ -985,6 +990,35 @@ function parseUkAddress(
   }, options.companyName, getCompanyNorm);
 }
 
+function hasDutchEvidence(
+  raw: string,
+  options: Pick<
+    ParseDirectoryCardAddressOptions,
+    'companyName' | 'phoneCountryHint' | 'catalogSingleCountry' | 'pageTldCountryHint' | 'pageLangHint'
+  >,
+): boolean {
+  if (NL_COUNTRY_WORD_RE.test(raw)) return true;
+  if (options.phoneCountryHint === 'NL') return true;
+  if (options.pageTldCountryHint === 'NL') return true;
+  if (options.catalogSingleCountry === 'NL') return true;
+  if (options.pageLangHint) {
+    const lang = options.pageLangHint.toLowerCase();
+    if (lang === 'nl' || lang === 'nl-nl') return true;
+  }
+  if (NL_STREET_OR_POBOX_RE.test(raw)) return true;
+  if (options.companyName && NL_LEGAL_FORM_RE.test(options.companyName)) return true;
+  return false;
+}
+
+function matchDutchPostcode(raw: string): RegExpExecArray | null {
+  const m = NL_POSTCODE_RE.exec(raw);
+  if (!m) return null;
+  if (['SA', 'SD', 'SS'].includes(m[2]!) || AU_STATES.has(m[2]!)) return null;
+  const before = raw.slice(Math.max(0, m.index - 12), m.index);
+  if (/\bp\.?\s*o\.?\s*box\s*$/iu.test(before)) return null;
+  return m;
+}
+
 /** Parse a cleaned or raw address text into a contract-validated DirectoryAddress. */
 export function parseDirectoryCardAddress(
   rawInput: string,
@@ -1058,12 +1092,6 @@ export function parseDirectoryCardAddress(
     }
   }
 
-  // Dutch postcode ("1234 AB Town")
-  const nlMatch = !country || country === 'NL' ? NL_POSTCODE_RE.exec(raw) : null;
-  if (nlMatch && !['SA', 'SD', 'SS'].includes(nlMatch[2]!) && !AU_STATES.has(nlMatch[2]!)) {
-    country ??= 'NL';
-  }
-
   // Turkish evidence (81 provinces, Turkish street markers, or fallback province)
   if (!country) {
     const tail = segments[segments.length - 1] ?? '';
@@ -1085,7 +1113,7 @@ export function parseDirectoryCardAddress(
     if (isUkCounty(prev) || options.phoneCountryHint === 'GB') country = 'GB';
   }
 
-  // Canadian province / Australian state / US state + ZIP
+  // Canadian province / Australian state / US state + ZIP (prioritized over ambiguous 4-digit + 2-letter street/box tokens)
   if (!country) {
     for (const seg of segments.slice(-2)) {
       const lower = seg.toLowerCase();
@@ -1093,9 +1121,23 @@ export function parseDirectoryCardAddress(
       if (AU_STATE_NAMES.has(lower)) { country = 'AU'; break; }
       const auMatch = /\b(NSW|VIC|QLD|TAS|ACT)\s+\d{4}\b/u.exec(seg);
       if (auMatch) { country = 'AU'; break; }
-      const usMatch = /(?:^|[,\s])([A-Z]{2})\s+\d{5}(?:-\d{4})?$/u.exec(seg);
+      const usMatch = /(?:^|[,\s])([A-Z]{2})\s+\d{5}(?:-\d{4})?(?:\s+USA?)?$/u.exec(seg);
       if (usMatch && US_STATES.has(usMatch[1]!)) { country = 'US'; break; }
     }
+    if (!country && segments.length >= 2) {
+      const lastSeg = segments[segments.length - 1]!;
+      const prevSeg = segments[segments.length - 2]!;
+      if (/^\d{5}(?:-\d{4})?$/u.test(lastSeg) && US_STATES.has(prevSeg.trim())) {
+        country = 'US';
+      }
+    }
+  }
+
+  // Dutch postcode ("1234 AB Town"): require explicit Dutch context/evidence so US directional or PO Box tokens never false-match NL
+  const rawNlMatch = !country || country === 'NL' ? matchDutchPostcode(raw) : null;
+  const nlMatch = rawNlMatch && (country === 'NL' || hasDutchEvidence(raw, options)) ? rawNlMatch : null;
+  if (nlMatch) {
+    country ??= 'NL';
   }
 
   // Detect structural postcode shape present in the address for compatibility-guarded inference
@@ -1386,7 +1428,12 @@ export function parseDirectoryCardAddress(
           break;
         }
         const pcCity5 = /^(?:[A-Z]{1,3}-)?(\d{5})(?:\s+([\p{L}][\p{L}\s.'’()/–—-]{0,80}))?$/u.exec(seg);
-        if (pcCity5 && !(i === 0 && work.length > 1 && UK_STREET_OR_ESTATE_RE.test(pcCity5[2] ?? ''))) {
+        const pc5After = pcCity5?.[2] ?? '';
+        const looksLikeLeadingHouseStreet =
+          i === 0 &&
+          (UK_STREET_OR_ESTATE_RE.test(pc5After) ||
+            (!country && /^(?:[NSEW]|NE|NW|SE|SW)\s+\p{Lu}/u.test(pc5After)));
+        if (pcCity5 && !looksLikeLeadingHouseStreet) {
           postalCode = pcCity5[1]!;
           if (pcCity5[2]) city = pcCity5[2].trim();
           work.splice(i, 1);
@@ -1592,6 +1639,7 @@ function detectPostalAnchorLine(
   lines: readonly string[],
   idx: number,
   fourDigitCountryContext: boolean,
+  nlCountryContext = false,
 ): PostalAnchorKind | undefined {
   const line = lines[idx]!;
   if (line.length < 4 || line.length > 180) return undefined;
@@ -1604,15 +1652,25 @@ function detectPostalAnchorLine(
 
   const hasComma = line.includes(',');
 
-  // 1) Unambiguous national alphanumeric/hyphenated postcodes (UK, IE, CA, BR, NL)
+  // 1) Unambiguous national alphanumeric/hyphenated postcodes (UK, IE, CA, BR)
   if (UK_FULL_POSTCODE_RE.test(line) || IE_EIRCODE_RE.test(line) || CA_POSTCODE_RE.test(line) || BR_POSTCODE_RE.test(line)) {
     const onlyPostcode = /^(?:[A-Z]{1,2}\d[A-Z\d]?\s*\d[A-Z]{2}|[A-Z]\d[A-Z]\s*\d[A-Z]\d|\d{5}-\d{3}|[A-Z]\d{2}\s*[A-Z0-9]{4})$/iu.test(line);
     if (onlyPostcode) return 'postcode_only';
     return hasComma ? 'comma_line' : 'strong';
   }
-  const nl = NL_POSTCODE_RE.exec(line);
-  if (nl && !['SA', 'SD', 'SS'].includes(nl[2]!) && !AU_STATES.has(nl[2]!)) {
-    return hasComma ? 'comma_line' : 'strong';
+  // Dutch postcode anchor only when Dutch context/evidence is present and not a US state+ZIP line
+  const nl = matchDutchPostcode(line);
+  if (nl) {
+    const lineHasUsZip = /(?:^|[,\s])([A-Z]{2})\s+\d{5}(?:-\d{4})?(?:\s*,?\s*(?:USA?|United\s+States))?$/u.exec(line);
+    if (!lineHasUsZip || !US_STATES.has(lineHasUsZip[1]!)) {
+      const localNlEvidence =
+        nlCountryContext ||
+        /\bNL-[1-9]\d{3}/u.test(line) ||
+        lines.some((l) => NL_COUNTRY_WORD_RE.test(l) || NL_STREET_OR_POBOX_RE.test(l));
+      if (localNlEvidence) {
+        return hasComma ? 'comma_line' : 'strong';
+      }
+    }
   }
 
   // 2) Dirty UK postcode tail on a comma-separated line
@@ -1776,6 +1834,7 @@ function findUnlabeledAddressCandidate(
   companyName: string,
   getCompanyNorm: () => string,
   fourDigitCountryContext: boolean,
+  nlCountryContext: boolean,
 ): string | undefined {
   const isInsideDialogOrQuote = (el: Element): boolean => {
     for (let anc: Element | null = el; anc && anc !== node; anc = anc.parentElement) {
@@ -1807,7 +1866,7 @@ function findUnlabeledAddressCandidate(
       .filter(Boolean);
     if (lines.length === 0 || lines.length > 14) continue;
     for (let i = 0; i < lines.length; i += 1) {
-      const kind = detectPostalAnchorLine(lines, i, fourDigitCountryContext);
+      const kind = detectPostalAnchorLine(lines, i, fourDigitCountryContext, nlCountryContext);
       if (!kind) continue;
       const slice = extractAnchoredAddressSlice(lines, i, kind, companyName, getCompanyNorm);
       if (slice) {
@@ -1840,7 +1899,7 @@ function findUnlabeledAddressCandidate(
     .map((l) => l.replace(/\s+/gu, ' ').trim())
     .filter(Boolean);
   for (let i = 0; i < cardLines.length; i += 1) {
-    const kind = detectPostalAnchorLine(cardLines, i, fourDigitCountryContext);
+    const kind = detectPostalAnchorLine(cardLines, i, fourDigitCountryContext, nlCountryContext);
     if (!kind) continue;
     const slice = extractAnchoredAddressSlice(cardLines, i, kind, companyName, getCompanyNorm);
     if (slice) return slice;
@@ -2025,7 +2084,14 @@ export function extractDirectoryCardAddress(options: ExtractDirectoryCardAddress
       (catalogSingleCountry && DIGIT4_POSTCODE_COUNTRIES.has(catalogSingleCountry)) ||
       (pageTldCountryHint && DIGIT4_POSTCODE_COUNTRIES.has(pageTldCountryHint)),
     );
-    rawCandidate = findUnlabeledAddressCandidate(node, ownedEls, owned, companyName, getCompanyNorm, fourDigitHint);
+    const nlHint = hasDutchEvidence('', {
+      companyName,
+      phoneCountryHint,
+      catalogSingleCountry,
+      pageTldCountryHint,
+      pageLangHint,
+    });
+    rawCandidate = findUnlabeledAddressCandidate(node, ownedEls, owned, companyName, getCompanyNorm, fourDigitHint, nlHint);
   }
 
   if (!rawCandidate && (fallbackStreet || fallbackCity || fallbackRegion || fallbackPostalCode)) {
