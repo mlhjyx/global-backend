@@ -66,11 +66,6 @@ import {
   OpenCorporatesCompanyHit,
 } from "../adapters/opencorporates-api";
 import {
-  GOOGLE_PATENTS_MAX_ROWS,
-  bigqueryPatents,
-  PatentRecord,
-} from "../adapters/bigquery-patents";
-import {
   fetchSourcesSought,
   SamSourcesSought,
   SamSearchParams,
@@ -111,8 +106,6 @@ const hash = (s: string): string =>
 const stableKey = (obj: unknown): string => hash(JSON.stringify(obj));
 const platformCrawl4aiContract =
   platformExecutionToolContract("crawl4ai.render");
-const platformGooglePatentsContract =
-  platformExecutionToolContract("google_patents.search");
 const platformTradeFairContract =
   platformExecutionToolContract("tradefair.algolia");
 const platformMapYourShowContract =
@@ -813,99 +806,6 @@ export const inpiRneSearchTool: Tool<InpiRneInput, InpiRneOutput> = {
   }),
 };
 
-export interface GooglePatentsInput {
-  applicant: string;
-  fromYear: number;
-  toYear: number;
-  maxRows?: number;
-}
-export interface GooglePatentsOutput {
-  patents: PatentRecord[];
-  costFacts: {
-    costBasis: "not_incurred" | "estimated_upper_bound" | "provider_reported";
-    maximumBytesBilled: string;
-    observedBytesBilled: string | null;
-    maxRows: number;
-  };
-}
-
-/**
- * google_patents.search —— BigQuery Google Patents Public Data（服务账号鉴权；发明人 = 具名技术买家）。
- * 待办 3 · 替代被封 EPO OPS。required 治理：发明人 = 🔴 具名个人（GDPR）→ personalData=true → §8.8
- * 用途门 fail-closed（未登记/SUSPENDED/用途不符即拒）。authRequired=true（SA key 走 env，业务码不见）。
- * 数据最小化（只 name，无 residence/国籍）在 adapter 层强制；CC BY 4.0 署名义务由 provider 写 field_evidence.license。
- * 成本护栏：maximumBytesBilled 硬顶护 1TB/月免费额度（adapter 层）。
- */
-export const googlePatentsSearchTool: Tool<
-  GooglePatentsInput,
-  GooglePatentsOutput
-> = {
-  id: platformGooglePatentsContract.toolId,
-  version: platformGooglePatentsContract.version,
-  category: "structured_source",
-  sourceClass: "public_intelligence",
-  cost: {
-    unit: platformGooglePatentsContract.costUnit,
-    estimatedCents: Number(platformGooglePatentsContract.estimatedCents),
-    external: true,
-  },
-  rateLimit: { rps: 1, concurrency: 1 },
-  // personalData:true —— inventors 是具名发明人（GDPR）；数据最小化（只 name）在 adapter 层强制。
-  compliance: {
-    sourcePolicy: "required",
-    policyDomain: "bigquery.googleapis.com",
-    respectsRobots: false,
-    personalData: true,
-    allowedPurpose: ["discovery", "enrichment"],
-    reversible: true,
-    authRequired: true,
-    risk: "low",
-  },
-  capabilities: { produces: ["contact"], accepts: ["keywords"] },
-  idempotencyKey: (i) => `google_patents.search:${stableKey(i)}`,
-  durableResultStrategy: {
-    kind: "typed_projection",
-    schema: CATALOG_RESULT_PROJECTION_SCHEMAS["google_patents.search"],
-  },
-  healthCheck: async () => ({
-    healthy: true,
-    detail: "google-patents-bigquery",
-  }),
-  execute: async (input, ctx) => {
-    const result = await bigqueryPatents.searchPatentsByAssigneeWithCostFacts(
-      input.applicant,
-      {
-        fromYear: input.fromYear,
-        toYear: input.toYear,
-        maxRows: Math.min(input.maxRows ?? GOOGLE_PATENTS_MAX_ROWS, GOOGLE_PATENTS_MAX_ROWS),
-      },
-      beforeExternalRequest(ctx),
-    );
-    const costFacts = result.queried
-      ? {
-          costBasis: result.observedBytesBilled === null
-            ? "estimated_upper_bound" as const
-            : "provider_reported" as const,
-          maximumBytesBilled: result.maximumBytesBilled,
-          observedBytesBilled: result.observedBytesBilled,
-          maxRows: result.maxRows,
-        }
-      : {
-          costBasis: "not_incurred" as const,
-          maximumBytesBilled: "0",
-          observedBytesBilled: null,
-          maxRows: 0,
-        };
-    return {
-      data: {
-        patents: result.patents,
-        costFacts,
-      },
-      costCents: 0,
-    };
-  },
-};
-
 /** tradefair.algolia —— RX 展会参展商（Algolia 托管搜索）。⚠️ ToS 灰偏红源（trade-fair-intelligence.md §0）——
  *  required 治理：source_policy 行是显性风险登记点，SUSPENDED 即全链停抓。 */
 export const tradeFairAlgoliaTool: Tool<
@@ -1332,7 +1232,6 @@ export function registerSourceTools(registry: ToolRegistry): ToolRegistry {
   registry.register(mapYourShowFetchTool as Tool);
   registry.register(companiesHouseSearchTool as Tool);
   registry.register(inpiRneSearchTool as Tool);
-  registry.register(googlePatentsSearchTool as Tool);
   registry.register(samgovSearchTool as Tool);
   registry.register(openCorporatesSearchTool as Tool);
   registry.register(sanctionsDownloadTool as Tool);

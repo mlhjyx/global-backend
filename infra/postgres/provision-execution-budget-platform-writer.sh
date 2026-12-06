@@ -17,6 +17,7 @@ login="${EXECUTION_BUDGET_PLATFORM_WRITER_LOGIN}"
 if [[ ! "${login}" =~ ^[a-z][a-z0-9_]{2,62}$ ]] ||
   [[ "${login}" == "app_user" || "${login}" == "global" ||
     "${login}" == "execution_budget_platform_writer" ||
+    "${login}" == "patent_import_writer" ||
     "${login}" == "runtime_api" || "${login}" == "runtime_worker" ||
     "${login}" == "runtime_outbox_relay" ]]; then
   echo "platform writer login must be a bounded dedicated service principal" >&2

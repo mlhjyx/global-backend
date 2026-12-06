@@ -408,7 +408,7 @@ async function main(): Promise<void> {
   } catch {
     await holdPlatformNotReady("SANCTIONS_INDEX_UNAVAILABLE");
   }
-  // prisma（app_user）给专利缓存读/enqueue 闭包（平台表无 RLS）——PATENT_SOURCE_MODE=cache 时零 BQ 字节读缓存。
+  // prisma（app_user）供本地注册库/渠道目录及制造商网络富集只读查询。
   const providers = new DiscoveryProviderRegistry({
     gateway,
     broker,

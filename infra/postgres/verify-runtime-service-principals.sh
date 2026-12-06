@@ -3,7 +3,8 @@ set -euo pipefail
 
 # Verifies that runtime service principals connect cleanly with exact
 # NOSUPERUSER/NOBYPASSRLS/single-group-membership invariants and that
-# app_user has zero write/delete privileges on the 16 un-RLS'd platform tables.
+# app_user has zero write/delete/truncate privileges on the 16 public + 8 patent
+# un-RLS'd platform tables (gracefully reporting skip when run pre-migration).
 
 for var in OUTBOX_RELAY_DATABASE_URL MEMORY_OUTBOX_DATABASE_URL CUSTOMER_WORKER_OPS_DATABASE_URL; do
   if [[ -z "${!var:-}" ]]; then
@@ -123,11 +124,97 @@ BEGIN
     IF has_table_privilege(current_user, tbl, 'INSERT')
        OR has_table_privilege(current_user, tbl, 'UPDATE')
        OR has_table_privilege(current_user, tbl, 'DELETE')
+       OR has_table_privilege(current_user, tbl, 'TRUNCATE')
+       OR has_any_column_privilege(current_user, tbl, 'INSERT')
+       OR has_any_column_privilege(current_user, tbl, 'UPDATE')
     THEN
       RAISE EXCEPTION 'APP_USER_FORBIDDEN_WRITE_PRIVILEGE: %', tbl;
     END IF;
   END LOOP;
 END $$;
 SQL
-  echo "[verify-runtime-service-principals] app_user 16-table write revocation ok"
+
+  patent_present="$(
+    parsed="$(node - "APP_DATABASE_URL" <<'NODE'
+const u = new URL(process.env[process.argv[2]]);
+process.stdout.write(`PGHOST=${u.hostname}\nPGPORT=${u.port || '5432'}\nPGDATABASE=${decodeURIComponent(u.pathname.slice(1))}\nPGUSER=${decodeURIComponent(u.username)}\nPGPASSWORD=${decodeURIComponent(u.password)}\n`);
+NODE
+    )"
+    while IFS= read -r line; do export "${line}"; done <<< "${parsed}"
+    psql --no-psqlrc --quiet --tuples-only --no-align --set ON_ERROR_STOP=1 \
+      -c "SELECT CASE WHEN to_regnamespace('patent') IS NULL THEN 'absent' ELSE 'present' END;"
+  )"
+
+  if [[ "${patent_present}" == "absent" ]]; then
+    echo "[verify-runtime-service-principals] app_user 16-table public write revocation ok (schema patent absent: pre-migration, skipped 8 patent tables)"
+  else
+    run_psql_from_env "APP_DATABASE_URL" <<'SQL'
+DO $$
+DECLARE
+  tbl TEXT;
+  schema_owner_oid OID;
+  writer_rec pg_roles%ROWTYPE;
+BEGIN
+  SELECT n.nspowner INTO STRICT schema_owner_oid
+  FROM pg_namespace n
+  WHERE n.nspname = 'patent';
+
+  IF has_schema_privilege(current_user, 'patent', 'CREATE') THEN
+    RAISE EXCEPTION 'APP_USER_FORBIDDEN_SCHEMA_CREATE: patent';
+  END IF;
+
+  SELECT * INTO writer_rec
+  FROM pg_roles
+  WHERE rolname = 'patent_import_writer';
+
+  IF writer_rec.oid IS NULL
+     OR writer_rec.rolcanlogin
+     OR writer_rec.rolsuper
+     OR writer_rec.rolbypassrls
+     OR writer_rec.rolcreatedb
+     OR writer_rec.rolcreaterole
+     OR writer_rec.rolreplication
+     OR EXISTS (
+       SELECT 1
+       FROM pg_auth_members m
+       JOIN pg_roles mem ON mem.oid = m.member
+       WHERE m.roleid = writer_rec.oid
+         AND m.member <> schema_owner_oid
+         AND NOT mem.rolsuper
+     )
+     OR has_table_privilege(writer_rec.oid, 'patent.sync_run'::regclass, 'DELETE')
+     OR has_table_privilege(writer_rec.oid, 'patent.sync_run'::regclass, 'TRUNCATE')
+  THEN
+    RAISE EXCEPTION 'PATENT_IMPORT_WRITER_POST_MIGRATION_DRIFT';
+  END IF;
+
+  FOREACH tbl IN ARRAY ARRAY[
+    'patent.assignee_dict',
+    'patent.benchmark_anchor',
+    'patent.citation_edge',
+    'patent.data_generation',
+    'patent.publication',
+    'patent.publication_assignee',
+    'patent.publication_inventor',
+    'patent.sync_run'
+  ]
+  LOOP
+    IF has_table_privilege(current_user, tbl, 'INSERT')
+       OR has_table_privilege(current_user, tbl, 'UPDATE')
+       OR has_table_privilege(current_user, tbl, 'DELETE')
+       OR has_table_privilege(current_user, tbl, 'TRUNCATE')
+       OR has_any_column_privilege(current_user, tbl, 'INSERT')
+       OR has_any_column_privilege(current_user, tbl, 'UPDATE')
+    THEN
+      RAISE EXCEPTION 'APP_USER_FORBIDDEN_WRITE_PRIVILEGE: %', tbl;
+    END IF;
+
+    IF NOT has_table_privilege(current_user, tbl, 'SELECT') THEN
+      RAISE EXCEPTION 'APP_USER_MISSING_PATENT_SELECT_PRIVILEGE: %', tbl;
+    END IF;
+  END LOOP;
+END $$;
+SQL
+    echo "[verify-runtime-service-principals] app_user 24-table write revocation, patent 8-table read-only, and patent_import_writer drift check ok"
+  fi
 fi
