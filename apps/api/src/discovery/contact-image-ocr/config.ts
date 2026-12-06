@@ -1,7 +1,8 @@
 /**
  * 官网联系图片 OCR（`CONTACT_IMAGE_OCR_ENABLED`）配置、边界与共享契约。
  *
- * 全部新行为受 `CONTACT_IMAGE_OCR_ENABLED` 总开关控制（默认关闭）；关闭时引擎行为与 main 逐字节一致。
+ * 全部新行为受 `CONTACT_IMAGE_OCR_ENABLED` 总开关控制（默认关闭）；关闭时不触发图片抓取、
+ * OCR、付费验证或原生 `sharp` 模块加载。
  */
 
 export const CONTACT_IMAGE_OCR_SOURCE = 'image_ocr' as const;
@@ -9,9 +10,13 @@ export const CONTACT_IMAGE_OCR_REVIEW_STATUS = 'PENDING' as const;
 export const CONTACT_IMAGE_OCR_REVIEW_REASON = 'IMAGE_OCR' as const;
 export const COMPANY_IMAGE_OCR_EVIDENCE_FIELD = 'contact_channel.image_ocr' as const;
 export const CONTACT_EMAIL_IMAGE_OCR_EVIDENCE_FIELD = 'email.image_ocr' as const;
+export const IMAGE_OCR_PENDING_PHONE_DISPLAY_TAG = '图片识别·待核' as const;
 
 /** 每页最多识别的候选图片数。 */
 export const MAX_CONTACT_IMAGES_PER_PAGE = 3 as const;
+
+/** 每家公司每轮最多识别的候选图片总数（M9：控制多页串行延迟与工具调用占用）。 */
+export const MAX_CONTACT_IMAGES_PER_COMPANY = 5 as const;
 
 /** 单张图片下载字节上限（512KB）。 */
 export const MAX_CONTACT_IMAGE_BYTES = 512 * 1024;
@@ -29,8 +34,20 @@ export const CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS = 8_000;
 /** 单张图片 Docling Tesseract OCR 超时（ms）。 */
 export const CONTACT_IMAGE_OCR_TIMEOUT_MS = 15_000;
 
+/** M9：单家公司 OCR 阶段独立墙钟时间预算（ms）；超时仅跳过 OCR，不影响明文结果与已尝试标记。 */
+export const CONTACT_IMAGE_OCR_STAGE_BUDGET_MS = 25_000;
+
+/** M9：进入 OCR 前若联系人来源时钟剩余不足该值（ms），直接跳过 OCR 避免拖垮主时钟。 */
+export const CONTACT_IMAGE_OCR_MIN_REMAINING_CLOCK_MS = 10_000;
+
+/** M9：单次邮箱验证调用的独立超时上限（ms），可随 OCR 阶段 signal 中断。 */
+export const CONTACT_IMAGE_OCR_EMAIL_VERIFY_TIMEOUT_MS = 8_000;
+
 /** 邮箱防误识：易混字符最多生成的候选变体数。 */
 export const MAX_OCR_EMAIL_VARIANTS = 4 as const;
+
+/** M3：每个 OCR 邮箱候选在付费验证瀑布里的最大供应商调用次数（与统一验证对齐为 2）。 */
+export const MAX_OCR_EMAIL_VERIFICATION_CALLS_PER_ADDRESS = 2 as const;
 
 /**
  * 同类联系方式明文跳过阈值：
@@ -60,6 +77,12 @@ export const ALLOWED_IMAGE_MIME_TYPES: ReadonlySet<string> = new Set([
 
 export function contactImageOcrEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = env.CONTACT_IMAGE_OCR_ENABLED?.trim().toLowerCase();
+  return raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes';
+}
+
+/** M11：是否显式允许把联系图片发送到非本地/托管 Docling（默认 false，fail-closed）。 */
+export function contactImageOcrAllowRemoteDocling(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.CONTACT_IMAGE_OCR_ALLOW_REMOTE_DOCLING?.trim().toLowerCase();
   return raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes';
 }
 
@@ -102,16 +125,30 @@ export interface ImageFreshnessEvaluation {
   readonly signals: readonly ImageFreshnessEvidence[];
 }
 
+export interface ImageOcrEvidenceFreshnessSignal {
+  readonly basis: ImageFreshnessBasis;
+  readonly date: string | null;
+  readonly stale: boolean;
+}
+
 export interface ImageOcrEvidenceMetadata {
   readonly source: typeof CONTACT_IMAGE_OCR_SOURCE;
   readonly freshness: 'fresh' | 'unknown';
   readonly freshness_date: string | null;
   readonly freshness_basis: ImageFreshnessBasis;
+  readonly max_age_years?: number;
+  readonly freshness_signals?: readonly ImageOcrEvidenceFreshnessSignal[];
   readonly image_url: string;
   readonly page_url: string;
   readonly trigger_reasons: readonly string[];
+  /** M4：OCR 识别原文片段（个人邮箱在落库 `field_evidence` 时由持久化层加密后写入并标 `ocr_raw_encrypted: true`）。 */
+  readonly ocr_raw?: string;
+  readonly ocr_raw_encrypted?: boolean;
+  readonly domain_corrected?: boolean;
+  readonly local_corrected?: boolean;
   readonly verification_status?: 'VALID';
   readonly verification_provider?: string;
+  readonly verification_method?: 'third_party_api' | 'smtp_rcpt';
   readonly ocr_variant_index?: number;
   readonly review?: typeof CONTACT_IMAGE_OCR_REVIEW_STATUS;
   readonly reason?: typeof CONTACT_IMAGE_OCR_REVIEW_REASON;
@@ -119,10 +156,36 @@ export interface ImageOcrEvidenceMetadata {
   readonly phone_type?: string;
 }
 
+/** M3：供个人邮箱入库时一步写入 `contact_point_verification_event` 与 `contact_point` VALID 状态，杜绝后续重复付费。 */
+export interface ImageOcrEmailVerificationStepRecord {
+  readonly providerKey: string;
+  readonly method: 'third_party_api' | 'smtp_rcpt';
+  readonly verdict: 'valid' | 'invalid' | 'catch_all' | 'unknown' | 'error';
+  readonly detail: string;
+  readonly catchAll: 'catch_all' | 'not_catch_all' | 'inconclusive' | 'unknown';
+  readonly catchAllClass: string;
+  readonly score: number;
+  readonly costMicrousd: number;
+  readonly latencyMs: number | null;
+}
+
+export interface ImageOcrEmailVerificationRecord {
+  readonly verifiedAtIso: string;
+  readonly providerKey: string;
+  readonly method: 'third_party_api' | 'smtp_rcpt';
+  readonly catchAll: 'catch_all' | 'not_catch_all' | 'inconclusive' | 'unknown';
+  readonly catchAllClass: string;
+  readonly resolvedReason: string;
+  readonly costMicrousd: number;
+  readonly steps: readonly ImageOcrEmailVerificationStepRecord[];
+}
+
 export interface AdmittedImageOcrEmail {
   readonly kind: 'email';
   readonly value: string;
   readonly pageUrl: string;
+  readonly verificationMethod: 'provider_reported' | 'smtp_rcpt';
+  readonly verificationRecord?: ImageOcrEmailVerificationRecord;
   readonly evidence: ImageOcrEvidenceMetadata;
 }
 

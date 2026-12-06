@@ -4,10 +4,10 @@ import { classifyContactEmail, isCompanyRoleAlias, isBusinessRoleMailbox, isRecr
 import type { CompanyChannelInput, CompanyChannelSourceType } from '../company-contact-channel';
 import {
   contactImageOcrEnabled,
-  extractInlineSvgContactsFromHtml,
   type AdmittedImageOcrContact,
   type ImageOcrEvidenceMetadata,
-} from '../contact-image-ocr';
+} from '../contact-image-ocr/config';
+import { extractInlineSvgContactsFromHtml } from '../contact-image-ocr/svg-text';
 import {
   decodeHtmlEntities,
   decodeObfuscatedEmails,
@@ -194,6 +194,7 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
     raw: string,
     footer = false,
     ocrEvidence?: ImageOcrEvidenceMetadata,
+    ocrVerificationMethod?: 'provider_reported' | 'smtp_rcpt',
   ): void => {
     const value = raw.trim().toLowerCase();
     if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/u.test(value) ||
@@ -252,7 +253,8 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
       robotsStatus: 'allowed',
       tosStatus: 'unknown',
       legalBasis: 'legitimate_interest',
-      verificationMethod: 'import',
+      // S4：图片 OCR 邮箱已过真实外部验证或 SMTP 验证，记录实际验证方式，不再写成 import。
+      verificationMethod: ocrVerificationMethod ?? 'import',
       ...(ocrEvidence ? { ocrEvidence } : {}),
     });
   };
@@ -282,6 +284,8 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
       ...(sourceUrl ? { sourceUrl } : {}),
       robotsStatus: 'allowed',
       tosStatus: 'unknown',
+      // M10：图片 OCR 电话新建时标 RISKY（与明文 UNVERIFIED 区分，且证据记 review=PENDING/reason=IMAGE_OCR）。
+      ...(ocrEvidence?.review === 'PENDING' ? { status: 'RISKY' as const } : {}),
       ...(ocrEvidence ? { ocrEvidence } : {}),
     });
   };
@@ -307,8 +311,11 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
     }
     if (contactImageOcrEnabled() && page.ocrContacts?.length) {
       for (const item of page.ocrContacts) {
-        if (item.kind === 'email') pushEmail(page, item.value, false, item.evidence);
-        else if (item.kind === 'phone') pushPhone(page, item.value, false, item.evidence);
+        if (item.kind === 'email') {
+          pushEmail(page, item.value, false, item.evidence, item.verificationMethod);
+        } else if (item.kind === 'phone') {
+          pushPhone(page, item.value, false, item.evidence);
+        }
       }
     }
     // 联系表单：严格校验联系页路径 + 真实联系表单语义（hasContactForm 排除搜索/购物车/登录表单），

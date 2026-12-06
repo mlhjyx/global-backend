@@ -76,6 +76,58 @@ const NON_CONTACT_GRAPHIC_RE =
 const BLOCKED_IMAGE_HOSTS_RE =
   /(?:^|\.)(?:google-analytics\.com|googletagmanager\.com|doubleclick\.net|googlesyndication\.com|facebook\.com|fbcdn\.net|linkedin\.com|licdn\.com|twitter\.com|twimg\.com|instagram\.com|youtube\.com|ytimg\.com|vimeo\.com|gravatar\.com|trustpilot\.com|trustedshops\.com|w3\.org|shields\.io|cookiebot\.com|onetrust\.com|hubspot\.com|intercom\.io|hotjar\.com|clarity\.ms)$/iu;
 
+/**
+ * S2：受信任静态资源 CDN 后缀白名单。
+ * 联系图片优先抓取同站域名（`companyDomain` 及其子域）；第三方主机仅放行此静态资源 CDN 白名单，
+ * 拦截任意未知第三方主机，减少不必要的外域抓取与追踪暴露。
+ */
+const ALLOWED_IMAGE_CDN_HOST_SUFFIXES: readonly string[] = [
+  'cloudfront.net',
+  'cdn.cloudflare.net',
+  'imagedelivery.net',
+  'akamaized.net',
+  'fastly.net',
+  'wp.com',
+  'wordpress.com',
+  'cdn.shopify.com',
+  'squarespace-cdn.com',
+  'wixstatic.com',
+  'website-files.com',
+  'jimcdn.com',
+  'ionos.com',
+  'strato.de',
+  'ctfassets.net',
+  'imgix.net',
+  'res.cloudinary.com',
+  'b-cdn.net',
+  'azureedge.net',
+  'storage.googleapis.com',
+  'amazonaws.com',
+  'jsdelivr.net',
+  'unpkg.com',
+];
+
+function isAllowedContactImageHost(imgHost: string, companyDomain: string): {
+  readonly allowed: boolean;
+  readonly sameSite: boolean;
+} {
+  const host = imgHost.toLowerCase().replace(/^www\./u, '');
+  if (!host || BLOCKED_IMAGE_HOSTS_RE.test(host)) {
+    return { allowed: false, sameSite: false };
+  }
+  if (companyDomain && (host === companyDomain || host.endsWith(`.${companyDomain}`))) {
+    return { allowed: true, sameSite: true };
+  }
+  if (
+    ALLOWED_IMAGE_CDN_HOST_SUFFIXES.some(
+      (suffix) => host === suffix || host.endsWith(`.${suffix}`),
+    )
+  ) {
+    return { allowed: true, sameSite: false };
+  }
+  return { allowed: false, sameSite: false };
+}
+
 const BLOCKED_EXT_RE = /\.(?:ico|pdf|mp4|webm|mov|mp3|js|css|json|xml|zip|woff2?|ttf|eot)(?:[?#]|$)/iu;
 
 const EMAIL_LABEL_RE =
@@ -454,7 +506,7 @@ export function selectContactImageCandidates(
     const isDataUri = /^data:image\//iu.test(rawSrc);
     let resolvedUrl: string;
     let basename = '';
-    let sameHostBonus = 0;
+    let sameHostBonus: number;
 
     if (isDataUri) {
       resolvedUrl = 'inline:data_uri';
@@ -468,14 +520,12 @@ export function selectContactImageCandidates(
       }
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
       if (parsed.username || parsed.password) continue;
-      if (BLOCKED_IMAGE_HOSTS_RE.test(parsed.hostname.toLowerCase())) continue;
       if (BLOCKED_EXT_RE.test(parsed.pathname)) continue;
+      const hostCheck = isAllowedContactImageHost(parsed.hostname, companyDomain);
+      if (!hostCheck.allowed) continue;
       resolvedUrl = parsed.toString();
       basename = urlBasename(resolvedUrl);
-      const imgHost = parsed.hostname.toLowerCase().replace(/^www\./u, '');
-      if (imgHost === companyDomain || imgHost.endsWith(`.${companyDomain}`)) {
-        sameHostBonus = 8;
-      }
+      sameHostBonus = hostCheck.sameSite ? 12 : 2;
     }
 
     const combinedMeta = `${basename} ${alt} ${title} ${ariaLabel} ${elId} ${elClass}`;

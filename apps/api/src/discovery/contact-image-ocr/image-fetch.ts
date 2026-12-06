@@ -1,32 +1,35 @@
-import sharp from 'sharp';
 import {
-  EgressBlockedError,
-  requestPublicHttp,
-  type PublicHttpDependencies,
-} from '../../adapters/guarded-http';
-import { HTTP_FIRST_UA } from '../../adapters/http-first-fetch';
-import {
-  ALLOWED_IMAGE_MIME_TYPES,
-  CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS,
   MAX_CONTACT_IMAGE_BYTES,
   MAX_CONTACT_IMAGE_DIMENSION,
   MAX_CONTACT_IMAGE_PIXELS,
   MAX_INLINE_SVG_BYTES,
 } from './config';
+import {
+  decodeImageOcrHttpEnvelope,
+  encodeImageOcrHttpEnvelope,
+  IMAGE_OCR_ACCEPT_HEADER,
+  normalizeImageMimeType,
+  type ImageOcrHttpEnvelope,
+} from './http-envelope';
+import { loadSharp } from './sharp-loader';
 import { isSafeRasterizableSvg, normalizeInlineSvgMarkup } from './svg-text';
 
-/**
- * 联系图片安全下载、魔数校验与防解压炸弹检查。
- *
- * - 全部公网图片下载复用 `requestPublicHttp`（SSRF 逐跳公网 IP 钉扎、禁止私网/回环/元数据地址、
- *   流式字节上限与墙钟超时）；在 `http.get` 工具（`imageOcrFetch: true`）中自动叠加 ToolBroker
- *   的 `source_policy`、robots、每域限速、抓取预算/配额与回执记账；
- * - 强制校验 Content-Type 为允许的图片 MIME 类型、单张 ≤ 512KB、魔数匹配、且先解析文件头尺寸
- *   再经 `sharp({ limitInputPixels })` 双重防解压炸弹（≤ 4MP）。
- */
+export {
+  decodeImageOcrHttpEnvelope,
+  encodeImageOcrHttpEnvelope,
+  IMAGE_OCR_ACCEPT_HEADER,
+  normalizeImageMimeType,
+  type ImageOcrHttpEnvelope,
+};
 
-export const IMAGE_OCR_ACCEPT_HEADER =
-  'image/png,image/jpeg,image/gif,image/webp,image/bmp,image/tiff,image/svg+xml;q=0.8';
+/**
+ * 联系图片字节校验、魔数核验与防解压炸弹检查（M1 + M2 + S7）：
+ *
+ * - 生产公网图片抓取统一经由 ToolBroker `http.get`（`imageOcrFetch: true`），本模块不直接调用底层 HTTP 客户端（S7）；
+ * - `sharp` 采用按需动态导入（M2），开关关闭时不加载 libvips；
+ * - 强制校验 Content-Type、单张 ≤ 512KB、魔数匹配、SVG 默认拒绝白名单与光栅化后实际像素二次复查（M1）、
+ *   以及文件头 + `sharp({ limitInputPixels })` 双重防解压炸弹（≤ 4MP）。
+ */
 
 export type ImageRejectionReason =
   | 'empty_body'
@@ -55,22 +58,6 @@ export interface ValidatedContactImage {
 export type ImageValidationOutcome =
   | { readonly ok: true; readonly image: ValidatedContactImage }
   | { readonly ok: false; readonly reason: ImageRejectionReason; readonly detail?: string };
-
-export interface ImageOcrHttpEnvelope {
-  readonly v: 1;
-  readonly contentType: string;
-  readonly lastModified: string | null;
-  readonly bytesBase64: string;
-}
-
-export function normalizeImageMimeType(raw: string | null | undefined): string | null {
-  if (!raw || typeof raw !== 'string') return null;
-  const mime = raw.split(';', 1)[0]?.trim().toLowerCase() ?? '';
-  if (!ALLOWED_IMAGE_MIME_TYPES.has(mime)) return null;
-  if (mime === 'image/jpg') return 'image/jpeg';
-  if (mime === 'image/x-ms-bmp') return 'image/bmp';
-  return mime;
-}
 
 export function detectImageFormatFromMagicBytes(
   bytes: Buffer,
@@ -206,7 +193,11 @@ export function readHeaderDimensionsFast(
   return null;
 }
 
-function exceedsPixelLimit(width: number, height: number, maxPixels: number): boolean {
+export function exceedsContactImagePixelLimit(
+  width: number,
+  height: number,
+  maxPixels = MAX_CONTACT_IMAGE_PIXELS,
+): boolean {
   if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return true;
   if (width > MAX_CONTACT_IMAGE_DIMENSION || height > MAX_CONTACT_IMAGE_DIMENSION) return true;
   return width * height > maxPixels;
@@ -223,13 +214,13 @@ export function isPlausibleContactImageSize(
   if (width <= 0 || height <= 0) return false;
   const ratio = width / height;
   if (dimensionTriggeredOnly) {
-    return width >= 80 && width <= 650 && height >= 12 && height <= 60 && ratio >= 2.8 && ratio <= 25.0;
+    return width >= 80 && width <= 650 && height >= 16 && height <= 60 && ratio >= 2.8 && ratio <= 25.0;
   }
   return width >= 60 && width <= 900 && height >= 10 && height <= 200 && ratio >= 1.6 && ratio <= 30.0;
 }
 
 /**
- * 对图片字节做全套安全校验（字节上限、Content-Type、魔数、SVG 消毒、头部+Sharp 双重防解压炸弹、联系图尺寸核验）。
+ * 对图片字节做全套安全校验（字节上限、Content-Type、魔数、SVG 默认拒绝白名单、头部+Sharp+光栅化后像素复查、联系图尺寸核验）。
  */
 export async function validateContactImageBytes(
   bytes: Buffer,
@@ -283,7 +274,7 @@ export async function validateContactImageBytes(
 
   // 第 1 道防解压炸弹：纯头部尺寸解析（零像素内存分配）
   const fastDims = readHeaderDimensionsFast(effectiveBytes, detectedFormat);
-  if (fastDims && exceedsPixelLimit(fastDims.width, fastDims.height, maxPixels)) {
+  if (fastDims && exceedsContactImagePixelLimit(fastDims.width, fastDims.height, maxPixels)) {
     return {
       ok: false,
       reason: 'decompression_bomb_pixels',
@@ -291,13 +282,39 @@ export async function validateContactImageBytes(
     };
   }
 
-  // 第 2 道防解压炸弹：Sharp metadata 核验（显式传入 limitInputPixels）
+  // 第 2 道防解压炸弹：按需加载 Sharp 校验 metadata（显式传入 limitInputPixels）
   let width = fastDims?.width ?? 0;
   let height = fastDims?.height ?? 0;
   try {
+    const sharp = await loadSharp();
     const meta = await sharp(effectiveBytes, { limitInputPixels: maxPixels }).metadata();
     width = meta.width ?? width;
     height = meta.height ?? height;
+
+    // M1：SVG 额外执行实际光栅化后像素上限二次复核（防止声明尺寸与光栅化产物不一致）
+    if (detectedFormat === 'svg') {
+      if (exceedsContactImagePixelLimit(width, height, maxPixels)) {
+        return {
+          ok: false,
+          reason: 'decompression_bomb_pixels',
+          detail: `${width}x${height}`,
+        };
+      }
+      const rasterCheck = await sharp(effectiveBytes, { density: 72, limitInputPixels: maxPixels })
+        .png()
+        .toBuffer({ resolveWithObject: true });
+      const actualW = rasterCheck.info.width;
+      const actualH = rasterCheck.info.height;
+      if (exceedsContactImagePixelLimit(actualW, actualH, maxPixels)) {
+        return {
+          ok: false,
+          reason: 'decompression_bomb_pixels',
+          detail: `svg_raster=${actualW}x${actualH}`,
+        };
+      }
+      width = actualW;
+      height = actualH;
+    }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (/pixel limit|exceeds|too large/iu.test(msg)) {
@@ -306,7 +323,7 @@ export async function validateContactImageBytes(
     return { ok: false, reason: 'invalid_image_dimensions', detail: msg.slice(0, 120) };
   }
 
-  if (exceedsPixelLimit(width, height, maxPixels)) {
+  if (exceedsContactImagePixelLimit(width, height, maxPixels)) {
     return {
       ok: false,
       reason: 'decompression_bomb_pixels',
@@ -382,94 +399,4 @@ export async function decodeInlineDataImageUri(
     enforceContactDimensions: opts.enforceContactDimensions,
     dimensionTriggeredOnly: opts.dimensionTriggeredOnly,
   });
-}
-
-export function encodeImageOcrHttpEnvelope(envelope: ImageOcrHttpEnvelope): string {
-  return JSON.stringify(envelope);
-}
-
-export function decodeImageOcrHttpEnvelope(text: string): ImageOcrHttpEnvelope | null {
-  if (!text) return null;
-  try {
-    const parsed = JSON.parse(text) as Partial<ImageOcrHttpEnvelope>;
-    if (
-      parsed.v !== 1 ||
-      typeof parsed.contentType !== 'string' ||
-      typeof parsed.bytesBase64 !== 'string' ||
-      (parsed.lastModified !== null && parsed.lastModified !== undefined && typeof parsed.lastModified !== 'string')
-    ) {
-      return null;
-    }
-    return {
-      v: 1,
-      contentType: parsed.contentType,
-      lastModified: parsed.lastModified ?? null,
-      bytesBase64: parsed.bytesBase64,
-    };
-  } catch {
-    return null;
-  }
-}
-
-export interface SafeImageDownloadOptions {
-  readonly timeoutMs?: number;
-  readonly maxBytes?: number;
-  readonly maxPixels?: number;
-  readonly maxRedirects?: number;
-  readonly enforceContactDimensions?: boolean;
-  readonly dimensionTriggeredOnly?: boolean;
-  readonly headers?: Record<string, string>;
-  readonly httpDeps?: PublicHttpDependencies;
-}
-
-/**
- * 经 `requestPublicHttp` 安全抓取并校验图片（供 `http.get` 与离线安全自测共用同一套实现）。
- */
-export async function fetchContactImageSafe(
-  url: string,
-  opts: SafeImageDownloadOptions = {},
-): Promise<ImageValidationOutcome> {
-  const maxBytes = Math.min(opts.maxBytes ?? MAX_CONTACT_IMAGE_BYTES, MAX_CONTACT_IMAGE_BYTES);
-  const timeoutMs = opts.timeoutMs ?? CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS;
-  try {
-    const res = await requestPublicHttp(
-      url,
-      {
-        method: 'GET',
-        headers: {
-          'User-Agent': HTTP_FIRST_UA,
-          Accept: IMAGE_OCR_ACCEPT_HEADER,
-          ...opts.headers,
-        },
-        timeoutMs,
-        maxBytes,
-        maxRedirects: opts.maxRedirects ?? 0,
-      },
-      opts.httpDeps,
-    );
-    if (!res.ok) {
-      return { ok: false, reason: 'http_status_not_ok', detail: `status=${res.status}` };
-    }
-    return await validateContactImageBytes(res.body, res.headers['content-type'], {
-      finalUrl: res.finalUrl || url,
-      lastModified: res.headers['last-modified'] ?? null,
-      maxBytes,
-      maxPixels: opts.maxPixels,
-      enforceContactDimensions: opts.enforceContactDimensions,
-      dimensionTriggeredOnly: opts.dimensionTriggeredOnly,
-    });
-  } catch (err) {
-    if (err instanceof EgressBlockedError) {
-      if (err.code === 'response_too_large') {
-        return { ok: false, reason: 'response_too_large', detail: err.code };
-      }
-      return { ok: false, reason: 'egress_blocked', detail: err.code };
-    }
-    const msg = err instanceof Error ? err.message : String(err);
-    const name = err instanceof Error ? err.name : '';
-    if (msg === 'public_http_timeout' || name === 'TimeoutError' || name === 'AbortError') {
-      return { ok: false, reason: 'timeout', detail: msg };
-    }
-    return { ok: false, reason: 'egress_blocked', detail: msg.slice(0, 120) };
-  }
 }

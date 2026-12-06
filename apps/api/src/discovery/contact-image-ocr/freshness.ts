@@ -1,5 +1,4 @@
 import { parseHTML } from 'linkedom';
-import sharp from 'sharp';
 import {
   DEFAULT_CONTACT_IMAGE_MAX_AGE_YEARS,
   MAX_CONTACT_IMAGE_PIXELS,
@@ -7,6 +6,7 @@ import {
   type ImageFreshnessEvaluation,
   type ImageFreshnessEvidence,
 } from './config';
+import { loadSharp } from './sharp-loader';
 
 /**
  * 联系图片时效判断（优先级 1→4）：
@@ -215,7 +215,7 @@ function extractDatesFromXmpBuffer(xmp: Buffer, now: Date): Date[] {
   const dates: Date[] = [];
   const text = xmp.toString('utf8');
   const xmpFieldRe =
-    /(?:xmp:(?:CreateDate|ModifyDate|MetadataDate)|photoshop:DateCreated|dc:date|exif:DateTimeOriginal)\s*(?:=\s*["']|>)\s*((?:199\d|20[0-3]\d)-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?:T[0-9:.+-Z]+)?)/giu;
+    /(?:xmp:(?:CreateDate|ModifyDate|MetadataDate)|photoshop:DateCreated|dc:date|exif:DateTimeOriginal)\s*(?:=\s*["']|>)\s*((?:199\d|20[0-3]\d)-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])(?:T[0-9:.+\-Z]+)?)/giu;
   for (const match of text.matchAll(xmpFieldRe)) {
     const ms = Date.parse(match[1]!);
     if (isPlausibleTimestamp(ms, now)) dates.push(new Date(ms));
@@ -295,6 +295,7 @@ export async function parseImageMetadataFreshness(
   dates.push(...extractDatesFromPngChunks(bytes, now));
 
   try {
+    const sharp = await loadSharp();
     const meta = await sharp(bytes, { limitInputPixels: MAX_CONTACT_IMAGE_PIXELS }).metadata();
     if (meta.exif && meta.exif.byteLength > 0) {
       dates.push(...extractDatesFromExifBuffer(meta.exif, now));

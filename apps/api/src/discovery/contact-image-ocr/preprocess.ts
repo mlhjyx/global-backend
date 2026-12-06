@@ -1,5 +1,6 @@
-import sharp from 'sharp';
-import { MAX_CONTACT_IMAGE_PIXELS } from './config';
+import { MAX_CONTACT_IMAGE_DIMENSION, MAX_CONTACT_IMAGE_PIXELS } from './config';
+import { loadSharp } from './sharp-loader';
+import { isSafeRasterizableSvg } from './svg-text';
 
 /**
  * 联系图片 OCR 前处理（基于仓内既有 `sharp`）：
@@ -33,6 +34,7 @@ export interface PreprocessedContactImage {
 
 async function detectLightInkOnTransparent(bytes: Buffer): Promise<boolean> {
   try {
+    const sharp = await loadSharp();
     const { data, info } = await sharp(bytes, { limitInputPixels: MAX_CONTACT_IMAGE_PIXELS })
       .ensureAlpha()
       .raw()
@@ -69,12 +71,38 @@ export async function preprocessContactImageForOcr(
   const maxOutW = opts.maxOutputWidth ?? 2400;
   const maxOutH = opts.maxOutputHeight ?? 800;
 
+  const sharp = await loadSharp();
   let workingBytes = bytes;
   if (format === 'svg') {
-    // 矢量 SVG 先以高 DPI 光栅化，消除低分辨率锯齿。
-    workingBytes = await sharp(bytes, { density: 288, limitInputPixels: MAX_CONTACT_IMAGE_PIXELS })
+    const svgText = bytes.toString('utf8');
+    if (!isSafeRasterizableSvg(svgText)) {
+      throw new Error('unsafe_svg_content');
+    }
+    // 先按 72 DPI 读取原生尺寸，再动态限幅安全光栅化密度，确保光栅化产物严格受 4MP 与单边上限约束（M1）
+    const baseMeta = await sharp(bytes, { density: 72, limitInputPixels: MAX_CONTACT_IMAGE_PIXELS }).metadata();
+    const baseW = Math.max(1, baseMeta.width ?? 200);
+    const baseH = Math.max(1, baseMeta.height ?? 32);
+    if (
+      baseW > MAX_CONTACT_IMAGE_DIMENSION ||
+      baseH > MAX_CONTACT_IMAGE_DIMENSION ||
+      baseW * baseH > MAX_CONTACT_IMAGE_PIXELS
+    ) {
+      throw new Error(`decompression_bomb_pixels:${baseW}x${baseH}`);
+    }
+    const maxScaleByPixels = Math.sqrt(MAX_CONTACT_IMAGE_PIXELS / (baseW * baseH));
+    const maxScaleByDim = Math.min(MAX_CONTACT_IMAGE_DIMENSION / baseW, MAX_CONTACT_IMAGE_DIMENSION / baseH);
+    const safeDensity = Math.max(72, Math.min(288, Math.floor(72 * Math.min(maxScaleByPixels, maxScaleByDim))));
+    const raster = await sharp(bytes, { density: safeDensity, limitInputPixels: MAX_CONTACT_IMAGE_PIXELS })
       .png()
-      .toBuffer();
+      .toBuffer({ resolveWithObject: true });
+    if (
+      raster.info.width > MAX_CONTACT_IMAGE_DIMENSION ||
+      raster.info.height > MAX_CONTACT_IMAGE_DIMENSION ||
+      raster.info.width * raster.info.height > MAX_CONTACT_IMAGE_PIXELS
+    ) {
+      throw new Error(`decompression_bomb_pixels:svg_raster=${raster.info.width}x${raster.info.height}`);
+    }
+    workingBytes = raster.data;
   }
 
   const meta = await sharp(workingBytes, { limitInputPixels: MAX_CONTACT_IMAGE_PIXELS }).metadata();

@@ -17,10 +17,8 @@
  */
 import { parseHTML } from 'linkedom';
 import { classifyContactEmail } from '../discovery/contact-classifier';
-import {
-  contactImageOcrEnabled,
-  extractInlineSvgContactsFromRoot,
-} from '../discovery/contact-image-ocr';
+import { contactImageOcrEnabled } from '../discovery/contact-image-ocr/config';
+import { extractInlineSvgContactsFromRoot } from '../discovery/contact-image-ocr/svg-text';
 import {
   decodeCfEmailElement,
   decodeHtmlEntities,

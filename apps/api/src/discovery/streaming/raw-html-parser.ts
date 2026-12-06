@@ -8,10 +8,8 @@ import {
   extractDeobfuscatedEmailsFromHtml,
   extractHtmlMailtoEmails,
 } from '../email-deobfuscation';
-import {
-  contactImageOcrEnabled,
-  extractInlineSvgContactsFromHtml,
-} from '../contact-image-ocr';
+import { contactImageOcrEnabled } from '../contact-image-ocr/config';
+import { extractInlineSvgContactsFromHtml } from '../contact-image-ocr/svg-text';
 import {
   stripCookieBoilerplateText,
   stripCookieConsentOverlays,

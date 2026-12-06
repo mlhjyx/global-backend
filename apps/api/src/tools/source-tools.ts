@@ -1,11 +1,13 @@
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 import {
   CONTACT_IMAGE_DOWNLOAD_TIMEOUT_MS,
+  MAX_CONTACT_IMAGE_BYTES,
+} from '../discovery/contact-image-ocr/config';
+import {
   encodeImageOcrHttpEnvelope,
   IMAGE_OCR_ACCEPT_HEADER,
-  MAX_CONTACT_IMAGE_BYTES,
   normalizeImageMimeType,
-} from '../discovery/contact-image-ocr';
+} from '../discovery/contact-image-ocr/http-envelope';
 import { HTTP_FIRST_UA } from '../adapters/http-first-fetch';
 import { createHash } from "node:crypto";
 import { ExecutionControlError } from "../execution-budget/execution-control-error";

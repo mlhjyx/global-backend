@@ -1,4 +1,5 @@
 export * from './config';
+export * from './http-envelope';
 export * from './svg-text';
 export * from './trigger';
 export * from './image-fetch';

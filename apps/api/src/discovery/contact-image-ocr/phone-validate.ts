@@ -2,17 +2,31 @@ import { parsePhoneNumberFromString, type CountryCode, type NumberType } from 'l
 import { resolveCompanyJurisdiction } from '../jurisdiction-resolver';
 
 /**
- * OCR 电话抽取与 `libphonenumber-js/max` 严格校验（防误识）：
- *  - 跳过明确标注 Fax / Telefax 的传真行；
- *  - 仅在数字占主导（≥6 位真实数字且数字占比 ≥75%）的电话片段里做极保守的 OCR 错字清洗
- *    （`(O)`/`O`→`0`、`l`/`I`→`1`），绝不对随机文本臆造号码；
- *  - 用 `libphonenumber-js/max` 按公司所在国家校验 `isPossible() && isValid()`、区号/长度合法、
- *    归属国一致（已知公司国别时拦截 `+49` 误识为 `+48` 等错国号）、并剔除高费率/短号/紧急号。
+ * OCR 电话抽取与 `libphonenumber-js/max` 严格校验（M5 防误识）：
+ *  - 跳过传真行及行内传真段（覆盖 `Fax`/`Telefax`/`Faks`/`Fx`/`F:`/`F.`/`F.:`/`F +...`）；
+ *  - 跳过银行账号、IBAN、BLZ、税号、商业注册号（`Kto`/`Konto`/`BLZ`/`IBAN`/`BIC`/`USt`/`HRB`/`Steuer`/`St.-Nr`/`Sort Code`/`Account No`）；
+ *  - 单行带明确电话标签（`Tel`/`Phone`/`Fon`/`T:`）且出现多个号码时，只收紧跟电话标签的号码；
+ *  - 仅在数字占主导（≥6 位真实数字且数字占比 ≥75%）的片段里做极保守的 OCR 错字清洗（`O`→`0`、`l`/`I`→`1`）；
+ *  - 用 `libphonenumber-js/max` 按公司所在国家校验 `isPossible() && isValid()`、归属国一致、长度与区号合理。
  */
 
 const EMAIL_STRIP_RE = /[A-Za-z0-9._%+-]+\s*@\s*[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gu;
-const FAX_LINE_RE = /^\s*(?:tele)?(?:fax|faks)\b/iu;
-const INLINE_FAX_SPLIT_RE = /\b(?:tele)?(?:fax|faks)\b[\s:.-]*/iu;
+
+/** 整行传真：行首出现 Fax/Telefax/Faks/Fx 或缩写 `F:` / `F.` / `F.:` / `F +49...` / `F 0...`。 */
+const FAX_LINE_RE =
+  /^\s*(?:(?:tele)?(?:fax|faks)\b|fx\b\.?\s*:?|f(?:\.?\s*:|\.\s+|\s+(?=[+0(0-9OlI])))/iu;
+
+/** 行内传真切分点：保留传真标签之前的电话部分（兼容 `T: ... | F: ...`、`Tel.: ... · F.: ...`、`Phone ... F +44...`）。 */
+const INLINE_FAX_SPLIT_RE =
+  /(?:^|[\s|·•/;,()\-–—])(?:(?:tele)?(?:fax|faks)\b[\s:.\-–—]*|fx\b\.?\s*[:.\-–—]?\s*(?=[+0(0-9OlI])|f(?:\.?\s*:\s*|\.\s+|\s+)(?=[+0(0-9OlI]))/iu;
+
+/** 银行账号、IBAN、BLZ、税号、商事登记号等非电话数字标签（整行或行内切分）。 */
+const NON_PHONE_ACCOUNT_OR_TAX_RE =
+  /\b(?:kto\.?(?:\s*-?\s*nr\.?)?|konto(?:nummer|\s*-?\s*nr\.?)?|blz|bankleitzahl|iban|bic|swift|ust\.?(?:\s*-?\s*id(?:\s*-?\s*nr\.?)?)?|uid(?:\s*-?\s*nr\.?)?|hrb|hra|steuer(?:nummer|\s*-?\s*nr\.?)?|st\.?\s*-?\s*nr\.?|reg\.?\s*-?\s*nr\.?|registernummer|vat(?:\s*(?:id|no\.?|number))?|sort\s*code|account\s*(?:no\.?|number)|acct\.?\s*(?:no\.?)?|routing\s*(?:no\.?|number))\b/iu;
+
+/** 行首/行内显式电话标签（含 `Tel.` / `Telefon` / `Phone` / `Fon` / `T:` / `T.` / `Mobil`）。 */
+const PHONE_LABEL_PREFIX_RE =
+  /(?:^|[\s|·•/;,()\-–—])(?:tel(?:efon|ephone|efono|éphone|éfone)?\.?|phone|fon\.?|mobil(?:e)?\.?|hotline|call|t(?:\.?\s*:|\.\s+|\s+(?=[+0(])))\s*[:.\-–—]?\s*/iu;
 
 const PHONE_SPAN_RE =
   /(?:\+|00)?[0-9OlI(][0-9OlI\s()\-./]{5,24}[0-9OlI]/gu;
@@ -60,7 +74,6 @@ function conservativeRepairPhoneSpan(span: string): string | null {
   if (alnum.length < 7 || alnum.length > 20) return null;
   const digits = alnum.replace(/\D/gu, '');
   if (digits.length < 6) return null;
-  // 除了 O/l/I 之外不允许其他字母混入
   if (/[^0-9OlI]/u.test(alnum)) return null;
   if (digits.length / alnum.length < 0.75) return null;
   return span
@@ -70,12 +83,11 @@ function conservativeRepairPhoneSpan(span: string): string | null {
     .trim();
 }
 
-/** 去除明显像日期（2024-05-12 / 12.05.2024）或邮编片段的误命中。 */
+/** 去除明显像日期（2024-05-12 / 12.05.2024）或年份区间的误命中。 */
 function looksLikeDateOrNonPhone(raw: string): boolean {
   const trimmed = raw.trim();
   if (/^(?:19|20)\d{2}[-./](?:0?[1-9]|1[0-2])[-./](?:0?[1-9]|[12]\d|3[01])$/u.test(trimmed)) return true;
   if (/^(?:0?[1-9]|[12]\d|3[01])[-./](?:0?[1-9]|1[0-2])[-./](?:19|20)\d{2}$/u.test(trimmed)) return true;
-  // 纯 8 位连续年份组合（如 20212026）
   if (/^(?:19|20)\d{2}\s*[-–—/]\s*(?:19|20)\d{2}$/u.test(trimmed)) return true;
   return false;
 }
@@ -92,12 +104,10 @@ export function validateOcrPhoneCandidate(
   const repaired = conservativeRepairPhoneSpan(rawCandidate);
   if (!repaired) return null;
 
-  // 处理国际前缀 `00` → `+`（例如 `0049 89 1234567`），以及 `+49 (0) 89 ...`
   let normalizedInput = repaired.replace(/^00(?=[1-9])/u, '+');
   normalizedInput = normalizedInput.replace(/^(\+\d{1,3})\s*\(0\)\s*/u, '$1 ');
   const isInternational = normalizedInput.startsWith('+');
 
-  // 国家未知时拒绝国内号（无法验证区号与长度是否合理）
   if (!isInternational && !companyCountry) return null;
 
   const parsed = isInternational
@@ -108,7 +118,6 @@ export function validateOcrPhoneCandidate(
   if (!parsed.isPossible() || !parsed.isValid()) return null;
   if (!parsed.country) return null;
 
-  // 已知公司所在国家时，强制校验归属国一致（防 `+49` 错认 `+48` 等跨国错拨）。
   if (companyCountry && parsed.country !== companyCountry) {
     return null;
   }
@@ -132,7 +141,7 @@ export function validateOcrPhoneCandidate(
 }
 
 /**
- * 从 OCR 文本中抽取并校验全部有效电话号码（跳过传真行、邮箱与日期）。
+ * 从 OCR 文本中抽取并校验全部有效电话号码（跳过传真/缩写传真、银行账号/IBAN/BLZ/税号/HRB 与日期）。
  */
 export function extractAndValidateOcrPhones(
   ocrText: string,
@@ -151,20 +160,48 @@ export function extractAndValidateOcrPhones(
 
   const lines = ocrText.replace(EMAIL_STRIP_RE, ' ').split(/\r?\n/u);
   for (const rawLine of lines) {
-    if (!rawLine.trim()) continue;
-    if (FAX_LINE_RE.test(rawLine)) continue;
-    // 若同一行前半是 Tel、后半是 Fax（如 `Tel: +49 89 123456 | Fax: +49 89 123457`），只保留 Fax 之前。
-    const lineBeforeFax = rawLine.split(INLINE_FAX_SPLIT_RE, 1)[0] ?? '';
+    const trimmedLine = rawLine.trim();
+    if (!trimmedLine) continue;
+    if (FAX_LINE_RE.test(trimmedLine)) continue;
+
+    // 若整行带银行账号/IBAN/BLZ/税号/商事登记号，且不含更靠前的电话标签，直接跳过；
+    // 若同时含电话与税号/账号（如 `Tel: +49 ... | USt-IdNr.: ...`），仅截取税号/账号标签之前的片段。
+    let segment = trimmedLine;
+    const accountMatch = NON_PHONE_ACCOUNT_OR_TAX_RE.exec(segment);
+    if (accountMatch) {
+      const beforeAccount = segment.slice(0, accountMatch.index).trim();
+      if (!beforeAccount || !PHONE_LABEL_PREFIX_RE.test(beforeAccount)) {
+        continue;
+      }
+      segment = beforeAccount;
+    }
+
+    // 截断行内传真部分（覆盖 `Fax` / `Telefax` / `Fx` / `F:` / `F.` / `F.:` / `F +...`）
+    const faxMatch = INLINE_FAX_SPLIT_RE.exec(segment);
+    if (faxMatch) {
+      segment = segment.slice(0, faxMatch.index).trim();
+    }
+    if (!segment) continue;
+
+    const labelMatch = PHONE_LABEL_PREFIX_RE.exec(segment);
+    // 若本行含明确电话标签（`Tel` / `Phone` / `Fon` / `T:`），从标签之后开始抽取且只收紧跟标签的 1 条号码，
+    // 防止同行尾部未加标签的传真号/分机号/账号混入（M5）。
+    const scanText = labelMatch ? segment.slice(labelMatch.index + labelMatch[0].length) : segment;
+    const lineCap = labelMatch ? 1 : cap;
+    let admittedOnLine = 0;
+
     PHONE_SPAN_RE.lastIndex = 0;
     let match: RegExpExecArray | null;
-    while ((match = PHONE_SPAN_RE.exec(lineBeforeFax)) !== null) {
+    while ((match = PHONE_SPAN_RE.exec(scanText)) !== null) {
       const validated = validateOcrPhoneCandidate(match[0]!, countryCode);
       if (!validated) continue;
       if (seen.has(validated.e164)) continue;
       seen.add(validated.e164);
       out.push(validated);
-      if (out.length >= cap) return out;
+      admittedOnLine += 1;
+      if (admittedOnLine >= lineCap || out.length >= cap) break;
     }
+    if (out.length >= cap) return out;
   }
   return out;
 }

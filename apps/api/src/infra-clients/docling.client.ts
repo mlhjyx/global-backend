@@ -5,8 +5,31 @@ import {
   positiveIntEnv,
   TenantConcurrencySemaphore,
 } from '../runtime/tenant-concurrency-semaphore';
+import { contactImageOcrAllowRemoteDocling } from '../discovery/contact-image-ocr/config';
 
 export type DoclingBackendMode = 'local' | 'managed_api';
+
+const LOCAL_DOCLING_HOST_ALLOWLIST = new Set([
+  '127.0.0.1',
+  'localhost',
+  '::1',
+  '[::1]',
+  'global-docling',
+  'docling',
+  'host.docker.internal',
+]);
+
+/** M11：校验 Docling 地址是否为本机回环或本地容器服务（拒绝远程/公网主机发图）。 */
+export function isLocalDoclingEndpoint(baseUrl: string): boolean {
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return LOCAL_DOCLING_HOST_ALLOWLIST.has(host);
+  } catch {
+    return false;
+  }
+}
 
 export function resolveDoclingBackendMode(
   env: NodeJS.ProcessEnv = process.env,
@@ -398,8 +421,10 @@ export class DoclingClient {
 
   /**
    * 复用本客户端调用 `global-docling` 内置 Tesseract 对单张联系图片做 OCR。
-   * 显式传 `ocr_preset: 'tesseract'` + `ocr_lang: ['eng']`（容器内置 `eng` 语言包，避免默认多语触发缺包 404），
-   * 并关闭表格结构解析与图片回传。
+   * - M11（fail-closed）：仅在 `backendMode === 'local'` 且地址为本机/本地容器时允许发送联系图片；
+   *   托管模式或远程地址默认拒绝，需显式设置 `CONTACT_IMAGE_OCR_ALLOW_REMOTE_DOCLING=true` 才放行。
+   * - 显式传 `ocr_preset: 'tesseract'` + `ocr_lang: ['eng']`（容器内置 `eng` 语言包，避免默认多语触发缺包 404），
+   *   并关闭表格结构解析与图片回传。
    */
   async ocrImageWithTesseract(
     filename: string,
@@ -410,6 +435,14 @@ export class DoclingClient {
       readonly timeoutMs?: number;
     },
   ): Promise<string> {
+    if (
+      (this.backendMode !== 'local' || !isLocalDoclingEndpoint(this.baseUrl)) &&
+      !contactImageOcrAllowRemoteDocling()
+    ) {
+      throw new Error(
+        `CONTACT_IMAGE_OCR_REMOTE_DOCLING_BLOCKED: backendMode=${this.backendMode}`,
+      );
+    }
     const result = await this.convertToMarkdown(filename, pngBytes, opts?.signal, {
       workspaceId: opts?.workspaceId,
       fromFormats: ['image'],
