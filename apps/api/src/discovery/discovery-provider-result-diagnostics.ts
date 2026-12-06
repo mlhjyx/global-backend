@@ -91,7 +91,13 @@ function directoryFacts(
       ...(card ? { cardKey: card.key, websiteBinding: card.websiteBinding } : {}),
       ...(card?.category ? { category: card.category } : {}),
       ...(card?.websiteUrl && failedClauses.length === 0 ? { websiteUrl: card.websiteUrl } : {}),
-      ...(projectionCard ? { pageDigest: page.listingProjection!.pageDigest, cardDigest: projectionCard.digest } : {}),
+      ...(projectionCard ? {
+        pageDigest: page.listingProjection!.pageDigest,
+        cardDigest: projectionCard.digest,
+        ...(projectionCard.detailDigest && trace.method === 'deterministic' && failedClauses.length === 0
+          ? { detailDigest: projectionCard.detailDigest }
+          : {}),
+      } : {}),
       failedClauses,
     },
   };
