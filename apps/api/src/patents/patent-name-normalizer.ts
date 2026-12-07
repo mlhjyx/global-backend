@@ -473,6 +473,11 @@ const STEM_TRAILING_TOKENS = new Set<string>([
   'grupo',
 ]);
 
+// 仅剥离拉丁/希腊/西里尔变音组合符（Combining Diacritical Marks 及其扩展/补充/半形段），
+// 保留日文假名浊音/半浊音符（U+3099/U+309A），随后统一转 NFC 以还原假名与韩文音节。
+const COMBINING_DIACRITICS_RE =
+  /(?:[\u0300-\u036f]|[\u1ab0-\u1aff]|[\u1dc0-\u1dff]|[\ufe20-\ufe2f])+/gu;
+
 /** 西欧变音符与拉丁特殊字母展开为标准拉丁展开形（ä→ae, ö→oe, ü→ue, ß→ss, æ→ae, ø→oe, å→aa）。 */
 export function expandMultiLangChars(input: string): string {
   return input
@@ -492,7 +497,8 @@ export function expandMultiLangChars(input: string): string {
     .replace(/đ/gu, 'd')
     .replace(/ı/gu, 'i')
     .normalize('NFD')
-    .replace(/\p{M}+/gu, '');
+    .replace(COMBINING_DIACRITICS_RE, '')
+    .normalize('NFC');
 }
 
 /** 去 e 辅键折叠（ä→a, ö→o, ü→u 且 ae/oe/ue→a/o/u），使 Mueller / Müller 与英美简写 Muller 对齐。 */
@@ -509,7 +515,8 @@ export function foldAsciiSimple(input: string): string {
     .replace(/đ/gu, 'd')
     .replace(/ı/gu, 'i')
     .normalize('NFD')
-    .replace(/\p{M}+/gu, '')
+    .replace(COMBINING_DIACRITICS_RE, '')
+    .normalize('NFC')
     .replace(/([bcdfghjklmnpqrstvwxyz])ae/gu, '$1a')
     .replace(/([bcdfghjklmnpqrstvwxyz])oe/gu, '$1o')
     .replace(/([bcdfghjklmnpqrstvwxyz])ue/gu, '$1u');
