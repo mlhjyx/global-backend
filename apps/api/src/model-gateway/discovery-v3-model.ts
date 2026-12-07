@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import { applyLiveSearchJudgeClues, omitEchoedSearchJudgeEvidence, traceLiveSearchJudgePrompt } from './search-judge-clues';
 import type { Prisma } from '@prisma/client';
 import { projectModelResultForReplay, restoreModelResultFromReplay } from '../durable-results/model-result-replay';
+import { checkAgainstSchema } from './schema-validate';
 import { projectGenericOperationResult, type GenericOperationProjection } from '../tools/generic-operation-projection';
 import {
   DISCOVERY_V3_REPAIR_DRAFT_SCHEMA,
@@ -99,6 +101,52 @@ function sanitizeDraftStrings(value: unknown, depth = 0): unknown {
     return out;
   }
   return null;
+}
+
+/**
+ * B2: For verified-only personal-data tasks (`transformOutput` declared, e.g.
+ * `discovery.extract_directory_members`), raw unverified model output MUST NEVER
+ * be persisted to `discovery_v3_operation.result`. Persist only a digest and
+ * length metadata for auditability while keeping the raw draft strictly in memory
+ * for RouterModelGateway's bounded ordinal=2 schema repair.
+ */
+function projectRedactedDiscoveryV3RepairDraft<T>(
+  result: ModelResult<T>,
+  schemaErrorCount: number,
+): GenericOperationProjection {
+  const serialized = JSON.stringify(result.data ?? null);
+  const rawSha256 = createHash('sha256').update(serialized, 'utf8').digest('hex');
+  const draftJson = JSON.stringify({
+    redacted: true,
+    reason: 'UNVERIFIED_OUTPUT_REDACTED',
+    rawSha256,
+    rawCharLength: serialized.length,
+    rawByteLength: Buffer.byteLength(serialized, 'utf8'),
+    schemaErrorCount,
+  });
+  const usage = knownUsage(undefined, result.usage);
+  const webSearch =
+    result.webSearch !== undefined
+      ? boundWebSearchProvenance(result.webSearch)
+      : undefined;
+  return projectGenericOperationResult({
+    kind: 'model',
+    schema: DISCOVERY_V3_REPAIR_DRAFT_SCHEMA,
+    data: {
+      draftJson,
+      provider: result.provider,
+      model: result.model,
+      ...(result.reportedModel !== undefined
+        ? { reportedModel: result.reportedModel }
+        : {}),
+      ...(result.modelResolutionSource !== undefined
+        ? { modelResolutionSource: result.modelResolutionSource }
+        : {}),
+      usage,
+      callCount: result.callCount ?? 1,
+      ...(webSearch !== undefined ? { webSearch } : {}),
+    },
+  });
 }
 
 function projectDiscoveryV3RepairDraft<T>(
@@ -233,6 +281,22 @@ export function discoveryV3ModelProvider(input: {
       const result = claim.result.schema === DISCOVERY_V3_REPAIR_DRAFT_SCHEMA
         ? restoreDiscoveryV3RepairDraft<T>(claim.result)
         : (restoreModelResultFromReplay(context.durableResultSchema, claim.result) as ModelResult<T>);
+      if (
+        claim.result.schema === DISCOVERY_V3_REPAIR_DRAFT_SCHEMA &&
+        result.data !== null &&
+        typeof result.data === 'object' &&
+        (result.data as Record<string, unknown>).redacted === true &&
+        (result.data as Record<string, unknown>).reason === 'UNVERIFIED_OUTPUT_REDACTED'
+      ) {
+        throw new ProviderOutputError('STRUCTURED_OUTPUT_REPAIR_DRAFT_REDACTED', result.usage, {
+          reasonCode: 'STRUCTURED_OUTPUT_REPAIR_DRAFT_REDACTED',
+          provider: result.provider,
+          model: result.model,
+          reportedModel: result.reportedModel,
+          modelResolutionSource: result.modelResolutionSource,
+          callCount: result.callCount ?? 1,
+        });
+      }
       scope.onResult?.({ operation, operationId: claim.operationId, resultSha256: claim.resultSha256 });
       return result;
     }
@@ -334,15 +398,47 @@ export function discoveryV3ModelProvider(input: {
     let projection: GenericOperationProjection | undefined;
     let returnedResult = result;
     if (context.durableResultSchema) {
+      const structuredRequest = method === 'generateStructured'
+        ? (request as unknown as GenerateStructuredInput)
+        : undefined;
+      const requiresVerifiedTransform = Boolean(structuredRequest?.transformOutput);
+      let schemaCheck: ReturnType<typeof checkAgainstSchema> | undefined;
+      if (
+        structuredRequest?.transformOutput &&
+        !structuredRequest.isTransformedOutput?.(result.data)
+      ) {
+        schemaCheck = checkAgainstSchema(structuredRequest.schema, result.data);
+        if (schemaCheck.valid) {
+          try {
+            structuredRequest.validateOutput?.(result.data);
+            returnedResult = structuredRequest.transformOutput(
+              result as ModelResult<unknown>,
+            ) as ModelResult<T>;
+          } catch {
+            // Leave raw result for projection fallback / repair path below.
+          }
+        }
+      }
       try {
-        projection = projectModelResultForReplay(context.durableResultSchema, result);
+        projection = projectModelResultForReplay(context.durableResultSchema, returnedResult);
       } catch {
         // R3: On ordinal=1 of generateStructured, persist a bounded repair draft so RouterModelGateway
         // can run its single bounded schema/task-gate repair (ordinal=2) instead of aborting early.
         if (method === 'generateStructured' && operation.ordinal === 1) {
           try {
-            projection = projectDiscoveryV3RepairDraft(result, outbound.vendorWebSearch !== undefined);
-            returnedResult = restoreDiscoveryV3RepairDraft<T>(projection);
+            if (requiresVerifiedTransform) {
+              // B2: Never persist unverified raw output plaintext for verified-only tasks;
+              // store only SHA-256 hash + length stats in DB and keep the raw draft in memory
+              // solely for the immediate in-process ordinal=2 schema repair call.
+              projection = projectRedactedDiscoveryV3RepairDraft(
+                result,
+                schemaCheck?.errors?.length ?? 1,
+              );
+              returnedResult = result;
+            } else {
+              projection = projectDiscoveryV3RepairDraft(result, outbound.vendorWebSearch !== undefined);
+              returnedResult = restoreDiscoveryV3RepairDraft<T>(projection);
+            }
           } catch {
             await settle('FAILED', result.usage, result.model, undefined, false, evidence, result.webSearch);
             throw new DiscoveryV3OperationError('DISCOVERY_V3_OPERATION_INVALID');

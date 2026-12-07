@@ -44,6 +44,10 @@ export function directoryMemberContactAddressEnabled(): boolean {
   return directoryCardEvidenceEnabled() && process.env.DIRECTORY_MEMBER_CONTACT_ADDRESS_ENABLED === '1';
 }
 
+export function directoryMemberModelFallbackEnabled(): boolean {
+  return directoryMemberContactAddressEnabled() && process.env.DIRECTORY_MEMBER_MODEL_FALLBACK_ENABLED === '1';
+}
+
 type HintFor = (anchor: Element) => { sourceUrl: string; targetUrl: string } | null | undefined;
 type Category = 'distributor' | 'manufacturer' | 'service' | 'member';
 
@@ -140,6 +144,13 @@ export function getDirectoryCardAddressRefinementContext(
   card: DirectoryCardEvidence,
 ): DirectoryCardAddressRefinementContext | undefined {
   return cardAddressRefinementContexts.get(card);
+}
+
+export function setDirectoryCardAddressRefinementContext(
+  card: DirectoryCardEvidence,
+  context: DirectoryCardAddressRefinementContext,
+): void {
+  cardAddressRefinementContexts.set(card, context);
 }
 
 const NAME_MARKER = '[itemprop="name"],.company-name,.member-name,.member-title,.entry-title,.card-title';

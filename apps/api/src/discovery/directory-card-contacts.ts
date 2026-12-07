@@ -3184,6 +3184,19 @@ const ISO_DIAL_PREFIX: Readonly<Record<string, string>> = {
 };
 
 const DETAIL_MAX_WINDOW_MS = 14 * 86_400_000;
+const DIRECTORY_MODEL_VERIFIED_PARSER_VERSION = 'directory-listing-model-verified/v1';
+
+function isStageableDirectoryCardTrace(
+  record: ProviderCompanyRecord | undefined,
+  trace: DirectoryCardTrace | undefined,
+): trace is DirectoryCardTrace & { readonly card: NonNullable<DirectoryCardTrace['card']> } {
+  if (!record || !trace?.card || trace.card.detailRejection) return false;
+  if (trace.method === 'deterministic') return true;
+  return (
+    trace.method === 'model' &&
+    record.provenance?.parserVersion === DIRECTORY_MODEL_VERIFIED_PARSER_VERSION
+  );
+}
 
 export function candidateE164Phones(raw: string, countryIso?: string): string[] {
   const out = new Set<string>();
@@ -3225,11 +3238,10 @@ export async function prepareDirectoryCardDetailBatch(
   const hasAnyPiiCandidates = items.some((item) => {
     const idx = item.recordIndex;
     if (idx === undefined || !args.acceptedIndexes.has(idx)) return false;
+    const record = args.records[idx];
     const trace = args.traces?.[idx];
     return Boolean(
-      trace?.method === 'deterministic' &&
-      trace.card &&
-      !trace.card.detailRejection &&
+      isStageableDirectoryCardTrace(record, trace) &&
       ((trace.card.contacts?.length ?? 0) > 0 || (trace.card.channels?.length ?? 0) > 0),
     );
   });
@@ -3261,7 +3273,7 @@ export async function prepareDirectoryCardDetailBatch(
     const record = args.records[idx];
     const trace = args.traces[idx];
     const disposition = args.dispositions[idx];
-    if (!record || !trace || trace.method !== 'deterministic' || !trace.card || trace.card.detailRejection) continue;
+    if (!isStageableDirectoryCardTrace(record, trace)) continue;
     if (!disposition?.rawRecordId || (disposition.failedClauses?.length ?? 0) > 0 || !args.acceptedIndexes.has(idx)) {
       continue;
     }

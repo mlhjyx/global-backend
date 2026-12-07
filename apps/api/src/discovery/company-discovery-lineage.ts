@@ -282,13 +282,28 @@ function providerKey(value: unknown): DiscoveryCompanyLineageProviderKey {
   return value;
 }
 
+const DIRECTORY_MODEL_MEMBERS_RECEIPT_CONTRACT = Object.freeze({
+  producerId: 'discovery.extract_directory_members',
+  resultSchema: 'discovery-extract-directory-members/v1',
+});
+
+function providerReceiptContracts(
+  provider: DiscoveryCompanyLineageProviderKey,
+): readonly Readonly<{ producerId: string; resultSchema: string }>[] {
+  return provider === 'directory'
+    ? [PROVIDER_RECEIPT_CONTRACT.directory, DIRECTORY_MODEL_MEMBERS_RECEIPT_CONTRACT]
+    : [PROVIDER_RECEIPT_CONTRACT[provider]];
+}
+
 function expectedProducer(
   provider: DiscoveryCompanyLineageProviderKey,
   value: unknown,
 ): string {
-  const expected = PROVIDER_RECEIPT_CONTRACT[provider].producerId;
-  if (value !== expected) invalid();
-  return expected;
+  const matched = providerReceiptContracts(provider).find(
+    (contract) => contract.producerId === value,
+  );
+  if (!matched) invalid();
+  return matched.producerId;
 }
 
 function parseSupportedReceipt(
@@ -296,10 +311,13 @@ function parseSupportedReceipt(
   producerId: string,
   value: unknown,
 ): DurableExecutionReceipt {
-  expectedProducer(provider, producerId);
+  const expected = expectedProducer(provider, producerId);
   const receipt = parseDurableExecutionReceipt(value);
-  const contract = PROVIDER_RECEIPT_CONTRACT[provider];
+  const contract = providerReceiptContracts(provider).find(
+    (candidate) => candidate.producerId === expected,
+  );
   if (
+    !contract ||
     receipt.resultStrategy !== 'typed_projection' ||
     !acceptedProjectionSchemasFor(contract.resultSchema).includes(receipt.resultSchema)
   ) {

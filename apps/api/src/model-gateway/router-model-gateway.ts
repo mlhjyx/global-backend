@@ -464,9 +464,14 @@ export class RouterModelGateway extends ModelGateway {
           ? scopedInput
           : { ...scopedInput, reasoningEffort };
       const validateTaskOutput = (result: ModelResult<T>): ModelResult<T> => {
+        if (input.transformOutput && input.isTransformedOutput?.(result.data)) {
+          return result;
+        }
         try {
           input.validateOutput?.(result.data);
-          return result;
+          return input.transformOutput
+            ? (input.transformOutput(result as ModelResult<unknown>) as ModelResult<T>)
+            : result;
         } catch (err) {
           throw new TaskOutputValidationError(
             `task output hard gate rejected: ${err instanceof Error ? err.message : String(err)}`,
@@ -492,6 +497,9 @@ export class RouterModelGateway extends ModelGateway {
         firstInput,
         runCtx,
       ), Boolean(providerInput.readSearchJudgeClues));
+      if (input.transformOutput && input.isTransformedOutput?.(first.data)) {
+        return first;
+      }
       const initialSettlementUnknown = first.usage?.gatewaySettlements?.some(
         (observation) => observation.status === "unknown",
       );
@@ -619,11 +627,21 @@ export class RouterModelGateway extends ModelGateway {
           },
         );
       }
-      const recheck = checkAgainstSchema(input.schema, repair.data);
       const mergedWebSearch = mergeWebSearchProvenance(
         first.webSearch,
         repair.webSearch,
       );
+      if (input.transformOutput && input.isTransformedOutput?.(repair.data)) {
+        return {
+          ...repair,
+          usage: mergeStructuredUsage(first.usage, repair.usage),
+          ...(mergedWebSearch !== undefined
+            ? { webSearch: mergedWebSearch }
+            : {}),
+          callCount: 2,
+        };
+      }
+      const recheck = checkAgainstSchema(input.schema, repair.data);
       if (!recheck.valid) {
         // FIX 1：修复后仍不过 schema → 抛 ProviderOutputError 携首调+修复合并 usage（原为裸 Error →
         // 网关 catch 记 0¢，两次调用白烧、绕过硬预算上界）。

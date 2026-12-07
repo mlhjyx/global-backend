@@ -12,13 +12,15 @@ export const DIRECTORY_MEMBERS_EXTRACT_PROJECTION_SCHEMA =
   'discovery-extract-directory-members/v1' as const;
 
 /**
- * Candidate models for S6 ⑧ Scheme B directory member extraction (final production
- * primary/fallback routing will be selected after PR-B3 recorded benchmark comparison).
- * Operators can configure routing via `MODEL_ACQUISITION_TASK_MODELS` without code changes.
+ * S6 ⑧ Scheme B directory member extraction uses `gpt-6.2-sol` (`reasoningEffort: 'low'`)
+ * as its production primary model in PR-B3, without Claude cross-channel fallback
+ * (Anthropic `output_config.format` structured-output migration is a separate follow-up PR).
+ * Operators can still override via `MODEL_ACQUISITION_TASK_MODELS` or
+ * `MODEL_DIRECTORY_MEMBERS_EXTRACT_MODEL` without code changes.
  */
+export const DIRECTORY_MEMBERS_EXTRACT_PRIMARY_MODEL = 'gpt-6.2-sol' as const;
 export const DIRECTORY_MEMBERS_EXTRACT_CANDIDATE_MODELS = Object.freeze([
-  'gpt-6.2-sol',
-  'claude-sonnet-5-5',
+  DIRECTORY_MEMBERS_EXTRACT_PRIMARY_MODEL,
 ] as const);
 
 export const DIRECTORY_MEMBERS_EXTRACT_DEFAULT_REASONING_EFFORT: ReasoningEffort = 'low';

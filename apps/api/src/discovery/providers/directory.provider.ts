@@ -11,10 +11,50 @@ import { normalizeCompanyNameTypography } from '../company-name-format';
 import { selectAssociationDirectories } from '../association-directory-catalog';
 import { validCompanyName } from '../raw-source-provider-schema';
 import {
-  bindDirectoryCard, directoryCardEvidenceEnabled, directoryCardMarkdown, directoryCardPageGate, directoryCardSegments,
-  directoryMemberContactAddressEnabled, directorySourcePageDigest, projectDirectoryListing,
+  bindDirectoryCard,
+  DIRECTORY_LISTING_MODEL_VERIFIED_PARSER_VERSION,
+  directoryCardEvidenceEnabled, directoryCardMarkdown, directoryCardPageGate, directoryCardSegments,
+  directoryMemberContactAddressEnabled, directoryMemberModelFallbackEnabled,
+  directorySourcePageDigest, projectDirectoryListing,
   type DirectoryCardEvidence, type DirectoryCardPageGate, type DirectoryCardTrace, type DirectoryListingEvidence,
 } from '../directory-card-evidence';
+import {
+  areDomCardsReliable,
+  buildSchemeBVerifiedListing,
+  classifyDirectoryPageRoute,
+  classifyModelFailureDegradation,
+  estimateSchemeBChunkCostCents,
+  finalizeSchemeBCardCountries,
+  isVerifiedDirectoryMembersProjectionData,
+  mapCardSpansForChunk,
+  mergeVerificationSummaries,
+  normalizeListingDigest,
+  SCHEME_B_DEGRADED_LEGACY_MIN_TEXT,
+  SCHEME_B_DIRECTORY_GROUP_TIMEOUT_MS,
+  SCHEME_B_MAX_CHUNKS_PER_PAGE,
+  SCHEME_B_MAX_CHUNKS_PER_QUERY,
+  SCHEME_B_MAX_COST_CENTS_PER_PAGE,
+  SCHEME_B_MAX_COST_CENTS_PER_QUERY,
+  SCHEME_B_MIN_WINDOW_MS,
+  SCHEME_B_PAGE_CHUNK_CONCURRENCY,
+  SCHEME_B_QUERY_CHUNK_CONCURRENCY,
+  verificationSummaryFromProjection,
+  type DirectoryPageRouteDecision,
+  type SchemeBChunkMember,
+} from '../directory-model-fallback';
+import {
+  buildVerifiedDirectoryMembersModelResult,
+  type VerifiedDirectoryMembersProjectionData,
+} from '../directory-model-verbatim-verifier';
+import type { DirectoryVerbatimPageResult } from '../directory-verbatim-text';
+import {
+  buildDirectoryMembersExtractionPrompt,
+  DIRECTORY_MEMBERS_EXTRACT_OUTPUT_SCHEMA,
+  DIRECTORY_MEMBERS_EXTRACT_PROJECTION_SCHEMA,
+  DIRECTORY_MEMBERS_EXTRACT_TASK_ID,
+  type RawDirectoryModelResponse,
+} from '../../ai-tasks/directory-members-extract-schema';
+import type { ModelResult } from '../../model-gateway/types';
 import { buildDirectoryPageHealth } from '../directory-source-health';
 import {
   classifyFetchHealthOutcome,
@@ -30,7 +70,10 @@ import { resolveDirectoryAddressLibpostalMode, resolveLibpostalPageBudgetMs } fr
 import { directoryListingRelevance } from '../directory-listing-relevance';
 import {
   directoryPageIdentity, directoryPageReceiptsEnabled, MAX_DIRECTORY_PAGE_ATTEMPTS,
-  type DirectoryPageFetch, type DirectoryPageReceipt,
+  type DirectoryModelFallbackReason,
+  type DirectoryPageDegradedFrom,
+  type DirectoryPageFetch,
+  type DirectoryPageReceipt,
 } from '../directory-page-receipts';
 import type { DirectoryRobotsDecision } from '../../adapters/directory-robots-policy';
 import {
@@ -103,12 +146,17 @@ import {
   executeStructuredTaskWithRuntime,
   type RuntimeStructuredModelResult,
 } from '../../model-runtime/structured-task-runtime-bridge';
+import { unwrapModelExecutionError } from '../../model-runtime/model-execution-runtime';
 import type { RuntimeTelemetry } from '../../model-runtime/types';
 import { artifactSubjectSkipReason } from '../../tools/artifact-subject-denial';
 import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import { RateLimitAcquireTimeoutError } from '../../execution-limits/redis-rate-limit-store';
-import { ProviderOutputUnresolvedError } from '../../model-gateway/providers/provider-output-error';
+import { definiteModelFailureCode } from '../../model-gateway/definite-model-failure';
+import {
+  ProviderOutputError,
+  ProviderOutputUnresolvedError,
+} from '../../model-gateway/providers/provider-output-error';
 import { MODEL_CALL_FAILED, tallyModelExtractions } from '../discovery-model-extractions';
 import { settledModelFailureReason } from '../settled-model-failure';
 import {
@@ -311,6 +359,73 @@ type DirectoryListExtraction = Readonly<{
   failureReason?: string;
 }>;
 
+type DirectoryMembersChunkExtraction = Readonly<{
+  data: VerifiedDirectoryMembersProjectionData | null;
+  collector?: DiscoveryCompanyReceiptCollector;
+  costCents?: number;
+  failureReason?: string;
+}>;
+
+class SchemeBQueryBudget {
+  private dispatched = 0;
+  private spentCostCents = 0;
+  private inFlight = 0;
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(
+    private readonly maxChunks = SCHEME_B_MAX_CHUNKS_PER_QUERY,
+    private readonly maxConcurrent = SCHEME_B_QUERY_CHUNK_CONCURRENCY,
+    private readonly maxCostCents = SCHEME_B_MAX_COST_CENTS_PER_QUERY,
+  ) {}
+
+  tryReserveChunk(): boolean {
+    if (this.dispatched >= this.maxChunks || this.spentCostCents >= this.maxCostCents) return false;
+    this.dispatched += 1;
+    return true;
+  }
+
+  releaseUnusedChunk(): void {
+    if (this.dispatched > 0) this.dispatched -= 1;
+  }
+
+  recordCostCents(costCents: number | undefined): void {
+    if (typeof costCents === 'number' && Number.isFinite(costCents) && costCents > 0) {
+      this.spentCostCents += costCents;
+    }
+  }
+
+  costCapReached(): boolean {
+    return this.spentCostCents >= this.maxCostCents;
+  }
+
+  async withSlot<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+    while (this.inFlight >= this.maxConcurrent) {
+      signal.throwIfAborted();
+      await new Promise<void>((resolve, reject) => {
+        const wake = () => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        };
+        const onAbort = () => {
+          const idx = this.waiters.indexOf(wake);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          reject(signal.reason);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        this.waiters.push(wake);
+      });
+    }
+    signal.throwIfAborted();
+    this.inFlight += 1;
+    try {
+      return await work();
+    } finally {
+      this.inFlight -= 1;
+      this.waiters.shift()?.();
+    }
+  }
+}
+
 type MinedDirectoryListing = Readonly<{
   records: readonly MinedDirectoryRecord[];
   collectors: readonly DiscoveryCompanyReceiptCollector[];
@@ -329,6 +444,10 @@ type ProbedDirectoryPage = Readonly<{
   sourceUrl: string;
   admittedPageUrl: string;
   listing?: DirectoryListingEvidence;
+  verbatimPage?: DirectoryVerbatimPageResult;
+  cachedText?: string;
+  route?: DirectoryPageRouteDecision['route'];
+  fallbackReason?: DirectoryModelFallbackReason;
   receipt: DirectoryPageReceipt;
   gate: DirectoryCardPageGate;
 }>;
@@ -390,8 +509,10 @@ function recordCrawledFetchHealth(
 }
 
 type DirectoryProbe = Readonly<{
-  mode: 'cards' | 'legacy';
+  mode: 'cards' | 'legacy' | 'mixed';
   listings: ReadonlyMap<string, ProbedDirectoryListing>;
+  /** Listing URLs whose probe threw an unexpected exception under Scheme B (fall back to legacy mineListing). */
+  failedUrls: ReadonlySet<string>;
   /** Flag-off path over the responses already read; unread pages are fetched as usual. */
   replay: DirectoryDiscoveryProvider;
   hasCached: (url: string) => boolean;
@@ -452,7 +573,10 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     }
     const policyCheck = opts?.sourcePolicyCheck;
     if (!policyCheck) return this.emptyResult(['SOURCE_POLICY_CONTEXT_MISSING']);
-    const budgetMs = Math.max(0, Math.min(DIRECTORY_GROUP_TIMEOUT_MS,
+    const groupTimeoutMs = directoryMemberModelFallbackEnabled()
+      ? SCHEME_B_DIRECTORY_GROUP_TIMEOUT_MS
+      : DIRECTORY_GROUP_TIMEOUT_MS;
+    const budgetMs = Math.max(0, Math.min(groupTimeoutMs,
       (opts?.remainingQueryMs?.() ?? Infinity) - QUERY_RECEIPT_RESERVE_MS));
     const end = Date.now() + budgetMs;
     const deadline = directoryDeadline(budgetMs, 'DIRECTORY_GROUP_TIMEOUT', ctx.signal);
@@ -474,6 +598,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const skips: DirectorySkips = {};
     const isBlockedDomain = sourceDomainBlocklist(['propakasia.com', ...(opts?.blockedDomains ?? [])]);
     const useCardEvidence = directoryCardEvidenceEnabled();
+    const useModelFallback = directoryMemberModelFallbackEnabled();
     const pageReceipts = directoryPageReceiptsEnabled() || useCardEvidence ? [] as DirectoryPageReceipt[] : undefined;
     const receiptCards = new WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>();
     // Decoupled from receipt/card flags: per-domain technical circuit breaker and
@@ -529,24 +654,34 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const collectors: DiscoveryCompanyReceiptCollector[] = [];
     const extractionCalls: Array<Readonly<{ failureReason?: string }>> = [];
     const deferrals: RateLimitDeferrals = { requeued: {}, recovered: 0, dropped: 0 };
-    // Flag on: read every page first, DOM only. Cards are used only when no page of the
-    // query falls short; otherwise the whole query runs the flag-off path on the same responses.
+    // Flag on: read every page first, DOM only. When Scheme B fallback is off, cards are used
+    // only when no page falls short (all-or-nothing). When Scheme B fallback is on, each page
+    // decides independently: deterministic cards, Scheme B model fallback, or per-page degraded legacy.
     const probe = useCardEvidence && recordAttempt
       ? await this.probeListings(urls, selected, query, ctx, policyCheck, deferrals, window, isBlockedDomain,
-        recordAttempt, domainHealth, domainLock, b2bPageBudget, opts?.directoryCrawlDelayMs, receiptCards)
+        recordAttempt, domainHealth, domainLock, b2bPageBudget, opts?.directoryCrawlDelayMs, receiptCards,
+        useModelFallback)
       : undefined;
-    const cardMode = probe?.mode === 'cards';
+    const cardMode = probe?.mode === 'cards' || probe?.mode === 'mixed';
+    const mixedMode = probe?.mode === 'mixed';
+    const schemeBBudget = mixedMode ? new SchemeBQueryBudget() : undefined;
     const jobs = urls.map((url) => {
       const selection = selected.get(url);
+      const useMixedProbe = mixedMode && !probe.failedUrls.has(url);
+      const useCardProbe = !mixedMode && cardMode;
       return {
         url,
-        // Card mining reads no page, so it never waits on a rate limit: it settles on its first step.
-        pages: cardMode ? { next: async (): Promise<IteratorResult<RateLimitDeferralScope, MinedDirectoryListing>> => ({
+        // Card / mixed mining reads no page, so it never waits on a rate limit: it settles on its first step.
+        // Under Scheme B mixed mode, any URL whose probe threw falls back cleanly to legacy replay mineListing.
+        pages: useMixedProbe ? { next: async (): Promise<IteratorResult<RateLimitDeferralScope, MinedDirectoryListing>> => ({
+          done: true, value: await this.mineMixedProbedListing(probe.listings.get(url), query, ctx, denied, skips, window,
+            isBlockedDomain, recordAttempt!, selection?.reviewedEntry, receiptCards, domainHealth, schemeBBudget!) }) }
+          : useCardProbe ? { next: async (): Promise<IteratorResult<RateLimitDeferralScope, MinedDirectoryListing>> => ({
           done: true, value: await this.mineProbedCards(probe.listings.get(url), query, ctx, denied, skips, window, isBlockedDomain,
             recordAttempt!, selection?.reviewedEntry, receiptCards) }) }
           : (probe?.replay ?? this).mineListing(url, query, ctx, policyCheck, denied, deferrals, skips, window, isBlockedDomain,
             domainHealth, domainLock, b2bPageBudget, selection?.receipt, probe?.recordAttempt ?? recordAttempt, selection?.reviewedEntry,
-            opts?.directoryCrawlDelayMs, cardMode, receiptCards, probe?.replayedUrls, probe?.hasCached),
+            opts?.directoryCrawlDelayMs, mixedMode ? false : cardMode, receiptCards, probe?.replayedUrls, probe?.hasCached, mixedMode),
         result: undefined as MinedDirectoryListing | undefined,
       };
     });
@@ -570,7 +705,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         }
       }
     }
-    if (probe && !cardMode) probe.settle();
+    if (probe && (!cardMode || mixedMode)) probe.settle();
     for (const { result } of jobs) {
       if (result) {
         collectors.push(...result.collectors);
@@ -820,6 +955,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>,
     replayedUrls?: ReadonlySet<string>,
     hasCachedReplay?: (url: string) => boolean,
+    attachLegacyCardTrace = false,
   ): AsyncGenerator<RateLimitDeferralScope, MinedDirectoryListing> {
     const out: MinedDirectoryRecord[] = [];
     const collectors: DiscoveryCompanyReceiptCollector[] = [];
@@ -1098,6 +1234,11 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           if (stablePage) receipt.sourcePageSha256 = directorySourcePageDigest(stablePage);
           receipt.extractionMethod = deterministicListing ? 'deterministic' : 'model';
           if (listingEvidence) receipt.listingProjection = projectDirectoryListing(listingEvidence, receipt.extractionMethod);
+        } else if (attachLegacyCardTrace) {
+          const stablePage = stableSourcePageUrl(admittedPageUrl);
+          if (stablePage) receipt.sourcePageSha256 = directorySourcePageDigest(stablePage);
+          receipt.extractionMethod = 'model';
+          receipt.listingProjection = undefined;
         }
       }
       let extraction: DirectoryListExtraction;
@@ -1195,6 +1336,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
               method: deterministicListing ? 'deterministic' : 'model',
               pageOrdinal: receipt.ordinal,
               card: company.card,
+            } } : attachLegacyCardTrace && receipt ? { cardTrace: {
+              method: 'model',
+              pageOrdinal: receipt.ordinal,
             } } : {}),
           },
         });
@@ -1229,9 +1373,11 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     b2bPageBudget: B2bDirectoryPageBudget,
     directoryCrawlDelayMs?: (url: string) => number,
     receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>,
+    useModelFallback = false,
   ): Promise<DirectoryProbe> {
     const cache = new Map<string, CachedDirectoryResponse>();
     const replayedUrls = new Set<string>();
+    const failedUrls = new Set<string>();
     const shared = { failed: false };
     let probeFailed = false;
     // Every receipt the probe opened after a listing's first page, failed reads included, by page URL.
@@ -1244,7 +1390,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const jobs = urls.map(url => ({
       url,
       pages: this.probeListing(url, query, ctx, policyCheck, deferrals, window, isBlockedDomain, selected.get(url)?.receipt,
-        openAttempt, selected.get(url)?.reviewedEntry, directoryCrawlDelayMs, cache, shared, domainHealth, domainLock, b2bPageBudget, receiptCards),
+        openAttempt, selected.get(url)?.reviewedEntry, directoryCrawlDelayMs, cache, shared, domainHealth, domainLock,
+        b2bPageBudget, receiptCards, useModelFallback),
       result: undefined as ProbedDirectoryListing | undefined,
     }));
     const pending = [...jobs];
@@ -1259,7 +1406,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) window.signal.throwIfAborted();
         const job = batch[index]!;
         if (s.status === 'rejected') {
-          shared.failed = probeFailed = true;
+          if (!useModelFallback) shared.failed = true;
+          else failedUrls.add(job.url);
+          probeFailed = true;
           continue;
         }
         if (s.value.done) {
@@ -1273,8 +1422,21 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     }
     const listings = new Map(jobs.map(job => [job.url, job.result ?? { pages: [], policyBlocked: false, denied: [], skips: {} }]));
     const pages = [...listings.values()].flatMap(listing => listing.pages);
-    const mode = !probeFailed && pages.some(page => page.gate.page === 'pass') && !pages.some(page => page.gate.page === 'fail')
-      ? 'cards' : 'legacy';
+    let mode: 'cards' | 'legacy' | 'mixed';
+    if (useModelFallback) {
+      const hasModelFallbackPage = pages.some(page => page.route === 'model_fallback');
+      const hasDeterministicPage = pages.some(page => page.route === 'deterministic');
+      mode = pages.length === 0 && failedUrls.size > 0
+        ? 'legacy'
+        : hasModelFallbackPage || failedUrls.size > 0
+          ? 'mixed'
+          : !probeFailed && hasDeterministicPage
+            ? 'cards'
+            : 'mixed';
+    } else {
+      mode = !probeFailed && pages.some(page => page.gate.page === 'pass') && !pages.some(page => page.gate.page === 'fail')
+        ? 'cards' : 'legacy';
+    }
     for (const page of pages) page.receipt.cardGate = { query: mode, ...page.gate };
     // Later pages already have a receipt from the probe; the flag-off path reuses it.
     const reuse = new Map<string, DirectoryPageReceipt[]>();
@@ -1304,6 +1466,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     return {
       mode,
       listings,
+      failedUrls,
       replay: Object.create(this, { deps: { value: { ...this.deps, broker: replayBroker } } }) as DirectoryDiscoveryProvider,
       hasCached: (url: string) => cache.has(url),
       replayedUrls,
@@ -1327,6 +1490,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     domainLock: DomainRequestLock,
     b2bPageBudget: B2bDirectoryPageBudget,
     receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>,
+    useModelFallback = false,
   ): AsyncGenerator<RateLimitDeferralScope, ProbedDirectoryListing> {
     // Policy outcomes are recomputed by whichever path runs next; keep the probe's apart.
     const denied: string[] = [];
@@ -1366,6 +1530,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       const events: ObservedDirectoryEvent[] = [];
       let text: string;
       let listing: DirectoryListingEvidence | undefined;
+      let verbatimPage: DirectoryVerbatimPageResult | undefined;
       let admittedPageUrl: string;
       let observedFetch: DirectoryPageFetch | undefined;
       try {
@@ -1410,6 +1575,11 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
                   onListing: (evidence: DirectoryListingEvidence) => {
                     if (!pageDeadline.signal.aborted) listing = evidence;
                   },
+                  ...(useModelFallback ? {
+                    onVerbatimPage: (verbatim: DirectoryVerbatimPageResult) => {
+                      if (!pageDeadline.signal.aborted) verbatimPage = verbatim;
+                    },
+                  } : {}),
                   onRobots: decision => {
                     events.push(['robots', decision]);
                     if (!pageDeadline.signal.aborted) receipt.robots = decision;
@@ -1535,13 +1705,40 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       }
       visited.add(sourceUrl);
       const gate = directoryCardPageGate(listing, textLength);
-      pages.push({ sourceUrl, admittedPageUrl, listing, receipt, gate });
-      if (gate.page === 'fail') shared.failed = true;
-      if (gate.page !== 'pass') break;
-      cards += listing!.cards.length;
-      // Cards beyond the query limit are never selected; also stop paging if enrichment tripped the domain breaker.
-      pageUrl = !domainHealth.isDomainBlocked(sourceUrl) && cards < query.limit ? listing!.nextUrl ?? null : null;
-      page += 1;
+      if (useModelFallback) {
+        if (admittedPageUrl !== sourceUrl) visited.add(admittedPageUrl);
+        const decision = classifyDirectoryPageRoute({ gate, listing, verbatimPage });
+        pages.push({
+          sourceUrl,
+          admittedPageUrl,
+          listing,
+          verbatimPage,
+          cachedText: text,
+          route: decision.route,
+          ...(decision.route === 'model_fallback' ? { fallbackReason: decision.reason } : {}),
+          receipt,
+          gate,
+        });
+        if (decision.route === 'skip') break;
+        if (gate.page === 'pass') cards += listing!.cards.length;
+        // Cards beyond the query limit are never selected; also stop paging if enrichment tripped the domain breaker.
+        // For model_fallback pages (gate_fail / incomplete_cards / zero_detail), follow DOM nextUrl or markdown
+        // nextPageLink up to MAX_DIRECTORY_PAGINATION (3 pages) for pagination parity with flag-off mineListing.
+        const nextCandidate =
+          decision.route === 'deterministic'
+            ? listing!.nextUrl ?? null
+            : listing?.nextUrl ?? nextPageLink(text, admittedPageUrl, visited);
+        pageUrl = !domainHealth.isDomainBlocked(sourceUrl) && cards < query.limit ? nextCandidate : null;
+        page += 1;
+      } else {
+        pages.push({ sourceUrl, admittedPageUrl, listing, receipt, gate });
+        if (gate.page === 'fail') shared.failed = true;
+        if (gate.page !== 'pass') break;
+        cards += listing!.cards.length;
+        // Cards beyond the query limit are never selected; also stop paging if enrichment tripped the domain breaker.
+        pageUrl = !domainHealth.isDomainBlocked(sourceUrl) && cards < query.limit ? listing!.nextUrl ?? null : null;
+        page += 1;
+      }
     }
     if (retrying) deferrals.dropped += 1;
     return { pages, policyBlocked, denied, skips };
@@ -1767,6 +1964,814 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       extractionCalls: Object.freeze(extractionCalls),
       policyBlocked: probed?.policyBlocked ?? false,
     });
+  }
+
+  /**
+   * Flag on + Scheme B enabled (`DIRECTORY_MEMBER_MODEL_FALLBACK_ENABLED=1`):
+   * per-page mixed mining — deterministic cards for clean pages, chunked Scheme B
+   * verified model extraction (with reliable DOM rules-priority merge) for fallback
+   * pages, and lossless per-page legacy degradation on model timeout/error/empty.
+   */
+  private async mineMixedProbedListing(
+    probed: ProbedDirectoryListing | undefined,
+    query: CompanyDiscoveryQuery,
+    ctx: ExecutionContext,
+    denied: string[],
+    skips: DirectorySkips,
+    window: GroupWindow,
+    isBlockedDomain: IsBlockedDomain,
+    recordAttempt: (url: string, reviewedEntry?: string) => DirectoryPageReceipt,
+    reviewedEntry: string | undefined,
+    receiptCards: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]> | undefined,
+    domainHealth: SourceDomainHealthTracker,
+    schemeBBudget: SchemeBQueryBudget,
+  ): Promise<MinedDirectoryListing> {
+    const out: MinedDirectoryRecord[] = [];
+    const collectors: DiscoveryCompanyReceiptCollector[] = [];
+    const extractionCalls: Array<Readonly<{ failureReason?: string }>> = [];
+    denied.push(...probed?.denied ?? []);
+    for (const [code, count] of Object.entries(probed?.skips ?? {}) as [DirectorySkipCode, number][]) {
+      skips[code] = (skips[code] ?? 0) + count;
+    }
+
+    let stop = false;
+    for (const [pageIdx, probedPage] of (probed?.pages ?? []).entries()) {
+      const { receipt: physicalReceipt, route } = probedPage;
+      if (route === 'skip') continue;
+      if (stop || out.length >= query.limit) {
+        physicalReceipt.outcome = out.length >= query.limit ? 'filtered' : 'cancelled';
+        continue;
+      }
+      if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) {
+        window.signal.throwIfAborted();
+      }
+      if (window.remainingMs() <= MIN_EXTRACTION_WINDOW_MS || window.signal.aborted) {
+        physicalReceipt.outcome = 'budget';
+        countDirectorySkip(skips, 'DIRECTORY_GROUP_TIMEOUT');
+        break;
+      }
+
+      if (route === 'deterministic' && probedPage.listing) {
+        const single = await this.mineProbedCards(
+          {
+            pages: [probedPage],
+            policyBlocked: false,
+            denied: [],
+            skips: {},
+          },
+          { ...query, limit: Math.max(1, query.limit - out.length) },
+          ctx,
+          denied,
+          skips,
+          window,
+          isBlockedDomain,
+          recordAttempt,
+          reviewedEntry,
+          receiptCards,
+        );
+        out.push(...single.records);
+        collectors.push(...single.collectors);
+        extractionCalls.push(...single.extractionCalls);
+        if (physicalReceipt.memberCoverage?.truncated || out.length >= query.limit) {
+          stop = true;
+        }
+        continue;
+      }
+
+      // Scheme B model fallback page (gate_fail, incomplete_cards, or zero_detail_with_contact_signals)
+      const pageRes = await this.mineSchemeBModelPage({
+        probedPage,
+        pageIndex: pageIdx,
+        query,
+        remainingLimit: Math.max(1, query.limit - out.length),
+        ctx,
+        skips,
+        window,
+        isBlockedDomain,
+        recordAttempt,
+        reviewedEntry,
+        receiptCards,
+        domainHealth,
+        schemeBBudget,
+      });
+      out.push(...pageRes.records);
+      collectors.push(...pageRes.collectors);
+      extractionCalls.push(...pageRes.extractionCalls);
+      if (pageRes.stopQuery || pageRes.stopListing || out.length >= query.limit) {
+        stop = true;
+      }
+    }
+
+    return Object.freeze({
+      records: Object.freeze(out),
+      collectors: Object.freeze(collectors),
+      extractionCalls: Object.freeze(extractionCalls),
+      policyBlocked: probed?.policyBlocked ?? false,
+    });
+  }
+
+  private async mineSchemeBModelPage(args: {
+    readonly probedPage: ProbedDirectoryPage;
+    readonly pageIndex: number;
+    readonly query: CompanyDiscoveryQuery;
+    readonly remainingLimit: number;
+    readonly ctx: ExecutionContext;
+    readonly skips: DirectorySkips;
+    readonly window: GroupWindow;
+    readonly isBlockedDomain: IsBlockedDomain;
+    readonly recordAttempt: (url: string, reviewedEntry?: string) => DirectoryPageReceipt;
+    readonly reviewedEntry?: string;
+    readonly receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>;
+    readonly domainHealth: SourceDomainHealthTracker;
+    readonly schemeBBudget: SchemeBQueryBudget;
+  }): Promise<{
+    records: MinedDirectoryRecord[];
+    collectors: DiscoveryCompanyReceiptCollector[];
+    extractionCalls: Array<Readonly<{ failureReason?: string }>>;
+    stopQuery: boolean;
+    stopListing?: boolean;
+  }> {
+    const {
+      probedPage, pageIndex, query, remainingLimit, ctx, skips, window,
+      isBlockedDomain, recordAttempt, reviewedEntry, receiptCards, domainHealth, schemeBBudget,
+    } = args;
+    const { sourceUrl, admittedPageUrl, listing: domListing, verbatimPage, cachedText, receipt, gate } = probedPage;
+    const records: MinedDirectoryRecord[] = [];
+    const collectors: DiscoveryCompanyReceiptCollector[] = [];
+    const extractionCalls: Array<Readonly<{ failureReason?: string }>> = [];
+
+    if (probedPage.fallbackReason) {
+      receipt.modelFallbackReason = probedPage.fallbackReason;
+    }
+
+    const commitReliableDomOnDegrade = async (degradedFrom: DirectoryPageDegradedFrom) => {
+      receipt.degradedFrom = degradedFrom;
+      domainHealth.recordDegradedPage(admittedPageUrl);
+      if (!domListing) return;
+      const syntheticListing: DirectoryListingEvidence = { ...domListing, complete: true };
+      const syntheticPage: ProbedDirectoryPage = {
+        ...probedPage,
+        listing: syntheticListing,
+        gate: { ...gate, page: 'pass' },
+      };
+      const det = await this.mineProbedCards(
+        { pages: [syntheticPage], policyBlocked: false, denied: [], skips: {} },
+        { ...query, limit: remainingLimit },
+        ctx,
+        [],
+        skips,
+        window,
+        isBlockedDomain,
+        recordAttempt,
+        reviewedEntry,
+        receiptCards,
+      );
+      records.push(...det.records);
+      collectors.push(...det.collectors);
+      extractionCalls.push(...det.extractionCalls);
+    };
+
+    const degradeToLegacy = async (degradedFrom: DirectoryPageDegradedFrom) => {
+      const legacy = await this.degradeProbedPageToLegacy({
+        probedPage,
+        pageIndex,
+        degradedFrom,
+        query,
+        remainingLimit,
+        ctx,
+        skips,
+        window,
+        isBlockedDomain,
+        domainHealth,
+      });
+      records.push(...legacy.records);
+      collectors.push(...legacy.collectors);
+      extractionCalls.push(...legacy.extractionCalls);
+      return { stopQuery: legacy.stopQuery, stopListing: legacy.stopListing };
+    };
+
+    // Sub-case A: DOM was not inspected (e.g. PDF / replay without HTML)
+    if (!verbatimPage || verbatimPage.chunks.length === 0) {
+      const degraded = await degradeToLegacy('not_inspected');
+      return { records, collectors, extractionCalls, ...degraded };
+    }
+
+    // Sub-case B: Budget margin < 20s -> never dispatch heavy Scheme B extraction
+    if (window.remainingMs() < SCHEME_B_MIN_WINDOW_MS) {
+      if (areDomCardsReliable(domListing, gate)) {
+        await commitReliableDomOnDegrade('model_budget');
+        return { records, collectors, extractionCalls, stopQuery: false };
+      }
+      receipt.degradedFrom = 'model_budget';
+      receipt.outcome = 'budget';
+      domainHealth.recordDegradedPage(admittedPageUrl);
+      countDirectorySkip(skips, 'DIRECTORY_GROUP_TIMEOUT');
+      return { records, collectors, extractionCalls, stopQuery: true };
+    }
+
+    // Sub-case C: Enforce hard per-page (<= 8) and per-query (<= 16) chunk caps + token-estimated wave cost caps
+    const pageBoundedChunks = verbatimPage.chunks.slice(0, SCHEME_B_MAX_CHUNKS_PER_PAGE);
+    const reservedChunks = pageBoundedChunks.filter(() => schemeBBudget.tryReserveChunk());
+    if (reservedChunks.length === 0) {
+      const capReason: DirectoryPageDegradedFrom = schemeBBudget.costCapReached()
+        ? 'model_budget'
+        : 'model_chunk_cap';
+      if (areDomCardsReliable(domListing, gate)) {
+        await commitReliableDomOnDegrade(capReason);
+        return { records, collectors, extractionCalls, stopQuery: false };
+      }
+      const degraded = await degradeToLegacy(capReason);
+      return { records, collectors, extractionCalls, ...degraded };
+    }
+
+    // Dispatch reserved chunks in waves of <= 2 per page (query-wide concurrency <= 4).
+    // Checking page ($2) and query ($4) token-estimated spend before each wave prevents
+    // starting another wave after the cost ceiling is reached.
+    const chunkResults = new Array<DirectoryMembersChunkExtraction>(reservedChunks.length);
+    let pageSpentCostCents = 0;
+    for (let waveStart = 0; waveStart < reservedChunks.length; waveStart += SCHEME_B_PAGE_CHUNK_CONCURRENCY) {
+      const waveEnd = Math.min(reservedChunks.length, waveStart + SCHEME_B_PAGE_CHUNK_CONCURRENCY);
+      const waveIndexes: number[] = [];
+      for (let pos = waveStart; pos < waveEnd; pos += 1) {
+        if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) {
+          window.signal.throwIfAborted();
+        }
+        if (window.signal.aborted || window.remainingMs() <= MIN_EXTRACTION_WINDOW_MS) {
+          schemeBBudget.releaseUnusedChunk();
+          chunkResults[pos] = { data: null, failureReason: 'DIRECTORY_GROUP_TIMEOUT' };
+          continue;
+        }
+        if (pageSpentCostCents >= SCHEME_B_MAX_COST_CENTS_PER_PAGE || schemeBBudget.costCapReached()) {
+          schemeBBudget.releaseUnusedChunk();
+          chunkResults[pos] = { data: null, failureReason: 'SCHEME_B_COST_CAP' };
+          continue;
+        }
+        waveIndexes.push(pos);
+      }
+      if (waveIndexes.length === 0) continue;
+      await Promise.all(
+        waveIndexes.map(async (pos) => {
+          const chunk = reservedChunks[pos]!;
+          const extracted = await schemeBBudget.withSlot(window.signal, () =>
+            this.extractDirectoryMembers(admittedPageUrl, verbatimPage, chunk.index, ctx, window),
+          );
+          if (typeof extracted.costCents === 'number' && extracted.costCents > 0) {
+            pageSpentCostCents += extracted.costCents;
+            schemeBBudget.recordCostCents(extracted.costCents);
+          }
+          chunkResults[pos] = extracted;
+        }),
+      );
+    }
+
+    const chunkMembers: SchemeBChunkMember<DiscoveryCompanyReceiptCollector>[] = [];
+    const chunkSummaries = [];
+    const chunkRejections: { ordinal: number; clause: string }[] = [];
+    const failureReasons: string[] = [];
+    let successfulChunks = 0;
+    let firstSuccessfulCollector: DiscoveryCompanyReceiptCollector | undefined;
+    let anyChunkIsDirectory = false;
+    let anyChunkHasNextPage = false;
+    let hasNextPageSpecified = false;
+    let listKind: string | undefined;
+
+    for (const res of chunkResults) {
+      if (!res) continue;
+      if (res.collector) collectors.push(res.collector);
+      extractionCalls.push(res.failureReason === undefined ? {} : { failureReason: res.failureReason });
+      if (res.failureReason !== undefined) {
+        failureReasons.push(res.failureReason);
+        continue;
+      }
+      if (!res.data || !res.collector) {
+        failureReasons.push(MODEL_CALL_FAILED);
+        continue;
+      }
+      successfulChunks += 1;
+      firstSuccessfulCollector ??= res.collector;
+      if (res.data.is_directory) anyChunkIsDirectory = true;
+      if (typeof res.data.has_next_page === 'boolean') {
+        hasNextPageSpecified = true;
+        if (res.data.has_next_page) anyChunkHasNextPage = true;
+      }
+      if (!listKind && res.data.list_kind) listKind = res.data.list_kind;
+      chunkSummaries.push(verificationSummaryFromProjection(res.data));
+      for (const rej of res.data.card_rejections) {
+        chunkRejections.push({ ordinal: rej.ordinal, clause: rej.clause });
+      }
+      for (const member of res.data.members) {
+        chunkMembers.push({ member, collector: res.collector });
+      }
+    }
+
+    if (chunkSummaries.length > 0) {
+      receipt.modelVerification = mergeVerificationSummaries(chunkSummaries);
+    }
+
+    const domReliable = areDomCardsReliable(domListing, gate);
+
+    // Every chunk failed -> single-page degradation back to legacy extractList
+    if (successfulChunks === 0 || !firstSuccessfulCollector) {
+      const degradedReason = classifyModelFailureDegradation(failureReasons);
+      const degraded = await degradeToLegacy(degradedReason);
+      return { records, collectors, extractionCalls, ...degraded };
+    }
+
+    // All chunks succeeded and unanimously judged the page is NOT a directory (with 0 raw members)
+    const totalRawMembers = receipt.modelVerification?.rawMembers ?? 0;
+    if (!anyChunkIsDirectory && totalRawMembers === 0 && !domReliable) {
+      receipt.extractionMethod = 'model';
+      receipt.extractedCount = 0;
+      receipt.rejectedCount = 0;
+      receipt.selectedCount = 0;
+      receipt.outcome = 'not_directory';
+      return { records, collectors, extractionCalls, stopQuery: false, stopListing: true };
+    }
+
+    // 0 verified members on a contentful / link-bearing page without reliable DOM cards -> degrade to legacy
+    const hasMeaningfulContent =
+      anyChunkIsDirectory ||
+      totalRawMembers > 0 ||
+      (cachedText?.trim().length ?? 0) >= SCHEME_B_DEGRADED_LEGACY_MIN_TEXT ||
+      (domListing?.coverage.externalDomains ?? 0) > 0;
+    if (chunkMembers.length === 0 && !domReliable && hasMeaningfulContent) {
+      const degradedReason: DirectoryPageDegradedFrom =
+        failureReasons.length > 0 ? classifyModelFailureDegradation(failureReasons) : 'model_empty';
+      const degraded = await degradeToLegacy(degradedReason);
+      return { records, collectors, extractionCalls, ...degraded };
+    }
+
+    // Build merged Scheme B listing (rules priority for reliable DOM cards, full model replacement otherwise)
+    const sourceDomain = normalizeDomain(sourceUrl) ?? '';
+    const pageDigest = normalizeListingDigest(domListing, verbatimPage, admittedPageUrl);
+    const built = buildSchemeBVerifiedListing({
+      admittedPageUrl,
+      sourceDomain,
+      pageDigest,
+      chunkMembers,
+      fallbackCollector: firstSuccessfulCollector,
+      domListing,
+      domGate: gate,
+      verbatimPage,
+      isBlockedDomain,
+    });
+    const verifiedListing = built.listing;
+
+    // Optional libpostal hybrid address refinement BEFORE country sync & projection digest
+    const libpostalMode = directoryMemberContactAddressEnabled() ? resolveDirectoryAddressLibpostalMode() : 'off';
+    const libpostalPageDeadlineMs =
+      libpostalMode !== 'off'
+        ? Date.now() + Math.min(resolveLibpostalPageBudgetMs(), Math.max(0, window.remainingMs() - MIN_EXTRACTION_WINDOW_MS))
+        : 0;
+    if (libpostalMode !== 'off' && Date.now() < libpostalPageDeadlineMs && verifiedListing.cards.length > 0) {
+      try {
+        await refineDirectoryListingAddressesWithLibpostal(verifiedListing, {
+          mode: libpostalMode,
+          signal: window.signal,
+          deadlineMs: libpostalPageDeadlineMs,
+        });
+      } catch {
+        // Optional libpostal refinement must never fail the page; keep rule-parsed addresses.
+      }
+    }
+    finalizeSchemeBCardCountries(verifiedListing.cards);
+
+    receiptCards?.set(receipt, verifiedListing.cards);
+    const stablePage = stableSourcePageUrl(admittedPageUrl);
+    if (stablePage) receipt.sourcePageSha256 = directorySourcePageDigest(stablePage);
+    receipt.extractionMethod = 'model';
+    receipt.listingProjection = projectDirectoryListing(verifiedListing, 'model');
+
+    const allRejections = [
+      ...chunkRejections,
+      ...built.cardRejections,
+    ];
+    if (allRejections.length > 0) {
+      receipt.cardRejections = [...(receipt.cardRejections ?? []), ...allRejections];
+    }
+
+    const totalCards = built.entries.length;
+    const chunksTruncated =
+      verbatimPage.chunksTruncated ||
+      reservedChunks.length < verbatimPage.chunks.length ||
+      failureReasons.length > 0;
+    const coverage: NonNullable<DirectoryPageReceipt['memberCoverage']> = {
+      total: totalCards,
+      processedThrough: totalCards,
+      pendingFrom: null,
+      truncated: chunksTruncated,
+    };
+    receipt.memberCoverage = coverage;
+    receipt.extractedCount = totalCards;
+
+    if (totalCards === 0) {
+      receipt.rejectedCount = 0;
+      receipt.selectedCount = 0;
+      receipt.outcome = anyChunkIsDirectory ? 'extraction_empty' : 'not_directory';
+      return { records, collectors, extractionCalls, stopQuery: false, stopListing: true };
+    }
+
+    // Apply the same deterministic relevance & pilot selection as deterministic cards
+    const anchors = productSearchAnchors(query);
+    const sampledQuery = anchors.length > 0;
+    const candidates = built.entries.map((entry, idx) => ({
+      name: entry.card.name,
+      website: entry.card.websiteUrl,
+      detail_url: entry.card.detailUrl,
+      location: entry.card.country,
+      product_evidence: entry.card.businessText,
+      sales_role_evidence: entry.card.category,
+      card: entry.card,
+      collector: entry.collector,
+      ordinal: idx + 1,
+    }));
+
+    const selectedMembers: typeof candidates = [];
+    const pilotMembers = new Set<DirectoryMember>();
+    let pagePilotCount = 0;
+    let stoppedAt: number | undefined;
+    const remainingHasAnchor = (afterOrdinal: number) =>
+      sampledQuery &&
+      candidates.some(
+        (m) => m.ordinal > afterOrdinal && hasProductTerm(m.product_evidence ?? m.card.businessText ?? '', anchors),
+      );
+
+    for (const member of candidates) {
+      const single = selectDirectoryListingMembers([member], query, directoryCardMarkdown([member.card]), 1);
+      if (!single.members.length) continue;
+      const isPilot = sampledQuery && single.pilotMembers.has(member);
+      if (isPilot && pagePilotCount >= DIRECTORY_PILOT_LIMIT) {
+        if (!remainingHasAnchor(member.ordinal - 1)) {
+          stoppedAt = Math.max(1, member.ordinal - 1);
+          break;
+        }
+        continue;
+      }
+      selectedMembers.push(member);
+      if (isPilot) {
+        pilotMembers.add(member);
+        pagePilotCount += 1;
+      }
+      if (
+        selectedMembers.length >= remainingLimit ||
+        (pagePilotCount >= DIRECTORY_PILOT_LIMIT && !remainingHasAnchor(member.ordinal))
+      ) {
+        stoppedAt = member.ordinal;
+        break;
+      }
+    }
+
+    if (stoppedAt !== undefined) {
+      coverage.processedThrough = stoppedAt;
+      coverage.truncated = chunksTruncated || stoppedAt < totalCards;
+      coverage.pendingFrom = stoppedAt < totalCards ? stoppedAt + 1 : null;
+    }
+
+    receipt.selectedCount = selectedMembers.length;
+    receipt.rejectedCount = Math.max(0, receipt.extractedCount - selectedMembers.length);
+    receipt.outcome = selectedMembers.length > 0 ? 'deduplicated_or_limited' : 'filtered';
+
+    const chosenSet = new Set(selectedMembers);
+    for (const member of candidates) {
+      if (!chosenSet.has(member) && (stoppedAt === undefined || member.ordinal <= stoppedAt)) {
+        (receipt.cardRejections ??= []).push({
+          ordinal: member.ordinal,
+          cardKey: member.card.key,
+          clause: 'member.selection',
+        });
+      }
+    }
+
+    for (const company of selectedMembers) {
+      const mapped = mapDirectoryCardToRecord({
+        company,
+        listKind: listKind ?? 'directory',
+        pageUrl: admittedPageUrl,
+        sourceClass: query.sourceClass,
+        isBlockedDomain,
+      });
+      mapped.provenance!.contentHash = verifiedListing.pageDigest;
+      mapped.provenance!.parserVersion = DIRECTORY_LISTING_MODEL_VERIFIED_PARSER_VERSION;
+      records.push({
+        record: mapped,
+        collector: {
+          receipt: company.collector,
+          directoryPilot: pilotMembers.has(company),
+          pageReceipt: receipt,
+          cardTrace: {
+            method: 'model',
+            pageOrdinal: receipt.ordinal,
+            card: company.card,
+          },
+        },
+      });
+    }
+
+    this.log(
+      `✓ directory page (scheme-b): +${selectedMembers.length} companies, directory_pilot=${pilotMembers.size} ` +
+        `(verified ${totalCards}, chunks ${successfulChunks}/${reservedChunks.length}, page ${pageIndex + 1})`,
+    );
+
+    const stopListing =
+      !chunksTruncated &&
+      hasNextPageSpecified &&
+      !anyChunkHasNextPage &&
+      !domListing?.nextUrl;
+    return { records, collectors, extractionCalls, stopQuery: false, ...(stopListing ? { stopListing: true } : {}) };
+  }
+
+  /**
+   * Single-page degradation back to legacy `discovery.extract_list` using the already-fetched
+   * in-memory text (zero extra HTTP requests). Leaves sibling pages in the same query untouched
+   * and guarantees `listingProjection = undefined` + `card = undefined` so SQL mixed-evidence
+   * ACK accepts `directory/v1` records with domains.
+   */
+  private async degradeProbedPageToLegacy(args: {
+    readonly probedPage: ProbedDirectoryPage;
+    readonly pageIndex: number;
+    readonly degradedFrom: DirectoryPageDegradedFrom;
+    readonly query: CompanyDiscoveryQuery;
+    readonly remainingLimit: number;
+    readonly ctx: ExecutionContext;
+    readonly skips: DirectorySkips;
+    readonly window: GroupWindow;
+    readonly isBlockedDomain: IsBlockedDomain;
+    readonly domainHealth: SourceDomainHealthTracker;
+  }): Promise<{
+    records: MinedDirectoryRecord[];
+    collectors: DiscoveryCompanyReceiptCollector[];
+    extractionCalls: Array<Readonly<{ failureReason?: string }>>;
+    stopQuery: boolean;
+    stopListing?: boolean;
+  }> {
+    const {
+      probedPage, pageIndex, degradedFrom, query, remainingLimit, ctx, skips,
+      window, isBlockedDomain, domainHealth,
+    } = args;
+    const { sourceUrl, admittedPageUrl, cachedText, receipt } = probedPage;
+    const records: MinedDirectoryRecord[] = [];
+    const collectors: DiscoveryCompanyReceiptCollector[] = [];
+    const extractionCalls: Array<Readonly<{ failureReason?: string }>> = [];
+
+    receipt.degradedFrom = degradedFrom;
+    receipt.listingProjection = undefined;
+    domainHealth.recordDegradedPage(admittedPageUrl);
+
+    const text = (cachedText ?? '').slice(0, 60_000);
+    if (text.trim().length < 200) {
+      receipt.outcome = 'thin';
+      return { records, collectors, extractionCalls, stopQuery: false };
+    }
+    if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) {
+      window.signal.throwIfAborted();
+    }
+    if (window.remainingMs() <= MIN_EXTRACTION_WINDOW_MS || window.signal.aborted) {
+      receipt.outcome = 'budget';
+      countDirectorySkip(skips, 'DIRECTORY_GROUP_TIMEOUT');
+      return { records, collectors, extractionCalls, stopQuery: true };
+    }
+
+    const stablePage = stableSourcePageUrl(admittedPageUrl);
+    if (stablePage) receipt.sourcePageSha256 = directorySourcePageDigest(stablePage);
+    receipt.extractionMethod = 'model';
+    receipt.outcome = 'extraction_failed';
+
+    let extraction: DirectoryListExtraction;
+    try {
+      extraction = await this.extractList(sourceUrl, text, query, ctx, true);
+    } catch (error) {
+      if (window.signal.aborted) receipt.outcome = 'cancelled';
+      throw error;
+    }
+    if (extraction.collector) collectors.push(extraction.collector);
+    if (extraction.failureReason === 'DIRECTORY_GROUP_TIMEOUT') {
+      receipt.outcome = 'budget';
+      countDirectorySkip(skips, 'DIRECTORY_GROUP_TIMEOUT');
+      return { records, collectors, extractionCalls, stopQuery: true };
+    }
+    extractionCalls.push(
+      extraction.failureReason === undefined ? {} : { failureReason: extraction.failureReason },
+    );
+
+    const extracted = extraction.data;
+    receipt.extractedCount = extracted?.companies?.length ?? 0;
+    if (!extracted?.is_directory || !extracted.companies?.length) {
+      if (extracted) {
+        receipt.outcome = extracted.is_directory ? 'extraction_empty' : 'not_directory';
+        receipt.rejectedCount = receipt.extractedCount;
+      }
+      return { records, collectors, extractionCalls, stopQuery: false, stopListing: true };
+    }
+
+    const sourceDomain = normalizeDomain(sourceUrl) ?? '';
+    const memberWebsite = directoryMemberWebsites(
+      text,
+      sourceDomain,
+      extracted.companies.map((member) => member.name),
+    );
+    const cleanMembers = extracted.companies.flatMap((member, index) => {
+      const name = cleanDirectoryCompanyName(member.name);
+      const website = name ? memberWebsite(name, member.website) : undefined;
+      const domain = website;
+      const rejected = !name
+        ? 'name.company'
+        : isBlockedDomain(domain)
+          ? 'website.allowed_domain'
+          : isDirectoryNoiseEntry({ name, domain, sourceDirectoryDomain: sourceDomain })
+            ? 'member.company'
+            : undefined;
+      if (rejected || !name) {
+        if (rejected) {
+          (receipt.cardRejections ??= []).push({ ordinal: index + 1, clause: rejected });
+        }
+        return [];
+      }
+      return [{ ...member, name, website: website ?? undefined, detail_url: undefined, ordinal: index + 1 }];
+    });
+
+    const selection = selectDirectoryListingMembers(cleanMembers, query, text);
+    const boundedSelection = selection.members.slice(0, remainingLimit);
+    receipt.selectedCount = boundedSelection.length;
+    receipt.rejectedCount = Math.max(0, receipt.extractedCount - boundedSelection.length);
+    receipt.outcome = boundedSelection.length > 0 ? 'deduplicated_or_limited' : 'filtered';
+
+    const selectedSet = new Set(boundedSelection);
+    for (const member of cleanMembers) {
+      if (!selectedSet.has(member)) {
+        (receipt.cardRejections ??= []).push({ ordinal: member.ordinal, clause: 'member.selection' });
+      }
+    }
+
+    for (const company of boundedSelection) {
+      const mapped = mapDirectoryCompanyToRecord({
+        company,
+        listKind: extracted.list_kind,
+        pageUrl: admittedPageUrl,
+        sourceClass: query.sourceClass,
+        isBlockedDomain,
+      });
+      records.push({
+        record: mapped,
+        collector: {
+          receipt: extraction.collector,
+          directoryPilot: selection.pilotMembers.has(company),
+          pageReceipt: receipt,
+          cardTrace: {
+            method: 'model',
+            pageOrdinal: receipt.ordinal,
+          },
+        },
+      });
+    }
+
+    this.log(
+      `✓ directory page (degraded=${degradedFrom}): +${boundedSelection.length} companies, ` +
+        `directory_pilot=${selection.pilotMembers.size} (raw ${extracted.companies.length}, page ${pageIndex + 1})`,
+    );
+    const stopListing = !extracted.has_next_page || !selection.expand;
+    return { records, collectors, extractionCalls, stopQuery: false, ...(stopListing ? { stopListing: true } : {}) };
+  }
+
+  /**
+   * Call `discovery.extract_directory_members` on one verbatim chunk with S-6 verified-only
+   * durable projection (`buildVerifiedDirectoryMembersModelResult` runs BEFORE durable projection).
+   */
+  private async extractDirectoryMembers(
+    pageUrl: string,
+    verbatimPage: DirectoryVerbatimPageResult,
+    chunkIndex: number,
+    ctx: ExecutionContext,
+    window: GroupWindow,
+  ): Promise<DirectoryMembersChunkExtraction> {
+    const chunk = verbatimPage.chunks[chunkIndex];
+    if (!chunk) {
+      return Object.freeze({ data: null, failureReason: MODEL_CALL_FAILED });
+    }
+    const contract = getTask(DIRECTORY_MEMBERS_EXTRACT_TASK_ID);
+    const collector = createDiscoveryCompanyReceiptCollector({
+      providerKey: 'directory',
+      producerId: DIRECTORY_MEMBERS_EXTRACT_TASK_ID,
+      parentOnDurableReceipt: ctx.onDurableReceipt,
+    });
+    collector.markExpectedInvocation();
+    const chunkTimeoutMs = Math.min(
+      contract?.timeoutMs ?? 290_000,
+      Math.max(1_000, window.remainingMs()),
+    );
+    const chunkDeadline = directoryDeadline(chunkTimeoutMs, 'DIRECTORY_PAGE_TIMEOUT', window.signal);
+    const chunkCardSpans = mapCardSpansForChunk(verbatimPage.cardSpans, chunk);
+    try {
+      const result: RuntimeStructuredModelResult<VerifiedDirectoryMembersProjectionData> =
+        await executeStructuredTaskWithRuntime<VerifiedDirectoryMembersProjectionData>(
+          this.deps.gateway,
+          {
+            task: contract?.id ?? DIRECTORY_MEMBERS_EXTRACT_TASK_ID,
+            prompt: buildDirectoryMembersExtractionPrompt({
+              pageUrl,
+              chunkText: chunk.text,
+              chunkIndex: chunk.index,
+              chunkCount: verbatimPage.chunks.length,
+            }),
+            system: withUntrustedWebContentGuard(contract?.description),
+            model: contract?.model,
+            reasoningEffort: contract?.reasoningEffort,
+            signal: chunkDeadline.signal,
+            schema: contract?.outputSchema ?? DIRECTORY_MEMBERS_EXTRACT_OUTPUT_SCHEMA,
+            transformOutput: (rawResult) =>
+              buildVerifiedDirectoryMembersModelResult(
+                rawResult as ModelResult<RawDirectoryModelResponse>,
+                {
+                  pageUrl,
+                  verbatimText: chunk.text,
+                  headingSentinels: chunk.headingSentinels,
+                  cardSpans: chunkCardSpans,
+                  secretariat: verbatimPage.secretariat,
+                  catalogSingleCountry: verbatimPage.catalogSingleCountry,
+                  pageLangHint: verbatimPage.pageLangHint,
+                  pageTldCountryHint: verbatimPage.pageTldCountryHint,
+                },
+              ).modelResult,
+            isTransformedOutput: isVerifiedDirectoryMembersProjectionData,
+          },
+          {
+            ...ctx,
+            durableResultSchema: DIRECTORY_MEMBERS_EXTRACT_PROJECTION_SCHEMA,
+            onDurableReceipt: collector.onDurableReceipt,
+          },
+          { telemetry: this.deps.runtimeTelemetry },
+        );
+      const costCents = estimateSchemeBChunkCostCents({
+        usage: result.usage,
+        model: result.model ?? contract?.model,
+        callCount: result.callCount,
+      });
+      return Object.freeze({ data: result.data, collector, costCents });
+    } catch (err) {
+      const unwrappedErr = unwrapModelExecutionError(err);
+      const failedCostCents =
+        unwrappedErr instanceof ProviderOutputError
+          ? estimateSchemeBChunkCostCents({
+              usage: unwrappedErr.usage,
+              model: unwrappedErr.model ?? contract?.model,
+              callCount: unwrappedErr.callCount,
+            })
+          : undefined;
+      if (
+        chunkDeadline.signal.aborted &&
+        !(window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline))
+      ) {
+        collector.markInvocationFailed();
+        const code = window.signal.aborted ? 'DIRECTORY_GROUP_TIMEOUT' : 'DIRECTORY_PAGE_TIMEOUT';
+        return Object.freeze({
+          data: null,
+          collector,
+          failureReason: code,
+          ...(failedCostCents !== undefined ? { costCents: failedCostCents } : {}),
+        });
+      }
+      if (window.signal.aborted && !(window.signal.reason instanceof DirectoryDeadline)) {
+        throw err;
+      }
+      const settledReason = settledModelFailureReason(err);
+      const definiteFailure = definiteModelFailureCode(err);
+      const isTimeoutErr =
+        err instanceof Error &&
+        (err.name === 'TimeoutError' || /timeout/iu.test(err.name));
+      const directoryPageUnresolvedReason =
+        err instanceof ProviderOutputUnresolvedError &&
+        Object.getPrototypeOf(err) === ProviderOutputUnresolvedError.prototype &&
+        (err.cause === undefined || !isExecutionControlError(err.cause))
+          ? err.reasonCode
+          : undefined;
+      if (
+        collector.isForwardingFailure(err) ||
+        isDiscoveryCompanyLineageInvalid(err) ||
+        (settledReason === undefined &&
+          definiteFailure === undefined &&
+          !isTimeoutErr &&
+          directoryPageUnresolvedReason === undefined &&
+          isExecutionControlError(err))
+      ) {
+        throw err;
+      }
+      if (settledReason !== undefined || definiteFailure !== undefined || isTimeoutErr) {
+        collector.markInvocationFailed();
+      }
+      this.log(`extract_directory_members failed (chunk=${chunkIndex})`);
+      return Object.freeze({
+        data: null,
+        collector,
+        ...(failedCostCents !== undefined ? { costCents: failedCostCents } : {}),
+        failureReason:
+          settledReason ??
+          (isTimeoutErr ? 'MODEL_ATTEMPT_TIMEOUT' : undefined) ??
+          definiteFailure ??
+          directoryPageUnresolvedReason ??
+          MODEL_CALL_FAILED,
+      });
+    } finally {
+      chunkDeadline.close();
+    }
   }
 
   private async extractList(

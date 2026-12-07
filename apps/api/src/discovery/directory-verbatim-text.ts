@@ -10,8 +10,9 @@
  *    before stripping top-level header/footer/nav and cookie banners;
  * 3. Expands external links, `mailto:`, and `tel:` into explicit verbatim text
  *    while preserving block-level line breaks and table structure;
- * 4. Emits structural heading sentinels and block-boundary chunks (`<= 20,000`
- *    chars, max 4 chunks) with linear time complexity and strict size bounds.
+ * 4. Emits structural heading sentinels and block-boundary chunks (`<= 10,000`
+ *    chars, `<= 25` estimated members, max 8 chunks) with linear time complexity
+ *    and strict size bounds.
  */
 
 import { parseHTML } from 'linkedom';
@@ -45,9 +46,9 @@ import { normalizeDomain } from './identity';
 
 export const DEFAULT_VERBATIM_MAX_HTML_CHARS = 5_000_000;
 export const DEFAULT_VERBATIM_MAX_CHARS = 240_000;
-export const DEFAULT_VERBATIM_MAX_CHUNK_CHARS = 20_000;
-export const DEFAULT_VERBATIM_MAX_CHUNKS = 4;
-export const DEFAULT_VERBATIM_MAX_ESTIMATED_MEMBERS_PER_CHUNK = 50;
+export const DEFAULT_VERBATIM_MAX_CHUNK_CHARS = 10_000;
+export const DEFAULT_VERBATIM_MAX_CHUNKS = 8;
+export const DEFAULT_VERBATIM_MAX_ESTIMATED_MEMBERS_PER_CHUNK = 25;
 export const DEFAULT_VERBATIM_MAX_DOM_NODES = 120_000;
 export const DEFAULT_VERBATIM_MAX_DEPTH = 80;
 
@@ -223,6 +224,39 @@ const NAME_CLASS_HINT_RE =
 
 const GENERIC_IMAGE_ALT_RE =
   /^(?:logo|icon|image|img|photo|picture|pic|avatar|banner|thumbnail|website|web|site|homepage|url|email|e-?mail|mail|phone|tel|telephone|fax|call|link|external|arrow|chevron|close|menu|search|facebook|linkedin|twitter|instagram|youtube|whatsapp|xing|tiktok|pinterest|globe|map|location|pin|marker|download|pdf|print|share|home|next|prev|previous|more|details|info)$/iu;
+
+const SEMANTIC_FAX_ICON_RE =
+  /(?:^|[\s_\-/])(?:telefax|facsimile|faks|fax)(?:$|[\s_\-/.0-9])/iu;
+const SEMANTIC_TEL_ICON_RE =
+  /(?:^|[\s_\-/])(?:tel(?:ephone|efon)?|phone|call|mobile)(?:$|[\s_\-/.0-9])/iu;
+const TRAILING_FAX_LABEL_RE =
+  /(?:fax|telefax|faks|t[ée]l[ée]copie|facs[íi]mil|belgege[çc]er|ファックス|팩스|传真)\s*[:：-]?\s*$/iu;
+
+/**
+ * Detect empty icon / image / SVG elements whose attributes unambiguously denote a fax icon
+ * (e.g. `<i class="icon-fax"></i>`, `<i class="fa fa-fax"></i>`, `<img alt="Fax">`,
+ * `<svg aria-label="Fax">`), while rejecting combined tel+fax icons.
+ */
+function isSemanticFaxIconElement(el: Element): boolean {
+  const tag = el.localName;
+  if (tag !== 'i' && tag !== 'span' && tag !== 'svg' && tag !== 'img' && tag !== 'em') {
+    return false;
+  }
+  if (tag !== 'img' && (el.textContent ?? '').trim().length > 0) {
+    return false;
+  }
+  const attrs = [
+    el.getAttribute('class') ?? '',
+    el.getAttribute('aria-label') ?? '',
+    el.getAttribute('title') ?? '',
+    el.getAttribute('data-icon') ?? '',
+    tag === 'img' ? (el.getAttribute('alt') ?? '') : '',
+    tag === 'img' ? ((el.getAttribute('src') ?? '').split('/').pop() ?? '') : '',
+  ].filter(Boolean);
+  if (attrs.length === 0) return false;
+  const combined = attrs.join(' ');
+  return SEMANTIC_FAX_ICON_RE.test(combined) && !SEMANTIC_TEL_ICON_RE.test(combined);
+}
 
 const PHONE_LABEL_SCAN_RE =
   /(?:tel\.?(?:ephone|efon|efone)?|phone|telefon|t[ée]l\.?|tlf\.?|puh\.?|fone)\s*[:.]?\s*(\+?[\d ()\-./]{7,26}\d)/giu;
@@ -1301,8 +1335,16 @@ class VerbatimLineBuilder {
         return;
       }
       if (tag === 'img') {
+        if (isSemanticFaxIconElement(el)) {
+          parts.push(' Fax: ');
+          return;
+        }
         const alt = cleanUsefulImageAlt(el);
         if (alt && !hasUsefulTextNode(root)) parts.push(` ${alt} `);
+        return;
+      }
+      if (isSemanticFaxIconElement(el)) {
+        parts.push(' Fax: ');
         return;
       }
       if (tag === 'a') {
@@ -1568,11 +1610,22 @@ class VerbatimLineBuilder {
     }
 
     if (tag === 'img') {
+      if (isSemanticFaxIconElement(el)) {
+        const tail = this.currentParts.slice(-3).join('');
+        if (!TRAILING_FAX_LABEL_RE.test(tail)) this.pushText(' Fax: ');
+        return;
+      }
       const parent = el.parentElement;
       if (parent && (HEADING_TAGS.has(parent.localName) || hasNameClassHint(parent)) && !hasUsefulTextNode(parent)) {
         const alt = cleanUsefulImageAlt(el);
         if (alt) this.pushText(` ${alt} `);
       }
+      return;
+    }
+
+    if (isSemanticFaxIconElement(el)) {
+      const tail = this.currentParts.slice(-3).join('');
+      if (!TRAILING_FAX_LABEL_RE.test(tail)) this.pushText(' Fax: ');
       return;
     }
 
@@ -1744,6 +1797,54 @@ function buildCardSpansAndSentinels(lines: readonly BuiltLine[]): {
   return { cardSpans, headingSentinels: sentinels };
 }
 
+function collectMemberStartOffsets(
+  allSentinels: readonly DirectoryHeadingSentinel[],
+  fullText: string,
+): ReadonlySet<number> {
+  // Repeating identical non-card heading_tag text (e.g. `<h4>Address</h4>`, `<h4>Website</h4>`
+  // repeated across every member card) are structural field labels, not distinct members.
+  const nonCardHeadingFreq = new Map<string, number>();
+  for (const s of allSentinels) {
+    if (s.cardId === undefined && s.source === 'heading_tag') {
+      const key = s.text.trim().toLowerCase();
+      if (key) nonCardHeadingFreq.set(key, (nonCardHeadingFreq.get(key) ?? 0) + 1);
+    }
+  }
+
+  const starts = new Set<number>();
+  const seenCardIds = new Set<number>();
+  let prevNonCardStart = -1;
+  let prevNonCardKey = '';
+
+  for (const s of allSentinels) {
+    if (s.cardId !== undefined) {
+      if (seenCardIds.has(s.cardId)) continue;
+      seenCardIds.add(s.cardId);
+      starts.add(s.lineStart);
+      continue;
+    }
+    const key = s.text.trim().toLowerCase();
+    if (s.source === 'heading_tag' && (nonCardHeadingFreq.get(key) ?? 0) >= 3) {
+      continue;
+    }
+    // Collapse immediately duplicated company headings (e.g. card header + modal title back-to-back)
+    if (
+      prevNonCardStart >= 0 &&
+      key &&
+      key === prevNonCardKey &&
+      s.lineStart - prevNonCardStart <= s.text.length + 4 &&
+      fullText.slice(prevNonCardStart, s.lineStart).trim().toLowerCase() === key
+    ) {
+      continue;
+    }
+    starts.add(s.lineStart);
+    prevNonCardStart = s.lineStart;
+    prevNonCardKey = key;
+  }
+
+  return starts;
+}
+
 function splitLinesIntoChunks(
   lines: readonly BuiltLine[],
   allSentinels: readonly DirectoryHeadingSentinel[],
@@ -1768,8 +1869,8 @@ function splitLinesIntoChunks(
     };
   }
 
-  const totalSentinels = allSentinels.length;
-  if (fullText.length <= maxChunkChars && totalSentinels <= maxMembersPerChunk) {
+  const memberStartOffsets = collectMemberStartOffsets(allSentinels, fullText);
+  if (fullText.length <= maxChunkChars && memberStartOffsets.size <= maxMembersPerChunk) {
     return {
       chunks: [
         {
@@ -1802,30 +1903,44 @@ function splitLinesIntoChunks(
     const bodyStartOffset = firstLine.startOffset;
 
     let endLineIdx = lineIdx;
-    let lastSafeCut = -1;
-    let sentinelsInChunk = 0;
+    let lastMemberCut = -1;
+    let lastUnitCut = -1;
+    let membersInChunk = 0;
+    let stoppedOnMemberCap = false;
 
     while (endLineIdx < lines.length) {
       const candidate = lines[endLineIdx]!;
       const nextBodyLen = candidate.endOffset - bodyStartOffset;
       const isHeading = candidate.headingSource !== undefined;
-
-      if (endLineIdx > lineIdx && (candidate.isUnitBoundary || isHeading)) {
-        lastSafeCut = endLineIdx;
-      }
+      const isMemberStart = memberStartOffsets.has(candidate.startOffset);
 
       if (endLineIdx > lineIdx) {
+        if (isMemberStart) lastMemberCut = endLineIdx;
+        if (candidate.isUnitBoundary || isHeading || isMemberStart) lastUnitCut = endLineIdx;
+
         if (nextBodyLen > bodyBudget) break;
-        if (isHeading && sentinelsInChunk >= maxMembersPerChunk) break;
+        if (isMemberStart && membersInChunk >= maxMembersPerChunk) {
+          stoppedOnMemberCap = true;
+          break;
+        }
       }
 
-      if (isHeading) sentinelsInChunk += 1;
+      if (isMemberStart) membersInChunk += 1;
       endLineIdx += 1;
     }
 
-    // Prefer cutting cleanly right before a member/row boundary when splitting mid-page
-    if (endLineIdx < lines.length && lastSafeCut > lineIdx) {
-      endLineIdx = lastSafeCut;
+    // Prefer cutting cleanly right before a member start when splitting mid-page;
+    // on sentinel-sparse pages where the previous member heading is far back (<50% budget),
+    // fall back to the nearest block/unit boundary so chunk capacity is not wasted.
+    if (endLineIdx < lines.length && !stoppedOnMemberCap) {
+      if (
+        lastMemberCut > lineIdx &&
+        lines[lastMemberCut - 1]!.endOffset - bodyStartOffset >= bodyBudget * 0.5
+      ) {
+        endLineIdx = lastMemberCut;
+      } else if (lastUnitCut > lineIdx) {
+        endLineIdx = lastUnitCut;
+      }
     }
     if (endLineIdx === lineIdx) {
       endLineIdx = lineIdx + 1;

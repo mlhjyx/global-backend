@@ -517,6 +517,14 @@ export async function executeStructuredTaskWithRuntime<Output>(
     cachePolicy: { mode: "disabled" },
     retryPolicy: { transportMaxAttempts: 1, contentRepairMaxAttempts: 0 },
     validateOutput: (_taskInput, output) => {
+      if (input.transformOutput) {
+        if (input.isTransformedOutput && !input.isTransformedOutput(output)) {
+          const message = "output invalid: transformed output gate rejected";
+          if (hedge || skipPrimaryRepair) throw new InvalidRuntimeAnswer(message);
+          throw new Error(message);
+        }
+        return;
+      }
       const validation = checkAgainstSchema(input.schema, output);
       if (!validation.valid) {
         const message = `output invalid: ${(validation.errors ?? []).join("; ")}`;

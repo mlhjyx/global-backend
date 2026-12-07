@@ -43,6 +43,9 @@ export type SourceDomainHealthLedgerEntry = {
   readonly policyDenied: number;
   readonly companies: number;
   readonly contacts: number;
+  /** Present when Scheme B degraded one or more pages on this domain back to the legacy path. */
+  readonly degradedPages?: number;
+  readonly degradedPageRate?: number;
 };
 
 export interface SourceDomainAttemptOutcome {
@@ -66,6 +69,7 @@ interface MutableDomainBucket {
   policyDenied: number;
   companies: number;
   contacts: number;
+  degradedPages: number;
 }
 
 function emptyBucket(): MutableDomainBucket {
@@ -84,7 +88,13 @@ function emptyBucket(): MutableDomainBucket {
     policyDenied: 0,
     companies: 0,
     contacts: 0,
+    degradedPages: 0,
   };
+}
+
+function roundRate4(numerator: number, denominator: number): number {
+  if (denominator <= 0 || numerator <= 0) return 0;
+  return Math.round(Math.min(1, numerator / denominator) * 10_000) / 10_000;
 }
 
 function toEntry(domain: string, bucket: MutableDomainBucket): SourceDomainHealthLedgerEntry {
@@ -106,6 +116,12 @@ function toEntry(domain: string, bucket: MutableDomainBucket): SourceDomainHealt
     policyDenied: bucket.policyDenied,
     companies: bucket.companies,
     contacts: bucket.contacts,
+    ...(bucket.degradedPages > 0
+      ? {
+          degradedPages: bucket.degradedPages,
+          degradedPageRate: roundRate4(bucket.degradedPages, Math.max(bucket.attempts, bucket.degradedPages)),
+        }
+      : {}),
   };
 }
 
@@ -430,6 +446,14 @@ export class SourceDomainHealthTracker {
     bucket.contacts += contacts;
   }
 
+  /** Record one Scheme B page degradation back to the legacy path on this domain. */
+  recordDegradedPage(urlOrDomain: string | null | undefined): void {
+    const domain = normalizeHealthDomain(urlOrDomain);
+    if (!domain) return;
+    const bucket = this.bucketFor(domain);
+    bucket.degradedPages += 1;
+  }
+
   hasData(): boolean {
     return this.buckets.size > 0;
   }
@@ -455,7 +479,10 @@ export class SourceDomainHealthTracker {
  */
 export function aggregateDirectoryReceiptHealth(
   attempts: ReadonlyArray<
-    Pick<DirectoryPageReceipt, 'url' | 'canonicalUrl' | 'fetch' | 'robots' | 'returnedCount' | 'extractedCount' | 'health'>
+    Pick<
+      DirectoryPageReceipt,
+      'url' | 'canonicalUrl' | 'fetch' | 'robots' | 'returnedCount' | 'extractedCount' | 'health' | 'degradedFrom'
+    >
   >,
 ): SourceDomainHealthLedgerEntry[] {
   const tracker = new SourceDomainHealthTracker();
@@ -474,6 +501,9 @@ export function aggregateDirectoryReceiptHealth(
     const companies = row.returnedCount > 0 ? row.returnedCount : row.health?.cardCount ?? row.extractedCount;
     const contacts = row.health?.namedContactCount ?? 0;
     tracker.recordAttempt(url, outcome, { companies, contacts });
+    if (row.degradedFrom ?? row.health?.degradedFrom) {
+      tracker.recordDegradedPage(url);
+    }
   }
   return tracker.summarize();
 }

@@ -71,6 +71,9 @@ export function resolveCrossChannelFallbackModels(
 ): readonly string[] {
   const primary = (requestedModel ?? '').trim();
   if (!primary || !isCrossChannelFallbackEnabled(env)) return [];
+  // PR-B3: discovery.extract_directory_members stays on gpt-6.2-sol only (no Claude fallback
+  // until Anthropic output_config.format structured-output migration lands in a follow-up PR).
+  if (taskId === 'discovery.extract_directory_members') return [];
 
   const custom = parseEnvFallbackMap(env[MODEL_CROSS_CHANNEL_FALLBACKS_JSON_ENV]);
   const rawList = custom?.[primary] ?? DEFAULT_CROSS_CHANNEL_FALLBACKS[primary] ?? [];
