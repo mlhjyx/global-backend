@@ -151,6 +151,14 @@ function extractDatasourceUrlFromPrisma(
   return envUrl || null;
 }
 
+function isTransactionPooledDatabaseUrl(rawUrl: string): boolean {
+  try {
+    return new URL(rawUrl).searchParams.get('pgbouncer')?.toLowerCase() === 'true';
+  } catch {
+    return false;
+  }
+}
+
 function buildSingleConnectionLockUrl(rawUrl: string): string {
   const parsed = new URL(rawUrl);
   parsed.searchParams.set('connection_limit', '1');
@@ -202,6 +210,13 @@ async function acquireReverifySingleFlightLock(
         inProcessReverifyLocks.delete(lockKey);
       },
     };
+  }
+
+  // 会话级 advisory lock 在 PgBouncer 事务池（pgbouncer=true）下不可靠：加锁与解锁可能落在不同后端，
+  // 锁会泄漏或失效。此时拒绝执行（fail closed），宁可本轮不跑也不在无锁状态下付费外呼。
+  if (isTransactionPooledDatabaseUrl(baseUrl)) {
+    inProcessReverifyLocks.delete(lockKey);
+    throw new Error('CONTACT_REVERIFY_LOCK_REQUIRES_SESSION_CONNECTION');
   }
 
   const ClientCtor = prisma.constructor as new (args: { datasourceUrl: string }) => PrismaClient;
