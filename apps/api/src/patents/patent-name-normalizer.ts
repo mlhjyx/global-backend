@@ -473,6 +473,10 @@ const STEM_TRAILING_TOKENS = new Set<string>([
   'grupo',
 ]);
 
+// 删除 NFD 拆出的全部组合符号，仅保留日文假名浊音/半浊音组合符（U+3099/U+309A），
+// 随后统一转 NFC 以还原日文浊音/半浊音假名与韩文音节，其余文字保持原折叠行为。
+const NON_KANA_COMBINING_MARKS_RE = /(?:(?!\u3099|\u309a)\p{M})+/gu;
+
 /** 西欧变音符与拉丁特殊字母展开为标准拉丁展开形（ä→ae, ö→oe, ü→ue, ß→ss, æ→ae, ø→oe, å→aa）。 */
 export function expandMultiLangChars(input: string): string {
   return input
@@ -492,7 +496,8 @@ export function expandMultiLangChars(input: string): string {
     .replace(/đ/gu, 'd')
     .replace(/ı/gu, 'i')
     .normalize('NFD')
-    .replace(/\p{M}+/gu, '');
+    .replace(NON_KANA_COMBINING_MARKS_RE, '')
+    .normalize('NFC');
 }
 
 /** 去 e 辅键折叠（ä→a, ö→o, ü→u 且 ae/oe/ue→a/o/u），使 Mueller / Müller 与英美简写 Muller 对齐。 */
@@ -509,7 +514,8 @@ export function foldAsciiSimple(input: string): string {
     .replace(/đ/gu, 'd')
     .replace(/ı/gu, 'i')
     .normalize('NFD')
-    .replace(/\p{M}+/gu, '')
+    .replace(NON_KANA_COMBINING_MARKS_RE, '')
+    .normalize('NFC')
     .replace(/([bcdfghjklmnpqrstvwxyz])ae/gu, '$1a')
     .replace(/([bcdfghjklmnpqrstvwxyz])oe/gu, '$1o')
     .replace(/([bcdfghjklmnpqrstvwxyz])ue/gu, '$1u');
