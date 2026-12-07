@@ -548,7 +548,7 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     id: 'discovery.extract_list',
     promptVersion: 'prompt-v1',
     // DirectoryDiscoveryProvider 以本契约身份经 Broker 搜索/抓取（收口②）。
-    allowedTools: ['searxng.search', 'serper.search', 'brave.search', 'crawl4ai.fetch'],
+    allowedTools: ['searxng.search', 'serper.search', 'brave.search', 'crawl4ai.fetch', 'http.get'],
     maxCostCents: 5,
     maxOutputTokens: REASONING_TASK_MAX_OUTPUT_TOKENS,
     timeoutMs: 180000,

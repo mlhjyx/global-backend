@@ -1,3 +1,4 @@
+import { b2bDirectorySiteForUrl, matchedRobotsExceptionDomain } from '../adapters/robots-allowlist';
 import { ASSOCIATION_DIRECTORY_CATALOG } from './association-directory-catalog';
 import { buyerSegment, type BuyerSegment } from './buyer-segments';
 import { normalizeDomain } from './identity';
@@ -67,10 +68,15 @@ export function directoryListingRelevance(query: CompanyDiscoveryQuery) {
     if (!host) return false;
     const association = CATALOG_BY_DOMAIN.get(host);
     const fair = FAIR_BY_LISTING_URL.get(url);
+    const b2bSite = b2bDirectorySiteForUrl(url);
+    const b2bExceptionAllowed = matchedRobotsExceptionDomain(url) !== null;
+    if (b2bSite && !b2bExceptionAllowed) return false;
     const curated = Boolean(association || fair);
     // A generic suffix leaves the market unknown. The listing's member selection
     // checks country evidence separately from the listing's product and sales role.
-    if (!curated && isForeignCountryDomain(host, targetTlds)) return false;
+    // Pan-European/DACH/global B2B directories (Europages, WLW, CPHI) list buyers across borders.
+    if (!curated && !b2bSite && isForeignCountryDomain(host, targetTlds)) return false;
+    if (b2bSite) return true;
     const tags = association?.industryTags ?? fair?.topics ?? [];
 
     let path: string;

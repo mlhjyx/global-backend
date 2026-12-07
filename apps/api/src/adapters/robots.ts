@@ -27,6 +27,11 @@ import {
 
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 import { directoryRobotsPathDecision, directoryRobotsPolicy, type DirectoryRobotsCooldown, type DirectoryRobotsDecision } from './directory-robots-policy';
+import {
+  matchedRobotsExceptionDomain,
+  recordRobotsExceptionSkip,
+  robotsExceptionDomainDelayMs,
+} from './robots-allowlist';
 
 interface RobotsRule {
   sitemaps?: string[];
@@ -184,7 +189,9 @@ export function cachedSitemaps(origin: string): readonly string[] {
 
 /** The render service may read same-origin assets only under a fresh, delay-free policy. */
 export function renderRobotsHeader(url: string): Record<string, string> {
-  const rule = cachedRobotsRule(new URL(url).origin);
+  const parsed = new URL(url);
+  if (matchedRobotsExceptionDomain(parsed.hostname)) return {};
+  const rule = cachedRobotsRule(parsed.origin);
   if (!rule?.known || rule.homepageOnly || rule.crawlDelayMs) return {};
   const value = Buffer.from(JSON.stringify(rule.disallow)).toString('base64url');
   return value.length <= 6000 ? { 'X-Engine-Render-Robots': value } : {};
@@ -238,7 +245,15 @@ export async function isAllowedByRobots(url: string, dependencies: RobotsDepende
   const path = u.pathname + u.search;
   let fetchedAt: number;
   let delay: number;
-  if (dependencies.onDirectoryDecision) {
+  const exceptionDomain = matchedRobotsExceptionDomain(u.hostname);
+  if (exceptionDomain) {
+    recordRobotsExceptionSkip(exceptionDomain);
+    if (dependencies.onDirectoryDecision) {
+      dependencies.onDirectoryDecision({ decision: 'allowed', reason: 'allowlist_exception', cache: 'hit' });
+    }
+    delay = robotsExceptionDomainDelayMs();
+    fetchedAt = 0;
+  } else if (dependencies.onDirectoryDecision) {
     const { policy, cache } = await directoryRobotsPolicy(u.origin, () => request(`${u.origin}/robots.txt`, {
       timeoutMs: 10_000,
       maxBytes: PLATFORM_ROBOTS_RESPONSE_MAX_BYTES,

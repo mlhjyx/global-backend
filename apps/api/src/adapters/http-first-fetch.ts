@@ -1,4 +1,6 @@
 import { captureSellerPublicContactSection } from './seller-public-contact-channels';
+import { b2bDirectorySiteForUrl } from './robots-allowlist';
+import { formatB2bDirectoryMarkdown, parseB2bDirectoryDocument } from '../discovery/b2b-directory-parser';
 import { isCompanyWebsitePageUrl } from '../discovery/impressum/find-legal-pages';
 import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import { sitemapEvidenceUrl } from './sitemap-navigation';
@@ -81,6 +83,8 @@ export interface HttpFirstHtmlResponse {
   finalUrl?: string;
   etag?: string | null;
   lastModified?: string | null;
+  /** Observe-only WAF response header hint (DataDome / Cloudflare / AWS WAF); never alters blocking decision. */
+  observedWafHeader?: StaticPageBlockSignal;
 }
 
 /** 条件请求的有效期校验器：来自缓存行的 ETag / Last-Modified。 */
@@ -245,6 +249,21 @@ async function enforceRedirectRobots(
   }
 }
 
+/**
+ * Observe-only WAF response header hint (DataDome / Cloudflare / AWS WAF).
+ * M1: strictly telemetry-only; real blocking still relies on HTTP 401/403/429 and explicit challenge pages.
+ */
+function detectObservedWafHeader(headers: Readonly<Record<string, string | undefined>>): StaticPageBlockSignal | undefined {
+  const amznWaf = headers['x-amzn-waf-action']?.trim().toLowerCase();
+  if (amznWaf === 'captcha') return 'captcha';
+  if (amznWaf === 'challenge' || amznWaf === 'block') return 'waf';
+  const cfMitigated = headers['cf-mitigated']?.trim().toLowerCase();
+  if (cfMitigated === 'challenge') return 'waf';
+  const datadome = headers['x-datadome']?.trim().toLowerCase();
+  if (datadome) return 'waf';
+  return undefined;
+}
+
 function defaultFetchHtml(
   hooks?: HttpFirstOptions["hooks"],
   exactUrl = false,
@@ -302,6 +321,7 @@ function defaultFetchHtml(
       };
     }
 
+    const observedWafHeader = detectObservedWafHeader(res.headers);
     return {
       contentType: res.headers["content-type"] ?? null,
       body: res.body,
@@ -309,6 +329,7 @@ function defaultFetchHtml(
       status: res.status,
       etag,
       lastModified,
+      ...(observedWafHeader ? { observedWafHeader } : {}),
     };
   };
 }
@@ -428,9 +449,12 @@ function projectStaticHtml(html: string, options: HttpFirstOptions, minChars: nu
   if (assessment.blockSignal) {
     options.onObservedBlockSignal?.(assessment.blockSignal);
   }
-  if (options.inspectDocument || options.evidenceBlocks) {
+  let parsedDom: Document | undefined;
+  const isB2bDirectory = !options.exactUrl && !options.profileTextRevision && b2bDirectorySiteForUrl(canonicalUrl) !== null;
+  if (options.inspectDocument || options.evidenceBlocks || isB2bDirectory) {
     const { document } = parseHTML(html);
     const dom = document as unknown as Document;
+    parsedDom = dom;
     const evidence = options.evidenceBlocks && !options.exactUrl
       ? extractPageEvidenceBlocks(dom, canonicalUrl, new Date((options.nowMs ?? Date.now)()).toISOString())
       : undefined;
@@ -448,6 +472,19 @@ function projectStaticHtml(html: string, options: HttpFirstOptions, minChars: nu
           parserVersion: PAGE_EVIDENCE_PARSER_VERSION, contentHash: createHash('sha256').update(markdown).digest('hex') };
       }
       if (assessment.decision !== RENDER_REASON) return null;
+    }
+  }
+  if (isB2bDirectory && parsedDom) {
+    const structured = parseB2bDirectoryDocument(parsedDom, canonicalUrl);
+    if (structured && (structured.companies.length > 0 || structured.cphiIndexUrl)) {
+      const structuredMarkdown = formatB2bDirectoryMarkdown(structured) || parsedDom.title?.trim() || canonicalUrl;
+      return {
+        ...(options.captureNavigation ? { parserVersion: NAVIGATION_PARSER_VERSION } : {}),
+        title: parsedDom.title?.trim() || null,
+        canonicalUrl,
+        markdown: structuredMarkdown,
+        contentHash: createHash('sha256').update(structuredMarkdown, 'utf8').digest('hex'),
+      };
     }
   }
   if (!options.exactUrl && assessment.decision === RENDER_REASON) {
@@ -632,6 +669,7 @@ export async function fetchPageHttpFirst(
   if (fetched) {
     options.onResponseUrl?.(canonicalPageUrl(fetched.finalUrl ?? url));
     if (typeof fetched.status === 'number') options.onHttpStatus?.(fetched.status);
+    if (fetched.observedWafHeader) options.onObservedBlockSignal?.(fetched.observedWafHeader);
   }
   if (fetched?.status && fetched.status !== 304 && (fetched.status < 200 || fetched.status >= 300)) {
     const status = fetched.status;

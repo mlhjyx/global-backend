@@ -28,6 +28,25 @@ import {
 } from '../directory-page-receipts';
 import type { DirectoryRobotsDecision } from '../../adapters/directory-robots-policy';
 import {
+  b2bDirectorySiteForUrl,
+  composeBeforePhysicalWireWithDomainBreaker,
+  DomainRequestLock,
+  findDomainCircuitBlockedError,
+} from '../../adapters/robots-allowlist';
+import {
+  isB2bDirectoryListingUrl,
+  isCphiEditionUrlExpired,
+  parseCphiEditionFromUrl,
+  selectB2bDirectorySeedUrls,
+  shouldDiscoverCphiEditions,
+} from '../b2b-directory-parser';
+import {
+  createB2bDirectoryPageBudget,
+  discoverCphiCurrentEditionUrls,
+  enrichB2bDirectoryListing,
+  type B2bDirectoryPageBudget,
+} from '../b2b-directory-enrichment';
+import {
   cleanDirectoryCardName,
   cleanDirectoryCompanyName,
   cleanDirectoryListingLocation,
@@ -155,6 +174,7 @@ const HOME_TITLE_DIRECTORY_HINT =
 
 /** 搜索结果是否名录/黄页相貌（过滤掉协会首页/介绍/董事会/工作组等非名录页，保留真名录）。 */
 export function isDirectoryListingShaped(url: string, title: string): boolean {
+  if (isB2bDirectoryListingUrl(url)) return true;
   let path = url;
   try {
     const parsed = new URL(url);
@@ -453,6 +473,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     // Decoupled from receipt/card flags: per-domain technical circuit breaker and
     // health summary always run for every directory query.
     const domainHealth = new SourceDomainHealthTracker();
+    const domainLock = new DomainRequestLock();
+    const b2bPageBudget = createB2bDirectoryPageBudget();
     const finalizePageHealth = () => {
       for (const receipt of pageReceipts ?? []) {
         receipt.health = buildDirectoryPageHealth({
@@ -483,6 +505,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     try {
     const selected = new Map<string, { receipt: DirectoryPageReceipt; reviewedEntry?: string }>();
     const urls = await this.findListings(query, ctx, isBlockedDomain, policyCheck, denied, skips, window,
+      domainHealth, domainLock, b2bPageBudget,
       recordAttempt ? (url, reviewedEntry, allowed) => {
         const receipt = recordAttempt(url, reviewedEntry);
         if (allowed) selected.set(url, { receipt, reviewedEntry });
@@ -504,7 +527,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     // query falls short; otherwise the whole query runs the flag-off path on the same responses.
     const probe = useCardEvidence && recordAttempt
       ? await this.probeListings(urls, selected, query, ctx, policyCheck, deferrals, window, isBlockedDomain,
-        recordAttempt, domainHealth, opts?.directoryCrawlDelayMs, receiptCards)
+        recordAttempt, domainHealth, domainLock, b2bPageBudget, opts?.directoryCrawlDelayMs, receiptCards)
       : undefined;
     const cardMode = probe?.mode === 'cards';
     const jobs = urls.map((url) => {
@@ -516,7 +539,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           done: true, value: await this.mineProbedCards(probe.listings.get(url), query, ctx, denied, skips, window, isBlockedDomain,
             recordAttempt!, selection?.reviewedEntry, receiptCards) }) }
           : (probe?.replay ?? this).mineListing(url, query, ctx, policyCheck, denied, deferrals, skips, window, isBlockedDomain,
-            domainHealth, selection?.receipt, probe?.recordAttempt ?? recordAttempt, selection?.reviewedEntry,
+            domainHealth, domainLock, b2bPageBudget, selection?.receipt, probe?.recordAttempt ?? recordAttempt, selection?.reviewedEntry,
             opts?.directoryCrawlDelayMs, cardMode, receiptCards, probe?.replayedUrls, probe?.hasCached),
         result: undefined as MinedDirectoryListing | undefined,
       };
@@ -618,6 +641,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
   private async findListings(
     query: CompanyDiscoveryQuery, ctx: ExecutionContext, isBlockedDomain: IsBlockedDomain,
     policyCheck: PolicyCheck, denied: string[], skips: DirectorySkips, window: GroupWindow,
+    domainHealth: SourceDomainHealthTracker,
+    domainLock: DomainRequestLock,
+    b2bPageBudget: B2bDirectoryPageBudget,
     observeListing?: (url: string, reviewedEntry: string | undefined, allowed: boolean) => void,
   ): Promise<string[]> {
     const listingUrls = new Set<string>();
@@ -628,6 +654,11 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       const domain = normalizeDomain(url);
       if (!domain || listingUrls.has(url) || policyDenied.has(url)) return;
       if (NOISE_DOMAINS.some((n) => domain === n || domain.endsWith(`.${n}`))) return;
+      if (isCphiEditionUrlExpired(url)) {
+        const slug = parseCphiEditionFromUrl(url)?.slug ?? 'unknown';
+        console.info(`[cphi-edition-discovery] status=skipped reason=expired_edition_url edition=${slug}`);
+        return;
+      }
       if (requireShaped && !isDirectoryListingShaped(url, title)) return;
       if (!relevant(url, title)) {
         irrelevant.add(url);
@@ -650,6 +681,32 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       tryAdd(seedUrl, false);
       if (listingUrls.size >= MAX_DIRECTORY_LISTING_PAGES) {
         return [...listingUrls].slice(0, MAX_DIRECTORY_LISTING_PAGES);
+      }
+    }
+    // 2.5) 负责人 2026-12-07 批准点名例外的 3 个商业名录直达（Europages / WLW / CPHI 动态发现当前届次）。
+    for (const b2bSeedUrl of selectB2bDirectorySeedUrls(query)) {
+      tryAdd(b2bSeedUrl, false);
+      if (listingUrls.size >= MAX_DIRECTORY_LISTING_PAGES) {
+        return [...listingUrls].slice(0, MAX_DIRECTORY_LISTING_PAGES);
+      }
+    }
+    if (shouldDiscoverCphiEditions(query) && listingUrls.size < MAX_DIRECTORY_LISTING_PAGES && this.deps.broker) {
+      const cphiDiscovered = await discoverCphiCurrentEditionUrls({
+        broker: this.deps.broker,
+        toolCtx: { ...this.toolCtx(ctx, 'discovery.extract_list'), signal: window.signal },
+        domainHealth,
+        domainLock,
+        pageBudget: b2bPageBudget,
+        admitUrl: (u) => admitsSource(u, policyCheck, denied, isBlockedDomain),
+        remainingMs: window.remainingMs,
+        minWindowMs: MIN_EXTRACTION_WINDOW_MS,
+        limit: 1,
+      });
+      for (const cphiUrl of cphiDiscovered.urls) {
+        tryAdd(cphiUrl, false);
+        if (listingUrls.size >= MAX_DIRECTORY_LISTING_PAGES) {
+          return [...listingUrls].slice(0, MAX_DIRECTORY_LISTING_PAGES);
+        }
       }
     }
     // 3) 搜索引擎补齐剩余名录页配额（含 blocked 展会的 L0 搜索引擎间接召回）。
@@ -747,6 +804,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     window: GroupWindow,
     isBlockedDomain: IsBlockedDomain,
     domainHealth: SourceDomainHealthTracker,
+    domainLock: DomainRequestLock,
+    b2bPageBudget: B2bDirectoryPageBudget,
     firstReceipt?: DirectoryPageReceipt,
     recordAttempt?: (url: string, reviewedEntry?: string) => DirectoryPageReceipt,
     reviewedEntry?: string,
@@ -794,32 +853,59 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         break;
       }
       const sourceUrl: string = pageUrl;
+      const isB2bDirectory = b2bDirectorySiteForUrl(sourceUrl) !== null;
       const pageDeadline = directoryDeadline(Math.min(DIRECTORY_PAGE_TIMEOUT_MS, window.remainingMs()),
         'DIRECTORY_PAGE_TIMEOUT', window.signal);
       let text: string;
       let listingEvidence: DirectoryListingEvidence | undefined;
       let admittedPageUrl = sourceUrl;
       let observedFetch: DirectoryPageFetch | undefined;
-      try {
-        if (!receipt) {
-          const allowed = await awaitDirectoryIo(pageDeadline.signal, () => isAllowedByRobots(sourceUrl, {
-            authorizeExternalAction: ctx.authorizeExternalAction,
-            signal: pageDeadline.signal,
-          }));
-          if (!allowed) {
-            domainHealth.recordAttempt(sourceUrl, { succeeded: false, denied: true, blockSignal: 'robots' });
-            break;
+      let blockedBeforeWire = false;
+      let budgetExhausted = false;
+      const runMineFetch = async (): Promise<ToolResult<CrawlResult> | null> => {
+        if (!cachedReplay) {
+          const lockedBlock = domainHealth.domainBlockReason(sourceUrl);
+          if (lockedBlock) {
+            blockedBeforeWire = true;
+            if (receipt) {
+              receipt.fetch = domainBlockedFetchReceipt(lockedBlock);
+              receipt.outcome = 'fetch';
+            }
+            return null;
+          }
+          if (isB2bDirectory && !b2bPageBudget.consume()) {
+            budgetExhausted = true;
+            if (receipt) receipt.outcome = 'budget';
+            return null;
+          }
+          if (!receipt) {
+            const allowed = await awaitDirectoryIo(pageDeadline.signal, () => isAllowedByRobots(sourceUrl, {
+              authorizeExternalAction: ctx.authorizeExternalAction,
+              signal: pageDeadline.signal,
+            }));
+            if (!allowed) {
+              domainHealth.recordAttempt(sourceUrl, { succeeded: false, denied: true, blockSignal: 'robots' });
+              return null;
+            }
           }
         }
-        const crawled = await awaitDirectoryIo(pageDeadline.signal, () => this.deps.broker!.invoke<{ url: string; maxChars?: number }, CrawlResult>(
+        const baseToolCtx = this.toolCtx(ctx, 'discovery.extract_list');
+        return awaitDirectoryIo(pageDeadline.signal, () => this.deps.broker!.invoke<{ url: string; maxChars?: number }, CrawlResult>(
           'crawl4ai.fetch',
           // maxChars=60k：名录列表页单页数百家公司，工具默认 40k 会静默砍掉尾部 1/3 条目（复审 medium）
           { url: sourceUrl, maxChars: 60_000 },
           // 显式限定为获客用途，供来源策略核对。
           {
-            ...this.toolCtx(ctx, 'discovery.extract_list'),
+            ...baseToolCtx,
             purpose: ['discovery', 'enrichment'],
             signal: pageDeadline.signal,
+            ...(cachedReplay ? {} : {
+              beforePhysicalWire: composeBeforePhysicalWireWithDomainBreaker(
+                domainHealth,
+                sourceUrl,
+                baseToolCtx.beforePhysicalWire,
+              ),
+            }),
             onPageFetchHealth: (observed) => {
               if (!pageDeadline.signal.aborted) observedFetch = observed;
             },
@@ -851,6 +937,15 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
             } } : {}),
           },
         ));
+      };
+      try {
+        const crawled = cachedReplay
+          ? await runMineFetch()
+          : await domainLock.runExclusive(sourceUrl, runMineFetch, pageDeadline.signal);
+        if (!crawled) {
+          if (blockedBeforeWire || budgetExhausted) break;
+          break;
+        }
         if (!replayedUrls?.has(sourceUrl)) {
           recordCrawledFetchHealth(domainHealth, sourceUrl, observedFetch, crawled.data.text);
         }
@@ -882,6 +977,14 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           receipt.fetch = text.trim() ? { status: 'page', reason: 'read' } : { status: 'empty', reason: 'no_evidence' };
         }
       } catch (err) {
+        const circuitBlocked = findDomainCircuitBlockedError(err);
+        if (circuitBlocked) {
+          if (receipt) {
+            receipt.fetch = domainBlockedFetchReceipt(circuitBlocked.reason);
+            receipt.outcome = 'fetch';
+          }
+          break;
+        }
         if (receipt) {
           if (err instanceof DirectoryDeadline) {
             receipt.fetch = { status: 'error', reason: 'timeout' };
@@ -937,6 +1040,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       } finally {
         pageDeadline.close();
       }
+      const replayed = Boolean(replayedUrls?.has(sourceUrl));
       const textLength = text.trim().length;
       if (receipt) {
         receipt.textLength = textLength;
@@ -944,9 +1048,29 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         if (listingEvidence?.cards) receiptCards?.set(receipt, listingEvidence.cards);
         if (receipt.fetch.status === 'denied') break;
       }
-      const replayed = Boolean(replayedUrls?.has(sourceUrl));
       if (!replayed && domainHealth.isDomainBlocked(sourceUrl)) break;
       if (replayed && observedFetch && isBreakerDomainBlockSignal(classifyFetchHealthOutcome(observedFetch).blockSignal)) break;
+      if (
+        !replayed &&
+        listingEvidence &&
+        (listingEvidence.structuredB2bSource || listingEvidence.cphiIndexUrl)
+      ) {
+        listingEvidence = await enrichB2bDirectoryListing({
+          listing: listingEvidence,
+          sourceUrl,
+          query,
+          broker: this.deps.broker!,
+          toolCtx: { ...this.toolCtx(ctx, 'discovery.extract_list'), signal: window.signal },
+          domainHealth,
+          domainLock,
+          pageBudget: b2bPageBudget,
+          admitUrl: (url) => admitsSource(url, policyCheck, denied, isBlockedDomain),
+          remainingMs: window.remainingMs,
+          minWindowMs: MIN_EXTRACTION_WINDOW_MS,
+          directoryCrawlDelayMs,
+        });
+        if (receipt && listingEvidence.cards) receiptCards?.set(receipt, listingEvidence.cards);
+      }
       if (retrying && textLength > 0) {
         deferrals.recovered += 1;
         retrying = false;
@@ -1095,6 +1219,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     deferrals: RateLimitDeferrals, window: GroupWindow, isBlockedDomain: IsBlockedDomain,
     recordAttempt: (url: string, reviewedEntry?: string) => DirectoryPageReceipt,
     domainHealth: SourceDomainHealthTracker,
+    domainLock: DomainRequestLock,
+    b2bPageBudget: B2bDirectoryPageBudget,
     directoryCrawlDelayMs?: (url: string) => number,
     receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>,
   ): Promise<DirectoryProbe> {
@@ -1112,7 +1238,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const jobs = urls.map(url => ({
       url,
       pages: this.probeListing(url, query, ctx, policyCheck, deferrals, window, isBlockedDomain, selected.get(url)?.receipt,
-        openAttempt, selected.get(url)?.reviewedEntry, directoryCrawlDelayMs, cache, shared, domainHealth, receiptCards),
+        openAttempt, selected.get(url)?.reviewedEntry, directoryCrawlDelayMs, cache, shared, domainHealth, domainLock, b2bPageBudget, receiptCards),
       result: undefined as ProbedDirectoryListing | undefined,
     }));
     const pending = [...jobs];
@@ -1192,6 +1318,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     reviewedEntry: string | undefined, directoryCrawlDelayMs: ((url: string) => number) | undefined,
     cache: Map<string, CachedDirectoryResponse>, shared: { failed: boolean },
     domainHealth: SourceDomainHealthTracker,
+    domainLock: DomainRequestLock,
+    b2bPageBudget: B2bDirectoryPageBudget,
     receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>,
   ): AsyncGenerator<RateLimitDeferralScope, ProbedDirectoryListing> {
     // Policy outcomes are recomputed by whichever path runs next; keep the probe's apart.
@@ -1226,6 +1354,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         break;
       }
       const sourceUrl: string = pageUrl;
+      const isB2bDirectory = b2bDirectorySiteForUrl(sourceUrl) !== null;
       const pageDeadline = directoryDeadline(Math.min(DIRECTORY_PAGE_TIMEOUT_MS, window.remainingMs()),
         'DIRECTORY_PAGE_TIMEOUT', window.signal);
       const events: ObservedDirectoryEvent[] = [];
@@ -1234,48 +1363,71 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       let admittedPageUrl: string;
       let observedFetch: DirectoryPageFetch | undefined;
       try {
-        const crawled = await awaitDirectoryIo(pageDeadline.signal, () => this.deps.broker!.invoke<{ url: string; maxChars?: number }, CrawlResult>(
-          'crawl4ai.fetch',
-          { url: sourceUrl, maxChars: 60_000 },
-          {
-            ...this.toolCtx(ctx, 'discovery.extract_list'),
-            purpose: ['discovery', 'enrichment'],
-            signal: pageDeadline.signal,
-            onPageFetchHealth: (observed) => {
-              if (!pageDeadline.signal.aborted) observedFetch = observed;
-            },
-            directoryPage: {
-              delayMs: directoryCrawlDelayMs?.(sourceUrl) ?? 0,
-              admit: (url: string) => {
-                events.push(['admit', url]);
-                const allowed = normalizeDomain(url) === normalizeDomain(sourceUrl) &&
-                  admitsSource(url, policyCheck, denied, isBlockedDomain);
-                if (!allowed) policyBlocked = true;
-                return allowed;
+        const crawled = await domainLock.runExclusive(
+          sourceUrl,
+          async () => {
+            const lockedBlock = domainHealth.domainBlockReason(sourceUrl);
+            if (lockedBlock) {
+              receipt.fetch = domainBlockedFetchReceipt(lockedBlock);
+              receipt.outcome = 'fetch';
+              return null;
+            }
+            if (isB2bDirectory && !b2bPageBudget.consume()) {
+              receipt.outcome = 'budget';
+              return null;
+            }
+            const baseToolCtx = this.toolCtx(ctx, 'discovery.extract_list');
+            return awaitDirectoryIo(pageDeadline.signal, () => this.deps.broker!.invoke<{ url: string; maxChars?: number }, CrawlResult>(
+              'crawl4ai.fetch',
+              { url: sourceUrl, maxChars: 60_000 },
+              {
+                ...baseToolCtx,
+                purpose: ['discovery', 'enrichment'],
+                signal: pageDeadline.signal,
+                beforePhysicalWire: composeBeforePhysicalWireWithDomainBreaker(
+                  domainHealth,
+                  sourceUrl,
+                  baseToolCtx.beforePhysicalWire,
+                ),
+                onPageFetchHealth: (observed) => {
+                  if (!pageDeadline.signal.aborted) observedFetch = observed;
+                },
+                directoryPage: {
+                  delayMs: directoryCrawlDelayMs?.(sourceUrl) ?? 0,
+                  admit: (url: string) => {
+                    events.push(['admit', url]);
+                    const allowed = normalizeDomain(url) === normalizeDomain(sourceUrl) &&
+                      admitsSource(url, policyCheck, denied, isBlockedDomain);
+                    if (!allowed) policyBlocked = true;
+                    return allowed;
+                  },
+                  onListing: (evidence: DirectoryListingEvidence) => {
+                    if (!pageDeadline.signal.aborted) listing = evidence;
+                  },
+                  onRobots: decision => {
+                    events.push(['robots', decision]);
+                    if (!pageDeadline.signal.aborted) receipt.robots = decision;
+                  },
+                  onFetch: (observed) => {
+                    events.push(['fetch', observed]);
+                    if (pageDeadline.signal.aborted) return;
+                    const { url, ...fetch } = observed;
+                    receipt.fetch = fetch;
+                    if (url !== undefined) {
+                      const canonical = url
+                        ? directoryPageIdentity(normalizeDomain(url) === normalizeDomain(sourceUrl) ? url : sourceUrl, reviewedEntry)
+                        : null;
+                      receipt.canonicalUrl = canonical?.url ?? null;
+                      receipt.canonicalPageKey = canonical?.pageKey ?? null;
+                    }
+                  },
+                },
               },
-              onListing: (evidence: DirectoryListingEvidence) => {
-                if (!pageDeadline.signal.aborted) listing = evidence;
-              },
-              onRobots: decision => {
-                events.push(['robots', decision]);
-                if (!pageDeadline.signal.aborted) receipt.robots = decision;
-              },
-              onFetch: (observed) => {
-                events.push(['fetch', observed]);
-                if (pageDeadline.signal.aborted) return;
-                const { url, ...fetch } = observed;
-                receipt.fetch = fetch;
-                if (url !== undefined) {
-                  const canonical = url
-                    ? directoryPageIdentity(normalizeDomain(url) === normalizeDomain(sourceUrl) ? url : sourceUrl, reviewedEntry)
-                    : null;
-                  receipt.canonicalUrl = canonical?.url ?? null;
-                  receipt.canonicalPageKey = canonical?.pageKey ?? null;
-                }
-              },
-            },
+            ));
           },
-        ));
+          pageDeadline.signal,
+        );
+        if (!crawled) break;
         cache.set(sourceUrl, { result: crawled, events });
         recordCrawledFetchHealth(domainHealth, sourceUrl, observedFetch, crawled.data.text);
         if (receipt.fetch.status === 'denied' && receipt.fetch.reason === 'policy') policyBlocked = true;
@@ -1299,6 +1451,12 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
           receipt.fetch = text.trim() ? { status: 'page', reason: 'read' } : { status: 'empty', reason: 'no_evidence' };
         }
       } catch (err) {
+        const circuitBlocked = findDomainCircuitBlockedError(err);
+        if (circuitBlocked) {
+          receipt.fetch = domainBlockedFetchReceipt(circuitBlocked.reason);
+          receipt.outcome = 'fetch';
+          break;
+        }
         if (err instanceof DirectoryDeadline) {
           receipt.fetch = { status: 'error', reason: 'timeout' };
           receipt.outcome = err.code === 'DIRECTORY_GROUP_TIMEOUT' ? 'budget' : 'fetch';
@@ -1348,6 +1506,23 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       receipt.outcome = receipt.fetch.status === 'page' ? 'thin' : 'fetch';
       if (listing?.cards) receiptCards?.set(receipt, listing.cards);
       if (receipt.fetch.status === 'denied' || domainHealth.isDomainBlocked(sourceUrl)) break;
+      if (listing && (listing.structuredB2bSource || listing.cphiIndexUrl)) {
+        listing = await enrichB2bDirectoryListing({
+          listing,
+          sourceUrl,
+          query,
+          broker: this.deps.broker!,
+          toolCtx: { ...this.toolCtx(ctx, 'discovery.extract_list'), signal: window.signal },
+          domainHealth,
+          domainLock,
+          pageBudget: b2bPageBudget,
+          admitUrl: (url) => admitsSource(url, policyCheck, denied, isBlockedDomain),
+          remainingMs: window.remainingMs,
+          minWindowMs: MIN_EXTRACTION_WINDOW_MS,
+          directoryCrawlDelayMs,
+        });
+        if (listing.cards) receiptCards?.set(receipt, listing.cards);
+      }
       if (retrying && textLength > 0) {
         deferrals.recovered += 1;
         retrying = false;
@@ -1358,8 +1533,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       if (gate.page === 'fail') shared.failed = true;
       if (gate.page !== 'pass') break;
       cards += listing!.cards.length;
-      // Cards beyond the query limit are never selected; stop paging there.
-      pageUrl = cards < query.limit ? listing!.nextUrl ?? null : null;
+      // Cards beyond the query limit are never selected; also stop paging if enrichment tripped the domain breaker.
+      pageUrl = !domainHealth.isDomainBlocked(sourceUrl) && cards < query.limit ? listing!.nextUrl ?? null : null;
       page += 1;
     }
     if (retrying) deferrals.dropped += 1;
@@ -1945,7 +2120,11 @@ export function nextPageLink(
       url.hash = '';
       const href = url.toString();
       if (href === baseHref || visited?.has(href) || visited?.has(href.replace(/\/$/, ''))) continue;
-      if (/[?&](page|p|seite|start|offset)=\d+/i.test(url.search) || /\/(page|seite)\/\d+/i.test(url.pathname)) {
+      if (
+        /[?&](page|p|seite|start|offset)=\d+/i.test(url.search) ||
+        /\/(page|seite)\/\d+/i.test(url.pathname) ||
+        /\/pg-\d+\//i.test(url.pathname)
+      ) {
         return href;
       }
     } catch {
