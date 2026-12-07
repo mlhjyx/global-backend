@@ -29,6 +29,7 @@ import {
   type DomDeobfuscationContext,
 } from './email-deobfuscation';
 import { personNameParts } from '../enrichment/finders/email-enrichment-provider';
+import { hasSkSecretToken } from './raw-source-provider-normalizer';
 
 export const MAX_DIRECTORY_CARD_CONTACTS = 50;
 export const MAX_DIRECTORY_CARD_CHANNELS = 50;
@@ -90,7 +91,6 @@ const SQL_SECRET_WORD_GUARD = new RegExp(
     '|john smith|alice van smith)(?:$|[^\\p{L}\\p{Nd}])',
   'iu',
 );
-const SQL_SK_TOKEN_GUARD = /(?:^|[^\p{L}\p{Nd}])sk-[a-z0-9_-]{6,}/iu;
 
 const WORD_CHARS = String.raw`\p{Script=Latin}\p{M}\p{N}`;
 const APOSTROPHES = String.raw`\u0027\u2019\u02BC\u00B4\u2018\u0060\uFF07`;
@@ -626,7 +626,7 @@ export function validateDirectoryDetailUrl(detailRaw: string | undefined, pageUr
   const byteLen = Buffer.byteLength(detail, 'utf8');
   if (byteLen < 9 || byteLen > 2048) return undefined;
   if (/[\s\p{Cc}#@]/u.test(detail) || /%(?:25|40)/iu.test(detail)) return undefined;
-  if (SQL_SECRET_WORD_GUARD.test(detail) || (/sk-/iu.test(detail) && SQL_SK_TOKEN_GUARD.test(detail)) || (detail.includes('@') && SQL_EMAIL_GUARD.test(detail))) {
+  if (SQL_SECRET_WORD_GUARD.test(detail) || hasSkSecretToken(detail) || (detail.includes('@') && SQL_EMAIL_GUARD.test(detail))) {
     return undefined;
   }
   return detail;
