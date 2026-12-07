@@ -18,6 +18,11 @@ import countries from 'world-countries';
  */
 
 import { normalizeCountryValue } from '../discovery/company-normalization';
+import {
+  isSafeBusinessText,
+  isSafeIsoDate,
+  normalizeSingleLineText,
+} from '../discovery/raw-source-field-contract';
 import { requestDiscoverySourceJson, type DiscoverySourceDispatch } from './discovery-v3-source-http';
 
 const OFFICIAL_BASE_URL = 'https://api.company-information.service.gov.uk';
@@ -43,14 +48,19 @@ export interface ChCompanyHit {
 }
 
 /**
- * CH 董事/高管（🔴 具名个人，**数据最小化**）。
- * 只含身份归并所需的最小字段——**不含** DOB / nationality / occupation / 住址（`mapOfficer` 从不映射）。
+ * CH 董事/高管（🔴 具名个人）。
+ * 按 2026-12-07 负责人口径：收录 name / officer_role / occupation / appointed_on / resigned_on / officer_id，
+ * **继续严格排除** date_of_birth / nationality / country_of_residence / address（`mapOfficer` 从不映射）。
  */
 export interface ChOfficer {
   /** CH 原始格式 "SURNAME, Given Middle"（显示归一在 provider 层做）。 */
   name: string;
   /** director / secretary / …（active director 才产联系人）。 */
   officerRole: string;
+  /** 职务/职业（如 "Managing Director" / "Sales Director" / "Engineer"），去联系方式与密钥、限长 120 字符。 */
+  occupation?: string;
+  /** 任职日期（YYYY-MM-DD）。 */
+  appointedOn?: string;
   /** 卸任日（非空 = 已卸任，过滤掉）。 */
   resignedOn?: string;
   /** 稳定 officer id（Tier 0 externalId 精确键）——从 links.officer.appointments 抽；缺则无。 */
@@ -82,10 +92,19 @@ export function mapCompanyHit(raw: Record<string, unknown>): ChCompanyHit | null
   };
 }
 
+const IGNORED_OCCUPATION_RE = /^(?:none|n\/?a|not\s+applicable|unknown|[-–—.\s]+)$/iu;
+
+function cleanOfficerOccupation(raw: unknown): string | undefined {
+  const cleaned = normalizeSingleLineText(raw);
+  if (!cleaned || IGNORED_OCCUPATION_RE.test(cleaned)) return undefined;
+  return isSafeBusinessText(cleaned, 120, 360) ? cleaned : undefined;
+}
+
 /**
- * 一条原始 officer 记录 → ChOfficer（🔴 具名个人，**数据最小化**）。
- * 🔴 只取 name / officer_role / resigned_on / officer_id —— **绝不**读 date_of_birth / nationality /
- * occupation / address（GDPR Art.5(1)(c) 最小化，源头剥离）。缺 name/role → null（不臆造）。
+ * 一条原始 officer 记录 → ChOfficer（🔴 具名个人）。
+ * 读取 name / officer_role / occupation / appointed_on / resigned_on / officer_id；
+ * **继续严格排除** date_of_birth / nationality / country_of_residence / address（源头剥离）。
+ * 缺 name/role → null（不臆造）。
  */
 export function mapOfficer(raw: Record<string, unknown>): ChOfficer | null {
   const name = str(raw['name'])?.trim();
@@ -93,9 +112,14 @@ export function mapOfficer(raw: Record<string, unknown>): ChOfficer | null {
   if (!name || !officerRole) return null;
   const links = asObject(raw['links']);
   const officer = asObject(links['officer']);
+  const occupation = cleanOfficerOccupation(raw['occupation']);
+  const rawAppointedOn = str(raw['appointed_on'])?.trim();
+  const appointedOn = rawAppointedOn && isSafeIsoDate(rawAppointedOn) ? rawAppointedOn : undefined;
   return {
     name,
     officerRole,
+    ...(occupation ? { occupation } : {}),
+    ...(appointedOn ? { appointedOn } : {}),
     resignedOn: str(raw['resigned_on'])?.trim() || undefined,
     officerId: extractOfficerId(str(officer['appointments'])),
   };
@@ -239,9 +263,11 @@ export async function readSignificantControl(number: string, deps?: CompaniesHou
   return summary;
 }
 
-export async function getCompanyProfile(number: string, deps?: CompaniesHouseDeps): Promise<ChCompanyProfile | null> {
-  if (!isCompaniesHouseCompanyNumber(number)) return null;
-  const raw = asObject(await chGet('/company/' + number, {}, deps, 6_000, 0));
+export function mapCompanyProfile(
+  raw: Record<string, unknown>,
+  number: string,
+  boundedRegistryDiscovery?: boolean,
+): ChCompanyProfile | null {
   const hit = mapCompanyHit({ ...raw, title: raw.company_name });
   if (!hit || hit.companyNumber !== number) return null;
   const accounts = asObject(raw.accounts);
@@ -251,14 +277,26 @@ export async function getCompanyProfile(number: string, deps?: CompaniesHouseDep
     typeof v === 'string' && /^\d{5}$/u.test(v)).slice(0, 5) : [];
   // A partial/malformed list cannot support excluding a candidate.
   const completeSic = Array.isArray(raw.sic_codes) && raw.sic_codes.length === sicCodes.length;
-  return { ...hit, sicCodes: deps?.boundedRegistryDiscovery && !completeSic ? [] : sicCodes,
-    previousNames: Array.isArray(raw.previous_company_names) ? raw.previous_company_names.flatMap((n) => {
-      const name = asObject(n).name;
-      return typeof name === 'string' && name.length <= 160 ? [name] : [];
-    }).slice(0, 10) : [],
-    incorporationDate: date(raw.date_of_creation), accountsNextDue: date(accounts.next_due),
+  return {
+    ...hit,
+    sicCodes: boundedRegistryDiscovery && !completeSic ? [] : sicCodes,
+    previousNames: Array.isArray(raw.previous_company_names)
+      ? raw.previous_company_names.flatMap((n) => {
+          const cleaned = normalizeSingleLineText(asObject(n).name);
+          return cleaned && isSafeBusinessText(cleaned, 160, 480) ? [cleaned] : [];
+        }).slice(0, 10)
+      : [],
+    incorporationDate: date(raw.date_of_creation),
+    accountsNextDue: date(accounts.next_due),
     lastAccountsType: typeof last.type === 'string' && /^[a-z][a-z-]{0,48}$/u.test(last.type) ? last.type : undefined,
-    accountsOverdue: accounts.overdue === true || asObject(accounts.next_accounts).overdue === true };
+    accountsOverdue: accounts.overdue === true || asObject(accounts.next_accounts).overdue === true,
+  };
+}
+
+export async function getCompanyProfile(number: string, deps?: CompaniesHouseDeps): Promise<ChCompanyProfile | null> {
+  if (!isCompaniesHouseCompanyNumber(number)) return null;
+  const raw = asObject(await chGet('/company/' + number, {}, deps, 6_000, 0));
+  return mapCompanyProfile(raw, number, deps?.boundedRegistryDiscovery);
 }
 
 interface ChResponse {

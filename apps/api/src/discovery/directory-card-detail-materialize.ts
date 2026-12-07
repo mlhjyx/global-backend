@@ -620,9 +620,11 @@ export async function materializeCompanyDirectoryCardDetails(
       const shouldUpdateAddress =
         !priorAddress || isRicherDirectoryAddress(address, priorAddress);
       const nextAttributes = shouldUpdateAddress
-        ? mergeCanonicalCompanyAttributes(priorAttributes, {
-            directory_address: address,
-          })
+        ? mergeCanonicalCompanyAttributes(
+            priorAttributes,
+            { directory_address: address },
+            { sourceKey: 'directory' },
+          )
         : priorAttributes;
       const attributesChanged =
         shouldUpdateAddress &&

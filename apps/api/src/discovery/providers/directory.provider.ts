@@ -1,4 +1,10 @@
-import { isContactFreeText } from '../raw-source-provider-normalizer';
+import {
+  cleanBusinessProseText,
+  isContactFreeText,
+  normalizeProvenanceSourceUrl,
+} from '../raw-source-provider-normalizer';
+import { readDirectoryAddress } from '../directory-address-contract';
+import { isValidEuVat } from '../website-profile/eu-vat';
 import { directProductTerms, hasProductTerm, productSearchAnchors, readProductIntent } from '../product-intent';
 import { validGenericExternalId } from '../raw-source-external-id';
 import { normalizeCompanyNameTypography } from '../company-name-format';
@@ -1897,7 +1903,7 @@ export function mapDirectoryCompanyToRecord(args: {
 const DIRECTORY_MEMBER_SAMPLE = 8;
 const DIRECTORY_PILOT_LIMIT = 20;
 
-/** Flag on, card path: the card's own name, website and country only. */
+/** Flag on, card path: company identity plus cleaned non-contact business attributes from the card. */
 export function mapDirectoryCardToRecord(args: {
   company: { name: string; website?: string; location?: string; detail_url?: string; card: NonNullable<DirectoryCardTrace['card']> };
   listKind?: string;
@@ -1907,17 +1913,78 @@ export function mapDirectoryCardToRecord(args: {
 }): ProviderCompanyRecord {
   const sourceUrl = stableSourcePageUrl(args.pageUrl) ?? args.pageUrl;
   const sourceDomain = normalizeDomain(sourceUrl) ?? '';
-  const name = args.company.card.name;
+  const card = args.company.card as NonNullable<DirectoryCardTrace['card']> & Record<string, unknown>;
+  const name = card.name;
   const domain = normalizeDirectoryCardWebsiteDomain(args.company.website, sourceDomain) ?? undefined;
   const listingLocation = cleanDirectoryListingLocation(args.company.location);
-  const country = resolveDirectoryCompanyCountry({ location: listingLocation });
+  const country = resolveDirectoryCompanyCountry({ location: listingLocation })
+    ?? (typeof card.country === 'string' && /^[A-Z]{2}$/u.test(card.country) ? card.country : undefined);
   const externalId = domain ? `directory:${domain}` : `directory:${sourceDomain}:${slug(name)}`;
-  const rawDetailCandidate = directoryMemberContactAddressEnabled() ? args.company.detail_url : undefined;
+  const rawDetailCandidate = directoryMemberContactAddressEnabled()
+    ? (args.company.detail_url ?? (typeof card.detailUrl === 'string' ? card.detailUrl : undefined))
+    : undefined;
   const detailUrl = rawDetailCandidate && !rawDetailCandidate.includes('?')
     ? stableSourcePageUrl(rawDetailCandidate)
     : undefined;
   const detailDomain = detailUrl ? normalizeDomain(detailUrl) : null;
   const keepDetail = Boolean(detailUrl && !isProPakDomain(detailDomain) && !args.isBlockedDomain?.(detailDomain));
+
+  const businessText = cleanBusinessProseText(card.businessText, 1_000, 3_000);
+  const rawWebsiteUrl = typeof card.websiteUrl === 'string' ? card.websiteUrl : args.company.website;
+  const websiteUrl = rawWebsiteUrl ? (normalizeProvenanceSourceUrl(rawWebsiteUrl) ?? undefined) : undefined;
+  const directoryAddress = card.address ? readDirectoryAddress(card.address) : undefined;
+  const addressStreet = directoryAddress
+    ? [directoryAddress.street, directoryAddress.streetNumber].filter(Boolean).join(' ').trim() || undefined
+    : undefined;
+
+  // Forward optional structured profile fields (e.g. from B2B directory parsers) without leaking contacts.
+  const structured = (
+    card.structuredProfile && typeof card.structuredProfile === 'object' && !Array.isArray(card.structuredProfile)
+      ? (card.structuredProfile as unknown as Record<string, unknown>)
+      : card
+  );
+  const rawVatOrReg =
+    typeof structured.vatOrRegistrationId === 'string'
+      ? structured.vatOrRegistrationId
+      : undefined;
+  const classifiedVatId =
+    structured.vatId ??
+    structured.vat_id ??
+    (rawVatOrReg && isValidEuVat(rawVatOrReg) ? rawVatOrReg : undefined);
+  const classifiedRegNumber =
+    structured.registrationNumber ??
+    structured.registration_number ??
+    (rawVatOrReg && !isValidEuVat(rawVatOrReg) ? rawVatOrReg : undefined);
+
+  const optionalExtended: Record<string, unknown> = {};
+  const forwardPairs: ReadonlyArray<readonly [string, unknown]> = [
+    ['description', structured.description],
+    ['products', structured.products],
+    ['keywords', structured.keywords],
+    ['trade_roles', structured.tradeRoles ?? structured.trade_roles],
+    ['raw_trade_roles', structured.rawTradeRoles ?? structured.raw_trade_roles],
+    ['employee_band', structured.employeeBand ?? structured.employee_band],
+    ['employees', structured.employees],
+    ['size_tier', structured.sizeTier ?? structured.size_tier],
+    ['founded_year', structured.foundedYear ?? structured.foundingYear ?? structured.founded_year],
+    ['vat_id', classifiedVatId],
+    ['registration_number', classifiedRegNumber],
+    ['certifications', structured.certifications ?? structured.certificates],
+    ['memberships', structured.memberships],
+    ['served_industries', structured.servedIndustries ?? structured.served_industries],
+    ['represented_brands', structured.representedBrands ?? structured.represented_brands],
+    ['city', structured.city ?? directoryAddress?.city],
+    ['address_line_1', structured.addressLine1 ?? structured.address_line_1 ?? addressStreet],
+    ['address_line_2', structured.addressLine2 ?? structured.address_line_2],
+    ['postal_code', structured.postalCode ?? structured.postal_code ?? directoryAddress?.postalCode],
+    ['locations', structured.locations],
+    ['social_links', structured.socialLinks ?? structured.social_links],
+    ['parse_source', structured.parseSource ?? structured.parse_source],
+  ];
+  for (const [key, val] of forwardPairs) {
+    if (val !== undefined && val !== null) optionalExtended[key] = val;
+  }
+
   return {
     externalId: !domain && !validGenericExternalId(externalId)
       ? `directory:${sourceDomain}:h${createHash('sha256').update(name).digest('hex')}`
@@ -1930,6 +1997,10 @@ export function mapDirectoryCardToRecord(args: {
       source_directory: sourceDomain,
       ...(listingLocation ? { listing_location: listingLocation } : {}),
       ...(keepDetail ? { detail_url: detailUrl } : {}),
+      ...(websiteUrl ? { website_url: websiteUrl } : {}),
+      ...(businessText ? { business_text: businessText } : {}),
+      ...(directoryAddress ? { directory_address: directoryAddress } : {}),
+      ...optionalExtended,
       source_class: args.sourceClass,
     },
     provenance: {

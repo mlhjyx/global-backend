@@ -1,4 +1,4 @@
-import { hasSkSecretToken } from './raw-source-provider-normalizer';
+import { isSecretFreeText } from './raw-source-field-contract';
 
 /**
  * Full member address read from a directory card (S6 ⑧). Same contract as the SQL
@@ -20,15 +20,6 @@ export interface DirectoryAddress {
 const PART_KEYS = ['street', 'streetNumber', 'postalCode', 'city', 'region', 'country'] as const;
 const ALLOWED_KEYS = new Set<string>(['raw', ...PART_KEYS]);
 
-// Mirrors raw_source_text_secret_safe_v2 (PostgreSQL, UTF-8): [[:alnum:]] ≈ \p{L}\p{Nd}, case-insensitive.
-// Deliberately separate from isSecretFreeText so that no other caller changes behaviour.
-const SQL_EMAIL = /[\p{L}\p{Nd}._%+-]+@[\p{L}\p{Nd}.-]+\.\p{L}{2,}/iu;
-const SQL_SECRET_WORD = new RegExp(
-  '(?:^|[^\\p{L}\\p{Nd}])(?:bearer|basic auth|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|secret|password|passwd' +
-    '|private[_ -]?key|first[_ -]?name|last[_ -]?name|full[_ -]?name|contact[_ -]?name|personal data|jane doe|john doe' +
-    '|john smith|alice van smith)(?:$|[^\\p{L}\\p{Nd}])',
-  'iu',
-);
 // btrim(value, E' \t\n\r') in SQL: only ASCII blanks count as surrounding whitespace.
 const EDGE_BLANK = /^[ \t\n\r]|[ \t\n\r]$/u;
 // An unpaired UTF-16 surrogate cannot be stored as jsonb text.
@@ -44,9 +35,10 @@ function hasControlCharacter(value: string, allowLineFeed: boolean): boolean {
   return false;
 }
 
+// Mirrors raw_source_text_secret_safe_v2 (PostgreSQL, UTF-8): structural email + ASCII secret-word + sk-.
 function secretSafe(value: string): boolean {
   const text = value.replaceAll('\n', ' ');
-  return !(text.includes('@') && SQL_EMAIL.test(text)) && !SQL_SECRET_WORD.test(text) && !hasSkSecretToken(text);
+  return isSecretFreeText(text);
 }
 
 function addressText(value: unknown, maximumBytes: number, allowLineFeed: boolean): value is string {

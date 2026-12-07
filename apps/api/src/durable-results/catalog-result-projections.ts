@@ -2,7 +2,10 @@ import { SEARCH_SUMMARY_TERMS } from '../discovery/streaming/search-summary';
 import { types } from 'node:util';
 import { arraySchema, numberSchema, objectSchema, stringSchema, toolResultSchema, type JsonSchema } from './catalog-result-projection-schema';
 import { socialSearchExaPeopleProjection, socialSearchSerperProjection } from './social-search-result-projection';
-import { viesCheckResultProjection } from './vies-result-projection';
+import {
+  viesCheckResultProjection,
+  viesCheckResultProjectionV1,
+} from './vies-result-projection';
 import { ALL_CLAIM_PROPERTIES, ENTITY_PROPERTIES, STRING_PROPERTIES, WIKIDATA_COMPANY_KEYS } from './wikidata-entity-properties';
 import { normForMatch } from '../discovery/name-match';
 import { normalizePersonName } from '../discovery/person-name';
@@ -36,8 +39,8 @@ export const CATALOG_RESULT_PROJECTION_SCHEMAS = Object.freeze({
   'wikidata.sparql': 'wikidata-sparql/v1',
   'osm.overpass': 'osm-overpass/v1',
   'wikidata.entity': 'wikidata-entity/v1',
-  'gleif.fetch': 'gleif-fetch/v1',
-  'companies_house.search': 'companies-house-search/v1',
+  'gleif.fetch': 'gleif-fetch/v2',
+  'companies_house.search': 'companies-house-search/v2',
   'inpi_rne.search': 'inpi-rne-search/v1',
   'google_patents.search': platformExecutionToolContract('google_patents.search').resultSchema,
   'tradefair.algolia': platformExecutionToolContract('tradefair.algolia').resultSchema,
@@ -49,7 +52,7 @@ export const CATALOG_RESULT_PROJECTION_SCHEMAS = Object.freeze({
   'exa.search': 'exa-search/v1',
   'google_places.search': 'google-places-search/v1',
   'google_places.discover': 'google-places-discover/v1',
-  'vies.check': 'vies-check/v1',
+  'vies.check': 'vies-check/v2',
   'social.search_serper': 'social-search-serper/v1', 'social.search_exa_people': 'social-search-exa-people/v1',
 } satisfies Readonly<Record<CatalogResultToolId, TypedProjectionSchema>>);
 const TOOL_RESULT_KEYS = ['data', 'costCents', 'degraded'] as const;
@@ -59,13 +62,22 @@ const SEARX_RESULT_KEYS = ['url', 'title'] as const;
 const OSM_PLACE_KEYS = [
   'osmId', 'name', 'website', 'city', 'countryCode', 'latitude', 'longitude', 'tags',
 ] as const;
-const GLEIF_RECORD_KEYS = [
+const GLEIF_ADDRESS_KEYS = [
+  'street', 'city', 'region', 'postalCode', 'country', 'formatted',
+] as const;
+const GLEIF_RECORD_KEYS_V1 = [
   'lei', 'legalName', 'legalFormId', 'entityStatus', 'registrationStatus',
   'country', 'city', 'hasDirectParent', 'hasUltimateParent',
 ] as const;
+const GLEIF_RECORD_KEYS_V2 = [
+  'lei', 'legalName', 'legalFormId', 'entityStatus', 'registrationStatus',
+  'country', 'city', 'region', 'street', 'postalCode', 'legalAddress', 'headquartersAddress',
+  'hasDirectParent', 'hasUltimateParent',
+] as const;
 const GLEIF_PARENT_KEYS = ['lei', 'legalName', 'country'] as const;
 const CH_COMPANY_KEYS = ['companyNumber', 'title', 'companyStatus'] as const;
-const CH_OFFICER_KEYS = ['name', 'officerRole', 'resignedOn', 'officerId'] as const;
+const CH_OFFICER_KEYS_V1 = ['name', 'officerRole', 'resignedOn', 'officerId'] as const;
+const CH_OFFICER_KEYS_V2 = ['name', 'officerRole', 'resignedOn', 'officerId', 'occupation', 'appointedOn'] as const;
 const INPI_COMPANY_KEYS = ['siren', 'name', 'etatAdministratif', 'dirigeants'] as const;
 const INPI_DIRIGEANT_KEYS = ['nom', 'prenoms', 'qualite'] as const;
 const PATENT_KEYS = ['publicationNumber', 'applicants', 'inventors'] as const;
@@ -681,41 +693,74 @@ const wikidataEntityDefinition = definition(
   restoreWikidataEntityData,
 );
 
-const gleifRecordSchema = objectSchema({
+const gleifAddressSchema = objectSchema({
+  street: stringSchema(200), city: stringSchema(120), region: stringSchema(64),
+  postalCode: stringSchema(24), country: stringSchema(16), formatted: stringSchema(300),
+}, []);
+const gleifRecordSchemaV1 = objectSchema({
   lei: stringSchema(40), legalName: stringSchema(500), legalFormId: stringSchema(80),
   entityStatus: stringSchema(80), registrationStatus: stringSchema(80),
   country: stringSchema(16), city: stringSchema(500),
   hasDirectParent: { type: 'boolean' }, hasUltimateParent: { type: 'boolean' },
 }, ['lei', 'legalName']);
+const gleifRecordSchemaV2 = objectSchema({
+  lei: stringSchema(40), legalName: stringSchema(500), legalFormId: stringSchema(80),
+  entityStatus: stringSchema(80), registrationStatus: stringSchema(80),
+  country: stringSchema(16), city: stringSchema(500), region: stringSchema(64),
+  street: stringSchema(200), postalCode: stringSchema(24), legalAddress: stringSchema(300),
+  headquartersAddress: gleifAddressSchema,
+  hasDirectParent: { type: 'boolean' }, hasUltimateParent: { type: 'boolean' },
+}, ['lei', 'legalName']);
 const gleifParentSchema = objectSchema({
   lei: stringSchema(40), legalName: stringSchema(500), country: stringSchema(16),
 }, ['lei', 'legalName']);
-const gleifRecord = (value: unknown) => mapClosedRecord(
-  value, GLEIF_RECORD_KEYS, ['lei', 'legalName'],
+const gleifAddress = (value: unknown) => mapClosedRecord(value, GLEIF_ADDRESS_KEYS, []);
+const gleifRecordV1 = (value: unknown) => mapClosedRecord(
+  value, GLEIF_RECORD_KEYS_V1, ['lei', 'legalName'],
+);
+const gleifRecordV2 = (value: unknown) => mapClosedRecord(
+  value, GLEIF_RECORD_KEYS_V2, ['lei', 'legalName'],
+  { headquartersAddress: gleifAddress },
 );
 const gleifParent = (value: unknown) => value === null ? null : mapClosedRecord(
   value, GLEIF_PARENT_KEYS, ['lei', 'legalName'],
 );
-const gleifData = (value: unknown) => mapClosedRecord(value, ['records', 'parent'], [], {
-  records: (items) => mapArray(items, gleifRecord), parent: gleifParent,
+const gleifDataV1 = (value: unknown) => mapClosedRecord(value, ['records', 'parent'], [], {
+  records: (items) => mapArray(items, gleifRecordV1), parent: gleifParent,
 });
-const gleifDefinition = definition(
+const gleifDataV2 = (value: unknown) => mapClosedRecord(value, ['records', 'parent'], [], {
+  records: (items) => mapArray(items, gleifRecordV2), parent: gleifParent,
+});
+const gleifDefinitionV1 = definition(
   'gleif-fetch/v1',
   objectSchema({
-    records: arraySchema(50, gleifRecordSchema),
+    records: arraySchema(50, gleifRecordSchemaV1),
     parent: { oneOf: [{ type: 'null' }, gleifParentSchema] },
   }, []),
-  gleifData,
+  gleifDataV1,
+);
+const gleifDefinition = definition(
+  'gleif-fetch/v2',
+  objectSchema({
+    records: arraySchema(50, gleifRecordSchemaV2),
+    parent: { oneOf: [{ type: 'null' }, gleifParentSchema] },
+  }, []),
+  gleifDataV2,
 );
 
 const chCompanySchema = objectSchema({
   companyNumber: stringSchema(80), title: stringSchema(500), companyStatus: stringSchema(80),
 }, ['companyNumber', 'title', 'companyStatus']);
-const chOfficerSchema = objectSchema({
+const chOfficerSchemaV1 = objectSchema({
   name: stringSchema(500), officerRole: stringSchema(120),
   resignedOn: stringSchema(80), officerId: stringSchema(160),
 }, ['name', 'officerRole']);
-const companiesHouseData = (value: unknown) => mapClosedRecord(
+const chOfficerSchemaV2 = objectSchema({
+  name: stringSchema(500), officerRole: stringSchema(120),
+  resignedOn: stringSchema(80), officerId: stringSchema(160),
+  occupation: stringSchema(120), appointedOn: stringSchema(10),
+}, ['name', 'officerRole']);
+const makeCompaniesHouseData = (officerKeys: readonly string[]) => (value: unknown) => mapClosedRecord(
   value, ['companies', 'officers', 'profile', 'corporateControllers', 'foreignSignificantControl'], [], {
     profile: (item) => mapClosedRecord(item, [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'incorporationDate',
       'lastAccountsType', 'accountsNextDue', 'accountsOverdue'], [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'accountsOverdue'],
@@ -724,23 +769,36 @@ const companiesHouseData = (value: unknown) => mapClosedRecord(
       mapClosedRecord(item, CH_COMPANY_KEYS, ['companyNumber', 'title', 'companyStatus'])
     )),
     officers: (items) => mapArray(items, (item) => (
-      mapClosedRecord(item, CH_OFFICER_KEYS, ['name', 'officerRole'])
+      mapClosedRecord(item, officerKeys, ['name', 'officerRole'])
     )),
     corporateControllers: (items) => mapArray(items, item => mapClosedRecord(item, ['name', 'registrationNumber'], ['name'])),
   },
 );
-const companiesHouseDefinition = definition(
+const companiesHouseBaseProfileSchema = objectSchema({
+  companyNumber: stringSchema(8), title: stringSchema(500), companyStatus: stringSchema(80),
+  sicCodes: arraySchema(5, stringSchema(5)), previousNames: arraySchema(10, stringSchema(160)),
+  incorporationDate: stringSchema(10), lastAccountsType: stringSchema(49), accountsNextDue: stringSchema(10),
+  accountsOverdue: { type: 'boolean' },
+}, [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'accountsOverdue']);
+const companiesHouseDefinitionV1 = definition(
   'companies-house-search/v1',
   objectSchema({
-    profile: objectSchema({ companyNumber: stringSchema(8), title: stringSchema(500), companyStatus: stringSchema(80),
-      sicCodes: arraySchema(5, stringSchema(5)), previousNames: arraySchema(10, stringSchema(160)),
-      incorporationDate: stringSchema(10), lastAccountsType: stringSchema(49), accountsNextDue: stringSchema(10),
-      accountsOverdue: { type: 'boolean' } }, [...CH_COMPANY_KEYS, 'sicCodes', 'previousNames', 'accountsOverdue']),
-    companies: arraySchema(5, chCompanySchema), officers: arraySchema(50, chOfficerSchema),
+    profile: companiesHouseBaseProfileSchema,
+    companies: arraySchema(5, chCompanySchema), officers: arraySchema(50, chOfficerSchemaV1),
     corporateControllers: arraySchema(25, objectSchema({ name: stringSchema(160), registrationNumber: stringSchema(8) }, ['name'])),
     foreignSignificantControl: { type: 'boolean', const: true },
   }, []),
-  companiesHouseData,
+  makeCompaniesHouseData(CH_OFFICER_KEYS_V1),
+);
+const companiesHouseDefinition = definition(
+  'companies-house-search/v2',
+  objectSchema({
+    profile: companiesHouseBaseProfileSchema,
+    companies: arraySchema(5, chCompanySchema), officers: arraySchema(50, chOfficerSchemaV2),
+    corporateControllers: arraySchema(25, objectSchema({ name: stringSchema(160), registrationNumber: stringSchema(8) }, ['name'])),
+    foreignSignificantControl: { type: 'boolean', const: true },
+  }, []),
+  makeCompaniesHouseData(CH_OFFICER_KEYS_V2),
 );
 
 const dirigeantSchema = objectSchema({
@@ -996,12 +1054,13 @@ const googlePlacesDiscoverDefinition = definition('google-places-discover/v1',
   }));
 export const CATALOG_RESULT_PROJECTION_DEFINITIONS = Object.freeze([
   searxDefinition, socialSearchDefinition, socialFetchDefinition, wikidataSparqlDefinition,
-  osmDefinition, wikidataEntityDefinition, gleifDefinition, companiesHouseDefinition,
+  osmDefinition, wikidataEntityDefinition, gleifDefinitionV1, gleifDefinition,
+  companiesHouseDefinitionV1, companiesHouseDefinition,
   inpiDefinition, googlePatentsDefinition, tradeFairDefinition, mapYourShowDefinition,
   deepseekSearchDefinition, deepseekFetchDefinition,
   searchResultDefinition('serper-search/v1'), searchResultDefinition('brave-search/v1'),
   searchResultDefinition('exa-search/v1'), googlePlacesSearchDefinition, googlePlacesDiscoverDefinition,
-  viesCheckResultProjection, socialSearchSerperProjection, socialSearchExaPeopleProjection,
+  viesCheckResultProjectionV1, viesCheckResultProjection, socialSearchSerperProjection, socialSearchExaPeopleProjection,
 ] as const);
 
 export function getCatalogResultProjectionSchema(toolId: string): TypedProjectionSchema {

@@ -1,14 +1,45 @@
 import { MONITORED_COMPANY_PARSER_VERSION } from "../acquisition/clean";
+import { readDirectoryAddress } from "./directory-address-contract";
 import { validExternalId, validGenericExternalId } from "./raw-source-external-id";
 import {
+  RAW_PAYLOAD_MAX_ARRAY_LENGTH,
+  RAW_PAYLOAD_MAX_DEPTH,
+  RAW_PAYLOAD_MAX_NODES,
+  RAW_PAYLOAD_MAX_OBJECT_KEYS,
+} from "./raw-source-field-contract";
+import {
+  COMPANY_NAME_CHARSET_RE,
+  hasEdgeWhitespace,
+  hasHtmlInjection,
+  isAmbiguousSubjectSocialUrl,
   isCanonicalProvenanceSourceUrl,
   isContactFreeText,
   isCompanySourceHost,
+  isDisallowedSocialUrl,
   isProviderCompanyName,
+  isSafeBusinessTerm,
+  isSafeBusinessText,
+  isSafeCategoryCode,
+  isSafeCompanyRoleCode,
+  isSafeCompanySocialUrl,
+  isSafeCompanyWebsiteUrl,
+  isSafeDeviceClass,
+  isSafeEmployeeBand,
+  isSafeFdaKNumber,
+  isSafeFoundedYear,
+  isSafeIsoDate,
+  isSafeNonPersonalUrl,
+  isSafePostalCode,
+  isSafeRegistrationNumber,
+  isSafeRegulationNumber,
+  isSafeTedNationalIdentifier,
+  isSafeVatId,
   isSecretFreeText,
   isStableSafeHttpsUrl,
   normalizeRawSourceProviderPayload,
+  REGISTRY_NUMBER_CHARSET_RE,
   RELAXED_PROVENANCE_PAGE_PROVIDERS,
+  STRUCTURED_DIRECTORY_PARSE_SOURCES,
 } from "./raw-source-provider-normalizer";
 
 type JsonRecord = Record<string, unknown>;
@@ -66,7 +97,7 @@ const GOVERNED_PROVIDERS = new Set([
 const LICENSES_BY_PROVIDER: Readonly<Record<string, ReadonlySet<string>>> =
   Object.freeze({
     registry: new Set(["public", "licensed", "byo"]),
-    directory: new Set(["public", "licensed", "byo"]),
+    directory: new Set(["public", "licensed", "byo", "SOURCE_SPECIFIC_RESTRICTED"]),
     channel_catalog: new Set(["public", "licensed", "byo"]),
     google_places: new Set(["GOOGLE_MAPS_PLACE_ID_ONLY"]),
     wikidata: new Set(["CC0-1.0"]),
@@ -80,20 +111,19 @@ const LICENSES_BY_PROVIDER: Readonly<Record<string, ReadonlySet<string>>> =
   });
 const SHA256 = /^[0-9a-f]{64}$/u;
 const UUID =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+const LOWER_UUID =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const DOMAIN =
   /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
-const STRUCTURED_TOKEN = /^[\p{L}\p{N}][\p{L}\p{N} ._+&'(),/#:-]*$/u;
-const STRUCTURED_TOKEN_WITH_CJK_DOT = /^[\p{L}\p{N}][\p{L}\p{N} ._+&'(),/#:・-]*$/u;
-
-function directoryEnhancedKatakanaDotAllowed(): boolean {
-  return (
-    process.env.DIRECTORY_CARD_EVIDENCE_ENABLED === "1" &&
-    process.env.DIRECTORY_MEMBER_CONTACT_ADDRESS_ENABLED === "1"
-  );
-}
 const CODE_TOKEN = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,79}$/u;
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
+
+// Pre-normalization raw input bounds allow normalizers to truncate long lists (e.g., TED notices
+// with >50 winner relationships) and drop invalid optional fields before strict governed bounds run.
+const RAW_INPUT_MAX_NODES = 16_384;
+const RAW_INPUT_MAX_ARRAY_LENGTH = 2_000;
+const RAW_INPUT_MAX_OBJECT_KEYS = 96;
 
 function record(value: unknown): JsonRecord | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
@@ -109,16 +139,16 @@ class InvalidProviderContainerError extends Error {}
 
 function withoutUndefined(
   value: unknown,
-  state = { remaining: 256, ancestors: new Set<object>() },
+  state = { remaining: RAW_INPUT_MAX_NODES, ancestors: new Set<object>() },
   depth = 0,
 ): unknown {
   state.remaining -= 1;
-  if (state.remaining < 0 || depth > 6) {
+  if (state.remaining < 0 || depth > RAW_PAYLOAD_MAX_DEPTH) {
     throw new InvalidProviderContainerError("provider payload bounds exceeded");
   }
   if (Array.isArray(value)) {
     if (
-      value.length > 20 ||
+      value.length > RAW_INPUT_MAX_ARRAY_LENGTH ||
       Object.getOwnPropertySymbols(value).length > 0 ||
       Object.keys(value).length !== value.length
     ) {
@@ -149,7 +179,10 @@ function withoutUndefined(
     throw new InvalidProviderContainerError("cyclic provider payload");
   }
   const ownKeys = Reflect.ownKeys(input);
-  if (ownKeys.length > 32 || ownKeys.some((key) => typeof key === "symbol")) {
+  if (
+    ownKeys.length > RAW_INPUT_MAX_OBJECT_KEYS ||
+    ownKeys.some((key) => typeof key === "symbol")
+  ) {
     throw new InvalidProviderContainerError("invalid provider object keys");
   }
   const descriptors = Object.getOwnPropertyDescriptors(input);
@@ -168,6 +201,25 @@ function withoutUndefined(
   } finally {
     state.ancestors.delete(input);
   }
+}
+
+/** Exact post-normalization container bounds check mirroring PostgreSQL `raw_source_json_shape_valid_v2`. */
+function withinGovernedPayloadBounds(
+  value: unknown,
+  state = { remaining: RAW_PAYLOAD_MAX_NODES },
+  depth = 0,
+): boolean {
+  state.remaining -= 1;
+  if (state.remaining < 0 || depth > RAW_PAYLOAD_MAX_DEPTH) return false;
+  if (Array.isArray(value)) {
+    if (value.length > RAW_PAYLOAD_MAX_ARRAY_LENGTH) return false;
+    return value.every((item) => withinGovernedPayloadBounds(item, state, depth + 1));
+  }
+  const input = record(value);
+  if (!input) return true;
+  const keys = Object.keys(input);
+  if (keys.length > RAW_PAYLOAD_MAX_OBJECT_KEYS) return false;
+  return keys.every((key) => withinGovernedPayloadBounds(input[key], state, depth + 1));
 }
 
 function exactKeys(value: JsonRecord, keys: readonly string[]): boolean {
@@ -189,14 +241,15 @@ function ordinalCompare(left: string, right: string): number {
 }
 
 export function structuredToken(value: unknown, maximumBytes = 80): value is string {
-  if (typeof value !== "string") return false;
-  const trimmed = value.normalize("NFKC").trim();
+  if (typeof value !== "string" || value.length === 0) return false;
   return (
-    trimmed === value &&
-    Buffer.byteLength(trimmed, "utf8") <= maximumBytes &&
-    STRUCTURED_TOKEN.test(trimmed) &&
-    trimmed.split(/\s+/u).length <= 8 &&
-    isContactFreeText(trimmed)
+    value.normalize("NFKC") === value &&
+    !hasEdgeWhitespace(value) &&
+    !hasHtmlInjection(value) &&
+    Buffer.byteLength(value, "utf8") <= maximumBytes &&
+    COMPANY_NAME_CHARSET_RE.test(value) &&
+    value.split(/ +/u).length <= 8 &&
+    isContactFreeText(value)
   );
 }
 
@@ -213,54 +266,39 @@ function codeToken(value: unknown, maximumBytes = 80): value is string {
 /**
  * 注册号专用 token：纯字母数字注册号（如 Companies House 的 8 位数字、OpenCorporates 的
  * 各国编号）不能被「电话形态」防线（CONTACT_LIKE_PHONE：≥7 位连续数字）误杀——
- * 注册号本身就是/常含长数字串。仍然拒绝 PII/密钥形态，并限形状与长度。
+ * 注册号本身就是/常含长数字串。使用显式 Unicode 字符集清单（与 SQL 1:1 一致），仍然拒绝 PII/密钥形态。
  */
 function companyRegistryNumberToken(value: unknown, maximumBytes = 80): value is string {
   return (
     typeof value === "string" &&
     value.normalize("NFKC") === value &&
+    !hasEdgeWhitespace(value) &&
     Buffer.byteLength(value, "utf8") <= maximumBytes &&
-    /^[\p{L}\p{N}][\p{L}\p{N} ._:/-]*$/u.test(value) &&
+    REGISTRY_NUMBER_CHARSET_RE.test(value) &&
     isSecretFreeText(value)
-  );
-}
-
-function providerIdentifierToken(
-  value: unknown,
-  maximumBytes = 80,
-): value is string {
-  return (
-    typeof value === "string" &&
-    value.normalize("NFKC") === value &&
-    Buffer.byteLength(value, "utf8") <= maximumBytes &&
-    /^[\p{L}\p{N}][\p{L}\p{N} ._:/-]*$/u.test(value) &&
-    isContactFreeText(value)
   );
 }
 
 function tokenArray(
   value: unknown,
-  predicate: (item: unknown) => boolean = structuredToken,
+  predicate: (item: unknown) => boolean = isSafeBusinessTerm,
+  maxItems = 50,
 ): value is unknown[] {
   return (
     Array.isArray(value) &&
-    value.length <= 20 &&
+    value.length <= maxItems &&
     value.every((item) => predicate(item))
   );
 }
 
-export function validCompanyName(
-  value: unknown,
-  allowKatakanaDot = directoryEnhancedKatakanaDotAllowed(),
-): value is string {
-  if (typeof value !== "string") return false;
-  const normalized = value.normalize("NFKC").trim();
-  const tokenRe = allowKatakanaDot ? STRUCTURED_TOKEN_WITH_CJK_DOT : STRUCTURED_TOKEN;
+export function validCompanyName(value: unknown): value is string {
+  if (typeof value !== "string" || value.length === 0) return false;
   return (
-    normalized === value &&
+    value.normalize("NFKC") === value &&
+    !hasEdgeWhitespace(value) &&
     Buffer.byteLength(value, "utf8") <= 160 &&
-    tokenRe.test(value) &&
-    value.split(/\s+/u).length <= 16 &&
+    COMPANY_NAME_CHARSET_RE.test(value) &&
+    value.split(/ +/u).length <= 16 &&
     isProviderCompanyName(value)
   );
 }
@@ -331,17 +369,23 @@ function validIdentifier(providerKey: string, value: unknown): boolean {
       (scheme === "registry-id" &&
         CODE_TOKEN.test(identifier) &&
         isContactFreeText(identifier)) ||
+      (/^registry-id:[a-z]{2}$/u.test(scheme) &&
+        isSafeRegistrationNumber(identifier)) ||
+      (/^vat-id(?::[a-z]{2})?$/u.test(scheme) && isSafeVatId(identifier)) ||
       (scheme === "lei" && /^[A-Z0-9]{20}$/u.test(identifier))
+    );
+  }
+  if (providerKey === "directory") {
+    return (
+      (/^vat-id(?::[a-z]{2})?$/u.test(scheme) && isSafeVatId(identifier)) ||
+      (/^registry-id(?::[a-z]{2})?$/u.test(scheme) &&
+        isSafeRegistrationNumber(identifier))
     );
   }
   if (providerKey === "ted") {
     return (
       /^ted-natid(?::[a-z]{2})?$/u.test(scheme) &&
-      /^[\p{L}\p{N}][\p{L}\p{N} ._:/-]{0,79}$/u.test(identifier) &&
-      // TED winner-identifier 常是纯数字国家税号（如意大利 partita IVA 11 位）。它与
-      // 电话号码同样过不了防 PII 守卫，但登记号是公司事实（🟢）、scheme 已限定国别；
-      // 仅对 ted 放行纯数字形态（2026-11-10 run 7a616c8a：85/88 条因此整条拒收）。
-      (/^\d{6,20}$/u.test(identifier) || isContactFreeText(identifier))
+      isSafeTedNationalIdentifier(identifier)
     );
   }
   if (providerKey === "openfda") {
@@ -362,7 +406,7 @@ function validIdentifier(providerKey: string, value: unknown): boolean {
     // Google Maps Place ID（Terms §3.2.3 允许长期留存的唯一标识）：ASCII 字母数字与 _/-，允许长数字段。
     return (
       scheme === "google-place-id" &&
-      /^[A-Za-z0-9_-]{1,256}$/u.test(identifier) &&
+      /^[A-Za-z0-9_-]{1,128}$/u.test(identifier) &&
       isSecretFreeText(identifier)
     );
   }
@@ -373,35 +417,219 @@ function validSourceClass(value: unknown): value is string {
   return typeof value === "string" && SOURCE_CLASSES.has(value);
 }
 
-function validRegistryAttributes(value: JsonRecord): boolean {
-  if (!keysWithin(value, ["employee_band", "employees", "products"])) {
+const DIRECTORY_PARSE_SOURCES = new Set([
+  "nuxt_data",
+  "json_ld",
+  "cphi_json",
+  "dom",
+  "card",
+  "model",
+]);
+
+function validRegistryMetadataObject(value: unknown): boolean {
+  const reg = record(value);
+  if (
+    !reg ||
+    Object.keys(reg).length === 0 ||
+    !keysWithin(reg, [
+      "headquarters_address",
+      "incorporation_date",
+      "jurisdiction",
+      "legal_form",
+      "previous_names",
+      "reg_number",
+      "registered_address",
+      "sic_codes",
+      "status",
+      "vat_id",
+    ])
+  ) {
     return false;
   }
   return (
-    (value.products === undefined || tokenArray(value.products)) &&
-    (value.employee_band === undefined ||
-      (typeof value.employee_band === "string" &&
-        /^\d{1,7}(?:-\d{1,7}|\+)$/u.test(value.employee_band))) &&
+    (reg.legal_form === undefined || isSafeBusinessText(reg.legal_form, 120, 360)) &&
+    (reg.status === undefined || isSafeBusinessText(reg.status, 80, 240)) &&
+    (reg.incorporation_date === undefined || isSafeIsoDate(reg.incorporation_date)) &&
+    (reg.jurisdiction === undefined || isSafeBusinessText(reg.jurisdiction, 64, 160)) &&
+    (reg.registered_address === undefined ||
+      isSafeBusinessText(reg.registered_address, 300, 900)) &&
+    (reg.headquarters_address === undefined ||
+      isSafeBusinessText(reg.headquarters_address, 300, 900)) &&
+    (reg.sic_codes === undefined ||
+      (Array.isArray(reg.sic_codes) &&
+        reg.sic_codes.length >= 1 &&
+        reg.sic_codes.length <= 10 &&
+        reg.sic_codes.every(
+          (code) => typeof code === "string" && /^[A-Za-z0-9.-]{2,16}$/u.test(code),
+        ))) &&
+    (reg.previous_names === undefined ||
+      (Array.isArray(reg.previous_names) &&
+        reg.previous_names.length >= 1 &&
+        reg.previous_names.length <= 20 &&
+        reg.previous_names.every((item) => isSafeBusinessText(item, 160, 480)))) &&
+    (reg.reg_number === undefined || isSafeRegistrationNumber(reg.reg_number)) &&
+    (reg.vat_id === undefined || isSafeVatId(reg.vat_id))
+  );
+}
+
+function validRegistryAttributes(value: JsonRecord): boolean {
+  if (
+    !keysWithin(value, [
+      "address_line_1",
+      "address_line_2",
+      "certifications",
+      "city",
+      "description",
+      "employee_band",
+      "employees",
+      "founded_year",
+      "keywords",
+      "postal_code",
+      "products",
+      "registration_number",
+      "registry",
+      "served_industries",
+      "size_tier",
+      "trade_roles",
+      "vat_id",
+    ])
+  ) {
+    return false;
+  }
+  return (
+    (value.products === undefined || tokenArray(value.products, isSafeBusinessTerm, 50)) &&
+    (value.keywords === undefined || tokenArray(value.keywords, isSafeBusinessTerm, 50)) &&
+    (value.description === undefined ||
+      isSafeBusinessText(value.description, 1_500, 4_096)) &&
+    (value.certifications === undefined ||
+      tokenArray(value.certifications, isSafeBusinessTerm, 30)) &&
+    (value.trade_roles === undefined ||
+      tokenArray(value.trade_roles, (item) => isSafeBusinessText(item, 64, 256), 20)) &&
+    (value.served_industries === undefined ||
+      tokenArray(value.served_industries, isSafeBusinessTerm, 30)) &&
+    (value.employee_band === undefined || isSafeEmployeeBand(value.employee_band)) &&
     (value.employees === undefined ||
       (Number.isSafeInteger(value.employees) &&
         Number(value.employees) >= 0 &&
-        Number(value.employees) <= 10_000_000_000))
+        Number(value.employees) <= 10_000_000_000)) &&
+    (value.size_tier === undefined || isSafeBusinessText(value.size_tier, 40, 120)) &&
+    (value.founded_year === undefined || isSafeFoundedYear(value.founded_year)) &&
+    (value.vat_id === undefined || isSafeVatId(value.vat_id)) &&
+    (value.registration_number === undefined ||
+      isSafeRegistrationNumber(value.registration_number)) &&
+    (value.city === undefined || isSafeBusinessText(value.city, 120, 360)) &&
+    (value.address_line_1 === undefined ||
+      isSafeBusinessText(value.address_line_1, 200, 600)) &&
+    (value.address_line_2 === undefined ||
+      isSafeBusinessText(value.address_line_2, 200, 600)) &&
+    (value.postal_code === undefined || isSafePostalCode(value.postal_code)) &&
+    (value.registry === undefined || validRegistryMetadataObject(value.registry))
   );
 }
 
 function validDirectoryAttributes(value: JsonRecord): boolean {
+  const allowAmbiguousSocial =
+    typeof value.parse_source === "string" &&
+    STRUCTURED_DIRECTORY_PARSE_SOURCES.has(value.parse_source);
   return (
     keysWithin(value, [
+      "address_line_1",
+      "address_line_2",
+      "business_text",
+      "certifications",
+      "city",
+      "description",
       "detail_url",
+      "directory_address",
+      "employee_band",
+      "employees",
+      "founded_year",
+      "keywords",
+      "listing_location",
+      "locations",
+      "memberships",
+      "parse_source",
+      "postal_code",
+      "products",
+      "raw_trade_roles",
+      "registration_number",
+      "represented_brands",
+      "served_industries",
+      "size_tier",
+      "social_links",
       "source_class",
       "source_directory",
       "source_kind",
+      "trade_roles",
+      "unverified_social_links",
+      "vat_id",
+      "website_url",
     ]) &&
-    (value.detail_url === undefined ||
-      isCanonicalProvenanceSourceUrl(value.detail_url)) &&
     validDomain(value.source_directory) &&
     value.source_kind === "directory" &&
-    value.source_class === "industry_data"
+    value.source_class === "industry_data" &&
+    (value.detail_url === undefined || isSafeNonPersonalUrl(value.detail_url)) &&
+    (value.website_url === undefined || isSafeCompanyWebsiteUrl(value.website_url)) &&
+    (value.products === undefined || tokenArray(value.products, isSafeBusinessTerm, 50)) &&
+    (value.keywords === undefined || tokenArray(value.keywords, isSafeBusinessTerm, 50)) &&
+    (value.business_text === undefined ||
+      isSafeBusinessText(value.business_text, 1_000, 3_000)) &&
+    (value.description === undefined ||
+      isSafeBusinessText(value.description, 1_500, 4_096)) &&
+    (value.trade_roles === undefined ||
+      tokenArray(value.trade_roles, (item) => isSafeBusinessText(item, 64, 256), 20)) &&
+    (value.raw_trade_roles === undefined ||
+      tokenArray(value.raw_trade_roles, (item) => isSafeBusinessText(item, 80, 320), 20)) &&
+    (value.employee_band === undefined || isSafeEmployeeBand(value.employee_band)) &&
+    (value.employees === undefined ||
+      (Number.isSafeInteger(value.employees) &&
+        Number(value.employees) >= 0 &&
+        Number(value.employees) <= 10_000_000_000)) &&
+    (value.size_tier === undefined || isSafeBusinessText(value.size_tier, 40, 120)) &&
+    (value.founded_year === undefined || isSafeFoundedYear(value.founded_year)) &&
+    (value.vat_id === undefined || isSafeVatId(value.vat_id)) &&
+    (value.registration_number === undefined ||
+      isSafeRegistrationNumber(value.registration_number)) &&
+    (value.certifications === undefined ||
+      tokenArray(value.certifications, isSafeBusinessTerm, 30)) &&
+    (value.memberships === undefined ||
+      tokenArray(value.memberships, isSafeBusinessTerm, 20)) &&
+    (value.served_industries === undefined ||
+      tokenArray(value.served_industries, isSafeBusinessTerm, 30)) &&
+    (value.represented_brands === undefined ||
+      tokenArray(
+        value.represented_brands,
+        (item) => isSafeBusinessText(item, 120, 480),
+        30,
+      )) &&
+    (value.listing_location === undefined ||
+      isSafeBusinessText(value.listing_location, 160, 480)) &&
+    (value.city === undefined || isSafeBusinessText(value.city, 120, 360)) &&
+    (value.address_line_1 === undefined ||
+      isSafeBusinessText(value.address_line_1, 200, 600)) &&
+    (value.address_line_2 === undefined ||
+      isSafeBusinessText(value.address_line_2, 200, 600)) &&
+    (value.postal_code === undefined || isSafePostalCode(value.postal_code)) &&
+    (value.directory_address === undefined ||
+      readDirectoryAddress(value.directory_address) !== undefined) &&
+    (value.locations === undefined ||
+      tokenArray(value.locations, (item) => isSafeBusinessText(item, 160, 480), 20)) &&
+    (value.social_links === undefined ||
+      tokenArray(
+        value.social_links,
+        (item) => isSafeCompanySocialUrl(item, allowAmbiguousSocial),
+        10,
+      )) &&
+    (value.unverified_social_links === undefined ||
+      tokenArray(
+        value.unverified_social_links,
+        (item) =>
+          isSafeCompanySocialUrl(item, true) && isAmbiguousSubjectSocialUrl(item),
+        10,
+      )) &&
+    (value.parse_source === undefined ||
+      (typeof value.parse_source === "string" &&
+        DIRECTORY_PARSE_SOURCES.has(value.parse_source)))
   );
 }
 
@@ -473,21 +701,127 @@ function validMonitoredSource(value: unknown): boolean {
   );
 }
 
+function validFairCategories(value: unknown): boolean {
+  if (!Array.isArray(value) || value.length > 30) return false;
+  return value.every((item) => {
+    const obj = record(item);
+    return Boolean(
+      obj &&
+        keysWithin(obj, ["code", "label"]) &&
+        isSafeBusinessText(obj.label, 160, 640) &&
+        (obj.code === undefined || isSafeCategoryCode(obj.code)),
+    );
+  });
+}
+
+function validFairProductDetails(value: unknown): boolean {
+  if (!Array.isArray(value) || value.length > 30) return false;
+  return value.every((item) => {
+    const obj = record(item);
+    return Boolean(
+      obj &&
+        keysWithin(obj, ["description", "isInnovative", "isNew", "name"]) &&
+        isSafeBusinessText(obj.name, 200, 800) &&
+        (obj.description === undefined ||
+          isSafeBusinessText(obj.description, 500, 2_000)) &&
+        (obj.isNew === undefined || typeof obj.isNew === "boolean") &&
+        (obj.isInnovative === undefined || typeof obj.isInnovative === "boolean"),
+    );
+  });
+}
+
+function validFairSignals(value: unknown): boolean {
+  const sig = record(value);
+  if (
+    !sig ||
+    Object.keys(sig).length === 0 ||
+    !keysWithin(sig, [
+      "exhtags",
+      "is_new_exhibitor",
+      "pavilions",
+      "product_launch",
+      "product_launch_labels",
+    ])
+  ) {
+    return false;
+  }
+  return (
+    (sig.is_new_exhibitor === undefined ||
+      typeof sig.is_new_exhibitor === "boolean") &&
+    (sig.product_launch === undefined || typeof sig.product_launch === "boolean") &&
+    (sig.product_launch_labels === undefined ||
+      tokenArray(
+        sig.product_launch_labels,
+        (item) => isSafeBusinessText(item, 80, 320),
+        16,
+      )) &&
+    (sig.pavilions === undefined ||
+      tokenArray(sig.pavilions, (item) => isSafeBusinessText(item, 80, 320), 16)) &&
+    (sig.exhtags === undefined ||
+      tokenArray(sig.exhtags, (item) => isSafeBusinessText(item, 80, 320), 20))
+  );
+}
+
 function validTradeFairAttributes(value: JsonRecord): boolean {
   return (
     keysWithin(value, [
+      "certifications",
+      "city",
+      "description",
+      "distributor_candidate",
+      "fair_categories",
+      "fair_signals",
       "hall",
       "hiring_signal",
+      "keywords",
+      "pps_answers",
+      "product_details",
       "products",
+      "represented_brands",
+      "served_industries",
+      "show_objective",
+      "social_links",
       "source_class",
       "source_fair",
       "source_kind",
       "stand",
+      "trade_roles",
+      "website_url",
     ]) &&
     (value.hall === undefined || structuredToken(value.hall, 40)) &&
     (value.hiring_signal === undefined ||
       typeof value.hiring_signal === "boolean") &&
-    (value.products === undefined || tokenArray(value.products)) &&
+    (value.products === undefined || tokenArray(value.products, isSafeBusinessTerm, 50)) &&
+    (value.keywords === undefined || tokenArray(value.keywords, isSafeBusinessTerm, 50)) &&
+    (value.description === undefined ||
+      isSafeBusinessText(value.description, 1_500, 4_096)) &&
+    (value.show_objective === undefined ||
+      isSafeBusinessText(value.show_objective, 500, 2_000)) &&
+    (value.fair_categories === undefined ||
+      validFairCategories(value.fair_categories)) &&
+    (value.pps_answers === undefined ||
+      tokenArray(value.pps_answers, (item) => isSafeBusinessText(item, 160, 640), 30)) &&
+    (value.product_details === undefined ||
+      validFairProductDetails(value.product_details)) &&
+    (value.represented_brands === undefined ||
+      tokenArray(
+        value.represented_brands,
+        (item) => isSafeBusinessText(item, 120, 480),
+        30,
+      )) &&
+    (value.trade_roles === undefined ||
+      tokenArray(value.trade_roles, (item) => isSafeBusinessText(item, 64, 256), 20)) &&
+    (value.distributor_candidate === undefined ||
+      typeof value.distributor_candidate === "boolean") &&
+    (value.fair_signals === undefined || validFairSignals(value.fair_signals)) &&
+    (value.certifications === undefined ||
+      tokenArray(value.certifications, isSafeBusinessTerm, 30)) &&
+    (value.served_industries === undefined ||
+      tokenArray(value.served_industries, isSafeBusinessTerm, 30)) &&
+    (value.city === undefined || isSafeBusinessText(value.city, 120, 360)) &&
+    (value.website_url === undefined || isSafeCompanyWebsiteUrl(value.website_url)) &&
+    (value.social_links === undefined ||
+      tokenArray(value.social_links, isSafeCompanySocialUrl, 10)) &&
     (value.source_class === undefined ||
       value.source_class === "industry_data") &&
     (value.source_fair === undefined || codeToken(value.source_fair, 80)) &&
@@ -504,13 +838,11 @@ function validTedRelationships(value: unknown): boolean {
       relation !== null &&
       keysWithin(relation, ["country", "identifier", "name", "role"]) &&
       (relation.role === "buyer" || relation.role === "winner") &&
-      (relation.name === undefined ||
-        (typeof relation.name === "string" &&
-          relation.name.trim().length > 0 &&
-          relation.name.length <= 200)) &&
+      (relation.name === undefined || isSafeBusinessText(relation.name, 200, 600)) &&
       (relation.country === undefined ||
         (typeof relation.country === "string" && /^[A-Z]{2}$/u.test(relation.country))) &&
-      (relation.identifier === undefined || providerIdentifierToken(relation.identifier, 80))
+      (relation.identifier === undefined ||
+        isSafeTedNationalIdentifier(relation.identifier))
     );
   });
 }
@@ -521,14 +853,25 @@ function validTedAttributes(value: JsonRecord): boolean {
   if (
     !ted ||
     !keysWithin(ted, [
+      "buyer_city",
       "buyer_countries",
+      "buyer_internet_address",
+      "buyer_names",
       "cpv",
+      "description_lot",
+      "notice_title",
       "notice_type",
       "publication_date",
       "publication_number",
       "relationships",
+      "relationships_truncated",
       "self_role",
+      "title_lot",
+      "total_value",
+      "total_value_cur",
+      "winner_city",
       "winner_identifier",
+      "winner_size",
     ])
   ) {
     return false;
@@ -543,19 +886,69 @@ function validTedAttributes(value: JsonRecord): boolean {
       tokenArray(
         ted.cpv,
         (item) => typeof item === "string" && /^\d{8}$/u.test(item),
+        50,
       )) &&
     (ted.buyer_countries === undefined ||
       tokenArray(
         ted.buyer_countries,
         (item) => typeof item === "string" && /^[A-Z]{2,3}$/u.test(item),
+        50,
       )) &&
+    (ted.buyer_names === undefined ||
+      tokenArray(ted.buyer_names, (item) => isSafeBusinessText(item, 200, 600), 30)) &&
+    (ted.buyer_city === undefined ||
+      tokenArray(ted.buyer_city, (item) => isSafeBusinessText(item, 120, 360), 30)) &&
+    (ted.buyer_internet_address === undefined ||
+      tokenArray(ted.buyer_internet_address, isSafeNonPersonalUrl, 20)) &&
+    (ted.total_value === undefined ||
+      (typeof ted.total_value === "number" &&
+        Number.isFinite(ted.total_value) &&
+        ted.total_value >= 0 &&
+        ted.total_value <= 1_000_000_000_000_000)) &&
+    (ted.total_value_cur === undefined ||
+      (typeof ted.total_value_cur === "string" &&
+        /^[A-Z]{3}$/u.test(ted.total_value_cur))) &&
+    (ted.notice_title === undefined ||
+      isSafeBusinessText(ted.notice_title, 500, 2_000)) &&
+    (ted.title_lot === undefined ||
+      tokenArray(ted.title_lot, (item) => isSafeBusinessText(item, 300, 1_200), 50)) &&
+    (ted.description_lot === undefined ||
+      tokenArray(ted.description_lot, (item) => isSafeBusinessText(item, 2_000, 4_096), 50)) &&
     (ted.self_role === undefined || ted.self_role === "winner" || ted.self_role === "buyer") &&
     (ted.relationships === undefined || validTedRelationships(ted.relationships)) &&
+    (ted.relationships_truncated === undefined ||
+      typeof ted.relationships_truncated === "boolean") &&
     (ted.winner_identifier === undefined ||
-      providerIdentifierToken(ted.winner_identifier, 80) ||
-      // 纯数字国家税号是公司事实（同上，仅限 ted 的 winner_identifier）。
-      (typeof ted.winner_identifier === "string" &&
-        /^\d{6,20}$/u.test(ted.winner_identifier)))
+      isSafeTedNationalIdentifier(ted.winner_identifier)) &&
+    (ted.winner_city === undefined ||
+      isSafeBusinessText(ted.winner_city, 120, 360)) &&
+    (ted.winner_size === undefined ||
+      isSafeBusinessText(ted.winner_size, 40, 120))
+  );
+}
+
+function validOpenFdaDeviceFacts(value: unknown): boolean {
+  const facts = record(value);
+  if (
+    !facts ||
+    Object.keys(facts).length === 0 ||
+    !keysWithin(facts, [
+      "deviceClass",
+      "deviceName",
+      "medicalSpecialtyDescription",
+      "regulationNumber",
+    ])
+  ) {
+    return false;
+  }
+  return (
+    (facts.deviceName === undefined ||
+      isSafeBusinessText(facts.deviceName, 200, 800)) &&
+    (facts.deviceClass === undefined || isSafeDeviceClass(facts.deviceClass)) &&
+    (facts.medicalSpecialtyDescription === undefined ||
+      isSafeBusinessText(facts.medicalSpecialtyDescription, 120, 480)) &&
+    (facts.regulationNumber === undefined ||
+      isSafeRegulationNumber(facts.regulationNumber))
   );
 }
 
@@ -565,12 +958,24 @@ function validOpenFdaAttributes(value: JsonRecord): boolean {
   if (
     !fda ||
     !keysWithin(fda, [
+      "address_line_1",
+      "address_line_2",
+      "city",
+      "company_roles",
       "created_date",
+      "device_facts",
+      "disclaimer",
+      "establishment_types",
       "fei_number",
       "initial_importer",
+      "k_number",
       "owner_operator_numbers",
+      "postal_code",
       "product_codes",
+      "proprietary_name",
+      "reg_expiry_date_year",
       "registration_number",
+      "specification_developer",
       "state_code",
       "status_code",
     ])
@@ -579,8 +984,8 @@ function validOpenFdaAttributes(value: JsonRecord): boolean {
   }
   const productCode = (item: unknown) =>
     typeof item === "string" &&
-    /^[A-Z]{3}$/u.test(item) &&
-    isContactFreeText(item);
+    /^[A-Z0-9]{2,10}$/u.test(item) &&
+    isSecretFreeText(item);
   const numericId = (item: unknown) =>
     typeof item === "string" && /^\d{1,32}$/u.test(item);
   const hasStructuredFact =
@@ -597,29 +1002,89 @@ function validOpenFdaAttributes(value: JsonRecord): boolean {
         /^\d{1,3}$/u.test(fda.status_code))) &&
     (fda.state_code === undefined ||
       (typeof fda.state_code === "string" &&
-        /^[A-Z]{2}$/u.test(fda.state_code))) &&
+        /^[A-Z0-9]{2,3}$/u.test(fda.state_code))) &&
     (fda.initial_importer === undefined ||
       typeof fda.initial_importer === "boolean") &&
+    (fda.specification_developer === undefined ||
+      typeof fda.specification_developer === "boolean") &&
     (fda.product_codes === undefined ||
-      tokenArray(fda.product_codes, productCode)) &&
+      tokenArray(fda.product_codes, productCode, 50)) &&
     (fda.owner_operator_numbers === undefined ||
-      tokenArray(fda.owner_operator_numbers, numericId)) &&
+      tokenArray(fda.owner_operator_numbers, numericId, 50)) &&
     (fda.created_date === undefined || validIsoDate(fda.created_date)) &&
-    (value.products === undefined || tokenArray(value.products, productCode))
+    (fda.city === undefined || isSafeBusinessText(fda.city, 120, 360)) &&
+    (fda.address_line_1 === undefined ||
+      isSafeBusinessText(fda.address_line_1, 200, 600)) &&
+    (fda.address_line_2 === undefined ||
+      isSafeBusinessText(fda.address_line_2, 200, 600)) &&
+    (fda.postal_code === undefined || isSafePostalCode(fda.postal_code)) &&
+    (fda.reg_expiry_date_year === undefined ||
+      (typeof fda.reg_expiry_date_year === "string" &&
+        /^\d{4}$/u.test(fda.reg_expiry_date_year))) &&
+    (fda.k_number === undefined || isSafeFdaKNumber(fda.k_number)) &&
+    (fda.proprietary_name === undefined ||
+      tokenArray(
+        fda.proprietary_name,
+        (item) => isSafeBusinessText(item, 120, 480),
+        30,
+      )) &&
+    (fda.establishment_types === undefined ||
+      tokenArray(
+        fda.establishment_types,
+        (item) => isSafeBusinessText(item, 160, 640),
+        20,
+      )) &&
+    (fda.company_roles === undefined ||
+      tokenArray(fda.company_roles, isSafeCompanyRoleCode, 20)) &&
+    (fda.device_facts === undefined ||
+      validOpenFdaDeviceFacts(fda.device_facts)) &&
+    (fda.disclaimer === undefined ||
+      isSafeBusinessText(fda.disclaimer, 240, 720)) &&
+    (value.products === undefined || tokenArray(value.products, isSafeBusinessTerm, 50))
   );
 }
 
 function validPublicWebAttributes(value: JsonRecord): boolean {
   return (
     keysWithin(value, [
+      "certifications",
+      "city",
+      "description",
       "extraction_confidence",
       "extraction_evidence_digest",
+      "founded_year",
       "keywords",
       "products",
+      "represented_brands",
+      "served_industries",
+      "size_tier",
+      "social_links",
       "source_class",
+      "trade_roles",
     ]) &&
-    (value.products === undefined || tokenArray(value.products)) &&
-    (value.keywords === undefined || tokenArray(value.keywords)) &&
+    Array.isArray(value.products) &&
+    tokenArray(value.products, isSafeBusinessTerm, 50) &&
+    Array.isArray(value.keywords) &&
+    tokenArray(value.keywords, isSafeBusinessTerm, 50) &&
+    (value.description === undefined ||
+      isSafeBusinessText(value.description, 1_500, 4_096)) &&
+    (value.certifications === undefined ||
+      tokenArray(value.certifications, isSafeBusinessTerm, 30)) &&
+    (value.trade_roles === undefined ||
+      tokenArray(value.trade_roles, (item) => isSafeBusinessText(item, 64, 256), 20)) &&
+    (value.represented_brands === undefined ||
+      tokenArray(
+        value.represented_brands,
+        (item) => isSafeBusinessText(item, 120, 480),
+        30,
+      )) &&
+    (value.served_industries === undefined ||
+      tokenArray(value.served_industries, isSafeBusinessTerm, 30)) &&
+    (value.size_tier === undefined || isSafeBusinessText(value.size_tier, 40, 120)) &&
+    (value.founded_year === undefined || isSafeFoundedYear(value.founded_year)) &&
+    (value.city === undefined || isSafeBusinessText(value.city, 120, 360)) &&
+    (value.social_links === undefined ||
+      tokenArray(value.social_links, isSafeCompanySocialUrl, 10)) &&
     typeof value.extraction_confidence === "number" &&
     Number.isFinite(value.extraction_confidence) &&
     value.extraction_confidence >= 0 &&
@@ -643,7 +1108,12 @@ function validModelWebSearchAttributes(value: JsonRecord): boolean {
     Array.isArray(value.evidenceUrls) &&
     value.evidenceUrls.length >= 1 &&
     value.evidenceUrls.length <= 3 &&
-    value.evidenceUrls.every((url) => isStableSafeHttpsUrl(url)) &&
+    value.evidenceUrls.every(
+      (url) =>
+        isStableSafeHttpsUrl(url) &&
+        !isDisallowedSocialUrl(url) &&
+        !isAmbiguousSubjectSocialUrl(url),
+    ) &&
     ["deepseek", "searxng", "serper", "brave", "exa"].includes(String(value.searchExecutor)) &&
     (value.searchQuery === undefined ||
       value.searchQuery === null ||
@@ -681,12 +1151,50 @@ function validAttributes(providerKey: string, value: unknown): boolean {
       return validModelWebSearchAttributes(input);
     case "channel_catalog":
       return (
-        exactKeys(input, ["channel_id", "record_id", "source_class"]) &&
+        keysWithin(input, [
+          "certifications",
+          "channel_id",
+          "description",
+          "keywords",
+          "products",
+          "record_id",
+          "represented_brands",
+          "served_industries",
+          "social_links",
+          "source_class",
+          "trade_roles",
+          "unverified_social_links",
+        ]) &&
         typeof input.channel_id === "string" &&
-        UUID.test(input.channel_id) &&
+        LOWER_UUID.test(input.channel_id) &&
         typeof input.record_id === "string" &&
-        UUID.test(input.record_id) &&
-        input.source_class === "industry_data"
+        LOWER_UUID.test(input.record_id) &&
+        input.source_class === "industry_data" &&
+        (input.products === undefined || tokenArray(input.products, isSafeBusinessTerm, 50)) &&
+        (input.keywords === undefined || tokenArray(input.keywords, isSafeBusinessTerm, 50)) &&
+        (input.trade_roles === undefined ||
+          tokenArray(input.trade_roles, (item) => isSafeBusinessText(item, 64, 256), 20)) &&
+        (input.certifications === undefined ||
+          tokenArray(input.certifications, isSafeBusinessTerm, 30)) &&
+        (input.served_industries === undefined ||
+          tokenArray(input.served_industries, isSafeBusinessTerm, 30)) &&
+        (input.represented_brands === undefined ||
+          tokenArray(
+            input.represented_brands,
+            (item) => isSafeBusinessText(item, 120, 480),
+            30,
+          )) &&
+        (input.description === undefined ||
+          isSafeBusinessText(input.description, 1_500, 4_096)) &&
+        (input.social_links === undefined ||
+          tokenArray(input.social_links, (item) => isSafeCompanySocialUrl(item, false), 10)) &&
+        (input.unverified_social_links === undefined ||
+          tokenArray(
+            input.unverified_social_links,
+            (item) =>
+              isSafeCompanySocialUrl(item, true) && isAmbiguousSubjectSocialUrl(item),
+            10,
+          ))
       );
     case "google_places":
       return validGooglePlacesAttributes(input);
@@ -702,7 +1210,7 @@ function validGooglePlacesAttributes(value: JsonRecord): boolean {
   if (!gp || !exactKeys(gp, ["place_id", "source_class"])) return false;
   return (
     typeof gp.place_id === "string" &&
-    /^[A-Za-z0-9_-]{1,256}$/u.test(gp.place_id) &&
+    /^[A-Za-z0-9_-]{1,128}$/u.test(gp.place_id) &&
     isSecretFreeText(gp.place_id) &&
     gp.source_class === "industry_data"
   );
@@ -712,17 +1220,46 @@ function validGooglePlacesAttributes(value: JsonRecord): boolean {
 function validCompaniesHouseRegistryAttributes(value: JsonRecord): boolean {
   if (!exactKeys(value, ["ch_registry"])) return false;
   const ch = record(value.ch_registry);
-  if (!ch || !keysWithin(ch, ["company_number", "company_status", "sic_codes"])) return false;
+  if (
+    !ch ||
+    !keysWithin(ch, [
+      "accounts_next_due",
+      "company_number",
+      "company_status",
+      "incorporation_date",
+      "last_accounts_type",
+      "long_overdue_accounts",
+      "previous_names",
+      "registered_address",
+      "sic_codes",
+    ])
+  ) {
+    return false;
+  }
   return (
     typeof ch.company_number === "string" &&
     /^[A-Z0-9]{1,12}$/u.test(ch.company_number) &&
     (ch.company_status === undefined ||
-      (typeof ch.company_status === "string" &&
-        ch.company_status.length <= 64 &&
-        isSecretFreeText(ch.company_status))) &&
-    (ch.sic_codes === undefined || (Array.isArray(ch.sic_codes) &&
-      ch.sic_codes.length > 0 && ch.sic_codes.length <= 5 &&
-      ch.sic_codes.every((code) => typeof code === 'string' && /^\d{5}$/u.test(code))))
+      isSafeBusinessText(ch.company_status, 64, 160)) &&
+    (ch.sic_codes === undefined ||
+      (Array.isArray(ch.sic_codes) &&
+        ch.sic_codes.length > 0 &&
+        ch.sic_codes.length <= 5 &&
+        ch.sic_codes.every((code) => typeof code === "string" && /^\d{5}$/u.test(code)))) &&
+    (ch.previous_names === undefined ||
+      (Array.isArray(ch.previous_names) &&
+        ch.previous_names.length > 0 &&
+        ch.previous_names.length <= 20 &&
+        ch.previous_names.every((item) => isSafeBusinessText(item, 160, 480)))) &&
+    (ch.incorporation_date === undefined || validIsoDate(ch.incorporation_date)) &&
+    (ch.last_accounts_type === undefined ||
+      (typeof ch.last_accounts_type === "string" &&
+        /^[a-z][a-z-]{0,48}$/u.test(ch.last_accounts_type))) &&
+    (ch.accounts_next_due === undefined || validIsoDate(ch.accounts_next_due)) &&
+    (ch.long_overdue_accounts === undefined ||
+      typeof ch.long_overdue_accounts === "boolean") &&
+    (ch.registered_address === undefined ||
+      isSafeBusinessText(ch.registered_address, 300, 900))
   );
 }
 
@@ -877,7 +1414,8 @@ function validProviderBindings(
           host === "api.fda.gov" &&
           path === "/device/registrationlisting.json" &&
           (identifier === null
-            ? typeof payload.externalId === "string" &&
+            ? fda.registration_number === undefined &&
+              typeof payload.externalId === "string" &&
               /^openfda:[0-9a-f]{64}$/u.test(payload.externalId)
             : identifier.value === fda.registration_number &&
               payload.externalId === `openfda:${String(identifier.value)}`),
@@ -903,6 +1441,13 @@ function validProviderBindings(
     }
     case "google_places":
       return validGooglePlacesBinding(payload, attributes, host, path);
+    case "channel_catalog":
+      return (
+        typeof payload.externalId === "string" &&
+        payload.externalId ===
+          `channel_catalog:${String(attributes.channel_id)}:${String(attributes.record_id)}` &&
+        provenance.parserVersion === "channel_catalog/v1"
+      );
     default:
       return true;
   }
@@ -1018,6 +1563,10 @@ export function validateRawSourceProviderPayload(
     if (!diagnose) probeFail(providerKey, "normalize", input, ["normalizeAttributesOrProvenance"]);
     return reject("PROVIDER_PAYLOAD_SCHEMA_INVALID", normalizationFailures.length ? normalizationFailures : ["payload.normalization"]);
   }
+  if (!withinGovernedPayloadBounds(governed)) {
+    if (!diagnose) probeFail(providerKey, "governed-bounds", governed, ["payload.bounds"]);
+    return reject("PROVIDER_PAYLOAD_SCHEMA_INVALID", ["payload.bounds"]);
+  }
   const bindingFailures: string[] = [];
   const checks: ReadonlyArray<readonly [string, boolean]> = [
     ["externalId", governed.externalId === undefined || validExternalId(providerKey, governed.externalId, governed.monitoredSource !== undefined)],
@@ -1025,6 +1574,7 @@ export function validateRawSourceProviderPayload(
     ["domain", governed.domain === undefined || validDomain(governed.domain)],
     ["country", governed.country === undefined ||
       (typeof governed.country === "string" && /^[A-Z]{2}$/u.test(governed.country))],
+    ["industry", governed.industry === undefined || isSafeBusinessText(governed.industry, 120, 480)],
     ["employeeCount", governed.employeeCount === undefined ||
       (Number.isSafeInteger(governed.employeeCount) &&
         Number(governed.employeeCount) >= 0 &&
@@ -1038,9 +1588,10 @@ export function validateRawSourceProviderPayload(
     ["bindings", validProviderBindings(providerKey, governed, diagnose ? clause => bindingFailures.push(clause) : undefined)],
     ["identifier", validIdentifier(providerKey, governed.identifier)],
     ["provenance", validProvenance(providerKey, governed.provenance)],
-    ["license", governed.license === undefined ||
-      (typeof governed.license === "string" && LICENSES_BY_PROVIDER[providerKey]?.has(governed.license) === true) ||
-      (["wikidata", "openstreetmap", "ted", "openfda", "model_web_search"].includes(providerKey) && governed.license === undefined)],
+    ["license", (typeof governed.license === "string" &&
+      LICENSES_BY_PROVIDER[providerKey]?.has(governed.license) === true) ||
+      (governed.license === undefined &&
+        !["wikidata", "openstreetmap", "ted", "openfda", "google_places"].includes(providerKey))],
     ["monitoredSource", providerKey === "trade_fair"
       ? validMonitoredSource(governed.monitoredSource)
       : governed.monitoredSource === undefined],
@@ -1056,4 +1607,126 @@ export function validateRawSourceProviderPayload(
       : name === "bindings" ? bindingFailures.length ? bindingFailures : ["provenance.provider_binding"] : [name]));
   }
   return { ok: true, value: governed };
+}
+
+const PROVIDER_TOP_LEVEL_KEYS: Readonly<Record<string, readonly string[]>> =
+  Object.freeze({
+    registry: [
+      "attributes", "country", "domain", "employeeCount", "externalId",
+      "identifier", "industry", "license", "name", "provenance", "revenueUsd",
+    ],
+    directory: [
+      "attributes", "country", "domain", "employeeCount", "externalId",
+      "identifier", "industry", "license", "name", "provenance", "revenueUsd",
+    ],
+    wikidata: [
+      "attributes", "country", "domain", "employeeCount", "externalId",
+      "industry", "license", "name", "provenance",
+    ],
+    openstreetmap: [
+      "attributes", "country", "domain", "externalId", "industry",
+      "license", "name", "provenance",
+    ],
+    trade_fair: [
+      "attributes", "country", "domain", "externalId", "industry",
+      "license", "monitoredSource", "name", "provenance",
+    ],
+    ted: [
+      "attributes", "country", "domain", "externalId", "identifier",
+      "industry", "license", "name", "provenance",
+    ],
+    openfda: [
+      "attributes", "country", "domain", "externalId", "identifier",
+      "industry", "license", "name", "provenance",
+    ],
+    public_web: [
+      "attributes", "country", "domain", "employeeCount", "externalId",
+      "industry", "license", "name", "provenance",
+    ],
+    model_web_search: [
+      "attributes", "country", "domain", "externalId", "name", "provenance",
+    ],
+    opencorporates: [
+      "attributes", "country", "externalId", "identifier", "industry",
+      "license", "name", "provenance",
+    ],
+    companies_house_registry: [
+      "attributes", "country", "externalId", "identifier", "industry",
+      "license", "name", "provenance",
+    ],
+    channel_catalog: [
+      "attributes", "country", "domain", "externalId", "industry",
+      "license", "name", "provenance",
+    ],
+    google_places: [
+      "attributes", "country", "domain", "externalId", "identifier",
+      "license", "name", "provenance",
+    ],
+  });
+
+/**
+ * Pure non-mutating validator for an already-normalized Raw payload.
+ * Mirrors PostgreSQL `raw_source_provider_payload_valid_v2` (and
+ * `discovery_v3_channel_catalog_payload_valid` for `channel_catalog`) 1:1.
+ */
+export function isGovernedRawSourcePayloadValid(
+  providerKey: string,
+  value: unknown,
+): boolean {
+  if (!GOVERNED_PROVIDERS.has(providerKey)) return false;
+  let checked: unknown;
+  try {
+    checked = withoutUndefined(value);
+  } catch {
+    return false;
+  }
+  if (!withinGovernedPayloadBounds(checked)) return false;
+  const input = record(checked);
+  if (!input) return false;
+  const allowedTop = PROVIDER_TOP_LEVEL_KEYS[providerKey];
+  if (!allowedTop || !keysWithin(input, allowedTop)) return false;
+  if (
+    typeof input.name !== "string" ||
+    !validCompanyName(input.name)
+  ) {
+    return false;
+  }
+  if (
+    providerKey === "channel_catalog" &&
+    typeof input.externalId !== "string"
+  ) {
+    return false;
+  }
+  return (
+    (input.externalId === undefined ||
+      validExternalId(providerKey, input.externalId, input.monitoredSource !== undefined)) &&
+    (input.domain === undefined || validDomain(input.domain)) &&
+    (input.country === undefined ||
+      (typeof input.country === "string" && /^[A-Z]{2}$/u.test(input.country))) &&
+    (input.industry === undefined || isSafeBusinessText(input.industry, 120, 480)) &&
+    (input.employeeCount === undefined ||
+      (Number.isSafeInteger(input.employeeCount) &&
+        Number(input.employeeCount) >= 0 &&
+        Number(input.employeeCount) <= 10_000_000_000)) &&
+    (input.revenueUsd === undefined ||
+      (typeof input.revenueUsd === "number" &&
+        Number.isFinite(input.revenueUsd) &&
+        input.revenueUsd >= 0 &&
+        input.revenueUsd <= 1_000_000_000_000_000)) &&
+    validAttributes(providerKey, input.attributes) &&
+    validProvenance(providerKey, input.provenance) &&
+    validProviderBindings(providerKey, input) &&
+    validIdentifier(providerKey, input.identifier) &&
+    ((typeof input.license === "string" &&
+      LICENSES_BY_PROVIDER[providerKey]?.has(input.license) === true) ||
+      (input.license === undefined &&
+        !["wikidata", "openstreetmap", "ted", "openfda", "google_places"].includes(providerKey))) &&
+    (providerKey === "trade_fair"
+      ? validMonitoredSource(input.monitoredSource)
+      : input.monitoredSource === undefined) &&
+    (providerKey !== "trade_fair" ||
+      input.monitoredSource !== undefined ||
+      (record(input.attributes)?.source_fair !== undefined &&
+        record(input.attributes)?.source_class === "industry_data"))
+  );
 }

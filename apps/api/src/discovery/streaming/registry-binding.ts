@@ -36,9 +36,25 @@ export function profileRegistryAttributes(p: ChCompanyProfile, now = Date.now())
   // Overdue for a full year beyond the registry's own filing deadline. New companies
   // with no accounts yet and firms with an approved extension remain eligible.
   const overdue = p.accountsOverdue && !!p.accountsNextDue && now - Date.parse(p.accountsNextDue) >= 365 * 86_400_000;
-  return { company_number: p.companyNumber, company_status: p.companyStatus,
-    sic_codes: p.sicCodes, incorporation_date: p.incorporationDate, last_accounts_type: p.lastAccountsType,
-    accounts_next_due: p.accountsNextDue, long_overdue_accounts: overdue, attribution: COMPANIES_HOUSE_ATTRIBUTION };
+  return {
+    company_number: p.companyNumber,
+    company_status: p.companyStatus,
+    sic_codes: p.sicCodes,
+    ...(p.previousNames.length ? { previous_names: p.previousNames } : {}),
+    incorporation_date: p.incorporationDate,
+    last_accounts_type: p.lastAccountsType,
+    accounts_next_due: p.accountsNextDue,
+    long_overdue_accounts: overdue,
+    attribution: COMPANIES_HOUSE_ATTRIBUTION,
+  };
+}
+
+function mergeAliases(prior: Record<string, unknown> | undefined, previousNames: readonly string[]): string[] | undefined {
+  const existing = Array.isArray(prior?.aliases)
+    ? prior.aliases.filter((item): item is string => typeof item === 'string')
+    : [];
+  const merged = [...existing, ...previousNames];
+  return merged.length ? merged : undefined;
 }
 
 export function inactiveDomainLookupCompany(attributes: unknown): boolean {
@@ -134,7 +150,12 @@ export async function reconcileWebsiteRegistry(input: {
     const dedupeKey = rebinding ? companyIdentity({ name: profile.title, identifier: { scheme: 'ch-company-number', value: number } }).dedupeKey : previous.dedupeKey;
     const state = await loadMaterializableCompanyState(tx, input.workspaceId, dedupeKey, { name: profile.title, domain: input.domain });
     if (!state.allowed) return { outcome: 'conflict' };
-    const attributes = sanitizeCanonicalCompanyAttributes({ ...state.prior?.attributes, ch_registry: ch }) as Prisma.InputJsonObject;
+    const mergedAliases = mergeAliases(state.prior?.attributes, profile.previousNames);
+    const attributes = sanitizeCanonicalCompanyAttributes({
+      ...state.prior?.attributes,
+      ...(mergedAliases ? { aliases: mergedAliases } : {}),
+      ch_registry: ch,
+    }) as Prisma.InputJsonObject;
     const checkedAt = new Date();
     if (inactive) {
       await tx.canonicalCompany.update({ where: { id: previous.id }, data: { attributes, domain: null, version: { increment: 1 } } });
@@ -172,8 +193,12 @@ export async function reconcileWebsiteRegistry(input: {
       update: { name: profile.title, domain: input.domain, attributes, version: { increment: 1 } } });
     await touchCanonicalCompanyLastSeenAt(tx, { workspaceId: input.workspaceId, companyId: target.id, seenAt: checkedAt });
     await touchCanonicalCompanyLastCheckedAt(tx, { workspaceId: input.workspaceId, companyId: target.id, checkedAt });
+    const oldPrior = sanitizeCanonicalCompanyAttributes(previous.attributes);
+    const oldAliases = oldProfile ? mergeAliases(oldPrior, oldProfile.previousNames) : undefined;
     const oldAttributes = oldProfile ? sanitizeCanonicalCompanyAttributes({
-      ...sanitizeCanonicalCompanyAttributes(previous.attributes), ch_registry: profileRegistryAttributes(oldProfile),
+      ...oldPrior,
+      ...(oldAliases ? { aliases: oldAliases } : {}),
+      ch_registry: profileRegistryAttributes(oldProfile),
     }) as Prisma.InputJsonObject : undefined;
     await tx.canonicalCompany.update({ where: { id: previous.id },
       data: { domain: null, ...(oldAttributes ? { attributes: oldAttributes } : {}), version: { increment: 1 } } });
