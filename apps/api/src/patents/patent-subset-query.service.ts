@@ -32,6 +32,7 @@ export type PatentSubsetAvailability =
 export interface PatentSubsetAvailabilitySnapshot {
   readonly availability: PatentSubsetAvailability;
   readonly staleRebuildAlert: boolean;
+  readonly researchReady: boolean;
   readonly checkedAtIso: string;
 }
 
@@ -65,6 +66,10 @@ export interface DownstreamOemCandidateItem {
     readonly googlePatentsUrl: string;
     readonly primaryCpc: string | null;
     readonly primaryCpcSubclassTitle: string | null;
+    readonly entityStatus: string | null;
+    readonly pctNumber: string | null;
+    readonly researchTopTerms: string[];
+    readonly researchSimilarPubNumbers: string[];
   }>;
 }
 
@@ -107,6 +112,9 @@ export interface CitationPairDetail {
   readonly citingPublicationDate: number | null;
   readonly citingPrimaryCpc: string | null;
   readonly citingCpcSubclassTitle: string | null;
+  readonly citingEntityStatus: string | null;
+  readonly citingPctNumber: string | null;
+  readonly citingResearchTopTerms: string[];
 }
 
 export interface ForwardCitationBuyerItem {
@@ -168,6 +176,12 @@ const ALERT_COOLDOWN_MS = 60_000;
 const MAX_CANDIDATE_MATCH_FETCH = 40;
 const MAX_REP_PATENTS_PER_CANDIDATE = 5;
 const MAX_CITATIONS_PER_BUYER = 20;
+const MIN_TRGM_PROBE_LENGTH = 3;
+
+function toStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string' && item.length > 0);
+}
 
 function toGooglePatentsUrl(publicationNumber: string): string {
   const clean = publicationNumber.replace(/[^A-Za-z0-9]/gu, '');
@@ -272,7 +286,7 @@ export class PatentSubsetQueryService {
 
     try {
       const rows = await this.prisma.$queryRaw<
-        Array<{ state: string; stale_alert: boolean }>
+        Array<{ state: string; stale_alert: boolean; research_ready?: boolean }>
       >(Prisma.sql`
         WITH latest_ready_run AS (
           SELECT id, started_at, finished_at
@@ -286,6 +300,15 @@ export class PatentSubsetQueryService {
           FROM patent.sync_run
           WHERE status IN ('RUNNING', 'REBUILDING')
             AND clears_unlogged_data = true
+            AND heartbeat_at >= clock_timestamp() - interval '30 minutes'
+          ORDER BY started_at DESC
+          LIMIT 1
+        ),
+        active_fresh_research_sync AS (
+          SELECT id
+          FROM patent.sync_run
+          WHERE job_kind = 'RESEARCH_SYNC'
+            AND status = 'RUNNING'
             AND heartbeat_at >= clock_timestamp() - interval '30 minutes'
           ORDER BY started_at DESC
           LIMIT 1
@@ -317,6 +340,13 @@ export class PatentSubsetQueryService {
             AND (SELECT ok FROM all_unlogged_data_nonempty)
           ) AS ready_ok
         ),
+        research_table_ready AS (
+          SELECT (
+            (SELECT ready_ok FROM is_currently_ready)
+            AND NOT EXISTS (SELECT 1 FROM active_fresh_research_sync)
+            AND EXISTS (SELECT 1 FROM patent.publication_research LIMIT 1)
+          ) AS ok
+        ),
         stale_active_run AS (
           SELECT s.id
           FROM patent.sync_run s
@@ -346,7 +376,8 @@ export class PatentSubsetQueryService {
             WHEN EXISTS (SELECT 1 FROM prior_history) THEN 'truncated_after_crash'
             ELSE 'empty_uninitialized'
           END AS state,
-          EXISTS (SELECT 1 FROM stale_active_run) AS stale_alert
+          EXISTS (SELECT 1 FROM stale_active_run) AS stale_alert,
+          (SELECT ok FROM research_table_ready) AS research_ready
       `);
 
       const rawState = rows[0]?.state;
@@ -357,6 +388,7 @@ export class PatentSubsetQueryService {
           ? rawState
           : 'empty_uninitialized';
       const staleRebuildAlert = rows[0]?.stale_alert === true;
+      const researchReady = availability === 'ready' && rows[0]?.research_ready === true;
 
       if (staleRebuildAlert && now - this.lastStaleAlertAt >= ALERT_COOLDOWN_MS) {
         this.lastStaleAlertAt = now;
@@ -377,6 +409,7 @@ export class PatentSubsetQueryService {
       const snapshot: PatentSubsetAvailabilitySnapshot = {
         availability,
         staleRebuildAlert,
+        researchReady,
         checkedAtIso: new Date(now).toISOString(),
       };
       this.cachedAvailability = {
@@ -392,6 +425,7 @@ export class PatentSubsetQueryService {
         const snapshot: PatentSubsetAvailabilitySnapshot = {
           availability: 'empty_uninitialized',
           staleRebuildAlert: false,
+          researchReady: false,
           checkedAtIso: new Date(now).toISOString(),
         };
         this.cachedAvailability = {
@@ -405,6 +439,7 @@ export class PatentSubsetQueryService {
       const snapshot: PatentSubsetAvailabilitySnapshot = {
         availability: 'degraded_query_error',
         staleRebuildAlert: false,
+        researchReady: false,
         checkedAtIso: new Date(now).toISOString(),
       };
       this.cachedAvailability = {
@@ -466,72 +501,44 @@ export class PatentSubsetQueryService {
           rep_pubs: unknown;
         }>
       >(Prisma.sql`
-        WITH eligible_assignees AS (
+        WITH top_candidates AS (
           SELECT
-            d.id,
-            d.name_norm,
-            d.raw_name_variants,
-            COALESCE(d.inferred_operating_country, NULLIF(d.resolved_country, '')) AS effective_country,
-            d.entity_kind,
-            d.total_pub_count,
+            pa.assignee_dict_id AS assignee_id,
             d.recent_pub_count,
-            d.a1_pub_count,
-            d.top_cpc_codes,
-            d.primary_cpc_prefix_counts
-          FROM patent.assignee_dict d
-          WHERE COALESCE(d.inferred_operating_country, NULLIF(d.resolved_country, '')) = ANY(${countries}::text[])
+            COUNT(DISTINCT p.publication_number)::int AS matched_pub_count,
+            COUNT(DISTINCT COALESCE(NULLIF(p.family_id, ''), p.publication_number))::int AS matched_family_count
+          FROM patent.publication p
+          JOIN patent.publication_assignee pa
+            ON pa.publication_number = p.publication_number
+          JOIN patent.assignee_dict d
+            ON d.id = pa.assignee_dict_id
+          WHERE (p.filing_date >= ${minDate} OR (p.filing_date IS NULL AND p.publication_date >= ${minDate}))
+            AND (pa.filing_date >= ${minDate} OR (pa.filing_date IS NULL AND pa.publication_date >= ${minDate}))
+            AND (p.cpc_prefixes && ${downstreamPrefixes}::text[] OR p.ipc_prefixes && ${downstreamPrefixes}::text[])
+            ${keywordClauseMain}
+            AND COALESCE(d.inferred_operating_country, NULLIF(d.resolved_country, '')) = ANY(${countries}::text[])
             AND d.entity_kind IN ('corporate', 'ip_holding_shell')
             AND d.is_natural_person = false
             AND d.shell_unresolved = false
-        ),
-        ranked_assignees AS (
-          SELECT
-            pa.assignee_dict_id,
-            COUNT(DISTINCT p.publication_number)::int AS matched_pub_count,
-            COUNT(DISTINCT COALESCE(NULLIF(p.family_id, ''), p.publication_number))::int AS matched_family_count
-          FROM eligible_assignees ea
-          JOIN patent.publication_assignee pa
-            ON pa.assignee_dict_id = ea.id
-          JOIN patent.publication p
-            ON p.publication_number = pa.publication_number
-          WHERE COALESCE(pa.filing_date, pa.publication_date, 0) >= ${minDate}
-            AND (p.cpc_prefixes && ${downstreamPrefixes}::text[] OR p.ipc_prefixes && ${downstreamPrefixes}::text[])
-            ${keywordClauseMain}
-          GROUP BY pa.assignee_dict_id
-        ),
-        top_candidates AS (
-          SELECT
-            ea.id AS assignee_id,
-            ea.name_norm,
-            ea.raw_name_variants,
-            ea.effective_country,
-            ea.entity_kind,
-            ea.total_pub_count,
-            ea.recent_pub_count,
-            ea.a1_pub_count,
-            ea.top_cpc_codes,
-            ea.primary_cpc_prefix_counts,
-            ra.matched_pub_count,
-            ra.matched_family_count
-          FROM ranked_assignees ra
-          JOIN eligible_assignees ea ON ea.id = ra.assignee_dict_id
-          ORDER BY ra.matched_family_count DESC, ra.matched_pub_count DESC, ea.recent_pub_count DESC, ea.id ASC
+          GROUP BY pa.assignee_dict_id, d.recent_pub_count
+          ORDER BY matched_family_count DESC, matched_pub_count DESC, d.recent_pub_count DESC, pa.assignee_dict_id ASC
           LIMIT ${fetchLimit}
         )
         SELECT
-          tc.assignee_id,
-          tc.name_norm,
-          tc.raw_name_variants,
-          tc.effective_country,
-          tc.entity_kind,
-          tc.total_pub_count,
-          tc.a1_pub_count,
-          tc.top_cpc_codes,
-          tc.primary_cpc_prefix_counts,
+          d.id AS assignee_id,
+          d.name_norm,
+          d.raw_name_variants,
+          COALESCE(d.inferred_operating_country, NULLIF(d.resolved_country, '')) AS effective_country,
+          d.entity_kind,
+          d.total_pub_count,
+          d.a1_pub_count,
+          d.top_cpc_codes,
+          d.primary_cpc_prefix_counts,
           tc.matched_pub_count,
           tc.matched_family_count,
           COALESCE(reps.rep_pubs, '[]'::jsonb) AS rep_pubs
         FROM top_candidates tc
+        JOIN patent.assignee_dict d ON d.id = tc.assignee_id
         LEFT JOIN LATERAL (
           SELECT jsonb_agg(
             jsonb_build_object(
@@ -539,7 +546,11 @@ export class PatentSubsetQueryService {
               'title_text', sub.title_text,
               'filing_date', sub.filing_date,
               'publication_date', sub.publication_date,
-              'primary_cpc', sub.primary_cpc
+              'primary_cpc', sub.primary_cpc,
+              'entity_status', sub.entity_status,
+              'pct_number', sub.pct_number,
+              'research_top_terms', COALESCE(pr2.top_terms, '{}'::text[]),
+              'research_similar_pubs', COALESCE(pr2.similar_pub_numbers, '{}'::text[])
             )
             ORDER BY sub.filing_date DESC NULLS LAST, sub.publication_date DESC NULLS LAST, sub.publication_number DESC
           ) AS rep_pubs
@@ -549,16 +560,20 @@ export class PatentSubsetQueryService {
               p2.title_text,
               pa2.filing_date,
               pa2.publication_date,
-              COALESCE(p2.primary_cpc_codes[1], p2.cpc_codes[1]) AS primary_cpc
+              COALESCE(p2.primary_cpc_codes[1], p2.cpc_codes[1]) AS primary_cpc,
+              p2.entity_status,
+              p2.pct_number
             FROM patent.publication_assignee pa2
             JOIN patent.publication p2 ON p2.publication_number = pa2.publication_number
             WHERE pa2.assignee_dict_id = tc.assignee_id
-              AND COALESCE(pa2.filing_date, pa2.publication_date, 0) >= ${minDate}
+              AND (pa2.filing_date >= ${minDate} OR (pa2.filing_date IS NULL AND pa2.publication_date >= ${minDate}))
               AND (p2.cpc_prefixes && ${downstreamPrefixes}::text[] OR p2.ipc_prefixes && ${downstreamPrefixes}::text[])
               ${keywordClauseLateral}
-            ORDER BY pa2.filing_date DESC NULLS LAST, pa2.publication_date DESC NULLS LAST, pa2.publication_number DESC
+            ORDER BY pa2.filing_date DESC NULLS LAST, pa2.publication_date DESC NULLS LAST
             LIMIT ${MAX_REP_PATENTS_PER_CANDIDATE + 1}
           ) sub
+          LEFT JOIN patent.publication_research pr2
+            ON pr2.publication_number = sub.publication_number
         ) reps ON true
         ORDER BY tc.matched_family_count DESC, tc.matched_pub_count DESC, tc.recent_pub_count DESC, tc.assignee_id ASC
       `);
@@ -589,6 +604,16 @@ export class PatentSubsetQueryService {
               primaryCpcSubclassTitle: primaryCpc
                 ? (lookupOfficialCpcTitle(primaryCpc)?.titleFull ?? null)
                 : null,
+              entityStatus:
+                typeof item.entity_status === 'string' && item.entity_status
+                  ? item.entity_status
+                  : null,
+              pctNumber:
+                typeof item.pct_number === 'string' && item.pct_number
+                  ? item.pct_number
+                  : null,
+              researchTopTerms: toStringArray(item.research_top_terms),
+              researchSimilarPubNumbers: toStringArray(item.research_similar_pubs),
             };
           },
         );
@@ -847,28 +872,58 @@ export class PatentSubsetQueryService {
           citation_details: unknown;
         }>
       >(Prisma.sql`
-        WITH matched_edges AS (
-          SELECT DISTINCT ON (pa.assignee_dict_id, ce.citing_publication_number, ce.cited_publication_number)
-            pa.assignee_dict_id,
+        WITH cited_targets AS (
+          SELECT DISTINCT pub_no
+          FROM unnest(${citedPubs}::text[]) AS t(pub_no)
+        ),
+        raw_edges AS MATERIALIZED (
+          SELECT
             ce.citing_publication_number,
             ce.cited_publication_number,
             ce.citation_origin,
-            ce.raw_category,
-            ce.raw_type,
             ce.citing_publication_date
-          FROM patent.citation_edge ce
-          JOIN patent.publication_assignee pa
-            ON pa.publication_number = ce.citing_publication_number
-          JOIN patent.assignee_dict d
-            ON d.id = pa.assignee_dict_id
-          WHERE ce.cited_publication_number = ANY(${citedPubs}::text[])
-            AND COALESCE(ce.citing_publication_date, 0) >= ${minDate}
-            AND d.entity_kind IN ('corporate', 'ip_holding_shell')
-            AND d.is_natural_person = false
-            AND d.shell_unresolved = false
-            ${countryClause}
-            ${excludeClause}
-          ORDER BY pa.assignee_dict_id, ce.citing_publication_number, ce.cited_publication_number
+          FROM cited_targets ct
+          JOIN patent.citation_edge ce
+            ON ce.cited_publication_number = ct.pub_no
+           AND ce.citing_publication_date >= ${minDate}
+        ),
+        distinct_citing AS (
+          SELECT DISTINCT citing_publication_number
+          FROM raw_edges
+        ),
+        eligible_citing_assignees AS (
+          SELECT dc.citing_publication_number, pa.assignee_dict_id
+          FROM distinct_citing dc
+          JOIN LATERAL (
+            SELECT pa_inner.assignee_dict_id
+            FROM patent.publication_assignee pa_inner
+            WHERE pa_inner.publication_number = dc.citing_publication_number
+            ORDER BY pa_inner.assignee_seq ASC
+            LIMIT 500
+          ) pa ON true
+          JOIN LATERAL (
+            SELECT d.id
+            FROM patent.assignee_dict d
+            WHERE d.id = pa.assignee_dict_id
+              AND d.entity_kind IN ('corporate', 'ip_holding_shell')
+              AND d.is_natural_person = false
+              AND d.shell_unresolved = false
+              ${countryClause}
+              ${excludeClause}
+            LIMIT 1
+          ) d_match ON true
+        ),
+        matched_edges AS (
+          SELECT DISTINCT ON (eca.assignee_dict_id, re.citing_publication_number, re.cited_publication_number)
+            eca.assignee_dict_id,
+            re.citing_publication_number,
+            re.cited_publication_number,
+            re.citation_origin,
+            re.citing_publication_date
+          FROM raw_edges re
+          JOIN eligible_citing_assignees eca
+            ON eca.citing_publication_number = re.citing_publication_number
+          ORDER BY eca.assignee_dict_id, re.citing_publication_number, re.cited_publication_number
         ),
         buyer_counts AS (
           SELECT
@@ -880,6 +935,56 @@ export class PatentSubsetQueryService {
           GROUP BY me.assignee_dict_id
           ORDER BY applicant_cnt DESC, examiner_cnt DESC, unknown_cnt DESC, me.assignee_dict_id ASC
           LIMIT ${fetchLimit}
+        ),
+        top_edge_details AS (
+          SELECT
+            ranked.assignee_dict_id,
+            jsonb_agg(
+              jsonb_build_object(
+                'citingPub', ranked.citing_publication_number,
+                'citedPub', ranked.cited_publication_number,
+                'citationOrigin', ranked.citation_origin,
+                'rawCategory', COALESCE(ce_meta.raw_category, ''),
+                'rawType', COALESCE(ce_meta.raw_type, ''),
+                'citingTitle', p.title_text,
+                'citingPublicationDate', ranked.citing_publication_date,
+                'citingPrimaryCpc', COALESCE(p.primary_cpc_codes[1], p.cpc_codes[1]),
+                'citingEntityStatus', p.entity_status,
+                'citingPctNumber', p.pct_number,
+                'citingResearchTopTerms', COALESCE(pr.top_terms, '{}'::text[])
+              )
+              ORDER BY
+                ranked.origin_rank ASC,
+                ranked.citing_publication_date DESC NULLS LAST,
+                ranked.citing_publication_number DESC
+            ) AS citation_details
+          FROM (
+            SELECT
+              me.assignee_dict_id,
+              me.citing_publication_number,
+              me.cited_publication_number,
+              me.citation_origin,
+              me.citing_publication_date,
+              CASE me.citation_origin WHEN 'applicant' THEN 0 WHEN 'examiner' THEN 1 ELSE 2 END AS origin_rank,
+              ROW_NUMBER() OVER (
+                PARTITION BY me.assignee_dict_id
+                ORDER BY
+                  CASE me.citation_origin WHEN 'applicant' THEN 0 WHEN 'examiner' THEN 1 ELSE 2 END ASC,
+                  me.citing_publication_date DESC NULLS LAST,
+                  me.citing_publication_number DESC
+              ) AS rn
+            FROM matched_edges me
+            JOIN buyer_counts bc ON bc.assignee_dict_id = me.assignee_dict_id
+          ) ranked
+          LEFT JOIN patent.citation_edge ce_meta
+            ON ce_meta.citing_publication_number = ranked.citing_publication_number
+           AND ce_meta.cited_publication_number = ranked.cited_publication_number
+          LEFT JOIN patent.publication p
+            ON p.publication_number = ranked.citing_publication_number
+          LEFT JOIN patent.publication_research pr
+            ON pr.publication_number = ranked.citing_publication_number
+          WHERE ranked.rn <= ${MAX_CITATIONS_PER_BUYER + 1}
+          GROUP BY ranked.assignee_dict_id
         )
         SELECT
           d.id AS assignee_id,
@@ -890,47 +995,10 @@ export class PatentSubsetQueryService {
           bc.applicant_cnt,
           bc.examiner_cnt,
           bc.unknown_cnt,
-          COALESCE(lat.citation_details, '[]'::jsonb) AS citation_details
+          COALESCE(ted.citation_details, '[]'::jsonb) AS citation_details
         FROM buyer_counts bc
         JOIN patent.assignee_dict d ON d.id = bc.assignee_dict_id
-        LEFT JOIN LATERAL (
-          SELECT jsonb_agg(
-            jsonb_build_object(
-              'citingPub', sub.citing_publication_number,
-              'citedPub', sub.cited_publication_number,
-              'citationOrigin', sub.citation_origin,
-              'rawCategory', sub.raw_category,
-              'rawType', sub.raw_type,
-              'citingTitle', sub.citing_title,
-              'citingPublicationDate', sub.citing_publication_date,
-              'citingPrimaryCpc', sub.citing_primary_cpc
-            )
-            ORDER BY
-              CASE sub.citation_origin WHEN 'applicant' THEN 0 WHEN 'examiner' THEN 1 ELSE 2 END ASC,
-              sub.citing_publication_date DESC NULLS LAST,
-              sub.citing_publication_number DESC
-          ) AS citation_details
-          FROM (
-            SELECT
-              me2.citing_publication_number,
-              me2.cited_publication_number,
-              me2.citation_origin,
-              me2.raw_category,
-              me2.raw_type,
-              p.title_text AS citing_title,
-              me2.citing_publication_date,
-              COALESCE(p.primary_cpc_codes[1], p.cpc_codes[1]) AS citing_primary_cpc
-            FROM matched_edges me2
-            LEFT JOIN patent.publication p
-              ON p.publication_number = me2.citing_publication_number
-            WHERE me2.assignee_dict_id = bc.assignee_dict_id
-            ORDER BY
-              CASE me2.citation_origin WHEN 'applicant' THEN 0 WHEN 'examiner' THEN 1 ELSE 2 END ASC,
-              me2.citing_publication_date DESC NULLS LAST,
-              me2.citing_publication_number DESC
-            LIMIT ${MAX_CITATIONS_PER_BUYER + 1}
-          ) sub
-        ) lat ON true
+        LEFT JOIN top_edge_details ted ON ted.assignee_dict_id = bc.assignee_dict_id
         ORDER BY bc.applicant_cnt DESC, bc.examiner_cnt DESC, bc.unknown_cnt DESC, d.id ASC
       `);
 
@@ -965,6 +1033,15 @@ export class PatentSubsetQueryService {
               citingCpcSubclassTitle: citingPrimaryCpc
                 ? (lookupOfficialCpcTitle(citingPrimaryCpc)?.titleFull ?? null)
                 : null,
+              citingEntityStatus:
+                typeof d.citingEntityStatus === 'string' && d.citingEntityStatus
+                  ? d.citingEntityStatus
+                  : null,
+              citingPctNumber:
+                typeof d.citingPctNumber === 'string' && d.citingPctNumber
+                  ? d.citingPctNumber
+                  : null,
+              citingResearchTopTerms: toStringArray(d.citingResearchTopTerms),
             };
           });
 
@@ -1008,10 +1085,19 @@ export class PatentSubsetQueryService {
       const norm = normalizePatentAssignee(input.assigneeName, {
         countryCode: input.country,
       });
+      const lookupKeys = [
+        ...new Set([
+          norm.nameNorm,
+          ...(norm.nameNormAsciiFold ? [norm.nameNormAsciiFold] : []),
+        ]),
+      ];
       if (norm.resolvedCountry) {
-        whereClause = Prisma.sql`d.name_norm = ${norm.nameNorm} AND d.resolved_country = ${norm.resolvedCountry}`;
+        whereClause = Prisma.sql`(
+          (d.name_norm = ANY(${lookupKeys}::text[]) AND d.resolved_country = ${norm.resolvedCountry})
+          OR (d.name_norm_ascii_fold = ANY(${lookupKeys}::text[]) AND d.resolved_country = ${norm.resolvedCountry})
+        )`;
       } else {
-        whereClause = Prisma.sql`d.name_norm = ${norm.nameNorm}`;
+        whereClause = Prisma.sql`(d.name_norm = ANY(${lookupKeys}::text[]) OR d.name_norm_ascii_fold = ANY(${lookupKeys}::text[]))`;
       }
     }
     if (!whereClause) {
@@ -1214,120 +1300,149 @@ export class PatentSubsetQueryService {
     ];
     const stems = [...new Set(normalizedList.map((n) => n.groupBrandStem))];
     const primaryProbe = normalizedList[0]!.nameNorm;
+    const allowTrgm = primaryProbe.length >= MIN_TRGM_PROBE_LENGTH;
     const fetchLimit = MAX_CANDIDATE_MATCH_FETCH + 1;
 
-    try {
-      const dictRows = await this.prisma.$queryRaw<
-        Array<{
-          id: bigint;
-          name_norm: string;
-          name_norm_ascii_fold: string | null;
-          group_brand_stem: string;
-          resolved_country: string;
-          has_legal_form: boolean;
-          entity_kind: PatentEntityKind;
-          is_natural_person: boolean;
-          raw_name_variants: string[];
-          inferred_operating_country: string | null;
-          secondary_operating_country: string | null;
-          operating_assignee_dict_id: bigint | null;
-          shell_unresolved: boolean;
-          total_pub_count: number;
-          family_count: number;
-          recent_pub_count: number;
-          latest_filing_date: number | null;
-          top_cpc_codes: string[];
-          top_ipc_codes: string[];
-          primary_cpc_prefix_counts: unknown;
-          rep_pubs: unknown;
-        }>
-      >(Prisma.sql`
-        WITH candidate_pool AS (
-          SELECT
-            d.id,
-            d.name_norm,
-            d.name_norm_ascii_fold,
-            d.group_brand_stem,
-            d.resolved_country,
-            d.has_legal_form,
-            d.entity_kind,
-            d.is_natural_person,
-            d.raw_name_variants,
-            d.inferred_operating_country,
-            d.secondary_operating_country,
-            d.operating_assignee_dict_id,
-            d.shell_unresolved,
-            d.total_pub_count,
-            d.family_count,
-            d.recent_pub_count,
-            d.latest_filing_date,
-            d.top_cpc_codes,
-            d.top_ipc_codes,
-            d.primary_cpc_prefix_counts,
-            CASE
-              WHEN d.name_norm = ANY(${exactNorms}::text[])
-                OR d.name_norm_ascii_fold = ANY(${exactNorms}::text[]) THEN 0
-              WHEN d.group_brand_stem = ANY(${stems}::text[]) THEN 1
-              ELSE 2
-            END AS match_tier
-          FROM patent.assignee_dict d
-          WHERE d.name_norm = ANY(${exactNorms}::text[])
-             OR d.name_norm_ascii_fold = ANY(${exactNorms}::text[])
-             OR d.group_brand_stem = ANY(${stems}::text[])
-             OR d.name_norm % ${primaryProbe}
-          ORDER BY match_tier ASC, d.total_pub_count DESC, d.id ASC
-          LIMIT ${fetchLimit}
-        )
-        SELECT
-          cp.id,
-          cp.name_norm,
-          cp.name_norm_ascii_fold,
-          cp.group_brand_stem,
-          cp.resolved_country,
-          cp.has_legal_form,
-          cp.entity_kind,
-          cp.is_natural_person,
-          cp.raw_name_variants,
-          cp.inferred_operating_country,
-          cp.secondary_operating_country,
-          cp.operating_assignee_dict_id,
-          cp.shell_unresolved,
-          cp.total_pub_count,
-          cp.family_count,
-          cp.recent_pub_count,
-          cp.latest_filing_date,
-          cp.top_cpc_codes,
-          cp.top_ipc_codes,
-          cp.primary_cpc_prefix_counts,
-          COALESCE(reps.rep_pubs, '[]'::jsonb) AS rep_pubs
-        FROM candidate_pool cp
-        LEFT JOIN LATERAL (
-          SELECT jsonb_agg(
-            jsonb_build_object(
-              'publication_number', sub.publication_number,
-              'title_text', sub.title_text,
-              'filing_date', sub.filing_date,
-              'publication_date', sub.publication_date,
-              'primary_cpc', sub.primary_cpc
-            )
-            ORDER BY sub.filing_date DESC NULLS LAST, sub.publication_date DESC NULLS LAST, sub.publication_number DESC
-          ) AS rep_pubs
+    const fuzzyBranchSql = allowTrgm
+      ? Prisma.sql`
+          UNION ALL
+          SELECT id, match_tier, total_pub_count
           FROM (
             SELECT
-              p.publication_number,
-              p.title_text,
-              pa.filing_date,
-              pa.publication_date,
-              COALESCE(p.primary_cpc_codes[1], p.cpc_codes[1]) AS primary_cpc
-            FROM patent.publication_assignee pa
-            JOIN patent.publication p ON p.publication_number = pa.publication_number
-            WHERE pa.assignee_dict_id = cp.id
-            ORDER BY pa.filing_date DESC NULLS LAST, pa.publication_date DESC NULLS LAST, pa.publication_number DESC
-            LIMIT ${MAX_REP_PATENTS_PER_CANDIDATE + 1}
-          ) sub
-        ) reps ON true
-        ORDER BY cp.match_tier ASC, cp.total_pub_count DESC, cp.id ASC
-      `);
+              d.id,
+              2 AS match_tier,
+              d.total_pub_count
+            FROM patent.assignee_dict d
+            WHERE d.name_norm % ${primaryProbe}
+            ORDER BY public.similarity(d.name_norm, ${primaryProbe}) DESC, d.total_pub_count DESC, d.id ASC
+            LIMIT ${fetchLimit}
+          ) trgm_top
+        `
+      : Prisma.empty;
+
+    const candidateMatchSql = Prisma.sql`
+      WITH exact_and_stem AS (
+        SELECT
+          d.id,
+          CASE
+            WHEN d.name_norm = ANY(${exactNorms}::text[])
+              OR d.name_norm_ascii_fold = ANY(${exactNorms}::text[]) THEN 0
+            ELSE 1
+          END AS match_tier,
+          d.total_pub_count
+        FROM patent.assignee_dict d
+        WHERE d.name_norm = ANY(${exactNorms}::text[])
+           OR d.name_norm_ascii_fold = ANY(${exactNorms}::text[])
+           OR d.group_brand_stem = ANY(${stems}::text[])
+        ORDER BY match_tier ASC, d.total_pub_count DESC, d.id ASC
+        LIMIT ${fetchLimit}
+      ),
+      merged_ids AS (
+        SELECT
+          id,
+          MIN(match_tier) AS match_tier,
+          MAX(total_pub_count) AS total_pub_count
+        FROM (
+          SELECT id, match_tier, total_pub_count FROM exact_and_stem
+          ${fuzzyBranchSql}
+        ) combined
+        GROUP BY id
+        ORDER BY MIN(match_tier) ASC, MAX(total_pub_count) DESC, id ASC
+        LIMIT ${fetchLimit}
+      )
+      SELECT
+        d.id,
+        d.name_norm,
+        d.name_norm_ascii_fold,
+        d.group_brand_stem,
+        d.resolved_country,
+        d.has_legal_form,
+        d.entity_kind,
+        d.is_natural_person,
+        d.raw_name_variants,
+        d.inferred_operating_country,
+        d.secondary_operating_country,
+        d.operating_assignee_dict_id,
+        d.shell_unresolved,
+        d.total_pub_count,
+        d.family_count,
+        d.recent_pub_count,
+        d.latest_filing_date,
+        d.top_cpc_codes,
+        d.top_ipc_codes,
+        d.primary_cpc_prefix_counts,
+        COALESCE(reps.rep_pubs, '[]'::jsonb) AS rep_pubs
+      FROM merged_ids m
+      JOIN patent.assignee_dict d ON d.id = m.id
+      LEFT JOIN LATERAL (
+        SELECT jsonb_agg(
+          jsonb_build_object(
+            'publication_number', sub.publication_number,
+            'title_text', sub.title_text,
+            'filing_date', sub.filing_date,
+            'publication_date', sub.publication_date,
+            'primary_cpc', sub.primary_cpc,
+            'entity_status', sub.entity_status,
+            'pct_number', sub.pct_number,
+            'research_top_terms', COALESCE(pr.top_terms, '{}'::text[]),
+            'research_similar_pubs', COALESCE(pr.similar_pub_numbers, '{}'::text[])
+          )
+          ORDER BY sub.filing_date DESC NULLS LAST, sub.publication_date DESC NULLS LAST, sub.publication_number DESC
+        ) AS rep_pubs
+        FROM (
+          SELECT
+            p.publication_number,
+            p.title_text,
+            pa.filing_date,
+            pa.publication_date,
+            COALESCE(p.primary_cpc_codes[1], p.cpc_codes[1]) AS primary_cpc,
+            p.entity_status,
+            p.pct_number
+          FROM patent.publication_assignee pa
+          JOIN patent.publication p ON p.publication_number = pa.publication_number
+          WHERE pa.assignee_dict_id = d.id
+          ORDER BY pa.filing_date DESC NULLS LAST, pa.publication_date DESC NULLS LAST
+          LIMIT ${MAX_REP_PATENTS_PER_CANDIDATE + 1}
+        ) sub
+        LEFT JOIN patent.publication_research pr
+          ON pr.publication_number = sub.publication_number
+      ) reps ON true
+      ORDER BY m.match_tier ASC, m.total_pub_count DESC, m.id ASC
+    `;
+
+    type CandidateMatchRow = {
+      id: bigint;
+      name_norm: string;
+      name_norm_ascii_fold: string | null;
+      group_brand_stem: string;
+      resolved_country: string;
+      has_legal_form: boolean;
+      entity_kind: PatentEntityKind;
+      is_natural_person: boolean;
+      raw_name_variants: string[];
+      inferred_operating_country: string | null;
+      secondary_operating_country: string | null;
+      operating_assignee_dict_id: bigint | null;
+      shell_unresolved: boolean;
+      total_pub_count: number;
+      family_count: number;
+      recent_pub_count: number;
+      latest_filing_date: number | null;
+      top_cpc_codes: string[];
+      top_ipc_codes: string[];
+      primary_cpc_prefix_counts: unknown;
+      rep_pubs: unknown;
+    };
+
+    try {
+      const dictRows: CandidateMatchRow[] =
+        allowTrgm && typeof this.prisma.$transaction === 'function'
+          ? await this.prisma.$transaction(async (tx) => {
+              await tx.$executeRaw(Prisma.sql`SET LOCAL TRANSACTION READ ONLY`);
+              await tx.$executeRaw(Prisma.sql`SET LOCAL pg_trgm.similarity_threshold = 0.72`);
+              return tx.$queryRaw<CandidateMatchRow[]>(candidateMatchSql);
+            })
+          : await this.prisma.$queryRaw<CandidateMatchRow[]>(candidateMatchSql);
 
       const truncated = dictRows.length > MAX_CANDIDATE_MATCH_FETCH;
       const visibleDictRows = truncated
@@ -1356,6 +1471,8 @@ export class PatentSubsetQueryService {
               typeof item.primary_cpc === 'string' && item.primary_cpc
                 ? item.primary_cpc
                 : null;
+            const researchTopTerms = toStringArray(item.research_top_terms);
+            const researchSimilarPubNumbers = toStringArray(item.research_similar_pubs);
             return {
               publicationNumber: pubNo,
               title: typeof item.title_text === 'string' ? item.title_text : null,
@@ -1367,6 +1484,16 @@ export class PatentSubsetQueryService {
               primaryCpcSubclassTitle: primaryCpc
                 ? (lookupOfficialCpcTitle(primaryCpc)?.titleFull ?? null)
                 : null,
+              entityStatus:
+                typeof item.entity_status === 'string' && item.entity_status
+                  ? item.entity_status
+                  : null,
+              pctNumber:
+                typeof item.pct_number === 'string' && item.pct_number
+                  ? item.pct_number
+                  : null,
+              ...(researchTopTerms.length > 0 ? { researchTopTerms } : {}),
+              ...(researchSimilarPubNumbers.length > 0 ? { researchSimilarPubNumbers } : {}),
             };
           });
 
