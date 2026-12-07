@@ -34,13 +34,13 @@ function foldForSearch(text: string): string {
 }
 
 const GENERIC_NON_ROLE_HEADING_RE =
-  /^(?:unser\s+team|our\s+team|the\s+team|team|ansprechpartner(?:innen)?|ihre\s+ansprechpartner|kontakt(?:e|personen)?|contact(?:\s+us|\s+persons?)?|contatti|contacto|über\s+uns|ueber\s+uns|about(?:\s+us)?|unternehmen|company|chi\s+siamo|impressum|imprint|mitarbeiter(?:innen)?|people|staff|home|startseite|karriere|careers?|jobs?|aktuelles|news|standorte|locations?)$/iu;
+  /^(?:unser\s+team|our\s+team|the\s+team|team|(?:ihr[er]?|unser[er]?|your|our)?\s*ansprechpartner(?:in|innen)?|kontakt(?:e|personen?|formular|daten)?|contact(?:\s+us|\s+persons?|\s+form|\s+details)?|contatti|contacto|über\s+uns|ueber\s+uns|about(?:\s+us)?|unternehmen|company|chi\s+siamo|impressum|imprint|mitarbeiter(?:innen)?|people|staff|home|startseite|karriere|careers?|jobs?|aktuelles|news|standorte|locations?|referenzen|kundenstimmen|testimonials?|case\s+studies|produkte|products|service|services)$/iu;
 
 const SECTION_ROLE_HEADING_RE =
   /\b(?:geschäftsführung|geschaeftsfuehrung|geschäftsleitung|geschaeftsleitung|vorstand|management|leadership|executive(?:\s+board|\s+team)?|board\s+of\s+directors|managing\s+directors?|vertrieb|sales|commercial|commerciale|vendite|ventas|verkoop|einkauf|beschaffung|procurement|purchasing|supply\s+chain|sourcing|acquisti|achats|compras|inkoop|technik|technische\s+leitung|engineering|technical|r&d|entwicklung|projektentwicklung|project\s+development|projektleitung|project\s+management|operations|betrieb|produktion|production|logistik|logistics|finanzen|finance|controlling|marketing|business\s+development|key\s+account|export|import|international\s+sales|prokura|direktion|direction|direzione|dirección)\b/iu;
 
 const NON_TITLE_LINE_RE =
-  /(?:@|https?:\/\/|www\.|mailto:|tel:|^\+?\d[\d\s()./-]{5,}$|\b(?:tel\.?|telefon|phone|fax|mobil|mobile|e-?mail|kontaktieren|nachricht\s+senden|e-?mail\s+senden|mehr\s+erfahren|read\s+more|learn\s+more|view\s+profile|see\s+more|zurück|back\s+to|straße|strasse|str\.\s*\d|\b\d{5}\s+[A-ZÄÖÜ]))/iu;
+  /(?:@|https?:\/\/|www\.|mailto:|tel:|^\+?\d[\d\s()./-]{5,}$|[§„“”«»"!?]|i\.?\s*s\.?\s*d\.?|\b(?:mstv|tmg|rstv|mdstv|ddg|verantwortlich|inhaltlich|vertreten\s+durch|registergericht|amtsgericht|handelsregister|tel\.?|telefon|phone|fax|mobil|mobile|e-?mail|kontaktieren|nachricht\s+senden|e-?mail\s+senden|mehr\s+erfahren|read\s+more|learn\s+more|view\s+profile|see\s+more|zurück|back\s+to|straße|strasse|str\.\s*\d|\b\d{5}\s+[A-ZÄÖÜ]))/iu;
 
 const LINKEDIN_BOILERPLATE_RE =
   /\b(?:linkedin|xing|view\s+(?:[^\s\n]{1,24}\s+){0,3}profile|see\s+the\s+complete\s+profile|join\s+to\s+(?:view|connect)|connections?|followers?|mutual\s+connections?|sign\s+in|log\s+in|experience\s+·|education:|ausbildung:|location:|standort:)\b/iu;

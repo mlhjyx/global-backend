@@ -288,9 +288,8 @@ export function defaultD3OutreachPostureForCountry(countryCode: string): MarketD
       emailPolicy: "LEGITIMATE_INTEREST_STRICT",
       requiresArticle14Notice: true,
       requiresLiaRecord: true,
-      requiresCorporateSubscriberCheck: true,
       manualOutboundWhatsappAllowed: false,
-      complianceTag: "UK:PECR_CORPORATE_LI+ART14",
+      complianceTag: "GB:B2B_LI+ART14",
     };
   }
   if (STRICT_DACH_OPT_IN_CODES.has(cc)) {

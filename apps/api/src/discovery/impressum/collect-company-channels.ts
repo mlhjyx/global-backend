@@ -20,12 +20,15 @@ import {
 } from './impressum-extract';
 import { hasContactForm } from '../website-profile/contact-paths';
 import { isCompanyWebsitePageUrl, isStrictContactPageUrl, type LegalPageKind } from './find-legal-pages';
+import { extractWebsiteEmailsFromHtml } from '../providers/website-mailbox';
 
 /**
- * A1（2026-11-08）：把已抓取的 Impressum/联系页装配成**公司级**联系方式（A4 写入器的输入）。
+ * A1（2026-11-08，2026-12-07 PR-3 更新）：把已抓取的 Impressum/联系页装配成公司级联系方式（A4 写入器的输入）。
  * 纯函数（页面内容由调用方经 ToolBroker 抓取）：
- *  - 收公司域邮箱；官网联系页、页脚及条款页可为别域职能邮箱提供来源证据；
- *  - `classifyContactEmail` 判 personal 的**不进公司层**（具名人只走联系人层，A4 的闸门）；
+ *  - 收公司域非 personal 邮箱（`role`/`generic_sales`/`procurement`/`management`/`finance`/`support`/`other`，
+ *    其中已由 `buildPublicContacts` 归属到 `canonical_contact` 的邮箱经 `excludeEmails` 去重跳过；
+ *    严格尊重 `COMPANY_CHANNEL_PERSONAL_EMAIL_REFUSED`，绝不把 `email_type='personal'` 改标后塞入公司渠道层）；
+ *  - 非公司域（第三方域）仍严格限制：仅当官网明确公布为本公司业务联系域且为职能邮箱时才收，绝不误挂第三方个人邮箱；
  *  - 电话经 `normalizePhone` 归一（幂等唯一键）；非 DE/AT/CH 国别只收带 `+` 的号码；
  *  - 每条渠道携带来源类型/来源页/robots 留痕；邮箱记 legitimate_interest（ePrivacy 职能邮箱）。
  */
@@ -52,7 +55,9 @@ export interface CollectCompanyChannelsArgs {
   country?: string;
   companyName?: string;
   pages: ImpressumPage[];
-  /** 渠道总上限（默认 8）。 */
+  /** 已进入 `canonical_contact` 的公司域个人邮箱集合（小写），避免在公司渠道层重复写入。 */
+  excludeEmails?: ReadonlySet<string>;
+  /** 渠道总上限（默认 32，与 contact-discovery-core 的单事务防御上界一致）。 */
   cap?: number;
 }
 
@@ -159,6 +164,10 @@ function collectHtmlPageChannels(
   for (const email of extractDeobfuscatedEmailsFromHtml(page.html, { cap: 60, domain })) {
     pushEmail(page, email);
   }
+  // PR-3：与 website-mailbox 保持同一套 HTML 可见文本/DOM 邮箱提取面，避免超长页正文截断或非 <footer> 区域漏收同域邮箱。
+  for (const email of extractWebsiteEmailsFromHtml(page.html, page.url, domain)) {
+    pushEmail(page, email);
+  }
   for (const match of html.matchAll(TEL_HREF_RE)) {
     pushPhone(page, decodingPercent(match[1] ?? ''), true);
   }
@@ -183,11 +192,12 @@ function collectHtmlPageChannels(
 }
 
 export function collectCompanyChannels(args: CollectCompanyChannelsArgs): CompanyChannelInput[] {
-  const cap = args.cap ?? 8;
+  const cap = args.cap ?? 32;
   const domain = args.domain.toLowerCase().replace(/^www\./u, '');
   const dial = dialOf(args.country);
   const out: CompanyChannelInput[] = [];
   const seen = new Set<string>(); // type:value
+  const excludedEmails = args.excludeEmails;
 
   const pushEmail = (
     page: ImpressumPage,
@@ -199,6 +209,7 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
     const value = raw.trim().toLowerCase();
     if (!/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/u.test(value) ||
         value.length > 512 || isRecruitmentMailbox(value)) return;
+    if (excludedEmails?.has(value)) return;
     const host = value.split('@')[1]!;
     const sameDomain = host === domain || host.endsWith(`.${domain}`);
     const local = value.slice(0, value.lastIndexOf('@')).split('+')[0]!;
@@ -223,21 +234,22 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
     }
     const classified = classifyContactEmail(value).emailType;
     const emailType = classified === 'other' && (isBusinessRoleMailbox(value) || officeAddress) ? 'role' : classified;
-    if (emailType === 'personal') return; // 具名人只进联系人层
-    // 判不出的单段 local（ds@/mm@/pg@ 这类德国 Impressum 常见的缩写）不冒认公司渠道；
-    // 词形态（impressum@/datenschutz@）保留。联系人层对同地址仍按 red 保守处理。
-    if (emailType === 'other') {
-      // 明确的短职能词（hr@/dpo@/it@/pr@…）保留；其余短 local（ds@/mm@ 缩写）不冒认。
-      if (!SHORT_FUNCTION_LOCALS.has(local)) {
-        if (!/^[a-z]{4,}$/u.test(local)) return;
-        const text = page.text.toLowerCase();
-        const occurrences = text.split(value);
-        const businessContext = occurrences.slice(0, -1).some(prefix => {
-          const nearby = prefix.slice(-180);
-          return /(?:contact our team|(?:general|sales|order|email|business) enquir(?:y|ies))[^@]{0,120}$/iu.test(nearby) ||
-            (nearby.includes(local) && /(?:office|unit|road|street|park|postcode)/iu.test(nearby));
-        });
-        if (!businessContext && !isCompanyRoleAlias(local)) return;
+    // S1：严格尊重 COMPANY_CHANNEL_PERSONAL_EMAIL_REFUSED，personal 邮箱一律只走联系人层，不改标塞进公司渠道层。
+    if (emailType === 'personal') return;
+    if (!sameDomain) {
+      // 非公司域严格保持只收已证业务职能邮箱，绝不把第三方个人/未分类邮箱挂到公司名下。
+      if (emailType === 'other') {
+        if (!SHORT_FUNCTION_LOCALS.has(local)) {
+          if (!/^[a-z]{4,}$/u.test(local)) return;
+          const text = page.text.toLowerCase();
+          const occurrences = text.split(value);
+          const businessContext = occurrences.slice(0, -1).some(prefix => {
+            const nearby = prefix.slice(-180);
+            return /(?:contact our team|(?:general|sales|order|email|business) enquir(?:y|ies))[^@]{0,120}$/iu.test(nearby) ||
+              (nearby.includes(local) && /(?:office|unit|road|street|park|postcode)/iu.test(nearby));
+          });
+          if (!businessContext && !isCompanyRoleAlias(local)) return;
+        }
       }
     }
     const key = `email:${value}`;

@@ -24,6 +24,7 @@ const typedProjectionSchemaValues = [
   "quick-judgment/v1",
   "discovery-extract-company/v1",
   "discovery-extract-list/v1",
+  "discovery-extract-directory-members/v1",
   "discovery-classify-trade-role/v1",
   "discovery-web-search-candidates/v1",
   "contact-decision-makers/v1",

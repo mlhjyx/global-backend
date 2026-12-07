@@ -19,6 +19,7 @@ export const MODEL_RESULT_TASK_IDS = Object.freeze([
   "discovery.quick_judge",
   "discovery.extract_company",
   "discovery.extract_list",
+  "discovery.extract_directory_members",
   "contact.find_decision_makers",
   "discovery.classify_trade_role",
   "discovery.web_search_candidates",
@@ -39,6 +40,7 @@ export const MODEL_RESULT_PROJECTION_SCHEMAS = Object.freeze({
   "discovery.quick_judge": "quick-judgment/v1",
   "discovery.extract_company": "discovery-extract-company/v1",
   "discovery.extract_list": "discovery-extract-list/v1",
+  "discovery.extract_directory_members": "discovery-extract-directory-members/v1",
   "contact.find_decision_makers": "contact-decision-makers/v1",
   "discovery.classify_trade_role": "discovery-classify-trade-role/v1",
   "discovery.web_search_candidates": "discovery-web-search-candidates/v1",
@@ -988,6 +990,359 @@ const listDefinition: TypedProjectionDefinition<unknown, unknown> = {
     });
   },
 };
+const VERIFIED_DIRECTORY_REASON_CODE_RE = /^[a-z][A-Za-z0-9_.]{1,63}$/u;
+
+const directoryMemberContactSchema = optionalObjectSchema(
+  {
+    fullName: stringSchema(200),
+    title: stringSchema(200),
+    email: stringSchema(320),
+    phone: stringSchema(80),
+  },
+  ["fullName"],
+);
+const directoryMemberChannelSchema = objectSchema(
+  {
+    channel: stringSchema(16, { enum: ["email", "phone"] }),
+    value: stringSchema(320),
+  },
+  ["channel", "value"],
+);
+const directoryMemberAddressSchema = optionalObjectSchema(
+  {
+    raw: stringSchema(1000),
+    street: stringSchema(300),
+    streetNumber: stringSchema(300),
+    postalCode: stringSchema(32),
+    city: stringSchema(300),
+    region: stringSchema(300),
+    country: stringSchema(8),
+  },
+  ["raw"],
+);
+const directoryDroppedFieldCountSchema = objectSchema(
+  {
+    reason: stringSchema(64),
+    count: numberSchema(1, 100_000, true),
+  },
+  ["reason", "count"],
+);
+const directoryCardRejectionSchema = objectSchema(
+  {
+    ordinal: numberSchema(1, 256, true),
+    clause: stringSchema(64),
+  },
+  ["ordinal", "clause"],
+);
+const directoryVerificationSummarySchema = objectSchema(
+  {
+    rawMembers: numberSchema(0, 256, true),
+    verifiedMembers: numberSchema(0, 256, true),
+    droppedFields: arraySchema(64, directoryDroppedFieldCountSchema),
+  },
+  ["rawMembers", "verifiedMembers", "droppedFields"],
+);
+/**
+ * Fail-closed verified-only projection for `discovery.extract_directory_members`:
+ * physically rejects raw unverified model output (missing `verification_status: 'verified'`
+ * or containing unverified `*_anchor` snippets) so dropped/cross-bound PII is never persisted.
+ */
+const directoryMembersDefinition: TypedProjectionDefinition<unknown, unknown> = {
+  schema: "discovery-extract-directory-members/v1",
+  jsonSchema: modelResultSchema(
+    optionalObjectSchema(
+      {
+        verificationStatus: stringSchema(16, { enum: ["verified"] }),
+        isDirectory: { type: "boolean" },
+        listKind: stringSchema(80, {
+          enum: [
+            "association_members",
+            "trade_fair_exhibitors",
+            "industry_directory",
+            "other",
+          ],
+        }),
+        hasNextPage: { type: "boolean" },
+        members: arraySchema(
+          64,
+          optionalObjectSchema(
+            {
+              ordinal: numberSchema(1, 256, true),
+              name: stringSchema(300),
+              websiteUrl: stringSchema(1024),
+              websiteDomain: stringSchema(255),
+              detailUrl: stringSchema(1024),
+              contacts: arraySchema(20, directoryMemberContactSchema),
+              channels: arraySchema(20, directoryMemberChannelSchema),
+              address: directoryMemberAddressSchema,
+              businessEvidence: stringSchema(300),
+              rawSpanStart: numberSchema(0, 500_000, true),
+              rawSpanEnd: numberSchema(0, 500_000, true),
+              phoneCountryHint: stringSchema(8),
+              truncatedBySentinel: stringSchema(32, {
+                enum: [
+                  "card_boundary",
+                  "heading",
+                  "external_domain",
+                  "pagination",
+                  "rejected_member",
+                ],
+              }),
+            },
+            ["ordinal", "name", "contacts", "channels", "rawSpanStart", "rawSpanEnd"],
+          ),
+        ),
+        summary: directoryVerificationSummarySchema,
+        cardRejections: arraySchema(256, directoryCardRejectionSchema),
+      },
+      ["verificationStatus", "isDirectory", "members", "summary", "cardRejections"],
+    ),
+  ),
+  project(raw) {
+    const result = readModelResult(
+      raw,
+      [
+        "verification_status",
+        "is_directory",
+        "list_kind",
+        "has_next_page",
+        "members",
+        "summary",
+        "card_rejections",
+      ],
+      ["verification_status", "is_directory", "members", "summary", "card_rejections"],
+    );
+    if (field(result.data, "verification_status") !== "verified") {
+      throw new Error("MODEL_RESULT_REPLAY_INVALID");
+    }
+    const summarySrc = ownDataRecord(
+      field(result.data, "summary"),
+      ["raw_members", "verified_members", "dropped_fields"],
+      ["raw_members", "verified_members", "dropped_fields"],
+    );
+    const droppedFields = denseArray(field(summarySrc, "dropped_fields")).map((entry) => {
+      const rec = ownDataRecord(entry, ["reason", "count"], ["reason", "count"]);
+      const reason = field(rec, "reason");
+      if (typeof reason !== "string" || !VERIFIED_DIRECTORY_REASON_CODE_RE.test(reason)) {
+        throw new Error("MODEL_RESULT_REPLAY_INVALID");
+      }
+      return {
+        reason,
+        count: field(rec, "count"),
+      };
+    });
+    const cardRejections = denseArray(field(result.data, "card_rejections")).map((entry) => {
+      const rec = ownDataRecord(entry, ["ordinal", "clause"], ["ordinal", "clause"]);
+      const clause = field(rec, "clause");
+      if (typeof clause !== "string" || !VERIFIED_DIRECTORY_REASON_CODE_RE.test(clause)) {
+        throw new Error("MODEL_RESULT_REPLAY_INVALID");
+      }
+      return {
+        ordinal: field(rec, "ordinal"),
+        clause,
+      };
+    });
+    return projectModelResultEnvelope(result, {
+      verificationStatus: "verified",
+      isDirectory: field(result.data, "is_directory"),
+      ...(hasField(result.data, "list_kind")
+        ? { listKind: field(result.data, "list_kind") }
+        : {}),
+      ...(hasField(result.data, "has_next_page")
+        ? { hasNextPage: field(result.data, "has_next_page") }
+        : {}),
+      members: denseArray(field(result.data, "members")).map((member) => {
+        const source = ownDataRecord(
+          member,
+          [
+            "ordinal",
+            "name",
+            "website_url",
+            "website_domain",
+            "detail_url",
+            "contacts",
+            "channels",
+            "address",
+            "business_evidence",
+            "raw_span_start",
+            "raw_span_end",
+            "phone_country_hint",
+            "truncated_by_sentinel",
+          ],
+          ["ordinal", "name", "contacts", "channels", "raw_span_start", "raw_span_end"],
+        );
+        const businessEvidence = hasField(source, "business_evidence")
+          ? field(source, "business_evidence")
+          : undefined;
+        return {
+          ordinal: field(source, "ordinal"),
+          name: field(source, "name"),
+          ...(hasField(source, "website_url")
+            ? { websiteUrl: field(source, "website_url") }
+            : {}),
+          ...(hasField(source, "website_domain")
+            ? { websiteDomain: field(source, "website_domain") }
+            : {}),
+          ...(hasField(source, "detail_url")
+            ? { detailUrl: field(source, "detail_url") }
+            : {}),
+          contacts: denseArray(field(source, "contacts")).map((contact) => {
+            const rec = ownDataRecord(
+              contact,
+              ["fullName", "title", "email", "phone"],
+              ["fullName"],
+            );
+            return {
+              fullName: field(rec, "fullName"),
+              ...(hasField(rec, "title") ? { title: field(rec, "title") } : {}),
+              ...(hasField(rec, "email") ? { email: field(rec, "email") } : {}),
+              ...(hasField(rec, "phone") ? { phone: field(rec, "phone") } : {}),
+            };
+          }),
+          channels: denseArray(field(source, "channels")).map((channel) => {
+            const rec = ownDataRecord(
+              channel,
+              ["channel", "value"],
+              ["channel", "value"],
+            );
+            return {
+              channel: field(rec, "channel"),
+              value: field(rec, "value"),
+            };
+          }),
+          ...(hasField(source, "address")
+            ? (() => {
+                const rec = ownDataRecord(
+                  field(source, "address"),
+                  ["raw", "street", "streetNumber", "postalCode", "city", "region", "country"],
+                  ["raw"],
+                );
+                return {
+                  address: {
+                    raw: field(rec, "raw"),
+                    ...(hasField(rec, "street") ? { street: field(rec, "street") } : {}),
+                    ...(hasField(rec, "streetNumber")
+                      ? { streetNumber: field(rec, "streetNumber") }
+                      : {}),
+                    ...(hasField(rec, "postalCode")
+                      ? { postalCode: field(rec, "postalCode") }
+                      : {}),
+                    ...(hasField(rec, "city") ? { city: field(rec, "city") } : {}),
+                    ...(hasField(rec, "region") ? { region: field(rec, "region") } : {}),
+                    ...(hasField(rec, "country") ? { country: field(rec, "country") } : {}),
+                  },
+                };
+              })()
+            : {}),
+          ...(businessEvidence !== undefined && isContactFreeText(businessEvidence)
+            ? { businessEvidence }
+            : {}),
+          rawSpanStart: field(source, "raw_span_start"),
+          rawSpanEnd: field(source, "raw_span_end"),
+          ...(hasField(source, "phone_country_hint")
+            ? { phoneCountryHint: field(source, "phone_country_hint") }
+            : {}),
+          ...(hasField(source, "truncated_by_sentinel")
+            ? { truncatedBySentinel: field(source, "truncated_by_sentinel") }
+            : {}),
+        };
+      }),
+      summary: {
+        rawMembers: field(summarySrc, "raw_members"),
+        verifiedMembers: field(summarySrc, "verified_members"),
+        droppedFields,
+      },
+      cardRejections,
+    });
+  },
+  restore(projected) {
+    const result = projected as {
+      data: UnknownRecord & {
+        members: readonly UnknownRecord[];
+        summary: UnknownRecord & { droppedFields: readonly UnknownRecord[] };
+        cardRejections: readonly UnknownRecord[];
+      };
+      provider: string;
+      model: string;
+    };
+    return restoreModelResult(result, {
+      verification_status: result.data.verificationStatus,
+      is_directory: result.data.isDirectory,
+      ...(hasField(result.data, "listKind")
+        ? { list_kind: result.data.listKind }
+        : {}),
+      ...(hasField(result.data, "hasNextPage")
+        ? { has_next_page: result.data.hasNextPage }
+        : {}),
+      members: result.data.members.map((member) => ({
+        ordinal: member.ordinal,
+        name: member.name,
+        ...(hasField(member, "websiteUrl")
+          ? { website_url: member.websiteUrl }
+          : {}),
+        ...(hasField(member, "websiteDomain")
+          ? { website_domain: member.websiteDomain }
+          : {}),
+        ...(hasField(member, "detailUrl")
+          ? { detail_url: member.detailUrl }
+          : {}),
+        contacts: (member.contacts as readonly UnknownRecord[]).map((contact) => ({
+          fullName: contact.fullName,
+          ...(hasField(contact, "title") ? { title: contact.title } : {}),
+          ...(hasField(contact, "email") ? { email: contact.email } : {}),
+          ...(hasField(contact, "phone") ? { phone: contact.phone } : {}),
+        })),
+        channels: (member.channels as readonly UnknownRecord[]).map((channel) => ({
+          channel: channel.channel,
+          value: channel.value,
+        })),
+        ...(hasField(member, "address")
+          ? (() => {
+              const addr = member.address as UnknownRecord;
+              return {
+                address: {
+                  raw: addr.raw,
+                  ...(hasField(addr, "street") ? { street: addr.street } : {}),
+                  ...(hasField(addr, "streetNumber")
+                    ? { streetNumber: addr.streetNumber }
+                    : {}),
+                  ...(hasField(addr, "postalCode")
+                    ? { postalCode: addr.postalCode }
+                    : {}),
+                  ...(hasField(addr, "city") ? { city: addr.city } : {}),
+                  ...(hasField(addr, "region") ? { region: addr.region } : {}),
+                  ...(hasField(addr, "country") ? { country: addr.country } : {}),
+                },
+              };
+            })()
+          : {}),
+        ...(hasField(member, "businessEvidence")
+          ? { business_evidence: member.businessEvidence }
+          : {}),
+        raw_span_start: member.rawSpanStart,
+        raw_span_end: member.rawSpanEnd,
+        ...(hasField(member, "phoneCountryHint")
+          ? { phone_country_hint: member.phoneCountryHint }
+          : {}),
+        ...(hasField(member, "truncatedBySentinel")
+          ? { truncated_by_sentinel: member.truncatedBySentinel }
+          : {}),
+      })),
+      summary: {
+        raw_members: result.data.summary.rawMembers,
+        verified_members: result.data.summary.verifiedMembers,
+        dropped_fields: result.data.summary.droppedFields.map((entry) => ({
+          reason: entry.reason,
+          count: entry.count,
+        })),
+      },
+      card_rejections: result.data.cardRejections.map((entry) => ({
+        ordinal: entry.ordinal,
+        clause: entry.clause,
+      })),
+    });
+  },
+};
 const peopleDefinition: TypedProjectionDefinition<unknown, unknown> = {
   schema: "contact-decision-makers/v1",
   jsonSchema: modelResultSchema(
@@ -1552,6 +1907,7 @@ export const MODEL_RESULT_PROJECTION_DEFINITIONS = Object.freeze([
   quickJudgeDefinition,
   companyDefinition,
   listDefinition,
+  directoryMembersDefinition,
   peopleDefinition,
   tradeRoleDefinition,
   outreachDraftDefinition,

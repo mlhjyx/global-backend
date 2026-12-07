@@ -359,7 +359,7 @@ export class ChannelService {
               error: {
                 code: 'CHANNEL_GOVERNANCE_INCOMPLETE',
                 message:
-                  'source_policy review is required before enabling this channel (missing/SUSPENDED/UNREVIEWED terms)',
+                  'source_policy technical admission is required before enabling this channel (missing/SUSPENDED/robots)',
                 policyViolations: violations,
               },
             });
