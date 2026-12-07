@@ -4,6 +4,11 @@ import { decryptPii, encryptPii, PII_PURPOSE } from '../compliance/pii-crypto';
 import { findAssociationDirectoryByDomain } from './association-directory-catalog';
 import { isBusinessRoleMailbox, isRecruitmentMailbox } from './contact-classifier';
 import { readDirectoryAddress, type DirectoryAddress } from './directory-address-contract';
+import {
+  classifyDirectoryLabel,
+  isMultilingualFaxLabel,
+  splitInlineMultilingualFields,
+} from './directory-multilingual-labels';
 import type { DirectoryCardTrace } from './directory-card-evidence';
 import type { DirectoryPageReceipt } from './directory-page-receipts';
 import type { RawResultDisposition } from './discovery-provider-result-diagnostics';
@@ -53,6 +58,7 @@ export interface SecretariatContactExclusions {
 
 export interface ExtractDirectoryCardContactsOptions {
   node: Element;
+  extraRoots?: readonly Element[];
   pageUrl: string;
   owned: (el: Element) => boolean;
   ownedElements?: readonly Element[];
@@ -99,7 +105,7 @@ const ASSET_OR_BAD_EMAIL_RE = /\.(?:png|jpe?g|gif|svg|webp|css|js|pdf|eps|ico)$|
 const PHONE_SHAPE_RE = /^\+?[0-9()/ -]{5,32}$/u;
 
 const PERSON_LABEL_RE =
-  /^(?:contact(?:\s*(?:person|name))?|representative|key\s*contact|member\s*representative|primary\s*contact|ansprechpartner(?:in)?(?:\s*\/\s*kontakt)?|kontaktperson|contato|respons[áa]vel|representante|contactpersoon|vertegenwoordiger|yetkili(?:\s*kişi)?|iletişim\s*kişisi|temsilci|nom\s*du\s*contact|interlocuteur|referente|persona\s*de\s*contacto)\s*[:\-–—]?$/iu;
+  /^(?:contact(?:\s*(?:person|name))?|company\s+contacts?|member\s+contacts?|additional\s+contacts?|representative|key\s*contact|member\s*representative|primary\s*contact|ansprechpartner(?:in)?(?:\s*\/\s*kontakt)?|kontaktperson|contato|respons[áa]vel|representante|contactpersoon|vertegenwoordiger|yetkili(?:\s*kişi)?|iletişim\s*kişisi|temsilci|nom\s*du\s*contact|interlocuteur|referente|persona\s*de\s*contacto)\s*[:\-–—]?$/iu;
 
 const ROLE_LABEL_RE =
   /^(?:(?:job\s*)?title|role|position|designation|funktion|position\s*\/\s*funktion|cargo|fun[çc][ãa]o|functie|poste|fonction|g[öo]rev(?:i)?|[üu]nvan(?:[ıi])?|pozisyon|ruolo)\s*[:\-–—]?$/iu;
@@ -117,7 +123,7 @@ const FAX_LABEL_RE = /^(?:fax|telefax|faks|belgege[çc]er|facsimile)\b/iu;
 const INLINE_PERSON_LINE_RE =
   /(?:^|[\n;|•])[^\S\n]*(?:contact(?:\s*(?:person|name))?|representative|key\s*contact|member\s*representative|primary\s*contact|ansprechpartner(?:in)?(?:\s*\/\s*kontakt)?|kontaktperson|contato|respons[áa]vel|representante|contactpersoon|vertegenwoordiger|yetk[iİı]l[iİı](?:\s*ki[şs][iİı])?|[iİı]leti[şs][iİı]m\s*ki[şs][iİı]s[iİı]|tems[iİı]lc[iİı]|nom\s*du\s*contact|[iİı]nterlocuteur|referente|persona\s*de\s*contacto)\s*[:\-–—]\s*([^\n<;|•]{3,100})/giu;
 const INLINE_PHONE_LINE_RE =
-  /(?:^|[\n;|•])[^\S\n]*(?:phone(?:\s*(?:number|no\.?))?|tel\.?(?:ephone|efon|efone|efoon|[ée]fono)?|t[ée]l\.?(?:[ée]phone)?|gsm|cep(?:\s*tel(?:efonu)?)?|mob[iİı]l(?:e)?|switchboard|santral|fone|secondary(?:\s*phone)?|alt(?:ernate)?\s*phone|toll\s*-?\s*free)\s*[:.\-–—]\s*([^\n<;|•]{5,64})/giu;
+  /(?:^|[\n;|•·])[^\S\n]*(?:(?:phone(?:\s*(?:number|no\.?))?|tel\.?(?:ephone|efon|efone|efoon|[ée]fono)?|t[ée]l\.?(?:[ée]phone)?|tlf\.?|tfn\.?|puh\.?|gsm|cep(?:\s*tel(?:efonu)?)?|mob[iİı]l(?:e)?|switchboard|santral|fone|secondary(?:\s*phone)?|alt(?:ernate)?\s*phone|toll\s*-?\s*free)\s*(?:[:.\-–—]\s*|\s+(?=[\d(+]))|t\s+(?=\+\d))([^\n<;|•·]{5,64})/giu;
 const INLINE_EMAIL_LINE_RE =
   /(?:^|[\n;|•])[^\S\n]*(?:e-?mail(?:\s*address)?|mail|e-?posta|correo|courriel)\s*[:.\-–—]\s*([^\n<;|•]{5,120})/giu;
 
@@ -168,6 +174,10 @@ const NON_NAME_EMAIL_WORDS = new Set([
   'estimates', 'estimate', 'plaza', 'mall', 'shop', 'store', 'depot', 'warehouse',
   'booking', 'bookings', 'reservations', 'reception', 'dispatch', 'shipping', 'parts',
   'warranty', 'claims', 'returns', 'helpdesk', 'webshop', 'eshop', 'newsletter',
+  'biuro', 'prasowe', 'zarzad', 'kancelaria', 'recepcja', 'centrala', 'izba', 'rekrutacja',
+  'handel', 'sprzedaz', 'ksiegowosc', 'amministrazione', 'segreteria', 'direzione', 'commerciale',
+  'ufficio', 'oficina', 'administracion', 'direccion', 'secretaria', 'secretariaat', 'kansli',
+  'kontor', 'styrelse', 'kundservice', 'toimisto', 'asiakaspalvelu', 'vedeni', 'obchod', 'yonetim',
 ]);
 
 const TWO_LETTER_CODES = new Set([
@@ -905,6 +915,11 @@ function parseSinglePhoneCandidate(
     }
   }
 
+  // Normalize parenthesized international dialing prefixes ("(+34) 954..." -> "+34 954...", "(0049) 211..." -> "+49 211...")
+  text = text
+    .replace(/^\(\s*\+(\d{1,3})\s*\)/u, '+$1')
+    .replace(/^\(\s*00(\d{1,3})\s*\)/u, '+$1');
+
   // Normalize punctuation to match PHONE_SHAPE (/^\+?[0-9()/ -]{5,32}$/u), preserving balanced leading "(area)"
   text = text
     .replace(/[–—.]/gu, ' ')
@@ -923,9 +938,10 @@ function parseSinglePhoneCandidate(
   if (!PHONE_SHAPE_RE.test(text)) return undefined;
 
   const rawDigits = text.replace(/\D/gu, '');
-  // Effective E.164 digit count strips redundant "(0)" after international prefix (+49 (0) ... / 0049 (0) ...)
+  // Effective E.164 digit count strips leading "00" international access code and redundant "(0)" after country code
   const effectiveDigits = text
     .replace(/^(?:\+|00)\s*\d{1,3}\s*\(0\)/u, (m) => m.replace('(0)', ''))
+    .replace(/^00(?=\d{8,})/u, '')
     .replace(/\D/gu, '');
 
   const isSixDigitAu = allowSixDigitHotline && /^13\d{4}$/u.test(rawDigits);
@@ -948,8 +964,8 @@ function parsePhoneField(
   secretariat?: SecretariatContactExclusions,
   allowNorthAmericaTollFree = false,
 ): ParsedPhoneItem[] {
-  // Split on ";" or "|" or "/" ONLY when both sides have >= 7 digits (two full phone numbers in one field)
-  const parts = rawField.split(/\s*[;|]\s*|\s+\/\s+|(?<=\d{3})\s*\/\s*(?=\+?\d[\d ()-]{6})/u).filter(Boolean);
+  // Split on ";", "|", "/", or "," ONLY when every side has >= 7 digits (multiple full phone numbers in one field)
+  const parts = rawField.split(/\s*[;|,]\s*|\s+\/\s+|(?<=\d{3})\s*\/\s*(?=\+?\d[\d ()-]{6})/u).filter(Boolean);
   if (parts.length > 1 && parts.every((p) => p.replace(/\D/gu, '').length >= 7)) {
     const parsed = parts
       .map((p) => parseSinglePhoneCandidate(p, allowSixDigitHotline, secretariat, allowNorthAmericaTollFree))
@@ -1046,6 +1062,16 @@ function singularizePluralRoleForMultiPerson(role: string | undefined): string |
     .replace(/\b(Secretar)ies\b/giu, '$1y');
 }
 
+function extractInlineParenthesizedRole(rawPart: string): { namePart: string; rolePart?: string } {
+  const trimmed = rawPart.trim();
+  const paren = /^([^()]{3,70}?)\s*\(([^()]{2,50})\)\s*$/u.exec(trimmed);
+  if (paren) return { namePart: paren[1]!.trim(), rolePart: paren[2]!.trim() };
+  // Leader-dot contact rows (e.g. "Jane Smith………………jsmith@example.com – Vice President")
+  const leader = /^([^…\n]{3,60}?)(?:…{2,}|\.{4,})\s*(?:[^\s–—-]+@[^\s–—-]+\s*)?(?:[-–—]\s*(.+))?$/u.exec(trimmed);
+  if (leader) return { namePart: leader[1]!.trim(), rolePart: leader[2]?.trim() };
+  return { namePart: trimmed };
+}
+
 function splitMultiPersonSlot(
   rawName: string,
   rawRole: string | undefined,
@@ -1061,16 +1087,19 @@ function splitMultiPersonSlot(
   if (delimRe.test(rawName)) {
     const nameParts = rawName.split(delimRe).map((s) => s.trim()).filter(Boolean);
     if (nameParts.length >= 2) {
-      const parsedNames = nameParts.map((part) => validator(part, companyName, allowSoleProprietorSameName));
+      const unpacked = nameParts.map(extractInlineParenthesizedRole);
+      const parsedNames = unpacked.map((u) => validator(u.namePart, companyName, allowSoleProprietorSameName));
       if (parsedNames.every((p): p is NonNullable<typeof p> => !!p)) {
         const roleParts = rawRole ? rawRole.split(delimRe).map((s) => s.trim()).filter(Boolean) : [];
         return parsedNames.map((person, idx) => {
+          const inlineRole = unpacked[idx]!.rolePart;
           const candidateRole =
-            roleParts.length === parsedNames.length
+            inlineRole ??
+            (roleParts.length === parsedNames.length
               ? roleParts[idx]
               : roleParts.length === 1 && (!rawRole || !delimRe.test(rawRole))
                 ? singularizePluralRoleForMultiPerson(roleParts[0])
-                : person.inlineTitle;
+                : person.inlineTitle);
           const title = cleanPersonTitle(candidateRole ?? person.inlineTitle, person.fullName, companyName);
           return { fullName: person.fullName, ...(title ? { title } : {}) };
         });
@@ -1081,11 +1110,13 @@ function splitMultiPersonSlot(
     const commaParts = rawName.split(/\s*,\s*/u).map((s) => s.trim()).filter(Boolean);
     if (commaParts.length >= 2 && commaParts.every((p) => p.split(/\s+/u).length >= 2)) {
       // Every comma-separated item must pass strict unlabeled person validation so location/office qualifiers never become people
-      const parsedComma = commaParts.map((part) => cleanUnlabeledPersonName(part, companyName, allowSoleProprietorSameName));
+      const unpacked = commaParts.map(extractInlineParenthesizedRole);
+      const parsedComma = unpacked.map((u) => cleanUnlabeledPersonName(u.namePart, companyName, allowSoleProprietorSameName));
       if (parsedComma.every((p): p is NonNullable<typeof p> => !!p && !isPlausibleRolePhrase(p.fullName, companyName))) {
         const singleRole = singularizePluralRoleForMultiPerson(rawRole);
-        return parsedComma.map((person) => {
-          const title = cleanPersonTitle(singleRole ?? person.inlineTitle, person.fullName, companyName);
+        return parsedComma.map((person, idx) => {
+          const inlineRole = unpacked[idx]!.rolePart;
+          const title = cleanPersonTitle(inlineRole ?? singleRole ?? person.inlineTitle, person.fullName, companyName);
           return { fullName: person.fullName, ...(title ? { title } : {}) };
         });
       }
@@ -1100,9 +1131,10 @@ function splitMultiPersonSlot(
       }
     }
   }
-  const single = validator(rawName, companyName, allowSoleProprietorSameName);
+  const singleUnpacked = extractInlineParenthesizedRole(rawName);
+  const single = validator(singleUnpacked.namePart, companyName, allowSoleProprietorSameName);
   if (!single) return [];
-  const title = cleanPersonTitle(rawRole ?? single.inlineTitle, single.fullName, companyName);
+  const title = cleanPersonTitle(singleUnpacked.rolePart ?? rawRole ?? single.inlineTitle, single.fullName, companyName);
   return [{ fullName: single.fullName, ...(title ? { title } : {}) }];
 }
 
@@ -1366,12 +1398,129 @@ function tokenIsPartOfCompanyName(token: string, companyForms: readonly string[]
   return false;
 }
 
+const V4_HONORIFIC_AND_SUFFIX_TOKENS = new Set([
+  'mr', 'mrs', 'ms', 'miss', 'dr', 'prof', 'jr', 'sr', 'ii', 'iii', 'iv',
+  'phd', 'mba', 'dipl', 'ing',
+]);
+
+function foldV4Ascii(raw: string): string {
+  return raw
+    .replace(/ı/gu, 'i')
+    .replace(/İ/gu, 'i')
+    .replace(/ß/gu, 'ss')
+    .replace(/ẞ/gu, 'ss')
+    .replace(/ø/gu, 'o')
+    .replace(/Ø/gu, 'o')
+    .replace(/æ/gu, 'ae')
+    .replace(/Æ/gu, 'ae')
+    .replace(/å/gu, 'a')
+    .replace(/Å/gu, 'a')
+    .replace(/ł/gu, 'l')
+    .replace(/Ł/gu, 'l')
+    .replace(/ğ/gu, 'g')
+    .replace(/Ğ/gu, 'g')
+    .replace(/ş/gu, 's')
+    .replace(/Ş/gu, 's')
+    .replace(/ç/gu, 'c')
+    .replace(/Ç/gu, 'c')
+    .replace(/[đðĐÐ]/gu, 'd')
+    .replace(/œ/gu, 'oe')
+    .replace(/Œ/gu, 'oe')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/gu, '');
+}
+
+function companyWordsForV4(companyName: string): Set<string> {
+  const words = new Set<string>();
+  const folded = foldV4Ascii(companyName.replace(/–/gu, '-').replace(/’/gu, "'"));
+  for (const w of folded.split(/[^a-z0-9]+/u)) {
+    if (w) words.add(w);
+  }
+  return words;
+}
+
+function parseV4NameTokens(fullName: string): Array<{ raw: string; folded: string }> {
+  const cleaned = fullName
+    .replace(/\([^)]*\)/gu, ' ')
+    .replace(/–/gu, '-')
+    .replace(/’/gu, "'")
+    .trim();
+  const tokens: Array<{ raw: string; folded: string }> = [];
+  for (const rawPart of cleaned.split(/[\s,]+/u)) {
+    const part = rawPart.replace(/^[.'"]+|[.'"]+$/gu, '');
+    if (!part) continue;
+    const subParts = part.split('-').map((x) => foldV4Ascii(x.replace(/^\.+|\.+$/gu, ''))).filter(Boolean);
+    if (subParts.length > 0 && subParts.every((x) => V4_HONORIFIC_AND_SUFFIX_TOKENS.has(x))) {
+      continue;
+    }
+    const folded = foldV4Ascii(part).replace(/[^a-z]/gu, '');
+    if (!folded) continue;
+    tokens.push({ raw: part, folded });
+  }
+  return tokens;
+}
+
+/**
+ * v4 single-person email attribution rule (applies ONLY when a card has exactly one named contact):
+ * - Reject any local-part containing digits or non-letter/separator characters.
+ * - Fold lowercase + strip diacritics (ı→i, ß→ss, ø→o, æ→ae, å→a, ł→l, etc.) + drop '.', '_', '-'.
+ * - Accept exact equality to: firstInitial + surname | surname + firstInitial | firstInitial + middleInitials + surname.
+ * - Surname must have >= 3 letters after joining and must not be a word in the company name.
+ * - Compound surnames accept: all surname words joined, first surname word, or last word.
+ */
+export function emailMatchesSinglePersonV4(email: string, fullName: string, companyName: string): boolean {
+  if (isBusinessRoleMailbox(email) || isRecruitmentMailbox(email)) return false;
+  const atIdx = email.indexOf('@');
+  if (atIdx <= 0) return false;
+  const localRaw = email.slice(0, atIdx);
+  if (/\d/u.test(localRaw)) return false;
+  const localFolded = foldV4Ascii(localRaw);
+  if (!localFolded || !/^[a-z._-]+$/u.test(localFolded)) return false;
+  const lpNorm = localFolded.replace(/[._-]+/gu, '');
+  if (!lpNorm) return false;
+
+  const tokens = parseV4NameTokens(fullName);
+  if (tokens.length < 2) return false;
+
+  const companyWords = companyWordsForV4(companyName);
+  for (let splitIdx = 1; splitIdx < tokens.length; splitIdx += 1) {
+    const givenTokens = tokens.slice(0, splitIdx);
+    const surTokens = tokens.slice(splitIdx);
+    const surnames: string[] = [surTokens.map((t) => t.folded).join('')];
+    if (surTokens.length > 1) {
+      surnames.push(surTokens[0]!.folded, surTokens[surTokens.length - 1]!.folded);
+    } else if (surTokens[0]!.raw.includes('-')) {
+      const hyParts = surTokens[0]!.raw
+        .split('-')
+        .map((p) => foldV4Ascii(p).replace(/[^a-z]/gu, ''))
+        .filter(Boolean);
+      if (hyParts.length >= 2) {
+        surnames.push(hyParts[0]!, hyParts[hyParts.length - 1]!);
+      }
+    }
+    const firstInit = givenTokens[0]!.folded[0]!;
+    const midInits = givenTokens.slice(1).map((t) => t.folded[0]!).join('');
+    for (const sur of surnames) {
+      if (sur.length < 3 || companyWords.has(sur)) continue;
+      if (lpNorm === firstInit + sur || lpNorm === sur + firstInit) return true;
+      if (midInits && lpNorm === firstInit + midInits + sur) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Rule 4: An email belongs to an explicit person ONLY when its local-part segments match
  * that person's whole given/surname words (or structured initial+word / word+word compositions)
  * with at least one >= 3-letter word not in the company name, and never by arbitrary substring.
  */
-function emailMatchesPerson(email: string, fullName: string, companyForms: readonly string[]): boolean {
+function emailMatchesPerson(
+  email: string,
+  fullName: string,
+  companyForms: readonly string[],
+  allowInitialCompositions = true,
+): boolean {
   if (isBusinessRoleMailbox(email) || isRecruitmentMailbox(email)) return false;
   const localRaw = email.toLowerCase().split('@')[0]!.split('+')[0]!;
   const rawSegments = localRaw
@@ -1433,7 +1582,7 @@ function emailMatchesPerson(email: string, fullName: string, companyForms: reado
   for (let i = 0; i < n; i += 1) {
     for (let j = 0; j < n; j += 1) {
       if (i === j) continue;
-      if (partQualifies[j]) {
+      if (allowInitialCompositions && partQualifies[j]) {
         for (const init of partInitials[i]!) {
           for (const w of partWords[j]!) {
             if (w.length >= 3 && !tokenIsPartOfCompanyName(w, companyForms)) {
@@ -1461,7 +1610,7 @@ function emailMatchesPerson(email: string, fullName: string, companyForms: reado
   // 3-part ordered compositions (i0+i1+w2 and w0+w1+w2)
   if (n >= 3) {
     for (let k = 2; k < n; k += 1) {
-      if (partQualifies[k]) {
+      if (allowInitialCompositions && partQualifies[k]) {
         for (const i0 of partInitials[0]!) {
           for (const i1 of partInitials[1]!) {
             for (const w2 of partWords[k]!) {
@@ -1506,28 +1655,58 @@ function emailMatchesPerson(email: string, fullName: string, companyForms: reado
       const isCompanion = [...segForms].some((sf) => allowedCompanionSegments.has(sf) || NON_NAME_EMAIL_WORDS.has(sf));
       if (!isCompanion) return false;
     } else {
-      const isInit = [...segForms].some((sf) => allowedCompanionSegments.has(sf));
+      const isInit = allowInitialCompositions && [...segForms].some((sf) => allowedCompanionSegments.has(sf));
       if (!isInit) return false;
     }
   }
   return matchedQualifying;
 }
 
+function readElementWithBreaks(el: Element, owned?: (el: Element) => boolean): string {
+  const parts: string[] = [];
+  const walk = (n: Node) => {
+    if (n.nodeType === 3) {
+      parts.push(n.textContent ?? '');
+      return;
+    }
+    if (n.nodeType !== 1) return;
+    const elem = n as Element;
+    const tag = elem.localName;
+    if (CONTACT_SKIP_TAGS.has(tag)) return;
+    if (elem !== el && owned && !owned(elem)) return;
+    if (tag === 'br') {
+      parts.push('\n');
+      return;
+    }
+    const isBlock = CONTACT_BLOCK_TAGS.has(tag);
+    if (isBlock && parts.length > 0) parts.push('\n');
+    for (let c = elem.firstChild; c; c = c.nextSibling) walk(c);
+    if (isBlock) parts.push('\n');
+  };
+  walk(el);
+  return parts
+    .join('')
+    .split('\n')
+    .map((line) => line.replace(/\s+/gu, ' ').trim())
+    .filter(Boolean)
+    .join('\n');
+}
+
 function readLabelValueText(labelEl: Element, cardRoot: Element, owned?: (el: Element) => boolean): string | undefined {
   if (labelEl.localName === 'dt') {
     const dd = labelEl.nextElementSibling;
-    return dd?.localName === 'dd' && (!owned || owned(dd)) ? (dd.textContent ?? '').trim() : undefined;
+    return dd?.localName === 'dd' && (!owned || owned(dd)) ? readElementWithBreaks(dd, owned) : undefined;
   }
   if (labelEl.localName === 'th') {
     const td = labelEl.nextElementSibling;
-    return td?.localName === 'td' && (!owned || owned(td)) ? (td.textContent ?? '').trim() : undefined;
+    return td?.localName === 'td' && (!owned || owned(td)) ? readElementWithBreaks(td, owned) : undefined;
   }
   const parent = labelEl.parentElement;
   if (!parent || (owned && parent !== cardRoot && !owned(parent))) return undefined;
   if (parent === cardRoot) {
     const nextSib = labelEl.nextElementSibling;
     return nextSib && cardRoot.contains(nextSib) && (!owned || owned(nextSib))
-      ? (nextSib.textContent ?? '').replace(/\s+/gu, ' ').trim()
+      ? readElementWithBreaks(nextSib, owned)
       : undefined;
   }
   const parts: string[] = [];
@@ -1538,21 +1717,32 @@ function readLabelValueText(labelEl: Element, cardRoot: Element, owned?: (el: El
       return;
     }
     if (n.nodeType === 1) {
-      if (owned && !owned(n as Element)) return;
-      for (const c of n.childNodes) walk(c);
+      const elem = n as Element;
+      if (owned && !owned(elem)) return;
+      if (elem.localName === 'br') {
+        parts.push('\n');
+        return;
+      }
+      for (const c of elem.childNodes) walk(c);
     }
   };
   walk(parent);
-  const inline = parts.join(' ').replace(/\s+/gu, ' ').trim().replace(/^[:\-–—\s]+/u, '');
+  const inline = parts
+    .join(' ')
+    .split('\n')
+    .map((l) => l.replace(/\s+/gu, ' ').trim())
+    .filter(Boolean)
+    .join('\n')
+    .replace(/^[:\-–—\s]+/u, '');
   if (inline) return inline;
   const sib = parent.nextElementSibling;
-  return sib && cardRoot.contains(sib) && (!owned || owned(sib)) ? (sib.textContent ?? '').replace(/\s+/gu, ' ').trim() : undefined;
+  return sib && cardRoot.contains(sib) && (!owned || owned(sib)) ? readElementWithBreaks(sib, owned) : undefined;
 }
 
 const CONTACT_SKIP_TAGS = new Set(['script', 'style', 'noscript', 'template', 'svg']);
-const CONTACT_BLOCK_TAGS = new Set(['p', 'div', 'li', 'tr', 'dt', 'dd', 'td', 'th', 'section', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
+const CONTACT_BLOCK_TAGS = new Set(['p', 'div', 'li', 'tr', 'dt', 'dd', 'td', 'th', 'section', 'pre', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
 const CONTACT_LABEL_TAGS = new Set(['dt', 'th', 'strong', 'b', 'label', 'span']);
-const PHONE_ICON_CLASS_RE = /(?:icon-call|icon-phone|icon-tel|fa-phone|phone-icon)/iu;
+const PHONE_ICON_CLASS_RE = /(?:icon-call|icon-phone|icon-tel|fa[srbl]?-phone|phone-alt|phone-icon|bi-telephone)/iu;
 const PERSON_BLOCK_CLASS_RE = /(?:^|\s)(?:person|contact-person|member-contact|representative)(?=$|\s)/u;
 const PERSON_NAME_CLASS_RE = /(?:^|\s)(?:fullname|person-name|contact-name)(?=$|\s)/u;
 const PERSON_ROLE_CLASS_RE = /(?:^|\s)(?:role|position|job-title|contact-role|contact-title)(?=$|\s)/u;
@@ -1562,6 +1752,26 @@ const MAIL_BOX_CLASS_RE = /email|(?:^|\s)mail(?=$|\s)/iu;
 function isCfEmailElement(el: Element): boolean {
   const cls = el.getAttribute('class');
   return Boolean((cls && cls.includes('__cf_email__')) || el.hasAttribute('data-cfemail'));
+}
+
+/**
+ * Detect zero-content invisible email anchors left behind by WYSIWYG editors
+ * (e.g. `<a href="/cdn-cgi/l/email-protection#..."></a>` or `<a ...><br/></a>`),
+ * while preserving icon-only email buttons that carry a class, title, aria-label, or icon element.
+ */
+function isEmptyGhostEmailAnchor(el: Element): boolean {
+  if (el.localName !== 'a') return false;
+  if (el.hasAttribute('data-cfemail')) return false;
+  const href = (el.getAttribute('href') ?? '').trim();
+  if (!/^(?:mailto:|[^#]*\/cdn-cgi\/l\/email-protection#)/iu.test(href)) return false;
+  if ((el.textContent ?? '').replace(/[\s\u00A0\u200B-\u200D\uFEFF]+/gu, '') !== '') return false;
+  if (el.getAttribute('aria-label')?.trim() || el.getAttribute('title')?.trim() || el.getAttribute('class')?.trim()) {
+    return false;
+  }
+  for (let child = el.firstElementChild; child; child = child.nextElementSibling) {
+    if (child.localName !== 'br') return false;
+  }
+  return true;
 }
 
 const NON_MEMBER_CONTACT_BLOCK_CLASS_RE =
@@ -1614,16 +1824,25 @@ function buildCardTextForLabeledLines(
 ): string {
   const chunks: string[] = [];
   let visited = 0;
-  const walk = (n: Node) => {
+  let needWordSep = false;
+  const walk = (n: Node, inPre: boolean) => {
     visited += 1;
     if (checkBudget && (visited & 127) === 0) checkBudget();
     if (n.nodeType === 3) {
-      const cleaned = (n.textContent ?? '')
+      const base = (n.textContent ?? '')
         .replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '')
         .replace(/[\u2028\u2029]/gu, '\n')
-        .replace(/\u00A0/gu, ' ')
-        .replace(/[\r\n\t\f\v]+/gu, (m) => (m.includes('\u2028') || m.includes('\u2029') ? '\n' : ' '));
-      chunks.push(cleaned);
+        .replace(/\u00A0/gu, ' ');
+      const cleaned = inPre
+        ? base.replace(/\r\n?/gu, '\n').replace(/[\t\f\v]+/gu, ' ')
+        : base.replace(/[\r\n\t\f\v]+/gu, ' ');
+      if (cleaned) {
+        if (needWordSep) {
+          if (/^[\p{L}\p{N}]/u.test(cleaned)) chunks.push(' ');
+          needWordSep = false;
+        }
+        chunks.push(cleaned);
+      }
       return;
     }
     if (n.nodeType !== 1) return;
@@ -1633,16 +1852,19 @@ function buildCardTextForLabeledLines(
     if (skipNonMemberBlocks) {
       if (tag === 'blockquote') {
         chunks.push(`\n${QUOTE_BOUNDARY_SENTINEL}\n`);
+        needWordSep = false;
         return;
       }
       if (tag === 'figure' && el.querySelector('blockquote')) {
         chunks.push(`\n${QUOTE_BOUNDARY_SENTINEL}\n`);
+        needWordSep = false;
         return;
       }
       const cls = el.getAttribute('class') ?? '';
       const id = el.getAttribute('id') ?? '';
       if ((cls && NON_MEMBER_CONTACT_BLOCK_CLASS_RE.test(cls)) || (id && NON_MEMBER_CONTACT_BLOCK_CLASS_RE.test(id))) {
         chunks.push(`\n${QUOTE_BOUNDARY_SENTINEL}\n`);
+        needWordSep = false;
         return;
       }
     }
@@ -1651,16 +1873,36 @@ function buildCardTextForLabeledLines(
     if (cardHasCfEmail && isCfEmailElement(el)) return;
     if (tag === 'br') {
       chunks.push('\n');
+      needWordSep = false;
       return;
     }
     const isBlock =
       CONTACT_BLOCK_TAGS.has(tag) ||
       (tag === 'span' && /\bd-block\b/u.test(el.getAttribute('class') ?? ''));
-    if (isBlock) chunks.push('\n');
-    for (let c = el.firstChild; c; c = c.nextSibling) walk(c);
-    if (isBlock) chunks.push('\n');
+    const nextInPre = inPre || tag === 'pre';
+    if (isBlock) {
+      chunks.push('\n');
+      needWordSep = false;
+    } else if (tag === 'strong' || tag === 'b' || tag === 'label' || tag === 'a') {
+      // Prevent adjacent inline label/link tags from gluing onto a preceding email TLD
+      // (e.g. "info@ex.it<strong>Partita IVA:</strong>" or "<a href='mailto:...'>a@b.com</a><a ...>Website</a>").
+      const prevChunk = chunks[chunks.length - 1] ?? '';
+      if (prevChunk && (tag === 'a' ? /[\p{L}\p{N}]$/u.test(prevChunk) : !/[\s\n]$/u.test(prevChunk))) {
+        chunks.push(' ');
+      }
+      needWordSep = false;
+    }
+    const lenBefore = chunks.length;
+    for (let c = el.firstChild; c; c = c.nextSibling) walk(c, nextInPre);
+    if (isBlock) {
+      chunks.push('\n');
+      needWordSep = false;
+    } else if (tag === 'a' && chunks.length > lenBefore) {
+      const lastChunk = chunks[chunks.length - 1] ?? '';
+      if (/[\p{L}\p{N}]$/u.test(lastChunk)) needWordSep = true;
+    }
   };
-  walk(root);
+  walk(root, false);
   return chunks.join('');
 }
 
@@ -1954,13 +2196,26 @@ export function extractDirectoryCardContacts(
     phone?: string;
     container?: Element;
   }> = [];
-  const seenPersonKeys = new Set<string>();
+  const GENERIC_CONTACT_SLOT_TITLE_RE =
+    /^(?:contact(?:\s*(?:person|name))?|key\s*contact|primary\s*contact|member\s*contact|ansprechpartner(?:in)?|kontakt(?:person)?|interlocuteur|referente|contato|yetkili(?:\s*ki[şs]i)?)$/iu;
+  const seenPersonByKey = new Map<string, (typeof explicitContacts)[number]>();
   const addPersons = (persons: Array<{ fullName: string; title?: string }>, container?: Element) => {
     for (const p of persons) {
       const key = foldAsciiForms(p.fullName)[0] ?? p.fullName.toLowerCase();
-      if (seenPersonKeys.has(key)) continue;
-      seenPersonKeys.add(key);
-      explicitContacts.push({ ...p, container });
+      const existing = seenPersonByKey.get(key);
+      if (existing) {
+        if (
+          p.title &&
+          !GENERIC_CONTACT_SLOT_TITLE_RE.test(p.title) &&
+          (!existing.title || GENERIC_CONTACT_SLOT_TITLE_RE.test(existing.title))
+        ) {
+          existing.title = p.title;
+        }
+        continue;
+      }
+      const entry = { ...p, container };
+      seenPersonByKey.set(key, entry);
+      explicitContacts.push(entry);
     }
   };
 
@@ -1974,8 +2229,8 @@ export function extractDirectoryCardContacts(
 
   // 1) Extract explicit named contacts from table columns, semantic person blocks, or labeled fields
   if (tableHeaders.length > 0) {
-    const personIdx = tableHeaders.findIndex((h) => PERSON_LABEL_RE.test(h));
-    const roleIdx = tableHeaders.findIndex((h) => ROLE_LABEL_RE.test(h));
+    const personIdx = tableHeaders.findIndex((h) => PERSON_LABEL_RE.test(h) || classifyDirectoryLabel(h, { tableHeader: true, pageLangHint: pageLang }) === 'person');
+    const roleIdx = tableHeaders.findIndex((h) => ROLE_LABEL_RE.test(h) || classifyDirectoryLabel(h, { tableHeader: true, pageLangHint: pageLang }) === 'title');
     const personCell = personIdx >= 0 ? rowCells[personIdx] : undefined;
     if (personCell && owned(personCell)) {
       const isCombinedCol = COMBINED_CONTACT_COL_RE.test(tableHeaders[personIdx]!);
@@ -2063,33 +2318,69 @@ export function extractDirectoryCardContacts(
     }
   }
 
-  // Explicit labeled key-value pairs (Yetkili:, Ansprechpartner:, Contact Person:, ...)
+  // Explicit labeled key-value pairs (Yetkili:, Ansprechpartner:, Contact Person:, Company Contacts, Additional Contacts, 2-cell KV <td>, Cognome/Nome, ...)
   if (explicitContacts.length === 0) {
-    let pendingName: { text: string; container: Element } | undefined;
+    const pendingNames: Array<{ text: string; container: Element }> = [];
+    let pendingFirstName: { text: string; container: Element } | undefined;
+    let pendingLastName: { text: string; container: Element } | undefined;
     let pendingRole: string | undefined;
     for (let li = 0; li < ownedEls.length; li += 1) {
       if (checkBudget && (li & 63) === 0) checkBudget();
       const label = ownedEls[li]!;
-      if (!CONTACT_LABEL_TAGS.has(label.localName) || label === nameSource) continue;
-      if (label.firstElementChild?.nextElementSibling) continue;
+      const tag = label.localName;
+      const isKvTd = tag === 'td' && node.localName !== 'tr' && label.parentElement?.children.length === 2 && label.parentElement.firstElementChild === label;
+      if (!CONTACT_LABEL_TAGS.has(tag) && !isKvTd) continue;
+      if (label === nameSource) continue;
+      if (label.firstElementChild?.nextElementSibling && !isKvTd) continue;
       if (!isCompactContactElement(label, 128, 16)) continue;
-      const labelText = foldLabelForMatch((label.textContent ?? '').replace(/\s+/gu, ' ').trim());
-      if (!labelText || labelText.length > 36) continue;
-      if (!pendingName && PERSON_LABEL_RE.test(labelText)) {
-        const val = readLabelValueText(label, node, owned);
-        if (val) pendingName = { text: val, container: label.parentElement ?? node };
-      } else if (!pendingRole && ROLE_LABEL_RE.test(labelText)) {
-        pendingRole = readLabelValueText(label, node, owned);
+      const rawLabelTxt = (label.textContent ?? '').replace(/\s+/gu, ' ').trim();
+      const labelText = foldLabelForMatch(rawLabelTxt);
+      if (!labelText || labelText.length > 44) continue;
+      const mlKind = classifyDirectoryLabel(rawLabelTxt, {
+        pageLangHint: pageLang,
+        allowItalianNameParts: true,
+      });
+      const readVal = () => (
+        isKvTd
+          ? (label.nextElementSibling && owned(label.nextElementSibling)
+              ? readElementWithBreaks(label.nextElementSibling, owned)
+              : undefined)
+          : readLabelValueText(label, node, owned)
+      );
+      if (PERSON_LABEL_RE.test(labelText) || mlKind === 'person') {
+        const val = readVal();
+        if (val) pendingNames.push({ text: val, container: label.parentElement ?? node });
+      } else if (!pendingFirstName && mlKind === 'firstName') {
+        const val = readVal();
+        if (val && val.length <= 48) pendingFirstName = { text: val, container: label.parentElement ?? node };
+      } else if (!pendingLastName && mlKind === 'lastName') {
+        const val = readVal();
+        if (val && val.length <= 48) pendingLastName = { text: val, container: label.parentElement ?? node };
+      } else if (!pendingRole && (ROLE_LABEL_RE.test(labelText) || mlKind === 'title')) {
+        pendingRole = readVal();
       }
     }
-    if (pendingName) {
-      addPersons(splitMultiPersonSlot(pendingName.text, pendingRole, companyName, true), pendingName.container);
+    if (pendingNames.length > 0) {
+      for (const pn of pendingNames) {
+        addPersons(splitMultiPersonSlot(pn.text, pendingNames.length === 1 ? pendingRole : undefined, companyName, true), pn.container);
+      }
+    } else if (pendingFirstName && pendingLastName) {
+      const combined = `${pendingFirstName.text} ${pendingLastName.text}`.replace(/\s+/gu, ' ').trim();
+      addPersons(splitMultiPersonSlot(combined, pendingRole, companyName, true), pendingFirstName.container);
     }
   }
 
   let lazyCardLines: string | undefined;
   const getCardLines = () => {
-    if (lazyCardLines === undefined) lazyCardLines = buildCardTextForLabeledLines(node, cardHasCfEmail, owned, false, checkBudget);
+    if (lazyCardLines === undefined) {
+      const parts = [buildCardTextForLabeledLines(node, cardHasCfEmail, owned, false, checkBudget)];
+      if (options.extraRoots) {
+        for (const extra of options.extraRoots) {
+          parts.push(buildCardTextForLabeledLines(extra, cardHasCfEmail, owned, false, checkBudget));
+        }
+      }
+      lazyCardLines = parts.filter(Boolean).join('\n');
+    }
     return lazyCardLines;
   };
   let lazyFoldedLines: string | undefined;
@@ -2097,6 +2388,42 @@ export function extractDirectoryCardContacts(
     if (lazyFoldedLines === undefined) lazyFoldedLines = foldLabelForMatch(getCardLines());
     return lazyFoldedLines;
   };
+
+  // Inline multilingual multi-label parser (lazy: only evaluated when card actually needs labeled contact/email/phone extraction)
+  let lazyInlineMultilingualFields: ReturnType<typeof splitInlineMultilingualFields> | undefined;
+  const getInlineMultilingualFields = () => {
+    if (lazyInlineMultilingualFields === undefined) {
+      const txt = getCardLines();
+      lazyInlineMultilingualFields = /[:：]/u.test(txt)
+        ? splitInlineMultilingualFields(txt, {
+            pageLangHint: pageLang,
+            allowItalianNameParts: true,
+          })
+        : [];
+    }
+    return lazyInlineMultilingualFields;
+  };
+  if (explicitContacts.length === 0) {
+    const inlineMultilingualFields = getInlineMultilingualFields();
+    if (inlineMultilingualFields.length > 0) {
+      let inlineFirst: string | undefined;
+      let inlineLast: string | undefined;
+      let inlineRole: string | undefined;
+      for (const f of inlineMultilingualFields) {
+        if (f.kind === 'title' && !inlineRole && f.value.length <= 80) inlineRole = f.value;
+        else if (f.kind === 'firstName' && !inlineFirst && f.value.length <= 48) inlineFirst = f.value;
+        else if (f.kind === 'lastName' && !inlineLast && f.value.length <= 48) inlineLast = f.value;
+      }
+      for (const f of inlineMultilingualFields) {
+        if (f.kind !== 'person') continue;
+        addPersons(splitMultiPersonSlot(f.value, inlineRole, companyName, true), node);
+      }
+      if (explicitContacts.length === 0 && inlineFirst && inlineLast) {
+        const combined = `${inlineFirst} ${inlineLast}`.replace(/\s+/gu, ' ').trim();
+        addPersons(splitMultiPersonSlot(combined, inlineRole, companyName, true), node);
+      }
+    }
+  }
 
   if (explicitContacts.length === 0 &&
       /(?:contact|representative|ansprechpartner|kontaktperson|contato|contacto|respons|representante|contactpersoon|vertegenwoordiger|yetkili|iletisim|iletişim|temsilci|interlocuteur|referente)[^\n:]{0,18}[:\-–—]/iu.test(getFoldedLines())) {
@@ -2118,13 +2445,44 @@ export function extractDirectoryCardContacts(
   }
 
   // 1b) Generalized unlabeled named-contact extraction (role headers, role-value labels, Role:Name & Name+Role pairs)
+  const hasNonMemberBlockInCard = (): boolean => {
+    if (options.extraRoots && options.extraRoots.length > 0) return true;
+    const checkEl = (el: Element): boolean => {
+      const t = el.localName;
+      if (t === 'blockquote' || t === 'figure') return true;
+      const cls = el.getAttribute('class') ?? '';
+      if (cls && NON_MEMBER_CONTACT_BLOCK_CLASS_RE.test(cls)) return true;
+      const id = el.getAttribute('id') ?? '';
+      if (id && NON_MEMBER_CONTACT_BLOCK_CLASS_RE.test(id)) return true;
+      return false;
+    };
+    if (checkEl(node)) return true;
+    for (let i = 0; i < ownedEls.length; i += 1) {
+      if (checkEl(ownedEls[i]!)) return true;
+    }
+    return false;
+  };
   let lazyUnlabeledLines: string[] | undefined;
   const getUnlabeledLines = () => {
     if (lazyUnlabeledLines === undefined) {
-      lazyUnlabeledLines = buildCardTextForLabeledLines(node, cardHasCfEmail, owned, true, checkBudget)
-        .split('\n')
-        .map((line) => line.replace(/\s+/gu, ' ').trim())
-        .filter(Boolean);
+      if (!hasNonMemberBlockInCard()) {
+        lazyUnlabeledLines = getCardLines()
+          .split('\n')
+          .map((line) => line.replace(/\s+/gu, ' ').trim())
+          .filter(Boolean);
+      } else {
+        const parts = [buildCardTextForLabeledLines(node, cardHasCfEmail, owned, true, checkBudget)];
+        if (options.extraRoots) {
+          for (const extra of options.extraRoots) {
+            parts.push(buildCardTextForLabeledLines(extra, cardHasCfEmail, owned, true, checkBudget));
+          }
+        }
+        lazyUnlabeledLines = parts
+          .join('\n')
+          .split('\n')
+          .map((line) => line.replace(/\s+/gu, ' ').trim())
+          .filter(Boolean);
+      }
     }
     return lazyUnlabeledLines;
   };
@@ -2146,6 +2504,7 @@ export function extractDirectoryCardContacts(
   for (let ai = 0; ai < ownedAnchors.length; ai += 1) {
     if (checkBudget && (ai & 31) === 0) checkBudget();
     const anchor = ownedAnchors[ai]!;
+    if (isEmptyGhostEmailAnchor(anchor)) continue;
     const rawHref = (anchor.getAttribute('href') ?? '').trim().replace(/^["']+|["']+$/gu, '');
     const href = decodeHtmlEntities(rawHref).replace(/[\u00AD\u200B-\u200D\uFEFF]/gu, '');
     const cfDecoded = decodeCfEmailElement(anchor);
@@ -2176,7 +2535,7 @@ export function extractDirectoryCardContacts(
     for (const email of extractObfuscatedEmailsFromElementsReadOnly(ownedEls, domDeobfCtx, {
       cap: 60,
       emailOpts: { rejectWwwHost: true },
-      allowedElement: owned,
+      allowedElement: (el) => owned(el) && !isEmptyGhostEmailAnchor(el),
       checkBudget,
     })) {
       pushEmail(cleanCandidateEmail(email, secretariat));
@@ -2205,29 +2564,45 @@ export function extractDirectoryCardContacts(
   // Table email column & combined contact column (when row has no colspan misalignment)
   if (tableHeaders.length > 0) {
     tableHeaders.forEach((h, idx) => {
-      if (!EMAIL_LABEL_RE.test(h) && !COMBINED_CONTACT_COL_RE.test(h)) return;
+      if (
+        !EMAIL_LABEL_RE.test(h) &&
+        !COMBINED_CONTACT_COL_RE.test(h) &&
+        classifyDirectoryLabel(h, { tableHeader: true, pageLangHint: pageLang }) !== 'email'
+      ) {
+        return;
+      }
       const cell = rowCells[idx];
       if (!cell || !owned(cell)) return;
       for (const e of extractEmailsFromText(cell.textContent ?? '', secretariat)) pushEmail(e);
     });
   }
 
-  // Labeled email rows / inline text (catches plain-text & locally-obfuscated emails without <a href="mailto:">)
+  // Labeled email rows / 2-cell KV <td> / inline multilingual fields (catches plain-text & locally-obfuscated emails without <a href="mailto:">)
   for (let li = 0; li < ownedEls.length; li += 1) {
     if (checkBudget && (li & 63) === 0) checkBudget();
     const label = ownedEls[li]!;
     const cls = label.getAttribute('class');
     const isMailContainer = Boolean(cls && MAIL_BOX_CLASS_RE.test(cls));
-    if (!CONTACT_LABEL_TAGS.has(label.localName) && !isMailContainer) continue;
-    if (label.firstElementChild?.nextElementSibling && !isMailContainer) continue;
+    const isKvTd = label.localName === 'td' && node.localName !== 'tr' && label.parentElement?.children.length === 2 && label.parentElement.firstElementChild === label;
+    if (!CONTACT_LABEL_TAGS.has(label.localName) && !isMailContainer && !isKvTd) continue;
+    if (label.firstElementChild?.nextElementSibling && !isMailContainer && !isKvTd) continue;
     if (!isCompactContactElement(label, 512, 48)) continue;
     const rawTxt = buildCardTextForLabeledLines(label, cardHasCfEmail, owned, false, checkBudget).replace(/\s+/gu, ' ').trim();
     const foldedTxt = foldLabelForMatch(rawTxt);
-    if (EMAIL_LABEL_RE.test(foldedTxt)) {
-      const val = readLabelValueText(label, node, owned);
+    if (EMAIL_LABEL_RE.test(foldedTxt) || classifyDirectoryLabel(rawTxt, { pageLangHint: pageLang }) === 'email') {
+      const val = isKvTd
+        ? (label.nextElementSibling && owned(label.nextElementSibling) ? (label.nextElementSibling.textContent ?? '').trim() : undefined)
+        : readLabelValueText(label, node, owned);
       if (val) for (const e of extractEmailsFromText(val, secretariat)) pushEmail(e);
     } else if (isMailContainer) {
       for (const e of extractEmailsFromText(rawTxt, secretariat)) pushEmail(e);
+    }
+  }
+  if (/(?:e-?mail|mail|posta|correo|courriel|メール|이메일|邮箱|(?<![\p{L}])e)\s*\.?\s*[:：]/iu.test(getCardLines())) {
+    for (const f of getInlineMultilingualFields()) {
+      if (f.kind === 'email') {
+        for (const e of extractEmailsFromText(f.value, secretariat)) pushEmail(e);
+      }
     }
   }
   if (/(?:mail|posta|correo|courriel)\s*[:.\-–—]/iu.test(getFoldedLines())) {
@@ -2237,9 +2612,25 @@ export function extractDirectoryCardContacts(
     }
   }
 
-  // 2b) Unlabeled text-obfuscated emails anywhere in owned card lines ("[at]"/"(at)"/"[dot]"/entities)
-  for (const e of decodeObfuscatedEmailsFromText(getCardLines(), secretariat)) {
-    pushEmail(e);
+  // 2b) Unlabeled text-obfuscated & plain-text emails in owned card lines (guarded against quote/foreign-intro lines)
+  {
+    const rawCardLines = getCardLines();
+    if (emails.length === 0 && rawCardLines.includes('@')) {
+      const cardLinesForMail = getUnlabeledLines();
+      for (let li = 0; li < cardLinesForMail.length; li += 1) {
+        const line = cardLinesForMail[li]!;
+        if (line === QUOTE_BOUNDARY_SENTINEL || isPrecededByQuoteOrForeignIntro(cardLinesForMail, li)) continue;
+        if (COMBINED_COL_FOREIGN_START_RE.test(line)) continue;
+        if (line.includes('@')) {
+          for (const e of extractEmailsFromText(line, secretariat)) pushEmail(e);
+        }
+      }
+    }
+    if (emails.length === 0 || /\[at\]|\(at\)|&#64;|%40|\sat\s/iu.test(rawCardLines)) {
+      for (const e of decodeObfuscatedEmailsFromText(rawCardLines, secretariat)) {
+        pushEmail(e);
+      }
+    }
   }
 
   // 1b) Generalized unlabeled named-contact extraction (runs after email collection so personal emails can corroborate names)
@@ -2318,6 +2709,23 @@ export function extractDirectoryCardContacts(
         node,
       );
     }
+  } else if (getCardLines().includes(':')) {
+    // Even when a primary labeled contact already exists (e.g. "Ansprechpartner: A"), also collect
+    // explicit "ExecutiveRole: Person" lines (e.g. "Geschäftsführer: B") in the same card and deduplicate via addPersons.
+    const lines = getUnlabeledLines();
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i]!;
+      if (line === QUOTE_BOUNDARY_SENTINEL || isPrecededByQuoteOrForeignIntro(lines, i)) continue;
+      if (line.length < 6 || line.length > 150 || /@|https?:\/\/|www\./iu.test(line) || LINE_NOISE_OR_CHANNEL_RE.test(line)) continue;
+      const colonIdx = line.indexOf(':');
+      if (colonIdx < 3 || colonIdx > 55) continue;
+      const left = line.slice(0, colonIdx).trim();
+      const right = line.slice(colonIdx + 1).trim();
+      if (!right || /^(?:no|nr|kat|daire|d|k|pk|tel|fax|mob|gsm|cep|mail|web|url)$/iu.test(left)) continue;
+      if (isPlausibleRolePhrase(left, companyName) && !roleMentionsForeignEntity(left, companyName)) {
+        addPersons(splitMultiPersonSlot(right, left, companyName, false, cleanUnlabeledPersonName), node);
+      }
+    }
   }
 
   // 3) Collect all card phones (excluding Fax rows/icons, never deleting valid Tel numbers that match Fax)
@@ -2352,8 +2760,8 @@ export function extractDirectoryCardContacts(
   // 3b) Table phone column & combined contact column (extract unlabeled non-Fax phones inside Kontakt / Contact cells)
   if (tableHeaders.length > 0) {
     tableHeaders.forEach((h, idx) => {
-      if (FAX_LABEL_RE.test(h)) return;
-      const isPhoneCol = PHONE_LABEL_RE.test(h);
+      if (FAX_LABEL_RE.test(h) || isMultilingualFaxLabel(h, true)) return;
+      const isPhoneCol = PHONE_LABEL_RE.test(h) || classifyDirectoryLabel(h, { tableHeader: true, pageLangHint: pageLang }) === 'phone';
       const isCombinedCol = !isPhoneCol && COMBINED_CONTACT_COL_RE.test(h);
       if (!isPhoneCol && !isCombinedCol) return;
       const cell = rowCells[idx];
@@ -2405,23 +2813,62 @@ export function extractDirectoryCardContacts(
     for (const ph of parsePhoneField(host.textContent ?? '', true, secretariat, allowNorthAmericaTollFree)) pushPhone(ph);
   }
 
-  // 3d) Labeled phone elements & inline labeled lines ("Tel: ...", "Telefon: ...", within owned scope)
+  // 3d) Labeled phone elements, 2-cell KV <td> & inline multilingual labeled lines ("Tel: ...", "Tlf. ...", "Telefon: ...", excluding Fax)
   for (let li = 0; li < ownedEls.length; li += 1) {
     if (checkBudget && (li & 63) === 0) checkBudget();
     const label = ownedEls[li]!;
-    if (!CONTACT_LABEL_TAGS.has(label.localName) || label.firstElementChild?.nextElementSibling) continue;
+    const isKvTd = label.localName === 'td' && node.localName !== 'tr' && label.parentElement?.children.length === 2 && label.parentElement.firstElementChild === label;
+    if (!CONTACT_LABEL_TAGS.has(label.localName) && !isKvTd) continue;
+    if (label.firstElementChild?.nextElementSibling && !isKvTd) continue;
     if (!isCompactContactElement(label, 128, 16)) continue;
     if (isFaxContext(label, node)) continue;
-    const txt = foldLabelForMatch((label.textContent ?? '').replace(/\s+/gu, ' ').trim());
-    if (PHONE_LABEL_RE.test(txt)) {
-      const val = readLabelValueText(label, node, owned);
+    const rawTxt = (label.textContent ?? '').replace(/\s+/gu, ' ').trim();
+    const txt = foldLabelForMatch(rawTxt);
+    if (FAX_LABEL_RE.test(txt) || isMultilingualFaxLabel(rawTxt)) continue;
+    if (PHONE_LABEL_RE.test(txt) || classifyDirectoryLabel(rawTxt, { pageLangHint: pageLang }) === 'phone') {
+      const val = isKvTd
+        ? (label.nextElementSibling && owned(label.nextElementSibling) ? (label.nextElementSibling.textContent ?? '').trim() : undefined)
+        : readLabelValueText(label, node, owned);
       if (val) for (const ph of parsePhoneField(val, true, secretariat, allowNorthAmericaTollFree)) pushPhone(ph);
     }
   }
-  if (/(?:phone|tel|t[ée]l|gsm|cep|mobil|switchboard|santral|fone|secondary|toll\s*-?\s*free)[^\n:]{0,12}[:.\-–—]/iu.test(getFoldedLines())) {
+  if (/(?:phone|tel|t[ée]l|tlf|tfn|puh|mob|gsm|cep|telefon|fone|direkt|switchboard|santral|kom|電話|전화|电话|(?<![\p{L}])t)\s*\.?\s*[:：]/iu.test(getCardLines())) {
+    for (const f of getInlineMultilingualFields()) {
+      if (f.kind === 'phone') {
+        for (const ph of parsePhoneField(f.value, true, secretariat, allowNorthAmericaTollFree)) pushPhone(ph);
+      }
+    }
+  }
+  if (/(?:(?:phone|tel|t[ée]l|tlf|tfn|puh|gsm|cep|mobil|switchboard|santral|fone|secondary|toll\s*-?\s*free)[^\n:]{0,12}(?:[:.\-–—]|\s[\d(+])|(?:^|[\n;|•·])\s*t\s+\+\d)/imu.test(getFoldedLines())) {
     INLINE_PHONE_LINE_RE.lastIndex = 0;
     for (const m of getCardLines().matchAll(INLINE_PHONE_LINE_RE)) {
-      for (const ph of parsePhoneField(m[1]!, true, secretariat, allowNorthAmericaTollFree)) pushPhone(ph);
+      // Truncate before any same-line Fax label so "Tel: ... · Fax: ..." never leaks fax numbers into phone
+      const beforeFax = m[1]!.split(/\b(?:fax|telefax|faks|t[ée]l[ée]copie|faksi|belgege[çc]er)\b/iu)[0] ?? '';
+      for (const ph of parsePhoneField(beforeFax, true, secretariat, allowNorthAmericaTollFree)) pushPhone(ph);
+    }
+  }
+  // Standalone formatted phone line in compact owned elements (non-table cards only, guarded against foreign-entity blocks):
+  // covers international "+34 915550100", French 10-digit "01 42 55 01 01" / "0800 555 000", and SVG-accompanied 9-digit phones ("210 555 123").
+  if (node.localName !== 'tr' && phones.length === 0) {
+    const linesForPhone = getUnlabeledLines();
+    let inForeignPhoneBlock = false;
+    for (let li = 0; li < linesForPhone.length; li += 1) {
+      const trimmed = linesForPhone[li]!;
+      if (trimmed === QUOTE_BOUNDARY_SENTINEL) { inForeignPhoneBlock = false; continue; }
+      if (COMBINED_COL_FOREIGN_START_RE.test(trimmed)) { inForeignPhoneBlock = true; continue; }
+      if (inForeignPhoneBlock || isPrecededByQuoteOrForeignIntro(linesForPhone, li)) continue;
+      if (FAX_LABEL_RE.test(trimmed)) continue;
+      const isStandaloneIntl = /^\+\d{1,3}[\s.-]?\(?\d{1,4}\)?[\s.-]?\d[\d\s.-]{5,15}$/u.test(trimmed);
+      const isFrPage = pageLang.startsWith('fr') || /\.fr(?:[/:]|$)/iu.test(pageUrl);
+      const isStandaloneFr =
+        /^(?:0[1-9](?:[\s.-]\d{2}){4}|0800[\s.-]\d{3}[\s.-]\d{3})$/u.test(trimmed) ||
+        (isFrPage && /^0[1-9]\d{8}$/u.test(trimmed));
+      const isStandaloneSpaced9 =
+        /^\d{3}\s\d{3}\s\d{3}$/u.test(trimmed) &&
+        (pageLang.startsWith('pt') || pageLang.startsWith('es') || pageLang.startsWith('pl') || /\.(?:pt|es|pl)(?:[/:]|$)/iu.test(pageUrl));
+      if (isStandaloneIntl || isStandaloneFr || isStandaloneSpaced9) {
+        for (const ph of parsePhoneField(trimmed, true, secretariat, allowNorthAmericaTollFree)) pushPhone(ph);
+      }
     }
   }
 
@@ -2451,7 +2898,14 @@ export function extractDirectoryCardContacts(
           continue;
         }
         const person = cleanUnlabeledPersonName(line, companyName, false);
-        if (person && cardPersonalEmails.some((e) => emailMatchesPerson(e, person.fullName, companyForms))) {
+        if (
+          person &&
+          cardPersonalEmails.some(
+            (e) =>
+              emailMatchesPerson(e, person.fullName, companyForms) ||
+              emailMatchesSinglePersonV4(e, person.fullName, companyName),
+          )
+        ) {
           addPersons([person], node);
         }
       }
@@ -2498,7 +2952,13 @@ export function extractDirectoryCardContacts(
   const pendingEmailContacts: DirectoryCardContact[] = [];
 
   for (const email of emails) {
-    const matchingContacts = explicitContacts.filter((c) => emailMatchesPerson(email, c.fullName, companyForms));
+    const matchingContacts = explicitContacts.length === 1
+      ? explicitContacts.filter(
+          (c) =>
+            emailMatchesPerson(email, c.fullName, companyForms, false) ||
+            emailMatchesSinglePersonV4(email, c.fullName, companyName),
+        )
+      : explicitContacts.filter((c) => emailMatchesPerson(email, c.fullName, companyForms, true));
     if (matchingContacts.length === 1 && !matchingContacts[0]!.email) {
       matchingContacts[0]!.email = email;
       continue;

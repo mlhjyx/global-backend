@@ -471,7 +471,11 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       }
     }
     minedItems.sort((left, right) => Number(left.collector.directoryPilot) - Number(right.collector.directoryPilot));
-    const deduped = dedupeDirectoryRecords(minedItems, cardMode).slice(0, query.limit);
+    const deduped = dedupeDirectoryRecords(
+      minedItems,
+      cardMode,
+      cardMode && directoryMemberContactAddressEnabled(),
+    ).slice(0, query.limit);
     const records = deduped.map((item) => item.record);
     const collectorIndexes = new Map<DiscoveryCompanyReceiptCollector, number[]>();
     let directoryPilotCount = 0;

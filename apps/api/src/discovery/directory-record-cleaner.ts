@@ -36,6 +36,7 @@ export const DIRECTORY_WEBSITE_NOISE_DOMAINS: readonly string[] = Object.freeze(
   'squarespace.com', 'squarespace-cdn.com', 'sharepoint.com', 'paypal.com',
   'wa.me', 't.me', 'zoom.us', 'mailchimp.com', 'typeform.com',
 ]);
+const DIRECTORY_WEBSITE_NOISE_DOMAIN_SET: ReadonlySet<string> = new Set(DIRECTORY_WEBSITE_NOISE_DOMAINS);
 
 /** 常见外链追踪参数前缀/键名（解析 URL 时剥离）。 */
 const TRACKING_QUERY_RE =
@@ -89,19 +90,38 @@ const MAX_CLEAN_NAME_BYTES = 160;
 const MAX_CLEAN_NAME_WORDS = 16;
 
 function isNoiseHost(host: string): boolean {
-  return DIRECTORY_WEBSITE_NOISE_DOMAINS.some(
-    (noise) => host === noise || host.endsWith(`.${noise}`),
-  );
+  let cur = host;
+  while (cur) {
+    if (DIRECTORY_WEBSITE_NOISE_DOMAIN_SET.has(cur)) return true;
+    const dot = cur.indexOf('.');
+    if (dot < 0) break;
+    cur = cur.slice(dot + 1);
+  }
+  return false;
+}
+
+const SOURCE_OWN_DOMAINS_CACHE = new Map<string, readonly string[]>();
+
+function ownDomainsForSource(sourceDirectoryDomain: string): readonly string[] {
+  const cached = SOURCE_OWN_DOMAINS_CACHE.get(sourceDirectoryDomain);
+  if (cached) return cached;
+  const source = normalizeDomain(sourceDirectoryDomain);
+  if (!source) return [];
+  const entry = findAssociationDirectoryByDomain(source);
+  const list = entry ? [entry.domain, ...(entry.selfRelatedDomains ?? [])] : [source];
+  if (SOURCE_OWN_DOMAINS_CACHE.size >= 512) SOURCE_OWN_DOMAINS_CACHE.clear();
+  SOURCE_OWN_DOMAINS_CACHE.set(sourceDirectoryDomain, list);
+  return list;
 }
 
 function isSourceHost(host: string, sourceDirectoryDomain?: string): boolean {
-  const source = normalizeDomain(sourceDirectoryDomain);
-  if (!source) return false;
-  if (host === source || host.endsWith(`.${source}`)) return true;
-  const entry = findAssociationDirectoryByDomain(source);
-  if (!entry) return false;
-  const ownDomains = [entry.domain, ...(entry.selfRelatedDomains ?? [])];
-  return ownDomains.some((d) => host === d || host.endsWith(`.${d}`));
+  if (!sourceDirectoryDomain) return false;
+  const ownDomains = ownDomainsForSource(sourceDirectoryDomain);
+  for (let i = 0; i < ownDomains.length; i += 1) {
+    const d = ownDomains[i]!;
+    if (host === d || host.endsWith(`.${d}`)) return true;
+  }
+  return false;
 }
 
 /**
@@ -333,10 +353,12 @@ function mergeRecordBackfill(
 export function dedupeDirectoryRecords<C>(
   items: readonly DedupeDirectoryRecordItem<C>[],
   preserveCardFields = false,
+  keepSamePageDistinctNames = false,
 ): readonly DedupeDirectoryRecordItem<C>[] {
   const kept: Array<DedupeDirectoryRecordItem<C>> = [];
   const indexByDomain = new Map<string, number>();
   const indexesByName = new Map<string, number[]>();
+  const usedExternalIds = keepSamePageDistinctNames ? new Set<string>() : undefined;
 
   const findNameMatchIndex = (nameKey: string, country?: string): number | undefined => {
     const candidates = indexesByName.get(nameKey);
@@ -347,14 +369,39 @@ export function dedupeDirectoryRecords<C>(
   for (const item of items) {
     const domain = item.record.domain?.toLowerCase();
     const nameKey = normalizedNameDedupeKey(item.record.name);
-    const domainIdx = domain ? indexByDomain.get(domain) : undefined;
+    let domainIdx = domain ? indexByDomain.get(domain) : undefined;
     const nameIdx = findNameMatchIndex(nameKey, item.record.country);
+    // On a single directory page in card-detail mode, distinct member cards (e.g. regional offices or
+    // subsidiaries with different names) may legitimately share a parent corporate website domain.
+    // Do not collapse distinct-name cards from the same source page solely because they share a domain.
+    if (keepSamePageDistinctNames && domainIdx !== undefined && nameIdx === undefined) {
+      const existingSource = kept[domainIdx]!.record.provenance?.sourceUrl;
+      const currentSource = item.record.provenance?.sourceUrl;
+      if (existingSource && currentSource && existingSource === currentSource) {
+        domainIdx = undefined;
+      }
+    }
     const matchIdx = domainIdx ?? nameIdx;
 
     if (matchIdx === undefined) {
+      let nextItem = item;
+      if (usedExternalIds && usedExternalIds.has(item.record.externalId)) {
+        const suffix = nameKey.replace(/[^a-z0-9]+/gu, '-').replace(/^-+|-+$/gu, '').slice(0, 48) || String(kept.length);
+        let candidateExtId = `${item.record.externalId}:${suffix}`;
+        let seq = 2;
+        while (usedExternalIds.has(candidateExtId)) {
+          candidateExtId = `${item.record.externalId}:${suffix}-${seq}`;
+          seq += 1;
+        }
+        nextItem = Object.freeze({
+          record: { ...item.record, externalId: candidateExtId },
+          collector: item.collector,
+        });
+      }
       const nextIdx = kept.length;
-      kept.push(item);
-      if (domain) indexByDomain.set(domain, nextIdx);
+      kept.push(nextItem);
+      usedExternalIds?.add(nextItem.record.externalId);
+      if (domain && !indexByDomain.has(domain)) indexByDomain.set(domain, nextIdx);
       const list = indexesByName.get(nameKey) ?? [];
       list.push(nextIdx);
       indexesByName.set(nameKey, list);
