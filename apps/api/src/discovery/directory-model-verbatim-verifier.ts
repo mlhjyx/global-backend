@@ -77,7 +77,8 @@ const MAX_LAST_MEMBER_SPAN_CHARS = 2_500;
 const MAX_LOGO_PREFIX_LINES = 2;
 const MAX_LOGO_PREFIX_CHARS = 200;
 const MAX_PHONE_RAW_SPAN_CHARS = 36;
-const PHONE_LABEL_WINDOW_CHARS = 40;
+const PHONE_LABEL_WINDOW_CHARS = 56;
+const PHONE_RIGHT_LABEL_WINDOW_CHARS = 24;
 const MAX_ADDRESS_LINES = 8;
 
 const REASON_CODE_RE = /^[a-z][A-Za-z0-9_.]{1,63}$/u;
@@ -367,7 +368,7 @@ const ADDRESS_CONTACT_NOISE_RE =
   /@|https?:\/\/|\bwww\.[a-z0-9-]+\.[a-z]{2,}\b|mailto:|tel:|(?:^|[\s|;,])(?:e-?mail|fax|telefax|faks|t[ée]l[ée]copie|facs[íi]mil|tel\.?(?:ephone|efon)?|phone|telefon|t[ée]l\.?|tlf\.?|puh\.?|传真|电话|ファックス)\s*[:：]/iu;
 
 const PHONE_TAIL_FAX_RE =
-  /^[ \t]{0,6}(?:\(?\s*(?:fax|telefax|faks|t[ée]l[ée]copie|facs[íi]mil|ファックス|팩스|传真)\s*\)?(?=$|[\s,;|./-])|\(\s*f\s*\)|f(?=$|[ \t]*(?:[,;|]|$)))/iu;
+  /^[ \t]{0,6}(?:[-–—/|·][ \t]{0,4})?(?:\(\s*(?:fax|telefax|telefaks|faks|faksi|t[ée]l[ée]copie|facsimile|facs[íi]mil|belgege[çc]er|ファックス|ファクス|팩스|传真|傳真|f)\s*\)|\[\s*(?:fax|telefax|faks|f)\s*\]|(?:fax|telefax|telefaks|faks|faksi|t[ée]l[ée]copie|facsimile|facs[íi]mil|belgege[çc]er|ファックス|ファクス|팩스|传真|傳真)(?!\s*[:.\-–—]?\s*[+(]?\d)(?=$|[\s,;|./)\]-])|f(?=$|[ \t]*(?:[,;|)\]]|$)))/iu;
 
 // Label scan regex for closest-label disambiguation inside 40-char window (strictly bounded, O(W))
 const WINDOW_LABEL_RE = new RegExp(
@@ -1390,7 +1391,7 @@ function findPhoneSpansInRange(
       labelKind = tableColLabel;
     }
     if (labelKind !== 'fax') {
-      const rightTail = fold.slice(lastDigitEnd, Math.min(cellEnd, lastDigitEnd + 16));
+      const rightTail = fold.slice(lastDigitEnd, Math.min(cellEnd, lastDigitEnd + PHONE_RIGHT_LABEL_WINDOW_CHARS));
       if (PHONE_TAIL_FAX_RE.test(rightTail)) {
         labelKind = 'fax';
       }

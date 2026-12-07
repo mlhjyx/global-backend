@@ -1,5 +1,5 @@
 import { classifyContactEmail } from './contact-classifier';
-import type { DirectoryPageReceipt } from './directory-page-receipts';
+import type { DirectoryPageDegradedFrom, DirectoryPageReceipt } from './directory-page-receipts';
 
 export {
   aggregateDirectoryReceiptHealth,
@@ -51,6 +51,8 @@ export type DirectoryPageHealth = {
   readonly emailDensity: number;
   readonly crossBindRejected: number;
   readonly crossBindRejectionRate: number;
+  /** Present when Scheme B degraded this page back to the legacy path (`model_timeout`, `model_error`, etc.). */
+  readonly degradedFrom?: DirectoryPageDegradedFrom;
 };
 
 export interface DirectoryHealthCardSample {
@@ -112,7 +114,10 @@ export function isCrossBindRejectionClause(clause: string): boolean {
  * number is finite and non-negative.
  */
 export function buildDirectoryPageHealth(input: {
-  readonly receipt: Pick<DirectoryPageReceipt, 'fetch' | 'robots' | 'textLength' | 'extractedCount' | 'cardRejections'>;
+  readonly receipt: Pick<
+    DirectoryPageReceipt,
+    'fetch' | 'robots' | 'textLength' | 'extractedCount' | 'cardRejections' | 'modelVerification' | 'degradedFrom'
+  >;
   readonly cards?: readonly DirectoryHealthCardSample[];
 }): DirectoryPageHealth {
   const { receipt, cards } = input;
@@ -159,9 +164,16 @@ export function buildDirectoryPageHealth(input: {
     }
   }
 
-  const crossBindRejected = (receipt.cardRejections ?? []).filter((entry) =>
+  let crossBindRejected = (receipt.cardRejections ?? []).filter((entry) =>
     isCrossBindRejectionClause(entry.clause),
   ).length;
+  if (receipt.modelVerification?.droppedFields) {
+    for (const [clause, count] of Object.entries(receipt.modelVerification.droppedFields)) {
+      if (isCrossBindRejectionClause(clause) && Number.isFinite(count) && count > 0) {
+        crossBindRejected += Math.trunc(count);
+      }
+    }
+  }
   const denominator = Math.max(cardCount, crossBindRejected);
   const crossBindRejectionRate = denominator > 0 ? round4(Math.min(1, crossBindRejected / denominator)) : 0;
   const cardDensity = receipt.textLength > 0 ? round4(cardCount / (receipt.textLength / 1000)) : 0;
@@ -183,6 +195,7 @@ export function buildDirectoryPageHealth(input: {
     emailDensity,
     crossBindRejected,
     crossBindRejectionRate,
+    ...(receipt.degradedFrom ? { degradedFrom: receipt.degradedFrom } : {}),
   };
 }
 
@@ -198,6 +211,9 @@ export interface DirectorySourceHealthSummary {
   readonly totalPhones: number;
   readonly totalCrossBindRejected: number;
   readonly crossBindRejectionRate: number;
+  readonly degradedPages: number;
+  readonly degradedPageRate: number;
+  readonly degradedReasons: Readonly<Record<string, number>>;
 }
 
 /** Roll up per-origin health signals from `directory_page_attempt` receipts for ops review / SUSPENDED decisions. */
@@ -205,6 +221,7 @@ export function summarizeDirectorySourceHealth(
   attempts: ReadonlyArray<{
     readonly url: string | null;
     readonly fetch?: Pick<DirectoryPageReceipt['fetch'], 'reason'>;
+    readonly degradedFrom?: DirectoryPageDegradedFrom;
     readonly health?: DirectoryPageHealth;
   }>,
 ): DirectorySourceHealthSummary[] {
@@ -220,6 +237,8 @@ export function summarizeDirectorySourceHealth(
       totalRoleEmails: number;
       totalPhones: number;
       totalCrossBindRejected: number;
+      degradedPages: number;
+      degradedReasons: Record<string, number>;
     }
   >();
 
@@ -246,11 +265,18 @@ export function summarizeDirectorySourceHealth(
       totalRoleEmails: 0,
       totalPhones: 0,
       totalCrossBindRejected: 0,
+      degradedPages: 0,
+      degradedReasons: {},
     };
     acc.attempts += 1;
     if (row.health.blockSignal !== 'none') {
       acc.blockedAttempts += 1;
       acc.blockSignals[row.health.blockSignal] = (acc.blockSignals[row.health.blockSignal] ?? 0) + 1;
+    }
+    const degradedReason = row.degradedFrom ?? row.health.degradedFrom;
+    if (degradedReason) {
+      acc.degradedPages += 1;
+      acc.degradedReasons[degradedReason] = (acc.degradedReasons[degradedReason] ?? 0) + 1;
     }
     acc.totalCards += row.health.cardCount;
     acc.totalNamedContacts += row.health.namedContactCount;
@@ -269,6 +295,7 @@ export function summarizeDirectorySourceHealth(
         origin,
         ...acc,
         crossBindRejectionRate: denom > 0 ? round4(Math.min(1, acc.totalCrossBindRejected / denom)) : 0,
+        degradedPageRate: acc.attempts > 0 ? round4(Math.min(1, acc.degradedPages / acc.attempts)) : 0,
       };
     });
 }

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { DirectoryRobotsDecision } from '../adapters/directory-robots-policy';
 import type { DirectoryCardPageGate, DirectoryListingEvidence, DirectoryListingProjection } from './directory-card-evidence';
+import type { DirectoryVerbatimPageResult } from './directory-verbatim-text';
 import type { AdmittedPageResult } from '../adapters/http-first-fetch';
 import type { StaticPageBlockSignal } from '../adapters/static-page-evidence';
 import type { DirectoryPageHealth } from './directory-source-health';
@@ -33,7 +34,22 @@ export interface DirectoryPageObserver {
   onRobots(decision: DirectoryRobotsDecision): void;
   onFetch(fetch: DirectoryPageFetch): void;
   onListing?(listing: DirectoryListingEvidence): void;
+  onVerbatimPage?(verbatim: DirectoryVerbatimPageResult): void;
+  forceVerbatim?: boolean;
 }
+
+export type DirectoryPageDegradedFrom =
+  | 'model_timeout'
+  | 'model_error'
+  | 'model_empty'
+  | 'model_budget'
+  | 'model_chunk_cap'
+  | 'not_inspected';
+
+export type DirectoryModelFallbackReason =
+  | 'gate_fail'
+  | 'incomplete_cards'
+  | 'zero_detail_with_contact_signals';
 
 export type DirectoryModelVerificationSummary = {
   rawMembers: number;
@@ -45,11 +61,13 @@ export interface DirectoryPageReceipt {
   ordinal: number;
   recordIndexes?: number[];
   /** Flag on: this page's DOM coverage and the path its whole query took. */
-  cardGate?: DirectoryCardPageGate & { query: 'cards' | 'legacy' };
+  cardGate?: DirectoryCardPageGate & { query: 'cards' | 'legacy' | 'mixed' };
   /** One physical fetch can produce several independently ACK-bound segments. Ranges are 1-based inclusive. */
   memberRange?: { sourcePageOrdinal: number; first: number; last: number };
   memberCoverage?: { total: number; processedThrough: number; pendingFrom: number | null; truncated: boolean };
   extractionMethod?: 'deterministic' | 'model';
+  modelFallbackReason?: DirectoryModelFallbackReason;
+  degradedFrom?: DirectoryPageDegradedFrom;
   sourcePageSha256?: string;
   batchFailure?: 'before_raw_commit';
   listingProjection?: DirectoryListingProjection;

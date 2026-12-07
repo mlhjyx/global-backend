@@ -181,6 +181,17 @@ export interface GenerateStructuredInput {
    * artifact remains an observable, billable failed attempt.
    */
   validateOutput?: (data: unknown) => void;
+  /**
+   * Optional deterministic post-schema transformer that converts a raw structured
+   * answer into a verified-only representation BEFORE durable projection and return
+   * (e.g. `discovery.extract_directory_members` S-6 fail-closed projection).
+   */
+  transformOutput?: (result: ModelResult<unknown>) => ModelResult<unknown>;
+  /**
+   * Recognizes an already-transformed verified output (for durable replay and
+   * runtime post-validation when `transformOutput` is set).
+   */
+  isTransformedOutput?: (data: unknown) => boolean;
   /** Called after a known-settlement invalid response, before the router's single repair. */
   onBeforeStructuredRepair?: () => 'use-fallback' | void;
   /**

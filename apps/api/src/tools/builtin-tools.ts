@@ -1,4 +1,12 @@
-import { inspectDirectoryListing, type DirectoryListingEvidence } from '../discovery/directory-card-evidence';
+import {
+  directoryCardPageGate,
+  inspectDirectoryListing,
+  type DirectoryListingEvidence,
+} from '../discovery/directory-card-evidence';
+import {
+  extractDirectoryVerbatimTextFromDocument,
+  type DirectoryVerbatimPageResult,
+} from '../discovery/directory-verbatim-text';
 import type { HttpFirstOptions } from '../adapters/http-first-fetch';
 import { ToolPolicyDenied } from './tool-policy-denied';
 import { recordAcquisitionCacheUse } from "../runtime/acquisition-call-observation";
@@ -775,10 +783,31 @@ export function createCrawl4aiFetchTool(
       // Static evidence and explicit denials are terminal. Only an admitted JS shell may render.
       const exact = input.exactHtml === true;
       let directoryListing: DirectoryListingEvidence | undefined;
+      let directoryVerbatimPage: DirectoryVerbatimPageResult | undefined;
       const hasListingCards = () => Boolean(directoryListing?.cards.length);
-      const inspectListing: HttpFirstOptions['inspectDocument'] = directoryPage?.onListing
-        ? (dom, pageUrl, hintFor) => { directoryListing = inspectDirectoryListing(dom, pageUrl, hintFor); }
-        : undefined;
+      const needsDirectoryVerbatim = (listing: DirectoryListingEvidence | undefined): boolean => {
+        if (!directoryPage?.onVerbatimPage) return false;
+        if (directoryPage.forceVerbatim || !listing) return true;
+        if (!listing.complete) return true;
+        if (directoryCardPageGate(listing, 200).page !== 'pass') return true;
+        const cardsWithDetail =
+          listing.coverage.cardsWithDetail ??
+          listing.cards.filter(
+            (card) => !card.detailRejection && Boolean(card.address || card.contacts?.length || card.channels?.length),
+          ).length;
+        return cardsWithDetail === 0;
+      };
+      const inspectListing: HttpFirstOptions['inspectDocument'] =
+        directoryPage?.onListing || directoryPage?.onVerbatimPage
+          ? (dom, pageUrl, hintFor) => {
+              if (directoryPage.onListing) {
+                directoryListing = inspectDirectoryListing(dom, pageUrl, hintFor);
+              }
+              if (needsDirectoryVerbatim(directoryListing)) {
+                directoryVerbatimPage = extractDirectoryVerbatimTextFromDocument(dom, { pageUrl });
+              }
+            }
+          : undefined;
       let renderUrl = input.url;
       {
         const httpFirst = dependencies.fetchHttpFirst ?? fetchPageHttpFirst;
@@ -871,9 +900,11 @@ export function createCrawl4aiFetchTool(
         if (result?.kind === 'page') {
           const output = httpFirstCrawlResult(input, { ...result.page, canonicalUrl: result.canonicalUrl }, Boolean(cache) && !inspectListing);
           if (directoryListing) directoryPage?.onListing?.(directoryListing);
+          if (directoryVerbatimPage) directoryPage?.onVerbatimPage?.(directoryVerbatimPage);
           return output;
         }
         directoryListing = undefined;
+        directoryVerbatimPage = undefined;
         if (result?.kind !== 'empty' || !result.renderReason) return emptyCrawl4aiFetchResult(input.url);
         renderUrl = result.canonicalUrl;
       }
@@ -927,6 +958,7 @@ export function createCrawl4aiFetchTool(
             if (assessed.blockSignal) renderedBlockSignal = assessed.blockSignal;
             extractHttpFirstPageFromHtml(html, finalUrl, { inspectDocument: inspectListing });
             if (directoryListing) directoryPage?.onListing?.(directoryListing);
+            if (directoryVerbatimPage) directoryPage?.onVerbatimPage?.(directoryVerbatimPage);
           }] : []),
         );
       let r: Awaited<ReturnType<typeof invokeRender>>;

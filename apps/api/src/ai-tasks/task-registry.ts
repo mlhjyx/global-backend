@@ -38,6 +38,8 @@ const ACQUISITION_FLASH_TIER_MODEL =
   process.env.MODEL_ACQUISITION_MODEL?.trim() || 'deepseek-flash';
 const ACQUISITION_REASONING_MODEL =
   process.env.MODEL_ACQUISITION_REASONING_MODEL?.trim() || 'deepseek-flash';
+const DIRECTORY_MEMBERS_EXTRACT_MODEL =
+  process.env.MODEL_DIRECTORY_MEMBERS_EXTRACT_MODEL?.trim() || 'gpt-6.2-sol';
 
 /**
  * Optional per-task override: `MODEL_ACQUISITION_TASK_MODELS` is a JSON object
@@ -590,13 +592,17 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     allowedTools: [],
     maxCostCents: 25,
     maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,
-    timeoutMs: 90_000,
-    primaryAttemptTimeoutMs: 22_000,
+    // 专属超时（<= 300s 全局 MODEL_TIMEOUT_MS）：按 v2 分块（<=10k / <=25 成员）242 块实测校准
+    // （P50=61.3s, P95=136.2s, Max=224.5s）：primary 260s 覆盖最长 224.5s 并留 +35.5s (+15.8%) 余量，
+    // timeoutMs 290s 预留 30s 网关内单次修复/抖动余量；仅由 DirectoryDiscoveryProvider.extractDirectoryMembers 独占调用。
+    timeoutMs: 290_000,
+    primaryAttemptTimeoutMs: 260_000,
     description: DIRECTORY_MEMBERS_EXTRACT_DESCRIPTION,
     outputSchema: DIRECTORY_MEMBERS_EXTRACT_OUTPUT_SCHEMA,
-    // 模型路由支持经 MODEL_ACQUISITION_TASK_MODELS / MODEL_ACQUISITION_REASONING_MODEL 零代码配置；
-    // 候选为 gpt-6.2-sol 与 claude-sonnet-5-5，最终主选由 PR-B3 录制对比确定。
-    model: acquisitionModel('discovery.extract_directory_members', ACQUISITION_REASONING_MODEL),
+    // S6 ⑧ 方案 B 默认主选 gpt-6.2-sol（reasoningEffort: 'low'），支持经
+    // MODEL_ACQUISITION_TASK_MODELS 或 MODEL_DIRECTORY_MEMBERS_EXTRACT_MODEL 零代码覆盖；
+    // 本 PR 不接 Claude 备选（Anthropic output_config.format 迁移单列后续 PR）。
+    model: acquisitionModel('discovery.extract_directory_members', DIRECTORY_MEMBERS_EXTRACT_MODEL),
     reasoningEffort: 'low',
     acceptsModelSubstitute: true,
     risk: 'medium', // 含自然人联系信息，必须经逐字区间校验与合规门禁；cacheable=false 隔离明文缓存
