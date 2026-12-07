@@ -27,19 +27,31 @@ export const SOURCE_RESULT_PROJECTION_SCHEMAS = Object.freeze({
 const TOOL_RESULT_KEYS = ['data', 'costCents', 'degraded'] as const;
 const TED_AWARD_KEYS = [
   'publicationNumber', 'publicationDate', 'noticeType', 'formType', 'cpvCodes',
-  'buyerNames', 'buyerCountries', 'winners',
+  'totalValue', 'totalValueCurrency', 'noticeTitle', 'lotTitles', 'lotDescriptions',
+  'buyerNames', 'buyerCountries', 'buyerCities', 'buyerInternetAddresses',
+  'buyerEmails', 'winners',
 ] as const;
 const TED_NOTICE_KEYS = [
   'publicationNumber', 'publicationDate', 'publicationDateIso', 'noticeType',
-  'cpvCodes', 'buyerNames', 'buyerCountries', 'deadlines',
+  'cpvCodes', 'totalValue', 'totalValueCurrency', 'noticeTitle', 'lotTitles',
+  'lotDescriptions', 'buyerNames', 'buyerCountries', 'buyerCities',
+  'buyerInternetAddresses', 'buyerEmails', 'deadlines', 'deadlineIsos',
+  'latestDeadlineIso',
 ] as const;
 const TED_WINNER_KEYS = [
   'name', 'country', 'identifier', 'internetAddress', 'city',
+  'size',
+] as const;
+const OPENFDA_OFFICIAL_CORRESPONDENT_KEYS = [
+  'firstName', 'middleInitial', 'lastName', 'fullName', 'phoneNumber',
+  'subaccountCompanyName',
 ] as const;
 const OPENFDA_ESTABLISHMENT_KEYS = [
   'registrationNumber', 'feiNumber', 'name', 'country', 'city', 'stateCode',
-  'statusCode', 'establishmentTypes', 'initialImporter', 'productCodes',
-  'deviceFacts', 'deviceNames', 'ownerOperatorNumbers', 'createdDate',
+  'addressLine1', 'addressLine2', 'postalCode', 'statusCode', 'regExpiryDateYear',
+  'kNumber', 'proprietaryNames', 'establishmentTypes', 'companyRoles',
+  'isSpecificationDeveloper', 'initialImporter', 'productCodes', 'deviceFacts',
+  'deviceNames', 'ownerOperatorNumbers', 'createdDate', 'officialCorrespondent',
 ] as const;
 const OPENFDA_CLEARANCE_KEYS = [
   'kNumber', 'applicant', 'country', 'productCode', 'decisionDateIso',
@@ -287,12 +299,17 @@ function toolResultSchema(data: JsonSchema): JsonSchema {
 const stringArraySchema = (maxItems: number, maxLength = 500): JsonSchema =>
   arraySchema(maxItems, stringSchema(maxLength));
 
+const nonNegativeNumberSchema = (maximum = 1_000_000_000_000_000): JsonSchema => ({
+  type: 'number', minimum: 0, maximum,
+});
+
 const tedWinnerSchema = objectSchema({
   name: stringSchema(500),
   country: stringSchema(500),
   identifier: stringSchema(500),
   internetAddress: stringSchema(2048),
   city: stringSchema(500),
+  size: stringSchema(100),
 }, ['name']);
 
 const tedAwardSchema = objectSchema({
@@ -301,8 +318,16 @@ const tedAwardSchema = objectSchema({
   noticeType: stringSchema(500),
   formType: stringSchema(500),
   cpvCodes: stringArraySchema(64),
+  totalValue: nonNegativeNumberSchema(),
+  totalValueCurrency: stringSchema(32),
+  noticeTitle: stringSchema(2000),
+  lotTitles: stringArraySchema(32, 500),
+  lotDescriptions: stringArraySchema(32, 2000),
   buyerNames: stringArraySchema(64),
   buyerCountries: stringArraySchema(64),
+  buyerCities: stringArraySchema(64),
+  buyerInternetAddresses: stringArraySchema(32, 2048),
+  buyerEmails: stringArraySchema(32, 320),
   winners: arraySchema(32, tedWinnerSchema),
 }, ['cpvCodes', 'buyerNames', 'buyerCountries', 'winners']);
 
@@ -312,9 +337,19 @@ const tedNoticeSchema = objectSchema({
   publicationDateIso: stringSchema(500),
   noticeType: stringSchema(500),
   cpvCodes: stringArraySchema(64),
+  totalValue: nonNegativeNumberSchema(),
+  totalValueCurrency: stringSchema(32),
+  noticeTitle: stringSchema(2000),
+  lotTitles: stringArraySchema(32, 500),
+  lotDescriptions: stringArraySchema(32, 2000),
   buyerNames: stringArraySchema(64),
   buyerCountries: stringArraySchema(64),
+  buyerCities: stringArraySchema(64),
+  buyerInternetAddresses: stringArraySchema(32, 2048),
+  buyerEmails: stringArraySchema(32, 320),
   deadlines: stringArraySchema(64),
+  deadlineIsos: stringArraySchema(64),
+  latestDeadlineIso: stringSchema(100),
 }, ['cpvCodes', 'buyerNames', 'buyerCountries', 'deadlines']);
 
 function projectTedWinner(raw: unknown): UnknownRecord {
@@ -325,6 +360,7 @@ function projectTedWinner(raw: unknown): UnknownRecord {
     ...optionalField(winner, 'identifier'),
     ...optionalField(winner, 'internetAddress'),
     ...optionalField(winner, 'city'),
+    ...optionalField(winner, 'size'),
   };
 }
 
@@ -338,8 +374,20 @@ function projectTedAward(raw: unknown): UnknownRecord {
     ...optionalField(award, 'noticeType'),
     ...optionalField(award, 'formType'),
     cpvCodes: projectStringArray(field(award, 'cpvCodes')),
+    ...optionalField(award, 'totalValue'),
+    ...optionalField(award, 'totalValueCurrency'),
+    ...optionalField(award, 'noticeTitle'),
+    ...(hasDefinedField(award, 'lotTitles') ? { lotTitles: projectStringArray(field(award, 'lotTitles')) } : {}),
+    ...(hasDefinedField(award, 'lotDescriptions')
+      ? { lotDescriptions: projectStringArray(field(award, 'lotDescriptions')) }
+      : {}),
     buyerNames: projectStringArray(field(award, 'buyerNames')),
     buyerCountries: projectStringArray(field(award, 'buyerCountries')),
+    ...(hasDefinedField(award, 'buyerCities') ? { buyerCities: projectStringArray(field(award, 'buyerCities')) } : {}),
+    ...(hasDefinedField(award, 'buyerInternetAddresses')
+      ? { buyerInternetAddresses: projectStringArray(field(award, 'buyerInternetAddresses')) }
+      : {}),
+    ...(hasDefinedField(award, 'buyerEmails') ? { buyerEmails: projectStringArray(field(award, 'buyerEmails')) } : {}),
     winners: denseArray(field(award, 'winners')).map(projectTedWinner),
   };
 }
@@ -354,9 +402,25 @@ function projectTedNotice(raw: unknown): UnknownRecord {
     ...optionalField(notice, 'publicationDateIso'),
     ...optionalField(notice, 'noticeType'),
     cpvCodes: projectStringArray(field(notice, 'cpvCodes')),
+    ...optionalField(notice, 'totalValue'),
+    ...optionalField(notice, 'totalValueCurrency'),
+    ...optionalField(notice, 'noticeTitle'),
+    ...(hasDefinedField(notice, 'lotTitles') ? { lotTitles: projectStringArray(field(notice, 'lotTitles')) } : {}),
+    ...(hasDefinedField(notice, 'lotDescriptions')
+      ? { lotDescriptions: projectStringArray(field(notice, 'lotDescriptions')) }
+      : {}),
     buyerNames: projectStringArray(field(notice, 'buyerNames')),
     buyerCountries: projectStringArray(field(notice, 'buyerCountries')),
+    ...(hasDefinedField(notice, 'buyerCities') ? { buyerCities: projectStringArray(field(notice, 'buyerCities')) } : {}),
+    ...(hasDefinedField(notice, 'buyerInternetAddresses')
+      ? { buyerInternetAddresses: projectStringArray(field(notice, 'buyerInternetAddresses')) }
+      : {}),
+    ...(hasDefinedField(notice, 'buyerEmails') ? { buyerEmails: projectStringArray(field(notice, 'buyerEmails')) } : {}),
     deadlines: projectStringArray(field(notice, 'deadlines')),
+    ...(hasDefinedField(notice, 'deadlineIsos')
+      ? { deadlineIsos: projectStringArray(field(notice, 'deadlineIsos')) }
+      : {}),
+    ...optionalField(notice, 'latestDeadlineIso'),
   };
 }
 
@@ -368,6 +432,7 @@ function restoreTedWinner(raw: unknown): UnknownRecord {
     ...optionalField(winner, 'identifier'),
     ...optionalField(winner, 'internetAddress'),
     ...optionalField(winner, 'city'),
+    ...optionalField(winner, 'size'),
   };
 }
 
@@ -381,8 +446,20 @@ function restoreTedAward(raw: unknown): UnknownRecord {
     ...optionalField(award, 'noticeType'),
     ...optionalField(award, 'formType'),
     cpvCodes: [...denseArray(field(award, 'cpvCodes'))],
+    ...optionalField(award, 'totalValue'),
+    ...optionalField(award, 'totalValueCurrency'),
+    ...optionalField(award, 'noticeTitle'),
+    ...(hasDefinedField(award, 'lotTitles') ? { lotTitles: [...denseArray(field(award, 'lotTitles'))] } : {}),
+    ...(hasDefinedField(award, 'lotDescriptions')
+      ? { lotDescriptions: [...denseArray(field(award, 'lotDescriptions'))] }
+      : {}),
     buyerNames: [...denseArray(field(award, 'buyerNames'))],
     buyerCountries: [...denseArray(field(award, 'buyerCountries'))],
+    ...(hasDefinedField(award, 'buyerCities') ? { buyerCities: [...denseArray(field(award, 'buyerCities'))] } : {}),
+    ...(hasDefinedField(award, 'buyerInternetAddresses')
+      ? { buyerInternetAddresses: [...denseArray(field(award, 'buyerInternetAddresses'))] }
+      : {}),
+    ...(hasDefinedField(award, 'buyerEmails') ? { buyerEmails: [...denseArray(field(award, 'buyerEmails'))] } : {}),
     winners: denseArray(field(award, 'winners')).map(restoreTedWinner),
   };
 }
@@ -397,9 +474,25 @@ function restoreTedNotice(raw: unknown): UnknownRecord {
     ...optionalField(notice, 'publicationDateIso'),
     ...optionalField(notice, 'noticeType'),
     cpvCodes: [...denseArray(field(notice, 'cpvCodes'))],
+    ...optionalField(notice, 'totalValue'),
+    ...optionalField(notice, 'totalValueCurrency'),
+    ...optionalField(notice, 'noticeTitle'),
+    ...(hasDefinedField(notice, 'lotTitles') ? { lotTitles: [...denseArray(field(notice, 'lotTitles'))] } : {}),
+    ...(hasDefinedField(notice, 'lotDescriptions')
+      ? { lotDescriptions: [...denseArray(field(notice, 'lotDescriptions'))] }
+      : {}),
     buyerNames: [...denseArray(field(notice, 'buyerNames'))],
     buyerCountries: [...denseArray(field(notice, 'buyerCountries'))],
+    ...(hasDefinedField(notice, 'buyerCities') ? { buyerCities: [...denseArray(field(notice, 'buyerCities'))] } : {}),
+    ...(hasDefinedField(notice, 'buyerInternetAddresses')
+      ? { buyerInternetAddresses: [...denseArray(field(notice, 'buyerInternetAddresses'))] }
+      : {}),
+    ...(hasDefinedField(notice, 'buyerEmails') ? { buyerEmails: [...denseArray(field(notice, 'buyerEmails'))] } : {}),
     deadlines: [...denseArray(field(notice, 'deadlines'))],
+    ...(hasDefinedField(notice, 'deadlineIsos')
+      ? { deadlineIsos: [...denseArray(field(notice, 'deadlineIsos'))] }
+      : {}),
+    ...optionalField(notice, 'latestDeadlineIso'),
   };
 }
 
@@ -442,6 +535,15 @@ const factEntrySchema = objectSchema({
   value: stringSchema(1000),
 }, ['key', 'value']);
 
+const openFdaOfficialCorrespondentSchema = objectSchema({
+  firstName: stringSchema(200),
+  middleInitial: stringSchema(40),
+  lastName: stringSchema(200),
+  fullName: stringSchema(400),
+  phoneNumber: stringSchema(120),
+  subaccountCompanyName: stringSchema(500),
+}, ['fullName']);
+
 const openFdaEstablishmentSchema = objectSchema({
   registrationNumber: stringSchema(500),
   feiNumber: stringSchema(500),
@@ -449,14 +551,23 @@ const openFdaEstablishmentSchema = objectSchema({
   country: stringSchema(500),
   city: stringSchema(500),
   stateCode: stringSchema(500),
+  addressLine1: stringSchema(500),
+  addressLine2: stringSchema(500),
+  postalCode: stringSchema(100),
   statusCode: stringSchema(500),
+  regExpiryDateYear: stringSchema(32),
+  kNumber: stringSchema(100),
+  proprietaryNames: stringArraySchema(64),
   establishmentTypes: stringArraySchema(64),
+  companyRoles: stringArraySchema(16, 64),
+  isSpecificationDeveloper: { type: 'boolean' },
   initialImporter: { type: 'boolean' },
   productCodes: stringArraySchema(64),
   factEntries: arraySchema(64, factEntrySchema),
   deviceNames: stringArraySchema(64),
   ownerOperatorNumbers: stringArraySchema(64),
   createdDate: stringSchema(500),
+  officialCorrespondent: openFdaOfficialCorrespondentSchema,
 }, [
   'name', 'establishmentTypes', 'initialImporter', 'productCodes',
   'deviceNames', 'ownerOperatorNumbers',
@@ -473,6 +584,18 @@ const openFdaClearanceSchema = objectSchema({
   factEntries: arraySchema(64, factEntrySchema),
 }, ['applicant']);
 
+function projectOpenFdaOfficialCorrespondent(raw: unknown): UnknownRecord {
+  const corr = ownDataRecord(raw, OPENFDA_OFFICIAL_CORRESPONDENT_KEYS, ['fullName']);
+  return {
+    ...optionalField(corr, 'firstName'),
+    ...optionalField(corr, 'middleInitial'),
+    ...optionalField(corr, 'lastName'),
+    fullName: field(corr, 'fullName'),
+    ...optionalField(corr, 'phoneNumber'),
+    ...optionalField(corr, 'subaccountCompanyName'),
+  };
+}
+
 function projectOpenFdaEstablishment(raw: unknown): UnknownRecord {
   const record = ownDataRecord(raw, OPENFDA_ESTABLISHMENT_KEYS, [
     'name', 'establishmentTypes', 'initialImporter', 'productCodes',
@@ -485,8 +608,20 @@ function projectOpenFdaEstablishment(raw: unknown): UnknownRecord {
     ...optionalField(record, 'country'),
     ...optionalField(record, 'city'),
     ...optionalField(record, 'stateCode'),
+    ...optionalField(record, 'addressLine1'),
+    ...optionalField(record, 'addressLine2'),
+    ...optionalField(record, 'postalCode'),
     ...optionalField(record, 'statusCode'),
+    ...optionalField(record, 'regExpiryDateYear'),
+    ...optionalField(record, 'kNumber'),
+    ...(hasDefinedField(record, 'proprietaryNames')
+      ? { proprietaryNames: projectStringArray(field(record, 'proprietaryNames')) }
+      : {}),
     establishmentTypes: projectStringArray(field(record, 'establishmentTypes')),
+    ...(hasDefinedField(record, 'companyRoles')
+      ? { companyRoles: projectStringArray(field(record, 'companyRoles')) }
+      : {}),
+    ...optionalField(record, 'isSpecificationDeveloper'),
     initialImporter: field(record, 'initialImporter'),
     productCodes: projectStringArray(field(record, 'productCodes')),
     ...(hasDefinedField(record, 'deviceFacts')
@@ -495,6 +630,9 @@ function projectOpenFdaEstablishment(raw: unknown): UnknownRecord {
     deviceNames: projectStringArray(field(record, 'deviceNames')),
     ownerOperatorNumbers: projectStringArray(field(record, 'ownerOperatorNumbers')),
     ...optionalField(record, 'createdDate'),
+    ...(hasDefinedField(record, 'officialCorrespondent')
+      ? { officialCorrespondent: projectOpenFdaOfficialCorrespondent(field(record, 'officialCorrespondent')) }
+      : {}),
   };
 }
 
@@ -517,8 +655,11 @@ function projectOpenFdaClearance(raw: unknown): UnknownRecord {
 function restoreOpenFdaEstablishment(raw: unknown): UnknownRecord {
   const record = ownDataRecord(raw, [
     'registrationNumber', 'feiNumber', 'name', 'country', 'city', 'stateCode',
-    'statusCode', 'establishmentTypes', 'initialImporter', 'productCodes',
+    'addressLine1', 'addressLine2', 'postalCode', 'statusCode', 'regExpiryDateYear',
+    'kNumber', 'proprietaryNames', 'establishmentTypes', 'companyRoles',
+    'isSpecificationDeveloper', 'initialImporter', 'productCodes',
     'factEntries', 'deviceNames', 'ownerOperatorNumbers', 'createdDate',
+    'officialCorrespondent',
   ], [
     'name', 'establishmentTypes', 'initialImporter', 'productCodes',
     'deviceNames', 'ownerOperatorNumbers',
@@ -530,8 +671,20 @@ function restoreOpenFdaEstablishment(raw: unknown): UnknownRecord {
     ...optionalField(record, 'country'),
     ...optionalField(record, 'city'),
     ...optionalField(record, 'stateCode'),
+    ...optionalField(record, 'addressLine1'),
+    ...optionalField(record, 'addressLine2'),
+    ...optionalField(record, 'postalCode'),
     ...optionalField(record, 'statusCode'),
+    ...optionalField(record, 'regExpiryDateYear'),
+    ...optionalField(record, 'kNumber'),
+    ...(hasDefinedField(record, 'proprietaryNames')
+      ? { proprietaryNames: [...denseArray(field(record, 'proprietaryNames'))] }
+      : {}),
     establishmentTypes: [...denseArray(field(record, 'establishmentTypes'))],
+    ...(hasDefinedField(record, 'companyRoles')
+      ? { companyRoles: [...denseArray(field(record, 'companyRoles'))] }
+      : {}),
+    ...optionalField(record, 'isSpecificationDeveloper'),
     initialImporter: field(record, 'initialImporter'),
     productCodes: [...denseArray(field(record, 'productCodes'))],
     ...(hasDefinedField(record, 'factEntries')
@@ -540,6 +693,9 @@ function restoreOpenFdaEstablishment(raw: unknown): UnknownRecord {
     deviceNames: [...denseArray(field(record, 'deviceNames'))],
     ownerOperatorNumbers: [...denseArray(field(record, 'ownerOperatorNumbers'))],
     ...optionalField(record, 'createdDate'),
+    ...(hasDefinedField(record, 'officialCorrespondent')
+      ? { officialCorrespondent: projectOpenFdaOfficialCorrespondent(field(record, 'officialCorrespondent')) }
+      : {}),
   };
 }
 
@@ -649,25 +805,21 @@ const samDefinition: TypedProjectionDefinition<unknown, unknown> = freezeDefinit
   schema: 'samgov-search/v1',
   jsonSchema: toolResultSchema(objectSchema({
     notices: arraySchema(32, samNoticeSchema),
-  }, [])),
+  }, ['notices'])),
   project(raw) {
     const { result, data } = projectToolResult(raw, ['notices']);
     return {
       data: {
-        ...(hasDefinedField(data, 'notices')
-          ? { notices: denseArray(field(data, 'notices')).map(projectSamNotice) }
-          : {}),
+        notices: denseArray(field(data, 'notices')).map(projectSamNotice),
       },
       ...projectResultMetadata(result),
     };
   },
   restore(projected) {
     const result = ownDataRecord(projected, TOOL_RESULT_KEYS, ['data', 'costCents']);
-    const data = ownDataRecord(field(result, 'data'), ['notices'], []);
+    const data = ownDataRecord(field(result, 'data'), ['notices'], ['notices']);
     return restoreToolResult(result, {
-      ...(hasDefinedField(data, 'notices')
-        ? { notices: denseArray(field(data, 'notices')).map(projectSamNotice) }
-        : {}),
+      notices: denseArray(field(data, 'notices')).map(projectSamNotice),
     });
   },
 });

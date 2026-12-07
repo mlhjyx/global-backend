@@ -91,6 +91,8 @@ const CONTACT_DISCOVERY_RECEIPT_PRODUCERS = Object.freeze([
   'companies_house.search',
   'inpi_rne.search',
   'google_patents.search',
+  'openfda.search',
+  'ted.search',
   'contact.find_decision_makers',
   // M2b + Batch 1.8A：社媒适配器的出网工具回执（此前这些生产者不在名单 → 回执回调会在
   // 真实 Broker 下抛 DOMAIN_ACK_CONSUMER_BINDING_MISSING，被 adapter catch 吞成静默空结果）。
@@ -160,6 +162,18 @@ export interface ContactDiscoveryAudit {
     'contact_discovery' | 'run_contact_materialization'
   >;
   correlationId?: string | null;
+}
+
+function nestedAttributeString(
+  attributes: unknown,
+  namespace: string,
+  key: string,
+): string | undefined {
+  if (!attributes || typeof attributes !== 'object' || Array.isArray(attributes)) return undefined;
+  const ns = (attributes as Record<string, unknown>)[namespace];
+  if (!ns || typeof ns !== 'object' || Array.isArray(ns)) return undefined;
+  const value = (ns as Record<string, unknown>)[key];
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
 export async function assertContactDiscoveryCompanyProvenance(tx: Prisma.TransactionClient, companyId: string): Promise<void> {
@@ -639,6 +653,10 @@ async function discoverCompanyContacts(
             country: loaded.company.country ?? undefined,
             ...(adapter.key === 'companies_house'
               ? { verifiedUkNumber: companyRegistration(loaded.company.attributes) ?? undefined } : {}),
+            ...(adapter.key === 'openfda'
+              ? { fdaRegistrationNumber: nestedAttributeString(loaded.company.attributes, 'fda', 'registration_number') } : {}),
+            ...(adapter.key === 'ted'
+              ? { tedPublicationNumber: nestedAttributeString(loaded.company.attributes, 'ted', 'publication_number') } : {}),
           },
           {
             workspaceId, runId: operationId, correlationId: input.companyId, lawfulBasis: input.lawfulBasis,

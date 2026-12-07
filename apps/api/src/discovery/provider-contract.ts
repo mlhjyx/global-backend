@@ -361,6 +361,8 @@ export interface ContactDiscoveryAdapter {
   discoverContacts(
     company: {
       verifiedUkNumber?: string;
+      fdaRegistrationNumber?: string;
+      tedPublicationNumber?: string;
       name: string;
       domain?: string;
       country?: string;

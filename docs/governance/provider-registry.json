@@ -656,7 +656,7 @@
       "source_classes": [
         "public_intelligence"
       ],
-      "purpose": "Discover regulated device establishments and ingest bounded FDA clearance signals.",
+      "purpose": "Discover regulated device establishments (extended attributes gated behind TENDER_REGULATORY_EXTENDED_ATTRIBUTES_ENABLED, default off), ingest bounded FDA 510(k) clearance signals, and persist owner_operator.official_correspondent into the contact layer (source_type=regulatory) while excluding us_agent and mismatched third-party subaccount firms.",
       "taxonomy": [
         "FDA product code",
         "medical panel",
@@ -1052,7 +1052,7 @@
       "source_classes": [
         "public_intelligence"
       ],
-      "purpose": "Discover contract winners and ingest bounded EU tender demand signals.",
+      "purpose": "Discover contract winners (extended attributes gated behind TENDER_REGULATORY_EXTENDED_ATTRIBUTES_ENABLED, default off), ingest bounded EU tender demand signals, and persist single-buyer contacts and role channels into the contact layer (source_type=tender).",
       "taxonomy": [
         "CPV",
         "buyer country",
@@ -1060,7 +1060,7 @@
       ],
       "license": {
         "classification": "CC-BY-4.0",
-        "note": "Green facts require TED attribution; named contacts are excluded from the green store."
+        "note": "Green facts require TED attribution; single-buyer public emails are split into contacts and company_contact_channel with source_type=tender."
       },
       "personal_data_class": "RESTRICTED_POSSIBLE",
       "default_enablement": "ENABLED",

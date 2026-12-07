@@ -167,7 +167,8 @@ export const L2_CONTACT_SOURCE_TIMEOUT_MS = 90_000;
 export const L2_CONTACT_RENDER_BUDGET_MS = 30_000;
 export const L2_CONTACT_SOURCE_WALL_MS = 180_000;
 export const L2_CONTACT_MODEL_CONCURRENCY = 4;
-export const MAX_CONTACT_DISCOVERY_ADAPTERS = 5 as const;
+// 5→7（接入 openfda 官方联络人与 ted 采购方联系方式适配器，非对应来源公司零出网短路）。
+export const MAX_CONTACT_DISCOVERY_ADAPTERS = 7 as const;
 export const MAX_CONTACTS_PER_DISCOVERY_ADAPTER = 25 as const;
 export const MAX_DECISION_MAKER_PAGES = 4 as const;
 /** public_web 联系人路径：首页之外最多再抓的 contact/impressum/about 页数。 */
