@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { PrismaClient } from '@prisma/client';
 import { DiscoveryProviderRegistry } from '../src/discovery/provider.registry';
+import { seedDiscoveredDirectorySources } from '../src/discovery/discovered-directory-source.seed';
 import { seedJurisdictionPolicy } from '../src/compliance/jurisdiction-policy.seed';
 import { seedSanctions } from '../src/sanctions/sanctions-seed';
 import { seedSkillCatalog } from '../src/skills/skill-catalog.seed';
@@ -62,6 +63,32 @@ async function main(): Promise<void> {
     const packResult = await seedPackCatalog(ownerDb);
     const agentResult = await seedAgentCatalog(ownerDb);
 
+    // S4: 名录沉淀表种子放最后，若目标库尚未跑 D1 迁移仅告警跳过，不阻断运行期关键目录播种。
+    let directorySourceResult:
+      | Awaited<ReturnType<typeof seedDiscoveredDirectorySources>>
+      | { readonly skippedBecauseTableMissing: true };
+    try {
+      directorySourceResult = await seedDiscoveredDirectorySources(ownerDb);
+    } catch (error) {
+      const code =
+        error && typeof error === 'object' && 'code' in error
+          ? String((error as { code?: unknown }).code)
+          : '';
+      const message = error instanceof Error ? error.message : String(error);
+      if (
+        code === 'P2021' ||
+        code === '42P01' ||
+        /discovered_directory_source.*does not exist/i.test(message)
+      ) {
+        console.warn(
+          '[seed-platform-catalogs] discovered_directory_source table missing (D1 migration not applied yet); skipping directory seed without blocking critical catalogs',
+        );
+        directorySourceResult = { skippedBecauseTableMissing: true };
+      } else {
+        throw error;
+      }
+    }
+
     console.log(
       JSON.stringify({
         event: 'platform_catalogs_seeded',
@@ -69,6 +96,7 @@ async function main(): Promise<void> {
         skills: skillResult,
         packs: packResult,
         agents: agentResult,
+        directorySources: directorySourceResult,
       }),
     );
   } finally {

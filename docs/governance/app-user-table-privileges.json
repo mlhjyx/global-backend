@@ -201,11 +201,17 @@
       "INSERT",
       "SELECT"
     ],
+    "directory_discovery_topic_state": [
+      "SELECT"
+    ],
     "directory_page_attempt": [
       "INSERT",
       "SELECT"
     ],
     "directory_suppressed_result_link": [],
+    "discovered_directory_source": [
+      "SELECT"
+    ],
     "discovery_company_job": [
       "DELETE",
       "INSERT",
