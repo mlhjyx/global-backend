@@ -56,6 +56,12 @@ function safeSourceUrl(raw: string | undefined): string | undefined {
   return value;
 }
 
+function safeObservedAt(raw: string | undefined): Date | undefined {
+  if (!raw) return undefined;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? new Date(ms) : undefined;
+}
+
 export interface PersistDiscoveredContactsArgs {
   workspaceId: string;
   company: { id: string; dedupeKey: string };
@@ -214,6 +220,9 @@ export async function persistDiscoveredContacts(
       ...registryValues.map(value => ({ type: 'external_id', value })),
     ];
     const sourceUrl = safeSourceUrl(c.emailSourcePage ?? c.sourcePage);
+    const profileSourceUrl = safeSourceUrl(c.sourcePage ?? c.emailSourcePage);
+    const observedAtDate = safeObservedAt(c.observedAt);
+    const observedAtIso = (observedAtDate ?? new Date()).toISOString();
     // P1：source_type 按 adapter/来源页映射（不再一刀切 provider）；source_type 自迁移
     // 20261109120000 起 NOT NULL，所有 point 类型都必须携带。
     const observationSourceType = sourceTypeForContactObservation({
@@ -224,6 +233,12 @@ export async function persistDiscoveredContacts(
       args.adapterKey === 'directory' && directoryMemberContactAddressEnabled();
     for (const p of points) {
       if (!p.value) continue;
+      const pointSourceUrl =
+        p.type === 'email'
+          ? safeSourceUrl(c.emailSourcePage ?? c.sourcePage)
+          : p.type === 'phone' || p.type === 'linkedin'
+            ? safeSourceUrl(c.sourcePage ?? c.emailSourcePage)
+            : undefined;
       // P1-02：contact_point 的唯一写入器（首见优先；重复观测不覆盖既有分类）。
       await upsertObservedContactPoint(tx, {
         workspaceId: args.workspaceId,
@@ -233,6 +248,7 @@ export async function persistDiscoveredContacts(
         sourceType: p.type === 'email' && c.emailSourcePage
           ? sourceTypeForContactObservation({ adapterKey: args.adapterKey, sourcePage: c.emailSourcePage })
           : observationSourceType,
+        ...(pointSourceUrl ? { sourceUrl: pointSourceUrl } : {}),
         ...(p.type === 'email'
           ? {
               emailType: c.expectedContactId && args.adapterKey === 'directory'
@@ -244,7 +260,6 @@ export async function persistDiscoveredContacts(
                     ? 'smtp_rcpt'
                     : 'provider_reported',
               ...(args.lawfulBasis ? { legalBasis: args.lawfulBasis.basis } : {}),
-              ...(sourceUrl ? { sourceUrl } : {}),
               ...(directoryCardMaterializeActive
                 ? { nextReverifyAt: nextReverifyAtForState('UNKNOWN', new Date()) ?? undefined }
                 : {}),
@@ -256,11 +271,6 @@ export async function persistDiscoveredContacts(
       // 并落 dataClass 分级（email 按职能/人名分 amber/red，phone/linkedin red）。
       const isPii = p.type === 'email' || p.type === 'phone' || p.type === 'linkedin';
       const dataClass = isPii ? (p.type === 'email' ? emailDataClass(p.value) : 'red') : 'green';
-      const pointSourceUrl = directoryCardMaterializeActive
-        ? p.type === 'email'
-          ? safeSourceUrl(c.emailSourcePage ?? c.sourcePage)
-          : safeSourceUrl(c.sourcePage ?? c.emailSourcePage)
-        : undefined;
       await tx.fieldEvidence.create({
         data: {
           workspaceId: args.workspaceId,
@@ -276,6 +286,7 @@ export async function persistDiscoveredContacts(
           providerKey: args.adapterKey,
           license: evidenceLicense,
           ...(pointSourceUrl ? { sourceUrl: pointSourceUrl } : {}),
+          ...(observedAtDate ? { fetchedAt: observedAtDate } : {}),
           allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
           dataClass,
         },
@@ -397,6 +408,8 @@ export async function persistDiscoveredContacts(
             buying_role: c.buyingRole ?? null,
             is_target_role: c.isTargetRole ?? null,
             source_page: c.sourcePage ?? null,
+            email_source_page: c.emailSourcePage ?? null,
+            observed_at: observedAtIso,
             lawful_basis: args.lawfulBasis
               ? {
                   basis: args.lawfulBasis.basis,
@@ -412,6 +425,8 @@ export async function persistDiscoveredContacts(
           // epo_ops=CC-BY-4.0 不发联系点，person.profile 是新建行的唯一证据——此前硬编码 public 会丢署名）；
           // 无源 license（如 decision_maker）回退 'public'，保留既有语义。
           license: c.license ?? 'public',
+          ...(profileSourceUrl ? { sourceUrl: profileSourceUrl } : {}),
+          ...(observedAtDate ? { fetchedAt: observedAtDate } : {}),
           allowedActions: ['display', 'match'] as unknown as Prisma.InputJsonValue,
           dataClass: 'red', // 具名人侧写=个人数据（GDPR Art.4）
         },

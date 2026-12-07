@@ -18,6 +18,7 @@ import { MAX_HTML_SCAN_CHARS, safeDecodeURIComponent } from '../email-deobfuscat
 import { contactImageOcrEnabled } from '../contact-image-ocr/config';
 import { extractInlineSvgContactsFromHtml } from '../contact-image-ocr/svg-text';
 import { canonicalizeSuppressionValue } from '../suppression-value';
+import { emailMatchesPersonV5 } from './website-personal-email';
 
 const MAX_DOM_VISIBLE_TEXT_CHARS = 1_000_000;
 const DOM_EXPLICIT_OBF_HINT_RE =
@@ -193,11 +194,19 @@ export function collectWebsitePersonalEmails(
     const email = cleanEmail(value);
     return email?.kind === 'personal' && !isBusinessRoleMailbox(value) && !isRecruitmentMailbox(value) && companyEmailDomain(email.value, companyDomain)
       ? [email.value] : [];
-  }).slice(0, 30);
+  }).slice(0, 100);
 }
 
-export function matchWebsiteMailbox(fullName: string, emails: readonly string[]): string | undefined {
-  const matches = emails.filter((email) => inferEmailPattern([{ fullName, email }]));
+export function matchWebsiteMailbox(
+  fullName: string,
+  emails: readonly string[],
+  companyName?: string,
+): string | undefined {
+  const matches = emails.filter(
+    (email) =>
+      emailMatchesPersonV5(email, fullName, companyName) ||
+      Boolean(inferEmailPattern([{ fullName, email }])),
+  );
   return matches.length === 1 ? matches[0] : undefined;
 }
 

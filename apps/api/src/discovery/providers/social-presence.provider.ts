@@ -31,8 +31,9 @@ import {
 } from '../../enrichment/buying-committee';
 import { resolveBuyingCommitteePackClauses } from '../pack-runtime-bridge';
 import { ExtractedPerson, cleanPersonName, extractPeopleFromPage } from './contact-extraction';
-import { normalizeJurisdiction } from '../../compliance/jurisdiction';
-import { inferConservativeEuUkFallback, resolveCompanyJurisdiction } from '../jurisdiction-resolver';
+import { isBusinessRoleMailbox, isRecruitmentMailbox } from '../contact-classifier';
+import { companyEmailDomain } from './website-mailbox';
+import { extractSocialSnippetContacts } from './website-personal-email';
 import { scoreSocialAttribution } from './social-attribution';
 import { matchesCompany } from './social-role-lexicon';
 import { normalizeSocialProfileUrl, redactSocialSearchHighlights, redactSocialSearchText } from '../../tools/social-search-retention';
@@ -45,8 +46,8 @@ import { normalizeSocialProfileUrl, redactSocialSearchHighlights, redactSocialSe
  *  L1 档案副本 —— Wayback availability API 找快照，`http.get` 读 web.archive.org 副本
  *     （不触目标站；只认 3 年内、200 状态的快照，过旧档案只当不存在）；
  *  L2 公开页直抓 —— `social.fetch` 读无需登录的公开个人页。LinkedIn 是产品负责人显式
- *     接受的 robots 例外域：抓取失败或 999/403/登录墙即停，不重试、不换 IP；连续 3 次被拒
- *     熔断 30 分钟。Xing 公开页实测是 SPA 壳（可见文本仅 "XING"），直抓无收益，只走 L1。
+ *     接受的 robots 例外域：遇 401/403/429/999/验证码/登录墙当场停手，不重试、不绕过、
+ *     不伪装、不换 IP；连续 3 次被拒熔断 30 分钟。Xing 公开页实测是 SPA 壳（可见文本仅 "XING"），直抓无收益，只走 L1。
  *     抓取不走 http.get/crawl4ai：它们的 subject-bound 工件契约要求 URL 无 query/纯小写/
  *     数字 <9 位，而 Wayback availability 与快照 URL 天生违反（2026-11-01 验收 run
  *     1c233bb6 因此 FAILED）；`social.fetch` 用 typed projection 持久化，且 broker 按域
@@ -69,28 +70,6 @@ export type SearxResultLike = {
 };
 
 const SOCIAL_PERSON_PAGE_LABEL = '社媒公开个人页文本';
-const EU_UK_LINKEDIN_SUBDOMAINS = new Set([
-  'at', 'be', 'bg', 'cy', 'cz', 'de', 'dk', 'ee', 'es', 'fi', 'fr', 'gr', 'hr',
-  'hu', 'ie', 'is', 'it', 'li', 'lt', 'lu', 'lv', 'mt', 'nl', 'no', 'pl', 'pt',
-  'ro', 'se', 'si', 'sk', 'uk',
-]);
-
-/**
- * 法规红线（Batch 1.8B）：EU/UK 公司严禁直抓 LinkedIn L2 公开个人页（social.fetch），
- * 仅允许 L1 Wayback 档案副本与 L3 搜索索引；对欧盟/英国 LinkedIn 国家子域亦 fail-closed。
- */
-export function isEuOrUkLinkedinBlocked(
-  company: { name: string; domain?: string; country?: string },
-  hostname: string,
-): boolean {
-  const host = hostname.toLowerCase().replace(/\.$/u, '');
-  const sub = host.endsWith('.linkedin.com') ? host.slice(0, -'.linkedin.com'.length) : '';
-  if (sub && EU_UK_LINKEDIN_SUBDOMAINS.has(sub)) return true;
-  const resolved = resolveCompanyJurisdiction(company);
-  const jurisdiction = normalizeJurisdiction(resolved?.iso ?? company.country);
-  if (jurisdiction === 'EU' || jurisdiction === 'UK') return true;
-  return resolved === null && jurisdiction === 'OTHER' && inferConservativeEuUkFallback(company) !== null;
-}
 
 export const SOCIAL_PERSON_HOSTS: readonly { host: string; pathPrefix: string }[] = Object.freeze([
   { host: 'linkedin.com', pathPrefix: '/in/' },
@@ -280,6 +259,7 @@ export function parseSocialResults(
   results: readonly SearxResultLike[],
   company: { name: string; domain?: string; country?: string },
   onDropped?: (reason: 'namesake' | 'organisation' | 'uninformative' | 'generic_name') => void,
+  observedAt = new Date().toISOString(),
 ): ProviderContactRecord[] {
   const found = new Map<string, ProviderContactRecord>();
   for (const result of results) {
@@ -292,12 +272,15 @@ export function parseSocialResults(
         url.pathname.startsWith(candidate.pathPrefix),
     );
     if (!spec) continue;
-    // Older typed receipts retain their original bytes and digest. Minimize again before attribution.
+    // PR-3：搜索标题/摘要/高亮做标准化但不抹除公开邮箱与电话，归因通过后再提取公司域个人邮箱与直线电话。
+    const cleanedTitle = redactSocialSearchText(result.title, 2000);
+    const cleanedSnippet = redactSocialSearchText(result.snippet);
+    const cleanedHighlights = redactSocialSearchHighlights(result.highlights);
     const attribution = scoreSocialAttribution({
       url: safeUrl,
-      title: redactSocialSearchText(result.title, 2000),
-      snippet: redactSocialSearchText(result.snippet),
-      highlights: redactSocialSearchHighlights(result.highlights),
+      title: cleanedTitle,
+      snippet: cleanedSnippet,
+      highlights: cleanedHighlights,
     }, company);
     if (attribution.decision !== 'ACCEPTED' || !attribution.fullName) {
       if (attribution.dropReason) {
@@ -310,6 +293,13 @@ export function parseSocialResults(
     const key = `${url.hostname}${url.pathname}`.replace(/\/+$/, '').toLowerCase();
     if (found.has(key)) continue;
     const roleCls = classifyContactBuyingRole(attribution.parsedTitle);
+    const profileUrl = `https://${url.hostname}${url.pathname}`;
+    const snippetContacts = extractSocialSnippetContacts(
+      [cleanedTitle, cleanedSnippet, ...(cleanedHighlights ?? [])],
+      attribution.fullName,
+      company,
+      profileUrl,
+    );
     found.set(key, {
       observationRef: url.origin + url.pathname,
       externalId: key,
@@ -319,9 +309,12 @@ export function parseSocialResults(
       ...(roleCls.seniority ? { seniority: roleCls.seniority } : {}),
       ...(roleCls.buyingRole ? { buyingRole: roleCls.buyingRole } : {}),
       isTargetRole: roleCls.isTargetRole,
-      ...(spec.host === 'linkedin.com' ? { linkedin: `https://${url.hostname}${url.pathname}` } : {}),
+      ...(snippetContacts.email ? { email: snippetContacts.email, emailSourcePage: profileUrl } : {}),
+      ...(snippetContacts.phone ? { phone: snippetContacts.phone } : {}),
+      ...(spec.host === 'linkedin.com' ? { linkedin: profileUrl } : {}),
       personalData: true,
-      sourcePage: `https://${url.hostname}${url.pathname}`,
+      sourcePage: profileUrl,
+      observedAt,
       license: 'public-index',
     });
   }
@@ -367,12 +360,11 @@ export function pickWaybackSnapshot(availability: unknown, nowMs = Date.now()): 
 }
 
 /**
- * 登录墙/反爬拒绝页识别（D1：被拒即停，不重试）。词表只收「墙页独有」的短语——
- * 未登录的公开个人页也带 "Join now" / "Anmelden" 导航，按导航词判墙会把正常页
- * 全部误熔断（2026-11-01 审查实测）。
+ * 登录墙 / 验证码 / 反爬挑战页识别（D1 + PR-3：遇反爬当场停手，不绕过、不伪装、不换 IP）。
+ * 词表只收墙页/挑战页独有的短语与验证码组件标记，避免误伤带 "Join now" / "Anmelden" 导航的正常公开页。
  */
 const SOCIAL_LOGIN_WALL =
-  /authwall|checkpoint\/challenge|sign in to (view|continue|see) |bitte melden sie sich an, um|melden sie sich an, um zu (sehen|ansehen)/i;
+  /authwall|checkpoint\/challenge|g-recaptcha|h-captcha|cf-turnstile|arkoselabs|funcaptcha|captcha[-_]challenge|sign in to (?:view|continue|see) |log in to (?:view|continue|see) |security verification|quick security check|verify (?:that )?you(?:'re| are) (?:a )?human|confirm you(?:'re| are) not a robot|complete (?:the )?(?:security check|captcha)|unusual traffic from your|bitte melden sie sich an, um|melden sie sich an, um zu (?:sehen|ansehen)/i;
 
 export function isSocialLoginWall(text: string): boolean {
   return SOCIAL_LOGIN_WALL.test(text);
@@ -719,6 +711,7 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
     sellerCtx: ContactDiscoveryContext | undefined,
     extractor: NonNullable<ReturnType<SocialPresenceContactAdapter['extractor']>>,
     bump: (name: string) => void,
+    stoppedLiveHosts?: Set<string>,
   ): Promise<ProviderContactRecord | null> {
     if (!candidate.sourcePage) return null;
     let hostname: string;
@@ -735,6 +728,7 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
       company,
       ctx,
       bump,
+      stoppedLiveHosts,
     );
     if (!page || !matchesCompany(page.text, company) || !pageTextMentionsName(page.text, candidate.fullName)) {
       return null;
@@ -749,7 +743,17 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
     const person = pickCandidatePerson(people, candidate.fullName);
     if (!person) return null;
     const clean = (value?: string): string | undefined => value?.trim() || undefined;
-    const email = cleanEmail(person.email)?.value ?? candidate.email;
+    const rawPageEmail = cleanEmail(person.email)?.value;
+    const pageEmail =
+      rawPageEmail &&
+      company.domain &&
+      companyEmailDomain(rawPageEmail, company.domain) &&
+      !isBusinessRoleMailbox(rawPageEmail) &&
+      !isRecruitmentMailbox(rawPageEmail)
+        ? rawPageEmail
+        : undefined;
+    const email = pageEmail ?? candidate.email;
+    const emailSourcePage = pageEmail ? page.sourcePage : candidate.emailSourcePage;
     const phone = cleanPhone(person.phone) ?? candidate.phone;
     const mergedTitle = choosePersonTitle(candidate.title, person.title);
     const roleCls = classifyContactBuyingRole(mergedTitle);
@@ -764,10 +768,11 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
         typeof person.is_target_role === 'boolean'
           ? person.is_target_role || roleCls.isTargetRole
           : (candidate.isTargetRole ?? roleCls.isTargetRole),
-      ...(email ? { email } : {}),
+      ...(email ? { email, ...(emailSourcePage ? { emailSourcePage } : {}) } : {}),
       ...(phone ? { phone } : {}),
       personalData: true,
       sourcePage: page.sourcePage,
+      observedAt: new Date().toISOString(),
       license: page.kind === 'archive' ? 'public-archive' : 'public-page',
     };
   }
@@ -794,12 +799,22 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
     );
 
     // L1/L2 层（M2b）：对候选个人页补档案副本→直抓，抽到的职务/部门/邮箱并入同一人记录。
+    // 本轮单公司内若触发反爬（401/403/429/999/验证码/登录墙），立即把宿主加入 stoppedLiveHosts 当场停手。
     const extractor = this.extractor();
     if (extractor) {
+      const stoppedLiveHosts = new Set<string>();
       for (const candidate of [...seen.values()].slice(0, MAX_SOCIAL_PROFILE_FETCHES)) {
         if (ctx.signal?.aborted) break;
         try {
-          const enriched = await this.enrichCandidateProfile(candidate, company, ctx, sellerCtx, extractor, bump);
+          const enriched = await this.enrichCandidateProfile(
+            candidate,
+            company,
+            ctx,
+            sellerCtx,
+            extractor,
+            bump,
+            stoppedLiveHosts,
+          );
           if (enriched) seen.set(candidate.externalId, enriched);
         } catch (error) {
           if (!isContactSourceTimeout(error, ctx.signal)) throw error;
@@ -815,14 +830,15 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
     };
   }
 
-  /** L1 档案副本（不触目标站）→ L2 LinkedIn 直抓（EU/UK 禁止）；被拒只记 L2，且只认 403/429/999/登录墙。 */
+  /** L1 档案副本（不触目标站）→ L2 LinkedIn 直抓（已解除 EU/UK 硬限制）；遇 401/403/429/999/验证码/登录墙当场停手。 */
   private async fetchProfilePage(
     url: string,
     hostname: string,
     hostKey: string,
-    company: { name: string; domain?: string; country?: string },
+    _company: { name: string; domain?: string; country?: string },
     ctx: ExecutionContext,
     bump: (name: string) => void,
+    stoppedLiveHosts?: Set<string>,
   ): Promise<ProfilePage | null> {
     const broker = this.deps.broker!;
     const snapshot = await this.lookupWaybackSnapshot(url, ctx);
@@ -833,10 +849,9 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
           { url: string; status: number; text: string }
         >('social.fetch', { url: snapshot }, this.toolCtx(ctx));
         if (archived.data?.status === 200) {
-          const text = htmlToVisibleText(
-            (archived.data.text ?? '').slice(0, RAW_HTML_SLICE_CHARS),
-          ).slice(0, 30_000);
-          if (text.length >= 120 && !isSocialLoginWall(text)) {
+          const rawArchived = (archived.data.text ?? '').slice(0, RAW_HTML_SLICE_CHARS);
+          const text = htmlToVisibleText(rawArchived).slice(0, 30_000);
+          if (text.length >= 120 && !isSocialLoginWall(rawArchived) && !isSocialLoginWall(text)) {
             return { text, sourcePage: snapshot, kind: 'archive' };
           }
         }
@@ -848,8 +863,8 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
 
     // Xing 公开页实测是 SPA 壳（可见文本仅 "XING"），直抓无收益；只对 LinkedIn 走 L2。
     if (socialHostKey(hostname) !== 'linkedin.com') return null;
-    if (isEuOrUkLinkedinBlocked(company, hostname)) {
-      bump('social_l2_jurisdiction_blocked');
+    if (stoppedLiveHosts?.has(hostKey)) {
+      bump('social_blocked');
       return null;
     }
     if (this.circuit.isOpen(hostKey)) {
@@ -863,17 +878,18 @@ export class SocialPresenceContactAdapter implements ContactDiscoveryAdapter {
         { url: string; status: number; text: string }
       >('social.fetch', { url }, this.toolCtx(ctx));
       const status = response.data?.status ?? 0;
-      // 只有目标站明确拒绝（403/429/999）与登录墙计入熔断；本地闸门（status 0）/超时不算。
-      if (status === 403 || status === 429 || status === 999) {
+      // 遇目标站反爬/鉴权拦截（401/403/429/999）当场停手并计入熔断，不重试、不绕过、不伪装、不换 IP。
+      if (status === 401 || status === 403 || status === 429 || status === 999) {
+        stoppedLiveHosts?.add(hostKey);
         this.circuit.recordRefusal(hostKey);
         bump('social_blocked');
         return null;
       }
       if (status === 0 || status < 200 || status >= 300) return null;
-      const text = htmlToVisibleText(
-        (response.data.text ?? '').slice(0, RAW_HTML_SLICE_CHARS),
-      ).slice(0, 30_000);
-      if (isSocialLoginWall(text)) {
+      const rawHtml = (response.data.text ?? '').slice(0, RAW_HTML_SLICE_CHARS);
+      const text = htmlToVisibleText(rawHtml).slice(0, 30_000);
+      if (isSocialLoginWall(rawHtml) || isSocialLoginWall(text)) {
+        stoppedLiveHosts?.add(hostKey);
         this.circuit.recordRefusal(hostKey);
         bump('social_blocked');
         return null;

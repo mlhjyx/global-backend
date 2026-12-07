@@ -173,6 +173,8 @@ export interface ProviderContactRecord {
   personalData?: boolean;
   /** 抽取来源页（留痕/可审计）。 */
   sourcePage?: string;
+  /** 观测时间（ISO-8601 字符串，落入既有 field_evidence.fetched_at 与 person.profile 证据，不新建表列）。 */
+  observedAt?: string;
   /**
    * 源侧稳定标识（待办 3：注册处 officer id / 专利 inventor id…）→ resolvePersonIdentity **Tier 0** 精确并；
    * 持久化时逐个写 `external_id` contactPoint（value=`${scheme}:${value}`）。缺省 → Tier 0 跳过。

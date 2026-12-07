@@ -304,7 +304,7 @@ export class DecisionMakerProvider {
       const published = person.email?.trim().toLowerCase();
       return published && addresses.includes(published)
         ? published
-        : matchWebsiteMailbox(person.full_name ?? '', addresses);
+        : matchWebsiteMailbox(person.full_name ?? '', addresses, company.name);
     });
     for (const [index, p] of people.entries()) {
       const name = p.full_name?.trim();
