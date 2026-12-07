@@ -1673,10 +1673,14 @@ export function isLowConfidenceRuleAddress(
   // 3) Missing street when raw has digits or multi-segment structure (not just "City, Country" / "10115 Berlin")
   if (!ruleAddr.street) {
     const segCount = ruleAddr.raw.split(/[\n,;]+/u).filter((s) => s.trim().length > 0).length;
-    const strippedCityPc = ruleAddr.raw
-      .replace(ruleAddr.postalCode ? new RegExp(escapeRegex(ruleAddr.postalCode), 'iu') : /$^/, '')
-      .replace(ruleAddr.city && ruleAddr.city.length <= MAX_DYNAMIC_TOKEN_LEN ? new RegExp(escapeRegex(ruleAddr.city), 'iu') : /$^/, '')
-      .replace(/[,;.\s\-–—]+/gu, '');
+    let strippedCityPc = ruleAddr.raw;
+    if (ruleAddr.postalCode && ruleAddr.postalCode.length <= MAX_DYNAMIC_TOKEN_LEN) {
+      strippedCityPc = strippedCityPc.replace(new RegExp(escapeRegex(ruleAddr.postalCode), 'iu'), '');
+    }
+    if (ruleAddr.city && ruleAddr.city.length <= MAX_DYNAMIC_TOKEN_LEN) {
+      strippedCityPc = strippedCityPc.replace(new RegExp(escapeRegex(ruleAddr.city), 'iu'), '');
+    }
+    strippedCityPc = strippedCityPc.replace(/[,;.\s\-–—]+/gu, '');
     if ((segCount >= 2 && strippedCityPc.length >= 6) || (/\d/u.test(strippedCityPc) && strippedCityPc.length >= 4)) {
       return true;
     }
