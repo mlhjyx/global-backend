@@ -25,8 +25,9 @@ import { extractWebsiteEmailsFromHtml } from '../providers/website-mailbox';
 /**
  * A1（2026-11-08，2026-12-07 PR-3 更新）：把已抓取的 Impressum/联系页装配成公司级联系方式（A4 写入器的输入）。
  * 纯函数（页面内容由调用方经 ToolBroker 抓取）：
- *  - 收公司域全部非招聘邮箱（已由 `buildPublicContacts` 归属到 `canonical_contact` 的个人邮箱可经 `excludeEmails` 去重跳过，
- *    其余短前缀 `other` 邮箱与未能归属具名人的公司域邮箱统一以 `other`/`role` 形态保底留存，杜绝夹缝丢弃；DB CHECK 禁止 `email_type='personal'`）；
+ *  - 收公司域非 personal 邮箱（`role`/`generic_sales`/`procurement`/`management`/`finance`/`support`/`other`，
+ *    其中已由 `buildPublicContacts` 归属到 `canonical_contact` 的邮箱经 `excludeEmails` 去重跳过；
+ *    严格尊重 `COMPANY_CHANNEL_PERSONAL_EMAIL_REFUSED`，绝不把 `email_type='personal'` 改标后塞入公司渠道层）；
  *  - 非公司域（第三方域）仍严格限制：仅当官网明确公布为本公司业务联系域且为职能邮箱时才收，绝不误挂第三方个人邮箱；
  *  - 电话经 `normalizePhone` 归一（幂等唯一键）；非 DE/AT/CH 国别只收带 `+` 的号码；
  *  - 每条渠道携带来源类型/来源页/robots 留痕；邮箱记 legitimate_interest（ePrivacy 职能邮箱）。
@@ -232,10 +233,11 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
         !GENERIC_DOMAIN_TOKENS.has(word) && domain.split('.')[0]!.startsWith(word) && host.split('.')[0]!.startsWith(word))) return;
     }
     const classified = classifyContactEmail(value).emailType;
-    let emailType = classified === 'other' && (isBusinessRoleMailbox(value) || officeAddress) ? 'role' : classified;
+    const emailType = classified === 'other' && (isBusinessRoleMailbox(value) || officeAddress) ? 'role' : classified;
+    // S1：严格尊重 COMPANY_CHANNEL_PERSONAL_EMAIL_REFUSED，personal 邮箱一律只走联系人层，不改标塞进公司渠道层。
+    if (emailType === 'personal') return;
     if (!sameDomain) {
       // 非公司域严格保持只收已证业务职能邮箱，绝不把第三方个人/未分类邮箱挂到公司名下。
-      if (emailType === 'personal') return;
       if (emailType === 'other') {
         if (!SHORT_FUNCTION_LOCALS.has(local)) {
           if (!/^[a-z]{4,}$/u.test(local)) return;
@@ -249,9 +251,6 @@ export function collectCompanyChannels(args: CollectCompanyChannelsArgs): Compan
           if (!businessContext && !isCompanyRoleAlias(local)) return;
         }
       }
-    } else if (emailType === 'personal') {
-      // PR-3：公司域下未被联系人层认领的邮箱保底写入 company_contact_channel（DB CHECK 禁止 email_type='personal'）。
-      emailType = isBusinessRoleMailbox(value) || officeAddress ? 'role' : 'other';
     }
     const key = `email:${value}`;
     if (seen.has(key) || out.length >= cap) return;

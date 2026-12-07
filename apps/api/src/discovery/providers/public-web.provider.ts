@@ -98,10 +98,14 @@ import {
   prioritizeBuyingCommitteeContacts,
 } from '../../enrichment/buying-committee';
 import {
+  buildWebsiteAttributionIndex,
   derivePendingNameFromPersonalEmail,
   extractWebsitePagePeople,
+  formatUnassignedPersonalEmailName,
   isCompanyFunctionalMailbox,
-  matchWebsitePersonalEmailToPerson,
+  isPlaceholderPersonalEmail,
+  matchWebsitePersonalEmailWithIndex,
+  type WebsiteAttributionIndex,
   type WebsitePageInput,
 } from './website-personal-email';
 import { isContactFreeText, isStableSafeHttpsUrl } from '../raw-source-provider-normalizer';
@@ -961,6 +965,7 @@ export class PublicWebDiscoveryProvider
             signal: ocrAbort.signal,
             purpose: ['discovery', 'enrichment'],
           };
+          let ocrAttrIndex: WebsiteAttributionIndex | null = null;
           let ocrResult: Awaited<ReturnType<typeof runContactImageOcrForPages>> | null = null;
           try {
             ocrResult = await runContactImageOcrForPages({
@@ -971,16 +976,58 @@ export class PublicWebDiscoveryProvider
               pages: htmlPagesForOcr,
               signal: ocrAbort.signal,
               verifyEmail: context?.imageOcrEmailVerifier,
-              // M3：在付费验证前预检可落库性（PR-3 起公司域非招聘邮箱均会入联系人层或公司渠道层）。
-              canPersistEmail: (candidateEmail) => {
+              // S4：在付费验证前预检可落库性。非 personal 职能邮箱可经 page.ocrContacts 进公司渠道层；
+              // personal 邮箱必须能在官网对上具名人或推导/保留为有效待核个人联系人，否则不消耗付费验证额度。
+              canPersistEmail: (candidateEmail, sourcePageUrl) => {
                 const cleaned = cleanEmail(candidateEmail);
-                if (!cleaned) return false;
-                if (isRecruitmentMailbox(candidateEmail)) return false;
+                if (!cleaned || isRecruitmentMailbox(candidateEmail)) return false;
                 const companyDomain = canonicalizeSuppressionValue('domain', company.domain ?? '');
-                if (companyDomain && onCompanyDomain(cleaned.value, companyDomain)) {
+                if (!companyDomain || !onCompanyDomain(cleaned.value, companyDomain)) {
+                  return cleaned.kind !== 'personal' && isBusinessRoleMailbox(candidateEmail);
+                }
+                if (cleaned.kind !== 'personal' || isBusinessRoleMailbox(candidateEmail)) {
                   return true;
                 }
-                return cleaned.kind !== 'personal' && isBusinessRoleMailbox(candidateEmail);
+                const sourcePage = pages.find((p) => p.url === sourcePageUrl);
+                if (
+                  isPlaceholderPersonalEmail(cleaned.value, sourcePage?.text) ||
+                  isCompanyFunctionalMailbox(cleaned.value, companyDomain, company.name)
+                ) {
+                  return false;
+                }
+                if (!ocrAttrIndex) {
+                  const seedEmails = new Set<string>([...emails.keys(), cleaned.value]);
+                  const people = extractWebsitePagePeople(pages, seedEmails, {
+                    name: company.name,
+                    domain: companyDomain,
+                  });
+                  ocrAttrIndex = buildWebsiteAttributionIndex({
+                    people,
+                    pages,
+                    company: { name: company.name, domain: companyDomain },
+                  });
+                }
+                if (
+                  matchWebsitePersonalEmailWithIndex({
+                    email: cleaned.value,
+                    sourceUrl: sourcePageUrl,
+                    index: ocrAttrIndex,
+                    pages,
+                  })
+                ) {
+                  return true;
+                }
+                return Boolean(
+                  derivePendingNameFromPersonalEmail(cleaned.value, companyDomain, company.name, {
+                    visibleText: sourcePage?.text,
+                  }) ||
+                    formatUnassignedPersonalEmailName(
+                      cleaned.value,
+                      companyDomain,
+                      company.name,
+                      sourcePage?.text,
+                    ),
+                );
               },
               fetchImage: async (imageUrl, candidate, fetchSignal) => {
                 try {
@@ -1095,15 +1142,16 @@ export class PublicWebDiscoveryProvider
       }
     }
 
-    // PR-3：先装配个人联系人（匹配同页/跨页真名与职务，或按 #1315 反推待核姓名），
-    // 再把未被联系人层认领的同域邮箱与职能邮箱/总机/表单一并收入 company_contact_channel，消除夹缝丢弃。
-    const contacts = buildPublicContacts(company.domain, [...emails.values()], {
+    // PR-3 + S1：先装配全部官网个人联系人（超 25 人按每批 25 拆分到 additionalContactBatches 分批入库，
+    // 绝不把已对上姓名和职务的实名员工降级塞进 company_contact_channel）；
+    // 再把未被联系人层认领的同域非 personal 邮箱、职能邮箱/总机/表单收入 company_contact_channel。
+    const allContacts = buildPublicContacts(company.domain, [...emails.values()], {
       companyName: company.name,
       pages,
       observedAt,
     });
     const claimedPersonalEmails = new Set(
-      contacts.map((contact) => contact.email).filter((email): email is string => Boolean(email)),
+      allContacts.map((contact) => contact.email).filter((email): email is string => Boolean(email)),
     );
     const companyChannels = collectCompanyChannels({
       domain: company.domain,
@@ -1112,9 +1160,21 @@ export class PublicWebDiscoveryProvider
       pages: [...channelPages, ...(pages[0] ? [{ ...pages[0], kind: 'about' as const }] : [])],
       excludeEmails: claimedPersonalEmails,
     });
+    const firstBatch = allContacts.slice(0, MAX_CONTACTS_PER_DISCOVERY_ADAPTER);
+    const additionalContactBatches: ProviderContactRecord[][] = [];
+    for (
+      let offset = MAX_CONTACTS_PER_DISCOVERY_ADAPTER;
+      offset < allContacts.length;
+      offset += MAX_CONTACTS_PER_DISCOVERY_ADAPTER
+    ) {
+      additionalContactBatches.push(
+        allContacts.slice(offset, offset + MAX_CONTACTS_PER_DISCOVERY_ADAPTER),
+      );
+    }
     return {
       directoryEvidence,
-      contacts,
+      contacts: firstBatch,
+      ...(additionalContactBatches.length ? { additionalContactBatches } : {}),
       costCents: 0,
       ...(companyChannels.length ? { companyChannels } : {}),
       ...(ocrDiagnostics ? { diagnostics: ocrDiagnostics } : {}),
@@ -1259,22 +1319,24 @@ function isStorableSourceUrl(url: string): boolean {
     !/(?:^|[^a-z0-9])sk-[a-z0-9_-]{6,}/iu.test(url) && isContactFreeText(url.replace(/_/gu, ' '));
 }
 
+export const MAX_PUBLIC_WEB_CONTACTS_PER_COMPANY = 200 as const;
+
 export interface BuildPublicContactsOptions {
   readonly companyName?: string;
   readonly pages?: readonly WebsitePageInput[];
   readonly observedAt?: string;
-  /** 单公司最多产出的官网个人联系人数；默认对齐 `MAX_CONTACTS_PER_DISCOVERY_ADAPTER`（25，原为 5）。 */
+  /** 单公司最多产出的官网个人联系人数；默认 200（超过 25 时由 discoverContacts 按 25/批分批落库，不丢实名员工）。 */
   readonly cap?: number;
 }
 
 /**
  * 官网公开个人邮箱装配器（PR-3）：
  *  - 严格限定公司域名（第三方域邮箱一律拒收）；
- *  - 同页/跨页能按局部卡片、JSON-LD Person、Impressum 法定代表人或 v3/v5 规则唯一对上页面真名时，
- *    挂到该人名下并带上职务、买家角色、来源 URL 与观察时间；
- *  - 对不上真名但属于清晰个人形态的邮箱，按 #1315 口径反推候选姓名并标 `identityReview: 'PENDING'`；
- *  - 明确的公司职能/部门/地区邮箱交由 `collectCompanyChannels` 入 `company_contact_channel`，互不丢弃；
- *  - 每家公司上限从 5 放宽至 `MAX_CONTACTS_PER_DISCOVERY_ADAPTER`（25，与适配器统一执行信封对齐，避免超界抛错）。
+ *  - 分层归属：v3 整词优先于 v5；跨页仅允许 v3 整词或 v5 的 4 种形式（G[0]+S/S+G[0]/G+S/S+G）；
+ *    G+S[0]、G[0]+M[0]+S 与字面全名兜底仅限同卡/同页；
+ *  - 对不上页面具名人的非占位/非职能个人邮箱：按 #1315 推导待核姓名（单名待核须在页面正文中出现过），
+ *    仍无法拼出常规姓名但分类为 `personal` 的保留为未归属待核个人邮箱，绝不静默丢弃也不塞进公司渠道层；
+ *  - S1：默认安全上界提升至 200，超过 25 人时由 `discoverContacts` 拆批落入 `canonical_contact`。
  */
 export function buildPublicContacts(
   domain: string,
@@ -1290,7 +1352,7 @@ export function buildPublicContacts(
 ): ProviderContactRecord[] {
   const companyDomain = canonicalizeSuppressionValue('domain', domain);
   if (!companyDomain) return [];
-  const cap = options?.cap ?? MAX_CONTACTS_PER_DISCOVERY_ADAPTER;
+  const cap = options?.cap ?? MAX_PUBLIC_WEB_CONTACTS_PER_COMPANY;
   const observedAt = options?.observedAt ?? new Date().toISOString();
 
   // 合并全部可用页面上下文（同页 + 跨页），同一 URL 优先保留含 HTML 与更长文本的版本。
@@ -1323,6 +1385,7 @@ export function buildPublicContacts(
     email: string;
     sourcePage: string;
     rawSourceUrl: string;
+    visibleText: string;
     ocrEvidence?: ImageOcrEvidenceMetadata;
     ocrVerification?: ImageOcrEmailVerificationRecord;
   }> = [];
@@ -1338,6 +1401,7 @@ export function buildPublicContacts(
       email: cleaned.value,
       sourcePage,
       rawSourceUrl: entry.sourceUrl,
+      visibleText: pageByUrl.get(entry.sourceUrl)?.text ?? entry.visibleText,
       ...(entry.ocrEvidence ? { ocrEvidence: entry.ocrEvidence } : {}),
       ...(entry.ocrVerification ? { ocrVerification: entry.ocrVerification } : {}),
     });
@@ -1347,17 +1411,21 @@ export function buildPublicContacts(
   const companyEmailSet = new Set(validEntries.map((item) => item.email));
   const companyInfo = { name: options?.companyName, domain: companyDomain };
   const people = extractWebsitePagePeople(mergedPages, companyEmailSet, companyInfo);
+  const attributionIndex = buildWebsiteAttributionIndex({
+    people,
+    pages: mergedPages,
+    company: companyInfo,
+  });
 
   const verifiedContacts: ProviderContactRecord[] = [];
   const pendingContacts: ProviderContactRecord[] = [];
 
   for (const item of validEntries) {
-    const matched = matchWebsitePersonalEmailToPerson({
+    const matched = matchWebsitePersonalEmailWithIndex({
       email: item.email,
       sourceUrl: item.rawSourceUrl,
-      people,
+      index: attributionIndex,
       pages: mergedPages,
-      company: companyInfo,
     });
     if (matched) {
       const roleCls = matched.title ? classifyContactBuyingRole(matched.title) : undefined;
@@ -1383,14 +1451,22 @@ export function buildPublicContacts(
       continue;
     }
 
-    if (isCompanyFunctionalMailbox(item.email, companyDomain, options?.companyName)) {
+    if (
+      isPlaceholderPersonalEmail(item.email, item.visibleText) ||
+      isCompanyFunctionalMailbox(item.email, companyDomain, options?.companyName)
+    ) {
       continue;
     }
-    const derivedName = derivePendingNameFromPersonalEmail(
-      item.email,
-      companyDomain,
-      options?.companyName,
-    );
+    const derivedName =
+      derivePendingNameFromPersonalEmail(item.email, companyDomain, options?.companyName, {
+        visibleText: item.visibleText,
+      }) ??
+      formatUnassignedPersonalEmailName(
+        item.email,
+        companyDomain,
+        options?.companyName,
+        item.visibleText,
+      );
     if (!derivedName) continue;
     pendingContacts.push({
       observationRef: item.sourcePage + '#' + item.email,

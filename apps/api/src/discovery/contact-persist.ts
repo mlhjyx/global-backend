@@ -62,6 +62,34 @@ function safeObservedAt(raw: string | undefined): Date | undefined {
   return Number.isFinite(ms) ? new Date(ms) : undefined;
 }
 
+/**
+ * S5：联系人级 DSR 擦除已在 #1316 退役（deletion.activities.ts 仅保留 seller_document 清理），
+ * 为避免领英/Xing 个人主页 URL 明文多份散落到 `contact_point.source_url` 与 `field_evidence.source_url`，
+ * 社媒个人主页 URL 仅加密保存在 `contact_point.value` / `field_evidence.value` 中，不写明文 `sourceUrl` 列。
+ */
+function isSocialPersonalProfileUrl(raw: string | undefined): boolean {
+  if (!raw) return false;
+  try {
+    const parsed = new URL(raw);
+    const host = parsed.hostname.toLowerCase();
+    const path = parsed.pathname.toLowerCase();
+    if ((host === 'linkedin.com' || host.endsWith('.linkedin.com')) && (path.startsWith('/in/') || path.startsWith('/pub/'))) {
+      return true;
+    }
+    if ((host === 'xing.com' || host.endsWith('.xing.com')) && path.startsWith('/profile/')) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function safeNonSocialSourceUrl(raw: string | undefined): string | undefined {
+  const safe = safeSourceUrl(raw);
+  return safe && !isSocialPersonalProfileUrl(safe) ? safe : undefined;
+}
+
 export interface PersistDiscoveredContactsArgs {
   workspaceId: string;
   company: { id: string; dedupeKey: string };
@@ -219,8 +247,8 @@ export async function persistDiscoveredContacts(
       // 写上后，下次同源/跨源同人经 Tier 0 精确并（不再靠人名模糊）。
       ...registryValues.map(value => ({ type: 'external_id', value })),
     ];
-    const sourceUrl = safeSourceUrl(c.emailSourcePage ?? c.sourcePage);
-    const profileSourceUrl = safeSourceUrl(c.sourcePage ?? c.emailSourcePage);
+    const sourceUrl = safeNonSocialSourceUrl(c.emailSourcePage ?? c.sourcePage);
+    const profileSourceUrl = safeNonSocialSourceUrl(c.sourcePage ?? c.emailSourcePage);
     const observedAtDate = safeObservedAt(c.observedAt);
     const observedAtIso = (observedAtDate ?? new Date()).toISOString();
     // P1：source_type 按 adapter/来源页映射（不再一刀切 provider）；source_type 自迁移
@@ -233,12 +261,15 @@ export async function persistDiscoveredContacts(
       args.adapterKey === 'directory' && directoryMemberContactAddressEnabled();
     for (const p of points) {
       if (!p.value) continue;
+      // S5：领英类联系点及社媒个人主页 URL 不写明文 sourceUrl（仅保存在加密 value 中）；官网/名录等非个人主页 URL 正常写入。
       const pointSourceUrl =
-        p.type === 'email'
-          ? safeSourceUrl(c.emailSourcePage ?? c.sourcePage)
-          : p.type === 'phone' || p.type === 'linkedin'
-            ? safeSourceUrl(c.sourcePage ?? c.emailSourcePage)
-            : undefined;
+        p.type === 'linkedin'
+          ? undefined
+          : p.type === 'email'
+            ? safeNonSocialSourceUrl(c.emailSourcePage ?? c.sourcePage)
+            : p.type === 'phone'
+              ? safeNonSocialSourceUrl(c.sourcePage ?? c.emailSourcePage)
+              : undefined;
       // P1-02：contact_point 的唯一写入器（首见优先；重复观测不覆盖既有分类）。
       await upsertObservedContactPoint(tx, {
         workspaceId: args.workspaceId,
@@ -526,7 +557,7 @@ async function createContact(
           : ambiguous || c.expectedContactId ? 'AMBIGUOUS' : 'UNBOUND',
       },
       providerKey: args.adapterKey, license: resolveEvidenceLicense(c.license, args.adapterKey),
-      sourceUrl: safeSourceUrl(c.sourcePage), allowedActions: [], dataClass: 'red',
+      sourceUrl: safeNonSocialSourceUrl(c.sourcePage), allowedActions: [], dataClass: 'red',
     } });
   }
   return contact.id;

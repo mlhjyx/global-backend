@@ -1,6 +1,6 @@
 import { PublicHttpScope } from '../../adapters/public-http-pool';
 import { isContactSourceTimeout, withContactRenderBudget } from '../../execution-limits/contact-source-clock';
-import { collectWebsitePersonalEmails, matchWebsiteMailbox } from './website-mailbox';
+import { collectWebsitePersonalEmails, matchWebsiteMailboxWithTier } from './website-mailbox';
 import { createHash } from 'node:crypto';
 import { ModelGateway } from '../../model-gateway/model-gateway';
 import { getTask } from '../../ai-tasks/task-registry';
@@ -302,16 +302,28 @@ export class DecisionMakerProvider {
     const addresses = collectWebsitePersonalEmails(company.domain, sourcePage, text, html);
     const claims = people.map((person) => {
       const published = person.email?.trim().toLowerCase();
-      return published && addresses.includes(published)
-        ? published
-        : matchWebsiteMailbox(person.full_name ?? '', addresses, company.name);
+      if (published && addresses.includes(published)) {
+        return { email: published, tier: 0 as const };
+      }
+      return matchWebsiteMailboxWithTier(person.full_name ?? '', addresses, company.name);
     });
+    const bestTierByEmail = new Map<string, { tier: number; count: number }>();
+    for (const claim of claims) {
+      if (!claim) continue;
+      const cur = bestTierByEmail.get(claim.email);
+      if (!cur || claim.tier < cur.tier) {
+        bestTierByEmail.set(claim.email, { tier: claim.tier, count: 1 });
+      } else if (claim.tier === cur.tier) {
+        cur.count += 1;
+      }
+    }
     for (const [index, p] of people.entries()) {
       const name = p.full_name?.trim();
       if (!name) continue;
-      const candidateEmail = claims[index];
-      const email = candidateEmail && claims.indexOf(candidateEmail) === claims.lastIndexOf(candidateEmail)
-        ? candidateEmail : undefined;
+      const claim = claims[index];
+      const best = claim ? bestTierByEmail.get(claim.email) : undefined;
+      const email = claim && best && claim.tier === best.tier && best.count === 1
+        ? claim.email : undefined;
       const explicitTitle = cleanDiscoveredContactTitle(p.title, name);
       const contextTitle =
         !explicitTitle && parserVersion !== STATUTORY_PARSER_VERSION
