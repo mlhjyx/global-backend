@@ -746,17 +746,126 @@ function hasForeignInventorConcentration(
   resolvedCountry: string,
   inventorCountries?: ReadonlyArray<InventorCountryCount>,
 ): boolean {
-  if (!inventorCountries || inventorCountries.length === 0) return false;
+  if (!resolvedCountry || !inventorCountries || inventorCountries.length === 0) return false;
   let total = 0;
   let foreign = 0;
   for (const entry of inventorCountries) {
-    const count = Math.max(0, Number(entry.inventor_count || 0));
+    const count = Math.max(0, Math.trunc(Number(entry.inventor_count || 0)));
+    if (count <= 0) continue;
     total += count;
-    if (entry.country_code && entry.country_code.toUpperCase() !== resolvedCountry) {
+    const cc = entry.country_code?.trim().toUpperCase();
+    if (cc && cc !== resolvedCountry) {
       foreign += count;
     }
   }
-  return total >= 2 && foreign / total >= 0.6;
+  return total >= 2 && foreign * 5 >= total * 3;
+}
+
+export interface FullTableShellEvaluationInput {
+  readonly nameNorm: string;
+  readonly rawNameVariants?: ReadonlyArray<string>;
+  readonly resolvedCountry: string;
+  readonly entityKind: PatentEntityKind;
+  readonly inventorCountries?: ReadonlyArray<InventorCountryCount>;
+}
+
+export interface FullTableShellEvaluationResult {
+  readonly isShellCandidate: boolean;
+  readonly entityKind: PatentEntityKind;
+  readonly reason:
+    | 'strong_keyword'
+    | 'strict_jurisdiction_foreign_ratio'
+    | 'holding_jurisdiction_soft_keyword_foreign_ratio'
+    | null;
+}
+
+/**
+ * 判定主体是否命中 §4.3 强壳名称关键词（基于全表确定性的 name_norm 与 raw_name_variants，
+ * 覆盖剥离法定后缀后仍需保留识别的 `patent (gmbh|ag|...)` 形态，且与文件顺序、字典缓存大小无关）。
+ */
+export function hasStrongShellKeyword(
+  nameNorm: string,
+  rawNameVariants?: ReadonlyArray<string>,
+): boolean {
+  if (SHELL_STRONG_KEYWORDS_RE.test(nameNorm)) {
+    return true;
+  }
+  if (!rawNameVariants || rawNameVariants.length === 0) {
+    return false;
+  }
+  for (const raw of rawNameVariants) {
+    if (!raw?.trim()) continue;
+    const parts = splitParentheticalAliases(raw);
+    const primaryRaw = parts[0] ?? raw;
+    const expandedCleaned = cleanPunctuationToSpaces(expandMultiLangChars(primaryRaw));
+    if (SHELL_STRONG_KEYWORDS_RE.test(expandedCleaned)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * §4.3 控股壳全表确定性判定（可升可降，单一真源）：
+ *  - natural_person / university_institute 绝不判为壳；
+ *  - 分支 1（强名称关键词）：任一国家命中 SHELL_STRONG_KEYWORDS_RE → ip_holding_shell；
+ *  - 分支 2（严格离岸管辖地 LU/LI/MC）：全表发明人总人次 >= 2 且外籍占比 >= 60% → ip_holding_shell；
+ *  - 分支 3（常见控股地 CH/NL/IE）：name_norm 含软控股词且全表发明人总人次 >= 2 且外籍占比 >= 60% → ip_holding_shell；
+ *  - 其余一律为 corporate（is_shell_candidate = false）。
+ */
+export function evaluateFullTableShellStatus(
+  input: FullTableShellEvaluationInput,
+): FullTableShellEvaluationResult {
+  if (
+    input.entityKind === 'natural_person' ||
+    input.entityKind === 'university_institute'
+  ) {
+    return {
+      isShellCandidate: false,
+      entityKind: input.entityKind,
+      reason: null,
+    };
+  }
+
+  if (hasStrongShellKeyword(input.nameNorm, input.rawNameVariants)) {
+    return {
+      isShellCandidate: true,
+      entityKind: 'ip_holding_shell',
+      reason: 'strong_keyword',
+    };
+  }
+
+  const normalizedCountry = normalizeCountryCode(input.resolvedCountry);
+  const hasForeignRatio = hasForeignInventorConcentration(
+    normalizedCountry,
+    input.inventorCountries,
+  );
+
+  if (SHELL_JURISDICTIONS_STRICT.has(normalizedCountry) && hasForeignRatio) {
+    return {
+      isShellCandidate: true,
+      entityKind: 'ip_holding_shell',
+      reason: 'strict_jurisdiction_foreign_ratio',
+    };
+  }
+
+  if (
+    SHELL_JURISDICTIONS_HOLDING.has(normalizedCountry) &&
+    SHELL_SOFT_HOLDING_RE.test(input.nameNorm) &&
+    hasForeignRatio
+  ) {
+    return {
+      isShellCandidate: true,
+      entityKind: 'ip_holding_shell',
+      reason: 'holding_jurisdiction_soft_keyword_foreign_ratio',
+    };
+  }
+
+  return {
+    isShellCandidate: false,
+    entityKind: 'corporate',
+    reason: null,
+  };
 }
 
 export function normalizePatentAssignee(
@@ -829,8 +938,7 @@ export function normalizePatentAssignee(
     !isUniversityOrInstitute &&
     (SHELL_STRONG_KEYWORDS_RE.test(expandedCleaned) ||
       (SHELL_JURISDICTIONS_STRICT.has(resolvedCountry) &&
-        (SHELL_SOFT_HOLDING_RE.test(expandedCleaned) ||
-          hasForeignInventorConcentration(resolvedCountry, options.inventorCountries))) ||
+        hasForeignInventorConcentration(resolvedCountry, options.inventorCountries)) ||
       (SHELL_JURISDICTIONS_HOLDING.has(resolvedCountry) &&
         SHELL_SOFT_HOLDING_RE.test(expandedCleaned) &&
         hasForeignInventorConcentration(resolvedCountry, options.inventorCountries)));
@@ -927,6 +1035,10 @@ export interface ShellPenetrationResult {
   readonly matchedRegistryCity: string | null;
 }
 
+function compareCodeUnit(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 /**
  * §4.3 IP 控股壳公司三步无住址穿透：
  *  第一步：同族或共申优先权非壳制造实体反查（同 group_brand_stem + 目标买方国）；
@@ -971,7 +1083,13 @@ export function resolveShellPenetrations(
         familyPeers.push({ peer, sharedCount: shared });
       }
     }
-    familyPeers.sort((a, b) => b.sharedCount - a.sharedCount);
+    familyPeers.sort(
+      (a, b) =>
+        b.sharedCount - a.sharedCount ||
+        compareCodeUnit(a.peer.nameNorm, b.peer.nameNorm) ||
+        compareCodeUnit(a.peer.resolvedCountry, b.peer.resolvedCountry) ||
+        a.peer.id - b.peer.id,
+    );
     if (familyPeers.length > 0) {
       const bestPeer = familyPeers[0]!.peer;
       operatingId = bestPeer.id;
@@ -990,7 +1108,7 @@ export function resolveShellPenetrations(
           count: Math.max(0, Number(c.inventor_count || 0)),
         }))
         .filter((c) => TARGET_BUYER_COUNTRIES.has(c.country) && c.count > 0)
-        .sort((a, b) => b.count - a.count || a.country.localeCompare(b.country));
+        .sort((a, b) => b.count - a.count || compareCodeUnit(a.country, b.country));
 
       const total = shell.inventorCountries.reduce(
         (acc, c) => acc + Math.max(0, Number(c.inventor_count || 0)),
@@ -1000,10 +1118,10 @@ export function resolveShellPenetrations(
       if (buyerCounts.length > 0 && total >= 3) {
         const top1 = buyerCounts[0]!;
         const top2 = buyerCounts[1];
-        if (top1.count >= 3 && top1.count / total >= 0.6) {
+        if (top1.count >= 3 && top1.count * 5 >= total * 3) {
           inferredCountry = top1.country;
           method = 'inventor_country_majority';
-        } else if (top2 && top1.count / total >= 0.25 && top2.count / total >= 0.25) {
+        } else if (top2 && top1.count * 4 >= total && top2.count * 4 >= total) {
           inferredCountry = top1.country;
           secondaryCountry = top2.country;
           method = 'inventor_country_majority';

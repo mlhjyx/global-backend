@@ -7,8 +7,9 @@ import { validCompanyName } from '../raw-source-provider-schema';
 import {
   bindDirectoryCard, directoryCardEvidenceEnabled, directoryCardMarkdown, directoryCardPageGate, directoryCardSegments,
   directoryMemberContactAddressEnabled, directorySourcePageDigest, projectDirectoryListing,
-  type DirectoryCardPageGate, type DirectoryCardTrace, type DirectoryListingEvidence,
+  type DirectoryCardEvidence, type DirectoryCardPageGate, type DirectoryCardTrace, type DirectoryListingEvidence,
 } from '../directory-card-evidence';
+import { buildDirectoryPageHealth } from '../directory-source-health';
 import { refineDirectoryListingAddressesWithLibpostal } from '../directory-card-address-libpostal';
 import { resolveDirectoryAddressLibpostalMode, resolveLibpostalPageBudgetMs } from '../libpostal-client';
 import { directoryListingRelevance } from '../directory-listing-relevance';
@@ -388,6 +389,15 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const isBlockedDomain = sourceDomainBlocklist(['propakasia.com', ...(opts?.blockedDomains ?? [])]);
     const useCardEvidence = directoryCardEvidenceEnabled();
     const pageReceipts = directoryPageReceiptsEnabled() || useCardEvidence ? [] as DirectoryPageReceipt[] : undefined;
+    const receiptCards = new WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>();
+    const finalizePageHealth = () => {
+      for (const receipt of pageReceipts ?? []) {
+        receipt.health = buildDirectoryPageHealth({
+          receipt,
+          cards: receiptCards.get(receipt),
+        });
+      }
+    };
     const recordAttempt = pageReceipts ? (url: string, reviewedEntry?: string): DirectoryPageReceipt => {
       const receipt: DirectoryPageReceipt = {
         ...directoryPageIdentity(url, reviewedEntry),
@@ -404,6 +414,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       }
       return receipt;
     } : undefined;
+    try {
     const selected = new Map<string, { receipt: DirectoryPageReceipt; reviewedEntry?: string }>();
     const urls = await this.findListings(query, ctx, isBlockedDomain, policyCheck, denied, skips, window,
       recordAttempt ? (url, reviewedEntry, allowed) => {
@@ -427,7 +438,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     // query falls short; otherwise the whole query runs the flag-off path on the same responses.
     const probe = useCardEvidence && recordAttempt
       ? await this.probeListings(urls, selected, query, ctx, policyCheck, deferrals, window, isBlockedDomain,
-        recordAttempt, opts?.directoryCrawlDelayMs)
+        recordAttempt, opts?.directoryCrawlDelayMs, receiptCards)
       : undefined;
     const cardMode = probe?.mode === 'cards';
     const jobs = urls.map((url) => {
@@ -436,9 +447,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         // Card mining reads no page, so it never waits on a rate limit: it settles on its first step.
         pages: cardMode ? { next: async (): Promise<IteratorResult<RateLimitDeferralScope, MinedDirectoryListing>> => ({
           done: true, value: await this.mineProbedCards(probe.listings.get(url), query, ctx, denied, skips, window, isBlockedDomain,
-            recordAttempt!, selection?.reviewedEntry) }) }
+            recordAttempt!, selection?.reviewedEntry, receiptCards) }) }
           : (probe?.replay ?? this).mineListing(url, query, ctx, policyCheck, denied, deferrals, skips, window, isBlockedDomain,
-            selection?.receipt, probe?.recordAttempt ?? recordAttempt, selection?.reviewedEntry, opts?.directoryCrawlDelayMs, cardMode),
+            selection?.receipt, probe?.recordAttempt ?? recordAttempt, selection?.reviewedEntry, opts?.directoryCrawlDelayMs, cardMode, receiptCards),
         result: undefined as MinedDirectoryListing | undefined,
       };
     });
@@ -514,6 +525,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       ...(!records.length && jobs.every(({ result }) => result?.policyBlocked) && !extractionCalls.length
         ? { outcome: policyOutcome(denied) } : {}),
     };
+    } finally {
+      finalizePageHealth();
+    }
   }
 
   private emptyResult(denied: readonly string[]): DiscoveryResult {
@@ -660,6 +674,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     reviewedEntry?: string,
     directoryCrawlDelayMs?: (url: string) => number,
     useCardEvidence = false,
+    receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>,
   ): AsyncGenerator<RateLimitDeferralScope, MinedDirectoryListing> {
     const out: MinedDirectoryRecord[] = [];
     const collectors: DiscoveryCompanyReceiptCollector[] = [];
@@ -822,6 +837,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       if (receipt) {
         receipt.textLength = textLength;
         receipt.outcome = receipt.fetch.status === 'page' ? 'thin' : 'fetch';
+        if (listingEvidence?.cards) receiptCards?.set(receipt, listingEvidence.cards);
+        if (receipt.fetch.status === 'denied') break;
       }
       if (retrying && textLength > 0) {
         deferrals.recovered += 1;
@@ -971,6 +988,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     deferrals: RateLimitDeferrals, window: GroupWindow, isBlockedDomain: IsBlockedDomain,
     recordAttempt: (url: string, reviewedEntry?: string) => DirectoryPageReceipt,
     directoryCrawlDelayMs?: (url: string) => number,
+    receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>,
   ): Promise<DirectoryProbe> {
     const cache = new Map<string, CachedDirectoryResponse>();
     const shared = { failed: false };
@@ -985,7 +1003,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     const jobs = urls.map(url => ({
       url,
       pages: this.probeListing(url, query, ctx, policyCheck, deferrals, window, isBlockedDomain, selected.get(url)?.receipt,
-        openAttempt, selected.get(url)?.reviewedEntry, directoryCrawlDelayMs, cache, shared),
+        openAttempt, selected.get(url)?.reviewedEntry, directoryCrawlDelayMs, cache, shared, receiptCards),
       result: undefined as ProbedDirectoryListing | undefined,
     }));
     const pending = [...jobs];
@@ -1058,6 +1076,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     recordAttempt: (url: string, reviewedEntry?: string) => DirectoryPageReceipt,
     reviewedEntry: string | undefined, directoryCrawlDelayMs: ((url: string) => number) | undefined,
     cache: Map<string, CachedDirectoryResponse>, shared: { failed: boolean },
+    receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>,
   ): AsyncGenerator<RateLimitDeferralScope, ProbedDirectoryListing> {
     // Policy outcomes are recomputed by whichever path runs next; keep the probe's apart.
     const denied: string[] = [];
@@ -1199,6 +1218,8 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       const textLength = text.trim().length;
       receipt.textLength = textLength;
       receipt.outcome = receipt.fetch.status === 'page' ? 'thin' : 'fetch';
+      if (listing?.cards) receiptCards?.set(receipt, listing.cards);
+      if (receipt.fetch.status === 'denied') break;
       if (retrying && textLength > 0) {
         deferrals.recovered += 1;
         retrying = false;
@@ -1222,6 +1243,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     probed: ProbedDirectoryListing | undefined, query: CompanyDiscoveryQuery, ctx: ExecutionContext,
     denied: string[], skips: DirectorySkips, window: GroupWindow, isBlockedDomain: IsBlockedDomain,
     recordAttempt: (url: string, reviewedEntry?: string) => DirectoryPageReceipt, reviewedEntry?: string,
+    receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>,
   ): Promise<MinedDirectoryListing> {
     const out: MinedDirectoryRecord[] = [];
     const collectors: DiscoveryCompanyReceiptCollector[] = [];
@@ -1269,6 +1291,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         const firstOrdinal = coverage.processedThrough + 1;
         receipt.memberRange = { sourcePageOrdinal: physicalReceipt.ordinal, first: firstOrdinal,
           last: coverage.processedThrough + segment.cards.length };
+        receiptCards?.set(receipt, segment.cards);
         const cardOrdinals = new Map(segment.cards.map((card, index) => [card.key, firstOrdinal + index]));
         const deterministicListing = segment.complete ? segment : undefined;
         if (deterministicListing && libpostalMode !== 'off' && Date.now() < libpostalPageDeadlineMs) {
