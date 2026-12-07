@@ -1,16 +1,20 @@
 /**
  * TED（Tenders Electronic Daily）Search API v3 —— 欧盟公共采购官方公报，零鉴权 REST 客户端。
- * 中标公告（award notice）= 具名中标供应商 + 国别 + 税号（+ 常有官网）→ 可解析的活跃公司。
+ * 中标公告（award notice）= 具名中标供应商 + 国别 + 税号（+ 常有官网）+ 合同金额 + 规模 + 标段描述；
+ * 招标公告（contract notice）= 买方 + CPV + 投标截止日 + 采购方联系方式。
  *
  * 契约据 docs/backend/ted-provider-spec.md §1（2026-07-08 活体实测 + 对抗复验）：
  *  - `POST https://api.ted.europa.eu/v3/notices/search`，body 严格拒未知顶层键；排序写进 query 串。
  *  - expert query：`field OP value ... SORT BY field [DESC]`；日期用相对函数 `today(-N)`（首选）。
  *  - `limit≤250`；超 1.5 万走 `paginationMode:"ITERATION"` 滚动（token 原样回传，query 全程不变）。
- *  - 多语言对象（winner-name/buyer-name）按 lang key 解包（eng 优先）；**缺键即省略 → 当 null**。
+ *  - 多语言对象（winner-name/buyer-name/buyer-city/notice-title/title-lot/description-lot）按 lang key 解包（eng 优先）；**缺键即省略 → 当 null**。
  *  - 无限流响应头 → WAF 以 429/403/CAPTCHA 出现 → 自限 ~1 req/s + 4xx 退避。
  *
  * 合规：官方 REST（不爬），绿事实（公司/组织/CPV/日期）可商用但带 CC BY 4.0 署名义务（§3.1）。
- * 本客户端只请求 🟢 绿字段，**绝不请求 winner-email 等 🔴 具名联系点**（个人数据，走隔离路径）。
+ * 按 2026-12-07 负责人决定及 TED v3 实时接口核验：
+ *  - 补请求金额、规模、标题、标段描述、买方网址/城市、买方邮箱（21 字段活体返回 HTTP 200）；
+ *  - `winner-email` / `winner-telephone` 经 TED v3 实测返回 HTTP 400（不支持的 fields 值），已移除；
+ *  - 采购方邮箱经联系人发现适配器按性质分流写入联系人层或公司渠道（source_type='tender'），不混入 Raw 公司表。
  */
 
 import { requestDiscoverySourceJson, type DiscoverySourceDispatch } from './discovery-v3-source-http';
@@ -24,37 +28,60 @@ const MAX_PAGES = 200; // iteration 安全阀（有界样本，绝不 grind 全�
 export const TED_NATIVE_TIMEOUT_MS = 30_000;
 const TED_NATIVE_AWARD_LIMIT = 32;
 
-/** 中标发现只取绿事实字段（🟢 公司/组织事实）；绝不含 winner-email 等 🔴 个人联系点。 */
-const AWARD_FIELDS = [
+/**
+ * 中标公告字段（21 字段，已通过 TED v3 实时接口 HTTP 200 核验）：
+ * 含合同金额/币种、中标商规模、公告/标段标题与描述、采购方网址/城市/邮箱。
+ * 注：TED v3 不支持 `winner-email` / `winner-telephone`（实测返回 HTTP 400），不得加入。
+ */
+export const AWARD_FIELDS = [
   'publication-number',
   'publication-date',
   'notice-type',
   'form-type',
   'classification-cpv',
+  'total-value',
+  'total-value-cur',
+  'notice-title',
+  'title-lot',
+  'description-lot',
   'buyer-name',
   'buyer-country',
+  'buyer-city',
+  'buyer-internet-address',
+  'buyer-email',
   'winner-name',
   'winner-country',
   'winner-identifier',
   'winner-internet-address',
   'winner-city',
+  'winner-size',
 ];
 
-/** 招标公告（buyer 需求）字段：买方 + CPV + 截止 + 发布日；不取 winner-*（招标无中标方）。 */
-const CONTRACT_FIELDS = [
+/** 招标公告（buyer 需求）字段：买方 + CPV + 截止日 + 发布日 + 金额/标题/标段描述 + 采购方网址/城市/邮箱。 */
+export const CONTRACT_FIELDS = [
   'publication-number',
   'publication-date',
   'notice-type',
   'form-type',
   'classification-cpv',
+  'total-value',
+  'total-value-cur',
+  'notice-title',
+  'title-lot',
+  'description-lot',
   'buyer-name',
   'buyer-country',
+  'buyer-city',
+  'buyer-internet-address',
+  'buyer-email',
   'deadline-receipt-tender-date-lot',
 ];
 
 export interface AwardQueryParams {
-  /** 8 位 CPV 码或前缀通配（如 `421*`）。必填 —— TED 发现绝不裸拉全库。 */
-  cpvCodes: string[];
+  /** 8 位 CPV 码或前缀通配（如 `421*`）。按分类发现时必填 —— TED 发现绝不裸拉全库。 */
+  cpvCodes?: string[];
+  /** 单条公告精确查询键（如 `847843-2026`）；与 `cpvCodes` 二选一，供已落库公司精准回查。 */
+  publicationNumber?: string;
   /** 买方国别 ISO-3（DEU/FRA…）；空则不加国别子句。 */
   buyerCountries?: string[];
   /** publication-date>=today(-N)，默认 30。 */
@@ -78,11 +105,13 @@ export interface TedWinner {
   name: string;
   /** ISO-3 国别。 */
   country?: string;
-  /** 国家税号/注册号（法人标识，🟢）。 */
+  /** 国家税号/注册号（法人标识）。 */
   identifier?: string;
   /** 公司官网（经常缺；仅在可安全归属时置值，绝不臆造）。 */
   internetAddress?: string;
   city?: string;
+  /** 欧盟官方企业规模标签（micro / small / medium / large / sme 等）。 */
+  size?: string;
 }
 
 export interface TedAwardNotice {
@@ -92,33 +121,63 @@ export interface TedAwardNotice {
   noticeType?: string;
   formType?: string;
   cpvCodes: string[];
+  totalValue?: number;
+  totalValueCurrency?: string;
+  noticeTitle?: string;
+  lotTitles?: string[];
+  lotDescriptions?: string[];
   buyerNames: string[];
   buyerCountries: string[];
+  buyerCities?: string[];
+  buyerInternetAddresses?: string[];
+  buyerEmails?: string[];
   winners: TedWinner[];
 }
 
-/** 招标公告（buyer 需求视角）：买方 + CPV + 截止日 + 发布日（含 §8.6 ISO 归一），无 winner-*。 */
+/** 招标公告（buyer 需求视角）：买方 + CPV + 截止日（原始与归一 ISO）+ 发布日 + 金额/描述 + 采购方联系方式。 */
 export interface TedContractNotice {
   publicationNumber?: string;
   publicationDate?: string; // 原始（如 "2026-07-08+02:00"）
   publicationDateIso?: string; // §8.6 归一（"2026-07-08T00:00:00+02:00"），供 Date.parse/评分
   noticeType?: string;
   cpvCodes: string[];
+  totalValue?: number;
+  totalValueCurrency?: string;
+  noticeTitle?: string;
+  lotTitles?: string[];
+  lotDescriptions?: string[];
   buyerNames: string[]; // eng 优先解包
   buyerCountries: string[]; // ISO-3
+  buyerCities?: string[];
+  buyerInternetAddresses?: string[];
+  buyerEmails?: string[];
   deadlines: string[]; // deadline-receipt-tender-date-lot（投标截止日，原始）
+  /** 归一后的全部合法截止日 UTC ISO（去重升序）。 */
+  deadlineIsos?: string[];
+  /** 多标段中**最晚**的有效截止日 UTC ISO（只要任一标段未截标，该公告仍有效）。 */
+  latestDeadlineIso?: string;
 }
 
-/** expert query 串（过滤 + 排序一体）。空 CPV 抛错（绝不裸拉全库）。 */
+/** expert query 串（过滤 + 排序一体）。支持按单条 publicationNumber 精确查或按 CPV 分类发现，绝不裸拉全库。 */
 export function buildAwardQuery(p: AwardQueryParams): string {
-  if (!p.cpvCodes.length) {
+  const pubNo = p.publicationNumber?.trim();
+  if (pubNo) {
+    if (!/^\d{1,9}-\d{4}$/u.test(pubNo)) {
+      throw new Error('buildAwardQuery: invalid publicationNumber');
+    }
+    return `publication-number="${pubNo}"`;
+  }
+  if (!p.cpvCodes?.length) {
     throw new Error('buildAwardQuery: cpvCodes required (TED 发现必须带 CPV 分类过滤)');
   }
   const sinceDays = p.sinceDays ?? 30;
   const noticeType = p.noticeType ?? 'can-standard';
   const parts = [clause('classification-cpv', p.cpvCodes)];
   if (p.productTerms?.length) {
-    if (p.productTerms.length > 3 || p.productTerms.some((term) => !/^[\p{Script=Latin}\p{N}][\p{Script=Latin}\p{M}\p{N} -]{0,119}$/u.test(term))) {
+    if (
+      p.productTerms.length > 3 ||
+      p.productTerms.some((term) => !/^[\p{Script=Latin}\p{N}][\p{Script=Latin}\p{M}\p{N} -]{0,119}$/u.test(term))
+    ) {
       throw new Error('TED_PRODUCT_TERMS_INVALID');
     }
     parts.push(`(${p.productTerms.map((term) => `FT~"${term}"`).join(' OR ')})`);
@@ -137,43 +196,76 @@ function clause(field: string, values: string[]): string {
 
 /**
  * 一条原始 notice（按 field 名投影的对象）→ 归一 TedAwardNotice。
- * 多语言解包 eng 优先；缺键当 null；winner-* 按位对齐 per-winner 数组（别天真跨字段 zip）。
+ * 多语言解包 eng 优先；缺键当 null；winner-* 按位或单中标方安全归属（绝不跨公司错配）。
  */
 export function mapAwardNotice(raw: Record<string, unknown>): TedAwardNotice {
   const names = unpackMultilang(raw['winner-name']);
   const countries = asStringArray(raw['winner-country']);
   const identifiers = asStringArray(raw['winner-identifier']);
   const urls = asStringArray(raw['winner-internet-address']);
-  const cities = asStringArray(raw['winner-city']);
+  const cities = unpackMultilang(raw['winner-city']);
+  const sizes = asStringArray(raw['winner-size']);
+
+  const uniqueWinnerCount = new Set(names.map((n) => n.trim().toLowerCase()).filter(Boolean)).size;
   const winners: TedWinner[] = names.map((name, i) => ({
     name,
-    country: countries[i],
-    identifier: identifiers[i],
-    city: cities[i],
-    internetAddress: attributeUrl(urls, names.length, i),
+    country: attributePerWinner(countries, names.length, uniqueWinnerCount, i, true),
+    identifier: attributePerWinner(identifiers, names.length, uniqueWinnerCount, i),
+    city: attributePerWinner(cities, names.length, uniqueWinnerCount, i),
+    internetAddress: attributePerWinner(urls, names.length, uniqueWinnerCount, i),
+    size: attributePerWinner(sizes, names.length, uniqueWinnerCount, i),
   }));
+
+  const totalValue = firstNumber(raw['total-value']);
+  const totalValueCurrency = firstString(raw['total-value-cur']);
+  const noticeTitle = firstString(raw['notice-title']);
+  const lotTitles = dedupeNonEmpty(unpackMultilang(raw['title-lot']));
+  const lotDescriptions = dedupeNonEmpty(unpackMultilang(raw['description-lot']));
+  const buyerCities = dedupeNonEmpty(unpackMultilang(raw['buyer-city']));
+  const buyerInternetAddresses = dedupeNonEmpty(asStringArray(raw['buyer-internet-address']));
+  const buyerEmails = dedupeNonEmpty(asStringArray(raw['buyer-email']));
+
   return {
     publicationNumber: firstString(raw['publication-number']),
     publicationDate: firstString(raw['publication-date']),
     noticeType: firstString(raw['notice-type']),
     formType: firstString(raw['form-type']),
     cpvCodes: asStringArray(raw['classification-cpv']),
+    ...(totalValue !== undefined ? { totalValue } : {}),
+    ...(totalValueCurrency ? { totalValueCurrency } : {}),
+    ...(noticeTitle ? { noticeTitle } : {}),
+    ...(lotTitles.length ? { lotTitles } : {}),
+    ...(lotDescriptions.length ? { lotDescriptions } : {}),
     buyerNames: unpackMultilang(raw['buyer-name']),
     buyerCountries: asStringArray(raw['buyer-country']),
+    ...(buyerCities.length ? { buyerCities } : {}),
+    ...(buyerInternetAddresses.length ? { buyerInternetAddresses } : {}),
+    ...(buyerEmails.length ? { buyerEmails } : {}),
     winners,
   };
 }
 
 /**
- * 官网 URL → 中标方归属（身份安全，绝不臆造）：
- *  - URL 数 == 中标方数 → 按位对齐；
- *  - 仅一个中标方 → 取首个 URL；
- *  - 其余（多方且数量不等）→ 不归属（回退 name+country key，避免贴错身份）。
+ * 中标方数组字段归属（身份安全，绝不跨公司错配）：
+ *  - 数组长度 == winner-name 长度 → 按位对齐；
+ *  - 全部 winner-name 实际为同一家公司（如多标段重复出现同一中标方 `['WARBUD S.A.', 'WARBUD S.A.']`）且字段数组为单值/单一去重值 → 取首值；
+ *  - 若允许同国别唯一归属（`allowSingleDistinctAcrossWinners`，仅用于 `winner-country`）：
+ *    数组去重后仅剩 1 个值（例如全标段中标方同属 `ROU`），也可安全归属；
+ *  - 其余（多家不同中标方且数组长度不一致）→ 宁缺勿错，返回 undefined。
  */
-function attributeUrl(urls: string[], winnerCount: number, i: number): string | undefined {
-  if (!urls.length) return undefined;
-  if (urls.length === winnerCount) return urls[i];
-  if (winnerCount === 1) return urls[0];
+function attributePerWinner(
+  values: string[],
+  winnerCount: number,
+  uniqueWinnerCount: number,
+  i: number,
+  allowSingleDistinctAcrossWinners = false,
+): string | undefined {
+  if (!values.length) return undefined;
+  if (values.length === winnerCount) return values[i]?.trim() || undefined;
+  if (uniqueWinnerCount === 1 || allowSingleDistinctAcrossWinners) {
+    const distinct = dedupeNonEmpty(values);
+    if (distinct.length === 1) return distinct[0];
+  }
   return undefined;
 }
 
@@ -185,30 +277,90 @@ function attributeUrl(urls: string[], winnerCount: number, i: number): string | 
 export function tedDateToIso(raw?: string): string | undefined {
   if (!raw) return undefined;
   const s = raw.trim();
-  // 契约「不可解析 → undefined」对**含 T 的串同样兜底**：畸形但含 T 的值（'2026-07-08Tx'）若原样透传，
-  // 下游 `at = iso ?? now` 因其已定义而不回退 → Date.parse=NaN → recencyDecay=0 → Intent 静默不得分（正是本函数要防的）。
   if (s.includes('T')) return Number.isNaN(Date.parse(s)) ? undefined : s;
   const m = s.match(/^(\d{4}-\d{2}-\d{2})(Z|[+-]\d{2}:\d{2})?$/);
   if (!m) return undefined;
   const iso = `${m[1]}T00:00:00${m[2] ?? 'Z'}`;
-  return Number.isNaN(Date.parse(iso)) ? undefined : iso; // 兜住 '2026-13-40' 这类合规格式但非法日期
+  return Number.isNaN(Date.parse(iso)) ? undefined : iso;
+}
+
+/**
+ * 投标截止日归一到 UTC ISO（B2 修复）：
+ * TED `deadline-receipt-tender-date-lot` 常为 `"2027-01-04+01:00"`（仅有日期与时区偏移）。
+ * 无具体时分秒的截止日期按该时区当日结束 `23:59:59` 解析并转为标准 UTC ISO（含 `T`），
+ * 避免在截标当日把仍可投标的公告误判为已过期，也确保下游 canonical 清洗不会把裸日期误判为电话串。
+ */
+export function tedDeadlineToIso(raw?: string): string | undefined {
+  if (!raw) return undefined;
+  const s = raw.trim();
+  if (!s) return undefined;
+  if (s.includes('T')) {
+    const normalized = /(?:Z|[+-]\d{2}:?\d{2})$/iu.test(s) ? s : `${s}Z`;
+    const ms = Date.parse(normalized);
+    return Number.isNaN(ms) ? undefined : new Date(ms).toISOString();
+  }
+  const m = s.match(/^(\d{4}-\d{2}-\d{2})(Z|[+-]\d{2}:\d{2})?$/);
+  if (!m) return undefined;
+  const ms = Date.parse(`${m[1]}T23:59:59${m[2] ?? 'Z'}`);
+  return Number.isNaN(ms) ? undefined : new Date(ms).toISOString();
+}
+
+/** 从多标段截止日列表挑出最晚的有效 UTC ISO（空或全非法 → undefined）。 */
+export function latestTedDeadlineIso(deadlines: readonly string[]): string | undefined {
+  let latestMs = Number.NEGATIVE_INFINITY;
+  let latestIso: string | undefined;
+  for (const raw of deadlines) {
+    const iso = tedDeadlineToIso(raw);
+    if (!iso) continue;
+    const ms = Date.parse(iso);
+    if (Number.isFinite(ms) && ms > latestMs) {
+      latestMs = ms;
+      latestIso = iso;
+    }
+  }
+  return latestIso;
 }
 
 /**
  * 一条原始招标公告（contract notice）→ 归一 TedContractNotice。
- * 买方需求视角：buyer + CPV + 截止日 + 发布日（ISO 归一）；无 winner-*（招标未中标）。
+ * 买方需求视角：buyer + CPV + 截止日（含归一 latestDeadlineIso）+ 发布日 + 金额/描述 + 采购方联系方式。
  */
 export function mapContractNotice(raw: Record<string, unknown>): TedContractNotice {
   const publicationDate = firstString(raw['publication-date']);
+  const deadlines = dedupeNonEmpty(asStringArray(raw['deadline-receipt-tender-date-lot']));
+  const deadlineIsos = dedupeNonEmpty(
+    deadlines.map((d) => tedDeadlineToIso(d)).filter((d): d is string => !!d),
+  ).sort();
+  const latestDeadlineIso = deadlineIsos.length ? deadlineIsos[deadlineIsos.length - 1] : undefined;
+
+  const totalValue = firstNumber(raw['total-value']);
+  const totalValueCurrency = firstString(raw['total-value-cur']);
+  const noticeTitle = firstString(raw['notice-title']);
+  const lotTitles = dedupeNonEmpty(unpackMultilang(raw['title-lot']));
+  const lotDescriptions = dedupeNonEmpty(unpackMultilang(raw['description-lot']));
+  const buyerCities = dedupeNonEmpty(unpackMultilang(raw['buyer-city']));
+  const buyerInternetAddresses = dedupeNonEmpty(asStringArray(raw['buyer-internet-address']));
+  const buyerEmails = dedupeNonEmpty(asStringArray(raw['buyer-email']));
+
   return {
     publicationNumber: firstString(raw['publication-number']),
     publicationDate,
     publicationDateIso: tedDateToIso(publicationDate),
     noticeType: firstString(raw['notice-type']),
     cpvCodes: asStringArray(raw['classification-cpv']),
+    ...(totalValue !== undefined ? { totalValue } : {}),
+    ...(totalValueCurrency ? { totalValueCurrency } : {}),
+    ...(noticeTitle ? { noticeTitle } : {}),
+    ...(lotTitles.length ? { lotTitles } : {}),
+    ...(lotDescriptions.length ? { lotDescriptions } : {}),
     buyerNames: unpackMultilang(raw['buyer-name']),
     buyerCountries: asStringArray(raw['buyer-country']),
-    deadlines: asStringArray(raw['deadline-receipt-tender-date-lot']),
+    ...(buyerCities.length ? { buyerCities } : {}),
+    ...(buyerInternetAddresses.length ? { buyerInternetAddresses } : {}),
+    ...(buyerEmails.length ? { buyerEmails } : {}),
+    deadlines,
+    ...(deadlineIsos.length ? { deadlineIsos } : {}),
+    ...(latestDeadlineIso ? { latestDeadlineIso } : {}),
   };
 }
 
@@ -249,13 +401,13 @@ async function fetchNoticesRaw(
   return out;
 }
 
-/** 拉中标公告（award notice，winner-* 揭示供应商）。网络失败向上抛，由 provider fail-safe。 */
+/** 拉中标公告（award notice，winner-* 揭示中标商）。网络失败向上抛，由 provider fail-safe。 */
 export async function searchAwardNotices(
   params: SearchAwardParams,
   beforeRequest?: () => Promise<void>,
 ): Promise<TedAwardNotice[]> {
-  const scope = params.scope ?? 'ACTIVE';
-  const limit = Math.min(params.limit ?? MAX_LIMIT, MAX_LIMIT);
+  const scope = params.scope ?? (params.publicationNumber ? 'ALL' : 'ACTIVE');
+  const limit = Math.min(params.limit ?? (params.publicationNumber ? 2 : MAX_LIMIT), MAX_LIMIT);
   const raw = await fetchNoticesRaw(
     buildAwardQuery(params),
     AWARD_FIELDS,
@@ -267,7 +419,7 @@ export async function searchAwardNotices(
   return raw.map(mapAwardNotice);
 }
 
-/** Native discovery reads one bounded page of award organization fields. */
+/** Native discovery reads one bounded page of award notice fields. */
 export async function searchAwardNoticesNative(
   params: SearchAwardParams,
   dispatch: DiscoverySourceDispatch,
@@ -276,22 +428,38 @@ export async function searchAwardNoticesNative(
   const limit = Math.min(params.limit ?? MAX_LIMIT, params.maxRecords ?? MAX_LIMIT, TED_NATIVE_AWARD_LIMIT);
   const sinceDays = params.sinceDays ?? 30;
   const scope = params.scope ?? 'ACTIVE';
-  if (!Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(sinceDays) || sinceDays < 1 ||
-      !params.cpvCodes.length || params.cpvCodes.length > 64 ||
-      params.cpvCodes.some((code) => !/^\d{1,8}\*?$/u.test(code)) ||
-      (params.buyerCountries ?? []).some((code) => !/^[a-z]{3}$/iu.test(code)) ||
-      (params.noticeType !== undefined && params.noticeType !== 'can-standard') ||
-      (scope !== 'ALL' && scope !== 'ACTIVE' && scope !== 'LATEST')) {
+  if (
+    !Number.isSafeInteger(limit) ||
+    limit < 1 ||
+    !Number.isSafeInteger(sinceDays) ||
+    sinceDays < 1 ||
+    !params.cpvCodes?.length ||
+    params.cpvCodes.length > 64 ||
+    params.cpvCodes.some((code) => !/^\d{1,8}\*?$/u.test(code)) ||
+    (params.buyerCountries ?? []).some((code) => !/^[a-z]{3}$/iu.test(code)) ||
+    (params.noticeType !== undefined && params.noticeType !== 'can-standard') ||
+    (scope !== 'ALL' && scope !== 'ACTIVE' && scope !== 'LATEST')
+  ) {
     throw new Error('TED_NATIVE_QUERY_INVALID');
   }
-  const json = await requestDiscoverySourceJson<TedSearchResponse>(OFFICIAL_SEARCH_URL, {
-    source: 'TED', method: 'POST', timeoutMs: TED_NATIVE_TIMEOUT_MS,
-    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({
-      query: buildAwardQuery(params), fields: AWARD_FIELDS, limit, scope, paginationMode: 'ITERATION',
-      ...(scope === 'ALL' ? { onlyLatestVersions: true } : {}),
-    }),
-  }, dispatch);
+  const json = await requestDiscoverySourceJson<TedSearchResponse>(
+    OFFICIAL_SEARCH_URL,
+    {
+      source: 'TED',
+      method: 'POST',
+      timeoutMs: TED_NATIVE_TIMEOUT_MS,
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        query: buildAwardQuery(params),
+        fields: AWARD_FIELDS,
+        limit,
+        scope,
+        paginationMode: 'ITERATION',
+        ...(scope === 'ALL' ? { onlyLatestVersions: true } : {}),
+      }),
+    },
+    dispatch,
+  );
   if (!Array.isArray(json.notices) || json.notices.length > limit) throw new Error('TED_NATIVE_RESPONSE_INVALID');
   return json.notices.map((notice) => mapAwardNotice(notice as Record<string, unknown>));
 }
@@ -349,7 +517,7 @@ async function tedFetch(
       }
       return res;
     } catch (err) {
-      lastErr = err; // 网络/超时：退避后重试
+      lastErr = err;
       if (attempt === MAX_RETRIES) throw err;
       await sleep(backoff(attempt));
     }
@@ -369,7 +537,7 @@ function asStringArray(v: unknown): string[] {
   return [];
 }
 
-/** 多语言对象 `{lang: string[]}` → eng 优先解包；plain 数组/标量原样成数组。 */
+/** 多语言对象 `{lang: string[] | string}` → eng 优先解包；plain 数组/标量原样成数组。 */
 function unpackMultilang(v: unknown): string[] {
   if (v == null) return [];
   if (Array.isArray(v) || typeof v === 'string') return asStringArray(v);
@@ -386,7 +554,33 @@ function unpackMultilang(v: unknown): string[] {
 /** 标量字段取首值（多语言对象取 eng 优先首项）。 */
 function firstString(v: unknown): string | undefined {
   const arr = typeof v === 'object' && v !== null && !Array.isArray(v) ? unpackMultilang(v) : asStringArray(v);
-  return arr[0];
+  const val = arr[0]?.trim();
+  return val || undefined;
+}
+
+/** 数值字段取首个有限非负数（支持 number / string / 数组包装）。 */
+function firstNumber(v: unknown): number | undefined {
+  const candidates = Array.isArray(v) ? v : [v];
+  for (const item of candidates) {
+    if (typeof item === 'number' && Number.isFinite(item) && item >= 0) return item;
+    if (typeof item === 'string' && item.trim()) {
+      const parsed = Number(item.trim());
+      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    }
+  }
+  return undefined;
+}
+
+function dedupeNonEmpty(values: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const v of values) {
+    const trimmed = v.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
 }
 
 function backoff(attempt: number): number {

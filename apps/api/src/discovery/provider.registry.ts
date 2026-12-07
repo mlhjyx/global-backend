@@ -114,12 +114,14 @@ export class DiscoveryProviderRegistry {
     this.discovery.push(new OsmDiscoveryProvider({ broker }));
     // 展会参展商（逐站/逐平台模板，经 tradefair.algolia 工具拿结构化名录）——不依赖 gateway。
     this.discovery.push(new TradeFairDiscoveryProvider({ broker }));
-    // TED 中标发现（欧盟采购官方 API，零鉴权，归 public_intelligence 类）——不依赖 gateway。
-    // 无 CPV 过滤时 fail-safe 返回空，故对普通 public_intelligence 查询零负担。
-    this.discovery.push(new TedDiscoveryProvider({ broker }));
-    // openFDA 器械注册发现（美国 FDA 官方 API，零鉴权、CC0，归 public_intelligence 类）——不依赖 gateway。
-    // 无 product code 过滤时 fail-safe 返回空，故对普通 public_intelligence 查询零负担。
-    this.discovery.push(new OpenFdaDiscoveryProvider({ broker }));
+    // TED 中标发现 + 采购方联系方式（欧盟采购官方 API，零鉴权，归 public_intelligence 类）——不依赖 gateway。
+    // 公司发现无 CPV 过滤时 fail-safe 返回空；联系人发现无 ted.publication_number 时零出网短路。
+    const ted = new TedDiscoveryProvider({ broker });
+    this.discovery.push(ted);
+    // openFDA 器械注册发现 + 官方联络人（美国 FDA 官方 API，零鉴权、CC0，归 public_intelligence 类）——不依赖 gateway。
+    // 公司发现无 product code 过滤时 fail-safe 返回空；联系人发现无 fda.registration_number 时零出网短路。
+    const openfda = new OpenFdaDiscoveryProvider({ broker });
+    this.discovery.push(openfda);
     // OpenCorporates 公司注册库发现（获客 vNext W4 · P0 第一源；聚合各国官方注册库，需 API 订阅）。
     // OPENCORPORATES_PROVIDER=on 才生效（默认 off 时 fail-safe 返回有效空血缘）；
     // data_provider 默认 DISABLED 是第二道 kill switch；源合规矩阵 sourceKey='opencorporates'
@@ -187,6 +189,9 @@ export class DiscoveryProviderRegistry {
     // 不依赖 gateway（结构化 API，无 LLM）；FR 门外/无 broker 时 fail-safe 返空（天然 no-op）。
     // dirigeant 无 person id → 走 resolvePersonIdentity Tier 2/3 归一名并（同 EPO，非 Tier 0）。
     this.contacts.push(new InpiRneContactProvider({ broker }));
+    // TED 采购方公开邮箱与 openFDA 企业内部官方联络人（仅对已物化带对应编号的公司精准回查，其余公司零出网短路）。
+    this.contacts.push(openfda);
+    this.contacts.push(ted);
     // 富集源（对已归一公司补结构化事实）——互补并跑，均为零成本开放官方 API：
     //  wikidata = 商业事实（行业/产品/财务/官网）；gleif = 法律身份（LEI/法人形式/母子关系）；
     //  vies = 欧盟官方免费 VIES 税号核验（仅法人 VAT 身份，回执与入库剥离街道地址）。
@@ -368,7 +373,7 @@ export class DiscoveryProviderRegistry {
           personalData: true,
           allowedPurpose: ['discovery', 'enrichment', 'intent'],
           retentionDays: 365,
-          notes: 'TED v3 官方 Search API（零鉴权）。绿事实 CC BY 4.0 署名义务；具名联系人 🔴 隔离。intent=招标 TENDER_PUBLISHED 投影用途。',
+          notes: 'TED v3 官方 Search API（零鉴权）。CC BY 4.0 署名义务；采集招标与中标扩展属性（Raw 侧默认开关关闭，待 F1 放开白名单），采购方公开邮箱按性质分流写入联系人层或公司渠道（source_type=tender），不包含 TED v3 不支持的 winner-email/winner-telephone。intent=招标 TENDER_PUBLISHED 投影用途。',
         },
       });
     }
@@ -401,7 +406,7 @@ export class DiscoveryProviderRegistry {
           personalData: true,
           allowedPurpose: ['discovery', 'enrichment', 'intent'],
           retentionDays: 365,
-          notes: 'openFDA（api.fda.gov）官方开放数据 API（零鉴权）。CC0 公共领域可商用（署名非义务）；「注册≠核准」文案红线；具名 us_agent/contact 🔴 隔离；MAUDE/FAERS 不摄入。intent=510k FDA_CLEARANCE 投影用途。',
+          notes: 'openFDA（api.fda.gov）官方开放数据 API（零鉴权）。CC0 公共领域可商用（署名非义务）；「注册≠核准」文案红线；采集 owner_operator.official_correspondent 写入联系人层（source_type=regulatory），严格排除第三方代办 us_agent 及外部机构 subaccount_company_name；510(k) third_party_flag 表示第三方审评而非顾问代办，不采集 510(k) contact；MAUDE/FAERS 不摄入。intent=510k FDA_CLEARANCE 投影用途。',
         },
       });
     }

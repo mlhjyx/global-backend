@@ -1,18 +1,17 @@
 /**
  * openFDA（api.fda.gov）—— 美国 FDA 官方开放数据 API，零鉴权 REST 客户端。
- * 器械注册目录 `device/registrationlisting` = 在美注册的制造商/进口商 → 可解析的活跃公司名单。
+ * 器械注册目录 `device/registrationlisting` = 在美注册的制造商/品牌委托方/进口商；
+ * `device/510k` = 器械上市前清关记录。
  *
- * 契约据 docs/backend/openfda-provider-spec.md §1（2026-07-08 活体实测 + 对抗核实）：
- *  - `GET https://api.fda.gov/device/registrationlisting.json?search=<field>:<value>&limit=N&skip=M`。
- *  - **无 `fields` 投影**（不同于 TED）——响应是全字段记录，消费方自取。
- *  - 分页：`limit≤1000`、`skip≤25000`（超返错）；深翻用 `search_after` 游标（本 P1 只做有界样本，不深翻）。
- *  - 0 命中 → `{"error":{"code":"NOT_FOUND"}}`（无 `results`）——消费方必判 error。
- *  - `meta.results.total` = 命中总数（sizing）。限流：无 key 240/min+1000/天，免费 key 240/min+120k/天 → 429 退避。
- *  - `openfda` 谐调块**精确匹配、失败即整块缺失** → 缺块/缺字段当 null。
- *
- * 合规（spec §3）：CC0 公共领域（**署名非义务**，与 TED 强制 CC BY 不同）；establishment 法人事实 🟢。
- * 本客户端**绝不提取** `registration.us_agent` / `contact` 等 🔴 具名个人字段（GDPR，走隔离路径）。
- * 「注册/收录 ≠ FDA 核准」——记录只承载自报事实，绝不标「FDA 认证/批准」（§3.3.2 文案红线）。
+ * 合规与口径（2026-12-07 负责人决定及 FDA 字段字典核验）：
+ *  - CC0 公共领域（署名非义务）；
+ *  - 读取 `owner_operator.official_correspondent`（姓名与电话；实测接口无 title 字段）写入联系人层（source_type='regulatory'）；
+ *  - **严格排除 `registration.us_agent`** 以及 `subaccount_company_name` 明显属于第三方代理机构的联络人（数据质量红线）；
+ *  - 510(k) 的 `third_party_flag` 经 FDA 官方文档与实测核验表示「是否经 Accredited Persons 第三方审评」，
+ *    并非「是否由第三方顾问代办」，因此本模块不把 510(k) `contact` 作为企业内部联系人采集；
+ *  - 补读 `k_number`、`reg_expiry_date_year`、`proprietary_name`、街道地址（`address_line_1`/`address_line_2`）与邮编，
+ *    并输出 `Specification Developer`（品牌委托代工方）与 `initial_importer` 等企业角色属性；
+ *  - 「注册/收录 ≠ FDA 核准」文案红线保持不变。
  */
 
 const BASE_URL = process.env.OPENFDA_API_URL ?? 'https://api.fda.gov';
@@ -21,11 +20,10 @@ const MAX_LIMIT = 1000; // 每调硬上限
 const MAX_SKIP = 25_000; // skip 上限（超返 "Skip value must 25000 or less."）
 const THROTTLE_MS = 300; // 自限（240/min ≈ 4/s，留余量）
 const MAX_RETRIES = 2; // 429/5xx/网络抖动退避
-const MAX_PAGES = 30; // 有界样本安全阀（绝不 grind 32 万全量——那是 Schedule 增量的活）
-// CC0 1.0：公共领域，可商用、**署名非义务**（展示可附，非 license 强制）。
+const MAX_PAGES = 30; // 有界样本安全阀
 export const OPENFDA_LICENSE = 'CC0-1.0';
 export const OPENFDA_ATTRIBUTION = 'Source: openFDA (U.S. FDA), public domain (CC0 1.0)';
-// 🔴 文案红线：注册≠核准。绿事实记录统一附此免责，绝不呈现为 FDA 认证/背书。
+// 文案红线：注册≠核准。绿事实记录统一附此免责，绝不呈现为 FDA 认证/背书。
 export const FDA_REGISTRATION_DISCLAIMER = '已在 FDA 注册/清关（自报事实，非 FDA 核准/认证/背书）';
 
 /** device/classification `openfda` 谐调块（分类便利富集；缺块当 null）。 */
@@ -36,7 +34,32 @@ export interface OpenFdaDeviceFacts {
   regulationNumber?: string;
 }
 
-/** 一条 registrationlisting 记录 → 归一 establishment（🟢 法人事实，无具名个人）。 */
+/**
+ * openFDA `registration.owner_operator.official_correspondent`（企业内部官方联络人）。
+ * 实测对象仅含 first_name / middle_initial / last_name / phone_number / subaccount_company_name，
+ * 不含职位字段（下游写联系人层时统一标 `'FDA Official Correspondent'`）。
+ * 严禁将 `registration.us_agent` 混入本结构。
+ */
+export interface OpenFdaOfficialCorrespondent {
+  firstName?: string;
+  middleInitial?: string;
+  lastName?: string;
+  fullName: string;
+  phoneNumber?: string;
+  subaccountCompanyName?: string;
+}
+
+/** 归一化的医疗器械企业角色标签（用于识别 Specification Developer 品牌代工买家与美国首次进口商等）。 */
+export type OpenFdaCompanyRole =
+  | 'specification_developer'
+  | 'initial_importer'
+  | 'manufacturer'
+  | 'contract_manufacturer'
+  | 'contract_sterilizer'
+  | 'repackager_relabeler'
+  | 'exporter';
+
+/** 一条 registrationlisting 记录 → 归一 establishment（含新增企业字段与内部官方联络人，严格排除 us_agent）。 */
 export interface OpenFdaEstablishment {
   registrationNumber?: string; // FDA 分配（全局唯一）→ 身份主键
   feiNumber?: string;
@@ -44,31 +67,48 @@ export interface OpenFdaEstablishment {
   country?: string; // ISO alpha-2（registration.iso_country_code）
   city?: string;
   stateCode?: string;
+  addressLine1?: string;
+  addressLine2?: string;
+  postalCode?: string; // registration.zip_code（美国）或 registration.postal_code（境外）
   statusCode?: string;
-  /** 贸易角色（顶层 establishment_type[]，活枚举以数据为准）。 */
+  /** 注册续费有效年份（registration.reg_expiry_date_year，如 "2026" / "2027"）。 */
+  regExpiryDateYear?: string;
+  /** 顶层 k_number（直连 510(k) 批件的硬关联键；空串视为缺失）。 */
+  kNumber?: string;
+  /** 商业品牌名列表（顶层 proprietary_name[]）。 */
+  proprietaryNames?: string[];
+  /** 贸易角色原文（顶层 establishment_type[]）。 */
   establishmentTypes: string[];
-  /** §8.1：美国进口商 = `registration.initial_importer_flag:'Y'`（**非** establishment_type:Importer）。 */
+  /** 归一化后的企业角色（如 'specification_developer' / 'initial_importer' / 'manufacturer'）。 */
+  companyRoles?: OpenFdaCompanyRole[];
+  /** 是否为「Specification Developer」（自己不生产、委托外部 OEM 代工的品牌商）。 */
+  isSpecificationDeveloper?: boolean;
+  /** §8.1：美国进口商 = `registration.initial_importer_flag:'Y'`。 */
   initialImporter: boolean;
   /** 该 establishment 名下产品的 product code（去重）。 */
   productCodes: string[];
-  /** 分类事实：优先取**匹配 ICP 搜索码**的产品（否则首个带谐调块的产品；缺块当 null）。 */
+  /** 分类事实：优先取匹配 ICP 搜索码的产品（否则首个带谐调块的产品；缺块当 null）。 */
   deviceFacts?: OpenFdaDeviceFacts;
-  /** 全部产品谐调块里的 device_name（去重）——喂 fit 门可读设备描述（比不透明 3 字母码有用）。 */
+  /** 全部产品谐调块里的 device_name（去重）。 */
   deviceNames: string[];
-  /** products[].owner_operator_number（🟢 非个人法人 id，跨设施归同一 firm 用；不含 owner_operator 具名个人）。 */
+  /** products[].owner_operator_number（非个人法人 id）。 */
   ownerOperatorNumbers: string[];
   /** 记录里最早的 product created_date（YYYY-MM-DD，若有）。 */
   createdDate?: string;
+  /** 企业内部官方联络人（owner_operator.official_correspondent）；绝不含 us_agent。 */
+  officialCorrespondent?: OpenFdaOfficialCorrespondent;
 }
 
 export interface RegistrationSearchParams {
-  /** product code 集（3 字母码），至少一个——绝不裸拉全库。 */
-  productCodes: string[];
+  /** product code 集（3 字母码）；按产品发现时至少一个 —— 绝不裸拉全库。 */
+  productCodes?: string[];
+  /** 单条注册记录精确查询键（registration.registration_number）；与 `productCodes` 二选一。 */
+  registrationNumber?: string;
   /** establishment 所在国 ISO-2（如 'CN'/'US'）；空则不加。 */
   isoCountry?: string;
-  /** 只要美国进口商（initial_importer_flag:Y）——出海卖家最想要的渠道侧。 */
+  /** 只要美国进口商（initial_importer_flag:Y）。 */
   importerOnly?: boolean;
-  /** 贸易角色过滤（establishment_type，可选，活枚举）。 */
+  /** 贸易角色过滤（establishment_type，可选）。 */
   establishmentTypes?: string[];
   limit?: number; // ≤1000
   maxRecords?: number; // 跨页累计上限（有界样本）
@@ -76,10 +116,18 @@ export interface RegistrationSearchParams {
 
 /** search 子句 AND 拼接（`field:value AND field:value`）。 */
 export function buildRegistrationSearch(p: RegistrationSearchParams): string {
-  if (!p.productCodes.length) {
-    throw new Error('buildRegistrationSearch: productCodes required (openFDA 发现必须带产品码，绝不裸拉全库)');
+  const regNo = p.registrationNumber?.trim();
+  if (!regNo && !p.productCodes?.length) {
+    throw new Error('buildRegistrationSearch: productCodes or registrationNumber required (openFDA 发现必须带产品码或注册号，绝不裸拉全库)');
   }
-  const clauses: string[] = [orClause('products.product_code', p.productCodes)];
+  const clauses: string[] = [];
+  if (regNo) {
+    if (!/^\d{1,32}$/u.test(regNo)) {
+      throw new Error('buildRegistrationSearch: invalid registrationNumber');
+    }
+    clauses.push(`registration.registration_number:${regNo}`);
+  }
+  if (p.productCodes?.length) clauses.push(orClause('products.product_code', p.productCodes));
   if (p.isoCountry) clauses.push(`registration.iso_country_code:${p.isoCountry.toUpperCase()}`);
   if (p.importerOnly) clauses.push('registration.initial_importer_flag:Y');
   if (p.establishmentTypes?.length) clauses.push(orClause('establishment_type', p.establishmentTypes));
@@ -92,10 +140,124 @@ function orClause(field: string, values: string[]): string {
   return parts.length === 1 ? parts[0] : `(${parts.join(' OR ')})`;
 }
 
+/** 从 `establishment_type[]` 与 `initial_importer_flag` 归纳结构化企业角色。 */
+export function deriveOpenFdaCompanyRoles(
+  establishmentTypes: readonly string[],
+  initialImporter: boolean,
+): OpenFdaCompanyRole[] {
+  const roles = new Set<OpenFdaCompanyRole>();
+  if (initialImporter) roles.add('initial_importer');
+  for (const raw of establishmentTypes) {
+    const t = raw.trim();
+    if (!t) continue;
+    if (/specification\s*developer|develop\s+specifications/iu.test(t)) {
+      roles.add('specification_developer');
+    }
+    if (/initial\s*importer/iu.test(t)) {
+      roles.add('initial_importer');
+    }
+    if (/contract\s+manufacturer/iu.test(t)) {
+      roles.add('contract_manufacturer');
+    } else if (/manufacture\s+medical\s+device/iu.test(t)) {
+      roles.add('manufacturer');
+    }
+    if (/contract\s+sterilizer|sterilize\s+medical\s+device/iu.test(t)) {
+      roles.add('contract_sterilizer');
+    }
+    if (/repackag|relabel/iu.test(t)) {
+      roles.add('repackager_relabeler');
+    }
+    if (/export\s+device/iu.test(t)) {
+      roles.add('exporter');
+    }
+  }
+  return [...roles];
+}
+
+const LEGAL_SUFFIX_WORDS = new Set([
+  'inc', 'incorporated', 'llc', 'ltd', 'limited', 'corp', 'corporation', 'co', 'company',
+  'gmbh', 'mbh', 'ag', 'se', 'sa', 'sas', 'sarl', 'bv', 'nv', 'srl', 'spa', 'kg', 'ohg',
+  'lp', 'llp', 'plc', 'pty', 'pvt', 'the', 'of', 'and',
+]);
+
+function normalizeOrgTokens(raw: string): string[] {
+  return raw
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim()
+    .split(/\s+/u)
+    .filter((token) => token.length > 0 && !LEGAL_SUFFIX_WORDS.has(token));
+}
+
+/**
+ * 判断 `official_correspondent.subaccount_company_name` 是否与注册主体（或母公司名）一致。
+ * 若 subaccount 非空且与主体名无实质词项重叠（典型为第三方法规代办/咨询机构），则按第三方代理排除（S5）。
+ */
+export function subaccountMatchesEstablishment(
+  subaccountCompanyName: string | undefined,
+  establishmentName: string,
+  ownerOperatorFirmName?: string,
+): boolean {
+  const sub = subaccountCompanyName?.trim();
+  if (!sub) return true;
+  const subTokens = normalizeOrgTokens(sub);
+  if (!subTokens.length) return true;
+  const candidates = [establishmentName, ownerOperatorFirmName].filter(isNonEmpty);
+  for (const candidate of candidates) {
+    const targetTokens = normalizeOrgTokens(candidate);
+    if (!targetTokens.length) continue;
+    const subJoined = subTokens.join(' ');
+    const targetJoined = targetTokens.join(' ');
+    if (subJoined === targetJoined) return true;
+    if (subJoined.length >= 4 && targetJoined.includes(subJoined)) return true;
+    if (targetJoined.length >= 4 && subJoined.includes(targetJoined)) return true;
+    const targetSet = new Set(targetTokens);
+    const shared = subTokens.filter((t) => targetSet.has(t));
+    if (shared.length > 0 && (subTokens[0] === targetTokens[0] || shared.length / Math.min(subTokens.length, targetTokens.length) >= 0.5)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function extractOfficialCorrespondent(
+  reg: Record<string, unknown>,
+  establishmentName: string,
+): OpenFdaOfficialCorrespondent | undefined {
+  // 严格只读 registration.owner_operator.official_correspondent，绝不读取 registration.us_agent。
+  const ownerOp = asObject(reg['owner_operator']);
+  const ownerOpFirmName = nonEmptyStr(ownerOp['firm_name']);
+  const corr = asObject(ownerOp['official_correspondent']);
+  if (!Object.keys(corr).length) return undefined;
+
+  const firstName = nonEmptyStr(corr['first_name']);
+  const middleInitial = nonEmptyStr(corr['middle_initial']);
+  const lastName = nonEmptyStr(corr['last_name']);
+  const fullName = [firstName, middleInitial, lastName].filter(isNonEmpty).join(' ').replace(/\s+/gu, ' ').trim();
+  if (!fullName) return undefined;
+
+  const subaccountCompanyName = nonEmptyStr(corr['subaccount_company_name']);
+  if (!subaccountMatchesEstablishment(subaccountCompanyName, establishmentName, ownerOpFirmName)) {
+    return undefined;
+  }
+
+  const phoneNumber = nonEmptyStr(corr['phone_number']);
+  return {
+    ...(firstName ? { firstName } : {}),
+    ...(middleInitial ? { middleInitial } : {}),
+    ...(lastName ? { lastName } : {}),
+    fullName,
+    ...(phoneNumber ? { phoneNumber } : {}),
+    ...(subaccountCompanyName ? { subaccountCompanyName } : {}),
+  };
+}
+
 /**
  * 一条原始 registrationlisting 记录 → 归一 establishment。
- * 🔴 **绝不提取** `registration.us_agent` / `contact`（具名个人，GDPR）——绿事实只取法人字段。
- * `openfda` 谐调块缺块/缺字段当 null（谐调精确匹配失败即整块缺失）。
+ * 读取企业属性（含 k_number / reg_expiry_date_year / proprietary_name / 街道邮编 / 角色）
+ * 及企业内部官方联络人 `owner_operator.official_correspondent`；
+ * **绝不读取 `registration.us_agent`**（第三方挂靠代理）。
  */
 export function mapRegistration(
   raw: Record<string, unknown>,
@@ -103,7 +265,7 @@ export function mapRegistration(
 ): OpenFdaEstablishment | null {
   const reg = asObject(raw['registration']);
   const name = str(reg['name'])?.trim();
-  if (!name) return null; // 无法人名 → 跳过（主解析键缺失，不臆造）
+  if (!name) return null;
 
   const products = asArray(raw['products']).map(asObject);
   const productCodes = dedupe(products.map((p) => str(p['product_code'])).filter(isNonEmpty));
@@ -111,27 +273,49 @@ export function mapRegistration(
     .map((p) => str(p['created_date']))
     .filter(isNonEmpty)
     .sort();
-  // 分类事实取**匹配 ICP 搜索码**的产品（openFDA 返回该 establishment 全部产品、顺序不定；
-  // 只看 products[0] 会取到无关设备的专科 → 误导 fit 门）。无匹配退首个带谐调块的产品。
   const deviceFacts = pickDeviceFacts(products, preferProductCodes);
   const deviceNames = dedupe(products.map((p) => first(asObject(p['openfda'])['device_name'])).filter(isNonEmpty));
   const ownerOperatorNumbers = dedupe(products.map((p) => str(p['owner_operator_number'])).filter(isNonEmpty));
 
+  const establishmentTypes = dedupe(asArray(raw['establishment_type']).map((v) => String(v ?? '').trim()).filter(isNonEmpty));
+  const initialImporter = str(reg['initial_importer_flag'])?.trim().toUpperCase() === 'Y';
+  const companyRoles = deriveOpenFdaCompanyRoles(establishmentTypes, initialImporter);
+  const isSpecificationDeveloper = companyRoles.includes('specification_developer');
+
+  const kNumber = nonEmptyStr(raw['k_number']);
+  const proprietaryNames = dedupe(
+    asArray(raw['proprietary_name']).map((v) => String(v ?? '').trim()).filter(isNonEmpty),
+  );
+  const regExpiryDateYear = nonEmptyStr(reg['reg_expiry_date_year']);
+  const addressLine1 = nonEmptyStr(reg['address_line_1']);
+  const addressLine2 = nonEmptyStr(reg['address_line_2']);
+  const postalCode = nonEmptyStr(reg['zip_code']) ?? nonEmptyStr(reg['postal_code']);
+  const officialCorrespondent = extractOfficialCorrespondent(reg, name);
+
   return {
-    registrationNumber: str(reg['registration_number']),
-    feiNumber: str(reg['fei_number']),
+    registrationNumber: nonEmptyStr(reg['registration_number']),
+    feiNumber: nonEmptyStr(reg['fei_number']),
     name,
-    country: str(reg['iso_country_code'])?.toUpperCase(),
-    city: str(reg['city']),
-    stateCode: str(reg['state_code']),
-    statusCode: str(reg['status_code']),
-    establishmentTypes: asArray(raw['establishment_type']).map(String).filter(isNonEmpty),
-    initialImporter: str(reg['initial_importer_flag'])?.toUpperCase() === 'Y',
+    country: nonEmptyStr(reg['iso_country_code'])?.toUpperCase(),
+    city: nonEmptyStr(reg['city']),
+    stateCode: nonEmptyStr(reg['state_code']),
+    ...(addressLine1 ? { addressLine1 } : {}),
+    ...(addressLine2 ? { addressLine2 } : {}),
+    ...(postalCode ? { postalCode } : {}),
+    statusCode: nonEmptyStr(reg['status_code']),
+    ...(regExpiryDateYear ? { regExpiryDateYear } : {}),
+    ...(kNumber ? { kNumber } : {}),
+    ...(proprietaryNames.length ? { proprietaryNames } : {}),
+    establishmentTypes,
+    ...(companyRoles.length ? { companyRoles } : {}),
+    ...(isSpecificationDeveloper ? { isSpecificationDeveloper: true } : {}),
+    initialImporter,
     productCodes,
     deviceFacts,
     deviceNames,
     ownerOperatorNumbers,
     createdDate: createdDates[0],
+    ...(officialCorrespondent ? { officialCorrespondent } : {}),
   };
 }
 
@@ -156,7 +340,7 @@ function unpackDeviceFacts(openfda: Record<string, unknown>): OpenFdaDeviceFacts
     medicalSpecialtyDescription: first(openfda['medical_specialty_description']),
     regulationNumber: first(openfda['regulation_number']),
   };
-  return Object.values(facts).some((v) => v != null) ? facts : undefined; // 整块缺失 → undefined
+  return Object.values(facts).some((v) => v != null) ? facts : undefined;
 }
 
 /** 拉器械注册（有界样本分页）。网络/错误向上抛，由 provider fail-safe。0 命中返 []（判 error.NOT_FOUND）。 */
@@ -170,16 +354,16 @@ export async function searchRegistrations(
   const out: OpenFdaEstablishment[] = [];
   for (let page = 0; page < MAX_PAGES && out.length < maxRecords; page++) {
     const skip = page * limit;
-    if (skip > MAX_SKIP) break; // 深翻超限 → 停（P1 不做 search_after）
+    if (skip > MAX_SKIP) break;
     const json = await openFdaGet('/device/registrationlisting.json', { search, limit, skip }, 30_000, beforeRequest);
-    if (json.error) break; // NOT_FOUND / 其它 → 视作无更多结果
+    if (json.error) break;
     const results = Array.isArray(json.results) ? json.results : [];
     for (const r of results) {
-      const est = mapRegistration(r as Record<string, unknown>, params.productCodes); // 分类事实优先取搜索命中的产品
+      const est = mapRegistration(r as Record<string, unknown>, params.productCodes);
       if (est) out.push(est);
       if (out.length >= maxRecords) break;
     }
-    if (results.length < limit) break; // 最后一页
+    if (results.length < limit) break;
     await sleep(THROTTLE_MS);
   }
   return out;
@@ -201,72 +385,54 @@ export async function countField(
     .filter((r) => r.term);
 }
 
-// ═══════════════ 510(k) 清关（device/510k）—— 具名申请人 + decision_date = 新品/时机 intent ═══════════════
-// 契约据 spec §2.2/§8.5/§8.6（2026-07-09 活体实测）：`device/510k.json?search=product_code:X AND
-// country_code:CN AND decision_date:[FROM TO TO]`。字段 `applicant`/`k_number`/`decision_date`/`decision_code`/
-// `device_name` = 🟢 绿事实；`contact`/地址明细里的自然人 = 🔴（绝不提取）。`openfda` 谐调块**顶层**（不同于
-// registrationlisting 的 products 作用域）。
+// ═══════════════ 510(k) 清关（device/510k）—— 具名申请人 + decision_date + 自申报联系人 ═══════════════
 
 /**
- * FDA 日期归一到 ISO 日期 'YYYY-MM-DD'（spec §8.6 / §8.5 gotcha #5）：`decision_date` 实测多为 'YYYY-MM-DD'，
- * 但其它字段/端点有紧凑 'YYYYMMDD' —— scoring.ts 的 `Date.parse` 对紧凑格式返 **NaN → intent 静默不得分**。
- * 统一转 'YYYY-MM-DD'（Date.parse 合法）；不可解析 / 合规格式但非法日期（'2024-13-40'）→ undefined
- * （调用方跳过，绝不写 NaN 的 `at`）。
+ * FDA 日期归一到 ISO 日期 'YYYY-MM-DD'。
  */
 export function fdaDateToIso(raw?: string): string | undefined {
   if (!raw) return undefined;
   const s = raw.trim();
   let iso: string | undefined;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) iso = s; // 已 ISO 日期
-  else if (/^\d{8}$/.test(s)) iso = `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`; // 紧凑 YYYYMMDD
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) iso = s;
+  else if (/^\d{8}$/.test(s)) iso = `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6, 8)}`;
   else if (s.includes('T')) {
     const d = s.slice(0, 10);
-    iso = /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : undefined; // ISO datetime → 取日期部
+    iso = /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : undefined;
   }
   if (!iso) return undefined;
-  return Number.isNaN(Date.parse(iso)) ? undefined : iso; // 兜住合规格式但非法日期（'2024-13-40'）
+  return Number.isNaN(Date.parse(iso)) ? undefined : iso;
 }
 
-// 只对**已清关**的 510(k) 投 FDA_CLEARANCE（spec §8.6 红线：NSE/被拒/撤回绝不投，否则给被拒公司误加分）。
-// 允许清单（**fail toward 不投影**——漏投=丢线索[安全]，误投 NSE=误加分[红线]）：
-//  · `SE*` 前缀 = Substantially Equivalent 家族（SESE/SESK/SESU/SESD/SESP/SEKD…；活 API 主体 SESE=171,902）；
-//    NSE（Not Substantially Equivalent）码以 'N' 前缀，天然排除。
-//  · 显式非 SE 前缀的等同变体（活 API decision_description 实测均 "Substantially Equivalent - …"）：SN/ST/PT/SI。
-//  · DENG = De Novo Granted（新颖低中风险器械上市授权）；DENN（denied）不在内。
 const CLEARED_DECISION_CODES: ReadonlySet<string> = new Set(['SN', 'ST', 'PT', 'SI', 'DENG']);
 
-/** decision_code 是否代表**正向清关/授权**（见 CLEARED_DECISION_CODES 注释）。空/未知 → false（不投影）。 */
+/** decision_code 是否代表正向清关/授权。空/未知 → false（不投影）。 */
 export function isClearedDecision(decisionCode?: string): boolean {
   if (!decisionCode) return false;
   const c = decisionCode.trim().toUpperCase();
-  if (c.startsWith('SE')) return true; // Substantially Equivalent 家族（NSE 是 N 前缀，天然排除）
+  if (c.startsWith('SE')) return true;
   return CLEARED_DECISION_CODES.has(c);
 }
 
-/** 一条 510(k) 清关记录 → 绿事实（🟢 法人 + 清关事实 + 分类块；无具名 contact/us_agent）。 */
+/** 一条 510(k) 清关记录（纯绿公司事实；不采集 510(k) contact，因为 third_party_flag 仅代表第三方审评而非是否由顾问代办）。 */
 export interface Fda510kClearance {
   kNumber?: string;
-  applicant: string; // 申请人法人名（🟢；个体户自然人边界在 projection 过滤）
-  country?: string; // country_code（alpha-2）
+  applicant: string;
+  country?: string;
   productCode?: string;
-  decisionDateIso?: string; // fdaDateToIso 归一（§8.6）
+  decisionDateIso?: string;
   decisionCode?: string;
-  deviceName?: string; // 申请人自报器械名（顶层 device_name）
-  deviceFacts?: OpenFdaDeviceFacts; // 顶层 openfda 谐调块（缺块当 null）
+  deviceName?: string;
+  deviceFacts?: OpenFdaDeviceFacts;
 }
 
 export interface Build510kParams {
-  productCodes: string[]; // 3 字母码，至少一个——绝不裸拉全库
-  countries?: string[]; // 申请人 country_code（alpha-2）
-  decisionDateFrom?: string; // ISO 'YYYY-MM-DD'
-  decisionDateTo?: string; // ISO 'YYYY-MM-DD'
+  productCodes: string[];
+  countries?: string[];
+  decisionDateFrom?: string;
+  decisionDateTo?: string;
 }
 
-/**
- * 510(k) search 子句 AND 拼接（**顶层** product_code/country_code，不同于 registrationlisting 的 products.*）。
- * decision_code 过滤**不进 query**（清关码集多变、且 openFDA 难表达 NOT NSE）→ 客户端 isClearedDecision 过滤。
- * 日期范围括号 `[FROM TO TO]`：openFDA 语法，URLSearchParams 编码 `[`→`%5B`（spec §2.2 认可，裸括号会空返）。
- */
 export function build510kSearch(p: Build510kParams): string {
   if (!p.productCodes.length) {
     throw new Error('build510kSearch: productCodes required (openFDA 510k 发现必须带产品码，绝不裸拉全库)');
@@ -280,41 +446,37 @@ export function build510kSearch(p: Build510kParams): string {
 }
 
 /**
- * 一条原始 510(k) 记录 → 归一 Fda510kClearance（绿事实）。
- * 🔴 **绝不提取** `contact`（具名个人）/ 地址明细里的自然人 —— 只取法人名 + 清关事实 + 分类块。
- * 无 `applicant`（法人名）→ null（主解析键缺失，不臆造）。
+ * 一条原始 510(k) 记录 → 归一 Fda510kClearance。
+ * 经 FDA 官方字典核验：`third_party_flag` 仅表示是否经 Accredited Persons 第三方审评，
+ * 无法区分 `contact` 是否为外部法规咨询顾问，因此本函数不读取 `contact`。
  */
 export function map510k(raw: Record<string, unknown>): Fda510kClearance | null {
   const applicant = str(raw['applicant'])?.trim();
   if (!applicant) return null;
-  const openfda = asObject(raw['openfda']); // 510k 谐调块在顶层（registrationlisting 在 products 下）
+  const openfda = asObject(raw['openfda']);
+
   return {
-    kNumber: str(raw['k_number']),
+    kNumber: nonEmptyStr(raw['k_number']),
     applicant,
-    country: str(raw['country_code'])?.toUpperCase(),
-    productCode: str(raw['product_code']),
+    country: nonEmptyStr(raw['country_code'])?.toUpperCase(),
+    productCode: nonEmptyStr(raw['product_code']),
     decisionDateIso: fdaDateToIso(str(raw['decision_date'])),
-    decisionCode: str(raw['decision_code']),
-    deviceName: str(raw['device_name']),
+    decisionCode: nonEmptyStr(raw['decision_code']),
+    deviceName: nonEmptyStr(raw['device_name']),
     deviceFacts: Object.keys(openfda).length ? unpackDeviceFacts(openfda) : undefined,
   };
 }
 
 export interface Search510kParams {
-  productCodes: string[]; // 必填
-  countries?: string[]; // 申请人 country_code（alpha-2）过滤
-  sinceDays?: number; // decision_date 窗口（默认 365；清关比招标稀，窗口更宽）
-  limit?: number; // ≤1000
-  maxRecords?: number; // 跨页累计上限（有界样本）
-  clearedOnly?: boolean; // 默认 true（只要正向清关，排除 NSE/denial/withdrawal）
-  now?: number; // 可注入时钟（测试确定性；默认 Date.now()）
+  productCodes: string[];
+  countries?: string[];
+  sinceDays?: number;
+  limit?: number;
+  maxRecords?: number;
+  clearedOnly?: boolean;
+  now?: number;
 }
 
-/**
- * 拉 510(k) 清关（有界样本分页）。decision_date 窗口 = [now-sinceDays, now]。
- * `clearedOnly`（默认 true）客户端过滤 isClearedDecision；无合法 decisionDateIso 的记录丢弃
- * （§8.6：无可靠时机信号）。网络/错误向上抛由 provider fail-safe；0 命中（error.NOT_FOUND）返 []。
- */
 export async function search510kClearances(
   params: Search510kParams,
   beforeRequest?: () => Promise<void>,
@@ -334,23 +496,23 @@ export async function search510kClearances(
     const skip = page * limit;
     if (skip > MAX_SKIP) break;
     const json = await openFdaGet('/device/510k.json', { search, limit, skip }, 30_000, beforeRequest);
-    if (json.error) break; // NOT_FOUND / 其它 → 无更多结果
+    if (json.error) break;
     const results = Array.isArray(json.results) ? json.results : [];
     for (const r of results) {
       const c = map510k(r as Record<string, unknown>);
-      if (!c || !c.decisionDateIso) continue; // 无法人名 / 无合法日期 → 跳过
-      if (clearedOnly && !isClearedDecision(c.decisionCode)) continue; // NSE/denial/withdrawal → 跳过
+      if (!c || !c.decisionDateIso) continue;
+      if (clearedOnly && !isClearedDecision(c.decisionCode)) continue;
       out.push(c);
       if (out.length >= maxRecords) break;
     }
-    if (results.length < limit) break; // 最后一页
+    if (results.length < limit) break;
     await sleep(THROTTLE_MS);
   }
   return out;
 }
 
 function isoDate(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 10); // YYYY-MM-DD
+  return new Date(ms).toISOString().slice(0, 10);
 }
 
 interface OpenFdaResponse {
@@ -359,7 +521,6 @@ interface OpenFdaResponse {
   error?: { code?: string; message?: string };
 }
 
-/** 带退避的 GET（api-umbrella 无限流头 → 429 感知 + 退避；其余错误状态原样解析交调用方判 error）。 */
 async function openFdaGet(
   path: string,
   params: Record<string, string | number>,
@@ -383,7 +544,6 @@ async function openFdaGet(
         await sleep(Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : backoff(attempt));
         continue;
       }
-      // 200 与 404(NOT_FOUND) 都是合法 JSON（404 带 error 体）；非 JSON/其它 → 抛。
       if (!res.ok && res.status !== 404) throw new Error(`openfda ${res.status}: ${(await res.text()).slice(0, 200)}`);
       return (await res.json()) as OpenFdaResponse;
     } catch (err) {
@@ -405,7 +565,10 @@ function asArray(v: unknown): unknown[] {
 function str(v: unknown): string | undefined {
   return typeof v === 'string' ? v : typeof v === 'number' ? String(v) : undefined;
 }
-/** 标量或数组取首个字符串（openfda 块字段常为单元素数组）。 */
+function nonEmptyStr(v: unknown): string | undefined {
+  const s = str(v)?.trim();
+  return s || undefined;
+}
 function first(v: unknown): string | undefined {
   if (Array.isArray(v)) return v.map(str).find(isNonEmpty);
   return str(v);
