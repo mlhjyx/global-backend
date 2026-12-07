@@ -25,6 +25,18 @@
       "expiresAt": "2027-01-31",
       "reason": "无 workspace_id 且无 RLS 的平台参考/账本表"
     },
+    "directory_discovery_topic_state": {
+      "class": "platform_table",
+      "owner": "backend-platform",
+      "expiresAt": "2027-01-31",
+      "reason": "平台级国家×行业主题名录探索冷却水位表（无 workspace_id，零 PII；app_user 仅 SELECT，仅平台 writer 可写）"
+    },
+    "discovered_directory_source": {
+      "class": "platform_table",
+      "owner": "backend-platform",
+      "expiresAt": "2027-01-31",
+      "reason": "平台级行业协会与公开会员名录来源沉淀表（无 workspace_id，零 PII，跨租户复用公开入口元数据；app_user 仅 SELECT，仅平台 writer 可写且无 DELETE）"
+    },
     "discovery_company_materialization_activation": {
       "class": "platform_table",
       "owner": "backend-platform",

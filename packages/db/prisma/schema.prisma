@@ -4876,3 +4876,95 @@ model ContactRegistryObservation {
   @@id([workspaceId,contactId,value,proof])
   @@map("contact_registry_observation")
 }
+
+/// 平台级行业协会与公开会员名录来源沉淀表（无 workspace_id，无 RLS，严格零 PII）。
+/// 跨 ICP、跨租户复用公开名录入口元数据与技术/质量统计；app_user 仅 SELECT，
+/// 写入仅限 execution_budget_platform_writer / platform_writer / owner（无 DELETE，只做软淘汰）。
+model DiscoveredDirectorySource {
+  id                   String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  slug                 String?   @unique @db.VarChar(120)
+  fetchUrl             String    @map("fetch_url")
+  canonicalUrl         String    @unique @map("canonical_url")
+  urlSha256            String    @unique @map("url_sha256") @db.Char(64)
+  domain               String    @db.VarChar(255)
+  registrableDomain    String    @map("registrable_domain") @db.VarChar(255)
+  canonicalSourceId    String?   @map("canonical_source_id") @db.Uuid
+  aliasUrls            Json      @default("[]") @map("alias_urls")
+
+  organizationName     String    @map("organization_name") @db.VarChar(300)
+  organizationAliases  Json      @default("[]") @map("organization_aliases")
+  selfRelatedDomains   Json      @default("[]") @map("self_related_domains")
+  countryIso           String    @map("country_iso") @db.VarChar(8)
+  region               String?   @db.VarChar(32)
+  language             String?   @db.VarChar(12)
+  internationalMembers Boolean?  @map("international_members")
+  industryCodes        Json      @default("[]") @map("industry_codes")
+  industryTags         Json      @default("[]") @map("industry_tags")
+  buyerSegments        Json      @default("[]") @map("buyer_segments")
+  cardOverlay          Json?     @map("card_overlay")
+
+  origin               String    @db.VarChar(32)
+  manuallyEdited       Boolean   @default(false) @map("manually_edited")
+  discoveredQuery      String?   @map("discovered_query") @db.VarChar(400)
+  discoveredAt         DateTime  @default(now()) @map("discovered_at") @db.Timestamptz(6)
+  structureKind        String    @default("static_cards") @map("structure_kind") @db.VarChar(32)
+  requiresRender       Boolean   @default(false) @map("requires_render")
+  charsetHint          String?   @map("charset_hint") @db.VarChar(24)
+  paginationHint       Json?     @map("pagination_hint")
+
+  qualityScore         Float     @default(50) @map("quality_score") @db.Real
+  qualityTier          String    @default("MEDIUM") @map("quality_tier") @db.VarChar(16)
+  robotsStatus         String    @default("ALLOWS") @map("robots_status") @db.VarChar(24)
+  crawlDelayMs         Int       @default(2000) @map("crawl_delay_ms")
+  lastHttpStatus       Int?      @map("last_http_status")
+  gateResult           String?   @map("gate_result") @db.VarChar(24)
+  gateReason           String?   @map("gate_reason") @db.VarChar(64)
+  judgeMethod          String    @default("dom_gate") @map("judge_method") @db.VarChar(24)
+  estimatedMembers     Int       @default(0) @map("estimated_members")
+  sampleCardsCount     Int       @default(0) @map("sample_cards_count")
+  websiteFillRate      Float     @default(0) @map("website_fill_rate") @db.Real
+  contactFillRate      Float     @default(0) @map("contact_fill_rate") @db.Real
+  emailFillRate        Float     @default(0) @map("email_fill_rate") @db.Real
+  phoneFillRate        Float     @default(0) @map("phone_fill_rate") @db.Real
+  addressFillRate      Float     @default(0) @map("address_fill_rate") @db.Real
+  detailHasWebsite     Boolean?  @map("detail_has_website")
+  detailHasContact     Boolean?  @map("detail_has_contact")
+
+  runsConsumedCount    Int       @default(0) @map("runs_consumed_count")
+  acceptedRawTotal     Int       @default(0) @map("accepted_raw_total")
+  fitMatchTotal        Int       @default(0) @map("fit_match_total")
+  extractionYieldEma   Float?    @map("extraction_yield_ema") @db.Real
+  zeroMatchStreak      Int       @default(0) @map("zero_match_streak")
+
+  fetchStatus          String    @default("ACTIVE") @map("fetch_status") @db.VarChar(24)
+  consecutiveFailures  Int       @default(0) @map("consecutive_failures")
+  lastErrorCode        String?   @map("last_error_code") @db.VarChar(64)
+  tosUrl               String?   @map("tos_url") @db.VarChar(2048)
+  auditNotes           Json?     @map("audit_notes")
+  lastCheckedAt        DateTime  @default(now()) @map("last_checked_at") @db.Timestamptz(6)
+  lastSuccessAt        DateTime? @map("last_success_at") @db.Timestamptz(6)
+  nextRefreshAt        DateTime  @default(dbgenerated("(now() + '30 days'::interval)")) @map("next_refresh_at") @db.Timestamptz(6)
+  createdAt            DateTime  @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  canonicalSource DiscoveredDirectorySource?  @relation("DiscoveredDirectoryMirror", fields: [canonicalSourceId], references: [id], onDelete: SetNull, onUpdate: NoAction, map: "discovered_directory_source_canonical_source_id_fkey")
+  mirrorSources   DiscoveredDirectorySource[] @relation("DiscoveredDirectoryMirror")
+
+  @@index([domain], map: "discovered_dir_domain_idx")
+  @@index([registrableDomain], map: "discovered_dir_registrable_domain_idx")
+  @@map("discovered_directory_source")
+}
+
+/// 平台级「国家 × 行业主题」后台名录探索冷却水位表（无 workspace_id，无 RLS，严格零 PII）。
+/// 防止同一行业×国家组合短时间内被重复触发后台搜索；app_user 仅 SELECT，平台 writer 负责写入。
+model DirectoryDiscoveryTopicState {
+  countryIso         String   @map("country_iso") @db.VarChar(8)
+  topicKey           String   @map("topic_key") @db.VarChar(160)
+  activeSourcesCount Int      @default(0) @map("active_sources_count")
+  lastExploredAt     DateTime @default(now()) @map("last_explored_at") @db.Timestamptz(6)
+  nextExploreAt      DateTime @default(dbgenerated("(now() + '14 days'::interval)")) @map("next_explore_at") @db.Timestamptz(6)
+  lastStatus         String   @default("DONE") @map("last_status") @db.VarChar(24)
+
+  @@id([countryIso, topicKey], map: "directory_discovery_topic_state_pkey")
+  @@map("directory_discovery_topic_state")
+}
