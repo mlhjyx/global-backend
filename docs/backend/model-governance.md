@@ -1,6 +1,6 @@
 # 模型任务登记与改动规则
 
-[模型任务台账](../governance/model-task-registry.json) 是引擎的机器可读登记。每个 [`AI_TASKS` 契约](../../apps/api/src/ai-tasks/task-registry.ts) 在 `registrations` 中有一项。一个任务可以对应多条 `calls`，例如文本分析和视觉识图各占一条。台账覆盖 18 个注册任务及 44 条调用明细，含共用 JSON 修复、向量化和 Docling 解析。回信意图分类目前仅登记。路由字段写源码默认值和可覆盖的变量名。默认关闭跨通道兜底，启用时才按主模型查源码兜底表，并应用资格判定白名单、视觉传输等限制。
+[模型任务台账](../governance/model-task-registry.json) 是引擎的机器可读登记。每个 [`AI_TASKS` 契约](../../apps/api/src/ai-tasks/task-registry.ts) 在 `registrations` 中有一项。一个任务可以对应多条 `calls`，例如文本分析和视觉识图各占一条。台账覆盖 19 个注册任务及 45 条调用明细，含共用 JSON 修复、向量化和 Docling 解析。回信意图分类与名录会员明细模型兜底目前仅登记。路由字段写源码默认值和可覆盖的变量名。默认关闭跨通道兜底，启用时才按主模型查源码兜底表，并应用资格判定白名单、视觉传输等限制。
 
 ## 新增或修改
 
@@ -44,6 +44,7 @@ node scripts/check-model-task-registry.mjs --base <基线提交>
 | S2-① 搜索市场与判站摘要（PR #1298） | `discovery.web_search_candidates` 探索轮带市场时用 `prompt-v2`，`discovery.extract_company` 真实首个请求带临时摘要时用 `prompt-v2`。默认仍用 `prompt-v1`。 | 沿用主线模型、档位及路由 | 固定 60 题的隔离回放比较请求。关闭相应开关恢复默认版本。 |
 | S2-④ 网页证据块和建档首稿 | 企业事实提取、快判、深判及建档三项任务登记为 `prompt-v2`。关闭时新命令使用原提示词内容、版本和模型结果缓存键，已开始的建档沿用命令选定的版本。 | 沿用主线模型、档位及路由 | 使用冻结网页离线回放，生产启用依据四类证据与完整模型输入验收。清除 `EVIDENCE_BLOCKS_VERSION` 回退。 |
 | S6-B2 名录卡片 | 启用 `DIRECTORY_CARD_EVIDENCE_ENABLED=1` 时，先只读 DOM 判定整条查询：每页名录正文的外站域名至少 90% 落在识别出的卡里、且有卡绑定官网，才按段提交成员文本及经检查的同卡官网链接，结构完整的段不调模型；任一页不满足时，整条查询沿用关闭开关时的整页输入。 | 使用现有 `prompt-v1` 模板与路由 | 固定名录页离线回放。关闭开关恢复整页输入。 |
+| S6-⑧ 方案 B 基础件（PR-B1） | 新登记 `discovery.extract_directory_members`（`prompt-v1`，投影 `discovery-extract-directory-members/v1`，`PERSONAL_DATA`，`cacheable: false`），投影仅接收逐字校验通过的成员结果与无明文丢弃摘要（对未校验原始输出 fail-closed）；当前仅登记，未接入 `directory.provider.ts`，多分块投影的 DSR 擦除与主体绑定强制检查列为 PR-B3 接线前置条件。 | 推理档可配置路由（候选 `gpt-6.2-sol` / `claude-sonnet-5-5`，PR-B3 录制对比后显式定型主选模型，不依赖默认 `deepseek-flash`），显式 `reasoningEffort: 'low'` | 离线对抗验证（含审查回归与 ReDoS）及 `devset-v5` 62 页真值模拟校验，未发起真实模型调用。未接线状态下回退只需撤销本 PR。 |
 
 ## 数据去向索引
 
@@ -54,7 +55,7 @@ node scripts/check-model-task-registry.mjs --base <基线提交>
 | 卖方公司资料与业务策略 | 1–4、6–13、29、31 | 模型网关。结构化修复沿用父任务路由。 |
 | 卖方私有文件与整页图片 | 5、39–41 | 图像分析经模型网关。文档解析使用 Docling，源码默认走本地端点。 |
 | 买方公司资料与公开整页 | 14–26、31、42–44 | 文本任务经模型网关，探索轮的搜索工具由 ToolBroker 调用，公开 PDF 经 Docling。 |
-| 具名联系人与个人数据 | 27、28、31 | 公司网站和公开社媒取证经模型网关。结构化结果按任务策略使用租户缓存。 |
+| 具名联系人与个人数据 | 27、28、31、45 | 公司网站、公开社媒与名录公开页取证经模型网关。27、28 按任务策略使用租户缓存；45 固定关闭结果缓存（`cacheable=false`），当前仅登记未接线。 |
 | 买方回信原文 | 30 | 当前仅登记，启用时须重新核对输入和出口。 |
 | 向量化文本分块与检索词 | 32–38 | 源码默认经本机模型网关请求本地嵌入模型。第 38 项传固定探活文本。 |
 

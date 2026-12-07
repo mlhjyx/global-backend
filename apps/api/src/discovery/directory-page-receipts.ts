@@ -31,6 +31,12 @@ export interface DirectoryPageObserver {
   onListing?(listing: DirectoryListingEvidence): void;
 }
 
+export type DirectoryModelVerificationSummary = {
+  rawMembers: number;
+  verifiedMembers: number;
+  droppedFields: Record<string, number>;
+};
+
 export interface DirectoryPageReceipt {
   ordinal: number;
   recordIndexes?: number[];
@@ -44,6 +50,7 @@ export interface DirectoryPageReceipt {
   batchFailure?: 'before_raw_commit';
   listingProjection?: DirectoryListingProjection;
   cardRejections?: { ordinal: number; cardKey?: string; clause: string }[];
+  modelVerification?: DirectoryModelVerificationSummary;
   url: string | null;
   pageKey: string | null;
   canonicalUrl?: string | null;

@@ -2,6 +2,10 @@ import { queryPlanSearchCategoriesSchema } from './query-plan-search-categories.
 import { GENERATION_INPUT_SCHEMA } from '../market-candidate-generation/generation-basis';
 import { GENERATION_OUTPUT_SCHEMA } from '../market-candidate-generation/generation-output';
 import { SELLER_DOCUMENT_ANALYZE_DESCRIPTION, SELLER_DOCUMENT_ANALYZE_OUTPUT_SCHEMA } from './seller-document-analyze-schema';
+import {
+  DIRECTORY_MEMBERS_EXTRACT_DESCRIPTION,
+  DIRECTORY_MEMBERS_EXTRACT_OUTPUT_SCHEMA,
+} from './directory-members-extract-schema';
 import { boundedString, boundedNumber, boundedArray, closedObject, type OutputSchema } from './task-schema-bounds';
 import { AiTaskContract } from './task-contract';
 import { validateVendorWebSearchTaskContract } from '../model-gateway/vendor-web-search';
@@ -578,6 +582,26 @@ export const AI_TASKS: Record<string, AiTaskContract> = {
     risk: 'low',
     humanGate: false,
     cacheable: true, // PR-B
+  },
+
+  'discovery.extract_directory_members': {
+    id: 'discovery.extract_directory_members',
+    promptVersion: 'prompt-v1',
+    allowedTools: [],
+    maxCostCents: 25,
+    maxOutputTokens: PLANNING_TASK_MAX_OUTPUT_TOKENS,
+    timeoutMs: 90_000,
+    primaryAttemptTimeoutMs: 22_000,
+    description: DIRECTORY_MEMBERS_EXTRACT_DESCRIPTION,
+    outputSchema: DIRECTORY_MEMBERS_EXTRACT_OUTPUT_SCHEMA,
+    // 模型路由支持经 MODEL_ACQUISITION_TASK_MODELS / MODEL_ACQUISITION_REASONING_MODEL 零代码配置；
+    // 候选为 gpt-6.2-sol 与 claude-sonnet-5-5，最终主选由 PR-B3 录制对比确定。
+    model: acquisitionModel('discovery.extract_directory_members', ACQUISITION_REASONING_MODEL),
+    reasoningEffort: 'low',
+    acceptsModelSubstitute: true,
+    risk: 'medium', // 含自然人联系信息，必须经逐字区间校验与合规门禁；cacheable=false 隔离明文缓存
+    humanGate: false,
+    cacheable: false,
   },
 
   'taxonomy.normalize': {
