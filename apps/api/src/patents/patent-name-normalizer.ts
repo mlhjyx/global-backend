@@ -635,6 +635,11 @@ export interface AssigneeWordSetProbe {
   readonly candAsc: string | null;
 }
 
+export interface InventorWordSetKeyEntry {
+  readonly exp: string | null;
+  readonly asc: string | null;
+}
+
 /**
  * 预计算申请人侧的无序词集合探针（纯函数，仅依赖 rawAssigneeName）：
  * 若名称含法定后缀、组织/高校词根、非 2～3 个纯字母词或含数字/&，直接返回 null（不可能命中任何发明人词集合）。
@@ -669,14 +674,24 @@ export function prepareAssigneeWordSetProbe(
 export function matchesPreparedAssigneeWordSet(
   probe: AssigneeWordSetProbe,
   inventorNames?: ReadonlyArray<string>,
+  inventorKeyCache?: Map<string, InventorWordSetKeyEntry>,
+  maxCacheSize = 100_000,
 ): boolean {
   if (!inventorNames || inventorNames.length === 0) return false;
   for (const inv of inventorNames) {
     if (!inv?.trim()) continue;
-    const invExp = computePersonWordSetKey(inv, 'expanded');
-    if (probe.candExp && invExp && probe.candExp === invExp) return true;
-    const invAsc = computePersonWordSetKey(inv, 'ascii');
-    if (probe.candAsc && invAsc && probe.candAsc === invAsc) return true;
+    let keys = inventorKeyCache?.get(inv);
+    if (!keys) {
+      keys = {
+        exp: computePersonWordSetKey(inv, 'expanded'),
+        asc: computePersonWordSetKey(inv, 'ascii'),
+      };
+      if (inventorKeyCache && inventorKeyCache.size < maxCacheSize) {
+        inventorKeyCache.set(inv, keys);
+      }
+    }
+    if (probe.candExp && keys.exp && probe.candExp === keys.exp) return true;
+    if (probe.candAsc && keys.asc && probe.candAsc === keys.asc) return true;
   }
   return false;
 }

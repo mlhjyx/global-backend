@@ -28,6 +28,7 @@ import {
   resolveShellPenetrations,
   type AssigneeWordSetProbe,
   type InventorCountryCount,
+  type InventorWordSetKeyEntry,
   type PatentEntityKind,
   type RegistryEntityCandidate,
   type ShellPenetrationAssigneeInput,
@@ -1844,7 +1845,75 @@ export async function resolveTargetSecondaryIndexes(
     return [...merged.values()].sort((a, b) => a.indexname.localeCompare(b.indexname));
   };
 
+  const fetchLatestClearRunStatus = async () => {
+    const latestClearRuns = await db.$queryRaw<
+      Array<{ id: string; status: string; notes: string | null }>
+    >(Prisma.sql`
+      SELECT id::text AS id, status, notes
+      FROM patent.sync_run
+      WHERE clears_unlogged_data = true
+        AND (${excludeSyncRunId}::uuid IS NULL OR id <> ${excludeSyncRunId}::uuid)
+      ORDER BY started_at DESC
+      LIMIT 1
+    `);
+    const run = latestClearRuns[0] ?? null;
+    const manifest = parseDeferredIndexManifest(run?.notes);
+    const manifestNames = manifest
+      ? new Set(manifest.indexes.map((item) => item.indexname))
+      : null;
+    const coreBaseline = getFilteredBaselineSecondaryIndexes(false);
+    const isCompleteSuccess = Boolean(
+      run &&
+        run.status === 'SUCCEEDED' &&
+        manifest &&
+        manifest.restored === true &&
+        manifestNames &&
+        coreBaseline.every((b) => manifestNames.has(b.indexname)),
+    );
+    return { run, manifest, manifestNames, isCompleteSuccess };
+  };
+
   if (clearsUnloggedData) {
+    // M1 防漂移：若基线索引既不在 live 也不在未恢复 manifest，先核对最近一次清空式重建是否「完整成功」
+    // （status='SUCCEEDED'、restored=true 且覆盖全部核心基线索引，排除类似 7001ac1e 仅含 1 索引的残缺 manifest）。
+    // 若最近一次完整成功的 manifest 中包含该缺失基线索引，说明它是在成功重建之后才被迁移删除或改名的，
+    // 绝不静默建回，直接在开跑/TRUNCATE 之前报错停下并提示更新 FALLBACK_BASELINE_INDEXES。
+    const priorManifestNames =
+      hasUnrecoveredManifest && priorManifest
+        ? new Set(priorManifest.indexes.map((item) => item.indexname))
+        : null;
+    const missingFromLiveAndPriorManifest = filteredBaseline
+      .filter(
+        (b) =>
+          !liveByName.has(b.indexname) &&
+          (!priorManifestNames || !priorManifestNames.has(b.indexname)),
+      )
+      .map((b) => b.indexname);
+
+    if (missingFromLiveAndPriorManifest.length > 0) {
+      const latestClear = await fetchLatestClearRunStatus();
+      if (latestClear.run && latestClear.isCompleteSuccess && latestClear.manifestNames) {
+        const driftedBaselineIndexes = missingFromLiveAndPriorManifest.filter((name) =>
+          latestClear.manifestNames!.has(name),
+        );
+        if (driftedBaselineIndexes.length > 0) {
+          console.error(
+            JSON.stringify({
+              event: 'PATENT_IMPORT_BASELINE_DRIFT',
+              latestCompleteSyncRunId: latestClear.run.id,
+              driftedBaselineIndexes,
+              liveCount: liveByName.size,
+              actionRequired:
+                '若迁移有意删除或改名上述索引，请先更新 FALLBACK_BASELINE_INDEXES 后再重试；否则请核实并手工补建',
+            }),
+          );
+          throw new Error(
+            `PATENT_IMPORT_BASELINE_DRIFT: ${driftedBaselineIndexes.length} baseline secondary index(es) disappeared after complete successful rebuild (sync_run=${latestClear.run.id}): ${driftedBaselineIndexes.join(', ')}; 若迁移已删除或改名上述索引，请先更新 FALLBACK_BASELINE_INDEXES 后再重试（若系误删请先核实并手工补建）`,
+          );
+        }
+      }
+    }
+
     // 清空式重建：目标集合必须至少包含按 pct_number 过滤后的完整基线，再合并未恢复清单与 live 目录
     // （同名索引按 live > 未恢复清单 > 基线 覆盖，保证既不漏建历史基线，也保留后续迁移对索引定义的更新）。
     const targetIndexes = buildMergedUnion({
@@ -1923,43 +1992,40 @@ export async function resolveTargetSecondaryIndexes(
   }
 
   if (missingBaselineFromLive.length > 0) {
+    const latestClear = await fetchLatestClearRunStatus();
     const priorManifestNames = priorManifest
       ? new Set(priorManifest.indexes.map((item) => item.indexname))
       : null;
     const priorManifestIncomplete =
       !priorManifestNames ||
       filteredBaseline.some((b) => !priorManifestNames.has(b.indexname));
-    if (priorManifestIncomplete) {
-      const priorFailedClearRuns = await db.$queryRaw<Array<{ cnt: number }>>(Prisma.sql`
-        SELECT COUNT(*)::int AS cnt
-        FROM patent.sync_run
-        WHERE clears_unlogged_data = true
-          AND status <> 'SUCCEEDED'
-          AND (${excludeSyncRunId}::uuid IS NULL OR id <> ${excludeSyncRunId}::uuid)
-      `);
-      if ((priorFailedClearRuns[0]?.cnt ?? 0) > 0 || priorManifest !== null) {
-        const targetIndexes = buildMergedUnion({
-          includeBaseline: true,
-          includePriorManifest: false,
-        });
-        console.warn(
-          JSON.stringify({
-            event: 'PATENT_IMPORT_INDEX_FALLBACK_BASELINE_USED',
-            reason:
-              'incremental run detected missing baseline secondary indexes without complete restored manifest',
-            liveCount: liveByName.size,
-            missingBaselineCount: missingBaselineFromLive.length,
-            missingBaselineIndexes: missingBaselineFromLive,
-            totalTargetCount: targetIndexes.length,
-          }),
-        );
-        return {
-          capturedFrom: 'fallback_baseline',
-          targetIndexes,
-          hasUnrecoveredPriorManifest: true,
+    if (
+      (latestClear.run !== null && !latestClear.isCompleteSuccess) ||
+      (priorManifest !== null && priorManifestIncomplete)
+    ) {
+      const targetIndexes = buildMergedUnion({
+        includeBaseline: true,
+        includePriorManifest: false,
+      });
+      console.warn(
+        JSON.stringify({
+          event: 'PATENT_IMPORT_INDEX_FALLBACK_BASELINE_USED',
+          reason:
+            'incremental run detected missing baseline secondary indexes without complete restored manifest',
+          liveCount: liveByName.size,
+          latestClearRunId: latestClear.run?.id ?? null,
+          latestClearRunStatus: latestClear.run?.status ?? null,
+          missingBaselineCount: missingBaselineFromLive.length,
           missingBaselineIndexes: missingBaselineFromLive,
-        };
-      }
+          totalTargetCount: targetIndexes.length,
+        }),
+      );
+      return {
+        capturedFrom: 'fallback_baseline',
+        targetIndexes,
+        hasUnrecoveredPriorManifest: true,
+        missingBaselineIndexes: missingBaselineFromLive,
+      };
     }
   }
 
@@ -2068,20 +2134,47 @@ export interface NaturalPersonPromotionScanStats {
   readonly promotedIds: Set<number>;
 }
 
+export interface NaturalPersonPromotionStageProgress {
+  readonly substep:
+    | 'candidates_loaded'
+    | 'direct_pubs_resolved'
+    | 'pub_families_resolved'
+    | 'family_pubs_expanded'
+    | 'inventors_collected'
+    | 'cursor_direct_scan'
+    | 'cursor_family_scan';
+  readonly candidatesScanned: number;
+  readonly eligibleCandidates: number;
+  readonly directPubsCount: number;
+  readonly targetFamiliesCount: number;
+  readonly neededPubsCount: number;
+  readonly inventorPairsScanned: number;
+  readonly promotedCount: number;
+  readonly elapsedSec: number;
+}
+
+export interface NaturalPersonPromotionHooks {
+  readonly onStageProgress?: (
+    progress: NaturalPersonPromotionStageProgress,
+  ) => Promise<void> | void;
+}
+
 /**
  * Step 7 集合式自然人补标（单遍扫描，零逐页循环全表扫）：
  *  1) 一次读取 assignee_dict 全部 2～3 词、无法定后缀、无数字的 corporate 候选，
  *     并在内存中用 prepareAssigneeWordSetProbe 做无损预筛（剔除含组织/高校词根或含 & 等不可能命中的候选）；
  *  2) 将全部有效候选一次性写入事务级 TEMP TABLE，按 publication_assignee → publication（直连与同族）
  *     → publication_inventor 逐阶段单遍集合连接（大外表自动关闭 NestLoop/MergeJoin 强制 Hash Join 顺序扫描，
- *     杜绝机械盘数十万次随机寻道或逐页重复全表扫描）；
- *  3) 通过无缓冲单向 CURSOR 分批（20,000 行/批）流回 Node.js，调用 matchesPreparedAssigneeWordSet
- *     （与 matchesAnyInventorWordSet 同源实现）完成 100% 精确判定。
+ *     杜绝机械盘数十万次随机寻道或逐页重复全表扫描），每阶段完成后触发进度与独立连接心跳回调；
+ *  3) 通过无缓冲单向 CURSOR 分批（20,000 行/批）流回 Node.js，配合有界发明人词集合键缓存调用
+ *     matchesPreparedAssigneeWordSet（与 matchesAnyInventorWordSet 同源实现）完成 100% 精确判定。
  */
 export async function findNaturalPersonCandidatesToPromote(
   db: PrismaClient,
   txOpts: WriterTransactionOptions = { timeoutMs: 2_400_000, singleWorker: true },
+  hooks?: NaturalPersonPromotionHooks,
 ): Promise<NaturalPersonPromotionScanStats> {
+  const startedAtMs = Date.now();
   const promotedIds = new Set<number>();
 
   const rawCandidates = await runAsPatentImportWriter(
@@ -2111,6 +2204,30 @@ export async function findNaturalPersonCandidatesToPromote(
     validDictIds.push(cand.id);
   }
 
+  let directPubsCount = 0;
+  let targetFamiliesCount = 0;
+  let neededPubsCount = 0;
+  let inventorPairsScanned = 0;
+
+  const notifyStage = async (
+    substep: NaturalPersonPromotionStageProgress['substep'],
+  ): Promise<void> => {
+    if (!hooks?.onStageProgress) return;
+    await hooks.onStageProgress({
+      substep,
+      candidatesScanned: rawCandidates.length,
+      eligibleCandidates: validDictIds.length,
+      directPubsCount,
+      targetFamiliesCount,
+      neededPubsCount,
+      inventorPairsScanned,
+      promotedCount: promotedIds.size,
+      elapsedSec: Number(((Date.now() - startedAtMs) / 1000).toFixed(1)),
+    });
+  };
+
+  await notifyStage('candidates_loaded');
+
   if (validDictIds.length === 0) {
     return {
       candidatesScanned: rawCandidates.length,
@@ -2123,10 +2240,7 @@ export async function findNaturalPersonCandidatesToPromote(
     };
   }
 
-  let directPubsCount = 0;
-  let targetFamiliesCount = 0;
-  let neededPubsCount = 0;
-  let inventorPairsScanned = 0;
+  const inventorKeyCache = new Map<string, InventorWordSetKeyEntry>();
 
   await runAsPatentImportWriter(
     db,
@@ -2175,6 +2289,7 @@ export async function findNaturalPersonCandidatesToPromote(
         SELECT COUNT(*)::int AS cnt FROM tmp_step7_distinct_direct_pubs
       `);
       directPubsCount = directCntRows[0]?.cnt ?? 0;
+      await notifyStage('direct_pubs_resolved');
       if (directPubsCount === 0) return;
 
       await setLargeJoinStrategy(directPubsCount);
@@ -2200,6 +2315,7 @@ export async function findNaturalPersonCandidatesToPromote(
         SELECT COUNT(*)::int AS cnt FROM tmp_step7_target_fams
       `);
       targetFamiliesCount = famCntRows[0]?.cnt ?? 0;
+      await notifyStage('pub_families_resolved');
 
       if (targetFamiliesCount > 0) {
         await setLargeJoinStrategy(targetFamiliesCount);
@@ -2239,6 +2355,7 @@ export async function findNaturalPersonCandidatesToPromote(
         SELECT COUNT(*)::int AS cnt FROM tmp_step7_needed_pubs
       `);
       neededPubsCount = neededCntRows[0]?.cnt ?? 0;
+      await notifyStage('family_pubs_expanded');
       if (neededPubsCount === 0) return;
 
       await setLargeJoinStrategy(neededPubsCount);
@@ -2252,6 +2369,7 @@ export async function findNaturalPersonCandidatesToPromote(
         JOIN tmp_step7_needed_pubs np ON np.publication_number = pi.publication_number
       `);
       await tx.$executeRaw(Prisma.sql`ANALYZE tmp_step7_pub_inventors`);
+      await notifyStage('inventors_collected');
 
       // 恢复优化器开关后，经单向无滚动游标分批读取关联结果，在 Node.js 精确运行 matchesPreparedAssigneeWordSet
       await tx.$executeRaw(Prisma.sql`
@@ -2276,9 +2394,23 @@ export async function findNaturalPersonCandidatesToPromote(
           const invCandidates: string[] = [];
           if (pair.inv_raw) invCandidates.push(pair.inv_raw);
           if (pair.inv_harm) invCandidates.push(pair.inv_harm);
-          if (invCandidates.length > 0 && matchesPreparedAssigneeWordSet(probe, invCandidates)) {
+          if (
+            invCandidates.length > 0 &&
+            matchesPreparedAssigneeWordSet(probe, invCandidates, inventorKeyCache)
+          ) {
             promotedIds.add(idNum);
           }
+        }
+      };
+
+      let lastCursorNotifyMs = Date.now();
+      const maybeNotifyCursor = async (
+        substep: 'cursor_direct_scan' | 'cursor_family_scan',
+      ): Promise<void> => {
+        const now = Date.now();
+        if (now - lastCursorNotifyMs >= PROGRESS_LOG_MIN_INTERVAL_MS) {
+          await notifyStage(substep);
+          lastCursorNotifyMs = now;
         }
       };
 
@@ -2311,6 +2443,7 @@ export async function findNaturalPersonCandidatesToPromote(
           >(Prisma.sql`FETCH 20000 FROM step7_direct_cur`);
           if (rows.length === 0) break;
           processPairBatch(rows);
+          await maybeNotifyCursor('cursor_direct_scan');
         }
         await tx.$executeRaw(Prisma.sql`CLOSE step7_direct_cur`);
       }
@@ -2348,12 +2481,15 @@ export async function findNaturalPersonCandidatesToPromote(
           >(Prisma.sql`FETCH 20000 FROM step7_family_cur`);
           if (rows.length === 0) break;
           processPairBatch(rows);
+          await maybeNotifyCursor('cursor_family_scan');
         }
         await tx.$executeRaw(Prisma.sql`CLOSE step7_family_cur`);
       }
     },
     txOpts,
   );
+
+  inventorKeyCache.clear();
 
   return {
     candidatesScanned: rawCandidates.length,
@@ -2431,9 +2567,15 @@ export async function loadSnapshotsIntoDatabase(
       .map((f) => join(mainSnapshotDir, f));
   }
 
-  // 2. 验证连接身份具备切换 patent_import_writer 角色权限且非 app_user；清空重灌模式额外要求表/schema 属主或超管权限以执行索引 DDL 与 VACUUM
+  // 2. 验证连接身份具备切换 patent_import_writer 角色权限且非 app_user、patent_import_writer 具备 TEMP 权限（供 Step 7 建临时表）；
+  //    清空重灌模式额外要求表/schema 属主或超管权限以执行索引 DDL 与 VACUUM
   const connInfo = await db.$queryRaw<
-    Array<{ session_user: string; can_set_writer: boolean; can_manage_ddl: boolean }>
+    Array<{
+      session_user: string;
+      can_set_writer: boolean;
+      can_manage_ddl: boolean;
+      writer_can_create_temp: boolean;
+    }>
   >(Prisma.sql`
     SELECT
       session_user::text AS session_user,
@@ -2447,11 +2589,17 @@ export async function loadSnapshotsIntoDatabase(
           pg_has_role(session_user, (SELECT relowner FROM pg_class WHERE oid = 'patent.publication'::regclass), 'USAGE')
           AND pg_has_role(session_user, (SELECT nspowner FROM pg_namespace WHERE nspname = 'patent'), 'USAGE')
         )
-      ) AS can_manage_ddl
+      ) AS can_manage_ddl,
+      has_database_privilege('patent_import_writer', current_database(), 'TEMP') AS writer_can_create_temp
   `);
   if (!connInfo[0] || connInfo[0].session_user === 'app_user' || !connInfo[0].can_set_writer) {
     throw new Error(
       `PATENT_IMPORT_PRINCIPAL_CANNOT_ASSUME_WRITER: session_user=${connInfo[0]?.session_user ?? 'unknown'}`,
+    );
+  }
+  if (!connInfo[0].writer_can_create_temp) {
+    throw new Error(
+      'PATENT_IMPORT_WRITER_MISSING_TEMP_PRIVILEGE: role patent_import_writer lacks TEMP privilege on current database (required by Step 7 temp tables); grant TEMP on database to patent_import_writer before retrying',
     );
   }
   if (opts.clearsUnloggedData && !connInfo[0].can_manage_ddl) {
@@ -2472,11 +2620,41 @@ export async function loadSnapshotsIntoDatabase(
     pctNumberPresent,
     opts.clearsUnloggedData,
   );
+  const targetSecondaryIndexes = resolvedIndexPlan.targetIndexes;
+
+  // S3 启动预检：开跑前（TRUNCATE 之前）即拦截受管表上不会被本次重建清理的无效索引，避免装载数小时后在发布前才报错
+  const managedStartupArray = [...MANAGED_PATENT_DATA_TABLE_LIST];
+  const startupInvalidRows = await db.$queryRaw<
+    Array<{ tablename: string; indexname: string }>
+  >(Prisma.sql`
+    SELECT
+      t.relname AS tablename,
+      i.relname AS indexname
+    FROM pg_index ix
+    JOIN pg_class i ON i.oid = ix.indexrelid
+    JOIN pg_class t ON t.oid = ix.indrelid
+    JOIN pg_namespace n ON n.oid = t.relnamespace
+    WHERE n.nspname = 'patent'
+      AND t.relname = ANY(${managedStartupArray}::text[])
+      AND NOT ix.indisvalid
+    ORDER BY i.relname ASC
+  `);
+  if (startupInvalidRows.length > 0) {
+    const targetNameSet = new Set(targetSecondaryIndexes.map((s) => s.indexname));
+    const blockingInvalid = opts.clearsUnloggedData
+      ? startupInvalidRows.filter((r) => !targetNameSet.has(r.indexname))
+      : startupInvalidRows;
+    if (blockingInvalid.length > 0) {
+      throw new Error(
+        `PATENT_IMPORT_INVALID_INDEXES_PRESENT: found ${blockingInvalid.length} invalid index(es) on managed patent tables at startup (${blockingInvalid.map((r) => `${r.tablename}.${r.indexname}`).join(', ')}); drop or rebuild invalid indexes before retrying`,
+      );
+    }
+  }
+
   const resolvedAutovacuumPlan = await resolveTargetAutovacuumSettings(
     db,
     opts.existingSyncRunId ?? null,
   );
-  const targetSecondaryIndexes = resolvedIndexPlan.targetIndexes;
   const targetAutovacuumSettings = resolvedAutovacuumPlan.targetSettings;
   const stageAIndexes = targetSecondaryIndexes.filter((s) =>
     STAGE_A_PRIORITY_INDEX_NAMES.has(s.indexname),
@@ -4574,13 +4752,76 @@ export async function loadSnapshotsIntoDatabase(
     // 7. 必修 4 第 5 点 + M4 修复（跨同族/跨文献自然人无序词集合补标）：
     //    集合式单遍扫描全部 2～3 词、无法定后缀的疑似个人主体（彻底消除逐页循环全表扫描），
     //    核对其与本件或同族任一发明人词集合是否相同（忽略顺序），命中则统一升级为 natural_person。
+    //    S1：在 Step 7 事务运行期间通过独立短连接逐阶段刷新 heartbeat_at 并输出进度日志（不动咨询锁连接，单连接池亦不死锁）。
     const step7StartMs = Date.now();
     const bulkAggTxOpts: WriterTransactionOptions = {
       timeoutMs: 2_400_000,
       singleWorker: true,
     };
 
-    const step7Scan = await findNaturalPersonCandidatesToPromote(db, bulkAggTxOpts);
+    const step7HbBaseUrl = extractDatasourceUrlFromPrisma(db, opts.lockDatabaseUrl);
+    let step7HbClient: PrismaClient | null = null;
+    const ensureStep7HbClient = async (): Promise<PrismaClient | null> => {
+      if (step7HbClient) return step7HbClient;
+      if (!step7HbBaseUrl) return null;
+      const ClientCtor = db.constructor as new (args: { datasourceUrl: string }) => PrismaClient;
+      const client = new ClientCtor({
+        datasourceUrl: buildSingleConnectionLockUrl(step7HbBaseUrl),
+      });
+      await client.$connect();
+      step7HbClient = client;
+      return client;
+    };
+
+    let step7Scan: NaturalPersonPromotionScanStats;
+    try {
+      step7Scan = await findNaturalPersonCandidatesToPromote(db, bulkAggTxOpts, {
+        onStageProgress: async (progress) => {
+          emitLoadProgress({
+            syncRunId: activeSyncId,
+            step: 'promote_natural_persons',
+            phaseDone: false,
+            substep: progress.substep,
+            candidatesScanned: progress.candidatesScanned,
+            eligibleCandidates: progress.eligibleCandidates,
+            directPubsCount: progress.directPubsCount,
+            targetFamiliesCount: progress.targetFamiliesCount,
+            neededPubsCount: progress.neededPubsCount,
+            inventorPairsScanned: progress.inventorPairsScanned,
+            promotedCount: progress.promotedCount,
+            elapsedSec: progress.elapsedSec,
+            nodeRssMb: Math.round(process.memoryUsage().rss / 1_048_576),
+          });
+          const isMajorStage =
+            progress.substep !== 'candidates_loaded' &&
+            progress.substep !== 'cursor_direct_scan' &&
+            progress.substep !== 'cursor_family_scan';
+          const now = Date.now();
+          if (isMajorStage || now - lastHeartbeatMs >= HEARTBEAT_MIN_INTERVAL_MS) {
+            const hbClient = await ensureStep7HbClient();
+            if (hbClient) {
+              await runAsPatentImportWriter(
+                hbClient,
+                async (hbTx) => {
+                  await hbTx.$executeRaw(Prisma.sql`
+                    UPDATE patent.sync_run
+                    SET heartbeat_at = clock_timestamp()
+                    WHERE id = ${activeSyncId}::uuid
+                  `);
+                },
+                { timeoutMs: 30_000 },
+              );
+              lastHeartbeatMs = Date.now();
+            }
+          }
+        },
+      });
+    } finally {
+      if (step7HbClient) {
+        await (step7HbClient as PrismaClient).$disconnect().catch(() => undefined);
+      }
+    }
+
     const promotedNaturalPersonIds = step7Scan.promotedIds;
     await refreshSyncRunHeartbeat(db, activeSyncId);
     lastHeartbeatMs = Date.now();
