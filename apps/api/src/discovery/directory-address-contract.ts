@@ -1,3 +1,5 @@
+import { hasSkSecretToken } from './raw-source-provider-normalizer';
+
 /**
  * Full member address read from a directory card (S6 ⑧). Same contract as the SQL
  * functions directory_address_shape_valid_v1 / directory_address_sanitized_v1:
@@ -27,7 +29,6 @@ const SQL_SECRET_WORD = new RegExp(
     '|john smith|alice van smith)(?:$|[^\\p{L}\\p{Nd}])',
   'iu',
 );
-const SQL_SK_TOKEN = /(?:^|[^\p{L}\p{Nd}])sk-[a-z0-9_-]{6,}/iu;
 // btrim(value, E' \t\n\r') in SQL: only ASCII blanks count as surrounding whitespace.
 const EDGE_BLANK = /^[ \t\n\r]|[ \t\n\r]$/u;
 // An unpaired UTF-16 surrogate cannot be stored as jsonb text.
@@ -45,7 +46,7 @@ function hasControlCharacter(value: string, allowLineFeed: boolean): boolean {
 
 function secretSafe(value: string): boolean {
   const text = value.replaceAll('\n', ' ');
-  return !SQL_EMAIL.test(text) && !SQL_SECRET_WORD.test(text) && !SQL_SK_TOKEN.test(text);
+  return !(text.includes('@') && SQL_EMAIL.test(text)) && !SQL_SECRET_WORD.test(text) && !hasSkSecretToken(text);
 }
 
 function addressText(value: unknown, maximumBytes: number, allowLineFeed: boolean): value is string {
