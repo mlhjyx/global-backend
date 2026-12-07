@@ -45,7 +45,7 @@ export function httpFirstMinChars(env: NodeJS.ProcessEnv = process.env): number 
 }
 
 export type GuessedPageProbeResult =
-  | { kind: 'text'; text: string }
+  | { kind: 'text'; text: string; html?: string }
   | { kind: 'skip_not_found' }
   | { kind: 'fallback_browser' };
 
@@ -141,17 +141,19 @@ export async function probeGuessedPeoplePageHttpFirst(
       if (!res.data.finalUrl || !isCompanyWebsitePageUrl(res.data.finalUrl, new URL(url).hostname)) {
         return { kind: 'fallback_browser' };
       }
-      const html = (res.data.text ?? '').slice(0, 300_000);
+      const rawHtml = (res.data.text ?? '').slice(0, 3_000_000);
+      const htmlForText = rawHtml.slice(0, 300_000);
+      const isHtml = /<(?:html|body|head|!doctype|div|p|section|article|main|a\b)/iu.test(rawHtml.slice(0, 65_536));
       if (useNavigationRecipe) {
-        const page = extractHttpFirstPageFromHtml(html, res.data.finalUrl, { captureNavigation: captureCompanyContactNavigation });
-        if (page) return { kind: 'text', text: page.markdown.slice(0, 30_000) };
+        const page = extractHttpFirstPageFromHtml(htmlForText, res.data.finalUrl, { captureNavigation: captureCompanyContactNavigation });
+        if (page) return { kind: 'text', text: page.markdown.slice(0, 30_000), ...(isHtml ? { html: rawHtml } : {}) };
       }
-      const visible = stripHtmlToVisibleText(html);
+      const visible = stripHtmlToVisibleText(htmlForText);
       if (visible.length >= httpFirstMinChars()) {
         const host = new URL(res.data.finalUrl).hostname.replace(/^www\./iu, '');
-        const mailto = websiteHtmlEmailLinks(html, host).join('\n');
+        const mailto = websiteHtmlEmailLinks(rawHtml, host).join('\n');
         const text = mailto ? `${visible.slice(0, 28_000)}\n\n${mailto}` : visible.slice(0, 30_000);
-        return { kind: 'text', text };
+        return { kind: 'text', text, ...(isHtml ? { html: rawHtml } : {}) };
       }
     }
     return { kind: 'fallback_browser' };

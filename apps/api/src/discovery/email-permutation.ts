@@ -72,12 +72,17 @@ export function generateEmailCandidates(
   const parsed = parseName(fullName);
   if (!parsed || !dom || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(dom)) return [];
 
-  const firstVariants = transliterateVariants(parsed.given);
+  // 土耳其（.tr）公司邮箱习惯直接去变音符（ö→o、ü→u），不采用德语双字母（oe/ue）；
+  // 仅对 .tr 域名把去变音符变体排在前面，其他国家/域名保持原顺序不变。
+  const preferStripped = dom.endsWith('.tr');
+  const orderVariants = (variants: string[]): string[] =>
+    preferStripped && variants.length > 1 ? [...variants].reverse() : variants;
+  const firstVariants = orderVariants(transliterateVariants(parsed.given));
   // 姓变体：压平整段（含前缀）与仅 core 段两套，都音译
   const lastSources = parsed.surname
     ? Array.from(new Set([parsed.surname.replace(/\s+/g, ''), parsed.surnameCore]))
     : [];
-  const lastVariants = lastSources.flatMap(transliterateVariants);
+  const lastVariants = lastSources.flatMap((source) => orderVariants(transliterateVariants(source)));
   if (firstVariants.length === 0) return [];
 
   const seen = new Set<string>();
