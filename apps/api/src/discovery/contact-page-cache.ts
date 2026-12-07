@@ -1,10 +1,21 @@
 import type { Prisma } from '@prisma/client';
 import { isCompanyWebsitePageUrl } from './impressum/find-legal-pages';
 import { isDirectoryFallbackBlockedHost } from './source-policy-scope';
+import { governingPolicy } from './raw-source-ingestion';
+import { directorySourcePolicyDecision } from './directory-source-policy';
 import {
   companyHasMaterializedDirectoryCardDetail,
   directoryLegacyMailboxEnabled,
 } from './directory-mailbox-evidence';
+
+const DIRECTORY_CONTACT_CACHE_SOURCE_TYPES = new Set([
+  'association',
+  'trade_fair',
+  'manufacturer_directory',
+  'directory_listing',
+  'directory',
+  'company_registry',
+]);
 
 export async function listContactEvidencePages(tx: Prisma.TransactionClient, workspaceId: string, companyId: string, domain: string) {
   const host = domain.toLowerCase().replace(/^www\./u, '');
@@ -31,18 +42,34 @@ export async function listContactEvidencePages(tx: Prisma.TransactionClient, wor
       AND r.expired_at IS NULL AND (r.expires_at IS NULL OR r.expires_at > statement_timestamp())
       AND cache.expires_at > statement_timestamp()
     ORDER BY cache.url LIMIT 8`;
+  if (!linked.length) return { companyPages, directoryPages: [] };
+  const policies = await tx.sourcePolicy.findMany({
+    select: {
+      id: true,
+      domain: true,
+      sourceType: true,
+      retentionDays: true,
+      reviewStatus: true,
+      allowedPurpose: true,
+      allowedPaths: true,
+      disallowedPaths: true,
+      updatedAt: true,
+    },
+  });
   const directoryPages: string[] = [];
   for (const { url } of linked) {
     let page: URL;
     try { page = new URL(url); } catch { continue; }
+    const pageHost = page.hostname.toLowerCase();
+    const pageHostname = pageHost.replace(/^www\./u, '');
     if (page.protocol !== 'https:' || page.username || page.password || page.port || page.search || page.hash ||
-        isDirectoryFallbackBlockedHost(page.hostname)) continue;
-    const hosts = [...new Set([page.hostname, page.hostname.replace(/^www\./u, '')])];
-    const policies = await tx.sourcePolicy.findMany({ where: { domain: { in: hosts } } });
-    const policy = policies.find(row => row.domain === page.hostname) ?? policies[0];
-    if (!policy || !['association', 'trade_fair', 'manufacturer_directory', 'directory_listing'].includes(policy.sourceType) ||
-        !policy.personalData || policy.reviewStatus !== 'APPROVED' || policy.termsStatus !== 'REVIEWED_OK' ||
-        policy.robotsStatus !== 'ALLOWS' || !Array.isArray(policy.allowedPurpose) || !policy.allowedPurpose.includes('enrichment')) continue;
+        isDirectoryFallbackBlockedHost(pageHostname)) continue;
+    if (!directorySourcePolicyDecision(url, policies).allowed) continue;
+    const policy = governingPolicy({ host: pageHost, hostname: pageHostname }, 'directory', undefined, policies) as
+      (typeof policies)[number] | undefined;
+    if (!policy || !DIRECTORY_CONTACT_CACHE_SOURCE_TYPES.has(policy.sourceType) ||
+        policy.reviewStatus !== 'APPROVED' ||
+        !Array.isArray(policy.allowedPurpose) || !policy.allowedPurpose.includes('enrichment')) continue;
     const matchesPath = (prefix: unknown) => typeof prefix === 'string' && prefix.startsWith('/') &&
       (page.pathname === prefix || page.pathname.startsWith(prefix.endsWith('/') ? prefix : `${prefix}/`));
     if ((policy.allowedPaths !== null && (!Array.isArray(policy.allowedPaths) || !policy.allowedPaths.some(matchesPath))) ||
