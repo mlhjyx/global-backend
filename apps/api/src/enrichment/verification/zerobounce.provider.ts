@@ -153,6 +153,7 @@ export class ZeroBounceProvider implements EmailVerificationProvider {
       fetchImpl: this.fetchImpl,
       timeoutMs: this.config.timeoutMs,
       startedAt,
+      ...(request.signal ? { signal: request.signal } : {}),
     });
     if ('unavailable' in outcome) return outcome.unavailable;
     const mapping = mapZeroBounceResponse(outcome.body);

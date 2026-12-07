@@ -13,10 +13,10 @@ import {
 } from '../enrichment/metrics/contact-metrics';
 
 /**
- * P1-17：CONTACT_WEEKLY_REPORT 的活动（每周 Schedule；注册即 paused）。
+ * P1-17 / DC5a：CONTACT_WEEKLY_REPORT 的活动（由 SweepSchedulerService 每 168h 调度）。
  *
- * 只读聚合 + 写一行快照（contact_metrics_snapshot）：owner 连接（跨租户汇总口径，
- * workspace_id=NULL）。无供应商调用、无出网——Schedule 启用与否不影响任何第三方。
+ * 只读聚合 + 写一行快照（contact_metrics_snapshot）：worker_ops 连接（跨租户汇总口径，
+ * workspace_id=NULL）。无供应商调用、无出网——不影响任何第三方。
  * 告警三条按 §2.3.12 评估并随快照落库；通知渠道接线留给后续切片（当前进周报正文）。
  */
 export type ContactWeeklyReportResult = {

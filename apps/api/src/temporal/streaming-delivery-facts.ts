@@ -3,6 +3,7 @@ import { isStrictRoleEmail, normalizeCompanyDomain, type GreenCompanyFact } from
 import { websiteItemProofKey, type WEBSITE_LIST_FIELDS, type EntityGraphFact } from '../shared-facts/entity-graph-types';
 import type { ObjectiveCompanyProfile } from '../discovery/streaming/shared-pool-recall.port';
 import { companyContactObservation, persistCompanyContactPoints } from '../discovery/company-contact-points';
+import { touchCanonicalCompanyLastCheckedAt } from '../discovery/company-freshness';
 import { deliveryLabels, streamingWebsiteUrl } from '../discovery/streaming/stored-extraction';
 import { emailDomainMatchesSuppression } from '../discovery/suppression-value';
 import { describeCompanyRole, STREAMING_PROFILE_FIELD } from '../lead/company-profile';
@@ -78,6 +79,7 @@ export async function projectSharedWebsiteFact(
   const websiteItems = (field: typeof WEBSITE_LIST_FIELDS[number], values: readonly string[]) =>
     entity ? values.filter((v) => fromWebsite(entity.fieldProvenance[websiteItemProofKey(field, v)]?.sourceKind)) : values;
   const seenAt = new Date(green.observedAt);
+  await touchCanonicalCompanyLastCheckedAt(tx, { workspaceId, companyId: company.id, checkedAt: seenAt });
   await projectDeliveryProfile(tx, workspaceId, company, {
     homepageUrl: url, observedAt: green.observedAt,
     tradeRole: allowed('tradeRole') ? green.tradeRole : null,

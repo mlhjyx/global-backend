@@ -30,6 +30,7 @@ import {
   commitCompanyEnrichmentResults,
   enrichmentHitSurvivesGovernance,
 } from "../company-enrichment-commit";
+import { touchCanonicalCompanyLastCheckedAt } from "../company-freshness";
 import { currentEvidenceBundle } from "../evidence-bundle";
 import {
   enrichmentIdentityConflicts,
@@ -400,6 +401,11 @@ export async function persistWebsiteProfileMarkerInTransaction(
       attributes: nextAttributes as unknown as Prisma.InputJsonValue,
       version: { increment: 1 },
     },
+  });
+  await touchCanonicalCompanyLastCheckedAt(tx, {
+    workspaceId,
+    companyId,
+    checkedAt: new Date(),
   });
 }
 

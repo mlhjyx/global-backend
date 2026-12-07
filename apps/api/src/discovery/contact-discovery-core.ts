@@ -6,6 +6,7 @@ import {
   L2_CONTACT_SOURCE_WALL_MS,
 } from '../execution-limits/execution-envelope';
 import { appendRunEvent } from './run2/run-events';
+import { touchCanonicalCompanyLastCheckedAt } from './company-freshness';
 import {
   COMPANY_IMAGE_OCR_EVIDENCE_FIELD,
   CONTACT_IMAGE_OCR_EMAIL_VERIFY_TIMEOUT_MS,
@@ -904,9 +905,15 @@ async function discoverCompanyContacts(
         perAdapter.length > 0 &&
         typeof (tx.canonicalCompany as { updateMany?: unknown }).updateMany === 'function'
       ) {
+        const checkedAt = new Date();
         await tx.canonicalCompany.updateMany({
           where: { id: loaded.company.id, status: { not: 'SUPPRESSED' } },
-          data: { contactDiscoveryAttemptedAt: new Date() },
+          data: { contactDiscoveryAttemptedAt: checkedAt },
+        });
+        await touchCanonicalCompanyLastCheckedAt(tx, {
+          workspaceId: input.workspaceId,
+          companyId: loaded.company.id,
+          checkedAt,
         });
       }
       const contacts = await readAndAuditContactDiscovery(tx, { ...input, companyId: loaded.company.id });

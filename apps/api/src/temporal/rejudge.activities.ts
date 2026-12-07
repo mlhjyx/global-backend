@@ -17,6 +17,7 @@ import {
 import { isExecutionControlError } from '../execution-budget/execution-control-error';
 import { SkillUnavailableError, type SkillResolver } from '../skills/skill-runtime';
 import { companyMayUseExternalProcessing } from '../discovery/company-suppression-gate';
+import { touchCanonicalCompanyLastCheckedAt } from '../discovery/company-freshness';
 import { commitCompanyEnrichmentResults } from '../discovery/company-enrichment-commit';
 import {
   COMPANY_CONTACT_PARSER_MARKER,
@@ -309,6 +310,11 @@ async function applyL0BlockPreservingHumanDecisions(
         } as unknown as Prisma.InputJsonValue,
         version: { increment: 1 },
       },
+    });
+    await touchCanonicalCompanyLastCheckedAt(tx, {
+      workspaceId: input.workspaceId,
+      companyId: input.companyId,
+      checkedAt: new Date(),
     });
     return typeof result?.count === 'number' && result.count > 0;
   });

@@ -23,6 +23,7 @@ import type { ExecutionBroker } from '../../tools/tool-contract';
 import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/budget-store';
 import { companyMayBeMaterialized, companyMayUseExternalProcessing } from '../company-suppression-gate';
+import { touchCanonicalCompanyLastCheckedAt } from '../company-freshness';
 import {
   extractCompanyWebsiteStreaming,
   type StreamingCompanyExtraction,
@@ -394,7 +395,14 @@ async function persistResolvedDomainSafely(
         where: { id: companyId, domain: null, status: { not: 'SUPPRESSED' } },
         data: { domain, version: { increment: 1 } },
       });
-      if (updated.count) return 'saved';
+      if (updated.count) {
+        await touchCanonicalCompanyLastCheckedAt(tx, {
+          workspaceId,
+          companyId,
+          checkedAt: new Date(),
+        });
+        return 'saved';
+      }
       const current = await tx.canonicalCompany.findUnique({ where: { id: companyId }, select: { domain: true, status: true } });
       return current?.status !== 'SUPPRESSED' && current?.domain === domain ? 'saved' : 'skipped';
     });

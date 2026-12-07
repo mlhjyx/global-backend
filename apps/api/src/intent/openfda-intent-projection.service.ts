@@ -1,6 +1,7 @@
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { loadMaterializableCompanyState } from '../discovery/company-suppression-gate';
+import { touchCanonicalCompanyLastSeenAt } from '../discovery/company-freshness';
 import { OPENFDA_ATTRIBUTION, OPENFDA_LICENSE, FDA_REGISTRATION_DISCLAIMER } from '../adapters/openfda-api';
 import { FDA_CLEARANCE, FDA_CLEARANCE_STRENGTH, isLikelyIndividualApplicant } from '../signals/signal-mappers';
 import { mergeIntent, sameIntent, IntentAttr, IntentEvent } from './intent-projection.service';
@@ -176,8 +177,17 @@ export class OpenFdaIntentProjectionService {
         intent: mergeIntent(priorIntent, [governedEvent]),
       }).intent as IntentAttr | undefined;
       if (!intent) return false;
-      // 幂等门：既有申请人且合并后 intent 实质未变（同一清关每 sweep 复现）→ 不 bump version、不堆 evidence 行。
-      if (prior && priorIntent && sameIntent(priorIntent, intent)) return false;
+      const observedAt = new Date();
+      // 幂等门：既有申请人且合并后 intent 实质未变（同一清关每 sweep 复现）→ 不 bump version、不堆 evidence 行，
+      // 但仍单调推进 last_seen_at 记录最新重见时间（不递增 version，不破坏幂等语义）。
+      if (prior && priorIntent && sameIntent(priorIntent, intent)) {
+        await touchCanonicalCompanyLastSeenAt(tx, {
+          workspaceId,
+          companyId: prior.id,
+          seenAt: observedAt,
+        });
+        return false;
+      }
 
       // 「清关≠核准」红线：恒置 disclaimer（保留 prior.fda 其它字段）。
       const priorFda = (priorAttrs.fda as Record<string, unknown> | undefined) ?? {};
@@ -191,6 +201,7 @@ export class OpenFdaIntentProjectionService {
           country: c.country,
           dedupeKey,
           status: 'NEW',
+          lastSeenAt: observedAt,
           attributes: {
             fda_applicant: true,
             fda,
@@ -208,6 +219,13 @@ export class OpenFdaIntentProjectionService {
         },
         select: { id: true },
       });
+      if (prior) {
+        await touchCanonicalCompanyLastSeenAt(tx, {
+          workspaceId,
+          companyId: saved.id,
+          seenAt: observedAt,
+        });
+      }
 
       // 🟢 intent 清关事实证据（CC0：署名非义务但存 provenance；不落具名 contact）。
       // **只存本 provider 贡献的清关事件**，不存 mergeIntent 的跨源合并对象——否则既有 TED/web_watch 事件会被

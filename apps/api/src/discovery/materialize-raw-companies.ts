@@ -11,6 +11,7 @@ import {
   canonicalCompanyAttributesEqual, mergeCanonicalCompanyAttributes,
   sanitizeCanonicalCompanyAttributes, sanitizeStoredCompanyFieldEvidence,
 } from './canonical-company-attributes';
+import { touchCanonicalCompanyLastSeenAt } from './company-freshness';
 
 async function lockCompanyRawIdentity(
   transaction: Prisma.TransactionClient,
@@ -157,6 +158,7 @@ export async function materializeRawCompanies(
     const countryBackfilled = Boolean(
       prior && !prior.country && typeof resolvedCountry === 'string',
     );
+    const observedAt = raw.fetchedAt ?? raw.createdAt ?? new Date();
     const canonicalChanged =
       !prior || attributesChanged || regionChanged || countryBackfilled;
     const canonical = canonicalChanged
@@ -191,9 +193,18 @@ export async function materializeRawCompanies(
             attributes: canonicalAttributes as Prisma.InputJsonValue,
             status: 'NEW',
             dedupeKey: identity.dedupeKey,
+            lastSeenAt: observedAt,
           },
         })
       : { id: prior!.id };
+    if (prior) {
+      // 公司被新 run 重新观察到时，无论属性是否变化，均单调推进 last_seen_at（不回退）。
+      await touchCanonicalCompanyLastSeenAt(tx, {
+        workspaceId: args.workspaceId,
+        companyId: canonical.id,
+        seenAt: observedAt,
+      });
+    }
     if (canonicalChanged) companies += 1;
     linkedCompanies.add(canonical.id);
     if (!prior) createdCompanies.add(canonical.id);

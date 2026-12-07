@@ -8,6 +8,30 @@ import { projectLegacyStatus, type EmailVerificationState } from './contact-poin
 
 const PII_POINT_TYPES = new Set(['email', 'phone', 'linkedin']);
 
+function resolveObservedAt(observedAt?: Date): Date {
+  return observedAt instanceof Date && !Number.isNaN(observedAt.getTime())
+    ? observedAt
+    : new Date();
+}
+
+/**
+ * 原子单调推进 `contact_point.last_seen_at`：只写 `last_seen_at`，绝不触碰首见来源、
+ * 分类、四态验证或事件账列；通过 SQL 条件 `last_seen_at < seenAt` 保证永不回退。
+ */
+async function advanceContactPointLastSeenAt(
+  tx: Prisma.TransactionClient,
+  pointId: string,
+  seenAt: Date,
+  currentLastSeenAt?: Date | null,
+): Promise<void> {
+  if (currentLastSeenAt && currentLastSeenAt.getTime() >= seenAt.getTime()) return;
+  if (typeof tx.contactPoint.updateMany !== 'function') return;
+  await tx.contactPoint.updateMany({
+    where: { id: pointId, lastSeenAt: { lt: seenAt } },
+    data: { lastSeenAt: seenAt },
+  });
+}
+
 function rotationLookupCandidates(
   workspaceId: string,
   type: string,
@@ -34,7 +58,8 @@ function rotationLookupCandidates(
  * 不直接写 contact_point（删除动作本身也不在本模块）。
  *
  * 三类写入者：
- *  1. 联系人发现（contact-persist）——`upsertObservedContactPoint`（首见优先，`update: {}`）；
+ *  1. 联系人发现（contact-persist）——`upsertObservedContactPoint` / `touchObservedContactPointLastSeenAt`
+ *     （首见来源与分类不覆盖，重复观测仅单调推进 `last_seen_at`，不碰四态列）；
  *  2. 邮箱猜测（email-guess-persist）——`upsertGuessedEmailPoint` + `linkLastVerificationEvent`；
  *  3. 验证回写（DiscoveryService.verifyContactPoint / 再验证 sweep）——`setEmailPointState`。
  */
@@ -54,18 +79,21 @@ export interface ObservedContactPointInput {
   sourceUrl?: string;
   /** 仅调用方显式要求时写入初始重验排期（例如 S6 ⑧ 主开关开启时的名录邮箱点）。 */
   nextReverifyAt?: Date;
+  /** 观测时间（缺省 now）；重复观测时单调推进 last_seen_at，绝不回退。 */
+  observedAt?: Date;
 }
 
 /**
  * 观察型写入（发现链路）：按 (contactId, type, value) 幂等 upsert；重复观测**不覆盖**
- * 既有分类（首见来源优先，`update: {}`）。四态列走 DB 默认（UNKNOWN、confidence NULL、
- * next_reverify_at NULL）——发现阶段不做验证断言；仅当调用方显式传入 `nextReverifyAt`
- * 时落初始排期。
+ * 既有来源、分类与四态列，仅单调推进 `last_seen_at`。新建时四态列走 DB 默认（UNKNOWN、
+ * confidence NULL、next_reverify_at NULL）——发现阶段不做验证断言；仅当调用方显式传入
+ * `nextReverifyAt` 时落初始排期。
  */
 export async function upsertObservedContactPoint(
   tx: Prisma.TransactionClient,
   input: ObservedContactPointInput,
 ): Promise<void> {
+  const seenAt = resolveObservedAt(input.observedAt);
   const candidates = rotationLookupCandidates(input.workspaceId, input.type, input.value);
   if (candidates && typeof tx.contactPoint.findFirst === 'function') {
     const existing = await tx.contactPoint.findFirst({
@@ -75,11 +103,14 @@ export async function upsertObservedContactPoint(
         value: { in: candidates },
       },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      select: { id: true },
+      select: { id: true, lastSeenAt: true },
     });
-    if (existing) return;
+    if (existing) {
+      await advanceContactPointLastSeenAt(tx, existing.id, seenAt, existing.lastSeenAt);
+      return;
+    }
   }
-  await tx.contactPoint.upsert({
+  const row = await tx.contactPoint.upsert({
     where: {
       contactId_type_value: { contactId: input.contactId, type: input.type, value: input.value },
     },
@@ -90,13 +121,49 @@ export async function upsertObservedContactPoint(
       type: input.type,
       value: input.value,
       sourceType: input.sourceType,
+      lastSeenAt: seenAt,
       ...(input.nextReverifyAt ? { nextReverifyAt: input.nextReverifyAt } : {}),
       ...(input.emailType ? { emailType: input.emailType } : {}),
       ...(input.verificationMethod ? { verificationMethod: input.verificationMethod } : {}),
       ...(input.legalBasis ? { legalBasis: input.legalBasis } : {}),
       ...(input.sourceUrl ? { sourceUrl: input.sourceUrl } : {}),
     },
+    select: { id: true, lastSeenAt: true },
   });
+  if (row?.id) {
+    await advanceContactPointLastSeenAt(tx, row.id, seenAt, row.lastSeenAt);
+  }
+}
+
+/**
+ * 同一联系人观测命中既有 `dedupe_key` 短路时使用：不新建行、不改来源/分类/四态，
+ * 仅对已存在的匹配联系点单调推进 `last_seen_at`。
+ */
+export async function touchObservedContactPointLastSeenAt(
+  tx: Prisma.TransactionClient,
+  input: {
+    workspaceId: string;
+    contactId: string;
+    type: string;
+    value: string;
+    observedAt?: Date;
+  },
+): Promise<void> {
+  if (typeof tx.contactPoint.findFirst !== 'function') return;
+  const seenAt = resolveObservedAt(input.observedAt);
+  const candidates = rotationLookupCandidates(input.workspaceId, input.type, input.value);
+  const existing = await tx.contactPoint.findFirst({
+    where: {
+      contactId: input.contactId,
+      type: input.type,
+      value: candidates ? { in: candidates } : input.value,
+    },
+    orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    select: { id: true, lastSeenAt: true },
+  });
+  if (existing) {
+    await advanceContactPointLastSeenAt(tx, existing.id, seenAt, existing.lastSeenAt);
+  }
 }
 
 export interface GuessedEmailPointInput {
@@ -116,17 +183,19 @@ export interface GuessedEmailPointInput {
   confidence: number;
   validSince: Date | null;
   nextReverifyAt: Date | null;
+  observedAt?: Date;
 }
 
 /**
  * 邮箱猜测写入：create 落来源（pattern_guess）与全部四态列；update 刷新验证元数据并
- * **显式清 verifiedAt**（守住「RISKY 无 verifiedAt」既有不变式）。
+ * **显式清 verifiedAt**（守住「RISKY 无 verifiedAt」既有不变式），同时单调推进 `last_seen_at`。
  * 返回点 id（事件账关联用）。
  */
 export async function upsertGuessedEmailPoint(
   tx: Prisma.TransactionClient,
   input: GuessedEmailPointInput,
 ): Promise<{ id: string }> {
+  const seenAt = resolveObservedAt(input.observedAt ?? input.verifiedAt ?? undefined);
   const stateFields = {
     verificationState: input.verificationState,
     catchAllClass: input.catchAllClass,
@@ -153,17 +222,19 @@ export async function upsertGuessedEmailPoint(
         value: { in: candidates },
       },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      select: { id: true },
+      select: { id: true, lastSeenAt: true },
     });
     if (existing) {
-      return tx.contactPoint.update({
+      const updated = await tx.contactPoint.update({
         where: { id: existing.id },
         data: updateData,
         select: { id: true },
       });
+      await advanceContactPointLastSeenAt(tx, existing.id, seenAt, existing.lastSeenAt);
+      return updated;
     }
   }
-  return tx.contactPoint.upsert({
+  const row = await tx.contactPoint.upsert({
     where: {
       contactId_type_value: { contactId: input.contactId, type: 'email', value: input.email },
     },
@@ -179,11 +250,14 @@ export async function upsertGuessedEmailPoint(
       sourceType: input.sourceType,
       verificationMethod: input.verificationMethod,
       catchAll: input.catchAll,
+      lastSeenAt: seenAt,
       ...stateFields,
       ...(input.legalBasis ? { legalBasis: input.legalBasis } : {}),
     },
-    select: { id: true },
+    select: { id: true, lastSeenAt: true },
   });
+  await advanceContactPointLastSeenAt(tx, row.id, seenAt, row.lastSeenAt);
+  return { id: row.id };
 }
 
 export interface ProviderEmailPointInput {
@@ -193,6 +267,7 @@ export interface ProviderEmailPointInput {
   email: string;
   emailType: string;
   legalBasis?: string;
+  observedAt?: Date;
 }
 
 export interface ProviderEmailPointSnapshot {
@@ -205,13 +280,15 @@ export interface ProviderEmailPointSnapshot {
 
 /**
  * 富集命中写入（P1-08）：按 (contactId, 'email', value) 幂等 upsert。
- * 来源固定 `provider`（付费 finder 上报）；重复命中不覆盖既有分类与四态（`update: {}`，
- * 首见优先）；四态列走 DB 默认（UNKNOWN / 无 validSince / 无排期），由随后的验证回写推进。
+ * 来源固定 `provider`（付费 finder 上报）；重复命中不覆盖既有来源、分类与四态，
+ * 仅单调推进 `last_seen_at`；新建行四态列走 DB 默认（UNKNOWN / 无 validSince / 无排期），
+ * 由随后的验证回写推进。
  */
 export async function upsertProviderEmailPoint(
   tx: Prisma.TransactionClient,
   input: ProviderEmailPointInput,
 ): Promise<ProviderEmailPointSnapshot> {
+  const seenAt = resolveObservedAt(input.observedAt);
   const candidates = rotationLookupCandidates(input.workspaceId, 'email', input.email);
   if (candidates && typeof tx.contactPoint.findFirst === 'function') {
     const existing = await tx.contactPoint.findFirst({
@@ -221,9 +298,10 @@ export async function upsertProviderEmailPoint(
         value: { in: candidates },
       },
       orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-      select: { id: true, verificationState: true, validSince: true, nextReverifyAt: true },
+      select: { id: true, verificationState: true, validSince: true, nextReverifyAt: true, lastSeenAt: true },
     });
     if (existing) {
+      await advanceContactPointLastSeenAt(tx, existing.id, seenAt, existing.lastSeenAt);
       return {
         id: existing.id,
         verificationState: existing.verificationState as EmailVerificationState,
@@ -245,10 +323,12 @@ export async function upsertProviderEmailPoint(
       status: 'UNVERIFIED',
       sourceType: 'provider',
       emailType: input.emailType,
+      lastSeenAt: seenAt,
       ...(input.legalBasis ? { legalBasis: input.legalBasis } : {}),
     },
-    select: { id: true, verificationState: true, validSince: true, nextReverifyAt: true },
+    select: { id: true, verificationState: true, validSince: true, nextReverifyAt: true, lastSeenAt: true },
   });
+  await advanceContactPointLastSeenAt(tx, row.id, seenAt, row.lastSeenAt);
   return {
     id: row.id,
     verificationState: row.verificationState as EmailVerificationState,

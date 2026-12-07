@@ -26,6 +26,8 @@ export interface EmailVerificationRequest {
   workspaceId?: string;
   runId?: string;
   authorizeExternalAction?: () => Promise<boolean>;
+  /** 可选外部取消信号（如 Temporal activity cancellationSignal）；触发后中止在途请求。 */
+  signal?: AbortSignal;
 }
 
 export interface EmailVerificationProviderResult {

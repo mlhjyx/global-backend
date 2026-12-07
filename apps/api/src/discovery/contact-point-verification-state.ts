@@ -205,24 +205,89 @@ export function confidenceForState(state: EmailVerificationState): number {
 const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 
+/** 邮箱验证后自动重验周期（天；负责人 2026-12-07 确认）。 */
+export const VALID_EMAIL_REVERIFY_DAYS = 90;
+/** 邮箱验证后未复验标「建议复核」门槛（天；负责人 2026-12-07 确认）。 */
+export const VALID_EMAIL_REVIEW_SUGGESTED_DAYS = 180;
+/** UNKNOWN 邮箱 72h 快重试周期（天）。 */
+export const UNKNOWN_EMAIL_FAST_RETRY_DAYS = 3;
+/**
+ * UNKNOWN 邮箱连续 72h 快重试上限（负责人 2026-12-07 确认）：
+ * 连续 2 次 unknown/error 后转为 30 天慢重试，并进入「建议复核」口径，不删除数据。
+ */
+export const UNKNOWN_EMAIL_MAX_FAST_RETRIES = 2;
+/** UNKNOWN 邮箱超过连续快重试上限后的慢重试周期（天）。 */
+export const UNKNOWN_EMAIL_SLOW_RETRY_DAYS = 30;
+
 /**
  * 下一次重验时间：
- *  - UNKNOWN：72h 内重试（研究支持 1–2 次有界重试）；
+ *  - UNKNOWN：72h 重试（最多连续 2 次，之后切为 30 天慢节奏并进入「建议复核」口径）；
  *  - VALID / CATCH_ALL_RISKY：90 天 TTL（邮箱年衰减 ~22.5%，90 天刷新）；
  *  - INVALID：终态，不再排期。
  */
 export function nextReverifyAtForState(state: EmailVerificationState, now: Date): Date | null {
   switch (state) {
     case 'UNKNOWN':
-      return new Date(now.getTime() + 3 * DAY_MS);
+      return new Date(now.getTime() + UNKNOWN_EMAIL_FAST_RETRY_DAYS * DAY_MS);
     case 'VALID':
     case 'CATCH_ALL_RISKY':
-      return new Date(now.getTime() + 90 * DAY_MS);
+      return new Date(now.getTime() + VALID_EMAIL_REVERIFY_DAYS * DAY_MS);
     case 'INVALID':
       return null;
     default:
-      return new Date(now.getTime() + 3 * DAY_MS);
+      return new Date(now.getTime() + UNKNOWN_EMAIL_FAST_RETRY_DAYS * DAY_MS);
   }
+}
+
+export interface VerificationHistoryEvent {
+  verdict: string;
+  detail?: string | null;
+  createdAt: Date;
+}
+
+const RESOLVED_STATE_RE = /;resolved=(VALID|INVALID|CATCH_ALL_RISKY|UNKNOWN)\//u;
+const SAME_ROUND_WINDOW_MS = 5_000;
+
+/**
+ * 从按时间倒序排列的非 blocked 验证事件里，统计最近连续以 `UNKNOWN` / `error` 收尾的复核轮次数。
+ * 同一轮瀑布可能写出多行（例如主验 valid + 二次确认 timeout，最后一行带 `;resolved=UNKNOWN/...`），
+ * 同 5 秒内的前置步骤归属同一轮，既不把单轮重复计 2 次，也不因主验 valid 误断连续计数。
+ */
+export function countConsecutiveUnknownRounds(
+  recentEventsNewestFirst: ReadonlyArray<VerificationHistoryEvent>,
+): number {
+  let rounds = 0;
+  let activeRoundAnchorMs: number | null = null;
+  for (const event of recentEventsNewestFirst) {
+    if (event.verdict === 'blocked') continue;
+    const ts = event.createdAt.getTime();
+    const resolvedMatch = event.detail ? RESOLVED_STATE_RE.exec(event.detail) : null;
+    const resolvedState = resolvedMatch?.[1] ?? null;
+
+    if (resolvedState) {
+      if (resolvedState !== 'UNKNOWN') break;
+      if (activeRoundAnchorMs === null || activeRoundAnchorMs - ts > SAME_ROUND_WINDOW_MS) {
+        rounds += 1;
+        activeRoundAnchorMs = ts;
+      }
+      continue;
+    }
+
+    // 同一轮多步瀑布里的前置步骤（无 `;resolved=` 且与已计数的 UNKNOWN 轮在同一事务/5 秒窗口内）
+    if (activeRoundAnchorMs !== null && activeRoundAnchorMs - ts <= SAME_ROUND_WINDOW_MS) {
+      continue;
+    }
+
+    if (event.verdict === 'unknown' || event.verdict === 'error') {
+      rounds += 1;
+      activeRoundAnchorMs = ts;
+      continue;
+    }
+
+    // 独立的一次有效终态判定（valid / invalid / catch_all），打断连续 UNKNOWN 计数。
+    break;
+  }
+  return rounds;
 }
 
 export interface VerificationStateSnapshot {
@@ -238,6 +303,11 @@ export interface VerificationTransitionEvent {
   catchAllClass?: CatchAllClass | null;
   /** 人工推翻 INVALID（带证据），仅 operator 事件可置 true。 */
   operatorOverride?: boolean;
+  /**
+   * 本次之前（不含本次）连续判定为 unknown/error 的历史轮次；
+   * 加上本次后达到 `UNKNOWN_EMAIL_MAX_FAST_RETRIES`（2 次）即切为 30 天慢重试（不删除数据）。
+   */
+  priorConsecutiveUnknowns?: number;
 }
 
 export interface VerificationTransition {
@@ -325,13 +395,25 @@ export function transitionVerificationState(
       };
     }
     case 'unknown':
-    case 'error':
-      // VALID 不因一次重验失败（超时/限流）失去发送资格，但也不把排期推到 90 天后——
-      // 重验本身失败说明「这次没验成」，72h 后重试（与 UNKNOWN 队列同节奏）。
-      return unchanged({ nextReverifyAt: new Date(now.getTime() + 72 * HOUR_MS) });
-    default:
+    case 'error': {
+      // VALID 不因一次重验失败（超时/限流）失去发送资格；连续 2 次 unknown/error 后
+      // 从 72h 快重试切为 30 天慢重试并进入「建议复核」口径，避免无限每 3 天付费重试，不删除数据。
+      const priorUnknowns = Math.max(0, Math.trunc(event.priorConsecutiveUnknowns ?? 0));
+      const retryDays =
+        priorUnknowns + 1 >= UNKNOWN_EMAIL_MAX_FAST_RETRIES
+          ? UNKNOWN_EMAIL_SLOW_RETRY_DAYS
+          : UNKNOWN_EMAIL_FAST_RETRY_DAYS;
+      return unchanged({ nextReverifyAt: new Date(now.getTime() + retryDays * DAY_MS) });
+    }
+    default: {
       // 运行时兜底：未知事件不改变状态（与 unknown/error 同处置）。
-      return unchanged({ nextReverifyAt: new Date(now.getTime() + 72 * HOUR_MS) });
+      const priorUnknowns = Math.max(0, Math.trunc(event.priorConsecutiveUnknowns ?? 0));
+      const retryDays =
+        priorUnknowns + 1 >= UNKNOWN_EMAIL_MAX_FAST_RETRIES
+          ? UNKNOWN_EMAIL_SLOW_RETRY_DAYS
+          : UNKNOWN_EMAIL_FAST_RETRY_DAYS;
+      return unchanged({ nextReverifyAt: new Date(now.getTime() + retryDays * DAY_MS) });
+    }
   }
 }
 
