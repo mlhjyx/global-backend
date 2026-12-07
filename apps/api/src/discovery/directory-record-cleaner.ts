@@ -353,12 +353,10 @@ function mergeRecordBackfill(
 export function dedupeDirectoryRecords<C>(
   items: readonly DedupeDirectoryRecordItem<C>[],
   preserveCardFields = false,
-  keepSamePageDistinctNames = false,
 ): readonly DedupeDirectoryRecordItem<C>[] {
   const kept: Array<DedupeDirectoryRecordItem<C>> = [];
   const indexByDomain = new Map<string, number>();
   const indexesByName = new Map<string, number[]>();
-  const usedExternalIds = keepSamePageDistinctNames ? new Set<string>() : undefined;
 
   const findNameMatchIndex = (nameKey: string, country?: string): number | undefined => {
     const candidates = indexesByName.get(nameKey);
@@ -369,39 +367,14 @@ export function dedupeDirectoryRecords<C>(
   for (const item of items) {
     const domain = item.record.domain?.toLowerCase();
     const nameKey = normalizedNameDedupeKey(item.record.name);
-    let domainIdx = domain ? indexByDomain.get(domain) : undefined;
+    const domainIdx = domain ? indexByDomain.get(domain) : undefined;
     const nameIdx = findNameMatchIndex(nameKey, item.record.country);
-    // On a single directory page in card-detail mode, distinct member cards (e.g. regional offices or
-    // subsidiaries with different names) may legitimately share a parent corporate website domain.
-    // Do not collapse distinct-name cards from the same source page solely because they share a domain.
-    if (keepSamePageDistinctNames && domainIdx !== undefined && nameIdx === undefined) {
-      const existingSource = kept[domainIdx]!.record.provenance?.sourceUrl;
-      const currentSource = item.record.provenance?.sourceUrl;
-      if (existingSource && currentSource && existingSource === currentSource) {
-        domainIdx = undefined;
-      }
-    }
     const matchIdx = domainIdx ?? nameIdx;
 
     if (matchIdx === undefined) {
-      let nextItem = item;
-      if (usedExternalIds && usedExternalIds.has(item.record.externalId)) {
-        const suffix = nameKey.replace(/[^a-z0-9]+/gu, '-').replace(/^-+|-+$/gu, '').slice(0, 48) || String(kept.length);
-        let candidateExtId = `${item.record.externalId}:${suffix}`;
-        let seq = 2;
-        while (usedExternalIds.has(candidateExtId)) {
-          candidateExtId = `${item.record.externalId}:${suffix}-${seq}`;
-          seq += 1;
-        }
-        nextItem = Object.freeze({
-          record: { ...item.record, externalId: candidateExtId },
-          collector: item.collector,
-        });
-      }
       const nextIdx = kept.length;
-      kept.push(nextItem);
-      usedExternalIds?.add(nextItem.record.externalId);
-      if (domain && !indexByDomain.has(domain)) indexByDomain.set(domain, nextIdx);
+      kept.push(item);
+      if (domain) indexByDomain.set(domain, nextIdx);
       const list = indexesByName.get(nameKey) ?? [];
       list.push(nextIdx);
       indexesByName.set(nameKey, list);

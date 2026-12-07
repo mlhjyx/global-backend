@@ -10,6 +10,9 @@ const SEMANTIC_MEMBER = '.member-card,.directory-member,[data-member-id]';
 // Suffixed forms (footer-links, footer-widget, sidebar-widget, nav-links, sub-footer) included.
 const FURNITURE_SUFFIX = String.raw`(?:[-_](?:links?|menus?|nav|list|items?|widgets?|col(?:umn)?s?|wrap(?:per)?|area|block|section|container|inner|bottom|top|content|row|bar))*`;
 const FURNITURE_TOKEN = new RegExp(String.raw`^(?:(?:site|page|global|main|top|bottom|sub|pre)[-_]?)?(?:foot(?:er)?|nav(?:bar|igation)?|menu|menubar|sidebar|breadcrumbs?|cookie(?:[-_]?(?:bar|banner|notice|consent))?|copyright)${FURNITURE_SUFFIX}$|^(?:(?:site|page|global|main|top)[-_]?header|masthead)${FURNITURE_SUFFIX}$`, 'iu');
+/** Enhanced-mode explicit non-member chrome: partner/sponsor/ad banners, Elementor header/footer regions, GDPR cookie-consent boxes, and off-canvas drawer/footer-script widgets (never main off-canvas-content wrappers). */
+const ENHANCED_BANNER_EXCLUDE_RE =
+  /(?:^|[\s_-])(?:partner-banner|sponsor-banner|ad-?banner|banner-?ads?|advertis(?:ing|ement)s?|media-partners?|sponsor-carousel|ad-carousel|elementor-location-(?:header|footer)|cookie[-_]?(?:box|modal|info|popup|dialog|overlay|settings?|management|preferences?|policy)|cookiemanagement|awb-off-canvas|off-?canvas-(?:drawer|sidebar|menu)|sliding-bar|footer-scripts|upcoming-events)(?:$|[\s_-])/iu;
 
 const VOLATILE_CLASS_RE = /^(?:odd|even|alt|alternate|first|last|active|inactive|open|closed|expanded|collapsed|selected|current|show|hide|hidden|visible|status-publish|has-post-thumbnail|hentry|clearfix|clear|cf|post-\d+|e-loop-item-\d+|elementor-element-[a-f0-9]+|fusion-builder-row-\d+|fusion-builder-column-\d+|item-\d+|row-\d+|col-\d+)$/iu;
 const ZEBRA_SUFFIX_RE = /[-_](?:alternate|alt|odd|even)$/iu;
@@ -178,6 +181,13 @@ export function directoryContentScope(document: Document, enhanced = false): Dir
     const matchedFurniture = [...node.classList, node.id].some(token => token && FURNITURE_TOKEN.test(token));
     if (matchedFurniture && (!enhanced || !isMainSidebarContentContainer(node, bodyTextLength))) {
       excluded.add(node);
+    }
+    if (enhanced && !excluded.has(node)) {
+      const cls = node.getAttribute('class') ?? '';
+      const id = node.getAttribute('id') ?? '';
+      if ((cls && ENHANCED_BANNER_EXCLUDE_RE.test(cls)) || (id && ENHANCED_BANNER_EXCLUDE_RE.test(id))) {
+        excluded.add(node);
+      }
     }
     if (node.parentElement && excluded.has(node.parentElement)) excluded.add(node);
     if (node.parentElement && dialogs.has(node.parentElement)) dialogs.add(node);
@@ -559,10 +569,19 @@ function runMemberNodeSelection(
           if (sub.id && !byId.has(sub.id)) byId.set(sub.id, h);
         }
       }
+      const targetRefCount = new Map<string, number>();
       for (const v of winnerArr) {
         if (isHiddenPopupNode(v)) continue;
-        // Match via explicit #id / data-target / aria-controls
+        for (const tid of new Set(extractTargetIds(v))) {
+          targetRefCount.set(tid, (targetRefCount.get(tid) ?? 0) + 1);
+        }
+      }
+      for (const v of winnerArr) {
+        if (isHiddenPopupNode(v)) continue;
+        // Match via explicit #id / data-target / aria-controls ONLY when uniquely referenced by one visible card
+        // (shared modal templates referenced by multiple cards must never be bound to the first card).
         for (const tid of extractTargetIds(v)) {
+          if (targetRefCount.get(tid) !== 1) continue;
           const targetPanel = byId.get(tid);
           if (targetPanel && targetPanel !== v && !toRemove.has(targetPanel)) {
             toRemove.add(targetPanel);
@@ -647,8 +666,11 @@ function runMemberNodeSelection(
     .filter(f => {
       if (f === best) return false;
       if (!enhanced) return true;
-      // Ignore pure taxonomy/filter/navigation lists with neither external links nor contact/address details
-      return f.linked > 0 || f.detailed > 0;
+      // Exclude ONLY provably filter/taxonomy/checkbox/category-count families; never drop plain-name member lists.
+      if (f.named.length > 0 && f.named.filter(n => getFacts(n).isFilterLike).length >= f.named.length * 0.5) {
+        return false;
+      }
+      return true;
     })
     .map(f => f.named.filter(n => !parents.has(n) && !insideWinner(n) && (!enhanced || !getFacts(n).isFilterLike)))
     .sort((a, b) => b.length - a.length)[0] ?? [];

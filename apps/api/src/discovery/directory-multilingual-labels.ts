@@ -243,7 +243,7 @@ export const MULTILINGUAL_DIRECTORY_LABELS: Readonly<Record<DirectoryLabelLangua
     title: ['tehtävä', 'tehtävänimike', 'nimike', 'titteli', 'asema', 'rooli'],
   },
   pl: {
-    company: ['firma', 'nazwa firmy', 'nazwa', 'przedsiębiorstwo', 'członek', 'organizacja', 'instytucja', 'izba'],
+    company: ['firma', 'nazwa firmy', 'nazwa', 'przedsiębiorstwo', 'członek', 'organizacja', 'instytucja'],
     website: ['strona www', 'strona internetowa', 'www', 'witryna', 'strona'],
     address: ['adres', 'adres siedziby', 'siedziba', 'adres korespondencyjny'],
     street: ['ulica', 'ul', 'ul.'],
@@ -356,6 +356,16 @@ const CONTEXT_SENSITIVE_LABELS = new Set([
   'cp', // Romance postal code vs English "contact person" / company abbreviation
   'c.p.',
   'c.p',
+  'cep', // Portuguese postal code vs Turkish mobile phone
+  'cap', // Italian postal code vs English capacity/capital
+  'c.a.p.',
+  'c.a.p',
+  'kraj', // Polish country vs Czech/Slovak administrative region
+  'unvan', // Turkish company trade name vs job title
+  'unvani', // Turkish company trade name / job title
+  'stato', // Italian country vs membership status ("Attivo")
+  'estado', // Spanish/Portuguese state/region vs status ("Activo")
+  'standard', // French switchboard phone vs English/ISO standard
   'il', // Turkish province vs French/Italian pronoun
   'ad', // Turkish first name vs English advertisement
   'nom', // French last name (handled carefully in non-FR)
@@ -474,7 +484,7 @@ for (const lang of SUPPORTED_LABEL_LANGUAGES) {
       // Exclude 1-character Latin abbreviations from inline free-text scanning (CJK 1-char labels like 省/市/姓/名 stay only when followed by fullwidth/colon)
       const isLatinShort = /^[a-z.]{1,2}$/u.test(norm) && !['cp', 'uf', 'il', 'by'].includes(norm);
       if (isLatinShort) continue;
-      if (['site', 'name', 'nom', 'ad', 'box', 'kod', 'web', 'mail', 'str', 'bp', 'pl', 'ul', 'hp', '名', '姓', '国', '市', '省', '州', '성'].includes(norm)) {
+      if (['site', 'name', 'ad', 'box', 'kod', 'web', 'mail', 'str', 'bp', 'pl', 'ul', 'hp', '名', '姓', '国', '市', '省', '州', '성'].includes(norm)) {
         continue;
       }
       for (const variant of new Set([cleaned, cleaned.replace(/\.$/u, ''), norm])) {
@@ -496,10 +506,10 @@ for (const lang of SUPPORTED_LABEL_LANGUAGES) {
 INLINE_LABEL_FORMS.sort((a, b) => b.raw.length - a.raw.length);
 
 const INLINE_LABEL_ALTERNATION = INLINE_LABEL_FORMS.map((f) => escapeRegex(f.raw)).join('|');
-// Matches a known label followed immediately by ":" or "：" (with optional trailing dot/space before colon).
+// Matches a known label followed immediately by ":" or "：" (with optional trailing dot and bounded horizontal spaces).
 // Boundary check is enforced programmatically on match index so we support both whitespace-delimited
-// ("Regione: Molise Provincia: CB") and camel/adjacent DOM concatenations ("PiemonteProvincia: TOCittà: Torino").
-const INLINE_LABEL_SCAN_RE = new RegExp(`(${INLINE_LABEL_ALTERNATION})\\.?\\s*[:：]`, 'giu');
+// ("Regione: Piemonte Provincia: TO") and camel/adjacent DOM concatenations ("PiemonteProvincia: TOCittà: Torino").
+const INLINE_LABEL_SCAN_RE = new RegExp(`(${INLINE_LABEL_ALTERNATION})\\.?[ \\t]{0,8}[:：]`, 'giu');
 
 export interface ClassifyDirectoryLabelOptions {
   readonly tableHeader?: boolean;
@@ -512,6 +522,11 @@ export interface ClassifyDirectoryLabelOptions {
 }
 
 const CP_VALUE_SHAPE_RE = /^(?:[A-Z]{1,2}-)?\d{4,6}(?:-\d{3,4})?$/iu;
+const BR_CEP_VALUE_RE = /^\d{2}\.?\d{3}-\d{3}\b/u;
+const STATUS_NON_GEO_VALUE_RE =
+  /^(?:active|inactive|activo|activa|inactivo|inactiva|ativo|inativo|attivo|inattivo|pending|pendiente|suspended|suspendido|sospeso|open|closed|abierto|cerrado|aperto|chiuso|approved|valid|enabled|disabled|ordinario|effettivo|associato|socio|member|regular|full|verified)$/iu;
+const TR_COMPANY_TRADE_NAME_RE =
+  /\b(?:a\.?\s?ş\.?|ltd\.?|şti\.?|sti\.?|san\.?|sanayi|tic\.?|ticaret|holding|grup|group|mühendislik|muhendislik|inşaat|insaat|enerji|makin[ae]|otomasyon|elektronik|teknoloji|endüstri|endustri|ithalat|ihracat|pazarlama|anonim|limited)\b/iu;
 
 function langPrefix(pageLangHint?: string): string {
   return (pageLangHint ?? '').trim().toLowerCase().split(/[-_]/u)[0] ?? '';
@@ -537,6 +552,53 @@ function isContextAllowed(norm: string, kind: DirectoryFieldKind, opts?: Classif
       return CP_VALUE_SHAPE_RE.test(opts.valueHint.trim());
     }
     return true;
+  }
+  if (norm === 'cep') {
+    if (lang === 'pt' || tld === 'BR' || tld === 'PT') {
+      return kind === 'postalCode';
+    }
+    if (lang === 'tr' || tld === 'TR') {
+      return kind === 'phone';
+    }
+    if (opts?.valueHint !== undefined && BR_CEP_VALUE_RE.test(opts.valueHint.trim())) {
+      return kind === 'postalCode';
+    }
+    return false;
+  }
+  if (norm === 'cap' || norm === 'c.a.p.' || norm === 'c.a.p') {
+    return kind === 'postalCode' && (lang === 'it' || tld === 'IT');
+  }
+  if (norm === 'kraj') {
+    if (lang === 'pl' || tld === 'PL') return kind === 'country';
+    if (lang === 'cs' || lang === 'sk' || tld === 'CZ' || tld === 'SK') return kind === 'region';
+    return false;
+  }
+  if (norm === 'unvan' || norm === 'unvani') {
+    if (lang !== 'tr' && tld !== 'TR') return false;
+    if (opts?.tableHeader) {
+      return norm === 'unvan' ? kind === 'company' : kind === 'title';
+    }
+    if (opts?.valueHint !== undefined) {
+      const val = opts.valueHint.trim();
+      const looksCompany = val.length > 48 || TR_COMPANY_TRADE_NAME_RE.test(val);
+      return looksCompany ? kind === 'company' : kind === 'title';
+    }
+    return norm === 'unvan' ? kind === 'company' : kind === 'title';
+  }
+  if (norm === 'stato') {
+    if (kind !== 'country' || (lang !== 'it' && tld !== 'IT')) return false;
+    if (opts?.valueHint !== undefined && STATUS_NON_GEO_VALUE_RE.test(opts.valueHint.trim())) return false;
+    return true;
+  }
+  if (norm === 'estado') {
+    const isIberianOrLatam =
+      lang === 'es' || lang === 'pt' || ['ES', 'BR', 'PT', 'MX', 'AR', 'CO', 'CL', 'PE', 'UY'].includes(tld);
+    if (kind !== 'region' || !isIberianOrLatam) return false;
+    if (opts?.valueHint !== undefined && STATUS_NON_GEO_VALUE_RE.test(opts.valueHint.trim())) return false;
+    return true;
+  }
+  if (norm === 'standard') {
+    return kind === 'phone' && (lang === 'fr' || tld === 'FR' || tld === 'BE' || tld === 'CH');
   }
   if (norm === 'il') {
     return lang === 'tr' || tld === 'TR';
@@ -589,11 +651,16 @@ export function classifyDirectoryLabel(
   opts?: ClassifyDirectoryLabelOptions,
 ): DirectoryFieldKind | undefined {
   if (!raw || raw.length > 80) return undefined;
-  const cacheKey = `${raw}\0${opts?.tableHeader ? 1 : 0}${opts?.allowNordicBy ? 1 : 0}${opts?.allowRomanceCp ? 1 : 0}${opts?.allowItalianNameParts ? 1 : 0}\0${opts?.pageLangHint ?? ''}\0${opts?.pageTldCountryHint ?? ''}`;
-  if (CLASSIFY_LABEL_CACHE.has(cacheKey)) return CLASSIFY_LABEL_CACHE.get(cacheKey);
+  const canCache = opts?.valueHint === undefined;
+  const cacheKey = canCache
+    ? `${raw}\0${opts?.tableHeader ? 1 : 0}${opts?.allowNordicBy ? 1 : 0}${opts?.allowRomanceCp ? 1 : 0}${opts?.allowItalianNameParts ? 1 : 0}\0${opts?.pageLangHint ?? ''}\0${opts?.pageTldCountryHint ?? ''}`
+    : '';
+  if (canCache && CLASSIFY_LABEL_CACHE.has(cacheKey)) return CLASSIFY_LABEL_CACHE.get(cacheKey);
   const remember = (val: DirectoryFieldKind | undefined) => {
-    if (CLASSIFY_LABEL_CACHE.size >= CLASSIFY_LABEL_CACHE_MAX) CLASSIFY_LABEL_CACHE.clear();
-    CLASSIFY_LABEL_CACHE.set(cacheKey, val);
+    if (canCache) {
+      if (CLASSIFY_LABEL_CACHE.size >= CLASSIFY_LABEL_CACHE_MAX) CLASSIFY_LABEL_CACHE.clear();
+      CLASSIFY_LABEL_CACHE.set(cacheKey, val);
+    }
     return val;
   };
   const norm = normalizeDirectoryLabel(raw);
@@ -735,18 +802,37 @@ export function splitInlineMultilingualFields(
     const cur = hits[i]!;
     const nextStart = i + 1 < hits.length ? hits[i + 1]!.start : cleaned.length;
     let rawVal = cleaned.slice(cur.valueStart, nextStart);
-    // Trim at hard newline only if the next label wasn't on a following line of a multi-line address
+    // Keep same-line values from bleeding across hard newlines into unrelated subsequent lines
+    // (e.g. "<p>Stato: Attivo</p>\n<p>Socio: Ordinario</p>"). If the value starts on the next line, take that single line.
+    rawVal = rawVal.replace(/^[ \t\-–—]+/u, '');
+    if (rawVal.startsWith('\n')) {
+      rawVal = rawVal.replace(/^\n+/u, '');
+    }
+    const nlIdx = rawVal.indexOf('\n');
+    if (nlIdx >= 0) {
+      rawVal = rawVal.slice(0, nlIdx);
+    }
     rawVal = rawVal
       .replace(/^[\s\-–—]+/u, '')
       .replace(/[\s;|•·]+$/u, '')
       .replace(/\s+/gu, ' ')
       .trim();
     if (!rawVal) continue;
-    // Re-validate context-sensitive CP value when applicable
-    if (cur.kind === 'postalCode' && /^c\.?\s*p\.?$/iu.test(cur.label) && !CP_VALUE_SHAPE_RE.test(rawVal)) {
-      continue;
+    // Re-evaluate context-sensitive labels (e.g. CP, CEP, Ünvan, Stato, Estado) using the extracted value shape.
+    let finalKind: DirectoryFieldKind | undefined = cur.kind;
+    const normLabel = normalizeDirectoryLabel(cur.label);
+    if (CONTEXT_SENSITIVE_LABELS.has(normLabel)) {
+      finalKind = classifyDirectoryLabel(cur.label, {
+        allowNordicBy: opts?.allowNordicBy,
+        allowRomanceCp: opts?.allowRomanceCp,
+        allowItalianNameParts: opts?.allowItalianNameParts,
+        pageLangHint: opts?.pageLangHint,
+        pageTldCountryHint: opts?.pageTldCountryHint,
+        valueHint: rawVal,
+      });
     }
-    fields.push({ kind: cur.kind, label: cur.label, value: rawVal });
+    if (!finalKind) continue;
+    fields.push({ kind: finalKind, label: cur.label, value: rawVal });
   }
   return fields;
 }
