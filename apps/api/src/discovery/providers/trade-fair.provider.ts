@@ -30,8 +30,10 @@ import {
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
 import {
   logSourceDomainHealth,
+  outcomeFromBlockSignal,
   resolveBlockSignalFromError,
   SourceDomainHealthTracker,
+  type BreakerDomainBlockReason,
 } from '../source-domain-health';
 
 const PARSER_VERSION = 'trade_fair/v1';
@@ -110,8 +112,9 @@ export class TradeFairDiscoveryProvider implements CompanyDiscoveryAdapter {
 
     try {
       for (const fair of fairs) {
-        if (domainHealth.isDomainBlocked(fair.exhibitorUrl)) {
-          this.log(`skip ${fair.slug}: domain blocked in current query`);
+        const algoliaHost = algoliaHostForFair(fair);
+        if (domainHealth.isDomainBlocked(algoliaHost)) {
+          this.log(`skip ${fair.slug}: host blocked in current query`);
           continue;
         }
         const collector = createDiscoveryCompanyReceiptCollector({
@@ -136,12 +139,7 @@ export class TradeFairDiscoveryProvider implements CompanyDiscoveryAdapter {
           ) {
             throw err;
           }
-          const signal = resolveBlockSignalFromError(err);
-          domainHealth.recordAttempt(fair.exhibitorUrl, {
-            succeeded: false,
-            denied: signal !== 'none',
-            blockSignal: signal,
-          });
+          domainHealth.recordAttempt(algoliaHost, outcomeFromBlockSignal(resolveBlockSignalFromError(err)));
           observations.push(collector.finish([]));
           this.log(`skip ${fair.slug}: ${String(err).slice(0, 100)}`);
           continue; // 单展会失败/闸门拒绝不影响其余（如 key 换届失效、SUSPENDED）
@@ -156,7 +154,7 @@ export class TradeFairDiscoveryProvider implements CompanyDiscoveryAdapter {
           }
         }
         domainHealth.recordAttempt(
-          fair.exhibitorUrl,
+          algoliaHost,
           { succeeded: true, denied: false, blockSignal: 'none' },
           { companies: recordIndexes.length, contacts: pulled.contactsCount },
         );
@@ -195,24 +193,37 @@ export class TradeFairDiscoveryProvider implements CompanyDiscoveryAdapter {
     const ctx: ToolContext = { ...toolCtx, onDurableReceipt: undefined, purpose: 'discovery' };
     const dedup = new Map<string, ProviderCompanyRecord>();
     const domainHealth = new SourceDomainHealthTracker();
+    const blockedHosts = new Set<string>();
+    let firstBlockReason: BreakerDomainBlockReason | undefined;
     try {
       for (const fair of fairs) {
-        if (domainHealth.isDomainBlocked(fair.exhibitorUrl)) continue;
+        const algoliaHost = algoliaHostForFair(fair);
+        const priorReason = domainHealth.domainBlockReason(algoliaHost);
+        if (priorReason) {
+          blockedHosts.add(algoliaHost);
+          firstBlockReason ??= priorReason;
+          continue;
+        }
         for (let page = 0; page < maxPages; page++) {
           signal.throwIfAborted();
-          if (domainHealth.isDomainBlocked(fair.exhibitorUrl)) break;
+          const activeReason = domainHealth.domainBlockReason(algoliaHost);
+          if (activeReason) {
+            blockedHosts.add(algoliaHost);
+            firstBlockReason ??= activeReason;
+            break;
+          }
           let data: TradeFairAlgoliaOutput;
           try {
             ({ data } = await invokeAlgolia(broker, ctx, { fairSlug: fair.slug, page, limit }));
           } catch (err) {
             if (signal.aborted || isExecutionControlError(err)) throw err;
-            const blockSignal = resolveBlockSignalFromError(err);
-            domainHealth.recordAttempt(fair.exhibitorUrl, {
-              succeeded: false,
-              denied: blockSignal !== 'none',
-              blockSignal,
-            });
-            if (domainHealth.isDomainBlocked(fair.exhibitorUrl)) break;
+            domainHealth.recordAttempt(algoliaHost, outcomeFromBlockSignal(resolveBlockSignalFromError(err)));
+            const trippedReason = domainHealth.domainBlockReason(algoliaHost);
+            if (trippedReason) {
+              blockedHosts.add(algoliaHost);
+              firstBlockReason ??= trippedReason;
+              break;
+            }
             throw err;
           }
           if (data.pagination?.fairSlug !== fair.slug || data.pagination.page !== page) {
@@ -232,7 +243,7 @@ export class TradeFairDiscoveryProvider implements CompanyDiscoveryAdapter {
             }
           }
           domainHealth.recordAttempt(
-            fair.exhibitorUrl,
+            algoliaHost,
             { succeeded: true, denied: false, blockSignal: 'none' },
             { companies: addedCompanies, contacts: contactsCount },
           );
@@ -242,7 +253,29 @@ export class TradeFairDiscoveryProvider implements CompanyDiscoveryAdapter {
     } finally {
       logSourceDomainHealth('trade_fair', domainHealth.summarize(), 'native');
     }
-    return { records: [...dedup.values()], costCents: 0 };
+    const records = [...dedup.values()];
+    return {
+      records,
+      costCents: 0,
+      ...(blockedHosts.size > 0 && firstBlockReason
+        ? {
+            diagnostics: {
+              partial: true,
+              blockedDomains: [...blockedHosts],
+              blockReason: firstBlockReason,
+            },
+            ...(records.length === 0
+              ? {
+                  outcome: {
+                    errorClass: 'EMPTY_RESULT' as const,
+                    reasonCode: 'NO_ROWS',
+                    issues: [`DOMAIN_BLOCKED:${firstBlockReason}`],
+                  },
+                }
+              : {}),
+          }
+        : {}),
+    };
   }
 
   private async pullFair(
@@ -267,6 +300,10 @@ export class TradeFairDiscoveryProvider implements CompanyDiscoveryAdapter {
     });
     return { records, contactsCount };
   }
+}
+
+function algoliaHostForFair(fair: TradeFairTemplate): string {
+  return `${fair.algolia.appId.toLowerCase()}-dsn.algolia.net`;
 }
 
 function invokeAlgolia(broker: ExecutionBroker, ctx: ToolContext, input: TradeFairAlgoliaInput) {

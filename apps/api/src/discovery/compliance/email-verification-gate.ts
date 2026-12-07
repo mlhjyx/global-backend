@@ -4,10 +4,11 @@ import { EmailVerifyContext, LawfulBasis, LawfulBasisKind } from '../provider-co
 /**
  * 邮箱验证门（按产品负责人 2026-12-07 口径更新）：
  *
- *  - 禁联名单（`suppression_list` 与本空间禁联）命中 → 一律最先拦截（不探测、不计费）。
+ *  - 禁联名单（`suppression_list` 全局禁联与本空间公司级/域名禁联）命中 → 一律最先拦截（不探测、不计费）；
+ *    按 #1320 口径，单个邮箱的本空间禁联只拦发信，不拦收录与验证。
  *  - 职能邮箱（`kind='role'`）→ 默认自动探测。
  *  - 人名邮箱（`kind='personal'`）→ 默认允许验证（无单条 LIA 亦放行并合成 `legitimate_interest` 依据留痕）；
- *    仅当显式配置 `EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=false|0|no` 或调用方传
+ *    仅当显式配置 `EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=false|0|no|off` 或调用方传
  *    `ctx.allowPersonalWithoutBasis = false` 且无有效 `lawfulBasis` 时拦截。
  *  - 验证费用上限、每地址/每公司调用帽与供应商熔断均保持不变。
  *
@@ -22,7 +23,7 @@ export const LAWFUL_BASIS_KINDS: readonly LawfulBasisKind[] = [
 ];
 
 export interface EmailVerificationPolicy {
-  /** 无 lawfulBasis 时是否允许探测人名邮箱（默认 true；显式设 false|0|no 关闭）。 */
+  /** 无 lawfulBasis 时是否允许探测人名邮箱（默认 true；显式设 false|0|no|off 关闭）。 */
   allowPersonalWithoutBasis: boolean;
 }
 
@@ -59,12 +60,12 @@ export function stampLawfulBasis(basis: LawfulBasis, recordedBy: string, recorde
 /**
  * 从 env + 每次调用的显式开关解析策略。
  * 默认允许无单条 LIA 验证人名邮箱（2026-12-07 负责人决策：不设合规卡点，仍遵守禁联与费用熔断）；
- * 仅当显式设置 `EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=false|0|no` 时关闭。
+ * 仅当显式设置 `EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS=false|0|no|off` 时关闭。
  * `ctx.allowPersonalWithoutBasis` 优先（逐次覆盖）。
  */
 export function resolveEmailVerificationPolicy(ctx?: EmailVerifyContext): EmailVerificationPolicy {
   const raw = (process.env.EMAIL_VERIFY_ALLOW_PERSONAL_WITHOUT_BASIS ?? '').trim();
-  const envDefault = !/^(0|false|no)$/iu.test(raw);
+  const envDefault = !/^(0|false|no|off)$/iu.test(raw);
   return { allowPersonalWithoutBasis: ctx?.allowPersonalWithoutBasis ?? envDefault };
 }
 

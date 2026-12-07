@@ -140,6 +140,7 @@ import {
   classifyHttpGetHealthOutcome,
   classifyRenderedHtmlHealthOutcome,
   logSourceDomainHealth,
+  outcomeFromBlockSignal,
   resolveBlockSignalFromError,
   SourceDomainHealthTracker,
 } from '../source-domain-health';
@@ -354,12 +355,7 @@ export class PublicWebDiscoveryProvider
           if (s.status === 'rejected' && isDiscoveryCompanyLineageInvalid(s.reason)) throw s.reason;
           if (s.status !== 'fulfilled') {
             domainOutcomes.set(domain, { ruleCode: 'PUBLIC_WEB_EXTRACTION_FAILED' });
-            const signal = resolveBlockSignalFromError(s.reason);
-            domainHealth.recordAttempt(domain, {
-              succeeded: false,
-              denied: signal !== 'none',
-              blockSignal: signal,
-            });
+            domainHealth.recordAttempt(domain, outcomeFromBlockSignal(resolveBlockSignalFromError(s.reason)));
             continue;
           }
           const recordIndexes: number[] = [];
@@ -380,12 +376,7 @@ export class PublicWebDiscoveryProvider
             }
           } else {
             domainOutcomes.set(domain, { ruleCode: s.value.ruleCode ?? 'PUBLIC_WEB_EXTRACTION_FAILED' });
-            const signal = resolveBlockSignalFromError(s.value.failureReason);
-            domainHealth.recordAttempt(domain, {
-              succeeded: false,
-              denied: signal !== 'none',
-              blockSignal: signal,
-            });
+            domainHealth.recordAttempt(domain, outcomeFromBlockSignal(resolveBlockSignalFromError(s.value.failureReason)));
           }
           if (s.value.collector) {
             observations.push(s.value.collector.finish(recordIndexes));
@@ -752,12 +743,7 @@ export class PublicWebDiscoveryProvider
           if (observedFetch) {
             domainHealth.recordAttempt(company.domain!, classifyFetchHealthOutcome(observedFetch));
           } else {
-            const signal = resolveBlockSignalFromError(error);
-            domainHealth.recordAttempt(company.domain!, {
-              succeeded: false,
-              denied: signal !== 'none',
-              blockSignal: signal,
-            });
+            domainHealth.recordAttempt(company.domain!, outcomeFromBlockSignal(resolveBlockSignalFromError(error)));
           }
         }
         throw error;
@@ -783,12 +769,7 @@ export class PublicWebDiscoveryProvider
         return res;
       } catch (error) {
         if (!isExecutionControlError(error) && !ctx.signal?.aborted) {
-          const signal = resolveBlockSignalFromError(error);
-          domainHealth.recordAttempt(company.domain!, {
-            succeeded: false,
-            denied: signal !== 'none',
-            blockSignal: signal,
-          });
+          domainHealth.recordAttempt(company.domain!, outcomeFromBlockSignal(resolveBlockSignalFromError(error)));
         }
         throw error;
       }
@@ -849,12 +830,7 @@ export class PublicWebDiscoveryProvider
         }
       } catch (error) {
         if (!isPublicHttpTransportFailure(error) && isExecutionControlError(error)) throw error;
-        const signal = resolveBlockSignalFromError(error);
-        domainHealth.recordAttempt(company.domain!, {
-          succeeded: false,
-          denied: signal !== 'none',
-          blockSignal: signal,
-        });
+        domainHealth.recordAttempt(company.domain!, outcomeFromBlockSignal(resolveBlockSignalFromError(error)));
       }
       return null;
     };

@@ -38,6 +38,8 @@ export {
   HOT_FRESHNESS_MAX_DAYS,
   isBlockedNonCompanyDomain,
   isFactCompleteForSkipCrawl,
+  isHardErrorPageText,
+  isHardWafChallengeText,
   isHardWafOrErrorText,
   isParkedOrErrorPage,
   isWafOrStubWebsiteSummary,

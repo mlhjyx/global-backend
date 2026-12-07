@@ -260,6 +260,12 @@ export interface DiscoveryResult {
   retailFiltered?: number;
   /** Optional structured outcome (additive; ignored by callers that don't read it). */
   outcome?: DiscoveryOutcome;
+  /** Optional non-PII degradation diagnostics (e.g. partial results returned after a per-domain hard block). */
+  diagnostics?: Readonly<{
+    partial?: boolean;
+    blockedDomains?: readonly string[];
+    blockReason?: import('./source-domain-health').BreakerDomainBlockReason;
+  }>;
   /** Rate-limit deferral accounting (additive; omitted when nothing was deferred). */
   rateLimitDeferrals?: RateLimitDeferrals;
 }

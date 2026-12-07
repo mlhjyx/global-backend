@@ -702,9 +702,17 @@ export function createCrawl4aiFetchTool(
       let sitemapRoots: readonly string[] = [];
       const directoryPage = ctx.taskContractId === 'discovery.extract_list' ? ctx.directoryPage : undefined;
       const onPageFetchHealth = ctx.onPageFetchHealth;
+      const emitPageFetchHealth = (observed: import('../discovery/directory-page-receipts').DirectoryPageFetch) => {
+        if (!onPageFetchHealth) return;
+        try {
+          onPageFetchHealth(observed);
+        } catch {
+          // Observe-only health hook must never fail or alter the underlying fetch.
+        }
+      };
       const emitFetch = (observed: import('../discovery/directory-page-receipts').DirectoryPageFetch) => {
         directoryPage?.onFetch(observed);
-        onPageFetchHealth?.(observed);
+        emitPageFetchHealth(observed);
       };
       const checkRobots = async (url: string, pdfRedirect = false) => {
         if (directoryPage && (!directoryPage.admit(url) || (pdfRedirect && !ctx.admitPageNavigation))) {
@@ -739,7 +747,7 @@ export function createCrawl4aiFetchTool(
               ? { status: 'error', reason: 'rate_limit', url }
               : { status: 'denied', reason: 'robots', url });
           } else {
-            onPageFetchHealth?.({ status: 'denied', reason: 'robots', url });
+            emitPageFetchHealth({ status: 'denied', reason: 'robots', url });
           }
         }
         return allowed;

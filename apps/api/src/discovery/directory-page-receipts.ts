@@ -23,6 +23,8 @@ export interface DirectoryPageFetch {
   url?: string | null;
   httpStatus?: number;
   blockSignal?: StaticPageBlockSignal;
+  /** When `reason === 'domain_blocked'`, records which prior hard block tripped the breaker without emitting a fake httpStatus/blockSignal. */
+  domainBlockedBy?: import('./source-domain-health').BreakerDomainBlockReason;
 }
 
 export interface DirectoryPageObserver {

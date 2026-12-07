@@ -18,7 +18,12 @@ import { sitemapEvidenceUrl } from '../../adapters/sitemap-navigation';
 import { cachedSitemaps } from '../../adapters/robots';
 import { isCrawl4aiRenderEmptyHtml, type CrawlHtmlResult } from '../../adapters/web-crawler';
 import { isExecutionControlError } from '../../execution-budget/execution-control-error';
-import { isHardWafOrErrorText, isWafOrStubWebsiteSummary } from '../../shared-facts';
+import {
+  isHardErrorPageText,
+  isHardWafChallengeText,
+  isHardWafOrErrorText,
+  isWafOrStubWebsiteSummary,
+} from '../../shared-facts';
 import { artifactSubjectSkipReason } from '../../tools/artifact-subject-denial';
 import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
 import { BudgetExceededError, BudgetOperationReplayError } from '../../tools/budget-store';
@@ -45,6 +50,7 @@ import { companyWebsiteSource, type CompanyOverviewPage } from '../website-profi
 import type { BuyerWebsitePage } from './buyer-qualification';
 import type { CrawlSingleflight } from './crawl-singleflight';
 import {
+  isBreakerDomainBlockSignal,
   logSourceDomainHealth,
   SourceDomainHealthTracker,
   type SourceDomainBlockSignal,
@@ -282,7 +288,8 @@ async function tryBoundedCrawl4aiRender(
   spaMode: boolean,
 ): Promise<
   | { readonly kind: 'ok'; readonly html: string; readonly finalUrl: string; readonly usedWwwRetry: boolean }
-  | { readonly kind: 'robots_blocked' | 'policy_denied'; readonly finalUrl: string; readonly usedWwwRetry: boolean }
+  | { readonly kind: 'robots_blocked' | 'policy_denied' | 'error_page'; readonly finalUrl: string; readonly usedWwwRetry: boolean }
+  | { readonly kind: 'waf_blocked'; readonly blockSignal: 'captcha' | 'login_wall' | 'waf'; readonly finalUrl: string; readonly usedWwwRetry: boolean }
   | { readonly kind: 'empty'; readonly usedWwwRetry: boolean }
 > {
   // A different host must first produce its own admitted static response.
@@ -294,8 +301,22 @@ async function tryBoundedCrawl4aiRender(
       toolCtx(input, `${tag}:render:${spaMode ? 'slow' : 'short'}`));
     if (rendered.data.robotsBlocked) return { kind: 'robots_blocked', finalUrl: primaryUrl, usedWwwRetry };
     const html = isCrawl4aiRenderEmptyHtml(rendered.data.html) ? '' : rendered.data.html;
-    if (html && isHardWafOrErrorText(websiteLegalText(html).slice(0, 1500))) return { kind: 'policy_denied', finalUrl: primaryUrl, usedWwwRetry };
-    if (html && !isWafStubHtml(html)) return { kind: 'ok', html, finalUrl: rendered.data.url || primaryUrl, usedWwwRetry };
+    if (html) {
+      const legalHead = websiteLegalText(html).slice(0, 1500);
+      const assessed = assessStaticPage(html, rendered.data.url || primaryUrl);
+      if ((assessed.decision === 'denied' && assessed.blockSignal) || isHardWafChallengeText(legalHead)) {
+        return {
+          kind: 'waf_blocked',
+          blockSignal: assessed.blockSignal ?? 'waf',
+          finalUrl: primaryUrl,
+          usedWwwRetry,
+        };
+      }
+      if (assessed.errorPage || isHardErrorPageText(legalHead)) {
+        return { kind: 'error_page', finalUrl: primaryUrl, usedWwwRetry };
+      }
+      if (!isWafStubHtml(html)) return { kind: 'ok', html, finalUrl: rendered.data.url || primaryUrl, usedWwwRetry };
+    }
   } catch (error) {
     if (shouldRethrowBrokerError(error)) throw error;
     input.signal?.throwIfAborted();
@@ -330,7 +351,7 @@ async function fetchSinglePageHtml(
         : raw.output?.status === 403 ? 'http_403'
           : raw.output?.status === 429 ? 'http_429'
             : raw.output?.blocked === 'robots_disallowed' ? 'robots'
-              : 'none';
+              : 'policy_denied';
     return {
       html: '',
       finalUrl: raw.finalUrl,
@@ -389,6 +410,11 @@ async function fetchSinglePageHtml(
 
   if (assessment.decision !== RENDER_REASON || !allowCrawl4aiFallback || isPdfDocumentUrl(raw.finalUrl)) {
     const usableRaw = rawIsWafStub ? '' : rawText;
+    const rawBlockSignal: SourceDomainBlockSignal | undefined = !rawIsWafStub
+      ? (typeof raw.output?.status === 'number' && raw.output.status >= 500 && raw.output.status <= 599
+          ? 'error_page'
+          : undefined)
+      : assessment.blockSignal ?? 'error_page';
     return {
       html: usableRaw,
       finalUrl: raw.finalUrl,
@@ -398,8 +424,12 @@ async function fetchSinglePageHtml(
       usedWwwRetry: raw.usedWwwRetry,
       pdfSkipped: false,
       robotsBlocked: false,
-      failureReason: usableRaw ? null : rawIsWafStub ? 'WAF_BLOCKED' : (raw.failureReason ?? 'HTTP_EMPTY'),
-      ...(rawIsWafStub ? { blockSignal: assessment.blockSignal ?? 'waf' } : {}),
+      failureReason: usableRaw
+        ? null
+        : rawIsWafStub
+          ? (rawBlockSignal === 'error_page' ? 'ERROR_PAGE' : 'WAF_BLOCKED')
+          : (raw.failureReason ?? 'HTTP_EMPTY'),
+      ...(rawBlockSignal ? { blockSignal: rawBlockSignal } : {}),
     };
   }
 
@@ -410,7 +440,22 @@ async function fetchSinglePageHtml(
     raw.usedWwwRetry,
     false,
   );
-  if (rendered.kind === 'robots_blocked' || rendered.kind === 'policy_denied') {
+  if (
+    rendered.kind === 'robots_blocked' ||
+    rendered.kind === 'policy_denied' ||
+    rendered.kind === 'waf_blocked' ||
+    rendered.kind === 'error_page'
+  ) {
+    const blockSignal: SourceDomainBlockSignal =
+      rendered.kind === 'waf_blocked' ? rendered.blockSignal
+        : rendered.kind === 'robots_blocked' ? 'robots'
+          : rendered.kind === 'policy_denied' ? 'policy_denied'
+            : 'error_page';
+    const failureReason =
+      rendered.kind === 'robots_blocked' ? 'ROBOTS_BLOCKED'
+        : rendered.kind === 'policy_denied' ? 'TOOL_POLICY_DENIED'
+          : rendered.kind === 'error_page' ? 'ERROR_PAGE'
+            : 'WAF_BLOCKED';
     return {
       html: '',
       finalUrl: rendered.finalUrl,
@@ -419,8 +464,8 @@ async function fetchSinglePageHtml(
       usedWwwRetry: rendered.usedWwwRetry,
       pdfSkipped: false,
       robotsBlocked: rendered.kind === 'robots_blocked',
-      failureReason: rendered.kind === 'robots_blocked' ? 'ROBOTS_BLOCKED' : 'TOOL_POLICY_DENIED',
-      blockSignal: rendered.kind === 'robots_blocked' ? 'robots' : 'waf',
+      failureReason,
+      blockSignal,
     };
   }
   if (rendered.kind === 'ok') {
@@ -668,7 +713,7 @@ async function extractCompanyWebsiteStreamingDirect(
       page.blockSignal ?? (page.robotsBlocked ? 'robots' : 'none');
     domainHealth.recordAttempt(targetUrl, {
       succeeded: Boolean(page.html),
-      denied: signal !== 'none',
+      denied: isBreakerDomainBlockSignal(signal) || signal === 'robots',
       blockSignal: signal,
     });
   };

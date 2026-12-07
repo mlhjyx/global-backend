@@ -978,7 +978,7 @@ function isRateLimitError(error: string | null | undefined): boolean {
 
 /**
  * 为图片 OCR 邮箱候选构造受治理的邮箱验证器（M3 + M9）：
- *  - 先过禁联（邮箱/域）与邮箱验证门（遵循 `resolveEmailVerificationPolicy()`，默认允许无单条 LIA 验证，显式配 `false|0|no` 时关闭）；
+ *  - 先过禁联（邮箱/域）与邮箱验证门（遵循 `resolveEmailVerificationPolicy()`，默认允许无单条 LIA 验证，显式配 `false|0|no|off` 时关闭）；
  *  - 付费外部验证器必须先过 `data_provider`/`source_policy` 门和熔断检查，且可用数量 ≥ 2（满足双正票规则）才发起调用，
  *    每地址 `maxCalls=2`，每步记录熔断结果（含 `rate_limited` / 配额冷却）并累计 `costMicrousd` 记账，
  *    同时把完整验证步骤随 VALID 结果返回给持久化层同步落 `contact_point_verification_event` 与 VALID 状态，避免后续重复付费；

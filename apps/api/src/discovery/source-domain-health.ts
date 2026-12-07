@@ -1,4 +1,5 @@
 import { assessStaticPage } from '../adapters/static-page-evidence';
+import { ToolPolicyDenied } from '../tools/tool-policy-denied';
 import type { DirectoryPageFetch, DirectoryPageReceipt } from './directory-page-receipts';
 import { normalizeDomain } from './identity';
 
@@ -14,7 +15,9 @@ export type BreakerDomainBlockReason = HardDomainBlockReason | 'waf';
 export type SourceDomainBlockSignal =
   | 'none'
   | BreakerDomainBlockReason
-  | 'robots';
+  | 'robots'
+  | 'error_page'
+  | 'policy_denied';
 
 export type SourceDomainBlockCounts = {
   readonly http401: number;
@@ -36,6 +39,8 @@ export type SourceDomainHealthLedgerEntry = {
   readonly successes: number;
   readonly blocked: number;
   readonly blocks: SourceDomainBlockCounts;
+  readonly errorPages: number;
+  readonly policyDenied: number;
   readonly companies: number;
   readonly contacts: number;
 };
@@ -57,6 +62,8 @@ interface MutableDomainBucket {
   loginWall: number;
   waf: number;
   robots: number;
+  errorPages: number;
+  policyDenied: number;
   companies: number;
   contacts: number;
 }
@@ -73,6 +80,8 @@ function emptyBucket(): MutableDomainBucket {
     loginWall: 0,
     waf: 0,
     robots: 0,
+    errorPages: 0,
+    policyDenied: 0,
     companies: 0,
     contacts: 0,
   };
@@ -93,6 +102,8 @@ function toEntry(domain: string, bucket: MutableDomainBucket): SourceDomainHealt
       waf: bucket.waf,
       robots: bucket.robots,
     },
+    errorPages: bucket.errorPages,
+    policyDenied: bucket.policyDenied,
     companies: bucket.companies,
     contacts: bucket.contacts,
   };
@@ -127,6 +138,14 @@ export function isBreakerDomainBlockSignal(
   );
 }
 
+export function outcomeFromBlockSignal(signal: SourceDomainBlockSignal): SourceDomainAttemptOutcome {
+  return {
+    succeeded: false,
+    denied: isBreakerDomainBlockSignal(signal) || signal === 'robots',
+    blockSignal: signal,
+  };
+}
+
 /**
  * Map a `DirectoryPageFetch` observation into an attempt outcome for health
  * counting and per-domain circuit breaking.
@@ -138,6 +157,9 @@ export function isBreakerDomainBlockSignal(
 export function classifyFetchHealthOutcome(
   fetch: Pick<DirectoryPageFetch, 'status' | 'reason' | 'httpStatus' | 'blockSignal'>,
 ): SourceDomainAttemptOutcome {
+  if (fetch.reason === 'domain_blocked' || fetch.reason === 'not_dispatched') {
+    return { succeeded: false, denied: false, blockSignal: 'none' };
+  }
   if (fetch.httpStatus === 401) {
     return { succeeded: false, denied: true, blockSignal: 'http_401' };
   }
@@ -151,13 +173,31 @@ export function classifyFetchHealthOutcome(
     if (fetch.reason === 'robots') {
       return { succeeded: false, denied: true, blockSignal: 'robots' };
     }
+    if (fetch.reason === 'error_page') {
+      return { succeeded: false, denied: false, blockSignal: 'error_page' };
+    }
+    if (
+      fetch.reason === 'policy' ||
+      fetch.reason === 'egress_blocked' ||
+      fetch.reason === 'redirect_scope' ||
+      fetch.reason === 'invalid_url' ||
+      fetch.reason === 'artifact_subject_hold'
+    ) {
+      return { succeeded: false, denied: false, blockSignal: 'policy_denied' };
+    }
     if (fetch.blockSignal === 'captcha' || fetch.blockSignal === 'login_wall' || fetch.blockSignal === 'waf') {
       return { succeeded: false, denied: true, blockSignal: fetch.blockSignal };
     }
     if (fetch.reason === 'waf') {
       return { succeeded: false, denied: true, blockSignal: 'waf' };
     }
-    return { succeeded: false, denied: true, blockSignal: 'none' };
+    return { succeeded: false, denied: false, blockSignal: 'none' };
+  }
+  if (fetch.status === 'error' && fetch.reason === 'upstream_5xx') {
+    return { succeeded: false, denied: false, blockSignal: 'error_page' };
+  }
+  if (fetch.status === 'error' && fetch.reason === 'rate_limit') {
+    return { succeeded: false, denied: false, blockSignal: 'policy_denied' };
   }
   if (
     fetch.status === 'empty' &&
@@ -195,15 +235,25 @@ export function classifyHttpGetHealthOutcome(input: {
     return { succeeded: false, denied: true, blockSignal: 'robots' };
   }
   if (input.blocked) {
-    return { succeeded: false, denied: true, blockSignal: 'none' };
+    return { succeeded: false, denied: false, blockSignal: 'policy_denied' };
+  }
+  if (typeof input.status === 'number' && input.status >= 500 && input.status <= 599) {
+    return { succeeded: false, denied: false, blockSignal: 'error_page' };
   }
   if (input.ok && input.html) {
     const assessed = assessStaticPage(input.html, input.url);
     if (assessed.decision === 'denied') {
+      if (assessed.blockSignal) {
+        return {
+          succeeded: false,
+          denied: true,
+          blockSignal: assessed.blockSignal,
+        };
+      }
       return {
         succeeded: false,
-        denied: true,
-        blockSignal: assessed.blockSignal ?? 'waf',
+        denied: false,
+        blockSignal: 'error_page',
       };
     }
     return { succeeded: true, denied: false, blockSignal: 'none' };
@@ -228,21 +278,38 @@ export function classifyRenderedHtmlHealthOutcome(input: {
   }
   const assessed = assessStaticPage(input.html, input.url);
   if (assessed.decision === 'denied') {
+    if (assessed.blockSignal) {
+      return {
+        succeeded: false,
+        denied: true,
+        blockSignal: assessed.blockSignal,
+      };
+    }
     return {
       succeeded: false,
-      denied: true,
-      blockSignal: assessed.blockSignal ?? 'waf',
+      denied: false,
+      blockSignal: 'error_page',
     };
   }
   return { succeeded: true, denied: false, blockSignal: 'none' };
 }
 
 /**
- * Extract a hard block signal (401/403/429/captcha/login_wall/waf) from a
- * provider/tool error (e.g., Algolia `algolia 403: ...` or `ALGOLIA_HTTP_429`).
+ * Extract a block signal (401/403/429/captcha/login_wall/waf/robots/policy_denied) from a
+ * provider/tool error (e.g., Algolia `algolia 403: ...` or `ToolPolicyDenied`).
  */
 export function resolveBlockSignalFromError(error: unknown): SourceDomainBlockSignal {
+  if (error instanceof ToolPolicyDenied) return 'policy_denied';
   if (error && typeof error === 'object') {
+    const errName = (error as { name?: unknown }).name;
+    if (
+      errName === 'ToolPolicyDenied' ||
+      errName === 'EgressBlockedError' ||
+      errName === 'ExternalHttpActionDeniedError' ||
+      errName === 'RateLimitAcquireTimeoutError'
+    ) {
+      return 'policy_denied';
+    }
     const maybeStatus = (error as { status?: unknown; statusCode?: unknown }).status ??
       (error as { status?: unknown; statusCode?: unknown }).statusCode;
     if (maybeStatus === 401) return 'http_401';
@@ -259,6 +326,7 @@ export function resolveBlockSignalFromError(error: unknown): SourceDomainBlockSi
   if (/\bcaptcha\b/iu.test(message)) return 'captcha';
   if (/\blogin[_\s-]?wall\b|\blogin[_\s-]?required\b/iu.test(message)) return 'login_wall';
   if (/\brobots[_\s-]?disallowed\b/iu.test(message)) return 'robots';
+  if (/\btool[_\s-]?policy[_\s-]?denied\b|\bsource_policy_/iu.test(message)) return 'policy_denied';
   return 'none';
 }
 
@@ -308,7 +376,11 @@ export class SourceDomainHealthTracker {
       bucket.successes += 1;
     }
     const signal = outcome.blockSignal;
-    if (outcome.denied && signal !== 'none') {
+    if (signal === 'error_page') {
+      bucket.errorPages += 1;
+    } else if (signal === 'policy_denied') {
+      bucket.policyDenied += 1;
+    } else if (outcome.denied && signal !== 'none') {
       bucket.blocked += 1;
       switch (signal) {
         case 'http_401':

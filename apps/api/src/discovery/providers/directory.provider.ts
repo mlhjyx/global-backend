@@ -12,7 +12,9 @@ import {
 import { buildDirectoryPageHealth } from '../directory-source-health';
 import {
   classifyFetchHealthOutcome,
+  isBreakerDomainBlockSignal,
   logSourceDomainHealth,
+  outcomeFromBlockSignal,
   resolveBlockSignalFromError,
   SourceDomainHealthTracker,
   type BreakerDomainBlockReason,
@@ -313,10 +315,7 @@ type ProbedDirectoryListing = Readonly<{
 }>;
 
 function domainBlockedFetchReceipt(reason: BreakerDomainBlockReason): Omit<DirectoryPageFetch, 'url'> {
-  if (reason === 'http_401') return { status: 'denied', reason: 'domain_blocked', httpStatus: 401 };
-  if (reason === 'http_403') return { status: 'denied', reason: 'domain_blocked', httpStatus: 403 };
-  if (reason === 'http_429') return { status: 'denied', reason: 'domain_blocked', httpStatus: 429 };
-  return { status: 'denied', reason: 'domain_blocked', blockSignal: reason };
+  return { status: 'denied', reason: 'domain_blocked', domainBlockedBy: reason };
 }
 
 /**
@@ -354,12 +353,7 @@ function recordCrawledFetchHealth(
     return;
   }
   if (error !== undefined) {
-    const signal = resolveBlockSignalFromError(error);
-    domainHealth.recordAttempt(sourceUrl, {
-      succeeded: false,
-      denied: signal !== 'none',
-      blockSignal: signal,
-    });
+    domainHealth.recordAttempt(sourceUrl, outcomeFromBlockSignal(resolveBlockSignalFromError(error)));
     return;
   }
   domainHealth.recordAttempt(sourceUrl, {
@@ -374,6 +368,7 @@ type DirectoryProbe = Readonly<{
   listings: ReadonlyMap<string, ProbedDirectoryListing>;
   /** Flag-off path over the responses already read; unread pages are fetched as usual. */
   replay: DirectoryDiscoveryProvider;
+  hasCached: (url: string) => boolean;
   replayedUrls: ReadonlySet<string>;
   recordAttempt: (url: string, reviewedEntry?: string) => DirectoryPageReceipt;
   /** After the flag-off replay: probe receipts it never reached keep a truthful outcome. */
@@ -522,7 +517,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
             recordAttempt!, selection?.reviewedEntry, receiptCards) }) }
           : (probe?.replay ?? this).mineListing(url, query, ctx, policyCheck, denied, deferrals, skips, window, isBlockedDomain,
             domainHealth, selection?.receipt, probe?.recordAttempt ?? recordAttempt, selection?.reviewedEntry,
-            opts?.directoryCrawlDelayMs, cardMode, receiptCards, probe?.replayedUrls),
+            opts?.directoryCrawlDelayMs, cardMode, receiptCards, probe?.replayedUrls, probe?.hasCached),
         result: undefined as MinedDirectoryListing | undefined,
       };
     });
@@ -759,6 +754,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
     useCardEvidence = false,
     receiptCards?: WeakMap<DirectoryPageReceipt, readonly DirectoryCardEvidence[]>,
     replayedUrls?: ReadonlySet<string>,
+    hasCachedReplay?: (url: string) => boolean,
   ): AsyncGenerator<RateLimitDeferralScope, MinedDirectoryListing> {
     const out: MinedDirectoryRecord[] = [];
     const collectors: DiscoveryCompanyReceiptCollector[] = [];
@@ -778,8 +774,11 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         break;
       }
       if (useCardEvidence && (!receipt || receipt.ordinal > MAX_DIRECTORY_PAGE_ATTEMPTS)) break;
+      // Domain circuit breaker only stops new network requests; pages already cached by the
+      // probe phase replay locally with zero wire traffic and must not be dropped.
+      const cachedReplay = Boolean(hasCachedReplay?.(pageUrl));
       const priorDomainBlock = domainHealth.domainBlockReason(pageUrl);
-      if (priorDomainBlock) {
+      if (priorDomainBlock && !cachedReplay) {
         if (receipt) {
           receipt.fetch = domainBlockedFetchReceipt(priorDomainBlock);
           receipt.outcome = 'fetch';
@@ -945,7 +944,9 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
         if (listingEvidence?.cards) receiptCards?.set(receipt, listingEvidence.cards);
         if (receipt.fetch.status === 'denied') break;
       }
-      if (domainHealth.isDomainBlocked(sourceUrl)) break;
+      const replayed = Boolean(replayedUrls?.has(sourceUrl));
+      if (!replayed && domainHealth.isDomainBlocked(sourceUrl)) break;
+      if (replayed && observedFetch && isBreakerDomainBlockSignal(classifyFetchHealthOutcome(observedFetch).blockSignal)) break;
       if (retrying && textLength > 0) {
         deferrals.recovered += 1;
         retrying = false;
@@ -1172,6 +1173,7 @@ export class DirectoryDiscoveryProvider implements CompanyDiscoveryAdapter {
       mode,
       listings,
       replay: Object.create(this, { deps: { value: { ...this.deps, broker: replayBroker } } }) as DirectoryDiscoveryProvider,
+      hasCached: (url: string) => cache.has(url),
       replayedUrls,
       recordAttempt: (url, reviewedEntry) => reuse.get(url)?.shift() ?? recordAttempt(url, reviewedEntry),
       settle: () => {
@@ -1953,7 +1955,7 @@ export function nextPageLink(
   return null;
 }
 
-/** 选出与当前查询匹配且已通过合规审核（robots A + license + tosUrl）的展会展商页直抓 URL（至多 2 个）。 */
+/** 选出与当前查询匹配且已启用、允许直抓（status=enabled 且 robotsPolicy !== 'B'，运行时仍遵守 robots.txt）的展会展商页直抓 URL（至多 2 个）。 */
 export function selectDirectTradeFairUrls(query: CompanyDiscoveryQuery, limit = 2): string[] {
   if (searchLanguageFor(query) === 'zh') return [];
   if (productSearchAnchors(query).length) return [];
