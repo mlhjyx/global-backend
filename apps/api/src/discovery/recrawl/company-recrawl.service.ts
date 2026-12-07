@@ -1,0 +1,1808 @@
+import { randomUUID } from 'node:crypto';
+import { domainToASCII } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
+import type { Prisma } from '@prisma/client';
+import { parsePhoneNumberFromString, type CountryCode } from 'libphonenumber-js/max';
+import { isExecutionControlError } from '../../execution-budget/execution-control-error';
+import { createWorkspaceBudgetStore } from '../../execution-budget/legacy-execution-budget-mode';
+import type { ModelGateway } from '../../model-gateway/model-gateway';
+import type { PrismaService } from '../../prisma/prisma.service';
+import { isStrictRoleEmail } from '../../shared-facts/green-company-fact';
+import type { BudgetStore } from '../../tools/budget-store';
+import type { ExecutionBroker } from '../../tools/tool-contract';
+import { ToolPolicyDenied } from '../../tools/tool-policy-denied';
+import type { B2bDirectoryCompany } from '../b2b-directory-parser';
+import { sanitizeCanonicalCompanyAttributes } from '../canonical-company-attributes';
+import {
+  commitCompanyEnrichmentResults,
+  enrichmentHitSurvivesGovernance,
+} from '../company-enrichment-commit';
+import { companyMayUseExternalProcessing } from '../company-suppression-gate';
+import {
+  LAWFUL_BASIS_KINDS,
+  stampLawfulBasis,
+} from '../compliance/email-verification-gate';
+import { discoverContactsCore } from '../contact-discovery-core';
+import { enrichmentIdentityConflicts } from '../enrichment-identity';
+import { normalizeDomain } from '../identity';
+import { DiscoveryProviderRegistry } from '../provider.registry';
+import type {
+  CompanyEnrichmentAdapter,
+  ContactDiscoveryAdapter,
+  LawfulBasis,
+  LawfulBasisKind,
+} from '../provider-contract';
+import { normalizeCompanySocialUrl } from '../raw-source-provider-normalizer';
+import { extractObjectiveCompanyProfile } from '../streaming/objective-company-extractor';
+import { targetCountryCodes } from '../streaming/qualification-evidence';
+import {
+  extractCompanyWebsiteStreaming,
+  type StreamingCompanyExtraction,
+} from '../streaming/raw-http-extractor';
+import type { ObjectiveCompanyProfile } from '../streaming/shared-pool-recall.port';
+import { freshDeliveryProfile } from '../../temporal/streaming-delivery-facts';
+import { persistStreamingExtractionFacts } from '../../temporal/streaming-extraction-persist';
+import {
+  acquireRecrawlSingleInstanceLock,
+  RecrawlCheckpointLedger,
+  RecrawlPauseController,
+} from './recrawl-checkpoint';
+import {
+  CostTrackingModelGateway,
+  isRecrawlCostCapExceededError,
+  RecrawlCostTracker,
+} from './recrawl-cost-tracker';
+import {
+  isRecrawlInfraUnavailableError,
+  RecrawlGuardedBroker,
+} from './recrawl-guarded-broker';
+import {
+  isRecrawlChinesePeerCandidate,
+  loadLinkedCompanySourceEvidence,
+  refreshLinkedDirectorySources,
+  refreshLinkedOpenFdaSource,
+  refreshLinkedTedSource,
+} from './recrawl-source-refresh';
+import {
+  DEFAULT_RECRAWL_ANOMALY_FAILURE_RATE,
+  DEFAULT_RECRAWL_ANOMALY_WINDOW_SIZE,
+  DEFAULT_RECRAWL_CONCURRENCY,
+  DEFAULT_RECRAWL_MAX_COST_USD,
+  FREE_CONTACT_ADAPTER_KEYS,
+  FREE_ENRICHMENT_ADAPTER_KEYS,
+  MAX_RECRAWL_CONCURRENCY,
+  PAID_EMAIL_VERIFIER_KEYS,
+  PAID_RECRAWL_PROVIDER_KEYS,
+  PAID_RECRAWL_PROVIDER_SET,
+  resolveRecrawlSources,
+  type CompanyRecrawlOptions,
+  type RecrawlCompanyResult,
+  type RecrawlCompanyStatus,
+  type RecrawlRunSummary,
+  type RecrawlSourceAggregate,
+  type RecrawlSourceOutcome,
+  type RecrawlStopReason,
+  type RecrawlTargetCompany,
+} from './recrawl-types';
+
+const SNAPSHOT_TRACKED_ATTR_KEYS = [
+  'products',
+  'certifications',
+  'represented_brands',
+  'trade_roles',
+  'served_industries',
+  'description',
+  'founded_year',
+  'employee_band',
+  'employees',
+  'size_tier',
+  'vat_id',
+  'registration_number',
+  'address_line_1',
+  'postal_code',
+  'city',
+  'social_links',
+  'display_fax_numbers',
+  'industry_normalization',
+  'ch_registry',
+  'registry',
+  'gleif',
+  'vies',
+  'wikidata',
+  'ted',
+  'fda',
+  'directory_address',
+] as const;
+
+const CACHE_EMAIL_ASCII_SHAPE_RE =
+  /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/u;
+const CACHE_PHONE_SHAPE_RE = /^\+?[0-9()/ -]{5,32}$/u;
+const NON_SWITCHBOARD_PHONE_TYPES = new Set([
+  'MOBILE',
+  'PAGER',
+  'VOICEMAIL',
+  'PREMIUM_RATE',
+  'SHARED_COST',
+]);
+const EXPLICIT_MOBILE_PREFIX_RE =
+  /^(?:\+49\s*1[567]\d|01[567]\d|\+44\s*7[1-9]\d|\+33\s*[67]\d|\+39\s*3\d|\+34\s*[67]\d|\+31\s*6\d|\+43\s*6\d|\+41\s*7[5-9]\d|\+32\s*4[5-9]\d|\+90\s*5\d|\+86\s*1[3-9]\d|\+61\s*4\d)/u;
+
+let activeOcrDisableGuards = 0;
+let savedOcrEnvValue: string | undefined;
+
+function acquireServiceLayerOcrDisableGuard(): () => void {
+  if (activeOcrDisableGuards === 0) {
+    savedOcrEnvValue = process.env.CONTACT_IMAGE_OCR_ENABLED;
+    process.env.CONTACT_IMAGE_OCR_ENABLED = '0';
+  }
+  activeOcrDisableGuards += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeOcrDisableGuards = Math.max(0, activeOcrDisableGuards - 1);
+    if (activeOcrDisableGuards === 0) {
+      if (savedOcrEnvValue === undefined) {
+        delete process.env.CONTACT_IMAGE_OCR_ENABLED;
+      } else {
+        process.env.CONTACT_IMAGE_OCR_ENABLED = savedOcrEnvValue;
+      }
+      savedOcrEnvValue = undefined;
+    }
+  };
+}
+
+interface CompanyFieldSnapshot {
+  readonly name: string;
+  readonly domain: string | null;
+  readonly country: string | null;
+  readonly region: string | null;
+  readonly industry: string | null;
+  readonly employeeCount: number | null;
+  readonly dedupeKey: string;
+  readonly attributes: Record<string, unknown>;
+  readonly contactCount: number;
+  readonly channelCount: number;
+}
+
+interface WorkspaceTargetMarketInfo {
+  readonly isoCodes: readonly string[];
+  readonly rawLabels: readonly string[];
+}
+
+/**
+ * Strictly zero-PII objective website artifact cached in-process by normalized domain
+ * so multiple workspaces holding the same company domain reuse one website crawl + LLM
+ * objective extraction without ever sharing personal data, free-form body text, or tenant state.
+ */
+interface CachedObjectiveWebsiteResult {
+  readonly extraction: StreamingCompanyExtraction;
+  readonly objectiveProfile: ObjectiveCompanyProfile | null;
+  readonly observedAtIso: string;
+}
+
+export interface CompanyRecrawlServiceDeps {
+  /** `app_user` PrismaService enforcing `SET LOCAL app.current_workspace_id` + `FORCE RLS`. */
+  readonly appPrisma: PrismaService;
+  readonly gateway: ModelGateway;
+  readonly broker: ExecutionBroker;
+  /** Optional custom provider registry (e.g. mocked/recorded adapters in offline E2E). */
+  readonly createProviders?: (args: {
+    readonly gateway: ModelGateway;
+    readonly broker: ExecutionBroker;
+  }) => DiscoveryProviderRegistry;
+  readonly budgetStore?: BudgetStore;
+  readonly env?: NodeJS.ProcessEnv;
+  /** Attach SIGINT/SIGTERM listeners when invoked from CLI (default false for library calls). */
+  readonly attachProcessSignals?: boolean;
+  /** Optional PII-free progress callback invoked after each settled company. */
+  readonly onCompanySettled?: (
+    result: RecrawlCompanyResult,
+    completedCount: number,
+    totalCount: number,
+  ) => void;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function normalizeAsciiRoleEmailForCache(raw: string, companyDomain?: string | null): string | null {
+  const trimmed = raw.trim().toLowerCase();
+  const atIdx = trimmed.lastIndexOf('@');
+  if (atIdx <= 0 || atIdx >= trimmed.length - 1) return null;
+  const local = trimmed.slice(0, atIdx);
+  const rawHost = trimmed.slice(atIdx + 1).replace(/\.+$/u, '');
+  if (!rawHost || rawHost.includes('_')) return null;
+  const asciiHost = domainToASCII(rawHost).trim().toLowerCase();
+  if (!asciiHost || asciiHost.includes('_')) return null;
+  const email = `${local}@${asciiHost}`;
+  if (!CACHE_EMAIL_ASCII_SHAPE_RE.test(email)) return null;
+  const asciiCompanyDom = companyDomain
+    ? domainToASCII(companyDomain.trim().toLowerCase()) || companyDomain.trim().toLowerCase()
+    : undefined;
+  return isStrictRoleEmail(email, asciiCompanyDom) ? email : null;
+}
+
+function isVerifiedSwitchboardPhoneForCache(raw: string, countryHint?: string | null): boolean {
+  const clean = raw.replace(/\s+/gu, ' ').trim();
+  if (!CACHE_PHONE_SHAPE_RE.test(clean)) return false;
+  const digits = clean.replace(/\D/gu, '');
+  if (digits.length < 7 || digits.length > 15) return false;
+  const compact = clean.replace(/[\s()-]+/gu, '');
+  if (EXPLICIT_MOBILE_PREFIX_RE.test(compact)) return false;
+  if (countryHint === 'GB' && /^07[1-9]\d{8}$/u.test(compact)) return false;
+  try {
+    const parsed = parsePhoneNumberFromString(
+      clean,
+      countryHint && /^[A-Z]{2}$/u.test(countryHint) ? (countryHint as CountryCode) : undefined,
+    );
+    if (parsed) {
+      const phoneType = parsed.getType();
+      if (phoneType && NON_SWITCHBOARD_PHONE_TYPES.has(phoneType)) return false;
+    }
+  } catch {
+    // Fall back to explicit regex filter above.
+  }
+  return true;
+}
+
+/**
+ * Strips ALL personal-data and free-form text fields from a `StreamingCompanyExtraction` before
+ * storing it in the cross-workspace objective cache (M10):
+ *  - Retains ONLY corporate role emails (ASCII), verified non-mobile switchboard phones,
+ *    display-only faxes, company social URLs, JSON-LD org/product/scale/address facts,
+ *    and corporate tax/registry IDs (`vatId`/`registerKey`/`registerNumber`);
+ *  - Strips `visibleText`, `pageEvidence`, `overviewPage`, `salesPage`, `buyerPages`,
+ *    `salesLinks`, `otherEmails`, `statutoryDirectors`, `passiveDns`, `jsonLd.emails`,
+ *    `jsonLd.phones`, `jsonLd.jobPostings`, and `impressum.legalName`/`registeredAddress`.
+ */
+export function stripPiiForCrossWorkspaceObjectiveCache(
+  extraction: StreamingCompanyExtraction,
+  countryHint?: string | null,
+): StreamingCompanyExtraction {
+  const safeRoleEmails = [
+    ...new Set(
+      extraction.channels.roleEmails
+        .map((e) => normalizeAsciiRoleEmailForCache(e, extraction.domain))
+        .filter((e): e is string => Boolean(e)),
+    ),
+  ];
+  const safePhones = [
+    ...new Set(
+      extraction.channels.phones
+        .map((p) => p.replace(/\s+/gu, ' ').trim())
+        .filter((p) => isVerifiedSwitchboardPhoneForCache(p, countryHint)),
+    ),
+  ];
+  const safeSocialLinks = [
+    ...new Set(
+      extraction.channels.socialLinks
+        .map((u) => normalizeCompanySocialUrl(u, true))
+        .filter((u): u is string => Boolean(u)),
+    ),
+  ];
+  const safeJsonLdSocialLinks = [
+    ...new Set(
+      extraction.jsonLd.socialLinks
+        .map((u) => normalizeCompanySocialUrl(u, true))
+        .filter((u): u is string => Boolean(u)),
+    ),
+  ];
+
+  // Sanitize optional PR-1 `impressum` object if present: keep ONLY corporate tax/registry IDs.
+  const extRec = extraction as unknown as Record<string, unknown>;
+  const rawImpressum = isPlainRecord(extRec.impressum) ? extRec.impressum : null;
+  const safeImpressum = rawImpressum
+    ? {
+        ...(typeof rawImpressum.vatId === 'string' && rawImpressum.vatId.trim()
+          ? { vatId: rawImpressum.vatId.trim() }
+          : {}),
+        ...(typeof rawImpressum.registerKey === 'string' && rawImpressum.registerKey.trim()
+          ? { registerKey: rawImpressum.registerKey.trim() }
+          : {}),
+        ...(typeof rawImpressum.registerNumber === 'string' && rawImpressum.registerNumber.trim()
+          ? { registerNumber: rawImpressum.registerNumber.trim() }
+          : {}),
+        ...(typeof rawImpressum.sourceUrl === 'string' && rawImpressum.sourceUrl.trim()
+          ? { sourceUrl: rawImpressum.sourceUrl.trim() }
+          : {}),
+      }
+    : undefined;
+
+  const rawFaxes = (extraction.channels as unknown as { faxes?: readonly string[] }).faxes;
+  const safeChannels = {
+    ...extraction.channels,
+    roleEmails: safeRoleEmails,
+    otherEmails: [],
+    phones: safePhones,
+    ...(Array.isArray(rawFaxes) ? { faxes: [...rawFaxes] } : {}),
+    socialLinks: safeSocialLinks,
+  };
+
+  const sanitized: Record<string, unknown> = {
+    domain: extraction.domain,
+    homepageUrl: extraction.homepageUrl,
+    fetchMethod: extraction.fetchMethod,
+    usedCrawl4aiFallback: extraction.usedCrawl4aiFallback,
+    usedWwwRetry: extraction.usedWwwRetry,
+    pdfSkipped: extraction.pdfSkipped,
+    robotsBlocked: extraction.robotsBlocked,
+    title: extraction.title,
+    metaDescription: extraction.metaDescription,
+    visibleText: '',
+    pageEvidence: undefined,
+    overviewPage: undefined,
+    salesPage: undefined,
+    buyerPages: undefined,
+    salesLinks: undefined,
+    statutoryDirectors: undefined,
+    passiveDns: undefined,
+    ...(extraction.websiteIdentity ? { websiteIdentity: extraction.websiteIdentity } : {}),
+    jsonLd: {
+      ...extraction.jsonLd,
+      emails: [],
+      phones: [],
+      jobPostings: [],
+      socialLinks: safeJsonLdSocialLinks,
+    },
+    channels: safeChannels,
+    pagesFetched: [...extraction.pagesFetched],
+    failureReason: extraction.failureReason,
+  };
+  if (safeImpressum && Object.keys(safeImpressum).length > 0) {
+    sanitized.impressum = safeImpressum;
+  }
+
+  return sanitized as unknown as StreamingCompanyExtraction;
+}
+
+export function stripPiiForCrossWorkspaceObjectiveProfile(
+  profile: ObjectiveCompanyProfile | null,
+  companyDomain: string,
+  countryHint?: string | null,
+): ObjectiveCompanyProfile | null {
+  if (!profile) return null;
+  const safeRoleEmails = [
+    ...new Set(
+      (profile.roleEmails ?? [])
+        .map((e) => normalizeAsciiRoleEmailForCache(e, companyDomain))
+        .filter((e): e is string => Boolean(e)),
+    ),
+  ];
+  const safeSwitchboardPhones = (profile.switchboardPhones ?? [])
+    .map((p) => p.replace(/\s+/gu, ' ').trim())
+    .filter((p) => isVerifiedSwitchboardPhoneForCache(p, countryHint));
+  return {
+    ...profile,
+    roleEmails: safeRoleEmails,
+    switchboardPhones: safeSwitchboardPhones,
+    // Strip WhatsApp handles & email patterns across tenant boundaries.
+    publicWhatsapp: null,
+    linkedinCompanyUrl: profile.linkedinCompanyUrl
+      ? (normalizeCompanySocialUrl(profile.linkedinCompanyUrl, true) ?? null)
+      : null,
+  };
+}
+
+function resolveLawfulBasisFromEnvOrConfig(
+  batchId: string,
+  env: NodeJS.ProcessEnv,
+  providerConfig?: unknown,
+): LawfulBasis {
+  const parseObj = (val: unknown): LawfulBasis | null => {
+    if (!isPlainRecord(val)) return null;
+    const nested = isPlainRecord(val.lawfulBasis) ? val.lawfulBasis : val;
+    if (
+      typeof nested.basis === 'string' &&
+      (LAWFUL_BASIS_KINDS as readonly string[]).includes(nested.basis)
+    ) {
+      return {
+        basis: nested.basis as LawfulBasisKind,
+        ...(typeof nested.ref === 'string' ? { ref: nested.ref } : {}),
+        ...(typeof nested.note === 'string' ? { note: nested.note } : {}),
+      };
+    }
+    return null;
+  };
+  const rawEnv = env.CONTACT_DISCOVERY_RUN_LAWFUL_BASIS?.trim();
+  let parsed: LawfulBasis | null = null;
+  if (rawEnv) {
+    try {
+      const decoded: unknown = JSON.parse(rawEnv);
+      parsed =
+        typeof decoded === 'string'
+          ? parseObj({ basis: decoded })
+          : parseObj(decoded);
+    } catch {
+      parsed = parseObj({ basis: rawEnv });
+    }
+  }
+  const base: LawfulBasis = parsed ??
+    parseObj(providerConfig) ?? {
+      basis: 'legitimate_interest',
+      ref: `recrawl:${batchId}`,
+      note: 'B2B existing company recrawl contact refresh',
+    };
+  return stampLawfulBasis(base, `recrawl:${batchId}`, new Date().toISOString());
+}
+
+/**
+ * Wraps a `DiscoveryProviderRegistry` so:
+ *  1) `routeContactDiscovery`, `routeEnrichment`, and `routeEmailVerification` ONLY return
+ *     adapters inside the explicit `--sources` whitelist and NEVER return any paid source
+ *     unless `allowPaidSources === true` AND explicitly named in `--sources`;
+ *  2) Each routed `ContactDiscoveryAdapter.discoverContacts` is observed for REAL per-adapter
+ *     outcomes (including swallowed broker/infra errors inside adapters) so `CompanyRecrawlService`
+ *     never falsely reports `succeeded: true` when an adapter failed;
+ *  3) Belt-and-suspenders M8 guard: strips `sellerCtx.imageOcrEmailVerifier` whenever paid
+ *     email verifiers are not explicitly enabled.
+ */
+function createWhitelistProviderRegistryProxy(args: {
+  readonly inner: DiscoveryProviderRegistry;
+  readonly allowedSources: ReadonlySet<string>;
+  readonly allowPaidSources: boolean;
+  readonly allowPaidEmailVerifiers: boolean;
+  readonly guardedBroker: RecrawlGuardedBroker;
+  readonly contactOutcomesByCompany: Map<string, RecrawlSourceOutcome[]>;
+}): DiscoveryProviderRegistry {
+  const {
+    inner,
+    allowedSources,
+    allowPaidSources,
+    allowPaidEmailVerifiers,
+    guardedBroker,
+    contactOutcomesByCompany,
+  } = args;
+
+  const filterKey = (key: string, defaultAllowedSet: ReadonlySet<string>): boolean => {
+    if (!allowPaidSources && PAID_RECRAWL_PROVIDER_SET.has(key)) return false;
+    if (!allowedSources.has(key)) return false;
+    return allowPaidSources || defaultAllowedSet.has(key);
+  };
+
+  const wrapContactAdapter = (adapter: ContactDiscoveryAdapter): ContactDiscoveryAdapter => {
+    const wrapped: ContactDiscoveryAdapter = {
+      ...adapter,
+      async discoverContacts(company, ctx, sellerCtx) {
+        const companyId =
+          ctx.artifactSubject?.subjectType === 'company'
+            ? ctx.artifactSubject.subjectId
+            : (ctx.correlationId ?? '');
+        const safeSellerCtx =
+          !allowPaidEmailVerifiers && sellerCtx && 'imageOcrEmailVerifier' in sellerCtx
+            ? { ...sellerCtx, imageOcrEmailVerifier: undefined }
+            : sellerCtx;
+
+        const beforeStats = companyId ? guardedBroker.getCompanyCallStats(companyId) : null;
+        try {
+          const res = await adapter.discoverContacts(company, ctx, safeSellerCtx);
+          if (companyId) {
+            const afterStats = guardedBroker.getCompanyCallStats(companyId);
+            const deltaSucc = beforeStats ? afterStats.successes - beforeStats.successes : 0;
+            const deltaFail = beforeStats ? afterStats.failures - beforeStats.failures : 0;
+            const deltaInfra = beforeStats
+              ? afterStats.infraFailures - beforeStats.infraFailures
+              : 0;
+            const list = contactOutcomesByCompany.get(companyId) ?? [];
+            const producedData =
+              res.contacts.length > 0 ||
+              (res.companyChannels?.length ?? 0) > 0 ||
+              (res.additionalContactBatches?.some((b) => b.length > 0) ?? false);
+            if (deltaInfra > 0) {
+              list.push({
+                source: adapter.key,
+                attempted: true,
+                succeeded: false,
+                errorCode: 'RATE_LIMIT_STORE_UNAVAILABLE',
+              });
+            } else if (deltaFail > 0 && deltaSucc === 0 && !producedData) {
+              list.push({
+                source: adapter.key,
+                attempted: true,
+                succeeded: false,
+                errorCode: afterStats.lastErrorCode ?? 'contact_adapter_broker_failed',
+              });
+            } else {
+              list.push({
+                source: adapter.key,
+                attempted: true,
+                succeeded: true,
+              });
+            }
+            contactOutcomesByCompany.set(companyId, list);
+          }
+          return res;
+        } catch (error) {
+          if (companyId) {
+            const list = contactOutcomesByCompany.get(companyId) ?? [];
+            list.push({
+              source: adapter.key,
+              attempted: true,
+              succeeded: false,
+              errorCode: isRecrawlInfraUnavailableError(error)
+                ? 'RATE_LIMIT_STORE_UNAVAILABLE'
+                : error instanceof ToolPolicyDenied
+                  ? error.reason
+                  : error instanceof Error
+                    ? error.name
+                    : 'contact_adapter_failed',
+            });
+            contactOutcomesByCompany.set(companyId, list);
+          }
+          throw error;
+        }
+      },
+    };
+    return wrapped;
+  };
+
+  return new Proxy(inner, {
+    get(target, prop, receiver) {
+      if (prop === 'routeContactDiscovery') {
+        return async (
+          db: Parameters<DiscoveryProviderRegistry['routeContactDiscovery']>[0],
+        ): Promise<ContactDiscoveryAdapter[]> => {
+          const routed = await target.routeContactDiscovery(db);
+          return routed
+            .filter((adapter) => filterKey(adapter.key, FREE_CONTACT_ADAPTER_KEYS))
+            .map(wrapContactAdapter);
+        };
+      }
+      if (prop === 'routeEnrichment') {
+        return async (
+          db: Parameters<DiscoveryProviderRegistry['routeEnrichment']>[0],
+        ): Promise<CompanyEnrichmentAdapter[]> => {
+          const routed = await target.routeEnrichment(db);
+          return routed.filter((adapter) => filterKey(adapter.key, FREE_ENRICHMENT_ADAPTER_KEYS));
+        };
+      }
+      if (prop === 'routeEmailVerification') {
+        return async (
+          db: Parameters<DiscoveryProviderRegistry['routeEmailVerification']>[0],
+        ) => {
+          if (!allowPaidEmailVerifiers) return [];
+          const routed = await target.routeEmailVerification(db);
+          return routed.filter((adapter) => allowedSources.has(adapter.key));
+        };
+      }
+      const value: unknown = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+function diffBackfilledFields(
+  before: CompanyFieldSnapshot,
+  after: CompanyFieldSnapshot,
+): string[] {
+  const fields: string[] = [];
+  if (!before.industry?.trim() && after.industry?.trim()) fields.push('industry');
+  if (before.employeeCount == null && after.employeeCount != null) fields.push('employee_count');
+  if (!before.country?.trim() && after.country?.trim()) fields.push('country');
+  for (const key of SNAPSHOT_TRACKED_ATTR_KEYS) {
+    if (!isDeepStrictEqual(before.attributes[key], after.attributes[key]) && after.attributes[key] !== undefined) {
+      fields.push(`attributes.${key}`);
+    }
+  }
+  return fields;
+}
+
+function readCorroborationIdentity(attributes: Record<string, unknown>): {
+  vatId?: string;
+  legalName?: string;
+} {
+  const wp = isPlainRecord(attributes.website_profile) ? attributes.website_profile : null;
+  const vatCandidate =
+    typeof wp?.vat_id === 'string' && wp.vat_id.trim()
+      ? wp.vat_id.trim()
+      : typeof attributes.vat_id === 'string' && attributes.vat_id.trim()
+        ? attributes.vat_id.trim()
+        : undefined;
+  const legalName =
+    typeof wp?.legal_name === 'string' && wp.legal_name.trim()
+      ? wp.legal_name.trim()
+      : undefined;
+  return {
+    ...(vatCandidate ? { vatId: vatCandidate } : {}),
+    ...(legalName ? { legalName } : {}),
+  };
+}
+
+function extractRawTargetMarketLabels(targetMarkets: unknown): string[] {
+  if (!Array.isArray(targetMarkets)) return [];
+  const labels: string[] = [];
+  for (const entry of targetMarkets) {
+    if (typeof entry === 'string' && entry.trim()) {
+      labels.push(entry.trim());
+    } else if (isPlainRecord(entry)) {
+      for (const k of ['country', 'market', 'region', 'name', 'label']) {
+        if (typeof entry[k] === 'string' && entry[k].trim()) {
+          labels.push(entry[k].trim());
+        }
+      }
+    }
+  }
+  return labels;
+}
+
+/**
+ * Shared service for checkpointed, RLS-isolated, cost-capped recrawl of existing companies
+ * and their contacts across workspaces.
+ */
+export class CompanyRecrawlService {
+  constructor(private readonly deps: CompanyRecrawlServiceDeps) {}
+
+  async run(
+    targets: readonly RecrawlTargetCompany[],
+    rawOptions: Partial<CompanyRecrawlOptions> = {},
+  ): Promise<RecrawlRunSummary> {
+    const env = this.deps.env ?? process.env;
+    const startedAt = new Date().toISOString();
+    const batchId = rawOptions.batchId?.trim() || `recrawl-${randomUUID().slice(0, 8)}`;
+    const allowPaidSources = rawOptions.allowPaidSources === true;
+    const sources = resolveRecrawlSources(rawOptions.sources, allowPaidSources);
+    const sourceSet = new Set<string>(sources);
+    const allowPaidEmailVerifiers =
+      allowPaidSources && sources.some((s) => PAID_EMAIL_VERIFIER_KEYS.has(s));
+    const dryRun = rawOptions.dryRun !== false;
+    const concurrency = Math.min(
+      MAX_RECRAWL_CONCURRENCY,
+      Math.max(1, Math.trunc(rawOptions.concurrency ?? DEFAULT_RECRAWL_CONCURRENCY)),
+    );
+    const maxCostUsd = rawOptions.maxCostUsd ?? DEFAULT_RECRAWL_MAX_COST_USD;
+    const maxPaidToolCostUsd = rawOptions.maxPaidToolCostUsd;
+    const anomalyWindowSize = Math.max(
+      1,
+      Math.trunc(rawOptions.anomalyWindowSize ?? DEFAULT_RECRAWL_ANOMALY_WINDOW_SIZE),
+    );
+    const anomalyFailureRateThreshold =
+      rawOptions.anomalyFailureRateThreshold !== undefined &&
+      Number.isFinite(rawOptions.anomalyFailureRateThreshold) &&
+      rawOptions.anomalyFailureRateThreshold > 0 &&
+      rawOptions.anomalyFailureRateThreshold <= 1
+        ? rawOptions.anomalyFailureRateThreshold
+        : DEFAULT_RECRAWL_ANOMALY_FAILURE_RATE;
+    const force = rawOptions.force === true;
+    const includeChinesePeers = rawOptions.includeChinesePeers === true;
+    const checkpointFile = rawOptions.checkpointFile ?? null;
+    const pauseFile =
+      rawOptions.pauseFile !== undefined
+        ? rawOptions.pauseFile
+        : checkpointFile
+          ? `${checkpointFile}.pause`
+          : null;
+
+    if (allowPaidSources) {
+      const optedInPaid = sources.filter((s) => PAID_RECRAWL_PROVIDER_SET.has(s));
+      console.warn(
+        `[recrawl][PAID_SOURCES_ENABLED] explicit --allow-paid-sources active; paid sources=${optedInPaid.join(',')} batchId=${batchId}`,
+      );
+    }
+
+    let stopReason: RecrawlStopReason = 'completed';
+    let infraStopped = false;
+    let anomalyStopped = false;
+
+    const costTracker = new RecrawlCostTracker(maxCostUsd, env, maxPaidToolCostUsd);
+    const meteredGateway = new CostTrackingModelGateway(this.deps.gateway, costTracker);
+    const guardedBroker = new RecrawlGuardedBroker(this.deps.broker, {
+      allowPaidSources,
+      allowedSources: sources,
+      costTracker,
+      defaultDomainDelayMs: rawOptions.defaultDomainDelayMs,
+      b2bDomainDelayMs: rawOptions.b2bDomainDelayMs,
+      socialDomainDelayMs: rawOptions.socialDomainDelayMs,
+      inpiDomainDelayMs: rawOptions.inpiDomainDelayMs,
+      env,
+      onInfraUnavailable: () => {
+        infraStopped = true;
+        stopReason = 'infra_unavailable';
+      },
+    });
+    const contactOutcomesByCompany = new Map<string, RecrawlSourceOutcome[]>();
+    const baseProviders = this.deps.createProviders
+      ? this.deps.createProviders({ gateway: meteredGateway, broker: guardedBroker })
+      : new DiscoveryProviderRegistry({
+          gateway: meteredGateway,
+          broker: guardedBroker,
+          prisma: this.deps.appPrisma as unknown as ConstructorParameters<
+            typeof DiscoveryProviderRegistry
+          >[0] extends { prisma?: infer P }
+            ? P
+            : never,
+        });
+    const filteredProviders = createWhitelistProviderRegistryProxy({
+      inner: baseProviders,
+      allowedSources: sourceSet,
+      allowPaidSources,
+      allowPaidEmailVerifiers,
+      guardedBroker,
+      contactOutcomesByCompany,
+    });
+    const budgetStore = this.deps.budgetStore ?? createWorkspaceBudgetStore();
+
+    // Acquire single-instance PostgreSQL advisory lock when executing (skipped only in dry-run or explicit harness).
+    const lockHandle =
+      dryRun || rawOptions.skipAdvisoryLock
+        ? { acquired: true, release: async () => undefined }
+        : await acquireRecrawlSingleInstanceLock({
+            lockKey: rawOptions.lockKey,
+            lockDatabaseUrl: rawOptions.lockDatabaseUrl,
+            env,
+          });
+
+    if (!lockHandle.acquired) {
+      return this.buildSummary({
+        batchId,
+        mode: dryRun ? 'dry_run' : 'execute',
+        startedAt,
+        stopReason: 'already_running',
+        sources,
+        allowPaidSources,
+        totalTargets: targets.length,
+        results: [],
+        objectiveProfileCacheHits: 0,
+        guardedBroker,
+        costTracker,
+        checkpointFile,
+      });
+    }
+
+    // M8 service-layer defense: block OCR paid email verification inside `discoverContactsCore`
+    // whenever paid email verifiers are not explicitly enabled, even for library callers.
+    const releaseOcrGuard =
+      !dryRun && !allowPaidEmailVerifiers ? acquireServiceLayerOcrDisableGuard() : () => undefined;
+
+    const ledger = new RecrawlCheckpointLedger(checkpointFile);
+    const pauseCtrl = new RecrawlPauseController(
+      pauseFile,
+      rawOptions.signal,
+      this.deps.attachProcessSignals === true,
+    );
+
+    const results: RecrawlCompanyResult[] = [];
+    const objectiveWebsiteCache = new Map<string, CachedObjectiveWebsiteResult>();
+    const objectiveWebsiteInFlight = new Map<string, Promise<CachedObjectiveWebsiteResult | null>>();
+    const directoryListingCache = new Map<string, readonly B2bDirectoryCompany[]>();
+    const workspaceTargetMarketsCache = new Map<string, WorkspaceTargetMarketInfo>();
+    const anomalyWindow: boolean[] = [];
+    let objectiveProfileCacheHits = 0;
+
+    const recordAnomalyObservation = (status: RecrawlCompanyStatus): void => {
+      if (status !== 'completed' && status !== 'failed' && status !== 'incomplete') return;
+      anomalyWindow.push(status === 'failed' || status === 'incomplete');
+      if (anomalyWindow.length > anomalyWindowSize) {
+        anomalyWindow.shift();
+      }
+      if (anomalyWindow.length >= anomalyWindowSize) {
+        const failedCount = anomalyWindow.reduce((sum, bad) => sum + (bad ? 1 : 0), 0);
+        const failureRate = failedCount / anomalyWindow.length;
+        if (failureRate >= anomalyFailureRateThreshold && !anomalyStopped && !infraStopped) {
+          anomalyStopped = true;
+          stopReason = 'anomaly_rate_exceeded';
+          console.warn(
+            `[recrawl][ANOMALY_AUTO_PAUSE] window=${anomalyWindow.length} failureRate=${(failureRate * 100).toFixed(1)}% threshold=${(anomalyFailureRateThreshold * 100).toFixed(1)}% batchId=${batchId}`,
+          );
+        }
+      }
+    };
+
+    try {
+      let nextIndex = 0;
+      const runWorker = async (): Promise<void> => {
+        while (true) {
+          if (infraStopped) {
+            stopReason = 'infra_unavailable';
+            return;
+          }
+          if (anomalyStopped) {
+            stopReason = 'anomaly_rate_exceeded';
+            return;
+          }
+          const pauseCheck = pauseCtrl.checkStopReason();
+          if (pauseCheck) {
+            stopReason = pauseCheck;
+            return;
+          }
+          if (!dryRun && (costTracker.isCapExceeded() || costTracker.isPaidToolCapExceeded())) {
+            stopReason = 'cost_cap_exceeded';
+            return;
+          }
+          const idx = nextIndex++;
+          if (idx >= targets.length) return;
+          const target = targets[idx]!;
+
+          if (!dryRun && !force && ledger.isSettled(target.workspaceId, target.companyId)) {
+            const skipped: RecrawlCompanyResult = {
+              ts: new Date().toISOString(),
+              batchId,
+              workspaceId: target.workspaceId,
+              companyId: target.companyId,
+              domain: target.domain ?? null,
+              country: target.country ?? null,
+              status: 'skipped_checkpoint',
+              skipReason: 'already_settled_in_checkpoint',
+              objectiveProfileReused: false,
+              fieldsBackfilled: [],
+              contactsCreated: 0,
+              contactsMerged: 0,
+              contactsSkippedSuppressed: 0,
+              channelsWritten: 0,
+              rawRejected: 0,
+              rawSqlValidationRejected: 0,
+              estimatedMicrousdDelta: 0,
+              sources: [],
+              errorCode: null,
+            };
+            results.push(skipped);
+            this.deps.onCompanySettled?.(skipped, results.length, targets.length);
+            continue;
+          }
+
+          const companyResult = await this.processSingleCompany({
+            target,
+            batchId,
+            dryRun,
+            sources,
+            sourceSet,
+            allowPaidSources,
+            includeChinesePeers,
+            env,
+            meteredGateway,
+            guardedBroker,
+            filteredProviders,
+            contactOutcomesByCompany,
+            directoryListingCache,
+            budgetStore,
+            costTracker,
+            objectiveWebsiteCache,
+            objectiveWebsiteInFlight,
+            workspaceTargetMarketsCache,
+            onObjectiveCacheHit: () => {
+              objectiveProfileCacheHits += 1;
+            },
+            signal: pauseCtrl.signal,
+          });
+
+          if (companyResult.status === 'skipped_cost_cap') {
+            stopReason = 'cost_cap_exceeded';
+          }
+          if (companyResult.errorCode === 'RATE_LIMIT_STORE_UNAVAILABLE') {
+            infraStopped = true;
+            stopReason = 'infra_unavailable';
+          }
+          results.push(companyResult);
+          if (!dryRun && companyResult.status !== 'skipped_cost_cap') {
+            ledger.append(companyResult);
+          }
+          if (!dryRun) {
+            recordAnomalyObservation(companyResult.status);
+          }
+          this.deps.onCompanySettled?.(companyResult, results.length, targets.length);
+
+          if (infraStopped) {
+            stopReason = 'infra_unavailable';
+            return;
+          }
+          if (anomalyStopped) {
+            stopReason = 'anomaly_rate_exceeded';
+            return;
+          }
+          if (!dryRun && (costTracker.isCapExceeded() || costTracker.isPaidToolCapExceeded())) {
+            stopReason = 'cost_cap_exceeded';
+            return;
+          }
+        }
+      };
+
+      const workerCount = Math.min(concurrency, Math.max(1, targets.length));
+      await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+    } finally {
+      releaseOcrGuard();
+      pauseCtrl.dispose();
+      await lockHandle.release();
+    }
+
+    return this.buildSummary({
+      batchId,
+      mode: dryRun ? 'dry_run' : 'execute',
+      startedAt,
+      stopReason,
+      sources,
+      allowPaidSources,
+      totalTargets: targets.length,
+      results,
+      objectiveProfileCacheHits,
+      guardedBroker,
+      costTracker,
+      checkpointFile,
+    });
+  }
+
+  private async loadCompanySnapshotInTx(
+    tx: Prisma.TransactionClient,
+    workspaceId: string,
+    companyId: string,
+  ): Promise<CompanyFieldSnapshot | null> {
+    const company = await tx.canonicalCompany.findUnique({
+      where: { id: companyId },
+      select: {
+        id: true,
+        name: true,
+        domain: true,
+        country: true,
+        region: true,
+        industry: true,
+        employeeCount: true,
+        dedupeKey: true,
+        attributes: true,
+      },
+    });
+    if (!company) return null;
+    const [contactCount, channelCount] = await Promise.all([
+      tx.canonicalContact.count({ where: { workspaceId, companyId } }),
+      tx.companyContactChannel.count({ where: { workspaceId, companyId } }),
+    ]);
+    return {
+      name: company.name,
+      domain: company.domain ?? null,
+      country: company.country ?? null,
+      region: company.region ?? null,
+      industry: company.industry ?? null,
+      employeeCount: company.employeeCount ?? null,
+      dedupeKey: company.dedupeKey,
+      attributes: sanitizeCanonicalCompanyAttributes(company.attributes),
+      contactCount,
+      channelCount,
+    };
+  }
+
+  private async resolveWorkspaceTargetMarkets(
+    workspaceId: string,
+    cache: Map<string, WorkspaceTargetMarketInfo>,
+  ): Promise<WorkspaceTargetMarketInfo> {
+    const cached = cache.get(workspaceId);
+    if (cached) return cached;
+    const info = await this.deps.appPrisma.withWorkspace(workspaceId, async (tx) => {
+      const icps = await tx.icpDefinition.findMany({
+        where: { status: 'ACTIVE' },
+        select: { targetMarkets: true },
+        take: 10,
+      });
+      const codes = new Set<string>();
+      const rawLabels = new Set<string>();
+      for (const icp of icps) {
+        for (const code of targetCountryCodes(icp.targetMarkets)) {
+          codes.add(code);
+        }
+        for (const label of extractRawTargetMarketLabels(icp.targetMarkets)) {
+          rawLabels.add(label);
+        }
+      }
+      return { isoCodes: [...codes], rawLabels: [...rawLabels] };
+    });
+    cache.set(workspaceId, info);
+    return info;
+  }
+
+  private async processSingleCompany(ctx: {
+    readonly target: RecrawlTargetCompany;
+    readonly batchId: string;
+    readonly dryRun: boolean;
+    readonly sources: readonly string[];
+    readonly sourceSet: ReadonlySet<string>;
+    readonly allowPaidSources: boolean;
+    readonly includeChinesePeers: boolean;
+    readonly env: NodeJS.ProcessEnv;
+    readonly meteredGateway: CostTrackingModelGateway;
+    readonly guardedBroker: RecrawlGuardedBroker;
+    readonly filteredProviders: DiscoveryProviderRegistry;
+    readonly contactOutcomesByCompany: Map<string, RecrawlSourceOutcome[]>;
+    readonly directoryListingCache: Map<string, readonly B2bDirectoryCompany[]>;
+    readonly budgetStore: BudgetStore;
+    readonly costTracker: RecrawlCostTracker;
+    readonly objectiveWebsiteCache: Map<string, CachedObjectiveWebsiteResult>;
+    readonly objectiveWebsiteInFlight: Map<string, Promise<CachedObjectiveWebsiteResult | null>>;
+    readonly workspaceTargetMarketsCache: Map<string, WorkspaceTargetMarketInfo>;
+    readonly onObjectiveCacheHit: () => void;
+    readonly signal?: AbortSignal;
+  }): Promise<RecrawlCompanyResult> {
+    const { target, batchId, dryRun, sourceSet } = ctx;
+    const microusdBefore = ctx.costTracker.currentMicrousd;
+    const sourceOutcomes: RecrawlSourceOutcome[] = [];
+    let objectiveProfileReused = false;
+    let contactsCreated = 0;
+    let contactsMerged = 0;
+    let contactsSkippedSuppressed = 0;
+    let channelsWritten = 0;
+    let rawRejected = 0;
+    let rawSqlValidationRejected = 0;
+
+    const makeResult = (partial: {
+      status: RecrawlCompanyStatus;
+      skipReason: string | null;
+      domain: string | null;
+      country: string | null;
+      fieldsBackfilled?: readonly string[];
+      errorCode?: string | null;
+    }): RecrawlCompanyResult => ({
+      ts: new Date().toISOString(),
+      batchId,
+      workspaceId: target.workspaceId,
+      companyId: target.companyId,
+      domain: partial.domain,
+      country: partial.country,
+      status: partial.status,
+      skipReason: partial.skipReason,
+      objectiveProfileReused,
+      fieldsBackfilled: partial.fieldsBackfilled ?? [],
+      contactsCreated,
+      contactsMerged,
+      contactsSkippedSuppressed,
+      channelsWritten,
+      rawRejected,
+      rawSqlValidationRejected,
+      estimatedMicrousdDelta: Math.max(0, ctx.costTracker.currentMicrousd - microusdBefore),
+      sources: sourceOutcomes,
+      errorCode: partial.errorCode ?? null,
+    });
+
+    // Step 1: Workspace-scoped precheck inside `withWorkspace` (`app_user` + `FORCE RLS`).
+    const precheck = await this.deps.appPrisma.withWorkspace(target.workspaceId, async (tx) => {
+      const snapshot = await this.loadCompanySnapshotInTx(tx, target.workspaceId, target.companyId);
+      if (!snapshot) return { kind: 'not_found' as const };
+      const allowed = await companyMayUseExternalProcessing(
+        tx,
+        target.workspaceId,
+        target.companyId,
+      );
+      if (!allowed) {
+        return { kind: 'suppressed' as const, snapshot };
+      }
+      const phones = await tx.companyContactChannel.findMany({
+        where: { workspaceId: target.workspaceId, companyId: target.companyId, channel: 'phone' },
+        select: { value: true },
+        take: 10,
+      });
+      const linked = await loadLinkedCompanySourceEvidence(
+        tx,
+        target.workspaceId,
+        target.companyId,
+        snapshot.attributes,
+      );
+      const dmProvider = await tx.dataProvider.findUnique({
+        where: { key: 'decision_maker' },
+        select: { config: true },
+      });
+      return {
+        kind: 'ready' as const,
+        snapshot,
+        phones: phones.map((p) => p.value),
+        linked,
+        dmConfig: dmProvider?.config,
+      };
+    });
+
+    if (precheck.kind === 'not_found') {
+      return makeResult({
+        status: 'skipped_not_found',
+        skipReason: 'company_not_found_in_workspace',
+        domain: target.domain ?? null,
+        country: target.country ?? null,
+      });
+    }
+    if (precheck.kind === 'suppressed') {
+      return makeResult({
+        status: 'skipped_suppressed',
+        skipReason: 'company_suppressed',
+        domain: precheck.snapshot.domain,
+        country: precheck.snapshot.country,
+      });
+    }
+
+    const before = precheck.snapshot;
+    if (!ctx.includeChinesePeers) {
+      const targetMarkets = await this.resolveWorkspaceTargetMarkets(
+        target.workspaceId,
+        ctx.workspaceTargetMarketsCache,
+      );
+      const cnVerdict = isRecrawlChinesePeerCandidate({
+        country: before.country,
+        domain: before.domain,
+        attributes: before.attributes,
+        phones: precheck.phones,
+        workspaceTargetCountries: targetMarkets.isoCodes,
+        targetMarketLabels: targetMarkets.rawLabels,
+      });
+      if (cnVerdict.isChinesePeer) {
+        return makeResult({
+          status: 'skipped_cn_peer',
+          skipReason: `cn_peer:${cnVerdict.reason ?? 'cn'}`,
+          domain: before.domain,
+          country: before.country,
+        });
+      }
+    }
+
+    if (dryRun) {
+      return makeResult({
+        status: 'dry_run',
+        skipReason: null,
+        domain: before.domain,
+        country: before.country,
+      });
+    }
+
+    const companyRunId = `recrawl:${batchId}:${target.companyId}`;
+    const lawfulBasis = resolveLawfulBasisFromEnvOrConfig(batchId, ctx.env, precheck.dmConfig);
+    const authorizeExternalAction = () =>
+      this.deps.appPrisma.withWorkspace(target.workspaceId, (tx) =>
+        companyMayUseExternalProcessing(tx, target.workspaceId, target.companyId),
+      );
+
+    const checkInfraAbort = (): RecrawlCompanyResult | null => {
+      if (!ctx.guardedBroker.getInfraUnavailableError()) return null;
+      return makeResult({
+        status: 'failed',
+        skipReason: null,
+        domain: before.domain,
+        country: before.country,
+        errorCode: 'RATE_LIMIT_STORE_UNAVAILABLE',
+      });
+    };
+
+    try {
+      ctx.costTracker.assertWithinCap();
+
+      // Step 2: Associated historical source refreshes (`directory`, `ted`, `openfda`).
+      if (sourceSet.has('directory')) {
+        const dirRes = await refreshLinkedDirectorySources({
+          appPrisma: this.deps.appPrisma,
+          broker: ctx.guardedBroker,
+          workspaceId: target.workspaceId,
+          companyId: target.companyId,
+          runId: companyRunId,
+          companyName: before.name,
+          companyDomain: before.domain,
+          companyDedupeKey: before.dedupeKey,
+          linked: precheck.linked,
+          lawfulBasis,
+          authorizeExternalAction,
+          listingPageCache: ctx.directoryListingCache,
+          signal: ctx.signal,
+        });
+        rawRejected += dirRes.rawRejected;
+        rawSqlValidationRejected += dirRes.rawSqlValidationRejected;
+        contactsCreated += dirRes.contactsCreated;
+        contactsMerged += dirRes.contactsMerged;
+        channelsWritten += dirRes.channelsWritten;
+        sourceOutcomes.push({
+          source: 'directory',
+          attempted: dirRes.attempted,
+          succeeded: dirRes.succeeded,
+          ...(dirRes.skippedReason ? { skippedReason: dirRes.skippedReason } : {}),
+          ...(dirRes.errorCode ? { errorCode: dirRes.errorCode } : {}),
+          rawRejected: dirRes.rawRejected,
+          rawSqlValidationRejected: dirRes.rawSqlValidationRejected,
+        });
+        const aborted = checkInfraAbort();
+        if (aborted) return aborted;
+      }
+
+      if (sourceSet.has('ted')) {
+        const tedRes = await refreshLinkedTedSource({
+          appPrisma: this.deps.appPrisma,
+          broker: ctx.guardedBroker,
+          workspaceId: target.workspaceId,
+          companyId: target.companyId,
+          runId: companyRunId,
+          linked: precheck.linked,
+          authorizeExternalAction,
+          signal: ctx.signal,
+        });
+        rawRejected += tedRes.rawRejected;
+        rawSqlValidationRejected += tedRes.rawSqlValidationRejected;
+        sourceOutcomes.push({
+          source: 'ted',
+          attempted: tedRes.attempted,
+          succeeded: tedRes.succeeded,
+          ...(tedRes.skippedReason ? { skippedReason: tedRes.skippedReason } : {}),
+          ...(tedRes.errorCode ? { errorCode: tedRes.errorCode } : {}),
+          rawRejected: tedRes.rawRejected,
+          rawSqlValidationRejected: tedRes.rawSqlValidationRejected,
+        });
+        const aborted = checkInfraAbort();
+        if (aborted) return aborted;
+      }
+
+      if (sourceSet.has('openfda')) {
+        const fdaRes = await refreshLinkedOpenFdaSource({
+          appPrisma: this.deps.appPrisma,
+          broker: ctx.guardedBroker,
+          workspaceId: target.workspaceId,
+          companyId: target.companyId,
+          runId: companyRunId,
+          linked: precheck.linked,
+          authorizeExternalAction,
+          signal: ctx.signal,
+        });
+        rawRejected += fdaRes.rawRejected;
+        rawSqlValidationRejected += fdaRes.rawSqlValidationRejected;
+        sourceOutcomes.push({
+          source: 'openfda',
+          attempted: fdaRes.attempted,
+          succeeded: fdaRes.succeeded,
+          ...(fdaRes.skippedReason ? { skippedReason: fdaRes.skippedReason } : {}),
+          ...(fdaRes.errorCode ? { errorCode: fdaRes.errorCode } : {}),
+          rawRejected: fdaRes.rawRejected,
+          rawSqlValidationRejected: fdaRes.rawSqlValidationRejected,
+        });
+        const aborted = checkInfraAbort();
+        if (aborted) return aborted;
+      }
+
+      // Step 3: Website objective profile extraction + single-path #1345 F1 4-tier promotion (zero-PII domain cache).
+      if (sourceSet.has('website')) {
+        const normDomain = before.domain ? normalizeDomain(before.domain) : null;
+        if (!normDomain) {
+          sourceOutcomes.push({
+            source: 'website',
+            attempted: false,
+            succeeded: false,
+            skippedReason: 'no_domain',
+          });
+        } else {
+          ctx.costTracker.assertWithinCap();
+          let cached = ctx.objectiveWebsiteCache.get(normDomain);
+          if (cached) {
+            objectiveProfileReused = true;
+            ctx.onObjectiveCacheHit();
+          } else {
+            let pending = ctx.objectiveWebsiteInFlight.get(normDomain);
+            if (!pending) {
+              pending = (async (): Promise<CachedObjectiveWebsiteResult | null> => {
+                const extraction = await extractCompanyWebsiteStreaming({
+                  broker: ctx.guardedBroker,
+                  workspaceId: target.workspaceId,
+                  companyId: target.companyId,
+                  runId: companyRunId,
+                  domain: normDomain,
+                  authorizeExternalAction,
+                  signal: ctx.signal,
+                });
+                if (!extraction || extraction.pagesFetched.length === 0) return null;
+                let objectiveProfile: ObjectiveCompanyProfile | null = null;
+                try {
+                  const objOutcome = await extractObjectiveCompanyProfile({
+                    gateway: ctx.meteredGateway,
+                    workspaceId: target.workspaceId,
+                    runId: companyRunId,
+                    companyId: target.companyId,
+                    domain: normDomain,
+                    knownName: before.name,
+                    knownCountry: before.country,
+                    knownIndustry: before.industry,
+                    extraction,
+                    authorizeExternalAction,
+                    signal: ctx.signal,
+                  });
+                  objectiveProfile = objOutcome.profile;
+                } catch (error) {
+                  if (isRecrawlCostCapExceededError(error) || isExecutionControlError(error)) {
+                    throw error;
+                  }
+                }
+                const safeEntry: CachedObjectiveWebsiteResult = {
+                  extraction: stripPiiForCrossWorkspaceObjectiveCache(extraction, before.country),
+                  objectiveProfile: stripPiiForCrossWorkspaceObjectiveProfile(
+                    objectiveProfile,
+                    normDomain,
+                    before.country,
+                  ),
+                  observedAtIso: extraction.overviewPage?.fetchedAt ?? new Date().toISOString(),
+                };
+                ctx.objectiveWebsiteCache.set(normDomain, safeEntry);
+                return safeEntry;
+              })();
+              ctx.objectiveWebsiteInFlight.set(normDomain, pending);
+              try {
+                cached = (await pending) ?? undefined;
+              } finally {
+                ctx.objectiveWebsiteInFlight.delete(normDomain);
+              }
+            } else {
+              cached = (await pending) ?? undefined;
+              if (cached) {
+                objectiveProfileReused = true;
+                ctx.onObjectiveCacheHit();
+              }
+            }
+          }
+
+          if (cached) {
+            await this.deps.appPrisma.withWorkspace(target.workspaceId, async (tx) => {
+              const freshProfile = cached!.objectiveProfile
+                ? freshDeliveryProfile(
+                    cached!.objectiveProfile,
+                    cached!.extraction.homepageUrl,
+                    cached!.observedAtIso,
+                  )
+                : undefined;
+              // Single authoritative promotion path via #1345 `persistStreamingExtractionFacts`
+              // (zero duplicate promotion, zero duplicate `field_evidence` or channels).
+              const deliveryBag = {
+                fresh: freshProfile,
+                objectiveProfile: cached!.objectiveProfile,
+              } as Parameters<typeof persistStreamingExtractionFacts>[5];
+              await persistStreamingExtractionFacts(
+                tx,
+                target.workspaceId,
+                target.companyId,
+                cached!.extraction,
+                undefined,
+                deliveryBag,
+              );
+            });
+            sourceOutcomes.push({
+              source: 'website',
+              attempted: true,
+              succeeded: true,
+            });
+          } else {
+            const infraErr = ctx.guardedBroker.getInfraUnavailableError();
+            sourceOutcomes.push({
+              source: 'website',
+              attempted: true,
+              succeeded: false,
+              errorCode: infraErr
+                ? 'RATE_LIMIT_STORE_UNAVAILABLE'
+                : 'website_fetch_empty_or_blocked',
+            });
+            if (infraErr) {
+              return makeResult({
+                status: 'failed',
+                skipReason: null,
+                domain: before.domain,
+                country: before.country,
+                errorCode: 'RATE_LIMIT_STORE_UNAVAILABLE',
+              });
+            }
+          }
+        }
+      }
+
+      // Step 4: Authoritative corroboration (`gleif`, `vies`, `wikidata`, plus explicitly allowed paid enrichers) inside `withWorkspace`.
+      const requestedEnrichers = [
+        ...FREE_ENRICHMENT_ADAPTER_KEYS,
+        ...(ctx.allowPaidSources ? PAID_RECRAWL_PROVIDER_KEYS : []),
+      ].filter((k) => sourceSet.has(k));
+      if (requestedEnrichers.length > 0) {
+        const enrichSetup = await this.deps.appPrisma.withWorkspace(
+          target.workspaceId,
+          async (tx) => {
+            const snap = await this.loadCompanySnapshotInTx(
+              tx,
+              target.workspaceId,
+              target.companyId,
+            );
+            if (!snap) return null;
+            const routed = await ctx.filteredProviders.routeEnrichment(tx as never);
+            return { snap, routed };
+          },
+        );
+        if (enrichSetup) {
+          const identity = readCorroborationIdentity(enrichSetup.snap.attributes);
+          for (const provider of enrichSetup.routed) {
+            ctx.costTracker.assertWithinCap();
+            const abortedBefore = checkInfraAbort();
+            if (abortedBefore) return abortedBefore;
+            if (!(await authorizeExternalAction())) break;
+            try {
+              const res = await provider.enrichCompany(
+                {
+                  name: enrichSetup.snap.name,
+                  domain: enrichSetup.snap.domain ?? undefined,
+                  country: enrichSetup.snap.country ?? undefined,
+                  region: enrichSetup.snap.region ?? undefined,
+                  ...identity,
+                },
+                {
+                  workspaceId: target.workspaceId,
+                  runId: companyRunId,
+                  correlationId: `${companyRunId}:${provider.key}`,
+                  artifactSubject: { subjectType: 'company', subjectId: target.companyId },
+                  authorizeExternalAction,
+                  signal: ctx.signal,
+                },
+              );
+              const conflict =
+                res.matched &&
+                enrichmentIdentityConflicts(
+                  {
+                    domain: enrichSetup.snap.domain,
+                    country: enrichSetup.snap.country,
+                  },
+                  provider.key,
+                  res.attributes,
+                );
+              let stored = false;
+              if (!conflict && res.matched && enrichmentHitSurvivesGovernance({ key: provider.key, result: res })) {
+                stored = await this.deps.appPrisma.withWorkspace(target.workspaceId, (tx) =>
+                  commitCompanyEnrichmentResults(tx, {
+                    workspaceId: target.workspaceId,
+                    companyId: target.companyId,
+                    hits: [{ key: provider.key, result: res }],
+                    signalTimestamp: new Date(),
+                  }),
+                );
+              }
+              sourceOutcomes.push({
+                source: provider.key,
+                attempted: true,
+                succeeded: stored,
+                ...(!stored
+                  ? { skippedReason: conflict ? 'identity_conflict' : 'miss' }
+                  : {}),
+              });
+            } catch (error) {
+              if (
+                isRecrawlCostCapExceededError(error) ||
+                isExecutionControlError(error) ||
+                isRecrawlInfraUnavailableError(error)
+              ) {
+                if (isRecrawlInfraUnavailableError(error)) {
+                  sourceOutcomes.push({
+                    source: provider.key,
+                    attempted: true,
+                    succeeded: false,
+                    errorCode: 'RATE_LIMIT_STORE_UNAVAILABLE',
+                  });
+                }
+                throw error;
+              }
+              sourceOutcomes.push({
+                source: provider.key,
+                attempted: true,
+                succeeded: false,
+                errorCode:
+                  error instanceof ToolPolicyDenied
+                    ? error.reason
+                    : error instanceof Error
+                      ? error.name
+                      : 'enrichment_failed',
+              });
+            }
+          }
+        }
+      }
+
+      // Step 5: Per-workspace contact & registry discovery via `discoverContactsCore`.
+      // Always isolated inside this workspace (`withWorkspace`), never shared across tenants.
+      const requestedContacts = [
+        ...FREE_CONTACT_ADAPTER_KEYS,
+        ...(ctx.allowPaidSources ? PAID_RECRAWL_PROVIDER_KEYS : []),
+      ].filter((k) => sourceSet.has(k));
+      if (requestedContacts.length > 0) {
+        const abortedBeforeContacts = checkInfraAbort();
+        if (abortedBeforeContacts) return abortedBeforeContacts;
+        ctx.costTracker.assertWithinCap();
+        const availableContactAdapters = await this.deps.appPrisma.withWorkspace(
+          target.workspaceId,
+          (tx) => ctx.filteredProviders.routeContactDiscovery(tx as never),
+        );
+        if (availableContactAdapters.length > 0) {
+          const binding = {
+            authorityId: randomUUID(),
+            scopeKey: target.workspaceId,
+            accountKey: companyRunId,
+          };
+          await ctx.budgetStore.open({
+            authorityId: binding.authorityId,
+            scopeKey: binding.scopeKey,
+            accountKey: binding.accountKey,
+          });
+          ctx.contactOutcomesByCompany.set(target.companyId, []);
+          try {
+            const beforeContactIds = await this.deps.appPrisma.withWorkspace(
+              target.workspaceId,
+              async (tx) => {
+                const rows = await tx.canonicalContact.findMany({
+                  where: { workspaceId: target.workspaceId, companyId: target.companyId },
+                  select: { id: true },
+                });
+                return new Set(rows.map((r) => r.id));
+              },
+            );
+            const contactRes = await discoverContactsCore(
+              {
+                prisma: this.deps.appPrisma,
+                providers: ctx.filteredProviders,
+                budgetStore: ctx.budgetStore,
+              },
+              {
+                workspaceId: target.workspaceId,
+                companyId: target.companyId,
+                lawfulBasis,
+                binding,
+                audit: {
+                  actorId: `recrawl:${batchId}`,
+                  actorKind: 'system',
+                  purpose: 'contact_discovery',
+                  correlationId: companyRunId,
+                },
+              },
+            );
+            const newContacts = contactRes.contacts.filter((c) => !beforeContactIds.has(c.id));
+            const existingTouched = contactRes.contacts.length - newContacts.length;
+            contactsCreated += newContacts.length;
+            contactsMerged += Math.max(0, existingTouched);
+            contactsSkippedSuppressed += contactRes.skippedSuppressed;
+
+            const observedOutcomes = ctx.contactOutcomesByCompany.get(target.companyId) ?? [];
+            const observedBySource = new Map<string, RecrawlSourceOutcome>();
+            for (const item of observedOutcomes) {
+              observedBySource.set(item.source, item);
+            }
+            for (const adapter of availableContactAdapters) {
+              const observed = observedBySource.get(adapter.key);
+              if (observed) {
+                sourceOutcomes.push(observed);
+              } else {
+                sourceOutcomes.push({
+                  source: adapter.key,
+                  attempted: false,
+                  succeeded: false,
+                  skippedReason: 'not_executed_by_contact_core',
+                });
+              }
+            }
+          } catch (error) {
+            if (isRecrawlCostCapExceededError(error)) throw error;
+            if (error instanceof Error && error.message.includes('SUPPRESSED')) {
+              return makeResult({
+                status: 'skipped_suppressed',
+                skipReason: 'company_suppressed_during_contacts',
+                domain: before.domain,
+                country: before.country,
+              });
+            }
+            const observedOutcomes = ctx.contactOutcomesByCompany.get(target.companyId) ?? [];
+            const observedBySource = new Map<string, RecrawlSourceOutcome>();
+            for (const item of observedOutcomes) {
+              observedBySource.set(item.source, item);
+            }
+            const fallbackErrCode = isRecrawlInfraUnavailableError(error)
+              ? 'RATE_LIMIT_STORE_UNAVAILABLE'
+              : error instanceof Error
+                ? error.name
+                : 'contact_discovery_failed';
+            for (const adapter of availableContactAdapters) {
+              sourceOutcomes.push(
+                observedBySource.get(adapter.key) ?? {
+                  source: adapter.key,
+                  attempted: true,
+                  succeeded: false,
+                  errorCode: fallbackErrCode,
+                },
+              );
+            }
+            if (isRecrawlInfraUnavailableError(error)) throw error;
+          } finally {
+            ctx.contactOutcomesByCompany.delete(target.companyId);
+            await ctx.budgetStore
+              .close({ workspaceId: target.workspaceId, accountKey: companyRunId, force: true })
+              .catch(() => undefined);
+          }
+        }
+      }
+
+      // Step 6: Post-recrawl snapshot inside `withWorkspace` to compute exact PII-free field diff
+      // and accurate `completed` / `incomplete` / `failed` settlement status (B5).
+      const after = await this.deps.appPrisma.withWorkspace(target.workspaceId, (tx) =>
+        this.loadCompanySnapshotInTx(tx, target.workspaceId, target.companyId),
+      );
+      const fieldsBackfilled = after ? diffBackfilledFields(before, after) : [];
+      if (after && after.channelCount > before.channelCount) {
+        channelsWritten = Math.max(channelsWritten, after.channelCount - before.channelCount);
+      }
+
+      const infraErr = ctx.guardedBroker.getInfraUnavailableError();
+      const attemptedOutcomes = sourceOutcomes.filter((s) => s.attempted);
+      const succeededOutcomes = attemptedOutcomes.filter((s) => s.succeeded);
+      const hardErrorOutcomes = attemptedOutcomes.filter((s) => !s.succeeded && Boolean(s.errorCode));
+      const websiteOutcome = sourceOutcomes.find((s) => s.source === 'website');
+
+      let finalStatus: RecrawlCompanyStatus = 'completed';
+      let finalErrorCode: string | null = null;
+      if (infraErr && hardErrorOutcomes.length > 0) {
+        finalStatus = 'failed';
+        finalErrorCode = 'RATE_LIMIT_STORE_UNAVAILABLE';
+      } else if (
+        attemptedOutcomes.length > 0 &&
+        succeededOutcomes.length === 0 &&
+        hardErrorOutcomes.length > 0
+      ) {
+        finalStatus = 'failed';
+        finalErrorCode = hardErrorOutcomes[0]!.errorCode ?? 'all_sources_failed';
+      } else if (websiteOutcome && websiteOutcome.attempted && !websiteOutcome.succeeded) {
+        finalStatus = 'incomplete';
+        finalErrorCode = websiteOutcome.errorCode ?? 'website_failed';
+      } else if (
+        attemptedOutcomes.length > 0 &&
+        hardErrorOutcomes.length > 0 &&
+        hardErrorOutcomes.length / attemptedOutcomes.length >= 0.5 &&
+        fieldsBackfilled.length === 0 &&
+        contactsCreated === 0 &&
+        contactsMerged === 0 &&
+        channelsWritten === 0
+      ) {
+        finalStatus = 'incomplete';
+        finalErrorCode = hardErrorOutcomes[0]!.errorCode ?? 'majority_sources_failed';
+      }
+
+      return makeResult({
+        status: finalStatus,
+        skipReason: null,
+        domain: after?.domain ?? before.domain,
+        country: after?.country ?? before.country,
+        fieldsBackfilled,
+        errorCode: finalErrorCode,
+      });
+    } catch (error) {
+      if (isRecrawlCostCapExceededError(error)) {
+        return makeResult({
+          status: 'skipped_cost_cap',
+          skipReason: 'max_cost_usd_exceeded',
+          domain: before.domain,
+          country: before.country,
+          errorCode: error.code,
+        });
+      }
+      if (isRecrawlInfraUnavailableError(error)) {
+        return makeResult({
+          status: 'failed',
+          skipReason: null,
+          domain: before.domain,
+          country: before.country,
+          errorCode: 'RATE_LIMIT_STORE_UNAVAILABLE',
+        });
+      }
+      return makeResult({
+        status: 'failed',
+        skipReason: null,
+        domain: before.domain,
+        country: before.country,
+        errorCode: error instanceof Error ? error.name : 'recrawl_company_failed',
+      });
+    }
+  }
+
+  private buildSummary(args: {
+    readonly batchId: string;
+    readonly mode: 'dry_run' | 'execute';
+    readonly startedAt: string;
+    readonly stopReason: RecrawlStopReason;
+    readonly sources: readonly string[];
+    readonly allowPaidSources: boolean;
+    readonly totalTargets: number;
+    readonly results: readonly RecrawlCompanyResult[];
+    readonly objectiveProfileCacheHits: number;
+    readonly guardedBroker: RecrawlGuardedBroker;
+    readonly costTracker: RecrawlCostTracker;
+    readonly checkpointFile: string | null;
+  }): RecrawlRunSummary {
+    const skippedByReason: Record<string, number> = {};
+    const fieldsBackfilledByField: Record<string, number> = {};
+    const sourceBuckets = new Map<
+      string,
+      {
+        attempts: number;
+        successes: number;
+        failures: number;
+        skipped: number;
+        rawRejected: number;
+        rawSqlValidationRejected: number;
+      }
+    >();
+
+    let completed = 0;
+    let incomplete = 0;
+    let dryRunPlanned = 0;
+    let failed = 0;
+    let fieldsBackfilledTotal = 0;
+    let contactsCreated = 0;
+    let contactsMerged = 0;
+    let contactsSkippedSuppressed = 0;
+    let channelsWritten = 0;
+    let rawRejectedTotal = 0;
+    let rawSqlValidationRejectedTotal = 0;
+
+    for (const r of args.results) {
+      if (r.status === 'completed') completed += 1;
+      else if (r.status === 'incomplete') incomplete += 1;
+      else if (r.status === 'dry_run') dryRunPlanned += 1;
+      else if (r.status === 'failed') failed += 1;
+      else {
+        const key = r.skipReason ?? r.status;
+        skippedByReason[key] = (skippedByReason[key] ?? 0) + 1;
+      }
+
+      fieldsBackfilledTotal += r.fieldsBackfilled.length;
+      for (const f of r.fieldsBackfilled) {
+        fieldsBackfilledByField[f] = (fieldsBackfilledByField[f] ?? 0) + 1;
+      }
+      contactsCreated += r.contactsCreated;
+      contactsMerged += r.contactsMerged;
+      contactsSkippedSuppressed += r.contactsSkippedSuppressed;
+      channelsWritten += r.channelsWritten;
+      rawRejectedTotal += r.rawRejected;
+      rawSqlValidationRejectedTotal += r.rawSqlValidationRejected;
+
+      for (const s of r.sources) {
+        const bucket = sourceBuckets.get(s.source) ?? {
+          attempts: 0,
+          successes: 0,
+          failures: 0,
+          skipped: 0,
+          rawRejected: 0,
+          rawSqlValidationRejected: 0,
+        };
+        if (s.attempted) {
+          bucket.attempts += 1;
+          if (s.succeeded) bucket.successes += 1;
+          else bucket.failures += 1;
+        } else {
+          bucket.skipped += 1;
+        }
+        bucket.rawRejected += s.rawRejected ?? 0;
+        bucket.rawSqlValidationRejected += s.rawSqlValidationRejected ?? 0;
+        sourceBuckets.set(s.source, bucket);
+      }
+    }
+
+    const perSource: RecrawlSourceAggregate[] = [...sourceBuckets.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([source, b]) => ({
+        source,
+        attempts: b.attempts,
+        successes: b.successes,
+        failures: b.failures,
+        skipped: b.skipped,
+        successRate: b.attempts > 0 ? Number((b.successes / b.attempts).toFixed(4)) : 0,
+        rawRejected: b.rawRejected,
+        rawSqlValidationRejected: b.rawSqlValidationRejected,
+      }));
+
+    return {
+      batchId: args.batchId,
+      mode: args.mode,
+      startedAt: args.startedAt,
+      finishedAt: new Date().toISOString(),
+      stopReason: args.stopReason,
+      sources: args.sources,
+      allowPaidSources: args.allowPaidSources,
+      totalTargets: args.totalTargets,
+      processed: args.results.length,
+      completed,
+      incomplete,
+      dryRunPlanned,
+      failed,
+      skippedByReason,
+      objectiveProfileCacheHits: args.objectiveProfileCacheHits,
+      fieldsBackfilledTotal,
+      fieldsBackfilledByField,
+      contactsCreated,
+      contactsMerged,
+      contactsSkippedSuppressed,
+      channelsWritten,
+      rawRejectedTotal,
+      rawSqlValidationRejectedTotal,
+      paidToolCallsBlocked: args.guardedBroker.getBlockedPaidToolCalls(),
+      perSource,
+      domainHealth: args.guardedBroker.getDomainHealthSummary(),
+      cost: args.costTracker.snapshot(),
+      checkpointFile: args.checkpointFile,
+    };
+  }
+}
